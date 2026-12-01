@@ -56,6 +56,26 @@ std::int32_t GemmaEngineSession::SampleGreedy() {
   return inner_->SampleGreedy();
 }
 
+std::size_t GemmaEngineSession::SnapshotPayloadBytes() const {
+  return inner_ == nullptr ? 0 : inner_->SnapshotPayloadBytes();
+}
+
+bool GemmaEngineSession::Snapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "session is closed";
+    return false;
+  }
+  return inner_->WriteSnapshot(destination, error_msg);
+}
+
+bool GemmaEngineSession::RestoreSnapshot(std::span<const std::uint8_t> payload, std::string* error_msg) {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "session is closed";
+    return false;
+  }
+  return inner_->RestoreFromPayload(payload, error_msg);
+}
+
 bool GemmaEngineSession::DecodeStep(std::uint32_t max_draft_tokens,
                                     core::engine::DecodeOutcome* outcome,
                                     std::string* error_msg) {
@@ -268,7 +288,7 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 core::engine::AttentionGeometry GemmaEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
 core::engine::ContinuationDeclaration GemmaEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
-  return {ContinuationFeature::No("not implemented: GemmaEngineSession exposes no continuation snapshots (see gemma4/draft_backend.hpp); KV layout and the MTP draft mirror have not been audited for serialization"), ContinuationFeature::No("TextRunnerCapabilities.prefix_reuse is false; only session-local incremental prefix (synced_ ledger)"), ContinuationFeature::No("no cache::Adapter")};
+  return {ContinuationFeature::Yes(), ContinuationFeature::Yes(), ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
 }
 
 core::engine::AttentionKernelInfo GemmaEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }

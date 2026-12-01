@@ -6863,6 +6863,19 @@ class Gemma4TextRunnerState final : public TextRunnerState {
   std::size_t position_{0};
 };
 
+class Gemma4TextRunnerSnapshot final : public TextRunnerSnapshot {
+ public:
+  Gemma4TextRunnerSnapshot(std::shared_ptr<Gemma4Model> model, std::unique_ptr<models::gemma4::SessionSnapshot> snapshot,
+                           std::size_t position)
+      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+
+  std::shared_ptr<Gemma4Model> model;
+  std::unique_ptr<models::gemma4::SessionSnapshot> snapshot;
+  std::size_t position;
+};
+
 Gemma4TextRunnerState& RequireGemma4State(TextRunnerState& state) {
   auto* gemma = dynamic_cast<Gemma4TextRunnerState*>(&state);
   if (gemma == nullptr) {
@@ -6971,14 +6984,14 @@ class Gemma4TextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
+                .snapshot = !use_mtp(),
                 .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = use_mtp(),
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
-                .prefix_reuse = false,
+                .prefix_reuse = !use_mtp(),
                 .mixed_prefill_decode = !use_mtp(),
             },
         .persistence = std::nullopt,
@@ -7224,6 +7237,37 @@ class Gemma4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireGemma4State(state).position();
+  }
+
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    const std::size_t bytes = RequireGemma4State(state).session().SnapshotPayloadBytes();
+    if (bytes == 0) throw std::runtime_error("Gemma4 snapshot has no snapshotable state");
+    return bytes;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    const auto& gemma = RequireGemma4State(state);
+    if (gemma.position() != gemma.session().Length())
+      throw std::logic_error("Gemma4 snapshot position does not match the computed KV length");
+    std::string error;
+    auto snapshot = gemma.session().SaveSnapshot(&error);
+    if (snapshot == nullptr) throw std::runtime_error("Gemma4 snapshot failed: " + error);
+    return std::make_unique<Gemma4TextRunnerSnapshot>(model_, std::move(snapshot), gemma.session().Length());
+  }
+
+  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
+    const auto* typed = dynamic_cast<const Gemma4TextRunnerSnapshot*>(&snapshot);
+    if (typed == nullptr || typed->model.get() != model_.get() || typed->snapshot == nullptr)
+      throw std::invalid_argument("Gemma4 snapshot does not belong to this model");
+    auto& restored = RequireGemma4State(state);
+    std::string error;
+    if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
+      restored.set_position(0);
+      throw std::runtime_error("Gemma4 snapshot restore failed: " + error);
+    }
+    restored.set_position(typed->position);
   }
 
  private:

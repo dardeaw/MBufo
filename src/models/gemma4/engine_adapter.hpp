@@ -50,7 +50,8 @@
 
 namespace mbufo::models::gemma4 {
 
-class GemmaEngineSession final : public core::engine::SpeculativeSession {
+class GemmaEngineSession final : public core::engine::SpeculativeSession,
+                                 public core::engine::SnapshotCapable {
  public:
   GemmaEngineSession(std::shared_ptr<Model> model,
                      std::unique_ptr<Session> inner);
@@ -65,6 +66,12 @@ class GemmaEngineSession final : public core::engine::SpeculativeSession {
   [[nodiscard]] std::span<const float> Logits() const noexcept override;
   [[nodiscard]] std::uint32_t Length() const noexcept override;
   [[nodiscard]] std::int32_t SampleGreedy() override;
+
+  // SnapshotCapable: forwards Session::{SnapshotPayloadBytes, WriteSnapshot, RestoreFromPayload}.
+  // Reports 0 bytes while an MTP draft head is attached or mid speculative round.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes() const override;
+  [[nodiscard]] bool Snapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const override;
+  [[nodiscard]] bool RestoreSnapshot(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr) override;
 
   // No drafts file can be conjured from the L1 DecodeStep contract (the
   // native SpeculativeRound needs EnableMtp(drafts_path) first, see above),

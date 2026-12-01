@@ -1558,6 +1558,168 @@ std::span<const float> Session::Logits() const noexcept {
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
 
+namespace {
+
+constexpr std::uint32_t kSnapshotMagic = 0x4E533447u;  // "G4SN"
+constexpr std::uint32_t kSnapshotVersion = 1;
+struct SnapshotHeader {
+  std::uint32_t magic, version, length, own_layers, vocab, synced, reserved0, reserved1;
+};
+static_assert(sizeof(SnapshotHeader) == 32);
+struct SnapshotLayer {
+  std::uint32_t layer, blocked, row_bytes_k, row_bytes_v;
+};
+static_assert(sizeof(SnapshotLayer) == 16);
+
+bool SnapFail(std::string* error_msg, const char* what) {
+  if (error_msg != nullptr) *error_msg = what;
+  return false;
+}
+
+// One entry per layer that owns a KV cache; layers sharing another layer's cache have none.
+template <typename I>
+std::vector<SnapshotLayer> SnapshotLayers(const I& impl, std::uint32_t num_layers) {
+  std::vector<SnapshotLayer> out;
+  for (std::uint32_t il = 0; il < num_layers; ++il) {
+    if (impl.kv_bk[il] != nullptr) {
+      out.push_back({il, 1, impl.kv_row_bytes_k[il], impl.kv_row_bytes_v[il]});
+    } else if (impl.kv_k[il] != nullptr) {
+      const std::uint32_t rb = static_cast<std::uint32_t>(impl.kv_stride[il] * sizeof(__half));
+      out.push_back({il, 0, rb, rb});
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+std::size_t Session::SnapshotPayloadBytes() const noexcept {
+  const auto& impl = *impl_;
+  if (impl.length == 0 || impl.mtp != nullptr || impl.has_pending_cur) return 0;
+  const auto& c = model_->weights_->config;
+  std::size_t layers = 0, kv = 0;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (impl.kv_bk[il] != nullptr) {
+      ++layers;
+      kv += static_cast<std::size_t>(impl.length) * (impl.kv_row_bytes_k[il] + impl.kv_row_bytes_v[il]);
+    } else if (impl.kv_k[il] != nullptr) {
+      ++layers;
+      kv += static_cast<std::size_t>(impl.length) * impl.kv_stride[il] * sizeof(__half) * 2;
+    }
+  }
+  return sizeof(SnapshotHeader) + layers * sizeof(SnapshotLayer) + impl.synced_.size() * sizeof(std::int32_t) +
+         static_cast<std::size_t>(c.vocab_size) * sizeof(float) + kv;
+}
+
+bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+  const auto& impl = *impl_;
+  const std::size_t total = SnapshotPayloadBytes();
+  if (total == 0) return SnapFail(error_msg, "gemma4 session has no snapshotable state (empty, MTP attached or mid-round)");
+  if (destination.size() != total) return SnapFail(error_msg, "gemma4 snapshot destination has the wrong size");
+  if (impl.synced_.size() > impl.length) return SnapFail(error_msg, "gemma4 synced ledger is ahead of the KV length");
+  const auto& c = model_->weights_->config;
+  const auto layers = SnapshotLayers(impl, c.num_layers);
+  const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, impl.length, static_cast<std::uint32_t>(layers.size()),
+                              c.vocab_size, static_cast<std::uint32_t>(impl.synced_.size()), 0, 0};
+  std::uint8_t* out = destination.data();
+  std::memcpy(out, &header, sizeof(header));
+  out += sizeof(header);
+  std::memcpy(out, layers.data(), layers.size() * sizeof(SnapshotLayer));
+  out += layers.size() * sizeof(SnapshotLayer);
+  std::memcpy(out, impl.synced_.data(), impl.synced_.size() * sizeof(std::int32_t));
+  out += impl.synced_.size() * sizeof(std::int32_t);
+  const std::uint32_t row = impl.last_chunk_n > 0 ? impl.last_chunk_n - 1 : 0;
+  if (hipMemcpy(out, impl.logits + static_cast<std::size_t>(row) * c.vocab_size,
+                static_cast<std::size_t>(c.vocab_size) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+    return SnapFail(error_msg, "gemma4 snapshot logits copy failed");
+  out += static_cast<std::size_t>(c.vocab_size) * sizeof(float);
+  for (const auto& l : layers) {
+    const std::uint8_t* k = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_k[l.layer]);
+    const std::uint8_t* v = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_v[l.layer]);
+    const std::size_t kb = static_cast<std::size_t>(impl.length) * l.row_bytes_k;
+    const std::size_t vb = static_cast<std::size_t>(impl.length) * l.row_bytes_v;
+    if (hipMemcpy(out, k, kb, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "gemma4 snapshot K copy failed");
+    out += kb;
+    if (hipMemcpy(out, v, vb, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "gemma4 snapshot V copy failed");
+    out += vb;
+  }
+  return true;
+}
+
+bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg) {
+  auto& impl = *impl_;
+  const auto& c = model_->weights_->config;
+  if (impl.mtp != nullptr) return SnapFail(error_msg, "gemma4 restore is not supported while an MTP draft head is attached");
+  SnapshotHeader h{};
+  if (payload.size() < sizeof(h)) return SnapFail(error_msg, "gemma4 snapshot payload is truncated");
+  std::memcpy(&h, payload.data(), sizeof(h));
+  if (h.magic != kSnapshotMagic || h.version != kSnapshotVersion) return SnapFail(error_msg, "gemma4 snapshot has a bad header");
+  if (h.length == 0 || h.length > impl.capacity || h.vocab != c.vocab_size || h.synced > h.length)
+    return SnapFail(error_msg, "gemma4 snapshot length, ledger or vocabulary is out of range");
+  const auto mine = SnapshotLayers(impl, c.num_layers);
+  if (h.own_layers != mine.size()) return SnapFail(error_msg, "gemma4 snapshot layer count does not match this model");
+  const std::size_t table_bytes = mine.size() * sizeof(SnapshotLayer);
+  std::size_t expected = sizeof(h) + table_bytes + static_cast<std::size_t>(h.synced) * sizeof(std::int32_t) +
+                         static_cast<std::size_t>(h.vocab) * sizeof(float);
+  if (payload.size() < expected) return SnapFail(error_msg, "gemma4 snapshot payload is truncated");
+  const std::uint8_t* in = payload.data() + sizeof(h);
+  for (std::size_t i = 0; i < mine.size(); ++i) {
+    SnapshotLayer l{};
+    std::memcpy(&l, in + i * sizeof(l), sizeof(l));
+    if (l.layer != mine[i].layer || l.blocked != mine[i].blocked || l.row_bytes_k != mine[i].row_bytes_k ||
+        l.row_bytes_v != mine[i].row_bytes_v)
+      return SnapFail(error_msg, "gemma4 snapshot KV layout does not match this model or KV format");
+    expected += static_cast<std::size_t>(h.length) * (l.row_bytes_k + l.row_bytes_v);
+  }
+  if (payload.size() != expected) return SnapFail(error_msg, "gemma4 snapshot payload has the wrong size");
+  in += table_bytes;
+  std::vector<std::int32_t> synced(h.synced);
+  std::memcpy(synced.data(), in, synced.size() * sizeof(std::int32_t));
+  in += synced.size() * sizeof(std::int32_t);
+  const std::uint8_t* logits_in = in;
+  in += static_cast<std::size_t>(h.vocab) * sizeof(float);
+  // Invalidate first: a failed copy must not leave a session that looks valid at its old length.
+  impl.length = 0;
+  impl.synced_.clear();
+  impl.has_pending_cur = false;
+  impl.norm_ready = -1;
+  impl.mtp_blk_dirty = true;
+  for (const auto& l : mine) {
+    std::uint8_t* k = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_k[l.layer]);
+    std::uint8_t* v = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_v[l.layer]);
+    const std::size_t kb = static_cast<std::size_t>(h.length) * l.row_bytes_k;
+    const std::size_t vb = static_cast<std::size_t>(h.length) * l.row_bytes_v;
+    if (hipMemcpy(k, in, kb, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "gemma4 restore K copy failed");
+    in += kb;
+    if (hipMemcpy(v, in, vb, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "gemma4 restore V copy failed");
+    in += vb;
+  }
+  if (hipMemcpy(impl.logits, logits_in, static_cast<std::size_t>(h.vocab) * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
+    return SnapFail(error_msg, "gemma4 restore logits copy failed");
+  impl.last_chunk_n = 1;
+  impl.last_fwd_n = 1;
+  impl.synced_ = std::move(synced);
+  impl.length = h.length;
+  return true;
+}
+
+std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(std::string* error_msg) const {
+  const std::size_t total = SnapshotPayloadBytes();
+  if (total == 0) {
+    (void)SnapFail(error_msg, "gemma4 session has no snapshotable state (empty, MTP attached or mid-round)");
+    return nullptr;
+  }
+  std::unique_ptr<SessionSnapshot> snapshot(new SessionSnapshot());
+  snapshot->payload_.resize(total);
+  if (!WriteSnapshot(snapshot->payload_, error_msg)) return nullptr;
+  snapshot->length_ = impl_->length;
+  return snapshot;
+}
+
+bool Session::RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg) {
+  return RestoreFromPayload(snapshot.payload_, error_msg);
+}
+
 std::int32_t Session::SampleGreedy() const {
   const auto logits = Logits();
   if (impl_->d_argmax_scratch != nullptr && impl_->d_argmax_out != nullptr &&
