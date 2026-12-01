@@ -106,7 +106,7 @@ core::engine::AttentionGeometry InklingEngineModel::AttentionGeometryInfo() cons
 
 core::engine::ContinuationDeclaration InklingEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
-  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("no cache::Adapter")};
+  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::Yes(), ContinuationFeature::No("no cache::Adapter")};
 }
 
 core::engine::AttentionKernelInfo InklingEngineModel::AttentionKernelsInfo() const {

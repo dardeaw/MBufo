@@ -3,17 +3,18 @@
 
 // Continuation contract: what every engine must declare about reusing computed state across requests.
 //
-// Two separate capabilities, because they cost very different amounts to build:
-//   * snapshot     - a session can serialize/restore its whole live state (core::engine::SnapshotCapable).
-//   * prefix_cache - the engine ships a cache::Adapter (src/cache/adapter.hpp), so the serve layer can capture
-//                    checkpoints, reuse a shared prefix across requests and spill it to the disk cache.
+// Three separate capabilities, because they live at different layers and cost very different amounts to build:
+//   * snapshot            - an engine session can serialize/restore its whole live state (core::engine::SnapshotCapable).
+//   * runner_prefix_reuse - the serve-layer TextModelRunner advertises TextRunnerCapabilities::prefix_reuse and
+//                           implements Snapshot / RestoreOrFork (a retained in-memory snapshot per prompt prefix).
+//   * component_cache     - the engine ships a cache::Adapter (src/cache/adapter.hpp): component-level checkpoints,
+//                           shared prefix reuse across requests and the disk cache (--cache-disk).
 //
-// EngineModel::Continuation() is pure virtual: a new engine does not compile until its author answers both questions.
-// The contract does not pretend every architecture can do it (sliding-window ring KV, SSM state and draft mirrors are
-// real obstacles). An engine that cannot says so with ContinuationFeature::No(reason); the reason is mandatory and the
-// registry refuses a declaration without one. That keeps the debt greppable instead of silently absent, and the
-// parameterized contract test (tests/core/continuation_contract_test.cpp) fails any engine that claims Supported but
-// does not round-trip bit-exactly.
+// EngineModel::Continuation() is pure virtual: a new engine does not compile until its author answers all three. The
+// contract does not pretend every architecture can do it (sliding-window ring KV, SSM state and draft mirrors are real
+// obstacles). An engine that cannot says so with ContinuationFeature::No(reason); the reason is mandatory and the
+// registry refuses a declaration without one. That keeps the debt greppable instead of silently absent. The declaration
+// must match what the runner's Descriptor() advertises; the GPU round-trip test checks the claimed ones bit-exactly.
 
 #include <string>
 #include <string_view>
@@ -36,7 +37,8 @@ struct ContinuationFeature {
 
 struct ContinuationDeclaration {
   ContinuationFeature snapshot;
-  ContinuationFeature prefix_cache;
+  ContinuationFeature runner_prefix_reuse;
+  ContinuationFeature component_cache;
 };
 
 struct ContinuationContractReport {
@@ -44,8 +46,8 @@ struct ContinuationContractReport {
   [[nodiscard]] bool ok() const noexcept { return problems.empty(); }
 };
 
-/// Structural validation (no GPU): every unsupported feature carries a reason; a prefix cache is built on snapshotable
-/// state, so prefix_cache == Supported requires snapshot == Supported.
+/// Structural validation (no GPU): every unsupported feature carries a reason; a component cache checkpoints
+/// snapshotable state, so component_cache == Supported requires snapshot == Supported.
 [[nodiscard]] ContinuationContractReport ValidateContinuationContract(const ContinuationDeclaration& declaration);
 
 [[nodiscard]] const char* ContinuationSupportName(ContinuationSupport support) noexcept;

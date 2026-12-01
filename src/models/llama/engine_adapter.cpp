@@ -51,6 +51,26 @@ std::int32_t LlamaEngineSession::SampleGreedy() {
   return inner_->SampleGreedy();
 }
 
+std::size_t LlamaEngineSession::SnapshotPayloadBytes() const {
+  return inner_ == nullptr ? 0 : inner_->SnapshotPayloadBytes();
+}
+
+bool LlamaEngineSession::Snapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "llama session is closed";
+    return false;
+  }
+  return inner_->WriteSnapshot(destination, error_msg);
+}
+
+bool LlamaEngineSession::RestoreSnapshot(std::span<const std::uint8_t> payload, std::string* error_msg) {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "llama session is closed";
+    return false;
+  }
+  return inner_->RestoreFromPayload(payload, error_msg);
+}
+
 bool LlamaEngineSession::DecodeStep(std::uint32_t max_draft_tokens,
                                      core::engine::DecodeOutcome* outcome,
                                      std::string* error_msg) {
@@ -146,7 +166,7 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 core::engine::AttentionGeometry LlamaEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
 core::engine::ContinuationDeclaration LlamaEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
-  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("no cache::Adapter")};
+  return {ContinuationFeature::Yes(), ContinuationFeature::Yes(), ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
 }
 
 core::engine::AttentionKernelInfo LlamaEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }

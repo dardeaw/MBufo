@@ -8,12 +8,14 @@ const char* ContinuationSupportName(ContinuationSupport support) noexcept {
 
 ContinuationContractReport ValidateContinuationContract(const ContinuationDeclaration& d) {
   ContinuationContractReport r;
-  if (!d.snapshot.supported() && d.snapshot.reason.empty())
-    r.problems.push_back("snapshot is unsupported but gives no reason");
-  if (!d.prefix_cache.supported() && d.prefix_cache.reason.empty())
-    r.problems.push_back("prefix_cache is unsupported but gives no reason");
-  if (d.prefix_cache.supported() && !d.snapshot.supported())
-    r.problems.push_back("prefix_cache is supported but snapshot is not (a prefix cache is built on snapshotable state)");
+  const auto need_reason = [&](const ContinuationFeature& f, const char* name) {
+    if (!f.supported() && f.reason.empty()) r.problems.push_back(std::string(name) + " is unsupported but gives no reason");
+  };
+  need_reason(d.snapshot, "snapshot");
+  need_reason(d.runner_prefix_reuse, "runner_prefix_reuse");
+  need_reason(d.component_cache, "component_cache");
+  if (d.component_cache.supported() && !d.snapshot.supported())
+    r.problems.push_back("component_cache is supported but snapshot is not (a component cache checkpoints snapshotable state)");
   return r;
 }
 

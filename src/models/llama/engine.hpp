@@ -24,6 +24,7 @@ struct ModelOptions {
 };
 
 class Session;
+class SessionSnapshot;
 
 /// Minimal single-model runtime for `llama` GGUF artifacts (dense GQA
 /// decoder, e.g. Llama-3.1-8B) on gfx1151. GEMM rides the shared core
@@ -118,6 +119,17 @@ class Session final {
   [[nodiscard]] std::uint32_t Length() const noexcept;
   [[nodiscard]] std::int32_t SampleGreedy();
 
+  /// Bytes WriteSnapshot needs for the current state (header + last logits + KV rows [0, Length()) of every layer);
+  /// 0 when there is nothing computed to snapshot.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes() const noexcept;
+  /// Serializes into exactly SnapshotPayloadBytes() bytes. The KV is copied as stored (F16 planes or blocked-Q8 rows),
+  /// so a restore is bit-exact.
+  [[nodiscard]] bool WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const;
+  /// Restores a WriteSnapshot payload from this model/KV format into this session (length, KV rows, last logits).
+  [[nodiscard]] bool RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr);
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg = nullptr);
+
   /// Rows per canonical prefill piece (512 unless LLAMA_PREFILL_CHUNK overrides it).
   [[nodiscard]] static std::uint32_t PrefillGrain() noexcept;
   /// How far the engine may compute when the serving layer has consumed `reported` prompt tokens: the last grid
@@ -168,6 +180,19 @@ class Session final {
   std::unique_ptr<Impl> impl_;
 
   friend class Model;
+};
+
+/// Immutable host copy of one session's computed state (see Session::WriteSnapshot).
+class SessionSnapshot final {
+ public:
+  [[nodiscard]] std::size_t SizeBytes() const noexcept { return payload_.size(); }
+  [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
+
+ private:
+  SessionSnapshot() = default;
+  friend class Session;
+  std::vector<std::uint8_t> payload_;
+  std::uint32_t length_{0};
 };
 
 }  // namespace mbufo::models::llama
