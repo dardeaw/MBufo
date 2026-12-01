@@ -155,6 +155,10 @@ public:
   /// Snapshot of the computed state: header + per-layer KV layout + synced-token ledger + last logits row + KV rows
   /// [0, Length()) of every layer that owns a cache (F16 planes or blocked rows, copied as stored). Not available (0
   /// bytes) while an MTP draft head is attached, mid speculative round, or with nothing computed.
+  /// Token multiple a snapshot should sit on for an exact continuation: MaxChunkTokens() when a 4-bit KV grid
+  /// (MBUFO_KV_Q4 / MBUFO_KV_V4) is active, because those grids are sensitive to the prefill chunk shape and a
+  /// continuation from a non-grid offset then differs from a cold Sync; 1 (any position) otherwise.
+  [[nodiscard]] std::uint32_t SnapshotGrid() const noexcept;
   [[nodiscard]] std::size_t SnapshotPayloadBytes() const noexcept;
   [[nodiscard]] bool WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const;
   [[nodiscard]] bool RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr);

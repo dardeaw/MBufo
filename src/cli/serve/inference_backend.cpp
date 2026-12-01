@@ -3755,7 +3755,7 @@ class GptOssTextRunner final : public HipTextModelRunner {
             TextRunnerCapabilities{
                 .incremental_prefill = true,
                 .snapshot = true,
-                .fork = false,
+                .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = false,
@@ -4291,7 +4291,7 @@ class LagunaTextRunner final : public HipTextModelRunner {
             TextRunnerCapabilities{
                 .incremental_prefill = true,
                 .snapshot = true,
-                .fork = false,
+                .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = false,
@@ -5338,7 +5338,7 @@ class LlamaTextRunner final : public HipTextModelRunner {
             TextRunnerCapabilities{
                 .incremental_prefill = true,
                 .snapshot = true,
-                .fork = false,
+                .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = false,
@@ -6985,7 +6985,7 @@ class Gemma4TextRunner final : public HipTextModelRunner {
             TextRunnerCapabilities{
                 .incremental_prefill = true,
                 .snapshot = !use_mtp(),
-                .fork = false,
+                .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = use_mtp(),
@@ -7239,9 +7239,20 @@ class Gemma4TextRunner final : public HipTextModelRunner {
     return RequireGemma4State(state).position();
   }
 
+  // With a 4-bit KV grid the engine is sensitive to the prefill chunk shape, so a continuation restored from a position
+  // that is not a multiple of the chunk differs from a cold Sync. Only grid positions are snapshotted then; the pool's
+  // own 2048-token grid checkpoints land on them. Refusing here makes the capture paths skip quietly.
+  static void RequireSnapshotGrid(const Gemma4Session& session) {
+    const std::uint32_t grid = session.SnapshotGrid();
+    if (grid > 1 && session.Length() % grid != 0)
+      throw std::runtime_error("Gemma4 snapshot skipped: position is not on the prefill grid (4-bit KV)");
+  }
+
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override {
-    const std::size_t bytes = RequireGemma4State(state).session().SnapshotPayloadBytes();
+    const auto& session = RequireGemma4State(state).session();
+    RequireSnapshotGrid(session);
+    const std::size_t bytes = session.SnapshotPayloadBytes();
     if (bytes == 0) throw std::runtime_error("Gemma4 snapshot has no snapshotable state");
     return bytes;
   }
@@ -7249,6 +7260,7 @@ class Gemma4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override {
     const auto& gemma = RequireGemma4State(state);
+    RequireSnapshotGrid(gemma.session());
     if (gemma.position() != gemma.session().Length())
       throw std::logic_error("Gemma4 snapshot position does not match the computed KV length");
     std::string error;
