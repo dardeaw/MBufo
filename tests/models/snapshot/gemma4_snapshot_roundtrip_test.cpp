@@ -128,9 +128,9 @@ int main(int argc, char** argv) {
     Check(snap && dst && dst->RestoreSnapshot(*snap, &err) && Cont(*dst, prompt, 1000, &err), "T2 restore at 1000 + Extend");
     const Logits got = Snap(*dst);
     std::printf("     max |diff| vs cold = %.6g\n", MaxDiff(got, ref_logits));
-    // Informational only: a continuation from a non-grid offset forwards different chunk shapes than a cold Sync (the
-    // engine's existing incremental Sync does the same), and with the 4-bit V grid (MBUFO_KV_V4) that has been seen to flip
-    // the argmax of the small E2B model. The bit-exact guarantee is the grid-boundary case (T1/T3/T4/T5).
+    // Informational only. gemma4_chunk_control_test shows this is chunk shape, not the snapshot: restore is bitwise equal
+    // to the engine's own session-local incremental Sync, and a plain cold Sync with a different GEMMA4_CHUNK drifts the
+    // same way (large under the 4-bit V grid MBUFO_KV_V4). The bit-exact guarantee is the grid-boundary case.
     std::printf("NOTE T2 argmax %s cold\n", Argmax(got) == Argmax(ref_logits) ? "==" : "!=");
   }
 
