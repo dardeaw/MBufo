@@ -1561,7 +1561,7 @@ std::uint32_t Session::Length() const noexcept { return impl_->length; }
 namespace {
 
 constexpr std::uint32_t kSnapshotMagic = 0x4E533447u;  // "G4SN"
-constexpr std::uint32_t kSnapshotVersion = 1;
+constexpr std::uint32_t kSnapshotVersion = 2;  // v2: + last final-norm hidden row (MTP draft input)
 struct SnapshotHeader {
   std::uint32_t magic, version, length, own_layers, vocab, synced, reserved0, reserved1;
 };
@@ -1600,7 +1600,7 @@ std::uint32_t Session::SnapshotGrid() const noexcept {
 
 std::size_t Session::SnapshotPayloadBytes() const noexcept {
   const auto& impl = *impl_;
-  if (impl.length == 0 || impl.mtp != nullptr || impl.has_pending_cur) return 0;
+  if (impl.length == 0 || impl.has_pending_cur) return 0;
   const auto& c = model_->weights_->config;
   std::size_t layers = 0, kv = 0;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
@@ -1613,13 +1613,14 @@ std::size_t Session::SnapshotPayloadBytes() const noexcept {
     }
   }
   return sizeof(SnapshotHeader) + layers * sizeof(SnapshotLayer) + impl.synced_.size() * sizeof(std::int32_t) +
-         static_cast<std::size_t>(c.vocab_size) * sizeof(float) + kv;
+         static_cast<std::size_t>(c.vocab_size) * sizeof(float) +
+         static_cast<std::size_t>(c.hidden_size) * sizeof(float) + kv;
 }
 
 bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
   const auto& impl = *impl_;
   const std::size_t total = SnapshotPayloadBytes();
-  if (total == 0) return SnapFail(error_msg, "gemma4 session has no snapshotable state (empty, MTP attached or mid-round)");
+  if (total == 0) return SnapFail(error_msg, "gemma4 session has no snapshotable state (empty or mid speculative round)");
   if (destination.size() != total) return SnapFail(error_msg, "gemma4 snapshot destination has the wrong size");
   if (impl.synced_.size() > impl.length) return SnapFail(error_msg, "gemma4 synced ledger is ahead of the KV length");
   const auto& c = model_->weights_->config;
@@ -1638,6 +1639,11 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
                 static_cast<std::size_t>(c.vocab_size) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
     return SnapFail(error_msg, "gemma4 snapshot logits copy failed");
   out += static_cast<std::size_t>(c.vocab_size) * sizeof(float);
+  // The MTP draft head reads the last token's final-norm hidden row; it is transient device state, so it rides along.
+  if (hipMemcpy(out, impl.normed + static_cast<std::size_t>(impl.last_fwd_n > 0 ? impl.last_fwd_n - 1 : 0) * c.hidden_size,
+                static_cast<std::size_t>(c.hidden_size) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+    return SnapFail(error_msg, "gemma4 snapshot hidden copy failed");
+  out += static_cast<std::size_t>(c.hidden_size) * sizeof(float);
   for (const auto& l : layers) {
     const std::uint8_t* k = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_k[l.layer]);
     const std::uint8_t* v = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_v[l.layer]);
@@ -1654,7 +1660,6 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
 bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg) {
   auto& impl = *impl_;
   const auto& c = model_->weights_->config;
-  if (impl.mtp != nullptr) return SnapFail(error_msg, "gemma4 restore is not supported while an MTP draft head is attached");
   SnapshotHeader h{};
   if (payload.size() < sizeof(h)) return SnapFail(error_msg, "gemma4 snapshot payload is truncated");
   std::memcpy(&h, payload.data(), sizeof(h));
@@ -1665,7 +1670,8 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   if (h.own_layers != mine.size()) return SnapFail(error_msg, "gemma4 snapshot layer count does not match this model");
   const std::size_t table_bytes = mine.size() * sizeof(SnapshotLayer);
   std::size_t expected = sizeof(h) + table_bytes + static_cast<std::size_t>(h.synced) * sizeof(std::int32_t) +
-                         static_cast<std::size_t>(h.vocab) * sizeof(float);
+                         static_cast<std::size_t>(h.vocab) * sizeof(float) +
+                         static_cast<std::size_t>(c.hidden_size) * sizeof(float);
   if (payload.size() < expected) return SnapFail(error_msg, "gemma4 snapshot payload is truncated");
   const std::uint8_t* in = payload.data() + sizeof(h);
   for (std::size_t i = 0; i < mine.size(); ++i) {
@@ -1683,6 +1689,8 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   in += synced.size() * sizeof(std::int32_t);
   const std::uint8_t* logits_in = in;
   in += static_cast<std::size_t>(h.vocab) * sizeof(float);
+  const std::uint8_t* hidden_in = in;
+  in += static_cast<std::size_t>(c.hidden_size) * sizeof(float);
   // Invalidate first: a failed copy must not leave a session that looks valid at its old length.
   impl.length = 0;
   impl.synced_.clear();
@@ -1701,6 +1709,8 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   }
   if (hipMemcpy(impl.logits, logits_in, static_cast<std::size_t>(h.vocab) * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
     return SnapFail(error_msg, "gemma4 restore logits copy failed");
+  if (hipMemcpy(impl.normed, hidden_in, static_cast<std::size_t>(c.hidden_size) * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
+    return SnapFail(error_msg, "gemma4 restore hidden copy failed");
   impl.last_chunk_n = 1;
   impl.last_fwd_n = 1;
   impl.synced_ = std::move(synced);
@@ -1711,7 +1721,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
 std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(std::string* error_msg) const {
   const std::size_t total = SnapshotPayloadBytes();
   if (total == 0) {
-    (void)SnapFail(error_msg, "gemma4 session has no snapshotable state (empty, MTP attached or mid-round)");
+    (void)SnapFail(error_msg, "gemma4 session has no snapshotable state (empty or mid speculative round)");
     return nullptr;
   }
   std::unique_ptr<SessionSnapshot> snapshot(new SessionSnapshot());

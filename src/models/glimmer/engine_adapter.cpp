@@ -51,6 +51,26 @@ std::int32_t GlimmerEngineSession::SampleGreedy() {
   return inner_->SampleGreedy();
 }
 
+std::size_t GlimmerEngineSession::SnapshotPayloadBytes() const {
+  return inner_ == nullptr ? 0 : inner_->SnapshotPayloadBytes();
+}
+
+bool GlimmerEngineSession::Snapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "glimmer session is closed";
+    return false;
+  }
+  return inner_->WriteSnapshot(destination, error_msg);
+}
+
+bool GlimmerEngineSession::RestoreSnapshot(std::span<const std::uint8_t> payload, std::string* error_msg) {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "glimmer session is closed";
+    return false;
+  }
+  return inner_->RestoreFromPayload(payload, error_msg);
+}
+
 bool GlimmerEngineSession::DecodeStep(std::uint32_t max_draft_tokens,
                                       core::engine::DecodeOutcome* outcome,
                                       std::string* error_msg) {
@@ -197,7 +217,10 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 core::engine::AttentionGeometry GlimmerEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
 core::engine::ContinuationDeclaration GlimmerEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
-  return {ContinuationFeature::No("not implemented: Sync-only prefill, and the DFlash draft needs its tapped-layer features captured with the KV"), ContinuationFeature::No("TextRunnerCapabilities.prefix_reuse is false"), ContinuationFeature::No("no cache::Adapter")};
+  // Plain sessions snapshot; a runner with a DFlash draft does not (the draft keeps its own primed state), which the
+  // serve runner expresses by not advertising the capability.
+  return {ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+          ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
 }
 
 core::engine::AttentionKernelInfo GlimmerEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }

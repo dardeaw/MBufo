@@ -20,6 +20,8 @@ class IDraftBackend;
 
 namespace mbufo::models::glimmer {
 
+class SessionSnapshot;
+
 struct ModelOptions {
   std::uint32_t max_context = 32768;
   // KV cache format: "f16" (dense planes, default) or "q8" (shared blocked
@@ -218,6 +220,16 @@ class Session final {
   [[nodiscard]] std::uint32_t Length() const noexcept;
   [[nodiscard]] std::int32_t SampleGreedy();
 
+  /// Snapshot of the computed state: header + synced-token ledger + last logits + KV rows [0, Length()) of every layer
+  /// (F16 planes or blocked Q8 rows, copied as stored). Returns 0 bytes when nothing is computed or when the length no
+  /// longer equals the synced prompt (tokens were Evaluate()d past it). The DFlash draft keeps its own state outside
+  /// this session, so a runner with a draft must not snapshot.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes() const noexcept;
+  [[nodiscard]] bool WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr);
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg = nullptr);
+
  private:
   Session(std::shared_ptr<Model> model);
 
@@ -254,6 +266,19 @@ class Session final {
   std::unique_ptr<Impl> impl_;
 
   friend class Model;
+};
+
+/// Immutable host copy of one session's computed state (see Session::WriteSnapshot).
+class SessionSnapshot final {
+ public:
+  [[nodiscard]] std::size_t SizeBytes() const noexcept { return payload_.size(); }
+  [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
+
+ private:
+  SessionSnapshot() = default;
+  friend class Session;
+  std::vector<std::uint8_t> payload_;
+  std::uint32_t length_{0};
 };
 
 }  // namespace mbufo::models::glimmer
