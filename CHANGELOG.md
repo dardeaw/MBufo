@@ -3,6 +3,21 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.43.0 (2026-12-01)
+
+### Continuation Contract (Snapshot / Prefix Reuse)
+- **Every model backend must declare its continuation support** (`src/core/engine/continuation_contract.{hpp,cpp}`):
+  - `EngineModel::Continuation()` is pure virtual and returns a three-tier declaration: engine-session `snapshot`, serve-layer `runner_prefix_reuse`, and `component_cache` (`cache::Adapter`). A tier is either `Yes()` or `No(reason)`; a missing reason, or `component_cache` without `snapshot`, is rejected when the model is registered (`ValidateContinuationContract`).
+  - Declarations: Qwen27B / Flash-Next yes on all three; DeepSeek snapshot + runner reuse; Gemma4, GPT-OSS, Laguna, Llama, Glimmer snapshot + runner reuse; Inkling and QwenMoe runner reuse only.
+
+### Snapshot / Prefix Reuse for More Models
+- **Llama, GPT-OSS, Laguna, Gemma4, Glimmer** gain host-memory session snapshots (KV rows, last logits, and the synced-token ledger), restored bit-identically to a cold prefill when the restore point lies on the prefill grid. The serve pool now reuses a cached prefix for these models (verified end to end: a repeated request is served fully from cache, an extended request reuses the first 2048 tokens, and outputs equal the cold run).
+- All of them inherit `ISnapshotCapable` so the capability flags always match the implementation. Glimmer splits into a plain runner (snapshot enabled) and a DFlash-draft runner (no snapshot: the primed draft state lives outside the session).
+- **Gemma4 + MTP:** the payload carries the last final-norm hidden row the MTP draft head reads, so snapshots work with an MTP head attached (refused only mid speculative round).
+- **Gemma4 4-bit KV (K8V4 etc.):** the 4-bit V grid is sensitive to prefill chunk shape, so snapshots are taken only on the prefill grid (positions that are a multiple of the chunk); a repeated request then reuses the grid prefix and recomputes the rest.
+- Llama and GPT-OSS prefill is now incremental on the canonical grid (`PrefillTarget`), so mixed and separate scheduler runs stay bit-identical.
+- Tests: `continuation_contract_test` (CPU), per-model `*_snapshot_roundtrip_test`, `gemma4_mtp_snapshot_test`, and `tests/functional/prefix_reuse_e2e.py` (private-port end-to-end check).
+
 ## v0.42.1 (2026-11-28)
 
 ### Serve Cache (Shared Layer)
@@ -69,7 +84,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## v0.40.1 (2026-11-28)
 
-### Serving, Speculative Decoding, Vision, Cache & DeltaNet Optimizations (Halogen 0.17–0.21 Parity)
+### Serving, Speculative Decoding, Vision, Cache & DeltaNet Optimizations
 - **GPU Warm-up & Turn-Boundary Stop Guard (`src/cli/serve/serve.cpp`, `text_generation_scheduler.cpp`)**:
   - Added short startup GPU warm-up (`event=gpu_warmup_completed`) after model load so first-request HIP Graph capture / lazy buffer init latency is absorbed before serving.
   - Added `<|im_start|>user` / `assistant` / `system` turn-boundary stop-sequence guard preventing hallucinated multi-turn continuation when `<think>` or tool-call output hits EOT early.
@@ -386,7 +401,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## v0.25.2 (2026-10-27)
 - **`serve llm` default changes (recommended values into the CLI)**: `--sessions` default 1→4, `--kv-quant` default f16→q8 (llm path only; tts/asr keep 1/f16; explicit `-j`/`--kv-quant` still wins). Based on gfx1151 (124G unified memory) measurements: q8 KV halves KV bytes with quality retained; sessions 4 fixes long prompts starving short requests (fairness-A degradation ratio 2950 → ~15); decode/prefill throughput unchanged (65.2→66.5, 1329→1337 tok/s); greedy output byte-identical verification passes.
-- **New `MBUFO_MTP_GATE_P` env var (default 0 = off)**: MTP speculative-chain confidence early stop — truncate the chain when a draft position's top-1 candidate probability falls below the threshold (ported from halogen 0.18.5). Measured on ROCmFP4-FAST: all thresholds 0.5–0.9 cost -26% decode TPS (this model's head has inherently low top-1 probability, so the chain is cut to 1–2 tokens while MTP overhead is still paid); hence off by default, kept as a tuning hook for future models. Verification math untouched; temp 0 output byte-identical (sha comparison passes).
+- **New `MBUFO_MTP_GATE_P` env var (default 0 = off)**: MTP speculative-chain confidence early stop — truncate the chain when a draft position's top-1 candidate probability falls below the threshold. Measured on ROCmFP4-FAST: all thresholds 0.5–0.9 cost -26% decode TPS (this model's head has inherently low top-1 probability, so the chain is cut to 1–2 tokens while MTP overhead is still paid); hence off by default, kept as a tuning hook for future models. Verification math untouched; temp 0 output byte-identical (sha comparison passes).
 ## v0.25.1 (2026-10-27)
 - **Fixed MTP speculative-decoding draft-acceptance collapse under high concurrency (root cause)**: gfx1151 concurrency benchmarking found that with MTP on, draft acceptance at batch_width>1 collapsed from ~85% single-stream to 39–49%, making concurrent decode throughput and stability lose to the upstream same-weights build. Same Q4_K_XL weights with only the binary swapped confirmed it was neither ROCmFP4 nor client-side measurement.
 - **Root cause**: `qwen38_flash_next`'s mixed-batch attention (`WmmaMixedAttention`) folded the speculative verify chain into the packed WMMA kernel; that kernel reads the mixed decode/prefill row family, whose logits differ from the single-session path the MTP draft relies on (the "chunk family noise" documented in `docs/MIXED_BATCH.md`), so target argmax and draft disagreed and rejected en masse.
