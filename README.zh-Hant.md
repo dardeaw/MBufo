@@ -38,7 +38,7 @@
 | **極限省容** | **KV 快取記憶體減半** | Blocked-Q8 快取架構讓單一 262,144 (256K) token 請求的 KV 佔用從 6.44 GB 驟降至 3.42 GB（4-bit 模式更可低至 1.81 GB）。 |
 | **全能託管** | **20 個 GGUF 模型家族**（另有 4 個 safetensors：ASR、TTS、圖像、影音） | 單一 HTTP 端口統一服務，涵蓋 Flash-Next、27B、Gemma 4、MoE 模型、Embedding 與 Reranker，支援動態熱載入與無重啟卸載。 |
 
-> §1 與 §2 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Inkling 數據（v0.39.3）與 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
+> §1 與 §2 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
 
 ---
 
@@ -112,7 +112,7 @@ MBufo 在多路負載下展現出最優異的線性擴展能力（總吞吐平�
 - **Flash-Next MTP**：併發寬度 2 / 3 / 4 下接受率維持在 **88.7% / 91.6% / 89.5%**，打破隨批次衰減的瓶頸，總吞吐達到 97 / 111 / 133 tok/s。
 - **27B DFlash2**：原生整合 Blocked-Q8 KV 快取，驗證流程直接寫入 Blocked Sidecar，保持精準一致。
 - **Gemma 4 MTP**：採用異步 GPU 草稿與單 Forward 驗證，長上下文解碼速度達 **74–86 tok/s**（`d=3` 深度下每輪平均接受 1.74–1.78 tokens）。
-- **Inkling-2-Mini DSpark**（實驗性；v0.39.3、`--think off`、`-d 5`、單 session）：coding **60.52 tok/s**（接受率 63.4%）、prose **35.67 tok/s**（30.9%），無投機解碼基礎值 **33.19 / 32.78 tok/s**。Prefill 與長上下文數字尚未重測，見 [BENCHMARKS](docs/models/inkling-2-mini/BENCHMARKS.md)。
+- **Inkling-2-Mini DSpark**：原生推測解碼，搭配 DSpark 草稿頭。
 - **Muse Glimmer DFlash**：端到端投機接受率達 **~89%**。
 
 ### Prefix RAM 快取與生產級 Session 配置
@@ -195,6 +195,8 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 - llama.cpp 批次大小：Gemma 4 與 Glimmer 為 2048，Qwen3.6 為 1024（2048 曾使測試機當機，其最佳成績可能更高），GPT-OSS 經 `llama-server` 為 8192。
 - bge-m3 單次輸入可達模型原生的 8192 token。輸入長度會按約 12% 的間隔分桶並做精確的鍵遮罩，不同長度的請求因此共用已調優的 GEMM 方案；調優結果快取在磁碟（`MBUFO_TUNE_CACHE`，默认 `~/.cache/mbufo/bge_tune_v1.txt`），新形狀的第一次請求仍需付出一次性調優時間。
 - Qwen3-Reranker：MBufo 套用該模型要求的提示模板（每篇文件約多 27% token），並且每次請求只預填一次共用的系統指令與查詢前綴，而不是每篇文件各算一次（分數完全相同）。該 llama.cpp 建置的 `/rerank` 未套用，在 8 篇相關與 40 篇無關文件的測試中，它的前 8 名裡沒有任何一篇相關文件，MBufo 則把 8 篇相關文件全排在最前。
+
+- Inkling-2-Mini（UD-Q4_K_M、h6，關閉推測解碼，經 HTTP 服務測得）：2K tokens prefill 1,325 tok/s，23K tokens 1,053 tok/s；2K 上下文 decode 31.6 tok/s。該 llama.cpp 版本無法載入其循環架構，故無 llama.cpp 對照。
 
 - EmbeddingGemma 2（BF16，文字路徑；`tools/convert/embeddinggemma2_to_gguf.py`）尚不受 llama.cpp 支援，因此沒有 llama.cpp 對照。MBufo 的向量與獨立的 PyTorch 實作一致（6 段 4 到 908 token 的文字，餘弦相似度 1.000000）。經 HTTP 服務，15 到 23 token 的請求約 10 ms，908 token 為 76 ms（11.9K tok/s）；同一節點上以 32 個 CPU 執行緒（FP32）執行的 PyTorch 實作，13 token 需要 24.7 ms，908 token 需要 364 ms（這台機器上的 PyTorch ROCm 無法執行）。
 
