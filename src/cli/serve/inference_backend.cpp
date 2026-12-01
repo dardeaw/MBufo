@@ -3642,7 +3642,8 @@ const GptOssTextRunnerState& RequireGptOssState(const TextRunnerState& state) {
   return *gptoss;
 }
 
-class GptOssTextRunner final : public HipTextModelRunner {
+class GptOssTextRunner final : public HipTextModelRunner,
+                               public ISnapshotCapable {
  public:
   // Batch contract (see TextModelRunner): serial DecodeBatch (no multi-token
   // decode); native AdvanceBatch and AdvanceBatchWithPrefillChunk (one
@@ -3963,6 +3964,12 @@ class GptOssTextRunner final : public HipTextModelRunner {
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+
+  // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
+      const TextRunnerState& state) const override {
     const auto& gptoss = RequireGptOssState(state);
     if (CheckpointPosition(state) != gptoss.session().Length())
       throw std::logic_error("GPT-OSS snapshot position does not match the computed KV length");
@@ -4182,7 +4189,8 @@ class LagunaTextRunnerSnapshot final : public TextRunnerSnapshot {
   std::size_t position;
 };
 
-class LagunaTextRunner final : public HipTextModelRunner {
+class LagunaTextRunner final : public HipTextModelRunner,
+                               public ISnapshotCapable {
  public:
   // Batch contract (see TextModelRunner): DecodeBatch is serial (no multi-token decode); AdvanceBatch and the
   // merged plain-advance + prefill chunk are native. Native means one in-order engine pass with a single host
@@ -4440,7 +4448,14 @@ class LagunaTextRunner final : public HipTextModelRunner {
     return bytes;
   }
 
-  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(const TextRunnerState& state) const override {
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+
+  // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
+      const TextRunnerState& state) const override {
     const auto& st = dynamic_cast<const LagunaTextRunnerState&>(state);
     if (st.position() != st.session().Length())
       throw std::logic_error("Laguna snapshot position does not match the computed KV length");
@@ -5372,7 +5387,8 @@ const LlamaTextRunnerState& RequireLlamaState(const TextRunnerState& state) {
   return *llama;
 }
 
-class LlamaTextRunner final : public HipTextModelRunner {
+class LlamaTextRunner final : public HipTextModelRunner,
+                              public ISnapshotCapable {
  public:
   // Batch contract (see TextModelRunner): serial DecodeBatch (no speculative decode); native AdvanceBatch and
   // AdvanceBatchWithPrefillChunk for Q8_0 weights (serial / refusing otherwise); the multi-token merged entry point is
@@ -5691,6 +5707,12 @@ class LlamaTextRunner final : public HipTextModelRunner {
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+
+  // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
       const TextRunnerState& state) const override {
     const auto& llama = RequireLlamaState(state);
     if (CheckpointPosition(state) != llama.session().Length()) {
@@ -6074,7 +6096,7 @@ const GlimmerTextRunnerState& RequireGlimmerState(
   return *glimmer;
 }
 
-class GlimmerTextRunner final : public HipTextModelRunner {
+class GlimmerTextRunner : public HipTextModelRunner {
  public:
   // Batch contract (see TextModelRunner): native DecodeBatch / AdvanceBatch / AdvanceBatchWithPrefillChunk (all
   // without a shared draft; with one they fall back to serial or refuse); the multi-token merged entry point is an
@@ -6106,14 +6128,14 @@ class GlimmerTextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = shared_draft_ == nullptr,
-                .fork = true,
+                .snapshot = false,
+                .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = shared_draft_ != nullptr,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
-                .prefix_reuse = shared_draft_ == nullptr,
+                .prefix_reuse = false,
                 .mixed_prefill_decode = shared_draft_ == nullptr,
             },
         .persistence = std::nullopt,
@@ -6543,8 +6565,39 @@ class GlimmerTextRunner final : public HipTextModelRunner {
     return RequireGlimmerState(state).position();
   }
 
-  // Plain (draft-less) sessions only: the DFlash draft keeps its own primed state, so a runner with a draft advertises
-  // no snapshot capability and the pool never asks.
+ protected:
+  static constexpr std::size_t kGlimmerMaxBatchLanes = 32;   ///< engine mixed-batch block limit
+  static constexpr std::size_t kGlimmerMaxChunkRows = 512;   ///< engine per-step row limit
+  std::shared_ptr<GlimmerModel> model_;
+  std::uint32_t max_context_;
+  std::shared_ptr<GlimmerTextRunnerState::SharedDraft> shared_draft_;  ///< non-null: DFlash speculative decode
+  std::uint32_t max_draft_tokens_{0};
+  // Turn-boundary stops from the template's turn closers.
+  std::vector<std::int32_t> turn_stops_;
+};
+
+// Plain (draft-less) Glimmer sessions: the whole computed state lives in the engine session, so it can be
+// snapshotted and forked. With a DFlash draft the primed draft state lives outside the session, so the draft runner
+// (the base class) stays snapshot-free; ValidateRunner ties the capability flags to this inheritance.
+class GlimmerSnapshotTextRunner final : public GlimmerTextRunner,
+                                         public ISnapshotCapable {
+ public:
+  using GlimmerTextRunner::GlimmerTextRunner;
+
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    auto descriptor = GlimmerTextRunner::Descriptor();
+    descriptor.capabilities.snapshot = true;
+    descriptor.capabilities.fork = true;
+    descriptor.capabilities.prefix_reuse = true;
+    return descriptor;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+
+  // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override {
     const std::size_t bytes = RequireGlimmerState(state).session().SnapshotPayloadBytes();
@@ -6552,10 +6605,9 @@ class GlimmerTextRunner final : public HipTextModelRunner {
     return bytes;
   }
 
-  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
       const TextRunnerState& state) const override {
     const auto& glimmer = RequireGlimmerState(state);
-    if (shared_draft_ != nullptr) throw std::logic_error("Glimmer snapshot is unavailable with a DFlash draft");
     if (glimmer.position() != glimmer.session().Length())
       throw std::logic_error("Glimmer snapshot position does not match the computed KV length");
     std::string error;
@@ -6577,16 +6629,6 @@ class GlimmerTextRunner final : public HipTextModelRunner {
     }
     restored.set_position(typed->position);
   }
-
- private:
-  static constexpr std::size_t kGlimmerMaxBatchLanes = 32;   ///< engine mixed-batch block limit
-  static constexpr std::size_t kGlimmerMaxChunkRows = 512;   ///< engine per-step row limit
-  std::shared_ptr<GlimmerModel> model_;
-  std::uint32_t max_context_;
-  std::shared_ptr<GlimmerTextRunnerState::SharedDraft> shared_draft_;  ///< non-null: DFlash speculative decode
-  std::uint32_t max_draft_tokens_{0};
-  // Turn-boundary stops from the template's turn closers.
-  std::vector<std::int32_t> turn_stops_;
 };
 
 constexpr std::string_view kGemma4StateAbi = "gemma4-gfx1151-state-v1";
@@ -7007,7 +7049,8 @@ const Gemma4TextRunnerState& RequireGemma4State(const TextRunnerState& state) {
   return *gemma;
 }
 
-class Gemma4TextRunner final : public HipTextModelRunner {
+class Gemma4TextRunner final : public HipTextModelRunner,
+                               public ISnapshotCapable {
  public:
   // Batch contract (see TextModelRunner): serial DecodeBatch/AdvanceBatch;
   // native merged plain-advance + prefill chunk (one layer pass carries the
@@ -7373,6 +7416,12 @@ class Gemma4TextRunner final : public HipTextModelRunner {
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+
+  // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
       const TextRunnerState& state) const override {
     const auto& gemma = RequireGemma4State(state);
     RequireSnapshotGrid(gemma.session());
@@ -8837,12 +8886,17 @@ bool InferenceBackend::load(
         sampling::TextModelPreset::kUnspecified;
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = false;
-    auto runner = std::make_shared<GlimmerTextRunner>(
-        std::move(model), max_context, std::move(shared_draft),
+    const bool plain_session = shared_draft == nullptr;
+    const std::uint32_t draft_tokens =
         // 15 draft tokens (16 verify rows = one WMMA token tile) measured best on Glimmer Q4 (mean 37.9 tok/s over six
         // prompts vs 33.4 at 7, 26.6 at 20); the CLI default of 5 is treated as "unspecified" (pass any other value to override).
         std::min<std::uint32_t>(speculative_config.max_draft_tokens == 5 ? 15u : speculative_config.max_draft_tokens,
-                                models::glimmer::kMaxDraftTokens));
+                                models::glimmer::kMaxDraftTokens);
+    std::shared_ptr<GlimmerTextRunner> runner =
+        plain_session ? std::shared_ptr<GlimmerTextRunner>(std::make_shared<GlimmerSnapshotTextRunner>(
+                            std::move(model), max_context, std::move(shared_draft), draft_tokens))
+                      : std::make_shared<GlimmerTextRunner>(std::move(model), max_context, std::move(shared_draft),
+                                                            draft_tokens);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     auto runner_pool = std::make_shared<TextRunnerPool>(
