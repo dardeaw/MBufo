@@ -22,7 +22,8 @@
 
 namespace mbufo::models::llama {
 
-class LlamaEngineSession final : public core::engine::SpeculativeSession {
+class LlamaEngineSession final : public core::engine::SpeculativeSession,
+                                 public core::engine::SnapshotCapable {
  public:
   LlamaEngineSession(std::shared_ptr<Model> model,
                      std::unique_ptr<Session> inner);
@@ -37,6 +38,11 @@ class LlamaEngineSession final : public core::engine::SpeculativeSession {
   [[nodiscard]] std::span<const float> Logits() const noexcept override;
   [[nodiscard]] std::uint32_t Length() const noexcept override;
   [[nodiscard]] std::int32_t SampleGreedy() override;
+
+  // SnapshotCapable: forwards Session::{SnapshotPayloadBytes, WriteSnapshot, RestoreFromPayload}.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes() const override;
+  [[nodiscard]] bool Snapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const override;
+  [[nodiscard]] bool RestoreSnapshot(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr) override;
 
   [[nodiscard]] bool SupportsSpeculative() const noexcept override {
     return false;

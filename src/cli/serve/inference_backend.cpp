@@ -5182,6 +5182,19 @@ class LlamaTextRunnerState final : public TextRunnerState {
   std::size_t position_{0};
 };
 
+class LlamaTextRunnerSnapshot final : public TextRunnerSnapshot {
+ public:
+  LlamaTextRunnerSnapshot(std::shared_ptr<LlamaModel> model, std::unique_ptr<models::llama::SessionSnapshot> snapshot,
+                          std::size_t position)
+      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+
+  std::shared_ptr<LlamaModel> model;
+  std::unique_ptr<models::llama::SessionSnapshot> snapshot;
+  std::size_t position;
+};
+
 LlamaTextRunnerState& RequireLlamaState(TextRunnerState& state) {
   auto* llama = dynamic_cast<LlamaTextRunnerState*>(&state);
   if (llama == nullptr) {
@@ -5228,14 +5241,14 @@ class LlamaTextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
+                .snapshot = true,
                 .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = false,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
-                .prefix_reuse = false,
+                .prefix_reuse = true,
                 .mixed_prefill_decode = model_->PackedLanesExact(),
             },
         .persistence = std::nullopt,
@@ -5500,9 +5513,46 @@ class LlamaTextRunner final : public HipTextModelRunner {
     return SelectNext(state, sampler);
   }
 
+  // The frontier the engine has actually computed: a prefill whose tail is still pending on the canonical grid has
+  // position() ahead of Length(), and a snapshot may only claim computed rows.
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
-    return RequireLlamaState(state).position();
+    const auto& llama = RequireLlamaState(state);
+    return std::min<std::size_t>(llama.position(), llama.session().Length());
+  }
+
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    const auto& llama = RequireLlamaState(state);
+    const std::size_t bytes = llama.session().SnapshotPayloadBytes();
+    if (bytes == 0) throw std::runtime_error("Llama snapshot has no computed state");
+    return bytes;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    const auto& llama = RequireLlamaState(state);
+    if (CheckpointPosition(state) != llama.session().Length()) {
+      throw std::logic_error("Llama snapshot position does not match the computed KV length");
+    }
+    std::string error;
+    auto snapshot = llama.session().SaveSnapshot(&error);
+    if (snapshot == nullptr) throw std::runtime_error("Llama snapshot failed: " + error);
+    return std::make_unique<LlamaTextRunnerSnapshot>(model_, std::move(snapshot), llama.session().Length());
+  }
+
+  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
+    const auto* llama_snapshot = dynamic_cast<const LlamaTextRunnerSnapshot*>(&snapshot);
+    if (llama_snapshot == nullptr || llama_snapshot->model.get() != model_.get() || llama_snapshot->snapshot == nullptr) {
+      throw std::invalid_argument("Llama snapshot does not belong to this model");
+    }
+    auto& restored = RequireLlamaState(state);
+    std::string error;
+    if (!restored.session().RestoreSnapshot(*llama_snapshot->snapshot, &error)) {
+      restored.set_position(0);
+      throw std::runtime_error("Llama snapshot restore failed: " + error);
+    }
+    restored.set_position(llama_snapshot->position);
   }
 
  private:

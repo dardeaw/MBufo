@@ -268,7 +268,7 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 core::engine::AttentionGeometry GemmaEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
 core::engine::ContinuationDeclaration GemmaEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
-  return {ContinuationFeature::No("GemmaEngineSession exposes no continuation snapshots; SWA ring KV and MTP draft mirror are not serialized"), ContinuationFeature::No("only session-local incremental prefix (synced_ ledger); no cache::Adapter")};
+  return {ContinuationFeature::No("GemmaEngineSession exposes no continuation snapshots; SWA ring KV and MTP draft mirror are not serialized"), ContinuationFeature::No("TextRunnerCapabilities.prefix_reuse is false; only session-local incremental prefix (synced_ ledger)"), ContinuationFeature::No("no cache::Adapter")};
 }
 
 core::engine::AttentionKernelInfo GemmaEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }

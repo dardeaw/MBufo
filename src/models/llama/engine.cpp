@@ -958,6 +958,116 @@ std::span<const float> Session::Logits() const noexcept {
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
 
+namespace {
+
+constexpr std::uint32_t kSnapshotMagic = 0x4E534C4Cu;  // "LLSN"
+constexpr std::uint32_t kSnapshotVersion = 1;
+struct SnapshotHeader {
+  std::uint32_t magic, version, length, blocked, layers, row_bytes, vocab, reserved;
+};
+static_assert(sizeof(SnapshotHeader) == 32);
+
+std::uint32_t KvRowBytes(const Config& c, bool blocked) {
+  return blocked ? (c.head_dim / 32) * 34 * c.num_kv_heads
+                 : static_cast<std::uint32_t>(c.num_kv_heads * c.head_dim * sizeof(__half));
+}
+
+bool SnapFail(std::string* error_msg, const char* what) {
+  if (error_msg != nullptr) *error_msg = what;
+  return false;
+}
+
+}  // namespace
+
+std::size_t Session::SnapshotPayloadBytes() const noexcept {
+  const auto& impl = *impl_;
+  if (impl.length == 0 || impl.host_logits.empty()) return 0;
+  const auto& c = model_->weights_->config;
+  const bool blocked = model_->options_.kv_cache_quant == "q8";
+  return sizeof(SnapshotHeader) + impl.host_logits.size() * sizeof(float) +
+         static_cast<std::size_t>(c.num_layers) * 2 * impl.length * KvRowBytes(c, blocked);
+}
+
+bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+  const auto& impl = *impl_;
+  const std::size_t total = SnapshotPayloadBytes();
+  if (total == 0) return SnapFail(error_msg, "llama session has no computed state to snapshot");
+  if (destination.size() != total) return SnapFail(error_msg, "llama snapshot destination has the wrong size");
+  const auto& c = model_->weights_->config;
+  const bool blocked = model_->options_.kv_cache_quant == "q8";
+  const std::uint32_t rb = KvRowBytes(c, blocked);
+  const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, impl.length, blocked ? 1u : 0u, c.num_layers, rb,
+                              static_cast<std::uint32_t>(impl.host_logits.size()), 0};
+  std::uint8_t* out = destination.data();
+  std::memcpy(out, &header, sizeof(header));
+  out += sizeof(header);
+  std::memcpy(out, impl.host_logits.data(), impl.host_logits.size() * sizeof(float));
+  out += impl.host_logits.size() * sizeof(float);
+  const std::size_t bytes = static_cast<std::size_t>(impl.length) * rb;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    const void* k = blocked ? static_cast<const void*>(impl.buffers.kv_bk[il]) : static_cast<const void*>(impl.buffers.kv_k[il]);
+    const void* v = blocked ? static_cast<const void*>(impl.buffers.kv_bv[il]) : static_cast<const void*>(impl.buffers.kv_v[il]);
+    if (hipMemcpy(out, k, bytes, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "llama snapshot K copy failed");
+    out += bytes;
+    if (hipMemcpy(out, v, bytes, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "llama snapshot V copy failed");
+    out += bytes;
+  }
+  return true;
+}
+
+bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg) {
+  auto& impl = *impl_;
+  const auto& c = model_->weights_->config;
+  const bool blocked = model_->options_.kv_cache_quant == "q8";
+  const std::uint32_t rb = KvRowBytes(c, blocked);
+  SnapshotHeader h{};
+  if (payload.size() < sizeof(h)) return SnapFail(error_msg, "llama snapshot payload is truncated");
+  std::memcpy(&h, payload.data(), sizeof(h));
+  if (h.magic != kSnapshotMagic || h.version != kSnapshotVersion) return SnapFail(error_msg, "llama snapshot has a bad header");
+  if (h.blocked != (blocked ? 1u : 0u) || h.layers != c.num_layers || h.row_bytes != rb)
+    return SnapFail(error_msg, "llama snapshot does not match this model or KV format");
+  if (h.length == 0 || h.length > model_->options_.max_context || h.vocab != c.vocab_size)
+    return SnapFail(error_msg, "llama snapshot length or vocabulary is out of range");
+  const std::size_t bytes = static_cast<std::size_t>(h.length) * rb;
+  const std::size_t expected = sizeof(h) + static_cast<std::size_t>(h.vocab) * sizeof(float) +
+                               static_cast<std::size_t>(c.num_layers) * 2 * bytes;
+  if (payload.size() != expected) return SnapFail(error_msg, "llama snapshot payload has the wrong size");
+  const std::uint8_t* in = payload.data() + sizeof(h);
+  std::vector<float> logits(h.vocab);
+  std::memcpy(logits.data(), in, logits.size() * sizeof(float));
+  in += logits.size() * sizeof(float);
+  // Invalidate first: a failed copy must not leave a session that looks valid at its old length.
+  impl.length = 0;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    void* k = blocked ? static_cast<void*>(impl.buffers.kv_bk[il]) : static_cast<void*>(impl.buffers.kv_k[il]);
+    void* v = blocked ? static_cast<void*>(impl.buffers.kv_bv[il]) : static_cast<void*>(impl.buffers.kv_v[il]);
+    if (hipMemcpy(k, in, bytes, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "llama restore K copy failed");
+    in += bytes;
+    if (hipMemcpy(v, in, bytes, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "llama restore V copy failed");
+    in += bytes;
+  }
+  impl.host_logits = std::move(logits);
+  impl.length = h.length;
+  return true;
+}
+
+std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(std::string* error_msg) const {
+  const std::size_t total = SnapshotPayloadBytes();
+  if (total == 0) {
+    (void)SnapFail(error_msg, "llama session has no computed state to snapshot");
+    return nullptr;
+  }
+  std::unique_ptr<SessionSnapshot> snapshot(new SessionSnapshot());
+  snapshot->payload_.resize(total);
+  if (!WriteSnapshot(snapshot->payload_, error_msg)) return nullptr;
+  snapshot->length_ = impl_->length;
+  return snapshot;
+}
+
+bool Session::RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg) {
+  return RestoreFromPayload(snapshot.payload_, error_msg);
+}
+
 std::int32_t Session::SampleGreedy() {
   auto& impl = *impl_;
   core::compute::gemm::Argmax(impl.logits, impl.argmax_scratch,
