@@ -82,6 +82,7 @@ class Model final : public std::enable_shared_from_this<Model> {
   friend class Session;
 };
 
+class SessionSnapshot;
 class Session final {
  public:
   ~Session();
@@ -98,6 +99,14 @@ class Session final {
   [[nodiscard]] std::span<const float> Logits() const noexcept;
   [[nodiscard]] std::uint32_t Length() const noexcept;
   [[nodiscard]] std::int32_t SampleGreedy();
+
+  /// Snapshot of the computed state: header + token history + last logits + KV rows [0, Length()) of every layer
+  /// (F16 planes, copied as stored). SnapshotPayloadBytes() is 0 when nothing is computed.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes() const noexcept;
+  [[nodiscard]] bool WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr);
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg = nullptr);
 
   /// Rows one prefill step may carry (Forward splits longer inputs into steps of this size).
   [[nodiscard]] static constexpr std::size_t MaxChunkTokens() noexcept { return 512; }
@@ -181,6 +190,19 @@ class Session final {
   std::vector<std::int32_t> history_;
 
   friend class Model;
+};
+
+/// Immutable host copy of one session's computed state (see Session::WriteSnapshot).
+class SessionSnapshot final {
+ public:
+  [[nodiscard]] std::size_t SizeBytes() const noexcept { return payload_.size(); }
+  [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
+
+ private:
+  SessionSnapshot() = default;
+  friend class Session;
+  std::vector<std::uint8_t> payload_;
+  std::uint32_t length_{0};
 };
 
 }  // namespace mbufo::models::laguna

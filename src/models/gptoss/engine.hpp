@@ -26,6 +26,7 @@ struct ModelOptions {
 };
 
 class Session;
+class SessionSnapshot;
 
 /// One hipHostRegister-pinned GGUF mapping for zero-copy weight access
 /// (GPTOSS_ZERO_COPY=1). The Model owns the reader (mmap) plus one
@@ -145,6 +146,22 @@ class Session final {
   [[nodiscard]] std::uint32_t Length() const noexcept;
   [[nodiscard]] std::int32_t SampleGreedy();
 
+  /// Forwards prompt[offset, prompt.size()) on top of the retained prefix (`offset` must equal Length(), or be 0 for a
+  /// restart: Extend(prompt, 0) == Sync(prompt)). Pieces end at multiples of MaxChunkTokens() so a continuation from a
+  /// grid boundary is bit-identical to a cold Sync.
+  [[nodiscard]] bool Extend(std::span<const std::int32_t> prompt, std::size_t offset, std::string* error_msg = nullptr);
+  /// How far the engine may compute when the serving layer has consumed `reported` prompt tokens: the last grid
+  /// boundary at or before it (everything once the prompt is complete); the remainder stays pending.
+  [[nodiscard]] static std::size_t PrefillTarget(std::size_t reported, std::size_t prompt_size) noexcept;
+
+  /// Snapshot of the computed state: header + last logits + KV rows [0, Length()) of every layer, copied as stored
+  /// (F16 planes or blocked-Q8 rows), so a restore is bit-exact. SnapshotPayloadBytes() is 0 when nothing is computed.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes() const noexcept;
+  [[nodiscard]] bool WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr);
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg = nullptr);
+
  private:
   Session(std::shared_ptr<Model> model);
 
@@ -163,6 +180,19 @@ class Session final {
   std::unique_ptr<Impl> impl_;
 
   friend class Model;
+};
+
+/// Immutable host copy of one session's computed state (see Session::WriteSnapshot).
+class SessionSnapshot final {
+ public:
+  [[nodiscard]] std::size_t SizeBytes() const noexcept { return payload_.size(); }
+  [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
+
+ private:
+  SessionSnapshot() = default;
+  friend class Session;
+  std::vector<std::uint8_t> payload_;
+  std::uint32_t length_{0};
 };
 
 }  // namespace mbufo::models::gptoss

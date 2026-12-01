@@ -3606,6 +3606,19 @@ class GptOssTextRunnerState final : public TextRunnerState {
   std::size_t position_{0};
 };
 
+class GptOssTextRunnerSnapshot final : public TextRunnerSnapshot {
+ public:
+  GptOssTextRunnerSnapshot(std::shared_ptr<GptOssModel> model, std::unique_ptr<models::gptoss::SessionSnapshot> snapshot,
+                           std::size_t position)
+      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+
+  std::shared_ptr<GptOssModel> model;
+  std::unique_ptr<models::gptoss::SessionSnapshot> snapshot;
+  std::size_t position;
+};
+
 GptOssTextRunnerState& RequireGptOssState(TextRunnerState& state) {
   auto* gptoss = dynamic_cast<GptOssTextRunnerState*>(&state);
   if (gptoss == nullptr) {
@@ -3741,14 +3754,14 @@ class GptOssTextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
+                .snapshot = true,
                 .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = false,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
-                .prefix_reuse = false,
+                .prefix_reuse = true,
                 .mixed_prefill_decode = true,
             },
         .persistence = std::nullopt,
@@ -3862,11 +3875,19 @@ class GptOssTextRunner final : public HipTextModelRunner {
     if (next_position > max_context_) {
       throw std::runtime_error("GPT-OSS prompt exceeds the served context");
     }
-    const auto prefix = GptOssEngineTokens(prompt.first(next_position));
-    std::string error;
-    if (!gptoss.session().Sync(prefix, &error)) {
-      gptoss.set_position(0);
-      throw std::runtime_error("GPT-OSS prefill failed: " + error);
+    // Incremental on the engine's canonical grid: forward only up to the last grid boundary at or before the consumed
+    // position (everything once the prompt is complete) on top of the retained rows, so the pieces never depend on the
+    // scheduler's budget slicing and a restored snapshot is continued instead of recomputed.
+    const std::size_t computed_from = offset == 0 ? 0 : gptoss.session().Length();
+    const std::size_t computed_to =
+        std::max(computed_from, std::size_t{GptOssSession::PrefillTarget(next_position, prompt.size())});
+    if (computed_to > computed_from) {
+      const auto prefix = GptOssEngineTokens(prompt.first(computed_to));
+      std::string error;
+      if (!gptoss.session().Extend(prefix, computed_from, &error)) {
+        gptoss.set_position(0);
+        throw std::runtime_error("GPT-OSS prefill failed: " + error);
+      }
     }
     gptoss.set_position(next_position);
     return {
@@ -3919,9 +3940,42 @@ class GptOssTextRunner final : public HipTextModelRunner {
     return SelectNext(state, sampler);
   }
 
+  // The frontier the engine has actually computed (a pending prefill tail leaves position() ahead of Length()).
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
-    return RequireGptOssState(state).position();
+    const auto& gptoss = RequireGptOssState(state);
+    return std::min<std::size_t>(gptoss.position(), gptoss.session().Length());
+  }
+
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    const std::size_t bytes = RequireGptOssState(state).session().SnapshotPayloadBytes();
+    if (bytes == 0) throw std::runtime_error("GPT-OSS snapshot has no computed state");
+    return bytes;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    const auto& gptoss = RequireGptOssState(state);
+    if (CheckpointPosition(state) != gptoss.session().Length())
+      throw std::logic_error("GPT-OSS snapshot position does not match the computed KV length");
+    std::string error;
+    auto snapshot = gptoss.session().SaveSnapshot(&error);
+    if (snapshot == nullptr) throw std::runtime_error("GPT-OSS snapshot failed: " + error);
+    return std::make_unique<GptOssTextRunnerSnapshot>(model_, std::move(snapshot), gptoss.session().Length());
+  }
+
+  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
+    const auto* typed = dynamic_cast<const GptOssTextRunnerSnapshot*>(&snapshot);
+    if (typed == nullptr || typed->model.get() != model_.get() || typed->snapshot == nullptr)
+      throw std::invalid_argument("GPT-OSS snapshot does not belong to this model");
+    auto& restored = RequireGptOssState(state);
+    std::string error;
+    if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
+      restored.set_position(0);
+      throw std::runtime_error("GPT-OSS snapshot restore failed: " + error);
+    }
+    restored.set_position(typed->position);
   }
 
  private:
@@ -4108,6 +4162,19 @@ class LagunaTextRunnerState final : public TextRunnerState {
   std::size_t position_{0};
 };
 
+class LagunaTextRunnerSnapshot final : public TextRunnerSnapshot {
+ public:
+  LagunaTextRunnerSnapshot(std::shared_ptr<LagunaModel> model, std::unique_ptr<models::laguna::SessionSnapshot> snapshot,
+                           std::size_t position)
+      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+
+  std::shared_ptr<LagunaModel> model;
+  std::unique_ptr<models::laguna::SessionSnapshot> snapshot;
+  std::size_t position;
+};
+
 class LagunaTextRunner final : public HipTextModelRunner {
  public:
   // Batch contract (see TextModelRunner): DecodeBatch is serial (no multi-token decode); AdvanceBatch and the
@@ -4223,14 +4290,14 @@ class LagunaTextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
+                .snapshot = true,
                 .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = false,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
-                .prefix_reuse = false,
+                .prefix_reuse = true,
                 .mixed_prefill_decode = true,
             },
         .persistence = std::nullopt,
@@ -4358,6 +4425,35 @@ class LagunaTextRunner final : public HipTextModelRunner {
   }
   [[nodiscard]] std::size_t CheckpointPosition(const TextRunnerState& state) const override {
     return dynamic_cast<const LagunaTextRunnerState&>(state).position();
+  }
+
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(const TextRunnerState& state) const override {
+    const std::size_t bytes = dynamic_cast<const LagunaTextRunnerState&>(state).session().SnapshotPayloadBytes();
+    if (bytes == 0) throw std::runtime_error("Laguna snapshot has no computed state");
+    return bytes;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(const TextRunnerState& state) const override {
+    const auto& st = dynamic_cast<const LagunaTextRunnerState&>(state);
+    if (st.position() != st.session().Length())
+      throw std::logic_error("Laguna snapshot position does not match the computed KV length");
+    std::string err;
+    auto snapshot = st.session().SaveSnapshot(&err);
+    if (snapshot == nullptr) throw std::runtime_error("Laguna snapshot failed: " + err);
+    return std::make_unique<LagunaTextRunnerSnapshot>(model_, std::move(snapshot), st.session().Length());
+  }
+
+  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
+    const auto* typed = dynamic_cast<const LagunaTextRunnerSnapshot*>(&snapshot);
+    if (typed == nullptr || typed->model.get() != model_.get() || typed->snapshot == nullptr)
+      throw std::invalid_argument("Laguna snapshot does not belong to this model");
+    auto& st = dynamic_cast<LagunaTextRunnerState&>(state);
+    std::string err;
+    if (!st.session().RestoreSnapshot(*typed->snapshot, &err)) {
+      st.set_position(0);
+      throw std::runtime_error("Laguna snapshot restore failed: " + err);
+    }
+    st.set_position(typed->position);
   }
  private:
   std::shared_ptr<LagunaModel> model_;

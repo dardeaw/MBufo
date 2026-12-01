@@ -51,6 +51,26 @@ std::int32_t GptossEngineSession::SampleGreedy() {
   return inner_->SampleGreedy();
 }
 
+std::size_t GptossEngineSession::SnapshotPayloadBytes() const {
+  return inner_ == nullptr ? 0 : inner_->SnapshotPayloadBytes();
+}
+
+bool GptossEngineSession::Snapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "session is closed";
+    return false;
+  }
+  return inner_->WriteSnapshot(destination, error_msg);
+}
+
+bool GptossEngineSession::RestoreSnapshot(std::span<const std::uint8_t> payload, std::string* error_msg) {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "session is closed";
+    return false;
+  }
+  return inner_->RestoreFromPayload(payload, error_msg);
+}
+
 bool GptossEngineSession::DecodeStep(std::uint32_t max_draft_tokens,
                                      core::engine::DecodeOutcome* outcome,
                                      std::string* error_msg) {
@@ -180,7 +200,7 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 core::engine::AttentionGeometry GptossEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
 core::engine::ContinuationDeclaration GptossEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
-  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("TextRunnerCapabilities.prefix_reuse is false"), ContinuationFeature::No("no cache::Adapter")};
+  return {ContinuationFeature::Yes(), ContinuationFeature::Yes(), ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
 }
 
 core::engine::AttentionKernelInfo GptossEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }
