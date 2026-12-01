@@ -230,7 +230,7 @@ if (ENGINE_ENABLE_HIP)
     ${HIPCUB_INCLUDE_DIR}
     ${ROCPRIM_INCLUDE_DIR}
     ${ROCWMMA_INCLUDE_DIR})
-  target_link_libraries(mbufo_core_gemm PUBLIC hip::host roc::hipblaslt)
+  target_link_libraries(mbufo_core_gemm PUBLIC hip::host roc::hipblaslt roc::hipblas)
 endif()
 
 add_library(mbufo_diagnostics STATIC
