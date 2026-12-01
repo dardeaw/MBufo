@@ -905,6 +905,115 @@ std::uint32_t Session::Length() const noexcept {
   return static_cast<std::uint32_t>(history_.size());
 }
 
+namespace {
+
+constexpr std::uint32_t kSnapshotMagic = 0x4E474C4Cu;  // "LLGN"
+constexpr std::uint32_t kSnapshotVersion = 1;
+struct SnapshotHeader {
+  std::uint32_t magic, version, length, layers, row_bytes, vocab, reserved0, reserved1;
+};
+static_assert(sizeof(SnapshotHeader) == 32);
+
+std::uint32_t KvRowBytes(const LagunaConfig& c) {
+  return static_cast<std::uint32_t>(c.num_kv_heads * c.head_dim * sizeof(__half));
+}
+
+bool SnapFail(std::string* error_msg, const char* what) {
+  if (error_msg != nullptr) *error_msg = what;
+  return false;
+}
+
+}  // namespace
+
+// The session owns a non-blocking stream, so every copy runs on it and is awaited before returning.
+std::size_t Session::SnapshotPayloadBytes() const noexcept {
+  if (history_.empty() || host_logits_.empty()) return 0;
+  const auto& c = model_->weights_->config;
+  return sizeof(SnapshotHeader) + history_.size() * sizeof(std::int32_t) + host_logits_.size() * sizeof(float) +
+         static_cast<std::size_t>(c.num_layers) * 2 * history_.size() * KvRowBytes(c);
+}
+
+bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+  const std::size_t total = SnapshotPayloadBytes();
+  if (total == 0) return SnapFail(error_msg, "session has no computed state to snapshot");
+  if (destination.size() != total) return SnapFail(error_msg, "snapshot destination has the wrong size");
+  const auto& c = model_->weights_->config;
+  const std::uint32_t rb = KvRowBytes(c);
+  const std::uint32_t length = static_cast<std::uint32_t>(history_.size());
+  if (stream_ != nullptr && hipStreamSynchronize(stream_) != hipSuccess) return SnapFail(error_msg, "snapshot stream sync failed");
+  const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, length, c.num_layers, rb,
+                              static_cast<std::uint32_t>(host_logits_.size()), 0, 0};
+  std::uint8_t* out = destination.data();
+  std::memcpy(out, &header, sizeof(header));
+  out += sizeof(header);
+  std::memcpy(out, history_.data(), history_.size() * sizeof(std::int32_t));
+  out += history_.size() * sizeof(std::int32_t);
+  std::memcpy(out, host_logits_.data(), host_logits_.size() * sizeof(float));
+  out += host_logits_.size() * sizeof(float);
+  const std::size_t bytes = static_cast<std::size_t>(length) * rb;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (hipMemcpyAsync(out, k_cache_[il], bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return SnapFail(error_msg, "snapshot K copy failed");
+    out += bytes;
+    if (hipMemcpyAsync(out, v_cache_[il], bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return SnapFail(error_msg, "snapshot V copy failed");
+    out += bytes;
+  }
+  if (hipStreamSynchronize(stream_) != hipSuccess) return SnapFail(error_msg, "snapshot copy did not complete");
+  return true;
+}
+
+bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg) {
+  const auto& c = model_->weights_->config;
+  const std::uint32_t rb = KvRowBytes(c);
+  SnapshotHeader h{};
+  if (payload.size() < sizeof(h)) return SnapFail(error_msg, "snapshot payload is truncated");
+  std::memcpy(&h, payload.data(), sizeof(h));
+  if (h.magic != kSnapshotMagic || h.version != kSnapshotVersion) return SnapFail(error_msg, "snapshot has a bad header");
+  if (h.layers != c.num_layers || h.row_bytes != rb) return SnapFail(error_msg, "snapshot does not match this model");
+  if (h.length == 0 || h.length > model_->MaxContext() || h.vocab != c.vocab_size)
+    return SnapFail(error_msg, "snapshot length or vocabulary is out of range");
+  const std::size_t bytes = static_cast<std::size_t>(h.length) * rb;
+  const std::size_t expected = sizeof(h) + static_cast<std::size_t>(h.length) * sizeof(std::int32_t) +
+                               static_cast<std::size_t>(h.vocab) * sizeof(float) +
+                               static_cast<std::size_t>(c.num_layers) * 2 * bytes;
+  if (payload.size() != expected) return SnapFail(error_msg, "snapshot payload has the wrong size");
+  const std::uint8_t* in = payload.data() + sizeof(h);
+  std::vector<std::int32_t> history(h.length);
+  std::memcpy(history.data(), in, history.size() * sizeof(std::int32_t));
+  in += history.size() * sizeof(std::int32_t);
+  std::vector<float> logits(h.vocab);
+  std::memcpy(logits.data(), in, logits.size() * sizeof(float));
+  in += logits.size() * sizeof(float);
+  if (hipStreamSynchronize(stream_) != hipSuccess) return SnapFail(error_msg, "restore stream sync failed");
+  history_.clear();  // a failed copy must not leave a session that looks valid at its old length
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (hipMemcpyAsync(k_cache_[il], in, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return SnapFail(error_msg, "restore K copy failed");
+    in += bytes;
+    if (hipMemcpyAsync(v_cache_[il], in, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return SnapFail(error_msg, "restore V copy failed");
+    in += bytes;
+  }
+  if (hipStreamSynchronize(stream_) != hipSuccess) return SnapFail(error_msg, "restore copy did not complete");
+  host_logits_ = std::move(logits);
+  history_ = std::move(history);
+  return true;
+}
+
+std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(std::string* error_msg) const {
+  const std::size_t total = SnapshotPayloadBytes();
+  if (total == 0) {
+    (void)SnapFail(error_msg, "session has no computed state to snapshot");
+    return nullptr;
+  }
+  std::unique_ptr<SessionSnapshot> snapshot(new SessionSnapshot());
+  snapshot->payload_.resize(total);
+  if (!WriteSnapshot(snapshot->payload_, error_msg)) return nullptr;
+  snapshot->length_ = static_cast<std::uint32_t>(history_.size());
+  return snapshot;
+}
+
+bool Session::RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg) {
+  return RestoreFromPayload(snapshot.payload_, error_msg);
+}
+
 std::int32_t Session::SampleGreedy() {
   return kernels::Argmax(d_logits_, model_->VocabSize(), d_argmax_, stream_);
 }

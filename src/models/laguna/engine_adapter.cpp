@@ -35,6 +35,26 @@ std::int32_t LagunaEngineSession::SampleGreedy() {
   return inner_->SampleGreedy();
 }
 
+std::size_t LagunaEngineSession::SnapshotPayloadBytes() const {
+  return inner_ == nullptr ? 0 : inner_->SnapshotPayloadBytes();
+}
+
+bool LagunaEngineSession::Snapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "session is closed";
+    return false;
+  }
+  return inner_->WriteSnapshot(destination, error_msg);
+}
+
+bool LagunaEngineSession::RestoreSnapshot(std::span<const std::uint8_t> payload, std::string* error_msg) {
+  if (inner_ == nullptr) {
+    if (error_msg != nullptr) *error_msg = "session is closed";
+    return false;
+  }
+  return inner_->RestoreFromPayload(payload, error_msg);
+}
+
 bool LagunaEngineSession::DecodeStep(std::uint32_t,
                                      core::engine::DecodeOutcome* outcome,
                                      std::string* error_msg) {
@@ -104,7 +124,7 @@ core::engine::AttentionGeometry LagunaEngineModel::AttentionGeometryInfo() const
 
 core::engine::ContinuationDeclaration LagunaEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
-  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("TextRunnerCapabilities.prefix_reuse is false"), ContinuationFeature::No("no cache::Adapter")};
+  return {ContinuationFeature::Yes(), ContinuationFeature::Yes(), ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
 }
 
 core::engine::AttentionKernelInfo LagunaEngineModel::AttentionKernelsInfo() const {

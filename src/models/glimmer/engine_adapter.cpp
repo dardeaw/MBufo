@@ -197,7 +197,7 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 core::engine::AttentionGeometry GlimmerEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
 core::engine::ContinuationDeclaration GlimmerEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
-  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("TextRunnerCapabilities.prefix_reuse is false"), ContinuationFeature::No("no cache::Adapter")};
+  return {ContinuationFeature::No("not implemented: Sync-only prefill, and the DFlash draft needs its tapped-layer features captured with the KV"), ContinuationFeature::No("TextRunnerCapabilities.prefix_reuse is false"), ContinuationFeature::No("no cache::Adapter")};
 }
 
 core::engine::AttentionKernelInfo GlimmerEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }

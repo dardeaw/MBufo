@@ -553,6 +553,7 @@ if (BUILD_TESTING)
   add_subdirectory(tests/models/glimmer)
   add_subdirectory(tests/models/gptoss)
   add_subdirectory(tests/models/llama)
+  add_subdirectory(tests/models/snapshot)
   mbufo_qwen3_asr_register_tests()
   mbufo_qwen_image_21_register_tests()
 
