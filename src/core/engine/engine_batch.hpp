@@ -186,6 +186,10 @@ class EngineRegistry {
         if (!report.ok()) problem = "engine '" + std::string(name) + "' violates the attention contract: " + report.problems.front();
       }
     }
+    if (problem.empty()) {
+      const ContinuationContractReport report = ValidateContinuationContract(model->Continuation());
+      if (!report.ok()) problem = "engine '" + std::string(name) + "' violates the continuation contract: " + report.problems.front();
+    }
     if (!problem.empty()) {
       if (error_msg != nullptr) *error_msg = problem;
       return nullptr;

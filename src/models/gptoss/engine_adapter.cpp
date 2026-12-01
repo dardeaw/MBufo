@@ -178,6 +178,11 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 }
 
 core::engine::AttentionGeometry GptossEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
+core::engine::ContinuationDeclaration GptossEngineModel::Continuation() const {
+  using core::engine::ContinuationFeature;
+  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("no cache::Adapter")};
+}
+
 core::engine::AttentionKernelInfo GptossEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }
 
 std::string GptossEngineModel::ModelName() const {

@@ -63,6 +63,7 @@ class InklingEngineModel final : public core::engine::EngineModel,
 
   [[nodiscard]] core::engine::AttentionGeometry AttentionGeometryInfo() const override;
   [[nodiscard]] core::engine::AttentionKernelInfo AttentionKernelsInfo() const override;
+  [[nodiscard]] core::engine::ContinuationDeclaration Continuation() const override;
   [[nodiscard]] core::engine::MoeGeometry MoeGeometryInfo() const override;
   [[nodiscard]] core::engine::MoeKernelInfo MoeKernelsInfo() const override;
 

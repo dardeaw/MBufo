@@ -195,6 +195,11 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 }
 
 core::engine::AttentionGeometry GlimmerEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
+core::engine::ContinuationDeclaration GlimmerEngineModel::Continuation() const {
+  using core::engine::ContinuationFeature;
+  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("no cache::Adapter")};
+}
+
 core::engine::AttentionKernelInfo GlimmerEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }
 
 std::string GlimmerEngineModel::ModelName() const {

@@ -292,6 +292,7 @@ add_library(mbufo_core STATIC
   src/core/engine/engine_registry.cpp
   src/core/engine/moe_contract.cpp
   src/core/engine/attention_contract.cpp
+  src/core/engine/continuation_contract.cpp
 )
 target_include_directories(mbufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_compile_definitions(mbufo_core PRIVATE
@@ -749,6 +750,11 @@ if (BUILD_TESTING)
   target_link_libraries(sampling_test PRIVATE mbufo_core)
   add_test(NAME sampling_test COMMAND sampling_test)
   set_tests_properties(sampling_test PROPERTIES LABELS "cpu;sampling")
+
+  add_executable(continuation_contract_test tests/core/continuation_contract_test.cpp)
+  target_link_libraries(continuation_contract_test PRIVATE mbufo_core)
+  add_test(NAME continuation_contract_test COMMAND continuation_contract_test)
+  set_tests_properties(continuation_contract_test PROPERTIES LABELS "cpu;contract")
 
   add_executable(draft_registry_test tests/core/test_draft_registry.cpp)
   target_link_libraries(draft_registry_test PRIVATE mbufo_core)
