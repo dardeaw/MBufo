@@ -3,6 +3,91 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.42.1 (2026-11-28)
+
+### Serve Cache (Shared Layer)
+- **Unified deferred disk persistence hook across all models** (`src/cli/serve/text_model_runner.cpp`):
+  - Added `PendingDiskSave` + `QueueDiskSave()` / `FlushPendingDiskSaves()` on `TextRunnerPool::Request::Impl`.
+  - Both `FinishPromptSnapshot()` and `CaptureBoundarySnapshot()` now enqueue `ContinuationDiskStore::CaptureReservation` (preserving queue-capacity preflight accounting) and defer `disk_store->SaveAsync(...)` until `TextRunnerPool::Request::Commit()`, matching `ComponentTextCache::Lease::Commit()`.
+  - Cancelled/aborted requests drop queued saves cleanly without NVMe I/O. Every snapshot-capable model (`Inkling`, `DeepSeek`, `Gemma4`, `Qwen`, `Glimmer`, `Laguna`, `Llama`) now benefits automatically with zero model-specific code.
+
+## v0.42.0 (2026-11-28)
+
+### Serve Cache & Prefill
+- **Defer disk cache persistence until `Commit()`** (`src/cli/serve/component_text_cache.cpp`):
+  - Memory snapshot admission in `PublishComponentSnapshot` stays immediate, while `PersistenceQueue::Persist()` is deferred to `ComponentTextCache::Lease::Commit()` after generation completes.
+  - Eliminates `--cache-disk` contention during prefill and decode without sacrificing disk persistence.
+- **Deduplicate `stable` vs `prompt` snapshots within 32 tokens** (`src/cli/serve/text_model_runner.cpp`):
+  - In `AdvancePromptTarget()`, when `fallback_position > 0` and `prompt.size() - fallback_position <= 32`, skip capturing a second full-state snapshot for the trailing framing tokens.
+  - Raises live `serve` 4K prefill (`ROCmFP4-FAST-v2q8k` + `Q8 KV` + `MTP` + `--cache-disk`) to `1703.2 tok/s` (`captures=2`).
+
+## v0.41.3 (2026-11-28)
+
+### Serve Cache
+- **Preserve full prefill chunks across grid checkpoints** (`src/cli/serve/component_text_cache.cpp`):
+  - Filtered out non-required `splits_pass` grid checkpoints in `ComponentTextCache::Lease::PlannedCaptures` so a 4K prompt is no longer cut into two ~2K chunks (`2048` + remainder) on 4096-chunk models like `Qwen3.8-Flash-Next`.
+  - Raises live `serve` 4K prefill (`ROCmFP4-FAST-v2q8k` + `Q8 KV` + `MTP` + `--cache-disk`) from `1611.1` to `1669.4 tok/s` (`chunks=1`).
+
+## v0.41.2 (2026-11-28)
+
+### Qwen3.8-Flash-Next
+- **Q8 KV prefill regression fix** (`src/models/qwen38_flash_next/kernels/rocm/executor.cpp`):
+  - Bypassed `AttentionQ8Gemm` (`kQ8Out=true` instantiation of `DenseF16GEMMKernel`, which `rocprofv3` measured at 327.2 ms vs <42 ms for the F16 epilogue across 24 calls at 3.88K tokens) in favor of `Dense` + `PrepareAttentionKv`.
+  - Restores Q8 KV `serve` prefill parity with FP16 KV (+130–136 tok/s on `ROCmFP4-FAST-v2q8k` MTP, ~1611–1669 tok/s vs ~1483–1536 tok/s).
+
+## v0.41.1 (2026-11-28)
+
+### Inkling
+- **Cross-request prompt cache snapshots (`ISnapshotCapable`)** (`src/models/inkling/dspark.{hpp,hip}`, `src/models/inkling/engine.{hpp,cpp}`, `src/cli/serve/inference_backend.cpp`):
+  - Added `DsparkSession::Snapshot` and `inkling::SessionSnapshot` (`SnapshotBytes`, `SaveSnapshot`, `RestoreSnapshot`) with `hipHostMalloc` pinned staging buffers so full KV, SConv, and DSpark state survive session eviction.
+  - Wired `InklingTextRunner` to `ISnapshotCapable` (`.snapshot = true`, `.fork = true`) and implemented `Snapshot` -> `CaptureSnapshot`, `SnapshotPayloadBytes`, and `RestoreOrFork`.
+  - Fixed `GptOssTextRunner::Descriptor()` back to `.snapshot = false, .fork = false`.
+- **Fast load (`ParallelForTasks`)** (`src/models/inkling/engine.cpp`):
+  - Parallelized `ConvertLoadTimeFormats` using `::mbufo::quant::ParallelForTasks(..., 16)` (cuts `Inkling-2-Mini` load time from ~125s to ~13.8s).
+- **Checkpoint position contract fix** (`src/cli/serve/inference_backend.cpp`):
+  - Changed `InklingTextRunner::CheckpointPosition`, `SnapshotPayloadBytes`, and `CaptureSnapshot` to use `st.position()` instead of `session().CheckpointLength()`, resolving the `DecodeStep` NVI speculative position mismatch when `frontier_active_` is set.
+
+## v0.41.0 (2026-11-28) (OOP contract Phase 1: Tasks 1-4)
+
+### Refactoring (compile-time / startup enforcement, behavior-preserving)
+- **Task 1 — `DecodeStep` NVI gate** (`src/cli/serve/text_model_runner.*`, `inference_backend.cpp`):
+  - `TextModelRunner::DecodeStep` is now `final`; constrained requests (grammar constraint, reasoning budget, forced token, constraint mask) fall back to single-token `SelectNext`+`Advance` unless a runner opts in via `SupportsConstrainedSpeculative()` (default `false`).
+  - Six runners override `DecodeSpeculativeImpl` instead of `DecodeStep`.
+  - Fixed: Glimmer double `sampler.Accept` (repetition-penalty corruption); Inkling `position += block.size()` off-by-1 on stop break (now `selections.size()`); NVI position contract check (committed count vs actual advance).
+- **Task 4 — shared parallel helper + SWA contract** (`src/core/quant/parallel.hpp`, `src/core/engine/attention_contract.*`):
+  - New `ParallelForTasks` converging the ad-hoc jthread/thread pools; Inkling `CopyMappedRegion` uses it (behavior-preserving).
+  Follow-ups converge the remaining pools onto it (NPU `PackMatrixKN` x3, Qwen `CopyMappedWeights`, Laguna `CopyMappedRegion`).
+  - New `ValidateChunkAgainstWindow`; Inkling `Session::Init` enforces `kChunk(512) < sliding_window(1024)` at load.
+- **Task 2 — snapshot capability contract** (`text_model_runner.hpp`, `ValidateRunner`):
+  - New `ISnapshotCapable` pure interface (serve layer); DeepSeek inherits it (`Snapshot` -> `CaptureSnapshot`).
+  - `ValidateRunner` rejects snapshot/fork capability drift at startup. `PinnedStagingBuffer` resolved as reuse of existing `HostAllocations` (no new class).
+- **Task 3 — Sync prefix contract** (`src/core/engine/engine_backend.hpp`):
+  - Nine-engine comment fix; new `SyncPrefix` + `ClassifySyncPrefix` shared helper (extend-vs-reset policy). Inkling `Session::Sync` already conforms.
+
+### Tests
+- New `oop_contract_test` (`tests/core/oop_contract_test.cpp`, labels `cpu;core;oop`): covers `ParallelForTasks`, `ValidateChunkAgainstWindow`, `ClassifySyncPrefix`.
+
+## v0.40.1 (2026-11-28)
+
+### Serving, Speculative Decoding, Vision, Cache & DeltaNet Optimizations (Halogen 0.17–0.21 Parity)
+- **GPU Warm-up & Turn-Boundary Stop Guard (`src/cli/serve/serve.cpp`, `text_generation_scheduler.cpp`)**:
+  - Added short startup GPU warm-up (`event=gpu_warmup_completed`) after model load so first-request HIP Graph capture / lazy buffer init latency is absorbed before serving.
+  - Added `<|im_start|>user` / `assistant` / `system` turn-boundary stop-sequence guard preventing hallucinated multi-turn continuation when `<think>` or tool-call output hits EOT early.
+- **Grammar / Schema-Forced Drafter (`src/core/json_constraint.*`, `src/core/sampling.*`, `src/models/qwen38_flash_next/engine.cpp`)**:
+  - Host constraint state machine injects up to 8 deterministic single-candidate tokens directly into the speculative draft batch, skipping draft-model steps for deterministic JSON syntax (`draft_n=105 accepted=92`, `TG=56.0 tok/s`).
+- **Smart Prompt Lookup (`src/core/speculative/prompt_lookup.hpp`, `src/models/qwen38_flash_next/engine.cpp`)**:
+  - Added `NormalizeToolPromptText` (line-number prefix stripping + JSON `
+`/`"`/`\`/`	` un-escaping) and a non-ABI-breaking shadow n-gram index built once at prefill (`lookup_accepted=807/868` 93.0% on line-numbered code rewrite, `303/327` 92.7% on JSON-escaped tool output, `92.4–93.3 tok/s` decode).
+- **End-of-Reply RAM Auto-Cache & Long-Conversation Anti-Eviction (`src/cli/serve/component_text_cache.cpp`, `component_cache_metrics.hpp`, `src/cache/retention.*`)**:
+  - Automatically captures a non-pinned, RAM-only (`persist=false`, `cache->budget / 2` single-slot cap) continuation checkpoint at reply completion so follow-up turns hit cached replies even after GPU `LiveFrontier` slots are flushed (`305/329` cached tokens, `140.9 ms` TTFT).
+  - Replaced pure request-count LRU eviction with work-vs-length protection (`work_tokens_` vs `checkpoint->Boundary()`), preserving a 58.8K-token conversation in 4 GiB RAM cache across 30 intervening short requests (`ttft_ms` `55619.7 ms` → `128.5 ms`).
+- **Qwen Vision Encoder WMMA FlashAttention (`src/models/qwen/vision/encoder.hip`)**:
+  - Replaced tiled `hipblasGemmStridedBatchedEx` + `Softmax` + `AttentionRows` with a fused `gfx1151` `FlashAttentionWmma` kernel (`__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32`, register online softmax, `uint4` coalesced K/V loads), cutting `1280×1280` (`6400` patches) vision encoding from `2796.7 ms` to `873.81 ms` (**3.20x speedup**).
+- **MTP Depth Tuning, Q4_0 MTP Experts & FP16 DeltaNet Recurrent State (`src/models/qwen38_flash_next/`)**:
+  - Benchmarked `-d 5` vs `-d 7` and `MBUFO_MTP_GATE_P`: retained `-d 5` (`54.72` vs `53.76 tok/s`).
+  - Added load-time `Q8_0` → `Q4_0` conversion for MTP routed experts (`MBUFO_MTP_Q4_EXPS=1` default), saving `1,194 MiB` VRAM (`77,055` → `75,861 MiB`) at `55.70 tok/s` aggregate decode.
+  - Reduced Gated DeltaNet `kRecurrent` state from FP32 to FP16 (`__half`) with FP32 register accumulation (`cache_snapshot_bytes` `~279` → `221.9 MB`) and bumped `state_abi` / `ContinuationMetadata` version (`2` → `3`) for clean disk-cache rebuild.
+
 ## v0.40.0 (2026-11-28)
 
 ### Added (merged prefill+decode for every runner that can keep bit-identity; see `docs/MIXED_BATCH.md`)

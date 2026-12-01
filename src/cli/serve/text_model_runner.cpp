@@ -266,6 +266,27 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
     throw std::invalid_argument(
         "text runner fork capability requires snapshot support");
   }
+  // OOP Task 2: snapshot/fork capability must match the implementation.
+  // Native runners inherit ISnapshotCapable; component-cache runners
+  // (UsesComponentCache) snapshot through the component adapter instead.
+  // A hand-filled bool that drifts from the implementation fails fast here
+  // at startup instead of misbehaving mid-request.
+  {
+    const bool native_snapshot =
+        dynamic_cast<const ISnapshotCapable*>(runner.get()) != nullptr;
+    const bool component_snapshot = runner->UsesComponentCache();
+    if ((descriptor.capabilities.snapshot || descriptor.capabilities.fork) &&
+        !native_snapshot && !component_snapshot) {
+      throw std::invalid_argument(
+          "text runner advertises snapshot/fork but implements neither "
+          "ISnapshotCapable nor the component-cache snapshot path");
+    }
+    if (native_snapshot && !descriptor.capabilities.snapshot) {
+      throw std::invalid_argument(
+          "text runner implements ISnapshotCapable but does not advertise "
+          "snapshot support");
+    }
+  }
   if (descriptor.persistence.has_value()) {
     if (!descriptor.capabilities.snapshot || !descriptor.capabilities.fork) {
       throw std::invalid_argument(
@@ -560,6 +581,60 @@ void TextModelRunner::SerialAdvanceBatch(
 }
 
 TextDecodeStep TextModelRunner::DecodeStep(
+    TextRunnerState& state, std::size_t max_tokens,
+    sampling::SamplerState& sampler) const {
+  if (max_tokens == 0) {
+    throw std::invalid_argument(
+        "text runner decode step budget must be at least one token");
+  }
+  // NVI gate: speculative decode is only valid for unconstrained greedy
+  // sampling. Any grammar constraint, reasoning budget, forced token or
+  // constraint mask forces the single-token path, which samples exactly one
+  // token through the sampler and advances once. Runners whose speculative
+  // loop fully verifies against the sampler constraint opt in via
+  // SupportsConstrainedSpeculative().
+  const bool greedy = sampler.config().can_use_unmodified_argmax();
+  const bool constrained = sampler.ForcedToken().has_value() || !greedy ||
+                           sampler.config().constraint != nullptr ||
+                           sampler.config().reasoning_budget != nullptr ||
+                           sampler.NeedsConstraintMask();
+  if (constrained && !SupportsConstrainedSpeculative()) {
+    return DecodeSingleStep(state, sampler);
+  }
+  const std::size_t position_before = CheckpointPosition(state);
+  TextDecodeStep step = DecodeSpeculativeImpl(state, max_tokens, sampler);
+  // Contract check: committed selections must match executed position
+  // advance exactly (catches block.size() vs selections.size() off-by-1).
+  const std::size_t position_after = CheckpointPosition(state);
+  if (position_after != position_before + step.selections.size() &&
+      !(step.stop && position_after >= position_before)) {
+    throw std::runtime_error(
+        "text runner speculative step position mismatch: position advanced by " +
+        std::to_string(position_after - position_before) + " for " +
+        std::to_string(step.selections.size()) + " committed tokens");
+  }
+  return step;
+}
+
+TextDecodeStep TextModelRunner::DecodeSingleStep(
+    TextRunnerState& state, sampling::SamplerState& sampler) const {
+  auto selection = SelectNext(state, sampler);
+  if (selection.stop) {
+    return {
+        .selections = {},
+        .draft_tokens = 0,
+        .draft_accepted_tokens = 0,
+        .stop = true,
+    };
+  }
+  const TextRunnerToken token = selection.token;
+  Advance(state, token);
+  return {
+      .selections = {std::move(selection)},
+  };
+}
+
+TextDecodeStep TextModelRunner::DecodeSpeculativeImpl(
     TextRunnerState& state, std::size_t max_tokens,
     sampling::SamplerState& sampler) const {
   if (max_tokens == 0) {
@@ -978,10 +1053,15 @@ struct TextRunnerPool::Request::Impl {
       snapshot_tokens.assign(prompt.begin(),
                              prompt.begin() + stable_prefix_position);
       stable_prefix_position = 0;
+      prompt_snapshot_attempted = false;
+    } else if (fallback_position > 0 &&
+               prompt.size() - fallback_position <= 32) {
+      snapshot_tokens = prompt;
+      prompt_snapshot_attempted = true;
     } else {
       snapshot_tokens = prompt;
+      prompt_snapshot_attempted = false;
     }
-    prompt_snapshot_attempted = false;
   }
 
   void StartPromptSnapshot(bool wait) noexcept {
@@ -1112,19 +1192,10 @@ struct TextRunnerPool::Request::Impl {
         lease.restored_from_disk() &&
         lease.cached_tokens() == snapshot_tokens.size();
     if (disk_store && !already_persisted) {
-      const auto started = std::chrono::steady_clock::now();
-      try {
-        const auto identity = InputIdentity(snapshot_tokens.size());
-        snapshot_metrics.disk_queued_bytes += disk_store->SaveAsync(
-            runner, snapshot_tokens, prompt_snapshot,
-            {identity.begin(), identity.end()}, std::move(disk_capture));
-      } catch (...) {
-        // Earlier checkpoints may already be queued.
-      }
-      snapshot_metrics.disk_enqueue_ms +=
-          std::chrono::duration<double, std::milli>(
-              std::chrono::steady_clock::now() - started)
-              .count();
+      const auto identity = InputIdentity(snapshot_tokens.size());
+      QueueDiskSave(snapshot_tokens, prompt_snapshot,
+                    {identity.begin(), identity.end()}, std::move(disk_capture),
+                    false);
     }
     disk_capture.reset();
     if (!retain_snapshot)
@@ -1212,14 +1283,9 @@ struct TextRunnerPool::Request::Impl {
       // A RAM checkpoint and a learned disk boundary can coincide. Share the
       // immutable copy instead of reading the same device state twice.
       if (snapshot && persistence) {
-        const auto saved = disk_store->SaveAsync(
-            runner, {prefix.begin(), prefix.end()}, std::move(snapshot),
-            {identity.begin(), identity.end()}, std::move(persistence),
-            /*shared_prefix=*/true);
-        if (saved != 0) {
-          ++snapshot_metrics.shared_prefix_snapshots;
-          snapshot_metrics.shared_prefix_bytes += saved;
-        }
+        QueueDiskSave({prefix.begin(), prefix.end()}, std::move(snapshot),
+                      {identity.begin(), identity.end()},
+                      std::move(persistence), true);
       }
     } catch (...) {
       failed = true;
@@ -1283,7 +1349,60 @@ struct TextRunnerPool::Request::Impl {
   std::size_t snapshot_bytes{0};
   bool retain_snapshot{false};
   std::chrono::steady_clock::time_point snapshot_start;
+  struct PendingDiskSave {
+    std::vector<TextRunnerToken> tokens;
+    std::shared_ptr<const TextRunnerSnapshot> snapshot;
+    std::vector<std::uint8_t> identity;
+    std::unique_ptr<ContinuationDiskStore::CaptureReservation> reservation;
+    bool shared_prefix{false};
+  };
+  void QueueDiskSave(
+      std::vector<TextRunnerToken> tokens,
+      std::shared_ptr<const TextRunnerSnapshot> snapshot,
+      std::vector<std::uint8_t> identity,
+      std::unique_ptr<ContinuationDiskStore::CaptureReservation> reservation,
+      bool shared_prefix) {
+    pending_disk_saves.push_back(PendingDiskSave{
+        .tokens = std::move(tokens),
+        .snapshot = std::move(snapshot),
+        .identity = std::move(identity),
+        .reservation = std::move(reservation),
+        .shared_prefix = shared_prefix,
+    });
+  }
+  void FlushPendingDiskSaves() noexcept {
+    if (!disk_store || pending_disk_saves.empty()) {
+      pending_disk_saves.clear();
+      return;
+    }
+    for (auto& pending : pending_disk_saves) {
+      const auto started = std::chrono::steady_clock::now();
+      try {
+        const auto saved = disk_store->SaveAsync(
+            runner, std::move(pending.tokens), std::move(pending.snapshot),
+            std::move(pending.identity), std::move(pending.reservation),
+            pending.shared_prefix);
+        if (pending.shared_prefix) {
+          if (saved != 0) {
+            ++snapshot_metrics.shared_prefix_snapshots;
+            snapshot_metrics.shared_prefix_bytes += saved;
+          }
+        } else {
+          snapshot_metrics.disk_queued_bytes += saved;
+        }
+      } catch (...) {
+      }
+      if (!pending.shared_prefix) {
+        snapshot_metrics.disk_enqueue_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started)
+                .count();
+      }
+    }
+    pending_disk_saves.clear();
+  }
   std::unique_ptr<ContinuationDiskStore::CaptureReservation> disk_capture;
+  std::vector<PendingDiskSave> pending_disk_saves;
   std::future<std::unique_ptr<TextRunnerSnapshot>> snapshot_future;
 };
 
@@ -2187,6 +2306,7 @@ TextRunnerPool::Request::CommitMetrics TextRunnerPool::Request::Commit() {
   }
   checkpoint.resize(position);
   if (capabilities.snapshot && capabilities.fork) {
+    impl_->FlushPendingDiskSaves();
     CommitMetrics metrics = impl_->snapshot_metrics;
     metrics.snapshot_bytes += impl_->lease.Commit(
         std::move(impl_->snapshot_tokens), std::move(impl_->prompt_snapshot),

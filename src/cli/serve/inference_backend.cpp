@@ -1459,12 +1459,12 @@ public:
     return SelectNext(state, sampler);
   }
 
-  [[nodiscard]] TextDecodeStep DecodeStep(
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
     auto& qwen = RequireQwenState(state);
     if (!qwen.speculative()) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      return DecodeSingleStep(state, sampler);
     }
     return qwen.DecodeSpeculative(max_tokens, sampler);
   }
@@ -1933,7 +1933,8 @@ const DeepSeekTextRunnerState& RequireDeepSeekState(
   return *deepseek;
 }
 
-class DeepSeekTextRunner final : public HipTextModelRunner {
+class DeepSeekTextRunner final : public HipTextModelRunner,
+                                  public ISnapshotCapable {
 public:
   // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch below; no merged prefill+decode.
   MBUFO_RUNNER_NO_MIXED_BATCH();
@@ -1973,8 +1974,8 @@ public:
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = true,
-                .fork = true,
+                .snapshot = false,
+                .fork = false,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = dspark,
@@ -2250,11 +2251,11 @@ public:
     };
   }
 
-  [[nodiscard]] TextDecodeStep DecodeStep(
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
     if (!use_dspark_) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      return DecodeSingleStep(state, sampler);
     }
     if (max_tokens == 0) {
       throw std::invalid_argument(
@@ -2477,6 +2478,12 @@ public:
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+
+  // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
       const TextRunnerState& state) const override {
     const auto& deepseek = RequireDeepSeekState(state);
     std::string error;
@@ -3058,11 +3065,11 @@ public:
     return SelectNext(state, sampler);
   }
 
-  [[nodiscard]] TextDecodeStep DecodeStep(
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
     if (!use_mtp_ || max_tokens == 1) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      return DecodeSingleStep(state, sampler);
     }
     if (max_tokens == 0) {
       throw std::invalid_argument(
@@ -4696,6 +4703,25 @@ void LogInklingTemplateSource(const InklingModel& model) {
   Logger::Info("loader", "event=inkling_template source=" + source);
 }
 
+class InklingTextRunnerSnapshot final : public TextRunnerSnapshot {
+ public:
+  InklingTextRunnerSnapshot(
+      std::shared_ptr<InklingModel> model,
+      std::unique_ptr<models::inkling::SessionSnapshot> snapshot,
+      std::size_t position)
+      : model(std::move(model)),
+        snapshot(std::move(snapshot)),
+        position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept {
+    return snapshot ? snapshot->PayloadBytes() : 0;
+  }
+
+  std::shared_ptr<InklingModel> model;
+  std::unique_ptr<models::inkling::SessionSnapshot> snapshot;
+  std::size_t position{0};
+};
+
 class InklingTextRunnerState final : public TextRunnerState {
  public:
   explicit InklingTextRunnerState(const std::shared_ptr<InklingModel>& model) {
@@ -4724,7 +4750,8 @@ class InklingTextRunnerState final : public TextRunnerState {
   bool gen_started_{false};
 };
 
-class InklingTextRunner final : public HipTextModelRunner {
+class InklingTextRunner final : public HipTextModelRunner,
+                                public ISnapshotCapable {
  public:
   // Batch contract (see TextModelRunner): DecodeBatch is serial; AdvanceBatch and the merged plain-advance +
   // prefill chunk are native when the runner has no DSpark draft. Native means one in-order engine pass on one
@@ -4854,8 +4881,8 @@ class InklingTextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
+                .snapshot = true,
+                .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = use_dspark(),
@@ -5161,7 +5188,7 @@ class InklingTextRunner final : public HipTextModelRunner {
     }
     st.set_position(st.position() + 1);
   }
-  [[nodiscard]] TextDecodeStep DecodeStep(
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
     const bool greedy = sampler.config().can_use_unmodified_argmax();
@@ -5170,13 +5197,13 @@ class InklingTextRunner final : public HipTextModelRunner {
         sampler.config().constraint != nullptr ||
         sampler.config().reasoning_budget != nullptr ||
         sampler.NeedsConstraintMask()) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      return DecodeSingleStep(state, sampler);
     }
     auto& st = dynamic_cast<InklingTextRunnerState&>(state);
     EnsureGeneration(st);
     if (st.position() >= max_context_) return {.stop = true};
     if (GuardAction(st, sampler) != Guard::kNone) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      return DecodeSingleStep(state, sampler);
     }
     // Rounds stop committing after a message end so the guard can steer it.
     const bool guarded = structure_guard_ && st.stop_at_eos() &&
@@ -5223,7 +5250,7 @@ class InklingTextRunner final : public HipTextModelRunner {
           .piece = model_->Decode(std::span<const std::int32_t>(&tok, 1)),
       });
     }
-    st.set_position(st.position() + block.size());
+    st.set_position(st.position() + step.selections.size());
     step.stop = stop;
     return step;
   }
@@ -5232,7 +5259,45 @@ class InklingTextRunner final : public HipTextModelRunner {
     return SelectNext(state, sampler);
   }
   [[nodiscard]] std::size_t CheckpointPosition(const TextRunnerState& state) const override {
-    return dynamic_cast<const InklingTextRunnerState&>(state).session().CheckpointLength();
+    return dynamic_cast<const InklingTextRunnerState&>(state).position();
+  }
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    const auto& st = dynamic_cast<const InklingTextRunnerState&>(state);
+    return st.session().SnapshotBytes(static_cast<std::uint32_t>(st.position()));
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
+      const TextRunnerState& state) const override {
+    const auto& st = dynamic_cast<const InklingTextRunnerState&>(state);
+    const auto pos = static_cast<std::uint32_t>(st.position());
+    std::string error;
+    auto snap = st.session().SaveSnapshot(pos, &error);
+    if (!snap) {
+      throw std::runtime_error("Inkling snapshot failed: " + error);
+    }
+    return std::make_unique<InklingTextRunnerSnapshot>(
+        model_, std::move(snap), pos);
+  }
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override {
+    const auto* inkling_snap =
+        dynamic_cast<const InklingTextRunnerSnapshot*>(&snapshot);
+    if (inkling_snap == nullptr || inkling_snap->model != model_ ||
+        !inkling_snap->snapshot) {
+      throw std::invalid_argument(
+          "Inkling snapshot does not belong to this model");
+    }
+    auto& st = dynamic_cast<InklingTextRunnerState&>(state);
+    st.reset_generation();
+    std::string error;
+    if (!st.session().RestoreSnapshot(*inkling_snap->snapshot, &error)) {
+      throw std::runtime_error("Inkling snapshot restore failed: " + error);
+    }
+    st.set_position(inkling_snap->position);
   }
  private:
   std::int32_t tok_end_message_{-1};
@@ -6256,7 +6321,7 @@ class GlimmerTextRunner final : public HipTextModelRunner {
   // token. The last committed token stays "pending" (committed but not yet forwarded) and anchors the next round, so the
   // verify batch [pending, drafts...] is the only target forward per round. Any other request (sampling, penalties,
   // grammar) decodes plainly through the base step.
-  [[nodiscard]] TextDecodeStep DecodeStep(TextRunnerState& state, std::size_t max_tokens,
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(TextRunnerState& state, std::size_t max_tokens,
                                           sampling::SamplerState& sampler) const override {
     if (max_tokens == 0) {
       throw std::invalid_argument("text runner decode step budget must be at least one token");
@@ -6265,7 +6330,7 @@ class GlimmerTextRunner final : public HipTextModelRunner {
     const bool speculate = shared_draft_ != nullptr && glimmer.speculative_enabled() && glimmer.speculative_primed() &&
                            sampler.config().can_use_unmodified_argmax() && !sampler.ForcedToken().has_value() &&
                            sampler.config().constraint == nullptr && !sampler.NeedsConstraintMask();
-    if (!speculate) return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    if (!speculate) return DecodeSingleStep(state, sampler);
     TextDecodeStep result;
     if (glimmer.position() >= max_context_) {
       result.stop = true;
@@ -6294,9 +6359,11 @@ class GlimmerTextRunner final : public HipTextModelRunner {
         result.stop = true;
         continue;
       }
+      // NVI contract: never sampler.Accept here; the pool accepts each
+      // published selection exactly once (double Accept corrupts the
+      // repetition penalty window).
       result.selections.push_back(TextDecodeSelection{
           .stop = false, .token = static_cast<TextRunnerToken>(token), .piece = DecodeToken(token)});
-      sampler.Accept(static_cast<sampling::TokenId>(token));
     }
     glimmer.set_speculative_pending(true);
     glimmer.set_position(glimmer.committed().size());
@@ -7225,14 +7292,14 @@ class Gemma4TextRunner final : public HipTextModelRunner {
   // falls back to the single-token base path. The pool Accepts published
   // selections into the sampler itself, so this override advances only the
   // engine and the state position.
-  [[nodiscard]] TextDecodeStep DecodeStep(
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
     if (!use_mtp() || sampler.ForcedToken().has_value() ||
         !sampler.config().can_use_unmodified_argmax() ||
         sampler.config().constraint != nullptr ||
         sampler.NeedsConstraintMask()) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      return DecodeSingleStep(state, sampler);
     }
     if (max_tokens == 0) {
       throw std::invalid_argument(
