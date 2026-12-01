@@ -24,6 +24,7 @@ struct ModelOptions {
 };
 
 class Session;
+class SessionSnapshot;
 class GemmaMtpDraftBackend;
 struct GemmaTargetVerify;
 
@@ -151,6 +152,15 @@ public:
   [[nodiscard]] std::uint32_t Length() const noexcept;
   [[nodiscard]] std::int32_t SampleGreedy() const;
 
+  /// Snapshot of the computed state: header + per-layer KV layout + synced-token ledger + last logits row + KV rows
+  /// [0, Length()) of every layer that owns a cache (F16 planes or blocked rows, copied as stored). Not available (0
+  /// bytes) while an MTP draft head is attached, mid speculative round, or with nothing computed.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes() const noexcept;
+  [[nodiscard]] bool WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr);
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(std::string* error_msg = nullptr) const;
+  [[nodiscard]] bool RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg = nullptr);
+
 private:
   Session(std::shared_ptr<Model> model);
 
@@ -195,6 +205,19 @@ private:
                                     std::uint32_t accepted,
                                     std::uint32_t old_length,
                                     std::vector<std::int32_t>* out);
+};
+
+/// Immutable host copy of one session's computed state (see Session::WriteSnapshot).
+class SessionSnapshot final {
+ public:
+  [[nodiscard]] std::size_t SizeBytes() const noexcept { return payload_.size(); }
+  [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
+
+ private:
+  SessionSnapshot() = default;
+  friend class Session;
+  std::vector<std::uint8_t> payload_;
+  std::uint32_t length_{0};
 };
 
 }  // namespace mbufo::models::gemma4
