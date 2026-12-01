@@ -36,9 +36,9 @@
 | --- | --- | --- |
 | **極速響應** | **短請求 TTFT 0.7 秒** | 具備防飢餓公平調度機制，短請求即便遭遇 25 萬 token 超長 Prefill 併發，首字延遲仍穩定壓在 0.7 秒內，保證輸出位元精確無失真。 |
 | **極限省容** | **KV 快取記憶體減半** | Blocked-Q8 快取架構讓單一 262,144 (256K) token 請求的 KV 佔用從 6.44 GB 驟降至 3.42 GB（4-bit 模式更可低至 1.81 GB）。 |
-| **全能託管** | **23 個 GGUF 模型家族** | 單一 HTTP 端口統一服務，涵蓋 Flash-Next、27B、Gemma 4、MoE 模型、Embedding 與 Reranker，支援動態熱載入與無重啟卸載。 |
+| **全能託管** | **20 個 GGUF 模型家族**（另有 4 個 safetensors：ASR、TTS、圖像、影音） | 單一 HTTP 端口統一服務，涵蓋 Flash-Next、27B、Gemma 4、MoE 模型、Embedding 與 Reranker，支援動態熱載入與無重啟卸載。 |
 
-> §1 與 §2 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。
+> §1 與 §2 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Inkling 數據（v0.39.3）與 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
 
 ---
 
@@ -112,7 +112,7 @@ MBufo 在多路負載下展現出最優異的線性擴展能力（總吞吐平�
 - **Flash-Next MTP**：併發寬度 2 / 3 / 4 下接受率維持在 **88.7% / 91.6% / 89.5%**，打破隨批次衰減的瓶頸，總吞吐達到 97 / 111 / 133 tok/s。
 - **27B DFlash2**：原生整合 Blocked-Q8 KV 快取，驗證流程直接寫入 Blocked Sidecar，保持精準一致。
 - **Gemma 4 MTP**：採用異步 GPU 草稿與單 Forward 驗證，長上下文解碼速度達 **74–86 tok/s**（`d=3` 深度下每輪平均接受 1.74–1.78 tokens）。
-- **Inkling-2-Mini DSpark**：Loop-MoE（`h6-lbf16-UD-Q4_K_M`）+ Vision（`mmproj-BF16`），NeoX-RoPE RNN/GRU Markov 草稿頭、WMMA Split-K 驗證與零重算 `sconv` 快照；`h6-lbf16` + `dspark-BF16`（`-d 5`）於 4K/16K/30K/60K 達 **50.9 / 47.3 / 43.5 / 34.9 tok/s**（接受率 65.8%–75.4%）。
+- **Inkling-2-Mini DSpark**（實驗性；v0.39.3、`--think off`、`-d 5`、單 session）：coding **60.52 tok/s**（接受率 63.4%）、prose **35.67 tok/s**（30.9%），無投機解碼基礎值 **33.19 / 32.78 tok/s**。Prefill 與長上下文數字尚未重測，見 [BENCHMARKS](docs/models/inkling-2-mini/BENCHMARKS.md)。
 - **Muse Glimmer DFlash**：端到端投機接受率達 **~89%**。
 
 ### Prefix RAM 快取與生產級 Session 配置
@@ -204,7 +204,7 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 
 ### 支援的模型家族
 
-透過內建多模型路由器，單一 HTTP 端口即可統一調度：上方 22 個 GPU 家族，下方分隔線起 9 個 NPU 項目：
+透過內建多模型路由器，單一 HTTP 端口即可統一調度：上方 20 個 GGUF 家族與 4 個 safetensors 家族（ASR、TTS、圖像、影音），下方分隔線起 9 個 NPU 項目：
 
 | 模型 | 參數量 | 投機草稿支援 | 特性與架構亮點 |
 | --- | --- | --- | --- |

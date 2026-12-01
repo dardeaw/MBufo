@@ -37,9 +37,9 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 | --- | --- | --- |
 | **Instant Response** | **Short-request TTFT 0.7 s** | An anti-starvation fairness scheduler guarantees that short queries arriving during massive 250K-token prefill batches begin generating in 0.7 seconds with bit-exact greedy outputs. |
 | **Memory Efficiency** | **KV memory cut by ~50%** | The Blocked-Q8 cache holds a 262,144-token session in just 3.42 GB (compared to 6.44 GB for F16), with 4-bit value/key options reaching down to 1.81 GB. |
-| **Unified Serving** | **23 GGUF model families** | A single HTTP port dynamically hosts and routes chat models, MoE, embeddings, and cross-encoders with zero-downtime hot swapping. |
+| **Unified Serving** | **20 GGUF model families** (+4 safetensors: ASR, TTS, image, audiovisual) | A single HTTP port dynamically hosts and routes chat models, MoE, embeddings, and cross-encoders with zero-downtime hot swapping. |
 
-> Figures in §1 and §2 other than the llama.cpp comparison (mixed batch, fairness, the engine comparison under load, int8 WMMA) come from earlier releases and are documented in `docs/MIXED_BATCH.md` and `docs/KV-V4.md`. The llama.cpp comparison and the Benchmarks section were measured again for this release.
+> Figures in §1 and §2 other than the llama.cpp comparison (mixed batch, fairness, the engine comparison under load, int8 WMMA) come from earlier releases and are documented in `docs/MIXED_BATCH.md` and `docs/KV-V4.md`. The llama.cpp comparison and the Benchmarks section were measured again for this release. The Inkling figures (v0.39.3) and the Flash-Next Q8 KV prefill figures (v0.41.2: about 1,611–1,669 tok/s) come from the CHANGELOG entries of those releases and were not re-measured for this README.
 
 ---
 
@@ -114,7 +114,7 @@ Coordinated through a unified Draft Registry across model families:
 - **27B DFlash2**: Fully compatible with Blocked-Q8 KV cache, writing directly to blocked sidecars with bit-exact continuity.
 - **Gemma 4 MTP**: Async-GPU drafting with single-forward verification delivers **74–86 tok/s** decode at long contexts (`d=3` yields 1.74–1.78 accepted tokens/round).
 - **Muse Glimmer DFlash**: Sustained end-to-end acceptance rate of **~89%**.
-- **Inkling-2-Mini DSpark**: Loop-MoE (`h6-lbf16-UD-Q4_K_M`) + Vision (`mmproj-BF16`) with NeoX-RoPE RNN/GRU Markov head, WMMA Split-K verify & zero-rerun `sconv` snapshots; `h6-lbf16` + `dspark-BF16` (`-d 5`): **50.9 / 47.3 / 43.5 / 34.9 tok/s** at 4K/16K/30K/60K (65.8%–75.4% acc).
+- **Inkling-2-Mini DSpark** (experimental; v0.39.3, `--think off`, `-d 5`, single session): coding **60.52 tok/s** (63.4% acc.), prose **35.67 tok/s** (30.9% acc.), versus **33.19 / 32.78 tok/s** without speculative decoding. Prefill and long-context figures have not been re-measured; see [BENCHMARKS](docs/models/inkling-2-mini/BENCHMARKS.md).
 
 ### Prefix RAM Cache & Production Session Profiles
 
@@ -205,7 +205,7 @@ Notes:
 
 ### Supported Model Families
 
-A single HTTP port hosts and routes across all supported families — 23 GPU families first, then 9 NPU entries below the separator line:
+A single HTTP port hosts and routes across all supported families — 20 GGUF families and 4 safetensors families (ASR, TTS, image, audiovisual) first, then 9 NPU entries below the separator line:
 
 Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md).
 
@@ -456,7 +456,7 @@ For container configurations and system tuning, refer to the [upstream build gui
 
 ---
 
-readme-en-ptr## License & Credits
+## License & Credits
 
 Upstream gufo is licensed under the MIT License. Notices for adapted code and dependencies are maintained in [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and `licenses/`.
 
