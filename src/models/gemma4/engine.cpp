@@ -1593,6 +1593,11 @@ std::vector<SnapshotLayer> SnapshotLayers(const I& impl, std::uint32_t num_layer
 
 }  // namespace
 
+std::uint32_t Session::SnapshotGrid() const noexcept {
+  const auto& options = model_->options_;
+  return (KvKey4Bit(options) || KvValue4Bit(options)) ? MaxChunkTokens() : 1u;
+}
+
 std::size_t Session::SnapshotPayloadBytes() const noexcept {
   const auto& impl = *impl_;
   if (impl.length == 0 || impl.mtp != nullptr || impl.has_pending_cur) return 0;
