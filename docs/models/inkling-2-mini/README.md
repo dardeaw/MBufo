@@ -7,8 +7,7 @@ on Linux gfx1151 (Strix Halo): prefill, 3-pass loop execution with fused
 message gates, per-head dynamic short-convolution, Top-8 MoE, and single-stream
 decoding. Model code lives in
 [`src/models/inkling`](../../../src/models/inkling).
-Status is **experimental**: text chat works end to end; long prompts are
-supported via chunked prefill.
+Text chat works end to end; long prompts are supported via chunked prefill.
 
 ## Model acquisition
 
