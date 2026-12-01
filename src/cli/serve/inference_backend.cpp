@@ -5979,6 +5979,19 @@ class GlimmerTextRunnerState final : public TextRunnerState {
   bool spec_pending_{false};
 };
 
+class GlimmerTextRunnerSnapshot final : public TextRunnerSnapshot {
+ public:
+  GlimmerTextRunnerSnapshot(std::shared_ptr<GlimmerModel> model, std::unique_ptr<models::glimmer::SessionSnapshot> snapshot,
+                            std::size_t position)
+      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+
+  std::shared_ptr<GlimmerModel> model;
+  std::unique_ptr<models::glimmer::SessionSnapshot> snapshot;
+  std::size_t position;
+};
+
 GlimmerTextRunnerState& RequireGlimmerState(TextRunnerState& state) {
   auto* glimmer = dynamic_cast<GlimmerTextRunnerState*>(&state);
   if (glimmer == nullptr) {
@@ -6028,14 +6041,14 @@ class GlimmerTextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
+                .snapshot = shared_draft_ == nullptr,
+                .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = shared_draft_ != nullptr,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
-                .prefix_reuse = false,
+                .prefix_reuse = shared_draft_ == nullptr,
                 .mixed_prefill_decode = shared_draft_ == nullptr,
             },
         .persistence = std::nullopt,
@@ -6461,6 +6474,41 @@ class GlimmerTextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireGlimmerState(state).position();
+  }
+
+  // Plain (draft-less) sessions only: the DFlash draft keeps its own primed state, so a runner with a draft advertises
+  // no snapshot capability and the pool never asks.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    const std::size_t bytes = RequireGlimmerState(state).session().SnapshotPayloadBytes();
+    if (bytes == 0) throw std::runtime_error("Glimmer snapshot has no snapshotable state");
+    return bytes;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    const auto& glimmer = RequireGlimmerState(state);
+    if (shared_draft_ != nullptr) throw std::logic_error("Glimmer snapshot is unavailable with a DFlash draft");
+    if (glimmer.position() != glimmer.session().Length())
+      throw std::logic_error("Glimmer snapshot position does not match the computed KV length");
+    std::string error;
+    auto snapshot = glimmer.session().SaveSnapshot(&error);
+    if (snapshot == nullptr) throw std::runtime_error("Glimmer snapshot failed: " + error);
+    return std::make_unique<GlimmerTextRunnerSnapshot>(model_, std::move(snapshot), glimmer.session().Length());
+  }
+
+  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
+    const auto* typed = dynamic_cast<const GlimmerTextRunnerSnapshot*>(&snapshot);
+    if (typed == nullptr || typed->model.get() != model_.get() || typed->snapshot == nullptr)
+      throw std::invalid_argument("Glimmer snapshot does not belong to this model");
+    auto& restored = RequireGlimmerState(state);
+    std::string error;
+    restored.ResetSpeculative();
+    if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
+      restored.set_position(0);
+      throw std::runtime_error("Glimmer snapshot restore failed: " + error);
+    }
+    restored.set_position(typed->position);
   }
 
  private:
@@ -6984,14 +7032,14 @@ class Gemma4TextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = !use_mtp(),
+                .snapshot = true,
                 .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = use_mtp(),
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 0,
-                .prefix_reuse = !use_mtp(),
+                .prefix_reuse = true,
                 .mixed_prefill_decode = !use_mtp(),
             },
         .persistence = std::nullopt,
