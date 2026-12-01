@@ -6,6 +6,8 @@ build `inkling-engine` (Q8 dense path). Dates are 2026-11-24 unless noted.
 
 ## Throughput
 
+> **Superseded (older build, 2026-11-24).** The table below predates the DSpark and loop-MoE work (`kChunk=512` since, decode 33–60 tok/s per README and CHANGELOG v0.39.3). Prefill and TTFT have not been re-measured on the current build; do not quote these rows as current.
+
 | Test | Prompt | Decode | Result |
 | --- | --- | --- | --- |
 | Prefill (PP) | ~1176 tokens | 1 token | 166 tok/s (TTFT 7.1s) |

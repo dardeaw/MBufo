@@ -24,8 +24,8 @@ installation, and server startup do not download this model.
 
 The h6-lbf16-UD-Q4_K_M file contains zero Q4_K blocks: 40x NVFP4 experts
 (blk.0-19, ~10.68GB) plus 154x Q8_0 / F32 / BF32 tensors. The engine converts
-NVFP4 experts once at load time and runs the dense path in Q8 (load ~105s,
-~30GB VRAM). The F16 variant needs ~38GB and does not fit alongside the
+NVFP4 experts once at load time and runs the dense path in Q8 (load ~14s since v0.41.1,
+was ~125s; ~30GB VRAM, not re-measured). The F16 variant needs ~38GB and does not fit alongside the
 desktop session, so Q8 is the only supported load path.
 
 ## Serve
