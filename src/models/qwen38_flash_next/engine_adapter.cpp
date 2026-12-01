@@ -470,6 +470,11 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 }
 
 core::engine::AttentionGeometry FlashNextEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
+core::engine::ContinuationDeclaration FlashNextEngineModel::Continuation() const {
+  using core::engine::ContinuationFeature;
+  return {ContinuationFeature::Yes(), ContinuationFeature::Yes()};
+}
+
 core::engine::AttentionKernelInfo FlashNextEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }
 
 std::string FlashNextEngineModel::ModelName() const {

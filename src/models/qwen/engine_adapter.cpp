@@ -633,6 +633,11 @@ core::engine::AttentionKernelInfo DescribeQwenAttentionKernels() {
 }
 
 core::engine::AttentionGeometry Qwen27BEngineModel::AttentionGeometryInfo() const { return DescribeQwenAttentionGeometry(*model_); }
+core::engine::ContinuationDeclaration Qwen27BEngineModel::Continuation() const {
+  using core::engine::ContinuationFeature;
+  return {ContinuationFeature::Yes(), ContinuationFeature::Yes()};
+}
+
 core::engine::AttentionKernelInfo Qwen27BEngineModel::AttentionKernelsInfo() const { return DescribeQwenAttentionKernels(); }
 
 std::string Qwen27BEngineModel::ModelName() const { return model_path_; }
@@ -692,6 +697,11 @@ std::uint32_t QwenMoeEngineModel::MaxContext() const noexcept { return inner_->M
 std::size_t QwenMoeEngineModel::ResidentBytes() const noexcept { return inner_->ResidentBytes(); }
 
 core::engine::AttentionGeometry QwenMoeEngineModel::AttentionGeometryInfo() const { return DescribeQwenAttentionGeometry(*inner_->inner()); }
+core::engine::ContinuationDeclaration QwenMoeEngineModel::Continuation() const {
+  using core::engine::ContinuationFeature;
+  return {ContinuationFeature::No("QwenMoe session does not implement SnapshotCapable yet"), ContinuationFeature::No("no cache::Adapter for the MoE runner")};
+}
+
 core::engine::AttentionKernelInfo QwenMoeEngineModel::AttentionKernelsInfo() const { return DescribeQwenAttentionKernels(); }
 
 std::string QwenMoeEngineModel::ModelName() const { return inner_->ModelName(); }

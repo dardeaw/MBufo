@@ -125,6 +125,7 @@ class GlimmerEngineModel final : public core::engine::EngineModel, public core::
   [[nodiscard]] std::string ModelName() const override;
   [[nodiscard]] core::engine::AttentionGeometry AttentionGeometryInfo() const override;
   [[nodiscard]] core::engine::AttentionKernelInfo AttentionKernelsInfo() const override;
+  [[nodiscard]] core::engine::ContinuationDeclaration Continuation() const override;
 
   // L0-external glimmer pass-throughs (unchanged glimmer semantics).
   [[nodiscard]] std::string Decode(

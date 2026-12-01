@@ -102,6 +102,11 @@ core::engine::AttentionGeometry LagunaEngineModel::AttentionGeometryInfo() const
   return g;
 }
 
+core::engine::ContinuationDeclaration LagunaEngineModel::Continuation() const {
+  using core::engine::ContinuationFeature;
+  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("no cache::Adapter")};
+}
+
 core::engine::AttentionKernelInfo LagunaEngineModel::AttentionKernelsInfo() const {
   core::engine::AttentionKernelInfo k;
   k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate,

@@ -144,6 +144,11 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 }
 
 core::engine::AttentionGeometry LlamaEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }
+core::engine::ContinuationDeclaration LlamaEngineModel::Continuation() const {
+  using core::engine::ContinuationFeature;
+  return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::No("no cache::Adapter")};
+}
+
 core::engine::AttentionKernelInfo LlamaEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }
 
 std::string LlamaEngineModel::ModelName() const {

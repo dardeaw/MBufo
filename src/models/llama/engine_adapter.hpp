@@ -74,6 +74,7 @@ class LlamaEngineModel final : public core::engine::EngineModel, public core::en
   [[nodiscard]] std::string ModelName() const override;
   [[nodiscard]] core::engine::AttentionGeometry AttentionGeometryInfo() const override;
   [[nodiscard]] core::engine::AttentionKernelInfo AttentionKernelsInfo() const override;
+  [[nodiscard]] core::engine::ContinuationDeclaration Continuation() const override;
 
   // L0-external llama pass-throughs (unchanged llama semantics).
   [[nodiscard]] std::string Decode(

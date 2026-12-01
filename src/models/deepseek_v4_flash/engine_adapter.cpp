@@ -260,6 +260,11 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 }
 
 core::engine::AttentionGeometry DeepSeekEngineModel::AttentionGeometryInfo() const { return attention_geometry_; }
+core::engine::ContinuationDeclaration DeepSeekEngineModel::Continuation() const {
+  using core::engine::ContinuationFeature;
+  return {ContinuationFeature::Yes(), ContinuationFeature::No("session snapshots exist but no cache::Adapter is implemented")};
+}
+
 core::engine::AttentionKernelInfo DeepSeekEngineModel::AttentionKernelsInfo() const { return DescribeAttentionKernels(); }
 
 std::string DeepSeekEngineModel::ModelName() const { return model_->ModelName(); }

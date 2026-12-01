@@ -20,6 +20,8 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/engine/continuation_contract.hpp"
+
 namespace mbufo::core::engine {
 
 /// One conversation's decode context. Sync feeds a prompt, Evaluate appends
@@ -70,6 +72,9 @@ class EngineModel {
   [[nodiscard]] virtual std::uint32_t MaxContext() const noexcept = 0;
   [[nodiscard]] virtual std::size_t ResidentBytes() const noexcept = 0;
   [[nodiscard]] virtual std::string ModelName() const = 0;
+  /// Mandatory: whether this engine can snapshot a session and reuse a prefix across requests
+  /// (continuation_contract.hpp). Unsupported answers must carry a reason.
+  [[nodiscard]] virtual ContinuationDeclaration Continuation() const = 0;
 
  protected:
   EngineModel() = default;
