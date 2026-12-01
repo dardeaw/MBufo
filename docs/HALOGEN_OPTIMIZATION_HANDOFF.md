@@ -3,7 +3,7 @@
 依 **「跨模型共用度（含 `qwen38_flash_next`、`inkling`+`dspark`、`gemma4`、`laguna`、`deepseek_v4_flash`）× ROI」** 排序，並依檔案邊界切分以便多模型平行開發。
 
 ## 共用前置規範
-- **主機與路徑**：`192.168.68.55`，Repo `/home/dardeaw/git/gufo-final2`，建置 `ninja -C /home/dardeaw/git/gufo-final2/build/release mbufo`。
+- **主機與路徑**：gfx1151 建置機，Repo 根目錄，建置 `ninja -C build/release mbufo`。
 - **測試與壓測**：基準統一對比 `~/llama.cpp`（或同機前後對照），嚴禁編造未實測數據；改完若需測 `.55` GPU，須先停 `mbufo.service`，測完務必重啟 `mbufo.service`（`:8741`）。
 - **檔案鎖定提醒**：`src/cli/serve/inference_backend.cpp` 與 `src/cli/serve/text_generation_scheduler.cpp` 屬於高衝突區，**同一時間只派給一個任務修改**，其餘任務改各自獨立模組。
 
