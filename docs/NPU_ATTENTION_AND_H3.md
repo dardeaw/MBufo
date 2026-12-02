@@ -49,7 +49,7 @@ Other things that have to exist or be checked: norm, RoPE, adaLN modulation and 
 
 ## 5. Order of work
 
-1. GEMM dispatch overhead. The 128-row kernel is done; decode (M=1) still pays about 60 us per 1024 block, and a kernel with a wider N hung the NPU dispatch (ert state 8), so it needs a different dataflow. Both are queued.
+1. GEMM dispatch overhead. The 128-row kernel is done. Decode (M=1) was investigated: it is bound by about 20 GB/s of weight bandwidth into the NPU, not by dispatch count (wider N, a second DMA channel and eight columns were all tried, see NPU_LANES.md), so only fewer weight bytes would help.
 2. Cheaper exponential for the softmax stage (custom kernel: base-2 polynomial in bf16 instead of the vendor softmax) and score tiling for S above 1024. The prototype in section 3 measured the starting point.
 3. Full attention kernel (variable length, bidirectional, GQA), then fusion of the pre- and post-attention elementwise ops.
 4. H3 specific: weights streaming, text encoder, VAE.
