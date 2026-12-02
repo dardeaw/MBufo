@@ -1,0 +1,189 @@
+#include "src/core/compute/npu/npu_flash_attention.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
+#include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/compute/npu/npu_pooling.hpp"
+
+namespace mbufo::core::npu {
+
+namespace {
+
+bool ReadWords(const std::string& path, std::vector<std::uint32_t>* out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f)
+    return false;
+  std::vector<char> bytes((std::istreambuf_iterator<char>(f)),
+                          std::istreambuf_iterator<char>());
+  if (bytes.size() % sizeof(std::uint32_t) != 0)
+    return false;
+  out->resize(bytes.size() / sizeof(std::uint32_t));
+  std::memcpy(out->data(), bytes.data(), bytes.size());
+  return true;
+}
+
+}  // namespace
+
+NpuFlashAttention::NpuFlashAttention(HrxSession* session, std::string dir)
+    : session_(session), dir_(std::move(dir)) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir_, ec))
+    return;
+  for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
+    const std::string name = entry.path().filename().string();
+    unsigned long heads = 0, pad = 0;
+    char tail[16] = {0};
+    if (std::sscanf(name.c_str(), "flash_d128_h%lu_p%lu.%15s", &heads, &pad,
+                    tail) != 3 ||
+        std::string(tail) != "xclbin" || pad % kPadUnit != 0) {
+      continue;
+    }
+    Bundle b;
+    b.stem = dir_ + "/flash_d128_h" + std::to_string(heads) + "_p" +
+             std::to_string(pad);
+    std::ifstream pf(b.stem + ".patch");
+    if (!pf || !std::filesystem::exists(b.stem + ".insts.bin", ec))
+      continue;
+    unsigned long w = 0;
+    while (pf >> w)
+      b.patch.push_back(static_cast<std::uint32_t>(w));
+    if (b.patch.empty())
+      continue;
+    bundles_[{heads, pad}] = std::move(b);
+  }
+}
+
+bool NpuFlashAttention::Supports(std::size_t n, std::size_t heads) const {
+  return session_ != nullptr && n > 0 &&
+         bundles_.count({heads, PaddedLength(n)}) != 0;
+}
+
+bool NpuFlashAttention::EnsureKernel(const Bundle& b, std::size_t n,
+                                     std::string* error) {
+  if (loaded_stem_ == b.stem && loaded_n_ == n)
+    return true;
+  std::vector<std::uint32_t> words;
+  if (!ReadWords(b.stem + ".insts.bin", &words)) {
+    if (error != nullptr)
+      *error = "flash attention: cannot read " + b.stem + ".insts.bin";
+    return false;
+  }
+  for (const std::uint32_t at : b.patch) {
+    if (at >= words.size()) {
+      if (error != nullptr)
+        *error = "flash attention: patch offset out of range";
+      return false;
+    }
+    words[at] = static_cast<std::uint32_t>(n);
+  }
+  (void)session_->Sync(
+      nullptr);  // nothing in flight while the context is replaced
+  if (!loaded_stem_.empty())
+    session_->UnloadIronKernel(loaded_stem_);
+  loaded_stem_.clear();
+  loaded_n_ = 0;
+
+  // The first dispatch of a freshly loaded kernel can time out on the device,
+  // and a timed-out context never recovers (every later dispatch on it fails).
+  // A kernel loaded after that one works, so warm up right after loading and,
+  // on failure, load a fresh context and try again.
+  constexpr int kMaxLoads = 3;
+  for (int attempt = 0; attempt < kMaxLoads; ++attempt) {
+    if (!session_->LoadIronKernelWords(b.stem, b.stem + ".xclbin", words,
+                                       error)) {
+      return false;
+    }
+    (void)session_->Sync(nullptr);
+    if (session_->RunKernelSync(
+            b.stem, {q_.get(), k_.get(), v_.get(), o_.get()}, error)) {
+      loaded_stem_ = b.stem;
+      loaded_n_ = n;
+      return true;
+    }
+    session_->UnloadIronKernel(b.stem);
+    (void)session_->Sync(nullptr);
+  }
+  return false;  // never completed: the caller falls back to the host
+}
+
+bool NpuFlashAttention::EnsureBuffers(std::size_t bytes, std::string* error) {
+  if (bo_bytes_ == bytes && q_ && k_ && v_ && o_)
+    return true;
+  q_ = session_->AllocBo(bytes, error);
+  k_ = session_->AllocBo(bytes, error);
+  v_ = session_->AllocBo(bytes, error);
+  o_ = session_->AllocBo(bytes, error);
+  if (!q_ || !k_ || !v_ || !o_) {
+    q_.reset();
+    k_.reset();
+    v_.reset();
+    o_.reset();
+    bo_bytes_ = 0;
+    return false;
+  }
+  bo_bytes_ = bytes;
+  return true;
+}
+
+bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
+                            std::size_t n, std::size_t heads, float* ctx,
+                            std::string* error) {
+  const std::size_t pad = PaddedLength(n);
+  const auto it = bundles_.find({heads, pad});
+  if (session_ == nullptr || it == bundles_.end()) {
+    if (error != nullptr)
+      *error = "flash attention: no kernel for this shape";
+    return false;
+  }
+  const std::size_t elems = heads * pad * kHeadDim;
+  if (!EnsureBuffers(elems * sizeof(std::uint16_t), error))
+    return false;
+  if (!EnsureKernel(it->second, n, error))
+    return false;
+
+  const std::size_t row = heads * kHeadDim;
+  auto pack = [&](const float* src, hrx::ext::bo* bo) {
+    auto* dst = bo->map<std::uint16_t*>();
+#pragma omp parallel for num_threads(HostThreads()) schedule(static)
+    for (std::size_t h = 0; h < heads; ++h) {
+      std::uint16_t* d = dst + h * pad * kHeadDim;
+      for (std::size_t t = 0; t < n; ++t) {
+        const float* s = src + t * row + h * kHeadDim;
+        for (std::size_t i = 0; i < kHeadDim; ++i) {
+          d[t * kHeadDim + i] = FloatToBf16Rne(s[i]);
+        }
+      }
+      std::memset(d + n * kHeadDim, 0,
+                  (pad - n) * kHeadDim * sizeof(std::uint16_t));
+    }
+    bo->flush();
+  };
+  pack(q, q_.get());
+  pack(k, k_.get());
+  pack(v, v_.get());
+
+  if (!session_->RunKernelSync(
+          loaded_stem_, {q_.get(), k_.get(), v_.get(), o_.get()}, error)) {
+    return false;
+  }
+  o_->invalidate();
+  const auto* src = o_->map<const std::uint16_t*>();
+#pragma omp parallel for num_threads(HostThreads()) schedule(static)
+  for (std::size_t h = 0; h < heads; ++h) {
+    const std::uint16_t* s = src + h * pad * kHeadDim;
+    for (std::size_t t = 0; t < n; ++t) {
+      float* d = ctx + t * row + h * kHeadDim;
+      for (std::size_t i = 0; i < kHeadDim; ++i) {
+        d[i] = Bf16BitsToFloat(s[t * kHeadDim + i]);
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace mbufo::core::npu

@@ -10,6 +10,7 @@
 #include <thread>
 #include <utility>
 
+#include "src/core/compute/npu/npu_flash_attention.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/quant/parallel.hpp"
@@ -246,6 +247,32 @@ void DequantTileQ4Q4nxToFloatKN(const std::uint8_t* in_2560,
       }
     }
   }
+}
+
+NpuQuantGemmEngine::NpuQuantGemmEngine() = default;
+NpuQuantGemmEngine::~NpuQuantGemmEngine() = default;
+
+bool NpuQuantGemmEngine::FlashAttentionSupports(std::size_t n,
+                                                std::size_t heads) {
+  if (!ready_ || session_ == nullptr) return false;
+  if (flash_ == nullptr) {
+    flash_ = std::make_unique<NpuFlashAttention>(
+        session_.get(),
+        (std::filesystem::path(kernel_dir_).parent_path() / "flash_mha")
+            .string());
+  }
+  return flash_->Supports(n, heads);
+}
+
+bool NpuQuantGemmEngine::FlashAttention(const float* q, const float* k,
+                                        const float* v, std::size_t n,
+                                        std::size_t heads, float* ctx,
+                                        std::string* error) {
+  if (!FlashAttentionSupports(n, heads)) {
+    if (error != nullptr) *error = "flash attention: no kernel for this shape";
+    return false;
+  }
+  return flash_->Run(q, k, v, n, heads, ctx, error);
 }
 
 bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,

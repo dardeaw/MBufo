@@ -71,6 +71,11 @@ class HrxSession {
   /// Build and cache an IRON executable directly from `.xclbin` + `.insts.bin`.
   bool LoadIronKernel(const std::string& name, const std::string& xclbin_path,
                       const std::string& insts_path, std::string* error);
+  /// Same, from an in-memory instruction stream (already patched by the caller).
+  bool LoadIronKernelWords(const std::string& name,
+                           const std::string& xclbin_path,
+                           const std::vector<std::uint32_t>& words,
+                           std::string* error);
   void UnloadIronKernel(const std::string& name);
   void ClearIronKernels();
   [[nodiscard]] bool HasIronKernel(const std::string& name) const;
