@@ -22,6 +22,8 @@
 
 namespace mbufo::core::npu {
 
+class NpuFlashAttention;
+
 enum class NpuQuantMode : std::uint8_t {
   kBf16 = 0,
   kQ8Bfp16 = 1,  ///< W8A16 bfp16ebs8 (9 bytes / 8 weights, 8x8x8 BFP16 MAC)
@@ -86,8 +88,8 @@ class NpuQuantGemmEngine {
   static constexpr std::size_t kBatch1024 = 24;
   static constexpr std::size_t kBatch256 = 48;
 
-  NpuQuantGemmEngine() = default;
-  ~NpuQuantGemmEngine() = default;
+  NpuQuantGemmEngine();
+  ~NpuQuantGemmEngine();
   NpuQuantGemmEngine(const NpuQuantGemmEngine&) = delete;
   NpuQuantGemmEngine& operator=(const NpuQuantGemmEngine&) = delete;
 
@@ -126,6 +128,15 @@ class NpuQuantGemmEngine {
                                       QuantWeightMatrix* out,
                                       std::string* error = nullptr);
 
+  /// d=128 bidirectional multi-head attention on the NPU, q/k/v/ctx row-major [n, heads * 128]
+  /// fp32. False when no kernel bundle covers (n, heads); the caller uses the host. The bundle
+  /// directory is `flash_mha` next to the quantized-GEMM kernel directory.
+  [[nodiscard]] bool FlashAttention(const float* q, const float* k,
+                                    const float* v, std::size_t n,
+                                    std::size_t heads, float* ctx,
+                                    std::string* error = nullptr);
+  [[nodiscard]] bool FlashAttentionSupports(std::size_t n, std::size_t heads);
+
   /// Execute `C[M, N] = A[M, K] @ W[K, N]` (+ optional `bias[N]`) on NPU2 silicon.
   /// Handles arbitrary `M >= 1` in 64-row chunks and accumulates K-blocks in FP32.
   [[nodiscard]] bool Gemm(const float* A, std::size_t M,
@@ -153,6 +164,7 @@ class NpuQuantGemmEngine {
                                    {"q8_1024x1024_m256", 256, 122.0}}};
   std::string kernel_dir_;
   std::unique_ptr<HrxSession> session_;
+  std::unique_ptr<NpuFlashAttention> flash_;
 
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK256Slices> a_bo_256_;

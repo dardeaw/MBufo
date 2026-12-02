@@ -7,12 +7,14 @@ using the modified kernel (`flash_mha/mha_d128.cc`) and design (`flash_mha/desig
   ~/venv-npu/bin/python e15_flash_mha_d128.py <heads> <seq> <pipelines> [kv_heads=0]
 
 Verifies against numpy (softmax(Q K^T / sqrt(d)) V, full matrix) and reports the NPU time.
+`build_op` is also used by e16_flash_mha_export.py.
 """
 import os, sys, shutil
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FLASH = HERE / "flash_mha"
+D = 128
 
 
 def kernel_tree(dst: Path) -> Path:
@@ -35,20 +37,18 @@ def kernel_tree(dst: Path) -> Path:
     return dst
 
 
-def main():
-    H, S, pipes = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-    kvh = int(sys.argv[4]) if len(sys.argv) > 4 else 0
-    d = 128
-    work = Path(os.environ.get("MHA_WORK", "/tmp/flash_mha_work"))
-    os.environ["MLIR_AIE_KERNEL_SOURCES"] = str(kernel_tree(work / "kernels"))
+_patched = False
 
-    import numpy as np
+
+def _patch_operator():
+    global _patched
+    if _patched:
+        return
+    import numpy as np  # noqa: F401
     from ml_dtypes import bfloat16
-    import aie.utils as aie_utils
-    from aie.utils.benchmark import run_iters
-    from iron.common import AIEContext, MLIROperator, PythonGeneratedMLIRArtifact, DesignGenerator
-    from iron.operators.mha.op import MHA
     import aie.utils as _u
+    from iron.common import MLIROperator, PythonGeneratedMLIRArtifact, DesignGenerator
+    from iron.operators.mha.op import MHA
 
     def post_init(self):
         self.B_q = 64
@@ -81,10 +81,36 @@ def main():
     MHA._kernels = kernels
     MHA.__post_init__ = post_init
     MHA.get_mlir_artifact = get_mlir_artifact
+    _patched = True
 
+
+def build_op(H: int, S: int, pipes: int, kvh: int, work: Path):
+    """Compile the d=128 bidirectional flash MHA; returns (op, build_dir)."""
+    tree = work / "kernels"
+    if not tree.exists():  # built artifacts refer to this tree; never recreate it per build
+        kernel_tree(tree)
+    os.environ["MLIR_AIE_KERNEL_SOURCES"] = str(tree)
+    _patch_operator()
+    from iron.common import AIEContext
+    from iron.operators.mha.op import MHA
     ctx = AIEContext(build_dir=work / "build")
-    op = MHA(num_heads=H, seq_len=S, d=d, num_KV_heads=kvh, num_of_pipelines=pipes, context=ctx)
+    op = MHA(num_heads=H, seq_len=S, d=D, num_KV_heads=kvh, num_of_pipelines=pipes, context=ctx)
     op.compile()
+    return op, work / "build"
+
+
+def main():
+    H, S, pipes = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+    kvh = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+    d = D
+    work = Path(os.environ.get("MHA_WORK", "/tmp/flash_mha_work"))
+    op, _ = build_op(H, S, pipes, kvh, work)
+
+    import numpy as np
+    from ml_dtypes import bfloat16
+    import aie.utils as aie_utils
+    from aie.utils.benchmark import run_iters
+
     fn = op.get_callable()
     T = aie_utils.DEFAULT_TENSOR_CLASS
     rng = np.random.default_rng(1)

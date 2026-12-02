@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/npu_host_attention.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
@@ -291,7 +292,7 @@ inline void JointAttnTables(
     std::size_t n_heads, std::size_t n_kv_heads, std::size_t head_dim,
     std::span<const float> cos_q, std::span<const float> sin_q,
     std::span<const float> cos_k, std::span<const float> sin_k, float rms_eps,
-    std::vector<float>* ctx_out) {
+    std::vector<float>* ctx_out, NpuQuantGemmEngine* engine = nullptr) {
   const std::size_t qd = n_heads * head_dim;
   const std::size_t kd = n_kv_heads * head_dim;
   std::vector<float> q = q_in;
@@ -328,6 +329,26 @@ inline void JointAttnTables(
   }
   RopeApplyTables(&q, Sq, qd, cos_q, sin_q, head_dim);
   RopeApplyTables(&k, Sk, kd, cos_k, sin_k, head_dim);
+  // Square multi-head attention (every DiT here): the NPU flash kernel when a bundle covers the
+  // length and it is long enough to pay for the transfers, otherwise the blocked host code.
+  if (Sq == Sk && n_kv_heads == n_heads) {
+    constexpr std::size_t kFlashMinTokens = 1024;
+    ctx_out->resize(Sq * qd);
+    std::string flash_error;
+    if (engine != nullptr && head_dim == 128 && Sq >= kFlashMinTokens &&
+        engine->FlashAttention(q.data(), k.data(), v_in.data(), Sq, n_heads,
+                               ctx_out->data(), &flash_error)) {
+      return;
+    }
+    HostAttentionParams hp;
+    hp.n = Sq;
+    hp.heads = n_heads;
+    hp.kv_heads = n_kv_heads;
+    hp.head_dim = head_dim;
+    hp.scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
+    HostAttention(q.data(), k.data(), v_in.data(), hp, ctx_out->data());
+    return;
+  }
   ctx_out->assign(Sq * qd, 0.0F);
   const std::size_t group = n_heads / n_kv_heads;
   const float scale = 1.0F / std::sqrt(static_cast<float>(head_dim));

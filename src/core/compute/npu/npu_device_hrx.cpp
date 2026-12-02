@@ -81,8 +81,6 @@ bool HrxSession::LoadIronKernel(const std::string& name,
     if (error != nullptr) *error = "LoadIronKernel: empty name";
     return false;
   }
-  std::vector<std::uint8_t> xclbin_bytes;
-  if (!ReadBinaryBytes(xclbin_path, &xclbin_bytes, error)) return false;
   std::vector<std::uint8_t> insts_bytes;
   if (!ReadBinaryBytes(insts_path, &insts_bytes, error)) return false;
   if (insts_bytes.size() % sizeof(std::uint32_t) != 0) {
@@ -93,6 +91,19 @@ bool HrxSession::LoadIronKernel(const std::string& name,
   }
   std::vector<std::uint32_t> words(insts_bytes.size() / sizeof(std::uint32_t));
   std::memcpy(words.data(), insts_bytes.data(), insts_bytes.size());
+  return LoadIronKernelWords(name, xclbin_path, words, error);
+}
+
+bool HrxSession::LoadIronKernelWords(const std::string& name,
+                                     const std::string& xclbin_path,
+                                     const std::vector<std::uint32_t>& words,
+                                     std::string* error) {
+  if (name.empty()) {
+    if (error != nullptr) *error = "LoadIronKernel: empty name";
+    return false;
+  }
+  std::vector<std::uint8_t> xclbin_bytes;
+  if (!ReadBinaryBytes(xclbin_path, &xclbin_bytes, error)) return false;
 
   try {
     std::uint32_t ord = 0;
