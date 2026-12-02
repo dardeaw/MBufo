@@ -42,8 +42,6 @@ enum class NpuQuantMode : std::uint8_t {
 
 /// Constants matching e10_quant_gemm.py.
 inline constexpr std::size_t kQuantGemmM = 64;
-/// Rows per call of the optional q8_1024x1024_m256 kernel.
-inline constexpr std::size_t kQuantGemmM256 = 256;
 inline constexpr std::size_t kQ8TileBytes = 64 * 64 * 9 / 8;             // 4608
 inline constexpr std::size_t kQ4TileBytes = 64 * 64 / 2 + 4 * (64 * 64 / 32);  // 2560
 inline constexpr std::size_t kQ8Block256Bytes = 16 * kQ8TileBytes;       // 73,728
@@ -141,15 +139,23 @@ class NpuQuantGemmEngine {
                          std::string* error);
 
   bool ready_{false};
-  bool has_q8_m256_{false};
+
+  /// Optional wide Q8 kernel: `rows` rows per dispatch instead of 64.
+  struct WideKernel {
+    const char* name;
+    std::size_t rows;
+    double cost_us;  ///< measured chained cost of one 1024x1024 block
+    bool loaded{false};
+    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo;
+    std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo;
+  };
+  std::array<WideKernel, 2> wide_{{{"q8_1024x1024_m128", 128, 80.0},
+                                   {"q8_1024x1024_m256", 256, 122.0}}};
   std::string kernel_dir_;
   std::unique_ptr<HrxSession> session_;
 
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK256Slices> a_bo_256_;
-
-  std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo_m256_;
-  std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo_m256_;
 
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> b_q8_stage_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> b_q4_stage_1024_;
