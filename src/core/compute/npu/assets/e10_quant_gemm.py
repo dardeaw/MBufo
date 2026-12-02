@@ -424,6 +424,7 @@ def main():
     specs = [
         ("q8_256x256", build_gemm_q8(256, 256), 256, 256, "q8"),
         ("q8_1024x1024", build_gemm_q8(1024, 1024), 1024, 1024, "q8"),
+        ("q8_1024x1024_m128", build_gemm_q8(1024, 1024, m_blocks=2), 1024, 1024, "q8"),
         ("q8_1024x1024_m256", build_gemm_q8(1024, 1024, m_blocks=4), 1024, 1024, "q8"),
         ("q4_256x256", build_gemm_q4(256, 256), 256, 256, "q4"),
         ("q4_1024x1024", build_gemm_q4(1024, 1024), 1024, 1024, "q4"),
@@ -434,7 +435,7 @@ def main():
     manifest = {"M": 64, "kernels": {}}
 
     for name, fn, kd, nd, mode in specs:
-        m_rows = 256 if name.endswith("_m256") else 64
+        m_rows = {"_m128": 128, "_m256": 256}.get(name[-5:], 64)
         hdl, cos, med_us = verify_and_bench(name, fn, kd, nd, mode, iters=args.iters, m_rows=m_rows)
         xcl_dst = out_dir / f"{name}.xclbin"
         inst_dst = out_dir / f"{name}.insts.bin"
@@ -453,7 +454,7 @@ def main():
         }
 
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"[Export] Saved 5 quant GEMM kernels to {out_dir}", flush=True)
+    print(f"[Export] Saved 6 quant GEMM kernels to {out_dir}", flush=True)
     print("QUANT_GEMM_SUITE_RESULT=PASS", flush=True)
 
 

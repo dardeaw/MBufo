@@ -63,7 +63,6 @@ inline void EncodeBfp16Block8(const float vals[8],
 // output columns beyond N, so results are unchanged.
 constexpr double kBlock1024Us = 60.0;
 constexpr double kBlock256Us = 22.0;
-constexpr double kBlockM256Us = 122.0;  // 1024 block, 256-row kernel
 
 [[nodiscard]] double ScheduleCostUs(std::size_t K, std::size_t N) noexcept {
   const std::size_t k1024 = (K / 1024u) * 1024u;
@@ -275,18 +274,15 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       return false;
   }
 
-  // Optional Q8 kernel that processes 256 rows per call (reuses each streamed
-  // B tile 4x). Absent or failing to load only costs speed.
-  has_q8_m256_ = false;
-  {
-    const std::string name = "q8_1024x1024_m256";
-    const std::string xcl = dir + "/" + name + ".xclbin";
-    const std::string ins = dir + "/" + name + ".insts.bin";
+  // Optional Q8 kernels that process 128 / 256 rows per call (each streamed B
+  // tile is reused 2x / 4x). Absent or failing to load only costs speed.
+  for (auto& wk : wide_) {
+    wk.loaded = false;
+    const std::string xcl = dir + "/" + wk.name + ".xclbin";
+    const std::string ins = dir + "/" + wk.name + ".insts.bin";
     std::string load_err;
-    if (std::filesystem::exists(xcl) &&
-        session_->LoadIronKernel(name, xcl, ins, &load_err)) {
-      has_q8_m256_ = true;
-    }
+    wk.loaded = std::filesystem::exists(xcl) &&
+                session_->LoadIronKernel(wk.name, xcl, ins, &load_err);
   }
   for (std::size_t i = 0; i < kMaxK1024Slices; ++i) {
     a_bo_1024_[i] =
@@ -319,17 +315,19 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
     }
   }
 
-  if (has_q8_m256_) {
+  for (auto& wk : wide_) {
+    if (!wk.loaded)
+      continue;
     for (std::size_t i = 0; i < kMaxK1024Slices; ++i) {
-      a_bo_m256_[i] = session_->AllocBo(
-          kQuantGemmM256 * 1024u * sizeof(std::uint16_t), error);
-      if (!a_bo_m256_[i])
+      wk.a_bo[i] =
+          session_->AllocBo(wk.rows * 1024u * sizeof(std::uint16_t), error);
+      if (!wk.a_bo[i])
         return false;
     }
     for (std::size_t i = 0; i < kBatch1024; ++i) {
-      c_bo_m256_[i] = session_->AllocBo(
-          kQuantGemmM256 * 1024u * sizeof(std::uint16_t), error);
-      if (!c_bo_m256_[i])
+      wk.c_bo[i] =
+          session_->AllocBo(wk.rows * 1024u * sizeof(std::uint16_t), error);
+      if (!wk.c_bo[i])
         return false;
     }
   }
@@ -702,17 +700,27 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   };
 
   // Weight streaming bounds the 64-row kernel: a 1024x1024 block costs ~60 us
-  // for 64 rows but only ~120 us for 256 (the 256-row kernel reuses each B tile
-  // four times). Use it when it needs fewer estimated microseconds.
-  const std::size_t chunks64 = (M + 63u) / 64u;
-  const std::size_t chunks256 = (M + 255u) / 256u;
-  const bool use_m256 = has_q8_m256_ && q8 && !blks_1024.empty() &&
-                        chunks256 * kBlockM256Us < chunks64 * kBlock1024Us;
+  // for 64 rows, ~80 us for 128 and ~120 us for 256 (the wide kernels reuse
+  // each B tile 2x / 4x). Pick the kernel with the fewest estimated
+  // microseconds.
+  const WideKernel* wide = nullptr;
+  if (q8 && !blks_1024.empty()) {
+    double best = ((M + 63u) / 64u) * kBlock1024Us;
+    for (const auto& wk : wide_) {
+      const double c = ((M + wk.rows - 1u) / wk.rows) * wk.cost_us;
+      if (wk.loaded && c < best) {
+        best = c;
+        wide = &wk;
+      }
+    }
+  }
   const bool ok_1024 =
-      use_m256
-          ? run_phase(1024u, kQuantGemmM256, blks_1024, "q8_1024x1024_m256",
-                      need_1024, kMaxK1024Slices, a_bo_m256_.data(), kBatch1024,
-                      b_q8_stage_1024_.data(), c_bo_m256_.data())
+      wide != nullptr
+          ? run_phase(1024u, wide->rows, blks_1024, wide->name, need_1024,
+                      kMaxK1024Slices,
+                      const_cast<WideKernel*>(wide)->a_bo.data(), kBatch1024,
+                      b_q8_stage_1024_.data(),
+                      const_cast<WideKernel*>(wide)->c_bo.data())
           : run_phase(1024u, kQuantGemmM, blks_1024,
                       q8 ? "q8_1024x1024" : "q4_1024x1024", need_1024,
                       kMaxK1024Slices, a_bo_1024_.data(), kBatch1024,

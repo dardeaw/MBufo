@@ -268,6 +268,10 @@ Once the kernel got faster the host side dominated, so the fp32→bf16 conversio
 
 `npu_gemm_bench`, Q8, resident weights, TFLOPS at M=512 (K x N): 3840x3840 0.34 → 3.37; 2048x2048 1.2 → 3.0; 5376x14336 1.3 → 3.5. Small M gains nothing: Z-Image runs 96 tokens (M=96), where the fixed ~38 us per kernel dispatch dominates, so its DiT step stays at the 8.4 to 9.3 s from the padding change. Correctness against the fp32 reference stays at cosine 0.9998 or better, and the DiT energy checksums are unchanged (1050.1 Z-Image, 3944.8 FLUX).
 
-To (re)build the kernels: `~/venv-npu/bin/python src/core/compute/npu/assets/e10_quant_gemm.py --export-bundle <dir>` writes all five xclbins plus `manifest.json`.
+A 128-row kernel (`q8_1024x1024_m128`, about 80 us per block) covers M in 65..128 (Z-Image runs 96 tokens): at M=96 a 3840x3840 matrix takes 1.6 ms instead of about 2.1 ms, and the Z-Image DiT test went 8.4 s → 7.0 s. The engine picks, per call, the 64 / 128 / 256-row kernel with the fewest estimated microseconds. Decode (M=1: ASR thinker, TTS talker and predictor, text-encoder decode) is bound by the dispatch count (about 60 us per 1024 block), not by rows; a kernel with a wider N was tried and hangs the NPU dispatch, so that needs a different dataflow.
+
+Verified after this change with every NPU model test: Z-Image and FLUX DiT, TE decode, ASR thinker decode, TTS talker, predictor and frame loop, the five-model quant test (ASR, TTS, FLUX, Z-Image, EmbeddingGemma), e2e, block0/replay, and the graph models (bge, Qwen3 embedding/reranker, EmbeddingGemma 2).
+
+To (re)build the kernels: `~/venv-npu/bin/python src/core/compute/npu/assets/e10_quant_gemm.py --export-bundle <dir>` writes all six xclbins plus `manifest.json`.
 
 See also [NPU attention and a full-NPU diffusion path](NPU_ATTENTION_AND_H3.md) for the attention measurements and the MiniMax-H3-Image estimate.
