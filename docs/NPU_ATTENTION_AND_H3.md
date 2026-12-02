@@ -36,20 +36,21 @@ An NPU attention kernel for diffusion transformers needs, none of which exists y
 - variable sequence length up to 16384 with K/V streamed from memory in blocks and an online softmax (the SDK `flash_attn_prefill` is causal-only with a fixed scale and `head_dim` fixed at 512);
 - bidirectional masking and a free score scale;
 - head_dim 128, up to 56 heads, QK-norm and RoPE fused or done by a companion kernel;
-- the same bf16 MAC unit the GEMM uses, so the arithmetic is cheap: **estimate** 4*n^2*128*56 flop per layer is 480 GFLOP at n=4096, about 0.14 s at the measured 3.4 TFLOPS if the softmax overlaps. The open risk is the exponential throughput of the AIE2P vector unit, which has to be measured with a prototype before anything else is built on it.
+- a faster exponential. **Measured prototype** (`assets/e11_attn_proto.py`: the e07 fused QK^T → softmax → PV pipeline at head_dim 128, 4 heads sharing one KV head, no mask, scale folded into Q): correct (cosine 0.9997) but only 0.37 TFLOPS at S=512 and 0.33 at S=1024, about the same as the blocked host code (0.25 to 0.35). Time scales with S^2 and does not improve with a taller strip (M_q=16 is slower, M_q=4 does not compile), which points at the softmax stage: 512x512 scores in 1.46 ms is about 5.3 ns per exponential, roughly 0.19 G exp/s per core. At n=4096 that is 16.7 M exponentials per head per layer, 940 M per layer for 56 heads: about 1.2 s per layer on the 4 softmax cores of the prototype, about 0.3 s per layer if 16 cores did softmax (**estimate**). So the NPU can beat the host (1.9 s per layer) by roughly 1.5x to 6x only if the exponential gets much cheaper or is spread over many cores; the matrix products are not the limit.
+- S above 1024 does not compile as written (`aie.dma_bd` size exceeds 255 in the score taps), so long sequences need the score tiling reworked anyway.
 
 ## 4. MiniMax-H3-Image (33.1B DiT) on the NPU
 
 Architecture facts (from the model card): 50 single-stream layers, hidden 5376, FFN 14336, 56 heads x 128, patch 2x2 (one token per 32x32 pixels), 6 steps, no CFG, VAE ViT decoder of 24 fp32 layers, Qwen3-VL text encoder. All dimensions are multiples of 256, so the padded GEMM schedule applies directly.
 
-**Estimate** per step at 2048x2048 (4096 tokens), GEMM at the measured 3.4 TFLOPS: about 1.3 GFLOP per token per layer, 5.4 TFLOP per layer, 1.6 s per layer, about 80 s per step; attention adds 7 s per step on a future NPU kernel or 95 s on the current host code. Six steps: roughly 9 to 18 minutes before the text encoder and the VAE. At 4096x4096 (16384 tokens) the GEMM part is 4x and the attention part 16x, so attention decides the result: about 110 s per step on an NPU kernel against about 25 minutes on the host.
+**Estimate** per step at 2048x2048 (4096 tokens), GEMM at the measured 3.4 TFLOPS: about 1.3 GFLOP per token per layer, 5.4 TFLOP per layer, 1.6 s per layer, about 80 s per step; attention adds about 15 to 60 s per step on an NPU kernel limited by the exponential (see section 3) or 95 s on the current host code. Six steps: roughly 9 to 18 minutes before the text encoder and the VAE. At 4096x4096 (16384 tokens) the GEMM part is 4x and the attention part 16x, so attention decides the result: between about 4 and 16 minutes per step on an exponential-limited NPU kernel against about 25 minutes on the host.
 
 Other things that have to exist or be checked: norm, RoPE, adaLN modulation and SwiGLU fused onto the NPU instead of round-tripping through the host; the VAE ViT decoder and the Qwen3-VL encoder with the same treatment; and memory, since Q8 weights of a 33B model are about 37 GB (the resident-BO pool already runs out at smaller sizes, so weights would be streamed from host memory).
 
 ## 5. Order of work
 
-1. GEMM dispatch overhead: larger blocks per dispatch and a 128-row kernel (helps Z-Image directly).
-2. Prototype the NPU softmax and a single-head flash-attention kernel at head_dim 128, measure the exponential throughput.
+1. GEMM dispatch overhead. The 128-row kernel is done; decode (M=1) still pays about 60 us per 1024 block, and a kernel with a wider N hung the NPU dispatch (ert state 8), so it needs a different dataflow. Both are queued.
+2. Cheaper exponential for the softmax stage (custom kernel: base-2 polynomial in bf16 instead of the vendor softmax) and score tiling for S above 1024. The prototype in section 3 measured the starting point.
 3. Full attention kernel (variable length, bidirectional, GQA), then fusion of the pre- and post-attention elementwise ops.
 4. H3 specific: weights streaming, text encoder, VAE.
 
