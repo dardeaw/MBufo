@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <utility>
 
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 
 namespace mbufo::core::npu {
@@ -246,7 +247,7 @@ void MatMulF32TransposedB(std::span<const float> a, std::span<const float> bt,
                           std::size_t m, std::size_t n, std::size_t k,
                           std::vector<float>* out) {
   out->assign(m * n, 0.0F);
-#pragma omp parallel for schedule(static) if (m * n >= 4096)
+#pragma omp parallel for num_threads(HostThreads()) schedule(static) if (m * n >= 4096)
   for (std::size_t r = 0; r < m; ++r) {
     const float* ar = a.data() + r * k;
     float* orow = out->data() + r * n;

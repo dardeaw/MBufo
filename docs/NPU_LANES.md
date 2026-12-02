@@ -269,3 +269,5 @@ Once the kernel got faster the host side dominated, so the fp32→bf16 conversio
 `npu_gemm_bench`, Q8, resident weights, TFLOPS at M=512 (K x N): 3840x3840 0.34 → 3.37; 2048x2048 1.2 → 3.0; 5376x14336 1.3 → 3.5. Small M gains nothing: Z-Image runs 96 tokens (M=96), where the fixed ~38 us per kernel dispatch dominates, so its DiT step stays at the 8.4 to 9.3 s from the padding change. Correctness against the fp32 reference stays at cosine 0.9998 or better, and the DiT energy checksums are unchanged (1050.1 Z-Image, 3944.8 FLUX).
 
 To (re)build the kernels: `~/venv-npu/bin/python src/core/compute/npu/assets/e10_quant_gemm.py --export-bundle <dir>` writes all five xclbins plus `manifest.json`.
+
+See also [NPU attention and a full-NPU diffusion path](NPU_ATTENTION_AND_H3.md) for the attention measurements and the MiniMax-H3-Image estimate.

@@ -10,6 +10,8 @@
 
 #include "src/core/compute/gelu/gelu.hpp"
 #include "src/core/compute/layernorm/layernorm.hpp"
+#include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 
 namespace mbufo::core::npu::graph {
@@ -59,7 +61,7 @@ inline float GeluTanh(float x) {
 // of Q makes the packer's floor reproduce the rounded value exactly (the
 // product q*Q is exact in fp32), halving the error and removing the bias.
 void RoundBfp16Ebs8NK(float* w, std::size_t N, std::size_t K) {
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(HostThreads()) schedule(static)
   for (std::size_t n = 0; n < N; ++n) {
     for (std::size_t g = 0; g + 8 <= K; g += 8) {
       float* p = w + n * K + g;
@@ -147,7 +149,8 @@ void Tensor::ReadRow(std::size_t r, float* dst) const {
 
 void Tensor::ReadAll(std::vector<float>* out) const {
   out->resize(rows * cols);
-#pragma omp parallel for schedule(static) if (rows > 64)
+#pragma omp parallel for num_threads(HostThreads()) \
+    schedule(static) if (rows > 64)
   for (std::size_t r = 0; r < rows; ++r)
     ReadRow(r, out->data() + r * cols);
 }
@@ -730,7 +733,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
           return false;
         }
         out.assign(in->rows * N, 0.0F);
-#pragma omp parallel for collapse(2) schedule(static)
+#pragma omp parallel for collapse(2) num_threads(HostThreads()) schedule(static)
         for (std::size_t r = 0; r < in->rows; ++r) {
           for (std::size_t n = 0; n < N; ++n) {
             const float* a = in->v.data() + r * K;
@@ -766,6 +769,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
       std::vector<float> kv = k->v;
       auto head_rms = [&](std::vector<float>& x, std::size_t heads,
                           const std::vector<float>* w) {
+#pragma omp parallel for num_threads(HostThreads()) schedule(static)
         for (std::size_t r = 0; r < n; ++r) {
           for (std::size_t h = 0; h < heads; ++h) {
             float* p = x.data() + r * heads * hd + h * hd;
@@ -799,7 +803,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
               -2.0 * static_cast<double>(i) / static_cast<double>(hd)));
         }
         auto rope = [&](std::vector<float>& x, std::size_t heads) {
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(HostThreads()) schedule(static)
           for (std::size_t r = 0; r < n; ++r) {
             for (std::size_t i = 0; i < h2; ++i) {
               const double ang = static_cast<double>(r) * inv_freq[i];
@@ -817,51 +821,19 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
         rope(qv, H);
         rope(kv, KVH);
       }
-      const std::size_t group = H / KVH;
       const float scale = op.attn_scale >= 0.0F
                               ? op.attn_scale
                               : 1.0F / std::sqrt(static_cast<float>(hd));
-      std::vector<float> ctx(n * H * hd, 0.0F);
-#pragma omp parallel
-      {
-        std::vector<float> sc(n);
-#pragma omp for collapse(2) schedule(dynamic, 4)
-        for (std::size_t h = 0; h < H; ++h) {
-          for (std::size_t i = 0; i < n; ++i) {
-            const std::size_t kvh = h / group;
-            const float* qi = qv.data() + i * H * hd + h * hd;
-            std::size_t lo = 0;
-            std::size_t lim = op.causal ? i + 1 : n;
-            if (op.window > 0) {
-              lo = i > op.window ? i - op.window : 0;
-              lim = std::min<std::size_t>(lim, i + op.window + 1);
-            }
-            float mx = -INFINITY;
-            for (std::size_t j = lo; j < lim; ++j) {
-              const float* kj = kv.data() + j * KVH * hd + kvh * hd;
-              float dot = 0.0F;
-              for (std::size_t d = 0; d < hd; ++d)
-                dot += qi[d] * kj[d];
-              dot *= scale;
-              sc[j] = dot;
-              mx = std::max(mx, dot);
-            }
-            double sum = 0.0;
-            for (std::size_t j = lo; j < lim; ++j) {
-              sc[j] = std::exp(sc[j] - mx);
-              sum += sc[j];
-            }
-            const float inv = static_cast<float>(1.0 / sum);
-            float* ci = ctx.data() + i * H * hd + h * hd;
-            for (std::size_t j = lo; j < lim; ++j) {
-              const float w = sc[j] * inv;
-              const float* vj = vdat.data() + j * KVH * hd + kvh * hd;
-              for (std::size_t d = 0; d < hd; ++d)
-                ci[d] += w * vj[d];
-            }
-          }
-        }
-      }
+      std::vector<float> ctx(n * H * hd);
+      HostAttentionParams ap;
+      ap.n = n;
+      ap.heads = H;
+      ap.kv_heads = KVH;
+      ap.head_dim = hd;
+      ap.scale = scale;
+      ap.causal = op.causal;
+      ap.window = op.window;
+      HostAttention(qv.data(), kv.data(), vdat.data(), ap, ctx.data());
       set(op.out, std::move(ctx), n, H * hd);
       break;
     }
@@ -889,7 +861,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
         return false;
       }
       std::vector<float> out(g->v.size());
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(HostThreads()) schedule(static)
       for (std::size_t i = 0; i < out.size(); ++i) {
         out[i] = Silu(g->v[i]) * u->v[i];
       }
@@ -906,7 +878,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
         return false;
       }
       std::vector<float> out(g->v.size());
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(HostThreads()) schedule(static)
       for (std::size_t i = 0; i < out.size(); ++i) {
         out[i] = GeluTanh(g->v[i]) * u->v[i];
       }

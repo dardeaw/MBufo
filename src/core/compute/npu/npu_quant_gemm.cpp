@@ -7,32 +7,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 #include <thread>
 #include <utility>
 
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/quant/parallel.hpp"
 
 namespace mbufo::core::npu {
 namespace {
-
-// Threads for the host-side bf16 conversion and fp32 accumulation around each
-// NPU dispatch: the physical cores, not every hardware thread. Using the SMT
-// siblings as well (the OpenMP default) made these loops ~10x slower on the
-// shared host because the extra threads spin-wait against the serving process.
-int HostThreads() {
-  static const int n = [] {
-#ifdef _OPENMP
-    return std::max(1, std::min(16, omp_get_max_threads()));
-#else
-    return 1;
-#endif
-  }();
-  return n;
-}
 
 inline void EncodeBfp16Block8(const float vals[8],
                               std::uint8_t out[9]) noexcept {
