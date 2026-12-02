@@ -183,7 +183,7 @@ bool FluxDitNpu::DoubleBlock(std::vector<float>* img, std::vector<float>* txt,
   }
   std::vector<float> ctx;
   JointAttnTables(q, k, v, qn, kn, S, S, cfg_.heads, cfg_.heads, cfg_.head_dim,
-                  rope_cos, rope_sin, rope_cos, rope_sin, cfg_.eps, &ctx);
+                  rope_cos, rope_sin, rope_cos, rope_sin, cfg_.eps, &ctx, engine_);
   std::vector<float> oi, ot;
   std::vector<float> ctx_t(ctx.begin(), ctx.begin() + St * D);
   std::vector<float> ctx_i(ctx.begin() + St * D, ctx.end());

@@ -158,7 +158,7 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
   std::vector<float> ctx, o, on;
   JointAttnTables(q, k, v, qn, kn, seq, seq, cfg_.heads, cfg_.heads,
                   cfg_.head_dim, rope_cos, rope_sin, rope_cos, rope_sin,
-                  cfg_.eps, &ctx);
+                  cfg_.eps, &ctx, engine_);
   if (!lin_.Run(prefix + ".attention.to_out.0.weight", "", ctx, seq, D, D, &o,
                 npu_ms, error)) {
     return false;

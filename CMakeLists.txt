@@ -395,6 +395,7 @@ if (MBUFO_ENABLE_NPU)
     src/core/compute/npu/npu_bge_runtime.cpp
     src/core/compute/npu/npu_op_graph.cpp
     src/core/compute/npu/npu_host_attention.cpp
+    src/core/compute/npu/npu_flash_attention.cpp
     src/core/compute/npu/npu_graph_models.cpp)
 endif()
 
@@ -721,6 +722,12 @@ if (BUILD_TESTING)
     # Standalone NPU GEMM microbenchmark (not a ctest: timing tool, see the header).
     add_executable(npu_gemm_bench tools/bench/npu_gemm_bench.cpp)
     target_link_libraries(npu_gemm_bench PRIVATE mbufo_core mbufo_npu)
+    add_executable(npu_flash_attention_test tests/core/npu_flash_attention_test.cpp)
+    target_link_libraries(npu_flash_attention_test PRIVATE mbufo_core mbufo_npu)
+    add_test(NAME npu_flash_attention_test COMMAND npu_flash_attention_test)
+    set_tests_properties(npu_flash_attention_test PROPERTIES
+      LABELS "npu;hardware;attention"
+      RESOURCE_LOCK npu)
     add_executable(npu_attn_bench tools/bench/npu_attn_bench.cpp)
     target_link_libraries(npu_attn_bench PRIVATE mbufo_core mbufo_npu)
     set_tests_properties(npu_zimage_dit_test PROPERTIES
