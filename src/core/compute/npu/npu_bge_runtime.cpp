@@ -9,6 +9,7 @@
 
 #include "src/core/compute/gelu/gelu.hpp"
 #include "src/core/compute/layernorm/layernorm.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 
 namespace mbufo::core::npu {
@@ -200,7 +201,7 @@ bool NpuBgeRuntime::ForwardCls(std::span<const std::uint32_t> ids,
     }
 
     // Exact bidirectional multi-head attention across heads.
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for num_threads(HostThreads()) schedule(static)
     for (std::size_t hh = 0; hh < heads; ++hh) {
       float* sc = scores.data() + hh * n * n;
       for (std::size_t i = 0; i < n; ++i) {
