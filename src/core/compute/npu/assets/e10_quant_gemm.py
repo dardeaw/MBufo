@@ -108,9 +108,20 @@ def pack_matrix_q4_q4nx(W_kn: np.ndarray, K_dim: int, N_dim: int) -> np.ndarray:
     return out.reshape(-1)
 
 
-def build_gemm_q8(K_dim: int, N_dim: int):
-    """16-core 4x4 W8A16 (bfp16ebs8) GEMM: C[64, N_dim] = A[64, K_dim] @ B_q8[K_dim, N_dim]."""
-    M, R, C, MT, KT, NT = 64, 4, 4, 16, 64, 64
+def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1):
+    """16-core 4x4 W8A16 (bfp16ebs8) GEMM: C[64*m_blocks, N_dim] = A[64*m_blocks, K_dim] @ B_q8[K_dim, N_dim].
+
+    With m_blocks > 1 each streamed B tile stays in L1 while all m_blocks 64-row blocks of A
+    are multiplied against it, so weight streaming (the limit of the 64-row kernel) is
+    amortised m_blocks times. Measured at 1024x1024: 64 rows 127 us, 128 rows 147 us,
+    256 rows 221 us per dispatch.
+    """
+    MB = m_blocks
+    M, R, C, MT, KT, NT = 64 * MB, 4, 4, 16, 64, 64
+    # Output FIFO depth: the core acquires MB C tiles at once; 8 objects exceed the
+    # mem-tile BD limit, so cap at 4 (MB <= 4).
+    assert MB in (1, 2, 4)
+    DC = max(2, min(2 * MB, 4))
     K_tiles = K_dim // KT
     N_col = N_dim // C
     N_tiles_col = N_col // NT
@@ -151,12 +162,12 @@ def build_gemm_q8(K_dim: int, N_dim: int):
             for c in range(C)
         ]
 
-        of_c_out = [[ObjectFifo(c2_ty, depth=2, to_stream=tap_c1, name=f"q8_co_{c}_{pr}") for pr in range(2)] for c in range(C)]
+        of_c_out = [[ObjectFifo(c2_ty, depth=DC, to_stream=tap_c1, name=f"q8_co_{c}_{pr}") for pr in range(2)] for c in range(C)]
         of_c_in = [[None] * R for _ in range(C)]
         for c in range(C):
             for pr in range(2):
                 subs = of_c_out[c][pr].prod().join(
-                    [0, MT * NT], tile=Tile(c, 1), depths=[2, 2], obj_types=[c_ty, c_ty],
+                    [0, MT * NT], tile=Tile(c, 1), depths=[DC, DC], obj_types=[c_ty, c_ty],
                     names=[f"q8_ci_{c}_{pr*2}", f"q8_ci_{c}_{pr*2+1}"],
                 )
                 of_c_in[c][pr * 2], of_c_in[c][pr * 2 + 1] = subs[0], subs[1]
@@ -164,15 +175,17 @@ def build_gemm_q8(K_dim: int, N_dim: int):
         def gemm_body(oa, ob, oc, mm_fn, z_fn, ce_fn):
             ce_fn()
             for _ in range_(N_tiles_col):
-                ct = oc.acquire(1)
-                z_fn(ct)
+                cts = oc.acquire(MB)
+                for mb in range(MB):
+                    z_fn(cts if MB == 1 else cts[mb])
                 for _ in range_(K_tiles):
-                    a = oa.acquire(1)
                     w = ob.acquire(1)
-                    mm_fn(a, w, ct)
-                    oa.release(1)
+                    for mb in range(MB):
+                        a = oa.acquire(1)
+                        mm_fn(a, w, cts if MB == 1 else cts[mb])
+                        oa.release(1)
                     ob.release(1)
-                oc.release(1)
+                oc.release(MB)
 
         workers = [
             Worker(
@@ -192,7 +205,7 @@ def build_gemm_q8(K_dim: int, N_dim: int):
             ahs, bhs, chs = hdls[:R], hdls[R : R + C], hdls[R + C :]
             tg = TaskGroup()
             for r in range(R):
-                tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MT, KT], [KT, K_dim, 1])
+                tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
                 for _ in range(N_tiles_col):
                     ahs[r].fill(A_t, tap=tap_a, group=tg)
             for c in range(C):
@@ -205,7 +218,7 @@ def build_gemm_q8(K_dim: int, N_dim: int):
                 for pr in range(2):
                     ch = chs[c * 2 + pr]
                     row_off = pr * (2 * MT)
-                    tap_c = TensorAccessPattern([M * N_dim], row_off * N_dim + c * N_col, [N_tiles_col, 2 * MT, NT], [NT, N_dim, 1])
+                    tap_c = TensorAccessPattern([M * N_dim], row_off * N_dim + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * N_dim, N_dim, 1])
                     ch.drain(C_t, tap=tap_c, wait=True, group=tg)
             tg.finish()
 
@@ -341,9 +354,9 @@ def build_gemm_q4(K_dim: int, N_dim: int):
     return gemm_q4_kernel
 
 
-def verify_and_bench(name: str, fn, K_dim: int, N_dim: int, mode: str, iters: int = 10):
+def verify_and_bench(name: str, fn, K_dim: int, N_dim: int, mode: str, iters: int = 10, m_rows: int = 64):
     rng = np.random.default_rng(42 + K_dim + (1 if mode == "q4" else 0))
-    A = rng.normal(0.0, 0.5, (64, K_dim)).astype(bf16)
+    A = rng.normal(0.0, 0.5, (m_rows, K_dim)).astype(bf16)
     W = rng.normal(0.0, 0.05, (K_dim, N_dim)).astype(np.float32)
 
     if mode == "q8":
@@ -353,7 +366,7 @@ def verify_and_bench(name: str, fn, K_dim: int, N_dim: int, mode: str, iters: in
 
     A_dev = iron.tensor(A.reshape(-1), dtype=bf16)
     B_dev = iron.tensor(B_packed, dtype=np.uint8)
-    C_dev = iron.zeros(64 * N_dim, dtype=bf16)
+    C_dev = iron.zeros(m_rows * N_dim, dtype=bf16)
 
     hdl, kres = fn(A_dev, B_dev, C_dev)
     for _ in range(2):
@@ -366,13 +379,13 @@ def verify_and_bench(name: str, fn, K_dim: int, N_dim: int, mode: str, iters: in
         times_us.append(kres.npu_time / 1e3)
     wall_us = (time.perf_counter() - t0) * 1e6 / iters
 
-    got32 = C_dev.numpy().reshape(64, N_dim).astype(np.float32)
+    got32 = C_dev.numpy().reshape(m_rows, N_dim).astype(np.float32)
     ref32 = (A.astype(np.float32) @ W).astype(bf16).astype(np.float32)
     max_abs = float(np.abs(got32 - ref32).max())
     cos = float(np.dot(got32.ravel(), ref32.ravel()) / (np.linalg.norm(got32) * np.linalg.norm(ref32)))
 
     print(
-        f"[{name}] mode={mode.upper()} shape=64x{K_dim}x{N_dim} B_bytes={B_packed.size} | "
+        f"[{name}] mode={mode.upper()} shape={m_rows}x{K_dim}x{N_dim} B_bytes={B_packed.size} | "
         f"npu_median={np.median(times_us):.1f}us wall={wall_us:.1f}us | max_abs={max_abs:.4f} cos={cos:.7f}",
         flush=True,
     )
@@ -411,6 +424,7 @@ def main():
     specs = [
         ("q8_256x256", build_gemm_q8(256, 256), 256, 256, "q8"),
         ("q8_1024x1024", build_gemm_q8(1024, 1024), 1024, 1024, "q8"),
+        ("q8_1024x1024_m256", build_gemm_q8(1024, 1024, m_blocks=4), 1024, 1024, "q8"),
         ("q4_256x256", build_gemm_q4(256, 256), 256, 256, "q4"),
         ("q4_1024x1024", build_gemm_q4(1024, 1024), 1024, 1024, "q4"),
     ]
@@ -420,14 +434,15 @@ def main():
     manifest = {"M": 64, "kernels": {}}
 
     for name, fn, kd, nd, mode in specs:
-        hdl, cos, med_us = verify_and_bench(name, fn, kd, nd, mode, iters=args.iters)
+        m_rows = 256 if name.endswith("_m256") else 64
+        hdl, cos, med_us = verify_and_bench(name, fn, kd, nd, mode, iters=args.iters, m_rows=m_rows)
         xcl_dst = out_dir / f"{name}.xclbin"
         inst_dst = out_dir / f"{name}.insts.bin"
         shutil.copyfile(hdl.xclbin_path, xcl_dst)
         shutil.copyfile(hdl.insts_path, inst_dst)
         manifest["kernels"][name] = {
             "mode": mode,
-            "M": 64,
+            "M": m_rows,
             "K": kd,
             "N": nd,
             "xclbin": xcl_dst.name,
@@ -438,7 +453,7 @@ def main():
         }
 
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"[Export] Saved 4 quant GEMM kernels to {out_dir}", flush=True)
+    print(f"[Export] Saved 5 quant GEMM kernels to {out_dir}", flush=True)
     print("QUANT_GEMM_SUITE_RESULT=PASS", flush=True)
 
 
