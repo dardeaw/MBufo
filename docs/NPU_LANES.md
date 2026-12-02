@@ -240,3 +240,22 @@ Cut-off: Q4 must stay >= 0.99 cosine against the reference. `NpuServableHost` (A
 FLUX, Z-Image) and `/admin/load` reject `npu_quant` other than `q8` for those models
 (HTTP 400 `invalid_npu_quant`), `model_mapping.json` no longer lists `npu_q4_q4nx` for
 them, and the hardware tests run Q8 only for them.
+
+### Quant GEMM schedule and `npu_gemm_bench` (2026-12-02)
+
+`NpuQuantGemmEngine` runs `C = A @ W` as 64-row chunks over 1024x1024 and 256x256 blocks. Measured on XDNA2 (Q8, chained dispatch): a 1024 block costs about 60 us (about 2.3 TFLOPS), a 256 block about 22 us (about 0.38 TFLOPS), and a hardware-context switch between the two kernels about 2 ms. Two consequences are now built in:
+
+- **Padding.** A dimension that is not a multiple of 1024 is zero-padded up to the next multiple whenever a cost model over those block costs says the padded schedule is cheaper (`ChoosePaddedDims`). `QuantWeightMatrix::K/N` stay logical, `Kp/Np` are the scheduled sizes. `Gemm` zero-fills A beyond K and drops output columns beyond N, so results do not change.
+- **One kernel family at a time.** `Gemm` sends all 64-row chunks through the 1024 kernel, then all through the 256 kernel, instead of alternating per chunk.
+
+Result on the same shapes (M=512, Q8, resident weights): 2560x2560 0.19 → 0.94 TFLOPS, 3840x3840 0.34 → 1.15, 768x3072 0.26 → 0.94; Z-Image full DiT test 30.2 s → 8.4 s, FLUX 3.5 s → 2.4 s. Correctness against an fp32 host reference (cosine on the last rows, so partial chunks are covered) stays at 0.9998 or better.
+
+`build/npu/npu_gemm_bench` measures the engine alone, so any kernel, packing or host-side change can be compared on the same shapes:
+
+```bash
+export LD_LIBRARY_PATH=/opt/rocm/lib
+build/npu/npu_gemm_bench --shapes 3840x3840,5376x14336 --m 64,512 --check
+build/npu/npu_gemm_bench --mode q4 --streamed          # streamed (non-resident) weights
+```
+
+It is a timing tool, not a ctest. The NPU serves one job at a time, so stop other NPU users first.

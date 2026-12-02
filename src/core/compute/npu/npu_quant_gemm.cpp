@@ -27,7 +27,8 @@ inline void EncodeBfp16Block8(const float vals[8],
     sign[i] = (bits[i] >> 31u) != 0u;
     exp[i] = (bits[i] >> 23u) & 0xFFu;
     mant[i] = (bits[i] & 0x7FFFFFu) | ((exp[i] != 0u) ? 0x800000u : 0u);
-    if (exp[i] > max_exp) max_exp = exp[i];
+    if (exp[i] > max_exp)
+      max_exp = exp[i];
   }
   out[0] = static_cast<std::uint8_t>(max_exp);
   for (int i = 0; i < 8; ++i) {
@@ -37,15 +38,69 @@ inline void EncodeBfp16Block8(const float vals[8],
       m = sign[i] ? static_cast<std::int8_t>(-1) : static_cast<std::int8_t>(0);
     } else {
       const std::uint32_t m32 =
-          sign[i] ? static_cast<std::uint32_t>(-static_cast<std::int32_t>(mant[i]))
-                  : mant[i];
-      const std::int8_t base_m =
-          static_cast<std::int8_t>((m32 >> 17u) & 0xFFu);
-      const std::int32_t shifted =
-          static_cast<std::int32_t>(base_m) >> std::min<std::uint32_t>(shift, 31u);
+          sign[i]
+              ? static_cast<std::uint32_t>(-static_cast<std::int32_t>(mant[i]))
+              : mant[i];
+      const std::int8_t base_m = static_cast<std::int8_t>((m32 >> 17u) & 0xFFu);
+      const std::int32_t shifted = static_cast<std::int32_t>(base_m) >>
+                                   std::min<std::uint32_t>(shift, 31u);
       m = static_cast<std::int8_t>(shifted);
     }
     out[1 + i] = static_cast<std::uint8_t>(m);
+  }
+}
+
+// Measured on XDNA2 (Q8, 64-row chunk, chained dispatch): a 1024x1024 block
+// costs ~60 us and a 256x256 block ~22 us, i.e. a 256 block runs at ~0.38
+// TFLOPS against ~2.3 for a 1024 block. Dimensions that are not multiples of
+// 1024 used to fall back to 256 blocks for the tail (Z-Image's 3840 ran at
+// 0.3 TFLOPS), so a dimension is zero-padded to the next multiple of 1024
+// whenever the model below says the padded schedule is cheaper. Padded K rows
+// and N columns are zero weights; Gemm zero-fills A beyond K and drops the
+// output columns beyond N, so results are unchanged.
+constexpr double kBlock1024Us = 60.0;
+constexpr double kBlock256Us = 22.0;
+
+[[nodiscard]] double ScheduleCostUs(std::size_t K, std::size_t N) noexcept {
+  const std::size_t k1024 = (K / 1024u) * 1024u;
+  const std::size_t n1024 = (N / 1024u) * 1024u;
+  const std::size_t big = (k1024 / 1024u) * (n1024 / 1024u);
+  const std::size_t small = (k1024 / 1024u) * ((N - n1024) / 256u) * 4u +
+                            ((K - k1024) / 256u) * (N / 256u);
+  return big * kBlock1024Us + small * kBlock256Us;
+}
+
+[[nodiscard]] std::size_t RoundUp1024(std::size_t v) noexcept {
+  return (v + 1023u) / 1024u * 1024u;
+}
+
+void ChoosePaddedDims(std::size_t K, std::size_t N, std::size_t* Kp,
+                      std::size_t* Np) noexcept {
+  *Kp = K;
+  *Np = N;
+  double best = ScheduleCostUs(K, N);
+  for (const std::size_t kc : {K, RoundUp1024(K)}) {
+    for (const std::size_t nc : {N, RoundUp1024(N)}) {
+      const double c = ScheduleCostUs(kc, nc);
+      if (c < best) {
+        best = c;
+        *Kp = kc;
+        *Np = nc;
+      }
+    }
+  }
+}
+
+// Gathers the 64x64 K-major tile at (k_off, n_off) of a logical [K, N]
+// matrix into `tile`, zero-filling whatever lies in the padding.
+template<typename Fetch>
+void GatherTileKN(std::size_t k_off, std::size_t n_off, std::size_t K,
+                  std::size_t N, Fetch&& fetch, float* tile) {
+  for (std::size_t k = 0; k < 64u; ++k) {
+    for (std::size_t n = 0; n < 64u; ++n) {
+      tile[k * 64u + n] =
+          (k_off + k < K && n_off + n < N) ? fetch(k_off + k, n_off + n) : 0.0f;
+    }
   }
 }
 
@@ -128,8 +183,10 @@ void PackTileQ4Q4nxKN(const float* w_kn, std::size_t ld_n,
       float w_max = w_min;
       for (int k = k_base + 1; k < k_base + 32; ++k) {
         const float v = w_kn[static_cast<std::size_t>(k) * ld_n + n];
-        if (v < w_min) w_min = v;
-        if (v > w_max) w_max = v;
+        if (v < w_min)
+          w_min = v;
+        if (v > w_max)
+          w_max = v;
       }
       const std::uint16_t mn_bf = FloatToBf16Rne(w_min);
       const float mn_f = Bf16BitsToFloat(mn_bf);
@@ -179,10 +236,10 @@ void DequantTileQ4Q4nxToFloatKN(const std::uint8_t* in_2560,
         const int n1 = n0 + 1;
         const float q0 = static_cast<float>(byte & 0x0Fu);
         const float q1 = static_cast<float>((byte >> 4u) & 0x0Fu);
-        out_kn_64x64[k * 64 + n0] =
-            Bf16BitsToFloat(mins[kg][n0]) + Bf16BitsToFloat(scales[kg][n0]) * q0;
-        out_kn_64x64[k * 64 + n1] =
-            Bf16BitsToFloat(mins[kg][n1]) + Bf16BitsToFloat(scales[kg][n1]) * q1;
+        out_kn_64x64[k * 64 + n0] = Bf16BitsToFloat(mins[kg][n0]) +
+                                    Bf16BitsToFloat(scales[kg][n0]) * q0;
+        out_kn_64x64[k * 64 + n1] = Bf16BitsToFloat(mins[kg][n1]) +
+                                    Bf16BitsToFloat(scales[kg][n1]) * q1;
       }
     }
   }
@@ -202,28 +259,35 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
   }
   kernel_dir_ = dir;
   session_ = HrxSession::Open(0, error);
-  if (session_ == nullptr) return false;
+  if (session_ == nullptr)
+    return false;
 
   const char* kNames[4] = {"q8_256x256", "q8_1024x1024", "q4_256x256",
                            "q4_1024x1024"};
   for (const char* name : kNames) {
     const std::string xcl = dir + "/" + name + ".xclbin";
     const std::string ins = dir + "/" + name + ".insts.bin";
-    if (!session_->LoadIronKernel(name, xcl, ins, error)) return false;
+    if (!session_->LoadIronKernel(name, xcl, ins, error))
+      return false;
   }
 
   for (std::size_t i = 0; i < kMaxK1024Slices; ++i) {
-    a_bo_1024_[i] = session_->AllocBo(kQuantGemmM * 1024u * sizeof(std::uint16_t), error);
-    if (!a_bo_1024_[i]) return false;
+    a_bo_1024_[i] =
+        session_->AllocBo(kQuantGemmM * 1024u * sizeof(std::uint16_t), error);
+    if (!a_bo_1024_[i])
+      return false;
   }
   for (std::size_t i = 0; i < kMaxK256Slices; ++i) {
-    a_bo_256_[i] = session_->AllocBo(kQuantGemmM * 256u * sizeof(std::uint16_t), error);
-    if (!a_bo_256_[i]) return false;
+    a_bo_256_[i] =
+        session_->AllocBo(kQuantGemmM * 256u * sizeof(std::uint16_t), error);
+    if (!a_bo_256_[i])
+      return false;
   }
   for (std::size_t i = 0; i < kBatch1024; ++i) {
     b_q8_stage_1024_[i] = session_->AllocBo(kQ8Block1024Bytes, error);
     b_q4_stage_1024_[i] = session_->AllocBo(kQ4Block1024Bytes, error);
-    c_bo_1024_[i] = session_->AllocBo(kQuantGemmM * 1024u * sizeof(std::uint16_t), error);
+    c_bo_1024_[i] =
+        session_->AllocBo(kQuantGemmM * 1024u * sizeof(std::uint16_t), error);
     if (!b_q8_stage_1024_[i] || !b_q4_stage_1024_[i] || !c_bo_1024_[i]) {
       return false;
     }
@@ -231,7 +295,8 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
   for (std::size_t i = 0; i < kBatch256; ++i) {
     b_q8_stage_256_[i] = session_->AllocBo(kQ8Block256Bytes, error);
     b_q4_stage_256_[i] = session_->AllocBo(kQ4Block256Bytes, error);
-    c_bo_256_[i] = session_->AllocBo(kQuantGemmM * 256u * sizeof(std::uint16_t), error);
+    c_bo_256_[i] =
+        session_->AllocBo(kQuantGemmM * 256u * sizeof(std::uint16_t), error);
     if (!b_q8_stage_256_[i] || !b_q4_stage_256_[i] || !c_bo_256_[i]) {
       return false;
     }
@@ -244,14 +309,17 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
 bool NpuQuantGemmEngine::MaterializeBlocks(QuantWeightMatrix* out,
                                            bool make_bo_resident,
                                            std::string* error) {
-  if (!make_bo_resident) return true;
+  if (!make_bo_resident)
+    return true;
   if (!ready_ || session_ == nullptr) {
-    if (error != nullptr) *error = "NpuQuantGemmEngine not initialized";
+    if (error != nullptr)
+      *error = "NpuQuantGemmEngine not initialized";
     return false;
   }
   for (auto& blk : out->blocks) {
     blk.bo = session_->AllocBo(blk.host_bytes.size(), error);
-    if (!blk.bo) return false;
+    if (!blk.bo)
+      return false;
     std::memcpy(blk.bo->map<void*>(), blk.host_bytes.data(),
                 blk.host_bytes.size());
     blk.bo->flush();
@@ -265,7 +333,8 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
                                       bool make_bo_resident,
                                       QuantWeightMatrix* out,
                                       std::string* error) {
-  if (out == nullptr || w_kn == nullptr) return false;
+  if (out == nullptr || w_kn == nullptr)
+    return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {
     if (error != nullptr) {
       *error = "PackMatrixKN requires K and N positive multiples of 256";
@@ -273,14 +342,17 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
     return false;
   }
   if (mode != NpuQuantMode::kQ8Bfp16 && mode != NpuQuantMode::kQ4Q4nx) {
-    if (error != nullptr) *error = "PackMatrixKN requires kQ8Bfp16 or kQ4Q4nx";
+    if (error != nullptr)
+      *error = "PackMatrixKN requires kQ8Bfp16 or kQ4Q4nx";
     return false;
   }
 
   out->mode = mode;
   out->K = K;
   out->N = N;
-  BuildBlockSchedule(K, N, mode, &out->blocks, &out->total_packed_bytes);
+  ChoosePaddedDims(K, N, &out->Kp, &out->Np);
+  BuildBlockSchedule(out->Kp, out->Np, mode, &out->blocks,
+                     &out->total_packed_bytes);
 
   const std::size_t tile_bytes =
       (mode == NpuQuantMode::kQ8Bfp16) ? kQ8TileBytes : kQ4TileBytes;
@@ -292,16 +364,26 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
     const std::size_t n_col = bdim / 4u;
     const std::size_t n_tiles_col = n_col / 64u;
     std::uint8_t* dst = blk.host_bytes.data();
+    float tile_kn[64 * 64];
     for (std::size_t c = 0; c < 4u; ++c) {
       for (std::size_t nt = 0; nt < n_tiles_col; ++nt) {
         const std::size_t n_off = blk.n0 + c * n_col + nt * 64u;
         for (std::size_t kt = 0; kt < k_tiles; ++kt) {
           const std::size_t k_off = blk.k0 + kt * 64u;
           const float* tile_ptr = w_kn + k_off * N + n_off;
+          std::size_t ld = N;
+          if (k_off + 64u > K || n_off + 64u > N) {
+            GatherTileKN(
+                k_off, n_off, K, N,
+                [&](std::size_t k, std::size_t n) { return w_kn[k * N + n]; },
+                tile_kn);
+            tile_ptr = tile_kn;
+            ld = 64u;
+          }
           if (mode == NpuQuantMode::kQ8Bfp16) {
-            PackTileQ8Bfp16KN(tile_ptr, N, dst);
+            PackTileQ8Bfp16KN(tile_ptr, ld, dst);
           } else {
-            PackTileQ4Q4nxKN(tile_ptr, N, dst);
+            PackTileQ4Q4nxKN(tile_ptr, ld, dst);
           }
           dst += tile_bytes;
         }
@@ -320,7 +402,8 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
                                       bool make_bo_resident,
                                       QuantWeightMatrix* out,
                                       std::string* error) {
-  if (out == nullptr || w_nk == nullptr) return false;
+  if (out == nullptr || w_nk == nullptr)
+    return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {
     if (error != nullptr) {
       *error = "PackMatrixNK requires K and N positive multiples of 256";
@@ -330,7 +413,9 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
   out->mode = mode;
   out->K = K;
   out->N = N;
-  BuildBlockSchedule(K, N, mode, &out->blocks, &out->total_packed_bytes);
+  ChoosePaddedDims(K, N, &out->Kp, &out->Np);
+  BuildBlockSchedule(out->Kp, out->Np, mode, &out->blocks,
+                     &out->total_packed_bytes);
 
   const std::size_t tile_bytes =
       (mode == NpuQuantMode::kQ8Bfp16) ? kQ8TileBytes : kQ4TileBytes;
@@ -349,9 +434,11 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
         for (std::size_t kt = 0; kt < k_tiles; ++kt) {
           const std::size_t k_off = blk.k0 + kt * 64u;
           for (std::size_t n = 0; n < 64u; ++n) {
+            const bool n_ok = n_off + n < N;
             const float* src_row = w_nk + (n_off + n) * K + k_off;
             for (std::size_t k = 0; k < 64u; ++k) {
-              tile_kn[k * 64u + n] = src_row[k];
+              tile_kn[k * 64u + n] =
+                  (n_ok && k_off + k < K) ? src_row[k] : 0.0f;
             }
           }
           if (mode == NpuQuantMode::kQ8Bfp16) {
@@ -377,7 +464,8 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(const std::uint16_t* w_bf16_nk,
                                           bool make_bo_resident,
                                           QuantWeightMatrix* out,
                                           std::string* error) {
-  if (out == nullptr || w_bf16_nk == nullptr) return false;
+  if (out == nullptr || w_bf16_nk == nullptr)
+    return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {
     if (error != nullptr) {
       *error = "PackMatrixBf16NK requires K and N positive multiples of 256";
@@ -387,7 +475,9 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(const std::uint16_t* w_bf16_nk,
   out->mode = mode;
   out->K = K;
   out->N = N;
-  BuildBlockSchedule(K, N, mode, &out->blocks, &out->total_packed_bytes);
+  ChoosePaddedDims(K, N, &out->Kp, &out->Np);
+  BuildBlockSchedule(out->Kp, out->Np, mode, &out->blocks,
+                     &out->total_packed_bytes);
 
   const std::size_t tile_bytes =
       (mode == NpuQuantMode::kQ8Bfp16) ? kQ8TileBytes : kQ4TileBytes;
@@ -406,9 +496,11 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(const std::uint16_t* w_bf16_nk,
         for (std::size_t kt = 0; kt < k_tiles; ++kt) {
           const std::size_t k_off = blk.k0 + kt * 64u;
           for (std::size_t n = 0; n < 64u; ++n) {
+            const bool n_ok = n_off + n < N;
             const std::uint16_t* src_row = w_bf16_nk + (n_off + n) * K + k_off;
             for (std::size_t k = 0; k < 64u; ++k) {
-              tile_kn[k * 64u + n] = Bf16BitsToFloat(src_row[k]);
+              tile_kn[k * 64u + n] =
+                  (n_ok && k_off + k < K) ? Bf16BitsToFloat(src_row[k]) : 0.0f;
             }
           }
           if (mode == NpuQuantMode::kQ8Bfp16) {
@@ -433,11 +525,13 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                               const float* bias, double* npu_ms_accum,
                               std::string* error) {
   if (!ready_ || session_ == nullptr) {
-    if (error != nullptr) *error = "NpuQuantGemmEngine not initialized";
+    if (error != nullptr)
+      *error = "NpuQuantGemmEngine not initialized";
     return false;
   }
   if (M == 0 || W.K == 0 || W.N == 0 || A == nullptr || C == nullptr) {
-    if (error != nullptr) *error = "NpuQuantGemmEngine::Gemm invalid dimensions";
+    if (error != nullptr)
+      *error = "NpuQuantGemmEngine::Gemm invalid dimensions";
     return false;
   }
 
@@ -460,7 +554,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     if (blk.block_dim == 1024u) {
       const std::size_t idx = blk.k0 / 1024u;
       if (idx >= kMaxK1024Slices) {
-        if (error != nullptr) *error = "K exceeds kMaxK1024Slices";
+        if (error != nullptr)
+          *error = "K exceeds kMaxK1024Slices";
         return false;
       }
       need_1024[idx] = true;
@@ -468,7 +563,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     } else {
       const std::size_t idx = blk.k0 / 256u;
       if (idx >= kMaxK256Slices) {
-        if (error != nullptr) *error = "K exceeds kMaxK256Slices";
+        if (error != nullptr)
+          *error = "K exceeds kMaxK256Slices";
         return false;
       }
       need_256[idx] = true;
@@ -476,140 +572,99 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     }
   }
 
-  const std::string k_1024_name =
-      (W.mode == NpuQuantMode::kQ8Bfp16) ? "q8_1024x1024" : "q4_1024x1024";
-  const std::string k_256_name =
-      (W.mode == NpuQuantMode::kQ8Bfp16) ? "q8_256x256" : "q4_256x256";
+  const bool q8 = W.mode == NpuQuantMode::kQ8Bfp16;
 
-  for (std::size_t m0 = 0; m0 < M; m0 += kQuantGemmM) {
-    const std::size_t m_valid = std::min<std::size_t>(kQuantGemmM, M - m0);
+  // One kernel family at a time: switching between the 1024 and 256 xclbins
+  // reconfigures the hardware context (~2 ms), so all 64-row chunks of a
+  // family are dispatched back to back instead of alternating per chunk.
+  auto run_phase =
+      [&](std::size_t dim, const std::vector<const QuantWeightBlock*>& blks,
+          const char* kernel, const bool* need, std::size_t n_slices,
+          std::unique_ptr<hrx::ext::bo>* a_bo, std::size_t batch,
+          std::unique_ptr<hrx::ext::bo>* b_stage,
+          std::unique_ptr<hrx::ext::bo>* c_bo) -> bool {
+    if (blks.empty())
+      return true;
+    for (std::size_t m0 = 0; m0 < M; m0 += kQuantGemmM) {
+      const std::size_t m_valid = std::min<std::size_t>(kQuantGemmM, M - m0);
 
-    for (std::size_t ks = 0; ks < kMaxK1024Slices; ++ks) {
-      if (!need_1024[ks]) continue;
-      const std::size_t k0 = ks * 1024u;
-      auto* a_dst = a_bo_1024_[ks]->map<std::uint16_t*>();
-      std::memset(a_dst, 0, kQuantGemmM * 1024u * sizeof(std::uint16_t));
-      for (std::size_t r = 0; r < m_valid; ++r) {
-        const float* a_src = A + (m0 + r) * K + k0;
-        std::uint16_t* a_row = a_dst + r * 1024u;
-        for (std::size_t k = 0; k < 1024u; ++k) {
-          a_row[k] = FloatToBf16Rne(a_src[k]);
-        }
-      }
-      a_bo_1024_[ks]->flush();
-    }
-
-    for (std::size_t ks = 0; ks < kMaxK256Slices; ++ks) {
-      if (!need_256[ks]) continue;
-      const std::size_t k0 = ks * 256u;
-      auto* a_dst = a_bo_256_[ks]->map<std::uint16_t*>();
-      std::memset(a_dst, 0, kQuantGemmM * 256u * sizeof(std::uint16_t));
-      for (std::size_t r = 0; r < m_valid; ++r) {
-        const float* a_src = A + (m0 + r) * K + k0;
-        std::uint16_t* a_row = a_dst + r * 256u;
-        for (std::size_t k = 0; k < 256u; ++k) {
-          a_row[k] = FloatToBf16Rne(a_src[k]);
-        }
-      }
-      a_bo_256_[ks]->flush();
-    }
-
-    // Dispatch 1024x1024 blocks in batches of kBatch1024
-    for (std::size_t b0 = 0; b0 < blks_1024.size(); b0 += kBatch1024) {
-      const std::size_t b_cnt =
-          std::min<std::size_t>(kBatch1024, blks_1024.size() - b0);
-      std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
-      steps.reserve(b_cnt);
-
-      for (std::size_t i = 0; i < b_cnt; ++i) {
-        const QuantWeightBlock* blk = blks_1024[b0 + i];
-        const hrx::bo* b_ptr = nullptr;
-        if (blk->bo != nullptr) {
-          b_ptr = blk->bo.get();
-        } else {
-          auto& stg = (W.mode == NpuQuantMode::kQ8Bfp16) ? b_q8_stage_1024_[i]
-                                                         : b_q4_stage_1024_[i];
-          std::memcpy(stg->map<void*>(), blk->host_bytes.data(),
-                      blk->host_bytes.size());
-          stg->flush();
-          b_ptr = stg.get();
-        }
-        steps.push_back(
-            {k_1024_name,
-             {a_bo_1024_[blk->k0 / 1024u].get(), b_ptr, c_bo_1024_[i].get()}});
-      }
-
-      const auto t0 = std::chrono::steady_clock::now();
-      if (!session_->RunKernelChain(steps, error)) return false;
-      const auto t1 = std::chrono::steady_clock::now();
-      if (npu_ms_accum != nullptr) {
-        *npu_ms_accum +=
-            std::chrono::duration<double, std::milli>(t1 - t0).count();
-      }
-
-      for (std::size_t i = 0; i < b_cnt; ++i) {
-        const QuantWeightBlock* blk = blks_1024[b0 + i];
-        c_bo_1024_[i]->invalidate();
-        const auto* c_src = c_bo_1024_[i]->map<const std::uint16_t*>();
+      for (std::size_t ks = 0; ks < n_slices; ++ks) {
+        if (!need[ks])
+          continue;
+        const std::size_t k0 = ks * dim;
+        // Columns at or beyond the logical K are padding: zero activations.
+        const std::size_t k_valid = k0 < K ? std::min(dim, K - k0) : 0;
+        auto* a_dst = a_bo[ks]->map<std::uint16_t*>();
+        std::memset(a_dst, 0, kQuantGemmM * dim * sizeof(std::uint16_t));
         for (std::size_t r = 0; r < m_valid; ++r) {
-          float* c_dst = C + (m0 + r) * N + blk->n0;
-          const std::uint16_t* c_row = c_src + r * 1024u;
-          for (std::size_t n = 0; n < 1024u; ++n) {
-            c_dst[n] += Bf16BitsToFloat(c_row[n]);
+          const float* a_src = A + (m0 + r) * K + k0;
+          std::uint16_t* a_row = a_dst + r * dim;
+          for (std::size_t k = 0; k < k_valid; ++k) {
+            a_row[k] = FloatToBf16Rne(a_src[k]);
+          }
+        }
+        a_bo[ks]->flush();
+      }
+
+      for (std::size_t b0 = 0; b0 < blks.size(); b0 += batch) {
+        const std::size_t b_cnt =
+            std::min<std::size_t>(batch, blks.size() - b0);
+        std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
+        steps.reserve(b_cnt);
+        for (std::size_t i = 0; i < b_cnt; ++i) {
+          const QuantWeightBlock* blk = blks[b0 + i];
+          const hrx::bo* b_ptr = nullptr;
+          if (blk->bo != nullptr) {
+            b_ptr = blk->bo.get();
+          } else {
+            auto& stg = b_stage[i];
+            std::memcpy(stg->map<void*>(), blk->host_bytes.data(),
+                        blk->host_bytes.size());
+            stg->flush();
+            b_ptr = stg.get();
+          }
+          steps.push_back(
+              {kernel, {a_bo[blk->k0 / dim].get(), b_ptr, c_bo[i].get()}});
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!session_->RunKernelChain(steps, error))
+          return false;
+        const auto t1 = std::chrono::steady_clock::now();
+        if (npu_ms_accum != nullptr) {
+          *npu_ms_accum +=
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+
+        for (std::size_t i = 0; i < b_cnt; ++i) {
+          const QuantWeightBlock* blk = blks[b0 + i];
+          // Output columns at or beyond the logical N are padding: dropped.
+          const std::size_t n_valid = std::min(dim, N - blk->n0);
+          c_bo[i]->invalidate();
+          const auto* c_src = c_bo[i]->map<const std::uint16_t*>();
+          for (std::size_t r = 0; r < m_valid; ++r) {
+            float* c_dst = C + (m0 + r) * N + blk->n0;
+            const std::uint16_t* c_row = c_src + r * dim;
+            for (std::size_t n = 0; n < n_valid; ++n) {
+              c_dst[n] += Bf16BitsToFloat(c_row[n]);
+            }
           }
         }
       }
     }
+    return true;
+  };
 
-    // Dispatch 256x256 blocks in batches of kBatch256
-    for (std::size_t b0 = 0; b0 < blks_256.size(); b0 += kBatch256) {
-      const std::size_t b_cnt =
-          std::min<std::size_t>(kBatch256, blks_256.size() - b0);
-      std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
-      steps.reserve(b_cnt);
-
-      for (std::size_t i = 0; i < b_cnt; ++i) {
-        const QuantWeightBlock* blk = blks_256[b0 + i];
-        const hrx::bo* b_ptr = nullptr;
-        if (blk->bo != nullptr) {
-          b_ptr = blk->bo.get();
-        } else {
-          auto& stg = (W.mode == NpuQuantMode::kQ8Bfp16) ? b_q8_stage_256_[i]
-                                                         : b_q4_stage_256_[i];
-          std::memcpy(stg->map<void*>(), blk->host_bytes.data(),
-                      blk->host_bytes.size());
-          stg->flush();
-          b_ptr = stg.get();
-        }
-        steps.push_back(
-            {k_256_name,
-             {a_bo_256_[blk->k0 / 256u].get(), b_ptr, c_bo_256_[i].get()}});
-      }
-
-      const auto t0 = std::chrono::steady_clock::now();
-      if (!session_->RunKernelChain(steps, error)) return false;
-      const auto t1 = std::chrono::steady_clock::now();
-      if (npu_ms_accum != nullptr) {
-        *npu_ms_accum +=
-            std::chrono::duration<double, std::milli>(t1 - t0).count();
-      }
-
-      for (std::size_t i = 0; i < b_cnt; ++i) {
-        const QuantWeightBlock* blk = blks_256[b0 + i];
-        c_bo_256_[i]->invalidate();
-        const auto* c_src = c_bo_256_[i]->map<const std::uint16_t*>();
-        for (std::size_t r = 0; r < m_valid; ++r) {
-          float* c_dst = C + (m0 + r) * N + blk->n0;
-          const std::uint16_t* c_row = c_src + r * 256u;
-          for (std::size_t n = 0; n < 256u; ++n) {
-            c_dst[n] += Bf16BitsToFloat(c_row[n]);
-          }
-        }
-      }
-    }
+  if (!run_phase(1024u, blks_1024, q8 ? "q8_1024x1024" : "q4_1024x1024",
+                 need_1024, kMaxK1024Slices, a_bo_1024_.data(), kBatch1024,
+                 q8 ? b_q8_stage_1024_.data() : b_q4_stage_1024_.data(),
+                 c_bo_1024_.data())) {
+    return false;
   }
-
-  return true;
+  return run_phase(256u, blks_256, q8 ? "q8_256x256" : "q4_256x256", need_256,
+                   kMaxK256Slices, a_bo_256_.data(), kBatch256,
+                   q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(),
+                   c_bo_256_.data());
 }
 
 }  // namespace mbufo::core::npu
