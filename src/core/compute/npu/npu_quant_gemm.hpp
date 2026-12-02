@@ -71,8 +71,10 @@ struct QuantWeightBlock {
 
 struct QuantWeightMatrix {
   NpuQuantMode mode{NpuQuantMode::kQ8Bfp16};
-  std::size_t K{0};
+  std::size_t K{0};   ///< Logical dimensions (what callers pass / receive).
   std::size_t N{0};
+  std::size_t Kp{0};  ///< Scheduled dimensions: K / N, or zero-padded up to a
+  std::size_t Np{0};  ///< multiple of 1024 when that schedule is cheaper.
   std::size_t total_packed_bytes{0};
   std::vector<QuantWeightBlock> blocks;
 };
