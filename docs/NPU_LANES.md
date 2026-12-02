@@ -259,3 +259,13 @@ build/npu/npu_gemm_bench --mode q4 --streamed          # streamed (non-resident)
 ```
 
 It is a timing tool, not a ctest. The NPU serves one job at a time, so stop other NPU users first.
+
+#### 256-row kernel and bounded host threads (2026-12-02)
+
+The 64-row kernel is bound by streaming the weights: every B tile is read from memory for just 64 rows of A. `q8_1024x1024_m256` (`build_gemm_q8(..., m_blocks=4)` in `e10_quant_gemm.py`) keeps each B tile in L1 while four 64-row blocks of A are multiplied against it. One 1024x1024 dispatch measured on silicon: 64 rows 127 us, 128 rows 147 us, 256 rows 221 us. The engine loads it when `q8_1024x1024_m256.xclbin` is present in the kernel directory (absent or failing to load only costs speed) and uses it when the cost model says it needs fewer microseconds (`chunks256 * 122 us < chunks64 * 60 us`).
+
+Once the kernel got faster the host side dominated, so the fp32→bf16 conversion of A and the fp32 accumulation of C now run in parallel (rows split across threads, so blocks that add into the same C columns never race). The thread count is capped at 16, the physical cores: with the OpenMP default (all 32 hardware threads) these loops ran about 10x slower on the shared host because the SMT siblings spin-wait against the serving process.
+
+`npu_gemm_bench`, Q8, resident weights, TFLOPS at M=512 (K x N): 3840x3840 0.34 → 3.37; 2048x2048 1.2 → 3.0; 5376x14336 1.3 → 3.5. Small M gains nothing: Z-Image runs 96 tokens (M=96), where the fixed ~38 us per kernel dispatch dominates, so its DiT step stays at the 8.4 to 9.3 s from the padding change. Correctness against the fp32 reference stays at cosine 0.9998 or better, and the DiT energy checksums are unchanged (1050.1 Z-Image, 3944.8 FLUX).
+
+To (re)build the kernels: `~/venv-npu/bin/python src/core/compute/npu/assets/e10_quant_gemm.py --export-bundle <dir>` writes all five xclbins plus `manifest.json`.
