@@ -1,10 +1,15 @@
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <thread>
 #include <utility>
 
@@ -13,6 +18,21 @@
 
 namespace mbufo::core::npu {
 namespace {
+
+// Threads for the host-side bf16 conversion and fp32 accumulation around each
+// NPU dispatch: the physical cores, not every hardware thread. Using the SMT
+// siblings as well (the OpenMP default) made these loops ~10x slower on the
+// shared host because the extra threads spin-wait against the serving process.
+int HostThreads() {
+  static const int n = [] {
+#ifdef _OPENMP
+    return std::max(1, std::min(16, omp_get_max_threads()));
+#else
+    return 1;
+#endif
+  }();
+  return n;
+}
 
 inline void EncodeBfp16Block8(const float vals[8],
                               std::uint8_t out[9]) noexcept {
@@ -60,6 +80,7 @@ inline void EncodeBfp16Block8(const float vals[8],
 // output columns beyond N, so results are unchanged.
 constexpr double kBlock1024Us = 60.0;
 constexpr double kBlock256Us = 22.0;
+constexpr double kBlockM256Us = 122.0;  // 1024 block, 256-row kernel
 
 [[nodiscard]] double ScheduleCostUs(std::size_t K, std::size_t N) noexcept {
   const std::size_t k1024 = (K / 1024u) * 1024u;
@@ -271,6 +292,19 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       return false;
   }
 
+  // Optional Q8 kernel that processes 256 rows per call (reuses each streamed
+  // B tile 4x). Absent or failing to load only costs speed.
+  has_q8_m256_ = false;
+  {
+    const std::string name = "q8_1024x1024_m256";
+    const std::string xcl = dir + "/" + name + ".xclbin";
+    const std::string ins = dir + "/" + name + ".insts.bin";
+    std::string load_err;
+    if (std::filesystem::exists(xcl) &&
+        session_->LoadIronKernel(name, xcl, ins, &load_err)) {
+      has_q8_m256_ = true;
+    }
+  }
   for (std::size_t i = 0; i < kMaxK1024Slices; ++i) {
     a_bo_1024_[i] =
         session_->AllocBo(kQuantGemmM * 1024u * sizeof(std::uint16_t), error);
@@ -299,6 +333,21 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
         session_->AllocBo(kQuantGemmM * 256u * sizeof(std::uint16_t), error);
     if (!b_q8_stage_256_[i] || !b_q4_stage_256_[i] || !c_bo_256_[i]) {
       return false;
+    }
+  }
+
+  if (has_q8_m256_) {
+    for (std::size_t i = 0; i < kMaxK1024Slices; ++i) {
+      a_bo_m256_[i] = session_->AllocBo(
+          kQuantGemmM256 * 1024u * sizeof(std::uint16_t), error);
+      if (!a_bo_m256_[i])
+        return false;
+    }
+    for (std::size_t i = 0; i < kBatch1024; ++i) {
+      c_bo_m256_[i] = session_->AllocBo(
+          kQuantGemmM256 * 1024u * sizeof(std::uint16_t), error);
+      if (!c_bo_m256_[i])
+        return false;
     }
   }
 
@@ -537,6 +586,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
 
   const std::size_t K = W.K;
   const std::size_t N = W.N;
+#pragma omp parallel for schedule(static) \
+    num_threads(HostThreads()) if (M >= 32)
   for (std::size_t r = 0; r < M; ++r) {
     float* c_row = C + r * N;
     if (bias != nullptr) {
@@ -577,16 +628,17 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   // One kernel family at a time: switching between the 1024 and 256 xclbins
   // reconfigures the hardware context (~2 ms), so all 64-row chunks of a
   // family are dispatched back to back instead of alternating per chunk.
-  auto run_phase =
-      [&](std::size_t dim, const std::vector<const QuantWeightBlock*>& blks,
-          const char* kernel, const bool* need, std::size_t n_slices,
-          std::unique_ptr<hrx::ext::bo>* a_bo, std::size_t batch,
-          std::unique_ptr<hrx::ext::bo>* b_stage,
-          std::unique_ptr<hrx::ext::bo>* c_bo) -> bool {
+  auto run_phase = [&](std::size_t dim, std::size_t rows,
+                       const std::vector<const QuantWeightBlock*>& blks,
+                       const char* kernel, const bool* need,
+                       std::size_t n_slices,
+                       std::unique_ptr<hrx::ext::bo>* a_bo, std::size_t batch,
+                       std::unique_ptr<hrx::ext::bo>* b_stage,
+                       std::unique_ptr<hrx::ext::bo>* c_bo) -> bool {
     if (blks.empty())
       return true;
-    for (std::size_t m0 = 0; m0 < M; m0 += kQuantGemmM) {
-      const std::size_t m_valid = std::min<std::size_t>(kQuantGemmM, M - m0);
+    for (std::size_t m0 = 0; m0 < M; m0 += rows) {
+      const std::size_t m_valid = std::min<std::size_t>(rows, M - m0);
 
       for (std::size_t ks = 0; ks < n_slices; ++ks) {
         if (!need[ks])
@@ -595,7 +647,9 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         // Columns at or beyond the logical K are padding: zero activations.
         const std::size_t k_valid = k0 < K ? std::min(dim, K - k0) : 0;
         auto* a_dst = a_bo[ks]->map<std::uint16_t*>();
-        std::memset(a_dst, 0, kQuantGemmM * dim * sizeof(std::uint16_t));
+        std::memset(a_dst, 0, rows * dim * sizeof(std::uint16_t));
+#pragma omp parallel for schedule(static) \
+    num_threads(HostThreads()) if (m_valid >= 16)
         for (std::size_t r = 0; r < m_valid; ++r) {
           const float* a_src = A + (m0 + r) * K + k0;
           std::uint16_t* a_row = a_dst + r * dim;
@@ -636,16 +690,25 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
               std::chrono::duration<double, std::milli>(t1 - t0).count();
         }
 
+        // Accumulate the finished blocks into C. Blocks that share an output
+        // column range (different K slices) add into the same elements, so the
+        // parallel split is over rows: each thread owns whole rows of C.
+        std::array<const std::uint16_t*, 48> c_src{};
+        std::array<std::size_t, 48> n_valid{};
         for (std::size_t i = 0; i < b_cnt; ++i) {
           const QuantWeightBlock* blk = blks[b0 + i];
           // Output columns at or beyond the logical N are padding: dropped.
-          const std::size_t n_valid = std::min(dim, N - blk->n0);
+          n_valid[i] = std::min(dim, N - blk->n0);
           c_bo[i]->invalidate();
-          const auto* c_src = c_bo[i]->map<const std::uint16_t*>();
-          for (std::size_t r = 0; r < m_valid; ++r) {
-            float* c_dst = C + (m0 + r) * N + blk->n0;
-            const std::uint16_t* c_row = c_src + r * dim;
-            for (std::size_t n = 0; n < n_valid; ++n) {
+          c_src[i] = c_bo[i]->map<const std::uint16_t*>();
+        }
+#pragma omp parallel for schedule(static) \
+    num_threads(HostThreads()) if (m_valid >= 16)
+        for (std::size_t r = 0; r < m_valid; ++r) {
+          for (std::size_t i = 0; i < b_cnt; ++i) {
+            float* c_dst = C + (m0 + r) * N + blks[b0 + i]->n0;
+            const std::uint16_t* c_row = c_src[i] + r * dim;
+            for (std::size_t n = 0; n < n_valid[i]; ++n) {
               c_dst[n] += Bf16BitsToFloat(c_row[n]);
             }
           }
@@ -655,16 +718,29 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     return true;
   };
 
-  if (!run_phase(1024u, blks_1024, q8 ? "q8_1024x1024" : "q4_1024x1024",
-                 need_1024, kMaxK1024Slices, a_bo_1024_.data(), kBatch1024,
-                 q8 ? b_q8_stage_1024_.data() : b_q4_stage_1024_.data(),
-                 c_bo_1024_.data())) {
+  // Weight streaming bounds the 64-row kernel: a 1024x1024 block costs ~60 us
+  // for 64 rows but only ~120 us for 256 (the 256-row kernel reuses each B tile
+  // four times). Use it when it needs fewer estimated microseconds.
+  const std::size_t chunks64 = (M + 63u) / 64u;
+  const std::size_t chunks256 = (M + 255u) / 256u;
+  const bool use_m256 = has_q8_m256_ && q8 && !blks_1024.empty() &&
+                        chunks256 * kBlockM256Us < chunks64 * kBlock1024Us;
+  const bool ok_1024 =
+      use_m256
+          ? run_phase(1024u, kQuantGemmM256, blks_1024, "q8_1024x1024_m256",
+                      need_1024, kMaxK1024Slices, a_bo_m256_.data(), kBatch1024,
+                      b_q8_stage_1024_.data(), c_bo_m256_.data())
+          : run_phase(1024u, kQuantGemmM, blks_1024,
+                      q8 ? "q8_1024x1024" : "q4_1024x1024", need_1024,
+                      kMaxK1024Slices, a_bo_1024_.data(), kBatch1024,
+                      q8 ? b_q8_stage_1024_.data() : b_q4_stage_1024_.data(),
+                      c_bo_1024_.data());
+  if (!ok_1024)
     return false;
-  }
-  return run_phase(256u, blks_256, q8 ? "q8_256x256" : "q4_256x256", need_256,
-                   kMaxK256Slices, a_bo_256_.data(), kBatch256,
-                   q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(),
-                   c_bo_256_.data());
+  return run_phase(
+      256u, kQuantGemmM, blks_256, q8 ? "q8_256x256" : "q4_256x256", need_256,
+      kMaxK256Slices, a_bo_256_.data(), kBatch256,
+      q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(), c_bo_256_.data());
 }
 
 }  // namespace mbufo::core::npu
