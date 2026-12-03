@@ -111,6 +111,7 @@ class NpuQuantGemmEngine {
       std::string* error = nullptr);
 
   [[nodiscard]] bool ready() const noexcept { return ready_; }
+  [[nodiscard]] const std::string& kernel_dir() const noexcept { return kernel_dir_; }
   [[nodiscard]] const NpuGemmStats& stats() const noexcept { return stats_; }
   void ResetStats() noexcept { stats_ = NpuGemmStats{}; }
   [[nodiscard]] HrxSession* session() noexcept { return session_.get(); }
