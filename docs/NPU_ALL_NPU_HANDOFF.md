@@ -1,0 +1,194 @@
+# 全模型全 NPU 加速：交接文件
+
+日期：2026-12-03。接手的人讀這一份就能繼續，不需要看對話紀錄。所有「實測」都是在 .55（Strix Halo，XDNA2）上跑出來的；「推算」是拿實測數字做算術，沒有實跑；「未確認」是我沒有查證的。
+
+## 1. 目標與定義
+
+使用者要求：**所有 NPU 模型的所有數值運算都在 NPU 上，不能用到 CPU 或 GPU。**
+
+我採用的定義（使用者沒有反對）：
+- NPU 做所有數值運算：矩陣乘、norm、RoPE、激活、softmax、attention、卷積、取樣的 argmax 與 top-k。
+- CPU 只做非數值的事：tokenizer 字串處理、檔案與網路 I/O、派發排程、DMA 設定。
+- GPU（mbufo 的 HIP 路徑）完全不用。
+- 驗收方式：每個模型要有「每個 op 在哪個裝置」的報表，CPU 與 GPU 的運算時間趨近 0。這份報表還沒做（見 P0 的剩餘項目）。
+
+## 2. 目前狀態
+
+### 已經在 main 的東西（都沒有部署到 production）
+| commit | 內容 |
+|---|---|
+| `c3f673be` | GEMM 補零到 1024 倍數、同種 kernel 連續送、`npu_gemm_bench` |
+| `3c14fb87` | 256 列 Q8 kernel、host 轉換與累加平行化（上限 16 條執行緒） |
+| `1af4b18f` | 128 列 Q8 kernel、64/128/256 列 kernel 的表格化選擇 |
+| `fac11442` | 分塊 host attention（`HostAttention`）、`npu_attn_bench` |
+| `460c1550`、`e13` | S=512 的融合 attention 原型（已被取代，保留作紀錄） |
+| `2654f01b` | 128 維、雙向 flash attention（由 IRON 的 MHA operator 改造） |
+| `22706d78` | `NpuFlashAttention` C++ runtime，接進 FLUX 與 Z-Image DiT |
+| `a52a8171` | 修好換 kernel 時 60 秒裝置逾時 |
+| 本次（待提交） | GEMM 統計（`NpuGemmStats`）與引擎釋放時的摘要輸出，本文件 |
+
+### production
+production（8741）仍是舊版 binary，這幾天的改動**全部沒有上線**。資料目錄 `/mnt/nvme-data/mbufo-models/npu-kernels/` 有新增檔案，舊版 binary 會略過：
+- `quant_gemm/q8_1024x1024_m128.*`、`q8_1024x1024_m256.*`，以及 `manifest.json` 多了兩筆。
+- `flash_mha/flash_d128_h{8,24,30}_p{1024,4608,4608}.*`（8、24、30 個 head；pad 分別 1024、4608、4608）。下次部署帶有 `NpuFlashAttention` 的 build 後，FLUX 與 Z-Image 在 1024 個 token 以上會自動使用 NPU attention。
+
+### 還沒驗證的
+- 真實 1024×1024 DiT 生圖從沒跑過（測試只有 96 個 token，走 host）。
+- Z-Image 整步 `energy` 檢查碼因為 attention 精度與加速改動，從 1838.9 變成約 1045 到 1050，我判斷是隨機權重下的數值雜訊被放大，但沒有真實權重的整步參考可以證明。
+
+## 3. P0 結果：GEMM 的 CPU 佔比（實測）
+
+量法：`NpuQuantGemmEngine` 現在累計每次 `Gemm` 的總時間與 NPU kernel 鏈的時間，兩者之差是「host 時間」（fp32→bf16 轉換、K 區塊 fp32 累加、權重暫存複製）。引擎釋放時在 stderr 印一行 `[npu-gemm] ...`。各測試的數字：
+
+| 測試（模型） | GEMM 呼叫數 | 總時間 | NPU | host 佔比 | 整體算力 |
+|---|---|---|---|---|---|
+| Z-Image DiT | 4881 | 24.1 s | 11.9 s | **50%** | 0.73 TFLOPS |
+| FLUX DiT | 1373 | 6.7 s | 3.5 s | **48%** | 0.55 |
+| Qwen3 TE 解碼 | 1260 | 3.3 s | 1.9 s | 42% | 0.04 |
+| ASR thinker 解碼 | 590 | 0.69 s | 0.43 s | 38% | 0.04 |
+| TTS talker 解碼 | 592 | 0.67 s | 0.42 s | 37% | 0.04 |
+| TTS predictor 解碼 | 1189 | 0.57 s | 0.40 s | 29% | 0.01 |
+| TTS 一幀 | 2948 | 1.9 s | 1.3 s | 32% | 0.02 |
+| 五模型量化測試（三個引擎） | 720、720、533 | 0.25、0.21、1.77 s | | 44%、32%、49% | |
+| e2e 測試（三個引擎） | 720、144、288 | 0.19、0.04、0.08 s | | 36%、25%、23% | |
+| Qwen3 embedding | 1568 | 0.37 s | 0.33 s | 10% | 0.51 |
+| Qwen3 reranker | 1960 | 0.56 s | 0.47 s | 16% | 1.48 |
+| bge-m3 | 1152 | 0.30 s | 0.23 s | 23% | 0.54 |
+| EmbeddingGemma 2 | 2400 | 0.95 s | 0.65 s | 32% | 0.21 |
+
+解讀與注意：
+- **host 佔 GEMM 時間的 10% 到 50%，DiT 最高（約一半）**。這就是 P1 要消掉的部分。
+- 這個數字**只是 GEMM 本身的 host 時間**，不含：norm、RoPE、激活、attention、殘差、embedding、取樣等其他全部在 CPU 上的運算，也不含 `DitNpuLinear::Run` 每次呼叫都從磁碟讀 fp32 權重並重新打包（`PackMatrixNK`，在 `Gemm` 外面，不在統計裡）。這兩塊對 DiT 可能比 GEMM 的 host 時間更大，P0 還沒量。
+- 解碼類整體算力只有 0.01 到 0.04 TFLOPS：每次只有一列，受權重頻寬限制（約 20 GB/s，實測，見第 6 節）。
+- 呼叫數很大，每次呼叫的固定開銷（kernel 派發、BO 同步）佔比高。
+
+## 4. 各模型放置審計（來自程式碼閱讀，不是量測）
+
+| 模型 | 在 NPU 的 | 確認在 CPU 的 | 未確認 |
+|---|---|---|---|
+| FLUX、Z-Image DiT（`flux_dit_npu.cpp`、`zimage_dit_npu.cpp`） | Linear | 每個 block 的 QK-norm、RoPE（`JointAttnTables`）、調變、激活、殘差、權重讀取與打包；attention（現在是分塊 host，bundle 在時走 NPU flash） | VAE 解碼器在哪裡算（不在這兩個檔案） |
+| Qwen3 解碼器類（ASR thinker、TTS talker 與 predictor、TE，`qwen3_decoder_npu.hpp`） | Linear | RMSNorm、QK-norm 加 RoPE、softmax attention（host 迴圈，KV cache 在 host）、SiLU 與 SwiGLU、取樣 | ASR 的 mel 前端與音訊編碼器在服務上由誰算（`NpuServableHost` 只持有 thinker 解碼器；`qwen3_asr_audio_encoder_hip_test` 的存在暗示音訊編碼器可能走 GPU） |
+| Qwen3 embedding / reranker、EmbeddingGemma 2、bge-m3（op graph，`npu_op_graph.cpp`） | Linear | 其他全部（`OpKind` 除 `kLinear` 外都是 host：embedding 查表、norm、RoPE、attention、激活、殘差、pooling、L2） | 無 |
+| bge 舊的獨立 runtime（`npu_bge_runtime`、e09 kernel） | 部分，且**不經過引擎**，沒有受到本次 GEMM 改動的好處 | 其餘 | 是否還有人用 |
+| D3、Whisper（廠商 flm runtime） | 未知 | 未知 | **完全沒檢查** |
+
+## 5. 任務清單（含難度）
+
+難度：S＝幾天、M＝一到兩週、L＝數週、XL＝一個月以上或有技術風險。都是估計，沒有保證。
+
+**P0 量測基準（S）**
+- [x] GEMM 的 NPU 與 host 時間統計（本次完成，表在第 3 節）。
+- [ ] 每個模型的「每個 op 在哪個裝置」的完整報表（涵蓋 norm、RoPE、attention、激活、權重打包、取樣、前處理）。
+- [ ] 查清楚 ASR 音訊前端與編碼器、TTS codec 與聲碼器、FLUX 與 Z-Image 的 VAE、D3、Whisper 在服務上各自由哪個裝置算。**這是 P0 剩下最重要的一項，答案可能讓 P5 的工作量大幅增加。**
+- [ ] 量 DiT 每次呼叫的權重讀取與打包時間（`DitNpuLinear::Run`）。
+
+**P1 GEMM 完全在裝置上（L，技術風險：中）**：詳見第 6 節。
+
+**P2 NPU 算子庫（M 到 L）**
+RMSNorm、LayerNorm、RoPE（含部分 RoPE，H3 是 96/128）、GELU、SiLU、SwiGLU、GeGLU、softmax、L2 norm、pooling（CLS、mean、last）、embedding 查表、殘差與縮放、adaLN 調變、QK-norm。IRON 有廠商 kernel 可借（`aie.iron.kernels`：`rms_norm_eps`、`rope`、`softmax`、`add_sized`、`mul_sized` 等；`assets/e07_attn.py` 有用過的範例）。
+
+**P3 激活留在裝置上（XL，技術風險：高，決定成敗）**
+一層的 GEMM、norm、attention、激活串成連續派發，中間緩衝留在 NPU 記憶體。要解：BO 池上限（已出現過 `hrx_buffer_allocate failed`）、權重串流（大模型裝不進常駐 BO）、派發圖指令串流的大小。**建議先用 bge-m3 做完整原型再決定其他路線。**
+
+**P4 每種 attention（L 到 XL）**
+| 變體 | 用在 | 現況 | 難度 |
+|---|---|---|---|
+| 128 維、雙向、MHA | DiT、H3 | 已做，待實跑驗證 | S（整合） |
+| 128 維、因果、GQA | Qwen3 TE、embedding、reranker、ASR thinker、TTS talker | 沒有；要把對角線遮罩加回去（`mha_d128.cc` 拿掉了） | L |
+| 64 維、雙向 | ASR 音訊編碼器、bge | 廠商版是 d=64 因果，要改雙向 | M |
+| 256 與 512 維、滑動視窗 | EmbeddingGemma 2 | 沒有；L1 放不下 | XL |
+| 解碼加 KV cache | 所有 LLM 類解碼 | 沒有；KV cache 要常駐裝置，受權重頻寬限制 | XL |
+
+**P5 逐個模型整條搬上 NPU（依賴 P1 到 P4）**
+Z-Image 與 FLUX DiT（L），VAE 解碼器卷積（XL，IRON 的卷積 kernel 夠不夠用還沒評估）；Qwen3-4B 文字編碼器（L）；Qwen3-ASR 含 mel 與 STFT 前端（XL）；Qwen3-TTS 含 codec 與聲碼器（XL）；Qwen3 embedding 與 reranker（M）；bge-m3 與 reranker（M）；EmbeddingGemma 2（L 到 XL）；D3 與 Whisper（未知）。
+
+**P6 取樣與 H3（最後）**
+取樣（argmax、top-k、機率）在裝置上（M）。H3 全 NPU（XL）：Qwen3-VL 文字編碼器（66.7 GB）、24 層 fp32 VAE、約 37 GB 權重串流。repo 已有 H3 的 GPU 實作（`src/models/minimax_h3/`），NPU 版什麼都沒有。
+
+## 6. P1 的設計分析（下一個要做的事）
+
+### 現況
+`NpuQuantGemmEngine::Gemm`：host 把 A 的 fp32 轉 bf16 放進 BO，kernel 每次算 64（或 128、256）列乘 1024×1024 的區塊，輸出 bf16 到 BO，host 把 K 方向每個區塊的輸出轉 fp32 累加到 C，再加 bias。在 kernel 內，K=1024 的 16 個 tile 是在 bf16 的 C tile 上累加的。
+
+### 要消掉的 CPU 運算
+1. A 的 fp32 → bf16。
+2. K 區塊之間的 fp32 累加。
+3. bias 加法與輸出轉 fp32。
+4. DiT 的權重讀取與打包（在 `Gemm` 外）。
+
+### 候選設計
+| 設計 | 做法 | 優點 | 缺點與風險 |
+|---|---|---|---|
+| A：各種 K 的大 kernel | 為每個 K（1024 的倍數，到 16384）建 kernel，整個 K 在 kernel 內累加 | 沒有額外運算 | 每個 K 一個不同的硬體映像，要很多 hwctx，且**不同映像之間切換有成本**（實測約 2 ms）；bf16 累加 64 個 tile 精度會掉 |
+| B：裝置上的加法 kernel | 保留 1024 區塊，partial 輸出各放一個 BO（或同一 BO 的偏移），再用 NPU 的逐元素加法把 K 方向的 partial 加起來 | 不動現有 GEMM kernel | 多一個 xclbin（多一次 context 切換），多幾次派發；bf16 加法精度（只加幾個 partial，應可接受，要驗證） |
+| C：累加進 C | kernel 開頭讀入 C 的舊值而不是歸零 | 最省 | 計算核心只有兩條輸入 DMA 通道（A 與 B，實測），沒有第三條給 C；把 C 塞進 A 或 B 串流會破壞廣播結構 |
+| D：執行期 K 迴圈次數 | 一個 kernel，K tile 數由 RTP 參數決定 | 一個 kernel 通吃 | **核心是常駐的（`Worker(while_true=True)` 預設），迴圈次數只在核心啟動時讀一次**，需要每次派發重新武裝的屏障，IRON 沒有現成做法 |
+| E：fp32 累加 kernel | 查 `K.mm_bfp` 是否有 fp32 C 輸出 | 精度最好 | 還沒查到可用的選項 |
+
+**建議**：先做 B 的最小原型，用 bge-m3 的一個 Linear 當驗證對象：(1) 裝置上的 partial 加法 kernel（IRON 有 `iron.operators.elementwise_add`）；(2) A 以 bf16 駐留裝置（`hrx::bo` 有 `bind_offset_`，可以把大 BO 的子區間綁給 kernel，區塊輸出佈局 `[rows×1024]` 正好等於下一層的 A 的 K 切片，不需要重排）；(3) 量精度（對 host fp32 累加的 cosine）與速度。同時用 E 的調查確認有沒有 fp32 累加選項。
+
+### 驗收
+一個 Linear 從 bf16 輸入到 bf16 輸出，CPU 上沒有任何轉換或累加，cosine ≥ 0.999（對 host fp32 參考），統計顯示 host 時間趨近 0。
+
+## 7. 重要的實測事實與經驗（避免重複踩坑）
+
+**GEMM**
+- NPU 的「權重進裝置」頻寬約 20 GB/s，與 kernel 寬度、column 數、DMA 通道數都無關（實測：1024×1024 約 127 µs、1024×4096 約 260 µs、1024×8192 約 492 µs；加寬 N、八個 column、第二條權重通道都試過，沒有變快）。解碼的下限是權重位元組數除以 20 GB/s。
+- 加寬 N 的 kernel 會讓派發逾時，原因是 A 的重複填入占滿 shim 的 16 個 BD。用 stride-0 的重複維度一次填入可以解決（這個改動後來還原了，因為沒有好處，要用時再套）。
+- 計算核心只有兩條輸入 DMA 通道。
+- host 端 OpenMP 用預設 32 條（含超執行緒）比 16 條慢約 10 倍，要限制在 16 條內（`npu_host_threads.hpp`）。
+
+**常駐核心與裝置逾時（重要）**
+- IRON 的 Worker 預設 `while_true=True`，核心常駐、迴圈次數只在啟動讀一次。
+- 兩個 xclbin 的硬體映像如果位元組相同（只差 uuid），驅動切換 context 時**不會重新載入核心**。如果兩個 kernel 的迴圈結構不同，下一次派發會卡滿 60 秒的 deadline，之後那個 context 永久壞掉。
+- 修法：在核心程式碼裡埋一個與結構相關的編譯標記（`mha_d128.cc` 的 `MHA_BUILD_TAG`），讓映像不同。以後任何「常駐核心、迴圈次數由資料大小決定」的新 kernel 都要這樣做。
+- 探針工具：`npu_flash_attention_test H:n ...`（引擎 session）與 `npu_flash_attention_test --bare H:n ...`（沒有 GEMM kernel 的乾淨 session），逾時會顯示成約 60000 ms。
+
+**IRON 與 aiecc**
+- 工具鏈在 `~/venv-npu`；`import aie` 要用那個 venv。編譯一個 kernel 約 3 到 5 分鐘。
+- `MLIR_AIE_KERNEL_SOURCES` 要指到「含有 `aie_kernels/` 子目錄的目錄」；每個建置各用一棵 kernel 樹（`e15_flash_mha_d128.py`），不要在建置中途重建。
+- `mm_bfp` 要求 M 是 16 的倍數；它的 C 輸出是 8×8 區塊排列，bf16 的 `K.mm` 是 4 列一組，兩者的搬移圖樣不同。
+- 計算核心 L1 是 64 KB，mem tile 有緩衝與通道數上限，搬移圖樣的維度大小上限 1023（shim 的 BD 上限是 16 個同時有效）。
+- `iron.operators.mha` 只支援 d=64 因果，`assets/flash_mha/` 有改造後的副本；要重匯出所有 bundle：`e16_flash_mha_export.py`。
+
+**環境與流程**
+- NPU 一次只能跑一個工作，跑之前確認沒有別人在用。`export LD_LIBRARY_PATH=/opt/rocm/lib`。
+- 遠端操作用 `C:\Users\馮\.config\opencode\run_ssh.py`；長任務用 `screen -dmS`，輸出寫檔後輪詢（直接等會被 SSH 逾時切斷）。
+- production（8741）不要動；測試一律在隔離的埠或直接跑測試執行檔。
+- 提交規則：Conventional Commits 單一 type；`clang-format` 只動你改的行或 NPU 專屬檔（`npu_bge_runtime.cpp`、`npu_embgemma2_runtime.cpp` 不要整檔格式化，會產生很大的雜訊 diff）；改文件後跑 `python3 tools/ci/check-docs.py`。
+- 我曾經在 `/home/dardeaw/` 寫了 `ab.sh` 與 `ab.log`，可能覆蓋了別人的同名檔（已刪除我的內容）。暫存腳本請寫在 `$env:TEMP`（本機）或遠端 `/home/dardeaw/`，用完就刪。
+
+## 8. 工具與指令（都在 .55 的 `/home/dardeaw/git/gufo-final2`）
+
+| 用途 | 指令 |
+|---|---|
+| GEMM 單獨量測 | `build/npu/npu_gemm_bench --shapes 3840x3840 --m 96,512 --check` |
+| host attention 量測 | `build/npu/npu_attn_bench --n 1024,4096` |
+| NPU flash attention 驗證 | `build/npu/npu_flash_attention_test` |
+| 所有 NPU 模型測試 | `npu_zimage_dit_test npu_flux_dit_test npu_te_decode_test npu_thinker_decode_test npu_talker_decode_test npu_predictor_decode_test npu_tts_frame_test npu_quant_models_test npu_e2e_model_test npu_flux_block0_test npu_flux_replay_test npu_zimage_block0_test`，加 `ctest -R "npu_servable_contract\|npu_graph_\|http_server\|npu_sidecar"` |
+| 重建 GEMM kernel | `~/venv-npu/bin/python src/core/compute/npu/assets/e10_quant_gemm.py --export-bundle <dir>`（輸出六個 xclbin 加 `manifest.json`，只把需要的檔案加進資料目錄，不要覆蓋舊的） |
+| 重建 flash bundle | `~/venv-npu/bin/python src/core/compute/npu/assets/e16_flash_mha_export.py <dir> 24:4608 30:4608 8:1024` |
+
+build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON，因為 gemma2 與 http 測試需要）。
+
+## 9. 待使用者決定
+
+1. 「全 NPU」的定義是否接受（CPU 只做 tokenizer、I/O、排程、DMA 設定）。
+2. P1 的設計是否照第 6 節建議的順序（B 的原型加 E 的調查）。
+3. 是否先部署目前已完成的部分到 production（建議：先實跑一次 1024×1024 生圖確認 NPU attention 正常）。
+4. 之前留下的：`f0b268ce`（「style/docs」）commit 訊息要不要改寫；Inkling-2-Mini 是否在 production 重新載入；README 的 NPU 表格要不要加 Qwen3-Embedding 與 Reranker 兩列；README 三種語言的效能數字尚未更新。
+
+## 10. 檔案索引
+
+| 路徑 | 說明 |
+|---|---|
+| `src/core/compute/npu/npu_quant_gemm.{hpp,cpp}` | GEMM 引擎、統計、flash attention 入口 |
+| `src/core/compute/npu/npu_flash_attention.{hpp,cpp}` | NPU flash attention runtime |
+| `src/core/compute/npu/npu_host_attention.{hpp,cpp}`、`npu_host_threads.hpp` | 分塊 host attention、執行緒上限 |
+| `src/core/compute/npu/npu_op_graph.*`、`npu_graph_models.*` | op graph（bge、Qwen3 embedding 與 reranker、gemma2） |
+| `src/core/compute/npu/dit_npu_common.hpp`、`flux_dit_npu.cpp`、`zimage_dit_npu.cpp` | DiT 共用 attention 與 Linear |
+| `src/core/compute/npu/qwen3_decoder_npu.hpp` | ASR、TTS、TE 共用的解碼器 |
+| `src/core/compute/npu/assets/` | IRON kernel 產生器：`e10`（GEMM）、`e07`（舊 attention）、`e11 到 e16`（attention 實驗與 flash）、`flash_mha/`（改造後的 kernel 與設計） |
+| `tools/bench/npu_gemm_bench.cpp`、`npu_attn_bench.cpp` | 量測工具 |
+| `tests/core/npu_flash_attention_test.cpp` | flash 驗證與探針 |
+| `docs/NPU_LANES.md`、`docs/NPU_ATTENTION_AND_H3.md` | 其他相關文件（GEMM 與 attention 的詳細實測） |
