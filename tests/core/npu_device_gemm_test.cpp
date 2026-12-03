@@ -287,6 +287,62 @@ int main() {
       ++failures;
   }
 
+  // Non-linear kernels: GELU (tanh form) and LayerNorm (no affine) on resident
+  // activations.
+  for (const std::size_t rows :
+       {std::size_t{1}, std::size_t{70}, std::size_t{300}}) {
+    for (const std::size_t cols : {std::size_t{1024}, std::size_t{4096}}) {
+      std::vector<float> x(rows * cols);
+      for (auto& v : x)
+        v = nd(rng) * 2.0f;
+      NpuDeviceMatrix dx, dy;
+      if (!dev.Upload(x.data(), rows, cols, &dx, &err))
+        return 1;
+      std::vector<float> got(rows * cols), ref(rows * cols);
+      double ms = 0;
+      if (dev.HasGelu()) {
+        const bool ok = dev.Gelu(dx, &dy, &ms, &err);
+        if (ok)
+          dev.Download(dy, got.data());
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+          const double t = x[i];
+          ref[i] =
+              static_cast<float>(0.5 * t *
+                                 (1.0 + std::tanh(0.7978845608028654 *
+                                                  (t + 0.044715 * t * t * t))));
+        }
+        const double c = Cos(ref, got);
+        std::printf("[device] gelu rows=%zu cols=%zu ok=%d %.2fms cos=%.6f\n",
+                    rows, cols, ok ? 1 : 0, ms, c);
+        if (!ok || c < 0.9995)
+          ++failures;
+      }
+      if (dev.HasLayerNorm() && cols == 1024) {
+        ms = 0;
+        const bool ok = dev.LayerNorm(dx, &dy, &ms, &err);
+        if (ok)
+          dev.Download(dy, got.data());
+        for (std::size_t r = 0; r < rows; ++r) {
+          double m = 0, v = 0;
+          for (std::size_t c = 0; c < cols; ++c)
+            m += x[r * cols + c];
+          m /= double(cols);
+          for (std::size_t c = 0; c < cols; ++c)
+            v += (x[r * cols + c] - m) * (x[r * cols + c] - m);
+          v /= double(cols);
+          for (std::size_t c = 0; c < cols; ++c)
+            ref[r * cols + c] =
+                float((x[r * cols + c] - m) / std::sqrt(v + 1e-5));
+        }
+        const double c = Cos(ref, got);
+        std::printf("[device] layer_norm rows=%zu ok=%d %.2fms cos=%.6f\n",
+                    rows, ok ? 1 : 0, ms, c);
+        if (!ok || c < 0.9995)
+          ++failures;
+      }
+    }
+  }
+
   // Two Linear layers chained on the device: x -> W1 -> W2, no host step
   // between them.
   {
