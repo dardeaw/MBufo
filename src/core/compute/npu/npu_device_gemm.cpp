@@ -7,7 +7,6 @@
 
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
-#include "src/core/compute/npu/npu_quant_gemm.hpp"
 
 namespace mbufo::core::npu {
 
@@ -16,34 +15,96 @@ constexpr const char* kAddKernel = "add_bf16_262144";
 constexpr std::size_t kChunk = NpuDeviceMatrix::kRowChunk;
 constexpr std::size_t kSlice = NpuDeviceMatrix::kColSlice;
 constexpr std::size_t kBatchSteps = 48;
+constexpr std::size_t kSlots = 4;
+constexpr std::size_t kRegionElems =
+    kChunk * kSlots * kSlice;  // one [256 x 4 slots x 1024] region
+constexpr std::size_t kRegionBytes = kRegionElems * sizeof(std::uint16_t);
+constexpr std::size_t kSlack =
+    8192;  // a pitch-4 view of the last slot runs 3 slots past its region
 std::size_t RoundUp(std::size_t v, std::size_t m) {
   return (v + m - 1) / m * m;
 }
+const char* kVariantSuffix[3] = {"_pitch4", "_sum", "_sum_pitch4"};
 }  // namespace
 
 bool NpuDeviceGemm::Init(std::string* error) {
-  ready_ = false;
+  ready_ = add_ready_ = sum_ready_ = false;
   if (engine_ == nullptr || !engine_->ready()) {
     if (error != nullptr)
       *error = "NpuDeviceGemm: engine not ready";
     return false;
   }
   HrxSession* s = engine_->session();
-  if (!s->HasIronKernel(kAddKernel)) {
-    const std::string dir = engine_->kernel_dir();
-    const std::string xcl = dir + "/" + kAddKernel + ".xclbin";
-    if (!std::filesystem::exists(xcl)) {
-      if (error != nullptr)
-        *error = std::string("NpuDeviceGemm: missing ") + xcl;
-      return false;
+  const std::string dir = engine_->kernel_dir();
+
+  // Sum path: the variant instruction streams on the ordinary kernel's xclbin
+  // (all three row families, or none).
+  bool all = true;
+  for (Family& f : fams_) {
+    f.sum_ok = false;
+    if (!s->HasIronKernel(f.base))
+      continue;
+    bool ok = true;
+    for (const char* suf : kVariantSuffix) {
+      const std::string name = std::string(f.base) + suf;
+      const std::string insts = dir + "/" + name + ".insts.bin";
+      if (s->HasIronKernel(name))
+        continue;
+      if (!std::filesystem::exists(insts) ||
+          !s->LoadIronKernel(name, dir + "/" + f.base + ".xclbin", insts,
+                             nullptr)) {
+        ok = false;
+        break;
+      }
     }
-    if (!s->LoadIronKernel(kAddKernel, xcl,
-                           dir + "/" + kAddKernel + ".insts.bin", error)) {
-      return false;
-    }
+    f.sum_ok = ok;
+    all = all && ok;
   }
-  ready_ = true;
-  return true;
+  (void)all;
+  const bool any_sum = fams_[0].sum_ok || fams_[1].sum_ok || fams_[2].sum_ok;
+  if (any_sum) {
+    std::vector<float> eye(64 * 64, 0.f);
+    for (int i = 0; i < 64; ++i)
+      eye[i * 64 + i] = 1.f;
+    std::vector<std::uint8_t> eye_tile(kQ8TileBytes),
+        sel(4 * 4 * 16 * kQ8TileBytes, 0);
+    PackTileQ8Bfp16KN(eye.data(), 64, eye_tile.data());
+    for (int c = 0; c < 4; ++c)
+      for (int nt = 0; nt < 4; ++nt)
+        for (int kt = 0; kt < 16; ++kt)
+          if (kt % 4 == c)
+            std::memcpy(sel.data() + ((c * 4 + nt) * 16 + kt) * kQ8TileBytes,
+                        eye_tile.data(), kQ8TileBytes);
+    selector_ = s->AllocBo(sel.size(), error);
+    ones_col_ = s->AllocBo(kChunk * kSlice * sizeof(std::uint16_t), error);
+    if (!selector_ || !ones_col_)
+      return false;
+    std::memcpy(selector_->map<void*>(), sel.data(), sel.size());
+    selector_->flush();
+    auto* d = ones_col_->map<std::uint16_t*>();
+    for (std::size_t r = 0; r < kChunk; ++r)
+      d[r * kSlice] = FloatToBf16Rne(1.0f);
+    ones_col_->flush();
+    sum_ready_ = true;
+  }
+
+  // Add path: a separate xclbin (optional when the sum path is available).
+  if (!s->HasIronKernel(kAddKernel)) {
+    const std::string xcl = dir + "/" + kAddKernel + ".xclbin";
+    if (std::filesystem::exists(xcl) &&
+        s->LoadIronKernel(kAddKernel, xcl,
+                          dir + "/" + kAddKernel + ".insts.bin", nullptr)) {
+      add_ready_ = true;
+    }
+  } else {
+    add_ready_ = true;
+  }
+  ready_ = sum_ready_ || add_ready_;
+  if (!ready_ && error != nullptr)
+    *error =
+        "NpuDeviceGemm: neither the sum streams nor the add kernel are in " +
+        dir;
+  return ready_;
 }
 
 bool NpuDeviceGemm::EnsureBuffer(std::unique_ptr<hrx::ext::bo>* bo,
@@ -120,10 +181,12 @@ bool NpuDeviceGemm::MakeBias(const float* bias, std::size_t n,
                              NpuDeviceBias* out, std::string* error) {
   out->n = n;
   out->slices = RoundUp(n, kSlice) / kSlice;
-  if (!EnsureBuffer(&out->bo, out->slices * NpuDeviceMatrix::kBlockBytes,
+  const std::size_t np = out->slices * kSlice;
+  // add path: [slices][256 x 1024] blocks, every row the bias slice
+  if (!EnsureBuffer(&out->blocks, out->slices * NpuDeviceMatrix::kBlockBytes,
                     error))
     return false;
-  auto* base = out->bo->map<std::uint16_t*>();
+  auto* base = out->blocks->map<std::uint16_t*>();
   for (std::size_t sl = 0; sl < out->slices; ++sl) {
     std::uint16_t* blk =
         base + sl * NpuDeviceMatrix::kBlockBytes / sizeof(std::uint16_t);
@@ -134,7 +197,16 @@ bool NpuDeviceGemm::MakeBias(const float* bias, std::size_t n,
     for (std::size_t r = 1; r < kChunk; ++r)
       std::memcpy(blk + r * kSlice, blk, kSlice * sizeof(std::uint16_t));
   }
-  out->bo->flush();
+  out->blocks->flush();
+  // sum path: a [1024 x Np] Q8 weight whose row 0 is the bias
+  if (sum_ready_) {
+    std::vector<float> w(1024 * np, 0.0f);
+    std::copy(bias, bias + n, w.begin());
+    if (!engine_->PackMatrixKN(w.data(), 1024, np, NpuQuantMode::kQ8Bfp16, true,
+                               &out->weight, error, true)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -153,6 +225,178 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
           "padded width";
     return false;
   }
+  const std::size_t kb_count = w.Kp / kSlice;
+  const std::size_t operands = kb_count + (bias != nullptr ? 1 : 0);
+  if (operands > 1 && sum_ready_) {
+    // Row family by the same cost rule as NpuQuantGemmEngine::Gemm.
+    const Family* fam = nullptr;
+    double best = 1e30;
+    for (const Family& f : fams_) {
+      if (!f.sum_ok)
+        continue;
+      const double cost = double((a.rows + f.rows - 1) / f.rows) * f.cost_us;
+      if (cost < best) {
+        best = cost;
+        fam = &f;
+      }
+    }
+    if (fam != nullptr && operands <= kSlots * kSlots) {
+      return RunSumPath(a, w, c, npu_ms, error, bias, *fam);
+    }
+  }
+  if (operands > 1 && !add_ready_) {
+    if (error != nullptr)
+      *error =
+          "NpuDeviceGemm::Run: more operands than the sum path takes and no "
+          "add kernel";
+    return false;
+  }
+  return RunAddPath(a, w, c, npu_ms, error, bias);
+}
+
+bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
+                               const QuantWeightMatrix& w, NpuDeviceMatrix* c,
+                               double* npu_ms, std::string* error,
+                               const NpuDeviceBias* bias, const Family& fam) {
+  const std::size_t kb_count = w.Kp / kSlice, nb_count = w.Np / kSlice;
+  if (bias != nullptr &&
+      (bias->weight.blocks.empty() || bias->slices != nb_count)) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::Run: bias does not match the weight width";
+    return false;
+  }
+  std::vector<const hrx::bo*> wb(kb_count * nb_count, nullptr),
+      bb(nb_count, nullptr);
+  for (const auto& blk : w.blocks) {
+    if (blk.block_dim != kSlice || blk.bo == nullptr) {
+      if (error != nullptr)
+        *error = "NpuDeviceGemm::Run: weight must be resident 1024x1024 blocks";
+      return false;
+    }
+    wb[(blk.k0 / kSlice) * nb_count + blk.n0 / kSlice] = blk.bo.get();
+  }
+  if (bias != nullptr) {
+    for (const auto& blk : bias->weight.blocks)
+      bb[blk.n0 / kSlice] = blk.bo.get();
+  }
+  if (!EnsureMatrix(a.rows, w.N, c, error))
+    return false;
+  if (c->cols_pad != w.Np) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::Run: output width mismatch";
+    return false;
+  }
+  const std::size_t n_ops = kb_count + (bias != nullptr ? 1 : 0);
+  const std::size_t groups =
+      (n_ops + kSlots - 1) / kSlots;  // level-0 groups per output block (<= 4)
+  const std::size_t chunks = c->rows_pad / kChunk;
+  const std::size_t R = fam.rows;
+  const std::string base(fam.base);
+  const std::string k_p4 = base + "_pitch4", k_sum = base + "_sum",
+                    k_sum_p4 = base + "_sum_pitch4";
+
+  const std::size_t ws0_bytes =
+      chunks * nb_count * groups * kRegionBytes + kSlack;
+  if (!EnsureBuffer(&ws0_[n_ops], ws0_bytes, error))
+    return false;
+  hrx::ext::bo* ws0 = ws0_[n_ops].get();
+  hrx::ext::bo* ws1 = nullptr;
+  if (groups > 1) {
+    if (!EnsureBuffer(&ws1_[n_ops], chunks * nb_count * kRegionBytes + kSlack,
+                      error))
+      return false;
+    ws1 = ws1_[n_ops].get();
+  }
+
+  std::vector<std::unique_ptr<hrx::bo>> views;
+  auto view = [&](hrx::bo* parent, std::size_t bytes,
+                  std::size_t off) -> const hrx::bo* {
+    views.push_back(std::make_unique<hrx::bo>(*parent, bytes, off));
+    return views.back().get();
+  };
+  using Step = std::pair<std::string, std::vector<const hrx::bo*>>;
+  std::vector<Step> steps;
+  HrxSession* s = engine_->session();
+  auto flush = [&]() -> bool {
+    if (steps.empty())
+      return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = s->RunKernelChain(steps, error);
+    if (npu_ms != nullptr) {
+      *npu_ms += std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+    }
+    steps.clear();
+    return ok;
+  };
+
+  const std::size_t sub_bytes = R * kSlice * sizeof(std::uint16_t);
+  const std::size_t row_bytes4 = kSlots * kSlice * sizeof(std::uint16_t);
+  for (std::size_t ch = 0; ch < chunks; ++ch) {
+    for (std::size_t sub = 0; sub < kChunk / R; ++sub) {
+      const std::size_t row0 = sub * R;
+      if (ch * kChunk + row0 >= a.rows)
+        break;
+      for (std::size_t nb = 0; nb < nb_count; ++nb) {
+        const std::size_t reg0 = ((ch * nb_count + nb) * groups) * kRegionBytes;
+        // 1. every operand into its slot (pitch-4 GEMM streams): the K blocks,
+        // then the bias
+        for (std::size_t j = 0; j < n_ops; ++j) {
+          const std::size_t g = j / kSlots, slot = j % kSlots;
+          const hrx::bo* out =
+              view(ws0, R * row_bytes4,
+                   reg0 + g * kRegionBytes + row0 * row_bytes4 +
+                       slot * kSlice * sizeof(std::uint16_t));
+          if (j < kb_count) {
+            const hrx::bo* av = view(
+                a.bo.get(), sub_bytes,
+                a.BlockOffset(ch, j) + row0 * kSlice * sizeof(std::uint16_t));
+            steps.push_back({k_p4, {av, wb[j * nb_count + nb], out}});
+          } else {
+            const hrx::bo* av = view(ones_col_.get(), sub_bytes, 0);
+            steps.push_back({k_p4, {av, bb[nb], out}});
+          }
+        }
+        // 2. level 0: add the four slots of each group
+        for (std::size_t g = 0; g < groups; ++g) {
+          const hrx::bo* av = view(ws0, R * row_bytes4,
+                                   reg0 + g * kRegionBytes + row0 * row_bytes4);
+          if (groups == 1) {
+            const hrx::bo* cv = view(
+                c->bo.get(), sub_bytes,
+                c->BlockOffset(ch, nb) + row0 * kSlice * sizeof(std::uint16_t));
+            steps.push_back({k_sum, {av, selector_.get(), cv}});
+          } else {
+            const std::size_t reg1 = (ch * nb_count + nb) * kRegionBytes;
+            const hrx::bo* o1 = view(
+                ws1, R * row_bytes4,
+                reg1 + row0 * row_bytes4 + g * kSlice * sizeof(std::uint16_t));
+            steps.push_back({k_sum_p4, {av, selector_.get(), o1}});
+          }
+        }
+        // 3. level 1: add the group sums
+        if (groups > 1) {
+          const std::size_t reg1 = (ch * nb_count + nb) * kRegionBytes;
+          const hrx::bo* av =
+              view(ws1, R * row_bytes4, reg1 + row0 * row_bytes4);
+          const hrx::bo* cv = view(
+              c->bo.get(), sub_bytes,
+              c->BlockOffset(ch, nb) + row0 * kSlice * sizeof(std::uint16_t));
+          steps.push_back({k_sum, {av, selector_.get(), cv}});
+        }
+        if (steps.size() >= kBatchSteps && !flush())
+          return false;
+      }
+    }
+  }
+  return flush();
+}
+
+bool NpuDeviceGemm::RunAddPath(const NpuDeviceMatrix& a,
+                               const QuantWeightMatrix& w, NpuDeviceMatrix* c,
+                               double* npu_ms, std::string* error,
+                               const NpuDeviceBias* bias) {
   const std::size_t kb_count = w.Kp / kSlice, nb_count = w.Np / kSlice;
   // Weight blocks by (k block, n block); every block must be a resident
   // 1024x1024.
@@ -172,29 +416,27 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
       *error = "NpuDeviceGemm::Run: output width mismatch";
     return false;
   }
+  if (bias != nullptr &&
+      (bias->blocks == nullptr || bias->slices != nb_count)) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::Run: bias does not match the weight width";
+    return false;
+  }
+  const std::size_t operands = kb_count + (bias != nullptr ? 1 : 0);
 
-  // Kernel family by row count, the same cost rule as NpuQuantGemmEngine::Gemm.
   HrxSession* s = engine_->session();
-  struct Fam {
-    const char* name;
-    std::size_t rows;
-    double cost;
-  };
-  const Fam fams[] = {{"q8_1024x1024", 64, 60.0},
-                      {"q8_1024x1024_m128", 128, 80.0},
-                      {"q8_1024x1024_m256", 256, 122.0}};
-  const Fam* fam = &fams[0];
+  const Family* fam = &fams_[0];
   double best = 1e30;
-  for (const Fam& f : fams) {
-    if (!s->HasIronKernel(f.name))
+  for (const Family& f : fams_) {
+    if (!s->HasIronKernel(f.base))
       continue;
-    const double cost = double((a.rows + f.rows - 1) / f.rows) * f.cost;
+    const double cost = double((a.rows + f.rows - 1) / f.rows) * f.cost_us;
     if (cost < best) {
       best = cost;
       fam = &f;
     }
   }
-  if (!s->HasIronKernel(fam->name)) {
+  if (!s->HasIronKernel(fam->base)) {
     if (error != nullptr)
       *error = "NpuDeviceGemm::Run: no Q8 1024 kernel loaded";
     return false;
@@ -202,15 +444,6 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
   const std::size_t R = fam->rows;
   const std::size_t chunks = c->rows_pad / kChunk;
 
-  if (bias != nullptr && (bias->bo == nullptr || bias->slices != nb_count)) {
-    if (error != nullptr)
-      *error = "NpuDeviceGemm::Run: bias does not match the weight width";
-    return false;
-  }
-  const std::size_t operands = kb_count + (bias != nullptr ? 1 : 0);
-
-  // Partial targets: the output itself when there is a single operand,
-  // otherwise one buffer per K block.
   std::vector<hrx::ext::bo*> target(kb_count, nullptr);
   if (operands == 1) {
     target[0] = c->bo.get();
@@ -224,8 +457,7 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
     }
   }
 
-  std::vector<std::unique_ptr<hrx::bo>>
-      views;  // keep the sub-buffers alive for the chain
+  std::vector<std::unique_ptr<hrx::bo>> views;
   auto view = [&](hrx::bo* parent, std::size_t bytes,
                   std::size_t off) -> const hrx::bo* {
     views.push_back(std::make_unique<hrx::bo>(*parent, bytes, off));
@@ -247,20 +479,18 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
     return ok;
   };
 
-  // Phase 1: every GEMM block, one kernel family (a hardware-context switch
-  // costs ~2 ms).
   const std::size_t sub_bytes = R * kSlice * sizeof(std::uint16_t);
   for (std::size_t ch = 0; ch < chunks; ++ch) {
     for (std::size_t sub = 0; sub < kChunk / R; ++sub) {
       if (ch * kChunk + sub * R >= a.rows)
-        break;  // wholly past the valid rows
+        break;
       for (std::size_t nb = 0; nb < nb_count; ++nb) {
         for (std::size_t kb = 0; kb < kb_count; ++kb) {
           const hrx::bo* av = view(a.bo.get(), sub_bytes,
                                    a.BlockOffset(ch, kb) + sub * sub_bytes);
           const hrx::bo* cv = view(target[kb], sub_bytes,
                                    c->BlockOffset(ch, nb) + sub * sub_bytes);
-          steps.push_back({fam->name, {av, wb[kb * nb_count + nb], cv}});
+          steps.push_back({fam->base, {av, wb[kb * nb_count + nb], cv}});
           if (steps.size() >= kBatchSteps && !flush())
             return false;
         }
@@ -270,8 +500,6 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
   if (!flush())
     return false;
 
-  // Phase 2: sum the K blocks and the bias on the device (ping-pong through two
-  // scratch blocks).
   if (operands > 1) {
     if (!EnsureBuffer(&scratch_[0], NpuDeviceMatrix::kBlockBytes, error) ||
         !EnsureBuffer(&scratch_[1], NpuDeviceMatrix::kBlockBytes, error)) {
@@ -287,8 +515,7 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
         for (std::size_t k = 1; k < operands; ++k) {
           const hrx::bo* in = k < kb_count
                                   ? view(target[k], blk, off)
-                                  : view(bias->bo.get(), blk,
-                                         nb * NpuDeviceMatrix::kBlockBytes);
+                                  : view(bias->blocks.get(), blk, nb * blk);
           const hrx::bo* out =
               (k + 1 == operands)
                   ? view(c->bo.get(), blk, off)

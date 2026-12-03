@@ -11,24 +11,38 @@
 // boundary (Upload / Download).
 //
 // Run() multiplies by an already packed Q8 weight matrix (resident BOs, every
-// block 1024x1024). The K blocks' partial outputs go to separate buffers and
-// are summed on the device with the bf16 add kernel `add_bf16_262144` (one
-// 256x1024 block per dispatch), so nothing is accumulated on the host. Rows at
-// or beyond `rows` of a matrix are undefined (they may hold stale data): every
-// operation here is row-independent and Download ignores them.
+// block 1024x1024; pack with force_1024_blocks). The K blocks' partial outputs,
+// and the bias, are summed on the device:
+//
+//  * Sum path (P1b, preferred). The same GEMM cores are used as an adder: only
+//  the instruction stream differs
+//    (e10_quant_gemm.py, variants "pitch4", "sum", "sum_pitch4"). The partial
+//    outputs are written by the "pitch4" GEMM streams into four interleaved
+//    slots per row of a workspace, and a "sum" stream adds four slots (B is a
+//    constant selector matrix: identity tiles where they pick the slot's tile,
+//    zero elsewhere). More than four operands are summed in two levels (up to
+//    16). All streams are loaded with the ORDINARY kernel's xclbin, so the
+//    hardware context never changes (a different xclbin costs ~1.25 ms per
+//    switch). The bias is one more operand, produced by a GEMM block whose A
+//    has a 1 in column 0 and whose weight holds the bias in row 0.
+//  * Add path (fallback, P1). One bf16 add kernel (`add_bf16_262144`) per
+//  256x1024 block; it is a different
+//    xclbin, so every Run that needs a sum pays two context switches.
+//
+// Rows at or beyond `rows` of a matrix are undefined (they may hold stale
+// data): every operation here is row-independent and Download ignores them.
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "src/core/compute/npu/npu_device_hrx.hpp"
+#include "src/core/compute/npu/npu_quant_gemm.hpp"
 
 namespace mbufo::core::npu {
-
-class NpuQuantGemmEngine;
-struct QuantWeightMatrix;
 
 struct NpuDeviceMatrix {
   static constexpr std::size_t kRowChunk = 256;
@@ -51,24 +65,31 @@ struct NpuDeviceMatrix {
   }
 };
 
-/// Bias for a Linear, resident on the device: for each 1024-column slice one
-/// [256 x 1024] bf16 block whose rows all hold that slice of the bias (zero
-/// past N). It is added as one more operand of the K-block sum, so it costs one
-/// more device add and no extra kernel switch.
+/// Bias of a Linear, resident on the device. `weight` is a [1024 x Np] Q8
+/// matrix whose row 0 is the bias (the sum path multiplies it by a column of
+/// ones); `blocks` holds, for each 1024-column slice, a [256 x 1024] bf16 block
+/// with every row equal to that slice of the bias (the add path adds it
+/// directly).
 struct NpuDeviceBias {
   std::size_t n{0};
   std::size_t slices{0};
-  std::unique_ptr<hrx::ext::bo> bo;
+  QuantWeightMatrix weight;
+  std::unique_ptr<hrx::ext::bo> blocks;
 };
 
 class NpuDeviceGemm {
 public:
   explicit NpuDeviceGemm(NpuQuantGemmEngine* engine) : engine_(engine) {}
 
-  /// Loads the add kernel from the engine's kernel directory. False (and
-  /// Ready() false) if it is missing.
+  /// Loads whatever is available in the engine's kernel directory: the sum-mode
+  /// streams (preferred) and/or the add kernel. False (and Ready() false) if
+  /// neither is there.
   [[nodiscard]] bool Init(std::string* error);
   [[nodiscard]] bool Ready() const noexcept { return ready_; }
+  [[nodiscard]] bool UsesSumPath() const noexcept { return sum_ready_; }
+  /// Forces the add-kernel path (for comparison); only meaningful when the add
+  /// kernel is loaded.
+  void DisableSumPath() noexcept { sum_ready_ = false; }
 
   /// fp32 [rows, cols] row-major -> device matrix (CPU: conversion and
   /// re-layout only).
@@ -77,30 +98,51 @@ public:
   /// Device matrix -> fp32 [rows, cols] row-major.
   void Download(const NpuDeviceMatrix& m, float* out) const;
 
-  /// Builds the device-side bias (fp32 [n] -> bf16 blocks). CPU work, once per
-  /// weight.
+  /// Builds the device-side bias (fp32 [n]). CPU work, once per weight.
   [[nodiscard]] bool MakeBias(const float* bias, std::size_t n,
                               NpuDeviceBias* out, std::string* error);
 
-  /// C[rows, W.N] = A[rows, W.K] @ W (+ bias). W: Q8, resident, every block
-  /// 1024x1024 (pack with force_1024_blocks). `npu_ms` accumulates the chain
+  /// C[rows, W.N] = A[rows, W.K] @ W (+ bias). `npu_ms` accumulates the chain
   /// time.
   [[nodiscard]] bool Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
                          NpuDeviceMatrix* c, double* npu_ms, std::string* error,
                          const NpuDeviceBias* bias = nullptr);
 
 private:
+  struct Family {
+    const char* base;  ///< the ordinary kernel, e.g. "q8_1024x1024_m128"
+    std::size_t rows;
+    double cost_us;
+    bool sum_ok{false};
+  };
+
   bool EnsureMatrix(std::size_t rows, std::size_t cols, NpuDeviceMatrix* m,
                     std::string* error);
   bool EnsureBuffer(std::unique_ptr<hrx::ext::bo>* bo, std::size_t bytes,
                     std::string* error);
+  bool RunAddPath(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
+                  NpuDeviceMatrix* c, double* npu_ms, std::string* error,
+                  const NpuDeviceBias* bias);
+  bool RunSumPath(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
+                  NpuDeviceMatrix* c, double* npu_ms, std::string* error,
+                  const NpuDeviceBias* bias, const Family& fam);
 
   NpuQuantGemmEngine* engine_;
   bool ready_{false};
-  std::vector<std::unique_ptr<hrx::ext::bo>>
-      partials_;  ///< one per K block when there are several
+  bool add_ready_{false};
+  bool sum_ready_{false};
+  Family fams_[3] = {{"q8_1024x1024", 64, 60.0},
+                     {"q8_1024x1024_m128", 128, 80.0},
+                     {"q8_1024x1024_m256", 256, 122.0}};
+  std::unique_ptr<hrx::ext::bo> selector_;  ///< constant B of the sum streams
   std::unique_ptr<hrx::ext::bo>
-      scratch_[2];  ///< one 256x1024 block each, for chained adds
+      ones_col_;  ///< [256 x 1024] bf16, 1 in column 0 (A of the bias block)
+  // add path
+  std::vector<std::unique_ptr<hrx::ext::bo>> partials_;
+  std::unique_ptr<hrx::ext::bo> scratch_[2];
+  // sum path workspaces, keyed by the operand count (unused slots must stay
+  // zero)
+  std::map<std::size_t, std::unique_ptr<hrx::ext::bo>> ws0_, ws1_;
 };
 
 }  // namespace mbufo::core::npu
