@@ -291,3 +291,17 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
   cos >= 0.990, about 310 ms (context switches). A kernel bug for lengths shorter than the padded length was fixed;
   the d=128 bundles must be rebuilt. See `docs/NPU_ENGINE_ARCHITECTURE.md`.
 * Next: overlay xclbin or fused LayerNorm to remove the context switches, residual precision, mean pool, other models.
+
+## 2026-12-04 progress (P2 on the engine base)
+
+- bge-m3 and bge-reranker run all-NPU (`PlacementPolicy::kNpuOnly` accepted, 0 host ops): cos 0.995-0.997 / reranker
+  score diff <= 0.0013. Details and the latency analysis: `docs/NPU_ENGINE_ARCHITECTURE.md`.
+- New device kernels: LayerNorm with gamma and beta (custom, `assets/ln_affine/`), tanh, sigmoid, SiLU.
+- Flash attention kernel bug (stale scale on fully padded key blocks) and the "length only read at program load"
+  runtime bug are fixed; the d=128 bundles in `flash_mha/` were rebuilt (old ones kept in
+  `flash_mha/old_pre_kernelfix_20261204/`). Z-Image and FLUX energy checksums are identical before and after
+  (1045.3, 3936.0), so the earlier energy shift was not caused by these bugs.
+- Not started: overlay xclbin (needs hand-merged MLIR, see the architecture doc), causal GQA attention, RMSNorm,
+  RoPE, SwiGLU, mean pooling, KV-cache decode, conv (VAE), ASR/TTS front ends, device sampling (P3 to P6).
+- Production (8741) is unchanged.
+
