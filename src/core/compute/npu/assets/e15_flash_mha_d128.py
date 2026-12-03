@@ -17,7 +17,7 @@ FLASH = HERE / "flash_mha"
 D = 128
 
 
-def kernel_tree(dst: Path) -> Path:
+def kernel_tree(dst: Path, tag: int = 0) -> Path:
     """A kernel source tree identical to the SDK's except for linalg/mha.cc."""
     import aie.utils.config as cfg
     src = Path(cfg.aie_kernels_dir())
@@ -33,7 +33,8 @@ def kernel_tree(dst: Path) -> Path:
     for f in (src / "linalg").iterdir():
         if f.name != "mha.cc":
             os.symlink(f, root / "linalg" / f.name)
-    shutil.copy(FLASH / "mha_d128.cc", root / "linalg" / "mha.cc")
+    text = (FLASH / "mha_d128.cc").read_text()
+    (root / "linalg" / "mha.cc").write_text(f"#define MHA_BUILD_TAG {tag}\n" + text)
     return dst
 
 
@@ -86,9 +87,11 @@ def _patch_operator():
 
 def build_op(H: int, S: int, pipes: int, kvh: int, work: Path):
     """Compile the d=128 bidirectional flash MHA; returns (op, build_dir)."""
-    tree = work / "kernels"
+    # One kernel tree per padded length: the length is baked into the core programs (see mha_d128.cc).
+    pad = (S + 511) // 512 * 512
+    tree = work / f"kernels_p{pad}"
     if not tree.exists():  # built artifacts refer to this tree; never recreate it per build
-        kernel_tree(tree)
+        kernel_tree(tree, pad)
     os.environ["MLIR_AIE_KERNEL_SOURCES"] = str(tree)
     _patch_operator()
     from iron.common import AIEContext
