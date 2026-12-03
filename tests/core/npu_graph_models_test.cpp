@@ -261,6 +261,82 @@ int BgeCheck(const std::string& gguf) {
   return 0;
 }
 
+// bge-m3 through the op graph with three Linear backends: exact host fp32, the
+// NPU engine (host accumulation), and the device-resident path (kNpuDevice:
+// bf16 activations on the NPU, sums and bias on the NPU).
+int BgeDevice(const std::string& gguf, bool device_only) {
+  std::string err;
+  auto model = mbufo::models::bge_m3::ModelRegistry::Instance().Create(
+      "bge-m3", gguf, &err);
+  if (!model) {
+    std::cerr << "load failed: " << err << "\n";
+    return 2;
+  }
+  std::vector<std::vector<std::uint32_t>> ids;
+  for (const auto& t : kTexts) {
+    auto e = model->Tokenizer().Encode(t, 2040);
+    if (!e)
+      return 2;
+    ids.push_back(*e);
+  }
+  struct Result {
+    std::vector<std::vector<float>> cls;
+    std::vector<graph::RunStats> stats;
+  };
+  // One backend at a time: the resident weights of two NPU backends do not fit
+  // next to each other.
+  auto run_all = [&](graph::LinearBackend backend, Result* out) -> bool {
+    NpuGraphBgeRuntime rt;
+    if (!rt.Init(model->F32(), backend, &err)) {
+      std::cerr << "init failed: " << err << "\n";
+      return false;
+    }
+    for (int rep = 0; rep < 2; ++rep) {
+      for (std::size_t i = 0; i < ids.size(); ++i) {
+        std::vector<float> c;
+        double ms = 0;
+        if (!rt.ForwardCls(ids[i], &c, &ms, &err)) {
+          std::cerr << "run failed: " << err << "\n";
+          return false;
+        }
+        if (rep == 1) {
+          out->cls.push_back(std::move(c));
+          out->stats.push_back(rt.last_stats());
+        }
+      }
+    }
+    return true;
+  };
+  Result host, q8, dev;
+  if (device_only) {  // memory probe: just the device backend, no comparison
+    return run_all(graph::LinearBackend::kNpuDevice, &dev) ? 0 : 2;
+  }
+  if (!run_all(graph::LinearBackend::kHostF32, &host) ||
+      !run_all(graph::LinearBackend::kNpuQ8, &q8) ||
+      !run_all(graph::LinearBackend::kNpuDevice, &dev)) {
+    return 2;
+  }
+  double worst_dev = 1, worst_q8 = 1;
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    const double cq = Cosine(q8.cls[i], host.cls[i]),
+                 cd = Cosine(dev.cls[i], host.cls[i]);
+    worst_q8 = std::min(worst_q8, cq);
+    worst_dev = std::min(worst_dev, cd);
+    const auto& a = q8.stats[i];
+    const auto& b = dev.stats[i];
+    std::printf(
+        "text%zu tokens=%zu | cos vs host: q8=%.5f device=%.5f | q8 path total "
+        "%.1fms (npu %.1f linear %.1f attn %.1f other %.1f) | "
+        "device path total %.1fms (npu %.1f linear %.1f attn %.1f other "
+        "%.1f)\n",
+        i, ids[i].size(), cq, cd, a.total_ms, a.npu_ms, a.linear_ms,
+        a.attention_ms, a.other_host_ms, b.total_ms, b.npu_ms, b.linear_ms,
+        b.attention_ms, b.other_host_ms);
+  }
+  std::printf("WORST cos vs host: q8=%.5f device=%.5f\n", worst_q8, worst_dev);
+  return worst_dev < 0.998 ? 1 : 0;
+}
+
 // --no-host: NPU only (clean latency numbers; no host-fp32 reference).
 int QwenEmbNoHost(const std::string& gguf) {
   std::string err;
@@ -519,7 +595,7 @@ int main(int argc, char** argv) {
   const std::string a = argv[2];
   // CTest: weights absent on this machine => skip (SKIP_RETURN_CODE 77).
   if ((mode.rfind("qwen-", 0) == 0 || mode == "gemma-emb" ||
-       mode == "bge-check") &&
+       mode == "bge-check" || mode == "bge-device") &&
       !std::filesystem::exists(a)) {
     std::cout << "SKIP: weights not found: " << a << "\n";
     return 77;
@@ -547,6 +623,8 @@ int main(int argc, char** argv) {
     return GemmaEmb(a, has("--host-only"));
   if (mode == "bge-check")
     return BgeCheck(a);
+  if (mode == "bge-device")
+    return BgeDevice(a, argc > 3 && std::string(argv[3]) == "--device-only");
   std::cerr << "unknown mode\n";
   return 2;
 }
