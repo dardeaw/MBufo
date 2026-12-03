@@ -305,3 +305,5 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
   RoPE, SwiGLU, mean pooling, KV-cache decode, conv (VAE), ASR/TTS front ends, device sampling (P3 to P6).
 - Production (8741) is unchanged.
 
+
+* 2026-12-04 (later): `assets/e24_rmsnorm_mul_export.py` builds the vendor weighted RMSNorm (rows of 1024, eps 1e-6; cos 0.999997, 107 us per 256x1024 block) and elementwise mul (SwiGLU gate; 97 us). Both xclbins are in the kernel directory. Not wired into `NpuDeviceGemm` or the op library yet; that is the next step for the Qwen3 decoder family (then RoPE, causal GQA attention).
