@@ -83,10 +83,17 @@ bool NpuFlashAttention::EnsureKernel(const Bundle& b, std::size_t n,
   }
   (void)session_->Sync(
       nullptr);  // nothing in flight while the context is replaced
+  const bool same_xclbin = loaded_stem_ == b.stem;
   if (!loaded_stem_.empty())
     session_->UnloadIronKernel(loaded_stem_);
   loaded_stem_.clear();
   loaded_n_ = 0;
+  // The cores read the sequence length only when their program is loaded, so
+  // new length words for the xclbin that is already resident change nothing on
+  // the device (the old length keeps being used). Dispatching another xclbin
+  // first evicts the resident program (see NpuDeviceFlash).
+  if (same_xclbin && evict_ && !evict_(error))
+    return false;
 
   // The first dispatch of a freshly loaded kernel can time out on the device,
   // and a timed-out context never recovers (every later dispatch on it fails).
