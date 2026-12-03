@@ -1,0 +1,440 @@
+#include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <vector>
+
+#include "src/core/compute/gelu/gelu.hpp"
+#include "src/core/compute/layernorm/layernorm.hpp"
+#include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_op_graph.hpp"
+
+namespace mbufo::core::npu::engine {
+namespace {
+
+bool Fail(std::string* e, std::string m) {
+  if (e != nullptr)
+    *e = std::move(m);
+  return false;
+}
+
+// ----------------------------------------------------------------------------------------------
+// runtime pool
+
+}  // namespace
+
+struct HrxNpuRuntime::Pool {
+  std::mutex mu;
+  std::map<std::pair<std::size_t, std::size_t>,
+           std::vector<std::unique_ptr<NpuDeviceMatrix>>>
+      free;
+};
+
+bool HrxNpuRuntime::Init(std::string* error) {
+  quant_ = graph::SharedQuantEngine(error);
+  if (quant_ == nullptr)
+    return false;
+  auto g = std::make_unique<NpuDeviceGemm>(quant_.get());
+  if (!g->Init(error)) {
+    quant_.reset();
+    return false;
+  }
+  gemm_ = std::move(g);
+  pool_ = std::make_shared<Pool>();
+  return true;
+}
+
+void HrxNpuRuntime::Shutdown() {
+  pool_.reset();
+  gemm_.reset();
+  quant_.reset();
+}
+
+std::uint64_t HrxNpuRuntime::bytes_allocated() const {
+  return quant_ != nullptr ? quant_->session()->allocated_bytes() : 0;
+}
+
+std::shared_ptr<NpuDeviceMatrix> HrxNpuRuntime::Acquire(std::size_t rows,
+                                                        std::size_t cols,
+                                                        std::string* error) {
+  if (!ready()) {
+    Fail(error, "runtime not ready");
+    return nullptr;
+  }
+  std::unique_ptr<NpuDeviceMatrix> m;
+  {
+    std::lock_guard<std::mutex> lk(pool_->mu);
+    auto& v = pool_->free[{rows, cols}];
+    if (!v.empty()) {
+      m = std::move(v.back());
+      v.pop_back();
+    }
+  }
+  if (m == nullptr) {
+    m = std::make_unique<NpuDeviceMatrix>();
+    if (!gemm_->Allocate(rows, cols, m.get(), error))
+      return nullptr;
+  }
+  std::weak_ptr<Pool> weak = pool_;
+  return std::shared_ptr<NpuDeviceMatrix>(
+      m.release(), [weak, rows, cols](NpuDeviceMatrix* p) {
+        std::unique_ptr<NpuDeviceMatrix> owned(p);
+        if (auto pool = weak.lock()) {
+          std::lock_guard<std::mutex> lk(pool->mu);
+          pool->free[{rows, cols}].push_back(std::move(owned));
+        }
+      });
+}
+
+bool HrxNpuRuntime::ToDevice(NpuTensor* t, std::string* error) {
+  if (t->where == Device::kNpu)
+    return true;
+  auto m = Acquire(t->rows, t->cols, error);
+  if (m == nullptr)
+    return false;
+  if (!gemm_->Upload(t->host.data(), t->rows, t->cols, m.get(), error))
+    return false;
+  t->device = std::move(m);
+  t->host.clear();
+  t->host.shrink_to_fit();
+  t->where = Device::kNpu;
+  return true;
+}
+
+bool HrxNpuRuntime::ToHost(NpuTensor* t, std::string* error) {
+  if (t->where == Device::kHost)
+    return true;
+  const auto m = std::static_pointer_cast<NpuDeviceMatrix>(t->device);
+  if (m == nullptr)
+    return Fail(error, "tensor has no device data");
+  t->host.assign(t->rows * t->cols, 0.0F);
+  gemm_->Download(*m, t->host.data());
+  t->device.reset();
+  t->where = Device::kHost;
+  return true;
+}
+
+namespace {
+
+// ----------------------------------------------------------------------------------------------
+// NPU linear
+
+/// out = in @ W^T (+ bias) (+ residual).   spec.in = {x [, residual]},
+/// spec.weights = {W [, bias]}.
+class NpuLinearOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kLinear; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "quant_gemm"; }
+
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    if (rt_ == nullptr)
+      return Fail(e, "linear needs the HRX runtime");
+    if (s.weights.empty())
+      return Fail(e, "linear without a weight");
+    WeightView w;
+    if (!ctx.weights->Find(s.weights[0], &w) || w.data == nullptr)
+      return Fail(e, "missing weight " + s.weights[0]);
+    if (w.cols % 256U != 0 || w.rows % 256U != 0)
+      return Fail(e,
+                  "linear " + s.weights[0] + " needs K and N multiples of 256");
+    if (shared_.count(s.weights[0]) == 0) {
+      // (the packed matrix is per op instance; a weight shared by several ops
+      // would be packed once per op, so models name distinct weights)
+    }
+    std::vector<float> rounded(w.data, w.data + w.rows * w.cols);
+    graph::RoundBfp16Ebs8NK(rounded.data(), w.rows, w.cols);
+    if (!rt_->quant()->PackMatrixNK(rounded.data(), w.rows, w.cols,
+                                    NpuQuantMode::kQ8Bfp16, true, &packed_, e,
+                                    /*force_1024_blocks=*/true))
+      return false;
+    if (s.weights.size() > 1) {
+      WeightView b;
+      if (!ctx.weights->Find(s.weights[1], &b) || b.data == nullptr ||
+          b.rows * b.cols != w.rows)
+        return Fail(e, "missing or mis-sized bias " + s.weights[1]);
+      if (!rt_->gemm()->MakeBias(b.data, w.rows, &bias_, e))
+        return false;
+      has_bias_ = true;
+    }
+    return true;
+  }
+
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    NpuTensor* r = s.in.size() > 1 ? ctx.tensors->Get(s.in[1]) : nullptr;
+    if (x == nullptr || (s.in.size() > 1 && r == nullptr))
+      return Fail(e, "linear: input missing");
+    if (x->cols != packed_.K)
+      return Fail(e, "linear: K mismatch");
+    const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    const auto res = r != nullptr
+                         ? std::static_pointer_cast<NpuDeviceMatrix>(r->device)
+                         : nullptr;
+    if (r != nullptr && (r->rows != x->rows || r->cols != packed_.N))
+      return Fail(e, "linear: residual shape mismatch");
+    auto c = rt_->Acquire(x->rows, packed_.N, e);
+    if (c == nullptr)
+      return false;
+    double ms = 0;
+    if (!rt_->gemm()->Run(*a, packed_, c.get(), &ms, e,
+                          has_bias_ ? &bias_ : nullptr, res.get()))
+      return false;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = x->rows;
+    o->cols = packed_.N;
+    o->where = Device::kNpu;
+    o->host.clear();
+    o->device = std::move(c);
+    return true;
+  }
+
+  void Release() override {
+    packed_ = QuantWeightMatrix{};
+    bias_ = NpuDeviceBias{};
+  }
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  QuantWeightMatrix packed_;
+  NpuDeviceBias bias_;
+  bool has_bias_{false};
+  std::map<std::string, int> shared_;
+};
+
+// ----------------------------------------------------------------------------------------------
+// host ops (kAllowHost only)
+
+class HostOp : public INpuOp {
+public:
+  explicit HostOp(OpKind k) : kind_(k) {}
+  OpKind kind() const noexcept override { return kind_; }
+  Device device() const noexcept override { return Device::kHost; }
+  std::string_view package() const noexcept override { return "host"; }
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    weights_.clear();
+    for (const auto& n : s.weights) {
+      WeightView w;
+      if (!ctx.weights->Find(n, &w) || w.data == nullptr)
+        return Fail(e, "missing weight " + n);
+      weights_.push_back(w);
+    }
+    return true;
+  }
+  void Release() override { weights_.clear(); }
+
+protected:
+  static NpuTensor* In(OpRunContext& c, const OpSpec& s, std::size_t i,
+                       std::string* e) {
+    NpuTensor* t = i < s.in.size() ? c.tensors->Get(s.in[i]) : nullptr;
+    if (t == nullptr)
+      Fail(e, "input missing");
+    return t;
+  }
+  OpKind kind_;
+  std::vector<WeightView> weights_;
+};
+
+class HostEmbed final : public HostOp {
+public:
+  HostEmbed() : HostOp(OpKind::kEmbed) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    if (weights_.empty())
+      return Fail(e, "embed without a table");
+    const WeightView& tok = weights_[0];
+    const WeightView* pos = weights_.size() > 1 ? &weights_[1] : nullptr;
+    const WeightView* typ = weights_.size() > 2 ? &weights_[2] : nullptr;
+    const std::size_t n = ctx.ids.size(), d = tok.cols;
+    if (pos != nullptr && pos->rows < n)
+      return Fail(e, "sequence longer than the position table");
+    NpuTensor* out = ctx.tensors->Put(s.out[0]);
+    out->rows = n;
+    out->cols = d;
+    out->where = Device::kHost;
+    out->device.reset();
+    out->host.assign(n * d, 0.0F);
+    for (std::size_t t = 0; t < n; ++t) {
+      if (ctx.ids[t] >= tok.rows)
+        return Fail(e, "token id out of vocabulary");
+      float* row = out->host.data() + t * d;
+      for (std::size_t c = 0; c < d; ++c) {
+        float v = tok.data[std::size_t(ctx.ids[t]) * d + c];
+        if (pos != nullptr)
+          v += pos->data[t * d + c];
+        if (typ != nullptr)
+          v += typ->data[c];
+        row[c] = v;
+      }
+    }
+    return true;
+  }
+};
+
+class HostLayerNorm final : public HostOp {
+public:
+  HostLayerNorm() : HostOp(OpKind::kLayerNorm) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* in = In(ctx, s, 0, e);
+    if (in == nullptr)
+      return false;
+    if (weights_.size() < 2)
+      return Fail(e, "layer_norm needs scale and shift");
+    const float eps = static_cast<float>(s.Attr("eps", 1e-5));
+    std::vector<float> out(in->rows * in->cols);
+    for (std::size_t r = 0; r < in->rows; ++r) {
+      if (!core::ln::LayerNorm(
+              std::span<const float>(in->host.data() + r * in->cols, in->cols),
+              std::span<const float>(weights_[0].data, in->cols),
+              std::span<const float>(weights_[1].data, in->cols), eps,
+              std::span<float>(out.data() + r * in->cols, in->cols)))
+        return Fail(e, "layer norm failed");
+    }
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = in->rows, cols = in->cols;
+    o->rows = rows;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->host = std::move(out);
+    return true;
+  }
+};
+
+class HostGelu final : public HostOp {
+public:
+  HostGelu() : HostOp(OpKind::kGelu) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* in = In(ctx, s, 0, e);
+    if (in == nullptr)
+      return false;
+    std::vector<float> out(in->host.size());
+    if (!core::gelu::ApplyGelu(std::span<const float>(in->host),
+                               std::span<float>(out),
+                               core::gelu::GeluMode::kExact))
+      return Fail(e, "gelu failed");
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = in->rows, cols = in->cols;
+    o->rows = rows;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->host = std::move(out);
+    return true;
+  }
+};
+
+class HostResidual final : public HostOp {
+public:
+  HostResidual() : HostOp(OpKind::kResidual) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* a = In(ctx, s, 0, e);
+    NpuTensor* b = In(ctx, s, 1, e);
+    if (a == nullptr || b == nullptr)
+      return false;
+    if (a->host.size() != b->host.size())
+      return Fail(e, "residual shape mismatch");
+    const float scale = static_cast<float>(s.Attr("scale", 1.0));
+    std::vector<float> out(a->host.size());
+    for (std::size_t i = 0; i < out.size(); ++i)
+      out[i] = (a->host[i] + b->host[i]) * scale;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = a->rows, cols = a->cols;
+    o->rows = rows;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->host = std::move(out);
+    return true;
+  }
+};
+
+class HostAttention final : public HostOp {
+public:
+  HostAttention() : HostOp(OpKind::kAttention) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* q = In(ctx, s, 0, e);
+    NpuTensor* k = In(ctx, s, 1, e);
+    NpuTensor* v = In(ctx, s, 2, e);
+    if (q == nullptr || k == nullptr || v == nullptr)
+      return false;
+    const std::size_t H = static_cast<std::size_t>(s.Attr("heads")),
+                      KVH = static_cast<std::size_t>(
+                          s.Attr("kv_heads", double(H))),
+                      hd = static_cast<std::size_t>(s.Attr("head_dim"));
+    if (H == 0 || hd == 0 || q->cols != H * hd || k->cols != KVH * hd ||
+        v->cols != KVH * hd)
+      return Fail(e, "attention shape mismatch");
+    npu::HostAttentionParams ap;
+    ap.n = q->rows;
+    ap.heads = H;
+    ap.kv_heads = KVH;
+    ap.head_dim = hd;
+    ap.scale = 1.0F / std::sqrt(static_cast<float>(hd));
+    ap.causal = s.Attr("causal") != 0.0;
+    std::vector<float> ctxv(q->rows * H * hd);
+    npu::HostAttention(q->host.data(), k->host.data(), v->host.data(), ap,
+                       ctxv.data());
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = q->rows;
+    o->rows = rows;
+    o->cols = H * hd;
+    o->where = Device::kHost;
+    o->host = std::move(ctxv);
+    return true;
+  }
+};
+
+class HostPool final : public HostOp {
+public:
+  explicit HostPool() : HostOp(OpKind::kPool) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* in = In(ctx, s, 0, e);
+    if (in == nullptr)
+      return false;
+    const int mode = static_cast<int>(s.Attr("mode"));  // 0 cls, 1 mean, 2 last
+    std::vector<float> out(in->cols, 0.0F);
+    if (mode == 0) {
+      std::copy(in->host.begin(), in->host.begin() + in->cols, out.begin());
+    } else if (mode == 2) {
+      std::copy(in->host.begin() + (in->rows - 1) * in->cols, in->host.end(),
+                out.begin());
+    } else {
+      for (std::size_t r = 0; r < in->rows; ++r)
+        for (std::size_t c = 0; c < in->cols; ++c)
+          out[c] += in->host[r * in->cols + c];
+      for (auto& x : out)
+        x /= static_cast<float>(in->rows);
+    }
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t cols = in->cols;
+    o->rows = 1;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->host = std::move(out);
+    return true;
+  }
+};
+
+}  // namespace
+
+void RegisterBuiltinOps(NpuOpLibrary* lib) {
+  lib->Register(OpKind::kLinear, Device::kNpu,
+                [](const OpSpec&) { return std::make_unique<NpuLinearOp>(); });
+  lib->Register(OpKind::kEmbed, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostEmbed>(); });
+  lib->Register(OpKind::kLayerNorm, Device::kHost, [](const OpSpec&) {
+    return std::make_unique<HostLayerNorm>();
+  });
+  lib->Register(OpKind::kGelu, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostGelu>(); });
+  lib->Register(OpKind::kResidual, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostResidual>(); });
+  lib->Register(OpKind::kAttention, Device::kHost, [](const OpSpec&) {
+    return std::make_unique<HostAttention>();
+  });
+  lib->Register(OpKind::kPool, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostPool>(); });
+}
+
+}  // namespace mbufo::core::npu::engine

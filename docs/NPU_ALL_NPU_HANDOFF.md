@@ -278,3 +278,11 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
 | `tools/bench/npu_gemm_bench.cpp`、`npu_attn_bench.cpp` | 量測工具 |
 | `tests/core/npu_flash_attention_test.cpp` | flash 驗證與探針 |
 | `docs/NPU_LANES.md`、`docs/NPU_ATTENTION_AND_H3.md` | 其他相關文件（GEMM 與 attention 的詳細實測） |
+## P2 progress (engine base and bge-m3)
+
+* OO base layer in `src/core/compute/npu/engine/`, see `docs/NPU_ENGINE_ARCHITECTURE.md`.
+* `HRX_MEM_POOL_BYTES` is set to 16 GiB when the HRX session opens (unless already set).
+* `NpuDeviceGemm::Run` takes an optional residual operand (same on-device sum as the bias): `C = A@W + bias + R`.
+* `BgeM3Engine` runs end to end on the base (cos >= 0.996 vs host fp32). Linear is on the NPU; GELU, LayerNorm, attention,
+  embed and pool are still host ops, listed in the placement report. GELU is the biggest host cost.
+* Next: device GELU / LayerNorm / pool (instruction-stream reuse or overlay xclbin first), d=64 flash, then `kNpuOnly`.

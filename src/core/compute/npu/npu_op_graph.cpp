@@ -54,6 +54,15 @@ inline float GeluTanh(float x) {
   return 0.5F * x * (1.0F + std::tanh(u));
 }
 
+
+std::string Fail(std::string* error, const std::string& msg) {
+  if (error != nullptr)
+    *error = msg;
+  return msg;
+}
+
+}  // namespace
+
 // The engine packer (EncodeBfp16Block8) maps every 8 consecutive K values of
 // one output row onto a shared block exponent and keeps 7 magnitude bits via
 // an arithmetic shift, i.e. floor(v / Q) with Q = 2^(E_max - 133): a
@@ -85,13 +94,6 @@ void RoundBfp16Ebs8NK(float* w, std::size_t N, std::size_t K) {
   }
 }
 
-std::string Fail(std::string* error, const std::string& msg) {
-  if (error != nullptr)
-    *error = msg;
-  return msg;
-}
-
-}  // namespace
 
 // ------------------------------------------------------------------ Tensor --
 

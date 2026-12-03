@@ -17,6 +17,8 @@
 // Needs the XDNA2 device (except --host-only); run one NPU process at a time.
 
 #include "src/core/compute/npu/npu_graph_models.hpp"
+#include "src/core/compute/npu/engine/bge_m3_engine.hpp"
+#include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -337,6 +339,96 @@ int BgeDevice(const std::string& gguf, bool device_only) {
   return worst_dev < 0.998 ? 1 : 0;
 }
 
+// bge-m3 as an NpuEngine (P2): same text, reference = host fp32 graph; prints the placement report.
+int BgeEngine(const std::string& gguf) {
+  std::string err;
+  auto model = mbufo::models::bge_m3::ModelRegistry::Instance().Create("bge-m3", gguf, &err);
+  if (!model) {
+    std::cerr << "load failed: " << err << "\n";
+    return 2;
+  }
+  std::vector<std::vector<std::uint32_t>> ids;
+  for (const auto& t : kTexts) {
+    auto e = model->Tokenizer().Encode(t, 2040);
+    if (!e)
+      return 2;
+    ids.push_back(*e);
+  }
+  std::vector<std::vector<float>> ref;
+  {
+    NpuGraphBgeRuntime rt;
+    if (!rt.Init(model->F32(), graph::LinearBackend::kHostF32, &err)) {
+      std::cerr << "ref init failed: " << err << "\n";
+      return 2;
+    }
+    for (const auto& i : ids) {
+      std::vector<float> c;
+      double ms = 0;
+      if (!rt.ForwardCls(i, &c, &ms, &err)) {
+        std::cerr << "ref run failed: " << err << "\n";
+        return 2;
+      }
+      ref.push_back(std::move(c));
+    }
+  }
+  namespace eng = mbufo::core::npu::engine;
+  eng::HrxNpuRuntime runtime;
+  if (!runtime.Init(&err)) {
+    std::cerr << "runtime failed: " << err << "\n";
+    return 2;
+  }
+  eng::NpuOpLibrary lib;
+  eng::RegisterBuiltinOps(&lib);
+  // NPU-only must be refused today (host ops remain): that refusal is the gate working.
+  {
+    eng::BgeM3Engine strict(&runtime, &lib, &model->F32(), eng::PlacementPolicy::kNpuOnly);
+    mbufo::core::npu::NpuLoadArgs a;
+    std::string e2;
+    const bool ok = strict.Load(a, &e2);
+    std::printf("[engine] NPU-only load is %s (%s)\n", ok ? "ACCEPTED" : "refused as expected", e2.c_str());
+    if (ok)
+      return 1;
+  }
+  eng::BgeM3Engine engine(&runtime, &lib, &model->F32(), eng::PlacementPolicy::kAllowHost);
+  mbufo::core::npu::NpuLoadArgs args;
+  if (!engine.Load(args, &err)) {
+    std::cerr << "engine load failed: " << err << "\n";
+    return 2;
+  }
+  double worst = 1;
+  for (int rep = 0; rep < 2; ++rep) {
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      std::vector<float> c;
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!engine.Encode(ids[i], &c, &err)) {
+        std::cerr << "encode failed: " << err << "\n";
+        return 2;
+      }
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      const double cs = Cosine(c, ref[i]);
+      if (rep == 1) {
+        worst = std::min(worst, cs);
+        std::printf("[engine] text%zu tokens=%zu cos=%.5f %.1f ms\n", i, ids[i].size(), cs, ms);
+      }
+    }
+  }
+  const auto& rep = engine.placement();
+  std::printf("[engine] placement: npu ops=%zu host ops=%zu | npu ms=%.1f host ms=%.1f\n",
+              rep.CountOn(eng::Device::kNpu), rep.CountOn(eng::Device::kHost), rep.MsOn(eng::Device::kNpu),
+              rep.MsOn(eng::Device::kHost));
+  std::map<std::string, std::pair<std::size_t, double>> by_kind;
+  for (const auto& e : rep.Entries()) {
+    auto& s = by_kind[std::string(eng::DeviceName(e.device)) + ":" + e.kind];
+    s.first += 1;
+    s.second += e.ms;
+  }
+  for (const auto& kv : by_kind)
+    std::printf("[engine]   %-22s ops=%zu ms=%.1f\n", kv.first.c_str(), kv.second.first, kv.second.second);
+  std::printf("[engine] WORST cos %.5f\n", worst);
+  // The residual is summed in bf16 on the device (fp32 on the host path): about 0.002 of cosine.
+  return worst < 0.995 ? 1 : 0;
+}
+
 // --no-host: NPU only (clean latency numbers; no host-fp32 reference).
 int QwenEmbNoHost(const std::string& gguf) {
   std::string err;
@@ -595,7 +687,7 @@ int main(int argc, char** argv) {
   const std::string a = argv[2];
   // CTest: weights absent on this machine => skip (SKIP_RETURN_CODE 77).
   if ((mode.rfind("qwen-", 0) == 0 || mode == "gemma-emb" ||
-       mode == "bge-check" || mode == "bge-device") &&
+       mode == "bge-check" || mode == "bge-device" || mode == "bge-engine") &&
       !std::filesystem::exists(a)) {
     std::cout << "SKIP: weights not found: " << a << "\n";
     return 77;
@@ -623,6 +715,8 @@ int main(int argc, char** argv) {
     return GemmaEmb(a, has("--host-only"));
   if (mode == "bge-check")
     return BgeCheck(a);
+  if (mode == "bge-engine")
+    return BgeEngine(a);
   if (mode == "bge-device")
     return BgeDevice(a, argc > 3 && std::string(argv[3]) == "--device-only");
   std::cerr << "unknown mode\n";
