@@ -211,6 +211,10 @@ enum class LinearBackend : std::uint8_t {
   return b == LinearBackend::kNpuQ8 || b == LinearBackend::kNpuDevice;
 }
 
+/// Pre-rounds an [N, K] weight to the values the Q8 packer represents exactly (shared exponent per group of
+/// 8 along K), removing the packer's floor bias. Call before packing.
+void RoundBfp16Ebs8NK(float* w, std::size_t N, std::size_t K);
+
 class GraphExecutor {
 public:
   GraphExecutor() = default;
