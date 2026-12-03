@@ -27,7 +27,8 @@ def main():
         assert pad % 512 == 0
         op_a, build = F.build_op(H, pad, 8, 0, work)
         a = insts_of(op_a, build)
-        base = out / f"flash_d128_h{H}_p{pad}"
+        dev = os.environ.get("FLASH_LAYOUT") == "device"
+        base = out / (f"flash_dev_d{F.D}_h{H}_p{pad}" if dev else f"flash_d128_h{H}_p{pad}")
         shutil.copy(build / f"{op_a.name}.xclbin", str(base) + ".xclbin")
         a.tofile(str(base) + ".insts.bin")
         op_b, build_b = F.build_op(H, pad - 1, 8, 0, work)

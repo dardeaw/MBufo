@@ -571,9 +571,17 @@ void partial_softmax(bfloat16 *A, bfloat16 *P, bfloat16 *scale_buffer,
   if (valid_kv_cols > B_kv)
     valid_kv_cols = B_kv;
 
-  // Fully padded block: contributes nothing
+  // Fully padded block: contributes nothing. matmul_PV still rescales O by the scale slot, which holds the
+  // factor of the last block that really advanced the state; a stale factor would rescale O once per padded
+  // block (a sequence shorter than its padded length by a block or more lost accuracy to it). One is neutral.
   if (valid_q_rows == 0 || valid_kv_cols == 0) {
     zero_vectorized<bfloat16, DIM_M, DIM_N>(P);
+    {
+      const auto ones = aie::broadcast<bfloat16, VECTOR_LENGTH>(1.0f);
+      for (int32_t n = 0; n < B_q; n += VECTOR_LENGTH) {
+        aie::store_v(scale_buffer + 3 * B_q + n, ones);
+      }
+    }
     ::aie::set_rounding(saved_rounding);
     return;
   }

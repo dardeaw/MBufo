@@ -131,6 +131,7 @@ def fused_mha(
     emulate_bf16_mmul_with_bfp16: bool,
     trace_size: int = 0,
     verbose: bool = False,
+    device_layout: bool = False,
     *,
     matmul_QK,
     zero_kernel,
@@ -805,6 +806,39 @@ def fused_mha(
         max_dim_size = 1023  # Max DMA dimension size for memTile DMA on NPU2
 
         return [legalize_tap(tap, max_dim_size) for tap in taps]
+
+    if device_layout:
+        # Q, K, V and O are device activation matrices (npu_device_gemm.hpp): bf16, [256-row chunk][1024-column
+        # slice][256 x 1024 block]. Head h owns columns [h*d, (h+1)*d) of the matrix, so a tile is d contiguous
+        # elements per row at a row stride of 1024: the shim DMA reads and writes the matrices in place and no
+        # re-layout pass exists. The buffers must hold S_pad rows rounded up to 512.
+        blk = 256 * 1024
+        slices = (heads * d + 1023) // 1024
+        assert d <= 1024 and 1024 % d == 0
+
+        def dev_tiles(n_heads, rows_per_head, tile_rows):
+            out = []
+            for h in range(n_heads):
+                base = (h * d // 1024) * blk + (h * d) % 1024
+                for b in range(rows_per_head // tile_rows):
+                    chunk0 = b * tile_rows // 256
+                    nch = max(1, tile_rows // 256)
+                    out.append(
+                        TensorAccessPattern(
+                            (1, 1 << 30),
+                            base + chunk0 * slices * blk,
+                            [1, nch, min(256, tile_rows), d],
+                            [0, slices * blk, 1024, 1],
+                        )
+                    )
+            return out
+
+        tq = number_of_pipelines_join_distribute * B_q
+        assert tq % 256 == 0 or 256 % tq == 0
+        Q_tiles = dev_tiles(heads, S_q_pad, tq)
+        O_tiles = dev_tiles(heads, S_q_pad, tq)
+        K_tiles = dev_tiles(num_KV_heads, S_kv_pad, S_kv_pad)
+        V_tiles = dev_tiles(num_KV_heads, S_kv_pad, S_kv_pad)
 
     K_tiles = legalize_taps(K_tiles)
     V_tiles = legalize_taps(V_tiles)

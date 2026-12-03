@@ -14,7 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FLASH = HERE / "flash_mha"
-D = 128
+D = int(os.environ.get("FLASH_D", "128"))
 
 
 def kernel_tree(dst: Path, tag: int = 0) -> Path:
@@ -66,6 +66,7 @@ def _patch_operator():
                     "S_kv": self.seq_len, "d": self.d, "B_q": self.B_q, "B_kv": self.B_kv,
                     "num_KV_heads": self.num_KV_heads, "number_of_pipelines": self.num_of_pipelines,
                     "emulate_bf16_mmul_with_bfp16": True, "trace_size": 0, "verbose": False,
+                    "device_layout": os.environ.get("FLASH_LAYOUT") == "device",
                     **self._kernels(),
                 },
             ),
@@ -143,7 +144,7 @@ def main():
         ref = p @ v32
         cs.append(float(np.dot(ref.ravel(), got[h].ravel()) / (np.linalg.norm(ref) * np.linalg.norm(got[h]))))
     fl = 4.0 * S * S * d * H
-    print(f"flash d=128 H={H} S={S} pipes={pipes}: {us:.0f}us {fl/(us*1e-6)/1e12:.2f} TFLOPS cos_min={min(cs):.5f}", flush=True)
+    print(f"flash d={d} H={H} S={S} pipes={pipes}: {us:.0f}us {fl/(us*1e-6)/1e12:.2f} TFLOPS cos_min={min(cs):.5f}", flush=True)
 
 
 if __name__ == "__main__":

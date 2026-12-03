@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <mutex>
 #include <vector>
 
@@ -45,7 +46,38 @@ bool HrxNpuRuntime::Init(std::string* error) {
   return true;
 }
 
+NpuDeviceFlash* HrxNpuRuntime::Flash(std::size_t head_dim) {
+  if (!ready())
+    return nullptr;
+  auto& slot = flash_[head_dim];
+  if (slot == nullptr) {
+    const auto dir =
+        std::filesystem::path(quant_->kernel_dir()).parent_path() / "flash_mha";
+    slot = std::make_unique<NpuDeviceFlash>(quant_->session(), dir.string(),
+                                            head_dim);
+    // Evicting the flash program: one dispatch of the GELU kernel (another
+    // xclbin) on a scratch block.
+    slot->set_evict([this](std::string* e) {
+      if (!gemm_->HasGelu())
+        return Fail(e, "device flash needs the GELU kernel to switch lengths");
+      if (evict_in_ == nullptr) {
+        evict_in_ = std::make_unique<NpuDeviceMatrix>();
+        evict_out_ = std::make_unique<NpuDeviceMatrix>();
+        if (!gemm_->Allocate(1, 1024, evict_in_.get(), e) ||
+            !gemm_->Allocate(1, 1024, evict_out_.get(), e))
+          return false;
+      }
+      double ms = 0;
+      return gemm_->Gelu(*evict_in_, evict_out_.get(), &ms, e);
+    });
+  }
+  return slot->bundle_count() == 0 ? nullptr : slot.get();
+}
+
 void HrxNpuRuntime::Shutdown() {
+  flash_.clear();
+  evict_in_.reset();
+  evict_out_.reset();
   pool_.reset();
   gemm_.reset();
   quant_.reset();
@@ -340,6 +372,56 @@ private:
   bool last_;
 };
 
+/// Bidirectional multi-head attention on device matrices (flash kernel with a
+/// device-layout DMA).
+class NpuAttentionOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kAttention; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "flash_mha"; }
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    heads_ = static_cast<std::size_t>(s.Attr("heads"));
+    d_ = static_cast<std::size_t>(s.Attr("head_dim"));
+    flash_ = rt_ != nullptr ? rt_->Flash(d_) : nullptr;
+    return flash_ != nullptr ||
+           Fail(e, "no device flash bundle for head_dim " + std::to_string(d_));
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* q = ctx.tensors->Get(s.in[0]);
+    NpuTensor* k = ctx.tensors->Get(s.in[1]);
+    NpuTensor* v = ctx.tensors->Get(s.in[2]);
+    if (q == nullptr || k == nullptr || v == nullptr)
+      return Fail(e, "attention: input missing");
+    if (!flash_->Supports(q->rows, heads_))
+      return Fail(e, "attention: no flash kernel for " +
+                         std::to_string(q->rows) + " tokens");
+    auto o = rt_->Acquire(q->rows, q->cols, e);
+    if (o == nullptr)
+      return false;
+    double ms = 0;
+    if (!flash_->Run(*std::static_pointer_cast<NpuDeviceMatrix>(q->device),
+                     *std::static_pointer_cast<NpuDeviceMatrix>(k->device),
+                     *std::static_pointer_cast<NpuDeviceMatrix>(v->device),
+                     q->rows, heads_, o.get(), &ms, e))
+      return false;
+    NpuTensor* out = ctx.tensors->Put(s.out[0]);
+    out->rows = q->rows;
+    out->cols = q->cols;
+    out->where = Device::kNpu;
+    out->host.clear();
+    out->device = std::move(o);
+    return true;
+  }
+  void Release() override { flash_ = nullptr; }
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  NpuDeviceFlash* flash_{nullptr};
+  std::size_t heads_{0}, d_{0};
+};
+
 // ----------------------------------------------------------------------------------------------
 // host ops (kAllowHost only)
 
@@ -602,6 +684,16 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                 [](const OpSpec&) { return std::make_unique<HostGelu>(); });
   lib->Register(OpKind::kResidual, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostResidual>(); });
+  lib->Register(OpKind::kAttention, Device::kNpu,
+                [](const OpSpec& sp) -> std::unique_ptr<INpuOp> {
+                  const double heads = sp.Attr("heads");
+                  if (sp.Attr("causal") != 0.0 ||
+                      sp.Attr("kv_heads", heads) != heads ||
+                      sp.Attr("head_dim") != 64.0)
+                    return nullptr;  // the device kernel is bidirectional
+                                     // multi-head attention with d=64
+                  return std::make_unique<NpuAttentionOp>();
+                });
   lib->Register(OpKind::kAttention, Device::kHost, [](const OpSpec&) {
     return std::make_unique<HostAttention>();
   });
