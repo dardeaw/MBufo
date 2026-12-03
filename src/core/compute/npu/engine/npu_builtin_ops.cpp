@@ -274,6 +274,35 @@ public:
   }
 };
 
+/// Embedding lookup as the program's upload boundary: the rows (token +
+/// position + type tables) are gathered and written straight into a device
+/// matrix. That is data movement (DMA setup), not model arithmetic, so it is
+/// declared on the NPU side and never needs a kernel; the placement report
+/// names it like any other op.
+class NpuEmbedBoundary final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kEmbed; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "boundary"; }
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    if (rt_ == nullptr)
+      return Fail(e, "embed needs the HRX runtime");
+    return host_.Prepare(s, ctx, e);
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    if (!host_.Run(s, ctx, e))
+      return false;
+    return rt_->ToDevice(ctx.tensors->Get(s.out[0]), e);
+  }
+  void Release() override { host_.Release(); }
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  HostEmbed host_;
+};
+
 class HostLayerNorm final : public HostOp {
 public:
   HostLayerNorm() : HostOp(OpKind::kLayerNorm) {}
@@ -421,6 +450,9 @@ public:
 void RegisterBuiltinOps(NpuOpLibrary* lib) {
   lib->Register(OpKind::kLinear, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuLinearOp>(); });
+  lib->Register(OpKind::kEmbed, Device::kNpu, [](const OpSpec&) {
+    return std::make_unique<NpuEmbedBoundary>();
+  });
   lib->Register(OpKind::kEmbed, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostEmbed>(); });
   lib->Register(OpKind::kLayerNorm, Device::kHost, [](const OpSpec&) {
