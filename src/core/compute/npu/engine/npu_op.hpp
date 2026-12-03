@@ -34,6 +34,8 @@ enum class OpKind : std::uint8_t {
   kSoftmax,
   kArgmax,
   kConv,
+  kTanh,
+  kSigmoid,
   kCount
 };
 

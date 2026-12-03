@@ -6,18 +6,24 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 #include "src/core/compute/npu/engine/npu_engine.hpp"
 #include "src/models/bge_m3/forward.hpp"
+#include "src/models/bge_reranker/weights.hpp"
 
 namespace mbufo::core::npu::engine {
 
 class BgeM3Engine final : public NpuEncoderEngine {
 public:
   /// `weights` must outlive the engine (zero-copy views).
+  /// With `head` (bge-reranker) the program ends in dense + tanh + the output
+  /// projection + sigmoid on the device: the pooled row's element 0 is the
+  /// relevance score.
   BgeM3Engine(INpuRuntime* runtime, const NpuOpLibrary* library,
               const models::bge_m3::BgeM3F32Weights* weights,
-              PlacementPolicy policy = PlacementPolicy::kNpuOnly);
+              PlacementPolicy policy = PlacementPolicy::kNpuOnly,
+              const models::bge_reranker::BgeRerankerHeadF32* head = nullptr);
 
   // NpuEngine
   [[nodiscard]] ModelSpec Describe() const override;
@@ -40,6 +46,9 @@ private:
     std::map<std::string, WeightView, std::less<>> table;
   };
   const models::bge_m3::BgeM3F32Weights* w_;
+  const models::bge_reranker::BgeRerankerHeadF32* head_;
+  std::vector<float> out_w_pad_,
+      out_b_pad_;  ///< the 1-wide projection as 1024 wide
   Source source_;
 };
 

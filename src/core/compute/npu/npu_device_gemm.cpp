@@ -116,6 +116,10 @@ bool NpuDeviceGemm::Init(std::string* error) {
                              nullptr);
   };
   gelu_ready_ = load_unary(kGeluKernel);
+  act_ready_[0] = gelu_ready_;
+  act_ready_[1] = load_unary("tanh_bf16_262144");
+  act_ready_[2] = load_unary("sigmoid_bf16_262144");
+  act_ready_[3] = load_unary("silu_bf16_262144");
   ln_ready_ = load_unary(kLnKernel);
   ln_affine_ready_ = load_unary(kLnAffineKernel);
   ready_ = sum_ready_ || add_ready_;
@@ -354,6 +358,20 @@ bool NpuDeviceGemm::Gelu(const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
     return false;
   }
   return RunUnary(kGeluKernel, in, out, npu_ms, error);
+}
+
+bool NpuDeviceGemm::Activate(Act a, const NpuDeviceMatrix& in,
+                             NpuDeviceMatrix* out, double* npu_ms,
+                             std::string* error) {
+  static const char* const kNames[] = {kGeluKernel, "tanh_bf16_262144",
+                                       "sigmoid_bf16_262144",
+                                       "silu_bf16_262144"};
+  if (!HasAct(a)) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: activation kernel not loaded";
+    return false;
+  }
+  return RunUnary(kNames[static_cast<std::size_t>(a)], in, out, npu_ms, error);
 }
 
 bool NpuDeviceGemm::LayerNorm(const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
