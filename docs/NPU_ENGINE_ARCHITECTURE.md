@@ -76,6 +76,24 @@ per 256x1024 block, 3 buffers (x, gamma++beta, y). The remaining loss is the bf1
   `NpuDeviceFlash` dispatches the GELU xclbin first to evict the program. `NpuFlashAttention` (host layout,
   d=128) has the same latent problem.
 
+### bge-reranker (`npu_graph_models_test rerank-engine`)
+
+Same encoder program (`BgeM3Engine` with a head) plus the classification head on the device: dense Linear, tanh,
+the projection to one logit (a 1024x1024 weight whose rows 1.. are zero, so every buffer stays 1024 wide), sigmoid;
+the pooled CLS row's element 0 is the score. NPU-only load accepted. Against the host fp32 reranker on five pairs:
+max |score diff| 0.0013, ranking preserved, about 340 ms per pair. New device kernels (`e23_activations_export.py`):
+`tanh`, `sigmoid` and `silu` (IRON, one xclbin each). Their accuracy is that of the vendor kernels: max abs error
+0.038 (tanh), 0.021 (sigmoid), 0.021 (silu) on N(0, 2) inputs.
+
+### Where the 310-340 ms goes, and why an overlay is the lever (measured)
+
+Per request about 190 xclbin switches (8 per layer) at about 0.65 ms each, plus the GEMM dispatches. Measured with two
+IRON ops alternating (`gelu`, `add`, 262144 elements): the pair costs 1.54 ms with 8-column xclbins, 0.87 ms with 4
+columns and 0.60 ms with 2, against 0.25 ms when run back to back, so the reload cost scales with the columns an
+xclbin spans. Two 4-column xclbins did NOT avoid it (the runtime does not keep them resident side by side). IRON has no
+way to emit several runtime sequences from one design, so a real overlay (GEMM + LayerNorm + GELU + attention cores in
+one xclbin, one instruction stream per op) needs the MLIR merged by hand. Not done.
+
 ## Next (P2 continued)
 
 1. Overlay xclbin or fused kernels to remove the context switches (LayerNorm with scale/shift in one kernel also

@@ -237,16 +237,19 @@ private:
   std::map<std::string, int> shared_;
 };
 
-/// out = gelu(in) (tanh form, IRON kernel).
+/// out = act(in), element-wise on the device (GELU tanh form, tanh, sigmoid,
+/// SiLU: IRON kernels, one xclbin each).
 class NpuGeluOp final : public INpuOp {
 public:
-  OpKind kind() const noexcept override { return OpKind::kGelu; }
+  using Act = NpuDeviceGemm::Act;
+  NpuGeluOp(OpKind kind, Act act) : kind_(kind), act_(act) {}
+  OpKind kind() const noexcept override { return kind_; }
   Device device() const noexcept override { return Device::kNpu; }
   std::string_view package() const noexcept override { return "gelu"; }
   bool Prepare(const OpSpec&, OpPrepareContext& ctx, std::string* e) override {
     rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
-    if (rt_ == nullptr || !rt_->gemm()->HasGelu())
-      return Fail(e, "the GELU kernel is not available");
+    if (rt_ == nullptr || !rt_->gemm()->HasAct(act_))
+      return Fail(e, "the activation kernel is not available");
     return true;
   }
   bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
@@ -258,7 +261,7 @@ public:
     if (c == nullptr)
       return false;
     double ms = 0;
-    if (!rt_->gemm()->Gelu(*a, c.get(), &ms, e))
+    if (!rt_->gemm()->Activate(act_, *a, c.get(), &ms, e))
       return false;
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
     o->rows = x->rows;
@@ -271,6 +274,8 @@ public:
   void Release() override {}
 
 private:
+  OpKind kind_;
+  Act act_;
   HrxNpuRuntime* rt_{nullptr};
 };
 
@@ -685,8 +690,19 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   });
   lib->Register(OpKind::kEmbed, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostEmbed>(); });
-  lib->Register(OpKind::kGelu, Device::kNpu,
-                [](const OpSpec&) { return std::make_unique<NpuGeluOp>(); });
+  using Act = NpuDeviceGemm::Act;
+  lib->Register(OpKind::kGelu, Device::kNpu, [](const OpSpec&) {
+    return std::make_unique<NpuGeluOp>(OpKind::kGelu, Act::kGelu);
+  });
+  lib->Register(OpKind::kTanh, Device::kNpu, [](const OpSpec&) {
+    return std::make_unique<NpuGeluOp>(OpKind::kTanh, Act::kTanh);
+  });
+  lib->Register(OpKind::kSigmoid, Device::kNpu, [](const OpSpec&) {
+    return std::make_unique<NpuGeluOp>(OpKind::kSigmoid, Act::kSigmoid);
+  });
+  lib->Register(OpKind::kSilu, Device::kNpu, [](const OpSpec&) {
+    return std::make_unique<NpuGeluOp>(OpKind::kSilu, Act::kSilu);
+  });
   lib->Register(OpKind::kLayerNorm, Device::kNpu, [](const OpSpec&) {
     return std::make_unique<NpuLayerNormOp>();
   });

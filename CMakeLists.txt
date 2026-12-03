@@ -669,6 +669,9 @@ if (BUILD_TESTING)
     add_test(NAME npu_engine_bge_m3_test
       COMMAND npu_graph_models_test bge-engine
         /mnt/nvme-data/mbufo-models/bge-m3/bge-m3-Q4_K_M.gguf)
+    add_test(NAME npu_engine_bge_reranker_test
+      COMMAND npu_graph_models_test rerank-engine
+        /mnt/nvme-data/mbufo-models/bge-reranker-v2-m3/bge-reranker-v2-m3-FP16.gguf)
     add_test(NAME npu_graph_bge_m3_test
       COMMAND npu_graph_models_test bge-check
         /mnt/nvme-data/mbufo-models/bge-m3/bge-m3-Q4_K_M.gguf)

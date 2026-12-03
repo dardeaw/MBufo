@@ -41,6 +41,10 @@ const char* OpKindName(OpKind k) noexcept {
       return "argmax";
     case OpKind::kConv:
       return "conv";
+    case OpKind::kTanh:
+      return "tanh";
+    case OpKind::kSigmoid:
+      return "sigmoid";
     case OpKind::kCount:
       break;
   }
