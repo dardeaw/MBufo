@@ -138,6 +138,14 @@ public:
   [[nodiscard]] bool HasLayerNormAffine() const noexcept {
     return ln_affine_ready_;
   }
+  /// Other element-wise activations, each its own xclbin like GELU.
+  enum class Act : std::uint8_t { kGelu, kTanh, kSigmoid, kSilu };
+  [[nodiscard]] bool Activate(Act a, const NpuDeviceMatrix& in,
+                              NpuDeviceMatrix* out, double* npu_ms,
+                              std::string* error);
+  [[nodiscard]] bool HasAct(Act a) const noexcept {
+    return act_ready_[static_cast<std::size_t>(a)];
+  }
   [[nodiscard]] bool HasGelu() const noexcept { return gelu_ready_; }
   [[nodiscard]] bool HasLayerNorm() const noexcept { return ln_ready_; }
 
@@ -179,6 +187,7 @@ private:
   bool add_ready_{false};
   bool sum_ready_{false};
   bool gelu_ready_{false};
+  bool act_ready_[4] = {false, false, false, false};
   bool ln_ready_{false};
   bool ln_affine_ready_{false};
   Family fams_[3] = {{"q8_1024x1024", 64, 60.0},

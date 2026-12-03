@@ -34,6 +34,7 @@
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 #include "src/models/bge_m3/engine.hpp"
 #include "src/models/bge_m3/forward.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
 
 namespace {
@@ -548,6 +549,72 @@ const std::vector<std::pair<std::string, std::vector<std::string>>> kRerank = {
       "Banana bread is made with ripe bananas, flour, sugar and eggs."}},
 };
 
+// bge-reranker as an NpuEngine: the encoder program plus the classification
+// head (dense, tanh, projection, sigmoid) on the device. Reference = the host
+// fp32 reranker.
+int RerankEngine(const std::string& gguf) {
+  namespace rr = mbufo::models::bge_reranker;
+  std::string err;
+  auto model = rr::EngineModel::Create(gguf, &err);
+  if (!model) {
+    std::cerr << "load failed: " << err << "\n";
+    return 2;
+  }
+  rr::EngineSession session(model.get());
+  namespace eng = mbufo::core::npu::engine;
+  eng::HrxNpuRuntime runtime;
+  if (!runtime.Init(&err)) {
+    std::cerr << "runtime failed: " << err << "\n";
+    return 2;
+  }
+  eng::NpuOpLibrary lib;
+  eng::RegisterBuiltinOps(&lib);
+  mbufo::core::npu::NpuLoadArgs args;
+  eng::BgeM3Engine engine(&runtime, &lib, &model->Encoder().F32(),
+                          eng::PlacementPolicy::kNpuOnly, &model->Head());
+  if (!engine.Load(args, &err)) {
+    std::cerr << "engine load failed: " << err << "\n";
+    return 2;
+  }
+  std::printf("[rerank] NPU-only load: ACCEPTED\n");
+  double worst = 0;
+  bool order_ok = true;
+  for (const auto& [q, docs] : kRerank) {
+    std::vector<float> ref, got;
+    for (const auto& d : docs) {
+      auto ids = session.EncodePair(q, d, &err);
+      if (!ids) {
+        std::cerr << "encode pair failed: " << err << "\n";
+        return 2;
+      }
+      auto host = session.Score(*ids, false, &err);
+      std::vector<float> row;
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!host || !engine.Encode(*ids, &row, &err)) {
+        std::cerr << "score failed: " << err << "\n";
+        return 2;
+      }
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+      std::printf("[rerank] tokens=%zu host=%.4f npu=%.4f %.1f ms\n",
+                  ids->size(), host->score, row[0], ms);
+      worst = std::max(worst, std::fabs(double(host->score) - row[0]));
+      ref.push_back(host->score);
+      got.push_back(row[0]);
+    }
+    for (std::size_t i = 0; i < ref.size(); ++i)
+      for (std::size_t j = i + 1; j < ref.size(); ++j)
+        if ((ref[i] > ref[j]) != (got[i] > got[j]))
+          order_ok = false;
+  }
+  const auto& rep = engine.placement();
+  std::printf(
+      "[rerank] all ops on the NPU: %s; max |score diff| %.4f; ranking %s\n",
+      rep.AllOnNpu() ? "yes" : "no", worst, order_ok ? "preserved" : "CHANGED");
+  return rep.AllOnNpu() && order_ok && worst < 0.05 ? 0 : 1;
+}
+
 int QwenRerank(const std::string& gguf, bool host_only) {
   std::string err;
   auto host = NpuQwen3Encoder::Load(gguf, NpuQwen3Encoder::Role::kReranker,
@@ -701,7 +768,8 @@ int main(int argc, char** argv) {
   const std::string a = argv[2];
   // CTest: weights absent on this machine => skip (SKIP_RETURN_CODE 77).
   if ((mode.rfind("qwen-", 0) == 0 || mode == "gemma-emb" ||
-       mode == "bge-check" || mode == "bge-device" || mode == "bge-engine") &&
+       mode == "bge-check" || mode == "bge-device" || mode == "bge-engine" ||
+       mode == "rerank-engine") &&
       !std::filesystem::exists(a)) {
     std::cout << "SKIP: weights not found: " << a << "\n";
     return 77;
@@ -731,6 +799,8 @@ int main(int argc, char** argv) {
     return BgeCheck(a);
   if (mode == "bge-engine")
     return BgeEngine(a);
+  if (mode == "rerank-engine")
+    return RerankEngine(a);
   if (mode == "bge-device")
     return BgeDevice(a, argc > 3 && std::string(argv[3]) == "--device-only");
   std::cerr << "unknown mode\n";
