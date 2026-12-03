@@ -51,6 +51,16 @@ struct NpuDeviceMatrix {
   }
 };
 
+/// Bias for a Linear, resident on the device: for each 1024-column slice one
+/// [256 x 1024] bf16 block whose rows all hold that slice of the bias (zero
+/// past N). It is added as one more operand of the K-block sum, so it costs one
+/// more device add and no extra kernel switch.
+struct NpuDeviceBias {
+  std::size_t n{0};
+  std::size_t slices{0};
+  std::unique_ptr<hrx::ext::bo> bo;
+};
+
 class NpuDeviceGemm {
 public:
   explicit NpuDeviceGemm(NpuQuantGemmEngine* engine) : engine_(engine) {}
@@ -67,11 +77,17 @@ public:
   /// Device matrix -> fp32 [rows, cols] row-major.
   void Download(const NpuDeviceMatrix& m, float* out) const;
 
-  /// C[rows, W.N] = A[rows, W.K] @ W (Q8, resident, all blocks 1024x1024).
-  /// `npu_ms` accumulates the chain time.
+  /// Builds the device-side bias (fp32 [n] -> bf16 blocks). CPU work, once per
+  /// weight.
+  [[nodiscard]] bool MakeBias(const float* bias, std::size_t n,
+                              NpuDeviceBias* out, std::string* error);
+
+  /// C[rows, W.N] = A[rows, W.K] @ W (+ bias). W: Q8, resident, every block
+  /// 1024x1024 (pack with force_1024_blocks). `npu_ms` accumulates the chain
+  /// time.
   [[nodiscard]] bool Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
-                         NpuDeviceMatrix* c, double* npu_ms,
-                         std::string* error);
+                         NpuDeviceMatrix* c, double* npu_ms, std::string* error,
+                         const NpuDeviceBias* bias = nullptr);
 
 private:
   bool EnsureMatrix(std::size_t rows, std::size_t cols, NpuDeviceMatrix* m,

@@ -735,6 +735,8 @@ if (BUILD_TESTING)
     set_tests_properties(npu_device_gemm_test PROPERTIES
       LABELS "npu;hardware;quant"
       RESOURCE_LOCK npu)
+    add_executable(npu_switch_probe tools/bench/npu_switch_probe.cpp)
+    target_link_libraries(npu_switch_probe PRIVATE mbufo_core mbufo_npu)
     add_executable(npu_attn_bench tools/bench/npu_attn_bench.cpp)
     target_link_libraries(npu_attn_bench PRIVATE mbufo_core mbufo_npu)
     set_tests_properties(npu_zimage_dit_test PROPERTIES
