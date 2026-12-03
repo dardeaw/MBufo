@@ -70,6 +70,11 @@ struct NpuDeviceMatrix {
 /// per slice). The add path adds it directly; the sum path passes it as A
 /// through a GEMM stream whose weight is one shared identity block (`bias_rows
 /// @ I = bias_rows`) to get it into an operand slot.
+/// gamma ++ beta of a 1024-wide LayerNorm as bf16 (2048 values), resident.
+struct NpuDeviceAffine {
+  std::unique_ptr<hrx::ext::bo> gb;
+};
+
 struct NpuDeviceBias {
   std::size_t n{0};
   std::size_t slices{0};
@@ -121,6 +126,18 @@ public:
   /// Linear with a diagonal weight (see NpuLayerNormOp).
   [[nodiscard]] bool LayerNorm(const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
                                double* npu_ms, std::string* error);
+  /// LayerNorm with scale and shift in one kernel (custom AIE2P kernel, eps
+  /// 1e-5, the row rounded to bf16 once): replaces LayerNorm + a diagonal
+  /// Linear. `MakeAffine` stores gamma and beta (1024 each) for it.
+  [[nodiscard]] bool MakeAffine(const float* gamma, const float* beta,
+                                NpuDeviceAffine* out, std::string* error);
+  [[nodiscard]] bool LayerNormAffine(const NpuDeviceMatrix& in,
+                                     const NpuDeviceAffine& affine,
+                                     NpuDeviceMatrix* out, double* npu_ms,
+                                     std::string* error);
+  [[nodiscard]] bool HasLayerNormAffine() const noexcept {
+    return ln_affine_ready_;
+  }
   [[nodiscard]] bool HasGelu() const noexcept { return gelu_ready_; }
   [[nodiscard]] bool HasLayerNorm() const noexcept { return ln_ready_; }
 
@@ -143,7 +160,8 @@ private:
   };
 
   bool RunUnary(const char* kernel, const NpuDeviceMatrix& in,
-                NpuDeviceMatrix* out, double* npu_ms, std::string* error);
+                NpuDeviceMatrix* out, double* npu_ms, std::string* error,
+                const hrx::bo* middle = nullptr);
   bool EnsureMatrix(std::size_t rows, std::size_t cols, NpuDeviceMatrix* m,
                     std::string* error);
   bool EnsureBuffer(std::unique_ptr<hrx::ext::bo>* bo, std::size_t bytes,
@@ -162,6 +180,7 @@ private:
   bool sum_ready_{false};
   bool gelu_ready_{false};
   bool ln_ready_{false};
+  bool ln_affine_ready_{false};
   Family fams_[3] = {{"q8_1024x1024", 64, 60.0},
                      {"q8_1024x1024_m128", 128, 80.0},
                      {"q8_1024x1024_m256", 256, 122.0}};
