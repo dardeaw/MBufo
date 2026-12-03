@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <utility>
@@ -52,7 +53,12 @@ int main(int argc, char** argv) {
   }
   NpuQuantGemmEngine engine;
   std::string err;
-  if (!engine.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
+  // MBUFO_NPU_QUANT_KERNELS points the test at a staged kernel directory (its
+  // sibling flash_mha holds the bundles under test).
+  const char* kdir = std::getenv("MBUFO_NPU_QUANT_KERNELS");
+  if (!engine.Init(kdir != nullptr && kdir[0] != '\0'
+                       ? kdir
+                       : "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
                    &err)) {
     std::fprintf(stderr, "engine init failed: %s\n", err.c_str());
     return 1;
@@ -94,8 +100,8 @@ int main(int argc, char** argv) {
   // (heads, tokens): the 8-head test bundle, then the FLUX (24) and Z-Image
   // (30) sizes when present.
   const std::pair<std::size_t, std::size_t> cases[] = {
-      {24, 4608}, {24, 4400}, {30, 4608}, {30, 4300},
-      {8, 1024},  {8, 1000},  {8, 777}};
+      {24, 4608}, {24, 4400}, {30, 4608}, {30, 4300}, {8, 1024},
+      {8, 1000},  {8, 777},   {8, 600},   {8, 1024},  {8, 513}};
   for (const auto& [H, n] : cases) {
     if (!engine.FlashAttentionSupports(n, H)) {
       std::printf("[flash] heads=%zu n=%zu: no kernel bundle, skipped\n", H, n);

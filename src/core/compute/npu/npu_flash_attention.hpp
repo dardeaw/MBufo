@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -35,6 +36,11 @@ public:
     return (n + kPadUnit - 1) / kPadUnit * kPadUnit;
   }
   [[nodiscard]] bool Supports(std::size_t n, std::size_t heads) const;
+
+  /// Dispatches some other xclbin on the same session. Needed when the length
+  /// changes on a resident kernel (see EnsureKernel).
+  using EvictFn = std::function<bool(std::string*)>;
+  void set_evict(EvictFn fn) { evict_ = std::move(fn); }
   [[nodiscard]] std::size_t bundle_count() const noexcept {
     return bundles_.size();
   }
@@ -60,6 +66,7 @@ private:
   std::string dir_;
   std::map<std::pair<std::size_t, std::size_t>, Bundle>
       bundles_;  ///< (heads, pad)
+  EvictFn evict_;
   std::string loaded_stem_;
   std::size_t loaded_n_{0};
   std::size_t bo_bytes_{0};

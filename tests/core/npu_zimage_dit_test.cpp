@@ -5,7 +5,8 @@
 // helpers. Cosine >= 0.998 (Q8).
 // Gate 2 (E2E determinism): full 2-refiner + 30-main x 8-step Euler run on
 // the shell's 9-token prompt + 8x8 latent grid. Two identical runs must
-// match exactly; final latent finite + nonzero. Q8 only (Q4 is banned for Z-Image: q8-vs-q4 cos 0.975).
+// match exactly; final latent finite + nonzero. Q8 only (Q4 is banned for
+// Z-Image: q8-vs-q4 cos 0.975).
 
 #include <cassert>
 #include <cmath>
@@ -262,7 +263,9 @@ void TestFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
 int main() {
   mbufo::core::npu::NpuQuantGemmEngine engine;
   std::string err;
-  if (!engine.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
+  if (!engine.Init(std::getenv("MBUFO_NPU_QUANT_KERNELS") != nullptr
+                       ? std::getenv("MBUFO_NPU_QUANT_KERNELS")
+                       : "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
                    &err)) {
     std::fprintf(stderr, "NpuQuantGemmEngine::Init failed: %s\n", err.c_str());
     return 1;

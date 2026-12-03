@@ -273,6 +273,16 @@ bool NpuQuantGemmEngine::FlashAttentionSupports(std::size_t n,
         session_.get(),
         (std::filesystem::path(kernel_dir_).parent_path() / "flash_mha")
             .string());
+    // A length change on the resident flash kernel only takes effect after
+    // another xclbin ran: a one-block GEMM is that other xclbin.
+    flash_->set_evict([this](std::string* e) {
+      std::vector<float> w(256 * 256, 0.F), a(64 * 256, 0.F), c(64 * 256);
+      if (evict_w_.blocks.empty() &&
+          !PackMatrixKN(w.data(), 256, 256, NpuQuantMode::kQ8Bfp16, true,
+                        &evict_w_, e))
+        return false;
+      return Gemm(a.data(), 64, evict_w_, c.data(), nullptr, nullptr, e);
+    });
   }
   return flash_->Supports(n, heads);
 }
