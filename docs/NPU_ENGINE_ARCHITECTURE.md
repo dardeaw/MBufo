@@ -50,12 +50,15 @@ NPU-only load is accepted: 244 ops, none on the host (`PlacementReport::AllOnNpu
 |---|---|---|---|
 | linear (bias + fused residual) | NPU | 144 | residual summed in bf16 on the device |
 | gelu | NPU | 24 | IRON tanh kernel, one 256x1024 block per dispatch |
-| layer_norm | NPU | 49 | IRON kernel (no affine) + diagonal-weight Linear for scale and shift |
+| layer_norm | NPU | 49 | custom AIE2P kernel with gamma and beta (`assets/ln_affine/`, `e22_ln_affine_export.py`); the vendor kernel + diagonal Linear remains the fallback when its xclbin is absent |
 | attention | NPU | 24 | d=64 bidirectional flash; its DMA reads Q/K/V and writes the context in the device matrix layout |
 | embed, CLS pool | NPU boundary | 2 | gather / read of one row: data movement, no kernel |
 
-Accuracy vs the host fp32 graph: cos 0.990-0.993 (Q4_K_M) and 0.990-0.994 (FP16), so the loss is the bf16
-pipeline (residual stream, LayerNorm and its diagonal Linear), not the weight quantization. Latency is about
+Accuracy vs the host fp32 graph: cos 0.995-0.997 (Q4_K_M) with the affine LayerNorm kernel (it was 0.990-0.993 with
+LayerNorm + diagonal Linear: that pair added two bf16 roundings and a Q8 diagonal weight per LayerNorm). The kernel
+normalises as the vendor one does (fp32 statistics, x*s+c from two bf16 limbs), splits the result into two bf16 limbs
+and applies gamma and beta in the fp32 accumulator, so a row is rounded to bf16 once. Standalone: cos 0.9999986, 103 us
+per 256x1024 block, 3 buffers (x, gamma++beta, y). The remaining loss is the bf16 residual stream. Latency is about
 310 ms per request, dominated by hardware-context switches (a separate xclbin per LayerNorm, GELU and attention).
 
 ### Device attention

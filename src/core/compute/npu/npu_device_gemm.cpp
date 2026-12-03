@@ -14,6 +14,7 @@ namespace {
 constexpr const char* kAddKernel = "add_bf16_262144";
 constexpr const char* kGeluKernel = "gelu_bf16_262144";
 constexpr const char* kLnKernel = "layer_norm_bf16_262144";
+constexpr const char* kLnAffineKernel = "layer_norm_affine_bf16_262144";
 constexpr std::size_t kChunk = NpuDeviceMatrix::kRowChunk;
 constexpr std::size_t kSlice = NpuDeviceMatrix::kColSlice;
 constexpr std::size_t kBatchSteps = 48;
@@ -116,6 +117,7 @@ bool NpuDeviceGemm::Init(std::string* error) {
   };
   gelu_ready_ = load_unary(kGeluKernel);
   ln_ready_ = load_unary(kLnKernel);
+  ln_affine_ready_ = load_unary(kLnAffineKernel);
   ready_ = sum_ready_ || add_ready_;
   if (!ready_ && error != nullptr)
     *error =
@@ -300,7 +302,7 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
 
 bool NpuDeviceGemm::RunUnary(const char* kernel, const NpuDeviceMatrix& in,
                              NpuDeviceMatrix* out, double* npu_ms,
-                             std::string* error) {
+                             std::string* error, const hrx::bo* middle) {
   if (!EnsureMatrix(in.rows, in.cols, out, error))
     return false;
   if (out->rows_pad != in.rows_pad || out->cols_pad != in.cols_pad) {
@@ -322,7 +324,10 @@ bool NpuDeviceGemm::RunUnary(const char* kernel, const NpuDeviceMatrix& in,
       const hrx::bo* iv = views.back().get();
       views.push_back(
           std::make_unique<hrx::bo>(*out->bo, blk, out->BlockOffset(ch, sl)));
-      steps.push_back({kernel, {iv, views.back().get()}});
+      if (middle != nullptr)
+        steps.push_back({kernel, {iv, middle, views.back().get()}});
+      else
+        steps.push_back({kernel, {iv, views.back().get()}});
     }
   }
   const auto t0 = std::chrono::steady_clock::now();
@@ -364,6 +369,36 @@ bool NpuDeviceGemm::LayerNorm(const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
     return false;
   }
   return RunUnary(kLnKernel, in, out, npu_ms, error);
+}
+
+bool NpuDeviceGemm::MakeAffine(const float* gamma, const float* beta,
+                               NpuDeviceAffine* out, std::string* error) {
+  if (!EnsureBuffer(&out->gb, 2 * kSlice * sizeof(std::uint16_t), error))
+    return false;
+  auto* p = out->gb->map<std::uint16_t*>();
+  for (std::size_t i = 0; i < kSlice; ++i) {
+    p[i] = FloatToBf16Rne(gamma[i]);
+    p[kSlice + i] = FloatToBf16Rne(beta[i]);
+  }
+  out->gb->flush();
+  return true;
+}
+
+bool NpuDeviceGemm::LayerNormAffine(const NpuDeviceMatrix& in,
+                                    const NpuDeviceAffine& affine,
+                                    NpuDeviceMatrix* out, double* npu_ms,
+                                    std::string* error) {
+  if (!ln_affine_ready_ || affine.gb == nullptr) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: affine LayerNorm kernel not loaded";
+    return false;
+  }
+  if (in.cols != kSlice) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: LayerNorm needs exactly 1024 columns";
+    return false;
+  }
+  return RunUnary(kLnAffineKernel, in, out, npu_ms, error, affine.gb.get());
 }
 
 bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
