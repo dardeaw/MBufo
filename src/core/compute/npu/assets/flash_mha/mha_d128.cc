@@ -12,6 +12,14 @@
 //    the other way round, which is only right when d == B_kv.
 //  - No causal mask and no skipped blocks: every key block is visible to every query row
 //    (padding of S_q / S_kv is still masked).
+//  - MHA_BUILD_TAG (the padded sequence length, set by the exporter) is touched by every core
+//    program. The cores are persistent and read their loop counts once, so a kernel built for
+//    another padded length must not be able to share a running core array with this one. The three
+//    configuration images were otherwise byte-identical (only the uuid differed), the driver did
+//    not reload the cores on a context switch, and the next dispatch hung for the 60 s deadline.
+#ifndef MHA_BUILD_TAG
+#define MHA_BUILD_TAG 0
+#endif
 #include "../activation/softmax_aie2p.h"
 
 // mha.cc is a single compilation unit that includes the AIE2P mm and softmax
@@ -456,6 +464,11 @@ static inline void invert_sums_w(bfloat16 *scale_buffer, int32_t B_q) {
   }
 }
 
+static inline __attribute__((always_inline)) void build_tag_touch() {
+  volatile int32_t tag = MHA_BUILD_TAG;
+  (void)tag;
+}
+
 extern "C" {
 void partial_softmax_bf16(bfloat16 *input, bfloat16 *output,
                           bfloat16 *scale_buffer, const int32_t input_size,
@@ -465,6 +478,7 @@ void passThroughLine(int32_t *in, int32_t *out, int32_t lineWidth);
 
 void matmul_bf16_bf16_wrapper(bfloat16 *a_in, bfloat16 *b_in, bfloat16 *c_out,
                               int32_t *idx_buffer) {
+  build_tag_touch();
   ::aie::rounding_mode saved_rounding = ::aie::swap_rounding(ROUNDING_MODE);
 
   // d128: bidirectional, no block is skipped.
@@ -482,6 +496,7 @@ void matmul_bf16_bf16_wrapper_scalar(bfloat16 *a_in, bfloat16 *b_in,
 void matmul_PV(bfloat16 *Q, bfloat16 *K, bfloat16 *out, bfloat16 *scale_buffer,
                const int32_t B_q, int32_t first_iter, int32_t *idx_buffer,
                int32_t S_kv_eff) {
+  build_tag_touch();
   event0();
   ::aie::rounding_mode saved_rounding = ::aie::swap_rounding(ROUNDING_MODE);
 
@@ -525,6 +540,7 @@ void rescale_O(bfloat16 *O, bfloat16 *scale_buffer, int32_t B_q,
 void partial_softmax(bfloat16 *A, bfloat16 *P, bfloat16 *scale_buffer,
                      int32_t *idx_buffer, bfloat16 inv_scale, int32_t B_q,
                      int32_t B_kv, int32_t S_q_eff, int32_t S_kv_eff) {
+  build_tag_touch();
   ::aie::rounding_mode saved_rounding = ::aie::swap_rounding(ROUNDING_MODE);
 
   // Block indices

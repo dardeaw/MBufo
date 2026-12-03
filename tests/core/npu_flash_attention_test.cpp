@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,13 +16,70 @@
 
 using namespace mbufo::core::npu;
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 2 &&
+      std::string(argv[1]) ==
+          "--bare") {  // flash only: a session with no GEMM kernels loaded
+    std::string e;
+    auto session = HrxSession::Open(0, &e);
+    if (!session) {
+      std::fprintf(stderr, "open failed: %s\n", e.c_str());
+      return 1;
+    }
+    NpuFlashAttention fa(session.get(),
+                         "/mnt/nvme-data/mbufo-models/npu-kernels/flash_mha");
+    std::mt19937 prng(3);
+    std::normal_distribution<float> pnd(0.F, 1.F);
+    for (int i = 2; i < argc; ++i) {
+      std::size_t H = 0, n = 0;
+      if (std::sscanf(argv[i], "%zu:%zu", &H, &n) != 2)
+        continue;
+      std::vector<float> q(n * H * 128), k(q.size()), v(q.size()),
+          out(q.size());
+      for (auto* vec : {&q, &k, &v})
+        for (auto& x : *vec)
+          x = pnd(prng);
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool ok =
+          fa.Run(q.data(), k.data(), v.data(), n, H, out.data(), &e);
+      std::printf("[bare] %zu:%zu %s %.1fms\n", H, n, ok ? "ok" : "FAILED",
+                  std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count());
+      std::fflush(stdout);
+    }
+    return 0;
+  }
   NpuQuantGemmEngine engine;
   std::string err;
   if (!engine.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
                    &err)) {
     std::fprintf(stderr, "engine init failed: %s\n", err.c_str());
     return 1;
+  }
+  if (argc > 1) {  // probe mode: `H:n H:n ...` runs the sequence once each, no
+                   // reference, reports timing
+    std::mt19937 prng(3);
+    std::normal_distribution<float> pnd(0.F, 1.F);
+    for (int i = 1; i < argc; ++i) {
+      std::size_t H = 0, n = 0;
+      if (std::sscanf(argv[i], "%zu:%zu", &H, &n) != 2)
+        continue;
+      std::vector<float> q(n * H * 128), k(q.size()), v(q.size()),
+          out(q.size());
+      for (auto* vec : {&q, &k, &v})
+        for (auto& x : *vec)
+          x = pnd(prng);
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool ok = engine.FlashAttention(q.data(), k.data(), v.data(), n, H,
+                                            out.data(), &err);
+      std::printf("[probe] %zu:%zu %s %.1fms\n", H, n, ok ? "ok" : "FAILED",
+                  std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count());
+      std::fflush(stdout);
+    }
+    return 0;
   }
   // A GEMM between attention calls, as in a DiT layer: the kernels alternate on
   // the device.
