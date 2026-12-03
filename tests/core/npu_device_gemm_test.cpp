@@ -1,0 +1,150 @@
+// P1 prototype: GEMM with bf16 activations resident on the device and the K
+// blocks summed on the device. Compares NpuDeviceGemm with the
+// host-accumulating NpuQuantGemmEngine::Gemm and with an fp32 reference, and
+// chains two Linear layers on the device with no host step in between.
+#include "src/core/compute/npu/npu_device_gemm.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+#include "src/core/compute/npu/npu_pooling.hpp"
+#include "src/core/compute/npu/npu_quant_gemm.hpp"
+
+using namespace mbufo::core::npu;
+using Clock = std::chrono::steady_clock;
+static double Ms(Clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+static double Cos(const std::vector<float>& a, const std::vector<float>& b) {
+  double ab = 0, aa = 0, bb = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    ab += double(a[i]) * b[i];
+    aa += double(a[i]) * a[i];
+    bb += double(b[i]) * b[i];
+  }
+  return ab / (std::sqrt(aa * bb) + 1e-30);
+}
+
+int main() {
+  NpuQuantGemmEngine eng;
+  std::string err;
+  if (!eng.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm", &err)) {
+    std::fprintf(stderr, "init: %s\n", err.c_str());
+    return 1;
+  }
+  NpuDeviceGemm dev(&eng);
+  if (!dev.Init(&err)) {
+    std::fprintf(stderr, "device gemm: %s\n", err.c_str());
+    return 1;
+  }
+
+  std::mt19937 rng(5);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  int failures = 0;
+  struct Case {
+    std::size_t M, K, N;
+  };
+  for (const Case cs : {Case{96, 1024, 1024}, Case{96, 2048, 2048},
+                        Case{300, 4096, 2048}, Case{512, 3072, 1024}}) {
+    std::vector<float> w(cs.K * cs.N), a(cs.M * cs.K);
+    for (auto& v : w)
+      v = nd(rng) * 0.03f;
+    for (auto& v : a)
+      v = nd(rng);
+    QuantWeightMatrix wm;
+    if (!eng.PackMatrixKN(w.data(), cs.K, cs.N, NpuQuantMode::kQ8Bfp16, true,
+                          &wm, &err)) {
+      std::fprintf(stderr, "pack: %s\n", err.c_str());
+      return 1;
+    }
+
+    std::vector<float> host(cs.M * cs.N), ref(cs.M * cs.N, 0.f),
+        got(cs.M * cs.N);
+    double host_npu = 0;
+    auto th = Clock::now();
+    eng.Gemm(a.data(), cs.M, wm, host.data(), nullptr, &host_npu, &err);
+    const double host_wall = Ms(th);
+    for (std::size_t r = 0; r < std::min<std::size_t>(cs.M, 16); ++r)
+      for (std::size_t k = 0; k < cs.K; ++k)
+        for (std::size_t n = 0; n < cs.N; ++n)
+          ref[r * cs.N + n] += a[r * cs.K + k] * w[k * cs.N + n];
+
+    NpuDeviceMatrix da, dc;
+    auto tu = Clock::now();
+    if (!dev.Upload(a.data(), cs.M, cs.K, &da, &err)) {
+      std::fprintf(stderr, "upload: %s\n", err.c_str());
+      return 1;
+    }
+    const double up_ms = Ms(tu);
+    double npu = 0;
+    if (!dev.Run(da, wm, &dc, &npu, &err)) {
+      std::printf("[device] %zux%zux%zu run failed: %s\n", cs.M, cs.K, cs.N,
+                  err.c_str());
+      ++failures;
+      continue;
+    }
+    npu = 0;
+    auto tr = Clock::now();
+    dev.Run(da, wm, &dc, &npu, &err);
+    const double run_wall = Ms(tr);
+    auto td = Clock::now();
+    dev.Download(dc, got.data());
+    const double down_ms = Ms(td);
+
+    const std::size_t rows = std::min<std::size_t>(cs.M, 16);
+    std::vector<float> rr(ref.begin(), ref.begin() + rows * cs.N),
+        gg(got.begin(), got.begin() + rows * cs.N),
+        hh(host.begin(), host.begin() + rows * cs.N);
+    const double c_dev = Cos(rr, gg), c_host = Cos(rr, hh);
+    std::printf(
+        "[device] M=%zu K=%zu N=%zu: device run %.2fms (npu chain %.2f) | host "
+        "Gemm %.2fms (npu %.2f) | upload %.2fms download %.2fms | cos dev=%.6f "
+        "host=%.6f\n",
+        cs.M, cs.K, cs.N, run_wall, npu, host_wall, host_npu, up_ms, down_ms,
+        c_dev, c_host);
+    if (c_dev < 0.998)
+      ++failures;
+  }
+
+  // Two Linear layers chained on the device: x -> W1 -> W2, no host step
+  // between them.
+  {
+    const std::size_t M = 200, K = 1024, H = 2048, N = 1024;
+    std::vector<float> w1(K * H), w2(H * N), x(M * K);
+    for (auto& v : w1)
+      v = nd(rng) * 0.03f;
+    for (auto& v : w2)
+      v = nd(rng) * 0.03f;
+    for (auto& v : x)
+      v = nd(rng);
+    QuantWeightMatrix q1, q2;
+    eng.PackMatrixKN(w1.data(), K, H, NpuQuantMode::kQ8Bfp16, true, &q1, &err);
+    eng.PackMatrixKN(w2.data(), H, N, NpuQuantMode::kQ8Bfp16, true, &q2, &err);
+    NpuDeviceMatrix dx, dh, dy;
+    double npu = 0;
+    dev.Upload(x.data(), M, K, &dx, &err);
+    const bool ok =
+        dev.Run(dx, q1, &dh, &npu, &err) && dev.Run(dh, q2, &dy, &npu, &err);
+    std::vector<float> y(M * N), h(M * H), y_ref(M * N);
+    if (ok)
+      dev.Download(dy, y.data());
+    // reference through the host engine, rounding the hidden layer to bf16 like
+    // the device does
+    eng.Gemm(x.data(), M, q1, h.data(), nullptr, nullptr, &err);
+    for (auto& v : h)
+      v = Bf16BitsToFloat(FloatToBf16Rne(v));
+    eng.Gemm(h.data(), M, q2, y_ref.data(), nullptr, nullptr, &err);
+    const double c = Cos(y_ref, y);
+    std::printf(
+        "[device] chained 2 layers on device (M=%zu %zu->%zu->%zu): ok=%d cos "
+        "vs host chain=%.6f\n",
+        M, K, H, N, ok ? 1 : 0, c);
+    if (!ok || c < 0.998)
+      ++failures;
+  }
+  std::puts(failures == 0 ? "DEVICE_GEMM_PASS" : "DEVICE_GEMM_FAIL");
+  return failures == 0 ? 0 : 1;
+}

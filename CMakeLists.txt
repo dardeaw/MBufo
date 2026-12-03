@@ -396,6 +396,7 @@ if (MBUFO_ENABLE_NPU)
     src/core/compute/npu/npu_op_graph.cpp
     src/core/compute/npu/npu_host_attention.cpp
     src/core/compute/npu/npu_flash_attention.cpp
+    src/core/compute/npu/npu_device_gemm.cpp
     src/core/compute/npu/npu_graph_models.cpp)
 endif()
 
@@ -727,6 +728,12 @@ if (BUILD_TESTING)
     add_test(NAME npu_flash_attention_test COMMAND npu_flash_attention_test)
     set_tests_properties(npu_flash_attention_test PROPERTIES
       LABELS "npu;hardware;attention"
+      RESOURCE_LOCK npu)
+    add_executable(npu_device_gemm_test tests/core/npu_device_gemm_test.cpp)
+    target_link_libraries(npu_device_gemm_test PRIVATE mbufo_core mbufo_npu)
+    add_test(NAME npu_device_gemm_test COMMAND npu_device_gemm_test)
+    set_tests_properties(npu_device_gemm_test PROPERTIES
+      LABELS "npu;hardware;quant"
       RESOURCE_LOCK npu)
     add_executable(npu_attn_bench tools/bench/npu_attn_bench.cpp)
     target_link_libraries(npu_attn_bench PRIVATE mbufo_core mbufo_npu)
