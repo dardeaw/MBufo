@@ -103,9 +103,23 @@ public:
 
   /// C[rows, W.N] = A[rows, W.K] @ W (+ bias). `npu_ms` accumulates the chain
   /// time.
+  /// With `residual` (a device matrix of the output's shape) the result is C =
+  /// A @ W + bias + residual: the residual is one more operand of the same
+  /// on-device sum, so it costs one dispatch and no extra pass.
   [[nodiscard]] bool Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
                          NpuDeviceMatrix* c, double* npu_ms, std::string* error,
-                         const NpuDeviceBias* bias = nullptr);
+                         const NpuDeviceBias* bias = nullptr,
+                         const NpuDeviceMatrix* residual = nullptr);
+
+  /// Sizes (and allocates) a device matrix for `rows` x `cols` without writing
+  /// it.
+  [[nodiscard]] bool Allocate(std::size_t rows, std::size_t cols,
+                              NpuDeviceMatrix* m, std::string* error) {
+    return EnsureMatrix(rows, cols, m, error);
+  }
+  /// Rows [row0, row0 + n) of a device matrix as fp32 [n, cols].
+  void DownloadRows(const NpuDeviceMatrix& m, std::size_t row0, std::size_t n,
+                    float* out) const;
 
 private:
   struct Family {
@@ -124,7 +138,8 @@ private:
                   const NpuDeviceBias* bias);
   bool RunSumPath(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
                   NpuDeviceMatrix* c, double* npu_ms, std::string* error,
-                  const NpuDeviceBias* bias, const Family& fam);
+                  const NpuDeviceBias* bias, const NpuDeviceMatrix* residual,
+                  const Family& fam);
 
   NpuQuantGemmEngine* engine_;
   bool ready_{false};
