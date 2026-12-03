@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -250,11 +251,23 @@ void DequantTileQ4Q4nxToFloatKN(const std::uint8_t* in_2560,
 }
 
 NpuQuantGemmEngine::NpuQuantGemmEngine() = default;
-NpuQuantGemmEngine::~NpuQuantGemmEngine() = default;
+NpuQuantGemmEngine::~NpuQuantGemmEngine() {
+  if (stats_.calls > 0) {
+    std::fprintf(stderr,
+                 "[npu-gemm] calls=%llu wall=%.0fms npu=%.0fms host=%.0fms "
+                 "(%.0f%% host) "
+                 "%.2f TFLOPS overall\n",
+                 static_cast<unsigned long long>(stats_.calls), stats_.wall_ms,
+                 stats_.npu_ms, stats_.host_ms(),
+                 100.0 * stats_.host_ms() / std::max(stats_.wall_ms, 1e-9),
+                 stats_.flop / std::max(stats_.wall_ms, 1e-9) / 1e9);
+  }
+}
 
 bool NpuQuantGemmEngine::FlashAttentionSupports(std::size_t n,
                                                 std::size_t heads) {
-  if (!ready_ || session_ == nullptr) return false;
+  if (!ready_ || session_ == nullptr)
+    return false;
   if (flash_ == nullptr) {
     flash_ = std::make_unique<NpuFlashAttention>(
         session_.get(),
@@ -269,7 +282,8 @@ bool NpuQuantGemmEngine::FlashAttention(const float* q, const float* k,
                                         std::size_t heads, float* ctx,
                                         std::string* error) {
   if (!FlashAttentionSupports(n, heads)) {
-    if (error != nullptr) *error = "flash attention: no kernel for this shape";
+    if (error != nullptr)
+      *error = "flash attention: no kernel for this shape";
     return false;
   }
   return flash_->Run(q, k, v, n, heads, ctx, error);
@@ -594,6 +608,29 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
 
   const std::size_t K = W.K;
   const std::size_t N = W.N;
+  const auto stat_t0 = std::chrono::steady_clock::now();
+  double npu_local = 0.0;
+  double* const npu_acc = npu_ms_accum;  // caller's accumulator, if any
+  struct StatGuard {
+    NpuGemmStats* s;
+    std::chrono::steady_clock::time_point t0;
+    const double* npu_local;
+    double* caller;
+    double flop;
+    ~StatGuard() {
+      s->calls += 1;
+      s->wall_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+      s->npu_ms += *npu_local;
+      if (caller != nullptr)
+        *caller += *npu_local;
+      s->flop += flop;
+    }
+  } stat_guard{&stats_, stat_t0, &npu_local, npu_acc,
+               2.0 * double(M) * double(K) * double(N)};
+  npu_ms_accum = &npu_local;  // the run lambdas add here; folded into the
+                              // caller's value below
 #pragma omp parallel for schedule(static) \
     num_threads(HostThreads()) if (M >= 32)
   for (std::size_t r = 0; r < M; ++r) {
