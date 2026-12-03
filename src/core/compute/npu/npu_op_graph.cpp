@@ -485,10 +485,18 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
     Fail(error, "graph: null weight store");
     return false;
   }
-  if (backend_ == LinearBackend::kNpuQ8 &&
-      (engine_ == nullptr || !engine_->ready())) {
+  if (UsesEngine(backend_) && (engine_ == nullptr || !engine_->ready())) {
     Fail(error, "graph: NPU engine not ready");
     return false;
+  }
+  dev_in_.clear();
+  dev_out_.clear();
+  dev_bias_.clear();
+  dev_.reset();
+  if (backend_ == LinearBackend::kNpuDevice) {
+    dev_ = std::make_unique<NpuDeviceGemm>(engine_.get());
+    if (!dev_->Init(error))
+      return false;
   }
   auto need = [&](const std::string& name) -> const Tensor* {
     const Tensor* t = weights_->Find(name);
@@ -505,7 +513,7 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
           const Tensor* w = need(op.w);
           if (w == nullptr)
             return false;
-          if (backend_ == LinearBackend::kNpuQ8 && !op.host_f32) {
+          if (UsesEngine(backend_) && !op.host_f32) {
             if (w->cols % 256U != 0 || w->rows % 256U != 0) {
               Fail(error, "graph: Linear '" + op.w +
                               "' needs K and N multiples of 256");
@@ -517,9 +525,10 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
               RoundBfp16Ebs8NK(tmp.data(), w->rows, w->cols);
             }
             QuantWeightMatrix qm;
-            if (!engine_->PackMatrixNK(tmp.data(), w->rows, w->cols,
-                                       NpuQuantMode::kQ8Bfp16,
-                                       resident_weights_, &qm, error)) {
+            if (!engine_->PackMatrixNK(
+                    tmp.data(), w->rows, w->cols, NpuQuantMode::kQ8Bfp16,
+                    resident_weights_ || backend_ == LinearBackend::kNpuDevice,
+                    &qm, error, backend_ == LinearBackend::kNpuDevice)) {
               return false;
             }
             packed_.emplace(op.w, std::move(qm));
@@ -535,6 +544,12 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
             return false;
           std::vector<float> bv;
           b->ReadAll(&bv);
+          if (backend_ == LinearBackend::kNpuDevice) {
+            NpuDeviceBias db;
+            if (!dev_->MakeBias(bv.data(), bv.size(), &db, error))
+              return false;
+            dev_bias_.emplace(op.b, std::move(db));
+          }
           bias_.emplace(op.b, std::move(bv));
         }
         break;
@@ -616,6 +631,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
     b.v = std::move(v);
     b.rows = rows;
     b.cols = cols;
+    b.gen = ++gen_counter_;
   };
   bool ok = true;
   bool is_linear = false;
@@ -711,7 +727,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
       const float* bias = op.b.empty() ? nullptr : bias_.at(op.b).data();
       std::size_t N = 0;
       std::vector<float> out;
-      if (backend_ == LinearBackend::kNpuQ8 && !op.host_f32) {
+      if (UsesEngine(backend_) && !op.host_f32) {
         const auto& qm = packed_.at(op.w);
         N = qm.N;
         if (qm.K != in->cols) {
@@ -719,8 +735,25 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
           return false;
         }
         out.resize(in->rows * N);
-        if (!engine_->Gemm(in->v.data(), in->rows, qm, out.data(), bias,
-                           &st->npu_ms, error)) {
+        if (backend_ == LinearBackend::kNpuDevice) {
+          // One upload per input buffer (q, k and v share theirs); the result
+          // comes straight back.
+          DevIn& di = dev_in_[op.in];
+          if (di.m.bo == nullptr || di.gen != in->gen) {
+            if (!dev_->Upload(in->v.data(), in->rows, in->cols, &di.m, error))
+              return false;
+            di.gen = in->gen;
+          }
+          const std::string key =
+              std::to_string(in->rows) + ":" + std::to_string(N);
+          NpuDeviceMatrix& dc = dev_out_[key];
+          const NpuDeviceBias* db =
+              op.b.empty() ? nullptr : &dev_bias_.at(op.b);
+          if (!dev_->Run(di.m, qm, &dc, &st->npu_ms, error, db))
+            return false;
+          dev_->Download(dc, out.data());
+        } else if (!engine_->Gemm(in->v.data(), in->rows, qm, out.data(), bias,
+                                  &st->npu_ms, error)) {
           return false;
         }
       } else {
@@ -1017,6 +1050,10 @@ void GraphExecutor::Release() {
   bias_.clear();
   small_.clear();
   bufs_.clear();
+  dev_in_.clear();
+  dev_out_.clear();
+  dev_bias_.clear();
+  dev_.reset();
   engine_.reset();
 }
 

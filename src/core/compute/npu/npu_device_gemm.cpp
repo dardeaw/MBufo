@@ -76,15 +76,18 @@ bool NpuDeviceGemm::Init(std::string* error) {
             std::memcpy(sel.data() + ((c * 4 + nt) * 16 + kt) * kQ8TileBytes,
                         eye_tile.data(), kQ8TileBytes);
     selector_ = s->AllocBo(sel.size(), error);
-    ones_col_ = s->AllocBo(kChunk * kSlice * sizeof(std::uint16_t), error);
-    if (!selector_ || !ones_col_)
+    if (!selector_)
       return false;
+    std::vector<float> id(kSlice * kSlice, 0.0f);
+    for (std::size_t i = 0; i < kSlice; ++i)
+      id[i * kSlice + i] = 1.0f;
+    if (!engine_->PackMatrixKN(id.data(), kSlice, kSlice,
+                               NpuQuantMode::kQ8Bfp16, true, &eye_w_, error,
+                               true)) {
+      return false;
+    }
     std::memcpy(selector_->map<void*>(), sel.data(), sel.size());
     selector_->flush();
-    auto* d = ones_col_->map<std::uint16_t*>();
-    for (std::size_t r = 0; r < kChunk; ++r)
-      d[r * kSlice] = FloatToBf16Rne(1.0f);
-    ones_col_->flush();
     sum_ready_ = true;
   }
 
@@ -198,15 +201,7 @@ bool NpuDeviceGemm::MakeBias(const float* bias, std::size_t n,
       std::memcpy(blk + r * kSlice, blk, kSlice * sizeof(std::uint16_t));
   }
   out->blocks->flush();
-  // sum path: a [1024 x Np] Q8 weight whose row 0 is the bias
-  if (sum_ready_) {
-    std::vector<float> w(1024 * np, 0.0f);
-    std::copy(bias, bias + n, w.begin());
-    if (!engine_->PackMatrixKN(w.data(), 1024, np, NpuQuantMode::kQ8Bfp16, true,
-                               &out->weight, error, true)) {
-      return false;
-    }
-  }
+  (void)np;
   return true;
 }
 
@@ -260,13 +255,12 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
                                const NpuDeviceBias* bias, const Family& fam) {
   const std::size_t kb_count = w.Kp / kSlice, nb_count = w.Np / kSlice;
   if (bias != nullptr &&
-      (bias->weight.blocks.empty() || bias->slices != nb_count)) {
+      (bias->blocks == nullptr || bias->slices != nb_count)) {
     if (error != nullptr)
       *error = "NpuDeviceGemm::Run: bias does not match the weight width";
     return false;
   }
-  std::vector<const hrx::bo*> wb(kb_count * nb_count, nullptr),
-      bb(nb_count, nullptr);
+  std::vector<const hrx::bo*> wb(kb_count * nb_count, nullptr);
   for (const auto& blk : w.blocks) {
     if (blk.block_dim != kSlice || blk.bo == nullptr) {
       if (error != nullptr)
@@ -274,10 +268,6 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
       return false;
     }
     wb[(blk.k0 / kSlice) * nb_count + blk.n0 / kSlice] = blk.bo.get();
-  }
-  if (bias != nullptr) {
-    for (const auto& blk : bias->weight.blocks)
-      bb[blk.n0 / kSlice] = blk.bo.get();
   }
   if (!EnsureMatrix(a.rows, w.N, c, error))
     return false;
@@ -354,8 +344,9 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
                 a.BlockOffset(ch, j) + row0 * kSlice * sizeof(std::uint16_t));
             steps.push_back({k_p4, {av, wb[j * nb_count + nb], out}});
           } else {
-            const hrx::bo* av = view(ones_col_.get(), sub_bytes, 0);
-            steps.push_back({k_p4, {av, bb[nb], out}});
+            const hrx::bo* av = view(bias->blocks.get(), sub_bytes,
+                                     nb * NpuDeviceMatrix::kBlockBytes);
+            steps.push_back({k_p4, {av, eye_w_.blocks[0].bo.get(), out}});
           }
         }
         // 2. level 0: add the four slots of each group

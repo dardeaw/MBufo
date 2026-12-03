@@ -98,11 +98,15 @@ class HrxSession {
   /// Block until the device is idle.
   bool Sync(std::string* error);
 
+  /// Bytes handed out by AllocBo over the session's life (frees are not subtracted: a diagnostic).
+  [[nodiscard]] std::uint64_t allocated_bytes() const noexcept { return allocated_bytes_; }
+
   npu_app_manager* App(const std::string& name);
   bool HasApp(const std::string& name) const;
   std::string device_info() const;
 
  private:
+  std::uint64_t allocated_bytes_{0};
   HrxSession(hrx::device dev, int index);
   hrx::device device_;
   npu_xclbin_manager mgr_;
