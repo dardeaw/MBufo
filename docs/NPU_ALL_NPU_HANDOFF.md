@@ -285,4 +285,6 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
 * `NpuDeviceGemm::Run` takes an optional residual operand (same on-device sum as the bias): `C = A@W + bias + R`.
 * `BgeM3Engine` runs end to end on the base (cos >= 0.996 vs host fp32). Linear is on the NPU; GELU, LayerNorm, attention,
   embed and pool are still host ops, listed in the placement report. GELU is the biggest host cost.
-* Next: device GELU / LayerNorm / pool (instruction-stream reuse or overlay xclbin first), d=64 flash, then `kNpuOnly`.
+* Device GELU and LayerNorm (IRON kernels exported by `e19_nonlinear_export.py` into the kernel directory next to
+  `add_bf16_262144`), embed and CLS pool as boundary ops. Only attention is still on the host.
+* Next: device attention (d=64), overlay xclbin to remove the per-op context switches, mean pool, then `kNpuOnly`.

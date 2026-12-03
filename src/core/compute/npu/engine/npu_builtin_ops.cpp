@@ -205,6 +205,141 @@ private:
   std::map<std::string, int> shared_;
 };
 
+/// out = gelu(in) (tanh form, IRON kernel).
+class NpuGeluOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kGelu; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "gelu"; }
+  bool Prepare(const OpSpec&, OpPrepareContext& ctx, std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    if (rt_ == nullptr || !rt_->gemm()->HasGelu())
+      return Fail(e, "the GELU kernel is not available");
+    return true;
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr)
+      return Fail(e, "gelu: input missing");
+    const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    auto c = rt_->Acquire(x->rows, x->cols, e);
+    if (c == nullptr)
+      return false;
+    double ms = 0;
+    if (!rt_->gemm()->Gelu(*a, c.get(), &ms, e))
+      return false;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = x->rows;
+    o->cols = x->cols;
+    o->where = Device::kNpu;
+    o->host.clear();
+    o->device = std::move(c);
+    return true;
+  }
+  void Release() override {}
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+};
+
+/// out = LayerNorm(in) * gamma + beta for a 1024-wide row. The kernel
+/// normalizes; the scale and shift are one Linear with the diagonal weight
+/// diag(gamma) and the bias beta, on the shared GEMM xclbin.
+class NpuLayerNormOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kLayerNorm; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "layer_norm"; }
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    if (rt_ == nullptr || !rt_->gemm()->HasLayerNorm())
+      return Fail(e, "the LayerNorm kernel is not available");
+    if (std::abs(s.Attr("eps", 1e-5) - 1e-5) > 1e-9)
+      return Fail(e, "the LayerNorm kernel has eps fixed at 1e-5");
+    WeightView g, b;
+    if (s.weights.size() < 2 || !ctx.weights->Find(s.weights[0], &g) ||
+        !ctx.weights->Find(s.weights[1], &b) || g.data == nullptr ||
+        b.data == nullptr || g.rows * g.cols != 1024 || b.rows * b.cols != 1024)
+      return Fail(e, "layer_norm needs 1024-wide scale and shift");
+    std::vector<float> diag(1024 * 1024, 0.0F);
+    for (std::size_t i = 0; i < 1024; ++i)
+      diag[i * 1024 + i] = g.data[i];
+    graph::RoundBfp16Ebs8NK(diag.data(), 1024, 1024);
+    if (!rt_->quant()->PackMatrixNK(diag.data(), 1024, 1024,
+                                    NpuQuantMode::kQ8Bfp16, true, &diag_, e,
+                                    true))
+      return false;
+    return rt_->gemm()->MakeBias(b.data, 1024, &beta_, e);
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr || x->cols != 1024)
+      return Fail(e, "layer_norm: input missing or not 1024 wide");
+    const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    auto n = rt_->Acquire(x->rows, 1024, e);
+    auto c = n != nullptr ? rt_->Acquire(x->rows, 1024, e) : nullptr;
+    if (c == nullptr)
+      return false;
+    double ms = 0;
+    if (!rt_->gemm()->LayerNorm(*a, n.get(), &ms, e) ||
+        !rt_->gemm()->Run(*n, diag_, c.get(), &ms, e, &beta_))
+      return false;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = x->rows;
+    o->cols = 1024;
+    o->where = Device::kNpu;
+    o->host.clear();
+    o->device = std::move(c);
+    return true;
+  }
+  void Release() override {
+    diag_ = QuantWeightMatrix{};
+    beta_ = NpuDeviceBias{};
+  }
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  QuantWeightMatrix diag_;
+  NpuDeviceBias beta_;
+};
+
+/// CLS and last-token pooling pick one row: that is a read of the result, the
+/// program's download boundary, not arithmetic. (Mean pooling averages rows and
+/// needs a kernel, so it is declined here.)
+class NpuRowPoolBoundary final : public INpuOp {
+public:
+  explicit NpuRowPoolBoundary(bool last) : last_(last) {}
+  OpKind kind() const noexcept override { return OpKind::kPool; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "boundary"; }
+  bool Prepare(const OpSpec&, OpPrepareContext& ctx, std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    return rt_ != nullptr || Fail(e, "pool needs the HRX runtime");
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr || x->rows == 0)
+      return Fail(e, "pool: input missing");
+    const auto m = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    std::vector<float> row(x->cols);
+    rt_->gemm()->DownloadRows(*m, last_ ? x->rows - 1 : 0, 1, row.data());
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t cols = x->cols;
+    o->rows = 1;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(row);
+    return true;
+  }
+  void Release() override {}
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  bool last_;
+};
+
 // ----------------------------------------------------------------------------------------------
 // host ops (kAllowHost only)
 
@@ -455,6 +590,11 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   });
   lib->Register(OpKind::kEmbed, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostEmbed>(); });
+  lib->Register(OpKind::kGelu, Device::kNpu,
+                [](const OpSpec&) { return std::make_unique<NpuGeluOp>(); });
+  lib->Register(OpKind::kLayerNorm, Device::kNpu, [](const OpSpec&) {
+    return std::make_unique<NpuLayerNormOp>();
+  });
   lib->Register(OpKind::kLayerNorm, Device::kHost, [](const OpSpec&) {
     return std::make_unique<HostLayerNorm>();
   });
@@ -465,6 +605,13 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   lib->Register(OpKind::kAttention, Device::kHost, [](const OpSpec&) {
     return std::make_unique<HostAttention>();
   });
+  lib->Register(OpKind::kPool, Device::kNpu,
+                [](const OpSpec& sp) -> std::unique_ptr<INpuOp> {
+                  const int mode = static_cast<int>(sp.Attr("mode"));
+                  if (mode == 1)
+                    return nullptr;  // mean pooling: no kernel yet
+                  return std::make_unique<NpuRowPoolBoundary>(mode == 2);
+                });
   lib->Register(OpKind::kPool, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostPool>(); });
 }

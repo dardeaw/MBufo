@@ -12,6 +12,8 @@ namespace mbufo::core::npu {
 
 namespace {
 constexpr const char* kAddKernel = "add_bf16_262144";
+constexpr const char* kGeluKernel = "gelu_bf16_262144";
+constexpr const char* kLnKernel = "layer_norm_bf16_262144";
 constexpr std::size_t kChunk = NpuDeviceMatrix::kRowChunk;
 constexpr std::size_t kSlice = NpuDeviceMatrix::kColSlice;
 constexpr std::size_t kBatchSteps = 48;
@@ -102,6 +104,18 @@ bool NpuDeviceGemm::Init(std::string* error) {
   } else {
     add_ready_ = true;
   }
+  // Non-linear kernels (optional): one xclbin each, one 256x1024 block per
+  // dispatch.
+  auto load_unary = [&](const char* name) {
+    if (s->HasIronKernel(name))
+      return true;
+    const std::string xcl = dir + "/" + name + ".xclbin";
+    return std::filesystem::exists(xcl) &&
+           s->LoadIronKernel(name, xcl, dir + "/" + name + ".insts.bin",
+                             nullptr);
+  };
+  gelu_ready_ = load_unary(kGeluKernel);
+  ln_ready_ = load_unary(kLnKernel);
   ready_ = sum_ready_ || add_ready_;
   if (!ready_ && error != nullptr)
     *error =
@@ -278,6 +292,74 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
     return false;
   }
   return RunAddPath(a, w, c, npu_ms, error, bias);
+}
+
+bool NpuDeviceGemm::RunUnary(const char* kernel, const NpuDeviceMatrix& in,
+                             NpuDeviceMatrix* out, double* npu_ms,
+                             std::string* error) {
+  if (!EnsureMatrix(in.rows, in.cols, out, error))
+    return false;
+  if (out->rows_pad != in.rows_pad || out->cols_pad != in.cols_pad) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: unary output shape mismatch";
+    return false;
+  }
+  HrxSession* s = engine_->session();
+  std::vector<std::unique_ptr<hrx::bo>> views;
+  using Step = std::pair<std::string, std::vector<const hrx::bo*>>;
+  std::vector<Step> steps;
+  const std::size_t blk = NpuDeviceMatrix::kBlockBytes;
+  const std::size_t chunks = (in.rows + kChunk - 1) / kChunk,
+                    slices = in.cols_pad / kSlice;
+  for (std::size_t ch = 0; ch < chunks; ++ch) {
+    for (std::size_t sl = 0; sl < slices; ++sl) {
+      views.push_back(
+          std::make_unique<hrx::bo>(*in.bo, blk, in.BlockOffset(ch, sl)));
+      const hrx::bo* iv = views.back().get();
+      views.push_back(
+          std::make_unique<hrx::bo>(*out->bo, blk, out->BlockOffset(ch, sl)));
+      steps.push_back({kernel, {iv, views.back().get()}});
+    }
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::size_t i = 0;
+  while (i < steps.size()) {
+    const std::size_t n = std::min(kBatchSteps, steps.size() - i);
+    std::vector<Step> part(steps.begin() + i, steps.begin() + i + n);
+    if (!s->RunKernelChain(part, error))
+      return false;
+    i += n;
+  }
+  if (npu_ms != nullptr)
+    *npu_ms += std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+  return true;
+}
+
+bool NpuDeviceGemm::Gelu(const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
+                         double* npu_ms, std::string* error) {
+  if (!gelu_ready_) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: GELU kernel not loaded";
+    return false;
+  }
+  return RunUnary(kGeluKernel, in, out, npu_ms, error);
+}
+
+bool NpuDeviceGemm::LayerNorm(const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
+                              double* npu_ms, std::string* error) {
+  if (!ln_ready_) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: LayerNorm kernel not loaded";
+    return false;
+  }
+  if (in.cols != kSlice) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: LayerNorm needs exactly 1024 columns";
+    return false;
+  }
+  return RunUnary(kLnKernel, in, out, npu_ms, error);
 }
 
 bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
