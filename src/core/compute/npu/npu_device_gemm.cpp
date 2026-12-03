@@ -139,7 +139,11 @@ bool NpuDeviceGemm::EnsureMatrix(std::size_t rows, std::size_t cols,
   m->cols = cols;
   m->rows_pad = RoundUp(rows, kChunk);
   m->cols_pad = RoundUp(cols, kSlice);
-  return EnsureBuffer(&m->bo, m->bytes(), error);
+  // The buffer covers the rows rounded up to 512: the flash attention DMA works
+  // on padded lengths of that unit.
+  return EnsureBuffer(
+      &m->bo, RoundUp(rows, 2 * kChunk) * m->cols_pad * sizeof(std::uint16_t),
+      error);
 }
 
 bool NpuDeviceGemm::Upload(const float* x, std::size_t rows, std::size_t cols,

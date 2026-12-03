@@ -287,4 +287,7 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
   embed and pool are still host ops, listed in the placement report. GELU is the biggest host cost.
 * Device GELU and LayerNorm (IRON kernels exported by `e19_nonlinear_export.py` into the kernel directory next to
   `add_bf16_262144`), embed and CLS pool as boundary ops. Only attention is still on the host.
-* Next: device attention (d=64), overlay xclbin to remove the per-op context switches, mean pool, then `kNpuOnly`.
+* Device attention (d=64, device-layout DMA) closes the bge-m3 loop: `kNpuOnly` is accepted, 244 ops, none on the host,
+  cos >= 0.990, about 310 ms (context switches). A kernel bug for lengths shorter than the padded length was fixed;
+  the d=128 bundles must be rebuilt. See `docs/NPU_ENGINE_ARCHITECTURE.md`.
+* Next: overlay xclbin or fused LayerNorm to remove the context switches, residual precision, mean pool, other models.

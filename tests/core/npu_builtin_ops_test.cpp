@@ -8,6 +8,8 @@
 #include <map>
 #include <random>
 
+#include "src/core/compute/npu/npu_host_attention.hpp"
+
 using namespace mbufo::core::npu;
 using namespace mbufo::core::npu::engine;
 
@@ -111,6 +113,75 @@ int main() {
     const double c = Cos(ref, y.host);
     std::printf("[ops] layer_norm outliers=%d cos=%.6f\n", outliers ? 1 : 0, c);
     if (c < 0.999)
+      ++failures;
+  }
+  // Attention (16 heads x 64, bidirectional) on resident matrices against the
+  // host reference.
+  for (const std::size_t n :
+       {std::size_t{33}, std::size_t{64}, std::size_t{257}, std::size_t{600},
+        std::size_t{1000}, std::size_t{9}}) {
+    const std::size_t H = 16, D = 64, cols = H * D;
+    OpSpec spec{
+        OpKind::kAttention,
+        "attn",
+        {"q", "k", "v"},
+        {"o"},
+        {},
+        {{"heads", 16}, {"kv_heads", 16}, {"head_dim", 64}, {"causal", 0}}};
+    auto op = lib.Create(spec, Device::kNpu);
+    Table w;
+    OpPrepareContext pc{&rt, &w};
+    if (!op || !op->Prepare(spec, pc, &err)) {
+      std::printf("[ops] attention prepare: %s\n", err.c_str());
+      ++failures;
+      continue;
+    }
+    Store st;
+    std::vector<float> qv(n * cols), kv(n * cols), vv(n * cols);
+    for (auto* v : {&qv, &kv, &vv})
+      for (auto& x : *v)
+        x = nd(rng) * (v == &vv ? 1.0f : 2.0f);
+    for (const auto& nm :
+         {std::pair<const char*, std::vector<float>*>{"q", &qv},
+          {"k", &kv},
+          {"v", &vv}}) {
+      NpuTensor& t = st.m[nm.first];
+      t.rows = n;
+      t.cols = cols;
+      t.host = *nm.second;
+      if (!rt.ToDevice(&t, &err))
+        return 2;
+    }
+    OpRunContext rc{&st, {}};
+    if (!op->Run(spec, rc, &err)) {
+      std::printf("[ops] attention n=%zu run: %s\n", n, err.c_str());
+      ++failures;
+      continue;
+    }
+    NpuTensor& o = st.m["o"];
+    if (!rt.ToHost(&o, &err))
+      return 2;
+    std::vector<float> ref(n * cols);
+    HostAttentionParams ap;
+    ap.n = n;
+    ap.heads = H;
+    ap.kv_heads = H;
+    ap.head_dim = D;
+    ap.scale = 1.0f / 8.0f;
+    ap.causal = false;
+    HostAttention(qv.data(), kv.data(), vv.data(), ap, ref.data());
+    const double c = Cos(ref, o.host);
+    std::size_t nans = 0, first_bad_row = n;
+    for (std::size_t r = 0; r < n; ++r)
+      for (std::size_t j = 0; j < cols; ++j)
+        if (!std::isfinite(o.host[r * cols + j])) {
+          ++nans;
+          first_bad_row = std::min(first_bad_row, r);
+        }
+    std::printf(
+        "[ops] attention n=%zu cos=%.6f nonfinite=%zu first_bad_row=%zu\n", n,
+        c, nans, first_bad_row);
+    if (c < 0.998)
       ++failures;
   }
   std::printf(failures == 0 ? "NPU_OPS_PASS\n" : "NPU_OPS_FAIL\n");
