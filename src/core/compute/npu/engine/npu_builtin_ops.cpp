@@ -285,7 +285,8 @@ public:
   bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
                std::string* e) override {
     rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
-    if (rt_ == nullptr || !rt_->gemm()->HasLayerNorm())
+    if (rt_ == nullptr ||
+        !(rt_->gemm()->HasLayerNormAffine() || rt_->gemm()->HasLayerNorm()))
       return Fail(e, "the LayerNorm kernel is not available");
     if (std::abs(s.Attr("eps", 1e-5) - 1e-5) > 1e-9)
       return Fail(e, "the LayerNorm kernel has eps fixed at 1e-5");
@@ -294,6 +295,11 @@ public:
         !ctx.weights->Find(s.weights[1], &b) || g.data == nullptr ||
         b.data == nullptr || g.rows * g.cols != 1024 || b.rows * b.cols != 1024)
       return Fail(e, "layer_norm needs 1024-wide scale and shift");
+    if (rt_->gemm()
+            ->HasLayerNormAffine()) {  // one kernel, gamma and beta in it
+      affine_ = true;
+      return rt_->gemm()->MakeAffine(g.data, b.data, &aff_, e);
+    }
     std::vector<float> diag(1024 * 1024, 0.0F);
     for (std::size_t i = 0; i < 1024; ++i)
       diag[i * 1024 + i] = g.data[i];
@@ -314,8 +320,12 @@ public:
     if (c == nullptr)
       return false;
     double ms = 0;
-    if (!rt_->gemm()->LayerNorm(*a, n.get(), &ms, e) ||
-        !rt_->gemm()->Run(*n, diag_, c.get(), &ms, e, &beta_))
+    if (affine_) {
+      if (!rt_->gemm()->LayerNormAffine(*a, aff_, n.get(), &ms, e))
+        return false;
+      c = std::move(n);
+    } else if (!rt_->gemm()->LayerNorm(*a, n.get(), &ms, e) ||
+               !rt_->gemm()->Run(*n, diag_, c.get(), &ms, e, &beta_))
       return false;
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
     o->rows = x->rows;
@@ -328,10 +338,13 @@ public:
   void Release() override {
     diag_ = QuantWeightMatrix{};
     beta_ = NpuDeviceBias{};
+    aff_ = NpuDeviceAffine{};
   }
 
 private:
   HrxNpuRuntime* rt_{nullptr};
+  bool affine_{false};
+  NpuDeviceAffine aff_;
   QuantWeightMatrix diag_;
   NpuDeviceBias beta_;
 };

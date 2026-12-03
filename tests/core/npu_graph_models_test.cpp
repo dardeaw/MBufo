@@ -440,7 +440,7 @@ int BgeEngine(const std::string& gguf) {
   // Residual sums and LayerNorm run in bf16 on the device (fp32 on the host
   // path): each device LayerNorm costs about 1e-4 of cosine, the residual
   // stream about 0.002.
-  return worst < 0.985 ? 1 : 0;
+  return worst < 0.993 ? 1 : 0;
 }
 
 // --no-host: NPU only (clean latency numbers; no host-fp32 reference).
