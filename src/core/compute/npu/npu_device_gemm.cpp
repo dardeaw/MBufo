@@ -205,9 +205,30 @@ bool NpuDeviceGemm::MakeBias(const float* bias, std::size_t n,
   return true;
 }
 
+void NpuDeviceGemm::DownloadRows(const NpuDeviceMatrix& m, std::size_t row0,
+                                 std::size_t n, float* out) const {
+  m.bo->invalidate();
+  const auto* base = m.bo->map<const std::uint16_t*>();
+  const std::size_t slices = m.cols_pad / kSlice;
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t row = row0 + i;
+    const std::size_t c = row / kChunk, r = row % kChunk;
+    for (std::size_t s = 0; s < slices; ++s) {
+      const std::uint16_t* blk =
+          base + m.BlockOffset(c, s) / sizeof(std::uint16_t) + r * kSlice;
+      const std::size_t col0 = s * kSlice;
+      const std::size_t cnt =
+          col0 < m.cols ? std::min(kSlice, m.cols - col0) : 0;
+      for (std::size_t k = 0; k < cnt; ++k)
+        out[i * m.cols + col0 + k] = Bf16BitsToFloat(blk[k]);
+    }
+  }
+}
+
 bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
                         NpuDeviceMatrix* c, double* npu_ms, std::string* error,
-                        const NpuDeviceBias* bias) {
+                        const NpuDeviceBias* bias,
+                        const NpuDeviceMatrix* residual) {
   if (!ready_ || a.bo == nullptr) {
     if (error != nullptr)
       *error = "NpuDeviceGemm::Run: not ready";
@@ -221,7 +242,17 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
     return false;
   }
   const std::size_t kb_count = w.Kp / kSlice;
-  const std::size_t operands = kb_count + (bias != nullptr ? 1 : 0);
+  const std::size_t operands =
+      kb_count + (bias != nullptr ? 1 : 0) + (residual != nullptr ? 1 : 0);
+  if (residual != nullptr &&
+      (!sum_ready_ || residual->bo == nullptr || residual->cols_pad != w.Np ||
+       residual->rows_pad < a.rows_pad)) {
+    if (error != nullptr)
+      *error =
+          "NpuDeviceGemm::Run: a residual needs the sum path and a matrix of "
+          "the output's shape";
+    return false;
+  }
   if (operands > 1 && sum_ready_) {
     // Row family by the same cost rule as NpuQuantGemmEngine::Gemm.
     const Family* fam = nullptr;
@@ -236,7 +267,7 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
       }
     }
     if (fam != nullptr && operands <= kSlots * kSlots) {
-      return RunSumPath(a, w, c, npu_ms, error, bias, *fam);
+      return RunSumPath(a, w, c, npu_ms, error, bias, residual, *fam);
     }
   }
   if (operands > 1 && !add_ready_) {
@@ -252,7 +283,9 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
 bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
                                const QuantWeightMatrix& w, NpuDeviceMatrix* c,
                                double* npu_ms, std::string* error,
-                               const NpuDeviceBias* bias, const Family& fam) {
+                               const NpuDeviceBias* bias,
+                               const NpuDeviceMatrix* residual,
+                               const Family& fam) {
   const std::size_t kb_count = w.Kp / kSlice, nb_count = w.Np / kSlice;
   if (bias != nullptr &&
       (bias->blocks == nullptr || bias->slices != nb_count)) {
@@ -276,7 +309,9 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
       *error = "NpuDeviceGemm::Run: output width mismatch";
     return false;
   }
-  const std::size_t n_ops = kb_count + (bias != nullptr ? 1 : 0);
+  const std::size_t n_ops =
+      kb_count + (bias != nullptr ? 1 : 0) + (residual != nullptr ? 1 : 0);
+  const std::size_t bias_slot = bias != nullptr ? kb_count : n_ops;
   const std::size_t groups =
       (n_ops + kSlots - 1) / kSlots;  // level-0 groups per output block (<= 4)
   const std::size_t chunks = c->rows_pad / kChunk;
@@ -343,9 +378,14 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
                 a.bo.get(), sub_bytes,
                 a.BlockOffset(ch, j) + row0 * kSlice * sizeof(std::uint16_t));
             steps.push_back({k_p4, {av, wb[j * nb_count + nb], out}});
-          } else {
+          } else if (j == bias_slot) {
             const hrx::bo* av = view(bias->blocks.get(), sub_bytes,
                                      nb * NpuDeviceMatrix::kBlockBytes);
+            steps.push_back({k_p4, {av, eye_w_.blocks[0].bo.get(), out}});
+          } else {  // the residual, copied into its slot by an identity GEMM
+            const hrx::bo* av = view(residual->bo.get(), sub_bytes,
+                                     residual->BlockOffset(ch, nb) +
+                                         row0 * kSlice * sizeof(std::uint16_t));
             steps.push_back({k_p4, {av, eye_w_.blocks[0].bo.get(), out}});
           }
         }

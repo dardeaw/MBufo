@@ -396,6 +396,7 @@ if (MBUFO_ENABLE_NPU)
     src/core/compute/npu/npu_op_graph.cpp
     src/core/compute/npu/npu_host_attention.cpp
     src/core/compute/npu/npu_flash_attention.cpp
+    src/core/compute/npu/engine/npu_engine.cpp
     src/core/compute/npu/npu_device_gemm.cpp
     src/core/compute/npu/npu_graph_models.cpp)
 endif()
@@ -737,6 +738,10 @@ if (BUILD_TESTING)
       RESOURCE_LOCK npu)
     add_executable(npu_switch_probe tools/bench/npu_switch_probe.cpp)
     target_link_libraries(npu_switch_probe PRIVATE mbufo_core mbufo_npu)
+    add_executable(npu_engine_contract_test tests/core/npu_engine_contract_test.cpp)
+    target_link_libraries(npu_engine_contract_test PRIVATE mbufo_core mbufo_npu)
+    add_test(NAME npu_engine_contract_test COMMAND npu_engine_contract_test)
+    set_tests_properties(npu_engine_contract_test PROPERTIES LABELS "npu;core")
     add_executable(npu_attn_bench tools/bench/npu_attn_bench.cpp)
     target_link_libraries(npu_attn_bench PRIVATE mbufo_core mbufo_npu)
     set_tests_properties(npu_zimage_dit_test PROPERTIES
