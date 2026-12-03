@@ -391,7 +391,7 @@ void TestFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
 int main() {
   mbufo::core::npu::NpuQuantGemmEngine engine;
   std::string err;
-  if (!engine.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
+  if (!engine.Init(std::getenv("MBUFO_NPU_QUANT_KERNELS") != nullptr ? std::getenv("MBUFO_NPU_QUANT_KERNELS") : "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
                    &err)) {
     std::fprintf(stderr, "NpuQuantGemmEngine::Init failed: %s\n", err.c_str());
     return 1;

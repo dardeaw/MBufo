@@ -182,6 +182,7 @@ class NpuQuantGemmEngine {
   std::string kernel_dir_;
   std::unique_ptr<HrxSession> session_;
   std::unique_ptr<NpuFlashAttention> flash_;
+  QuantWeightMatrix evict_w_;  ///< 256x256 weight for the eviction dispatch
 
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK256Slices> a_bo_256_;
