@@ -24,6 +24,16 @@ namespace mbufo::core::npu {
 
 class NpuFlashAttention;
 
+/// Where the time of every Gemm went: `npu_ms` inside the kernel chains, the rest of `wall_ms` is
+/// host work (fp32 -> bf16 conversion of A, fp32 accumulation of the K blocks, weight staging).
+struct NpuGemmStats {
+  std::uint64_t calls{0};
+  double wall_ms{0.0};
+  double npu_ms{0.0};
+  double flop{0.0};
+  [[nodiscard]] double host_ms() const noexcept { return wall_ms - npu_ms; }
+};
+
 enum class NpuQuantMode : std::uint8_t {
   kBf16 = 0,
   kQ8Bfp16 = 1,  ///< W8A16 bfp16ebs8 (9 bytes / 8 weights, 8x8x8 BFP16 MAC)
@@ -101,6 +111,8 @@ class NpuQuantGemmEngine {
       std::string* error = nullptr);
 
   [[nodiscard]] bool ready() const noexcept { return ready_; }
+  [[nodiscard]] const NpuGemmStats& stats() const noexcept { return stats_; }
+  void ResetStats() noexcept { stats_ = NpuGemmStats{}; }
   [[nodiscard]] HrxSession* session() noexcept { return session_.get(); }
 
   /// Quantize and pack row-major `W_kn[K, N]` (`C = A[M, K] @ W_kn[K, N]`).
@@ -150,6 +162,7 @@ class NpuQuantGemmEngine {
                          std::string* error);
 
   bool ready_{false};
+  NpuGemmStats stats_;
 
   /// Optional wide Q8 kernel: `rows` rows per dispatch instead of 64.
   struct WideKernel {
