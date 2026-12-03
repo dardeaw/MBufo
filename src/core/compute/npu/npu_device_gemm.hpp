@@ -111,6 +111,19 @@ public:
                          const NpuDeviceBias* bias = nullptr,
                          const NpuDeviceMatrix* residual = nullptr);
 
+  /// Element-wise GELU (tanh form, IRON kernel) of a device matrix, one
+  /// 256x1024 block per dispatch. The kernel is a different xclbin than the
+  /// GEMM: it costs a hardware-context switch on each side.
+  [[nodiscard]] bool Gelu(const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
+                          double* npu_ms, std::string* error);
+  /// Row-wise LayerNorm without scale and shift (IRON kernel, eps 1e-5) of a
+  /// matrix exactly 1024 columns wide. The scale and shift are applied by a
+  /// Linear with a diagonal weight (see NpuLayerNormOp).
+  [[nodiscard]] bool LayerNorm(const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
+                               double* npu_ms, std::string* error);
+  [[nodiscard]] bool HasGelu() const noexcept { return gelu_ready_; }
+  [[nodiscard]] bool HasLayerNorm() const noexcept { return ln_ready_; }
+
   /// Sizes (and allocates) a device matrix for `rows` x `cols` without writing
   /// it.
   [[nodiscard]] bool Allocate(std::size_t rows, std::size_t cols,
@@ -129,6 +142,8 @@ private:
     bool sum_ok{false};
   };
 
+  bool RunUnary(const char* kernel, const NpuDeviceMatrix& in,
+                NpuDeviceMatrix* out, double* npu_ms, std::string* error);
   bool EnsureMatrix(std::size_t rows, std::size_t cols, NpuDeviceMatrix* m,
                     std::string* error);
   bool EnsureBuffer(std::unique_ptr<hrx::ext::bo>* bo, std::size_t bytes,
@@ -145,6 +160,8 @@ private:
   bool ready_{false};
   bool add_ready_{false};
   bool sum_ready_{false};
+  bool gelu_ready_{false};
+  bool ln_ready_{false};
   Family fams_[3] = {{"q8_1024x1024", 64, 60.0},
                      {"q8_1024x1024_m128", 128, 80.0},
                      {"q8_1024x1024_m256", 256, 122.0}};

@@ -47,18 +47,23 @@ is a line in `engine.placement()` (calls, ms), and `AllOnNpu()` is the acceptanc
 | Kind | Where | Ops | Note |
 |---|---|---|---|
 | linear (bias + fused residual) | NPU | 144 | residual summed in bf16 on the device |
-| gelu | host | 24 | exact erf: the largest host cost (about half of host time) |
-| layer_norm | host | 49 | |
-| attention | host | 24 | d=64 bidirectional flash build still missing |
-| embed, pool | host | 2 | |
-| transfers | host | 240 | disappear once the ops above are on the device |
+| gelu | NPU | 24 | IRON tanh kernel, one 256x1024 block per dispatch |
+| layer_norm | NPU | 49 | IRON kernel (no affine) + diagonal-weight Linear for scale and shift |
+| embed, CLS pool | NPU boundary | 2 | gather / read of one row: data movement, no kernel |
+| attention | host | 24 | needs a d=64 bidirectional flash build and a device-side head re-layout |
+| transfers | host | 96 | all around the host attention; disappear with it |
 
-Accuracy vs the host fp32 graph: cos >= 0.996 (the device residual is bf16). NPU-only load is refused, as
-intended, until the host rows are gone.
+Accuracy vs the host fp32 graph: cos 0.989-0.994. Each device LayerNorm costs about 1e-4 of cosine, the bf16
+residual stream about 0.002; the fused scale/shift kernel and a higher-precision residual are the levers.
+Latency is now dominated by hardware-context switches: every LayerNorm and GELU is a separate xclbin
+(about 2.2 ms per LayerNorm, 0.7 ms per GELU), 216 ms per request against 80 ms with host LayerNorm/GELU.
+The overlay xclbin (GEMM and vector ops in one) is what removes it.
+NPU-only load is refused, as intended, only because of the attention ops.
 
 ## Next (P2 continued)
 
-1. Device GELU, LayerNorm, mean/CLS pool: evaluate instruction-stream reuse on the GEMM xclbin and an
-   overlay xclbin (GEMM on columns 0-3, vector ops on 4-7) before adding any separate xclbin.
-2. d=64 bidirectional flash attention export for bge-m3.
-3. Then flip bge-m3 to `kNpuOnly` and gate on `PlacementReport::AllOnNpu()`.
+1. Attention on the device: d=64 flash (or zero-pad head_dim to 128 and fold the sqrt(2) into the Q weights) and
+   a head re-layout that stays on the device.
+2. Overlay xclbin (GEMM on columns 0-3, GELU / LayerNorm / pool on 4-7) to remove the context switches.
+3. Mean pooling (rows summed by the sum-mode GEMM), then flip bge-m3 to `kNpuOnly`, gated on
+   `PlacementReport::AllOnNpu()`.
