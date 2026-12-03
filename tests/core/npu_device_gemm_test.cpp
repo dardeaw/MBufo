@@ -161,6 +161,84 @@ int main() {
       ++failures;
   }
 
+  // Many operands (two-level sums) and a comparison of the sum path with the
+  // add-kernel path.
+  struct Cmp {
+    std::size_t M, K, N;
+    bool bias;
+  };
+  for (const Cmp o : {Cmp{64, 4096, 1024, false}, Cmp{64, 5120, 1024, true},
+                      Cmp{96, 14336, 1024, true}, Cmp{300, 3072, 2048, true},
+                      Cmp{1, 1024, 1024, true}, Cmp{1, 2048, 2048, false}}) {
+    std::vector<float> w(o.K * o.N), a(o.M * o.K), b(o.N);
+    for (auto& v : w)
+      v = nd(rng) * 0.02f;
+    for (auto& v : a)
+      v = nd(rng);
+    for (auto& v : b)
+      v = nd(rng) * 2.0f;
+    QuantWeightMatrix wm;
+    if (!eng.PackMatrixKN(w.data(), o.K, o.N, NpuQuantMode::kQ8Bfp16, true, &wm,
+                          &err, true)) {
+      std::fprintf(stderr, "pack: %s\n", err.c_str());
+      return 1;
+    }
+    NpuDeviceBias db;
+    if (o.bias && !dev.MakeBias(b.data(), o.N, &db, &err)) {
+      std::fprintf(stderr, "bias: %s\n", err.c_str());
+      return 1;
+    }
+    NpuDeviceMatrix da;
+    dev.Upload(a.data(), o.M, o.K, &da, &err);
+    std::vector<float> ref(o.M * o.N, 0.f);
+    const std::size_t rows = std::min<std::size_t>(o.M, 4);
+    for (std::size_t r = 0; r < rows; ++r)
+      for (std::size_t n = 0; n < o.N; ++n)
+        ref[r * o.N + n] = o.bias ? b[n] : 0.f;
+    for (std::size_t r = 0; r < rows; ++r)
+      for (std::size_t k = 0; k < o.K; ++k)
+        for (std::size_t n = 0; n < o.N; ++n)
+          ref[r * o.N + n] += a[r * o.K + k] * w[k * o.N + n];
+    std::vector<float> rr(ref.begin(), ref.begin() + rows * o.N);
+    double ms[2] = {0, 0}, cs[2] = {0, 0};
+    bool ok[2] = {false, false};
+    for (int pass = 0; pass < 2; ++pass) {
+      if (pass == 1) {
+        dev.DisableSumPath();
+      }
+      NpuDeviceMatrix dc;
+      double npu = 0;
+      ok[pass] =
+          dev.Run(da, wm, &dc, &npu, &err, o.bias ? &db : nullptr);  // warm
+      if (!ok[pass]) {
+        if (pass == 0)
+          std::printf("[device] sum path failed: %s\n", err.c_str());
+        continue;
+      }
+      npu = 0;
+      for (int i = 0; i < 3; ++i)
+        (void)dev.Run(da, wm, &dc, &npu, &err, o.bias ? &db : nullptr);
+      ms[pass] = npu / 3.0;
+      std::vector<float> got(o.M * o.N);
+      dev.Download(dc, got.data());
+      std::vector<float> gg(got.begin(), got.begin() + rows * o.N);
+      cs[pass] = Cos(rr, gg);
+    }
+    std::printf(
+        "[device] M=%zu K=%zu N=%zu bias=%d: sum path %.2fms cos=%.6f | "
+        "add-kernel path %.2fms cos=%.6f\n",
+        o.M, o.K, o.N, o.bias ? 1 : 0, ms[0], cs[0], ms[1], cs[1]);
+    if (!ok[0] || cs[0] < 0.998)
+      ++failures;
+    // re-enable the sum path for the cases that follow
+    NpuDeviceGemm fresh(&eng);
+    (void)fresh;
+    if (!dev.Init(&err)) {
+      std::fprintf(stderr, "re-init: %s\n", err.c_str());
+      return 1;
+    }
+  }
+
   // Two Linear layers chained on the device: x -> W1 -> W2, no host step
   // between them.
   {
