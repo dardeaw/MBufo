@@ -16,6 +16,7 @@
 
 #include "src/core/compute/npu/engine/npu_op.hpp"
 #include "src/core/compute/npu/engine/npu_op_library.hpp"
+#include "src/core/compute/npu/npu_device_flash.hpp"
 #include "src/core/compute/npu/npu_device_gemm.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 
@@ -38,6 +39,10 @@ public:
   }
   [[nodiscard]] NpuDeviceGemm* gemm() const noexcept { return gemm_.get(); }
 
+  /// Device flash attention for a head size (bundles in the `flash_mha`
+  /// directory beside the GEMM kernels); null when none exists.
+  [[nodiscard]] NpuDeviceFlash* Flash(std::size_t head_dim);
+
   /// A device matrix of the shape, from the pool (returned to it when the last
   /// holder lets go).
   [[nodiscard]] std::shared_ptr<NpuDeviceMatrix> Acquire(std::size_t rows,
@@ -49,6 +54,8 @@ private:
   std::shared_ptr<NpuQuantGemmEngine> quant_;
   std::unique_ptr<NpuDeviceGemm> gemm_;
   std::shared_ptr<Pool> pool_;
+  std::map<std::size_t, std::unique_ptr<NpuDeviceFlash>> flash_;
+  std::unique_ptr<NpuDeviceMatrix> evict_in_, evict_out_;
 };
 
 /// Fills `lib` with the built-in implementations. Throws std::logic_error if

@@ -42,28 +42,40 @@ buffer that would cross between host and NPU between two ops. Request inputs and
 boundary and are exempt. `kAllowHost` exists to port a model op by op: every host op and every crossing
 is a line in `engine.placement()` (calls, ms), and `AllOnNpu()` is the acceptance check.
 
-## Status of bge-m3 (`npu_graph_models_test bge-engine`, 4 texts, kAllowHost)
+## Status of bge-m3 (`npu_graph_models_test bge-engine`, 4 texts)
+
+NPU-only load is accepted: 244 ops, none on the host (`PlacementReport::AllOnNpu()` is true).
 
 | Kind | Where | Ops | Note |
 |---|---|---|---|
 | linear (bias + fused residual) | NPU | 144 | residual summed in bf16 on the device |
 | gelu | NPU | 24 | IRON tanh kernel, one 256x1024 block per dispatch |
 | layer_norm | NPU | 49 | IRON kernel (no affine) + diagonal-weight Linear for scale and shift |
+| attention | NPU | 24 | d=64 bidirectional flash; its DMA reads Q/K/V and writes the context in the device matrix layout |
 | embed, CLS pool | NPU boundary | 2 | gather / read of one row: data movement, no kernel |
-| attention | host | 24 | needs a d=64 bidirectional flash build and a device-side head re-layout |
-| transfers | host | 96 | all around the host attention; disappear with it |
 
-Accuracy vs the host fp32 graph: cos 0.989-0.994. Each device LayerNorm costs about 1e-4 of cosine, the bf16
-residual stream about 0.002; the fused scale/shift kernel and a higher-precision residual are the levers.
-Latency is now dominated by hardware-context switches: every LayerNorm and GELU is a separate xclbin
-(about 2.2 ms per LayerNorm, 0.7 ms per GELU), 216 ms per request against 80 ms with host LayerNorm/GELU.
-The overlay xclbin (GEMM and vector ops in one) is what removes it.
-NPU-only load is refused, as intended, only because of the attention ops.
+Accuracy vs the host fp32 graph: cos 0.990-0.993 (Q4_K_M) and 0.990-0.994 (FP16), so the loss is the bf16
+pipeline (residual stream, LayerNorm and its diagonal Linear), not the weight quantization. Latency is about
+310 ms per request, dominated by hardware-context switches (a separate xclbin per LayerNorm, GELU and attention).
+
+### Device attention
+
+* `assets/flash_mha/design_d128.py` takes `device_layout`: the shim DMA tiles Q, K, V and O in place in the
+  device matrix layout (head h = columns [h*d, (h+1)*d)), so no re-layout pass exists. Built with
+  `FLASH_D=64 FLASH_LAYOUT=device e16_flash_mha_export.py <dir> 16:512 16:1024 16:1536 16:2048`
+  (`e21_flash_device_check.py` checks a build against numpy outside C++).
+* Kernel fix found on the way: a key block that lies wholly past the sequence end left the online-softmax
+  rescale factor stale, so every such block rescaled the output again (cos 0.97 for 700 of 1024 tokens). It now
+  resets the factor to 1. Bundles built before this fix (including the d=128 ones in use by the DiT) are wrong
+  for lengths that are not a multiple of the padded length by a block or more and must be rebuilt.
+* The cores read the sequence length only when their program is loaded: loading new length words for the
+  xclbin that is already resident changes nothing (kernel time stayed 4.0 ms for 700, 900 and 1000 tokens).
+  `NpuDeviceFlash` dispatches the GELU xclbin first to evict the program. `NpuFlashAttention` (host layout,
+  d=128) has the same latent problem.
 
 ## Next (P2 continued)
 
-1. Attention on the device: d=64 flash (or zero-pad head_dim to 128 and fold the sqrt(2) into the Q weights) and
-   a head re-layout that stays on the device.
-2. Overlay xclbin (GEMM on columns 0-3, GELU / LayerNorm / pool on 4-7) to remove the context switches.
-3. Mean pooling (rows summed by the sum-mode GEMM), then flip bge-m3 to `kNpuOnly`, gated on
-   `PlacementReport::AllOnNpu()`.
+1. Overlay xclbin or fused kernels to remove the context switches (LayerNorm with scale/shift in one kernel also
+   removes one Linear and one bf16 rounding per LayerNorm).
+2. Accuracy: higher-precision residual stream.
+3. Mean pooling (rows summed by the sum-mode GEMM), then the other models on the base (P3-P6).

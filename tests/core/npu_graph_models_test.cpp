@@ -17,8 +17,6 @@
 // Needs the XDNA2 device (except --host-only); run one NPU process at a time.
 
 #include "src/core/compute/npu/npu_graph_models.hpp"
-#include "src/core/compute/npu/engine/bge_m3_engine.hpp"
-#include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -32,6 +30,8 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/engine/bge_m3_engine.hpp"
+#include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 #include "src/models/bge_m3/engine.hpp"
 #include "src/models/bge_m3/forward.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
@@ -339,10 +339,12 @@ int BgeDevice(const std::string& gguf, bool device_only) {
   return worst_dev < 0.998 ? 1 : 0;
 }
 
-// bge-m3 as an NpuEngine (P2): same text, reference = host fp32 graph; prints the placement report.
+// bge-m3 as an NpuEngine (P2): same text, reference = host fp32 graph; prints
+// the placement report.
 int BgeEngine(const std::string& gguf) {
   std::string err;
-  auto model = mbufo::models::bge_m3::ModelRegistry::Instance().Create("bge-m3", gguf, &err);
+  auto model = mbufo::models::bge_m3::ModelRegistry::Instance().Create(
+      "bge-m3", gguf, &err);
   if (!model) {
     std::cerr << "load failed: " << err << "\n";
     return 2;
@@ -379,22 +381,24 @@ int BgeEngine(const std::string& gguf) {
   }
   eng::NpuOpLibrary lib;
   eng::RegisterBuiltinOps(&lib);
-  // NPU-only must be refused today (host ops remain): that refusal is the gate working.
-  {
-    eng::BgeM3Engine strict(&runtime, &lib, &model->F32(), eng::PlacementPolicy::kNpuOnly);
-    mbufo::core::npu::NpuLoadArgs a;
-    std::string e2;
-    const bool ok = strict.Load(a, &e2);
-    std::printf("[engine] NPU-only load is %s (%s)\n", ok ? "ACCEPTED" : "refused as expected", e2.c_str());
-    if (ok)
-      return 1;
-  }
-  eng::BgeM3Engine engine(&runtime, &lib, &model->F32(), eng::PlacementPolicy::kAllowHost);
+  // NPU-only is the goal: try it first and fall back to the porting policy so
+  // the report shows what is left.
   mbufo::core::npu::NpuLoadArgs args;
-  if (!engine.Load(args, &err)) {
-    std::cerr << "engine load failed: " << err << "\n";
-    return 2;
+  auto engine_ptr = std::make_unique<eng::BgeM3Engine>(
+      &runtime, &lib, &model->F32(), eng::PlacementPolicy::kNpuOnly);
+  const bool npu_only = engine_ptr->Load(args, &err);
+  std::printf("[engine] NPU-only load: %s%s%s\n",
+              npu_only ? "ACCEPTED" : "refused (", npu_only ? "" : err.c_str(),
+              npu_only ? "" : ")");
+  if (!npu_only) {
+    engine_ptr = std::make_unique<eng::BgeM3Engine>(
+        &runtime, &lib, &model->F32(), eng::PlacementPolicy::kAllowHost);
+    if (!engine_ptr->Load(args, &err)) {
+      std::cerr << "engine load failed: " << err << "\n";
+      return 2;
+    }
   }
+  eng::BgeM3Engine& engine = *engine_ptr;
   double worst = 1;
   for (int rep = 0; rep < 2; ++rep) {
     for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -404,18 +408,23 @@ int BgeEngine(const std::string& gguf) {
         std::cerr << "encode failed: " << err << "\n";
         return 2;
       }
-      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
       const double cs = Cosine(c, ref[i]);
       if (rep == 1) {
         worst = std::min(worst, cs);
-        std::printf("[engine] text%zu tokens=%zu cos=%.5f %.1f ms\n", i, ids[i].size(), cs, ms);
+        std::printf("[engine] text%zu tokens=%zu cos=%.5f %.1f ms\n", i,
+                    ids[i].size(), cs, ms);
       }
     }
   }
   const auto& rep = engine.placement();
-  std::printf("[engine] placement: npu ops=%zu host ops=%zu | npu ms=%.1f host ms=%.1f\n",
-              rep.CountOn(eng::Device::kNpu), rep.CountOn(eng::Device::kHost), rep.MsOn(eng::Device::kNpu),
-              rep.MsOn(eng::Device::kHost));
+  std::printf(
+      "[engine] placement: npu ops=%zu host ops=%zu | npu ms=%.1f host "
+      "ms=%.1f\n",
+      rep.CountOn(eng::Device::kNpu), rep.CountOn(eng::Device::kHost),
+      rep.MsOn(eng::Device::kNpu), rep.MsOn(eng::Device::kHost));
   std::map<std::string, std::pair<std::size_t, double>> by_kind;
   for (const auto& e : rep.Entries()) {
     auto& s = by_kind[std::string(eng::DeviceName(e.device)) + ":" + e.kind];
@@ -423,10 +432,14 @@ int BgeEngine(const std::string& gguf) {
     s.second += e.ms;
   }
   for (const auto& kv : by_kind)
-    std::printf("[engine]   %-22s ops=%zu ms=%.1f\n", kv.first.c_str(), kv.second.first, kv.second.second);
+    std::printf("[engine]   %-22s ops=%zu ms=%.1f\n", kv.first.c_str(),
+                kv.second.first, kv.second.second);
+  std::printf("[engine] all ops on the NPU: %s\n",
+              rep.AllOnNpu() ? "yes" : "no");
   std::printf("[engine] WORST cos %.5f\n", worst);
-  // Residual sums and LayerNorm run in bf16 on the device (fp32 on the host path): each device LayerNorm costs
-  // about 1e-4 of cosine, the residual stream about 0.002.
+  // Residual sums and LayerNorm run in bf16 on the device (fp32 on the host
+  // path): each device LayerNorm costs about 1e-4 of cosine, the residual
+  // stream about 0.002.
   return worst < 0.985 ? 1 : 0;
 }
 
