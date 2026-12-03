@@ -107,7 +107,30 @@ static int VariantsProbe(const std::string& vdir) {
   return 0;
 }
 
+// `npu_switch_probe --alloc [mb_each]`: how many buffer objects of that size
+// fit before the allocator refuses.
+static int AllocProbe(std::size_t each_mb) {
+  std::string err;
+  auto s = HrxSession::Open(0, &err);
+  if (!s) {
+    std::fprintf(stderr, "open: %s\n", err.c_str());
+    return 1;
+  }
+  std::vector<std::unique_ptr<hrx::ext::bo>> held;
+  while (true) {
+    auto b = s->AllocBo(each_mb * 1024 * 1024, &err);
+    if (!b)
+      break;
+    held.push_back(std::move(b));
+  }
+  std::printf("[alloc] %zu buffers of %zu MB = %zu MB before: %s\n",
+              held.size(), each_mb, held.size() * each_mb, err.c_str());
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string(argv[1]) == "--alloc")
+    return AllocProbe(argc > 2 ? std::strtoul(argv[2], nullptr, 10) : 1);
   if (argc > 2 && std::string(argv[1]) == "--variants")
     return VariantsProbe(argv[2]);
   NpuQuantGemmEngine eng;

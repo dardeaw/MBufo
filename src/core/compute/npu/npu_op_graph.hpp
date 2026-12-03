@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/core/compute/npu/npu_device_gemm.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 
 namespace mbufo::core::npu::graph {
@@ -198,9 +199,17 @@ struct RunStats {
 };
 
 enum class LinearBackend : std::uint8_t {
-  kNpuQ8,   ///< NPU engine, Q8 bfp16ebs8 resident BOs
-  kHostF32  ///< exact host fp32 reference (no NPU; for regression checks)
+  kNpuQ8,     ///< NPU engine, Q8 bfp16ebs8 resident BOs
+  kHostF32,   ///< exact host fp32 reference (no NPU; for regression checks)
+  kNpuDevice  ///< NPU engine, activations resident on the device, sums and bias
+              ///< on the device (NpuDeviceGemm); the other ops still run on the
+              ///< host and the graph buffers are uploaded and downloaded around
+              ///< each Linear
 };
+
+[[nodiscard]] constexpr bool UsesEngine(LinearBackend b) noexcept {
+  return b == LinearBackend::kNpuQ8 || b == LinearBackend::kNpuDevice;
+}
 
 class GraphExecutor {
 public:
@@ -239,6 +248,12 @@ private:
     std::vector<float> v;
     std::size_t rows{0};
     std::size_t cols{0};
+    std::uint64_t gen{
+        0};  ///< changes whenever the buffer is rewritten (device upload cache)
+  };
+  struct DevIn {
+    NpuDeviceMatrix m;
+    std::uint64_t gen{0};
   };
   bool RunOp(const Op& op, std::span<const std::uint32_t> ids, RunStats* stats,
              std::string* error);
@@ -260,6 +275,12 @@ private:
   std::unordered_map<std::string, std::vector<float>>
       small_;  // norm scales etc.
   std::unordered_map<std::string, Buf> bufs_;
+  // kNpuDevice only
+  std::unique_ptr<NpuDeviceGemm> dev_;
+  std::unordered_map<std::string, NpuDeviceBias> dev_bias_;
+  std::unordered_map<std::string, DevIn> dev_in_;  // per input buffer name
+  std::unordered_map<std::string, NpuDeviceMatrix> dev_out_;  // pooled by shape
+  std::uint64_t gen_counter_{0};
 };
 
 /// Process-wide shared quant GEMM engine (lazy; one HRX session for every

@@ -144,11 +144,15 @@ std::unique_ptr<hrx::ext::bo> HrxSession::AllocBo(std::size_t bytes,
   }
   try {
     auto bo = std::make_unique<hrx::ext::bo>(device_, bytes);
+    allocated_bytes_ += bytes;
     std::memset(bo->map<void*>(), 0, bytes);
     bo->flush();
     return bo;
   } catch (const std::exception& e) {
-    if (error != nullptr) *error = std::string("AllocBo: ") + e.what();
+    if (error != nullptr) {
+      *error = std::string("AllocBo: ") + e.what() + " (" + std::to_string(bytes) + " bytes, " +
+               std::to_string(allocated_bytes_ >> 20) + " MiB allocated through this session so far)";
+    }
     return nullptr;
   }
 }

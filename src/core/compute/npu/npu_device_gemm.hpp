@@ -65,15 +65,14 @@ struct NpuDeviceMatrix {
   }
 };
 
-/// Bias of a Linear, resident on the device. `weight` is a [1024 x Np] Q8
-/// matrix whose row 0 is the bias (the sum path multiplies it by a column of
-/// ones); `blocks` holds, for each 1024-column slice, a [256 x 1024] bf16 block
-/// with every row equal to that slice of the bias (the add path adds it
-/// directly).
+/// Bias of a Linear, resident on the device: for each 1024-column slice a [256
+/// x 1024] bf16 block with every row equal to that slice of the bias (0.5 MB
+/// per slice). The add path adds it directly; the sum path passes it as A
+/// through a GEMM stream whose weight is one shared identity block (`bias_rows
+/// @ I = bias_rows`) to get it into an operand slot.
 struct NpuDeviceBias {
   std::size_t n{0};
   std::size_t slices{0};
-  QuantWeightMatrix weight;
   std::unique_ptr<hrx::ext::bo> blocks;
 };
 
@@ -135,8 +134,8 @@ private:
                      {"q8_1024x1024_m128", 128, 80.0},
                      {"q8_1024x1024_m256", 256, 122.0}};
   std::unique_ptr<hrx::ext::bo> selector_;  ///< constant B of the sum streams
-  std::unique_ptr<hrx::ext::bo>
-      ones_col_;  ///< [256 x 1024] bf16, 1 in column 0 (A of the bias block)
+  QuantWeightMatrix
+      eye_w_;  ///< shared 1024x1024 identity weight (bias through the sum path)
   // add path
   std::vector<std::unique_ptr<hrx::ext::bo>> partials_;
   std::unique_ptr<hrx::ext::bo> scratch_[2];

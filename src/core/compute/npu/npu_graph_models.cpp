@@ -89,7 +89,7 @@ bool NpuGraphBgeRuntime::Init(const models::bge_m3::BgeM3F32Weights& w,
   gc.inter = F;
   gc.eps = cfg.layer_norm_eps;
   std::shared_ptr<NpuQuantGemmEngine> engine;
-  if (backend == graph::LinearBackend::kNpuQ8) {
+  if (graph::UsesEngine(backend)) {
     engine = graph::SharedQuantEngine(error);
     if (engine == nullptr)
       return false;
@@ -224,7 +224,7 @@ bool NpuGraphEmbGemma2::Init(const core::GgufReader& r,
     gc.layer_scalar.push_back(*static_cast<const float*>(sc->data));
   }
   std::shared_ptr<NpuQuantGemmEngine> engine;
-  if (backend == graph::LinearBackend::kNpuQ8) {
+  if (graph::UsesEngine(backend)) {
     engine = graph::SharedQuantEngine(error);
     if (engine == nullptr)
       return false;
@@ -361,7 +361,7 @@ std::unique_ptr<NpuQwen3Encoder> NpuQwen3Encoder::Load(
     g = graph::BuildQwen3RerankGraph(c, {m->no_id_, m->yes_id_});
   }
   std::shared_ptr<NpuQuantGemmEngine> engine;
-  if (backend == graph::LinearBackend::kNpuQ8) {
+  if (graph::UsesEngine(backend)) {
     engine = graph::SharedQuantEngine(error);
     if (engine == nullptr)
       return nullptr;

@@ -194,12 +194,27 @@ Upload 與 Download 在邊界各約 0.2 到 1.7 ms（CPU 的 bf16 轉換）。
 | 1×2048×2048（解碼） | 0.40 ms | 2.37 ms | 0.99991 / 0.99993 |
 對照現行 host 累加路徑：512×3072×1024 裝置 0.99 ms 對 host 5.7 ms；300×4096×2048 裝置 2.5 ms 對 host 6.4 ms。**裝置路徑現在比現行路徑快，且 CPU 沒有任何轉換或累加。** 兩層 Linear 串接在裝置上 cos 0.99998。
 
+**P1c：接進 bge-m3（2026-12-04）：正確，但目前比現行路徑慢，原因明確**
+
+- `GraphExecutor` 新增後端 `LinearBackend::kNpuDevice`（`UsesEngine(backend)` 判斷是否使用引擎）。每個 Linear：輸入緩衝區上傳一次（q、k、v 共用同一份，依緩衝區的 `gen` 版本號判斷快取是否有效），在裝置上乘權重並加 bias，結果下載回 host 緩衝區；其餘 op 仍在 host。權重用 `force_1024_blocks` 常駐；bias 預先建好（`MakeBias`）。
+- 測試：`npu_graph_models_test bge-device <gguf> [--device-only]`，依序跑 host fp32、現行 NPU 路徑、device 路徑（依序是因為這台機器的 NPU 緩衝區配置有限，兩份常駐權重放不下）。
+- 結果（4 段文字，9 到 86 個 token）：
+  | | cos 對 host | 總時間 | NPU 鏈 | Linear 牆鐘 | 其他 host |
+  |---|---|---|---|---|---|
+  | 現行 NPU 路徑 | 0.9988 到 0.9994 | 46 到 224 ms | 26 到 33 ms | 28 到 44 ms | 18 到 176 ms |
+  | device 路徑 | **0.9984 到 0.9990** | 84 到 275 ms | 54 到 72 ms | 58 到 92 ms | 25 到 178 ms |
+  兩者都高於 0.998 的門檻；device 路徑略低是因為中間值（激活與加法）都是 bf16。
+- **device 路徑目前慢 1.2 到 2 倍**：帶 bias 的 K=1024 Linear 從 1 次派發變成 3 次（GEMM 區塊、bias 區塊、加總），每次派發有約 40 到 60 µs 的固定成本，144 個 Linear 加起來多約 30 ms。要改善：(1) 把 bias 併進 GEMM（K 補一欄 1 與一列 bias，K 不是 1024 倍數時免費，K 剛好是 1024 倍數就要多一個區塊，沒有淨賺）；(2) 一個 op graph 層內把 q、k、v 三個 Linear 串成同一條 chain 一次派發；(3) 更根本的是 P2/P3，讓激活不回 host，這樣 Upload 與 Download 才會消失。
+- **CPU 的大頭不在 Linear**：86 個 token 的「其他 host」要 176 ms（embedding、LayerNorm、GELU、殘差、attention 的 host 運算），佔總時間的 79%。這就是 P2 要做的事；在 P2 完成前，把 Linear 搬到裝置上只能消掉 GEMM 本身的累加與 bias。
+- bias 的記憶體：第一版每個 1024 欄切片多一個 1.18 MB 的常駐權重區塊，24 層的 bge-m3 光 device 後端就超過這台機器的 NPU 緩衝區上限（約 750 MiB 時配置失敗）。改成「bias 當 A、權重用全域共用的一個單位矩陣區塊」，每個切片只要 0.5 MB，bge-m3 的 device 後端在預設的 1 GiB 緩衝區上限內即可載入。cos 還略好（0.99996）。
+- **NPU 緩衝區（BO）上限**：預設每個行程約 1 GiB（`npu_switch_probe --alloc` 實測 1017 個 1 MB 後失敗）；把環境變數 `HRX_MEM_POOL_BYTES` 設成 16 GiB 後探針能配到 32 GB。大模型（H3、Qwen3-4B 常駐權重）一定要處理這個上限，建議在引擎初始化時程式內設定，而不是靠環境變數。`HrxSession::AllocBo` 的錯誤訊息現在會附上配置大小與累計量。
+
 **P1 還沒做的**
 1. 非常駐（串流）權重、Q4 權重仍回傳 false；bias 權重每個 1024 欄切片要多 1.18 MB 的常駐 BO（只有第 0 列有內容），有很多帶 bias 的 Linear 時要改成更省的做法。
 2. 列數不是 256 倍數時，超出有效列的資料是未定義的，在 attention、pooling 等跨列運算時要處理。
 3. 精度驗證只做了隨機資料；要用真實模型的 Linear（bge-m3 的 FFN）量 cosine 與端到端結果。
 4. DiT 的權重讀取與打包（`DitNpuLinear::Run`）還在 CPU。
-5. 接進 `GraphExecutor`（bge-m3 原型）。
+5. P2：LayerNorm、GELU、殘差、embedding、attention 等 op 搬上 NPU，才能讓激活不回 host。
 
 ## 7. 重要的實測事實與經驗（避免重複踩坑）
 
