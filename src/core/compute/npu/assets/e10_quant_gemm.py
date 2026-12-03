@@ -108,7 +108,7 @@ def pack_matrix_q4_q4nx(W_kn: np.ndarray, K_dim: int, N_dim: int) -> np.ndarray:
     return out.reshape(-1)
 
 
-def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1):
+def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1, variant: str = "gemm"):
     """16-core 4x4 W8A16 (bfp16ebs8) GEMM: C[64*m_blocks, N_dim] = A[64*m_blocks, K_dim] @ B_q8[K_dim, N_dim].
 
     With m_blocks > 1 each streamed B tile stays in L1 while all m_blocks 64-row blocks of A
@@ -117,6 +117,20 @@ def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1):
     256 rows 221 us per dispatch.
     """
     MB = m_blocks
+    # variant "gemm":  the ordinary kernel.
+    # variant "pitch4": same, but the output rows have a pitch of 4 * N_dim elements, so that four outputs
+    #                   (one per slot, written through a view offset by slot * N_dim) interleave row by row.
+    # variant "sum":    the same core program used as an adder. A holds four slots interleaved per row
+    #                   (pitch 4 * K_dim, K_dim == N_dim == 1024) and B is a constant "selector" (identity tile where
+    #                   kt % 4 == column, zero elsewhere), so output (column c, tile nt) = sum over the four slots of
+    #                   the matching tile. Nothing in the cores differs from "gemm": only the shim access patterns.
+    # variant "sum_pitch4": both at once, so sums can feed a second level of sums (more than four operands).
+    assert variant in ("gemm", "pitch4", "sum", "sum_pitch4")
+    is_sum = variant in ("sum", "sum_pitch4")
+    if is_sum:
+        assert K_dim == 1024 and N_dim == 1024, "sum mode is defined for 1024x1024 blocks"
+    PITCH = 4 * N_dim if variant in ("pitch4", "sum_pitch4") else N_dim
+    A_PITCH = 4 * K_dim if is_sum else K_dim
     M, R, C, MT, KT, NT = 64 * MB, 4, 4, 16, 64, 64
     # Output FIFO depth: the core acquires MB C tiles at once; 8 objects exceed the
     # mem-tile BD limit, so cap at 4 (MB <= 4).
@@ -144,9 +158,9 @@ def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1):
     col_b_bytes = N_tiles_col * K_tiles * Q8_TILE_BYTES
     total_b_bytes = C * col_b_bytes
 
-    A_ty = np.ndarray[(M * K_dim,), np.dtype[bf16]]
+    A_ty = np.ndarray[(M * A_PITCH,), np.dtype[bf16]]
     B_ty = np.ndarray[(total_b_bytes,), np.dtype[np.uint8]]
-    C_ty = np.ndarray[(M * N_dim,), np.dtype[bf16]]
+    C_ty = np.ndarray[(M * PITCH,), np.dtype[bf16]]
 
     @iron.jit
     def gemm_q8_kernel(A_in: In, B_in: In, C_out: Out):
@@ -205,9 +219,15 @@ def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1):
             ahs, bhs, chs = hdls[:R], hdls[R : R + C], hdls[R + C :]
             tg = TaskGroup()
             for r in range(R):
-                tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
-                for _ in range(N_tiles_col):
-                    ahs[r].fill(A_t, tap=tap_a, group=tg)
+                if is_sum:
+                    # kt = 4 * slot + column: the tile at slot * K_dim + column * N_col + nt * NT of the row band
+                    for nt in range(N_tiles_col):
+                        tap_a = TensorAccessPattern([M * A_PITCH], (r * MT) * A_PITCH + nt * NT, [K_tiles, MB, MT, KT], [N_col, 64 * A_PITCH, A_PITCH, 1])
+                        ahs[r].fill(A_t, tap=tap_a, group=tg)
+                else:
+                    tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
+                    for _ in range(N_tiles_col):
+                        ahs[r].fill(A_t, tap=tap_a, group=tg)
             for c in range(C):
                 tap_w = TensorAccessPattern(
                     [total_b_bytes], c * col_b_bytes,
@@ -218,7 +238,7 @@ def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1):
                 for pr in range(2):
                     ch = chs[c * 2 + pr]
                     row_off = pr * (2 * MT)
-                    tap_c = TensorAccessPattern([M * N_dim], row_off * N_dim + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * N_dim, N_dim, 1])
+                    tap_c = TensorAccessPattern([M * PITCH], row_off * PITCH + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * PITCH, PITCH, 1])
                     ch.drain(C_t, tap=tap_c, wait=True, group=tg)
             tg.finish()
 
@@ -226,6 +246,20 @@ def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1):
         return Program(DEV, rt, workers=workers).resolve_program()
 
     return gemm_q8_kernel
+
+
+def selector_b_q8(K_dim: int = 1024, N_dim: int = 1024) -> np.ndarray:
+    """Constant B for variant "sum": per column c, tile nt, kt: identity where kt % 4 == c, zero otherwise."""
+    C, KT, NT = 4, 64, 64
+    K_tiles, N_tiles_col = K_dim // KT, (N_dim // C) // NT
+    eye = pack_tile_q8_bfp16(np.eye(64, dtype=np.float32))
+    zero = np.zeros(Q8_TILE_BYTES, dtype=np.uint8)
+    out = np.empty((C, N_tiles_col, K_tiles, Q8_TILE_BYTES), dtype=np.uint8)
+    for c in range(C):
+        for nt in range(N_tiles_col):
+            for kt in range(K_tiles):
+                out[c, nt, kt] = eye if kt % 4 == c else zero
+    return out.reshape(-1)
 
 
 def build_gemm_q4(K_dim: int, N_dim: int):
