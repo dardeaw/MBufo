@@ -116,9 +116,31 @@ void NpuDeviceGemm::Download(const NpuDeviceMatrix& m, float* out) const {
   }
 }
 
+bool NpuDeviceGemm::MakeBias(const float* bias, std::size_t n,
+                             NpuDeviceBias* out, std::string* error) {
+  out->n = n;
+  out->slices = RoundUp(n, kSlice) / kSlice;
+  if (!EnsureBuffer(&out->bo, out->slices * NpuDeviceMatrix::kBlockBytes,
+                    error))
+    return false;
+  auto* base = out->bo->map<std::uint16_t*>();
+  for (std::size_t sl = 0; sl < out->slices; ++sl) {
+    std::uint16_t* blk =
+        base + sl * NpuDeviceMatrix::kBlockBytes / sizeof(std::uint16_t);
+    for (std::size_t i = 0; i < kSlice; ++i) {
+      const std::size_t col = sl * kSlice + i;
+      blk[i] = col < n ? FloatToBf16Rne(bias[col]) : 0;
+    }
+    for (std::size_t r = 1; r < kChunk; ++r)
+      std::memcpy(blk + r * kSlice, blk, kSlice * sizeof(std::uint16_t));
+  }
+  out->bo->flush();
+  return true;
+}
+
 bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
-                        NpuDeviceMatrix* c, double* npu_ms,
-                        std::string* error) {
+                        NpuDeviceMatrix* c, double* npu_ms, std::string* error,
+                        const NpuDeviceBias* bias) {
   if (!ready_ || a.bo == nullptr) {
     if (error != nullptr)
       *error = "NpuDeviceGemm::Run: not ready";
@@ -180,10 +202,17 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
   const std::size_t R = fam->rows;
   const std::size_t chunks = c->rows_pad / kChunk;
 
-  // Partial targets: the output itself when K is a single block, otherwise one
-  // buffer per K block.
+  if (bias != nullptr && (bias->bo == nullptr || bias->slices != nb_count)) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::Run: bias does not match the weight width";
+    return false;
+  }
+  const std::size_t operands = kb_count + (bias != nullptr ? 1 : 0);
+
+  // Partial targets: the output itself when there is a single operand,
+  // otherwise one buffer per K block.
   std::vector<hrx::ext::bo*> target(kb_count, nullptr);
-  if (kb_count == 1) {
+  if (operands == 1) {
     target[0] = c->bo.get();
   } else {
     if (partials_.size() < kb_count)
@@ -241,9 +270,9 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
   if (!flush())
     return false;
 
-  // Phase 2: sum the K blocks on the device (ping-pong through two scratch
-  // blocks).
-  if (kb_count > 1) {
+  // Phase 2: sum the K blocks and the bias on the device (ping-pong through two
+  // scratch blocks).
+  if (operands > 1) {
     if (!EnsureBuffer(&scratch_[0], NpuDeviceMatrix::kBlockBytes, error) ||
         !EnsureBuffer(&scratch_[1], NpuDeviceMatrix::kBlockBytes, error)) {
       return false;
@@ -255,10 +284,13 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
       for (std::size_t nb = 0; nb < nb_count; ++nb) {
         const std::size_t off = c->BlockOffset(ch, nb);
         const hrx::bo* acc = view(target[0], blk, off);
-        for (std::size_t k = 1; k < kb_count; ++k) {
-          const hrx::bo* in = view(target[k], blk, off);
+        for (std::size_t k = 1; k < operands; ++k) {
+          const hrx::bo* in = k < kb_count
+                                  ? view(target[k], blk, off)
+                                  : view(bias->bo.get(), blk,
+                                         nb * NpuDeviceMatrix::kBlockBytes);
           const hrx::bo* out =
-              (k + 1 == kb_count)
+              (k + 1 == operands)
                   ? view(c->bo.get(), blk, off)
                   : static_cast<const hrx::bo*>(scratch_[k & 1].get());
           steps.push_back({kAddKernel, {acc, in, out}});

@@ -403,7 +403,7 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
                                       std::size_t N, NpuQuantMode mode,
                                       bool make_bo_resident,
                                       QuantWeightMatrix* out,
-                                      std::string* error) {
+                                      std::string* error, bool force_1024_blocks) {
   if (out == nullptr || w_kn == nullptr)
     return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {
@@ -422,6 +422,10 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
   out->K = K;
   out->N = N;
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
+  if (force_1024_blocks) {
+    out->Kp = RoundUp1024(K);
+    out->Np = RoundUp1024(N);
+  }
   BuildBlockSchedule(out->Kp, out->Np, mode, &out->blocks,
                      &out->total_packed_bytes);
 
@@ -472,7 +476,7 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
                                       std::size_t K, NpuQuantMode mode,
                                       bool make_bo_resident,
                                       QuantWeightMatrix* out,
-                                      std::string* error) {
+                                      std::string* error, bool force_1024_blocks) {
   if (out == nullptr || w_nk == nullptr)
     return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {
@@ -485,6 +489,10 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
   out->K = K;
   out->N = N;
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
+  if (force_1024_blocks) {
+    out->Kp = RoundUp1024(K);
+    out->Np = RoundUp1024(N);
+  }
   BuildBlockSchedule(out->Kp, out->Np, mode, &out->blocks,
                      &out->total_packed_bytes);
 
@@ -534,7 +542,7 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(const std::uint16_t* w_bf16_nk,
                                           NpuQuantMode mode,
                                           bool make_bo_resident,
                                           QuantWeightMatrix* out,
-                                          std::string* error) {
+                                          std::string* error, bool force_1024_blocks) {
   if (out == nullptr || w_bf16_nk == nullptr)
     return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {
@@ -547,6 +555,10 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(const std::uint16_t* w_bf16_nk,
   out->K = K;
   out->N = N;
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
+  if (force_1024_blocks) {
+    out->Kp = RoundUp1024(K);
+    out->Np = RoundUp1024(N);
+  }
   BuildBlockSchedule(out->Kp, out->Np, mode, &out->blocks,
                      &out->total_packed_bytes);
 
