@@ -123,7 +123,8 @@ class NpuQuantGemmEngine {
                                   std::size_t N, NpuQuantMode mode,
                                   bool make_bo_resident,
                                   QuantWeightMatrix* out,
-                                  std::string* error = nullptr);
+                                  std::string* error = nullptr,
+                                  bool force_1024_blocks = false);
 
   /// Quantize and pack PyTorch/GGUF row-major `W_nk[N, K]` (`C = A[M, K] @ W_nk^T`).
   /// Requires `K % 256 == 0 && N % 256 == 0`.
@@ -131,7 +132,8 @@ class NpuQuantGemmEngine {
                                   std::size_t K, NpuQuantMode mode,
                                   bool make_bo_resident,
                                   QuantWeightMatrix* out,
-                                  std::string* error = nullptr);
+                                  std::string* error = nullptr,
+                                  bool force_1024_blocks = false);
 
   /// Direct BF16 `W_nk[N, K]` packer (avoids allocating a full FP32 matrix copy
   /// when streaming multi-GB safetensors/GGUF weights).
@@ -139,7 +141,8 @@ class NpuQuantGemmEngine {
                                       std::size_t N, std::size_t K,
                                       NpuQuantMode mode, bool make_bo_resident,
                                       QuantWeightMatrix* out,
-                                      std::string* error = nullptr);
+                                      std::string* error = nullptr,
+                                  bool force_1024_blocks = false);
 
   /// d=128 bidirectional multi-head attention on the NPU, q/k/v/ctx row-major [n, heads * 128]
   /// fp32. False when no kernel bundle covers (n, heads); the caller uses the host. The bundle

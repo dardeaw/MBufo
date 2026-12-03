@@ -109,6 +109,58 @@ int main() {
       ++failures;
   }
 
+  // Bias, and shapes that are not multiples of 1024 (packed with
+  // force_1024_blocks so every block is 1024x1024).
+  struct Odd {
+    std::size_t M, K, N;
+    bool bias;
+  };
+  for (const Odd o : {Odd{96, 1024, 1024, true}, Odd{96, 2048, 2048, true},
+                      Odd{50, 256, 256, true}, Odd{70, 768, 3072, true},
+                      Odd{300, 2560, 1024, false}, Odd{5, 1024, 4096, true}}) {
+    std::vector<float> w(o.K * o.N), a(o.M * o.K), b(o.N);
+    for (auto& v : w)
+      v = nd(rng) * 0.03f;
+    for (auto& v : a)
+      v = nd(rng);
+    for (auto& v : b)
+      v = nd(rng) * 2.0f;
+    QuantWeightMatrix wm;
+    if (!eng.PackMatrixKN(w.data(), o.K, o.N, NpuQuantMode::kQ8Bfp16, true, &wm,
+                          &err, true)) {
+      std::fprintf(stderr, "pack: %s\n", err.c_str());
+      return 1;
+    }
+    NpuDeviceBias db;
+    if (o.bias && !dev.MakeBias(b.data(), o.N, &db, &err)) {
+      std::fprintf(stderr, "bias: %s\n", err.c_str());
+      return 1;
+    }
+    NpuDeviceMatrix da, dc;
+    dev.Upload(a.data(), o.M, o.K, &da, &err);
+    double npu = 0;
+    const bool ok = dev.Run(da, wm, &dc, &npu, &err, o.bias ? &db : nullptr);
+    std::vector<float> got(o.M * o.N), ref(o.M * o.N, 0.f);
+    if (ok)
+      dev.Download(dc, got.data());
+    for (std::size_t r = 0; r < o.M; ++r)
+      for (std::size_t n = 0; n < o.N; ++n)
+        ref[r * o.N + n] = o.bias ? b[n] : 0.f;
+    for (std::size_t r = 0; r < std::min<std::size_t>(o.M, 8); ++r)
+      for (std::size_t k = 0; k < o.K; ++k)
+        for (std::size_t n = 0; n < o.N; ++n)
+          ref[r * o.N + n] += a[r * o.K + k] * w[k * o.N + n];
+    const std::size_t rows = std::min<std::size_t>(o.M, 8);
+    std::vector<float> rr(ref.begin(), ref.begin() + rows * o.N),
+        gg(got.begin(), got.begin() + rows * o.N);
+    const double c = Cos(rr, gg);
+    std::printf(
+        "[device] M=%zu K=%zu N=%zu bias=%d: ok=%d npu chain %.2fms cos=%.6f\n",
+        o.M, o.K, o.N, o.bias ? 1 : 0, ok ? 1 : 0, npu, c);
+    if (!ok || c < 0.998)
+      ++failures;
+  }
+
   // Two Linear layers chained on the device: x -> W1 -> W2, no host step
   // between them.
   {
