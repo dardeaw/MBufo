@@ -162,6 +162,7 @@ struct ChatTemplateOptions {
   QwenReasoningEffort reasoning_effort{QwenReasoningEffort::kXHigh};
   bool preserve_thinking{true};
   bool add_vision_id{false};
+  bool qwen4_reasoning{false};
   std::size_t max_output_bytes{1024ULL * 1024ULL};  ///< 1 MiB upper bound
 };
 
@@ -196,6 +197,7 @@ public:
   enum class Profile : std::uint8_t {
     kLegacyChatMl,
     kQwen38Reasoning,
+    kQwen4Reasoning,
   };
 
   ~QwenChatTemplate() = default;
