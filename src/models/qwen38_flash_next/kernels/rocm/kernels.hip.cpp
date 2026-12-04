@@ -4006,7 +4006,7 @@ __device__ __forceinline__ uint4 BlkQ4x8ToHalf(std::uint32_t packed,
 /// softmax and PV sequence. The values equal DequantizeKvRows' staging output
 /// (float(code) * scale narrowed to F16), without the context-sized F16 copy.
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
-         bool kI8Mma, bool kBlkF16 = false>
+         bool kI8Mma, bool kBlkF16 = false, std::uint32_t kGqa = kWmmaGqa>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -4019,10 +4019,10 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t ratio = kWmmaRatio;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
   constexpr std::uint32_t kRowBlocks = kPackHeads
-                                           ? (kQueryRows * kWmmaGqa + 15) / 16
+                                           ? (kQueryRows * kGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || kQueryRows * kWmmaGqa == 48,
-                "four queries pack twelve heads into three tiles");
+  static_assert(!kPackHeads || (kQueryRows * kGqa <= 48 && (kQueryRows * kGqa) % 16 == 0),
+                "packed queries fill whole 16-row tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
   constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
@@ -4030,7 +4030,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == (kPackHeads ? 3 : 2), "two waves per S tile");
+  static_assert(kSTiles == kRowBlocks * kKeyBlocks && 2 * kSTiles <= 8, "two waves per S tile");
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
                 "16-row WMMA tiles");
@@ -4052,25 +4052,25 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       first_query_group + (kPackHeads ? linear / kWmmaKvHeads : blockIdx.x);
   const std::uint32_t query_start = query_group * kQueryRows;
   const std::uint32_t kv_head =
-      kPackHeads ? linear % kWmmaKvHeads : blockIdx.y / (kWmmaGqa / kWmmaHeads);
+      kPackHeads ? linear % kWmmaKvHeads : blockIdx.y / (kGqa / kWmmaHeads);
   const std::uint32_t first_query_head =
-      kPackHeads ? kv_head * kWmmaGqa
-                 : (kv_head * kWmmaGqa) +
-                       ((blockIdx.y % (kWmmaGqa / kWmmaHeads)) * kWmmaHeads);
+      kPackHeads ? kv_head * kGqa
+                 : (kv_head * kGqa) +
+                       ((blockIdx.y % (kGqa / kWmmaHeads)) * kWmmaHeads);
   constexpr float attention_scale = 1.0F / 16.0F;
 
   // Row (row block rb, row r) -> (local query, query head, live).
   const auto row_query = [&](std::uint32_t rb, std::uint32_t r) {
-    return kPackHeads ? query_start + (rb * 16 + r) / kWmmaGqa
+    return kPackHeads ? query_start + (rb * 16 + r) / kGqa
                       : query_start + ((rb / kWmmaHeads) * 16) + r;
   };
   const auto row_head = [&](std::uint32_t rb, std::uint32_t r) {
-    return kPackHeads ? first_query_head + (rb * 16 + r) % kWmmaGqa
+    return kPackHeads ? first_query_head + (rb * 16 + r) % kGqa
                       : first_query_head + (rb % kWmmaHeads);
   };
   const auto row_live = [&](std::uint32_t rb, std::uint32_t r) {
     return row_query(rb, r) < n_tokens &&
-           (!kPackHeads || rb * 16 + r < kQueryRows * kWmmaGqa);
+           (!kPackHeads || rb * 16 + r < kQueryRows * kGqa);
   };
 
   // K and V^T have their own buffers so the next tile's S overlaps this
@@ -4112,7 +4112,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const bool live = row_live(s_rb, sub);
     const float* q_row =
         q +
-        (static_cast<std::size_t>(live ? local_query : 0) * kWmmaAttnWidth) +
+        (static_cast<std::size_t>(live ? local_query : 0) * (kGqa * kWmmaKvHeads * kHeadDim)) +
         (static_cast<std::size_t>(live ? row_head(s_rb, sub) : 0) * kHeadDim);
     if constexpr (kI8Mma) {
       (void)q_frag;
@@ -5011,7 +5011,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         }
         const float denominator = row_sum[(rb * 16) + row];
         const std::size_t offset =
-            (static_cast<std::size_t>(row_query(rb, row)) * kWmmaAttnWidth) +
+            (static_cast<std::size_t>(row_query(rb, row)) * (kGqa * kWmmaKvHeads * kHeadDim)) +
             (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
             (dim_tile * 16) + sub;
         float value =
@@ -9311,7 +9311,7 @@ std::uint32_t WmmaCausalAttentionContextLimit(std::uint32_t heads,
                                               std::uint32_t kv_heads,
                                               std::uint32_t d,
                                               std::uint32_t ratio) {
-  if (heads != kWmmaQueryHeads || kv_heads != kWmmaKvHeads ||
+  if ((heads != kWmmaQueryHeads && heads != 16) || kv_heads != kWmmaKvHeads ||
       d != kWmmaHeadDim || ratio != kWmmaRatio)
     return 0;
   return kWmmaMaxMaskWords * kWmmaRatio * 32;
@@ -9346,59 +9346,69 @@ bool WmmaCausalAttention(const float* q, const float* gate,
     if (live_words > kWmmaMaxMaskWords || live_words > mask_words)
       return false;
   }
-  if (mask != nullptr) {
-    constexpr std::uint32_t kPackedQueries = 4;
+  const auto launch_for_gqa = [&]<std::uint32_t kGqa>() {
+    if (mask != nullptr) {
+      constexpr std::uint32_t kPackedQueries = 4;
+      const std::uint32_t first_group =
+          last_only ? (n_tokens - 1) / kPackedQueries : 0;
+      const dim3 grid(
+          (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
+          kWmmaKvHeads);
+      if (blk_f16) {
+        hipLaunchKernelGGL(
+            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
+                                       true, kGqa>),
+            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+            mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
+            v_block_bytes);
+      } else if (i8) {
+        hipLaunchKernelGGL(
+            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, true,
+                                       false, kGqa>),
+            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+            mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
+            v_block_bytes);
+      } else {
+        hipLaunchKernelGGL(
+            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
+                                       false, kGqa>),
+            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+            mask_words, out, start_pos, n_tokens, first_group, 0, 0);
+      }
+      return true;
+    }
     const std::uint32_t first_group =
-        last_only ? (n_tokens - 1) / kPackedQueries : 0;
+        last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
     const dim3 grid(
-        (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
-        kWmmaKvHeads);
+        (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
+        kWmmaKvHeads * (kGqa / kWmmaHeads));
     if (blk_f16) {
       hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
-                                     true>),
+          (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, false,
+                                     true, kGqa>),
           grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
           mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
           v_block_bytes);
     } else if (i8) {
       hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, true>),
+          (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, true,
+                                     false, kGqa>),
           grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
           mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
           v_block_bytes);
     } else {
       hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false>),
+          (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, false,
+                                     false, kGqa>),
           grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
           mask_words, out, start_pos, n_tokens, first_group, 0, 0);
     }
     return true;
+  };
+  if (heads == 16) {
+    return launch_for_gqa.template operator()<8>();
   }
-  const std::uint32_t first_group =
-      last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
-  const dim3 grid(
-      (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
-      kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
-  if (blk_f16) {
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, false,
-                                   true>),
-        grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-        mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
-        v_block_bytes);
-  } else if (i8) {
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, true>),
-        grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-        mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
-        v_block_bytes);
-  } else {
-    hipLaunchKernelGGL(
-        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, false>),
-        grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-        mask_words, out, start_pos, n_tokens, first_group, 0, 0);
-  }
-  return true;
+  return launch_for_gqa.template operator()<kWmmaGqa>();
 }
 
 /// Mixed-batch host entry (dense only): packed Q rows from any number of
