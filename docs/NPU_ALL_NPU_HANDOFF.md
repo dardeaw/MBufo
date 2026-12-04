@@ -324,3 +324,8 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
 - `assets/rms_xslice/rms_xslice_design.py` + `assets/e28_rms_xslice_export.py`：shim DMA 將一個 256 列 chunk 內每列跨 S 個 1024 切片 gather 成 S*1024 的 tile，沿用 vendor `rms_norm` + `eltwise_mul`，統計量涵蓋全寬。核名 `rms_norm_x{2,3,4}_bf16`（寬度 2048/3072/4096），每 chunk 一次派發。
 - `NpuDeviceGemm::RmsNorm(width>1024)` → `RmsNormWide`；`MakeRmsWeight(count<=4096)`。測試 cos 0.999995（2048）/ 0.999994（3072）。
 - 限制：寬度須為 1024 整數倍；hidden 2560（Qwen3-4B）需補零寬度或另做 2560 設計。
+
+### 權重串流（2026-12-04）
+- `HrxNpuRuntime::SetWeightBudget` / 環境變數 `MBUFO_NPU_WEIGHT_BUDGET_MIB`：Linear 權重只留在主機（`PackMatrixNK(make_bo_resident=false)`），首次使用才 `NpuQuantGemmEngine::UploadBlocks`，超出預算時 LRU 丟棄（`DropBlocks`）。0 = 舊行為（全常駐）。
+- 驗證：Qwen3-Embedding-0.6B 全 28 層 + LM head 解碼（預算 300 MiB，`MBUFO_DECODE_LAYERS=0`）全 NPU 通過，logits cos ≥ 0.9938（對全序列 prefill），約 620 ms/token（每步重傳權重，預算遠小於模型）。
+- 待辦：Q4 裝置路徑（`NpuDeviceGemm::Run` 目前僅 Q8；Q4 只有 M=64 核，缺 m128/m256/sum 變體）、串流預取（以 DMA 與運算重疊）、更大預算/層級預取以降 620 ms/token。已列入 NPU_PERF_BACKLOG。
