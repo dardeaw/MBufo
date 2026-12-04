@@ -117,10 +117,10 @@ __global__ void RopeKernel(float* __restrict__ x, std::uint32_t heads,
   const float ang = pos * inv_freq;
   const float c = cosf(ang);
   const float s = sinf(ang);
-  const float a = row[i];
-  const float b = row[i + head_dim / 2];
-  row[i] = a * c - b * s;
-  row[i + head_dim / 2] = a * s + b * c;
+  const float a = row[2 * i];
+  const float b = row[2 * i + 1];
+  row[2 * i] = a * c - b * s;
+  row[2 * i + 1] = a * s + b * c;
 }
 
 __global__ void SiluMulKernel(const float* __restrict__ gate,

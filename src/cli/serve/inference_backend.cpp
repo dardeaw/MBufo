@@ -5550,7 +5550,11 @@ class LlamaTextRunner final : public HipTextModelRunner,
     const std::string prompt = LlamaRenderPrompt(request);
     if (prompt.empty())
       return std::nullopt;
-    return Tokenize(prompt);
+    std::vector<TextRunnerToken> tokens;
+    for (const std::int32_t id : model_->Tokenize(prompt, /*add_bos=*/false)) {
+      tokens.push_back(static_cast<TextRunnerToken>(id));
+    }
+    return tokens;
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
