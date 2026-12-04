@@ -769,6 +769,46 @@ private:
   HrxNpuRuntime* rt_{nullptr};
 };
 
+/// Rotary embedding of every head of the input (attrs: head_dim, theta, pos0).
+class NpuRopeOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kRope; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "rope"; }
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    hd_ = static_cast<std::size_t>(s.Attr("head_dim"));
+    if (rt_ == nullptr || !rt_->gemm()->HasRope(hd_))
+      return Fail(e, "no RoPE kernel for this head_dim");
+    return true;
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr)
+      return Fail(e, "rope: input missing");
+    const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    auto c = rt_->Acquire(x->rows, x->cols, e);
+    double ms = 0;
+    if (c == nullptr ||
+        !rt_->gemm()->Rope(*a, hd_, static_cast<std::size_t>(s.Attr("pos0", 0)),
+                           s.Attr("theta", 10000.0), c.get(), &ms, e))
+      return false;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = x->rows;
+    o->cols = x->cols;
+    o->where = Device::kNpu;
+    o->host.clear();
+    o->device = std::move(c);
+    return true;
+  }
+  void Release() override {}
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  std::size_t hd_{0};
+};
+
 void RegisterBuiltinOps(NpuOpLibrary* lib) {
   lib->Register(OpKind::kLinear, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuLinearOp>(); });
@@ -792,6 +832,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   });
   lib->Register(OpKind::kRmsNorm, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuRmsNormOp>(); });
+  lib->Register(OpKind::kRope, Device::kNpu,
+                [](const OpSpec&) { return std::make_unique<NpuRopeOp>(); });
   lib->Register(OpKind::kSwiGlu, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuSwiGluOp>(); });
   lib->Register(OpKind::kLayerNorm, Device::kNpu, [](const OpSpec&) {
