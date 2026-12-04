@@ -208,6 +208,21 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
   return true;
 }
 
+namespace {
+// NPU_DUMP_LAYERS=<prefix>: the image rows after every refiner / main block
+// (<prefix>_noise<i>.f32, <prefix>_main<i>.f32) for layer-by-layer comparison.
+void DumpRows(const char* tag, std::size_t i, const std::vector<float>& h,
+              std::size_t rows, std::size_t d) {
+  const char* dp = std::getenv("NPU_DUMP_LAYERS");
+  if (dp == nullptr)
+    return;
+  std::ofstream ofs(std::string(dp) + "_" + tag + std::to_string(i) + ".f32",
+                    std::ios::binary);
+  ofs.write(reinterpret_cast<const char*>(h.data()),
+            static_cast<std::streamsize>(rows * d * sizeof(float)));
+}
+}  // namespace
+
 bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
                             std::span<const float> cap, std::size_t St,
                             float sigma, float dt, std::size_t n_ref,
@@ -260,6 +275,7 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
                img_cos, img_sin, npu_ms, error)) {
       return false;
     }
+    DumpRows("noise", bi, img, Si, D);
   }
 
   const std::size_t Sall = Si + cfg_.cap_pad;
@@ -277,6 +293,7 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
                rope_sin, npu_ms, error)) {
       return false;
     }
+    DumpRows("main", bi, all, Si, D);
   }
 
   std::vector<float> ts = temb;
