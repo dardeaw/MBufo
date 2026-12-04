@@ -83,6 +83,7 @@ public:
     std::size_t total_sessions{0};
     std::size_t active_sessions{0};
     std::vector<TextGenerationBackend::SessionState> sessions;
+    ReasoningCapability reasoning;
   };
   [[nodiscard]] std::vector<Info> List() const;
 

@@ -1289,6 +1289,11 @@ public:
 
   // llama.cpp's Qwen3-Coder format forces "\n</think>" and also ends
   // reasoning at a tool call.
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kQwen);
+  }
+
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
   }
@@ -2107,6 +2112,11 @@ public:
     return tokens;
   }
 
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kDeepSeek);
+  }
+
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
     return models::deepseek_v4_flash::ResolveDeepSeekChatOptions(
@@ -2851,6 +2861,11 @@ public:
 
   // llama.cpp's Qwen3-Coder format forces "\n</think>" and also ends
   // reasoning at a tool call; Qwen4 uses compact "</think>".
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kFlashNext);
+  }
+
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     if (IsQwen4()) {
       return {"<think>", "</think>", {"</think>", "<tool_call>"}};
@@ -3832,6 +3847,11 @@ class GptOssTextRunner final : public HipTextModelRunner,
     return model_->VocabSize();
   }
 
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kGptOss);
+  }
+
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"", "", {}};
   }
@@ -4364,6 +4384,11 @@ class LagunaTextRunner final : public HipTextModelRunner,
         });
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override { return model_->VocabSize(); }
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kLaguna);
+  }
+
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override { return {"<think>", "</think>", {}}; }
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(std::string_view text) const override {
     std::vector<TextRunnerToken> tokens;
@@ -4955,6 +4980,11 @@ class InklingTextRunner final : public HipTextModelRunner,
         });
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override { return model_->VocabSize(); }
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kInkling);
+  }
+
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override { return {"<|content_thinking|>", "<|end_message|>", {}}; }
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(std::string_view text) const override {
     std::vector<TextRunnerToken> tokens;
@@ -5486,6 +5516,11 @@ class LlamaTextRunner final : public HipTextModelRunner,
 
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return model_->VocabSize();
+  }
+
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kLlama);
   }
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
@@ -6196,6 +6231,11 @@ class GlimmerTextRunner : public HipTextModelRunner {
 
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return model_->VocabSize();
+  }
+
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kGlimmer);
   }
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
@@ -7207,6 +7247,11 @@ class Gemma4TextRunner final : public HipTextModelRunner,
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return model_->VocabSize();
+  }
+
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kGemma4);
   }
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
@@ -9320,6 +9365,16 @@ InferenceBackend::SamplingDefaults InferenceBackend::sampling_defaults() const {
 #endif
 }
 
+mbufo::ReasoningCapability InferenceBackend::reasoning_capability() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state != nullptr && state->scheduler != nullptr) {
+    return state->scheduler->runner().reasoning_capability();
+  }
+#endif
+  return {};
+}
+
 ReasoningOptions InferenceBackend::reasoning_defaults() const {
 #if defined(ENGINE_ENABLE_HIP)
   const auto state = impl_->Snapshot();
@@ -9454,18 +9509,20 @@ void InferenceBackend::set_sampling_defaults(
 #endif
 }
 
-void InferenceBackend::set_reasoning_defaults(
+bool InferenceBackend::set_reasoning_defaults(
     const ReasoningOptions& reasoning) {
 #if defined(ENGINE_ENABLE_HIP)
   const std::lock_guard<std::mutex> lock(impl_->state_mutex);
   if (impl_->state == nullptr) {
-    return;
+    return false;
   }
   auto updated = std::make_shared<Impl::State>(*impl_->state);
   updated->reasoning_defaults = reasoning;
   impl_->state = std::move(updated);
+  return true;
 #else
   (void)reasoning;
+  return false;
 #endif
 }
 

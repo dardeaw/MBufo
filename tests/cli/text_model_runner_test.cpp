@@ -127,6 +127,10 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
 }
 
 class FakeRunner : public TextModelRunner {
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return {};
+  }
 public:
   MBUFO_RUNNER_SERIAL_DECODE_BATCH();
   MBUFO_RUNNER_NO_MIXED_BATCH();

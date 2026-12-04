@@ -133,6 +133,9 @@ std::vector<ModelRegistry::Info> ModelRegistry::List() const {
     info.idle_ms =
         now_ms >= info.last_used_ms ? (now_ms - info.last_used_ms) : 0;
     info.ready = entry->backend != nullptr && entry->backend->ready();
+    info.reasoning = entry->backend
+                         ? entry->backend->reasoning_capability()
+                         : ReasoningCapability{};
     info.is_default = (entry->id == default_id);
     info.config = entry->config;
     if (entry->backend) {
