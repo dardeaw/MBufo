@@ -471,6 +471,27 @@ public:
     flash_ = rt_ != nullptr ? rt_->Flash(d_, s.Attr("causal") != 0.0,
                                          kv == heads_ ? 0 : kv)
                             : nullptr;
+    // Overlay prefill attention (no image switch): head_dim 64, 16 heads,
+    // bidirectional, up to 512 tokens. K and V are copied (overlay add) into
+    // one arena (K rows [0,512), V rows [512,1024), 4 pad rows, header word
+    // with the valid length), the attention runs on the GEMM cores.
+    sess_ = rt_ != nullptr && rt_->quant() != nullptr
+                ? rt_->quant()->session()
+                : nullptr;
+    pf_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 64 &&
+          heads_ == 16 && kv == heads_ && s.Attr("causal") == 0.0 &&
+          sess_->HasIronKernel("pf_p64") && sess_->HasIronKernel("pf_p512") &&
+          std::getenv("MBUFO_NPU_NO_OVL_PF") == nullptr;
+    if (pf_) {
+      arena_ = sess_->AllocBo(kPfBytes, e);
+      zero_ = sess_->AllocBo(NpuDeviceMatrix::kBlockBytes, e);
+      if (arena_ == nullptr || zero_ == nullptr)
+        return false;
+      std::memset(arena_->map<void*>(), 0, arena_->size());
+      std::memset(zero_->map<void*>(), 0, zero_->size());
+      arena_->flush();
+      zero_->flush();
+    }
     return flash_ != nullptr ||
            Fail(e, "no device flash bundle for head_dim " + std::to_string(d_));
   }
@@ -480,6 +501,62 @@ public:
     NpuTensor* v = ctx.tensors->Get(s.in[2]);
     if (q == nullptr || k == nullptr || v == nullptr)
       return Fail(e, "attention: input missing");
+    if (pf_ && q->rows <= 512) {
+      const auto qm = std::static_pointer_cast<NpuDeviceMatrix>(q->device);
+      const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
+      const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
+      const std::size_t pad =
+          q->rows <= 64 ? 64 : q->rows <= 128 ? 128 : q->rows <= 256 ? 256 : 512;
+      const std::size_t chunks = (pad + 255) / 256;
+      constexpr std::size_t kBlk = NpuDeviceMatrix::kBlockBytes;
+      if (qm->cols_pad == 1024 && km->cols_pad == 1024 &&
+          vm->cols_pad == 1024 && qm->rows_pad >= pad &&
+          km->rows_pad >= pad && vm->rows_pad >= pad) {
+        auto o = rt_->Acquire(q->rows, q->cols, e);
+        if (o == nullptr)
+          return false;
+        if (o->rows_pad >= pad) {
+          // the header word is only read by this op's own dispatches, which
+          // are finished (the previous request was flushed)
+          *reinterpret_cast<std::int32_t*>(arena_->map<std::uint8_t*>() +
+                                           kPfHdr) =
+              static_cast<std::int32_t>(q->rows);
+          arena_->flush();
+          std::vector<std::unique_ptr<hrx::bo>> views;
+          std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> chain;
+          auto view = [&](hrx::bo& parent, std::size_t bytes,
+                          std::size_t off) {
+            views.push_back(std::make_unique<hrx::bo>(parent, bytes, off));
+            return views.back().get();
+          };
+          for (std::size_t c = 0; c < chunks; ++c) {
+            chain.push_back({"add_bf16_262144",
+                             {view(*km->bo, kBlk, km->BlockOffset(c, 0)),
+                              zero_.get(), view(*arena_, kBlk, c * kBlk)}});
+            chain.push_back(
+                {"add_bf16_262144",
+                 {view(*vm->bo, kBlk, vm->BlockOffset(c, 0)), zero_.get(),
+                  view(*arena_, kBlk, kPfV + c * kBlk)}});
+          }
+          for (std::size_t c = 0; c < chunks; ++c) {
+            const std::size_t rows = std::min<std::size_t>(pad, 256);
+            chain.push_back({"pf_p" + std::to_string(pad),
+                             {view(*qm->bo, rows * 2048, qm->BlockOffset(c, 0)),
+                              arena_.get(),
+                              view(*o->bo, rows * 2048, o->BlockOffset(c, 0))}});
+          }
+          if (!sess_->RunKernelChain(chain, e))
+            return false;
+          NpuTensor* out = ctx.tensors->Put(s.out[0]);
+          out->rows = q->rows;
+          out->cols = q->cols;
+          out->where = Device::kNpu;
+          out->host.clear();
+          out->device = std::move(o);
+          return true;
+        }
+      }
+    }
     if (!flash_->Supports(q->rows, heads_))
       return Fail(e, "attention: no flash kernel for " +
                          std::to_string(q->rows) + " tokens");
@@ -504,12 +581,22 @@ public:
     out->device = std::move(o);
     return true;
   }
-  void Release() override { flash_ = nullptr; }
+  void Release() override {
+    flash_ = nullptr;
+    arena_.reset();
+    zero_.reset();
+  }
 
 private:
+  static constexpr std::size_t kPfV = 512 * 2048;
+  static constexpr std::size_t kPfHdr = 2 * kPfV + 4 * 2048;
+  static constexpr std::size_t kPfBytes = kPfHdr + 8192;
   HrxNpuRuntime* rt_{nullptr};
   NpuDeviceFlash* flash_{nullptr};
   std::size_t heads_{0}, d_{0};
+  HrxSession* sess_{nullptr};
+  bool pf_{false};
+  std::unique_ptr<hrx::ext::bo> arena_, zero_;
 };
 
 /// Causal attention with a KV cache that stays on the device (Qwen3 decoders).

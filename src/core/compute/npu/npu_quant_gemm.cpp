@@ -398,6 +398,15 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       if (!session_->LoadIronKernel(name, xcl, ins, error))
         return false;
     }
+    // bidirectional prefill attention (head_dim 64) on the GEMM cores
+    for (const char* pad : {"64", "128", "256", "512"}) {
+      const std::string name = std::string("pf_p") + pad;
+      const std::string ins = std::string(od) + "/ovl_" + name + ".insts.bin";
+      if (!std::filesystem::exists(ins))
+        continue;
+      if (!session_->LoadIronKernel(name, xcl, ins, error))
+        return false;
+    }
     overlay_dummy_ = session_->AllocBo(4096, error);
     if (!overlay_dummy_)
       return false;

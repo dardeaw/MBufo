@@ -34,6 +34,9 @@ M64_OPS = [o + "_m64" for o in OPS]
 # context length (tokens), all with the K cache at token 0 and the V cache at token KV_TOK of one combined buffer
 ATTN_PADS = [256, 512, 1024, 2048, 4096]
 ATTN_VARIANTS = [f"attn_p{n}" for n in ATTN_PADS]
+# bidirectional prefill attention (head_dim 64, 16 heads) on the GEMM cores: variant pf_p<keys>; (query blocks of 64 rows per
+# dispatch, key count) -- queries beyond 256 rows are split over several dispatches by the engine
+PF_VARIANTS = {"pf_p64": (1, 64), "pf_p128": (2, 128), "pf_p256": (4, 256), "pf_p512": (4, 512)}
 KV_TOK = 4096   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
 GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4", "gemm_wn8"]
 WN_G = 8   # N blocks of 1024 per dispatch in the wide-N variant (LM head)
@@ -65,8 +68,14 @@ def build(variant: str, m_blocks: int = 1):
     is_gemm = variant in GEMM_VARIANTS
     is_m64 = variant in M64_OPS
     is_attn = variant in ATTN_VARIANTS
+    is_pf = variant in PF_VARIANTS
+    PF_NQB, PF_NK = PF_VARIANTS.get(variant, (0, 0))
+    PF_NKB = PF_NK // 32
+    PF_V_B = 512 * 2048   # byte offset of V (K and V regions are 512 rows for every variant)
+    PF_HDR_B = 2 * PF_V_B + 4 * 2048   # header object after K, V and 4 pad rows
+    PF_B_BYTES = PF_HDR_B + 4608
     NPAD = int(variant.split("_p")[1]) if is_attn else 0
-    op_code = 10 if is_attn else (0 if is_gemm else OPS.index(variant.replace("_m64", "")))
+    op_code = 10 if is_attn else (0 if (is_gemm or is_pf) else OPS.index(variant.replace("_m64", "")))
     elt_tiles = NPAD // 4 if is_attn else (ND // 4 if is_m64 else ND)   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
     KS = int(variant[-1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
@@ -85,6 +94,7 @@ def build(variant: str, m_blocks: int = 1):
     chunk = (NELEM // 4 if is_m64 else NELEM) // ELT_COLS
     k_gelu = K.activation.gelu_sized(TILE)
     k_ln = ExternalFunction("ovl_ln_gamma", source_file=str(HERE / "ovl_ln_gamma.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
+    k_pf = ExternalFunction("ovl_pf_step", source_file=str(HERE / "ovl_pf_attn.cc"), arg_types=[a_ty, b_ty, b_ty, a_ty, i32], include_dirs=inc)
     k_attn = ExternalFunction("ovl_attn_step", source_file=str(HERE / "ovl_attn_dec.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
 
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
@@ -92,6 +102,10 @@ def build(variant: str, m_blocks: int = 1):
         A_ty = np.ndarray[((M * A_PITCH) if KS == 1 else KS * BLK,), np.dtype[bf16]]
         B_ty = np.ndarray[(KS * G * total_b_bytes,), np.dtype[np.uint8]]
         C_ty = np.ndarray[((M * PITCH) if G == 1 else G * BLK,), np.dtype[bf16]]
+    elif is_pf:
+        A_ty = np.ndarray[(PF_NQB * 64 * 1024,), np.dtype[bf16]]
+        B_ty = np.ndarray[(PF_B_BYTES,), np.dtype[np.uint8]]
+        C_ty = np.ndarray[(PF_NQB * 64 * 1024,), np.dtype[bf16]]
     elif is_attn:
         A_ty = np.ndarray[(2 * BLK,), np.dtype[bf16]]
         B_ty = np.ndarray[(2 * KV_TOK * 1024,), np.dtype[bf16]]
@@ -119,31 +133,63 @@ def build(variant: str, m_blocks: int = 1):
                 )
                 of_c_in[c][pr * 2], of_c_in[c][pr * 2 + 1] = subs[0], subs[1]
 
-        krtps = [Buffer(np.ndarray[(2,), np.dtype[np.int32]], name=f"krtp_{c}_{r}", use_write_rtp=True) for c in range(C) for r in range(R)]
+        krtps = [Buffer(np.ndarray[(5,), np.dtype[np.int32]], name=f"krtp_{c}_{r}", use_write_rtp=True) for c in range(C) for r in range(R)]
 
         kbars = [WorkerRuntimeBarrier() for _ in range(C * R)]
+        pfq = [Buffer(a_ty, name=f"pfq_{c}_{r}") for c in range(C) for r in range(R)]
+        pfb = [Buffer(b_ty, name=f"pfb_{c}_{r}") for c in range(C) for r in range(R)]
 
-        def gemm_body(oa, ob, oc, mm_fn, z_fn, ce_fn, krtp, bar):
-            bar.wait_for_value(1)   # the K tile count is written by the instruction stream of this dispatch
-            kk = krtp[0]
-            nn = krtp[1]   # N tiles of this dispatch (wide-N variants run several 1024-wide blocks)
-            bar.release_with_value(-1)   # re-arm: the next dispatch waits for its own set(1)
-            ce_fn()
-            for _ in range_(nn):
-                cts = oc.acquire(MB)
-                for mb in range(MB):
-                    z_fn(cts if MB == 1 else cts[mb])
-                for _ in range_(kk):
-                    w = ob.acquire(1)
-                    for mb in range(MB):
-                        a = oa.acquire(1)
-                        mm_fn(a, w, cts if MB == 1 else cts[mb])
-                        oa.release(1)
+        def make_gemm_body(col):
+            def gemm_body(oa, ob, oc, mm_fn, z_fn, ce_fn, krtp, bar, pf_fn, dq, db):
+                bar.wait_for_value(1)   # the K tile count is written by the instruction stream of this dispatch
+                kk = krtp[0]
+                nn = krtp[1]   # N tiles of this dispatch (wide-N variants run several 1024-wide blocks)
+                md = krtp[2]   # 0 = GEMM, 1 = prefill attention
+                nqb = krtp[3]
+                nkb = krtp[4]
+                bar.release_with_value(-1)   # re-arm: the next dispatch waits for its own set(1)
+                with if_(md < 1) as msel:
+                    ce_fn()
+                    for _ in range_(nn):
+                        cts = oc.acquire(MB)
+                        for mb in range(MB):
+                            z_fn(cts if MB == 1 else cts[mb])
+                        for _ in range_(kk):
+                            w = ob.acquire(1)
+                            for mb in range(MB):
+                                a = oa.acquire(1)
+                                mm_fn(a, w, cts if MB == 1 else cts[mb])
+                                oa.release(1)
+                            ob.release(1)
+                        oc.release(MB)
+                with else_(msel):
+                    hdr = ob.acquire(1)
+                    pf_fn(dq, hdr, hdr, dq, 0)
                     ob.release(1)
-                oc.release(MB)
+                    for _ in range_(4):
+                        for cc in range(4):
+                            if cc == col:
+                                pf_fn(dq, db, db, dq, 4)
+                                for _ in range_(nqb):
+                                    qa = oa.acquire(1)
+                                    pf_fn(qa, db, db, dq, 1)
+                                    oa.release(1)
+                                for _ in range_(nkb):
+                                    kv = ob.acquire(2)
+                                    pf_fn(dq, kv[0], kv[1], dq, 2)
+                                    ob.release(2)
+                                for _ in range_(nqb):
+                                    oo = oc.acquire(1)
+                                    pf_fn(dq, db, db, oo, 3)
+                                    oc.release(1)
+                            else:
+                                for _ in range_(nqb):
+                                    oa.acquire(1)
+                                    oa.release(1)
+            return gemm_body
 
         workers = [
-            Worker(gemm_body, fn_args=[of_a_bc[r].cons(), of_b_mem[c].cons(), of_c_in[c][r].prod(), mm_k, z_k, ce_k, krtps[c * R + r], kbars[c * R + r]], tile=Tile(c, 2 + r))
+            Worker(make_gemm_body(c), fn_args=[of_a_bc[r].cons(), of_b_mem[c].cons(), of_c_in[c][r].prod(), mm_k, z_k, ce_k, krtps[c * R + r], kbars[c * R + r], k_pf, pfq[c * R + r], pfb[c * R + r]], tile=Tile(c, 2 + r), stack_size=6144)
             for c in range(C) for r in range(R)
         ]
         # ---- element-wise cores on columns 4-7 (row 2)
@@ -246,7 +292,16 @@ def build(variant: str, m_blocks: int = 1):
             e1s = h[R + 3 * C:R + 3 * C + ELT_COLS]
             e2s = h[R + 3 * C + ELT_COLS:R + 3 * C + 2 * ELT_COLS]
             eos = h[R + 3 * C + 2 * ELT_COLS:]
-            if not is_gemm:
+            if is_pf:
+                for r in krtps:
+                    r[0] = 0
+                    r[1] = 0
+                    r[2] = 1
+                    r[3] = PF_NQB
+                    r[4] = PF_NKB
+                for b in kbars:
+                    b.set(1)
+            elif not is_gemm:
                 for r in rtps:
                     r[0] = op_code
                     r[1] = elt_tiles
@@ -256,6 +311,9 @@ def build(variant: str, m_blocks: int = 1):
                 for r in krtps:
                     r[0] = K_tiles * KS
                     r[1] = N_tiles_col * G
+                    r[2] = 0
+                    r[3] = 0
+                    r[4] = 0
                 for b in kbars:
                     b.set(1)
             tg = TaskGroup()
@@ -297,6 +355,19 @@ def build(variant: str, m_blocks: int = 1):
                         else:
                             tap_c = TensorAccessPattern([M * PITCH], row_off * PITCH + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * PITCH, PITCH, 1])
                         chs[c * 2 + pr].drain(C_t, tap=tap_c, wait=True, group=tg)
+            elif is_pf:
+                for r in range(R):
+                    tap_a = TensorAccessPattern([PF_NQB * 64 * 1024], r * 16 * 1024, [16, PF_NQB, 16, 64], [64, 64 * 1024, 1024, 1])
+                    ahs[r].fill(A_t, tap=tap_a, group=tg)
+                for c in range(C):
+                    bhs[c].fill(B_t, tap=TensorAccessPattern([PF_B_BYTES], PF_HDR_B, [1, 1, 1, 4608], [0, 0, 0, 1]), group=tg)
+                    for hh in range(4):
+                        h = 4 * hh + c
+                        tap_kv = TensorAccessPattern([PF_B_BYTES], h * 128, [PF_NKB, 2, 36, 128], [32 * 2048, PF_V_B, 2048, 1])
+                        bhs[c].fill(B_t, tap=tap_kv, group=tg)
+                    for pr in range(2):
+                        tap_o = TensorAccessPattern([PF_NQB * 64 * 1024], pr * 32 * 1024 + c * 64, [4, PF_NQB, 32, 64], [256, 64 * 1024, 1024, 1])
+                        chs[c * 2 + pr].drain(C_t, tap=tap_o, wait=True, group=tg)
             elif is_attn:
                 for i in range(ELT_COLS):
                     qtap = TensorAccessPattern([2 * BLK], (i // 2) * BLK + (i % 2) * 512, [1, 1, 2, 512], [0, 0, 1024, 1])
@@ -423,6 +494,10 @@ def main():
                 print(f"   vs slice {sl} alone: cos={float((got * r1).sum() / np.sqrt((got ** 2).sum() * (r1 ** 2).sum())):.4f}  norm got {np.linalg.norm(got):.2f} ref {np.linalg.norm(ref):.2f} slice {np.linalg.norm(r1):.2f}", flush=True)
         shutil.copyfile(hdl.insts_path, out / f"ovl_{gv}.insts.bin")
         print(f"{gv}: xclbin_sha={shas[gv]}", flush=True)
+    if only == 'pf':
+        for name, (nqb, nk) in PF_VARIANTS.items():
+            pf_test(rng, out, name, n_valid=nk - 5 if nk > 64 else 27)
+        return
     if only == 'attn':
         for npad in ATTN_PADS:
             attn_test(rng, out, n_valid=npad - 37, npad=npad)
@@ -446,6 +521,36 @@ def main():
         shas[name] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
         shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
         print(f"{name}: cos={cs:.5f} xclbin_sha={shas[name]}", flush=True)
+
+
+def pf_test(rng, out, name, n_valid):
+    nqb, nk = PF_VARIANTS[name]
+    SQ = nqb * 64
+    q = rng.normal(0, 1.0, (SQ, 1024)).astype(bf16)
+    Kc = rng.normal(0, 1.0, (nk, 1024)).astype(bf16)
+    Vc = rng.normal(0, 1.0, (nk, 1024)).astype(bf16)
+    Kc[n_valid:] = rng.normal(0, 6.0, Kc[n_valid:].shape).astype(bf16)
+    hdr_b = 2 * 512 * 2048 + 4 * 2048
+    B = np.zeros(hdr_b + 4608, dtype=np.uint8)
+    B[:nk * 2048] = Kc.reshape(-1).view(np.uint8)
+    B[512 * 2048: 512 * 2048 + nk * 2048] = Vc.reshape(-1).view(np.uint8)
+    B[hdr_b: hdr_b + 4] = np.array([n_valid], dtype=np.int32).view(np.uint8)
+    Ad, Bd = iron.tensor(q.reshape(-1), dtype=bf16), iron.tensor(B, dtype=np.uint8)
+    Cd = iron.zeros(SQ * 1024, dtype=bf16)
+    hdl, _ = build(name, 1)(Ad, Bd, Cd)
+    got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32).reshape(SQ, 1024)
+    ref = np.zeros((SQ, 1024), dtype=np.float32)
+    for h in range(16):
+        qh = q[:, h * 64:(h + 1) * 64].astype(np.float32)
+        kh = Kc[:n_valid, h * 64:(h + 1) * 64].astype(np.float32)
+        vh = Vc[:n_valid, h * 64:(h + 1) * 64].astype(np.float32)
+        sc = qh @ kh.T / 8.0
+        pr = np.exp(sc - sc.max(1, keepdims=True)); pr /= pr.sum(1, keepdims=True)
+        ref[:, h * 64:(h + 1) * 64] = pr @ vh
+    cs = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
+    per = [float((got[:, h * 64:(h + 1) * 64] * ref[:, h * 64:(h + 1) * 64]).sum() / np.sqrt(((got[:, h * 64:(h + 1) * 64]) ** 2).sum() * ((ref[:, h * 64:(h + 1) * 64]) ** 2).sum())) for h in range(16)]
+    print(f"{name}: n={n_valid} cos={cs:.5f} min head cos={min(per):.5f} maxabs err={np.abs(got - ref).max():.4f}", flush=True)
+    shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
 
 
 def attn_test(rng, out, n_valid=200, npad=256):
