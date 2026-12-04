@@ -542,6 +542,10 @@ bool NpuDeviceGemm::RunUnary(
             {kernel, {iv, (*per_chunk)[ch].get(), views.back().get()}});
       else if (middle != nullptr)
         steps.push_back({kernel, {iv, middle, views.back().get()}});
+      else if (engine_->overlay_active() &&
+               std::string_view(kernel) == "silu_bf16_262144")
+        steps.push_back(
+            {kernel, {iv, engine_->overlay_dummy(), views.back().get()}});
       else
         steps.push_back({kernel, {iv, views.back().get()}});
     }
@@ -736,7 +740,8 @@ bool NpuDeviceGemm::Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
     inv[i] = std::pow(theta, -2.0 * double(i) / double(head_dim));
   for (std::size_t ch = 0; ch < chunks; ++ch) {
     if (!EnsureBuffer(&rope_angles_[ch],
-                      kChunk * head_dim * sizeof(std::uint16_t), error))
+                      (kChunk * head_dim + kSlice) * sizeof(std::uint16_t),
+                      error))
       return false;
     auto* p = rope_angles_[ch]->map<std::uint16_t*>();
     for (std::size_t r = 0; r < kChunk; ++r) {

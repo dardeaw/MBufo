@@ -325,6 +325,41 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       return false;
   }
 
+  // Overlay image (opt-in): the m64 Q8 GEMM family and the element-wise kernels
+  // share one hardware image, so alternating them costs no context switch. The
+  // names stay the stock ones; only the xclbin/insts behind them change.
+  overlay_ = false;
+  if (const char* od = std::getenv("MBUFO_NPU_OVERLAY_DIR");
+      od != nullptr && od[0] != '\0') {
+    const std::string xcl = std::string(od) + "/ovl.xclbin";
+    struct Map {
+      const char* name;
+      const char* variant;
+    };
+    static const Map kMap[] = {{"q8_1024x1024", "gemm"},
+                               {"q8_1024x1024_pitch4", "pitch4"},
+                               {"q8_1024x1024_sum", "sum"},
+                               {"q8_1024x1024_sum_pitch4", "sum_pitch4"},
+                               {"add_bf16_262144", "add"},
+                               {"mul_bf16_262144", "mul"},
+                               {"silu_bf16_262144", "silu"},
+                               {"rms_norm_bf16_262144", "rms"},
+                               {"rms_norm_bf16_hd128_262144", "rms128"},
+                               {"rope_bf16_hd128_262144", "rope128"},
+                               {"rope_bf16_hd64_262144", "rope64"}};
+    for (const Map& m : kMap) {
+      if (!session_->LoadIronKernel(
+              m.name, xcl, std::string(od) + "/ovl_" + m.variant + ".insts.bin",
+              error)) {
+        return false;
+      }
+    }
+    overlay_dummy_ = session_->AllocBo(4096, error);
+    if (!overlay_dummy_)
+      return false;
+    overlay_ = true;
+  }
+
   // Optional Q8 kernels that process 128 / 256 rows per call (each streamed B
   // tile is reused 2x / 4x). Absent or failing to load only costs speed.
   for (auto& wk : wide_) {
