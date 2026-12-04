@@ -192,6 +192,65 @@ bool NpuDeviceGemm::ArgMax(const NpuDeviceMatrix& m, std::uint32_t* index,
   return true;
 }
 
+bool NpuDeviceGemm::HasMeanRows() const {
+  return engine_->session()->HasIronKernel("colsum_c1_bf16") ||
+         std::filesystem::exists(engine_->kernel_dir() +
+                                 "/colsum_c1_bf16.xclbin");
+}
+
+bool NpuDeviceGemm::MeanRows(NpuDeviceMatrix* in, std::size_t n,
+                             NpuDeviceMatrix* out, double* npu_ms,
+                             std::string* error) {
+  auto fail = [&](const char* m) {
+    if (error != nullptr)
+      *error = m;
+    return false;
+  };
+  if (in->cols != kSlice || n == 0 || n > 2048 || n > in->rows)
+    return fail("NpuDeviceGemm::MeanRows: needs 1024 columns and 1..2048 rows");
+  std::size_t chunks = 1;
+  while (chunks * kChunk < n)
+    chunks *= 2;
+  const std::string name = "colsum_c" + std::to_string(chunks) + "_bf16";
+  HrxSession* s = engine_->session();
+  if (!s->HasIronKernel(name)) {
+    const std::string dir = engine_->kernel_dir();
+    if (!std::filesystem::exists(dir + "/" + name + ".xclbin") ||
+        !s->LoadIronKernel(name, dir + "/" + name + ".xclbin",
+                           dir + "/" + name + ".insts.bin", error))
+      return fail("NpuDeviceGemm::MeanRows: kernel missing");
+  }
+  if (in->bo->size_ < chunks * NpuDeviceMatrix::kBlockBytes)
+    return fail(
+        "NpuDeviceGemm::MeanRows: matrix buffer smaller than the row blocks");
+  if (!EnsureMatrix(1, kSlice, out, error) ||
+      !EnsureBuffer(&mean_scale_, kSlice * 2, error))
+    return false;
+  // clear the rows the kernel must not see (they are pad rows of a finished
+  // activation)
+  auto* base = in->bo->map<std::uint8_t*>();
+  in->bo->invalidate();
+  for (std::size_t r = n; r < chunks * kChunk; ++r)
+    std::memset(
+        base + in->BlockOffset(r / kChunk, 0) + (r % kChunk) * kSlice * 2, 0,
+        kSlice * 2);
+  in->bo->flush();
+  auto* sc = mean_scale_->map<std::uint16_t*>();
+  const std::uint16_t inv = FloatToBf16Rne(1.0F / static_cast<float>(n));
+  for (std::size_t i = 0; i < kSlice; ++i)
+    sc[i] = inv;
+  mean_scale_->flush();
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!s->RunKernelSync(name, {in->bo.get(), mean_scale_.get(), out->bo.get()},
+                        error))
+    return false;
+  if (npu_ms != nullptr)
+    *npu_ms += std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+  return true;
+}
+
 bool NpuDeviceGemm::CopyRows(const NpuDeviceMatrix& src, std::size_t src_row0,
                              NpuDeviceMatrix* dst, std::size_t dst_row0,
                              std::size_t n, std::string* error) {
