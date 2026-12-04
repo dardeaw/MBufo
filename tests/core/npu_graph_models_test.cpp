@@ -803,6 +803,7 @@ int QwenDecode(const std::string& gguf) {
     std::uint32_t dev_token = 0;
     const std::uint32_t one[1] = {next};
     runtime.quant()->session()->ResetChainStats();
+    const auto before_ops = engine.placement().Entries();
     if (!engine.StepToken(one, ids.size(), &dev_token, &dec, &err)) {
       std::cerr << "decode failed: " << err << "\n";
       return 2;
@@ -811,6 +812,24 @@ int QwenDecode(const std::string& gguf) {
                           std::chrono::steady_clock::now() - t0)
                           .count();
     if (std::getenv("MBUFO_NPU_DISPATCH_STATS") != nullptr) {
+      // per op kind: time inside Run() of every op of this step (transfers and
+      // the executor loop are the difference to the step total)
+      std::map<std::string, std::pair<double, std::uint64_t>> by_kind;
+      const auto after_ops = engine.placement().Entries();
+      double sum_ops = 0;
+      for (std::size_t k = 0; k < after_ops.size() && k < before_ops.size();
+           ++k) {
+        const double d = after_ops[k].ms - before_ops[k].ms;
+        auto& e = by_kind[after_ops[k].kind];
+        e.first += d;
+        e.second += after_ops[k].calls - before_ops[k].calls;
+        sum_ops += d;
+      }
+      for (const auto& [kind, v] : by_kind)
+        std::printf("[qwen-decode]   op %-12s %8.2f ms  %4llu calls\n",
+                    kind.c_str(), v.first, (unsigned long long)v.second);
+      std::printf("[qwen-decode]   ops total %.1f ms of %.0f ms step\n", sum_ops,
+                  ms);
       const auto& cs = runtime.quant()->session()->chain_stats();
       std::printf(
           "[qwen-decode]   dispatch stats: %llu chains, %llu dispatches, %llu "
