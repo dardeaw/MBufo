@@ -22,33 +22,11 @@
 #include <thread>
 #include <vector>
 
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 
 namespace mbufo::core::npu {
-
-/// fn(begin, end) over [0, n) split across up to 16 threads (serial when small).
-template <class F>
-inline void ParFor(std::size_t n, F&& fn, std::size_t min_chunk = 64) {
-  const std::size_t hw = std::max<std::size_t>(
-      1, std::min<std::size_t>(16, std::thread::hardware_concurrency()));
-  const std::size_t nt = std::min(hw, (n + min_chunk - 1) / min_chunk);
-  if (nt <= 1) {
-    fn(std::size_t{0}, n);
-    return;
-  }
-  std::vector<std::thread> th;
-  th.reserve(nt - 1);
-  const std::size_t per = (n + nt - 1) / nt;
-  for (std::size_t t = 1; t < nt; ++t) {
-    const std::size_t b = t * per, e = std::min(n, b + per);
-    if (b < e)
-      th.emplace_back([&fn, b, e] { fn(b, e); });
-  }
-  fn(std::size_t{0}, std::min(n, per));
-  for (auto& t : th)
-    t.join();
-}
 
 struct Conv2dWeights {
   QuantWeightMatrix qm;
