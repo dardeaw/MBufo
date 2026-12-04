@@ -33,3 +33,9 @@ this file is fixed yet unless a line says so. Add new items at the bottom of the
 
 ## 16. 28-layer decode is dispatch-bound (2026-12-04, supersedes the streaming-thrash note)
 - With one buffer per weight matrix the full 28 layers plus LM head run resident: ~500 ms/token (Q8 and Q4 alike, so weight bandwidth is not the limit; ~18 ms per layer, 8 layers ~150 ms). Streaming at a 300 MiB budget was ~620 ms. The cost is xclbin switches and per-block dispatches per layer: this is the work item behind roadmap step 2 (fewer-column nonlinear xclbins, batching, one-chain-per-layer).
+
+## 17. 切換成本診斷與「縮欄」實驗（2026-12-04）
+- 工具：`HrxSession::chain_stats()`（鏈數、派發數、相鄰派發換 kernel 次數、等鏈時間）；`npu_graph_models_test qwen-decode` 設 `MBUFO_NPU_DISPATCH_STATS=1` 會逐步印出。Qwen3-0.6B 28 層單 token 解碼：431 條鏈、1372 次派發、635 次 kernel 名稱切換（其中 pitch4/sum 與 GEMM 同一 xclbin，不算換映像），等鏈 460 ms / 580 ms。每層約 12 次真正的 xclbin 切換（rms、GEMM、rms128、rope、flash、GEMM、rms、GEMM、silu、mul、GEMM），單次約 0.8 ms。
+- **縮欄實驗（`tools/bench/npu_cols_probe.cpp`，`silu_c{1,2,4,8}`）**：silu 單獨跑 1 欄 125 µs、2 欄 100 µs、4 欄 95 µs、8 欄 88 µs；與 4 欄 GEMM 交替一個循環（2 次切換）1 欄 1.75 ms、2 欄 1.74 ms、4 欄 1.92 ms、8 欄 2.12 ms。**縮欄只省約 0.2 ms/循環，驅動並不會讓不同映像的 context 並存**，結論：縮欄不是解法。
+- 能真正消除切換的只有「同一個硬體映像」：映像位元組相同、只換指令串流（P1b 的 pitch4/sum 已證明 0.1 ms 級）。設計草案（Overlay xclbin）：8 欄陣列中，欄 0–3 放現有 GEMM 核心，欄 4–7 放一個以 opcode（資料首元素）分派的逐元素核心（silu、mul、rms、rope… 連結進同一 core ELF，需檢查 16 KB 程式記憶體），每種運算只是不同的指令串流。flash attention 另有映像，仍需一次切換/層。預期每層真切換從 ~12 降到 ~2–3。工作量 XL、風險高（IRON 多程式合併、opcode 傳遞），尚未開工。
+- 較便宜的局部做法：融合 SiLU·mul（省 1 切換/層，約 4%）、QK-norm+RoPE（省 1/層）；批次（多請求列拼接）可攤平 Linear/norm/激活的切換，但 attention 的序列長度在程式載入時固定，需同長度分桶，尚未評估。
