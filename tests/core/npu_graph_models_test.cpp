@@ -789,14 +789,15 @@ int QwenDecode(const std::string& gguf) {
     std::cerr << "prefill failed: " << err << "\n";
     return 2;
   }
-  int bad = 0;
+  int bad = 0, dev_bad = 0;
   double worst = 1;
   for (int step = 0; step < 6; ++step) {
     const std::uint32_t next = argmax(lg);
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> dec;
+    std::uint32_t dev_token = 0;
     const std::uint32_t one[1] = {next};
-    if (!engine.Step(one, ids.size(), &dec, &err)) {
+    if (!engine.StepToken(one, ids.size(), &dev_token, &dec, &err)) {
       std::cerr << "decode failed: " << err << "\n";
       return 2;
     }
@@ -823,6 +824,11 @@ int QwenDecode(const std::string& gguf) {
         "[qwen-decode] step %d pos=%zu token=%u decode %.0f ms, logits cos vs "
         "full prefill %.5f, next token %s\n",
         step, ids.size() - 1, next, ms, cs, same ? "same" : "DIFFERENT");
+    if (dev_token != argmax(dec)) {
+      ++dev_bad;
+      std::printf("[qwen-decode] device argmax %u != host argmax %u\n",
+                  dev_token, argmax(dec));
+    }
     worst = std::min(worst, cs);
     bad += same ? 0 : 1;
     lg = full;

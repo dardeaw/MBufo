@@ -181,6 +181,12 @@ public:
                               NpuDeviceMatrix* m, std::string* error) {
     return EnsureMatrix(rows, cols, m, error);
   }
+  /// Index of the first maximum over row 0 of a device matrix (one core, scalar
+  /// scan of every 1024-column slice; kernel `argmax_dev_bf16_<cols_pad>`,
+  /// built by e26_argmax_export.py with ARGMAX_LAYOUT=device).
+  [[nodiscard]] bool ArgMax(const NpuDeviceMatrix& m, std::uint32_t* index,
+                            std::string* error);
+  [[nodiscard]] bool HasArgMax(std::size_t cols) const;
   /// Raw bf16 copy of rows between device matrices of the same width (data
   /// movement only, no arithmetic).
   [[nodiscard]] bool CopyRows(const NpuDeviceMatrix& src, std::size_t src_row0,
@@ -223,6 +229,7 @@ private:
   bool act_ready_[4] = {false, false, false, false};
   bool ln_ready_{false};
   bool ln_affine_ready_{false};
+  std::unique_ptr<hrx::ext::bo> argmax_state_;
   bool rms_ready_{false};
   bool rms128_ready_{false};
   bool rope128_ready_{false};
