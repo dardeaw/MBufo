@@ -1728,14 +1728,14 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       let modelsSumMib = 0;
       const models = stateModels.models || [];
       models.forEach(m => {
-        modelsSumMib += (m.file_size_mib || m.estimated_resident_mib || 2048);
+        modelsSumMib += (m.estimated_resident_mib || m.file_size_mib || 2048);
       });
 
       const usedTotalMib = Math.max(0, totalMib - availMib);
       const scaleDenom = Math.max(totalMib, modelsSumMib + availMib);
 
       models.forEach((m, idx) => {
-        const est = m.file_size_mib || m.estimated_resident_mib || 2048;
+        const est = m.estimated_resident_mib || m.file_size_mib || 2048;
         const pct = Math.max(1.5, Math.min(100, (est / scaleDenom) * 100));
         const be = backendOf(m);
         const color = be === 'NPU' ? NPU_COLOR : GPU_COLOR;
@@ -1909,7 +1909,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         if (m.ready && !m.sidecar) badges.push(`<span class="badge badge-green">READY</span>`);
         badges.push(renderCapabilityBadges(m.capabilities || []));
         if (!m.sidecar) badges.push(`<span class="badge">CTX: ${(m.context_length / 1024).toFixed(0)}K</span>`);
-        badges.push(`<span class="badge">~${fmtGiB(m.file_size_mib || m.estimated_resident_mib)}</span>`);
+        badges.push(`<span class="badge">~${fmtGiB(m.estimated_resident_mib || m.file_size_mib)}</span>`);
 
         const slotsHtml = (m.sessions || []).map(s => {
           const cls = s.busy ? 'slot-pill busy' : 'slot-pill';
@@ -2017,7 +2017,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const item = document.createElement('div');
         item.className = 'cat-item';
         item.onmouseenter = () => {
-          previewModel = { name: m.id_suggestion, estMib: (m.size_mib || 0) + 512 };
+          previewModel = { name: m.id_suggestion, estMib: (m.estimated_resident_mib || m.size_mib || 0) };
           renderMemoryBar();
         };
         item.onmouseleave = () => {
@@ -2035,7 +2035,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           badges.push(renderBackendBadge(m));
         }
         badges.push(renderCapabilityBadges(m.capabilities || []));
-        badges.push(`<span class="badge">${fmtGiB(m.size_mib)}</span>`);
+        badges.push(`<span class="badge">~${fmtGiB(m.estimated_resident_mib || m.size_mib)} VRAM</span>`);
         if (m.shards > 1) badges.push(`<span class="badge">${m.shards} shards</span>`);
         if (isLoaded) badges.push(`<span class="badge badge-green">LOADED</span>`);
         if (m.sidecar) {
@@ -2359,7 +2359,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         backend: loaded.backend || (cat && cat.backend) || 'gpu',
         sidecar: !!loaded.sidecar,
         task: loaded.task || (cat && cat.task) || 'chat',
-        size_mib: loaded.file_size_mib || (cat && cat.size_mib) || 4096,
+        size_mib: loaded.estimated_resident_mib || loaded.file_size_mib || (cat && (cat.estimated_resident_mib || cat.size_mib)) || 4096,
         default_port: loaded.sidecar_port || (cat && cat.default_port) || 0,
         endpoint: loaded.endpoint || (cat && cat.endpoint) || '',
         supports_yarn: (cat && cat.supports_yarn) || !!loaded.enable_yarn || ((loaded.context_length || 0) > 262144),
@@ -2456,7 +2456,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         backend: item.device || (cat && cat.backend) || 'gpu',
         sidecar: !!(item.sidecar || (cat && cat.sidecar)),
         task: item.task || (cat && cat.task) || 'chat',
-        size_mib: (cat && cat.size_mib) || 4096,
+        size_mib: (cat && (cat.estimated_resident_mib || cat.size_mib)) || 4096,
         default_port: (cat && cat.default_port) || 0,
         endpoint: (cat && cat.endpoint) || '',
         supports_yarn: (cat && cat.supports_yarn) || !!item.enable_yarn || ((item.max_context || 0) > 262144),
