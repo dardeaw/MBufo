@@ -409,11 +409,44 @@ bool NpuQuantGemmEngine::MaterializeBlocks(QuantWeightMatrix* out,
   return true;
 }
 
+bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
+                                      std::string* error) {
+  if (!ready_ || session_ == nullptr) {
+    if (error != nullptr)
+      *error = "NpuQuantGemmEngine not initialized";
+    return false;
+  }
+  for (auto& blk : w->blocks) {
+    if (blk.bo)
+      continue;
+    if (blk.host_bytes.empty()) {
+      if (error != nullptr)
+        *error = "UploadBlocks: weight has no host copy to stream from";
+      return false;
+    }
+    blk.bo = session_->AllocBo(blk.host_bytes.size(), error);
+    if (!blk.bo) {
+      DropBlocks(w);
+      return false;
+    }
+    std::memcpy(blk.bo->map<void*>(), blk.host_bytes.data(),
+                blk.host_bytes.size());
+    blk.bo->flush();
+  }
+  return true;
+}
+
+void NpuQuantGemmEngine::DropBlocks(QuantWeightMatrix* w) noexcept {
+  for (auto& blk : w->blocks)
+    blk.bo.reset();
+}
+
 bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
                                       std::size_t N, NpuQuantMode mode,
                                       bool make_bo_resident,
                                       QuantWeightMatrix* out,
-                                      std::string* error, bool force_1024_blocks) {
+                                      std::string* error,
+                                      bool force_1024_blocks) {
   if (out == nullptr || w_kn == nullptr)
     return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {
@@ -486,7 +519,8 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
                                       std::size_t K, NpuQuantMode mode,
                                       bool make_bo_resident,
                                       QuantWeightMatrix* out,
-                                      std::string* error, bool force_1024_blocks) {
+                                      std::string* error,
+                                      bool force_1024_blocks) {
   if (out == nullptr || w_nk == nullptr)
     return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {
@@ -547,12 +581,10 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
   return MaterializeBlocks(out, make_bo_resident, error);
 }
 
-bool NpuQuantGemmEngine::PackMatrixBf16NK(const std::uint16_t* w_bf16_nk,
-                                          std::size_t N, std::size_t K,
-                                          NpuQuantMode mode,
-                                          bool make_bo_resident,
-                                          QuantWeightMatrix* out,
-                                          std::string* error, bool force_1024_blocks) {
+bool NpuQuantGemmEngine::PackMatrixBf16NK(
+    const std::uint16_t* w_bf16_nk, std::size_t N, std::size_t K,
+    NpuQuantMode mode, bool make_bo_resident, QuantWeightMatrix* out,
+    std::string* error, bool force_1024_blocks) {
   if (out == nullptr || w_bf16_nk == nullptr)
     return false;
   if (K == 0 || N == 0 || (K % 256u != 0u) || (N % 256u != 0u)) {

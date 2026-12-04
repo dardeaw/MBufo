@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <vector>
@@ -43,7 +44,43 @@ bool HrxNpuRuntime::Init(std::string* error) {
   }
   gemm_ = std::move(g);
   pool_ = std::make_shared<Pool>();
+  if (const char* mb = std::getenv("MBUFO_NPU_WEIGHT_BUDGET_MIB"))
+    weight_budget_ = std::strtoull(mb, nullptr, 10) << 20;
   return true;
+}
+
+bool HrxNpuRuntime::EnsureWeight(QuantWeightMatrix* w, std::string* error) {
+  for (auto it = weight_lru_.begin(); it != weight_lru_.end(); ++it) {
+    if (it->first == w) {
+      weight_lru_.splice(weight_lru_.begin(), weight_lru_, it);
+      return true;
+    }
+  }
+  std::uint64_t bytes = 0;
+  for (const auto& b : w->blocks)
+    bytes += b.host_bytes.size();
+  while (!weight_lru_.empty() && weight_used_ + bytes > weight_budget_) {
+    auto& victim = weight_lru_.back();
+    NpuQuantGemmEngine::DropBlocks(victim.first);
+    weight_used_ -= victim.second;
+    weight_lru_.pop_back();
+  }
+  if (!quant_->UploadBlocks(w, error))
+    return false;
+  weight_lru_.emplace_front(w, bytes);
+  weight_used_ += bytes;
+  ++weight_uploads_;
+  return true;
+}
+
+void HrxNpuRuntime::ForgetWeight(QuantWeightMatrix* w) noexcept {
+  for (auto it = weight_lru_.begin(); it != weight_lru_.end(); ++it) {
+    if (it->first == w) {
+      weight_used_ -= it->second;
+      weight_lru_.erase(it);
+      return;
+    }
+  }
 }
 
 NpuDeviceFlash* HrxNpuRuntime::Flash(std::size_t head_dim, bool causal,
@@ -183,8 +220,10 @@ public:
     }
     std::vector<float> rounded(w.data, w.data + w.rows * w.cols);
     graph::RoundBfp16Ebs8NK(rounded.data(), w.rows, w.cols);
+    streaming_ = rt_->weight_budget() > 0;
     if (!rt_->quant()->PackMatrixNK(rounded.data(), w.rows, w.cols,
-                                    NpuQuantMode::kQ8Bfp16, true, &packed_, e,
+                                    NpuQuantMode::kQ8Bfp16, !streaming_,
+                                    &packed_, e,
                                     /*force_1024_blocks=*/true))
       return false;
     if (s.weights.size() > 1) {
@@ -212,6 +251,8 @@ public:
                          : nullptr;
     if (r != nullptr && (r->rows != x->rows || r->cols != packed_.N))
       return Fail(e, "linear: residual shape mismatch");
+    if (streaming_ && !rt_->EnsureWeight(&packed_, e))
+      return false;
     auto c = rt_->Acquire(x->rows, packed_.N, e);
     if (c == nullptr)
       return false;
@@ -229,11 +270,14 @@ public:
   }
 
   void Release() override {
+    if (rt_ != nullptr)
+      rt_->ForgetWeight(&packed_);
     packed_ = QuantWeightMatrix{};
     bias_ = NpuDeviceBias{};
   }
 
 private:
+  bool streaming_{false};
   HrxNpuRuntime* rt_{nullptr};
   QuantWeightMatrix packed_;
   NpuDeviceBias bias_;

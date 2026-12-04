@@ -10,6 +10,7 @@
 //         (legal only under PlacementPolicy::kAllowHost; each one is a line in
 //         the placement report until it has a device kernel)
 
+#include <list>
 #include <map>
 #include <memory>
 #include <string>
@@ -51,8 +52,23 @@ public:
                                                          std::size_t cols,
                                                          std::string* error);
 
+  /// Weight streaming. With a budget (bytes; env MBUFO_NPU_WEIGHT_BUDGET_MIB at
+  /// Init, or `SetWeightBudget`) linear weights stay on the host and are
+  /// uploaded on first use, least-recently-used ones dropped to stay within it.
+  void SetWeightBudget(std::uint64_t bytes) noexcept { weight_budget_ = bytes; }
+  [[nodiscard]] std::uint64_t weight_budget() const noexcept {
+    return weight_budget_;
+  }
+  [[nodiscard]] bool EnsureWeight(QuantWeightMatrix* w, std::string* error);
+  void ForgetWeight(QuantWeightMatrix* w) noexcept;
+  [[nodiscard]] std::uint64_t weight_uploads() const noexcept {
+    return weight_uploads_;
+  }
+
 private:
   struct Pool;
+  std::uint64_t weight_budget_{0}, weight_used_{0}, weight_uploads_{0};
+  std::list<std::pair<QuantWeightMatrix*, std::uint64_t>> weight_lru_;
   std::shared_ptr<NpuQuantGemmEngine> quant_;
   std::unique_ptr<NpuDeviceGemm> gemm_;
   std::shared_ptr<Pool> pool_;
