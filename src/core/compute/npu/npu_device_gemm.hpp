@@ -144,10 +144,15 @@ public:
   [[nodiscard]] bool MakeRmsWeight(const float* w, NpuDeviceAffine* out,
                                    std::string* error,
                                    std::size_t count = 1024);
+  // `count` may be up to 4096 (cross-slice RMSNorm: weight spans the slices).
   [[nodiscard]] bool RmsNorm(const NpuDeviceMatrix& in,
                              const NpuDeviceAffine& weight,
                              NpuDeviceMatrix* out, double* npu_ms,
                              std::string* error, std::size_t width = 1024);
+  [[nodiscard]] bool RmsNormWide(const NpuDeviceMatrix& in,
+                                 const NpuDeviceAffine& weight,
+                                 NpuDeviceMatrix* out, double* npu_ms,
+                                 std::string* error, std::size_t width);
   [[nodiscard]] bool Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
                          NpuDeviceMatrix* out, double* npu_ms,
                          std::string* error);
@@ -161,7 +166,12 @@ public:
     return head_dim == 128 ? rope128_ready_ : head_dim == 64 && rope64_ready_;
   }
   [[nodiscard]] bool HasRmsNorm(std::size_t width = 1024) const noexcept {
-    return width == 1024 ? rms_ready_ : width == 128 && rms128_ready_;
+    if (width == 1024)
+      return rms_ready_;
+    if (width == 128)
+      return rms128_ready_;
+    return width % 1024 == 0 && width / 1024 >= 2 && width / 1024 <= 4 &&
+           rmsx_ready_[width / 1024 - 2];
   }
   [[nodiscard]] bool HasMul() const noexcept { return mul_ready_; }
   /// Other element-wise activations, each its own xclbin like GELU.
@@ -240,6 +250,7 @@ private:
   std::unique_ptr<hrx::ext::bo> argmax_state_, mean_scale_;
   bool rms_ready_{false};
   bool rms128_ready_{false};
+  bool rmsx_ready_[3]{false, false, false};  // cross-slice widths 2048..4096
   bool rope128_ready_{false};
   bool rope64_ready_{false};
   std::vector<std::unique_ptr<hrx::ext::bo>> rope_angles_;
