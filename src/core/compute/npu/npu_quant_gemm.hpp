@@ -24,8 +24,9 @@ namespace mbufo::core::npu {
 
 class NpuFlashAttention;
 
-/// Where the time of every Gemm went: `npu_ms` inside the kernel chains, the rest of `wall_ms` is
-/// host work (fp32 -> bf16 conversion of A, fp32 accumulation of the K blocks, weight staging).
+/// Where the time of every Gemm went: `npu_ms` inside the kernel chains, the
+/// rest of `wall_ms` is host work (fp32 -> bf16 conversion of A, fp32
+/// accumulation of the K blocks, weight staging).
 struct NpuGemmStats {
   std::uint64_t calls{0};
   double wall_ms{0.0};
@@ -54,22 +55,27 @@ enum class NpuQuantMode : std::uint8_t {
 
 /// Constants matching e10_quant_gemm.py.
 inline constexpr std::size_t kQuantGemmM = 64;
-inline constexpr std::size_t kQ8TileBytes = 64 * 64 * 9 / 8;             // 4608
-inline constexpr std::size_t kQ4TileBytes = 64 * 64 / 2 + 4 * (64 * 64 / 32);  // 2560
-inline constexpr std::size_t kQ8Block256Bytes = 16 * kQ8TileBytes;       // 73,728
-inline constexpr std::size_t kQ8Block1024Bytes = 256 * kQ8TileBytes;     // 1,179,648
-inline constexpr std::size_t kQ4Block256Bytes = 16 * kQ4TileBytes;       // 40,960
-inline constexpr std::size_t kQ4Block1024Bytes = 256 * kQ4TileBytes;     // 655,360
+inline constexpr std::size_t kQ8TileBytes = 64 * 64 * 9 / 8;  // 4608
+inline constexpr std::size_t kQ4TileBytes =
+    64 * 64 / 2 + 4 * (64 * 64 / 32);                               // 2560
+inline constexpr std::size_t kQ8Block256Bytes = 16 * kQ8TileBytes;  // 73,728
+inline constexpr std::size_t kQ8Block1024Bytes =
+    256 * kQ8TileBytes;                                             // 1,179,648
+inline constexpr std::size_t kQ4Block256Bytes = 16 * kQ4TileBytes;  // 40,960
+inline constexpr std::size_t kQ4Block1024Bytes = 256 * kQ4TileBytes;  // 655,360
 
-/// Pack one 64x64 tile (given as row-major W_kn[k * ld_n + n]) into Q8 bfp16ebs8 (4608B).
+/// Pack one 64x64 tile (given as row-major W_kn[k * ld_n + n]) into Q8
+/// bfp16ebs8 (4608B).
 void PackTileQ8Bfp16KN(const float* w_kn, std::size_t ld_n,
                        std::uint8_t* out_4608) noexcept;
 
-/// Pack one 64x64 tile (given as row-major W_kn[k * ld_n + n]) into Q4 q4nx (2560B).
+/// Pack one 64x64 tile (given as row-major W_kn[k * ld_n + n]) into Q4 q4nx
+/// (2560B).
 void PackTileQ4Q4nxKN(const float* w_kn, std::size_t ld_n,
                       std::uint8_t* out_2560) noexcept;
 
-/// Reference host dequantizer for one Q4 q4nx 64x64 tile back to float W_kn[64*64].
+/// Reference host dequantizer for one Q4 q4nx 64x64 tile back to float
+/// W_kn[64*64].
 void DequantTileQ4Q4nxToFloatKN(const std::uint8_t* in_2560,
                                 float* out_kn_64x64) noexcept;
 
@@ -83,7 +89,7 @@ struct QuantWeightBlock {
 
 struct QuantWeightMatrix {
   NpuQuantMode mode{NpuQuantMode::kQ8Bfp16};
-  std::size_t K{0};   ///< Logical dimensions (what callers pass / receive).
+  std::size_t K{0};  ///< Logical dimensions (what callers pass / receive).
   std::size_t N{0};
   std::size_t Kp{0};  ///< Scheduled dimensions: K / N, or zero-padded up to a
   std::size_t Np{0};  ///< multiple of 1024 when that schedule is cheaper.
@@ -92,7 +98,7 @@ struct QuantWeightMatrix {
 };
 
 class NpuQuantGemmEngine {
- public:
+public:
   static constexpr std::size_t kMaxK1024Slices = 16;  // up to K = 16384
   static constexpr std::size_t kMaxK256Slices = 64;   // up to K = 16384
   static constexpr std::size_t kBatch1024 = 24;
@@ -111,27 +117,32 @@ class NpuQuantGemmEngine {
       std::string* error = nullptr);
 
   [[nodiscard]] bool ready() const noexcept { return ready_; }
-  [[nodiscard]] const std::string& kernel_dir() const noexcept { return kernel_dir_; }
+  [[nodiscard]] const std::string& kernel_dir() const noexcept {
+    return kernel_dir_;
+  }
   [[nodiscard]] const NpuGemmStats& stats() const noexcept { return stats_; }
   void ResetStats() noexcept { stats_ = NpuGemmStats{}; }
   [[nodiscard]] HrxSession* session() noexcept { return session_.get(); }
+
+  /// Weight streaming: copy a matrix packed with `make_bo_resident=false` into
+  /// device buffers (host bytes stay for a later re-upload) / free them again.
+  [[nodiscard]] bool UploadBlocks(QuantWeightMatrix* w, std::string* error);
+  static void DropBlocks(QuantWeightMatrix* w) noexcept;
 
   /// Quantize and pack row-major `W_kn[K, N]` (`C = A[M, K] @ W_kn[K, N]`).
   /// Requires `K % 256 == 0 && N % 256 == 0`.
   /// When `make_bo_resident == true`, allocates persistent HRX BOs per block.
   [[nodiscard]] bool PackMatrixKN(const float* w_kn, std::size_t K,
                                   std::size_t N, NpuQuantMode mode,
-                                  bool make_bo_resident,
-                                  QuantWeightMatrix* out,
+                                  bool make_bo_resident, QuantWeightMatrix* out,
                                   std::string* error = nullptr,
                                   bool force_1024_blocks = false);
 
-  /// Quantize and pack PyTorch/GGUF row-major `W_nk[N, K]` (`C = A[M, K] @ W_nk^T`).
-  /// Requires `K % 256 == 0 && N % 256 == 0`.
+  /// Quantize and pack PyTorch/GGUF row-major `W_nk[N, K]` (`C = A[M, K] @
+  /// W_nk^T`). Requires `K % 256 == 0 && N % 256 == 0`.
   [[nodiscard]] bool PackMatrixNK(const float* w_nk, std::size_t N,
                                   std::size_t K, NpuQuantMode mode,
-                                  bool make_bo_resident,
-                                  QuantWeightMatrix* out,
+                                  bool make_bo_resident, QuantWeightMatrix* out,
                                   std::string* error = nullptr,
                                   bool force_1024_blocks = false);
 
@@ -142,26 +153,28 @@ class NpuQuantGemmEngine {
                                       NpuQuantMode mode, bool make_bo_resident,
                                       QuantWeightMatrix* out,
                                       std::string* error = nullptr,
-                                  bool force_1024_blocks = false);
+                                      bool force_1024_blocks = false);
 
-  /// d=128 bidirectional multi-head attention on the NPU, q/k/v/ctx row-major [n, heads * 128]
-  /// fp32. False when no kernel bundle covers (n, heads); the caller uses the host. The bundle
-  /// directory is `flash_mha` next to the quantized-GEMM kernel directory.
+  /// d=128 bidirectional multi-head attention on the NPU, q/k/v/ctx row-major
+  /// [n, heads * 128] fp32. False when no kernel bundle covers (n, heads); the
+  /// caller uses the host. The bundle directory is `flash_mha` next to the
+  /// quantized-GEMM kernel directory.
   [[nodiscard]] bool FlashAttention(const float* q, const float* k,
                                     const float* v, std::size_t n,
                                     std::size_t heads, float* ctx,
                                     std::string* error = nullptr);
   [[nodiscard]] bool FlashAttentionSupports(std::size_t n, std::size_t heads);
 
-  /// Execute `C[M, N] = A[M, K] @ W[K, N]` (+ optional `bias[N]`) on NPU2 silicon.
-  /// Handles arbitrary `M >= 1` in 64-row chunks and accumulates K-blocks in FP32.
+  /// Execute `C[M, N] = A[M, K] @ W[K, N]` (+ optional `bias[N]`) on NPU2
+  /// silicon. Handles arbitrary `M >= 1` in 64-row chunks and accumulates
+  /// K-blocks in FP32.
   [[nodiscard]] bool Gemm(const float* A, std::size_t M,
                           const QuantWeightMatrix& W, float* C,
                           const float* bias = nullptr,
                           double* npu_ms_accum = nullptr,
                           std::string* error = nullptr);
 
- private:
+private:
   bool MaterializeBlocks(QuantWeightMatrix* out, bool make_bo_resident,
                          std::string* error);
 
@@ -177,8 +190,8 @@ class NpuQuantGemmEngine {
     std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo;
     std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo;
   };
-  std::array<WideKernel, 2> wide_{{{"q8_1024x1024_m128", 128, 80.0},
-                                   {"q8_1024x1024_m256", 256, 122.0}}};
+  std::array<WideKernel, 2> wide_{
+      {{"q8_1024x1024_m128", 128, 80.0}, {"q8_1024x1024_m256", 256, 122.0}}};
   std::string kernel_dir_;
   std::unique_ptr<HrxSession> session_;
   std::unique_ptr<NpuFlashAttention> flash_;

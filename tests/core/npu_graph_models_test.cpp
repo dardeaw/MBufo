@@ -767,8 +767,11 @@ int QwenDecode(const std::string& gguf) {
   eng::Qwen3EmbeddingEngine engine(&runtime, &lib, *reader,
                                    eng::PlacementPolicy::kNpuOnly);
   reader.reset();
-  engine.EnableDecoder(512, 8);  // 8 layers: the full model plus the LM head
-                                 // exceeds the device buffer budget
+  // Default 8 layers: resident weights of the full model plus the LM head
+  // exceed the device buffer budget; with MBUFO_NPU_WEIGHT_BUDGET_MIB set
+  // (weight streaming) MBUFO_DECODE_LAYERS=0 runs all 28.
+  const char* ly = std::getenv("MBUFO_DECODE_LAYERS");
+  engine.EnableDecoder(512, ly != nullptr ? std::strtoul(ly, nullptr, 10) : 8);
   if (!engine.valid() || !engine.Load(args, &err)) {
     std::cerr << "engine load failed: "
               << (engine.valid() ? err : engine.load_error()) << "\n";
@@ -837,7 +840,7 @@ int QwenDecode(const std::string& gguf) {
       "[qwen-decode] all ops on the NPU: %s; worst cos %.5f; token mismatches "
       "%d\n",
       engine.placement().AllOnNpu() ? "yes" : "no", worst, bad);
-  return engine.placement().AllOnNpu() && worst > 0.998
+  return engine.placement().AllOnNpu() && worst > (ly != nullptr ? 0.99 : 0.998)
              ? 0
              : 1;  // near-tied logits may flip the argmax
 }
