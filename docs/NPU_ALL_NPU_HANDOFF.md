@@ -79,7 +79,7 @@ production（8741）仍是舊版 binary，這幾天的改動**全部沒有上線
 **P0 量測基準（S）**
 - [x] GEMM 的 NPU 與 host 時間統計（本次完成，表在第 3 節）。
 - [ ] 每個模型的「每個 op 在哪個裝置」的完整報表（涵蓋 norm、RoPE、attention、激活、權重打包、取樣、前處理）。
-- [ ] 查清楚 ASR 音訊前端與編碼器、TTS codec 與聲碼器、FLUX 與 Z-Image 的 VAE、D3、Whisper 在服務上各自由哪個裝置算。**這是 P0 剩下最重要的一項，答案可能讓 P5 的工作量大幅增加。**
+- [x]（2026-12-04，程式碼閱讀，見第 5.5 節）查清楚 ASR 音訊前端與編碼器、TTS codec 與聲碼器、FLUX 與 Z-Image 的 VAE、D3、Whisper 在服務上各自由哪個裝置算。**這是 P0 剩下最重要的一項，答案可能讓 P5 的工作量大幅增加。**
 - [ ] 量 DiT 每次呼叫的權重讀取與打包時間（`DitNpuLinear::Run`）。
 
 **P1 GEMM 完全在裝置上（L，技術風險：中）**：詳見第 6 節。
@@ -95,7 +95,7 @@ RMSNorm、LayerNorm、RoPE（含部分 RoPE，H3 是 96/128）、GELU、SiLU、S
 |---|---|---|---|
 | 128 維、雙向、MHA | DiT、H3 | 已做，待實跑驗證 | S（整合） |
 | 128 維、因果、GQA | Qwen3 TE、embedding、reranker、ASR thinker、TTS talker | 沒有；要把對角線遮罩加回去（`mha_d128.cc` 拿掉了） | L |
-| 64 維、雙向 | ASR 音訊編碼器、bge | 廠商版是 d=64 因果，要改雙向 | M |
+| 64 維、雙向 | ASR 音訊編碼器、bge | 已做（`flash_dev_d64_h16_p512..2048`，bge-m3 commit 78a20ff2 跑通）；ASR 編碼器尚未接 | S（整合） |
 | 256 與 512 維、滑動視窗 | EmbeddingGemma 2 | 沒有；L1 放不下 | XL |
 | 解碼加 KV cache | 所有 LLM 類解碼 | 沒有；KV cache 要常駐裝置，受權重頻寬限制 | XL |
 
@@ -329,3 +329,17 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
 - `HrxNpuRuntime::SetWeightBudget` / 環境變數 `MBUFO_NPU_WEIGHT_BUDGET_MIB`：Linear 權重只留在主機（`PackMatrixNK(make_bo_resident=false)`），首次使用才 `NpuQuantGemmEngine::UploadBlocks`，超出預算時 LRU 丟棄（`DropBlocks`）。0 = 舊行為（全常駐）。
 - 驗證：Qwen3-Embedding-0.6B 全 28 層 + LM head 解碼（預算 300 MiB，`MBUFO_DECODE_LAYERS=0`）全 NPU 通過，logits cos ≥ 0.9938（對全序列 prefill），約 620 ms/token（每步重傳權重，預算遠小於模型）。
 - 待辦：Q4 裝置路徑（`NpuDeviceGemm::Run` 目前僅 Q8；Q4 只有 M=64 核，缺 m128/m256/sum 變體）、串流預取（以 DMA 與運算重疊）、更大預算/層級預取以降 620 ms/token。已列入 NPU_PERF_BACKLOG。
+
+## 5.5 P0 裝置歸屬盤點（2026-12-04，來自程式碼閱讀，未做執行期量測）
+
+| 模型／元件 | 現在由誰算 | 證據 | 對 P5 的意義 |
+|---|---|---|---|
+| Qwen3-ASR 音訊前端（STFT、128 bin Slaney mel、log 縮放） | CPU | `src/models/qwen3_asr/audio.cpp` | 前端要在 NPU 做就得新做 FFT/mel 核（XL 的一部分）；先留 CPU 屬 I/O 前處理，可接受 |
+| Qwen3-ASR 音訊編碼器（conv、attention、Linear）與文字解碼器 | GPU（HIP + hipBLAS） | `qwen3_asr/hip/*`；`qwen3_asr/npu/router.hpp` 只有 25 行的接縫 | conv 要新核；64 維雙向 attention 已有（接整合即可）；文字解碼器可走 Qwen3 解碼引擎（已驗證） |
+| Qwen3-TTS talker、codec、聲碼器、speaker encoder | GPU（HIP） | `qwen3_tts/hip/*`；`qwen3_tts/npu/router.hpp` 25 行 | talker 與 Qwen3 解碼同型；codec/聲碼器為卷積，缺核 |
+| Z-Image / FLUX 文字編碼器與 DiT | NPU（舊路徑：每次呼叫從磁碟讀權重重新打包） | `zimage_dit_npu.cpp`、`flux_dit_npu.cpp`、`npu_quant_models.cpp` | 這是 backlog 的「DiT 權重重複讀取」；Qwen3-4B 文字編碼器要等 Q4 與串流 |
+| Z-Image / FLUX VAE | 實質不在 NPU：`npu_quant_models.cpp` 只是試跑（conv_in 取中心 tap 在主機算、mid-block attention 的 Linear 走 NPU），完整 VAE 解碼在 GPU 路徑 | `npu_quant_models.cpp:1505` 附近、`image_npu/router.hpp`（註明 DiT 仍在 GPU，等 P4/P5） | VAE 卷積是真工作量（XL），尚未評估 IRON 卷積核 |
+| D3、Whisper | 不在本行程：由 flm（FastFlowLM）sidecar 以 `D3-*-NPU2` 等現成 NPU 權重提供 | `d3_decide/d3_config.hpp`、`cli/serve/npu_sidecar_*`、`npu_lane.hpp` | 已經是 NPU，但不是我們的核；是否要換成自家引擎屬決策，不列入 P5 必做 |
+| H3 | GPU（`src/models/minimax_h3/`） | 目錄內容 | 照舊，P6 |
+
+結論：ASR/TTS 的算力都在 GPU，要全 NPU 得補 conv、STFT/mel 與（TTS 的）聲碼器核，這是 P5 最大的工作量；D3/Whisper 已經由 sidecar 在 NPU 上，可不動。
