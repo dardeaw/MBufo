@@ -40,7 +40,14 @@ ATTN_VARIANTS = [f"attn_p{n}" for n in ATTN_PADS]
 # pf_*: head_dim 64 (32-key objects); pg_*: head_dim 128 GQA 16/8, causal (16-key objects), (query blocks, keys, head_dim / 64)
 PF_VARIANTS = {"pf_p64": (1, 64, 1), "pf_p128": (2, 128, 1), "pf_p256": (4, 256, 1), "pf_p512": (4, 512, 1),
                "pg_p64": (1, 64, 2), "pg_p128": (2, 128, 2), "pg_p256": (2, 256, 2), "pg_p256b": (2, 256, 2)}
-PF_QBASE = {"pg_p256b": 2}   # first query block of the dispatch (causal mask position)
+# ph<pass>_*: 32 q heads / 8 kv heads (Qwen3-4B): pass 0 = q heads 0..15 (kv 0..3), pass 1 = q heads 16..31 (kv 4..7);
+# the engine hands each pass the matching two Q / O slices, only the kv head of local head h differs: h // 4 + 4 * pass
+PF_KV = {}   # variant -> (q heads per kv head, first kv head)
+for _ps in range(2):
+    for _nm, _v in (("p64", (1, 64, 2)), ("p128", (2, 128, 2)), ("p256", (2, 256, 2)), ("p256b", (2, 256, 2))):
+        PF_VARIANTS[f"ph{_ps}_{_nm}"] = _v
+        PF_KV[f"ph{_ps}_{_nm}"] = (4, 4 * _ps)
+PF_QBASE = {"pg_p256b": 2, "ph0_p256b": 2, "ph1_p256b": 2}   # first query block of the dispatch (causal mask position)
 KV_TOK = 4096   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
 GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4", "gemm_wn8"]
 WN_G = 8   # N blocks of 1024 per dispatch in the wide-N variant (LM head)
@@ -378,7 +385,7 @@ def build(variant: str, m_blocks: int = 1):
                         if PF_ND == 1:
                             tap_kv = TensorAccessPattern([PF_B_BYTES], h * 128, [PF_NKB, 2, 36, 128], [32 * 2048, PF_V_B, 2048, 1])
                         else:   # kv head h // 2: 256 bytes per key row, 18 rows per object (16 keys + 2 ignored)
-                            tap_kv = TensorAccessPattern([PF_B_BYTES], (h // 2) * 256, [PF_NKB, 2, 18, 256], [16 * 2048, PF_V_B, 2048, 1])
+                            tap_kv = TensorAccessPattern([PF_B_BYTES], (h // PF_KV.get(variant, (2, 0))[0] + PF_KV.get(variant, (2, 0))[1]) * 256, [PF_NKB, 2, 18, 256], [16 * 2048, PF_V_B, 2048, 1])
                         bhs[c].fill(B_t, tap=tap_kv, group=tg)
                     for pr in range(2):
                         if PF_ND == 1:
@@ -608,7 +615,7 @@ def pg_test(rng, out, name, n_valid, causal, qoff=0):
     print(f"{name}: {(time.perf_counter() - t0) * 100:.2f} ms per dispatch (incl. host overhead)", flush=True)
     ref = np.zeros((SQ, 2048), dtype=np.float32)
     for h in range(16):
-        kv = h // 2
+        kv = h // PF_KV.get(name, (2, 0))[0] + PF_KV.get(name, (2, 0))[1]
         qh = q[:, h * 128:(h + 1) * 128].astype(np.float32)
         kh = Kc[:n_valid, kv * 128:(kv + 1) * 128].astype(np.float32)
         vh = Vc[:n_valid, kv * 128:(kv + 1) * 128].astype(np.float32)

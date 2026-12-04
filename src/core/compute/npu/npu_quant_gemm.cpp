@@ -411,7 +411,10 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
         return false;
     }
     // head_dim 128 GQA (Qwen3 encoders), causal
-    for (const char* nm : {"pg_p64", "pg_p128", "pg_p256", "pg_p256b"}) {
+    for (const char* nm :
+         {"pg_p64", "pg_p128", "pg_p256", "pg_p256b", "ph0_p64", "ph0_p128",
+          "ph0_p256", "ph0_p256b", "ph1_p64", "ph1_p128", "ph1_p256",
+          "ph1_p256b"}) {
       const std::string name = nm;
       const std::string ins = std::string(od) + "/ovl_" + name + ".insts.bin";
       if (!std::filesystem::exists(ins))

@@ -488,8 +488,11 @@ public:
     // head_dim 128, 16 q / 8 kv heads (Qwen3 encoders), causal or not, up to
     // 256 tokens (variants pg_p*, 16-key objects)
     pg_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 128 &&
-          heads_ == 16 && kv == 8 && sess_->HasIronKernel("pg_p64") &&
-          sess_->HasIronKernel("pg_p256b") &&
+          (heads_ == 16 ||
+           (heads_ == 32 && std::getenv("MBUFO_NPU_PH") != nullptr)) &&
+          kv == 8 &&
+          sess_->HasIronKernel(heads_ == 16 ? "pg_p64" : "ph0_p64") &&
+          sess_->HasIronKernel(heads_ == 16 ? "pg_p256b" : "ph1_p256b") &&
           std::getenv("MBUFO_NPU_NO_OVL_PF") == nullptr;
     if (pf_ || pg_) {
       arena_ = sess_->AllocBo(kPfBytes, e);
@@ -518,7 +521,7 @@ public:
           q->rows <= 64 ? 64 : q->rows <= 128 ? 128 : q->rows <= 256 ? 256 : 512;
       const std::size_t chunks = (pad + 255) / 256;
       constexpr std::size_t kBlk = NpuDeviceMatrix::kBlockBytes;
-      if (qm->cols_pad == (pg_ ? 2048 : 1024) && km->cols_pad == 1024 &&
+      if (qm->cols_pad == (pg_ ? heads_ * 128 : 1024) && km->cols_pad == 1024 &&
           vm->cols_pad == 1024 && qm->rows_pad >= pad &&
           km->rows_pad >= pad && vm->rows_pad >= pad) {
         auto o = rt_->Acquire(q->rows, q->cols, e);
@@ -565,17 +568,24 @@ public:
           if (pg_) {
             const std::size_t nqb = pad <= 64 ? 1 : 2;
             const std::size_t bytes = kBlk + nqb * 64 * 2048;
-            for (std::size_t d = 0; d < (pad <= 128 ? 1u : 2u); ++d) {
-              const std::string name =
-                  pad == 64 ? "pg_p64"
-                            : pad == 128 ? "pg_p128"
-                                         : (d == 0 ? "pg_p256" : "pg_p256b");
-              chain.push_back(
-                  {name,
-                   {view(*qm->bo, bytes, qm->BlockOffset(0, 0) + d * 128 * 2048),
-                    arena_.get(),
-                    view(*o->bo, bytes, o->BlockOffset(0, 0) + d * 128 * 2048)}});
-            }
+            const std::size_t passes = heads_ / 16;   // 32 heads: two 16-head passes
+            for (std::size_t ps = 0; ps < passes; ++ps)
+              for (std::size_t d = 0; d < (pad <= 128 ? 1u : 2u); ++d) {
+                const std::string sfx =
+                    pad == 64 ? "p64"
+                              : pad == 128 ? "p128"
+                                           : (d == 0 ? "p256" : "p256b");
+                const std::string name =
+                    heads_ == 16 ? "pg_" + sfx
+                                 : "ph" + std::to_string(ps) + "_" + sfx;
+                chain.push_back(
+                    {name,
+                     {view(*qm->bo, bytes,
+                           qm->BlockOffset(0, 2 * ps) + d * 128 * 2048),
+                      arena_.get(),
+                      view(*o->bo, bytes,
+                           o->BlockOffset(0, 2 * ps) + d * 128 * 2048)}});
+              }
           }
           for (std::size_t c = 0; c < (pg_ ? 0 : chunks); ++c) {
             const std::size_t rows = std::min<std::size_t>(pad, 256);
