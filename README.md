@@ -37,7 +37,7 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 | --- | --- | --- |
 | **Instant Response** | **Short-request TTFT 0.7 s** | An anti-starvation fairness scheduler guarantees that short queries arriving during massive 250K-token prefill batches begin generating in 0.7 seconds with bit-exact greedy outputs. |
 | **Memory Efficiency** | **KV memory cut by ~50%** | The Blocked-Q8 cache holds a 262,144-token session in just 3.42 GB (compared to 6.44 GB for F16), with 4-bit value/key options reaching down to 1.81 GB. |
-| **Unified Serving** | **20 GGUF model families** (+4 safetensors: ASR, TTS, image, audiovisual) | A single HTTP port dynamically hosts and routes chat models, MoE, embeddings, and cross-encoders with zero-downtime hot swapping. |
+| **Unified Serving** | **21 GGUF model families** (+4 safetensors: ASR, TTS, image, audiovisual) | A single HTTP port dynamically hosts and routes chat models, MoE, embeddings, and cross-encoders with zero-downtime hot swapping. |
 
 > Figures in §1 and §2 other than the llama.cpp comparison (mixed batch, fairness, the engine comparison under load, int8 WMMA) come from earlier releases and are documented in `docs/MIXED_BATCH.md` and `docs/KV-V4.md`. The llama.cpp comparison and the Benchmarks section were measured again for this release. The Flash-Next Q8 KV prefill figures (v0.41.2: about 1,611–1,669 tok/s) come from that release's CHANGELOG entry and were not re-measured for this README.
 
@@ -207,13 +207,14 @@ Notes:
 
 ### Supported Model Families
 
-A single HTTP port hosts and routes across all supported families — 20 GGUF families and 4 safetensors families (ASR, TTS, image, audiovisual) first, then 9 NPU entries below the separator line:
+A single HTTP port hosts and routes across all supported families — 21 GGUF families and 4 safetensors families (ASR, TTS, image, audiovisual) first, then 9 NPU entries below the separator line:
 
 Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md).
 
 | Model | Parameters | Speculative Draft | Architecture Highlights |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next** (Primary) | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL, Blocked-Q8 KV |
+| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_XL / UD-Q4_K_M + BF16 Vision, Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (inc. Q8) | Dense + MoE paths; UD-Q4_K_XL recommended |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 mirror) | Native tool use, SWA shared Q8 layers |
 | **Gemma 4 E4B / E2B** | 4B / 2B effective (per-layer embeddings) | — | Q4_0 QAT; PLE (Q6_K gather), shared-KV layers, 8 heads x d256/d512, WMMA large-head prefill |
@@ -395,6 +396,15 @@ Conditions (re-measured for this release, through the HTTP server): cold KV (uni
 | JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | **64.2** |
 | Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | **52.7** |
 | Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | **81.7** |
+
+### Qwen4-35B-A3B (gfx1151 Strix Halo, F16 KV, `-j 1`, `-c 262144`, MTP, `think` off)
+
+| Metric | Qwen4-35B-A3B `UD-Q4_K_XL` | Qwen4-35B-A3B `UD-Q4_K_M` |
+|---|---:|---:|
+| `mbufo bench` `pp512` / `pp2048` / `tg128` (t/s) | 1734.2 / 1861.9 / 87.1 | 1748.2 / 1909.7 / 79.5 |
+| HTTP Prefill 1.3K / 5.2K / 20.8K / 41.5K / 83K / 162K (tok/s) | 1554 / 1585 / 1547 / 1468 / 1402 / 1352 | 1410 / 1466 / 1462 / 1445 / 1560 / 1618 |
+| HTTP Decode Prose (`0.4`) / Fib (`0.4`) / JSON (`0`) / Code (`0`) / Repetitive (`0`) | 52.3 / 51.5 / 82.5 / 84.8 / 162.4 | 57.8 / 57.5 / 92.6 / 101.2 / 186.8 |
+| `tool_ladder.py` (`0..32K`) | **18/18 PASS** | **18/18 PASS** |
 
 ### Agentic Suite (agent_bench_v2 sandboxed tasks)
 
