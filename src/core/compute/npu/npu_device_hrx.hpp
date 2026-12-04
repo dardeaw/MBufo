@@ -98,6 +98,18 @@ public:
           steps,
       std::string* error);
 
+  /// Deferred submission: while `SetDeferred(true)`, RunKernelChain only
+  /// records its dispatches into the stream (flushed every few dispatches so
+  /// the device runs while the host keeps building) and returns at once.
+  /// `FlushPending` submits and waits for everything recorded; every other
+  /// synchronous entry point (RunKernelSync, a non-deferred chain, Sync,
+  /// AllocBo-free paths that call it) flushes first. Host reads/writes of a BO
+  /// a pending dispatch uses must be preceded by FlushPending.
+  void SetDeferred(bool on) noexcept { defer_ok_ = on; }
+  [[nodiscard]] bool deferred() const noexcept { return defer_ok_; }
+  [[nodiscard]] bool has_pending() const noexcept { return !pending_.empty(); }
+  bool FlushPending(std::string* error);
+
   /// Dispatch accounting (a diagnostic for the perf backlog): chains executed,
   /// kernel dispatches, how often consecutive dispatches used different
   /// kernels (a different xclbin means a hardware-context switch), and the wall
@@ -128,6 +140,9 @@ public:
 
 private:
   ChainStats chain_stats_;
+  bool defer_ok_{false};
+  std::vector<hrx::run> pending_;
+  std::size_t unflushed_{0};
   std::string last_kernel_;
   std::uint64_t allocated_bytes_{0};
   HrxSession(hrx::device dev, int index);

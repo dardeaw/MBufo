@@ -97,6 +97,11 @@ public:
   /// why the base counts them and the NPU-only policy refuses them between ops.
   [[nodiscard]] virtual bool ToDevice(NpuTensor* t, std::string* error) = 0;
   [[nodiscard]] virtual bool ToHost(NpuTensor* t, std::string* error) = 0;
+  /// Deferred submission (see HrxSession::SetDeferred): while on, ops enqueue
+  /// their dispatches without waiting; `Flush` submits and waits for all of
+  /// them. Default: synchronous runtimes ignore both.
+  virtual void SetDeferred(bool /*on*/) {}
+  [[nodiscard]] virtual bool Flush(std::string* /*error*/) { return true; }
 };
 
 struct OpPrepareContext {

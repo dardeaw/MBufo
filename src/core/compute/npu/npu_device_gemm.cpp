@@ -180,6 +180,7 @@ bool NpuDeviceGemm::EnsureBuffer(std::unique_ptr<hrx::ext::bo>* bo,
                                  std::size_t bytes, std::string* error) {
   if (*bo != nullptr && (*bo)->size_ >= bytes)
     return true;
+  (void)engine_->session()->FlushPending(nullptr);
   bo->reset();
   *bo = engine_->session()->AllocBo(bytes, error);
   return *bo != nullptr;

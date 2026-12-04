@@ -198,6 +198,17 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
   const auto ms = [](Clock::time_point a) {
     return std::chrono::duration<double, std::milli>(Clock::now() - a).count();
   };
+  // Deferred submission across ops (opt-in, MBUFO_NPU_DEFER=1): the device
+  // ops of a layer enqueue into one stream and only host-visible points wait.
+  static const bool defer = [] {
+    const char* v = std::getenv("MBUFO_NPU_DEFER");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  const auto DeferrableKind = [](OpKind k) {
+    return k == OpKind::kLinear || k == OpKind::kRmsNorm ||
+           k == OpKind::kQkNorm || k == OpKind::kRope ||
+           k == OpKind::kSwiGlu || k == OpKind::kAttention;
+  };
   for (std::size_t i = 0; i < ops_.size(); ++i) {
     const OpSpec& spec = program_.ops()[i];
     for (const auto& in : spec.in) {
@@ -213,6 +224,8 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
         continue;
       const auto t0 = Clock::now();
       std::string e;
+      if (!runtime_->Flush(&e))
+        return Fail(error, "op '" + spec.name + "': flush: " + e);
       const bool moved = ops_[i]->device() == Device::kNpu
                              ? runtime_->ToDevice(t, &e)
                              : runtime_->ToHost(t, &e);
@@ -223,9 +236,23 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
     }
     const auto t0 = Clock::now();
     std::string e;
-    if (!ops_[i]->Run(spec, ctx, &e))
+    const bool defer_op = defer && DeferrableKind(ops_[i]->kind());
+    if (!defer_op && !runtime_->Flush(&e))
+      return Fail(error, "op '" + spec.name + "': flush: " + e);
+    runtime_->SetDeferred(defer_op);
+    const bool ran = ops_[i]->Run(spec, ctx, &e);
+    runtime_->SetDeferred(false);
+    if (!ran) {
+      std::string fe;
+      (void)runtime_->Flush(&fe);
       return Fail(error, "op '" + spec.name + "': " + e);
+    }
     placement_.AddTime(spec.name, ms(t0));
+  }
+  {
+    std::string e;
+    if (!runtime_->Flush(&e))
+      return Fail(error, "flush at the end of the program: " + e);
   }
   for (const auto& out : program_.outputs()) {
     NpuTensor* t = store.Get(out);

@@ -164,6 +164,15 @@ std::shared_ptr<NpuDeviceMatrix> HrxNpuRuntime::Acquire(std::size_t rows,
       });
 }
 
+void HrxNpuRuntime::SetDeferred(bool on) {
+  if (quant_ != nullptr)
+    quant_->session()->SetDeferred(on);
+}
+
+bool HrxNpuRuntime::Flush(std::string* error) {
+  return quant_ == nullptr || quant_->session()->FlushPending(error);
+}
+
 bool HrxNpuRuntime::ToDevice(NpuTensor* t, std::string* error) {
   if (t->where == Device::kNpu)
     return true;
@@ -555,6 +564,10 @@ public:
     const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
     const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
     auto& g = *rt_->gemm();
+    // K/V are copied on the host and the context length is written into the
+    // query blocks: everything enqueued so far has to be finished first.
+    if (!rt_->Flush(e))
+      return false;
     if (ovl_) {
       if (!g.CopyRows(*km, 0, &kv_buf_, pos0, rows, e) ||
           !g.CopyRows(*vm, 0, &kv_buf_, kOvlTok + pos0, rows, e))

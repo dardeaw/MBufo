@@ -35,6 +35,8 @@ public:
   [[nodiscard]] std::uint64_t bytes_allocated() const override;
   [[nodiscard]] bool ToDevice(NpuTensor* t, std::string* error) override;
   [[nodiscard]] bool ToHost(NpuTensor* t, std::string* error) override;
+  void SetDeferred(bool on) override;
+  [[nodiscard]] bool Flush(std::string* error) override;
 
   [[nodiscard]] NpuQuantGemmEngine* quant() const noexcept {
     return quant_.get();
