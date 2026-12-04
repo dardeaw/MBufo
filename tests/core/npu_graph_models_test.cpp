@@ -26,6 +26,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -767,6 +768,7 @@ int QwenDecode(const std::string& gguf) {
   eng::Qwen3EmbeddingEngine engine(&runtime, &lib, *reader,
                                    eng::PlacementPolicy::kNpuOnly);
   reader.reset();
+  engine.EnableTopK();
   // Default 8 layers: resident weights of the full model plus the LM head
   // exceed the device buffer budget; with MBUFO_NPU_WEIGHT_BUDGET_MIB set
   // (weight streaming) MBUFO_DECODE_LAYERS=0 runs all 28.
@@ -849,11 +851,48 @@ int QwenDecode(const std::string& gguf) {
     bad += same ? 0 : 1;
     lg = full;
   }
+  // top-k sampling on the device: the same position again (idempotent KV
+  // write); temperature 0 must give the greedy token, a hot draw must stay
+  // inside the host's top-40 for the same logits.
+  int topk_bad = 0;
+  {
+    const std::uint32_t next = argmax(lg);
+    const std::uint32_t one[1] = {next};
+    std::vector<float> dec;
+    std::uint32_t tok = 0, greedy = 0, drawn = 0;
+    if (!engine.StepToken(one, ids.size(), &tok, &dec, &err)) {
+      std::cerr << "decode failed: " << err << "\n";
+      return 2;
+    }
+    std::vector<std::uint32_t> order(dec.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::partial_sort(order.begin(), order.begin() + 40, order.end(),
+                      [&](std::uint32_t a, std::uint32_t b) {
+                        return dec[a] > dec[b] || (dec[a] == dec[b] && a < b);
+                      });
+    eng::Qwen3EmbeddingEngine::SampleParams cold;
+    cold.temperature = 0.f;
+    bool ok = engine.StepSample(one, ids.size(), cold, &greedy, &err);
+    eng::Qwen3EmbeddingEngine::SampleParams hot;
+    hot.temperature = 1.5f;
+    hot.top_k = 40;
+    hot.top_p = 1.0f;
+    hot.uniform = 0.93;
+    ok = ok && engine.StepSample(one, ids.size(), hot, &drawn, &err);
+    const bool in40 = std::find(order.begin(), order.begin() + 40, drawn) !=
+                      order.begin() + 40;
+    std::printf(
+        "[qwen-decode] top-k sampling: ok=%d greedy %u (argmax %u) draw %u in "
+        "host top-40: %d\n",
+        ok ? 1 : 0, greedy, tok, drawn, in40 ? 1 : 0);
+    topk_bad = (!ok || greedy != tok || !in40) ? 1 : 0;
+  }
   std::printf(
       "[qwen-decode] all ops on the NPU: %s; worst cos %.5f; token mismatches "
       "%d\n",
       engine.placement().AllOnNpu() ? "yes" : "no", worst, bad);
-  return engine.placement().AllOnNpu() && worst > (ly != nullptr ? 0.99 : 0.998)
+  return engine.placement().AllOnNpu() && topk_bad == 0 &&
+                 worst > (ly != nullptr ? 0.99 : 0.998)
              ? 0
              : 1;  // near-tied logits may flip the argmax
 }

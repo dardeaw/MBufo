@@ -197,6 +197,12 @@ public:
   [[nodiscard]] bool ArgMax(const NpuDeviceMatrix& m, std::uint32_t* index,
                             std::string* error);
   [[nodiscard]] bool HasArgMax(std::size_t cols) const;
+  /// The 64 largest elements of a one-row matrix (value descending, lower
+  /// index first on ties), computed on the device in one pass.
+  static constexpr std::size_t kTopK = 64;
+  [[nodiscard]] bool TopK(const NpuDeviceMatrix& m, std::uint32_t* index,
+                          float* value, std::string* error);
+  [[nodiscard]] bool HasTopK(std::size_t cols) const;
   /// Mean of the first `n` rows of a matrix exactly 1024 columns wide (n <=
   /// 2048), as a one-row device matrix. Rows from n up to the next 256 are
   /// cleared first (the kernel sums whole 256-row blocks); kernels
@@ -248,7 +254,7 @@ private:
   bool act_ready_[4] = {false, false, false, false};
   bool ln_ready_{false};
   bool ln_affine_ready_{false};
-  std::unique_ptr<hrx::ext::bo> argmax_state_, mean_scale_;
+  std::unique_ptr<hrx::ext::bo> argmax_state_, topk_state_, mean_scale_;
   bool rms_ready_{false};
   bool rms128_ready_{false};
   bool rmsx_ready_[3]{false, false, false};  // cross-slice widths 2048..4096

@@ -639,6 +639,25 @@ public:
     NpuTensor* x = ctx.tensors->Get(s.in[0]);
     if (x == nullptr)
       return Fail(e, "argmax: input missing");
+    if (s.Attr("k") > 0.0) {  // top-k: 64 indices then 64 values, as floats
+      std::uint32_t idx[NpuDeviceGemm::kTopK];
+      float val[NpuDeviceGemm::kTopK];
+      if (!rt_->gemm()->TopK(
+              *std::static_pointer_cast<NpuDeviceMatrix>(x->device), idx, val,
+              e))
+        return false;
+      NpuTensor* o = ctx.tensors->Put(s.out[0]);
+      o->rows = 1;
+      o->cols = 2 * NpuDeviceGemm::kTopK;
+      o->where = Device::kHost;
+      o->device.reset();
+      o->host.resize(o->cols);
+      for (std::size_t j = 0; j < NpuDeviceGemm::kTopK; ++j) {
+        o->host[j] = static_cast<float>(idx[j]);
+        o->host[NpuDeviceGemm::kTopK + j] = val[j];
+      }
+      return true;
+    }
     std::uint32_t idx = 0;
     if (!rt_->gemm()->ArgMax(
             *std::static_pointer_cast<NpuDeviceMatrix>(x->device), &idx, e))

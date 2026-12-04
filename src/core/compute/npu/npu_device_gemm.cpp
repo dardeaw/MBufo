@@ -230,6 +230,43 @@ bool NpuDeviceGemm::ArgMax(const NpuDeviceMatrix& m, std::uint32_t* index,
   return true;
 }
 
+bool NpuDeviceGemm::HasTopK(std::size_t cols) const {
+  const std::string name =
+      "topk64_dev_bf16_" + std::to_string(RoundUp(cols, kSlice));
+  return engine_->session()->HasIronKernel(name) ||
+         std::filesystem::exists(engine_->kernel_dir() + "/" + name +
+                                 ".xclbin");
+}
+
+bool NpuDeviceGemm::TopK(const NpuDeviceMatrix& m, std::uint32_t* index,
+                         float* value, std::string* error) {
+  const std::string name = "topk64_dev_bf16_" + std::to_string(m.cols_pad);
+  HrxSession* s = engine_->session();
+  if (!s->HasIronKernel(name)) {
+    const std::string dir = engine_->kernel_dir();
+    if (!std::filesystem::exists(dir + "/" + name + ".xclbin") ||
+        !s->LoadIronKernel(name, dir + "/" + name + ".xclbin",
+                           dir + "/" + name + ".insts.bin", error)) {
+      if (error != nullptr && error->empty())
+        *error = "NpuDeviceGemm: no top-k kernel for " +
+                 std::to_string(m.cols_pad) + " columns";
+      return false;
+    }
+  }
+  if (!EnsureBuffer(&topk_state_, (2 * kTopK + 4) * sizeof(std::int32_t),
+                    error))
+    return false;
+  if (!s->RunKernelSync(name, {m.bo.get(), topk_state_.get()}, error))
+    return false;
+  topk_state_->invalidate();
+  const auto* st = topk_state_->map<const std::int32_t*>();
+  for (std::size_t j = 0; j < kTopK; ++j) {
+    index[j] = static_cast<std::uint32_t>(st[j]);
+    std::memcpy(&value[j], &st[kTopK + j], sizeof(float));
+  }
+  return true;
+}
+
 bool NpuDeviceGemm::HasMeanRows() const {
   return engine_->session()->HasIronKernel("colsum_c1_bf16") ||
          std::filesystem::exists(engine_->kernel_dir() +
