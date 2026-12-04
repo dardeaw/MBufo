@@ -6513,6 +6513,23 @@ void TestReasoningCapabilityResolve() {
   }
 }
 
+void TestSoftDefaultOffYieldsToAlwaysOn() {
+  // A soft server default off (e.g. global --think off) is a preference,
+  // not a demand: an always-on family clears it and keeps thinking.
+  const auto cap = mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kInkling);
+  mbufo::ReasoningOptions opts;
+  mbufo::ReasoningOptions defaults;
+  defaults.enabled = false;
+  mbufo::ReasoningApplied applied;
+  std::string error;
+  Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
+                                          &error),
+         "soft off yields instead of failing");
+  Expect(!opts.enabled.has_value(),
+         "soft off is cleared so the template default applies");
+  Expect(applied.enabled, "applied reports thinking stays on");
+}
+
 void TestInklingOffFailsBeforeGeneration() {
   FakeBackend backend;
   backend.reasoning_capability_value =
@@ -6554,6 +6571,7 @@ void TestEffortCollapseEchoedInResponse() {
 
 int main() {
   TestReasoningCapabilityResolve();
+  TestSoftDefaultOffYieldsToAlwaysOn();
   TestInklingOffFailsBeforeGeneration();
   TestEffortCollapseEchoedInResponse();
 
