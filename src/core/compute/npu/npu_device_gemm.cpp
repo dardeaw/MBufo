@@ -125,6 +125,7 @@ bool NpuDeviceGemm::Init(std::string* error) {
   ln_ready_ = load_unary(kLnKernel);
   ln_affine_ready_ = load_unary(kLnAffineKernel);
   rms_ready_ = load_unary(kRmsKernel);
+  rms128_ready_ = load_unary("rms_norm_bf16_hd128_262144");
   rope128_ready_ = load_unary("rope_bf16_hd128_262144");
   rope64_ready_ = load_unary("rope_bf16_hd64_262144");
   mul_ready_ = load_unary(kMulKernel);
@@ -436,27 +437,32 @@ bool NpuDeviceGemm::LayerNormAffine(const NpuDeviceMatrix& in,
 }
 
 bool NpuDeviceGemm::MakeRmsWeight(const float* w, NpuDeviceAffine* out,
-                                  std::string* error) {
+                                  std::string* error, std::size_t count) {
+  if (count == 0 || count > kSlice) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: RMSNorm weight is 1..1024 values";
+    return false;
+  }
   if (!EnsureBuffer(&out->gb, 2 * kSlice * sizeof(std::uint16_t), error))
     return false;
   auto* p = out->gb->map<std::uint16_t*>();
-  for (std::size_t i = 0; i < kSlice; ++i) {
-    p[i] = FloatToBf16Rne(w[i]);
-    p[kSlice + i] = 0;
-  }
+  for (std::size_t i = 0; i < 2 * kSlice; ++i)
+    p[i] = i < count ? FloatToBf16Rne(w[i]) : 0;
   out->gb->flush();
   return true;
 }
 
 bool NpuDeviceGemm::RmsNorm(const NpuDeviceMatrix& in,
                             const NpuDeviceAffine& weight, NpuDeviceMatrix* out,
-                            double* npu_ms, std::string* error) {
-  if (!rms_ready_ || weight.gb == nullptr || in.cols != kSlice) {
+                            double* npu_ms, std::string* error,
+                            std::size_t width) {
+  if (!HasRmsNorm(width) || weight.gb == nullptr || in.cols % width != 0) {
     if (error != nullptr)
-      *error = "NpuDeviceGemm: RMSNorm kernel missing or input not 1024 wide";
+      *error = "NpuDeviceGemm: RMSNorm kernel missing for this width";
     return false;
   }
-  return RunUnary(kRmsKernel, in, out, npu_ms, error, weight.gb.get());
+  return RunUnary(width == 1024 ? kRmsKernel : "rms_norm_bf16_hd128_262144", in,
+                  out, npu_ms, error, weight.gb.get());
 }
 
 bool NpuDeviceGemm::Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,

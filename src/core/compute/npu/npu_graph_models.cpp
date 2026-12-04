@@ -435,14 +435,9 @@ bool NpuQwen3Encoder::ScoreIds(std::span<const std::uint32_t> ids, float* score,
   return true;
 }
 
-bool NpuQwen3Encoder::ScorePair(std::string_view query,
-                                std::string_view document,
-                                std::string_view instruction, float* score,
-                                std::size_t* tokens, double* ms,
-                                std::string* error) {
-  if (query.empty() || document.empty()) {
-    return SetErr(error, "rerank pair needs a non-empty query and document");
-  }
+std::vector<std::uint32_t> NpuQwen3Encoder::RenderPairIds(
+    std::string_view query, std::string_view document,
+    std::string_view instruction) const {
   std::string prompt;
   prompt += kSystemFrameOpen;
   prompt += kSystemText;
@@ -453,7 +448,18 @@ bool NpuQwen3Encoder::ScorePair(std::string_view query,
   prompt += kDocumentLabel;
   prompt += document;
   prompt += kAssistantFrameOpen;
-  const auto ids = tokenizer_->Encode(prompt);
+  return tokenizer_->Encode(prompt);
+}
+
+bool NpuQwen3Encoder::ScorePair(std::string_view query,
+                                std::string_view document,
+                                std::string_view instruction, float* score,
+                                std::size_t* tokens, double* ms,
+                                std::string* error) {
+  if (query.empty() || document.empty()) {
+    return SetErr(error, "rerank pair needs a non-empty query and document");
+  }
+  const auto ids = RenderPairIds(query, document, instruction);
   if (tokens != nullptr)
     *tokens = ids.size();
   return ScoreIds(ids, score, nullptr, nullptr, ms, error);
