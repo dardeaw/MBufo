@@ -800,6 +800,7 @@ int QwenDecode(const std::string& gguf) {
     std::vector<float> dec;
     std::uint32_t dev_token = 0;
     const std::uint32_t one[1] = {next};
+    runtime.quant()->session()->ResetChainStats();
     if (!engine.StepToken(one, ids.size(), &dev_token, &dec, &err)) {
       std::cerr << "decode failed: " << err << "\n";
       return 2;
@@ -807,6 +808,18 @@ int QwenDecode(const std::string& gguf) {
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
+    if (std::getenv("MBUFO_NPU_DISPATCH_STATS") != nullptr) {
+      const auto& cs = runtime.quant()->session()->chain_stats();
+      std::printf(
+          "[qwen-decode]   dispatch stats: %llu chains, %llu dispatches, %llu "
+          "kernel switches, %.0f ms waiting on chains of %.0f ms\n",
+          (unsigned long long)cs.chains, (unsigned long long)cs.dispatches,
+          (unsigned long long)cs.transitions, cs.wall_ms, ms);
+      for (const auto& [name, v] : cs.per_kernel)
+        std::printf("[qwen-decode]     %-34s %5llu dispatches %5llu switches\n",
+                    name.c_str(), (unsigned long long)v.first,
+                    (unsigned long long)v.second);
+    }
     ids.push_back(next);
     std::vector<float> full;
     if (!engine.Step(ids, 0, &full,

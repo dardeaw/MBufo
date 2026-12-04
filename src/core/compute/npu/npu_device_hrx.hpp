@@ -1,10 +1,12 @@
 #pragma once
-// HrxSession: real NPU open/register/load/run/sync over hrx + npu_xclbin_manager.
-// Compiled only with MBUFO_ENABLE_NPU (needs FastFlow SDK headers + libhrx).
+// HrxSession: real NPU open/register/load/run/sync over hrx +
+// npu_xclbin_manager. Compiled only with MBUFO_ENABLE_NPU (needs FastFlow SDK
+// headers + libhrx).
 
 #include <climits>  // first: SDK npu_cmd.hpp uses UCHAR_MAX without including it
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -56,7 +58,7 @@ struct HrxExecutable {
 /// One NPU device handle + its xclbin/executable registry. Not thread-safe by
 /// itself: callers serialize via NpuDeviceLock / NpuScheduler.
 class HrxSession {
- public:
+public:
   /// Open device `index`, probe with a synchronize. Null + error on failure.
   static std::unique_ptr<HrxSession> Open(int index, std::string* error);
   ~HrxSession();
@@ -71,7 +73,8 @@ class HrxSession {
   /// Build and cache an IRON executable directly from `.xclbin` + `.insts.bin`.
   bool LoadIronKernel(const std::string& name, const std::string& xclbin_path,
                       const std::string& insts_path, std::string* error);
-  /// Same, from an in-memory instruction stream (already patched by the caller).
+  /// Same, from an in-memory instruction stream (already patched by the
+  /// caller).
   bool LoadIronKernelWords(const std::string& name,
                            const std::string& xclbin_path,
                            const std::vector<std::uint32_t>& words,
@@ -95,17 +98,37 @@ class HrxSession {
           steps,
       std::string* error);
 
+  /// Dispatch accounting (a diagnostic for the perf backlog): chains executed,
+  /// kernel dispatches, how often consecutive dispatches used different
+  /// kernels (a different xclbin means a hardware-context switch), and the wall
+  /// time spent waiting for chains.
+  struct ChainStats {
+    std::uint64_t chains{0}, dispatches{0}, transitions{0};
+    double wall_ms{0};
+    std::map<std::string, std::pair<std::uint64_t, std::uint64_t>>
+        per_kernel;  ///< name -> {dispatches, transitions into it}
+  };
+  [[nodiscard]] const ChainStats& chain_stats() const noexcept {
+    return chain_stats_;
+  }
+  void ResetChainStats() { chain_stats_ = ChainStats{}; }
+
   /// Block until the device is idle.
   bool Sync(std::string* error);
 
-  /// Bytes handed out by AllocBo over the session's life (frees are not subtracted: a diagnostic).
-  [[nodiscard]] std::uint64_t allocated_bytes() const noexcept { return allocated_bytes_; }
+  /// Bytes handed out by AllocBo over the session's life (frees are not
+  /// subtracted: a diagnostic).
+  [[nodiscard]] std::uint64_t allocated_bytes() const noexcept {
+    return allocated_bytes_;
+  }
 
   npu_app_manager* App(const std::string& name);
   bool HasApp(const std::string& name) const;
   std::string device_info() const;
 
- private:
+private:
+  ChainStats chain_stats_;
+  std::string last_kernel_;
   std::uint64_t allocated_bytes_{0};
   HrxSession(hrx::device dev, int index);
   hrx::device device_;
