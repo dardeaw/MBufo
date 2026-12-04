@@ -49,7 +49,8 @@ for _ps in range(2):
         PF_KV[f"ph{_ps}_{_nm}"] = (4, 4 * _ps)
 PF_QBASE = {"pg_p256b": 2, "ph0_p256b": 2, "ph1_p256b": 2}   # first query block of the dispatch (causal mask position)
 KV_TOK = 4096   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
-GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4", "gemm_wn8"]
+GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4", "gemm_wn8",
+                 "gemm_k2_pitch4", "gemm_k3_pitch4", "gemm_k4_pitch4"]   # *_pitch4: long-K chunk writing into one of 4 slots of a row
 WN_G = 8   # N blocks of 1024 per dispatch in the wide-N variant (LM head)
 BLK = 256 * 1024  # elements of one device activation block (256 rows x 1024); K slices of a chunk are consecutive blocks
 HERE = Path(__file__).resolve().parent / "overlay"
@@ -92,9 +93,9 @@ def build(variant: str, m_blocks: int = 1):
     op_code = 10 if is_attn else (0 if (is_gemm or is_pf) else OPS.index(variant.replace("_m64", "").replace("_m128", "")))
     elt_tiles = NPAD // 4 if is_attn else (ND // ROWFRAC)   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
-    KS = int(variant[-1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
+    KS = int(variant.split("_")[1][1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
     G = WN_G if variant == "gemm_wn8" else 1   # N blocks per dispatch
-    PITCH = 4 * N_dim if variant in ("pitch4", "sum_pitch4") else N_dim
+    PITCH = 4 * N_dim if variant.endswith("pitch4") else N_dim
     A_PITCH = 4 * K_dim if is_sum else K_dim
 
     tile_ty = np.ndarray[(TILE,), np.dtype[bf16]]
@@ -485,8 +486,8 @@ def main():
             shutil.copyfile(hdl.insts_path, out / f"ovl_{gv}.insts.bin")
             print(f"{gv}: xclbin_sha={shas[gv]}", flush=True)
             continue
-        sm, p4 = gv in ("sum", "sum_pitch4"), gv in ("pitch4", "sum_pitch4")
-        ks = int(gv[-1]) if gv.startswith("gemm_k") else 1
+        sm, p4 = gv in ("sum", "sum_pitch4"), gv.endswith("pitch4")
+        ks = int(gv.split("_")[1][1]) if gv.startswith("gemm_k") else 1
         if ks > 1:
             Ws = [rng.normal(0, 0.05, (1024, 1024)).astype(np.float32) for _ in range(ks)]
             Af = np.zeros((ks * BLK,), dtype=np.float32).astype(bf16)
@@ -510,7 +511,8 @@ def main():
             cos = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
             print(f"gemm: cos={cos:.5f}", flush=True)
         if ks > 1:
-            got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32).reshape(rows, 1024)
+            got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32)
+            got = got.reshape(rows, 4096)[:, :1024] if p4 else got.reshape(rows, 1024)
             ref = sum(As[sl].astype(np.float32) @ Ws[sl] for sl in range(ks))
             cos = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
             print(f"{gv}: cos={cos:.5f}", flush=True)

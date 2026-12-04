@@ -108,6 +108,15 @@ struct QuantWeightMatrix {
   /// arena; empty unless the overlay is active.
   std::size_t long_k_s{0};
   std::vector<std::unique_ptr<hrx::bo>> long_k;
+  /// Overlay: a Q8 matrix with 5..16 K blocks is also kept as composite chunks
+  /// of up to 4 K blocks (one region per N block, same layout as `long_k`), so
+  /// the sum path runs one k<S>_pitch4 dispatch per chunk instead of one per
+  /// K block. s == 1 chunks have no region (the plain block view is used).
+  struct KChunk {
+    std::size_t kb0{0}, s{0};
+    std::vector<std::unique_ptr<hrx::bo>> regions;
+  };
+  std::vector<KChunk> k_chunks;
 };
 
 class NpuQuantGemmEngine {

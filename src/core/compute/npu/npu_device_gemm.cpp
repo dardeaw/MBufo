@@ -972,9 +972,23 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
       *error = "NpuDeviceGemm::Run: output width mismatch";
     return false;
   }
+  // K > 4 blocks on the overlay: one composite k<S>_pitch4 dispatch per chunk
+  // of up to 4 K blocks instead of one dispatch per K block
+  bool chunked = kb_count > 4 && !w.k_chunks.empty() && fam.rows == 64 &&
+                 fam.mode == NpuQuantMode::kQ8Bfp16 &&
+                 std::getenv("MBUFO_NPU_NO_LONGK") == nullptr;
+  for (std::size_t j = 0; chunked && j < w.k_chunks.size(); ++j) {
+    const auto& kc = w.k_chunks[j];
+    chunked = kc.s == 1 ||
+              (kc.regions.size() == nb_count &&
+               engine_->session()->HasIronKernel(
+                   std::string(fam.base) + "_k" + std::to_string(kc.s) +
+                   "_pitch4"));
+  }
+  const std::size_t nk_eff = chunked ? w.k_chunks.size() : kb_count;
   const std::size_t n_ops =
-      kb_count + (bias != nullptr ? 1 : 0) + (residual != nullptr ? 1 : 0);
-  const std::size_t bias_slot = bias != nullptr ? kb_count : n_ops;
+      nk_eff + (bias != nullptr ? 1 : 0) + (residual != nullptr ? 1 : 0);
+  const std::size_t bias_slot = bias != nullptr ? nk_eff : n_ops;
   const std::size_t groups =
       (n_ops + kSlots - 1) / kSlots;  // level-0 groups per output block (<= 4)
   const std::size_t chunks = c->rows_pad / kChunk;
@@ -1039,7 +1053,18 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
               view(ws0, R * row_bytes4,
                    reg0 + g * kRegionBytes + row0 * row_bytes4 +
                        slot * kSlice * sizeof(std::uint16_t));
-          if (j < kb_count) {
+          if (j < nk_eff && chunked) {
+            const auto& kc = w.k_chunks[j];
+            const hrx::bo* av = view(
+                a.bo.get(), (kc.s - 1) * NpuDeviceMatrix::kBlockBytes + sub_bytes,
+                a.BlockOffset(ch, kc.kb0) +
+                    row0 * kSlice * sizeof(std::uint16_t));
+            if (kc.s == 1)
+              steps.push_back({k_p4, {av, wb[kc.kb0 * nb_count + nb], out}});
+            else
+              steps.push_back({base + "_k" + std::to_string(kc.s) + "_pitch4",
+                               {av, kc.regions[nb].get(), out}});
+          } else if (j < kb_count && !chunked) {
             const hrx::bo* av = view(
                 a.bo.get(), sub_bytes,
                 a.BlockOffset(ch, j) + row0 * kSlice * sizeof(std::uint16_t));

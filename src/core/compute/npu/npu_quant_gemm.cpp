@@ -373,6 +373,15 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
         return false;
       }
     }
+    for (const char* nm : {"q8_1024x1024_k2_pitch4", "q8_1024x1024_k3_pitch4",
+                           "q8_1024x1024_k4_pitch4"}) {
+      const std::string n = nm;
+      const std::string ins = std::string(od) + "/ovl_gemm_" +
+                              n.substr(n.find("_k") + 1) + ".insts.bin";
+      if (std::filesystem::exists(ins) &&
+          !session_->LoadIronKernel(n, xcl, ins, error))
+        return false;
+    }
     // m64 / m128 twins of the element-wise kernels (first 64 / 128 rows only),
     // named by replacing the "_262144" suffix with "_m64" / "_m128".
     for (const char* tw : {"m64", "m128"}) {
@@ -546,6 +555,26 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
     if (all && kbs >= 2 && kbs <= 4 && w->blocks.size() == kbs * nbs)
       lk_s = kbs;
   }
+  // K chunks (overlay, 5..16 K blocks): see QuantWeightMatrix::KChunk
+  std::vector<std::pair<std::size_t, std::size_t>> kplan;  // (kb0, s)
+  std::size_t kc_bytes = 0;
+  if (overlay_ && w->mode == NpuQuantMode::kQ8Bfp16 && !w->blocks.empty() &&
+      w->Kp % 1024 == 0 && w->Np % 1024 == 0 &&
+      std::getenv("MBUFO_NPU_NO_LONGK") == nullptr) {
+    bool all = true;
+    for (const auto& blk : w->blocks)
+      all = all && blk.block_dim == 1024u;
+    const std::size_t kbs = w->Kp / 1024, nbs = w->Np / 1024;
+    if (all && kbs >= 5 && kbs <= 16 && w->blocks.size() == kbs * nbs) {
+      for (std::size_t kb0 = 0; kb0 < kbs;) {
+        const std::size_t s = std::min<std::size_t>(4, kbs - kb0);
+        kplan.push_back({kb0, s});
+        if (s >= 2)
+          kc_bytes += s * kQ8Block1024Bytes * nbs;
+        kb0 += s;
+      }
+    }
+  }
   const std::size_t lk_bytes = lk_s * kQ8Block1024Bytes;
   const std::size_t lk_count = lk_s != 0 ? w->Np / 1024 : 0;
   // Opt-in (MBUFO_NPU_LONGK_ONLY=1): the composite regions replace the
@@ -556,7 +585,7 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
       lk_s != 0 && std::getenv("MBUFO_NPU_LONGK_ONLY") != nullptr &&
       std::getenv("MBUFO_NPU_NO_LONGK") == nullptr;
   w->arena = session_->AllocBo(
-      (composite_only ? 0 : total) + lk_bytes * lk_count, error);
+      (composite_only ? 0 : total) + lk_bytes * lk_count + kc_bytes, error);
   if (!w->arena)
     return false;
   auto* base = w->arena->map<std::uint8_t*>();
@@ -590,6 +619,32 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
       off += lk_bytes;
     }
   }
+  w->k_chunks.clear();
+  for (const auto& [kb0, s] : kplan) {
+    QuantWeightMatrix::KChunk kc;
+    kc.kb0 = kb0;
+    kc.s = s;
+    if (s >= 2) {
+      const std::size_t nbs = w->Np / 1024;
+      for (std::size_t nb = 0; nb < nbs; ++nb) {
+        std::uint8_t* dst = base + off;
+        for (const auto& blk : w->blocks) {
+          const std::size_t kb = blk.k0 / 1024;
+          if (blk.n0 / 1024 != nb || kb < kb0 || kb >= kb0 + s)
+            continue;
+          for (std::size_t ct = 0; ct < 16; ++ct)
+            for (std::size_t kt = 0; kt < 16; ++kt)
+              std::memcpy(dst + ((ct * s + (kb - kb0)) * 16 + kt) * kQ8TileBytes,
+                          blk.host_bytes.data() + (ct * 16 + kt) * kQ8TileBytes,
+                          kQ8TileBytes);
+        }
+        kc.regions.push_back(std::make_unique<hrx::bo>(
+            *w->arena, s * kQ8Block1024Bytes, off));
+        off += s * kQ8Block1024Bytes;
+      }
+    }
+    w->k_chunks.push_back(std::move(kc));
+  }
   w->arena->flush();
   return true;
 }
@@ -599,6 +654,7 @@ void NpuQuantGemmEngine::DropBlocks(QuantWeightMatrix* w) noexcept {
     blk.view.reset();
     blk.bo.reset();
   }
+  w->k_chunks.clear();
   w->long_k.clear();
   w->long_k_s = 0;
   w->arena.reset();
