@@ -31,6 +31,7 @@ ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
 OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64", "gelu", "lng"]   # op code = index; attention is 10
 M64_OPS = [o + "_m64" for o in OPS]
 M128_OPS = [o + "_m128" for o in OPS]
+SWIGLU_G = {"swiglu_m64_g2": 2, "swiglu_m64_g3": 3, "swiglu_m64_g5": 5, "swiglu_m64_g10": 10}   # G consecutive device blocks, first 64 rows of each
 # decode attention (one query row; head_dim 128, 2 KV heads = 4 query heads per element-wise core): one variant per padded
 # context length (tokens), all with the K cache at token 0 and the V cache at token KV_TOK of one combined buffer
 ATTN_PADS = [256, 512, 1024, 2048, 4096]
@@ -78,7 +79,9 @@ def build(variant: str, m_blocks: int = 1):
     col_b_bytes = N_tiles_col * K_tiles * Q8_TILE_BYTES
     total_b_bytes = C * col_b_bytes
     is_gemm = variant in GEMM_VARIANTS
-    is_m64 = variant in M64_OPS
+    EG = SWIGLU_G.get(variant, 1)   # device blocks per dispatch (element-wise multi-block variants)
+    vb = "swiglu_m64" if EG > 1 else variant
+    is_m64 = vb in M64_OPS
     is_m128 = variant in M128_OPS
     ROWFRAC = 4 if is_m64 else (2 if is_m128 else 1)   # element-wise variants process 1/ROWFRAC of the 256-row block
     is_attn = variant in ATTN_VARIANTS
@@ -90,8 +93,8 @@ def build(variant: str, m_blocks: int = 1):
     PF_HDR_B = 2 * PF_V_B + 4 * 2048   # header object after K, V and 4 pad rows
     PF_B_BYTES = PF_HDR_B + 4608
     NPAD = int(variant.split("_p")[1]) if is_attn else 0
-    op_code = 10 if is_attn else (0 if (is_gemm or is_pf) else OPS.index(variant.replace("_m64", "").replace("_m128", "")))
-    elt_tiles = NPAD // 4 if is_attn else (ND // ROWFRAC)   # tiles per element-wise core in this dispatch
+    op_code = 10 if is_attn else (0 if (is_gemm or is_pf) else OPS.index(vb.replace("_m64", "").replace("_m128", "")))
+    elt_tiles = NPAD // 4 if is_attn else (ND // ROWFRAC) * EG   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
     KS = int(variant.split("_")[1][1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
     G = WN_G if variant == "gemm_wn8" else 1   # N blocks per dispatch
@@ -126,7 +129,7 @@ def build(variant: str, m_blocks: int = 1):
         B_ty = np.ndarray[(2 * KV_TOK * 1024,), np.dtype[bf16]]
         C_ty = np.ndarray[(2 * BLK,), np.dtype[bf16]]
     else:
-        A_ty = B_ty = C_ty = np.ndarray[(NELEM,), np.dtype[bf16]]
+        A_ty = B_ty = C_ty = np.ndarray[(NELEM * EG,), np.dtype[bf16]]
 
     @iron.jit
     def ovl(A_in: In, B_in: In, C_out: Out):
@@ -287,11 +290,11 @@ def build(variant: str, m_blocks: int = 1):
         e1h = [e1[i].prod(tile=Tile(C + i, 0)) for i in range(ELT_COLS)]
         e2h = [e2[i].prod(tile=Tile(C + i, 0)) for i in range(ELT_COLS)]
         eoh = [eo[i].cons(tile=Tile(C + i, 0)) for i in range(ELT_COLS)]
-        etaps = [TensorAccessPattern([1, NELEM], chunk * i, [1, 1, 1, chunk], [0, 0, 0, 1]) for i in range(ELT_COLS)]
+        etaps = [TensorAccessPattern([1, NELEM * EG], chunk * i, [1, 1, EG, chunk], [0, 0, NELEM, 1]) for i in range(ELT_COLS)]
         # second operand per op: full stream (add, mul, swiglu); a constant 1024 tile for silu (ignored); the weight
         # row repeated (rms: 1024; rms128: 128 repeated 8x per tile); the angle row of the token (rope: tile t reads
         # 1024 elements at t*hd, of which the first hd are the token's angles)
-        base_op = variant.replace("_m64", "").replace("_m128", "")
+        base_op = vb.replace("_m64", "").replace("_m128", "")
 
         def btap(i):
             if base_op in ("add", "mul", "swiglu"):
@@ -553,6 +556,22 @@ def main():
         shas[name] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
         shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
         print(f"{name}: cos={cs:.5f} xclbin_sha={shas[name]}", flush=True)
+    for name, eg in SWIGLU_G.items():
+        if only and only != 'elt' and name not in only.split(','):
+            continue
+        Xg = rng.normal(0, 1.5, eg * NELEM).astype(bf16)
+        Yg = rng.normal(0, 1.0, eg * NELEM).astype(bf16)
+        Xd, Yd, Zd = iron.tensor(Xg, dtype=bf16), iron.tensor(Yg, dtype=bf16), iron.zeros(eg * NELEM, dtype=bf16)
+        hdl, _ = build(name, mb)(Xd, Yd, Zd)
+        g = np.asarray(Zd.numpy() if hasattr(Zd, "numpy") else Zd).astype(np.float32)
+        cl = []
+        for b in range(eg):
+            sl = slice(b * NELEM, b * NELEM + NELEM // 4)
+            r = elt_ref(4, Xg[sl], Yg[sl])
+            cl.append(float((g[sl] * r).sum() / np.sqrt((g[sl] ** 2).sum() * (r ** 2).sum())))
+        shas[name] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
+        shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
+        print(f"{name}: min block cos={min(cl):.5f} xclbin_sha={shas[name]}", flush=True)
 
 
 def pf_test(rng, out, name, n_valid):

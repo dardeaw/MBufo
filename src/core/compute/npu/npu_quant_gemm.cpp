@@ -382,6 +382,14 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
           !session_->LoadIronKernel(n, xcl, ins, error))
         return false;
     }
+    // multi-block SwiGLU (G consecutive device blocks, first 64 rows of each)
+    for (const char* g : {"2", "3", "5", "10"}) {
+      const std::string ins = std::string(od) + "/ovl_swiglu_m64_g" + g + ".insts.bin";
+      if (std::filesystem::exists(ins) &&
+          !session_->LoadIronKernel(std::string("swiglu_bf16_m64_g") + g, xcl,
+                                    ins, error))
+        return false;
+    }
     // m64 / m128 twins of the element-wise kernels (first 64 / 128 rows only),
     // named by replacing the "_262144" suffix with "_m64" / "_m128".
     for (const char* tw : {"m64", "m128"}) {

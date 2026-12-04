@@ -578,6 +578,36 @@ bool NpuDeviceGemm::RunUnary(
                             : half ? NpuDeviceMatrix::kBlockBytes / 2
                                    : NpuDeviceMatrix::kBlockBytes;
     for (std::size_t sl = 0; sl < slices; ++sl) {
+      // SwiGLU, <= 64 rows: G consecutive slices in one dispatch
+      if (small && second != nullptr && middle == nullptr &&
+          per_chunk == nullptr && kernel_m64 == "swiglu_bf16_m64") {
+        std::size_t g_use = 0;
+        for (std::size_t g : {std::size_t{10}, std::size_t{5}, std::size_t{3},
+                              std::size_t{2}}) {
+          if (sl + g <= slices &&
+              s->HasIronKernel(kernel_m64 + "_g" + std::to_string(g))) {
+            g_use = g;
+            break;
+          }
+        }
+        if (g_use != 0) {
+          const std::size_t span =
+              (g_use - 1) * NpuDeviceMatrix::kBlockBytes + blk;
+          views.push_back(std::make_unique<hrx::bo>(*in.bo, span,
+                                                    in.BlockOffset(ch, sl)));
+          const hrx::bo* iv = views.back().get();
+          views.push_back(std::make_unique<hrx::bo>(*out->bo, span,
+                                                    out->BlockOffset(ch, sl)));
+          const hrx::bo* ov = views.back().get();
+          views.push_back(std::make_unique<hrx::bo>(
+              *second->bo, span, second->BlockOffset(ch, sl)));
+          steps.push_back(
+              {kernel_m64 + "_g" + std::to_string(g_use),
+               {iv, views.back().get(), ov}});
+          sl += g_use - 1;
+          continue;
+        }
+      }
       views.push_back(
           std::make_unique<hrx::bo>(*in.bo, blk, in.BlockOffset(ch, sl)));
       const hrx::bo* iv = views.back().get();
