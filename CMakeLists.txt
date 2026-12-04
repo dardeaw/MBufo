@@ -762,6 +762,8 @@ if (BUILD_TESTING)
       LABELS "npu;hardware;quant"
       SKIP_RETURN_CODE 77
       RESOURCE_LOCK npu)
+    add_executable(npu_vae_decode_test tests/core/npu_vae_decode_test.cpp)
+    target_link_libraries(npu_vae_decode_test PRIVATE mbufo_core mbufo_npu)
     add_executable(npu_device_flash_causal_test tests/core/npu_device_flash_causal_test.cpp)
     target_link_libraries(npu_device_flash_causal_test PRIVATE mbufo_core mbufo_npu)
     add_test(NAME npu_device_flash_causal_test COMMAND npu_device_flash_causal_test)
