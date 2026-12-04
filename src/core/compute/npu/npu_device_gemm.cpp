@@ -484,14 +484,22 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
           "the output's shape";
     return false;
   }
-  if (engine_->overlay_active() && add_ready_ && bias == nullptr &&
-      w.long_k_s == kb_count && kb_count >= 2 && kb_count <= 4 &&
-      w.long_k.size() == w.Np / kSlice && w.mode == NpuQuantMode::kQ8Bfp16 &&
+  bool plain_blocks = w.blocks.size() == kb_count * (w.Np / kSlice);
+  for (const auto& blk : w.blocks)
+    plain_blocks = plain_blocks && blk.block_dim == kSlice && blk.device();
+  const bool longk_ok =
+      (kb_count >= 2 && kb_count <= 4 && w.long_k_s == kb_count &&
+       w.long_k.size() == w.Np / kSlice) ||
+      (kb_count == 1 && plain_blocks && operands > 1);
+  if (engine_->overlay_active() && add_ready_ && longk_ok &&
+      (bias == nullptr ||
+       (bias->blocks != nullptr && bias->slices == w.Np / kSlice)) &&
+      w.mode == NpuQuantMode::kQ8Bfp16 &&
       (residual == nullptr ||
        (residual->bo != nullptr && residual->cols_pad == w.Np &&
         residual->rows_pad >= a.rows_pad)) &&
       std::getenv("MBUFO_NPU_NO_LONGK") == nullptr) {
-    return RunLongKPath(a, w, c, npu_ms, error, residual);
+    return RunLongKPath(a, w, c, npu_ms, error, residual, bias);
   }
   if (operands > 1 && sum_ready_) {
     // Row family by the same cost rule as NpuQuantGemmEngine::Gemm.
@@ -925,8 +933,17 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
 bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
                                  const QuantWeightMatrix& w, NpuDeviceMatrix* c,
                                  double* npu_ms, std::string* error,
-                                 const NpuDeviceMatrix* residual) {
+                                 const NpuDeviceMatrix* residual,
+                                 const NpuDeviceBias* bias) {
   const std::size_t kb_count = w.Kp / kSlice, nb_count = w.Np / kSlice;
+  std::vector<const hrx::bo*> wsrc(nb_count, nullptr);
+  if (kb_count == 1) {
+    for (const auto& blk : w.blocks)
+      wsrc[blk.n0 / kSlice] = blk.device();
+  } else {
+    for (std::size_t nb = 0; nb < nb_count; ++nb)
+      wsrc[nb] = w.long_k[nb].get();
+  }
   if (!EnsureMatrix(a.rows, w.N, c, error))
     return false;
   if (c->cols_pad != w.Np) {
@@ -934,19 +951,27 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
       *error = "NpuDeviceGemm::Run: output width mismatch";
     return false;
   }
-  const std::string kernel = "q8_1024x1024_k" + std::to_string(kb_count);
+  const std::string kernel = kb_count == 1
+                                 ? std::string("q8_1024x1024")
+                                 : "q8_1024x1024_k" + std::to_string(kb_count);
   const std::size_t chunks = c->rows_pad / kChunk;
   const std::size_t blk = NpuDeviceMatrix::kBlockBytes;
   constexpr std::size_t R = 64;
   const std::size_t sub_bytes = R * kSlice * sizeof(std::uint16_t);
-  if (residual != nullptr) {
+  const bool adds = residual != nullptr || bias != nullptr;
+  // up to 64 valid rows in a chunk: add only those (the m64 add streams a
+  // quarter of the block); more: the whole 256-row block in one dispatch
+  const bool m64_add = engine_->session()->HasIronKernel("add_bf16_m64");
+  if (adds && (!EnsureBuffer(&scratch_[0], blk, error) ||
+               !EnsureBuffer(&scratch_[1], blk, error)))
+    return false;
+  if (adds) {
     if (partials_.empty())
       partials_.resize(1);
     if (!EnsureBuffer(&partials_[0], c->bytes(), error))
       return false;
   }
-  hrx::ext::bo* const target = residual != nullptr ? partials_[0].get()
-                                                   : c->bo.get();
+  hrx::ext::bo* const target = adds ? partials_[0].get() : c->bo.get();
   std::vector<std::unique_ptr<hrx::bo>> views;
   auto view = [&](hrx::bo* parent, std::size_t bytes,
                   std::size_t off) -> const hrx::bo* {
@@ -985,15 +1010,27 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
         const hrx::bo* cv =
             view(target, sub_bytes,
                  c->BlockOffset(ch, nb) + row0 * kSlice * sizeof(std::uint16_t));
-        steps.push_back({kernel, {av, w.long_k[nb].get(), cv}});
+        steps.push_back({kernel, {av, wsrc[nb], cv}});
       }
-      if (residual != nullptr) {
+      if (adds) {
         const std::size_t off = c->BlockOffset(ch, nb);
-        steps.push_back({kAddKernel,
-                         {view(target, blk, off),
-                          view(residual->bo.get(), blk,
-                               residual->BlockOffset(ch, nb)),
-                          view(c->bo.get(), blk, off)}});
+        const bool small = m64_add && a.rows - ch * kChunk <= 64;
+        const std::size_t len = small ? sub_bytes : blk;
+        const char* add_k = small ? "add_bf16_m64" : kAddKernel;
+        const hrx::bo* acc = view(target, len, off);
+        const std::size_t n_add = (residual != nullptr) + (bias != nullptr);
+        for (std::size_t i = 0; i < n_add; ++i) {
+          const bool is_res = residual != nullptr && i == 0;
+          const hrx::bo* in = is_res ? view(residual->bo.get(), len,
+                                            residual->BlockOffset(ch, nb))
+                                     : view(bias->blocks.get(), len, nb * blk);
+          const hrx::bo* out =
+              i + 1 == n_add
+                  ? view(c->bo.get(), len, off)
+                  : static_cast<const hrx::bo*>(scratch_[i & 1].get());
+          steps.push_back({add_k, {acc, in, out}});
+          acc = out;
+        }
       }
       if (steps.size() >= kBatchSteps && !flush())
         return false;

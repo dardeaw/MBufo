@@ -29,6 +29,7 @@ from aie.utils import config
 ELT_COLS, TILE, NELEM = 4, 1024, 262144
 ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
 OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64"]
+M64_OPS = ["add_m64"]   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
 GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4"]
 BLK = 256 * 1024  # elements of one device activation block (256 rows x 1024); K slices of a chunk are consecutive blocks
 HERE = Path(__file__).resolve().parent / "overlay"
@@ -56,7 +57,9 @@ def build(variant: str, m_blocks: int = 1):
     col_b_bytes = N_tiles_col * K_tiles * Q8_TILE_BYTES
     total_b_bytes = C * col_b_bytes
     is_gemm = variant in GEMM_VARIANTS
-    op_code = 0 if is_gemm else OPS.index(variant)
+    is_m64 = variant in M64_OPS
+    op_code = 0 if is_gemm else OPS.index(variant.replace("_m64", ""))
+    elt_tiles = ND // 4 if is_m64 else ND   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
     KS = int(variant[-1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
     PITCH = 4 * N_dim if variant in ("pitch4", "sum_pitch4") else N_dim
@@ -70,7 +73,7 @@ def build(variant: str, m_blocks: int = 1):
     i32, f32 = np.int32, np.float32
     k_rms = ExternalFunction("ovl_rms_rows", source_file=str(HERE / "ovl_rms_rows.cc"), arg_types=[tile_ty, tile_ty, i32, i32, f32], include_dirs=inc)
     k_rope = ExternalFunction("ovl_rope_rows", source_file=str(HERE / "ovl_rope_rows.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32, i32], include_dirs=inc)
-    chunk = NELEM // ELT_COLS
+    chunk = (NELEM // 4 if is_m64 else NELEM) // ELT_COLS
 
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
     if is_gemm:
@@ -130,11 +133,15 @@ def build(variant: str, m_blocks: int = 1):
         e1 = [ObjectFifo(tile_ty, name=f"e1_{i}") for i in range(ELT_COLS)]
         e2 = [ObjectFifo(tile_ty, name=f"e2_{i}") for i in range(ELT_COLS)]
         eo = [ObjectFifo(tile_ty, name=f"eo_{i}") for i in range(ELT_COLS)]
-        rtps = [Buffer(np.ndarray[(1,), np.dtype[np.int32]], name=f"eop_{i}", use_write_rtp=True) for i in range(ELT_COLS)]
+        rtps = [Buffer(np.ndarray[(2,), np.dtype[np.int32]], name=f"eop_{i}", use_write_rtp=True) for i in range(ELT_COLS)]
+        ebars = [WorkerRuntimeBarrier() for _ in range(ELT_COLS)]
         tmp = [Buffer(tile_ty, name=f"etmp_{i}") for i in range(ELT_COLS)]
 
-        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn):
-            for _ in range_(ND):
+        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn, ebar):
+            ebar.wait_for_value(1)   # op and tile count are written by the instruction stream of this dispatch
+            nt_ = rtp[1]
+            ebar.release_with_value(-1)
+            for _ in range_(nt_):
                 a = f1.acquire(1)
                 b = f2.acquire(1)
                 o = fo.acquire(1)
@@ -169,7 +176,7 @@ def build(variant: str, m_blocks: int = 1):
                 fo.release(1)
 
         workers += [
-            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope], tile=Tile(C + i, 2))
+            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope, ebars[i]], tile=Tile(C + i, 2))
             for i in range(ELT_COLS)
         ]
 
@@ -184,7 +191,7 @@ def build(variant: str, m_blocks: int = 1):
         # row repeated (rms: 1024; rms128: 128 repeated 8x per tile); the angle row of the token (rope: tile t reads
         # 1024 elements at t*hd, of which the first hd are the token's angles)
         def btap(i):
-            if variant in ("add", "mul", "swiglu"):
+            if variant in ("add", "mul", "swiglu", "add_m64"):
                 return etaps[i]
             if variant == "silu":
                 return TensorAccessPattern([1, NELEM], 0, [1, 1, ND, TILE], [0, 0, 0, 1])
@@ -203,6 +210,9 @@ def build(variant: str, m_blocks: int = 1):
             if not is_gemm:
                 for r in rtps:
                     r[0] = op_code
+                    r[1] = elt_tiles
+                for b in ebars:
+                    b.set(1)
             else:
                 for r in krtps:
                     r[0] = K_tiles * KS
@@ -325,13 +335,18 @@ def main():
     # element-wise variants
     X = rng.normal(0, 1.5, NELEM).astype(bf16)
     Y = rng.normal(0, 1.0, NELEM).astype(bf16)
-    for code, name in enumerate(OPS):
+    for name in OPS + M64_OPS:
+        code = OPS.index(name.replace("_m64", ""))
         if only and only != 'elt':
             break
         Xd, Yd, Zd = iron.tensor(X, dtype=bf16), iron.tensor(Y, dtype=bf16), iron.zeros(NELEM, dtype=bf16)
         hdl, _ = build(name, mb)(Xd, Yd, Zd)
         g = np.asarray(Zd.numpy() if hasattr(Zd, "numpy") else Zd).astype(np.float32)
         r = elt_ref(code, X, Y)
+        if name in M64_OPS:
+            tail_zero = bool((g[NELEM // 4:] == 0).all())
+            g, r = g[:NELEM // 4], r[:NELEM // 4]
+            print(f"{name}: rows beyond 64 untouched: {tail_zero}", flush=True)
         cs = float((g * r).sum() / np.sqrt((g ** 2).sum() * (r ** 2).sum()))
         shas[name] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
         shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
