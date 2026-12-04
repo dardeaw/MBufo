@@ -544,10 +544,25 @@ bool NpuDeviceGemm::RunUnary(
   std::vector<std::unique_ptr<hrx::bo>> views;
   using Step = std::pair<std::string, std::vector<const hrx::bo*>>;
   std::vector<Step> steps;
-  const std::size_t blk = NpuDeviceMatrix::kBlockBytes;
   const std::size_t chunks = (in.rows + kChunk - 1) / kChunk,
                     slices = in.cols_pad / kSlice;
+  // overlay: the first-64-rows twin of the kernel ("..._262144" -> "..._m64")
+  std::string kernel_m64;
+  if (engine_->overlay_active()) {
+    const std::string kn(kernel);
+    const std::string suffix = "_262144";
+    if (kn.size() > suffix.size() &&
+        kn.compare(kn.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      kernel_m64 = kn.substr(0, kn.size() - suffix.size()) + "_m64";
+      if (!s->HasIronKernel(kernel_m64))
+        kernel_m64.clear();
+    }
+  }
   for (std::size_t ch = 0; ch < chunks; ++ch) {
+    const bool small = !kernel_m64.empty() && in.rows - ch * kChunk <= 64;
+    const std::string& kern = small ? kernel_m64 : std::string(kernel);
+    const std::size_t blk = small ? NpuDeviceMatrix::kBlockBytes / 4
+                                  : NpuDeviceMatrix::kBlockBytes;
     for (std::size_t sl = 0; sl < slices; ++sl) {
       views.push_back(
           std::make_unique<hrx::bo>(*in.bo, blk, in.BlockOffset(ch, sl)));
@@ -558,18 +573,18 @@ bool NpuDeviceGemm::RunUnary(
         views.push_back(std::make_unique<hrx::bo>(*second->bo, blk,
                                                   second->BlockOffset(ch, sl)));
         steps.push_back(
-            {kernel, {iv, views.back().get(), views[views.size() - 2].get()}});
+            {kern, {iv, views.back().get(), views[views.size() - 2].get()}});
       } else if (per_chunk != nullptr)
         steps.push_back(
-            {kernel, {iv, (*per_chunk)[ch].get(), views.back().get()}});
+            {kern, {iv, (*per_chunk)[ch].get(), views.back().get()}});
       else if (middle != nullptr)
-        steps.push_back({kernel, {iv, middle, views.back().get()}});
+        steps.push_back({kern, {iv, middle, views.back().get()}});
       else if (engine_->overlay_active() &&
                std::string_view(kernel) == "silu_bf16_262144")
         steps.push_back(
-            {kernel, {iv, engine_->overlay_dummy(), views.back().get()}});
+            {kern, {iv, engine_->overlay_dummy(), views.back().get()}});
       else
-        steps.push_back({kernel, {iv, views.back().get()}});
+        steps.push_back({kern, {iv, views.back().get()}});
     }
   }
   const auto t0 = std::chrono::steady_clock::now();

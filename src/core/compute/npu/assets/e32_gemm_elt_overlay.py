@@ -29,7 +29,7 @@ from aie.utils import config
 ELT_COLS, TILE, NELEM = 4, 1024, 262144
 ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
 OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64"]
-M64_OPS = ["add_m64"]   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
+M64_OPS = [o + "_m64" for o in OPS]   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
 GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4"]
 BLK = 256 * 1024  # elements of one device activation block (256 rows x 1024); K slices of a chunk are consecutive blocks
 HERE = Path(__file__).resolve().parent / "overlay"
@@ -190,17 +190,17 @@ def build(variant: str, m_blocks: int = 1):
         # second operand per op: full stream (add, mul, swiglu); a constant 1024 tile for silu (ignored); the weight
         # row repeated (rms: 1024; rms128: 128 repeated 8x per tile); the angle row of the token (rope: tile t reads
         # 1024 elements at t*hd, of which the first hd are the token's angles)
+        base_op = variant.replace("_m64", "")
+
         def btap(i):
-            if variant in ("add", "mul", "swiglu", "add_m64"):
+            if base_op in ("add", "mul", "swiglu"):
                 return etaps[i]
-            if variant == "silu":
-                return TensorAccessPattern([1, NELEM], 0, [1, 1, ND, TILE], [0, 0, 0, 1])
-            if variant == "rms":
-                return TensorAccessPattern([1, NELEM], 0, [1, 1, ND, TILE], [0, 0, 0, 1])
-            if variant == "rms128":
-                return TensorAccessPattern([1, NELEM], 0, [ND, 8, 1, 128], [0, 0, 0, 1])
-            hd = 128 if variant == "rope128" else 64
-            return TensorAccessPattern([1, NELEM], i * ND * hd, [1, 1, ND, TILE], [0, 0, hd, 1])
+            if base_op in ("silu", "rms"):
+                return TensorAccessPattern([1, NELEM], 0, [1, 1, elt_tiles, TILE], [0, 0, 0, 1])
+            if base_op == "rms128":
+                return TensorAccessPattern([1, NELEM], 0, [elt_tiles, 8, 1, 128], [0, 0, 0, 1])
+            hd = 128 if base_op == "rope128" else 64
+            return TensorAccessPattern([1, NELEM], i * elt_tiles * hd, [1, 1, elt_tiles, TILE], [0, 0, hd, 1])
 
         def seq(A_t, B_t, C_t, *h):
             ahs = h[:R]; bhs = h[R:R + C]; chs = h[R + C:R + C + 2 * C]

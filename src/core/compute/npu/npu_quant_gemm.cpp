@@ -344,7 +344,6 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
                                {"q8_1024x1024_k3", "gemm_k3"},
                                {"q8_1024x1024_k4", "gemm_k4"},
                                {"add_bf16_262144", "add"},
-                               {"add_bf16_m64", "add_m64"},
                                {"mul_bf16_262144", "mul"},
                                {"silu_bf16_262144", "silu"},
                                {"rms_norm_bf16_262144", "rms"},
@@ -357,6 +356,22 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
               error)) {
         return false;
       }
+    }
+    // m64 twins of the element-wise kernels (first 64 rows only), named by
+    // replacing the "_262144" suffix with "_m64".
+    for (const Map& m : kMap) {
+      const std::string n(m.name);
+      const std::string suffix = "_262144";
+      if (n.size() <= suffix.size() ||
+          n.compare(n.size() - suffix.size(), suffix.size(), suffix) != 0)
+        continue;
+      const std::string ins =
+          std::string(od) + "/ovl_" + m.variant + "_m64.insts.bin";
+      if (!std::filesystem::exists(ins))
+        continue;
+      if (!session_->LoadIronKernel(
+              n.substr(0, n.size() - suffix.size()) + "_m64", xcl, ins, error))
+        return false;
     }
     overlay_dummy_ = session_->AllocBo(4096, error);
     if (!overlay_dummy_)
