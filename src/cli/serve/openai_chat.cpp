@@ -63,7 +63,12 @@ namespace {
 
 struct ParsedChatRequest {
   ChatRequest chat;
+  ReasoningApplied reasoning_applied;
   std::string model;
+
+// Compact per-response echo of the resolved thinking contract, so agents can
+// verify the interlock instead of trusting it blindly. Mirrors
+// ReasoningAppliedJson for header-only surfaces (SSE, streaming).
   std::size_t max_tokens{0};
   sampling::SamplingConfig sampling;
   bool stream{false};
@@ -912,17 +917,15 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     }
   }
   const ReasoningOptions defaults = backend.reasoning_defaults();
-  if (!output->chat.reasoning.enabled.has_value()) {
-    output->chat.reasoning.enabled = defaults.enabled;
-  }
-  if (!output->chat.reasoning.effort.has_value()) {
-    output->chat.reasoning.effort = defaults.effort;
-  }
-  if (!output->chat.reasoning.preserve_thinking.has_value()) {
-    output->chat.reasoning.preserve_thinking = defaults.preserve_thinking;
-  }
-  if (!output->chat.reasoning.budget_tokens.has_value()) {
-    output->chat.reasoning.budget_tokens = defaults.budget_tokens;
+  // Resolve the request against the loaded model family's thinking contract:
+  // unsupported off-switches fail fast, efforts collapse to native steps,
+  // budgets clamp. The applied values travel with the parsed request for
+  // per-response feedback.
+  std::string resolve_error;
+  if (!ResolveEffectiveReasoning(backend.reasoning_capability(),
+                                 &output->chat.reasoning, defaults,
+                                 &output->reasoning_applied, &resolve_error)) {
+    return Error(400, "Bad Request", resolve_error, "invalid_reasoning");
   }
 
   if (const json::Value* stream = body.find("stream");
@@ -3707,6 +3710,10 @@ HttpResponse NonStreamingResponse(
   response["choices"] = std::move(choices);
   response["usage"] = Usage(result);
   response["timings"] = GenerationTimings(result);
+  json::Value metadata = json::Value::object();
+  metadata["reasoning_applied"] =
+      ReasoningAppliedJson(request.reasoning_applied);
+  response["metadata"] = std::move(metadata);
   RecordServerMetrics(result);
 
   std::ostringstream timing;
@@ -3714,14 +3721,31 @@ HttpResponse NonStreamingResponse(
          << ", inter_token;dur=" << result.mean_inter_token_ms
          << ", max_inter_token;dur=" << result.max_inter_token_ms;
 
+  std::string applied = request.reasoning_applied.enabled
+                                ? "on effort=" +
+                                      std::string(ReasoningEffortName(
+                                          request.reasoning_applied.effort))
+                                : "off";
+  if (request.reasoning_applied.effort_mapped) applied += " effort_mapped";
+  if (request.reasoning_applied.budget_clamped) applied += " budget_clamped";
   return {
       .status = 200,
       .reason = "OK",
       .body = response.dump(),
-      .headers = {{"Server-Timing", timing.str()}},
+      .headers = {{"Server-Timing", timing.str()},
+                  {"X-Mbufo-Reasoning-Applied", applied}},
       .streaming_body = {},
       .log_details = GenerationLogDetails(result),
   };
+}
+
+std::string ReasoningAppliedHeader(const ReasoningApplied& applied) {
+  if (!applied.enabled) return "off";
+  std::string out =
+      "on effort=" + std::string(ReasoningEffortName(applied.effort));
+  if (applied.effort_mapped) out += " effort_mapped";
+  if (applied.budget_clamped) out += " budget_clamped";
+  return out;
 }
 
 HttpResponse StreamingResponse(
@@ -3744,6 +3768,8 @@ HttpResponse StreamingResponse(
               {"Content-Type", "text/event-stream"},
               {"Cache-Control", "no-cache"},
               {"X-Accel-Buffering", "no"},
+              {"X-Mbufo-Reasoning-Applied",
+               ReasoningAppliedHeader(request.reasoning_applied)},
           },
       .streaming_body =
           [request, generation = std::move(generation), id, created, model,
@@ -4529,9 +4555,24 @@ private:
 template<typename Output>
 HttpResponse CreateCompatibilityResponse(
     const HttpRequest& request, TextGenerationBackend& backend,
-    const ChatRequest& chat, std::size_t max_tokens,
+    ChatRequest chat, std::size_t max_tokens,
     const sampling::SamplingConfig& sampling, bool stream,
     std::string_view requested_model) {
+  // Single choke point for the Messages/Responses families: resolve the
+  // request against the loaded model family's thinking contract before any
+  // prompt is rendered. Unsupported off-switches fail fast, efforts collapse
+  // to native steps, budgets clamp; the applied values feed the response
+  // headers below.
+  ReasoningApplied reasoning_applied;
+  {
+    std::string resolve_error;
+    if (!ResolveEffectiveReasoning(backend.reasoning_capability(),
+                                   &chat.reasoning,
+                                   backend.reasoning_defaults(),
+                                   &reasoning_applied, &resolve_error)) {
+      return Error(400, "Bad Request", resolve_error, "invalid_reasoning");
+    }
+  }
   const auto initial = backend.initial_output_state(chat);
   auto generation = backend.start_chat(chat, max_tokens, sampling,
                                        request.is_cancelled, stream);
@@ -4658,7 +4699,9 @@ HttpResponse CreateCompatibilityResponse(
             .body = {},
             .headers = {{"Content-Type", "text/event-stream"},
                         {"Cache-Control", "no-cache"},
-                        {"X-Accel-Buffering", "no"}},
+                        {"X-Accel-Buffering", "no"},
+                        {"X-Mbufo-Reasoning-Applied",
+                         ReasoningAppliedHeader(reasoning_applied)}},
             .streaming_body =
                 [run](const HttpResponse::BodyWriter& writer) {
                   (void)run(writer);
@@ -4670,7 +4713,9 @@ HttpResponse CreateCompatibilityResponse(
   return {.status = 200,
           .reason = "OK",
           .body = response.dump(),
-          .headers = {{"Server-Timing", *timing}},
+          .headers = {{"Server-Timing", *timing},
+                      {"X-Mbufo-Reasoning-Applied",
+                       ReasoningAppliedHeader(reasoning_applied)}},
           .log_details = stream_log->details};
 }
 

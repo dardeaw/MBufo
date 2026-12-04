@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -460,6 +461,10 @@ HttpResponse ModelAdminService::Handle(const HttpRequest& req) {
     return HandleReload(req);
   if (req.path == "/admin/eject" && req.method == "POST")
     return HandleEject(req);
+  if (req.path == "/admin/reasoning" && req.method == "GET")
+    return HandleReasoningList(req);
+  if (req.path == "/admin/reasoning" && req.method == "POST")
+    return HandleReasoningSet(req);
   if (req.path == "/admin/default" && req.method == "POST")
     return HandleSetDefault(req);
   return AdminErr(404, "Not Found", "no admin route for this path",
@@ -521,6 +526,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
     row["names"] = std::move(names);
     row["context_length"] = static_cast<std::size_t>(info.max_context);
     row["ready"] = info.ready;
+    row["reasoning"] = ReasoningCapabilityJson(info.reasoning);
     row["is_default"] = info.is_default;
     row["last_used_ms"] = static_cast<std::size_t>(info.last_used_ms);
     row["idle_ms"] = static_cast<std::size_t>(info.idle_ms);
@@ -1793,6 +1799,130 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
   resp["memory"] = mem_after.ToJson();
   resp["note"] =
       "model dropped from registry and GPU/host memory reclaimed (in-flight requests finish cleanly first if busy)";
+  return AdminOk(std::move(resp));
+}
+
+namespace {
+
+json::Value ReasoningDefaultsJson(const ReasoningOptions& defaults) {
+  json::Value out = json::Value::object();
+  if (defaults.enabled.has_value())
+    out["enabled"] = *defaults.enabled;
+  else
+    out["enabled"] = json::Value(nullptr);
+  if (defaults.effort.has_value())
+    out["effort"] = std::string(ReasoningEffortName(*defaults.effort));
+  else
+    out["effort"] = json::Value(nullptr);
+  if (defaults.preserve_thinking.has_value())
+    out["preserve_thinking"] = *defaults.preserve_thinking;
+  else
+    out["preserve_thinking"] = json::Value(nullptr);
+  if (defaults.budget_tokens.has_value())
+    out["budget_tokens"] = static_cast<std::size_t>(*defaults.budget_tokens);
+  else
+    out["budget_tokens"] = json::Value(nullptr);
+  return out;
+}
+
+}  // namespace
+
+HttpResponse ModelAdminService::HandleReasoningList(const HttpRequest&) {
+  json::Value resp = json::Value::object();
+  json::Value data = json::Value::array();
+  for (const auto& info : registry_->List()) {
+    json::Value row = json::Value::object();
+    row["id"] = info.id;
+    row["ready"] = info.ready;
+    row["reasoning"] = ReasoningCapabilityJson(info.reasoning);
+    const auto backend = registry_->Resolve(info.id);
+    if (backend != nullptr)
+      row["defaults"] = ReasoningDefaultsJson(backend->reasoning_defaults());
+    else
+      row["defaults"] = json::Value(nullptr);
+    data.push_back(std::move(row));
+  }
+  resp["data"] = std::move(data);
+  return AdminOk(std::move(resp));
+}
+
+HttpResponse ModelAdminService::HandleReasoningSet(const HttpRequest& req) {
+  json::Value body;
+  try {
+    body = json::parse(req.body);
+  } catch (const std::exception& e) {
+    return AdminErr(400, "Bad Request", e.what(), "parse_error");
+  }
+  if (!body.is_object())
+    return AdminErr(400, "Bad Request", "request body must be an object",
+                    "invalid_request");
+  const std::string model = body.member_str("model");
+  if (model.empty())
+    return AdminErr(400, "Bad Request", "'model' is required",
+                    "missing_model");
+  const auto backend = registry_->Resolve(model);
+  if (backend == nullptr)
+    return AdminErr(404, "Not Found",
+                    "model '" + model + "' is not loaded", "model_not_found");
+  ReasoningOptions defaults = backend->reasoning_defaults();
+  if (const auto* enabled = body.find("enabled");
+      enabled != nullptr && !enabled->is_null()) {
+    if (!enabled->is_bool())
+      return AdminErr(400, "Bad Request", "'enabled' must be a boolean",
+                       "invalid_reasoning");
+    defaults.enabled = enabled->as_bool();
+  }
+  if (const auto* effort = body.find("effort");
+      effort != nullptr && !effort->is_null()) {
+    if (!effort->is_string())
+      return AdminErr(400, "Bad Request", "'effort' must be a string",
+                       "invalid_reasoning");
+    const std::string name = effort->get_str();
+    if (name == "none" || name == "off") {
+      defaults.enabled = false;
+    } else if (const auto parsed = TryParseReasoningEffort(name)) {
+      defaults.effort = *parsed;
+    } else {
+      return AdminErr(400, "Bad Request",
+                      "'effort' must be none, minimal, low, medium, high, "
+                      "xhigh, or max",
+                      "invalid_reasoning");
+    }
+  }
+  if (const auto* preserve = body.find("preserve_thinking");
+      preserve != nullptr && !preserve->is_null()) {
+    if (!preserve->is_bool())
+      return AdminErr(400, "Bad Request",
+                       "'preserve_thinking' must be a boolean",
+                       "invalid_reasoning");
+    defaults.preserve_thinking = preserve->as_bool();
+  }
+  if (const auto* budget = body.find("budget_tokens");
+      budget != nullptr && !budget->is_null()) {
+    if (!budget->is_number())
+      return AdminErr(400, "Bad Request",
+                       "'budget_tokens' must be a number",
+                       "invalid_reasoning");
+    const double value = budget->as_double();
+    if (!std::isfinite(value) || value < -1.0 || value > 2147483647.0 ||
+        std::floor(value) != value)
+      return AdminErr(400, "Bad Request",
+                       "'budget_tokens' must be -1 or a nonnegative integer",
+                       "invalid_reasoning");
+    if (value < 0.0)
+      defaults.budget_tokens = std::nullopt;
+    else
+      defaults.budget_tokens = static_cast<std::size_t>(value);
+  }
+  if (!backend->set_reasoning_defaults(defaults))
+    return AdminErr(503, "Service Unavailable",
+                    "model backend does not retain reasoning defaults",
+                    "reasoning_not_supported");
+  json::Value resp = json::Value::object();
+  resp["model"] = backend->model_id();
+  resp["defaults"] = ReasoningDefaultsJson(backend->reasoning_defaults());
+  resp["reasoning"] =
+      ReasoningCapabilityJson(backend->reasoning_capability());
   return AdminOk(std::move(resp));
 }
 

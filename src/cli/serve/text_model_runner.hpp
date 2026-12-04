@@ -18,6 +18,7 @@
 #include "src/cache/adapter.hpp"
 #include "src/cache/ledger.hpp"
 #include "src/cli/serve/continuation_cache.hpp"
+#include "src/core/reasoning.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
 #include "src/core/sampling.hpp"
@@ -354,6 +355,12 @@ public:
   [[nodiscard]] virtual ReasoningTags ReasoningBudgetTags() const {
     return {"<think>", "</think>", {"</think>"}};
   }
+  /// Machine-readable thinking contract of this runner's model family.
+  /// Pure virtual: a new runner MUST declare its family capability via
+  /// mbufo::CapabilityForFamily (it does not compile otherwise), so a new
+  /// model can never silently fall through the agent interlock.
+  [[nodiscard]] virtual mbufo::ReasoningCapability reasoning_capability()
+      const = 0;
   /// Zero when the vocabulary cannot be enumerated.
   [[nodiscard]] virtual std::uint32_t VocabularySize() const { return 0; }
   /// A budget for a prompt that opens reasoning, or null when the tags are not
