@@ -3060,6 +3060,11 @@ public:
     qfn.set_position(qfn.position() + 1);
   }
 
+  // unbreak MTP broken in 16118c80
+  [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
+    return true;
+  }
+
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     return SelectNext(state, sampler);
@@ -3074,6 +3079,11 @@ public:
     if (max_tokens == 0) {
       throw std::invalid_argument(
           "Qwen3.8-Flash-Next MTP decode budget must be at least one token");
+    }
+    // compensate for SupportsConstrainedSpeculative=true
+    if (sampler.ForcedToken().has_value() ||
+        sampler.config().reasoning_budget != nullptr) {
+      return DecodeSingleStep(state, sampler);
     }
     auto& qfn = RequireQwenFlashNextState(state);
     if (qfn.position() >= max_context_) {
