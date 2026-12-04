@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
@@ -427,6 +428,11 @@ public:
       return true;
     }
     QuantWeightMatrix qm;
+    // Round to the packer's grid first (nearest) as the engine path does; the
+    // packer alone floors, a -0.5 LSB bias on every weight.
+    if (mode_ == NpuQuantMode::kQ8Bfp16 &&
+        std::getenv("NPU_DIT_FLOOR") == nullptr)
+      graph::RoundBfp16Ebs8NK(w.data(), N, K);
     if (!engine_->PackMatrixNK(w.data(), N, K, mode_, false, &qm, error)) {
       return false;
     }
