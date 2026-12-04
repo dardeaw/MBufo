@@ -456,6 +456,31 @@ int main() {
     if (!ok || c < 0.9995)
       ++failures;
   }
+  // Mean pooling on the device vs host.
+  if (dev.HasMeanRows()) {
+    for (const std::size_t n : {std::size_t(5), std::size_t(300),
+                                std::size_t(1000), std::size_t(2000)}) {
+      std::vector<float> x(n * 1024), ref(1024, 0.f), got(1024);
+      for (auto& v : x)
+        v = 0.5f + nd(rng);
+      for (std::size_t r = 0; r < n; ++r)
+        for (std::size_t c = 0; c < 1024; ++c)
+          ref[c] += x[r * 1024 + c] / float(n);
+      NpuDeviceMatrix dx, dm;
+      double ms = 0;
+      bool ok = dev.Upload(x.data(), n, 1024, &dx, &err) &&
+                dev.MeanRows(&dx, n, &dm, &ms, &err);
+      double c = 0;
+      if (ok) {
+        dev.DownloadRows(dm, 0, 1, got.data());
+        c = Cos(ref, got);
+      }
+      std::printf("[device] mean pool n=%zu cos=%.6f %.2fms ok=%d %s\n", n, c,
+                  ms, ok ? 1 : 0, ok ? "" : err.c_str());
+      if (!ok || c < 0.9995)
+        ++failures;
+    }
+  }
   std::puts(failures == 0 ? "DEVICE_GEMM_PASS" : "DEVICE_GEMM_FAIL");
   return failures == 0 ? 0 : 1;
 }
