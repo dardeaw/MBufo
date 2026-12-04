@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 
@@ -470,6 +471,10 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
   const std::size_t kb_count = w.Kp / kSlice;
   const std::size_t operands =
       kb_count + (bias != nullptr ? 1 : 0) + (residual != nullptr ? 1 : 0);
+  if (std::getenv("MBUFO_NPU_RUN_TRACE") != nullptr)
+    std::fprintf(stderr, "[gemm-run] kb=%zu nb=%zu bias=%d res=%d rows=%zu\n",
+                 kb_count, w.Np / kSlice, bias != nullptr, residual != nullptr,
+                 a.rows);
   if (residual != nullptr &&
       (!sum_ready_ || residual->bo == nullptr || residual->cols_pad != w.Np ||
        residual->rows_pad < a.rows_pad)) {
@@ -478,6 +483,15 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
           "NpuDeviceGemm::Run: a residual needs the sum path and a matrix of "
           "the output's shape";
     return false;
+  }
+  if (engine_->overlay_active() && add_ready_ && bias == nullptr &&
+      w.long_k_s == kb_count && kb_count >= 2 && kb_count <= 4 &&
+      w.long_k.size() == w.Np / kSlice && w.mode == NpuQuantMode::kQ8Bfp16 &&
+      (residual == nullptr ||
+       (residual->bo != nullptr && residual->cols_pad == w.Np &&
+        residual->rows_pad >= a.rows_pad)) &&
+      std::getenv("MBUFO_NPU_NO_LONGK") == nullptr) {
+    return RunLongKPath(a, w, c, npu_ms, error, residual);
   }
   if (operands > 1 && sum_ready_) {
     // Row family by the same cost rule as NpuQuantGemmEngine::Gemm.
@@ -901,6 +915,88 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
         if (steps.size() >= kBatchSteps && !flush())
           return false;
       }
+    }
+  }
+  return flush();
+}
+
+// Overlay only: the whole K (2..4 blocks) in one dispatch per (64-row
+// sub-block, N block), then an optional residual add on the 256-row block.
+bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
+                                 const QuantWeightMatrix& w, NpuDeviceMatrix* c,
+                                 double* npu_ms, std::string* error,
+                                 const NpuDeviceMatrix* residual) {
+  const std::size_t kb_count = w.Kp / kSlice, nb_count = w.Np / kSlice;
+  if (!EnsureMatrix(a.rows, w.N, c, error))
+    return false;
+  if (c->cols_pad != w.Np) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::Run: output width mismatch";
+    return false;
+  }
+  const std::string kernel = "q8_1024x1024_k" + std::to_string(kb_count);
+  const std::size_t chunks = c->rows_pad / kChunk;
+  const std::size_t blk = NpuDeviceMatrix::kBlockBytes;
+  constexpr std::size_t R = 64;
+  const std::size_t sub_bytes = R * kSlice * sizeof(std::uint16_t);
+  if (residual != nullptr) {
+    if (partials_.empty())
+      partials_.resize(1);
+    if (!EnsureBuffer(&partials_[0], c->bytes(), error))
+      return false;
+  }
+  hrx::ext::bo* const target = residual != nullptr ? partials_[0].get()
+                                                   : c->bo.get();
+  std::vector<std::unique_ptr<hrx::bo>> views;
+  auto view = [&](hrx::bo* parent, std::size_t bytes,
+                  std::size_t off) -> const hrx::bo* {
+    views.push_back(std::make_unique<hrx::bo>(*parent, bytes, off));
+    return views.back().get();
+  };
+  using Step = std::pair<std::string, std::vector<const hrx::bo*>>;
+  std::vector<Step> steps;
+  HrxSession* s = engine_->session();
+  auto flush = [&]() -> bool {
+    if (steps.empty())
+      return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = s->RunKernelChain(steps, error);
+    if (npu_ms != nullptr) {
+      *npu_ms += std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+    }
+    steps.clear();
+    return ok;
+  };
+  for (std::size_t ch = 0; ch < chunks; ++ch) {
+    if (ch * kChunk >= a.rows)
+      break;
+    for (std::size_t nb = 0; nb < nb_count; ++nb) {
+      for (std::size_t sub = 0; sub < kChunk / R; ++sub) {
+        const std::size_t row0 = sub * R;
+        if (ch * kChunk + row0 >= a.rows)
+          break;
+        // A spans the S consecutive K blocks of this chunk; the kernel reads
+        // this row sub-block of each (block stride = one 256x1024 block).
+        const hrx::bo* av =
+            view(a.bo.get(), (kb_count - 1) * blk + sub_bytes,
+                 a.BlockOffset(ch, 0) + row0 * kSlice * sizeof(std::uint16_t));
+        const hrx::bo* cv =
+            view(target, sub_bytes,
+                 c->BlockOffset(ch, nb) + row0 * kSlice * sizeof(std::uint16_t));
+        steps.push_back({kernel, {av, w.long_k[nb].get(), cv}});
+      }
+      if (residual != nullptr) {
+        const std::size_t off = c->BlockOffset(ch, nb);
+        steps.push_back({kAddKernel,
+                         {view(target, blk, off),
+                          view(residual->bo.get(), blk,
+                               residual->BlockOffset(ch, nb)),
+                          view(c->bo.get(), blk, off)}});
+      }
+      if (steps.size() >= kBatchSteps && !flush())
+        return false;
     }
   }
   return flush();
