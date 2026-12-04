@@ -198,7 +198,7 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 
 - Inkling-2-Mini（UD-Q4_K_M、h6，關閉推測解碼，經 HTTP 服務測得）：2K tokens prefill 1,325 tok/s，23K tokens 1,053 tok/s；2K 上下文 decode 31.6 tok/s。該 llama.cpp 版本無法載入其循環架構，故無 llama.cpp 對照。
 
-- Qwen4-35B-A3B（`UD-Q4_K_XL` / `UD-Q4_K_M`，關閉投機解碼、預設分塊 Q8 KV，經 HTTP 服務測得）：2K prefill **1,842 / 2,301 tok/s**，2K decode **49.6 / 54.9 tok/s**。`llama.cpp 5d9e5ac30` 尚不支援 `qwen4exp` 架構（`llama_bench: error: failed to load model`），故無 llama.cpp 對照。
+- Qwen4-35B-A3B（`UD-Q4_K_XL` / `UD-Q4_K_M`，關閉投機解碼、預設分塊 Q8 KV，經 HTTP 服務測得）：2K prefill **1,940 / 2,493 tok/s**，2K decode **53.7 / 58.0 tok/s**。`llama.cpp 5d9e5ac30` 尚不支援 `qwen4exp` 架構（`llama_bench: error: failed to load model`），故無 llama.cpp 對照。
 
 - EmbeddingGemma 2（BF16，文字路徑；`tools/convert/embeddinggemma2_to_gguf.py`）尚不受 llama.cpp 支援，因此沒有 llama.cpp 對照。MBufo 的向量與獨立的 PyTorch 實作一致（6 段 4 到 908 token 的文字，餘弦相似度 1.000000）。經 HTTP 服務，15 到 23 token 的請求約 10 ms，908 token 為 76 ms（11.9K tok/s）；同一節點上以 32 個 CPU 執行緒（FP32）執行的 PyTorch 實作，13 token 需要 24.7 ms，908 token 需要 364 ms（這台機器上的 PyTorch ROCm 無法執行）。
 
