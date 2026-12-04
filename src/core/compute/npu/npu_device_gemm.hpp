@@ -161,6 +161,29 @@ public:
   [[nodiscard]] bool SwiGlu(const NpuDeviceMatrix& gate,
                             const NpuDeviceMatrix& up, NpuDeviceMatrix* out,
                             double* npu_ms, std::string* error);
+  /// Device-side KV append (overlay only): row 0 of `src` (one 1024-wide
+  /// slice) is written to row `dst_row` of `dst` by an m64 add against a zero
+  /// block, so rows dst_row+1..dst_row+63 receive src rows 1..63 (zero in
+  /// decode; the caller keeps dst_row + 64 inside the buffer).
+  [[nodiscard]] bool HasDeviceAppend() const;
+  /// True while the session defers dispatches (see HrxSession::SetDeferred).
+  [[nodiscard]] bool Deferring() const;
+  [[nodiscard]] bool AppendRowDevice(const NpuDeviceMatrix& src,
+                                     NpuDeviceMatrix* dst, std::size_t dst_row,
+                                     std::string* error);
+  /// out = a + b over the first 64 rows (overlay m64 add; decode vectors).
+  [[nodiscard]] bool AddRows64(const NpuDeviceMatrix& a,
+                               const NpuDeviceMatrix& b, NpuDeviceMatrix* out,
+                               std::string* error);
+  /// A 2048-wide constant that carries a context length n in the layout the
+  /// overlay attention reads (int32 in row 1 of each column's query block);
+  /// rewritten (after a flush of pending dispatches) only when n changes.
+  [[nodiscard]] const NpuDeviceMatrix* LengthCarrier(std::size_t n,
+                                                     std::string* error);
+  /// 2048-wide constant: 1.0 in row 0, zero elsewhere. Rows 1.. of a decode
+  /// activation are not zero in deeper layers (attention writes garbage rows),
+  /// so the query is masked (mul) before the length carrier is added.
+  [[nodiscard]] const NpuDeviceMatrix* RowZeroMask(std::string* error);
   [[nodiscard]] bool Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
                          NpuDeviceMatrix* out, double* npu_ms,
                          std::string* error);
@@ -281,6 +304,9 @@ private:
   bool rope64_ready_{false};
   std::vector<std::unique_ptr<hrx::ext::bo>> rope_angles_;
   bool mul_ready_{false};
+  std::unique_ptr<hrx::ext::bo> zero64_;
+  NpuDeviceMatrix length_carrier_, row_mask_;
+  std::size_t length_value_{0};
   Family fams_[6] = {
       {"q8_1024x1024", 64, 60.0, false, NpuQuantMode::kQ8Bfp16},
       {"q8_1024x1024_m128", 128, 80.0, false, NpuQuantMode::kQ8Bfp16},

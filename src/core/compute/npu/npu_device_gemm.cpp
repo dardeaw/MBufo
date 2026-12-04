@@ -770,6 +770,89 @@ bool NpuDeviceGemm::SwiGlu(const NpuDeviceMatrix& gate,
   return RunUnary("swiglu_bf16_262144", gate, out, npu_ms, error, nullptr, &up);
 }
 
+bool NpuDeviceGemm::Deferring() const {
+  return engine_->session()->deferred();
+}
+
+bool NpuDeviceGemm::HasDeviceAppend() const {
+  return add_ready_ && engine_->overlay_active() &&
+         engine_->session()->HasIronKernel("add_bf16_m64");
+}
+
+bool NpuDeviceGemm::AppendRowDevice(const NpuDeviceMatrix& src,
+                                    NpuDeviceMatrix* dst, std::size_t dst_row,
+                                    std::string* error) {
+  constexpr std::size_t kView = NpuDeviceMatrix::kBlockBytes / 4;  // 64 rows
+  const std::size_t off =
+      dst->BlockOffset(dst_row / kChunk, 0) +
+      (dst_row % kChunk) * NpuDeviceMatrix::kColSlice * 2;
+  if (!HasDeviceAppend() || src.cols_pad != NpuDeviceMatrix::kColSlice ||
+      dst->cols_pad != NpuDeviceMatrix::kColSlice || src.bo == nullptr ||
+      dst->bo == nullptr || off + kView > dst->bo->size()) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::AppendRowDevice: unsupported shape or range";
+    return false;
+  }
+  if (zero64_ == nullptr) {
+    zero64_ = engine_->session()->AllocBo(kView, error);
+    if (zero64_ == nullptr)
+      return false;
+  }
+  hrx::bo in_v(*src.bo, kView, src.BlockOffset(0, 0));
+  hrx::bo out_v(*dst->bo, kView, off);
+  return engine_->session()->RunKernelChain(
+      {{"add_bf16_m64", {&in_v, zero64_.get(), &out_v}}}, error);
+}
+
+bool NpuDeviceGemm::AddRows64(const NpuDeviceMatrix& a,
+                              const NpuDeviceMatrix& b, NpuDeviceMatrix* out,
+                              std::string* error) {
+  if (!HasDeviceAppend() || a.rows > 64 || a.rows_pad != b.rows_pad ||
+      a.cols_pad != b.cols_pad) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::AddRows64: unsupported operands";
+    return false;
+  }
+  return RunUnary(kAddKernel, a, out, nullptr, error, nullptr, &b);
+}
+
+const NpuDeviceMatrix* NpuDeviceGemm::RowZeroMask(std::string* error) {
+  if (row_mask_.bo == nullptr) {
+    if (!Allocate(2, 2048, &row_mask_, error))
+      return nullptr;
+    auto* p = row_mask_.bo->map<std::uint16_t*>();
+    std::memset(p, 0, row_mask_.bo->size());
+    for (std::size_t s = 0; s < 2; ++s)
+      for (std::size_t i = 0; i < NpuDeviceMatrix::kColSlice; ++i)
+        p[row_mask_.BlockOffset(0, s) / 2 + i] = 0x3F80;  // 1.0 bf16
+    row_mask_.bo->flush();
+  }
+  return &row_mask_;
+}
+
+const NpuDeviceMatrix* NpuDeviceGemm::LengthCarrier(std::size_t n,
+                                                    std::string* error) {
+  if (length_carrier_.bo == nullptr) {
+    if (!Allocate(2, 2048, &length_carrier_, error))
+      return nullptr;
+    std::memset(length_carrier_.bo->map<void*>(), 0, length_carrier_.bo->size());
+    length_value_ = 0;
+  }
+  if (length_value_ != n) {
+    (void)engine_->session()->FlushPending(nullptr);
+    auto* p = length_carrier_.bo->map<std::uint16_t*>();
+    for (std::size_t c = 0; c < 4; ++c) {
+      const std::size_t at =
+          length_carrier_.BlockOffset(0, c / 2) / 2 + 1024 + (c % 2) * 512;
+      p[at] = static_cast<std::uint16_t>((n & 0x3FFF) | 0x4000);  // normal bf16
+      p[at + 1] = 0;
+    }
+    length_carrier_.bo->flush();
+    length_value_ = n;
+  }
+  return &length_carrier_;
+}
+
 bool NpuDeviceGemm::Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
                         NpuDeviceMatrix* out, double* npu_ms,
                         std::string* error) {
@@ -817,6 +900,12 @@ bool NpuDeviceGemm::Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
             FloatToBf16Rne(float(std::sin(pos * inv[i])));
       }
     }
+    // a chunk with at most 64 valid rows runs the m64 kernel: rows past the
+    // valid ones get a zero angle (cos = sin = 0), so the output rows are
+    // exactly zero (the decode query needs a zero row 1 for the length word)
+    if (valid_rows < 64)
+      std::memset(p + valid_rows * head_dim, 0,
+                  (64 - valid_rows) * head_dim * sizeof(std::uint16_t));
     rope_angles_[ch]->flush();
   }
   if (!same)
@@ -1044,10 +1133,40 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
     steps.clear();
     return ok;
   };
+  // Wide-N (LM head): 8 consecutive 1024-wide N blocks in one dispatch, for
+  // runs of blocks without a bias/residual add, when the chunk has <= 64 valid
+  // rows and the weight blocks are contiguous in the arena in N order.
+  constexpr std::size_t kWide = 8;
+  bool wide_ok = kb_count == 1 && w.arena != nullptr && residual == nullptr &&
+                 engine_->session()->HasIronKernel("q8_1024x1024_wn8") &&
+                 w.blocks.size() == nb_count;
+  for (std::size_t i = 0; wide_ok && i < w.blocks.size(); ++i)
+    wide_ok = w.blocks[i].n0 == i * kSlice && w.blocks[i].k0 == 0 &&
+              w.blocks[i].view != nullptr &&
+              w.blocks[i].view->size() == kQ8Block1024Bytes &&
+              w.blocks[i].view->bind_offset_ == i * kQ8Block1024Bytes;
   for (std::size_t ch = 0; ch < chunks; ++ch) {
     if (ch * kChunk >= a.rows)
       break;
     for (std::size_t nb = 0; nb < nb_count; ++nb) {
+      if (wide_ok && a.rows - ch * kChunk <= R && nb + kWide <= nb_count) {
+        bool plain = true;
+        for (std::size_t j = 0; j < kWide; ++j)
+          plain = plain && !bias_at(nb + j);
+        if (plain) {
+          const hrx::bo* av = view(
+              a.bo.get(), sub_bytes, a.BlockOffset(ch, 0));
+          const hrx::bo* wv = view(w.arena.get(), kWide * kQ8Block1024Bytes,
+                                   nb * kQ8Block1024Bytes);
+          const hrx::bo* cv =
+              view(c->bo.get(), kWide * blk, c->BlockOffset(ch, nb));
+          steps.push_back({"q8_1024x1024_wn8", {av, wv, cv}});
+          nb += kWide - 1;
+          if (steps.size() >= kBatchSteps && !flush())
+            return false;
+          continue;
+        }
+      }
       for (std::size_t sub = 0; sub < kChunk / R; ++sub) {
         const std::size_t row0 = sub * R;
         if (ch * kChunk + row0 >= a.rows)

@@ -198,11 +198,15 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
   const auto ms = [](Clock::time_point a) {
     return std::chrono::duration<double, std::milli>(Clock::now() - a).count();
   };
-  // Deferred submission across ops (opt-in, MBUFO_NPU_DEFER=1): the device
-  // ops of a layer enqueue into one stream and only host-visible points wait.
+  // Deferred submission across ops (default on; MBUFO_NPU_NO_DEFER=1 or
+  // MBUFO_NPU_DEFER=0 turns it off): the device ops of a layer enqueue into one
+  // stream and only host-visible points wait.
   static const bool defer = [] {
+    const char* off = std::getenv("MBUFO_NPU_NO_DEFER");
+    if (off != nullptr && off[0] != '\0' && off[0] != '0')
+      return false;
     const char* v = std::getenv("MBUFO_NPU_DEFER");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    return v == nullptr || v[0] == '\0' || v[0] != '0';
   }();
   const auto DeferrableKind = [](OpKind k) {
     return k == OpKind::kLinear || k == OpKind::kRmsNorm ||

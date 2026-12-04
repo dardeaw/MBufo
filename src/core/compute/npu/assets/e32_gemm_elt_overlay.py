@@ -35,7 +35,8 @@ M64_OPS = [o + "_m64" for o in OPS]
 ATTN_PADS = [256, 512, 1024, 2048, 4096]
 ATTN_VARIANTS = [f"attn_p{n}" for n in ATTN_PADS]
 KV_TOK = 4096   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
-GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4"]
+GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4", "gemm_wn8"]
+WN_G = 8   # N blocks of 1024 per dispatch in the wide-N variant (LM head)
 BLK = 256 * 1024  # elements of one device activation block (256 rows x 1024); K slices of a chunk are consecutive blocks
 HERE = Path(__file__).resolve().parent / "overlay"
 EPS = 1e-6
@@ -69,6 +70,7 @@ def build(variant: str, m_blocks: int = 1):
     elt_tiles = NPAD // 4 if is_attn else (ND // 4 if is_m64 else ND)   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
     KS = int(variant[-1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
+    G = WN_G if variant == "gemm_wn8" else 1   # N blocks per dispatch
     PITCH = 4 * N_dim if variant in ("pitch4", "sum_pitch4") else N_dim
     A_PITCH = 4 * K_dim if is_sum else K_dim
 
@@ -86,8 +88,8 @@ def build(variant: str, m_blocks: int = 1):
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
     if is_gemm:
         A_ty = np.ndarray[((M * A_PITCH) if KS == 1 else KS * BLK,), np.dtype[bf16]]
-        B_ty = np.ndarray[(KS * total_b_bytes,), np.dtype[np.uint8]]
-        C_ty = np.ndarray[(M * PITCH,), np.dtype[bf16]]
+        B_ty = np.ndarray[(KS * G * total_b_bytes,), np.dtype[np.uint8]]
+        C_ty = np.ndarray[((M * PITCH) if G == 1 else G * BLK,), np.dtype[bf16]]
     elif is_attn:
         A_ty = np.ndarray[(2 * BLK,), np.dtype[bf16]]
         B_ty = np.ndarray[(2 * KV_TOK * 1024,), np.dtype[bf16]]
@@ -115,16 +117,17 @@ def build(variant: str, m_blocks: int = 1):
                 )
                 of_c_in[c][pr * 2], of_c_in[c][pr * 2 + 1] = subs[0], subs[1]
 
-        krtps = [Buffer(np.ndarray[(1,), np.dtype[np.int32]], name=f"krtp_{c}_{r}", use_write_rtp=True) for c in range(C) for r in range(R)]
+        krtps = [Buffer(np.ndarray[(2,), np.dtype[np.int32]], name=f"krtp_{c}_{r}", use_write_rtp=True) for c in range(C) for r in range(R)]
 
         kbars = [WorkerRuntimeBarrier() for _ in range(C * R)]
 
         def gemm_body(oa, ob, oc, mm_fn, z_fn, ce_fn, krtp, bar):
             bar.wait_for_value(1)   # the K tile count is written by the instruction stream of this dispatch
             kk = krtp[0]
+            nn = krtp[1]   # N tiles of this dispatch (wide-N variants run several 1024-wide blocks)
             bar.release_with_value(-1)   # re-arm: the next dispatch waits for its own set(1)
             ce_fn()
-            for _ in range_(N_tiles_col):
+            for _ in range_(nn):
                 cts = oc.acquire(MB)
                 for mb in range(MB):
                     z_fn(cts if MB == 1 else cts[mb])
@@ -244,6 +247,7 @@ def build(variant: str, m_blocks: int = 1):
             else:
                 for r in krtps:
                     r[0] = K_tiles * KS
+                    r[1] = N_tiles_col * G
                 for b in kbars:
                     b.set(1)
             tg = TaskGroup()
@@ -253,6 +257,9 @@ def build(variant: str, m_blocks: int = 1):
                         for nt in range(N_tiles_col):
                             tap_a = TensorAccessPattern([M * A_PITCH], (r * MT) * A_PITCH + nt * NT, [K_tiles, MB, MT, KT], [N_col, 64 * A_PITCH, A_PITCH, 1])
                             ahs[r].fill(A_t, tap=tap_a, group=tg)
+                    elif G > 1:   # the same A tiles are replayed for every N tile of every block (stride 0)
+                        tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [N_tiles_col * G, K_tiles, MT, KT], [0, KT, K_dim, 1])
+                        ahs[r].fill(A_t, tap=tap_a, group=tg)
                     elif KS == 1:
                         tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
                         for _ in range(N_tiles_col):
@@ -268,14 +275,19 @@ def build(variant: str, m_blocks: int = 1):
                                     tap_a = TensorAccessPattern([KS * BLK], sl * BLK + (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
                                     ahs[r].fill(A_t, tap=tap_a, group=tg)
                 for c in range(C):
-                    if KS == 1:
+                    if G > 1:   # G consecutive weight blocks, this column's share of each
+                        tap_w = TensorAccessPattern([G * total_b_bytes], c * col_b_bytes, [1, G, N_tiles_col * K_tiles, Q8_TILE_BYTES], [0, total_b_bytes, Q8_TILE_BYTES, 1])
+                    elif KS == 1:
                         tap_w = TensorAccessPattern([total_b_bytes], c * col_b_bytes, [1, 1, N_tiles_col * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
                     else:  # composite weights, per column [N tile][slice][K tile]: one linear stream
                         tap_w = TensorAccessPattern([KS * total_b_bytes], c * KS * col_b_bytes, [1, 1, N_tiles_col * KS * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
                     bhs[c].fill(B_t, tap=tap_w, group=tg)
                     for pr in range(2):
                         row_off = pr * (2 * MT)
-                        tap_c = TensorAccessPattern([M * PITCH], row_off * PITCH + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * PITCH, PITCH, 1])
+                        if G > 1:   # block g of the output is one device block (BLK elements) further
+                            tap_c = TensorAccessPattern([G * BLK], row_off * PITCH + c * N_col, [G, N_tiles_col, 2 * MT, NT], [BLK, NT, PITCH, 1])
+                        else:
+                            tap_c = TensorAccessPattern([M * PITCH], row_off * PITCH + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * PITCH, PITCH, 1])
                         chs[c * 2 + pr].drain(C_t, tap=tap_c, wait=True, group=tg)
             elif is_attn:
                 for i in range(ELT_COLS):
@@ -343,6 +355,24 @@ def main():
     only = os.environ.get('E32_ONLY')
     for gv in GEMM_VARIANTS:
         if only and gv not in only.split(','):
+            continue
+        if gv == "gemm_wn8":
+            Ws = [rng.normal(0, 0.05, (1024, 1024)).astype(np.float32) for _ in range(WN_G)]
+            A = rng.normal(0, 0.5, (rows, 1024)).astype(bf16)
+            Bv = np.concatenate([E.pack_matrix_q8_bfp16(w, 1024, 1024).reshape(-1) for w in Ws])
+            Ad, Bd = iron.tensor(A.reshape(-1), dtype=bf16), iron.tensor(Bv, dtype=np.uint8)
+            Cd = iron.zeros(WN_G * BLK, dtype=bf16)
+            hdl, _ = build(gv, mb)(Ad, Bd, Cd)
+            got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32)
+            cs = []
+            for g in range(WN_G):
+                gg = got[g * BLK: g * BLK + rows * 1024].reshape(rows, 1024)
+                rr = A.astype(np.float32) @ Ws[g]
+                cs.append(float((gg * rr).sum() / np.sqrt((gg ** 2).sum() * (rr ** 2).sum())))
+            print(f"gemm_wn8: min block cos={min(cs):.5f} all={[round(x, 4) for x in cs]}", flush=True)
+            shas[gv] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
+            shutil.copyfile(hdl.insts_path, out / f"ovl_{gv}.insts.bin")
+            print(f"{gv}: xclbin_sha={shas[gv]}", flush=True)
             continue
         sm, p4 = gv in ("sum", "sum_pitch4"), gv in ("pitch4", "sum_pitch4")
         ks = int(gv[-1]) if gv.startswith("gemm_k") else 1

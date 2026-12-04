@@ -564,11 +564,72 @@ public:
     const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
     const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
     auto& g = *rt_->gemm();
-    // K/V are copied on the host and the context length is written into the
-    // query blocks: everything enqueued so far has to be finished first.
-    if (!rt_->Flush(e))
+    // Decode on the overlay appends K/V and carries the context length on the
+    // device (m64 adds), so nothing has to be finished first. Everything else
+    // copies K/V on the host: wait for what is enqueued.
+    static const bool no_dev_kv = std::getenv("MBUFO_NPU_NO_DEV_KV") != nullptr;
+    // (the length word goes through a bf16 add: the carrier sets bit 14 so it
+    // is a normal number, the overlay attention kernel masks it off)
+    const bool dev_kv = ovl_ && rows == 1 && pos0 > 0 && !no_dev_kv &&
+                        g.Deferring() && g.HasDeviceAppend() && pos0 + 64 <= kOvlTok &&
+                        qm->cols_pad == 2048 &&
+                        km->cols_pad == NpuDeviceMatrix::kColSlice &&
+                        vm->cols_pad == NpuDeviceMatrix::kColSlice &&
+                        kv_buf_.cols_pad == NpuDeviceMatrix::kColSlice;
+    std::shared_ptr<NpuDeviceMatrix> qn;
+    static const int dbg = [] {
+      const char* v = std::getenv("MBUFO_DBG_KV");
+      return v != nullptr ? std::atoi(v) : 3;
+    }();
+    if (dev_kv) {
+      if (dbg & 1) {
+        if (!g.AppendRowDevice(*km, &kv_buf_, pos0, e) ||
+            !g.AppendRowDevice(*vm, &kv_buf_, kOvlTok + pos0, e))
+          return false;
+      } else {
+        if (!rt_->Flush(e) ||
+            !g.CopyRows(*km, 0, &kv_buf_, pos0, rows, e) ||
+            !g.CopyRows(*vm, 0, &kv_buf_, kOvlTok + pos0, rows, e))
+          return false;
+      }
+      if (dbg & 2) {
+        const NpuDeviceMatrix* carrier = g.LengthCarrier(total, e);
+        // row 1 of the rope output is exactly zero (see NpuDeviceGemm::Rope)
+        qn = carrier != nullptr ? rt_->Acquire(1, q->cols, e) : nullptr;
+        if (qn == nullptr || !g.AddRows64(*qm, *carrier, qn.get(), e))
+          return false;
+        if (std::getenv("MBUFO_DBG_Q") != nullptr) {
+          static int cnt = 0;
+          if (cnt++ < 2) {
+            (void)rt_->Flush(e);
+            qm->bo->invalidate();
+            qn->bo->invalidate();
+            const auto* a = qm->bo->map<const std::uint16_t*>();
+            const auto* b = qn->bo->map<const std::uint16_t*>();
+            for (int rr = 0; rr < 3; ++rr) {
+              std::fprintf(stderr, "[dbgq] row%d qm:", rr);
+              for (int i = 0; i < 4; ++i)
+                std::fprintf(stderr, " %04x", a[rr * 1024 + i]);
+              std::fprintf(stderr, " | qm@512:");
+              for (int i = 0; i < 4; ++i)
+                std::fprintf(stderr, " %04x", a[rr * 1024 + 512 + i]);
+              std::fprintf(stderr, " | qn:");
+              for (int i = 0; i < 4; ++i)
+                std::fprintf(stderr, " %04x", b[rr * 1024 + i]);
+              std::fprintf(stderr, " | qn@512:");
+              for (int i = 0; i < 4; ++i)
+                std::fprintf(stderr, " %04x", b[rr * 1024 + 512 + i]);
+              std::fprintf(stderr, "\n");
+            }
+            std::fprintf(stderr, "[dbgq] total=%zu\n", total);
+          }
+        }
+      } else if (!rt_->Flush(e)) {
+        return false;
+      }
+    } else if (!rt_->Flush(e)) {
       return false;
-    if (ovl_) {
+    } else if (ovl_) {
       if (!g.CopyRows(*km, 0, &kv_buf_, pos0, rows, e) ||
           !g.CopyRows(*vm, 0, &kv_buf_, kOvlTok + pos0, rows, e))
         return false;
@@ -594,14 +655,16 @@ public:
         return false;
       // the valid context length rides in row 1 of the query blocks (int32 at
       // the start of each column's second query half)
-      auto* qp = qm->bo->map<std::uint16_t*>();
-      const std::size_t blk = NpuDeviceMatrix::kBlockBytes / 2;
-      for (std::size_t c = 0; c < 4; ++c) {
-        const std::size_t at = (c / 2) * blk + 1024 + (c % 2) * 512;
-        qp[at] = static_cast<std::uint16_t>(total & 0xFFFF);
-        qp[at + 1] = static_cast<std::uint16_t>(total >> 16);
+      if (qn == nullptr) {
+        auto* qp = qm->bo->map<std::uint16_t*>();
+        const std::size_t blk = NpuDeviceMatrix::kBlockBytes / 2;
+        for (std::size_t c = 0; c < 4; ++c) {
+          const std::size_t at = (c / 2) * blk + 1024 + (c % 2) * 512;
+          qp[at] = static_cast<std::uint16_t>(total & 0xFFFF);
+          qp[at + 1] = static_cast<std::uint16_t>(total >> 16);
+        }
+        qm->bo->flush();
       }
-      qm->bo->flush();
       std::size_t pad = 256;
       while (pad < total)
         pad *= 2;
@@ -610,7 +673,8 @@ public:
       const auto t0 = std::chrono::steady_clock::now();
       if (!sess_->RunKernelChain(
               {{"attn_p" + std::to_string(pad),
-                {qm->bo.get(), kv_buf_.bo.get(), o->bo.get()}}},
+                {qn != nullptr ? qn->bo.get() : qm->bo.get(), kv_buf_.bo.get(),
+                 o->bo.get()}}},
               e))
         return false;
       (void)t0;

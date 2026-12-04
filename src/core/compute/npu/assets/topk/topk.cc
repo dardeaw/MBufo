@@ -14,6 +14,16 @@
 #define TOPK_K 64
 #endif
 
+
+// maximum of n bf16 values (n % 32 == 0): lets a tile that cannot contain a new
+// maximum / top-K entry be skipped without the scalar scan
+static inline float tile_max_bf16(const bfloat16 *restrict x, int32_t n) {
+  aie::vector<bfloat16, 32> m = aie::load_v<32>(x);
+  for (int32_t i = 32; i < n; i += 32)
+    m = aie::max(m, aie::load_v<32>(x + i));
+  return (float)aie::reduce_max(m);
+}
+
 extern "C" {
 
 void topk_step(const bfloat16 *restrict x, int32_t *restrict state, int32_t n,
@@ -32,7 +42,20 @@ void topk_step(const bfloat16 *restrict x, int32_t *restrict state, int32_t n,
     seen = state[2 * TOPK_K];
   }
   float floor_v = val[TOPK_K - 1];
+  if ((n & 31) == 0 && tile_max_bf16(x, n) <= floor_v) {
+    state[2 * TOPK_K] = seen + n;
+    event1();
+    return;
+  }
+  const bool vec = (n & 31) == 0;
   for (int32_t i = 0; i < n; i++) {
+    // a 32-element group whose maximum does not beat the floor is skipped whole
+    if (vec && (i & 31) == 0) {
+      while (i < n && (float)aie::reduce_max(aie::load_v<32>(x + i)) <= floor_v)
+        i += 32;
+      if (i >= n)
+        break;
+    }
     const float v = (float)x[i];
     if (v > floor_v) {
       int32_t j = TOPK_K - 1;

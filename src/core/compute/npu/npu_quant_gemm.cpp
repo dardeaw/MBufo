@@ -325,12 +325,24 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       return false;
   }
 
-  // Overlay image (opt-in): the m64 Q8 GEMM family and the element-wise kernels
-  // share one hardware image, so alternating them costs no context switch. The
-  // names stay the stock ones; only the xclbin/insts behind them change.
+  // Overlay image (default on when `overlay_q8` sits next to the quant_gemm
+  // kernels; MBUFO_NPU_OVERLAY_DIR picks another directory, MBUFO_NPU_NO_OVERLAY=1
+  // turns it off): the m64 Q8 GEMM family and the element-wise kernels share
+  // one hardware image, so alternating them costs no context switch. The names
+  // stay the stock ones; only the xclbin/insts behind them change.
   overlay_ = false;
+  std::string overlay_dir;
   if (const char* od = std::getenv("MBUFO_NPU_OVERLAY_DIR");
       od != nullptr && od[0] != '\0') {
+    overlay_dir = od;
+  } else if (const char* off = std::getenv("MBUFO_NPU_NO_OVERLAY");
+             off == nullptr || off[0] == '\0' || off[0] == '0') {
+    const std::string cand = dir + "/../overlay_q8";
+    if (std::filesystem::exists(cand + "/ovl.xclbin"))
+      overlay_dir = cand;
+  }
+  if (!overlay_dir.empty()) {
+    const char* od = overlay_dir.c_str();
     const std::string xcl = std::string(od) + "/ovl.xclbin";
     struct Map {
       const char* name;
@@ -343,6 +355,7 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
                                {"q8_1024x1024_k2", "gemm_k2"},
                                {"q8_1024x1024_k3", "gemm_k3"},
                                {"q8_1024x1024_k4", "gemm_k4"},
+                               {"q8_1024x1024_wn8", "gemm_wn8"},
                                {"add_bf16_262144", "add"},
                                {"mul_bf16_262144", "mul"},
                                {"silu_bf16_262144", "silu"},
