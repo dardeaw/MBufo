@@ -198,6 +198,8 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 
 - Inkling-2-Mini（UD-Q4_K_M、h6，關閉推測解碼，經 HTTP 服務測得）：2K tokens prefill 1,325 tok/s，23K tokens 1,053 tok/s；2K 上下文 decode 31.6 tok/s。該 llama.cpp 版本無法載入其循環架構，故無 llama.cpp 對照。
 
+- Qwen4-35B-A3B（`UD-Q4_K_XL` / `UD-Q4_K_M`，關閉投機解碼、預設分塊 Q8 KV，經 HTTP 服務測得）：2K prefill **1,842 / 2,301 tok/s**，2K decode **49.6 / 54.9 tok/s**。`llama.cpp 5d9e5ac30` 尚不支援 `qwen4exp` 架構（`llama_bench: error: failed to load model`），故無 llama.cpp 對照。
+
 - EmbeddingGemma 2（BF16，文字路徑；`tools/convert/embeddinggemma2_to_gguf.py`）尚不受 llama.cpp 支援，因此沒有 llama.cpp 對照。MBufo 的向量與獨立的 PyTorch 實作一致（6 段 4 到 908 token 的文字，餘弦相似度 1.000000）。經 HTTP 服務，15 到 23 token 的請求約 10 ms，908 token 為 76 ms（11.9K tok/s）；同一節點上以 32 個 CPU 執行緒（FP32）執行的 PyTorch 實作，13 token 需要 24.7 ms，908 token 需要 364 ms（這台機器上的 PyTorch ROCm 無法執行）。
 
 ---
@@ -206,11 +208,12 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 
 ### 支援的模型家族
 
-透過內建多模型路由器，單一 HTTP 端口即可統一調度：上方 20 個 GGUF 家族與 4 個 safetensors 家族（ASR、TTS、圖像、影音），下方分隔線起 9 個 NPU 項目：
+透過內建多模型路由器，單一 HTTP 端口即可統一調度：上方 21 個 GGUF 家族與 4 個 safetensors 家族（ASR、TTS、圖像、影音），下方分隔線起 9 個 NPU 項目：
 
 | 模型 | 參數量 | 投機草稿支援 | 特性與架構亮點 |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next**（主力） | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL、Blocked-Q8 KV |
+| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `qwen4exp`（融合 QKV/gate、beta/alpha、HC down_inject）、UD-Q4_K_XL / UD-Q4_K_M + BF16 視覺、Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (含 Q8) | 支援 Dense 與 MoE 路徑，推薦 UD-Q4_K_XL |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 鏡像) | 具備原生 Tool 支援，SWA 共用 Q8 |
 | **Gemma 4 E4B / E2B** | 4B / 2B 有效參數（逐層嵌入） | — | Q4_0 QAT；PLE（Q6_K gather）、共用 KV 層、WMMA 大 head prefill |
@@ -374,24 +377,26 @@ curl http://localhost:8741/admin/eject -H "Content-Type: application/json" -d '{
 
 ### Prefill 吞吐量（tok/s，越高越好）
 
-| Token 規模 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
-|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | **1733** | 1719 |
-| **8K** | 551 | 515 | **1708** | 1678 |
-| **32K** | 525 | 512 | **1679** | 1672 |
-| **64K** | 467 | 479 | **1643** | 1637 |
-| **128K** | 382 | 392 | 1585 | **1587** |
-| **250K** | — | — | 1512 | **1518** |
+| Token 規模 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 533 | 534 | 1733 | 1719 | **2039.5** | 1909.7 |
+| **8K** | 551 | 515 | 1708 | 1678 | **2023.5** | 1928.5 |
+| **32K** | 525 | 512 | 1679 | 1672 | 1961.5 | **2087.8** |
+| **64K** | 467 | 479 | 1643 | 1637 | 1810.5 | **2079.6** |
+| **128K** | 382 | 392 | 1585 | 1587 | 1640.8 | **1998.8** |
+| **250K** | — | — | 1512 | 1518 | 1537.8 | **1884.1** |
 
 ### Decode 速度（tok/s，開啟投機解碼）
 
-| 測試場景 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
-|---|---:|---:|---:|---:|
-| 散文生成 (temp 0.4) | 24.6 | 22.5 | **54.4** | 52.1 |
-| 費氏數列生成 (temp 0.4) | 41.5 | 41.9 | **59.2** | 56.0 |
-| JSON 結構生成 (temp 0) | 43.8 | 44.3 | 63.6 | **64.2** |
-| 程式碼貪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | **52.7** |
-| 重複文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | **81.7** |
+| 測試場景 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
+|---|---:|---:|---:|---:|---:|---:|
+| 散文生成 (temp 0.4) | 24.6 | 22.5 | **54.4** | 52.1 | 47.4 | 52.0 |
+| 費氏數列生成 (temp 0.4) | 41.5 | 41.9 | **59.2** | 56.0 | 47.0 | 51.9 |
+| JSON 結構生成 (temp 0) | 43.8 | 44.3 | 63.6 | **64.2** | 54.5 | 56.0 |
+| 程式碼貪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 67.8 | **88.6** |
+| 重複文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 72.1 | **93.8** |
+
+註：`Qwen4-35B-A3B` `UD-Q4_K_XL` 與 `UD-Q4_K_M` 於 `tool_ladder.py`（`0..32K`）皆為 **18/18 PASS**。
 
 ### Agentic 綜合評測（agent_bench_v2 沙箱工具組）
 
