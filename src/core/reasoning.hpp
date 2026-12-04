@@ -209,6 +209,11 @@ inline bool ResolveEffectiveReasoning(const ReasoningCapability& cap,
   // family templates keep their own fallbacks, and nullopt must keep
   // meaning "no opinion" exactly as before). Capability defaults are
   // read-only inputs for reporting, never written back.
+  // Only an explicit per-request demand to disable thinking fails fast
+  // on always-on families. A server-level default off is a preference, not
+  // a demand: it yields to the model instead of breaking every request.
+  const bool explicit_off =
+      options->enabled.has_value() && !*options->enabled;
   if (!options->enabled.has_value()) options->enabled = defaults.enabled;
   if (!options->effort.has_value()) options->effort = defaults.effort;
   if (!options->preserve_thinking.has_value())
@@ -220,9 +225,10 @@ inline bool ResolveEffectiveReasoning(const ReasoningCapability& cap,
   const ReasoningEffort reported_effort =
       options->effort.value_or(cap.default_effort);
   if (!enabled) {
-    // Refuse only an explicit off (request or server default) on families
-    // that would otherwise run degenerate: silent off is a lie.
-    if (options->enabled.has_value() &&
+    // Refuse only an explicit per-request off on families that would
+    // otherwise run degenerate: silent off is a lie, but a soft server
+    // default yields and thinking stays on.
+    if (explicit_off &&
         ((cap.support == ThinkingSupport::kNative && !cap.can_disable) ||
          cap.support == ThinkingSupport::kNone)) {
       if (error != nullptr)
@@ -230,6 +236,22 @@ inline bool ResolveEffectiveReasoning(const ReasoningCapability& cap,
             "model does not support disabling thinking (thinking is always "
             "on for this model family)";
       return false;
+    }
+    if (!explicit_off && cap.support == ThinkingSupport::kNative &&
+        !cap.can_disable) {
+      // Soft server default off yields to an always-on family: clear it so
+      // the native template default applies instead of driving the template
+      // into its degenerate no-think state. Families that can disable
+      // thinking (or unknown ones) honor the default off as before.
+      options->enabled = std::nullopt;
+      if (applied != nullptr) {
+        applied->enabled = true;
+        applied->effort = reported_effort;
+        applied->effort_mapped = false;
+        applied->budget_clamped = false;
+        applied->budget_tokens = options->budget_tokens;
+      }
+      return true;
     }
     options->enabled = false;
     if (applied != nullptr) {
