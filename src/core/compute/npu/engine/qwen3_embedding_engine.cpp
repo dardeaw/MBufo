@@ -98,6 +98,8 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(
     source_.table["head.w"] = WeightView{hw.data(), hidden_, hidden_};
     reranker_ = true;
   }
+  if (const auto* ot = r.FindTensor("output.weight"); ot != nullptr)
+    (void)Bind(r, "out.w", "output.weight");
   for (std::size_t i = 0; i < layers_; ++i) {
     const std::string p = "blk." + std::to_string(i) + ".";
     if (!Bind(r, L(i, "attn_norm.w"), p + "attn_norm.weight") ||
@@ -115,11 +117,53 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(
   }
 }
 
+void Qwen3EmbeddingEngine::EnableDecoder(std::size_t max_context, std::size_t layers) {
+  if (!valid())
+    return;
+  if (layers != 0 && layers < layers_)
+    layers_ = layers;
+  max_context_ = max_context;
+  const auto it = source_.data.find("out.w");
+  const std::vector<float>& src =
+      it != source_.data.end() ? it->second : source_.data["tok"];
+  vocab_ = src.size() / hidden_;
+  const std::size_t rows = (vocab_ + 255) / 256 * 256;
+  auto& lm = source_.data["lm.w"];
+  lm.assign(rows * hidden_, 0.0F);
+  std::copy(src.begin(), src.end(), lm.begin());
+  source_.table["lm.w"] = WeightView{lm.data(), rows, hidden_};
+}
+
+bool Qwen3EmbeddingEngine::Step(std::span<const std::uint32_t> ids,
+                                std::size_t pos0, std::vector<float>* logits,
+                                std::string* error) {
+  if (max_context_ == 0 || ids.empty() || pos0 + ids.size() > max_context_) {
+    if (error != nullptr)
+      *error = "qwen3 decoder: not enabled or sequence outside the context";
+    return false;
+  }
+  ProgramIO io;
+  io.ids.assign(ids.begin(), ids.end());
+  io.pos0 = pos0;
+  if (!RunProgram(&io, error))
+    return false;
+  const auto t = io.tensors.find("logits");
+  if (t == io.tensors.end() || t->second.where != Device::kHost) {
+    if (error != nullptr)
+      *error = "logits missing";
+    return false;
+  }
+  logits->assign(t->second.host.begin(), t->second.host.begin() + vocab_);
+  return true;
+}
+
 ModelSpec Qwen3EmbeddingEngine::Describe() const {
   ModelSpec m;
-  m.id = reranker_ ? "qwen3-reranker" : "qwen3-embedding";
+  m.id = max_context_ != 0 ? "qwen3-decoder"
+         : reranker_       ? "qwen3-reranker"
+                           : "qwen3-embedding";
   m.family = EngineFamily::kEncoder;
-  m.max_tokens = 2048;
+  m.max_tokens = max_context_ != 0 ? max_context_ : 2048;
   return m;
 }
 
@@ -183,7 +227,8 @@ bool Qwen3EmbeddingEngine::BuildProgram(ProgramBuilder& b, std::string* error) {
            {{"heads", double(heads_)},
             {"kv_heads", double(kv_heads_)},
             {"head_dim", hd},
-            {"causal", 1}}});
+            {"causal", 1},
+            {"max_context", double(max_context_)}}});
     b.Add({OpKind::kLinear, p + "o", {"ctx", "h"}, {"r1"}, {L(i, "o.w")}, {}});
     b.Add({OpKind::kRmsNorm,
            p + "ffn_norm",
@@ -208,6 +253,14 @@ bool Qwen3EmbeddingEngine::BuildProgram(ProgramBuilder& b, std::string* error) {
          {"hn"},
          {"out_norm.w"},
          {{"eps", eps_}}});
+  if (max_context_ != 0) {  // decoder: the last row stays on the device, LM
+                            // head, logits to the host
+    b.Add({OpKind::kPool, "last_row", {"hn"}, {"hl"}, {}, {{"mode", 3}}});
+    b.Add({OpKind::kLinear, "lm_head", {"hl"}, {"lgt"}, {"lm.w"}, {}});
+    b.Add({OpKind::kPool, "logits", {"lgt"}, {"logits"}, {}, {{"mode", 0}}});
+    b.Output("logits");
+    return true;
+  }
   std::string tail = "hn";
   if (reranker_) {
     b.Add({OpKind::kLinear, "head", {"hn"}, {"lg"}, {"head.w"}, {}});

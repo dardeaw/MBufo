@@ -159,6 +159,33 @@ bool NpuDeviceGemm::EnsureMatrix(std::size_t rows, std::size_t cols,
       error);
 }
 
+bool NpuDeviceGemm::CopyRows(const NpuDeviceMatrix& src, std::size_t src_row0,
+                             NpuDeviceMatrix* dst, std::size_t dst_row0,
+                             std::size_t n, std::string* error) {
+  if (src.cols_pad != dst->cols_pad || src.bo == nullptr ||
+      dst->bo == nullptr || src_row0 + n > src.rows_pad ||
+      dst_row0 + n > dst->rows_pad) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::CopyRows: shape or range mismatch";
+    return false;
+  }
+  const auto* sb = src.bo->map<const std::uint8_t*>();
+  auto* db = dst->bo->map<std::uint8_t*>();
+  src.bo->invalidate();
+  dst->bo->invalidate();
+  const std::size_t slices = src.cols_pad / kSlice;
+  for (std::size_t r = 0; r < n; ++r)
+    for (std::size_t s = 0; s < slices; ++s) {
+      const std::size_t so = src.BlockOffset((src_row0 + r) / kChunk, s) +
+                             ((src_row0 + r) % kChunk) * kSlice * 2;
+      const std::size_t dof = dst->BlockOffset((dst_row0 + r) / kChunk, s) +
+                              ((dst_row0 + r) % kChunk) * kSlice * 2;
+      std::memcpy(db + dof, sb + so, kSlice * 2);
+    }
+  dst->bo->flush();
+  return true;
+}
+
 bool NpuDeviceGemm::Upload(const float* x, std::size_t rows, std::size_t cols,
                            NpuDeviceMatrix* out, std::string* error) {
   if (!EnsureMatrix(rows, cols, out, error))

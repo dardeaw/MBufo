@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,17 @@ public:
                        PlacementPolicy policy = PlacementPolicy::kNpuOnly,
                        std::optional<std::pair<std::uint32_t, std::uint32_t>>
                            no_yes_ids = std::nullopt);
+
+  /// Decoder mode (call before Load): the program keeps a device KV cache of
+  /// `max_context` rows per layer and ends in the (tied or separate) LM head;
+  /// `Step` then prefills (pos0 == 0) or decodes one token (pos0 = tokens so
+  /// far). The LM head rows are padded to a multiple of 256 with zeros.
+  /// `layers` > 0 keeps only the first layers (a mechanism test or a memory-bounded run: the device allows about
+  /// 700 MiB of buffers per process, which the 28 layers of the 0.6B model plus the LM head exceed).
+  void EnableDecoder(std::size_t max_context, std::size_t layers = 0);
+  [[nodiscard]] bool Step(std::span<const std::uint32_t> ids, std::size_t pos0,
+                          std::vector<float>* logits, std::string* error);
+  [[nodiscard]] std::size_t vocab() const noexcept { return vocab_; }
 
   [[nodiscard]] bool valid() const noexcept { return error_.empty(); }
   [[nodiscard]] const std::string& load_error() const noexcept {
@@ -60,6 +72,7 @@ private:
       inter_{0};
   double eps_{1e-6}, rope_theta_{1e6};
   bool reranker_{false};
+  std::size_t max_context_{0}, vocab_{0};
   std::string error_;
   Source source_;
 };

@@ -181,6 +181,11 @@ public:
                               NpuDeviceMatrix* m, std::string* error) {
     return EnsureMatrix(rows, cols, m, error);
   }
+  /// Raw bf16 copy of rows between device matrices of the same width (data
+  /// movement only, no arithmetic).
+  [[nodiscard]] bool CopyRows(const NpuDeviceMatrix& src, std::size_t src_row0,
+                              NpuDeviceMatrix* dst, std::size_t dst_row0,
+                              std::size_t n, std::string* error);
   /// Rows [row0, row0 + n) of a device matrix as fp32 [n, cols].
   void DownloadRows(const NpuDeviceMatrix& m, std::size_t row0, std::size_t n,
                     float* out) const;

@@ -27,3 +27,5 @@ this file is fixed yet unless a line says so. Add new items at the bottom of the
    A fused SwiGLU kernel (vendor `swiglu_prefill`) would remove one.10. **Qwen3-Embedding-0.6B about 465 ms per request** (28 layers, about 15 ops per layer, one xclbin switch each). Same cause as item 1.
 11. **Qwen3-Reranker-0.6B about 0.8 s per pair** on the NPU alone (the 1.6 s in the test includes the host reference run).
 12. **Mean pooling** and **L2 normalization** of the output vector run on the caller side; mean pooling has no device kernel.
+13. **Decode step cost**: about 150 ms per token with 8 layers (the bidirectional kernel runs a whole 512-row query block for one row, plus a pad-sized copy per layer); a kernel with S_q = 1 would remove it.
+14. **Device buffer budget about 700 MiB per process** (capability gap, listed here so it is solved with the rest): needs weight streaming for the full 0.6B decoder with LM head and for every larger model.
