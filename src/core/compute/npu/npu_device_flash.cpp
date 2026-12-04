@@ -143,7 +143,8 @@ bool NpuDeviceFlash::EnsureKernel(const Bundle& b, std::size_t n,
 bool NpuDeviceFlash::Run(const NpuDeviceMatrix& q, const NpuDeviceMatrix& k,
                          const NpuDeviceMatrix& v, std::size_t n,
                          std::size_t heads, NpuDeviceMatrix* ctx,
-                         double* npu_ms, std::string* error) {
+                         double* npu_ms, std::string* error,
+                         std::size_t q_rows) {
   const std::size_t pad = PaddedLength(n);
   const auto it = bundles_.find({heads, pad});
   if (session_ == nullptr || it == bundles_.end())
@@ -161,7 +162,7 @@ bool NpuDeviceFlash::Run(const NpuDeviceMatrix& q, const NpuDeviceMatrix& k,
           error,
           "device flash: a matrix buffer is smaller than the padded length");
   }
-  ZeroRows(q, n, pad);
+  ZeroRows(q, q_rows != 0 ? q_rows : n, pad);
   ZeroRows(k, n, pad);
   ZeroRows(v, n, pad);
   if (!EnsureKernel(it->second, n, q, k, v, ctx, error))

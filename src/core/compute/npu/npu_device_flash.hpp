@@ -56,7 +56,8 @@ public:
   [[nodiscard]] bool Run(const NpuDeviceMatrix& q, const NpuDeviceMatrix& k,
                          const NpuDeviceMatrix& v, std::size_t n,
                          std::size_t heads, NpuDeviceMatrix* ctx,
-                         double* npu_ms, std::string* error);
+                         double* npu_ms, std::string* error,
+                         std::size_t q_rows = 0);
 
 private:
   struct Bundle {

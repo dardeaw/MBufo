@@ -448,9 +448,131 @@ private:
   std::size_t heads_{0}, d_{0};
 };
 
+/// Causal attention with a KV cache that stays on the device (Qwen3 decoders).
+/// The op owns one layer's K and V matrices. ctx.pos0 == 0: prefill (causal
+/// flash over the new rows, which are also stored); pos0 > 0 with one row:
+/// decode (the row is appended, then the query attends to the whole cache with
+/// the bidirectional kernel, the query being the last position).
+class NpuCachedAttentionOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kAttention; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "flash_mha"; }
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    heads_ = static_cast<std::size_t>(s.Attr("heads"));
+    kv_ = static_cast<std::size_t>(s.Attr("kv_heads", double(heads_)));
+    d_ = static_cast<std::size_t>(s.Attr("head_dim"));
+    max_ctx_ = static_cast<std::size_t>(s.Attr("max_context"));
+    if (rt_ == nullptr)
+      return Fail(e, "cached attention needs the HRX runtime");
+    pre_ = rt_->Flash(d_, true, kv_ == heads_ ? 0 : kv_);
+    dec_ = rt_->Flash(d_, false, kv_ == heads_ ? 0 : kv_);
+    if (pre_ == nullptr || dec_ == nullptr)
+      return Fail(
+          e, "no causal and bidirectional flash bundles for this head layout");
+    return rt_->gemm()->Allocate(max_ctx_, kv_ * d_, &kc_, e) &&
+           rt_->gemm()->Allocate(max_ctx_, kv_ * d_, &vc_, e);
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* q = ctx.tensors->Get(s.in[0]);
+    NpuTensor* k = ctx.tensors->Get(s.in[1]);
+    NpuTensor* v = ctx.tensors->Get(s.in[2]);
+    if (q == nullptr || k == nullptr || v == nullptr)
+      return Fail(e, "attention: input missing");
+    const std::size_t rows = q->rows, pos0 = ctx.pos0, total = pos0 + rows;
+    if (total > max_ctx_)
+      return Fail(e, "attention: sequence longer than the KV cache");
+    const auto qm = std::static_pointer_cast<NpuDeviceMatrix>(q->device);
+    const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
+    const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
+    auto& g = *rt_->gemm();
+    if (!g.CopyRows(*km, 0, &kc_, pos0, rows, e) ||
+        !g.CopyRows(*vm, 0, &vc_, pos0, rows, e))
+      return false;
+    double ms = 0;
+    std::shared_ptr<NpuDeviceMatrix> o;
+    if (pos0 == 0) {
+      if (!pre_->Supports(rows, heads_))
+        return Fail(e, "attention: no flash kernel for " +
+                           std::to_string(rows) + " tokens");
+      o = rt_->Acquire(rows, q->cols, e);
+      if (o == nullptr ||
+          !pre_->Run(*qm, *km, *vm, rows, heads_, o.get(), &ms, e))
+        return false;
+    } else if (rows == 1) {
+      if (!dec_->Supports(total, heads_))
+        return Fail(e, "attention: no flash kernel for a cache of " +
+                           std::to_string(total));
+      const std::size_t pad = NpuDeviceFlash::PaddedLength(total);
+      auto qb = rt_->Acquire(pad, q->cols, e);
+      o = qb != nullptr ? rt_->Acquire(pad, q->cols, e) : nullptr;
+      if (o == nullptr || !g.CopyRows(*qm, 0, qb.get(), 0, 1, e) ||
+          !dec_->Run(*qb, kc_, vc_, total, heads_, o.get(), &ms, e, 1))
+        return false;
+      o->rows = 1;  // the buffer is padded-length sized, the matrix is one row
+      o->rows_pad = 256;
+    } else {
+      return Fail(e, "attention: a continuation must be one token");
+    }
+    NpuTensor* out = ctx.tensors->Put(s.out[0]);
+    out->rows = rows;
+    out->cols = q->cols;
+    out->where = Device::kNpu;
+    out->host.clear();
+    out->device = std::move(o);
+    return true;
+  }
+  void Release() override {
+    kc_ = NpuDeviceMatrix{};
+    vc_ = NpuDeviceMatrix{};
+    pre_ = dec_ = nullptr;
+  }
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  NpuDeviceFlash *pre_{nullptr}, *dec_{nullptr};
+  std::size_t heads_{0}, kv_{0}, d_{0}, max_ctx_{0};
+  NpuDeviceMatrix kc_, vc_;
+};
+
+/// The last row of a device matrix as a one-row device matrix (stays on the
+/// device).
+class NpuLastRowOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kPool; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "boundary"; }
+  bool Prepare(const OpSpec&, OpPrepareContext& ctx, std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    return rt_ != nullptr || Fail(e, "pool needs the HRX runtime");
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr || x->rows == 0)
+      return Fail(e, "pool: input missing");
+    const auto m = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    auto o = rt_->Acquire(1, x->cols, e);
+    if (o == nullptr ||
+        !rt_->gemm()->CopyRows(*m, x->rows - 1, o.get(), 0, 1, e))
+      return false;
+    NpuTensor* out = ctx.tensors->Put(s.out[0]);
+    out->rows = 1;
+    out->cols = x->cols;
+    out->where = Device::kNpu;
+    out->host.clear();
+    out->device = std::move(o);
+    return true;
+  }
+  void Release() override {}
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+};
+
 // ----------------------------------------------------------------------------------------------
 // host ops (kAllowHost only)
-
 class HostOp : public INpuOp {
 public:
   explicit HostOp(OpKind k) : kind_(k) {}
@@ -845,8 +967,9 @@ public:
     auto c = rt_->Acquire(x->rows, x->cols, e);
     double ms = 0;
     if (c == nullptr ||
-        !rt_->gemm()->Rope(*a, hd_, static_cast<std::size_t>(s.Attr("pos0", 0)),
-                           s.Attr("theta", 10000.0), c.get(), &ms, e))
+        !rt_->gemm()->Rope(
+            *a, hd_, static_cast<std::size_t>(s.Attr("pos0", 0)) + ctx.pos0,
+            s.Attr("theta", 10000.0), c.get(), &ms, e))
       return false;
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
     o->rows = x->rows;
@@ -916,6 +1039,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                     return nullptr;
                   if (hd == 128.0 && sp.Attr("causal") == 0.0 && gqa)
                     return nullptr;
+                  if (sp.Attr("max_context") != 0.0)
+                    return std::make_unique<NpuCachedAttentionOp>();
                   return std::make_unique<NpuAttentionOp>();
                 });
   lib->Register(OpKind::kAttention, Device::kHost, [](const OpSpec&) {
@@ -926,6 +1051,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                   const int mode = static_cast<int>(sp.Attr("mode"));
                   if (mode == 1)
                     return nullptr;  // mean pooling: no kernel yet
+                  if (mode == 3)
+                    return std::make_unique<NpuLastRowOp>();
                   return std::make_unique<NpuRowPoolBoundary>(mode == 2);
                 });
   lib->Register(OpKind::kPool, Device::kHost,
