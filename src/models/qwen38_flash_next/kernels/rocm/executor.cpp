@@ -1990,8 +1990,8 @@ void Executor::RoutedHints(const DeviceTensor& w,
       RoutedTileCols(n_tokens, config().num_experts_used, w.experts));
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          std::uint32_t down_tile_rows) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -2029,9 +2029,9 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
     }
   };
   if (WidePrefill(n_tokens)) {
-    // Prefill batches: 64-token tiles for the down projection, then 128-token
-    // tiles for the paired gate/up projections.
-    append(64);
+    // Prefill batches: 64-token (or 48-token for Q4_K/Q5_K) tiles for the down
+    // projection, then 128-token tiles for the paired gate/up projections.
+    append(down_tile_rows);
     routed_64_tiles_ = n_tiles;
     routed_pair_offset_ = n_tiles;
     append(128);
@@ -3363,6 +3363,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
 
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
+  const bool down_kquant = l.ffn_down_exps.type == GgmlType::kQ4_K ||
+                           l.ffn_down_exps.type == GgmlType::kQ5_K;
   return ExpertMatrixRows(n_tokens) &&
          (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K ||
@@ -3372,8 +3374,9 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
           l.ffn_down_exps.type == GgmlType::kQ8_0 ||
           l.ffn_down_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST ||
-          l.ffn_down_exps.type == GgmlType::kMXFP4) &&
-         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
+          l.ffn_down_exps.type == GgmlType::kMXFP4 || down_kquant) &&
+         c.hidden_size % 256 == 0 &&
+         c.expert_ff % (down_kquant ? 256 : 64) == 0;
 }
 
 bool Executor::WideMixer(const DeviceMixer& m, bool normed, std::uint32_t rows,
@@ -3439,7 +3442,12 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
-  if (!RouteHints(n_tokens, error_msg)) {
+  const std::uint32_t down_tile_rows =
+      (l.ffn_down_exps.type == GgmlType::kQ4_K ||
+       l.ffn_down_exps.type == GgmlType::kQ5_K)
+          ? 48
+          : 64;
+  if (!RouteHints(n_tokens, error_msg, down_tile_rows)) {
     return false;
   }
   // Tiled batches take the WMMA route: assignments compacted by expert
@@ -3510,16 +3518,19 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         : l.ffn_down_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST
             ? WeightType::kQ4_0_ROCMFP4_FAST
         : l.ffn_down_exps.type == GgmlType::kMXFP4 ? WeightType::kMXFP4
-                                                  : WeightType::kQ5_1;
-    // Prefill takes the 64-token down tiles: they decode each expert's
-    // weights over more rows, also where narrower tiles would be fewer.
+        : l.ffn_down_exps.type == GgmlType::kQ4_K ? WeightType::kQ4_K
+        : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+                                                 : WeightType::kQ5_1;
+    // Prefill takes the 64-token (or 48-token for Q4_K/Q5_K) down tiles: they
+    // decode each expert's weights over more rows, also where narrower tiles
+    // would be fewer.
     const bool wide_down = routed_64_tiles_ != 0;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
     if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
                        s_.routed_tiles,
                        wide_down ? routed_64_tiles_ : routed_n_tiles_,
-                       wide_down ? 64 : routed_tile_rows_, s_.routed_bounds,
+                       wide_down ? down_tile_rows : routed_tile_rows_, s_.routed_bounds,
                        s_.rows_slot, s_.rows_slot, nullptr, nullptr,
                        reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
                        c.expert_ff, stream_)) {
