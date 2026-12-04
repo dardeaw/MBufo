@@ -87,8 +87,8 @@ bool IsNonFirstShard(std::string_view filename) {
   return shard_part != "-00001";
 }
 
-// Compute total GGUF bytes across all shards when given "-00001-of-NNNNN.gguf".
-std::size_t TotalGgufBytes(const std::string& path) {
+// Collect shard paths when given "-00001-of-NNNNN.gguf", else just `{p}`.
+std::vector<std::filesystem::path> CollectGgufShards(const std::string& path) {
   std::error_code ec;
   std::filesystem::path p(path);
   const std::string fname = p.filename().string();
@@ -96,31 +96,125 @@ std::size_t TotalGgufBytes(const std::string& path) {
   if (pos != std::string::npos && p.has_parent_path()) {
     const std::string prefix = fname.substr(0, pos + 1);
     const std::string suffix = fname.substr(pos + 6);
-    std::size_t total = 0;
+    std::vector<std::filesystem::path> shards;
     for (const auto& entry :
          std::filesystem::directory_iterator(p.parent_path(), ec)) {
       if (ec || !entry.is_regular_file(ec)) continue;
       const std::string ename = entry.path().filename().string();
       if (ename.size() == fname.size() && ename.rfind(prefix, 0) == 0 &&
           ename.substr(pos + 6) == suffix) {
-        const auto sz = entry.file_size(ec);
-        if (!ec) total += static_cast<std::size_t>(sz);
+        shards.push_back(entry.path());
       }
     }
-    if (total > 0) return total;
+    if (!shards.empty()) return shards;
   }
-  const auto size = std::filesystem::file_size(p, ec);
-  return ec ? 0 : static_cast<std::size_t>(size);
+  return {p};
 }
 
-// GGUF file size is a lower bound on resident weight bytes; KV cache and
-// scratch add on top. A ~6% factor plus a 512 MiB floor gives a realistic
-// estimate that avoids over-committing while not rejecting viable loads.
+// Compute total GGUF bytes across all shards when given "-00001-of-NNNNN.gguf".
+std::size_t TotalGgufBytes(const std::string& path) {
+  std::error_code ec;
+  std::size_t total = 0;
+  for (const auto& shard : CollectGgufShards(path)) {
+    const auto sz = std::filesystem::file_size(shard, ec);
+    if (!ec) total += static_cast<std::size_t>(sz);
+  }
+  return total;
+}
+
+// Returns byte size of SSD-streamed PLE table (`per_layer_token_embd.weight`)
+// in one GGUF shard header, or 0 if absent/unreadable.
+std::size_t GgufSsdPleBytes(const std::filesystem::path& shard) {
+  std::ifstream f(shard, std::ios::binary);
+  if (!f) return 0;
+  auto rd_u32 = [&](std::uint32_t& out) -> bool {
+    return static_cast<bool>(f.read(reinterpret_cast<char*>(&out), 4));
+  };
+  auto rd_u64 = [&](std::uint64_t& out) -> bool {
+    return static_cast<bool>(f.read(reinterpret_cast<char*>(&out), 8));
+  };
+  std::uint32_t magic = 0, version = 0;
+  std::uint64_t n_tensors = 0, n_kv = 0;
+  if (!rd_u32(magic) || !rd_u32(version) || !rd_u64(n_tensors) ||
+      !rd_u64(n_kv) || magic != 0x46554747u || version < 2 || version > 3 ||
+      n_tensors > 200000 || n_kv > 200000) {
+    return 0;
+  }
+  auto skip_str = [&](std::string* out = nullptr) -> bool {
+    std::uint64_t len = 0;
+    if (!rd_u64(len) || len > (16ull << 20)) return false;
+    if (out != nullptr && len <= 256) {
+      out->resize(static_cast<std::size_t>(len));
+      return static_cast<bool>(f.read(out->data(), static_cast<std::streamsize>(len)));
+    }
+    f.seekg(static_cast<std::streamoff>(len), std::ios::cur);
+    return static_cast<bool>(f);
+  };
+  auto skip_val = [&](auto& self, std::uint32_t t, int depth) -> bool {
+    if (depth > 8) return false;
+    switch (t) {
+      case 0: case 1: case 7: f.seekg(1, std::ios::cur); return static_cast<bool>(f);
+      case 2: case 3: f.seekg(2, std::ios::cur); return static_cast<bool>(f);
+      case 4: case 5: case 6: f.seekg(4, std::ios::cur); return static_cast<bool>(f);
+      case 10: case 11: case 12: f.seekg(8, std::ios::cur); return static_cast<bool>(f);
+      case 8: return skip_str();
+      case 9: {
+        std::uint32_t et = 0;
+        std::uint64_t cnt = 0;
+        if (!rd_u32(et) || !rd_u64(cnt) || cnt > 2000000) return false;
+        for (std::uint64_t i = 0; i < cnt; ++i) {
+          if (!self(self, et, depth + 1)) return false;
+        }
+        return true;
+      }
+      default: return false;
+    }
+  };
+  for (std::uint64_t i = 0; i < n_kv; ++i) {
+    std::uint32_t vt = 0;
+    if (!skip_str() || !rd_u32(vt) || !skip_val(skip_val, vt, 0)) return 0;
+  }
+  for (std::uint64_t i = 0; i < n_tensors; ++i) {
+    std::string name;
+    std::uint32_t nd = 0, tt = 0;
+    std::uint64_t off = 0, elems = 1;
+    if (!skip_str(&name) || !rd_u32(nd) || nd > 8) return 0;
+    for (std::uint32_t d = 0; d < nd; ++d) {
+      std::uint64_t dim = 0;
+      if (!rd_u64(dim)) return 0;
+      elems *= dim;
+    }
+    if (!rd_u32(tt) || !rd_u64(off)) return 0;
+    if (name == "per_layer_token_embd.weight") {
+      switch (tt) {
+        case 0: return static_cast<std::size_t>(elems * 4);
+        case 1:
+        case 30: return static_cast<std::size_t>(elems * 2);
+        case 8: return static_cast<std::size_t>((elems / 32) * 34);
+        case 20: return static_cast<std::size_t>((elems / 32) * 18);
+        case 134: return static_cast<std::size_t>((elems / 32) * 14);
+        default: return 0;
+      }
+    }
+  }
+  return 0;
+}
+
+// Resident GPU VRAM estimate: total GGUF bytes minus SSD-streamed PLE table
+// (`per_layer_token_embd.weight`), plus ~6% KV/scratch overhead and 512 MiB floor.
 std::size_t EstimateResidentBytes(const std::string& path) {
-  const std::size_t size = TotalGgufBytes(path);
+  std::error_code ec;
+  std::size_t size = 0;
+  std::size_t ssd_ple = 0;
+  for (const auto& shard : CollectGgufShards(path)) {
+    const auto sz = std::filesystem::file_size(shard, ec);
+    if (!ec) size += static_cast<std::size_t>(sz);
+    ssd_ple += GgufSsdPleBytes(shard);
+  }
   if (size == 0) return 0;  // unknown; caller treats 0 as "cannot gate"
+  const std::size_t vram_weights = size > ssd_ple ? size - ssd_ple : size;
   constexpr std::size_t kMib = 1024ull * 1024ull;
-  return static_cast<std::size_t>(size + size / 16 + 512 * kMib);
+  return static_cast<std::size_t>(vram_weights + vram_weights / 16 + 512 * kMib);
 }
 
 std::size_t ReadProcMemKiB(const char* file_path, std::string_view key) {
