@@ -397,15 +397,10 @@ bool NpuQuantGemmEngine::MaterializeBlocks(QuantWeightMatrix* out,
       *error = "NpuQuantGemmEngine not initialized";
     return false;
   }
-  for (auto& blk : out->blocks) {
-    blk.bo = session_->AllocBo(blk.host_bytes.size(), error);
-    if (!blk.bo)
-      return false;
-    std::memcpy(blk.bo->map<void*>(), blk.host_bytes.data(),
-                blk.host_bytes.size());
-    blk.bo->flush();
+  if (!UploadBlocks(out, error))
+    return false;
+  for (auto& blk : out->blocks)
     std::vector<std::uint8_t>().swap(blk.host_bytes);
-  }
   return true;
 }
 
@@ -416,29 +411,44 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
       *error = "NpuQuantGemmEngine not initialized";
     return false;
   }
-  for (auto& blk : w->blocks) {
-    if (blk.bo)
-      continue;
-    if (blk.host_bytes.empty()) {
-      if (error != nullptr)
-        *error = "UploadBlocks: weight has no host copy to stream from";
-      return false;
-    }
-    blk.bo = session_->AllocBo(blk.host_bytes.size(), error);
-    if (!blk.bo) {
-      DropBlocks(w);
-      return false;
-    }
-    std::memcpy(blk.bo->map<void*>(), blk.host_bytes.data(),
-                blk.host_bytes.size());
-    blk.bo->flush();
+  if (w->arena != nullptr) {
+    // a matrix repacked into an existing object has fresh blocks without views
+    bool all = !w->blocks.empty();
+    for (const auto& blk : w->blocks)
+      all = all && blk.view != nullptr;
+    if (all)
+      return true;
+    w->arena.reset();
   }
+  std::size_t total = 0;
+  for (const auto& blk : w->blocks) {
+    if (blk.host_bytes.empty() || blk.host_bytes.size() % 4096 != 0) {
+      if (error != nullptr)
+        *error = "UploadBlocks: weight block has no host copy or is unaligned";
+      return false;
+    }
+    total += blk.host_bytes.size();
+  }
+  w->arena = session_->AllocBo(total, error);
+  if (!w->arena)
+    return false;
+  auto* base = w->arena->map<std::uint8_t*>();
+  std::size_t off = 0;
+  for (auto& blk : w->blocks) {
+    std::memcpy(base + off, blk.host_bytes.data(), blk.host_bytes.size());
+    blk.view = std::make_unique<hrx::bo>(*w->arena, blk.host_bytes.size(), off);
+    off += blk.host_bytes.size();
+  }
+  w->arena->flush();
   return true;
 }
 
 void NpuQuantGemmEngine::DropBlocks(QuantWeightMatrix* w) noexcept {
-  for (auto& blk : w->blocks)
+  for (auto& blk : w->blocks) {
+    blk.view.reset();
     blk.bo.reset();
+  }
+  w->arena.reset();
 }
 
 bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
@@ -767,8 +777,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         for (std::size_t i = 0; i < b_cnt; ++i) {
           const QuantWeightBlock* blk = blks[b0 + i];
           const hrx::bo* b_ptr = nullptr;
-          if (blk->bo != nullptr) {
-            b_ptr = blk->bo.get();
+          if (blk->device() != nullptr) {
+            b_ptr = blk->device();
           } else {
             auto& stg = b_stage[i];
             std::memcpy(stg->map<void*>(), blk->host_bytes.data(),

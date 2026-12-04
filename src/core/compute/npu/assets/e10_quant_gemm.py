@@ -262,9 +262,39 @@ def selector_b_q8(K_dim: int = 1024, N_dim: int = 1024) -> np.ndarray:
     return out.reshape(-1)
 
 
-def build_gemm_q4(K_dim: int, N_dim: int):
-    """16-core 4x4 W4A16 (q4nx -> on-core L1 q4nx_dequant -> mm_bfp) GEMM: C[64, N_dim] = A[64, K_dim] @ B_q4."""
-    M, R, C, MT, KT, NT = 64, 4, 4, 16, 64, 64
+def selector_b_q4(K_dim: int = 1024, N_dim: int = 1024) -> np.ndarray:
+    """Constant B (q4nx) for variant "sum": identity tile where kt % 4 == column, zero elsewhere. A 0/1 identity is
+    near-exact in q4nx (min 0, scale bf16(1/15), q = 15 -> 0.9998)."""
+    C, KT, NT = 4, 64, 64
+    K_tiles = K_dim // KT
+    N_col = N_dim // C
+    N_tiles_col = N_col // NT
+    eye = pack_tile_q4_q4nx(np.eye(64, dtype=np.float32))
+    zero = pack_tile_q4_q4nx(np.zeros((64, 64), dtype=np.float32))
+    out = np.empty((C, N_tiles_col, K_tiles, Q4_TILE_BYTES), dtype=np.uint8)
+    for c in range(C):
+        for nt in range(N_tiles_col):
+            for kt in range(K_tiles):
+                out[c, nt, kt] = eye if kt % 4 == c else zero
+    return out.reshape(-1)
+
+
+def build_gemm_q4(K_dim: int, N_dim: int, m_blocks: int = 1, variant: str = "gemm"):
+    """16-core 4x4 W4A16 (q4nx -> on-core L1 q4nx_dequant -> mm_bfp) GEMM: C[64*m_blocks, N_dim] = A[64*m_blocks, K_dim] @ B_q4.
+
+    m_blocks > 1: each B tile is dequantised once into L1 and multiplied against all m_blocks 64-row A blocks.
+    variants "pitch4" / "sum" / "sum_pitch4": same shim access patterns as build_gemm_q8 (see there).
+    """
+    MB = m_blocks
+    assert variant in ("gemm", "pitch4", "sum", "sum_pitch4")
+    is_sum = variant in ("sum", "sum_pitch4")
+    if is_sum:
+        assert K_dim == 1024 and N_dim == 1024, "sum mode is defined for 1024x1024 blocks"
+    PITCH = 4 * N_dim if variant in ("pitch4", "sum_pitch4") else N_dim
+    A_PITCH = 4 * K_dim if is_sum else K_dim
+    M, R, C, MT, KT, NT = 64 * MB, 4, 4, 16, 64, 64
+    assert MB in (1, 2, 4)
+    DC = max(2, min(2 * MB, 4))
     K_tiles = K_dim // KT
     N_col = N_dim // C
     N_tiles_col = N_col // NT
@@ -290,9 +320,9 @@ def build_gemm_q4(K_dim: int, N_dim: int):
     col_b_bytes = N_tiles_col * K_tiles * Q4_TILE_BYTES
     total_b_bytes = C * col_b_bytes
 
-    A_ty = np.ndarray[(M * K_dim,), np.dtype[bf16]]
+    A_ty = np.ndarray[(M * A_PITCH,), np.dtype[bf16]]
     B_ty = np.ndarray[(total_b_bytes,), np.dtype[np.uint8]]
-    C_ty = np.ndarray[(M * N_dim,), np.dtype[bf16]]
+    C_ty = np.ndarray[(M * PITCH,), np.dtype[bf16]]
 
     @iron.jit
     def gemm_q4_kernel(A_in: In, B_in: In, C_out: Out):
@@ -308,12 +338,12 @@ def build_gemm_q4(K_dim: int, N_dim: int):
             for c in range(C)
         ]
 
-        of_c_out = [[ObjectFifo(c2_ty, depth=2, to_stream=tap_c1, name=f"q4_co_{c}_{pr}") for pr in range(2)] for c in range(C)]
+        of_c_out = [[ObjectFifo(c2_ty, depth=DC, to_stream=tap_c1, name=f"q4_co_{c}_{pr}") for pr in range(2)] for c in range(C)]
         of_c_in = [[None] * R for _ in range(C)]
         for c in range(C):
             for pr in range(2):
                 subs = of_c_out[c][pr].prod().join(
-                    [0, MT * NT], tile=Tile(c, 1), depths=[2, 2], obj_types=[c_ty, c_ty],
+                    [0, MT * NT], tile=Tile(c, 1), depths=[DC, DC], obj_types=[c_ty, c_ty],
                     names=[f"q4_ci_{c}_{pr*2}", f"q4_ci_{c}_{pr*2+1}"],
                 )
                 of_c_in[c][pr * 2], of_c_in[c][pr * 2 + 1] = subs[0], subs[1]
@@ -326,16 +356,18 @@ def build_gemm_q4(K_dim: int, N_dim: int):
         def gemm_q4_body(oa, ob, oc, w_buf, q4_fn, mm_fn, z_fn, ce_fn):
             ce_fn()
             for _ in range_(N_tiles_col):
-                ct = oc.acquire(1)
-                z_fn(ct)
+                cts = oc.acquire(MB)
+                for mb in range(MB):
+                    z_fn(cts if MB == 1 else cts[mb])
                 for _ in range_(K_tiles):
-                    a = oa.acquire(1)
                     wq = ob.acquire(1)
                     q4_fn(wq, w_buf)
-                    mm_fn(a, w_buf, ct)
-                    oa.release(1)
+                    for mb in range(MB):
+                        a = oa.acquire(1)
+                        mm_fn(a, w_buf, cts if MB == 1 else cts[mb])
+                        oa.release(1)
                     ob.release(1)
-                oc.release(1)
+                oc.release(MB)
 
         workers = [
             Worker(
@@ -365,9 +397,14 @@ def build_gemm_q4(K_dim: int, N_dim: int):
             ahs, bhs, chs = hdls[:R], hdls[R : R + C], hdls[R + C :]
             tg = TaskGroup()
             for r in range(R):
-                tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MT, KT], [KT, K_dim, 1])
-                for _ in range(N_tiles_col):
-                    ahs[r].fill(A_t, tap=tap_a, group=tg)
+                if is_sum:
+                    for nt in range(N_tiles_col):
+                        tap_a = TensorAccessPattern([M * A_PITCH], (r * MT) * A_PITCH + nt * NT, [K_tiles, MB, MT, KT], [N_col, 64 * A_PITCH, A_PITCH, 1])
+                        ahs[r].fill(A_t, tap=tap_a, group=tg)
+                else:
+                    tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
+                    for _ in range(N_tiles_col):
+                        ahs[r].fill(A_t, tap=tap_a, group=tg)
             for c in range(C):
                 tap_w = TensorAccessPattern(
                     [total_b_bytes], c * col_b_bytes,
@@ -378,7 +415,7 @@ def build_gemm_q4(K_dim: int, N_dim: int):
                 for pr in range(2):
                     ch = chs[c * 2 + pr]
                     row_off = pr * (2 * MT)
-                    tap_c = TensorAccessPattern([M * N_dim], row_off * N_dim + c * N_col, [N_tiles_col, 2 * MT, NT], [NT, N_dim, 1])
+                    tap_c = TensorAccessPattern([M * PITCH], row_off * PITCH + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * PITCH, PITCH, 1])
                     ch.drain(C_t, tap=tap_c, wait=True, group=tg)
             tg.finish()
 
@@ -386,7 +423,6 @@ def build_gemm_q4(K_dim: int, N_dim: int):
         return Program(DEV, rt, workers=workers).resolve_program()
 
     return gemm_q4_kernel
-
 
 def verify_and_bench(name: str, fn, K_dim: int, N_dim: int, mode: str, iters: int = 10, m_rows: int = 64):
     rng = np.random.default_rng(42 + K_dim + (1 if mode == "q4" else 0))

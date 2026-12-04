@@ -85,6 +85,12 @@ struct QuantWeightBlock {
   std::size_t block_dim{256};  ///< 1024 or 256
   std::vector<std::uint8_t> host_bytes;
   std::unique_ptr<hrx::ext::bo> bo;  ///< Optional resident HRX BO
+  /// Sub-view of the matrix's `arena` (one device buffer per matrix: the
+  /// driver caps the number of buffers, ~1017 per process, not their bytes).
+  std::unique_ptr<hrx::bo> view;
+  [[nodiscard]] const hrx::bo* device() const noexcept {
+    return bo ? static_cast<const hrx::bo*>(bo.get()) : view.get();
+  }
 };
 
 struct QuantWeightMatrix {
@@ -94,6 +100,7 @@ struct QuantWeightMatrix {
   std::size_t Kp{0};  ///< Scheduled dimensions: K / N, or zero-padded up to a
   std::size_t Np{0};  ///< multiple of 1024 when that schedule is cheaper.
   std::size_t total_packed_bytes{0};
+  std::unique_ptr<hrx::ext::bo> arena;  ///< destroyed after the block views
   std::vector<QuantWeightBlock> blocks;
 };
 
