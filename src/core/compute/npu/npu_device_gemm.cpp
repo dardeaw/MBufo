@@ -159,7 +159,10 @@ bool NpuDeviceGemm::Init(std::string* error) {
   act_ready_[2] = load_unary("sigmoid_bf16_262144");
   act_ready_[3] = load_unary("silu_bf16_262144");
   ln_ready_ = load_unary(kLnKernel);
-  ln_affine_ready_ = load_unary(kLnAffineKernel);
+  ln_overlay_ = engine_->overlay_active() &&
+                s->HasIronKernel("ln_gamma_bf16_262144") &&
+                s->HasIronKernel("add_bf16_262144");
+  ln_affine_ready_ = load_unary(kLnAffineKernel) || ln_overlay_;
   rms_ready_ = load_unary(kRmsKernel);
   rms128_ready_ = load_unary("rms_norm_bf16_hd128_262144");
   rmsx_ready_[0] = load_unary("rms_norm_x2_bf16");
@@ -584,7 +587,8 @@ bool NpuDeviceGemm::RunUnary(
       else if (middle != nullptr)
         steps.push_back({kern, {iv, middle, views.back().get()}});
       else if (engine_->overlay_active() &&
-               std::string_view(kernel) == "silu_bf16_262144")
+               (std::string_view(kernel) == "silu_bf16_262144" ||
+                std::string_view(kernel) == "gelu_bf16_262144"))
         steps.push_back(
             {kern, {iv, engine_->overlay_dummy(), views.back().get()}});
       else
@@ -656,6 +660,15 @@ bool NpuDeviceGemm::MakeAffine(const float* gamma, const float* beta,
     p[kSlice + i] = FloatToBf16Rne(beta[i]);
   }
   out->gb->flush();
+  if (ln_overlay_) {
+    constexpr std::size_t kBlk = NpuDeviceMatrix::kBlockBytes;
+    if (!EnsureBuffer(&out->beta_rows, kBlk, error))
+      return false;
+    auto* q = out->beta_rows->map<std::uint16_t*>();
+    for (std::size_t r = 0; r < NpuDeviceMatrix::kRowChunk; ++r)
+      std::memcpy(q + r * kSlice, p + kSlice, kSlice * sizeof(std::uint16_t));
+    out->beta_rows->flush();
+  }
   return true;
 }
 
@@ -672,6 +685,14 @@ bool NpuDeviceGemm::LayerNormAffine(const NpuDeviceMatrix& in,
     if (error != nullptr)
       *error = "NpuDeviceGemm: LayerNorm needs exactly 1024 columns";
     return false;
+  }
+  if (ln_overlay_ && affine.beta_rows != nullptr) {
+    // y = ln(x) * gamma in the overlay (gamma = first 1024 values of gb), then
+    // + beta (m64 add when the chunk has at most 64 valid rows)
+    return RunUnary("ln_gamma_bf16_262144", in, &ln_tmp_, npu_ms, error,
+                    affine.gb.get()) &&
+           RunUnary(kAddKernel, ln_tmp_, out, npu_ms, error,
+                    affine.beta_rows.get());
   }
   return RunUnary(kLnAffineKernel, in, out, npu_ms, error, affine.gb.get());
 }

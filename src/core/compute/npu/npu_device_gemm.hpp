@@ -73,6 +73,8 @@ struct NpuDeviceMatrix {
 /// gamma ++ beta of a 1024-wide LayerNorm as bf16 (2048 values), resident.
 struct NpuDeviceAffine {
   std::unique_ptr<hrx::ext::bo> gb;
+  /// overlay LayerNorm: beta replicated over 256 rows (one device block)
+  std::unique_ptr<hrx::ext::bo> beta_rows;
 };
 
 struct NpuDeviceBias {
@@ -304,6 +306,8 @@ private:
   bool rope64_ready_{false};
   std::vector<std::unique_ptr<hrx::ext::bo>> rope_angles_;
   bool mul_ready_{false};
+  bool ln_overlay_{false};
+  NpuDeviceMatrix ln_tmp_;
   std::unique_ptr<hrx::ext::bo> zero64_;
   NpuDeviceMatrix length_carrier_, row_mask_;
   std::size_t length_value_{0};

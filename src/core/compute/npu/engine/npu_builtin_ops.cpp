@@ -483,6 +483,10 @@ public:
     if (!flash_->Supports(q->rows, heads_))
       return Fail(e, "attention: no flash kernel for " +
                          std::to_string(q->rows) + " tokens");
+    // the flash wrapper touches its operands on the host (padding rows): all
+    // enqueued work has to be finished first
+    if (!rt_->Flush(e))
+      return false;
     auto o = rt_->Acquire(q->rows, q->cols, e);
     if (o == nullptr)
       return false;

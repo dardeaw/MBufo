@@ -363,7 +363,9 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
                                {"rms_norm_bf16_262144", "rms"},
                                {"rms_norm_bf16_hd128_262144", "rms128"},
                                {"rope_bf16_hd128_262144", "rope128"},
-                               {"rope_bf16_hd64_262144", "rope64"}};
+                               {"rope_bf16_hd64_262144", "rope64"},
+                               {"gelu_bf16_262144", "gelu"},
+                               {"ln_gamma_bf16_262144", "lng"}};
     for (const Map& m : kMap) {
       if (!session_->LoadIronKernel(
               m.name, xcl, std::string(od) + "/ovl_" + m.variant + ".insts.bin",

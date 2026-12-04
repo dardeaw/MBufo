@@ -211,7 +211,8 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
   const auto DeferrableKind = [](OpKind k) {
     return k == OpKind::kLinear || k == OpKind::kRmsNorm ||
            k == OpKind::kQkNorm || k == OpKind::kRope ||
-           k == OpKind::kSwiGlu || k == OpKind::kAttention;
+           k == OpKind::kSwiGlu || k == OpKind::kAttention ||
+           k == OpKind::kLayerNorm || k == OpKind::kGelu;
   };
   for (std::size_t i = 0; i < ops_.size(); ++i) {
     const OpSpec& spec = program_.ops()[i];

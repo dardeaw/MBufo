@@ -28,7 +28,7 @@ from aie.utils import config
 
 ELT_COLS, TILE, NELEM = 4, 1024, 262144
 ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
-OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64"]
+OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64", "gelu", "lng"]   # op code = index; attention is 10
 M64_OPS = [o + "_m64" for o in OPS]
 # decode attention (one query row; head_dim 128, 2 KV heads = 4 query heads per element-wise core): one variant per padded
 # context length (tokens), all with the K cache at token 0 and the V cache at token KV_TOK of one combined buffer
@@ -66,7 +66,7 @@ def build(variant: str, m_blocks: int = 1):
     is_m64 = variant in M64_OPS
     is_attn = variant in ATTN_VARIANTS
     NPAD = int(variant.split("_p")[1]) if is_attn else 0
-    op_code = 8 if is_attn else (0 if is_gemm else OPS.index(variant.replace("_m64", "")))
+    op_code = 10 if is_attn else (0 if is_gemm else OPS.index(variant.replace("_m64", "")))
     elt_tiles = NPAD // 4 if is_attn else (ND // 4 if is_m64 else ND)   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
     KS = int(variant[-1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
@@ -83,6 +83,8 @@ def build(variant: str, m_blocks: int = 1):
     k_rms = ExternalFunction("ovl_rms_rows", source_file=str(HERE / "ovl_rms_rows.cc"), arg_types=[tile_ty, tile_ty, i32, i32, f32], include_dirs=inc)
     k_rope = ExternalFunction("ovl_rope_rows", source_file=str(HERE / "ovl_rope_rows.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32, i32], include_dirs=inc)
     chunk = (NELEM // 4 if is_m64 else NELEM) // ELT_COLS
+    k_gelu = K.activation.gelu_sized(TILE)
+    k_ln = ExternalFunction("ovl_ln_gamma", source_file=str(HERE / "ovl_ln_gamma.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
     k_attn = ExternalFunction("ovl_attn_step", source_file=str(HERE / "ovl_attn_dec.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
 
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
@@ -152,12 +154,12 @@ def build(variant: str, m_blocks: int = 1):
         ebars = [WorkerRuntimeBarrier() for _ in range(ELT_COLS)]
         tmp = [Buffer(tile_ty, name=f"etmp_{i}") for i in range(ELT_COLS)]
 
-        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn, ebar, attn_fn):
+        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn, ebar, attn_fn, gelu_fn, ln_fn):
             ebar.wait_for_value(1)   # op and tile count are written by the instruction stream of this dispatch
             nt_ = rtp[1]
             ebar.release_with_value(-1)
             op0 = rtp[0]
-            with if_(op0 < 8) as isel:
+            with if_(op0 < 10) as isel:
                 for _ in range_(nt_):
                     a = f1.acquire(1)
                     b = f2.acquire(1)
@@ -187,7 +189,13 @@ def build(variant: str, m_blocks: int = 1):
                                             with if_(op < 7) as i6:
                                                 rope_fn(a, b, o, 128, 8)
                                             with else_(i6):
-                                                rope_fn(a, b, o, 64, 16)
+                                                with if_(op < 8) as i7:
+                                                    rope_fn(a, b, o, 64, 16)
+                                                with else_(i7):
+                                                    with if_(op < 9) as i8:
+                                                        gelu_fn(a, o, TILE)
+                                                    with else_(i8):
+                                                        ln_fn(a, b, o, TILE)
                     f1.release(1)
                     f2.release(1)
                     fo.release(1)
@@ -207,7 +215,7 @@ def build(variant: str, m_blocks: int = 1):
                 fo.release(1)
 
         workers += [
-            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope, ebars[i], k_attn], tile=Tile(C + i, 2), stack_size=4096)
+            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope, ebars[i], k_attn, k_gelu, k_ln], tile=Tile(C + i, 2), stack_size=4096)
             for i in range(ELT_COLS)
         ]
 
@@ -226,7 +234,7 @@ def build(variant: str, m_blocks: int = 1):
         def btap(i):
             if base_op in ("add", "mul", "swiglu"):
                 return etaps[i]
-            if base_op in ("silu", "rms"):
+            if base_op in ("silu", "rms", "gelu", "lng"):
                 return TensorAccessPattern([1, NELEM], 0, [1, 1, elt_tiles, TILE], [0, 0, 0, 1])
             if base_op == "rms128":
                 return TensorAccessPattern([1, NELEM], 0, [elt_tiles, 8, 1, 128], [0, 0, 0, 1])
@@ -332,6 +340,13 @@ def elt_ref(op, a, b):
         x = a.reshape(-1, cols)
         return (x / np.sqrt((x * x).mean(1, keepdims=True) + EPS) * b[:cols]).reshape(-1)
     if op == 4: return silu(a) * b
+    if op == 8:
+        t = a
+        return 0.5 * t * (1 + np.tanh(0.7978845608028654 * (t + 0.044715 * t ** 3)))
+    if op == 9:
+        x = a.reshape(-1, 1024)
+        mu = x.mean(1, keepdims=True)
+        return ((x - mu) / np.sqrt(x.var(1, keepdims=True) + 1e-5) * b[:1024]).reshape(-1)
     hd = 128 if op == 6 else 64
     x = a.reshape(-1, 1024 // hd, hd)            # row t of 1024 = the heads of token t
     ang = b[: x.shape[0] * hd].reshape(-1, hd)     # angle row t, cos/sin interleaved
