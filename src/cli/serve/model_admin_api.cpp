@@ -661,6 +661,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
   // Loaded NPU in-process servables appear as loaded models so the UI
   // renders the same cards (amber border, NPU slots bar, Eject) as GPU
   // models. Task/capability mirror the catalog ExtraDir rows.
+#ifdef MBUFO_ENABLE_NPU
   if (npu_registry_ != nullptr) {
     for (const auto& info : npu_registry_->List()) {
       if (!npu_holder_.IsLoaded(info.id)) continue;
@@ -712,6 +713,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
       data.push_back(std::move(row));
     }
   }
+#endif
   resp["build_sha"] = mbufo::build::kGitCommit;
   resp["models"] = data;
   resp["data"] = std::move(data);
@@ -1204,8 +1206,12 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       item["backend"] = ed.backend;
       item["sidecar"] = false;
       item["actionable"] = true;
+#ifdef MBUFO_ENABLE_NPU
       const bool npu_loaded =
           std::string(ed.backend) == "npu" && npu_holder_.IsLoaded(ed.id);
+#else
+      const bool npu_loaded = false;
+#endif
       item["note"] = ed.note;
       const std::uint64_t mib = static_cast<std::uint64_t>(bytes >> 20);
       item["size_mib"] = mib;
@@ -1363,6 +1369,7 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       if (npu_spec != nullptr &&
           npu_spec->kind ==
               mbufo::core::npu::NpuArtifactKind::kNpuInProcess) {
+#ifdef MBUFO_ENABLE_NPU
         const std::string quant =
             pre.is_object() ? pre.member_str("npu_quant", "q8") : "q8";
         if (quant != "q8" && quant != "Q8") {
@@ -1417,6 +1424,11 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
                               ? NowSteadyMs() - t_load_start
                               : std::uint64_t{0};
         return AdminOk(std::move(resp));
+#else
+      return AdminErr(503, "Service Unavailable",
+                      "NPU backend is disabled (-DMBUFO_ENABLE_NPU=OFF)",
+                      "npu_disabled");
+#endif
       }
     }
   }
@@ -1676,6 +1688,7 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
     if (npu_spec != nullptr &&
         npu_spec->kind ==
             mbufo::core::npu::NpuArtifactKind::kNpuInProcess) {
+#ifdef MBUFO_ENABLE_NPU
       std::lock_guard serialize(load_mutex_);
       if (!npu_holder_.IsLoaded(id)) {
         npu_registry_->SetReady(id, false);
@@ -1697,6 +1710,11 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
       resp["status"] = "ejected";
       resp["note"] = "npu weights unloaded";
       return AdminOk(std::move(resp));
+#else
+      return AdminErr(503, "Service Unavailable",
+                      "NPU backend is disabled (-DMBUFO_ENABLE_NPU=OFF)",
+                      "npu_disabled");
+#endif
     }
   }
   // Sidecars stop their OS process; mirrors the GPU eject flow above.
