@@ -3221,7 +3221,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     // match the fused blocked kernel: the offline audit measured KL 0.63 at
     // position 0 through staging versus 0.03 through the fused kernel for the
     // same cache bytes, so correctness takes the fused path by default.
-    static const bool wmma_enabled = std::getenv("MBUFO_KV_WMMA") != nullptr;
+    const bool q8_direct =
+        options_.kv_format == KvFormat::kQ8 && UseWmmaI8();
+    const char* wmma_env = std::getenv("MBUFO_KV_WMMA");
+    const bool wmma_enabled =
+        wmma_env != nullptr ? wmma_env[0] != '0' : q8_direct;
     wmma_used = wmma_enabled && !split && wmma_kv(0, n_tokens, last_only);
     if (!wmma_used) {
       rocm::AttentionKv(s_.q, s.k_cache_kv, s.v_cache_kv, mask, mask_words_,
