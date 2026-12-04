@@ -682,6 +682,93 @@ public:
 
 }  // namespace
 
+/// out = x / sqrt(mean(x^2) + 1e-6) * weight for a 1024-wide row (vendor
+/// kernel).
+class NpuRmsNormOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kRmsNorm; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "rms_norm"; }
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    if (rt_ == nullptr || !rt_->gemm()->HasRmsNorm())
+      return Fail(e, "the RMSNorm kernel is not available");
+    if (std::abs(s.Attr("eps", 1e-6) - 1e-6) > 1e-12)
+      return Fail(e, "the RMSNorm kernel has eps fixed at 1e-6");
+    WeightView w;
+    if (s.weights.empty() || !ctx.weights->Find(s.weights[0], &w) ||
+        w.data == nullptr || w.rows * w.cols != 1024)
+      return Fail(e, "rms_norm needs a 1024-wide weight");
+    return rt_->gemm()->MakeRmsWeight(w.data, &w_, e);
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr || x->cols != 1024)
+      return Fail(e, "rms_norm: input missing or not 1024 wide");
+    const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    auto c = rt_->Acquire(x->rows, 1024, e);
+    double ms = 0;
+    if (c == nullptr || !rt_->gemm()->RmsNorm(*a, w_, c.get(), &ms, e))
+      return false;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = x->rows;
+    o->cols = 1024;
+    o->where = Device::kNpu;
+    o->host.clear();
+    o->device = std::move(c);
+    return true;
+  }
+  void Release() override { w_ = NpuDeviceAffine{}; }
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  NpuDeviceAffine w_;
+};
+
+/// out = silu(gate) * up on the device (in[0] = gate, in[1] = up).
+class NpuSwiGluOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kSwiGlu; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "swiglu"; }
+  bool Prepare(const OpSpec&, OpPrepareContext& ctx, std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    if (rt_ == nullptr || !rt_->gemm()->HasMul() ||
+        !rt_->gemm()->HasAct(NpuDeviceGemm::Act::kSilu))
+      return Fail(e, "the SiLU or mul kernel is not available");
+    return true;
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* g = s.in.size() == 2 ? ctx.tensors->Get(s.in[0]) : nullptr;
+    NpuTensor* u = s.in.size() == 2 ? ctx.tensors->Get(s.in[1]) : nullptr;
+    if (g == nullptr || u == nullptr || g->rows != u->rows ||
+        g->cols != u->cols)
+      return Fail(e, "swiglu: needs gate and up of one shape");
+    const auto ga = std::static_pointer_cast<NpuDeviceMatrix>(g->device);
+    const auto ua = std::static_pointer_cast<NpuDeviceMatrix>(u->device);
+    auto act = rt_->Acquire(g->rows, g->cols, e);
+    auto c = act != nullptr ? rt_->Acquire(g->rows, g->cols, e) : nullptr;
+    double ms = 0;
+    if (c == nullptr ||
+        !rt_->gemm()->Activate(NpuDeviceGemm::Act::kSilu, *ga, act.get(), &ms,
+                               e) ||
+        !rt_->gemm()->Mul(*act, *ua, c.get(), &ms, e))
+      return false;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = g->rows;
+    o->cols = g->cols;
+    o->where = Device::kNpu;
+    o->host.clear();
+    o->device = std::move(c);
+    return true;
+  }
+  void Release() override {}
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+};
+
 void RegisterBuiltinOps(NpuOpLibrary* lib) {
   lib->Register(OpKind::kLinear, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuLinearOp>(); });
@@ -703,6 +790,10 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   lib->Register(OpKind::kSilu, Device::kNpu, [](const OpSpec&) {
     return std::make_unique<NpuGeluOp>(OpKind::kSilu, Act::kSilu);
   });
+  lib->Register(OpKind::kRmsNorm, Device::kNpu,
+                [](const OpSpec&) { return std::make_unique<NpuRmsNormOp>(); });
+  lib->Register(OpKind::kSwiGlu, Device::kNpu,
+                [](const OpSpec&) { return std::make_unique<NpuSwiGluOp>(); });
   lib->Register(OpKind::kLayerNorm, Device::kNpu, [](const OpSpec&) {
     return std::make_unique<NpuLayerNormOp>();
   });
