@@ -340,6 +340,9 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
                                {"q8_1024x1024_pitch4", "pitch4"},
                                {"q8_1024x1024_sum", "sum"},
                                {"q8_1024x1024_sum_pitch4", "sum_pitch4"},
+                               {"q8_1024x1024_k2", "gemm_k2"},
+                               {"q8_1024x1024_k3", "gemm_k3"},
+                               {"q8_1024x1024_k4", "gemm_k4"},
                                {"add_bf16_262144", "add"},
                                {"mul_bf16_262144", "mul"},
                                {"silu_bf16_262144", "silu"},
@@ -464,7 +467,20 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
     }
     total += blk.host_bytes.size();
   }
-  w->arena = session_->AllocBo(total, error);
+  // Long-K composites (overlay only): Q8, all 1024-blocks, 2..4 K blocks.
+  std::size_t lk_s = 0;
+  if (overlay_ && w->mode == NpuQuantMode::kQ8Bfp16 && !w->blocks.empty() &&
+      w->Kp % 1024 == 0 && w->Np % 1024 == 0) {
+    bool all = true;
+    for (const auto& blk : w->blocks)
+      all = all && blk.block_dim == 1024u;
+    const std::size_t kbs = w->Kp / 1024, nbs = w->Np / 1024;
+    if (all && kbs >= 2 && kbs <= 4 && w->blocks.size() == kbs * nbs)
+      lk_s = kbs;
+  }
+  const std::size_t lk_bytes = lk_s * kQ8Block1024Bytes;
+  const std::size_t lk_count = lk_s != 0 ? w->Np / 1024 : 0;
+  w->arena = session_->AllocBo(total + lk_bytes * lk_count, error);
   if (!w->arena)
     return false;
   auto* base = w->arena->map<std::uint8_t*>();
@@ -473,6 +489,27 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
     std::memcpy(base + off, blk.host_bytes.data(), blk.host_bytes.size());
     blk.view = std::make_unique<hrx::bo>(*w->arena, blk.host_bytes.size(), off);
     off += blk.host_bytes.size();
+  }
+  w->long_k.clear();
+  w->long_k_s = 0;
+  if (lk_s != 0) {
+    w->long_k_s = lk_s;
+    const std::size_t nbs = w->Np / 1024;
+    for (std::size_t nb = 0; nb < nbs; ++nb) {
+      std::uint8_t* dst = base + off;
+      for (const auto& blk : w->blocks) {
+        if (blk.n0 / 1024 != nb)
+          continue;
+        const std::size_t s = blk.k0 / 1024;
+        for (std::size_t ct = 0; ct < 16; ++ct)  // column * 4 + n tile
+          for (std::size_t kt = 0; kt < 16; ++kt)
+            std::memcpy(dst + ((ct * lk_s + s) * 16 + kt) * kQ8TileBytes,
+                        blk.host_bytes.data() + (ct * 16 + kt) * kQ8TileBytes,
+                        kQ8TileBytes);
+      }
+      w->long_k.push_back(std::make_unique<hrx::bo>(*w->arena, lk_bytes, off));
+      off += lk_bytes;
+    }
   }
   w->arena->flush();
   return true;
@@ -483,6 +520,8 @@ void NpuQuantGemmEngine::DropBlocks(QuantWeightMatrix* w) noexcept {
     blk.view.reset();
     blk.bo.reset();
   }
+  w->long_k.clear();
+  w->long_k_s = 0;
   w->arena.reset();
 }
 
