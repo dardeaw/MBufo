@@ -47,6 +47,13 @@ bool NpuDeviceGemm::Init(std::string* error) {
   bool all = true;
   for (Family& f : fams_) {
     f.sum_ok = false;
+    if (!s->HasIronKernel(f.base) && f.mode == NpuQuantMode::kQ4Q4nx) {
+      const std::string xcl = dir + "/" + f.base + ".xclbin";
+      const std::string ins = dir + "/" + f.base + ".insts.bin";
+      std::string ignore;
+      if (std::filesystem::exists(xcl) && std::filesystem::exists(ins))
+        (void)s->LoadIronKernel(f.base, xcl, ins, &ignore);
+    }
     if (!s->HasIronKernel(f.base))
       continue;
     bool ok = true;
@@ -67,6 +74,34 @@ bool NpuDeviceGemm::Init(std::string* error) {
   }
   (void)all;
   const bool any_sum = fams_[0].sum_ok || fams_[1].sum_ok || fams_[2].sum_ok;
+  const bool any_sum_q4 = fams_[3].sum_ok || fams_[4].sum_ok || fams_[5].sum_ok;
+  if (any_sum_q4) {
+    // q4nx twin of the selector: an identity tile where kt % 4 == column, an
+    // all-zero tile (all-zero bytes) elsewhere.
+    std::vector<float> eye(64 * 64, 0.f);
+    for (int i = 0; i < 64; ++i)
+      eye[i * 64 + i] = 1.f;
+    std::vector<std::uint8_t> eye_tile(kQ4TileBytes),
+        sel(4 * 4 * 16 * kQ4TileBytes, 0);
+    PackTileQ4Q4nxKN(eye.data(), 64, eye_tile.data());
+    for (int c = 0; c < 4; ++c)
+      for (int nt = 0; nt < 4; ++nt)
+        for (int kt = 0; kt < 16; ++kt)
+          if (kt % 4 == c)
+            std::memcpy(sel.data() + ((c * 4 + nt) * 16 + kt) * kQ4TileBytes,
+                        eye_tile.data(), kQ4TileBytes);
+    selector_q4_ = s->AllocBo(sel.size(), error);
+    if (!selector_q4_)
+      return false;
+    std::vector<float> id(kSlice * kSlice, 0.0f);
+    for (std::size_t i = 0; i < kSlice; ++i)
+      id[i * kSlice + i] = 1.0f;
+    if (!engine_->PackMatrixKN(id.data(), kSlice, kSlice, NpuQuantMode::kQ4Q4nx,
+                               true, &eye_w_q4_, error, true))
+      return false;
+    std::memcpy(selector_q4_->map<void*>(), sel.data(), sel.size());
+    selector_q4_->flush();
+  }
   if (any_sum) {
     std::vector<float> eye(64 * 64, 0.f);
     for (int i = 0; i < 64; ++i)
@@ -387,11 +422,12 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
       *error = "NpuDeviceGemm::Run: not ready";
     return false;
   }
-  if (w.mode != NpuQuantMode::kQ8Bfp16 || w.Kp != a.cols_pad) {
+  if ((w.mode != NpuQuantMode::kQ8Bfp16 && w.mode != NpuQuantMode::kQ4Q4nx) ||
+      w.Kp != a.cols_pad) {
     if (error != nullptr)
       *error =
-          "NpuDeviceGemm::Run: needs a Q8 weight whose padded K equals A's "
-          "padded width";
+          "NpuDeviceGemm::Run: needs a Q8 or Q4 weight whose padded K equals "
+          "A's padded width";
     return false;
   }
   const std::size_t kb_count = w.Kp / kSlice;
@@ -411,7 +447,7 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
     const Family* fam = nullptr;
     double best = 1e30;
     for (const Family& f : fams_) {
-      if (!f.sum_ok)
+      if (!f.sum_ok || f.mode != w.mode)
         continue;
       const double cost = double((a.rows + f.rows - 1) / f.rows) * f.cost_us;
       if (cost < best) {
@@ -696,12 +732,12 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
   }
   std::vector<const hrx::bo*> wb(kb_count * nb_count, nullptr);
   for (const auto& blk : w.blocks) {
-    if (blk.block_dim != kSlice || blk.bo == nullptr) {
+    if (blk.block_dim != kSlice || blk.device() == nullptr) {
       if (error != nullptr)
         *error = "NpuDeviceGemm::Run: weight must be resident 1024x1024 blocks";
       return false;
     }
-    wb[(blk.k0 / kSlice) * nb_count + blk.n0 / kSlice] = blk.bo.get();
+    wb[(blk.k0 / kSlice) * nb_count + blk.n0 / kSlice] = blk.device();
   }
   if (!EnsureMatrix(a.rows, w.N, c, error))
     return false;
@@ -717,6 +753,9 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
       (n_ops + kSlots - 1) / kSlots;  // level-0 groups per output block (<= 4)
   const std::size_t chunks = c->rows_pad / kChunk;
   const std::size_t R = fam.rows;
+  const bool q4 = fam.mode == NpuQuantMode::kQ4Q4nx;
+  const hrx::bo* const eye_bo = (q4 ? eye_w_q4_ : eye_w_).blocks[0].device();
+  const hrx::ext::bo* const sel_bo = (q4 ? selector_q4_ : selector_).get();
   const std::string base(fam.base);
   const std::string k_p4 = base + "_pitch4", k_sum = base + "_sum",
                     k_sum_p4 = base + "_sum_pitch4";
@@ -782,12 +821,12 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
           } else if (j == bias_slot) {
             const hrx::bo* av = view(bias->blocks.get(), sub_bytes,
                                      nb * NpuDeviceMatrix::kBlockBytes);
-            steps.push_back({k_p4, {av, eye_w_.blocks[0].bo.get(), out}});
+            steps.push_back({k_p4, {av, eye_bo, out}});
           } else {  // the residual, copied into its slot by an identity GEMM
             const hrx::bo* av = view(residual->bo.get(), sub_bytes,
                                      residual->BlockOffset(ch, nb) +
                                          row0 * kSlice * sizeof(std::uint16_t));
-            steps.push_back({k_p4, {av, eye_w_.blocks[0].bo.get(), out}});
+            steps.push_back({k_p4, {av, eye_bo, out}});
           }
         }
         // 2. level 0: add the four slots of each group
@@ -798,13 +837,13 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
             const hrx::bo* cv = view(
                 c->bo.get(), sub_bytes,
                 c->BlockOffset(ch, nb) + row0 * kSlice * sizeof(std::uint16_t));
-            steps.push_back({k_sum, {av, selector_.get(), cv}});
+            steps.push_back({k_sum, {av, sel_bo, cv}});
           } else {
             const std::size_t reg1 = (ch * nb_count + nb) * kRegionBytes;
             const hrx::bo* o1 = view(
                 ws1, R * row_bytes4,
                 reg1 + row0 * row_bytes4 + g * kSlice * sizeof(std::uint16_t));
-            steps.push_back({k_sum_p4, {av, selector_.get(), o1}});
+            steps.push_back({k_sum_p4, {av, sel_bo, o1}});
           }
         }
         // 3. level 1: add the group sums
@@ -815,7 +854,7 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
           const hrx::bo* cv = view(
               c->bo.get(), sub_bytes,
               c->BlockOffset(ch, nb) + row0 * kSlice * sizeof(std::uint16_t));
-          steps.push_back({k_sum, {av, selector_.get(), cv}});
+          steps.push_back({k_sum, {av, sel_bo, cv}});
         }
         if (steps.size() >= kBatchSteps && !flush())
           return false;
@@ -834,12 +873,12 @@ bool NpuDeviceGemm::RunAddPath(const NpuDeviceMatrix& a,
   // 1024x1024.
   std::vector<const hrx::bo*> wb(kb_count * nb_count, nullptr);
   for (const auto& blk : w.blocks) {
-    if (blk.block_dim != kSlice || blk.bo == nullptr) {
+    if (blk.block_dim != kSlice || blk.device() == nullptr) {
       if (error != nullptr)
         *error = "NpuDeviceGemm::Run: weight must be resident 1024x1024 blocks";
       return false;
     }
-    wb[(blk.k0 / kSlice) * nb_count + blk.n0 / kSlice] = blk.bo.get();
+    wb[(blk.k0 / kSlice) * nb_count + blk.n0 / kSlice] = blk.device();
   }
   if (!EnsureMatrix(a.rows, w.N, c, error))
     return false;
@@ -857,10 +896,10 @@ bool NpuDeviceGemm::RunAddPath(const NpuDeviceMatrix& a,
   const std::size_t operands = kb_count + (bias != nullptr ? 1 : 0);
 
   HrxSession* s = engine_->session();
-  const Family* fam = &fams_[0];
+  const Family* fam = &fams_[w.mode == NpuQuantMode::kQ4Q4nx ? 3 : 0];
   double best = 1e30;
   for (const Family& f : fams_) {
-    if (!s->HasIronKernel(f.base))
+    if (f.mode != w.mode || !s->HasIronKernel(f.base))
       continue;
     const double cost = double((a.rows + f.rows - 1) / f.rows) * f.cost_us;
     if (cost < best) {
@@ -870,7 +909,7 @@ bool NpuDeviceGemm::RunAddPath(const NpuDeviceMatrix& a,
   }
   if (!s->HasIronKernel(fam->base)) {
     if (error != nullptr)
-      *error = "NpuDeviceGemm::Run: no Q8 1024 kernel loaded";
+      *error = "NpuDeviceGemm::Run: no 1024 kernel loaded for this weight mode";
     return false;
   }
   const std::size_t R = fam->rows;

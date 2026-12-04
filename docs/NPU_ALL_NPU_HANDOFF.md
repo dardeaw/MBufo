@@ -343,3 +343,10 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
 | H3 | GPU（`src/models/minimax_h3/`） | 目錄內容 | 照舊，P6 |
 
 結論：ASR/TTS 的算力都在 GPU，要全 NPU 得補 conv、STFT/mel 與（TTS 的）聲碼器核，這是 P5 最大的工作量；D3/Whisper 已經由 sidecar 在 NPU 上，可不動。
+
+### Q4 裝置路徑與權重單一緩衝（2026-12-04）
+- **Q4 核**：`e10_quant_gemm.py::build_gemm_q4` 加上 `m_blocks`（64/128/256 列）與 `pitch4/sum/sum_pitch4` 變體，`e29_q4_variants_export.py` 匯出 `q4_1024x1024[_m128|_m256][_pitch4|_sum|_sum_pitch4]`（12 組）。gemm cos 0.9969（4-bit 量化誤差，對 fp32），sum 0.99998。q4nx 單位矩陣選擇器 0/1 近乎精確（0.9998）。
+- `NpuDeviceGemm`：`Family` 加 `mode`（Q8/Q4 各三個列數家族），`Run` 接受 Q4 權重，bias/residual/多層加總走各自模式的 sum 路徑（`selector_q4_`、`eye_w_q4_`）。測試（`npu_device_gemm_test`）六種形狀含 K=14336 兩層加總，cos ≥ 0.9988。
+- Linear op：環境變數 `MBUFO_NPU_WEIGHT_Q4=1`（`HrxNpuRuntime::SetQ4Weights`）以 q4nx 打包，Q4 不做 bfp16 預捨入。
+- **BO 上限更正**：上限是「緩衝數量約 1017 個」，不是約 700 MiB（`allocated_bytes` 是累計值，不是現值）。權重改為每個矩陣一個 `arena` 緩衝，區塊用 `hrx::bo` 子視圖（`QuantWeightBlock::view`、`device()`）。結果：Qwen3-0.6B 完整 28 層加 LM head 在**無預算、全常駐**下可載入並解碼（Q8 與 Q4 皆 ~500 ms/token，cos ≥ 0.9938 / 0.9950）。串流（LRU）仍保留給放不下的大模型。
+- 全部 27 個 `npu` ctest 通過。Q4 只省位元組（主機/裝置記憶體減半），延遲沒變：目前瓶頸是派發/切換（backlog 第 16 項）。

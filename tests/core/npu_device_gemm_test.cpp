@@ -287,6 +287,58 @@ int main() {
       ++failures;
   }
 
+  // Q4 (q4nx) weights through the same device paths: bias, residual, plain
+  // GEMM, the three row families (M picks 64/128/256-row kernels) and a
+  // two-level sum. Reference is the fp32 product, so the bound covers the 4-bit
+  // quantisation error (cos about 0.997 per layer).
+  for (const Cmp o : {Cmp{96, 1024, 1024, true}, Cmp{300, 2048, 1024, true},
+                      Cmp{64, 4096, 1024, true}, Cmp{70, 14336, 1024, true},
+                      Cmp{1, 1024, 1024, false}, Cmp{200, 1024, 2048, true}}) {
+    std::vector<float> w(o.K * o.N), a(o.M * o.K), b(o.N), rsd(o.M * o.N);
+    for (auto& v : w)
+      v = nd(rng) * 0.02f;
+    for (auto& v : a)
+      v = nd(rng);
+    for (auto& v : b)
+      v = nd(rng);
+    for (auto& v : rsd)
+      v = nd(rng) * 3.0f;
+    QuantWeightMatrix wm;
+    if (!eng.PackMatrixKN(w.data(), o.K, o.N, NpuQuantMode::kQ4Q4nx, true, &wm,
+                          &err, true))
+      return 1;
+    NpuDeviceBias db;
+    if (o.bias && !dev.MakeBias(b.data(), o.N, &db, &err))
+      return 1;
+    NpuDeviceMatrix da, dr, dc;
+    dev.Upload(a.data(), o.M, o.K, &da, &err);
+    dev.Upload(rsd.data(), o.M, o.N, &dr, &err);
+    double npu = 0;
+    const bool ok =
+        dev.Run(da, wm, &dc, &npu, &err, o.bias ? &db : nullptr, &dr);
+    std::vector<float> got(o.M * o.N), ref(o.M * o.N, 0.f);
+    if (ok)
+      dev.Download(dc, got.data());
+    const std::size_t rows = std::min<std::size_t>(o.M, 4);
+    for (std::size_t r = 0; r < rows; ++r)
+      for (std::size_t n = 0; n < o.N; ++n)
+        ref[r * o.N + n] = rsd[r * o.N + n] + (o.bias ? b[n] : 0.f);
+    for (std::size_t r = 0; r < rows; ++r)
+      for (std::size_t k = 0; k < o.K; ++k)
+        for (std::size_t n = 0; n < o.N; ++n)
+          ref[r * o.N + n] += a[r * o.K + k] * w[k * o.N + n];
+    std::vector<float> rr(ref.begin(), ref.begin() + rows * o.N),
+        gg(got.begin(), got.begin() + rows * o.N);
+    const double c = Cos(rr, gg);
+    std::printf(
+        "[device] Q4 M=%zu K=%zu N=%zu bias=%d + residual: ok=%d npu chain "
+        "%.2fms cos=%.6f %s\n",
+        o.M, o.K, o.N, o.bias ? 1 : 0, ok ? 1 : 0, npu, c,
+        ok ? "" : err.c_str());
+    if (!ok || c < 0.99)
+      ++failures;
+  }
+
   // Non-linear kernels: GELU (tanh form) and LayerNorm (no affine) on resident
   // activations.
   for (const std::size_t rows :
