@@ -201,7 +201,9 @@ struct Uploader {
     DeviceTensor d;
     if (t.empty() || !ok)
       return d;
-    if (t.type != core::GgmlType::kQ8_0 || (t.cols % 32) != 0)
+    if ((t.type != core::GgmlType::kQ8_0 &&
+         !core::compute::gemm::HostDequantSupported(t.type)) ||
+        (t.cols % 32) != 0)
       return Copy(t);
     const std::size_t blocks_per_row = static_cast<std::size_t>(t.cols) / 32;
     const std::size_t dst_row_bytes = blocks_per_row * 18;
@@ -217,9 +219,39 @@ struct Uploader {
     if (Measuring())
       return d;
     std::vector<std::uint8_t> staging(dst_bytes);
+    std::vector<float> fbuf;
+    if (t.type != core::GgmlType::kQ8_0)
+      fbuf.resize(static_cast<std::size_t>(t.cols));
     for (std::size_t e = 0; e < t.experts; ++e) {
       const std::uint8_t* src_e = t.Expert(e);
       std::uint8_t* dst_e = staging.data() + e * dst_expert_bytes;
+      if (t.type != core::GgmlType::kQ8_0) {
+        const std::size_t src_row_bytes = t.RowBytes();
+        for (std::size_t r = 0; r < t.rows; ++r) {
+          RowToF32(t.type, src_e + r * src_row_bytes, fbuf.data(), t.cols);
+          std::uint8_t* dr = dst_e + r * dst_row_bytes;
+          for (std::size_t b = 0; b < blocks_per_row; ++b) {
+            const float* xb = fbuf.data() + b * 32;
+            std::uint8_t* db = dr + b * 18;
+            float amax = 0.0F, vmax = 0.0F;
+            for (int j = 0; j < 32; ++j) {
+              const float v = xb[j];
+              const float av = v < 0.0F ? -v : v;
+              if (av > amax) { amax = av; vmax = v; }
+            }
+            const float d4 = vmax / -8.0F;
+            const float id = d4 != 0.0F ? 1.0F / d4 : 0.0F;
+            const __half h4 = __float2half_rn(d4);
+            std::memcpy(db, &h4, 2);
+            for (int j = 0; j < 16; ++j) {
+              const int x0 = std::clamp(static_cast<int>(std::lround(xb[j] * id + 8.5F)), 0, 15);
+              const int x1 = std::clamp(static_cast<int>(std::lround(xb[j + 16] * id + 8.5F)), 0, 15);
+              db[2 + j] = static_cast<std::uint8_t>(x0 | (x1 << 4));
+            }
+          }
+        }
+        continue;
+      }
       const std::size_t n_blocks = static_cast<std::size_t>(t.rows) * blocks_per_row;
       for (std::size_t b = 0; b < n_blocks; ++b) {
         const std::uint8_t* sb = src_e + b * 34;
@@ -647,11 +679,16 @@ struct Uploader {
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
-    d.ple_conv1d = Copy(l.ple_conv1d);
+    d.ple_conv1d = CopyF32(l.ple_conv1d);
     d.router = Stack({&l.router, &l.shexp_gate_inp});
-    d.ffn_gate_exps = q4_exps ? CopyConvertedQ4_0(l.ffn_gate_exps) : Copy(l.ffn_gate_exps);
-    d.ffn_up_exps = q4_exps ? CopyConvertedQ4_0(l.ffn_up_exps) : Copy(l.ffn_up_exps);
-    d.ffn_down_exps = q4_exps ? CopyConvertedQ4_0(l.ffn_down_exps) : Copy(l.ffn_down_exps);
+    auto copy_exp = [&](const TensorRef& t) {
+      if (q4_exps || t.type == core::GgmlType::kIQ4_XS)
+        return CopyConvertedQ4_0(t);
+      return Copy(t);
+    };
+    d.ffn_gate_exps = copy_exp(l.ffn_gate_exps);
+    d.ffn_up_exps = copy_exp(l.ffn_up_exps);
+    d.ffn_down_exps = copy_exp(l.ffn_down_exps);
     d.shexp_gate = CopyQ8(l.shexp_gate);
     d.shexp_up = CopyQ8(l.shexp_up);
     d.shexp_down = CopyQ8(l.shexp_down);

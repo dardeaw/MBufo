@@ -836,7 +836,9 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     const std::string fam_lower = ToLowerAscii(f.family);
     const bool is_qwen38_flash_next =
         is_flash_next_family(fam_lower) ||
-        id_lower.find("flash-next") != std::string::npos;
+        id_lower.find("flash-next") != std::string::npos ||
+        id_lower.find("qwen4-35b") != std::string::npos ||
+        fam_lower == "qwen4-35b-a3b";
     const bool is_qwen38_27b =
         fam_lower == "qwen3.8-27b" ||
         id_lower.find("qwen3.8-27b") != std::string::npos;
