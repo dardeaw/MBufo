@@ -31,7 +31,11 @@ class NpuDeviceFlash {
 public:
   static constexpr std::size_t kPadUnit = 512;
 
-  NpuDeviceFlash(HrxSession* session, std::string dir, std::size_t head_dim);
+  /// `causal` selects the lower-triangular bundles (flash_devc_*), `kv_heads`
+  /// the grouped-query ones (flash_dev[c]_d<d>_h<H>_k<kv>_p<pad>; 0 = one K/V
+  /// per head).
+  NpuDeviceFlash(HrxSession* session, std::string dir, std::size_t head_dim,
+                 bool causal = false, std::size_t kv_heads = 0);
 
   /// Dispatches some other xclbin (any one); see EnsureKernel for why a length
   /// change needs it.
@@ -66,6 +70,8 @@ private:
   HrxSession* session_;
   std::string dir_;
   std::size_t d_;
+  bool causal_;
+  std::size_t kv_heads_;
   std::map<std::pair<std::size_t, std::size_t>, Bundle>
       bundles_;  ///< (heads, pad)
   std::string loaded_stem_;

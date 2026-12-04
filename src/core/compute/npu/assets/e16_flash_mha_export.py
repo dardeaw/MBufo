@@ -23,15 +23,17 @@ def main():
     out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
     work = Path(os.environ.get("MHA_WORK", "/tmp/flash_mha_export"))
     for spec in sys.argv[2:]:
-        H, pad = (int(x) for x in spec.split(":"))
+        parts = [int(x) for x in spec.split(":")]  # H:pad[:kv_heads]  (kv_heads 0 = multi-head)
+        H, pad = parts[0], parts[1]
+        kvh = parts[2] if len(parts) > 2 else 0
         assert pad % 512 == 0
-        op_a, build = F.build_op(H, pad, 8, 0, work)
+        op_a, build = F.build_op(H, pad, 8, kvh, work)
         a = insts_of(op_a, build)
         dev = os.environ.get("FLASH_LAYOUT") == "device"
-        base = out / (f"flash_dev_d{F.D}_h{H}_p{pad}" if dev else f"flash_d128_h{H}_p{pad}")
+        base = out / (f"flash_dev{'c' if F.CAUSAL else ''}_d{F.D}_h{H}{f'_k{kvh}' if kvh else ''}_p{pad}" if dev else f"flash_{'c' if F.CAUSAL else 'd'}128_h{H}{f'_k{kvh}' if kvh else ''}_p{pad}")
         shutil.copy(build / f"{op_a.name}.xclbin", str(base) + ".xclbin")
         a.tofile(str(base) + ".insts.bin")
-        op_b, build_b = F.build_op(H, pad - 1, 8, 0, work)
+        op_b, build_b = F.build_op(H, pad - 1, 8, kvh, work)
         b = insts_of(op_b, build_b)
         assert a.shape == b.shape, "instruction streams differ in length"
         diff = np.nonzero(a != b)[0]

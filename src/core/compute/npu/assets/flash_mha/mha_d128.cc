@@ -10,7 +10,7 @@
 //  - DIM_M = B_q, DIM_K = d (the QK^T reduction depth), DIM_N = B_kv. The P*V product reduces
 //    over B_kv (= DIM_N) and produces d columns (= DIM_K); the original used DIM_K and DIM_N
 //    the other way round, which is only right when d == B_kv.
-//  - No causal mask and no skipped blocks: every key block is visible to every query row
+//  - Unless built with MHA_CAUSAL (exporter env FLASH_CAUSAL=1): no causal mask and no skipped blocks: every key block is visible to every query row
 //    (padding of S_q / S_kv is still masked).
 //  - MHA_BUILD_TAG (the padded sequence length, set by the exporter) is touched by every core
 //    program. The cores are persistent and read their loop counts once, so a kernel built for
@@ -551,9 +551,19 @@ void partial_softmax(bfloat16 *A, bfloat16 *P, bfloat16 *scale_buffer,
   // before i + diagonal + 1, so a query block narrower than the key block masks
   // at the right column. Skip a block above the diagonal for every row.
   // d128: bidirectional. A diagonal far beyond the block keeps every column and skips nothing.
+#ifdef MHA_CAUSAL
+  const int32_t diagonal = q_block_idx * B_q - kv_block_idx * B_kv;
+#else
   const int32_t diagonal = 1 << 20;
+#endif
   if (diagonal + B_q <= 0) {
     zero_vectorized<bfloat16, DIM_M, DIM_N>(P);
+    {  // like a padded block: leave a neutral rescale factor, not a stale one
+      const auto ones = aie::broadcast<bfloat16, VECTOR_LENGTH>(1.0f);
+      for (int32_t n = 0; n < B_q; n += VECTOR_LENGTH) {
+        aie::store_v(scale_buffer + 3 * B_q + n, ones);
+      }
+    }
     ::aie::set_rounding(saved_rounding);
     return;
   }

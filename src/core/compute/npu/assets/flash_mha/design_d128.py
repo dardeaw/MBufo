@@ -817,6 +817,7 @@ def fused_mha(
         assert d <= 1024 and 1024 % d == 0
 
         def dev_tiles(n_heads, rows_per_head, tile_rows):
+            slices = (n_heads * d + 1023) // 1024  # this matrix's own width (K and V have num_KV_heads heads)
             out = []
             for h in range(n_heads):
                 base = (h * d // 1024) * blk + (h * d) % 1024
