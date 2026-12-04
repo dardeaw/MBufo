@@ -142,11 +142,12 @@ public:
   /// (`MakeRmsWeight` stores it as bf16), and element-wise a*b of two device
   /// matrices of one shape (the SwiGLU gate).
   [[nodiscard]] bool MakeRmsWeight(const float* w, NpuDeviceAffine* out,
-                                   std::string* error);
+                                   std::string* error,
+                                   std::size_t count = 1024);
   [[nodiscard]] bool RmsNorm(const NpuDeviceMatrix& in,
                              const NpuDeviceAffine& weight,
                              NpuDeviceMatrix* out, double* npu_ms,
-                             std::string* error);
+                             std::string* error, std::size_t width = 1024);
   [[nodiscard]] bool Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
                          NpuDeviceMatrix* out, double* npu_ms,
                          std::string* error);
@@ -159,7 +160,9 @@ public:
   [[nodiscard]] bool HasRope(std::size_t head_dim) const noexcept {
     return head_dim == 128 ? rope128_ready_ : head_dim == 64 && rope64_ready_;
   }
-  [[nodiscard]] bool HasRmsNorm() const noexcept { return rms_ready_; }
+  [[nodiscard]] bool HasRmsNorm(std::size_t width = 1024) const noexcept {
+    return width == 1024 ? rms_ready_ : width == 128 && rms128_ready_;
+  }
   [[nodiscard]] bool HasMul() const noexcept { return mul_ready_; }
   /// Other element-wise activations, each its own xclbin like GELU.
   enum class Act : std::uint8_t { kGelu, kTanh, kSigmoid, kSilu };
@@ -216,6 +219,7 @@ private:
   bool ln_ready_{false};
   bool ln_affine_ready_{false};
   bool rms_ready_{false};
+  bool rms128_ready_{false};
   bool rope128_ready_{false};
   bool rope64_ready_{false};
   std::vector<std::unique_ptr<hrx::ext::bo>> rope_angles_;
