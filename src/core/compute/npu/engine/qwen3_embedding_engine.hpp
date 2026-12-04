@@ -33,11 +33,17 @@ public:
   /// `max_context` rows per layer and ends in the (tied or separate) LM head;
   /// `Step` then prefills (pos0 == 0) or decodes one token (pos0 = tokens so
   /// far). The LM head rows are padded to a multiple of 256 with zeros.
-  /// `layers` > 0 keeps only the first layers (a mechanism test or a memory-bounded run: the device allows about
-  /// 700 MiB of buffers per process, which the 28 layers of the 0.6B model plus the LM head exceed).
+  /// `layers` > 0 keeps only the first layers (a mechanism test or a
+  /// memory-bounded run: the device allows about 700 MiB of buffers per
+  /// process, which the 28 layers of the 0.6B model plus the LM head exceed).
   void EnableDecoder(std::size_t max_context, std::size_t layers = 0);
   [[nodiscard]] bool Step(std::span<const std::uint32_t> ids, std::size_t pos0,
                           std::vector<float>* logits, std::string* error);
+  /// The same step, with the next token chosen by the device argmax kernel
+  /// (greedy sampling).
+  [[nodiscard]] bool StepToken(std::span<const std::uint32_t> ids,
+                               std::size_t pos0, std::uint32_t* token,
+                               std::vector<float>* logits, std::string* error);
   [[nodiscard]] std::size_t vocab() const noexcept { return vocab_; }
 
   [[nodiscard]] bool valid() const noexcept { return error_.empty(); }

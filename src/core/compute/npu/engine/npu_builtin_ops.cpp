@@ -537,6 +537,40 @@ private:
   NpuDeviceMatrix kc_, vc_;
 };
 
+/// The index of the largest element of a one-row device matrix, computed on the
+/// device; the result is a one-element host tensor holding the token id (the
+/// program's output boundary reads 16 bytes).
+class NpuArgMaxOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kArgmax; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "argmax"; }
+  bool Prepare(const OpSpec&, OpPrepareContext& ctx, std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    return rt_ != nullptr || Fail(e, "argmax needs the HRX runtime");
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr)
+      return Fail(e, "argmax: input missing");
+    std::uint32_t idx = 0;
+    if (!rt_->gemm()->ArgMax(
+            *std::static_pointer_cast<NpuDeviceMatrix>(x->device), &idx, e))
+      return false;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = 1;
+    o->cols = 1;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host.assign(1, static_cast<float>(idx));
+    return true;
+  }
+  void Release() override {}
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+};
+
 /// The last row of a device matrix as a one-row device matrix (stays on the
 /// device).
 class NpuLastRowOp final : public INpuOp {
@@ -1011,6 +1045,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                 [](const OpSpec&) { return std::make_unique<NpuRmsNormOp>(); });
   lib->Register(OpKind::kQkNorm, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuQkNormOp>(); });
+  lib->Register(OpKind::kArgmax, Device::kNpu,
+                [](const OpSpec&) { return std::make_unique<NpuArgMaxOp>(); });
   lib->Register(OpKind::kRope, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuRopeOp>(); });
   lib->Register(OpKind::kSwiGlu, Device::kNpu,

@@ -117,7 +117,8 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(
   }
 }
 
-void Qwen3EmbeddingEngine::EnableDecoder(std::size_t max_context, std::size_t layers) {
+void Qwen3EmbeddingEngine::EnableDecoder(std::size_t max_context,
+                                         std::size_t layers) {
   if (!valid())
     return;
   if (layers != 0 && layers < layers_)
@@ -127,11 +128,46 @@ void Qwen3EmbeddingEngine::EnableDecoder(std::size_t max_context, std::size_t la
   const std::vector<float>& src =
       it != source_.data.end() ? it->second : source_.data["tok"];
   vocab_ = src.size() / hidden_;
-  const std::size_t rows = (vocab_ + 255) / 256 * 256;
+  const std::size_t rows =
+      (vocab_ + 1023) / 1024 *
+      1024;  // whole 1024-column slices: the device argmax scans them
   auto& lm = source_.data["lm.w"];
   lm.assign(rows * hidden_, 0.0F);
   std::copy(src.begin(), src.end(), lm.begin());
   source_.table["lm.w"] = WeightView{lm.data(), rows, hidden_};
+  auto& lb = source_.data["lm.b"];  // padded vocabulary entries must never win
+  lb.assign(rows, 0.0F);
+  for (std::size_t i = vocab_; i < rows; ++i)
+    lb[i] = -30000.0F;
+  source_.table["lm.b"] = WeightView{lb.data(), 1, rows};
+}
+
+bool Qwen3EmbeddingEngine::StepToken(std::span<const std::uint32_t> ids,
+                                     std::size_t pos0, std::uint32_t* token,
+                                     std::vector<float>* logits,
+                                     std::string* error) {
+  if (max_context_ == 0 || ids.empty() || pos0 + ids.size() > max_context_) {
+    if (error != nullptr)
+      *error = "qwen3 decoder: not enabled or sequence outside the context";
+    return false;
+  }
+  ProgramIO io;
+  io.ids.assign(ids.begin(), ids.end());
+  io.pos0 = pos0;
+  if (!RunProgram(&io, error))
+    return false;
+  const auto t = io.tensors.find("token");
+  const auto l = io.tensors.find("logits");
+  if (t == io.tensors.end() || t->second.host.empty() ||
+      l == io.tensors.end()) {
+    if (error != nullptr)
+      *error = "token or logits missing";
+    return false;
+  }
+  *token = static_cast<std::uint32_t>(t->second.host[0]);
+  if (logits != nullptr)
+    logits->assign(l->second.host.begin(), l->second.host.begin() + vocab_);
+  return true;
 }
 
 bool Qwen3EmbeddingEngine::Step(std::span<const std::uint32_t> ids,
@@ -256,7 +292,9 @@ bool Qwen3EmbeddingEngine::BuildProgram(ProgramBuilder& b, std::string* error) {
   if (max_context_ != 0) {  // decoder: the last row stays on the device, LM
                             // head, logits to the host
     b.Add({OpKind::kPool, "last_row", {"hn"}, {"hl"}, {}, {{"mode", 3}}});
-    b.Add({OpKind::kLinear, "lm_head", {"hl"}, {"lgt"}, {"lm.w"}, {}});
+    b.Add({OpKind::kLinear, "lm_head", {"hl"}, {"lgt"}, {"lm.w", "lm.b"}, {}});
+    b.Add({OpKind::kArgmax, "sample", {"lgt"}, {"token"}, {}, {}});
+    b.Output("token");
     b.Add({OpKind::kPool, "logits", {"lgt"}, {"logits"}, {}, {{"mode", 0}}});
     b.Output("logits");
     return true;

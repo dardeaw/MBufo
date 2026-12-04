@@ -29,3 +29,4 @@ this file is fixed yet unless a line says so. Add new items at the bottom of the
 12. **Mean pooling** and **L2 normalization** of the output vector run on the caller side; mean pooling has no device kernel.
 13. **Decode step cost**: about 150 ms per token with 8 layers (the bidirectional kernel runs a whole 512-row query block for one row, plus a pad-sized copy per layer); a kernel with S_q = 1 would remove it.
 14. **Device buffer budget about 700 MiB per process** (capability gap, listed here so it is solved with the rest): needs weight streaming for the full 0.6B decoder with LM head and for every larger model.
+15. **Argmax kernel** is a scalar scan on one core: about 5 ms for a 152k vocabulary. A vectorized or multi-core two-stage reduction would bring it under 1 ms. Top-k / temperature / top-p sampling is not built (greedy only).
