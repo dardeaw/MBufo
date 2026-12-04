@@ -115,6 +115,7 @@ struct OpRunContext {
   ITensorStore* tensors{nullptr};
   std::span<const std::uint32_t>
       ids;  ///< token ids of this request (embedding lookups)
+  std::size_t pos0{0};  ///< position of the first row (decoders: rows already in the KV cache)
 };
 
 class INpuOp {

@@ -679,6 +679,9 @@ if (BUILD_TESTING)
     add_test(NAME npu_engine_qwen3_reranker_test
       COMMAND npu_graph_models_test qwen-rerank-engine
         /mnt/nvme-data/mbufo-models/qwen3-reranker/Qwen3-Reranker-0.6B-Q8_0.gguf)
+    add_test(NAME npu_engine_qwen3_decode_test
+      COMMAND npu_graph_models_test qwen-decode
+        /mnt/nvme-data/mbufo-models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf)
     add_test(NAME npu_graph_bge_m3_test
       COMMAND npu_graph_models_test bge-check
         /mnt/nvme-data/mbufo-models/bge-m3/bge-m3-Q4_K_M.gguf)

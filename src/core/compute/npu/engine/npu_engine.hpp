@@ -56,6 +56,7 @@ struct WarmupRequest {
 
 struct ProgramIO {
   std::vector<std::uint32_t> ids;
+  std::size_t pos0{0};  ///< decoders: the position of ids[0]; 0 starts a new sequence
   std::map<std::string, NpuTensor>
       tensors;  ///< named inputs in, named outputs out
 };

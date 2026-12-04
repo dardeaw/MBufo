@@ -159,8 +159,9 @@ bool NpuEngine::Open(const NpuLoadArgs& args, std::string* error) {
   for (std::size_t i = 0; i < ops_.size(); ++i) {
     std::string e;
     if (!ops_[i]->Prepare(program_.ops()[i], pctx, &e)) {
+      const std::string name = program_.ops()[i].name;  // Close() clears the program
       Close();
-      return Fail(error, "prepare '" + program_.ops()[i].name + "': " + e);
+      return Fail(error, "prepare '" + name + "': " + e);
     }
   }
   return OnOpen(args, error);
@@ -192,7 +193,7 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
   if (ops_.empty())
     return Fail(error, "engine is not open");
   Store store(io);
-  OpRunContext ctx{&store, std::span<const std::uint32_t>(io->ids)};
+  OpRunContext ctx{&store, std::span<const std::uint32_t>(io->ids), io->pos0};
   using Clock = std::chrono::steady_clock;
   const auto ms = [](Clock::time_point a) {
     return std::chrono::duration<double, std::milli>(Clock::now() - a).count();
