@@ -6,6 +6,7 @@
 // elementwise / data-movement steps for now.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -19,6 +20,13 @@ namespace mbufo::core::npu {
 
 class NpuVaeDecoder {
 public:
+  struct Prof {
+    double gn_ms{0}, att_ms{0}, up_ms{0}, conv_ms{0}, add_ms{0};
+  } prof;
+  static double Ms(std::chrono::steady_clock::time_point a) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - a).count();
+  }
   bool Open(const std::string& vae_dir, NpuQuantGemmEngine* eng,
             std::string* err) {
     eng_ = eng;
@@ -30,6 +38,7 @@ public:
               std::vector<float>* img, double* npu_ms, std::string* err) {
     npu_ms_ = npu_ms;
     err_ = err;
+    prof = Prof{};
     std::vector<float> x;
     std::size_t c = 16, h = H, w = W;
     if (!Conv("decoder.conv_in", 16, 512, 3, z, h, w, &x))
@@ -48,6 +57,7 @@ public:
         c = outc[b];
       }
       if (b < 3) {
+        const auto tu = std::chrono::steady_clock::now();
         std::vector<float> up(c * 4 * h * w);
         for (std::size_t ch = 0; ch < c; ++ch)
           for (std::size_t y = 0; y < 2 * h; ++y)
@@ -55,6 +65,7 @@ public:
               up[(ch * 2 * h + y) * 2 * w + xx] = x[(ch * h + y / 2) * w + xx / 2];
         h *= 2;
         w *= 2;
+        prof.up_ms += Ms(tu);
         std::vector<float> y;
         if (!Conv(p + ".upsamplers.0.conv", c, c, 3, up, h, w, &y))
           return false;
@@ -91,12 +102,16 @@ private:
     Conv2dWeights* cw = Weights(name, cin, cout, k);
     if (cw == nullptr)
       return false;
+    const auto t0 = std::chrono::steady_clock::now();
     y->assign(cout * h * w, 0.0F);
-    return RunConv2d(eng_, *cw, x.data(), h, w, y->data(), npu_ms_, err_);
+    const bool ok = RunConv2d(eng_, *cw, x.data(), h, w, y->data(), npu_ms_, err_);
+    prof.conv_ms += Ms(t0);
+    return ok;
   }
 
   void GroupNorm(const std::string& name, std::size_t c, std::size_t h,
                  std::size_t w, std::vector<float>* x) {
+    const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> g, b;
     Load(name + ".weight", c, &g);
     Load(name + ".bias", c, &b);
@@ -117,12 +132,15 @@ private:
           v = float((v - mean) * inv * g[ch] + b[ch]);
         }
     }
+    prof.gn_ms += Ms(t0);
   }
   void GroupNormSilu(const std::string& name, std::size_t c, std::size_t h,
                      std::size_t w, std::vector<float>* x) {
     GroupNorm(name, c, h, w, x);
+    const auto t0 = std::chrono::steady_clock::now();
     for (auto& v : *x)
       v = v / (1.0F + std::exp(-v));
+    prof.gn_ms += Ms(t0);
   }
 
   bool Resnet(const std::string& p, std::size_t cin, std::size_t cout,
@@ -166,6 +184,7 @@ private:
     };
     if (!proj(".to_q", n, &q) || !proj(".to_k", n, &k) || !proj(".to_v", n, &v))
       return false;
+    const auto ta = std::chrono::steady_clock::now();
     std::vector<float> o(c * hw, 0.0F), s(hw);
     const float scale = 1.0F / std::sqrt(float(c));
     for (std::size_t i = 0; i < hw; ++i) {
@@ -189,6 +208,7 @@ private:
         o[ch * hw + i] = float(d / sum);
       }
     }
+    prof.att_ms += Ms(ta);
     std::vector<float> y;
     Conv2dWeights* cw = ProjWeights(p + ".to_out.0", c);
     if (cw == nullptr)

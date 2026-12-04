@@ -54,6 +54,8 @@ int main(int argc, char** argv) {
     }
     const double wall = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0).count();
+    std::printf("[vae] prof: conv(total) %.0f ms (npu %.0f) groupnorm+silu %.0f attention %.0f upsample %.0f\n",
+                dec.prof.conv_ms, ms, dec.prof.gn_ms, dec.prof.att_ms, dec.prof.up_ms);
     double ab = 0, aa = 0, bb = 0, maxd = 0;
     for (std::size_t i = 0; i < img.size(); ++i) {
       ab += double(img[i]) * ref[i];
