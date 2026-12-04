@@ -14,6 +14,8 @@ namespace {
 constexpr const char* kAddKernel = "add_bf16_262144";
 constexpr const char* kGeluKernel = "gelu_bf16_262144";
 constexpr const char* kLnKernel = "layer_norm_bf16_262144";
+constexpr const char* kRmsKernel = "rms_norm_bf16_262144";
+constexpr const char* kMulKernel = "mul_bf16_262144";
 constexpr const char* kLnAffineKernel = "layer_norm_affine_bf16_262144";
 constexpr std::size_t kChunk = NpuDeviceMatrix::kRowChunk;
 constexpr std::size_t kSlice = NpuDeviceMatrix::kColSlice;
@@ -122,6 +124,8 @@ bool NpuDeviceGemm::Init(std::string* error) {
   act_ready_[3] = load_unary("silu_bf16_262144");
   ln_ready_ = load_unary(kLnKernel);
   ln_affine_ready_ = load_unary(kLnAffineKernel);
+  rms_ready_ = load_unary(kRmsKernel);
+  mul_ready_ = load_unary(kMulKernel);
   ready_ = sum_ready_ || add_ready_;
   if (!ready_ && error != nullptr)
     *error =
@@ -306,7 +310,8 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
 
 bool NpuDeviceGemm::RunUnary(const char* kernel, const NpuDeviceMatrix& in,
                              NpuDeviceMatrix* out, double* npu_ms,
-                             std::string* error, const hrx::bo* middle) {
+                             std::string* error, const hrx::bo* middle,
+                             const NpuDeviceMatrix* second) {
   if (!EnsureMatrix(in.rows, in.cols, out, error))
     return false;
   if (out->rows_pad != in.rows_pad || out->cols_pad != in.cols_pad) {
@@ -328,7 +333,12 @@ bool NpuDeviceGemm::RunUnary(const char* kernel, const NpuDeviceMatrix& in,
       const hrx::bo* iv = views.back().get();
       views.push_back(
           std::make_unique<hrx::bo>(*out->bo, blk, out->BlockOffset(ch, sl)));
-      if (middle != nullptr)
+      if (second != nullptr) {
+        views.push_back(std::make_unique<hrx::bo>(*second->bo, blk,
+                                                  second->BlockOffset(ch, sl)));
+        steps.push_back(
+            {kernel, {iv, views.back().get(), views[views.size() - 2].get()}});
+      } else if (middle != nullptr)
         steps.push_back({kernel, {iv, middle, views.back().get()}});
       else
         steps.push_back({kernel, {iv, views.back().get()}});
@@ -417,6 +427,41 @@ bool NpuDeviceGemm::LayerNormAffine(const NpuDeviceMatrix& in,
     return false;
   }
   return RunUnary(kLnAffineKernel, in, out, npu_ms, error, affine.gb.get());
+}
+
+bool NpuDeviceGemm::MakeRmsWeight(const float* w, NpuDeviceAffine* out,
+                                  std::string* error) {
+  if (!EnsureBuffer(&out->gb, 2 * kSlice * sizeof(std::uint16_t), error))
+    return false;
+  auto* p = out->gb->map<std::uint16_t*>();
+  for (std::size_t i = 0; i < kSlice; ++i) {
+    p[i] = FloatToBf16Rne(w[i]);
+    p[kSlice + i] = 0;
+  }
+  out->gb->flush();
+  return true;
+}
+
+bool NpuDeviceGemm::RmsNorm(const NpuDeviceMatrix& in,
+                            const NpuDeviceAffine& weight, NpuDeviceMatrix* out,
+                            double* npu_ms, std::string* error) {
+  if (!rms_ready_ || weight.gb == nullptr || in.cols != kSlice) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: RMSNorm kernel missing or input not 1024 wide";
+    return false;
+  }
+  return RunUnary(kRmsKernel, in, out, npu_ms, error, weight.gb.get());
+}
+
+bool NpuDeviceGemm::Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
+                        NpuDeviceMatrix* out, double* npu_ms,
+                        std::string* error) {
+  if (!mul_ready_ || a.rows_pad != b.rows_pad || a.cols_pad != b.cols_pad) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: mul kernel missing or operand shapes differ";
+    return false;
+  }
+  return RunUnary(kMulKernel, a, out, npu_ms, error, nullptr, &b);
 }
 
 bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,

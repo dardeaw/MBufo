@@ -138,6 +138,20 @@ public:
   [[nodiscard]] bool HasLayerNormAffine() const noexcept {
     return ln_affine_ready_;
   }
+  /// RMSNorm over 1024-wide rows (vendor kernel, eps 1e-6) with a weight vector
+  /// (`MakeRmsWeight` stores it as bf16), and element-wise a*b of two device
+  /// matrices of one shape (the SwiGLU gate).
+  [[nodiscard]] bool MakeRmsWeight(const float* w, NpuDeviceAffine* out,
+                                   std::string* error);
+  [[nodiscard]] bool RmsNorm(const NpuDeviceMatrix& in,
+                             const NpuDeviceAffine& weight,
+                             NpuDeviceMatrix* out, double* npu_ms,
+                             std::string* error);
+  [[nodiscard]] bool Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
+                         NpuDeviceMatrix* out, double* npu_ms,
+                         std::string* error);
+  [[nodiscard]] bool HasRmsNorm() const noexcept { return rms_ready_; }
+  [[nodiscard]] bool HasMul() const noexcept { return mul_ready_; }
   /// Other element-wise activations, each its own xclbin like GELU.
   enum class Act : std::uint8_t { kGelu, kTanh, kSigmoid, kSilu };
   [[nodiscard]] bool Activate(Act a, const NpuDeviceMatrix& in,
@@ -169,7 +183,8 @@ private:
 
   bool RunUnary(const char* kernel, const NpuDeviceMatrix& in,
                 NpuDeviceMatrix* out, double* npu_ms, std::string* error,
-                const hrx::bo* middle = nullptr);
+                const hrx::bo* middle = nullptr,
+                const NpuDeviceMatrix* second = nullptr);
   bool EnsureMatrix(std::size_t rows, std::size_t cols, NpuDeviceMatrix* m,
                     std::string* error);
   bool EnsureBuffer(std::unique_ptr<hrx::ext::bo>* bo, std::size_t bytes,
@@ -190,6 +205,8 @@ private:
   bool act_ready_[4] = {false, false, false, false};
   bool ln_ready_{false};
   bool ln_affine_ready_{false};
+  bool rms_ready_{false};
+  bool mul_ready_{false};
   Family fams_[3] = {{"q8_1024x1024", 64, 60.0},
                      {"q8_1024x1024_m128", 128, 80.0},
                      {"q8_1024x1024_m256", 256, 122.0}};
