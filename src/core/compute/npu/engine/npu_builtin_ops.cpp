@@ -46,15 +46,16 @@ bool HrxNpuRuntime::Init(std::string* error) {
   return true;
 }
 
-NpuDeviceFlash* HrxNpuRuntime::Flash(std::size_t head_dim) {
+NpuDeviceFlash* HrxNpuRuntime::Flash(std::size_t head_dim, bool causal,
+                                     std::size_t kv_heads) {
   if (!ready())
     return nullptr;
-  auto& slot = flash_[head_dim];
+  auto& slot = flash_[{head_dim, causal, kv_heads}];
   if (slot == nullptr) {
     const auto dir =
         std::filesystem::path(quant_->kernel_dir()).parent_path() / "flash_mha";
     slot = std::make_unique<NpuDeviceFlash>(quant_->session(), dir.string(),
-                                            head_dim);
+                                            head_dim, causal, kv_heads);
     // Evicting the flash program: one dispatch of the GELU kernel (another
     // xclbin) on a scratch block.
     slot->set_evict([this](std::string* e) {
@@ -402,7 +403,11 @@ public:
     rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
     heads_ = static_cast<std::size_t>(s.Attr("heads"));
     d_ = static_cast<std::size_t>(s.Attr("head_dim"));
-    flash_ = rt_ != nullptr ? rt_->Flash(d_) : nullptr;
+    const std::size_t kv =
+        static_cast<std::size_t>(s.Attr("kv_heads", double(heads_)));
+    flash_ = rt_ != nullptr ? rt_->Flash(d_, s.Attr("causal") != 0.0,
+                                         kv == heads_ ? 0 : kv)
+                            : nullptr;
     return flash_ != nullptr ||
            Fail(e, "no device flash bundle for head_dim " + std::to_string(d_));
   }
@@ -849,11 +854,17 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   lib->Register(OpKind::kAttention, Device::kNpu,
                 [](const OpSpec& sp) -> std::unique_ptr<INpuOp> {
                   const double heads = sp.Attr("heads");
-                  if (sp.Attr("causal") != 0.0 ||
-                      sp.Attr("kv_heads", heads) != heads ||
-                      sp.Attr("head_dim") != 64.0)
-                    return nullptr;  // the device kernel is bidirectional
-                                     // multi-head attention with d=64
+                  const double hd = sp.Attr("head_dim");
+                  const bool gqa = sp.Attr("kv_heads", heads) != heads;
+                  // d=64: bidirectional multi-head; d=128: causal
+                  // (grouped-query allowed) or bidirectional multi-head, when
+                  // bundles exist
+                  if (hd != 64.0 && hd != 128.0)
+                    return nullptr;
+                  if (hd == 64.0 && (sp.Attr("causal") != 0.0 || gqa))
+                    return nullptr;
+                  if (hd == 128.0 && sp.Attr("causal") == 0.0 && gqa)
+                    return nullptr;
                   return std::make_unique<NpuAttentionOp>();
                 });
   lib->Register(OpKind::kAttention, Device::kHost, [](const OpSpec&) {
