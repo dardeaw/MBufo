@@ -7573,14 +7573,16 @@ void LaunchW8A8Tail(const void* w, const void* x_tiled,
 }
 
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream) {
-  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr)
+                   std::uint32_t n_tokens, hipStream_t stream,
+                   std::uint32_t rank, std::uint32_t hc_dim) {
+  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
+      rank == 0 || rank % 64 != 0 || hc_dim == 0 || hc_dim % 32 != 0)
     return false;
-  const std::size_t tiled = W8A8TailSplit(n_tokens, 10240);
+  const std::size_t tiled = W8A8TailSplit(n_tokens, hc_dim);
   hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
-                     dim3((tiled + 127) / 128, 5), dim3(kThreads), 0, stream, w,
-                     x_tiled, out, tiled, 320, 10240);
-  LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, 320, 10240, stream);
+                     dim3((tiled + 127) / 128, rank / 64), dim3(kThreads), 0, stream, w,
+                     x_tiled, out, tiled, rank, hc_dim);
+  LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, rank, hc_dim, stream);
   return true;
 }
 
@@ -7756,6 +7758,12 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
   }
   const dim3 grid(static_cast<unsigned int>((m + 63) / 64), n_tiles);
   switch (type) {
+    case WeightType::kQ4_0:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0, 128, BN, 2, true>), grid,
+          dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up);
+      return true;
     case WeightType::kQ4_K:
       hipLaunchKernelGGL(
           (RoutedF16GEMMKernel<WeightType::kQ4_K, 128, BN, 2, true>), grid,
@@ -8583,7 +8591,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank,
                   hipStream_t stream) {
-  if (n_tokens < 96 || hidden != 2560 || rank != 320 || up == nullptr ||
+  if (n_tokens < 96 || hidden == 0 || hidden % 64 != 0 || rank == 0 || rank % 32 != 0 || up == nullptr ||
       low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {

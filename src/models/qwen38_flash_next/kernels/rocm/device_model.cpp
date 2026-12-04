@@ -867,7 +867,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (q4_on || q5_on) {
     const std::size_t blk_bytes = q4_on ? 20 : 24;
     const auto dec_type = q4_on ? core::GgmlType::kQ4_1 : core::GgmlType::kQ5_1;
-    constexpr std::size_t kMinElements = std::size_t{2560} * 6144;
+    constexpr std::size_t kMinElements = std::size_t{2048} * 4096;
     std::size_t copied = 0;
     const auto add = [&](DeviceTensor& t) {
       if (t.type != core::GgmlType::kQ8_0 || t.data == nullptr ||
@@ -895,6 +895,21 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       add(l.ssm_out);
       add(l.attn_qkv);
       add(l.attn_out);
+    }
+    const char* out_q5_flag = std::getenv("MBUFO_DECODE_OUTPUT_Q5");
+    if (q5_on && (out_q5_flag == nullptr || out_q5_flag[0] != '0') &&
+        m->output_.type == core::GgmlType::kQ8_0 && m->output_.data != nullptr &&
+        m->output_.cols % 32 == 0) {
+      const std::size_t blocks = std::size_t{m->output_.rows} * m->output_.cols / 32;
+      void* copy = nullptr;
+      if (hipMalloc(&copy, blocks * 24 + kTailMargin) == hipSuccess) {
+        m->allocations_.push_back(copy);
+        m->bytes_ += blocks * 24 + kTailMargin;
+        if (RequantQ8_0ToQ5_1(m->output_.data, copy, blocks, nullptr)) {
+          m->output_.decode_data = copy;
+          m->output_.decode_type = core::GgmlType::kQ5_1;
+        }
+      }
     }
     if (hipDeviceSynchronize() != hipSuccess) {
       if (error_msg != nullptr) {
