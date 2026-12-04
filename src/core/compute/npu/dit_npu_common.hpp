@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <map>
+#include <memory>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
@@ -405,6 +407,39 @@ public:
                          std::size_t M, std::size_t N, std::size_t K,
                          std::vector<float>* y, double* npu_ms,
                          std::string* error) {
+    // Packed-weight cache (MBUFO_DIT_WEIGHT_CACHE_MIB, default 7000, 0 = off): a matrix
+    // read, quantized and uploaded once is reused by every later call (the
+    // denoising steps repeat the same ~200 Linears).
+    static const std::size_t cache_budget =
+        (std::getenv("MBUFO_DIT_WEIGHT_CACHE_MIB") != nullptr
+             ? std::strtoull(std::getenv("MBUFO_DIT_WEIGHT_CACHE_MIB"), nullptr, 10)
+             : 7000ULL) << 20U;
+    if (cache_budget != 0 && N % 256u == 0u && K % 256u == 0u) {
+      auto it = cache_.find(weight_name);
+      if (it == cache_.end() &&
+          cache_bytes_ + N * K + N * K / 16 <= cache_budget) {
+        std::vector<float> w0;
+        if (!reader_->ReadF32(weight_name, N * K, &w0, error))
+          return false;
+        auto e = std::make_unique<CacheEntry>();
+        if (!bias_name.empty() && !reader_->ReadF32(bias_name, N, &e->bias, error))
+          return false;
+        if (mode_ == NpuQuantMode::kQ8Bfp16 &&
+            std::getenv("NPU_DIT_FLOOR") == nullptr)
+          graph::RoundBfp16Ebs8NK(w0.data(), N, K);
+        if (!engine_->PackMatrixNK(w0.data(), N, K, mode_, true, &e->qm, error))
+          return false;
+        cache_bytes_ += N * K + N * K / 16;
+        it = cache_.emplace(weight_name, std::move(e)).first;
+      }
+      if (it != cache_.end()) {
+        std::vector<float> b0;
+        y->resize(M * N);
+        return engine_->Gemm(x.data(), M, it->second->qm, y->data(),
+                             bias_name.empty() ? nullptr : it->second->bias.data(),
+                             npu_ms, error);
+      }
+    }
     std::vector<float> w, b;
     if (!reader_->ReadF32(weight_name, N * K, &w, error))
       return false;
@@ -441,9 +476,15 @@ public:
   }
 
 private:
+  struct CacheEntry {
+    QuantWeightMatrix qm;
+    std::vector<float> bias;
+  };
   NpuShardReader* reader_ = nullptr;
   NpuQuantGemmEngine* engine_ = nullptr;
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
+  std::map<std::string, std::unique_ptr<CacheEntry>> cache_;
+  std::size_t cache_bytes_ = 0;
 };
 
 }  // namespace mbufo::core::npu::dit
