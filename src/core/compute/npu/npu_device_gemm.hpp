@@ -241,6 +241,9 @@ private:
   bool RunAddPath(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
                   NpuDeviceMatrix* c, double* npu_ms, std::string* error,
                   const NpuDeviceBias* bias);
+  bool RunLongKPath(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
+                    NpuDeviceMatrix* c, double* npu_ms, std::string* error,
+                    const NpuDeviceMatrix* residual);
   bool RunSumPath(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
                   NpuDeviceMatrix* c, double* npu_ms, std::string* error,
                   const NpuDeviceBias* bias, const NpuDeviceMatrix* residual,

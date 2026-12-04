@@ -102,6 +102,12 @@ struct QuantWeightMatrix {
   std::size_t total_packed_bytes{0};
   std::unique_ptr<hrx::ext::bo> arena;  ///< destroyed after the block views
   std::vector<QuantWeightBlock> blocks;
+  /// Overlay long-K layout: for a Q8 matrix of 1024-blocks with 2..4 K blocks,
+  /// one composite region per N block ([column][n tile][K block][k tile]) so a
+  /// single dispatch runs the whole K (kernel q8_1024x1024_k<S>). Lives in the
+  /// arena; empty unless the overlay is active.
+  std::size_t long_k_s{0};
+  std::vector<std::unique_ptr<hrx::bo>> long_k;
 };
 
 class NpuQuantGemmEngine {
