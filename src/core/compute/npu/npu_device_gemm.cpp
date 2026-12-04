@@ -126,6 +126,9 @@ bool NpuDeviceGemm::Init(std::string* error) {
   ln_affine_ready_ = load_unary(kLnAffineKernel);
   rms_ready_ = load_unary(kRmsKernel);
   rms128_ready_ = load_unary("rms_norm_bf16_hd128_262144");
+  rmsx_ready_[0] = load_unary("rms_norm_x2_bf16");
+  rmsx_ready_[1] = load_unary("rms_norm_x3_bf16");
+  rmsx_ready_[2] = load_unary("rms_norm_x4_bf16");
   rope128_ready_ = load_unary("rope_bf16_hd128_262144");
   rope64_ready_ = load_unary("rope_bf16_hd64_262144");
   mul_ready_ = load_unary(kMulKernel);
@@ -557,15 +560,16 @@ bool NpuDeviceGemm::LayerNormAffine(const NpuDeviceMatrix& in,
 
 bool NpuDeviceGemm::MakeRmsWeight(const float* w, NpuDeviceAffine* out,
                                   std::string* error, std::size_t count) {
-  if (count == 0 || count > kSlice) {
+  if (count == 0 || count > 4 * kSlice) {
     if (error != nullptr)
-      *error = "NpuDeviceGemm: RMSNorm weight is 1..1024 values";
+      *error = "NpuDeviceGemm: RMSNorm weight is 1..4096 values";
     return false;
   }
-  if (!EnsureBuffer(&out->gb, 2 * kSlice * sizeof(std::uint16_t), error))
+  const std::size_t cap = std::max<std::size_t>(2 * kSlice, count);
+  if (!EnsureBuffer(&out->gb, cap * sizeof(std::uint16_t), error))
     return false;
   auto* p = out->gb->map<std::uint16_t*>();
-  for (std::size_t i = 0; i < 2 * kSlice; ++i)
+  for (std::size_t i = 0; i < cap; ++i)
     p[i] = i < count ? FloatToBf16Rne(w[i]) : 0;
   out->gb->flush();
   return true;
@@ -580,8 +584,55 @@ bool NpuDeviceGemm::RmsNorm(const NpuDeviceMatrix& in,
       *error = "NpuDeviceGemm: RMSNorm kernel missing for this width";
     return false;
   }
+  if (width > kSlice && width != 128)
+    return RmsNormWide(in, weight, out, npu_ms, error, width);
   return RunUnary(width == 1024 ? kRmsKernel : "rms_norm_bf16_hd128_262144", in,
                   out, npu_ms, error, weight.gb.get());
+}
+
+// Rows of `width` = S*1024 columns span S slices of a chunk; one dispatch per
+// 256-row chunk gathers each row across the slices (see rms_xslice_design.py).
+bool NpuDeviceGemm::RmsNormWide(const NpuDeviceMatrix& in,
+                                const NpuDeviceAffine& weight,
+                                NpuDeviceMatrix* out, double* npu_ms,
+                                std::string* error, std::size_t width) {
+  const std::size_t S = width / kSlice;
+  if (in.cols != width) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: wide RMSNorm needs cols == width";
+    return false;
+  }
+  if (!EnsureMatrix(in.rows, in.cols, out, error))
+    return false;
+  const std::string name = "rms_norm_x" + std::to_string(S) + "_bf16";
+  const std::size_t blk = NpuDeviceMatrix::kBlockBytes;
+  const std::size_t chunks = (in.rows + kChunk - 1) / kChunk;
+  std::vector<std::unique_ptr<hrx::bo>> views;
+  std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
+  for (std::size_t ch = 0; ch < chunks; ++ch) {
+    views.push_back(
+        std::make_unique<hrx::bo>(*in.bo, S * blk, in.BlockOffset(ch, 0)));
+    views.push_back(
+        std::make_unique<hrx::bo>(*out->bo, S * blk, out->BlockOffset(ch, 0)));
+    steps.push_back(
+        {name,
+         {views[views.size() - 2].get(), weight.gb.get(), views.back().get()}});
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::size_t i = 0;
+  while (i < steps.size()) {
+    const std::size_t n = std::min(kBatchSteps, steps.size() - i);
+    std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> part(
+        steps.begin() + i, steps.begin() + i + n);
+    if (!engine_->session()->RunKernelChain(part, error))
+      return false;
+    i += n;
+  }
+  if (npu_ms != nullptr)
+    *npu_ms += std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+  return true;
 }
 
 bool NpuDeviceGemm::Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
