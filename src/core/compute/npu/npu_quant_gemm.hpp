@@ -117,6 +117,12 @@ struct QuantWeightMatrix {
     std::vector<std::unique_ptr<hrx::bo>> regions;
   };
   std::vector<KChunk> k_chunks;
+  /// Bytes of one 1024x1024 Q8 block rebuilt from the composite long-K region
+  /// (`MBUFO_NPU_LONGK_ONLY=1` drops the per-block copies and their host
+  /// bytes; the host `Gemm` and any other per-block consumer still need them).
+  /// `dst` holds kQ8Block1024Bytes. False when there is no composite region.
+  [[nodiscard]] bool ExtractBlock(const QuantWeightBlock& blk,
+                                  std::uint8_t* dst) const;
 };
 
 class NpuQuantGemmEngine {

@@ -508,6 +508,14 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
       std::getenv("MBUFO_NPU_NO_LONGK") == nullptr) {
     return RunLongKPath(a, w, c, npu_ms, error, residual, bias);
   }
+  if (!w.blocks.empty() && w.blocks[0].device() == nullptr) {
+    // composite-only weight (MBUFO_NPU_LONGK_ONLY) that the long-K path could
+    // not take: the per-block paths below have nothing to read
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::Run: composite-only weight needs the long-K path "
+               "(Q8 overlay, add kernel, K 2..4 blocks)";
+    return false;
+  }
   if (operands > 1 && sum_ready_) {
     // Row family by the same cost rule as NpuQuantGemmEngine::Gemm.
     const Family* fam = nullptr;

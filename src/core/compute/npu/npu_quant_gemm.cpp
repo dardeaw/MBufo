@@ -657,6 +657,23 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
   return true;
 }
 
+bool QuantWeightMatrix::ExtractBlock(const QuantWeightBlock& blk,
+                                     std::uint8_t* dst) const {
+  if (long_k_s == 0 || arena == nullptr || blk.block_dim != 1024u)
+    return false;
+  const std::size_t nb = blk.n0 / 1024, sl = blk.k0 / 1024;
+  if (nb >= long_k.size() || sl >= long_k_s)
+    return false;
+  const std::uint8_t* region =
+      arena->map<const std::uint8_t*>() + long_k[nb]->bind_offset_;
+  for (std::size_t ct = 0; ct < 16; ++ct)
+    for (std::size_t kt = 0; kt < 16; ++kt)
+      std::memcpy(dst + (ct * 16 + kt) * kQ8TileBytes,
+                  region + ((ct * long_k_s + sl) * 16 + kt) * kQ8TileBytes,
+                  kQ8TileBytes);
+  return true;
+}
+
 void NpuQuantGemmEngine::DropBlocks(QuantWeightMatrix* w) noexcept {
   for (auto& blk : w->blocks) {
     blk.view.reset();
@@ -998,8 +1015,17 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
             b_ptr = blk->device();
           } else {
             auto& stg = b_stage[i];
-            std::memcpy(stg->map<void*>(), blk->host_bytes.data(),
-                        blk->host_bytes.size());
+            if (blk->host_bytes.empty()) {  // composite-only matrix
+              if (!W.ExtractBlock(*blk, stg->map<std::uint8_t*>())) {
+                if (error != nullptr)
+                  *error = "Gemm: weight block has no host bytes, no device "
+                           "view and no composite region";
+                return false;
+              }
+            } else {
+              std::memcpy(stg->map<void*>(), blk->host_bytes.data(),
+                          blk->host_bytes.size());
+            }
             stg->flush();
             b_ptr = stg.get();
           }
