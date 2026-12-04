@@ -199,6 +199,8 @@ Notes:
 
 - Inkling-2-Mini (UD-Q4_K_M, h6, speculative decoding off, MBufo through its HTTP server): prefill 1,325 tok/s at 2K tokens and 1,053 tok/s at 23K tokens; decode 31.6 tok/s at 2K context. This llama.cpp build cannot load the model's looped architecture, so there is no llama.cpp reference.
 
+- Qwen4-35B-A3B (`UD-Q4_K_XL` / `UD-Q4_K_M`, speculative decoding off, blocked-Q8 KV, MBufo through its HTTP server): 2K prefill **1,842 / 2,301 tok/s** and 2K decode **49.6 / 54.9 tok/s**. `llama.cpp 5d9e5ac30` does not support the `qwen4exp` architecture (`llama_bench: error: failed to load model`), so there is no llama.cpp reference.
+
 - EmbeddingGemma 2 (BF16, text path; `tools/convert/embeddinggemma2_to_gguf.py`) is not supported by llama.cpp, so there is no llama.cpp reference. MBufo's vectors match an independent PyTorch implementation (cosine 1.000000 on six texts of 4 to 908 tokens). Through the HTTP server a request takes about 10 ms for 15 to 23 tokens and 76 ms for 908 tokens (11.9K tok/s); the PyTorch implementation on this node's 32 CPU threads (FP32) needs 24.7 ms for 13 tokens and 364 ms for 908 tokens, because PyTorch with ROCm does not run on this machine.
 
 ---
@@ -378,33 +380,26 @@ Conditions (re-measured for this release, through the HTTP server): cold KV (uni
 
 ### Prefill (tok/s, higher is better)
 
-| Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
-|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | **1733** | 1719 |
-| **8K** | 551 | 515 | **1708** | 1678 |
-| **32K** | 525 | 512 | **1679** | 1672 |
-| **64K** | 467 | 479 | **1643** | 1637 |
-| **128K** | 382 | 392 | 1585 | **1587** |
-| **250K** | — | — | 1512 | **1518** |
+| Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 533 | 534 | 1733 | 1719 | **2039.5** | 1909.7 |
+| **8K** | 551 | 515 | 1708 | 1678 | **2023.5** | 1928.5 |
+| **32K** | 525 | 512 | 1679 | 1672 | 1961.5 | **2087.8** |
+| **64K** | 467 | 479 | 1643 | 1637 | 1810.5 | **2079.6** |
+| **128K** | 382 | 392 | 1585 | 1587 | 1640.8 | **1998.8** |
+| **250K** | — | — | 1512 | 1518 | 1537.8 | **1884.1** |
 
 ### Decode (tok/s, speculative enabled)
 
-| Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
-|---|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 24.6 | 22.5 | **54.4** | 52.1 |
-| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | **59.2** | 56.0 |
-| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | **64.2** |
-| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | **52.7** |
-| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | **81.7** |
+| Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
+|---|---:|---:|---:|---:|---:|---:|
+| Prose generation (temp 0.4) | 24.6 | 22.5 | **54.4** | 52.1 | 47.4 | 52.0 |
+| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | **59.2** | 56.0 | 47.0 | 51.9 |
+| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | **64.2** | 54.5 | 56.0 |
+| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 67.8 | **88.6** |
+| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 72.1 | **93.8** |
 
-### Qwen4-35B-A3B (gfx1151 Strix Halo, F16 KV, `-j 1`, `-c 262144`, MTP, `think` off)
-
-| Metric | Qwen4-35B-A3B `UD-Q4_K_XL` | Qwen4-35B-A3B `UD-Q4_K_M` |
-|---|---:|---:|
-| `mbufo bench` `pp512` / `pp2048` / `tg128` (t/s) | 1734.2 / 1861.9 / 87.1 | 1748.2 / 1909.7 / 79.5 |
-| HTTP Prefill 1.3K / 5.2K / 20.8K / 41.5K / 83K / 162K (tok/s) | 1554 / 1585 / 1547 / 1468 / 1402 / 1352 | 1410 / 1466 / 1462 / 1445 / 1560 / 1618 |
-| HTTP Decode Prose (`0.4`) / Fib (`0.4`) / JSON (`0`) / Code (`0`) / Repetitive (`0`) | 52.3 / 51.5 / 82.5 / 84.8 / 162.4 | 57.8 / 57.5 / 92.6 / 101.2 / 186.8 |
-| `tool_ladder.py` (`0..32K`) | **18/18 PASS** | **18/18 PASS** |
+Note: Both `Qwen4-35B-A3B` `UD-Q4_K_XL` and `UD-Q4_K_M` pass `tool_ladder.py` (`0..32K`) **18/18**.
 
 ### Agentic Suite (agent_bench_v2 sandboxed tasks)
 
