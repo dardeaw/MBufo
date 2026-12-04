@@ -125,6 +125,8 @@ bool NpuDeviceGemm::Init(std::string* error) {
   ln_ready_ = load_unary(kLnKernel);
   ln_affine_ready_ = load_unary(kLnAffineKernel);
   rms_ready_ = load_unary(kRmsKernel);
+  rope128_ready_ = load_unary("rope_bf16_hd128_262144");
+  rope64_ready_ = load_unary("rope_bf16_hd64_262144");
   mul_ready_ = load_unary(kMulKernel);
   ready_ = sum_ready_ || add_ready_;
   if (!ready_ && error != nullptr)
@@ -308,10 +310,11 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
   return RunAddPath(a, w, c, npu_ms, error, bias);
 }
 
-bool NpuDeviceGemm::RunUnary(const char* kernel, const NpuDeviceMatrix& in,
-                             NpuDeviceMatrix* out, double* npu_ms,
-                             std::string* error, const hrx::bo* middle,
-                             const NpuDeviceMatrix* second) {
+bool NpuDeviceGemm::RunUnary(
+    const char* kernel, const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
+    double* npu_ms, std::string* error, const hrx::bo* middle,
+    const NpuDeviceMatrix* second,
+    const std::vector<std::unique_ptr<hrx::ext::bo>>* per_chunk) {
   if (!EnsureMatrix(in.rows, in.cols, out, error))
     return false;
   if (out->rows_pad != in.rows_pad || out->cols_pad != in.cols_pad) {
@@ -338,7 +341,10 @@ bool NpuDeviceGemm::RunUnary(const char* kernel, const NpuDeviceMatrix& in,
                                                   second->BlockOffset(ch, sl)));
         steps.push_back(
             {kernel, {iv, views.back().get(), views[views.size() - 2].get()}});
-      } else if (middle != nullptr)
+      } else if (per_chunk != nullptr)
+        steps.push_back(
+            {kernel, {iv, (*per_chunk)[ch].get(), views.back().get()}});
+      else if (middle != nullptr)
         steps.push_back({kernel, {iv, middle, views.back().get()}});
       else
         steps.push_back({kernel, {iv, views.back().get()}});
@@ -462,6 +468,41 @@ bool NpuDeviceGemm::Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
     return false;
   }
   return RunUnary(kMulKernel, a, out, npu_ms, error, nullptr, &b);
+}
+
+bool NpuDeviceGemm::Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
+                         std::size_t pos0, double theta, NpuDeviceMatrix* out,
+                         double* npu_ms, std::string* error) {
+  if (!HasRope(head_dim) || in.cols % head_dim != 0) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: no RoPE kernel for this head_dim";
+    return false;
+  }
+  const std::size_t chunks = (in.rows + kChunk - 1) / kChunk;
+  const std::size_t half = head_dim / 2;
+  if (rope_angles_.size() < chunks)
+    rope_angles_.resize(chunks);
+  std::vector<double> inv(half);
+  for (std::size_t i = 0; i < half; ++i)
+    inv[i] = std::pow(theta, -2.0 * double(i) / double(head_dim));
+  for (std::size_t ch = 0; ch < chunks; ++ch) {
+    if (!EnsureBuffer(&rope_angles_[ch],
+                      kChunk * head_dim * sizeof(std::uint16_t), error))
+      return false;
+    auto* p = rope_angles_[ch]->map<std::uint16_t*>();
+    for (std::size_t r = 0; r < kChunk; ++r) {
+      const double pos = double(pos0 + ch * kChunk + r);
+      for (std::size_t i = 0; i < half; ++i) {
+        p[r * head_dim + 2 * i] = FloatToBf16Rne(float(std::cos(pos * inv[i])));
+        p[r * head_dim + 2 * i + 1] =
+            FloatToBf16Rne(float(std::sin(pos * inv[i])));
+      }
+    }
+    rope_angles_[ch]->flush();
+  }
+  return RunUnary(
+      head_dim == 128 ? "rope_bf16_hd128_262144" : "rope_bf16_hd64_262144", in,
+      out, npu_ms, error, nullptr, nullptr, &rope_angles_);
 }
 
 bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,

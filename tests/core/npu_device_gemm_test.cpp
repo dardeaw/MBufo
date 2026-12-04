@@ -422,6 +422,40 @@ int main() {
     if (!ok || c_rms < 0.9995 || c_mul < 0.9995)
       ++failures;
   }
+  // RoPE on the device vs a host rotation (HF two-halves), both head sizes.
+  for (const std::size_t hd : {std::size_t(128), std::size_t(64)}) {
+    if (!dev.HasRope(hd))
+      continue;
+    const std::size_t M = 300, C = 2048, pos0 = 7;
+    const double theta = 1e6;
+    std::vector<float> x(M * C), ref(M * C), got(M * C);
+    for (auto& v : x)
+      v = nd(rng) * 2.f;
+    for (std::size_t r = 0; r < M; ++r)
+      for (std::size_t h = 0; h < C / hd; ++h)
+        for (std::size_t i = 0; i < hd / 2; ++i) {
+          const double a =
+              double(pos0 + r) * std::pow(theta, -2.0 * double(i) / double(hd));
+          const float x1 = x[r * C + h * hd + i],
+                      x2 = x[r * C + h * hd + hd / 2 + i];
+          ref[r * C + h * hd + i] = float(x1 * std::cos(a) - x2 * std::sin(a));
+          ref[r * C + h * hd + hd / 2 + i] =
+              float(x2 * std::cos(a) + x1 * std::sin(a));
+        }
+    NpuDeviceMatrix dx, dr;
+    double ms = 0;
+    bool ok = dev.Upload(x.data(), M, C, &dx, &err) &&
+              dev.Rope(dx, hd, pos0, theta, &dr, &ms, &err);
+    double c = 0;
+    if (ok) {
+      dev.Download(dr, got.data());
+      c = Cos(ref, got);
+    }
+    std::printf("[device] RoPE hd=%zu cos=%.6f ok=%d %s\n", hd, c, ok ? 1 : 0,
+                ok ? "" : err.c_str());
+    if (!ok || c < 0.9995)
+      ++failures;
+  }
   std::puts(failures == 0 ? "DEVICE_GEMM_PASS" : "DEVICE_GEMM_FAIL");
   return failures == 0 ? 0 : 1;
 }
