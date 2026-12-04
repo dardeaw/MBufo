@@ -7184,6 +7184,12 @@ void RmsNormRows(const float* x, const float* gamma, float* out,
   // from the block index to pick its gamma slice.
   const std::uint32_t group_dim = dim / groups;
   // Hidden (2560) and HC (10240) rows: every load in flight before the sum.
+  if (group_dim == 8 * kThreads) {
+    hipLaunchKernelGGL(RmsNormCachedKernel<8>, dim3(n_rows * groups),
+                       dim3(kThreads), 0, stream, x, gamma, out, group_dim,
+                       groups, eps);
+    return;
+  }
   if (group_dim == 10 * kThreads) {
     hipLaunchKernelGGL(RmsNormCachedKernel<10>, dim3(n_rows * groups),
                        dim3(kThreads), 0, stream, x, gamma, out, group_dim,
