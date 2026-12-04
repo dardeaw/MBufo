@@ -159,6 +159,39 @@ bool NpuDeviceGemm::EnsureMatrix(std::size_t rows, std::size_t cols,
       error);
 }
 
+bool NpuDeviceGemm::HasArgMax(std::size_t cols) const {
+  const std::string name =
+      "argmax_dev_bf16_" + std::to_string(RoundUp(cols, kSlice));
+  return engine_->session()->HasIronKernel(name) ||
+         std::filesystem::exists(engine_->kernel_dir() + "/" + name +
+                                 ".xclbin");
+}
+
+bool NpuDeviceGemm::ArgMax(const NpuDeviceMatrix& m, std::uint32_t* index,
+                           std::string* error) {
+  const std::string name = "argmax_dev_bf16_" + std::to_string(m.cols_pad);
+  HrxSession* s = engine_->session();
+  if (!s->HasIronKernel(name)) {
+    const std::string dir = engine_->kernel_dir();
+    if (!std::filesystem::exists(dir + "/" + name + ".xclbin") ||
+        !s->LoadIronKernel(name, dir + "/" + name + ".xclbin",
+                           dir + "/" + name + ".insts.bin", error)) {
+      if (error != nullptr && error->empty())
+        *error = "NpuDeviceGemm: no argmax kernel for " +
+                 std::to_string(m.cols_pad) + " columns";
+      return false;
+    }
+  }
+  if (!EnsureBuffer(&argmax_state_, 16, error))
+    return false;
+  if (!s->RunKernelSync(name, {m.bo.get(), argmax_state_.get()}, error))
+    return false;
+  argmax_state_->invalidate();
+  *index =
+      static_cast<std::uint32_t>(argmax_state_->map<const std::int32_t*>()[0]);
+  return true;
+}
+
 bool NpuDeviceGemm::CopyRows(const NpuDeviceMatrix& src, std::size_t src_row0,
                              NpuDeviceMatrix* dst, std::size_t dst_row0,
                              std::size_t n, std::string* error) {
