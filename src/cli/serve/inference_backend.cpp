@@ -3578,7 +3578,7 @@ std::string GptOssRenderPrompt(const ChatRequest& request) {
       continue;
     }
     if (message.role == tokenization::ChatRole::kAssistant) {
-      out += "<|start|>assistant<|message|>";
+      out += "<|start|>assistant";
       if (!message.thought.empty()) {
         out += "<|channel|>analysis<|message|>" + message.thought;
       }
@@ -3759,7 +3759,7 @@ class GptOssTextRunner final : public HipTextModelRunner,
       : model_(std::move(model)), max_context_(max_context) {
     // Harmony generation ends at <|return|>; the per-channel <|end|> never
     // stops output on its own.
-    for (const char* marker : {"<|return|>"}) {
+    for (const char* marker : {"<|return|>", "<|call|>"}) {
       if (const auto id = model_->tokenizer().FindSpecialToken(marker)) {
         turn_stops_.push_back(static_cast<std::int32_t>(*id));
       }
@@ -4151,20 +4151,62 @@ std::string LlamaRenderPrompt(const ChatRequest& request) {
   return out;
 }
 
+bool LagunaEnableThinking(const ChatRequest& request) noexcept {
+  if (request.reasoning.enabled.has_value()) {
+    return *request.reasoning.enabled;
+  }
+  if (request.reasoning.effort.has_value()) {
+    return *request.reasoning.effort != ReasoningEffort::kMinimal;
+  }
+  return false;
+}
+
 std::string LagunaRenderPrompt(const ChatRequest& request) {
+  const bool enable_thinking = LagunaEnableThinking(request);
+  const auto tools =
+      request.tool_choice == ChatRequest::ToolChoice::kNone
+          ? std::span<const tokenization::ChatTool>{}
+          : std::span<const tokenization::ChatTool>{request.tools};
   std::string out;
+  bool rendered_tools = false;
   for (const auto& msg : request.messages) {
     if (msg.role == tokenization::ChatRole::kSystem) {
-      out += "<system>\n" + msg.content + "\n</system>\n";
+      out += "<system>" + msg.content;
+      if (!rendered_tools && !tools.empty()) {
+        rendered_tools = true;
+        out += "\n\n### Tools\n\n"
+               "You may call functions to assist with the user query.\n"
+               "All available function signatures are listed below:\n"
+               "<available_tools>\n";
+        for (const auto& tool : tools) {
+          if (!tool.definition_json.empty()) {
+            out += tool.definition_json + "\n";
+          } else {
+            out += "{\"type\":\"function\",\"function\":{\"name\":\"" +
+                   tool.name + "\",\"parameters\":" +
+                   (tool.parameters_json.empty() ? "{}" : tool.parameters_json) +
+                   "}}\n";
+          }
+        }
+        out += "</available_tools>";
+      }
+      out += msg.framing_suffix + "</system>\n";
     } else if (msg.role == tokenization::ChatRole::kUser) {
-      out += "<user>\n" + msg.content + "\n</user>\n";
+      out += "<user>" + msg.content + "</user>\n";
     } else if (msg.role == tokenization::ChatRole::kAssistant) {
-      out += "<assistant>\n" + msg.content + "</assistant>\n";
+      out += "<assistant>";
+      if (enable_thinking) {
+        out += "<think>" + msg.thought + "</think>";
+      } else {
+        out += "</think>";
+      }
+      out += msg.content + "</assistant>\n";
     } else if (msg.role == tokenization::ChatRole::kTool) {
-      out += "<tool_response>\n" + msg.content + "\n</tool_response>\n";
+      out += "<tool_response>" + msg.content + "</tool_response>\n";
     }
   }
-  out += "<assistant>\n";
+  out += "<assistant>";
+  out += enable_thinking ? "<think>" : "</think>";
   return out;
 }
 
@@ -4299,7 +4341,7 @@ class LagunaTextRunner final : public HipTextModelRunner,
     RefuseMixedBatch("laguna has no merged multi-token decode");
   }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
-    return sampling::JsonConstraint::ToolFormat::kQwen;
+    return sampling::JsonConstraint::ToolFormat::kJson;
   }
   LagunaTextRunner(std::shared_ptr<LagunaModel> model, std::uint32_t max_context)
       : model_(std::move(model)), max_context_(max_context) {
@@ -4377,8 +4419,10 @@ class LagunaTextRunner final : public HipTextModelRunner,
     if (prompt.empty()) return std::nullopt;
     return Tokenize(prompt);
   }
-  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(const ChatRequest&) const override {
-    return TextGenerationBackend::InitialOutputState::kContent;
+  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(const ChatRequest& request) const override {
+    return LagunaEnableThinking(request)
+               ? TextGenerationBackend::InitialOutputState::kReasoning
+               : TextGenerationBackend::InitialOutputState::kContent;
   }
   [[nodiscard]] std::string Decode(std::span<const TextRunnerToken> tokens) const override {
     std::vector<std::int32_t> ids;
