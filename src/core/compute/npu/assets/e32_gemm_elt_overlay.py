@@ -37,7 +37,10 @@ ATTN_PADS = [256, 512, 1024, 2048, 4096]
 ATTN_VARIANTS = [f"attn_p{n}" for n in ATTN_PADS]
 # bidirectional prefill attention (head_dim 64, 16 heads) on the GEMM cores: variant pf_p<keys>; (query blocks of 64 rows per
 # dispatch, key count) -- queries beyond 256 rows are split over several dispatches by the engine
-PF_VARIANTS = {"pf_p64": (1, 64), "pf_p128": (2, 128), "pf_p256": (4, 256), "pf_p512": (4, 512)}
+# pf_*: head_dim 64 (32-key objects); pg_*: head_dim 128 GQA 16/8, causal (16-key objects), (query blocks, keys, head_dim / 64)
+PF_VARIANTS = {"pf_p64": (1, 64, 1), "pf_p128": (2, 128, 1), "pf_p256": (4, 256, 1), "pf_p512": (4, 512, 1),
+               "pg_p64": (1, 64, 2), "pg_p128": (2, 128, 2), "pg_p256": (2, 256, 2), "pg_p256b": (2, 256, 2)}
+PF_QBASE = {"pg_p256b": 2}   # first query block of the dispatch (causal mask position)
 KV_TOK = 4096   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
 GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4", "gemm_wn8"]
 WN_G = 8   # N blocks of 1024 per dispatch in the wide-N variant (LM head)
@@ -72,8 +75,9 @@ def build(variant: str, m_blocks: int = 1):
     ROWFRAC = 4 if is_m64 else (2 if is_m128 else 1)   # element-wise variants process 1/ROWFRAC of the 256-row block
     is_attn = variant in ATTN_VARIANTS
     is_pf = variant in PF_VARIANTS
-    PF_NQB, PF_NK = PF_VARIANTS.get(variant, (0, 0))
-    PF_NKB = PF_NK // 32
+    PF_NQB, PF_NK, PF_ND = PF_VARIANTS.get(variant, (0, 0, 1))
+    PF_NKB = PF_NK // (32 // PF_ND)   # K/V object pairs per head
+    PF_AEL = PF_NQB * 64 * 1024 + ((BLK) if PF_ND == 2 else 0)   # elements of the Q / O buffer (head_dim 128: two slices)
     PF_V_B = 512 * 2048   # byte offset of V (K and V regions are 512 rows for every variant)
     PF_HDR_B = 2 * PF_V_B + 4 * 2048   # header object after K, V and 4 pad rows
     PF_B_BYTES = PF_HDR_B + 4608
@@ -97,7 +101,7 @@ def build(variant: str, m_blocks: int = 1):
     chunk = (NELEM // ROWFRAC) // ELT_COLS
     k_gelu = K.activation.gelu_sized(TILE)
     k_ln = ExternalFunction("ovl_ln_gamma", source_file=str(HERE / "ovl_ln_gamma.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
-    k_pf = ExternalFunction("ovl_pf_step", source_file=str(HERE / "ovl_pf_attn.cc"), arg_types=[a_ty, b_ty, b_ty, a_ty, i32], include_dirs=inc)
+    k_pf = ExternalFunction("ovl_pf_step", source_file=str(HERE / "ovl_pf_attn.cc"), arg_types=[a_ty, b_ty, b_ty, a_ty, i32, i32], include_dirs=inc)
     k_attn = ExternalFunction("ovl_attn_step", source_file=str(HERE / "ovl_attn_dec.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
 
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
@@ -106,9 +110,9 @@ def build(variant: str, m_blocks: int = 1):
         B_ty = np.ndarray[(KS * G * total_b_bytes,), np.dtype[np.uint8]]
         C_ty = np.ndarray[((M * PITCH) if G == 1 else G * BLK,), np.dtype[bf16]]
     elif is_pf:
-        A_ty = np.ndarray[(PF_NQB * 64 * 1024,), np.dtype[bf16]]
+        A_ty = np.ndarray[(PF_AEL,), np.dtype[bf16]]
         B_ty = np.ndarray[(PF_B_BYTES,), np.dtype[np.uint8]]
-        C_ty = np.ndarray[(PF_NQB * 64 * 1024,), np.dtype[bf16]]
+        C_ty = np.ndarray[(PF_AEL,), np.dtype[bf16]]
     elif is_attn:
         A_ty = np.ndarray[(2 * BLK,), np.dtype[bf16]]
         B_ty = np.ndarray[(2 * KV_TOK * 1024,), np.dtype[bf16]]
@@ -136,7 +140,7 @@ def build(variant: str, m_blocks: int = 1):
                 )
                 of_c_in[c][pr * 2], of_c_in[c][pr * 2 + 1] = subs[0], subs[1]
 
-        krtps = [Buffer(np.ndarray[(5,), np.dtype[np.int32]], name=f"krtp_{c}_{r}", use_write_rtp=True) for c in range(C) for r in range(R)]
+        krtps = [Buffer(np.ndarray[(6,), np.dtype[np.int32]], name=f"krtp_{c}_{r}", use_write_rtp=True) for c in range(C) for r in range(R)]
 
         kbars = [WorkerRuntimeBarrier() for _ in range(C * R)]
         pfq = [Buffer(a_ty, name=f"pfq_{c}_{r}") for c in range(C) for r in range(R)]
@@ -148,8 +152,9 @@ def build(variant: str, m_blocks: int = 1):
                 kk = krtp[0]
                 nn = krtp[1]   # N tiles of this dispatch (wide-N variants run several 1024-wide blocks)
                 md = krtp[2]   # 0 = GEMM, 1 = prefill attention
-                nqb = krtp[3]
-                nkb = krtp[4]
+                nqd = krtp[3]   # Q tiles per head (query blocks x head_dim halves)
+                nkb = krtp[4]   # K/V object pairs per head
+                rr = krtp[5]    # this core's row
                 bar.release_with_value(-1)   # re-arm: the next dispatch waits for its own set(1)
                 with if_(md < 1) as msel:
                     ce_fn()
@@ -167,28 +172,28 @@ def build(variant: str, m_blocks: int = 1):
                         oc.release(MB)
                 with else_(msel):
                     hdr = ob.acquire(1)
-                    pf_fn(dq, hdr, hdr, dq, 0)
+                    pf_fn(dq, hdr, hdr, dq, 0, rr)
                     ob.release(1)
-                    for _ in range_(4):
-                        for cc in range(4):
-                            if cc == col:
-                                pf_fn(dq, db, db, dq, 4)
-                                for _ in range_(nqb):
+                    for cc in range(4):   # column cc owns the query heads 4 cc .. 4 cc + 3
+                        if cc == col:
+                            for _ in range_(4):
+                                pf_fn(dq, db, db, dq, 4, rr)
+                                for _ in range_(nqd):
                                     qa = oa.acquire(1)
-                                    pf_fn(qa, db, db, dq, 1)
+                                    pf_fn(qa, db, db, dq, 1, rr)
                                     oa.release(1)
                                 for _ in range_(nkb):
                                     kv = ob.acquire(2)
-                                    pf_fn(dq, kv[0], kv[1], dq, 2)
+                                    pf_fn(dq, kv[0], kv[1], dq, 2, rr)
                                     ob.release(2)
-                                for _ in range_(nqb):
+                                for _ in range_(nqd):
                                     oo = oc.acquire(1)
-                                    pf_fn(dq, db, db, oo, 3)
+                                    pf_fn(dq, db, db, oo, 3, rr)
                                     oc.release(1)
-                            else:
-                                for _ in range_(nqb):
-                                    oa.acquire(1)
-                                    oa.release(1)
+                        else:
+                            for _ in range_(4 * nqd):
+                                oa.acquire(1)
+                                oa.release(1)
             return gemm_body
 
         workers = [
@@ -300,8 +305,11 @@ def build(variant: str, m_blocks: int = 1):
                     r[0] = 0
                     r[1] = 0
                     r[2] = 1
-                    r[3] = PF_NQB
+                    r[3] = PF_NQB * PF_ND
                     r[4] = PF_NKB
+                for ci in range(C):
+                    for ri in range(R):
+                        krtps[ci * R + ri][5] = ri + 4 * PF_QBASE.get(variant, 0)
                 for b in kbars:
                     b.set(1)
             elif not is_gemm:
@@ -360,16 +368,23 @@ def build(variant: str, m_blocks: int = 1):
                         chs[c * 2 + pr].drain(C_t, tap=tap_c, wait=True, group=tg)
             elif is_pf:
                 for r in range(R):
-                    tap_a = TensorAccessPattern([PF_NQB * 64 * 1024], r * 16 * 1024, [16, PF_NQB, 16, 64], [64, 64 * 1024, 1024, 1])
-                    ahs[r].fill(A_t, tap=tap_a, group=tg)
+                    for sl in range(PF_ND):   # head_dim 128: the 2048-wide Q is two 1024-wide slices of 8 heads
+                        tap_a = TensorAccessPattern([PF_AEL], sl * BLK + r * 16 * 1024, [16, PF_NQB, 16, 64], [64, 64 * 1024, 1024, 1])
+                        ahs[r].fill(A_t, tap=tap_a, group=tg)
                 for c in range(C):
                     bhs[c].fill(B_t, tap=TensorAccessPattern([PF_B_BYTES], PF_HDR_B, [1, 1, 1, 4608], [0, 0, 0, 1]), group=tg)
                     for hh in range(4):
-                        h = 4 * hh + c
-                        tap_kv = TensorAccessPattern([PF_B_BYTES], h * 128, [PF_NKB, 2, 36, 128], [32 * 2048, PF_V_B, 2048, 1])
+                        h = 4 * c + hh
+                        if PF_ND == 1:
+                            tap_kv = TensorAccessPattern([PF_B_BYTES], h * 128, [PF_NKB, 2, 36, 128], [32 * 2048, PF_V_B, 2048, 1])
+                        else:   # kv head h // 2: 256 bytes per key row, 18 rows per object (16 keys + 2 ignored)
+                            tap_kv = TensorAccessPattern([PF_B_BYTES], (h // 2) * 256, [PF_NKB, 2, 18, 256], [16 * 2048, PF_V_B, 2048, 1])
                         bhs[c].fill(B_t, tap=tap_kv, group=tg)
                     for pr in range(2):
-                        tap_o = TensorAccessPattern([PF_NQB * 64 * 1024], pr * 32 * 1024 + c * 64, [4, PF_NQB, 32, 64], [256, 64 * 1024, 1024, 1])
+                        if PF_ND == 1:
+                            tap_o = TensorAccessPattern([PF_AEL], pr * 32 * 1024 + c * 256, [4, PF_NQB, 32, 64], [64, 64 * 1024, 1024, 1])
+                        else:
+                            tap_o = TensorAccessPattern([PF_AEL], (c // 2) * BLK + (c % 2) * 512 + pr * 32 * 1024, [8, PF_NQB, 32, 64], [64, 64 * 1024, 1024, 1])
                         chs[c * 2 + pr].drain(C_t, tap=tap_o, wait=True, group=tg)
             elif is_attn:
                 for i in range(ELT_COLS):
@@ -498,8 +513,12 @@ def main():
         shutil.copyfile(hdl.insts_path, out / f"ovl_{gv}.insts.bin")
         print(f"{gv}: xclbin_sha={shas[gv]}", flush=True)
     if only == 'pf':
-        for name, (nqb, nk) in PF_VARIANTS.items():
-            pf_test(rng, out, name, n_valid=nk - 5 if nk > 64 else 27)
+        for name, (nqb, nk, nd) in PF_VARIANTS.items():
+            if nd == 2:
+                pg_test(rng, out, name, n_valid=nk - 5 if nk > 64 else 27, causal=True, qoff=64 * PF_QBASE.get(name, 0))
+                pg_test(rng, out, name, n_valid=nk - 5 if nk > 64 else 27, causal=False, qoff=64 * PF_QBASE.get(name, 0))
+            else:
+                pf_test(rng, out, name, n_valid=nk - 5 if nk > 64 else 27)
         return
     if only == 'attn':
         for npad in ATTN_PADS:
@@ -528,7 +547,7 @@ def main():
 
 
 def pf_test(rng, out, name, n_valid):
-    nqb, nk = PF_VARIANTS[name]
+    nqb, nk, _nd = PF_VARIANTS[name]
     SQ = nqb * 64
     q = rng.normal(0, 1.0, (SQ, 1024)).astype(bf16)
     Kc = rng.normal(0, 1.0, (nk, 1024)).astype(bf16)
@@ -538,7 +557,7 @@ def pf_test(rng, out, name, n_valid):
     B = np.zeros(hdr_b + 4608, dtype=np.uint8)
     B[:nk * 2048] = Kc.reshape(-1).view(np.uint8)
     B[512 * 2048: 512 * 2048 + nk * 2048] = Vc.reshape(-1).view(np.uint8)
-    B[hdr_b: hdr_b + 4] = np.array([n_valid], dtype=np.int32).view(np.uint8)
+    B[hdr_b: hdr_b + 20] = np.array([n_valid, nqb, 1, 0, 0], dtype=np.int32).view(np.uint8)
     Ad, Bd = iron.tensor(q.reshape(-1), dtype=bf16), iron.tensor(B, dtype=np.uint8)
     Cd = iron.zeros(SQ * 1024, dtype=bf16)
     hdl, _ = build(name, 1)(Ad, Bd, Cd)
@@ -559,6 +578,49 @@ def pf_test(rng, out, name, n_valid):
     cs = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
     per = [float((got[:, h * 64:(h + 1) * 64] * ref[:, h * 64:(h + 1) * 64]).sum() / np.sqrt(((got[:, h * 64:(h + 1) * 64]) ** 2).sum() * ((ref[:, h * 64:(h + 1) * 64]) ** 2).sum())) for h in range(16)]
     print(f"{name}: n={n_valid} cos={cs:.5f} min head cos={min(per):.5f} maxabs err={np.abs(got - ref).max():.4f}", flush=True)
+    shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
+
+
+def pg_test(rng, out, name, n_valid, causal, qoff=0):
+    nqb, nk, _nd = PF_VARIANTS[name]
+    SQ = nqb * 64
+    q = rng.normal(0, 1.0, (SQ, 2048)).astype(bf16)
+    Kc = rng.normal(0, 1.0, (nk, 1024)).astype(bf16)
+    Vc = rng.normal(0, 1.0, (nk, 1024)).astype(bf16)
+    Kc[n_valid:] = rng.normal(0, 6.0, Kc[n_valid:].shape).astype(bf16)
+    hdr_b = 2 * 512 * 2048 + 4 * 2048
+    B = np.zeros(hdr_b + 4608, dtype=np.uint8)
+    B[:nk * 2048] = Kc.reshape(-1).view(np.uint8)
+    B[512 * 2048: 512 * 2048 + nk * 2048] = Vc.reshape(-1).view(np.uint8)
+    B[hdr_b: hdr_b + 20] = np.array([n_valid, nqb, 2, int(causal), 0], dtype=np.int32).view(np.uint8)
+    A = np.zeros(BLK + SQ * 1024, dtype=np.float32).astype(bf16)
+    for sl in range(2):
+        A[sl * BLK: sl * BLK + SQ * 1024] = q[:, sl * 1024:(sl + 1) * 1024].reshape(-1)
+    Ad, Bd = iron.tensor(A, dtype=bf16), iron.tensor(B, dtype=np.uint8)
+    Cd = iron.zeros(BLK + SQ * 1024, dtype=bf16)
+    hdl, _ = build(name, 1)(Ad, Bd, Cd)
+    g = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32)
+    got = np.concatenate([g[sl * BLK: sl * BLK + SQ * 1024].reshape(SQ, 1024) for sl in range(2)], axis=1)
+    import time
+    t0 = time.perf_counter()
+    for _ in range(10):
+        build(name, 1)(Ad, Bd, Cd)
+    print(f"{name}: {(time.perf_counter() - t0) * 100:.2f} ms per dispatch (incl. host overhead)", flush=True)
+    ref = np.zeros((SQ, 2048), dtype=np.float32)
+    for h in range(16):
+        kv = h // 2
+        qh = q[:, h * 128:(h + 1) * 128].astype(np.float32)
+        kh = Kc[:n_valid, kv * 128:(kv + 1) * 128].astype(np.float32)
+        vh = Vc[:n_valid, kv * 128:(kv + 1) * 128].astype(np.float32)
+        sc = qh @ kh.T / np.sqrt(128.0)
+        if causal:
+            ii = qoff + np.arange(SQ)[:, None]
+            sc = np.where(np.arange(n_valid)[None, :] <= ii, sc, -1e30)
+        pr = np.exp(sc - sc.max(1, keepdims=True)); pr /= pr.sum(1, keepdims=True)
+        ref[:, h * 128:(h + 1) * 128] = pr @ vh
+    cs = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
+    per = [float((got[:, h * 128:(h + 1) * 128] * ref[:, h * 128:(h + 1) * 128]).sum() / np.sqrt(((got[:, h * 128:(h + 1) * 128]) ** 2).sum() * ((ref[:, h * 128:(h + 1) * 128]) ** 2).sum())) for h in range(16)]
+    print(f"{name}: n={n_valid} causal={causal} cos={cs:.5f} min head cos={min(per):.5f} maxabs err={np.abs(got - ref).max():.4f}", flush=True)
     shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
 
 

@@ -482,7 +482,13 @@ public:
           heads_ == 16 && kv == heads_ && s.Attr("causal") == 0.0 &&
           sess_->HasIronKernel("pf_p64") && sess_->HasIronKernel("pf_p512") &&
           std::getenv("MBUFO_NPU_NO_OVL_PF") == nullptr;
-    if (pf_) {
+    // head_dim 128, 16 q / 8 kv heads (Qwen3 encoders), causal or not, up to
+    // 256 tokens (variants pg_p*, 16-key objects)
+    pg_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 128 &&
+          heads_ == 16 && kv == 8 && sess_->HasIronKernel("pg_p64") &&
+          sess_->HasIronKernel("pg_p256b") &&
+          std::getenv("MBUFO_NPU_NO_OVL_PF") == nullptr;
+    if (pf_ || pg_) {
       arena_ = sess_->AllocBo(kPfBytes, e);
       zero_ = sess_->AllocBo(NpuDeviceMatrix::kBlockBytes, e);
       if (arena_ == nullptr || zero_ == nullptr)
@@ -501,7 +507,7 @@ public:
     NpuTensor* v = ctx.tensors->Get(s.in[2]);
     if (q == nullptr || k == nullptr || v == nullptr)
       return Fail(e, "attention: input missing");
-    if (pf_ && q->rows <= 512) {
+    if ((pf_ || pg_) && q->rows <= (pg_ ? 256 : 512)) {
       const auto qm = std::static_pointer_cast<NpuDeviceMatrix>(q->device);
       const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
       const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
@@ -509,18 +515,23 @@ public:
           q->rows <= 64 ? 64 : q->rows <= 128 ? 128 : q->rows <= 256 ? 256 : 512;
       const std::size_t chunks = (pad + 255) / 256;
       constexpr std::size_t kBlk = NpuDeviceMatrix::kBlockBytes;
-      if (qm->cols_pad == 1024 && km->cols_pad == 1024 &&
+      if (qm->cols_pad == (pg_ ? 2048 : 1024) && km->cols_pad == 1024 &&
           vm->cols_pad == 1024 && qm->rows_pad >= pad &&
           km->rows_pad >= pad && vm->rows_pad >= pad) {
         auto o = rt_->Acquire(q->rows, q->cols, e);
         if (o == nullptr)
           return false;
-        if (o->rows_pad >= pad) {
+        if (o->rows_pad >= pad && o->cols_pad == qm->cols_pad) {
           // the header word is only read by this op's own dispatches, which
           // are finished (the previous request was flushed)
-          *reinterpret_cast<std::int32_t*>(arena_->map<std::uint8_t*>() +
-                                           kPfHdr) =
-              static_cast<std::int32_t>(q->rows);
+          auto* hd = reinterpret_cast<std::int32_t*>(arena_->map<std::uint8_t*>() +
+                                                     kPfHdr);
+          hd[0] = static_cast<std::int32_t>(q->rows);
+          hd[1] = pg_ ? (pad <= 64 ? 1 : 2)
+                      : static_cast<std::int32_t>(std::min<std::size_t>(pad / 64, 4));
+          hd[2] = pg_ ? 2 : 1;
+          hd[3] = pg_ && s.Attr("causal") != 0.0 ? 1 : 0;
+          hd[4] = 0;
           arena_->flush();
           std::vector<std::unique_ptr<hrx::bo>> views;
           std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> chain;
@@ -548,7 +559,22 @@ public:
                  {view(*vm->bo, cb, vm->BlockOffset(c, 0)), zero_.get(),
                   view(*arena_, cb, kPfV + c * kBlk)}});
           }
-          for (std::size_t c = 0; c < chunks; ++c) {
+          if (pg_) {
+            const std::size_t nqb = pad <= 64 ? 1 : 2;
+            const std::size_t bytes = kBlk + nqb * 64 * 2048;
+            for (std::size_t d = 0; d < (pad <= 128 ? 1u : 2u); ++d) {
+              const std::string name =
+                  pad == 64 ? "pg_p64"
+                            : pad == 128 ? "pg_p128"
+                                         : (d == 0 ? "pg_p256" : "pg_p256b");
+              chain.push_back(
+                  {name,
+                   {view(*qm->bo, bytes, qm->BlockOffset(0, 0) + d * 128 * 2048),
+                    arena_.get(),
+                    view(*o->bo, bytes, o->BlockOffset(0, 0) + d * 128 * 2048)}});
+            }
+          }
+          for (std::size_t c = 0; c < (pg_ ? 0 : chunks); ++c) {
             const std::size_t rows = std::min<std::size_t>(pad, 256);
             chain.push_back({"pf_p" + std::to_string(pad),
                              {view(*qm->bo, rows * 2048, qm->BlockOffset(c, 0)),
@@ -605,7 +631,7 @@ private:
   NpuDeviceFlash* flash_{nullptr};
   std::size_t heads_{0}, d_{0};
   HrxSession* sess_{nullptr};
-  bool pf_{false};
+  bool pf_{false}, pg_{false};
   std::unique_ptr<hrx::ext::bo> arena_, zero_;
 };
 

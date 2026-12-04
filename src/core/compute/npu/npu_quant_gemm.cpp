@@ -410,6 +410,15 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       if (!session_->LoadIronKernel(name, xcl, ins, error))
         return false;
     }
+    // head_dim 128 GQA (Qwen3 encoders), causal
+    for (const char* nm : {"pg_p64", "pg_p128", "pg_p256", "pg_p256b"}) {
+      const std::string name = nm;
+      const std::string ins = std::string(od) + "/ovl_" + name + ".insts.bin";
+      if (!std::filesystem::exists(ins))
+        continue;
+      if (!session_->LoadIronKernel(name, xcl, ins, error))
+        return false;
+    }
     overlay_dummy_ = session_->AllocBo(4096, error);
     if (!overlay_dummy_)
       return false;
