@@ -44,6 +44,25 @@ public:
   [[nodiscard]] bool StepToken(std::span<const std::uint32_t> ids,
                                std::size_t pos0, std::uint32_t* token,
                                std::vector<float>* logits, std::string* error);
+  /// One decoder step whose next token is drawn on the device-side top-64:
+  /// the vocabulary scan (the O(vocab) part) runs on the NPU, the temperature /
+  /// top-p / draw over the 64 candidates is the caller-side scheduling step.
+  /// Requires `EnableTopK()` before Load.
+  void EnableTopK() noexcept { topk_ = true; }
+  struct SampleParams {
+    float temperature{0.8f};
+    std::size_t top_k{40};  ///< <= 64
+    float top_p{0.95f};
+    double uniform{0.5};  ///< a draw in [0, 1)
+  };
+  [[nodiscard]] bool StepSample(std::span<const std::uint32_t> ids,
+                                std::size_t pos0, const SampleParams& p,
+                                std::uint32_t* token, std::string* error);
+  /// The pure selection over device top-64 candidates (descending values).
+  [[nodiscard]] static std::uint32_t PickFromTopK(const std::uint32_t* idx,
+                                                  const float* val,
+                                                  std::size_t n,
+                                                  const SampleParams& p);
   [[nodiscard]] std::size_t vocab() const noexcept { return vocab_; }
 
   [[nodiscard]] bool valid() const noexcept { return error_.empty(); }
@@ -78,6 +97,7 @@ private:
       inter_{0};
   double eps_{1e-6}, rope_theta_{1e6};
   bool reranker_{false};
+  bool topk_{false};
   std::size_t max_context_{0}, vocab_{0};
   std::string error_;
   Source source_;

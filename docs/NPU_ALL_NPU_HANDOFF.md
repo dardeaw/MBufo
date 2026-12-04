@@ -350,3 +350,9 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
 - Linear op：環境變數 `MBUFO_NPU_WEIGHT_Q4=1`（`HrxNpuRuntime::SetQ4Weights`）以 q4nx 打包，Q4 不做 bfp16 預捨入。
 - **BO 上限更正**：上限是「緩衝數量約 1017 個」，不是約 700 MiB（`allocated_bytes` 是累計值，不是現值）。權重改為每個矩陣一個 `arena` 緩衝，區塊用 `hrx::bo` 子視圖（`QuantWeightBlock::view`、`device()`）。結果：Qwen3-0.6B 完整 28 層加 LM head 在**無預算、全常駐**下可載入並解碼（Q8 與 Q4 皆 ~500 ms/token，cos ≥ 0.9938 / 0.9950）。串流（LRU）仍保留給放不下的大模型。
 - 全部 27 個 `npu` ctest 通過。Q4 只省位元組（主機/裝置記憶體減半），延遲沒變：目前瓶頸是派發/切換（backlog 第 16 項）。
+
+### 裝置端 top-k 取樣（2026-12-04）
+- `assets/topk/topk.cc`、`topk_design.py`、`e30_topk_export.py`（`TOPK_LAYOUT=device`）：單核、掃整個詞表一遍，維護 64 個由大到小的 (索引, 值)，同值保留較小索引；核 `topk64_dev_bf16_152576`，約 5.6 ms（與 argmax 同級），對 numpy 逐項一致（含並列、首尾元素）。
+- `NpuDeviceGemm::TopK/HasTopK`；argmax op 加屬性 `k`（>0 時輸出 64 索引 + 64 值）；`Qwen3EmbeddingEngine::EnableTopK()` + `StepSample(ids, pos0, SampleParams{temperature, top_k<=64, top_p, uniform})`。O(詞表) 的掃描在 NPU，64 個候選上的溫度/top-p/抽樣由呼叫端做（排程步驟，微秒級）。
+- 測試（`qwen-decode`）：溫度 0 的抽樣 = 貪婪 token；高溫抽樣落在主機 top-40 內。
+- 限制：只有 K=64 一種、詞表 152576 一種形狀；機率（softmax 值）與重複懲罰仍在呼叫端。
