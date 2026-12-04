@@ -755,6 +755,13 @@ if (BUILD_TESTING)
     set_tests_properties(npu_device_gemm_test PROPERTIES
       LABELS "npu;hardware;quant"
       RESOURCE_LOCK npu)
+    add_executable(npu_conv2d_test tests/core/npu_conv2d_test.cpp)
+    target_link_libraries(npu_conv2d_test PRIVATE mbufo_core mbufo_npu)
+    add_test(NAME npu_conv2d_test COMMAND npu_conv2d_test)
+    set_tests_properties(npu_conv2d_test PROPERTIES
+      LABELS "npu;hardware;quant"
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK npu)
     add_executable(npu_device_flash_causal_test tests/core/npu_device_flash_causal_test.cpp)
     target_link_libraries(npu_device_flash_causal_test PRIVATE mbufo_core mbufo_npu)
     add_test(NAME npu_device_flash_causal_test COMMAND npu_device_flash_causal_test)
