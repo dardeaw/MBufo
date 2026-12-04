@@ -379,6 +379,49 @@ int main() {
     if (!ok || c < 0.998)
       ++failures;
   }
+  // RMSNorm (weighted, eps 1e-6) and the element-wise product on the device.
+  if (dev.HasRmsNorm() && dev.HasMul()) {
+    const std::size_t M = 300, C = 1024;
+    std::vector<float> x(M * C), y(M * C), wt(C), ref(M * C), prod(M * C),
+        got(M * C);
+    for (auto& v : x)
+      v = nd(rng) * 2.f;
+    for (auto& v : y)
+      v = nd(rng);
+    for (auto& v : wt)
+      v = 1.f + 0.3f * nd(rng);
+    for (std::size_t r = 0; r < M; ++r) {
+      double ss = 0;
+      for (std::size_t c = 0; c < C; ++c)
+        ss += double(x[r * C + c]) * x[r * C + c];
+      const double inv = 1.0 / std::sqrt(ss / C + 1e-6);
+      for (std::size_t c = 0; c < C; ++c) {
+        ref[r * C + c] = float(x[r * C + c] * inv * wt[c]);
+        prod[r * C + c] = x[r * C + c] * y[r * C + c];
+      }
+    }
+    NpuDeviceMatrix dx, dy, dn, dp;
+    NpuDeviceAffine aw;
+    double ms = 0;
+    bool ok = dev.Upload(x.data(), M, C, &dx, &err) &&
+              dev.Upload(y.data(), M, C, &dy, &err) &&
+              dev.MakeRmsWeight(wt.data(), &aw, &err) &&
+              dev.RmsNorm(dx, aw, &dn, &ms, &err);
+    double c_rms = 0, c_mul = 0;
+    if (ok) {
+      dev.Download(dn, got.data());
+      c_rms = Cos(ref, got);
+      ok = dev.Mul(dx, dy, &dp, &ms, &err);
+    }
+    if (ok) {
+      dev.Download(dp, got.data());
+      c_mul = Cos(prod, got);
+    }
+    std::printf("[device] RMSNorm cos=%.6f, mul cos=%.6f ok=%d %s\n", c_rms,
+                c_mul, ok ? 1 : 0, ok ? "" : err.c_str());
+    if (!ok || c_rms < 0.9995 || c_mul < 0.9995)
+      ++failures;
+  }
   std::puts(failures == 0 ? "DEVICE_GEMM_PASS" : "DEVICE_GEMM_FAIL");
   return failures == 0 ? 0 : 1;
 }
