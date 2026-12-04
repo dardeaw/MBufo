@@ -329,13 +329,16 @@ inline void JointAttnTables(
   }
   RopeApplyTables(&q, Sq, qd, cos_q, sin_q, head_dim);
   RopeApplyTables(&k, Sk, kd, cos_k, sin_k, head_dim);
-  // Square multi-head attention (every DiT here): the NPU flash kernel when a bundle covers the
-  // length and it is long enough to pay for the transfers, otherwise the blocked host code.
+  // Square multi-head attention (every DiT here): the NPU flash kernel when a
+  // bundle covers the length and it is long enough to pay for the transfers,
+  // otherwise the blocked host code.
   if (Sq == Sk && n_kv_heads == n_heads) {
     constexpr std::size_t kFlashMinTokens = 1024;
     ctx_out->resize(Sq * qd);
     std::string flash_error;
-    if (engine != nullptr && head_dim == 128 && Sq >= kFlashMinTokens &&
+    static const bool host_only = std::getenv("NPU_DIT_HOST_ATTN") != nullptr;
+    if (!host_only && engine != nullptr && head_dim == 128 &&
+        Sq >= kFlashMinTokens &&
         engine->FlashAttention(q.data(), k.data(), v_in.data(), Sq, n_heads,
                                ctx_out->data(), &flash_error)) {
       return;

@@ -188,7 +188,9 @@ std::vector<float> RunFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
   assert(dit.CapEmbed(taps[0], ids.size(), &cap, ms, &err));
   // Context refinement happens inside FullStep (on padded cap).
 
-  constexpr std::size_t Si = 64;
+  std::size_t Si = 64;  // patches; NPU_SI=4096 is a 1024x1024 image
+  if (const char* sv = std::getenv("NPU_SI"))
+    Si = std::strtoul(sv, nullptr, 10);
   std::vector<float> z(Si * 64);
   if (!z0.empty()) {
     assert(z0.size() == z.size());
@@ -236,9 +238,11 @@ void TestFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
   std::vector<float> z8 =
       RunFull(engine, NpuQuantMode::kQ8Bfp16, &ms8, ids, z0, sigmas, 2, 30,
               dump_prefix != nullptr ? &tap34 : nullptr);
-  std::vector<float> z8b = RunFull(engine, NpuQuantMode::kQ8Bfp16, &ms8b, ids,
-                                   z0, sigmas, 2, 30, nullptr);
-  assert(z8 == z8b);
+  if (std::getenv("NPU_SI") == nullptr) {  // determinism: only at the 8x8 gate
+    std::vector<float> z8b = RunFull(engine, NpuQuantMode::kQ8Bfp16, &ms8b, ids,
+                                     z0, sigmas, 2, 30, nullptr);
+    assert(z8 == z8b);
+  }
   double energy = 0.0;
   for (float v : z8) {
     assert(std::isfinite(v));
