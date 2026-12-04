@@ -116,6 +116,13 @@ public:
                                std::string_view instruction, float* score,
                                std::size_t* tokens, double* ms,
                                std::string* error);
+  /// The Qwen3-Reranker prompt for (query, document) as token ids.
+  [[nodiscard]] std::vector<std::uint32_t> RenderPairIds(
+      std::string_view query, std::string_view document,
+      std::string_view instruction = {}) const;
+  [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> no_yes_ids() const noexcept {
+    return {no_id_, yes_id_};
+  }
   [[nodiscard]] bool ScoreIds(std::span<const std::uint32_t> ids, float* score,
                               float* logit_yes, float* logit_no, double* ms,
                               std::string* error);

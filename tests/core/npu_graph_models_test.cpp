@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "src/core/compute/npu/engine/bge_m3_engine.hpp"
+#include "src/core/compute/npu/engine/qwen3_embedding_engine.hpp"
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 #include "src/models/bge_m3/engine.hpp"
 #include "src/models/bge_m3/forward.hpp"
@@ -615,6 +616,117 @@ int RerankEngine(const std::string& gguf) {
   return rep.AllOnNpu() && order_ok && worst < 0.05 ? 0 : 1;
 }
 
+int QwenEmbEngine(const std::string& gguf) {
+  std::string err;
+  auto host = NpuQwen3Encoder::Load(gguf, NpuQwen3Encoder::Role::kEmbedding, graph::LinearBackend::kHostF32, &err);
+  auto reader = mbufo::core::GgufReader::OpenFile(gguf, &err);
+  if (!host || !reader) {
+    std::cerr << "load failed: " << err << "\n";
+    return 2;
+  }
+  namespace eng = mbufo::core::npu::engine;
+  eng::HrxNpuRuntime runtime;
+  if (!runtime.Init(&err)) {
+    std::cerr << "runtime failed: " << err << "\n";
+    return 2;
+  }
+  eng::NpuOpLibrary lib;
+  eng::RegisterBuiltinOps(&lib);
+  mbufo::core::npu::NpuLoadArgs args;
+  eng::Qwen3EmbeddingEngine engine(&runtime, &lib, *reader, eng::PlacementPolicy::kNpuOnly);
+  reader.reset();
+  if (!engine.valid() || !engine.Load(args, &err)) {
+    std::cerr << "engine load failed: " << (engine.valid() ? err : engine.load_error()) << "\n";
+    return 2;
+  }
+  std::printf("[qwen-emb] NPU-only load: ACCEPTED\n");
+  double worst = 1;
+  for (int rep = 0; rep < 2; ++rep)
+    for (const auto& t : kTexts) {
+      auto ids = host->tokenizer().Encode(t);
+      const auto eos = host->tokenizer().GetEosTokenId();
+      if (!ids.empty() && ids.back() != eos)
+        ids.push_back(eos);
+      std::vector<float> ref, got;
+      if (!host->EmbedIds(ids, &ref, nullptr, &err)) {
+        std::cerr << "host embed failed: " << err << "\n";
+        return 2;
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!engine.Encode(ids, &got, &err)) {
+        std::cerr << "engine encode failed: " << err << "\n";
+        return 2;
+      }
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      double nn = 0;
+      for (float v : got)
+        nn += double(v) * v;
+      nn = std::sqrt(nn) + 1e-30;
+      double dot = 0;
+      for (std::size_t i = 0; i < ref.size(); ++i)
+        dot += double(ref[i]) * got[i] / nn;
+      std::printf("[qwen-emb] tokens=%zu cos=%.5f %.1f ms\n", ids.size(), dot, ms);
+      worst = std::min(worst, dot);
+    }
+  const auto& rep = engine.placement();
+  std::printf("[qwen-emb] all ops on the NPU: %s; worst cos %.5f\n", rep.AllOnNpu() ? "yes" : "no", worst);
+  return rep.AllOnNpu() && worst >= 0.99 ? 0 : 1;
+}
+
+int QwenRerankEngine(const std::string& gguf) {
+  std::string err;
+  auto host = NpuQwen3Encoder::Load(gguf, NpuQwen3Encoder::Role::kReranker, graph::LinearBackend::kHostF32, &err);
+  auto reader = mbufo::core::GgufReader::OpenFile(gguf, &err);
+  if (!host || !reader) {
+    std::cerr << "load failed: " << err << "\n";
+    return 2;
+  }
+  namespace eng = mbufo::core::npu::engine;
+  eng::HrxNpuRuntime runtime;
+  if (!runtime.Init(&err)) {
+    std::cerr << "runtime failed: " << err << "\n";
+    return 2;
+  }
+  eng::NpuOpLibrary lib;
+  eng::RegisterBuiltinOps(&lib);
+  mbufo::core::npu::NpuLoadArgs args;
+  eng::Qwen3EmbeddingEngine engine(&runtime, &lib, *reader, eng::PlacementPolicy::kNpuOnly, host->no_yes_ids());
+  reader.reset();
+  if (!engine.valid() || !engine.Load(args, &err)) {
+    std::cerr << "engine load failed: " << (engine.valid() ? err : engine.load_error()) << "\n";
+    return 2;
+  }
+  std::printf("[qwen-rerank] NPU-only load: ACCEPTED\n");
+  double worst = 0;
+  bool order_ok = true;
+  for (const auto& [q, docs] : kRerank) {
+    std::vector<float> ref, got;
+    for (const auto& d : docs) {
+      const auto ids = host->RenderPairIds(q, d);
+      float hs = 0;
+      std::vector<float> row;
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!host->ScoreIds(ids, &hs, nullptr, nullptr, nullptr, &err) || !engine.Encode(ids, &row, &err)) {
+        std::cerr << "score failed: " << err << "\n";
+        return 2;
+      }
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::printf("[qwen-rerank] tokens=%zu host=%.4f npu=%.4f (host+npu %.0f ms)\n", ids.size(), hs, row[0], ms);
+      worst = std::max(worst, std::fabs(double(hs) - row[0]));
+      ref.push_back(hs);
+      got.push_back(row[0]);
+    }
+    for (std::size_t i = 0; i < ref.size(); ++i)
+      for (std::size_t j = i + 1; j < ref.size(); ++j)
+        if ((ref[i] > ref[j]) != (got[i] > got[j]) && std::fabs(ref[i] - ref[j]) > 0.05)
+          order_ok = false;
+  }
+  const auto& rep = engine.placement();
+  std::printf("[qwen-rerank] all ops on the NPU: %s; max |score diff| %.4f; ranking %s\n", rep.AllOnNpu() ? "yes" : "no",
+              worst, order_ok ? "preserved" : "CHANGED");
+  return rep.AllOnNpu() && order_ok && worst < 0.1 ? 0 : 1;
+}
+
 int QwenRerank(const std::string& gguf, bool host_only) {
   std::string err;
   auto host = NpuQwen3Encoder::Load(gguf, NpuQwen3Encoder::Role::kReranker,
@@ -768,7 +880,7 @@ int main(int argc, char** argv) {
   const std::string a = argv[2];
   // CTest: weights absent on this machine => skip (SKIP_RETURN_CODE 77).
   if ((mode.rfind("qwen-", 0) == 0 || mode == "gemma-emb" ||
-       mode == "bge-check" || mode == "bge-device" || mode == "bge-engine" ||
+       mode == "bge-check" || mode == "bge-device" || mode == "bge-engine" || mode == "qwen-emb-engine" || mode == "qwen-rerank-engine" ||
        mode == "rerank-engine") &&
       !std::filesystem::exists(a)) {
     std::cout << "SKIP: weights not found: " << a << "\n";
@@ -797,6 +909,10 @@ int main(int argc, char** argv) {
     return GemmaEmb(a, has("--host-only"));
   if (mode == "bge-check")
     return BgeCheck(a);
+  if (mode == "qwen-rerank-engine")
+    return QwenRerankEngine(argv[2]);
+  if (mode == "qwen-emb-engine")
+    return QwenEmbEngine(argv[2]);
   if (mode == "bge-engine")
     return BgeEngine(a);
   if (mode == "rerank-engine")

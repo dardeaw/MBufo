@@ -95,27 +95,30 @@ std::shared_ptr<NpuDeviceMatrix> HrxNpuRuntime::Acquire(std::size_t rows,
     Fail(error, "runtime not ready");
     return nullptr;
   }
+  // Pooled by padded size: sequences of 89 and 92 tokens share buffers (a
+  // distinct pool per length exhausted the device memory after a few requests).
+  const std::size_t key_rows = (rows + 511) / 512 * 512;
   std::unique_ptr<NpuDeviceMatrix> m;
   {
     std::lock_guard<std::mutex> lk(pool_->mu);
-    auto& v = pool_->free[{rows, cols}];
+    auto& v = pool_->free[{key_rows, cols}];
     if (!v.empty()) {
       m = std::move(v.back());
       v.pop_back();
     }
   }
-  if (m == nullptr) {
+  if (m == nullptr)
     m = std::make_unique<NpuDeviceMatrix>();
-    if (!gemm_->Allocate(rows, cols, m.get(), error))
-      return nullptr;
-  }
+  // a fresh matrix is sized here; a pooled one only has its logical rows set
+  if (!gemm_->Allocate(rows, cols, m.get(), error))
+    return nullptr;
   std::weak_ptr<Pool> weak = pool_;
   return std::shared_ptr<NpuDeviceMatrix>(
-      m.release(), [weak, rows, cols](NpuDeviceMatrix* p) {
+      m.release(), [weak, key_rows, cols](NpuDeviceMatrix* p) {
         std::unique_ptr<NpuDeviceMatrix> owned(p);
         if (auto pool = weak.lock()) {
           std::lock_guard<std::mutex> lk(pool->mu);
-          pool->free[{rows, cols}].push_back(std::move(owned));
+          pool->free[{key_rows, cols}].push_back(std::move(owned));
         }
       });
 }
@@ -731,6 +734,52 @@ private:
   NpuDeviceAffine w_;
 };
 
+/// Per-head RMSNorm (Qwen3 QK-norm): every head_dim-wide head of a row is
+/// normalized with the same weight.
+class NpuQkNormOp final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kQkNorm; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "rms_norm"; }
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx,
+               std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    hd_ = static_cast<std::size_t>(s.Attr("head_dim"));
+    if (rt_ == nullptr || !rt_->gemm()->HasRmsNorm(hd_))
+      return Fail(e, "no per-head RMSNorm kernel for this head_dim");
+    if (std::abs(s.Attr("eps", 1e-6) - 1e-6) > 1e-12)
+      return Fail(e, "the RMSNorm kernel has eps fixed at 1e-6");
+    WeightView w;
+    if (s.weights.empty() || !ctx.weights->Find(s.weights[0], &w) ||
+        w.data == nullptr || w.rows * w.cols != hd_)
+      return Fail(e, "qk_norm needs a head_dim-wide weight");
+    return rt_->gemm()->MakeRmsWeight(w.data, &w_, e, hd_);
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr || x->cols % hd_ != 0)
+      return Fail(e, "qk_norm: input missing or not a multiple of head_dim");
+    const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    auto c = rt_->Acquire(x->rows, x->cols, e);
+    double ms = 0;
+    if (c == nullptr || !rt_->gemm()->RmsNorm(*a, w_, c.get(), &ms, e, hd_))
+      return false;
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = x->rows;
+    o->cols = x->cols;
+    o->where = Device::kNpu;
+    o->host.clear();
+    o->device = std::move(c);
+    return true;
+  }
+  void Release() override { w_ = NpuDeviceAffine{}; }
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+  std::size_t hd_{0};
+  NpuDeviceAffine w_;
+};
+
 /// out = silu(gate) * up on the device (in[0] = gate, in[1] = up).
 class NpuSwiGluOp final : public INpuOp {
 public:
@@ -837,6 +886,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   });
   lib->Register(OpKind::kRmsNorm, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuRmsNormOp>(); });
+  lib->Register(OpKind::kQkNorm, Device::kNpu,
+                [](const OpSpec&) { return std::make_unique<NpuQkNormOp>(); });
   lib->Register(OpKind::kRope, Device::kNpu,
                 [](const OpSpec&) { return std::make_unique<NpuRopeOp>(); });
   lib->Register(OpKind::kSwiGlu, Device::kNpu,

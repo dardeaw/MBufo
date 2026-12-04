@@ -400,6 +400,7 @@ if (MBUFO_ENABLE_NPU)
     src/core/compute/npu/engine/npu_engine.cpp
     src/core/compute/npu/engine/npu_builtin_ops.cpp
     src/core/compute/npu/engine/bge_m3_engine.cpp
+    src/core/compute/npu/engine/qwen3_embedding_engine.cpp
     src/core/compute/npu/npu_device_gemm.cpp
     src/core/compute/npu/npu_graph_models.cpp)
 endif()
@@ -672,6 +673,12 @@ if (BUILD_TESTING)
     add_test(NAME npu_engine_bge_reranker_test
       COMMAND npu_graph_models_test rerank-engine
         /mnt/nvme-data/mbufo-models/bge-reranker-v2-m3/bge-reranker-v2-m3-FP16.gguf)
+    add_test(NAME npu_engine_qwen3_embedding_test
+      COMMAND npu_graph_models_test qwen-emb-engine
+        /mnt/nvme-data/mbufo-models/qwen3-embedding/Qwen3-Embedding-0.6B-Q8_0.gguf)
+    add_test(NAME npu_engine_qwen3_reranker_test
+      COMMAND npu_graph_models_test qwen-rerank-engine
+        /mnt/nvme-data/mbufo-models/qwen3-reranker/Qwen3-Reranker-0.6B-Q8_0.gguf)
     add_test(NAME npu_graph_bge_m3_test
       COMMAND npu_graph_models_test bge-check
         /mnt/nvme-data/mbufo-models/bge-m3/bge-m3-Q4_K_M.gguf)
