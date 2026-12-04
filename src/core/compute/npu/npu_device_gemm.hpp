@@ -79,6 +79,9 @@ struct NpuDeviceBias {
   std::size_t n{0};
   std::size_t slices{0};
   std::unique_ptr<hrx::ext::bo> blocks;
+  /// Per 1024-slice: any non-zero entry? (an all-zero slice needs no add; the
+  /// LM head's bias only masks the padded vocabulary in its last slice.)
+  std::vector<std::uint8_t> nonzero;
 };
 
 class NpuDeviceGemm {

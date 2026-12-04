@@ -416,12 +416,15 @@ bool NpuDeviceGemm::MakeBias(const float* bias, std::size_t n,
                     error))
     return false;
   auto* base = out->blocks->map<std::uint16_t*>();
+  out->nonzero.assign(out->slices, 0);
   for (std::size_t sl = 0; sl < out->slices; ++sl) {
     std::uint16_t* blk =
         base + sl * NpuDeviceMatrix::kBlockBytes / sizeof(std::uint16_t);
     for (std::size_t i = 0; i < kSlice; ++i) {
       const std::size_t col = sl * kSlice + i;
       blk[i] = col < n ? FloatToBf16Rne(bias[col]) : 0;
+      if (blk[i] != 0)
+        out->nonzero[sl] = 1;
     }
     for (std::size_t r = 1; r < kChunk; ++r)
       std::memcpy(blk + r * kSlice, blk, kSlice * sizeof(std::uint16_t));
@@ -974,6 +977,11 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
   constexpr std::size_t R = 64;
   const std::size_t sub_bytes = R * kSlice * sizeof(std::uint16_t);
   const bool adds = residual != nullptr || bias != nullptr;
+  // a bias slice that is all zero needs no add
+  auto bias_at = [&](std::size_t nb) {
+    return bias != nullptr &&
+           (bias->nonzero.size() != nb_count || bias->nonzero[nb] != 0);
+  };
   // up to 64 valid rows in a chunk: add only those (the m64 add streams a
   // quarter of the block); more: the whole 256-row block in one dispatch
   const bool m64_add = engine_->session()->HasIronKernel("add_bf16_m64");
@@ -986,7 +994,7 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
     if (!EnsureBuffer(&partials_[0], c->bytes(), error))
       return false;
   }
-  hrx::ext::bo* const target = adds ? partials_[0].get() : c->bo.get();
+  hrx::ext::bo* const partial = adds ? partials_[0].get() : nullptr;
   std::vector<std::unique_ptr<hrx::bo>> views;
   auto view = [&](hrx::bo* parent, std::size_t bytes,
                   std::size_t off) -> const hrx::bo* {
@@ -1022,18 +1030,21 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
         const hrx::bo* av =
             view(a.bo.get(), (kb_count - 1) * blk + sub_bytes,
                  a.BlockOffset(ch, 0) + row0 * kSlice * sizeof(std::uint16_t));
+        const bool nb_adds = residual != nullptr || bias_at(nb);
+        hrx::ext::bo* const target = nb_adds ? partial : c->bo.get();
         const hrx::bo* cv =
             view(target, sub_bytes,
                  c->BlockOffset(ch, nb) + row0 * kSlice * sizeof(std::uint16_t));
         steps.push_back({kernel, {av, wsrc[nb], cv}});
       }
-      if (adds) {
+      if (residual != nullptr || bias_at(nb)) {
+        hrx::ext::bo* const target = partial;
         const std::size_t off = c->BlockOffset(ch, nb);
         const bool small = m64_add && a.rows - ch * kChunk <= 64;
         const std::size_t len = small ? sub_bytes : blk;
         const char* add_k = small ? "add_bf16_m64" : kAddKernel;
         const hrx::bo* acc = view(target, len, off);
-        const std::size_t n_add = (residual != nullptr) + (bias != nullptr);
+        const std::size_t n_add = (residual != nullptr) + (bias_at(nb) ? 1 : 0);
         for (std::size_t i = 0; i < n_add; ++i) {
           const bool is_res = residual != nullptr && i == 0;
           const hrx::bo* in = is_res ? view(residual->bo.get(), len,
