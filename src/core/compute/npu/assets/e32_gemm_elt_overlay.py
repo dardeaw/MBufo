@@ -30,6 +30,7 @@ ELT_COLS, TILE, NELEM = 4, 1024, 262144
 ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
 OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64", "gelu", "lng"]   # op code = index; attention is 10
 M64_OPS = [o + "_m64" for o in OPS]
+M128_OPS = [o + "_m128" for o in OPS]
 # decode attention (one query row; head_dim 128, 2 KV heads = 4 query heads per element-wise core): one variant per padded
 # context length (tokens), all with the K cache at token 0 and the V cache at token KV_TOK of one combined buffer
 ATTN_PADS = [256, 512, 1024, 2048, 4096]
@@ -67,6 +68,8 @@ def build(variant: str, m_blocks: int = 1):
     total_b_bytes = C * col_b_bytes
     is_gemm = variant in GEMM_VARIANTS
     is_m64 = variant in M64_OPS
+    is_m128 = variant in M128_OPS
+    ROWFRAC = 4 if is_m64 else (2 if is_m128 else 1)   # element-wise variants process 1/ROWFRAC of the 256-row block
     is_attn = variant in ATTN_VARIANTS
     is_pf = variant in PF_VARIANTS
     PF_NQB, PF_NK = PF_VARIANTS.get(variant, (0, 0))
@@ -75,8 +78,8 @@ def build(variant: str, m_blocks: int = 1):
     PF_HDR_B = 2 * PF_V_B + 4 * 2048   # header object after K, V and 4 pad rows
     PF_B_BYTES = PF_HDR_B + 4608
     NPAD = int(variant.split("_p")[1]) if is_attn else 0
-    op_code = 10 if is_attn else (0 if (is_gemm or is_pf) else OPS.index(variant.replace("_m64", "")))
-    elt_tiles = NPAD // 4 if is_attn else (ND // 4 if is_m64 else ND)   # tiles per element-wise core in this dispatch
+    op_code = 10 if is_attn else (0 if (is_gemm or is_pf) else OPS.index(variant.replace("_m64", "").replace("_m128", "")))
+    elt_tiles = NPAD // 4 if is_attn else (ND // ROWFRAC)   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
     KS = int(variant[-1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
     G = WN_G if variant == "gemm_wn8" else 1   # N blocks per dispatch
@@ -91,7 +94,7 @@ def build(variant: str, m_blocks: int = 1):
     i32, f32 = np.int32, np.float32
     k_rms = ExternalFunction("ovl_rms_rows", source_file=str(HERE / "ovl_rms_rows.cc"), arg_types=[tile_ty, tile_ty, i32, i32, f32], include_dirs=inc)
     k_rope = ExternalFunction("ovl_rope_rows", source_file=str(HERE / "ovl_rope_rows.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32, i32], include_dirs=inc)
-    chunk = (NELEM // 4 if is_m64 else NELEM) // ELT_COLS
+    chunk = (NELEM // ROWFRAC) // ELT_COLS
     k_gelu = K.activation.gelu_sized(TILE)
     k_ln = ExternalFunction("ovl_ln_gamma", source_file=str(HERE / "ovl_ln_gamma.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
     k_pf = ExternalFunction("ovl_pf_step", source_file=str(HERE / "ovl_pf_attn.cc"), arg_types=[a_ty, b_ty, b_ty, a_ty, i32], include_dirs=inc)
@@ -275,7 +278,7 @@ def build(variant: str, m_blocks: int = 1):
         # second operand per op: full stream (add, mul, swiglu); a constant 1024 tile for silu (ignored); the weight
         # row repeated (rms: 1024; rms128: 128 repeated 8x per tile); the angle row of the token (rope: tile t reads
         # 1024 elements at t*hd, of which the first hd are the token's angles)
-        base_op = variant.replace("_m64", "")
+        base_op = variant.replace("_m64", "").replace("_m128", "")
 
         def btap(i):
             if base_op in ("add", "mul", "swiglu"):
@@ -505,17 +508,18 @@ def main():
     # element-wise variants
     X = rng.normal(0, 1.5, NELEM).astype(bf16)
     Y = rng.normal(0, 1.0, NELEM).astype(bf16)
-    for name in OPS + M64_OPS:
-        code = OPS.index(name.replace("_m64", ""))
+    for name in OPS + M64_OPS + M128_OPS:
+        code = OPS.index(name.replace("_m64", "").replace("_m128", ""))
         if only and only != 'elt':
             break
         Xd, Yd, Zd = iron.tensor(X, dtype=bf16), iron.tensor(Y, dtype=bf16), iron.zeros(NELEM, dtype=bf16)
         hdl, _ = build(name, mb)(Xd, Yd, Zd)
         g = np.asarray(Zd.numpy() if hasattr(Zd, "numpy") else Zd).astype(np.float32)
         r = elt_ref(code, X, Y)
-        if name in M64_OPS:
-            tail_zero = bool((g[NELEM // 4:] == 0).all())
-            g, r = g[:NELEM // 4], r[:NELEM // 4]
+        if name in M64_OPS or name in M128_OPS:
+            frac = 4 if name in M64_OPS else 2
+            tail_zero = bool((g[NELEM // frac:] == 0).all())
+            g, r = g[:NELEM // frac], r[:NELEM // frac]
             print(f"{name}: rows beyond 64 untouched: {tail_zero}", flush=True)
         cs = float((g * r).sum() / np.sqrt((g ** 2).sum() * (r ** 2).sum()))
         shas[name] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
@@ -539,6 +543,11 @@ def pf_test(rng, out, name, n_valid):
     Cd = iron.zeros(SQ * 1024, dtype=bf16)
     hdl, _ = build(name, 1)(Ad, Bd, Cd)
     got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32).reshape(SQ, 1024)
+    import time
+    t0 = time.perf_counter()
+    for _ in range(10):
+        build(name, 1)(Ad, Bd, Cd)
+    print(f"{name}: {(time.perf_counter() - t0) * 100:.2f} ms per dispatch (incl. host overhead)", flush=True)
     ref = np.zeros((SQ, 1024), dtype=np.float32)
     for h in range(16):
         qh = q[:, h * 64:(h + 1) * 64].astype(np.float32)

@@ -554,7 +554,7 @@ bool NpuDeviceGemm::RunUnary(
   const std::size_t chunks = (in.rows + kChunk - 1) / kChunk,
                     slices = in.cols_pad / kSlice;
   // overlay: the first-64-rows twin of the kernel ("..._262144" -> "..._m64")
-  std::string kernel_m64;
+  std::string kernel_m64, kernel_m128;
   if (engine_->overlay_active()) {
     const std::string kn(kernel);
     const std::string suffix = "_262144";
@@ -563,13 +563,20 @@ bool NpuDeviceGemm::RunUnary(
       kernel_m64 = kn.substr(0, kn.size() - suffix.size()) + "_m64";
       if (!s->HasIronKernel(kernel_m64))
         kernel_m64.clear();
+      kernel_m128 = kn.substr(0, kn.size() - suffix.size()) + "_m128";
+      if (!s->HasIronKernel(kernel_m128))
+        kernel_m128.clear();
     }
   }
   for (std::size_t ch = 0; ch < chunks; ++ch) {
-    const bool small = !kernel_m64.empty() && in.rows - ch * kChunk <= 64;
-    const std::string& kern = small ? kernel_m64 : std::string(kernel);
-    const std::size_t blk = small ? NpuDeviceMatrix::kBlockBytes / 4
-                                  : NpuDeviceMatrix::kBlockBytes;
+    const std::size_t valid = in.rows - ch * kChunk;
+    const bool small = !kernel_m64.empty() && valid <= 64;
+    const bool half = !small && !kernel_m128.empty() && valid <= 128;
+    const std::string& kern =
+        small ? kernel_m64 : (half ? kernel_m128 : std::string(kernel));
+    const std::size_t blk = small  ? NpuDeviceMatrix::kBlockBytes / 4
+                            : half ? NpuDeviceMatrix::kBlockBytes / 2
+                                   : NpuDeviceMatrix::kBlockBytes;
     for (std::size_t sl = 0; sl < slices; ++sl) {
       views.push_back(
           std::make_unique<hrx::bo>(*in.bo, blk, in.BlockOffset(ch, sl)));
@@ -924,9 +931,9 @@ bool NpuDeviceGemm::Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
     // a chunk with at most 64 valid rows runs the m64 kernel: rows past the
     // valid ones get a zero angle (cos = sin = 0), so the output rows are
     // exactly zero (the decode query needs a zero row 1 for the length word)
-    if (valid_rows < 64)
+    if (valid_rows < 128)
       std::memset(p + valid_rows * head_dim, 0,
-                  (64 - valid_rows) * head_dim * sizeof(std::uint16_t));
+                  (128 - valid_rows) * head_dim * sizeof(std::uint16_t));
     rope_angles_[ch]->flush();
   }
   if (!same)
@@ -1122,6 +1129,7 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
   // up to 64 valid rows in a chunk: add only those (the m64 add streams a
   // quarter of the block); more: the whole 256-row block in one dispatch
   const bool m64_add = engine_->session()->HasIronKernel("add_bf16_m64");
+  const bool m128_add = engine_->session()->HasIronKernel("add_bf16_m128");
   if (adds && (!EnsureBuffer(&scratch_[0], blk, error) ||
                !EnsureBuffer(&scratch_[1], blk, error)))
     return false;
@@ -1208,8 +1216,10 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
         hrx::ext::bo* const target = partial;
         const std::size_t off = c->BlockOffset(ch, nb);
         const bool small = m64_add && a.rows - ch * kChunk <= 64;
-        const std::size_t len = small ? sub_bytes : blk;
-        const char* add_k = small ? "add_bf16_m64" : kAddKernel;
+        const bool half = !small && m128_add && a.rows - ch * kChunk <= 128;
+        const std::size_t len = small ? sub_bytes : (half ? blk / 2 : blk);
+        const char* add_k =
+            small ? "add_bf16_m64" : (half ? "add_bf16_m128" : kAddKernel);
         const hrx::bo* acc = view(target, len, off);
         const std::size_t n_add = (residual != nullptr) + (bias_at(nb) ? 1 : 0);
         for (std::size_t i = 0; i < n_add; ++i) {

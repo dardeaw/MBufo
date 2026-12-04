@@ -373,21 +373,24 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
         return false;
       }
     }
-    // m64 twins of the element-wise kernels (first 64 rows only), named by
-    // replacing the "_262144" suffix with "_m64".
-    for (const Map& m : kMap) {
-      const std::string n(m.name);
-      const std::string suffix = "_262144";
-      if (n.size() <= suffix.size() ||
-          n.compare(n.size() - suffix.size(), suffix.size(), suffix) != 0)
-        continue;
-      const std::string ins =
-          std::string(od) + "/ovl_" + m.variant + "_m64.insts.bin";
-      if (!std::filesystem::exists(ins))
-        continue;
-      if (!session_->LoadIronKernel(
-              n.substr(0, n.size() - suffix.size()) + "_m64", xcl, ins, error))
-        return false;
+    // m64 / m128 twins of the element-wise kernels (first 64 / 128 rows only),
+    // named by replacing the "_262144" suffix with "_m64" / "_m128".
+    for (const char* tw : {"m64", "m128"}) {
+      for (const Map& m : kMap) {
+        const std::string n(m.name);
+        const std::string suffix = "_262144";
+        if (n.size() <= suffix.size() ||
+            n.compare(n.size() - suffix.size(), suffix.size(), suffix) != 0)
+          continue;
+        const std::string ins = std::string(od) + "/ovl_" + m.variant + "_" +
+                                tw + ".insts.bin";
+        if (!std::filesystem::exists(ins))
+          continue;
+        if (!session_->LoadIronKernel(
+                n.substr(0, n.size() - suffix.size()) + "_" + tw, xcl, ins,
+                error))
+          return false;
+      }
     }
     // decode attention (one query row), one variant per padded context length
     for (const char* pad : {"256", "512", "1024", "2048", "4096"}) {

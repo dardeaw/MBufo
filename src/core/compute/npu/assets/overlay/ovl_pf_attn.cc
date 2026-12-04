@@ -16,6 +16,7 @@ static bfloat16 g_lo[PF_SLOTS * 1024] __attribute__((aligned(64)));
 static float g_m[PF_SLOTS * 16];
 static float g_l[PF_SLOTS * 16];
 static int32_t g_n, g_nq, g_kb, g_so;
+static const float g_iota[32] __attribute__((aligned(64))) = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
 
 extern "C" {
 void ovl_pf_step(bfloat16 *a, uint8_t *kb8, uint8_t *vb8, bfloat16 *o, int32_t mode) {
@@ -70,33 +71,44 @@ void ovl_pf_step(bfloat16 *a, uint8_t *kb8, uint8_t *vb8, bfloat16 *o, int32_t m
           s[t] = (base + t < g_n) ? sc : -30000.0f;
         }
         const int si = slot * 16 + i;
+        using f16 = aie::vector<float, 16>;
+        using bf16v = aie::vector<bfloat16, 16>;
+        using a16 = aie::accum<accfloat, 16>;
         const float mo = g_m[si];
-        float m = mo;
-        for (int t = 0; t < 32; ++t)
-          m = s[t] > m ? s[t] : m;
-        alignas(64) bfloat16 xh[32];
-        alignas(64) bfloat16 xl[32];
-        for (int t = 0; t < 32; ++t) {
-          const float x = s[t] - m;
-          const bfloat16 h = (bfloat16)x;
-          xh[t] = h;
-          xl[t] = (bfloat16)(x - (float)h);
-        }
-        alignas(64) bfloat16 eh[32];
-        aie::store_v(eh, exp_bf16_vec(aie::load_v<32>(xh)));
+        // keys past the context get a very negative score
+        const float rem = (float)(g_n - base);
+        f16 s0 = aie::load_v<16>(s), s1 = aie::load_v<16>(s + 16);
+        const f16 neg = aie::broadcast<float, 16>(-30000.0f);
+        s0 = aie::select(neg, s0, aie::lt(aie::load_v<16>(g_iota), aie::broadcast<float, 16>(rem)));
+        s1 = aie::select(neg, s1, aie::lt(aie::load_v<16>(g_iota + 16), aie::broadcast<float, 16>(rem)));
+        float m = aie::reduce_max(aie::max(s0, s1));
+        m = m > mo ? m : mo;
+        const f16 mv = aie::broadcast<float, 16>(m);
+        const f16 d0 = aie::sub(s0, mv), d1 = aie::sub(s1, mv);
+        a16 ad0, ad1;
+        ad0.from_vector(d0);
+        ad1.from_vector(d1);
+        const bf16v xh0 = ad0.to_vector<bfloat16>(), xh1 = ad1.to_vector<bfloat16>();
+        const bfloat16 one_b = (bfloat16)1.0f;
+        const f16 xf0 = aie::mul(xh0, one_b).to_vector<float>();
+        const f16 xf1 = aie::mul(xh1, one_b).to_vector<float>();
+        a16 al0, al1;
+        al0.from_vector(aie::sub(d0, xf0));
+        al1.from_vector(aie::sub(d1, xf1));
+        const bf32 xh = aie::concat(xh0, xh1);
+        const bf32 xl = aie::concat(al0.to_vector<bfloat16>(), al1.to_vector<bfloat16>());
+        const bf32 eh = exp_bf16_vec(xh);
+        acc32 ea = aie::mul(eh, one_b);
+        ea = aie::mac(ea, eh, xl);
+        const float psum = aie::reduce_add(ea.to_vector<float>());
+        alignas(64) bfloat16 e[32];
+        aie::store_v(e, ea.to_vector<bfloat16>());
         const float d = mo - m;
         const bfloat16 dh = (bfloat16)d;
         alignas(64) bfloat16 ec[32];
         aie::store_v(ec, exp_bf16_vec(aie::broadcast<bfloat16, 32>(dh)));
         const float corr = (float)ec[0] * (1.0f + (d - (float)dh));
         const bfloat16 corr_b = (bfloat16)corr;
-        float psum = 0.0f;
-        alignas(64) bfloat16 e[32];
-        for (int t = 0; t < 32; ++t) {
-          const float ev = (float)eh[t] * (1.0f + (float)xl[t]);
-          e[t] = (bfloat16)ev;
-          psum += ev;
-        }
         g_l[si] = g_l[si] * corr + psum;
         g_m[si] = m;
         for (int c = 0; c < 2; ++c) {

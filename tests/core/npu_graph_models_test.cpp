@@ -406,6 +406,8 @@ int BgeEngine(const std::string& gguf) {
   for (int rep = 0; rep < 2; ++rep) {
     for (std::size_t i = 0; i < ids.size(); ++i) {
       std::vector<float> c;
+      runtime.quant()->session()->ResetChainStats();
+      const auto ops_before = engine.placement().Entries();
       const auto t0 = std::chrono::steady_clock::now();
       if (!engine.Encode(ids[i], &c, &err)) {
         std::cerr << "encode failed: " << err << "\n";
@@ -419,6 +421,29 @@ int BgeEngine(const std::string& gguf) {
         worst = std::min(worst, cs);
         std::printf("[engine] text%zu tokens=%zu cos=%.5f %.1f ms\n", i,
                     ids[i].size(), cs, ms);
+        if (std::getenv("MBUFO_NPU_OP_STATS") != nullptr) {
+          std::map<std::string, std::pair<double, std::uint64_t>> by_kind;
+          const auto ops_after = engine.placement().Entries();
+          for (std::size_t k = 0; k < ops_after.size() && k < ops_before.size(); ++k) {
+            auto& e2 = by_kind[ops_after[k].kind];
+            e2.first += ops_after[k].ms - ops_before[k].ms;
+            e2.second += ops_after[k].calls - ops_before[k].calls;
+          }
+          for (const auto& [kind, v] : by_kind)
+            std::printf("[engine]   op %-12s %8.2f ms %4llu calls\n", kind.c_str(),
+                        v.first, (unsigned long long)v.second);
+        }
+        if (std::getenv("MBUFO_NPU_DISPATCH_STATS") != nullptr) {
+          const auto& cs2 = runtime.quant()->session()->chain_stats();
+          std::printf("[engine]   %llu chains, %llu dispatches, %llu switches, %.0f ms in chains\n",
+                      (unsigned long long)cs2.chains,
+                      (unsigned long long)cs2.dispatches,
+                      (unsigned long long)cs2.transitions, cs2.wall_ms);
+          for (const auto& [name, v] : cs2.per_kernel)
+            std::printf("[engine]     %-30s %5llu dispatches %5llu switches\n",
+                        name.c_str(), (unsigned long long)v.first,
+                        (unsigned long long)v.second);
+        }
       }
     }
   }

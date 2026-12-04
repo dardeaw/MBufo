@@ -529,14 +529,24 @@ public:
             views.push_back(std::make_unique<hrx::bo>(parent, bytes, off));
             return views.back().get();
           };
+          // the copies move only the rows the variant reads (overlay add twins)
+          const std::string add_k =
+              pad <= 64 && sess_->HasIronKernel("add_bf16_m64")
+                  ? "add_bf16_m64"
+                  : (pad <= 128 && sess_->HasIronKernel("add_bf16_m128")
+                         ? "add_bf16_m128"
+                         : "add_bf16_262144");
+          const std::size_t cb = add_k == "add_bf16_m64"    ? kBlk / 4
+                                 : add_k == "add_bf16_m128" ? kBlk / 2
+                                                            : kBlk;
           for (std::size_t c = 0; c < chunks; ++c) {
-            chain.push_back({"add_bf16_262144",
-                             {view(*km->bo, kBlk, km->BlockOffset(c, 0)),
-                              zero_.get(), view(*arena_, kBlk, c * kBlk)}});
+            chain.push_back({add_k,
+                             {view(*km->bo, cb, km->BlockOffset(c, 0)),
+                              zero_.get(), view(*arena_, cb, c * kBlk)}});
             chain.push_back(
-                {"add_bf16_262144",
-                 {view(*vm->bo, kBlk, vm->BlockOffset(c, 0)), zero_.get(),
-                  view(*arena_, kBlk, kPfV + c * kBlk)}});
+                {add_k,
+                 {view(*vm->bo, cb, vm->BlockOffset(c, 0)), zero_.get(),
+                  view(*arena_, cb, kPfV + c * kBlk)}});
           }
           for (std::size_t c = 0; c < chunks; ++c) {
             const std::size_t rows = std::min<std::size_t>(pad, 256);
