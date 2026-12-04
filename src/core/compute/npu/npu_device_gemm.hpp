@@ -156,6 +156,11 @@ public:
                                  const NpuDeviceAffine& weight,
                                  NpuDeviceMatrix* out, double* npu_ms,
                                  std::string* error, std::size_t width);
+  /// out = silu(gate) * up in one dispatch per block (overlay image only).
+  [[nodiscard]] bool HasSwiGlu() const;
+  [[nodiscard]] bool SwiGlu(const NpuDeviceMatrix& gate,
+                            const NpuDeviceMatrix& up, NpuDeviceMatrix* out,
+                            double* npu_ms, std::string* error);
   [[nodiscard]] bool Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
                          NpuDeviceMatrix* out, double* npu_ms,
                          std::string* error);
@@ -256,6 +261,14 @@ private:
   bool ready_{false};
   bool add_ready_{false};
   bool sum_ready_{false};
+  /// What the RoPE angle table currently holds: the same (head_dim, position,
+  /// theta, rows) is reused by every layer and by the query and key RoPE of a
+  /// decode step.
+  struct RopeKey {
+    std::size_t head_dim{0}, pos0{0}, rows{0};
+    double theta{0};
+    bool valid{false};
+  } rope_key_;
   bool gelu_ready_{false};
   bool act_ready_[4] = {false, false, false, false};
   bool ln_ready_{false};

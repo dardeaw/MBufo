@@ -752,6 +752,23 @@ bool NpuDeviceGemm::RmsNormWide(const NpuDeviceMatrix& in,
   return true;
 }
 
+bool NpuDeviceGemm::HasSwiGlu() const {
+  return engine_->overlay_active() &&
+         engine_->session()->HasIronKernel("swiglu_bf16_262144");
+}
+
+bool NpuDeviceGemm::SwiGlu(const NpuDeviceMatrix& gate,
+                           const NpuDeviceMatrix& up, NpuDeviceMatrix* out,
+                           double* npu_ms, std::string* error) {
+  if (!HasSwiGlu() || gate.rows_pad != up.rows_pad ||
+      gate.cols_pad != up.cols_pad) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: swiglu kernel missing or operand shapes differ";
+    return false;
+  }
+  return RunUnary("swiglu_bf16_262144", gate, out, npu_ms, error, nullptr, &up);
+}
+
 bool NpuDeviceGemm::Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
                         NpuDeviceMatrix* out, double* npu_ms,
                         std::string* error) {
@@ -775,16 +792,23 @@ bool NpuDeviceGemm::Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
   const std::size_t half = head_dim / 2;
   if (rope_angles_.size() < chunks)
     rope_angles_.resize(chunks);
+  const bool same = rope_key_.valid && rope_key_.head_dim == head_dim &&
+                    rope_key_.pos0 == pos0 && rope_key_.rows == in.rows &&
+                    rope_key_.theta == theta;
+  if (!same)
+    rope_key_.valid = false;
   std::vector<double> inv(half);
   for (std::size_t i = 0; i < half; ++i)
     inv[i] = std::pow(theta, -2.0 * double(i) / double(head_dim));
-  for (std::size_t ch = 0; ch < chunks; ++ch) {
+  for (std::size_t ch = 0; ch < chunks && !same; ++ch) {
     if (!EnsureBuffer(&rope_angles_[ch],
                       (kChunk * head_dim + kSlice) * sizeof(std::uint16_t),
                       error))
       return false;
     auto* p = rope_angles_[ch]->map<std::uint16_t*>();
-    for (std::size_t r = 0; r < kChunk; ++r) {
+    // only the valid rows: the rest of the chunk is never read back
+    const std::size_t valid_rows = std::min(kChunk, in.rows - ch * kChunk);
+    for (std::size_t r = 0; r < valid_rows; ++r) {
       const double pos = double(pos0 + ch * kChunk + r);
       for (std::size_t i = 0; i < half; ++i) {
         p[r * head_dim + 2 * i] = FloatToBf16Rne(float(std::cos(pos * inv[i])));
@@ -794,6 +818,8 @@ bool NpuDeviceGemm::Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
     }
     rope_angles_[ch]->flush();
   }
+  if (!same)
+    rope_key_ = RopeKey{head_dim, pos0, in.rows, theta, true};
   return RunUnary(
       head_dim == 128 ? "rope_bf16_hd128_262144" : "rope_bf16_hd64_262144", in,
       out, npu_ms, error, nullptr, nullptr, &rope_angles_);

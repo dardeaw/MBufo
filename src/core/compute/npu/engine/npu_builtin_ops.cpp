@@ -1120,9 +1120,22 @@ public:
       return Fail(e, "swiglu: needs gate and up of one shape");
     const auto ga = std::static_pointer_cast<NpuDeviceMatrix>(g->device);
     const auto ua = std::static_pointer_cast<NpuDeviceMatrix>(u->device);
+    double ms = 0;
+    if (rt_->gemm()->HasSwiGlu()) {  // overlay: silu(gate) * up in one dispatch
+      auto fused = rt_->Acquire(g->rows, g->cols, e);
+      if (fused == nullptr ||
+          !rt_->gemm()->SwiGlu(*ga, *ua, fused.get(), &ms, e))
+        return false;
+      NpuTensor* o = ctx.tensors->Put(s.out[0]);
+      o->rows = g->rows;
+      o->cols = g->cols;
+      o->where = Device::kNpu;
+      o->host.clear();
+      o->device = std::move(fused);
+      return true;
+    }
     auto act = rt_->Acquire(g->rows, g->cols, e);
     auto c = act != nullptr ? rt_->Acquire(g->rows, g->cols, e) : nullptr;
-    double ms = 0;
     if (c == nullptr ||
         !rt_->gemm()->Activate(NpuDeviceGemm::Act::kSilu, *ga, act.get(), &ms,
                                e) ||
