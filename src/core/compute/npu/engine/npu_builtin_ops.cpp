@@ -423,7 +423,8 @@ private:
 /// needs a kernel, so it is declined here.)
 class NpuRowPoolBoundary final : public INpuOp {
 public:
-  explicit NpuRowPoolBoundary(bool last) : last_(last) {}
+  explicit NpuRowPoolBoundary(bool last, bool all = false)
+      : last_(last), all_(all) {}
   OpKind kind() const noexcept override { return OpKind::kPool; }
   Device device() const noexcept override { return Device::kNpu; }
   std::string_view package() const noexcept override { return "boundary"; }
@@ -436,11 +437,12 @@ public:
     if (x == nullptr || x->rows == 0)
       return Fail(e, "pool: input missing");
     const auto m = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
-    std::vector<float> row(x->cols);
-    rt_->gemm()->DownloadRows(*m, last_ ? x->rows - 1 : 0, 1, row.data());
+    const std::size_t nrows = all_ ? x->rows : 1;
+    std::vector<float> row(nrows * x->cols);
+    rt_->gemm()->DownloadRows(*m, last_ ? x->rows - 1 : 0, nrows, row.data());
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
     const std::size_t cols = x->cols;
-    o->rows = 1;
+    o->rows = nrows;
     o->cols = cols;
     o->where = Device::kHost;
     o->device.reset();
@@ -452,6 +454,7 @@ public:
 private:
   HrxNpuRuntime* rt_{nullptr};
   bool last_;
+  bool all_;
 };
 
 /// Bidirectional multi-head attention on device matrices (flash kernel with a
@@ -1229,22 +1232,28 @@ public:
       return Fail(e, "the RMSNorm kernel has eps fixed at 1e-6");
     WeightView w;
     if (s.weights.empty() || !ctx.weights->Find(s.weights[0], &w) ||
-        w.data == nullptr || w.rows * w.cols != 1024)
-      return Fail(e, "rms_norm needs a 1024-wide weight");
-    return rt_->gemm()->MakeRmsWeight(w.data, &w_, e);
+        w.data == nullptr)
+      return Fail(e, "rms_norm needs a weight");
+    width_ = w.rows * w.cols;
+    if (width_ == 0 || width_ % 1024 != 0 || width_ > 4096 ||
+        !rt_->gemm()->HasRmsNorm(width_))
+      return Fail(e, "rms_norm needs a 1024/2048/3072/4096-wide weight");
+    return rt_->gemm()->MakeRmsWeight(w.data, &w_, e, width_);
   }
   bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
     NpuTensor* x = ctx.tensors->Get(s.in[0]);
-    if (x == nullptr || x->cols != 1024)
-      return Fail(e, "rms_norm: input missing or not 1024 wide");
+    if (x == nullptr || x->cols != width_)
+      return Fail(e, "rms_norm: input missing or not " +
+                         std::to_string(width_) + " wide");
     const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
-    auto c = rt_->Acquire(x->rows, 1024, e);
+    auto c = rt_->Acquire(x->rows, width_, e);
     double ms = 0;
-    if (c == nullptr || !rt_->gemm()->RmsNorm(*a, w_, c.get(), &ms, e))
+    if (c == nullptr ||
+        !rt_->gemm()->RmsNorm(*a, w_, c.get(), &ms, e, width_))
       return false;
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
     o->rows = x->rows;
-    o->cols = 1024;
+    o->cols = width_;
     o->where = Device::kNpu;
     o->host.clear();
     o->device = std::move(c);
@@ -1255,6 +1264,7 @@ public:
 private:
   HrxNpuRuntime* rt_{nullptr};
   NpuDeviceAffine w_;
+  std::size_t width_{1024};
 };
 
 /// Per-head RMSNorm (Qwen3 QK-norm): every head_dim-wide head of a row is
@@ -1469,6 +1479,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                     return std::make_unique<NpuMeanPoolBoundary>();
                   if (mode == 3)
                     return std::make_unique<NpuLastRowOp>();
+                  if (mode == 4)
+                    return std::make_unique<NpuRowPoolBoundary>(false, true);
                   return std::make_unique<NpuRowPoolBoundary>(mode == 2);
                 });
   lib->Register(OpKind::kPool, Device::kHost,

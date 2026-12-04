@@ -1113,6 +1113,87 @@ int GemmaEmb(const std::string& gguf, bool host_only) {
 
 }  // namespace
 
+
+// Qwen3-4B text encoder (Z-Image / FLUX.2) on the engine: first `layers` layers
+// of the safetensors directory, every row of the raw hidden state; compared
+// with a float32 reference file (T x hidden floats) when given.
+int TeEngine(const std::string& dir, std::size_t layers,
+             const std::string& ref_path) {
+  namespace eng = mbufo::core::npu::engine;
+  std::string err;
+  eng::HrxNpuRuntime runtime;
+  if (!runtime.Init(&err)) {
+    std::cerr << "runtime failed: " << err << "\n";
+    return 2;
+  }
+  eng::NpuOpLibrary lib;
+  eng::RegisterBuiltinOps(&lib);
+  eng::Qwen3EmbeddingEngine::SafetensorsConfig cfg;
+  cfg.dir = dir;
+  cfg.layers = layers;
+  eng::Qwen3EmbeddingEngine engine(&runtime, &lib, cfg,
+                                   eng::PlacementPolicy::kNpuOnly);
+  if (!engine.valid()) {
+    std::cerr << "load failed: " << engine.load_error() << "\n";
+    return 2;
+  }
+  mbufo::core::npu::NpuLoadArgs args;
+  if (!engine.Load(args, &err)) {
+    std::cerr << "engine load failed: " << err << "\n";
+    return 2;
+  }
+  std::vector<std::uint32_t> ids;
+  for (std::uint32_t i = 0; i < 32; ++i)
+    ids.push_back(1000 + i * 131);
+  std::vector<float> got;
+  double ms = 0;
+  for (int rep = 0; rep < 2; ++rep) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!engine.Encode(ids, &got, &err)) {
+      std::cerr << "encode failed: " << err << "\n";
+      return 2;
+    }
+    ms = std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+             .count();
+    std::printf("[te-engine] layers=%zu tokens=%zu %.1f ms\n", layers,
+                ids.size(), ms);
+  }
+  const std::size_t hp = engine.hidden_pad(), H = 2560, T = ids.size();
+  if (got.size() != T * hp) {
+    std::printf("[te-engine] unexpected output size %zu\n", got.size());
+    return 1;
+  }
+  if (ref_path.empty())
+    return 0;
+  std::ifstream ifs(ref_path, std::ios::binary);
+  std::vector<float> ref(T * H);
+  ifs.read(reinterpret_cast<char*>(ref.data()),
+           static_cast<std::streamsize>(ref.size() * sizeof(float)));
+  if (!ifs.good()) {
+    std::printf("[te-engine] reference file unreadable\n");
+    return 1;
+  }
+  double worst = 1, mean = 0, pad_max = 0;
+  for (std::size_t t = 0; t < T; ++t) {
+    double dot = 0, a = 0, b = 0;
+    for (std::size_t c = 0; c < H; ++c) {
+      const double x = got[t * hp + c], y = ref[t * H + c];
+      dot += x * y;
+      a += x * x;
+      b += y * y;
+    }
+    for (std::size_t c = H; c < hp; ++c)
+      pad_max = std::max(pad_max, std::abs(double(got[t * hp + c])));
+    const double cs = dot / (std::sqrt(a * b) + 1e-30);
+    worst = std::min(worst, cs);
+    mean += cs / T;
+  }
+  std::printf("[te-engine] cos worst %.5f mean %.5f, max |pad column| %.4g\n",
+              worst, mean, pad_max);
+  return worst > 0.98 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
   if (argc < 3) {
     std::cerr << "usage: see header comment\n";
@@ -1136,6 +1217,9 @@ int main(int argc, char** argv) {
     }
     return false;
   };
+  if (mode == "te-engine")
+    return TeEngine(a, argc >= 4 ? std::strtoul(argv[3], nullptr, 10) : 2,
+                    argc >= 5 ? argv[4] : "");
   if (mode == "bge-ref" && argc >= 4)
     return Bge(true, a, argv[3], false);
   if (mode == "bge-graph" && argc >= 4)
