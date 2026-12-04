@@ -2432,6 +2432,78 @@ ParsedGeneration ParseInklingGeneration(
   return parsed;
 }
 
+
+ParsedGeneration ParseHarmonyGeneration(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required) {
+  ParsedGeneration parsed;
+  std::size_t cursor = 0;
+  constexpr std::string_view kChan = "<|channel|>";
+  constexpr std::string_view kMsg = "<|message|>";
+  constexpr std::string_view kEnd = "<|end|>";
+  constexpr std::string_view kCall = "<|call|>";
+  constexpr std::string_view kRet = "<|return|>";
+  constexpr std::string_view kStart = "<|start|>";
+
+  while (cursor < raw.size()) {
+    const std::size_t ch = raw.find(kChan, cursor);
+    if (ch == std::string_view::npos) break;
+    const std::size_t msg = raw.find(kMsg, ch + kChan.size());
+    if (msg == std::string_view::npos) {
+      // Unclosed channel header
+      break;
+    }
+    const std::string_view header = raw.substr(ch + kChan.size(), msg - (ch + kChan.size()));
+    const std::size_t body_start = msg + kMsg.size();
+    std::size_t body_end = raw.size();
+    for (std::string_view term : {kEnd, kCall, kRet, kStart, kChan}) {
+      const std::size_t pos = raw.find(term, body_start);
+      if (pos != std::string_view::npos && pos < body_end) body_end = pos;
+    }
+    const std::string_view body = raw.substr(body_start, body_end - body_start);
+    if (header.starts_with("analysis")) {
+      if (!parsed.reasoning_content.empty() && !body.empty()) parsed.reasoning_content += "\n";
+      parsed.reasoning_content += std::string(Trim(body));
+    } else if (header.starts_with("commentary")) {
+      const std::size_t fn_pos = header.find("to=functions.");
+      if (fn_pos != std::string_view::npos &&
+          (!tools.empty() && choice != ChatRequest::ToolChoice::kNone)) {
+        std::string_view name_view = header.substr(fn_pos + 13);
+        const std::size_t name_end = name_view.find_first_of(" <\t\r\n");
+        if (name_end != std::string_view::npos) name_view = name_view.substr(0, name_end);
+        const auto args_json = TryParseJson(Trim(body));
+        if (!name_view.empty() && args_json && args_json->is_object()) {
+          ParsedToolCall call;
+          call.name = std::string(name_view);
+          for (const auto& [k, v] : args_json->members()) {
+            tokenization::ChatMessage::ToolArgument arg;
+            arg.name = k;
+            arg.is_string = v.is_string();
+            arg.value = v.is_string() ? v.get_str() : v.dump();
+            call.arguments.push_back(std::move(arg));
+          }
+          parsed.tool_calls.push_back(std::move(call));
+        }
+      }
+    } else if (header.starts_with("final")) {
+      parsed.text += std::string(Trim(body));
+    }
+    cursor = body_end;
+    for (std::string_view term : {kEnd, kCall, kRet}) {
+      if (raw.substr(cursor).starts_with(term)) {
+        cursor += term.size();
+        break;
+      }
+    }
+  }
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
+      parsed.tool_calls.empty()) {
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not produce a declared tool call");
+  }
+  return parsed;
+}
+
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -2441,6 +2513,9 @@ ParsedGeneration ParseGeneration(
     bool partial = false) {
   if (markers.size() == 1 && markers.front() == "<|message_model|>") {
     return ParseInklingGeneration(raw, tools, choice, enforce_required);
+  }
+  if (raw.find("<|channel|>") != std::string_view::npos) {
+    return ParseHarmonyGeneration(raw, tools, choice, enforce_required);
   }
   quotes.Reset(raw);
   ParsedGeneration parsed;
@@ -2935,6 +3010,11 @@ public:
     if (is_inkling_stream()) {
       return PushInkling(final);
     }
+    if (harmony_stream_ || raw_.starts_with("<|channel|>") ||
+        (!final && std::string_view("<|channel|>").starts_with(raw_) && raw_.size() < 11)) {
+      harmony_stream_ = true;
+      return PushHarmony(final);
+    }
     if (reasoning_start_) {
       // A prompt-opened reasoning phase may still emit its opening tag.
       // Match the buffered parser without exposing a split opener as thought.
@@ -3085,7 +3165,7 @@ public:
 
   bool Finish(bool hide_tool_markup, std::string_view content = {},
               std::string_view reasoning = {}) {
-    if (is_inkling_stream()) {
+    if (is_inkling_stream() || harmony_stream_) {
       pending_.clear();
       return true;
     }
@@ -3140,6 +3220,96 @@ public:
   }
 
 private:
+  bool harmony_stream_{false};
+  enum class HarmonyChan { kNone, kAnalysis, kCommentary, kFinal };
+  HarmonyChan harmony_chan_{HarmonyChan::kNone};
+  bool harmony_in_body_{false};
+
+  bool PushHarmony(bool final) {
+    constexpr std::string_view kChan = "<|channel|>";
+    constexpr std::string_view kMsg = "<|message|>";
+    constexpr std::string_view kEnd = "<|end|>";
+    constexpr std::string_view kCall = "<|call|>";
+    constexpr std::string_view kRet = "<|return|>";
+    constexpr std::string_view kStart = "<|start|>";
+    auto is_prefix_of_any = [](std::string_view tail) {
+      for (std::string_view tag : {"<|channel|>", "<|message|>", "<|end|>", "<|call|>", "<|return|>", "<|start|>"}) {
+        if (tag.starts_with(tail) && tail.size() < tag.size()) return true;
+      }
+      return false;
+    };
+    while (!pending_.empty()) {
+      if (!harmony_in_body_) {
+        // Strip <|start|>assistant or whitespace before <|channel|>
+        while (!pending_.empty() && std::isspace(static_cast<unsigned char>(pending_.front()))) {
+          pending_.erase(0, 1);
+        }
+        if (pending_.starts_with("<|start|>assistant")) {
+          pending_.erase(0, 18);
+          continue;
+        }
+        if (pending_.starts_with(kEnd)) { pending_.erase(0, kEnd.size()); continue; }
+        if (pending_.starts_with(kCall)) { pending_.erase(0, kCall.size()); continue; }
+        if (pending_.starts_with(kRet)) { pending_.erase(0, kRet.size()); continue; }
+        if (!final && is_prefix_of_any(pending_)) return true;
+        const std::size_t ch = pending_.find(kChan);
+        if (ch == std::string_view::npos) {
+          if (!final && pending_.size() < 32) return true;
+          pending_.clear();
+          return true;
+        }
+        if (ch > 0) pending_.erase(0, ch);
+        const std::size_t msg = pending_.find(kMsg);
+        if (msg == std::string_view::npos) {
+          return true;
+        }
+        const std::string_view hdr = std::string_view(pending_).substr(kChan.size(), msg - kChan.size());
+        if (hdr.starts_with("analysis")) harmony_chan_ = HarmonyChan::kAnalysis;
+        else if (hdr.starts_with("commentary")) harmony_chan_ = HarmonyChan::kCommentary;
+        else if (hdr.starts_with("final")) harmony_chan_ = HarmonyChan::kFinal;
+        else harmony_chan_ = HarmonyChan::kNone;
+        pending_.erase(0, msg + kMsg.size());
+        harmony_in_body_ = true;
+        continue;
+      }
+      std::size_t stop_pos = std::string_view::npos;
+      for (std::string_view term : {kEnd, kCall, kRet, kStart, kChan}) {
+        const std::size_t p = pending_.find(term);
+        if (p != std::string_view::npos && (stop_pos == std::string_view::npos || p < stop_pos)) {
+          stop_pos = p;
+        }
+      }
+      if (stop_pos != std::string_view::npos) {
+        const std::string_view chunk = std::string_view(pending_).substr(0, stop_pos);
+        if (!chunk.empty()) {
+          if (harmony_chan_ == HarmonyChan::kAnalysis && !emit_piece_(chunk, true)) return false;
+          if (harmony_chan_ == HarmonyChan::kFinal && !emit_piece_(chunk, false)) return false;
+        }
+        pending_.erase(0, stop_pos);
+        harmony_in_body_ = false;
+        harmony_chan_ = HarmonyChan::kNone;
+        continue;
+      }
+      // Hold back potential partial tag suffix
+      std::size_t hold = 0;
+      if (!final) {
+        const std::size_t lt = pending_.rfind('<');
+        if (lt != std::string_view::npos && is_prefix_of_any(std::string_view(pending_).substr(lt))) {
+          hold = pending_.size() - lt;
+        }
+      }
+      const std::size_t emit_len = pending_.size() - hold;
+      if (emit_len > 0) {
+        const std::string_view chunk = std::string_view(pending_).substr(0, emit_len);
+        if (harmony_chan_ == HarmonyChan::kAnalysis && !emit_piece_(chunk, true)) return false;
+        if (harmony_chan_ == HarmonyChan::kFinal && !emit_piece_(chunk, false)) return false;
+        pending_.erase(0, emit_len);
+      }
+      if (hold > 0) return true;
+    }
+    return true;
+  }
+
   [[nodiscard]] bool is_inkling_stream() const noexcept {
     return markers_.size() == 1 && markers_.front() == "<|message_model|>";
   }
