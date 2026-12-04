@@ -307,3 +307,5 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
 
 
 * 2026-12-04 (later): `assets/e24_rmsnorm_mul_export.py` builds the vendor weighted RMSNorm (rows of 1024, eps 1e-6; cos 0.999997, 107 us per 256x1024 block) and elementwise mul (SwiGLU gate; 97 us). Both xclbins are in the kernel directory. Not wired into `NpuDeviceGemm` or the op library yet; that is the next step for the Qwen3 decoder family (then RoPE, causal GQA attention).
+
+* Performance problems are collected in `docs/NPU_PERF_BACKLOG.md` and solved together at the end (user decision 2026-12-04). `assets/e25_rope_export.py` builds RoPE (hd 128 and 64) per 256x1024 block, max error 0.029.
