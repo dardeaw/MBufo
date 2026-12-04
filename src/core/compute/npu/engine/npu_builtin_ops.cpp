@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
@@ -521,6 +523,22 @@ public:
     if (pre_ == nullptr || dec_ == nullptr)
       return Fail(
           e, "no causal and bidirectional flash bundles for this head layout");
+    // Overlay decode attention (no image switch): head_dim 128, 8 KV heads
+    // with 2 query heads each, a context of at most kOvlTok tokens. K and V
+    // live in one buffer (K at token 0, V at token kOvlTok).
+    sess_ = rt_->quant() != nullptr ? rt_->quant()->session() : nullptr;
+    ovl_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 128 &&
+           kv_ == 8 && heads_ == 16 && max_ctx_ <= kOvlTok &&
+           sess_->HasIronKernel("attn_p256") &&
+           std::getenv("MBUFO_NPU_NO_OVL_ATTN") == nullptr;
+    if (ovl_) {
+      if (!rt_->gemm()->Allocate(2 * kOvlTok, kv_ * d_, &kv_buf_, e))
+        return false;
+      // rows past the context are masked by the kernel but must be finite
+      std::memset(kv_buf_.bo->map<void*>(), 0, kv_buf_.bo->size_);
+      kv_buf_.bo->flush();
+      return true;
+    }
     return rt_->gemm()->Allocate(max_ctx_, kv_ * d_, &kc_, e) &&
            rt_->gemm()->Allocate(max_ctx_, kv_ * d_, &vc_, e);
   }
@@ -537,9 +555,14 @@ public:
     const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
     const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
     auto& g = *rt_->gemm();
-    if (!g.CopyRows(*km, 0, &kc_, pos0, rows, e) ||
-        !g.CopyRows(*vm, 0, &vc_, pos0, rows, e))
+    if (ovl_) {
+      if (!g.CopyRows(*km, 0, &kv_buf_, pos0, rows, e) ||
+          !g.CopyRows(*vm, 0, &kv_buf_, kOvlTok + pos0, rows, e))
+        return false;
+    } else if (!g.CopyRows(*km, 0, &kc_, pos0, rows, e) ||
+               !g.CopyRows(*vm, 0, &vc_, pos0, rows, e)) {
       return false;
+    }
     double ms = 0;
     std::shared_ptr<NpuDeviceMatrix> o;
     if (pos0 == 0) {
@@ -550,6 +573,36 @@ public:
       if (o == nullptr ||
           !pre_->Run(*qm, *km, *vm, rows, heads_, o.get(), &ms, e))
         return false;
+    } else if (rows == 1 && ovl_) {
+      if (qm->cols_pad != 2048)
+        return Fail(e, "attention: overlay decode needs a 2048-wide query");
+      o = rt_->Acquire(1, q->cols, e);
+      if (o == nullptr)
+        return false;
+      // the valid context length rides in row 1 of the query blocks (int32 at
+      // the start of each column's second query half)
+      auto* qp = qm->bo->map<std::uint16_t*>();
+      const std::size_t blk = NpuDeviceMatrix::kBlockBytes / 2;
+      for (std::size_t c = 0; c < 4; ++c) {
+        const std::size_t at = (c / 2) * blk + 1024 + (c % 2) * 512;
+        qp[at] = static_cast<std::uint16_t>(total & 0xFFFF);
+        qp[at + 1] = static_cast<std::uint16_t>(total >> 16);
+      }
+      qm->bo->flush();
+      std::size_t pad = 256;
+      while (pad < total)
+        pad *= 2;
+      if (pad > kOvlTok || !sess_->HasIronKernel("attn_p" + std::to_string(pad)))
+        return Fail(e, "attention: no overlay kernel for this context");
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!sess_->RunKernelChain(
+              {{"attn_p" + std::to_string(pad),
+                {qm->bo.get(), kv_buf_.bo.get(), o->bo.get()}}},
+              e))
+        return false;
+      (void)t0;
+      o->rows = 1;
+      o->rows_pad = 256;
     } else if (rows == 1) {
       if (!dec_->Supports(total, heads_))
         return Fail(e, "attention: no flash kernel for a cache of " +
@@ -576,6 +629,7 @@ public:
   void Release() override {
     kc_ = NpuDeviceMatrix{};
     vc_ = NpuDeviceMatrix{};
+    kv_buf_ = NpuDeviceMatrix{};
     pre_ = dec_ = nullptr;
   }
 
@@ -584,6 +638,10 @@ private:
   NpuDeviceFlash *pre_{nullptr}, *dec_{nullptr};
   std::size_t heads_{0}, kv_{0}, d_{0}, max_ctx_{0};
   NpuDeviceMatrix kc_, vc_;
+  static constexpr std::size_t kOvlTok = 4096;
+  HrxSession* sess_{nullptr};
+  bool ovl_{false};
+  NpuDeviceMatrix kv_buf_;
 };
 
 /// Mean pooling over the rows (device column-sum kernel); the pooled row is
