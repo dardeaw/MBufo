@@ -3,6 +3,20 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.44.0 (2026-12-04)
+
+### Qwen4-35B-A3B (`qwen4exp`) Support & Admin Card
+- **Model & Fused Tensor Support** (`src/models/qwen38_flash_next/{config.cpp,weights.cpp,kernels/rocm/device_model.cpp}`):
+  - Enabled `Qwen4-35B-A3B` (`qwen4exp`, 40 trunk + 1 nextn layers, `hidden=2048`, `hc_low_rank=256`, `16` heads / `2` kv heads, `256` experts top-8, `expert_ff=512`, `ssm_inner=4096`) via the existing `qwen38_flash_next` engine and shared `src/core/compute/` interfaces (FlashAttention, Split-K, MoE, KV quant).
+  - Added `SplitRows` helper in `weights.cpp` to unpack llama.cpp/Unsloth fused tensors (`hc_*_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`) cleanly; enabled `Q4_K`, `Q5_K`, and `IQ4_XS` (`CopyConvertedQ4_0` at load) formats.
+  - Fixed `ple_conv1d` upload in `device_model.cpp` to use `CopyF32()` when GGUF stores `F16` weights (`PleConv` reads `.f32()`).
+- **Admin Catalog & Card** (`model_mapping.json`, `src/cli/serve/model_admin_api.cpp`):
+  - Added `qwen4-35b-a3b` card (`unsloth/Qwen4-35B-A3B-GGUF`, recommended `UD-Q4_K_XL`, MTP + Vision `mmproj-BF16.gguf` pairing, `q8`/`f16`/`k8v4`/`k4v4` KV).
+- **Verified Benchmarks (Strix Halo gfx1151)**:
+  - `mbufo bench` (MTP): `UD-Q4_K_M` `pp512 1748.20` / `pp2048 1909.74` / `tg128 79.45 t/s`; `UD-Q4_K_XL` `pp512 1734.18` / `pp2048 1861.89` / `tg128 87.09 t/s`.
+  - HTTP server (`F16` KV, `-j 1`, `-c 262144`, MTP): `UD-Q4_K_XL` prefill `1554.4` (1.3K) – `1352.2` (162K) tok/s, decode `52.3` prose / `84.8` greedy code / `162.4` repetitive tok/s; `UD-Q4_K_M` prefill `1409.7` – `1617.9` tok/s, decode `57.8` prose / `101.2` greedy code / `186.8` repetitive tok/s.
+  - `tools/bench/tool_ladder.py` (`0..32K`): **18/18 PASS** on both `UD-Q4_K_M` and `UD-Q4_K_XL`; Vision (`mmproj-BF16.gguf`) verified.
+
 ## v0.43.0 (2026-12-01)
 
 ### Continuation Contract (Snapshot / Prefix Reuse)
