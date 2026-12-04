@@ -23,10 +23,14 @@ from aie.iron.device import Tile
 from aie.iron.program import Program
 from aie.iron.runtime import Runtime, TaskGroup
 from aie.iron.worker import Worker
+from aie.iron.kernel import ExternalFunction
+from aie.utils import config
 
 ELT_COLS, TILE, NELEM = 4, 1024, 262144
 ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
-OPS = ["add", "mul", "silu", "rms", "swiglu"]
+OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64"]
+GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4"]
+HERE = Path(__file__).resolve().parent / "overlay"
 EPS = 1e-6
 KD = ND_ = 1024
 
@@ -50,19 +54,27 @@ def build(variant: str, m_blocks: int = 1):
     a_cols = [C + r for r in range(R)]
     col_b_bytes = N_tiles_col * K_tiles * Q8_TILE_BYTES
     total_b_bytes = C * col_b_bytes
-    is_gemm = variant == "gemm"
+    is_gemm = variant in GEMM_VARIANTS
     op_code = 0 if is_gemm else OPS.index(variant)
+    is_sum = variant in ("sum", "sum_pitch4")
+    PITCH = 4 * N_dim if variant in ("pitch4", "sum_pitch4") else N_dim
+    A_PITCH = 4 * K_dim if is_sum else K_dim
 
     tile_ty = np.ndarray[(TILE,), np.dtype[bf16]]
     k_add, k_mul = K.eltwise.add_sized(TILE), K.eltwise.mul_sized(TILE)
-    k_silu, k_rms = K.activation.silu_sized(TILE), K.norm.rms_norm_eps(TILE)
+    k_silu = K.activation.silu_sized(TILE)
+    kd, rt = Path(config.aie_kernels_dir()), Path(config.aie_runtime_lib_dir()) / "AIE2P"
+    inc = [str(kd), str(rt), str(kd.parent)]
+    i32, f32 = np.int32, np.float32
+    k_rms = ExternalFunction("ovl_rms_rows", source_file=str(HERE / "ovl_rms_rows.cc"), arg_types=[tile_ty, tile_ty, i32, i32, f32], include_dirs=inc)
+    k_rope = ExternalFunction("ovl_rope_rows", source_file=str(HERE / "ovl_rope_rows.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32, i32], include_dirs=inc)
     chunk = NELEM // ELT_COLS
 
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
     if is_gemm:
-        A_ty = np.ndarray[(M * K_dim,), np.dtype[bf16]]
+        A_ty = np.ndarray[(M * A_PITCH,), np.dtype[bf16]]
         B_ty = np.ndarray[(total_b_bytes,), np.dtype[np.uint8]]
-        C_ty = np.ndarray[(M * N_dim,), np.dtype[bf16]]
+        C_ty = np.ndarray[(M * PITCH,), np.dtype[bf16]]
     else:
         A_ty = B_ty = C_ty = np.ndarray[(NELEM,), np.dtype[bf16]]
 
@@ -112,7 +124,7 @@ def build(variant: str, m_blocks: int = 1):
         rtps = [Buffer(np.ndarray[(1,), np.dtype[np.int32]], name=f"eop_{i}", use_write_rtp=True) for i in range(ELT_COLS)]
         tmp = [Buffer(tile_ty, name=f"etmp_{i}") for i in range(ELT_COLS)]
 
-        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn):
+        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn):
             for _ in range_(ND):
                 a = f1.acquire(1)
                 b = f2.acquire(1)
@@ -128,16 +140,27 @@ def build(variant: str, m_blocks: int = 1):
                             silu_fn(a, o, TILE)
                         with else_(i2):
                             with if_(op < 4) as i3:
-                                rms_fn(a, o, TILE, EPS)
-                            with else_(i3):
-                                silu_fn(a, tm, TILE)
+                                rms_fn(a, tm, TILE, 1, EPS)
                                 mul_fn(tm, b, o, TILE)
+                            with else_(i3):
+                                with if_(op < 5) as i4:
+                                    silu_fn(a, tm, TILE)
+                                    mul_fn(tm, b, o, TILE)
+                                with else_(i4):
+                                    with if_(op < 6) as i5:
+                                        rms_fn(a, tm, 128, 8, EPS)
+                                        mul_fn(tm, b, o, TILE)
+                                    with else_(i5):
+                                        with if_(op < 7) as i6:
+                                            rope_fn(a, b, o, 128, 8)
+                                        with else_(i6):
+                                            rope_fn(a, b, o, 64, 16)
                 f1.release(1)
                 f2.release(1)
                 fo.release(1)
 
         workers += [
-            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms], tile=Tile(C + i, 2))
+            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope], tile=Tile(C + i, 2))
             for i in range(ELT_COLS)
         ]
 
@@ -148,6 +171,20 @@ def build(variant: str, m_blocks: int = 1):
         e2h = [e2[i].prod(tile=Tile(C + i, 0)) for i in range(ELT_COLS)]
         eoh = [eo[i].cons(tile=Tile(C + i, 0)) for i in range(ELT_COLS)]
         etaps = [TensorAccessPattern([1, NELEM], chunk * i, [1, 1, 1, chunk], [0, 0, 0, 1]) for i in range(ELT_COLS)]
+        # second operand per op: full stream (add, mul, swiglu); a constant 1024 tile for silu (ignored); the weight
+        # row repeated (rms: 1024; rms128: 128 repeated 8x per tile); the angle row of the token (rope: tile t reads
+        # 1024 elements at t*hd, of which the first hd are the token's angles)
+        def btap(i):
+            if variant in ("add", "mul", "swiglu"):
+                return etaps[i]
+            if variant == "silu":
+                return TensorAccessPattern([1, NELEM], 0, [1, 1, ND, TILE], [0, 0, 0, 1])
+            if variant == "rms":
+                return TensorAccessPattern([1, NELEM], 0, [1, 1, ND, TILE], [0, 0, 0, 1])
+            if variant == "rms128":
+                return TensorAccessPattern([1, NELEM], 0, [ND, 8, 1, 128], [0, 0, 0, 1])
+            hd = 128 if variant == "rope128" else 64
+            return TensorAccessPattern([1, NELEM], i * ND * hd, [1, 1, ND, TILE], [0, 0, hd, 1])
 
         def seq(A_t, B_t, C_t, *h):
             ahs = h[:R]; bhs = h[R:R + C]; chs = h[R + C:R + C + 2 * C]
@@ -160,20 +197,25 @@ def build(variant: str, m_blocks: int = 1):
             tg = TaskGroup()
             if is_gemm:
                 for r in range(R):
-                    tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
-                    for _ in range(N_tiles_col):
-                        ahs[r].fill(A_t, tap=tap_a, group=tg)
+                    if is_sum:
+                        for nt in range(N_tiles_col):
+                            tap_a = TensorAccessPattern([M * A_PITCH], (r * MT) * A_PITCH + nt * NT, [K_tiles, MB, MT, KT], [N_col, 64 * A_PITCH, A_PITCH, 1])
+                            ahs[r].fill(A_t, tap=tap_a, group=tg)
+                    else:
+                        tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
+                        for _ in range(N_tiles_col):
+                            ahs[r].fill(A_t, tap=tap_a, group=tg)
                 for c in range(C):
                     tap_w = TensorAccessPattern([total_b_bytes], c * col_b_bytes, [1, 1, N_tiles_col * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
                     bhs[c].fill(B_t, tap=tap_w, group=tg)
                     for pr in range(2):
                         row_off = pr * (2 * MT)
-                        tap_c = TensorAccessPattern([M * N_dim], row_off * N_dim + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * N_dim, N_dim, 1])
+                        tap_c = TensorAccessPattern([M * PITCH], row_off * PITCH + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * PITCH, PITCH, 1])
                         chs[c * 2 + pr].drain(C_t, tap=tap_c, wait=True, group=tg)
             else:
                 for i in range(ELT_COLS):
                     e1s[i].fill(A_t, etaps[i], group=tg)
-                    e2s[i].fill(B_t, etaps[i], group=tg)
+                    e2s[i].fill(B_t, btap(i), group=tg)
                 for i in range(ELT_COLS):
                     eos[i].drain(C_t, etaps[i], wait=True, group=tg)
             tg.finish()
@@ -190,10 +232,18 @@ def elt_ref(op, a, b):
     if op == 0: return a + b
     if op == 1: return a * b
     if op == 2: return silu(a)
-    if op == 3:
-        x = a.reshape(-1, TILE)
-        return (x / np.sqrt((x * x).mean(1, keepdims=True) + EPS)).reshape(-1)
-    return silu(a) * b
+    if op in (3, 5):
+        cols = 1024 if op == 3 else 128
+        x = a.reshape(-1, cols)
+        return (x / np.sqrt((x * x).mean(1, keepdims=True) + EPS) * b[:cols]).reshape(-1)
+    if op == 4: return silu(a) * b
+    hd = 128 if op == 6 else 64
+    x = a.reshape(-1, 1024 // hd, hd)            # row t of 1024 = the heads of token t
+    ang = b[: x.shape[0] * hd].reshape(-1, hd)     # angle row t, cos/sin interleaved
+    c, sn = ang[:, 0::2][:, None, :], ang[:, 1::2][:, None, :]
+    h = hd // 2
+    out = np.concatenate([x[..., :h] * c - x[..., h:] * sn, x[..., h:] * c + x[..., :h] * sn], -1)
+    return out.reshape(-1)
 
 
 def main():
@@ -201,20 +251,27 @@ def main():
     mb = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     rng = np.random.default_rng(5)
     shas = {}
-    # gemm
+    # gemm variants (insts for all; numerical check for the plain one, the others are compared against the stock
+    # kernels by npu_overlay2_probe)
     rows = 64 * mb
-    A = rng.normal(0, 0.5, (rows, 1024)).astype(bf16)
     W = rng.normal(0, 0.05, (1024, 1024)).astype(np.float32)
     Bp = E.pack_matrix_q8_bfp16(W, 1024, 1024)
-    Ad, Bd, Cd = iron.tensor(A.reshape(-1), dtype=bf16), iron.tensor(Bp, dtype=np.uint8), iron.zeros(rows * 1024, dtype=bf16)
-    hdl, _ = build("gemm", mb)(Ad, Bd, Cd)
-    got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32).reshape(rows, 1024)
-    ref = A.astype(np.float32) @ W
-    cos = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
-    shas["gemm"] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
-    shutil.copyfile(hdl.xclbin_path, out / "ovl.xclbin")
-    shutil.copyfile(hdl.insts_path, out / "ovl_gemm.insts.bin")
-    print(f"gemm: cos={cos:.5f} xclbin_sha={shas['gemm']}", flush=True)
+    for gv in GEMM_VARIANTS:
+        sm, p4 = gv in ("sum", "sum_pitch4"), gv in ("pitch4", "sum_pitch4")
+        A = rng.normal(0, 0.5, (rows, 4096 if sm else 1024)).astype(bf16)
+        Bv = E.selector_b_q8() if sm else Bp
+        Ad, Bd = iron.tensor(A.reshape(-1), dtype=bf16), iron.tensor(Bv, dtype=np.uint8)
+        Cd = iron.zeros(rows * (4096 if p4 else 1024), dtype=bf16)
+        hdl, _ = build(gv, mb)(Ad, Bd, Cd)
+        shas[gv] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
+        if gv == "gemm":
+            shutil.copyfile(hdl.xclbin_path, out / "ovl.xclbin")
+            got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32).reshape(rows, 1024)
+            ref = A.astype(np.float32) @ W
+            cos = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
+            print(f"gemm: cos={cos:.5f}", flush=True)
+        shutil.copyfile(hdl.insts_path, out / f"ovl_{gv}.insts.bin")
+        print(f"{gv}: xclbin_sha={shas[gv]}", flush=True)
     # element-wise variants
     X = rng.normal(0, 1.5, NELEM).astype(bf16)
     Y = rng.normal(0, 1.0, NELEM).astype(bf16)

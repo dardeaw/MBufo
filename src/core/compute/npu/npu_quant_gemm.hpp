@@ -131,6 +131,16 @@ public:
   void ResetStats() noexcept { stats_ = NpuGemmStats{}; }
   [[nodiscard]] HrxSession* session() noexcept { return session_.get(); }
 
+  /// True when the Q8 m64 GEMM family and the add/mul/silu/rms/rms128/rope
+  /// kernels run from the shared overlay image (env MBUFO_NPU_OVERLAY_DIR, see
+  /// assets/e32_gemm_elt_overlay.py). Overlay unary kernels take a second
+  /// operand
+  /// (`overlay_dummy()` for silu).
+  [[nodiscard]] bool overlay_active() const noexcept { return overlay_; }
+  [[nodiscard]] const hrx::ext::bo* overlay_dummy() const noexcept {
+    return overlay_dummy_.get();
+  }
+
   /// Weight streaming: copy a matrix packed with `make_bo_resident=false` into
   /// device buffers (host bytes stay for a later re-upload) / free them again.
   [[nodiscard]] bool UploadBlocks(QuantWeightMatrix* w, std::string* error);
@@ -200,6 +210,8 @@ private:
   std::array<WideKernel, 2> wide_{
       {{"q8_1024x1024_m128", 128, 80.0}, {"q8_1024x1024_m256", 256, 122.0}}};
   std::string kernel_dir_;
+  bool overlay_ = false;
+  std::unique_ptr<hrx::ext::bo> overlay_dummy_;
   std::unique_ptr<HrxSession> session_;
   std::unique_ptr<NpuFlashAttention> flash_;
   QuantWeightMatrix evict_w_;  ///< 256x256 weight for the eviction dispatch
