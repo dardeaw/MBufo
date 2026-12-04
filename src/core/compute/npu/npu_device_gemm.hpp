@@ -150,6 +150,15 @@ public:
   [[nodiscard]] bool Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
                          NpuDeviceMatrix* out, double* npu_ms,
                          std::string* error);
+  /// Rotary embedding (HF two-halves layout) of every head_dim-wide head of the
+  /// matrix, positions pos0, pos0+1, ... down the rows. head_dim 128 or 64;
+  /// `theta` is the base (Qwen3: 1e6). All 1024-column slices share the angles.
+  [[nodiscard]] bool Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
+                          std::size_t pos0, double theta, NpuDeviceMatrix* out,
+                          double* npu_ms, std::string* error);
+  [[nodiscard]] bool HasRope(std::size_t head_dim) const noexcept {
+    return head_dim == 128 ? rope128_ready_ : head_dim == 64 && rope64_ready_;
+  }
   [[nodiscard]] bool HasRmsNorm() const noexcept { return rms_ready_; }
   [[nodiscard]] bool HasMul() const noexcept { return mul_ready_; }
   /// Other element-wise activations, each its own xclbin like GELU.
@@ -181,10 +190,11 @@ private:
     bool sum_ok{false};
   };
 
-  bool RunUnary(const char* kernel, const NpuDeviceMatrix& in,
-                NpuDeviceMatrix* out, double* npu_ms, std::string* error,
-                const hrx::bo* middle = nullptr,
-                const NpuDeviceMatrix* second = nullptr);
+  bool RunUnary(
+      const char* kernel, const NpuDeviceMatrix& in, NpuDeviceMatrix* out,
+      double* npu_ms, std::string* error, const hrx::bo* middle = nullptr,
+      const NpuDeviceMatrix* second = nullptr,
+      const std::vector<std::unique_ptr<hrx::ext::bo>>* per_chunk = nullptr);
   bool EnsureMatrix(std::size_t rows, std::size_t cols, NpuDeviceMatrix* m,
                     std::string* error);
   bool EnsureBuffer(std::unique_ptr<hrx::ext::bo>* bo, std::size_t bytes,
@@ -206,6 +216,9 @@ private:
   bool ln_ready_{false};
   bool ln_affine_ready_{false};
   bool rms_ready_{false};
+  bool rope128_ready_{false};
+  bool rope64_ready_{false};
+  std::vector<std::unique_ptr<hrx::ext::bo>> rope_angles_;
   bool mul_ready_{false};
   Family fams_[3] = {{"q8_1024x1024", 64, 60.0},
                      {"q8_1024x1024_m128", 128, 80.0},
