@@ -29,7 +29,12 @@ from aie.utils import config
 ELT_COLS, TILE, NELEM = 4, 1024, 262144
 ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
 OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64"]
-M64_OPS = [o + "_m64" for o in OPS]   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
+M64_OPS = [o + "_m64" for o in OPS]
+# decode attention (one query row; head_dim 128, 2 KV heads = 4 query heads per element-wise core): one variant per padded
+# context length (tokens), all with the K cache at token 0 and the V cache at token KV_TOK of one combined buffer
+ATTN_PADS = [256, 512, 1024, 2048, 4096]
+ATTN_VARIANTS = [f"attn_p{n}" for n in ATTN_PADS]
+KV_TOK = 4096   # first 64 rows (65536 elements) only: the element-wise cores run a quarter of the tiles
 GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4"]
 BLK = 256 * 1024  # elements of one device activation block (256 rows x 1024); K slices of a chunk are consecutive blocks
 HERE = Path(__file__).resolve().parent / "overlay"
@@ -58,8 +63,10 @@ def build(variant: str, m_blocks: int = 1):
     total_b_bytes = C * col_b_bytes
     is_gemm = variant in GEMM_VARIANTS
     is_m64 = variant in M64_OPS
-    op_code = 0 if is_gemm else OPS.index(variant.replace("_m64", ""))
-    elt_tiles = ND // 4 if is_m64 else ND   # tiles per element-wise core in this dispatch
+    is_attn = variant in ATTN_VARIANTS
+    NPAD = int(variant.split("_p")[1]) if is_attn else 0
+    op_code = 8 if is_attn else (0 if is_gemm else OPS.index(variant.replace("_m64", "")))
+    elt_tiles = NPAD // 4 if is_attn else (ND // 4 if is_m64 else ND)   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
     KS = int(variant[-1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
     PITCH = 4 * N_dim if variant in ("pitch4", "sum_pitch4") else N_dim
@@ -74,12 +81,17 @@ def build(variant: str, m_blocks: int = 1):
     k_rms = ExternalFunction("ovl_rms_rows", source_file=str(HERE / "ovl_rms_rows.cc"), arg_types=[tile_ty, tile_ty, i32, i32, f32], include_dirs=inc)
     k_rope = ExternalFunction("ovl_rope_rows", source_file=str(HERE / "ovl_rope_rows.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32, i32], include_dirs=inc)
     chunk = (NELEM // 4 if is_m64 else NELEM) // ELT_COLS
+    k_attn = ExternalFunction("ovl_attn_step", source_file=str(HERE / "ovl_attn_dec.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
 
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
     if is_gemm:
         A_ty = np.ndarray[((M * A_PITCH) if KS == 1 else KS * BLK,), np.dtype[bf16]]
         B_ty = np.ndarray[(KS * total_b_bytes,), np.dtype[np.uint8]]
         C_ty = np.ndarray[(M * PITCH,), np.dtype[bf16]]
+    elif is_attn:
+        A_ty = np.ndarray[(2 * BLK,), np.dtype[bf16]]
+        B_ty = np.ndarray[(2 * KV_TOK * 1024,), np.dtype[bf16]]
+        C_ty = np.ndarray[(2 * BLK,), np.dtype[bf16]]
     else:
         A_ty = B_ty = C_ty = np.ndarray[(NELEM,), np.dtype[bf16]]
 
@@ -137,46 +149,62 @@ def build(variant: str, m_blocks: int = 1):
         ebars = [WorkerRuntimeBarrier() for _ in range(ELT_COLS)]
         tmp = [Buffer(tile_ty, name=f"etmp_{i}") for i in range(ELT_COLS)]
 
-        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn, ebar):
+        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn, ebar, attn_fn):
             ebar.wait_for_value(1)   # op and tile count are written by the instruction stream of this dispatch
             nt_ = rtp[1]
             ebar.release_with_value(-1)
-            for _ in range_(nt_):
-                a = f1.acquire(1)
-                b = f2.acquire(1)
-                o = fo.acquire(1)
-                op = rtp[0]
-                with if_(op < 1) as i0:
-                    add_fn(a, b, o, TILE)
-                with else_(i0):
-                    with if_(op < 2) as i1:
-                        mul_fn(a, b, o, TILE)
-                    with else_(i1):
-                        with if_(op < 3) as i2:
-                            silu_fn(a, o, TILE)
-                        with else_(i2):
-                            with if_(op < 4) as i3:
-                                rms_fn(a, tm, TILE, 1, EPS)
-                                mul_fn(tm, b, o, TILE)
-                            with else_(i3):
-                                with if_(op < 5) as i4:
-                                    silu_fn(a, tm, TILE)
+            op0 = rtp[0]
+            with if_(op0 < 8) as isel:
+                for _ in range_(nt_):
+                    a = f1.acquire(1)
+                    b = f2.acquire(1)
+                    o = fo.acquire(1)
+                    op = rtp[0]
+                    with if_(op < 1) as i0:
+                        add_fn(a, b, o, TILE)
+                    with else_(i0):
+                        with if_(op < 2) as i1:
+                            mul_fn(a, b, o, TILE)
+                        with else_(i1):
+                            with if_(op < 3) as i2:
+                                silu_fn(a, o, TILE)
+                            with else_(i2):
+                                with if_(op < 4) as i3:
+                                    rms_fn(a, tm, TILE, 1, EPS)
                                     mul_fn(tm, b, o, TILE)
-                                with else_(i4):
-                                    with if_(op < 6) as i5:
-                                        rms_fn(a, tm, 128, 8, EPS)
+                                with else_(i3):
+                                    with if_(op < 5) as i4:
+                                        silu_fn(a, tm, TILE)
                                         mul_fn(tm, b, o, TILE)
-                                    with else_(i5):
-                                        with if_(op < 7) as i6:
-                                            rope_fn(a, b, o, 128, 8)
-                                        with else_(i6):
-                                            rope_fn(a, b, o, 64, 16)
+                                    with else_(i4):
+                                        with if_(op < 6) as i5:
+                                            rms_fn(a, tm, 128, 8, EPS)
+                                            mul_fn(tm, b, o, TILE)
+                                        with else_(i5):
+                                            with if_(op < 7) as i6:
+                                                rope_fn(a, b, o, 128, 8)
+                                            with else_(i6):
+                                                rope_fn(a, b, o, 64, 16)
+                    f1.release(1)
+                    f2.release(1)
+                    fo.release(1)
+            with else_(isel):
+                # decode attention: q object (with n_valid), then nt_ K / V objects, then the context object
+                qo = f1.acquire(1)
+                attn_fn(qo, qo, tm, 0)
                 f1.release(1)
-                f2.release(1)
+                for _ in range_(nt_):
+                    ko = f2.acquire(1)
+                    vo = f1.acquire(1)
+                    attn_fn(ko, vo, tm, 1)
+                    f2.release(1)
+                    f1.release(1)
+                oo = fo.acquire(1)
+                attn_fn(tm, tm, oo, 2)
                 fo.release(1)
 
         workers += [
-            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope, ebars[i]], tile=Tile(C + i, 2))
+            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope, ebars[i], k_attn], tile=Tile(C + i, 2), stack_size=4096)
             for i in range(ELT_COLS)
         ]
 
@@ -249,6 +277,19 @@ def build(variant: str, m_blocks: int = 1):
                         row_off = pr * (2 * MT)
                         tap_c = TensorAccessPattern([M * PITCH], row_off * PITCH + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * PITCH, PITCH, 1])
                         chs[c * 2 + pr].drain(C_t, tap=tap_c, wait=True, group=tg)
+            elif is_attn:
+                for i in range(ELT_COLS):
+                    qtap = TensorAccessPattern([2 * BLK], (i // 2) * BLK + (i % 2) * 512, [1, 1, 2, 512], [0, 0, 1024, 1])
+                    vtap = TensorAccessPattern([2 * KV_TOK * 1024], KV_TOK * 1024 + i * 256, [1, NPAD // 4, 4, 256], [0, 4096, 1024, 1])
+                    ktap = TensorAccessPattern([2 * KV_TOK * 1024], i * 256, [1, NPAD // 4, 4, 256], [0, 4096, 1024, 1])
+                    e1s[i].fill(A_t, qtap, group=tg)
+                    e1s[i].fill(B_t, vtap, group=tg)
+                    e2s[i].fill(B_t, ktap, group=tg)
+                otap = [TensorAccessPattern([2 * BLK], (i // 2) * BLK + (i % 2) * 512, [1, 1, 1, 1024], [0, 0, 0, 1]) for i in range(ELT_COLS)]
+                # a column writes 1024 elements, the second half of an even column overlaps the first half of the
+                # next (odd) one: the odd columns drain after the even ones are complete
+                for i in range(0, ELT_COLS, 2):
+                    eos[i].drain(C_t, otap[i], wait=True, group=tg)
             else:
                 for i in range(ELT_COLS):
                     e1s[i].fill(A_t, etaps[i], group=tg)
@@ -256,6 +297,11 @@ def build(variant: str, m_blocks: int = 1):
                 for i in range(ELT_COLS):
                     eos[i].drain(C_t, etaps[i], wait=True, group=tg)
             tg.finish()
+            if is_attn:
+                tg2 = TaskGroup()
+                for i in range(1, ELT_COLS, 2):
+                    eos[i].drain(C_t, otap[i], wait=True, group=tg2)
+                tg2.finish()
 
         rt = Runtime(seq, [A_ty, B_ty, C_ty, *a_hdls, *b_hdls, *c_hdls, *e1h, *e2h, *eoh])
         return Program(DEV, rt, workers=workers).resolve_program()
@@ -332,6 +378,10 @@ def main():
                 print(f"   vs slice {sl} alone: cos={float((got * r1).sum() / np.sqrt((got ** 2).sum() * (r1 ** 2).sum())):.4f}  norm got {np.linalg.norm(got):.2f} ref {np.linalg.norm(ref):.2f} slice {np.linalg.norm(r1):.2f}", flush=True)
         shutil.copyfile(hdl.insts_path, out / f"ovl_{gv}.insts.bin")
         print(f"{gv}: xclbin_sha={shas[gv]}", flush=True)
+    if only == 'attn':
+        for npad in ATTN_PADS:
+            attn_test(rng, out, n_valid=npad - 37, npad=npad)
+        return
     # element-wise variants
     X = rng.normal(0, 1.5, NELEM).astype(bf16)
     Y = rng.normal(0, 1.0, NELEM).astype(bf16)
@@ -351,6 +401,44 @@ def main():
         shas[name] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
         shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
         print(f"{name}: cos={cs:.5f} xclbin_sha={shas[name]}", flush=True)
+
+
+def attn_test(rng, out, n_valid=200, npad=256):
+    name = f"attn_p{npad}"
+    q = rng.normal(0, 1.0, (16, 128)).astype(bf16)
+    Kc = rng.normal(0, 1.0, (KV_TOK, 8, 128)).astype(bf16)   # rows beyond n_valid are garbage that must be masked
+    Vc = rng.normal(0, 1.0, (KV_TOK, 8, 128)).astype(bf16)
+    Kc[n_valid:] = rng.normal(0, 6.0, Kc[n_valid:].shape).astype(bf16)
+    A = np.zeros(2 * BLK, dtype=np.float32).astype(bf16)
+    for c in range(4):
+        base = (c // 2) * BLK
+        A[base + (c % 2) * 512: base + (c % 2) * 512 + 512] = q[4 * c:4 * c + 4].reshape(-1)
+        idx = base + 1024 + (c % 2) * 512
+        u = A.view(np.uint16)
+        u[idx] = n_valid & 0xFFFF
+        u[idx + 1] = n_valid >> 16
+    B = np.zeros(2 * KV_TOK * 1024, dtype=np.float32).astype(bf16)
+    B[:KV_TOK * 1024] = Kc.reshape(-1)
+    B[KV_TOK * 1024:] = Vc.reshape(-1)
+    Ad, Bd = iron.tensor(A, dtype=bf16), iron.tensor(B, dtype=bf16)
+    Cd = iron.zeros(2 * BLK, dtype=bf16)
+    hdl, _ = build(name, 1)(Ad, Bd, Cd)
+    got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32)
+    ref = np.zeros((16, 128), dtype=np.float32)
+    for h in range(16):
+        kv = h // 2
+        sc = Kc[:n_valid, kv].astype(np.float32) @ q[h].astype(np.float32) / np.sqrt(128.0)
+        p = np.exp(sc - sc.max()); p /= p.sum()
+        ref[h] = p @ Vc[:n_valid, kv].astype(np.float32)
+    res = np.zeros((16, 128), dtype=np.float32)
+    for c in range(4):
+        for hh in range(4):
+            o0 = (c // 2) * BLK + (c % 2) * 512 + hh * 128
+            res[4 * c + hh] = got[o0:o0 + 128]
+    cs = float((res * ref).sum() / np.sqrt((res ** 2).sum() * (ref ** 2).sum()))
+    per = [float((res[h] * ref[h]).sum() / np.sqrt((res[h] ** 2).sum() * (ref[h] ** 2).sum())) for h in range(16)]
+    print(f"{name}: n={n_valid} cos={cs:.5f} min head cos={min(per):.5f} maxabs err={np.abs(res - ref).max():.4f}", flush=True)
+    shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
 
 
 if __name__ == "__main__":

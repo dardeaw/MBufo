@@ -373,6 +373,15 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
               n.substr(0, n.size() - suffix.size()) + "_m64", xcl, ins, error))
         return false;
     }
+    // decode attention (one query row), one variant per padded context length
+    for (const char* pad : {"256", "512", "1024", "2048", "4096"}) {
+      const std::string name = std::string("attn_p") + pad;
+      const std::string ins = std::string(od) + "/ovl_" + name + ".insts.bin";
+      if (!std::filesystem::exists(ins))
+        continue;
+      if (!session_->LoadIronKernel(name, xcl, ins, error))
+        return false;
+    }
     overlay_dummy_ = session_->AllocBo(4096, error);
     if (!overlay_dummy_)
       return false;
