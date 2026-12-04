@@ -871,7 +871,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     std::size_t copied = 0;
     const auto add = [&](DeviceTensor& t) {
       if (t.type != core::GgmlType::kQ8_0 || t.data == nullptr ||
-          t.cols % 32 != 0 || std::size_t{t.rows} * t.cols < kMinElements) {
+          t.cols % 32 != 0 ||
+          (std::size_t{t.rows} * t.cols < kMinElements && t.cols < 8192)) {
         return;
       }
       const std::size_t blocks = std::size_t{t.rows} * t.cols / 32;
@@ -895,6 +896,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       add(l.ssm_out);
       add(l.attn_qkv);
       add(l.attn_out);
+      add(l.hc_attn.down);
+      add(l.hc_attn.inject);
+      add(l.hc_ffn.down);
+      add(l.hc_ffn.inject);
     }
     const char* out_q5_flag = std::getenv("MBUFO_DECODE_OUTPUT_Q5");
     if (q5_on && (out_q5_flag == nullptr || out_q5_flag[0] != '0') &&
