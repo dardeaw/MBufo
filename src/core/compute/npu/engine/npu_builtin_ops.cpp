@@ -537,6 +537,43 @@ private:
   NpuDeviceMatrix kc_, vc_;
 };
 
+/// Mean pooling over the rows (device column-sum kernel); the pooled row is
+/// read back as the program output.
+class NpuMeanPoolBoundary final : public INpuOp {
+public:
+  OpKind kind() const noexcept override { return OpKind::kPool; }
+  Device device() const noexcept override { return Device::kNpu; }
+  std::string_view package() const noexcept override { return "colsum"; }
+  bool Prepare(const OpSpec&, OpPrepareContext& ctx, std::string* e) override {
+    rt_ = dynamic_cast<HrxNpuRuntime*>(ctx.runtime);
+    return (rt_ != nullptr && rt_->gemm()->HasMeanRows()) ||
+           Fail(e, "the mean-pool kernel is not available");
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = ctx.tensors->Get(s.in[0]);
+    if (x == nullptr || x->rows == 0 || x->cols != 1024)
+      return Fail(e, "mean pool: input missing or not 1024 wide");
+    const auto m = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
+    NpuDeviceMatrix out;
+    double ms = 0;
+    if (!rt_->gemm()->MeanRows(m.get(), x->rows, &out, &ms, e))
+      return false;
+    std::vector<float> row(1024);
+    rt_->gemm()->DownloadRows(out, 0, 1, row.data());
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = 1;
+    o->cols = 1024;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(row);
+    return true;
+  }
+  void Release() override {}
+
+private:
+  HrxNpuRuntime* rt_{nullptr};
+};
+
 /// The index of the largest element of a one-row device matrix, computed on the
 /// device; the result is a one-element host tensor holding the token id (the
 /// program's output boundary reads 16 bytes).
@@ -1086,7 +1123,7 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                 [](const OpSpec& sp) -> std::unique_ptr<INpuOp> {
                   const int mode = static_cast<int>(sp.Attr("mode"));
                   if (mode == 1)
-                    return nullptr;  // mean pooling: no kernel yet
+                    return std::make_unique<NpuMeanPoolBoundary>();
                   if (mode == 3)
                     return std::make_unique<NpuLastRowOp>();
                   return std::make_unique<NpuRowPoolBoundary>(mode == 2);
