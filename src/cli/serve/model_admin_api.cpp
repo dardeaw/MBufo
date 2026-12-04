@@ -256,7 +256,7 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
                          hay.find("gemma4") != std::string::npos;
   const bool is_glimmer = hay.find("muse-glimmer") != std::string::npos ||
                           hay.find("glimmer") != std::string::npos;
-  const bool is_qwen38 = hay.find("qwen3.8") != std::string::npos;
+  const bool is_qwen38 = hay.find("qwen3.8") != std::string::npos || hay.find("qwen4") != std::string::npos;
   const bool is_inkling = hay.find("inkling") != std::string::npos;
 
   if (has_mmproj || is_gemma4 || is_glimmer || is_qwen38 || is_inkling ||

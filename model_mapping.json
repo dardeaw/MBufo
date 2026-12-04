@@ -96,6 +96,85 @@
       "default_subdir": "qwen3.8-flash-next"
     },
     {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4 35B-A3B",
+      "task": "chat",
+      "params": "35B-A3B MoE",
+      "engine": "qwen38_flash_next",
+      "format": "gguf",
+      "match": {
+        "gguf_arch": [
+          "qwen4exp"
+        ],
+        "filename_patterns": [
+          "*Qwen4-35B-A3B*",
+          "*Qwen4-35B*"
+        ]
+      },
+      "huggingface": {
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "repos": [
+          "unsloth/Qwen4-35B-A3B-GGUF"
+        ],
+        "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
+        "is_search_url": false
+      },
+      "quant_formats": {
+        "dense_attention": [
+          "Q8_0",
+          "Q6_K",
+          "ROCmFP4",
+          "ROCmFP4_FAST",
+          "MXFP4",
+          "F16",
+          "BF16",
+          "F32",
+          "Q4_K",
+          "Q5_K",
+          "Q4_0",
+          "Q4_1",
+          "Q5_0",
+          "Q2_K",
+          "Q3_K",
+          "IQ4_XS",
+          "IQ4_NL"
+        ],
+        "routed_experts": [
+          "ROCmFP4_FAST",
+          "MXFP4",
+          "Q4_K",
+          "Q5_K",
+          "Q6_K",
+          "Q5_1",
+          "Q8_0",
+          "Q4_0",
+          "Q3_K",
+          "Q2_K",
+          "IQ4_XS"
+        ],
+        "recommended": "UD-Q4_K_XL"
+      },
+      "supported_backends": [
+        "gpu_hip"
+      ],
+      "recommended_backend": "gpu_hip",
+      "speculative": [
+        "mtp"
+      ],
+      "kv_cache": [
+        "q8",
+        "f16",
+        "k8v4",
+        "k4v4"
+      ],
+      "http_routes": [
+        "/v1/chat/completions",
+        "/v1/messages"
+      ],
+      "status": "production",
+      "default_subdir": "qwen4-35b-a3b"
+    },
+    {
       "id": "qwen3.8-27b",
       "name": "Qwen3.8 27B",
       "task": "chat",
