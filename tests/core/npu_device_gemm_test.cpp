@@ -423,7 +423,8 @@ int main() {
       ++failures;
   }
   // Cross-slice RMSNorm: rows spanning 2 or 3 slices of the device layout.
-  for (const std::size_t C : {std::size_t(2048), std::size_t(3072)}) {
+  for (const std::size_t C :
+       {std::size_t(2048), std::size_t(3072), std::size_t(4096)}) {
     if (!dev.HasRmsNorm(C))
       continue;
     const std::size_t M = 300;
