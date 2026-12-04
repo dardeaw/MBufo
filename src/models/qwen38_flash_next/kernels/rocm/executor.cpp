@@ -2116,8 +2116,8 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
   const bool same_shape = a.type == b.type && a.rows == b.rows &&
                           a.cols == b.cols && a.experts == b.experts;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
-      (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-       a.type == GgmlType::kQ8_0)) {
+      (a.type == GgmlType::kQ4_0 || a.type == GgmlType::kQ4_K ||
+       a.type == GgmlType::kQ5_K || a.type == GgmlType::kQ8_0)) {
     // The shared expert quantized the same rows (or their producer did).
     const void* ready = ReadyQ8(x, n_tokens, a.cols);
     if ((ready != nullptr
@@ -2269,14 +2269,14 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                       c.hidden_size <= model_->max_half_cols();
   const bool fused_projection =
       xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
-      c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+      c.hidden_size % 64 == 0 && c.hc_low_rank % 64 == 0 &&
       m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
                        reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                       stream_)) {
+                       stream_, c.hc_low_rank, c.HcDim())) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
@@ -3370,7 +3370,8 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const bool down_kquant = l.ffn_down_exps.type == GgmlType::kQ4_K ||
                            l.ffn_down_exps.type == GgmlType::kQ5_K;
   return ExpertMatrixRows(n_tokens) &&
-         (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+         (l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
+          l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K ||
           l.ffn_gate_exps.type == GgmlType::kMXFP4 ||
           l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST) &&
@@ -3478,7 +3479,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // Prefill pairs the gate/up projections and applies SwiGLU without
     // materializing the gate; decode-time batches keep separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
-    const WeightType gate_type = l.ffn_gate_exps.type == GgmlType::kQ5_K
+    const WeightType gate_type = l.ffn_gate_exps.type == GgmlType::kQ4_0
+                                     ? WeightType::kQ4_0
+                                 : l.ffn_gate_exps.type == GgmlType::kQ5_K
                                      ? WeightType::kQ5_K
                                  : l.ffn_gate_exps.type == GgmlType::kMXFP4
                                      ? WeightType::kMXFP4
@@ -3496,7 +3499,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const std::uint32_t gate_tile_rows = wide_gate ? 64 : routed_tile_rows_;
     const bool gated_ok =
         wide_gate &&
-                (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+                (l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
+                 l.ffn_gate_exps.type == GgmlType::kQ4_K ||
                  l.ffn_gate_exps.type == GgmlType::kQ5_K)
             ? RoutedGatedF16Gemm(
                   l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,
