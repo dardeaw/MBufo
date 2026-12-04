@@ -773,7 +773,9 @@ int QwenDecode(const std::string& gguf) {
   // exceed the device buffer budget; with MBUFO_NPU_WEIGHT_BUDGET_MIB set
   // (weight streaming) MBUFO_DECODE_LAYERS=0 runs all 28.
   const char* ly = std::getenv("MBUFO_DECODE_LAYERS");
-  engine.EnableDecoder(512, ly != nullptr ? std::strtoul(ly, nullptr, 10) : 8);
+  const char* cx = std::getenv("MBUFO_DECODE_CTX");  // max context (default 512)
+  engine.EnableDecoder(cx != nullptr ? std::strtoul(cx, nullptr, 10) : 512,
+                       ly != nullptr ? std::strtoul(ly, nullptr, 10) : 8);
   if (!engine.valid() || !engine.Load(args, &err)) {
     std::cerr << "engine load failed: "
               << (engine.valid() ? err : engine.load_error()) << "\n";
@@ -781,6 +783,11 @@ int QwenDecode(const std::string& gguf) {
   }
   std::printf("[qwen-decode] NPU-only load: ACCEPTED\n");
   auto ids = host->tokenizer().Encode(kTexts[2]);
+  if (const char* rp = std::getenv("MBUFO_DECODE_REPEAT")) {  // longer prompt
+    const auto one_copy = ids;
+    for (unsigned r = 1, e = std::strtoul(rp, nullptr, 10); r < e; ++r)
+      ids.insert(ids.end(), one_copy.begin(), one_copy.end());
+  }
   const std::size_t n = ids.size();
   auto argmax = [](const std::vector<float>& v) {
     return static_cast<std::uint32_t>(std::max_element(v.begin(), v.end()) -
