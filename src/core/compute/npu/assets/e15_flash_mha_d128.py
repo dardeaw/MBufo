@@ -15,6 +15,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 FLASH = HERE / "flash_mha"
 D = int(os.environ.get("FLASH_D", "128"))
+CAUSAL = os.environ.get("FLASH_CAUSAL") == "1"  # lower-triangular mask (Qwen3 decoders)
 
 
 def kernel_tree(dst: Path, tag: int = 0) -> Path:
@@ -34,7 +35,7 @@ def kernel_tree(dst: Path, tag: int = 0) -> Path:
         if f.name != "mha.cc":
             os.symlink(f, root / "linalg" / f.name)
     text = (FLASH / "mha_d128.cc").read_text()
-    (root / "linalg" / "mha.cc").write_text(f"#define MHA_BUILD_TAG {tag}\n" + text)
+    (root / "linalg" / "mha.cc").write_text(("#define MHA_CAUSAL 1\n" if CAUSAL else "") + f"#define MHA_BUILD_TAG {tag}\n" + text)
     return dst
 
 
@@ -140,6 +141,8 @@ def main():
         k32 = Kk[h // (H // kv)].astype(np.float32)
         v32 = V[h // (H // kv)].astype(np.float32)
         s = Q[h].astype(np.float32) @ k32.T / np.sqrt(d)
+        if CAUSAL:
+            s = np.where(np.tril(np.ones_like(s)) > 0, s, -1e30)
         p = np.exp(s - s.max(1, keepdims=True)); p /= p.sum(1, keepdims=True)
         ref = p @ v32
         cs.append(float(np.dot(ref.ravel(), got[h].ravel()) / (np.linalg.norm(ref) * np.linalg.norm(got[h]))))

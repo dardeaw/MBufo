@@ -49,13 +49,22 @@ void ZeroRows(const NpuDeviceMatrix& m, std::size_t from, std::size_t to) {
 }  // namespace
 
 NpuDeviceFlash::NpuDeviceFlash(HrxSession* session, std::string dir,
-                               std::size_t head_dim)
-    : session_(session), dir_(std::move(dir)), d_(head_dim) {
+                               std::size_t head_dim, bool causal,
+                               std::size_t kv_heads)
+    : session_(session),
+      dir_(std::move(dir)),
+      d_(head_dim),
+      causal_(causal),
+      kv_heads_(kv_heads) {
   std::error_code ec;
   if (!std::filesystem::is_directory(dir_, ec))
     return;
-  const std::string fmt =
-      "flash_dev_d" + std::to_string(d_) + "_h%lu_p%lu.%15s";
+  const std::string prefix =
+      std::string(causal_ ? "flash_devc_d" : "flash_dev_d") +
+      std::to_string(d_);
+  const std::string kvpart =
+      kv_heads_ != 0 ? "_k" + std::to_string(kv_heads_) : std::string();
+  const std::string fmt = prefix + "_h%lu" + kvpart + "_p%lu.%15s";
   for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
     const std::string name = entry.path().filename().string();
     unsigned long heads = 0, pad = 0;
@@ -64,8 +73,8 @@ NpuDeviceFlash::NpuDeviceFlash(HrxSession* session, std::string dir,
         std::string(tail) != "xclbin" || pad % kPadUnit != 0)
       continue;
     Bundle b;
-    b.stem = dir_ + "/flash_dev_d" + std::to_string(d_) + "_h" +
-             std::to_string(heads) + "_p" + std::to_string(pad);
+    b.stem = dir_ + "/" + prefix + "_h" + std::to_string(heads) + kvpart +
+             "_p" + std::to_string(pad);
     std::ifstream pf(b.stem + ".patch");
     if (!pf || !std::filesystem::exists(b.stem + ".insts.bin", ec))
       continue;
@@ -139,18 +148,20 @@ bool NpuDeviceFlash::Run(const NpuDeviceMatrix& q, const NpuDeviceMatrix& k,
   const auto it = bundles_.find({heads, pad});
   if (session_ == nullptr || it == bundles_.end())
     return Fail(error, "device flash: no kernel for this shape");
-  if (q.cols != heads * d_ || k.cols != q.cols || v.cols != q.cols ||
+  const std::size_t kv_cols = (kv_heads_ != 0 ? kv_heads_ : heads) * d_;
+  if (q.cols != heads * d_ || k.cols != kv_cols || v.cols != kv_cols ||
       ctx->bo == nullptr || ctx->cols != q.cols)
     return Fail(error,
                 "device flash: matrix shapes do not match heads * head_dim");
-  const std::size_t need = pad * q.cols_pad * sizeof(std::uint16_t);
   for (const NpuDeviceMatrix* m :
        {&q, &k, &v, static_cast<const NpuDeviceMatrix*>(ctx)}) {
+    const std::size_t need = pad * m->cols_pad * sizeof(std::uint16_t);
     if (m->bo == nullptr || m->bo->size_ < need)
       return Fail(
           error,
           "device flash: a matrix buffer is smaller than the padded length");
   }
+  ZeroRows(q, n, pad);
   ZeroRows(k, n, pad);
   ZeroRows(v, n, pad);
   if (!EnsureKernel(it->second, n, q, k, v, ctx, error))
