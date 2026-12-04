@@ -199,7 +199,7 @@ Notes:
 
 - Inkling-2-Mini (UD-Q4_K_M, h6, speculative decoding off, MBufo through its HTTP server): prefill 1,325 tok/s at 2K tokens and 1,053 tok/s at 23K tokens; decode 31.6 tok/s at 2K context. This llama.cpp build cannot load the model's looped architecture, so there is no llama.cpp reference.
 
-- Qwen4-35B-A3B (`UD-Q4_K_XL` / `UD-Q4_K_M`, speculative decoding off, blocked-Q8 KV, MBufo through its HTTP server): 2K prefill **1,842 / 2,301 tok/s** and 2K decode **49.6 / 54.9 tok/s**. `llama.cpp 5d9e5ac30` does not support the `qwen4exp` architecture (`llama_bench: error: failed to load model`), so there is no llama.cpp reference.
+- Qwen4-35B-A3B (`UD-Q4_K_XL` / `UD-Q4_K_M`, speculative decoding off, blocked-Q8 KV, MBufo through its HTTP server): 2K prefill **1,940 / 2,493 tok/s** and 2K decode **53.7 / 58.0 tok/s**. `llama.cpp 5d9e5ac30` does not support the `qwen4exp` architecture (`llama_bench: error: failed to load model`), so there is no llama.cpp reference.
 
 - EmbeddingGemma 2 (BF16, text path; `tools/convert/embeddinggemma2_to_gguf.py`) is not supported by llama.cpp, so there is no llama.cpp reference. MBufo's vectors match an independent PyTorch implementation (cosine 1.000000 on six texts of 4 to 908 tokens). Through the HTTP server a request takes about 10 ms for 15 to 23 tokens and 76 ms for 908 tokens (11.9K tok/s); the PyTorch implementation on this node's 32 CPU threads (FP32) needs 24.7 ms for 13 tokens and 364 ms for 908 tokens, because PyTorch with ROCm does not run on this machine.
 
