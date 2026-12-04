@@ -3,6 +3,14 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.44.1 (2026-12-04)
+
+### Admin VRAM Estimate & UI
+- **Exclude SSD-streamed PLE table from VRAM estimate** (`src/cli/serve/model_admin_api.cpp`):
+  - `EstimateResidentBytes()` now parses GGUF shard headers to subtract `per_layer_token_embd.weight` (which `NgramTable` streams from NVMe SSD rather than pinning in GPU VRAM).
+- **Display estimated VRAM in Admin UI** (`src/cli/serve/model_admin_ui.hpp`):
+  - Catalog cards, loaded model badges, memory bar, and hover gate now prefer `estimated_resident_mib` (actual GPU VRAM estimate) over raw `file_size_mib`.
+
 ## v0.44.0 (2026-12-04)
 
 ### Qwen4-35B-A3B (`qwen4exp`) Support & Admin Card
