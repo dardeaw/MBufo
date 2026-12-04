@@ -134,9 +134,11 @@ struct QwenImageContext final : TextPromptContext {
 };
 
 tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
-                                                  std::uint32_t max_context) {
+                                                  std::uint32_t max_context,
+                                                  bool qwen4_reasoning = false) {
   auto options = tokenization::ResolveQwenChatOptions(request.reasoning,
                                                       request.add_vision_id);
+  options.qwen4_reasoning = qwen4_reasoning;
   // mbufo #285: the rendered prompt may be as long as the context can hold.
   options.max_output_bytes =
       tokenization::RenderedPromptBoundBytes(max_context);
@@ -146,8 +148,9 @@ tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
 std::optional<std::size_t> CountQwenPromptTokens(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
-  const auto options = QwenChatOptions(request, max_context);
+    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
+    bool qwen4_reasoning = false) {
+  const auto options = QwenChatOptions(request, max_context, qwen4_reasoning);
   const auto tools =
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
@@ -175,10 +178,11 @@ std::optional<std::size_t> CountQwenPromptTokens(
 TextPreparedPrompt PrepareQwenPrompt(
     const ChatRequest& request, const tokenization::QwenTokenizer& tokenizer,
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder,
-    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache) {
+    std::uint32_t max_context, models::qwen::vision::ImageCache& image_cache,
+    bool qwen4_reasoning = false) {
   const bool has_images = std::ranges::any_of(
       request.messages, [](const auto& m) { return !m.images.empty(); });
-  const auto options = QwenChatOptions(request, max_context);
+  const auto options = QwenChatOptions(request, max_context, qwen4_reasoning);
   auto prompt = std::make_shared<models::qwen::vision::Prompt>(
       models::qwen::vision::Prepare(
           tokenizer, request.messages,
@@ -2840,9 +2844,17 @@ public:
     return static_cast<std::uint32_t>(model_->tokenizer().GetVocabSize());
   }
 
+  [[nodiscard]] bool IsQwen4() const noexcept {
+    const auto& c = model_->config();
+    return c.num_layers == 40 && c.hidden_size == 2048;
+  }
+
   // llama.cpp's Qwen3-Coder format forces "\n</think>" and also ends
-  // reasoning at a tool call.
+  // reasoning at a tool call; Qwen4 uses compact "</think>".
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    if (IsQwen4()) {
+      return {"<think>", "</think>", {"</think>", "<tool_call>"}};
+    }
     return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
   }
 
@@ -2858,21 +2870,21 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
-        QwenChatOptions(request, max_context_));
+        QwenChatOptions(request, max_context_, IsQwen4()));
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
     return PrepareQwenPrompt(request, model_->tokenizer(),
                              model_->VisionEncoder(), max_context_,
-                             image_cache_);
+                             image_cache_, IsQwen4());
   }
 
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
     return CountQwenPromptTokens(request, model_->tokenizer(),
                                  model_->VisionEncoder(), max_context_,
-                                 image_cache_);
+                                 image_cache_, IsQwen4());
   }
 
   void SetPromptContext(

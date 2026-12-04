@@ -79,6 +79,11 @@ bool IsQwen38ReasoningTemplate(std::string_view value) {
          hash == QwenChatTemplate::UnslothArtifactTemplateSha256();
 }
 
+bool IsQwen4ReasoningTemplate(std::string_view value) {
+  return value.find("Qwen4") != std::string_view::npos &&
+         value.find("{{- '</think>' -}}") != std::string_view::npos;
+}
+
 bool IsQwen38Artifact(const core::GgufReader& reader) {
   const auto name = reader.GetMetadataString("general.name");
   if (name.has_value() && name->find("Qwen3.8") != std::string_view::npos) {
@@ -554,6 +559,8 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateFromGguf(
   }
   const Profile profile = IsQwen38ReasoningTemplate(*template_str)
                               ? Profile::kQwen38Reasoning
+                          : IsQwen4ReasoningTemplate(*template_str)
+                              ? Profile::kQwen4Reasoning
                               : Profile::kLegacyChatMl;
   if (IsQwen38Artifact(reader) && profile != Profile::kQwen38Reasoning) {
     if (error_msg != nullptr) {
@@ -585,8 +592,9 @@ std::unique_ptr<QwenChatTemplate> QwenChatTemplate::CreateDefault(
   }
   return std::unique_ptr<QwenChatTemplate>(new QwenChatTemplate(
       std::string(raw_template), TemplateSha256(raw_template),
-      IsQwen38ReasoningTemplate(raw_template) ? Profile::kQwen38Reasoning
-                                              : Profile::kLegacyChatMl));
+      IsQwen38ReasoningTemplate(raw_template)  ? Profile::kQwen38Reasoning
+      : IsQwen4ReasoningTemplate(raw_template) ? Profile::kQwen4Reasoning
+                                               : Profile::kLegacyChatMl));
 }
 
 std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
@@ -595,6 +603,8 @@ std::string_view QwenChatTemplate::GetTemplateId() const noexcept {
       return "qwen-chatml-compiled-v1";
     case Profile::kQwen38Reasoning:
       return "qwen38-reasoning-compiled-v3";
+    case Profile::kQwen4Reasoning:
+      return "qwen4-reasoning-compiled-v1";
   }
   return "qwen-chatml-compiled-v1";
 }
@@ -804,9 +814,15 @@ std::optional<std::string> QwenChatTemplate::Render(
     const std::string_view thought = Trim(msg.thought);
     if (msg.role == ChatRole::kAssistant &&
         (options.preserve_thinking || message_index > last_user_index)) {
-      output.append("<think>\n");
-      AppendContent(output, content_spans, thought);
-      output.append("\n</think>\n\n");
+      if (options.qwen4_reasoning) {
+        output.append("<think>");
+        AppendContent(output, content_spans, thought);
+        output.append("</think>");
+      } else {
+        output.append("<think>\n");
+        AppendContent(output, content_spans, thought);
+        output.append("\n</think>\n\n");
+      }
     }
 
     const bool has_content = AppendMessageContent(
@@ -831,8 +847,24 @@ std::optional<std::string> QwenChatTemplate::Render(
   if (stable_prefix_bytes != nullptr)
     *stable_prefix_bytes = std::min(mutable_reasoning.value_or(output.size()),
                                     final_user_start.value_or(output.size()));
-  if (options.add_generation_prompt)
-    output.append(GenerationPrompt(options.enable_thinking));
+  if (options.add_generation_prompt) {
+    if (options.qwen4_reasoning) {
+      static constexpr std::string_view kQwen4Thinking = "assistant\n<think>";
+      static constexpr std::string_view kQwen4Answered =
+          "assistant\n<think></think>";
+      static constexpr auto kQwen4ThinkingPrompt =
+          ConcatControlText<kImStart, kQwen4Thinking>();
+      static constexpr auto kQwen4AnsweredPrompt =
+          ConcatControlText<kImStart, kQwen4Answered>();
+      if (options.enable_thinking) {
+        output.append(kQwen4ThinkingPrompt.data(), kQwen4ThinkingPrompt.size());
+      } else {
+        output.append(kQwen4AnsweredPrompt.data(), kQwen4AnsweredPrompt.size());
+      }
+    } else {
+      output.append(GenerationPrompt(options.enable_thinking));
+    }
+  }
 
   if (output.size() > options.max_output_bytes) {
     if (error_msg != nullptr) {
