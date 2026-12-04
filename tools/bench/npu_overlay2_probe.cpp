@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
           inv = 1.0f / std::sqrt(float(ss / 1024) + 1e-6f);
           cached_row = row;
         }
-        r = x * inv;
+        r = x * inv * fb[i % 1024];  // weighted: b carries the weight row
       }
       const float g = FromBf(pc[i]);
       dot += double(r) * g;
@@ -175,6 +175,37 @@ int main(int argc, char** argv) {
   bench("stock gemm only", {stg}, 100);
   bench("overlay gemm,silu,mul,gemm,add (1 image)",
         {ovg, step("silu"), step("mul"), ovg, step("add")}, 100);
+
+  // Chain length sweep: is the ~0.1 ms per dispatch host-side (one chain per dispatch) or hardware-side?
+  auto chain_bench = [&](const char* label, const Step& st, std::size_t n) {
+    std::vector<Step> chain(n, st);
+    for (int i = 0; i < 3; ++i)
+      if (!s->RunKernelChain(chain, &err)) return;
+    const int iters = 50;
+    const auto t0 = Clock::now();
+    for (int i = 0; i < iters; ++i)
+      if (!s->RunKernelChain(chain, &err)) return;
+    const double ms = Ms(t0) / iters;
+    std::printf("%-26s chain of %3zu: %.3f ms per chain, %.1f us per dispatch\n",
+                label, n, ms, ms * 1000.0 / n);
+  };
+  for (std::size_t n : {1, 2, 4, 8, 16, 32, 64}) chain_bench("overlay gemm", ovg, n);
+  for (std::size_t n : {1, 4, 16, 64}) chain_bench("overlay silu", step("silu"), n);
+  for (std::size_t n : {1, 4, 16, 64}) chain_bench("overlay add", step("add"), n);
+  {
+    std::vector<Step> mix;
+    for (int i = 0; i < 16; ++i) {
+      mix.push_back(ovg);
+      mix.push_back(step("silu"));
+      mix.push_back(step("mul"));
+      mix.push_back(step("rms"));
+    }
+    for (int i = 0; i < 3; ++i) (void)s->RunKernelChain(mix, &err);
+    const auto t0 = Clock::now();
+    for (int i = 0; i < 50; ++i) (void)s->RunKernelChain(mix, &err);
+    const double ms = Ms(t0) / 50;
+    std::printf("overlay mixed chain of %zu: %.3f ms, %.1f us per dispatch\n", mix.size(), ms, ms * 1000.0 / mix.size());
+  }
   const char* sep[3] = {"gelu_bf16_262144", "mul_bf16_262144",
                         "add_bf16_262144"};
   for (const char* n : sep)
