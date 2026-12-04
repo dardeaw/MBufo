@@ -1,5 +1,8 @@
 #include "src/core/compute/npu/engine/qwen3_embedding_engine.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 #include "src/core/compute/npu/npu_op_graph.hpp"
 
 namespace mbufo::core::npu::engine {
@@ -170,6 +173,71 @@ bool Qwen3EmbeddingEngine::StepToken(std::span<const std::uint32_t> ids,
   return true;
 }
 
+std::uint32_t Qwen3EmbeddingEngine::PickFromTopK(const std::uint32_t* idx,
+                                                 const float* val,
+                                                 std::size_t n,
+                                                 const SampleParams& p) {
+  n = std::min<std::size_t>({n, p.top_k == 0 ? n : p.top_k, 64});
+  if (n == 0)
+    return 0;
+  if (p.temperature <= 0.f || n == 1)
+    return idx[0];
+  std::vector<double> w(n);
+  double sum = 0;
+  for (std::size_t j = 0; j < n; ++j) {
+    w[j] = std::exp((double(val[j]) - double(val[0])) / p.temperature);
+    sum += w[j];
+  }
+  // top-p: smallest prefix whose probability mass reaches top_p
+  std::size_t keep = n;
+  double acc = 0;
+  for (std::size_t j = 0; j < n; ++j) {
+    acc += w[j] / sum;
+    if (acc >= p.top_p) {
+      keep = j + 1;
+      break;
+    }
+  }
+  double kept = 0;
+  for (std::size_t j = 0; j < keep; ++j)
+    kept += w[j];
+  double r = std::clamp(p.uniform, 0.0, 0.9999999999) * kept;
+  for (std::size_t j = 0; j < keep; ++j) {
+    r -= w[j];
+    if (r < 0)
+      return idx[j];
+  }
+  return idx[keep - 1];
+}
+
+bool Qwen3EmbeddingEngine::StepSample(std::span<const std::uint32_t> ids,
+                                      std::size_t pos0, const SampleParams& p,
+                                      std::uint32_t* token,
+                                      std::string* error) {
+  if (!topk_ || max_context_ == 0 || ids.empty() ||
+      pos0 + ids.size() > max_context_) {
+    if (error != nullptr)
+      *error = "qwen3 decoder: top-k sampling not enabled or bad position";
+    return false;
+  }
+  ProgramIO io;
+  io.ids.assign(ids.begin(), ids.end());
+  io.pos0 = pos0;
+  if (!RunProgram(&io, error))
+    return false;
+  const auto t = io.tensors.find("top");
+  if (t == io.tensors.end() || t->second.host.size() < 128) {
+    if (error != nullptr)
+      *error = "top-k result missing";
+    return false;
+  }
+  std::uint32_t idx[64];
+  for (std::size_t j = 0; j < 64; ++j)
+    idx[j] = static_cast<std::uint32_t>(t->second.host[j]);
+  *token = PickFromTopK(idx, t->second.host.data() + 64, 64, p);
+  return true;
+}
+
 bool Qwen3EmbeddingEngine::Step(std::span<const std::uint32_t> ids,
                                 std::size_t pos0, std::vector<float>* logits,
                                 std::string* error) {
@@ -295,6 +363,11 @@ bool Qwen3EmbeddingEngine::BuildProgram(ProgramBuilder& b, std::string* error) {
     b.Add({OpKind::kLinear, "lm_head", {"hl"}, {"lgt"}, {"lm.w", "lm.b"}, {}});
     b.Add({OpKind::kArgmax, "sample", {"lgt"}, {"token"}, {}, {}});
     b.Output("token");
+    if (topk_) {
+      b.Add(
+          {OpKind::kArgmax, "sample_topk", {"lgt"}, {"top"}, {}, {{"k", 64}}});
+      b.Output("top");
+    }
     b.Add({OpKind::kPool, "logits", {"lgt"}, {"logits"}, {}, {{"mode", 0}}});
     b.Output("logits");
     return true;
