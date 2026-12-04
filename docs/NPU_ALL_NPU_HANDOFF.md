@@ -356,3 +356,10 @@ build 目錄是 `build/npu`（有 NPU 與 HIP 兩個選項，目前 HIP 是 ON�
 - `NpuDeviceGemm::TopK/HasTopK`；argmax op 加屬性 `k`（>0 時輸出 64 索引 + 64 值）；`Qwen3EmbeddingEngine::EnableTopK()` + `StepSample(ids, pos0, SampleParams{temperature, top_k<=64, top_p, uniform})`。O(詞表) 的掃描在 NPU，64 個候選上的溫度/top-p/抽樣由呼叫端做（排程步驟，微秒級）。
 - 測試（`qwen-decode`）：溫度 0 的抽樣 = 貪婪 token；高溫抽樣落在主機 top-40 內。
 - 限制：只有 K=64 一種、詞表 152576 一種形狀；機率（softmax 值）與重複懲罰仍在呼叫端。
+
+### Z-Image DiT 對 torch fp32 的整模型回歸（2026-12-04）
+- 先前「整步 energy 1838.9 → ~1045」沒有任何整模型參考可比。現在有：`assets/z_image_torch_ref.py`（系統 python3 的 diffusers `ZImageTransformer2DModel`，fp32、CPU，約 20 s/前向），輸入與 NPU 完全相同（同一 z0、同一份 TE tap34、同一 sigma），比較 velocity。
+- 8×8 閘門（96 token，主機 attention）：σ=1 cos 0.9952（範數 −4%）、σ=0.5 cos 0.9997、σ=0.125 cos 0.9979。**energy 變化是數值雜訊，不是邏輯錯誤**（每一步 cos ≥ 0.995）。
+- **1024×1024（Si=4096，`NPU_SI=4096`）：flash attention 路徑 cos 0.961（範數 −11%，逐 token 最差 −0.77）；強制主機 attention（`NPU_DIT_HOST_ATTN=1`）cos 0.977（範數 −9%，中位數 0.991，逐 token 相對誤差中位 16%，邊緣列/欄較高）。** 結論：flash 在 4128 token 額外損失約 0.016 cos；其餘約 0.023 不是 attention（Q8 權重/bf16 激活在長序列的累積、或其他仍在主機的運算），**尚未查清，是下一個要追的點**。1024² 一步約 13 s NPU + 8 s 主機。
+- **修了一個真 bug**：`ZImageDitNpu::BuildRopeTables` 把影像位置格寫死寬 8（`t/8`、`t%8`），只有 8×8 正確；1024²（64×64 patch）的 RoPE 位置全錯。改為依 sqrt(Si) 的方形格（非方形仍用 8）。8×8 結果不變（energy 124.2 相同）。
+- 還沒做：adaLN 的裝置端調變（目前 modulation 的 Linear 走 `DitNpuLinear`，norm/調變/gate 在主機）、DiT 權重每次呼叫重讀重打包（backlog 第 5 項）、VAE 卷積。

@@ -21,10 +21,12 @@ bool ZImageDitNpu::Open(const std::string& transformer_dir,
                         NpuQuantGemmEngine* engine, NpuQuantMode mode,
                         const ZImageDitConfig& config, std::string* error) {
   if (engine == nullptr || !engine->ready()) {
-    if (error != nullptr) *error = "NPU engine not ready";
+    if (error != nullptr)
+      *error = "NPU engine not ready";
     return false;
   }
-  if (!NpuShardReader::OpenDir(transformer_dir, &reader_, error)) return false;
+  if (!NpuShardReader::OpenDir(transformer_dir, &reader_, error))
+    return false;
   engine_ = engine;
   mode_ = mode;
   cfg_ = config;
@@ -32,26 +34,24 @@ bool ZImageDitNpu::Open(const std::string& transformer_dir,
   return true;
 }
 
-bool ZImageDitNpu::CapEmbed(std::span<const float> te_tap34,
-                            std::size_t tokens, std::vector<float>* cap,
-                            double* npu_ms, std::string* error) {
+bool ZImageDitNpu::CapEmbed(std::span<const float> te_tap34, std::size_t tokens,
+                            std::vector<float>* cap, double* npu_ms,
+                            std::string* error) {
   std::vector<float> norm_w, normed;
   if (!reader_.ReadF32("cap_embedder.0.weight", 2560, &norm_w, error)) {
     return false;
   }
-  RmsNormRows(te_tap34.data(), norm_w.data(), tokens, 2560, cfg_.eps,
-              &normed);
+  RmsNormRows(te_tap34.data(), norm_w.data(), tokens, 2560, cfg_.eps, &normed);
   return lin_.Run("cap_embedder.1.weight", "cap_embedder.1.bias", normed,
                   tokens, cfg_.d, 2560, cap, npu_ms, error);
 }
 
 void ZImageDitNpu::PadCap(std::span<const float> cap_in, std::size_t tokens,
-                           std::size_t hidden, std::size_t padded,
-                           std::span<const float> pad_token,
-                           std::vector<float>* cap_out) {
+                          std::size_t hidden, std::size_t padded,
+                          std::span<const float> pad_token,
+                          std::vector<float>* cap_out) {
   cap_out->assign(padded * hidden, 0.0F);
-  std::copy(cap_in.begin(), cap_in.begin() + tokens * hidden,
-            cap_out->begin());
+  std::copy(cap_in.begin(), cap_in.begin() + tokens * hidden, cap_out->begin());
   for (std::size_t t = tokens; t < padded; ++t) {
     std::copy(pad_token.begin(), pad_token.begin() + hidden,
               cap_out->begin() + t * hidden);
@@ -72,8 +72,8 @@ bool ZImageDitNpu::RefineContext(std::vector<float>* cap, std::size_t tokens,
   return true;
 }
 
-bool ZImageDitNpu::TEmbed(float sigma, std::vector<float>* temb,
-                          double* npu_ms, std::string* error) {
+bool ZImageDitNpu::TEmbed(float sigma, std::vector<float>* temb, double* npu_ms,
+                          std::string* error) {
   std::vector<float> t_sin, tm0;
   TimestepSinusoid(sigma, &t_sin);
   if (!lin_.Run("t_embedder.mlp.0.weight", "t_embedder.mlp.0.bias", t_sin, 1,
@@ -92,19 +92,24 @@ bool ZImageDitNpu::XEmbed(std::span<const float> z, std::size_t patches,
                   patches, cfg_.d, 64, img, npu_ms, error);
 }
 
-void ZImageDitNpu::BuildRopeTables(std::size_t cap_tokens,
-                                    std::size_t cap_real, std::size_t Si,
-                                    std::vector<float>* cos_t,
-                                    std::vector<float>* sin_t) const {
+void ZImageDitNpu::BuildRopeTables(std::size_t cap_tokens, std::size_t cap_real,
+                                   std::size_t Si, std::vector<float>* cos_t,
+                                   std::vector<float>* sin_t) const {
   // Joint order [img; cap]: img rows (t=33,h,w), real cap rows (t=1..St),
   // pad cap rows [0,0,0] (pipeline _pad_with_ids parity).
   const std::size_t S = Si + cap_tokens;
   std::vector<std::int32_t> ids(S * 4u, 0);
+  // Row-major patch grid: a square grid of side sqrt(Si) (8 for the 8x8 gate,
+  // 64 for 1024x1024); anything else keeps the historical width of 8.
+  std::size_t gw = 8;
+  for (std::size_t s = 1; s * s <= Si; ++s)
+    if (s * s == Si)
+      gw = s;
   for (std::size_t t = 0; t < Si; ++t) {
     std::int32_t* row = ids.data() + t * 4u;
     row[0] = 33;
-    row[1] = static_cast<std::int32_t>(t / 8u);
-    row[2] = static_cast<std::int32_t>(t % 8u);
+    row[1] = static_cast<std::int32_t>(t / gw);
+    row[2] = static_cast<std::int32_t>(t % gw);
   }
   for (std::size_t t = 0; t < cap_real && t < cap_tokens; ++t) {
     std::int32_t* row = ids.data() + (Si + t) * 4u;
@@ -137,22 +142,25 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
   RmsNormRows(h->data(), an1_w.data(), seq, D, cfg_.eps, &x);
   if (mod != nullptr) {
     for (std::size_t t = 0; t < seq; ++t)
-      for (std::size_t c = 0; c < D; ++c) x[t * D + c] *= (1.0F + mod[c]);
+      for (std::size_t c = 0; c < D; ++c)
+        x[t * D + c] *= (1.0F + mod[c]);
   }
   std::vector<float> q, k, v;
-  if (!lin_.Run(prefix + ".attention.to_q.weight", "", x, seq, D, D, &q,
-                npu_ms, error) ||
-      !lin_.Run(prefix + ".attention.to_k.weight", "", x, seq, D, D, &k,
-                npu_ms, error) ||
-      !lin_.Run(prefix + ".attention.to_v.weight", "", x, seq, D, D, &v,
-                npu_ms, error)) {
+  if (!lin_.Run(prefix + ".attention.to_q.weight", "", x, seq, D, D, &q, npu_ms,
+                error) ||
+      !lin_.Run(prefix + ".attention.to_k.weight", "", x, seq, D, D, &k, npu_ms,
+                error) ||
+      !lin_.Run(prefix + ".attention.to_v.weight", "", x, seq, D, D, &v, npu_ms,
+                error)) {
     return false;
   }
   std::vector<float> qn(seq * D), kn(seq * D);
   for (std::size_t t = 0; t < seq; ++t) {
     for (std::size_t hh = 0; hh < cfg_.heads; ++hh) {
-      std::copy(nq_w.begin(), nq_w.end(), qn.begin() + t * D + hh * cfg_.head_dim);
-      std::copy(nk_w.begin(), nk_w.end(), kn.begin() + t * D + hh * cfg_.head_dim);
+      std::copy(nq_w.begin(), nq_w.end(),
+                qn.begin() + t * D + hh * cfg_.head_dim);
+      std::copy(nk_w.begin(), nk_w.end(),
+                kn.begin() + t * D + hh * cfg_.head_dim);
     }
   }
   std::vector<float> ctx, o, on;
@@ -173,7 +181,8 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
   RmsNormRows(h->data(), fn1_w.data(), seq, D, cfg_.eps, &x);
   if (mod != nullptr) {
     for (std::size_t t = 0; t < seq; ++t)
-      for (std::size_t c = 0; c < D; ++c) x[t * D + c] *= (1.0F + mod[2 * D + c]);
+      for (std::size_t c = 0; c < D; ++c)
+        x[t * D + c] *= (1.0F + mod[2 * D + c]);
   }
   std::vector<float> w1, w3;
   if (!lin_.Run(prefix + ".feed_forward.w1.weight", "", x, seq, F, D, &w1,
@@ -206,11 +215,14 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
                             std::string* error) {
   const std::size_t D = cfg_.d;
   std::vector<float> temb;
-  if (!TEmbed(1.0F - sigma, &temb, npu_ms, error)) return false;
+  if (!TEmbed(1.0F - sigma, &temb, npu_ms, error))
+    return false;
   std::vector<float> img;
-  if (!XEmbed(*z, Si, &img, npu_ms, error)) return false;
+  if (!XEmbed(*z, Si, &img, npu_ms, error))
+    return false;
   std::vector<float> pad_tok;
-  if (!reader_.ReadF32("cap_pad_token", D, &pad_tok, error)) return false;
+  if (!reader_.ReadF32("cap_pad_token", D, &pad_tok, error))
+    return false;
   std::vector<float> cap32;
   PadCap(cap, St, D, cfg_.cap_pad, pad_tok, &cap32);
   if (const char* dp = std::getenv("NPU_DUMP_MID")) {
@@ -234,11 +246,11 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
 
   for (std::size_t bi = 0; bi < n_ref; ++bi) {
     std::vector<float> mod;
-    if (!lin_.Run("noise_refiner." + std::to_string(bi) +
-                      ".adaLN_modulation.0.weight",
-                  "noise_refiner." + std::to_string(bi) +
-                      ".adaLN_modulation.0.bias",
-                  temb, 1, 4 * D, 256, &mod, npu_ms, error)) {
+    if (!lin_.Run(
+            "noise_refiner." + std::to_string(bi) +
+                ".adaLN_modulation.0.weight",
+            "noise_refiner." + std::to_string(bi) + ".adaLN_modulation.0.bias",
+            temb, 1, 4 * D, 256, &mod, npu_ms, error)) {
       return false;
     }
     // Noise-refiner rope = img rows of the joint tables.
@@ -261,8 +273,8 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
                   temb, 1, 4 * D, 256, &mod, npu_ms, error)) {
       return false;
     }
-    if (!Block("layers." + std::to_string(bi), &all, Sall, mod.data(),
-               rope_cos, rope_sin, npu_ms, error)) {
+    if (!Block("layers." + std::to_string(bi), &all, Sall, mod.data(), rope_cos,
+               rope_sin, npu_ms, error)) {
       return false;
     }
   }
@@ -281,7 +293,8 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
   std::vector<float> fn;
   LayerNormRows(img_out.data(), Si, D, cfg_.final_eps, &fn);
   for (std::size_t t = 0; t < Si; ++t)
-    for (std::size_t c = 0; c < D; ++c) fn[t * D + c] *= (1.0F + fmod[c]);
+    for (std::size_t c = 0; c < D; ++c)
+      fn[t * D + c] *= (1.0F + fmod[c]);
   std::vector<float> v;
   if (!lin_.Run("all_final_layer.2-1.linear.weight",
                 "all_final_layer.2-1.linear.bias", fn, Si, 64, D, &v, npu_ms,
@@ -301,7 +314,8 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
     dump("img0", img);
     dump("v", v);
   }
-  for (std::size_t i = 0; i < Si * 64; ++i) (*z)[i] += dt * v[i];  // pipeline net: z+=|dt|*out
+  for (std::size_t i = 0; i < Si * 64; ++i)
+    (*z)[i] += dt * v[i];  // pipeline net: z+=|dt|*out
   return true;
 }
 
