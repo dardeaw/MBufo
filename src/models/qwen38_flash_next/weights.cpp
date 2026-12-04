@@ -156,24 +156,48 @@ struct Binder {
     return t;
   }
 
+  static std::pair<TensorRef, TensorRef> SplitRows(
+      const TensorRef& combined, std::uint64_t first_rows,
+      std::uint64_t second_rows) {
+    if (combined.empty()) {
+      return {};
+    }
+    TensorRef a = combined;
+    a.rows = first_rows;
+    const std::size_t first_bytes = a.SizeBytes();
+    TensorRef b = combined;
+    b.data = static_cast<const std::byte*>(combined.data) + first_bytes;
+    b.rows = second_rows;
+    b.file_offset += first_bytes;
+    return {a, b};
+  }
+
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
+    const auto down_types = {
+        GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32,
+        GgmlType::kQ6_K, GgmlType::kQ5_K, GgmlType::kQ4_K,
+        GgmlType::kQ4_0_ROCMFP4_FAST, GgmlType::kQ4_0_ROCMFP4,
+        GgmlType::kMXFP4};
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, down_types);
+    if (with_inject && reader.FindTensor(prefix + "_down.weight") == nullptr &&
+        reader.FindTensor(prefix + "_down_inject.weight") != nullptr) {
+      std::tie(m.down, m.inject) = SplitRows(
+          Get(prefix + "_down_inject.weight", hc_dim,
+              c.hc_low_rank + c.hc_count, 1, down_types),
+          c.hc_low_rank, c.hc_count);
+      return m;
+    }
     m.down =
-        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32,
-             GgmlType::kQ6_K, GgmlType::kQ4_0_ROCMFP4_FAST,
-             GgmlType::kQ4_0_ROCMFP4, GgmlType::kMXFP4});
-    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
-               {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                GgmlType::kF32, GgmlType::kQ6_K, GgmlType::kQ4_0_ROCMFP4_FAST,
-                GgmlType::kQ4_0_ROCMFP4, GgmlType::kMXFP4});
+        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, down_types);
     if (with_inject) {
       m.inject = Get(
           prefix + "_inject.weight", hc_dim, c.hc_count, 1,
           {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kQ6_K,
-          GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
+           GgmlType::kQ5_K, GgmlType::kQ4_K, GgmlType::kQ4_0_ROCMFP4,
+           GgmlType::kQ4_0_ROCMFP4_FAST});
     }
     return m;
   }
@@ -186,33 +210,48 @@ struct Binder {
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
     const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                        GgmlType::kF32, GgmlType::kQ6_K,
-                        GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST,
-                        GgmlType::kMXFP4};
+                        GgmlType::kF32, GgmlType::kQ6_K, GgmlType::kQ5_K,
+                        GgmlType::kQ4_K, GgmlType::kQ4_0_ROCMFP4,
+                        GgmlType::kQ4_0_ROCMFP4_FAST, GgmlType::kMXFP4};
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K,
                           GgmlType::kQ6_K, GgmlType::kQ5_1,
                           GgmlType::kQ4_0, GgmlType::kQ2_K, GgmlType::kQ3_K,
-                          GgmlType::kQ8_0, GgmlType::kQ4_0_ROCMFP4_FAST,
+                          GgmlType::kQ8_0, GgmlType::kIQ4_XS, GgmlType::kQ4_0_ROCMFP4_FAST,
                           GgmlType::kMXFP4};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
 
     if (linear) {
-      l.ssm_qkv =
-          Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
-      l.ssm_gate =
-          Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      if (reader.FindTensor(p + "attn_qkv.weight") == nullptr &&
+          reader.FindTensor(p + "attn_qkv_gate.weight") != nullptr) {
+        std::tie(l.ssm_qkv, l.ssm_gate) = SplitRows(
+            Get(p + "attn_qkv_gate.weight", hidden,
+                c.SsmConvChannels() + c.SsmValueDim(), 1, dense),
+            c.SsmConvChannels(), c.SsmValueDim());
+      } else {
+        l.ssm_qkv =
+            Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
+        l.ssm_gate =
+            Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+      }
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
-      l.ssm_alpha = Get(
-          p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
-          {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0, GgmlType::kQ6_K,
-                          GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
-      l.ssm_beta = Get(
-          p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
-          {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0, GgmlType::kQ6_K,
-                          GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST});
+      const auto ssm_ba_types = {
+          GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0, GgmlType::kQ6_K,
+          GgmlType::kQ4_0_ROCMFP4, GgmlType::kQ4_0_ROCMFP4_FAST};
+      if (reader.FindTensor(p + "ssm_alpha.weight") == nullptr &&
+          reader.FindTensor(p + "ssm_beta_alpha.weight") != nullptr) {
+        std::tie(l.ssm_beta, l.ssm_alpha) = SplitRows(
+            Get(p + "ssm_beta_alpha.weight", hidden, 2 * c.ssm_num_v_heads, 1,
+                ssm_ba_types),
+            c.ssm_num_v_heads, c.ssm_num_v_heads);
+      } else {
+        l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
+                          ssm_ba_types);
+        l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
+                         ssm_ba_types);
+      }
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
@@ -304,8 +343,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K,
-                      GgmlType::kBF16, GgmlType::kF16,
+  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kQ5_K,
+                      GgmlType::kQ4_K, GgmlType::kBF16, GgmlType::kF16,
                       GgmlType::kF32,  GgmlType::kQ4_0_ROCMFP4_FAST,
                       GgmlType::kQ4_0_ROCMFP4, GgmlType::kMXFP4};
 
