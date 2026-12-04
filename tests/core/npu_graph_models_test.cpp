@@ -1164,6 +1164,14 @@ int TeEngine(const std::string& dir, std::size_t layers,
       for (std::size_t t = 0; t < ids.size(); ++t)
         std::copy(tp[0].begin() + t * 2560, tp[0].begin() + (t + 1) * 2560,
                   got.begin() + t * engine.hidden_pad());
+    } else if (const char* kf = std::getenv("MBUFO_TE_KEEP_FROM")) {
+      std::vector<std::uint8_t> keep(ids.size(), 1);
+      for (std::size_t i = 0; i < std::strtoul(kf, nullptr, 10) && i < keep.size(); ++i)
+        keep[i] = 0;
+      if (!engine.EncodeKeep(ids, keep, &got, &err)) {
+        std::cerr << "encode keep failed: " << err << "\n";
+        return 2;
+      }
     } else if (!engine.Encode(ids, &got, &err)) {
       std::cerr << "encode failed: " << err << "\n";
       return 2;
@@ -1209,7 +1217,17 @@ int TeEngine(const std::string& dir, std::size_t layers,
     return 1;
   }
   double worst = 1, mean = 0, pad_max = 0;
+  const std::size_t skip =
+      std::getenv("MBUFO_TE_KEEP_FROM") != nullptr
+          ? std::strtoul(std::getenv("MBUFO_TE_KEEP_FROM"), nullptr, 10)
+          : 0;
+  double skipped_max = 0;
   for (std::size_t t = 0; t < T; ++t) {
+    if (t < skip) {  // masked (padded) rows must come back as zeros
+      for (std::size_t c = 0; c < hp; ++c)
+        skipped_max = std::max(skipped_max, std::abs(double(got[t * hp + c])));
+      continue;
+    }
     double dot = 0, a = 0, b = 0;
     for (std::size_t c = 0; c < H; ++c) {
       const double x = got[t * hp + c], y = ref[t * H + c];
@@ -1221,11 +1239,14 @@ int TeEngine(const std::string& dir, std::size_t layers,
       pad_max = std::max(pad_max, std::abs(double(got[t * hp + c])));
     const double cs = dot / (std::sqrt(a * b) + 1e-30);
     worst = std::min(worst, cs);
-    mean += cs / T;
+    mean += cs / (T - skip);
   }
-  std::printf("[te-engine] cos worst %.5f mean %.5f, max |pad column| %.4g\n",
-              worst, mean, pad_max);
-  return worst > 0.98 ? 0 : 1;
+  std::printf("[te-engine] placement: %s all_on_npu=%d\n",
+              engine.placement().Summary().c_str(),
+              engine.placement().AllOnNpu() ? 1 : 0);
+  std::printf("[te-engine] cos worst %.5f mean %.5f, max |pad column| %.4g, max |masked row| %.4g\n",
+              worst, mean, pad_max, skipped_max);
+  return worst > 0.98 && skipped_max == 0 ? 0 : 1;
 }
 
 int main(int argc, char** argv) {

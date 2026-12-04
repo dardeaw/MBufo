@@ -288,4 +288,40 @@ bool NpuEncoderEngine::Encode(std::span<const std::uint32_t> ids,
   return true;
 }
 
+bool NpuEncoderEngine::EncodeKeep(std::span<const std::uint32_t> ids,
+                                  std::span<const std::uint8_t> keep,
+                                  std::vector<float>* out, std::string* error) {
+  if (ids.empty() || keep.size() != ids.size())
+    return Fail(error, "EncodeKeep: ids / keep size mismatch");
+  std::size_t a = 0, b = ids.size();
+  while (a < b && keep[a] == 0)
+    ++a;
+  while (b > a && keep[b - 1] == 0)
+    --b;
+  if (a == b)
+    return Fail(error, "EncodeKeep: no kept token");
+  for (std::size_t i = a; i < b; ++i) {
+    if (keep[i] == 0)
+      return Fail(error, "EncodeKeep: kept tokens are not contiguous");
+  }
+  const std::size_t limit = Describe().max_tokens;
+  if (limit != 0 && b - a > limit)
+    return Fail(error, "invalid input length");
+  ProgramIO io;
+  io.ids.assign(ids.begin() + a, ids.begin() + b);
+  io.pos0 = a;  // RoPE positions count the padding in front of the run
+  if (!RunProgram(&io, error))
+    return false;
+  const auto it = io.tensors.find(OutputBuffer());
+  if (it == io.tensors.end() || it->second.where != Device::kHost)
+    return Fail(error, "output buffer missing or not on the host");
+  const auto& h = it->second.host;
+  if (h.size() % (b - a) != 0)
+    return Fail(error, "EncodeKeep: output is not row-shaped");
+  const std::size_t w = h.size() / (b - a);
+  out->assign(ids.size() * w, 0.0F);
+  std::copy(h.begin(), h.end(), out->begin() + a * w);
+  return true;
+}
+
 }  // namespace mbufo::core::npu::engine
