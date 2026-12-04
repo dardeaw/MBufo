@@ -503,6 +503,9 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
     return false;
   }
   if (w->arena != nullptr) {
+    // composite-only long-K matrices have no per-block views by design
+    if (w->long_k_s != 0 && !w->long_k.empty())
+      return true;
     // a matrix repacked into an existing object has fresh blocks without views
     bool all = !w->blocks.empty();
     for (const auto& blk : w->blocks)
@@ -533,15 +536,26 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
   }
   const std::size_t lk_bytes = lk_s * kQ8Block1024Bytes;
   const std::size_t lk_count = lk_s != 0 ? w->Np / 1024 : 0;
-  w->arena = session_->AllocBo(total + lk_bytes * lk_count, error);
+  // Opt-in (MBUFO_NPU_LONGK_ONLY=1): the composite regions replace the
+  // per-block copies. Only the long-K path can run such a matrix (the sum /
+  // add fallbacks and several graph tests need the per-block views), so the
+  // default keeps both copies.
+  const bool composite_only =
+      lk_s != 0 && std::getenv("MBUFO_NPU_LONGK_ONLY") != nullptr &&
+      std::getenv("MBUFO_NPU_NO_LONGK") == nullptr;
+  w->arena = session_->AllocBo(
+      (composite_only ? 0 : total) + lk_bytes * lk_count, error);
   if (!w->arena)
     return false;
   auto* base = w->arena->map<std::uint8_t*>();
   std::size_t off = 0;
-  for (auto& blk : w->blocks) {
-    std::memcpy(base + off, blk.host_bytes.data(), blk.host_bytes.size());
-    blk.view = std::make_unique<hrx::bo>(*w->arena, blk.host_bytes.size(), off);
-    off += blk.host_bytes.size();
+  if (!composite_only) {
+    for (auto& blk : w->blocks) {
+      std::memcpy(base + off, blk.host_bytes.data(), blk.host_bytes.size());
+      blk.view =
+          std::make_unique<hrx::bo>(*w->arena, blk.host_bytes.size(), off);
+      off += blk.host_bytes.size();
+    }
   }
   w->long_k.clear();
   w->long_k_s = 0;
