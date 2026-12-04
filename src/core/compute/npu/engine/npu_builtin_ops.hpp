@@ -59,6 +59,10 @@ public:
   [[nodiscard]] std::uint64_t weight_budget() const noexcept {
     return weight_budget_;
   }
+  /// Linear weights as q4nx (half the bytes) instead of Q8; env
+  /// MBUFO_NPU_WEIGHT_Q4=1 at Init.
+  void SetQ4Weights(bool on) noexcept { q4_weights_ = on; }
+  [[nodiscard]] bool q4_weights() const noexcept { return q4_weights_; }
   [[nodiscard]] bool EnsureWeight(QuantWeightMatrix* w, std::string* error);
   void ForgetWeight(QuantWeightMatrix* w) noexcept;
   [[nodiscard]] std::uint64_t weight_uploads() const noexcept {
@@ -67,6 +71,7 @@ public:
 
 private:
   struct Pool;
+  bool q4_weights_{false};
   std::uint64_t weight_budget_{0}, weight_used_{0}, weight_uploads_{0};
   std::list<std::pair<QuantWeightMatrix*, std::uint64_t>> weight_lru_;
   std::shared_ptr<NpuQuantGemmEngine> quant_;

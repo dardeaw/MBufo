@@ -220,6 +220,7 @@ private:
     std::size_t rows;
     double cost_us;
     bool sum_ok{false};
+    NpuQuantMode mode{NpuQuantMode::kQ8Bfp16};
   };
 
   bool RunUnary(
@@ -255,10 +256,16 @@ private:
   bool rope64_ready_{false};
   std::vector<std::unique_ptr<hrx::ext::bo>> rope_angles_;
   bool mul_ready_{false};
-  Family fams_[3] = {{"q8_1024x1024", 64, 60.0},
-                     {"q8_1024x1024_m128", 128, 80.0},
-                     {"q8_1024x1024_m256", 256, 122.0}};
+  Family fams_[6] = {
+      {"q8_1024x1024", 64, 60.0, false, NpuQuantMode::kQ8Bfp16},
+      {"q8_1024x1024_m128", 128, 80.0, false, NpuQuantMode::kQ8Bfp16},
+      {"q8_1024x1024_m256", 256, 122.0, false, NpuQuantMode::kQ8Bfp16},
+      {"q4_1024x1024", 64, 60.0, false, NpuQuantMode::kQ4Q4nx},
+      {"q4_1024x1024_m128", 128, 80.0, false, NpuQuantMode::kQ4Q4nx},
+      {"q4_1024x1024_m256", 256, 122.0, false, NpuQuantMode::kQ4Q4nx}};
   std::unique_ptr<hrx::ext::bo> selector_;  ///< constant B of the sum streams
+  std::unique_ptr<hrx::ext::bo> selector_q4_;  ///< the same in q4nx
+  QuantWeightMatrix eye_w_q4_;
   QuantWeightMatrix
       eye_w_;  ///< shared 1024x1024 identity weight (bias through the sum path)
   // add path

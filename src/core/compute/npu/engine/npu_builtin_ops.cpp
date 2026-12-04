@@ -46,6 +46,8 @@ bool HrxNpuRuntime::Init(std::string* error) {
   pool_ = std::make_shared<Pool>();
   if (const char* mb = std::getenv("MBUFO_NPU_WEIGHT_BUDGET_MIB"))
     weight_budget_ = std::strtoull(mb, nullptr, 10) << 20;
+  if (const char* q4 = std::getenv("MBUFO_NPU_WEIGHT_Q4"))
+    q4_weights_ = q4[0] == '1';
   return true;
 }
 
@@ -219,12 +221,15 @@ public:
       // would be packed once per op, so models name distinct weights)
     }
     std::vector<float> rounded(w.data, w.data + w.rows * w.cols);
-    graph::RoundBfp16Ebs8NK(rounded.data(), w.rows, w.cols);
+    const bool q4 = rt_->q4_weights();
+    if (!q4)
+      graph::RoundBfp16Ebs8NK(rounded.data(), w.rows, w.cols);
     streaming_ = rt_->weight_budget() > 0;
-    if (!rt_->quant()->PackMatrixNK(rounded.data(), w.rows, w.cols,
-                                    NpuQuantMode::kQ8Bfp16, !streaming_,
-                                    &packed_, e,
-                                    /*force_1024_blocks=*/true))
+    if (!rt_->quant()->PackMatrixNK(
+            rounded.data(), w.rows, w.cols,
+            q4 ? NpuQuantMode::kQ4Q4nx : NpuQuantMode::kQ8Bfp16, !streaming_,
+            &packed_, e,
+            /*force_1024_blocks=*/true))
       return false;
     if (s.weights.size() > 1) {
       WeightView b;
