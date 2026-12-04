@@ -22,14 +22,15 @@ from aie.iron.dataflow import ObjectFifo
 from aie.iron.device import Tile
 from aie.iron.program import Program
 from aie.iron.runtime import Runtime, TaskGroup
-from aie.iron.worker import Worker
+from aie.iron.worker import Worker, WorkerRuntimeBarrier
 from aie.iron.kernel import ExternalFunction
 from aie.utils import config
 
 ELT_COLS, TILE, NELEM = 4, 1024, 262144
 ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
 OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64"]
-GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4"]
+GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4"]
+BLK = 256 * 1024  # elements of one device activation block (256 rows x 1024); K slices of a chunk are consecutive blocks
 HERE = Path(__file__).resolve().parent / "overlay"
 EPS = 1e-6
 KD = ND_ = 1024
@@ -57,6 +58,7 @@ def build(variant: str, m_blocks: int = 1):
     is_gemm = variant in GEMM_VARIANTS
     op_code = 0 if is_gemm else OPS.index(variant)
     is_sum = variant in ("sum", "sum_pitch4")
+    KS = int(variant[-1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
     PITCH = 4 * N_dim if variant in ("pitch4", "sum_pitch4") else N_dim
     A_PITCH = 4 * K_dim if is_sum else K_dim
 
@@ -72,8 +74,8 @@ def build(variant: str, m_blocks: int = 1):
 
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
     if is_gemm:
-        A_ty = np.ndarray[(M * A_PITCH,), np.dtype[bf16]]
-        B_ty = np.ndarray[(total_b_bytes,), np.dtype[np.uint8]]
+        A_ty = np.ndarray[((M * A_PITCH) if KS == 1 else KS * BLK,), np.dtype[bf16]]
+        B_ty = np.ndarray[(KS * total_b_bytes,), np.dtype[np.uint8]]
         C_ty = np.ndarray[(M * PITCH,), np.dtype[bf16]]
     else:
         A_ty = B_ty = C_ty = np.ndarray[(NELEM,), np.dtype[bf16]]
@@ -98,13 +100,20 @@ def build(variant: str, m_blocks: int = 1):
                 )
                 of_c_in[c][pr * 2], of_c_in[c][pr * 2 + 1] = subs[0], subs[1]
 
-        def gemm_body(oa, ob, oc, mm_fn, z_fn, ce_fn):
+        krtps = [Buffer(np.ndarray[(1,), np.dtype[np.int32]], name=f"krtp_{c}_{r}", use_write_rtp=True) for c in range(C) for r in range(R)]
+
+        kbars = [WorkerRuntimeBarrier() for _ in range(C * R)]
+
+        def gemm_body(oa, ob, oc, mm_fn, z_fn, ce_fn, krtp, bar):
+            bar.wait_for_value(1)   # the K tile count is written by the instruction stream of this dispatch
+            kk = krtp[0]
+            bar.release_with_value(-1)   # re-arm: the next dispatch waits for its own set(1)
             ce_fn()
             for _ in range_(N_tiles_col):
                 cts = oc.acquire(MB)
                 for mb in range(MB):
                     z_fn(cts if MB == 1 else cts[mb])
-                for _ in range_(K_tiles):
+                for _ in range_(kk):
                     w = ob.acquire(1)
                     for mb in range(MB):
                         a = oa.acquire(1)
@@ -114,7 +123,7 @@ def build(variant: str, m_blocks: int = 1):
                 oc.release(MB)
 
         workers = [
-            Worker(gemm_body, fn_args=[of_a_bc[r].cons(), of_b_mem[c].cons(), of_c_in[c][r].prod(), mm_k, z_k, ce_k], tile=Tile(c, 2 + r))
+            Worker(gemm_body, fn_args=[of_a_bc[r].cons(), of_b_mem[c].cons(), of_c_in[c][r].prod(), mm_k, z_k, ce_k, krtps[c * R + r], kbars[c * R + r]], tile=Tile(c, 2 + r))
             for c in range(C) for r in range(R)
         ]
         # ---- element-wise cores on columns 4-7 (row 2)
@@ -194,6 +203,11 @@ def build(variant: str, m_blocks: int = 1):
             if not is_gemm:
                 for r in rtps:
                     r[0] = op_code
+            else:
+                for r in krtps:
+                    r[0] = K_tiles * KS
+                for b in kbars:
+                    b.set(1)
             tg = TaskGroup()
             if is_gemm:
                 for r in range(R):
@@ -201,12 +215,25 @@ def build(variant: str, m_blocks: int = 1):
                         for nt in range(N_tiles_col):
                             tap_a = TensorAccessPattern([M * A_PITCH], (r * MT) * A_PITCH + nt * NT, [K_tiles, MB, MT, KT], [N_col, 64 * A_PITCH, A_PITCH, 1])
                             ahs[r].fill(A_t, tap=tap_a, group=tg)
-                    else:
+                    elif KS == 1:
                         tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
                         for _ in range(N_tiles_col):
                             ahs[r].fill(A_t, tap=tap_a, group=tg)
+                    else:
+                        if MB == 1:  # the MB dimension is free for the slice dimension: one fill per N tile
+                            tap_a = TensorAccessPattern([KS * BLK], (r * MT) * K_dim, [KS, K_tiles, MT, KT], [BLK, KT, K_dim, 1])
+                            for _ in range(N_tiles_col):
+                                ahs[r].fill(A_t, tap=tap_a, group=tg)
+                        else:
+                            for _ in range(N_tiles_col):
+                                for sl in range(KS):
+                                    tap_a = TensorAccessPattern([KS * BLK], sl * BLK + (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
+                                    ahs[r].fill(A_t, tap=tap_a, group=tg)
                 for c in range(C):
-                    tap_w = TensorAccessPattern([total_b_bytes], c * col_b_bytes, [1, 1, N_tiles_col * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
+                    if KS == 1:
+                        tap_w = TensorAccessPattern([total_b_bytes], c * col_b_bytes, [1, 1, N_tiles_col * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
+                    else:  # composite weights, per column [N tile][slice][K tile]: one linear stream
+                        tap_w = TensorAccessPattern([KS * total_b_bytes], c * KS * col_b_bytes, [1, 1, N_tiles_col * KS * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
                     bhs[c].fill(B_t, tap=tap_w, group=tg)
                     for pr in range(2):
                         row_off = pr * (2 * MT)
@@ -256,10 +283,25 @@ def main():
     rows = 64 * mb
     W = rng.normal(0, 0.05, (1024, 1024)).astype(np.float32)
     Bp = E.pack_matrix_q8_bfp16(W, 1024, 1024)
+    import os
+    only = os.environ.get('E32_ONLY')
     for gv in GEMM_VARIANTS:
+        if only and gv not in only.split(','):
+            continue
         sm, p4 = gv in ("sum", "sum_pitch4"), gv in ("pitch4", "sum_pitch4")
-        A = rng.normal(0, 0.5, (rows, 4096 if sm else 1024)).astype(bf16)
-        Bv = E.selector_b_q8() if sm else Bp
+        ks = int(gv[-1]) if gv.startswith("gemm_k") else 1
+        if ks > 1:
+            Ws = [rng.normal(0, 0.05, (1024, 1024)).astype(np.float32) for _ in range(ks)]
+            Af = np.zeros((ks * BLK,), dtype=np.float32).astype(bf16)
+            As = [rng.normal(0, 0.5, (rows, 1024)).astype(bf16) for _ in range(ks)]
+            for sl in range(ks):
+                Af[sl * BLK: sl * BLK + rows * 1024] = As[sl].reshape(-1)
+            A = Af
+            per = [E.pack_matrix_q8_bfp16(w, 1024, 1024).reshape(4, 4, 16, Q8_TILE_BYTES) for w in Ws]  # [c][nt][kt]
+            Bv = np.stack(per, axis=2).reshape(-1)   # [c][nt][slice][kt]
+        else:
+            A = rng.normal(0, 0.5, (rows, 4096 if sm else 1024)).astype(bf16)
+            Bv = E.selector_b_q8() if sm else Bp
         Ad, Bd = iron.tensor(A.reshape(-1), dtype=bf16), iron.tensor(Bv, dtype=np.uint8)
         Cd = iron.zeros(rows * (4096 if p4 else 1024), dtype=bf16)
         hdl, _ = build(gv, mb)(Ad, Bd, Cd)
@@ -270,12 +312,22 @@ def main():
             ref = A.astype(np.float32) @ W
             cos = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
             print(f"gemm: cos={cos:.5f}", flush=True)
+        if ks > 1:
+            got = np.asarray(Cd.numpy() if hasattr(Cd, "numpy") else Cd).astype(np.float32).reshape(rows, 1024)
+            ref = sum(As[sl].astype(np.float32) @ Ws[sl] for sl in range(ks))
+            cos = float((got * ref).sum() / np.sqrt((got ** 2).sum() * (ref ** 2).sum()))
+            print(f"{gv}: cos={cos:.5f}", flush=True)
+            for sl in range(ks):
+                r1 = As[sl].astype(np.float32) @ Ws[sl]
+                print(f"   vs slice {sl} alone: cos={float((got * r1).sum() / np.sqrt((got ** 2).sum() * (r1 ** 2).sum())):.4f}  norm got {np.linalg.norm(got):.2f} ref {np.linalg.norm(ref):.2f} slice {np.linalg.norm(r1):.2f}", flush=True)
         shutil.copyfile(hdl.insts_path, out / f"ovl_{gv}.insts.bin")
         print(f"{gv}: xclbin_sha={shas[gv]}", flush=True)
     # element-wise variants
     X = rng.normal(0, 1.5, NELEM).astype(bf16)
     Y = rng.normal(0, 1.0, NELEM).astype(bf16)
     for code, name in enumerate(OPS):
+        if only and only != 'elt':
+            break
         Xd, Yd, Zd = iron.tensor(X, dtype=bf16), iron.tensor(Y, dtype=bf16), iron.zeros(NELEM, dtype=bf16)
         hdl, _ = build(name, mb)(Xd, Yd, Zd)
         g = np.asarray(Zd.numpy() if hasattr(Zd, "numpy") else Zd).astype(np.float32)
