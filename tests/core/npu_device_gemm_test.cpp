@@ -422,6 +422,40 @@ int main() {
     if (!ok || c_rms < 0.9995 || c_mul < 0.9995)
       ++failures;
   }
+  // Cross-slice RMSNorm: rows spanning 2 or 3 slices of the device layout.
+  for (const std::size_t C : {std::size_t(2048), std::size_t(3072)}) {
+    if (!dev.HasRmsNorm(C))
+      continue;
+    const std::size_t M = 300;
+    std::vector<float> x(M * C), wt(C), ref(M * C), got(M * C);
+    for (auto& v : x)
+      v = nd(rng) * 2.f;
+    for (auto& v : wt)
+      v = 1.f + 0.3f * nd(rng);
+    for (std::size_t r = 0; r < M; ++r) {
+      double ss = 0;
+      for (std::size_t c = 0; c < C; ++c)
+        ss += double(x[r * C + c]) * x[r * C + c];
+      const double inv = 1.0 / std::sqrt(ss / C + 1e-6);
+      for (std::size_t c = 0; c < C; ++c)
+        ref[r * C + c] = float(x[r * C + c] * inv * wt[c]);
+    }
+    NpuDeviceMatrix dx, dn;
+    NpuDeviceAffine aw;
+    double ms = 0;
+    bool ok = dev.Upload(x.data(), M, C, &dx, &err) &&
+              dev.MakeRmsWeight(wt.data(), &aw, &err, C) &&
+              dev.RmsNorm(dx, aw, &dn, &ms, &err, C);
+    double c_rms = 0;
+    if (ok) {
+      dev.Download(dn, got.data());
+      c_rms = Cos(ref, got);
+    }
+    std::printf("[device] cross-slice RMSNorm width=%zu cos=%.6f ok=%d %s\n", C,
+                c_rms, ok ? 1 : 0, ok ? "" : err.c_str());
+    if (!ok || c_rms < 0.9995)
+      ++failures;
+  }
   // RoPE on the device vs a host rotation (HF two-halves), both head sizes.
   for (const std::size_t hd : {std::size_t(128), std::size_t(64)}) {
     if (!dev.HasRope(hd))
