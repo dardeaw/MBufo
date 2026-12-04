@@ -41,7 +41,15 @@ public:
     std::size_t layers{36}, hidden{2560}, inter{9728}, heads{32}, kv_heads{8},
         head_dim{128};
     double eps{1e-6}, rope_theta{1e6};
+    /// Post-layer snapshots (0-based layer indices, raw hidden state) returned
+    /// by `EncodeTaps`; when set, `layers` is raised to max(taps) + 1.
+    std::vector<std::size_t> taps;
   };
+  /// Runs the program once and returns the requested snapshots, each
+  /// T x hidden (the zero padding columns dropped), in `taps` order.
+  [[nodiscard]] bool EncodeTaps(std::span<const std::uint32_t> ids,
+                                std::vector<std::vector<float>>* out,
+                                std::string* error);
   Qwen3EmbeddingEngine(INpuRuntime* runtime, const NpuOpLibrary* library,
                        const SafetensorsConfig& config,
                        PlacementPolicy policy = PlacementPolicy::kNpuOnly);
@@ -114,6 +122,7 @@ private:
   std::size_t layers_{0}, hidden_{0}, heads_{0}, kv_heads_{0}, head_dim_{0},
       inter_{0}, hidden_pad_{0}, inter_pad_{0};
   bool tap_rows_{false};
+  std::vector<std::size_t> taps_;
   double eps_{1e-6}, rope_theta_{1e6};
   bool reranker_{false};
   bool topk_{false};

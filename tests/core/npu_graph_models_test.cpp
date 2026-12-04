@@ -1131,6 +1131,9 @@ int TeEngine(const std::string& dir, std::size_t layers,
   eng::Qwen3EmbeddingEngine::SafetensorsConfig cfg;
   cfg.dir = dir;
   cfg.layers = layers;
+  const bool use_taps = std::getenv("MBUFO_TE_TAPS") != nullptr;
+  if (use_taps)
+    cfg.taps = {layers - 1};
   eng::Qwen3EmbeddingEngine engine(&runtime, &lib, cfg,
                                    eng::PlacementPolicy::kNpuOnly);
   if (!engine.valid()) {
@@ -1149,7 +1152,17 @@ int TeEngine(const std::string& dir, std::size_t layers,
   double ms = 0;
   for (int rep = 0; rep < 2; ++rep) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (!engine.Encode(ids, &got, &err)) {
+    if (use_taps) {
+      std::vector<std::vector<float>> tp;
+      if (!engine.EncodeTaps(ids, &tp, &err)) {
+        std::cerr << "encode taps failed: " << err << "\n";
+        return 2;
+      }
+      got.assign(ids.size() * engine.hidden_pad(), 0.0F);
+      for (std::size_t t = 0; t < ids.size(); ++t)
+        std::copy(tp[0].begin() + t * 2560, tp[0].begin() + (t + 1) * 2560,
+                  got.begin() + t * engine.hidden_pad());
+    } else if (!engine.Encode(ids, &got, &err)) {
       std::cerr << "encode failed: " << err << "\n";
       return 2;
     }

@@ -139,6 +139,9 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(INpuRuntime* runtime,
   hidden_pad_ = (hidden_ + 1023) / 1024 * 1024;
   inter_pad_ = (inter_ + 1023) / 1024 * 1024;
   tap_rows_ = true;
+  taps_ = c.taps;
+  for (const std::size_t t : taps_)
+    layers_ = std::max(layers_, t + 1);
   NpuShardReader rd;
   if (!NpuShardReader::OpenDir(c.dir, &rd, &error_))
     return;
@@ -200,6 +203,37 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(INpuRuntime* runtime,
              hidden_pad_, inter_pad_))
       return;
   }
+}
+
+bool Qwen3EmbeddingEngine::EncodeTaps(std::span<const std::uint32_t> ids,
+                                      std::vector<std::vector<float>>* out,
+                                      std::string* error) {
+  if (taps_.empty() || ids.empty()) {
+    if (error != nullptr)
+      *error = "EncodeTaps: no taps configured or empty input";
+    return false;
+  }
+  ProgramIO io;
+  io.ids.assign(ids.begin(), ids.end());
+  if (!RunProgram(&io, error))
+    return false;
+  out->clear();
+  for (std::size_t k = 0; k < taps_.size(); ++k) {
+    const auto it = io.tensors.find("tap" + std::to_string(k));
+    if (it == io.tensors.end() || it->second.where != Device::kHost) {
+      if (error != nullptr)
+        *error = "tap output missing";
+      return false;
+    }
+    const std::size_t T = it->second.rows, cp = it->second.cols;
+    std::vector<float> v(T * hidden_);
+    for (std::size_t t = 0; t < T; ++t)
+      std::copy(it->second.host.begin() + t * cp,
+                it->second.host.begin() + t * cp + hidden_,
+                v.begin() + t * hidden_);
+    out->push_back(std::move(v));
+  }
+  return true;
 }
 
 void Qwen3EmbeddingEngine::EnableDecoder(std::size_t max_context,
@@ -432,8 +466,16 @@ bool Qwen3EmbeddingEngine::BuildProgram(ProgramBuilder& b, std::string* error) {
            {"h"},
            {L(i, "down.w")},
            {}});
+    for (std::size_t k = 0; k < taps_.size(); ++k)
+      if (taps_[k] == i) {
+        b.Add({OpKind::kPool, p + "tap", {"h"}, {"tap" + std::to_string(k)},
+               {}, {{"mode", 4}}});
+        b.Output("tap" + std::to_string(k));
+      }
   }
   if (tap_rows_) {  // raw hidden state of the last layer run, every row
+    if (!taps_.empty())
+      return true;  // the snapshots are the outputs
     b.Add({OpKind::kPool, "rows", {"h"}, {OutputBuffer()}, {}, {{"mode", 4}}});
     b.Output(OutputBuffer());
     return true;
