@@ -199,7 +199,7 @@ Notes:
 
 - Inkling-2-Mini (UD-Q4_K_M, h6, speculative decoding off, MBufo through its HTTP server): prefill 1,325 tok/s at 2K tokens and 1,053 tok/s at 23K tokens; decode 31.6 tok/s at 2K context. This llama.cpp build cannot load the model's looped architecture, so there is no llama.cpp reference.
 
-- Qwen4-35B-A3B (`UD-Q4_K_XL` / `UD-Q4_K_M`, speculative decoding off, blocked-Q8 KV, MBufo through its HTTP server): 2K prefill **1,693 / 2,216 tok/s** and 2K decode **52.9 / 54.7 tok/s**. `llama.cpp 5d9e5ac30` does not support the `qwen4exp` architecture (`llama_bench: error: failed to load model`), so there is no llama.cpp reference.
+- Qwen4-35B-A3B (`UD-Q4_K_XL` / `UD-Q4_K_M`, speculative decoding off, blocked-Q8 KV, MBufo through its HTTP server): 2K prefill **1,693 / 2,216 tok/s** and 2K decode **52.9 / 54.7 tok/s**. `llama.cpp 5d9e5ac30` did not support `qwen4exp`; current upstream (`4066b9d40`) does, and a first comparison on a shared host (Q4_K_M, F16 KV, AR, pp2048/tg128) gives decode 58.0 tok/s (MBufo) against 40.1 tok/s (llama.cpp); the prefill figures were too noisy to quote. Details and the open cells are in [docs/models/qwen4-35b-a3b/BENCHMARKS.md](docs/models/qwen4-35b-a3b/BENCHMARKS.md).
 
 - EmbeddingGemma 2 (BF16, text path; `tools/convert/embeddinggemma2_to_gguf.py`) is not supported by llama.cpp, so there is no llama.cpp reference. MBufo's vectors match an independent PyTorch implementation (cosine 1.000000 on six texts of 4 to 908 tokens). Through the HTTP server a request takes about 10 ms for 15 to 23 tokens and 76 ms for 908 tokens (11.9K tok/s); the PyTorch implementation on this node's 32 CPU threads (FP32) needs 24.7 ms for 13 tokens and 364 ms for 908 tokens, because PyTorch with ROCm does not run on this machine.
 
@@ -216,7 +216,7 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | Model | Parameters | Speculative Draft | Architecture Highlights |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next** (Primary) | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL, Blocked-Q8 KV |
-| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_XL / UD-Q4_K_M + BF16 Vision, Blocked-Q8 KV |
+| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP (optional sidecar) | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_XL / UD-Q4_K_M + BF16 Vision, Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (inc. Q8) | Dense + MoE paths; UD-Q4_K_XL recommended |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 mirror) | Native tool use, SWA shared Q8 layers |
 | **Gemma 4 E4B / E2B** | 4B / 2B effective (per-layer embeddings) | — | Q4_0 QAT; PLE (Q6_K gather), shared-KV layers, 8 heads x d256/d512, WMMA large-head prefill |
@@ -389,7 +389,7 @@ Conditions (re-measured for this release, through the HTTP server): cold KV (uni
 | **128K** | 382 | 392 | 1585 | 1587 | 1640.8 | **1998.8** |
 | **250K** | — | — | 1512 | 1518 | 1537.8 | **1884.1** |
 
-### Decode (tok/s, speculative enabled)
+### Decode (tok/s; speculative enabled where the model has a draft: 27B DFlash2, Flash-Next MTP; the two Qwen4 columns are not yet re-measured per mode)
 
 | Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
 |---|---:|---:|---:|---:|---:|---:|

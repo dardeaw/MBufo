@@ -1,0 +1,151 @@
+{
+  "artifactType": "model-bench-table",
+  "fingerprint": {
+    "canonical": {
+      "cppStandard": "C++20",
+      "cpuArchitecture": "x86_64",
+      "cpuLogicalCores": 32,
+      "cpuModel": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "cpuPhysicalCores": 16,
+      "cxxCompiler": "GCC 15.3.0",
+      "gpuArchitecture": "gfx1151",
+      "gpuComputeUnits": 20,
+      "gpuDriver": "amdgpu",
+      "gpuName": "AMD Radeon 8060S Graphics",
+      "gpuPciId": "1002:1586",
+      "kernelRelease": "7.1.4-200.nobara.fc44.x86_64",
+      "memoryTotalBytes": 134143168512,
+      "memoryType": "LPDDR5X (Unified)",
+      "rocmVersion": "7.2.3",
+      "schemaVersion": "1.0.0"
+    },
+    "fingerprintId": "c60ba04d8feea8f1dca33c8356e17e317e954e1af3f21e4c767acc1e1da68bc1",
+    "schemaVersion": "1.0.0"
+  },
+  "measuredOn": "2026-12-05",
+  "mode": null,
+  "model": {
+    "id": "Qwen4-35B-A3B",
+    "variant": null
+  },
+  "notes": [
+    "llama.cpp: llama-server version: 1.1.1-dev (build 13012, commit 4066b9d40)",
+    "pp2048/tg128; depth is a cached conversation prefix of synthetic text (8-token reply); measured turn task is recorded per row; tolerance max(32, 0.500%) on cache_n and prompt_n; actual counts per sample in rows",
+    "synthetic text: 1.161 tokens/word, template overhead 23 tokens"
+  ],
+  "referenceName": "llama.cpp",
+  "rows": {
+    "0": {
+      "command": "llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 70656 -np 1 --port 37299 --host 127.0.0.1 --alias bench -ngl 999 -fa on --cache-reuse 0 --jinja --reasoning off --cache-ram 0",
+      "counts": [
+        {
+          "cache_n": 13,
+          "completion_sha256": "bd7619094c544ade8562ea296f6a1b9e8a4f88eaa6444e6e240ccfcef0eba47d",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2026
+        }
+      ],
+      "pp": 1029.49,
+      "pp_sd": null,
+      "samples": 1,
+      "tg": 40.11,
+      "tg_sd": null,
+      "workload": "story"
+    },
+    "32768": {
+      "command": "llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 70656 -np 1 --port 37299 --host 127.0.0.1 --alias bench -ngl 999 -fa on --cache-reuse 0 --jinja --reasoning off --cache-ram 0",
+      "counts": [
+        {
+          "cache_n": 32733,
+          "completion_sha256": "5cf2fc0f6da34525b94d7c1579c359a4b3c6a37140ef8d0912c20d9d7c692ce8",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2017
+        }
+      ],
+      "pp": 616.3,
+      "pp_sd": null,
+      "samples": 1,
+      "tg": 33.87,
+      "tg_sd": null,
+      "workload": "story"
+    },
+    "65536": {
+      "command": "llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 70656 -np 1 --port 37299 --host 127.0.0.1 --alias bench -ngl 999 -fa on --cache-reuse 0 --jinja --reasoning off --cache-ram 0",
+      "counts": [
+        {
+          "cache_n": 65480,
+          "completion_sha256": "487637e4950f866047b2fba000db599eeb9f06065f35511e9ea646eec9a21c60",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2043
+        }
+      ],
+      "pp": 455.94,
+      "pp_sd": null,
+      "samples": 1,
+      "tg": 29.63,
+      "tg_sd": null,
+      "workload": "story"
+    },
+    "8192": {
+      "command": "llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -c 70656 -np 1 --port 37299 --host 127.0.0.1 --alias bench -ngl 999 -fa on --cache-reuse 0 --jinja --reasoning off --cache-ram 0",
+      "counts": [
+        {
+          "cache_n": 8188,
+          "completion_sha256": "1fe9de686dca616df72571ca385b83356f2ce7403b355efb06bd9be800c7dace",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2035
+        }
+      ],
+      "pp": 876.53,
+      "pp_sd": null,
+      "samples": 1,
+      "tg": 38.04,
+      "tg_sd": null,
+      "workload": "story"
+    }
+  },
+  "schemaVersion": 1,
+  "server": {
+    "command": [
+      "llama-server",
+      "-m",
+      "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+      "-c",
+      "70656",
+      "-np",
+      "1",
+      "--port",
+      "37299",
+      "--host",
+      "127.0.0.1",
+      "--alias",
+      "bench",
+      "-ngl",
+      "999",
+      "-fa",
+      "on",
+      "--cache-reuse",
+      "0",
+      "--jinja",
+      "--reasoning",
+      "off",
+      "--cache-ram",
+      "0"
+    ]
+  },
+  "source": {
+    "buildMode": "nix-release",
+    "dirty": true,
+    "revision": "463960ac101b806591c60df3e681f584e089d950"
+  },
+  "table": "single-ar",
+  "target": "reference"
+}

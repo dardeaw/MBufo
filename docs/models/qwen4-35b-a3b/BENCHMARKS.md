@@ -29,17 +29,46 @@ Both statements apply to different runs (F16 KV and MTP versus blocked-Q8 KV
 and AR), which is why the two prefill values at 2K differ. The next section
 replaces them with one labelled sweep.
 
-<!-- bench:single-ar -->
-TODO: single-user AR sweep (MBufo and llama.cpp).
-<!-- /bench:single-ar -->
+## Frozen-build comparison attempt, December 5 (Q4_K_M, F16 KV, HTTP)
 
-<!-- bench:single-mtp -->
-TODO: single-user MTP sweep (MBufo and llama.cpp).
-<!-- /bench:single-mtp -->
+Driver: `tools/bench/model-bench.py` (`artifacts/bench.json`), MBufo v0.45.2
+(`2833b75c`) against llama.cpp `4066b9d40` (HIP, gfx1151, `-fa on`, context
+70,656, upstream `qwen4exp` with `draft-mtp`). Workload "story": pp2048 of
+synthetic text plus an instruction to write a long story, tg128, greedy,
+thinking off. `UD-Q4_K_M`, MTP sidecar Q8_0. Both sides use the default (F16) KV.
+
+**These are not final numbers.** The host was shared (the Inkling server on
+:8742, lemonade embedding services and opencode were running; load average 8
+to 9), production :8741 was stopped for the run. MBufo prefill varied from
+1,027 to 2,419 tok/s between identical runs, so only decode is repeatable
+(53.3 to 59.2 tok/s across four runs, sd 0.14 within one).
+
+| Depth | Mode | MBufo pp / tg tok/s | llama.cpp pp / tg tok/s |
+| ---: | --- | --- | --- |
+| 0 | AR | 1,202.6 ± 144.8 / 57.96 ± 0.14 (n=3) | 1,029.5 / 40.11 |
+| 0 | MTP | not obtained (model ended at 124 of 128 tokens) | 1,005.3 / 41.35 (0.86 accepted per step) |
+| 8,192 | AR | not obtained | 876.5 / 38.04 |
+| 8,192 | MTP | not obtained | 901.3 / 37.58 |
+| 32,768 | AR | not obtained | 616.3 / 33.87 |
+| 32,768 | MTP | not obtained | 598.6 / 32.65 |
+| 65,536 | AR | not obtained | 455.9 / 29.63 |
+| 65,536 | MTP | not obtained | 422.9 / 26.82 |
+
+"Not obtained" means the driver rejected the row: after a cached synthetic
+prefix, MBufo's Q4_K_M model answered with a short refusal ("I cannot fulfill
+this request ...") and stopped before 128 tokens, 8 to 124 tokens depending on
+depth. A direct check shows the same behaviour on cold prompts, and the output
+differs between a first and a repeated request, so it is the model reacting to
+the word-salad corpus (and numerically sensitive), not a cache fault. llama.cpp
+did not stop early on the same prompts, which is itself unexplained: do not
+read the missing MBufo cells as measured values. Use a natural-text corpus
+or a workload that cannot be refused before rerunning.
+
+The llama.cpp MTP row is 3% slower than its AR row at depth 0 and acceptance is
+below one token per step; its MTP gain at this configuration is nil.
 
 ## TODO
 
-- [ ] Freeze a release, then run both sweeps above over HTTP for MBufo and the
-      current upstream llama.cpp with `qwen4exp` and its MTP head.
+- [ ] Freeze a release, then rerun the table above on an idle host with a corpus the model does not refuse; fill the MBufo MTP and depth cells.
 - [ ] Prose, code and repetition decode workloads per mode.
 - [ ] Concurrency (C2/C4) once single-user cells are final.

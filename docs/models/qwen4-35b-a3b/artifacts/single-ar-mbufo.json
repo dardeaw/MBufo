@@ -1,0 +1,102 @@
+{
+  "artifactType": "model-bench-table",
+  "fingerprint": {
+    "canonical": {
+      "cppStandard": "C++20",
+      "cpuArchitecture": "x86_64",
+      "cpuLogicalCores": 32,
+      "cpuModel": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "cpuPhysicalCores": 16,
+      "cxxCompiler": "GCC 15.3.0",
+      "gpuArchitecture": "gfx1151",
+      "gpuComputeUnits": 20,
+      "gpuDriver": "amdgpu",
+      "gpuName": "AMD Radeon 8060S Graphics",
+      "gpuPciId": "1002:1586",
+      "kernelRelease": "7.1.4-200.nobara.fc44.x86_64",
+      "memoryTotalBytes": 134143168512,
+      "memoryType": "LPDDR5X (Unified)",
+      "rocmVersion": "7.2.3",
+      "schemaVersion": "1.0.0"
+    },
+    "fingerprintId": "c60ba04d8feea8f1dca33c8356e17e317e954e1af3f21e4c767acc1e1da68bc1",
+    "schemaVersion": "1.0.0"
+  },
+  "measuredOn": "2026-12-05",
+  "mode": null,
+  "model": {
+    "id": "Qwen4-35B-A3B",
+    "variant": null
+  },
+  "notes": [
+    "pp2048/tg128; depth is a cached conversation prefix of synthetic text (8-token reply); measured turn task is recorded per row; tolerance max(32, 0.500%) on cache_n and prompt_n; actual counts per sample in rows",
+    "synthetic text: 1.167 tokens/word, template overhead 10 tokens"
+  ],
+  "referenceName": "llama.cpp",
+  "rows": {
+    "0": {
+      "command": "mbufo serve --port 60489 --sessions 1 llm --model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --context 70656 --served-model-name bench --think off --max-pending-per-client 8",
+      "counts": [
+        {
+          "cache_n": 0,
+          "completion_sha256": "7b449e861e20f597d158b671a5ce190bc2bea5489de8d6f782cfead893eabe57",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2038
+        },
+        {
+          "cache_n": 0,
+          "completion_sha256": "334e8630d676eb372fef8b1f479f24e685b87b053f5c260f4c25c27c28799715",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2029
+        },
+        {
+          "cache_n": 0,
+          "completion_sha256": "c00f3600e6f6ebbc5c24e58478123c03f4cd4d2aa077d33549633383bd5beabc",
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "predicted_n": 128,
+          "prompt_n": 2052
+        }
+      ],
+      "pp": 1202.58,
+      "pp_sd": 144.79,
+      "samples": 3,
+      "tg": 57.96,
+      "tg_sd": 0.14,
+      "workload": "story"
+    }
+  },
+  "schemaVersion": 1,
+  "server": {
+    "command": [
+      "mbufo",
+      "serve",
+      "--port",
+      "60489",
+      "--sessions",
+      "1",
+      "llm",
+      "--model",
+      "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+      "--context",
+      "70656",
+      "--served-model-name",
+      "bench",
+      "--think",
+      "off",
+      "--max-pending-per-client",
+      "8"
+    ]
+  },
+  "source": {
+    "buildMode": "nix-release",
+    "dirty": true,
+    "revision": "463960ac101b806591c60df3e681f584e089d950"
+  },
+  "table": "single-ar",
+  "target": "mbufo"
+}
