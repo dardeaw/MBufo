@@ -3,16 +3,34 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.1 (2026-12-05)
+
+### NPU Engine
+- Qwen3-ASR audio tower running on the NPU (stem convolutions through 24 pre-LN layers and projection), plus an opt-in NPU audio encoder path (`MBUFO_ASR_ENCODER=npu`) with host-fp32 parity (cosine 0.998-0.9995).
+- Pipelined host/NPU overlap in the generic quantized GEMM (double-buffered; +9-12% wall time at M>=1024 with bit-identical results; disable with `MBUFO_NPU_NO_GEMM_PIPE=1`).
+- Qwen3-4B text encoder on the engine; multithreaded EmbeddingGemma2 host path with device-path analysis.
+- VAE decoder fully on NPU convolutions; 2D convolution via im2col GEMM; SwiGLU and attention overlay kernel variants; device-side KV append and wide-N LM head.
+- New tests: NPU ASR encoder parity, strided conv2d, op-graph models, VAE decode.
+
+### Inference Performance (Qwen4-35B-A3B)
+- Cached RmsNorm kernels and Q4_0/Q4_1/Q5_1 decode copy paths; generalized mixing with WMMA experts.
+- Refreshed 2K-context AR benchmarks in README.
+
+### Chat Template and Capability Fixes
+- Llama: interleaved RoPE pairs, no duplicate BOS in rendered prompts.
+- DeepSeek: runner advertises snapshot and fork capabilities.
+- Laguna/GPT-OSS: reasoning and tool-call parsing fixes, Harmony channel parsing in streams.
+
 ## v0.45.0 (2026-12-05)
 
 ### Reasoning Capability Contract (`src/core/reasoning.hpp`, serve)
 - **Every model family declares a machine-readable thinking contract** (`ReasoningCapability`): support level (`native`/`unknown`/`none`), off switch, effort steps, budget enforcement, defaults, ceiling.
-- **Pure-virtual enforcement**: `TextModelRunner::reasoning_capability()` is pure virtual (9 runners implemented: Qwen/DeepSeek/FlashNext/GptOss/Inkling/Laguna/Llama/Glimmer/Gemma4) — a new family cannot compile without declaring its contract, so agents never silently misfire.
-- **Per-request enforcement on chat / Messages / Responses / count_tokens**: unsupported off-switches fail fast with `invalid_reasoning` (protects always-on families like inkling/gpt-oss from degenerate no-think states); a soft server default off yields to the model instead of failing; efforts collapse to the nearest native step (reported); budgets clamp to the family ceiling.
-- **Discovery & feedback**: `/v1/models` and `/admin/models` advertise each loaded model's `reasoning` block; every chat/completions response carries `metadata.reasoning_applied` plus an `X-Mbufo-Reasoning-Applied` header, so agents (opencode, dsh) can verify the interlock instead of trusting it.
-- **Admin surface**: new `GET /admin/reasoning` (per-model capability + effective defaults) and `POST /admin/reasoning` (override a loaded model's defaults live: `enabled`, `effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `preserve_thinking`, `budget_tokens`).
-- **Dialects accepted** (unchanged, now resolved against capability): `thinking.type`, `reasoning_effort`, `chat_template_kwargs.*`, Responses `reasoning`, `reasoning_budget_tokens`/`thinking_budget_tokens`.
-- Family matrix: Qwen/FlashNext `{low,medium,xhigh}` default xhigh; DeepSeek `{low,high,max}` default high; GPT-OSS `{low,medium,high}` always-on; Inkling continuous levels always-on; Laguna/Glimmer/Gemma4 pass-through + budget; Llama pass-through.
+- **Compile-time enforcement**: `TextModelRunner::reasoning_capability()` is pure virtual (implemented by all nine runners: Qwen, DeepSeek, FlashNext, GPT-OSS, Inkling, Laguna, Llama, Glimmer, Gemma4), so a new model family cannot compile without declaring its contract and agents never silently misfire.
+- **Per-request enforcement on chat, Messages, Responses, and token counting**: explicit requests to disable thinking on always-on families fail fast with `invalid_reasoning` (protecting models like Inkling and GPT-OSS from degenerate no-think states); a soft server-level default off yields to the model instead of failing; requested efforts collapse to the nearest supported native step (reported); token budgets clamp to the family ceiling.
+- **Discovery and feedback**: `/v1/models` and `/admin/models` advertise each loaded model's `reasoning` block; every chat completion carries `metadata.reasoning_applied` plus an `X-Mbufo-Reasoning-Applied` header, so agents can verify the applied settings instead of trusting them blindly.
+- **Admin surface**: new `GET /admin/reasoning` (per-model capability plus effective defaults) and `POST /admin/reasoning` (override a loaded model's defaults live: `enabled`, `effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `preserve_thinking`, `budget_tokens`).
+- **Accepted request dialects** (unchanged, now resolved against the capability): `thinking.type`, `reasoning_effort`, `chat_template_kwargs.*`, Responses-style `reasoning`, `reasoning_budget_tokens`/`thinking_budget_tokens`.
+- Family matrix: Qwen/FlashNext `{low, medium, xhigh}`, default xhigh; DeepSeek `{low, high, max}`, default high; GPT-OSS `{low, medium, high}`, always-on; Inkling continuous levels, always-on; Laguna/Glimmer/Gemma4 pass-through with budget enforcement; Llama pass-through.
 
 ## v0.44.1 (2026-12-04)
 
