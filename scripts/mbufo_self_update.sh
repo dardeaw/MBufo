@@ -99,6 +99,21 @@ fi
 
 rm -f "$REPO_DIR/build/release/mbufo.prev" "$REPO_DIR/build/release/mbufo.bak"
 
+# Deploy: the service runs from a versioned binary behind the `mbufo`
+# symlink (systemd ExecStart), NOT from build/release. Without this
+# step a "successful" update would restart the OLD binary.
+DEPLOY_VER="$(tr -d ' \t\r\n' < "$REPO_DIR/version.txt")"
+DEPLOY_SHORT="${TARGET_SHA:0:8}"
+DEPLOY_EXE="$(readlink -f "/proc/${SERVER_PID}/exe" 2>/dev/null || true)"
+if [ -z "$DEPLOY_EXE" ] || [ ! -f "$DEPLOY_EXE" ]; then
+  DEPLOY_EXE="/home/dardeaw/mbufo-prod/mbufo"
+fi
+DEPLOY_DIR="$(dirname "$DEPLOY_EXE")"
+DEPLOY_NAME="mbufo-v${DEPLOY_VER}-${DEPLOY_SHORT}"
+echo "[self-update] deploying $REPO_DIR/build/release/mbufo -> $DEPLOY_DIR/$DEPLOY_NAME"
+install -m 0755 "$REPO_DIR/build/release/mbufo" "$DEPLOY_DIR/$DEPLOY_NAME"
+ln -sfn "$DEPLOY_NAME" "$DEPLOY_DIR/mbufo"
+
 write_status "restarting" "Build succeeded. Restarting mbufo service..."
 sleep 1
 
