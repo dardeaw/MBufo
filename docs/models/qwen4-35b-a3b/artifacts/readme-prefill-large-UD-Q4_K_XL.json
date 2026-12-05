@@ -1,0 +1,62 @@
+{
+ "command": [
+  "mbufo-v0.45.4-2e574249",
+  "serve",
+  "--port",
+  "58771",
+  "--sessions",
+  "1",
+  "llm",
+  "--model",
+  "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--context",
+  "262144",
+  "--served-model-name",
+  "bench",
+  "--think",
+  "off",
+  "--kv-quant",
+  "f16",
+  "--speculative",
+  "mtp",
+  "--mtp-model",
+  "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+ ],
+ "date": "2026-12-05 22:37",
+ "rows": {
+  "131072": {
+   "prompt_n": [
+    128673,
+    128673
+   ],
+   "pp": [
+    1939.2,
+    1938.5
+   ],
+   "tg": [
+    73.26,
+    67.75
+   ],
+   "pp_median": 1938.9,
+   "tg_median": 70.5,
+   "draft_accept_mean": 0.499
+  },
+  "250000": {
+   "prompt_n": [
+    236094,
+    236094
+   ],
+   "pp": [
+    1861.5,
+    1863.5
+   ],
+   "tg": [
+    129.13,
+    130.85
+   ],
+   "pp_median": 1862.5,
+   "tg_median": 129.99,
+   "draft_accept_mean": 0.928
+  }
+ }
+}

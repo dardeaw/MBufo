@@ -28,13 +28,13 @@ def main():
     a.add_argument("--reps", type=int, default=3)
     a.add_argument("--out", required=True)
     a.add_argument("--port", type=int, default=58741)
-    a.add_argument("--extra", default="", help="extra server args")
+    a.add_argument("--kv", default="f16", help="MBufo --kv-quant"); a.add_argument("--extra", default="", help="extra server args")
     o = a.parse_args()
     words = open(os.environ["MBUFO_BENCH_CORPUS"], encoding="utf-8").read().split()
     port = o.port
     if o.server == "mbufo":
         cmd = [o.bin, "serve", "--port", str(port), "--sessions", "1", "llm", "--model", o.gguf,
-               "--context", str(o.context), "--served-model-name", "bench", "--think", "off"]
+               "--context", str(o.context), "--served-model-name", "bench", "--think", "off", "--kv-quant", o.kv]
         if o.mode == "mtp":
             cmd += ["--speculative", "mtp", "--mtp-model", o.mtp]
         ready = "/ready"
@@ -74,9 +74,10 @@ def main():
             probe = ask(1000, 1, start)
             ratio = (probe["timings"]["prompt_n"] + probe["timings"].get("cache_n", 0)) / 1000.0
             nw = int(size / ratio * 0.9)
-            for _ in range(6):  # calibrate until within 3% (never beyond the context)
+            tol, loops = (0.03, 6) if size <= 65536 else (0.08, 2)
+            for _ in range(loops):  # calibrate until within tolerance (never beyond the context)
                 d = ask(nw, 1, start); got = d["timings"]["prompt_n"] + d["timings"].get("cache_n", 0)
-                if abs(got - size) <= 0.03 * size: break
+                if abs(got - size) <= tol * size: break
                 nw = int(nw * size / got)
             pps, tgs, ns, acc = [], [], [], []
             for _ in range(o.reps):

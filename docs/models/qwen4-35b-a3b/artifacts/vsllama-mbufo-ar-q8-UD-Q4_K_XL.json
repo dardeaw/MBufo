@@ -1,0 +1,43 @@
+{
+ "command": [
+  "mbufo-v0.45.4-2e574249",
+  "serve",
+  "--port",
+  "58772",
+  "--sessions",
+  "1",
+  "llm",
+  "--model",
+  "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--context",
+  "8192",
+  "--served-model-name",
+  "bench",
+  "--think",
+  "off",
+  "--kv-quant",
+  "q8"
+ ],
+ "date": "2026-12-05 23:13",
+ "rows": {
+  "2048": {
+   "prompt_n": [
+    1964,
+    1964,
+    1964
+   ],
+   "pp": [
+    2145.4,
+    2146.3,
+    2148.6
+   ],
+   "tg": [
+    57.81,
+    56.95,
+    57.13
+   ],
+   "pp_median": 2146.3,
+   "tg_median": 57.13
+  }
+ }
+}

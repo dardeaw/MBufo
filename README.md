@@ -175,6 +175,8 @@ Same weights, greedy decoding, release builds, re-measured on one Strix Halo nod
 | **DeepSeek V4 Flash** (IQ2_XXS mix) | 432 / 63 | **+586%** | 15.8 / 14.2 | +12% |
 | **Laguna-XS-2.1** (Q4_K_M) | 1586 / 930 | **+71%** | 60.4 / 61.8 | -2% |
 | **Laguna-S-2.1** (Q4_K_M) | 652 / 497 | **+31%** | 26.6 / 26.6 | 0% |
+| **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2146 / 1064 | **+102%** | 57.1 / 41.0 | +39% |
+| **Qwen4-35B-A3B** (UD-Q4_K_M) | 2495 / 1088 | **+129%** | 59.2 / 40.6 | +46% |
 
 Embedding and reranking (one request through the HTTP server, lengths in tokens):
 
@@ -382,22 +384,22 @@ Conditions (re-measured for this release, through the HTTP server): cold KV (uni
 
 | Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
 |---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | **2039.5** | 1909.7 |
-| **8K** | 551 | 515 | 1708 | 1678 | **2023.5** | 1928.5 |
-| **32K** | 525 | 512 | 1679 | 1672 | 1961.5 | **2087.8** |
-| **64K** | 467 | 479 | 1643 | 1637 | 1810.5 | **2079.6** |
-| **128K** | 382 | 392 | 1585 | 1587 | 1640.8 | **1998.8** |
-| **250K** | — | — | 1512 | 1518 | 1537.8 | **1884.1** |
+| **2K** | 533 | 534 | 1733 | 1719 | 2113.8 | **2437.6** |
+| **8K** | 551 | 515 | 1708 | 1678 | 2054.5 | **2306.9** |
+| **32K** | 525 | 512 | 1679 | 1672 | 1997.1 | **2231.2** |
+| **64K** | 467 | 479 | 1643 | 1637 | 1960.5 | **2179.2** |
+| **128K** | 382 | 392 | 1585 | 1587 | 1938.9 | **2157.1** |
+| **250K** | — | — | 1512 | 1518 | 1862.5 | **2059.9** |
 
 ### Decode (tok/s; speculative enabled where the model has a draft: 27B DFlash2, Flash-Next MTP; the two Qwen4 columns are not yet re-measured per mode)
 
 | Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
 |---|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 24.6 | 22.5 | **54.4** | 52.1 | 47.4 | 52.0 |
-| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | **59.2** | 56.0 | 47.0 | 51.9 |
-| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | **64.2** | 54.5 | 56.0 |
-| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 67.8 | **88.6** |
-| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 72.1 | **93.8** |
+| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **80.5** | 76.1 |
+| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 79.4 | **92.0** |
+| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | **92.5** | 70.7 |
+| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 91.3 | **91.4** |
+| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | **134.9** | 87.1 |
 
 Note: Both `Qwen4-35B-A3B` `UD-Q4_K_XL` and `UD-Q4_K_M` pass `tool_ladder.py` (`0..32K`) **18/18**.
 
