@@ -1090,9 +1090,11 @@ int GemmaEmb(const std::string& gguf, bool host_only) {
       if (rep == 1) {
         worst_npu = std::min(worst_npu, cn);
         std::printf(
-            "text%zu tokens=%zu npu_ms=%.1f cos(host,cpu)=%.5f "
-            "cos(npu,cpu)=%.5f\n",
-            i, ids.size(), nms, ch, cn);
+            "text%zu tokens=%zu npu_ms=%.1f (linear %.1f attention %.1f other "
+            "host %.1f) cos(host,cpu)=%.5f cos(npu,cpu)=%.5f\n",
+            i, ids.size(), nms, npu->last_stats().linear_ms,
+            npu->last_stats().attention_ms, npu->last_stats().other_host_ms, ch,
+            cn);
       }
     }
   }
