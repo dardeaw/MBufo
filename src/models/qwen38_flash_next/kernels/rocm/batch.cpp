@@ -1270,6 +1270,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
                : !HcMixBatch(l.hc_attn, base.res, normed, base.mixed,
                              base.inject, rows, error))
         return false;
+      if (dflash2())
+        CaptureDflash(il, base.res, base.mixed, rows, false, nullptr);
       // Wide mode projects only the leading decode rows here; the chunk
       // projects its own rows inside WideChunkCore.
       if (proj_rows == 0) {

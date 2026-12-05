@@ -66,7 +66,7 @@ MBufo 將 Prefill Chunk 與 Decode 步驟合併至同一個 `ForwardBatch` 與�
 
 在服務層將 Decode 步驟以預處理批次推進（`StepDecodeBatch` / `ExecutePreparedDecodeBatch`），底層注意力算子全面接入共用 Split-K 解碼讀取器（`blocked_splitk`）。在共用 Q8 下，Gemma 4 SWA 層解碼效能提升，27B 注意力層直接讀取開銷極低，且 F16 輸出維持全精度位元精確。
 
-### 單流速度：Flash-Next 與 27B
+### 單流速度：Flash-Next、Qwen4 與 27B
 
 單節點 Strix Halo、一次一個請求、冷啟動 KV、F16 KV、開啟投機解碼（tok/s，本版本經 HTTP 服務測量）。完整表格見「效能基準」一節。
 
@@ -76,6 +76,8 @@ MBufo 將 Prefill Chunk 與 Decode 步驟合併至同一個 `ForwardBatch` 與�
 | Flash-Next Q4_K_XL | 1719 | 1672 | 1587 | 52.1 | 81.7 |
 | 27B Q4_K_XL | 533 | 525 | 382 | 24.6 | 55.7 |
 | 27B FP4-FAST | 534 | 512 | 392 | 22.5 | 52.5 |
+| Qwen4-35B Q4_K_XL | 2417 | 2352 | 2219 | 79.4 | 69.9 |
+| Qwen4-35B Q4_K_M | 2795 | 2654 | 2498 | 90.1 | 158.9 |
 
 ### 負載下三引擎對比（開啟用 MTP）
 
@@ -174,8 +176,8 @@ MBufo 主張精度與效能之間的平衡需經嚴格量測。推薦基準配�
 | **DeepSeek V4 Flash**（IQ2_XXS 混合） | 432 / 63 | **+586%** | 15.8 / 14.2 | +12% |
 | **Laguna-XS-2.1**（Q4_K_M） | 1586 / 930 | **+71%** | 60.4 / 61.8 | -2% |
 | **Laguna-S-2.1**（Q4_K_M） | 652 / 497 | **+31%** | 26.6 / 26.6 | 0% |
-| **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2146 / 1064 | **+102%** | 57.1 / 41.0 | +39% |
-| **Qwen4-35B-A3B** (UD-Q4_K_M) | 2495 / 1088 | **+129%** | 59.2 / 40.6 | +46% |
+| **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2385 / 1064 | **+124%** | 60.0 / 41.0 | +46% |
+| **Qwen4-35B-A3B** (UD-Q4_K_M) | 2791 / 1088 | **+157%** | 61.8 / 40.6 | +52% |
 
 Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 token）：
 
@@ -200,7 +202,7 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 
 - Inkling-2-Mini（UD-Q4_K_M、h6，關閉推測解碼，經 HTTP 服務測得）：2K tokens prefill 1,325 tok/s，23K tokens 1,053 tok/s；2K 上下文 decode 31.6 tok/s。該 llama.cpp 版本無法載入其循環架構，故無 llama.cpp 對照。
 
-- Qwen4-35B-A3B 兩列：llama.cpp `4066b9d40`（已支援 `qwen4exp`），同一份權重，MBufo 用 blocked-Q8 KV、llama.cpp 用 F16，兩邊皆關閉投機解碼。下方 Benchmarks 一節是 F16 KV、開 MTP 的數字。
+- Qwen4-35B-A3B 兩列：llama.cpp `4066b9d40`（已支援 `qwen4exp`），同一份權重，MBufo 用 blocked-Q8 KV、llama.cpp 用 F16，兩邊皆關閉投機解碼。下方 Benchmarks 一節是 F16 KV、開 DFlash2 的數字。
 
 - EmbeddingGemma 2（BF16，文字路徑；`tools/convert/embeddinggemma2_to_gguf.py`）尚不受 llama.cpp 支援，因此沒有 llama.cpp 對照。MBufo 的向量與獨立的 PyTorch 實作一致（6 段 4 到 908 token 的文字，餘弦相似度 1.000000）。經 HTTP 服務，15 到 23 token 的請求約 10 ms，908 token 為 76 ms（11.9K tok/s）；同一節點上以 32 個 CPU 執行緒（FP32）執行的 PyTorch 實作，13 token 需要 24.7 ms，908 token 需要 364 ms（這台機器上的 PyTorch ROCm 無法執行）。
 
@@ -215,7 +217,7 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 | 模型 | 參數量 | 投機草稿支援 | 特性與架構亮點 |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next**（主力） | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL、Blocked-Q8 KV |
-| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `qwen4exp`（融合 QKV/gate、beta/alpha、HC down_inject）、UD-Q4_K_XL / UD-Q4_K_M + BF16 視覺、Blocked-Q8 KV |
+| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP / DFlash2 | `qwen4exp`（融合 QKV/gate、beta/alpha、HC down_inject）、UD-Q4_K_XL / UD-Q4_K_M + BF16 視覺、Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (含 Q8) | 支援 Dense 與 MoE 路徑，推薦 UD-Q4_K_XL |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 鏡像) | 具備原生 Tool 支援，SWA 共用 Q8 |
 | **Gemma 4 E4B / E2B** | 4B / 2B 有效參數（逐層嵌入） | — | Q4_0 QAT；PLE（Q6_K gather）、共用 KV 層、WMMA 大 head prefill |
@@ -381,22 +383,22 @@ curl http://localhost:8741/admin/eject -H "Content-Type: application/json" -d '{
 
 | Token 規模 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
 |---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | 2113.8 | **2437.6** |
-| **8K** | 551 | 515 | 1708 | 1678 | 2054.5 | **2306.9** |
-| **32K** | 525 | 512 | 1679 | 1672 | 1997.1 | **2231.2** |
-| **64K** | 467 | 479 | 1643 | 1637 | 1960.5 | **2179.2** |
-| **128K** | 382 | 392 | 1585 | 1587 | 1938.9 | **2157.1** |
-| **250K** | — | — | 1512 | 1518 | 1862.5 | **2059.9** |
+| **2K** | 533 | 534 | 1733 | 1719 | 2417.0 | **2795.0** |
+| **8K** | 551 | 515 | 1708 | 1678 | 2435.7 | **2762.4** |
+| **32K** | 525 | 512 | 1679 | 1672 | 2352.1 | **2654.1** |
+| **64K** | 467 | 479 | 1643 | 1637 | 2292.5 | **2589.2** |
+| **128K** | 382 | 392 | 1585 | 1587 | 2218.5 | **2497.9** |
+| **250K** | — | — | 1512 | 1518 | 2123.7 | **2375.5** |
 
 ### Decode 速度（tok/s，開啟投機解碼）
 
 | 測試場景 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
 |---|---:|---:|---:|---:|---:|---:|
-| 散文生成 (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **80.5** | 76.1 |
-| 費氏數列生成 (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 79.4 | **92.0** |
-| JSON 結構生成 (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | **92.5** | 70.7 |
-| 程式碼貪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 91.3 | **91.4** |
-| 重複文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | **134.9** | 87.1 |
+| 散文生成 (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | 79.4 | **90.1** |
+| 費氏數列生成 (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 96.1 | **116.2** |
+| JSON 結構生成 (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | **106.3** | 87.8 |
+| 程式碼貪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 99.6 | **121.8** |
+| 重複文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.9 | **158.9** |
 
 註：`Qwen4-35B-A3B` `UD-Q4_K_XL` 與 `UD-Q4_K_M` 於 `tool_ladder.py`（`0..32K`）皆為 **18/18 PASS**。
 

@@ -24,9 +24,12 @@ def main():
     a.add_argument("--bin", required=True); a.add_argument("--gguf", required=True); a.add_argument("--mtp", required=True)
     a.add_argument("--context", type=int, default=262144); a.add_argument("--out", required=True)
     a.add_argument("--port", type=int, default=58760); a.add_argument("--kv", default="f16"); a.add_argument("--reps", type=int, default=3)
+    a.add_argument("--speculative", choices=["mtp", "dflash2", "none"], default="mtp")
     o = a.parse_args()
     cmd = [o.bin, "serve", "--port", str(o.port), "--sessions", "1", "llm", "--model", o.gguf, "--context", str(o.context),
-           "--served-model-name", "bench", "--think", "off", "--speculative", "mtp", "--mtp-model", o.mtp, "--kv-quant", o.kv]
+           "--served-model-name", "bench", "--think", "off", "--kv-quant", o.kv]
+    if o.speculative == "mtp": cmd += ["--speculative", "mtp", "--mtp-model", o.mtp]
+    elif o.speculative == "dflash2": cmd += ["--speculative", "dflash2", "--dflash-model", o.mtp]
     proc = subprocess.Popen(cmd, stdout=open(o.out + ".log", "w"), stderr=subprocess.STDOUT)
     base = f"http://127.0.0.1:{o.port}"
     try:

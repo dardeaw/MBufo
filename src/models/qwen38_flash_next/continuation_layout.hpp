@@ -29,6 +29,7 @@ enum class ContinuationPart {
   kDraftRawKeys,
   kDraftResidual,
   kKeptHidden,
+  kDraftWindow,
 };
 
 struct ContinuationComponent {
@@ -54,7 +55,8 @@ public:
   // value grid can be narrower than the key grid (MBUFO_KV_V4).
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
                      std::uint32_t kept_rows, bool kv_int8 = false,
-                     bool kv_key_4bit = false, bool kv_value_4bit = false);
+                     bool kv_key_4bit = false, bool kv_value_4bit = false,
+                     std::size_t draft_window_bytes = 0);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }

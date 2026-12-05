@@ -1,4 +1,5 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/dflash2_kernels.hpp"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -897,6 +898,8 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
       floats += conv + recurrent_floats;
   if (c.ple_layer >= 0)
     floats += std::size_t{c.PleConvHistory()} * c.HcDim();
+  if (dflash2())
+    floats += std::size_t{kDflashPrefillRows} * c.hidden_size / 2;
   if (!checkpoint_storage_) {
     // Forward scratch is shared by the executor. The checkpoint is frozen
     // into private snapshot storage before another session can reuse it.
@@ -916,8 +919,12 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     view.ple_history_ = storage;
     storage += std::size_t{c.PleConvHistory()} * c.HcDim();
   }
-  if (source.mtp_enabled_)
+  if (source.mtp_enabled_) {
     view.mtp_.target_hidden = storage;
+    storage += std::size_t{options_.max_speculative} * c.HcDim();
+  }
+  if (dflash2())
+    checkpoint->dflash_window = storage;
   return checkpoint;
 }
 
@@ -1000,6 +1007,8 @@ Executor::~Executor() {
   }
   (void)hipFree(batch_logits_);
   (void)hipFree(verification_penalties_);
+  (void)hipFree(dflash_small_);
+  (void)hipFree(dflash_wide_);
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
@@ -1036,9 +1045,19 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   // The first greedy verification otherwise resolves the shared argmax
   // module on the decode path. Preparation launches no trial kernels.
-  if (e->has_mtp() && !Check(mbufo::hip::PrepareBatchedGPUArgmax(),
-                             "MTP argmax preparation", error_msg))
+  if (e->speculative() && !Check(mbufo::hip::PrepareBatchedGPUArgmax(),
+                                 "MTP argmax preparation", error_msg))
     return nullptr;
+  if (e->dflash2()) {
+    const std::size_t row = e->DflashFeatureValues() * sizeof(_Float16);
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
+                         kDflashWideRows * row),
+               "DFlash2 features", error_msg) ||
+        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
+                         2 * kDflashPrefillRows * row),
+               "DFlash2 features", error_msg))
+      return nullptr;
+  }
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
   }
@@ -1106,6 +1125,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.mixed_q8_1 = q8_1(hidden);
   s.gdn_q8_1 = q8_1(c.SsmValueDim());
   s.ctx_q8_1 = q8_1(c.AttentionQDim());
+  e->hc_fused_state_ =
+      Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
+  if (e->hc_fused_state_ == nullptr) {
+    return nullptr;
+  }
+  if (!Check(hipMemset(e->hc_fused_state_, 0, HcMixQ8FusedStateBytes()),
+             "zero hc_fused_state", error_msg)) {
+    return nullptr;
+  }
   s.x_q8t =
       Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
   s.res = f32(T * hc_dim);
@@ -1279,7 +1307,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
-  if (model.has_mtp()) {
+  if (model.has_mtp() || e->dflash2()) {
     // The trunk's kept rows are session-owned. Its transient residual and
     // mixer buffers are free while MTP constructs its input. The split
     // projections consume h/embd before the first mixer rewrites xn/mixed.
@@ -1344,9 +1372,10 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
                                                  std::string* error_msg) const {
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
-  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative;
-  if (s->mtp_enabled_ && !has_mtp()) {
-    AssignError(error_msg, "MTP session requires a loaded predictor");
+  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative && has_mtp();
+  if (mode == core::SessionMode::kSpeculative && !speculative()) {
+    AssignError(error_msg,
+                "speculative session requires a loaded MTP or DFlash2 drafter");
     return nullptr;
   }
   const Config& c = config();
@@ -2176,8 +2205,20 @@ const float* InjectWeights(const DeviceMixer& m) {
 
 }  // namespace
 
+bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
+  const Config& c = config();
+  return hc_fused_state_ != nullptr && !MatrixRows(n_tokens) &&
+         n_tokens <= kVecBatch && c.hc_count == 4 &&
+         (c.hidden_size == 2048 || c.hidden_size == 2560) &&
+         c.hc_low_rank == 256 && m.down.type == GgmlType::kQ8_0 &&
+         m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
+         m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
+         m.up.cols == c.hc_low_rank;
+}
+
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
-                       const float* inject_w) const {
+                       const float* inject_w,
+                       const DeviceMixer* next) const {
   const Config& c = config();
   inject_fused_ = nullptr;
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
@@ -2238,7 +2279,15 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     return;
   }
   // A decode batch's next mixer quantizes xn for its down projection: the
-  // combine writes those rows as well.
+  // combine writes those rows as well, or joins that mixer's single launch.
+  if (next != nullptr && gamma != nullptr && !MatrixRows(n_tokens) &&
+      FusedMixer(*next, n_tokens)) {
+    pending_combine_ = {next,      res,           gamma, s_.block_out,
+                        s_.inject, inject_parts_, s_.xn, s_.xn_q8_1,
+                        n_tokens};
+    xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
+    return;
+  }
   if (!MatrixRows(n_tokens) && UnpaddedQ8(c.HcDim()) &&
       HcCombineQ8_1(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn,
                     s_.xn_q8_1, n_tokens, c.hidden_size, c.hc_count, c.rms_eps,
@@ -2256,6 +2305,52 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      bool no_f32) const {
   const Config& c = config();
   mixed_q8_ready_ = {};  // `mixed` is rewritten below
+  if (pending_combine_.mixer != nullptr) {
+    const PendingCombine p = pending_combine_;
+    pending_combine_ = {};
+    const bool fused_inject = inject != nullptr && !m.inject.empty() &&
+                              m.inject.type == GgmlType::kF32;
+    if (normed && p.mixer == &m && p.res == res && p.n == n_tokens &&
+        !half_only && !no_f32) {
+      HcFusedMix mix{
+          m.down.data,
+          m.up.data,
+          p.res,
+          p.block_out,
+          p.inject,
+          p.inject_parts,
+          p.gamma,
+          p.xn,
+          p.xn_q8,
+          s_.lo,
+          s_.lo_q8_1,
+          static_cast<std::uint32_t>(
+              qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 *
+              32),
+          fused_inject ? m.inject.f32() : nullptr,
+          mixed,
+          s_.mixed_q8_1,
+          fused_inject ? inject : nullptr,
+          c.hidden_size,
+          c.hc_count,
+          c.hc_low_rank,
+          c.rms_eps,
+          1.0F / static_cast<float>(c.hc_count)};
+      if (!HcMixQ8Fused(hc_fused_state_, mix, n_tokens, stream_)) {
+        AssignError(error_msg, "fused HC mixer failed");
+        return false;
+      }
+      inject_fused_ = nullptr;
+      q8t_src_ = nullptr;
+      half_src_ = nullptr;
+      mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
+      inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
+      return inject == nullptr || m.inject.empty() || fused_inject ||
+             Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
+    }
+    HcCombineQ8_1(p.res, p.block_out, p.inject, p.inject_parts, p.gamma, p.xn,
+                  p.xn_q8, p.n, c.hidden_size, c.hc_count, c.rms_eps, stream_);
+  }
   // Without `normed` this mixer's grouped norm of res is computed here (F32);
   // otherwise the previous combine produced it, as F16 plus tiled Q8 on the
   // wide route or as F32 in s_.xn (with its Q8_1 rows on a decode batch).
@@ -2622,7 +2717,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= options_.max_batch;
   const bool half_output =
-      tiled && l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144;
+      tiled && ((l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144) ||
+                (l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096));
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
@@ -2795,8 +2891,10 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         !KvValueIs4Bit(options_.kv_format) &&
         !KvKeyIs4Bit(options_.kv_format) && !projections_ready && q8_fused_ok &&
         WidePrefill(n_tokens) && n_tokens <= options_.max_batch &&
-        DenseF16Route(l.attn_qkv, n_tokens) && l.attn_qkv.rows == 13312 &&
-        l.attn_qkv.cols == 2560 && c.num_heads == 24 && c.num_kv_heads == 2 &&
+        DenseF16Route(l.attn_qkv, n_tokens) &&
+        l.attn_qkv.rows == (2 * c.num_heads + 4) * 256 &&
+        l.attn_qkv.cols == c.hidden_size &&
+        (c.num_heads == 24 || c.num_heads == 16) && c.num_kv_heads == 2 &&
         c.head_dim == 256 && c.rotary_dim == 64;
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
@@ -2805,13 +2903,13 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
             l.attn_qkv.data, static_cast<const __half*>(s_.x_half),
             l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate,
             s.k_cache_kv, s.v_cache_kv, n_tokens, pos, c.rope_theta, c.rms_eps,
-            stream_, s.rope);
+            stream_, s.rope, c.num_heads, c.hidden_size);
       } else {
         prepared = AttentionF16Gemm(
             l.attn_qkv.data, static_cast<const __half*>(s_.x_half),
             l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate,
             s.k_cache, s.v_cache, n_tokens, pos, c.rope_theta, c.rms_eps,
-            stream_, s.rope, yarn_);
+            stream_, s.rope, yarn_, c.num_heads, c.hidden_size);
       }
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
@@ -3424,7 +3522,7 @@ bool Executor::WideFfn(const DeviceLayer& l, std::uint32_t il,
                       l.router.type == GgmlType::kF16 &&
                       l.shexp_gate.type == GgmlType::kQ8_0 &&
                       l.shexp_up.type == GgmlType::kQ8_0;
-  Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn));
+  Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn), &l.hc_ffn);
   if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
              false, no_f32) ||
       !Moe(l, s_.mixed, s_.block_out, rows, error_msg))
@@ -3447,10 +3545,17 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
+  const bool paired_gate_type =
+      l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
+      l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+      l.ffn_gate_exps.type == GgmlType::kQ5_K;
   const std::uint32_t down_tile_rows =
-      (l.ffn_down_exps.type == GgmlType::kQ4_K ||
-       l.ffn_down_exps.type == GgmlType::kQ5_K)
-          ? 48
+      l.ffn_down_exps.type == GgmlType::kQ4_K ? 48
+      : paired_gate_type &&
+              (l.ffn_down_exps.type == GgmlType::kQ5_K ||
+               l.ffn_down_exps.type == GgmlType::kQ5_1 ||
+               l.ffn_down_exps.type == GgmlType::kQ8_0)
+          ? 128
           : 64;
   if (!RouteHints(n_tokens, error_msg, down_tile_rows)) {
     return false;
@@ -3885,6 +3990,65 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   return true;
 }
 
+std::size_t Executor::DflashFeatureValues() const noexcept {
+  return std::size_t{d2::kFeatures} * config().hidden_size;
+}
+
+void Executor::CaptureDflash(std::uint32_t il, const float* res,
+                             const float* mixed, std::uint32_t n, bool wide,
+                             const PrefillCheckpoint* checkpoint) const {
+  const auto& layers = options_.dflash2_layers;
+  const auto it = std::find(layers.begin(), layers.end(), il);
+  if (it == layers.end() || n == 0)
+    return;
+  DflashFeatures f;
+  if (!wide) {
+    f = LastDflashFeatures(false);
+    f.ranges[0].rows = std::min(n, kDflashWideRows);
+  } else {
+    f.data = dflash_wide_;
+    std::array<std::pair<std::uint32_t, std::uint32_t>, 2> w{};
+    std::size_t nw = 0;
+    if (checkpoint != nullptr && checkpoint->tokens <= n)
+      w[nw++] = {checkpoint->tokens > kDflashPrefillRows
+                     ? checkpoint->tokens - kDflashPrefillRows
+                     : 0U,
+                 checkpoint->tokens};
+    w[nw++] = {n > kDflashPrefillRows ? n - kDflashPrefillRows : 0U, n};
+    std::sort(w.begin(), w.begin() + nw);
+    std::uint32_t row = 0;
+    for (std::size_t i = 0; i < nw; ++i) {
+      auto [lo, hi] = w[i];
+      if (f.count &&
+          lo < f.ranges[f.count - 1].first + f.ranges[f.count - 1].rows) {
+        auto& last = f.ranges[f.count - 1];
+        const auto end = std::max(last.first + last.rows, hi);
+        row += end - (last.first + last.rows);
+        last.rows = end - last.first;
+        continue;
+      }
+      f.ranges[f.count++] = {lo, hi - lo, row};
+      row += hi - lo;
+    }
+  }
+  const int hidden = static_cast<int>(config().hidden_size);
+  const std::size_t ld = DflashFeatureValues();
+  const int slot = static_cast<int>(it - layers.begin());
+  for (std::uint32_t i = 0; i < f.count; ++i) {
+    const int first = static_cast<int>(f.ranges[i].first);
+    const int rows = static_cast<int>(f.ranges[i].rows);
+    _Float16* out = (wide ? dflash_wide_ : dflash_small_) +
+                    std::size_t{f.ranges[i].row} * ld;
+    if (options_.dflash2_mixed)
+      d2::MixedFeature(stream_, hidden, mixed, first, rows, out,
+                       static_cast<int>(ld), slot);
+    else
+      d2::HcMean(stream_, hidden, res, first, rows, out, static_cast<int>(ld),
+                 slot);
+  }
+  dflash_last_[wide ? 1 : 0] = f;
+}
+
 bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t n_logits, bool download_logits,
                            bool speculative, bool sparse,
@@ -3922,13 +4086,17 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
     const bool half_only = WidePrefill(n) && n <= options_.max_batch &&
-                           l.linear && DenseF16Route(l.ssm_in, n) &&
+                           l.linear &&
+                           !(options_.dflash2_mixed && DflashLayer(il)) &&
+                           DenseF16Route(l.ssm_in, n) &&
                            l.ssm_alpha_beta.type == GgmlType::kF16 &&
                            l.ssm_alpha_beta.cols == l.ssm_in.cols;
     if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
                half_only)) {
       return false;
     }
+    if (dflash2())
+      CaptureDflash(il, s_.res, s_.mixed, n, prefill_phase, checkpoint);
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
@@ -3954,13 +4122,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
 
-    const float* next_norm =
-        il + 1 < c.num_layers
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
+    const DeviceMixer* next_mixer =
+        il + 1 < c.num_layers && !c.IsPleLayer(il + 1)
+            ? &layers[il + 1].hc_attn
             : nullptr;
+    const float* next_norm =
+        next_mixer != nullptr ? next_mixer->norm.f32() : nullptr;
     const float* next_inject =
-        next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
+        next_mixer != nullptr ? InjectWeights(*next_mixer) : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
     // and the checkpoint frontier consume the final layer's residual.
     // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
@@ -3979,12 +4148,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
                           l.shexp_up.type == GgmlType::kQ8_0;
-      Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn));
+      Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn), &l.hc_ffn);
       if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
                  false, no_f32) ||
           !Moe(l, s_.mixed, s_.block_out, rows, error_msg))
         return false;
-      Combine(s_.res, next_norm, rows, next_inject);
+      Combine(s_.res, next_norm, rows, next_inject, next_mixer);
       return true;
     };
     if (skipped != 0) {

@@ -10,7 +10,7 @@ llama.cpp reference: `4066b9d40` (HIP, gfx1151, `-fa on`) with its `qwen4exp` su
 
 ## Prefill and decode, MBufo vs llama.cpp (December 5, Q4_K_M, F16 KV, HTTP)
 
-MBufo v0.45.4 (`2e574249`, `--kv-quant f16`) against llama.cpp `4066b9d40`
+MBufo (`feat/qwen4-pp-dflash2`, `--kv-quant f16`) against llama.cpp `4066b9d40`
 (F16 KV), one server at a time on an idle GPU (production :8741 stopped; GPU
 use 0% before each run). Driver: `tools/bench/http_pp_tg.py`. Each cell is the
 median of 3 requests, each with a different slice of natural text (an English
@@ -23,10 +23,10 @@ from each server's own `timings`; prompt sizes are the actual token counts.
 
 | Prompt tokens | MBufo pp | llama.cpp pp | MBufo tg | llama.cpp tg |
 | ---: | ---: | ---: | ---: | ---: |
-| ~2K | 2,505 | 1,088 | 61.6 | 40.6 |
-| ~8K | 2,317 | 1,043 | 61.8 | 38.7 |
-| ~32K | 2,252 | 851 | 60.4 | 34.8 |
-| ~62K | 2,201 | 691 | 60.0 | 30.9 |
+| ~2K | 2,804 | 1,088 | 62.6 | 40.6 |
+| ~8K | 2,784 | 1,043 | 61.2 | 38.7 |
+| ~32K | 2,692 | 851 | 61.4 | 34.8 |
+| ~62K | 2,623 | 691 | 61.0 | 30.9 |
 
 **MTP (speculative on, Q8_0 sidecar)**
 
@@ -43,29 +43,30 @@ the three repetitions agree within 1% in every cell. The prompt cache was
 disabled on llama.cpp (`--cache-ram 0`, `--cache-reuse 0`) and never hit on
 MBufo (`cache_n` 0). Artifacts: `artifacts/pp-tg-{mbufo,llama}-{ar,mtp}.json`.
 
-## README tables (v0.45.4, F16 KV, MTP on, context 262,144)
+## README tables (v0.45.4, F16 KV, DFlash2 on, context 262,144)
 
-MBufo v0.45.4 (`2e574249`), `--kv-quant f16`, one session, thinking off, MTP
-sidecar, cold prompts (same driver as above, 3 repetitions up to 64K and 2 at
-128K and 250K). Decode scenarios: `tools/bench/decode_scenarios.py`, chat
-endpoint with server defaults, median of 3 after a warm-up.
+MBufo (`feat/qwen4-pp-dflash2`), `--kv-quant f16`, one session, thinking off,
+DFlash2 sidecar (`Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`), cold prompts (same
+driver as above, 2 repetitions from 2K to 250K). Decode scenarios:
+`tools/bench/decode_scenarios.py --speculative dflash2`, chat endpoint with
+server defaults, median of 3 after a warm-up.
 
 | Context | Q4_K_XL pp | Q4_K_M pp |
 | ---: | ---: | ---: |
-| 2K | 2,113.8 | 2,437.6 |
-| 8K | 2,054.5 | 2,306.9 |
-| 32K | 1,997.1 | 2,231.2 |
-| 64K | 1,960.5 | 2,179.2 |
-| 128K | 1,938.9 | 2,157.1 |
-| 250K | 1,862.5 | 2,059.9 |
+| 2K | 2,417.0 | 2,795.0 |
+| 8K | 2,435.7 | 2,762.4 |
+| 32K | 2,352.1 | 2,654.1 |
+| 64K | 2,292.5 | 2,589.2 |
+| 128K | 2,218.5 | 2,497.9 |
+| 250K | 2,123.7 | 2,375.5 |
 
 | Scenario | Q4_K_XL tg | Q4_K_M tg |
 | --- | ---: | ---: |
-| Prose (temp 0.4) | 80.5 | 76.1 |
-| Fibonacci (temp 0.4) | 79.4 | 92.0 |
-| JSON constraints (temp 0) | 92.5 | 70.7 |
-| Greedy code /128 (temp 0) | 91.3 | 91.4 |
-| Repetitive /256 (temp 0) | 134.9 | 87.1 |
+| Prose (temp 0.4) | 79.4 | 90.1 |
+| Fibonacci (temp 0.4) | 96.1 | 116.2 |
+| JSON constraints (temp 0) | 106.3 | 87.8 |
+| Greedy code /128 (temp 0) | 99.6 | 121.8 |
+| Repetitive /256 (temp 0) | 69.9 | 158.9 |
 
 Artifacts: `artifacts/readme-prefill-*.json`, `artifacts/readme-decode-*.json`.
 The 128K and 250K prompts wrap the 80K-word corpus, so their text repeats; only
@@ -78,8 +79,8 @@ prompt and decode at ~2K context, median of 3.
 
 | Weights | Prefill MBufo / llama.cpp | Delta | Decode MBufo / llama.cpp | Delta |
 | --- | ---: | ---: | ---: | ---: |
-| UD-Q4_K_XL | 2,146 / 1,064 | +102% | 57.1 / 41.0 | +39% |
-| UD-Q4_K_M | 2,495 / 1,088 | +129% | 59.2 / 40.6 | +46% |
+| UD-Q4_K_XL | 2,385 / 1,064 | +124% | 60.0 / 41.0 | +46% |
+| UD-Q4_K_M | 2,791 / 1,088 | +157% | 61.8 / 40.6 | +52% |
 
 ## Speculative decoding and request sampling
 

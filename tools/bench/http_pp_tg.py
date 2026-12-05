@@ -19,7 +19,7 @@ def post(url, body, timeout=1800):
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--server", choices=["mbufo", "llama"], required=True)
-    a.add_argument("--mode", choices=["ar", "mtp"], required=True)
+    a.add_argument("--mode", choices=["ar", "mtp", "dflash2"], required=True)
     a.add_argument("--bin", required=True)
     a.add_argument("--gguf", required=True)
     a.add_argument("--mtp", required=True)
@@ -37,6 +37,8 @@ def main():
                "--context", str(o.context), "--served-model-name", "bench", "--think", "off", "--kv-quant", o.kv]
         if o.mode == "mtp":
             cmd += ["--speculative", "mtp", "--mtp-model", o.mtp]
+        elif o.mode == "dflash2":
+            cmd += ["--speculative", "dflash2", "--dflash-model", o.mtp]
         ready = "/ready"
     else:
         cmd = [o.bin, "-m", o.gguf, "-c", str(o.context), "-np", "1", "--port", str(port), "--host", "127.0.0.1",

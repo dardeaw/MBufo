@@ -1,4 +1,5 @@
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
+#include "src/models/qwen38_flash_next/dflash2.hpp"
 
 #include <algorithm>
 #include <array>
@@ -201,6 +202,7 @@ public:
   std::vector<cache::ComponentPosition> expected;
   std::vector<Coverage> coverage;
   std::array<std::byte, kContinuationMetadataBytes> metadata{};
+  Dflash2::WindowHeader window{};
 };
 
 struct ContinuationAdapter::Region {
@@ -220,16 +222,24 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       mode_(mode),
       context_(context),
       layout_(model_ ? model_->config() : Config{},
-              mode == core::SessionMode::kSpeculative, context,
+              mode == core::SessionMode::kSpeculative && model_ &&
+                  model_->HasMtp(),
+              context,
               model_ ? model_->executor_->max_speculative() : 0,
               model_ ? model_->KvCacheBlocked() : false,
               model_ ? model_->KvKey4Bit() : false,
-              model_ ? model_->KvValue4Bit() : false),
+              model_ ? model_->KvValue4Bit() : false,
+              (mode == core::SessionMode::kSpeculative && model_ &&
+               model_->dflash_)
+                  ? sizeof(Dflash2::WindowHeader) +
+                        model_->dflash_->WindowBytes()
+                  : 0),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
       identity_.empty() || context > model_->MaxContext() ||
-      (mode == core::SessionMode::kSpeculative && !model_->HasMtp()))
+      (mode == core::SessionMode::kSpeculative && !model_->HasMtp() &&
+       !model_->HasDflash2()))
     throw std::invalid_argument("invalid Flash-Next adapter configuration");
   const auto put = [&](std::uint32_t value) {
     for (unsigned i = 0; i < 4; ++i)
@@ -354,8 +364,7 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
     throw std::invalid_argument("unsupported Flash-Next in-pass boundary");
   const auto& native = *state.session->session_;
   const auto& config = model_->config();
-  const auto draft =
-      mode_ == core::SessionMode::kSpeculative ? boundary - 1 : 0;
+  const auto draft = model_->HasMtp() ? boundary - 1 : 0;
   return layout_.Positions(
       boundary, draft,
       boundary > config.indexer_top_k ? boundary / config.compress_ratio
@@ -516,6 +525,23 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       if (loading || native.mtp_.residual_valid)
         add(native.mtp_.h, bytes);
       break;
+    case ContinuationPart::kDraftWindow: {
+      const std::size_t header = sizeof(Dflash2::WindowHeader);
+      if (loading) {
+        add(&state.window, header, true);
+        add(session.d2_.restore, bytes - header, false, header);
+      } else if (state.checkpoint) {
+        add(state.checkpoint->dflash_window,
+            std::size_t{state.checkpoint->dflash_rows} *
+                model_->dflash_->WindowRowBytes(),
+            false, header);
+      } else {
+        const auto w = Dflash2::LiveWindow(session.d2_);
+        add(const_cast<void*>(w.data[0]), w.bytes[0], false, header);
+        add(const_cast<void*>(w.data[1]), w.bytes[1], false, header + w.bytes[0]);
+      }
+      break;
+    }
     case ContinuationPart::kKeptHidden:
       add(native.mtp_.target_hidden,
           loading ? bytes
@@ -603,6 +629,23 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   auto region = PrivateRegion(state, component, false);
   if (component.part == ContinuationPart::kMetadata)
     region.pieces = {{host_metadata.data(), 0, host_metadata.size(), true}};
+  Dflash2::WindowHeader window{};
+  if (component.part == ContinuationPart::kDraftWindow) {
+    auto& native = state.CaptureState();
+    if (state.checkpoint) {
+      window.rows = state.checkpoint->dflash_rows;
+      window.end = native.position_;
+    } else {
+      window = Dflash2::LiveWindow(state.session->d2_).header;
+    }
+    if (!region.pieces.empty() && region.pieces.front().offset == 0) {
+      region.pieces.insert(
+          region.pieces.begin(),
+          {&window, 0, sizeof(Dflash2::WindowHeader), true});
+    } else {
+      region.pieces = {{&window, 0, sizeof(Dflash2::WindowHeader), true}};
+    }
+  }
   return Transfer(
       state, false, stream, [&](mbufo::hip::TransferStream& transfer) {
         // Pieces overwrite their ranges. Clear only uncovered bytes, which
@@ -872,6 +915,10 @@ bool ContinuationAdapter::Validate(
   session.lookup_.Restore(metadata.lookup);
   session.draft_token_ = 0;
   session.stats_ = {};
+  if (session.D2Enabled() && state.window.rows != 0) {
+    session.d2_.pending = state.window.rows;
+    session.d2_.pending_end = state.window.end;
+  }
   session.valid_ = true;
   state.restoring = false;
   state.coverage.clear();

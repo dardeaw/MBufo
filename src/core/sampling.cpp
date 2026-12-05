@@ -501,6 +501,18 @@ SamplerState SamplerState::WithoutConstraint() const {
 }
 
 
+bool SamplerState::AllowsToken(TokenId token) const {
+  if (const auto forced = ForcedToken()) {
+    return token == *forced;
+  }
+  if (!config_.constraint || !config_.constraint->grammar ||
+      !config_.constraint->vocabulary) {
+    return true;
+  }
+  return config_.constraint->vocabulary->Allows(
+      *config_.constraint->grammar, constraint_state_, token);
+}
+
 std::vector<TokenId> SamplerState::ForcedConstraintTokens(
     std::size_t max_tokens, std::optional<TokenId> pending_token) const {
   if (!config_.constraint || !config_.constraint->grammar ||

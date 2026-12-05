@@ -67,7 +67,7 @@ MBufo merges the prefill chunk and decode rows into a single `ForwardBatch` and 
 
 The serving layer advances decoders via prepared batches (`StepDecodeBatch` / `ExecutePreparedDecodeBatch`), and attention work routes through a unified Split-K decode reader (`blocked_splitk`). In shared Q8, Gemma 4 SWA layers and 27B attention layers decode with minimal overhead, while F16 paths remain fully bit-exact.
 
-### Single-Stream Speed: Flash-Next and 27B
+### Single-Stream Speed: Flash-Next, Qwen4, and 27B
 
 One request at a time on one Strix Halo node, cold KV, F16 KV, speculative decoding on (tok/s, measured through the HTTP server for this release). Full tables are in [Benchmarks](#benchmarks-gfx1151-strix-halo).
 
@@ -77,6 +77,8 @@ One request at a time on one Strix Halo node, cold KV, F16 KV, speculative decod
 | Flash-Next Q4_K_XL | 1719 | 1672 | 1587 | 52.1 | 81.7 |
 | 27B Q4_K_XL | 533 | 525 | 382 | 24.6 | 55.7 |
 | 27B FP4-FAST | 534 | 512 | 392 | 22.5 | 52.5 |
+| Qwen4-35B Q4_K_XL | 2417 | 2352 | 2219 | 79.4 | 69.9 |
+| Qwen4-35B Q4_K_M | 2795 | 2654 | 2498 | 90.1 | 158.9 |
 
 ### Engine Comparison Under Load (MTP Enabled)
 
@@ -175,8 +177,8 @@ Same weights, greedy decoding, release builds, re-measured on one Strix Halo nod
 | **DeepSeek V4 Flash** (IQ2_XXS mix) | 432 / 63 | **+586%** | 15.8 / 14.2 | +12% |
 | **Laguna-XS-2.1** (Q4_K_M) | 1586 / 930 | **+71%** | 60.4 / 61.8 | -2% |
 | **Laguna-S-2.1** (Q4_K_M) | 652 / 497 | **+31%** | 26.6 / 26.6 | 0% |
-| **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2146 / 1064 | **+102%** | 57.1 / 41.0 | +39% |
-| **Qwen4-35B-A3B** (UD-Q4_K_M) | 2495 / 1088 | **+129%** | 59.2 / 40.6 | +46% |
+| **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2385 / 1064 | **+124%** | 60.0 / 41.0 | +46% |
+| **Qwen4-35B-A3B** (UD-Q4_K_M) | 2791 / 1088 | **+157%** | 61.8 / 40.6 | +52% |
 
 Embedding and reranking (one request through the HTTP server, lengths in tokens):
 
@@ -201,7 +203,7 @@ Notes:
 
 - Inkling-2-Mini (UD-Q4_K_M, h6, speculative decoding off, MBufo through its HTTP server): prefill 1,325 tok/s at 2K tokens and 1,053 tok/s at 23K tokens; decode 31.6 tok/s at 2K context. This llama.cpp build cannot load the model's looped architecture, so there is no llama.cpp reference.
 
-- Qwen4-35B-A3B (`UD-Q4_K_M`, F16 KV, HTTP, idle GPU, greedy, 128 tokens, llama.cpp `4066b9d40`): prefill **2,473 / 1,088 tok/s** at 2K and **2,194 / 691 tok/s** at 62K (MBufo / llama.cpp). Decode with speculative decoding off: **58.4 / 40.6 tok/s** at 2K and **58.7 / 30.9 tok/s** at 62K. Decode with MTP: **86.7 / 62.3 tok/s** at 2K and **97.7 / 36.1 tok/s** at 62K (medians; text-dependent, see [the benchmark page](docs/models/qwen4-35b-a3b/BENCHMARKS.md) for ranges and acceptance).
+- Qwen4-35B-A3B (`UD-Q4_K_M`, F16 KV, HTTP, idle GPU, greedy, 128 tokens, llama.cpp `4066b9d40`): prefill **2,804 / 1,088 tok/s** at 2K and **2,623 / 691 tok/s** at 62K (MBufo / llama.cpp). Decode with speculative decoding off: **62.6 / 40.6 tok/s** at 2K and **61.0 / 30.9 tok/s** at 62K. With DFlash2 speculative decoding, `UD-Q4_K_M` reaches **121.8 tok/s** on greedy code and **158.9 tok/s** on repetitive text (see [the benchmark page](docs/models/qwen4-35b-a3b/BENCHMARKS.md) for full F16 KV ladders and acceptance).
 
 - EmbeddingGemma 2 (BF16, text path; `tools/convert/embeddinggemma2_to_gguf.py`) is not supported by llama.cpp, so there is no llama.cpp reference. MBufo's vectors match an independent PyTorch implementation (cosine 1.000000 on six texts of 4 to 908 tokens). Through the HTTP server a request takes about 10 ms for 15 to 23 tokens and 76 ms for 908 tokens (11.9K tok/s); the PyTorch implementation on this node's 32 CPU threads (FP32) needs 24.7 ms for 13 tokens and 364 ms for 908 tokens, because PyTorch with ROCm does not run on this machine.
 
@@ -218,7 +220,7 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | Model | Parameters | Speculative Draft | Architecture Highlights |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next** (Primary) | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL, Blocked-Q8 KV |
-| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP (optional sidecar) | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_XL / UD-Q4_K_M + BF16 Vision, Blocked-Q8 KV |
+| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP / DFlash2 (optional sidecar) | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_XL / UD-Q4_K_M + BF16 Vision, Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (inc. Q8) | Dense + MoE paths; UD-Q4_K_XL recommended |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 mirror) | Native tool use, SWA shared Q8 layers |
 | **Gemma 4 E4B / E2B** | 4B / 2B effective (per-layer embeddings) | — | Q4_0 QAT; PLE (Q6_K gather), shared-KV layers, 8 heads x d256/d512, WMMA large-head prefill |
@@ -378,28 +380,28 @@ MBufo is fully compatible with OpenAI SDKs, Open WebUI, and VS Code extensions. 
 
 ## Benchmarks (gfx1151 Strix Halo)
 
-Conditions (re-measured for this release, through the HTTP server): cold KV (unique prompt per request), `think` disabled, F16 KV, one session (`-j 1`), context 262,144. Speculative engines: 27B uses DFlash2, Flash-Next uses MTP. Prefill is the server-reported prompt rate; decode is the median of three runs of a 128 to 256-token completion, so it moves with draft acceptance.
+Conditions (re-measured for this release, through the HTTP server): cold KV (unique prompt per request), `think` disabled, F16 KV, one session (`-j 1`), context 262,144. Speculative engines: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP. Prefill is the server-reported prompt rate; decode is the median of three runs of a 128 to 256-token completion, so it moves with draft acceptance.
 
 ### Prefill (tok/s, higher is better)
 
 | Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
 |---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | 2113.8 | **2437.6** |
-| **8K** | 551 | 515 | 1708 | 1678 | 2054.5 | **2306.9** |
-| **32K** | 525 | 512 | 1679 | 1672 | 1997.1 | **2231.2** |
-| **64K** | 467 | 479 | 1643 | 1637 | 1960.5 | **2179.2** |
-| **128K** | 382 | 392 | 1585 | 1587 | 1938.9 | **2157.1** |
-| **250K** | — | — | 1512 | 1518 | 1862.5 | **2059.9** |
+| **2K** | 533 | 534 | 1733 | 1719 | 2417.0 | **2795.0** |
+| **8K** | 551 | 515 | 1708 | 1678 | 2435.7 | **2762.4** |
+| **32K** | 525 | 512 | 1679 | 1672 | 2352.1 | **2654.1** |
+| **64K** | 467 | 479 | 1643 | 1637 | 2292.5 | **2589.2** |
+| **128K** | 382 | 392 | 1585 | 1587 | 2218.5 | **2497.9** |
+| **250K** | — | — | 1512 | 1518 | 2123.7 | **2375.5** |
 
-### Decode (tok/s; speculative enabled where the model has a draft: 27B DFlash2, Flash-Next MTP; the two Qwen4 columns are not yet re-measured per mode)
+### Decode (tok/s; speculative enabled where the model has a draft: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP)
 
 | Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
 |---|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **80.5** | 76.1 |
-| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 79.4 | **92.0** |
-| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | **92.5** | 70.7 |
-| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 91.3 | **91.4** |
-| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | **134.9** | 87.1 |
+| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | 79.4 | **90.1** |
+| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 96.1 | **116.2** |
+| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | **106.3** | 87.8 |
+| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 99.6 | **121.8** |
+| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.9 | **158.9** |
 
 Note: Both `Qwen4-35B-A3B` `UD-Q4_K_XL` and `UD-Q4_K_M` pass `tool_ladder.py` (`0..32K`) **18/18**.
 

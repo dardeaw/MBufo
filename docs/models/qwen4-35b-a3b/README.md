@@ -7,7 +7,7 @@ prediction layer, hidden 2048, 16 attention heads with 2 KV heads, 256 routed
 experts with top-8, expert width 512, hyper-connection streams with low rank
 256, SSM inner width 4096) on Linux gfx1151 (Strix Halo). It shares the
 `qwen38_flash_next` engine with Qwen3.8 Flash-Next: FlashAttention, Split-K
-decode, WMMA expert GEMMs, KV quantization and MTP speculative decoding. Model
+decode, WMMA expert GEMMs, KV quantization, MTP and DFlash2 speculative decoding. Model
 code lives in [`src/models/qwen38_flash_next`](../../../src/models/qwen38_flash_next).
 
 ## Model acquisition
@@ -17,6 +17,7 @@ code lives in [`src/models/qwen38_flash_next`](../../../src/models/qwen38_flash_
 | Unsloth `Qwen4-35B-A3B-GGUF`, `UD-Q4_K_XL` (recommended) | operator-supplied, 2 shards |
 | Unsloth `Qwen4-35B-A3B-GGUF`, `UD-Q4_K_M` | operator-supplied, 2 shards |
 | MTP sidecar `mtp-Qwen4-35B-A3B-Q8_0.gguf` | operator-supplied |
+| DFlash2 sidecar `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` | converted from `RadixArk/Qwen4-35B-A3B-Dflash2` via `tools/models/qwen4_35b_a3b/convert_dflash2.py` |
 | Vision projector `mmproj-BF16.gguf` | operator-supplied, optional |
 
 The operator obtains the checkpoints and accepts their terms independently.
@@ -36,7 +37,8 @@ mbufo serve llm --model <models-dir>/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q
 ```
 
 Speculative decoding is **opt-in per launch**: add `--speculative mtp
---mtp-model <sidecar>`; without it the model decodes autoregressively (AR). From
+--mtp-model <sidecar>` or `--speculative dflash2 --dflash-model <sidecar>`;
+without it the model decodes autoregressively (AR). From
 v0.45.4 requests with Qwen's default sampling (presence penalty, temperature)
 speculate too. [BENCHMARKS.md](BENCHMARKS.md) labels every table AR or MTP and
 names the KV type.

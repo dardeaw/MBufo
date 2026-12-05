@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -256,6 +257,8 @@ struct PrefillCheckpoint {
   std::uint32_t tokens = 0;
   std::uint32_t hidden_rows = 0;
   std::vector<float> logits;
+  void* dflash_window = nullptr;
+  std::uint32_t dflash_rows = 0;
 };
 
 /// Runs the trunk graph on the GPU for one session at a time. Buffers are
@@ -268,6 +271,8 @@ public:
     std::uint32_t max_logit_rows{1};
     /// Longest speculative batch; bounds the recurrent snapshot storage.
     std::uint32_t max_speculative{1};
+    std::array<std::uint32_t, 5> dflash2_layers{};
+    bool dflash2_mixed{false};
     /// KV cache element format: kF16 keeps the plain half rows, kQ8 and kFp8
     /// share the blocked layout. See rocm::KvFormat.
     KvFormat kv_format{KvFormat::kF16};
@@ -275,6 +280,42 @@ public:
     /// above it require YaRN (Config::MaxContextLength()).
     std::uint32_t max_context{0};
   };
+  struct DflashRange {
+    std::uint32_t first{0};
+    std::uint32_t rows{0};
+    std::uint32_t row{0};
+  };
+  struct DflashFeatures {
+    const _Float16* data{nullptr};
+    std::array<DflashRange, 2> ranges{};
+    std::uint32_t count{0};
+    [[nodiscard]] std::int64_t Row(std::uint32_t r) const noexcept {
+      for (std::uint32_t i = 0; i < count; ++i)
+        if (r >= ranges[i].first && r < ranges[i].first + ranges[i].rows)
+          return ranges[i].row + (r - ranges[i].first);
+      return -1;
+    }
+  };
+  static constexpr std::uint32_t kDflashPrefillRows = 2048;
+  static constexpr std::uint32_t kDflashWideRows = 64;
+  [[nodiscard]] bool dflash2() const noexcept {
+    return options_.dflash2_layers[0] != 0;
+  }
+  [[nodiscard]] bool speculative() const noexcept {
+    return has_mtp() || dflash2();
+  }
+  [[nodiscard]] DflashFeatures LastDflashFeatures(bool prompt) const noexcept {
+    if (prompt)
+      return dflash_last_[1];
+    DflashFeatures f;
+    f.data = dflash_small_;
+    f.ranges[0] = {0, kDflashWideRows, 0};
+    f.count = 1;
+    return f;
+  }
+  void ClearDflashFeatures(bool prompt) const noexcept {
+    dflash_last_[prompt ? 1 : 0] = {};
+  }
 
   ~Executor();
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
@@ -439,6 +480,7 @@ public:
 
   /// Rewinds the draft block's own context.
   void MtpRewind(Session& session, std::uint32_t position) const {
+    if (!session.mtp_enabled()) return;
     if (session.continuation_hooks_ && position < session.mtp_.position)
       session.continuation_hooks_->BeforeWrite(
           true, position, session.mtp_.position,
@@ -539,8 +581,10 @@ private:
   /// mixer (`gamma`); wide batches write it as F16 and tiled Q8. With that
   /// mixer's F32 `inject_w`, the fused MoE combine also leaves its inject
   /// partials in s_.inject (inject_fused_).
+  bool FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const;
   void Combine(float* res, const float* gamma, std::uint32_t n_tokens,
-               const float* inject_w = nullptr) const;
+               const float* inject_w = nullptr,
+               const DeviceMixer* next = nullptr) const;
   /// Hashes the batch's n-gram rows and starts reading them from disk, so
   /// the read overlaps the layers before the PLE one.
   bool PleFetch(Session& s, std::span<const std::int32_t> tokens,
@@ -880,6 +924,30 @@ private:
   /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
   /// down projection reads.
   mutable bool shexp_half_ready_{false};
+  struct PendingCombine {
+    const DeviceMixer* mixer{nullptr};
+    float* res{nullptr};
+    const float* gamma{nullptr};
+    const float* block_out{nullptr};
+    const float* inject{nullptr};
+    std::uint32_t inject_parts{1};
+    float* xn{nullptr};
+    void* xn_q8{nullptr};
+    std::uint32_t n{0};
+  };
+  mutable PendingCombine pending_combine_;
+  void* hc_fused_state_{nullptr};
+  _Float16* dflash_small_{nullptr};
+  _Float16* dflash_wide_{nullptr};
+  mutable std::array<DflashFeatures, 2> dflash_last_{};
+  void CaptureDflash(std::uint32_t il, const float* res, const float* mixed,
+                     std::uint32_t n, bool wide,
+                     const PrefillCheckpoint* checkpoint) const;
+  [[nodiscard]] bool DflashLayer(std::uint32_t il) const noexcept {
+    const auto& l = options_.dflash2_layers;
+    return dflash2() && std::find(l.begin(), l.end(), il) != l.end();
+  }
+  [[nodiscard]] std::size_t DflashFeatureValues() const noexcept;
   // What s_.x_q8t / s_.x_half currently hold (input pointer, rows, cols,
   // and the half type), so a projection over the same rows skips its
   // activation pass. Cleared whenever the source buffer is rewritten.

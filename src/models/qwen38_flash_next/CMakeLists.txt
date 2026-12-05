@@ -57,10 +57,12 @@ if (ENGINE_ENABLE_HIP)
     ${QFN_ROCM_DIR}/device_model.cpp
     ${QFN_ROCM_DIR}/executor.cpp
     ${QFN_ROCM_DIR}/batch.cpp
+    ${QFN_ROCM_DIR}/dflash2.hip
+    dflash2.cpp
     draft_backend.cpp
     engine.cpp)
   target_sources(mbufo_qwen38_flash_next PRIVATE ${QFN_HIP_SOURCES})
-  set_source_files_properties(${QFN_ROCM_DIR}/kernels.hip.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(${QFN_ROCM_DIR}/kernels.hip.cpp ${QFN_ROCM_DIR}/dflash2.hip PROPERTIES LANGUAGE HIP)
   set_source_files_properties(${QFN_ROCM_DIR}/w8a8_wave64.hip
     PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   target_compile_definitions(mbufo_qwen38_flash_next PRIVATE QFN_ROCM_BUILD=1)

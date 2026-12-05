@@ -220,11 +220,50 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {});
+                      const YarnRope& yarn = {},
+                      std::uint32_t heads = 24,
+                      std::uint32_t hidden = 2560);
 
 /// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
 /// 2560-hidden, rank-320 geometry. Returns false below 96 tokens or for other
 /// shapes. low_rank must not overlap mixed_half; side outputs are optional.
+struct HcFusedMix {
+  const void* down;
+  const void* up;
+  float* res;
+  const float* block_out;
+  const float* inject;
+  std::uint32_t inject_parts;
+  const float* gamma;
+  float* xn;
+  void* xn_q8;
+  float* lo;
+  void* lo_q8;
+  std::uint32_t lo_q8_cols;
+  const float* inject_w;
+  float* mixed;
+  void* mixed_q8;
+  float* inject_out;
+  std::uint32_t hidden;
+  std::uint32_t streams;
+  std::uint32_t rank;
+  float eps;
+  float scale;
+  const void* next{nullptr};
+  std::size_t next_bytes{0};
+  const float* moe_out{nullptr};
+  float* moe_block_out{nullptr};
+  const float* moe_weights{nullptr};
+  const float* moe_shared{nullptr};
+  const float* moe_gate{nullptr};
+  std::uint32_t moe_gate_stride{0};
+  std::uint32_t moe_k{0};
+};
+
+std::size_t HcMixQ8FusedStateBytes();
+bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
+                  hipStream_t stream);
+
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
@@ -523,7 +562,9 @@ bool AttentionQ8Gemm(const void* weights, const __half* input,
                      float* gate, std::uint8_t* keys, std::uint8_t* values,
                      std::uint32_t n_tokens, const std::uint32_t* position,
                      float theta, float eps, hipStream_t stream,
-                     const qwen::vision::DeviceRope* rope);
+                     const qwen::vision::DeviceRope* rope,
+                     std::uint32_t heads = 24,
+                     std::uint32_t hidden = 2560);
 
 /// One mixed-batch unit: packed rows from a single session. The kernel
 /// launch covers all (blk, kv-head-group) pairs; grid.y fans out over head

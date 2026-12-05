@@ -18,6 +18,8 @@
 #include "src/models/qwen/vision/encoder.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
 #include "src/models/qwen38_flash_next/config.hpp"
+#include "src/models/qwen38_flash_next/dflash2.hpp"
+#include "src/models/qwen38_flash_next/dflash2_policy.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/mtp_policy.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -46,6 +48,7 @@ struct ModelOptions {
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
   /// speculative decoding off.
   std::string mtp_model_path;
+  std::string dflash_model_path;
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   std::string vision_model_path;
@@ -94,6 +97,7 @@ public:
     return options_.max_context;
   }
   [[nodiscard]] bool HasMtp() const noexcept;
+  [[nodiscard]] bool HasDflash2() const noexcept;
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
   }
@@ -139,6 +143,9 @@ private:
   std::shared_ptr<core::GgufReader> mtp_reader_;
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
+  std::unique_ptr<Dflash2> dflash_;
+  std::vector<std::int32_t> d2_specials_;
+  bool d2_subset_{false};
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
@@ -402,6 +409,25 @@ private:
   /// Brings the draft table up to the committed tokens.
   bool SyncDraftVocab(std::string* error_msg);
   [[nodiscard]] bool MtpEnabled() const noexcept;
+  Dflash2::State d2_{};
+  Dflash2Costs d2_costs_{Dflash2PolicyForConfig(model_->config())};
+  Dflash2Calibration d2_cal_{Dflash2PolicyForConfig(model_->config()), false};
+  Dflash2Calibration d2_cal_sampled_{Dflash2PolicyForConfig(model_->config()), true};
+  Dflash2Rate d2_rate_{d2_costs_};
+  Dflash2Rate d2_rate_sampled_{d2_costs_};
+  [[nodiscard]] bool D2Enabled() const noexcept { return d2_.memory != nullptr; }
+  void D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
+                std::uint32_t offset = 0);
+  void D2CheckpointWindow(rocm::PrefillCheckpoint& checkpoint,
+                          std::size_t pos0);
+  bool D2DraftSubset(std::int32_t anchor);
+  Dflash2::Request D2Request(const PendingDecode& pending,
+                             const sampling::SamplerState& sampler,
+                             std::int32_t anchor);
+  void D2Append(PendingDecode& pending, const Dflash2::Request& rq, int width,
+                bool stop_at_eos);
+  static void D2ProposeBatch(std::span<const DecodeRequest> requests,
+                             std::vector<PendingDecode>& pending);
 };
 
 /// Immutable session checkpoint. Committed cache rows may still reside in

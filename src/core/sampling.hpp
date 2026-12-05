@@ -128,6 +128,7 @@ public:
   /// Retain ordinary CPU/GPU sampling while its mask makes no restriction.
   /// Also true while ForcedToken() is set, so GPU samplers defer to the host.
   [[nodiscard]] bool NeedsConstraintMask() const;
+  [[nodiscard]] bool AllowsToken(TokenId token) const;
   [[nodiscard]] std::vector<TokenId> ForcedConstraintTokens(
       std::size_t max_tokens,
       std::optional<TokenId> pending_token = std::nullopt) const;
