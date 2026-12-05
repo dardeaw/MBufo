@@ -805,6 +805,8 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     input_modalities.push_back("text");
     if (backend->supports_images())
       input_modalities.push_back("image");
+    model["reasoning"] =
+        ReasoningCapabilityJson(backend->reasoning_capability());
     json::Value architecture = json::Value::object();
     architecture["input_modalities"] = std::move(input_modalities);
     model["architecture"] = std::move(architecture);
@@ -896,6 +898,7 @@ HttpResponse RegistryModels(const ModelRegistry& registry,
       model["context_length"] = static_cast<std::size_t>(info.max_context);
     json::Value input_modalities = json::Value::array();
     input_modalities.push_back("text");
+    model["reasoning"] = ReasoningCapabilityJson(info.reasoning);
     json::Value architecture = json::Value::object();
     architecture["input_modalities"] = std::move(input_modalities);
     model["architecture"] = std::move(architecture);
@@ -1580,6 +1583,16 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
   if (auto error =
           ReadAnthropicChat(body, b, &chat, &max_tokens, &sampling_config))
     return std::move(*error);
+  {
+    // Same family contract as the generation paths: token counting renders
+    // the same prompt, so contradictory reasoning controls fail here too.
+    ReasoningApplied ignored;
+    std::string resolve_error;
+    if (!ResolveEffectiveReasoning(b.reasoning_capability(), &chat.reasoning,
+                                   b.reasoning_defaults(), &ignored,
+                                   &resolve_error))
+      return InvalidCompatibilityRequest(resolve_error);
+  }
   if (body.find("stream") != nullptr && body.find("stream")->as_bool())
     return InvalidCompatibilityRequest("'stream' must be false");
   const auto tokens = b.count_chat_tokens(chat);

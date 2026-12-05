@@ -234,6 +234,7 @@ public:
   [[nodiscard]] std::uint32_t max_context() const override;
   [[nodiscard]] std::vector<SessionState> session_states() const override;
   [[nodiscard]] ReasoningOptions reasoning_defaults() const override;
+  [[nodiscard]] ReasoningCapability reasoning_capability() const override;
   [[nodiscard]] InitialOutputState initial_output_state(
       const ChatRequest& request) const override;
   /// The first name is primary; the rest are additional served names.
@@ -244,7 +245,7 @@ public:
                              const sampling::SamplingConfig& sampling,
                              sampling::SamplingOverrides supplied =
                                  sampling::SamplingOverrides::All());
-  void set_reasoning_defaults(const ReasoningOptions& reasoning);
+  bool set_reasoning_defaults(const ReasoningOptions& reasoning) override;
 
   /// Plain text completion (no chat framing).
   Result complete(std::string_view prompt, std::size_t max_tokens,

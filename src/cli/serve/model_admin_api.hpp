@@ -85,6 +85,8 @@ private:
   HttpResponse HandleDiskCacheList(const HttpRequest& req);
   HttpResponse HandleDiskCacheDelete(const HttpRequest& req);
   HttpResponse HandleNpuStatus(const HttpRequest& req);
+  HttpResponse HandleReasoningList(const HttpRequest& req);
+  HttpResponse HandleReasoningSet(const HttpRequest& req);
 
   std::shared_ptr<ModelRegistry> registry_;
   std::shared_ptr<mbufo::core::npu::NpuModelRegistry> npu_registry_;

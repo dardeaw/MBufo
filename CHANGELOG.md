@@ -3,6 +3,17 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.0 (2026-12-05)
+
+### Reasoning Capability Contract (`src/core/reasoning.hpp`, serve)
+- **Every model family declares a machine-readable thinking contract** (`ReasoningCapability`): support level (`native`/`unknown`/`none`), off switch, effort steps, budget enforcement, defaults, ceiling.
+- **Pure-virtual enforcement**: `TextModelRunner::reasoning_capability()` is pure virtual (9 runners implemented: Qwen/DeepSeek/FlashNext/GptOss/Inkling/Laguna/Llama/Glimmer/Gemma4) — a new family cannot compile without declaring its contract, so agents never silently misfire.
+- **Per-request enforcement on chat / Messages / Responses / count_tokens**: unsupported off-switches fail fast with `invalid_reasoning` (protects always-on families like inkling/gpt-oss from degenerate no-think states); a soft server default off yields to the model instead of failing; efforts collapse to the nearest native step (reported); budgets clamp to the family ceiling.
+- **Discovery & feedback**: `/v1/models` and `/admin/models` advertise each loaded model's `reasoning` block; every chat/completions response carries `metadata.reasoning_applied` plus an `X-Mbufo-Reasoning-Applied` header, so agents (opencode, dsh) can verify the interlock instead of trusting it.
+- **Admin surface**: new `GET /admin/reasoning` (per-model capability + effective defaults) and `POST /admin/reasoning` (override a loaded model's defaults live: `enabled`, `effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), `preserve_thinking`, `budget_tokens`).
+- **Dialects accepted** (unchanged, now resolved against capability): `thinking.type`, `reasoning_effort`, `chat_template_kwargs.*`, Responses `reasoning`, `reasoning_budget_tokens`/`thinking_budget_tokens`.
+- Family matrix: Qwen/FlashNext `{low,medium,xhigh}` default xhigh; DeepSeek `{low,high,max}` default high; GPT-OSS `{low,medium,high}` always-on; Inkling continuous levels always-on; Laguna/Glimmer/Gemma4 pass-through + budget; Llama pass-through.
+
 ## v0.44.1 (2026-12-04)
 
 ### Admin VRAM Estimate & UI

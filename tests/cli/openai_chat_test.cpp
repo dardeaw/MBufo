@@ -104,6 +104,11 @@ public:
   [[nodiscard]] mbufo::ReasoningOptions reasoning_defaults() const override {
     return reasoning_defaults_value;
   }
+  mbufo::ReasoningCapability reasoning_capability_value;
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return reasoning_capability_value;
+  }
   [[nodiscard]] InitialOutputState initial_output_state(
       const mbufo::server::ChatRequest& request) const override {
     if (initial_output_state_override)
@@ -6412,7 +6417,164 @@ void TestParallelCallSeparatorIsNotContent() {
     }
 }
 
+void TestReasoningCapabilityResolve() {
+  using mbufo::ReasoningEffort;
+  using mbufo::ReasoningFamily;
+  // DeepSeek natively spans low/high/max: max passes through untouched.
+  {
+    const auto cap = mbufo::CapabilityForFamily(ReasoningFamily::kDeepSeek);
+    mbufo::ReasoningOptions opts;
+    opts.effort = ReasoningEffort::kMax;
+    mbufo::ReasoningOptions defaults;
+    mbufo::ReasoningApplied applied;
+    std::string error;
+    Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
+                                            &error),
+           "deepseek max resolves");
+    Expect(opts.effort == ReasoningEffort::kMax,
+           "native max passes through");
+    Expect(!applied.effort_mapped, "no collapse reported");
+    Expect(applied.enabled, "thinking stays on");
+  }
+  // DeepSeek has no xhigh step: xhigh collapses to high.
+  {
+    const auto cap = mbufo::CapabilityForFamily(ReasoningFamily::kDeepSeek);
+    mbufo::ReasoningOptions opts;
+    opts.effort = ReasoningEffort::kXHigh;
+    mbufo::ReasoningOptions defaults;
+    mbufo::ReasoningApplied applied;
+    std::string error;
+    Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
+                                            &error),
+           "deepseek xhigh resolves");
+    Expect(opts.effort == ReasoningEffort::kHigh,
+           "xhigh collapses to high for deepseek");
+    Expect(applied.effort_mapped, "collapse is reported");
+  }
+  // Inkling cannot switch thinking off: explicit off fails fast instead of
+  // running the template into its degenerate no-think state.
+  {
+    const auto cap = mbufo::CapabilityForFamily(ReasoningFamily::kInkling);
+    mbufo::ReasoningOptions opts;
+    opts.enabled = false;
+    mbufo::ReasoningOptions defaults;
+    mbufo::ReasoningApplied applied;
+    std::string error;
+    Expect(!mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
+                                             &error),
+           "inkling off is refused");
+    Expect(error.find("always on") != std::string::npos,
+           "refusal names the always-on family");
+  }
+  // Unknown families pass everything through and never fail.
+  {
+    const auto cap = mbufo::CapabilityForFamily(ReasoningFamily::kUnknown);
+    mbufo::ReasoningOptions opts;
+    opts.enabled = true;
+    opts.effort = ReasoningEffort::kMax;
+    opts.budget_tokens = 500;
+    mbufo::ReasoningOptions defaults;
+    mbufo::ReasoningApplied applied;
+    std::string error;
+    Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
+                                            &error),
+           "unknown family never fails");
+    Expect(opts.effort == ReasoningEffort::kMax, "unknown keeps effort");
+  }
+  // Budgets clamp to the family ceiling ...
+  {
+    auto cap = mbufo::CapabilityForFamily(ReasoningFamily::kQwen);
+    cap.max_budget_tokens = 100;
+    mbufo::ReasoningOptions opts;
+    opts.budget_tokens = 500;
+    mbufo::ReasoningOptions defaults;
+    mbufo::ReasoningApplied applied;
+    std::string error;
+    Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
+                                            &error),
+           "clamped budget resolves");
+    Expect(opts.budget_tokens && *opts.budget_tokens == 100,
+           "budget clamps to the ceiling");
+    Expect(applied.budget_clamped, "clamp is reported");
+  }
+  // ... and report absent when the family cannot enforce them.
+  {
+    const auto cap = mbufo::CapabilityForFamily(ReasoningFamily::kLlama);
+    mbufo::ReasoningOptions opts;
+    opts.budget_tokens = 500;
+    mbufo::ReasoningOptions defaults;
+    mbufo::ReasoningApplied applied;
+    std::string error;
+    Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
+                                            &error),
+           "llama budget resolves");
+    Expect(!applied.budget_tokens.has_value(),
+           "unenforced budget is reported absent");
+  }
+}
+
+void TestSoftDefaultOffYieldsToAlwaysOn() {
+  // A soft server default off (e.g. global --think off) is a preference,
+  // not a demand: an always-on family clears it and keeps thinking.
+  const auto cap = mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kInkling);
+  mbufo::ReasoningOptions opts;
+  mbufo::ReasoningOptions defaults;
+  defaults.enabled = false;
+  mbufo::ReasoningApplied applied;
+  std::string error;
+  Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
+                                          &error),
+         "soft off yields instead of failing");
+  Expect(!opts.enabled.has_value(),
+         "soft off is cleared so the template default applies");
+  Expect(applied.enabled, "applied reports thinking stays on");
+}
+
+void TestInklingOffFailsBeforeGeneration() {
+  FakeBackend backend;
+  backend.reasoning_capability_value =
+      mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kInkling);
+  const int calls_before = backend.chat_calls.load();
+  const auto response = mbufo::server::HandleOpenAiChat(
+      Request(R"({"model":"test-model",
+                  "messages":[{"role":"user","content":"hello"}],
+                  "thinking":{"type":"disabled"}})"),
+      backend);
+  Expect(response.status == 400, "inkling off is a 400");
+  Expect(response.body.find("always on") != std::string::npos,
+         "refusal names the always-on family");
+  Expect(backend.chat_calls.load() == calls_before, "fails before generation");
+}
+
+void TestEffortCollapseEchoedInResponse() {
+  FakeBackend backend;
+  backend.reasoning_capability_value =
+      mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kDeepSeek);
+  const auto response = mbufo::server::HandleOpenAiChat(
+      Request(R"({"model":"test-model",
+                  "messages":[{"role":"user","content":"hello"}],
+                  "reasoning_effort":"xhigh"})"),
+      backend);
+  Expect(response.status == 200, "collapsed effort still generates");
+  Expect(response.body.find("reasoning_applied") != std::string::npos,
+         "response carries reasoning_applied metadata");
+  bool header_found = false;
+  for (const auto& [name, value] : response.headers) {
+    if (name == "X-Mbufo-Reasoning-Applied") {
+      header_found = true;
+      Expect(value.find("effort_mapped") != std::string::npos,
+             "header reports the collapse");
+    }
+  }
+  Expect(header_found, "reasoning-applied header is present");
+}
+
 int main() {
+  TestReasoningCapabilityResolve();
+  TestSoftDefaultOffYieldsToAlwaysOn();
+  TestInklingOffFailsBeforeGeneration();
+  TestEffortCollapseEchoedInResponse();
+
   TestToolCallRenderParseRoundTrip();
   TestToolTagBoundaries();
   TestStreamingQuotedAndMalformedTools();

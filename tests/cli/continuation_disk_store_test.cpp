@@ -154,6 +154,10 @@ const FakeSnapshot& RequireFakeSnapshot(const TextRunnerSnapshot& snapshot) {
 }
 
 class FakeRunner final : public TextModelRunner {
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return {};
+  }
 public:
   MBUFO_RUNNER_SERIAL_DECODE_BATCH();
   MBUFO_RUNNER_SERIAL_ADVANCE_BATCH();

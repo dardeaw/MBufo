@@ -254,6 +254,10 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
 }
 
 class FakeRunner final : public TextModelRunner {
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return {};
+  }
 public:
   MBUFO_RUNNER_NO_MIXED_BATCH();
   explicit FakeRunner(std::shared_ptr<FakeControl> control)

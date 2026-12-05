@@ -31,6 +31,10 @@ struct State final : TextRunnerState {
   void Invalidate() noexcept override { (void)adapter.Invalidate(slot); }
 };
 class Runner : public TextModelRunner {
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return {};
+  }
 public:
   MBUFO_RUNNER_SERIAL_DECODE_BATCH();
   MBUFO_RUNNER_SERIAL_ADVANCE_BATCH();

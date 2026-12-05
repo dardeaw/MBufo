@@ -383,6 +383,18 @@ public:
   [[nodiscard]] virtual ReasoningOptions reasoning_defaults() const {
     return {};
   }
+  /// Machine-readable thinking contract of the loaded model family.
+  /// Transports resolve request reasoning against it and advertise it on
+  /// /v1/models. Default is unknown (pass-through, never fail-fast), which
+  /// keeps fakes and future backends compiling and behaving.
+  [[nodiscard]] virtual ReasoningCapability reasoning_capability() const {
+    return {};
+  }
+  /// Replace the server-level reasoning defaults (admin override surface).
+  /// Returns false when the backend keeps no mutable defaults.
+  virtual bool set_reasoning_defaults(const ReasoningOptions&) {
+    return false;
+  }
   /// The loaded tokenizer's control tokens, or null when it owns none. The
   /// parser treats a pipe-wrapped spelling as call framing only when this trie
   /// knows it; every other lookalike stays literal argument data (#383).
