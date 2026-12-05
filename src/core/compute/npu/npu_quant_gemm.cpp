@@ -66,6 +66,11 @@ inline void EncodeBfp16Block8(const float vals[8],
 constexpr double kBlock1024Us = 60.0;
 constexpr double kBlock256Us = 22.0;
 
+[[nodiscard]] bool PipelineDisabled() noexcept {
+  static const bool off = std::getenv("MBUFO_NPU_NO_GEMM_PIPE") != nullptr;
+  return off;
+}
+
 [[nodiscard]] double ScheduleCostUs(std::size_t K, std::size_t N) noexcept {
   const std::size_t k1024 = (K / 1024u) * 1024u;
   const std::size_t n1024 = (N / 1024u) * 1024u;
@@ -983,14 +988,65 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                        const std::vector<const QuantWeightBlock*>& blks,
                        const char* kernel, const bool* need,
                        std::size_t n_slices,
-                       std::unique_ptr<hrx::ext::bo>* a_bo, std::size_t batch,
+                       std::unique_ptr<hrx::ext::bo>* a_bo0,
+                       std::unique_ptr<hrx::ext::bo>* a_bo1, std::size_t batch,
                        std::unique_ptr<hrx::ext::bo>* b_stage,
-                       std::unique_ptr<hrx::ext::bo>* c_bo) -> bool {
+                       std::unique_ptr<hrx::ext::bo>* c_bo0,
+                       std::unique_ptr<hrx::ext::bo>* c_bo1) -> bool {
     if (blks.empty())
       return true;
-    for (std::size_t m0 = 0; m0 < M; m0 += rows) {
-      const std::size_t m_valid = std::min<std::size_t>(rows, M - m0);
 
+    struct Unit {
+      std::size_t m0, b0, b_cnt, chunk;
+      bool first;
+    };
+    std::vector<Unit> units;
+    {
+      std::size_t chunk = 0;
+      for (std::size_t m0 = 0; m0 < M; m0 += rows, ++chunk) {
+        for (std::size_t b0 = 0; b0 < blks.size(); b0 += batch) {
+          units.push_back({m0, b0, std::min<std::size_t>(batch, blks.size() - b0),
+                           chunk, b0 == 0});
+        }
+      }
+    }
+    // Pipelined mode (needs a second A/C buffer set and device-resident
+    // weights, so nothing is staged while a dispatch runs): while the device
+    // works on unit u the host converts the activations of the next chunk and
+    // accumulates the result of unit u-1.
+    bool pipelined = a_bo1 != nullptr && c_bo1 != nullptr &&
+                     !PipelineDisabled();
+    for (const QuantWeightBlock* b : blks)
+      if (b->device() == nullptr) {
+        pipelined = false;
+        break;
+      }
+    pipelined = pipelined && units.size() > 1;
+    if (pipelined) {  // second buffer set, allocated on first use
+      const std::size_t sz = rows * dim * sizeof(std::uint16_t);
+      for (std::size_t ks = 0; ks < n_slices && pipelined; ++ks) {
+        if (need[ks] && !a_bo1[ks]) {
+          a_bo1[ks] = session_->AllocBo(sz, nullptr);
+          pipelined = a_bo1[ks] != nullptr;
+        }
+      }
+      const std::size_t nc = std::min<std::size_t>(batch, blks.size());
+      for (std::size_t i = 0; i < nc && pipelined; ++i) {
+        if (!c_bo1[i]) {
+          c_bo1[i] = session_->AllocBo(sz, nullptr);
+          pipelined = c_bo1[i] != nullptr;
+        }
+      }
+    }
+    std::unique_ptr<hrx::ext::bo>* const a_set[2] = {
+        a_bo0, pipelined ? a_bo1 : a_bo0};
+    std::unique_ptr<hrx::ext::bo>* const c_set[2] = {
+        c_bo0, pipelined ? c_bo1 : c_bo0};
+
+
+    auto prep = [&](const Unit& u) {
+      const std::size_t m_valid = std::min<std::size_t>(rows, M - u.m0);
+      std::unique_ptr<hrx::ext::bo>* a_bo = a_set[u.chunk & 1u];
       for (std::size_t ks = 0; ks < n_slices; ++ks) {
         if (!need[ks])
           continue;
@@ -1002,7 +1058,7 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
 #pragma omp parallel for schedule(static) \
     num_threads(HostThreads()) if (m_valid >= 16)
         for (std::size_t r = 0; r < m_valid; ++r) {
-          const float* a_src = A + (m0 + r) * K + k0;
+          const float* a_src = A + (u.m0 + r) * K + k0;
           std::uint16_t* a_row = a_dst + r * dim;
           for (std::size_t k = 0; k < k_valid; ++k) {
             a_row[k] = FloatToBf16Rne(a_src[k]);
@@ -1010,71 +1066,126 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         }
         a_bo[ks]->flush();
       }
+    };
 
-      for (std::size_t b0 = 0; b0 < blks.size(); b0 += batch) {
-        const std::size_t b_cnt =
-            std::min<std::size_t>(batch, blks.size() - b0);
-        std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
-        steps.reserve(b_cnt);
-        for (std::size_t i = 0; i < b_cnt; ++i) {
-          const QuantWeightBlock* blk = blks[b0 + i];
-          const hrx::bo* b_ptr = nullptr;
-          if (blk->device() != nullptr) {
-            b_ptr = blk->device();
-          } else {
-            auto& stg = b_stage[i];
-            if (blk->host_bytes.empty()) {  // composite-only matrix
-              if (!W.ExtractBlock(*blk, stg->map<std::uint8_t*>())) {
-                if (error != nullptr)
-                  *error = "Gemm: weight block has no host bytes, no device "
-                           "view and no composite region";
-                return false;
-              }
-            } else {
-              std::memcpy(stg->map<void*>(), blk->host_bytes.data(),
-                          blk->host_bytes.size());
+    // Records (or, serially, runs) one unit's chain.
+    auto submit = [&](std::size_t ui) -> bool {
+      const Unit& u = units[ui];
+      std::unique_ptr<hrx::ext::bo>* a_bo = a_set[u.chunk & 1u];
+      std::unique_ptr<hrx::ext::bo>* c_bo = c_set[ui & 1u];
+      std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
+      steps.reserve(u.b_cnt);
+      for (std::size_t i = 0; i < u.b_cnt; ++i) {
+        const QuantWeightBlock* blk = blks[u.b0 + i];
+        const hrx::bo* b_ptr = nullptr;
+        if (blk->device() != nullptr) {
+          b_ptr = blk->device();
+        } else {
+          auto& stg = b_stage[i];
+          if (blk->host_bytes.empty()) {  // composite-only matrix
+            if (!W.ExtractBlock(*blk, stg->map<std::uint8_t*>())) {
+              if (error != nullptr)
+                *error = "Gemm: weight block has no host bytes, no device "
+                         "view and no composite region";
+              return false;
             }
-            stg->flush();
-            b_ptr = stg.get();
+          } else {
+            std::memcpy(stg->map<void*>(), blk->host_bytes.data(),
+                        blk->host_bytes.size());
           }
-          steps.push_back(
-              {kernel, {a_bo[blk->k0 / dim].get(), b_ptr, c_bo[i].get()}});
+          stg->flush();
+          b_ptr = stg.get();
         }
+        steps.push_back(
+            {kernel, {a_bo[blk->k0 / dim].get(), b_ptr, c_bo[i].get()}});
+      }
+      return session_->RunKernelChain(steps, error);
+    };
 
-        const auto t0 = std::chrono::steady_clock::now();
-        if (!session_->RunKernelChain(steps, error))
-          return false;
-        const auto t1 = std::chrono::steady_clock::now();
-        if (npu_ms_accum != nullptr) {
-          *npu_ms_accum +=
-              std::chrono::duration<double, std::milli>(t1 - t0).count();
-        }
-
-        // Accumulate the finished blocks into C. Blocks that share an output
-        // column range (different K slices) add into the same elements, so the
-        // parallel split is over rows: each thread owns whole rows of C.
-        std::array<const std::uint16_t*, 48> c_src{};
-        std::array<std::size_t, 48> n_valid{};
-        for (std::size_t i = 0; i < b_cnt; ++i) {
-          const QuantWeightBlock* blk = blks[b0 + i];
-          // Output columns at or beyond the logical N are padding: dropped.
-          n_valid[i] = std::min(dim, N - blk->n0);
-          c_bo[i]->invalidate();
-          c_src[i] = c_bo[i]->map<const std::uint16_t*>();
-        }
+    // Accumulates a finished unit into C. Blocks that share an output column
+    // range (different K slices) add into the same elements, so the parallel
+    // split is over rows: each thread owns whole rows of C.
+    auto accumulate = [&](std::size_t ui) {
+      const Unit& u = units[ui];
+      std::unique_ptr<hrx::ext::bo>* c_bo = c_set[ui & 1u];
+      const std::size_t m_valid = std::min<std::size_t>(rows, M - u.m0);
+      std::array<const std::uint16_t*, 48> c_src{};
+      std::array<std::size_t, 48> n_valid{};
+      for (std::size_t i = 0; i < u.b_cnt; ++i) {
+        const QuantWeightBlock* blk = blks[u.b0 + i];
+        // Output columns at or beyond the logical N are padding: dropped.
+        n_valid[i] = std::min(dim, N - blk->n0);
+        c_bo[i]->invalidate();
+        c_src[i] = c_bo[i]->map<const std::uint16_t*>();
+      }
 #pragma omp parallel for schedule(static) \
     num_threads(HostThreads()) if (m_valid >= 16)
-        for (std::size_t r = 0; r < m_valid; ++r) {
-          for (std::size_t i = 0; i < b_cnt; ++i) {
-            float* c_dst = C + (m0 + r) * N + blks[b0 + i]->n0;
-            const std::uint16_t* c_row = c_src[i] + r * dim;
-            for (std::size_t n = 0; n < n_valid[i]; ++n) {
-              c_dst[n] += Bf16BitsToFloat(c_row[n]);
-            }
+      for (std::size_t r = 0; r < m_valid; ++r) {
+        for (std::size_t i = 0; i < u.b_cnt; ++i) {
+          float* c_dst = C + (u.m0 + r) * N + blks[u.b0 + i]->n0;
+          const std::uint16_t* c_row = c_src[i] + r * dim;
+          for (std::size_t n = 0; n < n_valid[i]; ++n) {
+            c_dst[n] += Bf16BitsToFloat(c_row[n]);
           }
         }
       }
+    };
+
+    if (!pipelined) {
+      for (std::size_t ui = 0; ui < units.size(); ++ui) {
+        if (units[ui].first)
+          prep(units[ui]);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!submit(ui))
+          return false;
+        if (npu_ms_accum != nullptr) {
+          *npu_ms_accum += std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+        }
+        accumulate(ui);
+      }
+      return true;
     }
+
+    // Pipelined: prep(u) -> wait(u-1) -> record+kick(u) -> accumulate(u-1).
+    if (!session_->FlushPending(error))
+      return false;
+    struct DeferGuard {
+      HrxSession* s;
+      bool prev;
+      ~DeferGuard() {
+        std::string e;
+        (void)s->FlushPending(&e);
+        s->SetDeferred(prev);
+      }
+    } defer_guard{session_.get(), session_->deferred()};
+    session_->SetDeferred(true);
+    auto t_kick = std::chrono::steady_clock::now();
+    auto wait_unit = [&]() -> bool {
+      if (!session_->FlushPending(error))
+        return false;
+      if (npu_ms_accum != nullptr) {
+        *npu_ms_accum += std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t_kick)
+                             .count();
+      }
+      return true;
+    };
+    for (std::size_t ui = 0; ui < units.size(); ++ui) {
+      if (units[ui].first)
+        prep(units[ui]);
+      if (ui > 0 && !wait_unit())
+        return false;
+      if (!submit(ui) || !session_->Kick(error))
+        return false;
+      t_kick = std::chrono::steady_clock::now();
+      if (ui > 0)
+        accumulate(ui - 1);
+    }
+    if (!wait_unit())
+      return false;
+    accumulate(units.size() - 1);
     return true;
   };
 
@@ -1097,20 +1208,24 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
       wide != nullptr
           ? run_phase(1024u, wide->rows, blks_1024, wide->name, need_1024,
                       kMaxK1024Slices,
-                      const_cast<WideKernel*>(wide)->a_bo.data(), kBatch1024,
+                      const_cast<WideKernel*>(wide)->a_bo.data(),
+                      const_cast<WideKernel*>(wide)->a_bo2.data(), kBatch1024,
                       b_q8_stage_1024_.data(),
-                      const_cast<WideKernel*>(wide)->c_bo.data())
+                      const_cast<WideKernel*>(wide)->c_bo.data(),
+                      const_cast<WideKernel*>(wide)->c_bo2.data())
           : run_phase(1024u, kQuantGemmM, blks_1024,
                       q8 ? "q8_1024x1024" : "q4_1024x1024", need_1024,
-                      kMaxK1024Slices, a_bo_1024_.data(), kBatch1024,
+                      kMaxK1024Slices, a_bo_1024_.data(), a_bo2_1024_.data(),
+                      kBatch1024,
                       q8 ? b_q8_stage_1024_.data() : b_q4_stage_1024_.data(),
-                      c_bo_1024_.data());
+                      c_bo_1024_.data(), c_bo2_1024_.data());
   if (!ok_1024)
     return false;
   return run_phase(
       256u, kQuantGemmM, blks_256, q8 ? "q8_256x256" : "q4_256x256", need_256,
-      kMaxK256Slices, a_bo_256_.data(), kBatch256,
-      q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(), c_bo_256_.data());
+      kMaxK256Slices, a_bo_256_.data(), nullptr, kBatch256,
+      q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(), c_bo_256_.data(),
+      nullptr);
 }
 
 }  // namespace mbufo::core::npu

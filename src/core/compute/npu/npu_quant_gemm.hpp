@@ -227,6 +227,9 @@ private:
     bool loaded{false};
     std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo;
     std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo;
+    // Second buffer set for the pipelined Gemm, allocated on first use.
+    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo2;
+    std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo2;
   };
   std::array<WideKernel, 2> wide_{
       {{"q8_1024x1024_m128", 128, 80.0}, {"q8_1024x1024_m256", 256, 122.0}}};
@@ -243,6 +246,8 @@ private:
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> b_q8_stage_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> b_q4_stage_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo_1024_;
+  std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo2_1024_;
+  std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo2_1024_;
 
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> b_q8_stage_256_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> b_q4_stage_256_;

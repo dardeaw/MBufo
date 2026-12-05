@@ -213,6 +213,18 @@ bool HrxSession::FlushPending(std::string* error) {
   return !bad;
 }
 
+bool HrxSession::Kick(std::string* error) {
+  if (pending_.empty())
+    return true;
+  unflushed_ = 0;
+  if (hrx::hrx_report(hrx_stream_flush(hrx::rt().stream), "HrxSession::Kick")) {
+    if (error != nullptr)
+      *error = "Kick: stream flush failed";
+    return false;
+  }
+  return true;
+}
+
 bool HrxSession::RunKernelSync(const std::string& name,
                                const std::vector<const hrx::bo*>& bindings,
                                std::string* error) {

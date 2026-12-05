@@ -109,6 +109,9 @@ public:
   [[nodiscard]] bool deferred() const noexcept { return defer_ok_; }
   [[nodiscard]] bool has_pending() const noexcept { return !pending_.empty(); }
   bool FlushPending(std::string* error);
+  /// Start the recorded dispatches on the device without waiting (the host can
+  /// keep working; `FlushPending` still has to run before touching their BOs).
+  bool Kick(std::string* error);
 
   /// Dispatch accounting (a diagnostic for the perf backlog): chains executed,
   /// kernel dispatches, how often consecutive dispatches used different
