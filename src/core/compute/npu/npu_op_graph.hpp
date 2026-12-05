@@ -234,6 +234,14 @@ public:
                          std::vector<float>* out, RunStats* stats,
                          std::string* error);
 
+  /// Like Run, for graphs that start from a dense activation instead of token
+  /// ids (ASR audio tower): `x` ([rows, cols] row-major) is bound to the buffer
+  /// `input_name` before the ops run. The graph must not contain kEmbed/kRowDot.
+  [[nodiscard]] bool RunFrom(const std::string& input_name, const float* x,
+                             std::size_t rows, std::size_t cols,
+                             std::vector<float>* out, RunStats* stats,
+                             std::string* error);
+
   /// Resident BOs (default) keep every packed weight on the device: fastest,
   /// but a large model (EmbeddingGemma 2) exhausts the NPU buffer-object pool.
   /// With `false` the packed blocks stay in host memory and are streamed per

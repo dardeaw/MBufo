@@ -741,6 +741,14 @@ if (BUILD_TESTING)
     target_link_libraries(npu_zimage_block0_test PRIVATE mbufo_core mbufo_npu)
 
     # Standalone NPU GEMM microbenchmark (not a ctest: timing tool, see the header).
+    add_executable(npu_asr_encoder_test tests/core/npu_asr_encoder_test.cpp)
+    target_link_libraries(npu_asr_encoder_test PRIVATE mbufo_core mbufo_npu)
+    add_test(NAME npu_asr_encoder_test COMMAND npu_asr_encoder_test 24 250)
+    set_tests_properties(npu_asr_encoder_test PROPERTIES
+      LABELS "npu;hardware;quant"
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK npu)
+
     add_executable(npu_gemm_bench tools/bench/npu_gemm_bench.cpp)
     target_link_libraries(npu_gemm_bench PRIVATE mbufo_core mbufo_npu)
     add_executable(npu_flash_attention_test tests/core/npu_flash_attention_test.cpp)
