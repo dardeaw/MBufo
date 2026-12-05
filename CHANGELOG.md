@@ -3,6 +3,11 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.3 (2026-12-05)
+
+### Release
+- Release alignment on top of v0.45.2; no functional changes.
+
 ## v0.45.2 (2026-12-05)
 
 ### Admin UI: Thinking Controls
