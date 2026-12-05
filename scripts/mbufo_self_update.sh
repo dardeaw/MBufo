@@ -7,6 +7,14 @@ STATUS_FILE="${3:?missing STATUS_FILE}"
 LOG_FILE="${4:?missing LOG_FILE}"
 MAPPING_CACHE="${5:?missing MAPPING_CACHE}"
 
+# The configured repo may be a stale worktree that no longer exists
+# (e.g. gufo-final2 was removed during worktree cleanup). Fall back
+# to the main checkout instead of failing later with a confusing error.
+if [ ! -e "${REPO_DIR}/.git" ]; then
+  echo "[self-update] WARNING: ${REPO_DIR} is not a git checkout; falling back to /home/dardeaw/git/gufo"
+  REPO_DIR="/home/dardeaw/git/gufo"
+fi
+
 mkdir -p "$(dirname "$STATUS_FILE")" "$(dirname "$LOG_FILE")" "$(dirname "$MAPPING_CACHE")"
 exec >>"$LOG_FILE" 2>&1
 
@@ -54,7 +62,11 @@ echo "[self-update] started at $STARTED_AT (pid=$SERVER_PID, repo=$REPO_DIR)"
 
 write_status "fetching" "Fetching latest main branch and release tags from GitHub (fork/main)..."
 cd "$REPO_DIR"
-git fetch fork main --tags
+# NOTE: --force is required. Release tags (mbufo-v*) are routinely
+# re-cut after history rewrites, so local tags often point at stale
+# objects; without --force the fetch is rejected ('would clobber
+# existing tag') and the non-zero exit aborts the whole update.
+git fetch fork main --tags --force
 TARGET_SHA="$(git rev-parse fork/main)"
 
 if ! git merge --ff-only fork/main; then

@@ -164,8 +164,8 @@ fs::path ResolveRepoDir() {
   if (const char* e = std::getenv("MBUFO_REPO_DIR"); e != nullptr && *e != '\0') {
     return fs::path(e);
   }
-  if (fs::exists("/home/dardeaw/git/gufo-final2")) {
-    return fs::path("/home/dardeaw/git/gufo-final2");
+  if (fs::exists("/home/dardeaw/git/gufo")) {
+    return fs::path("/home/dardeaw/git/gufo");
   }
   return fs::current_path();
 }
