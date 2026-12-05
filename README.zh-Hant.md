@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | **極速響應** | **短請求 TTFT 0.7 秒** | 具備防飢餓公平調度機制，短請求即便遭遇 25 萬 token 超長 Prefill 併發，首字延遲仍穩定壓在 0.7 秒內，保證輸出位元精確無失真。 |
 | **極限省容** | **KV 快取記憶體減半** | Blocked-Q8 快取架構讓單一 262,144 (256K) token 請求的 KV 佔用從 6.44 GB 驟降至 3.42 GB（4-bit 模式更可低至 1.81 GB）。 |
-| **全能託管** | **20 個 GGUF 模型家族**（另有 4 個 safetensors：ASR、TTS、圖像、影音） | 單一 HTTP 端口統一服務，涵蓋 Flash-Next、27B、Gemma 4、MoE 模型、Embedding 與 Reranker，支援動態熱載入與無重啟卸載。 |
+| **全能託管** | **21 個 GGUF 模型家族**（另有 4 個 safetensors：ASR、TTS、圖像、影音） | 單一 HTTP 端口統一服務，涵蓋 Flash-Next、27B、Gemma 4、MoE 模型、Embedding 與 Reranker，支援動態熱載入與無重啟卸載。 |
 
 > §1 與 §2 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
 

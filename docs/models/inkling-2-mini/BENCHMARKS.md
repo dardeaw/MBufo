@@ -1,31 +1,35 @@
 # Inkling-2-Mini benchmarks
 
-Scope: single instance (`-c 4096 --sessions 1`), Strix Halo gfx1151,
-build `inkling-engine` (Q8 dense path). Dates are 2026-11-24 unless noted.
+Scope: Strix Halo gfx1151, Q8 dense path. Throughput is the December 2026
+release; the parity table is from the 2026-11-24 build (`-c 4096 --sessions 1`).
 `MBUFO_INKLING_PARITY` off unless stated.
 
 ## Throughput
 
-> **Superseded (older build, 2026-11-24).** The table below predates the DSpark and loop-MoE work (`kChunk=512` since, decode 33–60 tok/s per README and CHANGELOG v0.39.3). Prefill and TTFT have not been re-measured on the current build; do not quote these rows as current.
+Scope: single instance, `UD-Q4_K_M` (h6), speculative decoding **off** (AR),
+through the MBufo HTTP server (tokenization and request overhead included),
+Strix Halo gfx1151, release v0.45.x (December 2026). These figures replace the
+November 24 build table, which predated the DSpark and loop-MoE work.
 
-| Test | Prompt | Decode | Result |
-| --- | --- | --- | --- |
-| Prefill (PP) | ~1176 tokens | 1 token | 166 tok/s (TTFT 7.1s) |
-| Prefill (PP) | ~2338 tokens | 1 token | 134 tok/s (TTFT 17.5s) |
-| Decode (TG) | 18 tokens | 89 tokens | 13.3 tok/s |
+| Test | Prompt | Mode | MBufo |
+| --- | --- | --- | ---: |
+| Prefill | 2K tokens | AR | 1,325 tok/s |
+| Prefill | 23K tokens | AR | 1,053 tok/s |
+| Decode | 2K context | AR | 31.6 tok/s |
+
+DSpark decode (`-d 5`) is a separate mode with its own numbers in
+[CHANGELOG v0.39.3](../../../CHANGELOG.md) (coding 60.52 tok/s at 63.4%
+draft acceptance, prose 35.67, 16K 50.62); those are not in the table above
+and the README no longer quotes them.
 
 Notes:
 
-- Chunked prefill (`kChunk=128`) verified up to 2338 tokens after fixing an
-  F16-staging overrun (`x16` now covers the loop-gate `2*hidden` GEMM input;
-  previously any prompt over ~128 tokens crashed the server with a GPU
-  page fault).
 - llama.cpp (local `llama-inkling` build) cannot load this file
   (`check_tensor_dims: tensor 'blk.24.attn_q.weight' not found`; the file has
-  blk.0-23, the loader expects 24+). No head-to-head PP/TG race was possible.
-  Relative expectation stands: PP wins big (fused Q8 GEMMs vs F32), TG not
-  worse. Revisit when a mutually loadable file exists.
-
+  blk.0-23, the loader expects 24+), so there is no head-to-head race.
+  Revisit when a mutually loadable file exists.
+- Chunked prefill is verified past 2338 tokens (the earlier F16-staging
+  overrun fix: `x16` covers the loop-gate `2*hidden` GEMM input).
 ## Parity (vs transformers CPU reference, `Say OK.` prompt, 18 tokens)
 
 `MBUFO_INKLING_PARITY=1`, bar rel-mean < 5% on layer outputs.
@@ -45,5 +49,5 @@ Notes:
 ## TODO
 
 - [ ] L4 / boundary-layer router flips: reduce sensitivity or document as noise floor.
-- [ ] Re-run PP/TG against llama once a mutually loadable file exists.
+- [ ] Re-run PP/TG against llama once a mutually loadable file exists (re-check upstream support at each release freeze).
 - [ ] Long-context (8K+) prefill/decode throughput curve.
