@@ -397,7 +397,7 @@ Conditions (re-measured for this release, through the HTTP server): cold KV (uni
 | Fibonacci generation (temp 0.4) | 41.5 | 41.9 | **59.2** | 56.0 | 47.0 | 51.9 |
 | JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | **64.2** | 54.5 | 56.0 |
 | Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | 67.8 | **88.6** |
-| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 72.1 | **93.8** |
+| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | **135.3** | **123.6** |
 
 Note: Both `Qwen4-35B-A3B` `UD-Q4_K_XL` and `UD-Q4_K_M` pass `tool_ladder.py` (`0..32K`) **18/18**.
 
