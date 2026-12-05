@@ -1,5 +1,5 @@
 #pragma once
-// 2D convolution (stride 1, "same" padding, odd kernel) on the NPU as an
+// 2D convolution (stride 1 or 2, "same" padding k/2, odd kernel) on the NPU as an
 // im2col GEMM: the weights [Cout, Cin*k*k] are packed once like any Linear
 // (Q8 bfp16 blocks), the activations of a tile of output pixels are gathered
 // into [pixels, Cin*k*k] (data movement only) and run through the NPU Gemm.
@@ -58,13 +58,18 @@ struct Conv2dWeights {
                            NpuQuantMode::kQ8Bfp16, true, &out->qm, err);
 }
 
-/// x: [H*W, cin] -> y: [H*W, cout] (NHWC).
+/// x: [H*W, cin] -> y: [Ho*Wo, cout] (NHWC), Ho = (H + 2 pad - k) / stride + 1
+/// (e.g. the Qwen3-ASR stem: k = 3, stride 2, 128x100 -> 64x50).
 [[nodiscard]] inline bool RunConv2dNhwc(NpuQuantGemmEngine* eng,
                                         const Conv2dWeights& cw, const float* x,
                                         std::size_t H, std::size_t W, float* y,
                                         double* npu_ms, std::string* err,
-                                        std::size_t tile_px = 4096) {
-  const std::size_t k = cw.k, pad = k / 2, HW = H * W, cin = cw.cin;
+                                        std::size_t tile_px = 4096,
+                                        std::size_t stride = 1) {
+  const std::size_t k = cw.k, pad = k / 2, cin = cw.cin;
+  const std::size_t Wo = (W + 2 * pad - k) / stride + 1;
+  const std::size_t Ho = (H + 2 * pad - k) / stride + 1;
+  const std::size_t HW = Ho * Wo;   // output pixels
   std::vector<float> a, c;
   for (std::size_t p0 = 0; p0 < HW; p0 += tile_px) {
     const std::size_t m = std::min(tile_px, HW - p0);
@@ -72,9 +77,9 @@ struct Conv2dWeights {
     ParFor(m, [&](std::size_t b, std::size_t e) {
       for (std::size_t i = b; i < e; ++i) {
         float* row = a.data() + i * cw.kp;
-        const std::size_t py = (p0 + i) / W, px = (p0 + i) % W;
+        const std::size_t py = (p0 + i) / Wo * stride, px = (p0 + i) % Wo * stride;
         if (k == 1) {
-          std::memcpy(row, x + (p0 + i) * cin, cin * sizeof(float));
+          std::memcpy(row, x + (py * W + px) * cin, cin * sizeof(float));
           std::memset(row + cin, 0, (cw.kp - cin) * sizeof(float));
           continue;
         }

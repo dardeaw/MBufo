@@ -35,7 +35,88 @@ static void RefConv(const std::vector<float>& x, const std::vector<float>& w,
       }
 }
 
+// Strided 3x3 reference (NCHW, pad 1): the Qwen3-ASR audio stem convolutions.
+static void RefConvS2(const std::vector<float>& x, const std::vector<float>& w,
+                      const std::vector<float>& b, std::size_t cin,
+                      std::size_t cout, std::size_t H, std::size_t W,
+                      std::vector<float>* y) {
+  const std::size_t Ho = (H + 1) / 2, Wo = (W + 1) / 2;
+  y->assign(cout * Ho * Wo, 0.0F);
+  for (std::size_t co = 0; co < cout; ++co)
+    for (std::size_t oy = 0; oy < Ho; ++oy)
+      for (std::size_t ox = 0; ox < Wo; ++ox) {
+        double acc = b[co];
+        for (std::size_t ci = 0; ci < cin; ++ci)
+          for (int ky = 0; ky < 3; ++ky)
+            for (int kx = 0; kx < 3; ++kx) {
+              const int yy = int(oy) * 2 + ky - 1, xx = int(ox) * 2 + kx - 1;
+              if (yy < 0 || yy >= int(H) || xx < 0 || xx >= int(W))
+                continue;
+              acc += double(x[(ci * H + yy) * W + xx]) *
+                     w[((co * cin + ci) * 3 + ky) * 3 + kx];
+            }
+        (*y)[(co * Ho + oy) * Wo + ox] = float(acc);
+      }
+}
+
+// ASR stem shapes with random weights: 1->480 on 128x100, 480->480 on 64x50 and
+// 32x25, all stride 2 (-> 64x50, 32x25, 16x13).
+static int StemTest(NpuQuantGemmEngine* eng) {
+  struct S {
+    std::size_t cin, cout, H, W;
+  };
+  std::mt19937 rng(11);
+  std::normal_distribution<float> nd(0.F, 1.F);
+  int failures = 0;
+  for (const S c : {S{1, 480, 128, 100}, S{480, 480, 64, 50}, S{480, 480, 32, 25}}) {
+    std::vector<float> w(c.cout * c.cin * 9), b(c.cout), x(c.cin * c.H * c.W);
+    const float ws = 1.0F / std::sqrt(float(c.cin * 9));
+    for (auto& v : w) v = nd(rng) * ws;
+    for (auto& v : b) v = nd(rng) * 0.1F;
+    for (auto& v : x) v = nd(rng);
+    Conv2dWeights cw;
+    std::string err;
+    if (!PackConv2d(eng, w.data(), b.data(), c.cin, c.cout, 3, &cw, &err)) {
+      std::fprintf(stderr, "stem pack: %s\n", err.c_str());
+      return 1;
+    }
+    const std::size_t HW = c.H * c.W, Ho = (c.H + 1) / 2, Wo = (c.W + 1) / 2;
+    std::vector<float> xn(HW * c.cin), yn(Ho * Wo * c.cout), ref;
+    for (std::size_t p = 0; p < HW; ++p)
+      for (std::size_t ci = 0; ci < c.cin; ++ci) xn[p * c.cin + ci] = x[ci * HW + p];
+    double ms = 0;
+    if (!RunConv2dNhwc(eng, cw, xn.data(), c.H, c.W, yn.data(), &ms, &err, 4096, 2)) {
+      std::fprintf(stderr, "stem run: %s\n", err.c_str());
+      return 1;
+    }
+    RefConvS2(x, w, b, c.cin, c.cout, c.H, c.W, &ref);
+    double ab = 0, aa = 0, bb = 0;
+    for (std::size_t co = 0; co < c.cout; ++co)
+      for (std::size_t p = 0; p < Ho * Wo; ++p) {
+        const double g = yn[p * c.cout + co], r = ref[co * Ho * Wo + p];
+        ab += g * r; aa += g * g; bb += r * r;
+      }
+    const double cs = ab / (std::sqrt(aa * bb) + 1e-30);
+    std::printf("[stem s2] %zux%zu %zu->%zu -> %zux%zu cos %.5f npu %.1f ms\n", c.H, c.W,
+                c.cin, c.cout, Ho, Wo, cs, ms);
+    if (cs < 0.995) ++failures;
+  }
+  return failures;
+}
+
 int main() {
+  {
+    NpuQuantGemmEngine se;
+    std::string e;
+    if (!se.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm", &e)) {
+      std::fprintf(stderr, "init: %s\n", e.c_str());
+      return 1;
+    }
+    if (StemTest(&se) != 0) {
+      std::printf("NPU_CONV2D_FAIL (stem)\n");
+      return 1;
+    }
+  }
   const std::string dir = "/mnt/nvme-data/mbufo-models/z-image-turbo/vae";
   if (!std::filesystem::exists(dir + "/diffusion_pytorch_model.safetensors")) {
     std::printf("SKIP: VAE weights not found\n");

@@ -152,3 +152,26 @@ this file is fixed yet unless a line says so. Add new items at the bottom of the
 - Done (cheap part): all of those loops except PLE-proj-level GEMMs now run through `ParFor` (RMSNorm rows, cos/sin tables, QK-norm + RoPE per token, attention over (head, query) pairs with per-thread score buffers, GeGLU and residual loops). Results unchanged (`npu_quant_models_test` Q8 cos 0.9996 / Q4 0.9930 vs bf16 as before). The short test prompt (86 / 76 ms) hides it; the gain is at long sequences where the single-threaded attention dominated.
 - Device ops that need no new kernel: GeGLU = `gelu` then `mul` (existing elt ops; a fused op is a swiglu twin with `gelu_fn`, but changing elt core code means rebuilding every overlay variant); L2 norm = `rms` op with a constant weight 1/sqrt(D) (eps differs slightly); hidden 768 -> pad to 1024 with the sqrt(768/1024) weight trick as in the 4B TE.
 - Needs new kernels: (1) RoPE with head_dim 256 / 512 (rotate-half pairs span the 128-element head tile of `rope128`; a new elt op reading per-token cis rows); (2) softmax and attention for d = 256 (local layers) and 512 (global layers). One 64-query x 64-key score tile needs Q (64x256 bf16 = 32 KB) + K (64x256 = 32 KB) which does not fit the 64 KB L1 with fifo double buffering, so the kernel has to split d into 128-halves and accumulate the fp32 score tile (16 KB) across the halves, then split P.V the same way; the sliding window (512 wide, bidirectional) is a key-block skip on top. This is a new flash kernel in its own image (not `overlay_q8`: the GEMM core is at 13952/16384 B), roughly the size of the pf kernel work, and was not started.
+
+## ASR / TTS: target models, front-end and back-end op inventory, first step (2026-12-05)
+Models on this host: `qwen3-asr-1.7b` (safetensors) and `qwen3-tts-1.7b-base` (safetensors + `speech_tokenizer/`). Both currently run on the GPU (HIP) except the Qwen3 text decoders that have an NPU route (`qwen3_decoder_npu.hpp`: GEMMs on the NPU, attention / KV / sampling on the host).
+
+**Qwen3-ASR 1.7B**
+| stage | ops | where today | NPU status |
+|---|---|---|---|
+| PCM -> log-mel (`audio.cpp`) | 400-pt STFT hop 160, 128-bin Slaney mel, log, scale | CPU | I/O pre-processing; all-NPU route = STFT as a GEMM with a Hann-windowed DFT basis (K 400->512, N 2x201->512), power = mul + add, mel = GEMM (201->128), `log` is the one missing elementwise op |
+| audio stem (per 100-frame chunk) | 3 x conv3x3 stride 2 (1->480, 480->480, 480->480) + bias + GELU, flatten 480x16 = 7680, `conv_out` Linear 7680->1024, + position | HIP | **conv now on NPU** (below); GELU = existing `gelu` op; conv_out = Linear |
+| audio encoder, 24 layers | LayerNorm (affine), MHA 16 heads x 64 bidirectional inside windows of `n_window_infer` 800, GELU FFN 1024->4096->1024, residuals | HIP | all ops exist: `ln_gamma`, flash d64 bidirectional (`flash_dev_d64_h16`), GELU, GEMM; windowing = per-window dispatch; not wired |
+| ln_post + proj 1024->2048 | LayerNorm, 2 Linear + GELU | HIP | existing ops |
+| thinker decoder | Qwen3 1.7B decode | NPU GEMM + host | KV-cache attention on device still missing (P4) |
+
+**Qwen3-TTS 1.7B base**
+| stage | ops | where today | NPU status |
+|---|---|---|---|
+| talker (Qwen3 1.7B-class) | decode, RMSNorm, QK-norm + RoPE, GQA attention, SwiGLU | HIP / NPU GEMM | as the thinker |
+| code predictor | 5 layers, 16 heads / 8 kv, 1024 wide, 16 code groups, vocab 2048 per group | HIP / NPU GEMM | as the thinker (small) |
+| speech tokenizer 12 Hz decoder / vocoder (`speech_decoder_runtime.cpp`, 1334 lines) | transformer + causal / transposed 1-D convs, snake-type activations, upsampling | HIP | conv via im2col GEMM possible (1-D = k x 1); transposed conv and the activation need new gather code / an elementwise op |
+| speaker encoder (`speaker_encoder_runtime.cpp`) | 1-D conv stack, attentive pooling, enc_dim 2048, 24 kHz | HIP | conv GEMM + small ops |
+| speech encoder (reference audio) | conv + transformer | HIP | as above |
+
+First step done: `RunConv2dNhwc` takes `stride` (1 or 2, Ho = (H + 2 pad - k) / stride + 1). `npu_conv2d_test` checks the three ASR stem shapes with random weights against a float32 strided reference: 128x100 1->480 -> 64x50 cos 0.99996 (6.1 ms), 64x50 480->480 -> 32x25 cos 0.99995 (4.5 ms), 32x25 -> 16x13 cos 0.99995 (0.8 ms), i.e. the stem convolutions of one chunk are about 11 ms on the NPU. Next in order: (1) ASR stem + conv_out + positions as an NPU module compared with the HIP `RunFrontend` trace, (2) windowed d64 encoder layers on the existing ops, (3) `log` op and the DFT-as-GEMM mel front end, (4) TTS 1-D convolutions and the transposed-conv gather, (5) KV-cache decode attention shared by thinker / talker / predictor.
