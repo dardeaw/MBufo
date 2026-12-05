@@ -366,16 +366,24 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
                                {"rope_bf16_hd64_262144", "rope64"},
                                {"gelu_bf16_262144", "gelu"},
                                {"ln_gamma_bf16_262144", "lng"}};
+    // A Q4 overlay (generated with E32_Q4=1, marked by a `q4_overlay` file) carries
+    // the q4nx GEMM family under the q4_* names; its prefill-attention and
+    // wide-N variants do not exist.
+    const bool q4_overlay = std::filesystem::exists(std::string(od) + "/q4_overlay");
+    auto gemm_name = [&](const std::string& n) {
+      return (q4_overlay && n.compare(0, 3, "q8_") == 0) ? "q4_" + n.substr(3) : n;
+    };
     for (const Map& m : kMap) {
-      if (!session_->LoadIronKernel(
-              m.name, xcl, std::string(od) + "/ovl_" + m.variant + ".insts.bin",
-              error)) {
+      const std::string ins = std::string(od) + "/ovl_" + m.variant + ".insts.bin";
+      if (q4_overlay && !std::filesystem::exists(ins))
+        continue;
+      if (!session_->LoadIronKernel(gemm_name(m.name), xcl, ins, error)) {
         return false;
       }
     }
     for (const char* nm : {"q8_1024x1024_k2_pitch4", "q8_1024x1024_k3_pitch4",
                            "q8_1024x1024_k4_pitch4"}) {
-      const std::string n = nm;
+      const std::string n = gemm_name(nm);
       const std::string ins = std::string(od) + "/ovl_gemm_" +
                               n.substr(n.find("_k") + 1) + ".insts.bin";
       if (std::filesystem::exists(ins) &&

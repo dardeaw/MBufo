@@ -53,6 +53,9 @@ KV_TOK = 4096   # first 64 rows (65536 elements) only: the element-wise cores ru
 GEMM_VARIANTS = ["gemm", "pitch4", "sum", "sum_pitch4", "gemm_k2", "gemm_k3", "gemm_k4", "gemm_wn8",
                  "gemm_k2_pitch4", "gemm_k3_pitch4", "gemm_k4_pitch4"]   # *_pitch4: long-K chunk writing into one of 4 slots of a row
 WN_G = 8   # N blocks of 1024 per dispatch in the wide-N variant (LM head)
+import os as _os
+Q4 = _os.environ.get('E32_Q4') == '1'   # overlay_q4: Q4 (q4nx) weights dequantised on the core, no prefill-attention variants
+BT = E.Q4_TILE_BYTES if Q4 else Q8_TILE_BYTES   # weight bytes per 64x64 tile
 BLK = 256 * 1024  # elements of one device activation block (256 rows x 1024); K slices of a chunk are consecutive blocks
 HERE = Path(__file__).resolve().parent / "overlay"
 EPS = 1e-6
@@ -69,14 +72,17 @@ def build(variant: str, m_blocks: int = 1):
     mm_base = K.mm_bfp(MT, KT, NT, mixed=True)
     a_ty = np.ndarray[(MT * KT,), np.dtype[bf16]]
     b_ty = np.ndarray[(Q8_TILE_BYTES,), np.dtype[np.uint8]]
+    bq_ty = np.ndarray[(E.Q4_TILE_BYTES,), np.dtype[np.uint8]]
+    bf_ty = bq_ty if Q4 else b_ty   # object type of the weight fifo
     c_ty = np.ndarray[(MT * NT,), np.dtype[bf16]]
     c2_ty = np.ndarray[(2 * MT * NT,), np.dtype[bf16]]
     mm_k = mm_base.object_file.bind("matmul_vectorized_different_datatypes", [a_ty, b_ty, c_ty])
     z_k, ce_k = K.zero((MT * NT,), bf16), K.conv_even()
+    q4_k = K.quant.q4nx_dequant(m_tile=NT, k_tile=KT, group=32, ct_k=KT, s=8, t=8) if Q4 else None
     tap_tile_a = TensorAccessPattern([MT * KT], 0, [2, 8, 8, 8], [512, 8, 64, 1])
     tap_c1 = TensorAccessPattern([MT * NT], 0, [2, 8, 8, 8], [512, 8, 64, 1])
     a_cols = [C + r for r in range(R)]
-    col_b_bytes = N_tiles_col * K_tiles * Q8_TILE_BYTES
+    col_b_bytes = N_tiles_col * K_tiles * BT
     total_b_bytes = C * col_b_bytes
     is_gemm = variant in GEMM_VARIANTS
     EG = SWIGLU_G.get(variant, 1)   # device blocks per dispatch (element-wise multi-block variants)
@@ -139,7 +145,7 @@ def build(variant: str, m_blocks: int = 1):
             of_a_in[r].cons(depth=2).forward(tile=Tile(a_cols[r], 1), depth=2, to_stream=tap_tile_a, name=f"q8_ab_{r}")
             for r in range(R)
         ]
-        of_b_in = [ObjectFifo(b_ty, depth=4, name=f"q8_bi_{c}") for c in range(C)]
+        of_b_in = [ObjectFifo(bf_ty, depth=4, name=f"q8_bi_{c}") for c in range(C)]
         of_b_mem = [of_b_in[c].cons(depth=2).forward(tile=Tile(c, 1), depth=2, name=f"q8_bm_{c}") for c in range(C)]
         of_c_out = [[ObjectFifo(c2_ty, depth=DC, to_stream=tap_c1, name=f"q8_co_{c}_{pr}") for pr in range(2)] for c in range(C)]
         of_c_in = [[None] * R for _ in range(C)]
@@ -154,8 +160,12 @@ def build(variant: str, m_blocks: int = 1):
         krtps = [Buffer(np.ndarray[(6,), np.dtype[np.int32]], name=f"krtp_{c}_{r}", use_write_rtp=True) for c in range(C) for r in range(R)]
 
         kbars = [WorkerRuntimeBarrier() for _ in range(C * R)]
-        pfq = [Buffer(a_ty, name=f"pfq_{c}_{r}") for c in range(C) for r in range(R)]
-        pfb = [Buffer(b_ty, name=f"pfb_{c}_{r}") for c in range(C) for r in range(R)]
+        if Q4:
+            pfq = [Buffer(b_ty, name=f"q4_wl1_{c}_{r}", tile=Tile(c, 2 + r)) for c in range(C) for r in range(R)]
+            pfb = [None] * (C * R)
+        else:
+            pfq = [Buffer(a_ty, name=f"pfq_{c}_{r}") for c in range(C) for r in range(R)]
+            pfb = [Buffer(b_ty, name=f"pfb_{c}_{r}") for c in range(C) for r in range(R)]
 
         def make_gemm_body(col):
             def gemm_body(oa, ob, oc, mm_fn, z_fn, ce_fn, krtp, bar, pf_fn, dq, db):
@@ -207,10 +217,33 @@ def build(variant: str, m_blocks: int = 1):
                                 oa.release(1)
             return gemm_body
 
-        workers = [
+        def gemm_body_q4(oa, ob, oc, mm_fn, z_fn, ce_fn, krtp, bar, q4_fn, w_buf):
+            bar.wait_for_value(1)
+            kk = krtp[0]
+            nn = krtp[1]
+            bar.release_with_value(-1)
+            ce_fn()
+            for _ in range_(nn):
+                cts = oc.acquire(MB)
+                for mb in range(MB):
+                    z_fn(cts if MB == 1 else cts[mb])
+                for _ in range_(kk):
+                    wq = ob.acquire(1)
+                    q4_fn(wq, w_buf)
+                    for mb in range(MB):
+                        a = oa.acquire(1)
+                        mm_fn(a, w_buf, cts if MB == 1 else cts[mb])
+                        oa.release(1)
+                    ob.release(1)
+                oc.release(MB)
+
+        workers = ([
+            Worker(gemm_body_q4, fn_args=[of_a_bc[r].cons(), of_b_mem[c].cons(), of_c_in[c][r].prod(), mm_k, z_k, ce_k, krtps[c * R + r], kbars[c * R + r], q4_k, pfq[c * R + r]], tile=Tile(c, 2 + r), stack_size=2048)
+            for c in range(C) for r in range(R)
+        ] if Q4 else [
             Worker(make_gemm_body(c), fn_args=[of_a_bc[r].cons(), of_b_mem[c].cons(), of_c_in[c][r].prod(), mm_k, z_k, ce_k, krtps[c * R + r], kbars[c * R + r], k_pf, pfq[c * R + r], pfb[c * R + r]], tile=Tile(c, 2 + r), stack_size=6144)
             for c in range(C) for r in range(R)
-        ]
+        ])
         # ---- element-wise cores on columns 4-7 (row 2)
         e1 = [ObjectFifo(tile_ty, name=f"e1_{i}") for i in range(ELT_COLS)]
         e2 = [ObjectFifo(tile_ty, name=f"e2_{i}") for i in range(ELT_COLS)]
@@ -364,11 +397,11 @@ def build(variant: str, m_blocks: int = 1):
                                     ahs[r].fill(A_t, tap=tap_a, group=tg)
                 for c in range(C):
                     if G > 1:   # G consecutive weight blocks, this column's share of each
-                        tap_w = TensorAccessPattern([G * total_b_bytes], c * col_b_bytes, [1, G, N_tiles_col * K_tiles, Q8_TILE_BYTES], [0, total_b_bytes, Q8_TILE_BYTES, 1])
+                        tap_w = TensorAccessPattern([G * total_b_bytes], c * col_b_bytes, [1, G, N_tiles_col * K_tiles, BT], [0, total_b_bytes, BT, 1])
                     elif KS == 1:
-                        tap_w = TensorAccessPattern([total_b_bytes], c * col_b_bytes, [1, 1, N_tiles_col * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
+                        tap_w = TensorAccessPattern([total_b_bytes], c * col_b_bytes, [1, 1, N_tiles_col * K_tiles, BT], [1, 1, BT, 1])
                     else:  # composite weights, per column [N tile][slice][K tile]: one linear stream
-                        tap_w = TensorAccessPattern([KS * total_b_bytes], c * KS * col_b_bytes, [1, 1, N_tiles_col * KS * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
+                        tap_w = TensorAccessPattern([KS * total_b_bytes], c * KS * col_b_bytes, [1, 1, N_tiles_col * KS * K_tiles, BT], [1, 1, BT, 1])
                     bhs[c].fill(B_t, tap=tap_w, group=tg)
                     for pr in range(2):
                         row_off = pr * (2 * MT)
@@ -458,6 +491,8 @@ def elt_ref(op, a, b):
 
 def main():
     out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
+    if Q4:
+        (out / 'q4_overlay').write_text('q4nx weights; kernels load under the q4_* names\n')
     mb = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     rng = np.random.default_rng(5)
     shas = {}
@@ -465,11 +500,14 @@ def main():
     # kernels by npu_overlay2_probe)
     rows = 64 * mb
     W = rng.normal(0, 0.05, (1024, 1024)).astype(np.float32)
-    Bp = E.pack_matrix_q8_bfp16(W, 1024, 1024)
+    pack_w = E.pack_matrix_q4_q4nx if Q4 else E.pack_matrix_q8_bfp16
+    Bp = pack_w(W, 1024, 1024)
     import os
     only = os.environ.get('E32_ONLY')
     for gv in GEMM_VARIANTS:
         if only and gv not in only.split(','):
+            continue
+        if Q4 and gv == "gemm_wn8":
             continue
         if gv == "gemm_wn8":
             Ws = [rng.normal(0, 0.05, (1024, 1024)).astype(np.float32) for _ in range(WN_G)]
@@ -498,11 +536,11 @@ def main():
             for sl in range(ks):
                 Af[sl * BLK: sl * BLK + rows * 1024] = As[sl].reshape(-1)
             A = Af
-            per = [E.pack_matrix_q8_bfp16(w, 1024, 1024).reshape(4, 4, 16, Q8_TILE_BYTES) for w in Ws]  # [c][nt][kt]
+            per = [pack_w(w, 1024, 1024).reshape(4, 4, 16, BT) for w in Ws]  # [c][nt][kt]
             Bv = np.stack(per, axis=2).reshape(-1)   # [c][nt][slice][kt]
         else:
             A = rng.normal(0, 0.5, (rows, 4096 if sm else 1024)).astype(bf16)
-            Bv = E.selector_b_q8() if sm else Bp
+            Bv = (E.selector_b_q4() if Q4 else E.selector_b_q8()) if sm else Bp
         Ad, Bd = iron.tensor(A.reshape(-1), dtype=bf16), iron.tensor(Bv, dtype=np.uint8)
         Cd = iron.zeros(rows * (4096 if p4 else 1024), dtype=bf16)
         hdl, _ = build(gv, mb)(Ad, Bd, Cd)
