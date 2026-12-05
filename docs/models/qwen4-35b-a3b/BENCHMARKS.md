@@ -8,27 +8,9 @@ modes are never comparable.**
 
 llama.cpp reference: `4066b9d40` (HIP, gfx1151, `-fa on`) with its `qwen4exp` support and `draft-mtp`.
 
-## Retained measurements (v0.44–v0.45.3, not yet re-run on a frozen build)
-
-| Source | Quant | Mode | KV | Metric | MBufo |
-| --- | --- | --- | --- | --- | ---: |
-| README speed table, 2K prompt | Q4_K_XL | MTP sidecar available; see note | F16 | prefill | 2039.5 tok/s |
-| README speed table, 2K prompt | Q4_K_M | idem | F16 | prefill | 1909.7 tok/s |
-| README speed table, 250K prompt | Q4_K_XL / Q4_K_M | idem | F16 | prefill | 1537.8 / 1884.1 tok/s |
-| README llama.cpp section, 2K | Q4_K_XL / Q4_K_M | AR | blocked-Q8 | prefill | 1,693 / 2,216 tok/s |
-| README llama.cpp section, 2K | Q4_K_XL / Q4_K_M | AR | blocked-Q8 | decode | 52.9 / 54.7 tok/s |
-| v0.44.0 `mbufo bench` pp2048 / tg128 | Q4_K_XL | MTP | default | prefill / decode | 1861.89 / 87.09 tok/s |
-| v0.44.0 `mbufo bench` pp2048 / tg128 | Q4_K_M | MTP | default | prefill / decode | 1909.74 / 79.45 tok/s |
-
-Note on the README speed table: its decode block is headed "speculative
-enabled" while the llama.cpp paragraph says "speculative decoding off".
-Both statements apply to different runs (F16 KV and MTP versus blocked-Q8 KV
-and AR), which is why the two prefill values at 2K differ. The next section
-replaces them with one labelled sweep.
-
 ## Prefill and decode, MBufo vs llama.cpp (December 5, Q4_K_M, F16 KV, HTTP)
 
-MBufo v0.45.2 (`2833b75c`, `--kv-quant f16`) against llama.cpp `4066b9d40`
+MBufo v0.45.4 (`2e574249`, `--kv-quant f16`) against llama.cpp `4066b9d40`
 (F16 KV), one server at a time on an idle GPU (production :8741 stopped; GPU
 use 0% before each run). Driver: `tools/bench/http_pp_tg.py`. Each cell is the
 median of 3 requests, each with a different slice of natural text (an English
@@ -101,7 +83,7 @@ prompt and decode at ~2K context, median of 3.
 
 ## Speculative decoding and request sampling
 
-MBufo speculates only when the request is greedy and unmodified, in v0.45.2.
+Before v0.45.4 MBufo speculated only when the request was greedy and unmodified.
 Qwen's non-thinking defaults (`--think off`: temperature 0.7, top-p 0.8,
 presence penalty 1.5) therefore decoded at AR speed even with the MTP sidecar
 loaded (`draft_rounds` 0), including a greedy request that did not set
@@ -116,6 +98,6 @@ not claimed.
 
 ## TODO
 
-- [ ] Rerun on the frozen release; add Q4_K_XL and the blocked-Q8 KV default.
+- [ ] Q4_K_XL llama.cpp comparison beyond the 2K row; numerical parity (QUALITY.md).
 - [ ] Code and repetition decode workloads per mode.
 - [ ] Concurrency (C2/C4) once single-user cells are final.

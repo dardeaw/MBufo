@@ -163,7 +163,7 @@ MBufo 主張精度與效能之間的平衡需經嚴格量測。推薦基準配�
 
 ### 效能對比 llama.cpp（gfx1151 實測）
 
-相同權重、貪婪解碼、Release 建置，在同一台 Strix Halo 節點上對 llama.cpp `5d9e5ac30` 重新實測。MBufo 經由 HTTP 服務端測量，數字含分詞與請求開銷；llama.cpp 使用 `llama-bench` / `llama-server`，並取其最佳批次大小。Prefill 為約 2K token 的冷提示；Decode 為約 2K token 上下文下的生成速度；均未開啟投機解碼。MBufo 使用預設的分塊 Q8 KV 快取，llama.cpp 使用 F16（下文「效能基準」使用 F16）。正值代表 MBufo 更快。
+相同權重、貪婪解碼、Release 建置，在同一台 Strix Halo 節點上對 llama.cpp `5d9e5ac30` 重新實測（Qwen4-35B-A3B 列為 `4066b9d40`，支援該模型的較新版本）。MBufo 經由 HTTP 服務端測量，數字含分詞與請求開銷；llama.cpp 使用 `llama-bench` / `llama-server`，並取其最佳批次大小。Prefill 為約 2K token 的冷提示；Decode 為約 2K token 上下文下的生成速度；均未開啟投機解碼。MBufo 使用預設的分塊 Q8 KV 快取，llama.cpp 使用 F16（下文「效能基準」使用 F16）。正值代表 MBufo 更快。
 
 | 模型（權重） | Prefill tok/s：MBufo / llama.cpp | 差距 | Decode tok/s：MBufo / llama.cpp | 差距 |
 | --- | --- | --- | --- | --- |

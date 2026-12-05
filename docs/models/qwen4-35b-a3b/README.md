@@ -35,12 +35,14 @@ mbufo serve llm --model <models-dir>/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q
   --kv-quant q8 -c 262144 --sessions 2 --think off
 ```
 
-Speculative decoding is **opt-in per launch**. Without `--speculative mtp
---mtp-model <sidecar>` the model decodes autoregressively (AR); the model
-table's "MTP" means the sidecar is supported, not that every number was
-measured with it. The admin catalog card pairs the sidecar, so a model loaded\nfrom the catalog runs MTP, and the production server_config.json sets\nspeculative: mtp. [BENCHMARKS.md](BENCHMARKS.md) labels every table AR or MTP.
+Speculative decoding is **opt-in per launch**: add `--speculative mtp
+--mtp-model <sidecar>`; without it the model decodes autoregressively (AR). From
+v0.45.4 requests with Qwen's default sampling (presence penalty, temperature)
+speculate too. [BENCHMARKS.md](BENCHMARKS.md) labels every table AR or MTP and
+names the KV type.
 
-KV modes: `q8` (blocked-Q8, the production default), `f16`, `k8v4`, `k4v4`.
+KV modes: `q8` (blocked-Q8, used by the production config and the serve example
+above), `f16`, `q4` (the CLI default), `k8v4`, `k4v8`.
 
 ## Thinking
 
