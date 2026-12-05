@@ -29,6 +29,32 @@ public:
                        std::optional<std::pair<std::uint32_t, std::uint32_t>>
                            no_yes_ids = std::nullopt);
 
+  /// Text-encoder construction from a (sharded) safetensors directory
+  /// (Qwen3-4B of Z-Image / FLUX.2: hidden 2560, inter 9728, 32/8 heads of 128).
+  /// Widths that are not multiples of 1024 are zero-padded (hidden 2560 -> 3072,
+  /// inter 9728 -> 10240); the norm weights carry sqrt(hidden / hidden_pad) so
+  /// the padded RMSNorm equals the true one. The program runs the first `layers`
+  /// layers and returns every row of the raw hidden state (T x hidden_pad; the
+  /// caller keeps the first `hidden` columns): `Encode` output is T * hidden_pad.
+  struct SafetensorsConfig {
+    std::string dir;
+    std::size_t layers{36}, hidden{2560}, inter{9728}, heads{32}, kv_heads{8},
+        head_dim{128};
+    double eps{1e-6}, rope_theta{1e6};
+    /// Post-layer snapshots (0-based layer indices, raw hidden state) returned
+    /// by `EncodeTaps`; when set, `layers` is raised to max(taps) + 1.
+    std::vector<std::size_t> taps;
+  };
+  /// Runs the program once and returns the requested snapshots, each
+  /// T x hidden (the zero padding columns dropped), in `taps` order.
+  [[nodiscard]] bool EncodeTaps(std::span<const std::uint32_t> ids,
+                                std::vector<std::vector<float>>* out,
+                                std::string* error);
+  Qwen3EmbeddingEngine(INpuRuntime* runtime, const NpuOpLibrary* library,
+                       const SafetensorsConfig& config,
+                       PlacementPolicy policy = PlacementPolicy::kNpuOnly);
+  [[nodiscard]] std::size_t hidden_pad() const noexcept { return hidden_pad_; }
+
   /// Decoder mode (call before Load): the program keeps a device KV cache of
   /// `max_context` rows per layer and ends in the (tied or separate) LM head;
   /// `Step` then prefills (pos0 == 0) or decodes one token (pos0 = tokens so
@@ -94,7 +120,9 @@ private:
             const std::string& gguf);
 
   std::size_t layers_{0}, hidden_{0}, heads_{0}, kv_heads_{0}, head_dim_{0},
-      inter_{0};
+      inter_{0}, hidden_pad_{0}, inter_pad_{0};
+  bool tap_rows_{false};
+  std::vector<std::size_t> taps_;
   double eps_{1e-6}, rope_theta_{1e6};
   bool reranker_{false};
   bool topk_{false};

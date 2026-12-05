@@ -110,20 +110,22 @@ void RmsNormWeighted(std::span<const float> x, std::span<const float> w,
                      std::size_t rows, std::size_t cols, float pre_scale,
                      float eps, std::vector<float>* out) {
   out->resize(rows * cols);
-  for (std::size_t r = 0; r < rows; ++r) {
-    const float* xr = x.data() + r * cols;
-    float* yr = out->data() + r * cols;
-    double ss = 0.0;
-    for (std::size_t c = 0; c < cols; ++c) {
-      const double v = static_cast<double>(xr[c]) * pre_scale;
-      ss += v * v;
+  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
+    for (std::size_t r = r0; r < r1; ++r) {
+      const float* xr = x.data() + r * cols;
+      float* yr = out->data() + r * cols;
+      double ss = 0.0;
+      for (std::size_t c = 0; c < cols; ++c) {
+        const double v = static_cast<double>(xr[c]) * pre_scale;
+        ss += v * v;
+      }
+      const float inv = static_cast<float>(
+          1.0 / std::sqrt(ss / static_cast<double>(cols) + eps));
+      for (std::size_t c = 0; c < cols; ++c) {
+        yr[c] = xr[c] * pre_scale * inv * w[c];
+      }
     }
-    const float inv = static_cast<float>(
-        1.0 / std::sqrt(ss / static_cast<double>(cols) + eps));
-    for (std::size_t c = 0; c < cols; ++c) {
-      yr[c] = xr[c] * pre_scale * inv * w[c];
-    }
-  }
+  }, 8);
 }
 
 void ApplyQkvPostAndBidirectionalAttn(
@@ -142,18 +144,21 @@ void ApplyQkvPostAndBidirectionalAttn(
 
   std::vector<float> cos_tab(n_valid * half);
   std::vector<float> sin_tab(n_valid * half);
-  for (std::size_t pos = 0; pos < n_valid; ++pos) {
-    for (std::size_t i = 0; i < half; ++i) {
-      const double freq = std::pow(
-          static_cast<double>(rope_theta),
-          -2.0 * static_cast<double>(i) / static_cast<double>(head_dim));
-      const double ang = static_cast<double>(pos) * freq;
-      cos_tab[pos * half + i] = static_cast<float>(std::cos(ang));
-      sin_tab[pos * half + i] = static_cast<float>(std::sin(ang));
+  ParFor(n_valid, [&](std::size_t p0, std::size_t p1) {
+    for (std::size_t pos = p0; pos < p1; ++pos) {
+      for (std::size_t i = 0; i < half; ++i) {
+        const double freq = std::pow(
+            static_cast<double>(rope_theta),
+            -2.0 * static_cast<double>(i) / static_cast<double>(head_dim));
+        const double ang = static_cast<double>(pos) * freq;
+        cos_tab[pos * half + i] = static_cast<float>(std::cos(ang));
+        sin_tab[pos * half + i] = static_cast<float>(std::sin(ang));
+      }
     }
-  }
+  }, 16);
 
-  for (std::size_t t = 0; t < n_valid; ++t) {
+  ParFor(n_valid, [&](std::size_t t0, std::size_t t1) {
+  for (std::size_t t = t0; t < t1; ++t) {
     const float* cs = cos_tab.data() + t * half;
     const float* sn = sin_tab.data() + t * half;
     for (std::size_t h = 0; h < n_heads; ++h) {
@@ -197,13 +202,17 @@ void ApplyQkvPostAndBidirectionalAttn(
       }
     }
   }
+  }, 8);
 
   ctx_out->assign(n_valid * qd, 0.0F);
   const std::size_t group = n_heads / n_kv_heads;
+  ParFor(n_heads * n_valid, [&](std::size_t w0, std::size_t w1) {
   std::vector<float> scores(n_valid);
-  for (std::size_t h = 0; h < n_heads; ++h) {
+  for (std::size_t wi = w0; wi < w1; ++wi) {
+    const std::size_t h = wi / n_valid;
+    const std::size_t tq = wi % n_valid;
     const std::size_t kvh = h / group;
-    for (std::size_t tq = 0; tq < n_valid; ++tq) {
+    {
       const float* qvec = q_post.data() + tq * qd + h * head_dim;
       float max_s = -1.0e30F;
       for (std::size_t tk = 0; tk < n_valid; ++tk) {
@@ -241,6 +250,7 @@ void ApplyQkvPostAndBidirectionalAttn(
       }
     }
   }
+  }, 4);
 }
 
 void MatMulF32TransposedB(std::span<const float> a, std::span<const float> bt,
@@ -664,9 +674,11 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
     RmsNormWeighted(o_raw, L.post_attn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &o_norm);
     h_mid.resize(n_valid * H);
-    for (std::size_t i = 0; i < n_valid * H; ++i) {
-      h_mid[i] = h_cur[i] + o_norm[i];
-    }
+    ParFor(n_valid * H, [&](std::size_t i0, std::size_t i1) {
+      for (std::size_t i = i0; i < i1; ++i) {
+        h_mid[i] = h_cur[i] + o_norm[i];
+      }
+    }, 4096);
 
     RmsNormWeighted(h_mid, L.pre_ffn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &ffn_in);
@@ -676,18 +688,22 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
                              nullptr, nullptr, error)) {
       return false;
     }
-    for (std::size_t i = 0; i < n_valid * F; ++i) {
-      act_buf[i] = GeluTanh(gate_buf[i]) * up_buf[i];
-    }
+    ParFor(n_valid * F, [&](std::size_t i0, std::size_t i1) {
+      for (std::size_t i = i0; i < i1; ++i) {
+        act_buf[i] = GeluTanh(gate_buf[i]) * up_buf[i];
+      }
+    }, 4096);
     if (!quant_engine_->Gemm(act_buf.data(), n_valid, L.down_quant,
                              down_raw.data(), nullptr, nullptr, error)) {
       return false;
     }
     RmsNormWeighted(down_raw, L.post_ffn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &down_norm);
-    for (std::size_t i = 0; i < n_valid * H; ++i) {
-      h_cur[i] = h_mid[i] + down_norm[i];
-    }
+    ParFor(n_valid * H, [&](std::size_t i0, std::size_t i1) {
+      for (std::size_t i = i0; i < i1; ++i) {
+        h_cur[i] = h_mid[i] + down_norm[i];
+      }
+    }, 4096);
 
     // Per-layer input block on NPU2 + layer_scalar.
     if (!quant_engine_->Gemm(emb_f32.data(), n_valid, L.ple_proj_quant,
@@ -700,9 +716,11 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
                              ple_gate.data(), nullptr, nullptr, error)) {
       return false;
     }
-    for (std::size_t i = 0; i < n_valid * cfg_.ple_dim; ++i) {
-      act_ple[i] = GeluTanh(ple_gate[i]) * pl_buf[i];
-    }
+    ParFor(n_valid * cfg_.ple_dim, [&](std::size_t i0, std::size_t i1) {
+      for (std::size_t i = i0; i < i1; ++i) {
+        act_ple[i] = GeluTanh(ple_gate[i]) * pl_buf[i];
+      }
+    }, 4096);
     if (!quant_engine_->Gemm(act_ple.data(), n_valid, L.wpproj_quant,
                              y_ple.data(), nullptr, nullptr, error)) {
       return false;

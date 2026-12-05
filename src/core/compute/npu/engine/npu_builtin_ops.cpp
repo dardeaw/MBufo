@@ -164,6 +164,15 @@ std::shared_ptr<NpuDeviceMatrix> HrxNpuRuntime::Acquire(std::size_t rows,
       });
 }
 
+void HrxNpuRuntime::SetDeferred(bool on) {
+  if (quant_ != nullptr)
+    quant_->session()->SetDeferred(on);
+}
+
+bool HrxNpuRuntime::Flush(std::string* error) {
+  return quant_ == nullptr || quant_->session()->FlushPending(error);
+}
+
 bool HrxNpuRuntime::ToDevice(NpuTensor* t, std::string* error) {
   if (t->where == Device::kNpu)
     return true;
@@ -414,7 +423,8 @@ private:
 /// needs a kernel, so it is declined here.)
 class NpuRowPoolBoundary final : public INpuOp {
 public:
-  explicit NpuRowPoolBoundary(bool last) : last_(last) {}
+  explicit NpuRowPoolBoundary(bool last, bool all = false)
+      : last_(last), all_(all) {}
   OpKind kind() const noexcept override { return OpKind::kPool; }
   Device device() const noexcept override { return Device::kNpu; }
   std::string_view package() const noexcept override { return "boundary"; }
@@ -427,11 +437,12 @@ public:
     if (x == nullptr || x->rows == 0)
       return Fail(e, "pool: input missing");
     const auto m = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
-    std::vector<float> row(x->cols);
-    rt_->gemm()->DownloadRows(*m, last_ ? x->rows - 1 : 0, 1, row.data());
+    const std::size_t nrows = all_ ? x->rows : 1;
+    std::vector<float> row(nrows * x->cols);
+    rt_->gemm()->DownloadRows(*m, last_ ? x->rows - 1 : 0, nrows, row.data());
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
     const std::size_t cols = x->cols;
-    o->rows = 1;
+    o->rows = nrows;
     o->cols = cols;
     o->where = Device::kHost;
     o->device.reset();
@@ -443,6 +454,7 @@ public:
 private:
   HrxNpuRuntime* rt_{nullptr};
   bool last_;
+  bool all_;
 };
 
 /// Bidirectional multi-head attention on device matrices (flash kernel with a
@@ -462,6 +474,36 @@ public:
     flash_ = rt_ != nullptr ? rt_->Flash(d_, s.Attr("causal") != 0.0,
                                          kv == heads_ ? 0 : kv)
                             : nullptr;
+    // Overlay prefill attention (no image switch): head_dim 64, 16 heads,
+    // bidirectional, up to 512 tokens. K and V are copied (overlay add) into
+    // one arena (K rows [0,512), V rows [512,1024), 4 pad rows, header word
+    // with the valid length), the attention runs on the GEMM cores.
+    sess_ = rt_ != nullptr && rt_->quant() != nullptr
+                ? rt_->quant()->session()
+                : nullptr;
+    pf_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 64 &&
+          heads_ == 16 && kv == heads_ && s.Attr("causal") == 0.0 &&
+          sess_->HasIronKernel("pf_p64") && sess_->HasIronKernel("pf_p512") &&
+          std::getenv("MBUFO_NPU_NO_OVL_PF") == nullptr;
+    // head_dim 128, 16 q / 8 kv heads (Qwen3 encoders), causal or not, up to
+    // 256 tokens (variants pg_p*, 16-key objects)
+    pg_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 128 &&
+          (heads_ == 16 ||
+           (heads_ == 32 && std::getenv("MBUFO_NPU_PH") != nullptr)) &&
+          kv == 8 &&
+          sess_->HasIronKernel(heads_ == 16 ? "pg_p64" : "ph0_p64") &&
+          sess_->HasIronKernel(heads_ == 16 ? "pg_p256b" : "ph1_p256b") &&
+          std::getenv("MBUFO_NPU_NO_OVL_PF") == nullptr;
+    if (pf_ || pg_) {
+      arena_ = sess_->AllocBo(kPfBytes, e);
+      zero_ = sess_->AllocBo(NpuDeviceMatrix::kBlockBytes, e);
+      if (arena_ == nullptr || zero_ == nullptr)
+        return false;
+      std::memset(arena_->map<void*>(), 0, arena_->size());
+      std::memset(zero_->map<void*>(), 0, zero_->size());
+      arena_->flush();
+      zero_->flush();
+    }
     return flash_ != nullptr ||
            Fail(e, "no device flash bundle for head_dim " + std::to_string(d_));
   }
@@ -471,9 +513,106 @@ public:
     NpuTensor* v = ctx.tensors->Get(s.in[2]);
     if (q == nullptr || k == nullptr || v == nullptr)
       return Fail(e, "attention: input missing");
+    if ((pf_ || pg_) && q->rows <= (pg_ ? 256 : 512)) {
+      const auto qm = std::static_pointer_cast<NpuDeviceMatrix>(q->device);
+      const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
+      const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
+      const std::size_t pad =
+          q->rows <= 64 ? 64 : q->rows <= 128 ? 128 : q->rows <= 256 ? 256 : 512;
+      const std::size_t chunks = (pad + 255) / 256;
+      constexpr std::size_t kBlk = NpuDeviceMatrix::kBlockBytes;
+      if (qm->cols_pad == (pg_ ? heads_ * 128 : 1024) && km->cols_pad == 1024 &&
+          vm->cols_pad == 1024 && qm->rows_pad >= pad &&
+          km->rows_pad >= pad && vm->rows_pad >= pad) {
+        auto o = rt_->Acquire(q->rows, q->cols, e);
+        if (o == nullptr)
+          return false;
+        if (o->rows_pad >= pad && o->cols_pad == qm->cols_pad) {
+          // the header word is only read by this op's own dispatches, which
+          // are finished (the previous request was flushed)
+          auto* hd = reinterpret_cast<std::int32_t*>(arena_->map<std::uint8_t*>() +
+                                                     kPfHdr);
+          hd[0] = static_cast<std::int32_t>(q->rows);
+          hd[1] = pg_ ? (pad <= 64 ? 1 : 2)
+                      : static_cast<std::int32_t>(std::min<std::size_t>(pad / 64, 4));
+          hd[2] = pg_ ? 2 : 1;
+          hd[3] = pg_ && s.Attr("causal") != 0.0 ? 1 : 0;
+          hd[4] = 0;
+          arena_->flush();
+          std::vector<std::unique_ptr<hrx::bo>> views;
+          std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> chain;
+          auto view = [&](hrx::bo& parent, std::size_t bytes,
+                          std::size_t off) {
+            views.push_back(std::make_unique<hrx::bo>(parent, bytes, off));
+            return views.back().get();
+          };
+          // the copies move only the rows the variant reads (overlay add twins)
+          const std::string add_k =
+              pad <= 64 && sess_->HasIronKernel("add_bf16_m64")
+                  ? "add_bf16_m64"
+                  : (pad <= 128 && sess_->HasIronKernel("add_bf16_m128")
+                         ? "add_bf16_m128"
+                         : "add_bf16_262144");
+          const std::size_t cb = add_k == "add_bf16_m64"    ? kBlk / 4
+                                 : add_k == "add_bf16_m128" ? kBlk / 2
+                                                            : kBlk;
+          for (std::size_t c = 0; c < chunks; ++c) {
+            chain.push_back({add_k,
+                             {view(*km->bo, cb, km->BlockOffset(c, 0)),
+                              zero_.get(), view(*arena_, cb, c * kBlk)}});
+            chain.push_back(
+                {add_k,
+                 {view(*vm->bo, cb, vm->BlockOffset(c, 0)), zero_.get(),
+                  view(*arena_, cb, kPfV + c * kBlk)}});
+          }
+          if (pg_) {
+            const std::size_t nqb = pad <= 64 ? 1 : 2;
+            const std::size_t bytes = kBlk + nqb * 64 * 2048;
+            const std::size_t passes = heads_ / 16;   // 32 heads: two 16-head passes
+            for (std::size_t ps = 0; ps < passes; ++ps)
+              for (std::size_t d = 0; d < (pad <= 128 ? 1u : 2u); ++d) {
+                const std::string sfx =
+                    pad == 64 ? "p64"
+                              : pad == 128 ? "p128"
+                                           : (d == 0 ? "p256" : "p256b");
+                const std::string name =
+                    heads_ == 16 ? "pg_" + sfx
+                                 : "ph" + std::to_string(ps) + "_" + sfx;
+                chain.push_back(
+                    {name,
+                     {view(*qm->bo, bytes,
+                           qm->BlockOffset(0, 2 * ps) + d * 128 * 2048),
+                      arena_.get(),
+                      view(*o->bo, bytes,
+                           o->BlockOffset(0, 2 * ps) + d * 128 * 2048)}});
+              }
+          }
+          for (std::size_t c = 0; c < (pg_ ? 0 : chunks); ++c) {
+            const std::size_t rows = std::min<std::size_t>(pad, 256);
+            chain.push_back({"pf_p" + std::to_string(pad),
+                             {view(*qm->bo, rows * 2048, qm->BlockOffset(c, 0)),
+                              arena_.get(),
+                              view(*o->bo, rows * 2048, o->BlockOffset(c, 0))}});
+          }
+          if (!sess_->RunKernelChain(chain, e))
+            return false;
+          NpuTensor* out = ctx.tensors->Put(s.out[0]);
+          out->rows = q->rows;
+          out->cols = q->cols;
+          out->where = Device::kNpu;
+          out->host.clear();
+          out->device = std::move(o);
+          return true;
+        }
+      }
+    }
     if (!flash_->Supports(q->rows, heads_))
       return Fail(e, "attention: no flash kernel for " +
                          std::to_string(q->rows) + " tokens");
+    // the flash wrapper touches its operands on the host (padding rows): all
+    // enqueued work has to be finished first
+    if (!rt_->Flush(e))
+      return false;
     auto o = rt_->Acquire(q->rows, q->cols, e);
     if (o == nullptr)
       return false;
@@ -491,12 +630,22 @@ public:
     out->device = std::move(o);
     return true;
   }
-  void Release() override { flash_ = nullptr; }
+  void Release() override {
+    flash_ = nullptr;
+    arena_.reset();
+    zero_.reset();
+  }
 
 private:
+  static constexpr std::size_t kPfV = 512 * 2048;
+  static constexpr std::size_t kPfHdr = 2 * kPfV + 4 * 2048;
+  static constexpr std::size_t kPfBytes = kPfHdr + 8192;
   HrxNpuRuntime* rt_{nullptr};
   NpuDeviceFlash* flash_{nullptr};
   std::size_t heads_{0}, d_{0};
+  HrxSession* sess_{nullptr};
+  bool pf_{false}, pg_{false};
+  std::unique_ptr<hrx::ext::bo> arena_, zero_;
 };
 
 /// Causal attention with a KV cache that stays on the device (Qwen3 decoders).
@@ -555,7 +704,72 @@ public:
     const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
     const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
     auto& g = *rt_->gemm();
-    if (ovl_) {
+    // Decode on the overlay appends K/V and carries the context length on the
+    // device (m64 adds), so nothing has to be finished first. Everything else
+    // copies K/V on the host: wait for what is enqueued.
+    static const bool no_dev_kv = std::getenv("MBUFO_NPU_NO_DEV_KV") != nullptr;
+    // (the length word goes through a bf16 add: the carrier sets bit 14 so it
+    // is a normal number, the overlay attention kernel masks it off)
+    const bool dev_kv = ovl_ && rows == 1 && pos0 > 0 && !no_dev_kv &&
+                        g.Deferring() && g.HasDeviceAppend() && pos0 + 64 <= kOvlTok &&
+                        qm->cols_pad == 2048 &&
+                        km->cols_pad == NpuDeviceMatrix::kColSlice &&
+                        vm->cols_pad == NpuDeviceMatrix::kColSlice &&
+                        kv_buf_.cols_pad == NpuDeviceMatrix::kColSlice;
+    std::shared_ptr<NpuDeviceMatrix> qn;
+    static const int dbg = [] {
+      const char* v = std::getenv("MBUFO_DBG_KV");
+      return v != nullptr ? std::atoi(v) : 3;
+    }();
+    if (dev_kv) {
+      if (dbg & 1) {
+        if (!g.AppendRowDevice(*km, &kv_buf_, pos0, e) ||
+            !g.AppendRowDevice(*vm, &kv_buf_, kOvlTok + pos0, e))
+          return false;
+      } else {
+        if (!rt_->Flush(e) ||
+            !g.CopyRows(*km, 0, &kv_buf_, pos0, rows, e) ||
+            !g.CopyRows(*vm, 0, &kv_buf_, kOvlTok + pos0, rows, e))
+          return false;
+      }
+      if (dbg & 2) {
+        const NpuDeviceMatrix* carrier = g.LengthCarrier(total, e);
+        // row 1 of the rope output is exactly zero (see NpuDeviceGemm::Rope)
+        qn = carrier != nullptr ? rt_->Acquire(1, q->cols, e) : nullptr;
+        if (qn == nullptr || !g.AddRows64(*qm, *carrier, qn.get(), e))
+          return false;
+        if (std::getenv("MBUFO_DBG_Q") != nullptr) {
+          static int cnt = 0;
+          if (cnt++ < 2) {
+            (void)rt_->Flush(e);
+            qm->bo->invalidate();
+            qn->bo->invalidate();
+            const auto* a = qm->bo->map<const std::uint16_t*>();
+            const auto* b = qn->bo->map<const std::uint16_t*>();
+            for (int rr = 0; rr < 3; ++rr) {
+              std::fprintf(stderr, "[dbgq] row%d qm:", rr);
+              for (int i = 0; i < 4; ++i)
+                std::fprintf(stderr, " %04x", a[rr * 1024 + i]);
+              std::fprintf(stderr, " | qm@512:");
+              for (int i = 0; i < 4; ++i)
+                std::fprintf(stderr, " %04x", a[rr * 1024 + 512 + i]);
+              std::fprintf(stderr, " | qn:");
+              for (int i = 0; i < 4; ++i)
+                std::fprintf(stderr, " %04x", b[rr * 1024 + i]);
+              std::fprintf(stderr, " | qn@512:");
+              for (int i = 0; i < 4; ++i)
+                std::fprintf(stderr, " %04x", b[rr * 1024 + 512 + i]);
+              std::fprintf(stderr, "\n");
+            }
+            std::fprintf(stderr, "[dbgq] total=%zu\n", total);
+          }
+        }
+      } else if (!rt_->Flush(e)) {
+        return false;
+      }
+    } else if (!rt_->Flush(e)) {
+      return false;
+    } else if (ovl_) {
       if (!g.CopyRows(*km, 0, &kv_buf_, pos0, rows, e) ||
           !g.CopyRows(*vm, 0, &kv_buf_, kOvlTok + pos0, rows, e))
         return false;
@@ -581,14 +795,16 @@ public:
         return false;
       // the valid context length rides in row 1 of the query blocks (int32 at
       // the start of each column's second query half)
-      auto* qp = qm->bo->map<std::uint16_t*>();
-      const std::size_t blk = NpuDeviceMatrix::kBlockBytes / 2;
-      for (std::size_t c = 0; c < 4; ++c) {
-        const std::size_t at = (c / 2) * blk + 1024 + (c % 2) * 512;
-        qp[at] = static_cast<std::uint16_t>(total & 0xFFFF);
-        qp[at + 1] = static_cast<std::uint16_t>(total >> 16);
+      if (qn == nullptr) {
+        auto* qp = qm->bo->map<std::uint16_t*>();
+        const std::size_t blk = NpuDeviceMatrix::kBlockBytes / 2;
+        for (std::size_t c = 0; c < 4; ++c) {
+          const std::size_t at = (c / 2) * blk + 1024 + (c % 2) * 512;
+          qp[at] = static_cast<std::uint16_t>(total & 0xFFFF);
+          qp[at + 1] = static_cast<std::uint16_t>(total >> 16);
+        }
+        qm->bo->flush();
       }
-      qm->bo->flush();
       std::size_t pad = 256;
       while (pad < total)
         pad *= 2;
@@ -597,7 +813,8 @@ public:
       const auto t0 = std::chrono::steady_clock::now();
       if (!sess_->RunKernelChain(
               {{"attn_p" + std::to_string(pad),
-                {qm->bo.get(), kv_buf_.bo.get(), o->bo.get()}}},
+                {qn != nullptr ? qn->bo.get() : qm->bo.get(), kv_buf_.bo.get(),
+                 o->bo.get()}}},
               e))
         return false;
       (void)t0;
@@ -1025,22 +1242,28 @@ public:
       return Fail(e, "the RMSNorm kernel has eps fixed at 1e-6");
     WeightView w;
     if (s.weights.empty() || !ctx.weights->Find(s.weights[0], &w) ||
-        w.data == nullptr || w.rows * w.cols != 1024)
-      return Fail(e, "rms_norm needs a 1024-wide weight");
-    return rt_->gemm()->MakeRmsWeight(w.data, &w_, e);
+        w.data == nullptr)
+      return Fail(e, "rms_norm needs a weight");
+    width_ = w.rows * w.cols;
+    if (width_ == 0 || width_ % 1024 != 0 || width_ > 4096 ||
+        !rt_->gemm()->HasRmsNorm(width_))
+      return Fail(e, "rms_norm needs a 1024/2048/3072/4096-wide weight");
+    return rt_->gemm()->MakeRmsWeight(w.data, &w_, e, width_);
   }
   bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
     NpuTensor* x = ctx.tensors->Get(s.in[0]);
-    if (x == nullptr || x->cols != 1024)
-      return Fail(e, "rms_norm: input missing or not 1024 wide");
+    if (x == nullptr || x->cols != width_)
+      return Fail(e, "rms_norm: input missing or not " +
+                         std::to_string(width_) + " wide");
     const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
-    auto c = rt_->Acquire(x->rows, 1024, e);
+    auto c = rt_->Acquire(x->rows, width_, e);
     double ms = 0;
-    if (c == nullptr || !rt_->gemm()->RmsNorm(*a, w_, c.get(), &ms, e))
+    if (c == nullptr ||
+        !rt_->gemm()->RmsNorm(*a, w_, c.get(), &ms, e, width_))
       return false;
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
     o->rows = x->rows;
-    o->cols = 1024;
+    o->cols = width_;
     o->where = Device::kNpu;
     o->host.clear();
     o->device = std::move(c);
@@ -1051,6 +1274,7 @@ public:
 private:
   HrxNpuRuntime* rt_{nullptr};
   NpuDeviceAffine w_;
+  std::size_t width_{1024};
 };
 
 /// Per-head RMSNorm (Qwen3 QK-norm): every head_dim-wide head of a row is
@@ -1120,9 +1344,22 @@ public:
       return Fail(e, "swiglu: needs gate and up of one shape");
     const auto ga = std::static_pointer_cast<NpuDeviceMatrix>(g->device);
     const auto ua = std::static_pointer_cast<NpuDeviceMatrix>(u->device);
+    double ms = 0;
+    if (rt_->gemm()->HasSwiGlu()) {  // overlay: silu(gate) * up in one dispatch
+      auto fused = rt_->Acquire(g->rows, g->cols, e);
+      if (fused == nullptr ||
+          !rt_->gemm()->SwiGlu(*ga, *ua, fused.get(), &ms, e))
+        return false;
+      NpuTensor* o = ctx.tensors->Put(s.out[0]);
+      o->rows = g->rows;
+      o->cols = g->cols;
+      o->where = Device::kNpu;
+      o->host.clear();
+      o->device = std::move(fused);
+      return true;
+    }
     auto act = rt_->Acquire(g->rows, g->cols, e);
     auto c = act != nullptr ? rt_->Acquire(g->rows, g->cols, e) : nullptr;
-    double ms = 0;
     if (c == nullptr ||
         !rt_->gemm()->Activate(NpuDeviceGemm::Act::kSilu, *ga, act.get(), &ms,
                                e) ||
@@ -1252,6 +1489,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                     return std::make_unique<NpuMeanPoolBoundary>();
                   if (mode == 3)
                     return std::make_unique<NpuLastRowOp>();
+                  if (mode == 4)
+                    return std::make_unique<NpuRowPoolBoundary>(false, true);
                   return std::make_unique<NpuRowPoolBoundary>(mode == 2);
                 });
   lib->Register(OpKind::kPool, Device::kHost,

@@ -128,6 +128,14 @@ public:
   /// The public call: validates the length and runs the program.
   [[nodiscard]] bool Encode(std::span<const std::uint32_t> ids,
                             std::vector<float>* out, std::string* error);
+  /// Encode with a key-keep mask (padding): `keep[i] != 0` marks real tokens,
+  /// which must form one contiguous run (left or right padding). Padded keys
+  /// are never attended: only the run is executed, at positions
+  /// [first, last), and the rows of padded positions come back as zeros
+  /// (`out` keeps ids.size() rows, `row_width` values each).
+  [[nodiscard]] bool EncodeKeep(std::span<const std::uint32_t> ids,
+                                std::span<const std::uint8_t> keep,
+                                std::vector<float>* out, std::string* error);
 
 protected:
   using NpuEngine::NpuEngine;

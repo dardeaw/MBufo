@@ -151,10 +151,12 @@ bool HrxSession::LoadIronKernelWords(const std::string& name,
 }
 
 void HrxSession::UnloadIronKernel(const std::string& name) {
+  (void)FlushPending(nullptr);
   iron_kernels_.erase(name);
 }
 
 void HrxSession::ClearIronKernels() {
+  (void)FlushPending(nullptr);
   iron_kernels_.clear();
 }
 
@@ -186,9 +188,48 @@ std::unique_ptr<hrx::ext::bo> HrxSession::AllocBo(std::size_t bytes,
   }
 }
 
+bool HrxSession::FlushPending(std::string* error) {
+  if (pending_.empty())
+    return true;
+  const auto t0 = std::chrono::steady_clock::now();
+  bool bad = hrx::hrx_report(hrx_stream_flush(hrx::rt().stream),
+                             "HrxSession::FlushPending flush");
+  bad = hrx::hrx_report(hrx_stream_wait(hrx::rt().stream),
+                        "HrxSession::FlushPending wait") ||
+        bad;
+  if (!bad) {
+    for (auto& r : pending_)
+      if (r.submitted_)
+        hrx::hrx_mark_dispatched(r.binds_);
+  }
+  pending_.clear();
+  unflushed_ = 0;
+  ++chain_stats_.chains;
+  chain_stats_.wall_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+  if (bad && error != nullptr)
+    *error = "FlushPending: deferred dispatch failed";
+  return !bad;
+}
+
+bool HrxSession::Kick(std::string* error) {
+  if (pending_.empty())
+    return true;
+  unflushed_ = 0;
+  if (hrx::hrx_report(hrx_stream_flush(hrx::rt().stream), "HrxSession::Kick")) {
+    if (error != nullptr)
+      *error = "Kick: stream flush failed";
+    return false;
+  }
+  return true;
+}
+
 bool HrxSession::RunKernelSync(const std::string& name,
                                const std::vector<const hrx::bo*>& bindings,
                                std::string* error) {
+  if (!FlushPending(error))
+    return false;
   auto it = iron_kernels_.find(name);
   if (it == iron_kernels_.end() || it->second.exe == nullptr) {
     if (error != nullptr)
@@ -228,6 +269,8 @@ bool HrxSession::RunKernelChain(
     std::string* error) {
   if (steps.empty())
     return true;
+  if (!defer_ok_ && !FlushPending(error))
+    return false;
   try {
     hrx::runlist rl;
     const auto t_chain0 = std::chrono::steady_clock::now();
@@ -257,8 +300,28 @@ bool HrxSession::RunKernelChain(
         }
         r.add_binding(*b);
       }
+      if (defer_ok_) {
+        if (!r.record()) {
+          if (error != nullptr)
+            *error = "RunKernelChain: deferred record failed for " + name;
+          return false;
+        }
+        pending_.push_back(std::move(r));
+        if (++unflushed_ >= 24) {
+          unflushed_ = 0;
+          if (hrx::hrx_report(hrx_stream_flush(hrx::rt().stream),
+                              "HrxSession deferred flush")) {
+            if (error != nullptr)
+              *error = "RunKernelChain: deferred flush failed";
+            return false;
+          }
+        }
+        continue;
+      }
       rl.add(std::move(r));
     }
+    if (defer_ok_)
+      return true;
     rl.execute();
     const auto st = rl.wait();
     ++chain_stats_.chains;
@@ -280,6 +343,8 @@ bool HrxSession::RunKernelChain(
 }
 
 bool HrxSession::Sync(std::string* error) {
+  if (!FlushPending(error))
+    return false;
   if (hrx::hrx_report(hrx_device_synchronize(hrx::rt().dev),
                       "HrxSession::Sync")) {
     if (error != nullptr) {

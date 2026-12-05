@@ -406,6 +406,8 @@ int BgeEngine(const std::string& gguf) {
   for (int rep = 0; rep < 2; ++rep) {
     for (std::size_t i = 0; i < ids.size(); ++i) {
       std::vector<float> c;
+      runtime.quant()->session()->ResetChainStats();
+      const auto ops_before = engine.placement().Entries();
       const auto t0 = std::chrono::steady_clock::now();
       if (!engine.Encode(ids[i], &c, &err)) {
         std::cerr << "encode failed: " << err << "\n";
@@ -419,6 +421,29 @@ int BgeEngine(const std::string& gguf) {
         worst = std::min(worst, cs);
         std::printf("[engine] text%zu tokens=%zu cos=%.5f %.1f ms\n", i,
                     ids[i].size(), cs, ms);
+        if (std::getenv("MBUFO_NPU_OP_STATS") != nullptr) {
+          std::map<std::string, std::pair<double, std::uint64_t>> by_kind;
+          const auto ops_after = engine.placement().Entries();
+          for (std::size_t k = 0; k < ops_after.size() && k < ops_before.size(); ++k) {
+            auto& e2 = by_kind[ops_after[k].kind];
+            e2.first += ops_after[k].ms - ops_before[k].ms;
+            e2.second += ops_after[k].calls - ops_before[k].calls;
+          }
+          for (const auto& [kind, v] : by_kind)
+            std::printf("[engine]   op %-12s %8.2f ms %4llu calls\n", kind.c_str(),
+                        v.first, (unsigned long long)v.second);
+        }
+        if (std::getenv("MBUFO_NPU_DISPATCH_STATS") != nullptr) {
+          const auto& cs2 = runtime.quant()->session()->chain_stats();
+          std::printf("[engine]   %llu chains, %llu dispatches, %llu switches, %.0f ms in chains\n",
+                      (unsigned long long)cs2.chains,
+                      (unsigned long long)cs2.dispatches,
+                      (unsigned long long)cs2.transitions, cs2.wall_ms);
+          for (const auto& [name, v] : cs2.per_kernel)
+            std::printf("[engine]     %-30s %5llu dispatches %5llu switches\n",
+                        name.c_str(), (unsigned long long)v.first,
+                        (unsigned long long)v.second);
+        }
       }
     }
   }
@@ -656,6 +681,8 @@ int QwenEmbEngine(const std::string& gguf) {
         std::cerr << "host embed failed: " << err << "\n";
         return 2;
       }
+      runtime.quant()->session()->ResetChainStats();
+      const auto ops_before = engine.placement().Entries();
       const auto t0 = std::chrono::steady_clock::now();
       if (!engine.Encode(ids, &got, &err)) {
         std::cerr << "engine encode failed: " << err << "\n";
@@ -673,6 +700,25 @@ int QwenEmbEngine(const std::string& gguf) {
         dot += double(ref[i]) * got[i] / nn;
       std::printf("[qwen-emb] tokens=%zu cos=%.5f %.1f ms\n", ids.size(), dot,
                   ms);
+      if (rep == 1 && std::getenv("MBUFO_NPU_OP_STATS") != nullptr) {
+        std::map<std::string, std::pair<double, std::uint64_t>> by_kind;
+        const auto ops_after = engine.placement().Entries();
+        for (std::size_t k = 0; k < ops_after.size() && k < ops_before.size(); ++k) {
+          auto& e2 = by_kind[ops_after[k].kind];
+          e2.first += ops_after[k].ms - ops_before[k].ms;
+          e2.second += ops_after[k].calls - ops_before[k].calls;
+        }
+        for (const auto& [kind, v] : by_kind)
+          std::printf("[qwen-emb]   op %-12s %8.2f ms %4llu calls\n", kind.c_str(), v.first, (unsigned long long)v.second);
+      }
+      if (rep == 1 && std::getenv("MBUFO_NPU_DISPATCH_STATS") != nullptr) {
+        const auto& cs2 = runtime.quant()->session()->chain_stats();
+        std::printf("[qwen-emb]   %llu chains, %llu dispatches, %llu switches, %.0f ms in chains\n",
+                    (unsigned long long)cs2.chains, (unsigned long long)cs2.dispatches,
+                    (unsigned long long)cs2.transitions, cs2.wall_ms);
+        for (const auto& [name, v] : cs2.per_kernel)
+          std::printf("[qwen-emb]     %-30s %5llu dispatches %5llu switches\n", name.c_str(), (unsigned long long)v.first, (unsigned long long)v.second);
+      }
       worst = std::min(worst, dot);
     }
   const auto& rep = engine.placement();
@@ -1044,9 +1090,11 @@ int GemmaEmb(const std::string& gguf, bool host_only) {
       if (rep == 1) {
         worst_npu = std::min(worst_npu, cn);
         std::printf(
-            "text%zu tokens=%zu npu_ms=%.1f cos(host,cpu)=%.5f "
-            "cos(npu,cpu)=%.5f\n",
-            i, ids.size(), nms, ch, cn);
+            "text%zu tokens=%zu npu_ms=%.1f (linear %.1f attention %.1f other "
+            "host %.1f) cos(host,cpu)=%.5f cos(npu,cpu)=%.5f\n",
+            i, ids.size(), nms, npu->last_stats().linear_ms,
+            npu->last_stats().attention_ms, npu->last_stats().other_host_ms, ch,
+            cn);
       }
     }
   }
@@ -1066,6 +1114,142 @@ int GemmaEmb(const std::string& gguf, bool host_only) {
 }
 
 }  // namespace
+
+
+// Qwen3-4B text encoder (Z-Image / FLUX.2) on the engine: first `layers` layers
+// of the safetensors directory, every row of the raw hidden state; compared
+// with a float32 reference file (T x hidden floats) when given.
+int TeEngine(const std::string& dir, std::size_t layers,
+             const std::string& ref_path) {
+  namespace eng = mbufo::core::npu::engine;
+  std::string err;
+  eng::HrxNpuRuntime runtime;
+  if (!runtime.Init(&err)) {
+    std::cerr << "runtime failed: " << err << "\n";
+    return 2;
+  }
+  eng::NpuOpLibrary lib;
+  eng::RegisterBuiltinOps(&lib);
+  eng::Qwen3EmbeddingEngine::SafetensorsConfig cfg;
+  cfg.dir = dir;
+  cfg.layers = layers;
+  const bool use_taps = std::getenv("MBUFO_TE_TAPS") != nullptr;
+  if (use_taps)
+    cfg.taps = {layers - 1};
+  eng::Qwen3EmbeddingEngine engine(&runtime, &lib, cfg,
+                                   eng::PlacementPolicy::kNpuOnly);
+  if (!engine.valid()) {
+    std::cerr << "load failed: " << engine.load_error() << "\n";
+    return 2;
+  }
+  mbufo::core::npu::NpuLoadArgs args;
+  if (!engine.Load(args, &err)) {
+    std::cerr << "engine load failed: " << err << "\n";
+    return 2;
+  }
+  std::vector<std::uint32_t> ids;
+  for (std::uint32_t i = 0; i < 32; ++i)
+    ids.push_back(1000 + i * 131);
+  std::vector<float> got;
+  double ms = 0;
+  for (int rep = 0; rep < 2; ++rep) {
+    runtime.quant()->session()->ResetChainStats();
+    const auto ops_before = engine.placement().Entries();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (use_taps) {
+      std::vector<std::vector<float>> tp;
+      if (!engine.EncodeTaps(ids, &tp, &err)) {
+        std::cerr << "encode taps failed: " << err << "\n";
+        return 2;
+      }
+      got.assign(ids.size() * engine.hidden_pad(), 0.0F);
+      for (std::size_t t = 0; t < ids.size(); ++t)
+        std::copy(tp[0].begin() + t * 2560, tp[0].begin() + (t + 1) * 2560,
+                  got.begin() + t * engine.hidden_pad());
+    } else if (const char* kf = std::getenv("MBUFO_TE_KEEP_FROM")) {
+      std::vector<std::uint8_t> keep(ids.size(), 1);
+      for (std::size_t i = 0; i < std::strtoul(kf, nullptr, 10) && i < keep.size(); ++i)
+        keep[i] = 0;
+      if (!engine.EncodeKeep(ids, keep, &got, &err)) {
+        std::cerr << "encode keep failed: " << err << "\n";
+        return 2;
+      }
+    } else if (!engine.Encode(ids, &got, &err)) {
+      std::cerr << "encode failed: " << err << "\n";
+      return 2;
+    }
+    ms = std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+             .count();
+    std::printf("[te-engine] layers=%zu tokens=%zu %.1f ms\n", layers,
+                ids.size(), ms);
+    if (rep == 1 && std::getenv("MBUFO_NPU_OP_STATS") != nullptr) {
+      std::map<std::string, std::pair<double, std::uint64_t>> by_kind;
+      const auto ops_after = engine.placement().Entries();
+      for (std::size_t k = 0; k < ops_after.size() && k < ops_before.size(); ++k) {
+        auto& e2 = by_kind[ops_after[k].kind];
+        e2.first += ops_after[k].ms - ops_before[k].ms;
+        e2.second += ops_after[k].calls - ops_before[k].calls;
+      }
+      for (const auto& [kind, v] : by_kind)
+        std::printf("[te-engine]   op %-12s %8.2f ms %5llu calls\n", kind.c_str(), v.first, (unsigned long long)v.second);
+    }
+    if (rep == 1 && std::getenv("MBUFO_NPU_DISPATCH_STATS") != nullptr) {
+      const auto& cs2 = runtime.quant()->session()->chain_stats();
+      std::printf("[te-engine]   %llu chains, %llu dispatches, %llu switches, %.0f ms in chains\n",
+                  (unsigned long long)cs2.chains, (unsigned long long)cs2.dispatches,
+                  (unsigned long long)cs2.transitions, cs2.wall_ms);
+      for (const auto& [name, v] : cs2.per_kernel)
+        std::printf("[te-engine]     %-30s %5llu dispatches %5llu switches\n", name.c_str(), (unsigned long long)v.first, (unsigned long long)v.second);
+    }
+  }
+  const std::size_t hp = engine.hidden_pad(), H = 2560, T = ids.size();
+  if (got.size() != T * hp) {
+    std::printf("[te-engine] unexpected output size %zu\n", got.size());
+    return 1;
+  }
+  if (ref_path.empty())
+    return 0;
+  std::ifstream ifs(ref_path, std::ios::binary);
+  std::vector<float> ref(T * H);
+  ifs.read(reinterpret_cast<char*>(ref.data()),
+           static_cast<std::streamsize>(ref.size() * sizeof(float)));
+  if (!ifs.good()) {
+    std::printf("[te-engine] reference file unreadable\n");
+    return 1;
+  }
+  double worst = 1, mean = 0, pad_max = 0;
+  const std::size_t skip =
+      std::getenv("MBUFO_TE_KEEP_FROM") != nullptr
+          ? std::strtoul(std::getenv("MBUFO_TE_KEEP_FROM"), nullptr, 10)
+          : 0;
+  double skipped_max = 0;
+  for (std::size_t t = 0; t < T; ++t) {
+    if (t < skip) {  // masked (padded) rows must come back as zeros
+      for (std::size_t c = 0; c < hp; ++c)
+        skipped_max = std::max(skipped_max, std::abs(double(got[t * hp + c])));
+      continue;
+    }
+    double dot = 0, a = 0, b = 0;
+    for (std::size_t c = 0; c < H; ++c) {
+      const double x = got[t * hp + c], y = ref[t * H + c];
+      dot += x * y;
+      a += x * x;
+      b += y * y;
+    }
+    for (std::size_t c = H; c < hp; ++c)
+      pad_max = std::max(pad_max, std::abs(double(got[t * hp + c])));
+    const double cs = dot / (std::sqrt(a * b) + 1e-30);
+    worst = std::min(worst, cs);
+    mean += cs / (T - skip);
+  }
+  std::printf("[te-engine] placement: %s all_on_npu=%d\n",
+              engine.placement().Summary().c_str(),
+              engine.placement().AllOnNpu() ? 1 : 0);
+  std::printf("[te-engine] cos worst %.5f mean %.5f, max |pad column| %.4g, max |masked row| %.4g\n",
+              worst, mean, pad_max, skipped_max);
+  return worst > 0.98 && skipped_max == 0 ? 0 : 1;
+}
 
 int main(int argc, char** argv) {
   if (argc < 3) {
@@ -1090,6 +1274,9 @@ int main(int argc, char** argv) {
     }
     return false;
   };
+  if (mode == "te-engine")
+    return TeEngine(a, argc >= 4 ? std::strtoul(argv[3], nullptr, 10) : 2,
+                    argc >= 5 ? argv[4] : "");
   if (mode == "bge-ref" && argc >= 4)
     return Bge(true, a, argv[3], false);
   if (mode == "bge-graph" && argc >= 4)

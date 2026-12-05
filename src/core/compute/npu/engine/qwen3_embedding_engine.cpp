@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "src/core/compute/npu/npu_op_graph.hpp"
+#include "src/core/compute/npu/npu_shard_reader.hpp"
 
 namespace mbufo::core::npu::engine {
 namespace {
@@ -81,6 +82,8 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(
     error_ = "incomplete qwen3 metadata";
     return;
   }
+  hidden_pad_ = hidden_;
+  inter_pad_ = inter_;
   if (!Bind(r, "tok", "token_embd.weight") ||
       !Bind(r, "out_norm.w", "output_norm.weight"))
     return;
@@ -118,6 +121,119 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(
         !Bind(r, L(i, "down.w"), p + "ffn_down.weight"))
       return;
   }
+}
+
+Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(INpuRuntime* runtime,
+                                           const NpuOpLibrary* library,
+                                           const SafetensorsConfig& c,
+                                           PlacementPolicy policy)
+    : NpuEncoderEngine(runtime, library, policy) {
+  layers_ = c.layers;
+  hidden_ = c.hidden;
+  heads_ = c.heads;
+  kv_heads_ = c.kv_heads;
+  head_dim_ = c.head_dim;
+  inter_ = c.inter;
+  eps_ = c.eps;
+  rope_theta_ = c.rope_theta;
+  hidden_pad_ = (hidden_ + 1023) / 1024 * 1024;
+  inter_pad_ = (inter_ + 1023) / 1024 * 1024;
+  tap_rows_ = true;
+  taps_ = c.taps;
+  for (const std::size_t t : taps_)
+    layers_ = std::max(layers_, t + 1);
+  NpuShardReader rd;
+  if (!NpuShardReader::OpenDir(c.dir, &rd, &error_))
+    return;
+  const std::size_t qd = heads_ * head_dim_, kd = kv_heads_ * head_dim_;
+  const double nscale = std::sqrt(double(hidden_) / double(hidden_pad_));
+  // reads [rows, cols] and stores it zero-padded to [rows_p, cols_p]
+  auto mat = [&](const std::string& name, const std::string& hf,
+                 std::size_t rows, std::size_t cols, std::size_t rows_p,
+                 std::size_t cols_p) {
+    std::vector<float> raw;
+    if (!rd.ReadF32(hf, rows * cols, &raw, &error_))
+      return false;
+    auto& d = source_.data[name];
+    d.assign(rows_p * cols_p, 0.0F);
+    for (std::size_t r = 0; r < rows; ++r)
+      std::copy(raw.begin() + r * cols, raw.begin() + (r + 1) * cols,
+                d.begin() + r * cols_p);
+    source_.table[name] = WeightView{d.data(), rows_p, cols_p};
+    return true;
+  };
+  auto vec = [&](const std::string& name, const std::string& hf,
+                 std::size_t n, std::size_t n_p, double scale) {
+    std::vector<float> raw;
+    if (!rd.ReadF32(hf, n, &raw, &error_))
+      return false;
+    auto& d = source_.data[name];
+    d.assign(n_p, 0.0F);
+    for (std::size_t i = 0; i < n; ++i)
+      d[i] = static_cast<float>(raw[i] * scale);
+    source_.table[name] = WeightView{d.data(), 1, n_p};
+    return true;
+  };
+  if (!mat("tok", "model.embed_tokens.weight", 151936, hidden_, 151936,
+           hidden_pad_))
+    return;
+  for (std::size_t i = 0; i < layers_; ++i) {
+    const std::string h = "model.layers." + std::to_string(i) + ".";
+    if (!vec(L(i, "attn_norm.w"), h + "input_layernorm.weight", hidden_,
+             hidden_pad_, nscale) ||
+        !mat(L(i, "q.w"), h + "self_attn.q_proj.weight", qd, hidden_, qd,
+             hidden_pad_) ||
+        !mat(L(i, "k.w"), h + "self_attn.k_proj.weight", kd, hidden_, kd,
+             hidden_pad_) ||
+        !mat(L(i, "v.w"), h + "self_attn.v_proj.weight", kd, hidden_, kd,
+             hidden_pad_) ||
+        !mat(L(i, "o.w"), h + "self_attn.o_proj.weight", hidden_, qd,
+             hidden_pad_, qd) ||
+        !vec(L(i, "q_norm.w"), h + "self_attn.q_norm.weight", head_dim_,
+             head_dim_, 1.0) ||
+        !vec(L(i, "k_norm.w"), h + "self_attn.k_norm.weight", head_dim_,
+             head_dim_, 1.0) ||
+        !vec(L(i, "ffn_norm.w"), h + "post_attention_layernorm.weight",
+             hidden_, hidden_pad_, nscale) ||
+        !mat(L(i, "gate.w"), h + "mlp.gate_proj.weight", inter_, hidden_,
+             inter_pad_, hidden_pad_) ||
+        !mat(L(i, "up.w"), h + "mlp.up_proj.weight", inter_, hidden_,
+             inter_pad_, hidden_pad_) ||
+        !mat(L(i, "down.w"), h + "mlp.down_proj.weight", hidden_, inter_,
+             hidden_pad_, inter_pad_))
+      return;
+  }
+}
+
+bool Qwen3EmbeddingEngine::EncodeTaps(std::span<const std::uint32_t> ids,
+                                      std::vector<std::vector<float>>* out,
+                                      std::string* error) {
+  if (taps_.empty() || ids.empty()) {
+    if (error != nullptr)
+      *error = "EncodeTaps: no taps configured or empty input";
+    return false;
+  }
+  ProgramIO io;
+  io.ids.assign(ids.begin(), ids.end());
+  if (!RunProgram(&io, error))
+    return false;
+  out->clear();
+  for (std::size_t k = 0; k < taps_.size(); ++k) {
+    const auto it = io.tensors.find("tap" + std::to_string(k));
+    if (it == io.tensors.end() || it->second.where != Device::kHost) {
+      if (error != nullptr)
+        *error = "tap output missing";
+      return false;
+    }
+    const std::size_t T = it->second.rows, cp = it->second.cols;
+    std::vector<float> v(T * hidden_);
+    for (std::size_t t = 0; t < T; ++t)
+      std::copy(it->second.host.begin() + t * cp,
+                it->second.host.begin() + t * cp + hidden_,
+                v.begin() + t * hidden_);
+    out->push_back(std::move(v));
+  }
+  return true;
 }
 
 void Qwen3EmbeddingEngine::EnableDecoder(std::size_t max_context,
@@ -277,8 +393,8 @@ bool Qwen3EmbeddingEngine::WarmupInputs(WarmupRequest* out) const {
 }
 
 bool Qwen3EmbeddingEngine::BuildProgram(ProgramBuilder& b, std::string* error) {
-  if (!valid() || hidden_ != 1024 || head_dim_ != 128 ||
-      heads_ * head_dim_ != 2048 * (heads_ / 16) ||
+  if (!valid() || hidden_pad_ % 1024 != 0 || hidden_pad_ > 4096 ||
+      head_dim_ != 128 || heads_ * head_dim_ != 2048 * (heads_ / 16) ||
       kv_heads_ * head_dim_ != 1024) {
     if (error != nullptr)
       *error = "qwen3 embedding: unsupported geometry (" +
@@ -350,6 +466,19 @@ bool Qwen3EmbeddingEngine::BuildProgram(ProgramBuilder& b, std::string* error) {
            {"h"},
            {L(i, "down.w")},
            {}});
+    for (std::size_t k = 0; k < taps_.size(); ++k)
+      if (taps_[k] == i) {
+        b.Add({OpKind::kPool, p + "tap", {"h"}, {"tap" + std::to_string(k)},
+               {}, {{"mode", 4}}});
+        b.Output("tap" + std::to_string(k));
+      }
+  }
+  if (tap_rows_) {  // raw hidden state of the last layer run, every row
+    if (!taps_.empty())
+      return true;  // the snapshots are the outputs
+    b.Add({OpKind::kPool, "rows", {"h"}, {OutputBuffer()}, {}, {{"mode", 4}}});
+    b.Output(OutputBuffer());
+    return true;
   }
   b.Add({OpKind::kRmsNorm,
          "out_norm",

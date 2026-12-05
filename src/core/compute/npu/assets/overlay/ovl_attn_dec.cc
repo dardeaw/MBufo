@@ -19,7 +19,7 @@ void ovl_attn_step(bfloat16 *a, bfloat16 *b, bfloat16 *o, int32_t mode) {
   using acc32 = aie::accum<accfloat, 32>;
   const bf32 one = aie::broadcast<bfloat16, 32>((bfloat16)1.0f);
   if (mode == 0) {
-    g_n = *reinterpret_cast<const int32_t *>(a + 512);
+    g_n = *reinterpret_cast<const int32_t *>(a + 512) & 0x3FFF;  // bit 14 may be set: a bf16 add must see a normal number
     const bfloat16 scale = (bfloat16)0.08838834764831845f;  // 1/sqrt(128)
     for (int i = 0; i < 512; i += 32) {
       bf32 v = aie::load_v<32>(a + i);

@@ -70,6 +70,21 @@ function(mbufo_qwen3_asr_register_tests)
   set_tests_properties(qwen3_asr_audio_api_test PROPERTIES
     LABELS "cpu;models;qwen3-asr;server;api;audio;quality")
 
+  if (ENGINE_ENABLE_HIP AND MBUFO_ENABLE_NPU)
+    add_executable(qwen3_asr_audio_encoder_npu_parity_test
+      ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/audio_encoder_npu_parity_test.cpp)
+    target_link_libraries(qwen3_asr_audio_encoder_npu_parity_test PRIVATE
+      mbufo_qwen3_asr mbufo_core mbufo_npu hip::host)
+    target_compile_definitions(qwen3_asr_audio_encoder_npu_parity_test PRIVATE
+      ENGINE_ENABLE_HIP=1)
+    add_test(NAME qwen3_asr_audio_encoder_npu_parity_test
+      COMMAND qwen3_asr_audio_encoder_npu_parity_test)
+    set_tests_properties(qwen3_asr_audio_encoder_npu_parity_test PROPERTIES
+      LABELS "hardware;npu;qwen3-asr;external-model"
+      SKIP_RETURN_CODE 77
+      RESOURCE_LOCK npu)
+  endif()
+
   if (ENGINE_ENABLE_HIP)
     add_executable(qwen3_asr_audio_encoder_hip_test
       ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/audio_encoder_hip_test.cpp)

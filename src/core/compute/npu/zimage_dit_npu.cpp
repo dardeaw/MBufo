@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <fstream>
 
+#include "src/core/compute/npu/npu_host_threads.hpp"
+
 namespace mbufo::core::npu::dit {
 
 bool ZImageDitNpu::Open(const std::string& transformer_dir,
@@ -141,9 +143,11 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
   std::vector<float> x;
   RmsNormRows(h->data(), an1_w.data(), seq, D, cfg_.eps, &x);
   if (mod != nullptr) {
-    for (std::size_t t = 0; t < seq; ++t)
-      for (std::size_t c = 0; c < D; ++c)
-        x[t * D + c] *= (1.0F + mod[c]);
+    ParFor(seq, [&](std::size_t t0, std::size_t t1) {
+      for (std::size_t t = t0; t < t1; ++t)
+        for (std::size_t c = 0; c < D; ++c)
+          x[t * D + c] *= (1.0F + mod[c]);
+    }, 16);
   }
   std::vector<float> q, k, v;
   if (!lin_.Run(prefix + ".attention.to_q.weight", "", x, seq, D, D, &q, npu_ms,
@@ -155,14 +159,16 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
     return false;
   }
   std::vector<float> qn(seq * D), kn(seq * D);
-  for (std::size_t t = 0; t < seq; ++t) {
-    for (std::size_t hh = 0; hh < cfg_.heads; ++hh) {
-      std::copy(nq_w.begin(), nq_w.end(),
-                qn.begin() + t * D + hh * cfg_.head_dim);
-      std::copy(nk_w.begin(), nk_w.end(),
-                kn.begin() + t * D + hh * cfg_.head_dim);
+  ParFor(seq, [&](std::size_t t0, std::size_t t1) {
+    for (std::size_t t = t0; t < t1; ++t) {
+      for (std::size_t hh = 0; hh < cfg_.heads; ++hh) {
+        std::copy(nq_w.begin(), nq_w.end(),
+                  qn.begin() + t * D + hh * cfg_.head_dim);
+        std::copy(nk_w.begin(), nk_w.end(),
+                  kn.begin() + t * D + hh * cfg_.head_dim);
+      }
     }
-  }
+  }, 16);
   std::vector<float> ctx, o, on;
   JointAttnTables(q, k, v, qn, kn, seq, seq, cfg_.heads, cfg_.heads,
                   cfg_.head_dim, rope_cos, rope_sin, rope_cos, rope_sin,
@@ -172,17 +178,21 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
     return false;
   }
   RmsNormRows(o.data(), an2_w.data(), seq, D, cfg_.eps, &on);
-  for (std::size_t t = 0; t < seq; ++t)
-    for (std::size_t c = 0; c < D; ++c) {
-      const float g = (mod != nullptr) ? std::tanh(mod[D + c]) : 1.0F;
-      (*h)[t * D + c] += g * on[t * D + c];
-    }
+  ParFor(seq, [&](std::size_t t0, std::size_t t1) {
+    for (std::size_t t = t0; t < t1; ++t)
+      for (std::size_t c = 0; c < D; ++c) {
+        const float g = (mod != nullptr) ? std::tanh(mod[D + c]) : 1.0F;
+        (*h)[t * D + c] += g * on[t * D + c];
+      }
+  }, 16);
 
   RmsNormRows(h->data(), fn1_w.data(), seq, D, cfg_.eps, &x);
   if (mod != nullptr) {
-    for (std::size_t t = 0; t < seq; ++t)
-      for (std::size_t c = 0; c < D; ++c)
-        x[t * D + c] *= (1.0F + mod[2 * D + c]);
+    ParFor(seq, [&](std::size_t t0, std::size_t t1) {
+      for (std::size_t t = t0; t < t1; ++t)
+        for (std::size_t c = 0; c < D; ++c)
+          x[t * D + c] *= (1.0F + mod[2 * D + c]);
+    }, 16);
   }
   std::vector<float> w1, w3;
   if (!lin_.Run(prefix + ".feed_forward.w1.weight", "", x, seq, F, D, &w1,
@@ -191,20 +201,23 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
                 npu_ms, error)) {
     return false;
   }
-  for (std::size_t i = 0; i < seq * F; ++i) {
-    w1[i] = (w1[i] / (1.0F + std::exp(-w1[i]))) * w3[i];
-  }
+  ParFor(seq * F, [&](std::size_t b, std::size_t e) {
+    for (std::size_t i = b; i < e; ++i)
+      w1[i] = (w1[i] / (1.0F + std::exp(-w1[i]))) * w3[i];
+  }, 8192);
   std::vector<float> w2, fn;
   if (!lin_.Run(prefix + ".feed_forward.w2.weight", "", w1, seq, D, F, &w2,
                 npu_ms, error)) {
     return false;
   }
   RmsNormRows(w2.data(), fn2_w.data(), seq, D, cfg_.eps, &fn);
-  for (std::size_t t = 0; t < seq; ++t)
-    for (std::size_t c = 0; c < D; ++c) {
-      const float g = (mod != nullptr) ? std::tanh(mod[3 * D + c]) : 1.0F;
-      (*h)[t * D + c] += g * fn[t * D + c];
-    }
+  ParFor(seq, [&](std::size_t t0, std::size_t t1) {
+    for (std::size_t t = t0; t < t1; ++t)
+      for (std::size_t c = 0; c < D; ++c) {
+        const float g = (mod != nullptr) ? std::tanh(mod[3 * D + c]) : 1.0F;
+        (*h)[t * D + c] += g * fn[t * D + c];
+      }
+  }, 16);
   return true;
 }
 

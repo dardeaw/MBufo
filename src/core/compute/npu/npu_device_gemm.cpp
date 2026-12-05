@@ -159,7 +159,10 @@ bool NpuDeviceGemm::Init(std::string* error) {
   act_ready_[2] = load_unary("sigmoid_bf16_262144");
   act_ready_[3] = load_unary("silu_bf16_262144");
   ln_ready_ = load_unary(kLnKernel);
-  ln_affine_ready_ = load_unary(kLnAffineKernel);
+  ln_overlay_ = engine_->overlay_active() &&
+                s->HasIronKernel("ln_gamma_bf16_262144") &&
+                s->HasIronKernel("add_bf16_262144");
+  ln_affine_ready_ = load_unary(kLnAffineKernel) || ln_overlay_;
   rms_ready_ = load_unary(kRmsKernel);
   rms128_ready_ = load_unary("rms_norm_bf16_hd128_262144");
   rmsx_ready_[0] = load_unary("rms_norm_x2_bf16");
@@ -180,6 +183,7 @@ bool NpuDeviceGemm::EnsureBuffer(std::unique_ptr<hrx::ext::bo>* bo,
                                  std::size_t bytes, std::string* error) {
   if (*bo != nullptr && (*bo)->size_ >= bytes)
     return true;
+  (void)engine_->session()->FlushPending(nullptr);
   bo->reset();
   *bo = engine_->session()->AllocBo(bytes, error);
   return *bo != nullptr;
@@ -504,6 +508,14 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
       std::getenv("MBUFO_NPU_NO_LONGK") == nullptr) {
     return RunLongKPath(a, w, c, npu_ms, error, residual, bias);
   }
+  if (!w.blocks.empty() && w.blocks[0].device() == nullptr) {
+    // composite-only weight (MBUFO_NPU_LONGK_ONLY) that the long-K path could
+    // not take: the per-block paths below have nothing to read
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::Run: composite-only weight needs the long-K path "
+               "(Q8 overlay, add kernel, K 2..4 blocks)";
+    return false;
+  }
   if (operands > 1 && sum_ready_) {
     // Row family by the same cost rule as NpuQuantGemmEngine::Gemm.
     const Family* fam = nullptr;
@@ -550,7 +562,7 @@ bool NpuDeviceGemm::RunUnary(
   const std::size_t chunks = (in.rows + kChunk - 1) / kChunk,
                     slices = in.cols_pad / kSlice;
   // overlay: the first-64-rows twin of the kernel ("..._262144" -> "..._m64")
-  std::string kernel_m64;
+  std::string kernel_m64, kernel_m128;
   if (engine_->overlay_active()) {
     const std::string kn(kernel);
     const std::string suffix = "_262144";
@@ -559,14 +571,51 @@ bool NpuDeviceGemm::RunUnary(
       kernel_m64 = kn.substr(0, kn.size() - suffix.size()) + "_m64";
       if (!s->HasIronKernel(kernel_m64))
         kernel_m64.clear();
+      kernel_m128 = kn.substr(0, kn.size() - suffix.size()) + "_m128";
+      if (!s->HasIronKernel(kernel_m128))
+        kernel_m128.clear();
     }
   }
   for (std::size_t ch = 0; ch < chunks; ++ch) {
-    const bool small = !kernel_m64.empty() && in.rows - ch * kChunk <= 64;
-    const std::string& kern = small ? kernel_m64 : std::string(kernel);
-    const std::size_t blk = small ? NpuDeviceMatrix::kBlockBytes / 4
-                                  : NpuDeviceMatrix::kBlockBytes;
+    const std::size_t valid = in.rows - ch * kChunk;
+    const bool small = !kernel_m64.empty() && valid <= 64;
+    const bool half = !small && !kernel_m128.empty() && valid <= 128;
+    const std::string& kern =
+        small ? kernel_m64 : (half ? kernel_m128 : std::string(kernel));
+    const std::size_t blk = small  ? NpuDeviceMatrix::kBlockBytes / 4
+                            : half ? NpuDeviceMatrix::kBlockBytes / 2
+                                   : NpuDeviceMatrix::kBlockBytes;
     for (std::size_t sl = 0; sl < slices; ++sl) {
+      // SwiGLU, <= 64 rows: G consecutive slices in one dispatch
+      if (small && second != nullptr && middle == nullptr &&
+          per_chunk == nullptr && kernel_m64 == "swiglu_bf16_m64") {
+        std::size_t g_use = 0;
+        for (std::size_t g : {std::size_t{10}, std::size_t{5}, std::size_t{3},
+                              std::size_t{2}}) {
+          if (sl + g <= slices &&
+              s->HasIronKernel(kernel_m64 + "_g" + std::to_string(g))) {
+            g_use = g;
+            break;
+          }
+        }
+        if (g_use != 0) {
+          const std::size_t span =
+              (g_use - 1) * NpuDeviceMatrix::kBlockBytes + blk;
+          views.push_back(std::make_unique<hrx::bo>(*in.bo, span,
+                                                    in.BlockOffset(ch, sl)));
+          const hrx::bo* iv = views.back().get();
+          views.push_back(std::make_unique<hrx::bo>(*out->bo, span,
+                                                    out->BlockOffset(ch, sl)));
+          const hrx::bo* ov = views.back().get();
+          views.push_back(std::make_unique<hrx::bo>(
+              *second->bo, span, second->BlockOffset(ch, sl)));
+          steps.push_back(
+              {kernel_m64 + "_g" + std::to_string(g_use),
+               {iv, views.back().get(), ov}});
+          sl += g_use - 1;
+          continue;
+        }
+      }
       views.push_back(
           std::make_unique<hrx::bo>(*in.bo, blk, in.BlockOffset(ch, sl)));
       const hrx::bo* iv = views.back().get();
@@ -583,7 +632,8 @@ bool NpuDeviceGemm::RunUnary(
       else if (middle != nullptr)
         steps.push_back({kern, {iv, middle, views.back().get()}});
       else if (engine_->overlay_active() &&
-               std::string_view(kernel) == "silu_bf16_262144")
+               (std::string_view(kernel) == "silu_bf16_262144" ||
+                std::string_view(kernel) == "gelu_bf16_262144"))
         steps.push_back(
             {kern, {iv, engine_->overlay_dummy(), views.back().get()}});
       else
@@ -655,6 +705,15 @@ bool NpuDeviceGemm::MakeAffine(const float* gamma, const float* beta,
     p[kSlice + i] = FloatToBf16Rne(beta[i]);
   }
   out->gb->flush();
+  if (ln_overlay_) {
+    constexpr std::size_t kBlk = NpuDeviceMatrix::kBlockBytes;
+    if (!EnsureBuffer(&out->beta_rows, kBlk, error))
+      return false;
+    auto* q = out->beta_rows->map<std::uint16_t*>();
+    for (std::size_t r = 0; r < NpuDeviceMatrix::kRowChunk; ++r)
+      std::memcpy(q + r * kSlice, p + kSlice, kSlice * sizeof(std::uint16_t));
+    out->beta_rows->flush();
+  }
   return true;
 }
 
@@ -671,6 +730,14 @@ bool NpuDeviceGemm::LayerNormAffine(const NpuDeviceMatrix& in,
     if (error != nullptr)
       *error = "NpuDeviceGemm: LayerNorm needs exactly 1024 columns";
     return false;
+  }
+  if (ln_overlay_ && affine.beta_rows != nullptr) {
+    // y = ln(x) * gamma in the overlay (gamma = first 1024 values of gb), then
+    // + beta (m64 add when the chunk has at most 64 valid rows)
+    return RunUnary("ln_gamma_bf16_262144", in, &ln_tmp_, npu_ms, error,
+                    affine.gb.get()) &&
+           RunUnary(kAddKernel, ln_tmp_, out, npu_ms, error,
+                    affine.beta_rows.get());
   }
   return RunUnary(kLnAffineKernel, in, out, npu_ms, error, affine.gb.get());
 }
@@ -752,6 +819,106 @@ bool NpuDeviceGemm::RmsNormWide(const NpuDeviceMatrix& in,
   return true;
 }
 
+bool NpuDeviceGemm::HasSwiGlu() const {
+  return engine_->overlay_active() &&
+         engine_->session()->HasIronKernel("swiglu_bf16_262144");
+}
+
+bool NpuDeviceGemm::SwiGlu(const NpuDeviceMatrix& gate,
+                           const NpuDeviceMatrix& up, NpuDeviceMatrix* out,
+                           double* npu_ms, std::string* error) {
+  if (!HasSwiGlu() || gate.rows_pad != up.rows_pad ||
+      gate.cols_pad != up.cols_pad) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm: swiglu kernel missing or operand shapes differ";
+    return false;
+  }
+  return RunUnary("swiglu_bf16_262144", gate, out, npu_ms, error, nullptr, &up);
+}
+
+bool NpuDeviceGemm::Deferring() const {
+  return engine_->session()->deferred();
+}
+
+bool NpuDeviceGemm::HasDeviceAppend() const {
+  return add_ready_ && engine_->overlay_active() &&
+         engine_->session()->HasIronKernel("add_bf16_m64");
+}
+
+bool NpuDeviceGemm::AppendRowDevice(const NpuDeviceMatrix& src,
+                                    NpuDeviceMatrix* dst, std::size_t dst_row,
+                                    std::string* error) {
+  constexpr std::size_t kView = NpuDeviceMatrix::kBlockBytes / 4;  // 64 rows
+  const std::size_t off =
+      dst->BlockOffset(dst_row / kChunk, 0) +
+      (dst_row % kChunk) * NpuDeviceMatrix::kColSlice * 2;
+  if (!HasDeviceAppend() || src.cols_pad != NpuDeviceMatrix::kColSlice ||
+      dst->cols_pad != NpuDeviceMatrix::kColSlice || src.bo == nullptr ||
+      dst->bo == nullptr || off + kView > dst->bo->size()) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::AppendRowDevice: unsupported shape or range";
+    return false;
+  }
+  if (zero64_ == nullptr) {
+    zero64_ = engine_->session()->AllocBo(kView, error);
+    if (zero64_ == nullptr)
+      return false;
+  }
+  hrx::bo in_v(*src.bo, kView, src.BlockOffset(0, 0));
+  hrx::bo out_v(*dst->bo, kView, off);
+  return engine_->session()->RunKernelChain(
+      {{"add_bf16_m64", {&in_v, zero64_.get(), &out_v}}}, error);
+}
+
+bool NpuDeviceGemm::AddRows64(const NpuDeviceMatrix& a,
+                              const NpuDeviceMatrix& b, NpuDeviceMatrix* out,
+                              std::string* error) {
+  if (!HasDeviceAppend() || a.rows > 64 || a.rows_pad != b.rows_pad ||
+      a.cols_pad != b.cols_pad) {
+    if (error != nullptr)
+      *error = "NpuDeviceGemm::AddRows64: unsupported operands";
+    return false;
+  }
+  return RunUnary(kAddKernel, a, out, nullptr, error, nullptr, &b);
+}
+
+const NpuDeviceMatrix* NpuDeviceGemm::RowZeroMask(std::string* error) {
+  if (row_mask_.bo == nullptr) {
+    if (!Allocate(2, 2048, &row_mask_, error))
+      return nullptr;
+    auto* p = row_mask_.bo->map<std::uint16_t*>();
+    std::memset(p, 0, row_mask_.bo->size());
+    for (std::size_t s = 0; s < 2; ++s)
+      for (std::size_t i = 0; i < NpuDeviceMatrix::kColSlice; ++i)
+        p[row_mask_.BlockOffset(0, s) / 2 + i] = 0x3F80;  // 1.0 bf16
+    row_mask_.bo->flush();
+  }
+  return &row_mask_;
+}
+
+const NpuDeviceMatrix* NpuDeviceGemm::LengthCarrier(std::size_t n,
+                                                    std::string* error) {
+  if (length_carrier_.bo == nullptr) {
+    if (!Allocate(2, 2048, &length_carrier_, error))
+      return nullptr;
+    std::memset(length_carrier_.bo->map<void*>(), 0, length_carrier_.bo->size());
+    length_value_ = 0;
+  }
+  if (length_value_ != n) {
+    (void)engine_->session()->FlushPending(nullptr);
+    auto* p = length_carrier_.bo->map<std::uint16_t*>();
+    for (std::size_t c = 0; c < 4; ++c) {
+      const std::size_t at =
+          length_carrier_.BlockOffset(0, c / 2) / 2 + 1024 + (c % 2) * 512;
+      p[at] = static_cast<std::uint16_t>((n & 0x3FFF) | 0x4000);  // normal bf16
+      p[at + 1] = 0;
+    }
+    length_carrier_.bo->flush();
+    length_value_ = n;
+  }
+  return &length_carrier_;
+}
+
 bool NpuDeviceGemm::Mul(const NpuDeviceMatrix& a, const NpuDeviceMatrix& b,
                         NpuDeviceMatrix* out, double* npu_ms,
                         std::string* error) {
@@ -775,16 +942,23 @@ bool NpuDeviceGemm::Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
   const std::size_t half = head_dim / 2;
   if (rope_angles_.size() < chunks)
     rope_angles_.resize(chunks);
+  const bool same = rope_key_.valid && rope_key_.head_dim == head_dim &&
+                    rope_key_.pos0 == pos0 && rope_key_.rows == in.rows &&
+                    rope_key_.theta == theta;
+  if (!same)
+    rope_key_.valid = false;
   std::vector<double> inv(half);
   for (std::size_t i = 0; i < half; ++i)
     inv[i] = std::pow(theta, -2.0 * double(i) / double(head_dim));
-  for (std::size_t ch = 0; ch < chunks; ++ch) {
+  for (std::size_t ch = 0; ch < chunks && !same; ++ch) {
     if (!EnsureBuffer(&rope_angles_[ch],
                       (kChunk * head_dim + kSlice) * sizeof(std::uint16_t),
                       error))
       return false;
     auto* p = rope_angles_[ch]->map<std::uint16_t*>();
-    for (std::size_t r = 0; r < kChunk; ++r) {
+    // only the valid rows: the rest of the chunk is never read back
+    const std::size_t valid_rows = std::min(kChunk, in.rows - ch * kChunk);
+    for (std::size_t r = 0; r < valid_rows; ++r) {
       const double pos = double(pos0 + ch * kChunk + r);
       for (std::size_t i = 0; i < half; ++i) {
         p[r * head_dim + 2 * i] = FloatToBf16Rne(float(std::cos(pos * inv[i])));
@@ -792,8 +966,16 @@ bool NpuDeviceGemm::Rope(const NpuDeviceMatrix& in, std::size_t head_dim,
             FloatToBf16Rne(float(std::sin(pos * inv[i])));
       }
     }
+    // a chunk with at most 64 valid rows runs the m64 kernel: rows past the
+    // valid ones get a zero angle (cos = sin = 0), so the output rows are
+    // exactly zero (the decode query needs a zero row 1 for the length word)
+    if (valid_rows < 128)
+      std::memset(p + valid_rows * head_dim, 0,
+                  (128 - valid_rows) * head_dim * sizeof(std::uint16_t));
     rope_angles_[ch]->flush();
   }
+  if (!same)
+    rope_key_ = RopeKey{head_dim, pos0, in.rows, theta, true};
   return RunUnary(
       head_dim == 128 ? "rope_bf16_hd128_262144" : "rope_bf16_hd64_262144", in,
       out, npu_ms, error, nullptr, nullptr, &rope_angles_);
@@ -828,9 +1010,23 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
       *error = "NpuDeviceGemm::Run: output width mismatch";
     return false;
   }
+  // K > 4 blocks on the overlay: one composite k<S>_pitch4 dispatch per chunk
+  // of up to 4 K blocks instead of one dispatch per K block
+  bool chunked = kb_count > 4 && !w.k_chunks.empty() && fam.rows == 64 &&
+                 fam.mode == NpuQuantMode::kQ8Bfp16 &&
+                 std::getenv("MBUFO_NPU_NO_LONGK") == nullptr;
+  for (std::size_t j = 0; chunked && j < w.k_chunks.size(); ++j) {
+    const auto& kc = w.k_chunks[j];
+    chunked = kc.s == 1 ||
+              (kc.regions.size() == nb_count &&
+               engine_->session()->HasIronKernel(
+                   std::string(fam.base) + "_k" + std::to_string(kc.s) +
+                   "_pitch4"));
+  }
+  const std::size_t nk_eff = chunked ? w.k_chunks.size() : kb_count;
   const std::size_t n_ops =
-      kb_count + (bias != nullptr ? 1 : 0) + (residual != nullptr ? 1 : 0);
-  const std::size_t bias_slot = bias != nullptr ? kb_count : n_ops;
+      nk_eff + (bias != nullptr ? 1 : 0) + (residual != nullptr ? 1 : 0);
+  const std::size_t bias_slot = bias != nullptr ? nk_eff : n_ops;
   const std::size_t groups =
       (n_ops + kSlots - 1) / kSlots;  // level-0 groups per output block (<= 4)
   const std::size_t chunks = c->rows_pad / kChunk;
@@ -895,7 +1091,18 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
               view(ws0, R * row_bytes4,
                    reg0 + g * kRegionBytes + row0 * row_bytes4 +
                        slot * kSlice * sizeof(std::uint16_t));
-          if (j < kb_count) {
+          if (j < nk_eff && chunked) {
+            const auto& kc = w.k_chunks[j];
+            const hrx::bo* av = view(
+                a.bo.get(), (kc.s - 1) * NpuDeviceMatrix::kBlockBytes + sub_bytes,
+                a.BlockOffset(ch, kc.kb0) +
+                    row0 * kSlice * sizeof(std::uint16_t));
+            if (kc.s == 1)
+              steps.push_back({k_p4, {av, wb[kc.kb0 * nb_count + nb], out}});
+            else
+              steps.push_back({base + "_k" + std::to_string(kc.s) + "_pitch4",
+                               {av, kc.regions[nb].get(), out}});
+          } else if (j < kb_count && !chunked) {
             const hrx::bo* av = view(
                 a.bo.get(), sub_bytes,
                 a.BlockOffset(ch, j) + row0 * kSlice * sizeof(std::uint16_t));
@@ -985,6 +1192,7 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
   // up to 64 valid rows in a chunk: add only those (the m64 add streams a
   // quarter of the block); more: the whole 256-row block in one dispatch
   const bool m64_add = engine_->session()->HasIronKernel("add_bf16_m64");
+  const bool m128_add = engine_->session()->HasIronKernel("add_bf16_m128");
   if (adds && (!EnsureBuffer(&scratch_[0], blk, error) ||
                !EnsureBuffer(&scratch_[1], blk, error)))
     return false;
@@ -1017,10 +1225,40 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
     steps.clear();
     return ok;
   };
+  // Wide-N (LM head): 8 consecutive 1024-wide N blocks in one dispatch, for
+  // runs of blocks without a bias/residual add, when the chunk has <= 64 valid
+  // rows and the weight blocks are contiguous in the arena in N order.
+  constexpr std::size_t kWide = 8;
+  bool wide_ok = kb_count == 1 && w.arena != nullptr && residual == nullptr &&
+                 engine_->session()->HasIronKernel("q8_1024x1024_wn8") &&
+                 w.blocks.size() == nb_count;
+  for (std::size_t i = 0; wide_ok && i < w.blocks.size(); ++i)
+    wide_ok = w.blocks[i].n0 == i * kSlice && w.blocks[i].k0 == 0 &&
+              w.blocks[i].view != nullptr &&
+              w.blocks[i].view->size() == kQ8Block1024Bytes &&
+              w.blocks[i].view->bind_offset_ == i * kQ8Block1024Bytes;
   for (std::size_t ch = 0; ch < chunks; ++ch) {
     if (ch * kChunk >= a.rows)
       break;
     for (std::size_t nb = 0; nb < nb_count; ++nb) {
+      if (wide_ok && a.rows - ch * kChunk <= R && nb + kWide <= nb_count) {
+        bool plain = true;
+        for (std::size_t j = 0; j < kWide; ++j)
+          plain = plain && !bias_at(nb + j);
+        if (plain) {
+          const hrx::bo* av = view(
+              a.bo.get(), sub_bytes, a.BlockOffset(ch, 0));
+          const hrx::bo* wv = view(w.arena.get(), kWide * kQ8Block1024Bytes,
+                                   nb * kQ8Block1024Bytes);
+          const hrx::bo* cv =
+              view(c->bo.get(), kWide * blk, c->BlockOffset(ch, nb));
+          steps.push_back({"q8_1024x1024_wn8", {av, wv, cv}});
+          nb += kWide - 1;
+          if (steps.size() >= kBatchSteps && !flush())
+            return false;
+          continue;
+        }
+      }
       for (std::size_t sub = 0; sub < kChunk / R; ++sub) {
         const std::size_t row0 = sub * R;
         if (ch * kChunk + row0 >= a.rows)
@@ -1041,8 +1279,10 @@ bool NpuDeviceGemm::RunLongKPath(const NpuDeviceMatrix& a,
         hrx::ext::bo* const target = partial;
         const std::size_t off = c->BlockOffset(ch, nb);
         const bool small = m64_add && a.rows - ch * kChunk <= 64;
-        const std::size_t len = small ? sub_bytes : blk;
-        const char* add_k = small ? "add_bf16_m64" : kAddKernel;
+        const bool half = !small && m128_add && a.rows - ch * kChunk <= 128;
+        const std::size_t len = small ? sub_bytes : (half ? blk / 2 : blk);
+        const char* add_k =
+            small ? "add_bf16_m64" : (half ? "add_bf16_m128" : kAddKernel);
         const hrx::bo* acc = view(target, len, off);
         const std::size_t n_add = (residual != nullptr) + (bias_at(nb) ? 1 : 0);
         for (std::size_t i = 0; i < n_add; ++i) {

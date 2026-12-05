@@ -1,0 +1,264 @@
+#pragma once
+// AutoencoderKL decoder (Z-Image / FLUX.2 VAE: latent 16, blocks 128/256/512/512,
+// 2 layers per block, 32-group norms) with every convolution and Linear on the
+// NPU (im2col GEMM, npu_conv2d.hpp). Activations are NHWC ([H*W, C]) all the
+// way; GroupNorm, SiLU, the nearest-neighbour upsample, the residual adds and
+// the mid-block softmax attention are multithreaded host steps for now.
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "src/core/compute/npu/npu_conv2d.hpp"
+#include "src/core/compute/npu/npu_shard_reader.hpp"
+
+namespace mbufo::core::npu {
+
+class NpuVaeDecoder {
+public:
+  struct Prof {
+    double gn_ms{0}, att_ms{0}, up_ms{0}, conv_ms{0}, add_ms{0};
+  } prof;
+  static double Ms(std::chrono::steady_clock::time_point a) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - a).count();
+  }
+
+  bool Open(const std::string& vae_dir, NpuQuantGemmEngine* eng,
+            std::string* err) {
+    eng_ = eng;
+    return NpuShardReader::OpenDir(vae_dir, &rd_, err);
+  }
+
+  /// z: [16, H, W] (already un-scaled latent) -> img: [3, 8H, 8W] (NCHW).
+  bool Decode(const std::vector<float>& z, std::size_t H, std::size_t W,
+              std::vector<float>* img, double* npu_ms, std::string* err) {
+    npu_ms_ = npu_ms;
+    err_ = err;
+    prof = Prof{};
+    std::size_t c = 16, h = H, w = W;
+    std::vector<float> x(h * w * c);
+    ParFor(h * w, [&](std::size_t b, std::size_t e) {
+      for (std::size_t p = b; p < e; ++p)
+        for (std::size_t ch = 0; ch < c; ++ch)
+          x[p * c + ch] = z[ch * h * w + p];
+    });
+    std::vector<float> t;
+    if (!Conv("decoder.conv_in", 16, 512, 3, x, h, w, &t))
+      return false;
+    x = std::move(t);
+    c = 512;
+    if (!Resnet("decoder.mid_block.resnets.0", c, c, &x, h, w) ||
+        !MidAttention("decoder.mid_block.attentions.0", c, &x, h, w) ||
+        !Resnet("decoder.mid_block.resnets.1", c, c, &x, h, w))
+      return false;
+    const std::size_t outc[4] = {512, 512, 256, 128};
+    for (std::size_t b = 0; b < 4; ++b) {
+      const std::string p = "decoder.up_blocks." + std::to_string(b);
+      for (std::size_t r = 0; r < 3; ++r) {
+        if (!Resnet(p + ".resnets." + std::to_string(r), c, outc[b], &x, h, w))
+          return false;
+        c = outc[b];
+      }
+      if (b < 3) {
+        const auto tu = std::chrono::steady_clock::now();
+        std::vector<float> up(c * 4 * h * w);
+        const std::size_t w2 = 2 * w;
+        ParFor(2 * h, [&](std::size_t b0, std::size_t e0) {
+          for (std::size_t y = b0; y < e0; ++y)
+            for (std::size_t xx = 0; xx < w2; ++xx)
+              std::copy(x.begin() + (y / 2 * w + xx / 2) * c,
+                        x.begin() + (y / 2 * w + xx / 2 + 1) * c,
+                        up.begin() + (y * w2 + xx) * c);
+        });
+        h *= 2;
+        w *= 2;
+        prof.up_ms += Ms(tu);
+        if (!Conv(p + ".upsamplers.0.conv", c, c, 3, up, h, w, &t))
+          return false;
+        x = std::move(t);
+      }
+    }
+    GroupNorm("decoder.conv_norm_out", c, h, w, &x, true);
+    if (!Conv("decoder.conv_out", 128, 3, 3, x, h, w, &t))
+      return false;
+    img->assign(3 * h * w, 0.0F);
+    ParFor(h * w, [&](std::size_t b, std::size_t e) {
+      for (std::size_t p = b; p < e; ++p)
+        for (std::size_t ch = 0; ch < 3; ++ch)
+          (*img)[ch * h * w + p] = t[p * 3 + ch];
+    });
+    return true;
+  }
+
+private:
+  bool Load(const std::string& name, std::size_t n, std::vector<float>* out) {
+    return rd_.ReadF32(name, n, out, err_);
+  }
+
+  Conv2dWeights* Weights(const std::string& name, std::size_t cin,
+                         std::size_t cout, std::size_t k) {
+    auto it = cache_.find(name);
+    if (it != cache_.end())
+      return it->second.get();
+    std::vector<float> w, b;
+    if (!Load(name + ".weight", cout * cin * k * k, &w) ||
+        !Load(name + ".bias", cout, &b))
+      return nullptr;
+    auto cw = std::make_unique<Conv2dWeights>();
+    if (!PackConv2d(eng_, w.data(), b.data(), cin, cout, k, cw.get(), err_))
+      return nullptr;
+    return cache_.emplace(name, std::move(cw)).first->second.get();
+  }
+
+  bool Conv(const std::string& name, std::size_t cin, std::size_t cout,
+            std::size_t k, const std::vector<float>& x, std::size_t h,
+            std::size_t w, std::vector<float>* y) {
+    Conv2dWeights* cw = Weights(name, cin, cout, k);
+    if (cw == nullptr)
+      return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    y->resize(cout * h * w);
+    const bool ok =
+        RunConv2dNhwc(eng_, *cw, x.data(), h, w, y->data(), npu_ms_, err_);
+    prof.conv_ms += Ms(t0);
+    return ok;
+  }
+
+  // GroupNorm(32, eps 1e-6) on NHWC, optionally fused with SiLU
+  void GroupNorm(const std::string& name, std::size_t c, std::size_t h,
+                 std::size_t w, std::vector<float>* x, bool silu) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<float> g, b;
+    Load(name + ".weight", c, &g);
+    Load(name + ".bias", c, &b);
+    const std::size_t groups = 32, cg = c / groups, hw = h * w;
+    std::vector<float> sc(c), sh(c);
+    ParFor(groups, [&](std::size_t g0, std::size_t g1) {
+      for (std::size_t gi = g0; gi < g1; ++gi) {
+        double s = 0, s2 = 0;
+        for (std::size_t i = 0; i < hw; ++i)
+          for (std::size_t ch = gi * cg; ch < (gi + 1) * cg; ++ch) {
+            const double v = (*x)[i * c + ch];
+            s += v;
+            s2 += v * v;
+          }
+        const double n = double(cg * hw), mean = s / n;
+        const double inv = 1.0 / std::sqrt(s2 / n - mean * mean + 1e-6);
+        for (std::size_t ch = gi * cg; ch < (gi + 1) * cg; ++ch) {
+          sc[ch] = float(inv * g[ch]);
+          sh[ch] = float(b[ch] - mean * inv * g[ch]);
+        }
+      }
+    }, 1);
+    ParFor(hw, [&](std::size_t p0, std::size_t p1) {
+      for (std::size_t i = p0; i < p1; ++i) {
+        float* row = x->data() + i * c;
+        for (std::size_t ch = 0; ch < c; ++ch) {
+          float v = row[ch] * sc[ch] + sh[ch];
+          row[ch] = silu ? v / (1.0F + std::exp(-v)) : v;
+        }
+      }
+    });
+    prof.gn_ms += Ms(t0);
+  }
+
+  bool Resnet(const std::string& p, std::size_t cin, std::size_t cout,
+              std::vector<float>* x, std::size_t h, std::size_t w) {
+    std::vector<float> t = *x, t2;
+    GroupNorm(p + ".norm1", cin, h, w, &t, true);
+    if (!Conv(p + ".conv1", cin, cout, 3, t, h, w, &t2))
+      return false;
+    GroupNorm(p + ".norm2", cout, h, w, &t2, true);
+    if (!Conv(p + ".conv2", cout, cout, 3, t2, h, w, &t))
+      return false;
+    std::vector<float> sc;
+    const std::vector<float>* scp = x;
+    if (cin != cout) {
+      if (!Conv(p + ".conv_shortcut", cin, cout, 1, *x, h, w, &sc))
+        return false;
+      scp = &sc;
+    }
+    const auto ta = std::chrono::steady_clock::now();
+    ParFor(t.size(), [&](std::size_t b, std::size_t e) {
+      for (std::size_t i = b; i < e; ++i)
+        t[i] += (*scp)[i];
+    }, 4096);
+    prof.add_ms += Ms(ta);
+    *x = std::move(t);
+    return true;
+  }
+
+  // single-head self-attention over the h*w pixels (GroupNorm first); the
+  // q/k/v/out projections are 1x1 convs on the NPU
+  bool MidAttention(const std::string& p, std::size_t c, std::vector<float>* x,
+                    std::size_t h, std::size_t w) {
+    std::vector<float> n = *x;
+    GroupNorm(p + ".group_norm", c, h, w, &n, false);
+    const std::size_t hw = h * w;
+    std::vector<float> q, k, v;
+    auto proj = [&](const std::string& nm, const std::vector<float>& in,
+                    std::vector<float>* out) -> bool {
+      Conv2dWeights* cw = Weights(nm, c, c, 1);  // Linear [c,c] = 1x1 conv
+      if (cw == nullptr)
+        return false;
+      out->resize(hw * c);
+      return RunConv2dNhwc(eng_, *cw, in.data(), h, w, out->data(), npu_ms_, err_);
+    };
+    if (!proj(p + ".to_q", n, &q) || !proj(p + ".to_k", n, &k) ||
+        !proj(p + ".to_v", n, &v))
+      return false;
+    const auto ta = std::chrono::steady_clock::now();
+    std::vector<float> o(hw * c, 0.0F);
+    const float scale = 1.0F / std::sqrt(float(c));
+    ParFor(hw, [&](std::size_t i0, std::size_t i1) {
+      std::vector<float> s(hw);
+      for (std::size_t i = i0; i < i1; ++i) {
+        float mx = -1e30F;
+        for (std::size_t j = 0; j < hw; ++j) {
+          float d = 0;
+          for (std::size_t ch = 0; ch < c; ++ch)
+            d += q[i * c + ch] * k[j * c + ch];
+          s[j] = d * scale;
+          mx = std::max(mx, s[j]);
+        }
+        double sum = 0;
+        for (std::size_t j = 0; j < hw; ++j) {
+          s[j] = std::exp(s[j] - mx);
+          sum += s[j];
+        }
+        const float inv = float(1.0 / sum);
+        float* orow = o.data() + i * c;
+        for (std::size_t j = 0; j < hw; ++j) {
+          const float pj = s[j] * inv;
+          const float* vr = v.data() + j * c;
+          for (std::size_t ch = 0; ch < c; ++ch)
+            orow[ch] += pj * vr[ch];
+        }
+      }
+    }, 8);
+    prof.att_ms += Ms(ta);
+    std::vector<float> y;
+    Conv2dWeights* cw = Weights(p + ".to_out.0", c, c, 1);
+    if (cw == nullptr)
+      return false;
+    y.resize(hw * c);
+    if (!RunConv2dNhwc(eng_, *cw, o.data(), h, w, y.data(), npu_ms_, err_))
+      return false;
+    for (std::size_t i = 0; i < x->size(); ++i)
+      (*x)[i] += y[i];
+    return true;
+  }
+
+  NpuQuantGemmEngine* eng_{nullptr};
+  NpuShardReader rd_;
+  std::map<std::string, std::unique_ptr<Conv2dWeights>> cache_;
+  double* npu_ms_{nullptr};
+  std::string* err_{nullptr};
+};
+
+}  // namespace mbufo::core::npu

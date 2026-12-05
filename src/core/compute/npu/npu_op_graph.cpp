@@ -618,6 +618,44 @@ bool GraphExecutor::Run(std::span<const std::uint32_t> ids,
   return true;
 }
 
+bool GraphExecutor::RunFrom(const std::string& input_name, const float* x,
+                            std::size_t rows, std::size_t cols,
+                            std::vector<float>* out, RunStats* stats,
+                            std::string* error) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!prepared_) {
+    Fail(error, "graph: not prepared");
+    return false;
+  }
+  if (x == nullptr || rows == 0 || cols == 0) {
+    Fail(error, "graph: empty input");
+    return false;
+  }
+  RunStats local;
+  RunStats* st = stats != nullptr ? stats : &local;
+  *st = RunStats{};
+  const auto t0 = Clock::now();
+  {
+    Buf& b = bufs_[input_name];
+    b.v.assign(x, x + rows * cols);
+    b.rows = rows;
+    b.cols = cols;
+    b.gen = ++gen_counter_;
+  }
+  for (const auto& op : graph_.ops) {
+    if (!RunOp(op, std::span<const std::uint32_t>(), st, error))
+      return false;
+  }
+  st->total_ms = MsSince(t0);
+  Buf* o = Get(graph_.output);
+  if (o == nullptr) {
+    Fail(error, "graph: output buffer '" + graph_.output + "' missing");
+    return false;
+  }
+  *out = o->v;
+  return true;
+}
+
 bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
                           RunStats* st, std::string* error) {
   const auto t0 = Clock::now();

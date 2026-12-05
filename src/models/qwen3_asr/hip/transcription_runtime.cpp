@@ -1,6 +1,32 @@
 #include "src/models/qwen3_asr/hip/transcription_runtime.hpp"
 
+#include <mutex>
 #include <utility>
+
+namespace mbufo::models::qwen3_asr::hip {
+namespace {
+std::mutex& FactoryMutex() {
+  static std::mutex m;
+  return m;
+}
+ExternalAudioEncoderFactory& FactorySlot() {
+  static ExternalAudioEncoderFactory f;
+  return f;
+}
+}  // namespace
+
+void SetExternalAudioEncoderFactory(ExternalAudioEncoderFactory factory) {
+  const std::lock_guard lock(FactoryMutex());
+  FactorySlot() = std::move(factory);
+}
+
+namespace detail {
+ExternalAudioEncoderFactory GetExternalAudioEncoderFactory() {
+  const std::lock_guard lock(FactoryMutex());
+  return FactorySlot();
+}
+}  // namespace detail
+}  // namespace mbufo::models::qwen3_asr::hip
 
 #if defined(ENGINE_ENABLE_HIP)
 
@@ -9,12 +35,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include <hip/hip_runtime.h>
 
 #include "src/core/cancellable_gate.hpp"
 #include "src/core/utf8.hpp"
@@ -106,11 +135,33 @@ struct TranscriptionHipRuntime::Impl {
     root = std::move(model_root);
     maximum_context_tokens = token_capacity;
 
-    auto audio_future = std::async(std::launch::async, [model_root = root] {
-      std::string error;
-      auto runtime = AudioEncoderHipRuntime::Create(model_root, &error);
-      return std::pair(std::move(runtime), std::move(error));
-    });
+    // An external (NPU) audio encoder takes the audio tower off the GPU; the
+    // HIP encoder is then only built if an external encode fails.
+    if (const auto factory = detail::GetExternalAudioEncoderFactory()) {
+      std::string external_error;
+      try {
+        external_encoder = factory(root, &external_error);
+      } catch (const std::exception& exception) {
+        external_error = exception.what();
+      }
+      if (!external_encoder) {
+        std::fprintf(stderr,
+                     "[qwen3-asr] external audio encoder unavailable (%s); "
+                     "using the HIP encoder\n",
+                     external_error.c_str());
+      } else {
+        std::fprintf(stderr, "[qwen3-asr] audio encoder: external (NPU)\n");
+      }
+    }
+    std::future<std::pair<std::unique_ptr<AudioEncoderHipRuntime>, std::string>>
+        audio_future;
+    if (!external_encoder) {
+      audio_future = std::async(std::launch::async, [model_root = root] {
+        std::string error;
+        auto runtime = AudioEncoderHipRuntime::Create(model_root, &error);
+        return std::pair(std::move(runtime), std::move(error));
+      });
+    }
     auto text_future =
         std::async(std::launch::async, [model_root = root, token_capacity] {
           std::string error;
@@ -123,9 +174,13 @@ struct TranscriptionHipRuntime::Impl {
     if (!Tokenizer::Load(root, &tokenizer, &load_error)) {
       throw std::runtime_error(load_error);
     }
-    auto [loaded_audio, audio_error] = audio_future.get();
-    if (loaded_audio == nullptr) {
-      throw std::runtime_error(audio_error);
+    std::unique_ptr<AudioEncoderHipRuntime> loaded_audio;
+    if (audio_future.valid()) {
+      auto [audio, audio_error] = audio_future.get();
+      if (audio == nullptr) {
+        throw std::runtime_error(audio_error);
+      }
+      loaded_audio = std::move(audio);
     }
     auto [loaded_text, text_error] = text_future.get();
     if (loaded_text == nullptr) {
@@ -238,16 +293,50 @@ struct TranscriptionHipRuntime::Impl {
         if (!gpu_lease)
           throw std::runtime_error(phase_error);
         const auto encoder_begin = Clock::now();
-        AudioEncoderDeviceOutput encoded;
-        if (!audio_encoder->EncodeDevice(features.values, features.frames,
-                                         &encoded, &phase_error,
-                                         is_cancelled)) {
-          throw std::runtime_error(phase_error);
+        const float* embedding_values = nullptr;
+        std::size_t embedding_tokens = 0;
+        if (external_encoder) {
+          std::string external_error;
+          std::vector<float> host_embeddings;
+          std::size_t external_tokens = 0;
+          bool ok = false;
+          try {
+            ok = external_encoder(features.values, features.frames,
+                                  &host_embeddings, &external_tokens,
+                                  &external_error) &&
+                 external_tokens == expected &&
+                 host_embeddings.size() == external_tokens * kEmbeddingWidth;
+          } catch (const std::exception& exception) {
+            external_error = exception.what();
+          }
+          if (ok) {
+            ok = UploadEmbeddings(host_embeddings, &external_error);
+          }
+          if (ok) {
+            embedding_values = device_embeddings;
+            embedding_tokens = external_tokens;
+          } else {
+            std::fprintf(stderr,
+                         "[qwen3-asr] external audio encoder failed (%s); "
+                         "falling back to the HIP encoder for this request\n",
+                         external_error.c_str());
+          }
+        }
+        if (embedding_values == nullptr) {
+          EnsureHipEncoder();
+          AudioEncoderDeviceOutput encoded;
+          if (!audio_encoder->EncodeDevice(features.values, features.frames,
+                                           &encoded, &phase_error,
+                                           is_cancelled)) {
+            throw std::runtime_error(phase_error);
+          }
+          embedding_values = encoded.values;
+          embedding_tokens = encoded.tokens;
         }
         result->timings.audio_encoder_ms +=
             Milliseconds(encoder_begin, Clock::now());
-        result->audio_tokens += encoded.tokens;
-        if (encoded.tokens != expected) {
+        result->audio_tokens += embedding_tokens;
+        if (embedding_tokens != expected) {
           throw std::runtime_error(
               "Qwen3-ASR audio frontend token count is inconsistent");
         }
@@ -271,7 +360,7 @@ struct TranscriptionHipRuntime::Impl {
         };
         const auto decoder_begin = Clock::now();
         if (!text_decoder->GenerateDevice(
-                prompt, encoded.values, encoded.tokens, request.max_new_tokens,
+                prompt, embedding_values, embedding_tokens, request.max_new_tokens,
                 &generated, &phase_error, progress, is_cancelled)) {
           throw std::runtime_error(phase_error);
         }
@@ -305,6 +394,51 @@ struct TranscriptionHipRuntime::Impl {
     }
   }
 
+  static constexpr std::size_t kEmbeddingWidth = 2048;
+
+  ~Impl() {
+    if (device_embeddings != nullptr)
+      (void)hipFree(device_embeddings);
+  }
+
+  void EnsureHipEncoder() {
+    if (audio_encoder != nullptr)
+      return;
+    std::string error;
+    audio_encoder = AudioEncoderHipRuntime::Create(root, &error);
+    if (audio_encoder == nullptr)
+      throw std::runtime_error(error);
+  }
+
+  /// Copies encoder output computed elsewhere into a persistent device buffer
+  /// that the text decoder reads like the HIP encoder's own output.
+  bool UploadEmbeddings(const std::vector<float>& host, std::string* error) {
+    if (host.size() > device_capacity) {
+      if (device_embeddings != nullptr) {
+        (void)hipFree(device_embeddings);
+        device_embeddings = nullptr;
+        device_capacity = 0;
+      }
+      void* ptr = nullptr;
+      if (hipMalloc(&ptr, host.size() * sizeof(float)) != hipSuccess) {
+        SetError(error, "hipMalloc for external audio embeddings failed");
+        return false;
+      }
+      device_embeddings = static_cast<float*>(ptr);
+      device_capacity = host.size();
+    }
+    if (hipMemcpy(device_embeddings, host.data(), host.size() * sizeof(float),
+                  hipMemcpyHostToDevice) != hipSuccess ||
+        hipDeviceSynchronize() != hipSuccess) {
+      SetError(error, "hipMemcpy of external audio embeddings failed");
+      return false;
+    }
+    return true;
+  }
+
+  ExternalAudioEncoder external_encoder;
+  float* device_embeddings{nullptr};
+  std::size_t device_capacity{0};
   ModelConfig config;
   std::string root;
   std::size_t maximum_context_tokens{0};

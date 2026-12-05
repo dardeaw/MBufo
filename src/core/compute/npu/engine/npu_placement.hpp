@@ -57,6 +57,22 @@ public:
     order_.clear();
   }
 
+  /// One-paragraph runtime device report: op counts and measured ms per
+  /// device, plus every op that is not on the NPU (name, kind, device).
+  [[nodiscard]] std::string Summary() const {
+    std::string out;
+    for (Device d : {Device::kNpu, Device::kHost, Device::kGpu}) {
+      out += std::string(DeviceName(d)) + ": " + std::to_string(CountOn(d)) +
+             " ops " + std::to_string(static_cast<long>(MsOn(d))) + " ms; ";
+    }
+    for (const auto& kv : entries_) {
+      if (kv.second.device != Device::kNpu)
+        out += "\n  not on npu: " + kv.second.op + " (" + kv.second.kind +
+               ", " + DeviceName(kv.second.device) + ")";
+    }
+    return out;
+  }
+
   /// True when no op is declared on the host or the GPU.
   [[nodiscard]] bool AllOnNpu() const {
     for (const auto& kv : entries_) {

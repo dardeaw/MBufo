@@ -198,6 +198,22 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
   const auto ms = [](Clock::time_point a) {
     return std::chrono::duration<double, std::milli>(Clock::now() - a).count();
   };
+  // Deferred submission across ops (default on; MBUFO_NPU_NO_DEFER=1 or
+  // MBUFO_NPU_DEFER=0 turns it off): the device ops of a layer enqueue into one
+  // stream and only host-visible points wait.
+  static const bool defer = [] {
+    const char* off = std::getenv("MBUFO_NPU_NO_DEFER");
+    if (off != nullptr && off[0] != '\0' && off[0] != '0')
+      return false;
+    const char* v = std::getenv("MBUFO_NPU_DEFER");
+    return v == nullptr || v[0] == '\0' || v[0] != '0';
+  }();
+  const auto DeferrableKind = [](OpKind k) {
+    return k == OpKind::kLinear || k == OpKind::kRmsNorm ||
+           k == OpKind::kQkNorm || k == OpKind::kRope ||
+           k == OpKind::kSwiGlu || k == OpKind::kAttention ||
+           k == OpKind::kLayerNorm || k == OpKind::kGelu;
+  };
   for (std::size_t i = 0; i < ops_.size(); ++i) {
     const OpSpec& spec = program_.ops()[i];
     for (const auto& in : spec.in) {
@@ -213,6 +229,8 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
         continue;
       const auto t0 = Clock::now();
       std::string e;
+      if (!runtime_->Flush(&e))
+        return Fail(error, "op '" + spec.name + "': flush: " + e);
       const bool moved = ops_[i]->device() == Device::kNpu
                              ? runtime_->ToDevice(t, &e)
                              : runtime_->ToHost(t, &e);
@@ -223,9 +241,23 @@ bool NpuEngine::RunProgram(ProgramIO* io, std::string* error) {
     }
     const auto t0 = Clock::now();
     std::string e;
-    if (!ops_[i]->Run(spec, ctx, &e))
+    const bool defer_op = defer && DeferrableKind(ops_[i]->kind());
+    if (!defer_op && !runtime_->Flush(&e))
+      return Fail(error, "op '" + spec.name + "': flush: " + e);
+    runtime_->SetDeferred(defer_op);
+    const bool ran = ops_[i]->Run(spec, ctx, &e);
+    runtime_->SetDeferred(false);
+    if (!ran) {
+      std::string fe;
+      (void)runtime_->Flush(&fe);
       return Fail(error, "op '" + spec.name + "': " + e);
+    }
     placement_.AddTime(spec.name, ms(t0));
+  }
+  {
+    std::string e;
+    if (!runtime_->Flush(&e))
+      return Fail(error, "flush at the end of the program: " + e);
   }
   for (const auto& out : program_.outputs()) {
     NpuTensor* t = store.Get(out);
@@ -253,6 +285,42 @@ bool NpuEncoderEngine::Encode(std::span<const std::uint32_t> ids,
   if (it == io.tensors.end() || it->second.where != Device::kHost)
     return Fail(error, "output buffer missing or not on the host");
   *out = it->second.host;
+  return true;
+}
+
+bool NpuEncoderEngine::EncodeKeep(std::span<const std::uint32_t> ids,
+                                  std::span<const std::uint8_t> keep,
+                                  std::vector<float>* out, std::string* error) {
+  if (ids.empty() || keep.size() != ids.size())
+    return Fail(error, "EncodeKeep: ids / keep size mismatch");
+  std::size_t a = 0, b = ids.size();
+  while (a < b && keep[a] == 0)
+    ++a;
+  while (b > a && keep[b - 1] == 0)
+    --b;
+  if (a == b)
+    return Fail(error, "EncodeKeep: no kept token");
+  for (std::size_t i = a; i < b; ++i) {
+    if (keep[i] == 0)
+      return Fail(error, "EncodeKeep: kept tokens are not contiguous");
+  }
+  const std::size_t limit = Describe().max_tokens;
+  if (limit != 0 && b - a > limit)
+    return Fail(error, "invalid input length");
+  ProgramIO io;
+  io.ids.assign(ids.begin() + a, ids.begin() + b);
+  io.pos0 = a;  // RoPE positions count the padding in front of the run
+  if (!RunProgram(&io, error))
+    return false;
+  const auto it = io.tensors.find(OutputBuffer());
+  if (it == io.tensors.end() || it->second.where != Device::kHost)
+    return Fail(error, "output buffer missing or not on the host");
+  const auto& h = it->second.host;
+  if (h.size() % (b - a) != 0)
+    return Fail(error, "EncodeKeep: output is not row-shaped");
+  const std::size_t w = h.size() / (b - a);
+  out->assign(ids.size() * w, 0.0F);
+  std::copy(h.begin(), h.end(), out->begin() + a * w);
   return true;
 }
 

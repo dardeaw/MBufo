@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <map>
+#include <memory>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
@@ -19,6 +21,7 @@
 #include <vector>
 
 #include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
@@ -29,48 +32,54 @@ inline void RmsNormRows(const float* x, const float* w_or_null,
                         std::size_t rows, std::size_t cols, float eps,
                         std::vector<float>* out) {
   out->resize(rows * cols);
-  for (std::size_t r = 0; r < rows; ++r) {
-    const float* xr = x + r * cols;
-    float* yr = out->data() + r * cols;
-    double ss = 0.0;
-    for (std::size_t c = 0; c < cols; ++c) {
-      ss += static_cast<double>(xr[c]) * static_cast<double>(xr[c]);
+  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
+    for (std::size_t r = r0; r < r1; ++r) {
+      const float* xr = x + r * cols;
+      float* yr = out->data() + r * cols;
+      double ss = 0.0;
+      for (std::size_t c = 0; c < cols; ++c) {
+        ss += static_cast<double>(xr[c]) * static_cast<double>(xr[c]);
+      }
+      const float inv = static_cast<float>(
+          1.0 / std::sqrt(ss / static_cast<double>(cols) + eps));
+      for (std::size_t c = 0; c < cols; ++c) {
+        yr[c] = xr[c] * inv * (w_or_null != nullptr ? w_or_null[c] : 1.0F);
+      }
     }
-    const float inv = static_cast<float>(
-        1.0 / std::sqrt(ss / static_cast<double>(cols) + eps));
-    for (std::size_t c = 0; c < cols; ++c) {
-      yr[c] = xr[c] * inv * (w_or_null != nullptr ? w_or_null[c] : 1.0F);
-    }
-  }
+  }, 16);
 }
 
 inline void SiluInPlace(std::vector<float>& v) {
-  for (float& x : v)
-    x = x / (1.0F + std::exp(-x));
+  ParFor(v.size(), [&](std::size_t b, std::size_t e) {
+    for (std::size_t i = b; i < e; ++i)
+      v[i] = v[i] / (1.0F + std::exp(-v[i]));
+  }, 8192);
 }
 
 /// LayerNorm without affine (Flux/Z-Image blocks use elementwise_affine=False).
 inline void LayerNormRows(const float* x, std::size_t rows, std::size_t cols,
                           float eps, std::vector<float>* out) {
   out->resize(rows * cols);
-  for (std::size_t r = 0; r < rows; ++r) {
-    const float* xr = x + r * cols;
-    float* yr = out->data() + r * cols;
-    double sum = 0.0;
-    for (std::size_t c = 0; c < cols; ++c)
-      sum += (double)xr[c];
-    const double mean = sum / (double)cols;
-    double var = 0.0;
-    for (std::size_t c = 0; c < cols; ++c) {
-      const double d = (double)xr[c] - mean;
-      var += d * d;
+  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
+    for (std::size_t r = r0; r < r1; ++r) {
+      const float* xr = x + r * cols;
+      float* yr = out->data() + r * cols;
+      double sum = 0.0;
+      for (std::size_t c = 0; c < cols; ++c)
+        sum += (double)xr[c];
+      const double mean = sum / (double)cols;
+      double var = 0.0;
+      for (std::size_t c = 0; c < cols; ++c) {
+        const double d = (double)xr[c] - mean;
+        var += d * d;
+      }
+      const float inv =
+          static_cast<float>(1.0 / std::sqrt(var / (double)cols + eps));
+      for (std::size_t c = 0; c < cols; ++c) {
+        yr[c] = (float)((double)xr[c] - mean) * inv;
+      }
     }
-    const float inv =
-        static_cast<float>(1.0 / std::sqrt(var / (double)cols + eps));
-    for (std::size_t c = 0; c < cols; ++c) {
-      yr[c] = (float)((double)xr[c] - mean) * inv;
-    }
-  }
+  }, 16);
 }
 
 /// 4-axis RoPE tables, exact port of Flux2PosEmbed + get_1d_rotary_pos_embed:
@@ -119,22 +128,24 @@ inline void RopeApplyTables(std::vector<float>* qkv, std::size_t rows,
   if (total_dim == 0)
     total_dim = dim;
   const std::size_t heads = dim / total_dim;
-  for (std::size_t s = 0; s < rows; ++s) {
-    float* v = qkv->data() + s * dim;
-    const float* co = cos_t.data() + s * total_dim;
-    const float* so = sin_t.data() + s * total_dim;
-    for (std::size_t h = 0; h < heads; ++h) {
-      for (std::size_t k = 0; k < total_dim; k += 2u) {
-        float& x0 = v[h * total_dim + k];
-        float& x1 = v[h * total_dim + k + 1u];
-        const float c0 = co[k], s0 = so[k], c1 = co[k + 1u], s1 = so[k + 1u];
-        const float y0 = x0 * c0 - x1 * s0;
-        const float y1 = x0 * s1 + x1 * c1;
-        x0 = y0;
-        x1 = y1;
+  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
+    for (std::size_t s = r0; s < r1; ++s) {
+      float* v = qkv->data() + s * dim;
+      const float* co = cos_t.data() + s * total_dim;
+      const float* so = sin_t.data() + s * total_dim;
+      for (std::size_t h = 0; h < heads; ++h) {
+        for (std::size_t k = 0; k < total_dim; k += 2u) {
+          float& x0 = v[h * total_dim + k];
+          float& x1 = v[h * total_dim + k + 1u];
+          const float c0 = co[k], s0 = so[k], c1 = co[k + 1u], s1 = so[k + 1u];
+          const float y0 = x0 * c0 - x1 * s0;
+          const float y1 = x0 * s1 + x1 * c1;
+          x0 = y0;
+          x1 = y1;
+        }
       }
     }
-  }
+  }, 16);
 }
 
 /// FLUX/Z-Image timestep sinusoid [256]: cos half then sin half,
@@ -298,36 +309,40 @@ inline void JointAttnTables(
   const std::size_t kd = n_kv_heads * head_dim;
   std::vector<float> q = q_in;
   std::vector<float> k = k_in;
-  for (std::size_t t = 0; t < Sq; ++t) {
-    for (std::size_t h = 0; h < n_heads; ++h) {
-      float* qh = q.data() + t * qd + h * head_dim;
-      if (!q_norm_w.empty()) {
-        const float* nw = q_norm_w.data() + t * qd + h * head_dim;
-        double ss = 0.0;
-        for (std::size_t i = 0; i < head_dim; ++i)
-          ss += (double)qh[i] * qh[i];
-        const float inv = static_cast<float>(
-            1.0 / std::sqrt(ss / (double)head_dim + rms_eps));
-        for (std::size_t i = 0; i < head_dim; ++i)
-          qh[i] = qh[i] * inv * nw[i];
+  ParFor(Sq, [&](std::size_t t0, std::size_t t1) {
+    for (std::size_t t = t0; t < t1; ++t) {
+      for (std::size_t h = 0; h < n_heads; ++h) {
+        float* qh = q.data() + t * qd + h * head_dim;
+        if (!q_norm_w.empty()) {
+          const float* nw = q_norm_w.data() + t * qd + h * head_dim;
+          double ss = 0.0;
+          for (std::size_t i = 0; i < head_dim; ++i)
+            ss += (double)qh[i] * qh[i];
+          const float inv = static_cast<float>(
+              1.0 / std::sqrt(ss / (double)head_dim + rms_eps));
+          for (std::size_t i = 0; i < head_dim; ++i)
+            qh[i] = qh[i] * inv * nw[i];
+        }
       }
     }
-  }
-  for (std::size_t t = 0; t < Sk; ++t) {
-    for (std::size_t h = 0; h < n_kv_heads; ++h) {
-      float* kh = k.data() + t * kd + h * head_dim;
-      if (!k_norm_w.empty()) {
-        const float* nw = k_norm_w.data() + t * kd + h * head_dim;
-        double ss = 0.0;
-        for (std::size_t i = 0; i < head_dim; ++i)
-          ss += (double)kh[i] * kh[i];
-        const float inv = static_cast<float>(
-            1.0 / std::sqrt(ss / (double)head_dim + rms_eps));
-        for (std::size_t i = 0; i < head_dim; ++i)
-          kh[i] = kh[i] * inv * nw[i];
+  }, 16);
+  ParFor(Sk, [&](std::size_t t0, std::size_t t1) {
+    for (std::size_t t = t0; t < t1; ++t) {
+      for (std::size_t h = 0; h < n_kv_heads; ++h) {
+        float* kh = k.data() + t * kd + h * head_dim;
+        if (!k_norm_w.empty()) {
+          const float* nw = k_norm_w.data() + t * kd + h * head_dim;
+          double ss = 0.0;
+          for (std::size_t i = 0; i < head_dim; ++i)
+            ss += (double)kh[i] * kh[i];
+          const float inv = static_cast<float>(
+              1.0 / std::sqrt(ss / (double)head_dim + rms_eps));
+          for (std::size_t i = 0; i < head_dim; ++i)
+            kh[i] = kh[i] * inv * nw[i];
+        }
       }
     }
-  }
+  }, 16);
   RopeApplyTables(&q, Sq, qd, cos_q, sin_q, head_dim);
   RopeApplyTables(&k, Sk, kd, cos_k, sin_k, head_dim);
   // Square multi-head attention (every DiT here): the NPU flash kernel when a
@@ -405,6 +420,39 @@ public:
                          std::size_t M, std::size_t N, std::size_t K,
                          std::vector<float>* y, double* npu_ms,
                          std::string* error) {
+    // Packed-weight cache (MBUFO_DIT_WEIGHT_CACHE_MIB, default 7000, 0 = off): a matrix
+    // read, quantized and uploaded once is reused by every later call (the
+    // denoising steps repeat the same ~200 Linears).
+    static const std::size_t cache_budget =
+        (std::getenv("MBUFO_DIT_WEIGHT_CACHE_MIB") != nullptr
+             ? std::strtoull(std::getenv("MBUFO_DIT_WEIGHT_CACHE_MIB"), nullptr, 10)
+             : 7000ULL) << 20U;
+    if (cache_budget != 0 && N % 256u == 0u && K % 256u == 0u) {
+      auto it = cache_.find(weight_name);
+      if (it == cache_.end() &&
+          cache_bytes_ + N * K + N * K / 16 <= cache_budget) {
+        std::vector<float> w0;
+        if (!reader_->ReadF32(weight_name, N * K, &w0, error))
+          return false;
+        auto e = std::make_unique<CacheEntry>();
+        if (!bias_name.empty() && !reader_->ReadF32(bias_name, N, &e->bias, error))
+          return false;
+        if (mode_ == NpuQuantMode::kQ8Bfp16 &&
+            std::getenv("NPU_DIT_FLOOR") == nullptr)
+          graph::RoundBfp16Ebs8NK(w0.data(), N, K);
+        if (!engine_->PackMatrixNK(w0.data(), N, K, mode_, true, &e->qm, error))
+          return false;
+        cache_bytes_ += N * K + N * K / 16;
+        it = cache_.emplace(weight_name, std::move(e)).first;
+      }
+      if (it != cache_.end()) {
+        std::vector<float> b0;
+        y->resize(M * N);
+        return engine_->Gemm(x.data(), M, it->second->qm, y->data(),
+                             bias_name.empty() ? nullptr : it->second->bias.data(),
+                             npu_ms, error);
+      }
+    }
     std::vector<float> w, b;
     if (!reader_->ReadF32(weight_name, N * K, &w, error))
       return false;
@@ -441,9 +489,15 @@ public:
   }
 
 private:
+  struct CacheEntry {
+    QuantWeightMatrix qm;
+    std::vector<float> bias;
+  };
   NpuShardReader* reader_ = nullptr;
   NpuQuantGemmEngine* engine_ = nullptr;
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
+  std::map<std::string, std::unique_ptr<CacheEntry>> cache_;
+  std::size_t cache_bytes_ = 0;
 };
 
 }  // namespace mbufo::core::npu::dit

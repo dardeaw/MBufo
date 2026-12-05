@@ -108,6 +108,21 @@ struct QuantWeightMatrix {
   /// arena; empty unless the overlay is active.
   std::size_t long_k_s{0};
   std::vector<std::unique_ptr<hrx::bo>> long_k;
+  /// Overlay: a Q8 matrix with 5..16 K blocks is also kept as composite chunks
+  /// of up to 4 K blocks (one region per N block, same layout as `long_k`), so
+  /// the sum path runs one k<S>_pitch4 dispatch per chunk instead of one per
+  /// K block. s == 1 chunks have no region (the plain block view is used).
+  struct KChunk {
+    std::size_t kb0{0}, s{0};
+    std::vector<std::unique_ptr<hrx::bo>> regions;
+  };
+  std::vector<KChunk> k_chunks;
+  /// Bytes of one 1024x1024 Q8 block rebuilt from the composite long-K region
+  /// (`MBUFO_NPU_LONGK_ONLY=1` drops the per-block copies and their host
+  /// bytes; the host `Gemm` and any other per-block consumer still need them).
+  /// `dst` holds kQ8Block1024Bytes. False when there is no composite region.
+  [[nodiscard]] bool ExtractBlock(const QuantWeightBlock& blk,
+                                  std::uint8_t* dst) const;
 };
 
 class NpuQuantGemmEngine {
@@ -212,6 +227,9 @@ private:
     bool loaded{false};
     std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo;
     std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo;
+    // Second buffer set for the pipelined Gemm, allocated on first use.
+    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo2;
+    std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo2;
   };
   std::array<WideKernel, 2> wide_{
       {{"q8_1024x1024_m128", 128, 80.0}, {"q8_1024x1024_m256", 256, 122.0}}};
@@ -228,6 +246,8 @@ private:
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> b_q8_stage_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> b_q4_stage_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo_1024_;
+  std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo2_1024_;
+  std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo2_1024_;
 
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> b_q8_stage_256_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> b_q4_stage_256_;
