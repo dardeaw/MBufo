@@ -1181,6 +1181,37 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           </label>
         </div>
       </div>
+      <div id="lm-reasoning" style="background:#090c10;border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;margin-bottom:10px;">
+        <div style="font-weight:700;margin-bottom:6px;">&#129504; Thinking / Reasoning <span id="lm-reason-cap" style="color:var(--muted);font-weight:400;"></span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;align-items:end;">
+          <label style="display:block;">Enabled
+            <select id="lm-reason-enabled" style="width:100%;">
+              <option value="">Server default</option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+          <label style="display:block;">Effort
+            <select id="lm-reason-effort" style="width:100%;">
+              <option value="">Server default</option>
+              <option value="minimal">minimal</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
+          </label>
+          <label style="display:block;">Budget tokens
+            <input id="lm-reason-budget" type="number" min="-1" placeholder="server default" style="width:100%;" />
+          </label>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:8px;align-items:center;">
+          <span id="lm-reason-status" style="color:var(--muted);font-size:11px;"></span>
+          <button class="btn-sm btn-primary" onclick="applyReasoning()">Apply (no reload)</button>
+        </div>
+        <div style="color:var(--muted);font-size:11px;margin-top:4px;">Reloading the model resets these to the server default. Switching off is refused on always-think families (e.g. inkling).</div>
+      </div>
       <div id="lm-estimate" style="background:#090c10;border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;font-family:var(--mono);"></div>
       <div style="display:flex;justify-content:flex-end;gap:10px;">
         <button onclick="closeLoadModal()">Cancel</button>
@@ -2337,8 +2368,69 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
       syncModalVisibility(true);
       document.getElementById('load-modal').classList.add('open');
+      document.getElementById('lm-reasoning').style.display = 'none';
     }
 
+    async function refreshReasoningSection(modelId) {
+      const box = document.getElementById('lm-reasoning');
+      if (box) box.style.display = '';
+      const loaded = (stateModels.models || []).find(x => x.id === modelId);
+      const cap = loaded && loaded.reasoning;
+      const capEl = document.getElementById('lm-reason-cap');
+      if (capEl) capEl.textContent = cap
+        ? `(${cap.support}${cap.can_disable ? '' : ', always-on'} · efforts: ${((cap.efforts || []).join('/')) || 'pass-through'})`
+        : '(capability unknown)';
+      const setVals = (d) => {
+        document.getElementById('lm-reason-enabled').value =
+          d.enabled === true ? 'on' : (d.enabled === false ? 'off' : '');
+        document.getElementById('lm-reason-effort').value = d.effort || '';
+        const b = document.getElementById('lm-reason-budget');
+        b.value = (d.budget_tokens === null || d.budget_tokens === undefined) ? '' : d.budget_tokens;
+      };
+      const statusEl = document.getElementById('lm-reason-status');
+      try {
+        const res = await fetch('/admin/reasoning', { cache: 'no-store' });
+        const data = await res.json();
+        const row = ((data && data.data) || []).find(r => r.id === modelId);
+        setVals((row && row.defaults) || {});
+        if (statusEl) statusEl.textContent = '';
+      } catch (e) {
+        setVals({});
+        if (statusEl) statusEl.textContent = 'defaults unavailable';
+      }
+    }
+    async function applyReasoning() {
+      const id = window._reloadTargetId || document.getElementById('lm-id').value;
+      if (!id) { showToast('No model selected', true); return; }
+      const body = { model: id };
+      const en = document.getElementById('lm-reason-enabled').value;
+      if (en === 'on') body.enabled = true;
+      else if (en === 'off') body.enabled = false;
+      const ef = document.getElementById('lm-reason-effort').value;
+      if (ef) body.effort = ef;
+      const bgt = document.getElementById('lm-reason-budget').value;
+      if (bgt !== '') {
+        const n = Number(bgt);
+        if (!Number.isInteger(n) || n < -1) { showToast('Budget must be -1 or a nonnegative integer', true); return; }
+        body.budget_tokens = n < 0 ? null : n;
+      }
+      const statusEl = document.getElementById('lm-reason-status');
+      try {
+        const res = await fetch('/admin/reasoning', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error((data && data.message) || ('HTTP ' + res.status));
+        if (statusEl) statusEl.textContent = 'applied';
+        showToast('Reasoning defaults updated for ' + id);
+        refreshReasoningSection(id);
+      } catch (e) {
+        if (statusEl) statusEl.textContent = String((e && e.message) || e);
+        showToast('Reasoning update failed: ' + ((e && e.message) || e), true);
+      }
+    }
     function openReloadModal(id) {
       const loaded = (stateModels.models || []).find(x => x.id === id);
       if (!loaded) {
@@ -2434,6 +2526,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
       syncModalVisibility(false);
       document.getElementById('load-modal').classList.add('open');
+      refreshReasoningSection(loaded.id);
     }
 
     function openStartupEditModal(id) {
