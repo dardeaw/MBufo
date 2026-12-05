@@ -120,3 +120,7 @@ tests/quality/compsec.json
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# Internal handoff/backlog notes: kept locally, never pushed
+docs/NPU_*.md
+docs/HALOGEN_*.md
