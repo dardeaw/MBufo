@@ -7,7 +7,56 @@
 #include "src/models/qwen3_asr/config.hpp"
 #include "src/models/qwen3_asr/hip/transcription_runtime.hpp"
 
+#ifdef MBUFO_ENABLE_NPU
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+
+#include "src/core/compute/npu/npu_asr_encoder.hpp"
+#include "src/core/compute/npu/npu_op_graph.hpp"
+#endif
+
 namespace mbufo::server {
+
+#ifdef MBUFO_ENABLE_NPU
+namespace {
+// Opt-in: MBUFO_ASR_ENCODER=npu runs the Qwen3-ASR audio tower on the XDNA2 NPU
+// (frees the GPU; measured ~12x slower than the HIP encoder on 18 s of audio, so
+// it is not the default). If the NPU is unavailable or an encode fails the
+// runtime falls back to the HIP encoder.
+void RegisterNpuAsrEncoder() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    const char* selected = std::getenv("MBUFO_ASR_ENCODER");
+    if (selected == nullptr || std::strcmp(selected, "npu") != 0)
+      return;
+    models::qwen3_asr::hip::SetExternalAudioEncoderFactory(
+        [](const std::string& model_root, std::string* error)
+            -> models::qwen3_asr::hip::ExternalAudioEncoder {
+          auto engine = core::npu::graph::SharedQuantEngine(error);
+          if (engine == nullptr)
+            return {};
+          auto encoder = std::make_shared<core::npu::NpuAsrEncoder>();
+          core::npu::NpuAsrEncoder::Config config;
+          config.model_dir = model_root;
+          config.device_linear = false;  // measured faster than the device path
+          if (!encoder->Init(config, std::move(engine), error))
+            return {};
+          auto mutex = std::make_shared<std::mutex>();
+          return [encoder, mutex](std::span<const float> log_mel,
+                                  std::size_t frames,
+                                  std::vector<float>* embeddings,
+                                  std::size_t* tokens, std::string* err) {
+            const std::lock_guard lock(*mutex);
+            return encoder->Encode(log_mel, frames, embeddings, tokens, nullptr,
+                                   err);
+          };
+        });
+  });
+}
+}  // namespace
+#endif
 
 struct AsrService::Impl {
   explicit Impl(AsrServiceOptions supplied) : options(std::move(supplied)) {
@@ -26,6 +75,9 @@ struct AsrService::Impl {
       options.model_id = "qwen3-asr-1.7b";
     }
     if (!options.runner) {
+#ifdef MBUFO_ENABLE_NPU
+      RegisterNpuAsrEncoder();
+#endif
       native_runtime = models::qwen3_asr::hip::TranscriptionHipRuntime::Create(
           options.model_root.string(), options.native_context_tokens,
           &initialization_error);
