@@ -3,6 +3,15 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.4 (2026-12-05)
+
+### MTP for sampled and penalised requests (Flash-Next / Qwen4)
+- `QwenFlashNextTextRunner` now declares `SupportsConstrainedSpeculative()`. The engine already verifies drafts against the full sampler, but the decode gate sent every non-greedy-unmodified request to single-token decode, so Qwen's non-thinking defaults (temperature 0.7, presence penalty 1.5) never used MTP. Measured on Qwen4-35B-A3B Q4_K_M, `temperature 0` + presence penalty 1.5: 35.5 / 61.8 / 63.7 tok/s (AR) against 86.0 / 63.8 / 78.7 tok/s (MTP).
+
+### Docs
+- Qwen4-35B-A3B model pages, prefill/decode comparison with llama.cpp (AR and MTP), refreshed Inkling throughput, zh family count (21), `docs/PUBLIC_CLAIMS.md`.
+- Internal NPU/Halogen handoff notes are no longer tracked.
+
 ## v0.45.3 (2026-12-05)
 
 ### Release
