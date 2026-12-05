@@ -6,10 +6,7 @@ thinking off. Targets: Unsloth `UD-Q4_K_XL` and `UD-Q4_K_M`; MTP sidecar
 speculative off, MTP = speculative on) and KV type; numbers from different
 modes are never comparable.**
 
-llama.cpp reference: `5d9e5ac30` (September build) cannot load `qwen4exp`
-(`llama_bench: error: failed to load model`). Upstream added `qwen4exp` later
-(`74e7f4465 model: qwen4`, MTP in `a105b1924`); the llama.cpp comparison
-below uses that support.
+llama.cpp reference: `4066b9d40` (HIP, gfx1151, `-fa on`) with its `qwen4exp` support and `draft-mtp`.
 
 ## Retained measurements (v0.44–v0.45.3, not yet re-run on a frozen build)
 
@@ -29,46 +26,62 @@ Both statements apply to different runs (F16 KV and MTP versus blocked-Q8 KV
 and AR), which is why the two prefill values at 2K differ. The next section
 replaces them with one labelled sweep.
 
-## Frozen-build comparison attempt, December 5 (Q4_K_M, F16 KV, HTTP)
+## Prefill and decode, MBufo vs llama.cpp (December 5, Q4_K_M, F16 KV, HTTP)
 
-Driver: `tools/bench/model-bench.py` (`artifacts/bench.json`), MBufo v0.45.2
-(`2833b75c`) against llama.cpp `4066b9d40` (HIP, gfx1151, `-fa on`, context
-70,656, upstream `qwen4exp` with `draft-mtp`). Workload "story": pp2048 of
-synthetic text plus an instruction to write a long story, tg128, greedy,
-thinking off. `UD-Q4_K_M`, MTP sidecar Q8_0. Both sides use the default (F16) KV.
+MBufo v0.45.2 (`2833b75c`) against llama.cpp `4066b9d40`, one server at a time
+on an otherwise idle GPU (production :8741 stopped; GPU use 0% before each run).
+Driver: `tools/bench/http_pp_tg.py`. Each cell is the median of 3 requests,
+each with a different slice of natural text (an English corpus built from the
+repository docs) behind a unique id line, so no prompt cache can hit. Raw
+`/v1/completions` text, greedy, `presence_penalty` 0, exactly 128 tokens
+(`ignore_eos`), thinking off, context 70,656. Rates come from each server's own
+`timings`. Prompt sizes are the actual token counts; the three repetitions of a
+cell have identical sizes.
 
-**These are not final numbers.** The host was shared (the Inkling server on
-:8742, lemonade embedding services and opencode were running; load average 8
-to 9), production :8741 was stopped for the run. MBufo prefill varied from
-1,027 to 2,419 tok/s between identical runs, so only decode is repeatable
-(53.3 to 59.2 tok/s across four runs, sd 0.14 within one).
+**AR (speculative off)**
 
-| Depth | Mode | MBufo pp / tg tok/s | llama.cpp pp / tg tok/s |
-| ---: | --- | --- | --- |
-| 0 | AR | 1,202.6 ± 144.8 / 57.96 ± 0.14 (n=3) | 1,029.5 / 40.11 |
-| 0 | MTP | not obtained (model ended at 124 of 128 tokens) | 1,005.3 / 41.35 (0.86 accepted per step) |
-| 8,192 | AR | not obtained | 876.5 / 38.04 |
-| 8,192 | MTP | not obtained | 901.3 / 37.58 |
-| 32,768 | AR | not obtained | 616.3 / 33.87 |
-| 32,768 | MTP | not obtained | 598.6 / 32.65 |
-| 65,536 | AR | not obtained | 455.9 / 29.63 |
-| 65,536 | MTP | not obtained | 422.9 / 26.82 |
+| Prompt tokens | MBufo pp | llama.cpp pp | MBufo tg | llama.cpp tg |
+| ---: | ---: | ---: | ---: | ---: |
+| ~2K | 2,473 | 1,088 | 58.4 | 40.6 |
+| ~8K | 2,399 | 1,043 | 60.5 | 38.7 |
+| ~32K | 2,318 | 851 | 60.3 | 34.8 |
+| ~62K | 2,194 | 691 | 58.7 | 30.9 |
 
-"Not obtained" means the driver rejected the row: after a cached synthetic
-prefix, MBufo's Q4_K_M model answered with a short refusal ("I cannot fulfill
-this request ...") and stopped before 128 tokens, 8 to 124 tokens depending on
-depth. A direct check shows the same behaviour on cold prompts, and the output
-differs between a first and a repeated request, so it is the model reacting to
-the word-salad corpus (and numerically sensitive), not a cache fault. llama.cpp
-did not stop early on the same prompts, which is itself unexplained: do not
-read the missing MBufo cells as measured values. Use a natural-text corpus
-or a workload that cannot be refused before rerunning.
+**MTP (speculative on, Q8_0 sidecar)**
 
-The llama.cpp MTP row is 3% slower than its AR row at depth 0 and acceptance is
-below one token per step; its MTP gain at this configuration is nil.
+| Prompt tokens | MBufo pp | llama.cpp pp | MBufo tg (range) | llama.cpp tg (range) | accepted / drafted, MBufo / llama.cpp |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| ~2K | 2,448 | 1,025 | 86.7 (82.5-114.3) | 62.3 (56.2-63.0) | 57% / 61% |
+| ~8K | 2,301 | 984 | 129.4 (116.1-145.9) | 48.9 (48.1-52.3) | 80% / 47% |
+| ~32K | 2,194 | 791 | 91.3 (88.1-97.3) | 40.3 (39.8-42.6) | 63% / 43% |
+| ~62K | 2,008 | 631 | 97.7 (88.4-98.0) | 36.1 (35.3-36.4) | 69% / 46% |
+
+Decode with MTP depends on how predictable the text is, so each repetition
+differs; read the range, not only the median. AR decode is stable to about 1%.
+Prefill medians of the three repetitions are within 1% of each other for every
+cell. The prompt cache was disabled on llama.cpp (`--cache-ram 0`,
+`--cache-reuse 0`) and never hit on MBufo (`cache_n` 0).
+
+Artifacts: `artifacts/pp-tg-{mbufo,llama}-{ar,mtp}.json` (every repetition,
+the exact server command, date).
+
+## Speculative decoding and request sampling
+
+MBufo speculates only when the request is greedy and unmodified, in v0.45.2.
+Qwen's non-thinking defaults (`--think off`: temperature 0.7, top-p 0.8,
+presence penalty 1.5) therefore decoded at AR speed even with the MTP sidecar
+loaded (`draft_rounds` 0), including a greedy request that did not set
+`presence_penalty: 0`. The tables above set it explicitly. The runner now
+declares that its engine verifies drafts against the full sampler
+(`SupportsConstrainedSpeculative`), so penalised and sampled requests speculate:
+three prompts, chat endpoint, thinking off, `temperature 0` with presence
+penalty 1.5: 35.5, 61.8, 63.7 tok/s in AR against 86.0, 63.8, 78.7 with MTP.
+Greedy outputs of AR and MTP agree for the first lines and then diverge at a
+near-tie (different batch shapes round differently); exact token equality is
+not claimed.
 
 ## TODO
 
-- [ ] Freeze a release, then rerun the table above on an idle host with a corpus the model does not refuse; fill the MBufo MTP and depth cells.
-- [ ] Prose, code and repetition decode workloads per mode.
+- [ ] Rerun on the frozen release; add Q4_K_XL and the blocked-Q8 KV default.
+- [ ] Code and repetition decode workloads per mode.
 - [ ] Concurrency (C2/C4) once single-user cells are final.

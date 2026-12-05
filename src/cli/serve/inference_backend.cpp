@@ -3092,6 +3092,15 @@ public:
     return SelectNext(state, sampler);
   }
 
+  // The engine verifies every draft against the full sampler (penalties,
+  // grammar constraints, reasoning budgets, random sampling), so sampled and
+  // penalised requests may speculate. Without this the NVI gate in
+  // TextModelRunner::DecodeStep sends them down the single-token path: Qwen's
+  // non-thinking defaults (temperature 0.7, presence penalty 1.5) then never use MTP.
+  [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
+    return use_mtp_;
+  }
+
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
