@@ -3,6 +3,12 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.2 (2026-12-05)
+
+### Admin UI: Thinking Controls
+- The model reload dialog gains a Thinking / Reasoning section showing each loaded model's capability contract (support level, always-on flag, native effort steps) alongside its effective defaults.
+- Enabled, Effort, and Budget tokens can be applied live per model without reloading; reloading a model resets them to the server default. Switching off is refused on always-think families.
+
 ## v0.45.1 (2026-12-05)
 
 ### NPU Engine
