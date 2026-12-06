@@ -3,7 +3,7 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
-## v0.45.6 (2026-12-07)
+## v0.45.7 (2026-12-07)
 
 ### Qwen4-35B-A3B (`qwen4exp`) Chat Template Alignment & Long-Context Tool Stability
 - **Fix Qwen4 (`qwen4_reasoning`) chat template divergence from official GGUF Jinja template (`src/models/qwen/chat_template.cpp`)**:
