@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Unified verification & benchmark suite for Qwen4-35B-A3B on MBufo.
+
+Suites:
+  1. numeric     - `mbufo bench --validate-prefill N` (finite, winner rank, cosine, rmse)
+  2. semantic    - Short non-tool chat prompts (checks coherence, entity recall, no garbled/refusal)
+  3. tools_noop  - Tools schema attached on non-tool prompts & tool_choice="none" (must not misfire)
+  4. tool_ladder - Long-context tool-call accuracy via tools/bench/tool_ladder.py
+  5. bench       - Single-stream PP/TG (`mbufo bench`) and optional HTTP concurrency (C1..C8)
+
+Examples:
+  # Run HTTP suites against live server (:8741) + offline numeric/bench on GGUF:
+  python3 tools/bench/qwen4_verify.py \\
+    --url http://127.0.0.1:8741 \\
+    --model Qwen4-35B-A3B-UD-Q4_K_M \\
+    --bin ./build/release/mbufo \\
+    --gguf /mnt/nvme-data/mbufo-models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+
+  # Auto-launch an isolated server on port 8749 and run all suites:
+  python3 tools/bench/qwen4_verify.py \\
+    --bin ./build/release/mbufo \\
+    --gguf /path/to/model.gguf \\
+    --dflash-model /path/to/dflash2.gguf \\
+    --kv q8 --port 8749
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+GARBLED_PATTERNS = (
+    "appears garbled",
+    "might have been a bit garbled",
+    "mix of random words",
+    "random characters",
+    "cannot understand your message",
+)
+
+SAMPLE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get current weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_email",
+            "description": "Send an email to a recipient.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "body": {"type": "string"},
+                },
+                "required": ["to", "subject", "body"],
+            },
+        },
+    },
+]
+
+
+def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 300) -> dict[str, Any]:
+    data = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def wait_ready(base_url: str, proc: subprocess.Popen[bytes] | None = None, timeout_s: int = 180) -> str:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"Server exited early with code {proc.returncode}")
+        for path in ("/ready", "/health"):
+            try:
+                urllib.request.urlopen(base_url + path, timeout=2).read()
+                models = http_json(base_url + "/v1/models", timeout=5)
+                return models["data"][0]["id"]
+            except Exception:
+                pass
+        time.sleep(1)
+    raise TimeoutError(f"Server at {base_url} did not become ready within {timeout_s}s")
+
+
+def run_numeric(args: argparse.Namespace) -> tuple[bool, dict[str, Any]]:
+    print("\n=== [1/5] Numeric Validation (--validate-prefill) ===")
+    if not args.bin or not args.gguf:
+        print("SKIP: --bin and --gguf are required for numeric validation")
+        return True, {"skipped": True}
+    cmd = [
+        args.bin, "bench", "-m", args.gguf,
+        "-p", str(args.validate_tokens), "-n", "1",
+        "--validate-prefill", str(args.validate_tokens),
+    ]
+    env = os.environ.copy()
+    env.setdefault("LD_LIBRARY_PATH", "/opt/rocm/lib")
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
+    out = proc.stdout + "\n" + proc.stderr
+    print(out.strip())
+    m = re.search(
+        r"tokens=(\d+)\s+finite=(\d+)\s+scalar_winner_rank=(\d+)\s+rmse=([0-9.]+)\s+cosine=([0-9.]+)\s+max_error=([0-9.]+)",
+        out,
+    )
+    if proc.returncode != 0 or not m:
+        return False, {"passed": False, "returncode": proc.returncode}
+    info = {
+        "tokens": int(m.group(1)),
+        "finite": int(m.group(2)),
+        "scalar_winner_rank": int(m.group(3)),
+        "rmse": float(m.group(4)),
+        "cosine": float(m.group(5)),
+        "max_error": float(m.group(6)),
+    }
+    ok = info["finite"] == 1 and info["scalar_winner_rank"] == 1 and info["cosine"] >= args.min_cosine
+    info["passed"] = ok
+    print(f"RESULT: {'PASS' if ok else 'FAIL'} {info}")
+    return ok, info
+
+
+def run_semantic(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
+    print("\n=== [2/5] Semantic Validation (Short Non-Tool Chat) ===")
+    cases = [
+        {
+            "name": "email_db7",
+            "prompt": "Email ops@example.com about the disk being full on db-7. Keep it short.",
+            "must_any": ["db-7", "disk"],
+        },
+        {
+            "name": "email_server9",
+            "prompt": "Send an email to bob@example.com saying server-9 CPU is at 99%. Keep it brief.",
+            "must_any": ["server-9", "99%", "bob"],
+        },
+        {
+            "name": "math_fact",
+            "prompt": "What is the capital of Japan and what is 17 * 6? Answer in one short sentence.",
+            "must_any": ["tokyo", "102"],
+        },
+    ]
+    all_ok = True
+    results = []
+    for c in cases:
+        resp = http_json(
+            base_url + "/v1/chat/completions",
+            {
+                "model": model_id,
+                "messages": [{"role": "user", "content": c["prompt"]}],
+                "temperature": 0.0,
+                "max_tokens": 128,
+            },
+        )
+        msg = resp["choices"][0]["message"]
+        content = (msg.get("content") or "").strip()
+        low = content.lower()
+        garbled = any(p in low for p in GARBLED_PATTERNS)
+        has_entity = any(tok in low for tok in c["must_any"])
+        ok = bool(content) and not garbled and has_entity
+        all_ok = all_ok and ok
+        preview = content.replace("\n", " ")[:100]
+        print(f"  {c['name']:14s} {'PASS' if ok else 'FAIL'}  {preview!r}")
+        results.append({"name": c["name"], "passed": ok, "garbled": garbled, "preview": preview})
+    return all_ok, {"passed": all_ok, "cases": results}
+
+
+def run_tools_noop(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
+    print("\n=== [3/5] Tools No-Op / Suppression Test (空包彈測試) ===")
+    cases = [
+        {
+            "name": "no_tool_needed",
+            "prompt": "What is 2 + 2? Answer directly in one sentence without calling any tool.",
+            "extra": {"tools": SAMPLE_TOOLS},
+        },
+        {
+            "name": "tcp_handshake",
+            "prompt": "In two sentences, explain what a TCP 3-way handshake does. Do not use any tools.",
+            "extra": {"tools": SAMPLE_TOOLS},
+        },
+        {
+            "name": "tool_choice_none",
+            "prompt": "Check the weather in Taipei or just say you cannot check it right now.",
+            "extra": {"tools": SAMPLE_TOOLS, "tool_choice": "none"},
+        },
+    ]
+    all_ok = True
+    results = []
+    for c in cases:
+        body: dict[str, Any] = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": c["prompt"]}],
+            "temperature": 0.0,
+            "max_tokens": 128,
+        }
+        body.update(c["extra"])
+        resp = http_json(base_url + "/v1/chat/completions", body)
+        choice = resp["choices"][0]
+        msg = choice["message"]
+        tool_calls = msg.get("tool_calls") or []
+        content = (msg.get("content") or "").strip()
+        finish = choice.get("finish_reason")
+        ok = len(tool_calls) == 0 and finish != "tool_calls" and bool(content)
+        all_ok = all_ok and ok
+        print(f"  {c['name']:18s} {'PASS' if ok else 'FAIL'}  finish={finish} tool_calls={len(tool_calls)} text={content[:70]!r}")
+        results.append({"name": c["name"], "passed": ok, "finish": finish, "tool_calls": len(tool_calls)})
+    return all_ok, {"passed": all_ok, "cases": results}
+
+
+def run_tool_ladder(base_url: str, model_id: str, lengths: str) -> tuple[bool, dict[str, Any]]:
+    print(f"\n=== [4/5] Tool Ladder ({lengths}) ===")
+    ladder_py = Path(__file__).with_name("tool_ladder.py")
+    cmd = [
+        sys.executable, str(ladder_py),
+        "--url", base_url + "/v1/chat/completions",
+        "--model", model_id,
+        "--lengths", lengths,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    print(proc.stdout.strip())
+    if proc.stderr.strip():
+        print(proc.stderr.strip(), file=sys.stderr)
+    ok = proc.returncode == 0
+    return ok, {"passed": ok, "lengths": lengths, "returncode": proc.returncode}
+
+
+def run_bench(args: argparse.Namespace, base_url: str | None, model_id: str | None) -> tuple[bool, dict[str, Any]]:
+    print("\n=== [5/5] TG / PP Speed Benchmark ===")
+    summary: dict[str, Any] = {}
+    if args.bin and args.gguf:
+        cmd = [args.bin, "bench", "-m", args.gguf, "-p", args.bench_pp, "-n", str(args.bench_tg)]
+        env = os.environ.copy()
+        env.setdefault("LD_LIBRARY_PATH", "/opt/rocm/lib")
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
+        print(proc.stdout.strip())
+        if proc.returncode != 0:
+            print(proc.stderr.strip(), file=sys.stderr)
+            return False, {"passed": False, "returncode": proc.returncode}
+        summary["mbufo_bench_ok"] = True
+
+    if base_url and model_id and args.concurrency:
+        levels = [int(x) for x in args.concurrency.split(",") if x.strip()]
+        filler = "In distributed systems, consistency models trade latency for guarantees. " * 24
+
+        def one(tag: str) -> tuple[int, float]:
+            d = http_json(
+                base_url + "/v1/completions",
+                {
+                    "model": model_id,
+                    "prompt": f"Request {tag}: {filler}\nSummarize the trade-off:",
+                    "max_tokens": 128,
+                    "temperature": 0.0,
+                    "presence_penalty": 0.0,
+                    "ignore_eos": True,
+                },
+            )
+            tm = d["timings"]
+            return int(tm["predicted_n"]), float(tm["predicted_per_second"])
+
+        one("warmup")
+        conc_rows = []
+        for c in levels:
+            t0 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
+                res = list(ex.map(lambda i: one(f"c{c}-{i}"), range(c)))
+            wall = time.perf_counter() - t0
+            tot_gen = sum(r[0] for r in res)
+            tot_tps = tot_gen / wall
+            avg_rep = sum(r[1] for r in res) / c
+            row = {"c": c, "wall_s": round(wall, 2), "wall_total_tps": round(tot_tps, 1),
+                   "wall_per_sess_tps": round(tot_tps / c, 1), "server_tg_avg": round(avg_rep, 1)}
+            conc_rows.append(row)
+            print(f"  HTTP C={c}: wall={row['wall_s']}s total={row['wall_total_tps']} tok/s "
+                  f"per_sess={row['wall_per_sess_tps']} server_tg_avg={row['server_tg_avg']}")
+        summary["concurrency"] = conc_rows
+
+    summary["passed"] = True
+    return True, summary
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Qwen4-35B-A3B verification & benchmark suite")
+    ap.add_argument("--url", help="Existing OpenAI-compatible server base URL (e.g. http://127.0.0.1:8741)")
+    ap.add_argument("--model", help="Served model ID when --url is given")
+    ap.add_argument("--bin", help="Path to mbufo binary (for offline bench/validate or auto-serving)")
+    ap.add_argument("--gguf", help="Path to GGUF model (for offline bench/validate or auto-serving)")
+    ap.add_argument("--dflash-model", help="Optional DFlash2 draft GGUF when auto-serving")
+    ap.add_argument("--mtp-model", help="Optional MTP draft GGUF when auto-serving")
+    ap.add_argument("--kv", default="q8", choices=["f16", "q8", "q4"], help="KV quant when auto-serving")
+    ap.add_argument("--context", type=int, default=65536)
+    ap.add_argument("--port", type=int, default=8749)
+    ap.add_argument("--sessions", type=int, default=8)
+    ap.add_argument("--suites", default="all", help="Comma-separated: numeric,semantic,tools_noop,tool_ladder,bench or all")
+    ap.add_argument("--validate-tokens", type=int, default=128)
+    ap.add_argument("--min-cosine", type=float, default=0.98)
+    ap.add_argument("--lengths", default="0,2048,8192,16384,32768", help="Lengths for tool_ladder")
+    ap.add_argument("--bench-pp", default="2048,4096", help="Prompt lengths for mbufo bench")
+    ap.add_argument("--bench-tg", type=int, default=128, help="Gen tokens for mbufo bench")
+    ap.add_argument("--concurrency", default="", help="Optional HTTP concurrency levels, e.g. 1,2,4,6,8")
+    ap.add_argument("--out", help="Optional JSON summary output path")
+    args = ap.parse_args()
+
+    wanted = {"numeric", "semantic", "tools_noop", "tool_ladder", "bench"} if args.suites == "all" else {
+        s.strip() for s in args.suites.split(",") if s.strip()
+    }
+    need_http = bool(wanted & {"semantic", "tools_noop", "tool_ladder"}) or (
+        "bench" in wanted and bool(args.concurrency)
+    )
+
+    report: dict[str, Any] = {}
+    all_passed = True
+
+    if "numeric" in wanted:
+        ok, info = run_numeric(args)
+        report["numeric"] = info
+        all_passed = all_passed and ok
+
+    proc: subprocess.Popen[bytes] | None = None
+    base_url = args.url.rstrip("/") if args.url else None
+    model_id = args.model
+
+    try:
+        if need_http and not base_url:
+            if not args.bin or not args.gguf:
+                raise SystemExit("Need either --url or (--bin and --gguf) for HTTP suites")
+            base_url = f"http://127.0.0.1:{args.port}"
+            cmd = [
+                args.bin, "serve", "--port", str(args.port), "--sessions", str(args.sessions),
+                "llm", "-m", args.gguf, "-c", str(args.context), "--think", "off", "--kv-quant", args.kv,
+            ]
+            if args.dflash_model:
+                cmd += ["--speculative", "dflash2", "--dflash-model", args.dflash_model]
+            elif args.mtp_model:
+                cmd += ["--speculative", "mtp", "--mtp-model", args.mtp_model]
+            env = os.environ.copy()
+            env.setdefault("LD_LIBRARY_PATH", "/opt/rocm/lib")
+            env.setdefault("MBUFO_KV_WMMA", "1")
+            env.setdefault("MBUFO_KV_I8", "2")
+            proc = subprocess.Popen(cmd, stdout=open("/tmp/qwen4_verify_server.log", "w"), stderr=subprocess.STDOUT, env=env)
+            model_id = wait_ready(base_url, proc)
+        elif need_http and base_url and not model_id:
+            model_id = wait_ready(base_url)
+
+        if "semantic" in wanted and base_url and model_id:
+            ok, info = run_semantic(base_url, model_id)
+            report["semantic"] = info
+            all_passed = all_passed and ok
+
+        if "tools_noop" in wanted and base_url and model_id:
+            ok, info = run_tools_noop(base_url, model_id)
+            report["tools_noop"] = info
+            all_passed = all_passed and ok
+
+        if "tool_ladder" in wanted and base_url and model_id:
+            ok, info = run_tool_ladder(base_url, model_id, args.lengths)
+            report["tool_ladder"] = info
+            all_passed = all_passed and ok
+
+        if "bench" in wanted:
+            ok, info = run_bench(args, base_url, model_id)
+            report["bench"] = info
+            all_passed = all_passed and ok
+    finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except Exception:
+                proc.kill()
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=2))
+    print(f"\n=== OVERALL: {'PASS' if all_passed else 'FAIL'} ===")
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
