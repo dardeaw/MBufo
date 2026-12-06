@@ -3,6 +3,16 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.6 (2026-12-07)
+
+### Qwen4-35B-A3B (`qwen4exp`) Chat Template Alignment & Long-Context Tool Stability
+- **Fix Qwen4 (`qwen4_reasoning`) chat template divergence from official GGUF Jinja template (`src/models/qwen/chat_template.cpp`)**:
+  - Emit leading `<|im_start|>system\nReasoning effort is set to {off|low|high|xhigh}.` + Qwen4 `# Tools` block (without the legacy `<IMPORTANT>` natural-language pre-call reasoning hint that caused leaked prose/hallucinations at 60K with `--think off`), keeping client `system`/`developer` messages as separate system blocks.
+  - Render `tool` role messages as `<|im_start|>tool\n...\n<|im_end|>\n` instead of Qwen3.8's `<|im_start|>user\n<tool_response>...</tool_response>`, and remove extra `\n\n` / `\n` separators around `assistant` `tool_calls`.
+  - Verified on `Qwen4-35B-A3B-UD-Q4_K_XL` (`:8741`, MTP): 60K greedy `trial=0,2,8` now matches `llama.cpp` (`content=None`, clean `read_step('a.txt')`), 60K `think_off` (`temp=0.4, pp=0`) improved from `9/10` to **`10/10 PASS`**, and 60K multi-turn tool loop (`a.txt -> NOT_FOUND -> b.txt -> 42719`) passes cleanly.
+- **Verification suite (`tools/bench/verify_suite.py`)**:
+  - Added `tool_loop` suite (60K multi-turn tool-call loop + sampled stability check, configurable via `--loop-ctx-reps` / `--loop-trials`).
+
 ## v0.45.5 (2026-12-06)
 
 ### Qwen4-35B-A3B (`qwen38_flash_next`) Correctness & Performance

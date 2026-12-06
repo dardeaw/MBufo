@@ -241,6 +241,104 @@ def run_tools_noop(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
     return all_ok, {"passed": all_ok, "cases": results}
 
 
+def run_tool_loop(
+    base_url: str,
+    model_id: str,
+    ctx_reps: int = 5400,
+    trials: int = 5,
+) -> tuple[bool, dict[str, Any]]:
+    print(f"\n=== [4b/5] Long-Context Tool-Call Loop & Hallucination Check (reps={ctx_reps}, trials={trials}) ===")
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "read_step",
+            "description": "Read a file path",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    }]
+    filler = "In distributed systems, consistency models trade latency for guarantees. " * ctx_reps
+
+    # Part A: deterministic multi-turn tool loop (a.txt -> NOT_FOUND -> b.txt -> 42719)
+    msgs: list[dict[str, Any]] = [{
+        "role": "user",
+        "content": f"Notes:\n{filler}\n\nCall read_step on 'a.txt'. If it says NOT_FOUND, call read_step on 'b.txt'. Reply with the number only.",
+    }]
+    loop_ok = True
+    steps_info: list[dict[str, Any]] = []
+    for expected_path, tool_resp in [("a.txt", "NOT_FOUND"), ("b.txt", "42719")]:
+        resp = http_json(base_url + "/v1/chat/completions", {
+            "model": model_id,
+            "messages": msgs,
+            "tools": tools,
+            "temperature": 0.0,
+            "presence_penalty": 0.0,
+            "max_tokens": 128,
+        })
+        m = resp["choices"][0]["message"]
+        tcs = m.get("tool_calls") or []
+        content = (m.get("content") or "").strip()
+        step_ok = len(tcs) > 0 and expected_path in (tcs[0].get("function", {}).get("arguments") or "") and not content
+        loop_ok = loop_ok and step_ok
+        steps_info.append({"expected": expected_path, "passed": step_ok, "content": content[:60], "tcs": len(tcs)})
+        if not tcs:
+            break
+        msgs.append({"role": "assistant", "content": m.get("content") or "", "tool_calls": tcs})
+        msgs.append({"role": "tool", "tool_call_id": tcs[0]["id"], "content": tool_resp})
+
+    final_text = ""
+    if len(msgs) >= 5:
+        resp = http_json(base_url + "/v1/chat/completions", {
+            "model": model_id,
+            "messages": msgs,
+            "tools": tools,
+            "temperature": 0.0,
+            "presence_penalty": 0.0,
+            "max_tokens": 128,
+        })
+        final_text = (resp["choices"][0]["message"].get("content") or "").strip()
+    final_ok = "42719" in final_text
+    loop_ok = loop_ok and final_ok
+    print(f"  multi_turn_loop    {'PASS' if loop_ok else 'FAIL'}  final={final_text!r} steps={steps_info}")
+
+    # Part B: sampled stability (catches hallucinated 'Failed to fetch' / leaked thinking)
+    sample_pass = 0
+    failures: list[dict[str, Any]] = []
+    for trial in range(trials):
+        resp = http_json(base_url + "/v1/chat/completions", {
+            "model": model_id,
+            "messages": [{
+                "role": "user",
+                "content": f"Notes:\n{filler}\n\n[trial={trial}] Call read_step on 'a.txt'. If it says NOT_FOUND, call read_step on 'b.txt'. Keep going until you get a number, then reply with that number only.",
+            }],
+            "tools": tools,
+            "temperature": 0.4,
+            "top_p": 0.8,
+            "top_k": 20,
+            "presence_penalty": 0.0,
+            "max_tokens": 128,
+        })
+        ch = resp["choices"][0]
+        m = ch["message"]
+        tcs = m.get("tool_calls") or []
+        if len(tcs) > 0:
+            sample_pass += 1
+        else:
+            failures.append({"trial": trial, "finish": ch.get("finish_reason"), "text": (m.get("content") or "")[:80]})
+    sample_ok = sample_pass == trials
+    print(f"  sampled_stability  {'PASS' if sample_ok else 'FAIL'}  {sample_pass}/{trials} PASS" + (f" failures={failures}" if failures else ""))
+
+    all_ok = loop_ok and sample_ok
+    return all_ok, {
+        "passed": all_ok,
+        "multi_turn_loop": {"passed": loop_ok, "final": final_text, "steps": steps_info},
+        "sampled_stability": {"passed": sample_ok, "pass_count": sample_pass, "trials": trials, "failures": failures},
+    }
+
+
 def run_tool_ladder(base_url: str, model_id: str, lengths: str) -> tuple[bool, dict[str, Any]]:
     print(f"\n=== [4/5] Tool Ladder ({lengths}) ===")
     ladder_py = Path(__file__).with_name("tool_ladder.py")
@@ -352,11 +450,13 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8749)
     ap.add_argument("--sessions", type=int, default=8)
     ap.add_argument("--suites", default="all",
-                    help="Comma-separated: numeric,semantic,tools_noop,tool_ladder,bench or all")
+                    help="Comma-separated: numeric,semantic,tools_noop,tool_ladder,tool_loop,bench or all")
     ap.add_argument("--validate-tokens", type=int, default=128)
     ap.add_argument("--min-cosine", type=float, default=0.98)
     ap.add_argument("--tool-lengths", default="0,2048,8192,16384",
                     help="Context lengths for tool_ladder (cap lower for dense models)")
+    ap.add_argument("--loop-ctx-reps", type=int, default=5400, help="Filler repetitions for tool_loop (~60K at 5400)")
+    ap.add_argument("--loop-trials", type=int, default=5, help="Sampled stability trials for tool_loop")
     ap.add_argument("--pp-ladder", default="2048,4096",
                     help="Prompt lengths for mbufo bench PP ladder (e.g. 2048,8192,32768 or empty to skip)")
     ap.add_argument("--bench-tg", type=int, default=128, help="Gen tokens for mbufo bench")
@@ -367,10 +467,10 @@ def main() -> int:
     ap.add_argument("--out", help="Optional JSON summary output path")
     args = ap.parse_args()
 
-    wanted = {"numeric", "semantic", "tools_noop", "tool_ladder", "bench"} if args.suites == "all" else {
+    wanted = {"numeric", "semantic", "tools_noop", "tool_ladder", "tool_loop", "bench"} if args.suites == "all" else {
         s.strip() for s in args.suites.split(",") if s.strip()
     }
-    need_http = bool(wanted & {"semantic", "tools_noop", "tool_ladder"}) or (
+    need_http = bool(wanted & {"semantic", "tools_noop", "tool_ladder", "tool_loop"}) or (
         "bench" in wanted and (bool(args.concurrency) or args.decode_scenarios)
     )
 
@@ -424,6 +524,11 @@ def main() -> int:
         if "tool_ladder" in wanted and base_url and model_id:
             ok, info = run_tool_ladder(base_url, model_id, args.tool_lengths)
             report["tool_ladder"] = info
+            all_passed = all_passed and ok
+
+        if "tool_loop" in wanted and base_url and model_id:
+            ok, info = run_tool_loop(base_url, model_id, args.loop_ctx_reps, args.loop_trials)
+            report["tool_loop"] = info
             all_passed = all_passed and ok
 
         if "bench" in wanted:

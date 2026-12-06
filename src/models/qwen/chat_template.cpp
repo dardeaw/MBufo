@@ -154,6 +154,25 @@ std::string PythonJsonSpacing(std::string_view value) {
 
 void AppendReasoningInstruction(std::string& output,
                                 const ChatTemplateOptions& options) {
+  if (options.qwen4_reasoning) {
+    output.append("Reasoning effort is set to ");
+    if (!options.enable_thinking) {
+      output.append("off.");
+      return;
+    }
+    switch (options.reasoning_effort) {
+      case QwenReasoningEffort::kLow:
+        output.append("low.");
+        return;
+      case QwenReasoningEffort::kMedium:
+        output.append("high.");
+        return;
+      case QwenReasoningEffort::kXHigh:
+        output.append("xhigh.");
+        return;
+    }
+    return;
+  }
   if (!options.enable_thinking) {
     return;
   }
@@ -265,7 +284,8 @@ void AppendJsonString(std::string& output, std::string_view value) {
   output.push_back('"');
 }
 
-void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools) {
+void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools,
+                       bool qwen4_reasoning) {
   if (tools.empty()) {
     return;
   }
@@ -273,8 +293,15 @@ void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools) {
   if (!output.empty()) {
     output.append("\n\n");
   }
-  output.append(
-      "# Tools\n\nYou have access to the following functions:\n\n<tools>");
+  if (qwen4_reasoning) {
+    output.append(
+        "# Tools\n\nYou may call one or more functions to assist with the "
+        "user query.\n\nYou are provided with function signatures within "
+        "<tools></tools> XML tags:\n<tools>");
+  } else {
+    output.append(
+        "# Tools\n\nYou have access to the following functions:\n\n<tools>");
+  }
   for (const auto& tool : tools) {
     if (!tool.definition_json.empty()) {
       output.push_back('\n');
@@ -290,6 +317,19 @@ void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools) {
                       ? "{}"
                       : PythonJsonSpacing(tool.parameters_json));
     output.append("}}");
+  }
+  if (qwen4_reasoning) {
+    output.append(
+        "\n</tools>\n\nIf you choose to call a function, use exactly this "
+        "format:\n"
+        "<tool_call>\n"
+        "<function={function-name}>\n"
+        "<parameter={parameter-name}>\n"
+        "{parameter-value}\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>");
+    return;
   }
   output.append(
       "\n</tools>\n\nIf you choose to call a function ONLY reply in the "
@@ -325,10 +365,11 @@ void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools) {
 
 void AppendToolCalls(std::string& output,
                      std::span<const ChatMessage::ToolCall> calls,
-                     std::vector<ContentSpan>* content_spans) {
+                     std::vector<ContentSpan>* content_spans,
+                     bool separate_calls = true) {
   bool first_call = true;
   for (const auto& call : calls) {
-    if (!first_call) {
+    if (!first_call && separate_calls) {
       output.push_back('\n');
     }
     first_call = false;
@@ -697,31 +738,33 @@ std::optional<std::string> QwenChatTemplate::Render(
   std::size_t message_index = 0;
   std::string system_content;
   std::vector<ContentSpan> system_content_spans;
-  while (message_index < messages.size() &&
-         (messages[message_index].role == ChatRole::kSystem ||
-          messages[message_index].role == ChatRole::kDeveloper)) {
-    const auto& message = messages[message_index];
-    const std::string untrimmed = message.content + message.framing_suffix;
-    const auto content = Trim(untrimmed);
-    if (!content.empty()) {
-      if (!system_content.empty())
-        system_content.push_back('\n');
-      const auto begin =
-          static_cast<std::size_t>(content.data() - untrimmed.data());
-      const auto client_end =
-          std::min(message.content.size(), begin + content.size());
-      const auto client_size = client_end > begin ? client_end - begin : 0;
-      AppendContent(system_content, &system_content_spans,
-                    content.substr(0, client_size));
-      system_content.append(content.substr(client_size));
+  if (!options.qwen4_reasoning) {
+    while (message_index < messages.size() &&
+           (messages[message_index].role == ChatRole::kSystem ||
+            messages[message_index].role == ChatRole::kDeveloper)) {
+      const auto& message = messages[message_index];
+      const std::string untrimmed = message.content + message.framing_suffix;
+      const auto content = Trim(untrimmed);
+      if (!content.empty()) {
+        if (!system_content.empty())
+          system_content.push_back('\n');
+        const auto begin =
+            static_cast<std::size_t>(content.data() - untrimmed.data());
+        const auto client_end =
+            std::min(message.content.size(), begin + content.size());
+        const auto client_size = client_end > begin ? client_end - begin : 0;
+        AppendContent(system_content, &system_content_spans,
+                      content.substr(0, client_size));
+        system_content.append(content.substr(client_size));
+      }
+      ++message_index;
     }
-    ++message_index;
   }
 
   std::string system_prefix;
   std::vector<ContentSpan> system_spans;
   AppendReasoningInstruction(system_prefix, options);
-  AppendToolsPrompt(system_prefix, tools);
+  AppendToolsPrompt(system_prefix, tools, options.qwen4_reasoning);
   if (!system_prefix.empty() && !system_content.empty()) {
     system_prefix.append("\n\n");
   }
@@ -775,7 +818,23 @@ std::optional<std::string> QwenChatTemplate::Render(
   std::optional<std::size_t> final_user_start;
   for (; message_index < messages.size(); ++message_index) {
     const auto& msg = messages[message_index];
+    if (options.qwen4_reasoning &&
+        (msg.role == ChatRole::kSystem || msg.role == ChatRole::kDeveloper)) {
+      output.append(kImStart).append("system\n");
+      AppendMessageContent(output, msg, options, image_count, image_offsets,
+                           content_spans);
+      output.append(msg.framing_suffix);
+      output.append(kImEnd).append("\n");
+      continue;
+    }
     const bool tool_result = msg.role == ChatRole::kTool;
+    if (tool_result && options.qwen4_reasoning) {
+      output.append(kImStart).append("tool\n");
+      AppendMessageContent(output, msg, options, image_count, image_offsets,
+                           content_spans);
+      output.append("\n").append(kImEnd).append("\n");
+      continue;
+    }
     if (tool_result) {
       output.append(kImStart).append("user\n");
       while (message_index < messages.size() &&
@@ -828,10 +887,11 @@ std::optional<std::string> QwenChatTemplate::Render(
     const bool has_content = AppendMessageContent(
         output, msg, options, image_count, image_offsets, content_spans);
     if (msg.role == ChatRole::kAssistant && !msg.tool_calls.empty()) {
-      if (has_content) {
+      if (has_content && !options.qwen4_reasoning) {
         output.append("\n\n");
       }
-      AppendToolCalls(output, msg.tool_calls, content_spans);
+      AppendToolCalls(output, msg.tool_calls, content_spans,
+                      !options.qwen4_reasoning);
     }
     output.append(kImEnd).append("\n");
 
