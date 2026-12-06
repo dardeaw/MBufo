@@ -3478,7 +3478,6 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
   const bool paired_gate_type =
-      l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
       l.ffn_gate_exps.type == GgmlType::kQ4_K ||
       l.ffn_gate_exps.type == GgmlType::kQ5_K;
   const bool down_kquant = l.ffn_down_exps.type == GgmlType::kQ4_K ||
@@ -3564,11 +3563,12 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
   const bool paired_gate_type =
-      l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
       l.ffn_gate_exps.type == GgmlType::kQ4_K ||
       l.ffn_gate_exps.type == GgmlType::kQ5_K;
   const std::uint32_t down_tile_rows =
-      l.ffn_down_exps.type == GgmlType::kQ4_K ? 48
+      (l.ffn_down_exps.type == GgmlType::kQ4_K ||
+       (!paired_gate_type && l.ffn_down_exps.type == GgmlType::kQ5_K))
+          ? 48
       : paired_gate_type &&
               (l.ffn_down_exps.type == GgmlType::kQ5_K ||
                l.ffn_down_exps.type == GgmlType::kQ6_K ||
@@ -3620,11 +3620,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const bool wide_gate = routed_64_tiles_ != 0;
     const std::uint32_t gate_n_tiles =
         wide_gate ? routed_64_tiles_ : routed_n_tiles_;
-    const std::uint32_t gate_tile_rows = wide_gate ? 64 : routed_tile_rows_;
+    const std::uint32_t gate_tile_rows = wide_gate ? down_tile_rows : routed_tile_rows_;
     const bool gated_ok =
         wide_gate &&
-                (l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
-                 l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+                (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
                  l.ffn_gate_exps.type == GgmlType::kQ5_K)
             ? RoutedGatedF16Gemm(
                   l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,

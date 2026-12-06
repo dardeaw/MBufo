@@ -244,8 +244,8 @@ struct Uploader {
             const __half h4 = __float2half_rn(d4);
             std::memcpy(db, &h4, 2);
             for (int j = 0; j < 16; ++j) {
-              const int x0 = std::clamp(static_cast<int>(std::lround(xb[j] * id + 8.5F)), 0, 15);
-              const int x1 = std::clamp(static_cast<int>(std::lround(xb[j + 16] * id + 8.5F)), 0, 15);
+              const int x0 = std::clamp(static_cast<int>(xb[j] * id + 8.5F), 0, 15);
+              const int x1 = std::clamp(static_cast<int>(xb[j + 16] * id + 8.5F), 0, 15);
               db[2 + j] = static_cast<std::uint8_t>(x0 | (x1 << 4));
             }
           }
@@ -276,11 +276,9 @@ struct Uploader {
         std::memcpy(db, &h4, 2);
         for (int j = 0; j < 16; ++j) {
           const int x0 = std::clamp(
-              static_cast<int>(std::lround(static_cast<float>(q8[j]) * id + 8.5F)),
-              0, 15);
+              static_cast<int>(static_cast<float>(q8[j]) * id + 8.5F), 0, 15);
           const int x1 = std::clamp(
-              static_cast<int>(
-                  std::lround(static_cast<float>(q8[j + 16]) * id + 8.5F)),
+              static_cast<int>(static_cast<float>(q8[j + 16]) * id + 8.5F),
               0, 15);
           db[2 + j] = static_cast<std::uint8_t>(x0 | (x1 << 4));
         }
