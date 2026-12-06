@@ -797,14 +797,14 @@ __device__ __forceinline__ void HcInjectPart(
 /// between the two passes, reduces the four stream norms in one block
 /// reduction, and quantizes each 32-wide block over its eight lanes with a
 /// four-code store. Rows of four streams up to 2,560 wide.
-template<typename XnT, bool kDefer = false, bool kInject = false>
-__global__ void HcCombineVec4Kernel(
+template<typename XnT, bool kDefer = false, bool kInject = false,
+         std::uint32_t kMaxChunks = 10>
+__launch_bounds__(kThreads) __global__ void HcCombineVec4Kernel(
     float* res, const float* block_out, const float* inject,
     std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
     std::uint32_t hidden, float eps, float* defer_w,
     const float* inject_w = nullptr, float* inject_out = nullptr) {
   constexpr std::uint32_t kStreams = 4;
-  constexpr std::uint32_t kMaxChunks = 10;  // 4 x 2560 / 4 / kThreads
   __shared__ float shared[kStreams][kThreads / 32];
   // The F16 norm row, regathered for the next mixer's inject partials.
   __shared__ __half2 s_xn[kInject ? kMaxChunks * kThreads * 2 : 1];
@@ -968,8 +968,9 @@ __global__ void HcCombineVec4Kernel(
 /// their weights and the gated shared expert (MoeEpilogueVec4Kernel), so the
 /// block output never round-trips memory. Threads own hidden lanes (up to
 /// three float4 each) across the four streams.
-template<bool kNormalize, bool kPrior = false, bool kInject = false>
-__global__ void HcCombineMoeF16Kernel(
+template<bool kNormalize, bool kPrior = false, bool kInject = false,
+         std::uint32_t kMaxChunks = 3>
+__launch_bounds__(kThreads) __global__ void HcCombineMoeF16Kernel(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
     std::uint32_t used, const float* inject, std::uint32_t inject_parts,
@@ -977,7 +978,6 @@ __global__ void HcCombineMoeF16Kernel(
     float eps, const float* prior_out, const float* prior_w,
     const float* inject_w, float* inject_out) {
   constexpr std::uint32_t kStreams = 4;
-  constexpr std::uint32_t kMaxChunks = 3;  // 2560 / 4 / kThreads, rounded up
   __shared__ float shared[kStreams][kThreads / 32];
   const std::uint32_t t = blockIdx.x;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
@@ -1096,16 +1096,15 @@ __global__ void HcCombineMoeF16Kernel(
   const std::size_t tl = t % kQ8ActTileTokens;
   // The next mixer's inject partials (HcMixEpilogueF16Kernel<false>): its
   // part c gives thread x the four streams of the elements this thread
-  // holds, so the F16 norm is read back from registers.
-  float4 xh[kInject ? kStreams : 1][kInject ? kMaxChunks : 1] = {};
+  // holds, so the F16 norm is read back from registers per chunk.
+  const std::uint32_t parts = (hidden + kThreads * 4 - 1) / (kThreads * 4);
 #pragma unroll
-  for (std::uint32_t s = 0; s < kStreams; ++s) {
+  for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+    const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+    float4 xh[kInject ? kStreams : 1] = {};
 #pragma unroll
-    for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
-      const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+    for (std::uint32_t s = 0; s < kStreams; ++s) {
       const std::size_t e = (static_cast<std::size_t>(s) * hidden) + i;
-      // Every lane of the wave takes part in the block reductions below,
-      // so lanes past the row carry zeros instead of leaving.
       float4 n{0.0F, 0.0F, 0.0F, 0.0F};
       if (i < hidden) {
         const float4 gm = *reinterpret_cast<const float4*>(gamma + e);
@@ -1120,12 +1119,10 @@ __global__ void HcCombineMoeF16Kernel(
         *reinterpret_cast<__half2*>(out) = lo;
         *reinterpret_cast<__half2*>(out + 2) = hi;
         if constexpr (kInject) {
-          xh[s][c] = float4{__low2float(lo), __high2float(lo), __low2float(hi),
-                            __high2float(hi)};
+          xh[s] = float4{__low2float(lo), __high2float(lo), __low2float(hi),
+                         __high2float(hi)};
         }
       }
-      // Eight lanes hold one 32-wide block: absmax over them, then each
-      // lane stores its four codes as one word.
       float max_abs =
           fmaxf(fmaxf(fabsf(n.x), fabsf(n.y)), fmaxf(fabsf(n.z), fabsf(n.w)));
       for (int off = 4; off > 0; off >>= 1) {
@@ -1155,15 +1152,10 @@ __global__ void HcCombineMoeF16Kernel(
         }
       }
     }
-  }
-  if constexpr (kInject) {
-    const std::uint32_t parts = (hidden + kThreads * 4 - 1) / (kThreads * 4);
-#pragma unroll
-    for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
-      if (c >= parts)
-        break;
-      const float4 part[kStreams] = {xh[0][c], xh[1][c], xh[2][c], xh[3][c]};
-      HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden);
+    if constexpr (kInject) {
+      if (c < parts) {
+        HcInjectPart(xh, inject_w, inject_out, shared, t, c, parts, hidden);
+      }
     }
   }
 }
@@ -6301,11 +6293,13 @@ constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
 /// block_q5_K: the Q4_K header, 32 high-bit bytes (bit s of byte j is the
 /// fifth bit of element j of K block s), then the Q4_K nibble layout.
 constexpr std::size_t kQ5KBlockBytes = 176;
+constexpr std::size_t kQ6KBlockBytes = 210;
 
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
          : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
+         : kType == WeightType::kQ6_K ? (k / 256) * kQ6KBlockBytes
          : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
          : kType == WeightType::kQ4_0_ROCMFP4_FAST
              ? (k / 32) * 17
@@ -7319,12 +7313,19 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
     return false;
   }
+  const bool narrow = hidden <= 2 * 4 * kThreads;
   const auto combine =
-      inject_w != nullptr    ? HcCombineMoeF16Kernel<true, true, true>
-      : prior_out != nullptr ? (gamma ? HcCombineMoeF16Kernel<true, true>
-                                      : HcCombineMoeF16Kernel<false, true>)
-                             : (gamma ? HcCombineMoeF16Kernel<true>
-                                      : HcCombineMoeF16Kernel<false>);
+      narrow
+          ? (inject_w != nullptr    ? HcCombineMoeF16Kernel<true, true, true, 2>
+             : prior_out != nullptr ? (gamma ? HcCombineMoeF16Kernel<true, true, false, 2>
+                                             : HcCombineMoeF16Kernel<false, true, false, 2>)
+                                    : (gamma ? HcCombineMoeF16Kernel<true, false, false, 2>
+                                             : HcCombineMoeF16Kernel<false, false, false, 2>))
+          : (inject_w != nullptr    ? HcCombineMoeF16Kernel<true, true, true, 3>
+             : prior_out != nullptr ? (gamma ? HcCombineMoeF16Kernel<true, true, false, 3>
+                                             : HcCombineMoeF16Kernel<false, true, false, 3>)
+                                    : (gamma ? HcCombineMoeF16Kernel<true, false, false, 3>
+                                             : HcCombineMoeF16Kernel<false, false, false, 3>));
   hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
                      expert_out, weights, shared_out, gate, gate_stride, used,
                      inject, inject_parts, gamma, xn, xn_q8, hidden, eps,
@@ -7367,17 +7368,21 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   float* defer_w, float* inject_out, const float* inject_w) {
   // F16 prefill keeps the same reduction even for a one-token tail.
   if (streams == 4 && hidden % 128 == 0 && hidden <= 2560) {
+    const bool narrow = hidden <= 2048;
     if (inject_w != nullptr && defer_w != nullptr && gamma != nullptr) {
-      // The inject partials may replace the logits this combine reads;
-      // every thread reads them before its first barrier.
-      hipLaunchKernelGGL((HcCombineVec4Kernel<__half, true, true>),
-                         dim3(n_tokens), dim3(kThreads), 0, stream, res,
-                         block_out, inject, inject_parts, gamma, xn, xn_q8,
-                         hidden, eps, defer_w, inject_w, inject_out);
+      const auto combine_inj =
+          narrow ? HcCombineVec4Kernel<__half, true, true, 8>
+                 : HcCombineVec4Kernel<__half, true, true, 10>;
+      hipLaunchKernelGGL(combine_inj, dim3(n_tokens), dim3(kThreads), 0, stream,
+                         res, block_out, inject, inject_parts, gamma, xn,
+                         xn_q8, hidden, eps, defer_w, inject_w, inject_out);
       return true;
     }
-    const auto combine = defer_w != nullptr ? HcCombineVec4Kernel<__half, true>
-                                            : HcCombineVec4Kernel<__half>;
+    const auto combine =
+        narrow ? (defer_w != nullptr ? HcCombineVec4Kernel<__half, true, false, 8>
+                                     : HcCombineVec4Kernel<__half, false, false, 8>)
+               : (defer_w != nullptr ? HcCombineVec4Kernel<__half, true, false, 10>
+                                     : HcCombineVec4Kernel<__half, false, false, 10>);
     hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
                        block_out, inject, inject_parts, gamma, xn, xn_q8,
                        hidden, eps, defer_w, nullptr, nullptr);
@@ -7748,6 +7753,7 @@ __launch_bounds__(256) __global__
   // Q5_K: 256-element superblocks (header, high bits, codes), decoded per
   // K32 block as RoutedF16GEMMKernel does.
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
+  constexpr bool kQ6K = kType == WeightType::kQ6_K;
   constexpr int kBlockBytes = kQ5 ? 24 : 34;
   // Activation stage: [kb][16-element quarter][token][16 B], as in
   // RoutedF16GEMMKernel, one padding slot per quarter plane.
@@ -7772,7 +7778,9 @@ __launch_bounds__(256) __global__
   const int num_kb = static_cast<int>(k / 32);
   const int m_i = static_cast<int>(m);
   const std::size_t row_bytes =
-      kQ5K ? (k / 256) * kQ5KBlockBytes : (k / 32) * kBlockBytes;
+      kQ6K   ? (k / 256) * kQ6KBlockBytes
+      : kQ5K ? (k / 256) * kQ5KBlockBytes
+             : (k / 32) * kBlockBytes;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wave_id = tid >> 5;
@@ -7825,6 +7833,43 @@ __launch_bounds__(256) __global__
   const auto fetch_stage = [&]<int S>(int kb0) {
 #pragma unroll
     for (int b = 0; b < BK; ++b) {
+      if constexpr (kQ6K) {
+        const int kb = kb0 + b;
+        const int sb32 = kb % 8;
+        const int half = sb32 >> 2;
+        const int seg = sb32 & 3;
+        const std::uint8_t* sb =
+            w_row + static_cast<std::size_t>(kb / 8) * kQ6KBlockBytes;
+        const std::uint8_t* ql_ptr =
+            sb + (half * 64) + ((seg & 1) * 32) + (f_c * 16);
+        const std::uint8_t* qh_ptr = sb + 128 + (half * 32) + (f_c * 16);
+        uint4 ql_v;
+        uint4 qh_v;
+        __builtin_memcpy(&ql_v, ql_ptr, 16);
+        __builtin_memcpy(&qh_v, qh_ptr, 16);
+        const unsigned nib_shift = (seg & 2) ? 4U : 0U;
+        const unsigned qh_shift = static_cast<unsigned>(seg) * 2U;
+        const std::uint32_t ql_w[4] = {ql_v.x, ql_v.y, ql_v.z, ql_v.w};
+        const std::uint32_t qh_w[4] = {qh_v.x, qh_v.y, qh_v.z, qh_v.w};
+        std::uint32_t c_w[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const std::uint32_t lo4 = (ql_w[i] >> nib_shift) & 0x0F0F0F0FU;
+          const std::uint32_t hi2 = ((qh_w[i] >> qh_shift) & 0x03030303U) << 4U;
+          c_w[i] = lo4 | hi2;
+        }
+        w_codes[S][b] = make_uint4(c_w[0], c_w[1], c_w[2], c_w[3]);
+        std::uint16_t d_bits = 0;
+        __builtin_memcpy(&d_bits, sb + 208, 2);
+        const __half d_h = __builtin_bit_cast(__half, d_bits);
+        const int sc_i8 = static_cast<const std::int8_t*>(
+            static_cast<const void*>(sb + 192))[half * 8 + seg * 2 + f_c];
+        const float scale =
+            row_live ? __half2float(d_h) * static_cast<float>(sc_i8) : 0.0F;
+        w_head[S][b] = __builtin_bit_cast(std::uint32_t,
+                                          __floats2half2_rn(scale, 0.0F));
+        continue;
+      }
       if constexpr (kQ5K) {
         // Superblock: d, dmin, 12 scale/min bytes | 32 high-bit bytes |
         // 128 code bytes, two K32 blocks per 32 bytes (low, high nibbles).
@@ -7892,7 +7937,7 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  constexpr float kMagic = kQ5 || kQ5K ? -1024.0F : -1152.0F;
+  constexpr float kMagic = kQ6K ? -1056.0F : (kQ5 || kQ5K ? -1024.0F : -1152.0F);
   const __half2 magic = __floats2half2_rn(kMagic, kMagic);
   const auto compute_stage = [&]<int S>() {
 #pragma unroll
@@ -7900,7 +7945,7 @@ __launch_bounds__(256) __global__
       // This lane's K16 half of the row's block, as RoutedF16GEMMKernel
       // forms it: (scale, bias) = (d, 0) for Q8_0, (d, m) for Q5_1.
       const std::uint32_t scale_bias =
-          kQ5 || kQ5K ? w_head[S][kb] : (row_live ? w_head[S][kb] : 0U);
+          kQ5 || kQ5K || kQ6K ? w_head[S][kb] : (row_live ? w_head[S][kb] : 0U);
       const __half2 sb = __builtin_bit_cast(__half2, scale_bias);
       const __half2 scale2 = __low2half2(sb);
       const __half2 bias2 = __high2half2(sb);
@@ -7915,6 +7960,8 @@ __launch_bounds__(256) __global__
                 SpreadHighBits((w_high[S][kb] >> (16 * f_c + 4 * i)) & 0xFU);
         } else if constexpr (kQ5K) {
           nib = words[i] | SpreadHighBits((w_high[S][kb] >> (4 * i)) & 0xFU);
+        } else if constexpr (kQ6K) {
+          nib = words[i];
         } else {
           nib = words[i] ^ 0x80808080U;
         }
@@ -8018,7 +8065,7 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream) {
   const std::size_t block_elems =
-      (type == WeightType::kQ4_K || type == WeightType::kQ5_K) ? 256 : 64;
+      (type == WeightType::kQ4_K || type == WeightType::kQ5_K || type == WeightType::kQ6_K) ? 256 : 64;
   if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
       (out_half == nullptr) == (out == nullptr)) {
     return false;
@@ -8044,6 +8091,7 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
           type == WeightType::kQ5_1   ? RoutedDownF16Kernel<WeightType::kQ5_1>
           : type == WeightType::kQ8_0 ? RoutedDownF16Kernel<WeightType::kQ8_0>
           : type == WeightType::kQ5_K ? RoutedDownF16Kernel<WeightType::kQ5_K>
+          : type == WeightType::kQ6_K ? RoutedDownF16Kernel<WeightType::kQ6_K>
                                       : nullptr;
       if (kernel == nullptr)
         return false;

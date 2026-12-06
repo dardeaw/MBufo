@@ -2001,6 +2001,18 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     half_cols_ = w.cols;
     half_bf16_ = bf16;
   }
+  if (!bf16 && w.type == GgmlType::kF16 &&
+      UnquantizedF16Gemm(w.data, static_cast<const __half*>(s_.x_half), out,
+                         n_tokens, static_cast<std::size_t>(m),
+                         static_cast<std::size_t>(k), stream_)) {
+    return true;
+  }
+  if (bf16 &&
+      DenseBf16Gemm(w.data, s_.x_half, out, n_tokens,
+                    static_cast<std::size_t>(m), static_cast<std::size_t>(k),
+                    stream_)) {
+    return true;
+  }
   return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg);
 }
 
@@ -3465,8 +3477,14 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
 
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
+  const bool paired_gate_type =
+      l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
+      l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+      l.ffn_gate_exps.type == GgmlType::kQ5_K;
   const bool down_kquant = l.ffn_down_exps.type == GgmlType::kQ4_K ||
-                           l.ffn_down_exps.type == GgmlType::kQ5_K;
+                           l.ffn_down_exps.type == GgmlType::kQ5_K ||
+                           (l.ffn_down_exps.type == GgmlType::kQ6_K &&
+                            paired_gate_type && WidePrefill(n_tokens));
   return ExpertMatrixRows(n_tokens) &&
          (l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
           l.ffn_gate_exps.type == GgmlType::kQ4_K ||
@@ -3553,6 +3571,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       l.ffn_down_exps.type == GgmlType::kQ4_K ? 48
       : paired_gate_type &&
               (l.ffn_down_exps.type == GgmlType::kQ5_K ||
+               l.ffn_down_exps.type == GgmlType::kQ6_K ||
                l.ffn_down_exps.type == GgmlType::kQ5_1 ||
                l.ffn_down_exps.type == GgmlType::kQ8_0)
           ? 128
@@ -3633,6 +3652,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         : l.ffn_down_exps.type == GgmlType::kMXFP4 ? WeightType::kMXFP4
         : l.ffn_down_exps.type == GgmlType::kQ4_K ? WeightType::kQ4_K
         : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+        : l.ffn_down_exps.type == GgmlType::kQ6_K ? WeightType::kQ6_K
                                                  : WeightType::kQ5_1;
     // Prefill takes the 64-token (or 48-token for Q4_K/Q5_K) down tiles: they
     // decode each expert's weights over more rows, also where narrower tiles

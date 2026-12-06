@@ -46,6 +46,7 @@ enum class WeightType : std::uint32_t {
   kQ4_0 = 2,
   kQ4_K = 12,
   kQ5_K = 13,
+  kQ6_K = 14,
   kBF16 = 30,
   kQ4_0_ROCMFP4_FAST = 101,
   kMXFP4 = 39,
