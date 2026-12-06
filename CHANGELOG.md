@@ -3,6 +3,33 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.6 (2026-12-06)
+
+### Qwen4-35B-A3B: speculative decoding under concurrency (`UD-Q4_K_M`, Q8 KV)
+- **MTP draft policy calibrated for C2..C8.** The cost table behind the draft-length controller was measured on
+  Flash-Next (2026-09-20): it priced one draft at 1.55x a plain step at C8, on Qwen4 it is 1.8x (1.4x at C2), so
+  sampled requests (which use the per-session controller and that static table) speculated where it lost, and
+  stalled 16 tokens after every doubtful acceptance estimate where it won. Per-draft acceptance was never the
+  problem (prose 53-62 %, code 71-85 % at every C); the draft count per token was. Added a Qwen4 cost profile
+  (selected by hidden size 2048; Flash-Next's table is unchanged) and an occupancy-dependent backoff window
+  and break-even bias (<= 4 requests: 2 tokens / 0.90; >= 6: 64 tokens / 1.0). Total tok/s before -> after:
+  prose C2 95.5 -> 104.4, C3 111.1 -> 117.8, C6 139.5 -> 145.6, C8 141.6 -> 156.4; code C2 112.6 -> 116.1,
+  C3 133.3 -> 138.4, C6 147.9 -> 153.1, C8 161.7 -> 167.7. Calibration knobs: `MBUFO_MTP_FORCE_WIDTH`,
+  `MBUFO_MTP_RETRY`, `MBUFO_MTP_BIAS`.
+- **DFlash2 no longer collapses with concurrency.** At a fixed width its acceptance fell with the occupancy
+  (code, six drafts: 47 % at C1, 32 % at C2, 17 % at C4; two sessions with the same prompt show the same drop):
+  the drafter conditions on the verify pass's hidden features, which are only faithful for one session on the
+  C1-exact routes. Splitting the verify rows into groups of at most 8 gave 41-45 % back but nothing beat plain
+  decoding by more than 5 %, so a cohort of two or more sessions now decodes plainly and skips the drafter
+  (`MBUFO_D2_ROW_BUDGET=N` shares N rows per cohort, 0 = no limit; `MBUFO_D2_FORCE_WIDTH` and
+  `MBUFO_D2_SERIAL_PROPOSE` are calibration switches). Prose total tok/s at C2 / C4 / C8: 80 / 86 / 100 -> 91 /
+  129 / 164, equal to AR; a single stream keeps DFlash2 (prose 79, code 79 against 63 for AR). The root cause in
+  the batched verify path is not fixed.
+- `docs/models/qwen4-35b-a3b/BENCHMARKS.md`: concurrency table rewritten (AR, MTP and DFlash2 before / now, prose
+  and code, Q8 KV, driver `tools/bench/mtp_conc.py`); the previous table was F16 KV, one prompt, 128 tokens.
+- Not covered: long contexts (cost rows beyond 4K scale by an assumed +1..4 %), greedy-output bit comparison with
+  the previous policy.
+
 ## v0.45.5 (2026-12-06)
 
 ### Qwen4-35B-A3B (`qwen38_flash_next`) Correctness & Performance
