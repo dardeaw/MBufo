@@ -23,10 +23,10 @@ from each server's own `timings`; prompt sizes are the actual token counts.
 
 | Prompt tokens | MBufo pp | llama.cpp pp | MBufo tg | llama.cpp tg |
 | ---: | ---: | ---: | ---: | ---: |
-| ~2K | 2,804 | 1,088 | 62.6 | 40.6 |
-| ~8K | 2,784 | 1,043 | 61.2 | 38.7 |
-| ~32K | 2,692 | 851 | 61.4 | 34.8 |
-| ~62K | 2,623 | 691 | 61.0 | 30.9 |
+| ~2K | 3,090 | 1,088 | 62.0 | 40.6 |
+| ~8K | 3,099 | 1,043 | 61.8 | 38.7 |
+| ~32K | 2,981 | 851 | 61.6 | 34.8 |
+| ~62K | 2,900 | 691 | 60.3 | 30.9 |
 
 **MTP (speculative on, Q8_0 sidecar)**
 
@@ -53,20 +53,20 @@ server defaults, median of 3 after a warm-up.
 
 | Context | Q4_K_XL pp | Q4_K_M pp |
 | ---: | ---: | ---: |
-| 2K | 2,417.0 | 2,795.0 |
-| 8K | 2,435.7 | 2,762.4 |
-| 32K | 2,352.1 | 2,654.1 |
-| 64K | 2,292.5 | 2,589.2 |
-| 128K | 2,218.5 | 2,497.9 |
-| 250K | 2,123.7 | 2,375.5 |
+| 2K | 3,050.8 | 3,074.0 |
+| 8K | 3,082.4 | 3,066.7 |
+| 32K | 2,949.8 | 2,936.6 |
+| 64K | 2,848.3 | 2,847.3 |
+| 128K | 2,734.6 | 2,732.4 |
+| 250K | 2,598.2 | 2,598.9 |
 
 | Scenario | Q4_K_XL tg | Q4_K_M tg |
 | --- | ---: | ---: |
-| Prose (temp 0.4) | 79.4 | 90.1 |
-| Fibonacci (temp 0.4) | 96.1 | 116.2 |
-| JSON constraints (temp 0) | 106.3 | 87.8 |
-| Greedy code /128 (temp 0) | 99.6 | 121.8 |
-| Repetitive /256 (temp 0) | 69.9 | 158.9 |
+| Prose (temp 0.4) | 87.1 | 85.2 |
+| Fibonacci (temp 0.4) | 102.5 | 105.7 |
+| JSON constraints (temp 0) | 105.7 | 82.0 |
+| Greedy code /128 (temp 0) | 116.8 | 83.9 |
+| Repetitive /256 (temp 0) | 69.1 | 155.6 |
 
 Artifacts: `artifacts/readme-prefill-*.json`, `artifacts/readme-decode-*.json`.
 The 128K and 250K prompts wrap the 80K-word corpus, so their text repeats; only
@@ -79,8 +79,8 @@ prompt and decode at ~2K context, median of 3.
 
 | Weights | Prefill MBufo / llama.cpp | Delta | Decode MBufo / llama.cpp | Delta |
 | --- | ---: | ---: | ---: | ---: |
-| UD-Q4_K_XL | 2,385 / 1,064 | +124% | 60.0 / 41.0 | +46% |
-| UD-Q4_K_M | 2,791 / 1,088 | +157% | 61.8 / 40.6 | +52% |
+| UD-Q4_K_XL | 2,999 / 1,064 | +182% | 61.0 / 41.0 | +49% |
+| UD-Q4_K_M | 3,054 / 1,088 | +181% | 61.1 / 40.6 | +51% |
 
 ## Speculative decoding and request sampling
 
