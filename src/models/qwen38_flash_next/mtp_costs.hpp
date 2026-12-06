@@ -42,6 +42,32 @@ inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
     },
 };
 
+
+// Qwen4-35B-A3B UD-Q4_K_M target + Q8_0 MTP, gfx1151, 2026-12-06, blocked-Q8
+// KV. Same layout as the table above (rows = cohort C1/C2/C4/C6/C8, columns =
+// number of drafts, column 0 = plain decode). Derived from a forced-width
+// sweep (MBUFO_MTP_FORCE_WIDTH) over greedy code prompts, short contexts:
+// cost_ms = occupancy * (1 + accepted_per_cycle) / tokens_per_second, so it
+// includes catch-up, proposals and verification. Widths 5..7 extend the last
+// measured marginal. Qwen4 decode is almost flat in context (AR 62.6 tok/s at
+// 2K, 61.0 at 62K), so the longer-context rows only add a few percent.
+inline constexpr float kQwen4CycleMilliseconds[5][8] = {
+    {16.1F, 21.3F, 26.5F, 30.8F, 35.1F, 39.4F, 43.7F, 48.0F},        // C1
+    {22.2F, 30.8F, 42.7F, 52.3F, 65.8F, 76.0F, 86.0F, 96.0F},        // C2
+    {31.0F, 46.9F, 74.6F, 90.4F, 104.3F, 118.0F, 132.0F, 146.0F},    // C4
+    {39.7F, 74.3F, 102.0F, 128.6F, 150.0F, 172.0F, 194.0F, 216.0F},  // C6
+    {48.5F, 88.2F, 129.7F, 162.8F, 186.9F, 211.0F, 235.0F, 259.0F},  // C8
+};
+
+enum class MtpCostProfile : std::uint8_t { kFlashNext, kQwen4 };
+
+/// The hidden size picks the profile, as for the DFlash2 policy.
+[[nodiscard]] constexpr MtpCostProfile MtpCostProfileFor(
+    std::uint32_t hidden_size) noexcept {
+  return hidden_size == 2048 ? MtpCostProfile::kQwen4
+                             : MtpCostProfile::kFlashNext;
+}
+
 // Seeded sampled policy uses fixed configured capacity for reproducibility;
 // greedy batch policy uses these curves to bootstrap each physical occupancy,
 // and a greedy or unseeded sampled request uses the row for the requests
@@ -49,12 +75,25 @@ inline constexpr float kMtpCycleMilliseconds[3][5][8] = {
 // Intermediate capacities use the next measured cohort. Context costs
 // interpolate, then extrapolate the measured QSA slope to the native limit.
 [[nodiscard]] inline std::array<float, 8> MtpCycleCosts(
-    std::uint32_t context, std::uint32_t concurrency) noexcept {
+    std::uint32_t context, std::uint32_t concurrency,
+    MtpCostProfile profile = MtpCostProfile::kFlashNext) noexcept {
   const auto cohort = concurrency <= 1   ? 0
                       : concurrency <= 2 ? 1
                       : concurrency <= 4 ? 2
                       : concurrency <= 6 ? 3
                                          : 4;
+  if (profile == MtpCostProfile::kQwen4) {
+    // Context adds ~1 % at 4K and ~4 % at 32K (see the table above).
+    const float slope =
+        context <= 4096
+            ? 0.01F * static_cast<float>(context) / 4096.0F
+            : 0.01F + 0.03F * static_cast<float>(std::min(context, 32768U) -
+                                                 4096) / 28672.0F;
+    std::array<float, 8> q{};
+    for (std::size_t i = 0; i < q.size(); ++i)
+      q[i] = kQwen4CycleMilliseconds[cohort][i] * (1.0F + slope);
+    return q;
+  }
   const auto interval = context <= 4096 ? 0 : 1;
   const float fraction =
       interval == 0

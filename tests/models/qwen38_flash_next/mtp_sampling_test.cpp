@@ -41,7 +41,7 @@ void CheckLengthController() {
           "unprofitable speculation did not back off to AR");
   qfn::MtpLengthController backed_off(7);
   Require(backed_off.Restore(controller.State()), "backoff restore failed");
-  for (unsigned i = 0; i < 16; ++i) {
+  for (unsigned i = 0; i < qfn::MtpRetryTokens(1); ++i) {
     Require(controller.Choose(7) == 0 && backed_off.Choose(7) == 0,
             "AR interval ended early");
     controller.ObserveArToken();
@@ -49,6 +49,24 @@ void CheckLengthController() {
   }
   Require(controller.Choose(7) == 1 && backed_off.Choose(7) == 1,
           "AR backoff did not retry a proposal");
+  // Occupancy-dependent backoff and the Qwen4 cost profile: a draft costs
+  // ~1.4x a plain step at two requests and ~1.8x at eight, so the AR window
+  // is long and the bias strict where speculation is expensive.
+  Require(qfn::MtpRetryTokens(8) > qfn::MtpRetryTokens(2),
+          "high occupancy must back off longer");
+  Require(qfn::MtpBreakEvenBias(8) >= 1.0F && qfn::MtpBreakEvenBias(2) < 1.0F,
+          "break-even bias must be strict only at high occupancy");
+  {
+    const auto c2 = qfn::MtpCycleCosts(0, 2, qfn::MtpCostProfile::kQwen4);
+    const auto c8 = qfn::MtpCycleCosts(0, 8, qfn::MtpCostProfile::kQwen4);
+    Require(c2[1] / c2[0] < 1.5F && c8[1] / c8[0] > 1.7F,
+            "Qwen4 draft cost ratios drifted from the calibration");
+    for (std::size_t i = 1; i < c8.size(); ++i)
+      Require(c8[i] > c8[i - 1], "Qwen4 costs must grow with the draft count");
+    Require(qfn::MtpCostProfileFor(2048) == qfn::MtpCostProfile::kQwen4 &&
+                qfn::MtpCostProfileFor(4096) == qfn::MtpCostProfile::kFlashNext,
+            "cost profile selection");
+  }
   controller.Reset();
   Require(controller.Choose(7) == initial, "reset retained old acceptance");
   controller.Observe(5, 6);

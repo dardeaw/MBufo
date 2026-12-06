@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 
 #include "src/models/qwen38_flash_next/mtp_costs.hpp"
@@ -13,6 +14,17 @@
 namespace mbufo::models::qwen38_flash_next {
 
 inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
+
+/// MBUFO_MTP_FORCE_WIDTH=n pins every speculative cycle to n drafts (0 = plain
+/// decode with the predictor kept warm). Calibration only: it bypasses the
+/// cost model so a width/occupancy sweep measures the real cycle costs.
+[[nodiscard]] inline int MtpForcedWidth() noexcept {
+  static const int forced = [] {
+    const char* e = std::getenv("MBUFO_MTP_FORCE_WIDTH");
+    return e != nullptr && e[0] != '\0' ? std::atoi(e) : -1;
+  }();
+  return forced;
+}
 
 /// Top-1 mass below which another draft slot is not spent. A wide verify batch
 /// is not free on a model with hundreds of experts: verifying n tokens touches
@@ -37,6 +49,37 @@ inline constexpr float kMinDraftConfidence = 0.60F;
   return (sampled && seeded) || planned_batch ? 0 : occupancy;
 }
 
+
+/// AR tokens decoded after a "speculation does not pay" verdict, and the score
+/// plain decoding must be beaten by. Verification is cheap enough at up to four
+/// requests that drafting near break-even (the acceptance estimate is noisy)
+/// beats the stall of a long AR retry; from six requests a rejected draft is
+/// costly, so the strict rule stays. Measured on Qwen4-35B-A3B Q4_K_M (sampled
+/// prose, C2..C8): retry 2 / bias 0.90 gave +9/+7/+6 % at C2/C3/C4 and lost at
+/// C6/C8, where the strict rule is within 2 % of plain decoding; there a
+/// 64-token retry window also stops the periodic one-draft probes from
+/// costing ~5 % (C8 prose 148 -> 158 tok/s against 162 for plain decoding).
+/// MBUFO_MTP_RETRY and MBUFO_MTP_BIAS override both for calibration.
+[[nodiscard]] inline std::uint32_t MtpRetryTokens(
+    std::uint32_t occupancy) noexcept {
+  static const int forced = [] {
+    const char* e = std::getenv("MBUFO_MTP_RETRY");
+    return e != nullptr && e[0] != '\0' ? std::min(std::atoi(e), 64) : -1;
+  }();
+  if (forced >= 0)
+    return static_cast<std::uint32_t>(forced);
+  return occupancy <= 4 ? 2U : 64U;
+}
+[[nodiscard]] inline float MtpBreakEvenBias(std::uint32_t occupancy) noexcept {
+  static const float forced = [] {
+    const char* e = std::getenv("MBUFO_MTP_BIAS");
+    return e != nullptr && e[0] != '\0' ? std::strtof(e, nullptr) : -1.0F;
+  }();
+  if (forced > 0.0F)
+    return forced;
+  return occupancy <= 4 ? 0.90F : 1.0F;
+}
+
 struct MtpLengthState {
   std::array<float, kMaxMtpDraftTokens> successes;
   std::array<float, kMaxMtpDraftTokens> failures;
@@ -52,10 +95,12 @@ struct MtpLengthState {
 // and a fully accepted, budget-limited chain are censored observations.
 class MtpLengthController {
 public:
-  explicit MtpLengthController(std::uint32_t limit,
-                               std::uint32_t concurrency = 1)
+  explicit MtpLengthController(
+      std::uint32_t limit, std::uint32_t concurrency = 1,
+      MtpCostProfile profile = MtpCostProfile::kFlashNext)
       : limit_(std::clamp(limit, 1U, kMaxMtpDraftTokens)),
-        concurrency_(std::clamp(concurrency, 1U, 8U)) {
+        concurrency_(std::clamp(concurrency, 1U, 8U)),
+        profile_(profile) {
     Reset();
   }
 
@@ -65,6 +110,8 @@ public:
       std::uint32_t budget, std::uint32_t context = 0,
       std::uint32_t concurrency = 0) const noexcept {
     const auto cap = std::min(budget, limit_);
+    if (MtpForcedWidth() >= 0)
+      return std::min<std::uint32_t>(cap, MtpForcedWidth());
     if (cap == 0 || state_.retry_tokens != 0) {
       return 0;
     }
@@ -112,7 +159,8 @@ public:
     if (accepted < drafted)
       state_.failed_depths |= 1U << accepted;
     if (BestLength(limit_, context, concurrency) == 0)
-      state_.retry_tokens = 16;
+      state_.retry_tokens = MtpRetryTokens(
+          concurrency == 0 ? concurrency_ : concurrency);
   }
 
   void ObserveArToken() noexcept {
@@ -133,7 +181,7 @@ public:
   [[nodiscard]] MtpLengthState State() const noexcept { return state_; }
 
   [[nodiscard]] bool Restore(const MtpLengthState& state) noexcept {
-    if (state.retry_tokens > 16 || state.probe_depth > limit_ ||
+    if (state.retry_tokens > 64 || state.probe_depth > limit_ ||
         state.explored_depth > limit_ || state.probe_delay > 16 ||
         state.failed_depths >= (1U << limit_))
       return false;
@@ -161,10 +209,13 @@ private:
       std::uint32_t cap, std::uint32_t context,
       std::uint32_t concurrency) const noexcept {
     const auto costs =
-        MtpCycleCosts(context, concurrency == 0 ? concurrency_ : concurrency);
+        MtpCycleCosts(context, concurrency == 0 ? concurrency_ : concurrency,
+                      profile_);
     float survival = 1.0F;
     float expected_tokens = 1.0F;  // The sampled target anchor.
-    float best_score = 1.0F;       // Ordinary target decoding.
+    // Ordinary target decoding.
+    float best_score =
+        MtpBreakEvenBias(concurrency == 0 ? concurrency_ : concurrency);
     std::uint32_t best = 0;
     for (std::uint32_t length = 1; length <= cap; ++length) {
       const auto depth = length - 1;
@@ -186,6 +237,7 @@ private:
 
   std::uint32_t limit_;
   std::uint32_t concurrency_;
+  MtpCostProfile profile_;
   MtpLengthState state_{};
 };
 
@@ -195,6 +247,8 @@ private:
 // the deterministic per-session policy to preserve seeded replay.
 class MtpBatchController {
 public:
+  void SetProfile(MtpCostProfile profile) noexcept { profile_ = profile; }
+
   struct Row {
     const MtpLengthController* acceptance;
     std::uint32_t budget;
@@ -210,6 +264,8 @@ public:
       cap = std::min(cap, row.budget);
     if (cap == 0)
       return 0;
+    if (MtpForcedWidth() >= 0)
+      return std::min<std::uint32_t>(cap, MtpForcedWidth());
     // Periodic headless cycles measure the actual AR alternative, including
     // predictor catch-up. The next cycle can then resume speculation.
     const bool stable = last_concurrency_ == rows.size() &&
@@ -222,7 +278,7 @@ public:
     // and the first usable sample can still contain lazy allocation work.
     if (stable && cell.samples[0] != 0 && cell.samples[1] < 2)
       return 1;
-    auto costs = MtpCycleCosts(context, rows.size());
+    auto costs = MtpCycleCosts(context, rows.size(), profile_);
     const float scale = cell.samples[0] ? cell.ms[0] / costs[0] : 1.0F;
     for (unsigned width = 0; width <= cap; ++width)
       costs[width] =
@@ -311,6 +367,7 @@ private:
                       std::uint32_t context) const noexcept {
     return cells_[concurrency - 1][ContextBin(context)];
   }
+  MtpCostProfile profile_{MtpCostProfile::kFlashNext};
   std::array<std::array<Cell, 8>, 8> cells_{};
   std::size_t last_concurrency_{0};
   unsigned last_context_bin_{0};

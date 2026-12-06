@@ -361,6 +361,9 @@ bool Model::KvValue4Bit() const noexcept {
   return options_.kv_cache_quant == "q8" && value != nullptr &&
          *value != '\0' && *value != '0';
 }
+MtpCostProfile Model::MtpProfile() const noexcept {
+  return MtpCostProfileFor(weights_->config.hidden_size);
+}
 bool Model::HasMtp() const noexcept {
   return device_->has_mtp();
 }
@@ -426,7 +429,7 @@ Session::Session(std::shared_ptr<Model> model,
     : model_(std::move(model)),
       session_(std::move(session)),
       draft_length_(model_->options_.max_draft_tokens,
-                    model_->DecodeConcurrency()),
+                    model_->DecodeConcurrency(), model_->MtpProfile()),
       draft_vocab_(kMtpDraftExtraRows - model_->draft_specials_) {
   logits_.resize(model_->VocabSize());
 }
@@ -2065,6 +2068,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
                      (cap != 0)};
       batch_context = std::max(batch_context, r.session->Position());
     }
+    policy.SetProfile(requests.front().session->model_->MtpProfile());
     batch_drafts =
         policy.Choose(std::span(rows).first(requests.size()), batch_context);
   }
@@ -2381,6 +2385,7 @@ bool Session::MixedBatchImpl(std::span<const DecodeRequest> requests,
                      (cap != 0)};
       batch_context = std::max(batch_context, r.session->Position());
     }
+    policy.SetProfile(requests.front().session->model_->MtpProfile());
     batch_drafts =
         policy.Choose(std::span(rows).first(requests.size()), batch_context);
   }

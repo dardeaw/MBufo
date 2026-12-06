@@ -97,6 +97,7 @@ public:
     return options_.max_context;
   }
   [[nodiscard]] bool HasMtp() const noexcept;
+  [[nodiscard]] MtpCostProfile MtpProfile() const noexcept;
   [[nodiscard]] bool HasDflash2() const noexcept;
   [[nodiscard]] std::uint32_t DecodeConcurrency() const noexcept {
     return options_.decode_concurrency;
