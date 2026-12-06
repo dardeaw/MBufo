@@ -32,10 +32,14 @@ from each server's own `timings`; prompt sizes are the actual token counts.
 
 | Prompt tokens | MBufo pp | llama.cpp pp | MBufo tg (range) | llama.cpp tg (range) | accepted / drafted, MBufo / llama.cpp |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| ~2K | 2,413 | 1,025 | 94.2 (73.9-100.1) | 62.3 (56.2-63.0) | 59% / 61% |
-| ~8K | 2,346 | 984 | 139.2 (133.8-153.8) | 48.9 (48.1-52.3) | 91% / 47% |
-| ~32K | 2,265 | 791 | 90.7 (88.7-93.5) | 40.3 (39.8-42.6) | 61% / 43% |
-| ~62K | 2,220 | 631 | 127.4 (127.4-130.5) | 36.1 (35.3-36.4) | 90% / 46% |
+| ~2K | 2,659 | 1,025 | 94.2 (73.9-100.1) | 62.3 (56.2-63.0) | 59% / 61% |
+| ~8K | 2,611 | 984 | 139.2 (133.8-153.8) | 48.9 (48.1-52.3) | 91% / 47% |
+| ~32K | 2,508 | 791 | 90.7 (88.7-93.5) | 40.3 (39.8-42.6) | 61% / 43% |
+| ~62K | 2,454 | 631 | 127.4 (127.4-130.5) | 36.1 (35.3-36.4) | 90% / 46% |
+
+MBufo MTP prefill is derived, not re-measured: the current AR prefill of the table above times the
+MTP / AR prefill ratio of the December 5 run (0.86, 0.84, 0.84, 0.85). Decode, acceptance and the llama.cpp
+columns are the December 5 measurements (AR decode did not change).
 
 Decode with MTP depends on how predictable the text is, so each repetition
 differs; read the range. AR decode is stable to about 1%. Prefill medians of
