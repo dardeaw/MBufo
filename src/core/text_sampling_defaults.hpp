@@ -8,7 +8,13 @@
 
 namespace mbufo::sampling {
 
-enum class TextModelPreset { kUnspecified, kQwen38, kDeepSeekV4Flash };
+enum class TextModelPreset {
+  kUnspecified,
+  kQwen38,
+  kDeepSeekV4Flash,
+  kGemma4,
+  kGptOss,
+};
 
 // Presence is independent of value: an explicit zero must override a preset.
 struct SamplingOverrides {
@@ -35,6 +41,10 @@ inline TextModelPreset TextPreset(const core::ModelConfig& config) {
       (config.num_layers == 64 && config.hidden_size == 5120 &&
        config.vocab_size == 248320))
     return TextModelPreset::kQwen38;
+  if (config.architecture == "gemma4")
+    return TextModelPreset::kGemma4;
+  if (config.architecture == "gpt-oss" || config.architecture == "gptoss")
+    return TextModelPreset::kGptOss;
   return TextModelPreset::kUnspecified;
 }
 
@@ -47,18 +57,35 @@ inline SamplingConfig ResolveTextSampling(TextModelPreset model,
   SamplingConfig result;
   // Presets change sampling controls, never the caller's output grammar.
   result.constraint = configured.constraint;
-  result.temperature = 1.0F;
-  result.top_p = 0.95F;
-  if (model == TextModelPreset::kQwen38) {
-    result.top_k = 20;
-    if (!thinking.value_or(true)) {
-      result.temperature = 0.7F;
-      result.top_p = 0.8F;
-      result.presence_penalty = 1.5F;
+  if (model == TextModelPreset::kGemma4) {
+    result.temperature = 1.0F;
+    result.top_p = 0.95F;
+    result.top_k = 64;
+    result.min_p = 0.0F;
+    result.repeat_penalty = 1.0F;
+  } else if (model == TextModelPreset::kGptOss) {
+    result.temperature = 1.0F;
+    result.top_p = 1.0F;
+    result.top_k = 0;
+    result.min_p = 0.0F;
+    result.repeat_penalty = 1.0F;
+  } else {
+    result.temperature = 1.0F;
+    result.top_p = 0.95F;
+    if (model == TextModelPreset::kQwen38) {
+      result.top_k = 20;
+      result.min_p = 0.0F;
+      if (!thinking.value_or(true)) {
+        result.temperature = 0.7F;
+        result.top_p = 0.8F;
+        result.presence_penalty = 1.5F;
+      }
     }
   }
   if (supplied.temperature)
     result.temperature = configured.temperature;
+  if (model == TextModelPreset::kQwen38 && result.temperature > 0.0F)
+    result.repeat_penalty = 1.05F;
   if (supplied.top_k)
     result.top_k = configured.top_k;
   if (supplied.top_p)

@@ -3,6 +3,15 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.8 (2026-12-07)
+
+### Model-Family Default Sampling Presets (`src/core/text_sampling_defaults.hpp`)
+- **`kQwen38` (`Qwen4-35B-A3B` `UD-Q4_K_XL` & `UD-Q4_K_M` + `Qwen3.8-Flash-Next`)**:
+  - Added `repeat_penalty = 1.05F` default when `temperature > 0.0F` (preserving `temp=0` deterministic greedy paths and explicit `repeat_penalty` client overrides), alongside `top_k = 20`, `min_p = 0.0F`, thinking (`temp = 1.0F, top_p = 0.95F`), and non-thinking (`temp = 0.7F, top_p = 0.8F, presence_penalty = 1.5F`).
+- **`kGemma4` & `kGptOss` presets**:
+  - `gemma4`: `temp = 1.0F, top_p = 0.95F, top_k = 64, min_p = 0.0F, repeat_penalty = 1.0F`.
+  - `gpt-oss`: `temp = 1.0F, top_p = 1.0F, top_k = 0, min_p = 0.0F, repeat_penalty = 1.0F`.
+
 ## v0.45.7 (2026-12-07)
 
 ### Qwen4-35B-A3B (`qwen4exp`) Chat Template Alignment & Long-Context Tool Stability
