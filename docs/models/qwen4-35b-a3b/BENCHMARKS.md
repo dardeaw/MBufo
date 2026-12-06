@@ -109,31 +109,30 @@ Total tokens/s over HTTP against `mbufo serve --sessions 8 --think off --kv-quan
 unique `[id=...]` prefix (no prompt cache hit), 8 different prompts, mean of 3 rounds of C simultaneous
 requests, short contexts. `prose` is `temperature 0.4` (sampled: the per-session speculation controller),
 `code` is `temperature 0` (greedy: the batch controller). AR is `--speculative off`, MTP is the Q8_0
-sidecar, DFlash2 is the Q4_K_M drafter. "before" is the previous release's draft policy on the same
-build and prompts (MTP before at C1 not measured). Accept is accepted / drafted tokens. Driver:
+sidecar, DFlash2 is the Q4_K_M drafter. Accept is accepted / drafted tokens. Driver:
 `tools/bench/mtp_conc.py`. Total tok/s is the metric to read: per-stream speed is total / C.
 
 **prose, temperature 0.4 (sampled)**
 
-| Concurrency | AR | MTP before | MTP now (accept) | DFlash2 before | DFlash2 now (accept) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| C=1 | 62.9 | - | 77.6 (56%) | 83.9 | **79.1** (45%) |
-| C=2 | 90.4 | 95.5 | **104.4** (59%) | 80.2 | 90.6 (plain decode) |
-| C=3 | 112.8 | 111.1 | **117.8** (56%) | 81.9 | 112.4 (plain decode) |
-| C=4 | 128.5 | 125.3 | 122.4 (60%) | 85.9 | **128.7** (plain decode) |
-| C=6 | 149.1 | 139.5 | 145.6 (55%) | 95.2 | **150.0** (plain decode) |
-| C=8 | 163.2 | 141.6 | 156.4 (55%) | 100.2 | **164.3** (plain decode) |
+| Concurrency | AR | MTP (accept) | DFlash2 (accept) |
+| ---: | ---: | ---: | ---: |
+| C=1 | 62.9 | 77.6 (56%) | **79.1** (45%) |
+| C=2 | 90.4 | **104.4** (59%) | 90.6 (plain decode) |
+| C=3 | 112.8 | **117.8** (56%) | 112.4 (plain decode) |
+| C=4 | 128.5 | 122.4 (60%) | **128.7** (plain decode) |
+| C=6 | 149.1 | 145.6 (55%) | **150.0** (plain decode) |
+| C=8 | 163.2 | 156.4 (55%) | **164.3** (plain decode) |
 
 **code, temperature 0 (greedy)**
 
-| Concurrency | AR | MTP before | MTP now (accept) | DFlash2 before | DFlash2 now (accept) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| C=1 | 63.1 | - | **85.5** (73%) | 79.1 | 79.4 (63%) |
-| C=2 | 90.7 | 112.6 | **116.1** (79%) | 97.3 | 90.6 (plain decode) |
-| C=3 | 112.6 | 133.3 | **138.4** (83%) | 101.5 | 112.7 (plain decode) |
-| C=4 | 129.5 | 149.9 | **152.6** (81%) | 115.4 | 130.0 (plain decode) |
-| C=6 | 151.0 | 147.9 | **153.1** (84%) | 134.0 | 152.2 (plain decode) |
-| C=8 | 165.0 | 161.7 | **167.7** (81%) | 140.3 | 165.8 (plain decode) |
+| Concurrency | AR | MTP (accept) | DFlash2 (accept) |
+| ---: | ---: | ---: | ---: |
+| C=1 | 63.1 | **85.5** (73%) | 79.4 (63%) |
+| C=2 | 90.7 | **116.1** (79%) | 90.6 (plain decode) |
+| C=3 | 112.6 | **138.4** (83%) | 112.7 (plain decode) |
+| C=4 | 129.5 | **152.6** (81%) | 130.0 (plain decode) |
+| C=6 | 151.0 | **153.1** (84%) | 152.2 (plain decode) |
+| C=8 | 165.0 | **167.7** (81%) | 165.8 (plain decode) |
 
 What the numbers say:
 
@@ -149,8 +148,8 @@ What the numbers say:
   conditions on the verify pass's hidden features, which are only faithful for one session on the C1-exact
   routes; grouping the verify rows into 8-row groups gave back 41-45 %, but then the experts are restreamed per
   session and nothing beats AR by more than 5 %. A cohort of two or more sessions therefore decodes plainly and
-  skips the drafter (`MBUFO_D2_ROW_BUDGET=N` shares N rows per cohort instead), so C2..C8 equal AR. The
-  numbers of this table before this change were 80 / 86 / 100 tok/s on prose at C2 / C4 / C8.
+  skips the drafter (`MBUFO_D2_ROW_BUDGET=N` shares N rows per cohort instead), so C2..C8 equal AR; a single
+  stream keeps DFlash2.
 - Sweep behind the MTP policy (forced width, `MBUFO_MTP_FORCE_WIDTH`): one draft is the best width at every C >= 2;
   two or more lose (code C4: 129 AR, 157 / 119 / 104 tok/s at 1 / 2 / 3 drafts).
 
