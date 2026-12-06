@@ -62,11 +62,16 @@ server defaults, median of 3 after a warm-up.
 
 | Scenario | Q4_K_XL tg | Q4_K_M tg |
 | --- | ---: | ---: |
-| Prose (temp 0.4) | 87.1 | 85.2 |
-| Fibonacci (temp 0.4) | 102.5 | 105.7 |
-| JSON constraints (temp 0) | 105.7 | 82.0 |
-| Greedy code /128 (temp 0) | 116.8 | 83.9 |
-| Repetitive /256 (temp 0) | 69.1 | 155.6 |
+| Prose (temp 0.4) | 87.1 | 81.0 |
+| Fibonacci (temp 0.4) | 102.5 | 105.0 |
+| JSON constraints (temp 0) | 105.7 | 110.0 |
+| Greedy code /128 (temp 0) | 116.8 | 103.8 |
+| Repetitive /256 (temp 0) | 69.1 | 218.5 |
+
+Note on `UD-Q4_K_XL` `Repetitive /256`: `decode_scenarios.py` runs with server
+defaults (`presence_penalty` 1.5), under which `UD-Q4_K_XL` stops early at ~62
+tokens (DFlash2 acceptance `0.486`, `69.1-69.6 tok/s`), whereas `UD-Q4_K_M`
+emits the full 256 tokens (`0.989` acceptance, `218.5 tok/s`).
 
 Artifacts: `artifacts/readme-prefill-*.json`, `artifacts/readme-decode-*.json`.
 The 128K and 250K prompts wrap the 80K-word corpus, so their text repeats; only
@@ -97,8 +102,22 @@ Greedy outputs of AR and MTP agree for the first lines and then diverge at a
 near-tie (different batch shapes round differently); exact token equality is
 not claimed.
 
+## Multi-stream concurrency C1..C8 (December 6, UD-Q4_K_M, Q8 KV, AR)
+
+HTTP concurrency against `mbufo serve --sessions 8 --think off --kv-quant q8 -c 65536`
+(`temperature 0`, `presence_penalty 0`, `ignore_eos: true`, 128 generated tokens per
+request, unique request prefixes so `cache_n = 0`).
+
+| Concurrency | Wall time (s) | Total gen (tok) | Wall total tok/s | Wall per-session tok/s | Server decode avg (tok/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| C=1 | 2.15 | 128 | 59.6 | 59.6 | 64.7 |
+| C=2 | 3.17 | 256 | 80.7 | 40.4 | 45.3 |
+| C=4 | 4.58 | 512 | 111.8 | 28.0 | 33.3 |
+| C=6 | 5.96 | 768 | 128.9 | 21.5 | 26.6 |
+| C=8 | 7.20 | 1,024 | 142.2 | 17.8 | 22.9 |
+
 ## TODO
 
 - [ ] Q4_K_XL llama.cpp comparison beyond the 2K row; numerical parity (QUALITY.md).
 - [ ] Code and repetition decode workloads per mode.
-- [ ] Concurrency (C2/C4) once single-user cells are final.
+- [x] Concurrency (C1..C8) on `UD-Q4_K_M` (AR, Q8 KV).

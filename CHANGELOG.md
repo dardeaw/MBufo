@@ -3,6 +3,21 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.5 (2026-12-06)
+
+### Qwen4-35B-A3B (`qwen38_flash_next`) Correctness & Performance
+- **Fix `Q4_0` MoE prefill corruption & quantization bias (`UD-Q4_K_M`)**:
+  - Removed `GgmlType::kQ4_0` from `paired_gate_type` / `RoutedGatedF16Gemm` (`kPair=true`) in `executor.cpp`, which previously left `own_scale` uninitialized and mis-decoded `Q4_0` nibbles on layers 0-7 (`IQ4_XS` converted to `Q4_0`); unpaired `Q5_K` down projections now use `down_tile_rows = 48` with matching `gate_tile_rows`.
+  - Fixed double-rounding bias in `CopyConvertedQ4_0` (`device_model.cpp`: `std::lround(x * id + 8.5F)` -> `static_cast<int>(x * id + 8.5F)`).
+  - `UD-Q4_K_M` now passes `tool_ladder.py` (`0..32K`) **15/15** (AR, DFlash2, and live `:8741` MTP + Q4 KV) and `--validate-prefill 128` (`cosine=0.99`, `rmse=0.50`), alongside `UD-Q4_K_XL` (**15/15**).
+  - Post-fix `UD-Q4_K_M` DFlash2 decode (F16 KV): prose **81.0**, fibonacci **105.0**, JSON **110.0**, greedy code **103.8**, repetitive **218.5** tok/s (`0.989` acceptance).
+- **Prefill & DFlash2 throughput**:
+  - Added `Q6_K` WMMA routed MoE, wired `F16`/`BF16` dense WMMA, and reduced `HcCombine` VGPR pressure (3,290 tok/s `pp2048` on `UD-Q4_K_M`, 3,234 tok/s on `UD-Q4_K_XL` in `mbufo bench`; HTTP 2K-250K ladders 3,074 -> 2,599 tok/s).
+  - Ported DFlash2 speculative decoding (`--speculative dflash2 --dflash-model`) for `Qwen4-35B-A3B`.
+- **Benchmarks & Docs**:
+  - Added `C1..C8` HTTP concurrency benchmarks (`UD-Q4_K_M`, AR, Q8 KV, `--sessions 8`: wall **59.6 -> 142.2 tok/s** from C=1 to C=8; server decode avg **64.7 -> 22.9 tok/s** per session).
+  - Refreshed `README.md`, `README.zh-Hant.md`, `README.zh-CN.md`, and `docs/models/qwen4-35b-a3b/BENCHMARKS.md` with Qwen4 single-stream, llama.cpp comparison, and concurrency tables.
+
 ## v0.45.4 (2026-12-05)
 
 ### MTP for sampled and penalised requests (Flash-Next / Qwen4)
