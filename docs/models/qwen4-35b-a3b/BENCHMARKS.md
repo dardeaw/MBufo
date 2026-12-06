@@ -102,33 +102,19 @@ Greedy outputs of AR and MTP agree for the first lines and then diverge at a
 near-tie (different batch shapes round differently); exact token equality is
 not claimed.
 
-## Multi-stream concurrency C1..C8 (December 6, UD-Q4_K_M, Q8 KV, AR)
+## Multi-stream concurrency C1..C8 (December 6, UD-Q4_K_M, F16 KV, matched `prose` chat)
 
-HTTP concurrency against `mbufo serve --sessions 8 --think off --kv-quant q8 -c 65536`
-(`temperature 0`, `presence_penalty 0`, `ignore_eos: true`, 128 generated tokens per
-request, unique request prefixes so `cache_n = 0`).
+HTTP concurrency against `mbufo serve --sessions 8 --think off --kv-quant f16 -c 65536`
+using the same `/v1/chat/completions` `prose` scenario as the single-stream table
+(`temperature 0.4`, `128` tokens, unique `[id=...]` prefix so `cache_n = 0`).
 
-| Concurrency | Wall time (s) | Total gen (tok) | Wall total tok/s | Wall per-session tok/s | Server decode avg (tok/s) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| C=1 | 2.15 | 128 | 59.6 | 59.6 | 64.7 |
-| C=2 | 3.17 | 256 | 80.7 | 40.4 | 45.3 |
-| C=4 | 4.58 | 512 | 111.8 | 28.0 | 33.3 |
-| C=6 | 5.96 | 768 | 128.9 | 21.5 | 26.6 |
-| C=8 | 7.20 | 1,024 | 142.2 | 17.8 | 22.9 |
-
-## Multi-stream concurrency C1..C8 with DFlash2 (December 6, Q8 KV)
-
-HTTP concurrency against `mbufo serve --sessions 8 --speculative dflash2 --think off --kv-quant q8 -c 65536`
-(`temperature 0`, `presence_penalty 0`, `ignore_eos: true`, 128 generated tokens per request,
-278-token unique prompt per request so `cache_n = 0`).
-
-| Concurrency | UD-Q4_K_M wall total (tok/s) | UD-Q4_K_M per-sess | UD-Q4_K_XL wall total (tok/s) | UD-Q4_K_XL per-sess |
-| ---: | ---: | ---: | ---: | ---: |
-| C=1 | 72.0 | 72.0 | 68.6 | 68.6 |
-| C=2 | 81.0 | 40.5 | 94.3 | 47.1 |
-| C=4 | 103.2 | 25.8 | 100.1 | 25.0 |
-| C=6 | 118.8 | 19.8 | 114.6 | 19.1 |
-| C=8 | 129.4 | 16.2 | 121.1 | 15.1 |
+| Concurrency | AR total / per-sess (`server_tg_avg`) | MTP total / per-sess (`server_tg_avg`) | DFlash2 total / per-sess (`server_tg_avg`) |
+| ---: | ---: | ---: | ---: |
+| C=1 | 62.2 / 62.2 (`64.9`) | 80.7 / 80.7 (`85.3`) | **85.4** / 85.4 (`90.4`) |
+| C=2 | 87.2 / 43.6 (`46.8`) | **98.2** / 49.1 (`53.6`) | 82.9 / 41.5 (`50.4`) |
+| C=4 | **130.8** / 32.7 (`37.0`) | 125.8 / 31.5 (`36.5`) | 87.1 / 21.8 (`26.5`) |
+| C=6 | **154.9** / 25.8 (`30.2`) | 144.9 / 24.2 (`28.4`) | 86.7 / 14.4 (`18.1`) |
+| C=8 | **169.0** / 21.1 (`25.4`) | 148.0 / 18.5 (`21.8`) | 89.6 / 11.2 (`13.1`) |
 
 ## TODO
 

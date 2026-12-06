@@ -297,20 +297,18 @@ def run_bench(args: argparse.Namespace, base_url: str | None, model_id: str | No
 
     if base_url and model_id and args.concurrency:
         levels = [int(x) for x in args.concurrency.split(",") if x.strip()]
-        filler = "In distributed systems, consistency models trade latency for guarantees. " * 24
+        scen_prompt, scen_extra, scen_n = DECODE_SCENARIOS[args.conc_scenario]
 
         def one(tag: str) -> tuple[int, float]:
-            d = http_json(
-                base_url + "/v1/completions",
+            body = dict(
                 {
                     "model": model_id,
-                    "prompt": f"Request {tag}: {filler}\nSummarize the trade-off:",
-                    "max_tokens": 128,
-                    "temperature": 0.0,
-                    "presence_penalty": 0.0,
-                    "ignore_eos": True,
+                    "messages": [{"role": "user", "content": f"[id={tag}] {scen_prompt}"}],
+                    "max_tokens": scen_n,
                 },
+                **scen_extra,
             )
+            d = http_json(base_url + "/v1/chat/completions", body)
             tm = d["timings"]
             return int(tm["predicted_n"]), float(tm["predicted_per_second"])
 
@@ -365,6 +363,7 @@ def main() -> int:
     ap.add_argument("--decode-scenarios", action="store_true", help="Run 5 HTTP chat decode scenarios")
     ap.add_argument("--scenario-reps", type=int, default=3)
     ap.add_argument("--concurrency", default="", help="Optional HTTP concurrency levels, e.g. 1,2,4,6,8")
+    ap.add_argument("--conc-scenario", default="prose", choices=list(DECODE_SCENARIOS.keys()), help="Chat scenario for concurrency test (matches single-stream)")
     ap.add_argument("--out", help="Optional JSON summary output path")
     args = ap.parse_args()
 
