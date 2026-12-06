@@ -217,7 +217,7 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 | 模型 | 參數量 | 投機草稿支援 | 特性與架構亮點 |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next**（主力） | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL、Blocked-Q8 KV |
-| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP / DFlash2 | `qwen4exp`（融合 QKV/gate、beta/alpha、HC down_inject）、UD-Q4_K_XL / UD-Q4_K_M + BF16 視覺、Blocked-Q8 KV |
+| **Qwen4 35B-A3B**（實驗性） | 35B-A3B MoE | MTP / DFlash2 | `qwen4exp`（融合 QKV/gate、beta/alpha、HC down_inject）、UD-Q4_K_XL / UD-Q4_K_M + BF16 視覺、Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (含 Q8) | 支援 Dense 與 MoE 路徑，推薦 UD-Q4_K_XL |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 鏡像) | 具備原生 Tool 支援，SWA 共用 Q8 |
 | **Gemma 4 E4B / E2B** | 4B / 2B 有效參數（逐層嵌入） | — | Q4_0 QAT；PLE（Q6_K gather）、共用 KV 層、WMMA 大 head prefill |
@@ -376,6 +376,8 @@ curl http://localhost:8741/admin/eject -H "Content-Type: application/json" -d '{
 ---
 
 ## 效能基準（gfx1151 Strix Halo）
+
+對外口徑與模式聲明：[docs/PUBLIC_CLAIMS.md](docs/PUBLIC_CLAIMS.md)（`Qwen4-35B-A3B` 目前為 **實驗性 / experimental** 狀態）。
 
 測試條件（本版本重新測量，經 HTTP 服務）：冷啟動 KV（每請求獨立 Prompt）、關閉思考模式、F16 KV、單會話 `-j 1`、上下文 262,144。27B 採用 DFlash2 投機解碼，Flash-Next 採用 MTP 投機解碼。Prefill 為服務端回報的提示處理速率；Decode 為 128 至 256 token 生成三次的中位數，會隨草稿接受率波動。
 

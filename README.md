@@ -220,7 +220,7 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | Model | Parameters | Speculative Draft | Architecture Highlights |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next** (Primary) | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL, Blocked-Q8 KV |
-| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP / DFlash2 (optional sidecar) | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_XL / UD-Q4_K_M + BF16 Vision, Blocked-Q8 KV |
+| **Qwen4 35B-A3B** (experimental) | 35B-A3B MoE | MTP / DFlash2 (optional sidecar) | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_XL / UD-Q4_K_M + BF16 Vision, Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (inc. Q8) | Dense + MoE paths; UD-Q4_K_XL recommended |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 mirror) | Native tool use, SWA shared Q8 layers |
 | **Gemma 4 E4B / E2B** | 4B / 2B effective (per-layer embeddings) | — | Q4_0 QAT; PLE (Q6_K gather), shared-KV layers, 8 heads x d256/d512, WMMA large-head prefill |
@@ -379,6 +379,8 @@ MBufo is fully compatible with OpenAI SDKs, Open WebUI, and VS Code extensions. 
 ---
 
 ## Benchmarks (gfx1151 Strix Halo)
+
+Public claim scope and exact modes: [docs/PUBLIC_CLAIMS.md](docs/PUBLIC_CLAIMS.md) (`Qwen4-35B-A3B` is currently **experimental**).
 
 Conditions (re-measured for this release, through the HTTP server): cold KV (unique prompt per request), `think` disabled, F16 KV, one session (`-j 1`), context 262,144. Speculative engines: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP. Prefill is the server-reported prompt rate; decode is the median of three runs of a 128 to 256-token completion, so it moves with draft acceptance.
 
