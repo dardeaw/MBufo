@@ -14,6 +14,9 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 - **Prefill & DFlash2 throughput**:
   - Added `Q6_K` WMMA routed MoE, wired `F16`/`BF16` dense WMMA, and reduced `HcCombine` VGPR pressure (3,290 tok/s `pp2048` on `UD-Q4_K_M`, 3,234 tok/s on `UD-Q4_K_XL` in `mbufo bench`; HTTP 2K-250K ladders 3,074 -> 2,599 tok/s).
   - Ported DFlash2 speculative decoding (`--speculative dflash2 --dflash-model`) for `Qwen4-35B-A3B`.
+- **Fix DFlash2 high-concurrency GPU page fault (`C>=4`)**:
+  - Clamped `bi == 0x7fffffff` fallback in `k_top16_of_list` and added `n_vocab` bounds guard in `DequantRows256` / `k_dequant256` (`dflash2.hip`, `dflash2.cpp`), preventing `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` under multi-stream DFlash2 (`C=4..8`).
+  - Added DFlash2 `C1..C8` concurrency (`UD-Q4_K_M`: `72.0 -> 129.4` tok/s; `UD-Q4_K_XL`: `68.6 -> 121.1` tok/s) and generic `tools/bench/verify_suite.py` (5-in-1 numeric, semantic, tools no-op, tool ladder, and configurable PP ladder + concurrency).
 - **Benchmarks & Docs**:
   - Added `C1..C8` HTTP concurrency benchmarks (`UD-Q4_K_M`, AR, Q8 KV, `--sessions 8`: wall **59.6 -> 142.2 tok/s** from C=1 to C=8; server decode avg **64.7 -> 22.9 tok/s** per session).
   - Refreshed `README.md`, `README.zh-Hant.md`, `README.zh-CN.md`, and `docs/models/qwen4-35b-a3b/BENCHMARKS.md` with Qwen4 single-stream, llama.cpp comparison, and concurrency tables.

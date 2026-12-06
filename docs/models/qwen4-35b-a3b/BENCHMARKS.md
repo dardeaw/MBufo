@@ -116,6 +116,20 @@ request, unique request prefixes so `cache_n = 0`).
 | C=6 | 5.96 | 768 | 128.9 | 21.5 | 26.6 |
 | C=8 | 7.20 | 1,024 | 142.2 | 17.8 | 22.9 |
 
+## Multi-stream concurrency C1..C8 with DFlash2 (December 6, Q8 KV)
+
+HTTP concurrency against `mbufo serve --sessions 8 --speculative dflash2 --think off --kv-quant q8 -c 65536`
+(`temperature 0`, `presence_penalty 0`, `ignore_eos: true`, 128 generated tokens per request,
+278-token unique prompt per request so `cache_n = 0`).
+
+| Concurrency | UD-Q4_K_M wall total (tok/s) | UD-Q4_K_M per-sess | UD-Q4_K_XL wall total (tok/s) | UD-Q4_K_XL per-sess |
+| ---: | ---: | ---: | ---: | ---: |
+| C=1 | 72.0 | 72.0 | 68.6 | 68.6 |
+| C=2 | 81.0 | 40.5 | 94.3 | 47.1 |
+| C=4 | 103.2 | 25.8 | 100.1 | 25.0 |
+| C=6 | 118.8 | 19.8 | 114.6 | 19.1 |
+| C=8 | 129.4 | 16.2 | 121.1 | 15.1 |
+
 ## TODO
 
 - [ ] Q4_K_XL llama.cpp comparison beyond the 2K row; numerical parity (QUALITY.md).

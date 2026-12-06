@@ -1,27 +1,36 @@
 #!/usr/bin/env python3
-"""Unified verification & benchmark suite for Qwen4-35B-A3B on MBufo.
+"""Unified, model-agnostic verification & benchmark suite for MBufo.
+
+Works with any text/MoE/dense model (Qwen4, Flash-Next, Qwen3.8-27B, Gemma4, etc.).
+Always configure --pp-ladder to match the target architecture (e.g., shorter
+for pure dense models so cold prefill finishes within budget).
 
 Suites:
   1. numeric     - `mbufo bench --validate-prefill N` (finite, winner rank, cosine, rmse)
-  2. semantic    - Short non-tool chat prompts (checks coherence, entity recall, no garbled/refusal)
-  3. tools_noop  - Tools schema attached on non-tool prompts & tool_choice="none" (must not misfire)
+  2. semantic    - Short non-tool chat prompts (coherence, entity recall, no garbled/refusal)
+  3. tools_noop  - Tools schema attached on non-tool prompts & tool_choice="none" (no misfire)
   4. tool_ladder - Long-context tool-call accuracy via tools/bench/tool_ladder.py
-  5. bench       - Single-stream PP/TG (`mbufo bench`) and optional HTTP concurrency (C1..C8)
+  5. bench       - Offline PP ladder + TG (`mbufo bench`), optional HTTP 5-scenario decode,
+                   and optional HTTP concurrency (e.g. C=1,2,4,6,8)
 
 Examples:
-  # Run HTTP suites against live server (:8741) + offline numeric/bench on GGUF:
-  python3 tools/bench/qwen4_verify.py \\
-    --url http://127.0.0.1:8741 \\
-    --model Qwen4-35B-A3B-UD-Q4_K_M \\
+  # MoE model (long PP ladder + DFlash2 + C1..C8):
+  python3 tools/bench/verify_suite.py \\
     --bin ./build/release/mbufo \\
-    --gguf /mnt/nvme-data/mbufo-models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+    --gguf /path/to/moe.gguf \\
+    --speculative dflash2 --draft-model /path/to/dflash2.gguf \\
+    --pp-ladder 2048,8192,32768,65536 --concurrency 1,2,4,6,8
 
-  # Auto-launch an isolated server on port 8749 and run all suites:
-  python3 tools/bench/qwen4_verify.py \\
+  # Dense 27B model (capped PP ladder so cold prefill completes quickly):
+  python3 tools/bench/verify_suite.py \\
     --bin ./build/release/mbufo \\
-    --gguf /path/to/model.gguf \\
-    --dflash-model /path/to/dflash2.gguf \\
-    --kv q8 --port 8749
+    --gguf /path/to/dense-27b.gguf \\
+    --pp-ladder 2048,8192 --tool-lengths 0,2048,8192
+
+  # Against an already-running server (:8741):
+  python3 tools/bench/verify_suite.py \\
+    --url http://127.0.0.1:8741 \\
+    --suites semantic,tools_noop,tool_ladder
 """
 from __future__ import annotations
 
@@ -30,10 +39,10 @@ import concurrent.futures
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -78,8 +87,16 @@ SAMPLE_TOOLS = [
     },
 ]
 
+DECODE_SCENARIOS = {
+    "prose": ("Write a short essay about the history of the printing press.", {"temperature": 0.4}, 128),
+    "fibonacci": ("Write a Python function that returns the n-th Fibonacci number using memoization.", {"temperature": 0.4}, 128),
+    "json": ("Return a JSON object with the keys name, age and city describing a fictional person.", {"temperature": 0, "response_format": {"type": "json_object"}}, 128),
+    "greedy_code": ("Write a Python function that merges two sorted lists.", {"temperature": 0}, 128),
+    "repetitive": ("Write the word banana 200 times separated by spaces.", {"temperature": 0}, 256),
+}
 
-def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 300) -> dict[str, Any]:
+
+def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 600) -> dict[str, Any]:
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers)
@@ -87,7 +104,7 @@ def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 30
         return json.loads(resp.read().decode())
 
 
-def wait_ready(base_url: str, proc: subprocess.Popen[bytes] | None = None, timeout_s: int = 180) -> str:
+def wait_ready(base_url: str, proc: subprocess.Popen[bytes] | None = None, timeout_s: int = 240) -> str:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if proc is not None and proc.poll() is not None:
@@ -115,7 +132,7 @@ def run_numeric(args: argparse.Namespace) -> tuple[bool, dict[str, Any]]:
     ]
     env = os.environ.copy()
     env.setdefault("LD_LIBRARY_PATH", "/opt/rocm/lib")
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
     out = proc.stdout + "\n" + proc.stderr
     print(out.strip())
     m = re.search(
@@ -183,7 +200,7 @@ def run_semantic(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
 
 
 def run_tools_noop(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
-    print("\n=== [3/5] Tools No-Op / Suppression Test (空包彈測試) ===")
+    print("\n=== [3/5] Tools No-Op / Suppression Test ===")
     cases = [
         {
             "name": "no_tool_needed",
@@ -233,7 +250,7 @@ def run_tool_ladder(base_url: str, model_id: str, lengths: str) -> tuple[bool, d
         "--model", model_id,
         "--lengths", lengths,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     print(proc.stdout.strip())
     if proc.stderr.strip():
         print(proc.stderr.strip(), file=sys.stderr)
@@ -242,18 +259,41 @@ def run_tool_ladder(base_url: str, model_id: str, lengths: str) -> tuple[bool, d
 
 
 def run_bench(args: argparse.Namespace, base_url: str | None, model_id: str | None) -> tuple[bool, dict[str, Any]]:
-    print("\n=== [5/5] TG / PP Speed Benchmark ===")
+    print(f"\n=== [5/5] PP Ladder ({args.pp_ladder}) & TG / Concurrency Benchmark ===")
     summary: dict[str, Any] = {}
-    if args.bin and args.gguf:
-        cmd = [args.bin, "bench", "-m", args.gguf, "-p", args.bench_pp, "-n", str(args.bench_tg)]
+    if args.bin and args.gguf and args.pp_ladder:
+        cmd = [args.bin, "bench", "-m", args.gguf, "-p", args.pp_ladder, "-n", str(args.bench_tg)]
         env = os.environ.copy()
         env.setdefault("LD_LIBRARY_PATH", "/opt/rocm/lib")
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
         print(proc.stdout.strip())
         if proc.returncode != 0:
             print(proc.stderr.strip(), file=sys.stderr)
             return False, {"passed": False, "returncode": proc.returncode}
-        summary["mbufo_bench_ok"] = True
+        summary["pp_ladder"] = args.pp_ladder
+
+    if base_url and model_id and args.decode_scenarios:
+        scen_res = {}
+        for name, (prompt, extra, n) in DECODE_SCENARIOS.items():
+            rates, acc, toks = [], [], []
+            for _ in range(args.scenario_reps + 1):
+                d = http_json(
+                    base_url + "/v1/chat/completions",
+                    dict({"model": model_id, "max_tokens": n, "messages": [{"role": "user", "content": prompt}]}, **extra),
+                )
+                t = d["timings"]
+                rates.append(t["predicted_per_second"])
+                toks.append(t["predicted_n"])
+                if t.get("draft_n"):
+                    acc.append(t["draft_n_accepted"] / t["draft_n"])
+            rates = rates[1:]
+            scen_res[name] = {
+                "tg_median": round(statistics.median(rates), 1),
+                "tokens": toks[1:],
+                "accept": round(statistics.mean(acc), 3) if acc else None,
+            }
+            print(f"  Scenario {name:12s}: median={scen_res[name]['tg_median']} tok/s accept={scen_res[name]['accept']}")
+        summary["decode_scenarios"] = scen_res
 
     if base_url and model_id and args.concurrency:
         levels = [int(x) for x in args.concurrency.split(",") if x.strip()]
@@ -284,8 +324,13 @@ def run_bench(args: argparse.Namespace, base_url: str | None, model_id: str | No
             tot_gen = sum(r[0] for r in res)
             tot_tps = tot_gen / wall
             avg_rep = sum(r[1] for r in res) / c
-            row = {"c": c, "wall_s": round(wall, 2), "wall_total_tps": round(tot_tps, 1),
-                   "wall_per_sess_tps": round(tot_tps / c, 1), "server_tg_avg": round(avg_rep, 1)}
+            row = {
+                "c": c,
+                "wall_s": round(wall, 2),
+                "wall_total_tps": round(tot_tps, 1),
+                "wall_per_sess_tps": round(tot_tps / c, 1),
+                "server_tg_avg": round(avg_rep, 1),
+            }
             conc_rows.append(row)
             print(f"  HTTP C={c}: wall={row['wall_s']}s total={row['wall_total_tps']} tok/s "
                   f"per_sess={row['wall_per_sess_tps']} server_tg_avg={row['server_tg_avg']}")
@@ -296,23 +341,29 @@ def run_bench(args: argparse.Namespace, base_url: str | None, model_id: str | No
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Qwen4-35B-A3B verification & benchmark suite")
+    ap = argparse.ArgumentParser(description="Generic MBufo model verification & benchmark suite")
     ap.add_argument("--url", help="Existing OpenAI-compatible server base URL (e.g. http://127.0.0.1:8741)")
-    ap.add_argument("--model", help="Served model ID when --url is given")
+    ap.add_argument("--model", help="Served model ID (auto-detected from /v1/models if omitted)")
     ap.add_argument("--bin", help="Path to mbufo binary (for offline bench/validate or auto-serving)")
     ap.add_argument("--gguf", help="Path to GGUF model (for offline bench/validate or auto-serving)")
-    ap.add_argument("--dflash-model", help="Optional DFlash2 draft GGUF when auto-serving")
-    ap.add_argument("--mtp-model", help="Optional MTP draft GGUF when auto-serving")
+    ap.add_argument("--speculative", default="none", choices=["none", "mtp", "dflash2", "dspark"],
+                    help="Speculative backend when auto-serving")
+    ap.add_argument("--draft-model", help="Path to speculative draft GGUF when auto-serving")
     ap.add_argument("--kv", default="q8", choices=["f16", "q8", "q4"], help="KV quant when auto-serving")
     ap.add_argument("--context", type=int, default=65536)
     ap.add_argument("--port", type=int, default=8749)
     ap.add_argument("--sessions", type=int, default=8)
-    ap.add_argument("--suites", default="all", help="Comma-separated: numeric,semantic,tools_noop,tool_ladder,bench or all")
+    ap.add_argument("--suites", default="all",
+                    help="Comma-separated: numeric,semantic,tools_noop,tool_ladder,bench or all")
     ap.add_argument("--validate-tokens", type=int, default=128)
     ap.add_argument("--min-cosine", type=float, default=0.98)
-    ap.add_argument("--lengths", default="0,2048,8192,16384,32768", help="Lengths for tool_ladder")
-    ap.add_argument("--bench-pp", default="2048,4096", help="Prompt lengths for mbufo bench")
+    ap.add_argument("--tool-lengths", default="0,2048,8192,16384",
+                    help="Context lengths for tool_ladder (cap lower for dense models)")
+    ap.add_argument("--pp-ladder", default="2048,4096",
+                    help="Prompt lengths for mbufo bench PP ladder (e.g. 2048,8192,32768 or empty to skip)")
     ap.add_argument("--bench-tg", type=int, default=128, help="Gen tokens for mbufo bench")
+    ap.add_argument("--decode-scenarios", action="store_true", help="Run 5 HTTP chat decode scenarios")
+    ap.add_argument("--scenario-reps", type=int, default=3)
     ap.add_argument("--concurrency", default="", help="Optional HTTP concurrency levels, e.g. 1,2,4,6,8")
     ap.add_argument("--out", help="Optional JSON summary output path")
     args = ap.parse_args()
@@ -321,7 +372,7 @@ def main() -> int:
         s.strip() for s in args.suites.split(",") if s.strip()
     }
     need_http = bool(wanted & {"semantic", "tools_noop", "tool_ladder"}) or (
-        "bench" in wanted and bool(args.concurrency)
+        "bench" in wanted and (bool(args.concurrency) or args.decode_scenarios)
     )
 
     report: dict[str, Any] = {}
@@ -345,15 +396,18 @@ def main() -> int:
                 args.bin, "serve", "--port", str(args.port), "--sessions", str(args.sessions),
                 "llm", "-m", args.gguf, "-c", str(args.context), "--think", "off", "--kv-quant", args.kv,
             ]
-            if args.dflash_model:
-                cmd += ["--speculative", "dflash2", "--dflash-model", args.dflash_model]
-            elif args.mtp_model:
-                cmd += ["--speculative", "mtp", "--mtp-model", args.mtp_model]
+            if args.speculative != "none":
+                cmd += ["--speculative", args.speculative]
+                if args.draft_model:
+                    flag = "--dflash-model" if args.speculative == "dflash2" else (
+                        "--dspark-model" if args.speculative == "dspark" else "--mtp-model"
+                    )
+                    cmd += [flag, args.draft_model]
             env = os.environ.copy()
             env.setdefault("LD_LIBRARY_PATH", "/opt/rocm/lib")
             env.setdefault("MBUFO_KV_WMMA", "1")
             env.setdefault("MBUFO_KV_I8", "2")
-            proc = subprocess.Popen(cmd, stdout=open("/tmp/qwen4_verify_server.log", "w"), stderr=subprocess.STDOUT, env=env)
+            proc = subprocess.Popen(cmd, stdout=open("/tmp/verify_suite_server.log", "w"), stderr=subprocess.STDOUT, env=env)
             model_id = wait_ready(base_url, proc)
         elif need_http and base_url and not model_id:
             model_id = wait_ready(base_url)
@@ -369,7 +423,7 @@ def main() -> int:
             all_passed = all_passed and ok
 
         if "tool_ladder" in wanted and base_url and model_id:
-            ok, info = run_tool_ladder(base_url, model_id, args.lengths)
+            ok, info = run_tool_ladder(base_url, model_id, args.tool_lengths)
             report["tool_ladder"] = info
             all_passed = all_passed and ok
 

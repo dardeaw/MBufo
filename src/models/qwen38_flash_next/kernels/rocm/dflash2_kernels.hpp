@@ -275,7 +275,7 @@ void MixedFeature(hipStream_t s, int hidden, const float* mixed, int row0,
 /// out[i][0..256) = row ids[i] of a [rows][256] K-quant matrix (ggml 12:
 /// Q4_K, 14: Q6_K; one superblock per row), F32.
 void DequantRows256(hipStream_t s, int type, const void* w, const int* ids,
-                    int n, float* out);
+                    int n, int n_vocab, float* out);
 
 /// ring[(pos0 + r) % cap] = src[r] for rows r < n of embd F16 values.
 void StoreRing(hipStream_t s, const Shape& sh, const _Float16* src,

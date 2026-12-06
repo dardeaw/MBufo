@@ -1583,7 +1583,7 @@ __global__ void __launch_bounds__(32)
     }
     if (l == 0) {
       vals[row * kTopK + k] = bv;
-      ids[row * kTopK + k] = bi;
+      ids[row * kTopK + k] = (bi == 0x7fffffff || bi < 0) ? 0 : bi;
     }
     lv = bv;
     li = bi;
@@ -1700,11 +1700,16 @@ void Select(hipStream_t s, float cap, const SelectBatch& b) {
 }
 __global__ void __launch_bounds__(256)
     k_dequant256(int type, const uint8_t* __restrict__ w,
-                 const int* __restrict__ ids, float* out) {
+                 const int* __restrict__ ids, int n_vocab, float* out) {
   const int i = blockIdx.x, t = threadIdx.x;
+  const int id = ids[i];
+  if (id < 0 || id >= n_vocab) {
+    out[(size_t)i * 256 + t] = 0.f;
+    return;
+  }
   float y;
   if (type == 12) {  // Q4_K: d, dmin, scales[12], qs[128]
-    const uint8_t* b = w + (size_t)ids[i] * 144;
+    const uint8_t* b = w + (size_t)id * 144;
     const float d = __half2float(*(const __half*)b);
     const float dm = __half2float(*(const __half*)(b + 2));
     const uint8_t* sc = b + 4;
@@ -1749,13 +1754,13 @@ __global__ void __launch_bounds__(256)
   out[(size_t)i * 256 + t] = y;
 }
 void DequantRows256(hipStream_t s, int type, const void* w, const int* ids,
-                    int n, float* out) {
+                    int n, int n_vocab, float* out) {
   if (type != 12 && type != 14)
     throw std::runtime_error("dflash2: codebook type");
   if (n <= 0)
     return;
   k_dequant256<<<n, 256, 0, s>>>(type, static_cast<const uint8_t*>(w), ids,
-                                 out);
+                                 n_vocab, out);
   Chk("dequant rows");
 }
 template<Shape S>
