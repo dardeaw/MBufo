@@ -217,7 +217,7 @@ Embedding 与重排序（经由 HTTP 服务端的单次请求，长度单位为 
 | 模型 | 参数量 | 投机草稿支持 | 特性与架构亮点 |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next**（主力） | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL、Blocked-Q8 KV |
-| **Qwen4 35B-A3B**（实验性） | 35B-A3B MoE | MTP / DFlash2 | `qwen4exp`（融合 QKV/gate、beta/alpha、HC down_inject）、MXFP4_MOE（主打）/ UD-Q4_K_M / Q8_0 / UD-Q4_K_XL（实验性）+ BF16 视觉、Blocked-Q8 KV |
+| **Qwen4 35B-A3B**（实验性） | 35B-A3B MoE | MTP / DFlash2 | `qwen4exp`（融合 QKV/gate、beta/alpha、HC down_inject）、UD-Q4_K_M（推荐）/ MXFP4_MOE / Q8_0 / UD-Q4_K_XL+ BF16 视觉、Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (含 Q8) | 支持 Dense 与 MoE 路径，推荐 UD-Q4_K_XL |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 镜像) | 具备原生 Tool 支持，SWA 共用 Q8 |
 | **Gemma 4 E4B / E2B** | 4B / 2B 有效參數（逐層嵌入） | — | Q4_0 QAT；PLE（Q6_K gather）、共用 KV 層、WMMA 大 head prefill |
@@ -402,7 +402,7 @@ curl http://localhost:8741/admin/eject -H "Content-Type: application/json" -d '{
 | 代码贪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 83.9 |
 | 重复文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **155.6** |
 
-注：`Qwen4-35B-A3B` `UD-Q4_K_M`（推荐）与 `UD-Q4_K_XL`（实验性，多轮长上下文 Agent 稳定性较差）在 `tool_ladder.py`（`0..32K`）均为 **18/18 PASS**。
+注：`Qwen4-35B-A3B` `UD-Q4_K_M`（推荐）与 `UD-Q4_K_XL`在 `tool_ladder.py`（`0..32K`）均为 **18/18 PASS**。
 
 ### Agentic 综合评测（agent_bench_v2 沙箱工具组）
 

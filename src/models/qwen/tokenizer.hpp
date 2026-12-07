@@ -140,6 +140,7 @@ private:
   TokenId endoftext_token_id_{kInvalidTokenId};
   TokenId pad_token_id_{kInvalidTokenId};
   PreTokenizer pre_tokenizer_{PreTokenizer::kNone};
+  bool ignore_merges_{false};
 };
 
 }  // namespace mbufo::tokenization

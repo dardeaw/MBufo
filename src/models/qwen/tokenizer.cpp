@@ -543,6 +543,11 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
   }
   if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+      std::optional<std::string_view>{"qwen4"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
+    tokenizer->ignore_merges_ = true;
+  }
+  if (reader.GetMetadataString("tokenizer.ggml.pre") ==
       std::optional<std::string_view>{"llama-bpe"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kLlama;
   }
@@ -718,6 +723,19 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
     std::string_view chunk) const {
   if (chunk.empty()) {
     return {};
+  }
+
+  if (ignore_merges_ && pre_tokenizer_ != PreTokenizer::kGemma4 &&
+      chunk.size() > 1) {
+    std::string escaped;
+    escaped.reserve(chunk.size() * 2);
+    for (const unsigned char c : chunk) {
+      escaped += ByteToGpt2Utf8(c);
+    }
+    if (const auto it = token_to_id_.find(escaped);
+        it != token_to_id_.end() && !is_special_token_.contains(it->second)) {
+      return {it->second};
+    }
   }
 
   // Initial tokenization at byte level

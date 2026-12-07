@@ -3,6 +3,17 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.9 (2026-12-07)
+
+### Qwen4-35B-A3B Docs & Recommended Quantization Update
+- **Restore `UD-Q4_K_M` as recommended quantization** in `model_mapping.json`, `README*.md`, and `docs/models/qwen4-35b-a3b/README.md`, and remove experimental label from `UD-Q4_K_XL`.
+- **Update `MXFP4_MOE` benchmarks** in `docs/models/qwen4-35b-a3b/BENCHMARKS.md` with post-`qwen4`-tokenizer-fix (`v0.45.9`) results.
+
+### Qwen4-35B-A3B (`qwen4`) Tokenizer Pre-Split & `ignore_merges` Fix
+- **Recognize `tokenizer.ggml.pre == "qwen4"` in `QwenTokenizer` (`src/models/qwen/tokenizer.hpp`, `src/models/qwen/tokenizer.cpp`)**:
+  - Map `"qwen4"` to `PreTokenizer::kQwen35` and enable `ignore_merges_ = true` (matching upstream `llama.cpp` `LLAMA_VOCAB_PRE_TYPE_QWEN35` + `ignore_merges = true`), resolving the fallback to `PreTokenizer::kNone` that previously bypassed pre-tokenization and merged multi-digit numbers, whitespace/newlines, and paths into out-of-distribution tokens.
+  - Verified exact 1:1 token count match against `llama-latest` on an 83K-token OpenCode conversation (`83331 == 83331`) and restored `5/5` `.config` path accuracy on `r685` (`temp=0.4, top_p=0.8`).
+
 ## v0.45.8 (2026-12-07)
 
 ### Model-Family Default Sampling Presets (`src/core/text_sampling_defaults.hpp`)
