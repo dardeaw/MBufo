@@ -220,7 +220,7 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | Model | Parameters | Speculative Draft | Architecture Highlights |
 | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next** (Primary) | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL, Blocked-Q8 KV |
-| **Qwen4 35B-A3B** (experimental) | 35B-A3B MoE | MTP / DFlash2 (optional sidecar) | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_XL / UD-Q4_K_M + BF16 Vision, Blocked-Q8 KV |
+| **Qwen4 35B-A3B** (experimental) | 35B-A3B MoE | MTP / DFlash2 (optional sidecar) | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_M (recommended) / UD-Q4_K_XL (experimental) + BF16 Vision, Blocked-Q8 KV |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (inc. Q8) | Dense + MoE paths; UD-Q4_K_XL recommended |
 | **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 mirror) | Native tool use, SWA shared Q8 layers |
 | **Gemma 4 E4B / E2B** | 4B / 2B effective (per-layer embeddings) | — | Q4_0 QAT; PLE (Q6_K gather), shared-KV layers, 8 heads x d256/d512, WMMA large-head prefill |
@@ -405,7 +405,7 @@ Conditions (re-measured for this release, through the HTTP server): cold KV (uni
 | Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 |
 | Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** |
 
-Note: Both `Qwen4-35B-A3B` `UD-Q4_K_XL` and `UD-Q4_K_M` pass `tool_ladder.py` (`0..32K`) **18/18**.
+Note: Both `Qwen4-35B-A3B` `UD-Q4_K_M` (recommended) and `UD-Q4_K_XL` (experimental — less stable in multi-turn long-context agent loops) pass `tool_ladder.py` (`0..32K`) **18/18**.
 
 ### Agentic Suite (agent_bench_v2 sandboxed tasks)
 
