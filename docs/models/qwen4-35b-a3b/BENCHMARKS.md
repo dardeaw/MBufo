@@ -8,6 +8,21 @@ modes are never comparable.**
 
 llama.cpp reference: `4066b9d40` (HIP, gfx1151, `-fa on`) with its `qwen4exp` support and `draft-mtp`.
 
+## MXFP4_MOE (Primary, December 7, 2026)
+
+`Qwen4-35B-A3B-MXFP4_MOE.gguf` (`39.08 GiB`, `3.53 s` load, `--validate-prefill 128`: `finite=1`, `scalar_winner_rank=1`, `rmse=0.60`, `cosine=0.99`, `max_error=3.36`):
+
+- **`mbufo bench` (`pp` / AR `tg128`)**:
+  - `pp2048`: **3,092.60 tok/s**
+  - `pp4096`: **3,072.29 tok/s**
+  - `pp8192`: **3,037.21 tok/s**
+  - `pp32768`: **2,952.36 tok/s**
+  - `tg128` (AR): **66.85 tok/s**
+- **HTTP single-stream MTP (`:8741`, `mtp-Qwen4-35B-A3B-Q8_0.gguf`, 256 tokens)**:
+  - `prose`: **80.1 tok/s**, `json_schema`: **99.3 tok/s**, `greedy_code`: **93.0 tok/s**, `repetitive`: **104.9 tok/s**, `fibonacci`: **42.2 tok/s**.
+- **Verification (`verify_suite.py` on `:8741` MTP)**:
+  - `tools_noop`: **3/3 PASS**; `tool_ladder` (`0..32K`): **15/15 PASS** (`cache=none 9/9`, `cache=ram 6/6`); `tool_loop` (`60K`): `multi_turn_loop` **PASS**, `sampled_stability` **5/5 PASS**.
+
 ## Prefill and decode, MBufo vs llama.cpp (December 5, Q4_K_M, F16 KV, HTTP)
 
 MBufo (`feat/qwen4-pp-dflash2`, `--kv-quant f16`) against llama.cpp `4066b9d40`

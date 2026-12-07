@@ -152,7 +152,7 @@
           "Q2_K",
           "IQ4_XS"
         ],
-        "recommended": "UD-Q4_K_XL"
+        "recommended": "MXFP4_MOE"
       },
       "supported_backends": [
         "gpu_hip"

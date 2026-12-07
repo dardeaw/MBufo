@@ -14,8 +14,10 @@ code lives in [`src/models/qwen38_flash_next`](../../../src/models/qwen38_flash_
 
 | Artifact | Pinned identity |
 | --- | --- |
-| Unsloth `Qwen4-35B-A3B-GGUF`, `UD-Q4_K_XL` (recommended) | operator-supplied, 2 shards |
-| Unsloth `Qwen4-35B-A3B-GGUF`, `UD-Q4_K_M` | operator-supplied, 2 shards |
+| `Qwen4-35B-A3B-MXFP4_MOE.gguf` (**primary / recommended**) | operator-supplied, 39.08 GiB |
+| Unsloth `Qwen4-35B-A3B-GGUF`, `UD-Q4_K_M` (recommended) | operator-supplied, 2 shards |
+| Unsloth `Qwen4-35B-A3B-GGUF`, `Q8_0` | operator-supplied, 2 shards, 55.87 GiB |
+| Unsloth `Qwen4-35B-A3B-GGUF`, `UD-Q4_K_XL` (experimental) | operator-supplied, 2 shards |
 | MTP sidecar `mtp-Qwen4-35B-A3B-Q8_0.gguf` | operator-supplied |
 | DFlash2 sidecar `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` | converted from `RadixArk/Qwen4-35B-A3B-Dflash2` via `tools/models/qwen4_35b_a3b/convert_dflash2.py` |
 | Vision projector `mmproj-BF16.gguf` | operator-supplied, optional |
@@ -32,7 +34,7 @@ Load-time conversions: `IQ4_XS` tensors become `Q4_0`; fused tensors
 ## Serve
 
 ```sh
-mbufo serve llm --model <models-dir>/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+mbufo serve llm --model <models-dir>/qwen4-35b-a3b/MXFP4_MOE/Qwen4-35B-A3B-MXFP4_MOE.gguf \
   --kv-quant q8 -c 262144 --sessions 2 --think off
 ```
 
