@@ -47,10 +47,13 @@ from each server's own `timings`; prompt sizes are the actual token counts.
 
 | Prompt tokens | MBufo pp | llama.cpp pp | MBufo tg (range) | llama.cpp tg (range) | accepted / drafted, MBufo / llama.cpp |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| ~2K | 2,413 | 1,025 | 94.2 (73.9-100.1) | 62.3 (56.2-63.0) | 59% / 61% |
-| ~8K | 2,346 | 984 | 139.2 (133.8-153.8) | 48.9 (48.1-52.3) | 91% / 47% |
-| ~32K | 2,265 | 791 | 90.7 (88.7-93.5) | 40.3 (39.8-42.6) | 61% / 43% |
-| ~62K | 2,220 | 631 | 127.4 (127.4-130.5) | 36.1 (35.3-36.4) | 90% / 46% |
+| ~2K | 3,044 | 1,025 | 157.2 (125.4-164.2) | 62.3 (56.2-63.0) | 86% / 61% |
+| ~8K | 2,988 | 984 | 85.6 (85.0-101.6) | 48.9 (48.1-52.3) | 74% / 47% |
+| ~32K | 2,855 | 791 | 97.3 (83.7-107.6) | 40.3 (39.8-42.6) | 74% / 43% |
+| ~62K | 2,771 | 631 | 81.1 (78.9-85.5) | 36.1 (35.3-36.4) | 69% / 46% |
+
+MBufo MTP columns re-measured on December 6 (v0.45.6, F16 KV, same driver and protocol; the
+llama.cpp columns are the December 5 run). The ~62K row is a 60,197-token prompt.
 
 Decode with MTP depends on how predictable the text is, so each repetition
 differs; read the range. AR decode is stable to about 1%. Prefill medians of
@@ -117,19 +120,56 @@ Greedy outputs of AR and MTP agree for the first lines and then diverge at a
 near-tie (different batch shapes round differently); exact token equality is
 not claimed.
 
-## Multi-stream concurrency C1..C8 (December 6, UD-Q4_K_M, F16 KV, matched `prose` chat)
+## Multi-stream concurrency C1..C8 (December 6, UD-Q4_K_M, Q8 KV)
 
-HTTP concurrency against `mbufo serve --sessions 8 --think off --kv-quant f16 -c 65536`
-using the same `/v1/chat/completions` `prose` scenario as the single-stream table
-(`temperature 0.4`, `128` tokens, unique `[id=...]` prefix so `cache_n = 0`).
+Total tokens/s over HTTP against `mbufo serve --sessions 8 --think off --kv-quant q8 --context 65536`
+(`MBUFO_KV_WMMA=1 MBUFO_KV_I8=2`), one `/v1/chat/completions` request per stream, 192 generated tokens,
+unique `[id=...]` prefix (no prompt cache hit), 8 different prompts, mean of 3 rounds of C simultaneous
+requests, short contexts. `prose` is `temperature 0.4` (sampled: the per-session speculation controller),
+`code` is `temperature 0` (greedy: the batch controller). AR is `--speculative off`, MTP is the Q8_0
+sidecar, DFlash2 is the Q4_K_M drafter. Accept is accepted / drafted tokens. Driver:
+`tools/bench/mtp_conc.py`. Total tok/s is the metric to read: per-stream speed is total / C.
 
-| Concurrency | AR total / per-sess (`server_tg_avg`) | MTP total / per-sess (`server_tg_avg`) | DFlash2 total / per-sess (`server_tg_avg`) |
+**prose, temperature 0.4 (sampled)**
+
+| Concurrency | AR | MTP (accept) | DFlash2 (accept) |
 | ---: | ---: | ---: | ---: |
-| C=1 | 62.2 / 62.2 (`64.9`) | 80.7 / 80.7 (`85.3`) | **85.4** / 85.4 (`90.4`) |
-| C=2 | 87.2 / 43.6 (`46.8`) | **98.2** / 49.1 (`53.6`) | 82.9 / 41.5 (`50.4`) |
-| C=4 | **130.8** / 32.7 (`37.0`) | 125.8 / 31.5 (`36.5`) | 87.1 / 21.8 (`26.5`) |
-| C=6 | **154.9** / 25.8 (`30.2`) | 144.9 / 24.2 (`28.4`) | 86.7 / 14.4 (`18.1`) |
-| C=8 | **169.0** / 21.1 (`25.4`) | 148.0 / 18.5 (`21.8`) | 89.6 / 11.2 (`13.1`) |
+| C=1 | 62.9 | 77.6 (56%) | **79.1** (45%) |
+| C=2 | 90.4 | **104.4** (59%) | 90.6 (plain decode) |
+| C=3 | 112.8 | **117.8** (56%) | 112.4 (plain decode) |
+| C=4 | 128.5 | 122.4 (60%) | **128.7** (plain decode) |
+| C=6 | 149.1 | 145.6 (55%) | **150.0** (plain decode) |
+| C=8 | 163.2 | 156.4 (55%) | **164.3** (plain decode) |
+
+**code, temperature 0 (greedy)**
+
+| Concurrency | AR | MTP (accept) | DFlash2 (accept) |
+| ---: | ---: | ---: | ---: |
+| C=1 | 63.1 | **85.5** (73%) | 79.4 (63%) |
+| C=2 | 90.7 | **116.1** (79%) | 90.6 (plain decode) |
+| C=3 | 112.6 | **138.4** (83%) | 112.7 (plain decode) |
+| C=4 | 129.5 | **152.6** (81%) | 130.0 (plain decode) |
+| C=6 | 151.0 | **153.1** (84%) | 152.2 (plain decode) |
+| C=8 | 165.0 | **167.7** (81%) | 165.8 (plain decode) |
+
+What the numbers say:
+
+- MTP now beats AR on code at every C and on prose up to C3; prose C4..C8 sit within about 5 % of AR, which is
+  also the run-to-run noise of a single cell (C4 measured 122 here and 132 in a separate run). Per-draft acceptance is
+  flat across C (prose 53-62 %, code 71-85 %); what the old policy got wrong was how many drafts to spend:
+  it priced a draft with a Flash-Next cost table (1.55x a plain step at C8) while on Qwen4 a draft costs 1.4x
+  at C2 and 1.8x at C8, and it stalled 16 tokens after every doubtful acceptance estimate. The policy now uses a
+  Qwen4 cost table and an occupancy-dependent backoff. From C6 sampled prose is better left to plain decoding
+  (break-even needs about 85 % acceptance).
+- DFlash2 only helps a single stream. Its acceptance fell with the occupancy even at a fixed width (code, six
+  drafts: 47 % at C1, 32 % at C2, 17 % at C4; the same prompt in both sessions gives the same drop): the drafter
+  conditions on the verify pass's hidden features, which are only faithful for one session on the C1-exact
+  routes; grouping the verify rows into 8-row groups gave back 41-45 %, but then the experts are restreamed per
+  session and nothing beats AR by more than 5 %. A cohort of two or more sessions therefore decodes plainly and
+  skips the drafter (`MBUFO_D2_ROW_BUDGET=N` shares N rows per cohort instead), so C2..C8 equal AR; a single
+  stream keeps DFlash2.
+- Sweep behind the MTP policy (forced width, `MBUFO_MTP_FORCE_WIDTH`): one draft is the best width at every C >= 2;
+  two or more lose (code C4: 129 AR, 157 / 119 / 104 tok/s at 1 / 2 / 3 drafts).
 
 ## TODO
 

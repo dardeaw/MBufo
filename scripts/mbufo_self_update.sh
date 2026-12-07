@@ -60,19 +60,29 @@ trap 'on_err $LINENO' ERR
 echo "========================================"
 echo "[self-update] started at $STARTED_AT (pid=$SERVER_PID, repo=$REPO_DIR)"
 
-write_status "fetching" "Fetching latest main branch and release tags from GitHub (fork/main)..."
+write_status "fetching" "Fetching latest release tag and main branch from GitHub (fork)..."
 cd "$REPO_DIR"
 # NOTE: --force is required. Release tags (mbufo-v*) are routinely
 # re-cut after history rewrites, so local tags often point at stale
 # objects; without --force the fetch is rejected ('would clobber
 # existing tag') and the non-zero exit aborts the whole update.
 git fetch fork main --tags --force
-TARGET_SHA="$(git rev-parse fork/main)"
+LATEST_TAG="$(git tag --list 'mbufo-v*' --sort=-v:refname | head -n 1 || true)"
+if [ -n "$LATEST_TAG" ]; then
+  TARGET_SHA="$(git rev-parse "${LATEST_TAG}^{commit}")"
+else
+  TARGET_SHA="$(git rev-parse fork/main)"
+fi
 
-if ! git merge --ff-only fork/main; then
-  echo "[self-update] git merge --ff-only fork/main failed (dirty or diverged local branch)"
-  write_status "failed" "Fast-forward merge failed; local repo has uncommitted or diverged changes." "git merge --ff-only fork/main failed"
+if ! git diff-index --quiet HEAD --; then
+  echo "[self-update] local repo has uncommitted changes to tracked files"
+  write_status "failed" "Update aborted: local repo has uncommitted changes." "git working tree dirty"
   exit 1
+fi
+
+if ! git merge --ff-only "$TARGET_SHA" 2>/dev/null; then
+  echo "[self-update] fast-forward not possible from current branch; checking out $TARGET_SHA (${LATEST_TAG:-fork/main})"
+  git checkout --force "$TARGET_SHA"
 fi
 
 if [ -f "$REPO_DIR/model_mapping.json" ]; then

@@ -25,6 +25,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #include "src/models/qwen38_flash_next/dflash2.hpp"
 #include "src/models/qwen38_flash_next/config.hpp"
@@ -33,6 +34,17 @@ namespace mbufo::models::qwen38_flash_next {
 
 /// P(accepted | the drafter's probability), as running counts that start
 /// from a measured prior. Tenths below 0.9, then bins by how close to 1.
+/// MBUFO_D2_FORCE_WIDTH=n verifies exactly min(n, drafted) drafts per session
+/// (0 = plain decoding after drafting). Calibration only: it bypasses the cost
+/// model so a width/occupancy sweep measures the real cycle costs.
+[[nodiscard]] inline int Dflash2ForcedWidth() noexcept {
+  static const int forced = [] {
+    const char* e = std::getenv("MBUFO_D2_FORCE_WIDTH");
+    return e != nullptr && e[0] != '\0' ? std::atoi(e) : -1;
+  }();
+  return forced;
+}
+
 struct Dflash2PolicyTable {
   std::array<double, 9> one;
   std::array<double, 9> base;

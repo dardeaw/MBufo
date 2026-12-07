@@ -1061,7 +1061,28 @@ json::Value ReadPersistentUpdateStatus() {
   }
   try {
     auto v = json::parse(raw);
-    if (v.is_object()) return v;
+    if (v.is_object()) {
+      // systemd KillMode=control-group terminates mbufo_self_update.sh when
+      // SERVER_PID exits, so finalize "restarting" -> "completed" once the
+      // new binary is up.
+      if (v.member_str("phase") == "restarting") {
+        const std::string tsha = v.member_str("target_sha");
+        const std::string rbefore = v.member_str("running_before");
+        const std::string cur_sha = mbufo::build::kGitCommit;
+        if ((!tsha.empty() && tsha == cur_sha) ||
+            (!rbefore.empty() && rbefore != cur_sha && cur_sha != "unknown")) {
+          v["phase"] = "completed";
+          v["active"] = false;
+          v["message"] = "Server updated to " +
+                         std::string(mbufo::build::kGitShort) +
+                         " and restarted cleanly.";
+          v["error"] = "";
+          v["updated_at"] = NowIsoUtc();
+          WriteFileAtomic(sf, v.dump());
+        }
+      }
+      return v;
+    }
   } catch (...) {
   }
   json::Value obj = json::Value::object();
