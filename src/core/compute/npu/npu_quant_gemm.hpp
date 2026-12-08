@@ -100,6 +100,9 @@ struct QuantWeightMatrix {
   std::size_t Kp{0};  ///< Scheduled dimensions: K / N, or zero-padded up to a
   std::size_t Np{0};  ///< multiple of 1024 when that schedule is cheaper.
   std::size_t total_packed_bytes{0};
+  /// CPU baseline (MBUFO_NPU_CPU_BASELINE=1): fp32 W[N,K]; Gemm then runs
+  /// multithreaded OpenBLAS sgemm on the host instead of the NPU.
+  std::shared_ptr<std::vector<float>> cpu_w_nk;
   std::unique_ptr<hrx::ext::bo> arena;  ///< destroyed after the block views
   std::vector<QuantWeightBlock> blocks;
   /// Overlay long-K layout: for a Q8 matrix of 1024-blocks with 2..4 K blocks,

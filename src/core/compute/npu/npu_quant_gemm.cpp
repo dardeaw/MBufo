@@ -16,6 +16,55 @@
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/quant/parallel.hpp"
 
+#include <dlfcn.h>
+namespace {
+bool CpuBaselineOn() {
+  static const bool on = std::getenv("MBUFO_NPU_CPU_BASELINE") != nullptr;
+  return on;
+}
+using SgemmFn = void (*)(int, int, int, int, int, int, float, const float*, int,
+                         const float*, int, float, float*, int);
+SgemmFn CpuSgemmFn() {
+  static SgemmFn fn = [] {
+    void* h = dlopen("libopenblaso.so.0", RTLD_NOW);
+    if (h == nullptr) return SgemmFn{nullptr};
+    using SetT = void (*)(int);
+    if (auto st = reinterpret_cast<SetT>(dlsym(h, "openblas_set_num_threads")))
+      st(std::getenv("MBUFO_CPU_THREADS") != nullptr ? std::atoi(std::getenv("MBUFO_CPU_THREADS")) : 16);
+    return reinterpret_cast<SgemmFn>(dlsym(h, "cblas_sgemm"));
+  }();
+  return fn;
+}
+
+#include <immintrin.h>
+// CPU baseline for small M (decode / short sequences): memory-bound, so split
+// the weight rows across all threads; each thread streams its rows once and
+// reuses every weight row (L1) for up to 8 activation rows at a time.
+__attribute__((target("avx512f"))) void CpuSkinnyGemm(
+    const float* A, std::size_t M, const float* W, std::size_t N, std::size_t K,
+    const float* bias, float* C) {
+  const int nt = std::getenv("MBUFO_CPU_THREADS") != nullptr
+                     ? std::atoi(std::getenv("MBUFO_CPU_THREADS")) : 16;
+#pragma omp parallel for num_threads(nt) schedule(static)
+  for (std::ptrdiff_t n = 0; n < std::ptrdiff_t(N); ++n) {
+    const float* w = W + std::size_t(n) * K;
+    for (std::size_t m0 = 0; m0 < M; m0 += 8) {
+      const std::size_t mb = std::min<std::size_t>(8, M - m0);
+      __m512 acc[8];
+      for (std::size_t j = 0; j < 8; ++j) acc[j] = _mm512_setzero_ps();
+      for (std::size_t k = 0; k < K; k += 16) {
+        const __m512 wv = _mm512_loadu_ps(w + k);
+        for (std::size_t j = 0; j < mb; ++j)
+          acc[j] = _mm512_fmadd_ps(wv, _mm512_loadu_ps(A + (m0 + j) * K + k), acc[j]);
+      }
+      for (std::size_t j = 0; j < mb; ++j)
+        C[(m0 + j) * N + std::size_t(n)] =
+            _mm512_reduce_add_ps(acc[j]) + (bias != nullptr ? bias[n] : 0.0F);
+    }
+  }
+}
+}  // namespace
+
 namespace mbufo::core::npu {
 namespace {
 
@@ -719,6 +768,12 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
   }
 
   out->mode = mode;
+  if (CpuBaselineOn()) {
+    auto t = std::make_shared<std::vector<float>>(N * K);
+    for (std::size_t k = 0; k < K; ++k)
+      for (std::size_t n = 0; n < N; ++n) (*t)[n * K + k] = w_kn[k * N + n];
+    out->cpu_w_nk = std::move(t);
+  }
   out->K = K;
   out->N = N;
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
@@ -787,6 +842,8 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
     return false;
   }
   out->mode = mode;
+  if (CpuBaselineOn())
+    out->cpu_w_nk = std::make_shared<std::vector<float>>(w_nk, w_nk + N * K);
   out->K = K;
   out->N = N;
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
@@ -851,6 +908,14 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(
     return false;
   }
   out->mode = mode;
+  if (CpuBaselineOn()) {
+    auto t = std::make_shared<std::vector<float>>(N * K);
+    for (std::size_t i = 0; i < N * K; ++i) {
+      const std::uint32_t b = static_cast<std::uint32_t>(w_bf16_nk[i]) << 16U;
+      std::memcpy(&(*t)[i], &b, 4);
+    }
+    out->cpu_w_nk = std::move(t);
+  }
   out->K = K;
   out->N = N;
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
@@ -917,6 +982,32 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     return false;
   }
 
+  if (W.cpu_w_nk != nullptr && CpuSgemmFn() != nullptr) {
+    const std::size_t Kc = W.K, Nc = W.N;
+    const auto cpu_t0 = std::chrono::steady_clock::now();
+    struct CpuTimer {
+      std::chrono::steady_clock::time_point t0;
+      double* acc;
+      ~CpuTimer() {
+        if (acc != nullptr)
+          *acc += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0).count();
+      }
+    } cpu_timer{cpu_t0, npu_ms_accum};
+    if (M <= 160 && Kc % 16 == 0) {
+      CpuSkinnyGemm(A, M, W.cpu_w_nk->data(), Nc, Kc, bias, C);
+      return true;
+    }
+    if (bias != nullptr) {
+      for (std::size_t m = 0; m < M; ++m)
+        std::memcpy(C + m * Nc, bias, Nc * sizeof(float));
+    }
+    CpuSgemmFn()(101, 111, 112, static_cast<int>(M), static_cast<int>(Nc),
+                 static_cast<int>(Kc), 1.0F, A, static_cast<int>(Kc),
+                 W.cpu_w_nk->data(), static_cast<int>(Kc),
+                 bias != nullptr ? 1.0F : 0.0F, C, static_cast<int>(Nc));
+    return true;
+  }
   const std::size_t K = W.K;
   const std::size_t N = W.N;
   const auto stat_t0 = std::chrono::steady_clock::now();
