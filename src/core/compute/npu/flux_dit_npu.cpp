@@ -85,9 +85,14 @@ void FluxDitNpu::BuildRopeTables(std::size_t St, std::size_t Si,
   for (std::size_t l = 0; l < St; ++l) {
     ids[l * 4u + 3u] = static_cast<std::int32_t>(l);
   }
+  // Row-major patch grid: a square grid of side sqrt(Si) (8 for the 8x8 gate,
+  // 64 for 1024x1024); anything else keeps the historical width of 8.
+  std::size_t gw = 8;
+  for (std::size_t s = 1; s * s <= Si; ++s)
+    if (s * s == Si) gw = s;
   for (std::size_t t = 0; t < Si; ++t) {
-    const std::size_t h = t / 8u;
-    const std::size_t w = t % 8u;
+    const std::size_t h = t / gw;
+    const std::size_t w = t % gw;
     std::int32_t* row = ids.data() + (St + t) * 4u;
     row[1] = static_cast<std::int32_t>(h);
     row[2] = static_cast<std::int32_t>(w);

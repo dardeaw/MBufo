@@ -311,7 +311,9 @@ std::vector<float> RunFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
   std::vector<float> txt;
   assert(dit.EncodeContext(cond, ids.size(), &txt, ms, &err));
 
-  constexpr std::size_t Si = 64;
+  std::size_t Si = 64;  // patches; NPU_SI=4096 is a 1024x1024 image
+  if (const char* sv = std::getenv("NPU_SI"))
+    Si = static_cast<std::size_t>(std::strtoull(sv, nullptr, 10));
   std::vector<float> z(Si * 128);
   if (!z0.empty()) {
     assert(z0.size() == z.size());
