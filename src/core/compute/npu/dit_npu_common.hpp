@@ -10,14 +10,17 @@
 // biases optional; all norms/activations/softmax stay host-FP32.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/core/compute/npu/npu_host_attention.hpp"
@@ -27,6 +30,38 @@
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
 namespace mbufo::core::npu::dit {
+
+/// Optional timing of the DiT host/NPU split (NPU_DIT_PROF=1 prints it from the
+/// tests). All timers are on the calling thread; ParFor regions are inside them.
+struct DitProf {
+  double attn_pre_ms{0}, flash_ms{0}, host_attn_ms{0};
+  double lin_total_ms{0}, lin_gemm_ms{0};
+  std::size_t lin_calls{0}, flash_calls{0};
+  std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+};
+inline DitProf& Prof() {
+  static DitProf p;
+  return p;
+}
+inline double ProfMs(std::chrono::steady_clock::time_point a) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - a).count();
+}
+inline void DitProfReset() { Prof() = DitProf{}; }
+inline void DitProfPrint(const char* tag) {
+  const DitProf& p = Prof();
+  const double total = ProfMs(p.t0);
+  const double lin_other = p.lin_total_ms - p.lin_gemm_ms;
+  const double other = total - p.lin_total_ms - p.attn_pre_ms - p.flash_ms -
+                       p.host_attn_ms;
+  std::printf(
+      "[dit-prof %s] total %.0f ms | linear %.0f (gemm %.0f, read/pack/other %.0f, "
+      "%zu calls) | attn: qknorm+rope+copy %.0f, npu flash %.0f (%zu calls), "
+      "host attn %.0f | rest (modulation, norms, act, residual, text/VAE glue) %.0f\n",
+      tag, total, p.lin_total_ms, p.lin_gemm_ms, lin_other, p.lin_calls,
+      p.attn_pre_ms, p.flash_ms, p.flash_calls, p.host_attn_ms, other);
+  std::fflush(stdout);
+}
 
 inline void RmsNormRows(const float* x, const float* w_or_null,
                         std::size_t rows, std::size_t cols, float eps,
@@ -305,6 +340,7 @@ inline void JointAttnTables(
     std::span<const float> cos_q, std::span<const float> sin_q,
     std::span<const float> cos_k, std::span<const float> sin_k, float rms_eps,
     std::vector<float>* ctx_out, NpuQuantGemmEngine* engine = nullptr) {
+  const auto prof_t0 = std::chrono::steady_clock::now();
   const std::size_t qd = n_heads * head_dim;
   const std::size_t kd = n_kv_heads * head_dim;
   std::vector<float> q = q_in;
@@ -348,17 +384,22 @@ inline void JointAttnTables(
   // Square multi-head attention (every DiT here): the NPU flash kernel when a
   // bundle covers the length and it is long enough to pay for the transfers,
   // otherwise the blocked host code.
+  Prof().attn_pre_ms += ProfMs(prof_t0);
   if (Sq == Sk && n_kv_heads == n_heads) {
     constexpr std::size_t kFlashMinTokens = 1024;
     ctx_out->resize(Sq * qd);
     std::string flash_error;
     static const bool host_only = std::getenv("NPU_DIT_HOST_ATTN") != nullptr;
+    const auto prof_flash = std::chrono::steady_clock::now();
     if (!host_only && engine != nullptr && head_dim == 128 &&
         Sq >= kFlashMinTokens &&
         engine->FlashAttention(q.data(), k.data(), v_in.data(), Sq, n_heads,
                                ctx_out->data(), &flash_error)) {
+      Prof().flash_ms += ProfMs(prof_flash);
+      ++Prof().flash_calls;
       return;
     }
+    const auto prof_host = std::chrono::steady_clock::now();
     HostAttentionParams hp;
     hp.n = Sq;
     hp.heads = n_heads;
@@ -366,6 +407,7 @@ inline void JointAttnTables(
     hp.head_dim = head_dim;
     hp.scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
     HostAttention(q.data(), k.data(), v_in.data(), hp, ctx_out->data());
+    Prof().host_attn_ms += ProfMs(prof_host);
     return;
   }
   ctx_out->assign(Sq * qd, 0.0F);
@@ -420,6 +462,26 @@ public:
                          std::size_t M, std::size_t N, std::size_t K,
                          std::vector<float>* y, double* npu_ms,
                          std::string* error) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = RunImpl(weight_name, bias_name, x, M, N, K, y, npu_ms, error);
+    Prof().lin_total_ms += ProfMs(t0);
+    ++Prof().lin_calls;
+    return ok;
+  }
+
+private:
+  template <typename... A>
+  bool TimedGemm(A&&... a) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = engine_->Gemm(std::forward<A>(a)...);
+    Prof().lin_gemm_ms += ProfMs(t0);
+    return ok;
+  }
+  [[nodiscard]] bool RunImpl(const std::string& weight_name,
+                             const std::string& bias_name,
+                             std::span<const float> x, std::size_t M,
+                             std::size_t N, std::size_t K, std::vector<float>* y,
+                             double* npu_ms, std::string* error) {
     // Packed-weight cache (MBUFO_DIT_WEIGHT_CACHE_MIB, default 7000, 0 = off): a matrix
     // read, quantized and uploaded once is reused by every later call (the
     // denoising steps repeat the same ~200 Linears).
@@ -448,7 +510,7 @@ public:
       if (it != cache_.end()) {
         std::vector<float> b0;
         y->resize(M * N);
-        return engine_->Gemm(x.data(), M, it->second->qm, y->data(),
+        return TimedGemm(x.data(), M, it->second->qm, y->data(),
                              bias_name.empty() ? nullptr : it->second->bias.data(),
                              npu_ms, error);
       }
@@ -485,10 +547,9 @@ public:
       return false;
     }
     y->resize(M * N);
-    return engine_->Gemm(x.data(), M, qm, y->data(), bp, npu_ms, error);
+    return TimedGemm(x.data(), M, qm, y->data(), bp, npu_ms, error);
   }
 
-private:
   struct CacheEntry {
     QuantWeightMatrix qm;
     std::vector<float> bias;

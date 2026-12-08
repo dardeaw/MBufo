@@ -235,9 +235,11 @@ void TestFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
   }
   double ms8 = 0.0, ms8b = 0.0;
   std::vector<float> tap34;
+  mbufo::core::npu::dit::DitProfReset();
   std::vector<float> z8 =
       RunFull(engine, NpuQuantMode::kQ8Bfp16, &ms8, ids, z0, sigmas, 2, 30,
               dump_prefix != nullptr ? &tap34 : nullptr);
+  mbufo::core::npu::dit::DitProfPrint("zimage");
   if (std::getenv("NPU_SI") == nullptr) {  // determinism: only at the 8x8 gate
     std::vector<float> z8b = RunFull(engine, NpuQuantMode::kQ8Bfp16, &ms8b, ids,
                                      z0, sigmas, 2, 30, nullptr);

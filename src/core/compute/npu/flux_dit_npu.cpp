@@ -301,7 +301,7 @@ bool FluxDitNpu::SingleBlock(std::vector<float>* joint, std::size_t Sj,
   std::vector<float> ctx;
   JointAttnTables(q, k, v, qn, kn, Sj, Sj, cfg_.heads, cfg_.heads,
                   cfg_.head_dim, rope_cos, rope_sin, rope_cos, rope_sin,
-                  cfg_.eps, &ctx);
+                  cfg_.eps, &ctx, engine_);
   // MLP: SwiGLU over the fused halves (gate=r[9216:18432], up=r[18432:27648]).
   std::vector<float> cat(Sj * 4 * D);
   for (std::size_t t = 0; t < Sj; ++t) {

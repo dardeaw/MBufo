@@ -359,9 +359,11 @@ void TestFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
   }
   double ms8 = 0.0, ms8b = 0.0;
   std::vector<std::vector<float>> taps8;
+  mbufo::core::npu::dit::DitProfReset();
   std::vector<float> z8 =
       RunFull(engine, NpuQuantMode::kQ8Bfp16, &ms8, ids, taps, z0, sigmas, 5,
               20, dump_prefix != nullptr ? &taps8 : nullptr);
+  mbufo::core::npu::dit::DitProfPrint("flux");
   std::vector<float> z8b =
       RunFull(engine, NpuQuantMode::kQ8Bfp16, &ms8b, ids, taps, z0, sigmas, 5,
               20, nullptr);
