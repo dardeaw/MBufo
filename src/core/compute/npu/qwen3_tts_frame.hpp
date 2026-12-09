@@ -17,6 +17,8 @@
 #include <random>
 #include <span>
 #include <string>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "src/core/compute/npu/qwen3_predictor_decode.hpp"
@@ -181,13 +183,17 @@ class TtsNpuFrameLoop {
       if (!talker_->CodecLogits(hidden, &logits, npu_ms, error)) return false;
       const std::uint32_t first = SelectFirstCodeNpu(
           logits, generated, step, sampling, rng_ptr, &scratch);
+      if (std::getenv("TTS_TRACE")) std::fprintf(stderr, "[tts] step %zu first %u\n", step, first);
       if (first == sampling.eos_id) {
         eos = true;
         break;
       }
       if (first < generated.size()) generated[first] = 1;
       std::vector<std::uint32_t> frame;
-      if (!predictor_->PredictFrame(hidden, first, &frame, nullptr, npu_ms,
+      // The code predictor takes the talker's post-final-norm hidden state.
+      std::vector<float> normed_hidden;
+      talker_->NormHidden(hidden, &normed_hidden);
+      if (!predictor_->PredictFrame(normed_hidden, first, &frame, nullptr, npu_ms,
                                     error)) {
         return false;
       }

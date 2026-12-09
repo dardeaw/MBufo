@@ -56,6 +56,11 @@ class TalkerNpuDecoder {
                                 std::string* error = nullptr);
 
   /// Full [codec_vocab] logit row for one hidden state.
+  /// Final-norm of a raw layer output (the code predictor consumes the normed hidden).
+  void NormHidden(std::span<const float> hidden, std::vector<float>* normed) const {
+    dec_.NormLastHidden(hidden, normed);
+  }
+
   [[nodiscard]] bool CodecLogits(std::span<const float> hidden,
                                  std::vector<float>* logits,
                                  double* npu_ms = nullptr,

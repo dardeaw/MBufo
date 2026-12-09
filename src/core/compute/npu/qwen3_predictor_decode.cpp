@@ -20,6 +20,7 @@ Qwen3NpuDecoderConfig ToGeneric(const PredictorDecodeConfig& c) {
   g.rms_eps = c.rms_eps;
   g.rope_theta = c.rope_theta;
   g.max_seq = c.max_seq;
+  g.cache_weights = true;  // decode loops reuse every weight each step
   return g;
 }
 }  // namespace

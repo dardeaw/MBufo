@@ -30,10 +30,13 @@ class GqaKvCache {
     v_.assign(cfg.layers * cfg.max_seq * kv_dim, 0.0F);
     filled_ = 0;
   }
+  /// Forget all positions (keeps the allocation); a new prefill starts at 0.
+  void Clear() noexcept { filled_ = 0; }
   [[nodiscard]] std::size_t filled() const noexcept { return filled_; }
   [[nodiscard]] const GqaKvConfig& config() const noexcept { return cfg_; }
   /// Append one decoded position (K/V rows of kv_dim) for every layer.
   void Append(const std::vector<float>& k_row_per_layer, const std::vector<float>& v_row_per_layer) {
+    if (filled_ >= cfg_.max_seq) return;  // full: never write past the allocation
     const std::size_t kv_dim = cfg_.kv_heads * cfg_.head_dim;
     for (std::size_t l = 0; l < cfg_.layers; ++l) {
       float* kd = k_.data() + (l * cfg_.max_seq + filled_) * kv_dim;

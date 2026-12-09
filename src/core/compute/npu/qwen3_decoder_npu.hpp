@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "src/core/compute/kv_cache/gqa_kv_cache.hpp"
@@ -37,6 +39,9 @@ struct Qwen3NpuDecoderConfig {
   float rms_eps = 1.0e-6F;
   float rope_theta = 1000000.0F;
   std::size_t max_seq = 512;
+  /// Keep every packed weight resident across calls (decode loops: talker,
+  /// predictor). Off = read + pack per call (one-shot prefill users).
+  bool cache_weights = false;
 };
 
 namespace qwen3_detail {
@@ -170,6 +175,7 @@ public:
     }
     std::vector<float> h(hidden_rows.begin(),
                          hidden_rows.begin() + T * cfg_.hidden);
+    kv_.Clear();  // a prefill restarts the sequence at position 0
     if (!RunLayers(&h, T, 0, true, npu_ms, error))
       return false;
     pos_ = T;
@@ -195,6 +201,7 @@ public:
     }
     all_hidden->assign(hidden_rows.begin(),
                        hidden_rows.begin() + T * cfg_.hidden);
+    kv_.Clear();
     if (!RunLayers(all_hidden, T, 0, true, npu_ms, error))
       return false;
     pos_ = T;
@@ -223,6 +230,7 @@ public:
                          hidden_rows.begin() + T * cfg_.hidden);
     std::vector<std::size_t> layers(tap_layers.begin(), tap_layers.end());
     taps->clear();
+    kv_.Clear();
     if (!RunLayers(&h, T, 0, true, npu_ms, error, &layers, taps, key_keep))
       return false;
     pos_ = T;
@@ -272,13 +280,27 @@ public:
         *error = "bad head input";
       return false;
     }
-    QuantWeightMatrix qm;
-    if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden, mode_,
-                               false, &qm, error)) {
+    QuantWeightMatrix local;
+    const QuantWeightMatrix* qm = &local;
+    if (cfg_.cache_weights) {
+      const std::string key =
+          "head@" + std::to_string(reinterpret_cast<std::uintptr_t>(head_table.data())) +
+          ":" + std::to_string(vocab);
+      auto it = wcache_.find(key);
+      if (it == wcache_.end()) {
+        auto m = std::make_unique<QuantWeightMatrix>();
+        if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden, mode_,
+                                   true, m.get(), error))
+          return false;
+        it = wcache_.emplace(key, std::move(m)).first;
+      }
+      qm = it->second.get();
+    } else if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden,
+                                      mode_, false, &local, error)) {
       return false;
     }
     logits->resize(vocab);
-    if (!engine_->Gemm(normed_hidden.data(), 1, qm, logits->data(), nullptr,
+    if (!engine_->Gemm(normed_hidden.data(), 1, *qm, logits->data(), nullptr,
                        npu_ms, error)) {
       return false;
     }
@@ -330,15 +352,29 @@ private:
                                std::size_t N, std::size_t K,
                                std::vector<float>* y, double* npu_ms,
                                std::string* error) {
-    std::vector<float> w;
-    if (!reader_.ReadF32(weight_name, N * K, &w, error))
-      return false;
-    QuantWeightMatrix qm;
-    if (!engine_->PackMatrixNK(w.data(), N, K, mode_, false, &qm, error)) {
-      return false;
+    QuantWeightMatrix local;
+    const QuantWeightMatrix* qm = &local;
+    if (cfg_.cache_weights) {
+      auto it = wcache_.find(weight_name);
+      if (it == wcache_.end()) {
+        std::vector<float> w;
+        auto m = std::make_unique<QuantWeightMatrix>();
+        if (!reader_.ReadF32(weight_name, N * K, &w, error) ||
+            !engine_->PackMatrixNK(w.data(), N, K, mode_, true, m.get(), error))
+          return false;
+        it = wcache_.emplace(weight_name, std::move(m)).first;
+      }
+      qm = it->second.get();
+    } else {
+      std::vector<float> w;
+      if (!reader_.ReadF32(weight_name, N * K, &w, error))
+        return false;
+      if (!engine_->PackMatrixNK(w.data(), N, K, mode_, false, &local, error)) {
+        return false;
+      }
     }
     y->resize(M * N);
-    if (!engine_->Gemm(x.data(), M, qm, y->data(), nullptr, npu_ms, error)) {
+    if (!engine_->Gemm(x.data(), M, *qm, y->data(), nullptr, npu_ms, error)) {
       return false;
     }
     return true;
@@ -498,6 +534,7 @@ private:
   Qwen3NpuDecoderConfig cfg_;
   NpuShardReader reader_;
   kv::GqaKvCache kv_;
+  std::unordered_map<std::string, std::unique_ptr<QuantWeightMatrix>> wcache_;
   std::vector<float> final_norm_w_;
   std::size_t pos_ = 0;
 };
