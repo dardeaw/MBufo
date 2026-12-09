@@ -1,6 +1,9 @@
 #include "src/core/compute/npu/npu_flash_attention.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -157,6 +160,7 @@ bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
   if (!EnsureKernel(it->second, n, error))
     return false;
 
+  const auto fp0 = std::chrono::steady_clock::now();
   const std::size_t row = heads * kHeadDim;
   auto pack = [&](const float* src, hrx::ext::bo* bo) {
     auto* dst = bo->map<std::uint16_t*>();
@@ -178,10 +182,12 @@ bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
   pack(k, k_.get());
   pack(v, v_.get());
 
+  const auto fp1 = std::chrono::steady_clock::now();
   if (!session_->RunKernelSync(
           loaded_stem_, {q_.get(), k_.get(), v_.get(), o_.get()}, error)) {
     return false;
   }
+  const auto fp2 = std::chrono::steady_clock::now();
   o_->invalidate();
   const auto* src = o_->map<const std::uint16_t*>();
 #pragma omp parallel for num_threads(HostThreads()) schedule(static)
@@ -193,6 +199,11 @@ bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
         d[i] = Bf16BitsToFloat(s[t * kHeadDim + i]);
       }
     }
+  }
+  if (std::getenv("NPU_FLASH_PROF") != nullptr) {
+    const auto fp3 = std::chrono::steady_clock::now();
+    auto d = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    std::fprintf(stderr, "[flash-prof] n=%zu pad=%zu pack %.1f kernel %.1f unpack %.1f ms\n", n, pad, d(fp0, fp1), d(fp1, fp2), d(fp2, fp3));
   }
   return true;
 }

@@ -1,0 +1,239 @@
+#pragma once
+// Whisper decoder on the CPU (4 layers: far too few blocks for the NPU to pay,
+// see docs): fp32 weights from the ggml file, KV caches, greedy decoding.
+
+#include <immintrin.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "src/core/compute/npu/npu_host_math.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/compute/npu/npu_whisper_encoder.hpp"
+
+namespace mbufo::core::npu {
+
+__attribute__((target("avx512f"))) inline void MatVec(const float* W, std::size_t N,
+                                                       std::size_t K, const float* x,
+                                                       const float* bias, float* y) {
+#pragma omp parallel for num_threads(16) schedule(static)
+  for (std::ptrdiff_t n = 0; n < std::ptrdiff_t(N); ++n) {
+    const float* w = W + std::size_t(n) * K;
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    std::size_t k = 0;
+    for (; k + 32 <= K; k += 32) {
+      a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w + k), _mm512_loadu_ps(x + k), a0);
+      a1 = _mm512_fmadd_ps(_mm512_loadu_ps(w + k + 16), _mm512_loadu_ps(x + k + 16), a1);
+    }
+    float s = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+    for (; k < K; ++k) s += w[k] * x[k];
+    y[n] = s + (bias != nullptr ? bias[n] : 0.0F);
+  }
+}
+
+/// bf16 weights (halves the traffic of the memory-bound decode), fp32 activations.
+struct Bf16Mat {
+  std::vector<std::uint16_t> w;
+  std::size_t N{0}, K{0};
+  void Set(const std::vector<float>& f, std::size_t n, std::size_t k) {
+    N = n; K = k;
+    w.resize(n * k);
+    for (std::size_t i = 0; i < n * k; ++i) {
+      std::uint32_t b;
+      std::memcpy(&b, &f[i], 4);
+      w[i] = static_cast<std::uint16_t>((b + 0x7FFFU + ((b >> 16) & 1U)) >> 16);
+    }
+  }
+};
+
+__attribute__((target("avx512f"))) inline void MatVecBf16(const Bf16Mat& M, const float* x,
+                                                          const float* bias, float* y) {
+  const std::size_t N = M.N, K = M.K;
+#pragma omp parallel for num_threads(16) schedule(static)
+  for (std::ptrdiff_t n = 0; n < std::ptrdiff_t(N); ++n) {
+    const std::uint16_t* w = M.w.data() + std::size_t(n) * K;
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    std::size_t k = 0;
+    for (; k + 32 <= K; k += 32) {
+      const __m512 w0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+          _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k))), 16));
+      const __m512 w1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+          _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k + 16))), 16));
+      a0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + k), a0);
+      a1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x + k + 16), a1);
+    }
+    float s = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+    for (; k < K; ++k) {
+      std::uint32_t b = std::uint32_t(w[k]) << 16;
+      float wf;
+      std::memcpy(&wf, &b, 4);
+      s += wf * x[k];
+    }
+    y[n] = s + (bias != nullptr ? bias[n] : 0.0F);
+  }
+}
+
+class WhisperDecoderCpu {
+public:
+  static constexpr std::size_t kD = 1280, kFf = 5120, kHeads = 20, kHd = 64,
+                               kLayers = 4, kEnc = 1500, kVocab = 51866;
+  bool Init(GgmlWhisperFile* f, std::string* err) {
+    f_ = f;
+    if (!f->Read("decoder.token_embedding.weight", kVocab * kD, &emb_, err) ||
+        !f->Read("decoder.positional_embedding", 448 * kD, &pos_, err) ||
+        !f->Read("decoder.ln.weight", kD, &lnw_, err) ||
+        !f->Read("decoder.ln.bias", kD, &lnb_, err))
+      return false;
+    L_.resize(kLayers);
+    for (std::size_t l = 0; l < kLayers; ++l) {
+      const std::string p = "decoder.blocks." + std::to_string(l) + ".";
+      Layer& L = L_[l];
+      auto rd = [&](const std::string& n, std::size_t c, std::vector<float>* o) {
+        return f->Read(p + n, c, o, err);
+      };
+      if (!rd("attn.query.weight", kD * kD, &L.wq) || !rd("attn.query.bias", kD, &L.bq) ||
+          !rd("attn.key.weight", kD * kD, &L.wk) ||
+          !rd("attn.value.weight", kD * kD, &L.wv) || !rd("attn.value.bias", kD, &L.bv) ||
+          !rd("attn.out.weight", kD * kD, &L.wo) || !rd("attn.out.bias", kD, &L.bo) ||
+          !rd("attn_ln.weight", kD, &L.aw) || !rd("attn_ln.bias", kD, &L.ab) ||
+          !rd("cross_attn.query.weight", kD * kD, &L.cq) ||
+          !rd("cross_attn.query.bias", kD, &L.cbq) ||
+          !rd("cross_attn.key.weight", kD * kD, &L.ck) ||
+          !rd("cross_attn.value.weight", kD * kD, &L.cv) ||
+          !rd("cross_attn.value.bias", kD, &L.cbv) ||
+          !rd("cross_attn.out.weight", kD * kD, &L.co) ||
+          !rd("cross_attn.out.bias", kD, &L.cbo) ||
+          !rd("cross_attn_ln.weight", kD, &L.cw) || !rd("cross_attn_ln.bias", kD, &L.cb) ||
+          !rd("mlp.0.weight", kFf * kD, &L.w1) || !rd("mlp.0.bias", kFf, &L.b1) ||
+          !rd("mlp.2.weight", kD * kFf, &L.w2) || !rd("mlp.2.bias", kD, &L.b2) ||
+          !rd("mlp_ln.weight", kD, &L.mw) || !rd("mlp_ln.bias", kD, &L.mb))
+        return false;
+    }
+    emb_b_.Set(emb_, kVocab, kD);
+    for (auto& L : L_) {
+      L.bwq.Set(L.wq, kD, kD); L.bwk.Set(L.wk, kD, kD); L.bwv.Set(L.wv, kD, kD);
+      L.bwo.Set(L.wo, kD, kD); L.bcq.Set(L.cq, kD, kD); L.bco.Set(L.co, kD, kD);
+      L.bw1.Set(L.w1, kFf, kD); L.bw2.Set(L.w2, kD, kFf);
+    }
+    return true;
+  }
+
+  /// enc: [1500, 1280]. Precomputes the cross-attention K/V per layer.
+  void SetEncoder(const std::vector<float>& enc) {
+    const SgemmFn gemm = HostSgemmFn();
+    for (auto& L : L_) {
+      L.ckv_k.assign(kEnc * kD, 0.0F);
+      L.ckv_v.assign(kEnc * kD, 0.0F);
+      gemm(101, 111, 112, int(kEnc), int(kD), int(kD), 1.0F, enc.data(), int(kD),
+           L.ck.data(), int(kD), 0.0F, L.ckv_k.data(), int(kD));
+      gemm(101, 111, 112, int(kEnc), int(kD), int(kD), 1.0F, enc.data(), int(kD),
+           L.cv.data(), int(kD), 0.0F, L.ckv_v.data(), int(kD));
+      for (std::size_t r = 0; r < kEnc; ++r)
+        for (std::size_t i = 0; i < kD; ++i) L.ckv_v[r * kD + i] += L.cbv[i];
+      L.sk.clear();
+      L.sv.clear();
+    }
+  }
+
+  /// Greedy decode (no timestamps). prompt = sot, lang, task, notimestamps.
+  std::vector<int> Decode(const std::vector<int>& prompt, std::size_t max_new, int eot) {
+    std::vector<int> out;
+    std::vector<float> logits(kVocab);
+    int tok = prompt[0];
+    std::size_t pos = 0;
+    for (std::size_t step = 0; step < prompt.size() + max_new; ++step) {
+      Step(tok, pos, &logits);
+      ++pos;
+      if (step + 1 < prompt.size()) {
+        tok = prompt[step + 1];
+        continue;
+      }
+      // text tokens + eot only; no blank / eot as the very first token
+      for (std::size_t i = 50258; i < kVocab; ++i) logits[i] = -1e30F;
+      if (out.empty()) { logits[eot] = -1e30F; logits[220] = -1e30F; }
+      tok = int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+      if (tok == eot) break;
+      out.push_back(tok);
+    }
+    return out;
+  }
+
+private:
+  struct Layer {
+    std::vector<float> wq, bq, wk, wv, bv, wo, bo, aw, ab, cq, cbq, ck, cv, cbv, co, cbo,
+        cw, cb, w1, b1, w2, b2, mw, mb;
+    std::vector<float> sk, sv, ckv_k, ckv_v;
+    Bf16Mat bwq, bwk, bwv, bwo, bcq, bco, bw1, bw2;
+  };
+  static void LN(const float* x, const std::vector<float>& w, const std::vector<float>& b,
+                 float* y) {
+    double s = 0, ss = 0;
+    for (std::size_t i = 0; i < kD; ++i) { s += x[i]; ss += double(x[i]) * x[i]; }
+    const double mean = s / kD, var = ss / kD - mean * mean;
+    const float inv = float(1.0 / std::sqrt(var + 1e-5));
+    for (std::size_t i = 0; i < kD; ++i) y[i] = (x[i] - float(mean)) * inv * w[i] + b[i];
+  }
+  static void Attend(const float* q, const float* K, const float* V, std::size_t n,
+                     float* ctx) {
+#pragma omp parallel for num_threads(10) schedule(static)
+    for (std::ptrdiff_t hi = 0; hi < std::ptrdiff_t(kHeads); ++hi) {
+      const std::size_t h = std::size_t(hi);
+      std::vector<float> sc(n);
+      float mx = -1e30F;
+      for (std::size_t t = 0; t < n; ++t) {
+        const float* k = K + t * kD + h * kHd;
+        float d = 0;
+        for (std::size_t i = 0; i < kHd; ++i) d += q[h * kHd + i] * k[i];
+        sc[t] = d * 0.125F;
+        mx = std::max(mx, sc[t]);
+      }
+      float sum = 0;
+      for (std::size_t t = 0; t < n; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+      for (std::size_t i = 0; i < kHd; ++i) ctx[h * kHd + i] = 0;
+      for (std::size_t t = 0; t < n; ++t) {
+        const float p = sc[t] / sum;
+        const float* v = V + t * kD + h * kHd;
+        for (std::size_t i = 0; i < kHd; ++i) ctx[h * kHd + i] += p * v[i];
+      }
+    }
+  }
+  void Step(int tok, std::size_t pos, std::vector<float>* logits) {
+    std::vector<float> x(kD), h(kD), q(kD), k(kD), v(kD), ctx(kD), o(kD), f(kFf);
+    for (std::size_t i = 0; i < kD; ++i) x[i] = emb_[std::size_t(tok) * kD + i] + pos_[pos * kD + i];
+    for (auto& L : L_) {
+      LN(x.data(), L.aw, L.ab, h.data());
+      MatVecBf16(L.bwq, h.data(), L.bq.data(), q.data());
+      MatVecBf16(L.bwk, h.data(), nullptr, k.data());
+      MatVecBf16(L.bwv, h.data(), L.bv.data(), v.data());
+      L.sk.insert(L.sk.end(), k.begin(), k.end());
+      L.sv.insert(L.sv.end(), v.begin(), v.end());
+      Attend(q.data(), L.sk.data(), L.sv.data(), pos + 1, ctx.data());
+      MatVecBf16(L.bwo, ctx.data(), L.bo.data(), o.data());
+      for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
+      LN(x.data(), L.cw, L.cb, h.data());
+      MatVecBf16(L.bcq, h.data(), L.cbq.data(), q.data());
+      Attend(q.data(), L.ckv_k.data(), L.ckv_v.data(), kEnc, ctx.data());
+      MatVecBf16(L.bco, ctx.data(), L.cbo.data(), o.data());
+      for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
+      LN(x.data(), L.mw, L.mb, h.data());
+      MatVecBf16(L.bw1, h.data(), L.b1.data(), f.data());
+      GeluErf(f.data(), f.data(), kFf);
+      MatVecBf16(L.bw2, f.data(), L.b2.data(), o.data());
+      for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
+    }
+    LN(x.data(), lnw_, lnb_, h.data());
+    MatVecBf16(emb_b_, h.data(), nullptr, logits->data());
+  }
+
+  GgmlWhisperFile* f_{nullptr};
+  std::vector<float> emb_, pos_, lnw_, lnb_;
+  Bf16Mat emb_b_;
+  std::vector<Layer> L_;
+};
+
+}  // namespace mbufo::core::npu
