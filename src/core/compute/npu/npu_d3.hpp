@@ -22,7 +22,107 @@
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+
 namespace mbufo::core::npu {
+
+/// Persistent worker pool: D3ParFor() spawns std::threads on every call, which cost more than
+/// the work in D3's ~250 small parallel regions per prompt.
+class D3Pool {
+ public:
+  static D3Pool& Get() { static D3Pool p; return p; }
+  template <class F>
+  void Run(std::size_t n, std::size_t min_chunk, F&& fn) {
+    const std::size_t nt = workers_.size() + 1;
+    const std::size_t chunk = std::max<std::size_t>(min_chunk, (n + nt * 4 - 1) / (nt * 4));
+    const std::size_t nchunks = (n + chunk - 1) / chunk;
+    if (nchunks <= 1) { fn(std::size_t{0}, n); return; }
+    std::lock_guard<std::mutex> serial(run_mu_);
+    std::function<void(std::size_t, std::size_t)> f = std::ref(fn);
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      job_ = &f; n_ = n; chunk_ = chunk; next_.store(0); active_ = workers_.size();
+      ++gen_;
+    }
+    cv_.notify_all();
+    Drain();
+    std::unique_lock<std::mutex> lk(m_);
+    done_cv_.wait(lk, [&] { return active_ == 0; });
+    job_ = nullptr;
+  }
+
+ private:
+  D3Pool() {
+    unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t nt = std::max<unsigned>(1, std::min<unsigned>(16, hw));
+    for (std::size_t i = 1; i < nt; ++i) workers_.emplace_back([this] { Loop(); });
+  }
+  ~D3Pool() {
+    { std::lock_guard<std::mutex> lk(m_); stop_ = true; ++gen_; }
+    cv_.notify_all();
+    for (auto& t : workers_) t.join();
+  }
+  void Drain() {
+    for (;;) {
+      const std::size_t b = next_.fetch_add(chunk_);
+      if (b >= n_) return;
+      (*job_)(b, std::min(n_, b + chunk_));
+    }
+  }
+  void Loop() {
+    std::size_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [&] { return gen_ != seen; });
+        seen = gen_;
+        if (stop_) return;
+      }
+      Drain();
+      { std::lock_guard<std::mutex> lk(m_); if (--active_ == 0) done_cv_.notify_one(); }
+    }
+  }
+  std::vector<std::thread> workers_;
+  std::mutex m_, run_mu_;
+  std::condition_variable cv_, done_cv_;
+  std::function<void(std::size_t, std::size_t)>* job_{nullptr};
+  std::size_t n_{0}, chunk_{1}, gen_{0}, active_{0};
+  std::atomic<std::size_t> next_{0};
+  bool stop_{false};
+};
+
+template <class F>
+inline void D3ParFor(std::size_t n, F&& fn, std::size_t min_chunk = 1) {
+  D3Pool::Get().Run(n, min_chunk, std::forward<F>(fn));
+}
+
+#if defined(__GNUC__) && defined(__x86_64__)
+#define D3_CLONES __attribute__((target_clones("avx512f", "avx2,fma", "default")))
+#else
+#define D3_CLONES
+#endif
+/// One gated-delta-rule token step for one head: S = dec*S; d = (v - S^T k)*beta; S += k d^T; o = S^T q.
+D3_CLONES static void D3ScanStep(float* __restrict S, const float* __restrict q,
+                                 const float* __restrict k, const float* __restrict v, float dec,
+                                 float bt, float* __restrict o, float* __restrict kv,
+                                 float* __restrict d, std::size_t dk, std::size_t dv) {
+  for (std::size_t j = 0; j < dv; ++j) kv[j] = 0.0F;
+  for (std::size_t i = 0; i < dk; ++i) {
+    float* Si = S + i * dv;
+    const float ki = k[i];
+    for (std::size_t j = 0; j < dv; ++j) { Si[j] *= dec; kv[j] += Si[j] * ki; }
+  }
+  for (std::size_t j = 0; j < dv; ++j) { d[j] = (v[j] - kv[j]) * bt; o[j] = 0.0F; }
+  for (std::size_t i = 0; i < dk; ++i) {
+    float* Si = S + i * dv;
+    const float ki = k[i], qi = q[i];
+    for (std::size_t j = 0; j < dv; ++j) { Si[j] += ki * d[j]; o[j] += Si[j] * qi; }
+  }
+}
 
 class NpuD3 {
  public:
@@ -40,8 +140,24 @@ class NpuD3 {
   /// tokens -> hidden [L, H] after the final norm (non-causal full attention).
   bool Forward(const std::vector<std::uint32_t>& ids, std::vector<float>* hidden,
                std::vector<std::vector<float>>* taps = nullptr) {
+    return ForwardBatch({ids}, hidden, taps);
+  }
+
+  /// Several independent prompts in ONE pass: the GEMMs see all rows stacked (M = total
+  /// tokens costs about the same as one prompt), conv/scan/attention stay per prompt.
+  /// hidden = [sum(len), H] rows in prompt order.
+  bool ForwardBatch(const std::vector<std::vector<std::uint32_t>>& seqs, std::vector<float>* hidden,
+                    std::vector<std::vector<float>>* taps = nullptr) {
     prof = Prof{};
     const auto t_all = Clock::now();
+    std::vector<std::uint32_t> ids;
+    bounds_.assign(1, 0);
+    tok_start_.clear(); tok_end_.clear();
+    for (const auto& sq : seqs) {
+      ids.insert(ids.end(), sq.begin(), sq.end());
+      for (std::size_t i = 0; i < sq.size(); ++i) { tok_start_.push_back(bounds_.back()); tok_end_.push_back(bounds_.back() + sq.size()); }
+      bounds_.push_back(bounds_.back() + sq.size());
+    }
     const std::size_t L = ids.size();
     std::vector<float> x;
     if (!rd_.GatherRowsF32("language_model.embed_tokens.weight", ids, H_, &x, err_)) return false;
@@ -64,7 +180,7 @@ class NpuD3 {
       if (!Linear(ly.gate_up, nrm, L, &gu)) return false;
       t = Clock::now();
       std::vector<float> act(L * I_);
-      ParFor(L, [&](std::size_t b, std::size_t e) {
+      D3ParFor(L, [&](std::size_t b, std::size_t e) {
         for (std::size_t r = b; r < e; ++r)
           for (std::size_t c = 0; c < I_; ++c) {
             const float g = gu[r * 2 * I_ + c], u = gu[r * 2 * I_ + I_ + c];
@@ -275,7 +391,7 @@ class NpuD3 {
 
   // ---- host ops
   void RmsNorm1p(const float* x, const float* w, float* out, std::size_t rows, std::size_t d) const {
-    ParFor(rows, [&](std::size_t b, std::size_t e) {
+    D3ParFor(rows, [&](std::size_t b, std::size_t e) {
       for (std::size_t r = b; r < e; ++r) {
         double ss = 0;
         for (std::size_t i = 0; i < d; ++i) ss += double(x[r * d + i]) * x[r * d + i];
@@ -292,14 +408,14 @@ class NpuD3 {
     const std::size_t NZ = conv_dim_ + val_dim_;
     // conv1d (depthwise, causal, kernel conv_k_) + SiLU over the qkv part
     std::vector<float> qkv(L * conv_dim_);
-    ParFor(conv_dim_, [&](std::size_t b, std::size_t e) {
+    D3ParFor(conv_dim_, [&](std::size_t b, std::size_t e) {
       for (std::size_t c = b; c < e; ++c) {
         const float* w = &ly.conv_w[c * conv_k_];
         for (std::size_t t = 0; t < L; ++t) {
           float s = 0;
           for (std::size_t j = 0; j < conv_k_; ++j) {
             const long src = long(t) - long(conv_k_ - 1) + long(j);
-            if (src >= 0) s += w[j] * pz[std::size_t(src) * NZ + c];
+            if (src >= long(tok_start_[t])) s += w[j] * pz[std::size_t(src) * NZ + c];
           }
           qkv[t * conv_dim_ + c] = s / (1.0F + std::exp(-s));
         }
@@ -307,7 +423,7 @@ class NpuD3 {
     }, 16);
     // beta, g per (token, v-head)
     std::vector<float> beta(L * lvh_), gdec(L * lvh_);
-    ParFor(L, [&](std::size_t b, std::size_t e) {
+    D3ParFor(L, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t)
         for (std::size_t h = 0; h < lvh_; ++h) {
           double sa = 0, sb = 0;
@@ -324,12 +440,14 @@ class NpuD3 {
     // gated delta rule scan, per v-head independent (k heads repeat-interleaved)
     const std::size_t rep = lvh_ / lkh_;
     std::vector<float> core(L * val_dim_);
-    ParFor(lvh_, [&](std::size_t hb, std::size_t he) {
+    const std::size_t nseq = bounds_.size() - 1;
+    D3ParFor(lvh_ * nseq, [&](std::size_t hb, std::size_t he) {
       std::vector<float> S(lkd_ * lvd_), q(lkd_), k(lkd_), kv(lvd_), d(lvd_);
-      for (std::size_t h = hb; h < he; ++h) {
+      for (std::size_t item = hb; item < he; ++item) {
+        const std::size_t h = item % lvh_, sq = item / lvh_;
         const std::size_t kh = h / rep;
         std::fill(S.begin(), S.end(), 0.0F);
-        for (std::size_t t = 0; t < L; ++t) {
+        for (std::size_t t = bounds_[sq]; t < bounds_[sq + 1]; ++t) {
           const float* qs = &qkv[t * conv_dim_ + kh * lkd_];
           const float* ks = &qkv[t * conv_dim_ + key_dim_ + kh * lkd_];
           const float* vs = &qkv[t * conv_dim_ + 2 * key_dim_ + h * lvd_];
@@ -339,23 +457,13 @@ class NpuD3 {
           const float ki = 1.0F / std::sqrt(float(kk) + 1e-6F);
           for (std::size_t i = 0; i < lkd_; ++i) { q[i] = qs[i] * qi; k[i] = ks[i] * ki; }
           const float dec = std::exp(gdec[t * lvh_ + h]), bt = beta[t * lvh_ + h];
-          std::fill(kv.begin(), kv.end(), 0.0F);
-          for (std::size_t i = 0; i < lkd_; ++i) {
-            float* Si = &S[i * lvd_];
-            for (std::size_t j = 0; j < lvd_; ++j) { Si[j] *= dec; kv[j] += Si[j] * k[i]; }
-          }
-          for (std::size_t j = 0; j < lvd_; ++j) d[j] = (vs[j] - kv[j]) * bt;
-          float* o = &core[t * val_dim_ + h * lvd_];
-          std::fill(o, o + lvd_, 0.0F);
-          for (std::size_t i = 0; i < lkd_; ++i) {
-            float* Si = &S[i * lvd_];
-            for (std::size_t j = 0; j < lvd_; ++j) { Si[j] += k[i] * d[j]; o[j] += Si[j] * q[i]; }
-          }
+          D3ScanStep(S.data(), q.data(), k.data(), vs, dec, bt, &core[t * val_dim_ + h * lvd_],
+                     kv.data(), d.data(), lkd_, lvd_);
         }
       }
     }, 1);
     // gated RMSNorm (plain weight) * silu(z)
-    ParFor(L, [&](std::size_t b, std::size_t e) {
+    D3ParFor(L, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t)
         for (std::size_t h = 0; h < lvh_; ++h) {
           float* o = &core[t * val_dim_ + h * lvd_];
@@ -378,14 +486,18 @@ class NpuD3 {
     const std::size_t NQ = nh_ * hd_ * 2, NK = nkv_ * hd_, NT = NQ + 2 * NK;
     std::vector<float> q(L * nh_ * hd_), k(L * NK), v(L * NK), gate(L * nh_ * hd_);
     const std::size_t half = rot_dim_ / 2;
-    std::vector<float> cs(L * half), sn(L * half);
-    for (std::size_t t = 0; t < L; ++t)
+    std::vector<float> cs, sn;
+    std::size_t maxlen = 0;
+    for (std::size_t i = 0; i + 1 < bounds_.size(); ++i) maxlen = std::max(maxlen, bounds_[i + 1] - bounds_[i]);
+    cs.assign(maxlen * half, 0.0F); sn.assign(maxlen * half, 0.0F);
+    for (std::size_t t = 0; t < maxlen; ++t)
       for (std::size_t i = 0; i < half; ++i) {
         const double f = double(t) / std::pow(rope_theta_, double(2 * i) / double(rot_dim_));
         cs[t * half + i] = float(std::cos(f));
         sn[t * half + i] = float(std::sin(f));
       }
-    auto head_norm_rope = [&](const float* src, const float* w, float* dst, std::size_t t) {
+    auto head_norm_rope = [&](const float* src, const float* w, float* dst, std::size_t tabs) {
+      const std::size_t t = tabs - tok_start_[tabs];
       double ss = 0;
       for (std::size_t i = 0; i < hd_; ++i) ss += double(src[i]) * src[i];
       const float inv = 1.0F / std::sqrt(float(ss / hd_) + eps_);
@@ -396,7 +508,7 @@ class NpuD3 {
         dst[i + half] = b * cs[t * half + i] + a * sn[t * half + i];
       }
     };
-    ParFor(L, [&](std::size_t b, std::size_t e) {
+    D3ParFor(L, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t) {
         const float* row = &pr[t * NT];
         for (std::size_t h = 0; h < nh_; ++h) {
@@ -413,13 +525,13 @@ class NpuD3 {
     std::vector<float> att(L * nh_ * hd_);
     const float scale = 1.0F / std::sqrt(float(hd_));
     const std::size_t grp = nh_ / nkv_;
-    ParFor(L * nh_, [&](std::size_t b, std::size_t e) {
+    D3ParFor(L * nh_, [&](std::size_t b, std::size_t e) {
       std::vector<float> sc(L);
       for (std::size_t qi = b; qi < e; ++qi) {
         const std::size_t t = qi / nh_, h = qi % nh_, kh = h / grp;
         const float* qq = &q[(t * nh_ + h) * hd_];
         float mx = -1e30F;
-        for (std::size_t s = 0; s < L; ++s) {
+        for (std::size_t s = tok_start_[t]; s < tok_end_[t]; ++s) {
           const float* kk = &k[(s * nkv_ + kh) * hd_];
           float d = 0;
           for (std::size_t i = 0; i < hd_; ++i) d += qq[i] * kk[i];
@@ -427,10 +539,10 @@ class NpuD3 {
           mx = std::max(mx, sc[s]);
         }
         float sum = 0;
-        for (std::size_t s = 0; s < L; ++s) { sc[s] = std::exp(sc[s] - mx); sum += sc[s]; }
+        for (std::size_t s = tok_start_[t]; s < tok_end_[t]; ++s) { sc[s] = std::exp(sc[s] - mx); sum += sc[s]; }
         float* o = &att[(t * nh_ + h) * hd_];
         std::fill(o, o + hd_, 0.0F);
-        for (std::size_t s = 0; s < L; ++s) {
+        for (std::size_t s = tok_start_[t]; s < tok_end_[t]; ++s) {
           const float w = sc[s] / sum;
           const float* vv = &v[(s * nkv_ + kh) * hd_];
           for (std::size_t i = 0; i < hd_; ++i) o[i] += w * vv[i];
@@ -453,6 +565,7 @@ class NpuD3 {
   float eps_{1e-6F};
   double rope_theta_{1e7}, temperature_{1.0};
   std::vector<float> norm_, readout_;
+  std::vector<std::size_t> bounds_, tok_start_, tok_end_;
   std::vector<Layer> layers_;
 };
 

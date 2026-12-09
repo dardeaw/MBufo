@@ -105,6 +105,9 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
   json::Value answers = json::Value::object();
   std::size_t prompt_tokens = 0;
   std::lock_guard<std::mutex> lk(mu_);
+  struct Pending { std::string qid, type; std::vector<std::string> keys; };
+  std::vector<Pending> pend;
+  std::vector<std::vector<std::uint32_t>> seqs;
   for (const auto& [qid, q] : qs->members()) {
     const std::string type = q.member_str("type");
     std::vector<std::string> keys, texts;
@@ -148,12 +151,23 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
     to.parse_special_tokens = true;
     const auto ids = impl_->tok->Encode(prompt, to);
     prompt_tokens += ids.size();
-    std::vector<float> hidden, logits, probs;
-    if (!impl_->model.Forward(std::vector<std::uint32_t>(ids.begin(), ids.end()), &hidden)) {
-      *message = "NPU forward failed";
-      return false;
-    }
-    impl_->model.Readout(&hidden[(ids.size() - 1) * impl_->model.hidden_size()], &logits, &probs);
+    pend.push_back({qid, type, keys});
+    seqs.emplace_back(ids.begin(), ids.end());
+  }
+  // ONE batched NPU pass for every question of the request.
+  std::vector<float> hidden;
+  if (!impl_->model.ForwardBatch(seqs, &hidden)) {
+    *message = "NPU forward failed";
+    return false;
+  }
+  std::size_t row_end = 0;
+  for (std::size_t qi = 0; qi < pend.size(); ++qi) {
+    const std::string& qid = pend[qi].qid;
+    const std::string& type = pend[qi].type;
+    const std::vector<std::string>& keys = pend[qi].keys;
+    row_end += seqs[qi].size();
+    std::vector<float> logits, probs;
+    impl_->model.Readout(&hidden[(row_end - 1) * impl_->model.hidden_size()], &logits, &probs);
     // softmax restricted to the first n codes
     const std::size_t n = keys.size();
     float mx = -1e30F;
