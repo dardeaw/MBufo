@@ -183,6 +183,7 @@ int main(int argc, char** argv) {
   if (!loop.Generate(prompt.embeddings, prompt.tokens, prompt.trailing_text, prompt.trailing_text.size() / 2048,
                      prompt.tts_pad, std::getenv("MAXF") ? std::strtoull(std::getenv("MAXF"), nullptr, 10) : 400, sm, &codes, &frames, &eos, nullptr, &err)) { std::printf("gen: %s\n", err.c_str()); return 1; }
   const double gen_ms = Ms(t0);
+  std::printf("prof ms: run_layers %.0f (linear %.0f, norm-weight reads %.0f) of generate %.0f\n", qwen3_detail::g_prof[0], qwen3_detail::g_prof[1], qwen3_detail::g_prof[3], gen_ms);
 
   // vocoder
   NpuTtsVocoder voc;

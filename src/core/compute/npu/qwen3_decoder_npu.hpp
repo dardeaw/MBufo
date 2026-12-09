@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <chrono>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -45,6 +46,13 @@ struct Qwen3NpuDecoderConfig {
 };
 
 namespace qwen3_detail {
+
+/// Debug accumulators (ms) for decode-loop profiling.
+inline double g_prof[4] = {0, 0, 0, 0};  // run_layers, linear, head, reads
+inline double NowMs() {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 inline void RmsNormRow(const float* x, const float* w, std::size_t dim,
                        float eps, float* y) {
@@ -290,7 +298,8 @@ public:
       if (it == wcache_.end()) {
         auto m = std::make_unique<QuantWeightMatrix>();
         if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden, mode_,
-                                   true, m.get(), error))
+                                   true, m.get(), error,
+                                   std::getenv("NPU_DEC_FORCE1024") != nullptr))
           return false;
         it = wcache_.emplace(key, std::move(m)).first;
       }
@@ -347,11 +356,60 @@ public:
   [[nodiscard]] std::size_t hidden_size() const noexcept { return cfg_.hidden; }
 
 private:
+  /// Several Linears sharing one input (QKV, gate+up) as ONE GEMM when weights are
+  /// cached: fewer dispatches and fewer padded blocks (decode is block-bound).
+  [[nodiscard]] bool LinearMulti(const std::vector<std::string>& names,
+                                 const std::vector<std::size_t>& Ns,
+                                 std::span<const float> x, std::size_t M,
+                                 std::size_t K,
+                                 const std::vector<std::vector<float>*>& outs,
+                                 double* npu_ms, std::string* error) {
+    if (!cfg_.cache_weights) {
+      for (std::size_t i = 0; i < names.size(); ++i)
+        if (!LinearNpu(names[i], x, M, Ns[i], K, outs[i], npu_ms, error))
+          return false;
+      return true;
+    }
+    const double tl0 = qwen3_detail::NowMs();
+    struct LinTimer { double t0; ~LinTimer() { qwen3_detail::g_prof[1] += qwen3_detail::NowMs() - t0; } } lin_timer{tl0};
+    std::size_t Nsum = 0;
+    for (auto n : Ns) Nsum += n;
+    const std::string key = names[0] + "+fused" + std::to_string(names.size());
+    auto it = wcache_.find(key);
+    if (it == wcache_.end()) {
+      std::vector<float> all(Nsum * K), w;
+      std::size_t row = 0;
+      for (std::size_t i = 0; i < names.size(); ++i) {
+        if (!reader_.ReadF32(names[i], Ns[i] * K, &w, error)) return false;
+        std::copy(w.begin(), w.end(), all.begin() + row * K);
+        row += Ns[i];
+      }
+      auto m = std::make_unique<QuantWeightMatrix>();
+      if (!engine_->PackMatrixNK(all.data(), Nsum, K, mode_, true, m.get(), error))
+        return false;
+      it = wcache_.emplace(key, std::move(m)).first;
+    }
+    std::vector<float> y(M * Nsum);
+    if (!engine_->Gemm(x.data(), M, *it->second, y.data(), nullptr, npu_ms, error))
+      return false;
+    std::size_t col = 0;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      outs[i]->resize(M * Ns[i]);
+      for (std::size_t r = 0; r < M; ++r)
+        std::copy(y.begin() + r * Nsum + col, y.begin() + r * Nsum + col + Ns[i],
+                  outs[i]->begin() + r * Ns[i]);
+      col += Ns[i];
+    }
+    return true;
+  }
+
   [[nodiscard]] bool LinearNpu(const std::string& weight_name,
                                std::span<const float> x, std::size_t M,
                                std::size_t N, std::size_t K,
                                std::vector<float>* y, double* npu_ms,
                                std::string* error) {
+    const double tl0 = qwen3_detail::NowMs();
+    struct LinTimer { double t0; ~LinTimer() { qwen3_detail::g_prof[1] += qwen3_detail::NowMs() - t0; } } lin_timer{tl0};
     QuantWeightMatrix local;
     const QuantWeightMatrix* qm = &local;
     if (cfg_.cache_weights) {
@@ -360,7 +418,8 @@ private:
         std::vector<float> w;
         auto m = std::make_unique<QuantWeightMatrix>();
         if (!reader_.ReadF32(weight_name, N * K, &w, error) ||
-            !engine_->PackMatrixNK(w.data(), N, K, mode_, true, m.get(), error))
+            !engine_->PackMatrixNK(w.data(), N, K, mode_, true, m.get(), error,
+                               std::getenv("NPU_DEC_FORCE1024") != nullptr))
           return false;
         it = wcache_.emplace(weight_name, std::move(m)).first;
       }
@@ -386,6 +445,18 @@ private:
       const std::vector<std::size_t>* tap_layers = nullptr,
       std::vector<std::vector<float>>* tap_snaps = nullptr,
       const std::vector<std::uint8_t>* key_keep = nullptr) {
+    const double t0 = qwen3_detail::NowMs();
+    const bool ok = RunLayersImpl(h, T, pos_base, append_kv, npu_ms, error, tap_layers, tap_snaps, key_keep);
+    qwen3_detail::g_prof[0] += qwen3_detail::NowMs() - t0;
+    return ok;
+  }
+
+  [[nodiscard]] bool RunLayersImpl(
+      std::vector<float>* h, std::size_t T, std::size_t pos_base,
+      bool append_kv, double* npu_ms, std::string* error,
+      const std::vector<std::size_t>* tap_layers = nullptr,
+      std::vector<std::vector<float>>* tap_snaps = nullptr,
+      const std::vector<std::uint8_t>* key_keep = nullptr) {
     const std::size_t H = cfg_.hidden;
     const std::size_t F = cfg_.inter;
     const std::size_t nh = cfg_.n_heads;
@@ -405,6 +476,7 @@ private:
 
     for (std::size_t li = 0; li < cfg_.layers; ++li) {
       const std::string p = cfg_.layers_prefix + "." + std::to_string(li);
+      const double tr0 = qwen3_detail::NowMs();
       if (!reader_.ReadF32(p + ".input_layernorm.weight", H, &in_w, error) ||
           !reader_.ReadF32(p + ".post_attention_layernorm.weight", H, &post_w,
                            error) ||
@@ -412,16 +484,15 @@ private:
           !reader_.ReadF32(p + ".self_attn.k_norm.weight", hd, &kn_w, error)) {
         return false;
       }
+      qwen3_detail::g_prof[3] += qwen3_detail::NowMs() - tr0;
       for (std::size_t t = 0; t < T; ++t) {
         qwen3_detail::RmsNormRow(h->data() + t * H, in_w.data(), H,
                                  cfg_.rms_eps, x.data() + t * H);
       }
-      if (!LinearNpu(p + ".self_attn.q_proj.weight", x, T, qd, H, &q_all,
-                     npu_ms, error) ||
-          !LinearNpu(p + ".self_attn.k_proj.weight", x, T, kd, H, &k_all,
-                     npu_ms, error) ||
-          !LinearNpu(p + ".self_attn.v_proj.weight", x, T, kd, H, &v_all,
-                     npu_ms, error)) {
+      if (!LinearMulti({p + ".self_attn.q_proj.weight", p + ".self_attn.k_proj.weight",
+                        p + ".self_attn.v_proj.weight"},
+                       {qd, kd, kd}, x, T, H, {&q_all, &k_all, &v_all}, npu_ms,
+                       error)) {
         return false;
       }
       for (std::size_t t = 0; t < T; ++t) {
@@ -489,10 +560,8 @@ private:
         qwen3_detail::RmsNormRow(h->data() + t * H, post_w.data(), H,
                                  cfg_.rms_eps, x.data() + t * H);
       }
-      if (!LinearNpu(p + ".mlp.gate_proj.weight", x, T, F, H, &gate, npu_ms,
-                     error) ||
-          !LinearNpu(p + ".mlp.up_proj.weight", x, T, F, H, &up, npu_ms,
-                     error)) {
+      if (!LinearMulti({p + ".mlp.gate_proj.weight", p + ".mlp.up_proj.weight"},
+                       {F, F}, x, T, H, {&gate, &up}, npu_ms, error)) {
         return false;
       }
       for (std::size_t i = 0; i < T * F; ++i) {
