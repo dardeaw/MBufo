@@ -59,8 +59,10 @@ NpuFlashAttention::NpuFlashAttention(HrxSession* session, std::string dir)
 }
 
 bool NpuFlashAttention::Supports(std::size_t n, std::size_t heads) const {
-  return session_ != nullptr && n > 0 &&
-         bundles_.count({heads, PaddedLength(n)}) != 0;
+  if (session_ == nullptr || n == 0)
+    return false;
+  const auto it = bundles_.lower_bound({heads, PaddedLength(n)});
+  return it != bundles_.end() && it->first.first == heads;
 }
 
 bool NpuFlashAttention::EnsureKernel(const Bundle& b, std::size_t n,
@@ -140,9 +142,11 @@ bool NpuFlashAttention::EnsureBuffers(std::size_t bytes, std::string* error) {
 bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
                             std::size_t n, std::size_t heads, float* ctx,
                             std::string* error) {
-  const std::size_t pad = PaddedLength(n);
-  const auto it = bundles_.find({heads, pad});
-  if (session_ == nullptr || it == bundles_.end()) {
+  // Smallest bundle of this head count that holds n rows (a longer bundle runs
+  // a shorter n through the patched length, as for 4128 -> 4608).
+  const auto it = bundles_.lower_bound({heads, PaddedLength(n)});
+  const std::size_t pad = it != bundles_.end() ? it->first.second : 0;
+  if (session_ == nullptr || it == bundles_.end() || it->first.first != heads) {
     if (error != nullptr)
       *error = "flash attention: no kernel for this shape";
     return false;

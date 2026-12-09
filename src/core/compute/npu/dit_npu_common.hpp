@@ -34,7 +34,7 @@ namespace mbufo::core::npu::dit {
 /// Optional timing of the DiT host/NPU split (NPU_DIT_PROF=1 prints it from the
 /// tests). All timers are on the calling thread; ParFor regions are inside them.
 struct DitProf {
-  double attn_pre_ms{0}, flash_ms{0}, host_attn_ms{0};
+  double attn_pre_ms{0}, flash_ms{0}, host_attn_ms{0}, lin_pack_ms{0}, lin_resize_ms{0};
   double lin_total_ms{0}, lin_gemm_ms{0};
   std::size_t lin_calls{0}, flash_calls{0};
   std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
@@ -57,9 +57,9 @@ inline void DitProfPrint(const char* tag) {
   std::printf(
       "[dit-prof %s] total %.0f ms | linear %.0f (gemm %.0f, read/pack/other %.0f, "
       "%zu calls) | attn: qknorm+rope+copy %.0f, npu flash %.0f (%zu calls), "
-      "host attn %.0f | rest (modulation, norms, act, residual, text/VAE glue) %.0f\n",
+      "pack(first-use) %.0f resize %.0f | host attn %.0f | rest (modulation, norms, act, residual, text/VAE glue) %.0f\n",
       tag, total, p.lin_total_ms, p.lin_gemm_ms, lin_other, p.lin_calls,
-      p.attn_pre_ms, p.flash_ms, p.flash_calls, p.host_attn_ms, other);
+      p.attn_pre_ms, p.flash_ms, p.flash_calls, p.lin_pack_ms, p.lin_resize_ms, p.host_attn_ms, other);
   std::fflush(stdout);
 }
 
@@ -400,6 +400,7 @@ inline void JointAttnTables(
       return;
     }
     const auto prof_host = std::chrono::steady_clock::now();
+    if (std::getenv("NPU_DIT_PROF") != nullptr) std::fprintf(stderr, "[host-attn] n=%zu heads=%zu err=%s sup=%d\n", Sq, n_heads, flash_error.c_str(), engine ? int(engine->FlashAttentionSupports(Sq, n_heads)) : -1);
     HostAttentionParams hp;
     hp.n = Sq;
     hp.heads = n_heads;
@@ -491,6 +492,8 @@ private:
              : 7000ULL) << 20U;
     if (cache_budget != 0 && N % 256u == 0u && K % 256u == 0u) {
       auto it = cache_.find(weight_name);
+      const auto prof_pack = std::chrono::steady_clock::now();
+      const bool was_miss = it == cache_.end();
       if (it == cache_.end() &&
           cache_bytes_ + N * K + N * K / 16 <= cache_budget) {
         std::vector<float> w0;
@@ -507,9 +510,12 @@ private:
         cache_bytes_ += N * K + N * K / 16;
         it = cache_.emplace(weight_name, std::move(e)).first;
       }
+      if (was_miss) Prof().lin_pack_ms += ProfMs(prof_pack);
       if (it != cache_.end()) {
         std::vector<float> b0;
+        const auto prof_rs = std::chrono::steady_clock::now();
         y->resize(M * N);
+        Prof().lin_resize_ms += ProfMs(prof_rs);
         return TimedGemm(x.data(), M, it->second->qm, y->data(),
                              bias_name.empty() ? nullptr : it->second->bias.data(),
                              npu_ms, error);
