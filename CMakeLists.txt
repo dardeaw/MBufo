@@ -749,6 +749,8 @@ if (BUILD_TESTING)
       SKIP_RETURN_CODE 77
       RESOURCE_LOCK npu)
 
+    add_executable(npu_tts_vocoder_test tests/core/npu_tts_vocoder_test.cpp)
+    target_link_libraries(npu_tts_vocoder_test PRIVATE mbufo_core mbufo_npu)
     add_executable(npu_whisper_encoder_test tests/core/npu_whisper_encoder_test.cpp)
     target_link_libraries(npu_whisper_encoder_test PRIVATE mbufo_core mbufo_npu mbufo_qwen3_asr)
     add_executable(npu_gemm_bench tools/bench/npu_gemm_bench.cpp)

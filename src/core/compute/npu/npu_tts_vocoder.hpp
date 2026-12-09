@@ -1,0 +1,586 @@
+#pragma once
+// Qwen3-TTS 12 Hz speech-tokenizer decoder ("vocoder": codes -> 24 kHz audio) on
+// the NPU quantized-GEMM engine. Linears, causal convs (im2col) and transposed
+// convs (GEMM into [T, cout*k], then overlap-add) run as engine GEMMs; Snake,
+// depthwise conv, RMS/LayerNorm, rope, sliding-window attention and residuals are
+// multithreaded host code. Mirrors src/models/qwen3_tts/hip/speech_decoder_*.
+// Offline (whole sequence) decode only.
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "src/core/compute/npu/npu_host_math.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/compute/npu/npu_op_graph.hpp"
+#include "src/core/compute/npu/npu_quant_gemm.hpp"
+#include "src/core/compute/npu/npu_shard_reader.hpp"
+
+namespace mbufo::core::npu {
+
+class NpuTtsVocoder {
+public:
+  struct Prof {
+    double lin_ms{0}, conv_ms{0}, convt_ms{0}, snake_ms{0}, attn_ms{0}, other_ms{0},
+        total_ms{0};
+  } prof;
+
+  bool Open(const std::string& dir, NpuQuantGemmEngine* eng, std::string* err) {
+    eng_ = eng;
+    err_ = err;
+    cpu_ = std::getenv("MBUFO_NPU_CPU_BASELINE") != nullptr;
+    if (!NpuShardReader::OpenDir(dir, &rd_, err)) return false;
+    return Load();
+  }
+
+  /// codes: [frames, 16] -> samples (frames * 1920), clamped to [-1, 1].
+  bool Decode(const std::vector<std::uint32_t>& codes, std::size_t F,
+              std::vector<float>* wav) {
+    prof = Prof{};
+    const auto t_all = Clock::now();
+    auto t = Clock::now();
+    // --- quantizer
+    std::vector<float> sem(F * 256), aco(F * 256, 0.0F), h(F * 512), ap(F * 512);
+    ParFor(F, [&](std::size_t b, std::size_t e) {
+      for (std::size_t f = b; f < e; ++f) {
+        const std::uint32_t c0 = codes[f * 16];
+        for (std::size_t i = 0; i < 256; ++i)
+          sem[f * 256 + i] = cb_sem_[c0 * 256 + i] / std::max(use_sem_[c0], 1e-5F);
+        for (std::size_t g = 1; g < 16; ++g) {
+          const std::uint32_t c = codes[f * 16 + g];
+          const float inv = 1.0F / std::max(use_aco_[g - 1][c], 1e-5F);
+          for (std::size_t i = 0; i < 256; ++i)
+            aco[f * 256 + i] += cb_aco_[g - 1][c * 256 + i] * inv;
+        }
+      }
+    }, 4);
+    prof.other_ms += Ms(t);
+    if (!Linear(proj_sem_, sem, F, &h) || !Linear(proj_aco_, aco, F, &ap)) return false;
+    Add(&h, ap);
+    // --- pre-conv + transformer
+    std::vector<float> x1024;
+    if (!Conv(pre_conv_, h, F, &x1024)) return false;
+    std::vector<float> x(F * 512);
+    if (!Linear(tin_, x1024, F, &x)) return false;
+    if (!Transformer(&x, F)) return false;
+    std::vector<float> y;
+    if (!Linear(tout_, x, F, &y)) return false;
+    // --- upsample x2 x2 with ConvNeXt
+    std::size_t T = F;
+    for (auto& st : up_) {
+      std::vector<float> u;
+      if (!ConvT(st.up, y, T, &u)) return false;
+      T *= 2;
+      t = Clock::now();
+      std::vector<float> dw(T * 1024), nm(T * 1024);
+      Depthwise(st, u, T, &dw);
+      LayerNorm(dw, st.nw, st.nb, T, 1024, 1e-6F, &nm);
+      prof.other_ms += Ms(t);
+      std::vector<float> wide;
+      if (!Linear(st.pw1, nm, T, &wide)) return false;
+      t = Clock::now();
+      ParFor(wide.size(), [&](std::size_t b, std::size_t e) {
+        GeluErf(wide.data() + b, wide.data() + b, e - b);
+      }, 16384);
+      prof.other_ms += Ms(t);
+      if (!Linear(st.pw2, wide, T, &nm)) return false;
+      t = Clock::now();
+      ScaleAdd(&u, nm, st.gamma, T, 1024);
+      prof.other_ms += Ms(t);
+      y = std::move(u);
+    }
+    // --- decoder
+    std::vector<float> d;
+    if (!Conv(dec_in_, y, T, &d)) return false;
+    std::size_t C = 1536;
+    for (auto& blk : blocks_) {
+      std::vector<float> a(d.size());
+      Snake(blk.act, d, T, C, &a);
+      std::vector<float> u;
+      if (!ConvT(blk.up, a, T, &u)) return false;
+      T *= blk.up.stride;
+      C /= 2;
+      for (auto& r : blk.res) {
+        std::vector<float> br(u.size()), w1;
+        Snake(r.a1, u, T, C, &br);
+        if (!Conv(r.c1, br, T, &w1)) return false;
+        Snake(r.a2, w1, T, C, &br);
+        if (!Conv(r.c2, br, T, &w1)) return false;
+        t = Clock::now();
+        Add(&u, w1);
+        prof.other_ms += Ms(t);
+      }
+      d = std::move(u);
+    }
+    std::vector<float> a(d.size());
+    Snake(act_out_, d, T, 96, &a);
+    std::vector<float> o;
+    if (!Conv(out_conv_, a, T, &o)) return false;
+    wav->resize(T);
+    for (std::size_t i = 0; i < T; ++i) (*wav)[i] = std::min(1.0F, std::max(-1.0F, o[i]));
+    prof.total_ms = Ms(t_all);
+    return true;
+  }
+
+private:
+  using Clock = std::chrono::steady_clock;
+  static double Ms(Clock::time_point a) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - a).count();
+  }
+
+  struct G {
+    QuantWeightMatrix qm;
+    std::size_t n{0}, k{0}, np{0}, kp{0};
+    std::vector<float> bias;  // size np (zeros when absent)
+    std::vector<float> w_cpu;  // exact [n, k] fp32 (CPU baseline only)
+  };
+  struct Conv1 {
+    G g;
+    std::size_t cin{0}, cout{0}, k{0}, dil{1};
+  };
+  struct ConvTr {
+    G g;  // rows n = co*k + tap, K = cin
+    std::vector<float> bias;
+    std::size_t cin{0}, cout{0}, k{0}, stride{1};
+  };
+  struct Snk { std::vector<float> ea, ib; };
+  struct Res { Snk a1, a2; Conv1 c1, c2; };
+  struct Blk { Snk act; ConvTr up; Res res[3]; };
+  struct Stage {
+    ConvTr up;
+    std::vector<float> dw, dwb, nw, nb, gamma;
+    G pw1, pw2;
+  };
+  struct Layer {
+    G q, k, v, o, gate, up, down;
+    std::vector<float> in_n, post_n, s_attn, s_mlp;
+  };
+
+  bool Rd(const std::string& n, std::size_t c, std::vector<float>* o) {
+    return rd_.ReadF32(n, c, o, err_);
+  }
+  bool PackG(const std::vector<float>& w, std::size_t N, std::size_t K,
+             const std::vector<float>* bias, G* g) {
+    g->n = N; g->k = K;
+    if (cpu_) {  // exact-size fp32 GEMM on the host, no tile padding
+      g->np = N; g->kp = K; g->w_cpu = w;
+      g->bias.assign(N, 0.0F);
+      if (bias != nullptr) std::copy(bias->begin(), bias->end(), g->bias.begin());
+      return true;
+    }
+    g->np = (N + 255) / 256 * 256;
+    g->kp = (K + 255) / 256 * 256;
+    std::vector<float> wp(g->np * g->kp, 0.0F);
+    for (std::size_t r = 0; r < N; ++r)
+      std::memcpy(&wp[r * g->kp], &w[r * K], K * sizeof(float));
+    graph::RoundBfp16Ebs8NK(wp.data(), g->np, g->kp);
+    g->bias.assign(g->np, 0.0F);
+    if (bias != nullptr) std::copy(bias->begin(), bias->end(), g->bias.begin());
+    return eng_->PackMatrixNK(wp.data(), g->np, g->kp, NpuQuantMode::kQ8Bfp16, true,
+                              &g->qm, err_, true);
+  }
+  bool LoadLin(const std::string& p, std::size_t N, std::size_t K, bool bias, G* g) {
+    std::vector<float> w, b;
+    if (!Rd(p + ".weight", N * K, &w)) return false;
+    if (bias && !Rd(p + ".bias", N, &b)) return false;
+    return PackG(w, N, K, bias ? &b : nullptr, g);
+  }
+  bool LoadConv(const std::string& p, std::size_t cin, std::size_t cout, std::size_t k,
+                std::size_t dil, Conv1* c) {
+    std::vector<float> w, b;
+    if (!Rd(p + ".weight", cout * cin * k, &w) || !Rd(p + ".bias", cout, &b)) return false;
+    std::vector<float> nk(cout * k * cin);
+    for (std::size_t co = 0; co < cout; ++co)
+      for (std::size_t ci = 0; ci < cin; ++ci)
+        for (std::size_t t = 0; t < k; ++t)
+          nk[co * k * cin + t * cin + ci] = w[(co * cin + ci) * k + t];
+    c->cin = cin; c->cout = cout; c->k = k; c->dil = dil;
+    return PackG(nk, cout, k * cin, &b, &c->g);
+  }
+  bool LoadConvT(const std::string& p, std::size_t cin, std::size_t cout, std::size_t k,
+                 std::size_t stride, ConvTr* c) {
+    std::vector<float> w;
+    if (!Rd(p + ".weight", cin * cout * k, &w) || !Rd(p + ".bias", cout, &c->bias))
+      return false;
+    std::vector<float> nk(cout * k * cin);
+    for (std::size_t ci = 0; ci < cin; ++ci)
+      for (std::size_t co = 0; co < cout; ++co)
+        for (std::size_t t = 0; t < k; ++t)
+          nk[(co * k + t) * cin + ci] = w[(ci * cout + co) * k + t];
+    c->cin = cin; c->cout = cout; c->k = k; c->stride = stride;
+    return PackG(nk, cout * k, cin, nullptr, &c->g);
+  }
+  bool LoadSnake(const std::string& a, const std::string& b, std::size_t c, Snk* s) {
+    std::vector<float> al, be;
+    if (!Rd(a, c, &al) || !Rd(b, c, &be)) return false;
+    s->ea.resize(c); s->ib.resize(c);
+    for (std::size_t i = 0; i < c; ++i) {
+      s->ea[i] = std::exp(al[i]);
+      s->ib[i] = 1.0F / (std::exp(be[i]) + 1e-9F);
+    }
+    return true;
+  }
+
+  bool Load() {
+    std::vector<float> w;
+    const std::string q = "decoder.quantizer.";
+    if (!Rd(q + "rvq_first.vq.layers.0._codebook.embedding_sum", 2048 * 256, &cb_sem_) ||
+        !Rd(q + "rvq_first.vq.layers.0._codebook.cluster_usage", 2048, &use_sem_))
+      return false;
+    cb_aco_.resize(15);
+    use_aco_.resize(15);
+    for (std::size_t g = 0; g < 15; ++g) {
+      const std::string p = q + "rvq_rest.vq.layers." + std::to_string(g) + "._codebook.";
+      if (!Rd(p + "embedding_sum", 2048 * 256, &cb_aco_[g]) ||
+          !Rd(p + "cluster_usage", 2048, &use_aco_[g]))
+        return false;
+    }
+    if (!LoadLin(q + "rvq_first.output_proj", 512, 256, false, &proj_sem_) ||
+        !LoadLin(q + "rvq_rest.output_proj", 512, 256, false, &proj_aco_))
+      return false;
+    if (!LoadConv("decoder.pre_conv.conv", 512, 1024, 3, 1, &pre_conv_)) return false;
+    const std::string t = "decoder.pre_transformer.";
+    if (!LoadLin(t + "input_proj", 512, 1024, true, &tin_) ||
+        !LoadLin(t + "output_proj", 1024, 512, true, &tout_) ||
+        !Rd(t + "norm.weight", 512, &norm_w_))
+      return false;
+    layers_.resize(8);
+    for (std::size_t l = 0; l < 8; ++l) {
+      const std::string p = t + "layers." + std::to_string(l) + ".";
+      Layer& L = layers_[l];
+      if (!LoadLin(p + "self_attn.q_proj", 1024, 512, false, &L.q) ||
+          !LoadLin(p + "self_attn.k_proj", 1024, 512, false, &L.k) ||
+          !LoadLin(p + "self_attn.v_proj", 1024, 512, false, &L.v) ||
+          !LoadLin(p + "self_attn.o_proj", 512, 1024, false, &L.o) ||
+          !LoadLin(p + "mlp.gate_proj", 1024, 512, false, &L.gate) ||
+          !LoadLin(p + "mlp.up_proj", 1024, 512, false, &L.up) ||
+          !LoadLin(p + "mlp.down_proj", 512, 1024, false, &L.down) ||
+          !Rd(p + "input_layernorm.weight", 512, &L.in_n) ||
+          !Rd(p + "post_attention_layernorm.weight", 512, &L.post_n) ||
+          !Rd(p + "self_attn_layer_scale.scale", 512, &L.s_attn) ||
+          !Rd(p + "mlp_layer_scale.scale", 512, &L.s_mlp))
+        return false;
+    }
+    up_.resize(2);
+    for (std::size_t i = 0; i < 2; ++i) {
+      const std::string p = "decoder.upsample." + std::to_string(i) + ".";
+      Stage& s = up_[i];
+      if (!LoadConvT(p + "0.conv", 1024, 1024, 2, 2, &s.up) ||
+          !Rd(p + "1.dwconv.conv.weight", 1024 * 7, &s.dw) ||
+          !Rd(p + "1.dwconv.conv.bias", 1024, &s.dwb) ||
+          !Rd(p + "1.norm.weight", 1024, &s.nw) || !Rd(p + "1.norm.bias", 1024, &s.nb) ||
+          !Rd(p + "1.gamma", 1024, &s.gamma) ||
+          !LoadLin(p + "1.pwconv1", 4096, 1024, true, &s.pw1) ||
+          !LoadLin(p + "1.pwconv2", 1024, 4096, true, &s.pw2))
+        return false;
+    }
+    if (!LoadConv("decoder.decoder.0.conv", 1024, 1536, 7, 1, &dec_in_)) return false;
+    const std::size_t rates[4] = {8, 5, 4, 3};
+    const std::size_t dils[3] = {1, 3, 9};
+    std::size_t cin = 1536;
+    blocks_.resize(4);
+    for (std::size_t b = 0; b < 4; ++b) {
+      const std::size_t cout = cin / 2;
+      const std::string p = "decoder.decoder." + std::to_string(b + 1) + ".block.";
+      Blk& B = blocks_[b];
+      if (!LoadSnake(p + "0.alpha", p + "0.beta", cin, &B.act) ||
+          !LoadConvT(p + "1.conv", cin, cout, rates[b] * 2, rates[b], &B.up))
+        return false;
+      for (std::size_t u = 0; u < 3; ++u) {
+        const std::string r = p + std::to_string(u + 2) + ".";
+        if (!LoadSnake(r + "act1.alpha", r + "act1.beta", cout, &B.res[u].a1) ||
+            !LoadConv(r + "conv1.conv", cout, cout, 7, dils[u], &B.res[u].c1) ||
+            !LoadSnake(r + "act2.alpha", r + "act2.beta", cout, &B.res[u].a2) ||
+            !LoadConv(r + "conv2.conv", cout, cout, 1, 1, &B.res[u].c2))
+          return false;
+      }
+      cin = cout;
+    }
+    return LoadSnake("decoder.decoder.5.alpha", "decoder.decoder.5.beta", 96, &act_out_) &&
+           LoadConv("decoder.decoder.6.conv", 96, 1, 7, 1, &out_conv_);
+  }
+
+  // ---- GEMM wrappers
+  bool RunG(const G& g, const float* A, std::size_t m, float* C) {
+    if (cpu_) {
+      const SgemmFn sg = HostSgemmFn();
+      if (sg == nullptr) { *err_ = "no OpenBLAS"; return false; }
+      sg(101, 111, 112, int(m), int(g.n), int(g.k), 1.0F, A, int(g.k), g.w_cpu.data(),
+         int(g.k), 0.0F, C, int(g.n));
+      ParFor(m, [&](std::size_t b, std::size_t e) {
+        for (std::size_t r = b; r < e; ++r)
+          for (std::size_t c = 0; c < g.n; ++c) C[r * g.n + c] += g.bias[c];
+      }, 256);
+      return true;
+    }
+    return eng_->Gemm(A, m, g.qm, C, g.bias.data(), nullptr, err_);
+  }
+  bool Linear(const G& g, const std::vector<float>& x, std::size_t m, std::vector<float>* y) {
+    const auto t0 = Clock::now();
+    y->resize(m * g.n);
+    std::vector<float> a, c;
+    const float* A = x.data();
+    if (g.kp != g.k) {
+      a.assign(m * g.kp, 0.0F);
+      for (std::size_t r = 0; r < m; ++r)
+        std::memcpy(&a[r * g.kp], &x[r * g.k], g.k * sizeof(float));
+      A = a.data();
+    }
+    if (g.np == g.n) {
+      if (!RunG(g, A, m, y->data())) return false;
+    } else {
+      c.resize(m * g.np);
+      if (!RunG(g, A, m, c.data())) return false;
+      for (std::size_t r = 0; r < m; ++r)
+        std::memcpy(&(*y)[r * g.n], &c[r * g.np], g.n * sizeof(float));
+    }
+    prof.lin_ms += Ms(t0);
+    return true;
+  }
+  bool Conv(const Conv1& cv, const std::vector<float>& x, std::size_t T,
+            std::vector<float>* y) {
+    const auto t0 = Clock::now();
+    const G& g = cv.g;
+    y->resize(T * cv.cout);
+    const std::size_t tile = 8192;
+    std::vector<float> a, c;
+    const std::size_t pad = (cv.k - 1) * cv.dil;
+    for (std::size_t t1 = 0; t1 < T; t1 += tile) {
+      const std::size_t m = std::min(tile, T - t1);
+      const float* A;
+      if (cv.k == 1 && g.kp == cv.cin) {
+        A = &x[t1 * cv.cin];
+      } else {
+        a.assign(m * g.kp, 0.0F);
+        ParFor(m, [&](std::size_t b, std::size_t e) {
+          for (std::size_t i = b; i < e; ++i)
+            for (std::size_t tap = 0; tap < cv.k; ++tap) {
+              const std::ptrdiff_t s =
+                  std::ptrdiff_t(t1 + i) - std::ptrdiff_t(pad) + std::ptrdiff_t(tap * cv.dil);
+              if (s < 0) continue;
+              std::memcpy(&a[i * g.kp + tap * cv.cin], &x[std::size_t(s) * cv.cin],
+                          cv.cin * sizeof(float));
+            }
+        }, 16);
+        A = a.data();
+      }
+      if (g.np == cv.cout) {
+        if (!RunG(g, A, m, &(*y)[t1 * cv.cout])) return false;
+      } else {
+        c.resize(m * g.np);
+        if (!RunG(g, A, m, c.data())) return false;
+        ParFor(m, [&](std::size_t b, std::size_t e) {
+          for (std::size_t i = b; i < e; ++i)
+            std::memcpy(&(*y)[(t1 + i) * cv.cout], &c[i * g.np], cv.cout * sizeof(float));
+        }, 64);
+      }
+    }
+    prof.conv_ms += Ms(t0);
+    if (std::getenv("VOC_PROF")) std::fprintf(stderr, "[conv] cin %zu cout %zu k %zu T %zu kp %zu np %zu: %.1f ms\n", cv.cin, cv.cout, cv.k, T, g.kp, g.np, Ms(t0));
+    return true;
+  }
+  bool ConvT(const ConvTr& cv, const std::vector<float>& x, std::size_t T,
+             std::vector<float>* y) {
+    const auto t0 = Clock::now();
+    const G& g = cv.g;
+    const std::size_t To = T * cv.stride, N = g.n;
+    y->assign(To * cv.cout, 0.0F);
+    std::vector<float> a, c;
+    const std::size_t tile = 4096;
+    for (std::size_t t1 = 0; t1 < T; t1 += tile) {
+      const std::size_t m = std::min(tile, T - t1);
+      const float* A = &x[t1 * cv.cin];
+      if (g.kp != cv.cin) {
+        a.assign(m * g.kp, 0.0F);
+        for (std::size_t r = 0; r < m; ++r)
+          std::memcpy(&a[r * g.kp], &x[(t1 + r) * cv.cin], cv.cin * sizeof(float));
+        A = a.data();
+      }
+      c.resize(m * g.np);
+      if (!RunG(g, A, m, c.data())) return false;
+      // overlap-add: input step t -> output steps t*stride + tap
+      ParFor(m, [&](std::size_t b, std::size_t e) {
+        for (std::size_t i = b; i < e; ++i) {
+          const float* row = &c[i * g.np];
+          for (std::size_t tap = 0; tap < cv.k; ++tap) {
+            const std::size_t ot = (t1 + i) * cv.stride + tap;
+            if (ot >= To) break;
+            float* o = &(*y)[ot * cv.cout];
+            for (std::size_t co = 0; co < cv.cout; ++co) o[co] += row[co * cv.k + tap];
+          }
+        }
+      }, 8);
+    }
+    (void)N;
+    ParFor(To, [&](std::size_t b, std::size_t e) {
+      for (std::size_t r = b; r < e; ++r)
+        for (std::size_t co = 0; co < cv.cout; ++co) (*y)[r * cv.cout + co] += cv.bias[co];
+    }, 256);
+    prof.convt_ms += Ms(t0);
+    return true;
+  }
+
+  // ---- host ops
+  void Snake(const Snk& s, const std::vector<float>& x, std::size_t T, std::size_t C,
+             std::vector<float>* y) {
+    const auto t0 = Clock::now();
+    y->resize(x.size());
+    ParFor(T, [&](std::size_t b, std::size_t e) {
+      for (std::size_t r = b; r < e; ++r) {
+        const float* p = &x[r * C];
+        float* o = &(*y)[r * C];
+        for (std::size_t c = 0; c < C; ++c) {
+          const float sn = std::sin(p[c] * s.ea[c]);
+          o[c] = p[c] + sn * sn * s.ib[c];
+        }
+      }
+    }, 64);
+    prof.snake_ms += Ms(t0);
+  }
+  static void Add(std::vector<float>* a, const std::vector<float>& b) {
+    ParFor(a->size(), [&](std::size_t s, std::size_t e) {
+      for (std::size_t i = s; i < e; ++i) (*a)[i] += b[i];
+    }, 65536);
+  }
+  static void ScaleAdd(std::vector<float>* r, const std::vector<float>& u,
+                       const std::vector<float>& sc, std::size_t T, std::size_t C) {
+    ParFor(T, [&](std::size_t b, std::size_t e) {
+      for (std::size_t t = b; t < e; ++t)
+        for (std::size_t c = 0; c < C; ++c)
+          (*r)[t * C + c] += u[t * C + c] * sc[c];
+    }, 64);
+  }
+  static void LayerNorm(const std::vector<float>& x, const std::vector<float>& w,
+                        const std::vector<float>& b, std::size_t T, std::size_t C,
+                        float eps, std::vector<float>* y) {
+    y->resize(x.size());
+    ParFor(T, [&](std::size_t b0, std::size_t e0) {
+      for (std::size_t r = b0; r < e0; ++r) {
+        const float* p = &x[r * C];
+        double s = 0, ss = 0;
+        for (std::size_t i = 0; i < C; ++i) { s += p[i]; ss += double(p[i]) * p[i]; }
+        const double mean = s / C, var = ss / C - mean * mean;
+        const float inv = float(1.0 / std::sqrt(var + eps));
+        for (std::size_t i = 0; i < C; ++i)
+          (*y)[r * C + i] = (p[i] - float(mean)) * inv * w[i] + b[i];
+      }
+    }, 16);
+  }
+  static void RmsNorm(const std::vector<float>& x, const std::vector<float>& w,
+                      std::size_t T, std::size_t C, std::vector<float>* y) {
+    y->resize(x.size());
+    ParFor(T, [&](std::size_t b0, std::size_t e0) {
+      for (std::size_t r = b0; r < e0; ++r) {
+        const float* p = &x[r * C];
+        double ss = 0;
+        for (std::size_t i = 0; i < C; ++i) ss += double(p[i]) * p[i];
+        const float inv = float(1.0 / std::sqrt(ss / C + 1e-5));
+        for (std::size_t i = 0; i < C; ++i) (*y)[r * C + i] = p[i] * inv * w[i];
+      }
+    }, 16);
+  }
+  void Depthwise(const Stage& st, const std::vector<float>& x, std::size_t T,
+                 std::vector<float>* y) {
+    ParFor(T, [&](std::size_t b, std::size_t e) {
+      for (std::size_t t = b; t < e; ++t)
+        for (std::size_t c = 0; c < 1024; ++c) {
+          float r = st.dwb[c];
+          for (std::size_t tap = 0; tap < 7; ++tap) {
+            const std::ptrdiff_t s = std::ptrdiff_t(t) - 6 + std::ptrdiff_t(tap);
+            if (s >= 0) r += x[std::size_t(s) * 1024 + c] * st.dw[c * 7 + tap];
+          }
+          (*y)[t * 1024 + c] = r;
+        }
+    }, 32);
+  }
+  bool Transformer(std::vector<float>* x, std::size_t F) {
+    std::vector<float> nrm, q, k, v, att(F * 1024), o, gt, up, act(F * 1024);
+    for (auto& L : layers_) {
+      auto t0 = Clock::now();
+      RmsNorm(*x, L.in_n, F, 512, &nrm);
+      prof.other_ms += Ms(t0);
+      if (!Linear(L.q, nrm, F, &q) || !Linear(L.k, nrm, F, &k) || !Linear(L.v, nrm, F, &v))
+        return false;
+      t0 = Clock::now();
+      Rope(&q, &k, F);
+      ParFor(F * 16, [&](std::size_t b, std::size_t e) {
+        std::vector<float> sc(72);
+        for (std::size_t it = b; it < e; ++it) {
+          const std::size_t t = it / 16, h = it % 16;
+          const std::size_t first = t + 1 > 72 ? t + 1 - 72 : 0;
+          float mx = -1e30F;
+          for (std::size_t s = first; s <= t; ++s) {
+            float d = 0;
+            for (std::size_t i = 0; i < 64; ++i) d += q[t * 1024 + h * 64 + i] * k[s * 1024 + h * 64 + i];
+            sc[s - first] = d * 0.125F;
+            mx = std::max(mx, sc[s - first]);
+          }
+          float sum = 0;
+          for (std::size_t s = first; s <= t; ++s) { sc[s - first] = std::exp(sc[s - first] - mx); sum += sc[s - first]; }
+          for (std::size_t i = 0; i < 64; ++i) {
+            float r = 0;
+            for (std::size_t s = first; s <= t; ++s) r += sc[s - first] * v[s * 1024 + h * 64 + i];
+            att[t * 1024 + h * 64 + i] = r / sum;
+          }
+        }
+      }, 8);
+      prof.attn_ms += Ms(t0);
+      if (!Linear(L.o, att, F, &o)) return false;
+      t0 = Clock::now();
+      ScaleAdd(x, o, L.s_attn, F, 512);
+      RmsNorm(*x, L.post_n, F, 512, &nrm);
+      prof.other_ms += Ms(t0);
+      if (!Linear(L.gate, nrm, F, &gt) || !Linear(L.up, nrm, F, &up)) return false;
+      t0 = Clock::now();
+      ParFor(F * 1024, [&](std::size_t b, std::size_t e) {
+        for (std::size_t i = b; i < e; ++i) act[i] = gt[i] / (1.0F + std::exp(-gt[i])) * up[i];
+      }, 4096);
+      prof.other_ms += Ms(t0);
+      if (!Linear(L.down, act, F, &o)) return false;
+      t0 = Clock::now();
+      ScaleAdd(x, o, L.s_mlp, F, 512);
+      prof.other_ms += Ms(t0);
+    }
+    std::vector<float> n2;
+    RmsNorm(*x, norm_w_, F, 512, &n2);
+    *x = std::move(n2);
+    return true;
+  }
+  static void Rope(std::vector<float>* q, std::vector<float>* k, std::size_t F) {
+    ParFor(F, [&](std::size_t b, std::size_t e) {
+      for (std::size_t t = b; t < e; ++t)
+        for (std::size_t h = 0; h < 16; ++h)
+          for (std::size_t p = 0; p < 32; ++p) {
+            const float ang = float(t) * std::pow(10000.0F, -2.0F * float(p) / 64.0F);
+            const float sn = std::sin(ang), cs = std::cos(ang);
+            const std::size_t base = t * 1024 + h * 64 + p;
+            for (auto* m : {q, k}) {
+              const float l = (*m)[base], r = (*m)[base + 32];
+              (*m)[base] = l * cs - r * sn;
+              (*m)[base + 32] = r * cs + l * sn;
+            }
+          }
+    }, 8);
+  }
+
+  bool cpu_{false};
+  NpuQuantGemmEngine* eng_{nullptr};
+  std::string* err_{nullptr};
+  NpuShardReader rd_;
+  std::vector<float> cb_sem_, use_sem_, norm_w_;
+  std::vector<std::vector<float>> cb_aco_, use_aco_;
+  G proj_sem_, proj_aco_, tin_, tout_;
+  Conv1 pre_conv_, dec_in_, out_conv_;
+  std::vector<Layer> layers_;
+  std::vector<Stage> up_;
+  std::vector<Blk> blocks_;
+  Snk act_out_;
+};
+
+}  // namespace mbufo::core::npu
