@@ -6,6 +6,11 @@
 // SMT siblings) these loops ran about 10x slower on the shared host because
 // the extra threads spin-wait against the serving process.
 
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <algorithm>
 #include <cstddef>
 #include <thread>
@@ -28,8 +33,85 @@ namespace mbufo::core::npu {
   return n;
 }
 
+/// Persistent worker pool: D3ParFor() spawns std::threads on every call, which cost more than
+/// the work in D3's ~250 small parallel regions per prompt.
+class HostPool {
+ public:
+  static bool& InJob() { thread_local bool b = false; return b; }
+  static HostPool& Get() { static HostPool p; return p; }
+  template <class F>
+  void Run(std::size_t n, std::size_t min_chunk, F&& fn) {
+    if (InJob()) { fn(std::size_t{0}, n); return; }  // nested: run serially
+    const std::size_t nt = workers_.size() + 1;
+    const std::size_t chunk = std::max<std::size_t>(min_chunk, (n + nt * 4 - 1) / (nt * 4));
+    const std::size_t nchunks = (n + chunk - 1) / chunk;
+    if (nchunks <= 1) { fn(std::size_t{0}, n); return; }
+    std::lock_guard<std::mutex> serial(run_mu_);
+    std::function<void(std::size_t, std::size_t)> f = std::ref(fn);
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      job_ = &f; n_ = n; chunk_ = chunk; next_.store(0); active_ = workers_.size();
+      ++gen_;
+    }
+    cv_.notify_all();
+    InJob() = true; Drain(); InJob() = false;
+    std::unique_lock<std::mutex> lk(m_);
+    done_cv_.wait(lk, [&] { return active_ == 0; });
+    job_ = nullptr;
+  }
+
+ private:
+  HostPool() {
+    unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t nt = std::max<unsigned>(1, std::min<unsigned>(16, hw));
+    for (std::size_t i = 1; i < nt; ++i) workers_.emplace_back([this] { Loop(); });
+  }
+  ~HostPool() {
+    { std::lock_guard<std::mutex> lk(m_); stop_ = true; ++gen_; }
+    cv_.notify_all();
+    for (auto& t : workers_) t.join();
+  }
+  void Drain() {
+    for (;;) {
+      const std::size_t b = next_.fetch_add(chunk_);
+      if (b >= n_) return;
+      (*job_)(b, std::min(n_, b + chunk_));
+    }
+  }
+  void Loop() {
+    std::size_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [&] { return gen_ != seen; });
+        seen = gen_;
+        if (stop_) return;
+      }
+      InJob() = true; Drain(); InJob() = false;
+      { std::lock_guard<std::mutex> lk(m_); if (--active_ == 0) done_cv_.notify_one(); }
+    }
+  }
+  std::vector<std::thread> workers_;
+  std::mutex m_, run_mu_;
+  std::condition_variable cv_, done_cv_;
+  std::function<void(std::size_t, std::size_t)>* job_{nullptr};
+  std::size_t n_{0}, chunk_{1}, gen_{0}, active_{0};
+  std::atomic<std::size_t> next_{0};
+  bool stop_{false};
+};
+
+/// Persistent-pool variant for the single-threaded orchestration loops (D3, EmbeddingGemma 2): many
+/// small regions per prompt, so per-call thread creation dominates. Runs serially when nested or when
+/// another caller owns the pool is NOT assumed: callers must be one thread at a time (it serializes).
+template <class F>
+inline void PoolFor(std::size_t n, F&& fn, std::size_t min_chunk = 64) {
+  if (n == 0) return;
+  HostPool::Get().Run(n, min_chunk, std::forward<F>(fn));
+}
+
 /// fn(begin, end) over [0, n) split across up to HostThreads() threads
-/// (serial when small). Independent iterations only.
+/// (serial when small). Independent iterations only. Spawns threads per call; safe from any
+/// number of concurrent callers (the NPU engine's own pipelines rely on that).
 template <class F>
 inline void ParFor(std::size_t n, F&& fn, std::size_t min_chunk = 64) {
   const std::size_t hw = static_cast<std::size_t>(HostThreads());

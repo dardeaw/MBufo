@@ -22,82 +22,11 @@
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
-#include <atomic>
-#include <condition_variable>
-#include <functional>
-#include <mutex>
-#include <thread>
-
 namespace mbufo::core::npu {
-
-/// Persistent worker pool: D3ParFor() spawns std::threads on every call, which cost more than
-/// the work in D3's ~250 small parallel regions per prompt.
-class D3Pool {
- public:
-  static D3Pool& Get() { static D3Pool p; return p; }
-  template <class F>
-  void Run(std::size_t n, std::size_t min_chunk, F&& fn) {
-    const std::size_t nt = workers_.size() + 1;
-    const std::size_t chunk = std::max<std::size_t>(min_chunk, (n + nt * 4 - 1) / (nt * 4));
-    const std::size_t nchunks = (n + chunk - 1) / chunk;
-    if (nchunks <= 1) { fn(std::size_t{0}, n); return; }
-    std::lock_guard<std::mutex> serial(run_mu_);
-    std::function<void(std::size_t, std::size_t)> f = std::ref(fn);
-    {
-      std::lock_guard<std::mutex> lk(m_);
-      job_ = &f; n_ = n; chunk_ = chunk; next_.store(0); active_ = workers_.size();
-      ++gen_;
-    }
-    cv_.notify_all();
-    Drain();
-    std::unique_lock<std::mutex> lk(m_);
-    done_cv_.wait(lk, [&] { return active_ == 0; });
-    job_ = nullptr;
-  }
-
- private:
-  D3Pool() {
-    unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t nt = std::max<unsigned>(1, std::min<unsigned>(16, hw));
-    for (std::size_t i = 1; i < nt; ++i) workers_.emplace_back([this] { Loop(); });
-  }
-  ~D3Pool() {
-    { std::lock_guard<std::mutex> lk(m_); stop_ = true; ++gen_; }
-    cv_.notify_all();
-    for (auto& t : workers_) t.join();
-  }
-  void Drain() {
-    for (;;) {
-      const std::size_t b = next_.fetch_add(chunk_);
-      if (b >= n_) return;
-      (*job_)(b, std::min(n_, b + chunk_));
-    }
-  }
-  void Loop() {
-    std::size_t seen = 0;
-    for (;;) {
-      {
-        std::unique_lock<std::mutex> lk(m_);
-        cv_.wait(lk, [&] { return gen_ != seen; });
-        seen = gen_;
-        if (stop_) return;
-      }
-      Drain();
-      { std::lock_guard<std::mutex> lk(m_); if (--active_ == 0) done_cv_.notify_one(); }
-    }
-  }
-  std::vector<std::thread> workers_;
-  std::mutex m_, run_mu_;
-  std::condition_variable cv_, done_cv_;
-  std::function<void(std::size_t, std::size_t)>* job_{nullptr};
-  std::size_t n_{0}, chunk_{1}, gen_{0}, active_{0};
-  std::atomic<std::size_t> next_{0};
-  bool stop_{false};
-};
 
 template <class F>
 inline void D3ParFor(std::size_t n, F&& fn, std::size_t min_chunk = 1) {
-  D3Pool::Get().Run(n, min_chunk, std::forward<F>(fn));
+  PoolFor(n, std::forward<F>(fn), min_chunk);
 }
 
 #if defined(__GNUC__) && defined(__x86_64__)

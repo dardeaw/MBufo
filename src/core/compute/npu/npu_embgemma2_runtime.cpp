@@ -110,7 +110,7 @@ void RmsNormWeighted(std::span<const float> x, std::span<const float> w,
                      std::size_t rows, std::size_t cols, float pre_scale,
                      float eps, std::vector<float>* out) {
   out->resize(rows * cols);
-  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
+  PoolFor(rows, [&](std::size_t r0, std::size_t r1) {
     for (std::size_t r = r0; r < r1; ++r) {
       const float* xr = x.data() + r * cols;
       float* yr = out->data() + r * cols;
@@ -126,6 +126,23 @@ void RmsNormWeighted(std::span<const float> x, std::span<const float> w,
       }
     }
   }, 8);
+}
+
+#if defined(__GNUC__) && defined(__x86_64__)
+#define EG_CLONES __attribute__((target_clones("avx512f", "avx2,fma", "default")))
+#else
+#define EG_CLONES
+#endif
+/// float dot with 16 independent accumulators (vectorises without -ffast-math).
+EG_CLONES static float DotF(const float* __restrict a, const float* __restrict b, std::size_t n) {
+  float acc[16] = {0};
+  std::size_t i = 0;
+  for (; i + 16 <= n; i += 16)
+    for (std::size_t l = 0; l < 16; ++l) acc[l] += a[i + l] * b[i + l];
+  float s = 0;
+  for (; i < n; ++i) s += a[i] * b[i];
+  for (std::size_t l = 0; l < 16; ++l) s += acc[l];
+  return s;
 }
 
 void ApplyQkvPostAndBidirectionalAttn(
@@ -144,7 +161,7 @@ void ApplyQkvPostAndBidirectionalAttn(
 
   std::vector<float> cos_tab(n_valid * half);
   std::vector<float> sin_tab(n_valid * half);
-  ParFor(n_valid, [&](std::size_t p0, std::size_t p1) {
+  PoolFor(n_valid, [&](std::size_t p0, std::size_t p1) {
     for (std::size_t pos = p0; pos < p1; ++pos) {
       for (std::size_t i = 0; i < half; ++i) {
         const double freq = std::pow(
@@ -157,7 +174,7 @@ void ApplyQkvPostAndBidirectionalAttn(
     }
   }, 16);
 
-  ParFor(n_valid, [&](std::size_t t0, std::size_t t1) {
+  PoolFor(n_valid, [&](std::size_t t0, std::size_t t1) {
   for (std::size_t t = t0; t < t1; ++t) {
     const float* cs = cos_tab.data() + t * half;
     const float* sn = sin_tab.data() + t * half;
@@ -206,7 +223,7 @@ void ApplyQkvPostAndBidirectionalAttn(
 
   ctx_out->assign(n_valid * qd, 0.0F);
   const std::size_t group = n_heads / n_kv_heads;
-  ParFor(n_heads * n_valid, [&](std::size_t w0, std::size_t w1) {
+  PoolFor(n_heads * n_valid, [&](std::size_t w0, std::size_t w1) {
   std::vector<float> scores(n_valid);
   for (std::size_t wi = w0; wi < w1; ++wi) {
     const std::size_t h = wi / n_valid;
@@ -214,39 +231,27 @@ void ApplyQkvPostAndBidirectionalAttn(
     const std::size_t kvh = h / group;
     {
       const float* qvec = q_post.data() + tq * qd + h * head_dim;
+      // Sliding-window layers only look at |tq-tk| <= window: skip the rest entirely.
+      const std::size_t lo = (is_full || tq <= sliding_window) ? 0 : tq - sliding_window;
+      const std::size_t hi = is_full ? n_valid : std::min(n_valid, tq + sliding_window + 1);
       float max_s = -1.0e30F;
-      for (std::size_t tk = 0; tk < n_valid; ++tk) {
-        const std::size_t dist = (tq > tk) ? (tq - tk) : (tk - tq);
-        if (!is_full && dist > sliding_window) {
-          scores[tk] = -1.0e30F;
-          continue;
-        }
-        const float* kvec = k_post.data() + tk * kd + kvh * head_dim;
-        double dot = 0.0;
-        for (std::size_t i = 0; i < head_dim; ++i) {
-          dot += static_cast<double>(qvec[i]) * static_cast<double>(kvec[i]);
-        }
-        const float s = static_cast<float>(dot);
+      for (std::size_t tk = lo; tk < hi; ++tk) {
+        const float s = DotF(qvec, k_post.data() + tk * kd + kvh * head_dim, head_dim);
         scores[tk] = s;
         if (s > max_s) max_s = s;
       }
-      double sum_exp = 0.0;
-      for (std::size_t tk = 0; tk < n_valid; ++tk) {
-        const float e =
-            (scores[tk] <= -1.0e20F) ? 0.0F : std::exp(scores[tk] - max_s);
+      float sum_exp = 0.0F;
+      for (std::size_t tk = lo; tk < hi; ++tk) {
+        const float e = std::exp(scores[tk] - max_s);
         scores[tk] = e;
-        sum_exp += static_cast<double>(e);
+        sum_exp += e;
       }
-      const float inv_sum =
-          (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0F;
+      const float inv_sum = (sum_exp > 0.0F) ? 1.0F / sum_exp : 0.0F;
       float* cdst = ctx_out->data() + tq * qd + h * head_dim;
-      for (std::size_t tk = 0; tk < n_valid; ++tk) {
+      for (std::size_t tk = lo; tk < hi; ++tk) {
         const float p = scores[tk] * inv_sum;
-        if (p == 0.0F) continue;
         const float* vvec = v_post.data() + tk * kd + kvh * head_dim;
-        for (std::size_t i = 0; i < head_dim; ++i) {
-          cdst[i] += p * vvec[i];
-        }
+        for (std::size_t i = 0; i < head_dim; ++i) cdst[i] += p * vvec[i];
       }
     }
   }
@@ -560,26 +565,31 @@ bool NpuEmbGemma2Runtime::InitQuant(
       return true;
     };
 
-    if (!pack_gguf_proj(p + "self_attn.q_proj.weight", qd, H, &L.q_quant) ||
-        !pack_gguf_proj(p + "self_attn.k_proj.weight", kd, H, &L.k_quant) ||
-        !pack_gguf_proj(p + "self_attn.v_proj.weight", kd, H, &L.v_quant) ||
+    auto pack_fused = [&](const std::vector<std::pair<std::string, std::size_t>>& parts,
+                          std::size_t in_dim, QuantWeightMatrix* qm) -> bool {
+      std::vector<float> all, one;
+      std::size_t rows = 0;
+      for (const auto& [name, out_dim] : parts) {
+        if (!ReadTensorF32(reader, name, out_dim * in_dim, &one, error)) return false;
+        all.insert(all.end(), one.begin(), one.end());
+        rows += out_dim;
+      }
+      if (!quant_engine_->PackMatrixNK(all.data(), rows, in_dim, mode, false, qm, error))
+        return false;
+      total_quant_bytes_ += qm->total_packed_bytes;
+      return true;
+    };
+    if (!pack_fused({{p + "self_attn.q_proj.weight", qd}, {p + "self_attn.k_proj.weight", kd},
+                     {p + "self_attn.v_proj.weight", kd}}, H, &L.qkv_quant) ||
         !pack_gguf_proj(p + "self_attn.o_proj.weight", H, qd, &L.o_quant) ||
-        !pack_gguf_proj(p + "mlp.gate_proj.weight", F, H, &L.gate_quant) ||
-        !pack_gguf_proj(p + "mlp.up_proj.weight", F, H, &L.up_quant) ||
+        !pack_fused({{p + "mlp.gate_proj.weight", F}, {p + "mlp.up_proj.weight", F}}, H,
+                    &L.gateup_quant) ||
         !pack_gguf_proj(p + "mlp.down_proj.weight", H, F, &L.down_quant) ||
         !pack_gguf_proj(p + "ple_block.per_layer_input_gate.weight", cfg.ple_dim, H, &L.wpgate_quant) ||
         !pack_gguf_proj(p + "ple_block.per_layer_projection.weight", H, cfg.ple_dim, &L.wpproj_quant)) {
       return false;
     }
 
-    const std::size_t ple_slice = cfg.ple_dim * H;
-    L.ple_proj.assign(ple_proj_all.begin() + li * ple_slice,
-                      ple_proj_all.begin() + (li + 1) * ple_slice);
-    if (!quant_engine_->PackMatrixNK(L.ple_proj.data(), cfg.ple_dim, H, mode,
-                                     false, &L.ple_proj_quant, error)) {
-      return false;
-    }
-    total_quant_bytes_ += L.ple_proj_quant.total_packed_bytes;
 
     if (!ReadTensorF32(reader, p + "ple_block.post_per_layer_input_norm.weight",
                        H, &L.ple_post, error)) {
@@ -594,6 +604,10 @@ bool NpuEmbGemma2Runtime::InitQuant(
     L.scalar = *static_cast<const float*>(sc->data);
   }
 
+  if (!quant_engine_->PackMatrixNK(ple_proj_all.data(), 24 * cfg.ple_dim, cfg.hidden, mode, false,
+                                   &ple_all_quant_, error))
+    return false;
+  total_quant_bytes_ += ple_all_quant_.total_packed_bytes;
   resident_ = true;
   return true;
 }
@@ -638,6 +652,12 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
       y_ple(n_valid * H), y_ple_norm;
   const float ple_pre = 1.0F / std::sqrt(static_cast<float>(H));
 
+  std::vector<float> qkv_buf, gu_buf, ple_all(n_valid * 24 * cfg_.ple_dim);
+  // The per-layer-input projection reads the SAME embeddings in every layer: one GEMM for all 24.
+  if (!quant_engine_->Gemm(emb_f32.data(), n_valid, ple_all_quant_, ple_all.data(), nullptr, nullptr,
+                           error)) {
+    return false;
+  }
   for (std::size_t li = 0; li < 24; ++li) {
     const LayerResident& L = layers_[li];
     const bool full = L.is_full;
@@ -652,14 +672,20 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
     q_raw.resize(n_valid * qd);
     k_raw.resize(n_valid * kd);
     v_raw.resize(n_valid * kd);
-    if (!quant_engine_->Gemm(x_norm.data(), n_valid, L.q_quant, q_raw.data(),
-                             nullptr, nullptr, error) ||
-        !quant_engine_->Gemm(x_norm.data(), n_valid, L.k_quant, k_raw.data(),
-                             nullptr, nullptr, error) ||
-        !quant_engine_->Gemm(x_norm.data(), n_valid, L.v_quant, v_raw.data(),
-                             nullptr, nullptr, error)) {
+    const std::size_t qkv_n = qd + 2 * kd;
+    qkv_buf.resize(n_valid * qkv_n);
+    if (!quant_engine_->Gemm(x_norm.data(), n_valid, L.qkv_quant, qkv_buf.data(), nullptr,
+                             nullptr, error)) {
       return false;
     }
+    PoolFor(n_valid, [&](std::size_t r0, std::size_t r1) {
+      for (std::size_t r = r0; r < r1; ++r) {
+        const float* src = &qkv_buf[r * qkv_n];
+        std::copy(src, src + qd, &q_raw[r * qd]);
+        std::copy(src + qd, src + qd + kd, &k_raw[r * kd]);
+        std::copy(src + qd + kd, src + qkv_n, &v_raw[r * kd]);
+      }
+    }, 16);
 
     ApplyQkvPostAndBidirectionalAttn(
         q_raw.data(), k_raw.data(), v_raw.data(), L.q_norm_f32, L.k_norm_f32,
@@ -674,7 +700,7 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
     RmsNormWeighted(o_raw, L.post_attn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &o_norm);
     h_mid.resize(n_valid * H);
-    ParFor(n_valid * H, [&](std::size_t i0, std::size_t i1) {
+    PoolFor(n_valid * H, [&](std::size_t i0, std::size_t i1) {
       for (std::size_t i = i0; i < i1; ++i) {
         h_mid[i] = h_cur[i] + o_norm[i];
       }
@@ -682,41 +708,39 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
 
     RmsNormWeighted(h_mid, L.pre_ffn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &ffn_in);
-    if (!quant_engine_->Gemm(ffn_in.data(), n_valid, L.gate_quant,
-                             gate_buf.data(), nullptr, nullptr, error) ||
-        !quant_engine_->Gemm(ffn_in.data(), n_valid, L.up_quant, up_buf.data(),
-                             nullptr, nullptr, error)) {
+    gu_buf.resize(n_valid * 2 * F);
+    if (!quant_engine_->Gemm(ffn_in.data(), n_valid, L.gateup_quant, gu_buf.data(), nullptr,
+                             nullptr, error)) {
       return false;
     }
-    ParFor(n_valid * F, [&](std::size_t i0, std::size_t i1) {
-      for (std::size_t i = i0; i < i1; ++i) {
-        act_buf[i] = GeluTanh(gate_buf[i]) * up_buf[i];
-      }
-    }, 4096);
+    PoolFor(n_valid, [&](std::size_t r0, std::size_t r1) {
+      for (std::size_t r = r0; r < r1; ++r)
+        for (std::size_t c = 0; c < F; ++c)
+          act_buf[r * F + c] = GeluTanh(gu_buf[r * 2 * F + c]) * gu_buf[r * 2 * F + F + c];
+    }, 8);
     if (!quant_engine_->Gemm(act_buf.data(), n_valid, L.down_quant,
                              down_raw.data(), nullptr, nullptr, error)) {
       return false;
     }
     RmsNormWeighted(down_raw, L.post_ffn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &down_norm);
-    ParFor(n_valid * H, [&](std::size_t i0, std::size_t i1) {
+    PoolFor(n_valid * H, [&](std::size_t i0, std::size_t i1) {
       for (std::size_t i = i0; i < i1; ++i) {
         h_cur[i] = h_mid[i] + down_norm[i];
       }
     }, 4096);
 
     // Per-layer input block on NPU2 + layer_scalar.
-    if (!quant_engine_->Gemm(emb_f32.data(), n_valid, L.ple_proj_quant,
-                             g_buf.data(), nullptr, nullptr, error)) {
-      return false;
-    }
+    for (std::size_t r = 0; r < n_valid; ++r)
+      std::copy(&ple_all[r * 24 * cfg_.ple_dim + li * cfg_.ple_dim],
+                &ple_all[r * 24 * cfg_.ple_dim + (li + 1) * cfg_.ple_dim], &g_buf[r * cfg_.ple_dim]);
     RmsNormWeighted(g_buf, ple_norm_f32_, n_valid, cfg_.ple_dim, ple_pre,
                     cfg_.rms_eps, &pl_buf);
     if (!quant_engine_->Gemm(h_cur.data(), n_valid, L.wpgate_quant,
                              ple_gate.data(), nullptr, nullptr, error)) {
       return false;
     }
-    ParFor(n_valid * cfg_.ple_dim, [&](std::size_t i0, std::size_t i1) {
+    PoolFor(n_valid * cfg_.ple_dim, [&](std::size_t i0, std::size_t i1) {
       for (std::size_t i = i0; i < i1; ++i) {
         act_ple[i] = GeluTanh(ple_gate[i]) * pl_buf[i];
       }

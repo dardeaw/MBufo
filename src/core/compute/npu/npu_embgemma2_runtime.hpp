@@ -64,6 +64,7 @@ class NpuEmbGemma2Runtime {
                                   std::vector<float>* out_embedding,
                                   double* prefill_ms, std::string* error);
 
+  QuantWeightMatrix ple_all_quant_;  // all 24 layers' per-layer projections as one GEMM (same input)
   struct LayerResident {
     bool is_full{false};
     std::unique_ptr<hrx::ext::bo> in_norm;
@@ -93,6 +94,8 @@ class NpuEmbGemma2Runtime {
     float scalar{1.0F};
 
     // Quantized NPU2 weight matrices (used when quant_mode_ != kBf16).
+    QuantWeightMatrix qkv_quant;     // fused q|k|v rows (one GEMM)
+    QuantWeightMatrix gateup_quant;  // fused gate|up rows (one GEMM)
     QuantWeightMatrix q_quant;
     QuantWeightMatrix k_quant;
     QuantWeightMatrix v_quant;
