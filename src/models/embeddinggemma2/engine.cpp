@@ -13,11 +13,15 @@
 
 namespace mbufo::models::embeddinggemma2 {
 
+namespace { constexpr std::size_t kGraphFromTokens = 400; }
+
 #ifdef MBUFO_ENABLE_NPU
 struct EngineModel::NpuState {
   // Declarative op-graph executor on the shared Q8 engine is the default
   // (see EmbGemma2UseGraph); the dedicated NpuEmbGemma2Runtime is the fallback.
   bool use_graph{false};
+  bool dual{false};  // default: BOTH NPU runtimes resident, picked by length (all on the NPU)
+  bool quant_runtime{false};  // dedicated runtime in Q8/Q4: any length 1..512
   mbufo::core::npu::NpuEmbGemma2Runtime runtime;
   mbufo::core::npu::NpuGraphEmbGemma2 graph_runtime;
 };
@@ -44,9 +48,23 @@ bool EngineModel::LoadNpuWeights(const std::string& kernel_dir,
     qdir = qkenv;
   }
   const char* qenv = std::getenv("MBUFO_NPU_QUANT");
-  state->use_graph = mbufo::core::npu::EmbGemma2UseGraph();
+  // Default = the dedicated Q8 runtime (fused GEMMs, pooled host loops: ~1.4x faster than the
+  // op graph at every length, all GEMMs on the NPU). MBUFO_EMBGEMMA2_GRAPH=1 selects the graph.
+  const bool want_graph = std::getenv("MBUFO_EMBGEMMA2_GRAPH") != nullptr &&
+                          mbufo::core::npu::EmbGemma2UseGraph();
+  const bool default_q8 = (qenv == nullptr || qenv[0] == '\0') && !want_graph;
+  state->use_graph = want_graph;
   bool ok = false;
-  if (state->use_graph) {
+  if (default_q8) {
+    ok = state->runtime.InitQuant(*reader_, config_,
+                                  mbufo::core::npu::NpuQuantMode::kQ8Bfp16, qdir, error_msg);
+    state->quant_runtime = ok;
+    if (ok) {  // long inputs run faster on the op graph (>= kGraphFrom tokens): keep it too
+      state->dual = state->graph_runtime.Init(
+          *reader_, config_, mbufo::core::npu::graph::LinearBackend::kNpuQ8, error_msg);
+      if (!state->dual && error_msg != nullptr) error_msg->clear();
+    }
+  } else if (state->use_graph) {
     ok = state->graph_runtime.Init(
         *reader_, config_, mbufo::core::npu::graph::LinearBackend::kNpuQ8,
         error_msg);
@@ -55,11 +73,13 @@ bool EngineModel::LoadNpuWeights(const std::string& kernel_dir,
     ok = state->runtime.InitQuant(*reader_, config_,
                                   mbufo::core::npu::NpuQuantMode::kQ8Bfp16,
                                   qdir, error_msg);
+    state->quant_runtime = ok;
   } else if (qenv != nullptr &&
              (std::string(qenv) == "q4" || std::string(qenv) == "Q4")) {
     ok = state->runtime.InitQuant(*reader_, config_,
                                   mbufo::core::npu::NpuQuantMode::kQ4Q4nx,
                                   qdir, error_msg);
+    state->quant_runtime = ok;
   } else {
     ok = state->runtime.Init(*reader_, config_, dir, error_msg);
   }
@@ -115,14 +135,18 @@ bool EngineModel::TryNpuEmbed(std::span<const std::uint32_t> ids,
   }
 #ifdef MBUFO_ENABLE_NPU
   const std::size_t max_ids =
-      st->use_graph ? mbufo::core::npu::NpuGraphEmbGemma2::kMaxTokens
-                    : mbufo::core::npu::NpuEmbGemma2Runtime::kFixedSeqLen;
+      (st->use_graph || st->quant_runtime)
+          ? mbufo::core::npu::NpuGraphEmbGemma2::kMaxTokens
+          : mbufo::core::npu::NpuEmbGemma2Runtime::kFixedSeqLen;
   if (ids.size() > max_ids) {
     return false;
   }
   std::vector<float> values;
   double prefill_ms = 0.0;
   std::string run_err;
+  // Both runtimes are NPU Q8; the dedicated one wins up to ~300 tokens, the graph above ~400.
+  const bool use_graph_now =
+      st->use_graph || (st->dual && ids.size() >= kGraphFromTokens);
   const auto sched_res = mbufo::core::npu::RunLaneSync(
       *npu_scheduler_,
       mbufo::core::npu::NpuWorkDesc{
@@ -133,7 +157,7 @@ bool EngineModel::TryNpuEmbed(std::span<const std::uint32_t> ids,
       [&]() {
         mbufo::core::npu::NpuWorkResult wr;
         wr.ok =
-            st->use_graph
+            use_graph_now
                 ? st->graph_runtime.Forward(ids, &values, &prefill_ms, &run_err)
                 : st->runtime.Forward(ids, &values, &prefill_ms, &run_err);
         wr.error = wr.ok ? "ok" : run_err;
