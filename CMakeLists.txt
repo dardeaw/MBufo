@@ -697,6 +697,8 @@ if (BUILD_TESTING)
       PROPERTIES LABELS "npu;hardware;embedding;rerank"
       RESOURCE_LOCK npu SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    add_executable(npu_embgemma2_bench tests/core/npu_embgemma2_bench.cpp)
+    target_link_libraries(npu_embgemma2_bench PRIVATE mbufo_core mbufo_npu)
     add_executable(npu_quant_models_test tests/core/npu_quant_models_test.cpp)
     target_link_libraries(npu_quant_models_test PRIVATE mbufo_core mbufo_npu)
     add_test(NAME npu_quant_models_test COMMAND npu_quant_models_test)
