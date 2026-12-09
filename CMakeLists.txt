@@ -751,6 +751,8 @@ if (BUILD_TESTING)
 
     add_executable(npu_gemm_bench tools/bench/npu_gemm_bench.cpp)
     target_link_libraries(npu_gemm_bench PRIVATE mbufo_core mbufo_npu)
+    add_executable(npu_mel_bench tools/bench/npu_mel_bench.cpp)
+    target_link_libraries(npu_mel_bench PRIVATE mbufo_core mbufo_npu mbufo_qwen3_asr)
     add_executable(npu_flash_attention_test tests/core/npu_flash_attention_test.cpp)
     target_link_libraries(npu_flash_attention_test PRIVATE mbufo_core mbufo_npu)
     add_test(NAME npu_flash_attention_test COMMAND npu_flash_attention_test)
