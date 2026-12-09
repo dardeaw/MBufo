@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/core/compute/npu/npu_conv2d.hpp"
+#include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
 namespace mbufo::core::npu {
@@ -215,6 +216,27 @@ private:
     const auto ta = std::chrono::steady_clock::now();
     std::vector<float> o(hw * c, 0.0F);
     const float scale = 1.0F / std::sqrt(float(c));
+    if (const SgemmFn gemm = HostSgemmFn(); gemm != nullptr) {
+      // Blocked: S = scale Q_b K^T, softmax rows, O_b = S V / sum.
+      constexpr std::size_t kBlk = 256;
+      std::vector<float> S(kBlk * hw), sums(kBlk);
+      for (std::size_t i0 = 0; i0 < hw; i0 += kBlk) {
+        const std::size_t bn = std::min(kBlk, hw - i0);
+        gemm(101, 111, 112, int(bn), int(hw), int(c), scale, q.data() + i0 * c,
+             int(c), k.data(), int(c), 0.0F, S.data(), int(hw));
+        ParFor(bn, [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r)
+            sums[r] = SoftmaxExpRow(S.data() + r * hw, hw);
+        }, 8);
+        gemm(101, 111, 111, int(bn), int(c), int(hw), 1.0F, S.data(), int(hw),
+             v.data(), int(c), 0.0F, o.data() + i0 * c, int(c));
+        for (std::size_t r = 0; r < bn; ++r) {
+          const float inv = 1.0F / sums[r];
+          for (std::size_t ch = 0; ch < c; ++ch)
+            o[(i0 + r) * c + ch] *= inv;
+        }
+      }
+    } else
     ParFor(hw, [&](std::size_t i0, std::size_t i1) {
       std::vector<float> s(hw);
       for (std::size_t i = i0; i < i1; ++i) {

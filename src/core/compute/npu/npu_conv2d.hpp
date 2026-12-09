@@ -16,6 +16,7 @@
 // threads (ParFor).
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstddef>
 #include <cstring>
 #include <string>
@@ -55,7 +56,8 @@ struct Conv2dWeights {
   if (bias != nullptr)
     std::copy(bias, bias + cout, out->bias.begin());
   return eng->PackMatrixNK(wp.data(), out->np, out->kp,
-                           NpuQuantMode::kQ8Bfp16, true, &out->qm, err);
+                           NpuQuantMode::kQ8Bfp16, true, &out->qm, err,
+                           std::getenv("NPU_CONV_NO_FORCE1024") == nullptr);
 }
 
 /// x: [H*W, cin] -> y: [Ho*Wo, cout] (NHWC), Ho = (H + 2 pad - k) / stride + 1
@@ -64,8 +66,10 @@ struct Conv2dWeights {
                                         const Conv2dWeights& cw, const float* x,
                                         std::size_t H, std::size_t W, float* y,
                                         double* npu_ms, std::string* err,
-                                        std::size_t tile_px = 4096,
+                                        std::size_t tile_px = 16384,
                                         std::size_t stride = 1) {
+  if (const char* tv = std::getenv("NPU_CONV_TILE"))
+    tile_px = std::strtoull(tv, nullptr, 10);
   const std::size_t k = cw.k, pad = k / 2, cin = cw.cin;
   const std::size_t Wo = (W + 2 * pad - k) / stride + 1;
   const std::size_t Ho = (H + 2 * pad - k) / stride + 1;
@@ -116,7 +120,7 @@ struct Conv2dWeights {
                                     const Conv2dWeights& cw, const float* x,
                                     std::size_t H, std::size_t W, float* y,
                                     double* npu_ms, std::string* err,
-                                    std::size_t tile_px = 4096) {
+                                    std::size_t tile_px = 16384) {
   const std::size_t HW = H * W;
   std::vector<float> xn(HW * cw.cin), yn(HW * cw.cout);
   ParFor(HW, [&](std::size_t b, std::size_t e) {
