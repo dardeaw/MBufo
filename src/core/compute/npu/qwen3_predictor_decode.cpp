@@ -3,6 +3,7 @@
 #include "src/core/compute/npu/qwen3_predictor_decode.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace mbufo::core::npu {
 
@@ -124,6 +125,8 @@ bool PredictorNpuDecoder::PredictFrame(std::span<const float> talker_hidden,
                                        std::vector<std::uint32_t>* codes,
                                        std::vector<float>* head1_logits,
                                        double* npu_ms, std::string* error) {
+  if (head1_logits == nullptr && std::getenv("NPU_PRED_JACOBI") != nullptr)
+    return PredictFrameJacobi(talker_hidden, first_code, codes, npu_ms, error);
   if (codes == nullptr || talker_hidden.size() < cfg_.talker_hidden ||
       first_code >= cfg_.group0_vocab) {
     if (error != nullptr) *error = "bad predictor frame input";
@@ -163,6 +166,67 @@ bool PredictorNpuDecoder::PredictFrame(std::span<const float> talker_hidden,
     if (!HeadTop1(h, hidden, &code, npu_ms, error)) return false;
     codes->push_back(code);
   }
+  return true;
+}
+
+bool PredictorNpuDecoder::PredictFrameJacobi(
+    std::span<const float> talker_hidden, std::uint32_t first_code,
+    std::vector<std::uint32_t>* codes, double* npu_ms, std::string* error) {
+  if (codes == nullptr || talker_hidden.size() < cfg_.talker_hidden ||
+      first_code >= cfg_.group0_vocab) {
+    if (error != nullptr) *error = "bad predictor frame input";
+    return false;
+  }
+  const std::size_t G = heads_.size();  // 15 group codes to predict
+  const std::size_t Hd = cfg_.talker_hidden;
+  std::vector<float> seed(2 * Hd);
+  std::copy(talker_hidden.begin(), talker_hidden.begin() + Hd, seed.begin());
+  std::copy(group0_embed_.begin() + static_cast<std::size_t>(first_code) * Hd,
+            group0_embed_.begin() + static_cast<std::size_t>(first_code + 1) * Hd,
+            seed.begin() + Hd);
+  std::vector<float> rows_head;
+  if (!ProjectInput(seed, 2, &rows_head, error)) return false;
+  const std::size_t D = rows_head.size() / 2;  // predictor hidden width
+  // guesses c[0..G-1] = codes of groups 1..G; start from the previous frame
+  std::vector<std::uint32_t> c = prev_codes_.size() == G ? prev_codes_
+                                                          : std::vector<std::uint32_t>(G, 0);
+  std::vector<std::uint32_t> nc(G);
+  std::size_t verified = 0;  // c[0..verified-1] are exact
+  for (std::size_t it = 0; it < G; ++it) {
+    // rows: [seed0, seed1, emb_0[c0], ..., emb_{G-2}[c_{G-2}]]  (G+1 rows)
+    std::vector<float> emb((G - 1) * Hd);
+    for (std::size_t j = 0; j + 1 < G; ++j)
+      std::copy(group_embeds_[j].begin() + static_cast<std::size_t>(c[j]) * Hd,
+                group_embeds_[j].begin() + static_cast<std::size_t>(c[j] + 1) * Hd,
+                emb.begin() + j * Hd);
+    std::vector<float> proj, rows(rows_head);
+    if (!ProjectInput(emb, G - 1, &proj, error)) return false;
+    rows.insert(rows.end(), proj.begin(), proj.end());
+    std::vector<float> all;
+    if (!dec_.PrefillFull(rows, G + 1, &all, npu_ms, error)) return false;
+    // output at row p (1..G) predicts group p with head p-1
+    nc = c;
+    for (std::size_t p = verified; p < G; ++p) {
+      std::uint32_t code = 0;
+      if (!HeadTop1(p, std::span<const float>(all.data() + (p + 1) * D, D), &code,
+                    npu_ms, error))
+        return false;
+      nc[p] = code;
+    }
+    // positions whose inputs were already exact are now exact too
+    std::size_t first_bad = verified;
+    while (first_bad < G && nc[first_bad] == c[first_bad]) ++first_bad;
+    // nc[0..first_bad] were computed from exact inputs, so they are exact
+    verified = std::min(G, first_bad + 1);
+    c = nc;
+    ++jacobi_iters_total;
+    if (verified >= G) break;
+  }
+  codes->clear();
+  codes->push_back(first_code);
+  codes->insert(codes->end(), c.begin(), c.end());
+  prev_codes_ = c;
+  ++jacobi_frames;
   return true;
 }
 

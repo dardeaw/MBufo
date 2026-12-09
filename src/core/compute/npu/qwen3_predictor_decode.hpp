@@ -89,6 +89,16 @@ class PredictorNpuDecoder {
                                   double* npu_ms = nullptr,
                                   std::string* error = nullptr);
 
+  /// Same result as PredictFrame (greedy) via Jacobi parallel decoding: all 15
+  /// group codes are guessed, verified in ONE batched causal pass (M<=16 costs the
+  /// same as M=1 on the NPU) and re-guessed until a fixed point; <= 15 passes.
+  [[nodiscard]] bool PredictFrameJacobi(std::span<const float> talker_hidden,
+                                        std::uint32_t first_code,
+                                        std::vector<std::uint32_t>* codes,
+                                        double* npu_ms = nullptr,
+                                        std::string* error = nullptr);
+  std::size_t jacobi_iters_total{0}, jacobi_frames{0};
+
   [[nodiscard]] std::size_t pos() const noexcept { return dec_.pos(); }
   [[nodiscard]] const PredictorDecodeConfig& config() const noexcept {
     return cfg_;
@@ -113,6 +123,7 @@ class PredictorNpuDecoder {
   std::vector<float> proj_b_;  // [1024]
   std::vector<float> group0_embed_;  // [3072, 2048]
   std::vector<std::vector<float>> group_embeds_;  // 15 x [2048, 2048]
+  std::vector<std::uint32_t> prev_codes_;
   std::vector<std::vector<float>> heads_;         // 15 x [2048, 1024]
 };
 

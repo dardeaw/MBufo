@@ -176,6 +176,24 @@ int main(int argc, char** argv) {
     if (!talker.Prefill(prompt.embeddings, prompt.tokens, &hh2, nullptr, &err) || !talker.CodecLogits(hh2, &lg2, nullptr, &err)) return 1;
     std::printf("prefill on MY prompt: logits cos vs gpu %.5f, argmax npu %zu\n", Cos(lg2, gpf.logits, &snr0), am(lg2));
   }
+  if (std::getenv("CMPJ")) {
+    std::vector<float> hh, nh;
+    if (!talker.Prefill(prompt.embeddings, prompt.tokens, &hh, nullptr, &err)) return 1;
+    talker.NormHidden(hh, &nh);
+    const std::uint32_t firsts[6] = {1995, 415, 1521, 1095, 77, 1300};
+    std::size_t same = 0; double t_seq = 0, t_jac = 0;
+    { std::vector<std::uint32_t> w1; pred.PredictFrame(nh, 5, &w1, nullptr, nullptr, &err); pred.PredictFrameJacobi(nh, 5, &w1, nullptr, &err); pred.jacobi_iters_total = 0; pred.jacobi_frames = 0; }
+    for (auto fc : firsts) {
+      std::vector<std::uint32_t> a, b;
+      auto ta = Clock::now(); pred.PredictFrame(nh, fc, &a, nullptr, nullptr, &err); t_seq += Ms(ta);
+      auto tb = Clock::now(); pred.PredictFrameJacobi(nh, fc, &b, nullptr, &err); t_jac += Ms(tb);
+      same += (a == b);
+      if (a != b) { std::printf("  differ first=%u\n   seq:", fc); for (auto x : a) std::printf(" %u", x); std::printf("\n   jac:"); for (auto x : b) std::printf(" %u", x); std::printf("\n"); }
+    }
+    std::printf("jacobi vs sequential identical on %zu/6 frames; avg iterations %.1f; seq %.0f ms/frame, jacobi %.0f ms/frame\n", same,
+                double(pred.jacobi_iters_total) / std::max<std::size_t>(pred.jacobi_frames, 1), t_seq / 6, t_jac / 6);
+    return 0;
+  }
   TtsNpuFrameLoop loop; loop.Bind(&talker, &pred);
   TtsSampling sm; sm.sample = std::getenv("SAMPLE") != nullptr;
   std::vector<std::uint32_t> codes; std::size_t frames = 0; bool eos = false;
