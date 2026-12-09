@@ -1,6 +1,7 @@
 #include "src/core/compute/npu/npu_op_graph.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include "src/core/compute/gelu/gelu.hpp"
 #include "src/core/compute/layernorm/layernorm.hpp"
 #include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 
@@ -915,12 +917,9 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
       if (in == nullptr)
         return false;
       std::vector<float> out(in->v.size());
-      if (!core::gelu::ApplyGelu(std::span<const float>(in->v),
-                                 std::span<float>(out),
-                                 core::gelu::GeluMode::kExact)) {
-        Fail(error, "graph: ApplyGelu failed");
-        return false;
-      }
+      ParFor(out.size(), [&](std::size_t b, std::size_t e) {
+        GeluErf(in->v.data() + b, out.data() + b, e - b);
+      }, 4096);
       set(op.out, std::move(out), in->rows, in->cols);
       break;
     }
@@ -1045,6 +1044,21 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
     }
   }
   const double ms = MsSince(t0);
+  {
+    struct KindStats {
+      double ms[32]{};
+      unsigned long n[32]{};
+      ~KindStats() {
+        if (std::getenv("MBUFO_NPU_KIND_STATS") == nullptr) return;
+        for (int i = 0; i < 32; ++i)
+          if (n[i] != 0)
+            std::fprintf(stderr, "[kind-stats] kind=%d ms=%.1f calls=%lu\n", i, ms[i], n[i]);
+      }
+    };
+    static KindStats ks;
+    ks.ms[static_cast<int>(op.kind) & 31] += ms;
+    ++ks.n[static_cast<int>(op.kind) & 31];
+  }
   if (is_linear) {
     st->linear_ms += ms;
   } else if (is_attn) {

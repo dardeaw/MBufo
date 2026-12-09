@@ -70,4 +70,34 @@ __attribute__((target("avx512f"))) inline float SoftmaxExpRow(float* row,
   return sum;
 }
 
+
+/// Exact-erf GELU on n floats (erf by Abramowitz-Stegun 7.1.26, |err| < 1.5e-7).
+__attribute__((target("avx512f"))) inline void GeluErf(const float* in, float* out,
+                                                       std::size_t n) {
+  std::size_t i = 0;
+  const __m512 inv_sqrt2 = _mm512_set1_ps(0.70710678118F);
+  for (; i + 16 <= n; i += 16) {
+    const __m512 x = _mm512_loadu_ps(in + i);
+    const __m512 z = _mm512_mul_ps(x, inv_sqrt2);
+    const __m512 az = _mm512_abs_ps(z);
+    const __m512 t = _mm512_div_ps(
+        _mm512_set1_ps(1.0F),
+        _mm512_fmadd_ps(_mm512_set1_ps(0.3275911F), az, _mm512_set1_ps(1.0F)));
+    __m512 poly = _mm512_set1_ps(1.061405429F);
+    poly = _mm512_fmadd_ps(poly, t, _mm512_set1_ps(-1.453152027F));
+    poly = _mm512_fmadd_ps(poly, t, _mm512_set1_ps(1.421413741F));
+    poly = _mm512_fmadd_ps(poly, t, _mm512_set1_ps(-0.284496736F));
+    poly = _mm512_fmadd_ps(poly, t, _mm512_set1_ps(0.254829592F));
+    poly = _mm512_mul_ps(poly, t);
+    const __m512 e = Exp512(_mm512_sub_ps(_mm512_setzero_ps(), _mm512_mul_ps(az, az)));
+    __m512 erf_abs = _mm512_fnmadd_ps(poly, e, _mm512_set1_ps(1.0F));
+    const __mmask16 neg = _mm512_cmp_ps_mask(z, _mm512_setzero_ps(), _CMP_LT_OQ);
+    const __m512 erf = _mm512_mask_sub_ps(erf_abs, neg, _mm512_setzero_ps(), erf_abs);
+    _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5F), x),
+                                            _mm512_add_ps(_mm512_set1_ps(1.0F), erf)));
+  }
+  for (; i < n; ++i)
+    out[i] = 0.5F * in[i] * (1.0F + std::erf(in[i] * 0.70710678118F));
+}
+
 }  // namespace mbufo::core::npu
