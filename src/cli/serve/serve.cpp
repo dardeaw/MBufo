@@ -47,6 +47,9 @@
 #endif
 #include "src/cli/serve/trace.hpp"
 #include "src/cli/serve/tts_service.hpp"
+#ifdef MBUFO_HAVE_D3_NPU
+#include "src/cli/serve/d3_service.hpp"
+#endif
 #include "src/cli/serve/video_jobs.hpp"
 #include "src/cli/video/video.hpp"
 #include "src/models/qwen3_tts/audio.hpp"
@@ -868,14 +871,14 @@ int RunServe(std::span<const char* const> args) {
       continue;
     }
     if (arg == "llm" || arg == "video" || (arg == "tts" || arg == "asr") ||
-        arg == "image") {
+        arg == "image" || arg == "d3") {
       subcommand = arg;
       sub_args.erase(sub_args.begin() + static_cast<std::ptrdiff_t>(i));
     } else if (arg == "--help" || arg == "-h" || arg == "help") {
       const std::string_view topic =
           arg == "help" && i + 1 < args.size() ? args[i + 1] : "";
       if (!topic.empty() && topic != "llm" && topic != "video" &&
-          topic != "tts" && topic != "asr" && topic != "image") {
+          topic != "tts" && topic != "asr" && topic != "image" && topic != "d3") {
         std::cerr << "Error: unknown serve command '" << topic << "'\n";
         return 2;
       }
@@ -961,6 +964,9 @@ int RunServe(std::span<const char* const> args) {
   std::shared_ptr<server::TtsService> tts;
   std::shared_ptr<server::AsrService> asr;
   std::shared_ptr<server::ImageService> images;
+#ifdef MBUFO_HAVE_D3_NPU
+  std::shared_ptr<server::D3Service> d3;
+#endif
 
   if (subcommand == "image") {
     std::filesystem::path model;
@@ -994,6 +1000,37 @@ int RunServe(std::span<const char* const> args) {
       return 1;
     }
     load_log.Complete("model=" + name + " weights=mapped upload=on_demand");
+#ifdef MBUFO_HAVE_D3_NPU
+  } else if (subcommand == "d3") {
+    std::filesystem::path model;
+    std::string name = "d3-lite";
+    std::string quant = "q8";
+    ArgParser parser("mbufo serve d3",
+                     "Serve D3 System One decisions on the NPU (/v1/systemone).");
+    parser.AddOption("-m", "--model", "DIR", "D3 HF checkpoint directory (d3-lite)",
+                     "Model", &model);
+    parser.AddOption("", "--served-model-name", "NAME", "Public model ID", "Model", &name);
+    parser.AddOption("", "--quant", "q8|q4", "NPU weight quantization (default q8)",
+                     "Model", &quant);
+    add_server_options(parser, false);
+    if (!parser.Parse(sub_args, &parse_err)) {
+      std::cerr << "Error: " << parse_err << '\n';
+      return 2;
+    }
+    if (!prepare_server_options())
+      return 2;
+    if (model.empty()) {
+      std::cerr << "Error: --model <DIR> is required for d3 server\n";
+      return 2;
+    }
+    ModelLoadLog load_log("d3", model);
+    d3 = std::make_shared<server::D3Service>(model.string(), name, quant);
+    if (!d3->ready()) {
+      std::cerr << "Error loading D3: " << d3->initialization_error() << '\n';
+      return 1;
+    }
+    load_log.Complete("model=" + name + " quant=" + quant + " device=npu");
+#endif
   } else if (subcommand == "video") {
     std::filesystem::path video_model;
     std::filesystem::path video_root = "video-jobs";
@@ -2030,6 +2067,9 @@ int RunServe(std::span<const char* const> args) {
               server::SidecarProxyConfig::FromEnvironment(subcommand == "llm"),
       },
       images, registry, admin, npu_reg);
+#ifdef MBUFO_HAVE_D3_NPU
+  server.SetD3Service(d3);
+#endif
   std::string err;
   if (!server.start(&err)) {
     std::cerr << "Error starting HTTP server: " << err << "\n";

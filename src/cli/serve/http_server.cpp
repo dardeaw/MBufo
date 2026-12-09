@@ -51,6 +51,9 @@
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
 #include "src/cli/serve/tts_service.hpp"
+#ifdef MBUFO_HAVE_D3_NPU
+#include "src/cli/serve/d3_service.hpp"
+#endif
 #include "src/cli/serve/video_api.hpp"
 #include "src/cli/serve/video_jobs.hpp"
 #include "src/cli/serve/websocket.hpp"
@@ -2497,6 +2500,39 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     return HandleVideoApiRequest(req, *video_jobs_);
   }
   if (req.path == npu::SystemOnePath()) {
+#ifdef MBUFO_HAVE_D3_NPU
+    if (d3_ != nullptr && d3_->ready()) {
+      if (req.method != "POST")
+        return Err(405, "Method Not Allowed", "POST required", "invalid_request_error",
+                   "method_not_allowed");
+      json::Value body;
+      const auto D3Detail = [](const std::string& m) {
+        json::Value e = json::Value::object();
+        e["detail"] = m;
+        HttpResponse r;
+        r.status = 422;
+        r.reason = "Unprocessable Entity";
+        r.body = e.dump();
+        r.headers.emplace_back("Content-Type", "application/json");
+        return r;
+      };
+      try {
+        body = json::parse(req.body);
+      } catch (const std::exception&) {
+        return D3Detail("invalid JSON body");
+      }
+      json::Value out;
+      std::string message;
+      if (!d3_->Decide(body, &out, &message))
+        return D3Detail(message);
+      HttpResponse ok;
+      ok.status = 200;
+      ok.reason = "OK";
+      ok.body = out.dump();
+      ok.headers.emplace_back("Content-Type", "application/json");
+      return ok;
+    }
+#endif
     if (options_.sidecar_proxy.enabled &&
         !options_.sidecar_proxy.decide_base_url.empty()) {
       return ForwardSidecarRequest(req, options_.sidecar_proxy.decide_base_url,

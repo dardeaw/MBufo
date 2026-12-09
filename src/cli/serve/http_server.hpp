@@ -33,6 +33,7 @@ class ModelAdminService;
 class VideoJobService;
 class TtsService;
 class AsrService;
+class D3Service;
 class ImageService;
 class WebSocket;
 
@@ -135,6 +136,8 @@ public:
              std::shared_ptr<mbufo::core::npu::NpuModelRegistry>
                  npu_registry = nullptr);
   ~HttpServer();
+  /// In-process NPU D3 (served at /v1/systemone instead of the flm sidecar).
+  void SetD3Service(std::shared_ptr<D3Service> d3) { d3_ = std::move(d3); }
 
   HttpServer(const HttpServer&) = delete;
   HttpServer& operator=(const HttpServer&) = delete;
@@ -172,6 +175,7 @@ private:
   std::shared_ptr<VideoJobService> video_jobs_;
   std::shared_ptr<TtsService> tts_;
   std::shared_ptr<AsrService> asr_;
+  std::shared_ptr<D3Service> d3_;
   std::shared_ptr<ImageService> images_;
   HttpServerOptions options_;
   std::string api_key_hash_;
