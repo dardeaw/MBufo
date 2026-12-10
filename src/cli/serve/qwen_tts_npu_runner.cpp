@@ -6,11 +6,11 @@
 #include <mutex>
 
 #include "src/core/compute/npu/npu_op_graph.hpp"
+#include "src/core/compute/npu/npu_tts_speaker_encoder.hpp"
 #include "src/core/compute/npu/npu_tts_speech_encoder.hpp"
 #include "src/core/compute/npu/npu_tts_vocoder.hpp"
 #include "src/core/compute/npu/qwen3_tts_frame.hpp"
 #include "src/models/qwen3_tts/audio.hpp"
-#include "src/models/qwen3_tts/hip/speaker_encoder_runtime.hpp"
 #include "src/models/qwen3_tts/loader.hpp"
 #include "src/models/qwen3_tts/prompt.hpp"
 #include "src/models/qwen3_tts/tokenizer.hpp"
@@ -33,7 +33,7 @@ struct State {
   TtsNpuFrameLoop loop;
   NpuTtsVocoder voc;
   NpuTtsSpeechEncoder senc;  // ICL reference audio -> codec codes
-  std::unique_ptr<q::hip::SpeakerEncoderHipRuntime> spk;
+  NpuTtsSpeakerEncoder spkenc;  // reference audio -> 2048-d speaker embedding
   std::mutex mu;
   std::string dir;
 };
@@ -75,8 +75,7 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
     sp.norm_eps = stk.encoder_norm_eps;
     if (!st->senc.Open(dir + "/speech_tokenizer", st->engine.get(), sp, error)) return {};
   }
-  st->spk = q::hip::SpeakerEncoderHipRuntime::Create(dir, error);
-  if (!st->spk) return {};
+  if (!st->spkenc.Open(dir, st->engine.get(), error)) return {};
 
   return [st](const q::SynthesisRequest& req, const q::CancellationCheck& cancelled, q::SynthesisResult* res,
               std::string* err) -> bool {
@@ -106,8 +105,9 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
     auto codec = [&](std::span<const std::uint32_t> t, std::vector<float>* o) {
       return st->rd.GatherRowsF32("talker.model.codec_embedding.weight", t, 2048, o, &e);
     };
-    q::hip::SpeakerEncoderOutput spk;
-    if (!st->spk->Encode(req.reference_audio, &spk, &e)) return fail(e);
+    const auto wave24 = q::ResampleMono(req.reference_audio, 24000);
+    std::vector<float> spk_emb;
+    if (!st->spkenc.Encode(wave24, &spk_emb)) return fail("speaker encoder: " + st->spkenc.error());
     std::string lang = req.language.empty() ? "english" : req.language;
     std::transform(lang.begin(), lang.end(), lang.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     const auto li = tk.codec_language_id.find(lang);
@@ -115,7 +115,7 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
     std::vector<std::uint32_t> cids = {tk.codec_think_id, tk.codec_think_bos_id, li->second, tk.codec_think_eos_id};
     std::vector<float> cod, tmp;
     if (!codec(cids, &cod)) return fail(e);
-    cod.insert(cod.end(), spk.embedding.begin(), spk.embedding.end());
+    cod.insert(cod.end(), spk_emb.begin(), spk_emb.end());
     const std::uint32_t suf[2] = {tk.codec_pad_id, tk.codec_bos_id};
     if (!codec(suf, &tmp)) return fail(e);
     cod.insert(cod.end(), tmp.begin(), tmp.end());
@@ -138,7 +138,6 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
       std::vector<std::uint32_t> rids;
       if (!st->tok.EncodeReferencePrompt(req.reference_text, &rids, &e)) return fail(e);
       if (rids.size() < 5) return fail("reference text too short");
-      const auto wave24 = q::ResampleMono(req.reference_audio, 24000);
       if (!st->senc.Encode(wave24, &ref_codes, &ref_frames)) return fail("speech encoder: " + st->senc.error());
       std::vector<std::uint32_t> comb(rids.begin() + 3, rids.end() - 2);
       comb.insert(comb.end(), ids.begin() + 3, ids.end() - 5);
