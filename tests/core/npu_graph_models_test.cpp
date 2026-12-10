@@ -1055,7 +1055,10 @@ int GemmaEmb(const std::string& gguf, bool host_only) {
   }
   std::vector<std::string> texts = kTexts;
   std::string long_text;
-  for (int i = 0; i < 18; ++i) {
+  const int long_n = std::getenv("MBUFO_GEMMA_LONG_SENTENCES") != nullptr
+                         ? std::atoi(std::getenv("MBUFO_GEMMA_LONG_SENTENCES"))
+                         : 18;
+  for (int i = 0; i < long_n; ++i) {
     long_text +=
         "Sentence number " + std::to_string(i) +
         " talks about embeddings running on a neural processing unit. ";
@@ -1091,9 +1094,9 @@ int GemmaEmb(const std::string& gguf, bool host_only) {
         worst_npu = std::min(worst_npu, cn);
         std::printf(
             "text%zu tokens=%zu npu_ms=%.1f (linear %.1f attention %.1f other "
-            "host %.1f) cos(host,cpu)=%.5f cos(npu,cpu)=%.5f\n",
+            "host %.1f) cpu_graph_ms=%.1f cos(host,cpu)=%.5f cos(npu,cpu)=%.5f\n",
             i, ids.size(), nms, npu->last_stats().linear_ms,
-            npu->last_stats().attention_ms, npu->last_stats().other_host_ms, ch,
+            npu->last_stats().attention_ms, npu->last_stats().other_host_ms, hms, ch,
             cn);
       }
     }
