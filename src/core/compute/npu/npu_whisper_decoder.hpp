@@ -163,6 +163,16 @@ public:
     return out;
   }
 
+  /// Language token (50259..50358) the model prefers after <|startoftranscript|>; SetEncoder() first.
+  int DetectLanguage() {
+    std::vector<float> logits(kVocab);
+    Step(50258, 0, &logits);
+    int best = 50259;
+    for (int i = 50259; i < 50359; ++i)
+      if (logits[std::size_t(i)] > logits[std::size_t(best)]) best = i;
+    return best;
+  }
+
 private:
   struct Layer {
     std::vector<float> wq, bq, wk, wv, bv, wo, bo, aw, ab, cq, cbq, ck, cv, cbv, co, cbo,

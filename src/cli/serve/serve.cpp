@@ -31,6 +31,9 @@
 #include "src/cli/sampling_options.hpp"
 #include "src/cli/serve/admin_ops.hpp"
 #include "src/cli/serve/asr_service.hpp"
+#ifdef MBUFO_HAVE_D3_NPU
+#include "src/cli/serve/whisper_runner.hpp"
+#endif
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/model_admin_api.hpp"
 #include "src/cli/serve/npu_serve_wire.hpp"
@@ -871,14 +874,15 @@ int RunServe(std::span<const char* const> args) {
       continue;
     }
     if (arg == "llm" || arg == "video" || (arg == "tts" || arg == "asr") ||
-        arg == "image" || arg == "d3") {
+        arg == "image" || arg == "d3" || arg == "whisper") {
       subcommand = arg;
       sub_args.erase(sub_args.begin() + static_cast<std::ptrdiff_t>(i));
     } else if (arg == "--help" || arg == "-h" || arg == "help") {
       const std::string_view topic =
           arg == "help" && i + 1 < args.size() ? args[i + 1] : "";
       if (!topic.empty() && topic != "llm" && topic != "video" &&
-          topic != "tts" && topic != "asr" && topic != "image" && topic != "d3") {
+          topic != "tts" && topic != "asr" && topic != "image" && topic != "d3" &&
+          topic != "whisper") {
         std::cerr << "Error: unknown serve command '" << topic << "'\n";
         return 2;
       }
@@ -928,7 +932,7 @@ int RunServe(std::span<const char* const> args) {
     // (`--log-level=error`) suppresses this INFO startup diagnostic with the
     // rest of the boot sequence instead of leaking it before SetLevel ran.
     const auto profile = subcommand == "llm" ? diagnostics::QueueProfile::kText
-                         : (subcommand == "tts" || subcommand == "asr")
+                         : (subcommand == "tts" || subcommand == "asr" || subcommand == "whisper")
                              ? diagnostics::QueueProfile::kAudio
                              : diagnostics::QueueProfile::kUnmeasured;
     const auto plan =
@@ -1030,6 +1034,39 @@ int RunServe(std::span<const char* const> args) {
       return 1;
     }
     load_log.Complete("model=" + name + " quant=" + quant + " device=npu");
+  } else if (subcommand == "whisper") {
+    std::filesystem::path model;
+    std::string name = "whisper-v3-turbo";
+    ArgParser parser("mbufo serve whisper",
+                     "Serve Whisper-V3-Turbo transcription on the NPU (/v1/audio/transcriptions).");
+    parser.AddOption("-m", "--model", "FILE", "whisper.cpp ggml-large-v3-turbo.bin", "Model", &model);
+    parser.AddOption("", "--served-model-name", "NAME", "Public model ID", "Model", &name);
+    add_server_options(parser, false);
+    if (!parser.Parse(sub_args, &parse_err)) {
+      std::cerr << "Error: " << parse_err << '\n';
+      return 2;
+    }
+    if (!prepare_server_options())
+      return 2;
+    if (model.empty()) {
+      std::cerr << "Error: --model <FILE> is required for whisper server\n";
+      return 2;
+    }
+    ModelLoadLog load_log("whisper", model);
+    std::string werr;
+    auto runner = server::MakeWhisperNpuRunner(model.string(), &werr);
+    if (!runner) {
+      std::cerr << "Error loading Whisper: " << werr << '\n';
+      return 1;
+    }
+    asr = std::make_shared<server::AsrService>(server::AsrServiceOptions{
+        .model_root = model,
+        .native_context_tokens = 0,
+        .validate_model = false,
+        .model_id = name,
+        .runner = std::move(runner),
+    });
+    load_log.Complete("model=" + name + " device=npu");
 #endif
   } else if (subcommand == "video") {
     std::filesystem::path video_model;
