@@ -3,6 +3,7 @@
 // columns, scale far from 1).
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -114,6 +115,47 @@ int main() {
     std::printf("[ops] layer_norm outliers=%d cos=%.6f\n", outliers ? 1 : 0, c);
     if (c < 0.999)
       ++failures;
+  }
+  // L2Norm (host op, the shared unit-norm step of the embedding models)
+  {
+    OpSpec spec{OpKind::kL2Norm, "l2", {"x"}, {"y"}, {}, {}};
+    auto op = lib.Create(spec, Device::kHost);
+    Table w;
+    OpPrepareContext pc{&rt, &w};
+    if (!op || !op->Prepare(spec, pc, &err))
+      return 2;
+    Store st;
+    NpuTensor& x = st.m["x"];
+    x.rows = 5;
+    x.cols = 1024;
+    x.host.resize(x.rows * x.cols);
+    for (auto& v : x.host)
+      v = nd(rng) * 3.0f + 0.5f;
+    const std::vector<float> in = x.host;
+    OpRunContext rc{&st, {}};
+    if (!op->Run(spec, rc, &err)) {
+      std::printf("l2 run: %s\n", err.c_str());
+      return 2;
+    }
+    double worst = 0;
+    for (std::size_t r = 0; r < x.rows; ++r) {
+      double n2 = 0, d = 0;
+      for (std::size_t c = 0; c < x.cols; ++c)
+        n2 += double(in[r * x.cols + c]) * in[r * x.cols + c];
+      for (std::size_t c = 0; c < x.cols; ++c)
+        d = std::max(d, std::fabs(st.m["y"].host[r * x.cols + c] -
+                                  in[r * x.cols + c] / std::sqrt(n2)));
+      worst = std::max(worst, d);
+    }
+    std::printf("[ops] l2_norm (host) max abs diff %.2e\n", worst);
+    if (worst > 1e-6)
+      ++failures;
+    // a zero row must be refused
+    std::fill(st.m["x"].host.begin(), st.m["x"].host.begin() + 1024, 0.0f);
+    if (op->Run(spec, rc, &err)) {
+      std::printf("[ops] l2_norm accepted a zero row\n");
+      ++failures;
+    }
   }
   // Attention (16 heads x 64, bidirectional) on resident matrices against the
   // host reference.

@@ -1,3 +1,4 @@
+#include "src/core/pooling_norm.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 
 #include <algorithm>
@@ -1001,17 +1002,12 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
         return false;
       std::vector<float> out = in->v;
       for (std::size_t r = 0; r < in->rows; ++r) {
-        double ss = 0.0;
-        for (std::size_t c = 0; c < in->cols; ++c) {
-          ss += double(out[r * in->cols + c]) * out[r * in->cols + c];
-        }
-        if (ss <= 0.0) {
+        // the one shared implementation (also the engine library's host kL2Norm op)
+        if (!(core::embedding::L2Normalize(
+                  std::span<float>(out.data() + r * in->cols, in->cols)) > 0.0)) {
           Fail(error, "graph: L2Norm of zero vector");
           return false;
         }
-        const float inv = static_cast<float>(1.0 / std::sqrt(ss));
-        for (std::size_t c = 0; c < in->cols; ++c)
-          out[r * in->cols + c] *= inv;
       }
       set(op.out, std::move(out), in->rows, in->cols);
       break;

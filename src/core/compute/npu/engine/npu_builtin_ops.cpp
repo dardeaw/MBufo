@@ -1,3 +1,4 @@
+#include "src/core/pooling_norm.hpp"
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 
 #include <algorithm>
@@ -1171,6 +1172,33 @@ public:
   }
 };
 
+/// Row-wise L2 normalisation (out = in / ||in||): the shared module behind the embedding
+/// models' final unit-norm step; the maths is core::embedding::L2Normalize. A zero or
+/// non-finite row is refused, never turned into a silent zero embedding.
+class HostL2Norm final : public HostOp {
+public:
+  HostL2Norm() : HostOp(OpKind::kL2Norm) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* in = In(ctx, s, 0, e);
+    if (in == nullptr)
+      return false;
+    std::vector<float> out = in->host;
+    for (std::size_t r = 0; r < in->rows; ++r) {
+      if (!(core::embedding::L2Normalize(
+                std::span<float>(out.data() + r * in->cols, in->cols)) > 0.0))
+        return Fail(e, "L2Norm of a zero or non-finite row");
+    }
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = in->rows, cols = in->cols;
+    o->rows = rows;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(out);
+    return true;
+  }
+};
+
 class HostAttention final : public HostOp {
 public:
   HostAttention() : HostOp(OpKind::kAttention) {}
@@ -1473,6 +1501,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   });
   lib->Register(OpKind::kGelu, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostGelu>(); });
+  lib->Register(OpKind::kL2Norm, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostL2Norm>(); });
   lib->Register(OpKind::kResidual, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostResidual>(); });
   lib->Register(OpKind::kAttention, Device::kNpu,
