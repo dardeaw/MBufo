@@ -244,6 +244,7 @@ private:
        {"q8_gemv_1024x1024", 16, 42.0},
        {"q8_gemv4_1024x1024", 16, 26.0}}};
   std::unique_ptr<hrx::ext::bo> gemv_scratch_c_;
+  bool gemv4_nb_ = false;  ///< nb1..nb3 instruction streams loaded (no padding to 4 blocks)
   std::string kernel_dir_;
   bool overlay_ = false;
   std::unique_ptr<hrx::ext::bo> overlay_dummy_;

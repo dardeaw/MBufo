@@ -526,6 +526,19 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       continue;
     wk.loaded = std::filesystem::exists(xcl) &&
                 session_->LoadIronKernel(wk.name, xcl, ins, &load_err);
+    if (wk.loaded && wn == "q8_gemv4_1024x1024") {
+      // 1 to 3 blocks: the same hardware image, a shorter instruction stream (block count is an RTP)
+      for (const char* nb : {"1", "2", "3"}) {
+        const std::string nm = std::string("q8_gemv4_nb") + nb;
+        const std::string ni = dir + "/" + nm + ".insts.bin";
+        if (!std::filesystem::exists(ni) ||
+            !session_->LoadIronKernel(nm, xcl, ni, &load_err)) {
+          gemv4_nb_ = false;
+          break;
+        }
+        gemv4_nb_ = true;
+      }
+    }
   }
   for (std::size_t i = 0; i < kMaxK1024Slices; ++i) {
     a_bo_1024_[i] =
@@ -1183,7 +1196,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
           return;
         if (!gemv_scratch_c_)
           gemv_scratch_c_ = session_->AllocBo(rows * dim * sizeof(std::uint16_t), nullptr);
-        while (g_a.size() < 4) {  // pad the group: repeat block 0, write to a scratch C
+        const std::size_t n_real = g_a.size();
+        while (g_a.size() < 4) {  // unused argument slots (the instruction stream of nb<4 never touches them)
           g_a.push_back(g_a[0]);
           g_b.push_back(g_b[0]);
           g_c.push_back(gemv_scratch_c_.get());
@@ -1192,7 +1206,11 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         args.insert(args.end(), g_a.begin(), g_a.end());
         args.insert(args.end(), g_b.begin(), g_b.end());
         args.insert(args.end(), g_c.begin(), g_c.end());
-        steps.push_back({kernel, std::move(args)});
+        const std::string kname =
+            (n_real == 4 || !gemv4_nb_)
+                ? std::string(kernel)
+                : "q8_gemv4_nb" + std::to_string(n_real);
+        steps.push_back({kname, std::move(args)});
         g_a.clear();
         g_b.clear();
         g_c.clear();
