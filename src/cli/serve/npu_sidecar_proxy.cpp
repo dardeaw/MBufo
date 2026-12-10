@@ -787,25 +787,29 @@ std::string MultipartModelField(std::string_view body) {
 
 std::string ResolveRunningSidecarBase(std::string_view task, std::string_view requested) {
   const std::string want = LowerAscii(requested);
-  const SidecarLaunchSpec* exact = nullptr;
+  // 1. A name that is exactly some sidecar's id is explicit: only that sidecar may answer
+  //    (a GPU id never lands on the NPU variant or the other way round).
+  if (!want.empty()) {
+    for (const auto& spec : KnownSidecars()) {
+      if (LowerAscii(spec.id) != want) continue;
+      if (spec.task == task && GlobalSidecarManager().IsRunning(spec.id)) return spec.base_url;
+      return {};
+    }
+  }
+  // 2. Anything else (empty, "whisper-1", "flux", ...): same family, else the first running
+  //    sidecar of the task; a family name that matches nothing running gets no sidecar.
   const SidecarLaunchSpec* family = nullptr;
   const SidecarLaunchSpec* first = nullptr;
   for (const auto& spec : KnownSidecars()) {
-    if (spec.task != task) continue;
-    if (!GlobalSidecarManager().IsRunning(spec.id)) continue;
+    if (spec.task != task || !GlobalSidecarManager().IsRunning(spec.id)) continue;
     if (first == nullptr) first = &spec;
-    if (!want.empty() && LowerAscii(spec.id) == want && exact == nullptr) exact = &spec;
     if (!want.empty() && family == nullptr && SameFamily(want, LowerAscii(spec.id))) family = &spec;
   }
-  const SidecarLaunchSpec* pick = exact != nullptr ? exact : (family != nullptr ? family : first);
-  // A named model that matches nothing running must not silently hit another family.
-  if (pick != nullptr && exact == nullptr && family == nullptr && !want.empty()) {
-    bool any_key = false;
-    for (const char* key : {"flux", "z-image", "zimage", "whisper", "qwen3-asr", "qwen3-tts"})
-      if (want.find(key) != std::string::npos) any_key = true;
-    if (any_key) return {};
-  }
-  return pick != nullptr ? pick->base_url : std::string{};
+  if (family != nullptr) return family->base_url;
+  if (want.empty()) return first != nullptr ? first->base_url : std::string{};
+  for (const char* key : {"flux", "z-image", "zimage", "whisper", "qwen3-asr", "qwen3-tts"})
+    if (want.find(key) != std::string::npos) return {};
+  return first != nullptr ? first->base_url : std::string{};
 }
 
 const SidecarLaunchSpec* FindSidecarSpec(std::string_view id) noexcept {

@@ -167,6 +167,9 @@ public:
 
   /// Greedy decode (no timestamps). prompt = sot, lang, task, notimestamps.
   std::vector<int> Decode(const std::vector<int>& prompt, std::size_t max_new, int eot) {
+    // Self-attention cache starts empty: DetectLanguage() (and any earlier Decode) leaves
+    // entries behind, and a stale leading <|startoftranscript|> key skews every later step.
+    for (auto& L : L_) { L.sk.clear(); L.sv.clear(); }
     std::vector<int> out;
     std::vector<float> logits(kVocab);
     int tok = prompt[0];

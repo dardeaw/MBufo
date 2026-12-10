@@ -4,6 +4,7 @@
 //   npu_whisper_encoder_test <ggml.bin> <wav> cmp  <ref.f32>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,12 @@ int main(int argc, char** argv) {
   wav.resize(480000, 0.0F);
   const auto mel = q::ComputeLogMelFeatures(wav);
   std::printf("mel frames %zu\n", mel.frames);
+  if (const char* dm = std::getenv("MBUFO_DUMP_MEL")) {
+    if (std::FILE* mf = std::fopen(dm, "wb")) {
+      std::fwrite(mel.values.data(), sizeof(float), mel.values.size(), mf);
+      std::fclose(mf);
+    }
+  }
 
   NpuQuantGemmEngine eng;
   if (!eng.Init("", &err)) { std::printf("engine: %s\n", err.c_str()); return 1; }
