@@ -90,6 +90,7 @@ void FluxDitNpu::BuildRopeTables(std::size_t St, std::size_t Si,
   std::size_t gw = 8;
   for (std::size_t s = 1; s * s <= Si; ++s)
     if (s * s == Si) gw = s;
+  if (grid_w_ != 0) gw = grid_w_;
   for (std::size_t t = 0; t < Si; ++t) {
     const std::size_t h = t / gw;
     const std::size_t w = t % gw;

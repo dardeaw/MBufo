@@ -6,7 +6,11 @@
 // the mid-block softmax attention are multithreaded host steps for now.
 
 #include <algorithm>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <fstream>
+#include <iterator>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -32,16 +36,29 @@ public:
   bool Open(const std::string& vae_dir, NpuQuantGemmEngine* eng,
             std::string* err) {
     eng_ = eng;
+    lat_c_ = 16;
+    post_quant_ = false;
+    // config.json: latent_channels (16 Z-Image, 32 FLUX.2) and use_post_quant_conv (FLUX.2).
+    std::ifstream cf(vae_dir + "/config.json");
+    std::string cfg((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+    cfg.erase(std::remove_if(cfg.begin(), cfg.end(), [](unsigned char ch) { return std::isspace(ch); }), cfg.end());
+    const auto lp = cfg.find("\"latent_channels\":");
+    if (lp != std::string::npos)
+      lat_c_ = static_cast<std::size_t>(std::strtoul(cfg.c_str() + lp + 18, nullptr, 10));
+    post_quant_ = cfg.find("\"use_post_quant_conv\":true") != std::string::npos;
     return NpuShardReader::OpenDir(vae_dir, &rd_, err);
   }
 
-  /// z: [16, H, W] (already un-scaled latent) -> img: [3, 8H, 8W] (NCHW).
+  /// Latent channels of the opened VAE (16 or 32).
+  std::size_t latent_channels() const { return lat_c_; }
+
+  /// z: [latent_channels, H, W] (already un-scaled latent) -> img: [3, 8H, 8W] (NCHW).
   bool Decode(const std::vector<float>& z, std::size_t H, std::size_t W,
               std::vector<float>* img, double* npu_ms, std::string* err) {
     npu_ms_ = npu_ms;
     err_ = err;
     prof = Prof{};
-    std::size_t c = 16, h = H, w = W;
+    std::size_t c = lat_c_, h = H, w = W;
     std::vector<float> x(h * w * c);
     ParFor(h * w, [&](std::size_t b, std::size_t e) {
       for (std::size_t p = b; p < e; ++p)
@@ -49,7 +66,22 @@ public:
           x[p * c + ch] = z[ch * h * w + p];
     });
     std::vector<float> t;
-    if (!Conv("decoder.conv_in", 16, 512, 3, x, h, w, &t))
+    if (post_quant_) {  // 1x1 conv c->c on the host (tiny: c*c MACs per pixel)
+      if (pq_w_.empty() &&
+          (!Load("post_quant_conv.weight", c * c, &pq_w_) || !Load("post_quant_conv.bias", c, &pq_b_)))
+        return false;
+      std::vector<float> y(x.size());
+      ParFor(h * w, [&](std::size_t b, std::size_t e) {
+        for (std::size_t p = b; p < e; ++p)
+          for (std::size_t o = 0; o < c; ++o) {
+            float acc = pq_b_[o];
+            for (std::size_t i = 0; i < c; ++i) acc += pq_w_[o * c + i] * x[p * c + i];
+            y[p * c + o] = acc;
+          }
+      });
+      x = std::move(y);
+    }
+    if (!Conv("decoder.conv_in", lat_c_, 512, 3, x, h, w, &t))
       return false;
     x = std::move(t);
     c = 512;
@@ -97,6 +129,9 @@ public:
   }
 
 private:
+  std::size_t lat_c_{16};
+  bool post_quant_{false};
+  std::vector<float> pq_w_, pq_b_;
   bool Load(const std::string& name, std::size_t n, std::vector<float>* out) {
     return rd_.ReadF32(name, n, out, err_);
   }

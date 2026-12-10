@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -13,6 +14,7 @@
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 #include "src/core/compute/npu/npu_vae_decoder.hpp"
 #include "src/core/compute/npu/qwen3_te_decode.hpp"
+#include "src/core/compute/npu/flux_dit_npu.hpp"
 #include "src/core/compute/npu/zimage_dit_npu.hpp"
 #include "src/models/qwen3_asr/tokenizer.hpp"
 
@@ -139,6 +141,167 @@ class ZImageNpuBackend final : public ImageBackend {
   std::mutex mu_;
 };
 
+// FLUX.2-klein: Qwen3-4B text encoder (hidden states 9/18/27 concatenated to 7680, 512 padded tokens + key mask) ->
+// Flux2 DiT (5 double + 20 single blocks, flow-matching Euler with empirical-mu exponential shift, distilled: no CFG)
+// -> 32-channel AutoencoderKLFlux2 decoder (BN de-normalisation of the 128-channel patchified latent, post_quant_conv).
+// Mirrors diffusers' Flux2KleinPipeline. Debug: MBUFO_IMAGE_DEBUG_DIR=<dir> dumps intermediates and, when <dir>/z0.f32
+// exists, uses it as the initial packed latent [Si,128].
+class FluxNpuBackend final : public ImageBackend {
+ public:
+  static std::unique_ptr<FluxNpuBackend> Create(const std::filesystem::path& dir, std::string* err) {
+    auto b = std::unique_ptr<FluxNpuBackend>(new FluxNpuBackend());
+    b->engine_ = graph::SharedQuantEngine(err);
+    if (b->engine_ == nullptr) return nullptr;
+    const std::string d = dir.string();
+    if (!models::qwen3_asr::Tokenizer::Load(dir / "tokenizer", &b->tok_, err)) return nullptr;
+    if (!b->te_.Open(d + "/text_encoder", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
+    if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
+    if (!b->dit_.Open(d + "/transformer", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
+    if (!b->vae_.Open(d + "/vae", b->engine_.get(), err)) return nullptr;
+    if (b->vae_.latent_channels() != 32) { if (err) *err = "FLUX.2 VAE must have 32 latent channels"; return nullptr; }
+    NpuShardReader vr;
+    if (!NpuShardReader::OpenDir(d + "/vae", &vr, err)) return nullptr;
+    std::vector<float> var;
+    if (!vr.ReadF32("bn.running_mean", 128, &b->bn_mean_, err) || !vr.ReadF32("bn.running_var", 128, &var, err))
+      return nullptr;
+    b->bn_std_.resize(128);
+    for (std::size_t i = 0; i < 128; ++i) b->bn_std_[i] = std::sqrt(var[i] + 1.0e-4F);  // batch_norm_eps
+    return b;
+  }
+
+  const char* name() const noexcept override { return "npu"; }
+  int default_steps() const noexcept override { return 4; }
+
+  Result Generate(const Request& req, const CancellationCheck& cancelled) override {
+    if (!req.images.empty())
+      throw std::invalid_argument("FLUX.2-klein image editing is not available on the NPU backend");
+    if (req.width % 16 != 0 || req.height % 16 != 0)
+      throw std::invalid_argument("FLUX size must be a multiple of 16");
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto t_all = Clock::now();
+    const char* dbg = std::getenv("MBUFO_IMAGE_DEBUG_DIR");
+    auto dump = [&](const char* n, const std::vector<float>& v) {
+      if (dbg == nullptr) return;
+      std::ofstream o(std::string(dbg) + "/" + n + ".f32", std::ios::binary);
+      o.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * sizeof(float)));
+    };
+    std::string err;
+    Result res;
+    // --- text encoder: chat template (enable_thinking=False), pad to 512 with <|endoftext|>, key mask
+    auto t0 = Clock::now();
+    const std::string text = "<|im_start|>user\n" + req.prompt +
+                             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    std::vector<std::uint32_t> ids = tok_.Encode(text);
+    if (ids.size() > kTxt) ids.resize(kTxt);
+    if (ids.empty()) throw std::invalid_argument("empty prompt");
+    const std::size_t n_real = ids.size();
+    ids.resize(kTxt, 151643U);
+    std::vector<std::uint8_t> keep(kTxt, 0);
+    std::fill(keep.begin(), keep.begin() + std::ptrdiff_t(n_real), std::uint8_t{1});
+    std::vector<float> erows;
+    if (!te_rd_.GatherRowsF32("model.embed_tokens.weight", ids, 2560, &erows, &err)) Fail("embedding gather", err);
+    const std::vector<std::size_t> taps_idx = {kTap0, kTap0 + 9, kTap0 + 18};
+    std::vector<std::vector<float>> taps;
+    std::vector<float> te_final;
+    if (!te_.EncodeTaps(erows, kTxt, taps_idx, &taps, &te_final, nullptr, &err, &keep)) Fail("text encoder", err);
+    std::vector<float> cond(kTxt * 7680);
+    for (std::size_t t = 0; t < kTxt; ++t)
+      for (std::size_t k = 0; k < 3; ++k)
+        std::copy(taps[k].begin() + std::ptrdiff_t(t * 2560), taps[k].begin() + std::ptrdiff_t((t + 1) * 2560),
+                  cond.begin() + std::ptrdiff_t(t * 7680 + k * 2560));
+    dump("cond", cond);
+    if (dbg != nullptr) {  // debug: substitute a reference conditioning tensor (diffusers prompt_embeds)
+      std::ifstream ci(std::string(dbg) + "/cond_override.f32", std::ios::binary);
+      if (ci.good()) ci.read(reinterpret_cast<char*>(cond.data()), std::streamsize(cond.size() * sizeof(float)));
+    }
+    std::vector<float> txt;
+    if (!dit_.EncodeContext(cond, kTxt, &txt, nullptr, &err)) Fail("context embed", err);
+    res.metrics.prompt_ms = Ms(t0);
+    if (cancelled && cancelled()) throw std::runtime_error("image request cancelled");
+    // --- latents: packed [Si,128], token = h*Wt+w, feature = patchified channel
+    const std::size_t Ht = std::size_t(req.height) / 16, Wt = std::size_t(req.width) / 16, Si = Ht * Wt;
+    std::vector<float> z(Si * 128);
+    bool loaded = false;
+    if (dbg != nullptr) {
+      std::ifstream zi(std::string(dbg) + "/z0.f32", std::ios::binary);
+      if (zi.good()) {
+        zi.read(reinterpret_cast<char*>(z.data()), std::streamsize(z.size() * sizeof(float)));
+        loaded = zi.gcount() == std::streamsize(z.size() * sizeof(float));
+      }
+    }
+    if (!loaded) {
+      std::mt19937_64 rng(req.seed);
+      std::normal_distribution<float> nd(0.0F, 1.0F);
+      for (float& v : z) v = nd(rng);
+    }
+    // --- sigmas: linspace(1, 1/N, N), exponential time shift with the empirical mu, terminal 0
+    const int steps = req.steps;
+    const double mu = EmpiricalMu(double(Si), steps);
+    std::vector<float> sig(std::size_t(steps) + 1, 0.0F);
+    for (int i = 0; i < steps; ++i) {
+      const double s = steps == 1 ? 1.0 : 1.0 - double(i) * (1.0 - 1.0 / steps) / double(steps - 1);
+      sig[std::size_t(i)] = float(std::exp(mu) / (std::exp(mu) + (1.0 / s - 1.0)));
+    }
+    dump("sigmas", sig);
+    dit_.SetGridWidth(Wt);
+    t0 = Clock::now();
+    for (int i = 0; i < steps; ++i) {
+      if (cancelled && cancelled()) throw std::runtime_error("image request cancelled");
+      if (!dit_.FullStep(&z, Si, txt, kTxt, sig[std::size_t(i)], sig[std::size_t(i)] - sig[std::size_t(i) + 1], 5, 20,
+                         nullptr, &err))
+        Fail("DiT step " + std::to_string(i), err);
+    }
+    res.metrics.denoise_ms = Ms(t0);
+    dump("zfinal", z);
+    // --- BN de-normalise, unpatchify (c = c'*4 + ph*2 + pw), VAE decode
+    t0 = Clock::now();
+    const std::size_t Hl = Ht * 2, Wl = Wt * 2;
+    std::vector<float> lat(32 * Hl * Wl);
+    for (std::size_t ht = 0; ht < Ht; ++ht)
+      for (std::size_t wt = 0; wt < Wt; ++wt)
+        for (std::size_t c = 0; c < 128; ++c) {
+          const std::size_t cp = c / 4, ph = (c / 2) % 2, pw = c % 2;
+          lat[(cp * Hl + ht * 2 + ph) * Wl + wt * 2 + pw] = z[(ht * Wt + wt) * 128 + c] * bn_std_[c] + bn_mean_[c];
+        }
+    dump("lat", lat);
+    std::vector<float> img;
+    if (!vae_.Decode(lat, Hl, Wl, &img, nullptr, &err)) Fail("VAE decode", err);
+    dump("img", img);
+    const std::size_t H = Hl * 8, W = Wl * 8;
+    res.image.width = int(W);
+    res.image.height = int(H);
+    res.image.rgba.assign(H * W * 4, 255);
+    for (std::size_t p = 0; p < H * W; ++p)
+      for (std::size_t c = 0; c < 3; ++c) {
+        const float v = std::clamp(img[c * H * W + p] * 0.5F + 0.5F, 0.0F, 1.0F);
+        res.image.rgba[p * 4 + c] = static_cast<std::uint8_t>(std::lround(v * 255.0F));
+      }
+    res.metrics.vae_ms = Ms(t0);
+    res.metrics.total_ms = Ms(t_all);
+    return res;
+  }
+
+ private:
+  FluxNpuBackend() = default;
+  static constexpr std::size_t kTxt = 512;
+  // tap(k) = output of decoder layer k = HF hidden_states[k+1]; the pipeline takes hidden_states[9,18,27].
+  static constexpr std::size_t kTap0 = 8;
+  static double EmpiricalMu(double seq, int steps) {  // diffusers compute_empirical_mu
+    const double a1 = 8.73809524e-05, b1 = 1.89833333, a2 = 0.00016927, b2 = 0.45666666;
+    if (seq > 4300) return a2 * seq + b2;
+    const double m200 = a2 * seq + b2, m10 = a1 * seq + b1;
+    const double a = (m200 - m10) / 190.0, b = m200 - 200.0 * a;
+    return a * steps + b;
+  }
+  std::shared_ptr<NpuQuantGemmEngine> engine_;
+  models::qwen3_asr::Tokenizer tok_;
+  TeNpuDecoder te_;
+  NpuShardReader te_rd_;
+  dit::FluxDitNpu dit_;
+  NpuVaeDecoder vae_;
+  std::vector<float> bn_mean_, bn_std_;
+  std::mutex mu_;
+};
 }  // namespace
 
 std::unique_ptr<ImageBackend> MakeNpuImageBackend(ImageFamily family, const std::filesystem::path& dir,
@@ -150,9 +313,11 @@ std::unique_ptr<ImageBackend> MakeNpuImageBackend(ImageFamily family, const std:
       if (!b && error != nullptr) *error = err;
       return b;
     }
-    case ImageFamily::kFlux2Klein:
-      if (error != nullptr) *error = "FLUX.2-klein NPU pipeline is not wired yet";
-      return nullptr;
+    case ImageFamily::kFlux2Klein: {
+      auto b = FluxNpuBackend::Create(dir, &err);
+      if (!b && error != nullptr) *error = err;
+      return b;
+    }
     case ImageFamily::kQwenImage:
       break;
   }

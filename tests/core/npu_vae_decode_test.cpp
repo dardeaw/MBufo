@@ -27,7 +27,8 @@ int main(int argc, char** argv) {
     return 77;
   }
   const std::size_t H = std::strtoul(argv[3], nullptr, 10), W = std::strtoul(argv[4], nullptr, 10);
-  const auto z = ReadF32(argv[1], 16 * H * W);
+  const std::size_t LC = argc > 6 ? std::strtoul(argv[6], nullptr, 10) : 16;
+  const auto z = ReadF32(argv[1], LC * H * W);
   const auto ref = ReadF32(argv[2], 3 * 64 * H * W);
   if (z.empty() || ref.empty()) {
     std::printf("reference files unreadable\n");
@@ -40,7 +41,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   NpuVaeDecoder dec;
-  if (!dec.Open("/mnt/nvme-data/mbufo-models/z-image-turbo/vae", &eng, &err)) {
+  if (!dec.Open(argc > 5 ? argv[5] : "/mnt/nvme-data/mbufo-models/z-image-turbo/vae", &eng, &err)) {
     std::fprintf(stderr, "open: %s\n", err.c_str());
     return 1;
   }
