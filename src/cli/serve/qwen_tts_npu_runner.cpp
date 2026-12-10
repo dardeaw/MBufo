@@ -6,8 +6,10 @@
 #include <mutex>
 
 #include "src/core/compute/npu/npu_op_graph.hpp"
+#include "src/core/compute/npu/npu_tts_speech_encoder.hpp"
 #include "src/core/compute/npu/npu_tts_vocoder.hpp"
 #include "src/core/compute/npu/qwen3_tts_frame.hpp"
+#include "src/models/qwen3_tts/audio.hpp"
 #include "src/models/qwen3_tts/hip/speaker_encoder_runtime.hpp"
 #include "src/models/qwen3_tts/loader.hpp"
 #include "src/models/qwen3_tts/prompt.hpp"
@@ -30,6 +32,7 @@ struct State {
   PredictorNpuDecoder pred;
   TtsNpuFrameLoop loop;
   NpuTtsVocoder voc;
+  NpuTtsSpeechEncoder senc;  // ICL reference audio -> codec codes
   std::unique_ptr<q::hip::SpeakerEncoderHipRuntime> spk;
   std::mutex mu;
   std::string dir;
@@ -62,6 +65,16 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
     return {};
   st->loop.Bind(&st->talker, &st->pred);
   if (!st->voc.Open(dir + "/speech_tokenizer", st->engine.get(), error)) return {};
+  {
+    NpuTtsSpeechEncoder::Params sp;
+    const auto& stk = st->cfg.speech_tokenizer;
+    sp.heads = stk.encoder_num_attention_heads;
+    sp.head_dim = stk.encoder_head_dim;
+    sp.window = stk.encoder_sliding_window;
+    sp.rope_theta = stk.encoder_rope_theta;
+    sp.norm_eps = stk.encoder_norm_eps;
+    if (!st->senc.Open(dir + "/speech_tokenizer", st->engine.get(), sp, error)) return {};
+  }
   st->spk = q::hip::SpeakerEncoderHipRuntime::Create(dir, error);
   if (!st->spk) return {};
 
@@ -72,8 +85,9 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
       if (err != nullptr) *err = m;
       return false;
     };
-    if (req.reference_audio.samples.empty() || !req.speaker_embedding_only)
-      return fail("NPU TTS supports speaker_embedding_only voice cloning with reference audio");
+    if (req.reference_audio.samples.empty()) return fail("Base voice cloning requires reference audio");
+    const bool icl = !req.speaker_embedding_only;
+    if (icl && req.reference_text.empty()) return fail("Base ICL voice cloning requires reference text");
     std::lock_guard<std::mutex> lk(st->mu);
     const auto& tk = st->cfg.talker;
     std::string e;
@@ -112,11 +126,45 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
       return fail(e);
     const std::uint32_t pad1[1] = {tk.codec_pad_id};
     if (!codec(pad1, &cpad)) return fail(e);
-    q::NonIclPromptInput pin{.hidden_size = 2048, .role = role, .codec = cod, .text = txt,
-                             .tts_bos = {special.data(), 2048}, .tts_eos = {special.data() + 2048, 2048},
-                             .tts_pad = {special.data() + 4096, 2048}, .codec_pad = cpad};
     q::PromptOutput prompt;
-    if (!q::BuildNonIclPrompt(pin, &prompt, &e)) return fail(e);
+    std::vector<std::uint32_t> ref_codes;
+    std::size_t ref_frames = 0;
+    if (!icl) {
+      q::NonIclPromptInput pin{.hidden_size = 2048, .role = role, .codec = cod, .text = txt,
+                               .tts_bos = {special.data(), 2048}, .tts_eos = {special.data() + 2048, 2048},
+                               .tts_pad = {special.data() + 4096, 2048}, .codec_pad = cpad};
+      if (!q::BuildNonIclPrompt(pin, &prompt, &e)) return fail(e);
+    } else {
+      std::vector<std::uint32_t> rids;
+      if (!st->tok.EncodeReferencePrompt(req.reference_text, &rids, &e)) return fail(e);
+      if (rids.size() < 5) return fail("reference text too short");
+      const auto wave24 = q::ResampleMono(req.reference_audio, 24000);
+      if (!st->senc.Encode(wave24, &ref_codes, &ref_frames)) return fail("speech encoder: " + st->senc.error());
+      std::vector<std::uint32_t> comb(rids.begin() + 3, rids.end() - 2);
+      comb.insert(comb.end(), ids.begin() + 3, ids.end() - 5);
+      std::vector<float> ctext;
+      if (!project(comb, &ctext)) return fail(e);
+      // codec_bos, then one summed 16-group codec embedding per reference frame
+      const std::uint32_t bos1[1] = {tk.codec_bos_id};
+      std::vector<float> rcodec;
+      if (!codec(bos1, &rcodec)) return fail(e);
+      std::vector<float> sum(ref_frames * 2048, 0.0F), part;
+      std::vector<std::uint32_t> col(ref_frames);
+      for (std::size_t g = 0; g < 16; ++g) {
+        for (std::size_t f = 0; f < ref_frames; ++f) col[f] = ref_codes[f * 16 + g];
+        const bool ok = g == 0 ? st->rd.GatherRowsF32("talker.model.codec_embedding.weight", col, 2048, &part, &e)
+                               : st->rd.GatherRowsF32("talker.code_predictor.model.codec_embedding." +
+                                                          std::to_string(g - 1) + ".weight",
+                                                      col, 2048, &part, &e);
+        if (!ok) return fail(e);
+        for (std::size_t i = 0; i < sum.size(); ++i) sum[i] += part[i];
+      }
+      rcodec.insert(rcodec.end(), sum.begin(), sum.end());
+      q::IclPromptInput iin{.hidden_size = 2048, .role = role, .codec = cod, .combined_text = ctext,
+                            .reference_codec = rcodec, .tts_bos = {special.data(), 2048},
+                            .tts_eos = {special.data() + 2048, 2048}, .tts_pad = {special.data() + 4096, 2048}};
+      if (!q::BuildIclPrompt(iin, &prompt, &e)) return fail(e);
+    }
     if (cancelled && cancelled()) return fail("cancelled");
     TtsSampling sm;
     sm.sample = req.sampling.sample;
@@ -133,7 +181,16 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
       return fail(e);
     if (cancelled && cancelled()) return fail("cancelled");
     std::vector<float> wav;
-    if (!st->voc.Decode(codes, frames, &wav)) return fail("vocoder failed");
+    if (icl) {
+      // decode reference + generated codes together, then drop the reference audio
+      std::vector<std::uint32_t> all(ref_codes);
+      all.insert(all.end(), codes.begin(), codes.end());
+      if (!st->voc.Decode(all, ref_frames + frames, &wav)) return fail("vocoder failed");
+      const std::size_t drop = std::min(wav.size(), ref_frames * 1920);
+      wav.erase(wav.begin(), wav.begin() + std::ptrdiff_t(drop));
+    } else if (!st->voc.Decode(codes, frames, &wav)) {
+      return fail("vocoder failed");
+    }
     res->sample_rate = 24000;
     res->code_groups = 16;
     res->codes.assign(codes.begin(), codes.end());
