@@ -1028,6 +1028,20 @@ public:
     const WeightView* pos = weights_.size() > 1 ? &weights_[1] : nullptr;
     const WeightView* typ = weights_.size() > 2 ? &weights_[2] : nullptr;
     const std::size_t n = ctx.ids.size(), d = tok.cols;
+    // caller-supplied rows (a tensor named "embeds", n x d): the lookup is skipped
+    // (audio / prompt embeddings fed straight into a decoder)
+    if (const NpuTensor* ext = ctx.tensors->Get("embeds");
+        ext != nullptr && ext->where == Device::kHost) {
+      if (ext->rows != n || ext->cols != d)
+        return Fail(e, "embeds tensor has the wrong shape");
+      NpuTensor* out = ctx.tensors->Put(s.out[0]);
+      out->rows = n;
+      out->cols = d;
+      out->where = Device::kHost;
+      out->device.reset();
+      out->host = ext->host;
+      return true;
+    }
     if (pos != nullptr && pos->rows < n)
       return Fail(e, "sequence longer than the position table");
     NpuTensor* out = ctx.tensors->Put(s.out[0]);

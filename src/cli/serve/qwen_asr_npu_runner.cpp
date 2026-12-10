@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -60,6 +61,8 @@ struct State {
 }  // namespace
 
 AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::string* error) {
+  if (const char* t = std::getenv("MBUFO_ASR_THINKER"); t != nullptr && std::string(t) == "resident")
+    return MakeQwenAsrNpuResidentRunner(root, error);
   auto st = std::make_shared<State>();
   st->engine = core::npu::graph::SharedQuantEngine(error);
   if (st->engine == nullptr) return {};

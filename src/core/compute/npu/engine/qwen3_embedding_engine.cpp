@@ -291,6 +291,49 @@ bool Qwen3EmbeddingEngine::StepToken(std::span<const std::uint32_t> ids,
   return true;
 }
 
+bool Qwen3EmbeddingEngine::TokenEmbedding(std::uint32_t id, float* out) const {
+  const auto it = source_.data.find("tok");
+  if (it == source_.data.end() || (std::size_t(id) + 1) * hidden_pad_ > it->second.size())
+    return false;
+  std::copy_n(it->second.begin() + std::size_t(id) * hidden_pad_, hidden_pad_, out);
+  return true;
+}
+
+bool Qwen3EmbeddingEngine::StepEmbeds(std::span<const float> rows,
+                                      std::size_t n, std::size_t pos0,
+                                      std::uint32_t* token,
+                                      std::vector<float>* logits,
+                                      std::string* error) {
+  if (max_context_ == 0 || n == 0 || pos0 + n > max_context_ ||
+      rows.size() != n * hidden_pad_) {
+    if (error != nullptr)
+      *error = "qwen3 decoder: bad embeds step (not enabled, size or position)";
+    return false;
+  }
+  ProgramIO io;
+  io.ids.assign(n, 0U);
+  io.pos0 = pos0;
+  NpuTensor& e = io.tensors["embeds"];
+  e.rows = n;
+  e.cols = hidden_pad_;
+  e.where = Device::kHost;
+  e.host.assign(rows.begin(), rows.end());
+  if (!RunProgram(&io, error))
+    return false;
+  const auto t = io.tensors.find("token");
+  const auto l = io.tensors.find("logits");
+  if (t == io.tensors.end() || t->second.host.empty() ||
+      l == io.tensors.end()) {
+    if (error != nullptr)
+      *error = "token or logits missing";
+    return false;
+  }
+  *token = static_cast<std::uint32_t>(t->second.host[0]);
+  if (logits != nullptr)
+    logits->assign(l->second.host.begin(), l->second.host.begin() + vocab_);
+  return true;
+}
+
 std::uint32_t Qwen3EmbeddingEngine::PickFromTopK(const std::uint32_t* idx,
                                                  const float* val,
                                                  std::size_t n,

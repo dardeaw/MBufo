@@ -456,7 +456,7 @@ add_dependencies(mbufo_http mbufo_build_version)
 target_include_directories(mbufo_http PUBLIC ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(mbufo_http PUBLIC mbufo_logging mbufo_core mbufo_qwen3_tts mbufo_qwen3_asr mbufo_qwen_image_21 CURL::libcurl)
 if(TARGET mbufo_npu)
-  target_sources(mbufo_http PRIVATE src/cli/serve/d3_service.cpp src/cli/serve/whisper_runner.cpp src/cli/serve/qwen_asr_npu_runner.cpp src/cli/serve/qwen_tts_npu_runner.cpp src/cli/serve/npu_image_backend.cpp)
+  target_sources(mbufo_http PRIVATE src/cli/serve/d3_service.cpp src/cli/serve/whisper_runner.cpp src/cli/serve/qwen_asr_npu_runner.cpp src/cli/serve/qwen_asr_npu_resident_runner.cpp src/cli/serve/qwen_tts_npu_runner.cpp src/cli/serve/npu_image_backend.cpp)
   target_compile_definitions(mbufo_http PUBLIC MBUFO_HAVE_D3_NPU=1)
 endif()
 

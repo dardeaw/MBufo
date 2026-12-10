@@ -95,6 +95,13 @@ public:
                                                   const float* val,
                                                   std::size_t n,
                                                   const SampleParams& p);
+  /// A step whose input rows are given directly (`n` x hidden_pad floats: audio
+  /// or prompt embeddings) instead of token ids; same outputs as StepToken.
+  [[nodiscard]] bool StepEmbeds(std::span<const float> rows, std::size_t n,
+                                std::size_t pos0, std::uint32_t* token,
+                                std::vector<float>* logits, std::string* error);
+  /// The embedding-table row of a token (hidden_pad floats).
+  [[nodiscard]] bool TokenEmbedding(std::uint32_t id, float* out) const;
   [[nodiscard]] std::size_t vocab() const noexcept { return vocab_; }
 
   [[nodiscard]] bool valid() const noexcept { return error_.empty(); }

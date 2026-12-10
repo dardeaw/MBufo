@@ -9,4 +9,7 @@ namespace mbufo::server {
 
 [[nodiscard]] AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& model_root, std::string* error);
 
+/// Same service, thinker on the device-resident decoder engine (device KV cache, overlay ops, device argmax).
+[[nodiscard]] AsrServiceOptions::Runner MakeQwenAsrNpuResidentRunner(const std::string& model_root, std::string* error);
+
 }  // namespace mbufo::server
