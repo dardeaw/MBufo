@@ -140,8 +140,13 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
                        &nk_w, error)) {
     return false;
   }
-  std::vector<float> x;
+  // scratch (static: ParFor lambdas run on other threads) kept across calls: a same-size resize is a no-op, so the big per-call
+  // allocations (page faults) and zero fills disappear
+  static std::vector<float> x;
+  { const auto _t=std::chrono::steady_clock::now();
   RmsNormRows(h->data(), an1_w.data(), seq, D, cfg_.eps, &x);
+  dit::Prof().h_norm_ms += dit::ProfMs(_t); }
+{ const auto _t=std::chrono::steady_clock::now();
   if (mod != nullptr) {
     ParFor(seq, [&](std::size_t t0, std::size_t t1) {
       for (std::size_t t = t0; t < t1; ++t)
@@ -149,7 +154,8 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
           x[t * D + c] *= (1.0F + mod[c]);
     }, 16);
   }
-  std::vector<float> q, k, v;
+
+  dit::Prof().h_mod_ms += dit::ProfMs(_t); }  static std::vector<float> q, k, v;
   if (!lin_.Run(prefix + ".attention.to_q.weight", "", x, seq, D, D, &q, npu_ms,
                 error) ||
       !lin_.Run(prefix + ".attention.to_k.weight", "", x, seq, D, D, &k, npu_ms,
@@ -158,7 +164,11 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
                 error)) {
     return false;
   }
-  std::vector<float> qn(seq * D), kn(seq * D);
+static std::vector<float> qn, kn;
+qn.resize(seq * D);
+kn.resize(seq * D);
+{ const auto _t=std::chrono::steady_clock::now();
+  
   ParFor(seq, [&](std::size_t t0, std::size_t t1) {
     for (std::size_t t = t0; t < t1; ++t) {
       for (std::size_t hh = 0; hh < cfg_.heads; ++hh) {
@@ -169,7 +179,8 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
       }
     }
   }, 16);
-  std::vector<float> ctx, o, on;
+  dit::Prof().h_qkcopy_ms += dit::ProfMs(_t); }
+  static std::vector<float> ctx, o, on;
   JointAttnTables(q, k, v, qn, kn, seq, seq, cfg_.heads, cfg_.heads,
                   cfg_.head_dim, rope_cos, rope_sin, rope_cos, rope_sin,
                   cfg_.eps, &ctx, engine_);
@@ -177,7 +188,10 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
                 npu_ms, error)) {
     return false;
   }
+  { const auto _t=std::chrono::steady_clock::now();
   RmsNormRows(o.data(), an2_w.data(), seq, D, cfg_.eps, &on);
+  dit::Prof().h_norm_ms += dit::ProfMs(_t); }
+{ const auto _t=std::chrono::steady_clock::now();
   ParFor(seq, [&](std::size_t t0, std::size_t t1) {
     for (std::size_t t = t0; t < t1; ++t)
       for (std::size_t c = 0; c < D; ++c) {
@@ -185,8 +199,11 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
         (*h)[t * D + c] += g * on[t * D + c];
       }
   }, 16);
+  dit::Prof().h_gate_ms += dit::ProfMs(_t); }
 
+  { const auto _t=std::chrono::steady_clock::now();
   RmsNormRows(h->data(), fn1_w.data(), seq, D, cfg_.eps, &x);
+  dit::Prof().h_norm_ms += dit::ProfMs(_t); }
   if (mod != nullptr) {
     ParFor(seq, [&](std::size_t t0, std::size_t t1) {
       for (std::size_t t = t0; t < t1; ++t)
@@ -194,23 +211,28 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
           x[t * D + c] *= (1.0F + mod[2 * D + c]);
     }, 16);
   }
-  std::vector<float> w1, w3;
+  static std::vector<float> w1, w3;
   if (!lin_.Run(prefix + ".feed_forward.w1.weight", "", x, seq, F, D, &w1,
                 npu_ms, error) ||
       !lin_.Run(prefix + ".feed_forward.w3.weight", "", x, seq, F, D, &w3,
                 npu_ms, error)) {
     return false;
   }
+{ const auto _t=std::chrono::steady_clock::now();
   ParFor(seq * F, [&](std::size_t b, std::size_t e) {
     for (std::size_t i = b; i < e; ++i)
       w1[i] = (w1[i] / (1.0F + std::exp(-w1[i]))) * w3[i];
   }, 8192);
-  std::vector<float> w2, fn;
+  dit::Prof().h_swiglu_ms += dit::ProfMs(_t); }
+  static std::vector<float> w2, fn;
   if (!lin_.Run(prefix + ".feed_forward.w2.weight", "", w1, seq, D, F, &w2,
                 npu_ms, error)) {
     return false;
   }
+  { const auto _t=std::chrono::steady_clock::now();
   RmsNormRows(w2.data(), fn2_w.data(), seq, D, cfg_.eps, &fn);
+  dit::Prof().h_norm_ms += dit::ProfMs(_t); }
+{ const auto _t=std::chrono::steady_clock::now();
   ParFor(seq, [&](std::size_t t0, std::size_t t1) {
     for (std::size_t t = t0; t < t1; ++t)
       for (std::size_t c = 0; c < D; ++c) {
@@ -218,6 +240,7 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
         (*h)[t * D + c] += g * fn[t * D + c];
       }
   }, 16);
+  dit::Prof().h_gate_ms += dit::ProfMs(_t); }
   return true;
 }
 

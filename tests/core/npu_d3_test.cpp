@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
     if (!m.Forward(ids, &h)) { std::printf("fwd: %s\n", err.c_str()); return 1; }
     const auto& p = m.prof;
     std::printf("forward %.0f ms | lin %.0f scan %.0f attn %.0f other %.0f\n", p.total_ms, p.lin_ms, p.scan_ms, p.attn_ms, p.other_ms);
+    std::printf("  linattn parts: conv+qkv-split %.1f beta/g %.1f scan %.1f gnorm %.1f\n", p.sub_conv_ms, p.sub_beta_ms, p.sub_scan_ms, p.sub_gn_ms);
   }
   const float* last = &h[(ids.size() - 1) * m.hidden_size()];
   m.Readout(last, &lg, &pr);

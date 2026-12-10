@@ -36,6 +36,7 @@ namespace mbufo::core::npu::dit {
 struct DitProf {
   double attn_pre_ms{0}, flash_ms{0}, host_attn_ms{0}, lin_pack_ms{0}, lin_resize_ms{0};
   double lin_total_ms{0}, lin_gemm_ms{0};
+  double h_norm_ms{0}, h_mod_ms{0}, h_qkcopy_ms{0}, h_gate_ms{0}, h_swiglu_ms{0};
   std::size_t lin_calls{0}, flash_calls{0};
   std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
 };
@@ -57,9 +58,9 @@ inline void DitProfPrint(const char* tag) {
   std::printf(
       "[dit-prof %s] total %.0f ms | linear %.0f (gemm %.0f, read/pack/other %.0f, "
       "%zu calls) | attn: qknorm+rope+copy %.0f, npu flash %.0f (%zu calls), "
-      "pack(first-use) %.0f resize %.0f | host attn %.0f | rest (modulation, norms, act, residual, text/VAE glue) %.0f\n",
+      "pack(first-use) %.0f resize %.0f | host attn %.0f | rest (modulation, norms, act, residual, text/VAE glue) %.0f | block host ops: norm %.0f mod %.0f qkcopy %.0f gate+res %.0f swiglu %.0f\n",
       tag, total, p.lin_total_ms, p.lin_gemm_ms, lin_other, p.lin_calls,
-      p.attn_pre_ms, p.flash_ms, p.flash_calls, p.lin_pack_ms, p.lin_resize_ms, p.host_attn_ms, other);
+      p.attn_pre_ms, p.flash_ms, p.flash_calls, p.lin_pack_ms, p.lin_resize_ms, p.host_attn_ms, other, p.h_norm_ms, p.h_mod_ms, p.h_qkcopy_ms, p.h_gate_ms, p.h_swiglu_ms);
   std::fflush(stdout);
 }
 
