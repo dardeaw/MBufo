@@ -291,6 +291,22 @@ bool Qwen3EmbeddingEngine::StepToken(std::span<const std::uint32_t> ids,
   return true;
 }
 
+std::size_t Qwen3EmbeddingEngine::ReleaseHostWeights() {
+  if (!placement().AllOnNpu())
+    return 0;
+  std::size_t freed = 0;
+  for (auto it = source_.data.begin(); it != source_.data.end();) {
+    if (it->first == "tok") {
+      ++it;
+      continue;
+    }
+    freed += it->second.size() * sizeof(float);
+    source_.table.erase(it->first);
+    it = source_.data.erase(it);
+  }
+  return freed;
+}
+
 bool Qwen3EmbeddingEngine::TokenEmbedding(std::uint32_t id, float* out) const {
   const auto it = source_.data.find("tok");
   if (it == source_.data.end() || (std::size_t(id) + 1) * hidden_pad_ > it->second.size())

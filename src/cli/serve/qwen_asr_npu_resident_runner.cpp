@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -90,6 +91,7 @@ AsrServiceOptions::Runner MakeQwenAsrNpuResidentRunner(const std::string& root, 
   st->thinker->EnableDecoder(kMaxCtx);
   core::npu::NpuLoadArgs load_args;
   if (!st->thinker->Load(load_args, error)) return {};
+  if (std::getenv("MBUFO_NPU_WEIGHT_BUDGET_MIB") == nullptr) (void)st->thinker->ReleaseHostWeights();  // keep only the token table
   if (!q::Tokenizer::Load(root, &st->tokenizer, error)) return {};
 
   return [st](const q::TranscriptionRequest& req, const q::CancellationCheck& cancelled, q::TranscriptionResult* res,

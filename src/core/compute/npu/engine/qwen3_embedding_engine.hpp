@@ -100,6 +100,11 @@ public:
   [[nodiscard]] bool StepEmbeds(std::span<const float> rows, std::size_t n,
                                 std::size_t pos0, std::uint32_t* token,
                                 std::vector<float>* logits, std::string* error);
+  /// After Load(): drops every host fp32 weight copy except the token embedding
+  /// table (layer weights are packed into device buffers, the LM head too). Needs
+  /// an all-NPU placement without weight streaming; the engine cannot be opened
+  /// again afterwards. Returns the bytes freed (0 when refused).
+  std::size_t ReleaseHostWeights();
   /// The embedding-table row of a token (hidden_pad floats).
   [[nodiscard]] bool TokenEmbedding(std::uint32_t id, float* out) const;
   [[nodiscard]] std::size_t vocab() const noexcept { return vocab_; }
