@@ -236,10 +236,14 @@ private:
   };
   // The 16-row "gemv" kernel (e33_gemv_q8.py) gives every core its own B tiles instead of broadcasting them, so a
   // block streams a quarter of the bytes per core: it is the kernel for M <= 16 (decode).
-  std::array<WideKernel, 3> wide_{
+  // "q8_gemv4_1024x1024" (e34_gemv4_q8.py) does four such blocks per dispatch; when it exists it replaces the
+  // single-block one (a second xclbin would cost a hardware-context switch whenever the two alternate).
+  std::array<WideKernel, 4> wide_{
       {{"q8_1024x1024_m128", 128, 80.0},
        {"q8_1024x1024_m256", 256, 122.0},
-       {"q8_gemv_1024x1024", 16, 30.0}}};
+       {"q8_gemv_1024x1024", 16, 42.0},
+       {"q8_gemv4_1024x1024", 16, 26.0}}};
+  std::unique_ptr<hrx::ext::bo> gemv_scratch_c_;
   std::string kernel_dir_;
   bool overlay_ = false;
   std::unique_ptr<hrx::ext::bo> overlay_dummy_;

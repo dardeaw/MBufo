@@ -514,8 +514,15 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
     const std::string xcl = dir + "/" + wk.name + ".xclbin";
     const std::string ins = dir + "/" + wk.name + ".insts.bin";
     std::string load_err;
-    const bool is_gemv = std::string(wk.name) == "q8_gemv_1024x1024";
-    if (is_gemv && std::getenv("MBUFO_NPU_NO_GEMV") != nullptr)
+    const std::string wn(wk.name);
+    if ((wn == "q8_gemv_1024x1024" || wn == "q8_gemv4_1024x1024") &&
+        std::getenv("MBUFO_NPU_NO_GEMV") != nullptr)
+      continue;
+    if (wn == "q8_gemv_1024x1024" &&
+        std::filesystem::exists(dir + "/q8_gemv4_1024x1024.xclbin") &&
+        std::getenv("MBUFO_NPU_NO_GEMV4") == nullptr)
+      continue;
+    if (wn == "q8_gemv4_1024x1024" && std::getenv("MBUFO_NPU_NO_GEMV4") != nullptr)
       continue;
     wk.loaded = std::filesystem::exists(xcl) &&
                 session_->LoadIronKernel(wk.name, xcl, ins, &load_err);
@@ -1169,6 +1176,27 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
       std::unique_ptr<hrx::ext::bo>* c_bo = c_set[ui & 1u];
       std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
       steps.reserve(u.b_cnt);
+      const bool x4 = std::strcmp(kernel, "q8_gemv4_1024x1024") == 0;
+      std::vector<const hrx::bo*> g_a, g_b, g_c;
+      auto flush4 = [&]() {
+        if (g_a.empty())
+          return;
+        if (!gemv_scratch_c_)
+          gemv_scratch_c_ = session_->AllocBo(rows * dim * sizeof(std::uint16_t), nullptr);
+        while (g_a.size() < 4) {  // pad the group: repeat block 0, write to a scratch C
+          g_a.push_back(g_a[0]);
+          g_b.push_back(g_b[0]);
+          g_c.push_back(gemv_scratch_c_.get());
+        }
+        std::vector<const hrx::bo*> args;
+        args.insert(args.end(), g_a.begin(), g_a.end());
+        args.insert(args.end(), g_b.begin(), g_b.end());
+        args.insert(args.end(), g_c.begin(), g_c.end());
+        steps.push_back({kernel, std::move(args)});
+        g_a.clear();
+        g_b.clear();
+        g_c.clear();
+      };
       for (std::size_t i = 0; i < u.b_cnt; ++i) {
         const QuantWeightBlock* blk = blks[u.b0 + i];
         const hrx::bo* b_ptr = nullptr;
@@ -1190,9 +1218,19 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
           stg->flush();
           b_ptr = stg.get();
         }
-        steps.push_back(
-            {kernel, {a_bo[blk->k0 / dim].get(), b_ptr, c_bo[i].get()}});
+        if (x4) {
+          g_a.push_back(a_bo[blk->k0 / dim].get());
+          g_b.push_back(b_ptr);
+          g_c.push_back(c_bo[i].get());
+          if (g_a.size() == 4)
+            flush4();
+        } else {
+          steps.push_back(
+              {kernel, {a_bo[blk->k0 / dim].get(), b_ptr, c_bo[i].get()}});
+        }
       }
+      if (x4)
+        flush4();
       return session_->RunKernelChain(steps, error);
     };
 
