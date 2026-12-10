@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     WhisperDecoderCpu dec;
     GgmlWhisperFile* gf = enc.file();
     const auto d0 = std::chrono::steady_clock::now();
-    if (!dec.Init(gf, &err)) { std::printf("decoder init: %s\n", err.c_str()); return 1; }
+    if (!dec.Init(gf, &err, std::getenv("WHISPER_DEC_CPU") != nullptr ? nullptr : &eng)) { std::printf("decoder init: %s\n", err.c_str()); return 1; }
     std::printf("decoder init %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - d0).count());
     for (int rep = 0; rep < 2; ++rep) {
       const auto t1 = std::chrono::steady_clock::now();
@@ -58,6 +58,7 @@ int main(int argc, char** argv) {
       const auto t3 = std::chrono::steady_clock::now();
       std::string text;
       for (int t : toks) text += gf->vocab[std::size_t(t)];
+      std::printf("  decoder gemm: layers %.0f ms, lm head %.0f ms\n", dec.prof_lin_ms, dec.prof_head_ms); dec.prof_lin_ms = dec.prof_head_ms = 0;
       std::printf("decode: cross-KV %.0f ms, %zu tokens in %.0f ms: %s\n",
                   std::chrono::duration<double, std::milli>(t2 - t1).count(), toks.size(),
                   std::chrono::duration<double, std::milli>(t3 - t2).count(), text.c_str());

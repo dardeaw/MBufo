@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 
@@ -56,7 +57,11 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path, std
   st->engine = core::npu::graph::SharedQuantEngine(error);
   if (st->engine == nullptr) return {};
   if (!st->encoder.Init(st->engine.get(), ggml_path, error)) return {};
-  if (!st->decoder.Init(st->encoder.file(), error)) return {};
+  // the decoder runs on the NPU too; MBUFO_WHISPER_DECODER=cpu is a measuring-stick switch only (CPU is 4x faster per
+  // token here, see docs Stage 26)
+  const char* dec_env = std::getenv("MBUFO_WHISPER_DECODER");
+  const bool dec_cpu = dec_env != nullptr && std::string(dec_env) == "cpu";
+  if (!st->decoder.Init(st->encoder.file(), error, dec_cpu ? nullptr : st->engine.get())) return {};
   return [st](const q::TranscriptionRequest& req, const q::CancellationCheck& cancelled, q::TranscriptionResult* res,
               std::string* err) -> bool {
     const auto t_all = std::chrono::steady_clock::now();
@@ -103,8 +108,10 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path, std
       res->timings.audio_encoder_ms += Ms(t0);
       t0 = std::chrono::steady_clock::now();
       st->decoder.SetEncoder(enc);
+      if (st->decoder.failed()) { if (err != nullptr) *err = st->decoder.error(); return false; }
       if (lang_tok < 0) lang_tok = st->decoder.DetectLanguage();
       const auto toks = st->decoder.Decode({kSot, lang_tok, kTranscribe, kNoTimestamps}, max_new, kEot);
+      if (st->decoder.failed()) { if (err != nullptr) *err = st->decoder.error(); return false; }
       std::string piece;
       for (int t : toks) {
         piece += st->encoder.file()->vocab[std::size_t(t)];

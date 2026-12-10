@@ -5,6 +5,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -81,9 +82,12 @@ __attribute__((target("avx512f"))) inline void MatVecBf16(const Bf16Mat& M, cons
 class WhisperDecoderCpu {
 public:
   static constexpr std::size_t kD = 1280, kFf = 5120, kHeads = 20, kHd = 64,
-                               kLayers = 4, kEnc = 1500, kVocab = 51866;
-  bool Init(GgmlWhisperFile* f, std::string* err) {
+                               kLayers = 4, kEnc = 1500, kVocab = 51866, kVocabPad = 51968;
+  /// eng != nullptr: every Linear, the cross-attention K/V projection and the LM head run on the NPU (Q8 GEMM engine,
+  /// M = 1 per token); the norms, attention and sampling stay on the host.
+  bool Init(GgmlWhisperFile* f, std::string* err, NpuQuantGemmEngine* eng = nullptr) {
     f_ = f;
+    eng_ = eng;
     if (!f->Read("decoder.token_embedding.weight", kVocab * kD, &emb_, err) ||
         !f->Read("decoder.positional_embedding", 448 * kD, &pos_, err) ||
         !f->Read("decoder.ln.weight", kD, &lnw_, err) ||
@@ -120,11 +124,32 @@ public:
       L.bwo.Set(L.wo, kD, kD); L.bcq.Set(L.cq, kD, kD); L.bco.Set(L.co, kD, kD);
       L.bw1.Set(L.w1, kFf, kD); L.bw2.Set(L.w2, kD, kFf);
     }
+    if (eng_ != nullptr && !PackNpu(err)) return false;
     return true;
   }
+  [[nodiscard]] bool npu() const noexcept { return eng_ != nullptr; }
+  /// True if an NPU GEMM failed during the last SetEncoder / Decode (the output is then invalid).
+  [[nodiscard]] bool failed() const noexcept { return failed_; }
+  [[nodiscard]] const std::string& error() const noexcept { return err_; }
 
   /// enc: [1500, 1280]. Precomputes the cross-attention K/V per layer.
   void SetEncoder(const std::vector<float>& enc) {
+    failed_ = false;
+    if (eng_ != nullptr) {
+      std::vector<float> kv(kEnc * 2 * kD);
+      for (auto& L : L_) {
+        L.ckv_k.resize(kEnc * kD);
+        L.ckv_v.resize(kEnc * kD);
+        if (!eng_->Gemm(enc.data(), kEnc, L.ckv_q, kv.data(), L.bckv.data(), nullptr, &err_)) { failed_ = true; return; }
+        for (std::size_t r = 0; r < kEnc; ++r) {
+          std::memcpy(&L.ckv_k[r * kD], &kv[r * 2 * kD], kD * sizeof(float));
+          std::memcpy(&L.ckv_v[r * kD], &kv[r * 2 * kD + kD], kD * sizeof(float));
+        }
+        L.sk.clear();
+        L.sv.clear();
+      }
+      return;
+    }
     const SgemmFn gemm = HostSgemmFn();
     for (auto& L : L_) {
       L.ckv_k.assign(kEnc * kD, 0.0F);
@@ -148,6 +173,7 @@ public:
     std::size_t pos = 0;
     for (std::size_t step = 0; step < prompt.size() + max_new; ++step) {
       Step(tok, pos, &logits);
+      if (failed_) return out;
       ++pos;
       if (step + 1 < prompt.size()) {
         tok = prompt[step + 1];
@@ -179,6 +205,8 @@ private:
         cw, cb, w1, b1, w2, b2, mw, mb;
     std::vector<float> sk, sv, ckv_k, ckv_v;
     Bf16Mat bwq, bwk, bwv, bwo, bcq, bco, bw1, bw2;
+    QuantWeightMatrix qkv_q, o_q, cq_q, co_q, w1_q, w2_q, ckv_q;  // NPU path
+    std::vector<float> bqkv, bckv;
   };
   static void LN(const float* x, const std::vector<float>& w, const std::vector<float>& b,
                  float* y) {
@@ -212,7 +240,72 @@ private:
       }
     }
   }
+  bool PackNpu(std::string* err) {
+    auto pack = [&](std::vector<float>& w, std::size_t N, std::size_t K, QuantWeightMatrix* out) {
+      graph::RoundBfp16Ebs8NK(w.data(), N, K);
+      return eng_->PackMatrixNK(w.data(), N, K, NpuQuantMode::kQ8Bfp16, true, out, err, true);
+    };
+    auto cat = [](const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>* c = nullptr) {
+      std::vector<float> r;
+      r.reserve(a.size() + b.size() + (c != nullptr ? c->size() : 0));
+      r.insert(r.end(), a.begin(), a.end());
+      r.insert(r.end(), b.begin(), b.end());
+      if (c != nullptr) r.insert(r.end(), c->begin(), c->end());
+      return r;
+    };
+    const std::vector<float> zero(kD, 0.0F);
+    for (auto& L : L_) {
+      auto qkv = cat(L.wq, L.wk, &L.wv);
+      if (!pack(qkv, 3 * kD, kD, &L.qkv_q)) return false;
+      L.bqkv = cat(L.bq, zero, &L.bv);
+      auto ckv = cat(L.ck, L.cv);
+      if (!pack(ckv, 2 * kD, kD, &L.ckv_q)) return false;
+      L.bckv = cat(zero, L.cbv);
+      if (!pack(L.wo, kD, kD, &L.o_q) || !pack(L.cq, kD, kD, &L.cq_q) || !pack(L.co, kD, kD, &L.co_q) ||
+          !pack(L.w1, kFf, kD, &L.w1_q) || !pack(L.w2, kD, kFf, &L.w2_q))
+        return false;
+    }
+    // the packer needs N % 256 == 0: pad the vocabulary with zero rows (their logits are dropped)
+    std::vector<float> e(kVocabPad * kD, 0.0F);
+    std::copy(emb_.begin(), emb_.end(), e.begin());
+    return pack(e, kVocabPad, kD, &emb_q_);
+  }
+  bool Lin(const QuantWeightMatrix& q, const float* x, const float* bias, float* y) {
+    if (failed_) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!eng_->Gemm(x, 1, q, y, bias, nullptr, &err_)) failed_ = true;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    (&q == &emb_q_ ? prof_head_ms : prof_lin_ms) += ms;
+    return !failed_;
+  }
+  void StepNpu(int tok, std::size_t pos, std::vector<float>* logits) {
+    std::vector<float> x(kD), h(kD), qkv(3 * kD), ctx(kD), o(kD), f(kFf), q(kD);
+    for (std::size_t i = 0; i < kD; ++i) x[i] = emb_[std::size_t(tok) * kD + i] + pos_[pos * kD + i];
+    for (auto& L : L_) {
+      LN(x.data(), L.aw, L.ab, h.data());
+      if (!Lin(L.qkv_q, h.data(), L.bqkv.data(), qkv.data())) return;
+      L.sk.insert(L.sk.end(), qkv.begin() + kD, qkv.begin() + 2 * kD);
+      L.sv.insert(L.sv.end(), qkv.begin() + 2 * kD, qkv.end());
+      Attend(qkv.data(), L.sk.data(), L.sv.data(), pos + 1, ctx.data());
+      if (!Lin(L.o_q, ctx.data(), L.bo.data(), o.data())) return;
+      for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
+      LN(x.data(), L.cw, L.cb, h.data());
+      if (!Lin(L.cq_q, h.data(), L.cbq.data(), q.data())) return;
+      Attend(q.data(), L.ckv_k.data(), L.ckv_v.data(), kEnc, ctx.data());
+      if (!Lin(L.co_q, ctx.data(), L.cbo.data(), o.data())) return;
+      for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
+      LN(x.data(), L.mw, L.mb, h.data());
+      if (!Lin(L.w1_q, h.data(), L.b1.data(), f.data())) return;
+      GeluErf(f.data(), f.data(), kFf);
+      if (!Lin(L.w2_q, f.data(), L.b2.data(), o.data())) return;
+      for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
+    }
+    LN(x.data(), lnw_, lnb_, h.data());
+    std::vector<float> lg(kVocabPad);
+    if (Lin(emb_q_, h.data(), nullptr, lg.data())) std::copy(lg.begin(), lg.begin() + kVocab, logits->begin());
+  }
   void Step(int tok, std::size_t pos, std::vector<float>* logits) {
+    if (eng_ != nullptr) { StepNpu(tok, pos, logits); return; }
     std::vector<float> x(kD), h(kD), q(kD), k(kD), v(kD), ctx(kD), o(kD), f(kFf);
     for (std::size_t i = 0; i < kD; ++i) x[i] = emb_[std::size_t(tok) * kD + i] + pos_[pos * kD + i];
     for (auto& L : L_) {
@@ -241,6 +334,13 @@ private:
   }
 
   GgmlWhisperFile* f_{nullptr};
+  NpuQuantGemmEngine* eng_{nullptr};
+  QuantWeightMatrix emb_q_;
+  bool failed_{false};
+  std::string err_;
+ public:
+  double prof_lin_ms{0}, prof_head_ms{0};
+ private:
   std::vector<float> emb_, pos_, lnw_, lnb_;
   Bf16Mat emb_b_;
   std::vector<Layer> L_;
