@@ -44,6 +44,12 @@ public:
     /// Post-layer snapshots (0-based layer indices, raw hidden state) returned
     /// by `EncodeTaps`; when set, `layers` is raised to max(taps) + 1.
     std::vector<std::size_t> taps;
+    /// Tensor-name prefix of the transformer ("model." for a plain Qwen3 checkpoint,
+    /// "thinker.model." for Qwen3-ASR, "talker.model." for the TTS talker).
+    std::string prefix{"model."};
+    /// Decoder construction: keep the final norm (`out_norm.w`) and leave the
+    /// snapshot/row-output mode off; then EnableDecoder() + Load() as for the GGUF path.
+    bool decoder{false};
   };
   /// Runs the program once and returns the requested snapshots, each
   /// T x hidden (the zero padding columns dropped), in `taps` order.

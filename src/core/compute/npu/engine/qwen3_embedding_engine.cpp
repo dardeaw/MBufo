@@ -138,7 +138,7 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(INpuRuntime* runtime,
   rope_theta_ = c.rope_theta;
   hidden_pad_ = (hidden_ + 1023) / 1024 * 1024;
   inter_pad_ = (inter_ + 1023) / 1024 * 1024;
-  tap_rows_ = true;
+  tap_rows_ = !c.decoder;
   taps_ = c.taps;
   for (const std::size_t t : taps_)
     layers_ = std::max(layers_, t + 1);
@@ -174,11 +174,13 @@ Qwen3EmbeddingEngine::Qwen3EmbeddingEngine(INpuRuntime* runtime,
     source_.table[name] = WeightView{d.data(), 1, n_p};
     return true;
   };
-  if (!mat("tok", "model.embed_tokens.weight", 151936, hidden_, 151936,
+  if (!mat("tok", c.prefix + "embed_tokens.weight", 151936, hidden_, 151936,
            hidden_pad_))
     return;
+  if (c.decoder && !vec("out_norm.w", c.prefix + "norm.weight", hidden_, hidden_pad_, nscale))
+    return;
   for (std::size_t i = 0; i < layers_; ++i) {
-    const std::string h = "model.layers." + std::to_string(i) + ".";
+    const std::string h = c.prefix + "layers." + std::to_string(i) + ".";
     if (!vec(L(i, "attn_norm.w"), h + "input_layernorm.weight", hidden_,
              hidden_pad_, nscale) ||
         !mat(L(i, "q.w"), h + "self_attn.q_proj.weight", qd, hidden_, qd,

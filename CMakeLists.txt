@@ -663,6 +663,8 @@ if (BUILD_TESTING)
       RESOURCE_LOCK npu)
 
     add_executable(npu_graph_models_test tests/core/npu_graph_models_test.cpp)
+    add_executable(npu_qwen3_decode_bench tests/core/npu_qwen3_decode_bench.cpp)
+    target_link_libraries(npu_qwen3_decode_bench PRIVATE mbufo_core mbufo_npu)
     target_link_libraries(npu_graph_models_test PRIVATE mbufo_core mbufo_npu)
     # Hardware accuracy gates for the op-graph Qwen3 models; skipped (77) when
     # the weights are not present on the machine.
