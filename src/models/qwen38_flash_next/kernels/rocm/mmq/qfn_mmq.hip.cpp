@@ -11,6 +11,19 @@ namespace qfn_mmq {
 static int g_routed_max_expert_rows = 0;
 static int g_routed_tile_cols = 0;
 static int prepare_decode_kernels();
+
+// MXFP4 fused gate+up MMVQ (env MBUFO_MOE_FUSED_GATE_UP).
+// ON by default: the fused kernel is bit-exact against the legacy
+// pair+Swiglu path and removes one Swiglu launch per expert group.
+// Set to 0 to restore the legacy pair+Swiglu route bit-identically
+// (A/B rollback hook).
+static bool mbufo_moe_fused_gate_up() {
+  static const bool on = [] {
+    const char* e = std::getenv("MBUFO_MOE_FUSED_GATE_UP");
+    return e == nullptr || e[0] != '0';
+  }();
+  return on;
+}
 extern "C" int qfn_mmq_init(int device) {
     if (device < 0) {
         fprintf(stderr, "qfn_mmq_init: invalid device %d\n", device);
@@ -392,7 +405,8 @@ static int moe_vector_projection(int weight_type, const void* W,
                                  : MMVQ_MAX_BATCH_SIZE;
   if (gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
                 (type != GGML_TYPE_Q4_0 && type != GGML_TYPE_Q4_K &&
-                 type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q8_0))) {
+                 type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q8_0 &&
+                 !(type == GGML_TYPE_MXFP4 && mbufo_moe_fused_gate_up())))) {
     fprintf(stderr,
             "%s: gated vector exceeds its format's row or expert limit\n",
             tag);

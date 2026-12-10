@@ -2150,6 +2150,19 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
   return true;
 }
 
+// MXFP4 fused gate+up MMVQ (env MBUFO_MOE_FUSED_GATE_UP).
+// ON by default: the fused kernel is bit-exact against the legacy
+// pair+Swiglu path and removes one Swiglu launch per expert group.
+// Set to 0 to restore the legacy pair+Swiglu route bit-identically
+// (A/B rollback hook).
+static bool mbufo_moe_fused_gate_up() {
+  static const bool on = [] {
+    const char* e = std::getenv("MBUFO_MOE_FUSED_GATE_UP");
+    return e == nullptr || e[0] != '0';
+  }();
+  return on;
+}
+
 bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                             const float* x, const std::int32_t* ids, float* out,
                             std::uint32_t n_tokens, std::uint32_t n_used,
@@ -2158,7 +2171,8 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                           a.cols == b.cols && a.experts == b.experts;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_0 || a.type == GgmlType::kQ4_K ||
-       a.type == GgmlType::kQ5_K || a.type == GgmlType::kQ8_0)) {
+       a.type == GgmlType::kQ5_K || a.type == GgmlType::kQ8_0 ||
+       (a.type == GgmlType::kMXFP4 && mbufo_moe_fused_gate_up()))) {
     // The shared expert quantized the same rows (or their producer did).
     const void* ready = ReadyQ8(x, n_tokens, a.cols);
     if ((ready != nullptr
