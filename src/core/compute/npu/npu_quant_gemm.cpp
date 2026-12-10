@@ -444,6 +444,17 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
           !session_->LoadIronKernel(n, xcl, ins, error))
         return false;
     }
+    // 2048-wide RMSNorm (row = the same row of two consecutive device blocks):
+    // replaces the stand-alone rms_norm_x2_bf16 image, which cost two hardware
+    // context switches per call.
+    for (const auto& [nm, var] :
+         {std::pair<const char*, const char*>{"rms_norm_x2_bf16", "rms2"},
+          {"rms_norm_x2_bf16_m64", "rms2_m64"}}) {
+      const std::string ins = std::string(od) + "/ovl_" + var + ".insts.bin";
+      if (std::filesystem::exists(ins) &&
+          !session_->LoadIronKernel(nm, xcl, ins, error))
+        return false;
+    }
     // multi-block SwiGLU (G consecutive device blocks, first 64 rows of each)
     for (const char* g : {"2", "3", "5", "10"}) {
       const std::string ins = std::string(od) + "/ovl_swiglu_m64_g" + g + ".insts.bin";

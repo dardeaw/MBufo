@@ -788,7 +788,12 @@ bool NpuDeviceGemm::RmsNormWide(const NpuDeviceMatrix& in,
   }
   if (!EnsureMatrix(in.rows, in.cols, out, error))
     return false;
-  const std::string name = "rms_norm_x" + std::to_string(S) + "_bf16";
+  std::string name = "rms_norm_x" + std::to_string(S) + "_bf16";
+  // overlay twin: only the first 64 rows (a decode step) instead of the whole chunk
+  const bool m64 = in.rows <= 64 && engine_->overlay_active() &&
+                   engine_->session()->HasIronKernel(name + "_m64");
+  if (m64)
+    name += "_m64";
   const std::size_t blk = NpuDeviceMatrix::kBlockBytes;
   const std::size_t chunks = (in.rows + kChunk - 1) / kChunk;
   std::vector<std::unique_ptr<hrx::bo>> views;

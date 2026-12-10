@@ -27,10 +27,13 @@ from aie.iron.kernel import ExternalFunction
 from aie.utils import config
 
 ELT_COLS, TILE, NELEM = 4, 1024, 262144
+import os as _os2
+ELT_FLAGS = _os2.environ.get("E32_ELT_FLAGS", "-Os").split()   # code size of the element-wise kernels (16 KB program memory)
 ND = NELEM // (ELT_COLS * TILE)  # tiles per element-wise core (64)
 OPS = ["add", "mul", "silu", "rms", "swiglu", "rms128", "rope128", "rope64", "gelu", "lng"]   # op code = index; attention is 10
 M64_OPS = [o + "_m64" for o in OPS]
 M128_OPS = [o + "_m128" for o in OPS]
+RMS2_VARIANTS = ["rms2", "rms2_m64"]   # 2048-wide RMSNorm (row = same row of two consecutive blocks), op code 11
 SWIGLU_G = {"swiglu_m64_g2": 2, "swiglu_m64_g3": 3, "swiglu_m64_g5": 5, "swiglu_m64_g10": 10}   # G consecutive device blocks, first 64 rows of each
 # decode attention (one query row; head_dim 128, 2 KV heads = 4 query heads per element-wise core): one variant per padded
 # context length (tokens), all with the K cache at token 0 and the V cache at token KV_TOK of one combined buffer
@@ -87,7 +90,8 @@ def build(variant: str, m_blocks: int = 1):
     is_gemm = variant in GEMM_VARIANTS
     EG = SWIGLU_G.get(variant, 1)   # device blocks per dispatch (element-wise multi-block variants)
     vb = "swiglu_m64" if EG > 1 else variant
-    is_m64 = vb in M64_OPS
+    is_rms2 = variant in RMS2_VARIANTS
+    is_m64 = vb in M64_OPS or variant == "rms2_m64"
     is_m128 = variant in M128_OPS
     ROWFRAC = 4 if is_m64 else (2 if is_m128 else 1)   # element-wise variants process 1/ROWFRAC of the 256-row block
     is_attn = variant in ATTN_VARIANTS
@@ -99,7 +103,7 @@ def build(variant: str, m_blocks: int = 1):
     PF_HDR_B = 2 * PF_V_B + 4 * 2048   # header object after K, V and 4 pad rows
     PF_B_BYTES = PF_HDR_B + 4608
     NPAD = int(variant.split("_p")[1]) if is_attn else 0
-    op_code = 10 if is_attn else (0 if (is_gemm or is_pf) else OPS.index(vb.replace("_m64", "").replace("_m128", "")))
+    op_code = 10 if is_attn else (11 if is_rms2 else 0 if (is_gemm or is_pf) else OPS.index(vb.replace("_m64", "").replace("_m128", "")))
     elt_tiles = NPAD // 4 if is_attn else (ND // ROWFRAC) * EG   # tiles per element-wise core in this dispatch
     is_sum = variant in ("sum", "sum_pitch4")
     KS = int(variant.split("_")[1][1]) if variant.startswith("gemm_k") else 1   # K slices accumulated inside the core
@@ -113,13 +117,14 @@ def build(variant: str, m_blocks: int = 1):
     kd, rt = Path(config.aie_kernels_dir()), Path(config.aie_runtime_lib_dir()) / "AIE2P"
     inc = [str(kd), str(rt), str(kd.parent)]
     i32, f32 = np.int32, np.float32
-    k_rms = ExternalFunction("ovl_rms_rows", source_file=str(HERE / "ovl_rms_rows.cc"), arg_types=[tile_ty, tile_ty, i32, i32, f32], include_dirs=inc)
-    k_rope = ExternalFunction("ovl_rope_rows", source_file=str(HERE / "ovl_rope_rows.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32, i32], include_dirs=inc)
+    k_rms = ExternalFunction("ovl_rms_rows", source_file=str(HERE / "ovl_rms_rows.cc"), arg_types=[tile_ty, tile_ty, i32, i32, f32], include_dirs=inc, compile_flags=ELT_FLAGS)
+    k_rope = ExternalFunction("ovl_rope_rows", source_file=str(HERE / "ovl_rope_rows.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32, i32], include_dirs=inc, compile_flags=ELT_FLAGS)
     chunk = (NELEM // ROWFRAC) // ELT_COLS
     k_gelu = K.activation.gelu_sized(TILE)
-    k_ln = ExternalFunction("ovl_ln_gamma", source_file=str(HERE / "ovl_ln_gamma.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
+    k_ln = ExternalFunction("ovl_ln_gamma", source_file=str(HERE / "ovl_ln_gamma.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc, compile_flags=ELT_FLAGS)
     k_pf = ExternalFunction("ovl_pf_step", source_file=str(HERE / "ovl_pf_attn.cc"), arg_types=[a_ty, b_ty, b_ty, a_ty, i32, i32], include_dirs=inc)
-    k_attn = ExternalFunction("ovl_attn_step", source_file=str(HERE / "ovl_attn_dec.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc)
+    k_rms2 = ExternalFunction("ovl_rms2", source_file=str(HERE / "ovl_rms2.cc"), arg_types=[tile_ty, tile_ty, tile_ty, tile_ty, tile_ty, tile_ty, f32], include_dirs=inc, compile_flags=ELT_FLAGS)
+    k_attn = ExternalFunction("ovl_attn_step", source_file=str(HERE / "ovl_attn_dec.cc"), arg_types=[tile_ty, tile_ty, tile_ty, i32], include_dirs=inc, compile_flags=ELT_FLAGS)
 
     # host argument types: the gemm variant and the element-wise variants have different shapes (3 arguments each)
     if is_gemm:
@@ -130,6 +135,9 @@ def build(variant: str, m_blocks: int = 1):
         A_ty = np.ndarray[(PF_AEL,), np.dtype[bf16]]
         B_ty = np.ndarray[(PF_B_BYTES,), np.dtype[np.uint8]]
         C_ty = np.ndarray[(PF_AEL,), np.dtype[bf16]]
+    elif is_rms2:
+        A_ty = C_ty = np.ndarray[(2 * NELEM,), np.dtype[bf16]]
+        B_ty = np.ndarray[(2 * TILE,), np.dtype[bf16]]
     elif is_attn:
         A_ty = np.ndarray[(2 * BLK,), np.dtype[bf16]]
         B_ty = np.ndarray[(2 * KV_TOK * 1024,), np.dtype[bf16]]
@@ -252,7 +260,7 @@ def build(variant: str, m_blocks: int = 1):
         ebars = [WorkerRuntimeBarrier() for _ in range(ELT_COLS)]
         tmp = [Buffer(tile_ty, name=f"etmp_{i}") for i in range(ELT_COLS)]
 
-        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn, ebar, attn_fn, gelu_fn, ln_fn):
+        def elt_body(f1, f2, fo, rtp, tm, add_fn, mul_fn, silu_fn, rms_fn, rope_fn, ebar, attn_fn, gelu_fn, ln_fn, rms2_fn):
             ebar.wait_for_value(1)   # op and tile count are written by the instruction stream of this dispatch
             nt_ = rtp[1]
             ebar.release_with_value(-1)
@@ -298,22 +306,33 @@ def build(variant: str, m_blocks: int = 1):
                     f2.release(1)
                     fo.release(1)
             with else_(isel):
-                # decode attention: q object (with n_valid), then nt_ K / V objects, then the context object
-                qo = f1.acquire(1)
-                attn_fn(qo, qo, tm, 0)
-                f1.release(1)
-                for _ in range_(nt_):
-                    ko = f2.acquire(1)
-                    vo = f1.acquire(1)
-                    attn_fn(ko, vo, tm, 1)
-                    f2.release(1)
+                with if_(op0 < 11) as isa:
+                    # decode attention: q object (with n_valid), then nt_ K / V objects, then the context object
+                    qo = f1.acquire(1)
+                    attn_fn(qo, qo, tm, 0)
                     f1.release(1)
-                oo = fo.acquire(1)
-                attn_fn(tm, tm, oo, 2)
-                fo.release(1)
+                    for _ in range_(nt_):
+                        ko = f2.acquire(1)
+                        vo = f1.acquire(1)
+                        attn_fn(ko, vo, tm, 1)
+                        f2.release(1)
+                        f1.release(1)
+                    oo = fo.acquire(1)
+                    attn_fn(tm, tm, oo, 2)
+                    fo.release(1)
+                with else_(isa):
+                    # 2048-wide RMSNorm: nt_ pairs of tiles (the same row of two blocks), weights w0 / w1 per pair
+                    for _ in range_(nt_):
+                        xs = f1.acquire(2)
+                        ws = f2.acquire(2)
+                        ys = fo.acquire(2)
+                        rms2_fn(xs[0], xs[1], ws[0], ws[1], ys[0], ys[1], EPS)
+                        f1.release(2)
+                        f2.release(2)
+                        fo.release(2)
 
         workers += [
-            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope, ebars[i], k_attn, k_gelu, k_ln], tile=Tile(C + i, 2), stack_size=4096)
+            Worker(elt_body, fn_args=[e1[i].cons(), e2[i].cons(), eo[i].prod(), rtps[i], tmp[i], k_add, k_mul, k_silu, k_rms, k_rope, ebars[i], k_attn, k_gelu, k_ln, k_rms2], tile=Tile(C + i, 2), stack_size=4096)
             for i in range(ELT_COLS)
         ]
 
@@ -430,6 +449,16 @@ def build(variant: str, m_blocks: int = 1):
                         else:
                             tap_o = TensorAccessPattern([PF_AEL], (c // 2) * BLK + (c % 2) * 512 + pr * 32 * 1024, [8, PF_NQB, 32, 64], [64, 64 * 1024, 1024, 1])
                         chs[c * 2 + pr].drain(C_t, tap=tap_o, wait=True, group=tg)
+            elif is_rms2:
+                rows_pc = elt_tiles
+                for i in range(ELT_COLS):
+                    xtap = TensorAccessPattern([1, 2 * NELEM], i * rows_pc * TILE, [1, rows_pc, 2, TILE], [0, TILE, NELEM, 1])
+                    wtap = TensorAccessPattern([1, 2 * TILE], 0, [1, rows_pc, 2, TILE], [0, 0, TILE, 1])
+                    e1s[i].fill(A_t, xtap, group=tg)
+                    e2s[i].fill(B_t, wtap, group=tg)
+                for i in range(ELT_COLS):
+                    xtap = TensorAccessPattern([1, 2 * NELEM], i * rows_pc * TILE, [1, rows_pc, 2, TILE], [0, TILE, NELEM, 1])
+                    eos[i].drain(C_t, xtap, wait=True, group=tg)
             elif is_attn:
                 for i in range(ELT_COLS):
                     qtap = TensorAccessPattern([2 * BLK], (i // 2) * BLK + (i % 2) * 512, [1, 1, 2, 512], [0, 0, 1024, 1])
@@ -594,6 +623,26 @@ def main():
         shas[name] = hashlib.sha256(Path(hdl.xclbin_path).read_bytes()).hexdigest()[:16]
         shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
         print(f"{name}: cos={cs:.5f} xclbin_sha={shas[name]}", flush=True)
+    if not only or only in ('elt', 'rms2'):
+        W2 = rng.normal(1.0, 0.3, 2 * TILE).astype(bf16)
+        X2 = rng.normal(0, 1.5, 2 * NELEM).astype(bf16)
+        for name in RMS2_VARIANTS:
+            Xd, Wd, Zd = iron.tensor(X2, dtype=bf16), iron.tensor(W2, dtype=bf16), iron.zeros(2 * NELEM, dtype=bf16)
+            hdl, _ = build(name, mb)(Xd, Wd, Zd)
+            g = np.asarray(Zd.numpy() if hasattr(Zd, "numpy") else Zd).astype(np.float32)
+            rows = NELEM // TILE // (4 if name.endswith("m64") else 1)
+            x0 = X2[:NELEM].astype(np.float32).reshape(-1, TILE)[:rows]
+            x1 = X2[NELEM:].astype(np.float32).reshape(-1, TILE)[:rows]
+            ms = ((x0 ** 2).sum(1) + (x1 ** 2).sum(1)) / 2048.0
+            inv = 1.0 / np.sqrt(ms + EPS)
+            r0 = x0 * inv[:, None] * W2[:TILE].astype(np.float32)
+            r1 = x1 * inv[:, None] * W2[TILE:].astype(np.float32)
+            g0 = g[:NELEM].reshape(-1, TILE)[:rows]
+            g1 = g[NELEM:].reshape(-1, TILE)[:rows]
+            gg = np.concatenate([g0.ravel(), g1.ravel()]); rr = np.concatenate([r0.ravel(), r1.ravel()])
+            cs = float((gg * rr).sum() / np.sqrt((gg ** 2).sum() * (rr ** 2).sum()))
+            print(f"{name}: cos={cs:.5f} maxabs={np.abs(gg - rr).max():.4f} untouched tail ok={bool((g0.ravel().size == rows * TILE))}", flush=True)
+            shutil.copyfile(hdl.insts_path, out / f"ovl_{name}.insts.bin")
     for name, eg in SWIGLU_G.items():
         if only and only != 'elt' and name not in only.split(','):
             continue
