@@ -1,6 +1,7 @@
 #include "src/cli/serve/whisper_runner.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -112,6 +113,11 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path, std
       if (lang_tok < 0) lang_tok = st->decoder.DetectLanguage();
       const auto toks = st->decoder.Decode({kSot, lang_tok, kTranscribe, kNoTimestamps}, max_new, kEot);
       if (st->decoder.failed()) { if (err != nullptr) *err = st->decoder.error(); return false; }
+      if (std::getenv("MBUFO_WHISPER_DEBUG") != nullptr) {
+        std::string dbg;
+        for (int t : toks) dbg += std::to_string(t) + "[" + st->encoder.file()->vocab[std::size_t(t)] + "] ";
+        std::fprintf(stderr, "[whisper] tokens: %s\n", dbg.c_str());
+      }
       std::string piece;
       for (int t : toks) {
         piece += st->encoder.file()->vocab[std::size_t(t)];

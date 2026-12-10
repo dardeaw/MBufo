@@ -77,11 +77,18 @@ struct SidecarLaunchSpec {
     kFlmAsr,
     kGufoTts,
     kGufoAsr,
-    kPyImageSidecar
+    kPyImageSidecar,
+    kNpuImage,    // mbufo serve image --backend npu (in-process XDNA2 pipeline)
+    kNpuAsr,      // mbufo serve asr with MBUFO_ASR_BACKEND=npu
+    kNpuTts,      // mbufo serve tts with MBUFO_TTS_BACKEND=npu
+    kNpuWhisper   // mbufo serve whisper (own NPU engine, replaces flm)
   } kind;
   std::string flm_model;  // e.g. "llama3.2:1b" or model subdir for image sidecars
   std::string flm_flag;   // e.g. "d3:lite" / "whisper-v3:turbo"
   int default_steps{0};
+  [[nodiscard]] bool is_image() const noexcept {
+    return kind == Kind::kPyImageSidecar || kind == Kind::kNpuImage;
+  }
 };
 
 /// The 7 known sidecars. Single source of truth for the admin catalog
@@ -89,6 +96,15 @@ struct SidecarLaunchSpec {
 [[nodiscard]] const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept;
 [[nodiscard]] const SidecarLaunchSpec* FindSidecarSpec(
     std::string_view id) noexcept;
+
+/// Base URL of the running sidecar that should serve a request of `task`
+/// ("asr" | "tts" | "image_generation") for model name `requested` (may be
+/// empty): exact id match, else same model family, else the first running
+/// sidecar of that task. Empty string when none is running.
+[[nodiscard]] std::string ResolveRunningSidecarBase(std::string_view task,
+                                                    std::string_view requested);
+/// `model` form field of a multipart body (empty when absent).
+[[nodiscard]] std::string MultipartModelField(std::string_view body);
 
 /// Dummy request used to warm a sidecar. `path` empty = nothing to send.
 struct SidecarWarmupRequest {

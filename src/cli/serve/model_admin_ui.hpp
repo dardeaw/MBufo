@@ -1221,6 +1221,25 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
   </div>
 
   <!-- Settings Modal -->
+  <div class="modal-backdrop" id="routes-modal">
+    <div class="modal" style="max-width:860px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+        <div>
+          <h3 style="font-size:16px;" id="routes-title">Routes</h3>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px;" id="routes-sub"></div>
+        </div>
+        <button class="btn-sm" onclick="closeRoutesModal()">✕</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;font-size:12px;">
+        <span style="color:var(--muted);white-space:nowrap;">Base URL</span>
+        <input id="routes-base" type="text" style="flex:1;" oninput="renderRoutesList()" />
+        <button class="btn-sm" onclick="copyText(document.getElementById('routes-base').value)">📋 Copy</button>
+      </div>
+      <div id="routes-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+      <div style="font-size:11px;color:var(--muted);">Send the model id shown above in the request's <code>model</code> field. If an API key is configured, add <code>Authorization: Bearer &lt;key&gt;</code>. Edit the Base URL if clients reach this server by another host name or IP.</div>
+    </div>
+  </div>
+
   <div class="modal-backdrop" id="settings-modal">
     <div class="modal settings-modal">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
@@ -1522,7 +1541,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
     function renderBackendBadge(m) {
       const be = backendOf(m);
-      if (be === 'NPU') return `<span class="badge badge-amber" title="Runs on NPU (XDNA2 / flm sidecar)">⚡ NPU</span>`;
+      if (be === 'NPU') return `<span class="badge badge-amber" title="Runs on the XDNA2 NPU (own engine process, or flm for D3)">⚡ NPU</span>`;
       return `<span class="badge badge-primary" title="Runs on GPU (HIP in-process)">🎮 GPU</span>`;
     }
 
@@ -1960,6 +1979,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             </div>
           <div class="model-actions">
             <button class="btn-sm ${isPinned ? 'badge-amber' : ''}" onclick="toggleLoadedAutoLoad(decodeURIComponent('${encodeURIComponent(m.id)}'), ${isPinned ? 'false' : 'true'})" title="${isPinned ? 'Remove from startup auto-load list' : 'Add to startup auto-load list'}">${isPinned ? '📌 Unpin' : '📌 Auto-Load'}</button>
+            <button class="btn-sm" onclick="openRoutesModal(decodeURIComponent('${encodeURIComponent(m.id)}'), ${m.sidecar ? 'true' : 'false'})" title="List the API routes of this model, with copyable URLs">🔗 Routes</button>
             <button class="btn-sm" onclick="openReloadModal(decodeURIComponent('${encodeURIComponent(m.id)}'))" title="Reconfigure parameters & reload this model">⚙ Configure</button>
             ${m.sidecar
               ? `<button class="btn-sm btn-danger" onclick="ejectModel(decodeURIComponent('${encodeURIComponent(m.id)}'), false)">⏏ Eject</button>`
@@ -1969,9 +1989,11 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         </div>
         ${m.sidecar
           ? `<div class="slots-bar">
-               <span style="font-size:11px;color:var(--muted);">${m.task === 'image_generation'
+               <span style="font-size:11px;color:var(--muted);">${m.task === 'image_generation' && be === 'NPU'
+                 ? `XDNA2 NPU in-process image pipeline (text encoder → DiT → VAE)`
+                 : m.task === 'image_generation'
                  ? `ROCm diffusers sidecar · dtype: ${escHtml(m.image_dtype || 'bf16')} · steps: ${m.image_steps || 4} · size: ${escHtml(m.image_size || '1024x1024')} · offload: ${escHtml(m.image_cpu_offload || 'none')}`
-                 : 'Sidecar process'}${m.pid > 0 ? ' · pid ' + m.pid : ''}${m.external ? ' (externally started, adopted)' : ''} · POST ${escHtml(m.endpoint || '')}</span>
+                 : (be === 'NPU' ? 'XDNA2 NPU in-process server (own process)' : 'Sidecar process')}${m.pid > 0 ? ' · pid ' + m.pid : ''}${m.external ? ' (externally started, adopted)' : ''} · POST ${escHtml(m.endpoint || '')}</span>
              </div>`
           : be === 'NPU'
             ? `<div class="slots-bar">
@@ -2186,8 +2208,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       // Sidecar (ROCm HIP diffusers) params only: in-process NPU models
       // use the NPU quant selector below, not the sidecar torch dtype.
       const isNpuInProcess =
-        !isSidecar && typeof backendOf === 'function' &&
-        backendOf(m) === 'NPU';
+        typeof backendOf === 'function' && backendOf(m) === 'NPU';
       if (imgWrap)
         imgWrap.style.display = isImage && !isNpuInProcess ? 'block' : 'none';
 
@@ -3050,6 +3071,111 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         return false;
       }
     }
+
+
+    // ---- Routes modal: copyable API routes for any loaded model (GPU, NPU, LLM, sidecar) ----
+    let routesCtx = null;
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select();
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (!ok) throw new Error('copy command rejected');
+        }
+        showToast('Copied');
+      } catch (e) { showToast('Copy failed: ' + e.message, true); }
+    }
+
+    function routeSpecsFor(m) {
+      const id = m.id;
+      const task = String(m.task || '').toLowerCase();
+      const r = [];
+      const chatBody = (extra) => JSON.stringify(Object.assign({ model: id, messages: [{ role: 'user', content: 'Hello' }] }, extra || {}));
+      if (m.sidecar) {
+        if (task === 'image_generation') {
+          r.push({ method: 'POST', path: '/v1/images/generations', json: { model: id, prompt: 'a red fox in the snow', size: '512x512' }, note: 'returns data[0].b64_json (PNG)' });
+          if (backendOf(m) !== 'NPU') r.push({ method: 'POST', path: '/v1/images/edits', note: 'multipart/form-data (image, prompt, model)' });
+        } else if (task === 'asr') {
+          r.push({ method: 'POST', path: '/v1/audio/transcriptions', form: `-F model=${id} -F file=@audio.wav`, note: 'multipart/form-data' });
+        } else if (task === 'tts') {
+          r.push({ method: 'POST', path: '/v1/audio/speech', json: { model: id, input: 'Hello.', response_format: 'wav' }, out: '-o out.wav' });
+          r.push({ method: 'GET', path: '/v1/audio/voices' });
+        } else if (task === 'decide') {
+          r.push({ method: 'POST', path: '/v1/systemone', note: 'D3 decide JSON (questions, state)' });
+        }
+        r.push({ method: 'GET', path: '/v1/models' });
+        return r;
+      }
+      if (task === 'embedding') {
+        r.push({ method: 'POST', path: '/v1/embeddings', json: { model: id, input: 'hello' } });
+      } else if (task === 'reranker') {
+        r.push({ method: 'POST', path: '/v1/reranking', json: { model: id, query: 'q', documents: ['a', 'b'] } });
+      } else {
+        r.push({ method: 'POST', path: '/v1/chat/completions', json: { model: id, messages: [{ role: 'user', content: 'Hello' }] }, note: 'OpenAI chat, supports stream:true' });
+        r.push({ method: 'POST', path: '/v1/completions', json: { model: id, prompt: 'Hello', max_tokens: 64 } });
+        r.push({ method: 'POST', path: '/v1/responses', json: { model: id, input: 'Hello' }, note: 'OpenAI Responses API' });
+        r.push({ method: 'POST', path: '/v1/messages', json: { model: id, max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }] }, note: 'Anthropic Messages API' });
+        r.push({ method: 'POST', path: '/completion', json: { prompt: 'Hello', n_predict: 64 }, note: 'llama.cpp-compatible' });
+      }
+      r.push({ method: 'GET', path: '/v1/models' });
+      r.push({ method: 'GET', path: '/health' });
+      return r;
+    }
+
+    function curlFor(base, spec) {
+      const url = base + spec.path;
+      if (spec.method === 'GET') return `curl ${url}`;
+      if (spec.json) return `curl ${url} -H 'Content-Type: application/json' -d '${JSON.stringify(spec.json)}'${spec.out ? ' ' + spec.out : ''}`;
+      if (spec.form) return `curl ${url} ${spec.form}`;
+      return `curl -X POST ${url}`;
+    }
+
+    function openRoutesModal(id, isSidecar) {
+      const m = (stateModels.models || []).find(x => x.id === id && (!!x.sidecar) === !!isSidecar) || (stateModels.models || []).find(x => x.id === id);
+      if (!m) { showToast('Model not found: ' + id, true); return; }
+      routesCtx = m;
+      document.getElementById('routes-title').textContent = 'Routes · ' + m.id;
+      const names = (m.names && m.names.length) ? m.names.join(', ') : m.id;
+      document.getElementById('routes-sub').textContent = 'model: ' + names + ' · ' + backendOf(m) + (m.sidecar ? ' · own process on ' + (m.path || '') : ' · in this server');
+      document.getElementById('routes-base').value = window.location.origin;
+      renderRoutesList();
+      document.getElementById('routes-modal').classList.add('open');
+    }
+
+    function renderRoutesList() {
+      if (!routesCtx) return;
+      const base = document.getElementById('routes-base').value.replace(/\/+$/, '');
+      const list = document.getElementById('routes-list');
+      list.innerHTML = '';
+      const rows = routeSpecsFor(routesCtx);
+      rows.forEach((spec, i) => {
+        const url = base + spec.path;
+        const row = document.createElement('div');
+        row.style.cssText = 'border:1px solid var(--border);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;';
+        row.innerHTML = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="badge ${spec.method === 'GET' ? 'badge-green' : 'badge-primary'}">${spec.method}</span>
+            <code style="flex:1;word-break:break-all;font-size:12px;">${escHtml(url)}</code>
+            <button class="btn-sm" data-act="url">📋 URL</button>
+            <button class="btn-sm" data-act="curl">📋 curl</button>
+          </div>${spec.note ? `<div style="font-size:11px;color:var(--muted);">${escHtml(spec.note)}</div>` : ''}`;
+        row.querySelector('[data-act="url"]').onclick = () => copyText(url);
+        row.querySelector('[data-act="curl"]').onclick = () => copyText(curlFor(base, spec));
+        list.appendChild(row);
+      });
+      if (routesCtx.sidecar && routesCtx.path) {
+        const direct = document.createElement('div');
+        direct.style.cssText = 'font-size:11px;color:var(--muted);';
+        direct.textContent = 'Direct upstream (same machine only): ' + routesCtx.path + (routesCtx.endpoint || '');
+        list.appendChild(direct);
+      }
+    }
+
+    function closeRoutesModal() { document.getElementById('routes-modal').classList.remove('open'); routesCtx = null; }
 
     async function ejectModel(id, isBusy) {
       const force = isBusy ? confirm(`Model "${id}" is currently BUSY. Force eject anyway?`) : false;

@@ -934,7 +934,7 @@ HttpResponse RegistryModels(const ModelRegistry& registry,
   for (const auto& st : GlobalSidecarManager().ListRunning()) {
     const auto* spec = FindSidecarSpec(st.id);
     if (spec != nullptr &&
-        spec->kind == SidecarLaunchSpec::Kind::kPyImageSidecar) {
+        spec->task == "image_generation") {
       json::Value m = json::Value::object();
       m["id"] = spec->id;
       m["object"] = "model";
@@ -2446,34 +2446,24 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     if (images_ != nullptr) {
       return HandleImageApiRequest(req, *images_);
     }
-    if (options_.sidecar_proxy.enabled) {
+    {
       std::string req_model = RequestedModelName(req);
-      for (char& c : req_model) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      }
-      const bool flux_up = GlobalSidecarManager().IsRunning("flux2-klein-4b");
-      const bool zimg_up = GlobalSidecarManager().IsRunning("z-image-turbo");
-      std::string target_base;
-      if (req_model.find("flux") != std::string::npos) {
-        if (flux_up) target_base = options_.sidecar_proxy.flux2_image_base_url;
-      } else if (req_model.find("z-image") != std::string::npos ||
-                 req_model.find("zimage") != std::string::npos) {
-        if (zimg_up) target_base = options_.sidecar_proxy.zimage_base_url;
-      } else if (req_model.empty()) {
-        if (flux_up) target_base = options_.sidecar_proxy.flux2_image_base_url;
-        else if (zimg_up) target_base = options_.sidecar_proxy.zimage_base_url;
-      } else {
-        return Err(404, "Not Found",
-                   ("image model '" + req_model + "' is not loaded").c_str(),
-                   "invalid_request_error", "model_not_found");
-      }
+      if (req_model.empty() && req.body.find("name=\"model\"") != std::string::npos)
+        req_model = MultipartModelField(req.body);
+      const std::string target_base = ResolveRunningSidecarBase("image_generation", req_model);
       if (!target_base.empty()) {
         return ForwardSidecarRequest(req, target_base,
-                                     options_.sidecar_proxy.connect_timeout_ms,
-                                     600000L);
+                                     options_.sidecar_proxy.connect_timeout_ms, 600000L);
+      }
+      std::string low = req_model;
+      for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (!low.empty() && low.find("flux") == std::string::npos &&
+          low.find("z-image") == std::string::npos && low.find("zimage") == std::string::npos) {
+        return Err(404, "Not Found", ("image model '" + req_model + "' is not loaded").c_str(),
+                   "invalid_request_error", "model_not_found");
       }
       return Err(503, "Service Unavailable",
-                 "no matching image model is loaded (Load flux2-klein-4b or z-image-turbo in /admin)",
+                 "no matching image model is loaded (Load flux2-klein-4b[-npu] or z-image-turbo[-npu] in /admin)",
                  "server_error", "image_service_unavailable");
     }
     return Err(503, "Service Unavailable", "image service is not configured",
@@ -2547,6 +2537,13 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     if (tts_ != nullptr && tts_->ready()) {
       return HandleAudioTtsApiRequest(req, *tts_);
     }
+    {
+      std::string m = RequestedModelName(req);
+      const std::string t = ResolveRunningSidecarBase("tts", m);
+      if (!t.empty())
+        return ForwardSidecarRequest(req, t, options_.sidecar_proxy.connect_timeout_ms,
+                                     options_.sidecar_proxy.request_timeout_ms);
+    }
     if (options_.sidecar_proxy.enabled &&
         !options_.sidecar_proxy.tts_base_url.empty()) {
       return ForwardSidecarRequest(req, options_.sidecar_proxy.tts_base_url,
@@ -2560,6 +2557,15 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   if (IsAudioAsrApiPath(req.path)) {
     if (asr_ != nullptr && asr_->ready()) {
       return HandleAudioAsrApiRequest(req, *asr_);
+    }
+    {
+      std::string m = RequestedModelName(req);
+      if (m.empty() && req.body.find("name=\"model\"") != std::string::npos)
+        m = MultipartModelField(req.body);
+      const std::string t = ResolveRunningSidecarBase("asr", m);
+      if (!t.empty())
+        return ForwardSidecarRequest(req, t, options_.sidecar_proxy.connect_timeout_ms,
+                                     options_.sidecar_proxy.request_timeout_ms);
     }
     if (options_.sidecar_proxy.enabled &&
         !options_.sidecar_proxy.asr_base_url.empty()) {

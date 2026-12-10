@@ -204,7 +204,8 @@ HttpResponse Speech(const HttpRequest& request, TtsService& service,
                  "string when supplied",
                  "invalid_parameter_type");
   }
-  if (model->str() != service.model_id() && model->str() != "qwen3-tts") {
+  if (model->str() != service.model_id() &&
+      model->str().find("qwen3-tts") == std::string::npos) {
     return Error(400, "Bad Request", "unsupported audio speech model",
                  "invalid_model");
   }

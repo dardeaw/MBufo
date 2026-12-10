@@ -652,7 +652,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
       row["warmup_error"] = st.warmup_error;
     row["ready"] = st.running && (st.warm || st.warmup_skipped);
     row["lru_rank"] = -1;
-    if (spec->kind == SidecarLaunchSpec::Kind::kPyImageSidecar) {
+    if (spec->is_image()) {
       row["file_size_mib"] =
           static_cast<std::uint64_t>(spec->estimated_resident_mib);
       row["image_dtype"] = st.options.dtype;
@@ -1161,19 +1161,7 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
         {"qwen-image-2.1", "qwen-image-2.1", "image", "image_generation",
          "IMAGE", "gpu", false, false, false, 0,
          "GPU safetensors image model (mbufo serve image)"},
-        // M6: NPU in-process servables (verified 2026-11-24; M3 MiB).
-        {"qwen3-asr-1.7b", "qwen3-asr-1.7b", "qwen3-asr-1.7b", "audio",
-         "AUDIO", "npu", true, true, false, 520,
-         "NPU in-process thinker (decode cos=1.0, top1 match)"},
-        {"qwen3-tts-12hz-1.7b", "qwen3-tts-1.7b-base", "qwen3-tts-1.7b-base",
-         "tts", "SPEECH", "npu", true, true, false, 2200,
-         "NPU in-process talker+predictor+frame (decode cos=1.0)"},
-        {"flux2-klein-4b", "flux2-klein-4b", "flux2-klein-4b",
-         "image_generation", "IMAGE", "npu", true, false, false, 930,
-         "NPU in-process DiT 4-step (E2E cos(pipe)=0.9485)"},
-        {"z-image-turbo", "z-image-turbo", "z-image-turbo",
-         "image_generation", "IMAGE", "npu", true, false, false, 750,
-         "NPU in-process DiT 8-step (E2E cos(pipe)=0.9918)"},
+        // The NPU variants of asr/tts/flux/z-image are *-npu sidecar cards (npu_sidecar_proxy.cpp).
     };
     for (const auto& ed : kExtraDirs) {
       std::filesystem::path dir;
@@ -1256,7 +1244,7 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       const auto sc_status = GlobalSidecarManager().GetStatus(spec.id);
       std::filesystem::path img_dir;
       std::uint64_t disk_mib = spec.estimated_resident_mib;
-      if (spec.kind == SidecarLaunchSpec::Kind::kPyImageSidecar) {
+      if (spec.is_image()) {
         for (const auto& r : roots) {
           std::error_code dec;
           auto cand = r / spec.flm_model;
@@ -1310,7 +1298,7 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       item["is_default"] = false;
       item["running"] = sc_status.running;
       item["path"] = spec.base_url;
-      if (spec.kind == SidecarLaunchSpec::Kind::kPyImageSidecar) {
+      if (spec.is_image()) {
         item["image_dtype"] = sc_status.options.dtype;
         item["image_steps"] = static_cast<std::size_t>(sc_status.options.steps);
         item["image_size"] = sc_status.options.default_size;
@@ -1552,7 +1540,7 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       resp["warm"] = st.warm;
       resp["warmup_ms"] = st.warmup_ms;
       if (!st.warmup_error.empty()) resp["warmup_error"] = st.warmup_error;
-      if (sc0->kind == SidecarLaunchSpec::Kind::kPyImageSidecar) {
+      if (sc0->is_image()) {
         resp["image_dtype"] = st.options.dtype;
         resp["image_steps"] = static_cast<std::size_t>(st.options.steps);
         resp["image_size"] = st.options.default_size;

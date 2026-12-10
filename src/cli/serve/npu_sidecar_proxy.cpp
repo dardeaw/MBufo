@@ -575,6 +575,35 @@ bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
       *out = {SelfExePath(), "serve", "asr", "--model", AsrModelDir(),
               "--port", port};
       break;
+    case SidecarLaunchSpec::Kind::kNpuImage: {
+      const std::filesystem::path model_dir =
+          std::filesystem::path(ResolveModelsRoot()) / spec.flm_model;
+      std::error_code ec;
+      if (!std::filesystem::is_directory(model_dir, ec)) {
+        if (error != nullptr)
+          *error = "missing image model directory: " + model_dir.string();
+        return false;
+      }
+      *out = {SelfExePath(), "serve", "image", "-m", model_dir.string(),
+              "--backend", "npu", "--served-model-name", spec.id,
+              "--port", port};
+      break;
+    }
+    case SidecarLaunchSpec::Kind::kNpuAsr:
+      *out = {"/usr/bin/env", "MBUFO_ASR_BACKEND=npu", SelfExePath(), "serve",
+              "asr", "--model", AsrModelDir(), "--port", port};
+      break;
+    case SidecarLaunchSpec::Kind::kNpuTts:
+      *out = {"/usr/bin/env", "MBUFO_TTS_BACKEND=npu", SelfExePath(), "serve",
+              "tts", "--model", TtsModelDir(), "--port", port};
+      break;
+    case SidecarLaunchSpec::Kind::kNpuWhisper: {
+      std::string ggml = "/mnt/nvme-data/mbufo-models/whisper-v3-turbo/ggml-large-v3-turbo.bin";
+      if (const char* e = std::getenv("MBUFO_WHISPER_MODEL"); e != nullptr && *e != '\0') ggml = e;
+      *out = {SelfExePath(), "serve", "whisper", "-m", ggml,
+              "--served-model-name", "whisper-v3-turbo", "--port", port};
+      break;
+    }
     case SidecarLaunchSpec::Kind::kPyImageSidecar: {
       const std::filesystem::path script =
           std::filesystem::path(ResolveRepoDir()) /
@@ -666,9 +695,9 @@ const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
       {"d3-ultra-npu", "D3-Ultra-NPU2 (flm sidecar)", "npu", "decide", "DECIDE", 8766,
        "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 12000,
        SidecarLaunchSpec::Kind::kFlmDecision, "llama3.2:1b", "d3:ultra"},
-      {"whisper-turbo-npu", "Whisper-V3-Turbo-NPU2 (flm sidecar)", "npu", "asr", "AUDIO", 8764,
-       "http://127.0.0.1:8764", "/v1/models", "/v1/audio/transcriptions", 700,
-       SidecarLaunchSpec::Kind::kFlmAsr, "", "whisper-v3:turbo"},
+      {"whisper-turbo-npu", "Whisper-V3-Turbo (XDNA2 NPU, in-process)", "npu", "asr", "AUDIO", 8764,
+       "http://127.0.0.1:8764", "/health", "/v1/audio/transcriptions", 2500,
+       SidecarLaunchSpec::Kind::kNpuWhisper, "", ""},
       {"qwen3-tts-1.7b", "Qwen3-TTS-12Hz-1.7B-Base (gufo sidecar)", "gpu", "tts", "AUDIO", 8765,
        "http://127.0.0.1:8765", "/v1/audio/voices", "/v1/audio/speech", 4700,
        SidecarLaunchSpec::Kind::kGufoTts, "", ""},
@@ -683,6 +712,22 @@ const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
        "image_generation", "IMAGE", 8769, "http://127.0.0.1:8769", "/health",
        "/v1/images/generations", 18000,
        SidecarLaunchSpec::Kind::kPyImageSidecar, "z-image-turbo", "", 9},
+      // In-process XDNA2 NPU variants (own processes and ports, so they run
+      // next to the GPU variants above; route by model id, e.g. "z-image-turbo-npu").
+      {"qwen3-asr-1.7b-npu", "Qwen3-ASR-1.7B (XDNA2 NPU, in-process)", "npu", "asr", "AUDIO", 8787,
+       "http://127.0.0.1:8787", "/health", "/v1/audio/transcriptions", 5000,
+       SidecarLaunchSpec::Kind::kNpuAsr, "", ""},
+      {"qwen3-tts-1.7b-npu", "Qwen3-TTS-12Hz-1.7B-Base (XDNA2 NPU, in-process)", "npu", "tts", "AUDIO", 8785,
+       "http://127.0.0.1:8785", "/health", "/v1/audio/speech", 5000,
+       SidecarLaunchSpec::Kind::kNpuTts, "", ""},
+      {"flux2-klein-4b-npu", "FLUX.2-klein-4B (XDNA2 NPU, in-process)", "npu",
+       "image_generation", "IMAGE", 8788, "http://127.0.0.1:8788", "/health",
+       "/v1/images/generations", 10500,
+       SidecarLaunchSpec::Kind::kNpuImage, "flux2-klein-4b", "", 4},
+      {"z-image-turbo-npu", "Z-Image-Turbo (XDNA2 NPU, in-process)", "npu",
+       "image_generation", "IMAGE", 8789, "http://127.0.0.1:8789", "/health",
+       "/v1/images/generations", 16500,
+       SidecarLaunchSpec::Kind::kNpuImage, "z-image-turbo", "", 9},
   };
   return kSpecs;
 }
@@ -703,16 +748,64 @@ SidecarWarmupRequest WarmupRequestFor(const SidecarLaunchSpec& spec) {
               "filename=\"warmup.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
     r.body += SilentWav16kMono(0.5);
     r.body += "\r\n--" + boundary +
-              "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
-              "warmup\r\n--" +
-              boundary + "--\r\n";
-  } else if (spec.task == "tts") {
-    r.path = spec.endpoint;
-    r.content_type = "application/json";
-    r.body = R"({"input":"Hi.","response_format":"wav"})";
+              "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" +
+              spec.id + "\r\n--" + boundary + "--\r\n";
   }
+  // tts: the Base model needs a reference voice for every request, so there is no
+  // request that can warm it without one; skipped (first real request warms it).
   // image_generation: a dummy diffusion run costs seconds of GPU; skipped.
   return r;
+}
+
+namespace {
+std::string LowerAscii(std::string_view v) {
+  std::string o(v);
+  for (char& c : o) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return o;
+}
+bool SameFamily(const std::string& model, const std::string& spec_id) {
+  for (const char* key : {"flux", "z-image", "zimage", "whisper", "qwen3-asr", "qwen3-tts"}) {
+    std::string k = key;
+    std::string alt = k == "zimage" ? "z-image" : k;
+    if (model.find(k) != std::string::npos &&
+        (spec_id.find(k) != std::string::npos || spec_id.find(alt) != std::string::npos))
+      return true;
+  }
+  return false;
+}
+}  // namespace
+
+std::string MultipartModelField(std::string_view body) {
+  const auto p = body.find("name=\"model\"");
+  if (p == std::string_view::npos) return {};
+  const auto s = body.find("\r\n\r\n", p);
+  if (s == std::string_view::npos) return {};
+  const auto e = body.find("\r\n", s + 4);
+  if (e == std::string_view::npos) return {};
+  return std::string(body.substr(s + 4, e - s - 4));
+}
+
+std::string ResolveRunningSidecarBase(std::string_view task, std::string_view requested) {
+  const std::string want = LowerAscii(requested);
+  const SidecarLaunchSpec* exact = nullptr;
+  const SidecarLaunchSpec* family = nullptr;
+  const SidecarLaunchSpec* first = nullptr;
+  for (const auto& spec : KnownSidecars()) {
+    if (spec.task != task) continue;
+    if (!GlobalSidecarManager().IsRunning(spec.id)) continue;
+    if (first == nullptr) first = &spec;
+    if (!want.empty() && LowerAscii(spec.id) == want && exact == nullptr) exact = &spec;
+    if (!want.empty() && family == nullptr && SameFamily(want, LowerAscii(spec.id))) family = &spec;
+  }
+  const SidecarLaunchSpec* pick = exact != nullptr ? exact : (family != nullptr ? family : first);
+  // A named model that matches nothing running must not silently hit another family.
+  if (pick != nullptr && exact == nullptr && family == nullptr && !want.empty()) {
+    bool any_key = false;
+    for (const char* key : {"flux", "z-image", "zimage", "whisper", "qwen3-asr", "qwen3-tts"})
+      if (want.find(key) != std::string::npos) any_key = true;
+    if (any_key) return {};
+  }
+  return pick != nullptr ? pick->base_url : std::string{};
 }
 
 const SidecarLaunchSpec* FindSidecarSpec(std::string_view id) noexcept {

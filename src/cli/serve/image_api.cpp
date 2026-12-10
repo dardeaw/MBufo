@@ -1,6 +1,7 @@
 #include "src/cli/serve/image_api.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -322,7 +323,10 @@ HttpResponse HandleImageApiRequest(const HttpRequest& request,
     const std::set<std::string> allowed{
         "prompt",        "model",   "n",          "size", "response_format",
         "output_format", "quality", "background", "user", "seed",
-        "steps",         "stream"};
+        "steps",         "stream",
+        // diffusers-sidecar compatible parameters (guidance and negative prompt are ignored:
+        // Z-Image-Turbo / FLUX.2-klein are distilled, Qwen-Image takes none of them)
+        "num_inference_steps", "guidance_scale", "negative_prompt"};
     for (const auto& [name, value] : fields.members()) {
       (void)value;
       if (!allowed.contains(name))
@@ -331,7 +335,13 @@ HttpResponse HandleImageApiRequest(const HttpRequest& request,
     if (!fields.contains("prompt"))
       throw std::invalid_argument("prompt is required");
     const auto model = String(fields, "model", service.model_id().c_str());
-    if (model != service.model_id())
+    const auto lower = [](std::string v) {
+      for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      return v;
+    };
+    // exact id, or a family name that is part of the served id ("flux" for "flux2-klein-4b-npu")
+    const auto lm = lower(model), li = lower(service.model_id());
+    if (lm != li && li.find(lm) == std::string::npos && lm.find(li) == std::string::npos)
       return Error(404, "requested image model is not loaded",
                    "model_not_found");
     if (String(fields, "response_format", "b64_json") != "b64_json" ||
@@ -382,7 +392,8 @@ HttpResponse HandleImageApiRequest(const HttpRequest& request,
       generation.height = parse(std::string_view(size).substr(separator + 1));
     }
     generation.steps = static_cast<int>(
-        Number(fields, "steps", static_cast<std::uint64_t>(service.default_steps()), 2, 100));
+        Number(fields, fields.contains("steps") ? "steps" : "num_inference_steps",
+               static_cast<std::uint64_t>(service.default_steps()), 2, 100));
     std::random_device entropy;
     generation.seed =
         Number(fields, "seed",

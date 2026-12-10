@@ -59,16 +59,9 @@ struct NpuEntryDef {
 };
 
 [[nodiscard]] inline std::vector<NpuEntryDef> NpuInProcessEntries() {
-  return {
-      {"qwen3-asr-1.7b", "asr-thinker", NpuModelLane::kAsr,
-       "/mnt/nvme-data/mbufo-models/qwen3-asr-1.7b", 520},
-      {"qwen3-tts-12hz-1.7b", "tts-stack", NpuModelLane::kTts,
-       "/mnt/nvme-data/mbufo-models/qwen3-tts-1.7b-base", 2200},
-      {"flux2-klein-4b", "flux", NpuModelLane::kImage,
-       "/mnt/nvme-data/mbufo-models/flux2-klein-4b/transformer", 930},
-      {"z-image-turbo", "zimage", NpuModelLane::kImage,
-       "/mnt/nvme-data/mbufo-models/z-image-turbo/transformer", 750},
-  };
+  // The old weights-only in-process entries are gone: the NPU variants are now real
+  // sidecar processes (npu_sidecar_proxy.cpp: *-npu ids) that serve HTTP, loaded from /admin.
+  return {};
 }
 
 /// Register the four entries. Idempotent: existing ids are skipped.
