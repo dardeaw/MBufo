@@ -3,6 +3,14 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.11 (2026-12-10)
+
+### models.dev-shaped `reasoning_options` on `/v1/models`
+- **Add `ReasoningOptionsJson()` (`src/core/reasoning.hpp`)**: derives a models.dev-standard `reasoning_options` array from the same per-family `ReasoningCapability`, so OpenAI-compatible clients that read models.dev can expand their effort menu without a per-provider table:
+  - effort-capable families: `[{"type":"effort","values":[...]}, {"type":"budget_tokens","min":1,"max":...}]` — `none` prepended when `can_disable`, `max` null when unbounded.
+  - toggle-only families (native, no effort selection): `[{"type":"toggle"}]`.
+- **Wire into both `/v1/models` builders (`src/cli/serve/http_server.cpp`)**: single-backend `ListModels` and multi-model `RegistryModels` now emit `reasoning` (rich native shape, unchanged) **and** `reasoning_options` (models.dev shape), covering all 32 registry models via `CapabilityForFamily`.
+
 ## v0.45.10 (2026-12-10)
 
 ### Qwen4-35B-A3B MXFP4 Fused Gate+Up MMVQ Default-ON

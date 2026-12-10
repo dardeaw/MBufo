@@ -326,6 +326,41 @@ inline json::Value ReasoningCapabilityJson(const ReasoningCapability& cap) {
   return out;
 }
 
+/// models.dev-shaped `reasoning_options` array derived from the same capability,
+/// so OpenAI-compatible clients that read models.dev can expand their effort menu
+/// without a per-provider table:
+///   [{"type":"effort","values":[...]}, {"type":"budget_tokens","min":..,"max":..}]
+inline json::Value ReasoningOptionsJson(const ReasoningCapability& cap) {
+  json::Value out = json::Value::array();
+  if (cap.support == ThinkingSupport::kNative && cap.can_select_effort &&
+      !cap.native_efforts.empty()) {
+    json::Value effort = json::Value::object();
+    effort["type"] = "effort";
+    json::Value values = json::Value::array();
+    if (cap.can_disable)
+      values.push_back(std::string("none"));
+    for (const auto e : cap.native_efforts)
+      values.push_back(std::string(ReasoningEffortName(e)));
+    effort["values"] = std::move(values);
+    out.push_back(std::move(effort));
+  } else if (cap.support == ThinkingSupport::kNative && !cap.can_select_effort) {
+    json::Value toggle = json::Value::object();
+    toggle["type"] = "toggle";
+    out.push_back(std::move(toggle));
+  }
+  if (cap.supports_budget) {
+    json::Value budget = json::Value::object();
+    budget["type"] = "budget_tokens";
+    budget["min"] = 1;
+    if (cap.max_budget_tokens.has_value())
+      budget["max"] = static_cast<std::size_t>(*cap.max_budget_tokens);
+    else
+      budget["max"] = json::Value(nullptr);
+    out.push_back(std::move(budget));
+  }
+  return out;
+}
+
 inline json::Value ReasoningAppliedJson(const ReasoningApplied& applied) {
   json::Value out = json::Value::object();
   out["enabled"] = applied.enabled;

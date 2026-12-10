@@ -808,8 +808,9 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     input_modalities.push_back("text");
     if (backend->supports_images())
       input_modalities.push_back("image");
-    model["reasoning"] =
-        ReasoningCapabilityJson(backend->reasoning_capability());
+    auto reasoning_cap = backend->reasoning_capability();
+    model["reasoning"] = ReasoningCapabilityJson(reasoning_cap);
+    model["reasoning_options"] = ReasoningOptionsJson(reasoning_cap);
     json::Value architecture = json::Value::object();
     architecture["input_modalities"] = std::move(input_modalities);
     model["architecture"] = std::move(architecture);
@@ -902,6 +903,7 @@ HttpResponse RegistryModels(const ModelRegistry& registry,
     json::Value input_modalities = json::Value::array();
     input_modalities.push_back("text");
     model["reasoning"] = ReasoningCapabilityJson(info.reasoning);
+    model["reasoning_options"] = ReasoningOptionsJson(info.reasoning);
     json::Value architecture = json::Value::object();
     architecture["input_modalities"] = std::move(input_modalities);
     model["architecture"] = std::move(architecture);
