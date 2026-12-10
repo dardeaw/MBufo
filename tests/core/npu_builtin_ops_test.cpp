@@ -157,6 +157,65 @@ int main() {
       ++failures;
     }
   }
+  // GroupNorm (+ fused SiLU), host op shared with the VAE decoder
+  for (const bool silu : {false, true}) {
+    const std::size_t pos = 300, C = 128, G = 32, cg = C / G;
+    Table w;
+    w.t["g"].resize(C);
+    w.t["b"].resize(C);
+    for (std::size_t i = 0; i < C; ++i) {
+      w.t["g"][i] = 1.0f + 0.3f * nd(rng);
+      w.t["b"][i] = 0.2f * nd(rng);
+    }
+    OpSpec spec{OpKind::kGroupNorm, "gn", {"x"}, {"y"}, {"g", "b"},
+                {{"groups", 32}, {"eps", 1e-6}, {"silu", silu ? 1.0 : 0.0}}};
+    auto op = lib.Create(spec, Device::kHost);
+    OpPrepareContext pc{&rt, &w};
+    if (!op || !op->Prepare(spec, pc, &err))
+      return 2;
+    Store st;
+    NpuTensor& x = st.m["x"];
+    x.rows = pos;
+    x.cols = C;
+    x.host.resize(pos * C);
+    for (auto& v : x.host)
+      v = nd(rng) * 2.0f + 1.0f;
+    const std::vector<float> in = x.host;
+    OpRunContext rc{&st, {}};
+    if (!op->Run(spec, rc, &err)) {
+      std::printf("gn run: %s\n", err.c_str());
+      return 2;
+    }
+    std::vector<float> ref(pos * C);
+    for (std::size_t g = 0; g < G; ++g) {
+      double m = 0, v = 0;
+      for (std::size_t i = 0; i < pos; ++i)
+        for (std::size_t k = 0; k < cg; ++k)
+          m += in[i * C + g * cg + k];
+      m /= double(pos * cg);
+      for (std::size_t i = 0; i < pos; ++i)
+        for (std::size_t k = 0; k < cg; ++k) {
+          const double d = in[i * C + g * cg + k] - m;
+          v += d * d;
+        }
+      v /= double(pos * cg);
+      for (std::size_t i = 0; i < pos; ++i)
+        for (std::size_t k = 0; k < cg; ++k) {
+          const std::size_t ch = g * cg + k;
+          double y = (in[i * C + ch] - m) / std::sqrt(v + 1e-6) * w.t["g"][ch] +
+                     w.t["b"][ch];
+          if (silu)
+            y = y / (1.0 + std::exp(-y));
+          ref[i * C + ch] = float(y);
+        }
+    }
+    double worst = 0;
+    for (std::size_t i = 0; i < ref.size(); ++i)
+      worst = std::max(worst, double(std::fabs(ref[i] - st.m["y"].host[i])));
+    std::printf("[ops] group_norm silu=%d max abs diff %.2e\n", silu ? 1 : 0, worst);
+    if (worst > 1e-4)
+      ++failures;
+  }
   // Attention (16 heads x 64, bidirectional) on resident matrices against the
   // host reference.
   for (const std::size_t n :

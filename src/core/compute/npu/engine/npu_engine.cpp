@@ -45,6 +45,8 @@ const char* OpKindName(OpKind k) noexcept {
       return "tanh";
     case OpKind::kSigmoid:
       return "sigmoid";
+    case OpKind::kGroupNorm:
+      return "group_norm";
     case OpKind::kCount:
       break;
   }

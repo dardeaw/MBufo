@@ -1,3 +1,4 @@
+#include "src/core/compute/npu/npu_host_norm.hpp"
 #include "src/core/pooling_norm.hpp"
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 
@@ -1199,6 +1200,34 @@ public:
   }
 };
 
+/// GroupNorm on a channels-last [positions, channels] tensor (weights: gamma, beta), attrs
+/// groups (32), eps (1e-6), silu (0/1, fused activation). Shared with the VAE decoder.
+class HostGroupNorm final : public HostOp {
+public:
+  HostGroupNorm() : HostOp(OpKind::kGroupNorm) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* in = In(ctx, s, 0, e);
+    if (in == nullptr)
+      return false;
+    const std::size_t groups = static_cast<std::size_t>(s.Attr("groups", 32));
+    if (weights_.size() < 2 || groups == 0 || in->cols % groups != 0 ||
+        weights_[0].cols != in->cols || weights_[1].cols != in->cols)
+      return Fail(e, "group_norm: bad groups or gamma/beta width");
+    std::vector<float> out = in->host;
+    GroupNormChannelsLast(out.data(), in->rows, in->cols, groups,
+                          weights_[0].data, weights_[1].data,
+                          s.Attr("eps", 1e-6), s.Attr("silu", 0.0) != 0.0);
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = in->rows, cols = in->cols;
+    o->rows = rows;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(out);
+    return true;
+  }
+};
+
 class HostAttention final : public HostOp {
 public:
   HostAttention() : HostOp(OpKind::kAttention) {}
@@ -1503,6 +1532,8 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                 [](const OpSpec&) { return std::make_unique<HostGelu>(); });
   lib->Register(OpKind::kL2Norm, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostL2Norm>(); });
+  lib->Register(OpKind::kGroupNorm, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostGroupNorm>(); });
   lib->Register(OpKind::kResidual, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostResidual>(); });
   lib->Register(OpKind::kAttention, Device::kNpu,

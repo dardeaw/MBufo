@@ -36,6 +36,7 @@ enum class OpKind : std::uint8_t {
   kConv,
   kTanh,
   kSigmoid,
+  kGroupNorm,
   kCount
 };
 

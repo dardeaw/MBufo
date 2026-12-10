@@ -19,6 +19,7 @@
 
 #include "src/core/compute/npu/npu_conv2d.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
+#include "src/core/compute/npu/npu_host_norm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
 namespace mbufo::core::npu {
@@ -172,34 +173,7 @@ private:
     std::vector<float> g, b;
     Load(name + ".weight", c, &g);
     Load(name + ".bias", c, &b);
-    const std::size_t groups = 32, cg = c / groups, hw = h * w;
-    std::vector<float> sc(c), sh(c);
-    ParFor(groups, [&](std::size_t g0, std::size_t g1) {
-      for (std::size_t gi = g0; gi < g1; ++gi) {
-        double s = 0, s2 = 0;
-        for (std::size_t i = 0; i < hw; ++i)
-          for (std::size_t ch = gi * cg; ch < (gi + 1) * cg; ++ch) {
-            const double v = (*x)[i * c + ch];
-            s += v;
-            s2 += v * v;
-          }
-        const double n = double(cg * hw), mean = s / n;
-        const double inv = 1.0 / std::sqrt(s2 / n - mean * mean + 1e-6);
-        for (std::size_t ch = gi * cg; ch < (gi + 1) * cg; ++ch) {
-          sc[ch] = float(inv * g[ch]);
-          sh[ch] = float(b[ch] - mean * inv * g[ch]);
-        }
-      }
-    }, 1);
-    ParFor(hw, [&](std::size_t p0, std::size_t p1) {
-      for (std::size_t i = p0; i < p1; ++i) {
-        float* row = x->data() + i * c;
-        for (std::size_t ch = 0; ch < c; ++ch) {
-          float v = row[ch] * sc[ch] + sh[ch];
-          row[ch] = silu ? v / (1.0F + std::exp(-v)) : v;
-        }
-      }
-    });
+    GroupNormChannelsLast(x->data(), h * w, c, 32, g.data(), b.data(), 1e-6, silu);
     prof.gn_ms += Ms(t0);
   }
 
