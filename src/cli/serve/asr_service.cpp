@@ -6,6 +6,12 @@
 #include "src/core/cancellable_gate.hpp"
 #include "src/models/qwen3_asr/config.hpp"
 #include "src/models/qwen3_asr/hip/transcription_runtime.hpp"
+#ifdef MBUFO_HAVE_D3_NPU
+#include <cstdlib>
+#include <cstring>
+
+#include "src/cli/serve/qwen_asr_npu_runner.hpp"
+#endif
 
 #ifdef MBUFO_ENABLE_NPU
 #include <cstdlib>
@@ -74,6 +80,16 @@ struct AsrService::Impl {
     if (options.model_id.empty()) {
       options.model_id = "qwen3-asr-1.7b";
     }
+#ifdef MBUFO_HAVE_D3_NPU
+    // MBUFO_ASR_BACKEND=npu: the whole model (audio tower + thinker + LM head) on the XDNA2 NPU, no GPU.
+    if (!options.runner) {
+      const char* backend = std::getenv("MBUFO_ASR_BACKEND");
+      if (backend != nullptr && std::strcmp(backend, "npu") == 0) {
+        options.runner = MakeQwenAsrNpuRunner(options.model_root.string(), &initialization_error);
+        if (!options.runner) return;
+      }
+    }
+#endif
     if (!options.runner) {
 #ifdef MBUFO_ENABLE_NPU
       RegisterNpuAsrEncoder();
