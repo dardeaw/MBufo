@@ -8,6 +8,12 @@
 #include "src/core/cancellable_gate.hpp"
 #include "src/models/qwen3_tts/config.hpp"
 #include "src/models/qwen3_tts/hip/synthesis_runtime.hpp"
+#ifdef MBUFO_HAVE_D3_NPU
+#include <cstdlib>
+#include <cstring>
+
+#include "src/cli/serve/qwen_tts_npu_runner.hpp"
+#endif
 
 namespace mbufo::server {
 namespace {
@@ -74,6 +80,16 @@ struct TtsService::Impl {
         options.voices.push_back(name);
       }
     }
+#ifdef MBUFO_HAVE_D3_NPU
+    // MBUFO_TTS_BACKEND=npu: talker, predictor, vocoder on the NPU (Base checkpoint, speaker_embedding_only cloning).
+    if (!options.runner) {
+      const char* backend = std::getenv("MBUFO_TTS_BACKEND");
+      if (backend != nullptr && std::strcmp(backend, "npu") == 0) {
+        options.runner = MakeQwenTtsNpuRunner(options.model_root.string(), &initialization_error);
+        if (!options.runner) return;
+      }
+    }
+#endif
     if (!options.runner) {
       native_runtime = models::qwen3_tts::hip::SynthesisHipRuntime::Create(
           options.model_root.string(), options.native_context_tokens,
