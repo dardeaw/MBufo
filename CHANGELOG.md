@@ -3,6 +3,13 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.45.10 (2026-12-10)
+
+### Qwen4-35B-A3B MXFP4 Fused Gate+Up MMVQ Default-ON
+- **Enable MXFP4 fused gate+up MMVQ by default**  (`MBUFO_MOE_FUSED_GATE_UP`): removes one Swiglu launch per expert group, bit-exact against legacy pair+Swiglu path.
+  - Verified: harness tokens=1..8 bit-exact, release 91/91, validate-prefill 128 identical, greedy hash match, tool_ladder 18/18, clean tg128 67.70→69.57 (+2.8%), pp2048 neutral.
+  - Rollback: set `MBUFO_MOE_FUSED_GATE_UP=0` to restore legacy pair+Swiglu bit-identically.
+
 ## v0.45.9 (2026-12-07)
 
 ### Qwen4-35B-A3B Docs & Recommended Quantization Update
