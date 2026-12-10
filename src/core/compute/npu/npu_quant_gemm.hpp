@@ -234,8 +234,12 @@ private:
     std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo2;
     std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo2;
   };
-  std::array<WideKernel, 2> wide_{
-      {{"q8_1024x1024_m128", 128, 80.0}, {"q8_1024x1024_m256", 256, 122.0}}};
+  // The 16-row "gemv" kernel (e33_gemv_q8.py) gives every core its own B tiles instead of broadcasting them, so a
+  // block streams a quarter of the bytes per core: it is the kernel for M <= 16 (decode).
+  std::array<WideKernel, 3> wide_{
+      {{"q8_1024x1024_m128", 128, 80.0},
+       {"q8_1024x1024_m256", 256, 122.0},
+       {"q8_gemv_1024x1024", 16, 30.0}}};
   std::string kernel_dir_;
   bool overlay_ = false;
   std::unique_ptr<hrx::ext::bo> overlay_dummy_;

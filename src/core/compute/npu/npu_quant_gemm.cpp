@@ -514,6 +514,9 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
     const std::string xcl = dir + "/" + wk.name + ".xclbin";
     const std::string ins = dir + "/" + wk.name + ".insts.bin";
     std::string load_err;
+    const bool is_gemv = std::string(wk.name) == "q8_gemv_1024x1024";
+    if (is_gemv && std::getenv("MBUFO_NPU_NO_GEMV") != nullptr)
+      continue;
     wk.loaded = std::filesystem::exists(xcl) &&
                 session_->LoadIronKernel(wk.name, xcl, ins, &load_err);
   }
