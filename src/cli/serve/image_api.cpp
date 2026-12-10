@@ -276,6 +276,18 @@ ImageService::ImageService(const std::filesystem::path& root,
   }
 }
 
+ImageService::ImageService(std::shared_ptr<ImageBackend> backend, std::string model_id)
+    : model_id_(std::move(model_id)), backend_(std::move(backend)) {
+  if (model_id_.empty())
+    throw std::invalid_argument("image model ID must not be empty");
+  if (!backend_)
+    throw std::invalid_argument("image backend must not be null");
+  default_steps_ = backend_->default_steps();
+  runner_ = [b = backend_](const Request& request, const CancellationCheck& cancelled) {
+    return b->Generate(request, cancelled);
+  };
+}
+
 ImageService::~ImageService() = default;
 
 ImageService::Result ImageService::Generate(
@@ -369,7 +381,8 @@ HttpResponse HandleImageApiRequest(const HttpRequest& request,
       generation.width = parse(std::string_view(size).substr(0, separator));
       generation.height = parse(std::string_view(size).substr(separator + 1));
     }
-    generation.steps = static_cast<int>(Number(fields, "steps", 40, 2, 100));
+    generation.steps = static_cast<int>(
+        Number(fields, "steps", static_cast<std::uint64_t>(service.default_steps()), 2, 100));
     std::random_device entropy;
     generation.seed =
         Number(fields, "seed",

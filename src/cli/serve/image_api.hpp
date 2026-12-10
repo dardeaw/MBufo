@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 
+#include "src/cli/serve/image_backend.hpp"
 #include "src/models/qwen_image_21/model.hpp"
 
 namespace mbufo::server {
@@ -25,12 +26,18 @@ public:
   explicit ImageService(const std::filesystem::path& model_root,
                         std::string model_id = "Qwen-Image-2.1",
                         Runner runner = {});
+  /// Serve through a backend (gpu or npu, see image_backend.hpp).
+  ImageService(std::shared_ptr<ImageBackend> backend, std::string model_id);
   ~ImageService();
   const std::string& model_id() const { return model_id_; }
+  int default_steps() const { return default_steps_; }
+  const char* backend_name() const { return backend_ ? backend_->name() : "gpu"; }
   Result Generate(const Request& request, const CancellationCheck& cancelled);
 
 private:
   std::string model_id_;
+  int default_steps_{40};
+  std::shared_ptr<ImageBackend> backend_;
   Runner runner_;
   std::unique_ptr<models::qwen_image_21::Model> model_;
   std::timed_mutex gate_;

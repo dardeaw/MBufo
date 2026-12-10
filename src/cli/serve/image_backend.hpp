@@ -1,0 +1,42 @@
+#pragma once
+// Image-generation backend abstraction. ImageService (image_api.*) owns request parsing, the gate and PNG/base64
+// output; a backend turns one qwen_image_21::Request into one Result. Backends:
+//   gpu : the in-process HIP model (Qwen-Image-2.1). Z-Image / FLUX on the GPU are served by the diffusers sidecar the
+//         admin launches, so they have no in-process GPU backend here.
+//   npu : the XDNA2 pipeline (text encoder -> DiT steps -> VAE decode, every GEMM/conv on the NPU), Z-Image-Turbo and
+//         FLUX.2-klein.
+// Selection: --backend gpu|npu, or MBUFO_IMAGE_BACKEND=gpu|npu (flag wins); the default is gpu.
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "src/models/qwen_image_21/model.hpp"
+
+namespace mbufo::server {
+
+enum class ImageBackendKind { kGpu, kNpu };
+enum class ImageFamily { kQwenImage, kZImageTurbo, kFlux2Klein };
+
+class ImageBackend {
+ public:
+  using Request = models::qwen_image_21::Request;
+  using Result = models::qwen_image_21::Result;
+  using CancellationCheck = models::qwen_image_21::CancellationCheck;
+  virtual ~ImageBackend() = default;
+  [[nodiscard]] virtual const char* name() const noexcept = 0;
+  /// Default number of denoising steps for this model (API `steps` default).
+  [[nodiscard]] virtual int default_steps() const noexcept = 0;
+  /// One image. Throws std::invalid_argument for a bad request, std::runtime_error otherwise.
+  virtual Result Generate(const Request& request, const CancellationCheck& cancelled) = 0;
+};
+
+/// "gpu" / "npu" (case-insensitive); empty -> MBUFO_IMAGE_BACKEND -> gpu. False for anything else.
+[[nodiscard]] bool ParseImageBackendKind(const std::string& flag, ImageBackendKind* out);
+/// Family from <dir>/model_index.json `_class_name` (ZImagePipeline, Flux2KleinPipeline, otherwise Qwen-Image).
+[[nodiscard]] ImageFamily DetectImageFamily(const std::filesystem::path& dir);
+/// Returns nullptr and sets *error when the combination is unavailable.
+[[nodiscard]] std::unique_ptr<ImageBackend> MakeImageBackend(ImageBackendKind kind, ImageFamily family,
+                                                             const std::filesystem::path& dir, std::string* error);
+
+}  // namespace mbufo::server

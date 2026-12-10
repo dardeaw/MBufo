@@ -39,6 +39,7 @@
 #include "src/cli/serve/npu_serve_wire.hpp"
 #include "src/cli/serve/model_registry.hpp"
 #include "src/cli/serve/image_api.hpp"
+#include "src/cli/serve/image_backend.hpp"
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
@@ -981,6 +982,11 @@ int RunServe(std::span<const char* const> args) {
                      "Qwen-Image-2.1 safetensors directory", "Model", &model);
     parser.AddOption("", "--served-model-name", "NAME", "Public API model ID",
                      "Model", &name);
+    std::string image_backend_flag;
+    parser.AddOption("", "--backend", "gpu|npu",
+                     "Image backend (default gpu; env MBUFO_IMAGE_BACKEND). npu runs Z-Image-Turbo / FLUX.2-klein "
+                     "in-process on the XDNA2 NPU",
+                     "Model", &image_backend_flag);
     add_server_options(parser, false);
     if (!parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << '\n';
@@ -997,8 +1003,26 @@ int RunServe(std::span<const char* const> args) {
       return 2;
     }
     ModelLoadLog load_log("qwen_image_21", model);
+    server::ImageBackendKind backend_kind = server::ImageBackendKind::kGpu;
+    if (!server::ParseImageBackendKind(image_backend_flag, &backend_kind)) {
+      std::cerr << "Error: --backend must be gpu or npu\n";
+      return 2;
+    }
+    const server::ImageFamily family = server::DetectImageFamily(model);
     try {
-      images = std::make_shared<server::ImageService>(model, name);
+      if (backend_kind == server::ImageBackendKind::kGpu &&
+          family == server::ImageFamily::kQwenImage) {
+        images = std::make_shared<server::ImageService>(model, name);  // unchanged default path
+      } else {
+        std::string backend_error;
+        std::shared_ptr<server::ImageBackend> backend =
+            server::MakeImageBackend(backend_kind, family, model, &backend_error);
+        if (!backend) {
+          std::cerr << "Error loading image backend: " << backend_error << '\n';
+          return 1;
+        }
+        images = std::make_shared<server::ImageService>(std::move(backend), name);
+      }
     } catch (const std::exception& error) {
       std::cerr << "Error loading Qwen-Image-2.1: " << error.what() << '\n';
       return 1;
