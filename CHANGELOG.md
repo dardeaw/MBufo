@@ -3,6 +3,30 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## Unreleased - all-NPU serving on XDNA2 (2026-12-10)
+
+Our own NPU engine (no flm / no GPU in the serving path) now serves speech and image models through the normal HTTP routes. NPU models are never autostarted: pick and load them from the `/admin` console.
+
+### NPU models served over HTTP (own engine)
+- **Whisper-V3-Turbo** (`mbufo serve whisper`, `whisper-turbo-npu` sidecar): encoder and decoder GEMMs on the NPU. Fixed a repeated-word bug (language detection left a stale self-attention KV entry; `Decode()` now clears it). Verified against whisper.cpp teacher-forced (35/35 next-token agreement).
+- **Qwen3-ASR 1.7B** (`MBUFO_ASR_BACKEND=npu`, `qwen3-asr-1.7b-npu`): audio tower + 28-layer thinker + full-vocab LM head on the NPU (Q8 only; Q4 is banned, cos 0.968).
+- **Qwen3-TTS 1.7B Base** (`MBUFO_TTS_BACKEND=npu`, `qwen3-tts-1.7b-npu`): talker, code predictor, vocoder, **speech-tokenizer encoder (ICL) and ECAPA-TDNN speaker encoder** all on the NPU; `voice_clone_mode=icl` supported (needs `reference_text`). No HIP encoder remains in the NPU TTS path.
+- **Z-Image-Turbo / FLUX.2-klein-4B** (`z-image-turbo-npu`, `flux2-klein-4b-npu`): image backend abstraction (gpu/npu) on `/v1/images/generations`; DiT, text encoder and VAE on the NPU (Q8 only).
+
+### Admin console
+- NPU variants appear as loadable sidecar cards; loading spawns the sidecar, ejecting terminates it and releases all memory. No ROCm dtype options on NPU cards.
+- New **Routes** button on every loaded card (GPU, LLM, NPU, sidecar): lists the endpoint URLs with copy-URL / copy-curl and an editable base URL.
+- Strict id routing: an exact sidecar id (e.g. `z-image-turbo-npu`) only reaches that sidecar (503 if it is not loaded); a family name routes to the same family, so a `z-image-turbo` request no longer lands on the NPU build by accident.
+
+### NPU kernels / engine
+- Small-M (GEMV) Q8 kernel and 4-block variant with the block count as a runtime parameter: M<=16 GEMMs 1.6-1.9x faster per decode token, no padding for 1-3 block GEMMs.
+- D3 host speed-up (conv1d, attention), EmbeddingGemma 2 host speed-up and all-NPU default (dedicated Q8 runtime below 400 tokens, op graph above).
+
+### Measured (NPU vs CPU is the yardstick; GPU is not compared)
+- Whisper decoder ~15 ms/token vs CPU 7.4 ms/token, Qwen3-ASR thinker ~180 ms/token, TTS talker+predictor ~315 ms/frame: all three remain **NPU experiments** (bound by the ~0.09 ms per 1024-block dispatch floor), but run entirely on the NPU. Encoders / embedding / rerank models are the NPU wins (see README NPU table).
+- TTS speaker encoder: NPU 118 ms vs HIP 137 ms (cos 0.9999); ICL speech encoder 1.5 s for 11 s audio.
+- Known limits: cloned-voice similarity not auditioned; production `mbufo.service` needs the new binary and a restart to expose these routes.
+
 ## v0.45.11 (2026-12-10)
 
 ### models.dev-shaped `reasoning_options` on `/v1/models`

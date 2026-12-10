@@ -240,8 +240,8 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | **EmbeddingGemma 2** | ~0.3B Gemma-4 encoder (text path) | — | Bidirectional attention: 20 sliding-window (+-512) and 4 full layers (head_dim 256 / 512), per-layer inputs, mean pooling, 768-d output |
 | **bge-reranker-v2-m3** | Cross-Encoder | — | BERT dispatch, padded batching |
 | **Qwen3-Reranker** | Cross-Encoder | — | Qwen dispatch, shared scoring heads |
-| **Qwen3-ASR 1.7B** | 1.7B | — | BF16 safetensors, deterministic greedy decoding |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | — | BF16 safetensors, F32 waveform decoder |
+| **Qwen3-ASR 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.968) | `/v1/audio/transcriptions` (`qwen3-asr-1.7b-npu`) | ✅ Served all-NPU (audio tower + thinker + LM head; NPU experiment, ~180 ms/token) |
+| **Qwen3-TTS 12Hz 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.981) | `/v1/audio/speech` (`qwen3-tts-1.7b-npu`) | ✅ Served all-NPU incl. ICL voice cloning (speech + speaker encoders on NPU; NPU experiment, ~315 ms/frame) |
 | **Qwen-Image-2.1** | Diffusion transformer | — | BF16 safetensors, Qwen3-VL prompt encoder, RGBA VAE |
 | **MiniMax H3** | 50-block BF16 transformer | — | HIP transformer, VisualVAE / AudioVAE, MP4 composition |
 
@@ -252,14 +252,14 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | Model | Params | Format / Backend | HTTP Route | Status |
 | --- | --- | --- | --- | --- |
 | **D3-Lite / Nano / Mini / Turbo / Ultra** | 0.8B / 2B / 4B / — / — | Q4NX (flm NPU2) | `POST /v1/systemone` | ✅ Served (router proxy + admin cards; ⚡ DECIDE only, qwen3.8 stays CHAT) |
-| **Whisper-V3-Turbo** | 0.8B | Q4NX NPU2 (5 xclbins) | `POST /v1/audio/transcriptions` | ✅ Served (proxy; 1.4 s audio → 2.3 s verified) |
+| **Whisper-V3-Turbo** | 0.8B | Q8 (own NPU engine; flm Q4NX sidecar still available) | `POST /v1/audio/transcriptions` | ✅ Served (admin-loadable `whisper-turbo-npu`; NPU experiment, decoder slower than CPU) |
 | **EmbeddingGemma 2** | ~0.3B | Q8 bfp16ebs8 (op graph) / Q4 q4nx | `/v1/embeddings` (NPU lane) | 🧪 Runtime verified (24-layer E2E cos > 0.993; engine seam wired, default kNone) |
 | **bge-m3** | 0.6B XLM-R | Q8 (op graph) | `/v1/embeddings` (NPU lane) | 🧪 Runtime verified (64×1024 GEMM cos 0.999988; encoder cos 0.999924) |
 | **bge-reranker-v2-m3** | Cross-Encoder | Q8 (op graph) | `/v1/reranking` (NPU lane) | 🧪 Runtime verified (score diff ~1e-5) |
 | **Qwen3-ASR 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.968) | `/v1/audio/transcriptions` (served via GPU sidecar) | 🧪 NPU runtime verified (Q8 cos > 0.999, top-1 match) |
 | **Qwen3-TTS 12Hz 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.981) | `/v1/audio/speech` (served via GPU sidecar) | 🧪 NPU runtime verified (wav produced, Q8 cos > 0.998) |
-| **FLUX.2-klein-4B** | 4B DiT | Q8 only (Q4 banned, cos 0.853) | test harness (PNG out) | 🧪 Runtime verified (E2E cos(pipe)=0.9485 q8; per-step v 0.978-0.999; no HTTP serving yet) |
-| **Z-Image-Turbo** | DiT | Q8 only (Q4 banned, cos 0.975) | test harness (PNG out) | 🧪 Runtime verified (E2E cos(pipe)=0.9918 q8; no HTTP serving yet) |
+| **FLUX.2-klein-4B** | 4B DiT | Q8 only (Q4 banned, cos 0.853) | `/v1/images/generations` (`flux2-klein-4b-npu`) | ✅ Served (admin-loadable NPU image backend; E2E cos(pipe)=0.9485 q8) |
+| **Z-Image-Turbo** | DiT | Q8 only (Q4 banned, cos 0.975) | `/v1/images/generations` (`z-image-turbo-npu`) | ✅ Served (admin-loadable NPU image backend; E2E cos(pipe)=0.9918 q8) |
 
 ### Supported Quantization Formats
 
