@@ -3,7 +3,23 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
-## Unreleased - all-NPU serving on XDNA2 (2026-12-10)
+## v0.46.0 (2026-12-11) - NPU + CPU heterogeneous compute
+
+Headline: MBufo now runs each model component on whichever of the XDNA2 NPU or the CPU is faster, instead of forcing everything onto one. The NPU keeps what it wins (encoders, prefill, long inputs, big GEMMs) and the CPU takes what it wins (single-token decode GEMVs, short inputs, vocoder), chosen by measurement. Includes everything that was in the untagged v0.45.11 (`reasoning_options` on `/v1/models`, below).
+
+### NPU + CPU heterogeneous placement (Stages 56-66, 2026-12-11)
+- **Placement by measurement** (Stage 66): `CpuPackScope` packs single components host-only, so only the parts where the CPU is faster move off the NPU. **Whisper decoder** now defaults to the CPU (jfk request 1.90 s -> 1.72 s, same transcript; `MBUFO_WHISPER_DECODER=npu` reverts). **TTS talker / predictor / vocoder** default to the CPU (70 frames 11.1-11.9 s -> 8.6-9.4 s; speaker encoder, ICL speech encoder and text projection stay on the NPU; `MBUFO_TTS_ALL_NPU=1` reverts). Qwen3 decoder weights are packed lazily, so the decoder remembers the scope chosen at `Open`.
+- **Embedding length router**: bge-m3, Qwen3-Embedding and EmbeddingGemma 2 keep a host-fp32 twin of the graph for short inputs (<=12 / 24 / 128 tokens run on the CPU, longer on the NPU; measured crossovers in docs). `MBUFO_EMB_CPU_MAX_TOKENS=<n>` overrides, `0` disables. New `npu_graph_models_test emb-route` measures the crossover.
+- **Q8 GEMV**: K-extended GEMV (K = 1024/2048/4096 in one xclbin) with an adaptive K split per N block count: ASR request -8.5%, `lm_head` 11.0 -> 9.6 ms/step, TTS -2.5%, identical transcripts. `MBUFO_NPU_GEMV_TRACE=1` prints per-shape GEMV time; `MBUFO_NPU_NO_GEMV_KSCALE=1` / `MBUFO_NPU_NO_GEMV_ADAPT=1` disable.
+- **Host paths**: AVX-512 attention / RoPE / SiLU for the Qwen3 thinker (ASR 7.8 s -> 4.9 s), blocked AVX-512 SWA attention for EmbeddingGemma 2, shared host op library (L2 norm, GroupNorm, depthwise conv1d, gated RMSNorm, adaLN, GeGLU, Snake), VAE decodes with exact host fp32 GEMM by default (`MBUFO_VAE_NPU=1` for the NPU), wide Q4 GEMM kernels, opt-in macro instruction streams, `MBUFO_ASR_PROF` / `MBUFO_WHISPER_PROF` / `MBUFO_TTS_PROF` timers.
+
+### Admin console and serve fixes
+- **Admin: HuggingFace model download UI restored** (browse repo files, background `hf download` jobs, cancel, progress), with a searchable keyword-filtered repo dropdown instead of the native datalist; full-repo downloads go through the Browse bundle group.
+- **Serve: collapse consecutive repeated chat history units** so a run of identical tool call + result no longer acts as a pattern a non-thinking model keeps continuing (observed in production: one bash call repeated 2134 times). Only consecutive repeats collapse, system/developer turns and image messages never do; `MBUFO_DEDUP_REPEATED_HISTORY=0` disables. Follow-up fixes close dedup escapes; tests added.
+- **Model mapping**: `d3-decide`, `whisper-v3-turbo` and `inkling-2-mini` point at public Hugging Face download sources.
+- **Docs**: new agent client configuration guide (`docs/AGENT_CLIENTS.md`).
+
+### All-NPU serving on XDNA2 (2026-12-10)
 
 Our own NPU engine (no flm / no GPU in the serving path) now serves speech and image models through the normal HTTP routes. NPU models are never autostarted: pick and load them from the `/admin` console.
 
