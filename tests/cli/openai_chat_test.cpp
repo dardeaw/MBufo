@@ -1724,6 +1724,211 @@ void TestRepeatedHistoryDedup() {
     const auto kept = run(messages);
     Expect(kept.size() == 6, "Different consecutive calls are preserved");
   }
+  {  // Polling the same call while results CHANGE is legitimate progress:
+     // differing results make differing units, so nothing may collapse.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "wait for CI");
+    add_pair(&messages, "c1", "git status --porcelain", "M a.txt");
+    add_pair(&messages, "c2", "git status --porcelain", "M b.txt");
+    add_pair(&messages, "c3", "git status --porcelain", "clean");
+    add_msg(&messages, "user", "done?");
+    const auto kept = run(messages);
+    bool noted = false;
+    for (const auto& message : kept) {
+      noted = noted || message.content.find("omitted by the server") !=
+                           std::string::npos;
+    }
+    Expect(kept.size() == 8 && !noted,
+           "Same call with changing results is never collapsed");
+  }
+  {  // Identical results from DIFFERENT calls are not repeats of a call.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    add_pair(&messages, "c1", "echo hi", "same-output");
+    add_pair(&messages, "c2", "printf hi", "same-output");
+    add_msg(&messages, "user", "b");
+    const auto kept = run(messages);
+    Expect(kept.size() == 6, "Different calls with equal results survive");
+  }
+  {  // Argument key order is not semantic: shuffled keys still collapse.
+    auto pair_with_args = [](std::vector<mbufo::json::Value>* messages,
+                             const std::string& id,
+                             const std::string& arguments) {
+      auto assistant =
+          mbufo::json::parse(R"({"role":"assistant","tool_calls":[]})");
+      auto call = mbufo::json::parse(
+          R"({"id":"ID","type":"function","function":{"name":"bash","arguments":"{}"}})");
+      call["id"] = id;
+      call["function"]["arguments"] = arguments;
+      assistant["tool_calls"].push_back(std::move(call));
+      auto tool = mbufo::json::parse(
+          R"({"role":"tool","tool_call_id":"ID","content":"hi"})");
+      tool["tool_call_id"] = id;
+      messages->push_back(std::move(assistant));
+      messages->push_back(std::move(tool));
+    };
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    pair_with_args(&messages, "c1",
+                   "{\"command\":\"echo hi\",\"description\":\"x\"}");
+    pair_with_args(&messages, "c2",
+                   "{\"description\":\"x\",\"command\":\"echo hi\"}");
+    add_msg(&messages, "user", "b");
+    const auto kept = run(messages);
+    Expect(kept.size() == 4,
+           "Argument key order does not disguise an identical repeat");
+  }
+  {  // Characterization: a varying description label currently defeats
+     // dedup (the label is part of the signature). Clients that relabel
+     // attempts escape collapsing; the DSH-side blocker strips it instead.
+    auto pair_with_args = [](std::vector<mbufo::json::Value>* messages,
+                             const std::string& id,
+                             const std::string& arguments) {
+      auto assistant =
+          mbufo::json::parse(R"({"role":"assistant","tool_calls":[]})");
+      auto call = mbufo::json::parse(
+          R"({"id":"ID","type":"function","function":{"name":"bash","arguments":"{}"}})");
+      call["id"] = id;
+      call["function"]["arguments"] = arguments;
+      assistant["tool_calls"].push_back(std::move(call));
+      auto tool = mbufo::json::parse(
+          R"({"role":"tool","tool_call_id":"ID","content":"hi"})");
+      tool["tool_call_id"] = id;
+      messages->push_back(std::move(assistant));
+      messages->push_back(std::move(tool));
+    };
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    pair_with_args(&messages, "c1",
+                   "{\"command\":\"echo hi\",\"description\":\"attempt 1\"}");
+    pair_with_args(&messages, "c2",
+                   "{\"command\":\"echo hi\",\"description\":\"attempt 2\"}");
+    add_msg(&messages, "user", "b");
+    const auto kept = run(messages);
+    Expect(kept.size() == 6,
+           "Characterization: relabeled descriptions currently escape dedup");
+  }
+  {  // A repeated SUBSET of a parallel batch is a different unit.
+    auto add_parallel = [](std::vector<mbufo::json::Value>* messages,
+                           const std::string& id1, const std::string& id2) {
+      auto assistant =
+          mbufo::json::parse(R"({"role":"assistant","tool_calls":[]})");
+      for (const auto& [id, command] :
+           {std::pair{id1, "echo hi"}, std::pair{id2, "echo bye"}}) {
+        auto call = mbufo::json::parse(
+            R"({"id":"ID","type":"function","function":{"name":"bash","arguments":"{}"}})");
+        call["id"] = id;
+        call["function"]["arguments"] =
+            std::string("{\"command\":\"") + command + "\"}";
+        assistant["tool_calls"].push_back(std::move(call));
+      }
+      messages->push_back(std::move(assistant));
+      for (const auto& id : {id1, id2}) {
+        auto tool = mbufo::json::parse(
+            R"({"role":"tool","tool_call_id":"ID","content":"ok"})");
+        tool["tool_call_id"] = id;
+        messages->push_back(std::move(tool));
+      }
+    };
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    add_parallel(&messages, "c1", "c2");
+    add_pair(&messages, "c3", "echo hi", "ok");
+    add_msg(&messages, "user", "b");
+    const auto kept = run(messages);
+    Expect(kept.size() == 7,
+           "Subset repeat of a parallel batch is a different unit");
+    // And the full parallel unit repeated verbatim collapses as one unit.
+    std::vector<mbufo::json::Value> twice;
+    add_msg(&twice, "user", "a");
+    add_parallel(&twice, "c1", "c2");
+    add_parallel(&twice, "c3", "c4");
+    add_msg(&twice, "user", "b");
+    const auto kept_twice = run(twice);
+    Expect(kept_twice.size() == 5,
+           "Verbatim repeated parallel batch collapses as one unit");
+  }
+  {  // Scale: a 200-run collapses to one pair and counts correctly.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "task");
+    for (int i = 1; i <= 200; ++i) {
+      add_pair(&messages, "c" + std::to_string(i), "echo hi", "hi");
+    }
+    add_msg(&messages, "user", "next");
+    const auto kept = run(messages);
+    Expect(kept.size() == 4 &&
+               kept[2].content.find("199 more time") != std::string::npos,
+           "Long consecutive runs collapse with an exact omitted count");
+  }
+  {  // Plain duplicates at the very end are preserved (framing safety).
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    add_msg(&messages, "assistant", "same");
+    add_msg(&messages, "assistant", "same");
+    const auto kept = run(messages);
+    Expect(kept.size() == 3, "History-ending plain duplicates survive");
+  }
+  {  // Empty consecutive assistant turns collapse; the note is the content.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    add_msg(&messages, "assistant", "");
+    add_msg(&messages, "assistant", "");
+    add_msg(&messages, "user", "b");
+    const auto kept = run(messages);
+    Expect(kept.size() == 3 &&
+               kept[1].content.find("1 more time") != std::string::npos,
+           "Consecutive empty assistant turns collapse with a note");
+  }
+  {  // Repeated system turns are never collapsed.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "system", "s");
+    add_msg(&messages, "system", "s");
+    add_msg(&messages, "user", "a");
+    const auto kept = run(messages);
+    Expect(kept.size() == 3, "Repeated system turns survive");
+  }
+  {  // Identical image messages are never collapsed.
+    FakeBackend backend;
+    backend.image_support = true;
+    auto body = mbufo::json::parse(R"({"model":"test-model","messages":[]})");
+    const std::string image_message =
+        R"({"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="}}]})";
+    body["messages"].push_back(mbufo::json::parse(image_message));
+    body["messages"].push_back(mbufo::json::parse(image_message));
+    auto assistant_text =
+        mbufo::json::parse(R"({"role":"assistant","content":"seen"})");
+    body["messages"].push_back(std::move(assistant_text));
+    const auto response =
+        mbufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200 && backend.last_request.messages.size() == 3,
+           "Identical image messages survive dedup");
+  }
+  {  // Rendered consequence: exactly one tool call/response pair survives
+     // and their pairing is intact in the Qwen prompt.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "task");
+    add_pair(&messages, "c1", "echo hi", "hi");
+    add_pair(&messages, "c2", "echo hi", "hi");
+    add_pair(&messages, "c3", "echo hi", "hi");
+    add_msg(&messages, "user", "next");
+    const auto kept = run(messages);
+    mbufo::tokenization::ChatTemplateOptions options;
+    options.enable_thinking = false;
+    const auto rendered =
+        mbufo::tokenization::QwenChatTemplate::Render(kept, {}, options);
+    auto count = [](const std::string& haystack, const std::string& needle) {
+      std::size_t found = 0;
+      for (std::size_t at = haystack.find(needle); at != std::string::npos;
+           at = haystack.find(needle, at + needle.size())) {
+        ++found;
+      }
+      return found;
+    };
+    Expect(rendered.has_value() && count(*rendered, "<tool_call>") == 1 &&
+               count(*rendered, "<tool_response>") == 1 &&
+               rendered->find("2 more time") != std::string::npos,
+           "Rendered prompt keeps one intact pair plus the omission note");
+  }
 }
 
 void TestCompleteToolDefinitionsReachTemplate() {
