@@ -119,7 +119,11 @@ Sources: [Qwen27B](https://huggingface.co/Qwen/Qwen3.8-27B#best-practices),
 [DeepSeek 0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731/blob/7872f01b1d1fe23eabc4c98b48bffcef5a386062/README.md),
 [DeepSeek thinking defaults](https://api-docs.deepseek.com/guides/thinking_mode).
 DeepSeek's 0.95 top-p is its agentic recommendation; neutral penalties and
-disabled unspecified filters are MBufo defaults.
+disabled unspecified filters are MBufo defaults. Agent harnesses should
+normally omit sampling fields entirely and let these presets apply; see
+[Configuring Agent Clients](AGENT_CLIENTS.md) for client recipes
+(OpenCode, DSH, generic OpenAI-compatible agents), thinking controls,
+and loop-safe history guidance.
 
 ```sh
 nix build

@@ -452,6 +452,7 @@ For container configurations and system tuning, refer to the [upstream build gui
 | [docs/KV-CACHE.md](docs/KV-CACHE.md) | Conversation cache and component lifecycle |
 | [docs/KV-V4.md](docs/KV-V4.md) | 4-bit KV block layouts and accuracy measurements |
 | [docs/SERVER.md](docs/SERVER.md) | HTTP API contracts and endpoints |
+| [docs/AGENT_CLIENTS.md](docs/AGENT_CLIENTS.md) | Configuring agent clients (OpenCode, DSH, Codex, generic OpenAI-compatible harnesses): thinking, sampling presets, and loop-safe settings |
 | [docs/CLI.md](docs/CLI.md) | Comprehensive command-line reference |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Development workflow, presets, and local testing |
 | [docs/TESTING.md](docs/TESTING.md) | Continuous integration and local quality suites |

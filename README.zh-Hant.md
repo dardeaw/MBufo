@@ -449,6 +449,7 @@ cmake --build --preset release --parallel 4
 | [docs/KV-CACHE.md](docs/KV-CACHE.md) | 對話快取與元件生命週期管理 |
 | [docs/KV-V4.md](docs/KV-V4.md) | 4-bit KV 區塊佈局規格與數值精確度量測 |
 | [docs/SERVER.md](docs/SERVER.md) | HTTP API 介面規格與通訊協議 |
+| [docs/AGENT_CLIENTS.md](docs/AGENT_CLIENTS.md) | Agent 用戶端設定（OpenCode、DSH、Codex、通用 OpenAI-compatible 工具）：思考模式、採樣預設與防循環設定 |
 | [docs/CLI.md](docs/CLI.md) | 命令列參數完整指南 |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 開發者指引、測試配置與編譯 Preset |
 | [docs/TESTING.md](docs/TESTING.md) | 自動化 CI 測試組與本機驗證規範 |
