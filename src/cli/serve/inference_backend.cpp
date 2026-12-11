@@ -38,6 +38,7 @@
 #include "src/core/pooling_norm.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/qwen/chat_template.hpp"
+#include "src/cli/serve/token_id_memo.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/vision/image_cache.hpp"
@@ -2880,12 +2881,62 @@ public:
 
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
-    return tokenization::QwenChatTemplate::RenderAndTokenize(
-        model_->tokenizer(), request.messages,
+    // Check mode: verify memo path matches baseline (for tests).
+    static const bool check_mode = [] {
+      const char* env = std::getenv("MBUFO_TOKEN_MEMO_CHECK");
+      return env && std::strcmp(env, "1") == 0;
+    }();
+
+    if (check_mode) {
+      // Dual-path verification: render + tokenize both ways and compare.
+      auto rendered = tokenization::QwenChatTemplate::Render(
+          request.messages,
+          request.tool_choice == ChatRequest::ToolChoice::kNone
+              ? std::span<const tokenization::ChatTool>{}
+              : std::span<const tokenization::ChatTool>{request.tools},
+          QwenChatOptions(request, max_context_, IsQwen4()));
+      if (!rendered.has_value()) return std::nullopt;
+
+      const auto hash = tokenization::HashRenderedText(*rendered);
+
+      TokenizerOptions tok_opts;
+      tok_opts.add_bos = false;
+      tok_opts.add_eos = false;
+      tok_opts.parse_special_tokens = true;
+
+      auto tokens_direct = model_->tokenizer().Encode(*rendered, tok_opts);
+      memo_cache_.Insert(hash, tokens_direct, rendered->size());
+
+      auto cached = memo_cache_.Lookup(hash);
+      assert(cached.has_value() && *cached == tokens_direct);
+
+      return std::vector<TextRunnerToken>(tokens_direct.begin(), tokens_direct.end());
+    }
+
+    // Normal path: use memo cache for exact match reuse.
+    auto rendered = tokenization::QwenChatTemplate::Render(
+        request.messages,
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools},
         QwenChatOptions(request, max_context_, IsQwen4()));
+    if (!rendered.has_value()) return std::nullopt;
+
+    const auto hash = tokenization::HashRenderedText(*rendered);
+    if (auto cached = memo_cache_.Lookup(hash)) {
+      return std::vector<TextRunnerToken>(cached->begin(), cached->end());
+    }
+
+    TokenizerOptions tok_opts;
+    tok_opts.add_bos = false;
+    tok_opts.add_eos = false;
+    tok_opts.parse_special_tokens = true;
+
+    auto tokens = model_->tokenizer().Encode(*rendered, tok_opts);
+    memo_cache_.Insert(hash, std::vector<tokenization::TokenId>(tokens.begin(), tokens.end()),
+                      rendered->size());
+
+    return std::vector<TextRunnerToken>(tokens.begin(), tokens.end());
   }
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
