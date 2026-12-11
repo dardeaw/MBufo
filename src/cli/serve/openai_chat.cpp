@@ -3217,11 +3217,16 @@ public:
     if (is_inkling_stream()) {
       return PushInkling(final);
     }
-    if (harmony_stream_ || raw_.starts_with("<|channel|>") ||
-        (!final && std::string_view("<|channel|>").starts_with(raw_) && raw_.size() < 11)) {
+    if (raw_.starts_with("<|channel|>"))
       harmony_stream_ = true;
+    if (harmony_stream_)
       return PushHarmony(final);
-    }
+    // A bare "<" (or "<|ch...") may still turn into a Harmony channel opener: hold it, but do NOT
+    // latch harmony mode on a mere prefix. Latching made every stream whose first token was "<"
+    // (the start of "<think>") run through the Harmony parser, which leaked the thinking text
+    // and dropped the tail on Finish().
+    if (!final && std::string_view("<|channel|>").starts_with(raw_) && raw_.size() < 11)
+      return true;
     if (reasoning_start_) {
       // A prompt-opened reasoning phase may still emit its opening tag.
       // Match the buffered parser without exposing a split opener as thought.
