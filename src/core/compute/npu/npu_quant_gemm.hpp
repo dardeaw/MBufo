@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -120,6 +121,24 @@ struct QuantWeightMatrix {
     std::vector<std::unique_ptr<hrx::bo>> regions;
   };
   std::vector<KChunk> k_chunks;
+  /// Stage 63 (built lazily on the first M <= 16 Gemm, see NpuQuantGemmEngine::BuildGemvChunks): the matrix as greedy
+  /// K chunks of 4 / 2 / 1 K blocks for the K-extended Q8 GEMV (q8_gemv4_kv_*). A chunk of s >= 2 blocks keeps one
+  /// composite region per N block ([column][n tile][K block][k tile], a copy in `gv_arena`); s == 1 reuses the plain
+  /// block view. `gv_arena` is declared first so it is destroyed after the regions that view it.
+  struct GvChunk {
+    std::size_t kb0{0}, s{1};
+    std::vector<std::unique_ptr<hrx::bo>> regions;
+  };
+  mutable std::unique_ptr<hrx::ext::bo> gv_arena;
+  mutable std::vector<GvChunk> gv_chunks;
+  mutable bool gv_built{false};
+  mutable bool gv_failed{false};
+  void ResetGemvChunks() noexcept {
+    gv_chunks.clear();
+    gv_arena.reset();
+    gv_built = false;
+    gv_failed = false;
+  }
   /// Bytes of one 1024x1024 Q8 block rebuilt from the composite long-K region
   /// (`MBUFO_NPU_LONGK_ONLY=1` drops the per-block copies and their host
   /// bytes; the host `Gemm` and any other per-block consumer still need them).
@@ -224,6 +243,16 @@ public:
 private:
   bool MaterializeBlocks(QuantWeightMatrix* out, bool make_bo_resident,
                          std::string* error);
+  /// Stage 63: K-extended Q8 GEMV (M <= 16). Returns 1 = done, 0 = not applicable (caller uses the regular path),
+  /// -1 = error.
+  int GemvKv(const float* A, std::size_t M, const QuantWeightMatrix& W, float* C, double* npu_ms_accum,
+             std::string* error);
+  bool BuildGemvChunks(const QuantWeightMatrix& W, std::string* error);
+  bool gemv_kv_ = false;      ///< q8_gemv4_kv xclbin + its 12 instruction streams (K 1/2/4 x 1..4 blocks) loaded
+  std::size_t gv_smax_ = 4;   ///< largest K chunk in 1024-blocks (MBUFO_NPU_GEMV_KMAX=1|2|4)
+  std::mutex gv_mu_;
+  std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> gv_a_;  ///< one A chunk ([16][s*1024] bf16) per K chunk
+  std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024 * 2> gv_c_;   ///< one [16][1024] bf16 result per block
 
   bool ready_{false};
   NpuGemmStats stats_;

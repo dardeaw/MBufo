@@ -518,6 +518,30 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
     overlay_ = true;
   }
 
+  // Stage 63: one xclbin for every Q8 GEMV (M <= 16) K chunk: K = 1024 / 2048 / 4096 and 1..4 blocks per dispatch differ
+  // only in their instruction streams (e39_gemv4_kv.py). MBUFO_NPU_NO_GEMV_KSCALE=1 keeps the Stage 53 K = 1024 kernel.
+  gemv_kv_ = false;
+  gv_smax_ = 4;
+  if (const char* km = std::getenv("MBUFO_NPU_GEMV_KMAX")) {
+    const int v = std::atoi(km);
+    if (v == 1 || v == 2 || v == 4)
+      gv_smax_ = static_cast<std::size_t>(v);
+  }
+  if (std::getenv("MBUFO_NPU_NO_GEMV") == nullptr && std::getenv("MBUFO_NPU_NO_GEMV_KSCALE") == nullptr &&
+      std::filesystem::exists(dir + "/q8_gemv4_kv.xclbin")) {
+    bool ok = true;
+    std::string kv_err;
+    for (const char* s : {"1", "2", "4"}) {
+      for (const char* nb : {"1", "2", "3", "4"}) {
+        const std::string nm = std::string("q8_gemv4_kv_k") + s + "_nb" + nb;
+        const std::string ni = dir + "/" + nm + ".insts.bin";
+        ok = ok && std::filesystem::exists(ni) &&
+             session_->LoadIronKernel(nm, dir + "/q8_gemv4_kv.xclbin", ni, &kv_err);
+      }
+    }
+    gemv_kv_ = ok;
+  }
+
   // Optional Q8 kernels that process 128 / 256 rows per call (each streamed B
   // tile is reused 2x / 4x). Absent or failing to load only costs speed.
   for (auto& wk : wide_) {
@@ -651,6 +675,7 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
     if (all)
       return true;
     w->arena.reset();
+    w->ResetGemvChunks();
   }
   std::size_t total = 0;
   for (const auto& blk : w->blocks) {
@@ -791,6 +816,7 @@ void NpuQuantGemmEngine::DropBlocks(QuantWeightMatrix* w) noexcept {
   w->k_chunks.clear();
   w->long_k.clear();
   w->long_k_s = 0;
+  w->ResetGemvChunks();
   w->arena.reset();
 }
 
@@ -1035,6 +1061,188 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(
   return MaterializeBlocks(out, make_bo_resident, error);
 }
 
+bool NpuQuantGemmEngine::BuildGemvChunks(const QuantWeightMatrix& W, std::string* error) {
+  std::lock_guard<std::mutex> lk(gv_mu_);
+  if (W.gv_built)
+    return true;
+  if (W.gv_failed)
+    return false;
+  auto fail = [&]() {
+    W.gv_failed = true;
+    return false;
+  };
+  const std::size_t kbs = W.Kp / 1024, nbs = W.Np / 1024;
+  std::vector<const QuantWeightBlock*> grid(kbs * nbs, nullptr);
+  for (const auto& blk : W.blocks) {
+    const std::size_t kb = blk.k0 / 1024, nb = blk.n0 / 1024;
+    if (kb >= kbs || nb >= nbs)
+      return fail();
+    grid[kb * nbs + nb] = &blk;
+  }
+  for (const auto* p : grid)
+    if (p == nullptr)
+      return fail();
+  std::vector<QuantWeightMatrix::GvChunk> chunks;
+  std::size_t bytes = 0;
+  for (std::size_t kb0 = 0; kb0 < kbs;) {
+    const std::size_t rem = kbs - kb0;
+    std::size_t s = 1;  // greedy: 4096, then 2048, then 1024
+    if (gv_smax_ >= 4 && rem >= 4)
+      s = 4;
+    else if (gv_smax_ >= 2 && rem >= 2)
+      s = 2;
+    QuantWeightMatrix::GvChunk c;
+    c.kb0 = kb0;
+    c.s = s;
+    chunks.push_back(std::move(c));
+    if (s >= 2)
+      bytes += s * kQ8Block1024Bytes * nbs;
+    kb0 += s;
+  }
+  auto src_of = [&](const QuantWeightBlock& blk) -> const std::uint8_t* {
+    if (!blk.host_bytes.empty())
+      return blk.host_bytes.data();
+    if (blk.bo)
+      return blk.bo->map<const std::uint8_t*>();
+    if (blk.view && W.arena)
+      return W.arena->map<const std::uint8_t*>() + blk.view->bind_offset_;
+    return nullptr;
+  };
+  if (bytes != 0) {
+    W.gv_arena = session_->AllocBo(bytes, error);
+    if (!W.gv_arena)
+      return fail();
+    auto* base = W.gv_arena->map<std::uint8_t*>();
+    std::size_t off = 0;
+    for (auto& c : chunks) {
+      if (c.s < 2)
+        continue;
+      for (std::size_t nb = 0; nb < nbs; ++nb) {
+        std::uint8_t* dst = base + off;
+        for (std::size_t j = 0; j < c.s; ++j) {
+          const std::uint8_t* src = src_of(*grid[(c.kb0 + j) * nbs + nb]);
+          if (src == nullptr) {
+            W.gv_arena.reset();
+            return fail();
+          }
+          for (std::size_t ct = 0; ct < 16; ++ct)  // column * 4 + n tile
+            for (std::size_t kt = 0; kt < 16; ++kt)
+              std::memcpy(dst + ((ct * c.s + j) * 16 + kt) * kQ8TileBytes, src + (ct * 16 + kt) * kQ8TileBytes,
+                          kQ8TileBytes);
+        }
+        c.regions.push_back(std::make_unique<hrx::bo>(*W.gv_arena, c.s * kQ8Block1024Bytes, off));
+        off += c.s * kQ8Block1024Bytes;
+      }
+    }
+    W.gv_arena->flush();
+  }
+  W.gv_chunks = std::move(chunks);
+  W.gv_built = true;
+  return true;
+}
+
+int NpuQuantGemmEngine::GemvKv(const float* A, std::size_t M, const QuantWeightMatrix& W, float* C,
+                               double* npu_ms_accum, std::string* error) {
+  const std::size_t K = W.K, N = W.N;
+  if (W.Kp == 0 || W.Np == 0 || W.Kp % 1024 != 0 || W.Np % 1024 != 0 || W.cpu_w_nk != nullptr)
+    return 0;
+  const std::size_t kbs = W.Kp / 1024, nbs = W.Np / 1024;
+  if (W.blocks.size() != kbs * nbs || kbs > kMaxK1024Slices)
+    return 0;
+  for (const auto& blk : W.blocks)
+    if (blk.block_dim != 1024u || blk.device() == nullptr)
+      return 0;
+  std::string berr;
+  if (!BuildGemvChunks(W, &berr))
+    return 0;
+  const auto& chunks = W.gv_chunks;
+  std::vector<const QuantWeightBlock*> grid(kbs * nbs, nullptr);
+  for (const auto& blk : W.blocks)
+    grid[(blk.k0 / 1024) * nbs + blk.n0 / 1024] = &blk;
+
+  // A: one contiguous [16][s*1024] bf16 buffer per K chunk (rows >= M and columns >= K are zero)
+  for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+    if (!gv_a_[ci]) {
+      gv_a_[ci] = session_->AllocBo(16u * 4096u * sizeof(std::uint16_t), error);
+      if (!gv_a_[ci])
+        return -1;
+    }
+    const std::size_t width = chunks[ci].s * 1024, k0 = chunks[ci].kb0 * 1024;
+    const std::size_t k_valid = k0 < K ? std::min(width, K - k0) : 0;
+    auto* dst = gv_a_[ci]->map<std::uint16_t*>();
+    std::memset(dst, 0, 16u * width * sizeof(std::uint16_t));
+    for (std::size_t r = 0; r < M; ++r) {
+      const float* src = A + r * K + k0;
+      std::uint16_t* row = dst + r * width;
+      for (std::size_t k = 0; k < k_valid; ++k)
+        row[k] = FloatToBf16Rne(src[k]);
+    }
+    gv_a_[ci]->flush();
+  }
+  if (!gemv_scratch_c_)
+    gemv_scratch_c_ = session_->AllocBo(16u * 1024u * sizeof(std::uint16_t), nullptr);
+
+  struct Item {
+    std::size_t ci, nb;
+  };
+  std::vector<Item> items;
+  for (std::size_t ci = 0; ci < chunks.size(); ++ci)
+    for (std::size_t nb = 0; nb < nbs; ++nb)
+      items.push_back({ci, nb});
+  const std::size_t window = gv_c_.size() / 4 * 4;
+  for (std::size_t w0 = 0; w0 < items.size(); w0 += window) {
+    const std::size_t w1 = std::min(items.size(), w0 + window);
+    std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
+    for (std::size_t i = w0; i < w1;) {
+      const std::size_t s = chunks[items[i].ci].s;
+      std::vector<const hrx::bo*> ga, gb, gc;
+      std::size_t j = i;
+      while (j < w1 && ga.size() < 4 && chunks[items[j].ci].s == s) {
+        const Item& it = items[j];
+        if (!gv_c_[j - w0]) {
+          gv_c_[j - w0] = session_->AllocBo(16u * 1024u * sizeof(std::uint16_t), error);
+          if (!gv_c_[j - w0])
+            return -1;
+        }
+        ga.push_back(gv_a_[it.ci].get());
+        gb.push_back(s >= 2 ? static_cast<const hrx::bo*>(chunks[it.ci].regions[it.nb].get())
+                            : grid[chunks[it.ci].kb0 * nbs + it.nb]->device());
+        gc.push_back(gv_c_[j - w0].get());
+        ++j;
+      }
+      const std::size_t n_real = ga.size();
+      while (ga.size() < 4) {  // unused argument slots (the instruction stream of nb < 4 never touches them)
+        ga.push_back(ga[0]);
+        gb.push_back(gb[0]);
+        gc.push_back(gemv_scratch_c_.get());
+      }
+      std::vector<const hrx::bo*> args;
+      args.insert(args.end(), ga.begin(), ga.end());
+      args.insert(args.end(), gb.begin(), gb.end());
+      args.insert(args.end(), gc.begin(), gc.end());
+      steps.push_back({"q8_gemv4_kv_k" + std::to_string(s) + "_nb" + std::to_string(n_real), std::move(args)});
+      i = j;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!session_->RunKernelChain(steps, error))
+      return -1;
+    if (npu_ms_accum != nullptr)
+      *npu_ms_accum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    for (std::size_t i = w0; i < w1; ++i) {
+      const std::size_t n0 = items[i].nb * 1024, n_valid = std::min<std::size_t>(1024, N - n0);
+      gv_c_[i - w0]->invalidate();
+      const auto* src = gv_c_[i - w0]->map<const std::uint16_t*>();
+      for (std::size_t r = 0; r < M; ++r) {
+        float* dst = C + r * N + n0;
+        const std::uint16_t* row = src + r * 1024;
+        for (std::size_t n = 0; n < n_valid; ++n)
+          dst[n] += Bf16BitsToFloat(row[n]);
+      }
+    }
+  }
+  return 1;
+}
+
 bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                               const QuantWeightMatrix& W, float* C,
                               const float* bias, double* npu_ms_accum,
@@ -1110,6 +1318,14 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     } else {
       std::memset(c_row, 0, N * sizeof(float));
     }
+  }
+
+  if (gemv_kv_ && M <= 16 && W.mode == NpuQuantMode::kQ8Bfp16) {
+    const int r = GemvKv(A, M, W, C, npu_ms_accum, error);
+    if (r < 0)
+      return false;
+    if (r > 0)
+      return true;
   }
 
   bool need_1024[kMaxK1024Slices]{};
