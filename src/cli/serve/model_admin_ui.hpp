@@ -935,6 +935,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         padding-bottom: 4px;
       }
     }
+      .dl-sug-row:hover { background: rgba(59,130,246,0.14); }
   </style>
 </head>
 <body class="auth-pending">
@@ -1233,10 +1234,10 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       </div>
 
       <div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-top:10px;">
-        <div style="flex:1;min-width:280px;">
+        <div style="flex:1;min-width:280px;position:relative;">
           <label class="field-label">HuggingFace Repo (org/model)</label>
-          <input list="dl-repo-list" id="dl-repo" placeholder="e.g. unsloth/Qwen3.8-Flash-Next-GGUF" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="onDlRepoChange()" />
-          <datalist id="dl-repo-list"></datalist>
+          <input id="dl-repo" autocomplete="off" placeholder="type to search, e.g. unsloth/Qwen3.8-Flash-Next-GGUF" style="width:100%;font-family:var(--mono);font-size:12px;" oninput="onDlRepoInput()" onfocus="onDlRepoInput()" onchange="onDlRepoChange()" onblur="setTimeout(function(){var b=document.getElementById('dl-repo-suggest'); if(b) b.style.display='none';},150)" />
+          <div id="dl-repo-suggest" style="display:none;position:absolute;left:0;right:0;top:100%;z-index:60;background:#0d1117;border:1px solid var(--border);border-radius:8px;max-height:280px;overflow-y:auto;box-shadow:0 10px 28px rgba(0,0,0,0.55);margin-top:4px;"></div>
         </div>
         <div>
           <label class="field-label">Target Subdir</label>
@@ -1587,24 +1588,47 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       return (i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i];
     }
 
-    function dlKnownRepos() {
-      const repos = new Set();
+    function dlRepoEntries() {
+      const seen = new Map();
       for (const m of (stateMapping && stateMapping.models) || []) {
         const hf = m.huggingface || {};
-        if (hf.repo) repos.add(hf.repo);
-        for (const r of hf.repos || []) repos.add(r);
+        const names = [hf.repo].concat(hf.repos || []).filter(Boolean);
+        for (const r of names) if (!seen.has(r)) seen.set(r, m.name || '');
       }
-      return [...repos].sort();
+      return [...seen.entries()].map(([repo, name]) => ({ repo, name }));
     }
 
-    function populateDlRepos() {
-      const list = document.getElementById('dl-repo-list');
-      if (!list) return;
-      list.innerHTML = dlKnownRepos().map(r => `<option value="${escHtml(r)}"></option>`).join('');
+    function hlMatch(text, q) {
+      if (!q) return text;
+      const i = text.toLowerCase().indexOf(q);
+      if (i < 0) return text;
+      return text.slice(0, i) +
+        '<span style="background:rgba(59,130,246,0.35);border-radius:2px;">' +
+        text.slice(i, i + q.length) + '</span>' + text.slice(i + q.length);
+    }
+
+    function onDlRepoInput() {
+      const box = document.getElementById('dl-repo-suggest');
+      if (!box) return;
+      const q = (document.getElementById('dl-repo').value || '').trim().toLowerCase();
+      const entries = dlRepoEntries().filter(e =>
+        !q || e.repo.toLowerCase().includes(q) || e.name.toLowerCase().includes(q));
+      box.innerHTML = entries.length
+        ? entries.map(e => `<div class="dl-sug-row" onmousedown="pickDlRepo('${String(e.repo).replace(/'/g, '')}')" style="padding:6px 10px;cursor:pointer;border-bottom:1px solid var(--border);font-size:12px;">
+            <span style="font-family:var(--mono);color:#93c5fd;">${hlMatch(escHtml(e.repo), q)}</span>
+            ${e.name ? `<span style="float:right;color:var(--muted);font-size:11px;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(e.name)}</span>` : ''}
+          </div>`).join('')
+        : '<div style="padding:8px 10px;color:var(--muted);font-size:12px;">No matching repo — type the slug (org/model) directly.</div>';
+      box.style.display = 'block';
+    }
+
+    function pickDlRepo(repo) {
+      document.getElementById('dl-repo').value = repo;
+      document.getElementById('dl-repo-suggest').style.display = 'none';
+      onDlRepoChange();
     }
 
     function openDownloadModal(presetRepo) {
-      populateDlRepos();
       const inp = document.getElementById('dl-repo');
       if (inp && presetRepo) { inp.value = presetRepo; onDlRepoChange(); }
       window._dlBrowse = null;
