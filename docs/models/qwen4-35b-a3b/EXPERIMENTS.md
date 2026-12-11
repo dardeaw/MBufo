@@ -23,3 +23,7 @@ Context: AMD Strix Halo `gfx1151` (128 GB unified memory), `qwen4exp` architectu
 | `MBUFO_PREFILL_TILE = 8192` | Rejected; 32K prefill `2,889` vs `2,961` tok/s. |
 | Wave 5 `128x128` DenseF16 + `kSsmProjectionTileTokens = 16` | Rejected; `-31` tok/s regression. |
 | Chunkwise WY GDN prefill | Rejected; `2,796` vs `3,263` tok/s on `UD-Q4_K_M`. |
+
+| Hadamard+sign rotation for K4 quantization, December 2026 | Rejected: offline analysis on real Qwen4 post-RoPE K blocks (dump-k from reference_probe) shows average L2 error improvement of only 9.6% across all layers, below the 20% stop-loss threshold. Peak/RMS ratio averages 2.61 (close to Gaussian), indicating insufficient heavy-tailed outliers for rotation to help significantly. Synthetic data showed 38.6% improvement but real model behavior differs. Per spec discipline: measurement did not meet threshold, direction stopped without engine changes. |
+
+| Disk eviction policy comparison (LRU vs MRU vs cost-aware), December 2026 | Deferred: Python simulation shows all policies perform identically in simple scenarios, but meaningful evaluation requires full tiered fixture infrastructure with realistic checkpoint sizes and access patterns. Current fake adapter tests don't expose enough control to differentiate policies effectively. Per spec discipline: step-0 measurement inconclusive, direction deferred pending better test harness. |
