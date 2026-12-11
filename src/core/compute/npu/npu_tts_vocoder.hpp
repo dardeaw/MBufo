@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/npu_host_conv1d.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
@@ -155,6 +156,7 @@ private:
   struct Stage {
     ConvTr up;
     std::vector<float> dw, dwb, nw, nb, gamma;
+    mutable std::vector<float> dwT;  // dw as tap-major [7][1024], built on first use
     G pw1, pw2;
   };
   struct Layer {
@@ -487,17 +489,9 @@ private:
   }
   void Depthwise(const Stage& st, const std::vector<float>& x, std::size_t T,
                  std::vector<float>* y) {
-    ParFor(T, [&](std::size_t b, std::size_t e) {
-      for (std::size_t t = b; t < e; ++t)
-        for (std::size_t c = 0; c < 1024; ++c) {
-          float r = st.dwb[c];
-          for (std::size_t tap = 0; tap < 7; ++tap) {
-            const std::ptrdiff_t s = std::ptrdiff_t(t) - 6 + std::ptrdiff_t(tap);
-            if (s >= 0) r += x[std::size_t(s) * 1024 + c] * st.dw[c * 7 + tap];
-          }
-          (*y)[t * 1024 + c] = r;
-        }
-    }, 32);
+    if (st.dwT.empty()) st.dwT = DwConvWeightsTapMajor(st.dw.data(), 1024, 7);
+    DepthwiseConv1d(x.data(), T, 1024, 1024, st.dwT.data(), st.dwb.data(),
+                    DwConv1dSpec{7, 1, true, false}, y->data(), 1024, nullptr, 32);
   }
   bool Transformer(std::vector<float>* x, std::size_t F) {
     std::vector<float> nrm, q, k, v, att(F * 1024), o, gt, up, act(F * 1024);

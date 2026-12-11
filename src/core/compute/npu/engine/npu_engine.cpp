@@ -47,6 +47,8 @@ const char* OpKindName(OpKind k) noexcept {
       return "sigmoid";
     case OpKind::kGroupNorm:
       return "group_norm";
+    case OpKind::kDepthwiseConv1d:
+      return "depthwise_conv1d";
     case OpKind::kCount:
       break;
   }

@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/npu_host_conv1d.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
@@ -60,34 +61,6 @@ static inline float D3Dot(const float* a, const float* b, std::size_t n) {
   for (std::size_t i = 0; i < n; ++i) d += a[i] * b[i];
   return d;
 }
-/// One token row of the causal depthwise conv + SiLU: out[c] = silu(sum_j wT[j*C + c] * rows[j][c]); rows[j] == nullptr is a
-/// masked (before the sequence start) tap.
-#if defined(__GNUC__) && defined(__x86_64__)
-__attribute__((target("avx512f"))) static void D3ConvRowAvx(float* out, const float* const* rows, const float* wT,
-                                                            std::size_t C, std::size_t K) {
-  for (std::size_t c = 0; c + 16 <= C; c += 16) {
-    __m512 acc = _mm512_setzero_ps();
-    for (std::size_t j = 0; j < K; ++j)
-      if (rows[j] != nullptr) acc = _mm512_fmadd_ps(_mm512_loadu_ps(wT + j * C + c), _mm512_loadu_ps(rows[j] + c), acc);
-    const __m512 e = Exp512(_mm512_sub_ps(_mm512_setzero_ps(), acc));
-    _mm512_storeu_ps(out + c, _mm512_div_ps(acc, _mm512_add_ps(_mm512_set1_ps(1.0F), e)));
-  }
-}
-#endif
-static void D3ConvRow(float* out, const float* const* rows, const float* wT, std::size_t C, std::size_t K) {
-  std::size_t c0 = 0;
-#if defined(__GNUC__) && defined(__x86_64__)
-  static const bool avx512 = __builtin_cpu_supports("avx512f");
-  if (avx512) { D3ConvRowAvx(out, rows, wT, C, K); c0 = C / 16 * 16; }
-#endif
-  for (std::size_t c = c0; c < C; ++c) {
-    float sm = 0;
-    for (std::size_t j = 0; j < K; ++j)
-      if (rows[j] != nullptr) sm += wT[j * C + c] * rows[j][c];
-    out[c] = sm / (1.0F + std::exp(-sm));
-  }
-}
-
 /// C[n x N] (+)= A[n x K] * B[K x N], row-major with leading dimensions (acc: add to C, else overwrite).
 /// AVX-512 register-tiled path (4 rows x 64 columns) when N % 64 == 0.
 #if defined(__GNUC__) && defined(__x86_64__)
@@ -513,20 +486,10 @@ class NpuD3 {
     // conv1d (depthwise, causal, kernel conv_k_) + SiLU over the qkv part
     std::vector<float> qkv(L * conv_dim_);
     if (ly.conv_wT.empty()) {
-      ly.conv_wT.resize(conv_k_ * conv_dim_);
-      for (std::size_t c = 0; c < conv_dim_; ++c)
-        for (std::size_t j = 0; j < conv_k_; ++j) ly.conv_wT[j * conv_dim_ + c] = ly.conv_w[c * conv_k_ + j];
+      ly.conv_wT = DwConvWeightsTapMajor(ly.conv_w.data(), conv_dim_, conv_k_);
     }
-    D3ParFor(L, [&](std::size_t b, std::size_t e) {
-      for (std::size_t t = b; t < e; ++t) {
-        const float* rows[8];
-        for (std::size_t j = 0; j < conv_k_; ++j) {
-          const long src = long(t) - long(conv_k_ - 1) + long(j);
-          rows[j] = src >= long(tok_start_[t]) ? &pz[std::size_t(src) * NZ] : nullptr;
-        }
-        D3ConvRow(&qkv[t * conv_dim_], rows, ly.conv_wT.data(), conv_dim_, conv_k_);
-      }
-    }, 4);
+    DepthwiseConv1d(pz.data(), L, conv_dim_, NZ, ly.conv_wT.data(), nullptr,
+                    DwConv1dSpec{conv_k_, 1, true, true}, qkv.data(), conv_dim_, tok_start_.data());
     prof.sub_conv_ms += Ms(t0);
     const auto tb_ = Clock::now();
     // beta, g per (token, v-head)

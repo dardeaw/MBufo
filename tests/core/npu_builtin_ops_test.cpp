@@ -216,6 +216,57 @@ int main() {
     if (worst > 1e-4)
       ++failures;
   }
+  // Depthwise conv1d: causal + SiLU, centred, strided, with and without bias; C=100 exercises
+  // the scalar tail next to the AVX-512 body.
+  for (const int mode : {0, 1, 2}) {
+    const std::size_t T = 50, C = 100, K = mode == 1 ? 5 : 4;
+    const std::size_t stride = mode == 2 ? 2 : 1;
+    const bool causal = mode != 1, silu = mode == 0, with_bias = mode != 0;
+    Table w;
+    w.t["w"].resize(C * K);
+    w.t["b"].resize(C);
+    for (auto& v : w.t["w"]) v = 0.4f * nd(rng);
+    for (auto& v : w.t["b"]) v = 0.1f * nd(rng);
+    OpSpec spec{OpKind::kDepthwiseConv1d, "dw", {"x"}, {"y"},
+                with_bias ? std::vector<std::string>{"w", "b"} : std::vector<std::string>{"w"},
+                {{"k", double(K)}, {"stride", double(stride)}, {"causal", causal ? 1.0 : 0.0},
+                 {"silu", silu ? 1.0 : 0.0}}};
+    auto op = lib.Create(spec, Device::kHost);
+    OpPrepareContext pc{&rt, &w};
+    if (!op || !op->Prepare(spec, pc, &err))
+      return 2;
+    Store st;
+    NpuTensor& x = st.m["x"];
+    x.rows = T;
+    x.cols = C;
+    x.host.resize(T * C);
+    for (auto& v : x.host)
+      v = nd(rng);
+    const std::vector<float> in = x.host;
+    OpRunContext rc{&st, {}};
+    if (!op->Run(spec, rc, &err)) {
+      std::printf("dw run: %s\n", err.c_str());
+      return 2;
+    }
+    const long pad = causal ? long(K) - 1 : long(K - 1) / 2;
+    const std::size_t To = (T + stride - 1) / stride;
+    double worst = st.m["y"].rows == To ? 0 : 1e9;
+    for (std::size_t o = 0; o < To && worst < 1e8; ++o)
+      for (std::size_t c = 0; c < C; ++c) {
+        double a = with_bias ? w.t["b"][c] : 0.0;
+        for (std::size_t j = 0; j < K; ++j) {
+          const long s = long(o * stride) + long(j) - pad;
+          if (s >= 0 && s < long(T))
+            a += double(w.t["w"][c * K + j]) * in[std::size_t(s) * C + c];
+        }
+        if (silu)
+          a = a / (1.0 + std::exp(-a));
+        worst = std::max(worst, std::fabs(a - st.m["y"].host[o * C + c]));
+      }
+    std::printf("[ops] depthwise_conv1d mode=%d max abs diff %.2e\n", mode, worst);
+    if (worst > 1e-5)
+      ++failures;
+  }
   // Attention (16 heads x 64, bidirectional) on resident matrices against the
   // host reference.
   for (const std::size_t n :

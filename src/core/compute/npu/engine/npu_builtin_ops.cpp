@@ -1,3 +1,4 @@
+#include "src/core/compute/npu/npu_host_conv1d.hpp"
 #include "src/core/compute/npu/npu_host_norm.hpp"
 #include "src/core/pooling_norm.hpp"
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
@@ -1228,6 +1229,55 @@ public:
   }
 };
 
+/// Depthwise conv1d on a token-major [T, C] tensor. Weights: w [C*K] (checkpoint order
+/// [C][K]) and optional bias [C]; attrs k, stride (1), causal (1), silu (0). Shared with
+/// the D3-Lite linear-attention conv and the TTS vocoder (npu_host_conv1d.hpp).
+class HostDepthwiseConv1d final : public HostOp {
+public:
+  HostDepthwiseConv1d() : HostOp(OpKind::kDepthwiseConv1d) {}
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx, std::string* e) override {
+    if (!HostOp::Prepare(s, ctx, e))
+      return false;
+    const std::size_t k = static_cast<std::size_t>(s.Attr("k", 4));
+    if (weights_.empty() || k == 0 || weights_[0].cols % k != 0)
+      return Fail(e, "depthwise_conv1d: weight size is not channels * k");
+    c_ = weights_[0].cols / k;
+    wt_ = DwConvWeightsTapMajor(weights_[0].data, c_, k);
+    return true;
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* in = In(ctx, s, 0, e);
+    if (in == nullptr)
+      return false;
+    if (in->cols != c_)
+      return Fail(e, "depthwise_conv1d: channel mismatch");
+    DwConv1dSpec sp;
+    sp.K = static_cast<std::size_t>(s.Attr("k", 4));
+    sp.stride = std::max<std::size_t>(1, static_cast<std::size_t>(s.Attr("stride", 1)));
+    sp.causal = s.Attr("causal", 1.0) != 0.0;
+    sp.silu = s.Attr("silu", 0.0) != 0.0;
+    const std::size_t To = (in->rows + sp.stride - 1) / sp.stride;
+    std::vector<float> out(To * c_);
+    DepthwiseConv1d(in->host.data(), in->rows, c_, c_, wt_.data(),
+                    weights_.size() > 1 ? weights_[1].data : nullptr, sp, out.data(), c_);
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    o->rows = To;
+    o->cols = c_;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(out);
+    return true;
+  }
+  void Release() override {
+    HostOp::Release();
+    wt_.clear();
+  }
+
+private:
+  std::size_t c_{0};
+  std::vector<float> wt_;
+};
+
 class HostAttention final : public HostOp {
 public:
   HostAttention() : HostOp(OpKind::kAttention) {}
@@ -1534,6 +1584,9 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                 [](const OpSpec&) { return std::make_unique<HostL2Norm>(); });
   lib->Register(OpKind::kGroupNorm, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostGroupNorm>(); });
+  lib->Register(OpKind::kDepthwiseConv1d, Device::kHost, [](const OpSpec&) {
+    return std::make_unique<HostDepthwiseConv1d>();
+  });
   lib->Register(OpKind::kResidual, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostResidual>(); });
   lib->Register(OpKind::kAttention, Device::kNpu,
