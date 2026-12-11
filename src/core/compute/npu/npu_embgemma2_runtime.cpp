@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "src/core/compute/npu/npu_host_act.hpp"
+#include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 
@@ -174,14 +175,8 @@ __attribute__((target("avx512f"))) static void EgAttnBlockAvx512(
   // softmax per row inside its window
   for (std::size_t i = 0; i < 4; ++i) {
     float* row = P + i * pstride;
-    float mx = -1.0e30F;
-    for (std::size_t tk = lo[i]; tk < hi[i]; ++tk) mx = std::max(mx, row[tk]);
-    float sum = 0.0F;
-    for (std::size_t tk = lo[i]; tk < hi[i]; ++tk) {
-      const float e = std::exp(row[tk] - mx);
-      row[tk] = e;
-      sum += e;
-    }
+    // vectorised max / exp / sum over the row's window (Exp512: degree-6 polynomial, rel. error ~1e-7)
+    const float sum = (hi[i] > lo[i]) ? SoftmaxExpRow(row + lo[i], hi[i] - lo[i]) : 0.0F;
     const float inv = sum > 0.0F ? 1.0F / sum : 0.0F;
     for (std::size_t tk = lo_all; tk < lo[i]; ++tk) row[tk] = 0.0F;
     for (std::size_t tk = lo[i]; tk < hi[i]; ++tk) row[tk] *= inv;
@@ -289,6 +284,7 @@ void ApplyQkvPostAndBidirectionalAttn(
   // host work (an OpenBLAS call here oversubscribed the cores and was slower than the scalar loops by default).
   // MBUFO_EMB_ATTN_SCALAR=1 keeps the per-row dot-product loops below for A/B comparison.
   static const bool scalar_attn = std::getenv("MBUFO_EMB_ATTN_SCALAR") != nullptr;
+  std::vector<float> check_vec_out;
   if (!scalar_attn && head_dim % 64u == 0 && n_valid >= 8 && __builtin_cpu_supports("avx512f")) {
     const std::size_t nqb = (n_valid + 3u) / 4u;
     PoolFor(n_heads * nqb, [&](std::size_t w0, std::size_t w1) {
@@ -314,7 +310,13 @@ void ApplyQkvPostAndBidirectionalAttn(
                           ctx_out->data() + t0 * qd + h * head_dim, qd);
       }
     }, 1);
-    return;
+    // MBUFO_EMB_ATTN_CHECK=1: also run the scalar loops below and print how far the blocked result is from them.
+    static const bool check_attn = std::getenv("MBUFO_EMB_ATTN_CHECK") != nullptr;
+    if (!check_attn)
+      return;
+    std::vector<float> vec = *ctx_out;
+    ctx_out->assign(n_valid * qd, 0.0F);
+    check_vec_out = std::move(vec);
   }
 
   PoolFor(n_heads * n_valid, [&](std::size_t w0, std::size_t w1) {
@@ -350,6 +352,15 @@ void ApplyQkvPostAndBidirectionalAttn(
     }
   }
   }, 4);
+  if (!check_vec_out.empty()) {
+    double dot = 0, na = 0, nb = 0, mx = 0;
+    for (std::size_t i = 0; i < check_vec_out.size(); ++i) {
+      const double x = check_vec_out[i], y = (*ctx_out)[i];
+      dot += x * y; na += x * x; nb += y * y; mx = std::max(mx, std::fabs(x - y));
+    }
+    std::fprintf(stderr, "[attn-check] n=%zu d=%zu full=%d cos=%.9f max|diff|=%.3g\n", n_valid, head_dim, int(is_full),
+                 dot / (std::sqrt(na * nb) + 1e-30), mx);
+  }
 }
 
 void MatMulF32TransposedB(std::span<const float> a, std::span<const float> bt,
