@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
 #include <limits>
@@ -21,8 +22,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/chat_dialect.hpp"
+#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/quote_tracker.hpp"
 #include "src/cli/serve/response_format.hpp"
 #include "src/cli/serve/sampling_request.hpp"
@@ -423,6 +424,144 @@ bool ParseHistoricalFunction(const json::Value& function,
   }
   call->name = name->str();
   return ParseArguments(arguments->str(), &call->arguments, error);
+}
+
+// --- Consecutive repeated-history washing ---------------------------------
+// Identical consecutive history carries no information beyond its count, but
+// a non-thinking model reads a long run of the same tool call + result as a
+// pattern to continue (observed in production: one identical bash call and
+// result repeated 2134 times consecutively). Collapsing each run to its
+// first unit, with a count note appended to that unit, removes the attractor
+// while keeping tool call/result pairing intact. Only CONSECUTIVE repeats
+// collapse: the same call at distant points may be legitimate. System and
+// developer turns and image-bearing messages are never collapsed. A run
+// reaching the end of the history keeps its last unit so generation framing
+// is unchanged. Disable with MBUFO_DEDUP_REPEATED_HISTORY=0.
+bool RepeatedHistoryDedupEnabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MBUFO_DEDUP_REPEATED_HISTORY");
+    return value == nullptr || (std::string_view(value) != "0" &&
+                                std::string_view(value) != "off" &&
+                                std::string_view(value) != "false");
+  }();
+  return enabled;
+}
+
+void AppendSignatureField(std::string_view field, std::string* signature) {
+  signature->append(std::to_string(field.size()));
+  signature->push_back(':');
+  signature->append(field);
+  signature->push_back('\x1f');
+}
+
+void AppendMessageSignature(const tokenization::ChatMessage& message,
+                            std::string* signature) {
+  AppendSignatureField(std::to_string(static_cast<int>(message.role)),
+                       signature);
+  AppendSignatureField(message.name, signature);
+  AppendSignatureField(message.content, signature);
+  AppendSignatureField(message.framing_suffix, signature);
+  AppendSignatureField(message.thought, signature);
+  // Per-call ids are identity, not content, and argument order is not
+  // semantic, so neither participates in the signature.
+  std::vector<std::size_t> calls(message.tool_calls.size());
+  for (std::size_t i = 0; i < calls.size(); ++i)
+    calls[i] = i;
+  std::ranges::sort(calls, [&](std::size_t a, std::size_t b) {
+    return message.tool_calls[a].name < message.tool_calls[b].name;
+  });
+  AppendSignatureField(std::to_string(calls.size()), signature);
+  for (const std::size_t index : calls) {
+    const auto& call = message.tool_calls[index];
+    AppendSignatureField(call.name, signature);
+    std::vector<std::size_t> args(call.arguments.size());
+    for (std::size_t i = 0; i < args.size(); ++i)
+      args[i] = i;
+    std::ranges::sort(args, [&](std::size_t a, std::size_t b) {
+      return call.arguments[a].name < call.arguments[b].name;
+    });
+    for (const std::size_t arg_index : args) {
+      const auto& argument = call.arguments[arg_index];
+      AppendSignatureField(argument.name, signature);
+      AppendSignatureField(argument.value, signature);
+      AppendSignatureField(argument.is_string ? "s" : "r", signature);
+    }
+  }
+}
+
+void CollapseConsecutiveRepeatedHistory(
+    std::vector<tokenization::ChatMessage>* messages) {
+  auto& history = *messages;
+  if (history.size() < 2)
+    return;
+  struct Unit {
+    std::size_t begin;
+    std::size_t end;
+    std::string signature;
+    bool collapsible;
+  };
+  std::vector<Unit> units;
+  for (std::size_t begin = 0; begin < history.size();) {
+    std::size_t end = begin + 1;
+    if (history[begin].role == tokenization::ChatRole::kAssistant &&
+        !history[begin].tool_calls.empty()) {
+      while (end < history.size() &&
+             history[end].role == tokenization::ChatRole::kTool) {
+        ++end;
+      }
+    }
+    bool collapsible =
+        history[begin].role != tokenization::ChatRole::kSystem &&
+        history[begin].role != tokenization::ChatRole::kDeveloper;
+    std::string signature;
+    for (std::size_t i = begin; i < end; ++i) {
+      if (!history[i].images.empty())
+        collapsible = false;
+      AppendMessageSignature(history[i], &signature);
+    }
+    units.push_back({begin, end, std::move(signature), collapsible});
+    begin = end;
+  }
+  std::vector<char> keep(units.size(), 1);
+  bool removed_any = false;
+  for (std::size_t run_begin = 0; run_begin < units.size();) {
+    std::size_t run_end = run_begin + 1;
+    while (run_end < units.size() && units[run_end].collapsible &&
+           units[run_begin].collapsible &&
+           units[run_end].signature == units[run_begin].signature) {
+      ++run_end;
+    }
+    const std::size_t run_length = run_end - run_begin;
+    if (run_length >= 2 && units[run_begin].collapsible) {
+      const bool at_end = run_end == units.size();
+      const std::size_t removed = at_end ? run_length - 2 : run_length - 1;
+      if (removed > 0) {
+        removed_any = true;
+        for (std::size_t u = run_begin + 1; u < run_end; ++u) {
+          if (at_end && u == run_end - 1)
+            continue;
+          keep[u] = 0;
+        }
+        history[units[run_begin].end - 1].content +=
+            "\n[Repeated consecutively " + std::to_string(removed) +
+            " more time(s) in the original history; the duplicates were "
+            "omitted by the server to break a repetition loop.]";
+      }
+    }
+    run_begin = run_end;
+  }
+  if (!removed_any)
+    return;
+  std::vector<tokenization::ChatMessage> kept;
+  kept.reserve(history.size());
+  for (std::size_t u = 0; u < units.size(); ++u) {
+    if (!keep[u])
+      continue;
+    for (std::size_t i = units[u].begin; i < units[u].end; ++i) {
+      kept.push_back(std::move(history[i]));
+    }
+  }
+  history = std::move(kept);
 }
 
 bool ParseMessage(const json::Value& value, tokenization::ChatMessage* message,
@@ -895,6 +1034,9 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                    "invalid_messages");
     }
     output->chat.messages.push_back(std::move(message));
+  }
+  if (RepeatedHistoryDedupEnabled()) {
+    CollapseConsecutiveRepeatedHistory(&output->chat.messages);
   }
 
   if (auto error = ParseToolControls(body, output))

@@ -1631,6 +1631,101 @@ void TestModelSamplingDefaults() {
          "Explicit public-API configuration preserves its output constraint");
 }
 
+void TestRepeatedHistoryDedup() {
+  auto add_pair = [](std::vector<mbufo::json::Value>* messages,
+                     const std::string& id, const std::string& command,
+                     const std::string& result) {
+    auto assistant =
+        mbufo::json::parse(R"({"role":"assistant","tool_calls":[]})");
+    auto call = mbufo::json::parse(
+        R"({"id":"ID","type":"function","function":{"name":"bash","arguments":"{}"}})");
+    call["id"] = id;
+    call["function"]["arguments"] =
+        std::string("{\"command\":\"") + command + "\"}";
+    assistant["tool_calls"].push_back(std::move(call));
+    auto tool = mbufo::json::parse(
+        R"({"role":"tool","tool_call_id":"ID","content":""})");
+    tool["tool_call_id"] = id;
+    tool["content"] = result;
+    messages->push_back(std::move(assistant));
+    messages->push_back(std::move(tool));
+  };
+  auto add_msg = [](std::vector<mbufo::json::Value>* messages,
+                    const std::string& role, const std::string& content) {
+    auto message = mbufo::json::parse(R"({"role":"user","content":""})");
+    message["role"] = role;
+    message["content"] = content;
+    messages->push_back(std::move(message));
+  };
+  auto run = [](const std::vector<mbufo::json::Value>& messages) {
+    FakeBackend backend;
+    auto body = mbufo::json::parse(R"({"model":"test-model","messages":[]})");
+    for (const auto& message : messages) {
+      body["messages"].push_back(message);
+    }
+    const auto response =
+        mbufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "Repeated-history request accepted");
+    return backend.last_request.messages;
+  };
+
+  {  // Three identical consecutive call+result pairs collapse to the first.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "system", "sys");
+    add_msg(&messages, "user", "task");
+    add_pair(&messages, "c1", "echo hi", "hi");
+    add_pair(&messages, "c2", "echo hi", "hi");
+    add_pair(&messages, "c3", "echo hi", "hi");
+    add_msg(&messages, "user", "next");
+    const auto kept = run(messages);
+    Expect(kept.size() == 5,
+           "Consecutive identical tool pairs collapse to the first pair");
+    Expect(kept[2].tool_calls.size() == 1 && kept[2].tool_calls[0].id == "c1",
+           "The first repeated call is the one kept");
+    Expect(kept[3].content.find("2 more time") != std::string::npos,
+           "Kept result records how many duplicates were omitted");
+  }
+  {  // Consecutive identical plain messages collapse the same way.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    add_msg(&messages, "assistant", "same");
+    add_msg(&messages, "assistant", "same");
+    add_msg(&messages, "assistant", "same");
+    add_msg(&messages, "user", "b");
+    const auto kept = run(messages);
+    Expect(kept.size() == 3 && kept[1].content.rfind("same", 0) == 0 &&
+               kept[1].content.find("2 more time") != std::string::npos,
+           "Consecutive identical plain messages collapse to the first");
+  }
+  {  // Non-consecutive repeats are legitimate history and survive intact.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    add_pair(&messages, "c1", "echo hi", "hi");
+    add_msg(&messages, "user", "mid");
+    add_pair(&messages, "c2", "echo hi", "hi");
+    add_msg(&messages, "user", "end");
+    const auto kept = run(messages);
+    Expect(kept.size() == 7, "Non-consecutive identical pairs are preserved");
+  }
+  {  // A run reaching the end keeps its last unit (generation framing).
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    add_pair(&messages, "c1", "echo hi", "hi");
+    add_pair(&messages, "c2", "echo hi", "hi");
+    const auto kept = run(messages);
+    Expect(kept.size() == 5, "Final pair of a history-ending run is preserved");
+  }
+  {  // Different arguments are different calls, consecutive or not.
+    std::vector<mbufo::json::Value> messages;
+    add_msg(&messages, "user", "a");
+    add_pair(&messages, "c1", "echo hi", "hi");
+    add_pair(&messages, "c2", "echo bye", "bye");
+    add_msg(&messages, "user", "b");
+    const auto kept = run(messages);
+    Expect(kept.size() == 6, "Different consecutive calls are preserved");
+  }
+}
+
 void TestCompleteToolDefinitionsReachTemplate() {
   FakeBackend backend;
   const auto response = mbufo::server::HandleOpenAiChat(Request(R"({
@@ -6613,6 +6708,7 @@ int main() {
   TestCachedPrefillMetrics();
   TestBackendSamplingDefaults();
   TestModelSamplingDefaults();
+  TestRepeatedHistoryDedup();
   TestCompleteToolDefinitionsReachTemplate();
   TestFlatToolFieldsReachTemplate();
   TestAllSamplingControlsReachBackend();
