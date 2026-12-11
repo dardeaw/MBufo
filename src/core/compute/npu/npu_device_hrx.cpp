@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -69,6 +70,9 @@ HrxSession::HrxSession(hrx::device dev, int index)
   const char* m = std::getenv("MBUFO_NPU_MACRO");
   const char* mf = std::getenv("MBUFO_NPU_MACRO_FFN");
   macro_on_ = (m != nullptr && m[0] == '1') || (mf != nullptr && mf[0] == '1');
+  if (const char* tr = std::getenv("MBUFO_NPU_MACRO_TRACE")) macro_trace_ = tr[0] == '1';
+  if (const char* sl = std::getenv("MBUFO_NPU_MACRO_SLOTS"))
+    macro_slots_ = std::max<std::size_t>(4, static_cast<std::size_t>(std::atoi(sl)));
   if (const char* mx = std::getenv("MBUFO_NPU_MACRO_MAX"))
     macro_max_ = std::max<std::size_t>(2, static_cast<std::size_t>(std::atoi(mx)));
 }
@@ -336,7 +340,7 @@ bool HrxSession::RecordRun(const std::string& name, const std::vector<hrx_buffer
   return true;
 }
 
-bool HrxSession::EmitMacroBuffer(std::string* error) {
+bool HrxSession::EmitMacroBuffer(std::string* error, const std::string& why) {
   if (macro_buf_.empty())
     return true;
   std::vector<MacroStep> buf;
@@ -362,12 +366,17 @@ bool HrxSession::EmitMacroBuffer(std::string* error) {
           grown.push_back(b);
         m.push_back(static_cast<std::uint32_t>(k));
       }
-      if (grown.size() > 28 && j > i)
+      if (grown.size() > macro_slots_ && j > i)
         break;
       slots = std::move(grown);
       maps.push_back(std::move(m));
     }
     const std::size_t n = j - i;
+    if (macro_trace_) {
+      std::string line = "[macro] why=" + (j < buf.size() ? std::string("slots/xclbin") : why) + " n=" + std::to_string(n) + " :";
+      for (std::size_t q = 0; q < n; ++q) line += " " + buf[i + q].name;
+      std::fprintf(stderr, "%s\n", line.c_str());
+    }
     if (n < 2) {
       if (!RecordRun(buf[i].name, buf[i].binds, error))
         return false;
@@ -467,11 +476,11 @@ bool HrxSession::RunKernelChain(
             ms.binds.push_back({b->handle(), b->bind_offset_, b->size()});
           }
           macro_buf_.push_back(std::move(ms));
-          if (macro_buf_.size() >= macro_max_ && !EmitMacroBuffer(error))
+          if (macro_buf_.size() >= macro_max_ && !EmitMacroBuffer(error, "cap"))
             return false;
           continue;
         }
-        if (!EmitMacroBuffer(error))
+        if (!EmitMacroBuffer(error, "break by " + name))
           return false;
       }
       hrx_executable_retain(it->second.exe);

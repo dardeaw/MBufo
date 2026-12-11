@@ -113,7 +113,7 @@ public:
   /// Macro instruction streams (env MBUFO_NPU_MACRO=1, alias MBUFO_NPU_MACRO_FFN=1; deferred mode only): consecutive
   /// dispatches of kernels from the same xclbin (the overlay) are concatenated into ONE instruction stream with
   /// per-op buffer slots (the DDR-patch ops are re-pointed), so a run of k ops costs one firmware dispatch instead of
-  /// k. Ops still execute in order, each waiting for the previous one. MBUFO_NPU_MACRO_MAX caps ops per macro (16).
+  /// k. Ops still execute in order, each waiting for the previous one. MBUFO_NPU_MACRO_MAX caps ops per macro (32), MBUFO_NPU_MACRO_SLOTS the distinct buffers per macro (48).
   /// Buffered steps are issued before any flush, sync, kick or non-mergeable dispatch.
   [[nodiscard]] bool macro_enabled() const noexcept { return macro_on_; }
   [[nodiscard]] std::uint64_t macro_streams() const noexcept { return macro_streams_; }
@@ -160,13 +160,15 @@ private:
     std::string name;
     std::vector<hrx_buffer_ref_t> binds;
   };
-  bool EmitMacroBuffer(std::string* error);
+  bool EmitMacroBuffer(std::string* error, const std::string& why = "flush");
+  bool macro_trace_{false};
   bool RecordRun(const std::string& name, const std::vector<hrx_buffer_ref_t>& binds, std::string* error);
   std::unordered_map<std::string, IronSrc> iron_src_;
   std::vector<MacroStep> macro_buf_;
   std::unordered_map<std::string, std::string> macro_cache_;
   bool macro_on_{false};
-  std::size_t macro_max_{16};
+  std::size_t macro_max_{32};
+  std::size_t macro_slots_{48};
   std::uint64_t macro_streams_{0}, macro_ops_{0}, macro_seq_{0};
   ChainStats chain_stats_;
   bool defer_ok_{false};
