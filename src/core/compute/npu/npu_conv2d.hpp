@@ -25,9 +25,28 @@
 
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
+#include <chrono>
+#include <map>
+#include <string>
+
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 
 namespace mbufo::core::npu {
+
+/// Optional per-shape accounting of RunConv2dNhwc (enabled by MBUFO_CONV_PROF=1):
+/// host im2col pack, Gemm wall (= NPU/CPU kernel + host convert/accumulate), unpack.
+struct Conv2dProfRow {
+  std::size_t cin{0}, cout{0}, k{0}, kp{0}, np{0}, H{0}, W{0}, calls{0};
+  double im2col_ms{0}, gemm_wall_ms{0}, gemm_npu_ms{0}, unpack_ms{0};
+};
+inline std::map<std::string, Conv2dProfRow>& Conv2dProfTable() {
+  static std::map<std::string, Conv2dProfRow> t;
+  return t;
+}
+inline bool Conv2dProfEnabled() {
+  static const bool on = std::getenv("MBUFO_CONV_PROF") != nullptr;
+  return on;
+}
 
 struct Conv2dWeights {
   QuantWeightMatrix qm;
@@ -75,8 +94,15 @@ struct Conv2dWeights {
   const std::size_t Ho = (H + 2 * pad - k) / stride + 1;
   const std::size_t HW = Ho * Wo;   // output pixels
   std::vector<float> a, c;
+  const bool prof = Conv2dProfEnabled();
+  double t_im = 0, t_gm = 0, t_up = 0, n0 = npu_ms != nullptr ? *npu_ms : 0;
+  auto now = [] { return std::chrono::steady_clock::now(); };
+  auto ms = [](std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+  };
   for (std::size_t p0 = 0; p0 < HW; p0 += tile_px) {
     const std::size_t m = std::min(tile_px, HW - p0);
+    const auto ta = now();
     a.resize(m * cw.kp);
     ParFor(m, [&](std::size_t b, std::size_t e) {
       for (std::size_t i = b; i < e; ++i) {
@@ -103,14 +129,26 @@ struct Conv2dWeights {
         }
       }
     });
+    t_im += ms(ta);
     c.resize(m * cw.np);
+    const auto tg = now();
     if (!eng->Gemm(a.data(), m, cw.qm, c.data(), cw.bias.data(), npu_ms, err))
       return false;
+    t_gm += ms(tg);
+    const auto tu = now();
     ParFor(m, [&](std::size_t b, std::size_t e) {
       for (std::size_t i = b; i < e; ++i)
         std::memcpy(y + (p0 + i) * cw.cout, c.data() + i * cw.np,
                     cw.cout * sizeof(float));
     });
+    t_up += ms(tu);
+  }
+  if (prof) {
+    auto& r = Conv2dProfTable()[std::to_string(cw.cin) + "->" + std::to_string(cw.cout) + " k" +
+                                std::to_string(k) + " " + std::to_string(H) + "x" + std::to_string(W)];
+    r.cin = cw.cin; r.cout = cw.cout; r.k = k; r.kp = cw.kp; r.np = cw.np; r.H = H; r.W = W;
+    ++r.calls; r.im2col_ms += t_im; r.gemm_wall_ms += t_gm; r.unpack_ms += t_up;
+    r.gemm_npu_ms += (npu_ms != nullptr ? *npu_ms : 0) - n0;
   }
   return true;
 }

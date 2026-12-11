@@ -67,5 +67,23 @@ int main(int argc, char** argv) {
     std::printf("[vae] %zux%zu -> %zux%zu cos %.5f max|diff| %.4f npu %.0f ms wall %.0f ms\n", H, W,
                 8 * H, 8 * W, ab / (std::sqrt(aa * bb) + 1e-30), maxd, ms, wall);
   }
+  if (Conv2dProfEnabled()) {
+    // Table covers both reps (2 decodes); numbers below are per decode.
+    std::printf("[vae-prof] per conv shape (per decode): calls im2col gemm_wall(npu+host) npu unpack | K-pad%% N-pad%% | useful GFLOP\n");
+    double tot_im = 0, tot_g = 0, tot_n = 0, tot_u = 0, tot_pad = 0, tot_use = 0;
+    for (const auto& [name, r] : Conv2dProfTable()) {
+      const double calls = double(r.calls) / 2.0;
+      const double K = double(r.cin * r.k * r.k), px = double(r.H * r.W);
+      const double use = 2.0 * px * K * double(r.cout) / 1e9;
+      const double pad = 2.0 * px * double(r.kp) * double(r.np) / 1e9;
+      std::printf("[vae-prof] %-22s x%.0f im2col %7.0f gemm %7.0f npu %7.0f unpack %6.0f | K+%.0f%% N+%.0f%% | useful %.0f GF padded %.0f GF (x%.2f)\n",
+                  name.c_str(), calls, r.im2col_ms / 2, r.gemm_wall_ms / 2, r.gemm_npu_ms / 2, r.unpack_ms / 2,
+                  100.0 * (double(r.kp) / K - 1), 100.0 * (double(r.np) / double(r.cout) - 1), use * calls, pad * calls, pad / use);
+      tot_im += r.im2col_ms / 2; tot_g += r.gemm_wall_ms / 2; tot_n += r.gemm_npu_ms / 2; tot_u += r.unpack_ms / 2;
+      tot_use += use * calls; tot_pad += pad * calls;
+    }
+    std::printf("[vae-prof] TOTAL im2col %.0f gemm_wall %.0f (npu %.0f, gemm host %.0f) unpack %.0f ms | useful %.0f GF padded %.0f GF\n",
+                tot_im, tot_g, tot_n, tot_g - tot_n, tot_u, tot_use, tot_pad);
+  }
   return 0;
 }
