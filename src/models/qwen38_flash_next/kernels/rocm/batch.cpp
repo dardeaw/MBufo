@@ -34,9 +34,6 @@ namespace {
 // noise (see docs/MIXED_BATCH.md); any refusal falls back to legacy cores.
 bool UseMixedBatch() {
   static const bool on = [] {
-    const char* rot = std::getenv("MBUFO_KV_Q4_ROT");
-    if (rot != nullptr && rot[0] != '\0' && rot[0] != '0')
-      return false;  // rotated K blocks need flag-aware reads (scalar/staging)
     const char* e = std::getenv("MBUFO_MIXED_BATCH");
     return e == nullptr || e[0] != '0';
   }();
@@ -1323,9 +1320,14 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       }
       // The int8 route needs blocked int8 caches (kQ8) and reads them
       // directly; every other layout keeps the F16 staging route below.
+      // Rotated K blocks (negated scale flag) cannot be read by the
+      // blocked-direct i8 route; they take the F16 staging route below,
+      // whose DequantizeKvRows honors the flag. Mixed fusion itself
+      // (packed rows, one launch) is unaffected.
       const bool i8_mixed = use_mixed && UseWmmaI8() &&
                             KvBlocked(options_.kv_format) &&
-                            options_.kv_format == KvFormat::kQ8;
+                            options_.kv_format == KvFormat::kQ8 &&
+                            !EnvOn("MBUFO_KV_Q4_ROT");
       const std::uint32_t i8_kbb = MixedKvKeyBytes();
       const std::uint32_t i8_vbb = MixedKvValueBytes();
       for (std::size_t i = 0; i < items.size(); ++i) {
