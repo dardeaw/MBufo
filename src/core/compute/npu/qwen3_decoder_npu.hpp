@@ -23,7 +23,11 @@
 #include <vector>
 
 #include "src/core/compute/kv_cache/gqa_kv_cache.hpp"
+#include "src/core/compute/npu/npu_host_math.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
+#include <cstdlib>
+#include <immintrin.h>
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
 namespace mbufo::core::npu {
@@ -138,6 +142,148 @@ inline void AttnOneQuery(const float* q, const float* K, const float* V,
     for (std::size_t i = 0; i < head_dim; ++i)
       ctx[i] += p * vvec[i];
   }
+}
+
+
+// ---- Stage 59: host AVX-512 attention / RoPE table / SiLU for the thinker (MBUFO_THINKER_HOST_SCALAR=1 keeps the old loops)
+/// cos/sin table per absolute position, computed once with the same double math as QkNormRope.
+struct RopeTab {
+  std::size_t hd = 0, n = 0;
+  float theta = 0;
+  std::vector<float> cs, sn;
+  void Ensure(std::size_t hd_, float th, std::size_t upto) {
+    if (hd != hd_ || theta != th) {
+      hd = hd_; theta = th; n = 0; cs.clear(); sn.clear();
+    }
+    if (upto <= n) return;
+    const std::size_t half = hd / 2u;
+    cs.resize(upto * half);
+    sn.resize(upto * half);
+    for (std::size_t pos = n; pos < upto; ++pos)
+      for (std::size_t i = 0; i < half; ++i) {
+        const double freq = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(i) / static_cast<double>(hd));
+        const double ang = static_cast<double>(pos) * freq;
+        cs[pos * half + i] = static_cast<float>(std::cos(ang));
+        sn[pos * half + i] = static_cast<float>(std::sin(ang));
+      }
+    n = upto;
+  }
+};
+
+inline void QkNormRopeTab(float* t, const float* norm_w, std::size_t n_vec, std::size_t head_dim, const float* cs,
+                          const float* sn, float rms_eps) {
+  const std::size_t half = head_dim / 2u;
+  for (std::size_t h = 0; h < n_vec; ++h) {
+    float* v = t + h * head_dim;
+    double ss = 0.0;
+    for (std::size_t i = 0; i < head_dim; ++i) ss += static_cast<double>(v[i]) * static_cast<double>(v[i]);
+    const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(head_dim) + rms_eps));
+    for (std::size_t i = 0; i < head_dim; ++i) v[i] = v[i] * inv * norm_w[i];
+    for (std::size_t i = 0; i < half; ++i) {
+      const float x0 = v[i], x1 = v[half + i];
+      v[i] = x0 * cs[i] - x1 * sn[i];
+      v[half + i] = x1 * cs[i] + x0 * sn[i];
+    }
+  }
+}
+
+/// Causal prefill attention for 4 query rows of one head: keys [0, hi[i]) per row (hi_all = max), optional keep mask
+/// (0 = padding key), scores scaled by `scale`, softmax in P (4 x pstride scratch), ctx rows of stride ctx_stride.
+__attribute__((target("avx512f"))) inline void CausalBlock4(
+    const float* const qp[4], const std::size_t hi[4], std::size_t hi_all, std::size_t nq, const std::uint8_t* keep,
+    const float* K, const float* V, std::size_t kd, std::size_t d, float scale, float* P, std::size_t pstride,
+    float* ctx, std::size_t ctx_stride) {
+  for (std::size_t tk = 0; tk < hi_all; tk += 4) {
+    const float* kp[4];
+    for (std::size_t j = 0; j < 4; ++j) kp[j] = K + std::min(tk + j, hi_all - 1) * kd;
+    __m512 acc[4][4];
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j) acc[i][j] = _mm512_setzero_ps();
+    for (std::size_t c = 0; c < d; c += 16) {
+      __m512 qv[4], kv[4];
+      for (int i = 0; i < 4; ++i) qv[i] = _mm512_loadu_ps(qp[i] + c);
+      for (int j = 0; j < 4; ++j) kv[j] = _mm512_loadu_ps(kp[j] + c);
+      for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) acc[i][j] = _mm512_fmadd_ps(qv[i], kv[j], acc[i][j]);
+    }
+    for (std::size_t i = 0; i < 4; ++i)
+      for (std::size_t j = 0; j < 4 && tk + j < hi_all; ++j) P[i * pstride + tk + j] = _mm512_reduce_add_ps(acc[i][j]) * scale;
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    float* row = P + i * pstride;
+    const std::size_t n = hi[i];
+    if (keep != nullptr)
+      for (std::size_t k = 0; k < n; ++k)
+        if (keep[k] == 0) row[k] = -1.0e30F;
+    const float sum = n > 0 ? SoftmaxExpRow(row, n) : 0.0F;
+    const float inv = sum > 0.0F ? 1.0F / sum : 0.0F;
+    for (std::size_t k = 0; k < n; ++k) row[k] = (keep != nullptr && keep[k] == 0) ? 0.0F : row[k] * inv;
+    for (std::size_t k = n; k < hi_all; ++k) row[k] = 0.0F;
+  }
+  for (std::size_t c = 0; c < d; c += 64) {
+    __m512 acc[4][4];
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j) acc[i][j] = _mm512_setzero_ps();
+    for (std::size_t tk = 0; tk < hi_all; ++tk) {
+      const float* vr = V + tk * kd + c;
+      __m512 vv[4];
+      for (int j = 0; j < 4; ++j) vv[j] = _mm512_loadu_ps(vr + 16 * j);
+      for (int i = 0; i < 4; ++i) {
+        const __m512 p = _mm512_set1_ps(P[i * pstride + tk]);
+        for (int j = 0; j < 4; ++j) acc[i][j] = _mm512_fmadd_ps(p, vv[j], acc[i][j]);
+      }
+    }
+    for (std::size_t i = 0; i < nq; ++i)
+      for (int j = 0; j < 4; ++j) _mm512_storeu_ps(ctx + i * ctx_stride + c + 16 * j, acc[i][j]);
+  }
+}
+
+/// One decode query (head_dim d, multiple of 64) over the KV cache [filled rows, stride kd] plus the not-yet-committed
+/// key/value (kx, vx); reads the cache in place. sc: scratch of filled + 1 floats.
+__attribute__((target("avx512f"))) inline void DecodeHead(const float* q, const float* Kc, const float* Vc,
+                                                          std::size_t filled, std::size_t kd, const float* kx,
+                                                          const float* vx, std::size_t d, float scale, float* sc,
+                                                          float* ctx) {
+  const std::size_t total = filled + 1;
+  auto key = [&](std::size_t k) { return k < filled ? Kc + k * kd : kx; };
+  for (std::size_t k = 0; k < total; k += 4) {
+    const float* kp[4];
+    for (std::size_t j = 0; j < 4; ++j) kp[j] = key(std::min(k + j, total - 1));
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    for (std::size_t c = 0; c < d; c += 16) {
+      const __m512 qv = _mm512_loadu_ps(q + c);
+      a0 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(kp[0] + c), a0);
+      a1 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(kp[1] + c), a1);
+      a2 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(kp[2] + c), a2);
+      a3 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(kp[3] + c), a3);
+    }
+    const float r[4] = {_mm512_reduce_add_ps(a0), _mm512_reduce_add_ps(a1), _mm512_reduce_add_ps(a2),
+                        _mm512_reduce_add_ps(a3)};
+    for (std::size_t j = 0; j < 4 && k + j < total; ++j) sc[k + j] = r[j] * scale;
+  }
+  const float inv = 1.0F / SoftmaxExpRow(sc, total);
+  for (std::size_t c = 0; c < d; c += 64) {
+    __m512 acc[4];
+    for (int j = 0; j < 4; ++j) acc[j] = _mm512_setzero_ps();
+    for (std::size_t k = 0; k < total; ++k) {
+      const float* vr = (k < filled ? Vc + k * kd : vx) + c;
+      const __m512 p = _mm512_set1_ps(sc[k]);
+      for (int j = 0; j < 4; ++j) acc[j] = _mm512_fmadd_ps(p, _mm512_loadu_ps(vr + 16 * j), acc[j]);
+    }
+    const __m512 vi = _mm512_set1_ps(inv);
+    for (int j = 0; j < 4; ++j) _mm512_storeu_ps(ctx + c + 16 * j, _mm512_mul_ps(acc[j], vi));
+  }
+}
+
+__attribute__((target("avx512f"))) inline void SiluMulAvx512(float* gate, const float* up, std::size_t n) {
+  std::size_t i = 0;
+  const __m512 one = _mm512_set1_ps(1.0F);
+  for (; i + 16 <= n; i += 16) {
+    const __m512 g = _mm512_loadu_ps(gate + i);
+    const __m512 e = Exp512(_mm512_sub_ps(_mm512_setzero_ps(), g));
+    _mm512_storeu_ps(gate + i, _mm512_mul_ps(_mm512_div_ps(g, _mm512_add_ps(one, e)), _mm512_loadu_ps(up + i)));
+  }
+  for (; i < n; ++i) gate[i] = SiluLocal(gate[i]) * up[i];
 }
 
 }  // namespace qwen3_detail
@@ -473,6 +619,9 @@ private:
     double tp = qwen3_detail::NowMs();
     auto lap = [&](int k) { const double n = qwen3_detail::NowMs(); lp[k] += n - tp; tp = n; };
     lp[11] += 1;
+    static const bool host_scalar = std::getenv("MBUFO_THINKER_HOST_SCALAR") != nullptr;
+    const bool fast_host = !host_scalar && hd % 64u == 0 && __builtin_cpu_supports("avx512f");
+    if (fast_host) rope_.Ensure(hd, cfg_.rope_theta, pos_base + T);
 
     std::vector<float> x(T * H);
     std::vector<float> q_all(T * qd), k_all(T * kd), v_all(T * kd);
@@ -507,6 +656,17 @@ private:
         return false;
       }
       lap(2);
+      if (fast_host) {
+        const std::size_t half = hd / 2u;
+        PoolFor(T, [&](std::size_t t0, std::size_t t1) {
+          for (std::size_t t = t0; t < t1; ++t) {
+            const float* cs = rope_.cs.data() + (pos_base + t) * half;
+            const float* sn = rope_.sn.data() + (pos_base + t) * half;
+            qwen3_detail::QkNormRopeTab(q_all.data() + t * qd, qn_w.data(), nh, hd, cs, sn, cfg_.rms_eps);
+            qwen3_detail::QkNormRopeTab(k_all.data() + t * kd, kn_w.data(), nkv, hd, cs, sn, cfg_.rms_eps);
+          }
+        }, 8);
+      } else
       for (std::size_t t = 0; t < T; ++t) {
         qwen3_detail::QkNormRope(q_all.data() + t * qd, qn_w.data(), nh, hd,
                                  pos_base + t, cfg_.rope_theta, cfg_.rms_eps);
@@ -515,7 +675,43 @@ private:
       }
       lap(3);
       attn_out.assign(T * qd, 0.0F);
-      if (append_kv) {
+      if (fast_host && append_kv) {
+        // Prefill: 4-query tiles per head on the shared pool; K/V read in place (no per-(query, head) slices).
+        const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
+        const std::size_t nqb = (T + 3u) / 4u;
+        const std::uint8_t* keep = key_keep != nullptr ? key_keep->data() : nullptr;
+        PoolFor(nh * nqb, [&](std::size_t w0, std::size_t w1) {
+          std::vector<float> P(4 * T);
+          for (std::size_t wi = w0; wi < w1; ++wi) {
+            const std::size_t hh = wi / nqb, t0 = (wi % nqb) * 4u, kvh = hh / group;
+            const std::size_t nq = std::min<std::size_t>(4u, T - t0);
+            const float* qp[4];
+            std::size_t hi[4];
+            for (std::size_t i = 0; i < 4; ++i) {
+              const std::size_t tq = t0 + std::min(i, nq - 1);
+              qp[i] = q_all.data() + tq * qd + hh * hd;
+              hi[i] = tq + 1;
+            }
+            qwen3_detail::CausalBlock4(qp, hi, t0 + nq, nq, keep, k_all.data() + kvh * hd, v_all.data() + kvh * hd, kd, hd,
+                                       scale, P.data(), T, attn_out.data() + t0 * qd + hh * hd, qd);
+          }
+        }, 1);
+      } else if (fast_host) {
+        // Decode: one query per head straight over the KV cache.
+        const float* Kc = kv_.K(li);
+        const float* Vc = kv_.V(li);
+        const std::size_t filled = kv_.filled();
+        const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
+        PoolFor(nh, [&](std::size_t h0, std::size_t h1) {
+          std::vector<float> sc(filled + 1);
+          for (std::size_t hh = h0; hh < h1; ++hh) {
+            const std::size_t kvh = hh / group;
+            qwen3_detail::DecodeHead(q_all.data() + hh * hd, Kc + kvh * hd, Vc + kvh * hd, filled, kd,
+                                     k_all.data() + kvh * hd, v_all.data() + kvh * hd, hd, scale, sc.data(),
+                                     attn_out.data() + hh * hd);
+          }
+        }, 4);
+      } else if (append_kv) {
         // Prefill: causal attention over the prompt rows; key_keep masks
         // padding keys (pipeline causal+padding mask equivalent).
         for (std::size_t t = 0; t < T; ++t) {
@@ -581,6 +777,10 @@ private:
         return false;
       }
       lap(7);
+      if (fast_host) {
+        PoolFor(T * F, [&](std::size_t i0, std::size_t i1) { qwen3_detail::SiluMulAvx512(gate.data() + i0, up.data() + i0, i1 - i0); },
+                16384);
+      } else
       for (std::size_t i = 0; i < T * F; ++i) {
         gate[i] = qwen3_detail::SiluLocal(gate[i]) * up[i];
       }
@@ -626,6 +826,7 @@ private:
   std::unordered_map<std::string, std::unique_ptr<QuantWeightMatrix>> wcache_;
   std::vector<float> final_norm_w_;
   std::size_t pos_ = 0;
+  qwen3_detail::RopeTab rope_;
 };
 
 }  // namespace mbufo::core::npu

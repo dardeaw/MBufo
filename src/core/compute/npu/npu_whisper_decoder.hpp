@@ -219,8 +219,52 @@ private:
     const float inv = float(1.0 / std::sqrt(var + 1e-5));
     for (std::size_t i = 0; i < kD; ++i) y[i] = (x[i] - float(mean)) * inv * w[i] + b[i];
   }
+  __attribute__((target("avx512f"))) static void AttendHeadAvx(const float* q, const float* K, const float* V,
+                                                              std::size_t n, float* ctx, float* sc) {
+    // head_dim 64: q in 4 registers, 4 keys per step; K / V rows have stride kD.
+    __m512 qv[4];
+    const __m512 s = _mm512_set1_ps(0.125F);
+    for (int j = 0; j < 4; ++j) qv[j] = _mm512_mul_ps(_mm512_loadu_ps(q + 16 * j), s);
+    for (std::size_t t = 0; t < n; t += 4) {
+      const float* kp[4];
+      for (std::size_t j = 0; j < 4; ++j) kp[j] = K + std::min(t + j, n - 1) * kD;
+      float r[4];
+      for (std::size_t j = 0; j < 4; ++j) {
+        __m512 a = _mm512_mul_ps(qv[0], _mm512_loadu_ps(kp[j]));
+        for (int c = 1; c < 4; ++c) a = _mm512_fmadd_ps(qv[c], _mm512_loadu_ps(kp[j] + 16 * c), a);
+        r[j] = _mm512_reduce_add_ps(a);
+      }
+      for (std::size_t j = 0; j < 4 && t + j < n; ++j) sc[t + j] = r[j];
+    }
+    const float inv = 1.0F / SoftmaxExpRow(sc, n);
+    __m512 acc[4];
+    for (int j = 0; j < 4; ++j) acc[j] = _mm512_setzero_ps();
+    for (std::size_t t = 0; t < n; ++t) {
+      const __m512 p = _mm512_set1_ps(sc[t]);
+      const float* v = V + t * kD;
+      for (int j = 0; j < 4; ++j) acc[j] = _mm512_fmadd_ps(p, _mm512_loadu_ps(v + 16 * j), acc[j]);
+    }
+    const __m512 vi = _mm512_set1_ps(inv);
+    for (int j = 0; j < 4; ++j) _mm512_storeu_ps(ctx + 16 * j, _mm512_mul_ps(acc[j], vi));
+  }
   static void Attend(const float* q, const float* K, const float* V, std::size_t n,
                      float* ctx) {
+    static const bool scalar = std::getenv("MBUFO_WHISPER_ATTN_SCALAR") != nullptr;
+    if (!scalar && kHd == 64 && __builtin_cpu_supports("avx512f")) {
+      if (n >= 256) {
+#pragma omp parallel for num_threads(10) schedule(static)
+        for (std::ptrdiff_t hi = 0; hi < std::ptrdiff_t(kHeads); ++hi) {
+          std::vector<float> sc(n);
+          AttendHeadAvx(q + std::size_t(hi) * kHd, K + std::size_t(hi) * kHd, V + std::size_t(hi) * kHd, n,
+                        ctx + std::size_t(hi) * kHd, sc.data());
+        }
+      } else {
+        std::vector<float> sc(n);
+        for (std::size_t h = 0; h < kHeads; ++h)
+          AttendHeadAvx(q + h * kHd, K + h * kHd, V + h * kHd, n, ctx + h * kHd, sc.data());
+      }
+      return;
+    }
 #pragma omp parallel for num_threads(10) schedule(static)
     for (std::ptrdiff_t hi = 0; hi < std::ptrdiff_t(kHeads); ++hi) {
       const std::size_t h = std::size_t(hi);
