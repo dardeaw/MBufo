@@ -1249,7 +1249,6 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       <div id="dl-selection-summary" style="display:none;margin-top:8px;font-size:12px;font-family:var(--mono);color:var(--muted);"></div>
 
       <div style="display:flex;gap:12px;align-items:center;margin-top:10px;flex-wrap:wrap;">
-        <label class="checkbox-row"><input type="checkbox" id="dl-full-repo" onchange="onDlFullRepoToggle()" /> Full repo (excludes images/videos)</label>
         <button class="btn-primary" id="dl-start-btn" onclick="startDownload()">⬇ Start Download</button>
         <span id="dl-disk-info" style="font-size:12px;font-family:var(--mono);color:var(--muted);"></span>
       </div>
@@ -1707,19 +1706,14 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       el.style.display = sel.length ? 'block' : 'none';
     }
 
-    function onDlFullRepoToggle() {
-      if (document.getElementById('dl-full-repo').checked) {
-        for (const cb of document.querySelectorAll('.dl-file-cb')) cb.checked = false;
-        updateDlSelection();
-      }
-    }
-
     async function startDownload() {
       const repo = (document.getElementById('dl-repo').value || '').trim();
       if (!repo.includes('/')) { showToast('Enter a valid HF repo slug (org/model)', true); return; }
-      const full = document.getElementById('dl-full-repo').checked;
       const sel = dlSelectedGroups();
-      if (!full && !sel.length) { showToast('Select at least one file group, or enable Full repo', true); return; }
+      // Full-repo downloads come from the Browse bundle group ("Full Safetensors
+      // Model ..."); there is no separate checkbox — selecting it sends full_repo.
+      const full = sel.some(f => f.full_repo);
+      if (!full && !sel.length) { showToast('Select at least one file group in Browse', true); return; }
       const body = {
         repo,
         target_subdir: (document.getElementById('dl-subdir').value || '').trim() || undefined,
@@ -1740,7 +1734,6 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const data = await res.json();
         if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
         showToast(`Download started: ${data.id} → ${data.target_dir}`);
-        document.getElementById('dl-full-repo').checked = false;
         window._dlBrowse = null;
         document.getElementById('dl-browse-files').style.display = 'none';
         document.getElementById('dl-selection-summary').style.display = 'none';
