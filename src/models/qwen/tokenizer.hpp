@@ -37,12 +37,12 @@ struct VocabularyLoadOptions {
 /// Deterministic, zero-allocation-on-query Qwen BPE Tokenizer.
 class QwenTokenizer {
 public:
-  ~QwenTokenizer() = default;
+  ~QwenTokenizer();
 
   QwenTokenizer(const QwenTokenizer&) = delete;
   QwenTokenizer& operator=(const QwenTokenizer&) = delete;
-  QwenTokenizer(QwenTokenizer&& other) noexcept = default;
-  QwenTokenizer& operator=(QwenTokenizer&& other) noexcept = default;
+  QwenTokenizer(QwenTokenizer&& other) noexcept;
+  QwenTokenizer& operator=(QwenTokenizer&& other) noexcept;
 
   /// Creates a tokenizer by extracting vocabulary and merges from GGUF
   /// metadata.
@@ -60,6 +60,14 @@ public:
   /// Encodes a UTF-8 text string into token IDs.
   [[nodiscard]] std::vector<TokenId> Encode(
       std::string_view text, const TokenizerOptions& options = {}) const;
+
+  /// Exact-match memo for full rendered prompts (used by EncodeRendered).
+  /// The key must digest every input that affects encoding (text, content
+  /// spans, options); the cache lives on this tokenizer instance.
+  [[nodiscard]] std::optional<std::vector<TokenId>> MemoLookup(
+      std::string_view key) const;
+  void MemoStore(std::string key,
+                 const std::vector<TokenId>& tokens) const;
 
   /// Decodes a sequence of token IDs into a UTF-8 string.
   [[nodiscard]] std::string Decode(std::span<const TokenId> tokens) const;
@@ -119,11 +127,14 @@ private:
     TokenId token;
   };
 
-  QwenTokenizer() = default;
+  QwenTokenizer();
 
   void InitializeByteTokens(bool eager_decoded_tokens = true);
   std::vector<TokenId> BpeMergeChunk(std::string_view chunk) const;
   std::vector<TokenId> BpeEncodeText(std::string_view text) const;
+
+  struct MemoCacheImpl;
+  mutable std::unique_ptr<MemoCacheImpl> memo_cache_;
 
   std::vector<std::string> id_to_token_;
   std::vector<std::string> id_to_decoded_token_;

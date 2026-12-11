@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <span>
@@ -943,6 +944,59 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
     offset = end;
   }
   return tokens;
+}
+
+struct QwenTokenizer::MemoCacheImpl {
+  std::mutex mutex;
+  std::unordered_map<std::string, std::vector<TokenId>> entries;
+  std::unordered_map<std::string, std::uint64_t> last_used;
+  std::uint64_t clock{0};
+  static constexpr std::size_t kCapacity = 64;
+};
+
+QwenTokenizer::QwenTokenizer()
+    : memo_cache_(std::make_unique<MemoCacheImpl>()) {}
+
+QwenTokenizer::~QwenTokenizer() = default;
+
+QwenTokenizer::QwenTokenizer(QwenTokenizer&& other) noexcept = default;
+
+QwenTokenizer& QwenTokenizer::operator=(QwenTokenizer&& other) noexcept =
+    default;
+
+std::optional<std::vector<TokenId>> QwenTokenizer::MemoLookup(
+    std::string_view key) const {
+  if (!memo_cache_)
+    return std::nullopt;
+  std::lock_guard<std::mutex> lock(memo_cache_->mutex);
+  auto it = memo_cache_->entries.find(std::string(key));
+  if (it == memo_cache_->entries.end())
+    return std::nullopt;
+  memo_cache_->last_used[it->first] = ++memo_cache_->clock;
+  return it->second;
+}
+
+void QwenTokenizer::MemoStore(
+    std::string key, const std::vector<TokenId>& tokens) const {
+  if (!memo_cache_)
+    return;
+  std::lock_guard<std::mutex> lock(memo_cache_->mutex);
+  auto& impl = *memo_cache_;
+  if (!impl.entries.contains(key)) {
+    while (impl.entries.size() >= MemoCacheImpl::kCapacity) {
+      auto victim = std::min_element(
+          impl.last_used.begin(), impl.last_used.end(),
+          [](const auto& lhs, const auto& rhs) {
+            return lhs.second < rhs.second;
+          });
+      if (victim == impl.last_used.end())
+        break;
+      impl.entries.erase(victim->first);
+      impl.last_used.erase(victim);
+    }
+  }
+  impl.entries[key] = tokens;
+  impl.last_used[std::move(key)] = ++impl.clock;
 }
 
 std::vector<TokenId> QwenTokenizer::Encode(

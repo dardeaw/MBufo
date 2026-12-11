@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -960,6 +963,59 @@ std::vector<TokenId> QwenChatTemplate::EncodeRendered(
     std::span<const ContentSpan> content_spans,
     const TokenizerOptions& options) {
   const auto slice = rendered.substr(begin, end - begin);
+  // Exact-match memo, full range only: serving prepares the same prompt
+  // more than once per request (count, then prepare) and identical retries
+  // re-encode the same text. Partial ranges (vision segments, the
+  // stable-prefix suffix) always take the original path below, so image
+  // requests are unaffected. MBUFO_TOKEN_MEMO_CHECK=1 recomputes and
+  // aborts on any mismatch instead of trusting a hit.
+  const bool full_range = begin == 0 && end == rendered.size();
+  static const bool memo_check_mode = [] {
+    const char* env = std::getenv("MBUFO_TOKEN_MEMO_CHECK");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+  }();
+  std::string memo_key;
+  std::optional<std::vector<TokenId>> memo_cached;
+  if (full_range) {
+    crypto::Sha256Hasher hasher;
+    const auto update_u64 = [&](std::uint64_t value) {
+      std::array<std::uint8_t, 8> bytes{};
+      for (std::size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFU);
+      hasher.Update(bytes);
+    };
+    update_u64(slice.size());
+    hasher.Update(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(slice.data()), slice.size()));
+    update_u64(options.add_bos ? 1U : 0U);
+    update_u64(options.add_eos ? 1U : 0U);
+    update_u64(options.parse_special_tokens ? 1U : 0U);
+    update_u64(content_spans.size());
+    for (const auto& span : content_spans) {
+      update_u64(span.offset);
+      update_u64(span.size);
+    }
+    memo_key = hasher.FinishHex();
+    memo_cached = tokenizer.MemoLookup(memo_key);
+    if (memo_cached.has_value() && memo_check_mode)
+      std::fprintf(stderr, "MBUFO_TOKEN_MEMO_CHECK hit tokens=%zu\n",
+                   memo_cached->size());
+    if (memo_cached.has_value() && !memo_check_mode)
+      return *memo_cached;
+  }
+  const auto memo_finish = [&](const std::vector<TokenId>& result) {
+    if (!full_range)
+      return;
+    if (memo_check_mode && memo_cached.has_value() &&
+        *memo_cached != result) {
+      std::fprintf(stderr,
+                   "MBUFO_TOKEN_MEMO_CHECK: memo mismatch (%zu cached, "
+                   "%zu recomputed)\n",
+                   memo_cached->size(), result.size());
+      std::abort();
+    }
+    tokenizer.MemoStore(memo_key, result);
+  };
   // Only split spans containing literal vocabulary-token spellings. Splitting
   // every content span when a later message contains one changes earlier BPE
   // merges at content/framing boundaries and invalidates unchanged history.
@@ -996,12 +1052,16 @@ std::vector<TokenId> QwenChatTemplate::EncodeRendered(
     tokens.insert(tokens.end(), content.begin(), content.end());
     cursor = to;
   }
-  if (cursor == begin)
-    return tokenizer.Encode(slice, options);
+  if (cursor == begin) {
+    auto encoded = tokenizer.Encode(slice, options);
+    memo_finish(encoded);
+    return encoded;
+  }
   if (cursor < end) {
     const auto tail = encode(cursor, end, as_framing);
     tokens.insert(tokens.end(), tail.begin(), tail.end());
   }
+  memo_finish(tokens);
   return tokens;
 }
 
