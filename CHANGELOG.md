@@ -16,6 +16,7 @@ Headline: MBufo now runs each model component on whichever of the XDNA2 NPU or t
 ### Admin console and serve fixes
 - **Admin: HuggingFace model download UI restored** (browse repo files, background `hf download` jobs, cancel, progress), with a searchable keyword-filtered repo dropdown instead of the native datalist; full-repo downloads go through the Browse bundle group.
 - **Serve: collapse consecutive repeated chat history units** so a run of identical tool call + result no longer acts as a pattern a non-thinking model keeps continuing (observed in production: one bash call repeated 2134 times). Only consecutive repeats collapse, system/developer turns and image messages never do; `MBUFO_DEDUP_REPEATED_HISTORY=0` disables. Follow-up fixes close dedup escapes; tests added.
+- **Serve: fix thinking leaking into the reply on streams whose first token is a bare `<`.** The streaming filter latched Harmony mode on any prefix of `<|channel|>`, so the start of `<think>` sent the whole stream through the Harmony parser (leaked thinking, dropped tail). Only a full `<|channel|>` selects Harmony now; fixes `openai_chat_test` "interruption within a thinking tag preserves the admitted phase".
 - **Model mapping**: `d3-decide`, `whisper-v3-turbo` and `inkling-2-mini` point at public Hugging Face download sources.
 - **Docs**: new agent client configuration guide (`docs/AGENT_CLIENTS.md`).
 
