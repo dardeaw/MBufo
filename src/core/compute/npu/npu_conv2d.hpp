@@ -52,17 +52,31 @@ struct Conv2dWeights {
   QuantWeightMatrix qm;
   std::size_t cin{0}, cout{0}, k{0}, kp{0}, np{0};
   std::vector<float> bias;  // padded to np
+  std::vector<float> cpu_w;  // host-only weights [cout, K] (tap-major, unpadded, not rounded); kp = K, np = cout
 };
 
 /// w: [cout, cin, k, k] row-major; bias: [cout] or null.
 [[nodiscard]] inline bool PackConv2d(NpuQuantGemmEngine* eng, const float* w,
                                      const float* bias, std::size_t cin,
                                      std::size_t cout, std::size_t k,
-                                     Conv2dWeights* out, std::string* err) {
+                                     Conv2dWeights* out, std::string* err,
+                                     bool cpu_only = false) {
   const std::size_t K = cin * k * k;
   out->cin = cin;
   out->cout = cout;
   out->k = k;
+  if (cpu_only) {  // fp32 host GEMM: no padding to 256, no NPU packing
+    out->kp = K;
+    out->np = cout;
+    out->cpu_w.assign(cout * K, 0.0F);
+    for (std::size_t co = 0; co < cout; ++co)
+      for (std::size_t ci = 0; ci < cin; ++ci)
+        for (std::size_t t = 0; t < k * k; ++t)
+          out->cpu_w[co * K + t * cin + ci] = w[(co * cin + ci) * k * k + t];
+    out->bias.assign(cout, 0.0F);
+    if (bias != nullptr) std::copy(bias, bias + cout, out->bias.begin());
+    return true;
+  }
   out->kp = (K + 255) / 256 * 256;
   out->np = (cout + 255) / 256 * 256;
   std::vector<float> wp(out->np * out->kp, 0.0F);
@@ -132,7 +146,13 @@ struct Conv2dWeights {
     t_im += ms(ta);
     c.resize(m * cw.np);
     const auto tg = now();
-    if (!eng->Gemm(a.data(), m, cw.qm, c.data(), cw.bias.data(), npu_ms, err))
+    if (!cw.cpu_w.empty()) {
+      if (!NpuQuantGemmEngine::CpuGemmNK(a.data(), m, cw.cpu_w.data(), cw.cout, cw.kp,
+                                         cw.bias.data(), c.data(), npu_ms)) {
+        if (err != nullptr) *err = "host conv GEMM unavailable (libopenblaso.so.0)";
+        return false;
+      }
+    } else if (!eng->Gemm(a.data(), m, cw.qm, c.data(), cw.bias.data(), npu_ms, err))
       return false;
     t_gm += ms(tg);
     const auto tu = now();

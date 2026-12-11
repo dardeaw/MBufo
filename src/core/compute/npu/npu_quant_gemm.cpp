@@ -861,6 +861,27 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
   return MaterializeBlocks(out, make_bo_resident, error);
 }
 
+bool NpuQuantGemmEngine::CpuGemmNK(const float* A, std::size_t M, const float* W_nk,
+                                   std::size_t N, std::size_t K, const float* bias, float* C,
+                                   double* ms_accum) {
+  if (A == nullptr || W_nk == nullptr || C == nullptr || M == 0 || N == 0 || K == 0 ||
+      CpuSgemmFn() == nullptr)
+    return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (M <= 160 && K % 16 == 0) {
+    CpuSkinnyGemm(A, M, W_nk, N, K, bias, C);
+  } else {
+    if (bias != nullptr)
+      for (std::size_t m = 0; m < M; ++m) std::memcpy(C + m * N, bias, N * sizeof(float));
+    CpuSgemmFn()(101, 111, 112, static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), 1.0F,
+                 A, static_cast<int>(K), W_nk, static_cast<int>(K), bias != nullptr ? 1.0F : 0.0F, C,
+                 static_cast<int>(N));
+  }
+  if (ms_accum != nullptr)
+    *ms_accum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return true;
+}
+
 bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
                                       std::size_t K, NpuQuantMode mode,
                                       bool make_bo_resident,

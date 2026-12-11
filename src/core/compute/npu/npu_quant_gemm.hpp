@@ -187,6 +187,12 @@ public:
                                   std::string* error = nullptr,
                                   bool force_1024_blocks = false);
 
+  /// Host fp32 `C[M,N] = A[M,K] @ W_nk[N,K]^T (+bias)` on the engine's CPU baseline kernels
+  /// (OpenBLAS sgemm / AVX-512 skinny GEMM); no NPU, any K and N. `ms_accum` receives the time.
+  [[nodiscard]] static bool CpuGemmNK(const float* A, std::size_t M, const float* W_nk,
+                                      std::size_t N, std::size_t K, const float* bias,
+                                      float* C, double* ms_accum = nullptr);
+
   /// Direct BF16 `W_nk[N, K]` packer (avoids allocating a full FP32 matrix copy
   /// when streaming multi-GB safetensors/GGUF weights).
   [[nodiscard]] bool PackMatrixBf16NK(const std::uint16_t* w_bf16_nk,

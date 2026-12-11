@@ -147,7 +147,7 @@ private:
         !Load(name + ".bias", cout, &b))
       return nullptr;
     auto cw = std::make_unique<Conv2dWeights>();
-    if (!PackConv2d(eng_, w.data(), b.data(), cin, cout, k, cw.get(), err_))
+    if (!PackConv2d(eng_, w.data(), b.data(), cin, cout, k, cw.get(), err_, !npu_gemm_))
       return nullptr;
     return cache_.emplace(name, std::move(cw)).first->second.get();
   }
@@ -287,6 +287,8 @@ private:
 
   NpuQuantGemmEngine* eng_{nullptr};
   NpuShardReader rd_;
+  // Default: fp32 host GEMM (faster than the NPU for the VAE, Stage 52). MBUFO_VAE_NPU=1 selects the NPU GEMM.
+  bool npu_gemm_{std::getenv("MBUFO_VAE_NPU") != nullptr};
   std::map<std::string, std::unique_ptr<Conv2dWeights>> cache_;
   double* npu_ms_{nullptr};
   std::string* err_{nullptr};
