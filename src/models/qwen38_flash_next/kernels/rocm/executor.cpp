@@ -3245,13 +3245,13 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                         : nullptr,
                    mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
                    pos0 + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
-                   c.compress_ratio, stream_, last, kbb, vbb, i8_kv ? WmmaI8Mode() : 0U)) &&
+                   c.compress_ratio, stream_, last, kbb, vbb, i8_kv ? (KvKeyRotateMode(options_.kv_format) != 0 ? 2U : WmmaI8Mode()) : 0U)) &&
               (dense_rows == 0 || (last && dense_rows != rows) ||
                WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), kk, vv,
                                    nullptr, mask_words_, s_.ctx + at(0),
                                    dense_rows, pos0, c.num_heads,
                                    c.num_kv_heads, c.head_dim, c.compress_ratio,
-                                   stream_, last, kbb, vbb, i8_kv ? WmmaI8Mode() : 0U));
+                                   stream_, last, kbb, vbb, i8_kv ? (KvKeyRotateMode(options_.kv_format) != 0 ? 2U : WmmaI8Mode()) : 0U));
         }
         return ok;
       };
@@ -3371,8 +3371,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         options_.kv_format == KvFormat::kQ8 && UseWmmaI8();
     const char* wmma_env = std::getenv("MBUFO_KV_WMMA");
     const bool wmma_enabled =
-        (wmma_env != nullptr ? wmma_env[0] != '0' : q8_direct) &&
-        KvKeyRotateMode(options_.kv_format) == 0;
+        wmma_env != nullptr ? wmma_env[0] != '0' : q8_direct;
     wmma_used = wmma_enabled && !split && wmma_kv(0, n_tokens, last_only);
     if (!wmma_used) {
       rocm::AttentionKv(s_.q, s.k_cache_kv, s.v_cache_kv, mask, mask_words_,

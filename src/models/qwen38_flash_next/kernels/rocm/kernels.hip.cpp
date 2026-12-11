@@ -4586,13 +4586,14 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
             const __half sc = *reinterpret_cast<const __half*>(kent + 32);
             std::uint64_t codes = 0;
             __builtin_memcpy(&codes, kent + (d8 % 32), sizeof(codes));
-            reg = BlkQ8x8ToHalf(codes, sc);
+            reg = BlkQ8x8ToHalf(
+                codes, __ushort_as_half(__half_as_ushort(sc) & 0x7FFFu));
           } else {
             const __half sc = *reinterpret_cast<const __half*>(kent + 16);
             std::uint32_t packed = 0;
-            __builtin_memcpy(&packed, kent + ((d8 % 32) / 2),
-                             sizeof(std::uint32_t));
-            reg = BlkQ4x8ToHalf(packed, sc);
+            __builtin_memcpy(&packed, kent + ((d8 % 32) / 2), sizeof(std::uint32_t));
+            reg = BlkQ4x8ToHalf(
+                packed, __ushort_as_half(__half_as_ushort(sc) & 0x7FFFu));
           }
         }
         dst[n] = reg;
@@ -4646,6 +4647,54 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         *reinterpret_cast<std::uint32_t*>(
             &v_lds[(dim * kVtStride) + (v_key & ~1u)]) = pair;
       }
+    }
+  };
+
+  // Inverse Hadamard rotation for flagged K blocks in k_lds (see
+  // blocked_kv.hip.cpp): warp per (key row, 32-block), lane == element.
+  // Uniform branches only (scale sign is per-block), so the full-mask
+  // shuffles are safe. No-op unless kBlkF16.
+  const auto inverse_rotate_k_tile = [&](const Tile& tile) {
+    if constexpr (kBlkF16) {
+      if (tile.count == 0 || k_block_bytes == 0)
+        return;
+      const std::uint32_t warps = blockDim.x / 32;
+      const std::uint32_t warp_id = tid / 32;
+      const std::uint32_t lane_id = tid % 32;
+      constexpr std::uint32_t kBlocksPerRow = kHeadDim / 32;
+      const std::uint32_t total_blocks = kKeys * kBlocksPerRow;
+      const std::size_t head_bytes =
+          std::size_t(kBlocksPerRow) * k_block_bytes;
+      const std::size_t row_bytes = head_bytes * kWmmaKvHeads;
+      const auto* k_bytes = reinterpret_cast<const std::uint8_t*>(k_cache);
+      for (std::uint32_t blk = warp_id; blk < total_blocks; blk += warps) {
+        const std::uint32_t key_row = blk / kBlocksPerRow;
+        const std::uint32_t block_in_row = blk % kBlocksPerRow;
+        const std::uint32_t key_position = tile_key(tile, key_row);
+        if (key_position >= context_end)
+          continue;
+        const std::uint8_t* kent =
+            k_bytes + std::size_t(key_position) * row_bytes +
+            std::size_t(kv_head) * head_bytes +
+            std::size_t(block_in_row) * k_block_bytes;
+        const float sc = __half2float(
+            *reinterpret_cast<const __half*>(kent + (k_block_bytes - 2)));
+        if (sc >= 0.0f)
+          continue;
+        __half* dst = &k_lds[(key_row * kWmmaKStride) +
+                             (block_in_row * 32) + lane_id];
+        float v = __half2float(*dst);
+#pragma unroll
+        for (std::uint32_t len = 1; len < 32; len <<= 1) {
+          const float other = __shfl_xor_sync(
+              0xFFFFFFFFFFFFFFFFull, v, static_cast<int>(len));
+          v = (lane_id & len) == 0 ? v + other : other - v;
+        }
+        const float sign =
+            ((0xA5A5F0F3u >> (lane_id & 31u)) & 1u) != 0u ? -1.0f : 1.0f;
+        *dst = __float2half(v * (1.0f / 32.0f) * sign);
+      }
+      __syncthreads();
     }
   };
 
@@ -4936,6 +4985,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     load_v(next, v_regs);
   }
   SyncLds();
+  inverse_rotate_k_tile(cur);
   if (cur.count != 0)
     scores(bcur);
   SyncLds();
@@ -4954,6 +5004,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 
   while (cur.count != 0) {
     // Phase A: k_lds = K(j + 1), v_lds = V(j), p_lds = P(j).
+    inverse_rotate_k_tile(next);
     if (next.count != 0)
       scores(bnext);
     accumulate(cur);
