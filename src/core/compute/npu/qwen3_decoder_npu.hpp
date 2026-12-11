@@ -49,6 +49,10 @@ namespace qwen3_detail {
 
 /// Debug accumulators (ms) for decode-loop profiling.
 inline double g_prof[4] = {0, 0, 0, 0};  // run_layers, linear, head, reads
+/// MBUFO_ASR_PROF: per-section laps, row 0 = decode steps, row 1 = prefill.
+/// 0 reads+residual, 1 input norm, 2 qkv gemm, 3 qk-norm+rope, 4 attention, 5 o_proj gemm (+kv copy), 6 residual+post-norm,
+/// 7 gate/up gemm, 8 silu*up, 9 down gemm, 10 kv-cache commit, 11 calls
+inline double g_prof2[2][12] = {};
 inline double NowMs() {
   return std::chrono::duration<double, std::milli>(
              std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -465,6 +469,10 @@ private:
     const std::size_t qd = nh * hd;
     const std::size_t kd = nkv * hd;
     const std::size_t group = nh / nkv;
+    double* const lp = qwen3_detail::g_prof2[append_kv ? 1 : 0];
+    double tp = qwen3_detail::NowMs();
+    auto lap = [&](int k) { const double n = qwen3_detail::NowMs(); lp[k] += n - tp; tp = n; };
+    lp[11] += 1;
 
     std::vector<float> x(T * H);
     std::vector<float> q_all(T * qd), k_all(T * kd), v_all(T * kd);
@@ -477,6 +485,7 @@ private:
     for (std::size_t li = 0; li < cfg_.layers; ++li) {
       const std::string p = cfg_.layers_prefix + "." + std::to_string(li);
       const double tr0 = qwen3_detail::NowMs();
+      tp = tr0;
       if (!reader_.ReadF32(p + ".input_layernorm.weight", H, &in_w, error) ||
           !reader_.ReadF32(p + ".post_attention_layernorm.weight", H, &post_w,
                            error) ||
@@ -485,22 +494,26 @@ private:
         return false;
       }
       qwen3_detail::g_prof[3] += qwen3_detail::NowMs() - tr0;
+      lap(0);
       for (std::size_t t = 0; t < T; ++t) {
         qwen3_detail::RmsNormRow(h->data() + t * H, in_w.data(), H,
                                  cfg_.rms_eps, x.data() + t * H);
       }
+      lap(1);
       if (!LinearMulti({p + ".self_attn.q_proj.weight", p + ".self_attn.k_proj.weight",
                         p + ".self_attn.v_proj.weight"},
                        {qd, kd, kd}, x, T, H, {&q_all, &k_all, &v_all}, npu_ms,
                        error)) {
         return false;
       }
+      lap(2);
       for (std::size_t t = 0; t < T; ++t) {
         qwen3_detail::QkNormRope(q_all.data() + t * qd, qn_w.data(), nh, hd,
                                  pos_base + t, cfg_.rope_theta, cfg_.rms_eps);
         qwen3_detail::QkNormRope(k_all.data() + t * kd, kn_w.data(), nkv, hd,
                                  pos_base + t, cfg_.rope_theta, cfg_.rms_eps);
       }
+      lap(3);
       attn_out.assign(T * qd, 0.0F);
       if (append_kv) {
         // Prefill: causal attention over the prompt rows; key_keep masks
@@ -548,29 +561,35 @@ private:
                                      attn_out.data() + hh * hd);
         }
       }
+      lap(4);
       pre_k[li] = k_all;
       pre_v[li] = v_all;
       if (!LinearNpu(p + ".self_attn.o_proj.weight", attn_out, T, H, qd, &tmp,
                      npu_ms, error)) {
         return false;
       }
+      lap(5);
       for (std::size_t i = 0; i < T * H; ++i)
         (*h)[i] += tmp[i];
       for (std::size_t t = 0; t < T; ++t) {
         qwen3_detail::RmsNormRow(h->data() + t * H, post_w.data(), H,
                                  cfg_.rms_eps, x.data() + t * H);
       }
+      lap(6);
       if (!LinearMulti({p + ".mlp.gate_proj.weight", p + ".mlp.up_proj.weight"},
                        {F, F}, x, T, H, {&gate, &up}, npu_ms, error)) {
         return false;
       }
+      lap(7);
       for (std::size_t i = 0; i < T * F; ++i) {
         gate[i] = qwen3_detail::SiluLocal(gate[i]) * up[i];
       }
+      lap(8);
       if (!LinearNpu(p + ".mlp.down_proj.weight", gate, T, H, F, &down, npu_ms,
                      error)) {
         return false;
       }
+      lap(9);
       for (std::size_t i = 0; i < T * H; ++i)
         (*h)[i] += down[i];
       if (tap_layers != nullptr && tap_snaps != nullptr) {
@@ -595,6 +614,7 @@ private:
       }
       kv_.Append(kl, vl);
     }
+    lap(10);
     return true;
   }
 

@@ -1406,7 +1406,9 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     }
     return best_k;
   };
-  WideKernel* wide = blks_1024.empty() ? nullptr : pick(1024u, kBlock1024Us);
+  // Stage 58: per-block chain costs (us per dispatch of one block, from npu_gemm_bench block-count slopes): 64-row stock
+  // kernel 72 (1024 blocks) / 5.8 (Q8 256 tail) / 7.5 (Q4 256 tail); the wide entries in wide_ carry their own.
+  WideKernel* wide = blks_1024.empty() ? nullptr : pick(1024u, 72.0);
   static const bool wide_trace = std::getenv("MBUFO_NPU_WIDE_TRACE") != nullptr;
   if (wide != nullptr && !EnsureWideBuffers(*wide, error))
     return false;
@@ -1425,7 +1427,7 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                       c_bo_1024_.data(), c_bo2_1024_.data());
   if (!ok_1024)
     return false;
-  WideKernel* wide256 = blks_256.empty() ? nullptr : pick(256u, kBlock256Us);
+  WideKernel* wide256 = blks_256.empty() ? nullptr : pick(256u, q8 ? 5.8 : 7.5);
   if (wide256 != nullptr && !EnsureWideBuffers(*wide256, error))
     return false;
   if (wide_trace)

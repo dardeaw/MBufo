@@ -283,18 +283,26 @@ private:
   }
   void StepNpu(int tok, std::size_t pos, std::vector<float>* logits) {
     std::vector<float> x(kD), h(kD), qkv(3 * kD), ctx(kD), o(kD), f(kFf), q(kD);
+    struct StepTimer { double* a; std::chrono::steady_clock::time_point t0; std::size_t* n;
+      ~StepTimer() { *a += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++*n; } }
+      step_timer{&prof_step_ms, std::chrono::steady_clock::now(), &prof_steps};
+    auto timed_attend = [&](double* acc, const float* qq, const float* K, const float* V, std::size_t n, float* c) {
+      const auto ta = std::chrono::steady_clock::now();
+      Attend(qq, K, V, n, c);
+      *acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
+    };
     for (std::size_t i = 0; i < kD; ++i) x[i] = emb_[std::size_t(tok) * kD + i] + pos_[pos * kD + i];
     for (auto& L : L_) {
       LN(x.data(), L.aw, L.ab, h.data());
       if (!Lin(L.qkv_q, h.data(), L.bqkv.data(), qkv.data())) return;
       L.sk.insert(L.sk.end(), qkv.begin() + kD, qkv.begin() + 2 * kD);
       L.sv.insert(L.sv.end(), qkv.begin() + 2 * kD, qkv.end());
-      Attend(qkv.data(), L.sk.data(), L.sv.data(), pos + 1, ctx.data());
+      timed_attend(&prof_att_self_ms, qkv.data(), L.sk.data(), L.sv.data(), pos + 1, ctx.data());
       if (!Lin(L.o_q, ctx.data(), L.bo.data(), o.data())) return;
       for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
       LN(x.data(), L.cw, L.cb, h.data());
       if (!Lin(L.cq_q, h.data(), L.cbq.data(), q.data())) return;
-      Attend(q.data(), L.ckv_k.data(), L.ckv_v.data(), kEnc, ctx.data());
+      timed_attend(&prof_att_cross_ms, q.data(), L.ckv_k.data(), L.ckv_v.data(), kEnc, ctx.data());
       if (!Lin(L.co_q, ctx.data(), L.cbo.data(), o.data())) return;
       for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
       LN(x.data(), L.mw, L.mb, h.data());
@@ -342,7 +350,8 @@ private:
   bool failed_{false};
   std::string err_;
  public:
-  double prof_lin_ms{0}, prof_head_ms{0};
+  double prof_lin_ms{0}, prof_head_ms{0}, prof_att_self_ms{0}, prof_att_cross_ms{0}, prof_step_ms{0};
+  std::size_t prof_steps{0};
  private:
   std::vector<float> emb_, pos_, lnw_, lnb_;
   Bf16Mat emb_b_;

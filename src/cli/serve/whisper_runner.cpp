@@ -92,6 +92,13 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path, std
     const std::size_t max_new = std::clamp<std::size_t>(req.max_new_tokens, 1, 200);
     std::lock_guard<std::mutex> lk(st->mu);
     std::string text;
+    static const bool prof_on = std::getenv("MBUFO_WHISPER_PROF") != nullptr;
+    double p_setenc = 0, p_lang = 0, p_dec = 0, p_conv = 0, p_gemm = 0, p_flash = 0, p_ln = 0, p_act = 0, p_aprep = 0,
+           p_acall = 0, p_apost = 0;
+    std::size_t p_tokens = 0;
+    st->decoder.prof_lin_ms = st->decoder.prof_head_ms = st->decoder.prof_att_self_ms = st->decoder.prof_att_cross_ms =
+        st->decoder.prof_step_ms = 0;
+    st->decoder.prof_steps = 0;
     for (std::size_t off = 0; off < samples.size(); off += kWindow) {
       if (cancelled && cancelled()) {
         if (err != nullptr) *err = "cancelled";
@@ -107,12 +114,23 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path, std
       std::vector<float> enc;
       if (!st->encoder.Encode(mel.values, &enc, err)) return false;
       res->timings.audio_encoder_ms += Ms(t0);
+      {
+        const auto& pe = st->encoder.prof;
+        p_conv += pe.conv_ms; p_gemm += pe.gemm_ms; p_flash += pe.flash_ms; p_ln += pe.ln_ms; p_act += pe.act_ms;
+        p_aprep += pe.att_prep_ms; p_acall += pe.att_call_ms; p_apost += pe.att_post_ms;
+      }
       t0 = std::chrono::steady_clock::now();
       st->decoder.SetEncoder(enc);
+      p_setenc += Ms(t0);
+      auto t_lang = std::chrono::steady_clock::now();
       if (st->decoder.failed()) { if (err != nullptr) *err = st->decoder.error(); return false; }
       if (lang_tok < 0) lang_tok = st->decoder.DetectLanguage();
+      p_lang += Ms(t_lang);
+      auto t_dec = std::chrono::steady_clock::now();
       const auto toks = st->decoder.Decode({kSot, lang_tok, kTranscribe, kNoTimestamps}, max_new, kEot);
       if (st->decoder.failed()) { if (err != nullptr) *err = st->decoder.error(); return false; }
+      p_dec += Ms(t_dec);
+      p_tokens += toks.size();
       if (std::getenv("MBUFO_WHISPER_DEBUG") != nullptr) {
         std::string dbg;
         for (int t : toks) dbg += std::to_string(t) + "[" + st->encoder.file()->vocab[std::size_t(t)] + "] ";
@@ -134,6 +152,17 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path, std
         if (err != nullptr) *err = "cancelled";
         return false;
       }
+    }
+    if (prof_on) {
+      const auto& d = st->decoder;
+      std::fprintf(stderr,
+                   "[whisper-prof] chunks=%zu total %.0f ms | audio %.0f mel %.0f | encoder %.0f (conv %.0f gemm %.0f "
+                   "attention %.0f [prep %.0f call %.0f post %.0f] ln %.0f gelu %.0f) | cross-kv setup %.0f | lang %.0f | "
+                   "decode %.0f for %zu tokens (%zu steps): lin %.0f head %.0f attn-self %.0f attn-cross %.0f other %.0f\n",
+                   size_t(res->chunks), Ms(t_all), res->timings.decode_audio_ms, res->timings.feature_extraction_ms,
+                   res->timings.audio_encoder_ms, p_conv, p_gemm, p_flash, p_aprep, p_acall, p_apost, p_ln, p_act, p_setenc, p_lang,
+                   p_dec, p_tokens, d.prof_steps, d.prof_lin_ms, d.prof_head_ms, d.prof_att_self_ms, d.prof_att_cross_ms,
+                   d.prof_step_ms - d.prof_lin_ms - d.prof_head_ms - d.prof_att_self_ms - d.prof_att_cross_ms);
     }
     res->text = text;
     res->decoded = text;

@@ -251,16 +251,16 @@ private:
   // Entries 4.. (Q4 1024 blocks, and the 256x256 tail blocks of both formats at 128 / 256 rows) are the m128 / m256
   // twins added in Stage 55 (e29 for Q4 1024, e36 for the 256 tails); MBUFO_NPU_NO_WIDE_NEW=1 skips them.
   std::array<WideKernel, 10> wide_{
-      {{"q8_1024x1024_m128", 128, 80.0},
-       {"q8_1024x1024_m256", 256, 122.0},
+      {{"q8_1024x1024_m128", 128, 78.0},
+       {"q8_1024x1024_m256", 256, 112.0},
        {"q8_gemv_1024x1024", 16, 42.0},
        {"q8_gemv4_1024x1024", 16, 26.0},
-       {"q4_1024x1024_m128", 128, 80.0, 1024, false, true},
-       {"q4_1024x1024_m256", 256, 122.0, 1024, false, true},
-       {"q8_256x256_m128", 128, 25.0, 256, true, true},
-       {"q8_256x256_m256", 256, 32.0, 256, true, true},
-       {"q4_256x256_m128", 128, 25.0, 256, false, true},
-       {"q4_256x256_m256", 256, 32.0, 256, false, true}}};
+       {"q4_1024x1024_m128", 128, 90.0, 1024, false, true},
+       {"q4_1024x1024_m256", 256, 158.0, 1024, false, true},
+       {"q8_256x256_m128", 128, 6.0, 256, true, true},
+       {"q8_256x256_m256", 256, 11.0, 256, true, true},
+       {"q4_256x256_m128", 128, 9.2, 256, false, true},
+       {"q4_256x256_m256", 256, 12.0, 256, false, true}}};
   bool EnsureWideBuffers(WideKernel& wk, std::string* error);
   std::unique_ptr<hrx::ext::bo> gemv_scratch_c_;
   bool gemv4_nb_ = false;  ///< nb1..nb3 instruction streams loaded (no padding to 4 blocks)

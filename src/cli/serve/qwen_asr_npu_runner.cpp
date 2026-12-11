@@ -115,6 +115,10 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
     const std::size_t overhead = prompt_for(1).size() - 1;
     const std::size_t max_new = req.max_new_tokens;
     if (overhead + max_new >= kMaxCtx) return fail("context and output exceed capacity");
+    static const bool prof_on = std::getenv("MBUFO_ASR_PROF") != nullptr;
+    double p_head = 0, p_step = 0, p_prefill = 0, p_misc = 0, p_enc_front = 0, p_enc_layers = 0, p_enc_npu = 0;
+    std::size_t p_steps = 0;
+    std::memset(core::npu::qwen3_detail::g_prof2, 0, sizeof(core::npu::qwen3_detail::g_prof2));
     const auto chunks = q::SplitAudio(wave, q::AudioSamplesForTokenBudget(kMaxCtx - overhead - max_new));
     res->chunks = chunks.size();
     std::string prev_lang, published;
@@ -136,7 +140,9 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
       std::vector<float> aud;
       std::size_t ntok = 0;
       std::string e;
-      if (!st->encoder.Encode(feat.values, feat.frames, &aud, &ntok, nullptr, &e)) return fail(e);
+      core::npu::NpuAsrEncoder::Stats enc_stats;
+      if (!st->encoder.Encode(feat.values, feat.frames, &aud, &ntok, &enc_stats, &e)) return fail(e);
+      p_enc_front += enc_stats.frontend_ms; p_enc_layers += enc_stats.layers_ms; p_enc_npu += enc_stats.npu_ms;
       if (ntok != expected) return fail("audio token count mismatch");
       res->timings.audio_encoder_ms += Ms(t0);
       res->audio_tokens += ntok;
@@ -151,14 +157,19 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
         std::memcpy(&rows[i * kHidden], src, kHidden * sizeof(float));
       }
       std::vector<float> h;
+      p_misc += Ms(t0);
+      const auto t_pf = std::chrono::steady_clock::now();
       if (!st->thinker.Prefill(rows, prompt.size(), &h, nullptr, &e)) return fail(e);
+      p_prefill += Ms(t_pf);
       std::vector<std::uint32_t> gen;
       while (gen.size() < max_new) {
         if (cancelled && cancelled()) return fail("cancelled");
         std::uint32_t top = 0;
         std::vector<float> normed, logits;
         st->thinker.NormLastHidden(h, &normed);
+        const auto t_hd = std::chrono::steady_clock::now();
         if (!st->thinker.HeadLogits(normed, st->embed, kVocabPad, &logits, nullptr, &e)) return fail(e);
+        p_head += Ms(t_hd);
         top = std::uint32_t(std::max_element(logits.begin(), logits.begin() + kVocab) - logits.begin());
         gen.push_back(top);
         if (top == kEndOfText || top == kImEnd) break;
@@ -174,8 +185,11 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
           }
         }
         if (gen.size() >= max_new) break;
+        const auto t_ds = std::chrono::steady_clock::now();
         if (!st->thinker.DecodeStep(std::span<const float>(&st->embed[std::size_t(top) * kHidden], kHidden), &h, nullptr, &e))
           return fail(e);
+        p_step += Ms(t_ds);
+        ++p_steps;
       }
       res->timings.text_decoder_ms += Ms(t0);
       const std::string raw = st->tokenizer.Decode(gen, true);
@@ -193,6 +207,22 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
     if (req.on_text && res->text != published && !req.on_text(res->text)) return fail("cancelled");
     res->sample_rate = q::kAudioSampleRate;
     res->timings.total_ms = Ms(t_all);
+    if (prof_on) {
+      namespace qd = core::npu::qwen3_detail;
+      std::fprintf(stderr,
+                   "[asr-prof] total %.0f ms | audio %.0f mel %.0f | encoder %.0f (frontend %.0f layers %.0f of which npu-gemm %.0f) | "
+                   "prefill %.0f (%zu prompt tokens) | decode %zu steps: step %.0f head %.0f other %.0f\n",
+                   res->timings.total_ms, res->timings.decode_audio_ms, res->timings.feature_extraction_ms,
+                   res->timings.audio_encoder_ms, p_enc_front, p_enc_layers, p_enc_npu, p_prefill, res->prompt_tokens, p_steps,
+                   p_step, p_head, res->timings.text_decoder_ms - p_prefill - p_step - p_head - p_misc);
+      const char* names[11] = {"reads+resid", "in-norm", "qkv-gemm", "qknorm+rope", "attention", "o-gemm+kvcopy",
+                               "resid+post-norm", "gateup-gemm", "silu*up", "down-gemm", "kv-commit"};
+      for (int row = 1; row >= 0; --row) {
+        std::fprintf(stderr, "[asr-prof] thinker %s (%0.f calls):", row == 1 ? "prefill" : "decode", qd::g_prof2[row][11]);
+        for (int k = 0; k < 11; ++k) std::fprintf(stderr, " %s %.0f", names[k], qd::g_prof2[row][k]);
+        std::fprintf(stderr, "\n");
+      }
+    }
     return true;
   };
 }
