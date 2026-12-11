@@ -535,6 +535,8 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       continue;
     if (wn == "q8_gemv4_1024x1024" && std::getenv("MBUFO_NPU_NO_GEMV4") != nullptr)
       continue;
+    if (wk.lazy && std::getenv("MBUFO_NPU_NO_WIDE_NEW") != nullptr)
+      continue;
     wk.loaded = std::filesystem::exists(xcl) &&
                 session_->LoadIronKernel(wk.name, xcl, ins, &load_err);
     if (wk.loaded && wn == "q8_gemv4_1024x1024") {
@@ -583,23 +585,34 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
   }
 
   for (auto& wk : wide_) {
-    if (!wk.loaded)
+    if (!wk.loaded || wk.lazy)
       continue;
-    for (std::size_t i = 0; i < kMaxK1024Slices; ++i) {
-      wk.a_bo[i] =
-          session_->AllocBo(wk.rows * 1024u * sizeof(std::uint16_t), error);
-      if (!wk.a_bo[i])
-        return false;
-    }
-    for (std::size_t i = 0; i < kBatch1024; ++i) {
-      wk.c_bo[i] =
-          session_->AllocBo(wk.rows * 1024u * sizeof(std::uint16_t), error);
-      if (!wk.c_bo[i])
-        return false;
-    }
+    if (!EnsureWideBuffers(wk, error))
+      return false;
   }
 
   ready_ = true;
+  return true;
+}
+
+bool NpuQuantGemmEngine::EnsureWideBuffers(WideKernel& wk, std::string* error) {
+  if (wk.has_bufs)
+    return true;
+  const std::size_t n_a = wk.dim == 1024u ? kMaxK1024Slices : kMaxK256Slices;
+  const std::size_t n_c = wk.dim == 1024u ? kBatch1024 : kBatch256;
+  for (std::size_t i = 0; i < n_a; ++i) {
+    wk.a_bo[i] =
+        session_->AllocBo(wk.rows * wk.dim * sizeof(std::uint16_t), error);
+    if (!wk.a_bo[i])
+      return false;
+  }
+  for (std::size_t i = 0; i < n_c; ++i) {
+    wk.c_bo[i] =
+        session_->AllocBo(wk.rows * wk.dim * sizeof(std::uint16_t), error);
+    if (!wk.c_bo[i])
+      return false;
+  }
+  wk.has_bufs = true;
   return true;
 }
 
@@ -1375,26 +1388,35 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   // for 64 rows, ~80 us for 128 and ~120 us for 256 (the wide kernels reuse
   // each B tile 2x / 4x). Pick the kernel with the fewest estimated
   // microseconds.
-  const WideKernel* wide = nullptr;
-  if (q8 && !blks_1024.empty()) {
-    double best = ((M + 63u) / 64u) * kBlock1024Us;
-    for (const auto& wk : wide_) {
+  // pick(dim): the kernel of that block size and weight format with the fewest estimated microseconds.
+  const bool no_wide_new = std::getenv("MBUFO_NPU_NO_WIDE_NEW") != nullptr;
+  auto pick = [&](std::size_t dim, double base_us) -> WideKernel* {
+    WideKernel* best_k = nullptr;
+    double best = ((M + 63u) / 64u) * base_us;
+    for (auto& wk : wide_) {
+      if (!wk.loaded || wk.dim != dim || wk.q8 != q8)
+        continue;
+      if (no_wide_new && wk.lazy)
+        continue;
       const double c = ((M + wk.rows - 1u) / wk.rows) * wk.cost_us;
-      if (wk.loaded && c < best) {
+      if (c < best) {
         best = c;
-        wide = &wk;
+        best_k = &wk;
       }
     }
-  }
+    return best_k;
+  };
+  WideKernel* wide = blks_1024.empty() ? nullptr : pick(1024u, kBlock1024Us);
+  static const bool wide_trace = std::getenv("MBUFO_NPU_WIDE_TRACE") != nullptr;
+  if (wide != nullptr && !EnsureWideBuffers(*wide, error))
+    return false;
   const bool ok_1024 =
       wide != nullptr
           ? run_phase(1024u, wide->rows, blks_1024, wide->name, need_1024,
-                      kMaxK1024Slices,
-                      const_cast<WideKernel*>(wide)->a_bo.data(),
-                      const_cast<WideKernel*>(wide)->a_bo2.data(), kBatch1024,
-                      b_q8_stage_1024_.data(),
-                      const_cast<WideKernel*>(wide)->c_bo.data(),
-                      const_cast<WideKernel*>(wide)->c_bo2.data())
+                      kMaxK1024Slices, wide->a_bo.data(), wide->a_bo2.data(),
+                      kBatch1024,
+                      q8 ? b_q8_stage_1024_.data() : b_q4_stage_1024_.data(),
+                      wide->c_bo.data(), wide->c_bo2.data())
           : run_phase(1024u, kQuantGemmM, blks_1024,
                       q8 ? "q8_1024x1024" : "q4_1024x1024", need_1024,
                       kMaxK1024Slices, a_bo_1024_.data(), a_bo2_1024_.data(),
@@ -1403,6 +1425,18 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                       c_bo_1024_.data(), c_bo2_1024_.data());
   if (!ok_1024)
     return false;
+  WideKernel* wide256 = blks_256.empty() ? nullptr : pick(256u, kBlock256Us);
+  if (wide256 != nullptr && !EnsureWideBuffers(*wide256, error))
+    return false;
+  if (wide_trace)
+    std::fprintf(stderr, "[wide] M=%zu K=%zu N=%zu q8=%d blks1024=%zu blks256=%zu -> %s / %s\n", M, W.K, W.N, int(q8),
+                 blks_1024.size(), blks_256.size(), wide ? wide->name : "stock64", wide256 ? wide256->name : "stock64");
+  if (wide256 != nullptr)
+    return run_phase(256u, wide256->rows, blks_256, wide256->name, need_256,
+                     kMaxK256Slices, wide256->a_bo.data(), wide256->a_bo2.data(),
+                     kBatch256,
+                     q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(),
+                     wide256->c_bo.data(), wide256->c_bo2.data());
   return run_phase(
       256u, kQuantGemmM, blks_256, q8 ? "q8_256x256" : "q4_256x256", need_256,
       kMaxK256Slices, a_bo_256_.data(), nullptr, kBatch256,

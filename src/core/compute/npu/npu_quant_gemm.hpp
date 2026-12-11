@@ -232,23 +232,36 @@ private:
   struct WideKernel {
     const char* name;
     std::size_t rows;
-    double cost_us;  ///< measured chained cost of one 1024x1024 block
+    double cost_us;  ///< estimated chained cost of one dim x dim block
+    std::size_t dim = 1024;  ///< block size the kernel works on (1024, or 256 for the tail blocks)
+    bool q8 = true;          ///< weight format it serves
+    bool lazy = false;       ///< buffers are allocated on first use (rarely-needed kernels)
     bool loaded{false};
-    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo;
-    std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo;
+    bool has_bufs{false};
+    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK256Slices> a_bo;
+    std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> c_bo;
     // Second buffer set for the pipelined Gemm, allocated on first use.
-    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo2;
-    std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo2;
+    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK256Slices> a_bo2;
+    std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> c_bo2;
   };
   // The 16-row "gemv" kernel (e33_gemv_q8.py) gives every core its own B tiles instead of broadcasting them, so a
   // block streams a quarter of the bytes per core: it is the kernel for M <= 16 (decode).
   // "q8_gemv4_1024x1024" (e34_gemv4_q8.py) does four such blocks per dispatch; when it exists it replaces the
   // single-block one (a second xclbin would cost a hardware-context switch whenever the two alternate).
-  std::array<WideKernel, 4> wide_{
+  // Entries 4.. (Q4 1024 blocks, and the 256x256 tail blocks of both formats at 128 / 256 rows) are the m128 / m256
+  // twins added in Stage 55 (e29 for Q4 1024, e36 for the 256 tails); MBUFO_NPU_NO_WIDE_NEW=1 skips them.
+  std::array<WideKernel, 10> wide_{
       {{"q8_1024x1024_m128", 128, 80.0},
        {"q8_1024x1024_m256", 256, 122.0},
        {"q8_gemv_1024x1024", 16, 42.0},
-       {"q8_gemv4_1024x1024", 16, 26.0}}};
+       {"q8_gemv4_1024x1024", 16, 26.0},
+       {"q4_1024x1024_m128", 128, 80.0, 1024, false, true},
+       {"q4_1024x1024_m256", 256, 122.0, 1024, false, true},
+       {"q8_256x256_m128", 128, 25.0, 256, true, true},
+       {"q8_256x256_m256", 256, 32.0, 256, true, true},
+       {"q4_256x256_m128", 128, 25.0, 256, false, true},
+       {"q4_256x256_m256", 256, 32.0, 256, false, true}}};
+  bool EnsureWideBuffers(WideKernel& wk, std::string* error);
   std::unique_ptr<hrx::ext::bo> gemv_scratch_c_;
   bool gemv4_nb_ = false;  ///< nb1..nb3 instruction streams loaded (no padding to 4 blocks)
   std::string kernel_dir_;
