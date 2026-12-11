@@ -306,6 +306,9 @@ void DequantTileQ4Q4nxToFloatKN(const std::uint8_t* in_2560,
 
 NpuQuantGemmEngine::NpuQuantGemmEngine() = default;
 NpuQuantGemmEngine::~NpuQuantGemmEngine() {
+  for (const auto& [key, v] : gv_trace_)
+    std::fprintf(stderr, "[gemv-trace] %s calls=%zu avg_ms=%.3f total_ms=%.1f\n", key.c_str(), v.first,
+                 v.second / static_cast<double>(v.first), v.second);
   if (stats_.calls > 0) {
     std::fprintf(stderr,
                  "[npu-gemm] calls=%llu wall=%.0fms npu=%.0fms host=%.0fms "
@@ -522,6 +525,8 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
   // only in their instruction streams (e39_gemv4_kv.py). MBUFO_NPU_NO_GEMV_KSCALE=1 keeps the Stage 53 K = 1024 kernel.
   gemv_kv_ = false;
   gv_smax_ = 4;
+  gv_adapt_ = std::getenv("MBUFO_NPU_NO_GEMV_ADAPT") == nullptr && std::getenv("MBUFO_NPU_NO_GEMV_MERGE") == nullptr;
+  gv_trace_on_ = std::getenv("MBUFO_NPU_GEMV_TRACE") != nullptr;
   if (const char* km = std::getenv("MBUFO_NPU_GEMV_KMAX")) {
     const int v = std::atoi(km);
     if (v == 1 || v == 2 || v == 4)
@@ -1061,6 +1066,49 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(
   return MaterializeBlocks(out, make_bo_resident, error);
 }
 
+namespace {
+
+// Stage 64: K split of a matrix with `kbs` K blocks into chunks of s in {4, 2, 1} blocks, never larger than `smax`.
+std::vector<std::size_t> GreedyKPlan(std::size_t kbs, std::size_t smax) {
+  std::vector<std::size_t> plan;
+  for (std::size_t kb0 = 0; kb0 < kbs;) {
+    const std::size_t rem = kbs - kb0;
+    std::size_t s = 1;
+    if (smax >= 4 && rem >= 4)
+      s = 4;
+    else if (smax >= 2 && rem >= 2)
+      s = 2;
+    plan.push_back(s);
+    kb0 += s;
+  }
+  return plan;
+}
+
+// Estimated device time (us) of a plan: items (N block x K chunk) of the same chunk size are packed 4 per dispatch;
+// a dispatch costs fixed(s) + n * per(s).
+double GemvPlanCostUs(const std::vector<std::size_t>& plan, std::size_t nbs) {
+  // Chained dispatch costs (us), fitted to the per-shape gemv-trace of Stage 64 (ASR + TTS, K caps 1/2/4); a standalone
+  // dispatch costs more (about 100 us fixed), but inside a chain the fixed part mostly overlaps.
+  static const double kFix[3] = {30.0, 46.0, 62.0};
+  static const double kPer[3] = {30.0, 53.0, 105.0};
+  double total = 0.0;
+  for (const std::size_t s : {std::size_t(1), std::size_t(2), std::size_t(4)}) {
+    std::size_t chunks = 0;
+    for (const std::size_t p : plan)
+      chunks += (p == s) ? 1u : 0u;
+    std::size_t items = chunks * nbs;
+    const std::size_t idx = s == 1 ? 0u : (s == 2 ? 1u : 2u);
+    while (items > 0) {
+      const std::size_t n = std::min<std::size_t>(4, items);
+      total += kFix[idx] + kPer[idx] * static_cast<double>(n);
+      items -= n;
+    }
+  }
+  return total;
+}
+
+}  // namespace
+
 bool NpuQuantGemmEngine::BuildGemvChunks(const QuantWeightMatrix& W, std::string* error) {
   std::lock_guard<std::mutex> lk(gv_mu_);
   if (W.gv_built)
@@ -1084,20 +1132,36 @@ bool NpuQuantGemmEngine::BuildGemvChunks(const QuantWeightMatrix& W, std::string
       return fail();
   std::vector<QuantWeightMatrix::GvChunk> chunks;
   std::size_t bytes = 0;
-  for (std::size_t kb0 = 0; kb0 < kbs;) {
-    const std::size_t rem = kbs - kb0;
-    std::size_t s = 1;  // greedy: 4096, then 2048, then 1024
-    if (gv_smax_ >= 4 && rem >= 4)
-      s = 4;
-    else if (gv_smax_ >= 2 && rem >= 2)
-      s = 2;
-    QuantWeightMatrix::GvChunk c;
-    c.kb0 = kb0;
-    c.s = s;
-    chunks.push_back(std::move(c));
-    if (s >= 2)
-      bytes += s * kQ8Block1024Bytes * nbs;
-    kb0 += s;
+  // Greedy K split (4096, then 2048, then 1024), or with MBUFO_NPU_NO_GEMV_ADAPT unset the cheapest of the greedy splits
+  // for this matrix's N block count: few N blocks leave dispatches half empty, so a long K only pays off with enough of
+  // them. The longest split within 3% of the cheapest wins (fewer chunks = less host accumulation).
+  std::vector<std::size_t> plan = GreedyKPlan(kbs, gv_smax_);
+  if (gv_adapt_) {
+    double best = 1e30;
+    std::vector<std::vector<std::size_t>> cands;
+    for (const std::size_t sm : {std::size_t(4), std::size_t(2), std::size_t(1)}) {
+      if (sm > gv_smax_)
+        continue;
+      cands.push_back(GreedyKPlan(kbs, sm));
+      best = std::min(best, GemvPlanCostUs(cands.back(), nbs));
+    }
+    for (const auto& c : cands)
+      if (GemvPlanCostUs(c, nbs) <= best * 1.03) {
+        plan = c;
+        break;
+      }
+  }
+  {
+    std::size_t kb0 = 0;
+    for (const std::size_t s : plan) {
+      QuantWeightMatrix::GvChunk c;
+      c.kb0 = kb0;
+      c.s = s;
+      chunks.push_back(std::move(c));
+      if (s >= 2)
+        bytes += s * kQ8Block1024Bytes * nbs;
+      kb0 += s;
+    }
   }
   auto src_of = [&](const QuantWeightBlock& blk) -> const std::uint8_t* {
     if (!blk.host_bytes.empty())
@@ -1156,6 +1220,22 @@ int NpuQuantGemmEngine::GemvKv(const float* A, std::size_t M, const QuantWeightM
   if (!BuildGemvChunks(W, &berr))
     return 0;
   const auto& chunks = W.gv_chunks;
+  const auto trace_t0 = std::chrono::steady_clock::now();
+  struct TraceGuard {
+    NpuQuantGemmEngine* e;
+    const QuantWeightMatrix* w;
+    std::chrono::steady_clock::time_point t0;
+    ~TraceGuard() {
+      if (!e->gv_trace_on_)
+        return;
+      std::string key = "K=" + std::to_string(w->K) + " N=" + std::to_string(w->N) + " plan=";
+      for (const auto& c : w->gv_chunks)
+        key += std::to_string(c.s) + "+";
+      auto& slot = e->gv_trace_[key];
+      slot.first += 1;
+      slot.second += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+  } trace_guard{this, &W, trace_t0};
   std::vector<const QuantWeightBlock*> grid(kbs * nbs, nullptr);
   for (const auto& blk : W.blocks)
     grid[(blk.k0 / 1024) * nbs + blk.n0 / 1024] = &blk;

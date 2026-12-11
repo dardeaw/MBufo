@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -251,6 +252,9 @@ private:
   bool gemv_kv_ = false;      ///< q8_gemv4_kv xclbin + its 12 instruction streams (K 1/2/4 x 1..4 blocks) loaded
   std::size_t gv_smax_ = 4;   ///< largest K chunk in 1024-blocks (MBUFO_NPU_GEMV_KMAX=1|2|4)
   std::mutex gv_mu_;
+  bool gv_adapt_ = true;  ///< pick the K split per matrix from a cost model (MBUFO_NPU_NO_GEMV_ADAPT=1: greedy)
+  bool gv_trace_on_ = false;  ///< MBUFO_NPU_GEMV_TRACE=1: per (K, N, plan) call count and ms, printed at exit
+  std::map<std::string, std::pair<std::size_t, double>> gv_trace_;
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> gv_a_;  ///< one A chunk ([16][s*1024] bf16) per K chunk
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024 * 2> gv_c_;   ///< one [16][1024] bf16 result per block
 
