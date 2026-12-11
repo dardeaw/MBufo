@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "src/core/compute/npu/npu_graph_models.hpp"
 
 #include <cmath>
@@ -7,6 +8,21 @@
 #include "src/core/rerank_score.hpp"
 
 namespace mbufo::core::npu {
+
+namespace {
+// Stage 66 router helpers. Default crossovers (tokens) are measured in docs/NPU_ALL_NPU_HANDOFF.md Stage 66.
+constexpr std::size_t kBgeCpuMaxTokens = 12, kQwenCpuMaxTokens = 24, kGemmCpuMaxTokens = 128;
+std::size_t CpuRouteMax(std::size_t dflt) {
+  if (const char* e = std::getenv("MBUFO_EMB_CPU_MAX_TOKENS"); e != nullptr && e[0] != '\0')
+    return static_cast<std::size_t>(std::strtoul(e, nullptr, 10));
+  return dflt;
+}
+bool PrepareCpuTwin(graph::GraphExecutor* ex, graph::Graph g, const graph::WeightStore* ws,
+                    const std::shared_ptr<NpuQuantGemmEngine>& eng, graph::LinearBackend b, std::string* err) {
+  CpuPackScope scope(true);
+  return ex->Prepare(std::move(g), ws, eng, b, err);
+}
+}  // namespace
 namespace {
 
 using graph::Tensor;
@@ -94,8 +110,13 @@ bool NpuGraphBgeRuntime::Init(const models::bge_m3::BgeM3F32Weights& w,
     if (engine == nullptr)
       return false;
   }
-  return exec_.Prepare(graph::BuildBertClsGraph(gc), &store_, std::move(engine),
-                       backend, error);
+  if (!exec_.Prepare(graph::BuildBertClsGraph(gc), &store_, engine, backend, error))
+    return false;
+  cpu_max_tokens_ = graph::UsesEngine(backend) ? CpuRouteMax(kBgeCpuMaxTokens) : 0;
+  if (cpu_max_tokens_ > 0 &&
+      !PrepareCpuTwin(&exec_cpu_, graph::BuildBertClsGraph(gc), &store_, engine, backend, error))
+    return false;
+  return true;
 }
 
 bool NpuGraphBgeRuntime::ForwardCls(std::span<const std::uint32_t> ids,
@@ -104,7 +125,8 @@ bool NpuGraphBgeRuntime::ForwardCls(std::span<const std::uint32_t> ids,
   if (ids.empty() || ids.size() > 2048) {
     return SetErr(error, "NpuGraphBgeRuntime: invalid input size");
   }
-  if (!exec_.Run(ids, cls_out, &stats_, error))
+  auto& ex = (cpu_max_tokens_ > 0 && ids.size() <= cpu_max_tokens_ && exec_cpu_.prepared()) ? exec_cpu_ : exec_;
+  if (!ex.Run(ids, cls_out, &stats_, error))
     return false;
   if (prefill_ms != nullptr)
     *prefill_ms = stats_.total_ms;
@@ -233,8 +255,13 @@ bool NpuGraphEmbGemma2::Init(const core::GgufReader& r,
   // resident (hrx_buffer_allocate failed); stream blocks like the dedicated
   // runtime does.
   exec_.set_resident_weights(false);
-  return exec_.Prepare(graph::BuildEmbGemma2Graph(gc), &store_,
-                       std::move(engine), backend, error);
+  if (!exec_.Prepare(graph::BuildEmbGemma2Graph(gc), &store_, engine, backend, error))
+    return false;
+  cpu_max_tokens_ = graph::UsesEngine(backend) ? CpuRouteMax(kGemmCpuMaxTokens) : 0;
+  if (cpu_max_tokens_ > 0 &&
+      !PrepareCpuTwin(&exec_cpu_, graph::BuildEmbGemma2Graph(gc), &store_, engine, backend, error))
+    return false;
+  return true;
 }
 
 bool NpuGraphEmbGemma2::Forward(std::span<const std::uint32_t> ids,
@@ -244,7 +271,8 @@ bool NpuGraphEmbGemma2::Forward(std::span<const std::uint32_t> ids,
     return SetErr(error, "NpuGraphEmbGemma2: input must be 1.." +
                              std::to_string(kMaxTokens) + " tokens");
   }
-  if (!exec_.Run(ids, out, &stats_, error))
+  auto& ex = (cpu_max_tokens_ > 0 && ids.size() <= cpu_max_tokens_ && exec_cpu_.prepared()) ? exec_cpu_ : exec_;
+  if (!ex.Run(ids, out, &stats_, error))
     return false;
   if (ms != nullptr)
     *ms = stats_.total_ms;
@@ -366,10 +394,14 @@ std::unique_ptr<NpuQwen3Encoder> NpuQwen3Encoder::Load(
     if (engine == nullptr)
       return nullptr;
   }
-  if (!m->exec_.Prepare(std::move(g), &m->store_, std::move(engine), backend,
-                        error)) {
+  const graph::Graph g_twin = g;
+  if (!m->exec_.Prepare(std::move(g), &m->store_, engine, backend, error)) {
     return nullptr;
   }
+  m->cpu_max_tokens_ = (role == Role::kEmbedding && graph::UsesEngine(backend)) ? CpuRouteMax(kQwenCpuMaxTokens) : 0;
+  if (m->cpu_max_tokens_ > 0 &&
+      !PrepareCpuTwin(&m->exec_cpu_, g_twin, &m->store_, engine, backend, error))
+    return nullptr;
   return m;
 }
 
@@ -383,7 +415,8 @@ bool NpuQwen3Encoder::EmbedIds(std::span<const std::uint32_t> ids,
     return SetErr(error, "NpuQwen3Encoder: input must be 1.." +
                              std::to_string(kMaxTokens) + " tokens");
   }
-  if (!exec_.Run(ids, out, &stats_, error))
+  auto& ex = (cpu_max_tokens_ > 0 && ids.size() <= cpu_max_tokens_ && exec_cpu_.prepared()) ? exec_cpu_ : exec_;
+  if (!ex.Run(ids, out, &stats_, error))
     return false;
   if (ms != nullptr)
     *ms = stats_.total_ms;

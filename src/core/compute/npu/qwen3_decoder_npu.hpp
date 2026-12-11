@@ -304,6 +304,7 @@ public:
     if (!NpuShardReader::OpenDir(model_dir, &reader_, error))
       return false;
     engine_ = engine;
+    host_ = CpuPackRequested();
     mode_ = mode;
     cfg_ = config;
     kv_ = kv::GqaKvCache(kv::GqaKvConfig{cfg_.layers, cfg_.n_kv_heads,
@@ -447,14 +448,14 @@ public:
       auto it = wcache_.find(key);
       if (it == wcache_.end()) {
         auto m = std::make_unique<QuantWeightMatrix>();
-        if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden, ModeFor("", true),
+        if (!PackNK(head_table.data(), vocab, cfg_.hidden, ModeFor("", true),
                                    true, m.get(), error,
                                    std::getenv("NPU_DEC_FORCE1024") != nullptr))
           return false;
         it = wcache_.emplace(key, std::move(m)).first;
       }
       qm = it->second.get();
-    } else if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden,
+    } else if (!PackNK(head_table.data(), vocab, cfg_.hidden,
                                       ModeFor("", true), false, &local, error)) {
       return false;
     }
@@ -560,7 +561,7 @@ private:
         row += Ns[i];
       }
       auto m = std::make_unique<QuantWeightMatrix>();
-      if (!engine_->PackMatrixNK(all.data(), Nsum, K, ModeFor(names[0]), true, m.get(), error))
+      if (!PackNK(all.data(), Nsum, K, ModeFor(names[0]), true, m.get(), error))
         return false;
       it = wcache_.emplace(key, std::move(m)).first;
     }
@@ -593,7 +594,7 @@ private:
         std::vector<float> w;
         auto m = std::make_unique<QuantWeightMatrix>();
         if (!reader_.ReadF32(weight_name, N * K, &w, error) ||
-            !engine_->PackMatrixNK(w.data(), N, K, ModeFor(weight_name), true, m.get(), error,
+            !PackNK(w.data(), N, K, ModeFor(weight_name), true, m.get(), error,
                                std::getenv("NPU_DEC_FORCE1024") != nullptr))
           return false;
         it = wcache_.emplace(weight_name, std::move(m)).first;
@@ -603,7 +604,7 @@ private:
       std::vector<float> w;
       if (!reader_.ReadF32(weight_name, N * K, &w, error))
         return false;
-      if (!engine_->PackMatrixNK(w.data(), N, K, ModeFor(weight_name), false, &local, error)) {
+      if (!PackNK(w.data(), N, K, ModeFor(weight_name), false, &local, error)) {
         return false;
       }
     }
@@ -844,6 +845,12 @@ private:
   }
 
   NpuQuantGemmEngine* engine_ = nullptr;
+  bool host_ = false;  // weights are packed lazily at first use: keep the CpuPackScope chosen at Open
+  template <class... A>
+  bool PackNK(A&&... a) {
+    CpuPackScope scope(host_);
+    return engine_->PackMatrixNK(std::forward<A>(a)...);
+  }
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
   Qwen3NpuDecoderConfig cfg_;
   NpuShardReader reader_;

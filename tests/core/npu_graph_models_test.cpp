@@ -16,6 +16,8 @@
 //
 // Needs the XDNA2 device (except --host-only); run one NPU process at a time.
 
+#include <algorithm>
+#include <functional>
 #include "src/core/compute/npu/npu_graph_models.hpp"
 
 #include <chrono>
@@ -1254,6 +1256,80 @@ int TeEngine(const std::string& dir, std::size_t layers,
   return worst > 0.98 && skipped_max == 0 ? 0 : 1;
 }
 
+
+// Stage 66: NPU vs host-fp32 (router twin) latency per input length for the three embedding models.
+// usage: emb-route bge|qwen|gemma <gguf>   (median of 5 runs, ms; "ids" are synthetic in-vocab tokens)
+int EmbRoute(const std::string& kind, const std::string& gguf) {
+  ::setenv("MBUFO_EMB_CPU_MAX_TOKENS", "1000000", 1);  // build the CPU twin; the bench picks the side itself
+  std::string err;
+  std::function<void(std::size_t)> set_max;
+  std::function<bool(const std::vector<std::uint32_t>&, double*)> run;
+  std::unique_ptr<mbufo::models::bge_m3::EngineModel> bge_model;
+  std::unique_ptr<mbufo::models::embeddinggemma2::EngineModel> gemma_model;
+  mbufo::core::npu::NpuGraphBgeRuntime bge;
+  std::unique_ptr<mbufo::core::npu::NpuGraphEmbGemma2> gemma;
+  std::unique_ptr<NpuQwen3Encoder> qwen;
+  std::size_t maxn = 512;
+  std::uint32_t eos = 1;
+  if (kind == "bge") {
+    bge_model = mbufo::models::bge_m3::ModelRegistry::Instance().Create("bge-m3", gguf, &err);
+    if (!bge_model || !bge.Init(bge_model->F32(), graph::LinearBackend::kNpuQ8, &err)) {
+      std::cerr << "bge init failed: " << err << "\n";
+      return 2;
+    }
+    set_max = [&](std::size_t n) { bge.set_cpu_max_tokens(n); };
+    run = [&](const std::vector<std::uint32_t>& ids, double* ms) {
+      std::vector<float> o;
+      return bge.ForwardCls(ids, &o, ms, &err);
+    };
+  } else if (kind == "gemma") {
+    gemma_model = mbufo::models::embeddinggemma2::EngineModel::Create(gguf, &err);
+    if (!gemma_model) { std::cerr << "load failed: " << err << "\n"; return 2; }
+    gemma = std::make_unique<mbufo::core::npu::NpuGraphEmbGemma2>();
+    if (!gemma->Init(gemma_model->GetReader(), gemma_model->GetConfig(), graph::LinearBackend::kNpuQ8, &err)) {
+      std::cerr << "gemma init failed: " << err << "\n";
+      return 2;
+    }
+    set_max = [&](std::size_t n) { gemma->set_cpu_max_tokens(n); };
+    run = [&](const std::vector<std::uint32_t>& ids, double* ms) {
+      std::vector<float> o;
+      return gemma->Forward(ids, &o, ms, &err);
+    };
+  } else {
+    qwen = NpuQwen3Encoder::Load(gguf, NpuQwen3Encoder::Role::kEmbedding, graph::LinearBackend::kNpuQ8, &err);
+    if (!qwen) { std::cerr << "qwen load failed: " << err << "\n"; return 2; }
+    set_max = [&](std::size_t n) { qwen->set_cpu_max_tokens(n); };
+    run = [&](const std::vector<std::uint32_t>& ids, double* ms) {
+      std::vector<float> o;
+      return qwen->EmbedIds(ids, &o, ms, &err);
+    };
+  }
+  std::printf("%s cpu_twin_default_max=%s\n", kind.c_str(), std::getenv("MBUFO_EMB_CPU_MAX_TOKENS"));
+  for (std::size_t n : {4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 160, 200, 256, 384, 512}) {
+    if (n > maxn) break;
+    std::vector<std::uint32_t> ids(n);
+    for (std::size_t i = 0; i < n; ++i) ids[i] = static_cast<std::uint32_t>(1000 + (i * 37) % 20000);
+    ids[0] = 2;
+    ids[n - 1] = eos;
+    double med[2] = {0, 0};
+    for (int side = 0; side < 2; ++side) {  // 0 = NPU, 1 = CPU twin
+      set_max(side == 0 ? 0 : 1000000);
+      std::vector<double> t;
+      for (int r = 0; r < 7; ++r) {
+        double ms = 0;
+        if (!run(ids, &ms)) { std::cerr << "run failed: " << err << "\n"; return 2; }
+        if (r >= 2) t.push_back(ms);
+      }
+      std::sort(t.begin(), t.end());
+      med[side] = t[t.size() / 2];
+    }
+    std::printf("%s tokens=%zu npu=%.1f cpu=%.1f ms  -> %s (%.2fx)\n", kind.c_str(), n, med[0], med[1],
+                med[1] < med[0] ? "CPU" : "NPU", med[1] < med[0] ? med[0] / med[1] : med[1] / med[0]);
+    std::fflush(stdout);
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 3) {
     std::cerr << "usage: see header comment\n";
@@ -1302,6 +1378,8 @@ int main(int argc, char** argv) {
     return QwenRerankEngine(argv[2]);
   if (mode == "qwen-emb-engine")
     return QwenEmbEngine(argv[2]);
+  if (mode == "emb-route" && argc >= 4)
+    return EmbRoute(a, argv[3]);
   if (mode == "bge-engine")
     return BgeEngine(a);
   if (mode == "rerank-engine")

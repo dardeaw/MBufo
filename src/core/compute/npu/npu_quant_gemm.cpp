@@ -22,6 +22,8 @@ bool CpuBaselineOn() {
   static const bool on = std::getenv("MBUFO_NPU_CPU_BASELINE") != nullptr;
   return on;
 }
+thread_local bool g_cpu_pack_scope = false;  // CpuPackScope (Stage 66)
+bool CpuPackOn() { return CpuBaselineOn() || g_cpu_pack_scope; }
 using SgemmFn = void (*)(int, int, int, int, int, int, float, const float*, int,
                          const float*, int, float, float*, int);
 SgemmFn CpuSgemmFn() {
@@ -303,6 +305,13 @@ void DequantTileQ4Q4nxToFloatKN(const std::uint8_t* in_2560,
     }
   }
 }
+
+bool CpuPackRequested() { return CpuPackOn(); }
+CpuPackScope::CpuPackScope(bool on) : prev_(g_cpu_pack_scope) {
+  if (on)
+    g_cpu_pack_scope = true;
+}
+CpuPackScope::~CpuPackScope() { g_cpu_pack_scope = prev_; }
 
 NpuQuantGemmEngine::NpuQuantGemmEngine() = default;
 NpuQuantGemmEngine::~NpuQuantGemmEngine() {
@@ -846,7 +855,7 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
   }
 
   out->mode = mode;
-  if (CpuBaselineOn()) {
+  if (CpuPackOn()) {
     auto t = std::make_shared<std::vector<float>>(N * K);
     for (std::size_t k = 0; k < K; ++k)
       for (std::size_t n = 0; n < N; ++n) (*t)[n * K + k] = w_kn[k * N + n];
@@ -854,6 +863,13 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
   }
   out->K = K;
   out->N = N;
+  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
+    out->Kp = K;  // CpuPackScope: host-only matrix, nothing is scheduled on the NPU
+    out->Np = N;
+    out->blocks.clear();
+    out->total_packed_bytes = 0;
+    return true;
+  }
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
   if (force_1024_blocks) {
     out->Kp = RoundUp1024(K);
@@ -941,10 +957,17 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
     return false;
   }
   out->mode = mode;
-  if (CpuBaselineOn())
+  if (CpuPackOn())
     out->cpu_w_nk = std::make_shared<std::vector<float>>(w_nk, w_nk + N * K);
   out->K = K;
   out->N = N;
+  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
+    out->Kp = K;  // CpuPackScope: host-only matrix, nothing is scheduled on the NPU
+    out->Np = N;
+    out->blocks.clear();
+    out->total_packed_bytes = 0;
+    return true;
+  }
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
   if (force_1024_blocks) {
     out->Kp = RoundUp1024(K);
@@ -1007,7 +1030,7 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(
     return false;
   }
   out->mode = mode;
-  if (CpuBaselineOn()) {
+  if (CpuPackOn()) {
     auto t = std::make_shared<std::vector<float>>(N * K);
     for (std::size_t i = 0; i < N * K; ++i) {
       const std::uint32_t b = static_cast<std::uint32_t>(w_bf16_nk[i]) << 16U;
@@ -1017,6 +1040,13 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(
   }
   out->K = K;
   out->N = N;
+  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
+    out->Kp = K;  // CpuPackScope: host-only matrix, nothing is scheduled on the NPU
+    out->Np = N;
+    out->blocks.clear();
+    out->total_packed_bytes = 0;
+    return true;
+  }
   ChoosePaddedDims(K, N, &out->Kp, &out->Np);
   if (force_1024_blocks) {
     out->Kp = RoundUp1024(K);

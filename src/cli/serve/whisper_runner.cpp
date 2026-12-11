@@ -58,10 +58,11 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path, std
   st->engine = core::npu::graph::SharedQuantEngine(error);
   if (st->engine == nullptr) return {};
   if (!st->encoder.Init(st->engine.get(), ggml_path, error)) return {};
-  // the decoder runs on the NPU too; MBUFO_WHISPER_DECODER=cpu is a measuring-stick switch only (CPU is 4x faster per
-  // token here, see docs Stage 26)
+  // Stage 66: heterogeneous by default. The encoder runs on the NPU (1.5x whisper.cpp), the decoder on the CPU: M=1
+  // per-token GEMMs are dispatch-bound on the NPU (jfk: 128 ms on the CPU vs 301 ms on the NPU, request 1.71 s vs
+  // 1.91 s). MBUFO_WHISPER_DECODER=npu puts the decoder back on the NPU.
   const char* dec_env = std::getenv("MBUFO_WHISPER_DECODER");
-  const bool dec_cpu = dec_env != nullptr && std::string(dec_env) == "cpu";
+  const bool dec_cpu = !(dec_env != nullptr && std::string(dec_env) == "npu");
   if (!st->decoder.Init(st->encoder.file(), error, dec_cpu ? nullptr : st->engine.get())) return {};
   return [st](const q::TranscriptionRequest& req, const q::CancellationCheck& cancelled, q::TranscriptionResult* res,
               std::string* err) -> bool {

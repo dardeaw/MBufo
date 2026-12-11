@@ -35,14 +35,21 @@ public:
                                 std::string* error);
   [[nodiscard]] bool resident() const noexcept { return exec_.prepared(); }
   /// Eject: free the packed weights (waits for an in-flight run).
-  void Release() { exec_.Release(); }
+  void Release() { exec_.Release(); exec_cpu_.Release(); }
   [[nodiscard]] const graph::RunStats& last_stats() const noexcept {
     return stats_;
   }
+  /// Heterogeneous router (Stage 66): inputs of at most this many tokens run on a host-fp32 twin of the graph (the
+  /// NPU pays a fixed per-dispatch cost that short inputs cannot amortise); longer inputs run on the NPU. 0 = always
+  /// NPU. Default per model, override with MBUFO_EMB_CPU_MAX_TOKENS (0 turns the twin off).
+  void set_cpu_max_tokens(std::size_t n) noexcept { cpu_max_tokens_ = n; }
+  [[nodiscard]] std::size_t cpu_max_tokens() const noexcept { return cpu_max_tokens_; }
 
 private:
   graph::WeightStore store_;
   graph::GraphExecutor exec_;
+  graph::GraphExecutor exec_cpu_;  // same graph, weights packed host-only (CpuPackScope)
+  std::size_t cpu_max_tokens_{0};
   graph::RunStats stats_;
 };
 
@@ -79,14 +86,21 @@ public:
                              std::string* error);
   [[nodiscard]] bool resident() const noexcept { return exec_.prepared(); }
   /// Eject: free the packed weights (waits for an in-flight run).
-  void Release() { exec_.Release(); }
+  void Release() { exec_.Release(); exec_cpu_.Release(); }
   [[nodiscard]] const graph::RunStats& last_stats() const noexcept {
     return stats_;
   }
+  /// Heterogeneous router (Stage 66): inputs of at most this many tokens run on a host-fp32 twin of the graph (the
+  /// NPU pays a fixed per-dispatch cost that short inputs cannot amortise); longer inputs run on the NPU. 0 = always
+  /// NPU. Default per model, override with MBUFO_EMB_CPU_MAX_TOKENS (0 turns the twin off).
+  void set_cpu_max_tokens(std::size_t n) noexcept { cpu_max_tokens_ = n; }
+  [[nodiscard]] std::size_t cpu_max_tokens() const noexcept { return cpu_max_tokens_; }
 
 private:
   graph::WeightStore store_;
   graph::GraphExecutor exec_;
+  graph::GraphExecutor exec_cpu_;  // same graph, weights packed host-only (CpuPackScope)
+  std::size_t cpu_max_tokens_{0};
   graph::RunStats stats_;
 };
 
@@ -128,7 +142,12 @@ public:
                               std::string* error);
 
   /// Eject: free the packed weights (waits for an in-flight run).
-  void Release() { exec_.Release(); }
+  void Release() { exec_.Release(); exec_cpu_.Release(); }
+  /// Heterogeneous router (Stage 66): inputs of at most this many tokens run on a host-fp32 twin of the graph (the
+  /// NPU pays a fixed per-dispatch cost that short inputs cannot amortise); longer inputs run on the NPU. 0 = always
+  /// NPU. Default per model, override with MBUFO_EMB_CPU_MAX_TOKENS (0 turns the twin off).
+  void set_cpu_max_tokens(std::size_t n) noexcept { cpu_max_tokens_ = n; }
+  [[nodiscard]] std::size_t cpu_max_tokens() const noexcept { return cpu_max_tokens_; }
 
   [[nodiscard]] Role role() const noexcept { return role_; }
   [[nodiscard]] std::size_t hidden() const noexcept { return cfg_.hidden; }
@@ -148,6 +167,8 @@ private:
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   graph::WeightStore store_;
   graph::GraphExecutor exec_;
+  graph::GraphExecutor exec_cpu_;  // same graph, weights packed host-only (CpuPackScope)
+  std::size_t cpu_max_tokens_{0};
   graph::RunStats stats_;
   std::uint32_t yes_id_{0};
   std::uint32_t no_id_{0};

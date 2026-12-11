@@ -1,3 +1,4 @@
+#include <optional>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,8 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
   st->dir = dir;
   st->engine = graph::SharedQuantEngine(error);
   if (st->engine == nullptr) return {};
+  std::optional<mbufo::core::npu::CpuPackScope> dbg_all_host;  // diagnostic: MBUFO_TTS_ALL_HOST=1
+  if (std::getenv("MBUFO_TTS_ALL_HOST") != nullptr) dbg_all_host.emplace();
   auto loaded = q::LoadModelDirectory(dir);
   if (!loaded.ok) { if (error) *error = loaded.error; return {}; }
   st->cfg = loaded.config;
@@ -63,11 +66,18 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
       !st->rd.ReadF32("talker.text_projection.linear_fc1.bias", 2048, &st->b1, error) ||
       !st->rd.ReadF32("talker.text_projection.linear_fc2.bias", 2048, &st->b2, error))
     return {};
-  if (!st->talker.Open(dir, st->engine.get(), NpuQuantMode::kQ8Bfp16, {}, error) ||
-      !st->pred.Open(dir, st->engine.get(), NpuQuantMode::kQ8Bfp16, {}, error))
-    return {};
-  st->loop.Bind(&st->talker, &st->pred);
-  if (!st->voc.Open(dir + "/speech_tokenizer", st->engine.get(), error)) return {};
+  // Stage 65/66: heterogeneous placement. Measured on this build, the 28-layer talker + 5-layer predictor decode and the
+  // vocoder are 22% / 45% faster on the CPU (M=1 GEMVs are dispatch-bound on the NPU); the speaker encoder, speech
+  // encoder and the text projection stay on the NPU. MBUFO_TTS_ALL_NPU=1 puts everything on the NPU again.
+  const bool tts_all_npu = std::getenv("MBUFO_TTS_ALL_NPU") != nullptr;
+  {
+    mbufo::core::npu::CpuPackScope host_scope(!tts_all_npu);
+    if (!st->talker.Open(dir, st->engine.get(), NpuQuantMode::kQ8Bfp16, {}, error) ||
+        !st->pred.Open(dir, st->engine.get(), NpuQuantMode::kQ8Bfp16, {}, error))
+      return {};
+    st->loop.Bind(&st->talker, &st->pred);
+    if (!st->voc.Open(dir + "/speech_tokenizer", st->engine.get(), error)) return {};
+  }
   {
     NpuTtsSpeechEncoder::Params sp;
     const auto& stk = st->cfg.speech_tokenizer;

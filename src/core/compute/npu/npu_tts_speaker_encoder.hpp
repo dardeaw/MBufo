@@ -33,7 +33,7 @@ public:
   bool Open(const std::string& dir, NpuQuantGemmEngine* eng, std::string* err) {
     eng_ = eng;
     err_ = &own_err_;
-    cpu_ = std::getenv("MBUFO_NPU_CPU_BASELINE") != nullptr;
+    cpu_ = CpuPackRequested();
     if (!NpuShardReader::OpenDir(dir, &rd_, err)) return false;
     if (Load()) return true;
     if (err != nullptr) *err = own_err_;

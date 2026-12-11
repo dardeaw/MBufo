@@ -148,6 +148,22 @@ struct QuantWeightMatrix {
                                   std::uint8_t* dst) const;
 };
 
+/// Heterogeneous placement (Stage 66): while a CpuPackScope is alive on this thread, every weight matrix packed by
+/// the engine keeps only an exact fp32 host copy (no NPU blocks, no device upload) and `Gemm` runs it on the CPU
+/// (OpenBLAS / AVX-512 skinny kernel). Components that read CpuPackRequested() at Open (the TTS vocoder, speaker and
+/// speech encoders) take their host path too. MBUFO_NPU_CPU_BASELINE=1 still forces this for the whole process.
+bool CpuPackRequested();
+class CpuPackScope {
+public:
+  explicit CpuPackScope(bool on = true);
+  ~CpuPackScope();
+  CpuPackScope(const CpuPackScope&) = delete;
+  CpuPackScope& operator=(const CpuPackScope&) = delete;
+
+private:
+  bool prev_;
+};
+
 class NpuQuantGemmEngine {
 public:
   static constexpr std::size_t kMaxK1024Slices = 16;  // up to K = 16384

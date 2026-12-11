@@ -40,7 +40,7 @@ public:
     eng_ = eng;
     err_ = &own_err_;  // `err` may not outlive Open(); Encode() errors are read via error()
     p_ = p;
-    cpu_ = std::getenv("MBUFO_NPU_CPU_BASELINE") != nullptr;
+    cpu_ = CpuPackRequested();
     if (!NpuShardReader::OpenDir(dir, &rd_, err)) return false;
     if (Load()) return true;
     if (err != nullptr) *err = own_err_;
