@@ -1,3 +1,6 @@
+#include <chrono>
+#include <cstdio>
+#include <cstring>
 #include "src/cli/serve/qwen_tts_npu_runner.hpp"
 
 #include <algorithm>
@@ -88,6 +91,7 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
     const bool icl = !req.speaker_embedding_only;
     if (icl && req.reference_text.empty()) return fail("Base ICL voice cloning requires reference text");
     std::lock_guard<std::mutex> lk(st->mu);
+    const auto t_req0 = std::chrono::steady_clock::now();
     const auto& tk = st->cfg.talker;
     std::string e;
     std::vector<std::uint32_t> ids;
@@ -175,10 +179,17 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
     std::vector<std::uint32_t> codes;
     std::size_t frames = 0;
     bool eos = false;
+    static const bool tts_prof = std::getenv("MBUFO_TTS_PROF") != nullptr;
+    const auto tp0 = std::chrono::steady_clock::now();
+    if (tts_prof) {
+      std::memset(core::npu::qwen3_detail::g_prof2, 0, sizeof(core::npu::qwen3_detail::g_prof2));
+      std::memset(core::npu::qwen3_detail::g_prof, 0, sizeof(core::npu::qwen3_detail::g_prof));
+    }
     if (!st->loop.Generate(prompt.embeddings, prompt.tokens, prompt.trailing_text, prompt.trailing_text.size() / 2048,
                            prompt.tts_pad, req.max_new_tokens, sm, &codes, &frames, &eos, nullptr, &e))
       return fail(e);
     if (cancelled && cancelled()) return fail("cancelled");
+    const auto tp1 = std::chrono::steady_clock::now();
     std::vector<float> wav;
     if (icl) {
       // decode reference + generated codes together, then drop the reference audio
@@ -189,6 +200,21 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
       wav.erase(wav.begin(), wav.begin() + std::ptrdiff_t(drop));
     } else if (!st->voc.Decode(codes, frames, &wav)) {
       return fail("vocoder failed");
+    }
+    if (tts_prof) {
+      using namespace core::npu::qwen3_detail;
+      const auto tp2 = std::chrono::steady_clock::now();
+      auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+      std::fprintf(stderr, "[tts-prof] frames %zu | prompt+spk %.0f ms | generate %.0f ms | vocoder %.0f ms\n", frames,
+                   ms(t_req0, tp0), ms(tp0, tp1), ms(tp1, tp2));
+      static const char* nm[] = {"reads+resid", "in-norm", "qkv-gemm", "qknorm+rope", "attention", "o-gemm+kvcopy",
+                                 "resid+post-norm", "gateup-gemm", "silu*up", "down-gemm", "kv-commit"};
+      for (int r = 0; r < 2; ++r) {
+        std::fprintf(stderr, "[tts-prof] %s (%.0f calls, talker+predictor layers):", r == 0 ? "decode" : "prefill", g_prof2[r][11]);
+        for (int k = 0; k < 11; ++k) std::fprintf(stderr, " %s %.0f", nm[k], g_prof2[r][k]);
+        std::fprintf(stderr, "\n");
+      }
+      std::fprintf(stderr, "[tts-prof] run_layers %.0f linear %.0f head %.0f reads %.0f\n", g_prof[0], g_prof[1], g_prof[2], g_prof[3]);
     }
     res->sample_rate = 24000;
     res->code_groups = 16;

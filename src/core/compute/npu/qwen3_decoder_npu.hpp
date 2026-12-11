@@ -447,7 +447,7 @@ public:
       auto it = wcache_.find(key);
       if (it == wcache_.end()) {
         auto m = std::make_unique<QuantWeightMatrix>();
-        if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden, mode_,
+        if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden, ModeFor("", true),
                                    true, m.get(), error,
                                    std::getenv("NPU_DEC_FORCE1024") != nullptr))
           return false;
@@ -455,7 +455,7 @@ public:
       }
       qm = it->second.get();
     } else if (!engine_->PackMatrixNK(head_table.data(), vocab, cfg_.hidden,
-                                      mode_, false, &local, error)) {
+                                      ModeFor("", true), false, &local, error)) {
       return false;
     }
     logits->resize(vocab);
@@ -506,6 +506,31 @@ public:
   [[nodiscard]] std::size_t hidden_size() const noexcept { return cfg_.hidden; }
 
 private:
+  /// Stage 60: opt-in per-matrix precision. MBUFO_THINKER_Q4=qkv,o,gate,down,head (or all) packs those matrices as Q4
+  /// when the decoder's base mode is Q8; MBUFO_THINKER_Q4_KEEP=n keeps the first and last n layers at the base mode.
+  NpuQuantMode ModeFor(const std::string& name, bool is_head = false) const {
+    if (mode_ != NpuQuantMode::kQ8Bfp16) return mode_;
+    static const char* sel = std::getenv("MBUFO_THINKER_Q4");
+    if (sel == nullptr) return mode_;
+    static const std::string list = std::string(",") + sel + ",";
+    static const int keep = std::getenv("MBUFO_THINKER_Q4_KEEP") ? std::atoi(std::getenv("MBUFO_THINKER_Q4_KEEP")) : 0;
+    auto on = [&](const char* k) { return list.find(std::string(",") + k + ",") != std::string::npos; };
+    bool q4 = false;
+    if (is_head) q4 = on("head") || on("all");
+    else {
+      if (name.find("q_proj") != std::string::npos) q4 = on("qkv") || on("all");
+      else if (name.find("o_proj") != std::string::npos) q4 = on("o") || on("all");
+      else if (name.find("gate_proj") != std::string::npos) q4 = on("gate") || on("ffn") || on("all");
+      else if (name.find("down_proj") != std::string::npos) q4 = on("down") || on("ffn") || on("all");
+      const auto lp = name.find("layers.");
+      if (q4 && keep > 0 && lp != std::string::npos) {
+        const int li = std::atoi(name.c_str() + lp + 7);
+        if (li < keep || li >= static_cast<int>(cfg_.layers) - keep) q4 = false;
+      }
+    }
+    return q4 ? NpuQuantMode::kQ4Q4nx : mode_;
+  }
+
   /// Several Linears sharing one input (QKV, gate+up) as ONE GEMM when weights are
   /// cached: fewer dispatches and fewer padded blocks (decode is block-bound).
   [[nodiscard]] bool LinearMulti(const std::vector<std::string>& names,
@@ -535,7 +560,7 @@ private:
         row += Ns[i];
       }
       auto m = std::make_unique<QuantWeightMatrix>();
-      if (!engine_->PackMatrixNK(all.data(), Nsum, K, mode_, true, m.get(), error))
+      if (!engine_->PackMatrixNK(all.data(), Nsum, K, ModeFor(names[0]), true, m.get(), error))
         return false;
       it = wcache_.emplace(key, std::move(m)).first;
     }
@@ -568,7 +593,7 @@ private:
         std::vector<float> w;
         auto m = std::make_unique<QuantWeightMatrix>();
         if (!reader_.ReadF32(weight_name, N * K, &w, error) ||
-            !engine_->PackMatrixNK(w.data(), N, K, mode_, true, m.get(), error,
+            !engine_->PackMatrixNK(w.data(), N, K, ModeFor(weight_name), true, m.get(), error,
                                std::getenv("NPU_DEC_FORCE1024") != nullptr))
           return false;
         it = wcache_.emplace(weight_name, std::move(m)).first;
@@ -578,7 +603,7 @@ private:
       std::vector<float> w;
       if (!reader_.ReadF32(weight_name, N * K, &w, error))
         return false;
-      if (!engine_->PackMatrixNK(w.data(), N, K, mode_, false, &local, error)) {
+      if (!engine_->PackMatrixNK(w.data(), N, K, ModeFor(weight_name), false, &local, error)) {
         return false;
       }
     }
