@@ -40,6 +40,7 @@ enum class OpKind : std::uint8_t {
   kDepthwiseConv1d,
   kGatedRmsNorm,
   kAdaLnModulate,
+  kSnake,
   kCount
 };
 

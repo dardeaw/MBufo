@@ -1,3 +1,4 @@
+#include "src/core/compute/npu/npu_host_act.hpp"
 #include "src/core/compute/npu/npu_host_adaln.hpp"
 #include "src/core/compute/npu/npu_host_conv1d.hpp"
 #include "src/core/compute/npu/npu_host_norm.hpp"
@@ -1342,6 +1343,77 @@ public:
   }
 };
 
+/// GeGLU: out = gelu(gate) * up (tanh approximation; attr exact=1 for erf). Inputs gate, up.
+class HostGeGlu final : public HostOp {
+public:
+  HostGeGlu() : HostOp(OpKind::kGeGlu) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* g = In(ctx, s, 0, e);
+    NpuTensor* u = In(ctx, s, 1, e);
+    if (g == nullptr || u == nullptr)
+      return false;
+    if (g->host.size() != u->host.size())
+      return Fail(e, "geglu: shape mismatch");
+    std::vector<float> out(g->host.size());
+    GeGlu(g->host.data(), u->host.data(), out.data(), out.size(), s.Attr("exact", 0.0) != 0.0);
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = g->rows, cols = g->cols;
+    o->rows = rows;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(out);
+    return true;
+  }
+};
+
+/// Snake: y = x + sin(x * exp(alpha))^2 / (exp(beta) + 1e-9) per channel (weights alpha, beta,
+/// both log-scale as stored in the checkpoint). Shared with the TTS vocoder.
+class HostSnake final : public HostOp {
+public:
+  HostSnake() : HostOp(OpKind::kSnake) {}
+  bool Prepare(const OpSpec& s, OpPrepareContext& ctx, std::string* e) override {
+    if (!HostOp::Prepare(s, ctx, e))
+      return false;
+    if (weights_.size() < 2 || weights_[0].cols != weights_[1].cols)
+      return Fail(e, "snake: needs alpha and beta of equal width");
+    const std::size_t c = weights_[0].cols;
+    ea_.resize(c);
+    ib_.resize(c);
+    for (std::size_t i = 0; i < c; ++i) {
+      ea_[i] = std::exp(weights_[0].data[i]);
+      ib_[i] = 1.0F / (std::exp(weights_[1].data[i]) + 1e-9F);
+    }
+    return true;
+  }
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = In(ctx, s, 0, e);
+    if (x == nullptr)
+      return false;
+    if (x->cols != ea_.size())
+      return Fail(e, "snake: channel mismatch");
+    std::vector<float> out(x->host.size());
+    for (std::size_t r = 0; r < x->rows; ++r)
+      SnakeRow(&x->host[r * x->cols], ea_.data(), ib_.data(), &out[r * x->cols], x->cols);
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = x->rows, cols = x->cols;
+    o->rows = rows;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(out);
+    return true;
+  }
+  void Release() override {
+    HostOp::Release();
+    ea_.clear();
+    ib_.clear();
+  }
+
+private:
+  std::vector<float> ea_, ib_;
+};
+
 class HostAttention final : public HostOp {
 public:
   HostAttention() : HostOp(OpKind::kAttention) {}
@@ -1655,6 +1727,10 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
                 [](const OpSpec&) { return std::make_unique<HostGatedRmsNorm>(); });
   lib->Register(OpKind::kAdaLnModulate, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostAdaLnModulate>(); });
+  lib->Register(OpKind::kGeGlu, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostGeGlu>(); });
+  lib->Register(OpKind::kSnake, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostSnake>(); });
   lib->Register(OpKind::kResidual, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostResidual>(); });
   lib->Register(OpKind::kAttention, Device::kNpu,

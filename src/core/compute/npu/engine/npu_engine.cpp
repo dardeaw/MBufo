@@ -53,6 +53,8 @@ const char* OpKindName(OpKind k) noexcept {
       return "gated_rms_norm";
     case OpKind::kAdaLnModulate:
       return "adaln_modulate";
+    case OpKind::kSnake:
+      return "snake";
     case OpKind::kCount:
       break;
   }

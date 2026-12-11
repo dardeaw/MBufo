@@ -1,3 +1,4 @@
+#include "src/core/compute/npu/npu_host_act.hpp"
 #include "src/core/pooling_norm.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 
@@ -951,10 +952,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
         return false;
       }
       std::vector<float> out(g->v.size());
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-      for (std::size_t i = 0; i < out.size(); ++i) {
-        out[i] = GeluTanh(g->v[i]) * u->v[i];
-      }
+      GeGlu(g->v.data(), u->v.data(), out.data(), out.size());
       set(op.out, std::move(out), g->rows, g->cols);
       break;
     }

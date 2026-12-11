@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <utility>
 
+#include "src/core/compute/npu/npu_host_act.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 
@@ -715,8 +716,7 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
     }
     PoolFor(n_valid, [&](std::size_t r0, std::size_t r1) {
       for (std::size_t r = r0; r < r1; ++r)
-        for (std::size_t c = 0; c < F; ++c)
-          act_buf[r * F + c] = GeluTanh(gu_buf[r * 2 * F + c]) * gu_buf[r * 2 * F + F + c];
+        GeGlu(&gu_buf[r * 2 * F], &gu_buf[r * 2 * F + F], &act_buf[r * F], F);
     }, 8);
     if (!quant_engine_->Gemm(act_buf.data(), n_valid, L.down_quant,
                              down_raw.data(), nullptr, nullptr, error)) {
@@ -741,9 +741,7 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
       return false;
     }
     PoolFor(n_valid * cfg_.ple_dim, [&](std::size_t i0, std::size_t i1) {
-      for (std::size_t i = i0; i < i1; ++i) {
-        act_ple[i] = GeluTanh(ple_gate[i]) * pl_buf[i];
-      }
+      GeGlu(&ple_gate[i0], &pl_buf[i0], &act_ple[i0], i1 - i0);
     }, 4096);
     if (!quant_engine_->Gemm(act_ple.data(), n_valid, L.wpproj_quant,
                              y_ple.data(), nullptr, nullptr, error)) {
@@ -898,9 +896,7 @@ bool NpuEmbGemma2Runtime::Forward(std::span<const std::uint32_t> ids,
     MatMulF32TransposedB(h_final_f32, L.wpgate, n_valid, cfg_.ple_dim, H,
                          &ple_gate);
     act_ple.resize(n_valid * cfg_.ple_dim);
-    for (std::size_t i = 0; i < act_ple.size(); ++i) {
-      act_ple[i] = GeluTanh(ple_gate[i]) * pl_buf[i];
-    }
+    GeGlu(ple_gate.data(), pl_buf.data(), act_ple.data(), act_ple.size());
     MatMulF32TransposedB(act_ple, L.wpproj, n_valid, H, cfg_.ple_dim, &y_ple);
     RmsNormWeighted(y_ple, L.ple_post, n_valid, H, 1.0F, cfg_.rms_eps,
                     &y_ple_norm);

@@ -351,6 +351,70 @@ int main() {
     if (worst > 1e-5)
       ++failures;
   }
+  // GeGLU (tanh and exact) and Snake; sizes not a multiple of 16 hit the scalar tail
+  {
+    const std::size_t T = 6, C = 1030;
+    for (const bool exact : {false, true}) {
+      Table w;
+      OpPrepareContext pc{&rt, &w};
+      OpSpec spec{OpKind::kGeGlu, "gg", {"g", "u"}, {"y"}, {}, {{"exact", exact ? 1.0 : 0.0}}};
+      auto op = lib.Create(spec, Device::kHost);
+      if (!op || !op->Prepare(spec, pc, &err))
+        return 2;
+      Store st;
+      for (const char* nm : {"g", "u"}) {
+        NpuTensor& t = st.m[nm];
+        t.rows = T;
+        t.cols = C;
+        t.host.resize(T * C);
+        for (auto& v : t.host) v = nd(rng) * 3.0f;
+      }
+      OpRunContext rc{&st, {}};
+      if (!op->Run(spec, rc, &err))
+        return 2;
+      double worst = 0;
+      for (std::size_t i = 0; i < T * C; ++i) {
+        const double x = st.m["g"].host[i];
+        const double ge = exact ? 0.5 * x * (1 + std::erf(x / std::sqrt(2.0)))
+                                : 0.5 * x * (1 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+        worst = std::max(worst, std::fabs(ge * st.m["u"].host[i] - st.m["y"].host[i]));
+      }
+      std::printf("[ops] geglu exact=%d max abs diff %.2e\n", exact ? 1 : 0, worst);
+      if (worst > 1e-4)
+        ++failures;
+    }
+    const std::size_t SC = 100;
+    Table w;
+    w.t["a"].resize(SC);
+    w.t["b"].resize(SC);
+    for (auto& v : w.t["a"]) v = 0.5f * nd(rng);
+    for (auto& v : w.t["b"]) v = 0.5f * nd(rng);
+    OpSpec spec{OpKind::kSnake, "sn", {"x"}, {"y"}, {"a", "b"}, {}};
+    auto op = lib.Create(spec, Device::kHost);
+    OpPrepareContext pc{&rt, &w};
+    if (!op || !op->Prepare(spec, pc, &err))
+      return 2;
+    Store st;
+    NpuTensor& x = st.m["x"];
+    x.rows = 40;
+    x.cols = SC;
+    x.host.resize(x.rows * SC);
+    for (auto& v : x.host) v = nd(rng) * 40.0f;  // large arguments stress the range reduction
+    OpRunContext rc{&st, {}};
+    if (!op->Run(spec, rc, &err))
+      return 2;
+    double worst = 0;
+    for (std::size_t r = 0; r < x.rows; ++r)
+      for (std::size_t c = 0; c < SC; ++c) {
+        const double xv = x.host[r * SC + c];
+        const double sn = std::sin(xv * std::exp(double(w.t["a"][c])));
+        const double ref = xv + sn * sn / (std::exp(double(w.t["b"][c])) + 1e-9);
+        worst = std::max(worst, std::fabs(ref - st.m["y"].host[r * SC + c]) / (1.0 + std::fabs(ref)));
+      }
+    std::printf("[ops] snake max rel diff %.2e\n", worst);
+    if (worst > 1e-3)
+      ++failures;
+  }
   // Attention (16 heads x 64, bidirectional) on resident matrices against the
   // host reference.
   for (const std::size_t n :

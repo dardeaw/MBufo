@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/npu_host_act.hpp"
 #include "src/core/compute/npu/npu_host_conv1d.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
@@ -437,10 +438,7 @@ private:
       for (std::size_t r = b; r < e; ++r) {
         const float* p = &x[r * C];
         float* o = &(*y)[r * C];
-        for (std::size_t c = 0; c < C; ++c) {
-          const float sn = std::sin(p[c] * s.ea[c]);
-          o[c] = p[c] + sn * sn * s.ib[c];
-        }
+        SnakeRow(p, s.ea.data(), s.ib.data(), o, C);
       }
     }, 64);
     prof.snake_ms += Ms(t0);
