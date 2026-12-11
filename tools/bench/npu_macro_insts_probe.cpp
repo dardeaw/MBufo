@@ -51,6 +51,37 @@ static std::vector<std::uint32_t> Merge(const std::vector<std::vector<std::uint3
   return out;
 }
 
+/// Rewrites the argument index of every DDR-patch op (0x81) of a txn stream: idx -> map[idx], so that one op of a
+/// macro stream binds its A/B/C to its own BO slots. Op layouts (words): 0x00 write 6, 0x01 blockwrite
+/// (size at +3), 0x03 maskwrite 7 (size at +6), 0x80 TCT and 0x81 patch (size at +1); patch fields at +6 regaddr,
+/// +8 arg index, +10 arg plus.
+static std::vector<std::uint32_t> Remap(std::vector<std::uint32_t> w, const std::vector<std::uint32_t>& map,
+                                        int* patches = nullptr) {
+  std::size_t i = 4;
+  while (i < w.size()) {
+    const std::uint32_t op = w[i] & 0xff;
+    std::size_t n = 0;
+    if (op == 0) n = 6;
+    else if (op == 1) n = w[i + 3] / 4;
+    else if (op == 3) n = w[i + 6] / 4;
+    else if (op == 0x80 || op == 0x81) n = w[i + 1] / 4;
+    else {
+      std::fprintf(stderr, "remap: unknown op 0x%x at word %zu\n", op, i);
+      std::exit(3);
+    }
+    if (op == 0x81) {
+      if (w[i + 8] >= map.size()) {
+        std::fprintf(stderr, "remap: arg idx %u outside map\n", w[i + 8]);
+        std::exit(3);
+      }
+      w[i + 8] = map[w[i + 8]];
+      if (patches) ++*patches;
+    }
+    i += n;
+  }
+  return w;
+}
+
 int main(int argc, char** argv) {
   const std::string vdir = argc > 1 ? argv[1] : "/mnt/nvme-data/mbufo-models/npu-kernels/overlay_q8";
   NpuQuantGemmEngine eng;
@@ -175,6 +206,70 @@ int main(int argc, char** argv) {
     const double g = cosc([&](std::size_t i) { return double(FromBf(ref[i])); }, ref.size());
     std::printf("macro [silu,gemm] one dispatch: gemm output (last op) vs stand-alone cos=%.5f\n", g);
     if (!(g > 0.9999)) ++bad;
+  }
+  // ---- BO slot remapping: op1 = silu(A) -> C, op2 = mul(C, D) -> E in ONE stream; C never goes back to the host
+  {
+    auto d = s->AllocBo(kBig, &err);
+    auto e = s->AllocBo(kBig, &err);
+    std::vector<float> fd(kN);
+    auto* pd = d->map<std::uint16_t*>();
+    for (std::size_t i = 0; i < kBig / 2; ++i) {
+      const float v = nd(rng) * 0.5f + 1.0f;
+      pd[i] = ToBf(v);
+      if (i < kN) fd[i] = FromBf(pd[i]);
+    }
+    d->flush();
+    // slots: 0=A 1=B 2=C 3=D 4=E
+    int np = 0;
+    const auto m = Merge({Remap(W[idx("silu")], {0, 1, 2}, &np), Remap(W[idx("mul")], {2, 3, 4}, &np)});
+    if (!s->LoadIronKernelWords("macro_xbo", xcl, m, &err)) {
+      std::fprintf(stderr, "load xbo: %s\n", err.c_str());
+      return 1;
+    }
+    std::memset(e->map<void*>(), 0, kBig);
+    e->flush();
+    clearc();
+    if (!s->RunKernelChain({Step{"macro_xbo", {a.get(), b.get(), c.get(), d.get(), e.get()}}}, &err)) {
+      std::fprintf(stderr, "run xbo: %s\n", err.c_str());
+      return 1;
+    }
+    e->invalidate();
+    c->invalidate();
+    const auto* pe = e->map<const std::uint16_t*>();
+    const auto* pcc = c->map<const std::uint16_t*>();
+    double dot = 0, nr = 0, ng = 0, dot2 = 0, nr2 = 0, ng2 = 0;
+    for (std::size_t i = 0; i < kN; ++i) {
+      const double x = fa[i], sx = x / (1.0 + std::exp(-x));
+      const double r = sx * fd[i], g = FromBf(pe[i]);
+      dot += r * g; nr += r * r; ng += g * g;
+      const double g2 = FromBf(pcc[i]);
+      dot2 += sx * g2; nr2 += sx * sx; ng2 += g2 * g2;
+    }
+    std::printf("cross-BO macro [silu(A)->C, mul(C,D)->E] (%d patches remapped): E cos=%.5f, intermediate C cos=%.5f\n", np,
+                dot / std::sqrt(nr * ng), dot2 / std::sqrt(nr2 * ng2));
+    if (!(dot / std::sqrt(nr * ng) > 0.999)) ++bad;
+    // BO count limit: N chained ops, each with its own fresh output slot, one dispatch
+    for (int nops : {3, 5, 8, 12, 16}) {
+      std::vector<std::unique_ptr<hrx::ext::bo>> own;
+      std::vector<const hrx::bo*> bind{a.get(), b.get()};
+      std::vector<std::vector<std::uint32_t>> parts;
+      std::uint32_t prev = 0;
+      for (int k = 0; k < nops; ++k) {
+        own.push_back(s->AllocBo(kN * 2, &err));
+        bind.push_back(own.back().get());
+        const std::uint32_t out = static_cast<std::uint32_t>(bind.size() - 1);
+        parts.push_back(Remap(W[idx(k % 2 ? "mul" : "add")], {prev, 1, out}));
+        prev = out;
+      }
+      const std::string nm = "macro_lim" + std::to_string(nops);
+      if (!s->LoadIronKernelWords(nm, xcl, Merge(parts), &err)) {
+        std::printf("BO limit: %d ops / %zu BOs: load failed (%s)\n", nops, bind.size(), err.c_str());
+        break;
+      }
+      const bool ok = s->RunKernelChain({Step{nm, bind}}, &err);
+      std::printf("BO limit: %2d ops, %2zu BOs in one dispatch: %s\n", nops, bind.size(), ok ? "ok" : err.c_str());
+      if (!ok) break;
+    }
   }
   // ---- timing
   auto time_steps = [&](const char* label, const std::vector<Step>& steps, bool one_chain) {

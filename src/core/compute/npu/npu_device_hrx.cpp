@@ -4,6 +4,7 @@
 
 #include "src/core/compute/npu/npu_device_hrx.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -37,12 +38,40 @@ bool ReadBinaryBytes(const std::string& path, std::vector<std::uint8_t>* out,
   return true;
 }
 
+/// Rewrites the argument index of every DDR-patch op (0x81) of a txn instruction stream: idx -> map[idx]. Op sizes in
+/// words: 0x00 write 6, 0x01 blockwrite (bytes at +3), 0x03 maskwrite (bytes at +6), 0x80 TCT / 0x81 patch (bytes at
+/// +1); a patch keeps its argument index at +8. False when the stream has an op this does not know.
+bool RemapPatchArgs(std::vector<std::uint32_t>* w, const std::vector<std::uint32_t>& map) {
+  std::size_t i = 4;
+  while (i < w->size()) {
+    const std::uint32_t op = (*w)[i] & 0xffu;
+    std::size_t n = 0;
+    if (op == 0) n = 6;
+    else if (op == 1 && i + 3 < w->size()) n = (*w)[i + 3] / 4;
+    else if (op == 3 && i + 6 < w->size()) n = (*w)[i + 6] / 4;
+    else if ((op == 0x80 || op == 0x81) && i + 1 < w->size()) n = (*w)[i + 1] / 4;
+    if (n == 0 || i + n > w->size()) return false;
+    if (op == 0x81) {
+      if (n < 12 || (*w)[i + 8] >= map.size()) return false;
+      (*w)[i + 8] = map[(*w)[i + 8]];
+    }
+    i += n;
+  }
+  return true;
+}
+
 }  // namespace
 
 HrxSession::HrxSession(hrx::device dev, int index)
     : device_(std::move(dev)),
       mgr_(device_npu2, &device_, false),
-      index_(index) {}
+      index_(index) {
+  const char* m = std::getenv("MBUFO_NPU_MACRO");
+  const char* mf = std::getenv("MBUFO_NPU_MACRO_FFN");
+  macro_on_ = (m != nullptr && m[0] == '1') || (mf != nullptr && mf[0] == '1');
+  if (const char* mx = std::getenv("MBUFO_NPU_MACRO_MAX"))
+    macro_max_ = std::max<std::size_t>(2, static_cast<std::size_t>(std::atoi(mx)));
+}
 
 HrxSession::~HrxSession() {
   ClearIronKernels();
@@ -125,9 +154,16 @@ bool HrxSession::LoadIronKernelWords(const std::string& name,
       *error = "LoadIronKernel: empty name";
     return false;
   }
-  std::vector<std::uint8_t> xclbin_bytes;
-  if (!ReadBinaryBytes(xclbin_path, &xclbin_bytes, error))
-    return false;
+  // The overlay xclbin is shared by ~70 kernels and every macro stream: read each file once.
+  static std::unordered_map<std::string, std::vector<std::uint8_t>> xclbin_cache;
+  auto cached = xclbin_cache.find(xclbin_path);
+  if (cached == xclbin_cache.end()) {
+    std::vector<std::uint8_t> bytes;
+    if (!ReadBinaryBytes(xclbin_path, &bytes, error))
+      return false;
+    cached = xclbin_cache.emplace(xclbin_path, std::move(bytes)).first;
+  }
+  const std::vector<std::uint8_t>& xclbin_bytes = cached->second;
 
   try {
     std::uint32_t ord = 0;
@@ -141,6 +177,7 @@ bool HrxSession::LoadIronKernelWords(const std::string& name,
       return false;
     }
     iron_kernels_[name] = HrxExecutable(exe, ord);
+    iron_src_[name] = IronSrc{xclbin_path, words, name.rfind("macro#", 0) == 0};
     return true;
   } catch (const std::exception& e) {
     if (error != nullptr) {
@@ -153,11 +190,15 @@ bool HrxSession::LoadIronKernelWords(const std::string& name,
 void HrxSession::UnloadIronKernel(const std::string& name) {
   (void)FlushPending(nullptr);
   iron_kernels_.erase(name);
+  iron_src_.erase(name);
+  macro_cache_.clear();
 }
 
 void HrxSession::ClearIronKernels() {
   (void)FlushPending(nullptr);
   iron_kernels_.clear();
+  iron_src_.clear();
+  macro_cache_.clear();
 }
 
 bool HrxSession::HasIronKernel(const std::string& name) const {
@@ -189,6 +230,8 @@ std::unique_ptr<hrx::ext::bo> HrxSession::AllocBo(std::size_t bytes,
 }
 
 bool HrxSession::FlushPending(std::string* error) {
+  if (!EmitMacroBuffer(error))
+    return false;
   if (pending_.empty())
     return true;
   const auto t0 = std::chrono::steady_clock::now();
@@ -214,6 +257,8 @@ bool HrxSession::FlushPending(std::string* error) {
 }
 
 bool HrxSession::Kick(std::string* error) {
+  if (!EmitMacroBuffer(error))
+    return false;
   if (pending_.empty())
     return true;
   unflushed_ = 0;
@@ -263,6 +308,125 @@ bool HrxSession::RunKernelSync(const std::string& name,
   }
 }
 
+bool HrxSession::RecordRun(const std::string& name, const std::vector<hrx_buffer_ref_t>& binds,
+                           std::string* error) {
+  auto it = iron_kernels_.find(name);
+  if (it == iron_kernels_.end() || it->second.exe == nullptr) {
+    if (error != nullptr)
+      *error = "RecordRun: unknown kernel " + name;
+    return false;
+  }
+  hrx_executable_retain(it->second.exe);
+  hrx::run r(it->second.exe, it->second.ordinal);
+  r.binds_ = binds;
+  if (!r.record()) {
+    if (error != nullptr)
+      *error = "RecordRun: record failed for " + name;
+    return false;
+  }
+  pending_.push_back(std::move(r));
+  if (++unflushed_ >= 24) {
+    unflushed_ = 0;
+    if (hrx::hrx_report(hrx_stream_flush(hrx::rt().stream), "HrxSession deferred flush")) {
+      if (error != nullptr)
+        *error = "RecordRun: deferred flush failed";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HrxSession::EmitMacroBuffer(std::string* error) {
+  if (macro_buf_.empty())
+    return true;
+  std::vector<MacroStep> buf;
+  buf.swap(macro_buf_);
+  std::size_t i = 0;
+  while (i < buf.size()) {
+    // longest run starting at i from one xclbin that fits the slot budget
+    const std::string& xcl = iron_src_[buf[i].name].xclbin;
+    std::vector<hrx_buffer_ref_t> slots;
+    std::vector<std::vector<std::uint32_t>> maps;
+    std::size_t j = i;
+    for (; j < buf.size(); ++j) {
+      if (iron_src_[buf[j].name].xclbin != xcl)
+        break;
+      std::vector<std::uint32_t> m;
+      std::vector<hrx_buffer_ref_t> grown = slots;
+      for (const auto& b : buf[j].binds) {
+        std::size_t k = 0;
+        for (; k < grown.size(); ++k)
+          if (grown[k].buffer == b.buffer && grown[k].offset == b.offset && grown[k].length == b.length)
+            break;
+        if (k == grown.size())
+          grown.push_back(b);
+        m.push_back(static_cast<std::uint32_t>(k));
+      }
+      if (grown.size() > 28 && j > i)
+        break;
+      slots = std::move(grown);
+      maps.push_back(std::move(m));
+    }
+    const std::size_t n = j - i;
+    if (n < 2) {
+      if (!RecordRun(buf[i].name, buf[i].binds, error))
+        return false;
+      i += 1;
+      continue;
+    }
+    std::string key;
+    for (std::size_t q = 0; q < n; ++q) {
+      key += buf[i + q].name;
+      for (std::uint32_t m : maps[q])
+        key += "," + std::to_string(m);
+      key += ';';
+    }
+    auto hit = macro_cache_.find(key);
+    if (hit == macro_cache_.end()) {
+      std::vector<std::uint32_t> merged;
+      bool ok = true;
+      std::uint32_t ops = 0;
+      for (std::size_t q = 0; q < n && ok; ++q) {
+        std::vector<std::uint32_t> w = iron_src_[buf[i + q].name].words;
+        ok = w.size() > 4 && RemapPatchArgs(&w, maps[q]);
+        if (!ok)
+          break;
+        if (merged.empty())
+          merged.assign(w.begin(), w.begin() + 4);
+        ops += w[2];
+        merged.insert(merged.end(), w.begin() + 4, w.end());
+      }
+      std::string name = "macro#" + std::to_string(macro_seq_++);
+      if (ok) {
+        merged[2] = ops;
+        merged[3] = static_cast<std::uint32_t>(merged.size() * 4);
+        ok = LoadIronKernelWords(name, xcl, merged, nullptr);
+      }
+      if (!ok) {
+        macro_cache_[key] = "";  // do not retry; run the steps one by one
+      } else {
+        macro_cache_[key] = name;
+      }
+      hit = macro_cache_.find(key);
+    }
+    if (hit->second.empty()) {
+      for (std::size_t q = 0; q < n; ++q)
+        if (!RecordRun(buf[i + q].name, buf[i + q].binds, error))
+          return false;
+    } else {
+      ++macro_streams_;
+      macro_ops_ += n;
+      auto& pk = chain_stats_.per_kernel[hit->second];
+      ++pk.first;
+      chain_stats_.dispatches += 0;
+      if (!RecordRun(hit->second, slots, error))
+        return false;
+    }
+    i = j;
+  }
+  return true;
+}
+
 bool HrxSession::RunKernelChain(
     const std::vector<std::pair<std::string, std::vector<const hrx::bo*>>>&
         steps,
@@ -288,6 +452,27 @@ bool HrxSession::RunKernelChain(
         if (error != nullptr)
           *error = "RunKernelChain: unknown kernel " + name;
         return false;
+      }
+      if (defer_ok_ && macro_on_) {
+        const auto src = iron_src_.find(name);
+        if (src != iron_src_.end() && !src->second.macro) {
+          MacroStep ms;
+          ms.name = name;
+          for (const hrx::bo* b : bindings) {
+            if (b == nullptr) {
+              if (error != nullptr)
+                *error = "RunKernelChain: null BO binding in " + name;
+              return false;
+            }
+            ms.binds.push_back({b->handle(), b->bind_offset_, b->size()});
+          }
+          macro_buf_.push_back(std::move(ms));
+          if (macro_buf_.size() >= macro_max_ && !EmitMacroBuffer(error))
+            return false;
+          continue;
+        }
+        if (!EmitMacroBuffer(error))
+          return false;
       }
       hrx_executable_retain(it->second.exe);
       hrx::run r(it->second.exe, it->second.ordinal);

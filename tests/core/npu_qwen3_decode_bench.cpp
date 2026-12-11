@@ -72,6 +72,10 @@ int main(int argc, char** argv) {
       for (const auto& [kind, v] : by_kind)
         std::printf("   op %-12s %8.2f ms %5llu calls\n", kind.c_str(), v.first, (unsigned long long)v.second);
       const auto& cs = runtime.quant()->session()->chain_stats();
+      if (runtime.quant()->session()->macro_enabled())
+        std::printf("   macro streams: %llu carrying %llu ops (cumulative)\n",
+                    static_cast<unsigned long long>(runtime.quant()->session()->macro_streams()),
+                    static_cast<unsigned long long>(runtime.quant()->session()->macro_ops()));
       std::printf("   %llu chains, %llu dispatches, %llu kernel switches, %.0f ms waiting\n",
                   (unsigned long long)cs.chains, (unsigned long long)cs.dispatches, (unsigned long long)cs.transitions, cs.wall_ms);
       for (const auto& [name, v] : cs.per_kernel)
