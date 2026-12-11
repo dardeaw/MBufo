@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -146,6 +147,65 @@ EG_CLONES static float DotF(const float* __restrict a, const float* __restrict b
   return s;
 }
 
+#include <immintrin.h>
+// 4 query rows (qp[i], head_dim floats each) against keys K[tk * kd .. + head_dim], tk in [lo_all, hi_all):
+// P = softmax over each row's own window [lo[i], hi[i]) (zero elsewhere), ctx[i] = P V. P is a 4 x pstride scratch.
+__attribute__((target("avx512f"))) static void EgAttnBlockAvx512(
+    const float* const qp[4], const std::size_t lo[4], const std::size_t hi[4], std::size_t lo_all,
+    std::size_t hi_all, std::size_t nq, const float* K, const float* V, std::size_t kd, std::size_t d, float* P,
+    std::size_t pstride, float* ctx, std::size_t ctx_stride) {
+  // scores
+  for (std::size_t tk = lo_all; tk < hi_all; tk += 4) {
+    const float* kp[4];
+    for (std::size_t j = 0; j < 4; ++j) kp[j] = K + std::min(tk + j, hi_all - 1) * kd;
+    __m512 acc[4][4];
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j) acc[i][j] = _mm512_setzero_ps();
+    for (std::size_t c = 0; c < d; c += 16) {
+      __m512 qv[4], kv[4];
+      for (int i = 0; i < 4; ++i) qv[i] = _mm512_loadu_ps(qp[i] + c);
+      for (int j = 0; j < 4; ++j) kv[j] = _mm512_loadu_ps(kp[j] + c);
+      for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) acc[i][j] = _mm512_fmadd_ps(qv[i], kv[j], acc[i][j]);
+    }
+    for (std::size_t i = 0; i < 4; ++i)
+      for (std::size_t j = 0; j < 4 && tk + j < hi_all; ++j) P[i * pstride + tk + j] = _mm512_reduce_add_ps(acc[i][j]);
+  }
+  // softmax per row inside its window
+  for (std::size_t i = 0; i < 4; ++i) {
+    float* row = P + i * pstride;
+    float mx = -1.0e30F;
+    for (std::size_t tk = lo[i]; tk < hi[i]; ++tk) mx = std::max(mx, row[tk]);
+    float sum = 0.0F;
+    for (std::size_t tk = lo[i]; tk < hi[i]; ++tk) {
+      const float e = std::exp(row[tk] - mx);
+      row[tk] = e;
+      sum += e;
+    }
+    const float inv = sum > 0.0F ? 1.0F / sum : 0.0F;
+    for (std::size_t tk = lo_all; tk < lo[i]; ++tk) row[tk] = 0.0F;
+    for (std::size_t tk = lo[i]; tk < hi[i]; ++tk) row[tk] *= inv;
+    for (std::size_t tk = hi[i]; tk < hi_all; ++tk) row[tk] = 0.0F;
+  }
+  // context
+  for (std::size_t c = 0; c < d; c += 64) {
+    __m512 acc[4][4];
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j) acc[i][j] = _mm512_setzero_ps();
+    for (std::size_t tk = lo_all; tk < hi_all; ++tk) {
+      const float* vr = V + tk * kd + c;
+      __m512 vv[4];
+      for (int j = 0; j < 4; ++j) vv[j] = _mm512_loadu_ps(vr + 16 * j);
+      for (int i = 0; i < 4; ++i) {
+        const __m512 p = _mm512_set1_ps(P[i * pstride + tk]);
+        for (int j = 0; j < 4; ++j) acc[i][j] = _mm512_fmadd_ps(p, vv[j], acc[i][j]);
+      }
+    }
+    for (std::size_t i = 0; i < nq; ++i)
+      for (int j = 0; j < 4; ++j) _mm512_storeu_ps(ctx + i * ctx_stride + c + 16 * j, acc[i][j]);
+  }
+}
+
 void ApplyQkvPostAndBidirectionalAttn(
     const float* q_raw, const float* k_raw, const float* v_raw,
     std::span<const float> q_norm_w, std::span<const float> k_norm_w,
@@ -224,6 +284,39 @@ void ApplyQkvPostAndBidirectionalAttn(
 
   ctx_out->assign(n_valid * qd, 0.0F);
   const std::size_t group = n_heads / n_kv_heads;
+  // Blocked AVX-512 path: one task = (head, 4 query rows): scores for the 4 rows against all keys of the window
+  // (4x4 register tiles), softmax per row, then P V into the context. Runs on the same PoolFor pool as the rest of the
+  // host work (an OpenBLAS call here oversubscribed the cores and was slower than the scalar loops by default).
+  // MBUFO_EMB_ATTN_SCALAR=1 keeps the per-row dot-product loops below for A/B comparison.
+  static const bool scalar_attn = std::getenv("MBUFO_EMB_ATTN_SCALAR") != nullptr;
+  if (!scalar_attn && head_dim % 64u == 0 && n_valid >= 8 && __builtin_cpu_supports("avx512f")) {
+    const std::size_t nqb = (n_valid + 3u) / 4u;
+    PoolFor(n_heads * nqb, [&](std::size_t w0, std::size_t w1) {
+      std::vector<float> P(4 * n_valid);
+      for (std::size_t wi = w0; wi < w1; ++wi) {
+        const std::size_t h = wi / nqb;
+        const std::size_t t0 = (wi % nqb) * 4u;
+        const std::size_t kvh = h / group;
+        const std::size_t nq = std::min<std::size_t>(4u, n_valid - t0);
+        const float* qp[4];
+        std::size_t lo[4], hi[4];
+        std::size_t lo_all = n_valid, hi_all = 0;
+        for (std::size_t i = 0; i < 4; ++i) {
+          const std::size_t tq = t0 + std::min(i, nq - 1);
+          qp[i] = q_post.data() + tq * qd + h * head_dim;
+          lo[i] = (is_full || tq <= sliding_window) ? 0 : tq - sliding_window;
+          hi[i] = is_full ? n_valid : std::min(n_valid, tq + sliding_window + 1);
+          lo_all = std::min(lo_all, lo[i]);
+          hi_all = std::max(hi_all, hi[i]);
+        }
+        EgAttnBlockAvx512(qp, lo, hi, lo_all, hi_all, nq, k_post.data() + kvh * head_dim,
+                          v_post.data() + kvh * head_dim, kd, head_dim, P.data(), n_valid,
+                          ctx_out->data() + t0 * qd + h * head_dim, qd);
+      }
+    }, 1);
+    return;
+  }
+
   PoolFor(n_heads * n_valid, [&](std::size_t w0, std::size_t w1) {
   std::vector<float> scores(n_valid);
   for (std::size_t wi = w0; wi < w1; ++wi) {
@@ -654,11 +747,21 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
   const float ple_pre = 1.0F / std::sqrt(static_cast<float>(H));
 
   std::vector<float> qkv_buf, gu_buf, ple_all(n_valid * 24 * cfg_.ple_dim);
+  // MBUFO_EMB_PROF=1: wall time per section, summed over the 24 layers, printed once per call.
+  static const bool prof_on = std::getenv("MBUFO_EMB_PROF") != nullptr;
+  double prof[12] = {};
+  auto t_last = std::chrono::steady_clock::now();
+  auto tk = [&](int k) {
+    const auto n = std::chrono::steady_clock::now();
+    prof[k] += std::chrono::duration<double, std::milli>(n - t_last).count();
+    t_last = n;
+  };
   // The per-layer-input projection reads the SAME embeddings in every layer: one GEMM for all 24.
   if (!quant_engine_->Gemm(emb_f32.data(), n_valid, ple_all_quant_, ple_all.data(), nullptr, nullptr,
                            error)) {
     return false;
   }
+  tk(0);  // ple_all gemm
   for (std::size_t li = 0; li < 24; ++li) {
     const LayerResident& L = layers_[li];
     const bool full = L.is_full;
@@ -670,6 +773,7 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
 
     RmsNormWeighted(h_cur, L.in_norm_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &x_norm);
+    tk(1);  // host norm / residual
     q_raw.resize(n_valid * qd);
     k_raw.resize(n_valid * kd);
     v_raw.resize(n_valid * kd);
@@ -679,6 +783,7 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
                              nullptr, error)) {
       return false;
     }
+    tk(2);  // qkv gemm
     PoolFor(n_valid, [&](std::size_t r0, std::size_t r1) {
       for (std::size_t r = r0; r < r1; ++r) {
         const float* src = &qkv_buf[r * qkv_n];
@@ -688,16 +793,19 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
       }
     }, 16);
 
+    tk(1);
     ApplyQkvPostAndBidirectionalAttn(
         q_raw.data(), k_raw.data(), v_raw.data(), L.q_norm_f32, L.k_norm_f32,
         n_valid, cfg_.heads, kvh, d, theta, cfg_.rms_eps, full,
         cfg_.sliding_window, &ctx);
+    tk(full ? 4 : 3);  // attention incl. qk-norm/rope/v-norm: 3 = sliding layers, 4 = full layers
 
     o_raw.resize(n_valid * H);
     if (!quant_engine_->Gemm(ctx.data(), n_valid, L.o_quant, o_raw.data(),
                              nullptr, nullptr, error)) {
       return false;
     }
+    tk(5);  // o gemm
     RmsNormWeighted(o_raw, L.post_attn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &o_norm);
     h_mid.resize(n_valid * H);
@@ -709,19 +817,23 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
 
     RmsNormWeighted(h_mid, L.pre_ffn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &ffn_in);
+    tk(1);
     gu_buf.resize(n_valid * 2 * F);
     if (!quant_engine_->Gemm(ffn_in.data(), n_valid, L.gateup_quant, gu_buf.data(), nullptr,
                              nullptr, error)) {
       return false;
     }
+    tk(6);  // gate/up gemm
     PoolFor(n_valid, [&](std::size_t r0, std::size_t r1) {
       for (std::size_t r = r0; r < r1; ++r)
         GeGlu(&gu_buf[r * 2 * F], &gu_buf[r * 2 * F + F], &act_buf[r * F], F);
     }, 8);
+    tk(7);  // GeGLU (host)
     if (!quant_engine_->Gemm(act_buf.data(), n_valid, L.down_quant,
                              down_raw.data(), nullptr, nullptr, error)) {
       return false;
     }
+    tk(8);  // down gemm
     RmsNormWeighted(down_raw, L.post_ffn_f32, n_valid, H, 1.0F, cfg_.rms_eps,
                     &down_norm);
     PoolFor(n_valid * H, [&](std::size_t i0, std::size_t i1) {
@@ -730,28 +842,34 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
       }
     }, 4096);
 
+    tk(1);
     // Per-layer input block on NPU2 + layer_scalar.
     for (std::size_t r = 0; r < n_valid; ++r)
       std::copy(&ple_all[r * 24 * cfg_.ple_dim + li * cfg_.ple_dim],
                 &ple_all[r * 24 * cfg_.ple_dim + (li + 1) * cfg_.ple_dim], &g_buf[r * cfg_.ple_dim]);
     RmsNormWeighted(g_buf, ple_norm_f32_, n_valid, cfg_.ple_dim, ple_pre,
                     cfg_.rms_eps, &pl_buf);
+    tk(9);  // ple host prep (copy + norm)
     if (!quant_engine_->Gemm(h_cur.data(), n_valid, L.wpgate_quant,
                              ple_gate.data(), nullptr, nullptr, error)) {
       return false;
     }
+    tk(10);  // ple gate gemm
     PoolFor(n_valid * cfg_.ple_dim, [&](std::size_t i0, std::size_t i1) {
       GeGlu(&ple_gate[i0], &pl_buf[i0], &act_ple[i0], i1 - i0);
     }, 4096);
+    tk(9);
     if (!quant_engine_->Gemm(act_ple.data(), n_valid, L.wpproj_quant,
                              y_ple.data(), nullptr, nullptr, error)) {
       return false;
     }
+    tk(10);  // ple proj gemm
     RmsNormWeighted(y_ple, L.ple_post, n_valid, H, 1.0F, cfg_.rms_eps,
                     &y_ple_norm);
     for (std::size_t i = 0; i < n_valid * H; ++i) {
       h_cur[i] = (h_cur[i] + y_ple_norm[i]) * L.scalar;
     }
+    tk(9);
   }
 
   double pre_norm = 0.0;
@@ -760,6 +878,14 @@ bool NpuEmbGemma2Runtime::ForwardQuant(std::span<const std::uint32_t> ids,
                                &pre_norm)) {
     if (error != nullptr) *error = "NpuEmbGemma2Runtime: post-processing failed";
     return false;
+  }
+  if (prof_on) {
+    tk(11);
+    std::fprintf(stderr,
+                 "[emb-prof] n=%zu ple_all_gemm %.1f | gemm: qkv %.1f o %.1f gateup %.1f down %.1f ple_gate+proj %.1f | host: "
+                 "attn_sliding %.1f attn_full %.1f geglu %.1f norm+resid %.1f ple_host %.1f post %.1f\n",
+                 n_valid, prof[0], prof[2], prof[5], prof[6], prof[8], prof[10], prof[3], prof[4], prof[7], prof[1],
+                 prof[9], prof[11]);
   }
   if (prefill_ms != nullptr) {
     *prefill_ms = std::chrono::duration<double, std::milli>(
