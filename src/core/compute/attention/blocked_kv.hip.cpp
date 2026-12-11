@@ -124,7 +124,100 @@ __device__ float BlockMax(float v, float* shared) {
 // K and V rows go to `Codec` blocks with a real per-32-block scale (a per-head
 // scale is too coarse for post-RoPE K, where outliers collapse the small dims
 // to zero). q/gate are unchanged.
+// --- K4 Hadamard+sign rotation (MBUFO_KV_Q4_ROT) ---------------------------
+// Forward (quantize side): y = H32 * D * x per 32-element K block, D = fixed
+// sign mask. Inverse (read side): x = D * H32 * y / 32. H32 is the
+// unnormalized Sylvester Hadamard (its own inverse up to the factor 32).
+// A rotated block is flagged by negating its stored f16 scale: scales are
+// always positive otherwise, so every reader stays backward compatible and
+// the flag travels with the cache bytes.
+__device__ __forceinline__ float KvRotSign(std::uint32_t i) noexcept {
+  return ((0xA5A5F0F3u >> (i & 31u)) & 1u) != 0u ? -1.0f : 1.0f;
+}
+
+__device__ __forceinline__ void KvFwht32(float* v) noexcept {
+#pragma unroll
+  for (std::uint32_t len = 1; len < 32; len <<= 1) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < 32; i += 2 * len) {
+#pragma unroll
+      for (std::uint32_t j = 0; j < len; ++j) {
+        const float u = v[i + j];
+        const float w = v[i + j + len];
+        v[i + j] = u + w;
+        v[i + j + len] = u - w;
+      }
+    }
+  }
+}
+
+// Decide (mode 1 = always, 2 = adaptive peak/RMS > 3.5) and rotate in place.
+// Returns true when the block was rotated (caller negates the stored scale).
+__device__ __forceinline__ bool KvMaybeRotateBlock(float* v, std::uint32_t n,
+                                                   float amax, float sumsq,
+                                                   int mode) noexcept {
+  if (mode == 0 || n != 32 || amax == 0.0f)
+    return false;
+  if (mode == 2) {
+    const float rms = sqrtf(sumsq / 32.0f);
+    if (!(rms > 0.0f) || amax / rms <= 3.5f)
+      return false;
+  }
+#pragma unroll
+  for (std::uint32_t k = 0; k < 32; ++k)
+    v[k] *= KvRotSign(k);
+  KvFwht32(v);
+  return true;
+}
+
+// Inverse rotation where lane == element index within the block (warp-wide).
+__device__ __forceinline__ float KvInverseRotateWarp(float v,
+                                                     std::uint32_t lane) noexcept {
+#pragma unroll
+  for (std::uint32_t len = 1; len < 32; len <<= 1) {
+    const float other = XorLane(v, static_cast<int>(len));
+    v = (lane & len) == 0 ? v + other : other - v;
+  }
+  return v * (1.0f / 32.0f) * KvRotSign(lane);
+}
+
+// Inverse rotation where lane holds 8 consecutive elements of the block:
+// v[r] is position (lane&3)*8 + r. Stages len 1/2/4 stay in registers;
+// len 8/16 cross lanes (position bits 3/4 are lane bits 0/1). Every lane
+// in the wave must call this (callers gate with __ballot_sync).
+__device__ __forceinline__ void KvInverseRotate8(float* v,
+                                                 std::uint32_t lane) noexcept {
+#pragma unroll
+  for (std::uint32_t len = 1; len < 8; len <<= 1) {
+    float tmp[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      tmp[r] = v[r];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const float other = tmp[r ^ static_cast<int>(len)];
+      v[r] = (r & static_cast<int>(len)) == 0 ? tmp[r] + other : other - tmp[r];
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const float other = XorLane(v[r], 1);
+    v[r] = (lane & 1u) == 0 ? v[r] + other : other - v[r];
+  }
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const float other = XorLane(v[r], 2);
+    v[r] = (lane & 2u) == 0 ? v[r] + other : other - v[r];
+  }
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    const std::uint32_t pos = (lane & 3u) * 8u + static_cast<std::uint32_t>(r);
+    v[r] = v[r] * (1.0f / 32.0f) * KvRotSign(pos);
+  }
+}
+
 template<std::uint32_t kHeadsPerBlock, typename Codec>
+
 __global__ void PrepareAttentionKvKernel(
     const float* __restrict__ packed, std::uint32_t stride,
     const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
@@ -134,7 +227,7 @@ __global__ void PrepareAttentionKvKernel(
     std::uint32_t kv_heads, std::uint32_t d, std::uint32_t rotary,
     const std::uint32_t* start_pos, float theta, float eps, float k_range,
     float v_range, std::uint32_t k_block_bytes, std::uint32_t v_block_bytes,
-    const mbufo::models::qwen::vision::DeviceRope* rope) {
+    const mbufo::models::qwen::vision::DeviceRope* rope, int k_rotate_mode) {
   __shared__ float partial[kHeadsPerBlock][8];
   __shared__ float norm[kHeadsPerBlock][256];
   const std::uint32_t t = blockIdx.x, first = blockIdx.y * kHeadsPerBlock,
@@ -238,28 +331,44 @@ __global__ void PrepareAttentionKvKernel(
     for (std::uint32_t b = tid; b < head_blocks; b += blockDim.x) {
       const std::uint32_t base = b * 32;
       const std::uint32_t n = base + 32 <= d ? 32 : (base < d ? d - base : 0);
+      float vals[32] = {};
       float mx = 0.0f;
-      for (std::uint32_t k = 0; k < n; ++k)
-        mx = fmaxf(mx, fabsf(norm[j][base + k]));
-      const float sc = mx > 0.0f ? mx / k_range : 1.0f;
+      float sumsq = 0.0f;
+      for (std::uint32_t k = 0; k < n; ++k) {
+        const float v = norm[j][base + k];
+        vals[k] = v;
+        mx = fmaxf(mx, fabsf(v));
+        sumsq += v * v;
+      }
+      const bool rotated =
+          KvMaybeRotateBlock(vals, n, mx, sumsq, k_rotate_mode);
+      float sc_mx = mx;
+      if (rotated) {
+        sc_mx = 0.0f;
+#pragma unroll
+        for (std::uint32_t k = 0; k < 32; ++k)
+          sc_mx = fmaxf(sc_mx, fabsf(vals[k]));
+      }
+      const float sc = sc_mx > 0.0f ? sc_mx / k_range : 1.0f;
+      const float stored_sc = rotated ? -sc : sc;
       typename Codec::Elem* blk = out + std::size_t(b) * k_block_bytes;
       if (k_block_bytes == 18) {
         // Packed 4-bit keys: element 2e in the low nibble, 2e+1 in the high.
         const auto nibble = [&](std::uint32_t e) -> std::uint32_t {
           if (e >= n)
             return 0u;
-          return KvCodecQ4::EncodeNibble(norm[j][base + e] / sc);
+          return KvCodecQ4::EncodeNibble(vals[e] / sc);
         };
         for (std::uint32_t e = 0; e < 16; ++e) {
           blk[e] = static_cast<std::uint8_t>(nibble(e * 2) |
                                              (nibble(e * 2 + 1) << 4));
         }
-        blocked_kv::StoreScaleF16(blk + 16, sc);
+        blocked_kv::StoreScaleF16(blk + 16, stored_sc);
       } else {
         for (std::uint32_t k = 0; k < n; ++k) {
-          blk[k] = Codec::Encode(norm[j][base + k] / sc);
+          blk[k] = Codec::Encode(vals[k] / sc);
         }
-        blocked_kv::StoreScaleF16(blk + 32, sc);
+        blocked_kv::StoreScaleF16(blk + 32, stored_sc);
       }
     }
   }
@@ -334,7 +443,7 @@ __global__ void QuantizeKvRowsKernel(
     std::uint32_t src_head_stride, typename Codec::Elem* __restrict__ dst,
     std::uint32_t kv_width, std::uint32_t kv_heads, std::uint32_t d,
     std::uint32_t n_tokens, const std::uint32_t* start_pos, float range,
-    std::uint32_t block_bytes) {
+    std::uint32_t block_bytes, int rotate_mode) {
   const std::uint32_t t = blockIdx.x, h = blockIdx.y;
   const std::uint32_t tid = threadIdx.x;
   const float* row =
@@ -350,10 +459,25 @@ __global__ void QuantizeKvRowsKernel(
   for (std::uint32_t b = tid; b < head_blocks; b += blockDim.x) {
     const std::uint32_t base = b * 32;
     const std::uint32_t n = base + 32 <= d ? 32 : (base < d ? d - base : 0);
+    float vals[32] = {};
     float mx = 0.0f;
-    for (std::uint32_t k = 0; k < n; ++k)
-      mx = fmaxf(mx, fabsf(row[base + k]));
-    const float sc = mx > 0.0f ? mx / range : 1.0f;
+    float sumsq = 0.0f;
+    for (std::uint32_t k = 0; k < n; ++k) {
+      const float v = row[base + k];
+      vals[k] = v;
+      mx = fmaxf(mx, fabsf(v));
+      sumsq += v * v;
+    }
+    const bool rotated = KvMaybeRotateBlock(vals, n, mx, sumsq, rotate_mode);
+    float sc_mx = mx;
+    if (rotated) {
+      sc_mx = 0.0f;
+#pragma unroll
+      for (std::uint32_t k = 0; k < 32; ++k)
+        sc_mx = fmaxf(sc_mx, fabsf(vals[k]));
+    }
+    const float sc = sc_mx > 0.0f ? sc_mx / range : 1.0f;
+    const float stored_sc = rotated ? -sc : sc;
     typename Codec::Elem* blk = out + std::size_t(b) * block_bytes;
     if (block_bytes == 18) {
       // One lane owns the whole block, so both nibbles of each payload byte
@@ -361,18 +485,18 @@ __global__ void QuantizeKvRowsKernel(
       const auto nibble = [&](std::uint32_t e) -> std::uint32_t {
         if (e >= n)
           return 0u;
-        return KvCodecQ4::EncodeNibble(row[base + e] / sc);
+        return KvCodecQ4::EncodeNibble(vals[e] / sc);
       };
       for (std::uint32_t j = 0; j < 16; ++j) {
         blk[j] =
             static_cast<std::uint8_t>(nibble(j * 2) | (nibble(j * 2 + 1) << 4));
       }
-      blocked_kv::StoreScaleF16(blk + 16, sc);
+      blocked_kv::StoreScaleF16(blk + 16, stored_sc);
     } else {
       for (std::uint32_t k = 0; k < n; ++k) {
-        blk[k] = Codec::Encode(row[base + k] / sc);
+        blk[k] = Codec::Encode(vals[k] / sc);
       }
-      blocked_kv::StoreScaleF16(blk + 32, sc);
+      blocked_kv::StoreScaleF16(blk + 32, stored_sc);
     }
   }
 }
@@ -402,10 +526,16 @@ __global__ void DequantizeKvRowsKernel(
     const std::uint32_t byte = kbp[l / 2];
     const std::uint32_t nib = (byte >> (4 * (l & 1u))) & 0xFu;
     const int q = KvCodecQ4::DecodeNibble(nib);
-    dst_k[out_off] = __float2half(static_cast<float>(q) * sk);
+    float kval = static_cast<float>(q) * fabsf(sk);
+    if (sk < 0.0f)
+      kval = KvInverseRotateWarp(kval, l);
+    dst_k[out_off] = __float2half(kval);
   } else {
     const float sk = blocked_kv::LoadScaleF16(kb + 32);
-    dst_k[out_off] = __float2half(Codec::Decode(kb[l]) * sk);
+    float kval = Codec::Decode(kb[l]) * fabsf(sk);
+    if (sk < 0.0f)
+      kval = KvInverseRotateWarp(kval, l);
+    dst_k[out_off] = __float2half(kval);
   }
   const std::size_t v_blk_off =
       (std::size_t(r) * row_blocks + b) * v_block_bytes;
@@ -516,7 +646,7 @@ __global__ void AttentionKernelKv(
     const auto* elems = reinterpret_cast<const typename Codec::Elem*>(&packed);
 #pragma unroll
     for (std::uint32_t j = 0; j < 8; ++j) {
-      out8[j] = Codec::Decode(elems[j]) * sc;
+      out8[j] = Codec::Decode(elems[j]) * fabsf(sc);
     }
   };
   // Packed 4-bit values: a lane owns eight consecutive elements = four
@@ -549,7 +679,7 @@ __global__ void AttentionKernelKv(
     for (std::uint32_t j = 0; j < 8; ++j) {
       const std::uint32_t nib = (packed >> (4 * j)) & 0xFu;
       const int q = static_cast<int>(nib ^ 8u) - 8;  // sign-extend 4 bits
-      out8[j] = static_cast<float>(q) * sc;
+      out8[j] = static_cast<float>(q) * fabsf(sc);
     }
   };
   // Packed 4-bit keys: a lane owns eight consecutive elements = four payload
@@ -599,6 +729,18 @@ __global__ void AttentionKernelKv(
           const std::uint32_t ju = keys[(wave * 32) + k0 + b];
           float kv[8];
           unpack_v4(rows[b], ksc[b], kv);
+          if (__ballot_sync(0xFFFFFFFFFFFFFFFFull, ksc[b] < 0.0f) != 0u) {
+            float orig[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+              orig[r] = kv[r];
+            KvInverseRotate8(kv, lane);
+            if (ksc[b] >= 0.0f) {
+#pragma unroll
+              for (int r = 0; r < 8; ++r)
+                kv[r] = orig[r];
+            }
+          }
           float dot = qv[7] * kv[7];
           dot = fmaf(qv[3], kv[3], dot);
           dot = fmaf(qv[5], kv[5], dot);
@@ -627,6 +769,18 @@ __global__ void AttentionKernelKv(
           const std::uint32_t j = min(ju, n_kv - 1);
           float kv[8];
           unpack_blocked(rows[b], ksc[b], kv);
+          if (__ballot_sync(0xFFFFFFFFFFFFFFFFull, ksc[b] < 0.0f) != 0u) {
+            float orig[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+              orig[r] = kv[r];
+            KvInverseRotate8(kv, lane);
+            if (ksc[b] >= 0.0f) {
+#pragma unroll
+              for (int r = 0; r < 8; ++r)
+                kv[r] = orig[r];
+            }
+          }
           // The lane's eight products in the order fast-math has always
           // summed them, spelled out so the scores stay bitwise.
           float dot = qv[7] * kv[7];
@@ -884,7 +1038,8 @@ bool PrepareAttentionKv(const float* packed, std::uint32_t stride,
                         std::uint32_t d, std::uint32_t rotary_dim,
                         const std::uint32_t* start_pos, float theta, float eps,
                         hipStream_t stream,
-                        const mbufo::models::qwen::vision::DeviceRope* rope, bool prefill) {
+                        const mbufo::models::qwen::vision::DeviceRope* rope, bool prefill,
+                        int k_rotate_mode) {
   if (d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
       rotary_dim % 2 != 0 || kv_heads == 0 ||
       stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d) {
@@ -902,13 +1057,13 @@ bool PrepareAttentionKv(const float* packed, std::uint32_t stride,
                          dim3(kThreads), 0, stream, packed, stride, q_gamma,
                          k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
                          rotary_dim, start_pos, theta, eps, k_range, v_range,
-                         key_block_bytes, value_block_bytes, rope);
+                         key_block_bytes, value_block_bytes, rope, k_rotate_mode);
     else
       hipLaunchKernelGGL((PrepareAttentionKvKernel<4, Codec>), grid,
                          dim3(kThreads), 0, stream, packed, stride, q_gamma,
                          k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
                          rotary_dim, start_pos, theta, eps, k_range, v_range,
-                         key_block_bytes, value_block_bytes, rope);
+                         key_block_bytes, value_block_bytes, rope, k_rotate_mode);
   });
   if (const char* dump = std::getenv("MBUFO_KV_DUMP")) {
     // Offline audit hook: append the raw blocked K/V rows written by this call
@@ -972,7 +1127,8 @@ void QuantizeKvRows(const float* src, std::uint32_t src_tok_stride,
                     std::uint32_t kv_width, std::uint32_t kv_heads,
                     std::uint32_t d, std::uint32_t n_tokens, KvCodec codec,
                     float range, std::uint32_t block_bytes,
-                    const std::uint32_t* start_pos, hipStream_t stream) {
+                    const std::uint32_t* start_pos, hipStream_t stream,
+                    int rotate_mode) {
   if (n_tokens == 0 || kv_heads == 0 || d == 0)
     return;
   DispatchCodec(codec, [&](auto tag) {
@@ -980,7 +1136,7 @@ void QuantizeKvRows(const float* src, std::uint32_t src_tok_stride,
     hipLaunchKernelGGL((QuantizeKvRowsKernel<Codec>), dim3(n_tokens, kv_heads),
                        dim3(kThreads), 0, stream, src, src_tok_stride,
                        src_head_stride, dst, kv_width, kv_heads, d, n_tokens,
-                       start_pos, range, block_bytes);
+                       start_pos, range, block_bytes, rotate_mode);
   });
 }
 

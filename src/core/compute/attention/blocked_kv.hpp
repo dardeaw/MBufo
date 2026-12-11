@@ -66,7 +66,8 @@ bool PrepareAttentionKv(
     std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t kv_heads,
     std::uint32_t d, std::uint32_t rotary_dim, const std::uint32_t* start_pos,
     float theta, float eps, hipStream_t stream,
-    const mbufo::models::qwen::vision::DeviceRope* rope = nullptr, bool prefill = false);
+    const mbufo::models::qwen::vision::DeviceRope* rope = nullptr, bool prefill = false,
+    int k_rotate_mode = 0);
 
 /// Symmetric quantize of float rows into `codec` blocks (see .hip): 32 elements
 /// plus a per-32-block f16 scale. `codec` selects INT8 or E4M3 elements.
@@ -78,7 +79,8 @@ void QuantizeKvRows(const float* src, std::uint32_t src_tok_stride,
                     std::uint32_t kv_width, std::uint32_t kv_heads,
                     std::uint32_t d, std::uint32_t n_tokens, KvCodec codec,
                     float range, std::uint32_t block_bytes,
-                    const std::uint32_t* start_pos, hipStream_t stream);
+                    const std::uint32_t* start_pos, hipStream_t stream,
+                    int rotate_mode = 0);
 
 /// Dual-buffer blocked -> F16 (one launch for K+V staging). Keys decode from
 /// the 34-byte layout; `value_block_bytes` selects the value block layout

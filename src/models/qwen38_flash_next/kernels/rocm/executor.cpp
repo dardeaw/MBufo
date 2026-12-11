@@ -231,6 +231,26 @@ public:
   return KvKeyIs4Bit(format) ? 7.0F : KvCodecRange(KvCodecOf(format));
 }
 
+/// Hadamard+sign rotation of K blocks before 4-bit quantization
+/// (MBUFO_KV_Q4_ROT: "1" = rotate every block, "adaptive" = only blocks
+/// with peak/RMS > 3.5). Only meaningful together with MBUFO_KV_Q4.
+/// Rotated blocks carry a negated scale; readers that cannot honor the
+/// flag (in-place WMMA) are gated off in Attention() below.
+[[nodiscard]] int KvKeyRotateMode(KvFormat format) {
+  if (!KvKeyIs4Bit(format))
+    return 0;
+  const char* e = std::getenv("MBUFO_KV_Q4_ROT");
+  if (e == nullptr || e[0] == '\0' || e[0] == '0')
+    return 0;
+  const int mode = e[0] == 'a' || e[0] == 'A' ? 2 : 1;
+  static const bool logged = [&] {
+    std::fprintf(stderr, "[kv-rot] MBUFO_KV_Q4_ROT mode=%d\n", mode);
+    return true;
+  }();
+  (void)logged;
+  return mode;
+}
+
 /// Bytes of one 32-element key block: 18 when the 4-bit key grid is on
 /// (16 packed nibble bytes + f16 scale), else the 34-byte 8-bit block.
 [[nodiscard]] std::uint32_t KvKeyBlockBytes(KvFormat format) {
@@ -2955,7 +2975,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
             KvKeyBlockBytes(options_.kv_format),
             KvValueBlockBytes(options_.kv_format), n_tokens, c.num_heads,
             c.num_kv_heads, c.head_dim, c.rotary_dim, pos, c.rope_theta,
-            c.rms_eps, stream_, s.rope, prefill_phase);
+            c.rms_eps, stream_, s.rope, prefill_phase,
+            KvKeyRotateMode(options_.kv_format));
       } else {
         prepared = PrepareAttention(
             s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
@@ -2994,7 +3015,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                      c.num_kv_heads, c.head_dim, n_tokens,
                      rocm::KvCodecOf(options_.kv_format),
                      KvKeyRange(options_.kv_format),
-                     KvKeyBlockBytes(options_.kv_format), pos, stream_);
+                     KvKeyBlockBytes(options_.kv_format), pos, stream_,
+                     KvKeyRotateMode(options_.kv_format));
       QuantizeKvRows(s_.v, kv_row, c.head_dim, s.v_cache_kv, kv_row,
                      c.num_kv_heads, c.head_dim, n_tokens,
                      rocm::KvCodecOf(options_.kv_format),
@@ -3349,7 +3371,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         options_.kv_format == KvFormat::kQ8 && UseWmmaI8();
     const char* wmma_env = std::getenv("MBUFO_KV_WMMA");
     const bool wmma_enabled =
-        wmma_env != nullptr ? wmma_env[0] != '0' : q8_direct;
+        (wmma_env != nullptr ? wmma_env[0] != '0' : q8_direct) &&
+        KvKeyRotateMode(options_.kv_format) == 0;
     wmma_used = wmma_enabled && !split && wmma_kv(0, n_tokens, last_only);
     if (!wmma_used) {
       rocm::AttentionKv(s_.q, s.k_cache_kv, s.v_cache_kv, mask, mask_words_,

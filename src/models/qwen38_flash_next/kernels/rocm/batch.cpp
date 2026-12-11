@@ -34,6 +34,9 @@ namespace {
 // noise (see docs/MIXED_BATCH.md); any refusal falls back to legacy cores.
 bool UseMixedBatch() {
   static const bool on = [] {
+    const char* rot = std::getenv("MBUFO_KV_Q4_ROT");
+    if (rot != nullptr && rot[0] != '\0' && rot[0] != '0')
+      return false;  // rotated K blocks need flag-aware reads (scalar/staging)
     const char* e = std::getenv("MBUFO_MIXED_BATCH");
     return e == nullptr || e[0] != '0';
   }();
