@@ -25,7 +25,18 @@ public:
   /// kQ8 additionally rounds cached K/V through per-32-block int8 symmetric
   /// levels, emulating the blocked Q8 KV cache (offline drift studies only).
   /// kQ8p16 is the same with per-16-block granularity.
-  enum class Storage { kFloat32, kDecode, kQ8, kQ8p16 };
+  enum class Storage {
+      kFloat32,
+      kDecode,
+      kQ8,
+      kQ8p16,
+      // K4 without rotation (range=7).
+      kQ4,
+      // K4 with Hadamard+sign rotation before quantization.
+      kQ4Rotated,
+      // Adaptive K4: rotate only when peak/RMS > threshold (default 3.5).
+      kQ4Adaptive
+  };
   ReferenceModel(const ModelWeights& weights, NgramTable* ngram,
                  std::uint32_t max_context,
                  Storage storage = Storage::kFloat32);

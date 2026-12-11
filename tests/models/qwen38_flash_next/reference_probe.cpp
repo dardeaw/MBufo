@@ -87,6 +87,9 @@ int main(int argc, char** argv) {
   std::string dump_key_prefix;
   bool kv_q8 = false;
   bool kv_q8p16 = false;
+  bool kv_q4 = false;
+  bool kv_q4rot = false;
+  bool kv_q4adaptive = false;
   int generate = 0;
   std::uint32_t top = 5;
   bool tokenize_only = false;
@@ -109,6 +112,12 @@ int main(int argc, char** argv) {
       kv_q8 = true;
     } else if (arg == "--kv-q8p16") {
       kv_q8p16 = true;
+    } else if (arg == "--kv-q4") {
+      kv_q4 = true;
+    } else if (arg == "--kv-q4-rot") {
+      kv_q4rot = true;
+    } else if (arg == "--kv-q4-adaptive") {
+      kv_q4adaptive = true;
     } else if (arg == "--generate") {
       generate = std::atoi(next().c_str());
     } else if (arg == "--top") {
@@ -183,7 +192,10 @@ int main(int argc, char** argv) {
 
   q::ReferenceModel model(*weights, ngram.get(),
                           static_cast<std::uint32_t>(tokens.size()) + generate,
-                          kv_q8p16 ? q::ReferenceModel::Storage::kQ8p16
+                          kv_q4adaptive ? q::ReferenceModel::Storage::kQ4Adaptive
+                          : kv_q4rot  ? q::ReferenceModel::Storage::kQ4Rotated
+                          : kv_q4  ? q::ReferenceModel::Storage::kQ4
+                          : kv_q8p16 ? q::ReferenceModel::Storage::kQ8p16
                           : kv_q8  ? q::ReferenceModel::Storage::kQ8
                                    : q::ReferenceModel::Storage::kFloat32);
   std::vector<float> logits(c.vocab_size);

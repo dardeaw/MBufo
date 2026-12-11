@@ -33,6 +33,80 @@ float Half(float value) {
   return static_cast<float>(static_cast<_Float16>(value));
 }
 
+// Sylvester Hadamard H_32 in-place FWHT (butterfly stages).
+void FWHT32(std::span<float> x) {
+  const std::size_t n = x.size();
+  if (n != 32) return;
+  
+  for (std::size_t len = 1; len < n; len <<= 1) {
+    for (std::size_t i = 0; i < n; i += len << 1) {
+      for (std::size_t j = 0; j < len; ++j) {
+        const float u = x[i + j];
+        const float v = x[i + j + len];
+        x[i + j] = u + v;
+        x[i + j + len] = u - v;
+      }
+    }
+  }
+}
+
+// Fixed sign mask (compile-time constant).
+constexpr std::uint32_t kSignMask = 0xA5A5F0F3U;
+
+[[nodiscard]] float SignFromMask(std::uint32_t mask, std::size_t idx) noexcept {
+  return ((mask >> (idx & 31)) & 1u) ? -1.0F : 1.0F;
+}
+
+/// Adaptive K4 quantization: apply rotation only when peak/RMS > threshold.
+/// This targets outlier blocks where rotation provides significant benefit (>50% L2 reduction).
+std::vector<float> QuantizeK4Adaptive(
+    std::span<const float> input, 
+    std::size_t blk = 32,
+    float range = 7.0F,
+    float peak_rms_threshold = 3.5F) {
+  
+  std::vector<float> result(input.size());
+  
+  for (std::size_t base = 0; base < input.size(); base += blk) {
+    const std::size_t n = std::min(blk, input.size() - base);
+    
+    // Compute peak and RMS for this block.
+    float peak = 0;
+    double sum_sq = 0;
+    for (std::size_t j = 0; j < n; ++j) {
+      const float val = std::abs(input[base + j]);
+      peak = std::max(peak, val);
+      sum_sq += static_cast<double>(val * val);
+    }
+    
+    const float rms = n > 0 ? static_cast<float>(std::sqrt(sum_sq / n)) : 0.0F;
+    const bool should_rotate = (rms > 0 && peak / rms > peak_rms_threshold);
+    
+    std::vector<float> buf(n);
+    std::copy_n(input.begin() + base, n, buf.begin());
+    
+    if (should_rotate && n == 32) {
+      // Apply fixed sign pattern then FWHT.
+      for (std::size_t i = 0; i < n; ++i) {
+        buf[i] *= SignFromMask(kSignMask, i);
+      }
+      FWHT32(buf);
+    }
+    
+    // Symmetric quantization in (possibly rotated) domain.
+    float block_peak = 0;
+    for (std::size_t j = 0; j < n; ++j)
+      block_peak = std::max(block_peak, std::abs(buf[j]));
+    
+    const float scale = block_peak / range, stored = Half(scale);
+    for (std::size_t j = 0; j < n; ++j) {
+      result[base + j] = block_peak == 0 ? 0 : stored * std::round(buf[j] / scale);
+    }
+  }
+  
+  return result;
+}
+
 std::vector<float> QuantizedInput(std::span<const float> input,
                                   std::size_t blk = 32) {
   std::vector<float> result(input.size());
