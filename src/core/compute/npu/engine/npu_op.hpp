@@ -38,6 +38,8 @@ enum class OpKind : std::uint8_t {
   kSigmoid,
   kGroupNorm,
   kDepthwiseConv1d,
+  kGatedRmsNorm,
+  kAdaLnModulate,
   kCount
 };
 

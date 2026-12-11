@@ -18,6 +18,7 @@
 
 #include "src/core/compute/npu/npu_host_conv1d.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
+#include "src/core/compute/npu/npu_host_norm.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
@@ -575,18 +576,7 @@ class NpuD3 {
     prof.sub_scan_ms += Ms(ts_);
     const auto tg_ = Clock::now();
     // gated RMSNorm (plain weight) * silu(z)
-    D3ParFor(L, [&](std::size_t b, std::size_t e) {
-      for (std::size_t t = b; t < e; ++t)
-        for (std::size_t h = 0; h < lvh_; ++h) {
-          float* o = &core[t * val_dim_ + h * lvd_];
-          const float* z = &pz[t * NZ + conv_dim_ + h * lvd_];
-          double ss = 0;
-          for (std::size_t j = 0; j < lvd_; ++j) ss += double(o[j]) * o[j];
-          const float inv = 1.0F / std::sqrt(float(ss / lvd_) + eps_);
-          for (std::size_t j = 0; j < lvd_; ++j)
-            o[j] = ly.gnorm[j] * (o[j] * inv) * (z[j] / (1.0F + std::exp(-z[j])));
-        }
-    }, 4);
+    GatedRmsNorm(core.data(), val_dim_, &pz[conv_dim_], NZ, L, lvh_, lvd_, ly.gnorm.data(), eps_);
     prof.sub_gn_ms += Ms(tg_);
     prof.scan_ms += Ms(t0);
     return Linear(ly.out, core, L, out);

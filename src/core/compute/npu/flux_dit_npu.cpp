@@ -5,6 +5,7 @@
 // linears with [shift,scale,gate]x2 split, 4-axis adjacent-pair RoPE, raw
 // gates, single-block plain-SiLU MLP, AdaLayerNormContinuous norm_out.
 
+#include "src/core/compute/npu/npu_host_adaln.hpp"
 #include "src/core/compute/npu/flux_dit_npu.hpp"
 
 #include <cmath>
@@ -138,12 +139,8 @@ bool FluxDitNpu::DoubleBlock(std::vector<float>* img, std::vector<float>* txt,
   std::vector<float> in_img, in_txt;
   LayerNormRows(img->data(), Si, D, cfg_.eps, &in_img);
   LayerNormRows(txt->data(), St, D, cfg_.eps, &in_txt);
-  for (std::size_t t = 0; t < Si; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      in_img[t * D + c] = in_img[t * D + c] * (1.0F + isc[c]) + ish[c];
-  for (std::size_t t = 0; t < St; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      in_txt[t * D + c] = in_txt[t * D + c] * (1.0F + tsc[c]) + tsh[c];
+  AdaLnModulate(in_img.data(), Si, D, isc, ish);
+  AdaLnModulate(in_txt.data(), St, D, tsc, tsh);
 
   std::vector<float> qi, ki, vi, qt, kt, vt;
   if (!lin_.Run(p + "attn.to_q.weight", "", in_img, Si, D, D, &qi, npu_ms,
@@ -199,19 +196,13 @@ bool FluxDitNpu::DoubleBlock(std::vector<float>* img, std::vector<float>* txt,
                 error)) {
     return false;
   }
-  for (std::size_t t = 0; t < Si; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      (*img)[t * D + c] += imgate[c] * oi[t * D + c];
-  for (std::size_t t = 0; t < St; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      (*txt)[t * D + c] += tgate[c] * ot[t * D + c];
+  GatedResidualAdd(img->data(), oi.data(), Si, D, imgate, false);
+  GatedResidualAdd(txt->data(), ot.data(), St, D, tgate, false);
 
   // Image FFN (SwiGLU).
   std::vector<float> ffi;
   LayerNormRows(img->data(), Si, D, cfg_.eps, &ffi);
-  for (std::size_t t = 0; t < Si; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      ffi[t * D + c] = ffi[t * D + c] * (1.0F + fsc[c]) + fsh[c];
+  AdaLnModulate(ffi.data(), Si, D, fsc, fsh);
   std::vector<float> ffi_in, ffi_act(Si * 3 * D), ffi_out;
   if (!lin_.Run(p + "ff.linear_in.weight", "", ffi, Si, 6 * D, D, &ffi_in,
                 npu_ms, error)) {
@@ -226,16 +217,12 @@ bool FluxDitNpu::DoubleBlock(std::vector<float>* img, std::vector<float>* txt,
                 npu_ms, error)) {
     return false;
   }
-  for (std::size_t t = 0; t < Si; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      (*img)[t * D + c] += fgate[c] * ffi_out[t * D + c];
+  GatedResidualAdd(img->data(), ffi_out.data(), Si, D, fgate, false);
 
   // Text FFN (ff_context).
   std::vector<float> fft;
   LayerNormRows(txt->data(), St, D, cfg_.eps, &fft);
-  for (std::size_t t = 0; t < St; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      fft[t * D + c] = fft[t * D + c] * (1.0F + tfsc[c]) + tfsh[c];
+  AdaLnModulate(fft.data(), St, D, tfsc, tfsh);
   std::vector<float> fft_in, fft_act(St * 3 * D), fft_out;
   if (!lin_.Run(p + "ff_context.linear_in.weight", "", fft, St, 6 * D, D,
                 &fft_in, npu_ms, error)) {
@@ -250,9 +237,7 @@ bool FluxDitNpu::DoubleBlock(std::vector<float>* img, std::vector<float>* txt,
                 &fft_out, npu_ms, error)) {
     return false;
   }
-  for (std::size_t t = 0; t < St; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      (*txt)[t * D + c] += tfgate[c] * fft_out[t * D + c];
+  GatedResidualAdd(txt->data(), fft_out.data(), St, D, tfgate, false);
   return true;
 }
 
@@ -274,9 +259,7 @@ bool FluxDitNpu::SingleBlock(std::vector<float>* joint, std::size_t Sj,
   const float* gate = mod_sgl.data() + 2u * D;
   std::vector<float> s_in;
   LayerNormRows(joint->data(), Sj, D, cfg_.eps, &s_in);
-  for (std::size_t t = 0; t < Sj; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      s_in[t * D + c] = s_in[t * D + c] * (1.0F + scale[c]) + shift[c];
+  AdaLnModulate(s_in.data(), Sj, D, scale, shift);
   std::vector<float> qkv_mlp;
   if (!lin_.Run(p + "to_qkv_mlp_proj.weight", "", s_in, Sj, 9 * D, D, &qkv_mlp,
                 npu_ms, error)) {
@@ -319,9 +302,7 @@ bool FluxDitNpu::SingleBlock(std::vector<float>* joint, std::size_t Sj,
                 error)) {
     return false;
   }
-  for (std::size_t t = 0; t < Sj; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      (*joint)[t * D + c] += gate[c] * sout[t * D + c];
+  GatedResidualAdd(joint->data(), sout.data(), Sj, D, gate, false);
   return true;
 }
 
@@ -369,10 +350,7 @@ bool FluxDitNpu::VelocityHead(std::span<const float> img, std::size_t Si,
   // AdaLayerNormContinuous: chunk is (scale, shift), NOT (shift, scale).
   std::vector<float> n_img;
   LayerNormRows(img.data(), Si, D, cfg_.eps, &n_img);
-  for (std::size_t t = 0; t < Si; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      n_img[t * D + c] =
-          n_img[t * D + c] * (1.0F + nout_mod[c]) + nout_mod[D + c];
+  AdaLnModulate(n_img.data(), Si, D, nout_mod.data(), nout_mod.data() + D);
   return lin_.Run("proj_out.weight", "", n_img, Si, 128, D, v, npu_ms, error);
 }
 

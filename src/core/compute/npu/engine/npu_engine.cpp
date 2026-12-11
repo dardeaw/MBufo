@@ -49,6 +49,10 @@ const char* OpKindName(OpKind k) noexcept {
       return "group_norm";
     case OpKind::kDepthwiseConv1d:
       return "depthwise_conv1d";
+    case OpKind::kGatedRmsNorm:
+      return "gated_rms_norm";
+    case OpKind::kAdaLnModulate:
+      return "adaln_modulate";
     case OpKind::kCount:
       break;
   }

@@ -1,3 +1,4 @@
+#include "src/core/compute/npu/npu_host_adaln.hpp"
 #include "src/core/compute/npu/npu_host_conv1d.hpp"
 #include "src/core/compute/npu/npu_host_norm.hpp"
 #include "src/core/pooling_norm.hpp"
@@ -1278,6 +1279,69 @@ private:
   std::vector<float> wt_;
 };
 
+/// Gated RMSNorm: out = w * rmsnorm(x) * silu(z), per group of d = w.cols channels (heads =
+/// cols / d). Inputs x, z ([T, cols]); weight w[d]; attr eps. Shared with D3-Lite.
+class HostGatedRmsNorm final : public HostOp {
+public:
+  HostGatedRmsNorm() : HostOp(OpKind::kGatedRmsNorm) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = In(ctx, s, 0, e);
+    NpuTensor* z = In(ctx, s, 1, e);
+    if (x == nullptr || z == nullptr)
+      return false;
+    if (weights_.empty() || weights_[0].cols == 0 || x->cols % weights_[0].cols != 0 ||
+        z->rows != x->rows || z->cols != x->cols)
+      return Fail(e, "gated_rms_norm: shape mismatch");
+    const std::size_t d = weights_[0].cols;
+    std::vector<float> out = x->host;
+    GatedRmsNorm(out.data(), x->cols, z->host.data(), z->cols, x->rows, x->cols / d, d,
+                 weights_[0].data, static_cast<float>(s.Attr("eps", 1e-6)));
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = x->rows, cols = x->cols;
+    o->rows = rows;
+    o->cols = cols;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(out);
+    return true;
+  }
+};
+
+/// adaLN pieces on [T, D] tensors with per-channel (1 x D) vectors. attr mode 0: modulate,
+/// out = x * (1 + scale) [+ shift]; inputs x, scale[, shift]. mode 1: gated residual, out = h +
+/// g * y with g = gate or tanh(gate) (attr tanh); inputs h, y, gate. Shared by Z-Image and FLUX.
+class HostAdaLnModulate final : public HostOp {
+public:
+  HostAdaLnModulate() : HostOp(OpKind::kAdaLnModulate) {}
+  bool Run(const OpSpec& s, OpRunContext& ctx, std::string* e) override {
+    NpuTensor* x = In(ctx, s, 0, e);
+    NpuTensor* a = In(ctx, s, 1, e);
+    if (x == nullptr || a == nullptr)
+      return false;
+    const bool gated = s.Attr("mode", 0.0) != 0.0;
+    NpuTensor* b = s.in.size() > 2 ? In(ctx, s, 2, e) : nullptr;
+    const std::size_t D = x->cols;
+    std::vector<float> out = x->host;
+    if (!gated) {
+      if (a->host.size() != D || (b != nullptr && b->host.size() != D))
+        return Fail(e, "adaln_modulate: scale/shift must be 1 x D");
+      AdaLnModulate(out.data(), x->rows, D, a->host.data(), b != nullptr ? b->host.data() : nullptr);
+    } else {
+      if (b == nullptr || a->host.size() != x->host.size() || b->host.size() != D)
+        return Fail(e, "adaln_modulate: gated residual needs h, y, gate");
+      GatedResidualAdd(out.data(), a->host.data(), x->rows, D, b->host.data(), s.Attr("tanh", 0.0) != 0.0);
+    }
+    NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    const std::size_t rows = x->rows;
+    o->rows = rows;
+    o->cols = D;
+    o->where = Device::kHost;
+    o->device.reset();
+    o->host = std::move(out);
+    return true;
+  }
+};
+
 class HostAttention final : public HostOp {
 public:
   HostAttention() : HostOp(OpKind::kAttention) {}
@@ -1587,6 +1651,10 @@ void RegisterBuiltinOps(NpuOpLibrary* lib) {
   lib->Register(OpKind::kDepthwiseConv1d, Device::kHost, [](const OpSpec&) {
     return std::make_unique<HostDepthwiseConv1d>();
   });
+  lib->Register(OpKind::kGatedRmsNorm, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostGatedRmsNorm>(); });
+  lib->Register(OpKind::kAdaLnModulate, Device::kHost,
+                [](const OpSpec&) { return std::make_unique<HostAdaLnModulate>(); });
   lib->Register(OpKind::kResidual, Device::kHost,
                 [](const OpSpec&) { return std::make_unique<HostResidual>(); });
   lib->Register(OpKind::kAttention, Device::kNpu,

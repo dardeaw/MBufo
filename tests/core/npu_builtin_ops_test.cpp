@@ -267,6 +267,90 @@ int main() {
     if (worst > 1e-5)
       ++failures;
   }
+  // GatedRmsNorm (D3-Lite style: 4 heads x 128, plain weight, silu(z) gate); d=100 hits the scalar tail
+  {
+    for (const std::size_t d : {std::size_t{128}, std::size_t{100}}) {
+      const std::size_t T = 7, H = 4, cols = H * d;
+      Table w;
+      w.t["w"].resize(d);
+      for (auto& v : w.t["w"]) v = 1.0f + 0.2f * nd(rng);
+      OpSpec spec{OpKind::kGatedRmsNorm, "grn", {"x", "z"}, {"y"}, {"w"}, {{"eps", 1e-6}}};
+      auto op = lib.Create(spec, Device::kHost);
+      OpPrepareContext pc{&rt, &w};
+      if (!op || !op->Prepare(spec, pc, &err))
+        return 2;
+      Store st;
+      for (const char* nm : {"x", "z"}) {
+        NpuTensor& t = st.m[nm];
+        t.rows = T;
+        t.cols = cols;
+        t.host.resize(T * cols);
+        for (auto& v : t.host) v = nd(rng) * 1.5f;
+      }
+      const std::vector<float> xi = st.m["x"].host, zi = st.m["z"].host;
+      OpRunContext rc{&st, {}};
+      if (!op->Run(spec, rc, &err)) {
+        std::printf("grn run: %s\n", err.c_str());
+        return 2;
+      }
+      double worst = 0;
+      for (std::size_t t = 0; t < T; ++t)
+        for (std::size_t h = 0; h < H; ++h) {
+          double ss = 0;
+          for (std::size_t j = 0; j < d; ++j) ss += double(xi[t * cols + h * d + j]) * xi[t * cols + h * d + j];
+          const double inv = 1.0 / std::sqrt(ss / d + 1e-6);
+          for (std::size_t j = 0; j < d; ++j) {
+            const double zz = zi[t * cols + h * d + j];
+            const double ref = w.t["w"][j] * xi[t * cols + h * d + j] * inv * (zz / (1.0 + std::exp(-zz)));
+            worst = std::max(worst, std::fabs(ref - st.m["y"].host[t * cols + h * d + j]));
+          }
+        }
+      std::printf("[ops] gated_rms_norm d=%zu max abs diff %.2e\n", d, worst);
+      if (worst > 1e-4)
+        ++failures;
+    }
+  }
+  // adaLN modulation (scale+shift, scale only) and gated residual (raw gate, tanh gate); D=100
+  {
+    const std::size_t T = 9, D = 100;
+    Table w;
+    OpPrepareContext pc{&rt, &w};
+    Store st;
+    auto fill = [&](const char* nm, std::size_t r, float sc) {
+      NpuTensor& t = st.m[nm];
+      t.rows = r;
+      t.cols = D;
+      t.host.resize(r * D);
+      for (auto& v : t.host) v = nd(rng) * sc;
+    };
+    fill("x", T, 1.0f);
+    fill("y", T, 1.0f);
+    fill("sc", 1, 0.5f);
+    fill("sh", 1, 0.5f);
+    fill("g", 1, 1.0f);
+    OpRunContext rc{&st, {}};
+    auto run = [&](const OpSpec& spec) {
+      auto op = lib.Create(spec, Device::kHost);
+      return op && op->Prepare(spec, pc, &err) && op->Run(spec, rc, &err);
+    };
+    double worst = 0;
+    if (!run({OpKind::kAdaLnModulate, "m1", {"x", "sc", "sh"}, {"o1"}, {}, {{"mode", 0}}})) return 2;
+    if (!run({OpKind::kAdaLnModulate, "m2", {"x", "sc"}, {"o2"}, {}, {{"mode", 0}}})) return 2;
+    if (!run({OpKind::kAdaLnModulate, "m3", {"x", "y", "g"}, {"o3"}, {}, {{"mode", 1}, {"tanh", 0}}})) return 2;
+    if (!run({OpKind::kAdaLnModulate, "m4", {"x", "y", "g"}, {"o4"}, {}, {{"mode", 1}, {"tanh", 1}}})) return 2;
+    for (std::size_t t = 0; t < T; ++t)
+      for (std::size_t c = 0; c < D; ++c) {
+        const double x = st.m["x"].host[t * D + c], y = st.m["y"].host[t * D + c];
+        const double sc = st.m["sc"].host[c], sh = st.m["sh"].host[c], g = st.m["g"].host[c];
+        worst = std::max({worst, std::fabs(x * (1 + sc) + sh - st.m["o1"].host[t * D + c]),
+                          std::fabs(x * (1 + sc) - st.m["o2"].host[t * D + c]),
+                          std::fabs(x + g * y - st.m["o3"].host[t * D + c]),
+                          std::fabs(x + std::tanh(g) * y - st.m["o4"].host[t * D + c])});
+      }
+    std::printf("[ops] adaln_modulate (4 modes) max abs diff %.2e\n", worst);
+    if (worst > 1e-5)
+      ++failures;
+  }
   // Attention (16 heads x 64, bidirectional) on resident matrices against the
   // host reference.
   for (const std::size_t n :

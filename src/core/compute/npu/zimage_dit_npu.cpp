@@ -9,6 +9,7 @@
 // Unchanged: RMSNorms, mod chunk(4) layout, tanh gates, SwiGLU FFN,
 // no-mod refiner branch, t_scale=1000, [x, cap] order.
 
+#include "src/core/compute/npu/npu_host_adaln.hpp"
 #include "src/core/compute/npu/zimage_dit_npu.hpp"
 
 #include <cmath>
@@ -147,13 +148,7 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
   RmsNormRows(h->data(), an1_w.data(), seq, D, cfg_.eps, &x);
   dit::Prof().h_norm_ms += dit::ProfMs(_t); }
 { const auto _t=std::chrono::steady_clock::now();
-  if (mod != nullptr) {
-    ParFor(seq, [&](std::size_t t0, std::size_t t1) {
-      for (std::size_t t = t0; t < t1; ++t)
-        for (std::size_t c = 0; c < D; ++c)
-          x[t * D + c] *= (1.0F + mod[c]);
-    }, 16);
-  }
+  if (mod != nullptr) AdaLnModulate(x.data(), seq, D, mod, nullptr);
 
   dit::Prof().h_mod_ms += dit::ProfMs(_t); }  static std::vector<float> q, k, v;
   if (!lin_.Run(prefix + ".attention.to_q.weight", "", x, seq, D, D, &q, npu_ms,
@@ -192,25 +187,13 @@ kn.resize(seq * D);
   RmsNormRows(o.data(), an2_w.data(), seq, D, cfg_.eps, &on);
   dit::Prof().h_norm_ms += dit::ProfMs(_t); }
 { const auto _t=std::chrono::steady_clock::now();
-  ParFor(seq, [&](std::size_t t0, std::size_t t1) {
-    for (std::size_t t = t0; t < t1; ++t)
-      for (std::size_t c = 0; c < D; ++c) {
-        const float g = (mod != nullptr) ? std::tanh(mod[D + c]) : 1.0F;
-        (*h)[t * D + c] += g * on[t * D + c];
-      }
-  }, 16);
+  GatedResidualAdd(h->data(), on.data(), seq, D, mod != nullptr ? mod + D : nullptr, true);
   dit::Prof().h_gate_ms += dit::ProfMs(_t); }
 
   { const auto _t=std::chrono::steady_clock::now();
   RmsNormRows(h->data(), fn1_w.data(), seq, D, cfg_.eps, &x);
   dit::Prof().h_norm_ms += dit::ProfMs(_t); }
-  if (mod != nullptr) {
-    ParFor(seq, [&](std::size_t t0, std::size_t t1) {
-      for (std::size_t t = t0; t < t1; ++t)
-        for (std::size_t c = 0; c < D; ++c)
-          x[t * D + c] *= (1.0F + mod[2 * D + c]);
-    }, 16);
-  }
+  if (mod != nullptr) AdaLnModulate(x.data(), seq, D, mod + 2 * D, nullptr);
   static std::vector<float> w1, w3;
   if (!lin_.Run(prefix + ".feed_forward.w1.weight", "", x, seq, F, D, &w1,
                 npu_ms, error) ||
@@ -233,13 +216,7 @@ kn.resize(seq * D);
   RmsNormRows(w2.data(), fn2_w.data(), seq, D, cfg_.eps, &fn);
   dit::Prof().h_norm_ms += dit::ProfMs(_t); }
 { const auto _t=std::chrono::steady_clock::now();
-  ParFor(seq, [&](std::size_t t0, std::size_t t1) {
-    for (std::size_t t = t0; t < t1; ++t)
-      for (std::size_t c = 0; c < D; ++c) {
-        const float g = (mod != nullptr) ? std::tanh(mod[3 * D + c]) : 1.0F;
-        (*h)[t * D + c] += g * fn[t * D + c];
-      }
-  }, 16);
+  GatedResidualAdd(h->data(), fn.data(), seq, D, mod != nullptr ? mod + 3 * D : nullptr, true);
   dit::Prof().h_gate_ms += dit::ProfMs(_t); }
   return true;
 }
@@ -345,9 +322,7 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
   // FinalLayer: LayerNorm (no affine, eps 1e-6) + (1 + scale).
   std::vector<float> fn;
   LayerNormRows(img_out.data(), Si, D, cfg_.final_eps, &fn);
-  for (std::size_t t = 0; t < Si; ++t)
-    for (std::size_t c = 0; c < D; ++c)
-      fn[t * D + c] *= (1.0F + fmod[c]);
+  AdaLnModulate(fn.data(), Si, D, fmod.data(), nullptr);
   std::vector<float> v;
   if (!lin_.Run("all_final_layer.2-1.linear.weight",
                 "all_final_layer.2-1.linear.bias", fn, Si, 64, D, &v, npu_ms,
