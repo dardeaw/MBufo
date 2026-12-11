@@ -1138,31 +1138,41 @@
           "inkling2"
         ],
         "filename_patterns": [
-          "*Inkling-2-Mini*h6-lbf16*",
-          "*inkling-2-mini*h6-lbf16*"
+          "*Inkling-2-Mini*",
+          "*inkling-2-mini*"
         ]
       },
       "huggingface": {
-        "repo": "thinkingmachines/Inkling-2-Mini-GGUF",
+        "repo": "unsloth/Inkling-2-Mini-GGUF",
         "repos": [
-          "thinkingmachines/Inkling-2-Mini-GGUF"
+          "unsloth/Inkling-2-Mini-GGUF",
+          "ggml-org/Inkling-2-Mini-GGUF",
+          "AtomicChat/Inkling-2-Mini-GGUF"
         ],
-        "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini-GGUF",
-        "is_search_url": true
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF",
+        "is_search_url": false
       },
       "quant_formats": {
         "dense_attention": [
+          "UD-Q4_K_M",
+          "UD-Q4_K_XL",
+          "UD-Q8_K_XL",
+          "UD-Q3_K_XL",
+          "UD-Q2_K_XL",
+          "UD-IQ4_XS",
+          "UD-IQ3_XXS",
+          "UD-IQ2_XXS",
+          "UD-IQ1_S",
+          "UD-IQ1_M",
           "Q8_0",
-          "F16",
-          "BF16",
-          "F32"
+          "BF16"
         ],
         "routed_experts": [
           "Q5_K",
           "Q8_0",
           "NVFP4"
         ],
-        "recommended": "h6-lbf16-UD-Q4_K_M"
+        "recommended": "UD-Q4_K_M"
       },
       "supported_backends": [
         "gpu_hip"
@@ -1180,7 +1190,8 @@
         "/v1/completions"
       ],
       "status": "production",
-      "default_subdir": "inkling-2-mini"
+      "default_subdir": "inkling-2-mini",
+      "note": "thinkingmachines/Inkling-2-Mini-GGUF is gated (HTTP 401 unauthenticated); public mirrors: unsloth (primary), ggml-org, AtomicChat. The h6-lbf16 quant exists only in the gated repo; use UD-Q4_K_M instead. Base safetensors thinkingmachines/Inkling-2-Mini is public."
     },
     {
       "id": "qwen3-embedding-0.6b",
@@ -1626,9 +1637,21 @@
         ]
       },
       "huggingface": {
-        "repo": null,
-        "url": "https://huggingface.co/models?search=D3-Lite+%2F+Nano+%2F+Mini+%2F+Turbo+%2F+Ultra",
-        "is_search_url": true
+        "repo": "vllm-sr/d3-lite",
+        "repos": [
+          "vllm-sr/d3-lite",
+          "vllm-sr/d3-nano",
+          "vllm-sr/d3-mini",
+          "vllm-sr/d3-turbo",
+          "vllm-sr/d3-ultra",
+          "FastFlowLM/D3-Lite-NPU2",
+          "FastFlowLM/D3-Nano-NPU2",
+          "FastFlowLM/D3-Mini-NPU2",
+          "FastFlowLM/D3-Turbo-NPU2",
+          "FastFlowLM/D3-Ultra-NPU2"
+        ],
+        "url": "https://huggingface.co/vllm-sr/d3-lite",
+        "is_search_url": false
       },
       "quant_formats": {
         "dense_attention": [
@@ -1645,7 +1668,8 @@
         "/v1/systemone"
       ],
       "status": "served_via_router_proxy",
-      "default_subdir": "d3-decide"
+      "default_subdir": "d3-decide",
+      "note": "Canonical packages: vllm-sr/d3-{lite,nano,mini,turbo,ultra} (safetensors, matches local MODEL_MANIFEST repo_id vllm-sr/d3-lite). FastFlowLM/D3-*-NPU2 are the NPU2-native flm packages."
     },
     {
       "id": "whisper-v3-turbo",
@@ -1660,9 +1684,13 @@
         ]
       },
       "huggingface": {
-        "repo": null,
-        "url": "https://huggingface.co/models?search=Whisper-V3-Turbo",
-        "is_search_url": true
+        "repo": "ggerganov/whisper.cpp",
+        "repos": [
+          "ggerganov/whisper.cpp",
+          "openai/whisper-large-v3-turbo"
+        ],
+        "url": "https://huggingface.co/ggerganov/whisper.cpp/tree/main",
+        "is_search_url": false
       },
       "quant_formats": {
         "dense_attention": [
@@ -1679,7 +1707,8 @@
         "/v1/audio/transcriptions"
       ],
       "status": "served_via_router_proxy",
-      "default_subdir": "whisper-v3-turbo"
+      "default_subdir": "whisper-v3-turbo",
+      "note": "Download ggml-large-v3-turbo.bin from ggerganov/whisper.cpp into whisper-v3-turbo/ (the sidecar's hardcoded path). openai/whisper-large-v3-turbo is the safetensors original."
     },
     {
       "id": "flux2-klein-4b",
