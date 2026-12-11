@@ -1778,9 +1778,8 @@ void TestRepeatedHistoryDedup() {
     Expect(kept.size() == 4,
            "Argument key order does not disguise an identical repeat");
   }
-  {  // Characterization: a varying description label currently defeats
-     // dedup (the label is part of the signature). Clients that relabel
-     // attempts escape collapsing; the DSH-side blocker strips it instead.
+  {  // A varying description label is a harness label, not semantics:
+     // relabeled attempts no longer disguise an identical repeat.
     auto pair_with_args = [](std::vector<mbufo::json::Value>* messages,
                              const std::string& id,
                              const std::string& arguments) {
@@ -1805,8 +1804,9 @@ void TestRepeatedHistoryDedup() {
                    "{\"command\":\"echo hi\",\"description\":\"attempt 2\"}");
     add_msg(&messages, "user", "b");
     const auto kept = run(messages);
-    Expect(kept.size() == 6,
-           "Characterization: relabeled descriptions currently escape dedup");
+    Expect(kept.size() == 4 &&
+               kept[2].content.find("1 more time") != std::string::npos,
+           "Relabeled descriptions no longer disguise an identical repeat");
   }
   {  // A repeated SUBSET of a parallel batch is a different unit.
     auto add_parallel = [](std::vector<mbufo::json::Value>* messages,
@@ -1929,6 +1929,53 @@ void TestRepeatedHistoryDedup() {
                rendered->find("2 more time") != std::string::npos,
            "Rendered prompt keeps one intact pair plus the omission note");
   }
+{  // Period-2 cycle: A B A B collapses to one A B cycle plus note.
+  std::vector<mbufo::json::Value> messages;
+  add_msg(&messages, "user", "a");
+  add_pair(&messages, "c1", "echo x", "X");
+  add_pair(&messages, "c2", "echo y", "Y");
+  add_pair(&messages, "c3", "echo x", "X");
+  add_pair(&messages, "c4", "echo y", "Y");
+  add_msg(&messages, "user", "b");
+  const auto kept = run(messages);
+  Expect(kept.size() == 6 &&
+             kept[4].content.find("1 more time") != std::string::npos,
+         "Verbatim two-step cycle collapses to one cycle");
+}
+{  // A lone A B A is not yet a cycle and survives intact.
+  std::vector<mbufo::json::Value> messages;
+  add_msg(&messages, "user", "a");
+  add_pair(&messages, "c1", "echo x", "X");
+  add_pair(&messages, "c2", "echo y", "Y");
+  add_pair(&messages, "c3", "echo x", "X");
+  add_msg(&messages, "user", "b");
+  const auto kept = run(messages);
+  Expect(kept.size() == 8, "Incomplete two-step cycle is preserved");
+}
+{  // A two-step cycle whose second pass returns new results is progress.
+  std::vector<mbufo::json::Value> messages;
+  add_msg(&messages, "user", "a");
+  add_pair(&messages, "c1", "echo x", "X1");
+  add_pair(&messages, "c2", "echo y", "Y1");
+  add_pair(&messages, "c3", "echo x", "X2");
+  add_pair(&messages, "c4", "echo y", "Y2");
+  add_msg(&messages, "user", "b");
+  const auto kept = run(messages);
+  Expect(kept.size() == 10,
+         "Two-step cycle with changing results is preserved");
+}
+{  // Trailing-whitespace-only result differences still collapse.
+  std::vector<mbufo::json::Value> messages;
+  add_msg(&messages, "user", "a");
+  add_pair(&messages, "c1", "echo hi", "hi\n");
+  add_pair(&messages, "c2", "echo hi", "hi");
+  add_pair(&messages, "c3", "echo hi", "hi \n\n");
+  add_msg(&messages, "user", "b");
+  const auto kept = run(messages);
+  Expect(kept.size() == 4 &&
+             kept[2].content.find("2 more time") != std::string::npos,
+         "Trailing whitespace in results does not disguise a repeat");
+}
 }
 
 void TestCompleteToolDefinitionsReachTemplate() {

@@ -84,7 +84,9 @@ example with a repeated identical tool call in history (see below).
 When a request arrives whose history already contains a repetition loop —
 the same assistant tool call and its identical result repeated consecutively
 many times — the server collapses each such run to its first occurrence and
-appends a note to the kept tool result ("Repeated consecutively N more
+appends a note to the kept tool result (a verbatim two-step cycle,
+A-B-A-B, collapses the same way; signatures ignore per-call ids,
+argument key order, `description` labels, and trailing whitespace) ("Repeated consecutively N more
 time(s) ... omitted by the server to break a repetition loop"). This
 rewrites only the prompt the engine renders; the client's stored history is
 unchanged. Only *consecutive* exact repeats collapse (non-consecutive

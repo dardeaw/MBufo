@@ -433,7 +433,10 @@ bool ParseHistoricalFunction(const json::Value& function,
 // result repeated 2134 times consecutively). Collapsing each run to its
 // first unit, with a count note appended to that unit, removes the attractor
 // while keeping tool call/result pairing intact. Only CONSECUTIVE repeats
-// collapse: the same call at distant points may be legitimate. System and
+// collapse (including a verbatim two-step A-B-A-B cycle); the same call
+// at distant points may be legitimate. Signatures ignore per-call ids,
+// argument key order, description labels, and trailing whitespace.
+// System and
 // developer turns and image-bearing messages are never collapsed. A run
 // reaching the end of the history keeps its last unit so generation framing
 // is unchanged. Disable with MBUFO_DEDUP_REPEATED_HISTORY=0.
@@ -454,14 +457,22 @@ void AppendSignatureField(std::string_view field, std::string* signature) {
   signature->push_back('\x1f');
 }
 
+std::string_view TrimmedSignatureView(std::string_view text) {
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
+                           text.back() == '\r' || text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
 void AppendMessageSignature(const tokenization::ChatMessage& message,
                             std::string* signature) {
   AppendSignatureField(std::to_string(static_cast<int>(message.role)),
                        signature);
   AppendSignatureField(message.name, signature);
-  AppendSignatureField(message.content, signature);
+  AppendSignatureField(TrimmedSignatureView(message.content), signature);
   AppendSignatureField(message.framing_suffix, signature);
-  AppendSignatureField(message.thought, signature);
+  AppendSignatureField(TrimmedSignatureView(message.thought), signature);
   // Per-call ids are identity, not content, and argument order is not
   // semantic, so neither participates in the signature.
   std::vector<std::size_t> calls(message.tool_calls.size());
@@ -482,6 +493,10 @@ void AppendMessageSignature(const tokenization::ChatMessage& message,
     });
     for (const std::size_t arg_index : args) {
       const auto& argument = call.arguments[arg_index];
+      // A description argument is a harness label for the call, not its
+      // semantics; relabeling attempts must not disguise a repeat.
+      if (argument.name == "description")
+        continue;
       AppendSignatureField(argument.name, signature);
       AppendSignatureField(argument.value, signature);
       AppendSignatureField(argument.is_string ? "s" : "r", signature);
@@ -524,31 +539,78 @@ void CollapseConsecutiveRepeatedHistory(
   }
   std::vector<char> keep(units.size(), 1);
   bool removed_any = false;
-  for (std::size_t run_begin = 0; run_begin < units.size();) {
-    std::size_t run_end = run_begin + 1;
-    while (run_end < units.size() && units[run_end].collapsible &&
-           units[run_begin].collapsible &&
-           units[run_end].signature == units[run_begin].signature) {
-      ++run_end;
+  auto append_note = [&](std::size_t unit, std::size_t removed) {
+    history[units[unit].end - 1].content +=
+        "\n[Repeated consecutively " + std::to_string(removed) +
+        " more time(s) in the original history; the duplicates were "
+        "omitted by the server to break a repetition loop.]";
+  };
+  for (std::size_t begin = 0; begin < units.size();) {
+    if (!units[begin].collapsible) {
+      ++begin;
+      continue;
     }
-    const std::size_t run_length = run_end - run_begin;
-    if (run_length >= 2 && units[run_begin].collapsible) {
-      const bool at_end = run_end == units.size();
-      const std::size_t removed = at_end ? run_length - 2 : run_length - 1;
+    // Period 1: the same unit back to back.
+    std::size_t end = begin + 1;
+    while (end < units.size() && units[end].collapsible &&
+           units[end].signature == units[begin].signature) {
+      ++end;
+    }
+    if (end - begin >= 2) {
+      const bool at_end = end == units.size();
+      const std::size_t removed =
+          at_end ? (end - begin - 2) : (end - begin - 1);
       if (removed > 0) {
         removed_any = true;
-        for (std::size_t u = run_begin + 1; u < run_end; ++u) {
-          if (at_end && u == run_end - 1)
+        for (std::size_t u = begin + 1; u < end; ++u) {
+          if (at_end && u == end - 1)
             continue;
           keep[u] = 0;
         }
-        history[units[run_begin].end - 1].content +=
-            "\n[Repeated consecutively " + std::to_string(removed) +
-            " more time(s) in the original history; the duplicates were "
-            "omitted by the server to break a repetition loop.]";
+        append_note(begin, removed);
       }
+      begin = end;
+      continue;
     }
-    run_begin = run_end;
+    // Period 2: two distinct units alternating verbatim (A B A B ...).
+    // Requires at least two complete cycles; a lone A B A is preserved.
+    if (begin + 3 < units.size() && units[begin + 1].collapsible &&
+        units[begin + 2].collapsible && units[begin + 3].collapsible &&
+        units[begin].signature != units[begin + 1].signature &&
+        units[begin + 2].signature == units[begin].signature &&
+        units[begin + 3].signature == units[begin + 1].signature) {
+      std::size_t cycle_end = begin + 4;
+      while (cycle_end + 1 < units.size() && units[cycle_end].collapsible &&
+             units[cycle_end + 1].collapsible &&
+             units[cycle_end].signature == units[begin].signature &&
+             units[cycle_end + 1].signature == units[begin + 1].signature) {
+        cycle_end += 2;
+      }
+      const bool partial = cycle_end < units.size() &&
+                           units[cycle_end].collapsible &&
+                           units[cycle_end].signature == units[begin].signature;
+      const std::size_t segment_end = cycle_end + (partial ? 1 : 0);
+      const bool at_end = segment_end == units.size();
+      const std::size_t cycles = (segment_end - begin) / 2;
+      std::size_t keep_from = segment_end;
+      if (at_end && cycles >= 2) {
+        keep_from = segment_end - (partial ? 1 : 2);
+      } else if (partial) {
+        keep_from = segment_end - 1;
+      }
+      const std::size_t removed_cycles =
+          cycles - 1 - (at_end && cycles >= 2 ? 1 : 0);
+      if (removed_cycles > 0) {
+        removed_any = true;
+        for (std::size_t u = begin + 2; u < keep_from; ++u) {
+          keep[u] = 0;
+        }
+        append_note(begin + 1, removed_cycles);
+      }
+      begin = segment_end;
+      continue;
+    }
+    ++begin;
   }
   if (!removed_any)
     return;
