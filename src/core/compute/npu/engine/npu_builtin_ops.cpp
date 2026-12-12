@@ -491,8 +491,7 @@ public:
                 : nullptr;
     pf_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 64 &&
           heads_ == 16 && kv == heads_ && s.Attr("causal") == 0.0 &&
-          sess_->HasIronKernel("pf_p64") && sess_->HasIronKernel("pf_p512") &&
-          std::getenv("MBUFO_NPU_NO_OVL_PF") == nullptr;
+          sess_->HasIronKernel("pf_p64") && sess_->HasIronKernel("pf_p512");
     // head_dim 128, 16 q / 8 kv heads (Qwen3 encoders), causal or not, up to
     // 256 tokens (variants pg_p*, 16-key objects)
     pg_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 128 &&
@@ -500,8 +499,7 @@ public:
            (heads_ == 32 && std::getenv("MBUFO_NPU_PH") != nullptr)) &&
           kv == 8 &&
           sess_->HasIronKernel(heads_ == 16 ? "pg_p64" : "ph0_p64") &&
-          sess_->HasIronKernel(heads_ == 16 ? "pg_p256b" : "ph1_p256b") &&
-          std::getenv("MBUFO_NPU_NO_OVL_PF") == nullptr;
+          sess_->HasIronKernel(heads_ == 16 ? "pg_p256b" : "ph1_p256b");
     if (pf_ || pg_) {
       arena_ = sess_->AllocBo(kPfBytes, e);
       zero_ = sess_->AllocBo(NpuDeviceMatrix::kBlockBytes, e);
@@ -686,8 +684,7 @@ public:
     sess_ = rt_->quant() != nullptr ? rt_->quant()->session() : nullptr;
     ovl_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 128 &&
            kv_ == 8 && heads_ == 16 && max_ctx_ <= kOvlTok &&
-           sess_->HasIronKernel("attn_p256") &&
-           std::getenv("MBUFO_NPU_NO_OVL_ATTN") == nullptr;
+           sess_->HasIronKernel("attn_p256");
     if (ovl_) {
       if (!rt_->gemm()->Allocate(2 * kOvlTok, kv_ * d_, &kv_buf_, e))
         return false;
@@ -715,10 +712,9 @@ public:
     // Decode on the overlay appends K/V and carries the context length on the
     // device (m64 adds), so nothing has to be finished first. Everything else
     // copies K/V on the host: wait for what is enqueued.
-    static const bool no_dev_kv = std::getenv("MBUFO_NPU_NO_DEV_KV") != nullptr;
     // (the length word goes through a bf16 add: the carrier sets bit 14 so it
     // is a normal number, the overlay attention kernel masks it off)
-    const bool dev_kv = ovl_ && rows == 1 && pos0 > 0 && !no_dev_kv &&
+    const bool dev_kv = ovl_ && rows == 1 && pos0 > 0 &&
                         g.Deferring() && g.HasDeviceAppend() && pos0 + 64 <= kOvlTok &&
                         qm->cols_pad == 2048 &&
                         km->cols_pad == NpuDeviceMatrix::kColSlice &&

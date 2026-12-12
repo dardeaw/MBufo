@@ -1,6 +1,6 @@
 # PP-OCRv5 (NPU + CPU)
 
-Status: validated through test drivers (`npu_ppocr_eval`, `npu_paddle_graph_run`); not yet a `mbufo serve` model.
+Status: validated through test drivers (`npu_ppocr_eval`, `npu_paddle_graph_run`).
 
 - Weights: PaddlePaddle PP-OCRv5 det + rec, exported once to `graph.json` + safetensors by `src/core/compute/npu/assets/e35_paddle_pir_export.py`.
 - Engine: `NpuPpOcr` (`engine/npu_ppocr.*`) on `PaddleGraphRunner` (`engine/npu_paddle_graph.*`), NHWC internally.

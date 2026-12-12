@@ -504,8 +504,7 @@ bool NpuDeviceGemm::Run(const NpuDeviceMatrix& a, const QuantWeightMatrix& w,
       w.mode == NpuQuantMode::kQ8Bfp16 &&
       (residual == nullptr ||
        (residual->bo != nullptr && residual->cols_pad == w.Np &&
-        residual->rows_pad >= a.rows_pad)) &&
-      std::getenv("MBUFO_NPU_NO_LONGK") == nullptr) {
+        residual->rows_pad >= a.rows_pad))) {
     return RunLongKPath(a, w, c, npu_ms, error, residual, bias);
   }
   if (!w.blocks.empty() && w.blocks[0].device() == nullptr) {
@@ -1018,8 +1017,7 @@ bool NpuDeviceGemm::RunSumPath(const NpuDeviceMatrix& a,
   // K > 4 blocks on the overlay: one composite k<S>_pitch4 dispatch per chunk
   // of up to 4 K blocks instead of one dispatch per K block
   bool chunked = kb_count > 4 && !w.k_chunks.empty() && fam.rows == 64 &&
-                 fam.mode == NpuQuantMode::kQ8Bfp16 &&
-                 std::getenv("MBUFO_NPU_NO_LONGK") == nullptr;
+                 fam.mode == NpuQuantMode::kQ8Bfp16;
   for (std::size_t j = 0; chunked && j < w.k_chunks.size(); ++j) {
     const auto& kc = w.k_chunks[j];
     chunked = kc.s == 1 ||

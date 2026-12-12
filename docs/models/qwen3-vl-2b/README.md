@@ -1,6 +1,6 @@
 # Qwen3-VL-2B (NPU + CPU)
 
-Status: end-to-end validated through `npu_vlm_run`; not yet a `mbufo serve` model.
+Status: end-to-end validated through `npu_vlm_run`.
 
 - Vision: 24-block ViT (patch 16, temporal 2, interpolated position embedding, 2D rotary, merger plus three DeepStack mergers at layers 5/11/17) on the graph runner; NPU attention from 600 tokens.
 - Language: Qwen3 (2048/6144, 16/8 heads, head_dim 128, 28 layers, qk-norm, tied, bf16 source weights) on the NPU Q8 decoder with caller-built interleaved M-RoPE tables and DeepStack injection after layers 5/11/17.

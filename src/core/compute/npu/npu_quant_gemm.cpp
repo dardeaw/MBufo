@@ -117,11 +117,6 @@ inline void EncodeBfp16Block8(const float vals[8],
 constexpr double kBlock1024Us = 60.0;
 constexpr double kBlock256Us = 22.0;
 
-[[nodiscard]] bool PipelineDisabled() noexcept {
-  static const bool off = std::getenv("MBUFO_NPU_NO_GEMM_PIPE") != nullptr;
-  return off;
-}
-
 [[nodiscard]] double ScheduleCostUs(std::size_t K, std::size_t N) noexcept {
   const std::size_t k1024 = (K / 1024u) * 1024u;
   const std::size_t n1024 = (N / 1024u) * 1024u;
@@ -534,7 +529,7 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
   // only in their instruction streams (e39_gemv4_kv.py). MBUFO_NPU_NO_GEMV_KSCALE=1 keeps the Stage 53 K = 1024 kernel.
   gemv_kv_ = false;
   gv_smax_ = 4;
-  gv_adapt_ = std::getenv("MBUFO_NPU_NO_GEMV_ADAPT") == nullptr && std::getenv("MBUFO_NPU_NO_GEMV_MERGE") == nullptr;
+  gv_adapt_ = std::getenv("MBUFO_NPU_NO_GEMV_ADAPT") == nullptr;
   gv_trace_on_ = std::getenv("MBUFO_NPU_GEMV_TRACE") != nullptr;
   if (const char* km = std::getenv("MBUFO_NPU_GEMV_KMAX")) {
     const int v = std::atoi(km);
@@ -715,8 +710,7 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
   std::vector<std::pair<std::size_t, std::size_t>> kplan;  // (kb0, s)
   std::size_t kc_bytes = 0;
   if (overlay_ && w->mode == NpuQuantMode::kQ8Bfp16 && !w->blocks.empty() &&
-      w->Kp % 1024 == 0 && w->Np % 1024 == 0 &&
-      std::getenv("MBUFO_NPU_NO_LONGK") == nullptr) {
+      w->Kp % 1024 == 0 && w->Np % 1024 == 0) {
     bool all = true;
     for (const auto& blk : w->blocks)
       all = all && blk.block_dim == 1024u;
@@ -738,8 +732,7 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
   // add fallbacks and several graph tests need the per-block views), so the
   // default keeps both copies.
   const bool composite_only =
-      lk_s != 0 && std::getenv("MBUFO_NPU_LONGK_ONLY") != nullptr &&
-      std::getenv("MBUFO_NPU_NO_LONGK") == nullptr;
+      lk_s != 0 && std::getenv("MBUFO_NPU_LONGK_ONLY") != nullptr;
   w->arena = session_->AllocBo(
       (composite_only ? 0 : total) + lk_bytes * lk_count + kc_bytes, error);
   if (!w->arena)
@@ -1499,8 +1492,7 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     // weights, so nothing is staged while a dispatch runs): while the device
     // works on unit u the host converts the activations of the next chunk and
     // accumulates the result of unit u-1.
-    bool pipelined = a_bo1 != nullptr && c_bo1 != nullptr &&
-                     !PipelineDisabled();
+    bool pipelined = a_bo1 != nullptr && c_bo1 != nullptr;
     for (const QuantWeightBlock* b : blks)
       if (b->device() == nullptr) {
         pipelined = false;

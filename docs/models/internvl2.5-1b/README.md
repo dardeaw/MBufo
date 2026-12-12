@@ -1,6 +1,6 @@
 # InternVL2.5-1B (NPU + CPU)
 
-Status: end-to-end validated through `npu_vlm_run`; not yet a `mbufo serve` model.
+Status: end-to-end validated through `npu_vlm_run`.
 
 - Weights: `OpenGVLab/InternVL2_5-1B` (original format; no `-HF` repo exists). `e36_hf_vit_export.py` maps it onto the transformers layout.
 - Vision: InternViT-300M, 448 px, 1025 tokens, pixel shuffle 0.5, run on the graph runner.

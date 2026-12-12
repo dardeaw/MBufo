@@ -3,6 +3,25 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.46.1 (2026-12-12) - NPU vision models, K4 key rotation, switch cleanup
+
+### K4V4 KV cache with adaptive key rotation (kernel work by muse)
+- **Adaptive Hadamard + sign rotation for 4-bit keys** in the GPU engine, with peak/RMS threshold detection so only blocks that need it are rotated. The inverse rotation runs inside the WMMA prefill kernel (fused into `load_k`, over a compact list of rotated blocks), and mixed-batch stays enabled under K4 rotation through a staging route.
+- **`mbufo serve` now defaults the KV cache quantization to K4V4 (q4).**
+
+### Tokenization and tools
+- Exact-match memo wired into `EncodeRendered` (per-tokenizer cache), `TokenIdMemoCache` and `TokenIdPrefixCache` for prefix reuse in the Qwen flash-next text runner.
+- Disk eviction policy simulation tool; experiment notes updated.
+
+### NPU + CPU heterogeneous vision models
+- **New engine pieces**: `PaddleGraphRunner` (graph.json + safetensors, NHWC, NPU flash attention for long sequences), `NpuPpOcr` (PP-OCRv5 det + rec), `VlmLanguageModel` on the Qwen3 NPU decoder (qkv bias, optional qk-norm, external M-RoPE tables, DeepStack injection, zero-padding to multiples of 256), host conv, export scripts and eval drivers.
+- **Verified against transformers fp32 / Paddle** (details in `docs/models/`): SigLIP base and so400m retrieval identical to torch (so400m 132.5 s -> 80.9 s per 100 images with NPU attention); Qwen3-VL-2B 50/50 identical token streams; InternVL2.5-1B 39/50 identical streams with the same counting and choice scores; GOT-OCR2 8/10 pages identical, CER 8.98% vs 9.10%; PP-OCRv5 recognition CER 1.63% vs 1.49% (Paddle).
+- Limits: InternVL is single 448 px tile only, greedy decoding only, GOT SAM attention and PP-OCR convolutions run on the host.
+- New model cards: PP-OCRv5, SigLIP, InternVL2.5-1B, GOT-OCR2, Qwen3-VL-2B.
+
+### Cleanup
+- **Removed finished A/B probe switches**: `MBUFO_NPU_NO_DEFER` (and `MBUFO_NPU_DEFER`), `MBUFO_NPU_NO_DEV_KV`, `MBUFO_NPU_NO_OVL_ATTN`, `MBUFO_NPU_NO_OVL_PF`, `MBUFO_NPU_NO_GEMM_PIPE`, `MBUFO_NPU_NO_LONGK`, `MBUFO_NPU_NO_GEMV_MERGE`. The optimized paths they guarded are the only paths now. Still available: `NO_OVERLAY`, the GEMV family (`NO_GEMV`, `NO_GEMV4`, `NO_GEMV_KSCALE`, `NO_GEMV_ADAPT`) and `NO_WIDE_NEW`, which are still being tuned. Checked with `npu_builtin_ops_test`, `npu_thinker_decode_test`, `npu_conv2d_test`, `npu_device_gemm_test`, `npu_engine_contract_test`.
+
 ## v0.46.0 (2026-12-11) - NPU + CPU heterogeneous compute
 
 Headline: MBufo now runs each model component on whichever of the XDNA2 NPU or the CPU is faster, instead of forcing everything onto one. The NPU keeps what it wins (encoders, prefill, long inputs, big GEMMs) and the CPU takes what it wins (single-token decode GEMVs, short inputs, vocoder), chosen by measurement. Includes everything that was in the untagged v0.45.11 (`reasoning_options` on `/v1/models`, below).

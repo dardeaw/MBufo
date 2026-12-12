@@ -1,6 +1,6 @@
 # SigLIP (NPU + CPU)
 
-Status: vision tower validated through test drivers; not yet a `mbufo serve` model. The text tower used for retrieval checks ran in torch.
+Status: vision tower validated through test drivers. The text tower used for retrieval checks ran in torch.
 
 - Weights: `siglip-base` and `siglip-so400m`, exported by `assets/e36_hf_vit_export.py siglip`.
 - Engine: `PaddleGraphRunner`; NPU flash attention for long sequences (head_dim 72 is padded to 128 with a pre-scaled q).

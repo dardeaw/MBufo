@@ -1,6 +1,6 @@
 # GOT-OCR2 (NPU + CPU)
 
-Status: end-to-end validated through `npu_vlm_run`; not yet a `mbufo serve` model.
+Status: end-to-end validated through `npu_vlm_run`.
 
 - Weights: `got-ocr2-hf`. Vision: SAM ViTDet encoder at 1024 px (window 14 with padding, global attention at layers 2/5/8/11, decomposed relative position) plus conv projector.
 - Language: Qwen2 (hidden 1024, 16 heads and 16 KV heads, 24 layers, tied embeddings, vocab 151860) on the NPU Q8 decoder.
