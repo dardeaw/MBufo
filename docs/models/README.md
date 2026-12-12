@@ -15,6 +15,11 @@ are downloaded separately and are not part of the runtime package.
 | Qwen3-TTS 12Hz 1.7B | BF16 safetensors; text/reference audio to speech | [Voice modes](qwen3-tts/README.md) |
 | Qwen-Image-2.1 | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1/README.md) |
 | MiniMax H3 FL2VA | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3/README.md) |
+| PP-OCRv5 (NPU) | Paddle det + rec exported to safetensors; image to text | [Status and results](ppocrv5/README.md) |
+| SigLIP base / so400m (NPU) | HF safetensors; image embeddings | [Status and results](siglip/README.md) |
+| InternVL2.5-1B (NPU) | Original-format safetensors; text/images | [Status and results](internvl2.5-1b/README.md) |
+| GOT-OCR2 (NPU) | HF safetensors; document image to text | [Status and results](got-ocr2/README.md) |
+| Qwen3-VL-2B (NPU) | bf16 safetensors; text/images | [Status and results](qwen3-vl-2b/README.md) |
 
 Each model folder contains:
 
