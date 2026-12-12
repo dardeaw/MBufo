@@ -549,12 +549,23 @@ __global__ void ConvertQ6KToQ80Kernel(const std::uint8_t* __restrict__ src,
 
 void ConvertQ6KToQ80(const void* q6k_dev, void* q80_dev, std::size_t n_elems,
                     hipStream_t stream) {
-  const std::size_t n_blocks = n_elems / 256ULL;
-  if (n_blocks == 0) return;
-  hipLaunchKernelGGL(ConvertQ6KToQ80Kernel, dim3(static_cast<unsigned>(n_blocks)),
-                     dim3(256), 0, stream,
-                     static_cast<const std::uint8_t*>(q6k_dev),
-                     static_cast<std::uint8_t*>(q80_dev));
+  // Chunked grid: a single dim3 grid is capped at 2^31-1 blocks, and more
+  // importantly one giant launch serializes poorly on gfx1151. Split into
+  // <=2^20-block chunks (256M elements each) with pointer offsets.
+  const std::size_t total_blocks = n_elems / 256ULL;
+  if (total_blocks == 0) return;
+  const auto* src = static_cast<const std::uint8_t*>(q6k_dev);
+  auto* dst = static_cast<std::uint8_t*>(q80_dev);
+  const std::size_t kBlocksPerLaunch = 1u << 20;
+  for (std::size_t done = 0; done < total_blocks;) {
+    const std::size_t nblk = total_blocks - done < kBlocksPerLaunch
+                                 ? total_blocks - done
+                                 : kBlocksPerLaunch;
+    hipLaunchKernelGGL(ConvertQ6KToQ80Kernel, dim3(static_cast<unsigned>(nblk)),
+                       dim3(256), 0, stream,
+                       src + done * 210ULL, dst + done * 8ULL * 34ULL);
+    done += nblk;
+  }
 }
 
 __global__ void FillSlotTilesKernel(const std::int32_t* __restrict__ ids,

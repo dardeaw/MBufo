@@ -115,6 +115,16 @@ bool MirrorTensor(TensorRef& t,
     return false;
   }
   if (t.empty()) return true;
+  // Per-tensor progress for large routed experts: tail layers of
+  // laguna-s stall for minutes inside a single mirror, so log entry with
+  // shape/type to pinpoint the slow tensor class.
+  if (t.size_bytes >= (256ull << 20)) {
+    std::fprintf(stderr,
+                 "[laguna] mirror start type=%d rows=%zu cols=%zu depth=%zu bytes=%zu\n",
+                 static_cast<int>(t.type), t.rows, t.cols, t.depth,
+                 t.size_bytes);
+    std::fflush(stderr);
+  }
   // Convert Q6_K routed expert-down weights to Q8_0 on GPU so
   // LaunchDecodeMoeKQuant & RoutedF16Gemm handle every MoE layer uniformly.
   void* mapped_dev = ResolveRegisteredDevice(t.data, regions);
@@ -139,7 +149,14 @@ bool MirrorTensor(TensorRef& t,
         return false;
       }
       kernels::ConvertQ6KToQ80(q6k_src, dev, elems, nullptr);
-      // No per-tensor sync here either; UploadWeights syncs once at the end.
+      // Sync per converted tensor: queueing ~282 large converts and syncing
+      // once at the end stalls at the tail sync (observed >3min at layer
+      // 40+). Per-tensor sync bounds the wait to one conversion.
+      if (!Check(hipStreamSynchronize(nullptr), error_msg, "q6k->q80 convert")) {
+        if (q6k_tmp != nullptr) (void)hipFree(q6k_tmp);
+        (void)hipFree(dev);
+        return false;
+      }
       if (q6k_tmp != nullptr) (void)hipFree(q6k_tmp);
       t.device = dev;
       t.type = core::GgmlType::kQ8_0;
@@ -157,10 +174,43 @@ bool MirrorTensor(TensorRef& t,
   if (!Check(hipMalloc(&dev, t.size_bytes), error_msg, "weight mirror alloc")) {
     return false;
   }
-  if (!Check(hipMemcpy(dev, t.data, t.size_bytes, hipMemcpyHostToDevice),
-             error_msg, "weight mirror copy")) {
-    (void)hipFree(dev);
-    return false;
+  {
+    // Chunked async copy: a single synchronous hipMemcpy of a multi-hundred-
+    // MiB mmap tensor stalls on per-page faults and cannot observe cancel
+    // until it finishes. 32MiB chunks with a cancel check between chunks
+    // keep load responsive (and cancellable) without changing semantics;
+    // one sync at the end of the tensor publishes the copy.
+    constexpr std::size_t kChunkBytes = 32ull << 20;
+    auto* dst = static_cast<std::uint8_t*>(dev);
+    const auto* src = static_cast<const std::uint8_t*>(t.data);
+    std::size_t off = 0;
+    bool cancelled_mid = false;
+    while (off < t.size_bytes) {
+      if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+        cancelled_mid = true;
+        break;
+      }
+      const std::size_t n = t.size_bytes - off < kChunkBytes
+                                ? t.size_bytes - off
+                                : kChunkBytes;
+      if (!Check(hipMemcpyAsync(dst + off, src + off, n,
+                                hipMemcpyHostToDevice, nullptr),
+                 error_msg, "weight mirror copy")) {
+        (void)hipFree(dev);
+        return false;
+      }
+      off += n;
+    }
+    if (cancelled_mid || (cancel != nullptr && cancel->load(std::memory_order_relaxed))) {
+      (void)hipStreamSynchronize(nullptr);
+      (void)hipFree(dev);
+      if (error_msg != nullptr && error_msg->empty()) *error_msg = "load cancelled";
+      return false;
+    }
+    if (!Check(hipStreamSynchronize(nullptr), error_msg, "weight mirror copy")) {
+      (void)hipFree(dev);
+      return false;
+    }
   }
   DropMappedPages(t.data, t.size_bytes);
   t.device = dev;
@@ -241,9 +291,13 @@ bool UploadWeights(ModelWeights& w,
     return false;
   }
   // Single sync for every queued BF16->F16 / Q6K->Q8_0 conversion.
+  std::fprintf(stderr, "[laguna] uploading weights: syncing conversions\n");
+  std::fflush(stderr);
   if (!Check(hipStreamSynchronize(nullptr), error_msg, "weight convert")) {
     return false;
   }
+  std::fprintf(stderr, "[laguna] uploading weights: done\n");
+  std::fflush(stderr);
   return true;
 }
 
@@ -321,9 +375,13 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   m->weights_ = std::make_unique<ModelWeights>(std::move(*weights));
   m->tokenizer_ = std::move(tokenizer);
 
-  std::size_t total_reg_bytes = 0;
-  for (const auto& reg : m->reader_->GetMappedRegions()) total_reg_bytes += reg.size;
-  if (total_reg_bytes <= (32ULL << 30))
+  // Register each mapped region whole (one registration per shard region,
+  // matching the reader's native layout). The old total<=32GiB gate skipped
+  // registration entirely for laguna-s (68GiB across 2 shards), forcing
+  // every tensor through slow pageable hipMemcpy and making tail layers
+  // appear hung for minutes. Sub-chunking a region breaks device-pointer
+  // arithmetic at chunk boundaries (GPU page fault on first chat), so
+  // register whole regions only.
   for (const auto& reg : m->reader_->GetMappedRegions()) {
     void* host_copy = mmap(nullptr, reg.size, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
