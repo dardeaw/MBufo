@@ -3,10 +3,8 @@
 // Included from ds4_rocm.hip.cpp before more specialized modules; these helpers are
 // intentionally kept static in the single translation unit.
 
-__global__ static void fill_f32_kernel(float *x, uint64_t n, float v) {
-    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = v;
-}
+// fill_f32_kernel is defined in ds4_rocm_runtime.hip.hpp (included before
+// this file) so its stub is registered before any launch site.
 
 __global__ static void embed_token_hc_kernel(float *out, const unsigned short *w, uint32_t token, uint32_t n_embd, uint32_t n_hc) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;

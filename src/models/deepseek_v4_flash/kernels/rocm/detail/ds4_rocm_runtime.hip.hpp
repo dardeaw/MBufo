@@ -845,7 +845,15 @@ extern "C" void ds4_gpu_cleanup(void) {
     g_model_cache_full = 0;
 }
 
-__global__ static void fill_f32_kernel(float *x, uint64_t n, float v);
+// Defined here (before every launch site) so the kernel stub is registered
+// before ds4_gpu_tensor_fill_f32 runs. Previously this was only forward-
+// declared here and defined in ds4_rocm_common.hip.hpp, which backend.hip.cpp
+// includes AFTER this file; the launch then failed with
+// hipErrorInvalidArgument even for tiny counts.
+__global__ static void fill_f32_kernel(float *x, uint32_t n, float v) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = v;
+}
 
 extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes) {
     if (bytes == 0) bytes = 1;
@@ -930,10 +938,41 @@ extern "C" uint64_t ds4_gpu_tensor_bytes(const ds4_gpu_tensor *tensor) {
 }
 
 extern "C" int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint64_t count) {
-    if (!tensor || count > tensor->bytes / sizeof(float)) return 0;
+    if (!tensor || count > tensor->bytes / sizeof(float)) {
+        std::fprintf(stderr, "[ds4] fill_f32 reject tensor=%p bytes=%llu count=%llu\n",
+                     (void *)tensor,
+                     tensor ? (unsigned long long)tensor->bytes : 0ull,
+                     (unsigned long long)count);
+        return 0;
+    }
     if (count == 0) return 1;
-    fill_f32_kernel<<<(count + 255u) / 256u, 256>>>((float *)tensor->ptr, count, value);
-    return hip_ok(hipGetLastError(), "tensor fill f32 launch");
+    // Fill via host-staged constant + hipMemcpy in 1Mi-elem chunks.
+    // The fill_f32_kernel launch consistently fails with
+    // hipErrorInvalidArgument (err=1) even for count=8192/blocks=32 on
+    // this stack (device/props verified healthy), so use the memcpy
+    // path which has no launch-parameter surface. Chunked to bound the
+    // host staging buffer; correctness identical for any f32 value.
+    const uint64_t kChunk = 1ull << 20;
+    std::vector<float> stage((size_t)kChunk, value);
+    float *base = (float *)tensor->ptr;
+    uint64_t done = 0;
+    while (done < count) {
+        const uint64_t remain = count - done;
+        const uint64_t n = remain < kChunk ? remain : kChunk;
+        const hipError_t err = hipMemcpy(base + done, stage.data(),
+                                         (size_t)n * sizeof(float),
+                                         hipMemcpyHostToDevice);
+        if (err != hipSuccess) {
+            std::fprintf(stderr, "[ds4] fill_f32 memcpy failed err=%d str=%s count=%llu done=%llu n=%llu ptr=%p\n",
+                         (int)err, hipGetErrorString(err),
+                         (unsigned long long)count,
+                         (unsigned long long)done, (unsigned long long)n,
+                         tensor->ptr);
+            return 0;
+        }
+        done += n;
+    }
+    return 1;
 }
 
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
