@@ -7689,31 +7689,25 @@ InferenceBackend::InferenceBackend() : impl_(std::make_unique<Impl>()) {}
 InferenceBackend::~InferenceBackend() {
 #if defined(ENGINE_ENABLE_HIP)
   const bool lost = device_lost();
+  if (!lost) {
+    // Lower the default pool's release threshold BEFORE impl_ frees its
+    // allocations, so every hipFree returns its blocks to the OS instead
+    // of leaving them in the pool's free list (rocm-smi kept attributing
+    // ~100GiB to this process after eject). Do NOT destroy/recreate the
+    // default pool: destroy fails while other streams/allocations still
+    // reference it and leaks the old pool's reservation each cycle.
+    hipMemPool_t pool = nullptr;
+    if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool != nullptr) {
+      (void)hipMemPoolSetAttribute(pool, hipMemPoolAttrReleaseThreshold,
+                                   reinterpret_cast<void*>(std::uintptr_t{0}));
+    }
+  }
   impl_.reset();
   if (!lost) {
     (void)hipDeviceSynchronize();
     hipMemPool_t pool = nullptr;
     if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool != nullptr) {
-      // TrimTo(0) alone leaves the pool's reserved VA holding the freed
-      // bytes (rocm-smi still attributes ~100GiB to this process after
-      // eject, so the next large load OOMs). Lower the release threshold
-      // to 0 first so freed blocks return to the OS on free, trim, then
-      // destroy and re-create the default pool for the next load.
-      (void)hipMemPoolSetAttribute(pool, hipMemPoolAttrReleaseThreshold,
-                                   reinterpret_cast<void*>(std::uintptr_t{0}));
       (void)hipMemPoolTrimTo(pool, 0);
-      (void)hipMemPoolDestroy(pool);
-      hipMemPoolProps props{};
-      props.allocType = hipMemAllocationTypePinned;
-      props.handleTypes = hipMemHandleTypeNone;
-      props.location.type = hipMemLocationTypeDevice;
-      int dev_id = 0;
-      (void)hipGetDevice(&dev_id);
-      props.location.id = dev_id;
-      hipMemPool_t fresh = nullptr;
-      if (hipMemPoolCreate(&fresh, &props) == hipSuccess && fresh != nullptr) {
-        (void)hipDeviceSetMemPool(dev_id, fresh);
-      }
     }
   }
 #else
