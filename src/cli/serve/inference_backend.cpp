@@ -7684,7 +7684,19 @@ struct InferenceBackend::Impl {
 #endif
 };
 
-InferenceBackend::InferenceBackend() : impl_(std::make_unique<Impl>()) {}
+InferenceBackend::InferenceBackend() : impl_(std::make_unique<Impl>()) {
+#if defined(ENGINE_ENABLE_HIP)
+  // Set releaseThreshold=0 for the whole backend lifetime so every hipFree
+  // returns blocks to the OS immediately. Setting it only in the destructor
+  // is too late: blocks allocated under a high threshold stay in the pool's
+  // free list (and in its reserved VA) even after TrimTo(0).
+  hipMemPool_t pool = nullptr;
+  if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool != nullptr) {
+    (void)hipMemPoolSetAttribute(pool, hipMemPoolAttrReleaseThreshold,
+                                 reinterpret_cast<void*>(std::uintptr_t{0}));
+  }
+#endif
+}
 
 InferenceBackend::~InferenceBackend() {
 #if defined(ENGINE_ENABLE_HIP)

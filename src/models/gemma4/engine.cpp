@@ -280,6 +280,7 @@ struct DeviceBuffers {
   void* arena = nullptr;
   if (!Check(hipMalloc(&arena, total), error, "hipMalloc weight arena"))
     return false;
+  buffers.allocations.push_back(arena);
   std::size_t cursor = 0;
   for (auto* t : refs) {
     void* d = static_cast<std::uint8_t*>(arena) + cursor;
