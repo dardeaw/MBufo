@@ -81,6 +81,11 @@ private:
   // allocated on first use, freed in ~Model).
   mutable void* mixed_scratch_{nullptr};
   mutable std::size_t mixed_scratch_bytes_{0};
+  // Device allocations owned for the model lifetime (pre-dequantized /
+  // pre-converted weight copies + mirrored uploads). Freed in ~Model so
+  // eject actually returns UMA residency; previously these were cleared
+  // without freeing and leaked ~100GiB across load/eject cycles.
+  std::vector<void*> device_allocations_;
 
   friend class Session;
 };

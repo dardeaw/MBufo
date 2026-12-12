@@ -925,6 +925,9 @@ struct Model::Impl {};
 Model::~Model() {
   // Caller-owned mixed-batch arena (§4.2), freed here.
   if (mixed_scratch_ != nullptr) (void)hipFree(mixed_scratch_);
+  for (void* p : device_allocations_) {
+    if (p != nullptr) (void)hipFree(p);
+  }
 }
 
 namespace {
@@ -993,6 +996,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
         *error_msg = "Failed to pre-dequantize gemma4 weights: " + load_error;
       return nullptr;
     }
+    model_owner->device_allocations_.insert(model_owner->device_allocations_.end(), f16weights.allocations.begin(), f16weights.allocations.end());
     f16weights.allocations.clear();
   }
   if (getenv("GEMMA4_NO_PREQ8") == nullptr) {
@@ -1004,6 +1008,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                      load_error;
       return nullptr;
     }
+    model_owner->device_allocations_.insert(model_owner->device_allocations_.end(), q8weights.allocations.begin(), q8weights.allocations.end());
     q8weights.allocations.clear();
     DeviceBuffers kq8weights;
     if (!PreconvertKQuantQ8(*model_owner->weights_, kq8weights, 0,
@@ -1013,6 +1018,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                      load_error;
       return nullptr;
     }
+    model_owner->device_allocations_.insert(model_owner->device_allocations_.end(), kq8weights.allocations.begin(), kq8weights.allocations.end());
     kq8weights.allocations.clear();
   }
   {
@@ -1024,7 +1030,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                      load_error;
       return nullptr;
     }
-    kqweights.allocations.clear();  // arena lives for the process
+    model_owner->device_allocations_.insert(model_owner->device_allocations_.end(), kqweights.allocations.begin(), kqweights.allocations.end());
+    kqweights.allocations.clear();
   }
   // Full-attention layers need rope_freqs (proportional rope). The GGUF may
   // omit it; synthesise the llama.cpp conversion pattern and mirror it.
@@ -1062,9 +1069,11 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     if (!ConvertExpertsF16(*model_owner->weights_, expert_f16, 0, &load_error)) {
       return nullptr;
     }
-    expert_f16.allocations.clear();  // owned by the engine lifetime
+    model_owner->device_allocations_.insert(model_owner->device_allocations_.end(), expert_f16.allocations.begin(), expert_f16.allocations.end());
+    expert_f16.allocations.clear();
   }
-  upload.allocations.clear();  // arena lives for the process
+  model_owner->device_allocations_.insert(model_owner->device_allocations_.end(), upload.allocations.begin(), upload.allocations.end());
+  upload.allocations.clear();
   auto tokenizer = tokenization::QwenTokenizer::CreateFromGguf(
       *model_owner->reader_, &load_error);
   if (tokenizer == nullptr) {
@@ -1224,7 +1233,74 @@ struct Session::Impl {
   void* preq_scratch{nullptr};
   std::size_t preq_bytes{0};
   ~Impl() {
-    if (gemv_stage != nullptr) (void)hipFree(gemv_stage);
+    // Free every device allocation owned by this session. Previously only
+    // gemv_stage was freed, leaking ~15GiB of VRAM/UMA per gemma eject.
+    auto free_all = [](auto*& p) {
+      if (p != nullptr) {
+        (void)hipFree(p);
+        p = nullptr;
+      }
+    };
+    // buffers (DeviceBuffers) frees its own allocations in its destructor.
+    for (auto*& p : kv_k) free_all(p);
+    for (auto*& p : kv_v) free_all(p);
+    for (auto*& p : kv_bk) free_all(p);
+    for (auto*& p : kv_bv) free_all(p);
+    free_all(d_pos);
+    free_all(d_pos_win);
+    free_all(hidden);
+    free_all(normed);
+    free_all(normed_compact);
+    free_all(compact_gate);
+    free_all(compact_up);
+    free_all(compact_down);
+    free_all(compact_wts);
+    free_all(compact_xhalf);
+    free_all(qbuf);
+    free_all(kbuf);
+    free_all(vbuf);
+    free_all(attn_out);
+    free_all(router_tmp);
+    free_all(router_logits);
+    free_all(expert_ids);
+    free_all(expert_weights);
+    free_all(expert_counts);
+    free_all(routed_bounds);
+    free_all(routed_cursors);
+    free_all(rows_token);
+    free_all(rows_slot);
+    free_all(q4_tiles);
+    free_all(q4_identity);
+    free_all(d_moe_meta);
+    free_all(q4_gateup);
+    free_all(q4_act);
+    free_all(x_half);
+    free_all(expert_out);
+    free_all(mlp_out);
+    free_all(moe_out);
+    free_all(expert_down);
+    free_all(moe_vec_gate);
+    free_all(moe_vec_up);
+    free_all(moe_vec_down);
+    free_all(logits);
+    free_all(ple_in);
+    free_all(ple_tmp);
+    free_all(d_tgt_emb);
+    free_all(d_draft_fb);
+    free_all(d_draft_tok);
+    free_all(logits_prev);
+    free_all(d_argmax_scratch);
+    free_all(d_argmax_out);
+    free_all(d_pending_h);
+    free_all(mtp_blk_k);
+    free_all(mtp_blk_v);
+    free_all(splitk_partials);
+    free_all(gemv_stage);
+    free_all(preq_scratch);
+    free_all(w_slab);
+    free_all(w_slab2);
+    free_all(x_slab);
+    free_all(x_q8_slab);
   }
   __half* w_slab{nullptr};     // dequant staging (largest matrix)
   __half* w_slab2{nullptr};    // second staging (up projection)
