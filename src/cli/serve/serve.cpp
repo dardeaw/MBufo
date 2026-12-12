@@ -2055,7 +2055,7 @@ int RunServe(std::span<const char* const> args) {
         req.max_context = extra.max_context;
         req.session_count = std::max<std::size_t>(1, extra.session_count);
         req.kv_cache_quant =
-            extra.kv_cache_quant.empty() ? "q8" : extra.kv_cache_quant;
+            extra.kv_cache_quant.empty() ? "q4" : extra.kv_cache_quant;
         req.kv_cache_quant_supplied = !extra.kv_cache_quant.empty();
         req.device = extra.device.empty() ? "gpu" : extra.device;
         req.npu_quant = extra.npu_quant;

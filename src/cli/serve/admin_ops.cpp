@@ -841,7 +841,7 @@ bool ParseDefaultModelJson(const json::Value& v, DefaultModelConfig* out) {
       v.member_size("max_context", v.member_size("context_length", 0)));
   d.session_count = std::max<std::size_t>(
       1, v.member_size("session_count", v.member_size("sessions", 1)));
-  d.kv_cache_quant = v.member_str("kv_cache_quant", "q8");
+  d.kv_cache_quant = v.member_str("kv_cache_quant", "q4");
   d.device = v.member_str("device", "gpu");
   if (d.device != "gpu" && d.device != "npu") d.device = "gpu";
   d.npu_quant = v.member_str("npu_quant");
