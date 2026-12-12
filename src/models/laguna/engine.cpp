@@ -115,16 +115,6 @@ bool MirrorTensor(TensorRef& t,
     return false;
   }
   if (t.empty()) return true;
-  // Per-tensor progress for large routed experts: tail layers of
-  // laguna-s stall for minutes inside a single mirror, so log entry with
-  // shape/type to pinpoint the slow tensor class.
-  if (t.size_bytes >= (256ull << 20)) {
-    std::fprintf(stderr,
-                 "[laguna] mirror start type=%d rows=%zu cols=%zu depth=%zu bytes=%zu\n",
-                 static_cast<int>(t.type), t.rows, t.cols, t.depth,
-                 t.size_bytes);
-    std::fflush(stderr);
-  }
   // Convert Q6_K routed expert-down weights to Q8_0 on GPU so
   // LaunchDecodeMoeKQuant & RoutedF16Gemm handle every MoE layer uniformly.
   void* mapped_dev = ResolveRegisteredDevice(t.data, regions);
@@ -291,13 +281,9 @@ bool UploadWeights(ModelWeights& w,
     return false;
   }
   // Single sync for every queued BF16->F16 / Q6K->Q8_0 conversion.
-  std::fprintf(stderr, "[laguna] uploading weights: syncing conversions\n");
-  std::fflush(stderr);
   if (!Check(hipStreamSynchronize(nullptr), error_msg, "weight convert")) {
     return false;
   }
-  std::fprintf(stderr, "[laguna] uploading weights: done\n");
-  std::fflush(stderr);
   return true;
 }
 
