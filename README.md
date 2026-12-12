@@ -12,7 +12,7 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 
 - **High concurrency**: a single Strix Halo node stays saturated with 16+ concurrent streams, each with up to 256K tokens of context (§1).
 - **Fair scheduling**: prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load (§1).
-- **Multiple models, one port**: 22 GPU + 9 NPU models served side by side, loaded and unloaded at runtime from the built-in `/admin` console (§3).
+- **Multiple models, one port**: 32 catalog models (GPU, NPU and CPU backends) served side by side, loaded and unloaded at runtime from the built-in `/admin` console (§3).
 - **Multiple quantization formats**: K-quants, IQ4, MXFP4, ROCmFP4 and more; see [Supported Quantization Formats](#supported-quantization-formats) for each engine (§3).
 - **FlashAttention and Split-K attention**: WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K (§2).
 - **Efficient KV cache**: blocked INT8 and compact 4-bit layouts that cut the memory each session holds (§2).
@@ -135,21 +135,25 @@ Coordinated through a unified Draft Registry across model families:
 
 ## 2. Low-Precision Compute & Memory Optimization
 
-MBufo delivers measured trade-offs between precision, speed, and memory. The recommended default is `--kv-quant q8` paired with ROCmFP4 or Q4_K weights.
+MBufo delivers measured trade-offs between precision, speed, and memory. The CLI default KV mode is `q4` (K4V4); `q8` is the reference-quality setting and the one the quickstart examples pass explicitly. Pair either with ROCmFP4 or Q4_K weights.
 
 ### KV Cache: Blocked Q8 & 4-bit Compact Blocks
 
 MBufo abstracts Blocked-Q8 KV into modular codecs, allowing Key and Value axes to be configured independently as 8-bit (34 bytes / 32 elements) or 4-bit (18 bytes / 32 elements) blocks. The shared compute core integrates blocked writers, direct readers, WMMA prefill readers, and Split-K decode readers.
 
-| Mode | Status | Bytes/Position | 256K Single Session | Description |
+| Mode (`--kv-quant`) | Status | Bytes/Position | 256K Single Session | Description |
 | --- | --- | --- | --- | --- |
 | `f16` | Baseline | 2048 B | 6.44 GB | Unquantized reference KV cache. |
-| `q8` | **Recommended** | 1088 B | 3.42 GB | Blocked 8-bit, optimal quality and speed. |
-| `q8` + `MBUFO_KV_V4=1` | Manual (K8V4) | 832 B | 2.62 GB | 4-bit Value, 8-bit Key. |
-| `q8` + both flags | Manual (K4V4) | 576 B | 1.81 GB | 4-bit Key and Value for extreme memory constraints. |
+| `q8` | Reference quality | 1088 B | 3.42 GB | Blocked 8-bit keys and values. |
+| `k8v4` | Optional | 832 B | 2.62 GB | 8-bit keys, 4-bit values. |
+| `k4v8` | Optional | 832 B | 2.62 GB | 4-bit keys, 8-bit values. |
+| `q4` (K4V4) | **CLI default** | 576 B | 1.81 GB | 4-bit keys and values. |
 
-- **Recommended: `q8`**: Provides full bit-level numerical integrity while cutting KV memory in half.
-- **4-bit modes**: Designed for memory-constrained environments via environment variables; when unset, standard numerics remain unaffected. See [docs/KV-V4.md](docs/KV-V4.md).
+The byte counts are per position for the Flash-Next layout the table was measured on. Other architectures differ: Qwen4-35B-A3B keeps KV in only 10 of 40 layers (2 KV heads, head_dim 256).
+
+- **`q8`**: the quality reference among the quantized modes; exact-continuity split-K attention.
+- **4-bit modes**: selected with `--kv-quant` (or per model in `/admin/load` via `kv_cache_quant`); internally they set the process-global `MBUFO_KV_Q4` / `MBUFO_KV_V4` grids. See [docs/KV-V4.md](docs/KV-V4.md).
+- **K4 rotation (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental)**: with a 4-bit key grid, a sign-flipped 32-point Hadamard rotation is applied to key blocks before quantization (`adaptive` rotates only blocks with peak/RMS above 3.5; `1` rotates all) and inverted on read, inside the WMMA prefill kernel. Rotated blocks are flagged by a negated block scale, so the cache layout is unchanged. Prefill with rotation matches plain K4 (Qwen4-35B-A3B UD-Q4_K_M: 3032 / 2987 / 2773 / 2709 tok/s at 2K / 8K / 32K / 64K against 2970 / 2936 / 2754 / 2695 without it; [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)). A quality benefit has not been established: in a K-only CPU reference study (446 positions) rotation did not lower KL against unquantized keys, while next-token NLL favored full rotation within large error bars.
 
 ### Weight Precision Implementations
 
@@ -240,8 +244,8 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | **EmbeddingGemma 2** | ~0.3B Gemma-4 encoder (text path) | — | Bidirectional attention: 20 sliding-window (+-512) and 4 full layers (head_dim 256 / 512), per-layer inputs, mean pooling, 768-d output |
 | **bge-reranker-v2-m3** | Cross-Encoder | — | BERT dispatch, padded batching |
 | **Qwen3-Reranker** | Cross-Encoder | — | Qwen dispatch, shared scoring heads |
-| **Qwen3-ASR 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.968) | `/v1/audio/transcriptions` (`qwen3-asr-1.7b-npu`) | ✅ Served all-NPU (audio tower + thinker + LM head; NPU experiment, ~180 ms/token) |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.981) | `/v1/audio/speech` (`qwen3-tts-1.7b-npu`) | ✅ Served all-NPU incl. ICL voice cloning (speech + speaker encoders on NPU; NPU experiment, ~315 ms/frame) |
+| **Qwen3-ASR 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.968) | `/v1/audio/transcriptions` (`qwen3-asr-1.7b-npu`) | ✅ Served (audio tower, thinker and LM head GEMMs on the NPU; attention, RoPE and SiLU on the CPU) |
+| **Qwen3-TTS 12Hz 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.981) | `/v1/audio/speech` (`qwen3-tts-1.7b-npu`) | ✅ Served incl. ICL voice cloning (speech and speaker encoders on the NPU; talker, predictor and vocoder on the CPU by default, `MBUFO_TTS_ALL_NPU=1` reverts) |
 | **Qwen-Image-2.1** | Diffusion transformer | — | BF16 safetensors, Qwen3-VL prompt encoder, RGBA VAE |
 | **MiniMax H3** | 50-block BF16 transformer | — | HIP transformer, VisualVAE / AudioVAE, MP4 composition |
 
@@ -252,14 +256,19 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | Model | Params | Format / Backend | HTTP Route | Status |
 | --- | --- | --- | --- | --- |
 | **D3-Lite / Nano / Mini / Turbo / Ultra** | 0.8B / 2B / 4B / — / — | Q4NX (flm NPU2) | `POST /v1/systemone` | ✅ Served (router proxy + admin cards; ⚡ DECIDE only, qwen3.8 stays CHAT) |
-| **Whisper-V3-Turbo** | 0.8B | Q8 (own NPU engine; flm Q4NX sidecar still available) | `POST /v1/audio/transcriptions` | ✅ Served (admin-loadable `whisper-turbo-npu`; NPU experiment, decoder slower than CPU) |
-| **EmbeddingGemma 2** | ~0.3B | Q8 bfp16ebs8 (op graph) / Q4 q4nx | `/v1/embeddings` (NPU lane) | 🧪 Runtime verified (24-layer E2E cos > 0.993; engine seam wired, default kNone) |
-| **bge-m3** | 0.6B XLM-R | Q8 (op graph) | `/v1/embeddings` (NPU lane) | 🧪 Runtime verified (64×1024 GEMM cos 0.999988; encoder cos 0.999924) |
+| **Whisper-V3-Turbo** | 0.8B | Q8 (own NPU engine; flm Q4NX sidecar still available) | `POST /v1/audio/transcriptions` | ✅ Served (admin-loadable `whisper-turbo-npu`; encoder on the NPU, decoder on the CPU by default, `MBUFO_WHISPER_DECODER=npu` reverts) |
+| **EmbeddingGemma 2** | ~0.3B | Q8 bfp16ebs8 (op graph) / Q4 q4nx | `/v1/embeddings` (NPU lane) | 🧪 NPU for longer inputs; a host-fp32 twin serves inputs up to 128 tokens (`MBUFO_EMB_CPU_MAX_TOKENS`) |
+| **bge-m3** | 0.6B XLM-R | Q8 (op graph) | `/v1/embeddings` (NPU lane) | 🧪 NPU for longer inputs; host twin up to 12 tokens (encoder cos 0.999924) |
 | **bge-reranker-v2-m3** | Cross-Encoder | Q8 (op graph) | `/v1/reranking` (NPU lane) | 🧪 Runtime verified (score diff ~1e-5) |
-| **Qwen3-ASR 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.968) | `/v1/audio/transcriptions` (served via GPU sidecar) | 🧪 NPU runtime verified (Q8 cos > 0.999, top-1 match) |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.981) | `/v1/audio/speech` (served via GPU sidecar) | 🧪 NPU runtime verified (wav produced, Q8 cos > 0.998) |
 | **FLUX.2-klein-4B** | 4B DiT | Q8 only (Q4 banned, cos 0.853) | `/v1/images/generations` (`flux2-klein-4b-npu`) | ✅ Served (admin-loadable NPU image backend; E2E cos(pipe)=0.9485 q8) |
 | **Z-Image-Turbo** | DiT | Q8 only (Q4 banned, cos 0.975) | `/v1/images/generations` (`z-image-turbo-npu`) | ✅ Served (admin-loadable NPU image backend; E2E cos(pipe)=0.9918 q8) |
+| **PP-OCRv5** | det + rec | Paddle graph runner (conv/matmul on host, NPU attention for long sequences) | none yet | 🧪 Test drivers only (rec CER 1.63% vs Paddle 1.49%; weak on blurred/low-contrast invoices) |
+| **SigLIP base / so400m** | vision tower | graph runner, NPU attention | none yet | 🧪 Test drivers only (retrieval identical to torch; so400m 132 s → 81 s per 100 images) |
+| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | graph runner + NPU Q8 decoder | none yet | 🧪 Test drivers only (39/50 identical token streams vs transformers; single 448 px tile) |
+| **GOT-OCR2** | SAM ViT + 0.5B LM | graph runner + NPU Q8 decoder | none yet | 🧪 Test drivers only (8/10 pages identical; CER 8.98% vs 9.10%) |
+| **Qwen3-VL-2B** | ViT + 2B LM | graph runner + NPU Q8 decoder | none yet | 🧪 Test drivers only (50/50 identical token streams vs transformers) |
+
+Per-model details: [docs/models/](docs/models/README.md).
 
 ### Supported Quantization Formats
 
