@@ -11,7 +11,7 @@
 
 - **高并发**：单台 Strix Halo 节点在 16 路以上并发下保持满载，每路最长可达 256K 上下文（§1）。
 - **公平调度**：预填充与解码统一混合批处理，配合防饥饿调度，高负载下不会有请求被饿死（§1）。
-- **多模型单端口**：22 个 GPU + 9 个 NPU 模型并行服务，可通过内置 `/admin` 控制台在运行期加载与卸载（§3）。
+- **多模型单端口**：32 个目录模型（GPU、NPU 与 CPU 后端）并行服务，可通过内置 `/admin` 控制台在运行期加载与卸载（§3）。
 - **多种量化格式**：K 系列、IQ4、MXFP4、ROCmFP4 等，各引擎的支持清单见[支持的量化格式](#支持的量化格式)（§3）。
 - **FlashAttention 与 Split-K 注意力**：WMMA FlashAttention 预填充与 Split-K 解码注意力，让长上下文解码从短提示到 256K 都保持在内存带宽上限附近（§2）。
 - **高效 KV 缓存**：分块 INT8 与 4-bit 紧凑布局，显著降低每个会话占用的内存（§2）。
@@ -140,15 +140,20 @@ MBufo 主张精度与性能之间的平衡需经严格量测。推荐基准配�
 
 底层将 Blocked Q8 KV 抽象为标准化编解码器，支持 Key 与 Value 独立选择 4-bit（每 32 元素占 18 字节）或 8-bit（每 32 元素占 34 字节）精度。共用核心整合了 Blocked 写入器、直读者、WMMA Prefill 读取器与 Split-K 解码读取器。
 
-| 模式 | 状态 | 每位置字节数 | 256K Session 显存占用 | 说明 |
+| 模式（`--kv-quant`） | 状态 | 每位置字节 | 256K 单 Session | 说明 |
 | --- | --- | --- | --- | --- |
-| `f16` | 默认基准 | 2048 B | 6.44 GB | 基准数值，无 KV 量化。 |
-| `q8` | **推荐模式** | 1088 B | 3.42 GB | Blocked 8-bit，平衡性最佳。 |
-| `q8` + `MBUFO_KV_V4=1` | 手动开启 (K8V4) | 832 B | 2.62 GB | Value 压缩为 4-bit，Key 维持 8-bit。 |
-| `q8` + 两者开启 | 手动开启 (K4V4) | 576 B | 1.81 GB | Key / Value 均压缩为 4-bit，极致节省显存。 |
+| `f16` | 基准 | 2048 B | 6.44 GB | 无 KV 量化的参考缓存。 |
+| `q8` | 品质参考 | 1088 B | 3.42 GB | Blocked 8-bit Key 与 Value。 |
+| `k8v4` | 选用 | 832 B | 2.62 GB | 8-bit Key、4-bit Value。 |
+| `k4v8` | 选用 | 832 B | 2.62 GB | 4-bit Key、8-bit Value。 |
+| `q4`（K4V4） | **CLI 预设** | 576 B | 1.81 GB | Key 与 Value 皆为 4-bit。 |
 
-- **推荐使用 `q8`**：Blocked-Q8 在编解码层面表现优异，精度极高，显存直接减半。
-- **4-bit 适用场景**：专为极限显存受限机型设计的环境变量开关，未启用时完全不影响基准数值。详情参阅 [docs/KV-V4.md](docs/KV-V4.md)。
+字节数为表格所测 Flash-Next 布局下的每位置数值；其他架构不同，例如 Qwen4-35B-A3B 仅 40 层中的 10 层保有 KV（2 个 KV 头、head_dim 256）。
+
+- **`q8`**：量化模式中的品质参考；split-K 注意力保持精确连续性。
+- **适用范围**：依模型目录，4-bit 模式提供给 Flash-Next、Qwen4-35B-A3B 与 Qwen 27B；其他 GGUF 模型使用 `q8` 或 `f16`，Laguna 与 Inkling 仅支持 `f16`。4-bit 网格为进程全局设定，对所有已加载模型生效。
+- **4-bit 模式**：以 `--kv-quant` 选择（或在 `/admin/load` 中以 `kv_cache_quant` 逐模型指定）；内部会设定进程全局的 `MBUFO_KV_Q4` / `MBUFO_KV_V4` 网格。详见 [docs/KV-V4.md](docs/KV-V4.md)。
+- **K4 旋转（`MBUFO_KV_Q4_ROT=adaptive|1`，实验性）**：Key 为 4-bit 网格时，量化前先对 Key 区块做带符号翻转的 32 点 Hadamard 旋转（`adaptive` 仅旋转峰值／RMS 高于 3.5 的区块；`1` 全部旋转），读取时于 WMMA Prefill 内核内反旋转。已旋转的区块以负的区块缩放值标记，因此缓存布局不变。开启旋转后的 Prefill 与纯 K4 持平（Qwen4-35B-A3B UD-Q4_K_M：2K / 8K / 32K / 64K 为 3032 / 2987 / 2773 / 2709 tok/s，未开启为 2970 / 2936 / 2754 / 2695；见 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)）。品质增益尚未确立：在仅 K 的 CPU 参考研究（446 个位置）中，旋转并未降低相对未量化 Key 的 KL，而下一 token NLL 在误差范围很大的情况下偏向全旋转。
 
 ### 权重精度架构
 
@@ -212,7 +217,7 @@ Embedding 与重排序（经由 HTTP 服务端的单次请求，长度单位为 
 
 ### 支持的模型家族
 
-通过内置多模型路由器，单一 HTTP 端口即可统筹调度：上方 21 个 GGUF 家族与 4 个 safetensors 家族（ASR、TTS、图像、音视频），下方分隔线起 9 个 NPU 项目：
+通过内置多模型路由器，单一 HTTP 端口即可统筹调度：上方 21 个 GGUF 家族与 4 个 safetensors 家族（ASR、TTS、图像、音视频），下方分隔线起 12 个 NPU 项目：
 
 | 模型 | 参数量 | 投机草稿支持 | 特性与架构亮点 |
 | --- | --- | --- | --- |
@@ -225,7 +230,7 @@ Embedding 与重排序（经由 HTTP 服务端的单次请求，长度单位为 
 | **Qwen3.5-35B-A3B** | 35B-A3B MoE | — | 支持 qwen35moe 架构路径 |
 | **Qwen3.6-35B-A3B** | 35B-A3B MoE | — | Q6_K→Q8_0 加载、Split-K MoE 解码 |
 | **Ornith-1.5-35B-A3B** | 35B-A3B MoE | — | `qwen35moe` 混合 SSM/Attention、ROCmFP4 / Q4_K_M + BF16 视觉 (`width=2048`) |
-| **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | — | 基于 Ornith-1.5 (`qwen35moe`) 的编程开发与去审查安全微调版；支持 Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 (`-GGUF-MTP`) |
+| **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | MTP | 基于 Ornith-1.5 (`qwen35moe`) 的编程开发与去审查安全微调版；支持 Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 (`-GGUF-MTP`) |
 | **GPT-OSS 20B / 120B** | 20B / 117B MoE | — | 原生 MXFP4 矩阵核心、120B 支持零拷贝流式上传 |
 | **Muse Glimmer 30B** | 30B | DFlash (~89%) | ATEM 工具调用、W8A8 / Q8_0 支持 |
 | **Llama-3.1-8B** | 8B Dense | — | 标准 Dense GQA 支持 |
@@ -237,9 +242,9 @@ Embedding 与重排序（经由 HTTP 服务端的单次请求，长度单位为 
 | **EmbeddingGemma 2** | 约 0.3B Gemma-4 编码器（文本路径） | — | 双向注意力：20 层滑动窗口（±512）与 4 层全局层（head_dim 256 / 512）、逐层输入、平均池化、768 维输出 |
 | **bge-reranker-v2-m3** | Cross-Encoder | — | BERT 分派、多序列 Padding 批次加速 |
 | **Qwen3-Reranker** | Cross-Encoder | — | Qwen 分派、共用 Rerank 评分头 |
-| **Qwen3-ASR 1.7B** | 1.7B | — | BF16 safetensors、決定性 greedy 解碼 |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | — | BF16 safetensors、F32 波形解碼器 |
-| **Qwen-Image-2.1** | Diffusion transformer | — | BF16 safetensors、Qwen3-VL 提示編碼器、RGBA VAE |
+| **Qwen3-ASR 1.7B** | 1.7B | — | BF16 safetensors、決定性 greedy 解码 |
+| **Qwen3-TTS 12Hz 1.7B** | 1.7B | — | BF16 safetensors、F32 波形解码器 |
+| **Qwen-Image-2.1** | Diffusion transformer | — | BF16 safetensors、Qwen3-VL 提示编码器、RGBA VAE |
 | **MiniMax H3** | 50 區塊 BF16 transformer | — | HIP transformer、VisualVAE / AudioVAE、MP4 合成 |
 
 ---
@@ -249,14 +254,17 @@ Embedding 与重排序（经由 HTTP 服务端的单次请求，长度单位为 
 | 模型 | 参数量 | 格式／后端 | HTTP 路由 | 状态 |
 | --- | --- | --- | --- | --- |
 | **D3-Lite / Nano / Mini / Turbo / Ultra** | 0.8B / 2B / 4B / — / — | Q4NX（flm NPU2） | `POST /v1/systemone` | ✅ 已上线（router 代理＋admin 卡片；⚡ DECIDE 专用，qwen3.8 维持 CHAT） |
-| **Whisper-V3-Turbo** | 0.8B | Q4NX NPU2（5 个 xclbin） | `POST /v1/audio/transcriptions` | ✅ 已上线（代理；1.4 秒音频 → 2.3 秒已验证） |
-| **EmbeddingGemma 2** | 约 0.3B | Q8 bfp16ebs8（算子图） / Q4 q4nx | `/v1/embeddings`（NPU lane） | 🧪 运行时已验证（24 层端到端 cos > 0.993；引擎已接缝，默认 kNone） |
-| **bge-m3** | 0.6B XLM-R | Q8（算子图） | `/v1/embeddings`（NPU lane） | 🧪 运行时已验证（64×1024 GEMM cos 0.999988；编码器 cos 0.999924） |
-| **bge-reranker-v2-m3** | Cross-Encoder | Q8（算子图） | `/v1/reranking`（NPU lane） | 🧪 运行时已验证（评分差约 1e-5） |
-| **Qwen3-ASR 1.7B** | 1.7B | 仅 Q8（Q4 禁用，cos 0.968） | `/v1/audio/transcriptions`（现由 GPU sidecar 提供） | 🧪 NPU 运行时已验证（Q8 cos > 0.999，top-1 吻合） |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | 仅 Q8（Q4 禁用，cos 0.981） | `/v1/audio/speech`（现由 GPU sidecar 提供） | 🧪 NPU 运行时已验证（已产出 wav，Q8 cos > 0.998） |
-| **FLUX.2-klein-4B** | 4B DiT | 仅 Q8（Q4 禁用，cos 0.853） | 测试线束（输出 PNG） | 🧪 运行时已验证（E2E cos(pipe)=0.9485 q8；单步 v 0.978-0.999；尚无 HTTP 服务） |
-| **Z-Image-Turbo** | DiT | 仅 Q8（Q4 禁用，cos 0.975） | 测试线束（输出 PNG） | 🧪 运行时已验证（E2E cos(pipe)=0.9918 q8；尚无 HTTP 服务） |
+| **Whisper-V3-Turbo** | 0.8B | Q8（自有 NPU 引擎；flm Q4NX sidecar 仍可用） | `POST /v1/audio/transcriptions` | ✅ 已上线（admin 可加载 `whisper-turbo-npu`；编码器在 NPU，解码器预设在 CPU，`MBUFO_WHISPER_DECODER=npu` 可还原） |
+| **EmbeddingGemma 2** | 约 0.3B | Q8 bfp16ebs8（算子图） / Q4 q4nx | `/v1/embeddings`（NPU lane） | 🧪 较长输入走 NPU；128 token 以内由主机 fp32 孪生模型服务（`MBUFO_EMB_CPU_MAX_TOKENS`） |
+| **bge-m3** | 0.6B XLM-R | Q8（算子图） | `/v1/embeddings`（NPU lane） | 🧪 较长输入走 NPU；12 token 以内走主机孪生模型（编码器 cos 0.999924） |
+| **bge-reranker-v2-m3** | Cross-Encoder | Q8（算子图） | `/v1/reranking`（NPU lane） | 🧪 执行期已验证（评分差约 1e-5） |
+| **FLUX.2-klein-4B** | 4B DiT | 仅 Q8（Q4 禁用，cos 0.853） | `/v1/images/generations`（`flux2-klein-4b-npu`） | ✅ 已上线（admin 可加载的 NPU 图像后端；E2E cos(pipe)=0.9485 q8） |
+| **Z-Image-Turbo** | DiT | 仅 Q8（Q4 禁用，cos 0.975） | `/v1/images/generations`（`z-image-turbo-npu`） | ✅ 已上线（admin 可加载的 NPU 图像后端；E2E cos(pipe)=0.9918 q8） |
+| **PP-OCRv5** | det + rec | Paddle 图执行器（卷积／矩阵乘在主机，长序列注意力在 NPU） | 尚无 | 🧪 仅测试驱动程式（rec CER 1.63%，Paddle 为 1.49%；对模糊／低对比发票较弱） |
+| **SigLIP base / so400m** | 视觉塔 | 图执行器，NPU 注意力 | 尚无 | 🧪 仅测试驱动程式（检索结果与 torch 相同；so400m 每 100 张 132 秒 → 81 秒） |
+| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | 图执行器 + NPU Q8 解码器 | 尚无 | 🧪 仅测试驱动程式（与 transformers 相比 39/50 token 流完全一致；单一 448 px 图块） |
+| **GOT-OCR2** | SAM ViT + 0.5B LM | 图执行器 + NPU Q8 解码器 | 尚无 | 🧪 仅测试驱动程式（8/10 页完全一致；CER 8.98%，对照 9.10%） |
+| **Qwen3-VL-2B** | ViT + 2B LM | 图执行器 + NPU Q8 解码器 | 尚无 | 🧪 仅测试驱动程式（与 transformers 相比 50/50 token 流完全一致） |
 
 ### 支持的量化格式
 
@@ -264,17 +272,20 @@ Embedding 与重排序（经由 HTTP 服务端的单次请求，长度单位为 
 
 | 引擎 | 稠密／注意力权重 | 路由专家 |
 | --- | --- | --- |
-| **Qwen 27B / Qwen3.5-3.6 MoE** | Q8_0、Q4_K、Q5_K、Q6_K、Q3_K、IQ4_NL、IQ4_XS、IQ3_S、ROCmFP4、ROCmFP4_FAST、F16 / BF16 / F32 | Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、Q2_K、Q4_K、Q5_K、Q6_K、IQ2_XXS、MXFP4、ROCmFP4、ROCmFP4_FAST |
-| **Qwen3.8 Flash-Next** | 原生：Q8_0、Q6_K、ROCmFP4 / FAST、MXFP4、F16 / BF16 / F32；加载时转为 Q8_0：Q4_K、Q5_K、Q4_0、Q4_1、Q5_0、Q2_K、Q3_K、IQ4_XS、IQ4_NL | Q4_K、Q5_K、Q6_K、Q5_1、Q8_0、Q4_0、Q3_K、Q2_K、ROCmFP4_FAST、MXFP4 |
+| **Qwen 27B / Qwen3.5-3.6 MoE** | Q8_0、Q4_K、Q5_K、Q6_K、Q3_K、IQ4_NL、IQ4_XS、IQ3_S、ROCmFP4、ROCmFP4_FAST、BF16 / F32（不接受 F16；投影另接受 Q8_K） | Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、Q2_K、Q4_K、Q5_K、Q6_K、IQ2_XXS、MXFP4、ROCmFP4、ROCmFP4_FAST |
+| **Qwen3.8 Flash-Next** | 原生：Q8_0、Q6_K、ROCmFP4 / FAST、MXFP4、F16 / BF16 / F32；加载时转为 Q8_0：Q4_K、Q5_K、Q4_0、Q4_1、Q5_0、Q5_1、Q2_K、Q3_K、IQ4_XS、IQ4_NL | Q4_K、Q5_K、Q6_K、Q5_1、Q8_0、Q4_0、Q3_K、Q2_K、ROCmFP4_FAST、MXFP4 |
+| **Qwen4-35B-A3B**（`qwen4exp`，使用 Flash-Next 引擎） | 同 Flash-Next | 同 Flash-Next，另加 IQ4_XS（加载为 Q4_0） |
 | **Gemma 4（26B-A4B、E4B、E2B、12B）** | Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、F16 / BF16 / F32 | 同左（Q4_0 走快速 MoE 路径） |
 | **GPT-OSS 20B / 120B** | Q8_0、Q5_0、Q4_K 及 F16 / BF16 / F32 注意力 | MXFP4（原生）、Q4_0、Q8_0、Q5_1（K 系列无法编码其 2880 宽的专家） |
 | **Muse Glimmer、Llama-3.1** | Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、F16 / BF16 / F32 | - |
-| **DeepSeek V4 Flash** | 已发布的 IQ2_XXS / Q2_K / Q8_0 混合配方 | 同左 |
-| **Inkling-2-Mini** | Q8_0、F16 / BF16 / F32、Q6_K→F16 output | NVFP4→Q4_0、Q5_K→Q8_0、Q8_0 |
-| **bge-m3、重排序、Qwen3-Embedding** | Q4_K_M 与 F16 加载器 | - |
+| **DeepSeek V4 Flash** | 已发布的 IQ2_XXS / Q2_K / Q8_0 混合配方 | IQ2_XXS、Q2_K、Q4_K |
+| **Inkling-2-Mini** | 保留 Q8_0、Q4_K、Q5_K、Q6_K；其他格式（BF16、F32 等）转为 F16 | NVFP4→Q4_0；保留 Q4_0、Q8_0；Q4_K、Q5_K、Q6_K→Q8_0 |
+| **Laguna 2.1（XS / S）** | Q4_K_M 版本；BF16 于加载时转 F16 | Q6_K 专家 down 于加载时转 Q8_0 |
+| **bge-m3、bge-reranker-v2-m3** | F32 / F16 / BF16；投影另接受 Q4_K、Q5_K、Q6_K、Q8_0 | - |
+| **Qwen3-Embedding、Qwen3-Reranker（NPU lane）** | F32 / F16 / BF16 / Q8_0 | - |
 | **EmbeddingGemma 2** | BF16（由 `tools/convert/embeddinggemma2_to_gguf.py` 生成 GGUF） | - |
 
-嵌入查表、行反量化、行点积内核与主机端反量化器共用同一份格式注册表（`core/quant/quant_traits.hpp`）：F32、F16、BF16、Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K、IQ4_NL、IQ4_XS、IQ2_XXS、MXFP4、ROCmFP4、ROCmFP3。KV 缓存：F16，或分块 INT8（Q8），内存约减半，并保持精确连续性的 split-K 注意力。
+嵌入查表、行反量化、行点积内核与主机端反量化器共用同一份格式注册表（`core/quant/quant_traits.hpp`）：F32、F16、BF16、Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K、IQ4_NL、IQ4_XS、IQ2_XXS、MXFP4、ROCmFP4、ROCmFP4_FAST、ROCmFP3。KV 缓存：F16，或分块 INT8（Q8），内存约减半，并保持精确连续性的 split-K 注意力。
 
 ### 生产级异构多模型并驻（Multi-Model Co-Residency）与 `/admin` 控制台
 

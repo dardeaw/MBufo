@@ -152,6 +152,7 @@ MBufo abstracts Blocked-Q8 KV into modular codecs, allowing Key and Value axes t
 The byte counts are per position for the Flash-Next layout the table was measured on. Other architectures differ: Qwen4-35B-A3B keeps KV in only 10 of 40 layers (2 KV heads, head_dim 256).
 
 - **`q8`**: the quality reference among the quantized modes; exact-continuity split-K attention.
+- **Availability**: per the model catalog, the 4-bit modes are offered for Flash-Next, Qwen4-35B-A3B and Qwen 27B; the other GGUF models take `q8` or `f16`, and Laguna and Inkling run `f16` only. The 4-bit grids are process-global, so they apply to every loaded model.
 - **4-bit modes**: selected with `--kv-quant` (or per model in `/admin/load` via `kv_cache_quant`); internally they set the process-global `MBUFO_KV_Q4` / `MBUFO_KV_V4` grids. See [docs/KV-V4.md](docs/KV-V4.md).
 - **K4 rotation (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental)**: with a 4-bit key grid, a sign-flipped 32-point Hadamard rotation is applied to key blocks before quantization (`adaptive` rotates only blocks with peak/RMS above 3.5; `1` rotates all) and inverted on read, inside the WMMA prefill kernel. Rotated blocks are flagged by a negated block scale, so the cache layout is unchanged. Prefill with rotation matches plain K4 (Qwen4-35B-A3B UD-Q4_K_M: 3032 / 2987 / 2773 / 2709 tok/s at 2K / 8K / 32K / 64K against 2970 / 2936 / 2754 / 2695 without it; [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)). A quality benefit has not been established: in a K-only CPU reference study (446 positions) rotation did not lower KL against unquantized keys, while next-token NLL favored full rotation within large error bars.
 
@@ -217,7 +218,7 @@ Notes:
 
 ### Supported Model Families
 
-A single HTTP port hosts and routes across all supported families — 21 GGUF families and 4 safetensors families (ASR, TTS, image, audiovisual) first, then 9 NPU entries below the separator line:
+A single HTTP port hosts and routes across all supported families — 21 GGUF families and 4 safetensors families (ASR, TTS, image, audiovisual) first, then 12 NPU entries below the separator line:
 
 Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md).
 
@@ -232,7 +233,7 @@ Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT
 | **Qwen3.5-35B-A3B** | 35B-A3B MoE | — | qwen35moe pipeline support |
 | **Qwen3.6-35B-A3B** | 35B-A3B MoE | — | Q6_K→Q8_0 loading, Split-K decode MoE |
 | **Ornith-1.5-35B-A3B** | 35B-A3B MoE | — | `qwen35moe` hybrid SSM/attention, ROCmFP4 / Q4_K_M + BF16 vision (`width=2048`) |
-| **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | — | Ornith-1.5 (`qwen35moe`) agentic coding & abliterated cyber/CTF fine-tunes; Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 (`-GGUF-MTP`) |
+| **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | MTP | Ornith-1.5 (`qwen35moe`) agentic coding & abliterated cyber/CTF fine-tunes; Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 (`-GGUF-MTP`) |
 | **GPT-OSS 20B / 120B** | 20B / 117B MoE | — | Native MXFP4 GEMM; zero-copy streaming for 120B |
 | **Muse Glimmer 30B** | 30B | DFlash (~89%) | ATEM tool calling, W8A8 / Q8_0 execution |
 | **Llama-3.1-8B** | 8B Dense | — | Standard dense GQA support |
@@ -276,17 +277,20 @@ Every engine reads GGUF directly; the formats below are what each one accepts (a
 
 | Engine | Dense / attention weights | Routed experts |
 | --- | --- | --- |
-| **Qwen 27B / Qwen3.5-3.6 MoE** | Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, ROCmFP4, ROCmFP4_FAST, F16 / BF16 / F32 | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST |
-| **Qwen3.8 Flash-Next** | Native: Q8_0, Q6_K, ROCmFP4 / FAST, MXFP4, F16 / BF16 / F32. Converted to Q8_0 at load: Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL | Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, Q4_0, Q3_K, Q2_K, ROCmFP4_FAST, MXFP4 |
+| **Qwen 27B / Qwen3.5-3.6 MoE** | Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, ROCmFP4, ROCmFP4_FAST, BF16 / F32 (F16 is not accepted; projections also take Q8_K) | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST |
+| **Qwen3.8 Flash-Next** | Native: Q8_0, Q6_K, ROCmFP4 / FAST, MXFP4, F16 / BF16 / F32. Converted to Q8_0 at load: Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_XS, IQ4_NL | Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, Q4_0, Q3_K, Q2_K, ROCmFP4_FAST, MXFP4 |
+| **Qwen4-35B-A3B** (`qwen4exp`, on the Flash-Next engine) | as Flash-Next | as Flash-Next, plus IQ4_XS (loaded as Q4_0) |
 | **Gemma 4 (26B-A4B, E4B, E2B, 12B)** | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16 / BF16 / F32 | same (Q4_0 takes the fast MoE path) |
 | **GPT-OSS 20B / 120B** | Q8_0, Q5_0, Q4_K and F16 / BF16 / F32 attention | MXFP4 (native), Q4_0, Q8_0, Q5_1 (K-quants cannot encode its 2880-wide experts) |
 | **Muse Glimmer, Llama-3.1** | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16 / BF16 / F32 | - |
-| **DeepSeek V4 Flash** | the published mixed IQ2_XXS / Q2_K / Q8_0 recipe | same |
-| **Inkling-2-Mini** | Q8_0, F16 / BF16 / F32, Q6_K→F16 output | NVFP4→Q4_0, Q5_K→Q8_0, Q8_0 |
-| **bge-m3, rerankers, Qwen3-Embedding** | Q4_K_M and F16 loaders | - |
+| **DeepSeek V4 Flash** | the published mixed IQ2_XXS / Q2_K / Q8_0 recipe | IQ2_XXS, Q2_K, Q4_K |
+| **Inkling-2-Mini** | Q8_0, Q4_K, Q5_K, Q6_K kept; other formats (BF16, F32, ...) converted to F16 | NVFP4→Q4_0; Q4_0, Q8_0 kept; Q4_K, Q5_K, Q6_K→Q8_0 |
+| **Laguna 2.1 (XS / S)** | Q4_K_M builds; BF16→F16 at load | Q6_K expert-down→Q8_0 at load |
+| **bge-m3, bge-reranker-v2-m3** | F32 / F16 / BF16; projections also Q4_K, Q5_K, Q6_K, Q8_0 | - |
+| **Qwen3-Embedding, Qwen3-Reranker (NPU lane)** | F32 / F16 / BF16 / Q8_0 | - |
 | **EmbeddingGemma 2** | BF16 (GGUF from `tools/convert/embeddinggemma2_to_gguf.py`) | - |
 
-The embedding gather, row dequantization, row-dot kernels and host dequantizer share one registry (`core/quant/quant_traits.hpp`): F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP3. KV cache: F16, or blocked INT8 (Q8) at roughly half the memory with exact-continuity split-K attention.
+The embedding gather, row dequantization, row-dot kernels and host dequantizer share one registry (`core/quant/quant_traits.hpp`): F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST, ROCmFP3. KV cache: F16, or blocked INT8 (Q8) at roughly half the memory with exact-continuity split-K attention.
 
 ### Production Multi-Model Co-Residency & `/admin` Control Plane
 
