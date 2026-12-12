@@ -1557,6 +1557,27 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       return 'gpu';
     }
 
+    // Effective catalog default: the static default above, except that an
+    // explicit GPU device filter temporarily flips an UNLOADED dual-capable
+    // (GPU+NPU) model to GPU. A loaded model always reports its actual
+    // backend and never a "(Default)" badge. Pure-NPU models stay 'npu'
+    // (filtered out under GPU anyway); NPU/ALL filters keep the static
+    // default. Nothing is persisted.
+    function catalogDefaultDeviceFor(m, isLoaded) {
+      const base = defaultDeviceFor(m);
+      if (base !== 'npu' || m.sidecar || isLoaded) return base;
+      if (m.loaded || m.running) return (m.backend || '').toLowerCase() === 'npu' ? 'npu' : 'gpu';
+      if (selectedDevice !== 'GPU') return base;
+      if (!isDualCapable(m)) return base;
+      return 'gpu';
+    }
+
+    function isCatalogModelLoaded(m) {
+      const loaded = (stateModels && stateModels.models) || [];
+      return loaded.some(x => x.model_path === m.path || x.path === m.path ||
+                               x.id === m.id_suggestion || x.id === m.id);
+    }
+
     async function fetchModelMapping() {
       try {
         const res = await fetch('/admin/model-mapping', { cache: 'no-store' });
@@ -2389,8 +2410,16 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         if (m.sidecar) {
           badges.push(renderBackendBadge(m));
         } else if (dual) {
-          badges.push(`<span class="badge badge-amber" title="Default: NPU (switchable to GPU in Configure)">⚡ NPU (Default)</span>`);
-          badges.push(`<span class="badge badge-primary" title="Also supports GPU HIP">🎮 GPU</span>`);
+          if (isLoaded) {
+            // Loaded dual-capable models show only their actual backend.
+            badges.push(renderBackendBadge(m));
+          } else if (catalogDefaultDeviceFor(m, isLoaded) === 'gpu') {
+            badges.push(`<span class="badge badge-primary" title="Default: GPU (GPU filter active; switchable to NPU in Configure)">🎮 GPU (Default)</span>`);
+            badges.push(`<span class="badge badge-amber" title="Also supports NPU (XDNA2)">⚡ NPU</span>`);
+          } else {
+            badges.push(`<span class="badge badge-amber" title="Default: NPU (switchable to GPU in Configure)">⚡ NPU (Default)</span>`);
+            badges.push(`<span class="badge badge-primary" title="Also supports GPU HIP">🎮 GPU</span>`);
+          }
         } else {
           badges.push(renderBackendBadge(m));
         }
@@ -2680,10 +2709,13 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const dual = isDualCapable(m);
         const npuOk = !!(m.npu_capable || (m._mapping && mappingSupportsNpu(m._mapping)) || backendOf(m) === 'NPU');
         const gpuOk = !m._mapping || mappingSupportsGpu(m._mapping) || backendOf(m) === 'GPU';
-        devSel.value = defaultDeviceFor(m);
+        const effDev = catalogDefaultDeviceFor(m, isCatalogModelLoaded(m));
+        devSel.value = effDev;
         devSel.disabled = !(dual || (npuOk && gpuOk));
         devSel.title = (dual || (npuOk && gpuOk))
-          ? 'Dual-capable: defaults to NPU, switchable between NPU and GPU'
+          ? (effDev === 'gpu' && selectedDevice === 'GPU'
+             ? 'GPU filter active: dual-capable model defaults to GPU, switchable to NPU'
+             : 'Dual-capable: defaults to NPU, switchable between NPU and GPU')
           : (npuOk ? 'NPU model' : 'GPU model');
       }
 
@@ -3009,7 +3041,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     async function quickLoadModel(idx) {
       const m = (window._catalogFiltered && window._catalogFiltered[idx]) || null;
       if (!m) return;
-      const dev = defaultDeviceFor(m);
+      const dev = catalogDefaultDeviceFor(m, isCatalogModelLoaded(m));
       if (m.sidecar) {
         const scPayload = { id: m.id_suggestion, device: dev };
         if (m.task === 'image_generation') {
