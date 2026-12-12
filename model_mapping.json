@@ -86,7 +86,8 @@
         "q8",
         "f16",
         "k8v4",
-        "k4v4"
+        "k4v8",
+        "q4"
       ],
       "http_routes": [
         "/v1/chat/completions",
@@ -165,7 +166,8 @@
         "q8",
         "f16",
         "k8v4",
-        "k4v4"
+        "k4v8",
+        "q4"
       ],
       "http_routes": [
         "/v1/chat/completions",
@@ -231,7 +233,8 @@
         "q8",
         "f16",
         "k8v4",
-        "k4v4"
+        "k4v8",
+        "q4"
       ],
       "http_routes": [
         "/v1/chat/completions",

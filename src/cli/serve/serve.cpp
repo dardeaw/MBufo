@@ -648,8 +648,9 @@ void PrintServeHelp(std::string_view program_name,
         "Context tokens per session (default: 0 = model native context)",
         "Model", &max_context);
     parser.AddFlag("", "--enable-yarn",
-                   "Flash-Next: static YaRN, required for --context above the "
-                   "native 262144; it applies to every request",
+                   "Flash-Next / Qwen4: static YaRN, required for --context above "
+                   "the model's native context (262144 for Flash-Next, "
+                   "1048576 for Qwen4); it applies to every request",
                    "Model", &enable_yarn);
 
     // Sampling Defaults
@@ -1318,8 +1319,10 @@ int RunServe(std::span<const char* const> args) {
         "Context tokens per session (default: 0 = model native context)",
         "Model", &max_context);
     llm_parser.AddFlag("", "--enable-yarn",
-                       "Flash-Next: static YaRN, required for --context above "
-                       "the native 262144; it applies to every request",
+                       "Flash-Next / Qwen4: static YaRN, required for --context "
+                       "above the model's native context (262144 for "
+                       "Flash-Next, 1048576 for Qwen4); it applies to every "
+                       "request",
                        "Model", &enable_yarn);
     llm_parser.AddFlag(
         "", "--multi-model",
