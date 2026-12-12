@@ -16,6 +16,7 @@
 #define MBUFO_MODELS_QWEN_RERANKER_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -101,11 +102,12 @@ private:
 
 /// Immutable, shareable qwen-reranker model: Qwen dense weights plus the
 /// resolved yes/no vocabulary ids and the default instruction.
-class EngineModel {
+class EngineModel final : public core::engine::DeviceMemoryOwner {
 public:
   EngineModel(const EngineModel&) = delete;
   EngineModel& operator=(const EngineModel&) = delete;
   ~EngineModel();
+  void ReleaseAllDeviceMemory() override;
 
   /// Loads a `qwen3` GGUF artifact and resolves the yes/no scoring ids.
   /// Returns nullptr with *error_msg set on any refusal.

@@ -408,16 +408,19 @@ struct Session::Impl {
   }
 };
 
-Model::~Model() {
+void Model::ReleaseAllDeviceMemory() {
   for (void* p : device_allocations_) {
-    (void)hipFree(p);
+    if (p != nullptr) (void)hipFree(p);
   }
+  device_allocations_.clear();
   if (mixed_scratch_ != nullptr) {
     (void)hipFree(mixed_scratch_);
     mixed_scratch_ = nullptr;
     mixed_scratch_bytes_ = 0;
   }
 }
+
+Model::~Model() { ReleaseAllDeviceMemory(); }
 
 bool Model::EnsureMixedScratch(std::size_t need, std::string* error_msg) {
   if (mixed_scratch_ != nullptr && mixed_scratch_bytes_ >= need)

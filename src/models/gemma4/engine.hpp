@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_GEMMA4_ENGINE_HPP_
 
 #include <cstdint>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <memory>
 #include <span>
 #include <string>
@@ -31,10 +32,12 @@ struct GemmaTargetVerify;
 /// Minimal single-model runtime for Gemma 4 26B A4B on gfx1151. Weights
 /// stream from the mapped GGUF file through the Flash-Next mmq GEMM kernels;
 /// KV caches live in device memory per session.
-class Model final : public std::enable_shared_from_this<Model> {
+class Model final : public std::enable_shared_from_this<Model>,
+                  public core::engine::DeviceMemoryOwner {
 public:
   struct Impl;
   ~Model();
+  void ReleaseAllDeviceMemory() override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 

@@ -7,6 +7,7 @@
 #define MBUFO_MODELS_EMBEDDINGGEMMA2_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -54,7 +55,7 @@ struct EmbedResult {
   double prefill_ms{0.0};
 };
 
-class EngineModel {
+class EngineModel final : public core::engine::DeviceMemoryOwner {
  public:
   EngineModel(const EngineModel&) = delete;
   EngineModel& operator=(const EngineModel&) = delete;
@@ -94,6 +95,8 @@ class EngineModel {
                                     std::string* error_msg = nullptr);
   /// Eject: release the NPU weights (waits for an in-flight NPU run).
   void UnloadNpuWeights();
+  /// Eject contract: release device/NPU residency (forwards to Unload).
+  void ReleaseAllDeviceMemory() override;
   [[nodiscard]] bool npu_weights_resident() const noexcept {
     return npu_weights_resident_;
   }

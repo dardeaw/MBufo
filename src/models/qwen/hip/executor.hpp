@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_QWEN_HIP_EXECUTOR_HPP_
 
 #include <array>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -91,7 +92,7 @@ struct QwenGpuMemoryUsage {
 };
 
 /// Immutable GPU-visible Qwen model resources shared by executor sessions.
-class QwenGpuModel {
+class QwenGpuModel final : public core::engine::DeviceMemoryOwner {
 public:
   QwenGpuModel(std::shared_ptr<const core::GgufReader> reader,
                models::QwenModelWeights weights,
@@ -99,6 +100,7 @@ public:
                std::vector<QwenGpuWeightRegion> weight_regions,
                std::shared_ptr<models::qwen::vision::Encoder> vision = {});
   ~QwenGpuModel();
+  void ReleaseAllDeviceMemory() override;
 
   QwenGpuModel(const QwenGpuModel&) = delete;
   QwenGpuModel& operator=(const QwenGpuModel&) = delete;

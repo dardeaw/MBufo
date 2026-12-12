@@ -265,12 +265,17 @@ QwenGpuModel::QwenGpuModel(
       weight_regions_(std::move(weight_regions)),
       vision_(std::move(vision)) {}
 
-QwenGpuModel::~QwenGpuModel() {
+void QwenGpuModel::ReleaseAllDeviceMemory() {
   for (void* ptr : moe_converted_) {
-    (void)hipFree(ptr);
+    if (ptr != nullptr) (void)hipFree(ptr);
   }
+  moe_converted_.clear();
+  moe_converted_bytes_ = 0;
   ReleaseWeightRegions(weight_regions_);
+  weight_regions_.clear();
 }
+
+QwenGpuModel::~QwenGpuModel() { ReleaseAllDeviceMemory(); }
 
 std::size_t QwenGpuModel::GetResidentBytes() const noexcept {
   std::size_t total = vision_ ? vision_->ResidentBytes() : 0;

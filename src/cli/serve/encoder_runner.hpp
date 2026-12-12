@@ -44,6 +44,9 @@ namespace mbufo::server {
 class EmbeddingRunner {
  public:
   virtual ~EmbeddingRunner() = default;
+  /// Eject contract (pure virtual): free device/NPU residency. A new
+  /// encoder runner cannot compile until it implements compliant release.
+  virtual void ReleaseAllDeviceMemory() = 0;
   [[nodiscard]] virtual std::string_view Kind() const noexcept = 0;
   /// True when one call fuses the texts into shared device work; false when
   /// the runner declared SerialEmbedBatch.
@@ -65,6 +68,8 @@ class EmbeddingRunner {
 class RerankRunner {
  public:
   virtual ~RerankRunner() = default;
+  /// Eject contract (pure virtual): free device/NPU residency.
+  virtual void ReleaseAllDeviceMemory() = 0;
   [[nodiscard]] virtual std::string_view Kind() const noexcept = 0;
   /// One score per document, in input order (one query against N documents is
   /// the batch). nullopt carries a reason in `error`.

@@ -32,11 +32,14 @@ std::vector<int> TakeTokens(ds4_tokens* tokens) {
 Model::Model(ds4_engine* engine, ModelOptions options)
     : engine_(engine), options_(options) {}
 
-Model::~Model() {
+void Model::ReleaseAllDeviceMemory() {
   if (engine_ != nullptr) {
     ds4_engine_close(engine_);
+    engine_ = nullptr;
   }
 }
+
+Model::~Model() { ReleaseAllDeviceMemory(); }
 
 std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                    const ModelOptions& options,

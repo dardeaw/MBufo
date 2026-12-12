@@ -16,6 +16,7 @@
 #define MBUFO_MODELS_BGE_RERANKER_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -111,7 +112,7 @@ private:
 /// classification-head mirror. The encoder owns the mapped GGUF storage, so
 /// head references stay valid as long as the encoder outlives them (it is
 /// declared first).
-class EngineModel {
+class EngineModel final : public core::engine::DeviceMemoryOwner {
 public:
   EngineModel(const EngineModel&) = delete;
   EngineModel& operator=(const EngineModel&) = delete;
@@ -136,6 +137,8 @@ public:
     return encoder_->LoadNpuWeights(kernel_dir, error_msg);
   }
   void UnloadNpuWeights() { encoder_->UnloadNpuWeights(); }
+  /// Eject contract: release NPU residency held by the encoder.
+  void ReleaseAllDeviceMemory() override;
   [[nodiscard]] bool npu_weights_resident() const noexcept {
     return encoder_->npu_weights_resident();
   }

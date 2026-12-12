@@ -109,7 +109,18 @@ void ConstrainDflash2Drafts(Dflash2::Request& rq,
 
 }  // namespace
 
-Model::~Model() = default;
+void Model::ReleaseAllDeviceMemory() {
+  // DeviceModel/Executor own the device allocations; resetting them here
+  // (in declaration-reverse order via explicit resets) makes eject release
+  // deterministic instead of relying on member destruction order alone.
+  executor_.reset();
+  device_.reset();
+  dflash_.reset();
+  ngram_.reset();
+  vision_.reset();
+}
+
+Model::~Model() { ReleaseAllDeviceMemory(); }
 
 std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                    const ModelOptions& options,

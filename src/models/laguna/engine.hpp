@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_LAGUNA_ENGINE_HPP_
 
 #include <atomic>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -32,9 +33,11 @@ class Session;
 /// on gfx1151. Supports variable per-layer Q head counts, dual Global(YaRN)/SWA(512)
 /// RoPE+attention, per-head softplus attention gating, leading dense block + sigmoid-bias
 /// top-k MoE via shared core::compute::gemm launchers.
-class Model final : public std::enable_shared_from_this<Model> {
+class Model final : public std::enable_shared_from_this<Model>,
+                  public core::engine::DeviceMemoryOwner {
  public:
   ~Model();
+  void ReleaseAllDeviceMemory() override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 

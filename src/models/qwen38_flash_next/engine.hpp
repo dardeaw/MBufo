@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_QWEN38_FLASH_NEXT_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -71,9 +72,11 @@ class FlashNextMtpDraftBackend;
 
 /// MBufo-owned API over the ROCm runtime: one resident model, any number of
 /// sessions with shared projection batches and independent context state.
-class Model final : public std::enable_shared_from_this<Model> {
+class Model final : public std::enable_shared_from_this<Model>,
+                  public core::engine::DeviceMemoryOwner {
 public:
   ~Model();
+  void ReleaseAllDeviceMemory() override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 

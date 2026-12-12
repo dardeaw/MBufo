@@ -923,13 +923,21 @@ inline void QuantizeQ80Block(const float* x, std::uint8_t* out) {
 
 struct Model::Impl {};
 
-Model::~Model() {
-  // Caller-owned mixed-batch arena (§4.2), freed here.
-  if (mixed_scratch_ != nullptr) (void)hipFree(mixed_scratch_);
+void Model::ReleaseAllDeviceMemory() {
+  // Eject contract: free every device allocation this model owns. Idempotent
+  // (pointers nulled / vectors cleared after freeing).
+  if (mixed_scratch_ != nullptr) {
+    (void)hipFree(mixed_scratch_);
+    mixed_scratch_ = nullptr;
+    mixed_scratch_bytes_ = 0;
+  }
   for (void* p : device_allocations_) {
     if (p != nullptr) (void)hipFree(p);
   }
+  device_allocations_.clear();
 }
+
+Model::~Model() { ReleaseAllDeviceMemory(); }
 
 namespace {
 // llama.cpp Gemma4 conversion synthesises rope_freqs for the proportional

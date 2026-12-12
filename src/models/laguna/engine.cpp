@@ -282,17 +282,22 @@ void LagunaGemm(const TensorRef& w, const float* x, __half* x16,
 
 }  // namespace
 
-Model::~Model() {
+void Model::ReleaseAllDeviceMemory() {
   for (void* p : device_allocations_) {
     if (p != nullptr) (void)hipFree(p);
   }
-  for (const auto& r : registered_regions_) {
+  device_allocations_.clear();
+  for (auto& r : registered_regions_) {
     if (r.host_copy != nullptr) {
       (void)hipHostUnregister(r.host_copy);
       (void)munmap(r.host_copy, r.size);
+      r.host_copy = nullptr;
     }
   }
+  registered_regions_.clear();
 }
+
+Model::~Model() { ReleaseAllDeviceMemory(); }
 
 std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                    const ModelOptions& options,

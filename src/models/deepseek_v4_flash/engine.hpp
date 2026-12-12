@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_DEEPSEEK_V4_FLASH_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -44,9 +45,11 @@ struct SessionDsparkBatchItem {
 /// GPU operations, including session creation/destruction, share scratch
 /// storage and must be serialized. Use the batch APIs to advance concurrent
 /// requests; the server scheduler owns and serializes their dispatch.
-class Model final : public std::enable_shared_from_this<Model> {
+class Model final : public std::enable_shared_from_this<Model>,
+                  public core::engine::DeviceMemoryOwner {
 public:
   ~Model();
+  void ReleaseAllDeviceMemory() override;
 
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;

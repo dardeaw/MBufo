@@ -13,6 +13,7 @@
 #define MBUFO_MODELS_BGE_M3_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -110,7 +111,7 @@ class EngineSession {
 /// Immutable, shareable bge-m3 model: GGUF storage plus the F32 compute
 /// mirror plus the Unigram tokenizer. The GgufReader is owned here so mapped
 /// storage outlives every session.
-class EngineModel {
+class EngineModel final : public core::engine::DeviceMemoryOwner {
  public:
   EngineModel(const EngineModel&) = delete;
   EngineModel& operator=(const EngineModel&) = delete;
@@ -140,6 +141,8 @@ class EngineModel {
                                     std::string* error_msg = nullptr);
   /// Eject: release the NPU weights (waits for an in-flight NPU run).
   void UnloadNpuWeights();
+  /// Eject contract: release device/NPU residency (forwards to Unload).
+  void ReleaseAllDeviceMemory() override;
   [[nodiscard]] bool npu_weights_resident() const noexcept {
     return npu_weights_resident_;
   }

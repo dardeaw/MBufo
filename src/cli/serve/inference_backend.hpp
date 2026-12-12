@@ -92,6 +92,10 @@ public:
   InferenceBackend();
   ~InferenceBackend() override;
 
+  /// Eject contract: forward device-memory release to the runner/engine so
+  /// dropping this backend actually returns device residency. Idempotent.
+  void ReleaseDeviceMemory() override;
+
   InferenceBackend(const InferenceBackend&) = delete;
   InferenceBackend& operator=(const InferenceBackend&) = delete;
   InferenceBackend(InferenceBackend&&) = delete;

@@ -633,19 +633,22 @@ struct Session::Impl {
   }
 };
 
-Model::~Model() {
+void Model::ReleaseAllDeviceMemory() {
   for (auto it = zc_maps_.rbegin(); it != zc_maps_.rend(); ++it) {
     (void)hipHostUnregister(it->handle);
   }
   zc_maps_.clear();
   for (void* p : device_allocations_) {
-    (void)hipFree(p);
+    if (p != nullptr) (void)hipFree(p);
   }
+  device_allocations_.clear();
   if (blas_handle_ != nullptr) {
     (void)hipblasDestroy(blas_handle_);
     blas_handle_ = nullptr;
   }
 }
+
+Model::~Model() { ReleaseAllDeviceMemory(); }
 
 std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                    const ModelOptions& options,

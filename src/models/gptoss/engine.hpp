@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_GPTOSS_ENGINE_HPP_
 
 #include <cstdint>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <memory>
 #include <span>
 #include <string>
@@ -45,9 +46,11 @@ struct ZeroCopyMap {
 /// MoE decode takes the fused core pair with the routed/vec sequence as
 /// fallback; attention is a model-local dense F16 kernel (sinks + sliding
 /// window) over f16 or dequantized-q8 KV.
-class Model final : public std::enable_shared_from_this<Model> {
+class Model final : public std::enable_shared_from_this<Model>,
+                  public core::engine::DeviceMemoryOwner {
  public:
   ~Model();
+  void ReleaseAllDeviceMemory() override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 

@@ -1085,11 +1085,12 @@
         ]
       },
       "huggingface": {
-        "repo": "poolside/Laguna-S-2.1-GGUF",
+        "repo": "bartowski/Laguna-S-2.1-GGUF",
         "repos": [
+          "bartowski/Laguna-S-2.1-GGUF",
           "poolside/Laguna-S-2.1-GGUF"
         ],
-        "url": "https://huggingface.co/poolside/Laguna-S-2.1-GGUF",
+        "url": "https://huggingface.co/bartowski/Laguna-S-2.1-GGUF",
         "is_search_url": false
       },
       "quant_formats": {
@@ -1126,7 +1127,8 @@
         "/v1/completions"
       ],
       "status": "production",
-      "default_subdir": "laguna-2.1-s"
+      "default_subdir": "laguna-2.1-s",
+      "notes": "Official poolside Q4_K_M ships BF16 routed experts in blk.40-47 (non-compliant for Q4_K_M); use bartowski quant (Q4_K/Q6_K throughout, verified header)."
     },
     {
       "id": "inkling-2-mini",

@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_LLAMA_ENGINE_HPP_
 
 #include <cstdint>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <memory>
 #include <span>
 #include <string>
@@ -30,9 +31,11 @@ class SessionSnapshot;
 /// decoder, e.g. Llama-3.1-8B) on gfx1151. GEMM rides the shared core
 /// (GemvBatched decode / DenseF16Gemm prefill); attention rides the shared
 /// dispatcher for q8 KV and a local dense F16 kernel otherwise.
-class Model final : public std::enable_shared_from_this<Model> {
+class Model final : public std::enable_shared_from_this<Model>,
+                  public core::engine::DeviceMemoryOwner {
  public:
   ~Model();
+  void ReleaseAllDeviceMemory() override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 

@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_GLIMMER_ENGINE_HPP_
 
 #include <atomic>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -43,9 +44,11 @@ class Session;
 /// F16 kernel with SWA windowing, with the single-session and multi-session
 /// (DecodeBatch) fast paths routed through the shared unified mixed-batch
 /// launcher (refusal falls back to the legacy cores, F16 semantics intact).
-class Model final : public std::enable_shared_from_this<Model> {
+class Model final : public std::enable_shared_from_this<Model>,
+                  public core::engine::DeviceMemoryOwner {
  public:
   ~Model();
+  void ReleaseAllDeviceMemory() override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 

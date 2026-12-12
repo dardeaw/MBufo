@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_INKLING_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -43,9 +44,11 @@ class Session;
 /// fused situ activation, 3-pass loop with message gates) through shared core
 /// GEMM/SoftCap/Argmax launchers; only the genuinely model-unique elementwise
 /// kernels live in src/models/inkling/kernels/.
-class Model final : public std::enable_shared_from_this<Model> {
+class Model final : public std::enable_shared_from_this<Model>,
+                  public core::engine::DeviceMemoryOwner {
  public:
   ~Model();
+  void ReleaseAllDeviceMemory() override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 

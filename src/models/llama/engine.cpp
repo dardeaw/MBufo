@@ -286,11 +286,14 @@ struct Session::Impl {
   }
 };
 
-Model::~Model() {
+void Model::ReleaseAllDeviceMemory() {
   for (void* p : device_allocations_) {
-    (void)hipFree(p);
+    if (p != nullptr) (void)hipFree(p);
   }
+  device_allocations_.clear();
 }
+
+Model::~Model() { ReleaseAllDeviceMemory(); }
 
 std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                    const ModelOptions& options,

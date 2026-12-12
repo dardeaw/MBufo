@@ -947,19 +947,25 @@ bool F32Check(const TensorRef& t, const char* what, std::string* error_msg) {
 
 }  // namespace
 
-Model::~Model() {
+void Model::ReleaseAllDeviceMemory() {
   for (void* dev : device_allocations_) {
     if (dev != nullptr) (void)hipFree(dev);
   }
-  for (const auto& r : registered_regions_) {
+  device_allocations_.clear();
+  for (auto& r : registered_regions_) {
     if (r.host_copy == nullptr) continue;
     (void)hipHostUnregister(r.host_copy);
     // Converted F16/Q8_0 buffers are heap vectors owned by converted_f16_ /
     // converted_q80_, not anonymous mmaps: unregister only, never munmap.
-    if (r.heap_backed) continue;
-    (void)munmap(r.host_copy, r.size);
+    if (!r.heap_backed) {
+      (void)munmap(r.host_copy, r.size);
+    }
+    r.host_copy = nullptr;
   }
+  registered_regions_.clear();
 }
+
+Model::~Model() { ReleaseAllDeviceMemory(); }
 
 std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                    const ModelOptions& options,

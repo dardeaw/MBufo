@@ -1092,6 +1092,12 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
 
 class QwenTextRunner final : public HipTextModelRunner {
 public:
+  void ReleaseAllDeviceMemory() override {
+    // model_ is shared_ptr<const QwenGpuModel>; eject is terminal for this
+    // backend instance, so const_cast through to the contract is safe.
+    if (model_ != nullptr)
+      const_cast<hip::QwenGpuModel*>(model_.get())->ReleaseAllDeviceMemory();
+  }
   // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch; native merged advance + prefill chunk
   // (non-DFlash); native merged DFlash decode + prefill chunk (DecodeBatchWithPrefillChunk, lanes then chunk).
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
@@ -1945,6 +1951,9 @@ const DeepSeekTextRunnerState& RequireDeepSeekState(
 class DeepSeekTextRunner final : public HipTextModelRunner,
                                   public ISnapshotCapable {
 public:
+  void ReleaseAllDeviceMemory() override {
+    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  }
   // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch below; no merged prefill+decode.
   MBUFO_RUNNER_NO_MIXED_BATCH();
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
@@ -2712,6 +2721,9 @@ const QwenFlashNextTextRunnerState& RequireQwenFlashNextState(
 
 class QwenFlashNextTextRunner final : public HipTextModelRunner {
 public:
+  void ReleaseAllDeviceMemory() override {
+    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
   }
@@ -3681,6 +3693,9 @@ const GptOssTextRunnerState& RequireGptOssState(const TextRunnerState& state) {
 class GptOssTextRunner final : public HipTextModelRunner,
                                public ISnapshotCapable {
  public:
+  void ReleaseAllDeviceMemory() override {
+    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  }
   // Batch contract (see TextModelRunner): serial DecodeBatch (no multi-token
   // decode); native AdvanceBatch and AdvanceBatchWithPrefillChunk (one
   // layer-synchronous engine pass, every lane on its own single-token decode
@@ -4275,6 +4290,9 @@ class LagunaTextRunnerSnapshot final : public TextRunnerSnapshot {
 class LagunaTextRunner final : public HipTextModelRunner,
                                public ISnapshotCapable {
  public:
+  void ReleaseAllDeviceMemory() override {
+    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  }
   // Batch contract (see TextModelRunner): DecodeBatch is serial (no multi-token decode); AdvanceBatch and the
   // merged plain-advance + prefill chunk are native. Native means one in-order engine pass with a single host
   // sync in which every lane keeps the exact single-session decode core and the chunk keeps the prefill core
@@ -4856,6 +4874,9 @@ class InklingTextRunnerState final : public TextRunnerState {
 class InklingTextRunner final : public HipTextModelRunner,
                                 public ISnapshotCapable {
  public:
+  void ReleaseAllDeviceMemory() override {
+    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  }
   // Batch contract (see TextModelRunner): DecodeBatch is serial; AdvanceBatch and the merged plain-advance +
   // prefill chunk are native when the runner has no DSpark draft. Native means one in-order engine pass on one
   // stream with one host sync: every lane relaunches its own captured decode graph (unchanged arithmetic) and the
@@ -5481,6 +5502,9 @@ const LlamaTextRunnerState& RequireLlamaState(const TextRunnerState& state) {
 class LlamaTextRunner final : public HipTextModelRunner,
                               public ISnapshotCapable {
  public:
+  void ReleaseAllDeviceMemory() override {
+    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  }
   // Batch contract (see TextModelRunner): serial DecodeBatch (no speculative decode); native AdvanceBatch and
   // AdvanceBatchWithPrefillChunk for Q8_0 weights (serial / refusing otherwise); the multi-token merged entry point is
   // an explicit refusal.
@@ -6198,6 +6222,9 @@ const GlimmerTextRunnerState& RequireGlimmerState(
 
 class GlimmerTextRunner : public HipTextModelRunner {
  public:
+  void ReleaseAllDeviceMemory() override {
+    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  }
   // Batch contract (see TextModelRunner): native DecodeBatch / AdvanceBatch / AdvanceBatchWithPrefillChunk (all
   // without a shared draft; with one they fall back to serial or refuse); the multi-token merged entry point is an
   // explicit refusal because the DFlash verify path is per-session.
@@ -7157,6 +7184,9 @@ const Gemma4TextRunnerState& RequireGemma4State(const TextRunnerState& state) {
 class Gemma4TextRunner final : public HipTextModelRunner,
                                public ISnapshotCapable {
  public:
+  void ReleaseAllDeviceMemory() override {
+    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  }
   // Batch contract (see TextModelRunner): serial DecodeBatch/AdvanceBatch;
   // native merged plain-advance + prefill chunk (one layer pass carries the
   // decode lanes and the chunk); MTP multi-token decode refuses the merge.
@@ -7698,6 +7728,28 @@ InferenceBackend::InferenceBackend() : impl_(std::make_unique<Impl>()) {
 #endif
 }
 
+void InferenceBackend::ReleaseDeviceMemory() {
+#if defined(ENGINE_ENABLE_HIP)
+  if (device_lost()) return;
+  std::shared_ptr<const Impl::State> state;
+  {
+    const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    state = impl_->state;
+  }
+  if (state != nullptr && state->scheduler != nullptr) {
+    // Eject is terminal for this backend: the runner will never serve
+    // again, so const_cast through the const scheduler accessor is safe.
+    const_cast<TextModelRunner&>(state->scheduler->runner())
+        .ReleaseAllDeviceMemory();
+  }
+  {
+    const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
+    if (impl_->embedder != nullptr) impl_->embedder->ReleaseAllDeviceMemory();
+    if (impl_->reranker != nullptr) impl_->reranker->ReleaseAllDeviceMemory();
+  }
+#endif
+}
+
 InferenceBackend::~InferenceBackend() {
 #if defined(ENGINE_ENABLE_HIP)
   const bool lost = device_lost();
@@ -7714,6 +7766,7 @@ InferenceBackend::~InferenceBackend() {
                                    reinterpret_cast<void*>(std::uintptr_t{0}));
     }
   }
+  ReleaseDeviceMemory();
   impl_.reset();
   if (!lost) {
     (void)hipDeviceSynchronize();

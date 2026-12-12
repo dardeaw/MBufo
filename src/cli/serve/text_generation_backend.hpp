@@ -352,6 +352,12 @@ public:
     return std::ranges::find(names, name) != names.end();
   }
   [[nodiscard]] virtual bool ready() const = 0;
+  /// Release all device memory held by this backend so eject returns UMA /
+  /// VRAM residency to the OS. Pure virtual at the backend contract: every
+  /// concrete backend MUST implement compliant release (forwarding to its
+  /// runner/engine). Idempotent; the serve layer calls it before dropping
+  /// the backend on eject.
+  virtual void ReleaseDeviceMemory() = 0;
   /// True once a failed generation showed that the execution device can no
   /// longer run work, for example after a GPU reset. The loss is permanent.
   [[nodiscard]] virtual bool device_lost() const { return false; }

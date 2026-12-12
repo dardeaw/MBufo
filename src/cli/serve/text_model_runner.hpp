@@ -361,6 +361,12 @@ public:
   /// model can never silently fall through the agent interlock.
   [[nodiscard]] virtual mbufo::ReasoningCapability reasoning_capability()
       const = 0;
+  /// Free every device allocation owned through this runner (weights, KV,
+  /// scratch). Pure virtual on purpose: a new runner cannot compile until
+  /// it implements compliant eject release, so no engine can leak device
+  /// residency across load/eject cycles. Must be idempotent and safe after
+  /// partial load failure. Called by the backend before dropping the model.
+  virtual void ReleaseAllDeviceMemory() = 0;
   /// Zero when the vocabulary cannot be enumerated.
   [[nodiscard]] virtual std::uint32_t VocabularySize() const { return 0; }
   /// A budget for a prompt that opens reasoning, or null when the tags are not
