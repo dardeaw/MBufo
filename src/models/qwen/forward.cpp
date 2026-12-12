@@ -117,6 +117,11 @@ void ForwardEmbedding(std::uint32_t token_id, const QwenTensorRef& token_embd,
     if (token_embd.type == core::GgmlType::kF32) {
       const auto* ptr = static_cast<const float*>(token_embd.data) + offset;
       std::copy_n(ptr, hidden_size, hidden_out.data());
+    } else if (token_embd.type == core::GgmlType::kF16) {
+      const auto* ptr =
+          static_cast<const std::uint16_t*>(token_embd.data) + offset;
+      quant::Dequantize(core::GgmlType::kF16, ptr, hidden_out.data(),
+                        hidden_size);
     } else if (token_embd.type == core::GgmlType::kBF16) {
       const auto* ptr =
           static_cast<const std::uint16_t*>(token_embd.data) + offset;

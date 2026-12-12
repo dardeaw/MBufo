@@ -998,7 +998,6 @@
         "dspark"
       ],
       "kv_cache": [
-        "q8",
         "f16"
       ],
       "http_routes": [
@@ -1231,7 +1230,8 @@
         "recommended": "Q8_0"
       },
       "supported_backends": [
-        "gpu_hip"
+        "gpu_hip",
+        "npu_bf16"
       ],
       "recommended_backend": "gpu_hip",
       "speculative": [],
@@ -1436,7 +1436,8 @@
         "recommended": "Q8_0"
       },
       "supported_backends": [
-        "gpu_hip"
+        "gpu_hip",
+        "npu_bf16"
       ],
       "recommended_backend": "gpu_hip",
       "http_routes": [

@@ -108,7 +108,12 @@ static void* ResolveRegisteredDevice(
 
 bool MirrorTensor(TensorRef& t,
                   const std::vector<Model::RegisteredRegion>& regions,
-                  std::vector<void*>& owned, std::string* error_msg) {
+                  std::vector<void*>& owned, std::string* error_msg,
+                  const std::shared_ptr<const std::atomic<bool>>& cancel = {}) {
+  if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+    if (error_msg != nullptr && error_msg->empty()) *error_msg = "load cancelled";
+    return false;
+  }
   if (t.empty()) return true;
   // Convert Q6_K routed expert-down weights to Q8_0 on GPU so
   // LaunchDecodeMoeKQuant & RoutedF16Gemm handle every MoE layer uniformly.
@@ -134,13 +139,8 @@ bool MirrorTensor(TensorRef& t,
         return false;
       }
       kernels::ConvertQ6KToQ80(q6k_src, dev, elems, nullptr);
-      const bool sync_ok =
-          Check(hipStreamSynchronize(nullptr), error_msg, "q6k->q80 convert");
+      // No per-tensor sync here either; UploadWeights syncs once at the end.
       if (q6k_tmp != nullptr) (void)hipFree(q6k_tmp);
-      if (!sync_ok) {
-        (void)hipFree(dev);
-        return false;
-      }
       t.device = dev;
       t.type = core::GgmlType::kQ8_0;
       t.size_bytes = q80_bytes;
@@ -166,12 +166,12 @@ bool MirrorTensor(TensorRef& t,
   t.device = dev;
   owned.push_back(dev);
   if (t.type == core::GgmlType::kBF16) {
+    // No per-tensor sync here: UploadWeights synchronizes once at the end.
+    // (Per-tensor hipStreamSynchronize stalled laguna-s loads for tens of
+    // minutes on the 24 large routed-expert BF16 tensors.)
     kernels::ConvertBf16ToF16(static_cast<const std::uint16_t*>(dev),
                               static_cast<__half*>(dev), t.size_bytes / 2,
                               nullptr);
-    if (!Check(hipStreamSynchronize(nullptr), error_msg, "bf16 convert")) {
-      return false;
-    }
     t.type = core::GgmlType::kF16;
   }
   return true;
@@ -179,42 +179,70 @@ bool MirrorTensor(TensorRef& t,
 
 bool UploadWeights(ModelWeights& w,
                    const std::vector<Model::RegisteredRegion>& regions,
-                   std::vector<void*>& owned, std::string* error_msg) {
-  if (!MirrorTensor(w.token_embd, regions, owned, error_msg) ||
-      !MirrorTensor(w.output_norm, regions, owned, error_msg) ||
-      !MirrorTensor(w.output, regions, owned, error_msg)) {
+                   std::vector<void*>& owned, std::string* error_msg,
+                   const std::shared_ptr<const std::atomic<bool>>& cancel = {}) {
+  const auto cancelled = [&cancel]() {
+    return cancel != nullptr && cancel->load(std::memory_order_relaxed);
+  };
+  if (cancelled()) {
+    if (error_msg != nullptr) *error_msg = "load cancelled";
     return false;
   }
+  if (!MirrorTensor(w.token_embd, regions, owned, error_msg, cancel) ||
+      !MirrorTensor(w.output_norm, regions, owned, error_msg, cancel) ||
+      !MirrorTensor(w.output, regions, owned, error_msg, cancel)) {
+    return false;
+  }
+  std::size_t layer_idx = 0;
   for (auto& l : w.layers) {
-    if (!MirrorTensor(l.attn_norm, regions, owned, error_msg) ||
-        !MirrorTensor(l.wq, regions, owned, error_msg) ||
-        !MirrorTensor(l.wk, regions, owned, error_msg) ||
-        !MirrorTensor(l.wv, regions, owned, error_msg) ||
-        !MirrorTensor(l.wo, regions, owned, error_msg) ||
-        !MirrorTensor(l.attn_q_norm, regions, owned, error_msg) ||
-        !MirrorTensor(l.attn_k_norm, regions, owned, error_msg) ||
-        !MirrorTensor(l.attn_gate, regions, owned, error_msg) ||
-        !MirrorTensor(l.ffn_norm, regions, owned, error_msg)) {
+    if (cancelled()) {
+      if (error_msg != nullptr) *error_msg = "load cancelled";
+      return false;
+    }
+    if (layer_idx % 8 == 0 || w.layers.size() <= 8) {
+      std::fprintf(stderr,
+                   "[laguna] uploading weights: layer %zu/%zu\n", layer_idx,
+                   w.layers.size());
+      std::fflush(stderr);
+    }
+    ++layer_idx;
+    if (!MirrorTensor(l.attn_norm, regions, owned, error_msg, cancel) ||
+        !MirrorTensor(l.wq, regions, owned, error_msg, cancel) ||
+        !MirrorTensor(l.wk, regions, owned, error_msg, cancel) ||
+        !MirrorTensor(l.wv, regions, owned, error_msg, cancel) ||
+        !MirrorTensor(l.wo, regions, owned, error_msg, cancel) ||
+        !MirrorTensor(l.attn_q_norm, regions, owned, error_msg, cancel) ||
+        !MirrorTensor(l.attn_k_norm, regions, owned, error_msg, cancel) ||
+        !MirrorTensor(l.attn_gate, regions, owned, error_msg, cancel) ||
+        !MirrorTensor(l.ffn_norm, regions, owned, error_msg, cancel)) {
       return false;
     }
     if (!l.is_moe) {
-      if (!MirrorTensor(l.ffn_gate, regions, owned, error_msg) ||
-          !MirrorTensor(l.ffn_up, regions, owned, error_msg) ||
-          !MirrorTensor(l.ffn_down, regions, owned, error_msg)) {
+      if (!MirrorTensor(l.ffn_gate, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.ffn_up, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.ffn_down, regions, owned, error_msg, cancel)) {
         return false;
       }
     } else {
-      if (!MirrorTensor(l.ffn_gate_inp, regions, owned, error_msg) ||
-          !MirrorTensor(l.exp_probs_b, regions, owned, error_msg) ||
-          !MirrorTensor(l.ffn_gate_exps, regions, owned, error_msg) ||
-          !MirrorTensor(l.ffn_up_exps, regions, owned, error_msg) ||
-          !MirrorTensor(l.ffn_down_exps, regions, owned, error_msg) ||
-          !MirrorTensor(l.ffn_gate_shexp, regions, owned, error_msg) ||
-          !MirrorTensor(l.ffn_up_shexp, regions, owned, error_msg) ||
-          !MirrorTensor(l.ffn_down_shexp, regions, owned, error_msg)) {
+      if (!MirrorTensor(l.ffn_gate_inp, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.exp_probs_b, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.ffn_gate_exps, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.ffn_up_exps, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.ffn_down_exps, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.ffn_gate_shexp, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.ffn_up_shexp, regions, owned, error_msg, cancel) ||
+          !MirrorTensor(l.ffn_down_shexp, regions, owned, error_msg, cancel)) {
         return false;
       }
     }
+  }
+  if (cancelled()) {
+    if (error_msg != nullptr) *error_msg = "load cancelled";
+    return false;
+  }
+  // Single sync for every queued BF16->F16 / Q6K->Q8_0 conversion.
+  if (!Check(hipStreamSynchronize(nullptr), error_msg, "weight convert")) {
+    return false;
   }
   return true;
 }
@@ -320,7 +348,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
         {reg.data, device_data, host_copy, reg.size});
   }
   if (!UploadWeights(*m->weights_, m->registered_regions_,
-                     m->device_allocations_, error_msg)) {
+                     m->device_allocations_, error_msg, options.load_cancel)) {
     return nullptr;
   }
   return m;

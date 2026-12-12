@@ -74,6 +74,18 @@ bool ModelRegistry::Remove(const std::string& id, std::string* error) {
 
 bool ModelRegistry::SetDefault(const std::string& id, std::string* error) {
   std::lock_guard lock(mutex_);
+  bool found = false;
+  for (auto& entry : order_) {
+    const bool hit = entry->id == id;
+    entry->config.is_default = hit;
+    found = found || hit;
+  }
+  if (!found) {
+    if (error != nullptr) *error = "model '" + id + "' is not loaded";
+    return false;
+  }
+  // Keep the explicit default first in registration order so empty-name
+  // Resolve() and LRU protection agree with the designation.
   for (std::size_t i = 0; i < order_.size(); ++i) {
     if (order_[i]->id != id) continue;
     if (i > 0) {
@@ -81,10 +93,9 @@ bool ModelRegistry::SetDefault(const std::string& id, std::string* error) {
       order_.erase(order_.begin() + static_cast<std::ptrdiff_t>(i));
       order_.insert(order_.begin(), std::move(entry));
     }
-    return true;
+    break;
   }
-  if (error != nullptr) *error = "model '" + id + "' is not loaded";
-  return false;
+  return true;
 }
 
 std::shared_ptr<TextGenerationBackend> ModelRegistry::Resolve(
@@ -136,13 +147,23 @@ std::vector<ModelRegistry::Info> ModelRegistry::List() const {
     info.reasoning = entry->backend
                          ? entry->backend->reasoning_capability()
                          : ReasoningCapability{};
-    info.is_default = (entry->id == default_id);
+    info.is_default = entry->config.is_default;
+    info.is_implicit_default =
+        !entry->config.is_default && entry->id == default_id;
     info.config = entry->config;
     if (entry->backend) {
       info.path = entry->backend->model_path();
       info.backend = entry->backend->device_target();
       info.supports_images = entry->backend->supports_images();
       info.sessions = entry->backend->session_states();
+      if (info.sessions.empty() && info.ready) {
+        // Encoder-only backends (embedding/reranker) expose no scheduler
+        // sessions, but they do serve one serialized execution slot. Report
+        // that single slot so /admin/models never shows a loaded model with
+        // total_sessions=0 (which reads as "not loaded" in the UI).
+        TextGenerationBackend::SessionState slot{};
+        info.sessions.push_back(slot);
+      }
       info.total_sessions = info.sessions.size();
       for (const auto& s : info.sessions) {
         if (s.processing) ++info.active_sessions;

@@ -1,6 +1,7 @@
 #ifndef MBUFO_MODELS_LAGUNA_ENGINE_HPP_
 #define MBUFO_MODELS_LAGUNA_ENGINE_HPP_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -20,6 +21,9 @@ namespace mbufo::models::laguna {
 struct ModelOptions {
   std::uint32_t max_context = 32768;
   std::string kv_cache_quant = "f16";
+  /// Cooperative load cancellation; checked between weight-upload layers.
+  /// Null = never cancel.
+  std::shared_ptr<const std::atomic<bool>> load_cancel;
 };
 
 class Session;

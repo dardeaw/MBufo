@@ -79,14 +79,34 @@ bool MirrorTensor(TensorRef& t, std::vector<void*>& owned,
 }
 
 bool UploadWeights(ModelWeights& w, std::vector<void*>& owned,
-                   std::string* error_msg) {
+                   std::string* error_msg,
+                   const std::shared_ptr<const std::atomic<bool>>& cancel = {}) {
+  const auto cancelled = [&cancel]() {
+    return cancel != nullptr && cancel->load(std::memory_order_relaxed);
+  };
+  if (cancelled()) {
+    if (error_msg != nullptr) *error_msg = "load cancelled";
+    return false;
+  }
   if (!MirrorTensor(w.token_embd, owned, error_msg))
     return false;
   if (!MirrorTensor(w.output_norm, owned, error_msg))
     return false;
   if (!MirrorTensor(w.output, owned, error_msg))
     return false;
+  std::size_t layer_idx = 0;
   for (auto& l : w.layers) {
+    if (cancelled()) {
+      if (error_msg != nullptr) *error_msg = "load cancelled";
+      return false;
+    }
+    if (layer_idx % 8 == 0 || w.layers.size() <= 8) {
+      std::fprintf(stderr,
+                   "[glimmer] uploading weights: layer %zu/%zu\n", layer_idx,
+                   w.layers.size());
+      std::fflush(stderr);
+    }
+    ++layer_idx;
     if (!MirrorTensor(l.attn_norm, owned, error_msg))
       return false;
     if (!MirrorTensor(l.wq, owned, error_msg))
@@ -451,7 +471,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   model_owner->weights_ =
       std::make_unique<ModelWeights>(std::move(*weights));
   if (!UploadWeights(*model_owner->weights_, model_owner->device_allocations_,
-                     &load_error)) {
+                     &load_error, options.load_cancel)) {
     if (error_msg != nullptr)
       *error_msg = "Failed to mirror glimmer weights to device: " + load_error;
     return nullptr;

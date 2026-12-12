@@ -32,6 +32,11 @@ struct LoadedModelConfig {
   bool enable_disk_cache{false};
   std::string device{"gpu"};
   std::string npu_quant;
+  /// Explicit primary/default designation (startup primary or an admin
+  /// set_default). Distinct from the implicit first-ready routing fallback:
+  /// `Info::is_default` reports this flag, while empty-name Resolve() still
+  /// falls back to the first ready entry when nothing is explicit.
+  bool is_default{false};
 };
 
 class ModelRegistry final {
@@ -76,7 +81,12 @@ public:
     std::uint64_t last_used_ms{0};
     std::uint64_t idle_ms{0};
     bool ready{false};
+    /// True only for the explicitly designated primary (config.is_default or
+    /// SetDefault), not merely the first-ready routing fallback.
     bool is_default{false};
+    /// First-ready fallback used for empty-name routing when no explicit
+    /// default exists. Informational; UI badges key off is_default.
+    bool is_implicit_default{false};
     bool supports_images{false};
     bool speculative{false};
     LoadedModelConfig config;

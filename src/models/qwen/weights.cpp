@@ -65,7 +65,11 @@ enum class TensorRole : std::uint8_t {
       // wrong block layout.
       // opt-q4kxl: token_embd.weight is Q4_K in the UD-Q4_K_XL shard; the
       // lookup kernels decode any DecodeQuantSub16-backed format directly.
-      return type == core::GgmlType::kF32 || type == core::GgmlType::kBF16 ||
+      // F16: the HIP gather (AllFormats in dequant_rows.hip) has an exact
+      // half2float trait and the CPU ForwardEmbedding decodes it explicitly;
+      // the Qwen3-Reranker .f16 artifact stores token_embd as F16.
+      return type == core::GgmlType::kF32 || type == core::GgmlType::kF16 ||
+             type == core::GgmlType::kBF16 ||
              type == core::GgmlType::kQ8_0 || type == core::GgmlType::kQ4_K ||
              type == core::GgmlType::kQ3_K || type == core::GgmlType::kQ5_K ||
              type == core::GgmlType::kQ6_K || type == core::GgmlType::kIQ4_NL ||
@@ -82,7 +86,10 @@ enum class TensorRole : std::uint8_t {
       // opt-q4kxl: the Unsloth UD-Q4_K_XL shard mixes Q5_K, IQ4_XS, Q4_K, Q6_K,
       // IQ4_NL, Q3_K and IQ3_S across projections, and every one of them has an
       // in-kernel decoder, so all are accepted here.
-      return type == core::GgmlType::kF32 || type == core::GgmlType::kBF16 ||
+      // F16: HIP GEMM AllFormats and CPU Dequantize/Dot both decode F16
+      // exactly; the Qwen3-Reranker .f16 head (output.weight) is F16.
+      return type == core::GgmlType::kF32 || type == core::GgmlType::kF16 ||
+             type == core::GgmlType::kBF16 ||
              type == core::GgmlType::kQ8_K || type == core::GgmlType::kQ8_0 ||
              type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K ||
              type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ3_K ||

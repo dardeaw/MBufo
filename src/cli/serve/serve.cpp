@@ -1877,6 +1877,8 @@ int RunServe(std::span<const char* const> args) {
         startup_loaded_cfg.enable_disk_cache = startup_enable_disk_cache;
         startup_loaded_cfg.device = startup_device;
         startup_loaded_cfg.npu_quant = startup_npu_quant;
+        // The process-start primary model is the explicit default.
+        startup_loaded_cfg.is_default = true;
         if (!registry->Add(primary, std::move(aliases), std::move(backend),
                            &reg_err, std::move(startup_loaded_cfg))) {
           std::cerr << "Error: registry add failed: " << reg_err << "\n";
@@ -1970,7 +1972,7 @@ int RunServe(std::span<const char* const> args) {
                     .capacity_bytes = cache_ram_bytes},
                 spec_kv, spec.enable_yarn,
                 spec.kv_cache_quant_supplied && spec_kv == "q8",
-                spec.device, spec.npu_quant)) {
+                spec.device, spec.npu_quant, spec.cancel)) {
           return nullptr;
         }
         // Advertise the registry id + aliases so serves_model() accepts them.

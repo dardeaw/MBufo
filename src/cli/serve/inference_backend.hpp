@@ -1,6 +1,7 @@
 #ifndef MBUFO_SERVER_INFERENCE_BACKEND_HPP_
 #define MBUFO_SERVER_INFERENCE_BACKEND_HPP_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -111,7 +112,8 @@ public:
             bool enable_yarn = false,
             bool kv_cache_quant_supplied = false,
             const std::string& device_target = "gpu",
-            const std::string& npu_quant = {});
+            const std::string& npu_quant = {},
+            const std::shared_ptr<const std::atomic<bool>>& load_cancel = {});
 
 #if defined(ENGINE_ENABLE_HIP)
   /// Installs a previously loaded model without duplicating mapped weights.

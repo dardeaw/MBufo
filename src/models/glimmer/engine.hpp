@@ -1,6 +1,7 @@
 #ifndef MBUFO_MODELS_GLIMMER_ENGINE_HPP_
 #define MBUFO_MODELS_GLIMMER_ENGINE_HPP_
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,6 +29,9 @@ struct ModelOptions {
   // grid, post-RoPE rows quantized straight in; SWA layers pre-shift past
   // the window, mirroring the llama q8 path).
   std::string kv_cache_quant = "f16";
+  /// Cooperative load cancellation; checked between weight-upload layers.
+  /// Null = never cancel.
+  std::shared_ptr<const std::atomic<bool>> load_cancel;
 };
 
 class Session;

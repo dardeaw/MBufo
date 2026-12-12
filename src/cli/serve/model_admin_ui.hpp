@@ -983,6 +983,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         </div>
       </div>
       <span id="loading-elapsed" class="badge badge-primary">0.0s</span>
+      <button class="btn-sm btn-danger" id="loading-cancel" onclick="cancelCurrentLoad()" style="display:none;">Cancel Load</button>
     </div>
 
     <!-- LM Studio Style Unified Memory / VRAM Gate Bar -->
@@ -2077,13 +2078,42 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     function renderLoadingBanner() {
       const b = document.getElementById('loading-banner');
       const ld = stateModels.loading;
+      const cancelBtn = document.getElementById('loading-cancel');
       if (ld && ld.active) {
         b.style.display = 'flex';
         document.getElementById('loading-title').textContent = 'Loading model "' + ld.id + '" into GPU/UMA memory...';
-        document.getElementById('loading-sub').textContent = ld.path;
+        document.getElementById('loading-sub').textContent = ld.cancel_requested
+          ? (ld.path + ' — cancellation requested, aborting at next checkpoint…')
+          : ld.path;
         document.getElementById('loading-elapsed').textContent = (ld.elapsed_ms / 1000).toFixed(1) + 's';
+        if (cancelBtn) {
+          cancelBtn.style.display = ld.cancel_requested ? 'none' : '';
+          cancelBtn.disabled = !!ld.cancel_requested;
+        }
       } else {
         b.style.display = 'none';
+        if (cancelBtn) cancelBtn.style.display = 'none';
+      }
+    }
+
+    async function cancelCurrentLoad() {
+      const ld = stateModels.loading || {};
+      const id = ld.id || '';
+      try {
+        const res = await fetch('/admin/load/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id })
+        });
+        const data = await res.json();
+        if (data.cancelled) {
+          showToast(`Cancelling load of "${id}"…`);
+        } else {
+          showToast(data.note || 'No cancellable load in progress', true);
+        }
+        await fetchStatus();
+      } catch (e) {
+        showToast('Cancel failed: ' + e.message, true);
       }
     }
 
@@ -2475,43 +2505,124 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       dspark: 'dspark (Draft Spark)'
     };
 
-    function populateCtxOptions(supportsYarn, defaultVal) {
-      const ctxSel = document.getElementById('lm-ctx');
-      const opts = [
-        ['8192', '8,192 (8K - Low RAM)'],
-        ['16384', '16,384 (16K)'],
-        ['32768', '32,768 (32K - Balanced)'],
-        ['65536', '65,536 (64K)'],
-        ['131072', '131,072 (128K)'],
-        ['262144', '262,144 (256K - Full)']
-      ];
-      if (supportsYarn) {
-        opts.push(['524288', '524,288 (512K - YaRN)']);
-        opts.push(['1048576', '1,048,576 (1M - YaRN)']);
-      }
-      ctxSel.innerHTML = '';
-      opts.forEach(([v, label]) => {
+    function nativeCtxOf(m) {
+      const n = m && Number(m.native_context);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    }
+
+    function modelCanYarn(m) {
+      // Backend sets supports_yarn only when the runtime can extend past
+      // native (qwen4exp below 1M, i.e. Flash-Next 262144). Qwen4 native is
+      // 1M, so 512K/1M are native there and no checkbox is offered.
+      return !!(m && m.supports_yarn);
+    }
+
+    function ctxShort(v) {
+      if (v >= 1048576) return (v / 1048576) + 'M';
+      if (v >= 1024) return Math.round(v / 1024) + 'K';
+      return String(v);
+    }
+
+    function defaultCtxFor(m) {
+      const nat = nativeCtxOf(m);
+      const isEnc = m && (m.task === 'embedding' || m.task === 'reranker');
+      let want = isEnc ? 8192 : 32768;
+      if (nat > 0) want = Math.min(want, nat);
+      return want;
+    }
+
+    function kvOptionsFor(m) {
+      const catalogOpts = m && Array.isArray(m.kv_cache_options) ? m.kv_cache_options : null;
+      if (catalogOpts && catalogOpts.length) return catalogOpts.slice();
+      const arch = (m && m.architecture) || '';
+      const isChat = m && (!m.task || m.task === 'chat') && !m.sidecar;
+      if (!isChat) return [];
+      if (arch === 'laguna' || arch === 'deepseek4' || arch === 'deepseek4-dspark') return ['f16'];
+      if (arch === 'inkling2') return ['q8', 'k8v4', 'k4v8', 'f16'];
+      return ['q4', 'q8', 'k8v4', 'k4v8', 'f16'];
+    }
+
+    const KV_LABELS = {
+      q4: 'q4 K4V4 (Recommended)',
+      q8: 'q8 (0.5-bit grid)',
+      k8v4: 'k8v4 (K8V4)',
+      k4v8: 'k4v8 (K4V8)',
+      f16: 'fp16 (Full precision)'
+    };
+
+    function populateKvOptions(m, preferred) {
+      const sel = document.getElementById('lm-kv');
+      if (!sel) return;
+      const opts = kvOptionsFor(m);
+      sel.innerHTML = '';
+      opts.forEach(v => {
         const o = document.createElement('option');
         o.value = v;
+        o.textContent = KV_LABELS[v] || v;
+        sel.appendChild(o);
+      });
+      const want = (preferred && opts.includes(preferred)) ? preferred : (opts[0] || 'f16');
+      sel.value = want;
+      const arch = (m && m.architecture) || '';
+      sel.title = (arch === 'laguna')
+        ? 'Laguna stores KV in F16 regardless of this setting'
+        : (arch === 'deepseek4' || arch === 'deepseek4-dspark')
+          ? 'DeepSeek compressed KV is model-defined; only f16 is honored'
+          : 'q4/k8v4/k4v8 use packed 4-bit key/value grids and apply server-wide (process-global)';
+    }
+
+    function populateCtxOptions(m, defaultVal) {
+      const ctxSel = document.getElementById('lm-ctx');
+      const nat = nativeCtxOf(m);
+      const canYarn = modelCanYarn(m);
+      const ladder = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
+      const values = new Set(ladder);
+      if (nat > 0) values.add(nat);
+      const sorted = [...values].sort((a, b) => a - b).filter(v => {
+        if (nat > 0 && v > nat && !canYarn) return false;
+        if (nat > 0 && v > nat && canYarn && v > nat * 4) return false;
+        return true;
+      });
+      ctxSel.innerHTML = '';
+      sorted.forEach(v => {
+        const o = document.createElement('option');
+        o.value = String(v);
+        let label = v.toLocaleString('en-US') + ' (' + ctxShort(v);
+        if (nat > 0 && v === nat) label += ' - Native max';
+        else if (nat > 0 && v > nat) label += ' - YaRN x' + (v / nat);
+        else if (v === 32768) label += ' - Balanced';
+        label += ')';
         o.textContent = label;
         ctxSel.appendChild(o);
       });
-      ctxSel.value = String(defaultVal || 32768);
+      let want = Number(defaultVal) || defaultCtxFor(m);
+      if (nat > 0 && want > nat && !canYarn) want = nat;
+      if (!sorted.includes(want)) {
+        const below = sorted.filter(v => v <= want);
+        want = below.length ? below[below.length - 1] : sorted[0];
+      }
+      ctxSel.value = String(want);
     }
 
     function onModalCtxChange() {
+      const m = window._modalModel || {};
+      const nat = nativeCtxOf(m);
       const ctx = parseInt(document.getElementById('lm-ctx').value, 10) || 32768;
-      if (ctx > 262144 && document.getElementById('lm-yarn-wrap').style.display !== 'none') {
-        document.getElementById('lm-yarn').checked = true;
+      const yarnEl = document.getElementById('lm-yarn');
+      if (document.getElementById('lm-yarn-wrap').style.display !== 'none') {
+        if (nat > 0 && ctx > nat) yarnEl.checked = true;
+        else if (nat > 0 && ctx <= nat) yarnEl.checked = false;
       }
       updateModalEstimate();
     }
 
     function onModalYarnChange() {
+      const m = window._modalModel || {};
+      const nat = nativeCtxOf(m);
       const yarnChecked = document.getElementById('lm-yarn').checked;
       const ctxSel = document.getElementById('lm-ctx');
-      if (!yarnChecked && (parseInt(ctxSel.value, 10) || 0) > 262144) {
-        ctxSel.value = '262144';
+      if (!yarnChecked && nat > 0 && (parseInt(ctxSel.value, 10) || 0) > nat) {
+        ctxSel.value = String(nat);
       }
       updateModalEstimate();
     }
@@ -2570,8 +2681,10 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       document.getElementById('lm-sessions-wrap').style.display = canParallel ? 'block' : 'none';
       if (!canParallel) document.getElementById('lm-sessions').value = '1';
 
-      document.getElementById('lm-kv-wrap').style.display = isGpuChat ? 'block' : 'none';
+      const kvOpts = kvOptionsFor(m);
+      document.getElementById('lm-kv-wrap').style.display = (isGpuChat && kvOpts.length) ? 'block' : 'none';
       if (!isGpuChat) document.getElementById('lm-kv').value = 'fp16';
+      else if (resetSelections) populateKvOptions(m, document.getElementById('lm-kv').value);
 
       const isEmbGemma = (m.id_suggestion || '').toLowerCase().includes('embeddinggemma');
       const npuInProcess =
@@ -2643,11 +2756,11 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         }
       }
 
-      // Checkboxes: Primary Default (GPU Chat only), LRU Eviction (non-sidecar), YaRN (Qwen3.8-Flash-Next GPU only).
+      // Checkboxes: Primary Default (GPU Chat only), LRU Eviction (non-sidecar), YaRN (Flash-Next past native only).
       const isStartupEdit = (window._modalMode === 'startup_edit');
       const canDefault = isGpuChat;
       const canEvict = !isSidecar && !isStartupEdit;
-      const canYarn = isGpuChat && !!m.supports_yarn;
+      const canYarn = isGpuChat && modelCanYarn(m);
       const canAutoLoad = !isStartupEdit;
       document.getElementById('lm-default-wrap').style.display = canDefault ? 'flex' : 'none';
       if (!canDefault) document.getElementById('lm-default').checked = false;
@@ -2692,10 +2805,9 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       document.getElementById('lm-id').value = m.id_suggestion;
       document.getElementById('lm-aliases').value = '';
       document.getElementById('lm-path').value = m.path || '';
-      const isEnc = (m.task === 'embedding' || m.task === 'reranker');
-      populateCtxOptions(!!m.supports_yarn, isEnc ? 8192 : 32768);
+      populateCtxOptions(m, defaultCtxFor(m));
       document.getElementById('lm-sessions').value = '1';
-      document.getElementById('lm-kv').value = isEnc ? 'fp16' : 'q4';
+      populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : 'q4');
 
       const devSel = document.getElementById('lm-device');
       if (m.sidecar) {
@@ -2818,7 +2930,10 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         size_mib: loaded.estimated_resident_mib || loaded.file_size_mib || (cat && (cat.estimated_resident_mib || cat.size_mib)) || 4096,
         default_port: loaded.sidecar_port || (cat && cat.default_port) || 0,
         endpoint: loaded.endpoint || (cat && cat.endpoint) || '',
-        supports_yarn: (cat && cat.supports_yarn) || !!loaded.enable_yarn || ((loaded.context_length || 0) > 262144),
+        supports_yarn: !!(cat && cat.supports_yarn),
+        native_context: (cat && cat.native_context) || loaded.native_context || 0,
+        architecture: (cat && cat.architecture) || loaded.architecture || '',
+        kv_cache_options: (cat && cat.kv_cache_options) || loaded.kv_cache_options || [],
         supports_speculative: (cat && cat.supports_speculative) || !!(loaded.speculative_mode && loaded.speculative_mode !== 'off'),
         supported_speculative: (cat && Array.isArray(cat.supported_speculative) && cat.supported_speculative.length)
           ? cat.supported_speculative
@@ -2857,8 +2972,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         devSel.disabled = !(dual || (npuOk && gpuOk));
       }
 
-      const initYarn = !!loaded.enable_yarn || ((loaded.context_length || 0) > 262144);
-      populateCtxOptions(merged.supports_yarn || initYarn, loaded.context_length || 32768);
+      populateCtxOptions(merged, loaded.context_length || defaultCtxFor(merged));
 
       document.getElementById('lm-img-dtype').value = loaded.image_dtype || 'bf16';
       document.getElementById('lm-img-steps').value = loaded.image_steps || (loaded.id.includes('z-image') ? 9 : 4);
@@ -2916,7 +3030,10 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         size_mib: (cat && (cat.estimated_resident_mib || cat.size_mib)) || 4096,
         default_port: (cat && cat.default_port) || 0,
         endpoint: (cat && cat.endpoint) || '',
-        supports_yarn: (cat && cat.supports_yarn) || !!item.enable_yarn || ((item.max_context || 0) > 262144),
+        supports_yarn: !!(cat && cat.supports_yarn),
+        native_context: (cat && cat.native_context) || 0,
+        architecture: (cat && cat.architecture) || '',
+        kv_cache_options: (cat && cat.kv_cache_options) || [],
         supports_speculative: (cat && cat.supports_speculative) || !!(item.speculative && item.speculative !== 'off'),
         supported_speculative: (cat && Array.isArray(cat.supported_speculative) && cat.supported_speculative.length)
           ? cat.supported_speculative
@@ -2956,8 +3073,7 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         devSel.disabled = !(dual || (npuOk && gpuOk));
       }
 
-      const initYarn = !!item.enable_yarn || ((item.max_context || 0) > 262144);
-      populateCtxOptions(merged.supports_yarn || initYarn, item.max_context || 32768);
+      populateCtxOptions(merged, item.max_context || defaultCtxFor(merged));
 
       document.getElementById('lm-img-dtype').value = item.image_dtype || 'bf16';
       document.getElementById('lm-img-steps').value = item.image_steps || (item.id.includes('z-image') ? 9 : 4);
@@ -3056,12 +3172,13 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const isEnc = (m.task === 'embedding' || m.task === 'reranker');
       const isGpuChat = (dev === 'gpu' && !isEnc && (!m.task || m.task === 'chat'));
       const useSpec = (isGpuChat && m.supports_speculative && m.suggested_speculative && m.suggested_draft);
+      const kvOpts = kvOptionsFor(m);
       const payload = {
         id: m.id_suggestion,
         path: m.path,
-        context_length: (dev === 'npu' || isEnc) ? 0 : 32768,
+        context_length: (dev === 'npu' || isEnc) ? 0 : defaultCtxFor(m),
         sessions: 1,
-        kv_quant: isGpuChat ? 'q4' : 'fp16',
+        kv_quant: isGpuChat ? (kvOpts.includes('q4') ? 'q4' : (kvOpts[0] || 'f16')) : 'f16',
         device: dev,
         npu_quant: dev === 'npu' ? 'q8' : '',
         speculative: useSpec ? m.suggested_speculative : 'off',
@@ -3185,7 +3302,8 @@ inline constexpr std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         draft_model_path: draftVal,
         mmproj_path: mmVal,
         vision_model_path: mmVal,
-        enable_yarn: (isGpuChat && yarnVisible) ? document.getElementById('lm-yarn').checked : false,
+        enable_yarn: (isGpuChat && yarnVisible && document.getElementById('lm-yarn').checked &&
+          nativeCtxOf(m) > 0 && payload.context_length > nativeCtxOf(m)),
         enable_disk_cache: isGpuChat ? document.getElementById('lm-disk-cache').checked : false,
         allow_evict: document.getElementById('lm-evict').checked,
         set_default: isDefChecked

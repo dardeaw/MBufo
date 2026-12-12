@@ -470,10 +470,27 @@ __global__ void DequantizeRocmFp4ToBf16Kernel(const void* __restrict__ w,
 // opt-c162-q8k-prefill-dequant (extended): type-dispatched entry point that
 // converts a quantized weight region (Q8_0/Q5_K/Q6_K/Q8_K) into a BF16 scratch
 // for the prefill hipblas GEMM path.
+__global__ void DequantizeF16ToBf16Kernel(const __half* __restrict__ w,
+                                           hip_bfloat16* __restrict__ out,
+                                           std::size_t n_elems) {
+  const std::size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n_elems) {
+    out[idx] = hip_bfloat16(__half2float(w[idx]));
+  }
+}
+
 void LaunchDequantizeToBf16(core::GgmlType type, const void* w,
                             hip_bfloat16* out, std::size_t n_elems,
                             hipStream_t stream) {
   if (n_elems == 0) {
+    return;
+  }
+  if (type == core::GgmlType::kF16) {
+    constexpr unsigned int block_threads = 256;
+    const std::size_t grid = (n_elems + block_threads - 1U) / block_threads;
+    DequantizeF16ToBf16Kernel<<<static_cast<unsigned int>(grid), block_threads,
+                                0, stream>>>(
+        static_cast<const __half*>(w), out, n_elems);
     return;
   }
   constexpr unsigned int block_threads = 256;

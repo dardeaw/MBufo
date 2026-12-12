@@ -4425,14 +4425,12 @@ class LagunaTextRunner final : public HipTextModelRunner,
     return plans;
   }
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary> BuildConstraintVocabulary() const override {
-    return std::make_shared<const sampling::ConstraintVocabulary>(
-        model_->VocabSize(), [this](std::uint32_t id) {
-          const std::int32_t token = static_cast<std::int32_t>(id);
-          const std::int32_t unit[1] = {token};
-          return sampling::ConstraintVocabulary::Piece{
-              model_->Decode(std::span<const std::int32_t>(unit, 1)),
-              model_->IsStopToken(token)};
-        });
+    // Structured output is not advertised for this runner: the scheduler
+    // eagerly calls PrepareConstraintVocabulary() at load time, and building
+    // the vocabulary decodes every token through Model::Decode (full
+    // tokenizer path), which stalls the load for tens of minutes. Returning
+    // null keeps the default "unsupported" contract.
+    return nullptr;
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override { return model_->VocabSize(); }
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
@@ -5023,14 +5021,12 @@ class InklingTextRunner final : public HipTextModelRunner,
     return plans;
   }
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary> BuildConstraintVocabulary() const override {
-    return std::make_shared<const sampling::ConstraintVocabulary>(
-        model_->VocabSize(), [this](std::uint32_t id) {
-          const std::int32_t token = static_cast<std::int32_t>(id);
-          const std::int32_t unit[1] = {token};
-          return sampling::ConstraintVocabulary::Piece{
-              model_->Decode(std::span<const std::int32_t>(unit, 1)),
-              model_->IsStopToken(token)};
-        });
+    // Structured output is not advertised for this runner: the scheduler
+    // eagerly calls PrepareConstraintVocabulary() at load time, and building
+    // the vocabulary decodes every token through Model::Decode (full
+    // tokenizer path), which stalls the load for tens of minutes. Returning
+    // null keeps the default "unsupported" contract.
+    return nullptr;
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override { return model_->VocabSize(); }
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
@@ -7739,10 +7735,20 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                             bool enable_yarn,
                             bool kv_cache_quant_supplied,
                             const std::string& device_target,
-                            const std::string& npu_quant) {
+                            const std::string& npu_quant,
+                            const std::shared_ptr<const std::atomic<bool>>&
+                                load_cancel) {
 #ifndef MBUFO_ENABLE_NPU
   (void)npu_quant;
 #endif
+  const auto load_cancelled = [&load_cancel]() {
+    return load_cancel != nullptr &&
+           load_cancel->load(std::memory_order_relaxed);
+  };
+  if (load_cancelled()) {
+    SetError(error, "load cancelled");
+    return false;
+  }
 #if defined(ENGINE_ENABLE_HIP)
   TextDiskCacheConfig resolved_disk_cache_config = disk_cache_config;
   const std::string target_dev =
@@ -7758,6 +7764,10 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     return false;
   }
   const std::shared_ptr<const core::GgufReader> reader(std::move(reader_owner));
+  if (load_cancelled()) {
+    SetError(error, "load cancelled");
+    return false;
+  }
   const auto architecture =
       reader->GetMetadataString("general.architecture").value_or("");
   if (target_dev == "npu" && architecture != "embedding_gemma2" &&
@@ -8370,11 +8380,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                "(--speculative dflash2 --dflash-model PATH) or --speculative off");
       return false;
     }
+    if (load_cancelled()) {
+      SetError(error, "load cancelled");
+      return false;
+    }
     auto model = models::glimmer::Model::Load(
         model_path,
         models::glimmer::ModelOptions{
             .max_context = max_context,
             .kv_cache_quant = kv_cache_quant,
+            .load_cancel = load_cancel,
         },
         &load_error);
     if (model == nullptr) {
@@ -8402,11 +8417,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "Laguna HTTP models do not support speculative decoding yet (pass --speculative off)");
       return false;
     }
+    if (load_cancelled()) {
+      SetError(error, "load cancelled");
+      return false;
+    }
     auto model = models::laguna::Model::Load(
         model_path,
         models::laguna::ModelOptions{
             .max_context = max_context,
             .kv_cache_quant = kv_cache_quant,
+            .load_cancel = load_cancel,
         },
         &load_error);
     if (model == nullptr) {

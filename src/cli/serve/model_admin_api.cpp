@@ -27,6 +27,7 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/model_admin_ui.hpp"
 #include "src/core/compute/npu/npu_servable.hpp"
+#include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
 
 namespace mbufo::server {
@@ -63,6 +64,76 @@ std::string ToLowerAscii(std::string_view s) {
     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   }
   return out;
+}
+
+/// Catalog-visible GGUF facts read from the file header (the same numbers the
+/// loader trusts). `native_context` is the architecture's trained context;
+/// `yarn_extension_supported` is true only where the runtime can extend past
+/// native at load time (inference_backend.cpp gates --enable-yarn to
+/// qwen4exp); `rope_scaling` mirrors the GGUF-declared scaling, if any, for
+/// display only. Unreadable files yield empty values so the UI can fall back.
+struct GgufCatalogFacts {
+  std::string architecture;
+  std::uint64_t native_context{0};
+  bool yarn_extension_supported{false};
+  bool npu_capable{false};
+  std::string rope_scaling_type;
+  double rope_scaling_factor{0.0};
+  std::uint64_t rope_scaling_original_context{0};
+};
+
+GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
+  GgufCatalogFacts facts;
+  std::string error;
+  const auto reader = core::GgufReader::OpenFile(path, &error);
+  if (reader == nullptr) return facts;
+  const auto arch = reader->GetMetadataString("general.architecture");
+  if (!arch.has_value()) return facts;
+  facts.architecture = std::string(*arch);
+  const std::string& a = facts.architecture;
+  if (const auto ctx = reader->GetMetadataUint64(a + ".context_length");
+      ctx.has_value()) {
+    facts.native_context = *ctx;
+  }
+  if (const auto t = reader->GetMetadataString(a + ".rope.scaling.type");
+      t.has_value()) {
+    facts.rope_scaling_type = std::string(*t);
+  }
+  if (const auto f = reader->GetMetadataFloat32(a + ".rope.scaling.factor");
+      f.has_value()) {
+    facts.rope_scaling_factor = static_cast<double>(*f);
+  }
+  if (const auto o =
+          reader->GetMetadataUint64(a + ".rope.scaling.original_context_length");
+      o.has_value()) {
+    facts.rope_scaling_original_context = *o;
+  }
+  // Runtime truth, mirroring InferenceBackend::load: --enable-yarn is
+  // qwen4exp-only (Flash-Next extends past its 262144 native; Qwen4 shares
+  // the arch but its 1048576 native already covers the ladder, so the UI
+  // treats >native options as YaRN only for Flash-Next via native_context).
+  facts.yarn_extension_supported = (a == "qwen4exp");
+  // NPU lane truth, mirroring the same gate: only these encoder archs run on
+  // XDNA2 in-process. Single source for catalog + UI device switching.
+  facts.npu_capable = (a == "embedding_gemma2" || a == "bert" || a == "qwen3");
+  return facts;
+}
+
+/// KV options the requested model actually honors, in UI preference order.
+/// GPU chat models accept f16/q8 in their engines; q4/k8v4/k4v8 are
+/// process-global packed grids mapped to q8 by the serve loader, so they are
+/// offered only where that mapping applies. Laguna always stores F16 KV and
+/// DeepSeek's compressed KV is model-fixed; encoders/sidecars have no KV.
+std::vector<std::string> CatalogKvOptions(const std::string& arch,
+                                          bool is_chat_gpu) {
+  if (!is_chat_gpu) return {};
+  if (arch == "laguna" || arch == "deepseek4" || arch == "deepseek4-dspark") {
+    return {"f16"};
+  }
+  if (arch == "inkling2") {
+    return {"q8", "k8v4", "k4v8", "f16"};
+  }
+  return {"q4", "q8", "k8v4", "k4v8", "f16"};
 }
 
 // Strip multi-shard suffix "-00001-of-00004" when deriving a clean model ID.
@@ -457,6 +528,8 @@ HttpResponse ModelAdminService::Handle(const HttpRequest& req) {
     return HandleDiskCacheDelete(req);
   if (req.path == "/admin/load" && req.method == "POST")
     return HandleLoad(req);
+  if (req.path == "/admin/load/cancel" && req.method == "POST")
+    return HandleLoadCancel(req);
   if (req.path == "/admin/reload" && req.method == "POST")
     return HandleReload(req);
   if (req.path == "/admin/eject" && req.method == "POST")
@@ -558,6 +631,18 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
       row["aliases"] = std::move(aliases);
     }
     row["kv_cache_quant"] = info.config.kv_cache_quant;
+    row["is_implicit_default"] = info.is_implicit_default;
+    {
+      const GgufCatalogFacts facts =
+          info.path.empty() ? GgufCatalogFacts{} : ReadGgufCatalogFacts(info.path);
+      row["architecture"] = facts.architecture;
+      row["native_context"] = facts.native_context;
+      row["yarn_extension_supported"] = facts.yarn_extension_supported;
+      row["rope_scaling_type"] = facts.rope_scaling_type;
+      row["rope_scaling_factor"] = facts.rope_scaling_factor;
+      row["rope_scaling_original_context"] =
+          facts.rope_scaling_original_context;
+    }
     row["speculative_mode"] =
         info.config.speculative.empty() ? "off" : info.config.speculative;
     row["draft_model_path"] = info.config.draft_model_path;
@@ -751,6 +836,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
       const std::uint64_t now = NowSteadyMs();
       loading["elapsed_ms"] =
           now >= loading_started_ms_ ? (now - loading_started_ms_) : 0;
+      loading["cancel_requested"] = loading_cancel_requested_;
       resp["loading"] = std::move(loading);
     } else {
       json::Value loading = json::Value::object();
@@ -963,6 +1049,11 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     if (is_inkling && id_lower.find("q4_k_xl") != std::string::npos) {
       continue;
     }
+    // Delisted: invalid GGUF magic (not a loadable model). Kept off the
+    // catalog entirely rather than showing a card that can only fail.
+    if (id_lower.find("llamaref") != std::string::npos) {
+      continue;
+    }
 
     // Supported speculative modes matched strictly against inference_backend.cpp.
     // Note: Qwen3.8-27B (QwenGpuModel) supports DFlash2 only and rejects MTP.
@@ -1069,6 +1160,7 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["name"] = f.path.filename().string();
     const auto prof = ClassifyModelCapabilities(
         derived_id, f.family, full_path, supports_mmproj, sug_spec);
+    const GgufCatalogFacts facts = ReadGgufCatalogFacts(full_path);
     item["task"] = prof.task;
     item["has_vision"] = prof.has_vision;
     item["has_audio"] = prof.has_audio;
@@ -1085,12 +1177,16 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["backend"] = "gpu";
     item["sidecar"] = false;
     item["actionable"] = true;
-    item["npu_capable"] =
-        id_lower.find("bge-m3") != std::string::npos ||
-        id_lower.find("embeddinggemma") != std::string::npos ||
-        id_lower.find("bge-reranker") != std::string::npos ||
-        id_lower.find("qwen3-embedding") != std::string::npos ||
-        id_lower.find("qwen3-reranker") != std::string::npos;
+    // Single source: the GGUF architecture gate in InferenceBackend::load
+    // (bert / embedding_gemma2 / qwen3 encoders run on the NPU lane).
+    item["npu_capable"] = facts.npu_capable;
+    item["architecture"] = facts.architecture;
+    item["native_context"] = facts.native_context;
+    item["yarn_extension_supported"] = facts.yarn_extension_supported;
+    item["rope_scaling_type"] = facts.rope_scaling_type;
+    item["rope_scaling_factor"] = facts.rope_scaling_factor;
+    item["rope_scaling_original_context"] =
+        facts.rope_scaling_original_context;
     item["size_mib"] = f.size_bytes >> 20;
     item["file_size_mib"] = f.size_bytes >> 20;
     item["estimated_resident_mib"] = est_bytes >> 20;
@@ -1101,7 +1197,13 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
 
     const bool is_enc_or_special = (prof.task != "chat");
     const bool supports_spec = !is_enc_or_special && !supported_spec.empty();
-    const bool supports_yarn = !is_enc_or_special && is_qwen38_flash_next;
+    // YaRN *checkbox* applies only when the runtime can extend past native:
+    // qwen4exp arch AND native below the 1M ladder top (Flash-Next 262144).
+    // Qwen4 (native 1048576) needs no extension, so no checkbox.
+    const bool supports_yarn = !is_enc_or_special &&
+                               facts.yarn_extension_supported &&
+                               facts.native_context > 0 &&
+                               facts.native_context < 1048576;
     const bool supports_parallel_sessions = (prof.task == "chat");
 
     item["suggested_mmproj"] = is_enc_or_special ? std::string{} : sug_mm;
@@ -1135,6 +1237,14 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     }
     item["supports_yarn"] = supports_yarn;
     item["supports_parallel_sessions"] = supports_parallel_sessions;
+    {
+      json::Value kv_arr = json::Value::array();
+      for (const auto& kv : CatalogKvOptions(facts.architecture,
+                                             prof.task == "chat")) {
+        kv_arr.push_back(kv);
+      }
+      item["kv_cache_options"] = std::move(kv_arr);
+    }
     models.push_back(std::move(item));
   }
 
@@ -1229,6 +1339,11 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       item["compatible_mmprojs"] = json::Value::array();
       item["supports_yarn"] = false;
       item["supports_parallel_sessions"] = false;
+      item["architecture"] = "";
+      item["native_context"] = 0;
+      item["yarn_extension_supported"] = false;
+      item["rope_scaling_type"] = "";
+      item["kv_cache_options"] = json::Value::array();
       models.push_back(std::move(item));
     }
   }
@@ -1314,6 +1429,13 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       item["compatible_mmprojs"] = json::Value::array();
       item["supports_yarn"] = false;
       item["supports_parallel_sessions"] = false;
+      item["architecture"] = "";
+      item["native_context"] = 0;
+      item["yarn_extension_supported"] = false;
+      item["rope_scaling_type"] = "";
+      item["rope_scaling_factor"] = 0.0;
+      item["rope_scaling_original_context"] = 0;
+      item["kv_cache_options"] = json::Value::array();
       models.push_back(std::move(item));
     };
     for (const auto& spec : KnownSidecars()) push_sidecar(spec);
@@ -1602,11 +1724,14 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
     }
   }
 
+  request.cancel = std::make_shared<std::atomic<bool>>(false);
   {
     std::lock_guard lock(loading_state_mutex_);
     loading_id_ = request.id;
     loading_path_ = request.path;
     loading_started_ms_ = NowSteadyMs();
+    loading_cancel_ = request.cancel;
+    loading_cancel_requested_ = false;
   }
   struct ClearLoadingGuard {
     ModelAdminService* self;
@@ -1615,6 +1740,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       self->loading_id_.clear();
       self->loading_path_.clear();
       self->loading_started_ms_ = 0;
+      self->loading_cancel_.reset();
+      self->loading_cancel_requested_ = false;
     }
   } clear_guard{this};
 
@@ -1627,8 +1754,12 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   }
   if (backend == nullptr) {
     mbufo::core::npu::NpuServableRegistry::Global().Remove(request.id);
-    return AdminErr(500, "Internal Server Error",
-                    error.empty() ? "load failed" : error, "load_failed");
+    const bool cancelled =
+        request.cancel != nullptr &&
+        request.cancel->load(std::memory_order_relaxed);
+    return AdminErr(cancelled ? 499 : 500, cancelled ? "Client Closed Request" : "Internal Server Error",
+                    error.empty() ? "load failed" : error,
+                    cancelled ? "load_cancelled" : "load_failed");
   }
   LoadedModelConfig reg_cfg;
   reg_cfg.kv_cache_quant = request.kv_cache_quant;
@@ -1656,6 +1787,45 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   resp["load_ms"] = static_cast<std::size_t>(load_ms);
   resp["estimated_resident_mib"] = needed >> 20;
   if (!evicted.empty()) resp["evicted"] = std::move(evicted);
+  return AdminOk(std::move(resp));
+}
+
+HttpResponse ModelAdminService::HandleLoadCancel(const HttpRequest& req) {
+  json::Value body;
+  try {
+    body = req.body.empty() ? json::Value::object() : json::parse(req.body);
+  } catch (const std::exception& e) {
+    return AdminErr(400, "Bad Request", e.what(), "parse_error");
+  }
+  const std::string want_id = body.is_object() ? body.member_str("id") : "";
+  std::shared_ptr<std::atomic<bool>> token;
+  std::string loading_id;
+  {
+    std::lock_guard lock(loading_state_mutex_);
+    loading_id = loading_id_;
+    if (loading_cancel_ != nullptr &&
+        (want_id.empty() || want_id == loading_id_)) {
+      token = loading_cancel_;
+      loading_cancel_requested_ = true;
+    }
+  }
+  if (token == nullptr) {
+    json::Value resp = json::Value::object();
+    resp["cancelled"] = false;
+    resp["loading_id"] = loading_id;
+    resp["note"] = loading_id.empty()
+                       ? "no load in progress"
+                       : "a load of a different model is in progress";
+    return AdminOk(std::move(resp));
+  }
+  token->store(true, std::memory_order_relaxed);
+  Logger::Warn("admin", "event=load_cancel_requested id=" + loading_id);
+  json::Value resp = json::Value::object();
+  resp["cancelled"] = true;
+  resp["loading_id"] = loading_id;
+  resp["note"] =
+      "cancellation requested; the load aborts cooperatively at its next "
+      "checkpoint and frees partial allocations";
   return AdminOk(std::move(resp));
 }
 
@@ -2106,11 +2276,14 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
                                                       : old_info->config.device;
   rollback_req.npu_quant = old_info->config.npu_quant;
 
+  request.cancel = std::make_shared<std::atomic<bool>>(false);
   {
     std::lock_guard lock(loading_state_mutex_);
     loading_id_ = request.id;
     loading_path_ = request.path;
     loading_started_ms_ = NowSteadyMs();
+    loading_cancel_ = request.cancel;
+    loading_cancel_requested_ = false;
   }
   struct ClearReloadGuard {
     ModelAdminService* self;
@@ -2119,6 +2292,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
       self->loading_id_.clear();
       self->loading_path_.clear();
       self->loading_started_ms_ = 0;
+      self->loading_cancel_.reset();
+      self->loading_cancel_requested_ = false;
     }
   } clear_guard{this};
 

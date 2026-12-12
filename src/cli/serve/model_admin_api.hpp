@@ -4,6 +4,7 @@
 #ifndef MBUFO_SERVER_MODEL_ADMIN_API_HPP_
 #define MBUFO_SERVER_MODEL_ADMIN_API_HPP_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -41,6 +42,11 @@ struct AdminLoadRequest {
   // model has runtime support; silently ignored elsewhere).
   std::string device{"gpu"};
   std::string npu_quant;
+  /// Cooperative load-cancellation token. The admin service creates one per
+  /// load/reload and flips it from /admin/load/cancel; the loader checks it
+  /// between load phases and aborts with a "load cancelled" error instead of
+  /// requiring a process restart to break a stuck load. Null = never cancel.
+  std::shared_ptr<std::atomic<bool>> cancel;
 };
 
 /// Loads a model file into a fresh backend and returns it ready for the
@@ -79,6 +85,7 @@ private:
   HttpResponse HandleList(const HttpRequest& req);
   HttpResponse HandleCatalog(const HttpRequest& req);
   HttpResponse HandleLoad(const HttpRequest& req);
+  HttpResponse HandleLoadCancel(const HttpRequest& req);
   HttpResponse HandleReload(const HttpRequest& req);
   HttpResponse HandleEject(const HttpRequest& req);
   HttpResponse HandleSetDefault(const HttpRequest& req);
@@ -101,6 +108,8 @@ private:
   std::string loading_id_;
   std::string loading_path_;
   std::uint64_t loading_started_ms_{0};
+  std::shared_ptr<std::atomic<bool>> loading_cancel_;
+  bool loading_cancel_requested_{false};
 };
 
 struct ModelCapabilityProfile {

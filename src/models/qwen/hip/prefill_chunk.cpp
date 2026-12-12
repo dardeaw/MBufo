@@ -233,6 +233,24 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
       std::abort();
     }
     switch (resolution.route) {
+      case models::qwen::QwenGemmRoute::kHipPrefillF16DequantBf16: {
+        LaunchDequantizeToBf16(w.type, w.data, arena_.d_weights_bf16, m * k,
+                               arena_.stream);
+        if (arena_.hipblaslt_gemm != nullptr && m >= 1024 && k >= 1024 &&
+            arena_.hipblaslt_gemm->RunBf16(arena_.d_weights_bf16, bf16_input,
+                                          output, batch_size, m, k,
+                                          arena_.stream)) {
+        } else if (batch_size == 1) {
+          LaunchExactBf16GEMMFp32SmallBatch(arena_.d_weights_bf16, fp32_input,
+                                            output, batch_size, m, k,
+                                            arena_.stream);
+        } else {
+          LaunchHipblasGEMMBF16(arena_.hipblas_handle, arena_.d_weights_bf16,
+                                bf16_input, output, batch_size, m, k,
+                                arena_.stream);
+        }
+        return;
+      }
       case models::qwen::QwenGemmRoute::kHipPrefillBf16Fp32:
         // Preserve FP32 activation precision and a fixed reduction order.
         LaunchExactBf16GEMMFp32SmallBatch(w.data, fp32_input, output,
@@ -1108,6 +1126,21 @@ void QwenGpuExecutor::PrefillGemmWeight(
     std::abort();
   }
   switch (resolution.route) {
+    case models::qwen::QwenGemmRoute::kHipPrefillF16DequantBf16: {
+      LaunchDequantizeToBf16(w.type, w.data, arena_.d_weights_bf16, m * k,
+                             arena_.stream);
+      if (arena_.hipblaslt_gemm != nullptr && m >= 1024 && k >= 1024 &&
+          arena_.hipblaslt_gemm->RunBf16(arena_.d_weights_bf16, bf16_input,
+                                        output, batch, m, k, arena_.stream)) {
+      } else if (batch == 1) {
+        LaunchExactBf16GEMMFp32SmallBatch(arena_.d_weights_bf16, fp32_input,
+                                          output, batch, m, k, arena_.stream);
+      } else {
+        LaunchHipblasGEMMBF16(arena_.hipblas_handle, arena_.d_weights_bf16,
+                              bf16_input, output, batch, m, k, arena_.stream);
+      }
+      return;
+    }
     case models::qwen::QwenGemmRoute::kHipPrefillBf16Fp32:
       LaunchExactBf16GEMMFp32SmallBatch(w.data, fp32_input, output, batch, m,
                                         k, arena_.stream);

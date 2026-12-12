@@ -37,6 +37,7 @@ enum class QwenGemmRoute : std::uint8_t {
   kHipPrefillF32Blas,
   kHipPrefillBf16Fp32,
   kHipPrefillQuantDirect,
+  kHipPrefillF16DequantBf16,
 };
 
 enum class QwenGemmRejection : std::uint8_t {
@@ -71,7 +72,13 @@ struct QwenGemmFormatCapabilities {
               .hip_decode_direct = true,
               .hip_prefill_direct = true};
     case core::GgmlType::kF16:
-      return {.dense = true, .cpu_direct = true};
+      // HIP prefill dequantizes F16 weights into the BF16 scratch and runs
+      // the BF16 GEMM; HIP decode runs the dedicated F16 dense GEMV. Without
+      // these flags the reranker crashed on its first prefill (SIGABRT).
+      return {.dense = true,
+              .cpu_direct = true,
+              .hip_decode_direct = true,
+              .hip_prefill_direct = true};
     // Every quantized format below has an in-kernel decoder
     // (src/models/qwen/hip/quant_ops.hpp DecodeQuantSub16) and is therefore
     // direct on the CPU and on both GPU paths. opt-q4kxl added Q3_K, Q4_K,
@@ -140,6 +147,8 @@ struct QwenGemmRequest {
       return "hipblas";
     case QwenGemmRoute::kHipPrefillBf16Fp32:
       return "bf16_fp32";
+    case QwenGemmRoute::kHipPrefillF16DequantBf16:
+      return "f16_dequant_bf16";
   }
   return "unknown";
 }
@@ -226,6 +235,9 @@ struct QwenGemmResolution {
     }
     if (request.type == core::GgmlType::kF32) {
       return {.route = QwenGemmRoute::kHipPrefillF32Blas};
+    }
+    if (request.type == core::GgmlType::kF16) {
+      return {.route = QwenGemmRoute::kHipPrefillF16DequantBf16};
     }
     return {.route = QwenGemmRoute::kHipPrefillBf16Fp32};
   }

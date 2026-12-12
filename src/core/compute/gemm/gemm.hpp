@@ -493,8 +493,8 @@ void Argmax(const float* logits, ArgmaxCandidate* scratch, std::int32_t* out,
 // Phase C-3 (27B decode triage, mirrors QwenGemmMode::kHipDecode): narrow
 // decode GEMV over the shared cores. kQ8KBlock runs the existing core Q8K
 // block kernel (identical to today's kHipQuantDirect route); kDenseLocal
-// keeps the caller's local F32/BF16 kernels; kReject preserves the old
-// abort behavior (zero/overflow shapes, F16 and other formats with no HIP
+// keeps the caller's local F32/F16/BF16 kernels; kReject preserves the old
+// abort behavior (zero/overflow shapes, other formats with no HIP
 // decode kernel, misaligned quant K). Coupling note: the covered quant set
 // must stay identical to DescribeQwenGemmFormat's hip_decode_direct set
 // (src/models/qwen/gemm_route.hpp); drift would silently reroute shapes.
@@ -524,6 +524,7 @@ enum class QwenDecodeRoute { kReject, kQ8KBlock, kDenseLocal };
     case core::GgmlType::kQ8_K:
       break;
     case core::GgmlType::kF32:
+    case core::GgmlType::kF16:
     case core::GgmlType::kBF16:
       return QwenDecodeRoute::kDenseLocal;
     default:
