@@ -871,9 +871,9 @@ SidecarManager::Status SidecarManager::GetStatus(const std::string& id) {
     st.warmup_skipped = it->second.warmup_skipped;
     st.warmup_ms = it->second.warmup_ms;
     st.warmup_error = it->second.warmup_error;
-  } else if (spec != nullptr) {
-    st.options = NormalizeSidecarOptions(*spec, {});
+    return st;
   }
+  st.options = NormalizeSidecarOptions(*spec, {});
   return st;
 }
 
@@ -937,8 +937,30 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
     }
     if (it != table_.end()) table_.erase(it);
   }
+  // Port-exclusive siblings (the five d3 tiers share 8766): a live sibling
+  // owns the port, so starting this tier must stop it first. Without this,
+  // the health probe below happily "adopts" the sibling's listener and the
+  // table ends up with two claimants for one process — whichever id was
+  // probed first (d3-lite) then shadows the tier actually requested.
+  for (const auto& s : KnownSidecars()) {
+    if (s.id == id || s.port != spec->port) continue;
+    if (IsRunning(s.id)) {
+      std::string stop_err;
+      if (!Stop(s.id, &stop_err)) {
+        if (error != nullptr)
+          *error = "cannot stop running sibling sidecar '" + s.id +
+                   "' to free port " + std::to_string(spec->port) + ": " +
+                   stop_err;
+        return false;
+      }
+    }
+  }
   // Someone else (manual launch or env-overridden upstream) may already
-  // serve this port: adopt instead of double-binding.
+  // serve this port: adopt instead of double-binding. For port-shared
+  // tiers the listener is ours only if its argv carries THIS tier's flag
+  // (e.g. --decision d3:mini); a sibling tier's process was stopped above,
+  // so whatever answers here now with a different flag is an unrelated
+  // external we must not mislabel as this id.
   if (ProbeUrl(spec->base_url, spec->health_path, 1500)) {
     std::vector<std::string> needles;
     switch (spec->kind) {
@@ -962,6 +984,17 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
         break;
     }
     const long pid = FindPidByArgv(needles);
+    if (pid < 0) {
+      // Port answers but no process carries this spec's argv (another tier
+      // of a port-shared family, or an unrelated listener). Never adopt
+      // it under this id — that is exactly how a d3:mini listener got
+      // listed as d3-lite-npu. Kill nothing; just refuse.
+      if (error != nullptr)
+        *error = "port " + std::to_string(spec->port) +
+                 " is already served by a different sidecar (expected argv " +
+                 spec->flm_flag + "); eject it first";
+      return false;
+    }
     std::lock_guard<std::mutex> lock(mu_);
     table_[id] = Entry{pid, true, spec->base_url,
                        NormalizeSidecarOptions(*spec, options)};
@@ -1063,6 +1096,27 @@ bool SidecarManager::Stop(const std::string& id, std::string* error) {
     if (error != nullptr) *error = "unknown sidecar id: " + id;
     return false;
   }
+  // Legacy double-claim cleanup: for port-shared tiers the table may hold
+  // entries under several ids for processes on one port (pre-fix state).
+  // Stopping any one of them must kill every live claimant of that port,
+  // otherwise the shadowing sibling keeps the listener alive as an orphan.
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = table_.begin(); it != table_.end();) {
+      const SidecarLaunchSpec* other = FindSidecarSpec(it->first);
+      if (other != nullptr && other->port == spec->port &&
+          it->second.pid > 0 && PidAlive(it->second.pid))
+        ++it;
+      else if (other != nullptr && other->port == spec->port &&
+               it->second.pid > 0 && !PidAlive(it->second.pid)) {
+        int status = 0;
+        ::waitpid(static_cast<pid_t>(it->second.pid), &status, WNOHANG);
+        it = table_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   long pid = -1;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1104,6 +1158,14 @@ bool SidecarManager::Stop(const std::string& id, std::string* error) {
     ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
     std::lock_guard<std::mutex> lock(mu_);
     table_.erase(id);
+    // Same-pid sibling records (legacy double-claim) die with the process.
+    for (auto it = table_.begin(); it != table_.end();) {
+      if (it->second.pid == pid) {
+        it = table_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
   return true;
 }

@@ -142,6 +142,9 @@ class SidecarManager {
 
   // Spawn (or adopt, if already listening) the sidecar. Blocks until the
   // health endpoint answers or timeout_ms elapses. Idempotent.
+  // Specs sharing one port (the five d3 tiers on 8766) are mutually
+  // exclusive: starting one stops whichever sibling currently owns the
+  // port, so the table never holds two live claimants for one listener.
   [[nodiscard]] bool Start(const std::string& id, std::string* error,
                            long timeout_ms = 180000,
                            const SidecarStartOptions& options = {});

@@ -608,13 +608,10 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
   // Running sidecars appear as loaded models so the UI renders the same
   // cards (with Eject) as GPU models.
   for (const auto& st : GlobalSidecarManager().ListRunning()) {
-    const SidecarLaunchSpec* spec = nullptr;
-    for (const auto& s : KnownSidecars()) {
-      if (s.base_url == st.base_url) {
-        spec = &s;
-        break;
-      }
-    }
+    // Key by id, never by base_url: the five d3 tiers share port 8766 and
+    // one base_url, so a base_url lookup always resolves to the first tier
+    // (d3-lite-npu) and mislabels whichever tier is actually running.
+    const SidecarLaunchSpec* spec = FindSidecarSpec(st.id);
     if (spec == nullptr) continue;
     json::Value row = json::Value::object();
     row["id"] = spec->id;
