@@ -3,6 +3,27 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.47.0 (2026-12-13) - Per-model context/KV, eject release contract, full-matrix fixes
+
+### ✨ New features and architecture
+- **Per-model catalog from GGUF headers** (backend + Admin UI): each card now carries `architecture`, `native_context`, rope-scaling facts, `yarn_extension_supported` and `kv_cache_options` read from the file itself. YaRN is offered only where the runtime can extend (Flash-Next past its 262144 native); Qwen4-class native-1M models no longer mislabel 512K/1M as YaRN, and the ctx ladder is capped at each model's native (including non-power-of-two natives like 40960).
+- **Compliant eject release contract**: new `core::engine::DeviceMemoryOwner` pure-virtual `ReleaseAllDeviceMemory()` on every engine model, pure-virtual `ReleaseAllDeviceMemory()` on `TextModelRunner`/`EmbeddingRunner`/`RerankRunner`, and pure-virtual `ReleaseDeviceMemory()` on `TextGenerationBackend`. A new engine or runner does not compile until it implements compliant release, so eject can no longer silently leak device residency. `InferenceBackend` forwards the call before dropping the runner; sidecar and in-process NPU paths keep their `Stop`/`Unload` semantics.
+- **Cooperative load cancellation**: `POST /admin/load/cancel` plus a Cancel button in the loading banner; the cancel token is threaded through `InferenceBackend::load` and the laguna/glimmer upload paths (499 `load_cancelled`).
+- **Explicit default semantics**: `is_default` now means an explicitly configured default (startup primary or `set_default`); the first-ready fallback is reported separately as `is_implicit_default`. Encoder left-cards synthesize their single execution slot instead of reporting `total_sessions=0`.
+
+### 🐛 Bug fixes
+- **Gemma4 eject leak**: the weight arena in `UploadWeights` was allocated but never registered, and six `allocations.clear()` sites dropped live device buffers; session arenas were likewise never freed. All allocations are now registered, owned by the model, and freed on release (verified: repeated eject leaves `device_free` stable at ~122GiB instead of draining 5–14GiB per cycle).
+- **HIP mempool retention**: backend construction now sets `releaseThreshold=0` for the whole lifetime so frees return blocks to the OS; destroying/recreating the default pool is avoided (it failed under live streams and leaked the old reservation each cycle).
+- **DeepSeek V4 session creation**: `fill_f32_kernel` launches consistently failed with `hipErrorInvalidArgument`; state tensors are now filled via chunked staged `hipMemcpy`.
+- **Laguna-S load stall**: the `total<=32GiB` gate skipped pinned registration for the 68GiB model, forcing slow pageable copies that made tail layers appear hung for minutes. Registration is now whole-region per shard, the Q6_K→Q8_0 convert launches in bounded chunks, and the mirror copy is chunked/async with cancel checks (full load ~25s). The compliant bartowski Q4_K_M quant (Q4_K/Q6_K throughout) replaces the official poolside file whose blk.40–47 routed experts are BF16; mapping links updated accordingly.
+- **Qwen3-Reranker F16**: embedding/projection F16 weights now load and run on HIP (dequant-to-BF16 prefill route + dedicated F16 GEMV) instead of aborting on first rerank.
+- **Admin catalog honesty**: `gptoss-LLAMAREF` (invalid GGUF magic) delisted; `npu_capable` single-sourced from the architecture gate and aligned with `model_mapping.json`; GPU device filter correctly flips unloaded dual-capable models to the GPU default.
+- **D3 sidecar shadowing**: port-shared d3 tiers no longer shadow each other on eject/load.
+
+### ✅ Verification
+- Full Admin matrix (50 models × ALL/GPU/NPU = 150 cases, laguna-s included): eject-all precondition with device-free gate, left-card parameter fidelity (backend/ctx/kv/sessions/default), functional smoke, eject-release check. 150/150 PASS.
+- Download probe: all 57 mapped HuggingFace repos start, progress, and cancel cleanly with no on-disk residue.
+
 ## v0.46.1 (2026-12-12) - NPU vision models, K4 key rotation, switch cleanup
 
 ### K4V4 KV cache with adaptive key rotation (kernel work by muse)
