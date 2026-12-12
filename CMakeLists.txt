@@ -399,6 +399,8 @@ if (MBUFO_ENABLE_NPU)
     src/core/compute/npu/npu_device_flash.cpp
     src/core/compute/npu/engine/npu_engine.cpp
     src/core/compute/npu/engine/npu_builtin_ops.cpp
+    src/core/compute/npu/engine/npu_paddle_graph.cpp
+    src/core/compute/npu/engine/npu_ppocr.cpp
     src/core/compute/npu/engine/bge_m3_engine.cpp
     src/core/compute/npu/engine/qwen3_embedding_engine.cpp
     src/core/compute/npu/npu_device_gemm.cpp
@@ -793,6 +795,14 @@ if (BUILD_TESTING)
       LABELS "npu;hardware;quant"
       SKIP_RETURN_CODE 77
       RESOURCE_LOCK npu)
+    add_executable(npu_conv_ocr_bench tests/core/npu_conv_ocr_bench.cpp)
+    target_link_libraries(npu_conv_ocr_bench PRIVATE mbufo_core mbufo_npu)
+    add_executable(npu_paddle_graph_run tests/core/npu_paddle_graph_run.cpp)
+    target_link_libraries(npu_paddle_graph_run PRIVATE mbufo_core mbufo_npu)
+    add_executable(npu_ppocr_eval tests/core/npu_ppocr_eval.cpp)
+    target_link_libraries(npu_ppocr_eval PRIVATE mbufo_core mbufo_npu)
+add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
+    target_link_libraries(npu_vlm_run PRIVATE mbufo_core mbufo_npu)
     add_executable(npu_vae_decode_test tests/core/npu_vae_decode_test.cpp)
     target_link_libraries(npu_vae_decode_test PRIVATE mbufo_core mbufo_npu)
     add_executable(npu_device_flash_causal_test tests/core/npu_device_flash_causal_test.cpp)

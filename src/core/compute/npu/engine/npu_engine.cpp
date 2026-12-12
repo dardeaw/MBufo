@@ -55,6 +55,20 @@ const char* OpKindName(OpKind k) noexcept {
       return "adaln_modulate";
     case OpKind::kSnake:
       return "snake";
+    case OpKind::kUpsample:
+      return "upsample";
+    case OpKind::kConcat:
+      return "concat";
+    case OpKind::kConvTranspose:
+      return "conv_transpose";
+    case OpKind::kRelu:
+      return "relu";
+    case OpKind::kAffine:
+      return "affine";
+    case OpKind::kScale:
+      return "scale";
+    case OpKind::kMaxPool2d:
+      return "max_pool2d";
     case OpKind::kCount:
       break;
   }

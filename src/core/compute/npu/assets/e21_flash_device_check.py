@@ -35,15 +35,15 @@ def main():
     T = aie_utils.DEFAULT_TENSOR_CLASS
     rng = np.random.default_rng(1)
     S_pad = op._calculate_seq_padding(S, 8)
-    cols = H * d
+    cols = (H * d + 1023) // 1024 * 1024  # device matrices are padded to whole 1024-column slices (zeros beyond H*d)
     def mk(scale):
         m = np.zeros((S_pad, cols), dtype=np.float32)
-        m[:S] = rng.normal(0, scale, (S, cols))
+        m[:S, :H * d] = rng.normal(0, scale, (S, H * d))
         return m.astype(bfloat16)
     Q, K, V = mk(2.0), mk(2.0), mk(1.0)
     spec = op.get_arg_spec()
     args = [T(to_dev(Q), dtype=bfloat16), T(to_dev(K), dtype=bfloat16), T(to_dev(V), dtype=bfloat16),
-            T(spec[3].shape, dtype=spec[3].dtype)]
+            T(np.zeros(S_pad * cols, dtype=bfloat16), dtype=bfloat16)]  # O is a full 1024-wide device matrix (spec shape is H*d wide)
     run_iters(fn, *args, warmup=1, iters=2)
     O = from_dev(args[3].data, S_pad, cols).astype(np.float32)
     cs = []

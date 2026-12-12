@@ -47,6 +47,9 @@ struct Qwen3NpuDecoderConfig {
   /// Keep every packed weight resident across calls (decode loops: talker,
   /// predictor). Off = read + pack per call (one-shot prefill users).
   bool cache_weights = false;
+  /// Qwen3 normalises q/k per head; Qwen2 (InternVL2.5-1B, GOT-OCR2) does not but has q/k/v biases.
+  bool qk_norm = true;
+  bool qkv_bias = false;
 };
 
 namespace qwen3_detail {
@@ -86,14 +89,16 @@ inline void QkNormRope(float* t, const float* norm_w, std::size_t n_vec,
   const std::size_t half = head_dim / 2u;
   for (std::size_t h = 0; h < n_vec; ++h) {
     float* v = t + h * head_dim;
-    double ss = 0.0;
-    for (std::size_t i = 0; i < head_dim; ++i) {
-      ss += static_cast<double>(v[i]) * static_cast<double>(v[i]);
+    if (norm_w != nullptr) {
+      double ss = 0.0;
+      for (std::size_t i = 0; i < head_dim; ++i) {
+        ss += static_cast<double>(v[i]) * static_cast<double>(v[i]);
+      }
+      const float inv = static_cast<float>(
+          1.0 / std::sqrt(ss / static_cast<double>(head_dim) + rms_eps));
+      for (std::size_t i = 0; i < head_dim; ++i)
+        v[i] = v[i] * inv * norm_w[i];
     }
-    const float inv = static_cast<float>(
-        1.0 / std::sqrt(ss / static_cast<double>(head_dim) + rms_eps));
-    for (std::size_t i = 0; i < head_dim; ++i)
-      v[i] = v[i] * inv * norm_w[i];
     for (std::size_t i = 0; i < half; ++i) {
       const double freq = std::pow(
           static_cast<double>(rope_theta),
@@ -175,10 +180,12 @@ inline void QkNormRopeTab(float* t, const float* norm_w, std::size_t n_vec, std:
   const std::size_t half = head_dim / 2u;
   for (std::size_t h = 0; h < n_vec; ++h) {
     float* v = t + h * head_dim;
-    double ss = 0.0;
-    for (std::size_t i = 0; i < head_dim; ++i) ss += static_cast<double>(v[i]) * static_cast<double>(v[i]);
-    const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(head_dim) + rms_eps));
-    for (std::size_t i = 0; i < head_dim; ++i) v[i] = v[i] * inv * norm_w[i];
+    if (norm_w != nullptr) {  // null = Qwen2: rotary only
+      double ss = 0.0;
+      for (std::size_t i = 0; i < head_dim; ++i) ss += static_cast<double>(v[i]) * static_cast<double>(v[i]);
+      const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(head_dim) + rms_eps));
+      for (std::size_t i = 0; i < head_dim; ++i) v[i] = v[i] * inv * norm_w[i];
+    }
     for (std::size_t i = 0; i < half; ++i) {
       const float x0 = v[i], x1 = v[half + i];
       v[i] = x0 * cs[i] - x1 * sn[i];
@@ -500,6 +507,15 @@ public:
     return reader_.ReadRowSliceF32(name, start_row, num_rows, cols, out, error);
   }
 
+  /// Caller-built cos/sin tables [rows, head_dim/2] indexed by cache position (M-RoPE: each row built from the token's
+  /// 3-axis position). Empty tables restore the built-in 1-D rotary.
+  void SetExternalRope(std::vector<float> cs, std::vector<float> sn, std::size_t rows) {
+    ext_cs_ = std::move(cs); ext_sn_ = std::move(sn); ext_rows_ = rows;
+  }
+  /// DeepStack injection: [T, hidden] rows added to the hidden state after layer `li` of the next prefill.
+  void SetLayerInject(std::size_t li, std::vector<float> rows) { inject_[li] = std::move(rows); }
+  void ClearLayerInjects() { inject_.clear(); }
+
   [[nodiscard]] std::size_t pos() const noexcept { return pos_; }
   [[nodiscard]] const Qwen3NpuDecoderConfig& config() const noexcept {
     return cfg_;
@@ -561,12 +577,13 @@ private:
         row += Ns[i];
       }
       auto m = std::make_unique<QuantWeightMatrix>();
-      if (!PackNK(all.data(), Nsum, K, ModeFor(names[0]), true, m.get(), error))
+      const auto padded = PadNK(all.data(), Nsum, K);
+      if (!PackNK(padded.data(), Up256(Nsum), Up256(K), ModeFor(names[0]), true, m.get(), error))
         return false;
       it = wcache_.emplace(key, std::move(m)).first;
     }
     std::vector<float> y(M * Nsum);
-    if (!engine_->Gemm(x.data(), M, *it->second, y.data(), nullptr, npu_ms, error))
+    if (!GemmPadded(x.data(), M, *it->second, Nsum, K, y.data(), npu_ms, error))
       return false;
     std::size_t col = 0;
     for (std::size_t i = 0; i < names.size(); ++i) {
@@ -593,9 +610,11 @@ private:
       if (it == wcache_.end()) {
         std::vector<float> w;
         auto m = std::make_unique<QuantWeightMatrix>();
-        if (!reader_.ReadF32(weight_name, N * K, &w, error) ||
-            !PackNK(w.data(), N, K, ModeFor(weight_name), true, m.get(), error,
-                               std::getenv("NPU_DEC_FORCE1024") != nullptr))
+        if (!reader_.ReadF32(weight_name, N * K, &w, error))
+          return false;
+        const auto padded = PadNK(w.data(), N, K);
+        if (!PackNK(padded.data(), Up256(N), Up256(K), ModeFor(weight_name), true, m.get(), error,
+                    std::getenv("NPU_DEC_FORCE1024") != nullptr))
           return false;
         it = wcache_.emplace(weight_name, std::move(m)).first;
       }
@@ -604,14 +623,32 @@ private:
       std::vector<float> w;
       if (!reader_.ReadF32(weight_name, N * K, &w, error))
         return false;
-      if (!PackNK(w.data(), N, K, ModeFor(weight_name), false, &local, error)) {
+      const auto padded = PadNK(w.data(), N, K);
+      if (!PackNK(padded.data(), Up256(N), Up256(K), ModeFor(weight_name), false, &local, error)) {
         return false;
       }
     }
     y->resize(M * N);
-    if (!engine_->Gemm(x.data(), M, *qm, y->data(), nullptr, npu_ms, error)) {
-      return false;
-    }
+    return GemmPadded(x.data(), M, *qm, N, K, y->data(), npu_ms, error);
+  }
+
+  static std::size_t Up256(std::size_t v) { return (v + 255u) / 256u * 256u; }
+  /// The device kernels need K and N in multiples of 256 (Qwen2.5-0.5B: hidden 896, kv width 128): zero-pad the weight.
+  static std::vector<float> PadNK(const float* w, std::size_t N, std::size_t K) {
+    const std::size_t Np = Up256(N), Kp = Up256(K);
+    if (Np == N && Kp == K) return std::vector<float>(w, w + N * K);
+    std::vector<float> p(Np * Kp, 0.0F);
+    for (std::size_t n = 0; n < N; ++n) std::copy(w + n * K, w + (n + 1) * K, p.begin() + n * Kp);
+    return p;
+  }
+  [[nodiscard]] bool GemmPadded(const float* x, std::size_t M, const QuantWeightMatrix& qm, std::size_t N, std::size_t K,
+                                float* y, double* npu_ms, std::string* error) {
+    const std::size_t Np = Up256(N), Kp = Up256(K);
+    if (Np == N && Kp == K) return engine_->Gemm(x, M, qm, y, nullptr, npu_ms, error);
+    std::vector<float> xp(M * Kp, 0.0F), yp(M * Np);
+    for (std::size_t r = 0; r < M; ++r) std::copy(x + r * K, x + (r + 1) * K, xp.begin() + r * Kp);
+    if (!engine_->Gemm(xp.data(), M, qm, yp.data(), nullptr, npu_ms, error)) return false;
+    for (std::size_t r = 0; r < M; ++r) std::copy(yp.begin() + r * Np, yp.begin() + r * Np + N, y + r * N);
     return true;
   }
 
@@ -647,7 +684,14 @@ private:
     lp[11] += 1;
     static const bool host_scalar = std::getenv("MBUFO_THINKER_HOST_SCALAR") != nullptr;
     const bool fast_host = !host_scalar && hd % 64u == 0 && __builtin_cpu_supports("avx512f");
-    if (fast_host) rope_.Ensure(hd, cfg_.rope_theta, pos_base + T);
+    const bool ext_rope = ext_rows_ >= pos_base + T && !ext_cs_.empty();
+    if (fast_host && !ext_rope) rope_.Ensure(hd, cfg_.rope_theta, pos_base + T);
+    const float* rope_cs = ext_rope ? ext_cs_.data() : rope_.cs.data();
+    const float* rope_sn = ext_rope ? ext_sn_.data() : rope_.sn.data();
+    if (ext_rows_ != 0 && !ext_rope) {
+      if (error != nullptr) *error = "external rope table does not cover positions up to " + std::to_string(pos_base + T);
+      return false;
+    }
 
     std::vector<float> x(T * H);
     std::vector<float> q_all(T * qd), k_all(T * kd), v_all(T * kd);
@@ -664,10 +708,12 @@ private:
       if (!reader_.ReadF32(p + ".input_layernorm.weight", H, &in_w, error) ||
           !reader_.ReadF32(p + ".post_attention_layernorm.weight", H, &post_w,
                            error) ||
-          !reader_.ReadF32(p + ".self_attn.q_norm.weight", hd, &qn_w, error) ||
-          !reader_.ReadF32(p + ".self_attn.k_norm.weight", hd, &kn_w, error)) {
+          (cfg_.qk_norm && (!reader_.ReadF32(p + ".self_attn.q_norm.weight", hd, &qn_w, error) ||
+                            !reader_.ReadF32(p + ".self_attn.k_norm.weight", hd, &kn_w, error)))) {
         return false;
       }
+      const float* qn_p = cfg_.qk_norm ? qn_w.data() : nullptr;
+      const float* kn_p = cfg_.qk_norm ? kn_w.data() : nullptr;
       qwen3_detail::g_prof[3] += qwen3_detail::NowMs() - tr0;
       lap(0);
       for (std::size_t t = 0; t < T; ++t) {
@@ -681,22 +727,33 @@ private:
                        error)) {
         return false;
       }
+      if (cfg_.qkv_bias) {
+        std::vector<float> bq, bk, bv;
+        if (!reader_.ReadF32(p + ".self_attn.q_proj.bias", qd, &bq, error) ||
+            !reader_.ReadF32(p + ".self_attn.k_proj.bias", kd, &bk, error) ||
+            !reader_.ReadF32(p + ".self_attn.v_proj.bias", kd, &bv, error))
+          return false;
+        for (std::size_t t = 0; t < T; ++t) {
+          for (std::size_t i = 0; i < qd; ++i) q_all[t * qd + i] += bq[i];
+          for (std::size_t i = 0; i < kd; ++i) { k_all[t * kd + i] += bk[i]; v_all[t * kd + i] += bv[i]; }
+        }
+      }
       lap(2);
       if (fast_host) {
         const std::size_t half = hd / 2u;
         PoolFor(T, [&](std::size_t t0, std::size_t t1) {
           for (std::size_t t = t0; t < t1; ++t) {
-            const float* cs = rope_.cs.data() + (pos_base + t) * half;
-            const float* sn = rope_.sn.data() + (pos_base + t) * half;
-            qwen3_detail::QkNormRopeTab(q_all.data() + t * qd, qn_w.data(), nh, hd, cs, sn, cfg_.rms_eps);
-            qwen3_detail::QkNormRopeTab(k_all.data() + t * kd, kn_w.data(), nkv, hd, cs, sn, cfg_.rms_eps);
+            const float* cs = rope_cs + (pos_base + t) * half;
+            const float* sn = rope_sn + (pos_base + t) * half;
+            qwen3_detail::QkNormRopeTab(q_all.data() + t * qd, qn_p, nh, hd, cs, sn, cfg_.rms_eps);
+            qwen3_detail::QkNormRopeTab(k_all.data() + t * kd, kn_p, nkv, hd, cs, sn, cfg_.rms_eps);
           }
         }, 8);
       } else
       for (std::size_t t = 0; t < T; ++t) {
-        qwen3_detail::QkNormRope(q_all.data() + t * qd, qn_w.data(), nh, hd,
+        qwen3_detail::QkNormRope(q_all.data() + t * qd, qn_p, nh, hd,
                                  pos_base + t, cfg_.rope_theta, cfg_.rms_eps);
-        qwen3_detail::QkNormRope(k_all.data() + t * kd, kn_w.data(), nkv, hd,
+        qwen3_detail::QkNormRope(k_all.data() + t * kd, kn_p, nkv, hd,
                                  pos_base + t, cfg_.rope_theta, cfg_.rms_eps);
       }
       lap(3);
@@ -818,6 +875,11 @@ private:
       lap(9);
       for (std::size_t i = 0; i < T * H; ++i)
         (*h)[i] += down[i];
+      if (append_kv) {  // DeepStack: visual features added to the hidden rows after this layer
+        const auto inj = inject_.find(li);
+        if (inj != inject_.end() && inj->second.size() == T * H)
+          for (std::size_t i = 0; i < T * H; ++i) (*h)[i] += inj->second[i];
+      }
       if (tap_layers != nullptr && tap_snaps != nullptr) {
         for (std::size_t tl : *tap_layers) {
           if (tl == li) {
@@ -859,6 +921,9 @@ private:
   std::vector<float> final_norm_w_;
   std::size_t pos_ = 0;
   qwen3_detail::RopeTab rope_;
+  std::vector<float> ext_cs_, ext_sn_;
+  std::size_t ext_rows_ = 0;
+  std::unordered_map<std::size_t, std::vector<float>> inject_;
 };
 
 }  // namespace mbufo::core::npu

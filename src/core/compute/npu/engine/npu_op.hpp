@@ -41,6 +41,13 @@ enum class OpKind : std::uint8_t {
   kGatedRmsNorm,
   kAdaLnModulate,
   kSnake,
+  kUpsample,
+  kConcat,
+  kConvTranspose,
+  kRelu,
+  kAffine,
+  kScale,
+  kMaxPool2d,
   kCount
 };
 
