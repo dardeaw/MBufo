@@ -1092,11 +1092,8 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
 
 class QwenTextRunner final : public HipTextModelRunner {
 public:
-  void ReleaseAllDeviceMemory() override {
-    // model_ is shared_ptr<const QwenGpuModel>; eject is terminal for this
-    // backend instance, so const_cast through to the contract is safe.
-    if (model_ != nullptr)
-      const_cast<hip::QwenGpuModel*>(model_.get())->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch; native merged advance + prefill chunk
   // (non-DFlash); native merged DFlash decode + prefill chunk (DecodeBatchWithPrefillChunk, lanes then chunk).
@@ -1951,8 +1948,8 @@ const DeepSeekTextRunnerState& RequireDeepSeekState(
 class DeepSeekTextRunner final : public HipTextModelRunner,
                                   public ISnapshotCapable {
 public:
-  void ReleaseAllDeviceMemory() override {
-    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch below; no merged prefill+decode.
   MBUFO_RUNNER_NO_MIXED_BATCH();
@@ -2721,8 +2718,8 @@ const QwenFlashNextTextRunnerState& RequireQwenFlashNextState(
 
 class QwenFlashNextTextRunner final : public HipTextModelRunner {
 public:
-  void ReleaseAllDeviceMemory() override {
-    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
@@ -3693,8 +3690,8 @@ const GptOssTextRunnerState& RequireGptOssState(const TextRunnerState& state) {
 class GptOssTextRunner final : public HipTextModelRunner,
                                public ISnapshotCapable {
  public:
-  void ReleaseAllDeviceMemory() override {
-    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   // Batch contract (see TextModelRunner): serial DecodeBatch (no multi-token
   // decode); native AdvanceBatch and AdvanceBatchWithPrefillChunk (one
@@ -4290,8 +4287,8 @@ class LagunaTextRunnerSnapshot final : public TextRunnerSnapshot {
 class LagunaTextRunner final : public HipTextModelRunner,
                                public ISnapshotCapable {
  public:
-  void ReleaseAllDeviceMemory() override {
-    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   // Batch contract (see TextModelRunner): DecodeBatch is serial (no multi-token decode); AdvanceBatch and the
   // merged plain-advance + prefill chunk are native. Native means one in-order engine pass with a single host
@@ -4874,8 +4871,8 @@ class InklingTextRunnerState final : public TextRunnerState {
 class InklingTextRunner final : public HipTextModelRunner,
                                 public ISnapshotCapable {
  public:
-  void ReleaseAllDeviceMemory() override {
-    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   // Batch contract (see TextModelRunner): DecodeBatch is serial; AdvanceBatch and the merged plain-advance +
   // prefill chunk are native when the runner has no DSpark draft. Native means one in-order engine pass on one
@@ -5502,8 +5499,8 @@ const LlamaTextRunnerState& RequireLlamaState(const TextRunnerState& state) {
 class LlamaTextRunner final : public HipTextModelRunner,
                               public ISnapshotCapable {
  public:
-  void ReleaseAllDeviceMemory() override {
-    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   // Batch contract (see TextModelRunner): serial DecodeBatch (no speculative decode); native AdvanceBatch and
   // AdvanceBatchWithPrefillChunk for Q8_0 weights (serial / refusing otherwise); the multi-token merged entry point is
@@ -6222,8 +6219,8 @@ const GlimmerTextRunnerState& RequireGlimmerState(
 
 class GlimmerTextRunner : public HipTextModelRunner {
  public:
-  void ReleaseAllDeviceMemory() override {
-    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   // Batch contract (see TextModelRunner): native DecodeBatch / AdvanceBatch / AdvanceBatchWithPrefillChunk (all
   // without a shared draft; with one they fall back to serial or refuse); the multi-token merged entry point is an
@@ -7184,8 +7181,8 @@ const Gemma4TextRunnerState& RequireGemma4State(const TextRunnerState& state) {
 class Gemma4TextRunner final : public HipTextModelRunner,
                                public ISnapshotCapable {
  public:
-  void ReleaseAllDeviceMemory() override {
-    if (model_ != nullptr) model_->ReleaseAllDeviceMemory();
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
   }
   // Batch contract (see TextModelRunner): serial DecodeBatch/AdvanceBatch;
   // native merged plain-advance + prefill chunk (one layer pass carries the
@@ -7728,7 +7725,7 @@ InferenceBackend::InferenceBackend() : impl_(std::make_unique<Impl>()) {
 #endif
 }
 
-void InferenceBackend::ReleaseDeviceMemory() {
+void InferenceBackend::ReleaseDeviceMemory() const {
 #if defined(ENGINE_ENABLE_HIP)
   if (device_lost()) return;
   std::shared_ptr<const Impl::State> state;
@@ -7737,9 +7734,7 @@ void InferenceBackend::ReleaseDeviceMemory() {
     state = impl_->state;
   }
   if (state != nullptr && state->scheduler != nullptr) {
-    // Eject is terminal for this backend: the runner will never serve
-    // again, so const_cast through the const scheduler accessor is safe.
-    const_cast<TextModelRunner&>(state->scheduler->runner())
+    state->scheduler->runner()
         .ReleaseAllDeviceMemory();
   }
   {

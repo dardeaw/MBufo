@@ -51,7 +51,7 @@ std::optional<std::vector<EmbeddingResult>> Refuse(std::string* error,
 // ---------------------------------------------------------------- Gemma 2
 class Gemma2EmbeddingRunner final : public EmbeddingRunner {
  public:
-  void ReleaseAllDeviceMemory() override { if (model_ != nullptr) model_->ReleaseAllDeviceMemory(); }
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override { return model_.get(); }
   explicit Gemma2EmbeddingRunner(
       std::unique_ptr<models::embeddinggemma2::EngineModel> model)
       : model_(std::move(model)) {}
@@ -89,7 +89,8 @@ class Gemma2EmbeddingRunner final : public EmbeddingRunner {
 // ---------------------------------------------------------------- bge-m3
 class BgeM3EmbeddingRunner final : public EmbeddingRunner {
  public:
-  void ReleaseAllDeviceMemory() override { session_.reset(); if (model_ != nullptr) model_->ReleaseAllDeviceMemory(); }
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override { return model_.get(); }
+  void ReleaseAllDeviceMemory() const override { session_.reset(); EmbeddingRunner::ReleaseAllDeviceMemory(); }
   BgeM3EmbeddingRunner(
       std::unique_ptr<models::bge_m3::EngineModel> model, bool serial_only,
       std::function<void(models::bge_m3::EngineSession&)> configure)
@@ -197,7 +198,7 @@ class BgeM3EmbeddingRunner final : public EmbeddingRunner {
 
   std::mutex mutex_;
   std::unique_ptr<models::bge_m3::EngineModel> model_;
-  std::unique_ptr<models::bge_m3::EngineSession> session_;
+  mutable std::unique_ptr<models::bge_m3::EngineSession> session_;
   bool serial_only_;
   std::function<void(models::bge_m3::EngineSession&)> configure_;
 };
@@ -205,7 +206,7 @@ class BgeM3EmbeddingRunner final : public EmbeddingRunner {
 // ------------------------------------------------------------ Qwen3-Embedding
 class QwenEmbeddingRunner final : public EmbeddingRunner {
  public:
-  void ReleaseAllDeviceMemory() override { if (model_ != nullptr) const_cast<hip::QwenGpuModel*>(model_.get())->ReleaseAllDeviceMemory(); }
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override { return model_.get(); }
   QwenEmbeddingRunner(std::shared_ptr<const hip::QwenGpuModel> model,
                       hip::QwenExecutionPolicy policy,
                       std::uint32_t embed_context, std::string model_id,
@@ -448,7 +449,8 @@ class QwenEmbeddingRunner final : public EmbeddingRunner {
 // ---------------------------------------------------------------- rerankers
 class BgeRerankRunner final : public RerankRunner {
  public:
-  void ReleaseAllDeviceMemory() override { session_.reset(); if (model_ != nullptr) model_->ReleaseAllDeviceMemory(); }
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override { return model_.get(); }
+  void ReleaseAllDeviceMemory() const override { session_.reset(); RerankRunner::ReleaseAllDeviceMemory(); }
   BgeRerankRunner(std::unique_ptr<models::bge_reranker::EngineModel> model,
                   std::function<void(models::bge_reranker::EngineSession&)> configure)
       : model_(std::move(model)), configure_(std::move(configure)) {}
@@ -477,13 +479,14 @@ class BgeRerankRunner final : public RerankRunner {
  private:
   std::mutex mutex_;
   std::unique_ptr<models::bge_reranker::EngineModel> model_;
-  std::unique_ptr<models::bge_reranker::EngineSession> session_;
+  mutable std::unique_ptr<models::bge_reranker::EngineSession> session_;
   std::function<void(models::bge_reranker::EngineSession&)> configure_;
 };
 
 class QwenRerankRunner final : public RerankRunner {
  public:
-  void ReleaseAllDeviceMemory() override { session_.reset(); if (model_ != nullptr) model_->ReleaseAllDeviceMemory(); }
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override { return model_.get(); }
+  void ReleaseAllDeviceMemory() const override { session_.reset(); RerankRunner::ReleaseAllDeviceMemory(); }
   explicit QwenRerankRunner(std::unique_ptr<models::qwen_reranker::EngineModel> model)
       : model_(std::move(model)),
         session_(std::make_unique<models::qwen_reranker::EngineSession>(model_.get())) {}
@@ -511,14 +514,15 @@ class QwenRerankRunner final : public RerankRunner {
  private:
   std::mutex mutex_;
   std::unique_ptr<models::qwen_reranker::EngineModel> model_;
-  std::unique_ptr<models::qwen_reranker::EngineSession> session_;
+  mutable std::unique_ptr<models::qwen_reranker::EngineSession> session_;
 };
 
 #ifdef MBUFO_ENABLE_NPU
 // ------------------------------------------------------- NPU Qwen3 encoders
 class NpuQwenEmbeddingRunner final : public EmbeddingRunner {
  public:
-  void ReleaseAllDeviceMemory() override { enc_.reset(); }
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override { return nullptr; }
+  void ReleaseAllDeviceMemory() const override { enc_.reset(); }
   explicit NpuQwenEmbeddingRunner(std::unique_ptr<core::npu::NpuQwen3Encoder> enc)
       : enc_(std::move(enc)) {}
   std::string_view Kind() const noexcept override { return "npu-qwen-embedding"; }
@@ -544,12 +548,13 @@ class NpuQwenEmbeddingRunner final : public EmbeddingRunner {
 
  private:
   std::mutex mutex_;
-  std::unique_ptr<core::npu::NpuQwen3Encoder> enc_;
+  mutable std::unique_ptr<core::npu::NpuQwen3Encoder> enc_;
 };
 
 class NpuQwenRerankRunner final : public RerankRunner {
  public:
-  void ReleaseAllDeviceMemory() override { enc_.reset(); }
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override { return nullptr; }
+  void ReleaseAllDeviceMemory() const override { enc_.reset(); }
   explicit NpuQwenRerankRunner(std::unique_ptr<core::npu::NpuQwen3Encoder> enc)
       : enc_(std::move(enc)) {}
   std::string_view Kind() const noexcept override { return "npu-qwen-reranker"; }
@@ -574,7 +579,7 @@ class NpuQwenRerankRunner final : public RerankRunner {
 
  private:
   std::mutex mutex_;
-  std::unique_ptr<core::npu::NpuQwen3Encoder> enc_;
+  mutable std::unique_ptr<core::npu::NpuQwen3Encoder> enc_;
 };
 #endif
 

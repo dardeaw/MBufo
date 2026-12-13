@@ -34,7 +34,7 @@ constexpr std::string_view kAssistantFrameOpen =
 
 }  // namespace
 
-void EngineModel::ReleaseAllDeviceMemory() {
+void EngineModel::ReleaseAllDeviceMemory() const {
   // No device residency is owned by this host mirror: NPU weights live in
   // the servable holder (released on eject there) and GPU scratch lives in
   // EngineSession (freed in its destructor). Nothing to release here.

@@ -76,7 +76,7 @@ class Model final : public std::enable_shared_from_this<Model>,
                   public core::engine::DeviceMemoryOwner {
 public:
   ~Model();
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
@@ -147,14 +147,14 @@ private:
   std::shared_ptr<core::GgufReader> mtp_reader_;
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
-  std::unique_ptr<Dflash2> dflash_;
+  mutable std::unique_ptr<Dflash2> dflash_;
   std::vector<std::int32_t> d2_specials_;
   bool d2_subset_{false};
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
-  std::unique_ptr<NgramTable> ngram_;
-  std::unique_ptr<rocm::DeviceModel> device_;
-  std::unique_ptr<rocm::Executor> executor_;
-  std::shared_ptr<qwen::vision::Encoder> vision_;
+  mutable std::unique_ptr<NgramTable> ngram_;
+  mutable std::unique_ptr<rocm::DeviceModel> device_;
+  mutable std::unique_ptr<rocm::Executor> executor_;
+  mutable std::shared_ptr<qwen::vision::Encoder> vision_;
   MtpBatchController batch_policy_;
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};

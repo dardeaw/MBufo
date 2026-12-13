@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "src/cli/serve/text_generation_backend.hpp"
+#include "src/core/engine/device_memory_owner.hpp"
 
 namespace mbufo::models::bge_m3 {
 class EngineModel;
@@ -44,9 +45,14 @@ namespace mbufo::server {
 class EmbeddingRunner {
  public:
   virtual ~EmbeddingRunner() = default;
-  /// Eject contract (pure virtual): free device/NPU residency. A new
-  /// encoder runner cannot compile until it implements compliant release.
-  virtual void ReleaseAllDeviceMemory() = 0;
+  /// Eject contract: default forwards to OwnedModel(). Pure-virtual hook
+  /// keeps "cannot compile until compliant release is implemented".
+  virtual const core::engine::DeviceMemoryOwner* OwnedModel() const = 0;
+  virtual void ReleaseAllDeviceMemory() const {
+    if (const auto* model = OwnedModel(); model != nullptr) {
+      model->ReleaseAllDeviceMemory();
+    }
+  }
   [[nodiscard]] virtual std::string_view Kind() const noexcept = 0;
   /// True when one call fuses the texts into shared device work; false when
   /// the runner declared SerialEmbedBatch.
@@ -68,8 +74,13 @@ class EmbeddingRunner {
 class RerankRunner {
  public:
   virtual ~RerankRunner() = default;
-  /// Eject contract (pure virtual): free device/NPU residency.
-  virtual void ReleaseAllDeviceMemory() = 0;
+  /// Eject contract: default forwards to OwnedModel() (see EmbeddingRunner).
+  virtual const core::engine::DeviceMemoryOwner* OwnedModel() const = 0;
+  virtual void ReleaseAllDeviceMemory() const {
+    if (const auto* model = OwnedModel(); model != nullptr) {
+      model->ReleaseAllDeviceMemory();
+    }
+  }
   [[nodiscard]] virtual std::string_view Kind() const noexcept = 0;
   /// One score per document, in input order (one query against N documents is
   /// the batch). nullopt carries a reason in `error`.

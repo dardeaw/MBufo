@@ -136,9 +136,9 @@ public:
                                     std::string* error_msg = nullptr) {
     return encoder_->LoadNpuWeights(kernel_dir, error_msg);
   }
-  void UnloadNpuWeights() { encoder_->UnloadNpuWeights(); }
+  void UnloadNpuWeights() const { encoder_->UnloadNpuWeights(); }
   /// Eject contract: release NPU residency held by the encoder.
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
   [[nodiscard]] bool npu_weights_resident() const noexcept {
     return encoder_->npu_weights_resident();
   }

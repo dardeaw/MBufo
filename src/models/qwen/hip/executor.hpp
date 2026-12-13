@@ -100,7 +100,7 @@ public:
                std::vector<QwenGpuWeightRegion> weight_regions,
                std::shared_ptr<models::qwen::vision::Encoder> vision = {});
   ~QwenGpuModel();
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
 
   QwenGpuModel(const QwenGpuModel&) = delete;
   QwenGpuModel& operator=(const QwenGpuModel&) = delete;
@@ -143,12 +143,12 @@ private:
   std::shared_ptr<const core::GgufReader> reader_;
   models::QwenModelWeights weights_;
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
-  std::vector<QwenGpuWeightRegion> weight_regions_;
+  mutable std::vector<QwenGpuWeightRegion> weight_regions_;
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
   // Load-time converted MoE weights (Q6_K down -> Q8_0 for the routed core,
   // which has no Q6_K instantiation). Device-owned; freed with the model.
-  std::vector<void*> moe_converted_;
-  std::size_t moe_converted_bytes_{0};
+  mutable std::vector<void*> moe_converted_;
+  mutable std::size_t moe_converted_bytes_{0};
 };
 
 class QwenGpuSnapshot final {

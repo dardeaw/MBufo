@@ -49,7 +49,7 @@ class Model final : public std::enable_shared_from_this<Model>,
                   public core::engine::DeviceMemoryOwner {
 public:
   ~Model();
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
 
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
@@ -92,7 +92,7 @@ public:
 private:
   Model(ds4_engine* engine, ModelOptions options);
 
-  ds4_engine* engine_ = nullptr;
+  mutable ds4_engine* engine_ = nullptr;
   ModelOptions options_;
 
   friend class Session;

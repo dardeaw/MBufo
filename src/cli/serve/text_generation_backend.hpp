@@ -357,7 +357,7 @@ public:
   /// concrete backend MUST implement compliant release (forwarding to its
   /// runner/engine). Idempotent; the serve layer calls it before dropping
   /// the backend on eject.
-  virtual void ReleaseDeviceMemory() = 0;
+  virtual void ReleaseDeviceMemory() const = 0;
   /// True once a failed generation showed that the execution device can no
   /// longer run work, for example after a GPU reset. The loss is permanent.
   [[nodiscard]] virtual bool device_lost() const { return false; }

@@ -18,6 +18,7 @@
 #include "src/cache/adapter.hpp"
 #include "src/cache/ledger.hpp"
 #include "src/cli/serve/continuation_cache.hpp"
+#include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
@@ -362,11 +363,18 @@ public:
   [[nodiscard]] virtual mbufo::ReasoningCapability reasoning_capability()
       const = 0;
   /// Free every device allocation owned through this runner (weights, KV,
-  /// scratch). Pure virtual on purpose: a new runner cannot compile until
-  /// it implements compliant eject release, so no engine can leak device
-  /// residency across load/eject cycles. Must be idempotent and safe after
-  /// partial load failure. Called by the backend before dropping the model.
-  virtual void ReleaseAllDeviceMemory() = 0;
+  /// scratch). The default implementation forwards to OwnedModel() so each
+  /// family only supplies its model pointer; families that must drop a
+  /// session first override ReleaseAllDeviceMemory() itself. Pure virtual
+  /// hook OwnedModel() keeps the "cannot compile until it implements
+  /// compliant release" property. Must be idempotent and safe after partial
+  /// load failure. Called by the backend before dropping the model.
+  virtual const core::engine::DeviceMemoryOwner* OwnedModel() const = 0;
+  virtual void ReleaseAllDeviceMemory() const {
+    if (const auto* model = OwnedModel(); model != nullptr) {
+      model->ReleaseAllDeviceMemory();
+    }
+  }
   /// Zero when the vocabulary cannot be enumerated.
   [[nodiscard]] virtual std::uint32_t VocabularySize() const { return 0; }
   /// A budget for a prompt that opens reasoning, or null when the tags are not

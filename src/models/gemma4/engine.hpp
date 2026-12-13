@@ -37,7 +37,7 @@ class Model final : public std::enable_shared_from_this<Model>,
 public:
   struct Impl;
   ~Model();
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
@@ -88,7 +88,7 @@ private:
   // pre-converted weight copies + mirrored uploads). Freed in ~Model so
   // eject actually returns UMA residency; previously these were cleared
   // without freeing and leaked ~100GiB across load/eject cycles.
-  std::vector<void*> device_allocations_;
+  mutable std::vector<void*> device_allocations_;
 
   friend class Session;
 };

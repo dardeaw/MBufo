@@ -37,7 +37,7 @@ class Model final : public std::enable_shared_from_this<Model>,
                   public core::engine::DeviceMemoryOwner {
  public:
   ~Model();
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
@@ -83,8 +83,8 @@ class Model final : public std::enable_shared_from_this<Model>,
   };
  private:
  private:
-  std::vector<RegisteredRegion> registered_regions_;
-  std::vector<void*> device_allocations_;
+  mutable std::vector<RegisteredRegion> registered_regions_;
+  mutable std::vector<void*> device_allocations_;
 
   friend class Session;
 };

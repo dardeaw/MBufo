@@ -923,7 +923,7 @@ inline void QuantizeQ80Block(const float* x, std::uint8_t* out) {
 
 struct Model::Impl {};
 
-void Model::ReleaseAllDeviceMemory() {
+void Model::ReleaseAllDeviceMemory() const {
   // Eject contract: free every device allocation this model owns. Idempotent
   // (pointers nulled / vectors cleared after freeing).
   if (mixed_scratch_ != nullptr) {

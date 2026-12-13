@@ -32,7 +32,7 @@ std::vector<int> TakeTokens(ds4_tokens* tokens) {
 Model::Model(ds4_engine* engine, ModelOptions options)
     : engine_(engine), options_(options) {}
 
-void Model::ReleaseAllDeviceMemory() {
+void Model::ReleaseAllDeviceMemory() const {
   if (engine_ != nullptr) {
     ds4_engine_close(engine_);
     engine_ = nullptr;

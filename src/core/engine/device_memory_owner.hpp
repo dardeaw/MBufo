@@ -22,8 +22,10 @@ class DeviceMemoryOwner {
   DeviceMemoryOwner& operator=(DeviceMemoryOwner&&) = delete;
 
   /// Free all device memory owned by this model. Idempotent; device pointers
-  /// must be nulled after freeing so a second call is a no-op.
-  virtual void ReleaseAllDeviceMemory() = 0;
+  /// must be nulled after freeing so a second call is a no-op. Declared const
+  /// so holders of `shared_ptr<const Model>` (e.g. QwenGpuModel) can release
+  /// without const_cast; implementations mark the freed members `mutable`.
+  virtual void ReleaseAllDeviceMemory() const = 0;
 
  protected:
   DeviceMemoryOwner() = default;

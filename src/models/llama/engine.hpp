@@ -35,7 +35,7 @@ class Model final : public std::enable_shared_from_this<Model>,
                   public core::engine::DeviceMemoryOwner {
  public:
   ~Model();
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
@@ -91,7 +91,7 @@ class Model final : public std::enable_shared_from_this<Model>,
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   // Engine-owned device mirrors of every weight tensor (freed in ~Model).
-  std::vector<void*> device_allocations_;
+  mutable std::vector<void*> device_allocations_;
 
   friend class Session;
 };

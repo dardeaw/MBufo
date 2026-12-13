@@ -947,7 +947,7 @@ bool F32Check(const TensorRef& t, const char* what, std::string* error_msg) {
 
 }  // namespace
 
-void Model::ReleaseAllDeviceMemory() {
+void Model::ReleaseAllDeviceMemory() const {
   for (void* dev : device_allocations_) {
     if (dev != nullptr) (void)hipFree(dev);
   }

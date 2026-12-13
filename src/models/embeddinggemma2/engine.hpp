@@ -94,9 +94,9 @@ class EngineModel final : public core::engine::DeviceMemoryOwner {
   [[nodiscard]] bool LoadNpuWeights(const std::string& kernel_dir = "",
                                     std::string* error_msg = nullptr);
   /// Eject: release the NPU weights (waits for an in-flight NPU run).
-  void UnloadNpuWeights();
+  void UnloadNpuWeights() const;
   /// Eject contract: release device/NPU residency (forwards to Unload).
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
   [[nodiscard]] bool npu_weights_resident() const noexcept {
     return npu_weights_resident_;
   }
@@ -128,9 +128,9 @@ class EngineModel final : public core::engine::DeviceMemoryOwner {
   mbufo::npu::NpuLaneConfig npu_config_{};
   mbufo::core::npu::NpuScheduler* npu_scheduler_{nullptr};
   mutable std::mutex npu_mu_;
-  bool npu_weights_resident_{false};
+  mutable bool npu_weights_resident_{false};
   struct NpuState;
-  std::shared_ptr<NpuState> npu_;
+  mutable std::shared_ptr<NpuState> npu_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   Config config_;
   struct HipState;

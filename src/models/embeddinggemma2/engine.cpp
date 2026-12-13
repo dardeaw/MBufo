@@ -101,9 +101,9 @@ bool EngineModel::LoadNpuWeights(const std::string& kernel_dir,
 #endif
 }
 
-void EngineModel::ReleaseAllDeviceMemory() { UnloadNpuWeights(); }
+void EngineModel::ReleaseAllDeviceMemory() const { UnloadNpuWeights(); }
 
-void EngineModel::UnloadNpuWeights() {
+void EngineModel::UnloadNpuWeights() const {
 #ifdef MBUFO_ENABLE_NPU
   std::shared_ptr<NpuState> state;
   {

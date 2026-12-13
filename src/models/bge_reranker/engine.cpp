@@ -31,7 +31,7 @@ EngineSession::ScoreResult ScoreClsRow(std::span<const float> cls,
 
 }  // namespace
 
-void EngineModel::ReleaseAllDeviceMemory() { UnloadNpuWeights(); }
+void EngineModel::ReleaseAllDeviceMemory() const { UnloadNpuWeights(); }
 
 EngineModel::~EngineModel() = default;
 EngineModel::EngineModel() = default;

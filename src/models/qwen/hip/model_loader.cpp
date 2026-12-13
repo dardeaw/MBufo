@@ -265,7 +265,7 @@ QwenGpuModel::QwenGpuModel(
       weight_regions_(std::move(weight_regions)),
       vision_(std::move(vision)) {}
 
-void QwenGpuModel::ReleaseAllDeviceMemory() {
+void QwenGpuModel::ReleaseAllDeviceMemory() const {
   for (void* ptr : moe_converted_) {
     if (ptr != nullptr) (void)hipFree(ptr);
   }

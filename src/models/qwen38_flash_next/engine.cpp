@@ -109,7 +109,7 @@ void ConstrainDflash2Drafts(Dflash2::Request& rq,
 
 }  // namespace
 
-void Model::ReleaseAllDeviceMemory() {
+void Model::ReleaseAllDeviceMemory() const {
   // DeviceModel/Executor own the device allocations; resetting them here
   // (in declaration-reverse order via explicit resets) makes eject release
   // deterministic instead of relying on member destruction order alone.

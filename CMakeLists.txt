@@ -478,6 +478,7 @@ add_executable(mbufo
   src/cli/serve/encoder_runners.cpp
   src/cli/serve/model_registry.cpp
   src/cli/serve/model_admin_api.cpp
+  src/cli/serve/model_admin_ui.cpp
   src/eval/http_client.cpp
 )
 target_link_libraries(mbufo PRIVATE mbufo_cache mbufo_diagnostics mbufo_core mbufo_llm_cli mbufo_http CURL::libcurl)
@@ -906,6 +907,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   add_executable(http_server_test
     tests/cli/http_server_test.cpp
     src/cli/serve/model_admin_api.cpp
+  src/cli/serve/model_admin_ui.cpp
     src/cli/serve/model_registry.cpp)
   target_link_libraries(http_server_test PRIVATE mbufo_http)
   add_test(NAME http_server_test COMMAND http_server_test)
@@ -914,6 +916,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   add_executable(npu_sidecar_proxy_test
     tests/cli/npu_sidecar_proxy_test.cpp
     src/cli/serve/model_admin_api.cpp
+  src/cli/serve/model_admin_ui.cpp
     src/cli/serve/model_registry.cpp)
   target_link_libraries(npu_sidecar_proxy_test PRIVATE mbufo_http)
   add_test(NAME npu_sidecar_proxy_test COMMAND npu_sidecar_proxy_test)

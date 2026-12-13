@@ -322,7 +322,7 @@ void LagunaGemm(const TensorRef& w, const float* x, __half* x16,
 
 }  // namespace
 
-void Model::ReleaseAllDeviceMemory() {
+void Model::ReleaseAllDeviceMemory() const {
   for (void* p : device_allocations_) {
     if (p != nullptr) (void)hipFree(p);
   }

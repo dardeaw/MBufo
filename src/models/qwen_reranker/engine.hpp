@@ -107,7 +107,7 @@ public:
   EngineModel(const EngineModel&) = delete;
   EngineModel& operator=(const EngineModel&) = delete;
   ~EngineModel();
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
 
   /// Loads a `qwen3` GGUF artifact and resolves the yes/no scoring ids.
   /// Returns nullptr with *error_msg set on any refusal.

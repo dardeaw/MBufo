@@ -408,7 +408,7 @@ struct Session::Impl {
   }
 };
 
-void Model::ReleaseAllDeviceMemory() {
+void Model::ReleaseAllDeviceMemory() const {
   for (void* p : device_allocations_) {
     if (p != nullptr) (void)hipFree(p);
   }

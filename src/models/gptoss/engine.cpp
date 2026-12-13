@@ -633,7 +633,7 @@ struct Session::Impl {
   }
 };
 
-void Model::ReleaseAllDeviceMemory() {
+void Model::ReleaseAllDeviceMemory() const {
   for (auto it = zc_maps_.rbegin(); it != zc_maps_.rend(); ++it) {
     (void)hipHostUnregister(it->handle);
   }

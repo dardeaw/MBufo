@@ -50,7 +50,7 @@ class Model final : public std::enable_shared_from_this<Model>,
                   public core::engine::DeviceMemoryOwner {
  public:
   ~Model();
-  void ReleaseAllDeviceMemory() override;
+  void ReleaseAllDeviceMemory() const override;
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
@@ -90,15 +90,15 @@ class Model final : public std::enable_shared_from_this<Model>,
   // Engine-owned device mirrors of converted weight tensors plus merged
   // MoE slabs (freed in ~Model). Tensors served zero-copy from the pinned
   // GGUF mappings (zc_maps_) never enter this list.
-  std::vector<void*> device_allocations_;
+  mutable std::vector<void*> device_allocations_;
   // Pinned GGUF mappings for zero-copy weight access (empty unless
   // GPTOSS_ZERO_COPY=1); unregistered in ~Model before the reader dies.
   // Mapping lifetime is held by reader_ above, so device pointers derived
   // from these maps stay valid for the Model lifetime.
-  std::vector<ZeroCopyMap> zc_maps_;
+  mutable std::vector<ZeroCopyMap> zc_maps_;
   // rocBLAS handle for batched-GEMM attention (null when unavailable).
   // rocBLAS handle for batched-GEMM attention (null when unavailable).
-  hipblasHandle_t blas_handle_{nullptr};
+  mutable hipblasHandle_t blas_handle_{nullptr};
 
   friend class Session;
 };
