@@ -23,7 +23,6 @@
 namespace mbufo::models::qwen38_flash_next::rocm {
 namespace {
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_attn.hip.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels_hc.hip.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_moe.hip.hpp"
 }  // namespace
 
@@ -42,202 +41,8 @@ void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
   }
 }
 
-std::uint32_t HcInjectParts(std::uint32_t hidden) {
-  return Blocks(hidden);
-}
-
-std::uint32_t HcInjectPartsVec4(std::uint32_t hidden) {
-  return Blocks((hidden + 3) / 4);
-}
-
-void HcMixEpilogue(const float* xn, const float* gate, const float* inject_w,
-                   float* mixed, float* inject, std::uint32_t n_tokens,
-                   std::uint32_t hidden, std::uint32_t streams,
-                   hipStream_t stream, void* mixed_q8) {
-  if (hidden % 32 != 0) {
-    mixed_q8 = nullptr;
-  }
-  if (streams == 4) {
-    hipLaunchKernelGGL(HcMixEpilogueKernel<4>, dim3(n_tokens, Blocks(hidden)),
-                       dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
-                       inject, hidden, streams, mixed_q8);
-    return;
-  }
-  hipLaunchKernelGGL(HcMixEpilogueKernel<0>, dim3(n_tokens, Blocks(hidden)),
-                     dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
-                     inject, hidden, streams, mixed_q8);
-}
-
-void HcMixEpilogueVec4(const float* xn, const float* gate,
-                       const float* inject_w, float* mixed, float* inject,
-                       std::uint32_t n_tokens, std::uint32_t hidden,
-                       std::uint32_t streams, hipStream_t stream) {
-  if (streams != 4 || hidden % 4 != 0) {
-    HcMixEpilogue(xn, gate, inject_w, mixed, inject, n_tokens, hidden, streams,
-                  stream);
-    return;
-  }
-  hipLaunchKernelGGL(HcMixEpilogueVec4Kernel<float>,
-                     dim3(n_tokens, HcInjectPartsVec4(hidden)), dim3(kThreads),
-                     0, stream, xn, gate, inject_w, mixed, inject, hidden);
-}
-
-void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
-                          const float* inject_w, float* mixed,
-                          __half* mixed_half, void* mixed_q8, float* inject,
-                          std::uint32_t n_tokens, std::uint32_t hidden,
-                          hipStream_t stream) {
-  if (hidden % 32 == 0) {
-    hipLaunchKernelGGL((HcMixEpilogueF16Kernel<>),
-                       dim3(HcInjectPartsVec4(hidden), n_tokens),
-                       dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
-                       mixed_half, mixed_q8, inject, hidden);
-    return;
-  }
-  hipLaunchKernelGGL(HcMixEpilogueVec4Kernel<__half>,
-                     dim3(n_tokens, HcInjectPartsVec4(hidden)), dim3(kThreads),
-                     0, stream, xn, gate, inject_w, mixed, inject, hidden);
-  if (mixed_half != nullptr) {
-    NarrowActivations(mixed, mixed_half, false,
-                      static_cast<std::size_t>(n_tokens) * hidden, stream);
-  }
-  if (mixed_q8 != nullptr) {
-    QuantizeQ8Tiled(mixed, mixed_q8, n_tokens, hidden, stream);
-  }
-}
-
-void HcCombine(float* res, const float* block_out, const float* inject,
-               std::uint32_t inject_parts, const float* gamma, float* xn,
-               std::uint32_t n_tokens, std::uint32_t hidden,
-               std::uint32_t streams, float eps, hipStream_t stream,
-               bool decode) {
-  // One block per token wants a batch: a decode step keeps the
-  // one-block-per-stream kernel's parallelism.
-  if (!decode && n_tokens >= 16 && streams == 4 && hidden % 128 == 0 &&
-      hidden <= 2560) {
-    hipLaunchKernelGGL(HcCombineVec4Kernel<float>, dim3(n_tokens),
-                       dim3(kThreads), 0, stream, res, block_out, inject,
-                       inject_parts, gamma, xn, nullptr, hidden, eps, nullptr);
-    return;
-  }
-  hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
-                     dim3(kThreads), 0, stream, res, block_out, inject,
-                     inject_parts, gamma, xn, nullptr, hidden, streams, eps,
-                     nullptr);
-}
-
-bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
-                   std::uint32_t inject_parts, const float* gamma, float* xn,
-                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
-                   std::uint32_t streams, float eps, hipStream_t stream) {
-  if (gamma == nullptr || hidden % 32 != 0) {
-    return false;
-  }
-  hipLaunchKernelGGL(HcCombineKernel<float>, dim3(n_tokens, streams),
-                     dim3(kThreads), 0, stream, res, block_out, inject,
-                     inject_parts, gamma, xn, nullptr, hidden, streams, eps,
-                     xn_q8);
-  return true;
-}
-
-bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
-                     const float* shared_out, const float* gate,
-                     std::uint32_t gate_stride, std::uint32_t used,
-                     const float* inject, std::uint32_t inject_parts,
-                     const float* gamma, __half* xn, void* xn_q8,
-                     std::uint32_t n_tokens, std::uint32_t hidden,
-                     std::uint32_t streams, float eps, hipStream_t stream,
-                     const float* prior_out, const float* prior_w,
-                     float* inject_out, const float* inject_w) {
-  if (streams != 4 || hidden % 128 != 0 || hidden > 3 * 4 * kThreads ||
-      (gamma != nullptr && xn_q8 == nullptr) ||
-      (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
-    return false;
-  }
-  const bool narrow = hidden <= 2 * 4 * kThreads;
-  const auto combine =
-      narrow ? (inject_w != nullptr ? HcCombineMoeF16Kernel<true, true, true, 2>
-                : prior_out != nullptr
-                    ? (gamma ? HcCombineMoeF16Kernel<true, true, false, 2>
-                             : HcCombineMoeF16Kernel<false, true, false, 2>)
-                    : (gamma ? HcCombineMoeF16Kernel<true, false, false, 2>
-                             : HcCombineMoeF16Kernel<false, false, false, 2>))
-             : (inject_w != nullptr ? HcCombineMoeF16Kernel<true, true, true, 3>
-                : prior_out != nullptr
-                    ? (gamma ? HcCombineMoeF16Kernel<true, true, false, 3>
-                             : HcCombineMoeF16Kernel<false, true, false, 3>)
-                    : (gamma ? HcCombineMoeF16Kernel<true, false, false, 3>
-                             : HcCombineMoeF16Kernel<false, false, false, 3>));
-  hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
-                     expert_out, weights, shared_out, gate, gate_stride, used,
-                     inject, inject_parts, gamma, xn, xn_q8, hidden, eps,
-                     prior_out, prior_w, inject_w, inject_out);
-  return true;
-}
-
 /// res[t][s][i] += block_out[t][i] * w[t][s], the update a deferring
 /// HcCombineVec4Kernel left out, in the same expression.
-__global__ void HcApplyDeferredKernel(float* res, const float* block_out,
-                                      const float* w, std::uint32_t hidden) {
-  constexpr std::uint32_t kStreams = 4;
-  const std::uint32_t t = blockIdx.x;
-  const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
-  float* dst = res + static_cast<std::size_t>(t) * hc_dim;
-  const float* src = block_out + static_cast<std::size_t>(t) * hidden;
-  for (std::uint32_t e = threadIdx.x * 4; e < hc_dim; e += kThreads * 4) {
-    const std::uint32_t s = e / hidden;
-    const std::uint32_t i = e - (s * hidden);
-    const float ws = w[static_cast<std::size_t>(t) * kStreams + s];
-    const float4 r = *reinterpret_cast<const float4*>(dst + e);
-    const float4 b = *reinterpret_cast<const float4*>(src + i);
-    *reinterpret_cast<float4*>(dst + e) =
-        float4{__fmaf_rn(b.x, ws, r.x), __fmaf_rn(b.y, ws, r.y),
-               __fmaf_rn(b.z, ws, r.z), __fmaf_rn(b.w, ws, r.w)};
-  }
-}
-
-void HcApplyDeferred(float* res, const float* block_out, const float* w,
-                     std::uint32_t n_tokens, std::uint32_t hidden,
-                     hipStream_t stream) {
-  hipLaunchKernelGGL(HcApplyDeferredKernel, dim3(n_tokens), dim3(kThreads), 0,
-                     stream, res, block_out, w, hidden);
-}
-
-bool HcCombineF16(float* res, const float* block_out, const float* inject,
-                  std::uint32_t inject_parts, const float* gamma, __half* xn,
-                  void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
-                  std::uint32_t streams, float eps, hipStream_t stream,
-                  float* defer_w, float* inject_out, const float* inject_w) {
-  // F16 prefill keeps the same reduction even for a one-token tail.
-  if (streams == 4 && hidden % 128 == 0 && hidden <= 2560) {
-    const bool narrow = hidden <= 2048;
-    if (inject_w != nullptr && defer_w != nullptr && gamma != nullptr) {
-      const auto combine_inj =
-          narrow ? HcCombineVec4Kernel<__half, true, true, 8>
-                 : HcCombineVec4Kernel<__half, true, true, 10>;
-      hipLaunchKernelGGL(combine_inj, dim3(n_tokens), dim3(kThreads), 0, stream,
-                         res, block_out, inject, inject_parts, gamma, xn, xn_q8,
-                         hidden, eps, defer_w, inject_w, inject_out);
-      return true;
-    }
-    const auto combine =
-        narrow ? (defer_w != nullptr
-                      ? HcCombineVec4Kernel<__half, true, false, 8>
-                      : HcCombineVec4Kernel<__half, false, false, 8>)
-               : (defer_w != nullptr
-                      ? HcCombineVec4Kernel<__half, true, false, 10>
-                      : HcCombineVec4Kernel<__half, false, false, 10>);
-    hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
-                       block_out, inject, inject_parts, gamma, xn, xn_q8,
-                       hidden, eps, defer_w, nullptr, nullptr);
-    return defer_w != nullptr;
-  }
-  hipLaunchKernelGGL(HcCombineKernel<__half>, dim3(n_tokens, streams),
-                     dim3(kThreads), 0, stream, res, block_out, inject,
-                     inject_parts, gamma, xn, xn_q8, hidden, streams, eps,
-                     nullptr);
-  return false;
-}
 
 /// Tokens [first, batch) of a W8A8 GEMM with W8A8BlockedWmmaGEMMKernel's
 /// arithmetic, one wave per output: lanes form the exact integer dot and
@@ -1738,10 +1543,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                        4 * hidden, rank, xn, mixed_half, mixed_q8);
   }
   if (inject_w != nullptr) {
-    const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
-    hipLaunchKernelGGL((HcMixEpilogueF16Kernel<false>), inject_grid,
-                       dim3(kThreads), 0, stream, xn, nullptr, inject_w,
-                       nullptr, nullptr, nullptr, inject, hidden);
+    LaunchHcMixEpilogueF16(xn, inject_w, inject, hidden, n_tokens, stream);
   }
   return true;
 }

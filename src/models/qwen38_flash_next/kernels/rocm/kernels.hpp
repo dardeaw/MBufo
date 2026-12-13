@@ -49,6 +49,9 @@ void LaunchHistoryShift(const float* in, std::uint32_t in_stride,
                         const float* history, float* destination,
                         std::uint32_t tokens, std::uint32_t channels,
                         std::uint32_t history_rows, hipStream_t stream);
+void LaunchHcMixEpilogueF16(const __half* xn, const float* inject_w,
+                            float* inject, std::uint32_t hidden,
+                            std::uint32_t n_tokens, hipStream_t stream);
 
 /// GGUF type ids the runtime accepts for the small-matrix and lookup paths.
 enum class WeightType : std::uint32_t {

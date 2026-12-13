@@ -231,6 +231,17 @@ constexpr unsigned kGdnDim = 128;
 /// path (was inside the gdn segment).
 constexpr std::uint32_t kSsmConvTaps = 4;
 
+__device__ __forceinline__ float4 Load4(const float* p) {
+  return *reinterpret_cast<const float4*>(p);
+}
+__device__ __forceinline__ float4 Load4(const __half* p) {
+  const auto packed = *reinterpret_cast<const __half2*>(p);
+  const auto packed_hi = *reinterpret_cast<const __half2*>(p + 2);
+  const float2 lo = __half22float2(packed);
+  const float2 hi = __half22float2(packed_hi);
+  return float4{lo.x, lo.y, hi.x, hi.y};
+}
+
 }  // namespace mbufo::models::qwen38_flash_next::rocm
 
 #endif  // MBUFO_QFN_KERNELS_COMMON_HPP_
