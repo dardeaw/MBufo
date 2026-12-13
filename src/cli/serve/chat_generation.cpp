@@ -1,0 +1,1997 @@
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <iomanip>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <random>
+#include <ranges>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "src/cli/serve/chat_dialect.hpp"
+#include "src/cli/serve/chat_internal.hpp"
+#include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/openai_chat.hpp"
+#include "src/cli/serve/quote_tracker.hpp"
+#include "src/cli/serve/response_format.hpp"
+#include "src/cli/serve/sampling_request.hpp"
+#include "src/cli/serve/stop_sequences.hpp"
+#include "src/core/image.hpp"
+#include "src/core/json.hpp"
+#include "src/core/utf8.hpp"
+#include "src/models/deepseek_v4_flash/chat_template.hpp"
+#include "src/models/deepseek_v4_flash/tool_calls.hpp"
+#include "src/models/qwen/chat_template.hpp"
+
+namespace mbufo::server::chat_internal {
+using ToolMarkerSet = std::span<const std::string_view>;
+
+// Gemma 4 native tool-call framing from its canonical chat template: the
+// model emits <|tool_call>call:NAME{args}<tool_call|> where args use
+// unquoted keys and <|"|>-quoted strings.
+struct GemmaToolSyntax {
+  static constexpr std::string_view kCallOpen = "<|tool_call>";
+  static constexpr std::string_view kCallPrefix = "call:";
+  static constexpr std::string_view kCallClose = "<tool_call|>";
+  static constexpr std::string_view kQuote = "<|\"|>";
+};
+
+// Muse Glimmer native tool-call framing (canonical chat template).
+struct AtemToolSyntax {
+  static constexpr std::string_view kCallsOpen = "<atem:function_calls>";
+  static constexpr std::string_view kInvokeOpen = "<atem:invoke";
+  static constexpr std::string_view kInvokeClose = "</atem:invoke>";
+  static constexpr std::string_view kParamOpen = "<atem:parameter";
+  static constexpr std::string_view kParamClose = "</atem:parameter>";
+  static constexpr std::string_view kCallsClose = "</atem:function_calls>";
+};
+
+// Llama-3.1 custom tool calls (canonical template): the model emits a
+// bare JSON object {"name": "fn", "parameters": {...}} per call.
+struct LlamaToolSyntax {
+  static constexpr std::string_view kCallOpen = "{\"name\":";
+};
+
+ToolMarkerSet ToolMarkers(
+    std::optional<sampling::JsonConstraint::ToolFormat> format) {
+  using Format = sampling::JsonConstraint::ToolFormat;
+  // The JSON fallback has no native counterpart in llama.cpp. Its grammar
+  // leaves text before <tool_call> unconstrained, where models still write
+  // their native call syntax; keep recognizing every opener there.
+  // (Phase 2: served by JsonDialect.)
+  if (!format || *format == Format::kJson)
+    return JsonDialectInstance().Markers().openers;
+  // Match the canonical opener selected by JsonConstraint::WithTools. Other
+  // dialects are ordinary prose under that grammar, not additional calls.
+  if (*format == Format::kDeepSeek)
+    // (Phase 2: served by DeepSeekDialect.)
+    return DeepSeekDialectInstance().Markers().openers;
+  if (*format == Format::kGemma)
+    // (Phase 2: served by GemmaDialect.)
+    return GemmaDialectInstance().Markers().openers;
+  if (*format == Format::kAtem)
+    // (Phase 2: served by AtemDialect.)
+    return AtemDialectInstance().Markers().openers;
+  if (*format == Format::kLlama)
+    return LlamaDialectInstance().Markers().openers;
+  if (*format == Format::kInkling)
+    // (Phase 2: served by InklingDialect.)
+    return InklingDialectInstance().Markers().openers;
+  // (Phase 2: served by QwenDialect.)
+  return QwenDialectInstance().Markers().openers;
+}
+
+// A native function header, rather than a bare marker mentioned in prose,
+// permits the implicit reasoning boundary used by llama.cpp's native parsers.
+ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
+  if (markers.size() == 1 &&
+      markers.front() == tokenization::QwenToolSyntax::kCallOpen)
+    // (Phase 2: served by QwenDialect.)
+    return QwenDialectInstance().Markers().reasoning_envelope;
+  if (markers.size() == 2 &&
+      markers.back() ==
+          models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpen)
+    // (Phase 2: served by DeepSeekDialect.)
+    return DeepSeekDialectInstance().Markers().reasoning_envelope;
+  // Gemma never emits a reasoning envelope: no thought tags means no
+  // implicit reasoning boundary to detect, constrained or not.
+  return {};
+}
+
+// Closers eligible for removal immediately after an accepted call. Standalone
+// closers and XML remain literal; the declared-tool envelope rule is separate.
+// (Phase 2: closer tables now live in chat_dialect.cpp per-dialect.)
+using ToolCloserSet = std::span<const std::string_view>;
+
+ToolCloserSet ToolClosers(
+    std::optional<sampling::JsonConstraint::ToolFormat> format) {
+  using Format = sampling::JsonConstraint::ToolFormat;
+  // (Phase 2: served by JsonDialect.)
+  if (!format)
+    return JsonDialectInstance().Markers().closers;
+  // As in llama.cpp, DeepSeek content is everything outside its native call
+  // block, which ends the output: there is no echo to strip, and client
+  // envelope syntax the model writes stays visible text.
+  if (*format == Format::kDeepSeek)
+    // (Phase 2: served by DeepSeekDialect — empty: no echo to strip.)
+    return DeepSeekDialectInstance().Markers().closers;
+  // Mirror ToolMarkers: stripping follows the dialect the request admitted,
+  // and another dialect's closing tags are ordinary prose like its openers —
+  // the client's envelope excepted, which no dialect admits and every one of
+  // them parses.
+  if (*format == Format::kGemma)
+    // (Phase 2: served by GemmaDialect.)
+    return GemmaDialectInstance().Markers().closers;
+  if (*format == Format::kAtem)
+    // (Phase 2: served by AtemDialect.)
+    return AtemDialectInstance().Markers().closers;
+  if (*format == Format::kLlama)
+    return LlamaDialectInstance().Markers().closers;
+  if (*format == Format::kInkling)
+    // (Phase 2: served by InklingDialect — empty.)
+    return InklingDialectInstance().Markers().closers;
+  // (Phase 2: served by QwenDialect.)
+  return QwenDialectInstance().Markers().closers;
+}
+
+std::string_view TrimTrailing(std::string_view value) {
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+    value.remove_suffix(1);
+  }
+  return value;
+}
+
+std::string_view Trim(std::string_view value) {
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+    value.remove_prefix(1);
+  }
+  return TrimTrailing(value);
+}
+
+std::string_view AfterReasoningSeparator(std::string_view value,
+                                         ToolMarkerSet markers) {
+  // Qwen's llama.cpp PEG uses `reasoning << content`: `<<` consumes space().
+  // Keep other dialects' existing line-break rule. Only the boundary after an
+  // explicit </think> is framing; answer and argument interiors are untouched.
+  const bool qwen = markers.size() == 1 &&
+                    markers.front() == tokenization::QwenToolSyntax::kCallOpen;
+  const auto first = value.find_first_not_of(qwen ? " \t\r\n\f\v" : "\r\n");
+  return first == std::string_view::npos ? std::string_view{}
+                                         : value.substr(first);
+}
+
+// Qwen's XML-like calls look like Python keyword arguments, and the models
+// sometimes write Python's True, False and None where the schema asks for a
+// JSON boolean or null. Rewrites those words outside JSON string literals.
+std::string PythonLiteralsToJson(std::string_view value) {
+  std::string out;
+  out.reserve(value.size());
+  bool in_string = false;
+  for (std::size_t i = 0; i < value.size();) {
+    const char c = value[i];
+    if (in_string) {
+      const std::size_t length = c == '\\' && i + 1 < value.size() ? 2 : 1;
+      out += value.substr(i, length);
+      in_string = c != '"';
+      i += length;
+      continue;
+    }
+    if (std::isalpha(static_cast<unsigned char>(c)) == 0) {
+      out += c;
+      in_string = c == '"';
+      ++i;
+      continue;
+    }
+    std::size_t word_end = i;
+    while (word_end < value.size() &&
+           (std::isalnum(static_cast<unsigned char>(value[word_end])) != 0 ||
+            value[word_end] == '_')) {
+      ++word_end;
+    }
+    const auto word = value.substr(i, word_end - i);
+    out += word == "True"    ? std::string_view{"true"}
+           : word == "False" ? std::string_view{"false"}
+           : word == "None"  ? std::string_view{"null"}
+                             : word;
+    i = word_end;
+  }
+  return out;
+}
+
+std::optional<json::Value> TryParseJson(std::string_view value) noexcept {
+  try {
+    return json::parse(value);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+// Earliest call marker at or after `from` that is not quoted prose. A marker
+// the model writes inside a backtick span or a code fence is the model
+// *explaining* the format; an answer that names its tags must not be parsed
+// or cut at them (#383). `full` is the whole response so the surrounding
+// lines are visible.
+std::size_t EarliestMarker(std::string_view full, ToolMarkerSet markers,
+                           QuoteTracker& quotes, std::size_t from) {
+  for (std::size_t position = from; position < full.size();) {
+    const std::size_t next = full.find('<', position);
+    if (next == std::string_view::npos) {
+      break;
+    }
+    // The cheap question first: only a position that carries a marker is worth
+    // asking about quoting, which is what keeps a line full of '<' linear.
+    for (const auto marker : markers) {
+      const auto tag_offset = marker.find('<');
+      if (tag_offset != std::string_view::npos && next - from >= tag_offset &&
+          full.substr(next - tag_offset).starts_with(marker) &&
+          !quotes.QuotedAt(next)) {
+        return next - tag_offset;
+      }
+    }
+    position = next + 1;
+  }
+  return std::string_view::npos;
+}
+
+std::size_t ReasoningToolMarker(std::string_view full, ToolMarkerSet markers,
+                                QuoteTracker& quotes, std::size_t from) {
+  auto found = EarliestMarker(full, markers, quotes, from);
+  while (found != std::string_view::npos && quotes.UnclosedAt(found))
+    found = EarliestMarker(full, markers, quotes, found + 1);
+  return found;
+}
+
+// Bytes at the end of [0, end) that could still open a call marker. A marker
+// that would open inside quoted prose is prose, so it is not held back.
+std::size_t HeldMarkerPrefix(std::string_view full, std::size_t end,
+                             ToolMarkerSet markers, QuoteTracker& quotes) {
+  std::size_t maximum_marker = 0;
+  for (const auto marker : markers) {
+    maximum_marker = std::max(maximum_marker, marker.size());
+  }
+  const std::size_t maximum =
+      std::min(end, maximum_marker > 0 ? maximum_marker - 1 : 0);
+  for (std::size_t length = maximum; length > 0; --length) {
+    const std::string_view suffix = full.substr(end - length, length);
+    if (std::ranges::any_of(markers,
+                            [&](std::string_view marker) {
+                              return marker.starts_with(suffix);
+                            }) &&
+        !quotes.QuotedAt(end - length)) {
+      return length;
+    }
+  }
+  return 0;
+}
+
+bool ToolMarkerPrefix(std::string_view text, ToolMarkerSet markers) {
+  return std::ranges::any_of(
+      markers, [&](auto marker) { return marker.starts_with(text); });
+}
+
+// Client envelope syntax is removed only when it names a declared tool, or
+// immediately echoes a call the parser accepted. Other XML stays content.
+constexpr std::array<std::string_view, 1> kEnvelopeHeads{"<invoke name="};
+constexpr std::array<std::string_view, 1> kEnvelopeParameters{
+    "<parameter name="};
+constexpr std::array<std::string_view, 2> kEnvelopeClosers{"</invoke>",
+                                                           "</parameter>"};
+// The last of `tags` at or before `stop`, or npos when there is none or the
+// last one sits in quoted prose.
+template<std::size_t N>
+std::size_t LastUnquotedTag(std::string_view full, std::size_t stop,
+                            std::size_t floor,
+                            const std::array<std::string_view, N>& tags,
+                            QuoteTracker& quotes) {
+  if (stop <= floor) {
+    return std::string_view::npos;
+  }
+  // Search only what the caller can use: a tag starting before `floor` is
+  // discarded there, and these tags hold no `<`, so none can straddle a marker
+  // or a closer and be missed.
+  const std::string_view window = full.substr(floor, stop - floor);
+  std::size_t last = std::string_view::npos;
+  for (const auto tag : tags) {
+    const auto found = window.rfind(tag);
+    if (found == std::string_view::npos) {
+      continue;
+    }
+    if (last == std::string_view::npos || found > last) {
+      last = found;
+    }
+  }
+  if (last == std::string_view::npos || quotes.QuotedAt(floor + last)) {
+    return std::string_view::npos;
+  }
+  return floor + last;
+}
+
+bool DeclaredEnvelope(std::string_view tag,
+                      std::span<const tokenization::ChatTool> tools) {
+  const auto value = tag.substr(kEnvelopeHeads.front().size());
+  if (value.empty() || (value.front() != '\"' && value.front() != '\''))
+    return false;
+  const auto end = value.find(value.front(), 1);
+  return end != std::string_view::npos &&
+         std::ranges::any_of(tools, [&](const auto& tool) {
+           return tool.name == value.substr(1, end - 1);
+         });
+}
+
+// Find a closed or truncated client envelope whose request context identifies
+// a tool attempt. A bare parameter block is not enough evidence.
+std::size_t EnvelopeBlockStart(std::string_view full, std::size_t stop,
+                               std::size_t floor, ToolCloserSet closers,
+                               std::span<const tokenization::ChatTool> tools,
+                               bool after_call, QuoteTracker& quotes) {
+  const auto opening =
+      LastUnquotedTag(full, stop, floor, kEnvelopeHeads, quotes);
+  if (opening == std::string_view::npos) {
+    return std::string_view::npos;
+  }
+  const auto tag_end = full.find('>', opening);
+  if (!after_call) {
+    if (tag_end == std::string_view::npos || tag_end >= stop) {
+      return std::string_view::npos;
+    }
+    if (!DeclaredEnvelope(full.substr(opening, tag_end - opening), tools)) {
+      return std::string_view::npos;
+    }
+  }
+  const auto region = TrimTrailing(full.substr(opening, stop - opening));
+  for (const auto closer : kEnvelopeClosers) {
+    if (region.ends_with(closer)) {
+      return opening;
+    }
+  }
+  if (region.find(kEnvelopeParameters.front()) == std::string_view::npos) {
+    return std::string_view::npos;
+  }
+  for (const auto closer : closers) {
+    if (region.find(closer) != std::string_view::npos) {
+      return std::string_view::npos;
+    }
+  }
+  return opening;
+}
+
+// Remove framing only with request context: a closer echo directly after a
+// parsed call, or a client envelope naming a declared tool. Other XML is data.
+// A dialect without closers removes nothing.
+std::string_view ContentBefore(std::string_view full, std::size_t begin,
+                               std::size_t end, ToolCloserSet closers,
+                               QuoteTracker& quotes,
+                               std::span<const tokenization::ChatTool> tools,
+                               bool after_call) {
+  const auto stop = std::min(end, full.size());
+  if (stop <= begin)
+    return {};
+  if (closers.empty())
+    return full.substr(begin, stop - begin);
+  if (after_call) {
+    auto cursor = begin;
+    bool removed = false;
+    while (cursor < stop) {
+      while (cursor < stop &&
+             std::isspace(static_cast<unsigned char>(full[cursor])))
+        ++cursor;
+      const auto tag = std::ranges::find_if(closers, [&](auto closer) {
+        return full.substr(cursor, stop - cursor).starts_with(closer);
+      });
+      if (tag == closers.end() || quotes.QuotedAt(cursor))
+        break;
+      cursor += tag->size();
+      removed = true;
+    }
+    if (removed)
+      begin = cursor;
+  }
+  const auto slice = full.substr(begin, stop - begin);
+  // The newline a model writes between or after its calls is layout, not a
+  // reply: a turn of parallel calls would otherwise carry content "\n" (#673).
+  if (after_call && Trim(slice).empty())
+    return {};
+  const bool adjacent_envelope =
+      after_call && Trim(slice).starts_with(kEnvelopeHeads.front());
+  if (const auto block = EnvelopeBlockStart(full, stop, begin, closers, tools,
+                                            adjacent_envelope, quotes);
+      block != std::string_view::npos) {
+    return TrimTrailing(full.substr(begin, block - begin));
+  }
+  return slice;
+}
+
+// Hold only a possible client envelope. A declared-tool head must stay pending
+// until final parsing decides whether it is quoted documentation or framing.
+std::size_t FramingHold(std::string_view full, std::size_t end,
+                        std::size_t floor, ToolCloserSet closers,
+                        QuoteTracker& quotes,
+                        std::span<const tokenization::ChatTool> tools) {
+  if (closers.empty())
+    return 0;
+  std::size_t hold = 0;
+  if (end > 0) {
+    // Hold only a suffix that can still become admitted framing. A bare
+    // comparison such as "3 < 5" is already prose once the space arrives.
+    const auto open = full.find_last_of('<', end - 1);
+    if (open != std::string_view::npos && open >= floor &&
+        !quotes.QuotedAt(open)) {
+      const auto suffix = full.substr(open, end - open);
+      const auto prefix = [&](auto tags) {
+        return std::ranges::any_of(
+            tags, [&](auto tag) { return tag.starts_with(suffix); });
+      };
+      if (prefix(kEnvelopeHeads)) {
+        hold = suffix.size();
+      }
+    }
+  }
+  if (const auto opening =
+          LastUnquotedTag(full, end, floor, kEnvelopeHeads, quotes);
+      opening != std::string_view::npos) {
+    const auto tag_end = full.find('>', opening);
+    if (tag_end == std::string_view::npos || tag_end >= end ||
+        DeclaredEnvelope(full.substr(opening, tag_end - opening), tools)) {
+      hold = std::max(hold, end - opening);
+    }
+  }
+  // The separator before framing is removed with it. Keep trailing whitespace
+  // undecided until the next piece establishes whether it introduces prose or
+  // a held tag, rather than streaming a separator we cannot retract later.
+  const auto ready = full.substr(floor, end - hold - floor);
+  hold += ready.size() - TrimTrailing(ready).size();
+  return hold;
+}
+
+std::string ArgumentsJson(
+    std::span<const tokenization::ChatMessage::ToolArgument> arguments) {
+  json::Value object = json::Value::object();
+  for (const auto& argument : arguments) {
+    if (argument.is_string) {
+      object[argument.name] = argument.value;
+      continue;
+    }
+    try {
+      object[argument.name] = json::parse(argument.value);
+    } catch (...) {
+      object[argument.name] = argument.value;
+    }
+  }
+  return object.dump();
+}
+
+// Qwen's XML-like arguments carry no type marker. The advertised schema is
+// needed to distinguish a string such as 42 from the JSON number 42.
+const json::Value* ResolveToolSchema(const json::Value& root,
+                                     const json::Value& schema) {
+  const auto* target = &schema;
+  std::vector<const json::Value*> seen;
+  while (const auto* reference = target->find("$ref")) {
+    if (std::ranges::find(seen, target) != seen.end())
+      return nullptr;
+    seen.push_back(target);
+    try {
+      target = sampling::JsonConstraint::ResolveReference(root, *reference);
+      // A parameter pointing to its containing tool schema is recursive.
+      // Native best-effort grammar cannot enforce that recursion; do not
+      // infer a definite scalar type from the outer parameter container.
+      if (target == &root)
+        return nullptr;
+    } catch (const std::invalid_argument&) {
+      return nullptr;  // Non-strict schemas may not be compilable.
+    }
+  }
+  return target;
+}
+
+bool SchemaAccepts(const json::Value& root, const json::Value& original,
+                   const json::Value& value, std::size_t depth = 0) {
+  const auto* resolved = ResolveToolSchema(root, original);
+  if (!resolved || depth > 16)
+    return true;  // Retain text for unknown non-strict argument types.
+  const auto& schema = *resolved;
+  // Match value kinds, as llama.cpp's value_types(), rather than guessing
+  // from the lexeme. {"const":"42"} is text even without an explicit type.
+  const auto same_kind = [&](const json::Value& candidate) {
+    return (candidate.is_string() && value.is_string()) ||
+           (candidate.is_number() && value.is_number()) ||
+           (candidate.is_bool() && value.is_bool()) ||
+           (candidate.is_null() && value.is_null()) ||
+           (candidate.is_array() && value.is_array()) ||
+           (candidate.is_object() && value.is_object());
+  };
+  if (const auto* constant = schema.find("const"))
+    return same_kind(*constant);
+  if (const auto* values = schema.find("enum"); values && values->is_array())
+    return std::ranges::any_of(values->items(), same_kind);
+  const auto matches = [&](std::string_view type) {
+    return (type == "string" && value.is_string()) ||
+           (type == "number" && value.is_number()) ||
+           (type == "integer" && value.is_number() &&
+            std::floor(value.as_double()) == value.as_double()) ||
+           (type == "boolean" && value.is_bool()) ||
+           (type == "null" && value.is_null()) ||
+           (type == "array" && value.is_array()) ||
+           (type == "object" && value.is_object());
+  };
+  if (const auto* type = schema.find("type")) {
+    if (type->is_string())
+      return matches(type->get_str());
+    if (type->is_array())
+      return std::ranges::any_of(type->items(), [&](const auto& item) {
+        return item.is_string() && matches(item.get_str());
+      });
+    return false;
+  }
+  for (const auto* name : {"anyOf", "oneOf"}) {
+    if (const auto* choices = schema.find(name); choices && choices->is_array())
+      return std::ranges::any_of(choices->items(), [&](const auto& item) {
+        return SchemaAccepts(root, item, value, depth + 1);
+      });
+  }
+  if (schema.contains("properties") ||
+      (schema.contains("additionalProperties") &&
+       !(schema.find("additionalProperties")->is_bool() &&
+         schema.find("additionalProperties")->as_bool())))
+    return value.is_object();
+  if (const auto* parts = schema.find("allOf"); parts && parts->is_array())
+    return std::ranges::all_of(parts->items(), [&](const auto& item) {
+      return SchemaAccepts(root, item, value, depth + 1);
+    });
+  if (schema.contains("items") || schema.contains("prefixItems"))
+    return value.is_array();
+  if (schema.contains("pattern") || schema.contains("minLength") ||
+      schema.contains("maxLength"))
+    return value.is_string();
+  return true;
+}
+
+bool StringOnly(const json::Value& root, const json::Value& schema,
+                unsigned depth = 0) {
+  if (depth > 32)
+    return false;
+  const auto* resolved = ResolveToolSchema(root, schema);
+  if (!resolved)
+    return false;
+  if (resolved != &schema)
+    return StringOnly(root, *resolved, depth + 1);
+  if (const auto* type = schema.find("type"); type && type->is_string())
+    return type->get_str() == "string";
+  if (const auto* value = schema.find("const"))
+    return value->is_string();
+  if (const auto* values = schema.find("enum"); values && values->is_array())
+    return !values->items().empty() &&
+           std::ranges::all_of(values->items(), [](const auto& value) {
+             return value.is_string();
+           });
+  for (const auto* key : {"anyOf", "oneOf"})
+    if (const auto* values = schema.find(key); values && values->is_array())
+      return !values->items().empty() &&
+             std::ranges::all_of(values->items(), [&](const auto& value) {
+               return StringOnly(root, value, depth + 1);
+             });
+  return false;
+}
+
+std::string ArgumentsPrefix(const ParsedToolCall& call) {
+  auto prefix = ArgumentsJson(call.arguments);
+  prefix.pop_back();
+  return prefix;
+}
+
+void PartialStringArgument(ParsedToolCall& call, std::string_view name,
+                           std::string_view value) {
+  if (std::ranges::any_of(call.arguments, [&](const auto& argument) {
+        return argument.name == name;
+      }))
+    return;  // Identical repeated parameters are discarded by the full parser.
+  auto prefix = ArgumentsPrefix(call);
+  if (!call.arguments.empty())
+    prefix += ',';
+  prefix += json::Value(std::string(name)).dump() + ":";
+  auto quoted = json::Value(std::string(value)).dump();
+  quoted.pop_back();
+  call.partial_arguments = prefix + quoted;
+}
+
+// Resolves the schema's exact key. A declared key with surrounding spaces is
+// preserved; otherwise the spelled name is trimmed, as llama.cpp's mapper
+// does.
+std::string QwenParameterName(const json::Value* properties,
+                              std::string_view spelled) {
+  return properties && properties->is_object() &&
+                 properties->contains(std::string(spelled))
+             ? std::string(spelled)
+             : std::string(Trim(spelled));
+}
+
+// Interprets one scanned Qwen parameter against the advertised schema. Qwen's
+// XML-like arguments carry no type marker, so the schema decides whether the
+// value is a string or JSON; without one the raw text is kept.
+bool InterpretQwenParameter(
+    const std::optional<json::Value>& schema, const json::Value* properties,
+    const tokenization::QwenToolCallParameter& parameter,
+    tokenization::ChatMessage::ToolArgument* argument) {
+  const std::string name = QwenParameterName(properties, parameter.name);
+  if (name.empty())
+    return false;
+  const auto* property = properties ? properties->find(name) : nullptr;
+  const bool string_allowed =
+      !property || SchemaAccepts(*schema, *property,
+                                 json::Value(std::string(parameter.value)));
+  // Prefer text if the schema permits it; parsing ambiguous scalars as JSON
+  // would silently change a caller's declared string type. A union also
+  // admitting other types tries those first, as llama.cpp's qwen3-coder
+  // parser does.
+  std::optional<json::Value> typed;
+  if (string_allowed && property) {
+    typed = TryParseJson(Trim(parameter.value));
+    if (!typed || typed->is_string() ||
+        !SchemaAccepts(*schema, *property, *typed))
+      typed.reset();
+  }
+  const bool is_string = string_allowed && !typed;
+  std::string raw(is_string ? parameter.value : Trim(parameter.value));
+  if (!is_string && !typed) {
+    auto parsed = TryParseJson(raw);
+    if (parsed && !SchemaAccepts(*schema, *property, *parsed))
+      parsed.reset();
+    if (!parsed) {
+      auto converted = PythonLiteralsToJson(raw);
+      auto alternative = TryParseJson(converted);
+      if (alternative && SchemaAccepts(*schema, *property, *alternative)) {
+        raw = std::move(converted);
+        parsed = std::move(alternative);
+      }
+    }
+    // As in llama.cpp, a value the grammar admitted is kept when its schema
+    // cannot be enforced natively (e.g. a recursive or empty one). Recovery
+    // without a grammar checks the whole call below.
+    if (!parsed)
+      return false;
+  }
+  *argument = {.name = name, .value = std::move(raw), .is_string = is_string};
+  return true;
+}
+
+void ParseQwenCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
+    bool require_schema = false, bool partial = false) {
+  QuoteTracker call_quotes;
+  call_quotes.Reset(text);
+  std::size_t cursor = 0;
+  while ((cursor = text.find(tokenization::QwenToolSyntax::kCallOpen,
+                             cursor)) != std::string_view::npos) {
+    if (call_quotes.QuotedAt(cursor) ||
+        (partial && call_quotes.UnclosedAt(cursor))) {
+      cursor += tokenization::QwenToolSyntax::kCallOpen.size();
+      continue;
+    }
+    const auto marker_begin = cursor;
+    const auto scan = tokenization::ScanQwenToolCall(text.substr(marker_begin));
+    if (!scan.matched || !scan.call) {
+      cursor = marker_begin + scan.progress;
+      if (cursor == marker_begin)
+        cursor += tokenization::QwenToolSyntax::kCallOpen.size();
+      continue;
+    }
+    cursor = marker_begin + scan.progress;
+    const auto& syntax = *scan.call;
+    ParsedToolCall call;
+    call.name = syntax.name;
+    std::optional<json::Value> schema;
+    for (const auto& tool : tools) {
+      if (tool.name == call.name) {
+        schema = TryParseJson(tool.parameters_json);
+        break;
+      }
+    }
+    const auto* object = schema ? ResolveToolSchema(*schema, *schema) : nullptr;
+    const auto* properties = object ? object->find("properties") : nullptr;
+    bool valid = true;
+    bool complete = false;
+    // An implicit end of reasoning is only tentative while the call is
+    // unfinished: a declared call under the native grammar may still complete.
+    const bool tentative = partial && syntax.canonical_header && schema &&
+                           !require_schema &&
+                           !call_quotes.UnclosedAt(marker_begin);
+    if (syntax.native) {
+      for (const auto& parameter : syntax.parameters) {
+        // Recovery resumes after the rejected parameter, not after the call.
+        tokenization::ChatMessage::ToolArgument argument;
+        if (!InterpretQwenParameter(schema, properties, parameter, &argument)) {
+          cursor = marker_begin + parameter.progress;
+          valid = false;
+          break;
+        }
+        // Models sometimes repeat a parameter. An identical copy is harmless;
+        // conflicting copies leave no safe choice.
+        const auto previous =
+            std::ranges::find(call.arguments, argument.name,
+                              [](const auto& arg) { return arg.name; });
+        if (previous == call.arguments.end()) {
+          call.arguments.push_back(std::move(argument));
+        } else if (previous->value != argument.value ||
+                   previous->is_string != argument.is_string) {
+          cursor = marker_begin + parameter.progress;
+          valid = false;
+          break;
+        }
+      }
+      if (valid && syntax.complete)
+        complete = true;
+      // Arguments after a rejected parameter are never streamed.
+      if (!complete && tentative && valid && syntax.unfinished) {
+        const std::string name =
+            QwenParameterName(properties, syntax.unfinished->name);
+        const auto* property = properties ? properties->find(name) : nullptr;
+        if (syntax.unfinished->framed && !name.empty() &&
+            (!property || StringOnly(*schema, *property)))
+          PartialStringArgument(call, name, syntax.unfinished->value);
+      }
+    } else if (syntax.complete) {
+      const auto parsed = TryParseJson(syntax.json_payload);
+      if (parsed && parsed->is_object()) {
+        call.name = parsed->member_str("name");
+        const auto* arguments = parsed->find("arguments");
+        if (!call.name.empty() && arguments && arguments->is_object()) {
+          for (const auto& [name, value] : arguments->members())
+            call.arguments.push_back(
+                {.name = name,
+                 .value = value.is_string() ? value.get_str() : value.dump(),
+                 .is_string = value.is_string()});
+          complete = true;
+        }
+      }
+    }
+    if (complete && !tools.empty() &&
+        std::ranges::none_of(
+            tools, [&](const auto& tool) { return tool.name == call.name; }))
+      complete = false;
+    if (complete && (require_schema || call_quotes.UnclosedAt(marker_begin))) {
+      // An unfinished quotation is ambiguous. Restore the legacy fallback only
+      // for a declared call whose complete arguments satisfy its schema.
+      const auto tool =
+          std::ranges::find(tools, call.name, &tokenization::ChatTool::name);
+      if (tool == tools.end()) {
+        complete = false;
+      } else {
+        try {
+          const auto grammar = sampling::JsonConstraint::Compile(
+              json::parse(tool->parameters_json), false);
+          auto state = grammar->Start();
+          for (const unsigned char byte : ArgumentsJson(call.arguments))
+            state = grammar->Advance(state, byte);
+          complete = grammar->Complete(state);
+        } catch (const std::exception&) {
+          complete = false;
+        }
+      }
+    }
+    if (complete || tentative) {
+      call.id = RandomId("call_");
+      if (!complete && !call.partial_arguments)
+        call.partial_arguments = ArgumentsPrefix(call);
+      calls->push_back(std::move(call));
+      if (!complete)
+        break;
+      cursor = marker_begin + scan.end;
+      // Parameter bytes belong to the call, not to prose quotation state.
+      // An unmatched backtick in a file write must not quote the next call.
+      call_quotes.Reset(text, cursor);
+      if (spans)
+        spans->emplace_back(marker_begin, cursor);
+    }
+  }
+}
+
+// Counts the argument prefix accepted by the advertised schema. A
+// `string="false"` value that fails its declared type rejects the call, as for
+// Qwen. Streaming keeps only the arguments before that rejection; strings and
+// unknown parameters stay as the dialect wrote them.
+std::size_t DeepSeekAcceptedArgumentCount(
+    std::span<const tokenization::ChatTool> tools, std::string_view name,
+    std::span<const models::deepseek_v4_flash::ChatMessage::ToolArgument>
+        arguments) {
+  const auto tool =
+      std::ranges::find(tools, name, &tokenization::ChatTool::name);
+  if (tool == tools.end())
+    return arguments.size();
+  const auto schema = TryParseJson(tool->parameters_json);
+  if (!schema)
+    return arguments.size();
+  const auto* object = ResolveToolSchema(*schema, *schema);
+  const auto* properties = object ? object->find("properties") : nullptr;
+  if (!properties || !properties->is_object())
+    return arguments.size();
+  for (std::size_t index = 0; index < arguments.size(); ++index) {
+    const auto& argument = arguments[index];
+    if (argument.is_string)
+      continue;
+    const auto* property = properties->find(argument.name);
+    if (!property)
+      continue;
+    const auto parsed = TryParseJson(Trim(argument.value));
+    if (!parsed || !SchemaAccepts(*schema, *property, *parsed))
+      return index;
+  }
+  return arguments.size();
+}
+
+// Converts a scanned DeepSeek argument list to the shared API form.
+std::vector<tokenization::ChatMessage::ToolArgument> DeepSeekArguments(
+    std::span<const models::deepseek_v4_flash::ChatMessage::ToolArgument>
+        arguments) {
+  std::vector<tokenization::ChatMessage::ToolArgument> converted;
+  converted.reserve(arguments.size());
+  for (const auto& argument : arguments)
+    converted.push_back({.name = argument.name,
+                         .value = argument.value,
+                         .is_string = argument.is_string});
+  return converted;
+}
+
+void ParseDsmlCalls(
+    std::string_view text, ToolMarkerSet markers,
+    std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
+    bool partial = false) {
+  // The Qwen opener is not an envelope for this dialect even when the JSON
+  // fallback grammar admits both.
+  std::vector<std::string_view> dialect_markers;
+  dialect_markers.reserve(markers.size());
+  for (const auto marker : markers) {
+    if (marker != tokenization::QwenToolSyntax::kCallOpen)
+      dialect_markers.push_back(marker);
+  }
+  std::vector<models::deepseek_v4_flash::ScannedToolCall> scanned;
+  models::deepseek_v4_flash::ScanDeepSeekToolCalls(text, dialect_markers,
+                                                   &scanned, spans, partial);
+  for (auto& invocation : scanned) {
+    const auto accepted = DeepSeekAcceptedArgumentCount(tools, invocation.name,
+                                                        invocation.arguments);
+    const auto arguments = std::span(invocation.arguments).first(accepted);
+    const bool schema_valid = accepted == invocation.arguments.size();
+    const bool valid = invocation.valid && schema_valid;
+    if (valid && invocation.complete) {
+      ParsedToolCall call;
+      call.id = RandomId("call_");
+      call.name = std::move(invocation.name);
+      call.arguments = DeepSeekArguments(arguments);
+      calls->push_back(std::move(call));
+      continue;
+    }
+    if (!partial || invocation.name.empty())
+      continue;
+    ParsedToolCall call;
+    call.id = RandomId("call_");
+    call.name = std::move(invocation.name);
+    call.arguments = DeepSeekArguments(arguments);
+    if (invocation.unfinished && schema_valid)
+      PartialStringArgument(call, invocation.unfinished->name,
+                            invocation.unfinished->value);
+    if (!call.partial_arguments)
+      call.partial_arguments = ArgumentsPrefix(call);
+    calls->push_back(std::move(call));
+    break;
+  }
+}
+
+// Scans one <|tool_call>call:NAME{...}<tool_call|> envelope at the start of
+// `text`. The argument payload keeps its outer braces; quote-aware brace
+// matching skips <|"|> and "..." strings so values may nest objects or carry
+// braces in text.
+struct GemmaCallScan {
+  bool matched{false};
+  std::string name;
+  std::string args_text;
+  // Bytes consumed before scanning resumes when the envelope is rejected;
+  // bytes through the closer on success.
+  std::size_t progress{0};
+  std::size_t end{0};
+};
+
+GemmaCallScan ScanGemmaToolCall(std::string_view text) {
+  GemmaCallScan scan;
+  using Syntax = GemmaToolSyntax;
+  if (!text.starts_with(Syntax::kCallOpen))
+    return scan;
+  std::size_t cursor = Syntax::kCallOpen.size();
+  if (!text.substr(cursor).starts_with(Syntax::kCallPrefix)) {
+    scan.progress = cursor;
+    return scan;
+  }
+  cursor += Syntax::kCallPrefix.size();
+  const std::size_t name_begin = cursor;
+  while (cursor < text.size() &&
+         ((text[cursor] >= 'a' && text[cursor] <= 'z') ||
+          (text[cursor] >= 'A' && text[cursor] <= 'Z') ||
+          (text[cursor] >= '0' && text[cursor] <= '9') || text[cursor] == '_' ||
+          text[cursor] == '-' || text[cursor] == '.')) {
+    ++cursor;
+  }
+  if (cursor == name_begin || cursor >= text.size() || text[cursor] != '{') {
+    scan.progress = cursor > 0 ? cursor : Syntax::kCallOpen.size();
+    return scan;
+  }
+  scan.name = std::string(text.substr(name_begin, cursor - name_begin));
+  std::size_t depth = 0;
+  std::size_t i = cursor;
+  bool template_quote = false;
+  bool in_string = false;
+  for (; i < text.size();) {
+    if (template_quote) {
+      if (text.substr(i).starts_with(Syntax::kQuote)) {
+        template_quote = false;
+        i += Syntax::kQuote.size();
+        continue;
+      }
+      ++i;
+      continue;
+    }
+    if (in_string) {
+      if (text[i] == '\\' && i + 1 < text.size()) {
+        i += 2;
+        continue;
+      }
+      if (text[i] == '"')
+        in_string = false;
+      ++i;
+      continue;
+    }
+    if (text.substr(i).starts_with(Syntax::kQuote)) {
+      template_quote = true;
+      i += Syntax::kQuote.size();
+      continue;
+    }
+    if (text[i] == '"') {
+      in_string = true;
+      ++i;
+      continue;
+    }
+    if (text[i] == '{') {
+      ++depth;
+      ++i;
+      continue;
+    }
+    if (text[i] == '}') {
+      --depth;
+      ++i;
+      if (depth == 0)
+        break;
+      continue;
+    }
+    ++i;
+  }
+  if (depth != 0) {
+    scan.progress = i;
+    return scan;
+  }
+  scan.args_text = std::string(text.substr(cursor, i - cursor));
+  if (!text.substr(i).starts_with(Syntax::kCallClose)) {
+    scan.progress = i;
+    return scan;
+  }
+  scan.end = i + Syntax::kCallClose.size();
+  scan.matched = true;
+  return scan;
+}
+
+// Splits on top-level `separator`, respecting "..." strings (with backslash
+// escapes) and nested [] {}.
+std::vector<std::string_view> GemmaSplitTopLevel(std::string_view text,
+                                                 char separator) {
+  std::vector<std::string_view> parts;
+  std::size_t depth = 0;
+  bool in_string = false;
+  std::size_t begin = 0;
+  for (std::size_t i = 0; i < text.size();) {
+    const char c = text[i];
+    if (in_string) {
+      if (c == '\\' && i + 1 < text.size()) {
+        i += 2;
+        continue;
+      }
+      if (c == '"')
+        in_string = false;
+      ++i;
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+      ++i;
+      continue;
+    }
+    if (c == '{' || c == '[') {
+      ++depth;
+      ++i;
+      continue;
+    }
+    if (c == '}' || c == ']') {
+      if (depth > 0)
+        --depth;
+      ++i;
+      continue;
+    }
+    if (c == separator && depth == 0) {
+      parts.push_back(text.substr(begin, i - begin));
+      begin = i + 1;
+    }
+    ++i;
+  }
+  parts.push_back(text.substr(begin));
+  return parts;
+}
+
+// Converts the raw {...} payload to shared API arguments. Template quotes
+// become JSON quotes first; keys may be bare or quoted, values follow the
+// JSON kinds with lenient bare-word strings (a model that skips quotes).
+struct AtemRawCall {
+  std::string name;
+  std::vector<std::pair<std::string, std::string>> params;
+};
+
+struct AtemCallScan {
+  bool matched{false};
+  std::vector<AtemRawCall> calls;
+  // Bytes consumed before scanning resumes when the envelope is rejected;
+  // bytes through the envelope closer on success.
+  std::size_t progress{0};
+  std::size_t end{0};
+};
+
+// Scans one <atem:function_calls> envelope starting at text[0]. Parameter
+// values run raw until their closer (the template emits scalars as-is);
+// only ASCII whitespace is tolerated between elements, mirroring the
+// template newline layout.
+AtemCallScan ScanAtemToolCall(std::string_view text) {
+  AtemCallScan scan;
+  using Syntax = AtemToolSyntax;
+  if (!text.starts_with(Syntax::kCallsOpen))
+    return scan;
+  std::size_t cursor = Syntax::kCallsOpen.size();
+  const auto skip_ws = [&] {
+    while (cursor < text.size() &&
+           (text[cursor] == ' ' || text[cursor] == '\t' ||
+            text[cursor] == '\r' || text[cursor] == '\n'))
+      ++cursor;
+  };
+  const auto expect = [&](std::string_view token) {
+    if (!text.substr(cursor).starts_with(token))
+      return false;
+    cursor += token.size();
+    return true;
+  };
+  const auto read_quoted = [&](std::string* out) {
+    if (!expect("\""))
+      return false;
+    const std::size_t begin = cursor;
+    while (cursor < text.size() && text[cursor] != '"')
+      ++cursor;
+    if (cursor >= text.size() || cursor == begin)
+      return false;
+    *out = std::string(text.substr(begin, cursor - begin));
+    ++cursor;
+    return true;
+  };
+  skip_ws();
+  bool any_invoke = false;
+  while (text.substr(cursor).starts_with(Syntax::kInvokeOpen)) {
+    cursor += Syntax::kInvokeOpen.size();
+    skip_ws();
+    std::string invoke_name;
+    if (!expect("name=") || !read_quoted(&invoke_name)) {
+      scan.progress = cursor > 0 ? cursor : Syntax::kCallsOpen.size();
+      return scan;
+    }
+    skip_ws();
+    if (!expect(">")) {
+      scan.progress = cursor;
+      return scan;
+    }
+    AtemRawCall call;
+    call.name = std::move(invoke_name);
+    for (;;) {
+      skip_ws();
+      if (text.substr(cursor).starts_with(Syntax::kInvokeClose)) {
+        cursor += Syntax::kInvokeClose.size();
+        break;
+      }
+      if (!text.substr(cursor).starts_with(Syntax::kParamOpen)) {
+        scan.progress = cursor;
+        return scan;
+      }
+      cursor += Syntax::kParamOpen.size();
+      skip_ws();
+      std::string param_name;
+      if (!expect("name=") || !read_quoted(&param_name)) {
+        scan.progress = cursor;
+        return scan;
+      }
+      skip_ws();
+      if (!expect(">")) {
+        scan.progress = cursor;
+        return scan;
+      }
+      const std::size_t value_begin = cursor;
+      const std::size_t value_end = text.find(Syntax::kParamClose, cursor);
+      if (value_end == std::string_view::npos) {
+        scan.progress = cursor;
+        return scan;
+      }
+      cursor = value_end + Syntax::kParamClose.size();
+      call.params.emplace_back(
+          std::move(param_name),
+          std::string(text.substr(value_begin, value_end - value_begin)));
+    }
+    scan.calls.push_back(std::move(call));
+    any_invoke = true;
+    skip_ws();
+  }
+  if (!any_invoke) {
+    scan.progress = cursor > 0 ? cursor : Syntax::kCallsOpen.size();
+    return scan;
+  }
+  if (!expect(Syntax::kCallsClose)) {
+    scan.progress = cursor;
+    return scan;
+  }
+  scan.end = cursor;
+  scan.matched = true;
+  return scan;
+}
+
+// Converts one scanned invoke's raw parameters to shared API arguments,
+// mirroring ParseGemmaArgs: values try JSON first (numbers, booleans, null,
+// lists, objects), falling back to lenient bare strings.
+bool ParseAtemArgs(
+    const std::vector<std::pair<std::string, std::string>>& params,
+    std::vector<tokenization::ChatMessage::ToolArgument>* arguments) {
+  for (const auto& [key, raw] : params) {
+    const std::string name = std::string(Trim(key));
+    std::string value = std::string(Trim(raw));
+    if (name.empty())
+      return false;
+    tokenization::ChatMessage::ToolArgument argument;
+    argument.name = name;
+    if (value.empty()) {
+      argument.value = {};
+      argument.is_string = true;
+    } else if (const auto parsed = TryParseJson(value)) {
+      if (parsed->is_string()) {
+        argument.value = parsed->get_str();
+        argument.is_string = true;
+      } else {
+        argument.value = std::move(value);
+        argument.is_string = false;
+      }
+    } else {
+      argument.value = std::move(value);
+      argument.is_string = true;
+    }
+    const auto duplicate = std::ranges::find_if(
+        *arguments,
+        [&](const auto& existing) { return existing.name == argument.name; });
+    if (duplicate == arguments->end())
+      arguments->push_back(std::move(argument));
+  }
+  return true;
+}
+
+void ParseAtemCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
+  std::size_t cursor = 0;
+  while ((cursor = text.find(AtemToolSyntax::kCallsOpen, cursor)) !=
+         std::string_view::npos) {
+    const auto marker_begin = cursor;
+    const auto scan = ScanAtemToolCall(text.substr(marker_begin));
+    if (!scan.matched) {
+      cursor = marker_begin + (scan.progress > 0
+                                   ? scan.progress
+                                   : AtemToolSyntax::kCallsOpen.size());
+      continue;
+    }
+    cursor = marker_begin + scan.end;
+    for (const auto& raw : scan.calls) {
+      ParsedToolCall call;
+      call.name = raw.name;
+      const bool known =
+          tools.empty() || std::ranges::any_of(tools, [&](const auto& tool) {
+            return tool.name == call.name;
+          });
+      if (known && ParseAtemArgs(raw.params, &call.arguments)) {
+        call.id = RandomId("call_");
+        calls->push_back(std::move(call));
+        if (spans)
+          spans->emplace_back(marker_begin, cursor);
+      }
+    }
+  }
+}
+
+bool ParseGemmaArgs(
+    std::string_view args_text,
+    std::vector<tokenization::ChatMessage::ToolArgument>* arguments) {
+  std::string normalized;
+  normalized.reserve(args_text.size());
+  for (std::size_t i = 0; i < args_text.size();) {
+    if (args_text.substr(i).starts_with(GemmaToolSyntax::kQuote)) {
+      normalized += '"';
+      i += GemmaToolSyntax::kQuote.size();
+    } else {
+      normalized += args_text[i];
+      ++i;
+    }
+  }
+  const std::string_view body = normalized;
+  if (body.size() < 2 || body.front() != '{' || body.back() != '}')
+    return false;
+  const std::string_view inner = body.substr(1, body.size() - 2);
+  if (Trim(inner).empty())
+    return true;
+  for (const auto entry : GemmaSplitTopLevel(inner, ',')) {
+    const auto fields = GemmaSplitTopLevel(entry, ':');
+    if (fields.empty())
+      return false;
+    // A value may itself contain top-level colons (nested objects); only
+    // the first colon separates the key.
+    std::string_view key = fields.front();
+    std::string_view value;
+    if (fields.size() == 1) {
+      value = {};
+    } else {
+      const auto value_begin =
+          static_cast<std::size_t>(fields[1].data() - entry.data());
+      value = entry.substr(value_begin);
+    }
+    key = Trim(key);
+    value = Trim(value);
+    if (key.size() >= 2 && key.front() == '"' && key.back() == '"')
+      key = Trim(key.substr(1, key.size() - 2));
+    if (key.empty())
+      return false;
+    tokenization::ChatMessage::ToolArgument argument;
+    argument.name = std::string(key);
+    if (value.empty()) {
+      argument.value = {};
+      argument.is_string = true;
+    } else if (const auto parsed = TryParseJson(value)) {
+      if (parsed->is_string()) {
+        argument.value = parsed->get_str();
+        argument.is_string = true;
+      } else {
+        argument.value = std::string(value);
+        argument.is_string = false;
+      }
+    } else {
+      argument.value = std::string(value);
+      argument.is_string = true;
+    }
+    const auto duplicate = std::ranges::find_if(
+        *arguments,
+        [&](const auto& existing) { return existing.name == argument.name; });
+    if (duplicate == arguments->end())
+      arguments->push_back(std::move(argument));
+  }
+  return true;
+}
+
+// Llama-3.1 custom tool calls: a bare JSON object
+// {"name": "fn", "parameters": {...}} anywhere in the assistant text.
+// Only complete objects match; an unterminated object reports progress.
+struct LlamaCallScan {
+  bool matched{false};
+  std::size_t progress{0};
+  std::size_t end{0};
+  std::string name;
+  std::vector<std::pair<std::string, std::string>> args;
+  std::vector<bool> arg_is_string;
+};
+
+static bool LlamaJsonEnd(std::string_view text, std::size_t* end) {
+  int depth = 0;
+  bool in_str = false;
+  bool escaped = false;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (in_str) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_str = false;
+      }
+    } else if (c == '"') {
+      in_str = true;
+    } else if (c == '{') {
+      ++depth;
+    } else if (c == '}') {
+      if (--depth == 0) {
+        *end = i + 1;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+LlamaCallScan ScanLlamaToolCall(std::string_view text) {
+  LlamaCallScan scan;
+  constexpr std::string_view kOpen = LlamaToolSyntax::kCallOpen;
+  if (!text.starts_with(kOpen))
+    return scan;
+  std::size_t end = 0;
+  if (!LlamaJsonEnd(text, &end))
+    return scan;
+  scan.progress = end;
+  const auto parsed = TryParseJson(text.substr(0, end));
+  if (!parsed || !parsed->is_object())
+    return scan;
+  const std::string name = parsed->member_str("name");
+  const auto* params = parsed->find("parameters");
+  if (name.empty() || params == nullptr || !params->is_object())
+    return scan;
+  scan.name = name;
+  for (const auto& [arg_name, arg_value] : params->members()) {
+    scan.args.emplace_back(arg_name, arg_value.is_string() ? arg_value.get_str()
+                                                           : arg_value.dump());
+    scan.arg_is_string.push_back(arg_value.is_string());
+  }
+  scan.end = end;
+  scan.matched = true;
+  return scan;
+}
+
+void ParseLlamaCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
+  QuoteTracker call_quotes;
+  call_quotes.Reset(text);
+  std::size_t cursor = 0;
+  while ((cursor = text.find(LlamaToolSyntax::kCallOpen, cursor)) !=
+         std::string_view::npos) {
+    if (call_quotes.QuotedAt(cursor)) {
+      cursor += LlamaToolSyntax::kCallOpen.size();
+      continue;
+    }
+    const auto marker_begin = cursor;
+    const auto scan = ScanLlamaToolCall(text.substr(marker_begin));
+    if (!scan.matched) {
+      cursor = marker_begin + 1;
+      continue;
+    }
+    cursor = marker_begin + scan.end;
+    const bool known =
+        tools.empty() || std::ranges::any_of(tools, [&](const auto& tool) {
+          return tool.name == scan.name;
+        });
+    if (!known)
+      continue;
+    ParsedToolCall call;
+    call.name = scan.name;
+    for (std::size_t k = 0; k < scan.args.size(); ++k) {
+      tokenization::ChatMessage::ToolArgument argument;
+      argument.name = scan.args[k].first;
+      argument.value = scan.args[k].second;
+      argument.is_string = scan.arg_is_string[k];
+      call.arguments.push_back(std::move(argument));
+    }
+    call.id = RandomId("call_");
+    calls->push_back(std::move(call));
+    call_quotes.Reset(text, cursor);
+    if (spans)
+      spans->emplace_back(marker_begin, cursor);
+  }
+}
+
+void ParseGemmaCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
+  QuoteTracker call_quotes;
+  call_quotes.Reset(text);
+  std::size_t cursor = 0;
+  while ((cursor = text.find(GemmaToolSyntax::kCallOpen, cursor)) !=
+         std::string_view::npos) {
+    if (call_quotes.QuotedAt(cursor)) {
+      cursor += GemmaToolSyntax::kCallOpen.size();
+      continue;
+    }
+    const auto marker_begin = cursor;
+    const auto scan = ScanGemmaToolCall(text.substr(marker_begin));
+    if (!scan.matched) {
+      cursor = marker_begin + (scan.progress > 0
+                                   ? scan.progress
+                                   : GemmaToolSyntax::kCallOpen.size());
+      continue;
+    }
+    cursor = marker_begin + scan.end;
+    ParsedToolCall call;
+    call.name = scan.name;
+    const bool known =
+        tools.empty() || std::ranges::any_of(tools, [&](const auto& tool) {
+          return tool.name == call.name;
+        });
+    if (known && ParseGemmaArgs(scan.args_text, &call.arguments)) {
+      call.id = RandomId("call_");
+      calls->push_back(std::move(call));
+      call_quotes.Reset(text, cursor);
+      if (spans)
+        spans->emplace_back(marker_begin, cursor);
+    }
+  }
+}
+
+ParsedGeneration ParseInklingGeneration(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required) {
+  constexpr std::string_view kMsgOpen = "<|message_model|>";
+  constexpr std::string_view kMsgClose = "<|end_message|>";
+  constexpr std::string_view kThinkOpen = "<|content_thinking|>";
+  constexpr std::string_view kTextOpen = "<|content_text|>";
+  constexpr std::string_view kToolJsonOpen = "<|content_invoke_tool_json|>";
+  constexpr std::string_view kEndSampling = "<|content_model_end_sampling|>";
+
+  ParsedGeneration parsed;
+  const bool allow_tools =
+      !tools.empty() && choice != ChatRequest::ToolChoice::kNone;
+  std::size_t pos = 0;
+
+  auto strip_end_sampling = [&](std::string_view sv) {
+    if (const auto end = sv.find(kEndSampling); end != std::string_view::npos) {
+      sv = sv.substr(0, end);
+    }
+    while (sv.starts_with(kMsgClose))
+      sv.remove_prefix(kMsgClose.size());
+    while (sv.ends_with(kMsgClose))
+      sv.remove_suffix(kMsgClose.size());
+    return sv;
+  };
+
+  while (pos < raw.size()) {
+    const auto msg_pos = raw.find(kMsgOpen, pos);
+    const auto end_pos = raw.find(kMsgClose, pos);
+    const bool has_implicit_body =
+        (msg_pos == std::string_view::npos || end_pos < msg_pos) &&
+        (raw.substr(pos).find(kThinkOpen) != std::string_view::npos ||
+         raw.substr(pos).find(kTextOpen) != std::string_view::npos ||
+         raw.substr(pos).find(kToolJsonOpen) != std::string_view::npos ||
+         end_pos != std::string_view::npos);
+    std::size_t body_start = 0;
+    std::size_t msg_end = std::string_view::npos;
+    if (has_implicit_body) {
+      body_start = pos;
+      msg_end = end_pos;
+    } else if (msg_pos == std::string_view::npos) {
+      const auto tail = strip_end_sampling(raw.substr(pos));
+      if (!tail.empty())
+        parsed.text += tail;
+      break;
+    } else {
+      if (msg_pos > pos) {
+        const auto prefix = strip_end_sampling(raw.substr(pos, msg_pos - pos));
+        if (!prefix.empty())
+          parsed.text += prefix;
+      }
+      body_start = msg_pos + kMsgOpen.size();
+      msg_end = raw.find(kMsgClose, body_start);
+    }
+    const std::string_view body =
+        msg_end == std::string_view::npos
+            ? strip_end_sampling(raw.substr(body_start))
+            : raw.substr(body_start, msg_end - body_start);
+    pos = msg_end == std::string_view::npos ? raw.size()
+                                            : msg_end + kMsgClose.size();
+
+    if (body.starts_with(kThinkOpen)) {
+      const auto think = Trim(body.substr(kThinkOpen.size()));
+      if (!think.empty()) {
+        if (!parsed.reasoning_content.empty())
+          parsed.reasoning_content += "\n";
+        parsed.reasoning_content += think;
+      }
+    } else if (body.starts_with(kTextOpen)) {
+      parsed.text += body.substr(kTextOpen.size());
+    } else if (const auto json_tag = body.find(kToolJsonOpen);
+               json_tag != std::string_view::npos && allow_tools) {
+      const auto json_str = Trim(body.substr(json_tag + kToolJsonOpen.size()));
+      if (msg_end != std::string_view::npos || !json_str.empty()) {
+        try {
+          const auto obj = json::parse(std::string(json_str));
+          const auto* name_val = obj.find("name");
+          const auto* args_val = obj.find("args");
+          if (name_val && name_val->is_string()) {
+            const std::string name = name_val->get_str();
+            const bool known =
+                tools.empty() ||
+                std::ranges::any_of(
+                    tools, [&](const auto& tool) { return tool.name == name; });
+            if (known) {
+              ParsedToolCall call;
+              call.id = RandomId("call_");
+              call.name = name;
+              if (args_val && args_val->is_object()) {
+                for (const auto& [k, v] : args_val->members()) {
+                  tokenization::ChatMessage::ToolArgument arg;
+                  arg.name = k;
+                  arg.is_string = v.is_string();
+                  arg.value = v.is_string() ? v.get_str() : v.dump();
+                  call.arguments.push_back(std::move(arg));
+                }
+              }
+              parsed.tool_calls.push_back(std::move(call));
+              parsed.hide_tool_markup = true;
+            }
+          }
+        } catch (const std::exception&) {
+          // Incomplete or malformed JSON during streaming; wait for
+          // </end_message>.
+        }
+      }
+    } else if (body.starts_with(kEndSampling)) {
+      break;
+    } else if (!body.empty() &&
+               body.find(kToolJsonOpen) == std::string_view::npos) {
+      parsed.text += body;
+    }
+  }
+  parsed.text = std::string(Trim(parsed.text));
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
+      parsed.tool_calls.empty()) {
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not produce a declared tool call");
+  }
+  return parsed;
+}
+
+ParsedGeneration ParseHarmonyGeneration(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required) {
+  ParsedGeneration parsed;
+  std::size_t cursor = 0;
+  constexpr std::string_view kChan = "<|channel|>";
+  constexpr std::string_view kMsg = "<|message|>";
+  constexpr std::string_view kEnd = "<|end|>";
+  constexpr std::string_view kCall = "<|call|>";
+  constexpr std::string_view kRet = "<|return|>";
+  constexpr std::string_view kStart = "<|start|>";
+
+  while (cursor < raw.size()) {
+    const std::size_t ch = raw.find(kChan, cursor);
+    if (ch == std::string_view::npos)
+      break;
+    const std::size_t msg = raw.find(kMsg, ch + kChan.size());
+    if (msg == std::string_view::npos) {
+      // Unclosed channel header
+      break;
+    }
+    const std::string_view header =
+        raw.substr(ch + kChan.size(), msg - (ch + kChan.size()));
+    const std::size_t body_start = msg + kMsg.size();
+    std::size_t body_end = raw.size();
+    for (std::string_view term : {kEnd, kCall, kRet, kStart, kChan}) {
+      const std::size_t pos = raw.find(term, body_start);
+      if (pos != std::string_view::npos && pos < body_end)
+        body_end = pos;
+    }
+    const std::string_view body = raw.substr(body_start, body_end - body_start);
+    if (header.starts_with("analysis")) {
+      if (!parsed.reasoning_content.empty() && !body.empty())
+        parsed.reasoning_content += "\n";
+      parsed.reasoning_content += std::string(Trim(body));
+    } else if (header.starts_with("commentary")) {
+      const std::size_t fn_pos = header.find("to=functions.");
+      if (fn_pos != std::string_view::npos &&
+          (!tools.empty() && choice != ChatRequest::ToolChoice::kNone)) {
+        std::string_view name_view = header.substr(fn_pos + 13);
+        const std::size_t name_end = name_view.find_first_of(" <\t\r\n");
+        if (name_end != std::string_view::npos)
+          name_view = name_view.substr(0, name_end);
+        const auto args_json = TryParseJson(Trim(body));
+        if (!name_view.empty() && args_json && args_json->is_object()) {
+          ParsedToolCall call;
+          call.name = std::string(name_view);
+          for (const auto& [k, v] : args_json->members()) {
+            tokenization::ChatMessage::ToolArgument arg;
+            arg.name = k;
+            arg.is_string = v.is_string();
+            arg.value = v.is_string() ? v.get_str() : v.dump();
+            call.arguments.push_back(std::move(arg));
+          }
+          parsed.tool_calls.push_back(std::move(call));
+        }
+      }
+    } else if (header.starts_with("final")) {
+      parsed.text += std::string(Trim(body));
+    }
+    cursor = body_end;
+    for (std::string_view term : {kEnd, kCall, kRet}) {
+      if (raw.substr(cursor).starts_with(term)) {
+        cursor += term.size();
+        break;
+      }
+    }
+  }
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
+      parsed.tool_calls.empty()) {
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not produce a declared tool call");
+  }
+  return parsed;
+}
+
+ParsedGeneration ParseGeneration(
+    std::string_view raw,
+    TextGenerationBackend::InitialOutputState initial_output_state,
+    std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required,
+    ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
+    bool partial) {
+  if (markers.size() == 1 && markers.front() == "<|message_model|>") {
+    return ParseInklingGeneration(raw, tools, choice, enforce_required);
+  }
+  if (raw.find("<|channel|>") != std::string_view::npos) {
+    return ParseHarmonyGeneration(raw, tools, choice, enforce_required);
+  }
+  quotes.Reset(raw);
+  ParsedGeneration parsed;
+  std::string_view content = raw;
+  std::string_view reasoning_call_context;
+  bool unfinished_reasoning_quote = false;
+  const bool recognize_tools =
+      !tools.empty() && choice != ChatRequest::ToolChoice::kNone;
+  const auto tool_marker = [recognize_tools, markers,
+                            &quotes](std::string_view text) {
+    quotes.Reset(text);
+    return recognize_tools ? EarliestMarker(text, markers, quotes)
+                           : std::string_view::npos;
+  };
+
+  if (initial_output_state ==
+      TextGenerationBackend::InitialOutputState::kReasoning) {
+    if (content.starts_with(kThinkStart)) {
+      content.remove_prefix(kThinkStart.size());
+    }
+    std::size_t think_end = content.find(kThinkEnd);
+    if (tool_marker(content) < think_end)
+      think_end = std::string_view::npos;
+    if (think_end == std::string_view::npos) {
+      const auto marker = tool_marker(content);
+      parsed.reasoning_content = std::string(Trim(content.substr(0, marker)));
+      if (marker == std::string_view::npos) {
+        if (enforce_required && choice == ChatRequest::ToolChoice::kRequired)
+          throw TextGenerationError(
+              TextGenerationErrorCode::kToolChoiceUnsatisfied,
+              "model did not produce a declared tool call");
+        return parsed;
+      }
+      reasoning_call_context = content;
+      unfinished_reasoning_quote = quotes.UnclosedAt(marker);
+      parsed.text = std::string(content.substr(marker));
+    } else {
+      parsed.reasoning_content =
+          std::string(Trim(content.substr(0, think_end)));
+      content.remove_prefix(think_end + kThinkEnd.size());
+      parsed.text = std::string(AfterReasoningSeparator(content, markers));
+    }
+  } else if (initial_output_state ==
+             TextGenerationBackend::InitialOutputState::kAuto) {
+    // Only the initial phase has reasoning markup semantics. A literal tag
+    // inside an argument (or quoted ordinary text) must never be stripped.
+    const auto leading = content.find_first_not_of(" \t\r\n");
+    const std::size_t think_start =
+        leading != std::string_view::npos &&
+                content.substr(leading).starts_with(kThinkStart)
+            ? leading
+            : std::string_view::npos;
+    if (think_start != std::string_view::npos) {
+      const std::size_t think_content_start = think_start + kThinkStart.size();
+      std::size_t think_end = content.find(kThinkEnd, think_content_start);
+      const auto marker = tool_marker(content.substr(think_content_start));
+      if (marker != std::string_view::npos &&
+          think_content_start + marker < think_end)
+        think_end = std::string_view::npos;
+      if (think_end != std::string_view::npos) {
+        parsed.reasoning_content = std::string(Trim(content.substr(
+            think_content_start, think_end - think_content_start)));
+        std::string_view remaining =
+            content.substr(think_end + kThinkEnd.size());
+        remaining = AfterReasoningSeparator(remaining, markers);
+        if (think_start > 0) {
+          parsed.text = std::string(content.substr(0, think_start)) +
+                        std::string(remaining);
+        } else {
+          parsed.text = std::string(remaining);
+        }
+      } else {
+        const auto remaining = content.substr(think_content_start);
+        const auto marker = tool_marker(remaining);
+        parsed.reasoning_content =
+            std::string(Trim(remaining.substr(0, marker)));
+        parsed.text = std::string(content.substr(0, think_start));
+        if (marker != std::string_view::npos) {
+          reasoning_call_context = remaining;
+          unfinished_reasoning_quote = quotes.UnclosedAt(marker);
+          parsed.text += remaining.substr(marker);
+        }
+      }
+    } else {
+      parsed.text = std::string(content);
+    }
+  } else {
+    parsed.text = std::string(content);
+  }
+
+  quotes.Reset(parsed.text);
+  const std::size_t marker = EarliestMarker(parsed.text, markers, quotes);
+  if (choice != ChatRequest::ToolChoice::kNone && !tools.empty() &&
+      marker != std::string_view::npos) {
+    if (partial && (unfinished_reasoning_quote || quotes.UnclosedAt(marker)))
+      return parsed;
+    const auto text_from_tools = std::string_view(parsed.text).substr(marker);
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    // The outer envelope selects the format, as in llama.cpp's model parsers.
+    // Scanning both dialects would turn a literal call inside an argument into
+    // an additional API invocation.
+    if (text_from_tools.starts_with(tokenization::QwenToolSyntax::kCallOpen))
+      ParseQwenCalls(parsed.text, tools, &parsed.tool_calls, nullptr,
+                     unfinished_reasoning_quote, partial);
+    else if (markers.size() == 1 &&
+             markers.front() == GemmaToolSyntax::kCallOpen &&
+             text_from_tools.starts_with(GemmaToolSyntax::kCallOpen))
+      ParseGemmaCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
+    else if (markers.size() == 1 &&
+             markers.front() == AtemToolSyntax::kCallsOpen &&
+             text_from_tools.starts_with(AtemToolSyntax::kCallsOpen))
+      ParseAtemCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
+    else if (markers.size() == 1 &&
+             markers.front() == LlamaToolSyntax::kCallOpen &&
+             text_from_tools.starts_with(LlamaToolSyntax::kCallOpen))
+      ParseLlamaCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
+    else
+      ParseDsmlCalls(
+          text_from_tools, markers, tools, &parsed.tool_calls, &spans,
+          partial && !unfinished_reasoning_quote && !quotes.UnclosedAt(marker));
+    std::erase_if(parsed.tool_calls, [&](const auto& call) {
+      return std::ranges::none_of(
+          tools, [&](const auto& tool) { return tool.name == call.name; });
+    });
+    if (parsed.tool_calls.empty() && unfinished_reasoning_quote &&
+        choice != ChatRequest::ToolChoice::kRequired) {
+      // The tentative implicit end of reasoning was an invalid quoted example.
+      // Preserve it in its original phase, including a later explicit boundary.
+      const auto end = reasoning_call_context.find(kThinkEnd);
+      if (end != std::string_view::npos) {
+        parsed = ParseGeneration(
+            reasoning_call_context.substr(end + kThinkEnd.size()),
+            TextGenerationBackend::InitialOutputState::kContent, tools, choice,
+            enforce_required, markers, closers, quotes, partial);
+      } else {
+        parsed.text.clear();
+      }
+      parsed.reasoning_content =
+          std::string(reasoning_call_context.substr(0, end));
+      return parsed;
+    }
+    if (parsed.tool_calls.empty() && quotes.UnclosedAt(marker) &&
+        choice != ChatRequest::ToolChoice::kRequired) {
+      return parsed;
+    }
+    // An explicit stop can interrupt a call before its closing tags. Keep
+    // complete calls, but do not expose an unfinished call as ordinary text.
+    if (!parsed.tool_calls.empty() || !enforce_required) {
+      // Text outside complete envelopes is content. Framing echoed directly
+      // after a call is removed, as for Qwen calls (#383).
+      const std::string full = std::move(parsed.text);
+      std::string text(ContentBefore(full, 0, marker, closers, quotes, tools));
+      std::size_t cursor = marker;
+      for (const auto& [begin, end] : spans) {
+        text += ContentBefore(full, cursor, marker + begin, closers, quotes,
+                              tools, cursor > marker);
+        cursor = marker + end;
+      }
+      if (!spans.empty()) {
+        auto unfinished = EarliestMarker(full, markers, quotes, cursor);
+        if (unfinished == std::string_view::npos && !enforce_required &&
+            choice == ChatRequest::ToolChoice::kRequired)
+          if (const auto held =
+                  HeldMarkerPrefix(full, full.size(), markers, quotes))
+            unfinished = full.size() - held;
+        text += ContentBefore(full, cursor, unfinished, closers, quotes, tools,
+                              true);
+      }
+      parsed.text = std::move(text);
+      parsed.hide_tool_markup = true;
+    }
+  } else if (recognize_tools) {
+    // No marker: the text is content, but the framing it carries still goes.
+    // The streamed response drops it as the turn ends, and both transports
+    // must report the same content.
+    parsed.text = std::string(ContentBefore(parsed.text, 0, parsed.text.size(),
+                                            closers, quotes, tools));
+  }
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired &&
+      parsed.tool_calls.empty())
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not produce a declared tool call");
+  return parsed;
+}
+
+ParsedGeneration ParseStructuredGeneration(
+    std::string_view raw, TextGenerationBackend::InitialOutputState initial,
+    std::span<const tokenization::ChatTool> tools,
+    ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
+    ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
+    bool partial) {
+  if (markers.size() == 1 && markers.front() == "<|message_model|>") {
+    return ParseInklingGeneration(raw, tools, choice, enforce_required);
+  }
+  ParsedGeneration parsed;
+  if (initial == TextGenerationBackend::InitialOutputState::kAuto) {
+    const auto leading = raw.find_first_not_of(" \t\r\n");
+    if (leading != std::string_view::npos &&
+        raw.substr(leading).starts_with(kThinkStart)) {
+      raw.remove_prefix(leading);
+      initial = TextGenerationBackend::InitialOutputState::kReasoning;
+    }
+  }
+  if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
+    if (raw.starts_with("<think>"))
+      raw.remove_prefix(7);
+    const auto end = raw.find("</think>");
+    quotes.Reset(raw);
+    const auto call =
+        !tools.empty() && choice != ChatRequest::ToolChoice::kNone
+            ? ReasoningToolMarker(raw, ReasoningToolMarkers(markers), quotes)
+            : std::string_view::npos;
+    if (call < end) {
+      if (partial && quotes.UnclosedAt(call))
+        return parsed;
+      parsed.reasoning_content = std::string(raw.substr(0, call));
+      raw.remove_prefix(call);
+    } else {
+      parsed.reasoning_content = std::string(raw.substr(0, end));
+      if (end == std::string_view::npos)
+        return parsed;
+      raw.remove_prefix(end + 8);
+      raw = AfterReasoningSeparator(raw, markers);
+    }
+  }
+  const auto content = tool_only ? raw : Trim(raw);
+  quotes.Reset(content);
+  if (const auto marker = EarliestMarker(content, markers, quotes);
+      !tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
+      (tool_only || marker == 0) && marker != std::string_view::npos &&
+      !content.substr(marker).starts_with(
+          tokenization::QwenToolSyntax::kCallOpen)) {
+    auto native = ParseGeneration(
+        content, TextGenerationBackend::InitialOutputState::kContent, tools,
+        choice, enforce_required, markers, closers, quotes, partial);
+    native.reasoning_content = std::move(parsed.reasoning_content);
+    return native;
+  }
+  constexpr std::string_view tool_start =
+      tokenization::QwenToolSyntax::kCallOpen;
+  auto marker = tool_only ? EarliestMarker(content, markers, quotes) : 0;
+  if (tool_only && choice == ChatRequest::ToolChoice::kRequired &&
+      marker == std::string_view::npos) {
+    if (const auto held =
+            HeldMarkerPrefix(content, content.size(), markers, quotes)) {
+      marker = content.size() - held;
+    }
+  }
+  if (!tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
+      !content.empty() && marker != std::string_view::npos &&
+      (tool_only || content.starts_with(tool_start) ||
+       ToolMarkerPrefix(content, markers))) {
+    ParsedGeneration call;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    const bool gemma =
+        markers.size() == 1 && markers.front() == GemmaToolSyntax::kCallOpen;
+    const bool atem =
+        markers.size() == 1 && markers.front() == AtemToolSyntax::kCallsOpen;
+    const bool llama =
+        markers.size() == 1 && markers.front() == LlamaToolSyntax::kCallOpen;
+    if (gemma)
+      ParseGemmaCalls(content, tools, &call.tool_calls,
+                      tool_only ? &spans : nullptr);
+    else if (atem)
+      ParseAtemCalls(content, tools, &call.tool_calls,
+                     tool_only ? &spans : nullptr);
+    else if (llama)
+      ParseLlamaCalls(content, tools, &call.tool_calls,
+                      tool_only ? &spans : nullptr);
+    else
+      ParseQwenCalls(content, tools, &call.tool_calls,
+                     tool_only ? &spans : nullptr, false, partial);
+    if (tool_only) {
+      std::size_t cursor = 0;
+      for (const auto& [begin, end] : spans) {
+        call.text += ContentBefore(content, cursor, begin, closers, quotes,
+                                   tools, cursor > 0);
+        cursor = end;
+      }
+      const auto tail = content.substr(cursor);
+      auto unfinished = EarliestMarker(content, markers, quotes, cursor);
+      if (unfinished != std::string_view::npos) {
+        unfinished -= cursor;
+      } else if (!enforce_required &&
+                 choice == ChatRequest::ToolChoice::kRequired) {
+        if (const auto held =
+                HeldMarkerPrefix(content, content.size(), markers, quotes)) {
+          unfinished = tail.size() - held;
+        }
+      }
+      const std::size_t limit = spans.empty() ? marker : unfinished;
+      const std::size_t stop = limit == std::string_view::npos
+                                   ? content.size()
+                                   : std::min(cursor + limit, content.size());
+      // The model repeats the framing of the call it just made; that echo is
+      // markup, not prose the client should replay on the next turn (#383).
+      call.text += ContentBefore(content, cursor, stop, closers, quotes, tools,
+                                 cursor > 0);
+    }
+    if (call.tool_calls.empty() && marker != std::string_view::npos &&
+        quotes.UnclosedAt(marker) &&
+        choice != ChatRequest::ToolChoice::kRequired) {
+      parsed.text = std::string(raw);
+      return parsed;
+    }
+    call.hide_tool_markup = true;
+    if (call.tool_calls.empty() && enforce_required &&
+        choice == ChatRequest::ToolChoice::kRequired)
+      throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                                "model did not complete a declared tool call");
+    call.reasoning_content = std::move(parsed.reasoning_content);
+    return call;
+  }
+  // Markers in JSON strings are data. Only the initial reasoning phase has
+  // markup semantics; ordinary tool/reasoning parsing must not run here.
+  if (enforce_required && choice == ChatRequest::ToolChoice::kRequired)
+    throw TextGenerationError(TextGenerationErrorCode::kToolChoiceUnsatisfied,
+                              "model did not complete a declared tool call");
+  // A constrained turn that produced no call is still reported without
+  // framing: the streamed response drops it as the turn ends, and both
+  // transports must report the same content.
+  parsed.text = tool_only ? std::string(ContentBefore(raw, 0, raw.size(),
+                                                      closers, quotes, tools))
+                          : std::string(raw);
+  return parsed;
+}
+
+const char* FinishReason(const TextGenerationBackend::Result& result,
+                         bool has_tool_calls) {
+  if (result.finish_reason ==
+      TextGenerationBackend::FinishReason::kStopSequence)
+    return "stop";
+  if (result.finish_reason == TextGenerationBackend::FinishReason::kLength) {
+    return "length";
+  }
+  if (has_tool_calls) {
+    return "tool_calls";
+  }
+  return "stop";
+}
+
+}  // namespace mbufo::server::chat_internal

@@ -98,6 +98,7 @@ public:
     return names;
   }
   [[nodiscard]] bool ready() const override { return true; }
+  void ReleaseDeviceMemory() const override {}
   [[nodiscard]] SamplingDefaults sampling_defaults() const override {
     return defaults;
   }

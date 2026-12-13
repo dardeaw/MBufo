@@ -440,6 +440,13 @@ add_library(mbufo_http STATIC
   src/cli/serve/asr_websocket.cpp
   src/cli/serve/tts_websocket.cpp
   src/cli/serve/openai_chat.cpp
+  src/cli/serve/chat_common.cpp
+  src/cli/serve/chat_request.cpp
+  src/cli/serve/chat_generation.cpp
+  src/cli/serve/chat_streaming.cpp
+  src/cli/serve/chat_responses.cpp
+  src/cli/serve/chat_responses_input.cpp
+  src/cli/serve/chat_anthropic.cpp
   src/cli/serve/chat_dialect.cpp
   src/cli/serve/admin_ops.cpp
   # The DeepSeek tool-call scanner lives with its model; its renderer stays in
@@ -892,6 +899,13 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
     tests/cli/openai_chat_test.cpp
     src/cli/serve/logging.cpp
     src/cli/serve/openai_chat.cpp
+  src/cli/serve/chat_common.cpp
+  src/cli/serve/chat_request.cpp
+  src/cli/serve/chat_generation.cpp
+  src/cli/serve/chat_streaming.cpp
+  src/cli/serve/chat_responses.cpp
+  src/cli/serve/chat_responses_input.cpp
+  src/cli/serve/chat_anthropic.cpp
     src/cli/serve/chat_dialect.cpp
     src/models/deepseek_v4_flash/chat_template.cpp
     src/models/deepseek_v4_flash/tool_calls.cpp
