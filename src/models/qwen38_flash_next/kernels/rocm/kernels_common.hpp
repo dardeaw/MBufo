@@ -242,6 +242,40 @@ __device__ __forceinline__ float4 Load4(const __half* p) {
   return float4{lo.x, lo.y, hi.x, hi.y};
 }
 
+/// WMMA attention geometry constants and vector aliases shared by
+/// the attn and moe kernel TUs (were split across those segments).
+constexpr std::uint32_t kWmmaHeadDim = 256;
+constexpr std::uint32_t kWmmaQueryHeads = 24;
+constexpr std::uint32_t kWmmaKvHeads = 2;
+constexpr std::uint32_t kWmmaGqa = kWmmaQueryHeads / kWmmaKvHeads;
+constexpr std::uint32_t kWmmaAttnWidth = kWmmaQueryHeads * kWmmaHeadDim;
+constexpr std::uint32_t kWmmaKvWidth = kWmmaKvHeads * kWmmaHeadDim;
+constexpr std::uint32_t kWmmaHeads = 2;  // query heads per block, divides GQA
+// Sixteen queries keep the causal-tail accumulator in registers.
+constexpr std::uint32_t kWmmaQueryRows = 16;
+constexpr std::uint32_t kWmmaKeys = 16;
+constexpr std::uint32_t kWmmaRatio = 4;
+constexpr std::uint32_t kWmmaKSteps = kWmmaHeadDim / 16;
+// Row padding keeps a 16-byte-per-lane fragment read off a single bank group.
+constexpr std::uint32_t kWmmaKStride = kWmmaHeadDim + 8;
+// Union-mask capacity of the live visible extent: one bit per 4-token block,
+// 262,144 visible tokens. Rows may be strided wider.
+constexpr std::uint32_t kWmmaMaxMaskWords = 2048;
+using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+__device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+// BF16 fragments carry the same sixteen 16-bit lanes.
+using v16bf = __attribute__((ext_vector_type(16))) __bf16;
+
+__device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+      __builtin_bit_cast(v16bf, a), __builtin_bit_cast(v16bf, b), c);
+}
+
 }  // namespace mbufo::models::qwen38_flash_next::rocm
 
 #endif  // MBUFO_QFN_KERNELS_COMMON_HPP_
