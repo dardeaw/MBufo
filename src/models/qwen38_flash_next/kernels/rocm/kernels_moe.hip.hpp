@@ -513,10 +513,6 @@ __global__ void GatherVerificationCandidatesKernel(
   }
 }
 
-inline unsigned Blocks(std::size_t count) {
-  return static_cast<unsigned>((count + kThreads - 1) / kThreads);
-}
-
 // A barrier for kernels whose waves exchange data through LDS only.
 // __syncthreads also waits for every outstanding global load and drops the
 // L0 cache, which serializes register prefetches behind the barrier. The

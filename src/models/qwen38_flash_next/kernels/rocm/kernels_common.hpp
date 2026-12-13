@@ -218,6 +218,15 @@ __device__ __forceinline__ void YarnScale(float& sine, float& cosine,
   asm volatile("" : "+v"(sine), "+v"(cosine));
 }
 
+/// Grid blocks for `count` elements at kThreads per block.
+inline unsigned Blocks(std::size_t count) {
+  return static_cast<unsigned>((count + kThreads - 1) / kThreads);
+}
+
+/// GDN head dimension shared by all GDN kernels (was stranded at the
+/// tail of the act segment).
+constexpr unsigned kGdnDim = 128;
+
 }  // namespace mbufo::models::qwen38_flash_next::rocm
 
 #endif  // MBUFO_QFN_KERNELS_COMMON_HPP_

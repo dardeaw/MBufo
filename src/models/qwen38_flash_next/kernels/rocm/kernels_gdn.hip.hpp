@@ -799,3 +799,15 @@ __global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
 // fast-math contract its rotation differently, so the default instantiation
 // keeps the original code and only the YaRN one carries the extra work.
 static_assert(std::is_trivially_copyable_v<YarnRope> && sizeof(YarnRope) == 20);
+
+void LaunchRollingSnapshot(const float* rows, std::uint32_t row_stride,
+                           const float* history, RollbackRows snapshots,
+                           std::uint32_t n_tokens, std::uint32_t channels,
+                           std::uint32_t hist, hipStream_t stream) {
+  const std::size_t per_token = static_cast<std::size_t>(hist) * channels;
+  hipLaunchKernelGGL(RollingSnapshotKernel,
+                     dim3(static_cast<unsigned>(
+                         (per_token * n_tokens + kThreads - 1) / kThreads)),
+                     dim3(kThreads), 0, stream, rows, row_stride, history,
+                     snapshots, n_tokens, channels, hist);
+}

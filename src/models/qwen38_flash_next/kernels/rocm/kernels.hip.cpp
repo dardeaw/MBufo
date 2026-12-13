@@ -22,7 +22,6 @@
 
 namespace mbufo::models::qwen38_flash_next::rocm {
 namespace {
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels_act.hip.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_attn.hip.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_gdn.hip.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_hc.hip.hpp"
@@ -239,99 +238,6 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                      inject_parts, gamma, xn, xn_q8, hidden, streams, eps,
                      nullptr);
   return false;
-}
-
-void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream) {
-  hipLaunchKernelGGL(SiluScaleKernel, dim3(Blocks(count)), dim3(kThreads), 0,
-                     stream, x, scale, count);
-}
-
-bool SiluScaleQ8_1(float* x, float scale, std::uint32_t rows, std::uint32_t k,
-                   std::uint32_t k_padded, void* x_q8, hipStream_t stream) {
-  if (k == 0 || k % 32 != 0 || k_padded < k || k_padded % 32 != 0) {
-    return false;
-  }
-  const std::size_t count = static_cast<std::size_t>(rows) * k;
-  hipLaunchKernelGGL(SiluScaleQ8Kernel, dim3(Blocks(count)), dim3(kThreads), 0,
-                     stream, x, scale, count, k, k_padded, x_q8);
-  return true;
-}
-
-void Swiglu(float* gate, const float* up, std::size_t count,
-            hipStream_t stream) {
-  hipLaunchKernelGGL(SwigluKernel, dim3(Blocks(count)), dim3(kThreads), 0,
-                     stream, gate, up, count);
-}
-
-void SwigluHalf(const float* gate, const float* up, __half* out,
-                std::size_t count, hipStream_t stream) {
-  hipLaunchKernelGGL(SwigluHalfKernel, dim3(Blocks((count + 3) / 4)),
-                     dim3(kThreads), 0, stream, gate, up, out, count);
-}
-
-bool SwigluQ8Tiled(const float* gate, const float* up, void* out_q8,
-                   std::size_t n_rows, std::size_t k, hipStream_t stream) {
-  if (k % 32 != 0) {
-    return false;
-  }
-  const std::size_t chunks = n_rows * (k / 4);
-  hipLaunchKernelGGL(SwigluQ8Kernel, dim3(Blocks(chunks)), dim3(kThreads), 0,
-                     stream, gate, up, out_q8, n_rows, k);
-  return true;
-}
-
-void SigmoidMul(float* x, const float* g, std::size_t count,
-                hipStream_t stream) {
-  hipLaunchKernelGGL(SigmoidMulKernel, dim3(Blocks(count)), dim3(kThreads), 0,
-                     stream, x, g, count);
-}
-
-bool SigmoidMulQ8_1(float* x, const float* g, std::size_t count, void* x_q8,
-                    hipStream_t stream) {
-  if (count == 0 || count % 32 != 0) {
-    return false;
-  }
-  hipLaunchKernelGGL(SigmoidMulQ8Kernel, dim3(Blocks(count)), dim3(kThreads), 0,
-                     stream, x, g, count, x_q8);
-  return true;
-}
-
-void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
-                       hipStream_t stream) {
-  if (bf16) {
-    hipLaunchKernelGGL(NarrowKernel<hip_bfloat16>, dim3(Blocks(count)),
-                       dim3(kThreads), 0, stream, x,
-                       static_cast<hip_bfloat16*>(out), count);
-  } else {
-    hipLaunchKernelGGL(NarrowKernel<__half>, dim3(Blocks(count)),
-                       dim3(kThreads), 0, stream, x, static_cast<__half*>(out),
-                       count);
-  }
-}
-
-std::size_t Q8TiledBytes(std::size_t batch, std::size_t k) {
-  // The GEMM stages whole 128-token macro tiles, so the buffer is sized to
-  // the batch rounded up to one (the padding tiles are never read as
-  // results, only staged).
-  constexpr std::size_t kMacroTokens = 128;
-  const std::size_t padded =
-      (batch + kMacroTokens - 1) / kMacroTokens * kMacroTokens;
-  return (padded / kQ8ActTileTokens) * (k / 32) * kQ8ActTileBytes;
-}
-
-void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
-                     std::size_t k, hipStream_t stream) {
-  const std::size_t blocks = batch * (k / 32);
-  if (batch * k >= 4096) {
-    const std::size_t per_block = kThreads / 8;
-    hipLaunchKernelGGL(QuantizeQ8TiledVec4Kernel,
-                       dim3((blocks + per_block - 1) / per_block),
-                       dim3(kThreads), 0, stream, x, out, batch, k);
-    return;
-  }
-  const std::size_t waves = kThreads / 32;
-  hipLaunchKernelGGL(QuantizeQ8TiledKernel, dim3((blocks + waves - 1) / waves),
-                     dim3(kThreads), 0, stream, x, out, batch, k);
 }
 
 /// Tokens [first, batch) of a W8A8 GEMM with W8A8BlockedWmmaGEMMKernel's
@@ -2068,139 +1974,35 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
   return true;
 }
 
-template<WeightType type, unsigned tokens>
-void LaunchSmallGemm(const void* w, const float* x, float* out, std::uint32_t m,
-                     std::uint32_t k, hipStream_t stream) {
-  if constexpr (type != WeightType::kQ8_0) {
-    // Rows of whole four-step passes (K 2560: router and GDN alpha/beta in
-    // F16, indexer in BF16) take the unchecked vector loads, four steps at a
-    // time at any width: the same products in the same order.
-    const bool aligned = (reinterpret_cast<std::uintptr_t>(w) |
-                          reinterpret_cast<std::uintptr_t>(x)) %
-                             16 ==
-                         0;
-    if (aligned && k % (32 * 4 * 4) == 0) {
-      hipLaunchKernelGGL((SmallGemmKernel<type, tokens, false, true>),
-                         dim3((m + kSmallGemmRows - 1) / kSmallGemmRows),
-                         dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
-      return;
-    }
+std::size_t Q8TiledBytes(std::size_t batch, std::size_t k) {
+  // The GEMM stages whole 128-token macro tiles, so the buffer is sized to
+  // the batch rounded up to one (the padding tiles are never read as
+  // results, only staged).
+  constexpr std::size_t kMacroTokens = 128;
+  const std::size_t padded =
+      (batch + kMacroTokens - 1) / kMacroTokens * kMacroTokens;
+  return (padded / kQ8ActTileTokens) * (k / 32) * kQ8ActTileBytes;
+}
+
+void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
+                     std::size_t k, hipStream_t stream) {
+  const std::size_t blocks = batch * (k / 32);
+  if (batch * k >= 4096) {
+    const std::size_t per_block = kThreads / 8;
+    hipLaunchKernelGGL(QuantizeQ8TiledVec4Kernel,
+                       dim3((blocks + per_block - 1) / per_block),
+                       dim3(kThreads), 0, stream, x, out, batch, k);
+    return;
   }
-  hipLaunchKernelGGL((SmallGemmKernel<type, tokens>),
-                     dim3((m + kSmallGemmRows - 1) / kSmallGemmRows),
-                     dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
+  const std::size_t waves = kThreads / 32;
+  hipLaunchKernelGGL(QuantizeQ8TiledKernel, dim3((blocks + waves - 1) / waves),
+                     dim3(kThreads), 0, stream, x, out, batch, k);
 }
 
-template<WeightType type>
-void SmallGemmForType(const void* w, const float* x, float* out,
-                      std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
-                      hipStream_t stream) {
-  if (tokens > 8) {
-    const auto groups = tokens / 8;
-    hipLaunchKernelGGL((SmallGemmKernel<type, 8, true>),
-                       dim3((m + kSmallGemmRows - 1) / kSmallGemmRows, groups),
-                       dim3(kSmallGemmRows * 32), 0, stream, w, x, out, m, k);
-    const auto consumed = groups * 8;
-    x += std::size_t{consumed} * k;
-    out += std::size_t{consumed} * m;
-    tokens -= consumed;
-    if (tokens == 0)
-      return;
-  }
-  switch (tokens) {
-    case 1:
-      return LaunchSmallGemm<type, 1>(w, x, out, m, k, stream);
-    case 2:
-      return LaunchSmallGemm<type, 2>(w, x, out, m, k, stream);
-    case 3:
-      return LaunchSmallGemm<type, 3>(w, x, out, m, k, stream);
-    case 4:
-      return LaunchSmallGemm<type, 4>(w, x, out, m, k, stream);
-    case 5:
-      return LaunchSmallGemm<type, 5>(w, x, out, m, k, stream);
-    case 6:
-      return LaunchSmallGemm<type, 6>(w, x, out, m, k, stream);
-    case 7:
-      return LaunchSmallGemm<type, 7>(w, x, out, m, k, stream);
-    case 8:
-      return LaunchSmallGemm<type, 8>(w, x, out, m, k, stream);
-    default:
-      throw std::logic_error("small projection requires 1-8 token rows");
-  }
-}
-
-void SmallGemm(const void* w, WeightType type, const float* x, float* out,
-               std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
-               hipStream_t stream) {
-  switch (type) {
-    case WeightType::kF32:
-      return SmallGemmForType<WeightType::kF32>(w, x, out, n_tokens, m, k,
-                                                stream);
-    case WeightType::kBF16:
-      return SmallGemmForType<WeightType::kBF16>(w, x, out, n_tokens, m, k,
-                                                 stream);
-    case WeightType::kF16:
-      return SmallGemmForType<WeightType::kF16>(w, x, out, n_tokens, m, k,
-                                                stream);
-    default:
-      throw std::logic_error("unsupported small projection format");
-  }
-}
-
-void PleGate(const float* key_n, const float* query_n, const float* value,
-             float* gated, std::uint32_t n_tokens, std::uint32_t hidden,
-             std::uint32_t streams, hipStream_t stream) {
-  hipLaunchKernelGGL(PleGateKernel, dim3(n_tokens, streams), dim3(kThreads), 0,
-                     stream, key_n, query_n, value, gated, hidden, streams);
-}
-
-void PleConv(const float* in, const float* w, float* history,
-             float* history_scratch, float* out, RollbackRows snapshots,
-             std::uint32_t n_tokens, std::uint32_t channels,
-             std::uint32_t kernel, std::uint32_t dilation, hipStream_t stream) {
-  const std::uint32_t hist = (kernel - 1) * dilation;
-  const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
-  hipLaunchKernelGGL(PleConvKernel, dim3(Blocks(count)), dim3(kThreads), 0,
-                     stream, in, w, history, out, n_tokens, channels, kernel,
-                     dilation, hist);
-  if (snapshots.rows[0] != nullptr && n_tokens > 1) {
-    const std::size_t saved = static_cast<std::size_t>(n_tokens - 1) * channels;
-    hipLaunchKernelGGL(RollingSnapshotKernel, dim3(Blocks(saved * hist)),
-                       dim3(kThreads), 0, stream, in, channels, history,
-                       snapshots, n_tokens - 1, channels, hist);
-  }
-  // Device copies stay kernels: a copy engine transfer is not reliably
-  // ordered behind the kernels on this stream.
-  const std::size_t hist_count = static_cast<std::size_t>(hist) * channels;
-  hipLaunchKernelGGL(HistoryShiftKernel, dim3(Blocks(hist_count)),
-                     dim3(kThreads), 0, stream, in, channels, history,
-                     history_scratch, n_tokens, channels, hist);
-  hipLaunchKernelGGL(CopyKernel, dim3(Blocks(hist_count)), dim3(kThreads), 0,
-                     stream, history_scratch, history, hist_count);
-}
-
-void PleInject(float* res, const float* gated, const float* conv,
-               std::size_t count, hipStream_t stream) {
-  hipLaunchKernelGGL(PleInjectKernel, dim3(Blocks(count)), dim3(kThreads), 0,
-                     stream, res, gated, conv, count);
-}
-
-void RestoreGdnState(__half* state, RollbackRows snapshots, std::uint32_t keep,
-                     std::uint32_t k_heads, std::uint32_t v_heads,
-                     hipStream_t stream) {
-  const auto count = std::size_t{v_heads} * kGdnDim * kGdnDim;
-  RestoreGdnStateKernel<<<(count + 255) / 256, 256, 0, stream>>>(
-      state, snapshots, keep, k_heads, v_heads);
-}
-
-void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
-                   float* destination, std::uint32_t tokens,
-                   std::uint32_t channels, std::uint32_t history_rows,
-                   hipStream_t stream) {
-  hipLaunchKernelGGL(HistoryShiftKernel,
-                     dim3(Blocks(std::size_t{history_rows} * channels)),
-                     dim3(kThreads), 0, stream, in, stride, history,
-                     destination, tokens, channels, history_rows);
+void LaunchCopy(const float* src, float* dst, std::size_t count,
+                hipStream_t stream) {
+  hipLaunchKernelGGL(CopyKernel, dim3(Blocks(count)), dim3(kThreads), 0, stream,
+                     src, dst, count);
 }
 
 void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
@@ -2245,19 +2047,15 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
     if (conv_snapshots.rows[0] != nullptr && n_tokens > 1) {
       const std::size_t saved =
           static_cast<std::size_t>(n_tokens - 1) * channels;
-      hipLaunchKernelGGL(RollingSnapshotKernel,
-                         dim3(Blocks(saved * (kernel - 1))), dim3(kThreads), 0,
-                         stream, qkv, qkv_stride, conv_state, conv_snapshots,
-                         n_tokens - 1, channels, kernel - 1);
+      LaunchRollingSnapshot(qkv, qkv_stride, conv_state, conv_snapshots,
+                            n_tokens - 1, channels, kernel - 1, stream);
     }
     // The rolling state is the last kernel-1 projections: [history ; qkv].
     const std::uint32_t hist = kernel - 1;
     const std::size_t hist_count = static_cast<std::size_t>(hist) * channels;
-    hipLaunchKernelGGL(HistoryShiftKernel, dim3(Blocks(hist_count)),
-                       dim3(kThreads), 0, stream, qkv, qkv_stride, conv_state,
-                       conv_scratch + count, n_tokens, channels, hist);
-    hipLaunchKernelGGL(CopyKernel, dim3(Blocks(hist_count)), dim3(kThreads), 0,
-                       stream, conv_scratch + count, conv_state, hist_count);
+    LaunchHistoryShift(qkv, qkv_stride, conv_state, conv_scratch + count,
+                       n_tokens, channels, hist, stream);
+    LaunchCopy(conv_scratch + count, conv_state, hist_count, stream);
   }
   const unsigned waves = kThreads / 32;
   if (row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr) {

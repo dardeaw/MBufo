@@ -37,6 +37,19 @@ void RestoreGdnState(__half* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream);
 
+/// Cross-segment launchers (defined in the owning kernel TU): rolling
+/// snapshot capture for the PLE conv path, and the generic float copy.
+void LaunchRollingSnapshot(const float* rows, std::uint32_t row_stride,
+                           const float* history, RollbackRows snapshots,
+                           std::uint32_t n_tokens, std::uint32_t channels,
+                           std::uint32_t hist, hipStream_t stream);
+void LaunchCopy(const float* src, float* dst, std::size_t count,
+                hipStream_t stream);
+void LaunchHistoryShift(const float* in, std::uint32_t in_stride,
+                        const float* history, float* destination,
+                        std::uint32_t tokens, std::uint32_t channels,
+                        std::uint32_t history_rows, hipStream_t stream);
+
 /// GGUF type ids the runtime accepts for the small-matrix and lookup paths.
 enum class WeightType : std::uint32_t {
   kF32 = 0,
@@ -221,8 +234,7 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {},
-                      std::uint32_t heads = 24,
+                      const YarnRope& yarn = {}, std::uint32_t heads = 24,
                       std::uint32_t hidden = 2560);
 
 /// Exact Q8_0 HC up projection and F16-input mixer for the Flash Next
@@ -564,8 +576,7 @@ bool AttentionQ8Gemm(const void* weights, const __half* input,
                      std::uint32_t n_tokens, const std::uint32_t* position,
                      float theta, float eps, hipStream_t stream,
                      const qwen::vision::DeviceRope* rope,
-                     std::uint32_t heads = 24,
-                     std::uint32_t hidden = 2560);
+                     std::uint32_t heads = 24, std::uint32_t hidden = 2560);
 
 /// One mixed-batch unit: packed rows from a single session. The kernel
 /// launch covers all (blk, kv-head-group) pairs; grid.y fans out over head
