@@ -986,4 +986,24 @@ void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
                      stream, qg, qg_stride, q, gate, k, v, heads, d, kv_width);
 }
 
+void RestoreGdnState(__half* state, RollbackRows snapshots, std::uint32_t keep,
+                     std::uint32_t k_heads, std::uint32_t v_heads,
+                     hipStream_t stream) {
+  const auto count = std::size_t{v_heads} * kGdnDim * kGdnDim;
+  RestoreGdnStateKernel<<<(count + 255) / 256, 256, 0, stream>>>(
+      state, snapshots, keep, k_heads, v_heads);
+}
+
+void LaunchRollingSnapshot(const float* rows, std::uint32_t row_stride,
+                           const float* history, RollbackRows snapshots,
+                           std::uint32_t n_tokens, std::uint32_t channels,
+                           std::uint32_t hist, hipStream_t stream) {
+  const std::size_t per_token = static_cast<std::size_t>(hist) * channels;
+  hipLaunchKernelGGL(RollingSnapshotKernel,
+                     dim3(static_cast<unsigned>(
+                         (per_token * n_tokens + kThreads - 1) / kThreads)),
+                     dim3(kThreads), 0, stream, rows, row_stride, history,
+                     snapshots, n_tokens, channels, hist);
+}
+
 }  // namespace mbufo::models::qwen38_flash_next::rocm

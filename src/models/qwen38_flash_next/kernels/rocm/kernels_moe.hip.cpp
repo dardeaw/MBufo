@@ -4911,4 +4911,35 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                                       stream);
 }
 
+std::size_t Q8TiledBytes(std::size_t batch, std::size_t k) {
+  // The GEMM stages whole 128-token macro tiles, so the buffer is sized to
+  // the batch rounded up to one (the padding tiles are never read as
+  // results, only staged).
+  constexpr std::size_t kMacroTokens = 128;
+  const std::size_t padded =
+      (batch + kMacroTokens - 1) / kMacroTokens * kMacroTokens;
+  return (padded / kQ8ActTileTokens) * (k / 32) * kQ8ActTileBytes;
+}
+
+void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
+                     std::size_t k, hipStream_t stream) {
+  const std::size_t blocks = batch * (k / 32);
+  if (batch * k >= 4096) {
+    const std::size_t per_block = kThreads / 8;
+    hipLaunchKernelGGL(QuantizeQ8TiledVec4Kernel,
+                       dim3((blocks + per_block - 1) / per_block),
+                       dim3(kThreads), 0, stream, x, out, batch, k);
+    return;
+  }
+  const std::size_t waves = kThreads / 32;
+  hipLaunchKernelGGL(QuantizeQ8TiledKernel, dim3((blocks + waves - 1) / waves),
+                     dim3(kThreads), 0, stream, x, out, batch, k);
+}
+
+void LaunchCopy(const float* src, float* dst, std::size_t count,
+                hipStream_t stream) {
+  hipLaunchKernelGGL(CopyKernel, dim3(Blocks(count)), dim3(kThreads), 0, stream,
+                     src, dst, count);
+}
+
 }  // namespace mbufo::models::qwen38_flash_next::rocm
