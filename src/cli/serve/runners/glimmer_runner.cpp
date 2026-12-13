@@ -1,0 +1,1326 @@
+#include "src/cli/serve/runners.hpp"
+#include "src/cli/serve/runners/runner_common.hpp"
+#include "src/cli/serve/inference_backend.hpp"
+
+#include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+#include "src/cli/serve/component_text_cache.hpp"
+#include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/npu_warmup.hpp"
+#include "src/cli/serve/text_generation_scheduler.hpp"
+#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/gguf_identity.hpp"
+#include "src/core/gguf_reader.hpp"
+#include "src/core/json.hpp"
+#include "src/core/pooling_norm.hpp"
+#include "src/core/sampling.hpp"
+#include "src/models/qwen/chat_template.hpp"
+#include "src/models/qwen/control_tokens.hpp"
+#include "src/models/qwen/generator.hpp"
+#include "src/models/qwen/vision/image_cache.hpp"
+
+#if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/committed_backing.hpp"
+#include "src/core/hip/heap_placement.hpp"
+#include "src/core/hip/hip_utils.hpp"
+#include "src/core/hip/host_allocations.hpp"
+#include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
+#include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/gemma4/engine.hpp"
+#include "src/models/glimmer/draft_backend.hpp"
+#include "src/models/glimmer/engine.hpp"
+#include "src/models/gptoss/engine.hpp"
+#include "src/models/llama/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/inkling/engine.hpp"
+#include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen38_flash_next/continuation_adapter.hpp"
+#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
+#include "src/models/qwen38_flash_next/engine_adapter.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/core/engine/moe_contract.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
+#include "src/models/qwen_reranker/engine.hpp"
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#ifdef MBUFO_ENABLE_NPU
+#include "src/core/compute/npu/npu_graph_models.hpp"
+#endif
+#endif
+
+// Process-wide NPU scheduler shared by every dual-capable encoder model.
+// Lazy singleton: created on first NPU-targeted load, never at boot.
+namespace mbufo::server {
+namespace {
+#if defined(ENGINE_ENABLE_HIP)
+constexpr std::string_view kGlimmerStateAbi = "glimmer-gfx1151-state-v1";
+
+using GlimmerModel = models::glimmer::Model;
+using GlimmerSession = models::glimmer::Session;
+
+std::vector<std::int32_t> GlimmerEngineTokens(
+    std::span<const TextRunnerToken> tokens) {
+  std::vector<std::int32_t> converted;
+  converted.reserve(tokens.size());
+  for (const TextRunnerToken token : tokens) {
+    if (token > static_cast<TextRunnerToken>(
+                    std::numeric_limits<std::int32_t>::max())) {
+      throw std::invalid_argument("Glimmer token ID exceeds engine range");
+    }
+    converted.push_back(static_cast<std::int32_t>(token));
+  }
+  return converted;
+}
+
+
+// Tool namespace of first appearance, mirroring the template's namespace
+// grouping for the metadata block and the recipient list.
+std::vector<std::string> GlimmerToolNamespaces(
+    std::span<const tokenization::ChatTool> tools) {
+  std::vector<std::string> namespaces;
+  for (const auto& tool : tools) {
+    const auto dot = tool.name.find('.');
+    const std::string ns =
+        dot == std::string::npos ? tool.name : tool.name.substr(0, dot);
+    if (std::ranges::find(namespaces, ns) == namespaces.end())
+      namespaces.push_back(ns);
+  }
+  return namespaces;
+}
+
+void GlimmerAppendParam(std::string& out, std::string_view key,
+                        std::string_view value) {
+  out += '<';
+  out += "atem:parameter";
+  out += ' ';
+  out += "name";
+  out += '=';
+  out += '"';
+  out += key;
+  out += '"';
+  out += '>';
+  out += value;
+  out += '<';
+  out += "/atem:parameter>";
+}
+
+std::string GlimmerToolDefs(std::span<const tokenization::ChatTool> tools) {
+  std::string out = "Available tools (JSONSchema):\n// Tool metadata\n";
+  out += "Sketch:\n<atem:function_calls>\n<atem:invoke name=\"NAME\">\n";
+  GlimmerAppendParam(out, "ARG", "VALUE");
+  out += "\n</atem:invoke>\n</atem:function_calls>\n";
+
+  for (const auto& ns : GlimmerToolNamespaces(tools)) {
+    out += "{\"name\": " + json::Value(ns).dump();
+    out += ", \"description\": \"\"}\n";
+  }
+  out += "// Function schemas";
+  for (const auto& tool : tools) {
+    const json::Value params = tool.parameters_json.empty()
+                                   ? json::Value::object()
+                                   : json::parse(tool.parameters_json);
+    out += "\n{\"name\": " + json::Value(tool.name).dump();
+    out += ", \"description\": " + json::Value(tool.description).dump();
+    out += ", \"parameters\": " + params.dump() + "}";
+  }
+  out += "Example:\nto=example_tool_name.example_function_name\n\n";
+  out += "<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n";
+  GlimmerAppendParam(out, "example_parameter_1", "value_1");
+  GlimmerAppendParam(out, "example_parameter_2", "line one\nline two");
+  out += "\n</atem:invoke>\n</atem:function_calls>";
+
+  return out;
+}
+std::string GlimmerSystemMeta(std::span<const tokenization::ChatTool> tools) {
+  std::string out = "# Valid recipients: \"self\"";
+  for (const auto& ns : GlimmerToolNamespaces(tools)) {
+    out += ", \"" + ns + ".*\"";
+  }
+  out += ", \"user\".";
+  return out;
+}
+
+std::string GlimmerRenderAtemCall(
+    std::string_view name,
+    std::span<const tokenization::ChatMessage::ToolArgument> args) {
+  std::string out = "<atem:function_calls>\n<atem:invoke name=\"";
+  out += name;
+  out += "\">\n";
+  for (const auto& argument : args) {
+    out += std::string("<") + "atem:parameter" + " " + "name" + '=' + '"';
+    out += argument.name;
+    out += "\">";
+    out += argument.value;
+    out += "</atem:parameter>\n";
+  }
+  out += "</atem:invoke>\n</atem:function_calls>";
+  return out;
+}
+
+std::string GlimmerRenderPrompt(
+    std::span<const tokenization::ChatMessage> messages,
+    std::span<const tokenization::ChatTool> tools) {
+  std::string out = "<|begin_of_text|>";
+  std::size_t body_begin = 0;
+  std::string system_text;
+  if (!messages.empty() &&
+      (messages.front().role == tokenization::ChatRole::kSystem ||
+       messages.front().role == tokenization::ChatRole::kDeveloper)) {
+    system_text = messages.front().content + messages.front().framing_suffix;
+    body_begin = 1;
+  } else {
+    system_text = "You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.";
+  }
+  out += "<|start|>system<|message|>" + system_text;
+  out += "\n\nReasoning strength: low.";
+  if (!tools.empty()) {
+    out += "\n\n" + GlimmerToolDefs(tools);
+  }
+  out += "\n\n" + GlimmerSystemMeta(tools) + "<|eot|>";
+  for (std::size_t i = body_begin; i < messages.size(); ++i) {
+    const auto& message = messages[i];
+    if (message.role == tokenization::ChatRole::kTool) {
+      std::string tool_name = message.name;
+      if (tool_name.empty() && !message.tool_call_id.empty()) {
+        for (std::size_t j = i; j-- > 0;) {
+          if (messages[j].role != tokenization::ChatRole::kAssistant)
+            continue;
+          for (const auto& call : messages[j].tool_calls) {
+            if (call.id == message.tool_call_id)
+              tool_name = call.name;
+          }
+        }
+        if (tool_name.empty())
+          tool_name = message.tool_call_id;
+      }
+      if (tool_name.empty())
+        tool_name = "unknown";
+    out += "<|start|>tool " + tool_name + "<|message|>" + std::string("<") + "tool_output" + " " + "name" + '=' + '"';
+      out += tool_name;
+    out += "\">\n" + message.content + "\n</tool_output><|eot|>";
+      continue;
+    }
+    if (message.role == tokenization::ChatRole::kAssistant) {
+      if (!message.thought.empty()) {
+        out += "<|start|>assistant to=self<|message|>";
+        out += message.thought;
+        out += "<|eom|>";
+      }
+      if (!message.tool_calls.empty()) {
+        for (std::size_t k = 0; k < message.tool_calls.size(); ++k) {
+          const auto& call = message.tool_calls[k];
+          out += "<|start|>assistant to=" + call.name + "<|message|>";
+          out += GlimmerRenderAtemCall(call.name, call.arguments);
+          const bool last_turn =
+              (k + 1 == message.tool_calls.size()) &&
+              (i + 1 == messages.size() ||
+               messages[i + 1].role != tokenization::ChatRole::kAssistant);
+          out += last_turn ? "<|eot|>" : "<|eom|>";
+        }
+        continue;
+      }
+      const bool end_turn =
+          (i + 1 == messages.size()) ||
+          (messages[i + 1].role != tokenization::ChatRole::kAssistant);
+      out += "<|start|>assistant to=user<|message|>" + message.content;
+      out += end_turn ? "<|eot|>" : "<|eom|>";
+      continue;
+    }
+    out += "<|start|>user<|message|>" + message.content + "<|eot|>";
+  }
+  out += "<|start|>assistant";
+  return out;
+}
+
+
+class GlimmerTextRunnerState final : public TextRunnerState {
+ public:
+  using SharedDraft = models::glimmer::GlimmerDflashDraftBackend::SharedDraft;
+
+  /// `shared_draft` (nullable) enables DFlash speculative decoding: the state owns a draft session bound to the shared
+  /// draft weights and the target session captures the tapped-layer features the draft consumes.
+  explicit GlimmerTextRunnerState(const std::shared_ptr<GlimmerModel>& model,
+                                  const std::shared_ptr<SharedDraft>& shared_draft = nullptr,
+                                  std::uint32_t max_draft_tokens = 0)
+      : hidden_(model->weights().config.hidden_size) {
+    std::string error;
+    session_ = model->CreateSession(&error);
+    if (session_ == nullptr) {
+      throw std::runtime_error("Failed to create Glimmer session: " + error);
+    }
+    if (shared_draft != nullptr) {
+      draft_ = models::glimmer::GlimmerDflashDraftBackend::CreateFromShared(shared_draft, max_draft_tokens, &error);
+      if (draft_ == nullptr) {
+        throw std::runtime_error("Failed to create Glimmer DFlash draft session: " + error);
+      }
+      if (!session_->EnableDraftTaps(draft_->TargetHiddenLayerIds(), &error)) {
+        throw std::runtime_error("Failed to enable Glimmer draft taps: " + error);
+      }
+      feat_width_ = draft_->TargetHiddenLayerIds().size() * hidden_;
+    }
+  }
+
+  void SetCancellationCheck(const CancellationCheck&) override {}
+  void Invalidate() noexcept override {
+    position_ = 0;
+    ResetSpeculative();
+  }
+  [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
+      const noexcept override {
+    return {};
+  }
+
+  [[nodiscard]] GlimmerSession& session() const { return *session_; }
+  [[nodiscard]] std::size_t position() const noexcept { return position_; }
+  void set_position(std::size_t position) noexcept { position_ = position; }
+
+  // ---- DFlash speculative state (empty unless the runner enabled a draft)
+  [[nodiscard]] bool speculative_enabled() const noexcept { return draft_ != nullptr; }
+  [[nodiscard]] models::glimmer::GlimmerDflashDraftBackend& draft() const { return *draft_; }
+  /// True once the draft holds the prompt's features: decode may run speculative rounds.
+  [[nodiscard]] bool speculative_primed() const noexcept { return spec_primed_; }
+  [[nodiscard]] bool speculative_pending() const noexcept { return spec_pending_; }
+  void set_speculative_pending(bool value) noexcept { spec_pending_ = value; }
+  /// Committed tokens of the sequence (prompt + emitted); when pending, the last one is committed but not yet forwarded.
+  [[nodiscard]] std::vector<std::int32_t>& committed() noexcept { return committed_; }
+  [[nodiscard]] std::size_t feat_width() const noexcept { return feat_width_; }
+  [[nodiscard]] std::uint32_t hidden() const noexcept { return hidden_; }
+
+  void ResetSpeculative() noexcept {
+    spec_primed_ = false;
+    spec_pending_ = false;
+    committed_.clear();
+    feats_.clear();
+    if (draft_ != nullptr) draft_->Reset();
+  }
+
+  /// Stores the rows of one tapped layer's output (host copy of [n][hidden]) into the prompt feature matrix at their
+  /// absolute positions; rows arrive in any layer / chunk order.
+  void StoreTapRows(std::size_t slot, std::uint32_t start, std::uint32_t n, const std::vector<float>& rows) {
+    const std::size_t need = (static_cast<std::size_t>(start) + n) * feat_width_;
+    if (feats_.size() < need) feats_.resize(need, 0.0F);
+    for (std::uint32_t i = 0; i < n; ++i) {
+      std::copy_n(rows.data() + static_cast<std::size_t>(i) * hidden_, hidden_,
+                  feats_.data() + (static_cast<std::size_t>(start) + i) * feat_width_ + slot * hidden_);
+    }
+  }
+  /// Primes the draft with the captured features of the whole prompt; the draft then follows the verified commits.
+  [[nodiscard]] bool PrimeDraft(std::span<const TextRunnerToken> prompt) {
+    if (draft_ == nullptr || feats_.size() != prompt.size() * feat_width_) return false;
+    std::vector<tokenization::TokenId> ids;
+    ids.reserve(prompt.size());
+    committed_.clear();
+    committed_.reserve(prompt.size() + 1024);
+    for (const auto token : prompt) {
+      ids.push_back(static_cast<tokenization::TokenId>(token));
+      committed_.push_back(static_cast<std::int32_t>(token));
+    }
+    speculative::DraftTargetContext ctx;
+    ctx.prompt_tokens = ids;
+    ctx.prompt_hidden_states = feats_;
+    ctx.hidden_size = static_cast<std::uint32_t>(feat_width_);
+    ctx.first_token = ids.back();
+    spec_pending_ = false;
+    spec_primed_ = draft_->PrimeTargetContext(ctx);
+    feats_.clear();
+    feats_.shrink_to_fit();
+    return spec_primed_;
+  }
+
+ private:
+  std::unique_ptr<GlimmerSession> session_;
+  std::size_t position_{0};
+  std::uint32_t hidden_{0};
+  std::size_t feat_width_{0};
+  std::unique_ptr<models::glimmer::GlimmerDflashDraftBackend> draft_;
+  std::vector<std::int32_t> committed_;
+  std::vector<float> feats_;
+  bool spec_primed_{false};
+  bool spec_pending_{false};
+};
+
+class GlimmerTextRunnerSnapshot final : public TextRunnerSnapshot {
+ public:
+  GlimmerTextRunnerSnapshot(std::shared_ptr<GlimmerModel> model, std::unique_ptr<models::glimmer::SessionSnapshot> snapshot,
+                            std::size_t position)
+      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+
+  std::shared_ptr<GlimmerModel> model;
+  std::unique_ptr<models::glimmer::SessionSnapshot> snapshot;
+  std::size_t position;
+};
+
+GlimmerTextRunnerState& RequireGlimmerState(TextRunnerState& state) {
+  auto* glimmer = dynamic_cast<GlimmerTextRunnerState*>(&state);
+  if (glimmer == nullptr) {
+    throw std::logic_error("text runner state is not Glimmer");
+  }
+  return *glimmer;
+}
+
+const GlimmerTextRunnerState& RequireGlimmerState(
+    const TextRunnerState& state) {
+  const auto* glimmer = dynamic_cast<const GlimmerTextRunnerState*>(&state);
+  if (glimmer == nullptr) {
+    throw std::logic_error("text runner state is not Glimmer");
+  }
+  return *glimmer;
+}
+
+class GlimmerTextRunner : public HipTextModelRunner {
+ public:
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
+  }
+  // Batch contract (see TextModelRunner): native DecodeBatch / AdvanceBatch / AdvanceBatchWithPrefillChunk (all
+  // without a shared draft; with one they fall back to serial or refuse); the multi-token merged entry point is an
+  // explicit refusal because the DFlash verify path is per-session.
+  sampling::JsonConstraint::ToolFormat ToolFormat() const override {
+    return sampling::JsonConstraint::ToolFormat::kAtem;
+  }
+
+  GlimmerTextRunner(std::shared_ptr<GlimmerModel> model,
+                    std::uint32_t max_context,
+                    std::shared_ptr<GlimmerTextRunnerState::SharedDraft> shared_draft = nullptr,
+                    std::uint32_t max_draft_tokens = 0)
+      : model_(std::move(model)), max_context_(max_context), shared_draft_(std::move(shared_draft)),
+        max_draft_tokens_(max_draft_tokens) {
+    // Turn-boundary stops from the template: the end-of-turn markers end
+    // generation, while the continuation marker never does on its own.
+    for (const char* marker : {"<|eot|>", "<|eot_id|>"}) {
+      if (const auto id = model_->tokenizer().FindSpecialToken(marker)) {
+        turn_stops_.push_back(static_cast<std::int32_t>(*id));
+      }
+    }
+  }
+
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    return {
+        .model_id = model_->ModelName(),
+        .state_abi = std::string(kGlimmerStateAbi),
+        .max_context = max_context_,
+        .capabilities =
+            TextRunnerCapabilities{
+                .incremental_prefill = true,
+                .snapshot = false,
+                .fork = false,
+                .final_token_advance_required = false,
+                .incremental_text_is_exact = true,
+                .multi_token_decode = shared_draft_ != nullptr,
+                .batched_multi_token_decode = false,
+                .batched_multi_token_decode_max_width = 0,
+                .prefix_reuse = false,
+                .mixed_prefill_decode = shared_draft_ == nullptr,
+            },
+        .persistence = std::nullopt,
+    };
+  }
+
+  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    std::optional<std::size_t> capacity;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+      capacity = free_bytes;
+    }
+    return {
+        .resident_weights_bytes = model_->ResidentBytes(),
+        .state_capacity_bytes = capacity,
+        .per_request_state_bytes = std::nullopt,
+        .temporary_scratch_bytes = std::nullopt,
+        .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
+        .requires_device_runtime_lock = true,
+    };
+  }
+
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
+    std::vector<TextExecutionPlan> plans{
+        {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    for (std::size_t width = 2; width <= 8; ++width) {
+      plans.push_back(
+          {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
+    }
+    return plans;
+  }
+
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        model_->VocabSize(), [this](std::uint32_t id) {
+          const std::int32_t token = static_cast<std::int32_t>(id);
+          const std::int32_t unit[1] = {token};
+          return sampling::ConstraintVocabulary::Piece{
+              model_->Decode(std::span<const std::int32_t>(unit, 1)),
+              model_->IsStopToken(token)};
+        });
+  }
+
+  [[nodiscard]] std::uint32_t VocabularySize() const override {
+    return model_->VocabSize();
+  }
+
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kGlimmer);
+  }
+
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return {"", "", {}};
+  }
+
+  [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override {
+    std::vector<TextRunnerToken> tokens;
+    for (const std::int32_t id : model_->Tokenize(text, /*add_bos=*/true)) {
+      tokens.push_back(static_cast<TextRunnerToken>(id));
+    }
+    return tokens;
+  }
+
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest& request) const override {
+    const auto tools =
+        request.tool_choice == ChatRequest::ToolChoice::kNone
+            ? std::span<const tokenization::ChatTool>{}
+            : std::span<const tokenization::ChatTool>{request.tools};
+    const std::string prompt = GlimmerRenderPrompt(request.messages, tools);
+    if (prompt.empty())
+      return std::nullopt;
+    return Tokenize(prompt);
+  }
+
+  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
+      const ChatRequest&) const override {
+    return TextGenerationBackend::InitialOutputState::kContent;
+  }
+
+  [[nodiscard]] std::string Decode(
+      std::span<const TextRunnerToken> tokens) const override {
+    const auto ids = GlimmerEngineTokens(tokens);
+    return model_->Decode(ids);
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
+    return std::make_unique<GlimmerTextRunnerState>(model_, shared_draft_, max_draft_tokens_);
+  }
+
+  [[nodiscard]] bool IsTurnStopToken(std::int32_t token) const noexcept {
+    if (model_->IsStopToken(token))
+      return true;
+    return std::ranges::find(turn_stops_, token) != turn_stops_.end();
+  }
+
+  [[nodiscard]] std::string DecodeToken(std::int32_t token) const {
+    return model_->Decode(std::span<const std::int32_t>(&token, 1));
+  }
+
+  // Glimmer Sync replays only the delta when the prompt extends the retained
+  // prefix and resynchronizes from zero otherwise, so every prefill step
+  // replays the whole retained prefix through one Sync call.
+  [[nodiscard]] TextPrefillStep Prefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
+    auto& glimmer = RequireGlimmerState(state);
+    if (offset != glimmer.position()) {
+      throw std::logic_error(
+          "Glimmer prefill offset does not match retained state");
+    }
+    if (offset >= prompt.size()) {
+      throw std::logic_error("Glimmer prefill has no remaining input");
+    }
+    const std::size_t consumed =
+        std::min(max_input_tokens, prompt.size() - offset);
+    const std::size_t next_position = offset + consumed;
+    if (next_position > max_context_) {
+      throw std::runtime_error("Glimmer prompt exceeds the served context");
+    }
+    const auto prefix = GlimmerEngineTokens(prompt.first(next_position));
+    std::string error;
+    if (glimmer.speculative_enabled()) {
+      // DFlash: capture the tapped-layer features of every prompt row during the prefill; the draft is primed with
+      // them once the prompt is complete.
+      if (offset == 0) glimmer.ResetSpeculative();
+      const auto tap_ids = glimmer.draft().TargetHiddenLayerIds();
+      GlimmerSession::TapSink sink;
+      sink.layers.assign(tap_ids.begin(), tap_ids.end());
+      std::vector<float> staging;
+      sink.fn = [&](std::uint32_t layer, const float* d_rows, std::uint32_t n, std::uint32_t start) {
+        for (std::size_t slot = 0; slot < sink.layers.size(); ++slot) {
+          if (sink.layers[slot] != layer) continue;
+          staging.resize(static_cast<std::size_t>(n) * glimmer.hidden());
+          if (hipMemcpy(staging.data(), d_rows, staging.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+            throw std::runtime_error("Glimmer DFlash feature capture failed");
+          glimmer.StoreTapRows(slot, start, n, staging);
+        }
+      };
+      if (!glimmer.session().Sync(prefix, &error, &sink)) {
+        glimmer.set_position(0);
+        glimmer.ResetSpeculative();
+        throw std::runtime_error("Glimmer prefill failed: " + error);
+      }
+      if (next_position == prompt.size() && !glimmer.PrimeDraft(prompt.first(next_position))) {
+        // Priming refused (e.g. context too long for the draft): decode stays plain autoregressive.
+        glimmer.ResetSpeculative();
+      }
+    } else if (!glimmer.session().Sync(prefix, &error)) {
+      glimmer.set_position(0);
+      throw std::runtime_error("Glimmer prefill failed: " + error);
+    }
+    glimmer.set_position(next_position);
+    return {
+        .consumed_tokens = consumed,
+        .decode_ready = next_position == prompt.size(),
+    };
+  }
+
+  [[nodiscard]] TextDecodeSelection SelectNext(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    auto& glimmer = RequireGlimmerState(state);
+    if (glimmer.position() >= max_context_)
+      return {.stop = true, .piece = {}};
+    const auto logits = glimmer.session().Logits();
+    if (logits.empty()) {
+      throw std::runtime_error("Glimmer token selection has no logits");
+    }
+    const auto token =
+        static_cast<std::int32_t>(sampler.Sample(logits));
+    if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
+      return {
+          .stop = true,
+          .token = 0,
+          .piece = {},
+      };
+    }
+    return {
+        .stop = false,
+        .token = static_cast<TextRunnerToken>(token),
+        .piece = DecodeToken(token),
+    };
+  }
+
+  void Advance(TextRunnerState& state, TextRunnerToken token) const override {
+    if (token > static_cast<TextRunnerToken>(
+                    std::numeric_limits<std::int32_t>::max())) {
+      throw std::invalid_argument("Glimmer token ID exceeds engine range");
+    }
+    auto& glimmer = RequireGlimmerState(state);
+    std::string error;
+    if (!glimmer.session().Evaluate(static_cast<std::int32_t>(token),
+                                     &error)) {
+      throw std::runtime_error("Glimmer decode failed: " + error);
+    }
+    glimmer.set_position(glimmer.position() + 1);
+  }
+
+  // Batched single-token decode across sessions through the engine's unified
+  // mixed-batch launch. Each lane samples its current frontier on the host,
+  // then every pending token advances in one DecodeBatch; a launch refusal
+  // falls back to the serial base path. (The scheduler only routes here when
+  // the batched multi-token capability is advertised.)
+  // DFlash speculative decode (greedy requests only): each step commits the accepted drafts plus the target's own next
+  // token. The last committed token stays "pending" (committed but not yet forwarded) and anchors the next round, so the
+  // verify batch [pending, drafts...] is the only target forward per round. Any other request (sampling, penalties,
+  // grammar) decodes plainly through the base step.
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(TextRunnerState& state, std::size_t max_tokens,
+                                          sampling::SamplerState& sampler) const override {
+    if (max_tokens == 0) {
+      throw std::invalid_argument("text runner decode step budget must be at least one token");
+    }
+    auto& glimmer = RequireGlimmerState(state);
+    const bool speculate = shared_draft_ != nullptr && glimmer.speculative_enabled() && glimmer.speculative_primed() &&
+                           sampler.config().can_use_unmodified_argmax() && !sampler.ForcedToken().has_value() &&
+                           sampler.config().constraint == nullptr && !sampler.NeedsConstraintMask();
+    if (!speculate) return DecodeSingleStep(state, sampler);
+    TextDecodeStep result;
+    if (glimmer.position() >= max_context_) {
+      result.stop = true;
+      return result;
+    }
+    std::vector<std::int32_t> out;
+    if (!glimmer.speculative_pending()) {
+      // First token: the target's own prediction after the prompt, committed and left pending.
+      out.assign(1, glimmer.session().SampleGreedy());
+    } else {
+      std::string error;
+      const std::uint64_t drafted_before = glimmer.draft().drafted();
+      const std::uint64_t accepted_before = glimmer.draft().accepted();
+      if (!glimmer.session().SpeculativeStep(glimmer.draft(), glimmer.committed(), max_draft_tokens_, &out, &error,
+                                             static_cast<std::uint32_t>(std::min<std::size_t>(max_tokens, 32)))) {
+        throw std::runtime_error("Glimmer speculative decode failed: " + error);
+      }
+      result.draft_rounds = 1;
+      result.draft_tokens = static_cast<std::size_t>(glimmer.draft().drafted() - drafted_before);
+      result.draft_accepted_tokens = static_cast<std::size_t>(glimmer.draft().accepted() - accepted_before);
+    }
+    for (const std::int32_t token : out) {
+      glimmer.committed().push_back(token);
+      if (result.stop) continue;
+      if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
+        result.stop = true;
+        continue;
+      }
+      // NVI contract: never sampler.Accept here; the pool accepts each
+      // published selection exactly once (double Accept corrupts the
+      // repetition penalty window).
+      result.selections.push_back(TextDecodeSelection{
+          .stop = false, .token = static_cast<TextRunnerToken>(token), .piece = DecodeToken(token)});
+    }
+    glimmer.set_speculative_pending(true);
+    glimmer.set_position(glimmer.committed().size());
+    return result;
+  }
+
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const override {
+    if (decodes.size() < 2 || shared_draft_ != nullptr) {
+      return SerialDecodeBatch(decodes);
+    }
+    std::vector<std::int32_t> pending;
+    pending.reserve(decodes.size());
+    std::vector<std::size_t> active;
+    active.reserve(decodes.size());
+    std::vector<TextDecodeStep> steps(decodes.size());
+    for (std::size_t index = 0; index < decodes.size(); ++index) {
+      auto& glimmer = RequireGlimmerState(decodes[index].state.get());
+      if (glimmer.position() >= max_context_) {
+        steps[index] = {.stop = true};
+        continue;
+      }
+      const auto logits = glimmer.session().Logits();
+      if (logits.empty()) {
+        TextDecodeStep failed;
+        failed.failure = std::make_exception_ptr(
+            std::runtime_error("Glimmer batched decode has no logits"));
+        steps[index] = std::move(failed);
+        continue;
+      }
+      const auto token = static_cast<std::int32_t>(
+          decodes[index].sampler.get().Sample(logits));
+      if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
+        steps[index] = {.stop = true};
+        continue;
+      }
+      pending.push_back(token);
+      active.push_back(index);
+    }
+    if (!active.empty()) {
+      std::vector<GlimmerSession::BatchItem> items;
+      items.reserve(active.size());
+      for (std::size_t k = 0; k < active.size(); ++k) {
+        auto& glimmer = RequireGlimmerState(decodes[active[k]].state.get());
+        items.push_back({&glimmer.session(),
+                         std::span<const std::int32_t>(&pending[k], 1)});
+      }
+      std::string error;
+      if (!GlimmerSession::DecodeBatch(items, &error)) {
+        return SerialDecodeBatch(decodes);
+      }
+      for (std::size_t k = 0; k < active.size(); ++k) {
+        const std::size_t lane = active[k];
+        auto& glimmer = RequireGlimmerState(decodes[lane].state.get());
+        glimmer.set_position(glimmer.position() + 1);
+        steps[lane].selections.push_back(TextDecodeSelection{
+            .stop = false,
+            .token = static_cast<TextRunnerToken>(pending[k]),
+            .piece = DecodeToken(pending[k]),
+        });
+      }
+    }
+    return steps;
+  }
+
+  // Plain-token advance for every lane through one layer-synchronous engine pass (StepBatchExact: per-item
+  // arithmetic bit-identical to Advance). The engine validates before mutating, so a refusal reruns serially with
+  // nothing half-applied. A shared draft keeps the serial path (Advance there also feeds the speculative
+  // bookkeeping).
+  void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const override {
+    if (advances.size() < 2 || shared_draft_ != nullptr || advances.size() > kGlimmerMaxBatchLanes) {
+      return SerialAdvanceBatch(advances);
+    }
+    std::vector<std::int32_t> tokens(advances.size());
+    std::vector<GlimmerSession::BatchItem> items;
+    items.reserve(advances.size());
+    for (std::size_t i = 0; i < advances.size(); ++i) {
+      if (advances[i].token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max())) {
+        return SerialAdvanceBatch(advances);  // serial path reports the per-lane error
+      }
+      tokens[i] = static_cast<std::int32_t>(advances[i].token);
+      auto& glimmer = RequireGlimmerState(advances[i].state.get());
+      for (std::size_t j = 0; j < i; ++j) {
+        if (&advances[j].state.get() == &advances[i].state.get()) return SerialAdvanceBatch(advances);
+      }
+      items.push_back({&glimmer.session(), std::span<const std::int32_t>(&tokens[i], 1)});
+    }
+    std::string error;
+    if (!GlimmerSession::StepBatchExact(items, &error)) {
+      return SerialAdvanceBatch(advances);
+    }
+    for (const auto& advance : advances) {
+      auto& glimmer = RequireGlimmerState(advance.state.get());
+      glimmer.set_position(glimmer.position() + 1);
+    }
+  }
+
+  // Merged plain-advance + prefill chunk: the chunk rows ride the same layer-synchronous engine pass as the
+  // single-token advances. Bit-identical to Prefill (Sync of the same delta) followed by AdvanceBatch; the chunk is
+  // capped at the engine's 512-row step, which only matters when the scheduler budget exceeds it (the remainder
+  // goes through the next call). Refuses with nothing mutated for shapes the engine step cannot host.
+  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
+      std::span<const TextRunnerAdvance> advances, std::span<std::exception_ptr> advance_failures,
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt, std::size_t offset,
+      std::size_t max_input_tokens, TextPrefillStep& chunk_step) const override {
+    static const bool trace = std::getenv("MBUFO_GLIMMER_MIXED_TRACE") != nullptr;
+    const auto refuse = [&](const std::string& why) {
+      if (trace) std::fprintf(stderr, "[glimmer-mixed] refused: %s\n", why.c_str());
+      throw MixedBatchRefused(why);
+    };
+    auto& chunk_state = RequireGlimmerState(prefill_state);
+    if (trace) std::fprintf(stderr, "[glimmer-mixed] enter lanes=%zu offset=%zu pos=%zu\n", advances.size(), offset, chunk_state.position());
+    if (shared_draft_ != nullptr || advances.empty() || advances.size() + 1 > kGlimmerMaxBatchLanes ||
+        offset != chunk_state.position() || offset >= prompt.size() || max_input_tokens == 0) {
+      refuse("glimmer mixed batch preconditions unmet");
+    }
+    const std::size_t consumed = std::min({max_input_tokens, prompt.size() - offset, kGlimmerMaxChunkRows});
+    const std::size_t next_position = offset + consumed;
+    if (next_position > max_context_) refuse("glimmer mixed chunk exceeds the served context");
+    std::vector<std::int32_t> tokens(advances.size());
+    std::vector<GlimmerSession::BatchItem> items;
+    items.reserve(advances.size());
+    for (std::size_t i = 0; i < advances.size(); ++i) {
+      if (advances[i].token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max())) {
+        refuse("glimmer mixed token exceeds engine range");
+      }
+      tokens[i] = static_cast<std::int32_t>(advances[i].token);
+      auto* lane = &RequireGlimmerState(advances[i].state.get());
+      if (lane == &chunk_state) refuse("glimmer mixed batch lane is the prefill state");
+      for (std::size_t j = 0; j < i; ++j) {
+        if (&advances[j].state.get() == &advances[i].state.get())
+          refuse("glimmer mixed batch has a duplicate lane");
+      }
+      items.push_back({&lane->session(), std::span<const std::int32_t>(&tokens[i], 1)});
+    }
+    const auto prefix = GlimmerEngineTokens(prompt.first(next_position));
+    GlimmerSession::ChunkItem chunk{&chunk_state.session(), std::span<const std::int32_t>(prefix), offset};
+    std::string error;
+    bool refused = false;
+    if (!GlimmerSession::DecodeBatchWithChunk(items, chunk, &error, &refused)) {
+      if (refused) refuse("glimmer mixed batch refused: " + error);
+      // The engine validated up front, so a failure here is mid-pass: no lane can be trusted to have advanced.
+      chunk_state.set_position(0);
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        advance_failures[i] =
+            std::make_exception_ptr(std::runtime_error("Glimmer mixed advance failed: " + error));
+      }
+      return false;
+    }
+    for (std::size_t i = 0; i < advances.size(); ++i) {
+      advance_failures[i] = nullptr;
+      auto& lane = RequireGlimmerState(advances[i].state.get());
+      lane.set_position(lane.position() + 1);
+    }
+    chunk_state.set_position(next_position);
+    chunk_step = {.consumed_tokens = consumed, .decode_ready = next_position == prompt.size()};
+    if (trace) {
+      std::fprintf(stderr, "[glimmer-mixed] lanes=%zu chunk=%zu offset=%zu\n", advances.size(), consumed, offset);
+    }
+    return true;
+  }
+
+  // The DFlash verify path is per-session (draft rounds are sequential per lane), so it cannot host a chunk.
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
+      std::span<const TextRunnerDecode>, TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
+      std::size_t, TextPrefillStep&) const override {
+    RefuseMixedBatch("glimmer has no merged multi-token decode");
+  }
+
+  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    return SelectNext(state, sampler);
+  }
+
+  [[nodiscard]] std::size_t CheckpointPosition(
+      const TextRunnerState& state) const override {
+    return RequireGlimmerState(state).position();
+  }
+
+ protected:
+  static constexpr std::size_t kGlimmerMaxBatchLanes = 32;   ///< engine mixed-batch block limit
+  static constexpr std::size_t kGlimmerMaxChunkRows = 512;   ///< engine per-step row limit
+  std::shared_ptr<GlimmerModel> model_;
+  std::uint32_t max_context_;
+  std::shared_ptr<GlimmerTextRunnerState::SharedDraft> shared_draft_;  ///< non-null: DFlash speculative decode
+  std::uint32_t max_draft_tokens_{0};
+  // Turn-boundary stops from the template's turn closers.
+  std::vector<std::int32_t> turn_stops_;
+};
+
+// Plain (draft-less) Glimmer sessions: the whole computed state lives in the engine session, so it can be
+// snapshotted and forked. With a DFlash draft the primed draft state lives outside the session, so the draft runner
+// (the base class) stays snapshot-free; ValidateRunner ties the capability flags to this inheritance.
+class GlimmerSnapshotTextRunner final : public GlimmerTextRunner,
+                                         public ISnapshotCapable {
+ public:
+  using GlimmerTextRunner::GlimmerTextRunner;
+
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    auto descriptor = GlimmerTextRunner::Descriptor();
+    descriptor.capabilities.snapshot = true;
+    descriptor.capabilities.fork = true;
+    descriptor.capabilities.prefix_reuse = true;
+    return descriptor;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+
+  // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    const std::size_t bytes = RequireGlimmerState(state).session().SnapshotPayloadBytes();
+    if (bytes == 0) throw std::runtime_error("Glimmer snapshot has no snapshotable state");
+    return bytes;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
+      const TextRunnerState& state) const override {
+    const auto& glimmer = RequireGlimmerState(state);
+    if (glimmer.position() != glimmer.session().Length())
+      throw std::logic_error("Glimmer snapshot position does not match the computed KV length");
+    std::string error;
+    auto snapshot = glimmer.session().SaveSnapshot(&error);
+    if (snapshot == nullptr) throw std::runtime_error("Glimmer snapshot failed: " + error);
+    return std::make_unique<GlimmerTextRunnerSnapshot>(model_, std::move(snapshot), glimmer.session().Length());
+  }
+
+  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
+    const auto* typed = dynamic_cast<const GlimmerTextRunnerSnapshot*>(&snapshot);
+    if (typed == nullptr || typed->model.get() != model_.get() || typed->snapshot == nullptr)
+      throw std::invalid_argument("Glimmer snapshot does not belong to this model");
+    auto& restored = RequireGlimmerState(state);
+    std::string error;
+    restored.ResetSpeculative();
+    if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
+      restored.set_position(0);
+      throw std::runtime_error("Glimmer snapshot restore failed: " + error);
+    }
+    restored.set_position(typed->position);
+  }
+};
+
+constexpr std::string_view kGemma4StateAbi = "gemma4-gfx1151-state-v1";
+
+using Gemma4Model = models::gemma4::Model;
+using Gemma4Session = models::gemma4::Session;
+
+std::vector<std::int32_t> Gemma4EngineTokens(
+    std::span<const TextRunnerToken> tokens) {
+  std::vector<std::int32_t> converted;
+  converted.reserve(tokens.size());
+  for (const TextRunnerToken token : tokens) {
+    if (token > static_cast<TextRunnerToken>(
+                    std::numeric_limits<std::int32_t>::max())) {
+      throw std::invalid_argument("Gemma4 token ID exceeds engine range");
+    }
+    converted.push_back(static_cast<std::int32_t>(token));
+  }
+  return converted;
+}
+
+std::string Gemma4Trim(std::string_view text) {
+  const auto begin = text.find_first_not_of(" \t\r\n");
+  if (begin == std::string_view::npos)
+    return {};
+  const auto end = text.find_last_not_of(" \t\r\n");
+  return std::string(text.substr(begin, end - begin + 1));
+}
+
+std::string Gemma4Quote(std::string_view value) {
+  std::string quoted("<|\"|>");
+  quoted += value;
+  quoted += "<|\"|>";
+  return quoted;
+}
+
+std::string Gemma4Upper(std::string value) {
+  for (char& c : value) {
+    if (c >= 'a' && c <= 'z')
+      c = static_cast<char>(c - 'a' + 'A');
+  }
+  return value;
+}
+
+// Mirror of the template's format_argument macro: strings use the <|"|>
+// quote token, mappings sort keys and leave them unquoted, sequences keep
+// order. Used for tool declarations and for re-rendering stored tool calls.
+std::string Gemma4FormatJson(const json::Value& value) {
+  if (value.is_string())
+    return Gemma4Quote(value.get_str());
+  if (value.is_bool())
+    return value.as_bool() ? "true" : "false";
+  if (value.is_null())
+    return "null";
+  if (value.is_number())
+    return value.dump();
+  if (value.is_array()) {
+    std::string out("[");
+    bool first = true;
+    for (const auto& item : value.items()) {
+      if (!first)
+        out += ",";
+      first = false;
+      out += Gemma4FormatJson(item);
+    }
+    out += "]";
+    return out;
+  }
+  if (value.is_object()) {
+    std::vector<const json::Value::Member*> members;
+    for (const auto& member : value.members())
+      members.push_back(&member);
+    std::sort(members.begin(), members.end(),
+              [](const json::Value::Member* a, const json::Value::Member* b) {
+                return a->first < b->first;
+              });
+    std::string out("{");
+    bool first = true;
+    for (const auto* member : members) {
+      if (!first)
+        out += ",";
+      first = false;
+      out += member->first;
+      out += ":";
+      out += Gemma4FormatJson(member->second);
+    }
+    out += "}";
+    return out;
+  }
+  return value.dump();
+}
+
+std::optional<json::Value> Gemma4TryParseJson(std::string_view text) {
+  try {
+    return json::parse(text);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+// Mirror of the template's format_parameters entry: description, enum, type
+// and nested object shapes. Array item shapes are summarized by their type
+// (the tool ladder only uses flat string/integer/enum properties).
+void Gemma4RenderProperty(const std::string& name, const json::Value& schema,
+                          std::string& out) {
+  out += name;
+  out += ":{";
+  bool first = true;
+  const auto comma = [&] {
+    if (!first)
+      out += ",";
+    first = false;
+  };
+  if (const auto* description = schema.find("description");
+      description != nullptr && description->is_string() &&
+      !description->get_str().empty()) {
+    comma();
+    out += "description:";
+    out += Gemma4Quote(description->get_str());
+  }
+  if (const auto* enumeration = schema.find("enum");
+      enumeration != nullptr && enumeration->is_array() &&
+      !enumeration->empty()) {
+    comma();
+    out += "enum:";
+    out += Gemma4FormatJson(*enumeration);
+  }
+  if (const auto* properties = schema.find("properties");
+      properties != nullptr && properties->is_object() &&
+      !properties->empty()) {
+    comma();
+    out += "properties:{";
+    std::vector<const json::Value::Member*> members;
+    for (const auto& member : properties->members())
+      members.push_back(&member);
+    std::sort(members.begin(), members.end(),
+              [](const json::Value::Member* a, const json::Value::Member* b) {
+                return a->first < b->first;
+              });
+    bool inner_first = true;
+    for (const auto* member : members) {
+      if (!inner_first)
+        out += ",";
+      inner_first = false;
+      Gemma4RenderProperty(member->first, member->second, out);
+    }
+    out += "}";
+  }
+  if (const auto* required = schema.find("required");
+      required != nullptr && required->is_array() && !required->empty()) {
+    comma();
+    out += "required:[";
+    bool required_first = true;
+    for (const auto& item : required->items()) {
+      if (!required_first)
+        out += ",";
+      required_first = false;
+      out += Gemma4Quote(item.is_string() ? item.get_str() : item.dump());
+    }
+    out += "]";
+  }
+  if (const auto* nullable = schema.find("nullable");
+      nullable != nullptr && nullable->is_bool() && nullable->as_bool()) {
+    comma();
+    out += "nullable:true";
+  }
+  if (const auto* type = schema.find("type");
+      type != nullptr && type->is_string() && !type->get_str().empty()) {
+    comma();
+    out += "type:";
+    out += Gemma4Quote(Gemma4Upper(type->get_str()));
+  }
+  out += "}";
+}
+
+// Mirror of the template's format_function_declaration macro (the response
+// declaration has no OpenAI counterpart and is omitted).
+std::string Gemma4RenderTool(const tokenization::ChatTool& tool) {
+  std::string out("<|tool>declaration:");
+  out += tool.name;
+  out += "{description:";
+  out += Gemma4Quote(tool.description);
+  const auto schema = Gemma4TryParseJson(tool.parameters_json);
+  if (schema && schema->is_object() && !schema->empty()) {
+    out += ",parameters:{";
+    bool first = true;
+    if (const auto* properties = schema->find("properties");
+        properties != nullptr && properties->is_object() &&
+        !properties->empty()) {
+      first = false;
+      out += "properties:{";
+      std::vector<const json::Value::Member*> members;
+      for (const auto& member : properties->members())
+        members.push_back(&member);
+      std::sort(members.begin(), members.end(),
+                [](const json::Value::Member* a, const json::Value::Member* b) {
+                  return a->first < b->first;
+                });
+      bool property_first = true;
+      for (const auto* member : members) {
+        if (!property_first)
+          out += ",";
+        property_first = false;
+        Gemma4RenderProperty(member->first, member->second, out);
+      }
+      out += "}";
+    }
+    if (const auto* required = schema->find("required");
+        required != nullptr && required->is_array() && !required->empty()) {
+      if (!first)
+        out += ",";
+      first = false;
+      out += "required:[";
+      bool required_first = true;
+      for (const auto& item : required->items()) {
+        if (!required_first)
+          out += ",";
+        required_first = false;
+        out += Gemma4Quote(item.is_string() ? item.get_str() : item.dump());
+      }
+      out += "]";
+    }
+    if (const auto* type = schema->find("type");
+        type != nullptr && type->is_string() && !type->get_str().empty()) {
+      if (!first)
+        out += ",";
+      out += "type:";
+      out += Gemma4Quote(Gemma4Upper(type->get_str()));
+    }
+    out += "}";
+  }
+  out += "}<tool|>";
+  return out;
+}
+
+// Mirror of the template's strip_thinking macro for replayed assistant text.
+std::string Gemma4StripThinking(std::string_view text) {
+  std::string out;
+  std::size_t cursor = 0;
+  while (cursor <= text.size()) {
+    const auto end = text.find("<channel|>", cursor);
+    const auto part = text.substr(
+        cursor, end == std::string_view::npos ? end : end - cursor);
+    const auto channel = part.find("<|channel>");
+    out += channel == std::string_view::npos ? part : part.substr(0, channel);
+    if (end == std::string_view::npos)
+      break;
+    cursor = end + sizeof("<channel|>") - 1;
+  }
+  return Gemma4Trim(out);
+}
+
+// Canonical Gemma 4 chat framing with enable_thinking=false: a system turn
+// carrying tool declarations, per-role turns, tool calls inline on the
+// assistant turn with forward-scanned tool responses (OpenAI Chat
+// Completions shape, as the template's tool_calls branch does), and the
+// empty-thought generation prompt.
+std::string Gemma4RenderPrompt(
+    std::span<const tokenization::ChatMessage> messages,
+    std::span<const tokenization::ChatTool> tools,
+    bool empty_thought_prompt) {
+  std::string out;
+  std::size_t body_begin = 0;
+  std::string system_text;
+  if (!messages.empty() &&
+      (messages.front().role == tokenization::ChatRole::kSystem ||
+       messages.front().role == tokenization::ChatRole::kDeveloper)) {
+    system_text = Gemma4Trim(messages.front().content +
+                             messages.front().framing_suffix);
+    body_begin = 1;
+  }
+  if (!system_text.empty() || !tools.empty()) {
+    out += "<|turn>system\n";
+    out += system_text;
+    for (const auto& tool : tools)
+      out += Gemma4RenderTool(tool);
+    out += "<turn|>\n";
+  }
+  std::string previous_non_tool_role;
+  for (std::size_t i = body_begin; i < messages.size(); ++i) {
+    const auto& message = messages[i];
+    if (message.role == tokenization::ChatRole::kTool) {
+      // Standalone tool messages (no preceding assistant call) render
+      // nothing, matching the template's tool-only forward scan.
+      continue;
+    }
+    const std::string role =
+        std::string(tokenization::ToString(message.role));
+    const std::string turn_role = role == "assistant" ? "model" : role;
+    const bool continue_model_turn =
+        turn_role == "model" && previous_non_tool_role == "assistant";
+    if (!continue_model_turn) {
+      out += "<|turn>";
+      out += turn_role;
+      out += "\n";
+    }
+    if (message.role == tokenization::ChatRole::kAssistant) {
+      for (const auto& call : message.tool_calls) {
+        out += "<|tool_call>call:";
+        out += call.name;
+        out += "{";
+        bool first = true;
+        for (const auto& argument : call.arguments) {
+          if (!first)
+            out += ",";
+          first = false;
+          out += argument.name;
+          out += ":";
+          out += argument.is_string ? Gemma4Quote(argument.value)
+                                    : argument.value;
+        }
+        out += "}<tool_call|>";
+      }
+      bool saw_tool_response = false;
+      std::size_t next = i + 1;
+      for (; next < messages.size() &&
+             messages[next].role == tokenization::ChatRole::kTool;
+           ++next) {
+        const auto& follow = messages[next];
+        std::string tool_name = follow.name;
+        if (!follow.tool_call_id.empty()) {
+          for (const auto& call : message.tool_calls) {
+            if (call.id == follow.tool_call_id) {
+              tool_name = call.name;
+              break;
+            }
+          }
+        }
+        if (tool_name.empty())
+          tool_name = "unknown";
+        out += "<|tool_response>response:";
+        out += tool_name;
+        out += "{value:";
+        out += Gemma4Quote(Gemma4Trim(follow.content));
+        out += "}<tool_response|>";
+        saw_tool_response = true;
+      }
+      out += Gemma4StripThinking(message.content);
+      if (!message.tool_calls.empty() && !saw_tool_response) {
+        // History ends mid-call: the template opens the tool response the
+        // model would write next instead of closing the turn.
+        out += "<|tool_response>";
+      } else {
+        out += "<turn|>\n";
+      }
+      i = next - 1;
+    } else {
+      out += Gemma4Trim(message.content + message.framing_suffix);
+      out += "<turn|>\n";
+    }
+    previous_non_tool_role = role;
+  }
+  // The empty thought channel belongs to the 12B / 26B-A4B templates only
+  // (see Model::EmptyThoughtGenerationPrompt); E2B / E4B end at the turn open.
+  out += "<|turn>model\n";
+  if (empty_thought_prompt)
+    out += "<|channel>thought\n<channel|>";
+  return out;
+}
+
+
+#endif  // ENGINE_ENABLE_HIP
+}  // namespace
+
+#if defined(ENGINE_ENABLE_HIP)
+
+std::shared_ptr<TextModelRunner> MakeGlimmerRunner(
+    std::shared_ptr<models::glimmer::Model> model, std::uint32_t max_context,
+    const std::shared_ptr<void>& shared_draft, std::uint32_t draft_tokens) {
+  auto shared = std::static_pointer_cast<GlimmerTextRunnerState::SharedDraft>(shared_draft);
+  if (shared == nullptr) {
+    return std::make_shared<GlimmerSnapshotTextRunner>(std::move(model), max_context, std::move(shared), draft_tokens);
+  }
+  return std::make_shared<GlimmerTextRunner>(std::move(model), max_context, std::move(shared), draft_tokens);
+}
+
+#endif
+
+}  // namespace mbufo::server

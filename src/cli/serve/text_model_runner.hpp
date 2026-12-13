@@ -377,6 +377,19 @@ public:
   }
   /// Zero when the vocabulary cannot be enumerated.
   [[nodiscard]] virtual std::uint32_t VocabularySize() const { return 0; }
+  /// Shared Qwen weights for serve-side embedding/rerank features. Null for
+  /// non-Qwen families; the Qwen runner overrides. (Replaces a backend
+  /// dynamic_cast to the concrete Qwen runner.)
+  [[nodiscard]] virtual std::shared_ptr<const void> QwenSharedWeights() const {
+    return nullptr;
+  }
+  /// Rerank bundle: (shared Qwen weights, heap execution-policy copy).
+  /// Empty for non-Qwen families. The backend unwraps it for the reranker
+  /// factory so it never needs the concrete Qwen runner type.
+  [[nodiscard]] virtual std::pair<std::shared_ptr<const void>, std::shared_ptr<const void>>
+  QwenRerankBundle() const {
+    return {nullptr, nullptr};
+  }
   /// A budget for a prompt that opens reasoning, or null when the tags are not
   /// single tokens in this vocabulary.
   [[nodiscard]] std::shared_ptr<const sampling::ReasoningBudget>

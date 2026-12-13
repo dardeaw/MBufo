@@ -475,6 +475,16 @@ add_executable(mbufo
   src/cli/serve/text_model_runner.cpp
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
+  src/cli/serve/runners/runner_common.cpp
+  src/cli/serve/runners/qwen_runner.cpp
+  src/cli/serve/runners/deepseek_runner.cpp
+  src/cli/serve/runners/flash_next_runner.cpp
+  src/cli/serve/runners/gptoss_runner.cpp
+  src/cli/serve/runners/laguna_runner.cpp
+  src/cli/serve/runners/inkling_runner.cpp
+  src/cli/serve/runners/llama_runner.cpp
+  src/cli/serve/runners/glimmer_runner.cpp
+  src/cli/serve/runners/gemma4_runner.cpp
   src/cli/serve/encoder_runners.cpp
   src/cli/serve/model_registry.cpp
   src/cli/serve/model_admin_api.cpp

@@ -1,0 +1,947 @@
+#include "src/cli/serve/runners.hpp"
+#include "src/cli/serve/runners/runner_common.hpp"
+#include "src/cli/serve/inference_backend.hpp"
+
+#include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+#include "src/cli/serve/component_text_cache.hpp"
+#include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/npu_warmup.hpp"
+#include "src/cli/serve/text_generation_scheduler.hpp"
+#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/gguf_identity.hpp"
+#include "src/core/gguf_reader.hpp"
+#include "src/core/json.hpp"
+#include "src/core/pooling_norm.hpp"
+#include "src/core/sampling.hpp"
+#include "src/models/qwen/chat_template.hpp"
+#include "src/models/qwen/control_tokens.hpp"
+#include "src/models/qwen/generator.hpp"
+#include "src/models/qwen/vision/image_cache.hpp"
+
+#if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/committed_backing.hpp"
+#include "src/core/hip/heap_placement.hpp"
+#include "src/core/hip/hip_utils.hpp"
+#include "src/core/hip/host_allocations.hpp"
+#include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
+#include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/gemma4/engine.hpp"
+#include "src/models/glimmer/draft_backend.hpp"
+#include "src/models/glimmer/engine.hpp"
+#include "src/models/gptoss/engine.hpp"
+#include "src/models/llama/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/inkling/engine.hpp"
+#include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen38_flash_next/continuation_adapter.hpp"
+#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
+#include "src/models/qwen38_flash_next/engine_adapter.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/core/engine/moe_contract.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
+#include "src/models/qwen_reranker/engine.hpp"
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#ifdef MBUFO_ENABLE_NPU
+#include "src/core/compute/npu/npu_graph_models.hpp"
+#endif
+#endif
+
+// Process-wide NPU scheduler shared by every dual-capable encoder model.
+// Lazy singleton: created on first NPU-targeted load, never at boot.
+namespace mbufo::server {
+namespace {
+#if defined(ENGINE_ENABLE_HIP)
+using InklingModel = models::inkling::Model;
+using InklingSession = models::inkling::Session;
+constexpr std::string_view kInklingStateAbi = "mbufo.inkling.state.v1";
+
+std::string InklingEffortLevelText(const ReasoningOptions& reasoning) {
+  // Template effort_map: none 0.0, minimal 0.1, low 0.2, medium 0.7,
+  // high 0.9, xhigh 0.99, max 0.99; undefined reasoning_effort means 0.9.
+  // mbufo has no kNone effort ("none"/"off" only flips enabled, which this
+  // template cannot express), so unset renders the 0.9 default.
+  if (reasoning.enabled.has_value() && !*reasoning.enabled) return "0";
+  if (!reasoning.effort.has_value()) return "0.9";
+  switch (*reasoning.effort) {
+    case ReasoningEffort::kMinimal:
+      return "0.1";
+    case ReasoningEffort::kLow:
+      return "0.2";
+    case ReasoningEffort::kMedium:
+      return "0.7";
+    case ReasoningEffort::kHigh:
+      return "0.9";
+    case ReasoningEffort::kXHigh:
+    case ReasoningEffort::kMax:
+      return "0.99";
+  }
+  return "0.9";
+}
+
+json::Value InklingSortedJson(const json::Value& value) {
+  // Jinja tojson(sort_keys=True) spelling at every level; arrays keep order.
+  if (value.is_object()) {
+    auto members = value.members();
+    std::sort(members.begin(), members.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    json::Value out = json::Value::object();
+    for (auto& kv : members) {
+      out.append_member(kv.first, InklingSortedJson(kv.second));
+    }
+    return out;
+  }
+  if (value.is_array()) {
+    json::Value out = json::Value::array();
+    for (const auto& item : value.items()) {
+      out.push_back(InklingSortedJson(item));
+    }
+    return out;
+  }
+  return value;
+}
+
+json::Value InklingToolSpec(const tokenization::ChatTool& tool) {
+  // fn = tool.function ?? tool; type defaults to "function". Keys are emitted
+  // in sorted order with compact separators, matching tojson(sort_keys=True).
+  json::Value params = json::Value::object();
+  if (!tool.parameters_json.empty()) {
+    try {
+      params = InklingSortedJson(json::parse(tool.parameters_json));
+      if (!params.is_object()) params = json::Value::object();
+    } catch (const std::exception&) {
+      params = json::Value::object();
+    }
+  }
+  json::Value spec = json::Value::object();
+  spec.append_member("description", json::Value(tool.description));
+  spec.append_member("name", json::Value(tool.name));
+  spec.append_member("parameters", std::move(params));
+  spec.append_member("type", json::Value("function"));
+  return spec;
+}
+
+std::string InklingToolCallJson(
+    const tokenization::ChatMessage::ToolCall& call) {
+  // `{"name":<name>,"args":{<keys sorted>}}`, values as canonical JSON.
+  std::vector<tokenization::ChatMessage::ToolArgument> args(
+      call.arguments.begin(), call.arguments.end());
+  std::sort(args.begin(), args.end(),
+            [](const auto& a, const auto& b) { return a.name < b.name; });
+  json::Value args_json = json::Value::object();
+  for (const auto& arg : args) {
+    if (arg.is_string) {
+      args_json.append_member(arg.name, json::Value(arg.value));
+    } else {
+      try {
+        args_json.append_member(arg.name, json::parse(arg.value));
+      } catch (const std::exception&) {
+        args_json.append_member(arg.name, json::Value(arg.value));
+      }
+    }
+  }
+  json::Value call_json = json::Value::object();
+  call_json.append_member("name", json::Value(call.name));
+  call_json.append_member("args", std::move(args_json));
+  return call_json.dump();
+}
+
+
+std::optional<std::string> InklingRenderPrompt(const ChatRequest& request) {
+  const auto tools =
+      request.tool_choice == ChatRequest::ToolChoice::kNone
+          ? std::span<const tokenization::ChatTool>{}
+          : std::span<const tokenization::ChatTool>{request.tools};
+  std::string out;
+  if (!tools.empty()) {
+    json::Value specs = json::Value::array();
+    for (const auto& tool : tools) {
+      specs.push_back(InklingToolSpec(tool));
+    }
+    out += "<|message_system|>tool_declare<|content_xml|>";
+    out += specs.dump();
+    out += "<|end_message|>";
+  }
+  const auto& messages = request.messages;
+  const std::string effort_block =
+      std::string("<|message_system|><|content_text|>Thinking effort level: ") +
+      InklingEffortLevelText(request.reasoning) + "<|end_message|>";
+  bool effort_emitted = false;
+  for (const auto& message : messages) {
+    const bool is_system = message.role == tokenization::ChatRole::kSystem ||
+                           message.role == tokenization::ChatRole::kDeveloper;
+    if (!effort_emitted && !is_system) {
+      out += effort_block;
+      effort_emitted = true;
+    }
+    std::string header;
+    switch (message.role) {
+      case tokenization::ChatRole::kSystem:
+      case tokenization::ChatRole::kDeveloper:
+        header = "<|message_system|>";
+        break;
+      case tokenization::ChatRole::kUser:
+        header = "<|message_user|>";
+        break;
+      case tokenization::ChatRole::kAssistant:
+        header = "<|message_model|>";
+        break;
+      case tokenization::ChatRole::kTool:
+        header = "<|message_tool|>";
+        break;
+    }
+    if (message.role == tokenization::ChatRole::kTool) {
+      if (!message.name.empty()) {
+        header += message.name;
+      } else if (!message.tool_call_id.empty()) {
+        for (const auto& prev : messages) {
+          if (prev.role != tokenization::ChatRole::kAssistant) continue;
+          for (const auto& prev_call : prev.tool_calls) {
+            if (prev_call.id == message.tool_call_id &&
+                !prev_call.name.empty()) {
+              header += prev_call.name;
+            }
+          }
+        }
+      }
+    } else if (message.role == tokenization::ChatRole::kAssistant &&
+               !message.name.empty()) {
+      header += message.name;
+    }
+    const bool is_assistant =
+        message.role == tokenization::ChatRole::kAssistant;
+    if (is_assistant && !message.thought.empty()) {
+      out +=
+          header + "<|content_thinking|>" + message.thought + "<|end_message|>";
+    }
+    for (std::size_t img_i = 0; img_i < message.images.size(); ++img_i) {
+      out += header + "<|content_image|>";
+      for (std::uint32_t k = 0;
+           k < models::inkling::VisionEncoder::kMergedTokens; ++k) {
+        out += "<|unused_200054|>";
+      }
+      out += "<|end_message|>";
+    }
+    const std::string content =
+        is_system ? message.content + message.framing_suffix : message.content;
+    if (!content.empty() ||
+        (message.images.empty() &&
+         !(is_assistant &&
+           (!message.tool_calls.empty() || !message.thought.empty())))) {
+      out += header + "<|content_text|>" + content + "<|end_message|>";
+    }
+    if (is_assistant) {
+      for (const auto& call : message.tool_calls) {
+        if (!message.name.empty() && message.name != call.name) {
+          return std::nullopt;
+        }
+        out += std::string("<|message_model|>") + call.name +
+               "<|content_invoke_tool_json|>" + InklingToolCallJson(call) +
+               "<|end_message|>";
+      }
+      out += "<|content_model_end_sampling|>";
+    }
+  }
+  if (!effort_emitted) {
+    out += effort_block;
+  }
+  return out;
+}
+
+void LogInklingTemplateSource(const InklingModel& model) {
+  // The renderer above is a compiled port of the model's chat_template.jinja
+  // (sibling of the weights, also in GGUF `tokenizer.chat_template`); there
+  // is no Jinja runtime to interpret the file, so this only records which
+  // reference copy was found for operators comparing template revisions.
+  std::string source = "compiled-port";
+  if (!model.ModelPath().empty()) {
+    std::error_code ec;
+    const auto sibling = std::filesystem::path(model.ModelPath()).parent_path() /
+                         "chat_template.jinja";
+    if (std::filesystem::exists(sibling, ec)) {
+      source += " file=" + sibling.string();
+    } else {
+      source += " file-missing";
+    }
+  }
+  if (const auto gguf_template = model.GgufChatTemplate()) {
+    source += " gguf_template_bytes=" + std::to_string(gguf_template->size());
+  } else {
+    source += " gguf-template-missing";
+  }
+  Logger::Info("loader", "event=inkling_template source=" + source);
+}
+
+
+class InklingTextRunnerSnapshot final : public TextRunnerSnapshot {
+ public:
+  InklingTextRunnerSnapshot(
+      std::shared_ptr<InklingModel> model,
+      std::unique_ptr<models::inkling::SessionSnapshot> snapshot,
+      std::size_t position)
+      : model(std::move(model)),
+        snapshot(std::move(snapshot)),
+        position(position) {}
+
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept {
+    return snapshot ? snapshot->PayloadBytes() : 0;
+  }
+
+  std::shared_ptr<InklingModel> model;
+  std::unique_ptr<models::inkling::SessionSnapshot> snapshot;
+  std::size_t position{0};
+};
+
+class InklingTextRunnerState final : public TextRunnerState {
+ public:
+  explicit InklingTextRunnerState(const std::shared_ptr<InklingModel>& model) {
+    std::string error;
+    session_ = model->CreateSession(&error);
+    if (session_ == nullptr) {
+      throw std::runtime_error("Failed to create Inkling session: " + error);
+    }
+  }
+  void SetCancellationCheck(const CancellationCheck&) override {}
+  void Invalidate() noexcept override { position_ = 0; }
+  [[nodiscard]] TextRunnerMeasuredResources MeasuredResources() const noexcept override { return {}; }
+  [[nodiscard]] InklingSession& session() const { return *session_; }
+  [[nodiscard]] std::size_t position() const noexcept { return position_; }
+  void set_position(std::size_t position) noexcept { position_ = position; }
+  // Where this request's generated tokens start in the session history
+  // (fixed at the first decode step, reset when the state is leased).
+  [[nodiscard]] bool generation_started() const noexcept { return gen_started_; }
+  [[nodiscard]] std::size_t generation_start() const noexcept { return gen_start_; }
+  void start_generation(std::size_t at) noexcept { gen_start_ = at; gen_started_ = true; }
+  void reset_generation() noexcept { gen_started_ = false; }
+ private:
+  std::unique_ptr<InklingSession> session_;
+  std::size_t position_{0};
+  std::size_t gen_start_{0};
+  bool gen_started_{false};
+};
+
+class InklingTextRunner final : public HipTextModelRunner,
+                                public ISnapshotCapable {
+ public:
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
+  }
+  // Batch contract (see TextModelRunner): DecodeBatch is serial; AdvanceBatch and the merged plain-advance +
+  // prefill chunk are native when the runner has no DSpark draft. Native means one in-order engine pass on one
+  // stream with one host sync: every lane relaunches its own captured decode graph (unchanged arithmetic) and the
+  // chunk runs its unchanged Sync (which still restarts at position 0 on a non-extension prompt, exactly like the
+  // unmixed Prefill). No weight sharing and no concurrency (core scratch is process-wide, single-stream). With a
+  // DSpark draft the session captures draft context per forward, so those runners keep the serial fallbacks.
+  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
+  static constexpr std::size_t kMaxBatchLanes = 16;
+
+  void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const override {
+    if (use_dspark() || advances.size() < 2 || advances.size() > kMaxBatchLanes) return SerialAdvanceBatch(advances);
+    std::vector<InklingSession*> lanes;
+    std::vector<std::int32_t> tokens;
+    for (const auto& advance : advances) {
+      if (advance.token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max()))
+        return SerialAdvanceBatch(advances);
+      lanes.push_back(&dynamic_cast<InklingTextRunnerState&>(advance.state.get()).session());
+      tokens.push_back(static_cast<std::int32_t>(advance.token));
+    }
+    std::string error;
+    bool refused = false;
+    if (!InklingSession::AdvanceBatchWithChunk(lanes, tokens, nullptr, {}, &error, &refused)) {
+      if (refused) return SerialAdvanceBatch(advances);
+      const auto failure = std::make_exception_ptr(std::runtime_error("Inkling batch decode failed: " + error));
+      for (const auto& advance : advances) {
+        if (!advance.failure) std::rethrow_exception(failure);
+        *advance.failure = failure;
+      }
+      return;
+    }
+    for (const auto& advance : advances) {
+      auto& st = dynamic_cast<InklingTextRunnerState&>(advance.state.get());
+      st.set_position(st.position() + 1);
+    }
+  }
+
+  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
+      std::span<const TextRunnerAdvance> advances, std::span<std::exception_ptr> advance_failures,
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt, std::size_t offset,
+      std::size_t max_input_tokens, TextPrefillStep& chunk_step) const override {
+    auto& chunk = dynamic_cast<InklingTextRunnerState&>(prefill_state);
+    if (use_dspark() || advances.empty() || advances.size() > kMaxBatchLanes || offset != chunk.position() ||
+        offset >= prompt.size() || max_input_tokens == 0)
+      throw MixedBatchRefused("inkling mixed batch preconditions unmet");
+    const std::size_t consumed = std::min(max_input_tokens, prompt.size() - offset);
+    const std::size_t next_position = offset + consumed;
+    if (next_position > max_context_) throw MixedBatchRefused("inkling mixed batch prompt exceeds context");
+    std::vector<InklingSession*> lanes;
+    std::vector<std::int32_t> tokens;
+    for (const auto& advance : advances) {
+      if (advance.token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max()))
+        throw MixedBatchRefused("inkling mixed batch token exceeds range");
+      auto& lane = dynamic_cast<InklingTextRunnerState&>(advance.state.get());
+      if (&lane == &chunk) throw MixedBatchRefused("inkling mixed batch lane is the chunk state");
+      lanes.push_back(&lane.session());
+      tokens.push_back(static_cast<std::int32_t>(advance.token));
+    }
+    std::vector<std::int32_t> prefix;
+    prefix.reserve(next_position);
+    for (std::size_t i = 0; i < next_position; ++i) prefix.push_back(static_cast<std::int32_t>(prompt[i]));
+    std::string error;
+    bool refused = false;
+    if (!InklingSession::AdvanceBatchWithChunk(lanes, tokens, &chunk.session(), prefix, &error, &refused)) {
+      if (refused) throw MixedBatchRefused("inkling mixed batch refused cleanly: " + error);
+      chunk.set_position(0);
+      const auto failure = std::make_exception_ptr(std::runtime_error("Inkling mixed advance failed: " + error));
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        if (i < advance_failures.size()) advance_failures[i] = failure;
+      }
+      return false;
+    }
+    for (std::size_t i = 0; i < advances.size(); ++i) {
+      if (i < advance_failures.size()) advance_failures[i] = nullptr;
+      auto& lane = dynamic_cast<InklingTextRunnerState&>(advances[i].state.get());
+      lane.set_position(lane.position() + 1);
+    }
+    chunk.set_position(next_position);
+    if (next_position == prompt.size()) (void)chunk.session().MarkFrontier();
+    chunk_step = {.consumed_tokens = consumed, .decode_ready = next_position == prompt.size()};
+    static const bool trace = std::getenv("MBUFO_INKLING_MIXED_TRACE") != nullptr;
+    if (trace) std::fprintf(stderr, "[inkling-mixed] lanes=%zu chunk=%zu offset=%zu\n", advances.size(), consumed, offset);
+    return true;
+  }
+
+  // No multi-token merged verify pass for Inkling: explicit refusal.
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
+      std::span<const TextRunnerDecode>, TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
+      std::size_t, TextPrefillStep&) const override {
+    RefuseMixedBatch("inkling has no merged multi-token decode");
+  }
+  sampling::JsonConstraint::ToolFormat ToolFormat() const override {
+    return sampling::JsonConstraint::ToolFormat::kInkling;
+  }
+  InklingTextRunner(std::shared_ptr<InklingModel> model, std::uint32_t max_context,
+                    std::string dspark_model_path = {},
+                    std::uint32_t max_draft_tokens = 0)
+      : model_(std::move(model)),
+        max_context_(max_context),
+        dspark_model_path_(std::move(dspark_model_path)),
+        max_draft_tokens_(max_draft_tokens) {
+    LogInklingTemplateSource(*model_);
+    for (const char* marker : {"</assistant>", "\u3008|EOS|\u3009"}) {
+      if (const auto id = model_->tokenizer().FindSpecialToken(marker)) {
+        turn_stops_.push_back(static_cast<std::int32_t>(*id));
+      }
+    }
+    const auto special = [&](const char* name) {
+      const auto id = model_->tokenizer().FindSpecialToken(name);
+      return id ? static_cast<std::int32_t>(*id) : std::int32_t{-1};
+    };
+    tok_end_message_ = special("<|end_message|>");
+    tok_message_model_ = special("<|message_model|>");
+    tok_content_text_ = special("<|content_text|>");
+    tok_thinking_ = special("<|content_thinking|>");
+    tok_invoke_ = special("<|content_invoke_tool_json|>");
+    const char* guard_env = std::getenv("MBUFO_INKLING_GUARD");
+    structure_guard_ = (guard_env == nullptr || guard_env[0] != '0') &&
+                       tok_end_message_ >= 0 && tok_message_model_ >= 0 &&
+                       tok_content_text_ >= 0 && tok_thinking_ >= 0;
+  }
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    return {
+        .model_id = model_->ModelName(),
+        .state_abi = std::string(kInklingStateAbi),
+        .max_context = max_context_,
+        .capabilities =
+            TextRunnerCapabilities{
+                .incremental_prefill = true,
+                .snapshot = true,
+                .fork = true,
+                .final_token_advance_required = false,
+                .incremental_text_is_exact = true,
+                .multi_token_decode = use_dspark(),
+                .batched_multi_token_decode = false,
+                .batched_multi_token_decode_max_width = 0,
+                .prefix_reuse = true,
+                .mixed_prefill_decode = !use_dspark(),
+            },
+        .persistence = std::nullopt,
+    };
+  }
+  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    std::size_t free_bytes = 0, total_bytes = 0;
+    std::optional<std::size_t> capacity;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) capacity = free_bytes;
+    return {
+        .resident_weights_bytes = model_->ResidentBytes(),
+        .state_capacity_bytes = capacity,
+        .per_request_state_bytes = std::nullopt,
+        .temporary_scratch_bytes = std::nullopt,
+        .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
+        .requires_device_runtime_lock = true,
+    };
+  }
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
+    std::vector<TextExecutionPlan> plans{{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    if (!use_dspark()) {
+      for (std::size_t width = 2; width <= 8; ++width) {
+        plans.push_back({.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
+      }
+    }
+    return plans;
+  }
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary> BuildConstraintVocabulary() const override {
+    // Structured output is not advertised for this runner: the scheduler
+    // eagerly calls PrepareConstraintVocabulary() at load time, and building
+    // the vocabulary decodes every token through Model::Decode (full
+    // tokenizer path), which stalls the load for tens of minutes. Returning
+    // null keeps the default "unsupported" contract.
+    return nullptr;
+  }
+  [[nodiscard]] std::uint32_t VocabularySize() const override { return model_->VocabSize(); }
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kInkling);
+  }
+
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override { return {"<|content_thinking|>", "<|end_message|>", {}}; }
+  [[nodiscard]] std::vector<TextRunnerToken> Tokenize(std::string_view text) const override {
+    std::vector<TextRunnerToken> tokens;
+    for (const std::int32_t id : model_->Tokenize(text, true)) {
+      tokens.push_back(static_cast<TextRunnerToken>(id));
+    }
+    return tokens;
+  }
+  struct InklingImageContext final : TextPromptContext {
+    std::vector<InklingSession::ImageInjection> images;
+  };
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(const ChatRequest& request) const override {
+    const auto prompt = InklingRenderPrompt(request);
+    if (!prompt.has_value() || prompt->empty()) return std::nullopt;
+    return Tokenize(*prompt);
+  }
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    const bool has_images = std::ranges::any_of(
+        request.messages, [](const auto& m) { return !m.images.empty(); });
+    const auto tokens = RenderAndTokenize(request);
+    if (!tokens.has_value()) return std::nullopt;
+    if (!has_images) return TextPreparedPrompt{*tokens, {}, 0};
+    if (!model_->HasVision()) {
+      throw std::invalid_argument(
+          "image input requires a matching --mmproj BF16 sidecar");
+    }
+    auto ctx = std::make_shared<InklingImageContext>();
+    const auto img_tok = model_->tokenizer().FindSpecialToken("<|unused_200054|>");
+    if (!img_tok.has_value()) {
+      throw std::runtime_error("missing <|unused_200054|> token in tokenizer");
+    }
+    const TextRunnerToken placeholder = static_cast<TextRunnerToken>(*img_tok);
+    const std::uint32_t kVisTokens =
+        models::inkling::VisionEncoder::kMergedTokens;
+    std::size_t scan = 0;
+    for (const auto& msg : request.messages) {
+      for (const auto& img_bytes : msg.images) {
+        while (scan < tokens->size() && (*tokens)[scan] != placeholder) ++scan;
+        if (scan + kVisTokens > tokens->size()) {
+          throw std::runtime_error("inkling vision placeholder mismatch");
+        }
+        const core::Image decoded = core::DecodeImage(*img_bytes.bytes);
+        InklingSession::ImageInjection inj;
+        inj.offset = static_cast<std::uint32_t>(scan);
+        std::string err;
+        if (!model_->EncodeImage(decoded, &inj.embeds, &err)) {
+          throw std::runtime_error("inkling vision encode failed: " + err);
+        }
+        ctx->images.push_back(std::move(inj));
+        scan += kVisTokens;
+      }
+    }
+    return TextPreparedPrompt{*tokens, std::move(ctx), 0};
+  }
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto& st = dynamic_cast<InklingTextRunnerState&>(state);
+    st.reset_generation();
+    // A retained session that generated beyond its prompt frontier goes back
+    // to the frontier now, so an exact prompt hit decodes from the prompt's
+    // logits and a partial hit prefills from the frontier. The position is
+    // left to the pool: it is 0 on a cold assignment (the cache resets the
+    // state after or before this call) and Prefill / the first decode step
+    // set it from the session.
+    if (st.session().FrontierActive() &&
+        st.session().Length() != st.session().CheckpointLength()) {
+      std::string rewind_error;
+      (void)st.session().RewindToFrontier(&rewind_error);
+    }
+    if (!context) {
+      st.session().SetImageInjections({});
+      return;
+    }
+    const auto* ic = dynamic_cast<const InklingImageContext*>(context.get());
+    if (ic == nullptr) {
+      throw std::invalid_argument("invalid Inkling prompt context");
+    }
+    st.session().SetImageInjections(ic->images);
+  }
+  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(const ChatRequest&) const override {
+    return TextGenerationBackend::InitialOutputState::kContent;
+  }
+  [[nodiscard]] std::string Decode(std::span<const TextRunnerToken> tokens) const override {
+    std::vector<std::int32_t> ids;
+    ids.reserve(tokens.size());
+    for (const auto t : tokens) ids.push_back(static_cast<std::int32_t>(t));
+    return model_->Decode(ids);
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
+    return std::make_unique<InklingTextRunnerState>(model_);
+  }
+  [[nodiscard]] bool IsTurnStopToken(std::int32_t token) const noexcept {
+    if (model_->IsStopToken(token)) return true;
+    return std::ranges::find(turn_stops_, token) != turn_stops_.end();
+  }
+  [[nodiscard]] TextPrefillStep Prefill(TextRunnerState& state,
+                                        std::span<const TextRunnerToken> prompt,
+                                        std::size_t offset,
+                                        std::size_t max_input_tokens) const override {
+    auto& st = dynamic_cast<InklingTextRunnerState&>(state);
+    static const bool reuse_trace = std::getenv("MBUFO_INKLING_REUSE_TRACE") != nullptr;
+    if (reuse_trace) {
+      std::fprintf(stderr,
+                   "[inkling-reuse] prefill session=%p offset=%zu prompt=%zu position=%zu "
+                   "length=%u frontier=%d checkpoint=%u max=%zu\n",
+                   static_cast<const void*>(&st.session()), offset, prompt.size(),
+                   st.position(), st.session().Length(),
+                   st.session().FrontierActive() ? 1 : 0,
+                   st.session().CheckpointLength(), max_input_tokens);
+    }
+    if (offset != st.position()) {
+      // A retained session continues from its prompt frontier: generated
+      // tokens beyond it are discarded and the frontier state restored.
+      std::string rewind_error;
+      if (offset == 0) {
+        // Cold start on a leased state: Sync restarts the stream.
+        st.set_position(0);
+      } else if (st.session().FrontierActive() &&
+                 offset == st.session().CheckpointLength() &&
+                 (st.session().Length() == offset ||
+                  st.session().RewindToFrontier(&rewind_error))) {
+        st.set_position(offset);
+      } else {
+        throw std::logic_error("Inkling prefill offset does not match retained state");
+      }
+    }
+    if (offset >= prompt.size()) {
+      throw std::logic_error("Inkling prefill has no remaining input");
+    }
+    const std::size_t consumed = std::min(max_input_tokens, prompt.size() - offset);
+    const std::size_t next_position = offset + consumed;
+    if (next_position > max_context_) {
+      throw std::runtime_error("Inkling prompt exceeds the served context");
+    }
+    std::vector<std::int32_t> prefix;
+    prefix.reserve(next_position);
+    for (std::size_t i = 0; i < next_position; ++i) {
+      prefix.push_back(static_cast<std::int32_t>(prompt[i]));
+    }
+    std::string err;
+    if (!st.session().Sync(prefix, &err)) {
+      st.set_position(0);
+      throw std::runtime_error("Inkling prefill failed: " + err);
+    }
+    st.set_position(next_position);
+    if (next_position == prompt.size()) (void)st.session().MarkFrontier();
+    return {.consumed_tokens = consumed, .decode_ready = next_position == prompt.size()};
+  }
+  // Message structure without a tool grammar. The model ends a thinking
+  // message with <|end_message|> and must continue with a new
+  // <|message_model|> header; skipping it (seen with --think off and no
+  // tools) leaves it in a degenerate state that emits runs of
+  // <|end_message|>, stray tokens and never the turn end. The tool grammar
+  // enforces this for requests with tools; here the runner forces the header
+  // after a thinking message and ends the turn after a text message.
+  // Generation starts where the session history ends once the prompt is in.
+  static void EnsureGeneration(InklingTextRunnerState& st) {
+    if (!st.generation_started()) {
+      st.start_generation(st.session().Length());
+      st.set_position(st.session().Length());
+    }
+  }
+  enum class Guard { kNone, kForce, kStop, kRestrict };
+  [[nodiscard]] Guard GuardAction(InklingTextRunnerState& st,
+                                  const sampling::SamplerState& sampler,
+                                  std::int32_t* forced = nullptr) const {
+    if (!structure_guard_ || !st.stop_at_eos() ||
+        sampler.config().constraint != nullptr) {
+      return Guard::kNone;
+    }
+    const auto history = st.session().History();
+    const std::size_t start = st.generation_start();
+    const std::size_t n = history.size();
+    // A reply always opens with the assistant header. Sampled requests used to
+    // draw a stray token here and right after it; the first token is forced
+    // and the one after the header is restricted to the two message kinds a
+    // grammar-free reply may start with.
+    if (n == start) {
+      if (forced != nullptr) *forced = tok_message_model_;
+      return Guard::kForce;
+    }
+    if (n < start) return Guard::kNone;
+    if (n == start + 1 && history[n - 1] == tok_message_model_) {
+      return Guard::kRestrict;
+    }
+    // 1 = the message ending at index `end` is a thinking message.
+    const auto thinking_ended = [&](std::size_t end) {
+      for (std::size_t i = end; i-- > start;) {
+        const std::int32_t t = history[i];
+        if (t == tok_thinking_) return true;
+        if (t == tok_content_text_ || t == tok_invoke_) return false;
+      }
+      return false;
+    };
+    const std::int32_t last = history[n - 1];
+    if (last == tok_end_message_) {
+      if (thinking_ended(n - 1)) {
+        if (forced != nullptr) *forced = tok_message_model_;
+        return Guard::kForce;
+      }
+      return Guard::kStop;
+    }
+    // The header that follows a thinking message must open a text message
+    // (no tools can be called without a grammar).
+    if (last == tok_message_model_ && n >= start + 2 &&
+        history[n - 2] == tok_end_message_ && thinking_ended(n - 2)) {
+      if (forced != nullptr) *forced = tok_content_text_;
+      return Guard::kForce;
+    }
+    return Guard::kNone;
+  }
+  [[nodiscard]] TextDecodeSelection SelectNext(TextRunnerState& state,
+                                               sampling::SamplerState& sampler) const override {
+    auto& st = dynamic_cast<InklingTextRunnerState&>(state);
+    EnsureGeneration(st);
+    if (st.position() >= max_context_) return {.stop = true, .piece = {}};
+    std::int32_t forced = -1;
+    switch (GuardAction(st, sampler, &forced)) {
+      case Guard::kForce:
+        return {.stop = false,
+                .token = static_cast<TextRunnerToken>(forced),
+                .piece = model_->Decode(std::span<const std::int32_t>(&forced, 1))};
+      case Guard::kStop:
+        return {.stop = true, .token = 0, .piece = {}};
+      case Guard::kRestrict: {
+        const auto raw = st.session().Logits();
+        if (raw.empty()) throw std::runtime_error("Inkling token selection has no logits");
+        std::vector<float> masked(raw.size(), -std::numeric_limits<float>::infinity());
+        masked[static_cast<std::size_t>(tok_thinking_)] = raw[static_cast<std::size_t>(tok_thinking_)];
+        masked[static_cast<std::size_t>(tok_content_text_)] = raw[static_cast<std::size_t>(tok_content_text_)];
+        const auto choice = static_cast<std::int32_t>(sampler.Sample(masked));
+        return {.stop = false,
+                .token = static_cast<TextRunnerToken>(choice),
+                .piece = model_->Decode(std::span<const std::int32_t>(&choice, 1))};
+      }
+      case Guard::kNone:
+        break;
+    }
+    const auto logits = st.session().Logits();
+    if (logits.empty()) throw std::runtime_error("Inkling token selection has no logits");
+    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    if (st.stop_at_eos() && IsTurnStopToken(token)) {
+      return {.stop = true, .token = 0, .piece = {}};
+    }
+    return {
+        .stop = false,
+        .token = static_cast<TextRunnerToken>(token),
+        .piece = model_->Decode(std::span<const std::int32_t>(&token, 1)),
+    };
+  }
+  void Advance(TextRunnerState& state, TextRunnerToken token) const override {
+    auto& st = dynamic_cast<InklingTextRunnerState&>(state);
+    std::string err;
+    if (!st.session().Evaluate(static_cast<std::int32_t>(token), &err)) {
+      throw std::runtime_error("Inkling decode failed: " + err);
+    }
+    st.set_position(st.position() + 1);
+  }
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    const bool greedy = sampler.config().can_use_unmodified_argmax();
+    if (!use_dspark() || max_tokens <= 1 ||
+        sampler.ForcedToken().has_value() ||
+        sampler.config().constraint != nullptr ||
+        sampler.config().reasoning_budget != nullptr ||
+        sampler.NeedsConstraintMask()) {
+      return DecodeSingleStep(state, sampler);
+    }
+    auto& st = dynamic_cast<InklingTextRunnerState&>(state);
+    EnsureGeneration(st);
+    if (st.position() >= max_context_) return {.stop = true};
+    if (GuardAction(st, sampler) != Guard::kNone) {
+      return DecodeSingleStep(state, sampler);
+    }
+    // Rounds stop committing after a message end so the guard can steer it.
+    const bool guarded = structure_guard_ && st.stop_at_eos() &&
+                         sampler.config().constraint == nullptr;
+    // A round also stops after the assistant header, so the token drawn right
+    // after it goes through the guard's restriction.
+    const std::int32_t guard_boundary[2] = {tok_end_message_, tok_message_model_};
+    const std::span<const std::int32_t> boundary =
+        guarded ? std::span<const std::int32_t>(guard_boundary, 2)
+                : std::span<const std::int32_t>{};
+    const std::uint32_t n_draft = static_cast<std::uint32_t>(
+        std::min<std::size_t>(max_draft_tokens_, max_tokens - 1));
+    std::vector<std::int32_t> block;
+    std::string error;
+    bool round_ok = false;
+    if (greedy) {
+      round_ok = st.session().SpeculativeRound(n_draft, &block, &error, boundary);
+    } else {
+      // Sampled requests: lossless speculative sampling against a working
+      // copy of the sampler; publish only the RNG / deferred residual draw.
+      sampling::SamplerState working = sampler;
+      round_ok = st.session().SpeculativeRoundSampled(n_draft, working, &block,
+                                                      &error, boundary);
+      sampler.CopyDrawStateFrom(working);
+    }
+    if (!round_ok || block.empty()) {
+      throw std::runtime_error("Inkling speculative decode failed: " + error);
+    }
+    TextDecodeStep step;
+    const std::uint32_t drafted = st.session().LastDraftCount();
+    step.draft_rounds = drafted > 0 ? 1 : 0;
+    step.draft_tokens = drafted;
+    step.draft_accepted_tokens = block.size() - 1;
+    bool stop = false;
+    step.selections.reserve(block.size());
+    for (const std::int32_t tok : block) {
+      if (st.stop_at_eos() && IsTurnStopToken(tok)) {
+        stop = true;
+        break;
+      }
+      step.selections.push_back(TextDecodeSelection{
+          .stop = false,
+          .token = static_cast<TextRunnerToken>(tok),
+          .piece = model_->Decode(std::span<const std::int32_t>(&tok, 1)),
+      });
+    }
+    st.set_position(st.position() + step.selections.size());
+    step.stop = stop;
+    return step;
+  }
+  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    return SelectNext(state, sampler);
+  }
+  [[nodiscard]] std::size_t CheckpointPosition(const TextRunnerState& state) const override {
+    return dynamic_cast<const InklingTextRunnerState&>(state).position();
+  }
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    const auto& st = dynamic_cast<const InklingTextRunnerState&>(state);
+    return st.session().SnapshotBytes(static_cast<std::uint32_t>(st.position()));
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
+      const TextRunnerState& state) const override {
+    const auto& st = dynamic_cast<const InklingTextRunnerState&>(state);
+    const auto pos = static_cast<std::uint32_t>(st.position());
+    std::string error;
+    auto snap = st.session().SaveSnapshot(pos, &error);
+    if (!snap) {
+      throw std::runtime_error("Inkling snapshot failed: " + error);
+    }
+    return std::make_unique<InklingTextRunnerSnapshot>(
+        model_, std::move(snap), pos);
+  }
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override {
+    const auto* inkling_snap =
+        dynamic_cast<const InklingTextRunnerSnapshot*>(&snapshot);
+    if (inkling_snap == nullptr || inkling_snap->model != model_ ||
+        !inkling_snap->snapshot) {
+      throw std::invalid_argument(
+          "Inkling snapshot does not belong to this model");
+    }
+    auto& st = dynamic_cast<InklingTextRunnerState&>(state);
+    st.reset_generation();
+    std::string error;
+    if (!st.session().RestoreSnapshot(*inkling_snap->snapshot, &error)) {
+      throw std::runtime_error("Inkling snapshot restore failed: " + error);
+    }
+    st.set_position(inkling_snap->position);
+  }
+ private:
+  std::int32_t tok_end_message_{-1};
+  std::int32_t tok_message_model_{-1};
+  std::int32_t tok_content_text_{-1};
+  std::int32_t tok_thinking_{-1};
+  std::int32_t tok_invoke_{-1};
+  bool structure_guard_{false};
+  [[nodiscard]] bool use_dspark() const noexcept {
+    return !dspark_model_path_.empty() && max_draft_tokens_ > 0 &&
+           model_->HasDspark();
+  }
+  std::shared_ptr<InklingModel> model_;
+  std::uint32_t max_context_{0};
+  std::string dspark_model_path_;
+  std::uint32_t max_draft_tokens_{0};
+  std::vector<std::int32_t> turn_stops_;
+};
+
+
+#endif  // ENGINE_ENABLE_HIP
+}  // namespace
+
+#if defined(ENGINE_ENABLE_HIP)
+
+std::shared_ptr<TextModelRunner> MakeInklingRunner(
+    std::shared_ptr<models::inkling::Model> model, std::uint32_t max_context,
+    std::string dspark_model_path, std::uint32_t max_draft_tokens) {
+  return std::make_shared<InklingTextRunner>(std::move(model), max_context,
+                                             std::move(dspark_model_path), max_draft_tokens);
+}
+
+#endif
+
+}  // namespace mbufo::server
