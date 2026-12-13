@@ -1,8 +1,8 @@
+#include <unistd.h>
+
+#include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
-#include "src/cli/serve/inference_backend.hpp"
-
-#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -45,39 +45,39 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/llama/engine.hpp"
-#include "src/models/laguna/engine.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
-#include "src/models/bge_m3/engine.hpp"
-#include "src/models/embeddinggemma2/engine.hpp"
-#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
-#include "src/cli/serve/encoder_runner.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/compute/npu/npu_lane.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
@@ -108,7 +108,8 @@ std::vector<std::int32_t> GptOssEngineTokens(
 }
 
 std::string GptOssReasoningEffort(const ChatRequest& request) {
-  if (!request.reasoning.effort) return "medium";
+  if (!request.reasoning.effort)
+    return "medium";
   switch (*request.reasoning.effort) {
     case ReasoningEffort::kMinimal:
     case ReasoningEffort::kLow:
@@ -134,9 +135,11 @@ std::string GptOssCurrentDate() {
   std::string out = std::to_string(date.tm_year + 1900) + "-";
   const int mon = date.tm_mon + 1;
   const int mday = date.tm_mday;
-  if (mon < 10) out += "0";
+  if (mon < 10)
+    out += "0";
   out += std::to_string(mon) + "-";
-  if (mday < 10) out += "0";
+  if (mday < 10)
+    out += "0";
   out += std::to_string(mday);
   return out;
 }
@@ -155,10 +158,9 @@ std::string GptOssToolDefs(std::span<const tokenization::ChatTool> tools) {
       "Available functions:\n";
   for (const auto& tool : tools) {
     out += "- " + tool.name + ": " + tool.description + "\n  Parameters: ";
-    const json::Value params =
-        tool.parameters_json.empty()
-            ? json::Value::object()
-            : json::parse(tool.parameters_json);
+    const json::Value params = tool.parameters_json.empty()
+                                   ? json::Value::object()
+                                   : json::parse(tool.parameters_json);
     out += params.dump() + "\n";
   }
   return out;
@@ -192,8 +194,7 @@ std::string GptOssRenderPrompt(const ChatRequest& request) {
   if (!messages.empty() &&
       (messages.front().role == tokenization::ChatRole::kSystem ||
        messages.front().role == tokenization::ChatRole::kDeveloper)) {
-    developer_text =
-        messages.front().content + messages.front().framing_suffix;
+    developer_text = messages.front().content + messages.front().framing_suffix;
     body_begin = 1;
   }
   std::string out = "<|start|>system<|message|>";
@@ -203,8 +204,9 @@ std::string GptOssRenderPrompt(const ChatRequest& request) {
   out += GptOssCurrentDate();
   out += "\n\nReasoning: ";
   out += GptOssReasoningEffort(request);
-  out += "\n\n# Valid channels: analysis, commentary, final. "
-         "Channel must be included for every message.<|end|>";
+  out +=
+      "\n\n# Valid channels: analysis, commentary, final. "
+      "Channel must be included for every message.<|end|>";
   if (!developer_text.empty() || !tools.empty()) {
     out += "<|start|>developer<|message|>";
     if (!developer_text.empty()) {
@@ -212,7 +214,8 @@ std::string GptOssRenderPrompt(const ChatRequest& request) {
       out += developer_text;
     }
     if (!tools.empty()) {
-      if (!developer_text.empty()) out += "\n\n";
+      if (!developer_text.empty())
+        out += "\n\n";
       out += GptOssToolDefs(tools);
     }
     out += "<|end|>";
@@ -236,8 +239,8 @@ std::string GptOssRenderPrompt(const ChatRequest& request) {
       if (tool_name.empty())
         tool_name = "unknown";
       out += "<|start|>functions." + tool_name +
-             " to=assistant<|channel|>commentary<|message|>" +
-             message.content + "<|end|>";
+             " to=assistant<|channel|>commentary<|message|>" + message.content +
+             "<|end|>";
       continue;
     }
     if (message.role == tokenization::ChatRole::kAssistant) {
@@ -247,8 +250,8 @@ std::string GptOssRenderPrompt(const ChatRequest& request) {
       }
       for (const auto& call : message.tool_calls) {
         out += "<|channel|>commentary to=functions." + call.name +
-               "<|constrain|>json<|message|>" +
-               GptOssArgsJson(call.arguments) + "<|call|>";
+               "<|constrain|>json<|message|>" + GptOssArgsJson(call.arguments) +
+               "<|call|>";
       }
       if (!message.content.empty()) {
         out += "<|channel|>final<|message|>" + message.content;
@@ -263,7 +266,7 @@ std::string GptOssRenderPrompt(const ChatRequest& request) {
 }
 
 class GptOssTextRunnerState final : public TextRunnerState {
- public:
+public:
   explicit GptOssTextRunnerState(const std::shared_ptr<GptOssModel>& model) {
     std::string error;
     session_ = model->CreateSession(&error);
@@ -283,18 +286,24 @@ class GptOssTextRunnerState final : public TextRunnerState {
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
 
- private:
+private:
   std::unique_ptr<GptOssSession> session_;
   std::size_t position_{0};
 };
 
 class GptOssTextRunnerSnapshot final : public TextRunnerSnapshot {
- public:
-  GptOssTextRunnerSnapshot(std::shared_ptr<GptOssModel> model, std::unique_ptr<models::gptoss::SessionSnapshot> snapshot,
-                           std::size_t position)
-      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+public:
+  GptOssTextRunnerSnapshot(
+      std::shared_ptr<GptOssModel> model,
+      std::unique_ptr<models::gptoss::SessionSnapshot> snapshot,
+      std::size_t position)
+      : model(std::move(model)),
+        snapshot(std::move(snapshot)),
+        position(position) {}
 
-  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
+    return snapshot == nullptr ? 0 : snapshot->SizeBytes();
+  }
 
   std::shared_ptr<GptOssModel> model;
   std::unique_ptr<models::gptoss::SessionSnapshot> snapshot;
@@ -319,7 +328,7 @@ const GptOssTextRunnerState& RequireGptOssState(const TextRunnerState& state) {
 
 class GptOssTextRunner final : public HipTextModelRunner,
                                public ISnapshotCapable {
- public:
+public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
@@ -331,8 +340,10 @@ class GptOssTextRunner final : public HipTextModelRunner,
 
   // Plain advance of every lane in one layer-synchronous engine pass. The
   // engine validates before touching state, so a refusal reruns serially.
-  void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2) return SerialAdvanceBatch(advances);
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    if (advances.size() < 2)
+      return SerialAdvanceBatch(advances);
     std::vector<GptOssSession*> lanes;
     std::vector<std::int32_t> tokens;
     lanes.reserve(advances.size());
@@ -340,7 +351,8 @@ class GptOssTextRunner final : public HipTextModelRunner,
     for (const auto& advance : advances) {
       if (advance.token > static_cast<TextRunnerToken>(
                               std::numeric_limits<std::int32_t>::max()))
-        return SerialAdvanceBatch(advances);  // serial path reports the lane error
+        return SerialAdvanceBatch(
+            advances);  // serial path reports the lane error
       lanes.push_back(&RequireGptOssState(advance.state.get()).session());
       tokens.push_back(static_cast<std::int32_t>(advance.token));
     }
@@ -368,9 +380,9 @@ class GptOssTextRunner final : public HipTextModelRunner,
     if (advances.empty() || offset != chunk.position() ||
         offset >= prompt.size() || max_input_tokens == 0)
       throw MixedBatchRefused("gptoss mixed batch preconditions unmet");
-    const std::size_t consumed = std::min<std::size_t>(
-        {max_input_tokens, prompt.size() - offset,
-         GptOssSession::MixedChunkEnd(offset) - offset});
+    const std::size_t consumed =
+        std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
+                               GptOssSession::MixedChunkEnd(offset) - offset});
     const std::size_t next_position = offset + consumed;
     if (next_position > max_context_)
       throw MixedBatchRefused("gptoss mixed batch prompt exceeds context");
@@ -395,14 +407,16 @@ class GptOssTextRunner final : public HipTextModelRunner,
       throw MixedBatchRefused("gptoss mixed batch refused cleanly: " + error);
     }
     for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (i < advance_failures.size()) advance_failures[i] = nullptr;
+      if (i < advance_failures.size())
+        advance_failures[i] = nullptr;
       auto& lane = RequireGptOssState(advances[i].state.get());
       lane.set_position(lane.position() + 1);
     }
     chunk.set_position(next_position);
     chunk_step = {.consumed_tokens = consumed,
                   .decode_ready = next_position == prompt.size()};
-    static const bool trace = std::getenv("MBUFO_GPTOSS_MIXED_TRACE") != nullptr;
+    static const bool trace =
+        std::getenv("MBUFO_GPTOSS_MIXED_TRACE") != nullptr;
     if (trace)
       std::fprintf(stderr, "[gptoss-mixed] lanes=%zu chunk=%zu offset=%zu\n",
                    advances.size(), consumed, offset);
@@ -566,12 +580,16 @@ class GptOssTextRunner final : public HipTextModelRunner,
     if (next_position > max_context_) {
       throw std::runtime_error("GPT-OSS prompt exceeds the served context");
     }
-    // Incremental on the engine's canonical grid: forward only up to the last grid boundary at or before the consumed
-    // position (everything once the prompt is complete) on top of the retained rows, so the pieces never depend on the
-    // scheduler's budget slicing and a restored snapshot is continued instead of recomputed.
-    const std::size_t computed_from = offset == 0 ? 0 : gptoss.session().Length();
+    // Incremental on the engine's canonical grid: forward only up to the last
+    // grid boundary at or before the consumed position (everything once the
+    // prompt is complete) on top of the retained rows, so the pieces never
+    // depend on the scheduler's budget slicing and a restored snapshot is
+    // continued instead of recomputed.
+    const std::size_t computed_from =
+        offset == 0 ? 0 : gptoss.session().Length();
     const std::size_t computed_to =
-        std::max(computed_from, std::size_t{GptOssSession::PrefillTarget(next_position, prompt.size())});
+        std::max(computed_from, std::size_t{GptOssSession::PrefillTarget(
+                                    next_position, prompt.size())});
     if (computed_to > computed_from) {
       const auto prefix = GptOssEngineTokens(prompt.first(computed_to));
       std::string error;
@@ -596,8 +614,7 @@ class GptOssTextRunner final : public HipTextModelRunner,
     if (logits.empty()) {
       throw std::runtime_error("GPT-OSS token selection has no logits");
     }
-    const auto token =
-        static_cast<std::int32_t>(sampler.Sample(logits));
+    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
     if (gptoss.stop_at_eos() && IsTurnStopToken(token)) {
       return {
           .stop = true,
@@ -619,8 +636,7 @@ class GptOssTextRunner final : public HipTextModelRunner,
     }
     auto& gptoss = RequireGptOssState(state);
     std::string error;
-    if (!gptoss.session().Evaluate(static_cast<std::int32_t>(token),
-                                    &error)) {
+    if (!gptoss.session().Evaluate(static_cast<std::int32_t>(token), &error)) {
       throw std::runtime_error("GPT-OSS decode failed: " + error);
     }
     gptoss.set_position(gptoss.position() + 1);
@@ -631,7 +647,8 @@ class GptOssTextRunner final : public HipTextModelRunner,
     return SelectNext(state, sampler);
   }
 
-  // The frontier the engine has actually computed (a pending prefill tail leaves position() ahead of Length()).
+  // The frontier the engine has actually computed (a pending prefill tail
+  // leaves position() ahead of Length()).
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     const auto& gptoss = RequireGptOssState(state);
@@ -640,8 +657,10 @@ class GptOssTextRunner final : public HipTextModelRunner,
 
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override {
-    const std::size_t bytes = RequireGptOssState(state).session().SnapshotPayloadBytes();
-    if (bytes == 0) throw std::runtime_error("GPT-OSS snapshot has no computed state");
+    const std::size_t bytes =
+        RequireGptOssState(state).session().SnapshotPayloadBytes();
+    if (bytes == 0)
+      throw std::runtime_error("GPT-OSS snapshot has no computed state");
     return bytes;
   }
 
@@ -655,17 +674,24 @@ class GptOssTextRunner final : public HipTextModelRunner,
       const TextRunnerState& state) const override {
     const auto& gptoss = RequireGptOssState(state);
     if (CheckpointPosition(state) != gptoss.session().Length())
-      throw std::logic_error("GPT-OSS snapshot position does not match the computed KV length");
+      throw std::logic_error(
+          "GPT-OSS snapshot position does not match the computed KV length");
     std::string error;
     auto snapshot = gptoss.session().SaveSnapshot(&error);
-    if (snapshot == nullptr) throw std::runtime_error("GPT-OSS snapshot failed: " + error);
-    return std::make_unique<GptOssTextRunnerSnapshot>(model_, std::move(snapshot), gptoss.session().Length());
+    if (snapshot == nullptr)
+      throw std::runtime_error("GPT-OSS snapshot failed: " + error);
+    return std::make_unique<GptOssTextRunnerSnapshot>(
+        model_, std::move(snapshot), gptoss.session().Length());
   }
 
-  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
-    const auto* typed = dynamic_cast<const GptOssTextRunnerSnapshot*>(&snapshot);
-    if (typed == nullptr || typed->model.get() != model_.get() || typed->snapshot == nullptr)
-      throw std::invalid_argument("GPT-OSS snapshot does not belong to this model");
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override {
+    const auto* typed =
+        dynamic_cast<const GptOssTextRunnerSnapshot*>(&snapshot);
+    if (typed == nullptr || typed->model.get() != model_.get() ||
+        typed->snapshot == nullptr)
+      throw std::invalid_argument(
+          "GPT-OSS snapshot does not belong to this model");
     auto& restored = RequireGptOssState(state);
     std::string error;
     if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
@@ -675,7 +701,7 @@ class GptOssTextRunner final : public HipTextModelRunner,
     restored.set_position(typed->position);
   }
 
- private:
+private:
   std::shared_ptr<GptOssModel> model_;
   std::uint32_t max_context_{0};
   std::vector<std::int32_t> turn_stops_;
@@ -721,10 +747,9 @@ std::string LlamaToolDefs(std::span<const tokenization::ChatTool> tools) {
   std::string out;
   for (const auto& tool : tools) {
     out += "{\"name\": " + json::Value(tool.name).dump();
-    const json::Value params =
-        tool.parameters_json.empty()
-            ? json::Value::object()
-            : json::parse(tool.parameters_json);
+    const json::Value params = tool.parameters_json.empty()
+                                   ? json::Value::object()
+                                   : json::parse(tool.parameters_json);
     out += ", \"parameters\": " + params.dump() + "}\n";
   }
   return out;
@@ -785,7 +810,8 @@ std::string LlamaRenderPrompt(const ChatRequest& request) {
         // Canonical custom-tool history: the JSON call only.
         bool first_call = true;
         for (const auto& call : message.tool_calls) {
-          if (!first_call) out += "\n";
+          if (!first_call)
+            out += "\n";
           first_call = false;
           out += "{\"name\": " + json::Value(call.name).dump();
           out += ", \"parameters\": " + LlamaArgsJson(call.arguments) + "}";
@@ -802,8 +828,9 @@ std::string LlamaRenderPrompt(const ChatRequest& request) {
     out += "<|start_header_id|>user<|end_header_id|>\n\n";
     if (!tools_prepended) {
       tools_prepended = true;
-      out += "Given these functions, answer with a JSON call "
-             "{\"name\": NAME, \"parameters\": ARGS}:\n";
+      out +=
+          "Given these functions, answer with a JSON call "
+          "{\"name\": NAME, \"parameters\": ARGS}:\n";
       out += LlamaToolDefs(tools);
       out += "\n";
     }
@@ -813,8 +840,9 @@ std::string LlamaRenderPrompt(const ChatRequest& request) {
   if (!tools_prepended) {
     // No user turn carries the tool block; attach it before generation.
     out += "<|start_header_id|>user<|end_header_id|>\n\n";
-    out += "Given these functions, answer with a JSON call "
-           "{\"name\": NAME, \"parameters\": ARGS}:\n";
+    out +=
+        "Given these functions, answer with a JSON call "
+        "{\"name\": NAME, \"parameters\": ARGS}:\n";
     out += LlamaToolDefs(tools);
     out += "<|eot_id|>";
   }
@@ -845,18 +873,20 @@ std::string LagunaRenderPrompt(const ChatRequest& request) {
       out += "<system>" + msg.content;
       if (!rendered_tools && !tools.empty()) {
         rendered_tools = true;
-        out += "\n\n### Tools\n\n"
-               "You may call functions to assist with the user query.\n"
-               "All available function signatures are listed below:\n"
-               "<available_tools>\n";
+        out +=
+            "\n\n### Tools\n\n"
+            "You may call functions to assist with the user query.\n"
+            "All available function signatures are listed below:\n"
+            "<available_tools>\n";
         for (const auto& tool : tools) {
           if (!tool.definition_json.empty()) {
             out += tool.definition_json + "\n";
           } else {
-            out += "{\"type\":\"function\",\"function\":{\"name\":\"" +
-                   tool.name + "\",\"parameters\":" +
-                   (tool.parameters_json.empty() ? "{}" : tool.parameters_json) +
-                   "}}\n";
+            out +=
+                "{\"type\":\"function\",\"function\":{\"name\":\"" + tool.name +
+                "\",\"parameters\":" +
+                (tool.parameters_json.empty() ? "{}" : tool.parameters_json) +
+                "}}\n";
           }
         }
         out += "</available_tools>";
@@ -880,7 +910,6 @@ std::string LagunaRenderPrompt(const ChatRequest& request) {
   out += enable_thinking ? "<think>" : "</think>";
   return out;
 }
-
 
 #endif  // ENGINE_ENABLE_HIP
 }  // namespace

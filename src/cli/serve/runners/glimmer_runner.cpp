@@ -1,8 +1,8 @@
+#include <unistd.h>
+
+#include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
-#include "src/cli/serve/inference_backend.hpp"
-
-#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -45,39 +45,39 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/llama/engine.hpp"
-#include "src/models/laguna/engine.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
-#include "src/models/bge_m3/engine.hpp"
-#include "src/models/embeddinggemma2/engine.hpp"
-#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
-#include "src/cli/serve/encoder_runner.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/compute/npu/npu_lane.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
@@ -106,7 +106,6 @@ std::vector<std::int32_t> GlimmerEngineTokens(
   }
   return converted;
 }
-
 
 // Tool namespace of first appearance, mirroring the template's namespace
 // grouping for the metadata block and the recipient list.
@@ -159,7 +158,9 @@ std::string GlimmerToolDefs(std::span<const tokenization::ChatTool> tools) {
     out += ", \"parameters\": " + params.dump() + "}";
   }
   out += "Example:\nto=example_tool_name.example_function_name\n\n";
-  out += "<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n";
+  out +=
+      "<atem:function_calls>\n<atem:invoke "
+      "name=\"example_tool_name.example_function_name\">\n";
   GlimmerAppendParam(out, "example_parameter_1", "value_1");
   GlimmerAppendParam(out, "example_parameter_2", "line one\nline two");
   out += "\n</atem:invoke>\n</atem:function_calls>";
@@ -204,7 +205,8 @@ std::string GlimmerRenderPrompt(
     system_text = messages.front().content + messages.front().framing_suffix;
     body_begin = 1;
   } else {
-    system_text = "You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.";
+    system_text =
+        "You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.";
   }
   out += "<|start|>system<|message|>" + system_text;
   out += "\n\nReasoning strength: low.";
@@ -230,9 +232,10 @@ std::string GlimmerRenderPrompt(
       }
       if (tool_name.empty())
         tool_name = "unknown";
-    out += "<|start|>tool " + tool_name + "<|message|>" + std::string("<") + "tool_output" + " " + "name" + '=' + '"';
+      out += "<|start|>tool " + tool_name + "<|message|>" + std::string("<") +
+             "tool_output" + " " + "name" + '=' + '"';
       out += tool_name;
-    out += "\">\n" + message.content + "\n</tool_output><|eot|>";
+      out += "\">\n" + message.content + "\n</tool_output><|eot|>";
       continue;
     }
     if (message.role == tokenization::ChatRole::kAssistant) {
@@ -267,16 +270,17 @@ std::string GlimmerRenderPrompt(
   return out;
 }
 
-
 class GlimmerTextRunnerState final : public TextRunnerState {
- public:
+public:
   using SharedDraft = models::glimmer::GlimmerDflashDraftBackend::SharedDraft;
 
-  /// `shared_draft` (nullable) enables DFlash speculative decoding: the state owns a draft session bound to the shared
-  /// draft weights and the target session captures the tapped-layer features the draft consumes.
-  explicit GlimmerTextRunnerState(const std::shared_ptr<GlimmerModel>& model,
-                                  const std::shared_ptr<SharedDraft>& shared_draft = nullptr,
-                                  std::uint32_t max_draft_tokens = 0)
+  /// `shared_draft` (nullable) enables DFlash speculative decoding: the state
+  /// owns a draft session bound to the shared draft weights and the target
+  /// session captures the tapped-layer features the draft consumes.
+  explicit GlimmerTextRunnerState(
+      const std::shared_ptr<GlimmerModel>& model,
+      const std::shared_ptr<SharedDraft>& shared_draft = nullptr,
+      std::uint32_t max_draft_tokens = 0)
       : hidden_(model->weights().config.hidden_size) {
     std::string error;
     session_ = model->CreateSession(&error);
@@ -284,12 +288,15 @@ class GlimmerTextRunnerState final : public TextRunnerState {
       throw std::runtime_error("Failed to create Glimmer session: " + error);
     }
     if (shared_draft != nullptr) {
-      draft_ = models::glimmer::GlimmerDflashDraftBackend::CreateFromShared(shared_draft, max_draft_tokens, &error);
+      draft_ = models::glimmer::GlimmerDflashDraftBackend::CreateFromShared(
+          shared_draft, max_draft_tokens, &error);
       if (draft_ == nullptr) {
-        throw std::runtime_error("Failed to create Glimmer DFlash draft session: " + error);
+        throw std::runtime_error(
+            "Failed to create Glimmer DFlash draft session: " + error);
       }
       if (!session_->EnableDraftTaps(draft_->TargetHiddenLayerIds(), &error)) {
-        throw std::runtime_error("Failed to enable Glimmer draft taps: " + error);
+        throw std::runtime_error("Failed to enable Glimmer draft taps: " +
+                                 error);
       }
       feat_width_ = draft_->TargetHiddenLayerIds().size() * hidden_;
     }
@@ -310,14 +317,26 @@ class GlimmerTextRunnerState final : public TextRunnerState {
   void set_position(std::size_t position) noexcept { position_ = position; }
 
   // ---- DFlash speculative state (empty unless the runner enabled a draft)
-  [[nodiscard]] bool speculative_enabled() const noexcept { return draft_ != nullptr; }
-  [[nodiscard]] models::glimmer::GlimmerDflashDraftBackend& draft() const { return *draft_; }
-  /// True once the draft holds the prompt's features: decode may run speculative rounds.
-  [[nodiscard]] bool speculative_primed() const noexcept { return spec_primed_; }
-  [[nodiscard]] bool speculative_pending() const noexcept { return spec_pending_; }
+  [[nodiscard]] bool speculative_enabled() const noexcept {
+    return draft_ != nullptr;
+  }
+  [[nodiscard]] models::glimmer::GlimmerDflashDraftBackend& draft() const {
+    return *draft_;
+  }
+  /// True once the draft holds the prompt's features: decode may run
+  /// speculative rounds.
+  [[nodiscard]] bool speculative_primed() const noexcept {
+    return spec_primed_;
+  }
+  [[nodiscard]] bool speculative_pending() const noexcept {
+    return spec_pending_;
+  }
   void set_speculative_pending(bool value) noexcept { spec_pending_ = value; }
-  /// Committed tokens of the sequence (prompt + emitted); when pending, the last one is committed but not yet forwarded.
-  [[nodiscard]] std::vector<std::int32_t>& committed() noexcept { return committed_; }
+  /// Committed tokens of the sequence (prompt + emitted); when pending, the
+  /// last one is committed but not yet forwarded.
+  [[nodiscard]] std::vector<std::int32_t>& committed() noexcept {
+    return committed_;
+  }
   [[nodiscard]] std::size_t feat_width() const noexcept { return feat_width_; }
   [[nodiscard]] std::uint32_t hidden() const noexcept { return hidden_; }
 
@@ -326,22 +345,31 @@ class GlimmerTextRunnerState final : public TextRunnerState {
     spec_pending_ = false;
     committed_.clear();
     feats_.clear();
-    if (draft_ != nullptr) draft_->Reset();
+    if (draft_ != nullptr)
+      draft_->Reset();
   }
 
-  /// Stores the rows of one tapped layer's output (host copy of [n][hidden]) into the prompt feature matrix at their
-  /// absolute positions; rows arrive in any layer / chunk order.
-  void StoreTapRows(std::size_t slot, std::uint32_t start, std::uint32_t n, const std::vector<float>& rows) {
-    const std::size_t need = (static_cast<std::size_t>(start) + n) * feat_width_;
-    if (feats_.size() < need) feats_.resize(need, 0.0F);
+  /// Stores the rows of one tapped layer's output (host copy of [n][hidden])
+  /// into the prompt feature matrix at their absolute positions; rows arrive in
+  /// any layer / chunk order.
+  void StoreTapRows(std::size_t slot, std::uint32_t start, std::uint32_t n,
+                    const std::vector<float>& rows) {
+    const std::size_t need =
+        (static_cast<std::size_t>(start) + n) * feat_width_;
+    if (feats_.size() < need)
+      feats_.resize(need, 0.0F);
     for (std::uint32_t i = 0; i < n; ++i) {
       std::copy_n(rows.data() + static_cast<std::size_t>(i) * hidden_, hidden_,
-                  feats_.data() + (static_cast<std::size_t>(start) + i) * feat_width_ + slot * hidden_);
+                  feats_.data() +
+                      (static_cast<std::size_t>(start) + i) * feat_width_ +
+                      slot * hidden_);
     }
   }
-  /// Primes the draft with the captured features of the whole prompt; the draft then follows the verified commits.
+  /// Primes the draft with the captured features of the whole prompt; the draft
+  /// then follows the verified commits.
   [[nodiscard]] bool PrimeDraft(std::span<const TextRunnerToken> prompt) {
-    if (draft_ == nullptr || feats_.size() != prompt.size() * feat_width_) return false;
+    if (draft_ == nullptr || feats_.size() != prompt.size() * feat_width_)
+      return false;
     std::vector<tokenization::TokenId> ids;
     ids.reserve(prompt.size());
     committed_.clear();
@@ -362,7 +390,7 @@ class GlimmerTextRunnerState final : public TextRunnerState {
     return spec_primed_;
   }
 
- private:
+private:
   std::unique_ptr<GlimmerSession> session_;
   std::size_t position_{0};
   std::uint32_t hidden_{0};
@@ -375,12 +403,18 @@ class GlimmerTextRunnerState final : public TextRunnerState {
 };
 
 class GlimmerTextRunnerSnapshot final : public TextRunnerSnapshot {
- public:
-  GlimmerTextRunnerSnapshot(std::shared_ptr<GlimmerModel> model, std::unique_ptr<models::glimmer::SessionSnapshot> snapshot,
-                            std::size_t position)
-      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+public:
+  GlimmerTextRunnerSnapshot(
+      std::shared_ptr<GlimmerModel> model,
+      std::unique_ptr<models::glimmer::SessionSnapshot> snapshot,
+      std::size_t position)
+      : model(std::move(model)),
+        snapshot(std::move(snapshot)),
+        position(position) {}
 
-  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
+    return snapshot == nullptr ? 0 : snapshot->SizeBytes();
+  }
 
   std::shared_ptr<GlimmerModel> model;
   std::unique_ptr<models::glimmer::SessionSnapshot> snapshot;
@@ -405,12 +439,13 @@ const GlimmerTextRunnerState& RequireGlimmerState(
 }
 
 class GlimmerTextRunner : public HipTextModelRunner {
- public:
+public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): native DecodeBatch / AdvanceBatch / AdvanceBatchWithPrefillChunk (all
-  // without a shared draft; with one they fall back to serial or refuse); the multi-token merged entry point is an
+  // Batch contract (see TextModelRunner): native DecodeBatch / AdvanceBatch /
+  // AdvanceBatchWithPrefillChunk (all without a shared draft; with one they
+  // fall back to serial or refuse); the multi-token merged entry point is an
   // explicit refusal because the DFlash verify path is per-session.
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kAtem;
@@ -418,9 +453,12 @@ class GlimmerTextRunner : public HipTextModelRunner {
 
   GlimmerTextRunner(std::shared_ptr<GlimmerModel> model,
                     std::uint32_t max_context,
-                    std::shared_ptr<GlimmerTextRunnerState::SharedDraft> shared_draft = nullptr,
+                    std::shared_ptr<GlimmerTextRunnerState::SharedDraft>
+                        shared_draft = nullptr,
                     std::uint32_t max_draft_tokens = 0)
-      : model_(std::move(model)), max_context_(max_context), shared_draft_(std::move(shared_draft)),
+      : model_(std::move(model)),
+        max_context_(max_context),
+        shared_draft_(std::move(shared_draft)),
         max_draft_tokens_(max_draft_tokens) {
     // Turn-boundary stops from the template: the end-of-turn markers end
     // generation, while the continuation marker never does on its own.
@@ -539,7 +577,8 @@ class GlimmerTextRunner : public HipTextModelRunner {
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    return std::make_unique<GlimmerTextRunnerState>(model_, shared_draft_, max_draft_tokens_);
+    return std::make_unique<GlimmerTextRunnerState>(model_, shared_draft_,
+                                                    max_draft_tokens_);
   }
 
   [[nodiscard]] bool IsTurnStopToken(std::int32_t token) const noexcept {
@@ -575,18 +614,22 @@ class GlimmerTextRunner : public HipTextModelRunner {
     const auto prefix = GlimmerEngineTokens(prompt.first(next_position));
     std::string error;
     if (glimmer.speculative_enabled()) {
-      // DFlash: capture the tapped-layer features of every prompt row during the prefill; the draft is primed with
-      // them once the prompt is complete.
-      if (offset == 0) glimmer.ResetSpeculative();
+      // DFlash: capture the tapped-layer features of every prompt row during
+      // the prefill; the draft is primed with them once the prompt is complete.
+      if (offset == 0)
+        glimmer.ResetSpeculative();
       const auto tap_ids = glimmer.draft().TargetHiddenLayerIds();
       GlimmerSession::TapSink sink;
       sink.layers.assign(tap_ids.begin(), tap_ids.end());
       std::vector<float> staging;
-      sink.fn = [&](std::uint32_t layer, const float* d_rows, std::uint32_t n, std::uint32_t start) {
+      sink.fn = [&](std::uint32_t layer, const float* d_rows, std::uint32_t n,
+                    std::uint32_t start) {
         for (std::size_t slot = 0; slot < sink.layers.size(); ++slot) {
-          if (sink.layers[slot] != layer) continue;
+          if (sink.layers[slot] != layer)
+            continue;
           staging.resize(static_cast<std::size_t>(n) * glimmer.hidden());
-          if (hipMemcpy(staging.data(), d_rows, staging.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+          if (hipMemcpy(staging.data(), d_rows, staging.size() * sizeof(float),
+                        hipMemcpyDeviceToHost) != hipSuccess)
             throw std::runtime_error("Glimmer DFlash feature capture failed");
           glimmer.StoreTapRows(slot, start, n, staging);
         }
@@ -596,8 +639,10 @@ class GlimmerTextRunner : public HipTextModelRunner {
         glimmer.ResetSpeculative();
         throw std::runtime_error("Glimmer prefill failed: " + error);
       }
-      if (next_position == prompt.size() && !glimmer.PrimeDraft(prompt.first(next_position))) {
-        // Priming refused (e.g. context too long for the draft): decode stays plain autoregressive.
+      if (next_position == prompt.size() &&
+          !glimmer.PrimeDraft(prompt.first(next_position))) {
+        // Priming refused (e.g. context too long for the draft): decode stays
+        // plain autoregressive.
         glimmer.ResetSpeculative();
       }
     } else if (!glimmer.session().Sync(prefix, &error)) {
@@ -620,8 +665,7 @@ class GlimmerTextRunner : public HipTextModelRunner {
     if (logits.empty()) {
       throw std::runtime_error("Glimmer token selection has no logits");
     }
-    const auto token =
-        static_cast<std::int32_t>(sampler.Sample(logits));
+    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
     if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
       return {
           .stop = true,
@@ -643,8 +687,7 @@ class GlimmerTextRunner : public HipTextModelRunner {
     }
     auto& glimmer = RequireGlimmerState(state);
     std::string error;
-    if (!glimmer.session().Evaluate(static_cast<std::int32_t>(token),
-                                     &error)) {
+    if (!glimmer.session().Evaluate(static_cast<std::int32_t>(token), &error)) {
       throw std::runtime_error("Glimmer decode failed: " + error);
     }
     glimmer.set_position(glimmer.position() + 1);
@@ -655,20 +698,29 @@ class GlimmerTextRunner : public HipTextModelRunner {
   // then every pending token advances in one DecodeBatch; a launch refusal
   // falls back to the serial base path. (The scheduler only routes here when
   // the batched multi-token capability is advertised.)
-  // DFlash speculative decode (greedy requests only): each step commits the accepted drafts plus the target's own next
-  // token. The last committed token stays "pending" (committed but not yet forwarded) and anchors the next round, so the
-  // verify batch [pending, drafts...] is the only target forward per round. Any other request (sampling, penalties,
-  // grammar) decodes plainly through the base step.
-  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(TextRunnerState& state, std::size_t max_tokens,
-                                          sampling::SamplerState& sampler) const override {
+  // DFlash speculative decode (greedy requests only): each step commits the
+  // accepted drafts plus the target's own next token. The last committed token
+  // stays "pending" (committed but not yet forwarded) and anchors the next
+  // round, so the verify batch [pending, drafts...] is the only target forward
+  // per round. Any other request (sampling, penalties, grammar) decodes plainly
+  // through the base step.
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
     if (max_tokens == 0) {
-      throw std::invalid_argument("text runner decode step budget must be at least one token");
+      throw std::invalid_argument(
+          "text runner decode step budget must be at least one token");
     }
     auto& glimmer = RequireGlimmerState(state);
-    const bool speculate = shared_draft_ != nullptr && glimmer.speculative_enabled() && glimmer.speculative_primed() &&
-                           sampler.config().can_use_unmodified_argmax() && !sampler.ForcedToken().has_value() &&
-                           sampler.config().constraint == nullptr && !sampler.NeedsConstraintMask();
-    if (!speculate) return DecodeSingleStep(state, sampler);
+    const bool speculate = shared_draft_ != nullptr &&
+                           glimmer.speculative_enabled() &&
+                           glimmer.speculative_primed() &&
+                           sampler.config().can_use_unmodified_argmax() &&
+                           !sampler.ForcedToken().has_value() &&
+                           sampler.config().constraint == nullptr &&
+                           !sampler.NeedsConstraintMask();
+    if (!speculate)
+      return DecodeSingleStep(state, sampler);
     TextDecodeStep result;
     if (glimmer.position() >= max_context_) {
       result.stop = true;
@@ -676,23 +728,30 @@ class GlimmerTextRunner : public HipTextModelRunner {
     }
     std::vector<std::int32_t> out;
     if (!glimmer.speculative_pending()) {
-      // First token: the target's own prediction after the prompt, committed and left pending.
+      // First token: the target's own prediction after the prompt, committed
+      // and left pending.
       out.assign(1, glimmer.session().SampleGreedy());
     } else {
       std::string error;
       const std::uint64_t drafted_before = glimmer.draft().drafted();
       const std::uint64_t accepted_before = glimmer.draft().accepted();
-      if (!glimmer.session().SpeculativeStep(glimmer.draft(), glimmer.committed(), max_draft_tokens_, &out, &error,
-                                             static_cast<std::uint32_t>(std::min<std::size_t>(max_tokens, 32)))) {
+      if (!glimmer.session().SpeculativeStep(
+              glimmer.draft(), glimmer.committed(), max_draft_tokens_, &out,
+              &error,
+              static_cast<std::uint32_t>(
+                  std::min<std::size_t>(max_tokens, 32)))) {
         throw std::runtime_error("Glimmer speculative decode failed: " + error);
       }
       result.draft_rounds = 1;
-      result.draft_tokens = static_cast<std::size_t>(glimmer.draft().drafted() - drafted_before);
-      result.draft_accepted_tokens = static_cast<std::size_t>(glimmer.draft().accepted() - accepted_before);
+      result.draft_tokens =
+          static_cast<std::size_t>(glimmer.draft().drafted() - drafted_before);
+      result.draft_accepted_tokens = static_cast<std::size_t>(
+          glimmer.draft().accepted() - accepted_before);
     }
     for (const std::int32_t token : out) {
       glimmer.committed().push_back(token);
-      if (result.stop) continue;
+      if (result.stop)
+        continue;
       if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
         result.stop = true;
         continue;
@@ -700,8 +759,10 @@ class GlimmerTextRunner : public HipTextModelRunner {
       // NVI contract: never sampler.Accept here; the pool accepts each
       // published selection exactly once (double Accept corrupts the
       // repetition penalty window).
-      result.selections.push_back(TextDecodeSelection{
-          .stop = false, .token = static_cast<TextRunnerToken>(token), .piece = DecodeToken(token)});
+      result.selections.push_back(
+          TextDecodeSelection{.stop = false,
+                              .token = static_cast<TextRunnerToken>(token),
+                              .piece = DecodeToken(token)});
     }
     glimmer.set_speculative_pending(true);
     glimmer.set_position(glimmer.committed().size());
@@ -767,27 +828,34 @@ class GlimmerTextRunner : public HipTextModelRunner {
     return steps;
   }
 
-  // Plain-token advance for every lane through one layer-synchronous engine pass (StepBatchExact: per-item
-  // arithmetic bit-identical to Advance). The engine validates before mutating, so a refusal reruns serially with
-  // nothing half-applied. A shared draft keeps the serial path (Advance there also feeds the speculative
-  // bookkeeping).
-  void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2 || shared_draft_ != nullptr || advances.size() > kGlimmerMaxBatchLanes) {
+  // Plain-token advance for every lane through one layer-synchronous engine
+  // pass (StepBatchExact: per-item arithmetic bit-identical to Advance). The
+  // engine validates before mutating, so a refusal reruns serially with nothing
+  // half-applied. A shared draft keeps the serial path (Advance there also
+  // feeds the speculative bookkeeping).
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    if (advances.size() < 2 || shared_draft_ != nullptr ||
+        advances.size() > kGlimmerMaxBatchLanes) {
       return SerialAdvanceBatch(advances);
     }
     std::vector<std::int32_t> tokens(advances.size());
     std::vector<GlimmerSession::BatchItem> items;
     items.reserve(advances.size());
     for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (advances[i].token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max())) {
-        return SerialAdvanceBatch(advances);  // serial path reports the per-lane error
+      if (advances[i].token > static_cast<TextRunnerToken>(
+                                  std::numeric_limits<std::int32_t>::max())) {
+        return SerialAdvanceBatch(
+            advances);  // serial path reports the per-lane error
       }
       tokens[i] = static_cast<std::int32_t>(advances[i].token);
       auto& glimmer = RequireGlimmerState(advances[i].state.get());
       for (std::size_t j = 0; j < i; ++j) {
-        if (&advances[j].state.get() == &advances[i].state.get()) return SerialAdvanceBatch(advances);
+        if (&advances[j].state.get() == &advances[i].state.get())
+          return SerialAdvanceBatch(advances);
       }
-      items.push_back({&glimmer.session(), std::span<const std::int32_t>(&tokens[i], 1)});
+      items.push_back(
+          {&glimmer.session(), std::span<const std::int32_t>(&tokens[i], 1)});
     }
     std::string error;
     if (!GlimmerSession::StepBatchExact(items, &error)) {
@@ -799,55 +867,74 @@ class GlimmerTextRunner : public HipTextModelRunner {
     }
   }
 
-  // Merged plain-advance + prefill chunk: the chunk rows ride the same layer-synchronous engine pass as the
-  // single-token advances. Bit-identical to Prefill (Sync of the same delta) followed by AdvanceBatch; the chunk is
-  // capped at the engine's 512-row step, which only matters when the scheduler budget exceeds it (the remainder
-  // goes through the next call). Refuses with nothing mutated for shapes the engine step cannot host.
+  // Merged plain-advance + prefill chunk: the chunk rows ride the same
+  // layer-synchronous engine pass as the single-token advances. Bit-identical
+  // to Prefill (Sync of the same delta) followed by AdvanceBatch; the chunk is
+  // capped at the engine's 512-row step, which only matters when the scheduler
+  // budget exceeds it (the remainder goes through the next call). Refuses with
+  // nothing mutated for shapes the engine step cannot host.
   [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances, std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt, std::size_t offset,
-      std::size_t max_input_tokens, TextPrefillStep& chunk_step) const override {
-    static const bool trace = std::getenv("MBUFO_GLIMMER_MIXED_TRACE") != nullptr;
+      std::span<const TextRunnerAdvance> advances,
+      std::span<std::exception_ptr> advance_failures,
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      TextPrefillStep& chunk_step) const override {
+    static const bool trace =
+        std::getenv("MBUFO_GLIMMER_MIXED_TRACE") != nullptr;
     const auto refuse = [&](const std::string& why) {
-      if (trace) std::fprintf(stderr, "[glimmer-mixed] refused: %s\n", why.c_str());
+      if (trace)
+        std::fprintf(stderr, "[glimmer-mixed] refused: %s\n", why.c_str());
       throw MixedBatchRefused(why);
     };
     auto& chunk_state = RequireGlimmerState(prefill_state);
-    if (trace) std::fprintf(stderr, "[glimmer-mixed] enter lanes=%zu offset=%zu pos=%zu\n", advances.size(), offset, chunk_state.position());
-    if (shared_draft_ != nullptr || advances.empty() || advances.size() + 1 > kGlimmerMaxBatchLanes ||
-        offset != chunk_state.position() || offset >= prompt.size() || max_input_tokens == 0) {
+    if (trace)
+      std::fprintf(stderr,
+                   "[glimmer-mixed] enter lanes=%zu offset=%zu pos=%zu\n",
+                   advances.size(), offset, chunk_state.position());
+    if (shared_draft_ != nullptr || advances.empty() ||
+        advances.size() + 1 > kGlimmerMaxBatchLanes ||
+        offset != chunk_state.position() || offset >= prompt.size() ||
+        max_input_tokens == 0) {
       refuse("glimmer mixed batch preconditions unmet");
     }
-    const std::size_t consumed = std::min({max_input_tokens, prompt.size() - offset, kGlimmerMaxChunkRows});
+    const std::size_t consumed = std::min(
+        {max_input_tokens, prompt.size() - offset, kGlimmerMaxChunkRows});
     const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_) refuse("glimmer mixed chunk exceeds the served context");
+    if (next_position > max_context_)
+      refuse("glimmer mixed chunk exceeds the served context");
     std::vector<std::int32_t> tokens(advances.size());
     std::vector<GlimmerSession::BatchItem> items;
     items.reserve(advances.size());
     for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (advances[i].token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max())) {
+      if (advances[i].token > static_cast<TextRunnerToken>(
+                                  std::numeric_limits<std::int32_t>::max())) {
         refuse("glimmer mixed token exceeds engine range");
       }
       tokens[i] = static_cast<std::int32_t>(advances[i].token);
       auto* lane = &RequireGlimmerState(advances[i].state.get());
-      if (lane == &chunk_state) refuse("glimmer mixed batch lane is the prefill state");
+      if (lane == &chunk_state)
+        refuse("glimmer mixed batch lane is the prefill state");
       for (std::size_t j = 0; j < i; ++j) {
         if (&advances[j].state.get() == &advances[i].state.get())
           refuse("glimmer mixed batch has a duplicate lane");
       }
-      items.push_back({&lane->session(), std::span<const std::int32_t>(&tokens[i], 1)});
+      items.push_back(
+          {&lane->session(), std::span<const std::int32_t>(&tokens[i], 1)});
     }
     const auto prefix = GlimmerEngineTokens(prompt.first(next_position));
-    GlimmerSession::ChunkItem chunk{&chunk_state.session(), std::span<const std::int32_t>(prefix), offset};
+    GlimmerSession::ChunkItem chunk{
+        &chunk_state.session(), std::span<const std::int32_t>(prefix), offset};
     std::string error;
     bool refused = false;
     if (!GlimmerSession::DecodeBatchWithChunk(items, chunk, &error, &refused)) {
-      if (refused) refuse("glimmer mixed batch refused: " + error);
-      // The engine validated up front, so a failure here is mid-pass: no lane can be trusted to have advanced.
+      if (refused)
+        refuse("glimmer mixed batch refused: " + error);
+      // The engine validated up front, so a failure here is mid-pass: no lane
+      // can be trusted to have advanced.
       chunk_state.set_position(0);
       for (std::size_t i = 0; i < advances.size(); ++i) {
-        advance_failures[i] =
-            std::make_exception_ptr(std::runtime_error("Glimmer mixed advance failed: " + error));
+        advance_failures[i] = std::make_exception_ptr(
+            std::runtime_error("Glimmer mixed advance failed: " + error));
       }
       return false;
     }
@@ -857,17 +944,21 @@ class GlimmerTextRunner : public HipTextModelRunner {
       lane.set_position(lane.position() + 1);
     }
     chunk_state.set_position(next_position);
-    chunk_step = {.consumed_tokens = consumed, .decode_ready = next_position == prompt.size()};
+    chunk_step = {.consumed_tokens = consumed,
+                  .decode_ready = next_position == prompt.size()};
     if (trace) {
-      std::fprintf(stderr, "[glimmer-mixed] lanes=%zu chunk=%zu offset=%zu\n", advances.size(), consumed, offset);
+      std::fprintf(stderr, "[glimmer-mixed] lanes=%zu chunk=%zu offset=%zu\n",
+                   advances.size(), consumed, offset);
     }
     return true;
   }
 
-  // The DFlash verify path is per-session (draft rounds are sequential per lane), so it cannot host a chunk.
+  // The DFlash verify path is per-session (draft rounds are sequential per
+  // lane), so it cannot host a chunk.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
-      std::size_t, TextPrefillStep&) const override {
+      std::span<const TextRunnerDecode>, TextRunnerState&,
+      std::span<const TextRunnerToken>, std::size_t, std::size_t,
+      TextPrefillStep&) const override {
     RefuseMixedBatch("glimmer has no merged multi-token decode");
   }
 
@@ -881,23 +972,28 @@ class GlimmerTextRunner : public HipTextModelRunner {
     return RequireGlimmerState(state).position();
   }
 
- protected:
-  static constexpr std::size_t kGlimmerMaxBatchLanes = 32;   ///< engine mixed-batch block limit
-  static constexpr std::size_t kGlimmerMaxChunkRows = 512;   ///< engine per-step row limit
+protected:
+  static constexpr std::size_t kGlimmerMaxBatchLanes =
+      32;  ///< engine mixed-batch block limit
+  static constexpr std::size_t kGlimmerMaxChunkRows =
+      512;  ///< engine per-step row limit
   std::shared_ptr<GlimmerModel> model_;
   std::uint32_t max_context_;
-  std::shared_ptr<GlimmerTextRunnerState::SharedDraft> shared_draft_;  ///< non-null: DFlash speculative decode
+  std::shared_ptr<GlimmerTextRunnerState::SharedDraft>
+      shared_draft_;  ///< non-null: DFlash speculative decode
   std::uint32_t max_draft_tokens_{0};
   // Turn-boundary stops from the template's turn closers.
   std::vector<std::int32_t> turn_stops_;
 };
 
-// Plain (draft-less) Glimmer sessions: the whole computed state lives in the engine session, so it can be
-// snapshotted and forked. With a DFlash draft the primed draft state lives outside the session, so the draft runner
-// (the base class) stays snapshot-free; ValidateRunner ties the capability flags to this inheritance.
+// Plain (draft-less) Glimmer sessions: the whole computed state lives in the
+// engine session, so it can be snapshotted and forked. With a DFlash draft the
+// primed draft state lives outside the session, so the draft runner (the base
+// class) stays snapshot-free; ValidateRunner ties the capability flags to this
+// inheritance.
 class GlimmerSnapshotTextRunner final : public GlimmerTextRunner,
-                                         public ISnapshotCapable {
- public:
+                                        public ISnapshotCapable {
+public:
   using GlimmerTextRunner::GlimmerTextRunner;
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
@@ -916,8 +1012,10 @@ class GlimmerSnapshotTextRunner final : public GlimmerTextRunner,
   // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override {
-    const std::size_t bytes = RequireGlimmerState(state).session().SnapshotPayloadBytes();
-    if (bytes == 0) throw std::runtime_error("Glimmer snapshot has no snapshotable state");
+    const std::size_t bytes =
+        RequireGlimmerState(state).session().SnapshotPayloadBytes();
+    if (bytes == 0)
+      throw std::runtime_error("Glimmer snapshot has no snapshotable state");
     return bytes;
   }
 
@@ -925,17 +1023,24 @@ class GlimmerSnapshotTextRunner final : public GlimmerTextRunner,
       const TextRunnerState& state) const override {
     const auto& glimmer = RequireGlimmerState(state);
     if (glimmer.position() != glimmer.session().Length())
-      throw std::logic_error("Glimmer snapshot position does not match the computed KV length");
+      throw std::logic_error(
+          "Glimmer snapshot position does not match the computed KV length");
     std::string error;
     auto snapshot = glimmer.session().SaveSnapshot(&error);
-    if (snapshot == nullptr) throw std::runtime_error("Glimmer snapshot failed: " + error);
-    return std::make_unique<GlimmerTextRunnerSnapshot>(model_, std::move(snapshot), glimmer.session().Length());
+    if (snapshot == nullptr)
+      throw std::runtime_error("Glimmer snapshot failed: " + error);
+    return std::make_unique<GlimmerTextRunnerSnapshot>(
+        model_, std::move(snapshot), glimmer.session().Length());
   }
 
-  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
-    const auto* typed = dynamic_cast<const GlimmerTextRunnerSnapshot*>(&snapshot);
-    if (typed == nullptr || typed->model.get() != model_.get() || typed->snapshot == nullptr)
-      throw std::invalid_argument("Glimmer snapshot does not belong to this model");
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override {
+    const auto* typed =
+        dynamic_cast<const GlimmerTextRunnerSnapshot*>(&snapshot);
+    if (typed == nullptr || typed->model.get() != model_.get() ||
+        typed->snapshot == nullptr)
+      throw std::invalid_argument(
+          "Glimmer snapshot does not belong to this model");
     auto& restored = RequireGlimmerState(state);
     std::string error;
     restored.ResetSpeculative();
@@ -1065,9 +1170,9 @@ void Gemma4RenderProperty(const std::string& name, const json::Value& schema,
     out += "description:";
     out += Gemma4Quote(description->get_str());
   }
-  if (const auto* enumeration = schema.find("enum");
-      enumeration != nullptr && enumeration->is_array() &&
-      !enumeration->empty()) {
+  if (const auto* enumeration = schema.find("enum"); enumeration != nullptr &&
+                                                     enumeration->is_array() &&
+                                                     !enumeration->empty()) {
     comma();
     out += "enum:";
     out += Gemma4FormatJson(*enumeration);
@@ -1186,8 +1291,8 @@ std::string Gemma4StripThinking(std::string_view text) {
   std::size_t cursor = 0;
   while (cursor <= text.size()) {
     const auto end = text.find("<channel|>", cursor);
-    const auto part = text.substr(
-        cursor, end == std::string_view::npos ? end : end - cursor);
+    const auto part =
+        text.substr(cursor, end == std::string_view::npos ? end : end - cursor);
     const auto channel = part.find("<|channel>");
     out += channel == std::string_view::npos ? part : part.substr(0, channel);
     if (end == std::string_view::npos)
@@ -1204,16 +1309,15 @@ std::string Gemma4StripThinking(std::string_view text) {
 // empty-thought generation prompt.
 std::string Gemma4RenderPrompt(
     std::span<const tokenization::ChatMessage> messages,
-    std::span<const tokenization::ChatTool> tools,
-    bool empty_thought_prompt) {
+    std::span<const tokenization::ChatTool> tools, bool empty_thought_prompt) {
   std::string out;
   std::size_t body_begin = 0;
   std::string system_text;
   if (!messages.empty() &&
       (messages.front().role == tokenization::ChatRole::kSystem ||
        messages.front().role == tokenization::ChatRole::kDeveloper)) {
-    system_text = Gemma4Trim(messages.front().content +
-                             messages.front().framing_suffix);
+    system_text =
+        Gemma4Trim(messages.front().content + messages.front().framing_suffix);
     body_begin = 1;
   }
   if (!system_text.empty() || !tools.empty()) {
@@ -1231,8 +1335,7 @@ std::string Gemma4RenderPrompt(
       // nothing, matching the template's tool-only forward scan.
       continue;
     }
-    const std::string role =
-        std::string(tokenization::ToString(message.role));
+    const std::string role = std::string(tokenization::ToString(message.role));
     const std::string turn_role = role == "assistant" ? "model" : role;
     const bool continue_model_turn =
         turn_role == "model" && previous_non_tool_role == "assistant";
@@ -1253,8 +1356,8 @@ std::string Gemma4RenderPrompt(
           first = false;
           out += argument.name;
           out += ":";
-          out += argument.is_string ? Gemma4Quote(argument.value)
-                                    : argument.value;
+          out +=
+              argument.is_string ? Gemma4Quote(argument.value) : argument.value;
         }
         out += "}<tool_call|>";
       }
@@ -1305,7 +1408,6 @@ std::string Gemma4RenderPrompt(
   return out;
 }
 
-
 #endif  // ENGINE_ENABLE_HIP
 }  // namespace
 
@@ -1314,11 +1416,14 @@ std::string Gemma4RenderPrompt(
 std::shared_ptr<TextModelRunner> MakeGlimmerRunner(
     std::shared_ptr<models::glimmer::Model> model, std::uint32_t max_context,
     const std::shared_ptr<void>& shared_draft, std::uint32_t draft_tokens) {
-  auto shared = std::static_pointer_cast<GlimmerTextRunnerState::SharedDraft>(shared_draft);
+  auto shared = std::static_pointer_cast<GlimmerTextRunnerState::SharedDraft>(
+      shared_draft);
   if (shared == nullptr) {
-    return std::make_shared<GlimmerSnapshotTextRunner>(std::move(model), max_context, std::move(shared), draft_tokens);
+    return std::make_shared<GlimmerSnapshotTextRunner>(
+        std::move(model), max_context, std::move(shared), draft_tokens);
   }
-  return std::make_shared<GlimmerTextRunner>(std::move(model), max_context, std::move(shared), draft_tokens);
+  return std::make_shared<GlimmerTextRunner>(std::move(model), max_context,
+                                             std::move(shared), draft_tokens);
 }
 
 #endif

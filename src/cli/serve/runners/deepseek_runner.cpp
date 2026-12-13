@@ -1,8 +1,8 @@
+#include <unistd.h>
+
+#include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
-#include "src/cli/serve/inference_backend.hpp"
-
-#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -45,39 +45,39 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/llama/engine.hpp"
-#include "src/models/laguna/engine.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
-#include "src/models/bge_m3/engine.hpp"
-#include "src/models/embeddinggemma2/engine.hpp"
-#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
-#include "src/cli/serve/encoder_runner.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/compute/npu/npu_lane.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
@@ -157,7 +157,6 @@ std::vector<std::uint8_t> DeepSeekCompatibilityIdentity(
   return {canonical.begin(), canonical.end()};
 }
 
-
 std::vector<TextRunnerToken> DeepSeekRunnerTokens(std::span<const int> tokens) {
   std::vector<TextRunnerToken> converted;
   converted.reserve(tokens.size());
@@ -197,8 +196,6 @@ std::string_view ChatRoleName(tokenization::ChatRole role) {
   }
   return "user";
 }
-
-
 
 class DeepSeekTextRunnerState final : public TextRunnerState {
 public:
@@ -291,12 +288,13 @@ const DeepSeekTextRunnerState& RequireDeepSeekState(
 }
 
 class DeepSeekTextRunner final : public HipTextModelRunner,
-                                  public ISnapshotCapable {
+                                 public ISnapshotCapable {
 public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch below; no merged prefill+decode.
+  // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch
+  // below; no merged prefill+decode.
   MBUFO_RUNNER_NO_MIXED_BATCH();
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kDeepSeek;
@@ -980,7 +978,6 @@ bool FingerprintArtifactFile(std::string_view label,
   return FingerprintArtifact(label, *reader, fingerprint, error);
 }
 
-
 #endif  // ENGINE_ENABLE_HIP
 }  // namespace
 
@@ -988,9 +985,8 @@ bool FingerprintArtifactFile(std::string_view label,
 
 std::shared_ptr<TextModelRunner> MakeDeepSeekRunner(
     std::shared_ptr<models::deepseek_v4_flash::Model> model,
-    std::uint32_t max_context, bool use_dspark,
-    std::uint32_t max_draft_tokens, std::string artifact_fingerprint,
-    std::string support_fingerprint) {
+    std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
+    std::string artifact_fingerprint, std::string support_fingerprint) {
   return std::make_shared<DeepSeekTextRunner>(
       std::move(model), max_context, use_dspark, max_draft_tokens,
       std::move(artifact_fingerprint), std::move(support_fingerprint));

@@ -350,8 +350,10 @@ __launch_bounds__(kGdnWaves * 32) __global__
               checkpoint.state + (static_cast<std::size_t>(h) * d + row) * d);
 #pragma unroll
           for (int i = 0; i < kVec; ++i) {
-            target2[2 * (vec0 + i)] = __float22half2_rn(make_float2(s[rr][i].x, s[rr][i].y));
-            target2[2 * (vec0 + i) + 1] = __float22half2_rn(make_float2(s[rr][i].z, s[rr][i].w));
+            target2[2 * (vec0 + i)] =
+                __float22half2_rn(make_float2(s[rr][i].x, s[rr][i].y));
+            target2[2 * (vec0 + i) + 1] =
+                __float22half2_rn(make_float2(s[rr][i].z, s[rr][i].w));
           }
         }
       }
@@ -376,8 +378,10 @@ __launch_bounds__(kGdnWaves * 32) __global__
         state + (static_cast<std::size_t>(h) * d + row) * d);
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-      state2[2 * (vec0 + i)] = __float22half2_rn(make_float2(s[rr][i].x, s[rr][i].y));
-      state2[2 * (vec0 + i) + 1] = __float22half2_rn(make_float2(s[rr][i].z, s[rr][i].w));
+      state2[2 * (vec0 + i)] =
+          __float22half2_rn(make_float2(s[rr][i].x, s[rr][i].y));
+      state2[2 * (vec0 + i) + 1] =
+          __float22half2_rn(make_float2(s[rr][i].z, s[rr][i].w));
     }
   }
 }
@@ -541,7 +545,8 @@ __global__ void RestoreGdnStateKernel(__half* state, RollbackRows snapshots,
   const auto h = i / (d * d);
   const auto j = (i / d) % d;
   const auto k = i % d;
-  float value = __half2float(reinterpret_cast<const __half*>(snapshots.rows[0])[i]);
+  float value =
+      __half2float(reinterpret_cast<const __half*>(snapshots.rows[0])[i]);
   for (std::uint32_t t = 1; t < keep; ++t) {
     const auto* update = snapshots.rows[t];
     const float key = update[(h % k_heads) * d + k];

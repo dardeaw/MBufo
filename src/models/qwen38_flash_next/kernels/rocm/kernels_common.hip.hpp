@@ -166,4 +166,3 @@ __device__ float BlockMax(float v, float* shared) {
   }
   return total;
 }
-

@@ -1,8 +1,8 @@
+#include <unistd.h>
+
+#include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
-#include "src/cli/serve/inference_backend.hpp"
-
-#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -45,39 +45,39 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/llama/engine.hpp"
-#include "src/models/laguna/engine.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
-#include "src/models/bge_m3/engine.hpp"
-#include "src/models/embeddinggemma2/engine.hpp"
-#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
-#include "src/cli/serve/encoder_runner.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/compute/npu/npu_lane.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
@@ -97,8 +97,10 @@ std::string InklingEffortLevelText(const ReasoningOptions& reasoning) {
   // high 0.9, xhigh 0.99, max 0.99; undefined reasoning_effort means 0.9.
   // mbufo has no kNone effort ("none"/"off" only flips enabled, which this
   // template cannot express), so unset renders the 0.9 default.
-  if (reasoning.enabled.has_value() && !*reasoning.enabled) return "0";
-  if (!reasoning.effort.has_value()) return "0.9";
+  if (reasoning.enabled.has_value() && !*reasoning.enabled)
+    return "0";
+  if (!reasoning.effort.has_value())
+    return "0.9";
   switch (*reasoning.effort) {
     case ReasoningEffort::kMinimal:
       return "0.1";
@@ -144,7 +146,8 @@ json::Value InklingToolSpec(const tokenization::ChatTool& tool) {
   if (!tool.parameters_json.empty()) {
     try {
       params = InklingSortedJson(json::parse(tool.parameters_json));
-      if (!params.is_object()) params = json::Value::object();
+      if (!params.is_object())
+        params = json::Value::object();
     } catch (const std::exception&) {
       params = json::Value::object();
     }
@@ -181,7 +184,6 @@ std::string InklingToolCallJson(
   call_json.append_member("args", std::move(args_json));
   return call_json.dump();
 }
-
 
 std::optional<std::string> InklingRenderPrompt(const ChatRequest& request) {
   const auto tools =
@@ -231,7 +233,8 @@ std::optional<std::string> InklingRenderPrompt(const ChatRequest& request) {
         header += message.name;
       } else if (!message.tool_call_id.empty()) {
         for (const auto& prev : messages) {
-          if (prev.role != tokenization::ChatRole::kAssistant) continue;
+          if (prev.role != tokenization::ChatRole::kAssistant)
+            continue;
           for (const auto& prev_call : prev.tool_calls) {
             if (prev_call.id == message.tool_call_id &&
                 !prev_call.name.empty()) {
@@ -260,10 +263,9 @@ std::optional<std::string> InklingRenderPrompt(const ChatRequest& request) {
     }
     const std::string content =
         is_system ? message.content + message.framing_suffix : message.content;
-    if (!content.empty() ||
-        (message.images.empty() &&
-         !(is_assistant &&
-           (!message.tool_calls.empty() || !message.thought.empty())))) {
+    if (!content.empty() || (message.images.empty() &&
+                             !(is_assistant && (!message.tool_calls.empty() ||
+                                                !message.thought.empty())))) {
       out += header + "<|content_text|>" + content + "<|end_message|>";
     }
     if (is_assistant) {
@@ -292,8 +294,9 @@ void LogInklingTemplateSource(const InklingModel& model) {
   std::string source = "compiled-port";
   if (!model.ModelPath().empty()) {
     std::error_code ec;
-    const auto sibling = std::filesystem::path(model.ModelPath()).parent_path() /
-                         "chat_template.jinja";
+    const auto sibling =
+        std::filesystem::path(model.ModelPath()).parent_path() /
+        "chat_template.jinja";
     if (std::filesystem::exists(sibling, ec)) {
       source += " file=" + sibling.string();
     } else {
@@ -308,9 +311,8 @@ void LogInklingTemplateSource(const InklingModel& model) {
   Logger::Info("loader", "event=inkling_template source=" + source);
 }
 
-
 class InklingTextRunnerSnapshot final : public TextRunnerSnapshot {
- public:
+public:
   InklingTextRunnerSnapshot(
       std::shared_ptr<InklingModel> model,
       std::unique_ptr<models::inkling::SessionSnapshot> snapshot,
@@ -329,7 +331,7 @@ class InklingTextRunnerSnapshot final : public TextRunnerSnapshot {
 };
 
 class InklingTextRunnerState final : public TextRunnerState {
- public:
+public:
   explicit InklingTextRunnerState(const std::shared_ptr<InklingModel>& model) {
     std::string error;
     session_ = model->CreateSession(&error);
@@ -339,17 +341,28 @@ class InklingTextRunnerState final : public TextRunnerState {
   }
   void SetCancellationCheck(const CancellationCheck&) override {}
   void Invalidate() noexcept override { position_ = 0; }
-  [[nodiscard]] TextRunnerMeasuredResources MeasuredResources() const noexcept override { return {}; }
+  [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
+      const noexcept override {
+    return {};
+  }
   [[nodiscard]] InklingSession& session() const { return *session_; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
   // Where this request's generated tokens start in the session history
   // (fixed at the first decode step, reset when the state is leased).
-  [[nodiscard]] bool generation_started() const noexcept { return gen_started_; }
-  [[nodiscard]] std::size_t generation_start() const noexcept { return gen_start_; }
-  void start_generation(std::size_t at) noexcept { gen_start_ = at; gen_started_ = true; }
+  [[nodiscard]] bool generation_started() const noexcept {
+    return gen_started_;
+  }
+  [[nodiscard]] std::size_t generation_start() const noexcept {
+    return gen_start_;
+  }
+  void start_generation(std::size_t at) noexcept {
+    gen_start_ = at;
+    gen_started_ = true;
+  }
   void reset_generation() noexcept { gen_started_ = false; }
- private:
+
+private:
   std::unique_ptr<InklingSession> session_;
   std::size_t position_{0};
   std::size_t gen_start_{0};
@@ -358,36 +371,48 @@ class InklingTextRunnerState final : public TextRunnerState {
 
 class InklingTextRunner final : public HipTextModelRunner,
                                 public ISnapshotCapable {
- public:
+public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): DecodeBatch is serial; AdvanceBatch and the merged plain-advance +
-  // prefill chunk are native when the runner has no DSpark draft. Native means one in-order engine pass on one
-  // stream with one host sync: every lane relaunches its own captured decode graph (unchanged arithmetic) and the
-  // chunk runs its unchanged Sync (which still restarts at position 0 on a non-extension prompt, exactly like the
-  // unmixed Prefill). No weight sharing and no concurrency (core scratch is process-wide, single-stream). With a
-  // DSpark draft the session captures draft context per forward, so those runners keep the serial fallbacks.
+  // Batch contract (see TextModelRunner): DecodeBatch is serial; AdvanceBatch
+  // and the merged plain-advance + prefill chunk are native when the runner has
+  // no DSpark draft. Native means one in-order engine pass on one stream with
+  // one host sync: every lane relaunches its own captured decode graph
+  // (unchanged arithmetic) and the chunk runs its unchanged Sync (which still
+  // restarts at position 0 on a non-extension prompt, exactly like the unmixed
+  // Prefill). No weight sharing and no concurrency (core scratch is
+  // process-wide, single-stream). With a DSpark draft the session captures
+  // draft context per forward, so those runners keep the serial fallbacks.
   MBUFO_RUNNER_SERIAL_DECODE_BATCH();
   static constexpr std::size_t kMaxBatchLanes = 16;
 
-  void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const override {
-    if (use_dspark() || advances.size() < 2 || advances.size() > kMaxBatchLanes) return SerialAdvanceBatch(advances);
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    if (use_dspark() || advances.size() < 2 || advances.size() > kMaxBatchLanes)
+      return SerialAdvanceBatch(advances);
     std::vector<InklingSession*> lanes;
     std::vector<std::int32_t> tokens;
     for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max()))
+      if (advance.token > static_cast<TextRunnerToken>(
+                              std::numeric_limits<std::int32_t>::max()))
         return SerialAdvanceBatch(advances);
-      lanes.push_back(&dynamic_cast<InklingTextRunnerState&>(advance.state.get()).session());
+      lanes.push_back(
+          &dynamic_cast<InklingTextRunnerState&>(advance.state.get())
+               .session());
       tokens.push_back(static_cast<std::int32_t>(advance.token));
     }
     std::string error;
     bool refused = false;
-    if (!InklingSession::AdvanceBatchWithChunk(lanes, tokens, nullptr, {}, &error, &refused)) {
-      if (refused) return SerialAdvanceBatch(advances);
-      const auto failure = std::make_exception_ptr(std::runtime_error("Inkling batch decode failed: " + error));
+    if (!InklingSession::AdvanceBatchWithChunk(lanes, tokens, nullptr, {},
+                                               &error, &refused)) {
+      if (refused)
+        return SerialAdvanceBatch(advances);
+      const auto failure = std::make_exception_ptr(
+          std::runtime_error("Inkling batch decode failed: " + error));
       for (const auto& advance : advances) {
-        if (!advance.failure) std::rethrow_exception(failure);
+        if (!advance.failure)
+          std::rethrow_exception(failure);
         *advance.failure = failure;
       }
       return;
@@ -399,63 +424,85 @@ class InklingTextRunner final : public HipTextModelRunner,
   }
 
   [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances, std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt, std::size_t offset,
-      std::size_t max_input_tokens, TextPrefillStep& chunk_step) const override {
+      std::span<const TextRunnerAdvance> advances,
+      std::span<std::exception_ptr> advance_failures,
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      TextPrefillStep& chunk_step) const override {
     auto& chunk = dynamic_cast<InklingTextRunnerState&>(prefill_state);
-    if (use_dspark() || advances.empty() || advances.size() > kMaxBatchLanes || offset != chunk.position() ||
-        offset >= prompt.size() || max_input_tokens == 0)
+    if (use_dspark() || advances.empty() || advances.size() > kMaxBatchLanes ||
+        offset != chunk.position() || offset >= prompt.size() ||
+        max_input_tokens == 0)
       throw MixedBatchRefused("inkling mixed batch preconditions unmet");
-    const std::size_t consumed = std::min(max_input_tokens, prompt.size() - offset);
+    const std::size_t consumed =
+        std::min(max_input_tokens, prompt.size() - offset);
     const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_) throw MixedBatchRefused("inkling mixed batch prompt exceeds context");
+    if (next_position > max_context_)
+      throw MixedBatchRefused("inkling mixed batch prompt exceeds context");
     std::vector<InklingSession*> lanes;
     std::vector<std::int32_t> tokens;
     for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max()))
+      if (advance.token > static_cast<TextRunnerToken>(
+                              std::numeric_limits<std::int32_t>::max()))
         throw MixedBatchRefused("inkling mixed batch token exceeds range");
       auto& lane = dynamic_cast<InklingTextRunnerState&>(advance.state.get());
-      if (&lane == &chunk) throw MixedBatchRefused("inkling mixed batch lane is the chunk state");
+      if (&lane == &chunk)
+        throw MixedBatchRefused("inkling mixed batch lane is the chunk state");
       lanes.push_back(&lane.session());
       tokens.push_back(static_cast<std::int32_t>(advance.token));
     }
     std::vector<std::int32_t> prefix;
     prefix.reserve(next_position);
-    for (std::size_t i = 0; i < next_position; ++i) prefix.push_back(static_cast<std::int32_t>(prompt[i]));
+    for (std::size_t i = 0; i < next_position; ++i)
+      prefix.push_back(static_cast<std::int32_t>(prompt[i]));
     std::string error;
     bool refused = false;
-    if (!InklingSession::AdvanceBatchWithChunk(lanes, tokens, &chunk.session(), prefix, &error, &refused)) {
-      if (refused) throw MixedBatchRefused("inkling mixed batch refused cleanly: " + error);
+    if (!InklingSession::AdvanceBatchWithChunk(lanes, tokens, &chunk.session(),
+                                               prefix, &error, &refused)) {
+      if (refused)
+        throw MixedBatchRefused("inkling mixed batch refused cleanly: " +
+                                error);
       chunk.set_position(0);
-      const auto failure = std::make_exception_ptr(std::runtime_error("Inkling mixed advance failed: " + error));
+      const auto failure = std::make_exception_ptr(
+          std::runtime_error("Inkling mixed advance failed: " + error));
       for (std::size_t i = 0; i < advances.size(); ++i) {
-        if (i < advance_failures.size()) advance_failures[i] = failure;
+        if (i < advance_failures.size())
+          advance_failures[i] = failure;
       }
       return false;
     }
     for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (i < advance_failures.size()) advance_failures[i] = nullptr;
-      auto& lane = dynamic_cast<InklingTextRunnerState&>(advances[i].state.get());
+      if (i < advance_failures.size())
+        advance_failures[i] = nullptr;
+      auto& lane =
+          dynamic_cast<InklingTextRunnerState&>(advances[i].state.get());
       lane.set_position(lane.position() + 1);
     }
     chunk.set_position(next_position);
-    if (next_position == prompt.size()) (void)chunk.session().MarkFrontier();
-    chunk_step = {.consumed_tokens = consumed, .decode_ready = next_position == prompt.size()};
-    static const bool trace = std::getenv("MBUFO_INKLING_MIXED_TRACE") != nullptr;
-    if (trace) std::fprintf(stderr, "[inkling-mixed] lanes=%zu chunk=%zu offset=%zu\n", advances.size(), consumed, offset);
+    if (next_position == prompt.size())
+      (void)chunk.session().MarkFrontier();
+    chunk_step = {.consumed_tokens = consumed,
+                  .decode_ready = next_position == prompt.size()};
+    static const bool trace =
+        std::getenv("MBUFO_INKLING_MIXED_TRACE") != nullptr;
+    if (trace)
+      std::fprintf(stderr, "[inkling-mixed] lanes=%zu chunk=%zu offset=%zu\n",
+                   advances.size(), consumed, offset);
     return true;
   }
 
   // No multi-token merged verify pass for Inkling: explicit refusal.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
-      std::size_t, TextPrefillStep&) const override {
+      std::span<const TextRunnerDecode>, TextRunnerState&,
+      std::span<const TextRunnerToken>, std::size_t, std::size_t,
+      TextPrefillStep&) const override {
     RefuseMixedBatch("inkling has no merged multi-token decode");
   }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kInkling;
   }
-  InklingTextRunner(std::shared_ptr<InklingModel> model, std::uint32_t max_context,
+  InklingTextRunner(std::shared_ptr<InklingModel> model,
+                    std::uint32_t max_context,
                     std::string dspark_model_path = {},
                     std::uint32_t max_draft_tokens = 0)
       : model_(std::move(model)),
@@ -506,7 +553,8 @@ class InklingTextRunner final : public HipTextModelRunner,
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
     std::size_t free_bytes = 0, total_bytes = 0;
     std::optional<std::size_t> capacity;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) capacity = free_bytes;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
+      capacity = free_bytes;
     return {
         .resident_weights_bytes = model_->ResidentBytes(),
         .state_capacity_bytes = capacity,
@@ -518,15 +566,18 @@ class InklingTextRunner final : public HipTextModelRunner,
     };
   }
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    std::vector<TextExecutionPlan> plans{{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    std::vector<TextExecutionPlan> plans{
+        {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
     if (!use_dspark()) {
       for (std::size_t width = 2; width <= 8; ++width) {
-        plans.push_back({.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
+        plans.push_back(
+            {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
       }
     }
     return plans;
   }
-  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary> BuildConstraintVocabulary() const override {
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
     // Structured output is not advertised for this runner: the scheduler
     // eagerly calls PrepareConstraintVocabulary() at load time, and building
     // the vocabulary decodes every token through Model::Decode (full
@@ -534,14 +585,19 @@ class InklingTextRunner final : public HipTextModelRunner,
     // null keeps the default "unsupported" contract.
     return nullptr;
   }
-  [[nodiscard]] std::uint32_t VocabularySize() const override { return model_->VocabSize(); }
+  [[nodiscard]] std::uint32_t VocabularySize() const override {
+    return model_->VocabSize();
+  }
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
     return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kInkling);
   }
 
-  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override { return {"<|content_thinking|>", "<|end_message|>", {}}; }
-  [[nodiscard]] std::vector<TextRunnerToken> Tokenize(std::string_view text) const override {
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return {"<|content_thinking|>", "<|end_message|>", {}};
+  }
+  [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override {
     std::vector<TextRunnerToken> tokens;
     for (const std::int32_t id : model_->Tokenize(text, true)) {
       tokens.push_back(static_cast<TextRunnerToken>(id));
@@ -551,9 +607,11 @@ class InklingTextRunner final : public HipTextModelRunner,
   struct InklingImageContext final : TextPromptContext {
     std::vector<InklingSession::ImageInjection> images;
   };
-  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(const ChatRequest& request) const override {
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest& request) const override {
     const auto prompt = InklingRenderPrompt(request);
-    if (!prompt.has_value() || prompt->empty()) return std::nullopt;
+    if (!prompt.has_value() || prompt->empty())
+      return std::nullopt;
     return Tokenize(*prompt);
   }
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
@@ -561,14 +619,17 @@ class InklingTextRunner final : public HipTextModelRunner,
     const bool has_images = std::ranges::any_of(
         request.messages, [](const auto& m) { return !m.images.empty(); });
     const auto tokens = RenderAndTokenize(request);
-    if (!tokens.has_value()) return std::nullopt;
-    if (!has_images) return TextPreparedPrompt{*tokens, {}, 0};
+    if (!tokens.has_value())
+      return std::nullopt;
+    if (!has_images)
+      return TextPreparedPrompt{*tokens, {}, 0};
     if (!model_->HasVision()) {
       throw std::invalid_argument(
           "image input requires a matching --mmproj BF16 sidecar");
     }
     auto ctx = std::make_shared<InklingImageContext>();
-    const auto img_tok = model_->tokenizer().FindSpecialToken("<|unused_200054|>");
+    const auto img_tok =
+        model_->tokenizer().FindSpecialToken("<|unused_200054|>");
     if (!img_tok.has_value()) {
       throw std::runtime_error("missing <|unused_200054|> token in tokenizer");
     }
@@ -578,7 +639,8 @@ class InklingTextRunner final : public HipTextModelRunner,
     std::size_t scan = 0;
     for (const auto& msg : request.messages) {
       for (const auto& img_bytes : msg.images) {
-        while (scan < tokens->size() && (*tokens)[scan] != placeholder) ++scan;
+        while (scan < tokens->size() && (*tokens)[scan] != placeholder)
+          ++scan;
         if (scan + kVisTokens > tokens->size()) {
           throw std::runtime_error("inkling vision placeholder mismatch");
         }
@@ -621,34 +683,39 @@ class InklingTextRunner final : public HipTextModelRunner,
     }
     st.session().SetImageInjections(ic->images);
   }
-  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(const ChatRequest&) const override {
+  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
+      const ChatRequest&) const override {
     return TextGenerationBackend::InitialOutputState::kContent;
   }
-  [[nodiscard]] std::string Decode(std::span<const TextRunnerToken> tokens) const override {
+  [[nodiscard]] std::string Decode(
+      std::span<const TextRunnerToken> tokens) const override {
     std::vector<std::int32_t> ids;
     ids.reserve(tokens.size());
-    for (const auto t : tokens) ids.push_back(static_cast<std::int32_t>(t));
+    for (const auto t : tokens)
+      ids.push_back(static_cast<std::int32_t>(t));
     return model_->Decode(ids);
   }
   [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
     return std::make_unique<InklingTextRunnerState>(model_);
   }
   [[nodiscard]] bool IsTurnStopToken(std::int32_t token) const noexcept {
-    if (model_->IsStopToken(token)) return true;
+    if (model_->IsStopToken(token))
+      return true;
     return std::ranges::find(turn_stops_, token) != turn_stops_.end();
   }
-  [[nodiscard]] TextPrefillStep Prefill(TextRunnerState& state,
-                                        std::span<const TextRunnerToken> prompt,
-                                        std::size_t offset,
-                                        std::size_t max_input_tokens) const override {
+  [[nodiscard]] TextPrefillStep Prefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
     auto& st = dynamic_cast<InklingTextRunnerState&>(state);
-    static const bool reuse_trace = std::getenv("MBUFO_INKLING_REUSE_TRACE") != nullptr;
+    static const bool reuse_trace =
+        std::getenv("MBUFO_INKLING_REUSE_TRACE") != nullptr;
     if (reuse_trace) {
       std::fprintf(stderr,
-                   "[inkling-reuse] prefill session=%p offset=%zu prompt=%zu position=%zu "
+                   "[inkling-reuse] prefill session=%p offset=%zu prompt=%zu "
+                   "position=%zu "
                    "length=%u frontier=%d checkpoint=%u max=%zu\n",
-                   static_cast<const void*>(&st.session()), offset, prompt.size(),
-                   st.position(), st.session().Length(),
+                   static_cast<const void*>(&st.session()), offset,
+                   prompt.size(), st.position(), st.session().Length(),
                    st.session().FrontierActive() ? 1 : 0,
                    st.session().CheckpointLength(), max_input_tokens);
     }
@@ -665,13 +732,15 @@ class InklingTextRunner final : public HipTextModelRunner,
                   st.session().RewindToFrontier(&rewind_error))) {
         st.set_position(offset);
       } else {
-        throw std::logic_error("Inkling prefill offset does not match retained state");
+        throw std::logic_error(
+            "Inkling prefill offset does not match retained state");
       }
     }
     if (offset >= prompt.size()) {
       throw std::logic_error("Inkling prefill has no remaining input");
     }
-    const std::size_t consumed = std::min(max_input_tokens, prompt.size() - offset);
+    const std::size_t consumed =
+        std::min(max_input_tokens, prompt.size() - offset);
     const std::size_t next_position = offset + consumed;
     if (next_position > max_context_) {
       throw std::runtime_error("Inkling prompt exceeds the served context");
@@ -687,8 +756,10 @@ class InklingTextRunner final : public HipTextModelRunner,
       throw std::runtime_error("Inkling prefill failed: " + err);
     }
     st.set_position(next_position);
-    if (next_position == prompt.size()) (void)st.session().MarkFrontier();
-    return {.consumed_tokens = consumed, .decode_ready = next_position == prompt.size()};
+    if (next_position == prompt.size())
+      (void)st.session().MarkFrontier();
+    return {.consumed_tokens = consumed,
+            .decode_ready = next_position == prompt.size()};
   }
   // Message structure without a tool grammar. The model ends a thinking
   // message with <|end_message|> and must continue with a new
@@ -720,10 +791,12 @@ class InklingTextRunner final : public HipTextModelRunner,
     // and the one after the header is restricted to the two message kinds a
     // grammar-free reply may start with.
     if (n == start) {
-      if (forced != nullptr) *forced = tok_message_model_;
+      if (forced != nullptr)
+        *forced = tok_message_model_;
       return Guard::kForce;
     }
-    if (n < start) return Guard::kNone;
+    if (n < start)
+      return Guard::kNone;
     if (n == start + 1 && history[n - 1] == tok_message_model_) {
       return Guard::kRestrict;
     }
@@ -731,15 +804,18 @@ class InklingTextRunner final : public HipTextModelRunner,
     const auto thinking_ended = [&](std::size_t end) {
       for (std::size_t i = end; i-- > start;) {
         const std::int32_t t = history[i];
-        if (t == tok_thinking_) return true;
-        if (t == tok_content_text_ || t == tok_invoke_) return false;
+        if (t == tok_thinking_)
+          return true;
+        if (t == tok_content_text_ || t == tok_invoke_)
+          return false;
       }
       return false;
     };
     const std::int32_t last = history[n - 1];
     if (last == tok_end_message_) {
       if (thinking_ended(n - 1)) {
-        if (forced != nullptr) *forced = tok_message_model_;
+        if (forced != nullptr)
+          *forced = tok_message_model_;
         return Guard::kForce;
       }
       return Guard::kStop;
@@ -748,40 +824,49 @@ class InklingTextRunner final : public HipTextModelRunner,
     // (no tools can be called without a grammar).
     if (last == tok_message_model_ && n >= start + 2 &&
         history[n - 2] == tok_end_message_ && thinking_ended(n - 2)) {
-      if (forced != nullptr) *forced = tok_content_text_;
+      if (forced != nullptr)
+        *forced = tok_content_text_;
       return Guard::kForce;
     }
     return Guard::kNone;
   }
-  [[nodiscard]] TextDecodeSelection SelectNext(TextRunnerState& state,
-                                               sampling::SamplerState& sampler) const override {
+  [[nodiscard]] TextDecodeSelection SelectNext(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& st = dynamic_cast<InklingTextRunnerState&>(state);
     EnsureGeneration(st);
-    if (st.position() >= max_context_) return {.stop = true, .piece = {}};
+    if (st.position() >= max_context_)
+      return {.stop = true, .piece = {}};
     std::int32_t forced = -1;
     switch (GuardAction(st, sampler, &forced)) {
       case Guard::kForce:
-        return {.stop = false,
-                .token = static_cast<TextRunnerToken>(forced),
-                .piece = model_->Decode(std::span<const std::int32_t>(&forced, 1))};
+        return {
+            .stop = false,
+            .token = static_cast<TextRunnerToken>(forced),
+            .piece = model_->Decode(std::span<const std::int32_t>(&forced, 1))};
       case Guard::kStop:
         return {.stop = true, .token = 0, .piece = {}};
       case Guard::kRestrict: {
         const auto raw = st.session().Logits();
-        if (raw.empty()) throw std::runtime_error("Inkling token selection has no logits");
-        std::vector<float> masked(raw.size(), -std::numeric_limits<float>::infinity());
-        masked[static_cast<std::size_t>(tok_thinking_)] = raw[static_cast<std::size_t>(tok_thinking_)];
-        masked[static_cast<std::size_t>(tok_content_text_)] = raw[static_cast<std::size_t>(tok_content_text_)];
+        if (raw.empty())
+          throw std::runtime_error("Inkling token selection has no logits");
+        std::vector<float> masked(raw.size(),
+                                  -std::numeric_limits<float>::infinity());
+        masked[static_cast<std::size_t>(tok_thinking_)] =
+            raw[static_cast<std::size_t>(tok_thinking_)];
+        masked[static_cast<std::size_t>(tok_content_text_)] =
+            raw[static_cast<std::size_t>(tok_content_text_)];
         const auto choice = static_cast<std::int32_t>(sampler.Sample(masked));
-        return {.stop = false,
-                .token = static_cast<TextRunnerToken>(choice),
-                .piece = model_->Decode(std::span<const std::int32_t>(&choice, 1))};
+        return {
+            .stop = false,
+            .token = static_cast<TextRunnerToken>(choice),
+            .piece = model_->Decode(std::span<const std::int32_t>(&choice, 1))};
       }
       case Guard::kNone:
         break;
     }
     const auto logits = st.session().Logits();
-    if (logits.empty()) throw std::runtime_error("Inkling token selection has no logits");
+    if (logits.empty())
+      throw std::runtime_error("Inkling token selection has no logits");
     const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
     if (st.stop_at_eos() && IsTurnStopToken(token)) {
       return {.stop = true, .token = 0, .piece = {}};
@@ -804,8 +889,7 @@ class InklingTextRunner final : public HipTextModelRunner,
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
     const bool greedy = sampler.config().can_use_unmodified_argmax();
-    if (!use_dspark() || max_tokens <= 1 ||
-        sampler.ForcedToken().has_value() ||
+    if (!use_dspark() || max_tokens <= 1 || sampler.ForcedToken().has_value() ||
         sampler.config().constraint != nullptr ||
         sampler.config().reasoning_budget != nullptr ||
         sampler.NeedsConstraintMask()) {
@@ -813,7 +897,8 @@ class InklingTextRunner final : public HipTextModelRunner,
     }
     auto& st = dynamic_cast<InklingTextRunnerState&>(state);
     EnsureGeneration(st);
-    if (st.position() >= max_context_) return {.stop = true};
+    if (st.position() >= max_context_)
+      return {.stop = true};
     if (GuardAction(st, sampler) != Guard::kNone) {
       return DecodeSingleStep(state, sampler);
     }
@@ -822,7 +907,8 @@ class InklingTextRunner final : public HipTextModelRunner,
                          sampler.config().constraint == nullptr;
     // A round also stops after the assistant header, so the token drawn right
     // after it goes through the guard's restriction.
-    const std::int32_t guard_boundary[2] = {tok_end_message_, tok_message_model_};
+    const std::int32_t guard_boundary[2] = {tok_end_message_,
+                                            tok_message_model_};
     const std::span<const std::int32_t> boundary =
         guarded ? std::span<const std::int32_t>(guard_boundary, 2)
                 : std::span<const std::int32_t>{};
@@ -832,7 +918,8 @@ class InklingTextRunner final : public HipTextModelRunner,
     std::string error;
     bool round_ok = false;
     if (greedy) {
-      round_ok = st.session().SpeculativeRound(n_draft, &block, &error, boundary);
+      round_ok =
+          st.session().SpeculativeRound(n_draft, &block, &error, boundary);
     } else {
       // Sampled requests: lossless speculative sampling against a working
       // copy of the sampler; publish only the RNG / deferred residual draw.
@@ -870,13 +957,15 @@ class InklingTextRunner final : public HipTextModelRunner,
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     return SelectNext(state, sampler);
   }
-  [[nodiscard]] std::size_t CheckpointPosition(const TextRunnerState& state) const override {
+  [[nodiscard]] std::size_t CheckpointPosition(
+      const TextRunnerState& state) const override {
     return dynamic_cast<const InklingTextRunnerState&>(state).position();
   }
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override {
     const auto& st = dynamic_cast<const InklingTextRunnerState&>(state);
-    return st.session().SnapshotBytes(static_cast<std::uint32_t>(st.position()));
+    return st.session().SnapshotBytes(
+        static_cast<std::uint32_t>(st.position()));
   }
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override {
@@ -891,8 +980,8 @@ class InklingTextRunner final : public HipTextModelRunner,
     if (!snap) {
       throw std::runtime_error("Inkling snapshot failed: " + error);
     }
-    return std::make_unique<InklingTextRunnerSnapshot>(
-        model_, std::move(snap), pos);
+    return std::make_unique<InklingTextRunnerSnapshot>(model_, std::move(snap),
+                                                       pos);
   }
   void RestoreOrFork(TextRunnerState& state,
                      const TextRunnerSnapshot& snapshot) const override {
@@ -911,7 +1000,8 @@ class InklingTextRunner final : public HipTextModelRunner,
     }
     st.set_position(inkling_snap->position);
   }
- private:
+
+private:
   std::int32_t tok_end_message_{-1};
   std::int32_t tok_message_model_{-1};
   std::int32_t tok_content_text_{-1};
@@ -929,7 +1019,6 @@ class InklingTextRunner final : public HipTextModelRunner,
   std::vector<std::int32_t> turn_stops_;
 };
 
-
 #endif  // ENGINE_ENABLE_HIP
 }  // namespace
 
@@ -939,7 +1028,8 @@ std::shared_ptr<TextModelRunner> MakeInklingRunner(
     std::shared_ptr<models::inkling::Model> model, std::uint32_t max_context,
     std::string dspark_model_path, std::uint32_t max_draft_tokens) {
   return std::make_shared<InklingTextRunner>(std::move(model), max_context,
-                                             std::move(dspark_model_path), max_draft_tokens);
+                                             std::move(dspark_model_path),
+                                             max_draft_tokens);
 }
 
 #endif

@@ -1,7 +1,8 @@
 #include "src/cli/serve/runners/runner_common.hpp"
-#include "src/cli/serve/inference_backend.hpp"
 
 #include <unistd.h>
+
+#include "src/cli/serve/inference_backend.hpp"
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -44,39 +45,39 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/llama/engine.hpp"
-#include "src/models/laguna/engine.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
-#include "src/models/bge_m3/engine.hpp"
-#include "src/models/embeddinggemma2/engine.hpp"
-#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
-#include "src/cli/serve/encoder_runner.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/compute/npu/npu_lane.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
@@ -188,6 +189,5 @@ mbufo::npu::NpuLaneConfig NpuLaneConfigForDevice(const std::string&) {
   return mbufo::npu::NpuLaneConfig{};
 }
 #endif
-
 
 }  // namespace mbufo::server

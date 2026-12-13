@@ -532,11 +532,13 @@ __device__ __forceinline__ void HcInjectPart(
 /// four-code store. Rows of four streams up to 2,560 wide.
 template<typename XnT, bool kDefer = false, bool kInject = false,
          std::uint32_t kMaxChunks = 10>
-__launch_bounds__(kThreads) __global__ void HcCombineVec4Kernel(
-    float* res, const float* block_out, const float* inject,
-    std::uint32_t inject_parts, const float* gamma, XnT* xn, void* xn_q8,
-    std::uint32_t hidden, float eps, float* defer_w,
-    const float* inject_w = nullptr, float* inject_out = nullptr) {
+__launch_bounds__(kThreads) __global__
+    void HcCombineVec4Kernel(float* res, const float* block_out,
+                             const float* inject, std::uint32_t inject_parts,
+                             const float* gamma, XnT* xn, void* xn_q8,
+                             std::uint32_t hidden, float eps, float* defer_w,
+                             const float* inject_w = nullptr,
+                             float* inject_out = nullptr) {
   constexpr std::uint32_t kStreams = 4;
   __shared__ float shared[kStreams][kThreads / 32];
   // The F16 norm row, regathered for the next mixer's inject partials.
@@ -703,13 +705,16 @@ __launch_bounds__(kThreads) __global__ void HcCombineVec4Kernel(
 /// three float4 each) across the four streams.
 template<bool kNormalize, bool kPrior = false, bool kInject = false,
          std::uint32_t kMaxChunks = 3>
-__launch_bounds__(kThreads) __global__ void HcCombineMoeF16Kernel(
-    float* res, const __half* expert_out, const float* weights,
-    const float* shared_out, const float* gate, std::uint32_t gate_stride,
-    std::uint32_t used, const float* inject, std::uint32_t inject_parts,
-    const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
-    float eps, const float* prior_out, const float* prior_w,
-    const float* inject_w, float* inject_out) {
+__launch_bounds__(kThreads) __global__
+    void HcCombineMoeF16Kernel(float* res, const __half* expert_out,
+                               const float* weights, const float* shared_out,
+                               const float* gate, std::uint32_t gate_stride,
+                               std::uint32_t used, const float* inject,
+                               std::uint32_t inject_parts, const float* gamma,
+                               __half* xn, void* xn_q8, std::uint32_t hidden,
+                               float eps, const float* prior_out,
+                               const float* prior_w, const float* inject_w,
+                               float* inject_out) {
   constexpr std::uint32_t kStreams = 4;
   __shared__ float shared[kStreams][kThreads / 32];
   const std::uint32_t t = blockIdx.x;
@@ -892,4 +897,3 @@ __launch_bounds__(kThreads) __global__ void HcCombineMoeF16Kernel(
     }
   }
 }
-

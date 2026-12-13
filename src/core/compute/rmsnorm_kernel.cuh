@@ -4,9 +4,9 @@
 // other families keep their own variants documented in their TUs).
 
 static __global__ void RmsNormKernel(const float* __restrict__ x,
-                              const float* __restrict__ gamma,
-                              float* __restrict__ out, std::uint32_t dim,
-                              float eps) {
+                                     const float* __restrict__ gamma,
+                                     float* __restrict__ out, std::uint32_t dim,
+                                     float eps) {
   const std::uint32_t t = blockIdx.x;
   const float* row = x + static_cast<std::size_t>(t) * dim;
   float* orow = out + static_cast<std::size_t>(t) * dim;

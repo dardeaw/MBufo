@@ -6,32 +6,31 @@
 // inherit it; the concrete family runners stay in their own .cpp files.
 
 #include <chrono>
-#include <filesystem>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "src/cli/serve/component_text_cache.hpp"
+#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
-#include "src/models/qwen/vision/image_cache.hpp"
-#include "src/core/gguf_reader.hpp"
 #include "src/core/compute/npu/npu_lane.hpp"
 #include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/hip/hip_utils.hpp"
-#include "src/cli/serve/component_text_cache.hpp"
-#include "src/core/hip/transfer_pool.hpp"
-#include "src/cli/serve/logging.hpp"
+#include "src/core/gguf_reader.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
+#include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
-
+#include "src/core/hip/transfer_pool.hpp"
 #include "src/models/gemma4/engine.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/llama/engine.hpp"
+#include "src/models/qwen/vision/image_cache.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
 
 namespace mbufo::server {
@@ -52,17 +51,19 @@ using Clock = std::chrono::steady_clock;
 
 void SetError(std::string* error, std::string message);
 bool DiskCacheEnabled(const TextDiskCacheConfig& config) noexcept;
-template <typename State, typename Tokens>
+template<typename State, typename Tokens>
 bool EndsTurn(const State& state, const Tokens& tokens, int token) {
   return state.stop_at_eos() && tokens.IsStopToken(token);
 }
 bool IsSha256Hex(std::string_view value) noexcept;
-void PrepareVision(const std::shared_ptr<models::qwen::vision::Encoder>& encoder);
+void PrepareVision(
+    const std::shared_ptr<models::qwen::vision::Encoder>& encoder);
 bool FingerprintArtifact(std::string_view label, const core::GgufReader& reader,
                          std::string* fingerprint, std::string* error);
 mbufo::core::npu::NpuScheduler& GlobalNpuScheduler();
 mbufo::npu::NpuLaneConfig NpuLaneConfigForDevice(const std::string& device);
-bool FingerprintArtifactFile(std::string_view label, const std::filesystem::path& path,
+bool FingerprintArtifactFile(std::string_view label,
+                             const std::filesystem::path& path,
                              std::string* fingerprint, std::string* error);
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -303,7 +304,6 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
   };
   return result;
 }
-
 
 #endif  // ENGINE_ENABLE_HIP
 

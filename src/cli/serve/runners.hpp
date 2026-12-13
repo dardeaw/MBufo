@@ -35,9 +35,8 @@ namespace mbufo::server {
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeDeepSeekRunner(
     std::shared_ptr<models::deepseek_v4_flash::Model> model,
-    std::uint32_t max_context, bool use_dspark,
-    std::uint32_t max_draft_tokens, std::string artifact_fingerprint,
-    std::string support_fingerprint);
+    std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
+    std::string artifact_fingerprint, std::string support_fingerprint);
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeFlashNextRunner(
     std::shared_ptr<models::qwen38_flash_next::Model> model,

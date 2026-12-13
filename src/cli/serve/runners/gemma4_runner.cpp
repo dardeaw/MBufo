@@ -1,8 +1,8 @@
+#include <unistd.h>
+
+#include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
-#include "src/cli/serve/inference_backend.hpp"
-
-#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -45,39 +45,39 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/llama/engine.hpp"
-#include "src/models/laguna/engine.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
-#include "src/models/bge_m3/engine.hpp"
-#include "src/models/embeddinggemma2/engine.hpp"
-#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
-#include "src/cli/serve/encoder_runner.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/compute/npu/npu_lane.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
@@ -206,9 +206,9 @@ void Gemma4RenderProperty(const std::string& name, const json::Value& schema,
     out += "description:";
     out += Gemma4Quote(description->get_str());
   }
-  if (const auto* enumeration = schema.find("enum");
-      enumeration != nullptr && enumeration->is_array() &&
-      !enumeration->empty()) {
+  if (const auto* enumeration = schema.find("enum"); enumeration != nullptr &&
+                                                     enumeration->is_array() &&
+                                                     !enumeration->empty()) {
     comma();
     out += "enum:";
     out += Gemma4FormatJson(*enumeration);
@@ -327,8 +327,8 @@ std::string Gemma4StripThinking(std::string_view text) {
   std::size_t cursor = 0;
   while (cursor <= text.size()) {
     const auto end = text.find("<channel|>", cursor);
-    const auto part = text.substr(
-        cursor, end == std::string_view::npos ? end : end - cursor);
+    const auto part =
+        text.substr(cursor, end == std::string_view::npos ? end : end - cursor);
     const auto channel = part.find("<|channel>");
     out += channel == std::string_view::npos ? part : part.substr(0, channel);
     if (end == std::string_view::npos)
@@ -345,16 +345,15 @@ std::string Gemma4StripThinking(std::string_view text) {
 // empty-thought generation prompt.
 std::string Gemma4RenderPrompt(
     std::span<const tokenization::ChatMessage> messages,
-    std::span<const tokenization::ChatTool> tools,
-    bool empty_thought_prompt) {
+    std::span<const tokenization::ChatTool> tools, bool empty_thought_prompt) {
   std::string out;
   std::size_t body_begin = 0;
   std::string system_text;
   if (!messages.empty() &&
       (messages.front().role == tokenization::ChatRole::kSystem ||
        messages.front().role == tokenization::ChatRole::kDeveloper)) {
-    system_text = Gemma4Trim(messages.front().content +
-                             messages.front().framing_suffix);
+    system_text =
+        Gemma4Trim(messages.front().content + messages.front().framing_suffix);
     body_begin = 1;
   }
   if (!system_text.empty() || !tools.empty()) {
@@ -372,8 +371,7 @@ std::string Gemma4RenderPrompt(
       // nothing, matching the template's tool-only forward scan.
       continue;
     }
-    const std::string role =
-        std::string(tokenization::ToString(message.role));
+    const std::string role = std::string(tokenization::ToString(message.role));
     const std::string turn_role = role == "assistant" ? "model" : role;
     const bool continue_model_turn =
         turn_role == "model" && previous_non_tool_role == "assistant";
@@ -394,8 +392,8 @@ std::string Gemma4RenderPrompt(
           first = false;
           out += argument.name;
           out += ":";
-          out += argument.is_string ? Gemma4Quote(argument.value)
-                                    : argument.value;
+          out +=
+              argument.is_string ? Gemma4Quote(argument.value) : argument.value;
         }
         out += "}<tool_call|>";
       }
@@ -446,11 +444,10 @@ std::string Gemma4RenderPrompt(
   return out;
 }
 
-
 class Gemma4TextRunnerState final : public TextRunnerState {
- public:
+public:
   explicit Gemma4TextRunnerState(const std::shared_ptr<Gemma4Model>& model,
-                                const std::string& mtp_model_path = {}) {
+                                 const std::string& mtp_model_path = {}) {
     std::string error;
     session_ = model->CreateSession(&error);
     if (session_ == nullptr) {
@@ -473,18 +470,24 @@ class Gemma4TextRunnerState final : public TextRunnerState {
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
 
- private:
+private:
   std::unique_ptr<Gemma4Session> session_;
   std::size_t position_{0};
 };
 
 class Gemma4TextRunnerSnapshot final : public TextRunnerSnapshot {
- public:
-  Gemma4TextRunnerSnapshot(std::shared_ptr<Gemma4Model> model, std::unique_ptr<models::gemma4::SessionSnapshot> snapshot,
-                           std::size_t position)
-      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+public:
+  Gemma4TextRunnerSnapshot(
+      std::shared_ptr<Gemma4Model> model,
+      std::unique_ptr<models::gemma4::SessionSnapshot> snapshot,
+      std::size_t position)
+      : model(std::move(model)),
+        snapshot(std::move(snapshot)),
+        position(position) {}
 
-  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
+    return snapshot == nullptr ? 0 : snapshot->SizeBytes();
+  }
 
   std::shared_ptr<Gemma4Model> model;
   std::unique_ptr<models::gemma4::SessionSnapshot> snapshot;
@@ -509,7 +512,7 @@ const Gemma4TextRunnerState& RequireGemma4State(const TextRunnerState& state) {
 
 class Gemma4TextRunner final : public HipTextModelRunner,
                                public ISnapshotCapable {
- public:
+public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
@@ -533,9 +536,9 @@ class Gemma4TextRunner final : public HipTextModelRunner,
     if (use_mtp() || advances.empty() || offset != chunk.position() ||
         offset >= prompt.size() || max_input_tokens == 0)
       throw MixedBatchRefused("gemma4 mixed batch preconditions unmet");
-    const std::size_t consumed = std::min<std::size_t>(
-        {max_input_tokens, prompt.size() - offset,
-         Gemma4Session::MaxChunkTokens()});
+    const std::size_t consumed =
+        std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
+                               Gemma4Session::MaxChunkTokens()});
     const std::size_t next_position = offset + consumed;
     if (next_position > max_context_)
       throw MixedBatchRefused("gemma4 mixed batch prompt exceeds context");
@@ -560,7 +563,8 @@ class Gemma4TextRunner final : public HipTextModelRunner,
       throw MixedBatchRefused("gemma4 mixed batch refused cleanly: " + error);
     }
     for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (i < advance_failures.size()) advance_failures[i] = nullptr;
+      if (i < advance_failures.size())
+        advance_failures[i] = nullptr;
       auto& lane = RequireGemma4State(advances[i].state.get());
       lane.set_position(lane.position() + 1);
     }
@@ -581,8 +585,7 @@ class Gemma4TextRunner final : public HipTextModelRunner,
     return sampling::JsonConstraint::ToolFormat::kGemma;
   }
   Gemma4TextRunner(std::shared_ptr<Gemma4Model> model,
-                   std::uint32_t max_context,
-                   std::string mtp_model_path = {},
+                   std::uint32_t max_context, std::string mtp_model_path = {},
                    std::uint32_t max_draft_tokens = 0)
       : model_(std::move(model)),
         max_context_(max_context),
@@ -670,15 +673,15 @@ class Gemma4TextRunner final : public HipTextModelRunner,
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {
     std::vector<TextRunnerToken> tokens;
-    for (const std::int32_t id :
-           model_->tokenizer().Encode(text, [] {
-             tokenization::TokenizerOptions o;
-             o.add_bos = true;
-             return o;
-           }())) {
+    for (const std::int32_t id : model_->tokenizer().Encode(text, [] {
+           tokenization::TokenizerOptions o;
+           o.add_bos = true;
+           return o;
+         }())) {
       if (id < 0) {
-        throw std::invalid_argument("Gemma4 tokenizer returned a token ID "
-                                    "outside the engine range");
+        throw std::invalid_argument(
+            "Gemma4 tokenizer returned a token ID "
+            "outside the engine range");
       }
       tokens.push_back(static_cast<TextRunnerToken>(id));
     }
@@ -765,8 +768,7 @@ class Gemma4TextRunner final : public HipTextModelRunner,
                   hipMemcpyDeviceToHost) != hipSuccess) {
       throw std::runtime_error("Gemma4 logit download failed");
     }
-    const auto token =
-        static_cast<std::int32_t>(sampler.Sample(host_logits));
+    const auto token = static_cast<std::int32_t>(sampler.Sample(host_logits));
     if (gemma.stop_at_eos() && model_->IsStopToken(token)) {
       return {
           .stop = true,
@@ -863,13 +865,17 @@ class Gemma4TextRunner final : public HipTextModelRunner,
     return RequireGemma4State(state).position();
   }
 
-  // With a 4-bit KV grid the engine is sensitive to the prefill chunk shape, so a continuation restored from a position
-  // that is not a multiple of the chunk differs from a cold Sync. Only grid positions are snapshotted then; the pool's
-  // own 2048-token grid checkpoints land on them. Refusing here makes the capture paths skip quietly.
+  // With a 4-bit KV grid the engine is sensitive to the prefill chunk shape, so
+  // a continuation restored from a position that is not a multiple of the chunk
+  // differs from a cold Sync. Only grid positions are snapshotted then; the
+  // pool's own 2048-token grid checkpoints land on them. Refusing here makes
+  // the capture paths skip quietly.
   static void RequireSnapshotGrid(const Gemma4Session& session) {
     const std::uint32_t grid = session.SnapshotGrid();
     if (grid > 1 && session.Length() % grid != 0)
-      throw std::runtime_error("Gemma4 snapshot skipped: position is not on the prefill grid (4-bit KV)");
+      throw std::runtime_error(
+          "Gemma4 snapshot skipped: position is not on the prefill grid (4-bit "
+          "KV)");
   }
 
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
@@ -877,7 +883,8 @@ class Gemma4TextRunner final : public HipTextModelRunner,
     const auto& session = RequireGemma4State(state).session();
     RequireSnapshotGrid(session);
     const std::size_t bytes = session.SnapshotPayloadBytes();
-    if (bytes == 0) throw std::runtime_error("Gemma4 snapshot has no snapshotable state");
+    if (bytes == 0)
+      throw std::runtime_error("Gemma4 snapshot has no snapshotable state");
     return bytes;
   }
 
@@ -892,17 +899,24 @@ class Gemma4TextRunner final : public HipTextModelRunner,
     const auto& gemma = RequireGemma4State(state);
     RequireSnapshotGrid(gemma.session());
     if (gemma.position() != gemma.session().Length())
-      throw std::logic_error("Gemma4 snapshot position does not match the computed KV length");
+      throw std::logic_error(
+          "Gemma4 snapshot position does not match the computed KV length");
     std::string error;
     auto snapshot = gemma.session().SaveSnapshot(&error);
-    if (snapshot == nullptr) throw std::runtime_error("Gemma4 snapshot failed: " + error);
-    return std::make_unique<Gemma4TextRunnerSnapshot>(model_, std::move(snapshot), gemma.session().Length());
+    if (snapshot == nullptr)
+      throw std::runtime_error("Gemma4 snapshot failed: " + error);
+    return std::make_unique<Gemma4TextRunnerSnapshot>(
+        model_, std::move(snapshot), gemma.session().Length());
   }
 
-  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
-    const auto* typed = dynamic_cast<const Gemma4TextRunnerSnapshot*>(&snapshot);
-    if (typed == nullptr || typed->model.get() != model_.get() || typed->snapshot == nullptr)
-      throw std::invalid_argument("Gemma4 snapshot does not belong to this model");
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override {
+    const auto* typed =
+        dynamic_cast<const Gemma4TextRunnerSnapshot*>(&snapshot);
+    if (typed == nullptr || typed->model.get() != model_.get() ||
+        typed->snapshot == nullptr)
+      throw std::invalid_argument(
+          "Gemma4 snapshot does not belong to this model");
     auto& restored = RequireGemma4State(state);
     std::string error;
     if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
@@ -912,7 +926,7 @@ class Gemma4TextRunner final : public HipTextModelRunner,
     restored.set_position(typed->position);
   }
 
- private:
+private:
   std::shared_ptr<Gemma4Model> model_;
   std::uint32_t max_context_;
   std::string mtp_model_path_;
@@ -928,7 +942,8 @@ std::shared_ptr<TextModelRunner> MakeGemma4Runner(
     std::shared_ptr<models::gemma4::Model> model, std::uint32_t max_context,
     std::string mtp_model_path, std::uint32_t max_draft_tokens) {
   return std::make_shared<Gemma4TextRunner>(std::move(model), max_context,
-                                            std::move(mtp_model_path), max_draft_tokens);
+                                            std::move(mtp_model_path),
+                                            max_draft_tokens);
 }
 
 #endif

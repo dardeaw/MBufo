@@ -1,8 +1,8 @@
+#include <unistd.h>
+
+#include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
-#include "src/cli/serve/inference_backend.hpp"
-
-#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -45,39 +45,39 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/llama/engine.hpp"
-#include "src/models/laguna/engine.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
-#include "src/models/bge_m3/engine.hpp"
-#include "src/models/embeddinggemma2/engine.hpp"
-#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
-#include "src/cli/serve/encoder_runner.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/compute/npu/npu_lane.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
@@ -93,9 +93,9 @@ struct QwenImageContext final : TextPromptContext {
   std::shared_ptr<const models::qwen::vision::Prompt> prompt;
 };
 
-tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
-                                                  std::uint32_t max_context,
-                                                  bool qwen4_reasoning = false) {
+tokenization::ChatTemplateOptions QwenChatOptions(
+    const ChatRequest& request, std::uint32_t max_context,
+    bool qwen4_reasoning = false) {
   auto options = tokenization::ResolveQwenChatOptions(request.reasoning,
                                                       request.add_vision_id);
   options.qwen4_reasoning = qwen4_reasoning;
@@ -730,7 +730,8 @@ public:
   // grammar constraints, reasoning budgets, random sampling), so sampled and
   // penalised requests may speculate. Without this the NVI gate in
   // TextModelRunner::DecodeStep sends them down the single-token path: Qwen's
-  // non-thinking defaults (temperature 0.7, presence penalty 1.5) then never use MTP.
+  // non-thinking defaults (temperature 0.7, presence penalty 1.5) then never
+  // use MTP.
   [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
     return use_mtp_;
   }
@@ -894,9 +895,9 @@ public:
   // fails after the batch ran is reported as an interrupted chunk_step with
   // no consumed tokens, so completed decode steps are still delivered.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode> decodes,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const TextRunnerDecode> decodes, TextRunnerState& prefill_state,
+      std::span<const TextRunnerToken> prompt, std::size_t offset,
+      std::size_t max_input_tokens,
       TextPrefillStep& chunk_step) const override {
     auto& qfn = RequireQwenFlashNextState(prefill_state);
     if (!use_mtp_ || decodes.empty() || decodes.size() > 8 ||
@@ -908,11 +909,11 @@ public:
         decodes.size() * (std::size_t{max_draft_tokens_} + 1);
     if (verify_rows >= 1024)
       throw MixedBatchRefused("merged MTP decode exceeds envelope");
-    const std::size_t consumed = std::min<std::size_t>(
-        {max_input_tokens, remaining, 1024 - verify_rows,
-         remaining <= model_->PrefillThroughCapacity()
-             ? model_->PrefillThroughCapacity()
-             : model_->PrefillCapacity()});
+    const std::size_t consumed =
+        std::min<std::size_t>({max_input_tokens, remaining, 1024 - verify_rows,
+                               remaining <= model_->PrefillThroughCapacity()
+                                   ? model_->PrefillThroughCapacity()
+                                   : model_->PrefillCapacity()});
     if (consumed == 0)
       throw MixedBatchRefused("merged MTP decode has no chunk room");
     const auto count = decodes.size();
@@ -973,8 +974,8 @@ public:
           stats.lookup_accepted - before[i].lookup_accepted;
     }
     if (!chunk_outcome.completed) {
-      chunk_step = {.consumed_tokens = 0, .decode_ready = false,
-                    .interrupted = true};
+      chunk_step = {
+          .consumed_tokens = 0, .decode_ready = false, .interrupted = true};
       return steps;
     }
     qfn.set_position(offset + consumed);
@@ -1103,7 +1104,8 @@ std::vector<std::int32_t> GptOssEngineTokens(
 }
 
 std::string GptOssReasoningEffort(const ChatRequest& request) {
-  if (!request.reasoning.effort) return "medium";
+  if (!request.reasoning.effort)
+    return "medium";
   switch (*request.reasoning.effort) {
     case ReasoningEffort::kMinimal:
     case ReasoningEffort::kLow:
@@ -1130,7 +1132,8 @@ std::shared_ptr<TextModelRunner> MakeFlashNextRunner(
     std::string kv_cache_quant) {
   return std::make_shared<QwenFlashNextTextRunner>(
       std::move(model), max_context, use_mtp, max_draft_tokens,
-      std::move(artifact_fingerprint), std::move(mtp_fingerprint), kv_cache_quant);
+      std::move(artifact_fingerprint), std::move(mtp_fingerprint),
+      kv_cache_quant);
 }
 
 #endif

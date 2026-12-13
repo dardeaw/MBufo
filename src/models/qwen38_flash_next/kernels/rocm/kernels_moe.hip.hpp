@@ -579,9 +579,10 @@ __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
 __device__ __forceinline__ uint4 BlkQ8x8ToHalf(std::uint64_t codes,
                                                __half scale) {
   const std::uint32_t lo = static_cast<std::uint32_t>(codes) ^ 0x80808080U;
-  const std::uint32_t hi = static_cast<std::uint32_t>(codes >> 32) ^ 0x80808080U;
-  const __half2 bias = __halves2half2(__ushort_as_half(0x6480),
-                                      __ushort_as_half(0x6480));
+  const std::uint32_t hi =
+      static_cast<std::uint32_t>(codes >> 32) ^ 0x80808080U;
+  const __half2 bias =
+      __halves2half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
   const __half2 sc2 = __halves2half2(scale, scale);
   const auto pair = [&](std::uint32_t word, std::uint32_t sel) {
     const std::uint32_t bits = __builtin_amdgcn_perm(0x64646464U, word, sel);
@@ -601,8 +602,8 @@ __device__ __forceinline__ uint4 BlkQ8x8ToHalf(std::uint64_t codes,
 __device__ __forceinline__ uint4 BlkQ4x8ToHalf(std::uint32_t packed,
                                                __half scale) {
   const std::uint32_t x = packed ^ 0x88888888U;
-  const __half2 bias = __halves2half2(__ushort_as_half(0x6408),
-                                      __ushort_as_half(0x6408));
+  const __half2 bias =
+      __halves2half2(__ushort_as_half(0x6408), __ushort_as_half(0x6408));
   const __half2 sc2 = __halves2half2(scale, scale);
   const auto pair = [&](std::uint32_t shift) {
     const std::uint32_t bits = 0x64006400U | ((x >> shift) & 0xFU) |
@@ -637,8 +638,9 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kRowBlocks = kPackHeads
                                            ? (kQueryRows * kGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || (kQueryRows * kGqa <= 48 && (kQueryRows * kGqa) % 16 == 0),
-                "packed queries fill whole 16-row tiles");
+  static_assert(
+      !kPackHeads || (kQueryRows * kGqa <= 48 && (kQueryRows * kGqa) % 16 == 0),
+      "packed queries fill whole 16-row tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
   constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
@@ -646,7 +648,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == kRowBlocks * kKeyBlocks && 2 * kSTiles <= 8, "two waves per S tile");
+  static_assert(kSTiles == kRowBlocks * kKeyBlocks && 2 * kSTiles <= 8,
+                "two waves per S tile");
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
                 "16-row WMMA tiles");
@@ -731,7 +734,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const bool live = row_live(s_rb, sub);
     const float* q_row =
         q +
-        (static_cast<std::size_t>(live ? local_query : 0) * (kGqa * kWmmaKvHeads * kHeadDim)) +
+        (static_cast<std::size_t>(live ? local_query : 0) *
+         (kGqa * kWmmaKvHeads * kHeadDim)) +
         (static_cast<std::size_t>(live ? row_head(s_rb, sub) : 0) * kHeadDim);
     if constexpr (kI8Mma) {
       (void)q_frag;
@@ -1198,8 +1202,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 #pragma unroll
       for (std::uint32_t n = 0; n < kKRegs; ++n) {
         const std::uint32_t idx = tid + (n * 256);
-        const std::uint32_t key_position =
-            tile_key(tile, idx / (kHeadDim / 8));
+        const std::uint32_t key_position = tile_key(tile, idx / (kHeadDim / 8));
         const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
         const bool live = key_position < context_end;
         uint4 reg = make_uint4(0u, 0u, 0u, 0u);
@@ -1255,14 +1258,14 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
           }
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
-            const float other = __shfl_xor_sync(
-                0xFFFFFFFFFFFFFFFFull, vals[r], 1);
+            const float other =
+                __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, vals[r], 1);
             vals[r] = (lane & 1u) == 0 ? vals[r] + other : other - vals[r];
           }
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
-            const float other = __shfl_xor_sync(
-                0xFFFFFFFFFFFFFFFFull, vals[r], 2);
+            const float other =
+                __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, vals[r], 2);
             vals[r] = (lane & 2u) == 0 ? vals[r] + other : other - vals[r];
           }
 #pragma unroll
@@ -1688,7 +1691,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         }
         const float denominator = row_sum[(rb * 16) + row];
         const std::size_t offset =
-            (static_cast<std::size_t>(row_query(rb, row)) * (kGqa * kWmmaKvHeads * kHeadDim)) +
+            (static_cast<std::size_t>(row_query(rb, row)) *
+             (kGqa * kWmmaKvHeads * kHeadDim)) +
             (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
             (dim_tile * 16) + sub;
         float value =
@@ -2985,11 +2989,10 @@ __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
          : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
          : kType == WeightType::kQ6_K ? (k / 256) * kQ6KBlockBytes
          : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
-         : kType == WeightType::kQ4_0_ROCMFP4_FAST
-             ? (k / 32) * 17
-         : kType == WeightType::kMXFP4 ? (k / 32) * 17
-         : kType == WeightType::kQ4_0 ? (k / 32) * 18
-                                       : (k / 32) * sizeof(Q8_0Block);
+         : kType == WeightType::kQ4_0_ROCMFP4_FAST ? (k / 32) * 17
+         : kType == WeightType::kMXFP4             ? (k / 32) * 17
+         : kType == WeightType::kQ4_0              ? (k / 32) * 18
+                                      : (k / 32) * sizeof(Q8_0Block);
 }
 
 /// Bit `s` of each of the four bytes of `w`, packed into bits 0-3.
@@ -3030,7 +3033,7 @@ __constant__ int8_t kFastCodebook[16] = {0, 1,  2,  3,  4,  6,  8,  10,
 // MXFP4: E2M1 codebook {0,.5,1,1.5,2,3,4,6} times 16 (sign in bit 3),
 // one E8M0 scale per 32-value block. Same Q8_0 presentation as FAST with
 // a halved scale, matching the native MXFP4 vec MoE math bit-for-bit.
-__constant__ int8_t kMxfp4Q8Codes[16] = {0, 8, 16,  24,  32,  48,  64,  96,
+__constant__ int8_t kMxfp4Q8Codes[16] = {0, 8,  16,  24,  32,  48,  64,  96,
                                          0, -8, -16, -24, -32, -48, -64, -96};
 
 __device__ __forceinline__ float FastScaleUe4m3(std::uint8_t e) {
@@ -3270,10 +3273,9 @@ __launch_bounds__(256) __global__
         // Lossless Q8_0 presentation (same math as DequantQ40ToQ8Kernel):
         // d8 = d/16, q8 = (q-8)*16, so d8*q8 == d*(q-8) exactly.
         const auto* blk = f_ptr[u] + ((kb0 + f_c) * 18);
-        const float d =
-            __half2float(*reinterpret_cast<const __half*>(blk));
-        f_dm[u] = __builtin_bit_cast(
-            std::uint32_t, __floats2half2_rn(d * 0.0625F, 0.0f));
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+        f_dm[u] = __builtin_bit_cast(std::uint32_t,
+                                     __floats2half2_rn(d * 0.0625F, 0.0f));
         uint4 q;
         __builtin_memcpy(&q, blk + 2, 16);
         std::uint8_t qs[16];
@@ -3281,10 +3283,10 @@ __launch_bounds__(256) __global__
         std::int8_t c0[16], c1[16];
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-          c0[j] = static_cast<std::int8_t>(
-              (static_cast<int>(qs[j] & 0xF) - 8) * 16);
-          c1[j] = static_cast<std::int8_t>(
-              (static_cast<int>(qs[j] >> 4) - 8) * 16);
+          c0[j] = static_cast<std::int8_t>((static_cast<int>(qs[j] & 0xF) - 8) *
+                                           16);
+          c1[j] =
+              static_cast<std::int8_t>((static_cast<int>(qs[j] >> 4) - 8) * 16);
         }
         __builtin_memcpy(&f_codes[u], c0, 16);
         __builtin_memcpy(&f_codes_hi[u], c1, 16);
@@ -3310,8 +3312,8 @@ __launch_bounds__(256) __global__
         // 4-bit codes (low nibbles are elements 0-15, high nibbles 16-31).
         const auto* blk = f_ptr[u] + ((kb0 + f_c) * 17);
         const float d = exp2f(static_cast<float>(blk[0]) - 128.0F);
-        f_dm[u] = __builtin_bit_cast(
-            std::uint32_t, __floats2half2_rn(d * 0.125F, 0.0f));
+        f_dm[u] = __builtin_bit_cast(std::uint32_t,
+                                     __floats2half2_rn(d * 0.125F, 0.0f));
         uint4 q;
         __builtin_memcpy(&q, blk + 1, 16);
         std::uint8_t qs[16];
@@ -3841,4 +3843,3 @@ __global__ void RoutedScatterKernel(const std::int32_t* __restrict__ ids,
   rows_token[c] = static_cast<std::int32_t>(slot / k);
   rows_slot[c] = static_cast<std::int32_t>(slot);
 }
-

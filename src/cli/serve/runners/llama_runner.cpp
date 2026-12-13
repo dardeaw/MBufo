@@ -1,8 +1,8 @@
+#include <unistd.h>
+
+#include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
-#include "src/cli/serve/inference_backend.hpp"
-
-#include <unistd.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -45,39 +45,39 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
+#include "src/cli/serve/encoder_runner.hpp"
+#include "src/core/compute/npu/npu_lane.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#include "src/models/bge_m3/engine.hpp"
+#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/llama/engine.hpp"
-#include "src/models/laguna/engine.hpp"
+#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/laguna/engine.hpp"
+#include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
-#include "src/models/bge_m3/engine.hpp"
-#include "src/models/embeddinggemma2/engine.hpp"
-#include "src/models/bge_reranker/engine.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
-#include "src/cli/serve/encoder_runner.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/core/compute/npu/npu_lane.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
@@ -114,10 +114,9 @@ std::string LlamaToolDefs(std::span<const tokenization::ChatTool> tools) {
   std::string out;
   for (const auto& tool : tools) {
     out += "{\"name\": " + json::Value(tool.name).dump();
-    const json::Value params =
-        tool.parameters_json.empty()
-            ? json::Value::object()
-            : json::parse(tool.parameters_json);
+    const json::Value params = tool.parameters_json.empty()
+                                   ? json::Value::object()
+                                   : json::parse(tool.parameters_json);
     out += ", \"parameters\": " + params.dump() + "}\n";
   }
   return out;
@@ -178,7 +177,8 @@ std::string LlamaRenderPrompt(const ChatRequest& request) {
         // Canonical custom-tool history: the JSON call only.
         bool first_call = true;
         for (const auto& call : message.tool_calls) {
-          if (!first_call) out += "\n";
+          if (!first_call)
+            out += "\n";
           first_call = false;
           out += "{\"name\": " + json::Value(call.name).dump();
           out += ", \"parameters\": " + LlamaArgsJson(call.arguments) + "}";
@@ -195,8 +195,9 @@ std::string LlamaRenderPrompt(const ChatRequest& request) {
     out += "<|start_header_id|>user<|end_header_id|>\n\n";
     if (!tools_prepended) {
       tools_prepended = true;
-      out += "Given these functions, answer with a JSON call "
-             "{\"name\": NAME, \"parameters\": ARGS}:\n";
+      out +=
+          "Given these functions, answer with a JSON call "
+          "{\"name\": NAME, \"parameters\": ARGS}:\n";
       out += LlamaToolDefs(tools);
       out += "\n";
     }
@@ -206,8 +207,9 @@ std::string LlamaRenderPrompt(const ChatRequest& request) {
   if (!tools_prepended) {
     // No user turn carries the tool block; attach it before generation.
     out += "<|start_header_id|>user<|end_header_id|>\n\n";
-    out += "Given these functions, answer with a JSON call "
-           "{\"name\": NAME, \"parameters\": ARGS}:\n";
+    out +=
+        "Given these functions, answer with a JSON call "
+        "{\"name\": NAME, \"parameters\": ARGS}:\n";
     out += LlamaToolDefs(tools);
     out += "<|eot_id|>";
   }
@@ -225,9 +227,8 @@ bool LagunaEnableThinking(const ChatRequest& request) noexcept {
   return false;
 }
 
-
 class LlamaTextRunnerState final : public TextRunnerState {
- public:
+public:
   explicit LlamaTextRunnerState(const std::shared_ptr<LlamaModel>& model) {
     std::string error;
     session_ = model->CreateSession(&error);
@@ -247,18 +248,24 @@ class LlamaTextRunnerState final : public TextRunnerState {
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
 
- private:
+private:
   std::unique_ptr<LlamaSession> session_;
   std::size_t position_{0};
 };
 
 class LlamaTextRunnerSnapshot final : public TextRunnerSnapshot {
- public:
-  LlamaTextRunnerSnapshot(std::shared_ptr<LlamaModel> model, std::unique_ptr<models::llama::SessionSnapshot> snapshot,
-                          std::size_t position)
-      : model(std::move(model)), snapshot(std::move(snapshot)), position(position) {}
+public:
+  LlamaTextRunnerSnapshot(
+      std::shared_ptr<LlamaModel> model,
+      std::unique_ptr<models::llama::SessionSnapshot> snapshot,
+      std::size_t position)
+      : model(std::move(model)),
+        snapshot(std::move(snapshot)),
+        position(position) {}
 
-  [[nodiscard]] std::size_t PayloadBytes() const noexcept override { return snapshot == nullptr ? 0 : snapshot->SizeBytes(); }
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
+    return snapshot == nullptr ? 0 : snapshot->SizeBytes();
+  }
 
   std::shared_ptr<LlamaModel> model;
   std::unique_ptr<models::llama::SessionSnapshot> snapshot;
@@ -283,20 +290,20 @@ const LlamaTextRunnerState& RequireLlamaState(const TextRunnerState& state) {
 
 class LlamaTextRunner final : public HipTextModelRunner,
                               public ISnapshotCapable {
- public:
+public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): serial DecodeBatch (no speculative decode); native AdvanceBatch and
-  // AdvanceBatchWithPrefillChunk for Q8_0 weights (serial / refusing otherwise); the multi-token merged entry point is
-  // an explicit refusal.
+  // Batch contract (see TextModelRunner): serial DecodeBatch (no speculative
+  // decode); native AdvanceBatch and AdvanceBatchWithPrefillChunk for Q8_0
+  // weights (serial / refusing otherwise); the multi-token merged entry point
+  // is an explicit refusal.
   MBUFO_RUNNER_SERIAL_DECODE_BATCH();
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kLlama;
   }
 
-  LlamaTextRunner(std::shared_ptr<LlamaModel> model,
-                  std::uint32_t max_context)
+  LlamaTextRunner(std::shared_ptr<LlamaModel> model, std::uint32_t max_context)
       : model_(std::move(model)), max_context_(max_context) {
     // A turn ends at <|eot_id|>; the terminal <|end_of_text|> is covered by
     // the engine stop tokens.
@@ -445,12 +452,16 @@ class LlamaTextRunner final : public HipTextModelRunner,
     if (next_position > max_context_) {
       throw std::runtime_error("Llama prompt exceeds the served context");
     }
-    // Incremental on a canonical grid: the engine forwards only up to the last grid boundary at or before the consumed
-    // position (everything once the prompt is complete) and keeps the rest pending, so the forwarded pieces never
-    // depend on the scheduler's budget slicing (a piece's arithmetic depends on its row count).
-    const std::size_t computed_from = offset == 0 ? 0 : llama.session().Length();
-    const std::size_t computed_to =
-        std::max(computed_from, std::size_t{LlamaSession::PrefillTarget(next_position, prompt.size())});
+    // Incremental on a canonical grid: the engine forwards only up to the last
+    // grid boundary at or before the consumed position (everything once the
+    // prompt is complete) and keeps the rest pending, so the forwarded pieces
+    // never depend on the scheduler's budget slicing (a piece's arithmetic
+    // depends on its row count).
+    const std::size_t computed_from =
+        offset == 0 ? 0 : llama.session().Length();
+    const std::size_t computed_to = std::max(
+        computed_from,
+        std::size_t{LlamaSession::PrefillTarget(next_position, prompt.size())});
     if (computed_to > computed_from) {
       const auto prefix = LlamaEngineTokens(prompt.first(computed_to));
       std::string error;
@@ -475,8 +486,7 @@ class LlamaTextRunner final : public HipTextModelRunner,
     if (logits.empty()) {
       throw std::runtime_error("Llama token selection has no logits");
     }
-    const auto token =
-        static_cast<std::int32_t>(sampler.Sample(logits));
+    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
     if (llama.stop_at_eos() && IsTurnStopToken(token)) {
       return {
           .stop = true,
@@ -498,63 +508,85 @@ class LlamaTextRunner final : public HipTextModelRunner,
     }
     auto& llama = RequireLlamaState(state);
     std::string error;
-    if (!llama.session().Evaluate(static_cast<std::int32_t>(token),
-                                   &error)) {
+    if (!llama.session().Evaluate(static_cast<std::int32_t>(token), &error)) {
       throw std::runtime_error("Llama decode failed: " + error);
     }
     llama.set_position(llama.position() + 1);
   }
 
-  // Plain-token advance for every lane through packed layer-synchronous engine passes of up to 8 lanes (one weight
-  // read for the projections of all lanes; per-lane attention; bit-identical to Advance). The engine validates before
-  // it mutates, so a refusal reruns that group serially with nothing half-applied.
-  void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const override {
+  // Plain-token advance for every lane through packed layer-synchronous engine
+  // passes of up to 8 lanes (one weight read for the projections of all lanes;
+  // per-lane attention; bit-identical to Advance). The engine validates before
+  // it mutates, so a refusal reruns that group serially with nothing
+  // half-applied.
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
     constexpr std::size_t kLanes = LlamaSession::kMaxLanes;
-    if (advances.size() < 2 || !model_->PackedLanesExact()) return SerialAdvanceBatch(advances);
+    if (advances.size() < 2 || !model_->PackedLanesExact())
+      return SerialAdvanceBatch(advances);
     for (std::size_t base = 0; base < advances.size(); base += kLanes) {
-      AdvanceGroup(advances.subspan(base, std::min(kLanes, advances.size() - base)));
+      AdvanceGroup(
+          advances.subspan(base, std::min(kLanes, advances.size() - base)));
     }
   }
 
-  // Merged plain-advance + prefill chunk: the lanes step through one packed pass and the chunk runs Extend (the same
-  // prefill core as Prefill) in the same call, so the result is bit-identical to Prefill followed by AdvanceBatch.
-  // Refuses with nothing mutated for shapes the engine cannot host.
+  // Merged plain-advance + prefill chunk: the lanes step through one packed
+  // pass and the chunk runs Extend (the same prefill core as Prefill) in the
+  // same call, so the result is bit-identical to Prefill followed by
+  // AdvanceBatch. Refuses with nothing mutated for shapes the engine cannot
+  // host.
   [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances, std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt, std::size_t offset,
-      std::size_t max_input_tokens, TextPrefillStep& chunk_step) const override {
+      std::span<const TextRunnerAdvance> advances,
+      std::span<std::exception_ptr> advance_failures,
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      TextPrefillStep& chunk_step) const override {
     auto& chunk_state = RequireLlamaState(prefill_state);
-    if (advances.empty() || advances.size() > LlamaSession::kMaxLanes || advance_failures.size() != advances.size() ||
-        offset != chunk_state.position() || offset >= prompt.size() || max_input_tokens == 0 ||
-        !model_->PackedLanesExact()) {
+    if (advances.empty() || advances.size() > LlamaSession::kMaxLanes ||
+        advance_failures.size() != advances.size() ||
+        offset != chunk_state.position() || offset >= prompt.size() ||
+        max_input_tokens == 0 || !model_->PackedLanesExact()) {
       throw MixedBatchRefused("llama mixed batch preconditions unmet");
     }
-    const std::size_t consumed = std::min(max_input_tokens, prompt.size() - offset);
+    const std::size_t consumed =
+        std::min(max_input_tokens, prompt.size() - offset);
     const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_) throw MixedBatchRefused("llama mixed chunk exceeds the served context");
+    if (next_position > max_context_)
+      throw MixedBatchRefused("llama mixed chunk exceeds the served context");
     std::vector<LlamaSession::LaneItem> items;
     items.reserve(advances.size());
     for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (advances[i].token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max())) {
+      if (advances[i].token > static_cast<TextRunnerToken>(
+                                  std::numeric_limits<std::int32_t>::max())) {
         throw MixedBatchRefused("llama mixed token exceeds engine range");
       }
       auto* lane = &RequireLlamaState(advances[i].state.get());
-      if (lane == &chunk_state) throw MixedBatchRefused("llama mixed batch lane is the prefill state");
-      if (lane->position() + 1 > max_context_) throw MixedBatchRefused("llama mixed lane is out of context");
-      items.push_back({&lane->session(), static_cast<std::int32_t>(advances[i].token)});
+      if (lane == &chunk_state)
+        throw MixedBatchRefused("llama mixed batch lane is the prefill state");
+      if (lane->position() + 1 > max_context_)
+        throw MixedBatchRefused("llama mixed lane is out of context");
+      items.push_back(
+          {&lane->session(), static_cast<std::int32_t>(advances[i].token)});
     }
-    const std::size_t computed_from = offset == 0 ? 0 : chunk_state.session().Length();
-    const std::size_t computed_to =
-        std::max(computed_from, std::size_t{LlamaSession::PrefillTarget(next_position, prompt.size())});
+    const std::size_t computed_from =
+        offset == 0 ? 0 : chunk_state.session().Length();
+    const std::size_t computed_to = std::max(
+        computed_from,
+        std::size_t{LlamaSession::PrefillTarget(next_position, prompt.size())});
     const auto prefix = LlamaEngineTokens(prompt.first(computed_to));
-    const LlamaSession::ChunkItem chunk{&chunk_state.session(), std::span<const std::int32_t>(prefix), computed_from};
+    const LlamaSession::ChunkItem chunk{&chunk_state.session(),
+                                        std::span<const std::int32_t>(prefix),
+                                        computed_from};
     std::string error;
     bool refused = false;
     bool lanes_advanced = false;
-    if (!LlamaSession::DecodeBatchWithChunk(items, chunk, &error, &refused, &lanes_advanced)) {
-      if (refused) throw MixedBatchRefused("llama mixed batch refused: " + error);
+    if (!LlamaSession::DecodeBatchWithChunk(items, chunk, &error, &refused,
+                                            &lanes_advanced)) {
+      if (refused)
+        throw MixedBatchRefused("llama mixed batch refused: " + error);
       if (lanes_advanced) {
-        // The lanes took their step; only the chunk failed. The pool reports the chunk failure after recording them.
+        // The lanes took their step; only the chunk failed. The pool reports
+        // the chunk failure after recording them.
         for (std::size_t i = 0; i < advances.size(); ++i) {
           advance_failures[i] = nullptr;
           auto& lane = RequireLlamaState(advances[i].state.get());
@@ -565,7 +597,8 @@ class LlamaTextRunner final : public HipTextModelRunner,
       }
       chunk_state.set_position(0);
       for (std::size_t i = 0; i < advances.size(); ++i) {
-        advance_failures[i] = std::make_exception_ptr(std::runtime_error("Llama mixed advance failed: " + error));
+        advance_failures[i] = std::make_exception_ptr(
+            std::runtime_error("Llama mixed advance failed: " + error));
       }
       return false;
     }
@@ -575,19 +608,25 @@ class LlamaTextRunner final : public HipTextModelRunner,
       lane.set_position(lane.position() + 1);
     }
     chunk_state.set_position(next_position);
-    chunk_step = {.consumed_tokens = consumed, .decode_ready = next_position == prompt.size()};
+    chunk_step = {.consumed_tokens = consumed,
+                  .decode_ready = next_position == prompt.size()};
     static const bool trace = std::getenv("MBUFO_LLAMA_MIXED_TRACE") != nullptr;
     if (trace) {
-      std::fprintf(stderr, "[llama-mixed] lanes=%zu consumed=%zu offset=%zu computed=[%zu,%zu)\n", advances.size(),
-                   consumed, offset, computed_from, computed_to);
+      std::fprintf(stderr,
+                   "[llama-mixed] lanes=%zu consumed=%zu offset=%zu "
+                   "computed=[%zu,%zu)\n",
+                   advances.size(), consumed, offset, computed_from,
+                   computed_to);
     }
     return true;
   }
 
-  // Llama has no multi-token (speculative) decode, so there is nothing to merge a chunk into.
+  // Llama has no multi-token (speculative) decode, so there is nothing to merge
+  // a chunk into.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
-      std::size_t, TextPrefillStep&) const override {
+      std::span<const TextRunnerDecode>, TextRunnerState&,
+      std::span<const TextRunnerToken>, std::size_t, std::size_t,
+      TextPrefillStep&) const override {
     RefuseMixedBatch("llama has no merged multi-token decode");
   }
 
@@ -596,8 +635,9 @@ class LlamaTextRunner final : public HipTextModelRunner,
     return SelectNext(state, sampler);
   }
 
-  // The frontier the engine has actually computed: a prefill whose tail is still pending on the canonical grid has
-  // position() ahead of Length(), and a snapshot may only claim computed rows.
+  // The frontier the engine has actually computed: a prefill whose tail is
+  // still pending on the canonical grid has position() ahead of Length(), and a
+  // snapshot may only claim computed rows.
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     const auto& llama = RequireLlamaState(state);
@@ -608,7 +648,8 @@ class LlamaTextRunner final : public HipTextModelRunner,
       const TextRunnerState& state) const override {
     const auto& llama = RequireLlamaState(state);
     const std::size_t bytes = llama.session().SnapshotPayloadBytes();
-    if (bytes == 0) throw std::runtime_error("Llama snapshot has no computed state");
+    if (bytes == 0)
+      throw std::runtime_error("Llama snapshot has no computed state");
     return bytes;
   }
 
@@ -622,49 +663,66 @@ class LlamaTextRunner final : public HipTextModelRunner,
       const TextRunnerState& state) const override {
     const auto& llama = RequireLlamaState(state);
     if (CheckpointPosition(state) != llama.session().Length()) {
-      throw std::logic_error("Llama snapshot position does not match the computed KV length");
+      throw std::logic_error(
+          "Llama snapshot position does not match the computed KV length");
     }
     std::string error;
     auto snapshot = llama.session().SaveSnapshot(&error);
-    if (snapshot == nullptr) throw std::runtime_error("Llama snapshot failed: " + error);
-    return std::make_unique<LlamaTextRunnerSnapshot>(model_, std::move(snapshot), llama.session().Length());
+    if (snapshot == nullptr)
+      throw std::runtime_error("Llama snapshot failed: " + error);
+    return std::make_unique<LlamaTextRunnerSnapshot>(
+        model_, std::move(snapshot), llama.session().Length());
   }
 
-  void RestoreOrFork(TextRunnerState& state, const TextRunnerSnapshot& snapshot) const override {
-    const auto* llama_snapshot = dynamic_cast<const LlamaTextRunnerSnapshot*>(&snapshot);
-    if (llama_snapshot == nullptr || llama_snapshot->model.get() != model_.get() || llama_snapshot->snapshot == nullptr) {
-      throw std::invalid_argument("Llama snapshot does not belong to this model");
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override {
+    const auto* llama_snapshot =
+        dynamic_cast<const LlamaTextRunnerSnapshot*>(&snapshot);
+    if (llama_snapshot == nullptr ||
+        llama_snapshot->model.get() != model_.get() ||
+        llama_snapshot->snapshot == nullptr) {
+      throw std::invalid_argument(
+          "Llama snapshot does not belong to this model");
     }
     auto& restored = RequireLlamaState(state);
     std::string error;
-    if (!restored.session().RestoreSnapshot(*llama_snapshot->snapshot, &error)) {
+    if (!restored.session().RestoreSnapshot(*llama_snapshot->snapshot,
+                                            &error)) {
       restored.set_position(0);
       throw std::runtime_error("Llama snapshot restore failed: " + error);
     }
     restored.set_position(llama_snapshot->position);
   }
 
- private:
+private:
   void AdvanceGroup(std::span<const TextRunnerAdvance> group) const {
-    if (group.size() < 2) return SerialAdvanceBatch(group);
+    if (group.size() < 2)
+      return SerialAdvanceBatch(group);
     std::vector<LlamaSession::LaneItem> items;
     items.reserve(group.size());
     for (std::size_t i = 0; i < group.size(); ++i) {
-      if (group[i].token > static_cast<TextRunnerToken>(std::numeric_limits<std::int32_t>::max())) {
-        return SerialAdvanceBatch(group);  // the serial path reports the per-lane error
+      if (group[i].token > static_cast<TextRunnerToken>(
+                               std::numeric_limits<std::int32_t>::max())) {
+        return SerialAdvanceBatch(
+            group);  // the serial path reports the per-lane error
       }
       auto& llama = RequireLlamaState(group[i].state.get());
-      if (llama.position() + 1 > max_context_) return SerialAdvanceBatch(group);
-      items.push_back({&llama.session(), static_cast<std::int32_t>(group[i].token)});
+      if (llama.position() + 1 > max_context_)
+        return SerialAdvanceBatch(group);
+      items.push_back(
+          {&llama.session(), static_cast<std::int32_t>(group[i].token)});
     }
     std::string error;
     bool refused = false;
     if (!LlamaSession::StepBatch(items, &error, &refused)) {
-      if (refused) return SerialAdvanceBatch(group);
+      if (refused)
+        return SerialAdvanceBatch(group);
       // Mid-pass failure: no lane can be trusted to have advanced.
       for (const auto& advance : group) {
-        auto failure = std::make_exception_ptr(std::runtime_error("Llama batched decode failed: " + error));
-        if (advance.failure == nullptr) std::rethrow_exception(failure);
+        auto failure = std::make_exception_ptr(
+            std::runtime_error("Llama batched decode failed: " + error));
+        if (advance.failure == nullptr)
+          std::rethrow_exception(failure);
         *advance.failure = failure;
       }
       return;
@@ -705,7 +763,6 @@ std::vector<std::int32_t> GlimmerEngineTokens(
   }
   return converted;
 }
-
 
 // Tool namespace of first appearance, mirroring the template's namespace
 // grouping for the metadata block and the recipient list.
@@ -758,7 +815,9 @@ std::string GlimmerToolDefs(std::span<const tokenization::ChatTool> tools) {
     out += ", \"parameters\": " + params.dump() + "}";
   }
   out += "Example:\nto=example_tool_name.example_function_name\n\n";
-  out += "<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n";
+  out +=
+      "<atem:function_calls>\n<atem:invoke "
+      "name=\"example_tool_name.example_function_name\">\n";
   GlimmerAppendParam(out, "example_parameter_1", "value_1");
   GlimmerAppendParam(out, "example_parameter_2", "line one\nline two");
   out += "\n</atem:invoke>\n</atem:function_calls>";
@@ -803,7 +862,8 @@ std::string GlimmerRenderPrompt(
     system_text = messages.front().content + messages.front().framing_suffix;
     body_begin = 1;
   } else {
-    system_text = "You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.";
+    system_text =
+        "You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.";
   }
   out += "<|start|>system<|message|>" + system_text;
   out += "\n\nReasoning strength: low.";
@@ -829,9 +889,10 @@ std::string GlimmerRenderPrompt(
       }
       if (tool_name.empty())
         tool_name = "unknown";
-    out += "<|start|>tool " + tool_name + "<|message|>" + std::string("<") + "tool_output" + " " + "name" + '=' + '"';
+      out += "<|start|>tool " + tool_name + "<|message|>" + std::string("<") +
+             "tool_output" + " " + "name" + '=' + '"';
       out += tool_name;
-    out += "\">\n" + message.content + "\n</tool_output><|eot|>";
+      out += "\">\n" + message.content + "\n</tool_output><|eot|>";
       continue;
     }
     if (message.role == tokenization::ChatRole::kAssistant) {
@@ -865,7 +926,6 @@ std::string GlimmerRenderPrompt(
   out += "<|start|>assistant";
   return out;
 }
-
 
 #endif  // ENGINE_ENABLE_HIP
 }  // namespace
