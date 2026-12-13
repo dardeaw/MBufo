@@ -1,5 +1,4 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/dflash2_kernels.hpp"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -23,11 +22,12 @@
 #include <vector>
 
 #include "qfn_mmq.h"
-#include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/compute/attention/attention_dispatcher.hpp"
+#include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/dflash2_kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace mbufo::models::qwen38_flash_next::rocm {
@@ -233,16 +233,16 @@ public:
 
 /// Hadamard+sign rotation of K blocks before 4-bit quantization
 /// (MBUFO_KV_Q4_ROT: "1" = rotate every block, "adaptive" = only blocks
-/// with peak/RMS > 3.5). Only meaningful together with MBUFO_KV_Q4.
+/// with peak/RMS > 3.5; unset means adaptive -- the shipped default).
+/// Only meaningful together with MBUFO_KV_Q4.
 /// Rotated blocks carry a negated scale; readers that cannot honor the
 /// flag (in-place WMMA) are gated off in Attention() below.
 [[nodiscard]] int KvKeyRotateMode(KvFormat format) {
   if (!KvKeyIs4Bit(format))
     return 0;
   const char* e = std::getenv("MBUFO_KV_Q4_ROT");
-  if (e == nullptr || e[0] == '\0' || e[0] == '0')
-    return 0;
-  const int mode = e[0] == 'a' || e[0] == 'A' ? 2 : 1;
+  const int mode = mbufo::core::compute::blocked_kv::KvKeyRotateModeFor(
+      e == nullptr ? "" : e);
   static const bool logged = [&] {
     std::fprintf(stderr, "[kv-rot] MBUFO_KV_Q4_ROT mode=%d\n", mode);
     return true;
@@ -283,7 +283,9 @@ public:
   return e[0] == '1' ? 1U : 2U;
 }
 
-[[nodiscard]] bool UseWmmaI8() { return WmmaI8Mode() != 0; }
+[[nodiscard]] bool UseWmmaI8() {
+  return WmmaI8Mode() != 0;
+}
 }  // namespace
 // Legacy hipFree synchronizes unrelated inference streams. Pool allocations
 // have stream-ordered release, so evicting a checkpoint cannot stall a peer.
@@ -910,7 +912,8 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const auto recurrent =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
-  const auto recurrent_floats = (recurrent * sizeof(__half) + sizeof(float) - 1) / sizeof(float);
+  const auto recurrent_floats =
+      (recurrent * sizeof(__half) + sizeof(float) - 1) / sizeof(float);
   std::size_t floats =
       has_mtp() ? std::size_t{options_.max_speculative} * c.HcDim() : 0;
   for (const auto& linear : source.linear_)
@@ -1442,12 +1445,12 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
         // F16 staging copy; EnsureKvStaging still allocates it on demand
         // for any caller that does, so skip the context-sized reservation.
         if (WmmaI8Mode() == 0) {
-          at.kv_stage_k_ = Alloc<__half>(
-              a, static_cast<std::size_t>(max_context) * kv_row, error_msg,
-              &s->allocated_bytes_);
-          at.kv_stage_v_ = Alloc<__half>(
-              a, static_cast<std::size_t>(max_context) * kv_row, error_msg,
-              &s->allocated_bytes_);
+          at.kv_stage_k_ =
+              Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+                            error_msg, &s->allocated_bytes_);
+          at.kv_stage_v_ =
+              Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
+                            error_msg, &s->allocated_bytes_);
           at.kv_stage_cap_ = max_context;
           at.kv_stage_ksrc_ = at.k_cache_kv;
           at.kv_stage_vsrc_ = at.v_cache_kv;
@@ -1687,8 +1690,8 @@ std::size_t Executor::SessionBytes(
   return ((linear * conv + ple) * (rollback_depth + 1) +
           linear * rollback_state) *
              sizeof(float) +
-         linear * state * sizeof(__half) +
-         attention * (kv + index) + sizeof(Session::Control) +
+         linear * state * sizeof(__half) + attention * (kv + index) +
+         sizeof(Session::Control) +
          (mode == core::SessionMode::kSpeculative
               ? kv + index +
                     std::size_t{options_.max_speculative + 1} * c.HcDim() *
@@ -1966,7 +1969,8 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
         continue;
       }
       if (!(q8t_src_ == src && q8t_rows_ == rows && q8t_cols_ == w.cols)) {
-        core::compute::gemm::QuantizeQ8Tiled(src, s_.x_q8t, rows, w.cols, stream_);
+        core::compute::gemm::QuantizeQ8Tiled(src, s_.x_q8t, rows, w.cols,
+                                             stream_);
         q8t_src_ = src;
         q8t_rows_ = rows;
         q8t_cols_ = w.cols;
@@ -1975,12 +1979,12 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
       // core. Uncovered shapes return false and keep the legacy route below
       // bit-identical to before.
       bool w8a8_ok = core::compute::gemm::W8A8GemmVarlen(
-          w.data, s_.x_q8t, out + static_cast<std::size_t>(r0) * w.rows,
-          rows, w.rows, w.cols, stream_);
+          w.data, s_.x_q8t, out + static_cast<std::size_t>(r0) * w.rows, rows,
+          w.rows, w.cols, stream_);
       if (!w8a8_ok) {
-        w8a8_ok = core::compute::gemm::W8A8Gemm(w.data, s_.x_q8t,
-                           out + static_cast<std::size_t>(r0) * w.rows, rows,
-                           w.rows, w.cols, stream_);
+        w8a8_ok = core::compute::gemm::W8A8Gemm(
+            w.data, s_.x_q8t, out + static_cast<std::size_t>(r0) * w.rows, rows,
+            w.rows, w.cols, stream_);
       }
       if (!w8a8_ok) {
         AssignError(error_msg, "W8A8 GEMM failed");
@@ -1990,8 +1994,9 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     return true;
   }
   if (!MatrixRows(n_tokens)) {
-    core::compute::gemm::fn_compat::SmallGemm(w.data, static_cast<int>(SmallType(w.type)), x, out, n_tokens, w.rows, w.cols,
-              stream_);
+    core::compute::gemm::fn_compat::SmallGemm(
+        w.data, static_cast<int>(SmallType(w.type)), x, out, n_tokens, w.rows,
+        w.cols, stream_);
     return true;
   }
   // Wide batches of the unquantized projections (router, alpha/beta,
@@ -2027,10 +2032,9 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                          static_cast<std::size_t>(k), stream_)) {
     return true;
   }
-  if (bf16 &&
-      DenseBf16Gemm(w.data, s_.x_half, out, n_tokens,
-                    static_cast<std::size_t>(m), static_cast<std::size_t>(k),
-                    stream_)) {
+  if (bf16 && DenseBf16Gemm(w.data, s_.x_half, out, n_tokens,
+                            static_cast<std::size_t>(m),
+                            static_cast<std::size_t>(k), stream_)) {
     return true;
   }
   return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg);
@@ -2263,8 +2267,7 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
 }
 
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
-                       const float* inject_w,
-                       const DeviceMixer* next) const {
+                       const float* inject_w, const DeviceMixer* next) const {
   const Config& c = config();
   inject_fused_ = nullptr;
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
@@ -2328,9 +2331,9 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // combine writes those rows as well, or joins that mixer's single launch.
   if (next != nullptr && gamma != nullptr && !MatrixRows(n_tokens) &&
       FusedMixer(*next, n_tokens)) {
-    pending_combine_ = {next,      res,           gamma, s_.block_out,
-                        s_.inject, inject_parts_, s_.xn, s_.xn_q8_1,
-                        n_tokens};
+    pending_combine_ = {next,         res,        gamma,
+                        s_.block_out, s_.inject,  inject_parts_,
+                        s_.xn,        s_.xn_q8_1, n_tokens};
     xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
     return;
   }
@@ -2371,8 +2374,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           s_.lo,
           s_.lo_q8_1,
           static_cast<std::uint32_t>(
-              qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 *
-              32),
+              qfn_mmq_q8_1_bytes(1, static_cast<int>(c.hc_low_rank)) / 36 * 32),
           fused_inject ? m.inject.f32() : nullptr,
           mixed,
           s_.mixed_q8_1,
@@ -2416,8 +2418,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
-                       reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                       stream_, c.hc_low_rank, c.HcDim())) {
+                       reinterpret_cast<__half*>(s_.hc_gate), n_tokens, stream_,
+                       c.hc_low_rank, c.HcDim())) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
@@ -2429,8 +2431,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           m.down.data, s_.xn_q8t, s_.lo, n_tokens, m.down.rows, m.down.cols,
           stream_);
       if (!hc_w8a8_ok) {
-        hc_w8a8_ok = core::compute::gemm::W8A8Gemm(m.down.data, s_.xn_q8t, s_.lo, n_tokens,
-                              m.down.rows, m.down.cols, stream_);
+        hc_w8a8_ok = core::compute::gemm::W8A8Gemm(m.down.data, s_.xn_q8t,
+                                                   s_.lo, n_tokens, m.down.rows,
+                                                   m.down.cols, stream_);
       }
       if (!hc_w8a8_ok) {
         AssignError(error_msg, "W8A8 mixer down projection failed");
@@ -2803,11 +2806,12 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // Phase B-3 (§3.2): shared-core varlen first (this 2560x6144 shape
     // is the Wave64 fixed shape; others keep the legacy route).
     bool ssm_w8a8_ok = core::compute::gemm::W8A8GemmVarlen(
-        l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
-        l.ssm_out.cols, stream_);
+        l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows, l.ssm_out.cols,
+        stream_);
     if (!ssm_w8a8_ok) {
-      ssm_w8a8_ok = core::compute::gemm::W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens,
-                             l.ssm_out.rows, l.ssm_out.cols, stream_);
+      ssm_w8a8_ok = core::compute::gemm::W8A8Gemm(l.ssm_out.data, s_.x_q8t, out,
+                                                  n_tokens, l.ssm_out.rows,
+                                                  l.ssm_out.cols, stream_);
     }
     if (!ssm_w8a8_ok) {
       AssignError(error_msg, "W8A8 GEMM failed");
@@ -2832,9 +2836,9 @@ bool Executor::EnsureKvStaging(Session& session, Session::AttentionState& s,
   const std::size_t kv_value_row =
       KvBlockedRowBytes(kv_row, KvValueBlockBytes(options_.kv_format));
   // Persistent per-layer staging: each attention layer has its own buffer
-  // and validity counter, enabling true incremental dequantization across chunks.
-  if (s.kv_stage_ksrc_ != s.k_cache_kv ||
-      s.kv_stage_vsrc_ != s.v_cache_kv) {
+  // and validity counter, enabling true incremental dequantization across
+  // chunks.
+  if (s.kv_stage_ksrc_ != s.k_cache_kv || s.kv_stage_vsrc_ != s.v_cache_kv) {
     s.kv_stage_ksrc_ = s.k_cache_kv;
     s.kv_stage_vsrc_ = s.v_cache_kv;
     s.kv_stage_valid_ = 0;
@@ -2874,14 +2878,14 @@ bool Executor::EnsureKvStaging(Session& session, Session::AttentionState& s,
   }
   if (need > s.kv_stage_valid_) {
     const std::uint32_t base = s.kv_stage_valid_;
-    if (!rocm::DequantizeKvRows(
-            s.k_cache_kv + std::size_t{base} * kv_key_row,
-            s.kv_stage_k_ + std::size_t{base} * kv_row,
-            s.v_cache_kv + std::size_t{base} * kv_value_row,
-            s.kv_stage_v_ + std::size_t{base} * kv_row, need - base,
-            kv_row, KvKeyBlockBytes(options_.kv_format),
-            KvValueBlockBytes(options_.kv_format),
-            rocm::KvCodecOf(options_.kv_format), stream_)) {
+    if (!rocm::DequantizeKvRows(s.k_cache_kv + std::size_t{base} * kv_key_row,
+                                s.kv_stage_k_ + std::size_t{base} * kv_row,
+                                s.v_cache_kv + std::size_t{base} * kv_value_row,
+                                s.kv_stage_v_ + std::size_t{base} * kv_row,
+                                need - base, kv_row,
+                                KvKeyBlockBytes(options_.kv_format),
+                                KvValueBlockBytes(options_.kv_format),
+                                rocm::KvCodecOf(options_.kv_format), stream_)) {
       return false;
     }
     s.kv_stage_valid_ = need;
@@ -2895,8 +2899,8 @@ bool Executor::EnsureKvStaging(Session& session, Session::AttentionState& s,
       if (host != nullptr &&
           hipMemcpy(host, s.kv_stage_k_, bytes, hipMemcpyDeviceToHost) ==
               hipSuccess &&
-          hipMemcpy(static_cast<char*>(host) + bytes, s.kv_stage_v_,
-                    bytes, hipMemcpyDeviceToHost) == hipSuccess) {
+          hipMemcpy(static_cast<char*>(host) + bytes, s.kv_stage_v_, bytes,
+                    hipMemcpyDeviceToHost) == hipSuccess) {
         if (std::FILE* f = std::fopen(dump, "ab")) {
           const std::uint32_t header[3] = {need, kv_row, base};
           std::fwrite(header, sizeof(header), 1, f);
@@ -2930,8 +2934,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     // cache, Q8 into blocked INT8 rows. FP8 has no fused variant yet, and the
     // 4-bit value layout needs the per-block packing of PrepareAttentionKv, so
     // both take the Dense + PrepareAttentionKv route instead.
-    const bool q8_fused_ok =
-        options_.kv_format != rocm::KvFormat::kQ8;
+    const bool q8_fused_ok = options_.kv_format != rocm::KvFormat::kQ8;
     const bool fused_projection =
         options_.kv_format != rocm::KvFormat::kFp8 &&
         !KvValueIs4Bit(options_.kv_format) &&
@@ -3011,12 +3014,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     Rope(s_.k, n_tokens, c.num_kv_heads, c.head_dim, c.rotary_dim, pos,
          c.rope_theta, stream_, s.rope, yarn_);
     if (KvBlocked(options_.kv_format)) {
-      QuantizeKvRows(s_.k, kv_row, c.head_dim, s.k_cache_kv, kv_row,
-                     c.num_kv_heads, c.head_dim, n_tokens,
-                     rocm::KvCodecOf(options_.kv_format),
-                     KvKeyRange(options_.kv_format),
-                     KvKeyBlockBytes(options_.kv_format), pos, stream_,
-                     KvKeyRotateMode(options_.kv_format));
+      QuantizeKvRows(
+          s_.k, kv_row, c.head_dim, s.k_cache_kv, kv_row, c.num_kv_heads,
+          c.head_dim, n_tokens, rocm::KvCodecOf(options_.kv_format),
+          KvKeyRange(options_.kv_format), KvKeyBlockBytes(options_.kv_format),
+          pos, stream_, KvKeyRotateMode(options_.kv_format));
       QuantizeKvRows(s_.v, kv_row, c.head_dim, s.v_cache_kv, kv_row,
                      c.num_kv_heads, c.head_dim, n_tokens,
                      rocm::KvCodecOf(options_.kv_format),
@@ -3173,9 +3175,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       attn_in.v_codec = attn_disp::DispatchCodec::kFp8;
     }
     attn_in.window = 0;  // dense here (sparse excluded above)
-    const attn_disp::AttentionRoute attn_route =
-        attn_disp::RouteAttention(attn_in, attn_disp::AttentionDispatchPolicy::
-                                                    WithEnvDefaults());
+    const attn_disp::AttentionRoute attn_route = attn_disp::RouteAttention(
+        attn_in, attn_disp::AttentionDispatchPolicy::WithEnvDefaults());
     (void)attn_route;  // current geometries fall through below unchanged.
   }
   // Wide batches run the fused WMMA kernel (never inside a graph: the kv
@@ -3245,13 +3246,21 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                         : nullptr,
                    mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
                    pos0 + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
-                   c.compress_ratio, stream_, last, kbb, vbb, i8_kv ? (KvKeyRotateMode(options_.kv_format) != 0 ? 2U : WmmaI8Mode()) : 0U)) &&
+                   c.compress_ratio, stream_, last, kbb, vbb,
+                   i8_kv ? (KvKeyRotateMode(options_.kv_format) != 0
+                                ? 2U
+                                : WmmaI8Mode())
+                         : 0U)) &&
               (dense_rows == 0 || (last && dense_rows != rows) ||
-               WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), kk, vv,
-                                   nullptr, mask_words_, s_.ctx + at(0),
-                                   dense_rows, pos0, c.num_heads,
-                                   c.num_kv_heads, c.head_dim, c.compress_ratio,
-                                   stream_, last, kbb, vbb, i8_kv ? (KvKeyRotateMode(options_.kv_format) != 0 ? 2U : WmmaI8Mode()) : 0U));
+               WmmaCausalAttention(
+                   s_.q + at(0), s_.attn_gate + at(0), kk, vv, nullptr,
+                   mask_words_, s_.ctx + at(0), dense_rows, pos0, c.num_heads,
+                   c.num_kv_heads, c.head_dim, c.compress_ratio, stream_, last,
+                   kbb, vbb,
+                   i8_kv ? (KvKeyRotateMode(options_.kv_format) != 0
+                                ? 2U
+                                : WmmaI8Mode())
+                         : 0U));
         }
         return ok;
       };
@@ -3336,10 +3345,10 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   if (KvBlocked(options_.kv_format)) {
     const bool k4 = KvKeyIs4Bit(options_.kv_format);
     const bool v4 = KvValueIs4Bit(options_.kv_format);
-    attn_in.k_codec = k4 ? attn_disp::DispatchCodec::kQ4
-                         : attn_disp::DispatchCodec::kQ8;
-    attn_in.v_codec = v4 ? attn_disp::DispatchCodec::kQ4
-                         : attn_disp::DispatchCodec::kQ8;
+    attn_in.k_codec =
+        k4 ? attn_disp::DispatchCodec::kQ4 : attn_disp::DispatchCodec::kQ8;
+    attn_in.v_codec =
+        v4 ? attn_disp::DispatchCodec::kQ4 : attn_disp::DispatchCodec::kQ8;
     if (options_.kv_format == rocm::KvFormat::kFp8)
       attn_in.k_codec = attn_in.v_codec = attn_disp::DispatchCodec::kFp8;
   }
@@ -3349,7 +3358,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       attn_disp::RouteAttention(attn_in, attn_policy);
   if (const char* attn_diag = std::getenv("MBUFO_ATTN_DIAG")) {
     (void)attn_diag;
-    std::fprintf(stderr, "[attn-dispatch] flash-next q=%u kv=%u d=%u route=%s\n",
+    std::fprintf(stderr,
+                 "[attn-dispatch] flash-next q=%u kv=%u d=%u route=%s\n",
                  n_tokens, start_pos + n_tokens, c.head_dim,
                  attn_disp::AttentionRouteName(attn_route));
   }
@@ -3363,12 +3373,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   bool wmma_used = false;
   if (KvBlocked(options_.kv_format)) {
     // Wide batches used to ride the tensor cores via transient F16 staging.
-    // The staging route is gated behind MBUFO_KV_WMMA until its prefill numerics
-    // match the fused blocked kernel: the offline audit measured KL 0.63 at
-    // position 0 through staging versus 0.03 through the fused kernel for the
-    // same cache bytes, so correctness takes the fused path by default.
-    const bool q8_direct =
-        options_.kv_format == KvFormat::kQ8 && UseWmmaI8();
+    // The staging route is gated behind MBUFO_KV_WMMA until its prefill
+    // numerics match the fused blocked kernel: the offline audit measured KL
+    // 0.63 at position 0 through staging versus 0.03 through the fused kernel
+    // for the same cache bytes, so correctness takes the fused path by default.
+    const bool q8_direct = options_.kv_format == KvFormat::kQ8 && UseWmmaI8();
     const char* wmma_env = std::getenv("MBUFO_KV_WMMA");
     const bool wmma_enabled =
         wmma_env != nullptr ? wmma_env[0] != '0' : q8_direct;
@@ -3513,9 +3522,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
 
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
-  const bool paired_gate_type =
-      l.ffn_gate_exps.type == GgmlType::kQ4_K ||
-      l.ffn_gate_exps.type == GgmlType::kQ5_K;
+  const bool paired_gate_type = l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+                                l.ffn_gate_exps.type == GgmlType::kQ5_K;
   const bool down_kquant = l.ffn_down_exps.type == GgmlType::kQ4_K ||
                            l.ffn_down_exps.type == GgmlType::kQ5_K ||
                            (l.ffn_down_exps.type == GgmlType::kQ6_K &&
@@ -3575,7 +3583,8 @@ bool Executor::WideFfn(const DeviceLayer& l, std::uint32_t il,
                       l.router.type == GgmlType::kF16 &&
                       l.shexp_gate.type == GgmlType::kQ8_0 &&
                       l.shexp_up.type == GgmlType::kQ8_0;
-  Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn), &l.hc_ffn);
+  Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
+          &l.hc_ffn);
   if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
              false, no_f32) ||
       !Moe(l, s_.mixed, s_.block_out, rows, error_msg))
@@ -3585,8 +3594,8 @@ bool Executor::WideFfn(const DeviceLayer& l, std::uint32_t il,
   return true;
 }
 
-bool Executor::MoeExpertsWide(const DeviceLayer& l, const float* x,
-                              float* out, std::uint32_t n_tokens,
+bool Executor::MoeExpertsWide(const DeviceLayer& l, const float* x, float* out,
+                              std::uint32_t n_tokens,
                               std::string* error_msg) const {
   PrefillPhase phase(true);
   return MoeExperts(l, x, out, n_tokens, error_msg);
@@ -3598,18 +3607,16 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
-  const bool paired_gate_type =
-      l.ffn_gate_exps.type == GgmlType::kQ4_K ||
-      l.ffn_gate_exps.type == GgmlType::kQ5_K;
+  const bool paired_gate_type = l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+                                l.ffn_gate_exps.type == GgmlType::kQ5_K;
   const std::uint32_t down_tile_rows =
       (l.ffn_down_exps.type == GgmlType::kQ4_K ||
        (!paired_gate_type && l.ffn_down_exps.type == GgmlType::kQ5_K))
           ? 48
-      : paired_gate_type &&
-              (l.ffn_down_exps.type == GgmlType::kQ5_K ||
-               l.ffn_down_exps.type == GgmlType::kQ6_K ||
-               l.ffn_down_exps.type == GgmlType::kQ5_1 ||
-               l.ffn_down_exps.type == GgmlType::kQ8_0)
+      : paired_gate_type && (l.ffn_down_exps.type == GgmlType::kQ5_K ||
+                             l.ffn_down_exps.type == GgmlType::kQ6_K ||
+                             l.ffn_down_exps.type == GgmlType::kQ5_1 ||
+                             l.ffn_down_exps.type == GgmlType::kQ8_0)
           ? 128
           : 64;
   if (!RouteHints(n_tokens, error_msg, down_tile_rows)) {
@@ -3639,15 +3646,13 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // Prefill pairs the gate/up projections and applies SwiGLU without
     // materializing the gate; decode-time batches keep separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
-    const WeightType gate_type = l.ffn_gate_exps.type == GgmlType::kQ4_0
-                                     ? WeightType::kQ4_0
-                                 : l.ffn_gate_exps.type == GgmlType::kQ5_K
-                                     ? WeightType::kQ5_K
-                                 : l.ffn_gate_exps.type == GgmlType::kMXFP4
-                                     ? WeightType::kMXFP4
-                                 : l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST
-                                     ? WeightType::kQ4_0_ROCMFP4_FAST
-                                     : WeightType::kQ4_K;
+    const WeightType gate_type =
+        l.ffn_gate_exps.type == GgmlType::kQ4_0    ? WeightType::kQ4_0
+        : l.ffn_gate_exps.type == GgmlType::kQ5_K  ? WeightType::kQ5_K
+        : l.ffn_gate_exps.type == GgmlType::kMXFP4 ? WeightType::kMXFP4
+        : l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST
+            ? WeightType::kQ4_0_ROCMFP4_FAST
+            : WeightType::kQ4_K;
     // The paired gate/up kernel only covers Q4_K/Q5_K natively; other
     // formats take the two separate routed GEMMs below.
     // Wide prefill buckets gate/up at 128 rows for the paired kernel,
@@ -3656,26 +3661,26 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const bool wide_gate = routed_64_tiles_ != 0;
     const std::uint32_t gate_n_tiles =
         wide_gate ? routed_64_tiles_ : routed_n_tiles_;
-    const std::uint32_t gate_tile_rows = wide_gate ? down_tile_rows : routed_tile_rows_;
+    const std::uint32_t gate_tile_rows =
+        wide_gate ? down_tile_rows : routed_tile_rows_;
     const bool gated_ok =
-        wide_gate &&
-                (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
-                 l.ffn_gate_exps.type == GgmlType::kQ5_K)
+        wide_gate && (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+                      l.ffn_gate_exps.type == GgmlType::kQ5_K)
             ? RoutedGatedF16Gemm(
                   l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,
                   s_.routed_tiles + routed_pair_offset_, routed_pair_tiles_,
                   s_.routed_bounds, s_.rows_token, s_.rows_slot, up_half,
                   c.expert_ff, c.hidden_size, stream_)
             : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
-                             s_.routed_tiles, gate_n_tiles,
-                             gate_tile_rows, s_.routed_bounds, s_.rows_token,
-                             s_.rows_slot, nullptr, s_.gate_e, nullptr,
-                             c.expert_ff, c.hidden_size, stream_) &&
+                             s_.routed_tiles, gate_n_tiles, gate_tile_rows,
+                             s_.routed_bounds, s_.rows_token, s_.rows_slot,
+                             nullptr, s_.gate_e, nullptr, c.expert_ff,
+                             c.hidden_size, stream_) &&
                RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half,
-                             s_.routed_tiles, gate_n_tiles,
-                             gate_tile_rows, s_.routed_bounds, s_.rows_token,
-                             s_.rows_slot, s_.gate_e, nullptr, up_half,
-                             c.expert_ff, c.hidden_size, stream_));
+                             s_.routed_tiles, gate_n_tiles, gate_tile_rows,
+                             s_.routed_bounds, s_.rows_token, s_.rows_slot,
+                             s_.gate_e, nullptr, up_half, c.expert_ff,
+                             c.hidden_size, stream_));
     if (!gated_ok) {
       AssignError(error_msg, "routed F16 gate/up GEMM failed");
       return false;
@@ -3685,10 +3690,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         : l.ffn_down_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST
             ? WeightType::kQ4_0_ROCMFP4_FAST
         : l.ffn_down_exps.type == GgmlType::kMXFP4 ? WeightType::kMXFP4
-        : l.ffn_down_exps.type == GgmlType::kQ4_K ? WeightType::kQ4_K
-        : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
-        : l.ffn_down_exps.type == GgmlType::kQ6_K ? WeightType::kQ6_K
-                                                 : WeightType::kQ5_1;
+        : l.ffn_down_exps.type == GgmlType::kQ4_K  ? WeightType::kQ4_K
+        : l.ffn_down_exps.type == GgmlType::kQ5_K  ? WeightType::kQ5_K
+        : l.ffn_down_exps.type == GgmlType::kQ6_K  ? WeightType::kQ6_K
+                                                   : WeightType::kQ5_1;
     // Prefill takes the 64-token (or 48-token for Q4_K/Q5_K) down tiles: they
     // decode each expert's weights over more rows, also where narrower tiles
     // would be fewer.
@@ -3698,10 +3703,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
                        s_.routed_tiles,
                        wide_down ? routed_64_tiles_ : routed_n_tiles_,
-                       wide_down ? down_tile_rows : routed_tile_rows_, s_.routed_bounds,
-                       s_.rows_slot, s_.rows_slot, nullptr, nullptr,
-                       reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                       c.expert_ff, stream_)) {
+                       wide_down ? down_tile_rows : routed_tile_rows_,
+                       s_.routed_bounds, s_.rows_slot, s_.rows_slot, nullptr,
+                       nullptr, reinterpret_cast<__half*>(s_.down_e),
+                       c.hidden_size, c.expert_ff, stream_)) {
       AssignError(error_msg, "routed F16 down GEMM failed");
       return false;
     }
@@ -3731,8 +3736,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                     s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
                     used, c.hidden_size, stream_);
   } else {
-    core::compute::gemm::fn_compat::MoeEpilogue(s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
-                c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
+    core::compute::gemm::fn_compat::MoeEpilogue(
+        s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
+        c.num_experts + 1, out, n_tokens, used, c.hidden_size, stream_);
   }
   return true;
 }
@@ -4140,12 +4146,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only = WidePrefill(n) && n <= options_.max_batch &&
-                           l.linear &&
-                           !(options_.dflash2_mixed && DflashLayer(il)) &&
-                           DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    const bool half_only =
+        WidePrefill(n) && n <= options_.max_batch && l.linear &&
+        !(options_.dflash2_mixed && DflashLayer(il)) &&
+        DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
+        l.ssm_alpha_beta.cols == l.ssm_in.cols;
     if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
                half_only)) {
       return false;
@@ -4172,15 +4177,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           &session.control_->blocks, start_pos, pool_grid,
                           session.max_context_, sparse, error_msg,
                           last_attention, false, true,
-                          checkpoint ? checkpoint->tokens : 0, session,
-                          false, speculative)) {
+                          checkpoint ? checkpoint->tokens : 0, session, false,
+                          speculative)) {
       return false;
     }
 
     const DeviceMixer* next_mixer =
-        il + 1 < c.num_layers && !c.IsPleLayer(il + 1)
-            ? &layers[il + 1].hc_attn
-            : nullptr;
+        il + 1 < c.num_layers && !c.IsPleLayer(il + 1) ? &layers[il + 1].hc_attn
+                                                       : nullptr;
     const float* next_norm =
         next_mixer != nullptr ? next_mixer->norm.f32() : nullptr;
     const float* next_inject =
@@ -4203,7 +4207,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
                           l.shexp_up.type == GgmlType::kQ8_0;
-      Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn), &l.hc_ffn);
+      Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
+              &l.hc_ffn);
       if (!HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows, error_msg,
                  false, no_f32) ||
           !Moe(l, s_.mixed, s_.block_out, rows, error_msg))

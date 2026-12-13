@@ -3,7 +3,8 @@
 //   2. Option B HuggingFace repo file browser (quant parsing & exact sizes)
 //   3. Background HuggingFace model downloader to MBUFO_MODELS_DIR
 //   4. Semantic GitHub release tag check & detached self-update + restart
-//   5. Persistent server_config.json (port, startup default model, dual-layer auth)
+//   5. Persistent server_config.json (port, startup default model, dual-layer
+//   auth)
 //   6. Offline disk-cache inspection & safe deletion fallback
 #ifndef MBUFO_SERVER_ADMIN_OPS_HPP_
 #define MBUFO_SERVER_ADMIN_OPS_HPP_
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "src/cli/serve/http_server.hpp"
+#include "src/cli/serve/kv_defaults.hpp"
 
 namespace mbufo::server::admin_ops {
 
@@ -29,7 +31,7 @@ struct DefaultModelConfig {
   std::string path;
   std::uint32_t max_context{0};
   std::size_t session_count{1};
-  std::string kv_cache_quant{"q8"};
+  std::string kv_cache_quant{std::string(kDefaultKvQuant)};
   std::string device{"gpu"};
   std::string npu_quant;
   std::string speculative{"off"};
@@ -66,8 +68,7 @@ struct ServerConfig {
 void InitServerRuntime(const std::filesystem::path& config_path,
                        int running_port,
                        const std::filesystem::path& cache_disk_dir,
-                       std::size_t cache_disk_bytes,
-                       bool cli_api_key_active);
+                       std::size_t cache_disk_bytes, bool cli_api_key_active);
 
 [[nodiscard]] int GetRunningPort();
 [[nodiscard]] std::filesystem::path GetConfiguredCacheDiskDir();
@@ -81,28 +82,35 @@ void InitServerRuntime(const std::filesystem::path& config_path,
 /// GET /admin/model-mapping — read model_mapping.json from local repository.
 HttpResponse HandleGetModelMapping(const HttpRequest& req);
 
-/// POST /admin/model-mapping/sync — reload local model_mapping.json from repository.
+/// POST /admin/model-mapping/sync — reload local model_mapping.json from
+/// repository.
 HttpResponse HandleSyncModelMapping(const HttpRequest& req);
 
-/// GET /admin/hf/files?repo=<org/repo> — query HuggingFace tree API, parse quant/shards/sizes.
+/// GET /admin/hf/files?repo=<org/repo> — query HuggingFace tree API, parse
+/// quant/shards/sizes.
 HttpResponse HandleHfListFiles(const HttpRequest& req);
 
-/// POST /admin/download — start background `hf download` into MBUFO_MODELS_DIR/<target_subdir>.
+/// POST /admin/download — start background `hf download` into
+/// MBUFO_MODELS_DIR/<target_subdir>.
 HttpResponse HandleStartDownload(const HttpRequest& req);
 
-/// GET /admin/downloads — inspect active/completed server download jobs & NVMe disk space.
+/// GET /admin/downloads — inspect active/completed server download jobs & NVMe
+/// disk space.
 HttpResponse HandleListDownloads(const HttpRequest& req);
 
 /// POST /admin/download/cancel — stop a running background download job.
 HttpResponse HandleCancelDownload(const HttpRequest& req);
 
-/// GET /admin/update/check — compare baked release tag (mbufo-vX.Y.Z) vs GitHub tags.
+/// GET /admin/update/check — compare baked release tag (mbufo-vX.Y.Z) vs GitHub
+/// tags.
 HttpResponse HandleUpdateCheck(const HttpRequest& req);
 
-/// POST /admin/update/apply — launch scripts/mbufo_self_update.sh to pull, rebuild, and restart.
+/// POST /admin/update/apply — launch scripts/mbufo_self_update.sh to pull,
+/// rebuild, and restart.
 HttpResponse HandleUpdateApply(const HttpRequest& req);
 
-/// GET /admin/update/status — inspect persistent update status JSON + update log tail.
+/// GET /admin/update/status — inspect persistent update status JSON + update
+/// log tail.
 HttpResponse HandleUpdateStatus(const HttpRequest& req);
 
 /// Web UI & API dual-layer authentication endpoints
@@ -116,7 +124,8 @@ HttpResponse HandleGetSettings(const HttpRequest& req,
 HttpResponse HandleSaveSettings(const HttpRequest& req);
 HttpResponse HandleServerRestart(const HttpRequest& req);
 
-/// Offline KV disk-cache inspection/retirement when no live backend owns the directory.
+/// Offline KV disk-cache inspection/retirement when no live backend owns the
+/// directory.
 [[nodiscard]] DiskCacheSnapshot ListDiskCacheOffline(
     const std::filesystem::path& directory, std::uint64_t capacity_bytes);
 [[nodiscard]] DiskCacheDeleteResult DeleteDiskCacheOffline(

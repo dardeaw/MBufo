@@ -291,8 +291,8 @@ void TestGgufTemplateExtraction() {
   auto lookalike_reader = mbufo::core::GgufReader::OpenMemory(
       lookalike_binary.data(), lookalike_binary.size(), &err);
   Expect(lookalike_reader != nullptr, "Look-alike GGUF opens");
-  Expect(mbufo::tokenization::QwenChatTemplate::CreateFromGguf(*lookalike_reader,
-                                                              &err) == nullptr,
+  Expect(mbufo::tokenization::QwenChatTemplate::CreateFromGguf(
+             *lookalike_reader, &err) == nullptr,
          "Qwen3.8 look-alike template is rejected by hash");
 }
 
@@ -614,8 +614,9 @@ void TestToolReplayArgumentsAreContent() {
            "Replayed argument token IDs match tool-result text, including "
            "literal EOS");
 
-    const auto direct = mbufo::tokenization::QwenChatTemplate::RenderAndTokenize(
-        *tokenizer, messages, opts, &err);
+    const auto direct =
+        mbufo::tokenization::QwenChatTemplate::RenderAndTokenize(
+            *tokenizer, messages, opts, &err);
     Expect(direct.has_value(), "Tool replay tokenizes: " + err);
     const auto prepared = mbufo::models::qwen::vision::Prepare(
         *tokenizer, messages, {}, opts, {}, 1024);
@@ -1069,8 +1070,8 @@ void TestEmptyReasoningReplayChangesThinkingSuffixTokens() {
   };
   std::string error;
   const auto tokenizer =
-      mbufo::tokenization::QwenTokenizer::CreateFromVocabulary(vocab, merges,
-                                                              specials, &error);
+      mbufo::tokenization::QwenTokenizer::CreateFromVocabulary(
+          vocab, merges, specials, &error);
   Expect(tokenizer != nullptr, "Tokenizer with a newline merge: " + error);
 
   const auto tpl = mbufo::tokenization::QwenChatTemplate::CreateDefault();
@@ -1193,6 +1194,95 @@ void TestStableBoundaryPrecedesReplacedFinalUserTurn() {
          "opening turn keeps the boundary before the generation prompt");
 }
 
+// Frozen baseline (2026-12-13): lock the current reasoning-effort
+// injections byte-for-byte. Changing an expected string is a baseline
+// change; comparison against the official Jinja template remains a
+// separate pending validation task.
+void TestReasoningEffortGoldenSnapshots() {
+  const std::vector<mbufo::tokenization::ChatMessage> messages = {
+      {mbufo::tokenization::ChatRole::kSystem, "Sys.", "", ""},
+      {mbufo::tokenization::ChatRole::kUser, "Q?", "", ""},
+  };
+  const auto render =
+      [&](const mbufo::tokenization::ChatTemplateOptions& options) {
+        const auto rendered =
+            mbufo::tokenization::QwenChatTemplate::Render(messages, options);
+        Expect(rendered.has_value(), "Reasoning-effort golden render succeeds");
+        return *rendered;
+      };
+
+  // General Qwen3.8-style branch: medium intentionally injects nothing.
+  {
+    mbufo::tokenization::ChatTemplateOptions options;
+    options.qwen4_reasoning = false;
+    options.enable_thinking = true;
+    options.reasoning_effort = mbufo::tokenization::QwenReasoningEffort::kLow;
+    Expect(render(options).find(
+               "Reasoning effort is set to low. Keep your thinking brief and "
+               "focused, moving directly to the conclusion without unnecessary "
+               "elaboration.") != std::string::npos,
+           "general-branch low effort golden");
+  }
+  {
+    mbufo::tokenization::ChatTemplateOptions options;
+    options.qwen4_reasoning = false;
+    options.enable_thinking = true;
+    options.reasoning_effort =
+        mbufo::tokenization::QwenReasoningEffort::kMedium;
+    const auto rendered = render(options);
+    Expect(rendered.find("Reasoning effort is set to") == std::string::npos,
+           "general-branch medium effort injects no instruction");
+  }
+  {
+    mbufo::tokenization::ChatTemplateOptions options;
+    options.qwen4_reasoning = false;
+    options.enable_thinking = true;
+    options.reasoning_effort = mbufo::tokenization::QwenReasoningEffort::kXHigh;
+    Expect(render(options).find(
+               "Reasoning effort is set to xhigh. Please think carefully "
+               "through the task, validate key assumptions, consider plausible "
+               "alternatives, and prioritize correctness, consistency, and "
+               "clarity in the final answer.") != std::string::npos,
+           "general-branch xhigh effort golden");
+  }
+  {
+    mbufo::tokenization::ChatTemplateOptions options;
+    options.qwen4_reasoning = false;
+    options.enable_thinking = false;
+    options.reasoning_effort = mbufo::tokenization::QwenReasoningEffort::kXHigh;
+    Expect(
+        render(options).find("Reasoning effort is set to") == std::string::npos,
+        "thinking disabled injects no general-branch instruction");
+  }
+
+  // Qwen4 branch: short labels, including the frozen medium->high mapping.
+  {
+    struct Case {
+      bool enable_thinking;
+      mbufo::tokenization::QwenReasoningEffort effort;
+      std::string_view instruction;
+    };
+    constexpr std::array cases{
+        Case{false, mbufo::tokenization::QwenReasoningEffort::kXHigh,
+             "Reasoning effort is set to off."},
+        Case{true, mbufo::tokenization::QwenReasoningEffort::kLow,
+             "Reasoning effort is set to low."},
+        Case{true, mbufo::tokenization::QwenReasoningEffort::kMedium,
+             "Reasoning effort is set to high."},
+        Case{true, mbufo::tokenization::QwenReasoningEffort::kXHigh,
+             "Reasoning effort is set to xhigh."},
+    };
+    for (const auto& test_case : cases) {
+      mbufo::tokenization::ChatTemplateOptions options;
+      options.qwen4_reasoning = true;
+      options.enable_thinking = test_case.enable_thinking;
+      options.reasoning_effort = test_case.effort;
+      Expect(render(options).find(test_case.instruction) != std::string::npos,
+             "Qwen4 reasoning effort golden");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1201,6 +1291,7 @@ int main() {
   TestThinkingFraming();
   TestHistoricalThinkingDoesNotEnableNewThinking();
   TestReasoningEffortAndPreservation();
+  TestReasoningEffortGoldenSnapshots();
   TestBoundedOutputLimit();
   TestRenderedPromptBoundFollowsContext();
   TestGgufTemplateExtraction();

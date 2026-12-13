@@ -1,9 +1,5 @@
 #include "src/cli/serve/model_admin_api.hpp"
 
-#include "src/cli/serve/npu_sidecar_proxy.hpp"
-#include "src/cli/serve/npu_serve_wire.hpp"
-#include "src/cli/serve/admin_ops.hpp"
-
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -18,6 +14,11 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "src/cli/serve/admin_ops.hpp"
+#include "src/cli/serve/kv_defaults.hpp"
+#include "src/cli/serve/npu_serve_wire.hpp"
+#include "src/cli/serve/npu_sidecar_proxy.hpp"
 
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -41,10 +42,11 @@ std::uint64_t NowSteadyMs() {
 }
 
 HttpResponse AdminOk(json::Value body) {
-  return {.status = 200,
-          .reason = "OK",
-          .body = body.dump(),
-          .headers = {{"Cache-Control", "no-store, no-cache, must-revalidate"}}};
+  return {
+      .status = 200,
+      .reason = "OK",
+      .body = body.dump(),
+      .headers = {{"Cache-Control", "no-store, no-cache, must-revalidate"}}};
 }
 
 HttpResponse AdminErr(int status, const std::string& reason,
@@ -86,9 +88,11 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
   GgufCatalogFacts facts;
   std::string error;
   const auto reader = core::GgufReader::OpenFile(path, &error);
-  if (reader == nullptr) return facts;
+  if (reader == nullptr)
+    return facts;
   const auto arch = reader->GetMetadataString("general.architecture");
-  if (!arch.has_value()) return facts;
+  if (!arch.has_value())
+    return facts;
   facts.architecture = std::string(*arch);
   const std::string& a = facts.architecture;
   if (const auto ctx = reader->GetMetadataUint64(a + ".context_length");
@@ -103,8 +107,8 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
       f.has_value()) {
     facts.rope_scaling_factor = static_cast<double>(*f);
   }
-  if (const auto o =
-          reader->GetMetadataUint64(a + ".rope.scaling.original_context_length");
+  if (const auto o = reader->GetMetadataUint64(
+          a + ".rope.scaling.original_context_length");
       o.has_value()) {
     facts.rope_scaling_original_context = *o;
   }
@@ -126,7 +130,8 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
 /// DeepSeek's compressed KV is model-fixed; encoders/sidecars have no KV.
 std::vector<std::string> CatalogKvOptions(const std::string& arch,
                                           bool is_chat_gpu) {
-  if (!is_chat_gpu) return {};
+  if (!is_chat_gpu)
+    return {};
   if (arch == "laguna" || arch == "deepseek4" || arch == "deepseek4-dspark") {
     return {"f16"};
   }
@@ -144,17 +149,21 @@ std::string DeriveId(const std::string& path) {
   if (pos != std::string::npos) {
     name = name.substr(0, pos);
   }
-  if (name.empty()) name = path;
+  if (name.empty())
+    name = path;
   return name;
 }
 
 bool IsNonFirstShard(std::string_view filename) {
   const auto pos = filename.find("-of-");
-  if (pos == std::string_view::npos || pos < 6) return false;
+  if (pos == std::string_view::npos || pos < 6)
+    return false;
   const auto shard_part = filename.substr(pos - 6, 6);
-  if (shard_part[0] != '-') return false;
+  if (shard_part[0] != '-')
+    return false;
   for (std::size_t i = 1; i < 6; ++i) {
-    if (shard_part[i] < '0' || shard_part[i] > '9') return false;
+    if (shard_part[i] < '0' || shard_part[i] > '9')
+      return false;
   }
   return shard_part != "-00001";
 }
@@ -171,14 +180,16 @@ std::vector<std::filesystem::path> CollectGgufShards(const std::string& path) {
     std::vector<std::filesystem::path> shards;
     for (const auto& entry :
          std::filesystem::directory_iterator(p.parent_path(), ec)) {
-      if (ec || !entry.is_regular_file(ec)) continue;
+      if (ec || !entry.is_regular_file(ec))
+        continue;
       const std::string ename = entry.path().filename().string();
       if (ename.size() == fname.size() && ename.rfind(prefix, 0) == 0 &&
           ename.substr(pos + 6) == suffix) {
         shards.push_back(entry.path());
       }
     }
-    if (!shards.empty()) return shards;
+    if (!shards.empty())
+      return shards;
   }
   return {p};
 }
@@ -189,7 +200,8 @@ std::size_t TotalGgufBytes(const std::string& path) {
   std::size_t total = 0;
   for (const auto& shard : CollectGgufShards(path)) {
     const auto sz = std::filesystem::file_size(shard, ec);
-    if (!ec) total += static_cast<std::size_t>(sz);
+    if (!ec)
+      total += static_cast<std::size_t>(sz);
   }
   return total;
 }
@@ -198,7 +210,8 @@ std::size_t TotalGgufBytes(const std::string& path) {
 // in one GGUF shard header, or 0 if absent/unreadable.
 std::size_t GgufSsdPleBytes(const std::filesystem::path& shard) {
   std::ifstream f(shard, std::ios::binary);
-  if (!f) return 0;
+  if (!f)
+    return 0;
   auto rd_u32 = [&](std::uint32_t& out) -> bool {
     return static_cast<bool>(f.read(reinterpret_cast<char*>(&out), 4));
   };
@@ -214,58 +227,90 @@ std::size_t GgufSsdPleBytes(const std::filesystem::path& shard) {
   }
   auto skip_str = [&](std::string* out = nullptr) -> bool {
     std::uint64_t len = 0;
-    if (!rd_u64(len) || len > (16ull << 20)) return false;
+    if (!rd_u64(len) || len > (16ull << 20))
+      return false;
     if (out != nullptr && len <= 256) {
       out->resize(static_cast<std::size_t>(len));
-      return static_cast<bool>(f.read(out->data(), static_cast<std::streamsize>(len)));
+      return static_cast<bool>(
+          f.read(out->data(), static_cast<std::streamsize>(len)));
     }
     f.seekg(static_cast<std::streamoff>(len), std::ios::cur);
     return static_cast<bool>(f);
   };
   auto skip_val = [&](auto& self, std::uint32_t t, int depth) -> bool {
-    if (depth > 8) return false;
+    if (depth > 8)
+      return false;
     switch (t) {
-      case 0: case 1: case 7: f.seekg(1, std::ios::cur); return static_cast<bool>(f);
-      case 2: case 3: f.seekg(2, std::ios::cur); return static_cast<bool>(f);
-      case 4: case 5: case 6: f.seekg(4, std::ios::cur); return static_cast<bool>(f);
-      case 10: case 11: case 12: f.seekg(8, std::ios::cur); return static_cast<bool>(f);
-      case 8: return skip_str();
+      case 0:
+      case 1:
+      case 7:
+        f.seekg(1, std::ios::cur);
+        return static_cast<bool>(f);
+      case 2:
+      case 3:
+        f.seekg(2, std::ios::cur);
+        return static_cast<bool>(f);
+      case 4:
+      case 5:
+      case 6:
+        f.seekg(4, std::ios::cur);
+        return static_cast<bool>(f);
+      case 10:
+      case 11:
+      case 12:
+        f.seekg(8, std::ios::cur);
+        return static_cast<bool>(f);
+      case 8:
+        return skip_str();
       case 9: {
         std::uint32_t et = 0;
         std::uint64_t cnt = 0;
-        if (!rd_u32(et) || !rd_u64(cnt) || cnt > 2000000) return false;
+        if (!rd_u32(et) || !rd_u64(cnt) || cnt > 2000000)
+          return false;
         for (std::uint64_t i = 0; i < cnt; ++i) {
-          if (!self(self, et, depth + 1)) return false;
+          if (!self(self, et, depth + 1))
+            return false;
         }
         return true;
       }
-      default: return false;
+      default:
+        return false;
     }
   };
   for (std::uint64_t i = 0; i < n_kv; ++i) {
     std::uint32_t vt = 0;
-    if (!skip_str() || !rd_u32(vt) || !skip_val(skip_val, vt, 0)) return 0;
+    if (!skip_str() || !rd_u32(vt) || !skip_val(skip_val, vt, 0))
+      return 0;
   }
   for (std::uint64_t i = 0; i < n_tensors; ++i) {
     std::string name;
     std::uint32_t nd = 0, tt = 0;
     std::uint64_t off = 0, elems = 1;
-    if (!skip_str(&name) || !rd_u32(nd) || nd > 8) return 0;
+    if (!skip_str(&name) || !rd_u32(nd) || nd > 8)
+      return 0;
     for (std::uint32_t d = 0; d < nd; ++d) {
       std::uint64_t dim = 0;
-      if (!rd_u64(dim)) return 0;
+      if (!rd_u64(dim))
+        return 0;
       elems *= dim;
     }
-    if (!rd_u32(tt) || !rd_u64(off)) return 0;
+    if (!rd_u32(tt) || !rd_u64(off))
+      return 0;
     if (name == "per_layer_token_embd.weight") {
       switch (tt) {
-        case 0: return static_cast<std::size_t>(elems * 4);
+        case 0:
+          return static_cast<std::size_t>(elems * 4);
         case 1:
-        case 30: return static_cast<std::size_t>(elems * 2);
-        case 8: return static_cast<std::size_t>((elems / 32) * 34);
-        case 20: return static_cast<std::size_t>((elems / 32) * 18);
-        case 134: return static_cast<std::size_t>((elems / 32) * 14);
-        default: return 0;
+        case 30:
+          return static_cast<std::size_t>(elems * 2);
+        case 8:
+          return static_cast<std::size_t>((elems / 32) * 34);
+        case 20:
+          return static_cast<std::size_t>((elems / 32) * 18);
+        case 134:
+          return static_cast<std::size_t>((elems / 32) * 14);
+        default:
+          return 0;
       }
     }
   }
@@ -273,27 +318,32 @@ std::size_t GgufSsdPleBytes(const std::filesystem::path& shard) {
 }
 
 // Resident GPU VRAM estimate: total GGUF bytes minus SSD-streamed PLE table
-// (`per_layer_token_embd.weight`), plus ~6% KV/scratch overhead and 512 MiB floor.
+// (`per_layer_token_embd.weight`), plus ~6% KV/scratch overhead and 512 MiB
+// floor.
 std::size_t EstimateResidentBytes(const std::string& path) {
   std::error_code ec;
   std::size_t size = 0;
   std::size_t ssd_ple = 0;
   for (const auto& shard : CollectGgufShards(path)) {
     const auto sz = std::filesystem::file_size(shard, ec);
-    if (!ec) size += static_cast<std::size_t>(sz);
+    if (!ec)
+      size += static_cast<std::size_t>(sz);
     ssd_ple += GgufSsdPleBytes(shard);
   }
-  if (size == 0) return 0;  // unknown; caller treats 0 as "cannot gate"
+  if (size == 0)
+    return 0;  // unknown; caller treats 0 as "cannot gate"
   const std::size_t vram_weights = size > ssd_ple ? size - ssd_ple : size;
   constexpr std::size_t kMib = 1024ull * 1024ull;
-  return static_cast<std::size_t>(vram_weights + vram_weights / 16 + 512 * kMib);
+  return static_cast<std::size_t>(vram_weights + vram_weights / 16 +
+                                  512 * kMib);
 }
 
 std::size_t ReadProcMemKiB(const char* file_path, std::string_view key) {
   std::ifstream input(file_path);
   std::string line;
   while (std::getline(input, line)) {
-    if (line.rfind(key, 0) != 0) continue;
+    if (line.rfind(key, 0) != 0)
+      continue;
     std::istringstream stream(line.substr(key.size()));
     std::size_t kib = 0;
     stream >> kib;
@@ -312,8 +362,10 @@ struct MemorySnapshot {
     if (device_free_bytes.has_value() && host_available_bytes > 0) {
       return std::min(*device_free_bytes, host_available_bytes);
     }
-    if (device_free_bytes.has_value()) return *device_free_bytes;
-    if (host_available_bytes > 0) return host_available_bytes;
+    if (device_free_bytes.has_value())
+      return *device_free_bytes;
+    if (host_available_bytes > 0)
+      return host_available_bytes;
     return std::nullopt;
   }
 
@@ -338,7 +390,8 @@ struct MemorySnapshot {
 
 MemorySnapshot QueryMemorySnapshot(const MemoryProbe& probe) {
   MemorySnapshot snap;
-  snap.host_total_bytes = ReadProcMemKiB("/proc/meminfo", "MemTotal:") * 1024ull;
+  snap.host_total_bytes =
+      ReadProcMemKiB("/proc/meminfo", "MemTotal:") * 1024ull;
   snap.host_available_bytes =
       ReadProcMemKiB("/proc/meminfo", "MemAvailable:") * 1024ull;
   snap.process_rss_bytes =
@@ -387,9 +440,9 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
                                                  bool has_mmproj,
                                                  std::string_view spec_kind) {
   ModelCapabilityProfile prof;
-  const std::string hay = ToLowerAscii(std::string(id_or_name) + " " +
-                                       std::string(family) + " " +
-                                       std::string(path));
+  const std::string hay =
+      ToLowerAscii(std::string(id_or_name) + " " + std::string(family) + " " +
+                   std::string(path));
   if (hay.find("rerank") != std::string::npos) {
     prof.task = "reranker";
     prof.badges.push_back("RERANKER");
@@ -422,7 +475,8 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
                          hay.find("gemma4") != std::string::npos;
   const bool is_glimmer = hay.find("muse-glimmer") != std::string::npos ||
                           hay.find("glimmer") != std::string::npos;
-  const bool is_qwen38 = hay.find("qwen3.8") != std::string::npos || hay.find("qwen4") != std::string::npos;
+  const bool is_qwen38 = hay.find("qwen3.8") != std::string::npos ||
+                         hay.find("qwen4") != std::string::npos;
   const bool is_inkling = hay.find("inkling") != std::string::npos;
 
   if (has_mmproj || is_gemma4 || is_glimmer || is_qwen38 || is_inkling ||
@@ -436,7 +490,8 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
       hay.find("asr") != std::string::npos ||
       hay.find("whisper") != std::string::npos) {
     prof.has_audio = true;
-    if (prof.task != "audio") prof.badges.push_back("AUDIO");
+    if (prof.task != "audio")
+      prof.badges.push_back("AUDIO");
   }
   if (prof.task == "chat") {
     prof.has_tools = true;
@@ -464,18 +519,15 @@ HttpResponse ModelAdminService::Handle(const HttpRequest& req) {
   if (registry_ == nullptr) {
     const bool safe =
         ((req.method == "GET" &&
-          (req.path == "/" || req.path == "/admin" ||
-           req.path == "/admin/" || req.path == "/admin/ui" ||
-           req.path == "/admin/models" ||
-           req.path == "/admin/catalog" ||
-           req.path == "/admin/model-mapping" ||
+          (req.path == "/" || req.path == "/admin" || req.path == "/admin/" ||
+           req.path == "/admin/ui" || req.path == "/admin/models" ||
+           req.path == "/admin/catalog" || req.path == "/admin/model-mapping" ||
            req.path == "/admin/npu/status")) ||
          (req.method == "POST" &&
           (req.path == "/admin/load" || req.path == "/admin/eject")));
     if (!safe) {
       return AdminErr(404, "Not Found",
-                      "admin registry not mounted on this server",
-                      "not_found");
+                      "admin registry not mounted on this server", "not_found");
     }
   }
   if (req.path == "/admin/models" && req.method == "GET")
@@ -552,7 +604,8 @@ HttpResponse ModelAdminService::HandleNpuStatus(const HttpRequest&) {
       json::Value row = json::Value::object();
       row["id"] = info.id;
       json::Value names = json::Value::array();
-      for (const auto& n : info.names) names.push_back(n);
+      for (const auto& n : info.names)
+        names.push_back(n);
       row["names"] = std::move(names);
       row["lane"] = npu_wire::NpuLaneName(info.lane);
       row["kind"] = npu_wire::NpuKindName(info.kind);
@@ -574,7 +627,8 @@ HttpResponse ModelAdminService::HandleUi(const HttpRequest&) {
   resp.status = 200;
   resp.reason = "OK";
   resp.headers.emplace_back("Content-Type", "text/html; charset=utf-8");
-  resp.headers.emplace_back("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  resp.headers.emplace_back("Cache-Control",
+                            "no-store, no-cache, must-revalidate, max-age=0");
   resp.headers.emplace_back("Pragma", "no-cache");
   resp.body = std::string(kModelAdminUiHtml);
   return resp;
@@ -584,8 +638,8 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
   const bool has_gpu = (registry_ != nullptr);
   json::Value resp = json::Value::object();
   resp["object"] = "list";
-  const auto lru_order = has_gpu ? registry_->LruCandidates()
-                                 : std::vector<std::string>{};
+  const auto lru_order =
+      has_gpu ? registry_->LruCandidates() : std::vector<std::string>{};
   json::Value data = json::Value::array();
   const auto gpu_list =
       has_gpu ? registry_->List() : decltype(registry_->List()){};
@@ -595,7 +649,8 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
     row["path"] = info.path;
     row["model_path"] = info.path;
     json::Value names = json::Value::array();
-    for (const auto& name : info.names) names.push_back(name);
+    for (const auto& name : info.names)
+      names.push_back(name);
     row["names"] = std::move(names);
     row["context_length"] = static_cast<std::size_t>(info.max_context);
     row["ready"] = info.ready;
@@ -607,8 +662,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
     row["speculative"] = info.speculative;
     {
       const std::string spec_s =
-          (!info.config.speculative.empty() &&
-           info.config.speculative != "off")
+          (!info.config.speculative.empty() && info.config.speculative != "off")
               ? info.config.speculative
               : (info.speculative ? std::string("mtp") : std::string{});
       const auto prof = ClassifyModelCapabilities(
@@ -620,21 +674,24 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
       row["has_audio"] = prof.has_audio;
       row["has_tools"] = prof.has_tools;
       json::Value caps = json::Value::array();
-      for (const auto& b : prof.badges) caps.push_back(b);
+      for (const auto& b : prof.badges)
+        caps.push_back(b);
       row["capabilities"] = std::move(caps);
     }
     {
       json::Value aliases = json::Value::array();
       for (const auto& n : info.names) {
-        if (n != info.id) aliases.push_back(n);
+        if (n != info.id)
+          aliases.push_back(n);
       }
       row["aliases"] = std::move(aliases);
     }
     row["kv_cache_quant"] = info.config.kv_cache_quant;
     row["is_implicit_default"] = info.is_implicit_default;
     {
-      const GgufCatalogFacts facts =
-          info.path.empty() ? GgufCatalogFacts{} : ReadGgufCatalogFacts(info.path);
+      const GgufCatalogFacts facts = info.path.empty()
+                                         ? GgufCatalogFacts{}
+                                         : ReadGgufCatalogFacts(info.path);
       row["architecture"] = facts.architecture;
       row["native_context"] = facts.native_context;
       row["yarn_extension_supported"] = facts.yarn_extension_supported;
@@ -697,7 +754,8 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
     // one base_url, so a base_url lookup always resolves to the first tier
     // (d3-lite-npu) and mislabels whichever tier is actually running.
     const SidecarLaunchSpec* spec = FindSidecarSpec(st.id);
-    if (spec == nullptr) continue;
+    if (spec == nullptr)
+      continue;
     json::Value row = json::Value::object();
     row["id"] = spec->id;
     row["path"] = spec->base_url;
@@ -752,19 +810,17 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
 #ifdef MBUFO_ENABLE_NPU
   if (npu_registry_ != nullptr) {
     for (const auto& info : npu_registry_->List()) {
-      if (!npu_holder_.IsLoaded(info.id)) continue;
+      if (!npu_holder_.IsLoaded(info.id))
+        continue;
       std::string task = "chat";
       std::string cap = "NPU";
-      if (info.lane ==
-          mbufo::core::npu::NpuModelLane::kAsr) {
+      if (info.lane == mbufo::core::npu::NpuModelLane::kAsr) {
         task = "audio";
         cap = "AUDIO";
-      } else if (info.lane ==
-                 mbufo::core::npu::NpuModelLane::kTts) {
+      } else if (info.lane == mbufo::core::npu::NpuModelLane::kTts) {
         task = "tts";
         cap = "SPEECH";
-      } else if (info.lane ==
-                 mbufo::core::npu::NpuModelLane::kImage) {
+      } else if (info.lane == mbufo::core::npu::NpuModelLane::kImage) {
         task = "image_generation";
         cap = "IMAGE";
       }
@@ -773,15 +829,15 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
       row["path"] = info.artifact;
       row["model_path"] = info.artifact;
       json::Value names = json::Value::array();
-      for (const auto& n : info.names) names.push_back(n);
+      for (const auto& n : info.names)
+        names.push_back(n);
       row["names"] = std::move(names);
       row["context_length"] = 0;
       row["ready"] = true;
       row["is_default"] = info.is_default;
       row["task"] = task;
       row["has_vision"] = false;
-      row["has_audio"] =
-          task == "audio" || task == "tts";
+      row["has_audio"] = task == "audio" || task == "tts";
       row["has_tools"] = false;
       json::Value caps = json::Value::array();
       caps.push_back(cap);
@@ -859,15 +915,17 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
   }
 
   // Also include the ancestor models root of any currently loaded model
-  // (walking up to 3 levels to find a directory containing multiple model folders
-  // or named *models*) plus /mnt/nvme-data/mbufo-models if present.
+  // (walking up to 3 levels to find a directory containing multiple model
+  // folders or named *models*) plus /mnt/nvme-data/mbufo-models if present.
   auto add_root_unique = [&](const std::filesystem::path& cand) {
     std::error_code ec;
-    if (!std::filesystem::exists(cand, ec) || !std::filesystem::is_directory(cand, ec))
+    if (!std::filesystem::exists(cand, ec) ||
+        !std::filesystem::is_directory(cand, ec))
       return;
     const std::string cs = cand.string();
     for (const auto& r : roots) {
-      if (r.string() == cs) return;
+      if (r.string() == cs)
+        return;
     }
     roots.push_back(cand);
   };
@@ -877,7 +935,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
   const auto loaded_list =
       registry_ ? registry_->List() : decltype(registry_->List()){};
   for (const auto& info : loaded_list) {
-    if (info.path.empty()) continue;
+    if (info.path.empty())
+      continue;
     std::filesystem::path p(info.path);
     std::filesystem::path cur = p.parent_path();
     std::filesystem::path best;
@@ -888,18 +947,19 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
         best = cur;
         break;
       }
-      if (best.empty()) best = cur;
+      if (best.empty())
+        best = cur;
     }
     if (!best.empty()) {
       bool covered = false;
       for (const auto& r : roots) {
-        if (info.path.rfind(r.string(), 0) == 0 &&
-            r.string() != "models") {
+        if (info.path.rfind(r.string(), 0) == 0 && r.string() != "models") {
           covered = true;
           break;
         }
       }
-      if (!covered) add_root_unique(best);
+      if (!covered)
+        add_root_unique(best);
     }
   }
 
@@ -929,11 +989,14 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
         continue;
       }
       std::error_code entry_ec;
-      if (!it->is_regular_file(entry_ec)) continue;
+      if (!it->is_regular_file(entry_ec))
+        continue;
       const auto& p = it->path();
-      if (ToLowerAscii(p.extension().string()) != ".gguf") continue;
+      if (ToLowerAscii(p.extension().string()) != ".gguf")
+        continue;
       const std::string fname = p.filename().string();
-      if (IsNonFirstShard(fname)) continue;
+      if (IsNonFirstShard(fname))
+        continue;
 
       std::string family = "other";
       std::error_code rel_ec;
@@ -991,16 +1054,21 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
   };
   auto role_to_spec = [](GgufRole role) -> std::string {
     switch (role) {
-      case GgufRole::kDraftMtp: return "mtp";
-      case GgufRole::kDraftDFlash: return "dflash2";
-      case GgufRole::kDraftDSpark: return "dspark";
-      default: return "";
+      case GgufRole::kDraftMtp:
+        return "mtp";
+      case GgufRole::kDraftDFlash:
+        return "dflash2";
+      case GgufRole::kDraftDSpark:
+        return "dspark";
+      default:
+        return "";
     }
   };
 
   json::Value models = json::Value::array();
   for (const auto& f : files) {
-    if (f.role != GgufRole::kMainModel) continue;
+    if (f.role != GgufRole::kMainModel)
+      continue;
     const std::string full_path = f.path.string();
     const std::string derived_id = DeriveId(full_path);
 
@@ -1030,22 +1098,19 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     const bool is_qwen35_35b_or_ornith =
         id_lower.find("qwen3.5-35b") != std::string::npos ||
         id_lower.find("ornith-1.5-35b") != std::string::npos;
-    const bool is_gemma4_26b =
-        fam_lower == "gemma-4-26b" ||
-        (id_lower.find("gemma-4") != std::string::npos &&
-         id_lower.find("26b") != std::string::npos);
-    const bool is_glimmer =
-        fam_lower.find("glimmer") != std::string::npos ||
-        id_lower.find("glimmer") != std::string::npos;
+    const bool is_gemma4_26b = fam_lower == "gemma-4-26b" ||
+                               (id_lower.find("gemma-4") != std::string::npos &&
+                                id_lower.find("26b") != std::string::npos);
+    const bool is_glimmer = fam_lower.find("glimmer") != std::string::npos ||
+                            id_lower.find("glimmer") != std::string::npos;
     const bool is_deepseek_v4 =
         fam_lower.find("deepseek") != std::string::npos ||
         id_lower.find("deepseek") != std::string::npos;
     const bool is_tiel_coder =
         fam_lower.find("tiel-coder") != std::string::npos ||
         id_lower.find("tiel-coder") != std::string::npos;
-    const bool is_inkling =
-        fam_lower.find("inkling") != std::string::npos ||
-        id_lower.find("inkling") != std::string::npos;
+    const bool is_inkling = fam_lower.find("inkling") != std::string::npos ||
+                            id_lower.find("inkling") != std::string::npos;
     if (is_inkling && id_lower.find("q4_k_xl") != std::string::npos) {
       continue;
     }
@@ -1055,8 +1120,9 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       continue;
     }
 
-    // Supported speculative modes matched strictly against inference_backend.cpp.
-    // Note: Qwen3.8-27B (QwenGpuModel) supports DFlash2 only and rejects MTP.
+    // Supported speculative modes matched strictly against
+    // inference_backend.cpp. Note: Qwen3.8-27B (QwenGpuModel) supports DFlash2
+    // only and rejects MTP.
     std::vector<std::string> supported_spec;
     if (is_qwen38_flash_next || is_gemma4_26b || is_tiel_coder) {
       supported_spec.push_back("mtp");
@@ -1068,27 +1134,30 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
 
     auto family_matches = [&](const std::string& cand_family) {
       const std::string cf = ToLowerAscii(cand_family);
-      if (cf == fam_lower) return true;
-      if (is_qwen38_flash_next && is_flash_next_family(cf)) return true;
+      if (cf == fam_lower)
+        return true;
+      if (is_qwen38_flash_next && is_flash_next_family(cf))
+        return true;
       return false;
     };
 
     std::vector<std::pair<bool, std::string>> draft_cands;
     for (const auto& cf : files) {
       const std::string mode = role_to_spec(cf.role);
-      if (mode.empty()) continue;
+      if (mode.empty())
+        continue;
       if (std::find(supported_spec.begin(), supported_spec.end(), mode) ==
           supported_spec.end()) {
         continue;
       }
-      if (!family_matches(cf.family)) continue;
+      if (!family_matches(cf.family))
+        continue;
       draft_cands.emplace_back(ToLowerAscii(cf.family) != fam_lower,
                                cf.path.string());
     }
-    std::stable_sort(draft_cands.begin(), draft_cands.end(),
-                     [](const auto& a, const auto& b) {
-                       return a.first < b.first;
-                     });
+    std::stable_sort(
+        draft_cands.begin(), draft_cands.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
 
     std::vector<std::string> compatible_drafts;
     std::string sug_mtp;
@@ -1106,8 +1175,10 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     for (const auto& [_, dpath] : draft_cands) {
       compatible_drafts.push_back(dpath);
       const GgufRole dr = ClassifyGguf(std::filesystem::path(dpath));
-      if (dr == GgufRole::kDraftMtp && sug_mtp.empty()) sug_mtp = dpath;
-      if (dr == GgufRole::kDraftDFlash && sug_dflash.empty()) sug_dflash = dpath;
+      if (dr == GgufRole::kDraftMtp && sug_mtp.empty())
+        sug_mtp = dpath;
+      if (dr == GgufRole::kDraftDFlash && sug_dflash.empty())
+        sug_dflash = dpath;
       if (dr == GgufRole::kDraftDSpark &&
           (sug_dspark.empty() || (is_bf16(dpath) && !is_bf16(sug_dspark)))) {
         sug_dspark = dpath;
@@ -1120,26 +1191,29 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
 
     // External --mmproj is only accepted on Qwen3.8-Flash-Next, Qwen3.8-27B,
     // and Qwen3.5/Ornith 35B-A3B. Prefer BF16 (matching mbufo.service).
-    const bool arch_supports_mmproj =
-        is_qwen38_flash_next || is_qwen38_27b || is_qwen35_35b_or_ornith ||
-        is_inkling;
+    const bool arch_supports_mmproj = is_qwen38_flash_next || is_qwen38_27b ||
+                                      is_qwen35_35b_or_ornith || is_inkling;
     std::vector<std::pair<int, std::string>> mm_cands;
     if (arch_supports_mmproj) {
       for (const auto& cf : files) {
-        if (cf.role != GgufRole::kMmproj) continue;
-        if (!family_matches(cf.family)) continue;
+        if (cf.role != GgufRole::kMmproj)
+          continue;
+        if (!family_matches(cf.family))
+          continue;
         const std::string lower_fn = ToLowerAscii(cf.path.filename().string());
-        const int is_not_bf16 = lower_fn.find("bf16") == std::string::npos ? 1 : 0;
+        const int is_not_bf16 =
+            lower_fn.find("bf16") == std::string::npos ? 1 : 0;
         const int not_exact_fam = ToLowerAscii(cf.family) != fam_lower ? 1 : 0;
-        mm_cands.emplace_back(is_not_bf16 * 2 + not_exact_fam, cf.path.string());
+        mm_cands.emplace_back(is_not_bf16 * 2 + not_exact_fam,
+                              cf.path.string());
       }
-      std::stable_sort(mm_cands.begin(), mm_cands.end(),
-                       [](const auto& a, const auto& b) {
-                         return a.first < b.first;
-                       });
+      std::stable_sort(
+          mm_cands.begin(), mm_cands.end(),
+          [](const auto& a, const auto& b) { return a.first < b.first; });
     }
     std::vector<std::string> compatible_mmprojs;
-    for (const auto& [_, mpath] : mm_cands) compatible_mmprojs.push_back(mpath);
+    for (const auto& [_, mpath] : mm_cands)
+      compatible_mmprojs.push_back(mpath);
     const std::string sug_mm =
         compatible_mmprojs.empty() ? std::string{} : compatible_mmprojs.front();
     const bool supports_mmproj =
@@ -1158,8 +1232,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["id"] = derived_id;
     item["id_suggestion"] = derived_id;
     item["name"] = f.path.filename().string();
-    const auto prof = ClassifyModelCapabilities(
-        derived_id, f.family, full_path, supports_mmproj, sug_spec);
+    const auto prof = ClassifyModelCapabilities(derived_id, f.family, full_path,
+                                                supports_mmproj, sug_spec);
     const GgufCatalogFacts facts = ReadGgufCatalogFacts(full_path);
     item["task"] = prof.task;
     item["has_vision"] = prof.has_vision;
@@ -1167,7 +1241,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["has_tools"] = prof.has_tools;
     {
       json::Value caps = json::Value::array();
-      for (const auto& b : prof.badges) caps.push_back(b);
+      for (const auto& b : prof.badges)
+        caps.push_back(b);
       item["capabilities"] = std::move(caps);
     }
     item["family"] = f.family;
@@ -1185,8 +1260,7 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["yarn_extension_supported"] = facts.yarn_extension_supported;
     item["rope_scaling_type"] = facts.rope_scaling_type;
     item["rope_scaling_factor"] = facts.rope_scaling_factor;
-    item["rope_scaling_original_context"] =
-        facts.rope_scaling_original_context;
+    item["rope_scaling_original_context"] = facts.rope_scaling_original_context;
     item["size_mib"] = f.size_bytes >> 20;
     item["file_size_mib"] = f.size_bytes >> 20;
     item["estimated_resident_mib"] = est_bytes >> 20;
@@ -1200,10 +1274,9 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     // YaRN *checkbox* applies only when the runtime can extend past native:
     // qwen4exp arch AND native below the 1M ladder top (Flash-Next 262144).
     // Qwen4 (native 1048576) needs no extension, so no checkbox.
-    const bool supports_yarn = !is_enc_or_special &&
-                               facts.yarn_extension_supported &&
-                               facts.native_context > 0 &&
-                               facts.native_context < 1048576;
+    const bool supports_yarn =
+        !is_enc_or_special && facts.yarn_extension_supported &&
+        facts.native_context > 0 && facts.native_context < 1048576;
     const bool supports_parallel_sessions = (prof.task == "chat");
 
     item["suggested_mmproj"] = is_enc_or_special ? std::string{} : sug_mm;
@@ -1215,15 +1288,18 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     {
       json::Value spec_arr = json::Value::array();
       if (!is_enc_or_special) {
-        for (const auto& s : supported_spec) spec_arr.push_back(s);
+        for (const auto& s : supported_spec)
+          spec_arr.push_back(s);
       }
       item["supported_speculative"] = std::move(spec_arr);
     }
-    item["suggested_speculative"] = is_enc_or_special ? std::string{} : sug_spec;
+    item["suggested_speculative"] =
+        is_enc_or_special ? std::string{} : sug_spec;
     {
       json::Value cd_arr = json::Value::array();
       if (!is_enc_or_special) {
-        for (const auto& p : compatible_drafts) cd_arr.push_back(p);
+        for (const auto& p : compatible_drafts)
+          cd_arr.push_back(p);
       }
       item["compatible_drafts"] = std::move(cd_arr);
     }
@@ -1231,7 +1307,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     {
       json::Value mm_arr = json::Value::array();
       if (!is_enc_or_special) {
-        for (const auto& p : compatible_mmprojs) mm_arr.push_back(p);
+        for (const auto& p : compatible_mmprojs)
+          mm_arr.push_back(p);
       }
       item["compatible_mmprojs"] = std::move(mm_arr);
     }
@@ -1239,8 +1316,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["supports_parallel_sessions"] = supports_parallel_sessions;
     {
       json::Value kv_arr = json::Value::array();
-      for (const auto& kv : CatalogKvOptions(facts.architecture,
-                                             prof.task == "chat")) {
+      for (const auto& kv :
+           CatalogKvOptions(facts.architecture, prof.task == "chat")) {
         kv_arr.push_back(kv);
       }
       item["kv_cache_options"] = std::move(kv_arr);
@@ -1268,7 +1345,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
         {"qwen-image-2.1", "qwen-image-2.1", "image", "image_generation",
          "IMAGE", "gpu", false, false, false, 0,
          "GPU safetensors image model (mbufo serve image)"},
-        // The NPU variants of asr/tts/flux/z-image are *-npu sidecar cards (npu_sidecar_proxy.cpp).
+        // The NPU variants of asr/tts/flux/z-image are *-npu sidecar cards
+        // (npu_sidecar_proxy.cpp).
     };
     for (const auto& ed : kExtraDirs) {
       std::filesystem::path dir;
@@ -1280,7 +1358,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
           break;
         }
       }
-      if (dir.empty()) continue;
+      if (dir.empty())
+        continue;
       std::uintmax_t bytes = 0;
       {
         std::error_code wec;
@@ -1288,7 +1367,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
         std::filesystem::recursive_directory_iterator end;
         for (; !wec && it != end; it.increment(wec)) {
           std::error_code fec;
-          if (it->is_regular_file(fec)) bytes += it->file_size(fec);
+          if (it->is_regular_file(fec))
+            bytes += it->file_size(fec);
         }
       }
       json::Value item = json::Value::object();
@@ -1365,7 +1445,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
             break;
           }
         }
-        if (img_dir.empty() && !sc_status.running) return;
+        if (img_dir.empty() && !sc_status.running)
+          return;
         if (!img_dir.empty()) {
           std::uintmax_t bytes = 0;
           std::error_code wec;
@@ -1373,9 +1454,11 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
           std::filesystem::recursive_directory_iterator end;
           for (; !wec && it != end; it.increment(wec)) {
             std::error_code fec;
-            if (it->is_regular_file(fec)) bytes += it->file_size(fec);
+            if (it->is_regular_file(fec))
+              bytes += it->file_size(fec);
           }
-          if (bytes > 0) disk_mib = static_cast<std::uint64_t>(bytes >> 20);
+          if (bytes > 0)
+            disk_mib = static_cast<std::uint64_t>(bytes >> 20);
         }
       }
 
@@ -1438,7 +1521,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       item["kv_cache_options"] = json::Value::array();
       models.push_back(std::move(item));
     };
-    for (const auto& spec : KnownSidecars()) push_sidecar(spec);
+    for (const auto& spec : KnownSidecars())
+      push_sidecar(spec);
   }
 
   json::Value sidecars = json::Value::object();
@@ -1450,7 +1534,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
   resp["models"] = std::move(models);
   {
     json::Value roots_json = json::Value::array();
-    for (const auto& r : roots) roots_json.push_back(r.string());
+    for (const auto& r : roots)
+      roots_json.push_back(r.string());
     resp["scan_roots"] = std::move(roots_json);
   }
   resp["mmproj_files"] = std::move(mmproj_files);
@@ -1474,14 +1559,12 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
     } catch (const std::exception&) {
     }
     const std::string npu_id =
-        pre.is_object()
-            ? pre.member_str("id", pre.member_str("model", ""))
-            : "";
+        pre.is_object() ? pre.member_str("id", pre.member_str("model", ""))
+                        : "";
     if (!npu_id.empty() && npu_registry_ != nullptr) {
       auto npu_spec = npu_registry_->Resolve(npu_id);
       if (npu_spec != nullptr &&
-          npu_spec->kind ==
-              mbufo::core::npu::NpuArtifactKind::kNpuInProcess) {
+          npu_spec->kind == mbufo::core::npu::NpuArtifactKind::kNpuInProcess) {
 #ifdef MBUFO_ENABLE_NPU
         const std::string quant =
             pre.is_object() ? pre.member_str("npu_quant", "q8") : "q8";
@@ -1502,8 +1585,7 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
         bool ok = false;
         {
           std::lock_guard serialize(load_mutex_);
-          ok = npu_holder_.Load(npu_id, npu_spec->artifact, quant,
-                              &npu_err);
+          ok = npu_holder_.Load(npu_id, npu_spec->artifact, quant, &npu_err);
         }
         {
           std::lock_guard lock(loading_state_mutex_);
@@ -1523,7 +1605,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
         json::Value resp = json::Value::object();
         resp["warm"] = warmed && warm_info.warmed;
         resp["warmup_ms"] = warm_info.ms;
-        if (!warm_err.empty()) resp["warmup_error"] = warm_err;
+        if (!warm_err.empty())
+          resp["warmup_error"] = warm_err;
         resp["id"] = npu_id;
         resp["path"] = npu_spec->artifact;
         resp["model_path"] = npu_spec->artifact;
@@ -1531,16 +1614,15 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
         resp["backend"] = "npu";
         resp["sidecar"] = false;
         resp["estimated_resident_mib"] =
-            static_cast<std::uint64_t>(
-                npu_spec->estimated_resident_mib);
+            static_cast<std::uint64_t>(npu_spec->estimated_resident_mib);
         resp["load_ms"] = NowSteadyMs() >= t_load_start
                               ? NowSteadyMs() - t_load_start
                               : std::uint64_t{0};
         return AdminOk(std::move(resp));
 #else
-      return AdminErr(503, "Service Unavailable",
-                      "NPU backend is disabled (-DMBUFO_ENABLE_NPU=OFF)",
-                      "npu_disabled");
+        return AdminErr(503, "Service Unavailable",
+                        "NPU backend is disabled (-DMBUFO_ENABLE_NPU=OFF)",
+                        "npu_disabled");
 #endif
       }
     }
@@ -1568,10 +1650,16 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       body.member_size("max_context", body.member_size("context_length", 0)));
   request.session_count =
       body.member_size("session_count", body.member_size("sessions", 1));
-  request.kv_cache_quant =
-      body.member_str("kv_cache_quant", body.member_str("kv_quant", "q4"));
-  request.kv_cache_quant_supplied =
-      body.find("kv_cache_quant") != nullptr || body.find("kv_quant") != nullptr;
+  request.kv_cache_quant = body.member_str(
+      "kv_cache_quant",
+      body.member_str("kv_quant", std::string(kDefaultKvQuant)));
+  request.kv_cache_quant_supplied = body.find("kv_cache_quant") != nullptr ||
+                                    body.find("kv_quant") != nullptr;
+  if (!request.kv_cache_quant_supplied) {
+    const GgufCatalogFacts facts = ReadGgufCatalogFacts(request.path);
+    request.kv_cache_quant =
+        std::string(DefaultKvQuantForArchitecture(facts.architecture));
+  }
   // Sidecar default device follows its KnownSidecars() backend (e.g.
   // qwen3-asr/tts are NPU-default); GGUF loads keep the gpu default.
   const std::string want_dev_id =
@@ -1581,8 +1669,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   request.device = body.member_str(
       "device", pre_sc ? std::string(pre_sc->backend) : std::string("gpu"));
   if (request.device != "gpu" && request.device != "npu") {
-    return AdminErr(400, "Bad Request",
-                    "device must be 'gpu' or 'npu'", "invalid_device");
+    return AdminErr(400, "Bad Request", "device must be 'gpu' or 'npu'",
+                    "invalid_device");
   }
   request.npu_quant = body.member_str("npu_quant", "");
   request.vision_model_path =
@@ -1599,9 +1687,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
 
   // allow_evict (default true): under memory pressure, LRU-eject other
   // models to make room. When false, a short-free load fails with 409.
-  const bool allow_evict =
-      body.find("allow_evict") == nullptr ||
-      body.find("allow_evict")->as_bool(true);
+  const bool allow_evict = body.find("allow_evict") == nullptr ||
+                           body.find("allow_evict")->as_bool(true);
 
   // Sidecars are not GGUFs: spawn (or adopt) the sidecar process instead of
   // loading a model. Same Load button as GPU models; the UI shows RUNNING.
@@ -1621,8 +1708,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       }
       SidecarStartOptions sc_opts;
       sc_opts.dtype = body.member_str("image_dtype", "bf16");
-      sc_opts.steps = static_cast<int>(
-          body.member_size("image_steps", sc0->default_steps));
+      sc_opts.steps =
+          static_cast<int>(body.member_size("image_steps", sc0->default_steps));
       sc_opts.default_size = body.member_str("image_size", "1024x1024");
       sc_opts.cpu_offload = body.member_str("image_cpu_offload", "none");
 
@@ -1658,7 +1745,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       resp["external"] = st.external;
       resp["warm"] = st.warm;
       resp["warmup_ms"] = st.warmup_ms;
-      if (!st.warmup_error.empty()) resp["warmup_error"] = st.warmup_error;
+      if (!st.warmup_error.empty())
+        resp["warmup_error"] = st.warmup_error;
       if (sc0->is_image()) {
         resp["image_dtype"] = st.options.dtype;
         resp["image_steps"] = static_cast<std::size_t>(st.options.steps);
@@ -1677,8 +1765,10 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
                     "dynamic model loading is not enabled", "loader_disabled");
   if (request.path.empty())
     return AdminErr(400, "Bad Request", "'path' is required", "missing_path");
-  if (request.session_count == 0) request.session_count = 1;
-  if (request.id.empty()) request.id = DeriveId(request.path);
+  if (request.session_count == 0)
+    request.session_count = 1;
+  if (request.id.empty())
+    request.id = DeriveId(request.path);
 
   if (registry_->HasName(request.id))
     return AdminErr(409, "Conflict",
@@ -1707,19 +1797,20 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       }
       for (const auto& victim : registry_->LruCandidates()) {
         std::string rm_err;
-        if (!registry_->Remove(victim, &rm_err)) continue;
+        if (!registry_->Remove(victim, &rm_err))
+          continue;
         evicted.push_back(victim);
         free_bytes = probe_();
-        if (!free_bytes.has_value() || *free_bytes >= needed) break;
+        if (!free_bytes.has_value() || *free_bytes >= needed)
+          break;
       }
       if (free_bytes.has_value() && *free_bytes < needed) {
-        return AdminErr(
-            409, "Conflict",
-            "insufficient free device memory for '" + request.id +
-                "': need ~" + std::to_string(needed >> 20) + " MiB, have ~" +
-                std::to_string(*free_bytes >> 20) +
-                " MiB after evicting loaded models",
-            "insufficient_memory");
+        return AdminErr(409, "Conflict",
+                        "insufficient free device memory for '" + request.id +
+                            "': need ~" + std::to_string(needed >> 20) +
+                            " MiB, have ~" + std::to_string(*free_bytes >> 20) +
+                            " MiB after evicting loaded models",
+                        "insufficient_memory");
       }
     }
   }
@@ -1754,12 +1845,13 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   }
   if (backend == nullptr) {
     mbufo::core::npu::NpuServableRegistry::Global().Remove(request.id);
-    const bool cancelled =
-        request.cancel != nullptr &&
-        request.cancel->load(std::memory_order_relaxed);
-    return AdminErr(cancelled ? 499 : 500, cancelled ? "Client Closed Request" : "Internal Server Error",
-                    error.empty() ? "load failed" : error,
-                    cancelled ? "load_cancelled" : "load_failed");
+    const bool cancelled = request.cancel != nullptr &&
+                           request.cancel->load(std::memory_order_relaxed);
+    return AdminErr(
+        cancelled ? 499 : 500,
+        cancelled ? "Client Closed Request" : "Internal Server Error",
+        error.empty() ? "load failed" : error,
+        cancelled ? "load_cancelled" : "load_failed");
   }
   LoadedModelConfig reg_cfg;
   reg_cfg.kv_cache_quant = request.kv_cache_quant;
@@ -1786,7 +1878,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   resp["status"] = "loaded";
   resp["load_ms"] = static_cast<std::size_t>(load_ms);
   resp["estimated_resident_mib"] = needed >> 20;
-  if (!evicted.empty()) resp["evicted"] = std::move(evicted);
+  if (!evicted.empty())
+    resp["evicted"] = std::move(evicted);
   return AdminOk(std::move(resp));
 }
 
@@ -1847,8 +1940,7 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
   if (npu_registry_ != nullptr) {
     auto npu_spec = npu_registry_->Resolve(id);
     if (npu_spec != nullptr &&
-        npu_spec->kind ==
-            mbufo::core::npu::NpuArtifactKind::kNpuInProcess) {
+        npu_spec->kind == mbufo::core::npu::NpuArtifactKind::kNpuInProcess) {
 #ifdef MBUFO_ENABLE_NPU
       std::lock_guard serialize(load_mutex_);
       if (!npu_holder_.IsLoaded(id)) {
@@ -1899,9 +1991,8 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
     json::Value resp = json::Value::object();
     resp["id"] = id;
     resp["status"] = "ejected";
-    resp["note"] = st.external
-                       ? "stopped an adopted external sidecar process"
-                       : "sidecar process stopped; port released";
+    resp["note"] = st.external ? "stopped an adopted external sidecar process"
+                               : "sidecar process stopped; port released";
     return AdminOk(std::move(resp));
   }
   if (registry_ == nullptr)
@@ -1939,8 +2030,7 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
 #endif
   const auto mem_after = QueryMemorySnapshot(probe_);
   Logger::Info("admin",
-               "event=model_ejected id=" + id +
-                   " host_avail_before_mib=" +
+               "event=model_ejected id=" + id + " host_avail_before_mib=" +
                    std::to_string(mem_before.host_available_bytes >> 20) +
                    " host_avail_after_mib=" +
                    std::to_string(mem_after.host_available_bytes >> 20) +
@@ -1953,7 +2043,8 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
   resp["status"] = "ejected";
   resp["memory"] = mem_after.ToJson();
   resp["note"] =
-      "model dropped from registry and GPU/host memory reclaimed (in-flight requests finish cleanly first if busy)";
+      "model dropped from registry and GPU/host memory reclaimed (in-flight "
+      "requests finish cleanly first if busy)";
   return AdminOk(std::move(resp));
 }
 
@@ -2013,25 +2104,24 @@ HttpResponse ModelAdminService::HandleReasoningSet(const HttpRequest& req) {
                     "invalid_request");
   const std::string model = body.member_str("model");
   if (model.empty())
-    return AdminErr(400, "Bad Request", "'model' is required",
-                    "missing_model");
+    return AdminErr(400, "Bad Request", "'model' is required", "missing_model");
   const auto backend = registry_->Resolve(model);
   if (backend == nullptr)
-    return AdminErr(404, "Not Found",
-                    "model '" + model + "' is not loaded", "model_not_found");
+    return AdminErr(404, "Not Found", "model '" + model + "' is not loaded",
+                    "model_not_found");
   ReasoningOptions defaults = backend->reasoning_defaults();
   if (const auto* enabled = body.find("enabled");
       enabled != nullptr && !enabled->is_null()) {
     if (!enabled->is_bool())
       return AdminErr(400, "Bad Request", "'enabled' must be a boolean",
-                       "invalid_reasoning");
+                      "invalid_reasoning");
     defaults.enabled = enabled->as_bool();
   }
   if (const auto* effort = body.find("effort");
       effort != nullptr && !effort->is_null()) {
     if (!effort->is_string())
       return AdminErr(400, "Bad Request", "'effort' must be a string",
-                       "invalid_reasoning");
+                      "invalid_reasoning");
     const std::string name = effort->get_str();
     if (name == "none" || name == "off") {
       defaults.enabled = false;
@@ -2048,22 +2138,21 @@ HttpResponse ModelAdminService::HandleReasoningSet(const HttpRequest& req) {
       preserve != nullptr && !preserve->is_null()) {
     if (!preserve->is_bool())
       return AdminErr(400, "Bad Request",
-                       "'preserve_thinking' must be a boolean",
-                       "invalid_reasoning");
+                      "'preserve_thinking' must be a boolean",
+                      "invalid_reasoning");
     defaults.preserve_thinking = preserve->as_bool();
   }
   if (const auto* budget = body.find("budget_tokens");
       budget != nullptr && !budget->is_null()) {
     if (!budget->is_number())
-      return AdminErr(400, "Bad Request",
-                       "'budget_tokens' must be a number",
-                       "invalid_reasoning");
+      return AdminErr(400, "Bad Request", "'budget_tokens' must be a number",
+                      "invalid_reasoning");
     const double value = budget->as_double();
     if (!std::isfinite(value) || value < -1.0 || value > 2147483647.0 ||
         std::floor(value) != value)
       return AdminErr(400, "Bad Request",
-                       "'budget_tokens' must be -1 or a nonnegative integer",
-                       "invalid_reasoning");
+                      "'budget_tokens' must be -1 or a nonnegative integer",
+                      "invalid_reasoning");
     if (value < 0.0)
       defaults.budget_tokens = std::nullopt;
     else
@@ -2076,8 +2165,7 @@ HttpResponse ModelAdminService::HandleReasoningSet(const HttpRequest& req) {
   json::Value resp = json::Value::object();
   resp["model"] = backend->model_id();
   resp["defaults"] = ReasoningDefaultsJson(backend->reasoning_defaults());
-  resp["reasoning"] =
-      ReasoningCapabilityJson(backend->reasoning_capability());
+  resp["reasoning"] = ReasoningCapabilityJson(backend->reasoning_capability());
   return AdminOk(std::move(resp));
 }
 
@@ -2127,8 +2215,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   if (const auto* sc0 = FindSidecarSpec(target_id); sc0 != nullptr) {
     SidecarStartOptions sc_opts;
     sc_opts.dtype = body.member_str("image_dtype", "bf16");
-    sc_opts.steps = static_cast<int>(
-        body.member_size("image_steps", sc0->default_steps));
+    sc_opts.steps =
+        static_cast<int>(body.member_size("image_steps", sc0->default_steps));
     sc_opts.default_size = body.member_str("image_size", "1024x1024");
     sc_opts.cpu_offload = body.member_str("image_cpu_offload", "none");
 
@@ -2192,7 +2280,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
 
   AdminLoadRequest request;
   request.id = body.member_str("id", target_id);
-  if (request.id.empty()) request.id = target_id;
+  if (request.id.empty())
+    request.id = target_id;
   if (request.id != target_id && registry_->HasName(request.id)) {
     return AdminErr(409, "Conflict",
                     "target id '" + request.id + "' is already in use",
@@ -2210,7 +2299,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
     }
   } else if (body.find("aliases") == nullptr) {
     for (const auto& n : old_info->names) {
-      if (n != old_info->id) request.aliases.push_back(n);
+      if (n != old_info->id)
+        request.aliases.push_back(n);
     }
   }
 
@@ -2219,7 +2309,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
       body.member_size("context_length", old_info->max_context)));
   request.session_count = body.member_size(
       "session_count",
-      body.member_size("sessions", std::max<std::size_t>(1, old_info->total_sessions)));
+      body.member_size("sessions",
+                       std::max<std::size_t>(1, old_info->total_sessions)));
   request.kv_cache_quant = body.member_str(
       "kv_cache_quant",
       body.member_str("kv_quant", old_info->config.kv_cache_quant));
@@ -2234,14 +2325,13 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   request.vision_model_path = body.member_str(
       "vision_model_path",
       body.member_str("mmproj_path", old_info->config.vision_model_path));
-  request.enable_yarn =
-      body.find("enable_yarn") != nullptr
-          ? body.find("enable_yarn")->as_bool(false)
-          : old_info->config.enable_yarn;
-  request.speculative = body.member_str(
-      "speculative", old_info->config.speculative.empty()
-                         ? "off"
-                         : old_info->config.speculative);
+  request.enable_yarn = body.find("enable_yarn") != nullptr
+                            ? body.find("enable_yarn")->as_bool(false)
+                            : old_info->config.enable_yarn;
+  request.speculative =
+      body.member_str("speculative", old_info->config.speculative.empty()
+                                         ? "off"
+                                         : old_info->config.speculative);
   request.draft_model_path =
       body.member_str("draft_model_path", old_info->config.draft_model_path);
   request.max_draft_tokens = body.member_size("max_draft_tokens", 0);
@@ -2260,11 +2350,13 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   AdminLoadRequest rollback_req;
   rollback_req.id = old_info->id;
   for (const auto& n : old_info->names) {
-    if (n != old_info->id) rollback_req.aliases.push_back(n);
+    if (n != old_info->id)
+      rollback_req.aliases.push_back(n);
   }
   rollback_req.path = old_info->path;
   rollback_req.max_context = old_info->max_context;
-  rollback_req.session_count = std::max<std::size_t>(1, old_info->total_sessions);
+  rollback_req.session_count =
+      std::max<std::size_t>(1, old_info->total_sessions);
   rollback_req.kv_cache_quant = old_info->config.kv_cache_quant;
   rollback_req.kv_cache_quant_supplied = true;
   rollback_req.vision_model_path = old_info->config.vision_model_path;
@@ -2272,8 +2364,9 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   rollback_req.speculative = old_info->config.speculative;
   rollback_req.draft_model_path = old_info->config.draft_model_path;
   rollback_req.enable_disk_cache = old_info->config.enable_disk_cache;
-  rollback_req.device = old_info->config.device.empty() ? old_info->backend
-                                                      : old_info->config.device;
+  rollback_req.device = old_info->config.device.empty()
+                            ? old_info->backend
+                            : old_info->config.device;
   rollback_req.npu_quant = old_info->config.npu_quant;
 
   request.cancel = std::make_shared<std::atomic<bool>>(false);
@@ -2320,10 +2413,10 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
           std::string def_err;
           (void)registry_->SetDefault(rollback_req.id, &def_err);
         }
-        return AdminErr(
-            500, "Internal Server Error",
-            reason + " (restored previous configuration for '" + rollback_req.id + "')",
-            "reload_rolled_back");
+        return AdminErr(500, "Internal Server Error",
+                        reason + " (restored previous configuration for '" +
+                            rollback_req.id + "')",
+                        "reload_rolled_back");
       }
     }
     return AdminErr(500, "Internal Server Error",
@@ -2337,17 +2430,19 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
     auto free_bytes = probe_();
     if (free_bytes.has_value() && *free_bytes < needed) {
       if (!allow_evict) {
-        return try_rollback("insufficient free device memory for '" + request.id +
-                            "': need ~" + std::to_string(needed >> 20) +
-                            " MiB, have ~" + std::to_string(*free_bytes >> 20) +
-                            " MiB");
+        return try_rollback("insufficient free device memory for '" +
+                            request.id + "': need ~" +
+                            std::to_string(needed >> 20) + " MiB, have ~" +
+                            std::to_string(*free_bytes >> 20) + " MiB");
       }
       for (const auto& victim : registry_->LruCandidates()) {
         std::string v_err;
-        if (!registry_->Remove(victim, &v_err)) continue;
+        if (!registry_->Remove(victim, &v_err))
+          continue;
         evicted.push_back(victim);
         free_bytes = probe_();
-        if (!free_bytes.has_value() || *free_bytes >= needed) break;
+        if (!free_bytes.has_value() || *free_bytes >= needed)
+          break;
       }
       if (free_bytes.has_value() && *free_bytes < needed) {
         return try_rollback("insufficient free device memory for '" +
@@ -2376,8 +2471,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   reg_cfg.device = request.device;
   reg_cfg.npu_quant = request.npu_quant;
   std::string add_err;
-  if (!registry_->Add(request.id, request.aliases, std::move(backend),
-                      &add_err, std::move(reg_cfg))) {
+  if (!registry_->Add(request.id, request.aliases, std::move(backend), &add_err,
+                      std::move(reg_cfg))) {
     return try_rollback(add_err);
   }
   if (set_default) {
@@ -2395,7 +2490,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   resp["is_default"] = set_default;
   resp["load_ms"] = static_cast<std::size_t>(load_ms);
   resp["estimated_resident_mib"] = needed >> 20;
-  if (!evicted.empty()) resp["evicted"] = std::move(evicted);
+  if (!evicted.empty())
+    resp["evicted"] = std::move(evicted);
   return AdminOk(std::move(resp));
 }
 
@@ -2422,8 +2518,10 @@ HttpResponse ModelAdminService::HandleDiskCacheList(const HttpRequest&) {
     total_chunk_refs_bytes += e.chunk_bytes;
     total_private_bytes += e.private_bytes;
     total_manifest_bytes += e.manifest_bytes;
-    if (e.compatible) ++compat_count;
-    else ++incompat_count;
+    if (e.compatible)
+      ++compat_count;
+    else
+      ++incompat_count;
 
     json::Value row = json::Value::object();
     row["checkpoint_id"] = static_cast<std::size_t>(e.checkpoint_id);
@@ -2437,8 +2535,8 @@ HttpResponse ModelAdminService::HandleDiskCacheList(const HttpRequest&) {
     row["manifest_bytes"] = static_cast<std::size_t>(e.manifest_bytes);
     row["total_referenced_bytes"] = static_cast<std::size_t>(
         e.chunk_bytes + e.private_bytes + e.manifest_bytes);
-    row["mtime_epoch"] = static_cast<std::size_t>(
-        e.mtime_epoch > 0 ? e.mtime_epoch : 0);
+    row["mtime_epoch"] =
+        static_cast<std::size_t>(e.mtime_epoch > 0 ? e.mtime_epoch : 0);
     row["purpose"] = e.purpose;
     row["compatible"] = e.compatible;
     row["invalid"] = e.invalid;

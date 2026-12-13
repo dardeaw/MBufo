@@ -40,7 +40,8 @@ namespace fs = std::filesystem;
 
 constexpr const char* kGithubTagsUrl =
     "https://api.github.com/repos/dardeaw/MBufo/tags?per_page=100";
-constexpr std::uint64_t kSafetyDiskMarginBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kSafetyDiskMarginBytes =
+    2ULL * 1024ULL * 1024ULL * 1024ULL;
 
 HttpResponse OkJson(json::Value body) {
   return {.status = 200,
@@ -98,7 +99,8 @@ std::string NowIsoUtc() {
 
 std::string ReadWholeFile(const fs::path& p) {
   std::ifstream ifs(p, std::ios::binary);
-  if (!ifs) return {};
+  if (!ifs)
+    return {};
   return std::string((std::istreambuf_iterator<char>(ifs)),
                      std::istreambuf_iterator<char>());
 }
@@ -109,7 +111,8 @@ bool WriteFileAtomic(const fs::path& p, const std::string& content,
   if (p.has_parent_path()) {
     fs::create_directories(p.parent_path(), ec);
     if (ec) {
-      if (error != nullptr) *error = "mkdir failed: " + ec.message();
+      if (error != nullptr)
+        *error = "mkdir failed: " + ec.message();
       return false;
     }
   }
@@ -117,18 +120,21 @@ bool WriteFileAtomic(const fs::path& p, const std::string& content,
   {
     std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
     if (!ofs) {
-      if (error != nullptr) *error = "cannot write temp file: " + tmp.string();
+      if (error != nullptr)
+        *error = "cannot write temp file: " + tmp.string();
       return false;
     }
     ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
     if (!ofs) {
-      if (error != nullptr) *error = "write failed: " + tmp.string();
+      if (error != nullptr)
+        *error = "write failed: " + tmp.string();
       return false;
     }
   }
   fs::rename(tmp, p, ec);
   if (ec) {
-    if (error != nullptr) *error = "rename failed: " + ec.message();
+    if (error != nullptr)
+      *error = "rename failed: " + ec.message();
     return false;
   }
   return true;
@@ -136,32 +142,37 @@ bool WriteFileAtomic(const fs::path& p, const std::string& content,
 
 std::string ReadTailLines(const fs::path& p, std::size_t max_lines = 30) {
   const std::string raw = ReadWholeFile(p);
-  if (raw.empty()) return {};
+  if (raw.empty())
+    return {};
   std::vector<std::string> lines;
   std::istringstream iss(raw);
   std::string line;
   while (std::getline(iss, line)) {
-    // Strip trailing CR from progress bars cleanly; keep last line segment after \r
+    // Strip trailing CR from progress bars cleanly; keep last line segment
+    // after \r
     const auto cr = line.rfind('\r');
     if (cr != std::string::npos) {
       line = line.substr(cr + 1);
     }
-    if (!line.empty()) lines.push_back(std::move(line));
+    if (!line.empty())
+      lines.push_back(std::move(line));
   }
   if (lines.size() > max_lines) {
-    lines.erase(lines.begin(),
-                lines.begin() + static_cast<std::ptrdiff_t>(lines.size() - max_lines));
+    lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(
+                                                   lines.size() - max_lines));
   }
   std::string out;
   for (std::size_t i = 0; i < lines.size(); ++i) {
-    if (i > 0) out.push_back('\n');
+    if (i > 0)
+      out.push_back('\n');
     out += lines[i];
   }
   return out;
 }
 
 fs::path ResolveRepoDir() {
-  if (const char* e = std::getenv("MBUFO_REPO_DIR"); e != nullptr && *e != '\0') {
+  if (const char* e = std::getenv("MBUFO_REPO_DIR");
+      e != nullptr && *e != '\0') {
     return fs::path(e);
   }
   if (fs::exists("/home/dardeaw/git/gufo")) {
@@ -185,7 +196,8 @@ fs::path ResolveCacheRoot() {
   if (fs::exists("/mnt/nvme-data/mbufo-cache")) {
     return fs::path("/mnt/nvme-data/mbufo-cache");
   }
-  if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && *home != '\0') {
     return fs::path(home) / ".cache/mbufo";
   }
   return fs::path("/tmp/mbufo-cache");
@@ -195,16 +207,19 @@ std::string ResolveHfBinary() {
   if (const char* e = std::getenv("MBUFO_HF_BIN"); e != nullptr && *e != '\0') {
     return e;
   }
-  if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && *home != '\0') {
     for (const char* rel : {"/.local/bin/hf", "/venv-npu/bin/hf"}) {
       const fs::path cand = fs::path(home) / (rel + 1);
-      if (::access(cand.c_str(), X_OK) == 0) return cand.string();
+      if (::access(cand.c_str(), X_OK) == 0)
+        return cand.string();
     }
   }
-  for (const char* fixed : {"/home/dardeaw/.local/bin/hf",
-                            "/home/dardeaw/venv-npu/bin/hf",
-                            "/usr/local/bin/hf", "/usr/bin/hf"}) {
-    if (::access(fixed, X_OK) == 0) return fixed;
+  for (const char* fixed :
+       {"/home/dardeaw/.local/bin/hf", "/home/dardeaw/venv-npu/bin/hf",
+        "/usr/local/bin/hf", "/usr/bin/hf"}) {
+    if (::access(fixed, X_OK) == 0)
+      return fixed;
   }
   return "hf";
 }
@@ -243,7 +258,8 @@ bool HttpGet(const std::string& url,
 
   CURL* curl = curl_easy_init();
   if (curl == nullptr) {
-    if (out_err != nullptr) *out_err = "curl_easy_init failed";
+    if (out_err != nullptr)
+      *out_err = "curl_easy_init failed";
     return false;
   }
 
@@ -270,12 +286,15 @@ bool HttpGet(const std::string& url,
   curl_slist_free_all(headers);
   curl_easy_cleanup(curl);
 
-  if (out_http_status != nullptr) *out_http_status = http_code;
+  if (out_http_status != nullptr)
+    *out_http_status = http_code;
   if (rc != CURLE_OK) {
-    if (out_err != nullptr) *out_err = curl_easy_strerror(rc);
+    if (out_err != nullptr)
+      *out_err = curl_easy_strerror(rc);
     return false;
   }
-  if (out_body != nullptr) *out_body = std::move(buf);
+  if (out_body != nullptr)
+    *out_body = std::move(buf);
   return true;
 }
 
@@ -285,20 +304,25 @@ bool IsValidRepoSlug(std::string_view repo) {
       slash + 1 >= repo.size()) {
     return false;
   }
-  if (repo.find('/', slash + 1) != std::string_view::npos) return false;
-  if (repo.find("..") != std::string_view::npos) return false;
+  if (repo.find('/', slash + 1) != std::string_view::npos)
+    return false;
+  if (repo.find("..") != std::string_view::npos)
+    return false;
   for (char c : repo) {
     const bool ok = std::isalnum(static_cast<unsigned char>(c)) || c == '/' ||
                     c == '.' || c == '_' || c == '-';
-    if (!ok) return false;
+    if (!ok)
+      return false;
   }
   return true;
 }
 
 bool SanitizeSubdir(std::string_view raw, std::string* out) {
   std::string s(raw);
-  while (!s.empty() && (s.front() == '/' || s.front() == ' ')) s.erase(0, 1);
-  while (!s.empty() && (s.back() == '/' || s.back() == ' ')) s.pop_back();
+  while (!s.empty() && (s.front() == '/' || s.front() == ' '))
+    s.erase(0, 1);
+  while (!s.empty() && (s.back() == '/' || s.back() == ' '))
+    s.pop_back();
   if (s.empty() || s.find("..") != std::string::npos ||
       s.find('\\') != std::string::npos) {
     return false;
@@ -306,7 +330,8 @@ bool SanitizeSubdir(std::string_view raw, std::string* out) {
   for (char& c : s) {
     const bool ok = std::isalnum(static_cast<unsigned char>(c)) || c == '.' ||
                     c == '_' || c == '-' || c == '/';
-    if (!ok) c = '-';
+    if (!ok)
+      c = '-';
   }
   *out = std::move(s);
   return true;
@@ -322,8 +347,8 @@ bool IsValidRepoFilePath(std::string_view fp) {
 
 void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
                               const std::string& log_path,
-                              const std::string& extra_hf_token,
-                              pid_t* out_pid, std::string* error) {
+                              const std::string& extra_hf_token, pid_t* out_pid,
+                              std::string* error) {
   std::error_code ec;
   fs::create_directories(fs::path(log_path).parent_path(), ec);
   const int log_fd =
@@ -339,11 +364,13 @@ void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
   std::vector<std::string> args_copy = args;
   std::vector<char*> argv;
   argv.reserve(args_copy.size() + 1);
-  for (auto& a : args_copy) argv.push_back(a.data());
+  for (auto& a : args_copy)
+    argv.push_back(a.data());
   argv.push_back(nullptr);
 
   long max_fd = ::sysconf(_SC_OPEN_MAX);
-  if (max_fd < 256 || max_fd > 65536) max_fd = 4096;
+  if (max_fd < 256 || max_fd > 65536)
+    max_fd = 4096;
 
   const pid_t child = ::fork();
   if (child < 0) {
@@ -359,12 +386,16 @@ void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
     ::setsid();
     ::signal(SIGPIPE, SIG_DFL);
     ::signal(SIGTERM, SIG_DFL);
-    if (::dup2(log_fd, STDOUT_FILENO) < 0) ::_exit(127);
-    if (::dup2(log_fd, STDERR_FILENO) < 0) ::_exit(127);
+    if (::dup2(log_fd, STDOUT_FILENO) < 0)
+      ::_exit(127);
+    if (::dup2(log_fd, STDERR_FILENO) < 0)
+      ::_exit(127);
     for (int fd = 3; fd < static_cast<int>(max_fd); ++fd) {
-      if (fd != log_fd) ::close(fd);
+      if (fd != log_fd)
+        ::close(fd);
     }
-    if (log_fd >= 3) ::close(log_fd);
+    if (log_fd >= 3)
+      ::close(log_fd);
     const int dev_null = ::open("/dev/null", O_RDONLY);
     if (dev_null >= 0) {
       if (dev_null != STDIN_FILENO) {
@@ -386,7 +417,7 @@ void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
 
 struct ParsedGgufInfo {
   std::string quant;
-  std::string role;   // "main", "mmproj", "draft"
+  std::string role;  // "main", "mmproj", "draft"
   std::string group_key;
   int shard_idx{1};
   int shard_total{1};
@@ -396,7 +427,8 @@ std::string DetectQuantFromFilename(const std::string& path_str) {
   static const std::regex kQuantRe(
       "(ROCmFP4-FAST|ROCmFP4|Q4_0_ROCMFP4_FAST|ROCmFP3|MXFP4|BF16|F16|F32|"
       "UD-Q8_K_XL|UD-Q6_K_XL|UD-Q5_K_XL|UD-Q4_K_XL|UD-Q3_K_XL|UD-Q2_K_XL|"
-      "UD-IQ4_XS|UD-IQ4_NL|UD-IQ3_XXS|UD-IQ3_S|UD-IQ3_M|UD-IQ2_XXS|UD-IQ2_XS|UD-IQ2_S|UD-IQ2_M|UD-IQ1_M|UD-IQ1_S|"
+      "UD-IQ4_XS|UD-IQ4_NL|UD-IQ3_XXS|UD-IQ3_S|UD-IQ3_M|UD-IQ2_XXS|UD-IQ2_XS|"
+      "UD-IQ2_S|UD-IQ2_M|UD-IQ1_M|UD-IQ1_S|"
       "IQ4_NL|IQ4_XS|IQ3_S|IQ3_XS|IQ3_M|IQ3_XXS|IQ2_XXS|IQ2_XS|IQ2_S|IQ2_M|"
       "IQ1_S|IQ1_M|Q8_0|Q6_K_L|Q6_K|Q5_K_M|Q5_K_S|Q5_K_L|Q5_0|Q5_1|"
       "Q4_K_M|Q4_K_S|Q4_K_L|Q4_0|Q4_1|Q3_K_L|Q3_K_M|Q3_K_S|Q2_K_L|Q2_K|"
@@ -434,8 +466,8 @@ ParsedGgufInfo ParseGgufPath(const std::string& rel_path) {
   }
   info.quant = DetectQuantFromFilename(rel_path);
 
-  static const std::regex kShardRe(
-      "^(.*)-([0-9]{5})-of-([0-9]{5})\\.gguf$", std::regex::icase);
+  static const std::regex kShardRe("^(.*)-([0-9]{5})-of-([0-9]{5})\\.gguf$",
+                                   std::regex::icase);
   std::smatch sm;
   if (std::regex_match(rel_path, sm, kShardRe)) {
     info.group_key = sm.str(1) + ".gguf";
@@ -451,9 +483,11 @@ ParsedGgufInfo ParseGgufPath(const std::string& rel_path) {
 
 bool AllFilesExistUnder(const fs::path& dir,
                         const std::vector<std::string>& files) {
-  if (files.empty()) return false;
+  if (files.empty())
+    return false;
   std::error_code ec;
-  if (!fs::exists(dir, ec)) return false;
+  if (!fs::exists(dir, ec))
+    return false;
   for (const auto& f : files) {
     if (!fs::exists(dir / f, ec) &&
         !fs::exists(dir / fs::path(f).filename(), ec)) {
@@ -488,26 +522,32 @@ std::uint64_t g_dl_seq = 0;
 
 std::uint64_t SumDirectoryBytes(const fs::path& dir) {
   std::error_code ec;
-  if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return 0;
+  if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec))
+    return 0;
   std::uint64_t total = 0;
   fs::recursive_directory_iterator it(
       dir, fs::directory_options::skip_permission_denied, ec);
   fs::recursive_directory_iterator end;
   for (; !ec && it != end; it.increment(ec)) {
     std::error_code fec;
-    if (!it->is_regular_file(fec)) continue;
+    if (!it->is_regular_file(fec))
+      continue;
     const std::string fname = it->path().filename().string();
-    // Skip lock/metadata tiny files if desired, count weights + .incomplete blobs
-    if (fname.size() >= 5 && fname.substr(fname.size() - 5) == ".lock") continue;
+    // Skip lock/metadata tiny files if desired, count weights + .incomplete
+    // blobs
+    if (fname.size() >= 5 && fname.substr(fname.size() - 5) == ".lock")
+      continue;
     const auto sz = it->file_size(fec);
-    if (!fec) total += static_cast<std::uint64_t>(sz);
+    if (!fec)
+      total += static_cast<std::uint64_t>(sz);
   }
   return total;
 }
 
 void ReapDownloadJobsLocked() {
   for (auto& job : g_dl_jobs) {
-    if (job.status != "running" || job.pid <= 0) continue;
+    if (job.status != "running" || job.pid <= 0)
+      continue;
     int st = 0;
     const pid_t r = ::waitpid(job.pid, &st, WNOHANG);
     if (r == job.pid) {
@@ -565,20 +605,25 @@ SemverTag ParseSemverTag(std::string_view tag) {
     return {};
   }
   auto parse_num = [&](std::string_view sv, int* out) -> bool {
-    if (sv.empty()) return false;
+    if (sv.empty())
+      return false;
     long v = 0;
     for (char c : sv) {
-      if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+      if (!std::isdigit(static_cast<unsigned char>(c)))
+        return false;
       v = v * 10 + (c - '0');
-      if (v > 999999) return false;
+      if (v > 999999)
+        return false;
     }
     *out = static_cast<int>(v);
     return true;
   };
   const std::size_t d1 = tag.find('.');
-  if (d1 == std::string_view::npos) return {};
+  if (d1 == std::string_view::npos)
+    return {};
   const std::size_t d2 = tag.find('.', d1 + 1);
-  if (d2 == std::string_view::npos) return {};
+  if (d2 == std::string_view::npos)
+    return {};
   std::string_view tail = tag.substr(d2 + 1);
   if (const auto dash = tail.find('-'); dash != std::string_view::npos) {
     tail = tail.substr(0, dash);
@@ -622,27 +667,24 @@ std::string RandomHex(std::size_t num_bytes) {
 }
 
 std::string HashSecret(std::string_view salt, std::string_view secret) {
-  const std::string material =
-      std::string(salt) + ":" + std::string(secret);
+  const std::string material = std::string(salt) + ":" + std::string(secret);
   return crypto::Sha256Hex(std::span<const std::uint8_t>(
-      reinterpret_cast<const std::uint8_t*>(material.data()),
-      material.size()));
+      reinterpret_cast<const std::uint8_t*>(material.data()), material.size()));
 }
 
 std::string ComputeWebSessionToken(const ServerConfig& cfg) {
-  if (cfg.web_password_hash.empty()) return {};
+  if (cfg.web_password_hash.empty())
+    return {};
   return HashSecret(cfg.web_password_salt + ":session", cfg.web_password_hash);
 }
 
 std::string TrimOws(std::string_view s) {
-  while (!s.empty() &&
-         (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
-          s.front() == '\n')) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' ||
+                        s.front() == '\r' || s.front() == '\n')) {
     s.remove_prefix(1);
   }
-  while (!s.empty() &&
-         (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
-          s.back() == '\n')) {
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
+                        s.back() == '\r' || s.back() == '\n')) {
     s.remove_suffix(1);
   }
   return std::string(s);
@@ -651,16 +693,17 @@ std::string TrimOws(std::string_view s) {
 std::string ExtractCookie(std::string_view cookie_hdr, std::string_view key) {
   while (!cookie_hdr.empty()) {
     const std::size_t semi = cookie_hdr.find(';');
-    const std::string_view part =
-        semi == std::string_view::npos ? cookie_hdr
-                                       : cookie_hdr.substr(0, semi);
+    const std::string_view part = semi == std::string_view::npos
+                                      ? cookie_hdr
+                                      : cookie_hdr.substr(0, semi);
     const std::size_t eq = part.find('=');
     if (eq != std::string_view::npos) {
       if (TrimOws(part.substr(0, eq)) == key) {
         return TrimOws(part.substr(eq + 1));
       }
     }
-    if (semi == std::string_view::npos) break;
+    if (semi == std::string_view::npos)
+      break;
     cookie_hdr.remove_prefix(semi + 1);
   }
   return {};
@@ -669,8 +712,10 @@ std::string ExtractCookie(std::string_view cookie_hdr, std::string_view key) {
 std::string ExtractBearerToken(std::string_view auth_hdr) {
   const std::string trimmed = TrimOws(auth_hdr);
   const std::size_t sp = trimmed.find(' ');
-  if (sp == std::string::npos) return {};
-  if (ToLower(trimmed.substr(0, sp)) != "bearer") return {};
+  if (sp == std::string::npos)
+    return {};
+  if (ToLower(trimmed.substr(0, sp)) != "bearer")
+    return {};
   return TrimOws(trimmed.substr(sp + 1));
 }
 
@@ -680,14 +725,16 @@ bool WritePrivateFileAtomic(const fs::path& p, const std::string& content,
   if (p.has_parent_path()) {
     fs::create_directories(p.parent_path(), ec);
     if (ec) {
-      if (error != nullptr) *error = "mkdir failed: " + ec.message();
+      if (error != nullptr)
+        *error = "mkdir failed: " + ec.message();
       return false;
     }
   }
   const fs::path tmp = p.string() + ".tmp";
   const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) {
-    if (error != nullptr) *error = "cannot open temp file: " + tmp.string();
+    if (error != nullptr)
+      *error = "cannot open temp file: " + tmp.string();
     return false;
   }
   std::size_t off = 0;
@@ -696,7 +743,8 @@ bool WritePrivateFileAtomic(const fs::path& p, const std::string& content,
     if (w <= 0) {
       ::close(fd);
       ::unlink(tmp.c_str());
-      if (error != nullptr) *error = "write failed: " + tmp.string();
+      if (error != nullptr)
+        *error = "write failed: " + tmp.string();
       return false;
     }
     off += static_cast<std::size_t>(w);
@@ -707,7 +755,8 @@ bool WritePrivateFileAtomic(const fs::path& p, const std::string& content,
   fs::rename(tmp, p, ec);
   if (ec) {
     ::unlink(tmp.c_str());
-    if (error != nullptr) *error = "rename failed: " + ec.message();
+    if (error != nullptr)
+      *error = "rename failed: " + ec.message();
     return false;
   }
   return true;
@@ -722,7 +771,8 @@ json::Value DefaultModelToJson(const DefaultModelConfig& d) {
   obj["id"] = d.id;
   json::Value aliases = json::Value::array();
   for (const auto& a : d.aliases) {
-    if (!a.empty()) aliases.push_back(a);
+    if (!a.empty())
+      aliases.push_back(a);
   }
   obj["aliases"] = std::move(aliases);
   obj["path"] = d.path;
@@ -752,14 +802,18 @@ json::Value StartupModelsToJson(const std::vector<DefaultModelConfig>& items) {
 }
 
 void SyncStartupModels(ServerConfig* cfg) {
-  if (cfg == nullptr) return;
+  if (cfg == nullptr)
+    return;
   std::vector<DefaultModelConfig> clean;
   clean.reserve(cfg->startup_models.size());
   for (auto& m : cfg->startup_models) {
-    if (m.id.empty()) continue;
-    if (!m.sidecar && m.path.empty()) continue;
+    if (m.id.empty())
+      continue;
+    if (!m.sidecar && m.path.empty())
+      continue;
     m.configured = true;
-    if (m.sidecar) m.primary = false;
+    if (m.sidecar)
+      m.primary = false;
     bool dup = false;
     for (const auto& prev : clean) {
       if (prev.id == m.id) {
@@ -767,7 +821,8 @@ void SyncStartupModels(ServerConfig* cfg) {
         break;
       }
     }
-    if (!dup) clean.push_back(std::move(m));
+    if (!dup)
+      clean.push_back(std::move(m));
   }
 
   std::size_t primary_idx = clean.size();
@@ -821,7 +876,8 @@ json::Value ServerConfigToJson(const ServerConfig& cfg) {
 }
 
 bool ParseDefaultModelJson(const json::Value& v, DefaultModelConfig* out) {
-  if (!v.is_object()) return false;
+  if (!v.is_object())
+    return false;
   DefaultModelConfig d;
   if (const auto* f = v.find("configured"); f != nullptr && f->is_bool())
     d.configured = f->as_bool(false);
@@ -833,7 +889,8 @@ bool ParseDefaultModelJson(const json::Value& v, DefaultModelConfig* out) {
   d.id = v.member_str("id");
   if (const auto* al = v.find("aliases"); al != nullptr && al->is_array()) {
     for (const auto& x : al->items()) {
-      if (x.is_string() && !x.str().empty()) d.aliases.push_back(x.str());
+      if (x.is_string() && !x.str().empty())
+        d.aliases.push_back(x.str());
     }
   }
   d.path = v.member_str("path");
@@ -841,9 +898,11 @@ bool ParseDefaultModelJson(const json::Value& v, DefaultModelConfig* out) {
       v.member_size("max_context", v.member_size("context_length", 0)));
   d.session_count = std::max<std::size_t>(
       1, v.member_size("session_count", v.member_size("sessions", 1)));
-  d.kv_cache_quant = v.member_str("kv_cache_quant", "q4");
+  d.kv_cache_quant =
+      v.member_str("kv_cache_quant", std::string(kDefaultKvQuant));
   d.device = v.member_str("device", "gpu");
-  if (d.device != "gpu" && d.device != "npu") d.device = "gpu";
+  if (d.device != "gpu" && d.device != "npu")
+    d.device = "gpu";
   d.npu_quant = v.member_str("npu_quant");
   d.speculative = v.member_str("speculative", "off");
   d.draft_model_path = v.member_str("draft_model_path");
@@ -875,7 +934,8 @@ struct RuntimeConfigState {
 RuntimeConfigState g_rt;
 
 fs::path ActiveConfigPathLocked() {
-  if (!g_rt.config_path.empty()) return g_rt.config_path;
+  if (!g_rt.config_path.empty())
+    return g_rt.config_path;
   if (const char* e = std::getenv("MBUFO_CONFIG_FILE");
       e != nullptr && *e != '\0') {
     return fs::path(e);
@@ -929,23 +989,29 @@ std::uint64_t ReadLe64(const std::uint8_t* p) {
 
 bool ParseOfflineManifest(const fs::path& file_path, OfflineManifestMeta* out) {
   std::ifstream ifs(file_path, std::ios::binary);
-  if (!ifs) return false;
-  std::vector<std::uint8_t> b(
-      (std::istreambuf_iterator<char>(ifs)),
-      std::istreambuf_iterator<char>());
-  if (b.size() < 8 + 4 + 8 + 8 + 32 + 1 + 4 + 4 + 4 + 4 + 8) return false;
-  if (std::memcmp(b.data(), "GUFOMNF2", 8) != 0) return false;
+  if (!ifs)
+    return false;
+  std::vector<std::uint8_t> b((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+  if (b.size() < 8 + 4 + 8 + 8 + 32 + 1 + 4 + 4 + 4 + 4 + 8)
+    return false;
+  if (std::memcmp(b.data(), "GUFOMNF2", 8) != 0)
+    return false;
   std::size_t pos = 8;
   auto need = [&](std::size_t n) { return pos + n <= b.size(); };
-  if (!need(4)) return false;
+  if (!need(4))
+    return false;
   const std::uint32_t ver = ReadLe32(b.data() + pos);
   pos += 4;
-  if (ver != 2) return false;
-  if (!need(16)) return false;
+  if (ver != 2)
+    return false;
+  if (!need(16))
+    return false;
   const std::uint64_t ckpt = ReadLe64(b.data() + pos);
   const std::uint64_t lin = ReadLe64(b.data() + pos + 8);
   pos += 16;
-  if (!need(32)) return false;
+  if (!need(32))
+    return false;
   constexpr char kHex[] = "0123456789abcdef";
   std::string compat_hex;
   compat_hex.reserve(64);
@@ -954,20 +1020,23 @@ bool ParseOfflineManifest(const fs::path& file_path, OfflineManifestMeta* out) {
     compat_hex.push_back(kHex[b[pos + i] & 15]);
   }
   pos += 32;
-  if (!need(1 + 4 + 4)) return false;
+  if (!need(1 + 4 + 4))
+    return false;
   const std::uint8_t purpose = b[pos];
   pos += 1;
   pos += 4;
   const std::uint32_t in_len = ReadLe32(b.data() + pos);
   pos += 4;
-  if (!need(in_len + 4)) return false;
+  if (!need(in_len + 4))
+    return false;
   pos += in_len;
   const std::uint32_t tok_cnt = ReadLe32(b.data() + pos);
   pos += 4;
   if (static_cast<std::uint64_t>(tok_cnt) * 4ULL + 4ULL > b.size() - pos)
     return false;
   pos += static_cast<std::size_t>(tok_cnt) * 4;
-  if (!need(4)) return false;
+  if (!need(4))
+    return false;
   const std::uint32_t comp_cnt = ReadLe32(b.data() + pos);
   pos += 4;
 
@@ -977,12 +1046,14 @@ bool ParseOfflineManifest(const fs::path& file_path, OfflineManifestMeta* out) {
   std::uint64_t priv_bytes = 0;
 
   for (std::uint32_t ci = 0; ci < comp_cnt; ++ci) {
-    if (!need(41 + 4)) return false;
+    if (!need(41 + 4))
+      return false;
     pos += 41;
     const std::uint32_t cc = ReadLe32(b.data() + pos);
     pos += 4;
     for (std::uint32_t j = 0; j < cc; ++j) {
-      if (!need(32)) return false;
+      if (!need(32))
+        return false;
       std::string fname = DiskIdToFilename(b.data() + pos);
       const std::uint64_t sz = ReadLe64(b.data() + pos + 16);
       pos += 32;
@@ -990,23 +1061,29 @@ bool ParseOfflineManifest(const fs::path& file_path, OfflineManifestMeta* out) {
         chunk_bytes += sz;
       }
     }
-    if (!need(1)) return false;
+    if (!need(1))
+      return false;
     const std::uint8_t has_tail = b[pos++];
     if (has_tail) {
-      if (!need(32)) return false;
+      if (!need(32))
+        return false;
       std::string fname = DiskIdToFilename(b.data() + pos);
       const std::uint64_t sz = ReadLe64(b.data() + pos + 16);
       pos += 32;
-      if (seen_priv.insert(fname).second) priv_bytes += sz;
+      if (seen_priv.insert(fname).second)
+        priv_bytes += sz;
     }
-    if (!need(1)) return false;
+    if (!need(1))
+      return false;
     const std::uint8_t has_ps = b[pos++];
     if (has_ps) {
-      if (!need(32)) return false;
+      if (!need(32))
+        return false;
       std::string fname = DiskIdToFilename(b.data() + pos);
       const std::uint64_t sz = ReadLe64(b.data() + pos + 16);
       pos += 32;
-      if (seen_priv.insert(fname).second) priv_bytes += sz;
+      if (seen_priv.insert(fname).second)
+        priv_bytes += sz;
     }
   }
 
@@ -1037,11 +1114,15 @@ std::vector<OfflineManifestMeta> ScanOfflineManifests(const fs::path& dir) {
   std::vector<OfflineManifestMeta> list;
   const fs::path mf_dir = dir / "v2" / "manifests";
   std::error_code ec;
-  if (!fs::exists(mf_dir, ec) || !fs::is_directory(mf_dir, ec)) return list;
+  if (!fs::exists(mf_dir, ec) || !fs::is_directory(mf_dir, ec))
+    return list;
   for (const auto& entry : fs::directory_iterator(mf_dir, ec)) {
-    if (ec) break;
-    if (!entry.is_regular_file(ec)) continue;
-    if (entry.path().extension() != ".bin") continue;
+    if (ec)
+      break;
+    if (!entry.is_regular_file(ec))
+      continue;
+    if (entry.path().extension() != ".bin")
+      continue;
     OfflineManifestMeta meta;
     if (ParseOfflineManifest(entry.path(), &meta)) {
       list.push_back(std::move(meta));
@@ -1098,14 +1179,14 @@ json::Value ReadPersistentUpdateStatus() {
 HttpResponse HandleGetModelMapping(const HttpRequest&) {
   const fs::path repo_dir = ResolveRepoDir();
   const fs::path cache_file = ResolveCacheRoot() / "model_mapping.json";
-  for (const fs::path& cand :
-       {repo_dir / "model_mapping.json", fs::path("model_mapping.json"),
-        cache_file}) {
+  for (const fs::path& cand : {repo_dir / "model_mapping.json",
+                               fs::path("model_mapping.json"), cache_file}) {
     std::string content = ReadWholeFile(cand);
     if (!content.empty()) {
       try {
         auto parsed = json::parse(content);
-        if (parsed.is_object()) return OkRawJson(std::move(content));
+        if (parsed.is_object())
+          return OkRawJson(std::move(content));
       } catch (...) {
       }
     }
@@ -1148,19 +1229,19 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
   std::string body;
   std::string err;
   if (!HttpGet(api_url, hdrs, 20, &http_code, &body, &err)) {
-    return ErrJson(502, "Bad Gateway",
-                   "HuggingFace API request failed: " + err,
+    return ErrJson(502, "Bad Gateway", "HuggingFace API request failed: " + err,
                    "hf_api_failed");
   }
   if (http_code == 401 || http_code == 403) {
-    return ErrJson(static_cast<int>(http_code), "Forbidden",
-                   "HuggingFace access denied (gated/private repo? Provide HF_TOKEN).",
-                   "hf_auth_required");
+    return ErrJson(
+        static_cast<int>(http_code), "Forbidden",
+        "HuggingFace access denied (gated/private repo? Provide HF_TOKEN).",
+        "hf_auth_required");
   }
   if (http_code != 200) {
     return ErrJson(502, "Bad Gateway",
-                   "HuggingFace API returned HTTP " + std::to_string(http_code) +
-                       " for " + repo,
+                   "HuggingFace API returned HTTP " +
+                       std::to_string(http_code) + " for " + repo,
                    "hf_http_error");
   }
 
@@ -1195,13 +1276,17 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
   std::vector<std::pair<std::string, std::uint64_t>> individual_st_files;
 
   for (const auto& item : tree.items()) {
-    if (!item.is_object()) continue;
-    if (item.member_str("type") != "file") continue;
+    if (!item.is_object())
+      continue;
+    if (item.member_str("type") != "file")
+      continue;
     const std::string path_str = item.member_str("path");
-    if (path_str.empty()) continue;
+    if (path_str.empty())
+      continue;
 
     std::uint64_t sz = 0;
-    if (const auto* lfs = item.find("lfs"); lfs != nullptr && lfs->is_object()) {
+    if (const auto* lfs = item.find("lfs");
+        lfs != nullptr && lfs->is_object()) {
       if (const auto* lsz = lfs->find("size");
           lsz != nullptr && lsz->is_number()) {
         sz = static_cast<std::uint64_t>(lsz->as_double(0.0));
@@ -1234,14 +1319,16 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
       safetensors_total_bytes += sz;
       individual_st_files.emplace_back(path_str, sz);
     } else {
-      // Skip large media sample images/videos in README when estimating safetensors repo size
+      // Skip large media sample images/videos in README when estimating
+      // safetensors repo size
       const bool is_media =
           (low.size() >= 4 && (low.substr(low.size() - 4) == ".png" ||
                                low.substr(low.size() - 4) == ".jpg" ||
                                low.substr(low.size() - 4) == ".mp4" ||
                                low.substr(low.size() - 4) == ".wav")) ||
           (low.size() >= 5 && low.substr(low.size() - 5) == ".webp");
-      if (!is_media) safetensors_total_bytes += sz;
+      if (!is_media)
+        safetensors_total_bytes += sz;
     }
   }
 
@@ -1251,7 +1338,8 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     default_subdir = ToLower(repo.substr(slash + 1));
   }
   std::string clean_subdir;
-  if (!SanitizeSubdir(default_subdir, &clean_subdir)) clean_subdir = "model";
+  if (!SanitizeSubdir(default_subdir, &clean_subdir))
+    clean_subdir = "model";
   const fs::path models_root = ResolveModelsRoot();
   const fs::path check_dir = models_root / clean_subdir;
 
@@ -1261,8 +1349,9 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     bundle.id = "full-safetensors-repo";
     bundle.quant = "BF16 / Safetensors";
     bundle.role = "safetensors_bundle";
-    bundle.display_name =
-        "Full Safetensors Model (" + std::to_string(safetensors_count) + " weight files + configs)";
+    bundle.display_name = "Full Safetensors Model (" +
+                          std::to_string(safetensors_count) +
+                          " weight files + configs)";
     bundle.files = {"*"};
     bundle.size_bytes = safetensors_total_bytes;
     bundle.shards = safetensors_count;
@@ -1278,13 +1367,17 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
   std::sort(entries.begin(), entries.end(),
             [](const GroupEntry& a, const GroupEntry& b) {
               auto rank = [](const GroupEntry& e) {
-                if (e.full_repo) return 0;
-                if (e.role == "main") return 1;
-                if (e.role == "mmproj") return 2;
+                if (e.full_repo)
+                  return 0;
+                if (e.role == "main")
+                  return 1;
+                if (e.role == "mmproj")
+                  return 2;
                 return 3;
               };
               const int ra = rank(a), rb = rank(b);
-              if (ra != rb) return ra < rb;
+              if (ra != rb)
+                return ra < rb;
               return a.size_bytes < b.size_bytes;
             });
 
@@ -1315,13 +1408,14 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     item["full_repo"] = g.full_repo;
     item["size_bytes"] = static_cast<double>(g.size_bytes);
     std::error_code on_ec;
-    const bool on_disk = g.full_repo
-                             ? (fs::exists(check_dir / "config.json", on_ec) ||
-                                fs::exists(check_dir / "model_index.json", on_ec))
-                             : AllFilesExistUnder(check_dir, g.files);
+    const bool on_disk =
+        g.full_repo ? (fs::exists(check_dir / "config.json", on_ec) ||
+                       fs::exists(check_dir / "model_index.json", on_ec))
+                    : AllFilesExistUnder(check_dir, g.files);
     item["on_disk"] = on_disk;
     json::Value farr = json::Value::array();
-    for (const auto& f : g.files) farr.push_back(f);
+    for (const auto& f : g.files)
+      farr.push_back(f);
     item["files"] = std::move(farr);
     out_files.push_back(std::move(item));
   }
@@ -1369,14 +1463,17 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
                    "invalid_subdir");
   }
 
-  const bool full_repo =
-      body.find("full_repo") != nullptr && body.find("full_repo")->as_bool(false);
+  const bool full_repo = body.find("full_repo") != nullptr &&
+                         body.find("full_repo")->as_bool(false);
   std::vector<std::string> files;
-  if (const auto* farr = body.find("files"); farr != nullptr && farr->is_array()) {
+  if (const auto* farr = body.find("files");
+      farr != nullptr && farr->is_array()) {
     for (const auto& v : farr->items()) {
-      if (!v.is_string()) continue;
+      if (!v.is_string())
+        continue;
       const std::string fp = v.str();
-      if (fp == "*") continue;
+      if (fp == "*")
+        continue;
       if (!IsValidRepoFilePath(fp)) {
         return ErrJson(400, "Bad Request", "invalid file path: " + fp,
                        "invalid_file");
@@ -1401,8 +1498,7 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
   fs::create_directories(target_dir, ec);
   if (ec) {
     return ErrJson(500, "Internal Server Error",
-                   "cannot create target dir: " + ec.message(),
-                   "mkdir_failed");
+                   "cannot create target dir: " + ec.message(), "mkdir_failed");
   }
 
   std::uint64_t disk_free = 0, disk_total = 0;
@@ -1411,8 +1507,8 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
       expected_bytes + kSafetyDiskMarginBytes > disk_free) {
     return ErrJson(409, "Conflict",
                    "Insufficient disk space on " + models_root.string() +
-                       " (need ~" +
-                       std::to_string(expected_bytes >> 30) + " GiB + 2 GiB safety, available " +
+                       " (need ~" + std::to_string(expected_bytes >> 30) +
+                       " GiB + 2 GiB safety, available " +
                        std::to_string(disk_free >> 30) + " GiB)",
                    "insufficient_disk");
   }
@@ -1441,7 +1537,8 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
 
   std::vector<std::string> args = {hf_bin, "download", repo};
   if (full_repo) {
-    for (const char* pat : {"*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.gif"}) {
+    for (const char* pat :
+         {"*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.gif"}) {
       args.emplace_back("--exclude");
       args.emplace_back(pat);
     }
@@ -1545,7 +1642,8 @@ HttpResponse HandleCancelDownload(const HttpRequest& req) {
         ::kill(-j.pid, SIGTERM);
         int st = 0;
         for (int i = 0; i < 10; ++i) {
-          if (::waitpid(j.pid, &st, WNOHANG) == j.pid) break;
+          if (::waitpid(j.pid, &st, WNOHANG) == j.pid)
+            break;
           ::usleep(100000);
         }
         if (::waitpid(j.pid, &st, WNOHANG) == 0) {
@@ -1569,8 +1667,8 @@ HttpResponse HandleCancelDownload(const HttpRequest& req) {
 // ---- Real-Time GitHub Tag-Based Self-Update Check ----
 
 HttpResponse HandleUpdateCheck(const HttpRequest& req) {
-  const bool force = (req.query_param("force") == "1" ||
-                      req.query_param("force") == "true");
+  const bool force =
+      (req.query_param("force") == "1" || req.query_param("force") == "true");
   const std::string running_sha = mbufo::build::kGitCommit;
   const std::string running_short = mbufo::build::kGitShort;
   const std::string running_tag = mbufo::build::kGitTag;
@@ -1602,10 +1700,12 @@ HttpResponse HandleUpdateCheck(const HttpRequest& req) {
           SemverTag best_any_ver;
 
           for (const auto& t : tags.items()) {
-            if (!t.is_object()) continue;
+            if (!t.is_object())
+              continue;
             const std::string name = t.member_str("name");
             const SemverTag sv = ParseSemverTag(name);
-            if (!sv.valid) continue;
+            if (!sv.valid)
+              continue;
             std::string sha;
             if (const auto* co = t.find("commit");
                 co != nullptr && co->is_object()) {
@@ -1632,12 +1732,12 @@ HttpResponse HandleUpdateCheck(const HttpRequest& req) {
             g_upd_cache.remote_tag = best_any_name;
             g_upd_cache.remote_sha = best_any_sha;
           } else {
-            g_upd_cache.check_error = "No semantic release tags found on GitHub";
+            g_upd_cache.check_error =
+                "No semantic release tags found on GitHub";
           }
-          g_upd_cache.remote_short =
-              g_upd_cache.remote_sha.size() >= 8
-                  ? g_upd_cache.remote_sha.substr(0, 8)
-                  : g_upd_cache.remote_sha;
+          g_upd_cache.remote_short = g_upd_cache.remote_sha.size() >= 8
+                                         ? g_upd_cache.remote_sha.substr(0, 8)
+                                         : g_upd_cache.remote_sha;
         }
       } catch (const std::exception& e) {
         g_upd_cache.check_error =
@@ -1664,10 +1764,9 @@ HttpResponse HandleUpdateCheck(const HttpRequest& req) {
   resp["remote_sha"] = g_upd_cache.remote_sha;
   resp["remote_short"] = g_upd_cache.remote_short;
   resp["remote_tag"] = g_upd_cache.remote_tag;
-  resp["remote_message"] =
-      g_upd_cache.remote_tag.empty()
-          ? ""
-          : ("Release tag " + g_upd_cache.remote_tag);
+  resp["remote_message"] = g_upd_cache.remote_tag.empty()
+                               ? ""
+                               : ("Release tag " + g_upd_cache.remote_tag);
   resp["update_available"] = update_available;
   resp["check_error"] = g_upd_cache.check_error;
   resp["checked_at_utc"] = NowIsoUtc();
@@ -1678,8 +1777,10 @@ HttpResponse HandleUpdateCheck(const HttpRequest& req) {
 
 HttpResponse HandleUpdateApply(const HttpRequest&) {
   const auto cur = ReadPersistentUpdateStatus();
-  if (const auto* act = cur.find("active"); act != nullptr && act->as_bool(false)) {
-    return ErrJson(409, "Conflict", "A server self-update is already in progress",
+  if (const auto* act = cur.find("active");
+      act != nullptr && act->as_bool(false)) {
+    return ErrJson(409, "Conflict",
+                   "A server self-update is already in progress",
                    "update_in_progress");
   }
 
@@ -1708,7 +1809,8 @@ HttpResponse HandleUpdateApply(const HttpRequest&) {
   init_st["updated_at"] = NowIsoUtc();
   WriteFileAtomic(status_file, init_st.dump());
 
-  const std::string pid_str = std::to_string(static_cast<long long>(::getpid()));
+  const std::string pid_str =
+      std::to_string(static_cast<long long>(::getpid()));
   const std::vector<std::string> args = {
       "/bin/bash",
       script.string(),
@@ -1756,26 +1858,31 @@ HttpResponse HandleUpdateStatus(const HttpRequest&) {
 
 bool LoadServerConfigFile(const fs::path& path, ServerConfig* out,
                           std::string* error) {
-  if (out == nullptr) return false;
+  if (out == nullptr)
+    return false;
   const std::string raw = ReadWholeFile(path);
   if (raw.empty()) {
-    if (error != nullptr) *error = "config file empty or missing";
+    if (error != nullptr)
+      *error = "config file empty or missing";
     return false;
   }
   try {
     const auto v = json::parse(raw);
     if (!v.is_object()) {
-      if (error != nullptr) *error = "config JSON must be an object";
+      if (error != nullptr)
+        *error = "config JSON must be an object";
       return false;
     }
     ServerConfig cfg;
     const int p = static_cast<int>(v.member_size("port", 8741));
     cfg.port = (p >= 1 && p <= 65535) ? p : 8741;
-    if (const auto* f = v.find("web_auth_enabled"); f != nullptr && f->is_bool())
+    if (const auto* f = v.find("web_auth_enabled");
+        f != nullptr && f->is_bool())
       cfg.web_auth_enabled = f->as_bool(false);
     cfg.web_password_salt = v.member_str("web_password_salt");
     cfg.web_password_hash = v.member_str("web_password_hash");
-    if (const auto* f = v.find("api_auth_enabled"); f != nullptr && f->is_bool())
+    if (const auto* f = v.find("api_auth_enabled");
+        f != nullptr && f->is_bool())
       cfg.api_auth_enabled = f->as_bool(false);
     if (const auto* f = v.find("api_auth_share_web_password");
         f != nullptr && f->is_bool())
@@ -1795,8 +1902,7 @@ bool LoadServerConfigFile(const fs::path& path, ServerConfig* out,
         }
       }
     } else if (cfg.default_model.configured &&
-               (!cfg.default_model.path.empty() ||
-                cfg.default_model.sidecar)) {
+               (!cfg.default_model.path.empty() || cfg.default_model.sidecar)) {
       cfg.default_model.primary = true;
       cfg.startup_models.push_back(cfg.default_model);
     }
@@ -1804,7 +1910,8 @@ bool LoadServerConfigFile(const fs::path& path, ServerConfig* out,
     *out = std::move(cfg);
     return true;
   } catch (const std::exception& e) {
-    if (error != nullptr) *error = e.what();
+    if (error != nullptr)
+      *error = e.what();
     return false;
   }
 }
@@ -1812,14 +1919,14 @@ bool LoadServerConfigFile(const fs::path& path, ServerConfig* out,
 bool SeedServerConfigIfMissing(const fs::path& path, const ServerConfig& seed,
                                std::string* error) {
   std::error_code ec;
-  if (fs::exists(path, ec)) return true;
+  if (fs::exists(path, ec))
+    return true;
   return WritePrivateFileAtomic(path, ServerConfigToJson(seed).dump(), error);
 }
 
 void InitServerRuntime(const fs::path& config_path, int running_port,
                        const fs::path& cache_disk_dir,
-                       std::size_t cache_disk_bytes,
-                       bool cli_api_key_active) {
+                       std::size_t cache_disk_bytes, bool cli_api_key_active) {
   std::lock_guard<std::mutex> lock(g_rt.mu);
   g_rt.config_path = config_path;
   g_rt.running_port = running_port > 0 ? running_port : 8741;
@@ -1843,7 +1950,8 @@ int GetRunningPort() {
 
 fs::path GetConfiguredCacheDiskDir() {
   std::lock_guard<std::mutex> lock(g_rt.mu);
-  if (!g_rt.cache_disk_dir.empty()) return g_rt.cache_disk_dir;
+  if (!g_rt.cache_disk_dir.empty())
+    return g_rt.cache_disk_dir;
   return ResolveCacheRoot();
 }
 
@@ -1868,7 +1976,8 @@ bool CheckWebAuth(const HttpRequest& req) {
   const std::string expected_cookie = ComputeWebSessionToken(cfg);
   const std::string cookie_tok =
       ExtractCookie(req.header("Cookie"), "mbufo_admin_session");
-  if (!cookie_tok.empty() && cookie_tok == expected_cookie) return true;
+  if (!cookie_tok.empty() && cookie_tok == expected_cookie)
+    return true;
 
   const std::string bearer = ExtractBearerToken(req.header("Authorization"));
   if (!bearer.empty() &&
@@ -1885,7 +1994,8 @@ bool CheckWebAuth(const HttpRequest& req) {
 
 bool IsApiAuthEnabled() {
   std::lock_guard<std::mutex> lock(g_rt.mu);
-  if (!g_rt.cfg.api_auth_enabled) return false;
+  if (!g_rt.cfg.api_auth_enabled)
+    return false;
   if (g_rt.cfg.api_auth_share_web_password)
     return !g_rt.cfg.web_password_hash.empty();
   return !g_rt.cfg.api_key_hash.empty();
@@ -1895,12 +2005,15 @@ bool CheckApiAuth(const HttpRequest& req) {
   ServerConfig cfg;
   {
     std::lock_guard<std::mutex> lock(g_rt.mu);
-    if (!g_rt.cfg.api_auth_enabled) return true;
+    if (!g_rt.cfg.api_auth_enabled)
+      return true;
     cfg = g_rt.cfg;
   }
   std::string supplied = ExtractBearerToken(req.header("Authorization"));
-  if (supplied.empty()) supplied = TrimOws(req.header("x-api-key"));
-  if (supplied.empty()) return false;
+  if (supplied.empty())
+    supplied = TrimOws(req.header("x-api-key"));
+  if (supplied.empty())
+    return false;
 
   if (cfg.api_auth_share_web_password) {
     return !cfg.web_password_hash.empty() &&
@@ -1918,10 +2031,10 @@ HttpResponse HandleAuthStatus(const HttpRequest& req) {
     std::lock_guard<std::mutex> lock(g_rt.mu);
     web_set = !g_rt.cfg.web_password_hash.empty();
     web_enabled = g_rt.cfg.web_auth_enabled && web_set;
-    api_enabled = g_rt.cfg.api_auth_enabled &&
-                  (g_rt.cfg.api_auth_share_web_password
-                       ? web_set
-                       : !g_rt.cfg.api_key_hash.empty());
+    api_enabled =
+        g_rt.cfg.api_auth_enabled &&
+        (g_rt.cfg.api_auth_share_web_password ? web_set
+                                              : !g_rt.cfg.api_key_hash.empty());
   }
   const bool authenticated = !web_enabled || CheckWebAuth(req);
   json::Value resp = json::Value::object();
@@ -1960,9 +2073,8 @@ HttpResponse HandleAuthLogin(const HttpRequest& req) {
   resp["authenticated"] = true;
   HttpResponse r = OkJson(std::move(resp));
   r.headers.emplace_back(
-      "Set-Cookie",
-      "mbufo_admin_session=" + tok +
-          "; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800");
+      "Set-Cookie", "mbufo_admin_session=" + tok +
+                        "; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800");
   return r;
 }
 
@@ -2053,16 +2165,18 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
     next.web_auth_enabled = f->as_bool(false);
   }
   if (next.web_auth_enabled && next.web_password_hash.empty()) {
-    return ErrJson(400, "Bad Request",
-                   "Set a Web UI password before enabling Web UI authentication",
-                   "missing_web_password");
+    return ErrJson(
+        400, "Bad Request",
+        "Set a Web UI password before enabling Web UI authentication",
+        "missing_web_password");
   }
 
   if (const auto* f = body.find("clear_api_key");
       f != nullptr && f->as_bool(false)) {
     next.api_key_salt.clear();
     next.api_key_hash.clear();
-    if (!next.api_auth_share_web_password) next.api_auth_enabled = false;
+    if (!next.api_auth_share_web_password)
+      next.api_auth_enabled = false;
   }
   if (const std::string new_key = body.member_str("api_key");
       !new_key.empty()) {
@@ -2102,9 +2216,10 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
       DefaultModelConfig entry;
       if (!ParseDefaultModelJson(item, &entry) || entry.id.empty() ||
           (!entry.sidecar && entry.path.empty())) {
-        return ErrJson(400, "Bad Request",
-                       "Each startup_models item requires id and path (or sidecar=true)",
-                       "invalid_startup_model_item");
+        return ErrJson(
+            400, "Bad Request",
+            "Each startup_models item requires id and path (or sidecar=true)",
+            "invalid_startup_model_item");
       }
       entry.configured = true;
       parsed_list.push_back(std::move(entry));
@@ -2117,13 +2232,14 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
     if (!ParseDefaultModelJson(*um, &entry) || entry.id.empty() ||
         (!entry.sidecar && entry.path.empty())) {
       return ErrJson(400, "Bad Request",
-                     "upsert_startup_model requires an object with id and path (or sidecar=true)",
+                     "upsert_startup_model requires an object with id and path "
+                     "(or sidecar=true)",
                      "invalid_startup_model");
     }
     entry.configured = true;
-    const std::string target_id =
-        !um->member_str("target_id").empty() ? um->member_str("target_id")
-                                             : body.member_str("target_id");
+    const std::string target_id = !um->member_str("target_id").empty()
+                                      ? um->member_str("target_id")
+                                      : body.member_str("target_id");
     std::size_t match_idx = next.startup_models.size();
     for (std::size_t i = 0; i < next.startup_models.size(); ++i) {
       const auto& cur = next.startup_models[i];
@@ -2132,9 +2248,8 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
           match_idx = i;
           break;
         }
-      } else if (cur.id == entry.id ||
-                 (!entry.sidecar && !entry.path.empty() &&
-                  cur.path == entry.path)) {
+      } else if (cur.id == entry.id || (!entry.sidecar && !entry.path.empty() &&
+                                        cur.path == entry.path)) {
         match_idx = i;
         break;
       }
@@ -2144,7 +2259,8 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
       entry.primary = next.startup_models[match_idx].primary;
     }
     if (entry.primary && !entry.sidecar) {
-      for (auto& cur : next.startup_models) cur.primary = false;
+      for (auto& cur : next.startup_models)
+        cur.primary = false;
     }
     if (match_idx < next.startup_models.size()) {
       next.startup_models[match_idx] = std::move(entry);
@@ -2170,9 +2286,10 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
       }
     }
     if (!found) {
-      return ErrJson(400, "Bad Request",
-                     "set_primary_startup_model must match a non-sidecar startup model",
-                     "invalid_primary_target");
+      return ErrJson(
+          400, "Bad Request",
+          "set_primary_startup_model must match a non-sidecar startup model",
+          "invalid_primary_target");
     }
     for (auto& cur : next.startup_models) {
       cur.primary = (!cur.sidecar && cur.id == prim_id);
@@ -2194,7 +2311,8 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
         parsed_dm.id = fs::path(parsed_dm.path).stem().string();
       }
       parsed_dm.primary = true;
-      for (auto& cur : next.startup_models) cur.primary = false;
+      for (auto& cur : next.startup_models)
+        cur.primary = false;
       bool replaced = false;
       for (auto& cur : next.startup_models) {
         if (cur.id == parsed_dm.id ||
@@ -2214,7 +2332,8 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
 
   const fs::path cfg_path = ActiveConfigPathLocked();
   std::string err;
-  if (!WritePrivateFileAtomic(cfg_path, ServerConfigToJson(next).dump(), &err)) {
+  if (!WritePrivateFileAtomic(cfg_path, ServerConfigToJson(next).dump(),
+                              &err)) {
     return ErrJson(500, "Internal Server Error",
                    "Failed writing server_config.json: " + err,
                    "config_write_failed");
@@ -2239,9 +2358,8 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
   if (next.web_auth_enabled && !next.web_password_hash.empty()) {
     const std::string tok = ComputeWebSessionToken(next);
     r.headers.emplace_back(
-        "Set-Cookie",
-        "mbufo_admin_session=" + tok +
-            "; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800");
+        "Set-Cookie", "mbufo_admin_session=" + tok +
+                          "; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800");
   }
   return r;
 }
@@ -2267,16 +2385,17 @@ DiskCacheSnapshot ListDiskCacheOffline(const fs::path& directory,
   DiskCacheSnapshot snap;
   snap.directory = directory.string();
   snap.capacity_bytes = capacity_bytes;
-  if (directory.empty()) return snap;
+  if (directory.empty())
+    return snap;
   const fs::path v2_dir = directory / "v2";
   std::error_code ec;
   snap.enabled = fs::exists(v2_dir, ec);
-  if (!snap.enabled) return snap;
+  if (!snap.enabled)
+    return snap;
 
-  snap.managed_bytes =
-      SumDirectoryBytes(v2_dir / "manifests") +
-      SumDirectoryBytes(v2_dir / "chunks") +
-      SumDirectoryBytes(v2_dir / "private");
+  snap.managed_bytes = SumDirectoryBytes(v2_dir / "manifests") +
+                       SumDirectoryBytes(v2_dir / "chunks") +
+                       SumDirectoryBytes(v2_dir / "private");
 
   auto metas = ScanOfflineManifests(directory);
   std::sort(metas.begin(), metas.end(),
@@ -2311,15 +2430,16 @@ DiskCacheDeleteResult DeleteDiskCacheOffline(
     bool delete_all, bool delete_incompatible,
     std::string_view active_compatibility) {
   DiskCacheDeleteResult res;
-  if (directory.empty()) return res;
+  if (directory.empty())
+    return res;
   auto metas = ScanOfflineManifests(directory);
 
   std::set<std::uint64_t> target_ids(ids.begin(), ids.end());
   auto is_target = [&](const OfflineManifestMeta& m) {
-    if (delete_all) return true;
-    if (delete_incompatible &&
-        (active_compatibility.empty() ||
-         m.compatibility_hex != active_compatibility)) {
+    if (delete_all)
+      return true;
+    if (delete_incompatible && (active_compatibility.empty() ||
+                                m.compatibility_hex != active_compatibility)) {
       return true;
     }
     return target_ids.count(m.checkpoint_id) != 0;
@@ -2328,8 +2448,10 @@ DiskCacheDeleteResult DeleteDiskCacheOffline(
   std::map<std::string, int> chunk_refs;
   std::map<std::string, int> priv_refs;
   for (const auto& m : metas) {
-    for (const auto& f : m.chunk_filenames) ++chunk_refs[f];
-    for (const auto& f : m.private_filenames) ++priv_refs[f];
+    for (const auto& f : m.chunk_filenames)
+      ++chunk_refs[f];
+    for (const auto& f : m.private_filenames)
+      ++priv_refs[f];
   }
 
   std::vector<OfflineManifestMeta> removed;
@@ -2342,7 +2464,8 @@ DiskCacheDeleteResult DeleteDiskCacheOffline(
   }
   if (!delete_all && !delete_incompatible) {
     for (const auto id : ids) {
-      if (found_ids.count(id) == 0) ++res.not_found;
+      if (found_ids.count(id) == 0)
+        ++res.not_found;
     }
   }
 
@@ -2352,20 +2475,23 @@ DiskCacheDeleteResult DeleteDiskCacheOffline(
 
   std::error_code ec;
   for (const auto& m : removed) {
-    if (fs::remove(mf_dir / m.filename, ec) || !fs::exists(mf_dir / m.filename)) {
+    if (fs::remove(mf_dir / m.filename, ec) ||
+        !fs::exists(mf_dir / m.filename)) {
       ++res.deleted;
       for (const auto& f : m.chunk_filenames) {
-        if (--chunk_refs[f] <= 0) fs::remove(ch_dir / f, ec);
+        if (--chunk_refs[f] <= 0)
+          fs::remove(ch_dir / f, ec);
       }
       for (const auto& f : m.private_filenames) {
-        if (--priv_refs[f] <= 0) fs::remove(pr_dir / f, ec);
+        if (--priv_refs[f] <= 0)
+          fs::remove(pr_dir / f, ec);
       }
     }
   }
 
-  res.remaining_managed_bytes =
-      SumDirectoryBytes(mf_dir) + SumDirectoryBytes(ch_dir) +
-      SumDirectoryBytes(pr_dir);
+  res.remaining_managed_bytes = SumDirectoryBytes(mf_dir) +
+                                SumDirectoryBytes(ch_dir) +
+                                SumDirectoryBytes(pr_dir);
   return res;
 }
 

@@ -1,0 +1,43 @@
+{
+  "tag": "v0.47.0",
+  "status": "cpu-golden-only",
+  "created": "2026-12-13",
+  "mbufo_commit": "bcbc2cdc8082226409bb208e2a63d974c17fe5ba",
+  "compiler": "c++ (GCC) 16.1.1 20260515 (Red Hat 16.1.1-2)",
+  "rocm": "7.2.4",
+  "gpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "llama_cpp_references": {
+    "qwen4_35b_a3b": "4066b9d40",
+    "qwen38_flake_b11069": "68d9053afd4f4d0752ced6187585f862355a40be",
+    "qwen38_mtp": "6fcaa16f4b360649933a54d1f91ad40ed35c0e11"
+  },
+  "frozen_effective_values": {
+    "kv_default": "k4v8",
+    "kv_fallback_f16_architectures": ["laguna", "deepseek4", "deepseek4-dspark"],
+    "kv_q4_rotation_env": "MBUFO_KV_Q4_ROT unset -> adaptive (mode 2, shipped default); 0/off/false disables, 1 rotates every block",
+    "sampling_defaults": "src/core/text_sampling_defaults.hpp (golden-tested)",
+    "dedup_repeated_history": "enabled by default; MBUFO_DEDUP_REPEATED_HISTORY=0/off/false disables",
+    "qwen_reasoning_effort_mapping": "minimal|low->low, medium->medium, high|xhigh|max->xhigh (general branch); Qwen4 branch labels off/low/high/xhigh"
+  },
+  "model_sha256": {
+    "qwen4-35b-a3b/MXFP4_MOE/Qwen4-35B-A3B-MXFP4_MOE.gguf": "2370caa931811ec47eab74c73ea905692cc1b86a5bed0ac869a41baf8619eb2f",
+    "qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+    "qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "qwen38-flash-next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf": "4448186216b3af4cc558bbce2c3213f01608f8f8b2e5267a9767971dd3ec8082",
+    "qwen38-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf": "3f227079003add2511437e5b1e94812e363385225bf6a9b47b0054a72bc8b01e"
+  },
+  "cpu_golden_tests": [
+    "sampling_defaults_test",
+    "kv_defaults_test",
+    "chat_dedup_test",
+    "qwen_chat_template_test"
+  ],
+  "pending_gpu_matrix": [
+    "tokenizer token-id comparison against llama.cpp",
+    "chat-template rendered bytes against official Jinja",
+    "prefill correctness, greedy AR/MTP/DFlash2 hashes, KL and vision alignment",
+    "agent capability tool_ladder/tool_loop/numeric/semantic at KV q8/q4/q4+rotation",
+    "sampled repeat_penalty 1.0 vs 1.05 stability",
+    "speed pp/tg across context and concurrency under the AGENTS.md 5% / 3 ms rule"
+  ]
+}

@@ -920,6 +920,29 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   add_test(NAME quote_tracker_test COMMAND quote_tracker_test)
   set_tests_properties(quote_tracker_test PROPERTIES LABELS "cpu;server;api")
 
+  add_executable(sampling_defaults_test tests/core/sampling_defaults_test.cpp)
+  target_link_libraries(sampling_defaults_test PRIVATE mbufo_core)
+  add_test(NAME sampling_defaults_test COMMAND sampling_defaults_test)
+  set_tests_properties(sampling_defaults_test PROPERTIES LABELS "cpu;server;golden")
+
+  add_executable(kv_defaults_test tests/server/kv_defaults_test.cpp)
+  target_link_libraries(kv_defaults_test PRIVATE mbufo_core)
+  add_test(NAME kv_defaults_test COMMAND kv_defaults_test)
+  set_tests_properties(kv_defaults_test PROPERTIES LABELS "cpu;server;golden")
+
+  add_executable(chat_dedup_test
+    tests/server/chat_dedup_test.cpp
+    src/cli/serve/logging.cpp
+    src/cli/serve/chat_request.cpp
+    src/cli/serve/chat_common.cpp
+    src/cli/serve/chat_generation.cpp
+    src/cli/serve/chat_dialect.cpp
+    src/models/deepseek_v4_flash/chat_template.cpp
+    src/models/deepseek_v4_flash/tool_calls.cpp)
+  target_link_libraries(chat_dedup_test PRIVATE mbufo_core)
+  add_test(NAME chat_dedup_test COMMAND chat_dedup_test)
+  set_tests_properties(chat_dedup_test PROPERTIES LABELS "cpu;server;api;golden")
+
   add_executable(trace_test tests/cli/trace_test.cpp)
   target_link_libraries(trace_test PRIVATE mbufo_logging)
   add_test(NAME trace_test COMMAND trace_test)

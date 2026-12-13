@@ -6,7 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
+#include "src/core/compute/attention/kv_rotate_mode.hpp"
 #include "src/core/compute/attention/rope_types.hpp"
 
 /// Shared blocked-KV layout, element codecs and launchers, extracted verbatim
@@ -15,7 +17,6 @@
 /// header re-exports every symbol below, so existing callers keep compiling
 /// with bitwise-identical behavior.
 namespace mbufo::core::compute::blocked_kv {
-
 /// KV cache element format of the Flash-Next attention caches.
 ///
 /// kF16 stores plain half rows of `AttentionKvDim()`. kQ8 and kFp8 store the
@@ -66,8 +67,8 @@ bool PrepareAttentionKv(
     std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t kv_heads,
     std::uint32_t d, std::uint32_t rotary_dim, const std::uint32_t* start_pos,
     float theta, float eps, hipStream_t stream,
-    const mbufo::core::compute::attention::DeviceRope* rope = nullptr, bool prefill = false,
-    int k_rotate_mode = 0);
+    const mbufo::core::compute::attention::DeviceRope* rope = nullptr,
+    bool prefill = false, int k_rotate_mode = 0);
 
 /// Symmetric quantize of float rows into `codec` blocks (see .hip): 32 elements
 /// plus a per-32-block f16 scale. `codec` selects INT8 or E4M3 elements.

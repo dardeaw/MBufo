@@ -135,6 +135,7 @@ bool AssignReasoningEffort(ReasoningOptions* options, std::string_view value,
 bool ParseTools(const json::Value* tools,
                 std::vector<tokenization::ChatTool>* output, std::string* error,
                 bool allow_non_function = false);
+bool RepeatedHistoryDedupEnabled();
 void CollapseConsecutiveRepeatedHistory(
     std::vector<tokenization::ChatMessage>* messages);
 std::optional<HttpResponse> ParseRequest(const HttpRequest& request,

@@ -4,11 +4,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "qfn_mmq.h"
-#include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/compute/attention/mixed_batch_attn.hpp"
+#include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
@@ -799,8 +800,9 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
     return Dense(w, x, out, rows, error);
   }
   if (w.type != core::GgmlType::kQ8_0) {
-    core::compute::gemm::fn_compat::SmallGemm(w.data, static_cast<int>(EmbeddingType(w.type)), x, out, rows, w.rows, w.cols,
-              stream_);
+    core::compute::gemm::fn_compat::SmallGemm(
+        w.data, static_cast<int>(EmbeddingType(w.type)), x, out, rows, w.rows,
+        w.cols, stream_);
     return true;
   }
   if (!QuantizeBatch(x, rows, w.cols, error))
@@ -937,8 +939,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
       return false;
     if (moe_pending_) {
       moe_pending_ = false;
-      MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e),
-                         s_.weights, s_.shexp_out, s_.router + c.num_experts,
+      MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
+                         s_.shexp_out, s_.router + c.num_experts,
                          c.num_experts + 1, out, rows, c.num_experts_used,
                          c.hidden_size, stream_);
     }
@@ -961,9 +963,10 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
             base.gate_e, base.ids, base.down_e, c.hidden_size, c.expert_ff,
             rows * c.num_experts_used, c.num_experts, 1, stream_) != 0)
       return Fail(error, "batched routed vector projection failed");
-    core::compute::gemm::fn_compat::MoeEpilogue(base.down_e, base.weights, base.shexp_out,
-                base.router + c.num_experts, c.num_experts + 1, out, rows,
-                c.num_experts_used, c.hidden_size, stream_);
+    core::compute::gemm::fn_compat::MoeEpilogue(
+        base.down_e, base.weights, base.shexp_out, base.router + c.num_experts,
+        c.num_experts + 1, out, rows, c.num_experts_used, c.hidden_size,
+        stream_);
     return true;
   }
   if (rows > 32 && l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
@@ -991,9 +994,10 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
         return Fail(error, "batched routed vector projection failed");
       }
     }
-    core::compute::gemm::fn_compat::MoeEpilogue(base.down_e, base.weights, base.shexp_out,
-                base.router + c.num_experts, c.num_experts + 1, out, rows,
-                c.num_experts_used, c.hidden_size, stream_);
+    core::compute::gemm::fn_compat::MoeEpilogue(
+        base.down_e, base.weights, base.shexp_out, base.router + c.num_experts,
+        c.num_experts + 1, out, rows, c.num_experts_used, c.hidden_size,
+        stream_);
     return true;
   }
   for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
@@ -1071,9 +1075,9 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
   //
   // Cost of merging, measured 2026-11-15 (rocprofv3 --kernel-trace
   // --hip-runtime-trace; passes sliced at hipStreamSynchronize). A 512-row
-  // chunk plus 3 decoders' 6 verify rows takes 506 ms of GPU time against 454 ms
-  // for the same chunk step with MBUFO_MIXED_MTP=0 (another pair: 516 vs 462).
-  // Breakdown of the first pair: routed GEMM +14, mul_mat_vec_q_dense +12
+  // chunk plus 3 decoders' 6 verify rows takes 506 ms of GPU time against 454
+  // ms for the same chunk step with MBUFO_MIXED_MTP=0 (another pair: 516 vs
+  // 462). Breakdown of the first pair: routed GEMM +14, mul_mat_vec_q_dense +12
   // (new kernel: the decode rows likely re-stream the dense weights through
   // the MMQ GEMV), W8A8 +7 and GDN +4 (launch counts double: 384 vs 192 and
   // 288 vs 144, the decode rows run their own pass), prefill attention +6
@@ -1276,13 +1280,12 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       // projects its own rows inside WideChunkCore.
       if (proj_rows == 0) {
       } else if (l.linear) {
-        if ((!l.ssm_in.empty()
-                 ? !DenseBatch(l.ssm_in, base.mixed, base.qkvz, proj_rows,
-                               error)
-                 : (!DenseBatch(l.ssm_qkv, base.mixed, base.qkv, proj_rows,
-                                error) ||
-                    !DenseBatch(l.ssm_gate, base.mixed, base.z, proj_rows,
-                                error))) ||
+        if ((!l.ssm_in.empty() ? !DenseBatch(l.ssm_in, base.mixed, base.qkvz,
+                                             proj_rows, error)
+                               : (!DenseBatch(l.ssm_qkv, base.mixed, base.qkv,
+                                              proj_rows, error) ||
+                                  !DenseBatch(l.ssm_gate, base.mixed, base.z,
+                                              proj_rows, error))) ||
             !DenseBatch(l.ssm_alpha_beta, base.mixed, base.alpha_beta,
                         proj_rows, error)) {
           return false;
@@ -1324,10 +1327,13 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       // blocked-direct i8 route; they take the F16 staging route below,
       // whose DequantizeKvRows honors the flag. Mixed fusion itself
       // (packed rows, one launch) is unaffected.
-      const bool i8_mixed = use_mixed && UseWmmaI8() &&
-                            KvBlocked(options_.kv_format) &&
-                            options_.kv_format == KvFormat::kQ8 &&
-                            !EnvOn("MBUFO_KV_Q4_ROT");
+      const bool i8_mixed =
+          use_mixed && UseWmmaI8() && KvBlocked(options_.kv_format) &&
+          options_.kv_format == KvFormat::kQ8 &&
+          mbufo::core::compute::blocked_kv::KvKeyRotateModeFor([] {
+            const char* e = std::getenv("MBUFO_KV_Q4_ROT");
+            return e == nullptr ? std::string_view{} : std::string_view{e};
+          }()) == 0;
       const std::uint32_t i8_kbb = MixedKvKeyBytes();
       const std::uint32_t i8_vbb = MixedKvValueBytes();
       for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1403,8 +1409,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
             // back.
             const std::uint32_t need = session.position_ + n;
             if (!EnsureKvStaging(session,
-                                 const_cast<Session::AttentionState&>(ks),
-                                 need, kv_row, error)) {
+                                 const_cast<Session::AttentionState&>(ks), need,
+                                 kv_row, error)) {
               use_mixed = false;
               break;
             }
@@ -1447,8 +1453,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
           namespace mb = ::mbufo::core::compute::mixed_batch;
           mb::MixedBlk ublks[kBatchSessions];
           const std::uint32_t qdim = c.AttentionQDim();
-          const auto codec = i8_mixed ? mb::MixedKvCodec::kQ8
-                                      : mb::MixedKvCodec::kF16;
+          const auto codec =
+              i8_mixed ? mb::MixedKvCodec::kQ8 : mb::MixedKvCodec::kF16;
           for (std::size_t i = 0; i < items.size(); ++i) {
             const auto& item = items[i];
             auto& session = *item.session;
@@ -1479,12 +1485,12 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
             ublks[i].q_pos_base = session.position_;
             ublks[i].n_rows = n;
             // Blocked sides name their own grid: 18-byte blocks are kQ4.
-            ublks[i].k_codec = !i8_mixed           ? codec
-                               : i8_kbb == 18U     ? mb::MixedKvCodec::kQ4
-                                                   : mb::MixedKvCodec::kQ8;
-            ublks[i].v_codec = !i8_mixed           ? codec
-                               : i8_vbb == 18U     ? mb::MixedKvCodec::kQ4
-                                                   : mb::MixedKvCodec::kQ8;
+            ublks[i].k_codec = !i8_mixed       ? codec
+                               : i8_kbb == 18U ? mb::MixedKvCodec::kQ4
+                                               : mb::MixedKvCodec::kQ8;
+            ublks[i].v_codec = !i8_mixed       ? codec
+                               : i8_vbb == 18U ? mb::MixedKvCodec::kQ4
+                                               : mb::MixedKvCodec::kQ8;
             ublks[i].head_dim = c.head_dim;
             ublks[i].heads = c.num_heads;
             ublks[i].kv_heads = c.num_kv_heads;
@@ -1504,17 +1510,17 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
           if (mixed_scratch_ == nullptr) {
             // Caller-owned arena (§4.2): allocated once, freed with
             // allocations_ at teardown.
-            const std::size_t need =
-                mb::MixedBatchScratchBytes(kBatchSessions);
+            const std::size_t need = mb::MixedBatchScratchBytes(kBatchSessions);
             void* p = nullptr;
-            if (!Check(hipMalloc(&p, need), error)) return false;
+            if (!Check(hipMalloc(&p, need), error))
+              return false;
             mixed_scratch_ = p;
             mixed_scratch_bytes_ = need;
             allocations_.push_back(p);
           }
-          const bool mx_ok = mb::LaunchMixedBatchAttention(
-              ublks, items.size(), mixed_scratch_, mixed_scratch_bytes_,
-              stream_);
+          const bool mx_ok =
+              mb::LaunchMixedBatchAttention(ublks, items.size(), mixed_scratch_,
+                                            mixed_scratch_bytes_, stream_);
           if (MixedLog()) {
             std::size_t spec_items = 0;
             for (const auto& it : items)
@@ -1557,7 +1563,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
                              n, &session.control_->position,
                              &session.control_->blocks, session.position_, pool,
                              session.max_context_, sparse[i], error, false,
-                             true, false, 0, session, false, item.speculative)) {
+                             true, false, 0, session, false,
+                             item.speculative)) {
                 return false;
               }
             }
@@ -1575,9 +1582,10 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
                 const std::size_t cnt = items[i].tokens.size() * qdim;
                 double max_abs = 0.0, max_ref = 0.0;
                 for (std::size_t k = r0; k < r0 + cnt; ++k) {
-                  max_abs = std::max(
-                      max_abs, std::fabs(double(mixed_host[k]) - legacy_host[k]));
-                  max_ref = std::max(max_ref, std::fabs(double(legacy_host[k])));
+                  max_abs = std::max(max_abs, std::fabs(double(mixed_host[k]) -
+                                                        legacy_host[k]));
+                  max_ref =
+                      std::max(max_ref, std::fabs(double(legacy_host[k])));
                 }
                 fprintf(stderr,
                         "[mixed-check] il=%u item=%zu n=%zu spec=%d pos=%u "
@@ -1609,10 +1617,10 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
           if (!WideChunkCore(l, il, session, n, sparse[chunk_index], pool,
                              error))
             return false;
-        } else if (!Check(hipMemsetAsync(s_.block_out, 0,
-                                         std::size_t{n} * c.hidden_size *
-                                             sizeof(float),
-                                         stream_),
+        } else if (!Check(hipMemsetAsync(
+                              s_.block_out, 0,
+                              std::size_t{n} * c.hidden_size * sizeof(float),
+                              stream_),
                           error)) {
           return false;
         }
@@ -1630,10 +1638,9 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
           return Fail(error, "batched GatedDeltaNet launch failed");
       }
       UseScratch(base);
-      if (proj_rows != 0 &&
-          !DenseBatch(l.linear ? l.ssm_out : l.attn_out,
-                      l.linear ? base.gdn_out : base.ctx, base.block_out,
-                      proj_rows, error)) {
+      if (proj_rows != 0 && !DenseBatch(l.linear ? l.ssm_out : l.attn_out,
+                                        l.linear ? base.gdn_out : base.ctx,
+                                        base.block_out, proj_rows, error)) {
         return false;
       }
       if (wide) {
@@ -1684,19 +1691,20 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
       // single Forward's n_logits = 1): head rows are every leading row plus
       // that one, compacted so its logits land at row `lead`.
       const auto lead = offsets[items.size() - 1];
-      const auto chunk_n = static_cast<std::uint32_t>(items.back().tokens.size());
+      const auto chunk_n =
+          static_cast<std::uint32_t>(items.back().tokens.size());
       if (lead > 0 && !HcMixBatch(model_->hc_head(), base.res, false,
                                   base.mixed, nullptr, lead, error))
         return false;
-      return HcMixBatch(model_->hc_head(),
-                        base.res + static_cast<std::size_t>(lead + chunk_n - 1) *
-                                       c.HcDim(),
-                        false,
-                        base.mixed + static_cast<std::size_t>(lead) *
-                                         c.hidden_size,
-                        nullptr, 1, error) &&
-             DenseBatch(model_->output(), base.mixed, batch_logits_,
-                        logit_rows, error);
+      return HcMixBatch(
+                 model_->hc_head(),
+                 base.res +
+                     static_cast<std::size_t>(lead + chunk_n - 1) * c.HcDim(),
+                 false,
+                 base.mixed + static_cast<std::size_t>(lead) * c.hidden_size,
+                 nullptr, 1, error) &&
+             DenseBatch(model_->output(), base.mixed, batch_logits_, logit_rows,
+                        error);
     }
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error) &&

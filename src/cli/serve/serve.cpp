@@ -35,13 +35,14 @@
 #include "src/cli/serve/whisper_runner.hpp"
 #endif
 #include "src/cli/serve/http_server.hpp"
-#include "src/cli/serve/model_admin_api.hpp"
-#include "src/cli/serve/npu_serve_wire.hpp"
-#include "src/cli/serve/model_registry.hpp"
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/image_backend.hpp"
 #include "src/cli/serve/inference_backend.hpp"
+#include "src/cli/serve/kv_defaults.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/model_admin_api.hpp"
+#include "src/cli/serve/model_registry.hpp"
+#include "src/cli/serve/npu_serve_wire.hpp"
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
@@ -647,11 +648,12 @@ void PrintServeHelp(std::string_view program_name,
         "-c", "--context", "N",
         "Context tokens per session (default: 0 = model native context)",
         "Model", &max_context);
-    parser.AddFlag("", "--enable-yarn",
-                   "Flash-Next / Qwen4: static YaRN, required for --context above "
-                   "the model's native context (262144 for Flash-Next, "
-                   "1048576 for Qwen4); it applies to every request",
-                   "Model", &enable_yarn);
+    parser.AddFlag(
+        "", "--enable-yarn",
+        "Flash-Next / Qwen4: static YaRN, required for --context above "
+        "the model's native context (262144 for Flash-Next, "
+        "1048576 for Qwen4); it applies to every request",
+        "Model", &enable_yarn);
 
     // Sampling Defaults
     parser.AddOption(
@@ -883,8 +885,8 @@ int RunServe(std::span<const char* const> args) {
       const std::string_view topic =
           arg == "help" && i + 1 < args.size() ? args[i + 1] : "";
       if (!topic.empty() && topic != "llm" && topic != "video" &&
-          topic != "tts" && topic != "asr" && topic != "image" && topic != "d3" &&
-          topic != "whisper") {
+          topic != "tts" && topic != "asr" && topic != "image" &&
+          topic != "d3" && topic != "whisper") {
         std::cerr << "Error: unknown serve command '" << topic << "'\n";
         return 2;
       }
@@ -934,7 +936,8 @@ int RunServe(std::span<const char* const> args) {
     // (`--log-level=error`) suppresses this INFO startup diagnostic with the
     // rest of the boot sequence instead of leaking it before SetLevel ran.
     const auto profile = subcommand == "llm" ? diagnostics::QueueProfile::kText
-                         : (subcommand == "tts" || subcommand == "asr" || subcommand == "whisper")
+                         : (subcommand == "tts" || subcommand == "asr" ||
+                            subcommand == "whisper")
                              ? diagnostics::QueueProfile::kAudio
                              : diagnostics::QueueProfile::kUnmeasured;
     const auto plan =
@@ -985,7 +988,8 @@ int RunServe(std::span<const char* const> args) {
                      "Model", &name);
     std::string image_backend_flag;
     parser.AddOption("", "--backend", "gpu|npu",
-                     "Image backend (default gpu; env MBUFO_IMAGE_BACKEND). npu runs Z-Image-Turbo / FLUX.2-klein "
+                     "Image backend (default gpu; env MBUFO_IMAGE_BACKEND). "
+                     "npu runs Z-Image-Turbo / FLUX.2-klein "
                      "in-process on the XDNA2 NPU",
                      "Model", &image_backend_flag);
     add_server_options(parser, false);
@@ -1013,16 +1017,19 @@ int RunServe(std::span<const char* const> args) {
     try {
       if (backend_kind == server::ImageBackendKind::kGpu &&
           family == server::ImageFamily::kQwenImage) {
-        images = std::make_shared<server::ImageService>(model, name);  // unchanged default path
+        images = std::make_shared<server::ImageService>(
+            model, name);  // unchanged default path
       } else {
         std::string backend_error;
         std::shared_ptr<server::ImageBackend> backend =
-            server::MakeImageBackend(backend_kind, family, model, &backend_error);
+            server::MakeImageBackend(backend_kind, family, model,
+                                     &backend_error);
         if (!backend) {
           std::cerr << "Error loading image backend: " << backend_error << '\n';
           return 1;
         }
-        images = std::make_shared<server::ImageService>(std::move(backend), name);
+        images =
+            std::make_shared<server::ImageService>(std::move(backend), name);
       }
     } catch (const std::exception& error) {
       std::cerr << "Error loading Qwen-Image-2.1: " << error.what() << '\n';
@@ -1034,13 +1041,15 @@ int RunServe(std::span<const char* const> args) {
     std::filesystem::path model;
     std::string name = "d3-lite";
     std::string quant = "q8";
-    ArgParser parser("mbufo serve d3",
-                     "Serve D3 System One decisions on the NPU (/v1/systemone).");
-    parser.AddOption("-m", "--model", "DIR", "D3 HF checkpoint directory (d3-lite)",
-                     "Model", &model);
-    parser.AddOption("", "--served-model-name", "NAME", "Public model ID", "Model", &name);
-    parser.AddOption("", "--quant", "q8|q4", "NPU weight quantization (default q8)",
-                     "Model", &quant);
+    ArgParser parser(
+        "mbufo serve d3",
+        "Serve D3 System One decisions on the NPU (/v1/systemone).");
+    parser.AddOption("-m", "--model", "DIR",
+                     "D3 HF checkpoint directory (d3-lite)", "Model", &model);
+    parser.AddOption("", "--served-model-name", "NAME", "Public model ID",
+                     "Model", &name);
+    parser.AddOption("", "--quant", "q8|q4",
+                     "NPU weight quantization (default q8)", "Model", &quant);
     add_server_options(parser, false);
     if (!parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << '\n';
@@ -1063,9 +1072,12 @@ int RunServe(std::span<const char* const> args) {
     std::filesystem::path model;
     std::string name = "whisper-v3-turbo";
     ArgParser parser("mbufo serve whisper",
-                     "Serve Whisper-V3-Turbo transcription on the NPU (/v1/audio/transcriptions).");
-    parser.AddOption("-m", "--model", "FILE", "whisper.cpp ggml-large-v3-turbo.bin", "Model", &model);
-    parser.AddOption("", "--served-model-name", "NAME", "Public model ID", "Model", &name);
+                     "Serve Whisper-V3-Turbo transcription on the NPU "
+                     "(/v1/audio/transcriptions).");
+    parser.AddOption("-m", "--model", "FILE",
+                     "whisper.cpp ggml-large-v3-turbo.bin", "Model", &model);
+    parser.AddOption("", "--served-model-name", "NAME", "Public model ID",
+                     "Model", &name);
     add_server_options(parser, false);
     if (!parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << '\n';
@@ -1265,7 +1277,7 @@ int RunServe(std::span<const char* const> args) {
     // q8 KV is the recommended default: it halves KV bytes with quality
     // held (measured on gfx1151 unified memory). f16 remains for hosts
     // that need exact KV arithmetic.
-    std::string kv_cache_quant = "q4";
+    std::string kv_cache_quant = std::string(server::kDefaultKvQuant);
     std::size_t prefill_chunk_tokens =
         server::kDefaultDecodeActivePrefillTokens;
     std::size_t max_pending_requests = 16;
@@ -1318,12 +1330,13 @@ int RunServe(std::span<const char* const> args) {
         "-c", "--context", "N",
         "Context tokens per session (default: 0 = model native context)",
         "Model", &max_context);
-    llm_parser.AddFlag("", "--enable-yarn",
-                       "Flash-Next / Qwen4: static YaRN, required for --context "
-                       "above the model's native context (262144 for "
-                       "Flash-Next, 1048576 for Qwen4); it applies to every "
-                       "request",
-                       "Model", &enable_yarn);
+    llm_parser.AddFlag(
+        "", "--enable-yarn",
+        "Flash-Next / Qwen4: static YaRN, required for --context "
+        "above the model's native context (262144 for "
+        "Flash-Next, 1048576 for Qwen4); it applies to every "
+        "request",
+        "Model", &enable_yarn);
     llm_parser.AddFlag(
         "", "--multi-model",
         "Enable the model registry + admin API on this port: the startup "
@@ -1378,12 +1391,13 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption("", "--min-draft-tokens", "N",
                          "Adaptive draft floor (default: 1)", "Speculative",
                          &min_draft_tokens);
-    llm_parser.AddOption("", "--kv-quant", "MODE",
-                         "KV cache precision: f16 | q8 | q4 (K4V4) | k8v4 | "
-                         "k4v8 (default: q4). q4/k8v4/k4v8 ride the blocked-Q8 "
-                         "codec with packed 4-bit key/value grids "
-                         "(process-global via MBUFO_KV_Q4/V4)",
-                         "Model", &kv_cache_quant);
+    llm_parser.AddOption(
+        "", "--kv-quant", "MODE",
+        "KV cache precision: f16 | q8 | q4 (K4V4) | k8v4 | "
+        "k4v8 (default: k4v8). q4/k8v4/k4v8 ride the blocked-Q8 "
+        "codec with packed 4-bit key/value grids "
+        "(process-global via MBUFO_KV_Q4/V4)",
+        "Model", &kv_cache_quant);
     llm_parser.AddOption(
         "", "--prefill-chunk", "N",
         "Maximum prompt tokens between active decode rounds (default: 512)",
@@ -1495,10 +1509,11 @@ int RunServe(std::span<const char* const> args) {
       seed_cfg.default_model.primary = !model.empty();
       if (!served_model_names.empty()) {
         seed_cfg.default_model.id = served_model_names.front();
-        seed_cfg.default_model.aliases.assign(
-            served_model_names.begin() + 1, served_model_names.end());
+        seed_cfg.default_model.aliases.assign(served_model_names.begin() + 1,
+                                              served_model_names.end());
       } else if (!model.empty()) {
-        seed_cfg.default_model.id = std::filesystem::path(model).stem().string();
+        seed_cfg.default_model.id =
+            std::filesystem::path(model).stem().string();
       }
       seed_cfg.default_model.path = model;
       seed_cfg.default_model.max_context = max_context;
@@ -1508,11 +1523,9 @@ int RunServe(std::span<const char* const> args) {
       seed_cfg.default_model.speculative =
           speculative_backend.empty() ? "off" : speculative_backend;
       seed_cfg.default_model.draft_model_path =
-          seed_cfg.default_model.speculative == "dspark"
-              ? dspark_model_path
-          : seed_cfg.default_model.speculative == "mtp"
-              ? mtp_model_path
-              : dflash_model_path;
+          seed_cfg.default_model.speculative == "dspark" ? dspark_model_path
+          : seed_cfg.default_model.speculative == "mtp"  ? mtp_model_path
+                                                         : dflash_model_path;
       seed_cfg.default_model.vision_model_path = vision_model_path;
       seed_cfg.default_model.enable_yarn = enable_yarn;
       seed_cfg.default_model.enable_disk_cache = !cache_disk_directory.empty();
@@ -1551,9 +1564,11 @@ int RunServe(std::span<const char* const> args) {
           const auto& dm = loaded_cfg.startup_models[primary_idx];
           model = dm.path;
           served_model_names.clear();
-          if (!dm.id.empty()) served_model_names.push_back(dm.id);
+          if (!dm.id.empty())
+            served_model_names.push_back(dm.id);
           for (const auto& a : dm.aliases) {
-            if (!a.empty() && a != dm.id) served_model_names.push_back(a);
+            if (!a.empty() && a != dm.id)
+              served_model_names.push_back(a);
           }
           max_context = dm.max_context;
           session_count = std::max<std::size_t>(1, dm.session_count);
@@ -1567,8 +1582,7 @@ int RunServe(std::span<const char* const> args) {
           }
           startup_device = dm.device.empty() ? "gpu" : dm.device;
           startup_npu_quant = dm.npu_quant;
-          speculative_backend =
-              dm.speculative.empty() ? "off" : dm.speculative;
+          speculative_backend = dm.speculative.empty() ? "off" : dm.speculative;
           if (speculative_backend == "mtp") {
             mtp_model_path = dm.draft_model_path;
           } else if (speculative_backend == "dflash2") {
@@ -1580,20 +1594,20 @@ int RunServe(std::span<const char* const> args) {
           enable_yarn = dm.enable_yarn;
           startup_enable_disk_cache = dm.enable_disk_cache;
           server::Logger::Info(
-              "config", "event=startup_override config=" +
-                            config_file.string() + " port=" +
-                            std::to_string(port) + " model=" + model +
-                            " device=" + startup_device);
+              "config",
+              "event=startup_override config=" + config_file.string() +
+                  " port=" + std::to_string(port) + " model=" + model +
+                  " device=" + startup_device);
         } else if (loaded_cfg.default_model.configured &&
                    !loaded_cfg.default_model.path.empty()) {
-          server::Logger::Warn(
-              "config",
-              "event=default_model_missing path=" +
-                  loaded_cfg.default_model.path + " fallback=" + model);
+          server::Logger::Warn("config", "event=default_model_missing path=" +
+                                             loaded_cfg.default_model.path +
+                                             " fallback=" + model);
         }
 
         for (std::size_t i = 0; i < loaded_cfg.startup_models.size(); ++i) {
-          if (i == primary_idx) continue;
+          if (i == primary_idx)
+            continue;
           if (loaded_cfg.startup_models[i].configured) {
             extra_startup_models.push_back(loaded_cfg.startup_models[i]);
           }
@@ -1727,7 +1741,8 @@ int RunServe(std::span<const char* const> args) {
     speculative_config.min_draft_tokens =
         static_cast<std::uint32_t>(min_draft_tokens);
     if (model.empty() && !multi_model) {
-      std::cerr << "Error: --model <PATH> is required (or pass --multi-model)\n";
+      std::cerr
+          << "Error: --model <PATH> is required (or pass --multi-model)\n";
       return 2;
     }
     if (!model.empty()) {
@@ -1745,10 +1760,13 @@ int RunServe(std::span<const char* const> args) {
           },
           server::TextSchedulerPolicy{
               .max_pending_requests = max_pending_requests,
-              .max_pending_requests_per_client = max_pending_requests_per_client,
+              .max_pending_requests_per_client =
+                  max_pending_requests_per_client,
               .max_output_bytes_per_request = max_output_bytes,
-              .max_buffered_output_bytes_per_request = max_buffered_output_bytes,
-              .max_buffered_output_bytes_total = max_buffered_output_bytes_total,
+              .max_buffered_output_bytes_per_request =
+                  max_buffered_output_bytes,
+              .max_buffered_output_bytes_total =
+                  max_buffered_output_bytes_total,
               .request_timeout =
                   std::chrono::milliseconds{
                       static_cast<std::chrono::milliseconds::rep>(
@@ -1779,8 +1797,8 @@ int RunServe(std::span<const char* const> args) {
       }
       backend->set_model_ids(std::move(served_model_names));
       // As `mbufo --version` prints it; CMake defines both for this target.
-      backend->set_served_artifact(model,
-                                   MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")");
+      backend->set_served_artifact(
+          model, MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")");
       backend->set_sampling_defaults(
           max_tokens < 0 ? 0 : static_cast<std::size_t>(max_tokens),
           sampling_config, SamplingOptionsSupplied(llm_parser));
@@ -1789,32 +1807,35 @@ int RunServe(std::span<const char* const> args) {
           backend->sampling_defaults().Resolve(reasoning_defaults->enabled);
       server::ChatRequest default_request;
       default_request.reasoning = *reasoning_defaults;
-      const auto initial_output = backend->initial_output_state(default_request);
+      const auto initial_output =
+          backend->initial_output_state(default_request);
       std::ostringstream sampling_log;
-      sampling_log
-          << "event=defaults thinking="
-          << (initial_output == server::TextGenerationBackend::
-                                    InitialOutputState::kReasoning
-                  ? "on"
-              : initial_output ==
-                      server::TextGenerationBackend::InitialOutputState::kContent
-                  ? "off"
-                  : "auto")
-          << " temperature=" << effective_sampling.temperature
-          << " top_k=" << effective_sampling.top_k
-          << " top_p=" << effective_sampling.top_p
-          << " min_p=" << effective_sampling.min_p
-          << " min_keep=" << effective_sampling.min_keep
-          << " seed=" << effective_sampling.seed
-          << " repeat_penalty=" << effective_sampling.repeat_penalty
-          << " repeat_last_n=" << effective_sampling.repeat_last_n
-          << " frequency_penalty=" << effective_sampling.frequency_penalty
-          << " presence_penalty=" << effective_sampling.presence_penalty;
+      sampling_log << "event=defaults thinking="
+                   << (initial_output == server::TextGenerationBackend::
+                                             InitialOutputState::kReasoning
+                           ? "on"
+                       : initial_output == server::TextGenerationBackend::
+                                               InitialOutputState::kContent
+                           ? "off"
+                           : "auto")
+                   << " temperature=" << effective_sampling.temperature
+                   << " top_k=" << effective_sampling.top_k
+                   << " top_p=" << effective_sampling.top_p
+                   << " min_p=" << effective_sampling.min_p
+                   << " min_keep=" << effective_sampling.min_keep
+                   << " seed=" << effective_sampling.seed
+                   << " repeat_penalty=" << effective_sampling.repeat_penalty
+                   << " repeat_last_n=" << effective_sampling.repeat_last_n
+                   << " frequency_penalty="
+                   << effective_sampling.frequency_penalty
+                   << " presence_penalty="
+                   << effective_sampling.presence_penalty;
       server::Logger::Info("sampling", sampling_log.str());
       const char* speculation =
           speculative_config.backend == server::TextSpeculativeBackend::kDFlash
               ? "dflash2"
-          : speculative_config.backend == server::TextSpeculativeBackend::kDSpark
+          : speculative_config.backend ==
+                  server::TextSpeculativeBackend::kDSpark
               ? "dspark"
           : speculative_config.backend == server::TextSpeculativeBackend::kMtp
               ? "mtp"
@@ -1827,11 +1848,11 @@ int RunServe(std::span<const char* const> args) {
       }
       load_log.Complete(
           "model=" + backend->model_id() +
-          " sessions=" + std::to_string(session_count) + " context_tokens=" +
-          std::to_string(backend->max_context()) + " speculative=" + speculation +
-          " draft_limit=" + std::to_string(speculative_config.max_draft_tokens) +
-          " disk_cache=" + (cache_disk_directory.empty() ? "off" : "enabled") +
-          served_names);
+          " sessions=" + std::to_string(session_count) +
+          " context_tokens=" + std::to_string(backend->max_context()) +
+          " speculative=" + speculation + " draft_limit=" +
+          std::to_string(speculative_config.max_draft_tokens) + " disk_cache=" +
+          (cache_disk_directory.empty() ? "off" : "enabled") + served_names);
 
       if (backend->ready()) {
         const auto warm_start = std::chrono::steady_clock::now();
@@ -1850,9 +1871,9 @@ int RunServe(std::span<const char* const> args) {
                    << warm_ms;
           server::Logger::Info("loader", warm_log.str());
         } catch (const std::exception& e) {
-          server::Logger::Warn("loader",
-                               std::string("event=gpu_warmup_failed error=") +
-                                   e.what());
+          server::Logger::Warn(
+              "loader",
+              std::string("event=gpu_warmup_failed error=") + e.what());
         }
       }
     }
@@ -1884,20 +1905,21 @@ int RunServe(std::span<const char* const> args) {
           std::cerr << "Error: registry add failed: " << reg_err << "\n";
           return 1;
         }
-        backend.reset();  // Registry is sole owner so /admin/eject frees all VRAM/RAM.
+        backend.reset();  // Registry is sole owner so /admin/eject frees all
+                          // VRAM/RAM.
       }
       const auto loader =
           [prefill_chunk_tokens, max_pending_requests,
            max_pending_requests_per_client, max_output_bytes,
            max_buffered_output_bytes, max_buffered_output_bytes_total,
            request_timeout_ms, stall_timeout_ms, log_progress,
-           cache_disk_directory, cache_disk_bytes,
-           cache_disk_staging_bytes, cache_ram_bytes, max_tokens,
-           sampling_config, reasoning_defaults, draft_tokens,
-           build_artifact = std::string(MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")")](
-              const server::AdminLoadRequest& spec,
-              std::string* error)
-               -> std::shared_ptr<server::TextGenerationBackend> {
+           cache_disk_directory, cache_disk_bytes, cache_disk_staging_bytes,
+           cache_ram_bytes, max_tokens, sampling_config, reasoning_defaults,
+           draft_tokens,
+           build_artifact =
+               std::string(MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")")](
+              const server::AdminLoadRequest& spec, std::string* error)
+          -> std::shared_ptr<server::TextGenerationBackend> {
         // q4/k8v4/k4v8 grids are process-global (MBUFO_KV_Q4/V4): map them
         // here exactly like --kv-quant does, so /admin/load accepts the same
         // values. Effective for models whose kernels first run after this
@@ -1917,8 +1939,9 @@ int RunServe(std::span<const char* const> args) {
         // deliberately does NOT clear a server-wide Q4 grid: clearing mid-run
         // cannot take effect for already-running kernels anyway.
         server::TextSpeculativeConfig req_spec{};
-        // An omitted/zero max_draft_tokens means "the serve default" (--draft-tokens), not "propose nothing": a zero
-        // limit made a dflash2 /admin/load run every round with an empty draft and no speedup.
+        // An omitted/zero max_draft_tokens means "the serve default"
+        // (--draft-tokens), not "propose nothing": a zero limit made a dflash2
+        // /admin/load run every round with an empty draft and no speedup.
         const std::uint32_t draft_limit =
             spec.max_draft_tokens != 0
                 ? static_cast<std::uint32_t>(spec.max_draft_tokens)
@@ -1949,8 +1972,8 @@ int RunServe(std::span<const char* const> args) {
         auto fresh = std::make_shared<server::InferenceBackend>();
         if (!fresh->load(
                 spec.path, error, spec.max_context, spec.session_count,
-                server::TextPrefillPolicy{
-                    .decode_active_tokens = prefill_chunk_tokens},
+                server::TextPrefillPolicy{.decode_active_tokens =
+                                              prefill_chunk_tokens},
                 server::TextSchedulerPolicy{
                     .max_pending_requests = max_pending_requests,
                     .max_pending_requests_per_client =
@@ -1960,25 +1983,28 @@ int RunServe(std::span<const char* const> args) {
                         max_buffered_output_bytes,
                     .max_buffered_output_bytes_total =
                         max_buffered_output_bytes_total,
-                    .request_timeout = std::chrono::milliseconds{
-                        static_cast<std::chrono::milliseconds::rep>(
-                            request_timeout_ms)},
-                    .stall_timeout = std::chrono::milliseconds{
-                        static_cast<std::chrono::milliseconds::rep>(
-                            stall_timeout_ms)},
+                    .request_timeout =
+                        std::chrono::milliseconds{
+                            static_cast<std::chrono::milliseconds::rep>(
+                                request_timeout_ms)},
+                    .stall_timeout =
+                        std::chrono::milliseconds{
+                            static_cast<std::chrono::milliseconds::rep>(
+                                stall_timeout_ms)},
                     .log_progress = log_progress},
                 req_spec, req_disk, spec.vision_model_path,
-                server::TextRunnerRamCacheOptions{
-                    .capacity_bytes = cache_ram_bytes},
+                server::TextRunnerRamCacheOptions{.capacity_bytes =
+                                                      cache_ram_bytes},
                 spec_kv, spec.enable_yarn,
-                spec.kv_cache_quant_supplied && spec_kv == "q8",
-                spec.device, spec.npu_quant, spec.cancel)) {
+                spec.kv_cache_quant_supplied && spec_kv == "q8", spec.device,
+                spec.npu_quant, spec.cancel)) {
           return nullptr;
         }
         // Advertise the registry id + aliases so serves_model() accepts them.
         std::vector<std::string> ids{spec.id};
         for (const auto& a : spec.aliases) {
-          if (!a.empty() && a != spec.id) ids.push_back(a);
+          if (!a.empty() && a != spec.id)
+            ids.push_back(a);
         }
         fresh->set_model_ids(std::move(ids));
         fresh->set_served_artifact(spec.path, build_artifact);
@@ -2008,16 +2034,17 @@ int RunServe(std::span<const char* const> args) {
             std::size_t kib = 0;
             if (iss >> kib) {
               const std::size_t host_avail = kib * 1024ULL;
-              best = best.has_value() ? std::min(*best, host_avail) : host_avail;
+              best =
+                  best.has_value() ? std::min(*best, host_avail) : host_avail;
             }
             break;
           }
         }
         return best;
       };
-      server::admin_ops::InitServerRuntime(
-          config_file, port, cache_disk_directory, cache_disk_bytes,
-          !api_key.empty());
+      server::admin_ops::InitServerRuntime(config_file, port,
+                                           cache_disk_directory,
+                                           cache_disk_bytes, !api_key.empty());
       admin =
           std::make_shared<server::ModelAdminService>(registry, loader, probe);
       {
@@ -2038,8 +2065,8 @@ int RunServe(std::span<const char* const> args) {
           sc_opts.cpu_offload = extra.image_cpu_offload;
           if (server::GlobalSidecarManager().Start(extra.id, &sc_err, 120000,
                                                    sc_opts)) {
-            server::Logger::Info("config", "event=startup_sidecar_loaded id=" +
-                                               extra.id);
+            server::Logger::Info("config",
+                                 "event=startup_sidecar_loaded id=" + extra.id);
           } else {
             server::Logger::Warn("config", "event=startup_sidecar_failed id=" +
                                                extra.id + " error=" + sc_err);
@@ -2052,20 +2079,21 @@ int RunServe(std::span<const char* const> args) {
                                              extra.id + " path=" + extra.path);
           continue;
         }
-        if (registry->HasName(extra.id)) continue;
+        if (registry->HasName(extra.id))
+          continue;
         server::AdminLoadRequest req;
         req.id = extra.id;
         req.aliases = extra.aliases;
         req.path = extra.path;
         req.max_context = extra.max_context;
         req.session_count = std::max<std::size_t>(1, extra.session_count);
-        req.kv_cache_quant =
-            extra.kv_cache_quant.empty() ? "q4" : extra.kv_cache_quant;
+        req.kv_cache_quant = extra.kv_cache_quant.empty()
+                                 ? std::string(server::kDefaultKvQuant)
+                                 : extra.kv_cache_quant;
         req.kv_cache_quant_supplied = !extra.kv_cache_quant.empty();
         req.device = extra.device.empty() ? "gpu" : extra.device;
         req.npu_quant = extra.npu_quant;
-        req.speculative =
-            extra.speculative.empty() ? "off" : extra.speculative;
+        req.speculative = extra.speculative.empty() ? "off" : extra.speculative;
         req.draft_model_path = extra.draft_model_path;
         req.vision_model_path = extra.vision_model_path;
         req.enable_yarn = extra.enable_yarn;
@@ -2088,30 +2116,30 @@ int RunServe(std::span<const char* const> args) {
         extra_cfg.npu_quant = req.npu_quant;
         if (registry->Add(extra.id, extra.aliases, std::move(extra_backend),
                           &ex_err, std::move(extra_cfg))) {
-          server::Logger::Info("config", "event=startup_extra_loaded id=" +
-                                             extra.id + " device=" + req.device);
+          server::Logger::Info("config",
+                               "event=startup_extra_loaded id=" + extra.id +
+                                   " device=" + req.device);
         } else {
-          server::Logger::Warn("config",
-                               "event=startup_extra_register_failed id=" +
-                                   extra.id + " error=" + ex_err);
+          server::Logger::Warn(
+              "config", "event=startup_extra_register_failed id=" + extra.id +
+                            " error=" + ex_err);
         }
       }
-      server::Logger::Info(
-          "server", "event=multi_model primary=" + primary +
-                        " admin=/admin/models,/admin/load,/admin/eject");
+      server::Logger::Info("server",
+                           "event=multi_model primary=" + primary +
+                               " admin=/admin/models,/admin/load,/admin/eject");
     }
   }
 
   // M6 status plane (all subcommands): NPU descriptors only, no weights.
-  auto npu_reg =
-      std::make_shared<mbufo::core::npu::NpuModelRegistry>();
+  auto npu_reg = std::make_shared<mbufo::core::npu::NpuModelRegistry>();
   server::npu_wire::PopulateNpuRegistry(npu_reg.get(), nullptr);
   server::npu_wire::RefreshNpuReady(npu_reg.get());
   if (admin == nullptr) {
     // asr/tts/image/video: read-only admin (catalog + mapping +
     // NPU status + NPU load/eject). No GPU registry/loader here.
-    admin = std::make_shared<server::ModelAdminService>(
-        nullptr, nullptr, nullptr);
+    admin =
+        std::make_shared<server::ModelAdminService>(nullptr, nullptr, nullptr);
   }
   // NOTE: overwrites the llm-block registry with an identical fresh
   // copy; both are populated + probed, no loads yet at this point.
@@ -2145,8 +2173,7 @@ int RunServe(std::span<const char* const> args) {
   // The backend is checked as well: an external SIGTERM can stop the server
   // after the scheduler records the loss but before a request fires the hook.
   const auto exit_if_device_lost = [&device_lost, &backend, &registry] {
-    if (device_lost.load() ||
-        (backend != nullptr && backend->device_lost()) ||
+    if (device_lost.load() || (backend != nullptr && backend->device_lost()) ||
         (registry != nullptr && registry->AnyDeviceLost())) {
       ::_exit(kDeviceLostExitStatus);
     }
