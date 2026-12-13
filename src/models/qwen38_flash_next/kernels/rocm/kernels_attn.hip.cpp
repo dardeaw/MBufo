@@ -238,15 +238,6 @@ constexpr std::uint32_t kSelectHeads = 4;
 constexpr std::uint32_t kSelectDim = 128;
 
 // F16 fragments are used by attention and projection kernels below.
-__device__ __forceinline__ v16h LoadFrag(const __half* p) {
-  union {
-    v16h f;
-    uint4 u[2];
-  } cvt;
-  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
-  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return cvt.f;
-}
 
 __global__ void SelectScoreKernel(const float* q, const __half* blocks,
                                   float* scores, std::uint32_t n_tokens,

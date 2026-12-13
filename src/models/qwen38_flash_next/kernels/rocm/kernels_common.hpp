@@ -276,6 +276,16 @@ __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
       __builtin_bit_cast(v16bf, a), __builtin_bit_cast(v16bf, b), c);
 }
 
+__device__ __forceinline__ v16h LoadFrag(const __half* p) {
+  union {
+    v16h f;
+    uint4 u[2];
+  } cvt;
+  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
+  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
+  return cvt.f;
+}
+
 }  // namespace mbufo::models::qwen38_flash_next::rocm
 
 #endif  // MBUFO_QFN_KERNELS_COMMON_HPP_
