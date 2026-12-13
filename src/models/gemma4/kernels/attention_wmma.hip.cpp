@@ -10,6 +10,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include "src/core/compute/device_math.cuh"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -21,15 +23,6 @@ namespace {
 
 constexpr unsigned kThreads = 256;
 
-__device__ __forceinline__ float SigmoidF(float x) {
-  return 1.0f / (1.0f + __expf(-x));
-}
-__device__ __forceinline__ float SoftplusF(float x) {
-  return x > 20.0f ? x : log1pf(__expf(x));
-}
-__device__ __forceinline__ float SiluF(float x) {
-  return x * SigmoidF(x);
-}
 /// One block_q8_1 (mmq's decode activation format): d and the row sum, then
 /// the 32 codes.
 }
