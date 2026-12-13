@@ -14,7 +14,7 @@
   "frozen_effective_values": {
     "kv_default": "k4v8",
     "kv_fallback_f16_architectures": ["laguna", "deepseek4", "deepseek4-dspark"],
-    "kv_q4_rotation_env": "MBUFO_KV_Q4_ROT unset -> adaptive (mode 2, shipped default); 0/off/false disables, 1 rotates every block",
+    "kv_q4_rotation_env": "MBUFO_KV_Q4_ROT unset -> adaptive (mode 2, shipped default); 0/off/false disables, 1 rotates every block; applies to K on the 4-bit key grid and to V on the 4-bit value grid (Flash-Next blocked-KV path)",
     "sampling_defaults": "src/core/text_sampling_defaults.hpp (golden-tested)",
     "dedup_repeated_history": "enabled by default; MBUFO_DEDUP_REPEATED_HISTORY=0/off/false disables",
     "qwen_reasoning_effort_mapping": "minimal|low->low, medium->medium, high|xhigh|max->xhigh (general branch); Qwen4 branch labels off/low/high/xhigh"

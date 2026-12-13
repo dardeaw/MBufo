@@ -143,6 +143,10 @@ struct AttentionDispatchInput {
   DispatchCodec v_codec = DispatchCodec::kF16;
   std::uint32_t window = 0;  // 0 = dense-causal, else SWA window
   bool is_verify = false;    // MTP/speculative verify -> kLegacy, always
+  // True when either cache side carries Hadamard-rotated blocks
+  // (negated-scale flag). Split-K cannot honor the flag, so it is
+  // refused and the call falls to the scalar direct read.
+  bool kv_rotated = false;
 };
 
 // Pure decision function: no HIP, no statics, noexcept. Never returns a
@@ -167,8 +171,8 @@ inline AttentionRoute RouteAttention(
   // (heads == 16, kv_heads == 8, head_dim == 128), dense-causal only.
   // The launcher re-checks the geometry and returns false otherwise, so an
   // unsupported call still lands on the caller's legacy chain.
-  if (k_f16 && v_f16 && in.window == 0 && in.heads == 16 &&
-      in.kv_heads == 8 && in.head_dim == 128) {
+  if (k_f16 && v_f16 && in.window == 0 && in.heads == 16 && in.kv_heads == 8 &&
+      in.head_dim == 128) {
     return AttentionRoute::kFusedFaGqa128;
   }
   // F16 default path stays untouched (both sides F16), and mixed
@@ -212,7 +216,7 @@ inline AttentionRoute RouteAttention(
     return scalar_geom ? AttentionRoute::kScalarBlocked
                        : AttentionRoute::kLegacy;
   }
-  if (in.q_len <= policy.splitk_max_tokens &&
+  if (!in.kv_rotated && in.q_len <= policy.splitk_max_tokens &&
       in.kv_len >= policy.splitk_min_kv) {
     // Decode-shaped with a long context: Split-K when the geometry fits,
     // else the scalar direct read (fused dequant, same math).

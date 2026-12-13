@@ -1,5 +1,4 @@
 #include "src/core/compute/attention/blocked_kv.hpp"
-#include "src/core/compute/attention/blocked_kv_codec.hpp"
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -11,6 +10,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "src/core/compute/attention/blocked_kv_codec.hpp"
 #include "src/core/compute/attention/rope_types.hpp"
 
 // Shared blocked-KV codecs and kernels, extracted verbatim from the
@@ -171,8 +171,8 @@ __device__ __forceinline__ bool KvMaybeRotateBlock(float* v, std::uint32_t n,
 }
 
 // Inverse rotation where lane == element index within the block (warp-wide).
-__device__ __forceinline__ float KvInverseRotateWarp(float v,
-                                                     std::uint32_t lane) noexcept {
+__device__ __forceinline__ float KvInverseRotateWarp(
+    float v, std::uint32_t lane) noexcept {
 #pragma unroll
   for (std::uint32_t len = 1; len < 32; len <<= 1) {
     const float other = XorLane(v, static_cast<int>(len));
@@ -227,7 +227,8 @@ __global__ void PrepareAttentionKvKernel(
     std::uint32_t kv_heads, std::uint32_t d, std::uint32_t rotary,
     const std::uint32_t* start_pos, float theta, float eps, float k_range,
     float v_range, std::uint32_t k_block_bytes, std::uint32_t v_block_bytes,
-    const mbufo::core::compute::attention::DeviceRope* rope, int k_rotate_mode) {
+    const mbufo::core::compute::attention::DeviceRope* rope, int k_rotate_mode,
+    int v_rotate_mode) {
   __shared__ float partial[kHeadsPerBlock][8];
   __shared__ float norm[kHeadsPerBlock][256];
   const std::uint32_t t = blockIdx.x, first = blockIdx.y * kHeadsPerBlock,
@@ -281,8 +282,10 @@ __global__ void PrepareAttentionKvKernel(
   if (tid < half) {
     const float freq = powf(
         theta, -2.0f * static_cast<float>(tid) / static_cast<float>(rotary));
-    sincosf(mbufo::core::compute::attention::RopePosition(rope, *start_pos + t, tid) * freq, &sine,
-            &cosine);
+    sincosf(mbufo::core::compute::attention::RopePosition(rope, *start_pos + t,
+                                                          tid) *
+                freq,
+            &sine, &cosine);
   }
 // Phase 1: rotate K rows, stash back into norm.
 #pragma unroll
@@ -392,24 +395,43 @@ __global__ void PrepareAttentionKvKernel(
     if (v_block_bytes == 18) {
       // Packed 4-bit values: one lane owns a whole 32-element block so both
       // nibbles of a payload byte are computed and stored by the same lane.
+      // V-side rotation mirrors the K side: same Hadamard+sign transform,
+      // same negated-scale flag, only taken when v_rotate_mode asks for it
+      // (callers pass it only on the 4-bit value grid).
       for (std::uint32_t b = tid; b < head_blocks; b += blockDim.x) {
         const std::uint32_t base = b * 32;
         const std::uint32_t n = base + 32 <= d ? 32 : (base < d ? d - base : 0);
+        float vals[32] = {};
         float mx = 0.0f;
-        for (std::uint32_t k = 0; k < n; ++k)
-          mx = fmaxf(mx, fabsf(vrow[base + k]));
-        const float sc = mx > 0.0f ? mx / v_range : 1.0f;
+        float sumsq = 0.0f;
+        for (std::uint32_t k = 0; k < n; ++k) {
+          const float v = vrow[base + k];
+          vals[k] = v;
+          mx = fmaxf(mx, fabsf(v));
+          sumsq += v * v;
+        }
+        const bool rotated =
+            KvMaybeRotateBlock(vals, n, mx, sumsq, v_rotate_mode);
+        float sc_mx = mx;
+        if (rotated) {
+          sc_mx = 0.0f;
+#pragma unroll
+          for (std::uint32_t k = 0; k < 32; ++k)
+            sc_mx = fmaxf(sc_mx, fabsf(vals[k]));
+        }
+        const float sc = sc_mx > 0.0f ? sc_mx / v_range : 1.0f;
+        const float stored_sc = rotated ? -sc : sc;
         std::uint8_t* blk = out + std::size_t(b) * 18;
         for (std::uint32_t j = 0; j < 16; ++j) {
           const auto nibble = [&](std::uint32_t e) -> std::uint32_t {
             if (e >= n)
               return 0u;
-            return KvCodecQ4::EncodeNibble(vrow[base + e] / sc);
+            return KvCodecQ4::EncodeNibble(vals[e] / sc);
           };
           blk[j] = static_cast<std::uint8_t>(nibble(j * 2) |
                                              (nibble(j * 2 + 1) << 4));
         }
-        blocked_kv::StoreScaleF16(blk + 16, sc);
+        blocked_kv::StoreScaleF16(blk + 16, stored_sc);
       }
     } else {
       for (std::uint32_t i = tid; i < d; i += blockDim.x) {
@@ -424,8 +446,8 @@ __global__ void PrepareAttentionKvKernel(
         const float sc = mx > 0.0f ? mx / v_range : 1.0f;
         out[b * v_block_bytes + (i % 32)] = Codec::Encode(vrow[i] / sc);
         if (i % 32 == 0) {
-          blocked_kv::StoreScaleF16(out + std::size_t(b) * v_block_bytes +
-                                     32, sc);
+          blocked_kv::StoreScaleF16(out + std::size_t(b) * v_block_bytes + 32,
+                                    sc);
         }
       }
     }
@@ -824,7 +846,16 @@ __global__ void AttentionKernelKv(
           if (w != 0.0f) {
             float vv[8];
             unpack_v4(rows[b], vsc[b], vv);
-#pragma unroll
+            if (__ballot_sync(0xFFFFFFFFFFFFFFFFull, vsc[b] < 0.0f) != 0u) {
+              float orig[8];
+              for (int r = 0; r < 8; ++r)
+                orig[r] = vv[r];
+              KvInverseRotate8(vv, lane);
+              if (vsc[b] >= 0.0f) {
+                for (int r = 0; r < 8; ++r)
+                  vv[r] = orig[r];
+              }
+            }
             for (std::uint32_t x = 0; x < 8; ++x) {
               acc[x] = fmaf(w, vv[x], acc[x]);
             }
@@ -847,6 +878,16 @@ __global__ void AttentionKernelKv(
             (void)jv;
             float vv[8];
             unpack_blocked(rows[b], vsc[b], vv);
+            if (__ballot_sync(0xFFFFFFFFFFFFFFFFull, vsc[b] < 0.0f) != 0u) {
+              float orig[8];
+              for (int r = 0; r < 8; ++r)
+                orig[r] = vv[r];
+              KvInverseRotate8(vv, lane);
+              if (vsc[b] >= 0.0f) {
+                for (int r = 0; r < 8; ++r)
+                  vv[r] = orig[r];
+              }
+            }
 #pragma unroll
             for (std::uint32_t x = 0; x < 8; ++x) {
               acc[x] = fmaf(w, vv[x], acc[x]);
@@ -1038,8 +1079,8 @@ bool PrepareAttentionKv(const float* packed, std::uint32_t stride,
                         std::uint32_t d, std::uint32_t rotary_dim,
                         const std::uint32_t* start_pos, float theta, float eps,
                         hipStream_t stream,
-                        const mbufo::core::compute::attention::DeviceRope* rope, bool prefill,
-                        int k_rotate_mode) {
+                        const mbufo::core::compute::attention::DeviceRope* rope,
+                        bool prefill, int k_rotate_mode, int v_rotate_mode) {
   if (d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
       rotary_dim % 2 != 0 || kv_heads == 0 ||
       stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d) {
@@ -1057,13 +1098,15 @@ bool PrepareAttentionKv(const float* packed, std::uint32_t stride,
                          dim3(kThreads), 0, stream, packed, stride, q_gamma,
                          k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
                          rotary_dim, start_pos, theta, eps, k_range, v_range,
-                         key_block_bytes, value_block_bytes, rope, k_rotate_mode);
+                         key_block_bytes, value_block_bytes, rope,
+                         k_rotate_mode, v_rotate_mode);
     else
       hipLaunchKernelGGL((PrepareAttentionKvKernel<4, Codec>), grid,
                          dim3(kThreads), 0, stream, packed, stride, q_gamma,
                          k_gamma, q, gate, k_cache, v_cache, heads, kv_heads, d,
                          rotary_dim, start_pos, theta, eps, k_range, v_range,
-                         key_block_bytes, value_block_bytes, rope, k_rotate_mode);
+                         key_block_bytes, value_block_bytes, rope,
+                         k_rotate_mode, v_rotate_mode);
   });
   if (const char* dump = std::getenv("MBUFO_KV_DUMP")) {
     // Offline audit hook: append the raw blocked K/V rows written by this call

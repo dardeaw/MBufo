@@ -237,6 +237,16 @@ public:
 /// Only meaningful together with MBUFO_KV_Q4.
 /// Rotated blocks carry a negated scale; readers that cannot honor the
 /// flag (in-place WMMA) are gated off in Attention() below.
+/// Value-side twin of KvKeyRotateMode: rotation only applies on the
+/// 4-bit value grid (18-byte blocks); 8-bit values stay unrotated.
+[[nodiscard]] int KvValueRotateMode(KvFormat format) {
+  if (!KvValueIs4Bit(format))
+    return 0;
+  const char* e = std::getenv("MBUFO_KV_Q4_ROT");
+  return mbufo::core::compute::blocked_kv::KvKeyRotateModeFor(e == nullptr ? ""
+                                                                           : e);
+}
+
 [[nodiscard]] int KvKeyRotateMode(KvFormat format) {
   if (!KvKeyIs4Bit(format))
     return 0;
@@ -2979,7 +2989,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
             KvValueBlockBytes(options_.kv_format), n_tokens, c.num_heads,
             c.num_kv_heads, c.head_dim, c.rotary_dim, pos, c.rope_theta,
             c.rms_eps, stream_, s.rope, prefill_phase,
-            KvKeyRotateMode(options_.kv_format));
+            KvKeyRotateMode(options_.kv_format),
+            KvValueRotateMode(options_.kv_format));
       } else {
         prepared = PrepareAttention(
             s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
@@ -3023,7 +3034,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                      c.num_kv_heads, c.head_dim, n_tokens,
                      rocm::KvCodecOf(options_.kv_format),
                      KvValueRange(options_.kv_format),
-                     KvValueBlockBytes(options_.kv_format), pos, stream_);
+                     KvValueBlockBytes(options_.kv_format), pos, stream_,
+                     KvValueRotateMode(options_.kv_format));
     } else {
       StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
       StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
@@ -3174,6 +3186,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       attn_in.k_codec = attn_disp::DispatchCodec::kFp8;
       attn_in.v_codec = attn_disp::DispatchCodec::kFp8;
     }
+    attn_in.kv_rotated = KvKeyRotateMode(options_.kv_format) != 0 ||
+                         KvValueRotateMode(options_.kv_format) != 0;
     attn_in.window = 0;  // dense here (sparse excluded above)
     const attn_disp::AttentionRoute attn_route = attn_disp::RouteAttention(
         attn_in, attn_disp::AttentionDispatchPolicy::WithEnvDefaults());
@@ -3352,6 +3366,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     if (options_.kv_format == rocm::KvFormat::kFp8)
       attn_in.k_codec = attn_in.v_codec = attn_disp::DispatchCodec::kFp8;
   }
+  attn_in.kv_rotated = KvKeyRotateMode(options_.kv_format) != 0 ||
+                       KvValueRotateMode(options_.kv_format) != 0;
   attn_in.window = 0;
   attn_in.is_verify = is_verify;
   const attn_disp::AttentionRoute attn_route =
