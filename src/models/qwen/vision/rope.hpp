@@ -1,32 +1,15 @@
 #ifndef MBUFO_MODELS_QWEN_VISION_ROPE_HPP_
 #define MBUFO_MODELS_QWEN_VISION_ROPE_HPP_
-#include <cstdint>
+// Forwarding shim: the type now lives in core (spec R1, layering).
+// Kept so existing qwen/vision callers need no churn.
+
+#include "src/core/compute/attention/rope_types.hpp"
+
 namespace mbufo::models::qwen::vision {
-struct DeviceRope {
-  const std::int32_t* positions{
-      nullptr};  ///< interleaved [physical token][T,H,W]
-  std::uint32_t prefix_length{0};
-  std::int32_t delta{0};
-};
-
+using DeviceRope = ::mbufo::core::compute::attention::DeviceRope;
 #if defined(__HIPCC__)
-/// [11,11,10] interleaved mRoPE, shared by both Qwen3.8 language trunks.
-/// Physical positions continue to index KV, SSM, PLE and causal masks.
-__device__ inline float RopePosition(const DeviceRope* rope,
-                                     std::uint32_t physical,
-                                     std::uint32_t pair) {
-  if (rope == nullptr)
-    return static_cast<float>(physical);
-  if (physical >= rope->prefix_length) {
-    return static_cast<float>(static_cast<std::int64_t>(physical) +
-                              rope->delta);
-  }
-  const auto axis = pair % 3 == 1 && pair < 33   ? 1
-                    : pair % 3 == 2 && pair < 30 ? 2
-                                                 : 0;
-  return static_cast<float>(rope->positions[physical * 3 + axis]);
-}
+using ::mbufo::core::compute::attention::RopePosition;
 #endif
-
 }  // namespace mbufo::models::qwen::vision
+
 #endif

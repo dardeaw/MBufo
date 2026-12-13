@@ -11,8 +11,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen/tokenizer.hpp"
 
+#include "src/models/qwen/tokenizer.hpp"  // tokenization::TokenId (see docs/REFACTOR-LAYERING.md)
 namespace mbufo::sampling {
 class SamplerState;
 }

@@ -14,12 +14,12 @@
 #include "src/core/speculative/draft_backend.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/generator.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/models/qwen/hip/executor.hpp"
 #endif
 
+#include "src/models/qwen/tokenizer.hpp"  // tokenization::TokenId (see docs/REFACTOR-LAYERING.md)
 namespace mbufo::speculative {
 
 struct SpeculativeOptions {

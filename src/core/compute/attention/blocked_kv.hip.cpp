@@ -11,7 +11,7 @@
 #include <cstdlib>
 #include <vector>
 
-#include "src/models/qwen/vision/rope.hpp"
+#include "src/core/compute/attention/rope_types.hpp"
 
 // Shared blocked-KV codecs and kernels, extracted verbatim from the
 // flash-next ROCm backend (src/models/qwen38_flash_next/kernels/rocm/
@@ -227,7 +227,7 @@ __global__ void PrepareAttentionKvKernel(
     std::uint32_t kv_heads, std::uint32_t d, std::uint32_t rotary,
     const std::uint32_t* start_pos, float theta, float eps, float k_range,
     float v_range, std::uint32_t k_block_bytes, std::uint32_t v_block_bytes,
-    const mbufo::models::qwen::vision::DeviceRope* rope, int k_rotate_mode) {
+    const mbufo::core::compute::attention::DeviceRope* rope, int k_rotate_mode) {
   __shared__ float partial[kHeadsPerBlock][8];
   __shared__ float norm[kHeadsPerBlock][256];
   const std::uint32_t t = blockIdx.x, first = blockIdx.y * kHeadsPerBlock,
@@ -281,7 +281,7 @@ __global__ void PrepareAttentionKvKernel(
   if (tid < half) {
     const float freq = powf(
         theta, -2.0f * static_cast<float>(tid) / static_cast<float>(rotary));
-    sincosf(mbufo::models::qwen::vision::RopePosition(rope, *start_pos + t, tid) * freq, &sine,
+    sincosf(mbufo::core::compute::attention::RopePosition(rope, *start_pos + t, tid) * freq, &sine,
             &cosine);
   }
 // Phase 1: rotate K rows, stash back into norm.
@@ -1038,7 +1038,7 @@ bool PrepareAttentionKv(const float* packed, std::uint32_t stride,
                         std::uint32_t d, std::uint32_t rotary_dim,
                         const std::uint32_t* start_pos, float theta, float eps,
                         hipStream_t stream,
-                        const mbufo::models::qwen::vision::DeviceRope* rope, bool prefill,
+                        const mbufo::core::compute::attention::DeviceRope* rope, bool prefill,
                         int k_rotate_mode) {
   if (d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
       rotary_dim % 2 != 0 || kv_heads == 0 ||
