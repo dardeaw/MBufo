@@ -3,20 +3,20 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
-## v0.48.0 (2026-12-13) - k4v8 default KV, adaptive K/V rotation, output-freeze goldens
+## v0.48.0 (2026-12-13) - k8v4 default KV, adaptive K/V rotation, output-freeze goldens
 
 ### ✨ New features
-- **KV default is now k4v8** (4-bit keys + 8-bit values) from a single constant (`src/cli/serve/kv_defaults.hpp`) shared by the CLI, Admin API and admin_ops, replacing three drifted q4/q8 sites. Loads that supply no KV value fall back to f16 only for f16-only architectures (laguna, deepseek4); explicitly supplied values are never rewritten.
+- **KV default is now k8v4** (8-bit keys + 4-bit values) from a single constant (`src/cli/serve/kv_defaults.hpp`) shared by the CLI, Admin API and admin_ops, replacing three drifted q4/q8 sites. At the same 832 B/position as k4v8, k8v4 measured better decode KL (0.120 vs 0.258 max) and argmax agreement (93.2% vs 90.5%) in `docs/KV-V4.md`; rotated-K4 quality remains unmeasured and the GPU matrix is pending. Loads that supply no KV value fall back to f16 only for f16-only architectures (laguna, deepseek4); explicitly supplied values are never rewritten.
 - **Adaptive K4 rotation is the shipped code default**: unset `MBUFO_KV_Q4_ROT` now means adaptive (mode 2, peak/RMS > 3.5) instead of off, so a release without environment setup still rotates. The parser (`KvKeyRotateModeFor` in `core/compute/attention/kv_rotate_mode.hpp`) is shared by the Flash-Next executor and the mixed-batch gate; `0/off/false` disables, `1` rotates every block.
 - **Adaptive rotation for 4-bit V blocks**: the Flash-Next blocked-KV writer mirrors the K-side Hadamard+sign transform on the 4-bit value grid with the same negated-scale flag; dequant and the scalar attention value path inverse-rotate, and the dispatcher refuses Split-K in rotated mode (its kernel never honored the flag). 8-bit values (k4v8) stay unrotated; other engines keep their previous behavior.
 
 ### 🏗️ Refactoring
 - `openai_chat.cpp` (5,153 lines) split into request/generation/streaming/responses/anthropic TUs behind `chat_internal.hpp`; public API, SSE shapes and tool parsing unchanged (`openai_chat_test` green).
-- Frozen-output baseline skeleton at `docs/baselines/v0.47.0/` (manifest with commit/toolchain/llama.cpp references and primary model sha256; GPU matrix explicitly pending).
+- Frozen-output baseline skeleton at `docs/baselines/v0.48.0/` (manifest with commit/toolchain/llama.cpp references and primary model sha256; GPU matrix explicitly pending).
 
 ### ✅ Verification
 - CPU goldens: sampling defaults table, KV default + rotation mapping, repeated-history dedup behavior, Qwen chat-template effort snapshots; `openai_chat_test` regression green.
-- Production (Qwen4-35B-A3B): k4v8 / k8v4 / q4 loads with greedy hashes matching the frozen baselines (k4v8 and q4 bit-identical; k8v4 differs only by the known 4-bit-value grid), `[kv-rot] mode=2` in the journal, eject returns device memory to baseline.
+- Production (Qwen4-35B-A3B): k4v8 / k8v4 / q4 loads; each mode's greedy output matches that mode's own frozen baseline (the modes do not share one hash: k8v4 outputs differ by the known 4-bit-value grid effect), `[kv-rot] mode=2` in the journal, eject returns device memory to baseline.
 
 ## v0.47.0 (2026-12-13) - Per-model context/KV, eject release contract, full-matrix fixes
 

@@ -1,6 +1,6 @@
 // Golden test for the frozen default KV quantization.
-// Baseline change (2026-12-13): default q4 -> k4v8. Changing
-// kDefaultKvQuant requires updating this expectation, declaring a new
+// Baseline change (2026-12-13): default q4 -> k8v4 (see docs/KV-V4.md).
+// Changing kDefaultKvQuant requires updating this expectation, declaring a new
 // baseline tag, and re-running the affected matrix rows.
 
 #include "src/cli/serve/kv_defaults.hpp"
@@ -27,7 +27,7 @@ void Expect(bool condition, std::string_view message) {
 
 int main() {
   using namespace mbufo::server;
-  Expect(kDefaultKvQuant == "k4v8", "frozen default KV must be k4v8");
+  Expect(kDefaultKvQuant == "k8v4", "frozen default KV must be k8v4");
   Expect(kDefaultKvKeyRotation == "adaptive",
          "frozen default K4 rotation must be adaptive");
   {

@@ -1,5 +1,5 @@
 {
-  "tag": "v0.47.0",
+  "tag": "v0.48.0",
   "status": "cpu-golden-only",
   "created": "2026-12-13",
   "mbufo_commit": "bcbc2cdc8082226409bb208e2a63d974c17fe5ba",
@@ -12,8 +12,12 @@
     "qwen38_mtp": "6fcaa16f4b360649933a54d1f91ad40ed35c0e11"
   },
   "frozen_effective_values": {
-    "kv_default": "k4v8",
-    "kv_fallback_f16_architectures": ["laguna", "deepseek4", "deepseek4-dspark"],
+    "kv_default": "k8v4",
+    "kv_fallback_f16_architectures": [
+      "laguna",
+      "deepseek4",
+      "deepseek4-dspark"
+    ],
     "kv_q4_rotation_env": "MBUFO_KV_Q4_ROT unset -> adaptive (mode 2, shipped default); 0/off/false disables, 1 rotates every block; applies to K on the 4-bit key grid and to V on the 4-bit value grid (Flash-Next blocked-KV path)",
     "sampling_defaults": "src/core/text_sampling_defaults.hpp (golden-tested)",
     "dedup_repeated_history": "enabled by default; MBUFO_DEDUP_REPEATED_HISTORY=0/off/false disables",

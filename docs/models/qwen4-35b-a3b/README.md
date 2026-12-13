@@ -46,7 +46,7 @@ speculate too. [BENCHMARKS.md](BENCHMARKS.md) labels every table AR or MTP and
 names the KV type.
 
 KV modes: `q8` (blocked-Q8, used by the production config and the serve example
-above), `f16`, `q4` (the CLI default), `k8v4`, `k4v8`.
+above), `f16`, `k8v4` (the CLI default), `q4`, `k4v8`.
 
 ## Thinking
 

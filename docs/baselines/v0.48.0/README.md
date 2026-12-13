@@ -1,4 +1,4 @@
-# v0.47.0 frozen-output baseline — CPU golden skeleton
+# v0.48.0 frozen-output baseline — CPU golden skeleton
 
 Status: **CPU-golden-only / GPU matrix pending**. This directory freezes the
 effective defaults and records the exact commits and primary model hashes.
@@ -6,7 +6,7 @@ It does not claim that the GPU re-measurement matrix has been run.
 
 ## Frozen now
 
-- KV default: `k4v8` from `src/cli/serve/kv_defaults.hpp`; only `laguna`,
+- KV default: `k8v4` from `src/cli/serve/kv_defaults.hpp`; only `laguna`,
   `deepseek4`, and `deepseek4-dspark` fall back to `f16` when no KV value is
   supplied. Explicit unsupported values remain errors.
 - Sampling defaults: locked by `sampling_defaults_test`.

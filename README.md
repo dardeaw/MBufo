@@ -135,7 +135,7 @@ Coordinated through a unified Draft Registry across model families:
 
 ## 2. Low-Precision Compute & Memory Optimization
 
-MBufo delivers measured trade-offs between precision, speed, and memory. The CLI default KV mode is `q4` (K4V4); `q8` is the reference-quality setting and the one the quickstart examples pass explicitly. Pair either with ROCmFP4 or Q4_K weights.
+MBufo delivers measured trade-offs between precision, speed, and memory. The CLI default KV mode is `k8v4` (8-bit keys, 4-bit values); `q8` is the reference-quality setting and the one the quickstart examples pass explicitly. Pair either with ROCmFP4 or Q4_K weights.
 
 ### KV Cache: Blocked Q8 & 4-bit Compact Blocks
 
@@ -145,9 +145,9 @@ MBufo abstracts Blocked-Q8 KV into modular codecs, allowing Key and Value axes t
 | --- | --- | --- | --- | --- |
 | `f16` | Baseline | 2048 B | 6.44 GB | Unquantized reference KV cache. |
 | `q8` | Reference quality | 1088 B | 3.42 GB | Blocked 8-bit keys and values. |
-| `k8v4` | Optional | 832 B | 2.62 GB | 8-bit keys, 4-bit values. |
+| `k8v4` | **CLI default** | 832 B | 2.62 GB | 8-bit keys, 4-bit values; best decode KL/argmax at this size (docs/KV-V4.md). |
 | `k4v8` | Optional | 832 B | 2.62 GB | 4-bit keys, 8-bit values. |
-| `q4` (K4V4) | **CLI default** | 576 B | 1.81 GB | 4-bit keys and values. |
+| `q4` (K4V4) | Optional | 576 B | 1.81 GB | 4-bit keys and values. |
 
 The byte counts are per position for the Flash-Next layout the table was measured on. Other architectures differ: Qwen4-35B-A3B keeps KV in only 10 of 40 layers (2 KV heads, head_dim 256).
 

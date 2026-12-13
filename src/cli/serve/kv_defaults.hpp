@@ -2,7 +2,8 @@
 #define MBUFO_SERVER_KV_DEFAULTS_HPP_
 
 // Single source of truth for the default KV-cache quantization (frozen
-// baseline change: q4 -> k4v8, 2026-12-13). CLI (--kv-quant), the Admin
+// baseline change: q4 -> k8v4, 2026-12-13; k8v4 over k4v8 per
+// docs/KV-V4.md decode KL/argmax at equal bytes). CLI (--kv-quant), the Admin
 // API, and admin_ops defaults all reference kDefaultKvQuant so the three
 // sites cannot drift apart again. Guarded by kv_defaults_test.
 
@@ -10,9 +11,9 @@
 
 namespace mbufo::server {
 
-/// Frozen default KV mode. k4v8 = 4-bit keys + 8-bit values on the
+/// Frozen default KV mode. k8v4 = 8-bit keys + 4-bit values on the
 /// blocked-Q8 codec (process-global via MBUFO_KV_Q4/V4).
-inline constexpr std::string_view kDefaultKvQuant = "k4v8";
+inline constexpr std::string_view kDefaultKvQuant = "k8v4";
 
 /// Frozen default K4 key rotation (MBUFO_KV_Q4_ROT). Hadamard+sign
 /// rotation keeps 4-bit key outliers from collapsing a block's scale;
