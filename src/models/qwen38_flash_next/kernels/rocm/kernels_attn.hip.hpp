@@ -1,3 +1,6 @@
+// Keep each head's original eight-wave reduction. Heads in a block share
+// rotary angles; normalization statistics remain independent.
+template<std::uint32_t kHeadsPerBlock, bool kYarn>
 __global__ void PrepareAttentionKernel(
     const float* __restrict__ packed, std::uint32_t stride,
     const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
@@ -1062,4 +1065,3 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
 
 // Keep the original block-wide softmax reduction. Selection then stays in
 // one wave's registers, retaining probability ordering and lowest-index ties.
-template<unsigned MaxExperts>

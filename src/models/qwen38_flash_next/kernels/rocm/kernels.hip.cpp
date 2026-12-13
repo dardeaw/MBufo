@@ -1,8 +1,4 @@
-#include "src/core/compute/gemm/gemm.hpp"
-
-#include "src/core/compute/device_math.cuh"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "hc_mix_fused.hip.hpp"
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -16,60 +12,36 @@
 #include <type_traits>
 #include <vector>
 
+#include "hc_mix_fused.hip.hpp"
+#include "src/core/compute/device_math.cuh"
+#include "src/core/compute/gemm/gemm.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels_common.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 
 namespace mbufo::models::qwen38_flash_next::rocm {
 namespace {
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels_common.hip.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels_norm.hip.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels_hc.hip.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_act.hip.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels_gdn.hip.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_attn.hip.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels_gdn.hip.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels_hc.hip.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_moe.hip.hpp"
 }  // namespace
 
 void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
                  float* res, std::uint32_t n_tokens, std::uint32_t hidden,
                  std::uint32_t streams, hipStream_t stream) {
-  if (n_tokens == 0) return;
-  // Shared core gather (one decoder per format in core::quant). `type` was already validated by SmallType();
-  // a format core does not list is refused the same way, not decoded as something else.
-  if (!core::compute::gemm::EmbedGatherStreams(table, static_cast<int>(type), tokens, res, n_tokens, hidden, streams,
-                                               stream)) {
+  if (n_tokens == 0)
+    return;
+  // Shared core gather (one decoder per format in core::quant). `type` was
+  // already validated by SmallType(); a format core does not list is refused
+  // the same way, not decoded as something else.
+  if (!core::compute::gemm::EmbedGatherStreams(table, static_cast<int>(type),
+                                               tokens, res, n_tokens, hidden,
+                                               streams, stream)) {
     throw std::logic_error("unsupported Flash-Next embedding format");
   }
-}
-
-void RmsNormRows(const float* x, const float* gamma, float* out,
-                 std::uint32_t n_rows, std::uint32_t dim, std::uint32_t groups,
-                 float eps, hipStream_t stream) {
-  // Every (row, group) pair is one block; the kernel recovers the group
-  // from the block index to pick its gamma slice.
-  const std::uint32_t group_dim = dim / groups;
-  // Hidden (2560) and HC (10240) rows: every load in flight before the sum.
-  if (group_dim == 8 * kThreads) {
-    hipLaunchKernelGGL(RmsNormCachedKernel<8>, dim3(n_rows * groups),
-                       dim3(kThreads), 0, stream, x, gamma, out, group_dim,
-                       groups, eps);
-    return;
-  }
-  if (group_dim == 10 * kThreads) {
-    hipLaunchKernelGGL(RmsNormCachedKernel<10>, dim3(n_rows * groups),
-                       dim3(kThreads), 0, stream, x, gamma, out, group_dim,
-                       groups, eps);
-    return;
-  }
-  if (group_dim == 40 * kThreads) {
-    hipLaunchKernelGGL(RmsNormCachedKernel<40>, dim3(n_rows * groups),
-                       dim3(kThreads), 0, stream, x, gamma, out, group_dim,
-                       groups, eps);
-    return;
-  }
-  hipLaunchKernelGGL(RmsNormKernel, dim3(n_rows * groups), dim3(kThreads), 0,
-                     stream, x, gamma, out, group_dim, groups, eps);
 }
 
 std::uint32_t HcInjectParts(std::uint32_t hidden) {
@@ -186,17 +158,18 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
   }
   const bool narrow = hidden <= 2 * 4 * kThreads;
   const auto combine =
-      narrow
-          ? (inject_w != nullptr    ? HcCombineMoeF16Kernel<true, true, true, 2>
-             : prior_out != nullptr ? (gamma ? HcCombineMoeF16Kernel<true, true, false, 2>
-                                             : HcCombineMoeF16Kernel<false, true, false, 2>)
-                                    : (gamma ? HcCombineMoeF16Kernel<true, false, false, 2>
-                                             : HcCombineMoeF16Kernel<false, false, false, 2>))
-          : (inject_w != nullptr    ? HcCombineMoeF16Kernel<true, true, true, 3>
-             : prior_out != nullptr ? (gamma ? HcCombineMoeF16Kernel<true, true, false, 3>
-                                             : HcCombineMoeF16Kernel<false, true, false, 3>)
-                                    : (gamma ? HcCombineMoeF16Kernel<true, false, false, 3>
-                                             : HcCombineMoeF16Kernel<false, false, false, 3>));
+      narrow ? (inject_w != nullptr ? HcCombineMoeF16Kernel<true, true, true, 2>
+                : prior_out != nullptr
+                    ? (gamma ? HcCombineMoeF16Kernel<true, true, false, 2>
+                             : HcCombineMoeF16Kernel<false, true, false, 2>)
+                    : (gamma ? HcCombineMoeF16Kernel<true, false, false, 2>
+                             : HcCombineMoeF16Kernel<false, false, false, 2>))
+             : (inject_w != nullptr ? HcCombineMoeF16Kernel<true, true, true, 3>
+                : prior_out != nullptr
+                    ? (gamma ? HcCombineMoeF16Kernel<true, true, false, 3>
+                             : HcCombineMoeF16Kernel<false, true, false, 3>)
+                    : (gamma ? HcCombineMoeF16Kernel<true, false, false, 3>
+                             : HcCombineMoeF16Kernel<false, false, false, 3>));
   hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
                      expert_out, weights, shared_out, gate, gate_stride, used,
                      inject, inject_parts, gamma, xn, xn_q8, hidden, eps,
@@ -245,15 +218,17 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
           narrow ? HcCombineVec4Kernel<__half, true, true, 8>
                  : HcCombineVec4Kernel<__half, true, true, 10>;
       hipLaunchKernelGGL(combine_inj, dim3(n_tokens), dim3(kThreads), 0, stream,
-                         res, block_out, inject, inject_parts, gamma, xn,
-                         xn_q8, hidden, eps, defer_w, inject_w, inject_out);
+                         res, block_out, inject, inject_parts, gamma, xn, xn_q8,
+                         hidden, eps, defer_w, inject_w, inject_out);
       return true;
     }
     const auto combine =
-        narrow ? (defer_w != nullptr ? HcCombineVec4Kernel<__half, true, false, 8>
-                                     : HcCombineVec4Kernel<__half, false, false, 8>)
-               : (defer_w != nullptr ? HcCombineVec4Kernel<__half, true, false, 10>
-                                     : HcCombineVec4Kernel<__half, false, false, 10>);
+        narrow ? (defer_w != nullptr
+                      ? HcCombineVec4Kernel<__half, true, false, 8>
+                      : HcCombineVec4Kernel<__half, false, false, 8>)
+               : (defer_w != nullptr
+                      ? HcCombineVec4Kernel<__half, true, false, 10>
+                      : HcCombineVec4Kernel<__half, false, false, 10>);
     hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
                        block_out, inject, inject_parts, gamma, xn, xn_q8,
                        hidden, eps, defer_w, nullptr, nullptr);
@@ -463,8 +438,8 @@ bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
     return false;
   const std::size_t tiled = W8A8TailSplit(n_tokens, hc_dim);
   hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
-                     dim3((tiled + 127) / 128, rank / 64), dim3(kThreads), 0, stream, w,
-                     x_tiled, out, tiled, rank, hc_dim);
+                     dim3((tiled + 127) / 128, rank / 64), dim3(kThreads), 0,
+                     stream, w, x_tiled, out, tiled, rank, hc_dim);
   LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, rank, hc_dim, stream);
   return true;
 }
@@ -577,10 +552,10 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
           rows_out, swiglu_gate, out, out_half, m, k, nullptr);
       return true;
     case WeightType::kMXFP4:
-      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kMXFP4, kBM, BN, kBK>),
-                         grid, dim3(kThreads), 0, stream, w, x, tiles,
-                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
-                         out_half, m, k, nullptr);
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kMXFP4, kBM, BN, kBK>), grid,
+          dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in, rows_out,
+          swiglu_gate, out, out_half, m, k, nullptr);
       return true;
     case WeightType::kQ5_K:
       if constexpr (BN > 48) {
@@ -604,7 +579,6 @@ __device__ __forceinline__ std::uint32_t SwapHalves(std::uint32_t v) {
       __builtin_amdgcn_permlanex16(static_cast<int>(old), static_cast<int>(v),
                                    0x76543210, 0xfedcba98, false, false));
 }
-
 
 // grid (ceil(m / 128), tiles): `tiles[y]` is expert | (128-token tile << 16).
 template<WeightType kType>
@@ -648,10 +622,9 @@ __launch_bounds__(256) __global__
       std::min(kTokTiles, (bucket_rows - t_local + 15) / 16);
   const int num_kb = static_cast<int>(k / 32);
   const int m_i = static_cast<int>(m);
-  const std::size_t row_bytes =
-      kQ6K   ? (k / 256) * kQ6KBlockBytes
-      : kQ5K ? (k / 256) * kQ5KBlockBytes
-             : (k / 32) * kBlockBytes;
+  const std::size_t row_bytes = kQ6K   ? (k / 256) * kQ6KBlockBytes
+                                : kQ5K ? (k / 256) * kQ5KBlockBytes
+                                       : (k / 32) * kBlockBytes;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int wave_id = tid >> 5;
@@ -737,8 +710,8 @@ __launch_bounds__(256) __global__
             static_cast<const void*>(sb + 192))[half * 8 + seg * 2 + f_c];
         const float scale =
             row_live ? __half2float(d_h) * static_cast<float>(sc_i8) : 0.0F;
-        w_head[S][b] = __builtin_bit_cast(std::uint32_t,
-                                          __floats2half2_rn(scale, 0.0F));
+        w_head[S][b] =
+            __builtin_bit_cast(std::uint32_t, __floats2half2_rn(scale, 0.0F));
         continue;
       }
       if constexpr (kQ5K) {
@@ -808,7 +781,8 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  constexpr float kMagic = kQ6K ? -1056.0F : (kQ5 || kQ5K ? -1024.0F : -1152.0F);
+  constexpr float kMagic =
+      kQ6K ? -1056.0F : (kQ5 || kQ5K ? -1024.0F : -1152.0F);
   const __half2 magic = __floats2half2_rn(kMagic, kMagic);
   const auto compute_stage = [&]<int S>() {
 #pragma unroll
@@ -936,7 +910,10 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream) {
   const std::size_t block_elems =
-      (type == WeightType::kQ4_K || type == WeightType::kQ5_K || type == WeightType::kQ6_K) ? 256 : 64;
+      (type == WeightType::kQ4_K || type == WeightType::kQ5_K ||
+       type == WeightType::kQ6_K)
+          ? 256
+          : 64;
   if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
       (out_half == nullptr) == (out == nullptr)) {
     return false;
@@ -1422,7 +1399,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const bool gate =
         projection_head < gated_rows && (projection_head % 2) == 1;
     const unsigned head = projection_head < gated_rows ? projection_head / 2
-                                                     : projection_head % 2;
+                                                       : projection_head % 2;
 #pragma unroll
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
@@ -1804,8 +1781,8 @@ bool AttentionQ8Gemm(const void* weights, const __half* input,
                      float* gate, std::uint8_t* keys, std::uint8_t* values,
                      std::uint32_t n_tokens, const std::uint32_t* position,
                      float theta, float eps, hipStream_t stream,
-                     const qwen::vision::DeviceRope* rope,
-                     std::uint32_t heads, std::uint32_t hidden) {
+                     const qwen::vision::DeviceRope* rope, std::uint32_t heads,
+                     std::uint32_t hidden) {
   if ((heads != 24 && heads != 16) || hidden == 0 || hidden % 32 != 0 ||
       n_tokens < 1024 || weights == nullptr || input == nullptr ||
       q_gamma == nullptr || k_gamma == nullptr || query == nullptr ||
@@ -1819,8 +1796,8 @@ bool AttentionQ8Gemm(const void* weights, const __half* input,
   const std::size_t rows = std::size_t{row_tiles} * 256;
   hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 8, 1, 4, false, false,
                                          true, false, false, false, true>),
-                     dim3((n_tokens + 127) / 128, row_tiles), dim3(kThreads),
-                     0, stream, weights, input, nullptr, n_tokens, rows, hidden,
+                     dim3((n_tokens + 127) / 128, row_tiles), dim3(kThreads), 0,
+                     stream, weights, input, nullptr, n_tokens, rows, hidden,
                      nullptr, nullptr, nullptr, nullptr, nullptr, output);
   return true;
 }
@@ -1839,8 +1816,8 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank,
                   hipStream_t stream) {
-  if (n_tokens < 96 || hidden == 0 || hidden % 64 != 0 || rank == 0 || rank % 32 != 0 || up == nullptr ||
-      low_rank == nullptr || xn == nullptr ||
+  if (n_tokens < 96 || hidden == 0 || hidden % 64 != 0 || rank == 0 ||
+      rank % 32 != 0 || up == nullptr || low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {
     return false;
@@ -2044,9 +2021,8 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
     } else if (batch >= 1024 && m == 2048 && k == 4096) {
       hipLaunchKernelGGL((DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1, 4>), grid,
                          dim3(kThreads), 0, stream, w, x, out, batch, m, k);
-    } else if (batch >= 1024 &&
-               ((m == 16384 || m == 13312) && k == 2560 ||
-                (m == 12288 || m == 9216) && k == 2048)) {
+    } else if (batch >= 1024 && ((m == 16384 || m == 13312) && k == 2560 ||
+                                 (m == 12288 || m == 9216) && k == 2048)) {
       hipLaunchKernelGGL((DenseF16GEMMKernel<kWideBM, kBN, 2, 8, 1>), grid,
                          dim3(kThreads), 0, stream, w, x, out, batch, m, k);
     } else if (batch >= 1024 && (m == 2560 || m == 2048)) {
@@ -2626,19 +2602,17 @@ bool WmmaCausalAttention(const float* q, const float* gate,
           (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
           kWmmaKvHeads);
       if (blk_f16) {
-        hipLaunchKernelGGL(
-            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
-                                       true, kGqa>),
-            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-            mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
-            v_block_bytes);
+        hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
+                                                      true, false, true, kGqa>),
+                           grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                           v_cache, mask, mask_words, out, start_pos, n_tokens,
+                           first_group, k_block_bytes, v_block_bytes);
       } else if (i8) {
-        hipLaunchKernelGGL(
-            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, true,
-                                       false, kGqa>),
-            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-            mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
-            v_block_bytes);
+        hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
+                                                      true, true, false, kGqa>),
+                           grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                           v_cache, mask, mask_words, out, start_pos, n_tokens,
+                           first_group, k_block_bytes, v_block_bytes);
       } else {
         hipLaunchKernelGGL(
             (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
@@ -2654,25 +2628,23 @@ bool WmmaCausalAttention(const float* q, const float* gate,
         (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
         kWmmaKvHeads * (kGqa / kWmmaHeads));
     if (blk_f16) {
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, false,
-                                     true, kGqa>),
-          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
-          v_block_bytes);
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
+                                                    false, false, true, kGqa>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first_group, k_block_bytes, v_block_bytes);
     } else if (i8) {
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, true,
-                                     false, kGqa>),
-          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group, k_block_bytes,
-          v_block_bytes);
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
+                                                    false, true, false, kGqa>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first_group, k_block_bytes, v_block_bytes);
     } else {
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, false,
-                                     false, kGqa>),
-          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group, 0, 0);
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
+                                                    false, false, false, kGqa>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first_group, 0, 0);
     }
     return true;
   };

@@ -1,3 +1,20 @@
+#ifndef MBUFO_QFN_KERNELS_COMMON_HPP_
+#define MBUFO_QFN_KERNELS_COMMON_HPP_
+
+// Shared device helpers for the Flash-Next ROCm kernel TUs. Extracted
+// from the former include-segment `kernels_common.hip.hpp` so each
+// kernel family is its own translation unit; everything here is
+// type-only, constexpr, or inline device code (ODR-safe across TUs).
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+#include "src/models/qwen38_flash_next/rope_scaling.hpp"
+
+namespace mbufo::models::qwen38_flash_next::rocm {
 
 constexpr unsigned kThreads = 256;
 
@@ -129,7 +146,7 @@ __device__ __forceinline__ float WaveSum(float v) {
 }
 
 /// Block-wide sum over kThreads threads; every thread receives the total.
-__device__ float BlockSum(float v, float* shared) {
+__device__ __forceinline__ float BlockSum(float v, float* shared) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
     v += XorLane(v, offset);
@@ -148,7 +165,7 @@ __device__ float BlockSum(float v, float* shared) {
   return total;
 }
 
-__device__ float BlockMax(float v, float* shared) {
+__device__ __forceinline__ float BlockMax(float v, float* shared) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
     v = fmaxf(v, XorLane(v, offset));
@@ -166,3 +183,41 @@ __device__ float BlockMax(float v, float* shared) {
   }
   return total;
 }
+
+/// Q8 activation tile layout shared by the HC writers and the act
+/// kernels (previously defined inside the hc segment and consumed by
+/// the act segment through include order).
+constexpr std::size_t kQ8ActTileTokens = 16;
+constexpr std::size_t kQ8ActTileBytes = 576;
+constexpr std::size_t kQ8ActScaleOffset = 512;
+
+__device__ __forceinline__ std::int8_t* Q8ActTile(void* base,
+                                                  std::size_t num_blocks,
+                                                  std::size_t tile_row,
+                                                  std::size_t block) {
+  auto* bytes = static_cast<std::int8_t*>(base);
+  const std::size_t tt = tile_row;
+  return bytes + (((tt * num_blocks) + block) * kQ8ActTileBytes);
+}
+
+/// YaRN frequency/attention-factor helpers, shared by every rope site
+/// (previously defined at the tail of the gdn segment, consumed by the
+/// attn segment through include order). The opaque asm keeps every
+/// site rounding the angle identically under fast-math.
+__device__ __forceinline__ float YarnFrequency(float freq, std::uint32_t pair,
+                                               const YarnRope& yarn) {
+  float scaled = freq * YarnPairMultiplier(yarn, pair);
+  asm volatile("" : "+v"(scaled));
+  return scaled;
+}
+
+__device__ __forceinline__ void YarnScale(float& sine, float& cosine,
+                                          const YarnRope& yarn) {
+  sine *= yarn.mscale;
+  cosine *= yarn.mscale;
+  asm volatile("" : "+v"(sine), "+v"(cosine));
+}
+
+}  // namespace mbufo::models::qwen38_flash_next::rocm
+
+#endif  // MBUFO_QFN_KERNELS_COMMON_HPP_

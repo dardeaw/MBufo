@@ -1,3 +1,4 @@
+template<std::uint32_t kStreams>
 __global__ void HcMixEpilogueKernel(const float* xn, const float* gate,
                                     const float* inject_w, float* mixed,
                                     float* inject, std::uint32_t hidden,
@@ -172,16 +173,6 @@ __global__ void HcMixEpilogueVec4Kernel(const XnT* xn, const float* gate,
 /// The W8A8 GEMM's activation tiles: 16 tokens x one 32-wide K block,
 /// codes in fragment order (two 256-byte halves of 16 tokens x 16 codes)
 /// followed by the sixteen per-token scales.
-constexpr std::size_t kQ8ActTileTokens = 16;
-constexpr std::size_t kQ8ActTileBytes = 576;
-constexpr std::size_t kQ8ActScaleOffset = 512;
-__device__ __forceinline__ std::int8_t* Q8ActTile(void* base,
-                                                  std::size_t num_blocks,
-                                                  std::size_t tt,
-                                                  std::size_t kb) {
-  return static_cast<std::int8_t*>(base) +
-         (((tt * num_blocks) + kb) * kQ8ActTileBytes);
-}
 
 /// One token per block keeps independent rows in flight. The FP32 mixed
 /// row, optional F16/Q8 projection inputs and inject partials share one

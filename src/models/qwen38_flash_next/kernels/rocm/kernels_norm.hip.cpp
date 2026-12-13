@@ -1,3 +1,16 @@
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels_common.hpp"
+
+namespace mbufo::models::qwen38_flash_next::rocm {
+namespace {
+
 __global__ void RmsNormKernel(const float* x, const float* gamma, float* out,
                               std::uint32_t group_dim, std::uint32_t groups,
                               float eps) {
@@ -56,12 +69,35 @@ __global__ void RmsNormCachedKernel(const float* x, const float* gamma,
   }
 }
 
-/// grid (tokens, hidden chunks of kThreads): the stream loop stays inside
-/// the thread. With `inject_w` every block also contributes its slice of the
-/// inject dot products, written as partial sums [t][stream][chunk] that
-/// HcCombine totals (a fixed-order reduction, so the result is stable).
-/// `kStreams` fixes the stream count (0: the `streams` argument, up to 8) so
-/// the stream loops unroll: every read is issued up front, the inject
-/// weights before the `mixed` store, and the sums still run stream by
-/// stream in order.
-template<std::uint32_t kStreams>
+}  // namespace
+
+void RmsNormRows(const float* x, const float* gamma, float* out,
+                 std::uint32_t n_rows, std::uint32_t dim, std::uint32_t groups,
+                 float eps, hipStream_t stream) {
+  // Every (row, group) pair is one block; the kernel recovers the group
+  // from the block index to pick its gamma slice.
+  const std::uint32_t group_dim = dim / groups;
+  // Hidden (2560) and HC (10240) rows: every load in flight before the sum.
+  if (group_dim == 8 * kThreads) {
+    hipLaunchKernelGGL(RmsNormCachedKernel<8>, dim3(n_rows * groups),
+                       dim3(kThreads), 0, stream, x, gamma, out, group_dim,
+                       groups, eps);
+    return;
+  }
+  if (group_dim == 10 * kThreads) {
+    hipLaunchKernelGGL(RmsNormCachedKernel<10>, dim3(n_rows * groups),
+                       dim3(kThreads), 0, stream, x, gamma, out, group_dim,
+                       groups, eps);
+    return;
+  }
+  if (group_dim == 40 * kThreads) {
+    hipLaunchKernelGGL(RmsNormCachedKernel<40>, dim3(n_rows * groups),
+                       dim3(kThreads), 0, stream, x, gamma, out, group_dim,
+                       groups, eps);
+    return;
+  }
+  hipLaunchKernelGGL(RmsNormKernel, dim3(n_rows * groups), dim3(kThreads), 0,
+                     stream, x, gamma, out, group_dim, groups, eps);
+}
+
+}  // namespace mbufo::models::qwen38_flash_next::rocm

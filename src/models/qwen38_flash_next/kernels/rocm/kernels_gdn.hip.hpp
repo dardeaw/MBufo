@@ -1,3 +1,4 @@
+template<bool kBatch>
 __global__ void GdnPrepKernel(const float* conv_out, float* qn, float* kn,
                               std::uint32_t n_rows, std::uint32_t k_heads,
                               std::uint32_t channels, float eps,
@@ -798,27 +799,3 @@ __global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
 // fast-math contract its rotation differently, so the default instantiation
 // keeps the original code and only the YaRN one carries the extra work.
 static_assert(std::is_trivially_copyable_v<YarnRope> && sizeof(YarnRope) == 20);
-
-// YaRN frequency. The product is kept opaque so every rope site rounds the
-// angle identically: fast-math may otherwise reassociate position * freq *
-// multiplier differently per kernel and break cross-site byte identity.
-__device__ __forceinline__ float YarnFrequency(float freq, std::uint32_t pair,
-                                               const YarnRope& yarn) {
-  float scaled = freq * YarnPairMultiplier(yarn, pair);
-  asm volatile("" : "+v"(scaled));
-  return scaled;
-}
-
-// YaRN attention factor on cos and sin, opaque for the same reason: the
-// sites rotate with different expressions (explicit FMA or fast-math
-// contraction), which must all see the same rounded scaled values.
-__device__ __forceinline__ void YarnScale(float& sine, float& cosine,
-                                          const YarnRope& yarn) {
-  sine *= yarn.mscale;
-  cosine *= yarn.mscale;
-  asm volatile("" : "+v"(sine), "+v"(cosine));
-}
-
-// Keep each head's original eight-wave reduction. Heads in a block share
-// rotary angles; normalization statistics remain independent.
-template<std::uint32_t kHeadsPerBlock, bool kYarn>

@@ -328,4 +328,3 @@ __global__ void PleInjectKernel(float* res, const float* gated,
 /// packed [t][kh][d] buffers the recurrence streams from, so the serial loop
 /// carries no block-wide reductions. One wave per (token, head) row.
 constexpr unsigned kGdnDim = 128;
-template<bool kBatch>
