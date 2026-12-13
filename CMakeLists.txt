@@ -398,6 +398,9 @@ if (MBUFO_ENABLE_NPU)
     src/core/compute/npu/npu_device_flash.cpp
     src/core/compute/npu/engine/npu_engine.cpp
     src/core/compute/npu/engine/npu_builtin_ops.cpp
+    src/core/compute/npu/engine/npu_builtin_device.cpp
+    src/core/compute/npu/engine/npu_builtin_host.cpp
+    src/core/compute/npu/engine/npu_builtin_norm.cpp
     src/core/compute/npu/engine/npu_paddle_graph.cpp
     src/core/compute/npu/engine/npu_ppocr.cpp
     src/core/compute/npu/engine/bge_m3_engine.cpp

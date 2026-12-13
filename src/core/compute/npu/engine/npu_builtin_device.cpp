@@ -1,3 +1,28 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <mutex>
+#include <vector>
+
+#include "src/core/compute/gelu/gelu.hpp"
+#include "src/core/compute/layernorm/layernorm.hpp"
+#include "src/core/compute/npu/engine/npu_builtin_ops_internal.hpp"
+#include "src/core/compute/npu/npu_conv2d.hpp"
+#include "src/core/compute/npu/npu_host_act.hpp"
+#include "src/core/compute/npu/npu_host_adaln.hpp"
+#include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_conv1d.hpp"
+#include "src/core/compute/npu/npu_host_conv2d.hpp"
+#include "src/core/compute/npu/npu_host_norm.hpp"
+#include "src/core/compute/npu/npu_op_graph.hpp"
+#include "src/core/pooling_norm.hpp"
+
+namespace mbufo::core::npu::engine {
+namespace {
 
 // ----------------------------------------------------------------------------------------------
 // NPU linear
@@ -274,9 +299,8 @@ public:
     // bidirectional, up to 512 tokens. K and V are copied (overlay add) into
     // one arena (K rows [0,512), V rows [512,1024), 4 pad rows, header word
     // with the valid length), the attention runs on the GEMM cores.
-    sess_ = rt_ != nullptr && rt_->quant() != nullptr
-                ? rt_->quant()->session()
-                : nullptr;
+    sess_ = rt_ != nullptr && rt_->quant() != nullptr ? rt_->quant()->session()
+                                                      : nullptr;
     pf_ = sess_ != nullptr && rt_->quant()->overlay_active() && d_ == 64 &&
           heads_ == 16 && kv == heads_ && s.Attr("causal") == 0.0 &&
           sess_->HasIronKernel("pf_p64") && sess_->HasIronKernel("pf_p512");
@@ -311,32 +335,35 @@ public:
       const auto qm = std::static_pointer_cast<NpuDeviceMatrix>(q->device);
       const auto km = std::static_pointer_cast<NpuDeviceMatrix>(k->device);
       const auto vm = std::static_pointer_cast<NpuDeviceMatrix>(v->device);
-      const std::size_t pad =
-          q->rows <= 64 ? 64 : q->rows <= 128 ? 128 : q->rows <= 256 ? 256 : 512;
+      const std::size_t pad = q->rows <= 64    ? 64
+                              : q->rows <= 128 ? 128
+                              : q->rows <= 256 ? 256
+                                               : 512;
       const std::size_t chunks = (pad + 255) / 256;
       constexpr std::size_t kBlk = NpuDeviceMatrix::kBlockBytes;
       if (qm->cols_pad == (pg_ ? heads_ * 128 : 1024) && km->cols_pad == 1024 &&
-          vm->cols_pad == 1024 && qm->rows_pad >= pad &&
-          km->rows_pad >= pad && vm->rows_pad >= pad) {
+          vm->cols_pad == 1024 && qm->rows_pad >= pad && km->rows_pad >= pad &&
+          vm->rows_pad >= pad) {
         auto o = rt_->Acquire(q->rows, q->cols, e);
         if (o == nullptr)
           return false;
         if (o->rows_pad >= pad && o->cols_pad == qm->cols_pad) {
           // the header word is only read by this op's own dispatches, which
           // are finished (the previous request was flushed)
-          auto* hd = reinterpret_cast<std::int32_t*>(arena_->map<std::uint8_t*>() +
-                                                     kPfHdr);
+          auto* hd = reinterpret_cast<std::int32_t*>(
+              arena_->map<std::uint8_t*>() + kPfHdr);
           hd[0] = static_cast<std::int32_t>(q->rows);
           hd[1] = pg_ ? (pad <= 64 ? 1 : 2)
-                      : static_cast<std::int32_t>(std::min<std::size_t>(pad / 64, 4));
+                      : static_cast<std::int32_t>(
+                            std::min<std::size_t>(pad / 64, 4));
           hd[2] = pg_ ? 2 : 1;
           hd[3] = pg_ && s.Attr("causal") != 0.0 ? 1 : 0;
           hd[4] = 0;
           arena_->flush();
           std::vector<std::unique_ptr<hrx::bo>> views;
-          std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> chain;
-          auto view = [&](hrx::bo& parent, std::size_t bytes,
-                          std::size_t off) {
+          std::vector<std::pair<std::string, std::vector<const hrx::bo*>>>
+              chain;
+          auto view = [&](hrx::bo& parent, std::size_t bytes, std::size_t off) {
             views.push_back(std::make_unique<hrx::bo>(parent, bytes, off));
             return views.back().get();
           };
@@ -362,13 +389,14 @@ public:
           if (pg_) {
             const std::size_t nqb = pad <= 64 ? 1 : 2;
             const std::size_t bytes = kBlk + nqb * 64 * 2048;
-            const std::size_t passes = heads_ / 16;   // 32 heads: two 16-head passes
+            const std::size_t passes =
+                heads_ / 16;  // 32 heads: two 16-head passes
             for (std::size_t ps = 0; ps < passes; ++ps)
               for (std::size_t d = 0; d < (pad <= 128 ? 1u : 2u); ++d) {
-                const std::string sfx =
-                    pad == 64 ? "p64"
-                              : pad == 128 ? "p128"
-                                           : (d == 0 ? "p256" : "p256b");
+                const std::string sfx = pad == 64 ? "p64"
+                                        : pad == 128
+                                            ? "p128"
+                                            : (d == 0 ? "p256" : "p256b");
                 const std::string name =
                     heads_ == 16 ? "pg_" + sfx
                                  : "ph" + std::to_string(ps) + "_" + sfx;
@@ -383,10 +411,11 @@ public:
           }
           for (std::size_t c = 0; c < (pg_ ? 0 : chunks); ++c) {
             const std::size_t rows = std::min<std::size_t>(pad, 256);
-            chain.push_back({"pf_p" + std::to_string(pad),
-                             {view(*qm->bo, rows * 2048, qm->BlockOffset(c, 0)),
-                              arena_.get(),
-                              view(*o->bo, rows * 2048, o->BlockOffset(c, 0))}});
+            chain.push_back(
+                {"pf_p" + std::to_string(pad),
+                 {view(*qm->bo, rows * 2048, qm->BlockOffset(c, 0)),
+                  arena_.get(),
+                  view(*o->bo, rows * 2048, o->BlockOffset(c, 0))}});
           }
           if (!sess_->RunKernelChain(chain, e))
             return false;
@@ -502,8 +531,8 @@ public:
     // copies K/V on the host: wait for what is enqueued.
     // (the length word goes through a bf16 add: the carrier sets bit 14 so it
     // is a normal number, the overlay attention kernel masks it off)
-    const bool dev_kv = ovl_ && rows == 1 && pos0 > 0 &&
-                        g.Deferring() && g.HasDeviceAppend() && pos0 + 64 <= kOvlTok &&
+    const bool dev_kv = ovl_ && rows == 1 && pos0 > 0 && g.Deferring() &&
+                        g.HasDeviceAppend() && pos0 + 64 <= kOvlTok &&
                         qm->cols_pad == 2048 &&
                         km->cols_pad == NpuDeviceMatrix::kColSlice &&
                         vm->cols_pad == NpuDeviceMatrix::kColSlice &&
@@ -519,8 +548,7 @@ public:
             !g.AppendRowDevice(*vm, &kv_buf_, kOvlTok + pos0, e))
           return false;
       } else {
-        if (!rt_->Flush(e) ||
-            !g.CopyRows(*km, 0, &kv_buf_, pos0, rows, e) ||
+        if (!rt_->Flush(e) || !g.CopyRows(*km, 0, &kv_buf_, pos0, rows, e) ||
             !g.CopyRows(*vm, 0, &kv_buf_, kOvlTok + pos0, rows, e))
           return false;
       }
@@ -600,14 +628,14 @@ public:
       std::size_t pad = 256;
       while (pad < total)
         pad *= 2;
-      if (pad > kOvlTok || !sess_->HasIronKernel("attn_p" + std::to_string(pad)))
+      if (pad > kOvlTok ||
+          !sess_->HasIronKernel("attn_p" + std::to_string(pad)))
         return Fail(e, "attention: no overlay kernel for this context");
       const auto t0 = std::chrono::steady_clock::now();
-      if (!sess_->RunKernelChain(
-              {{"attn_p" + std::to_string(pad),
-                {qn != nullptr ? qn->bo.get() : qm->bo.get(), kv_buf_.bo.get(),
-                 o->bo.get()}}},
-              e))
+      if (!sess_->RunKernelChain({{"attn_p" + std::to_string(pad),
+                                   {qn != nullptr ? qn->bo.get() : qm->bo.get(),
+                                    kv_buf_.bo.get(), o->bo.get()}}},
+                                 e))
         return false;
       (void)t0;
       o->rows = 1;
@@ -779,3 +807,35 @@ private:
 
 // ----------------------------------------------------------------------------------------------
 // host ops (kAllowHost only)
+
+}  // namespace
+
+std::unique_ptr<INpuOp> MakeNpuLinearOp() {
+  return std::make_unique<NpuLinearOp>();
+}
+std::unique_ptr<INpuOp> MakeNpuGeluOp(OpKind kind, NpuDeviceGemm::Act act) {
+  return std::make_unique<NpuGeluOp>(kind, act);
+}
+std::unique_ptr<INpuOp> MakeNpuLayerNormOp() {
+  return std::make_unique<NpuLayerNormOp>();
+}
+std::unique_ptr<INpuOp> MakeNpuRowPoolBoundary(bool a, bool b) {
+  return std::make_unique<NpuRowPoolBoundary>(a, b);
+}
+std::unique_ptr<INpuOp> MakeNpuAttentionOp() {
+  return std::make_unique<NpuAttentionOp>();
+}
+std::unique_ptr<INpuOp> MakeNpuCachedAttentionOp() {
+  return std::make_unique<NpuCachedAttentionOp>();
+}
+std::unique_ptr<INpuOp> MakeNpuMeanPoolBoundary() {
+  return std::make_unique<NpuMeanPoolBoundary>();
+}
+std::unique_ptr<INpuOp> MakeNpuArgMaxOp() {
+  return std::make_unique<NpuArgMaxOp>();
+}
+std::unique_ptr<INpuOp> MakeNpuLastRowOp() {
+  return std::make_unique<NpuLastRowOp>();
+}
+
+}  // namespace mbufo::core::npu::engine

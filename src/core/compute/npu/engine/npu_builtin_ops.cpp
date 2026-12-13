@@ -1,40 +1,29 @@
-#include "src/core/compute/npu/npu_host_act.hpp"
-#include "src/core/compute/npu/npu_host_adaln.hpp"
-#include "src/core/compute/npu/npu_conv2d.hpp"
-#include "src/core/compute/npu/npu_host_conv2d.hpp"
-#include "src/core/compute/npu/npu_host_conv1d.hpp"
-#include "src/core/compute/npu/npu_host_norm.hpp"
-#include "src/core/pooling_norm.hpp"
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 
 #include <algorithm>
-#include <limits>
-#include <cmath>
-#include <cstring>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <vector>
 
 #include "src/core/compute/gelu/gelu.hpp"
 #include "src/core/compute/layernorm/layernorm.hpp"
+#include "src/core/compute/npu/engine/npu_builtin_ops_internal.hpp"
+#include "src/core/compute/npu/npu_conv2d.hpp"
+#include "src/core/compute/npu/npu_host_act.hpp"
+#include "src/core/compute/npu/npu_host_adaln.hpp"
 #include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_conv1d.hpp"
+#include "src/core/compute/npu/npu_host_conv2d.hpp"
+#include "src/core/compute/npu/npu_host_norm.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
+#include "src/core/pooling_norm.hpp"
 
 namespace mbufo::core::npu::engine {
-namespace {
-
-bool Fail(std::string* e, std::string m) {
-  if (e != nullptr)
-    *e = std::move(m);
-  return false;
-}
-
-// ----------------------------------------------------------------------------------------------
-// runtime pool
-
-}  // namespace
 
 struct HrxNpuRuntime::Pool {
   std::mutex mu;
@@ -209,13 +198,114 @@ bool HrxNpuRuntime::ToHost(NpuTensor* t, std::string* error) {
   return true;
 }
 
-
-namespace {
-#include "src/core/compute/npu/engine/npu_builtin_device.inc"
-#include "src/core/compute/npu/engine/npu_builtin_host.inc"
-#include "src/core/compute/npu/engine/npu_builtin_norm.inc"
-}  // namespace
-
-#include "src/core/compute/npu/engine/npu_builtin_register.inc"
+void RegisterBuiltinOps(NpuOpLibrary* lib) {
+  lib->Register(OpKind::kLinear, Device::kNpu,
+                [](const OpSpec&) { return MakeNpuLinearOp(); });
+  lib->Register(OpKind::kEmbed, Device::kNpu,
+                [](const OpSpec&) { return MakeNpuEmbedBoundary(); });
+  lib->Register(OpKind::kEmbed, Device::kHost,
+                [](const OpSpec&) { return MakeHostEmbed(); });
+  using Act = NpuDeviceGemm::Act;
+  lib->Register(OpKind::kGelu, Device::kNpu, [](const OpSpec&) {
+    return MakeNpuGeluOp(OpKind::kGelu, Act::kGelu);
+  });
+  lib->Register(OpKind::kTanh, Device::kNpu, [](const OpSpec&) {
+    return MakeNpuGeluOp(OpKind::kTanh, Act::kTanh);
+  });
+  lib->Register(OpKind::kSigmoid, Device::kNpu, [](const OpSpec&) {
+    return MakeNpuGeluOp(OpKind::kSigmoid, Act::kSigmoid);
+  });
+  lib->Register(OpKind::kSilu, Device::kNpu, [](const OpSpec&) {
+    return MakeNpuGeluOp(OpKind::kSilu, Act::kSilu);
+  });
+  lib->Register(OpKind::kRmsNorm, Device::kNpu,
+                [](const OpSpec&) { return MakeNpuRmsNormOp(); });
+  lib->Register(OpKind::kQkNorm, Device::kNpu,
+                [](const OpSpec&) { return MakeNpuQkNormOp(); });
+  lib->Register(OpKind::kArgmax, Device::kNpu,
+                [](const OpSpec&) { return MakeNpuArgMaxOp(); });
+  lib->Register(OpKind::kRope, Device::kNpu,
+                [](const OpSpec&) { return MakeNpuRopeOp(); });
+  lib->Register(OpKind::kSwiGlu, Device::kNpu,
+                [](const OpSpec&) { return MakeNpuSwiGluOp(); });
+  lib->Register(OpKind::kLayerNorm, Device::kNpu,
+                [](const OpSpec&) { return MakeNpuLayerNormOp(); });
+  lib->Register(OpKind::kLayerNorm, Device::kHost,
+                [](const OpSpec&) { return MakeHostLayerNorm(); });
+  lib->Register(OpKind::kGelu, Device::kHost,
+                [](const OpSpec&) { return MakeHostGelu(); });
+  lib->Register(OpKind::kL2Norm, Device::kHost,
+                [](const OpSpec&) { return MakeHostL2Norm(); });
+  lib->Register(OpKind::kGroupNorm, Device::kHost,
+                [](const OpSpec&) { return MakeHostGroupNorm(); });
+  lib->Register(OpKind::kDepthwiseConv1d, Device::kHost,
+                [](const OpSpec&) { return MakeHostDepthwiseConv1d(); });
+  lib->Register(OpKind::kGatedRmsNorm, Device::kHost,
+                [](const OpSpec&) { return MakeHostGatedRmsNorm(); });
+  lib->Register(OpKind::kAdaLnModulate, Device::kHost,
+                [](const OpSpec&) { return MakeHostAdaLnModulate(); });
+  lib->Register(OpKind::kGeGlu, Device::kHost,
+                [](const OpSpec&) { return MakeHostGeGlu(); });
+  lib->Register(OpKind::kSnake, Device::kHost,
+                [](const OpSpec&) { return MakeHostSnake(); });
+  lib->Register(OpKind::kConv, Device::kHost,
+                [](const OpSpec&) { return MakeHostConv2d(); });
+  lib->Register(OpKind::kConv, Device::kNpu,
+                [](const OpSpec& sp) -> std::unique_ptr<INpuOp> {
+                  if (sp.Attr("groups", 1) != 1)
+                    return nullptr;  // depthwise stays on the host
+                  return MakeNpuConv2dOp();
+                });
+  lib->Register(OpKind::kConvTranspose, Device::kHost,
+                [](const OpSpec&) { return MakeHostConvTranspose2d(); });
+  for (const OpKind k : {OpKind::kRelu, OpKind::kSilu, OpKind::kSigmoid})
+    lib->Register(k, Device::kHost,
+                  [k](const OpSpec&) { return MakeHostActivation(k); });
+  lib->Register(OpKind::kScale, Device::kHost,
+                [](const OpSpec&) { return MakeHostScale(); });
+  lib->Register(OpKind::kAffine, Device::kHost,
+                [](const OpSpec&) { return MakeHostAffine(); });
+  lib->Register(OpKind::kMaxPool2d, Device::kHost,
+                [](const OpSpec&) { return MakeHostMaxPool2d(); });
+  lib->Register(OpKind::kUpsample, Device::kHost,
+                [](const OpSpec&) { return MakeHostUpsample(); });
+  lib->Register(OpKind::kConcat, Device::kHost,
+                [](const OpSpec&) { return MakeHostConcat(); });
+  lib->Register(OpKind::kResidual, Device::kHost,
+                [](const OpSpec&) { return MakeHostResidual(); });
+  lib->Register(OpKind::kAttention, Device::kNpu,
+                [](const OpSpec& sp) -> std::unique_ptr<INpuOp> {
+                  const double heads = sp.Attr("heads");
+                  const double hd = sp.Attr("head_dim");
+                  const bool gqa = sp.Attr("kv_heads", heads) != heads;
+                  // d=64: bidirectional multi-head; d=128: causal
+                  // (grouped-query allowed) or bidirectional multi-head, when
+                  // bundles exist
+                  if (hd != 64.0 && hd != 128.0)
+                    return nullptr;
+                  if (hd == 64.0 && (sp.Attr("causal") != 0.0 || gqa))
+                    return nullptr;
+                  if (hd == 128.0 && sp.Attr("causal") == 0.0 && gqa)
+                    return nullptr;
+                  if (sp.Attr("max_context") != 0.0)
+                    return MakeNpuCachedAttentionOp();
+                  return MakeNpuAttentionOp();
+                });
+  lib->Register(OpKind::kAttention, Device::kHost,
+                [](const OpSpec&) { return MakeHostAttention(); });
+  lib->Register(OpKind::kPool, Device::kNpu,
+                [](const OpSpec& sp) -> std::unique_ptr<INpuOp> {
+                  const int mode = static_cast<int>(sp.Attr("mode"));
+                  if (mode == 1)
+                    return MakeNpuMeanPoolBoundary();
+                  if (mode == 3)
+                    return MakeNpuLastRowOp();
+                  if (mode == 4)
+                    return MakeNpuRowPoolBoundary(false, true);
+                  return MakeNpuRowPoolBoundary(mode == 2);
+                });
+  lib->Register(OpKind::kPool, Device::kHost,
+                [](const OpSpec&) { return MakeHostPool(); });
+}
 
 }  // namespace mbufo::core::npu::engine

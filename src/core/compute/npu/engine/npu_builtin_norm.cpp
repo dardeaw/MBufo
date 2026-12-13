@@ -1,3 +1,28 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <mutex>
+#include <vector>
+
+#include "src/core/compute/gelu/gelu.hpp"
+#include "src/core/compute/layernorm/layernorm.hpp"
+#include "src/core/compute/npu/engine/npu_builtin_ops_internal.hpp"
+#include "src/core/compute/npu/npu_conv2d.hpp"
+#include "src/core/compute/npu/npu_host_act.hpp"
+#include "src/core/compute/npu/npu_host_adaln.hpp"
+#include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_conv1d.hpp"
+#include "src/core/compute/npu/npu_host_conv2d.hpp"
+#include "src/core/compute/npu/npu_host_norm.hpp"
+#include "src/core/compute/npu/npu_op_graph.hpp"
+#include "src/core/pooling_norm.hpp"
+
+namespace mbufo::core::npu::engine {
+namespace {
 
 /// out = x / sqrt(mean(x^2) + 1e-6) * weight for a 1024-wide row (vendor
 /// kernel).
@@ -31,8 +56,7 @@ public:
     const auto a = std::static_pointer_cast<NpuDeviceMatrix>(x->device);
     auto c = rt_->Acquire(x->rows, width_, e);
     double ms = 0;
-    if (c == nullptr ||
-        !rt_->gemm()->RmsNorm(*a, w_, c.get(), &ms, e, width_))
+    if (c == nullptr || !rt_->gemm()->RmsNorm(*a, w_, c.get(), &ms, e, width_))
       return false;
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
     o->rows = x->rows;
@@ -193,3 +217,19 @@ private:
   std::size_t hd_{0};
 };
 
+}  // namespace
+
+std::unique_ptr<INpuOp> MakeNpuRmsNormOp() {
+  return std::make_unique<NpuRmsNormOp>();
+}
+std::unique_ptr<INpuOp> MakeNpuQkNormOp() {
+  return std::make_unique<NpuQkNormOp>();
+}
+std::unique_ptr<INpuOp> MakeNpuSwiGluOp() {
+  return std::make_unique<NpuSwiGluOp>();
+}
+std::unique_ptr<INpuOp> MakeNpuRopeOp() {
+  return std::make_unique<NpuRopeOp>();
+}
+
+}  // namespace mbufo::core::npu::engine
