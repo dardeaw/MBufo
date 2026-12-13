@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/core/compute/device_math.cuh"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
 
 namespace mbufo::models::qwen38_flash_next::rocm {
@@ -284,6 +285,49 @@ __device__ __forceinline__ v16h LoadFrag(const __half* p) {
   cvt.u[0] = *reinterpret_cast<const uint4*>(p);
   cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
   return cvt.f;
+}
+
+/// W8A8 tail GEMM width bound shared by the moe kernels and the
+/// executor launcher path.
+constexpr std::size_t kW8A8TailMaxK = 10240;
+
+__device__ __forceinline__ std::uint32_t SwapHalves(std::uint32_t v) {
+  std::uint32_t old;
+  asm("" : "=v"(old));
+  return static_cast<std::uint32_t>(
+      __builtin_amdgcn_permlanex16(static_cast<int>(old), static_cast<int>(v),
+                                   0x76543210, 0xfedcba98, false, false));
+}
+
+struct Q8_0Block {
+  __half d;
+  std::int8_t qs[32];
+};
+
+/// W8A8 tail token bound shared by the moe kernels and the executor
+/// launcher path.
+constexpr std::size_t kW8A8TailMaxTokens = 16;
+
+__device__ __forceinline__ float HcScaledSilu(float value) {
+  float scaled = value * 0.25F;
+  asm volatile("" : "+v"(scaled));
+  float result = SiluF(scaled);
+  asm volatile("" : "+v"(result));
+  return result;
+}
+
+constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
+
+__device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
+                                              __half2 magic, __half2 scale2,
+                                              __half2 bias2, __half2& lo,
+                                              __half2& hi) {
+  const std::uint32_t p0 =
+      __builtin_amdgcn_perm(codes, kHalfMagic, 0x01050004U);
+  const std::uint32_t p1 =
+      __builtin_amdgcn_perm(codes, kHalfMagic, 0x03070206U);
+  lo = __hfma2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2, bias2);
+  hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 }
 
 }  // namespace mbufo::models::qwen38_flash_next::rocm

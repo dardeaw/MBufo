@@ -1,3 +1,20 @@
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <hipcub/block/block_radix_sort.hpp>
+
+#include "src/core/compute/device_math.cuh"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels_common.hpp"
+#include "src/models/qwen38_flash_next/mtp_sampling.hpp"
+
+namespace mbufo::models::qwen38_flash_next::rocm {
+namespace {
+
 template<unsigned MaxExperts>
 __global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
                                  std::int32_t* ids, float* weights,
@@ -1697,14 +1714,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 //                  [16 fp32 token scales    ]   offset 512
 //
 // with tt = token / 16 and kb the 32-element K block, 576 bytes per tile.
-struct Q8_0Block {
-  __half d;
-  std::int8_t qs[32];
-};
 static_assert(sizeof(Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
 /// W8A8TailKernel limits: tokens past the last full tile and K width.
-constexpr std::size_t kW8A8TailMaxTokens = 16;
-constexpr std::size_t kW8A8TailMaxK = 10240;
 
 /// Four elements per lane, eight lanes per 32-wide K block, four blocks per
 /// wave: per-block absmax scale, four codes stored as one word straight
@@ -1787,13 +1798,6 @@ __global__ void QuantizeQ8TiledKernel(const float* __restrict__ x,
 
 // Preserve the separate scale/SiLU kernel's F32 intermediates before narrowing.
 // Without these compiler boundaries, fused F16 output can round differently.
-__device__ __forceinline__ float HcScaledSilu(float value) {
-  float scaled = value * 0.25F;
-  asm volatile("" : "+v"(scaled));
-  float result = SiluF(scaled);
-  asm volatile("" : "+v"(result));
-  return result;
-}
 
 /// Mixed-batch varlen twin of WmmaCausalAttentionKernel (dense only).
 /// Each block serves ONE MixedBlk: rows from a single session packed into Q.
@@ -2956,7 +2960,6 @@ static_assert(sizeof(Q4_1Block) == 20, "block_q4_1 must be 20 bytes");
 // compact rows [pad_bounds[e] + j*BN, +BN) and scatters them to
 // out[rows_out[c]][row] (F32, or F16 with the SwiGLU applied when `out_half`
 // is given: the up projection then writes the down projection's input).
-constexpr std::uint32_t kHalfMagic = 0x64646464U;  // 1024.0 high bytes
 
 /// block_q5_K: the Q4_K header, 32 high-bit bytes (bit s of byte j is the
 /// fifth bit of element j of K block s), then the Q4_K nibble layout.
@@ -2991,17 +2994,6 @@ __device__ __forceinline__ std::uint32_t SpreadHighBits(std::uint32_t bits) {
 
 /// Four halves from four code bytes: 1024 + q as F16, minus `magic` (1024,
 /// or 1152 for a signed byte carried as q + 128), then the affine.
-__device__ __forceinline__ void CodesToHalves(std::uint32_t codes,
-                                              __half2 magic, __half2 scale2,
-                                              __half2 bias2, __half2& lo,
-                                              __half2& hi) {
-  const std::uint32_t p0 =
-      __builtin_amdgcn_perm(codes, kHalfMagic, 0x01050004U);
-  const std::uint32_t p1 =
-      __builtin_amdgcn_perm(codes, kHalfMagic, 0x03070206U);
-  lo = __hfma2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2, bias2);
-  hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
-}
 
 // ROCmFP4-FAST: 16-entry E2M1-derived codebook {0,1,2,3,4,6,8,10,0,-1,...}
 // with one unsigned E4M3 scale per 32-value block. The routed F16 path expands
@@ -3823,3 +3815,1100 @@ __global__ void RoutedScatterKernel(const std::int32_t* __restrict__ ids,
   rows_token[c] = static_cast<std::int32_t>(slot / k);
   rows_slot[c] = static_cast<std::int32_t>(slot);
 }
+
+// grid (ceil(m / 128), tiles): `tiles[y]` is expert | (128-token tile << 16).
+template<WeightType kType>
+__launch_bounds__(256) __global__
+    void RoutedDownF16Kernel(const void* __restrict__ w,
+                             const __half* __restrict__ x,
+                             const std::int32_t* __restrict__ tiles,
+                             const std::int32_t* __restrict__ pad_bounds,
+                             const std::int32_t* __restrict__ rows_in,
+                             const std::int32_t* __restrict__ rows_out,
+                             __half* __restrict__ out, std::size_t m,
+                             std::size_t k) {
+  constexpr int BN = 128;
+  constexpr int BK = 2;  // K32 blocks per stage
+  constexpr int kTokTiles = BN / 16;
+  constexpr bool kQ5 = kType == WeightType::kQ5_1;
+  // Q5_K: 256-element superblocks (header, high bits, codes), decoded per
+  // K32 block as RoutedF16GEMMKernel does.
+  constexpr bool kQ5K = kType == WeightType::kQ5_K;
+  constexpr bool kQ6K = kType == WeightType::kQ6_K;
+  constexpr int kBlockBytes = kQ5 ? 24 : 34;
+  // Activation stage: [kb][16-element quarter][token][16 B], as in
+  // RoutedF16GEMMKernel, one padding slot per quarter plane.
+  constexpr int kActStride = BN + 1;
+  constexpr int kActBytes = BK * 4 * kActStride * 16;
+  // Epilogue: half the tile's F16 results at a time, rows padded to keep
+  // 16-byte alignment and spread the 2-byte writes across banks.
+  constexpr int kOutStride = 128 + 8;
+  constexpr int kEpiTokens = 64;
+  constexpr int kEpiBytes = kEpiTokens * kOutStride * 2;
+  constexpr int kLdsBytes = kActBytes > kEpiBytes ? kActBytes : kEpiBytes;
+  __shared__ __attribute__((aligned(16))) std::uint8_t lds[kLdsBytes];
+  auto* s_act = reinterpret_cast<uint4*>(lds);
+
+  const std::int32_t tile = tiles[blockIdx.y];
+  const int expert = tile & 0xFFFF;
+  const int t_local = (tile >> 16) * BN;
+  const int bucket_begin = pad_bounds[expert];
+  const int bucket_rows = pad_bounds[expert + 1] - bucket_begin;
+  const int live_tok_tiles =
+      std::min(kTokTiles, (bucket_rows - t_local + 15) / 16);
+  const int num_kb = static_cast<int>(k / 32);
+  const int m_i = static_cast<int>(m);
+  const std::size_t row_bytes = kQ6K   ? (k / 256) * kQ6KBlockBytes
+                                : kQ5K ? (k / 256) * kQ5KBlockBytes
+                                       : (k / 32) * kBlockBytes;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int sub_lane = lane_id & 15;
+  const int half_id = lane_id >> 4;
+  const int r_block = static_cast<int>(blockIdx.x) * 128;
+  // The K16 half this lane decodes: lo where the WMMA reads A, hi in the
+  // partner lane.
+  const int f_c = half_id ^ (sub_lane & 1);
+  const int row = r_block + (wave_id * 16) + sub_lane;
+  const bool row_live = row < m_i;
+  const std::uint8_t* w_row =
+      static_cast<const std::uint8_t*>(w) +
+      (static_cast<std::size_t>(expert) * m +
+       static_cast<std::size_t>(row_live ? row : m_i - 1)) *
+          row_bytes;
+
+  // Activation fetch: BN tokens x (BK * 64) bytes per stage in 16-byte
+  // chunks, eight per token; four per thread.
+  constexpr int kActFetch = BN * BK * 4 / 256;
+  const __half* a_src[kActFetch];
+  int a_slot[kActFetch];
+#pragma unroll
+  for (int i = 0; i < kActFetch; ++i) {
+    const int chunk = tid + (i * 256);
+    const int t = chunk / (BK * 4);
+    const int sub = chunk % (BK * 4);
+    const int c_row = t_local + t;
+    const std::int32_t src =
+        c_row < bucket_rows ? rows_in[bucket_begin + c_row] : -1;
+    a_src[i] = src >= 0 ? x + (static_cast<std::size_t>(src) * k) + (sub * 8)
+                        : nullptr;
+    a_slot[i] = (sub * kActStride) + t;
+  }
+
+  // Raw weights (scale word and 16 code bytes per K32 block) in two sets:
+  // a stage computes from one while the next stage loads into the other.
+  // Activations pass through registers into LDS before each stage.
+  uint4 w_codes[2][BK];
+  std::uint32_t w_head[2][BK];  ///< Q8_0: d; Q5_1: d | m; Q5_K: scale | bias
+  std::uint32_t w_high[2][BK];  ///< Q5_1: the block's high-bit word; Q5_K:
+                                ///< this lane's half, as Q5_1's half
+  // Padding tokens keep whatever their slots held: their columns are never
+  // stored, and WMMA columns do not mix.
+  uint4 a_data[kActFetch];
+#pragma unroll
+  for (int i = 0; i < kActFetch; ++i)
+    a_data[i] = make_uint4(0u, 0u, 0u, 0u);
+  const auto fetch_stage = [&]<int S>(int kb0) {
+#pragma unroll
+    for (int b = 0; b < BK; ++b) {
+      if constexpr (kQ6K) {
+        const int kb = kb0 + b;
+        const int sb32 = kb % 8;
+        const int half = sb32 >> 2;
+        const int seg = sb32 & 3;
+        const std::uint8_t* sb =
+            w_row + static_cast<std::size_t>(kb / 8) * kQ6KBlockBytes;
+        const std::uint8_t* ql_ptr =
+            sb + (half * 64) + ((seg & 1) * 32) + (f_c * 16);
+        const std::uint8_t* qh_ptr = sb + 128 + (half * 32) + (f_c * 16);
+        uint4 ql_v;
+        uint4 qh_v;
+        __builtin_memcpy(&ql_v, ql_ptr, 16);
+        __builtin_memcpy(&qh_v, qh_ptr, 16);
+        const unsigned nib_shift = (seg & 2) ? 4U : 0U;
+        const unsigned qh_shift = static_cast<unsigned>(seg) * 2U;
+        const std::uint32_t ql_w[4] = {ql_v.x, ql_v.y, ql_v.z, ql_v.w};
+        const std::uint32_t qh_w[4] = {qh_v.x, qh_v.y, qh_v.z, qh_v.w};
+        std::uint32_t c_w[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const std::uint32_t lo4 = (ql_w[i] >> nib_shift) & 0x0F0F0F0FU;
+          const std::uint32_t hi2 = ((qh_w[i] >> qh_shift) & 0x03030303U) << 4U;
+          c_w[i] = lo4 | hi2;
+        }
+        w_codes[S][b] = make_uint4(c_w[0], c_w[1], c_w[2], c_w[3]);
+        std::uint16_t d_bits = 0;
+        __builtin_memcpy(&d_bits, sb + 208, 2);
+        const __half d_h = __builtin_bit_cast(__half, d_bits);
+        const int sc_i8 = static_cast<const std::int8_t*>(
+            static_cast<const void*>(sb + 192))[half * 8 + seg * 2 + f_c];
+        const float scale =
+            row_live ? __half2float(d_h) * static_cast<float>(sc_i8) : 0.0F;
+        w_head[S][b] =
+            __builtin_bit_cast(std::uint32_t, __floats2half2_rn(scale, 0.0F));
+        continue;
+      }
+      if constexpr (kQ5K) {
+        // Superblock: d, dmin, 12 scale/min bytes | 32 high-bit bytes |
+        // 128 code bytes, two K32 blocks per 32 bytes (low, high nibbles).
+        const int kb = kb0 + b;
+        const int sb32 = kb % 8;
+        const auto* sb = reinterpret_cast<const uint4*>(
+            w_row + static_cast<std::size_t>(kb / 8) * kQ5KBlockBytes);
+        const uint4 h = sb[0];
+        const uint4 qh = sb[1 + f_c];
+        const uint4 codes = sb[3 + (sb32 / 2) * 2 + f_c];
+        const unsigned shift = 8U * (static_cast<unsigned>(sb32) & 3U);
+        const std::uint32_t scale_byte = h.y >> shift;
+        const std::uint32_t min_byte = h.z >> shift;
+        std::uint32_t sc;
+        std::uint32_t mn;
+        if (sb32 < 4) {
+          sc = scale_byte & 0x3FU;
+          mn = min_byte & 0x3FU;
+        } else {
+          const std::uint32_t packed = h.w >> shift;
+          sc = (packed & 0x0FU) | ((scale_byte & 0xC0U) >> 2U);
+          mn = ((packed >> 4U) & 0x0FU) | ((min_byte & 0xC0U) >> 2U);
+        }
+        const __half2 dm = __builtin_bit_cast(__half2, h.x);
+        const float scale =
+            row_live ? __low2float(dm) * static_cast<float>(sc) : 0.0F;
+        const float offset =
+            row_live ? __high2float(dm) * static_cast<float>(mn) : 0.0F;
+        w_head[S][b] = __builtin_bit_cast(std::uint32_t,
+                                          __floats2half2_rn(scale, -offset));
+        const std::uint32_t qhw[4] = {qh.x, qh.y, qh.z, qh.w};
+        std::uint32_t high = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          high |= GatherBit(qhw[i], sb32) << (4 * i);
+        // Nibble select folded in: codes keep only this block's nibbles.
+        const unsigned nib_shift = 4U * (static_cast<unsigned>(sb32) & 1U);
+        w_high[S][b] = high;
+        w_codes[S][b] = make_uint4((codes.x >> nib_shift) & 0x0F0F0F0FU,
+                                   (codes.y >> nib_shift) & 0x0F0F0F0FU,
+                                   (codes.z >> nib_shift) & 0x0F0F0F0FU,
+                                   (codes.w >> nib_shift) & 0x0F0F0F0FU);
+        continue;
+      }
+      const std::uint8_t* blk = w_row + ((kb0 + b) * kBlockBytes);
+      if constexpr (kQ5) {
+        const uint2 head = *reinterpret_cast<const uint2*>(blk);
+        w_head[S][b] = head.x;
+        w_high[S][b] = head.y;
+        w_codes[S][b] = *reinterpret_cast<const uint4*>(blk + 8);
+      } else {
+        w_head[S][b] = *reinterpret_cast<const std::uint16_t*>(blk);
+        __builtin_memcpy(&w_codes[S][b], blk + 2 + (16 * f_c), 16);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kActFetch; ++i) {
+      if (a_src[i] != nullptr)
+        a_data[i] = *reinterpret_cast<const uint4*>(a_src[i] + (kb0 * 32));
+    }
+  };
+
+  v8f acc[kTokTiles];
+#pragma unroll
+  for (int j = 0; j < kTokTiles; ++j)
+    acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+
+  constexpr float kMagic =
+      kQ6K ? -1056.0F : (kQ5 || kQ5K ? -1024.0F : -1152.0F);
+  const __half2 magic = __floats2half2_rn(kMagic, kMagic);
+  const auto compute_stage = [&]<int S>() {
+#pragma unroll
+    for (int kb = 0; kb < BK; ++kb) {
+      // This lane's K16 half of the row's block, as RoutedF16GEMMKernel
+      // forms it: (scale, bias) = (d, 0) for Q8_0, (d, m) for Q5_1.
+      const std::uint32_t scale_bias =
+          kQ5 || kQ5K || kQ6K ? w_head[S][kb] : (row_live ? w_head[S][kb] : 0U);
+      const __half2 sb = __builtin_bit_cast(__half2, scale_bias);
+      const __half2 scale2 = __low2half2(sb);
+      const __half2 bias2 = __high2half2(sb);
+      const uint4 c = w_codes[S][kb];
+      const std::uint32_t words[4] = {c.x, c.y, c.z, c.w};
+      __half2 h[8];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        std::uint32_t nib;
+        if constexpr (kQ5) {
+          nib = ((words[i] >> (4U * f_c)) & 0x0F0F0F0FU) |
+                SpreadHighBits((w_high[S][kb] >> (16 * f_c + 4 * i)) & 0xFU);
+        } else if constexpr (kQ5K) {
+          nib = words[i] | SpreadHighBits((w_high[S][kb] >> (4 * i)) & 0xFU);
+        } else if constexpr (kQ6K) {
+          nib = words[i];
+        } else {
+          nib = words[i] ^ 0x80808080U;
+        }
+        CodesToHalves(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
+      }
+      using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
+      v8u own;
+      __builtin_memcpy(&own, &h[0], 32);
+      v8u peer;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        peer[i] = SwapHalves(own[i]);
+      const v16h a_lo = __builtin_bit_cast(v16h, own);
+      const v16h a_hi = __builtin_bit_cast(v16h, peer);
+#pragma unroll
+      for (int j = 0; j < kTokTiles; ++j) {
+        // One token tile's LDS fragments live at a time (a compiler
+        // barrier only): hoisting all eight spills registers.
+        asm volatile("" ::: "memory");
+        if (j >= live_tok_tiles)
+          continue;
+        const uint4* frag =
+            s_act + ((kb * 4) * kActStride) + (j * 16) + sub_lane;
+        uint4 b[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+          b[q] = frag[q * kActStride];
+        v16h b_lo;
+        v16h b_hi;
+        __builtin_memcpy(&b_lo, &b[0], 32);
+        __builtin_memcpy(&b_hi, &b[2], 32);
+        acc[j] = Wmma(a_lo, b_lo, acc[j]);
+        acc[j] = Wmma(a_hi, b_hi, acc[j]);
+      }
+    }
+  };
+
+  const auto run_stage = [&]<int S>(int kb0) {
+#pragma unroll
+    for (int i = 0; i < kActFetch; ++i)
+      s_act[a_slot[i]] = a_data[i];
+    __syncthreads();
+    if (kb0 + BK < num_kb)
+      fetch_stage.template operator()<1 - S>(kb0 + BK);
+    compute_stage.template operator()<S>();
+    __syncthreads();
+  };
+  fetch_stage.template operator()<0>(0);
+  for (int kb0 = 0; kb0 < num_kb; kb0 += 2 * BK) {
+    run_stage.template operator()<0>(kb0);
+    if (kb0 + BK < num_kb)
+      run_stage.template operator()<1>(kb0 + BK);
+  }
+
+  // Lane (token n, rows 2i + half) holds acc[j][i]: stage F16 values per
+  // half tile, then store each token's 128 rows as 16-byte chunks.
+  __half* scratch = reinterpret_cast<__half*>(lds);
+#pragma unroll
+  for (int part = 0; part < BN / kEpiTokens; ++part) {
+    if (part * (kEpiTokens / 16) >= live_tok_tiles)
+      break;
+    if (part > 0)
+      __syncthreads();
+#pragma unroll
+    for (int jj = 0; jj < kEpiTokens / 16; ++jj) {
+      const int j = part * (kEpiTokens / 16) + jj;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        scratch[((jj * 16) + sub_lane) * kOutStride + (wave_id * 16) + (2 * i) +
+                half_id] = __float2half(acc[j][i]);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int unit = 0; unit < kEpiTokens * 16 / 256; ++unit) {
+      const int flat = (unit * 256) + tid;
+      const int tr = flat / 16;
+      const int chunk = flat % 16;
+      const int t = t_local + (part * kEpiTokens) + tr;
+      const int r = r_block + (chunk * 8);
+      if (t >= bucket_rows || r >= m_i)
+        continue;
+      const std::int32_t dst = rows_out[bucket_begin + t];
+      if (dst < 0)
+        continue;
+      const __half* src = scratch + (tr * kOutStride) + (chunk * 8);
+      __half* o = out + (static_cast<std::size_t>(dst) * m) + r;
+      if (m % 8 == 0) {
+        *reinterpret_cast<uint4*>(o) = *reinterpret_cast<const uint4*>(src);
+      } else {
+        for (int e = 0; e < 8 && r + e < m_i; ++e)
+          o[e] = src[e];
+      }
+    }
+  }
+}
+
+}  // namespace
+
+std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts) {
+  return slots + (n_experts * (kRoutedTileTokens - 1));
+}
+void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
+                   std::int32_t* pad_bounds, std::int32_t* cursors,
+                   std::int32_t* rows_token, std::int32_t* rows_slot,
+                   std::uint32_t n_tokens, std::uint32_t k,
+                   std::uint32_t n_experts, hipStream_t stream) {
+  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
+  hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
+                     counts, pad_bounds, cursors, rows_token, rows_slot,
+                     n_experts);
+  hipLaunchKernelGGL(RoutedScatterKernel, dim3(Blocks(slots)), dim3(kThreads),
+                     0, stream, ids, pad_bounds, cursors, rows_token, rows_slot,
+                     static_cast<std::uint32_t>(slots), k);
+}
+template<int BN>
+bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
+                     const std::int32_t* tiles, std::uint32_t n_tiles,
+                     const std::int32_t* pad_bounds,
+                     const std::int32_t* rows_in, const std::int32_t* rows_out,
+                     const float* swiglu_gate, float* out, __half* out_half,
+                     std::size_t m, std::size_t k, hipStream_t stream) {
+  constexpr int kBM = 128;
+  constexpr int kBK = 2;
+  const dim3 grid(static_cast<unsigned int>((m + kBM - 1) / kBM), n_tiles);
+  switch (type) {
+    case WeightType::kQ4_K:
+      if constexpr (BN > 48) {
+        return false;
+      } else {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<WeightType::kQ4_K, kBM, BN, kBK>), grid,
+            dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+            rows_out, swiglu_gate, out, out_half, m, k, nullptr);
+        return true;
+      }
+    case WeightType::kQ5_1:
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_1, kBM, BN, kBK>),
+                         grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
+                         out_half, m, k, nullptr);
+      return true;
+    case WeightType::kQ8_0:
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ8_0, kBM, BN, kBK>),
+                         grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
+                         out_half, m, k, nullptr);
+      return true;
+    case WeightType::kQ4_0:
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_0, kBM, BN, kBK>),
+                         grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, rows_in, rows_out, swiglu_gate, out,
+                         out_half, m, k, nullptr);
+      return true;
+    case WeightType::kQ4_0_ROCMFP4_FAST:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0_ROCMFP4_FAST, kBM, BN, kBK>),
+          grid, dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+          rows_out, swiglu_gate, out, out_half, m, k, nullptr);
+      return true;
+    case WeightType::kMXFP4:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kMXFP4, kBM, BN, kBK>), grid,
+          dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in, rows_out,
+          swiglu_gate, out, out_half, m, k, nullptr);
+      return true;
+    case WeightType::kQ5_K:
+      if constexpr (BN > 48) {
+        return false;
+      } else {
+        hipLaunchKernelGGL(
+            (RoutedF16GEMMKernel<WeightType::kQ5_K, kBM, BN, kBK>), grid,
+            dim3(kThreads), 0, stream, w, x, tiles, pad_bounds, rows_in,
+            rows_out, swiglu_gate, out, out_half, m, k, nullptr);
+        return true;
+      }
+    default:
+      return false;
+  }
+}
+bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
+                   const std::int32_t* tiles, std::uint32_t n_tiles,
+                   std::uint32_t tile_rows, const std::int32_t* pad_bounds,
+                   const std::int32_t* rows_in, const std::int32_t* rows_out,
+                   const float* swiglu_gate, float* out, __half* out_half,
+                   std::size_t m, std::size_t k, hipStream_t stream) {
+  const std::size_t block_elems =
+      (type == WeightType::kQ4_K || type == WeightType::kQ5_K ||
+       type == WeightType::kQ6_K)
+          ? 256
+          : 64;
+  if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
+      (out_half == nullptr) == (out == nullptr)) {
+    return false;
+  }
+  switch (tile_rows) {
+    case 16:
+      return LaunchRoutedF16<16>(w, type, x, tiles, n_tiles, pad_bounds,
+                                 rows_in, rows_out, swiglu_gate, out, out_half,
+                                 m, k, stream);
+    case 48:
+      return LaunchRoutedF16<48>(w, type, x, tiles, n_tiles, pad_bounds,
+                                 rows_in, rows_out, swiglu_gate, out, out_half,
+                                 m, k, stream);
+    case 64:
+      return LaunchRoutedF16<64>(w, type, x, tiles, n_tiles, pad_bounds,
+                                 rows_in, rows_out, swiglu_gate, out, out_half,
+                                 m, k, stream);
+    case 128: {
+      if (out_half == nullptr || swiglu_gate != nullptr)
+        return false;
+      const dim3 grid(static_cast<unsigned int>((m + 127) / 128), n_tiles);
+      const auto kernel =
+          type == WeightType::kQ5_1   ? RoutedDownF16Kernel<WeightType::kQ5_1>
+          : type == WeightType::kQ8_0 ? RoutedDownF16Kernel<WeightType::kQ8_0>
+          : type == WeightType::kQ5_K ? RoutedDownF16Kernel<WeightType::kQ5_K>
+          : type == WeightType::kQ6_K ? RoutedDownF16Kernel<WeightType::kQ6_K>
+                                      : nullptr;
+      if (kernel == nullptr)
+        return false;
+      hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, rows_in, rows_out, out_half, m, k);
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
+                        const __half* x, const std::int32_t* tiles,
+                        std::uint32_t n_tiles, const std::int32_t* pad_bounds,
+                        const std::int32_t* rows_in,
+                        const std::int32_t* rows_out, __half* out,
+                        std::size_t m, std::size_t k, hipStream_t stream) {
+  // 128-token tiles decode each expert's weights once per wide bucket; in
+  // prefill they also beat narrower tiles on short buckets.
+  constexpr int BN = 128;
+  if (m == 0 || k == 0 || k % 256 != 0 || n_tiles == 0 || out == nullptr) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>((m + 63) / 64), n_tiles);
+  switch (type) {
+    case WeightType::kQ4_0:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_0, 128, BN, 2, true>), grid,
+          dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up);
+      return true;
+    case WeightType::kQ4_K:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ4_K, 128, BN, 2, true>), grid,
+          dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up);
+      return true;
+    case WeightType::kQ5_K:
+      hipLaunchKernelGGL(
+          (RoutedF16GEMMKernel<WeightType::kQ5_K, 128, BN, 2, true>), grid,
+          dim3(kThreads), 0, stream, gate, x, tiles, pad_bounds, rows_in,
+          rows_out, nullptr, nullptr, out, m, k, up);
+      return true;
+    default:
+      return false;
+  }
+}
+__global__ void RequantQ8ToQ4_1Kernel(const Q8_0Block* __restrict__ src,
+                                      Q4_1Block* __restrict__ dst,
+                                      std::size_t blocks) {
+  const std::size_t b = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (b >= blocks) {
+    return;
+  }
+  const Q8_0Block in = src[b];
+  const float scale = __half2float(in.d);
+  float x[32];
+  float lo = INFINITY;
+  float hi = -INFINITY;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    x[j] = scale * static_cast<float>(in.qs[j]);
+    lo = fminf(lo, x[j]);
+    hi = fmaxf(hi, x[j]);
+  }
+  const float d = (hi - lo) / 15.0F;
+  const float inv = d != 0.0F ? 1.0F / d : 0.0F;
+  Q4_1Block out;
+  out.d = __float2half(d);
+  out.m = __float2half(lo);
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const auto q0 = static_cast<std::uint32_t>((x[j] - lo) * inv + 0.5F);
+    const auto q1 = static_cast<std::uint32_t>((x[j + 16] - lo) * inv + 0.5F);
+    out.qs[j] = static_cast<std::uint8_t>((q0 & 0x0FU) | ((q1 & 0x0FU) << 4U));
+  }
+  dst[b] = out;
+}
+bool RequantQ8_0ToQ4_1(const void* src, void* dst, std::size_t blocks,
+                       hipStream_t stream) {
+  if (blocks == 0) {
+    return false;
+  }
+  hipLaunchKernelGGL(
+      RequantQ8ToQ4_1Kernel, dim3(Blocks(blocks)), dim3(kThreads), 0, stream,
+      static_cast<const Q8_0Block*>(src), static_cast<Q4_1Block*>(dst), blocks);
+  return hipGetLastError() == hipSuccess;
+}
+__global__ void RequantQ8ToQ5_1Kernel(const Q8_0Block* __restrict__ src,
+                                      Q5_1Block* __restrict__ dst,
+                                      std::size_t blocks) {
+  const std::size_t b = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (b >= blocks) {
+    return;
+  }
+  const Q8_0Block in = src[b];
+  const float scale = __half2float(in.d);
+  float x[32];
+  float lo = INFINITY;
+  float hi = -INFINITY;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    x[j] = scale * static_cast<float>(in.qs[j]);
+    lo = fminf(lo, x[j]);
+    hi = fmaxf(hi, x[j]);
+  }
+  const float d = (hi - lo) / 31.0F;
+  const float inv = d != 0.0F ? 1.0F / d : 0.0F;
+  Q5_1Block out;
+  out.d = __float2half(d);
+  out.m = __float2half(lo);
+  out.qh = 0;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const auto q0 = static_cast<std::uint32_t>((x[j] - lo) * inv + 0.5F);
+    const auto q1 = static_cast<std::uint32_t>((x[j + 16] - lo) * inv + 0.5F);
+    out.qs[j] = static_cast<std::uint8_t>((q0 & 0x0FU) | ((q1 & 0x0FU) << 4U));
+    out.qh |= ((q0 & 0x10U) >> 4U) << j;
+    out.qh |= ((q1 & 0x10U) >> 4U) << (j + 16);
+  }
+  dst[b] = out;
+}
+bool RequantQ8_0ToQ5_1(const void* src, void* dst, std::size_t blocks,
+                       hipStream_t stream) {
+  if (blocks == 0) {
+    return false;
+  }
+  hipLaunchKernelGGL(
+      RequantQ8ToQ5_1Kernel, dim3(Blocks(blocks)), dim3(kThreads), 0, stream,
+      static_cast<const Q8_0Block*>(src), static_cast<Q5_1Block*>(dst), blocks);
+  return hipGetLastError() == hipSuccess;
+}
+__global__ void ExpertCountsKernel(const std::int32_t* ids,
+                                   std::uint32_t* counts, std::size_t slots) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i < slots && ids[i] >= 0) {
+    atomicAdd(counts + ids[i], 1u);
+  }
+}
+void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
+                float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
+                std::uint32_t k, hipStream_t stream) {
+  if (n_experts <= 512) {
+    hipLaunchKernelGGL((RouterTopKKernel<512>), dim3(n_tokens), dim3(kThreads),
+                       0, stream, logits, stride, ids, weights, n_experts, k);
+  } else {
+    hipLaunchKernelGGL((RouterTopKKernel<1024>), dim3(n_tokens), dim3(kThreads),
+                       0, stream, logits, stride, ids, weights, n_experts, k);
+  }
+}
+
+/// Tokens [first, batch) of a W8A8 GEMM with W8A8BlockedWmmaGEMMKernel's
+/// arithmetic, one wave per output: lanes form the exact integer dot and
+/// dx * c of every 32-wide K block, then the K blocks' FMAs run in order
+/// through lane reads. A few tokens past the last full 128-token tile
+/// otherwise cost the tiled kernel a second wave of blocks.
+template<bool kHcDown>
+__launch_bounds__(256) __global__ void W8A8TailKernel(
+    const void* __restrict__ w, const void* __restrict__ x_blocks,
+    std::conditional_t<kHcDown, __half, float>* __restrict__ y,
+    std::size_t first, std::size_t m, std::size_t k) {
+  constexpr int kMaxSteps = kW8A8TailMaxK / 32 / 32;
+  const std::size_t row =
+      (static_cast<std::size_t>(blockIdx.x) * 8) + (threadIdx.x >> 5u);
+  const std::size_t tok = first + blockIdx.y;
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  if (row >= m) {
+    return;
+  }
+  const int num_kb = static_cast<int>(k / 32);
+  const auto* w_row = static_cast<const Q8_0Block*>(w) + (row * num_kb);
+  const std::size_t tl = tok % kQ8ActTileTokens;
+  float t[kMaxSteps];
+  float dw[kMaxSteps];
+#pragma unroll
+  for (int s = 0; s < kMaxSteps; ++s) {
+    const int kb = (s * 32) + lane;
+    t[s] = 0.0F;
+    dw[s] = 0.0F;
+    if (kb < num_kb) {
+      const Q8_0Block& blk = w_row[kb];
+      int qs[8];
+      __builtin_memcpy(qs, blk.qs, sizeof(qs));
+      const auto* tile =
+          static_cast<const std::int8_t*>(x_blocks) +
+          ((((tok / kQ8ActTileTokens) * num_kb) + kb) * kQ8ActTileBytes);
+      const auto lo = *reinterpret_cast<const int4*>(tile + (tl * 16));
+      const auto hi = *reinterpret_cast<const int4*>(tile + 256 + (tl * 16));
+      const int xs[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+      int c = 0;
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        c = __builtin_amdgcn_sudot4(true, qs[q], true, xs[q], c, false);
+      }
+      const float dx = *reinterpret_cast<const float*>(
+          tile + kQ8ActScaleOffset + (tl * sizeof(float)));
+      t[s] = __fmul_rn(dx, static_cast<float>(c));
+      dw[s] = __half2float(blk.d);
+    }
+  }
+  float acc = Materialize(0.0F);
+#pragma unroll
+  for (int s = 0; s < kMaxSteps; ++s) {
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+      if ((s * 32) + l < num_kb) {
+        const float ts = __builtin_bit_cast(
+            float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, t[s]), l));
+        const float ws = __builtin_bit_cast(
+            float,
+            __builtin_amdgcn_readlane(__builtin_bit_cast(int, dw[s]), l));
+        acc = __fmaf_rn(ts, ws, acc);
+      }
+    }
+  }
+  if (lane == 0) {
+    if constexpr (kHcDown) {
+      y[(tok * m) + row] = __float2half_rn(HcScaledSilu(acc));
+    } else {
+      y[(tok * m) + row] = acc;
+    }
+  }
+}
+std::size_t W8A8TailSplit(std::size_t batch, std::size_t k) {
+  const std::size_t tail = batch % 128;
+  return batch > 128 && tail != 0 && tail <= kW8A8TailMaxTokens &&
+                 k <= kW8A8TailMaxK
+             ? batch - tail
+             : batch;
+}
+template<bool kHcDown>
+void LaunchW8A8Tail(const void* w, const void* x_tiled,
+                    std::conditional_t<kHcDown, __half, float>* out,
+                    std::size_t first, std::size_t batch, std::size_t m,
+                    std::size_t k, hipStream_t stream) {
+  if (first < batch) {
+    hipLaunchKernelGGL(W8A8TailKernel<kHcDown>,
+                       dim3(static_cast<unsigned>((m + 7) / 8),
+                            static_cast<unsigned>(batch - first)),
+                       dim3(kThreads), 0, stream, w, x_tiled, out, first, m, k);
+  }
+}
+bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
+                   std::uint32_t n_tokens, hipStream_t stream,
+                   std::uint32_t rank, std::uint32_t hc_dim) {
+  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
+      rank == 0 || rank % 64 != 0 || hc_dim == 0 || hc_dim % 32 != 0)
+    return false;
+  const std::size_t tiled = W8A8TailSplit(n_tokens, hc_dim);
+  hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true>),
+                     dim3((tiled + 127) / 128, rank / 64), dim3(kThreads), 0,
+                     stream, w, x_tiled, out, tiled, rank, hc_dim);
+  LaunchW8A8Tail<true>(w, x_tiled, out, tiled, n_tokens, rank, hc_dim, stream);
+  return true;
+}
+bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
+              std::size_t m, std::size_t k, hipStream_t stream) {
+  if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
+    return false;
+  }
+  // Qwen's wave64 matrix kernel with four row groups improves the model's
+  // large output projections while preserving every K32 accumulator update.
+  if (batch >= 1024 && m == 2560 && k == 6144) {
+    W8A8GemmWave64(w, x_tiled, out, batch, m, k, stream);
+    return true;
+  }
+  // A 128-token macro tile is the throughput configuration; short chunks
+  // would leave most of it idle and take the 64-token variant. A narrow
+  // projection (the 320-row mixer down over K = 10240) gets 64-row tiles so
+  // it still fills the device.
+  constexpr int kBM = 128;
+  if (m <= 512 && batch >= 96) {
+    constexpr int kBN = 128;
+    constexpr int kNarrowBM = 64;
+    const std::size_t tiled = W8A8TailSplit(batch, k);
+    const dim3 grid(static_cast<unsigned int>((tiled + kBN - 1) / kBN),
+                    static_cast<unsigned int>((m + kNarrowBM - 1) / kNarrowBM));
+    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kNarrowBM, kBN, 4, 2, 4>),
+                       grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled,
+                       m, k);
+    LaunchW8A8Tail<false>(w, x_tiled, out, tiled, batch, m, k, stream);
+  } else if (batch >= 96) {
+    constexpr int kBN = 128;
+    const std::size_t tiled = W8A8TailSplit(batch, k);
+    const dim3 grid(static_cast<unsigned int>((tiled + kBN - 1) / kBN),
+                    static_cast<unsigned int>((m + kBM - 1) / kBM));
+    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2>), grid,
+                       dim3(kThreads), 0, stream, w, x_tiled, out, tiled, m, k);
+    LaunchW8A8Tail<false>(w, x_tiled, out, tiled, batch, m, k, stream);
+  } else {
+    constexpr int kBN = 64;
+    const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
+                    static_cast<unsigned int>((m + kBM - 1) / kBM));
+    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 4, 4, 2>), grid,
+                       dim3(kThreads), 0, stream, w, x_tiled, out, batch, m, k);
+  }
+  return true;
+}
+bool WmmaCausalAttention(const float* q, const float* gate,
+                         const __half* k_cache, const __half* v_cache,
+                         const std::uint32_t* mask, std::uint32_t mask_words,
+                         float* out, std::uint32_t n_tokens,
+                         std::uint32_t start_pos, std::uint32_t heads,
+                         std::uint32_t kv_heads, std::uint32_t d,
+                         std::uint32_t ratio, hipStream_t stream,
+                         bool last_only, std::uint32_t k_block_bytes,
+                         std::uint32_t v_block_bytes, std::uint32_t i8) {
+  if (WmmaCausalAttentionContextLimit(heads, kv_heads, d, ratio) == 0 ||
+      n_tokens == 0) {
+    return false;
+  }
+  // i8 == 2: blocked caches read in place, dequantized to F16 in registers.
+  const bool blk_f16 = i8 == 2;
+  if (blk_f16 && ((k_block_bytes != 34 && k_block_bytes != 18) ||
+                  (v_block_bytes != 34 && v_block_bytes != 18))) {
+    return false;
+  }
+  if (mask != nullptr) {
+    // The kernel's union mask covers the LIVE visible extent; mask_words is
+    // only the row stride and may be wider when the session capacity
+    // exceeds 262,144 tokens.
+    const std::uint64_t live_blocks =
+        (std::uint64_t{start_pos} + n_tokens + kWmmaRatio - 1) / kWmmaRatio;
+    const std::uint64_t live_words = (live_blocks + 31) / 32;
+    if (live_words > kWmmaMaxMaskWords || live_words > mask_words)
+      return false;
+  }
+  const auto launch_for_gqa = [&]<std::uint32_t kGqa>() {
+    if (mask != nullptr) {
+      constexpr std::uint32_t kPackedQueries = 4;
+      const std::uint32_t first_group =
+          last_only ? (n_tokens - 1) / kPackedQueries : 0;
+      const dim3 grid(
+          (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
+          kWmmaKvHeads);
+      if (blk_f16) {
+        hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
+                                                      true, false, true, kGqa>),
+                           grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                           v_cache, mask, mask_words, out, start_pos, n_tokens,
+                           first_group, k_block_bytes, v_block_bytes);
+      } else if (i8) {
+        hipLaunchKernelGGL((WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys,
+                                                      true, true, false, kGqa>),
+                           grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                           v_cache, mask, mask_words, out, start_pos, n_tokens,
+                           first_group, k_block_bytes, v_block_bytes);
+      } else {
+        hipLaunchKernelGGL(
+            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
+                                       false, kGqa>),
+            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+            mask_words, out, start_pos, n_tokens, first_group, 0, 0);
+      }
+      return true;
+    }
+    const std::uint32_t first_group =
+        last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
+    const dim3 grid(
+        (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
+        kWmmaKvHeads * (kGqa / kWmmaHeads));
+    if (blk_f16) {
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
+                                                    false, false, true, kGqa>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first_group, k_block_bytes, v_block_bytes);
+    } else if (i8) {
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
+                                                    false, true, false, kGqa>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first_group, k_block_bytes, v_block_bytes);
+    } else {
+      hipLaunchKernelGGL((WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys,
+                                                    false, false, false, kGqa>),
+                         grid, dim3(kThreads), 0, stream, q, gate, k_cache,
+                         v_cache, mask, mask_words, out, start_pos, n_tokens,
+                         first_group, 0, 0);
+    }
+    return true;
+  };
+  if (heads == 16) {
+    return launch_for_gqa.template operator()<8>();
+  }
+  return launch_for_gqa.template operator()<kWmmaGqa>();
+}
+bool WmmaMixedAttention(const float* q, const float* gate, const MixedBlk* blks,
+                        std::uint32_t n_blks, float* out, std::uint32_t heads,
+                        std::uint32_t kv_heads, std::uint32_t d,
+                        std::uint32_t ratio, std::uint32_t key_block_bytes,
+                        std::uint32_t value_block_bytes, hipStream_t stream,
+                        bool i8) {
+  if (heads != kWmmaQueryHeads || kv_heads != kWmmaKvHeads ||
+      d != kWmmaHeadDim || ratio != kWmmaRatio || n_blks == 0) {
+    return false;
+  }
+  for (std::uint32_t b = 0; b < n_blks; ++b) {
+    if (blks[b].n_rows == 0 || blks[b].n_rows > kWmmaQueryRows ||
+        blks[b].kv_len == 0) {
+      return false;
+    }
+  }
+  const dim3 grid(n_blks, kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
+  if (i8) {
+    hipLaunchKernelGGL(
+        (WmmaMixedAttentionKernel<kWmmaQueryRows, kWmmaKeys, true>), grid,
+        dim3(kThreads), 0, stream, q, gate, blks, nullptr, 0, out, n_blks,
+        key_block_bytes, value_block_bytes, 0);
+  } else {
+    hipLaunchKernelGGL(
+        (WmmaMixedAttentionKernel<kWmmaQueryRows, kWmmaKeys, false>), grid,
+        dim3(kThreads), 0, stream, q, gate, blks, nullptr, 0, out, n_blks,
+        key_block_bytes, value_block_bytes, 0);
+  }
+  return true;
+}
+
+void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
+                  std::uint32_t n_tokens, std::uint32_t n_experts,
+                  std::uint32_t k, hipStream_t stream) {
+  (void)hipMemsetAsync(counts, 0, n_experts * sizeof(std::uint32_t), stream);
+  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
+  hipLaunchKernelGGL(ExpertCountsKernel, dim3(Blocks(slots)), dim3(kThreads), 0,
+                     stream, ids, counts, slots);
+}
+
+void MoeEpilogue(const float* expert_out, const float* weights,
+                 const float* shared, const float* gate,
+                 std::uint32_t gate_stride, float* out, std::uint32_t n_tokens,
+                 std::uint32_t k, std::uint32_t dim, hipStream_t stream) {
+  hipLaunchKernelGGL(MoeEpilogueKernel, dim3(n_tokens, Blocks(dim)),
+                     dim3(kThreads), 0, stream, expert_out, weights, shared,
+                     gate, gate_stride, out, k, dim);
+}
+
+void MoeEpilogueVec4(const float* expert_out, const float* weights,
+                     const float* shared, const float* gate,
+                     std::uint32_t gate_stride, float* out,
+                     std::uint32_t n_tokens, std::uint32_t k, std::uint32_t dim,
+                     hipStream_t stream) {
+  if (dim % 4 != 0) {
+    MoeEpilogue(expert_out, weights, shared, gate, gate_stride, out, n_tokens,
+                k, dim, stream);
+    return;
+  }
+  hipLaunchKernelGGL(MoeEpilogueVec4Kernel<float>,
+                     dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
+                     expert_out, weights, shared, gate, gate_stride, out, k,
+                     dim);
+}
+
+void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
+                        const float* shared, const float* gate,
+                        std::uint32_t gate_stride, float* out,
+                        std::uint32_t n_tokens, std::uint32_t k,
+                        std::uint32_t dim, hipStream_t stream) {
+  hipLaunchKernelGGL(MoeEpilogueVec4Kernel<__half>,
+                     dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
+                     expert_out, weights, shared, gate, gate_stride, out, k,
+                     dim);
+}
+
+void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
+               float* dst, std::uint32_t n_tokens, std::uint32_t width,
+               hipStream_t stream) {
+  const bool aligned = (reinterpret_cast<std::uintptr_t>(base) |
+                        reinterpret_cast<std::uintptr_t>(alt) |
+                        reinterpret_cast<std::uintptr_t>(dst)) %
+                           16 ==
+                       0;
+  if (aligned && width % 4 == 0) {
+    hipLaunchKernelGGL(MtpHiddenVec4Kernel, dim3(n_tokens, Blocks(width / 4)),
+                       dim3(kThreads), 0, stream,
+                       reinterpret_cast<const float4*>(base),
+                       reinterpret_cast<const float4*>(alt), row,
+                       reinterpret_cast<float4*>(dst), width / 4);
+    return;
+  }
+  hipLaunchKernelGGL(MtpHiddenKernel, dim3(n_tokens), dim3(kThreads), 0, stream,
+                     base, alt, row, dst, width);
+}
+
+void MtpAddEmbedding(const float* embedding, float* residual,
+                     std::uint32_t n_tokens, std::uint32_t hidden,
+                     std::uint32_t streams, hipStream_t stream) {
+  const bool aligned = (reinterpret_cast<std::uintptr_t>(embedding) |
+                        reinterpret_cast<std::uintptr_t>(residual)) %
+                           16 ==
+                       0;
+  if (aligned && hidden % 4 == 0) {
+    hipLaunchKernelGGL(
+        MtpAddEmbeddingVec4Kernel, dim3(n_tokens, Blocks(streams * hidden / 4)),
+        dim3(kThreads), 0, stream, reinterpret_cast<const float4*>(embedding),
+        reinterpret_cast<float4*>(residual), hidden / 4, streams);
+    return;
+  }
+  hipLaunchKernelGGL(MtpAddEmbeddingKernel, dim3(n_tokens), dim3(kThreads), 0,
+                     stream, embedding, residual, hidden, streams);
+}
+
+void Argmax(const float* logits, ArgmaxCandidate* scratch, std::int32_t* out,
+            std::uint32_t n_tokens, std::uint32_t vocab, hipStream_t stream) {
+  hipLaunchKernelGGL(ArgmaxPartialKernel, dim3(kArgmaxParts, n_tokens),
+                     dim3(kThreads), 0, stream, logits, scratch, vocab);
+  hipLaunchKernelGGL(ArgmaxFinishKernel, dim3(n_tokens), dim3(kThreads), 0,
+                     stream, logits, scratch, out, vocab);
+}
+
+void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
+                     float repeat, float frequency, float presence,
+                     PenaltyArgmaxCandidate* partial, ArgmaxCandidate* out,
+                     std::uint32_t rows, std::uint32_t vocab,
+                     hipStream_t stream) {
+  if (rows == 0 || rows > 7 || vocab == 0)
+    throw std::invalid_argument("invalid penalty argmax shape");
+  PenaltyArgmaxPartialKernel<<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
+      logits, penalties, repeat, frequency, presence, partial, vocab);
+  PenaltyArgmaxFinishKernel<<<rows, kThreads, 0, stream>>>(logits, partial, out,
+                                                           vocab);
+}
+
+__global__ void MaskDraftLogitsKernel(float* logits, const std::int32_t* table,
+                                      std::uint32_t n) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && table[i] < 0)
+    logits[i] = -INFINITY;
+}
+
+void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,
+                     hipStream_t stream) {
+  hipLaunchKernelGGL(MaskDraftLogitsKernel, dim3(Blocks(n)), dim3(kThreads), 0,
+                     stream, logits, table, n);
+}
+
+__global__ void GatherDraftLogitsKernel(float* logits,
+                                        const std::int32_t* table,
+                                        std::uint32_t prefix, std::uint32_t n) {
+  // One block: every read finishes before any write, so the table rows can
+  // overwrite the logits they are gathered from.
+  const std::uint32_t i = threadIdx.x;
+  float value = -INFINITY;
+  if (i < n && table[i] >= 0)
+    value = logits[table[i]];
+  __syncthreads();
+  if (i < n)
+    logits[prefix + i] = value;
+}
+
+void GatherDraftLogits(float* logits, const std::int32_t* table,
+                       std::uint32_t prefix, std::uint32_t n,
+                       hipStream_t stream) {
+  hipLaunchKernelGGL(GatherDraftLogitsKernel, dim3(1), dim3(n), 0, stream,
+                     logits, table, prefix, n);
+}
+
+__global__ void RemapDraftIdsKernel(std::uint32_t* ids, std::uint32_t n,
+                                    std::uint32_t prefix,
+                                    const std::int32_t* table) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && ids[i] >= prefix)
+    ids[i] = static_cast<std::uint32_t>(table[ids[i] - prefix]);
+}
+
+void RemapDraftIds(std::uint32_t* ids, std::uint32_t n, std::uint32_t prefix,
+                   const std::int32_t* table, hipStream_t stream) {
+  hipLaunchKernelGGL(RemapDraftIdsKernel, dim3(Blocks(n)), dim3(kThreads), 0,
+                     stream, ids, n, prefix, table);
+}
+
+void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,
+                            ArgmaxCandidate* out, std::uint32_t rows,
+                            std::uint32_t vocab, hipStream_t stream) {
+  hipLaunchKernelGGL(GatherArgmaxCandidatesKernel, dim3(Blocks(rows)),
+                     dim3(kThreads), 0, stream, logits, ids, out, rows, vocab);
+}
+
+template<unsigned Keep>
+void SelectMtpCandidates(const float* logits, std::uint32_t* ids,
+                         std::uint32_t* scratch_ids, float* scores,
+                         std::uint32_t vocab, hipStream_t stream) {
+  if (logits == nullptr || ids == nullptr || scratch_ids == nullptr ||
+      vocab == 0) {
+    throw std::invalid_argument("invalid MTP candidate selection");
+  }
+  const auto tiles = [](std::uint32_t n) {
+    return 1U + (n - 1U) / kMtpCandidateTile;
+  };
+  unsigned passes = 1;
+  for (auto size = vocab; size > kMtpCandidateTile; size = tiles(size) * Keep) {
+    ++passes;
+  }
+  // Choose the first buffer so the final pass always lands in `ids`.
+  auto* destination = passes % 2 != 0 ? ids : scratch_ids;
+  const std::uint32_t* source = nullptr;
+  auto size = vocab;
+  for (;;) {
+    const auto blocks = tiles(size);
+    hipLaunchKernelGGL((MtpCandidateTileKernel<Keep>), dim3(blocks),
+                       dim3(kThreads), 0, stream, logits, source, destination,
+                       blocks == 1 ? scores : nullptr, size, vocab);
+    if (blocks == 1) {
+      break;
+    }
+    size = blocks * Keep;
+    source = destination;
+    destination = destination == ids ? scratch_ids : ids;
+  }
+}
+
+std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab) {
+  const auto tiles = (vocab + 1023) / 1024;
+  return (tiles > 2 ? tiles : 2) * kMtpCandidates;
+}
+
+void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
+                            std::uint32_t* ids, std::uint32_t* scratch_ids,
+                            sampling::LogitCandidate* out, std::uint32_t rows,
+                            std::uint32_t vocab, hipStream_t stream) {
+  if (!logits || !ids || !scratch_ids || !out || !vocab || !rows || rows > 7)
+    throw std::invalid_argument("invalid verification candidate shape");
+  const auto stride = MtpCandidateWorkspaceSize(vocab);
+  const auto tiles = [](std::uint32_t n) { return 1U + (n - 1U) / 1024; };
+  auto size = vocab;
+  auto blocks = tiles(size);
+  VerificationCandidateTileKernel<true>
+      <<<dim3(blocks, rows), kThreads, 0, stream>>>(logits, penalties, nullptr,
+                                                    ids, size, vocab, stride);
+  auto* source = ids;
+  auto* destination = scratch_ids;
+  while (blocks > 1) {
+    size = blocks * kMtpCandidates;
+    blocks = tiles(size);
+    VerificationCandidateTileKernel<false>
+        <<<dim3(blocks, rows), kThreads, 0, stream>>>(
+            logits, penalties, source, destination, size, vocab, stride);
+    std::swap(source, destination);
+  }
+  GatherVerificationCandidatesKernel<<<rows, kThreads, 0, stream>>>(
+      logits, penalties, source, out, vocab, stride);
+}
+
+void MtpTopCandidates(const float* logits, std::uint32_t* ids,
+                      std::uint32_t* scratch_ids, float* scores,
+                      std::uint32_t vocab, hipStream_t stream) {
+  if (scores == nullptr)
+    throw std::invalid_argument("invalid MTP candidate scores");
+  SelectMtpCandidates<kMtpCandidates>(logits, ids, scratch_ids, scores, vocab,
+                                      stream);
+}
+
+}  // namespace mbufo::models::qwen38_flash_next::rocm
