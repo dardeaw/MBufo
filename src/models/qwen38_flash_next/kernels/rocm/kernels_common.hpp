@@ -227,6 +227,10 @@ inline unsigned Blocks(std::size_t count) {
 /// tail of the act segment).
 constexpr unsigned kGdnDim = 128;
 
+/// SSM conv taps shared by the GDN kernels and the executor launcher
+/// path (was inside the gdn segment).
+constexpr std::uint32_t kSsmConvTaps = 4;
+
 }  // namespace mbufo::models::qwen38_flash_next::rocm
 
 #endif  // MBUFO_QFN_KERNELS_COMMON_HPP_
