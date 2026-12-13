@@ -12,6 +12,14 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ### 🏗️ Refactoring
 - `openai_chat.cpp` (5,153 lines) split into request/generation/streaming/responses/anthropic TUs behind `chat_internal.hpp`; public API, SSE shapes and tool parsing unchanged (`openai_chat_test` green).
+- **True multi-TU modularization (replaces include-segment splits)**:
+  Flash-Next ROCm kernels (`kernels.hip.cpp` + 7 `.hip.hpp` segments) are now
+  seven independent HIP translation units (`kernels_{norm,act,hc,gdn,attn,moe}`)
+  behind `kernels_common.hpp`, and the NPU built-in ops are three TUs
+  (device/host/norm) behind factory functions. Segments only reach each other
+  through declared launchers in `kernels.hpp` — no more hidden cross-segment
+  include-order dependencies (several were found and fixed in the process,
+  including a Split-K path that ignored rotated KV blocks).
 - Frozen-output baseline skeleton at `docs/baselines/v0.48.0/` (manifest with commit/toolchain/llama.cpp references and primary model sha256; GPU matrix explicitly pending).
 
 ### ✅ Verification
