@@ -18,7 +18,7 @@
 #include "src/core/compute/npu/npu_embgemma2_runtime.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
-#include "src/core/compute/npu/npu_quant_models.hpp"
+#include "tests/core/npu_quant/npu_quant_models.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
 
 namespace {

@@ -1,4 +1,4 @@
-#include "src/core/compute/npu/npu_quant_models.hpp"
+#include "tests/core/npu_quant/npu_quant_models.hpp"
 
 #include <algorithm>
 #include <chrono>

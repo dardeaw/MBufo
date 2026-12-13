@@ -384,7 +384,6 @@ if (MBUFO_ENABLE_NPU)
   target_link_libraries(mbufo_core PUBLIC mbufo_npu)
   target_sources(mbufo_core PRIVATE
     src/core/compute/npu/npu_quant_gemm.cpp
-    src/core/compute/npu/npu_quant_models.cpp
     src/core/compute/npu/npu_thinker_decode.cpp
     src/core/compute/npu/qwen3_talker_decode.cpp
     src/core/compute/npu/qwen3_predictor_decode.cpp
@@ -715,7 +714,7 @@ if (BUILD_TESTING)
 
     add_executable(npu_embgemma2_bench tests/core/npu_embgemma2_bench.cpp)
     target_link_libraries(npu_embgemma2_bench PRIVATE mbufo_core mbufo_npu)
-    add_executable(npu_quant_models_test tests/core/npu_quant_models_test.cpp)
+    add_executable(npu_quant_models_test tests/core/npu_quant_models_test.cpp tests/core/npu_quant/npu_quant_models.cpp)
     target_link_libraries(npu_quant_models_test PRIVATE mbufo_core mbufo_npu)
     add_test(NAME npu_quant_models_test COMMAND npu_quant_models_test)
     set_tests_properties(npu_quant_models_test PROPERTIES
