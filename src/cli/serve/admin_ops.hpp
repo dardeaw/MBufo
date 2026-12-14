@@ -18,6 +18,7 @@
 
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/kv_defaults.hpp"
+#include "src/core/json.hpp"
 
 namespace mbufo::server::admin_ops {
 
@@ -54,6 +55,12 @@ struct ServerConfig {
   bool api_auth_share_web_password{false};
   std::string api_key_salt;
   std::string api_key_hash;
+  bool mcp_enabled{false};
+  bool mcp_video_enabled{false};
+  std::string mcp_auth_header;
+  int mcp_timeout_sec{660};
+  int mcp_http_port{8742};
+  json::Value mcp_organs{json::Value::object()};
   DefaultModelConfig default_model;
   std::vector<DefaultModelConfig> startup_models;
 };
@@ -122,6 +129,8 @@ HttpResponse HandleAuthLogout(const HttpRequest& req);
 HttpResponse HandleGetSettings(const HttpRequest& req,
                                const std::string& live_default_id = "");
 HttpResponse HandleSaveSettings(const HttpRequest& req);
+/// GET /admin/mcp/schema — read params.schema.json (layer-2 single source of truth).
+HttpResponse HandleGetMcpSchema(const HttpRequest& req);
 HttpResponse HandleServerRestart(const HttpRequest& req);
 
 /// Offline KV disk-cache inspection/retirement when no live backend owns the

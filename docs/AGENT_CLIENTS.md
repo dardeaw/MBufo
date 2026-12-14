@@ -1,5 +1,8 @@
 # Configuring Agent Clients
 
+> **English** · [繁體中文版](AGENT_CLIENTS.zh-Hant.md) · [简体中文版](AGENT_CLIENTS.zh-CN.md)  
+> Back to [README](../README.md) · See also: [Setup, `/admin` & MCP Guide](SETUP_AND_MCP.md) · [Model Catalog](MODEL_CATALOG.md)
+
 MBufo serves an OpenAI-compatible HTTP API (see [SERVER.md](SERVER.md)).
 Coding-agent harnesses — OpenCode, DSH, Codex, pi, Cline-style clients, and
 custom agents — all talk to the same endpoint. Most agent quality problems

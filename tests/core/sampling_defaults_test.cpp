@@ -39,8 +39,8 @@ void TestQwenThinking() {
   ExpectNear(result.top_p, 0.95F, "qwen thinking top_p");
   Expect(result.top_k == 20, "qwen thinking top_k=20");
   ExpectNear(result.min_p, 0.0F, "qwen thinking min_p");
-  // Frozen: Qwen + temp>0 forces repeat_penalty 1.05 even without override.
-  ExpectNear(result.repeat_penalty, 1.05F, "qwen thinking repeat_penalty");
+  // Aligned with Qwen official model card: repetition_penalty stays 1.0 (no stacking with presence_penalty).
+  ExpectNear(result.repeat_penalty, 1.0F, "qwen thinking repeat_penalty");
 }
 
 void TestQwenNonThinking() {
@@ -51,7 +51,7 @@ void TestQwenNonThinking() {
   ExpectNear(result.top_p, 0.8F, "qwen non-thinking top_p");
   Expect(result.top_k == 20, "qwen non-thinking top_k=20");
   ExpectNear(result.presence_penalty, 1.5F, "qwen non-thinking presence");
-  ExpectNear(result.repeat_penalty, 1.05F, "qwen non-thinking repeat");
+  ExpectNear(result.repeat_penalty, 1.0F, "qwen non-thinking repeat");
 }
 
 void TestQwenThinkingUnspecified() {
@@ -60,7 +60,7 @@ void TestQwenThinkingUnspecified() {
   const auto result = ResolveTextSampling(TextModelPreset::kQwen38,
                                           std::nullopt, configured, {});
   ExpectNear(result.temperature, 1.0F, "qwen unset-thinking temp");
-  ExpectNear(result.repeat_penalty, 1.05F, "qwen unset-thinking repeat");
+  ExpectNear(result.repeat_penalty, 1.0F, "qwen unset-thinking repeat");
 }
 
 void TestGemma4() {
@@ -108,7 +108,7 @@ void TestClientOverridesWin() {
   SamplingConfig configured;
   configured.temperature = 0.2F;
   configured.top_k = 3;
-  configured.repeat_penalty = 1.0F;
+  configured.repeat_penalty = 1.15F;
   SamplingOverrides supplied;
   supplied.temperature = true;
   supplied.top_k = true;
@@ -117,8 +117,8 @@ void TestClientOverridesWin() {
       ResolveTextSampling(TextModelPreset::kQwen38, true, configured, supplied);
   ExpectNear(result.temperature, 0.2F, "override temp wins");
   Expect(result.top_k == 3, "override top_k wins");
-  // Explicit repeat_penalty wins over the Qwen 1.05 forcing.
-  ExpectNear(result.repeat_penalty, 1.0F, "override repeat wins over forcing");
+  // Explicit repeat_penalty wins over the Qwen 1.0 default.
+  ExpectNear(result.repeat_penalty, 1.15F, "override repeat wins over default");
 }
 
 void TestZeroTemperatureNoRepeatForcing() {

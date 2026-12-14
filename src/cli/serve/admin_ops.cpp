@@ -12,6 +12,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -860,6 +861,242 @@ void SyncStartupModels(ServerConfig* cfg) {
   }
 }
 
+namespace {
+
+json::Value BuildMcpJson(const ServerConfig& cfg, bool include_false_video) {
+  json::Value mcp = json::Value::object();
+  mcp["enabled"] = cfg.mcp_enabled;
+  if (include_false_video || cfg.mcp_video_enabled)
+    mcp["video_enabled"] = cfg.mcp_video_enabled;
+  mcp["auth_header"] = cfg.mcp_auth_header;
+  mcp["timeout_sec"] = static_cast<std::size_t>(cfg.mcp_timeout_sec);
+  mcp["http_port"] = static_cast<std::size_t>(cfg.mcp_http_port);
+  mcp["organs"] =
+      cfg.mcp_organs.is_object() ? cfg.mcp_organs : json::Value::object();
+  return mcp;
+}
+
+std::string ReadMcpSchemaJsonText(const fs::path& cfg_path) {
+  std::vector<fs::path> candidates;
+  if (const char* e = std::getenv("MBUFO_MCP_SCHEMA_FILE");
+      e != nullptr && *e != '\0') {
+    candidates.emplace_back(e);
+  }
+  if (!cfg_path.empty()) {
+    candidates.push_back(cfg_path.parent_path() / "params.schema.json");
+  }
+  const fs::path repo_dir = ResolveRepoDir();
+  candidates.push_back(repo_dir / "../mbufo-mcp/params.schema.json");
+  candidates.push_back(repo_dir / "params.schema.json");
+  candidates.push_back(fs::current_path() / "../mbufo-mcp/params.schema.json");
+  candidates.push_back(fs::current_path() / "params.schema.json");
+  candidates.push_back(ResolveCacheRoot() / "params.schema.json");
+  candidates.emplace_back("/home/dardeaw/DSHProject/mbufo-mcp/params.schema.json");
+
+  for (const auto& cand : candidates) {
+    if (cand.empty())
+      continue;
+    std::string content = ReadWholeFile(cand);
+    if (content.empty())
+      continue;
+    try {
+      const auto parsed = json::parse(content);
+      if (parsed.is_object() && parsed.find("capabilities") != nullptr &&
+          parsed.find("capabilities")->is_object()) {
+        return content;
+      }
+    } catch (...) {
+    }
+  }
+  return {};
+}
+
+bool ValidateCardParamsAgainstSchema(const std::string& cap,
+                                     const json::Value& card_params,
+                                     const json::Value& schema_defs,
+                                     json::Value* out_clean,
+                                     std::string* error) {
+  if (!card_params.is_object()) {
+    if (error != nullptr)
+      *error = "mcp.organs." + cap + " entries must be objects";
+    return false;
+  }
+  json::Value clean = json::Value::object();
+  for (const auto& [key, val] : card_params.members()) {
+    if (val.is_null())
+      continue;
+    const json::Value* pdef = nullptr;
+    for (const auto& item : schema_defs.items()) {
+      if (item.is_object() && item.member_str("key") == key) {
+        pdef = &item;
+        break;
+      }
+    }
+    if (pdef == nullptr) {
+      if (error != nullptr)
+        *error = "unknown param '" + key + "' for capability '" + cap + "'";
+      return false;
+    }
+    const std::string kind = pdef->member_str("kind");
+    if (kind == "bool") {
+      if (!val.is_bool()) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be true/false";
+        return false;
+      }
+      clean[key] = val.as_bool(false);
+    } else if (kind == "int") {
+      if (!val.is_number()) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be an integer";
+        return false;
+      }
+      const double d = val.as_double(0.0);
+      if (!std::isfinite(d) || std::floor(d) != d) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be an integer";
+        return false;
+      }
+      if (const auto* mn = pdef->find("min");
+          mn != nullptr && mn->is_number() && d < mn->as_double(0.0)) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be >= " + std::to_string(mn->as_double(0.0));
+        return false;
+      }
+      if (const auto* mx = pdef->find("max");
+          mx != nullptr && mx->is_number() && d > mx->as_double(0.0)) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be <= " + std::to_string(mx->as_double(0.0));
+        return false;
+      }
+      clean[key] = static_cast<long long>(d);
+    } else if (kind == "float") {
+      if (!val.is_number()) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be a number";
+        return false;
+      }
+      const double d = val.as_double(0.0);
+      if (!std::isfinite(d)) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be finite";
+        return false;
+      }
+      if (const auto* mn = pdef->find("min");
+          mn != nullptr && mn->is_number() && d < mn->as_double(0.0)) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be >= " + std::to_string(mn->as_double(0.0));
+        return false;
+      }
+      if (const auto* mx = pdef->find("max");
+          mx != nullptr && mx->is_number() && d > mx->as_double(0.0)) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be <= " + std::to_string(mx->as_double(0.0));
+        return false;
+      }
+      clean[key] = d;
+    } else if (kind == "enum") {
+      if (!val.is_string()) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be a string";
+        return false;
+      }
+      bool ok = false;
+      if (const auto* ev = pdef->find("enum"); ev != nullptr && ev->is_array()) {
+        for (const auto& opt : ev->items()) {
+          if (opt.is_string() && opt.str() == val.str()) {
+            ok = true;
+            break;
+          }
+        }
+      }
+      if (!ok) {
+        if (error != nullptr)
+          *error = "'" + key + "' has invalid enum value '" + val.str() + "'";
+        return false;
+      }
+      clean[key] = val.str();
+    } else {
+      if (!val.is_string()) {
+        if (error != nullptr)
+          *error = "'" + key + "' must be a string";
+        return false;
+      }
+      clean[key] = val.str();
+    }
+  }
+  if (out_clean != nullptr)
+    *out_clean = std::move(clean);
+  return true;
+}
+
+bool ValidateAndNormalizeMcpOrgans(const json::Value& raw_organs,
+                                   const fs::path& cfg_path,
+                                   json::Value* out_clean,
+                                   std::string* error) {
+  if (!raw_organs.is_object()) {
+    if (error != nullptr)
+      *error = "mcp.organs must be an object";
+    return false;
+  }
+  const std::string schema_txt = ReadMcpSchemaJsonText(cfg_path);
+  if (schema_txt.empty()) {
+    if (error != nullptr)
+      *error = "params.schema.json not found on server; cannot validate mcp.organs";
+    return false;
+  }
+  json::Value schema;
+  try {
+    schema = json::parse(schema_txt);
+  } catch (const std::exception& e) {
+    if (error != nullptr)
+      *error = std::string("invalid params.schema.json: ") + e.what();
+    return false;
+  }
+  const json::Value* caps = schema.find("capabilities");
+  if (caps == nullptr || !caps->is_object()) {
+    if (error != nullptr)
+      *error = "params.schema.json missing capabilities object";
+    return false;
+  }
+
+  json::Value clean_organs = json::Value::object();
+  for (const auto& [cap_name, cards_val] : raw_organs.members()) {
+    const json::Value* schema_defs = caps->find(cap_name);
+    if (schema_defs == nullptr || !schema_defs->is_array()) {
+      if (error != nullptr)
+        *error = "unknown mcp.organs capability: '" + cap_name + "'";
+      return false;
+    }
+    if (!cards_val.is_object()) {
+      if (error != nullptr)
+        *error = "mcp.organs." + cap_name + " must be an object";
+      return false;
+    }
+    json::Value clean_cards = json::Value::object();
+    for (const auto& [model_id, params_val] : cards_val.members()) {
+      if (model_id.empty())
+        continue;
+      json::Value clean_card;
+      if (!ValidateCardParamsAgainstSchema(cap_name, params_val, *schema_defs,
+                                            &clean_card, error)) {
+        return false;
+      }
+      if (!clean_card.members().empty()) {
+        clean_cards[model_id] = std::move(clean_card);
+      }
+    }
+    if (!clean_cards.members().empty()) {
+      clean_organs[cap_name] = std::move(clean_cards);
+    }
+  }
+  if (out_clean != nullptr)
+    *out_clean = std::move(clean_organs);
+  return true;
+}
+
+}  // namespace
+
 json::Value ServerConfigToJson(const ServerConfig& cfg) {
   json::Value obj = json::Value::object();
   obj["port"] = static_cast<std::size_t>(cfg.port);
@@ -870,6 +1107,7 @@ json::Value ServerConfigToJson(const ServerConfig& cfg) {
   obj["api_auth_share_web_password"] = cfg.api_auth_share_web_password;
   obj["api_key_salt"] = cfg.api_key_salt;
   obj["api_key_hash"] = cfg.api_key_hash;
+  obj["mcp"] = BuildMcpJson(cfg, false);
   obj["default_model"] = DefaultModelToJson(cfg.default_model);
   obj["startup_models"] = StartupModelsToJson(cfg.startup_models);
   return obj;
@@ -1198,6 +1436,21 @@ HttpResponse HandleGetModelMapping(const HttpRequest&) {
 
 HttpResponse HandleSyncModelMapping(const HttpRequest& req) {
   return HandleGetModelMapping(req);
+}
+
+HttpResponse HandleGetMcpSchema(const HttpRequest&) {
+  fs::path cfg_path;
+  {
+    std::lock_guard<std::mutex> lock(g_rt.mu);
+    cfg_path = ActiveConfigPathLocked();
+  }
+  std::string content = ReadMcpSchemaJsonText(cfg_path);
+  if (!content.empty()) {
+    return OkRawJson(std::move(content));
+  }
+  return ErrJson(404, "Not Found",
+                 "params.schema.json not found on server",
+                 "mcp_schema_not_found");
 }
 
 // ---- Option B: Dynamic HF Repo File Browser ----
@@ -1887,6 +2140,25 @@ bool LoadServerConfigFile(const fs::path& path, ServerConfig* out,
     if (const auto* f = v.find("api_auth_share_web_password");
         f != nullptr && f->is_bool())
       cfg.api_auth_share_web_password = f->as_bool(false);
+    if (const auto* mcp = v.find("mcp"); mcp != nullptr && mcp->is_object()) {
+      if (const auto* f = mcp->find("enabled"); f != nullptr && f->is_bool())
+        cfg.mcp_enabled = f->as_bool(false);
+      if (const auto* f = mcp->find("video_enabled");
+          f != nullptr && f->is_bool())
+        cfg.mcp_video_enabled = f->as_bool(false);
+      cfg.mcp_auth_header = mcp->member_str("auth_header");
+      if (const auto* tf = mcp->find("timeout_sec"); tf != nullptr && tf->is_number()) {
+        const int t = static_cast<int>(tf->as_size(660));
+        if (t >= 10 && t <= 3600) cfg.mcp_timeout_sec = t;
+      }
+      if (const auto* pf = mcp->find("http_port"); pf != nullptr && pf->is_number()) {
+        const int p = static_cast<int>(pf->as_size(8742));
+        if (p >= 1025 && p <= 65535) cfg.mcp_http_port = p;
+      }
+      if (const auto* org = mcp->find("organs"); org != nullptr && org->is_object()) {
+        cfg.mcp_organs = *org;
+      }
+    }
     cfg.api_key_salt = v.member_str("api_key_salt");
     cfg.api_key_hash = v.member_str("api_key_hash");
     if (const auto* dm = v.find("default_model"); dm != nullptr) {
@@ -2118,6 +2390,13 @@ HttpResponse HandleGetSettings(const HttpRequest&,
   resp["api_key_set"] = !cfg.api_key_hash.empty();
   resp["cli_api_key_active"] = cli_api;
   resp["live_default_id"] = live_default_id;
+  resp["mcp"] = BuildMcpJson(cfg, true);
+  resp["mcp_enabled"] = cfg.mcp_enabled;
+  resp["mcp_auth_header"] = cfg.mcp_auth_header;
+  resp["mcp_timeout_sec"] = static_cast<std::size_t>(cfg.mcp_timeout_sec);
+  resp["mcp_http_port"] = static_cast<std::size_t>(cfg.mcp_http_port);
+  resp["mcp_organs"] =
+      cfg.mcp_organs.is_object() ? cfg.mcp_organs : json::Value::object();
   resp["default_model"] = DefaultModelToJson(cfg.default_model);
   resp["startup_models"] = StartupModelsToJson(cfg.startup_models);
   resp["cache_disk_dir"] = cache_dir.string();
@@ -2190,6 +2469,108 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
   if (const auto* f = body.find("api_auth_enabled");
       f != nullptr && f->is_bool()) {
     next.api_auth_enabled = f->as_bool(false);
+  }
+  if (const auto* f = body.find("mcp_enabled");
+      f != nullptr && f->is_bool()) {
+    next.mcp_enabled = f->as_bool(false);
+  }
+  if (const auto* ah = body.find("mcp_auth_header");
+      ah != nullptr && ah->is_string()) {
+    next.mcp_auth_header = ah->str();
+  }
+  if (const auto* tf = body.find("mcp_timeout_sec");
+      tf != nullptr && tf->is_number()) {
+    const int t = static_cast<int>(tf->as_size(0));
+    if (t < 10 || t > 3600) {
+      return ErrJson(400, "Bad Request",
+                     "mcp_timeout_sec must be between 10 and 3600",
+                     "invalid_mcp_timeout");
+    }
+    next.mcp_timeout_sec = t;
+  }
+  if (const auto* mcp = body.find("mcp"); mcp != nullptr && mcp->is_object()) {
+    if (const auto* f = mcp->find("enabled"); f != nullptr && f->is_bool())
+      next.mcp_enabled = f->as_bool(false);
+    if (const auto* f = mcp->find("video_enabled");
+        f != nullptr && f->is_bool())
+      next.mcp_video_enabled = f->as_bool(false);
+    if (const auto* ah = mcp->find("auth_header");
+        ah != nullptr && ah->is_string())
+      next.mcp_auth_header = ah->str();
+    if (const auto* tf = mcp->find("timeout_sec");
+        tf != nullptr && tf->is_number()) {
+      const int t = static_cast<int>(tf->as_size(0));
+      if (t < 10 || t > 3600) {
+        return ErrJson(400, "Bad Request",
+                       "mcp.timeout_sec must be between 10 and 3600",
+                       "invalid_mcp_timeout");
+      }
+      next.mcp_timeout_sec = t;
+    }
+    if (const auto* org = mcp->find("organs"); org != nullptr) {
+      json::Value clean_organs;
+      std::string oerr;
+      if (!ValidateAndNormalizeMcpOrgans(*org, ActiveConfigPathLocked(),
+                                         &clean_organs, &oerr)) {
+        return ErrJson(400, "Bad Request", oerr, "invalid_mcp_organs");
+      }
+      next.mcp_organs = std::move(clean_organs);
+    }
+  }
+  if (const auto* top_org = body.find("mcp_organs"); top_org != nullptr) {
+    json::Value clean_organs;
+    std::string oerr;
+    if (!ValidateAndNormalizeMcpOrgans(*top_org, ActiveConfigPathLocked(),
+                                       &clean_organs, &oerr)) {
+      return ErrJson(400, "Bad Request", oerr, "invalid_mcp_organs");
+    }
+    next.mcp_organs = std::move(clean_organs);
+  }
+  if (const auto* card_upd = body.find("mcp_organ_card"); card_upd != nullptr) {
+    if (!card_upd->is_object()) {
+      return ErrJson(400, "Bad Request", "mcp_organ_card must be an object",
+                     "invalid_mcp_organs");
+    }
+    const std::string cap = card_upd->member_str("capability");
+    const std::string mid = card_upd->member_str("model_id");
+    if (cap.empty() || mid.empty()) {
+      return ErrJson(400, "Bad Request",
+                     "mcp_organ_card requires non-empty capability and model_id",
+                     "invalid_mcp_organs");
+    }
+    const bool reset =
+        (card_upd->find("reset") != nullptr &&
+         card_upd->find("reset")->as_bool(false)) ||
+        card_upd->find("params") == nullptr ||
+        card_upd->find("params")->is_null();
+    json::Value updated =
+        next.mcp_organs.is_object() ? next.mcp_organs : json::Value::object();
+    json::Value cap_cards = json::Value::object();
+    if (const auto* existing_cap = updated.find(cap);
+        existing_cap != nullptr && existing_cap->is_object()) {
+      for (const auto& [k, v] : existing_cap->members()) {
+        if (k != mid)
+          cap_cards[k] = v;
+      }
+    }
+    if (!reset) {
+      cap_cards[mid] = *card_upd->find("params");
+    }
+    json::Value rebuilt = json::Value::object();
+    for (const auto& [c, cards] : updated.members()) {
+      if (c != cap)
+        rebuilt[c] = cards;
+    }
+    if (!cap_cards.members().empty()) {
+      rebuilt[cap] = std::move(cap_cards);
+    }
+    json::Value clean_organs;
+    std::string oerr;
+    if (!ValidateAndNormalizeMcpOrgans(rebuilt, ActiveConfigPathLocked(),
+                                       &clean_organs, &oerr)) {
+      return ErrJson(400, "Bad Request", oerr, "invalid_mcp_organs");
+    }
+    next.mcp_organs = std::move(clean_organs);
   }
   if (next.api_auth_enabled) {
     if (next.api_auth_share_web_password) {
@@ -2351,6 +2732,13 @@ HttpResponse HandleSaveSettings(const HttpRequest& req) {
   resp["api_auth_enabled"] = next.api_auth_enabled;
   resp["api_auth_share_web_password"] = next.api_auth_share_web_password;
   resp["api_key_set"] = !next.api_key_hash.empty();
+  resp["mcp"] = BuildMcpJson(next, true);
+  resp["mcp_enabled"] = next.mcp_enabled;
+  resp["mcp_auth_header"] = next.mcp_auth_header;
+  resp["mcp_timeout_sec"] = static_cast<std::size_t>(next.mcp_timeout_sec);
+  resp["mcp_http_port"] = static_cast<std::size_t>(next.mcp_http_port);
+  resp["mcp_organs"] =
+      next.mcp_organs.is_object() ? next.mcp_organs : json::Value::object();
   resp["default_model"] = DefaultModelToJson(next.default_model);
   resp["startup_models"] = StartupModelsToJson(next.startup_models);
 

@@ -13,7 +13,7 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 - **High concurrency**: a single Strix Halo node stays saturated with 16+ concurrent streams, each with up to 256K tokens of context (§1).
 - **Fair scheduling**: prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load (§1).
 - **Multiple models, one port**: 32 catalog models (GPU, NPU and CPU backends) served side by side, loaded and unloaded at runtime from the built-in `/admin` console (§3).
-- **Multiple quantization formats**: K-quants, IQ4, MXFP4, ROCmFP4 and more; see [Supported Quantization Formats](#supported-quantization-formats) for each engine (§3).
+- **Multiple quantization formats**: K-quants, IQ4, MXFP4, ROCmFP4 and more; see [Supported Quantization Formats](docs/MODEL_CATALOG.md#3-supported-quantization-formats) for each engine (§3).
 - **FlashAttention and Split-K attention**: WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K (§2).
 - **Efficient KV cache**: blocked INT8 and compact 4-bit layouts that cut the memory each session holds (§2).
 - **Low-precision compute**: quantized weights reduce memory traffic and cost (§2).
@@ -22,8 +22,7 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 **Contents:** [Key Highlights](#mbufo-key-highlights) ·
 [§1 High Concurrency Architecture](#1-high-concurrency-architecture) ·
 [§2 Low-Precision Compute & Memory Optimization](#2-low-precision-compute--memory-optimization) ·
-[§3 GGUF Coverage & Multi-Model Router](#3-gguf-coverage--multi-model-router) ·
-[Quickstart](#quickstart) ·
+[§3 Models, `/admin` & Setup Guides](#3-models-admin--setup-guides) ·
 [Benchmarks](#benchmarks-gfx1151-strix-halo) ·
 [Build from Source](#build-from-source) ·
 [Documentation Index](#documentation-index) ·
@@ -214,180 +213,22 @@ Notes:
 
 ---
 
-## 3. GGUF Coverage & Multi-Model Router
+## 3. Models, `/admin` & Setup Guides
 
-### Supported Model Families
+Detailed model tables, multi-model `/admin` entry steps, MCP Server setup, and Agent client configuration have been moved into dedicated guides (all available in English, 繁體中文, and 简体中文):
 
-A single HTTP port hosts and routes across all supported families — 21 GGUF families and 4 safetensors families (ASR, TTS, image, audiovisual) first, then 12 NPU entries below the separator line:
+| Guide | What it covers |
+| --- | --- |
+| **[Model Catalog & Quantization Formats](docs/MODEL_CATALOG.md)** | All 21 GGUF families, 4 GPU safetensors families, XDNA2 Strix Halo NPU models (`D3`, `Whisper`, `Qwen3-ASR/TTS`, `FLUX.2`, `Z-Image`, `PP-OCRv5`, `GOT-OCR2`, `InternVL2.5`, `Qwen3-VL-2B`, `SigLIP`, `EmbeddingGemma 2`, `bge-m3/reranker`), and per-engine quant matrix |
+| **[Startup, `/admin` & MCP Server Setup](docs/SETUP_AND_MCP.md)** | `serve llm` & `--multi-model` startup, opening & using `http://<host>:8741/admin`, `/v1/*` + `/admin/*` endpoints, enabling MCP Server (`:8742/mcp` / stdio), live organ assignment & per-card Layer-2 parameter tuning (`mcp.organs`) |
+| **[Configuring Agent Clients](docs/AGENT_CLIENTS.md)** | OpenCode, DSH, Codex & generic OpenAI-compatible client setup, thinking controls, sampling presets, and anti-loop rules |
 
-Which quantization formats each engine loads: [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md).
-
-| Model | Parameters | Speculative Draft | Architecture Highlights |
-| --- | --- | --- | --- |
-| **Qwen3.8 Flash-Next** (Primary) | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL, Blocked-Q8 KV |
-| **Qwen4 35B-A3B** (experimental) | 35B-A3B MoE | MTP / DFlash2 (optional sidecar) | `qwen4exp` (fused QKV/gate, beta/alpha, HC down_inject), UD-Q4_K_M (recommended) / MXFP4_MOE / Q8_0 / UD-Q4_K_XL + BF16 Vision, Blocked-Q8 KV |
-| **Qwen3.8 27B** | 27B Dense | DFlash2 (inc. Q8) | Dense + MoE paths; UD-Q4_K_XL recommended |
-| **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 mirror) | Native tool use, SWA shared Q8 layers |
-| **Gemma 4 E4B / E2B** | 4B / 2B effective (per-layer embeddings) | — | Q4_0 QAT; PLE (Q6_K gather), shared-KV layers, 8 heads x d256/d512, WMMA large-head prefill |
-| **Gemma-4-12B** | 12B Dense | — | K-quant preconversion & WMMA Q8 prefill |
-| **Qwen3.5-35B-A3B** | 35B-A3B MoE | — | qwen35moe pipeline support |
-| **Qwen3.6-35B-A3B** | 35B-A3B MoE | — | Q6_K→Q8_0 loading, Split-K decode MoE |
-| **Ornith-1.5-35B-A3B** | 35B-A3B MoE | — | `qwen35moe` hybrid SSM/attention, ROCmFP4 / Q4_K_M + BF16 vision (`width=2048`) |
-| **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | MTP | Ornith-1.5 (`qwen35moe`) agentic coding & abliterated cyber/CTF fine-tunes; Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 (`-GGUF-MTP`) |
-| **GPT-OSS 20B / 120B** | 20B / 117B MoE | — | Native MXFP4 GEMM; zero-copy streaming for 120B |
-| **Muse Glimmer 30B** | 30B | DFlash (~89%) | ATEM tool calling, W8A8 / Q8_0 execution |
-| **Llama-3.1-8B** | 8B Dense | — | Standard dense GQA support |
-| **DeepSeek V4 Flash** | MoE (IQ2/Q2/Q8 mixed GGUF) | DSpark | MLA decode, ds4-parity kernels, ~81 GiB resident |
-| **Inkling-2-Mini** | 26B-A5.4B Loop-MoE | DSpark (BF16 / Q8_0) | 3x looped core + `mmproj-BF16` Vision, WMMA Split-K verify, native tool calling |
-| **Laguna 2.1 (XS / S)** | 33B-A3B / 118B-A8B MoE | — | Hybrid 1:3 Global (YaRN) / SWA-512 RoPE, softplus per-head gate, sigmoid+bias top-8/10 MoE + shared expert |
-| **Qwen3-Embedding-0.6B** | 0.6B | — | Single-prefill pooled executor |
-| **bge-m3** | 0.6B XLM-R | — | CLS pooling, Q4_K_M loader, hipBLASLt autotune |
-| **EmbeddingGemma 2** | ~0.3B Gemma-4 encoder (text path) | — | Bidirectional attention: 20 sliding-window (+-512) and 4 full layers (head_dim 256 / 512), per-layer inputs, mean pooling, 768-d output |
-| **bge-reranker-v2-m3** | Cross-Encoder | — | BERT dispatch, padded batching |
-| **Qwen3-Reranker** | Cross-Encoder | — | Qwen dispatch, shared scoring heads |
-| **Qwen3-ASR 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.968) | `/v1/audio/transcriptions` (`qwen3-asr-1.7b-npu`) | ✅ Served (audio tower, thinker and LM head GEMMs on the NPU; attention, RoPE and SiLU on the CPU) |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.981) | `/v1/audio/speech` (`qwen3-tts-1.7b-npu`) | ✅ Served incl. ICL voice cloning (speech and speaker encoders on the NPU; talker, predictor and vocoder on the CPU by default, `MBUFO_TTS_ALL_NPU=1` reverts) |
-| **Qwen-Image-2.1** | Diffusion transformer | — | BF16 safetensors, Qwen3-VL prompt encoder, RGBA VAE |
-| **MiniMax H3** | 50-block BF16 transformer | — | HIP transformer, VisualVAE / AudioVAE, MP4 composition |
-
----
-
-### ⚡ NPU Models (XDNA2 Strix Halo NPU)
-
-| Model | Params | Format / Backend | HTTP Route | Status |
-| --- | --- | --- | --- | --- |
-| **D3-Lite / Nano / Mini / Turbo / Ultra** | 0.8B / 2B / 4B / — / — | Q4NX (flm NPU2) | `POST /v1/systemone` | ✅ Served (router proxy + admin cards; ⚡ DECIDE only, qwen3.8 stays CHAT) |
-| **Whisper-V3-Turbo** | 0.8B | Q8 (own NPU engine; flm Q4NX sidecar still available) | `POST /v1/audio/transcriptions` | ✅ Served (admin-loadable `whisper-turbo-npu`; encoder on the NPU, decoder on the CPU by default, `MBUFO_WHISPER_DECODER=npu` reverts) |
-| **EmbeddingGemma 2** | ~0.3B | Q8 bfp16ebs8 (op graph) / Q4 q4nx | `/v1/embeddings` (NPU lane) | 🧪 NPU for longer inputs; a host-fp32 twin serves inputs up to 128 tokens (`MBUFO_EMB_CPU_MAX_TOKENS`) |
-| **bge-m3** | 0.6B XLM-R | Q8 (op graph) | `/v1/embeddings` (NPU lane) | 🧪 NPU for longer inputs; host twin up to 12 tokens (encoder cos 0.999924) |
-| **bge-reranker-v2-m3** | Cross-Encoder | Q8 (op graph) | `/v1/reranking` (NPU lane) | 🧪 Runtime verified (score diff ~1e-5) |
-| **FLUX.2-klein-4B** | 4B DiT | Q8 only (Q4 banned, cos 0.853) | `/v1/images/generations` (`flux2-klein-4b-npu`) | ✅ Served (admin-loadable NPU image backend; E2E cos(pipe)=0.9485 q8) |
-| **Z-Image-Turbo** | DiT | Q8 only (Q4 banned, cos 0.975) | `/v1/images/generations` (`z-image-turbo-npu`) | ✅ Served (admin-loadable NPU image backend; E2E cos(pipe)=0.9918 q8) |
-| **PP-OCRv5** | det + rec | Paddle graph runner (conv/matmul on host, NPU attention for long sequences) | none yet | 🧪 Test drivers only (rec CER 1.63% vs Paddle 1.49%; weak on blurred/low-contrast invoices) |
-| **SigLIP base / so400m** | vision tower | graph runner, NPU attention | none yet | 🧪 Test drivers only (retrieval identical to torch; so400m 132 s → 81 s per 100 images) |
-| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | graph runner + NPU Q8 decoder | none yet | 🧪 Test drivers only (39/50 identical token streams vs transformers; single 448 px tile) |
-| **GOT-OCR2** | SAM ViT + 0.5B LM | graph runner + NPU Q8 decoder | none yet | 🧪 Test drivers only (8/10 pages identical; CER 8.98% vs 9.10%) |
-| **Qwen3-VL-2B** | ViT + 2B LM | graph runner + NPU Q8 decoder | none yet | 🧪 Test drivers only (50/50 identical token streams vs transformers) |
-
-Per-model details: [docs/models/](docs/models/README.md).
-
-### Supported Quantization Formats
-
-Every engine reads GGUF directly; the formats below are what each one accepts (anything else is refused at load with the tensor name and format, never decoded as another format). Details, caveats and how each combination was verified: [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md).
-
-| Engine | Dense / attention weights | Routed experts |
-| --- | --- | --- |
-| **Qwen 27B / Qwen3.5-3.6 MoE** | Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, ROCmFP4, ROCmFP4_FAST, BF16 / F32 (F16 is not accepted; projections also take Q8_K) | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST |
-| **Qwen3.8 Flash-Next** | Native: Q8_0, Q6_K, ROCmFP4 / FAST, MXFP4, F16 / BF16 / F32. Converted to Q8_0 at load: Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_XS, IQ4_NL | Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, Q4_0, Q3_K, Q2_K, ROCmFP4_FAST, MXFP4 |
-| **Qwen4-35B-A3B** (`qwen4exp`, on the Flash-Next engine) | as Flash-Next | as Flash-Next, plus IQ4_XS (loaded as Q4_0) |
-| **Gemma 4 (26B-A4B, E4B, E2B, 12B)** | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16 / BF16 / F32 | same (Q4_0 takes the fast MoE path) |
-| **GPT-OSS 20B / 120B** | Q8_0, Q5_0, Q4_K and F16 / BF16 / F32 attention | MXFP4 (native), Q4_0, Q8_0, Q5_1 (K-quants cannot encode its 2880-wide experts) |
-| **Muse Glimmer, Llama-3.1** | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16 / BF16 / F32 | - |
-| **DeepSeek V4 Flash** | the published mixed IQ2_XXS / Q2_K / Q8_0 recipe | IQ2_XXS, Q2_K, Q4_K |
-| **Inkling-2-Mini** | Q8_0, Q4_K, Q5_K, Q6_K kept; other formats (BF16, F32, ...) converted to F16 | NVFP4→Q4_0; Q4_0, Q8_0 kept; Q4_K, Q5_K, Q6_K→Q8_0 |
-| **Laguna 2.1 (XS / S)** | Q4_K_M builds; BF16→F16 at load | Q6_K expert-down→Q8_0 at load |
-| **bge-m3, bge-reranker-v2-m3** | F32 / F16 / BF16; projections also Q4_K, Q5_K, Q6_K, Q8_0 | - |
-| **Qwen3-Embedding, Qwen3-Reranker (NPU lane)** | F32 / F16 / BF16 / Q8_0 | - |
-| **EmbeddingGemma 2** | BF16 (GGUF from `tools/convert/embeddinggemma2_to_gguf.py`) | - |
-
-The embedding gather, row dequantization, row-dot kernels and host dequantizer share one registry (`core/quant/quant_traits.hpp`): F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST, ROCmFP3. KV cache: F16, or blocked INT8 (Q8) at roughly half the memory with exact-continuity split-K attention.
-
-### Production Multi-Model Co-Residency & `/admin` Control Plane
-
-Running `serve llm --multi-model` turns MBufo into a **multi-model co-resident server** on a single unified port (e.g. `:8741` or `:8080`). Multiple heterogeneous GGUF models (MoE + Dense + Vision `mmproj` + Speculative `MTP`/`DFlash2` sidecars) remain **simultaneously resident in Strix Halo Unified Memory (UMA)** and serve concurrent requests in parallel without unloading each other.
-
-#### Key Capabilities
-- **Simultaneous Multi-Model Co-Residency**: Keep a flagship model (e.g. `Qwen3.8-Flash-Next` 94 GiB ROCmFP4-FAST) and fast secondary models (e.g. `Qwen3.8-27B` 13 GiB or `Gemma-4-26B`) loaded in UMA at the same time. Requests route dynamically by `"model"` ID or alias across both `/v1/chat/completions` and `/v1/messages`.
-- **Embedded `/admin` Web UI Dashboard**: Open `http://<host>:<port>/admin` in any browser for:
-  - **Sticky Unified Memory & VRAM Gate**: Real-time Strix Halo UMA breakdown (per-model footprint, KV/system pools, safety reserve) and single-line hover preview showing whether any catalog model fits alongside currently loaded models or requires LRU eviction.
-  - **Live Session Slot Telemetry**: Inspect per-model session slots (`BUSY` / `IDLE`, cached KV tokens, idle duration), switch the Primary Default model with one click, or eject models gracefully.
-  - **Local GGUF Catalog (`/admin/catalog`)**: Automatically scans `MBUFO_MODELS_DIR` (or model parent directories), groups multi-shard GGUFs, and auto-pairs Vision `mmproj` and `MTP`/`DFlash2` draft sidecars.
-  - **Built-in Streaming Playground**: Test concurrent routing across loaded models in real time with TTFT and decode tok/s metrics.
-- **Zero-Model Standby Startup**: Launch `mbufo serve llm --multi-model -p 8741` *without* `--model` (~86 MiB RSS) to start an empty control plane and load models on demand from `/admin`.
-- **Memory Safety & Graceful Draining**: `/admin/load` enforces a UMA safety reserve (`MBUFO_MULTI_SAFETY_MIB`, default `2048` MiB). When memory is full, idle non-primary models are **LRU-evicted** automatically (or rejected with `409 insufficient_memory` if `"allow_evict": false`); the primary default model is protected. Ejected models drain in-flight requests before freeing GPU memory.
-
-#### Available Endpoints
-
-| Endpoint | Method | Purpose |
-| --- | --- | --- |
-| `/admin` | GET | Embedded Multi-Model Web UI Dashboard & Live Playground |
-| `/v1/chat/completions` | POST | OpenAI Chat completions (routes by `"model"` ID/alias or falls back to Primary) |
-| `/v1/messages` | POST | Anthropic Messages API (routes by `"model"` ID/alias or falls back to Primary) |
-| `/v1/embeddings` | POST | Embeddings (bge-m3, Qwen3-Embedding, EmbeddingGemma 2) |
-| `/v1/reranking` | POST | Reranking (bge-reranker-v2-m3, Qwen3-Reranker) |
-| `/admin/models` | GET | List co-resident models, per-slot session telemetry, and UMA memory status |
-| `/admin/catalog` | GET | Scan local GGUF repository and auto-discover `mmproj` / draft sidecars |
-| `/admin/load` | POST | Hot-load a model into UMA alongside existing models (with optional LRU eviction) |
-| `/admin/default` | POST | Switch the primary default model (`{"id": "<model-id>"}`) |
-| `/admin/eject` | POST | Unload a model gracefully after in-flight requests finish (`{"id": "<model-id>"}`) |
-
----
-
-## Quickstart
-
-### 1. Launch Primary Inference Engine (Qwen3.8 Flash-Next)
+Quick launch teaser (see [Setup & MCP Guide](docs/SETUP_AND_MCP.md) for all flags and API examples):
 
 ```sh
-./build/release/mbufo serve llm \
-  --model models/qwen3.8-rocmfp4/v2q8k/Qwen3.8-Flash-Next-ROCmFP4-FAST-v2q8k.gguf \
-  --mmproj models/qwen3.8-flash-next/mmproj-BF16.gguf \
-  --mtp-model models/qwen3.8-flash-next/MTP/agentionai-MTP-Q8_0.gguf \
-  --speculative mtp --think off \
-  --served-model-name mbufo-qwen3.8-flash-next \
-  --sessions 2 -c 262144 --kv-quant q8 -p 8741
-```
-
-### 2. Multi-Model Co-Residency Mode (`--multi-model` + `/admin` Web UI)
-
-```sh
-# Option A: Start with a primary model + enable multi-model router & /admin UI on :8741
-./build/release/mbufo serve llm --multi-model \
-  --model models/qwen3.8-rocmfp4/v2q8k/Qwen3.8-Flash-Next-ROCmFP4-FAST-v2q8k.gguf \
-  --mmproj models/qwen3.8-flash-next/mmproj-BF16.gguf \
-  --mtp-model models/qwen3.8-flash-next/MTP/agentionai-MTP-Q8_0.gguf \
-  --speculative mtp --think off \
-  --served-model-name mbufo-qwen3.8-flash-next \
-  --sessions 2 -c 262144 --kv-quant q8 -i 0.0.0.0 -p 8741
-
-# Option B: Zero-VRAM standby mode (no initial model; load everything from http://localhost:8741/admin)
 MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -i 0.0.0.0 -p 8741
+# Open http://localhost:8741/admin in your browser to load models & configure MCP
 ```
-
-Open **`http://localhost:8741/admin`** in your browser to inspect Strix Halo unified memory, browse discovered GGUFs, hot-load co-resident models, and test live routing.
-
-### 3. Multi-Model Co-Residency API Examples
-
-```sh
-# Hot-load a second model (Qwen3.8-27B) to co-reside alongside Flash-Next without evicting anything
-curl http://localhost:8741/admin/load \
-  -H "Content-Type: application/json" \
-  -d '{
-    "id": "qwen3.8-27b",
-    "aliases": ["27b", "fast-dense"],
-    "path": "models/qwen3.8-27b/Qwen3.8-27B-Q4_0_ROCMFP4_FAST.gguf",
-    "max_context": 32768,
-    "session_count": 1,
-    "kv_cache_quant": "q8",
-    "speculative": "off",
-    "allow_evict": false
-  }'
-
-# Query both co-resident models simultaneously on the same port (:8741)
-curl http://localhost:8741/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "mbufo-qwen3.8-flash-next", "messages": [{"role": "user", "content": "Hello from Flash-Next!"}]}'
-
-curl http://localhost:8741/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "27b", "messages": [{"role": "user", "content": "Hello from co-resident 27B!"}]}'
-
-# Switch primary default model, inspect loaded models & UMA telemetry, or eject a model
-curl http://localhost:8741/admin/default -H "Content-Type: application/json" -d '{"id": "qwen3.8-27b"}'
-curl http://localhost:8741/admin/models
-curl http://localhost:8741/admin/eject -H "Content-Type: application/json" -d '{"id": "qwen3.8-27b"}'
-```
-
-MBufo is fully compatible with OpenAI SDKs, Open WebUI, and VS Code extensions. Point the base URL to `http://localhost:8080/v1`. Full API details are in [docs/SERVER.md](docs/SERVER.md).
 
 ---
 
@@ -461,12 +302,15 @@ For container configurations and system tuning, refer to the [upstream build gui
 
 | File | Summary |
 | --- | --- |
+| [docs/MODEL_CATALOG.md](docs/MODEL_CATALOG.md) | Complete GPU / GGUF / NPU model catalog and supported quantization matrix |
+| [docs/SETUP_AND_MCP.md](docs/SETUP_AND_MCP.md) | Startup modes, entering & using `/admin`, HTTP endpoints, and MCP Server setup |
+| [docs/AGENT_CLIENTS.md](docs/AGENT_CLIENTS.md) | Configuring agent clients (OpenCode, DSH, Codex, OpenAI-compatible harnesses): thinking, sampling presets, and loop-safe settings |
 | [docs/MIXED_BATCH.md](docs/MIXED_BATCH.md) | Mixed-batch design invariants, scheduling, and validation |
 | [docs/KV-CACHE.md](docs/KV-CACHE.md) | Conversation cache and component lifecycle |
 | [docs/KV-V4.md](docs/KV-V4.md) | 4-bit KV block layouts and accuracy measurements |
 | [docs/SERVER.md](docs/SERVER.md) | HTTP API contracts and endpoints |
-| [docs/AGENT_CLIENTS.md](docs/AGENT_CLIENTS.md) | Configuring agent clients (OpenCode, DSH, Codex, generic OpenAI-compatible harnesses): thinking, sampling presets, and loop-safe settings |
 | [docs/CLI.md](docs/CLI.md) | Comprehensive command-line reference |
+| [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md) | Detailed quantization compatibility & loader rules |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Development workflow, presets, and local testing |
 | [docs/TESTING.md](docs/TESTING.md) | Continuous integration and local quality suites |
 | [docs/models/README.md](docs/models/README.md) | Model-specific configuration guides and benchmarks |

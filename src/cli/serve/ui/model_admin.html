@@ -766,8 +766,28 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
     .settings-modal {
-      max-width: 880px;
-      width: min(880px, 96vw);
+      max-width: 1080px;
+      width: min(1080px, 96vw);
+    }
+    .mcp-http-bar {
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: #090c10;
+    }
+    .mcp-http-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .mcp-http-field label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
     }
     .tab-bar {
       display: flex;
@@ -801,6 +821,132 @@
       display: flex;
       flex-direction: column;
       gap: 10px;
+    }
+    .mcp-row {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 10px;
+      background: #090c10;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .mcp-row-main {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .mcp-organ-label {
+      width: 148px;
+      flex-shrink: 0;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mcp-organ-select {
+      flex: 1;
+      min-width: 180px;
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: var(--fg);
+    }
+    .mcp-organ-status {
+      flex-shrink: 0;
+      min-width: 126px;
+      display: flex;
+      justify-content: flex-end;
+      align-items: center;
+    }
+    .mcp-spinner {
+      display: inline-block;
+      width: 11px;
+      height: 11px;
+      border: 2px solid rgba(96,165,250,0.3);
+      border-top-color: #60a5fa;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin-right: 5px;
+      vertical-align: -1px;
+    }
+    .mcp-warn {
+      font-size: 11px;
+      padding-left: 158px;
+      line-height: 1.35;
+    }
+    .mcp-param-btn {
+      padding: 3px 8px;
+      font-size: 11px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: #131822;
+      color: var(--text);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .mcp-param-btn:hover { border-color: #60a5fa; }
+    .mcp-param-btn.has-custom {
+      border-color: rgba(59,130,246,0.55);
+      background: rgba(59,130,246,0.12);
+      color: #93c5fd;
+    }
+    .mcp-params-panel {
+      margin-top: 4px;
+      padding: 8px 10px;
+      border-top: 1px dashed var(--border);
+      background: #0d1117;
+      border-radius: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .mcp-params-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 11px;
+    }
+    .mcp-params-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+      gap: 8px 10px;
+    }
+    .mcp-param-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .mcp-param-field label {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .mcp-param-field input[type="text"],
+    .mcp-param-field input[type="number"],
+    .mcp-param-field select {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 4px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: #090c10;
+      color: var(--text);
+      width: 100%;
+    }
+    .mcp-param-help {
+      font-size: 10px;
+      color: var(--muted);
+      line-height: 1.25;
     }
     body.auth-pending header,
     body.auth-pending .container {
@@ -1294,6 +1440,7 @@
         <button class="tab-btn" id="set-btn-port" onclick="switchSettingsTab('port')">🔌 Router Port</button>
         <button class="tab-btn" id="set-btn-auth" onclick="switchSettingsTab('auth')">🔐 Passwords & Auth</button>
         <button class="tab-btn" id="set-btn-cache" onclick="switchSettingsTab('cache')">💾 Disk Cache</button>
+        <button class="tab-btn" id="set-btn-mcp" onclick="switchSettingsTab('mcp')">🧩 MCP Server</button>
       </div>
 
       <!-- Tab 1: Startup Auto-Load Model Cards -->
@@ -1413,6 +1560,47 @@
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      <!-- Tab 5: MCP Server (Live Organ Binding, Non-Persistent) -->
+      <div class="tab-pane" id="set-tab-mcp">
+        <div class="settings-section" style="gap:8px;padding:10px 12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:13px;">MCP Server & Organ Binding (Live)</strong>
+              <span style="font-size:11px;color:var(--muted);margin-left:8px;">Organ slots are non-persistent · Enable toggle persists in server_config.json</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label class="checkbox-row" style="margin:0;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:#0d1117;cursor:pointer;">
+                <input type="checkbox" id="set-mcp-enabled" onchange="toggleMcpEnabled(this.checked)" />
+                <span style="font-size:12px;font-weight:600;">Enable MCP Server</span>
+              </label>
+              <span id="set-mcp-enabled-badge" class="badge">DISABLED</span>
+              <span id="set-mcp-mem-badge" class="badge badge-primary" style="font-family:var(--mono);">Safe RAM/VRAM: --</span>
+            </div>
+          </div>
+          <div class="mcp-http-bar">
+            <div class="mcp-http-field" style="flex:1.4;min-width:260px;">
+              <label for="set-mcp-url">MCP Server URL <span style="font-weight:400;">(Read-only · Streamable HTTP)</span></label>
+              <div style="display:flex;gap:6px;">
+                <input type="text" id="set-mcp-url" readonly style="flex:1;font-family:var(--mono);font-size:12px;color:#93c5fd;background:#0d1117;cursor:default;" />
+                <button type="button" class="btn-sm" onclick="copyMcpUrl()" title="Copy MCP URL">📋 Copy</button>
+              </div>
+            </div>
+            <div class="mcp-http-field" style="flex:1.3;min-width:220px;">
+              <label for="set-mcp-auth-header">Auth Header <span style="font-weight:400;">(Optional)</span></label>
+              <input type="text" id="set-mcp-auth-header" placeholder="None (or e.g. Authorization: Bearer ...)" style="width:100%;font-family:var(--mono);font-size:12px;" />
+            </div>
+            <div class="mcp-http-field" style="width:110px;flex-shrink:0;">
+              <label for="set-mcp-timeout">Timeout (s)</label>
+              <input type="number" id="set-mcp-timeout" min="10" max="3600" value="660" style="width:100%;font-family:var(--mono);font-size:12px;" />
+            </div>
+            <div style="display:flex;align-items:flex-end;">
+              <button type="button" class="btn-sm btn-primary" id="btn-save-mcp-http" onclick="saveMcpHttpSettings()">💾 Save</button>
+            </div>
+          </div>
+          <div id="set-mcp-organs" style="display:flex;flex-direction:column;gap:6px;"></div>
         </div>
       </div>
 
@@ -2002,9 +2190,18 @@
         }
         isServerOnline = true;
         setConnStatus('online', `Online (:${livePort()})`);
+        const nextLoadedSig = (stateModels.models || []).map(m => m.id || '').sort().join(',');
+        const loadedChanged = (window._lastLoadedSig !== undefined && window._lastLoadedSig !== nextLoadedSig);
+        window._lastLoadedSig = nextLoadedSig;
         renderLoadingBanner();
         renderMemoryBar();
         renderLoadedModels();
+        if (loadedChanged) {
+          fetchCatalog();
+        }
+        if (document.getElementById('settings-modal')?.classList.contains('open') && window._settingsTab === 'mcp') {
+          renderMcpTab();
+        }
         return true;
       } catch (e) {
         if (authLocked || restartingServer) return false;
@@ -2035,6 +2232,9 @@
         renderDevicePills();
         renderCapPills();
         renderCatalog();
+        if (document.getElementById('settings-modal')?.classList.contains('open') && window._settingsTab === 'mcp') {
+          renderMcpTab();
+        }
         const rootsEl = document.getElementById('catalog-roots');
         if (rootsEl) {
           const roots = stateCatalog.scan_roots || [];
@@ -2273,6 +2473,7 @@
         renderLoadedModels();
         if (document.getElementById('settings-modal').classList.contains('open')) {
           renderStartupModelCards();
+          syncMcpToggleUi();
         }
         showToast(add ? `Added "${id}" to startup auto-load list` : `Removed "${id}" from startup auto-load list`);
       } catch (e) {
@@ -2417,7 +2618,7 @@
       list.innerHTML = '';
 
       filtered.forEach((m, idx) => {
-        const isLoaded = loadedPaths.has(m.path) || loadedIds.has(m.id_suggestion);
+        const isLoaded = m.sidecar ? loadedIds.has(m.id_suggestion) : (loadedPaths.has(m.path) || loadedIds.has(m.id_suggestion));
         const dual = isDualCapable(m);
         const item = document.createElement('div');
         item.className = 'cat-item';
@@ -2463,16 +2664,10 @@
             ? (m.running
               ? `<button class="btn-sm" onclick="openLoadModal(${idx})">⚙ Configure</button>
                  <button class="btn-sm btn-danger" onclick="ejectModel(decodeURIComponent('${encodeURIComponent(m.id_suggestion)}'), false)">⏏ Eject</button>`
-              : `<button class="btn-sm" onclick="openLoadModal(${idx})">⚙ Configure</button>
-                 <button class="btn-sm btn-primary" onclick="quickLoadModel(${idx})">⚡ Load</button>`)
+              : `<button class="btn-sm btn-primary" onclick="openLoadModal(${idx})">⚡ Load</button>`)
             : (isLoaded
               ? ''
-              : `<button class="btn-sm" onclick="openLoadModal(${idx})">⚙ Configure</button>
-                 <button class="btn-sm btn-primary" onclick="quickLoadModel(${idx})">⚡ Load</button>`);
-        const dlRepo = m._mapping && m._mapping.huggingface && m._mapping.huggingface.repo;
-        const dlBtn = dlRepo
-          ? `<button class="btn-sm" onclick="openDownloadModal('${String(dlRepo).replace(/[^A-Za-z0-9._\/-]/g, '')}')" title="Browse & download ${escHtml(dlRepo)} from HuggingFace">⬇ HF</button>`
-          : '';
+              : `<button class="btn-sm btn-primary" onclick="openLoadModal(${idx})">⚡ Load</button>`);
 
         item.innerHTML = `
           <div class="cat-info">
@@ -2485,7 +2680,7 @@
             ${m.sidecar ? `<div class="cat-rel" style="color:var(--muted);">POST ${m.endpoint} · ${backendOf(m)} sidecar</div>` : ''}
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0;">
-            ${actionsHtml}${dlBtn}
+            ${actionsHtml}
           </div>
         `;
         list.appendChild(item);
@@ -2998,7 +3193,11 @@
 
       syncModalVisibility(false);
       document.getElementById('load-modal').classList.add('open');
-      refreshReasoningSection(loaded.id);
+      if ((!merged.task || merged.task === 'chat') && !merged.sidecar) {
+        refreshReasoningSection(loaded.id);
+      } else {
+        document.getElementById('lm-reasoning').style.display = 'none';
+      }
     }
 
     function openStartupEditModal(id) {
@@ -3096,6 +3295,7 @@
 
       syncModalVisibility(false);
       document.getElementById('load-modal').classList.add('open');
+      document.getElementById('lm-reasoning').style.display = 'none';
     }
 
     function closeLoadModal() {
@@ -3148,9 +3348,7 @@
         `Weights: <strong>${fmtGiB(m.size_mib)}</strong> + Est. KV/Buffers (${sess}×${(ctx/1024).toFixed(0)}K): <strong>~${fmtGiB(kvMib + 512)}</strong>${extraTxt} → Total: <strong>~${fmtGiB(totalEst)}</strong> (Current Available: ${fmtGiB(avail)})`;
     }
 
-    async function quickLoadModel(idx) {
-      const m = (window._catalogFiltered && window._catalogFiltered[idx]) || null;
-      if (!m) return;
+    function buildQuickLoadPayload(m) {
       const dev = catalogDefaultDeviceFor(m, isCatalogModelLoaded(m));
       if (m.sidecar) {
         const scPayload = { id: m.id_suggestion, device: dev };
@@ -3160,14 +3358,13 @@
           scPayload.image_size = m.image_size || '1024x1024';
           scPayload.image_cpu_offload = m.image_cpu_offload || 'none';
         }
-        await doLoadRequest(scPayload);
-        return;
+        return scPayload;
       }
       const isEnc = (m.task === 'embedding' || m.task === 'reranker');
       const isGpuChat = (dev === 'gpu' && !isEnc && (!m.task || m.task === 'chat'));
       const useSpec = (isGpuChat && m.supports_speculative && m.suggested_speculative && m.suggested_draft);
       const kvOpts = kvOptionsFor(m);
-      const payload = {
+      return {
         id: m.id_suggestion,
         path: m.path,
         context_length: (dev === 'npu' || isEnc) ? 0 : defaultCtxFor(m),
@@ -3182,7 +3379,12 @@
         allow_evict: true,
         set_default: false
       };
-      await doLoadRequest(payload);
+    }
+
+    async function quickLoadModel(idx) {
+      const m = (window._catalogFiltered && window._catalogFiltered[idx]) || null;
+      if (!m) return;
+      await doLoadRequest(buildQuickLoadPayload(m));
     }
 
     async function syncModalAutoLoad(rec, wantAutoLoad, prevTargetId) {
@@ -3691,9 +3893,671 @@
       }
     }
 
+    window._mcpPreviewSelection = window._mcpPreviewSelection || {};
+    window._mcpLoading = window._mcpLoading || {};
+    window._mcpError = window._mcpError || {};
+    window.stateMcpSchema = window.stateMcpSchema || null;
+    window._mcpParamsOpen = window._mcpParamsOpen || {};
+    window._mcpParamTarget = window._mcpParamTarget || {};
+
+    async function fetchMcpSchema() {
+      try {
+        const res = await fetch('/admin/mcp/schema', { cache: 'no-store' });
+        if (res.ok) {
+          window.stateMcpSchema = await res.json();
+          if (document.getElementById('settings-modal')?.classList.contains('open') && window._settingsTab === 'mcp') {
+            renderMcpTab();
+          }
+        }
+      } catch (e) { /* optional */ }
+    }
+
+    function resolveOrganMcpCap(orgKey, candidate, loadedModels) {
+      if (orgKey === 'image_embedding') return 'embedding';
+      if (orgKey !== 'vision_ocr') return orgKey;
+      const cid = candidate ? candidate.id : '';
+      const rawTask = candidate?.raw?.task || (loadedModels || []).find(m => m.id === cid)?.task || '';
+      if (rawTask === 'ocr' || /ppocr|got-ocr/i.test(cid)) return 'ocr';
+      return 'vision';
+    }
+
+    function getSchemaForCap(cap) {
+      const caps = window.stateMcpSchema && window.stateMcpSchema.capabilities;
+      return (caps && Array.isArray(caps[cap])) ? caps[cap] : [];
+    }
+
+    function getMcpCardDefaults(cap, modelId) {
+      const defs = getSchemaForCap(cap);
+      const out = {};
+      for (const p of defs) {
+        out[p.key] = p.default;
+      }
+      const rulesMap = window.stateMcpSchema && window.stateMcpSchema.card_default_rules;
+      const capRules = rulesMap && rulesMap[cap];
+      if (capRules && modelId) {
+        const low = String(modelId).toLowerCase();
+        let matched = false;
+        if (Array.isArray(capRules.rules)) {
+          for (const r of capRules.rules) {
+            if (r && r.match && low.includes(String(r.match).toLowerCase()) && r.defaults) {
+              Object.assign(out, r.defaults);
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched && capRules.fallback) {
+          Object.assign(out, capRules.fallback);
+        }
+      }
+      return out;
+    }
+
+    function getConfiguredCardParams(cap, modelId) {
+      const orgs = (stateSettings && (stateSettings.mcp?.organs || stateSettings.mcp_organs)) || {};
+      const capMap = orgs[cap];
+      if (!capMap || typeof capMap !== 'object') return null;
+      const card = capMap[modelId];
+      return (card && typeof card === 'object') ? card : null;
+    }
+
+    async function saveMcpCardParams(orgKey, cap, modelId, panelEl) {
+      const defs = getSchemaForCap(cap);
+      if (!modelId || !defs.length || !panelEl) return;
+      const cardDefaults = getMcpCardDefaults(cap, modelId);
+      const params = {};
+      for (const p of defs) {
+        const el = panelEl.querySelector(`[data-param-key="${p.key}"]`);
+        if (!el) continue;
+        const effDefault = (p.key in cardDefaults) ? cardDefaults[p.key] : p.default;
+        if (p.kind === 'bool') {
+          const val = !!el.checked;
+          if (val !== !!effDefault) params[p.key] = val;
+        } else if (p.kind === 'int') {
+          const raw = el.value.trim();
+          if (raw === '') continue;
+          const n = Number(raw);
+          if (!Number.isInteger(n)) {
+            showToast(`${p.label || p.key} must be an integer`, true);
+            return;
+          }
+          if (p.min !== undefined && n < p.min) {
+            showToast(`${p.label || p.key} must be >= ${p.min}`, true);
+            return;
+          }
+          if (p.max !== undefined && n > p.max) {
+            showToast(`${p.label || p.key} must be <= ${p.max}`, true);
+            return;
+          }
+          if (effDefault === null || effDefault === undefined || n !== Number(effDefault)) {
+            params[p.key] = n;
+          }
+        } else if (p.kind === 'float') {
+          const raw = el.value.trim();
+          if (raw === '') continue;
+          const n = Number(raw);
+          if (!Number.isFinite(n)) {
+            showToast(`${p.label || p.key} must be a number`, true);
+            return;
+          }
+          if (p.min !== undefined && n < p.min) {
+            showToast(`${p.label || p.key} must be >= ${p.min}`, true);
+            return;
+          }
+          if (p.max !== undefined && n > p.max) {
+            showToast(`${p.label || p.key} must be <= ${p.max}`, true);
+            return;
+          }
+          if (effDefault === null || effDefault === undefined || Math.abs(n - Number(effDefault)) > 1e-9) {
+            params[p.key] = n;
+          }
+        } else if (p.kind === 'enum') {
+          const val = el.value;
+          if (val !== '' && val !== effDefault) params[p.key] = val;
+        } else {
+          const val = el.value;
+          if (val !== (effDefault ?? '')) params[p.key] = val;
+        }
+      }
+      try {
+        const res = await fetch('/admin/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mcp_organ_card: { capability: cap, model_id: modelId, params }
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showToast('Failed saving MCP params: ' + (data.error ? data.error.message : res.statusText), true);
+          return;
+        }
+        stateSettings = Object.assign({}, stateSettings || {}, data);
+        delete panelEl.dataset.renderedKey;
+        renderMcpTab();
+        showToast(`Saved MCP params for ${modelId}`);
+      } catch (e) {
+        showToast('Save error: ' + e.message, true);
+      }
+    }
+
+    async function resetMcpCardParams(orgKey, cap, modelId, panelEl) {
+      if (!modelId || !panelEl) return;
+      try {
+        const res = await fetch('/admin/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mcp_organ_card: { capability: cap, model_id: modelId, reset: true }
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showToast('Failed resetting MCP params: ' + (data.error ? data.error.message : res.statusText), true);
+          return;
+        }
+        stateSettings = Object.assign({}, stateSettings || {}, data);
+        delete panelEl.dataset.renderedKey;
+        renderMcpTab();
+        showToast(`Reset MCP params for ${modelId} to defaults`);
+      } catch (e) {
+        showToast('Reset error: ' + e.message, true);
+      }
+    }
+    const MCP_ORGANS = [
+      {
+        key: 'vision_ocr',
+        label: 'Vision / OCR',
+        desc: 'Dedicated small vision or OCR models (chat LLMs excluded)',
+        match: m => m.task !== 'chat' && (m.task === 'vision' || m.task === 'ocr' || (m.capabilities || []).some(c => c === 'VISION' || c === 'OCR'))
+      },
+      {
+        key: 'image_generation',
+        label: 'Image Generation',
+        desc: 'DiT image synthesis models (GPU / NPU)',
+        match: m => m.task === 'image_generation' || (m.task !== 'chat' && (m.capabilities || []).includes('IMAGE'))
+      },
+      {
+        key: 'tts',
+        label: 'TTS',
+        desc: 'Text-to-Speech synthesis models',
+        match: m => m.task === 'tts'
+      },
+      {
+        key: 'asr',
+        label: 'ASR',
+        desc: 'Speech-to-Text transcription models',
+        match: m => m.task === 'asr'
+      },
+      {
+        key: 'embedding',
+        label: 'Embedding (Text)',
+        desc: 'Text vector embedding models (bge-m3, etc.)',
+        match: m => (m.task === 'embedding' || (m.task !== 'chat' && (m.capabilities || []).includes('EMBEDDING'))) && !/siglip/i.test(m.id || '')
+      },
+      {
+        key: 'image_embedding',
+        label: 'Image Embedding',
+        desc: 'Image vector embedding models (SigLIP /v1/embeddings)',
+        match: m => /siglip/i.test(m.id || '') && (m.task === 'embedding' || (m.capabilities || []).includes('EMBEDDING'))
+      },
+      {
+        key: 'reranker',
+        label: 'Rerank',
+        desc: 'Cross-encoder reranking models',
+        match: m => m.task === 'reranker' || (m.task !== 'chat' && (m.capabilities || []).includes('RERANKER'))
+      },
+      {
+        key: 'decide',
+        label: 'Decision',
+        desc: 'Lightweight D3 decision models',
+        match: m => m.task === 'decide' || (m.task !== 'chat' && (m.capabilities || []).includes('DECIDE'))
+      }
+    ];
+
+    async function mcpLoadOrganModel(organKey, catalogModel, prevSelectedId) {
+      const id = catalogModel.id_suggestion || catalogModel.id;
+      window._mcpError[organKey] = '';
+      window._mcpLoading[organKey] = id;
+      window._mcpPreviewSelection[organKey] = id;
+      renderMcpTab();
+      try {
+        const payload = buildQuickLoadPayload(catalogModel);
+        const ok = await doLoadRequest(payload);
+        if (!ok) {
+          window._mcpError[organKey] = `Failed to load "${id}"`;
+          window._mcpPreviewSelection[organKey] = prevSelectedId || '';
+        }
+      } catch (e) {
+        window._mcpError[organKey] = `Load error: ${e.message}`;
+        window._mcpPreviewSelection[organKey] = prevSelectedId || '';
+      } finally {
+        delete window._mcpLoading[organKey];
+        renderMcpTab();
+      }
+    }
+
+    function syncMcpToggleUi() {
+      const enabled = !!(stateSettings?.mcp_enabled ?? stateSettings?.mcp?.enabled);
+      const cb = document.getElementById('set-mcp-enabled');
+      const badge = document.getElementById('set-mcp-enabled-badge');
+      if (cb && !cb.disabled) cb.checked = enabled;
+      if (badge) {
+        badge.textContent = enabled ? 'ENABLED' : 'DISABLED';
+        badge.className = 'badge ' + (enabled ? 'badge-green' : '');
+      }
+      const mcpPort = Number(stateSettings?.mcp_http_port ?? stateSettings?.mcp?.http_port ?? 8742) || 8742;
+      const urlEl = document.getElementById('set-mcp-url');
+      if (urlEl) {
+        const host = window.location.hostname || '127.0.0.1';
+        const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+        urlEl.value = `${proto}//${host}:${mcpPort}/mcp`;
+      }
+      const hdrEl = document.getElementById('set-mcp-auth-header');
+      if (hdrEl && document.activeElement !== hdrEl) {
+        hdrEl.value = String(stateSettings?.mcp_auth_header ?? stateSettings?.mcp?.auth_header ?? '');
+      }
+      const toEl = document.getElementById('set-mcp-timeout');
+      if (toEl && document.activeElement !== toEl) {
+        toEl.value = String(stateSettings?.mcp_timeout_sec ?? stateSettings?.mcp?.timeout_sec ?? 660);
+      }
+    }
+
+    async function copyMcpUrl() {
+      const urlEl = document.getElementById('set-mcp-url');
+      const val = urlEl ? urlEl.value : '';
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        showToast(`Copied MCP URL: ${val}`);
+      } catch (_) {
+        if (urlEl) { urlEl.select(); document.execCommand('copy'); }
+        showToast(`Copied MCP URL: ${val}`);
+      }
+    }
+
+    async function saveMcpHttpSettings() {
+      const btn = document.getElementById('btn-save-mcp-http');
+      const hdrEl = document.getElementById('set-mcp-auth-header');
+      const toEl = document.getElementById('set-mcp-timeout');
+      const authHeader = hdrEl ? hdrEl.value.trim() : '';
+      const timeoutSec = Math.round(Number(toEl ? toEl.value : 660));
+      if (!Number.isFinite(timeoutSec) || timeoutSec < 10 || timeoutSec > 3600) {
+        showToast('Timeout must be between 10 and 3600 seconds', true);
+        return;
+      }
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('/admin/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mcp_auth_header: authHeader, mcp_timeout_sec: timeoutSec })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          showToast('Failed saving MCP HTTP settings: ' + (data.error ? data.error.message : res.statusText), true);
+          return;
+        }
+        stateSettings = Object.assign({}, stateSettings || {}, data);
+        if (hdrEl) hdrEl.blur();
+        if (toEl) toEl.blur();
+        syncMcpToggleUi();
+        showToast(`Saved MCP config (timeout=${data.mcp_timeout_sec}s${data.mcp_auth_header ? ', auth header set' : ''})`);
+      } catch (e) {
+        showToast('Save error: ' + e.message, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function toggleMcpEnabled(enabled) {
+      const cb = document.getElementById('set-mcp-enabled');
+      const prev = !!(stateSettings?.mcp_enabled ?? stateSettings?.mcp?.enabled);
+      if (cb) cb.disabled = true;
+      try {
+        const res = await fetch('/admin/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mcp_enabled: !!enabled })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          if (cb) cb.checked = prev;
+          showToast('Failed updating MCP setting: ' + (data.error ? data.error.message : res.statusText), true);
+          return;
+        }
+        stateSettings = Object.assign({}, stateSettings || {}, data);
+        showToast(data.mcp_enabled ? 'MCP Server enabled (live)' : 'MCP Server disabled');
+      } catch (e) {
+        if (cb) cb.checked = prev;
+        showToast('MCP setting error: ' + e.message, true);
+      } finally {
+        if (cb) cb.disabled = false;
+        syncMcpToggleUi();
+      }
+    }
+
+    function renderMcpTab() {
+      syncMcpToggleUi();
+      const container = document.getElementById('set-mcp-organs');
+      const memBadge = document.getElementById('set-mcp-mem-badge');
+      if (!container) return;
+
+      const mem = (stateModels && stateModels.memory) || {};
+      const availMib = mem.host_available_mib || mem.device_free_mib || 0;
+      const safetyMib = mem.safety_margin_mib || 2048;
+      const safeAvailMib = Math.max(0, availMib - safetyMib);
+      if (memBadge) {
+        memBadge.textContent = availMib > 0
+          ? `Safe RAM/VRAM: ~${fmtGiB(safeAvailMib)} (Avail ${fmtGiB(availMib)} - Reserve ${fmtGiB(safetyMib)})`
+          : 'Safe RAM/VRAM: --';
+      }
+
+      const loadedModels = (stateModels && stateModels.models) || [];
+      const loadedPaths = new Set(loadedModels.map(m => m.model_path).filter(Boolean));
+      const loadedIds = new Set(loadedModels.map(m => m.id).filter(Boolean));
+      const catalogModels = (stateCatalog && stateCatalog.models) || [];
+
+      MCP_ORGANS.forEach(org => {
+        const candidates = [];
+        const seenIds = new Set();
+
+        catalogModels.forEach(m => {
+          if (!org.match(m)) return;
+          const id = m.id_suggestion || m.id || '';
+          if (!id || seenIds.has(id)) return;
+          seenIds.add(id);
+          const isLoaded = m.sidecar ? loadedIds.has(id) : !!(loadedIds.has(id) || (m.path && loadedPaths.has(m.path)));
+          const estMib = m.estimated_resident_mib || m.file_size_mib || m.size_mib || 0;
+          candidates.push({
+            id,
+            backend: (m.backend || (m.sidecar ? 'sidecar' : 'gpu')).toUpperCase(),
+            loaded: isLoaded,
+            estMib,
+            raw: m
+          });
+        });
+
+        loadedModels.forEach(m => {
+          const fakeCat = {
+            id: m.id || '',
+            task: m.task || '',
+            capabilities: Array.isArray(m.capabilities) ? m.capabilities : []
+          };
+          if (!org.match(fakeCat)) return;
+          const id = m.id || '';
+          if (!id || seenIds.has(id)) return;
+          seenIds.add(id);
+          candidates.push({
+            id,
+            backend: backendOf(m),
+            loaded: true,
+            estMib: m.estimated_resident_mib || m.file_size_mib || 0,
+            raw: null
+          });
+        });
+
+        candidates.sort((a, b) => (b.loaded ? 1 : 0) - (a.loaded ? 1 : 0) || a.id.localeCompare(b.id));
+        const loadedList = candidates.filter(c => c.loaded);
+        const defaultLoadedId = loadedList.length ? loadedList[0].id : '';
+        const loadingId = window._mcpLoading[org.key] || '';
+
+        let selectedId = loadingId || window._mcpPreviewSelection[org.key];
+        const stillExists = selectedId && candidates.some(c => c.id === selectedId);
+        if (!stillExists) {
+          selectedId = defaultLoadedId;
+        } else if (!loadingId) {
+          const curObj = candidates.find(c => c.id === selectedId);
+          if (curObj && !curObj.loaded && defaultLoadedId) {
+            selectedId = defaultLoadedId;
+          } else if (curObj && !curObj.loaded && !defaultLoadedId && !window._mcpError[org.key]) {
+            selectedId = '';
+          }
+        }
+        window._mcpPreviewSelection[org.key] = selectedId || '';
+
+        let row = container.querySelector(`.mcp-row[data-organ-row="${org.key}"]`);
+        if (!row) {
+          row = document.createElement('div');
+          row.className = 'mcp-row';
+          row.setAttribute('data-organ-row', org.key);
+          row.innerHTML = `
+            <div class="mcp-row-main">
+              <div class="mcp-organ-label" title="${escHtml(org.desc)}">${escHtml(org.label)}</div>
+              <select class="mcp-organ-select" data-organ="${escHtml(org.key)}"></select>
+              <button type="button" class="mcp-param-btn" style="display:none;"></button>
+              <div class="mcp-organ-status"></div>
+            </div>
+            <div class="mcp-warn" style="display:none;"></div>
+            <div class="mcp-params-panel" style="display:none;"></div>
+          `;
+          container.appendChild(row);
+        }
+
+        const selEl = row.querySelector('select.mcp-organ-select');
+        const paramBtn = row.querySelector('.mcp-param-btn');
+        const statusEl = row.querySelector('.mcp-organ-status');
+        const warnEl = row.querySelector('.mcp-warn');
+        const panelEl = row.querySelector('.mcp-params-panel');
+
+        // Never rebuild or mutate the <select> while user has it focused/open!
+        const isFocused = (document.activeElement === selEl) || (selEl && selEl.dataset.interacting === '1');
+        if (selEl && !isFocused) {
+          const noneLabel = candidates.length
+            ? (loadedList.length ? '-- Auto (Loaded) --' : '-- None (Not Loaded) --')
+            : '-- None (No standalone model in catalog) --';
+          const sig = [noneLabel, ...candidates.map(c => `${c.id}|${c.backend}|${c.estMib}|${c.loaded}`)].join(';;');
+          if (selEl.dataset.sig !== sig) {
+            selEl.innerHTML = [
+              `<option value="">${escHtml(noneLabel)}</option>`,
+              ...candidates.map(c => {
+                const tag = c.loaded ? 'LOADED' : 'Unloaded';
+                const memStr = c.estMib > 0 ? `, ~${fmtGiB(c.estMib)}` : '';
+                return `<option value="${escHtml(c.id)}">${escHtml(c.id)} [${escHtml(c.backend)}${memStr}] — ${tag}</option>`;
+              })
+            ].join('');
+            selEl.dataset.sig = sig;
+          }
+          if (selEl.value !== (selectedId || '')) {
+            selEl.value = selectedId || '';
+          }
+          selEl.disabled = !!loadingId || candidates.length === 0;
+        }
+
+        if (selEl && !selEl.dataset.wired) {
+          selEl.dataset.wired = '1';
+          selEl.onmousedown = () => { selEl.dataset.interacting = '1'; };
+          selEl.onblur = () => { selEl.dataset.interacting = '0'; };
+          selEl.onchange = () => {
+            selEl.dataset.interacting = '0';
+            const chosenId = selEl.value;
+            const prevId = window._mcpPreviewSelection[org.key] || '';
+            window._mcpError[org.key] = '';
+            if (!chosenId) {
+              window._mcpPreviewSelection[org.key] = '';
+              renderMcpTab();
+              return;
+            }
+            const curCand = (selEl._candidates || []).find(c => c.id === chosenId);
+            if (!curCand) return;
+            if (curCand.loaded) {
+              window._mcpPreviewSelection[org.key] = chosenId;
+              renderMcpTab();
+              return;
+            }
+            // Unloaded model selected -> check RAM/VRAM, then trigger live load!
+            const curAvail = (stateModels?.memory?.host_available_mib || stateModels?.memory?.device_free_mib || 0);
+            const curSafety = (stateModels?.memory?.safety_margin_mib || 2048);
+            const curSafe = Math.max(0, curAvail - curSafety);
+            if (curAvail > 0 && curCand.estMib > curSafe) {
+              window._mcpError[org.key] = `Insufficient RAM/VRAM (~${fmtGiB(curCand.estMib)} needed, ~${fmtGiB(curSafe)} safely available)`;
+              window._mcpPreviewSelection[org.key] = chosenId;
+              showToast(window._mcpError[org.key], true);
+              renderMcpTab();
+              return;
+            }
+            if (curCand.raw) {
+              mcpLoadOrganModel(org.key, curCand.raw, prevId);
+            }
+          };
+        }
+        if (selEl) selEl._candidates = candidates;
+
+        const chosen = candidates.find(c => c.id === selectedId) || null;
+        let statusHtml = `<span class="badge">Not Loaded</span>`;
+        let warnText = '';
+        let warnColor = '#fbbf24';
+
+        if (loadingId) {
+          statusHtml = `<span class="badge badge-primary"><span class="mcp-spinner"></span>Loading...</span>`;
+        } else if (window._mcpError[org.key]) {
+          statusHtml = `<span class="badge badge-red">⚠ Load Blocked</span>`;
+          warnText = `⚠ ${window._mcpError[org.key]}`;
+          warnColor = '#f87171';
+        } else if (chosen && chosen.loaded) {
+          statusHtml = `<span class="badge badge-green">READY · Loaded</span>`;
+        } else if (chosen && !chosen.loaded) {
+          const insufficient = availMib > 0 && chosen.estMib > safeAvailMib;
+          if (insufficient) {
+            statusHtml = `<span class="badge badge-red">⚠ Low RAM/VRAM</span>`;
+            warnText = `⚠ Insufficient RAM/VRAM (~${fmtGiB(chosen.estMib)} needed, ~${fmtGiB(safeAvailMib)} safely available)`;
+            warnColor = '#f87171';
+          } else {
+            statusHtml = `<span class="badge badge-amber">Not Loaded</span>`;
+          }
+        }
+
+        if (statusEl) statusEl.innerHTML = statusHtml;
+        if (warnEl) {
+          if (warnText) {
+            warnEl.style.display = 'block';
+            warnEl.style.color = warnColor;
+            warnEl.textContent = warnText;
+          } else {
+            warnEl.style.display = 'none';
+            warnEl.textContent = '';
+          }
+        }
+
+        // Layer-2 per-card MCP params (driven dynamically by /admin/mcp/schema)
+        const targetCand = chosen || candidates[0] || null;
+        const explicitTargetId = window._mcpParamTarget[org.key];
+        const paramModelId = (explicitTargetId && candidates.some(c => c.id === explicitTargetId))
+          ? explicitTargetId
+          : (targetCand ? targetCand.id : '');
+        const paramCand = candidates.find(c => c.id === paramModelId) || targetCand;
+        const mcpCap = resolveOrganMcpCap(org.key, paramCand, loadedModels);
+        const schemaDefs = getSchemaForCap(mcpCap);
+        const hasAnyParamSchema = schemaDefs.length > 0 || (org.key === 'vision_ocr' && candidates.some(c => getSchemaForCap(resolveOrganMcpCap(org.key, c, loadedModels)).length > 0));
+
+        if (paramBtn) {
+          if (hasAnyParamSchema && candidates.length > 0) {
+            const curCfg = paramModelId ? getConfiguredCardParams(mcpCap, paramModelId) : null;
+            const customCount = curCfg ? Object.keys(curCfg).length : 0;
+            paramBtn.style.display = 'inline-flex';
+            paramBtn.classList.toggle('has-custom', customCount > 0);
+            paramBtn.textContent = customCount > 0 ? `⚙ Params (${customCount})` : '⚙ Params';
+            paramBtn.title = `Configure per-card MCP call defaults (${mcpCap})`;
+            paramBtn.onclick = () => {
+              window._mcpParamsOpen[org.key] = !window._mcpParamsOpen[org.key];
+              if (panelEl) delete panelEl.dataset.renderedKey;
+              renderMcpTab();
+            };
+          } else {
+            paramBtn.style.display = 'none';
+            window._mcpParamsOpen[org.key] = false;
+          }
+        }
+
+        if (panelEl) {
+          const isOpen = !!window._mcpParamsOpen[org.key] && hasAnyParamSchema && candidates.length > 0;
+          if (!isOpen) {
+            panelEl.style.display = 'none';
+          } else {
+            panelEl.style.display = 'flex';
+            const curCfg = paramModelId ? getConfiguredCardParams(mcpCap, paramModelId) : null;
+            const cardDefaults = getMcpCardDefaults(mcpCap, paramModelId);
+            const cfgSig = JSON.stringify(curCfg || {});
+            const defSig = JSON.stringify(cardDefaults || {});
+            const candSig = candidates.map(c => c.id).join(',');
+            const renderKey = `${org.key}|${mcpCap}|${paramModelId}|${cfgSig}|${defSig}|${candSig}`;
+            if (panelEl.dataset.renderedKey !== renderKey) {
+              panelEl.dataset.renderedKey = renderKey;
+              const customKeys = curCfg ? Object.keys(curCfg).length : 0;
+              panelEl.innerHTML = `
+                <div class="mcp-params-head">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span style="color:var(--muted);font-weight:600;">Card defaults (${escHtml(mcpCap)}):</span>
+                    <select class="mcp-param-card-select" style="font-family:var(--mono);font-size:11px;padding:2px 6px;border-radius:5px;border:1px solid var(--border);background:#090c10;color:var(--text);">
+                      ${candidates.map(c => `<option value="${escHtml(c.id)}"${c.id === paramModelId ? ' selected' : ''}>${escHtml(c.id)}${c.loaded ? ' (Loaded)' : ''}</option>`).join('')}
+                    </select>
+                    <span class="badge ${customKeys > 0 ? 'badge-primary' : ''}">${customKeys > 0 ? `Custom (${customKeys})` : 'Layer-3 Defaults'}</span>
+                  </div>
+                  <div style="display:flex;gap:6px;">
+                    ${schemaDefs.length > 0 ? `<button type="button" class="btn-sm btn-primary mcp-param-save">💾 Save Params</button>` : ''}
+                    ${schemaDefs.length > 0 ? `<button type="button" class="btn-sm mcp-param-reset" title="Reset all fields for this card to backend defaults">↺ Reset to Defaults</button>` : ''}
+                  </div>
+                </div>
+                ${schemaDefs.length === 0
+                  ? `<div style="font-size:11px;color:var(--muted);">No tunable layer-2 parameters for <code>${escHtml(mcpCap)}</code> (${escHtml(paramModelId)}).</div>`
+                  : `<div class="mcp-params-grid">
+                      ${schemaDefs.map(p => {
+                        const effDefault = (p.key in cardDefaults) ? cardDefaults[p.key] : p.default;
+                        const hasOverride = !!(curCfg && (p.key in curCfg));
+                        const displayVal = hasOverride ? curCfg[p.key] : effDefault;
+                        const labelHtml = escHtml(p.label || p.key);
+                        const helpAttr = p.help ? ` title="${escHtml(p.help)}"` : '';
+                        let ctrl = '';
+                        if (p.kind === 'bool') {
+                          const checked = displayVal ? ' checked' : '';
+                          ctrl = `<label class="checkbox-row" style="margin:0;padding:4px 6px;border:1px solid var(--border);border-radius:5px;background:#090c10;"><input type="checkbox" data-param-key="${escHtml(p.key)}"${checked} /> <span style="font-size:11px;">${effDefault ? 'Default: On' : 'Default: Off'}</span></label>`;
+                        } else if (p.kind === 'enum') {
+                          const opts = p.enum || [];
+                          const needEmpty = (effDefault === null || effDefault === undefined || effDefault === '');
+                          const emptyOpt = needEmpty ? `<option value="">(Backend default)</option>` : '';
+                          ctrl = `<select data-param-key="${escHtml(p.key)}">${emptyOpt}${opts.map(o => `<option value="${escHtml(o)}"${String(displayVal) === String(o) ? ' selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
+                        } else if (p.kind === 'int' || p.kind === 'float') {
+                          const ph = (effDefault !== null && effDefault !== undefined) ? String(effDefault) : 'backend default';
+                          const minAttr = p.min !== undefined ? ` min="${p.min}"` : '';
+                          const maxAttr = p.max !== undefined ? ` max="${p.max}"` : '';
+                          const stepAttr = p.kind === 'int' ? ' step="1"' : ' step="any"';
+                          const curV = (displayVal !== null && displayVal !== undefined) ? String(displayVal) : '';
+                          ctrl = `<input type="number"${stepAttr}${minAttr}${maxAttr} data-param-key="${escHtml(p.key)}" value="${escHtml(curV)}" placeholder="${escHtml(ph)}" />`;
+                        } else {
+                          const ph = (effDefault !== null && effDefault !== undefined && effDefault !== '') ? String(effDefault) : 'blank = default';
+                          const curV = (displayVal !== null && displayVal !== undefined) ? String(displayVal) : '';
+                          ctrl = `<input type="text" data-param-key="${escHtml(p.key)}" value="${escHtml(curV)}" placeholder="${escHtml(ph)}" />`;
+                        }
+                        return `<div class="mcp-param-field"${helpAttr}><label>${labelHtml}<span style="font-weight:400;font-family:var(--mono);opacity:0.75;">${escHtml(p.key)}</span></label>${ctrl}${p.help ? `<div class="mcp-param-help">${escHtml(p.help)}</div>` : ''}</div>`;
+                      }).join('')}
+                    </div>`
+                }
+              `;
+              const cardSel = panelEl.querySelector('.mcp-param-card-select');
+              if (cardSel) {
+                cardSel.onchange = () => {
+                  window._mcpParamTarget[org.key] = cardSel.value;
+                  delete panelEl.dataset.renderedKey;
+                  renderMcpTab();
+                };
+              }
+              const saveBtn = panelEl.querySelector('.mcp-param-save');
+              if (saveBtn) {
+                saveBtn.onclick = () => saveMcpCardParams(org.key, mcpCap, paramModelId, panelEl);
+              }
+              const resetBtn = panelEl.querySelector('.mcp-param-reset');
+              if (resetBtn) {
+                resetBtn.onclick = () => resetMcpCardParams(org.key, mcpCap, paramModelId, panelEl);
+              }
+            }
+          }
+        }
+      });
+    }
+
     function switchSettingsTab(tab) {
       window._settingsTab = tab;
-      ['default', 'port', 'auth', 'cache'].forEach(k => {
+      ['default', 'port', 'auth', 'cache', 'mcp'].forEach(k => {
         const btn = document.getElementById('set-btn-' + k);
         const pane = document.getElementById('set-tab-' + k);
         if (btn) btn.classList.toggle('active', k === tab);
@@ -3701,6 +4565,9 @@
       });
       if (tab === 'cache') {
         loadDiskCache(false);
+      } else if (tab === 'mcp') {
+        renderMcpTab();
+        Promise.all([fetchStatus(), fetchCatalog(), fetchMcpSchema(), loadSettingsSummary()]).then(() => renderMcpTab());
       }
     }
 
@@ -3717,6 +4584,7 @@
 
     function populateSettingsForms(s) {
       renderStartupModelCards();
+      syncMcpToggleUi();
 
       document.getElementById('set-port-running').textContent = ':' + (s.running_port || 8741);
       document.getElementById('set-port-configured').textContent = ':' + (s.configured_port || s.running_port || 8741);

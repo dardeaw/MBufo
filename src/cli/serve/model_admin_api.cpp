@@ -1,4 +1,5 @@
 #include "src/cli/serve/model_admin_api.hpp"
+#include "src/cli/serve/npu_vision_service.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -572,6 +573,8 @@ HttpResponse ModelAdminService::Handle(const HttpRequest& req) {
   }
   if (req.path == "/admin/settings" && req.method == "POST")
     return admin_ops::HandleSaveSettings(req);
+  if (req.path == "/admin/mcp/schema" && req.method == "GET")
+    return admin_ops::HandleGetMcpSchema(req);
   if (req.path == "/admin/server/restart" && req.method == "POST")
     return admin_ops::HandleServerRestart(req);
   if (req.path == "/admin/disk-cache" && req.method == "GET")
@@ -858,7 +861,37 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
     }
   }
 #endif
-  resp["build_sha"] = mbufo::build::kGitCommit;
+  for (const auto& v : GlobalNpuVisionService().LoadedModels()) {
+    json::Value row = json::Value::object();
+    row["id"] = v.id;
+    row["path"] = v.path;
+    row["model_path"] = v.path;
+    json::Value names = json::Value::array();
+    names.push_back(v.id);
+    row["names"] = std::move(names);
+    row["context_length"] = 2048;
+    row["ready"] = true;
+    row["is_default"] = false;
+    row["task"] = v.task;
+    row["has_vision"] = (v.task != "embedding");
+    row["has_audio"] = false;
+    row["has_tools"] = false;
+    json::Value caps = json::Value::array();
+    caps.push_back(v.capability);
+    row["capabilities"] = std::move(caps);
+    row["total_sessions"] = 0;
+    row["active_sessions"] = 0;
+    row["busy"] = false;
+    row["file_size_mib"] = static_cast<std::uint64_t>(v.disk_mib);
+    row["estimated_resident_mib"] = static_cast<std::uint64_t>(v.resident_mib);
+    row["id_suggestion"] = v.id;
+    row["backend"] = "npu";
+    row["sidecar"] = false;
+    row["lru_rank"] = -1;
+    row["sessions"] = json::Value::array();
+    data.push_back(std::move(row));
+  }
+  resp["build_sha"] = std::string(mbufo::build::kGitCommit) + "@" + mbufo::build::kBuildTimeUtc;
   resp["models"] = data;
   resp["data"] = std::move(data);
   resp["memory"] = QueryMemorySnapshot(probe_).ToJson();
@@ -1525,6 +1558,58 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       push_sidecar(spec);
   }
 
+  for (const auto& v : GlobalNpuVisionService().DiscoverModels()) {
+    const bool vloaded = GlobalNpuVisionService().IsLoaded(v.id);
+    json::Value item = json::Value::object();
+    item["id"] = v.id;
+    item["id_suggestion"] = v.id;
+    item["name"] = v.display_name;
+    item["relative_path"] = v.path;
+    item["family"] = (v.task == "embedding") ? "npu-embedding" : "npu-vision";
+    item["task"] = v.task;
+    item["has_vision"] = (v.task != "embedding");
+    item["has_audio"] = false;
+    item["has_tools"] = false;
+    json::Value caps = json::Value::array();
+    caps.push_back(v.capability);
+    item["capabilities"] = std::move(caps);
+    item["backend"] = "npu";
+    item["sidecar"] = false;
+    item["actionable"] = true;
+    item["npu_capable"] = true;
+    item["note"] = v.note;
+    item["size_mib"] = static_cast<std::uint64_t>(v.disk_mib);
+    item["file_size_mib"] = static_cast<std::uint64_t>(v.disk_mib);
+    item["estimated_resident_mib"] = static_cast<std::uint64_t>(v.resident_mib);
+    item["shards"] = 0;
+    item["loaded"] = vloaded;
+    item["loaded_id"] = vloaded ? v.id : std::string{};
+    item["is_default"] = false;
+    item["running"] = vloaded;
+    item["path"] = v.path;
+    item["suggested_mmproj"] = "";
+    item["suggested_draft"] = "";
+    item["suggested_mtp"] = "";
+    item["suggested_dflash"] = "";
+    item["suggested_dspark"] = "";
+    item["supports_speculative"] = false;
+    item["supported_speculative"] = json::Value::array();
+    item["suggested_speculative"] = "";
+    item["compatible_drafts"] = json::Value::array();
+    item["supports_mmproj"] = false;
+    item["compatible_mmprojs"] = json::Value::array();
+    item["supports_yarn"] = false;
+    item["supports_parallel_sessions"] = false;
+    item["architecture"] = "";
+    item["native_context"] = 0;
+    item["yarn_extension_supported"] = false;
+    item["rope_scaling_type"] = "";
+    item["rope_scaling_factor"] = 0.0;
+    item["rope_scaling_original_context"] = 0;
+    item["kv_cache_options"] = json::Value::array();
+    models.push_back(std::move(item));
+  }
+
   json::Value sidecars = json::Value::object();
   sidecars["mmproj"] = std::move(mmproj_list);
   sidecars["draft"] = std::move(draft_list);
@@ -1625,6 +1710,46 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
                         "npu_disabled");
 #endif
       }
+    }
+    if (!npu_id.empty() && GlobalNpuVisionService().IsKnown(npu_id)) {
+#ifdef MBUFO_ENABLE_NPU
+      {
+        std::lock_guard lock(loading_state_mutex_);
+        loading_id_ = npu_id;
+        loading_path_ = npu_id;
+        loading_started_ms_ = NowSteadyMs();
+      }
+      const auto t_load_start = NowSteadyMs();
+      std::string verr;
+      bool ok = false;
+      {
+        std::lock_guard serialize(load_mutex_);
+        ok = GlobalNpuVisionService().Load(npu_id, &verr);
+      }
+      {
+        std::lock_guard lock(loading_state_mutex_);
+        loading_id_.clear();
+        loading_path_.clear();
+        loading_started_ms_ = 0;
+      }
+      if (!ok) {
+        return AdminErr(502, "Bad Gateway",
+                        verr.empty() ? "npu vision load failed" : verr,
+                        "npu_vision_load_failed");
+      }
+      json::Value resp = json::Value::object();
+      resp["id"] = npu_id;
+      resp["status"] = "running";
+      resp["backend"] = "npu";
+      resp["sidecar"] = false;
+      resp["load_ms"] = NowSteadyMs() >= t_load_start
+                            ? NowSteadyMs() - t_load_start
+                            : std::uint64_t{0};
+      return AdminOk(std::move(resp));
+#else
+      return AdminErr(503, "Service Unavailable",
+                      "NPU backend is disabled", "npu_disabled");
+#endif
     }
   }
   json::Value body;
@@ -1969,6 +2094,25 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
                       "npu_disabled");
 #endif
     }
+  }
+  if (GlobalNpuVisionService().IsKnown(id)) {
+    std::lock_guard serialize(load_mutex_);
+    if (!GlobalNpuVisionService().IsLoaded(id)) {
+      json::Value resp = json::Value::object();
+      resp["id"] = id;
+      resp["status"] = "ejected";
+      resp["note"] = "npu vision model was already unloaded";
+      return AdminOk(std::move(resp));
+    }
+    std::string verr;
+    if (!GlobalNpuVisionService().Unload(id, &verr)) {
+      return AdminErr(502, "Bad Gateway", verr, "npu_vision_eject_failed");
+    }
+    json::Value resp = json::Value::object();
+    resp["id"] = id;
+    resp["status"] = "ejected";
+    resp["note"] = "npu vision model unloaded";
+    return AdminOk(std::move(resp));
   }
   // Sidecars stop their OS process; mirrors the GPU eject flow above.
   if (FindSidecarSpec(id) != nullptr) {

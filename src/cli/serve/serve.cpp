@@ -1917,7 +1917,8 @@ int RunServe(std::span<const char* const> args) {
            cache_ram_bytes, max_tokens, sampling_config, reasoning_defaults,
            draft_tokens,
            build_artifact =
-               std::string(MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")")](
+               std::string(MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")"),
+          sampling_overrides = SamplingOptionsSupplied(llm_parser)](
               const server::AdminLoadRequest& spec, std::string* error)
           -> std::shared_ptr<server::TextGenerationBackend> {
         // q4/k8v4/k4v8 grids are process-global (MBUFO_KV_Q4/V4): map them
@@ -2010,7 +2011,7 @@ int RunServe(std::span<const char* const> args) {
         fresh->set_served_artifact(spec.path, build_artifact);
         fresh->set_sampling_defaults(
             max_tokens < 0 ? 0 : static_cast<std::size_t>(max_tokens),
-            sampling_config);
+            sampling_config, sampling_overrides);
         if (reasoning_defaults.has_value()) {
           fresh->set_reasoning_defaults(*reasoning_defaults);
         }

@@ -84,8 +84,6 @@ inline SamplingConfig ResolveTextSampling(TextModelPreset model,
   }
   if (supplied.temperature)
     result.temperature = configured.temperature;
-  if (model == TextModelPreset::kQwen38 && result.temperature > 0.0F)
-    result.repeat_penalty = 1.05F;
   if (supplied.top_k)
     result.top_k = configured.top_k;
   if (supplied.top_p)

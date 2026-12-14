@@ -12,7 +12,7 @@
 - **高并发**：单台 Strix Halo 节点在 16 路以上并发下保持满载，每路最长可达 256K 上下文（§1）。
 - **公平调度**：预填充与解码统一混合批处理，配合防饥饿调度，高负载下不会有请求被饿死（§1）。
 - **多模型单端口**：32 个目录模型（GPU、NPU 与 CPU 后端）并行服务，可通过内置 `/admin` 控制台在运行期加载与卸载（§3）。
-- **多种量化格式**：K 系列、IQ4、MXFP4、ROCmFP4 等，各引擎的支持清单见[支持的量化格式](#支持的量化格式)（§3）。
+- **多种量化格式**：K 系列、IQ4、MXFP4、ROCmFP4 等，各引擎的支持清单见[支持的量化格式](docs/MODEL_CATALOG.zh-CN.md#3-支持的量化格式)（§3）。
 - **FlashAttention 与 Split-K 注意力**：WMMA FlashAttention 预填充与 Split-K 解码注意力，让长上下文解码从短提示到 256K 都保持在内存带宽上限附近（§2）。
 - **高效 KV 缓存**：分块 INT8 与 4-bit 紧凑布局，显著降低每个会话占用的内存（§2）。
 - **低精度计算**：以量化权重降低内存带宽需求与成本（§2）。
@@ -21,8 +21,7 @@
 **目录：** [核心特性](#mbufo-核心特性) ·
 [§1 高并发架构](#1-高并发架构) ·
 [§2 低精度计算与成本优化](#2-低精度计算与成本优化) ·
-[§3 GGUF 全家族支持与多模型路由](#3-gguf-全家族支持与多模型路由) ·
-[快速开始](#快速开始) ·
+[§3 模型清单、`/admin` 与配置指南](#3-模型清单admin-与配置指南) ·
 [性能基准](#性能基准gfx1151-strix-halo) ·
 [从源码构建](#从源码构建) ·
 [文档索引](#文档索引) ·
@@ -213,176 +212,22 @@ Embedding 与重排序（经由 HTTP 服务端的单次请求，长度单位为 
 
 ---
 
-## 3. GGUF 全家族支持与多模型路由
+## 3. 模型清单、`/admin` 与配置指南
 
-### 支持的模型家族
+完整模型家族对照表、启动方式、进入 `/admin` 控制台、MCP Server 接线与 Agent 客户端调参说明已独立拆分为多语系专章：
 
-通过内置多模型路由器，单一 HTTP 端口即可统筹调度：上方 21 个 GGUF 家族与 4 个 safetensors 家族（ASR、TTS、图像、音视频），下方分隔线起 12 个 NPU 项目：
+| 指南文件 | 涵盖内容 |
+| --- | --- |
+| **[模型清单与量化格式总表](docs/MODEL_CATALOG.zh-CN.md)** | 21 个 GGUF 家族、4 个 GPU safetensors 家族、XDNA2 Strix Halo NPU 全模型状态（`D3`、`Whisper`、`Qwen3-ASR/TTS`、`FLUX.2`、`Z-Image`、`PP-OCRv5`、`GOT-OCR2`、`InternVL2.5`、`Qwen3-VL-2B`、`SigLIP`、`EmbeddingGemma 2`、`bge-m3/reranker`）与各引擎量化矩阵 |
+| **[启动、`/admin` 与 MCP 配置指南](docs/SETUP_AND_MCP.zh-CN.md)** | `serve llm` 与 `--multi-model` 启动方式、进入与操作 `http://<host>:8741/admin`、API 端点、开启 MCP Server（`:8742/mcp` / stdio）、实时器官绑定与每张模型卡默认参数调优（`mcp.organs`） |
+| **[Agent 客户端配置指南](docs/AGENT_CLIENTS.zh-CN.md)** | OpenCode、DSH、Codex 等客户端接线、Thinking 控制、采样预设表与防重复循环规范 |
 
-| 模型 | 参数量 | 投机草稿支持 | 特性与架构亮点 |
-| --- | --- | --- | --- |
-| **Qwen3.8 Flash-Next**（主力） | 125B-A6B MoE | MTP | ROCmFP4-FAST / UD-Q4_K_XL、Blocked-Q8 KV |
-| **Qwen4 35B-A3B**（实验性） | 35B-A3B MoE | MTP / DFlash2 | `qwen4exp`（融合 QKV/gate、beta/alpha、HC down_inject）、UD-Q4_K_M（推荐）/ MXFP4_MOE / Q8_0 / UD-Q4_K_XL+ BF16 视觉、Blocked-Q8 KV |
-| **Qwen3.8 27B** | 27B Dense | DFlash2 (含 Q8) | 支持 Dense 与 MoE 路径，推荐 UD-Q4_K_XL |
-| **Gemma 4 26B-A4B** | 26B-A4B | MTP (F16 镜像) | 具备原生 Tool 支持，SWA 共用 Q8 |
-| **Gemma 4 E4B / E2B** | 4B / 2B 有效參數（逐層嵌入） | — | Q4_0 QAT；PLE（Q6_K gather）、共用 KV 層、WMMA 大 head prefill |
-| **Gemma-4-12B** | 12B Dense | — | 支持 K-quant 预转换与 WMMA Q8 Prefill |
-| **Qwen3.5-35B-A3B** | 35B-A3B MoE | — | 支持 qwen35moe 架构路径 |
-| **Qwen3.6-35B-A3B** | 35B-A3B MoE | — | Q6_K→Q8_0 加载、Split-K MoE 解码 |
-| **Ornith-1.5-35B-A3B** | 35B-A3B MoE | — | `qwen35moe` 混合 SSM/Attention、ROCmFP4 / Q4_K_M + BF16 视觉 (`width=2048`) |
-| **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | MTP | 基于 Ornith-1.5 (`qwen35moe`) 的编程开发与去审查安全微调版；支持 Q3_K/Q4_K/Q5_K/Q6_K/Q8_0 (`-GGUF-MTP`) |
-| **GPT-OSS 20B / 120B** | 20B / 117B MoE | — | 原生 MXFP4 矩阵核心、120B 支持零拷贝流式上传 |
-| **Muse Glimmer 30B** | 30B | DFlash (~89%) | ATEM 工具调用、W8A8 / Q8_0 支持 |
-| **Llama-3.1-8B** | 8B Dense | — | 标准 Dense GQA 支持 |
-| **DeepSeek V4 Flash** | MoE（IQ2/Q2/Q8 混合 GGUF） | DSpark | MLA decode、ds4 一致 kernel、約 81 GiB 常駐 |
-| **Inkling-2-Mini** | 26B-A5.4B Loop-MoE | DSpark (BF16 / Q8_0) | 3x 循环核心 + `mmproj-BF16` 视觉、WMMA Split-K 验证、原生 Tool Calling |
-| **Laguna 2.1 (XS / S)** | 33B-A3B / 118B-A8B MoE | — | 1:3 全局（YaRN）/ SWA-512 双 RoPE、per-head softplus gate、sigmoid+bias top-8/10 MoE + 共享专家 |
-| **Qwen3-Embedding-0.6B** | 0.6B | — | 缓存池化 Single-Prefill 执行器 |
-| **bge-m3** | 0.6B XLM-R | — | CLS 池化、Q4_K_M 加载器、hipBLASLt 调优 |
-| **EmbeddingGemma 2** | 约 0.3B Gemma-4 编码器（文本路径） | — | 双向注意力：20 层滑动窗口（±512）与 4 层全局层（head_dim 256 / 512）、逐层输入、平均池化、768 维输出 |
-| **bge-reranker-v2-m3** | Cross-Encoder | — | BERT 分派、多序列 Padding 批次加速 |
-| **Qwen3-Reranker** | Cross-Encoder | — | Qwen 分派、共用 Rerank 评分头 |
-| **Qwen3-ASR 1.7B** | 1.7B | — | BF16 safetensors、決定性 greedy 解码 |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | — | BF16 safetensors、F32 波形解码器 |
-| **Qwen-Image-2.1** | Diffusion transformer | — | BF16 safetensors、Qwen3-VL 提示编码器、RGBA VAE |
-| **MiniMax H3** | 50 區塊 BF16 transformer | — | HIP transformer、VisualVAE / AudioVAE、MP4 合成 |
-
----
-
-### ⚡ NPU 模型（XDNA2 Strix Halo NPU）
-
-| 模型 | 参数量 | 格式／后端 | HTTP 路由 | 状态 |
-| --- | --- | --- | --- | --- |
-| **D3-Lite / Nano / Mini / Turbo / Ultra** | 0.8B / 2B / 4B / — / — | Q4NX（flm NPU2） | `POST /v1/systemone` | ✅ 已上线（router 代理＋admin 卡片；⚡ DECIDE 专用，qwen3.8 维持 CHAT） |
-| **Whisper-V3-Turbo** | 0.8B | Q8（自有 NPU 引擎；flm Q4NX sidecar 仍可用） | `POST /v1/audio/transcriptions` | ✅ 已上线（admin 可加载 `whisper-turbo-npu`；编码器在 NPU，解码器预设在 CPU，`MBUFO_WHISPER_DECODER=npu` 可还原） |
-| **EmbeddingGemma 2** | 约 0.3B | Q8 bfp16ebs8（算子图） / Q4 q4nx | `/v1/embeddings`（NPU lane） | 🧪 较长输入走 NPU；128 token 以内由主机 fp32 孪生模型服务（`MBUFO_EMB_CPU_MAX_TOKENS`） |
-| **bge-m3** | 0.6B XLM-R | Q8（算子图） | `/v1/embeddings`（NPU lane） | 🧪 较长输入走 NPU；12 token 以内走主机孪生模型（编码器 cos 0.999924） |
-| **bge-reranker-v2-m3** | Cross-Encoder | Q8（算子图） | `/v1/reranking`（NPU lane） | 🧪 执行期已验证（评分差约 1e-5） |
-| **FLUX.2-klein-4B** | 4B DiT | 仅 Q8（Q4 禁用，cos 0.853） | `/v1/images/generations`（`flux2-klein-4b-npu`） | ✅ 已上线（admin 可加载的 NPU 图像后端；E2E cos(pipe)=0.9485 q8） |
-| **Z-Image-Turbo** | DiT | 仅 Q8（Q4 禁用，cos 0.975） | `/v1/images/generations`（`z-image-turbo-npu`） | ✅ 已上线（admin 可加载的 NPU 图像后端；E2E cos(pipe)=0.9918 q8） |
-| **PP-OCRv5** | det + rec | Paddle 图执行器（卷积／矩阵乘在主机，长序列注意力在 NPU） | 尚无 | 🧪 仅测试驱动程式（rec CER 1.63%，Paddle 为 1.49%；对模糊／低对比发票较弱） |
-| **SigLIP base / so400m** | 视觉塔 | 图执行器，NPU 注意力 | 尚无 | 🧪 仅测试驱动程式（检索结果与 torch 相同；so400m 每 100 张 132 秒 → 81 秒） |
-| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | 图执行器 + NPU Q8 解码器 | 尚无 | 🧪 仅测试驱动程式（与 transformers 相比 39/50 token 流完全一致；单一 448 px 图块） |
-| **GOT-OCR2** | SAM ViT + 0.5B LM | 图执行器 + NPU Q8 解码器 | 尚无 | 🧪 仅测试驱动程式（8/10 页完全一致；CER 8.98%，对照 9.10%） |
-| **Qwen3-VL-2B** | ViT + 2B LM | 图执行器 + NPU Q8 解码器 | 尚无 | 🧪 仅测试驱动程式（与 transformers 相比 50/50 token 流完全一致） |
-
-### 支持的量化格式
-
-各引擎均直接读取 GGUF；下表为各引擎接受的格式（不在清单内的格式会在加载时连同张量名称一并拒绝，绝不会被当成其他格式解码）。细节、限制与各组合的验证方式见 [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md)。
-
-| 引擎 | 稠密／注意力权重 | 路由专家 |
-| --- | --- | --- |
-| **Qwen 27B / Qwen3.5-3.6 MoE** | Q8_0、Q4_K、Q5_K、Q6_K、Q3_K、IQ4_NL、IQ4_XS、IQ3_S、ROCmFP4、ROCmFP4_FAST、BF16 / F32（不接受 F16；投影另接受 Q8_K） | Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、Q2_K、Q4_K、Q5_K、Q6_K、IQ2_XXS、MXFP4、ROCmFP4、ROCmFP4_FAST |
-| **Qwen3.8 Flash-Next** | 原生：Q8_0、Q6_K、ROCmFP4 / FAST、MXFP4、F16 / BF16 / F32；加载时转为 Q8_0：Q4_K、Q5_K、Q4_0、Q4_1、Q5_0、Q5_1、Q2_K、Q3_K、IQ4_XS、IQ4_NL | Q4_K、Q5_K、Q6_K、Q5_1、Q8_0、Q4_0、Q3_K、Q2_K、ROCmFP4_FAST、MXFP4 |
-| **Qwen4-35B-A3B**（`qwen4exp`，使用 Flash-Next 引擎） | 同 Flash-Next | 同 Flash-Next，另加 IQ4_XS（加载为 Q4_0） |
-| **Gemma 4（26B-A4B、E4B、E2B、12B）** | Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、F16 / BF16 / F32 | 同左（Q4_0 走快速 MoE 路径） |
-| **GPT-OSS 20B / 120B** | Q8_0、Q5_0、Q4_K 及 F16 / BF16 / F32 注意力 | MXFP4（原生）、Q4_0、Q8_0、Q5_1（K 系列无法编码其 2880 宽的专家） |
-| **Muse Glimmer、Llama-3.1** | Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、F16 / BF16 / F32 | - |
-| **DeepSeek V4 Flash** | 已发布的 IQ2_XXS / Q2_K / Q8_0 混合配方 | IQ2_XXS、Q2_K、Q4_K |
-| **Inkling-2-Mini** | 保留 Q8_0、Q4_K、Q5_K、Q6_K；其他格式（BF16、F32 等）转为 F16 | NVFP4→Q4_0；保留 Q4_0、Q8_0；Q4_K、Q5_K、Q6_K→Q8_0 |
-| **Laguna 2.1（XS / S）** | Q4_K_M 版本；BF16 于加载时转 F16 | Q6_K 专家 down 于加载时转 Q8_0 |
-| **bge-m3、bge-reranker-v2-m3** | F32 / F16 / BF16；投影另接受 Q4_K、Q5_K、Q6_K、Q8_0 | - |
-| **Qwen3-Embedding、Qwen3-Reranker（NPU lane）** | F32 / F16 / BF16 / Q8_0 | - |
-| **EmbeddingGemma 2** | BF16（由 `tools/convert/embeddinggemma2_to_gguf.py` 生成 GGUF） | - |
-
-嵌入查表、行反量化、行点积内核与主机端反量化器共用同一份格式注册表（`core/quant/quant_traits.hpp`）：F32、F16、BF16、Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K、IQ4_NL、IQ4_XS、IQ2_XXS、MXFP4、ROCmFP4、ROCmFP4_FAST、ROCmFP3。KV 缓存：F16，或分块 INT8（Q8），内存约减半，并保持精确连续性的 split-K 注意力。
-
-### 生产级异构多模型并驻（Multi-Model Co-Residency）与 `/admin` 控制台
-
-执行 `serve llm --multi-model` 可将 MBufo 转为单一端口（如 `:8741` 或 `:8080`）的**异构多模型并驻服务器**。多颗不同架构的 GGUF 模型（MoE 主力模型 + Dense 次要模型 + Vision `mmproj` 视觉挂件 + `MTP`/`DFlash2` 投机解码草稿模型）可**同时常驻于 Strix Halo 统一内存（UMA）中并发服务**，无须反复卸载重载。
-
-#### 核心能力与架构亮点
-- **异构多模型同时并驻**：只要统一内存容量允许（例如 128 GB UMA 同时加载 94 GiB `Qwen3.8-Flash-Next` 与 13 GiB `Qwen3.8-27B`），多颗模型可同时在线并各自拥有独立的 Session Slots 与 KV 缓存池。客户端只需在 `/v1/chat/completions` 或 `/v1/messages` 的 JSON payload 指定 `"model"`（支持 ID 或自定义别名 `aliases`）即可精准路由。
-- **内置 `/admin` Web UI 管理控制台**：浏览器直接打开 `http://<host>:<port>/admin` 即可使用：
-  - **顶部固定式 Unified Memory & VRAM Gate**：实时显示 Strix Halo UMA 各模型常驻占用、System/KV 缓冲池与安全保留区；鼠标悬停在目录模型上时，以单行实时预览“可直接并驻”或“需触发 LRU 置换”的内存差额。
-  - **已加载模型与实时 Slot 监控**：实时查看每颗模型的每个 Session Slot 状态（`BUSY` / `IDLE`、KV 缓存 Token 数、闲置时间），一键切换 Primary 默认模型或无损卸载。
-  - **本地 GGUF 模型目录自动扫描（`/admin/catalog`）**：自动递归扫描 `MBUFO_MODELS_DIR`（或模型所在母目录），自动合并多分割文件（shards）并自动配对同目录下的 `mmproj` 视觉权重与 `MTP`/`DFlash2` 草稿模型。
-  - **内置多模型流式 Playground**：直接在网页上选择任一并驻模型发送 OpenAI / Anthropic 流式请求，实时测量 TTFT 与 Decode tok/s。
-- **零模型待机启动（Zero-Model Standby）**：支持不带 `--model` 直接执行 `mbufo serve llm --multi-model -p 8741`（仅占用约 86 MiB RSS），启动后直接从 `/admin` 网页点选加载所需模型。
-- **安全内存闸门与无损排空**：`/admin/load` 自动保留安全边界（`MBUFO_MULTI_SAFETY_MIB`，默认 `2048` MiB）。空间不足时可自动对闲置的非默认模型执行 **LRU 置换卸载**（若设 `"allow_evict": false` 则返回 `409 insufficient_memory` 拒绝加载以保护现有并驻模型）；卸载模型时会等待进行中的请求生成完毕才释放内存。
-
-#### 端点一览
-
-| 端点 | 方法 | 功能说明 |
-| --- | --- | --- |
-| `/admin` | GET | 内置多模型并驻管理 Web UI 仪表盘与实时测试 Playground |
-| `/v1/chat/completions` | POST | OpenAI 聊天对话接口（依 `"model"` ID/别名自动路由，未填则回退至默认模型） |
-| `/v1/messages` | POST | Anthropic Messages 接口（依 `"model"` ID/别名自动路由，支持 Claude Code 等工具） |
-| `/v1/embeddings` | POST | 向量嵌入接口（支持 bge-m3、Qwen3-Embedding、EmbeddingGemma 2） |
-| `/v1/reranking` | POST | 文本重排序接口（支持 bge-reranker-v2-m3、Qwen3-Reranker） |
-| `/admin/models` | GET | 查询当前并驻模型列表、各 Slot 状态与 UMA 内存遥测数据 |
-| `/admin/catalog` | GET | 扫描本地 GGUF 模型库并自动配对 `mmproj` 与 `MTP`/`DFlash2` 附属权重 |
-| `/admin/load` | POST | 动态热加载新模型并驻（支持自定义别名、Speculative、Vision 与 LRU 保护） |
-| `/admin/default` | POST | 动态切换默认主模型（`{"id": "<model-id>"}`） |
-| `/admin/eject` | POST | 在线无损卸载指定模型，待任务排空后平滑释放内存 |
-
----
-
-## 快速开始
-
-### 1. 启动主推理服务（以 Qwen3.8 Flash-Next 为例）
+快速启动预览（完整参数与 API 示例请见[启动、`/admin` 与 MCP 配置指南](docs/SETUP_AND_MCP.zh-CN.md)）：
 
 ```sh
-./build/release/mbufo serve llm \
-  --model models/qwen3.8-rocmfp4/v2q8k/Qwen3.8-Flash-Next-ROCmFP4-FAST-v2q8k.gguf \
-  --mmproj models/qwen3.8-flash-next/mmproj-BF16.gguf \
-  --mtp-model models/qwen3.8-flash-next/MTP/agentionai-MTP-Q8_0.gguf \
-  --speculative mtp --think off \
-  --served-model-name mbufo-qwen3.8-flash-next \
-  --sessions 2 -c 262144 --kv-quant q8 -p 8741
-```
-
-### 2. 多模型并驻模式（启用 `--multi-model` 与 `/admin` Web UI）
-
-```sh
-# 方式 A：带默认主力模型启动，并开启多模型并驻与 /admin 控制台
-./build/release/mbufo serve llm --multi-model \
-  --model models/qwen3.8-rocmfp4/v2q8k/Qwen3.8-Flash-Next-ROCmFP4-FAST-v2q8k.gguf \
-  --mmproj models/qwen3.8-flash-next/mmproj-BF16.gguf \
-  --mtp-model models/qwen3.8-flash-next/MTP/agentionai-MTP-Q8_0.gguf \
-  --speculative mtp --think off \
-  --served-model-name mbufo-qwen3.8-flash-next \
-  --sessions 2 -c 262144 --kv-quant q8 -i 0.0.0.0 -p 8741
-
-# 方式 B：零模型待机启动（不预载模型，直接由 http://localhost:8741/admin 网页菜单加载）
 MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -i 0.0.0.0 -p 8741
+# 浏览器打开 http://localhost:8741/admin 即可热加载模型与配置 MCP Server
 ```
-
-启动后直接用浏览器打开 **`http://localhost:8741/admin`** 即可通过图形化界面管理多模型并驻。
-
-### 3. 多模型并驻 API 调用示例
-
-```sh
-# 动态热加载第二颗模型（Qwen3.8-27B）与主力模型同时并驻（设置 allow_evict: false 确保不踢除现有模型）
-curl http://localhost:8741/admin/load \
-  -H "Content-Type: application/json" \
-  -d '{
-    "id": "qwen3.8-27b",
-    "aliases": ["27b", "fast-dense"],
-    "path": "models/qwen3.8-27b/Qwen3.8-27B-Q4_0_ROCMFP4_FAST.gguf",
-    "max_context": 32768,
-    "session_count": 1,
-    "kv_cache_quant": "q8",
-    "speculative": "off",
-    "allow_evict": false
-  }'
-
-# 同一端口 (:8741) 同时对两颗并驻模型发送推理请求
-curl http://localhost:8741/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "mbufo-qwen3.8-flash-next", "messages": [{"role": "user", "content": "请用一句话自我介绍。"}]}'
-
-curl http://localhost:8741/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "27b", "messages": [{"role": "user", "content": "请用一句话自我介绍。"}]}'
-
-# 切换默认模型、查询并驻状态与内存占用、或卸载指定模型
-curl http://localhost:8741/admin/default -H "Content-Type: application/json" -d '{"id": "qwen3.8-27b"}'
-curl http://localhost:8741/admin/models
-curl http://localhost:8741/admin/eject -H "Content-Type: application/json" -d '{"id": "qwen3.8-27b"}'
-```
-
-兼容于 OpenAI SDK、Open WebUI、VS Code 等前端工具，Base URL 设置为 `http://localhost:8080/v1` 即可。完整接口协议详见 [docs/SERVER.md](docs/SERVER.md)。
 
 ---
 
@@ -456,11 +301,15 @@ cmake --build --preset release --parallel 4
 
 | 文档路径 | 说明内容 |
 | --- | --- |
+| [docs/MODEL_CATALOG.zh-CN.md](docs/MODEL_CATALOG.zh-CN.md) | GPU / GGUF / NPU 完整模型清单与支持量化格式总表 |
+| [docs/SETUP_AND_MCP.zh-CN.md](docs/SETUP_AND_MCP.zh-CN.md) | 启动模式、进入与操作 `/admin`、HTTP 端点与 MCP Server 配置指南 |
+| [docs/AGENT_CLIENTS.zh-CN.md](docs/AGENT_CLIENTS.zh-CN.md) | Agent 客户端配置（OpenCode、DSH、Codex、通用 OpenAI-compatible 工具）：思考模式、采样预设与防循环设置 |
 | [docs/MIXED_BATCH.md](docs/MIXED_BATCH.md) | 混合批处理架构设计、核心不变量与实测矩阵 |
 | [docs/KV-CACHE.md](docs/KV-CACHE.md) | 对话缓存与组件生命周期管理 |
 | [docs/KV-V4.md](docs/KV-V4.md) | 4-bit KV 块布局规范与数值精确度度量 |
 | [docs/SERVER.md](docs/SERVER.md) | HTTP API 接口规范与通讯协议 |
 | [docs/CLI.md](docs/CLI.md) | 命令行参数完整指南 |
+| [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md) | 量化格式兼容性与加载检查规则 |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 开发者指引、测试配置与构建 Preset |
 | [docs/TESTING.md](docs/TESTING.md) | 自动化 CI 测试组与本地验证规范 |
 | [docs/models/README.md](docs/models/README.md) | 各模型家族专属调优与配置指南 |
@@ -477,7 +326,7 @@ cmake --build --preset release --parallel 4
 
 ---
 
-readme-cn-ptr## 授权与致谢
+## 授权与致谢
 
 上游 gufo 采用 MIT 授权条款；第三方依赖库授权声明详见 [NOTICE](NOTICE)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 `licenses/`。模型权重文件依其各原始发布者之许可协议规范。
 

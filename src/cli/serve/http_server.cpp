@@ -1,4 +1,5 @@
 #include "src/cli/serve/http_server.hpp"
+#include "src/cli/serve/npu_vision_service.hpp"
 #include "src/cli/serve/model_admin_ui.hpp"
 
 #include <arpa/inet.h>
@@ -864,6 +865,15 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     model["capability"] = "image";
     data.push_back(std::move(model));
   }
+  for (const auto& v : GlobalNpuVisionService().LoadedModels()) {
+    json::Value m = json::Value::object();
+    m["id"] = v.id;
+    m["object"] = "model";
+    m["created"] = Now();
+    m["owned_by"] = "mbufo-npu-vision";
+    m["capability"] = v.task;
+    data.push_back(std::move(m));
+  }
   resp["data"] = std::move(data);
   return Ok(resp);
 }
@@ -945,6 +955,15 @@ HttpResponse RegistryModels(const ModelRegistry& registry,
       m["capability"] = "image_generation";
       data.push_back(std::move(m));
     }
+  }
+  for (const auto& v : GlobalNpuVisionService().LoadedModels()) {
+    json::Value m = json::Value::object();
+    m["id"] = v.id;
+    m["object"] = "model";
+    m["created"] = Now();
+    m["owned_by"] = "mbufo-npu-vision";
+    m["capability"] = v.task;
+    data.push_back(std::move(m));
   }
   resp["data"] = std::move(data);
   return Ok(resp);
@@ -2578,6 +2597,203 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     return Err(503, "Service Unavailable",
                "Qwen3-ASR service is not configured", "server_error",
                "asr_service_unavailable");
+  }
+  if (req.path == "/v1/ocr") {
+    if (req.method != "POST")
+      return Err(405, "Method Not Allowed", "POST required", "invalid_request_error", "method_not_allowed");
+    json::Value body;
+    try { body = json::parse(req.body); } catch (const std::exception& e) {
+      return Err(400, "Bad Request", e.what(), "invalid_request_error", "parse_error");
+    }
+    if (!body.is_object())
+      return Err(400, "Bad Request", "request body must be an object", "invalid_request_error", "invalid_request");
+    std::string img_spec = body.member_str("image", body.member_str("image_url", ""));
+    if (img_spec.empty())
+      return Err(400, "Bad Request", "'image' is required", "invalid_request_error", "missing_image");
+    std::vector<std::uint8_t> img_bytes;
+    std::string lerr;
+    if (!NpuVisionService::LoadImageSpec(img_spec, &img_bytes, &lerr))
+      return Err(400, "Bad Request", lerr.c_str(), "invalid_request_error", "invalid_image");
+    json::Value out;
+    std::string used, rerr;
+    if (!GlobalNpuVisionService().RunOcr(body.member_str("model"), img_bytes,
+                                         body.member_str("prompt"), &used, &out, &rerr)) {
+      return Err(503, "Service Unavailable", rerr.c_str(), "server_error", "ocr_unavailable");
+    }
+    return Ok(out);
+  }
+  if (req.path == "/v1/vision") {
+    if (req.method != "POST")
+      return Err(405, "Method Not Allowed", "POST required", "invalid_request_error", "method_not_allowed");
+    json::Value body;
+    try { body = json::parse(req.body); } catch (const std::exception& e) {
+      return Err(400, "Bad Request", e.what(), "invalid_request_error", "parse_error");
+    }
+    if (!body.is_object())
+      return Err(400, "Bad Request", "request body must be an object", "invalid_request_error", "invalid_request");
+    std::string img_spec = body.member_str("image", body.member_str("image_url", ""));
+    if (img_spec.empty())
+      return Err(400, "Bad Request", "'image' is required", "invalid_request_error", "missing_image");
+    std::vector<std::uint8_t> img_bytes;
+    std::string lerr;
+    if (!NpuVisionService::LoadImageSpec(img_spec, &img_bytes, &lerr))
+      return Err(400, "Bad Request", lerr.c_str(), "invalid_request_error", "invalid_image");
+    std::string reply, used, rerr;
+    std::size_t p_tok = 0, c_tok = 0;
+    const std::size_t max_tok = body.member_size("max_tokens", 512);
+    if (!GlobalNpuVisionService().RunVisionChat(body.member_str("model"), img_bytes,
+                                                body.member_str("prompt"), max_tok,
+                                                &used, &reply, &p_tok, &c_tok, &rerr)) {
+      return Err(503, "Service Unavailable", rerr.c_str(), "server_error", "vision_unavailable");
+    }
+    json::Value out = json::Value::object();
+    out["model"] = used;
+    out["text"] = std::move(reply);
+    json::Value usage = json::Value::object();
+    usage["prompt_tokens"] = static_cast<std::uint64_t>(p_tok);
+    usage["completion_tokens"] = static_cast<std::uint64_t>(c_tok);
+    usage["total_tokens"] = static_cast<std::uint64_t>(p_tok + c_tok);
+    out["usage"] = std::move(usage);
+    return Ok(out);
+  }
+  if (req.method == "POST" && req.path == "/v1/embeddings") {
+    const std::string req_model = RequestedModelName(req);
+    if (!req_model.empty() && GlobalNpuVisionService().IsLoaded(req_model)) {
+      json::Value body;
+      try { body = json::parse(req.body); } catch (const std::exception& e) {
+        return Err(400, "Bad Request", e.what(), "invalid_request_error", "parse_error");
+      }
+      std::string img_spec = body.member_str("image", "");
+      if (img_spec.empty()) {
+        const auto* inp = body.find("input");
+        if (inp != nullptr && inp->is_string()) img_spec = inp->str();
+        else if (inp != nullptr && inp->is_array() && !inp->items().empty() && inp->items()[0].is_string())
+          img_spec = inp->items()[0].str();
+      }
+      if (img_spec.empty())
+        return Err(400, "Bad Request", "'input' or 'image' is required", "invalid_request_error", "missing_image");
+      std::vector<std::uint8_t> img_bytes;
+      std::string lerr, used, rerr;
+      if (!NpuVisionService::LoadImageSpec(img_spec, &img_bytes, &lerr))
+        return Err(400, "Bad Request", lerr.c_str(), "invalid_request_error", "invalid_image");
+      std::vector<float> emb;
+      if (!GlobalNpuVisionService().RunVisionEmbed(req_model, img_bytes, &used, &emb, &rerr))
+        return Err(400, "Bad Request", rerr.c_str(), "invalid_request_error", "vision_embed_failed");
+      json::Value vals = json::Value::array();
+      for (float v : emb) vals.push_back(json::Value(static_cast<double>(v)));
+      json::Value item = json::Value::object();
+      item["object"] = "embedding";
+      item["index"] = 0;
+      item["embedding"] = std::move(vals);
+      json::Value data = json::Value::array();
+      data.push_back(std::move(item));
+      json::Value out = json::Value::object();
+      out["object"] = "list";
+      out["model"] = used;
+      out["data"] = std::move(data);
+      json::Value usage = json::Value::object();
+      usage["prompt_tokens"] = 0;
+      usage["total_tokens"] = 0;
+      out["usage"] = std::move(usage);
+      return Ok(out);
+    }
+  }
+  if (req.method == "POST" && req.path == "/v1/chat/completions") {
+    const std::string req_model = RequestedModelName(req);
+    if (!req_model.empty() && GlobalNpuVisionService().IsLoaded(req_model)) {
+      json::Value body;
+      try { body = json::parse(req.body); } catch (const std::exception& e) {
+        return Err(400, "Bad Request", e.what(), "invalid_request_error", "parse_error");
+      }
+      std::string prompt;
+      std::string img_spec;
+      if (const auto* msgs = body.find("messages"); msgs != nullptr && msgs->is_array()) {
+        for (const auto& msg : msgs->items()) {
+          if (!msg.is_object()) continue;
+          const auto* content = msg.find("content");
+          if (content == nullptr) continue;
+          if (content->is_string()) {
+            if (msg.member_str("role") == "user") prompt = content->str();
+          } else if (content->is_array()) {
+            std::string acc_text;
+            for (const auto& part : content->items()) {
+              if (!part.is_object()) continue;
+              const std::string pt = part.member_str("type");
+              if (pt == "text") {
+                if (!acc_text.empty()) acc_text.push_back(' ');
+                acc_text += part.member_str("text");
+              } else if (pt == "image_url") {
+                if (const auto* iu = part.find("image_url"); iu != nullptr) {
+                  if (iu->is_string()) img_spec = iu->str();
+                  else if (iu->is_object()) img_spec = iu->member_str("url");
+                }
+              } else if (pt == "image") {
+                img_spec = part.member_str("image", part.member_str("url"));
+              }
+            }
+            if (msg.member_str("role") == "user" && !acc_text.empty()) prompt = acc_text;
+          }
+        }
+      }
+      if (img_spec.empty())
+        return Err(400, "Bad Request", "image_url or image is required for NPU vision model", "invalid_request_error", "missing_image");
+      std::vector<std::uint8_t> img_bytes;
+      std::string lerr, used, reply, rerr;
+      if (!NpuVisionService::LoadImageSpec(img_spec, &img_bytes, &lerr))
+        return Err(400, "Bad Request", lerr.c_str(), "invalid_request_error", "invalid_image");
+      std::size_t p_tok = 0, c_tok = 0;
+      const std::size_t max_tok = body.member_size("max_completion_tokens", body.member_size("max_tokens", 512));
+      if (!GlobalNpuVisionService().RunVisionChat(req_model, img_bytes, prompt, max_tok,
+                                                  &used, &reply, &p_tok, &c_tok, &rerr)) {
+        return Err(500, "Internal Server Error", rerr.c_str(), "server_error", "vision_failed");
+      }
+      const bool stream = body.find("stream") != nullptr && body.find("stream")->is_bool() && body.find("stream")->as_bool();
+      const auto now_s = static_cast<std::uint64_t>(Now());
+      if (stream) {
+        json::Value chunk = json::Value::object();
+        chunk["id"] = "chatcmpl-npu-vision";
+        chunk["object"] = "chat.completion.chunk";
+        chunk["created"] = now_s;
+        chunk["model"] = used;
+        json::Value delta = json::Value::object();
+        delta["role"] = "assistant";
+        delta["content"] = reply;
+        json::Value ch = json::Value::object();
+        ch["index"] = 0;
+        ch["delta"] = std::move(delta);
+        ch["finish_reason"] = "stop";
+        json::Value choices = json::Value::array();
+        choices.push_back(std::move(ch));
+        chunk["choices"] = std::move(choices);
+        HttpResponse resp;
+        resp.status = 200;
+        resp.reason = "OK";
+        resp.body = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+        resp.headers.emplace_back("Content-Type", "text/event-stream");
+        return resp;
+      }
+      json::Value out = json::Value::object();
+      out["id"] = "chatcmpl-npu-vision";
+      out["object"] = "chat.completion";
+      out["created"] = now_s;
+      out["model"] = used;
+      json::Value msg_obj = json::Value::object();
+      msg_obj["role"] = "assistant";
+      msg_obj["content"] = std::move(reply);
+      json::Value ch = json::Value::object();
+      ch["index"] = 0;
+      ch["message"] = std::move(msg_obj);
+      ch["finish_reason"] = "stop";
+      json::Value choices = json::Value::array();
+      choices.push_back(std::move(ch));
+      out["choices"] = std::move(choices);
+      json::Value usage = json::Value::object();
+      usage["prompt_tokens"] = static_cast<std::uint64_t>(p_tok);
+      usage["completion_tokens"] = static_cast<std::uint64_t>(c_tok);
+      usage["total_tokens"] = static_cast<std::uint64_t>(p_tok + c_tok);
+      out["usage"] = std::move(usage);
+      return Ok(out);
+    }
   }
   for (const auto& entry : routes_) {
     if (entry.first.first == req.method && entry.first.second == req.path) {
