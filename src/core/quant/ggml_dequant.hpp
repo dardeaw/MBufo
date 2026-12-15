@@ -164,6 +164,11 @@ inline constexpr std::int8_t kValuesIq4Nl[16] = {
       return 64;
     case core::GgmlType::kQ2_K:
     case core::GgmlType::kIQ2_XXS:
+    case core::GgmlType::kIQ2_XS:
+    case core::GgmlType::kIQ3_XXS:
+    case core::GgmlType::kIQ1_S:
+    case core::GgmlType::kIQ2_S:
+    case core::GgmlType::kIQ1_M:
     case core::GgmlType::kIQ4_XS:
     case core::GgmlType::kIQ3_S:
     case core::GgmlType::kQ3_K:

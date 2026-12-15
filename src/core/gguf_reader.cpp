@@ -747,9 +747,11 @@ bool GgufReader::ParseHeaders(std::string* error_msg) {
     tensors_.push_back(std::move(info));
   }
 
-  // Align data payload base to alignment boundary
+  // Align data payload base to alignment boundary. A split shard whose
+  // metadata ends exactly at EOF carries no tensor payload (e.g. DS41's
+  // first shard), so the alignment padding may run past the file end.
   const auto padding = (alignment_ - offset % alignment_) % alignment_;
-  if (offset > size_ || padding > size_ - offset)
+  if (offset > size_ || (padding > size_ - offset && !tensors_.empty()))
     return false;
   const std::size_t data_base = offset + padding;
   for (auto& tensor : tensors_) {
@@ -985,9 +987,8 @@ std::optional<ModelConfig> GgufReader::ExtractModelConfig(
         config.rope_sections[i] =
             (*ints)[i] < 0 ? 0 : static_cast<std::uint32_t>((*ints)[i]);
       }
-    } else if (const auto* uints =
-                   std::get_if<std::vector<std::uint64_t>>(
-                       &sections_meta->value);
+    } else if (const auto* uints = std::get_if<std::vector<std::uint64_t>>(
+                   &sections_meta->value);
                uints != nullptr && uints->size() == 4) {
       for (int i = 0; i < 4; ++i) {
         config.rope_sections[i] = static_cast<std::uint32_t>((*uints)[i]);

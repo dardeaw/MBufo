@@ -530,9 +530,11 @@ private:
 };
 
 /* Device pages mapped at chosen addresses; ranges whose buffers are never
- * live together share pages. ROCm's hipMemMap takes no offset into a
- * physical allocation, so the pool is one allocation per segment between
- * the ranges' boundaries. */
+ * live together share pages. The pool is one 2 MiB allocation per page
+ * (the fork PagePool pattern): this driver rejects hipMemCreate for
+ * non-4 KiB-aligned segment sizes and rejects SetAccess for large
+ * multi-segment handles after the first grants, while 2 MiB page handles
+ * mapped at gapped VAs grant cleanly (measured with standalone probes). */
 constexpr uint64_t kAliasPage = 2ull << 20;
 
 class AliasPool {
@@ -541,7 +543,8 @@ public:
   AliasPool(const AliasPool&) = delete;
   AliasPool& operator=(const AliasPool&) = delete;
   ~AliasPool() { Unmap(); }
-  /* Maps [va, va + bytes) onto the pool's [offset, offset + bytes). */
+  /* Maps [va, va + bytes) onto the pool's [offset, offset + bytes). Both
+   * must be page multiples (callers page-round buffer sizes). */
   void Add(char* va, uint64_t offset, uint64_t bytes) {
     ranges_.push_back({va, offset, bytes});
   }
@@ -564,29 +567,60 @@ public:
     hipMemAccessDesc access = {};
     access.location = prop.location;
     access.flags = hipMemAccessFlagsProtReadWrite;
-    std::vector<uint64_t> cuts;
-    for (const Range& r : ranges_)
-      cuts.insert(cuts.end(), {r.offset, r.offset + r.bytes});
-    std::sort(cuts.begin(), cuts.end());
-    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    const uint64_t total = bytes();
+    const size_t pages =
+        static_cast<size_t>((total + kAliasPage - 1) / kAliasPage);
     bool ok = true;
-    for (size_t i = 0; i + 1 < cuts.size() && ok; i++) {
+    for (size_t i = 0; i < pages && ok; i++) {
       hipMemGenericAllocationHandle_t handle{};
-      ok = hipMemCreate(&handle, cuts[i + 1] - cuts[i], &prop, 0) == hipSuccess;
+      ok = hipMemCreate(&handle, kAliasPage, &prop, 0) == hipSuccess;
       if (ok)
         handles_.push_back(handle);
     }
+    // Map page by page and grant each maximal VA-contiguous run of pages
+    // in one SetAccess call after its pages are mapped.
+    std::vector<char*> run_starts;
+    std::vector<uint64_t> run_lens;
+    const auto flush_run = [&]() {
+      if (!ok || run_starts.empty())
+        return;
+      char* start = run_starts.front();
+      uint64_t total_len = 0;
+      for (char* s : run_starts) {
+        const uint64_t len = kAliasPage;
+        const uint64_t begin = reinterpret_cast<uintptr_t>(s);
+        const uint64_t end = begin + len;
+        const uint64_t cur_end = reinterpret_cast<uintptr_t>(start) + total_len;
+        if (end > cur_end)
+          total_len = end - reinterpret_cast<uintptr_t>(start);
+      }
+      ok = hipMemSetAccess(start, total_len, &access, 1) == hipSuccess;
+      run_starts.clear();
+    };
     for (const Range& r : ranges_) {
-      size_t i =
-          std::lower_bound(cuts.begin(), cuts.end(), r.offset) - cuts.begin();
-      for (; ok && cuts[i] < r.offset + r.bytes; i++) {
-        char* at = r.va + (cuts[i] - r.offset);
-        const uint64_t len = cuts[i + 1] - cuts[i];
-        ok = hipMemMap(at, len, 0, handles_[i], 0) == hipSuccess;
+      const size_t first_page = static_cast<size_t>(r.offset / kAliasPage);
+      const size_t page_count =
+          static_cast<size_t>((r.bytes + kAliasPage - 1) / kAliasPage);
+      for (size_t k = 0; k < page_count && ok; k++) {
+        char* at = r.va + k * kAliasPage;
+        const uint64_t len = kAliasPage;
+        ok = hipMemMap(at, len, 0, handles_[first_page + k], 0) == hipSuccess;
         if (ok)
           maps_.emplace_back(at, len);
-        ok = ok && hipMemSetAccess(at, len, &access, 1) == hipSuccess;
+        if (ok) {
+          if (!run_starts.empty()) {
+            char* last = run_starts.back();
+            if (reinterpret_cast<uintptr_t>(at) !=
+                reinterpret_cast<uintptr_t>(last) + kAliasPage)
+              flush_run();
+          }
+          if (ok)
+            run_starts.push_back(at);
+        }
       }
+      flush_run();
+      if (!ok)
+        break;
     }
     if (!ok) {
       (void)hipGetLastError();
