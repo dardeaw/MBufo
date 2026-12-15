@@ -1770,6 +1770,12 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardPromptBatchMulti(
     QwenGpuExecutor* executor = item.executor;
     executor->CheckReset();
     executor->CheckPrefillCancellation();
+    // Demand-mapped KV pages must be backed before this batch writes them,
+    // exactly as ForwardPromptChunk does; the batched path previously
+    // skipped this and faulted on first write past the mapped frontier.
+    executor->arena_.EnsureKvRows(item.start_pos +
+                                    static_cast<std::uint32_t>(
+                                        item.tokens.size()));
     executor->replaying_ssm_state_ = false;
     executor->arena_.DisableSsmReplayCapture();
     const std::size_t batch_size = item.tokens.size();
