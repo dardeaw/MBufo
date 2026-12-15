@@ -49,6 +49,7 @@ struct ModelSpec {
     kGotOcr,
     kInternVl,
     kQwen3Vl,
+    kQwen35,
     kSiglip,
   };
   std::string id;
@@ -137,6 +138,18 @@ std::vector<ModelSpec> BuildSpecs() {
           448,
       },
       {
+          "qwen3.5-4b-npu",
+          "Qwen3.5-4B (ViT + hybrid GDN LM, NPU)",
+          "vision",
+          "VISION",
+          ModelSpec::Kind::kQwen35,
+          vr + "/qwen3.5-4b",
+          gr + "/qwen35_4b",
+          4600,
+          "Qwen3.5 4B multimodal VLM (448px ViT + Qwen3.5 hybrid LM Q4NX NPU)",
+          448,
+      },
+      {
           "siglip-base-npu",
           "SigLIP-Base-224 (NPU Image Embedding)",
           "embedding",
@@ -172,7 +185,10 @@ bool SpecAvailableOnDisk(const ModelSpec& sp) {
   if (sp.kind == ModelSpec::Kind::kSiglip) {
     return fs::exists(fs::path(sp.primary_dir) / "graph.json", ec);
   }
-  return fs::exists(fs::path(sp.primary_dir) / "model.safetensors", ec) &&
+  const bool has_weights =
+      fs::exists(fs::path(sp.primary_dir) / "model.safetensors", ec) ||
+      fs::exists(fs::path(sp.primary_dir) / "model.safetensors.index.json", ec);
+  return has_weights &&
          fs::exists(fs::path(sp.secondary_dir) / "graph.json", ec);
 }
 
@@ -720,7 +736,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.vocab = 151674;
       cfg.mode = npu::NpuQuantMode::kQ8Bfp16;
       cfg.eos = {151645, 151643};
-    } else {  // kQwen3Vl
+    } else if (spec.kind == ModelSpec::Kind::kQwen3Vl) {
       cfg.core.layers_prefix = "model.language_model.layers";
       cfg.core.norm_key = "model.language_model.norm.weight";
       cfg.core.layers = 28;
@@ -739,6 +755,42 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.vocab = 151936;
       cfg.mode = npu::NpuQuantMode::kQ8Bfp16;
       cfg.eos = {151645, 151643};
+    } else if (spec.kind == ModelSpec::Kind::kQwen35) {
+      cfg.core.layers_prefix = "model.language_model.layers";
+      cfg.core.norm_key = "model.language_model.norm.weight";
+      cfg.core.layers = 32;
+      cfg.core.hidden = 2560;
+      cfg.core.inter = 9216;
+      cfg.core.n_heads = 16;
+      cfg.core.n_kv_heads = 4;
+      cfg.core.head_dim = 256;
+      cfg.core.rms_eps = 1e-6F;
+      cfg.core.rope_theta = 10000000.0F;
+      cfg.core.qkv_bias = false;
+      cfg.core.qk_norm = true;
+      cfg.core.max_seq = 4096;
+      cfg.core.layer_types = {
+          "linear_attention", "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention", "full_attention"};
+      cfg.core.gdn_num_k_heads = 16;
+      cfg.core.gdn_num_v_heads = 32;
+      cfg.core.gdn_key_dim = 128;
+      cfg.core.gdn_val_dim = 128;
+      cfg.core.gdn_conv_kernel = 4;
+      cfg.core.rotary_factor = 0.25F;
+      cfg.core.attn_output_gate = true;
+      cfg.core.rms_zero_centered = true;
+      cfg.embed_name = "model.language_model.embed_tokens.weight";
+      cfg.head_name = "";
+      cfg.vocab = 248320;
+      cfg.mode = npu::NpuQuantMode::kQ4Q4nx;
+      cfg.eos = {248044, 248046};
     }
     inst->vlm_lm = std::make_unique<eng::VlmLanguageModel>();
     if (!inst->vlm_lm->Open(spec.primary_dir, &impl()->quant_engine, std::move(cfg), error)) {
@@ -864,7 +916,9 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
 
   const std::size_t H = inst.spec.kind == ModelSpec::Kind::kGotOcr
                             ? 1024
-                            : (inst.spec.kind == ModelSpec::Kind::kInternVl ? 896 : 2048);
+                            : (inst.spec.kind == ModelSpec::Kind::kInternVl
+                                   ? 896
+                                   : (inst.spec.kind == ModelSpec::Kind::kQwen35 ? 2560 : 2048));
   if (vis_out[0].data.size() < img_tok_count * H) {
     if (error != nullptr) *error = "vision output size mismatch";
     return false;
