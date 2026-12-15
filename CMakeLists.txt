@@ -325,8 +325,8 @@ if (OpenMP_CXX_FOUND)
 endif()
 
 if (ENGINE_ENABLE_HIP)
-  set_property(SOURCE src/models/minimax_h3/dit.hip
-    APPEND PROPERTY COMPILE_OPTIONS -O2)
+  # HIP device code is -O3 across production libraries; dit.hip previously
+  # carried a stray per-file -O2 that silently downgraded its kernels.
   target_sources(mbufo_core PRIVATE
     src/models/minimax_h3/audio_vae.hip
     src/models/minimax_h3/denoiser.hip
@@ -342,6 +342,12 @@ if (ENGINE_ENABLE_HIP)
     src/core/speculative/speculative_verifier.cpp
   )
   target_compile_definitions(mbufo_core PUBLIC ENGINE_ENABLE_HIP=1)
+  # HIP device code is -O3 in every production library (same options as
+  # mbufo_core_blocked_kv / mbufo_core_gemm). Without this, the MiniMax H3
+  # .hip TUs and snapshot_copy.hip silently compiled at RelWithDebInfo's
+  # -O2; dit.hip even carried a stray per-file -O2 on top.
+  target_compile_options(mbufo_core PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
   target_include_directories(mbufo_core SYSTEM PRIVATE
     ${HIPCUB_INCLUDE_DIR}
     ${ROCPRIM_INCLUDE_DIR})
