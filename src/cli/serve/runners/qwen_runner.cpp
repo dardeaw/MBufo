@@ -50,6 +50,7 @@
 #include "src/core/compute/npu/npu_scheduler.hpp"
 #include "src/core/engine/moe_contract.hpp"
 #include "src/core/hip/committed_backing.hpp"
+#include "src/mem/shared_rows.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
@@ -912,6 +913,11 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
     hip::TransferPool streams{64};
     std::unique_ptr<hip::CommittedBackingPool> pool;
     std::map<std::uint32_t, std::size_t> component_classes;
+    // Keeps checkpoint rows in the session pages that hold them; null where
+    // rows are copied to the pool instead.
+    std::shared_ptr<mem::SharedRows> shared;
+    std::atomic<std::size_t> shared_bytes{0};
+    std::size_t payload_capacity{0};
   };
   auto result = std::make_unique<ComponentCacheResources>();
   result->adapter = std::move(adapter);
@@ -1004,6 +1010,8 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
             std::to_string(backing->pool->CommittedBytes()) +
             " long_term_pinned_bytes=" +
             std::to_string(backing->pool->LongTermPinnedBytes()));
+    backing->payload_capacity = allocation.blocks * allocation.block_bytes;
+    backing->shared = mem::CreateSharedRows();
   };
   result->prepare_prefill = [backing](std::size_t tokens) {
     // Prepare after any fallback capture, alongside actual prefill work.
@@ -1016,6 +1024,45 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
   result->owner = backing;
   result->stream = [backing]() -> std::unique_ptr<cache::Stream> {
     return backing->streams.TryAcquire();
+  };
+  result->share =
+      [backing, &ledger](
+          const cache::PayloadRequest& request,
+          std::span<const std::byte> view) -> std::optional<cache::Payload> {
+    if (!backing->shared || view.size() != request.bytes)
+      return std::nullopt;
+    // Within the part of the budget the pool has not committed. Past it
+    // the budget is in pool blocks, free or not: the rows go there.
+    const auto committed = backing->pool ? backing->pool->CommittedBytes() : 0;
+    if (committed + backing->shared_bytes.load(std::memory_order_relaxed) +
+            request.bytes >
+        backing->payload_capacity)
+      return std::nullopt;
+    auto rows = backing->shared->Share(view);
+    if (!rows)
+      return std::nullopt;
+    cache::ResourceReservation reservation;
+    try {
+      reservation = ledger.ReserveShared(request.bytes);
+    } catch (const cache::ResourceExhausted&) {
+      return std::nullopt;
+    }
+    // The payload's owner: the shared page, counted until it is dropped.
+    struct Counted {
+      std::shared_ptr<const void> rows;
+      std::shared_ptr<Backing> backing;
+      std::size_t bytes;
+      ~Counted() {
+        backing->shared_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+      }
+    };
+    const auto* const data = rows.get();
+    backing->shared_bytes.fetch_add(request.bytes, std::memory_order_relaxed);
+    auto counted =
+        std::make_shared<Counted>(std::move(rows), backing, request.bytes);
+    return cache::Payload::Committed(
+        reservation.Convert(),
+        std::shared_ptr<const void>(std::move(counted), data));
   };
   result->allocate = [backing](const cache::PayloadRequest& request) {
     // Bound the logical capture, then assign whole shared backing pages.

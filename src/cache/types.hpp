@@ -51,6 +51,9 @@ struct Capabilities {
   // False explicitly describes models with no token-prefix continuation.
   bool continuation{false};
   bool persistent_encoding{false};
+  /// BeginSharedRestore may take rows in place (page mapping) instead of
+  /// loading them.
+  bool shared_restore{false};
 };
 
 }  // namespace mbufo::cache

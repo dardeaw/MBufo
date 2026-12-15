@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "src/core/hip/snapshot_copy.hpp"
+#include "src/core/hip/state_shared_page.hpp"
 
 namespace mbufo::models::qwen {
 namespace {
@@ -387,7 +388,9 @@ void ContinuationAdapter::RollbackPrefill(cache::Slot& slot) {
   FinishPrefill(slot);
 }
 cache::Capabilities ContinuationAdapter::GetCapabilities() const {
-  return {.continuation = true, .persistent_encoding = true};
+  return {.continuation = true,
+          .persistent_encoding = true,
+          .shared_restore = policy_.UsesFp16AttentionKv()};
 }
 std::span<const cache::ComponentDescriptor> ContinuationAdapter::Components()
     const {
@@ -451,6 +454,12 @@ const ContinuationComponent& ContinuationAdapter::Component(
 }
 void ContinuationAdapter::BeginRestore(
     cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
+  (void)BeginSharedRestore(slot, positions, {});
+}
+
+std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
+    cache::Slot& slot, std::span<const cache::ComponentPosition> positions,
+    std::span<const cache::RestoreSource> sources) {
   auto& state = As(slot);
   state.BeforeExecution();
   if (positions.size() != descriptors_.size())
@@ -477,6 +486,96 @@ void ContinuationAdapter::BeginRestore(
   Check(hipStreamSynchronize(state.executor->arena_.stream));
   if (state.draft)
     Check(hipStreamSynchronize(state.draft->executor_->stream_));
+  // Pages the checkpoint's rows already live in are mapped into the session
+  // as they are; every other row is loaded afterwards. Backing the rest
+  // comes after the plan: mapping first would occupy the taken pages.
+  std::vector<cache::RestoredRows> taken;
+  {
+    using mem::kPageBytes;
+    auto& arena = state.executor->arena_;
+    auto* region = arena.kv_region_.get();
+    if (region != nullptr && region->demand_mapped() &&
+        policy_.UsesFp16AttentionKv()) {
+      const auto park = mem::PagePark::ForDevice(0);
+      mem::RestorePlan plan(*region, park.get());
+      const auto& c = model_->GetConfig();
+      struct SegmentOf {
+        cache::ComponentId id;
+        std::size_t segment{};
+        std::size_t row_bytes{};
+        std::size_t valid_rows{};
+      };
+      std::vector<SegmentOf> segments;
+      for (const auto& component : components_) {
+        if (component.part != ContinuationPart::kKey &&
+            component.part != ContinuationPart::kValue)
+          continue;
+        const auto row = component.descriptor.row_bytes;
+        if (!row || kPageBytes % row != 0)
+          continue;
+        const std::size_t layer = component.layer / c.full_attention_interval;
+        const std::size_t plane = component.part == ContinuationPart::kValue
+                                      ? c.FullAttentionLayerCount()
+                                      : 0;
+        const auto& position = ordered[component.descriptor.id.value - 1];
+        segments.push_back({component.descriptor.id, plane + layer, row,
+                            static_cast<std::size_t>(position.valid_rows)});
+      }
+      for (const auto& source : sources) {
+        const auto found =
+            std::ranges::find(segments, source.component, &SegmentOf::id);
+        if (found == segments.end())
+          continue;
+        plan.Add(found->segment * std::size_t{context_} * found->row_bytes +
+                     source.first * found->row_bytes,
+                 source.bytes);
+      }
+      const auto adopted =
+          plan.Apply(static_cast<std::size_t>(ordered.front().valid_rows));
+      // Credit each adopted page to the rows it holds in its segment: the
+      // whole page when it lies inside one segment, else nothing (the
+      // loads bring those rows instead).
+      const std::size_t seg_bytes =
+          std::size_t{context_} *
+          (segments.empty() ? 0 : segments.front().row_bytes);
+      for (std::size_t page = 0; page < adopted.size(); ++page) {
+        if (!adopted[page] || seg_bytes == 0)
+          continue;
+        const std::size_t page_begin = page * kPageBytes;
+        const std::size_t seg_index = page_begin / seg_bytes;
+        const std::size_t seg_begin = seg_index * seg_bytes;
+        if (page_begin + kPageBytes > seg_begin + seg_bytes)
+          continue;
+        const auto found =
+            std::ranges::find(segments, seg_index, &SegmentOf::segment);
+        if (found == segments.end())
+          continue;
+        const std::size_t rows_per_page = kPageBytes / found->row_bytes;
+        const std::size_t first_row =
+            (page_begin - seg_begin) / found->row_bytes;
+        const std::size_t rows_end =
+            std::min(first_row + rows_per_page, found->valid_rows);
+        if (rows_end <= first_row)
+          continue;
+        coverage[found->id.value - 1].emplace_back(first_row * found->row_bytes,
+                                                   rows_end * found->row_bytes);
+        if (!taken.empty() && taken.back().component == found->id &&
+            taken.back().end == first_row)
+          taken.back().end = rows_end;
+        else
+          taken.push_back({found->id, static_cast<cache::Rows>(first_row),
+                           static_cast<cache::Rows>(rows_end)});
+      }
+      if (!adopted.empty()) {
+        std::string error;
+        if (!region->SettleRemaps(&error))
+          throw std::runtime_error("Qwen state page map failed: " + error);
+      }
+    }
+  }
+  // Restores write K/V rows without a forward pass: back the rest now.
+  state.executor->arena_.EnsureKvRows(
+      static_cast<std::uint32_t>(ordered.front().valid_rows));
   state.expected = std::move(ordered);
   state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});
@@ -488,6 +587,7 @@ void ContinuationAdapter::BeginRestore(
     state.draft_features.assign(components_.back().descriptor.state_bytes,
                                 std::byte{});
   state.restoring = true;
+  return taken;
 }
 cache::Completion ContinuationAdapter::Transfer(
     State& state, bool load, cache::Stream& stream,

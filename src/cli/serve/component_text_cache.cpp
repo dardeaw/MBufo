@@ -1127,8 +1127,45 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
           for (const auto& c : checkpoint.Components())
             positions.push_back(c.position);
           clean = false;
-          impl_->resources->adapter->BeginRestore(request.slot.Execution(),
-                                                  positions);
+          // Chunks whose storage the adapter may share take no load: say
+          // where they are. Rows still borrowed from a slot are left out;
+          // that slot's guard may yet copy them.
+          std::vector<cache::RestoreSource> sources;
+          std::vector<cache::RowPin> source_pins;
+          cache::ResourceReservation source_metadata;
+          if (impl_->resources->adapter->GetCapabilities().shared_restore) {
+            std::size_t count = 0;
+            for (const auto& c : checkpoint.Components())
+              if (c.descriptor.kind == cache::ComponentKind::kAppendRows)
+                count += c.chunks.size();
+            if (count != 0)
+              source_metadata =
+                  impl_->ledger.Reserve(cache::ResourceCategory::kMetadata,
+                                        count * (sizeof(cache::RowPin) +
+                                                 sizeof(cache::RestoreSource)));
+            sources.reserve(count);
+            source_pins.reserve(count);
+            for (const auto& c : checkpoint.Components()) {
+              if (c.descriptor.kind != cache::ComponentKind::kAppendRows)
+                continue;
+              for (const auto& chunk : c.chunks) {
+                const auto& storage = chunk.Storage();
+                if (storage.BorrowedFrom())
+                  continue;
+                auto pin = storage.PinRows();
+                const auto bytes =
+                    (chunk.End() - chunk.First()) * c.descriptor.row_bytes;
+                if (pin.Location() || pin.Bytes().size() < bytes)
+                  continue;
+                sources.push_back({c.descriptor.id, chunk.First(), chunk.End(),
+                                   pin.Bytes().first(bytes)});
+                source_pins.push_back(std::move(pin));
+              }
+            }
+          }
+          // Rows the adapter took in place, ascending per component.
+          const auto taken = impl_->resources->adapter->BeginSharedRestore(
+              request.slot.Execution(), positions, sources);
           // Every pin outlives all submitted loads, including failure drain.
           // Borrowed views name immutable native rows; materialized views name
           // assigned host backing. No source slot execution lease is needed.
@@ -1151,16 +1188,17 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
           TransferBatch transfers(impl_->resources->transfer_batch_size);
           std::size_t base = 0;
           for (const auto& c : checkpoint.Components()) {
-            auto load = [&](const cache::RowPin& pin, cache::Rows first,
-                            cache::Rows end) {
+            auto load_piece = [&](const cache::RowPin& pin, cache::Rows base,
+                                  cache::Rows first, cache::Rows end) {
               const auto bytes =
                   c.descriptor.kind == cache::ComponentKind::kPrivateState
                       ? c.descriptor.state_bytes
                       : (end - first) * c.descriptor.row_bytes;
               if (pin.Bytes().empty())
                 throw std::logic_error("RAM source has no readable view");
-              const std::span<const std::byte> buffer(pin.Bytes().data(),
-                                                      bytes);
+              const std::span<const std::byte> buffer(
+                  pin.Bytes().data() + (first - base) * c.descriptor.row_bytes,
+                  bytes);
               transfers.Add(
                   [&] { return impl_->resources->stream(); },
                   [&](cache::Stream& stream) {
@@ -1174,6 +1212,27 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                                      first, end, buffer, stream);
                   });
               request.restored += bytes;
+            };
+            // Loads rows [first, end), whose bytes start at the pin's,
+            // except those the adapter already took in place.
+            auto load = [&](const cache::RowPin& pin, cache::Rows first,
+                            cache::Rows end) {
+              auto at = first;
+              if (c.descriptor.kind != cache::ComponentKind::kPrivateState)
+                for (const auto& rows : taken) {
+                  if (rows.component != c.descriptor.id || rows.end <= at)
+                    continue;
+                  if (rows.first >= end)
+                    break;
+                  if (rows.first > at)
+                    load_piece(pin, first, at, rows.first);
+                  const auto skip = std::min(rows.end, end);
+                  request.restored += (skip - std::max(rows.first, at)) *
+                                      c.descriptor.row_bytes;
+                  at = skip;
+                }
+              if (at < end || first == end)
+                load_piece(pin, first, at, end);
             };
             if (c.private_state)
               load(pins[base++], 0, 0);
@@ -1608,10 +1667,17 @@ std::unique_ptr<TextRunnerSnapshot> ComponentTextCache::Lease::Capture() {
                ? cache::CheckpointPurpose::kLearned
                : cache::CheckpointPurpose::kPrompt,
            0},
-          [&](const cache::PayloadRequest&) {
+          [&](const cache::PayloadRequest& carried) {
             const auto i = next_buffer++;
             auto& buffer = buffers.at(i);
-            auto storage = borrowed[i].empty()
+            // Shared pages keep rows where they are written: no copy, and
+            // the borrow path (which copies on preservation) is skipped.
+            std::optional<cache::Payload> shared_storage;
+            if (!borrowed[i].empty() && cache.resources->share)
+              shared_storage = cache.resources->share(carried, borrowed[i]);
+            auto storage = shared_storage.has_value()
+                               ? std::move(*shared_storage)
+                           : borrowed[i].empty()
                                ? buffer.finish()
                                : buffer.borrow(request.slot, borrowed[i]);
             captured_capacity += storage.Bytes();

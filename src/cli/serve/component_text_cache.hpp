@@ -39,6 +39,11 @@ struct ComponentCacheResources {
   std::unique_ptr<cache::Adapter> adapter;
   cache::StreamLease stream;
   std::function<ComponentCaptureBuffer(const cache::PayloadRequest&)> allocate;
+  // Optional: retain append rows in the session pages that hold them
+  // (shared pages) instead of a copy. Nullopt keeps the copy path.
+  std::function<std::optional<cache::Payload>(const cache::PayloadRequest&,
+                                              std::span<const std::byte>)>
+      share;
   cache::StagingAllocator staging;
   // Prepare on-demand backing immediately before the next prefill chunk.
   std::function<void(std::size_t)> prepare_prefill;

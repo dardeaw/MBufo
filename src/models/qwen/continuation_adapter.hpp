@@ -61,6 +61,9 @@ public:
       const cache::Slot&, cache::Rows first, cache::Rows end) const override;
   void BeginRestore(cache::Slot&,
                     std::span<const cache::ComponentPosition>) override;
+  [[nodiscard]] std::vector<cache::RestoredRows> BeginSharedRestore(
+      cache::Slot&, std::span<const cache::ComponentPosition>,
+      std::span<const cache::RestoreSource>) override;
   [[nodiscard]] cache::Completion CapturePrivate(const cache::Slot&,
                                                  cache::ComponentId,
                                                  std::span<std::byte>,
