@@ -438,6 +438,62 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 prefill_policy, scheduler_policy, speculative_config,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
+  if (reader->GetMetadataString("general.architecture") == "deepseek41") {
+    if (!vision_model_path.empty()) {
+      SetError(error, "DeepSeek V4.1 does not support --mmproj yet");
+      return false;
+    }
+    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+        speculative_config.backend != TextSpeculativeBackend::kDSpark) {
+      SetError(error,
+               "DeepSeek V4.1 HTTP models support only DSpark speculative "
+               "decoding");
+      return false;
+    }
+    if (speculative_config.backend == TextSpeculativeBackend::kDSpark &&
+        speculative_config.draft_model_path.empty()) {
+      SetError(error, "DeepSeek V4.1 DSpark HTTP decoding requires --dspark-model");
+      return false;
+    }
+    if (!models::deepseek41flash::ValidateGgufTemplate(*reader,
+                                                       &load_error)) {
+      SetError(error, "Unsupported DeepSeek V4.1 chat template: " + load_error);
+      return false;
+    }
+    auto model = models::deepseek41flash::Model::Load(
+        model_path,
+        models::deepseek41flash::ModelOptions{
+            .max_context = max_context,
+            .dspark_model_path =
+                speculative_config.backend == TextSpeculativeBackend::kDSpark
+                    ? speculative_config.draft_model_path
+                    : std::string{},
+        },
+        &load_error);
+    if (model == nullptr) {
+      SetError(error, "Failed to create DeepSeek V4.1 model: " + load_error);
+      return false;
+    }
+    if (DiskCacheEnabled(resolved_disk_cache_config) &&
+        resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+        !FingerprintArtifact(
+            "DeepSeek41", *reader,
+            &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
+      return false;
+    }
+    if (DiskCacheEnabled(resolved_disk_cache_config) &&
+        speculative_config.backend == TextSpeculativeBackend::kDSpark &&
+        resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+        !FingerprintArtifactFile(
+            "DSpark", speculative_config.draft_model_path,
+            &resolved_disk_cache_config.draft_model_artifact_fingerprint,
+            error)) {
+      return false;
+    }
+    return load(std::move(model), error, max_context, session_count,
+                prefill_policy, scheduler_policy, speculative_config,
+                std::move(resolved_disk_cache_config), ram_cache_config);
+  }
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kMtp &&
@@ -1454,6 +1510,94 @@ bool InferenceBackend::load(
     return false;
   }
 }
+
+bool InferenceBackend::load(
+    std::shared_ptr<models::deepseek41flash::Model> model, std::string* error,
+    std::uint32_t max_context, std::size_t session_count,
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    TextSpeculativeConfig speculative_config,
+    TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config) {
+  if (model == nullptr) {
+    SetError(error, "DeepSeek41 model must not be null");
+    return false;
+  }
+  if (max_context == 0)
+    max_context = model->MaxContext();
+
+  const bool use_dspark =
+      speculative_config.backend == TextSpeculativeBackend::kDSpark;
+  if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      (!use_dspark || !model->HasDspark())) {
+    SetError(error, "DeepSeek41 DSpark requires a loaded support model");
+    return false;
+  }
+  if (session_count == 0) {
+    SetError(error, "HTTP session count must be at least one");
+    return false;
+  }
+  if (max_context > model->MaxContext()) {
+    SetError(error, "HTTP context exceeds the loaded DeepSeek41 model context");
+    return false;
+  }
+  if (use_dspark && (speculative_config.max_draft_tokens == 0 ||
+                     speculative_config.min_draft_tokens == 0 ||
+                     speculative_config.min_draft_tokens >
+                         speculative_config.max_draft_tokens)) {
+    SetError(error, "DeepSeek41 DSpark draft limits are invalid");
+    return false;
+  }
+  if (use_dspark && speculative_config.min_draft_tokens != 1) {
+    SetError(error,
+             "DSpark uses model-owned adaptive drafting; custom draft "
+             "floors are unsupported");
+    return false;
+  }
+  if (DiskCacheEnabled(disk_cache_config) &&
+      (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
+       (use_dspark &&
+        !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
+       disk_cache_config.capacity_bytes == 0)) {
+    SetError(error, "DeepSeek41 persistent disk cache configuration is invalid");
+    return false;
+  }
+
+  try {
+    auto new_state = std::make_shared<Impl::State>();
+    new_state->sampling_defaults.model =
+        sampling::TextModelPreset::kDeepSeekV4Flash;
+    new_state->sampling_defaults.supplied = {};
+    auto runner = MakeDeepSeek41Runner(
+        std::move(model), max_context, use_dspark,
+        speculative_config.max_draft_tokens,
+        disk_cache_config.model_artifact_fingerprint,
+        disk_cache_config.draft_model_artifact_fingerprint);
+    new_state->model_id = runner->Descriptor().model_id;
+    new_state->max_context = max_context;
+    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
+    if (DiskCacheEnabled(disk_cache_config)) {
+      runner_disk_cache = TextRunnerDiskCacheOptions{
+          .directory = std::move(disk_cache_config.directory),
+          .capacity_bytes = disk_cache_config.capacity_bytes,
+          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+      };
+    }
+    auto runner_pool = std::make_shared<TextRunnerPool>(
+        std::move(runner), session_count, std::move(runner_disk_cache),
+        ram_cache_config);
+    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
+        std::move(runner_pool), prefill_policy, scheduler_policy);
+    {
+      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      impl_->state = std::move(new_state);
+    }
+    return true;
+  } catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return false;
+  }
+}
+
 
 bool InferenceBackend::load(
     std::shared_ptr<models::qwen38_flash_next::Model> model, std::string* error,

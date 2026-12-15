@@ -70,6 +70,7 @@ endif()
 
 if (ENGINE_ENABLE_HIP)
   add_subdirectory(src/models/deepseek_v4_flash)
+  add_subdirectory(src/models/deepseek41flash)
 endif()
 
 # Qwen3.8-Flash-Next — model-private CPU reference plus ROCm runtime.
@@ -119,7 +120,11 @@ if (ENGINE_ENABLE_HIP)
     src/core/hip/session_state.cpp
     src/core/hip/address_space.cpp
     src/core/hip/remap_barrier_device.cpp
-    src/core/platform/pages_posix.cpp)
+    src/core/hip/expert_stream/store.cpp
+    src/core/platform/pages_posix.cpp
+    src/core/platform/mapped_file.cpp
+    src/core/platform/fs_posix.cpp
+    src/core/platform/publish.cpp)
   target_link_libraries(mbufo_mem_hip PUBLIC mbufo_mem mbufo_hip_host hip::host)
   target_include_directories(mbufo_mem_hip PUBLIC ${PROJECT_SOURCE_DIR})
   target_compile_definitions(mbufo_mem_hip PUBLIC ENGINE_ENABLE_HIP=1)
@@ -522,6 +527,7 @@ add_executable(mbufo
   src/cli/serve/runners/runner_common.cpp
   src/cli/serve/runners/qwen_runner.cpp
   src/cli/serve/runners/deepseek_runner.cpp
+  src/cli/serve/runners/deepseek41_runner.cpp
   src/cli/serve/runners/flash_next_runner.cpp
   src/cli/serve/runners/gptoss_runner.cpp
   src/cli/serve/runners/laguna_runner.cpp
@@ -545,7 +551,7 @@ target_compile_definitions(mbufo PRIVATE
   MBUFO_H3_INSTALLED_SOURCE_MANIFEST="${CMAKE_INSTALL_PREFIX}/share/mbufo/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json")
 
 if (ENGINE_ENABLE_HIP)
-  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash)
+  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash)
 endif()
 target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr)
 

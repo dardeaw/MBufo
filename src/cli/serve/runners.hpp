@@ -12,6 +12,7 @@
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/deepseek41flash/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
@@ -35,6 +36,11 @@ namespace mbufo::server {
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeDeepSeekRunner(
     std::shared_ptr<models::deepseek_v4_flash::Model> model,
+    std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
+    std::string artifact_fingerprint, std::string support_fingerprint);
+
+[[nodiscard]] std::shared_ptr<TextModelRunner> MakeDeepSeek41Runner(
+    std::shared_ptr<models::deepseek41flash::Model> model,
     std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
     std::string artifact_fingerprint, std::string support_fingerprint);
 

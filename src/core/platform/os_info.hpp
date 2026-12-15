@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace mbufo::platform {
 
@@ -15,6 +16,16 @@ std::size_t PageSizeBytes();
 /// refinements (MemAvailable parsing, cgroup limits) on top. Returns 0
 /// when the OS cannot answer.
 std::uint64_t AvailableMemoryBytes();
+
+struct HostMemoryInfo {
+  std::uint64_t total_bytes{0};
+  std::uint64_t available_bytes{0};
+};
+
+/// Total/available host memory for budget decisions. Linux parses
+/// MemTotal/MemAvailable from /proc/meminfo; other platforms fall back to
+/// sysconf/GlobalMemoryStatusEx. Nullopt when neither answers.
+[[nodiscard]] std::optional<HostMemoryInfo> QueryHostMemory() noexcept;
 
 }  // namespace mbufo::platform
 
