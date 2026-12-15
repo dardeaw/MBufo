@@ -31,6 +31,8 @@ struct TranscriptionTimings {
   double audio_encoder_ms{0.0};
   double text_decoder_ms{0.0};
   double total_ms{0.0};
+  /// Total time blocked behind other requests. Negative: not reported.
+  double queue_ms{-1.0};
 };
 
 struct TranscriptionResult {
@@ -45,6 +47,8 @@ struct TranscriptionResult {
   std::size_t prompt_tokens{0};
   std::size_t chunks{0};
   TranscriptionTimings timings;
+  /// Set when a failed Transcribe could not decode the caller's audio.
+  bool invalid_audio{false};
 };
 
 using CancellationCheck = std::function<bool()>;

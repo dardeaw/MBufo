@@ -174,6 +174,20 @@ bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
 
 }  // namespace
 
+void LoadResult::ReleaseHostPages() const noexcept {
+  const auto page_bytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+  if (page_bytes == 0)
+    return;
+  for (const auto& region : mapped_regions) {
+    const auto base = reinterpret_cast<std::uintptr_t>(region.data);
+    const auto begin = (base + page_bytes - 1) / page_bytes * page_bytes;
+    const auto end = base + region.size;
+    if (end <= begin)
+      continue;
+    (void)madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+  }
+}
+
 std::vector<MappedRegion> LoadResult::RegionsFor(
     std::initializer_list<std::string_view> prefixes) const {
   std::vector<MappedRegion> result;

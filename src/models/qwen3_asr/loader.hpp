@@ -31,6 +31,10 @@ struct LoadResult {
   /// the original payload alignment for GPU upload.
   [[nodiscard]] std::vector<MappedRegion> RegionsFor(
       std::initializer_list<std::string_view> prefixes) const;
+
+  /// Drop resident host pages of the file mappings once their contents are
+  /// GPU-resident. File-backed mappings only; a no-op for other mappings.
+  void ReleaseHostPages() const noexcept;
 };
 
 [[nodiscard]] LoadResult LoadModelDirectory(const std::string& model_dir);

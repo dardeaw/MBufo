@@ -38,7 +38,10 @@ public:
 
   [[nodiscard]] static std::unique_ptr<TranscriptionHipRuntime> Create(
       const std::string& model_root, std::size_t maximum_context_tokens = 1024,
-      std::string* error = nullptr);
+      std::string* error = nullptr, bool use_npu = false);
+
+  /// Largest decode batch size executed by the GPU worker on this runtime.
+  [[nodiscard]] std::size_t PeakDecodeBatchSize() const noexcept;
 
   [[nodiscard]] bool Transcribe(const TranscriptionRequest& request,
                                 const CancellationCheck& is_cancelled,
@@ -47,8 +50,8 @@ public:
 
 private:
   struct Impl;
-  explicit TranscriptionHipRuntime(std::unique_ptr<Impl> impl);
-  std::unique_ptr<Impl> impl_;
+  explicit TranscriptionHipRuntime(std::shared_ptr<Impl> impl);
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace mbufo::models::qwen3_asr::hip
