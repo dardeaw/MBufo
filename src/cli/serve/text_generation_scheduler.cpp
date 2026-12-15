@@ -127,6 +127,8 @@ struct ScheduledRequest {
   std::size_t last_decode_progress_tokens{0};
   double last_decode_progress_ms{0.0};
   std::optional<TextGenerationScheduler::Clock::time_point> prefill_start;
+  // The scheduler's prefilled token count when it was admitted (aging).
+  std::size_t prefill_mark{0};
   bool decode_due{false};
   std::optional<TextRunnerToken> preview_token;
   bool advance_pending{false};
@@ -1292,15 +1294,9 @@ struct TextGenerationScheduler::Impl {
           request->decode_due = true;
           decoding.push_back(std::move(request));
         } else {
-          // The last-served prefill just moved to the back of its round.
-          // Give an arrival its first turn before repeating that work, while
-          // retaining the order of peers that have already been waiting.
-          auto next = prefilling.end();
-          if (!prefilling.empty() &&
-              prefilling.back()->id == last_prefill_request_id) {
-            --next;
-          }
-          prefilling.insert(next, std::move(request));
+          // PickPrefill orders by remaining/aging; it ages from here.
+          request->prefill_mark = prefilled_tokens;
+          prefilling.push_back(std::move(request));
         }
       } catch (...) {
         CompleteFailure(request, std::current_exception());
@@ -1320,6 +1316,7 @@ struct TextGenerationScheduler::Impl {
       publication_prefill.Observe(step.consumed_tokens, step_ms);
     request->live_prefill_tokens.store(request->result.prefill_tokens,
                                        std::memory_order_relaxed);
+    prefilled_tokens += step.consumed_tokens;
     detail::TotalPromptTokens().fetch_add(step.consumed_tokens,
                                           std::memory_order_relaxed);
     ++request->result.prefill_chunks;
@@ -1356,7 +1353,6 @@ struct TextGenerationScheduler::Impl {
 
       request->phase.store(TextRequestPhase::kPrefilling,
                            std::memory_order_release);
-      last_prefill_request_id = request->id;
       // Bound work for short waiting prefills and captures as well as decoders.
       // Long prefills alone retain the model's efficient chunk size.
       const bool bounded_prefill =
@@ -2052,7 +2048,6 @@ struct TextGenerationScheduler::Impl {
             : prefill_req->runner_request.prompt_tokens();
     prefill_req->phase.store(TextRequestPhase::kPrefilling,
                              std::memory_order_release);
-    last_prefill_request_id = prefill_req->id;
     const auto start = Clock::now();
     std::vector<TextDecodeStep> steps;
     std::optional<TextPrefillStep> chunk;
@@ -2348,17 +2343,44 @@ struct TextGenerationScheduler::Impl {
   // step (avoids the three measured admission-nest death causes).
   std::deque<std::shared_ptr<ScheduledRequest>>::iterator PickPrefill(
       std::deque<std::shared_ptr<ScheduledRequest>>& prefilling) {
+    // Shortest remaining first (minimises mean time to first token), with
+    // aging: a prompt that waited while others prefilled kPrefillAging times
+    // its own remaining tokens goes before every shorter non-unit peer, so a
+    // stream of shorter prompts delays it by at most that much work. A prompt
+    // one bounded unit finishes goes first even ahead of an aged one, which
+    // would otherwise take every unit in unit-sized passes while short peers
+    // wait. Only the service order between independent requests changes (each
+    // request's own token sequence is untouched, so output is byte-identical).
+    constexpr std::size_t kPrefillAging = 2;
     const std::size_t budget = prefill_policy.decode_active_tokens;
-    for (auto it = prefilling.begin(); it != prefilling.end(); ++it) {
-      const auto& r = *it;
-      if (!r->runner_request)
-        continue;
+    const auto rank = [&](const std::shared_ptr<ScheduledRequest>& r) {
       const std::size_t remaining = r->runner_request.prompt_tokens() -
                                     r->runner_request.prefill_position();
       if (remaining <= budget)
-        return it;
+        return std::tuple(0, remaining, r->id);
+      const std::size_t waited = prefilled_tokens - r->prefill_mark -
+                                 r->result.prefill_tokens;
+      if (waited >= kPrefillAging * remaining)
+        return std::tuple(1, std::size_t{0}, r->id);
+      return std::tuple(2, remaining, r->id);
+    };
+    auto best = prefilling.begin();
+    while (best != prefilling.end() &&
+           (!*best || !(*best)->runner_request))
+      ++best;
+    if (best == prefilling.end())
+      return prefilling.begin();
+    auto best_rank = rank(*best);
+    for (auto it = std::next(best); it != prefilling.end(); ++it) {
+      if (!*it || !(*it)->runner_request)
+        continue;
+      const auto candidate = rank(*it);
+      if (candidate < best_rank) {
+        best = it;
+        best_rank = candidate;
+      }
     }
-    return prefilling.begin();
+    return best;
   }
 
   void Run(const std::stop_token& stop_token) noexcept {
@@ -2582,7 +2604,8 @@ struct TextGenerationScheduler::Impl {
   std::vector<std::shared_ptr<ScheduledRequest>> device_lost_requests;
   std::size_t consecutive_active_prefill_chunks{0};
   std::size_t starved_decode_deferrals{0};
-  std::uint64_t last_prefill_request_id{0};
+  // Prompt tokens prefilled since startup; prompts age by others' share.
+  std::size_t prefilled_tokens{0};
   std::atomic<std::uint64_t> next_request_id{1};
   // Written by the scheduler thread and read by the stall monitor. `progress`
   // advances when a request is admitted, a work unit starts, a pending
