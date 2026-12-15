@@ -622,6 +622,7 @@ void PrintServeHelp(std::string_view program_name,
     std::size_t max_buffered_output_bytes_total =
         server::kDefaultMaxBufferedOutputBytesTotal;
     std::size_t cache_ram_bytes = 0;
+    std::size_t cache_ram_reserve_bytes = 0;
     std::filesystem::path cache_disk_directory;
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
@@ -744,6 +745,12 @@ void PrintServeHelp(std::string_view program_name,
         "RAM, at most 32 GiB; explicit values may use free RAM minus 4 GiB). "
         "Flash-Next pins it about 1 GiB at a time as captures need it",
         "Cache", &cache_ram_bytes);
+    parser.AddOption("", "--cache-ram-reserve-bytes", "N",
+                     "RAM left to the OS and other processes (default: 0 = "
+                     "4 GiB). With a reserve set, the automatic RAM-cache "
+                     "budget is free RAM minus the reserve, without the "
+                     "32 GiB cap",
+                     "Cache", &cache_ram_reserve_bytes);
     parser.AddOption("", "--cache-disk", "DIR",
                      "Opt-in restart-safe continuation cache directory "
                      "(Flash-Next: owned by one process)",
@@ -1291,6 +1298,7 @@ int RunServe(std::span<const char* const> args) {
     std::size_t max_buffered_output_bytes_total =
         server::kDefaultMaxBufferedOutputBytesTotal;
     std::size_t cache_ram_bytes = 0;
+    std::size_t cache_ram_reserve_bytes = 0;
     std::filesystem::path cache_disk_directory;
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
@@ -1436,6 +1444,12 @@ int RunServe(std::span<const char* const> args) {
         "RAM, at most 32 GiB; explicit values may use free RAM minus 4 GiB). "
         "Flash-Next pins it about 1 GiB at a time as captures need it",
         "Cache", &cache_ram_bytes);
+    llm_parser.AddOption("", "--cache-ram-reserve-bytes", "N",
+                         "RAM left to the OS and other processes (default: 0 "
+                         "= 4 GiB). With a reserve set, the automatic "
+                         "RAM-cache budget is free RAM minus the reserve, "
+                         "without the 32 GiB cap",
+                         "Cache", &cache_ram_reserve_bytes);
     llm_parser.AddOption("", "--cache-disk", "DIR",
                          "Opt-in restart-safe continuation cache directory "
                          "(Flash-Next: owned by one process)",
@@ -1487,6 +1501,8 @@ int RunServe(std::span<const char* const> args) {
     if (!prepare_server_options()) {
       return 2;
     }
+    // Set before any runner reads the budget (LoadTextModel below).
+    server::SetHostReserveBytes(cache_ram_reserve_bytes);
 
     if (config_file.empty()) {
       if (const char* env_cfg = std::getenv("MBUFO_CONFIG_FILE");
@@ -1785,7 +1801,7 @@ int RunServe(std::span<const char* const> args) {
               .model_artifact_fingerprint = {},
           },
           vision_model_path,
-          server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes},
+          server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes, .reserve_bytes = cache_ram_reserve_bytes},
           kv_cache_quant, enable_yarn,
           llm_parser.WasSupplied("--kv-quant") ||
               (startup_kv_overridden && startup_kv_raw == "q8"),
@@ -1914,7 +1930,8 @@ int RunServe(std::span<const char* const> args) {
            max_buffered_output_bytes, max_buffered_output_bytes_total,
            request_timeout_ms, stall_timeout_ms, log_progress,
            cache_disk_directory, cache_disk_bytes, cache_disk_staging_bytes,
-           cache_ram_bytes, max_tokens, sampling_config, reasoning_defaults,
+           cache_ram_bytes, cache_ram_reserve_bytes, max_tokens,
+           sampling_config, reasoning_defaults,
            draft_tokens,
            build_artifact =
                std::string(MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")"),
@@ -1994,8 +2011,7 @@ int RunServe(std::span<const char* const> args) {
                                 stall_timeout_ms)},
                     .log_progress = log_progress},
                 req_spec, req_disk, spec.vision_model_path,
-                server::TextRunnerRamCacheOptions{.capacity_bytes =
-                                                      cache_ram_bytes},
+                server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes, .reserve_bytes = cache_ram_reserve_bytes},
                 spec_kv, spec.enable_yarn,
                 spec.kv_cache_quant_supplied && spec_kv == "q8", spec.device,
                 spec.npu_quant, spec.cancel)) {

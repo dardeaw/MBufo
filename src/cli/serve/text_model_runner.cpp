@@ -1,6 +1,7 @@
 #include "src/cli/serve/text_model_runner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <future>
@@ -203,17 +204,39 @@ std::size_t ClampToSize(std::uint64_t bytes) {
       std::min<std::uint64_t>(bytes, std::numeric_limits<std::size_t>::max()));
 }
 
+std::atomic<std::uint64_t> g_host_reserve_bytes{0};
+std::atomic<bool> g_host_reserve_set{false};
+
 }  // namespace
 
+void SetHostReserveBytes(std::size_t bytes) {
+  bool expected = false;
+  if (!g_host_reserve_set.compare_exchange_strong(expected, true))
+    return;
+  g_host_reserve_bytes.store(static_cast<std::uint64_t>(bytes),
+                              std::memory_order_relaxed);
+}
+
+bool HostReserveConfigured() {
+  return g_host_reserve_set.load(std::memory_order_relaxed) &&
+         g_host_reserve_bytes.load(std::memory_order_relaxed) != 0;
+}
+
+std::uint64_t HostReserveBytes() {
+  const auto configured = g_host_reserve_bytes.load(std::memory_order_relaxed);
+  return configured != 0 ? configured : kHostSnapshotHeadroomBytes;
+}
+
 std::size_t HostSnapshotBudgetBytes() {
+  if (HostReserveConfigured())
+    return HostSnapshotCeilingBytes();
   return ClampToSize(HostAvailableBytes() / 2);
 }
 
 std::size_t HostSnapshotCeilingBytes() {
   const auto available = HostAvailableBytes();
-  return ClampToSize(available > kHostSnapshotHeadroomBytes
-                         ? available - kHostSnapshotHeadroomBytes
-                         : 0);
+  const auto reserve = HostReserveBytes();
+  return ClampToSize(available > reserve ? available - reserve : 0);
 }
 
 namespace {
@@ -546,8 +569,12 @@ ContinuationCache::SnapshotSupport MakeSnapshotSupport(
             const auto resources = validated->runner->ResourceClaim();
             const auto automatic =
                 resources.retained_snapshot_capacity_bytes.value_or(0);
-            validated->snapshot_automatic_bytes = std::min(
-                TextRunnerRamCacheOptions::kAutomaticMaxBytes, automatic);
+            validated->snapshot_automatic_bytes =
+                options.reserve_bytes != 0
+                    ? resources.retained_snapshot_ceiling_bytes.value_or(
+                          automatic)
+                    : std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes,
+                               automatic);
             validated->snapshot_max_bytes =
                 resources.retained_snapshot_ceiling_bytes.value_or(automatic);
             if (options.capacity_bytes == 0)
@@ -738,8 +765,10 @@ struct TextRunnerPool::Impl {
       const auto requested =
           ram_cache_options.capacity_bytes
               ? ram_cache_options.capacity_bytes
-              : std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes,
-                         automatic);
+              : (ram_cache_options.reserve_bytes != 0
+                     ? ceiling
+                     : std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes,
+                                automatic));
       // This is an upper bound. Providers commit backing only after their
       // slots allocate and the cache observes remaining host capacity. Slots
       // allocate under the ceiling; what they pin is charged on top of this.

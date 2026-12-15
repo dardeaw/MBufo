@@ -2217,6 +2217,34 @@ void TestSnapshotStartupReportsSelectedLimits() {
          "startup limits describe the claim that selected cache capacity");
 }
 
+void TestConfiguredHostReserveSelectsCeilingBudget() {
+  // Default: 4 GiB headroom, no configured reserve.
+  Expect(!mbufo::server::HostReserveConfigured(),
+         "no reserve configured by default");
+  Expect(mbufo::server::HostReserveBytes() ==
+             mbufo::server::kHostSnapshotHeadroomBytes,
+         "default reserve is the 4 GiB headroom");
+
+  mbufo::server::SetHostReserveBytes(8 * (std::size_t{1} << 30));
+  Expect(mbufo::server::HostReserveConfigured(), "reserve is configured");
+  Expect(mbufo::server::HostReserveBytes() == 8 * (std::uint64_t{1} << 30),
+         "configured reserve replaces the headroom");
+
+  // Set-once: a later call must not disturb concurrent budget readers.
+  mbufo::server::SetHostReserveBytes(1);
+  Expect(mbufo::server::HostReserveBytes() == 8 * (std::uint64_t{1} << 30),
+         "reserve is set once");
+
+  // Automatic budget becomes the ceiling (not half the available RAM).
+  // Host available RAM is host-dependent; assert the relationship instead
+  // of an absolute number: budget == ceiling, and ceiling shrank by the
+  // extra reserve versus the old 4 GiB headroom baseline is unknowable
+  // here, so only the identity budget==ceiling is checked.
+  Expect(mbufo::server::HostSnapshotBudgetBytes() ==
+             mbufo::server::HostSnapshotCeilingBytes(),
+         "configured reserve makes the automatic budget the ceiling");
+}
+
 void TestPreparedConstraintVocabularyKeepsGrammarBehavior() {
   // Startup preparation changes when the vocabulary is built, not
   // what it allows: one build, reused by every binding, with the same masks
@@ -2576,6 +2604,7 @@ int main() {
   TestMeminfoAvailableExcludesFreeCma();
   TestCgroupAvailableCountsReclaimableCache();
   TestSnapshotStartupReportsSelectedLimits();
+  TestConfiguredHostReserveSelectsCeilingBudget();
   TestPersistentSnapshotRestoresAcrossPools();
   TestSharedPrefixIsLearnedAndRestoredAcrossConversations();
   TestRamLearnsDivergenceBoundaries();

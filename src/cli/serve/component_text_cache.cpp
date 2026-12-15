@@ -284,8 +284,13 @@ struct ComponentTextCache::Impl {
       const auto automatic = measured + pinned / 2;
       const auto ceiling =
           claim.retained_snapshot_ceiling_bytes.value_or(measured) + pinned;
+      // With a configured reserve the automatic budget is the ceiling (no
+      // 32 GiB cap), matching HostSnapshotBudgetBytes().
       automatic_bytes =
-          std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes, automatic);
+          HostReserveConfigured()
+              ? ceiling
+              : std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes,
+                         automatic);
       // Staging is pinned host memory too, so the host keeps its reserve
       // only if both fit under the ceiling.
       const auto staging = ledger.Limits().staging_bytes;

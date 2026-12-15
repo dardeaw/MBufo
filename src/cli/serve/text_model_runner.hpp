@@ -56,6 +56,11 @@ struct TextRunnerRamCacheOptions {
   /// Explicit limits may exceed that budget up to the model's ceiling, which
   /// keeps kHostSnapshotHeadroomBytes of host RAM free.
   std::size_t capacity_bytes{0};
+  /// Zero uses the default 4 GiB headroom. Positive replaces it everywhere
+  /// the headroom applies (ceiling, shortfall) and selects the ceiling as
+  /// the automatic budget, without the 32 GiB cap. Set once at process
+  /// startup via SetHostReserveBytes() before any runner is built.
+  std::size_t reserve_bytes{0};
 };
 
 struct TextRunnerDiskCacheOptions {
@@ -91,14 +96,25 @@ struct TextRunnerDiskCacheOptions {
 [[nodiscard]] std::uint64_t CgroupAvailableBytes(
     const std::filesystem::path& root, std::string_view membership_text,
     std::uint64_t host_available);
+/// Sets the process-wide host reserve (--cache-ram-reserve-bytes). Call once
+/// during startup, before any runner is built; zero restores the default.
+/// Later calls are ignored: budget functions may run concurrently.
+void SetHostReserveBytes(std::size_t bytes);
+/// True once a non-default reserve has been configured.
+[[nodiscard]] bool HostReserveConfigured();
+/// The RAM always left to the OS and other processes: the configured
+/// reserve, or kHostSnapshotHeadroomBytes when none was set.
+[[nodiscard]] std::uint64_t HostReserveBytes();
 /// Automatic snapshot budget: half the host RAM available after loading
-/// (excluding free CMA pages), after cgroup limits.
+/// (excluding free CMA pages), after cgroup limits; or the ceiling when a
+/// reserve is configured (see HostSnapshotCeilingBytes).
 [[nodiscard]] std::size_t HostSnapshotBudgetBytes();
-/// RAM always left to the OS and other processes by an explicit cache limit.
+/// Default RAM left to the OS and other processes by an explicit cache
+/// limit; --cache-ram-reserve-bytes replaces it (HostReserveBytes()).
 inline constexpr std::uint64_t kHostSnapshotHeadroomBytes = std::uint64_t{4}
                                                             << 30;
 /// Most an explicit --cache-ram-bytes may claim: available host RAM minus
-/// kHostSnapshotHeadroomBytes.
+/// the host reserve.
 [[nodiscard]] std::size_t HostSnapshotCeilingBytes();
 
 enum class TextExecutionPlanKind : std::uint8_t {
