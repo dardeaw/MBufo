@@ -36,6 +36,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen27b_test(qwen_mtp_gpu_test mtp_test.cpp "gpu;hip;mtp;external-model")
   add_qwen27b_test(qwen_dflash_gpu_test dflash_test.cpp
     "gpu;hip;dflash;dflash2;external-model")
+  add_executable(qwen_dflash_batch_bench EXCLUDE_FROM_ALL
+    dflash_batch_bench.cpp)
+  target_link_libraries(qwen_dflash_batch_bench PRIVATE mbufo_core hip::host)
   add_qwen27b_test(qwen_dflash_upload_lifetime_test
     dflash_upload_lifetime_test.cpp "gpu;hip;dflash2;external-model")
   target_link_libraries(qwen_dflash_upload_lifetime_test PRIVATE hip::host)
