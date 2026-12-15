@@ -335,6 +335,52 @@ std::size_t QwenGpuSnapshot::SerializeCompact(
   return destination.size();
 }
 
+mem::StateDeclaration QwenGpuArena::DeclareState(
+    const core::ModelConfig& config, std::uint32_t max_context,
+    QwenExecutionPolicy policy) {
+  const bool fp16 = policy.UsesFp16AttentionKv();
+  // Charges the region's pages to the shared state budget; EnsureKvRows
+  // backs a tile past the frontier, which its margin covers.
+  mem::StateDeclaration state(kKvTileRows);
+  const std::size_t planes =
+      CheckedMultiply(2, config.FullAttentionLayerCount());
+  if (planes == 0) {
+    return state;
+  }
+  (void)state.Context(
+      {.row_bytes =
+           fp16 ? CheckedMultiply(CheckedMultiply(config.num_key_value_heads,
+                                                  config.head_dim),
+                                  sizeof(std::uint16_t))
+                : CheckedMultiply(config.head_dim, sizeof(float)),
+       .rows = std::max(max_context, 1U),
+       .segments = fp16 ? planes
+                        : CheckedMultiply(planes, config.num_key_value_heads)});
+  // The whole span must be addressable: overflow throws here.
+  const auto& shape = state.buffer(0).shape;
+  (void)CheckedMultiply(CheckedMultiply(shape.segments, shape.rows),
+                        shape.row_bytes);
+  return state;
+}
+
+std::size_t QwenGpuArena::KvBytes(const core::ModelConfig& config,
+                                  std::uint32_t max_context,
+                                  QwenExecutionPolicy policy) {
+  const auto count = mem::DemandMapped() ? mem::StateBytes::kPages
+                                         : mem::StateBytes::kSize;
+  return DeclareState(config, max_context, policy).ContextBytes(count);
+}
+
+void QwenGpuArena::EnsureKvRows(std::uint32_t end) {
+  if (!kv_region_)
+    return;
+  // The pool thread maps a prompt pass further ahead.
+  constexpr std::size_t kAheadRows = 8192;
+  if (!kv_region_->Ensure(std::size_t{end} + kKvTileRows))
+    throw std::bad_alloc();
+  kv_region_->MapAhead(std::size_t{end} + kAheadRows);
+}
+
 QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     const core::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy) {
@@ -413,14 +459,7 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   AddAllocation(maximum_weight, sizeof(hip_bfloat16), &scratch);
 
   auto& state = usage.request_state_bytes;
-  const std::size_t total_kv = CheckedMultiply(
-      CheckedMultiply(CheckedMultiply(config.FullAttentionLayerCount(), kv),
-                      context),
-      1);
-  AddAllocation(
-      CheckedMultiply(total_kv, 2),
-      policy.UsesFp16AttentionKv() ? sizeof(std::uint16_t) : sizeof(float),
-      &state);
+  CheckedAdd(KvBytes(config, context, policy), &state);
 
   // Blocked-Q8 sidecar (q8 policy only): K+V planes of one 34-byte blocked
   // row per token per attention layer, plus the device position scalar.
@@ -581,6 +620,7 @@ std::unique_ptr<QwenGpuSnapshot> QwenGpuArena::SaveSnapshot(
 }
 
 void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
+  EnsureKvRows(snapshot.valid_context_);
   const std::uint32_t attention_layers = config_.FullAttentionLayerCount();
   const std::uint32_t kv_width = config_.num_key_value_heads * config_.head_dim;
   const std::size_t conv_elements =
@@ -650,6 +690,7 @@ void QwenGpuArena::RestoreCompactSnapshot(
     std::span<const std::uint8_t> payload,
     std::uint32_t expected_valid_context) {
   const auto layout = ParseCompactSnapshotLayout(payload);
+  EnsureKvRows(layout.valid_context);
   const std::uint32_t attention_layers = config_.FullAttentionLayerCount();
   const std::uint32_t kv_width = config_.num_key_value_heads * config_.head_dim;
   const std::size_t conv_elements_per_layer =
@@ -831,12 +872,19 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(
         hipMalloc(&d_weights_bf16, max_weight_elems * sizeof(hip_bfloat16)));
 
-    const std::size_t total_kv = GetAttentionKvPlaneElements();
-    if (policy_.UsesFp16AttentionKv()) {
-      HIP_CHECK(
-          hipMalloc(&d_attention_kv_f16, total_kv * sizeof(std::uint16_t) * 2));
-    } else {
-      HIP_CHECK(hipMalloc(&d_kv_cache, total_kv * sizeof(float) * 2));
+    const bool fp16_kv = policy_.UsesFp16AttentionKv();
+    std::string kv_error;
+    state_ = mem::SessionState::Create(
+        DeclareState(config_, max_context_, policy_), &kv_error);
+    if (!state_)
+      throw std::runtime_error("Qwen K/V allocation failed: " + kv_error);
+    account_ = state_->account();
+    kv_region_ = state_->region(0);
+    if (kv_region_) {
+      if (fp16_kv)
+        d_attention_kv_f16 = kv_region_->data();
+      else
+        d_kv_cache = static_cast<float*>(kv_region_->data());
     }
 
     // Blocked-Q8 sidecar (q8 policy only; Validated at executor creation:
@@ -999,6 +1047,9 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_logits = other.d_logits;
   d_attention_kv_f16 = other.d_attention_kv_f16;
   d_kv_cache = other.d_kv_cache;
+  state_ = std::move(other.state_);
+  account_ = std::move(other.account_);
+  kv_region_ = std::move(other.kv_region_);
   d_attention_kv_blocked_k = other.d_attention_kv_blocked_k;
   d_attention_kv_blocked_v = other.d_attention_kv_blocked_v;
   d_blocked_pos = other.d_blocked_pos;
@@ -1282,14 +1333,15 @@ void QwenGpuArena::FreeAll() noexcept {
     LogCleanupError(hipFree(d_ssm_alpha_beta));
   if (d_logits != nullptr)
     LogCleanupError(hipFree(d_logits));
-  if (d_attention_kv_f16 != nullptr)
-    LogCleanupError(hipFree(d_attention_kv_f16));
   if (d_target_layer_features != nullptr) {
     LogCleanupError(hipFree(d_target_layer_features));
     d_target_layer_features = nullptr;
   }
-  if (d_kv_cache != nullptr)
-    LogCleanupError(hipFree(d_kv_cache));
+  d_attention_kv_f16 = nullptr;
+  d_kv_cache = nullptr;
+  kv_region_.reset();
+  account_.reset();
+  state_.reset();
   if (d_attention_kv_blocked_k != nullptr)
     LogCleanupError(hipFree(d_attention_kv_blocked_k));
   if (d_attention_kv_blocked_v != nullptr)

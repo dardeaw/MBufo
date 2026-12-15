@@ -97,6 +97,7 @@ if (MBUFO_ENABLE_SANITIZERS)
 endif()
 
 add_subdirectory(src/cache)
+add_subdirectory(src/mem)
 
 if (ENGINE_ENABLE_HIP)
   add_library(mbufo_hip_host STATIC src/core/hip/host_allocations.cpp)
@@ -109,6 +110,21 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(mbufo_cache_hip PUBLIC mbufo_cache mbufo_hip_host hip::host)
   if (BUILD_TESTING)
     target_compile_options(mbufo_cache_hip PRIVATE -UNDEBUG)
+  endif()
+  add_library(mbufo_mem_hip STATIC
+    src/core/hip/state_region.cpp
+    src/core/hip/state_page_pool.cpp
+    src/core/hip/state_lendable_range.cpp
+    src/core/hip/state_shared_page.cpp
+    src/core/hip/session_state.cpp
+    src/core/hip/address_space.cpp
+    src/core/hip/remap_barrier_device.cpp
+    src/core/platform/pages_posix.cpp)
+  target_link_libraries(mbufo_mem_hip PUBLIC mbufo_mem mbufo_hip_host hip::host)
+  target_include_directories(mbufo_mem_hip PUBLIC ${PROJECT_SOURCE_DIR})
+  target_compile_definitions(mbufo_mem_hip PUBLIC ENGINE_ENABLE_HIP=1)
+  if (BUILD_TESTING)
+    target_compile_options(mbufo_mem_hip PRIVATE -UNDEBUG)
   endif()
   if (MBUFO_BUILD_TOOLS)
     add_executable(cache_idle_spill_bench tests/cache/idle_spill_bench.cpp)
@@ -529,7 +545,7 @@ target_compile_definitions(mbufo PRIVATE
   MBUFO_H3_INSTALLED_SOURCE_MANIFEST="${CMAKE_INSTALL_PREFIX}/share/mbufo/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json")
 
 if (ENGINE_ENABLE_HIP)
-  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_deepseek_v4_flash)
+  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash)
 endif()
 target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr)
 

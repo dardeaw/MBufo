@@ -1,6 +1,9 @@
 #ifndef MBUFO_MODELS_QWEN_HIP_EXECUTOR_HPP_
 #define MBUFO_MODELS_QWEN_HIP_EXECUTOR_HPP_
 
+#include "src/core/hip/session_state.hpp"
+#include "src/core/hip/state_region.hpp"
+#include "src/mem/state_declaration.hpp"
 #include <array>
 #include "src/core/engine/device_memory_owner.hpp"
 #include <cstddef>
@@ -463,6 +466,8 @@ public:
   float* d_ssm_kq_scales{nullptr};
   float* d_ssm_alpha_beta{nullptr};
   float* d_logits{nullptr};
+  // K and V planes of [layer][position][width], one of the two per policy.
+  // Both point into kv_region_, backed as positions are written.
   void* d_attention_kv_f16{nullptr};
   float* d_kv_cache{nullptr};
   // Shared blocked-Q8 attention KV (blocked_q8_attention policy only, null in
@@ -528,6 +533,27 @@ public:
       const noexcept {
     return policy_.recurrent_state_storage;
   }
+  /// The state of one arena the core allocates (mem::SessionState): the
+  /// attention K/V, one region whose segments are FP16 planes
+  /// [layer][position][width] or FP32 planes [layer][head][position][dim].
+  [[nodiscard]] static mem::StateDeclaration DeclareState(
+      const core::ModelConfig& config, std::uint32_t max_context,
+      QwenExecutionPolicy policy);
+  /// Attention K/V bytes at `max_context` (DeclareState): the demand-mapped
+  /// part of EstimateMemoryUsage().
+  [[nodiscard]] static std::size_t KvBytes(const core::ModelConfig& config,
+                                           std::uint32_t max_context,
+                                           QwenExecutionPolicy policy);
+  /// The account of this arena's K/V region (shared session state).
+  [[nodiscard]] const std::shared_ptr<mem::StateAccount>& state_account()
+      const noexcept {
+    return account_;
+  }
+  /// Backs the K/V rows of positions below `end`, plus a tile of rows past
+  /// it, before they are written or read; maps further ahead on the page
+  /// pool's thread. Every writer calls it first, cache restores included.
+  /// Throws std::bad_alloc when no memory is left.
+  void EnsureKvRows(std::uint32_t end);
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const core::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
@@ -561,6 +587,11 @@ private:
   void SyncLivePointers() noexcept;
   [[nodiscard]] bool AllocateSsmReplayLog();
 
+  /// The declared state (DeclareState); account_ and kv_region_ are its.
+  std::unique_ptr<mem::SessionState> state_;
+  std::shared_ptr<mem::StateAccount> account_;
+  std::shared_ptr<mem::Region> kv_region_;
+  static constexpr std::size_t kKvTileRows = 2048;
   core::ModelConfig config_;
   std::uint32_t max_context_;
   std::uint32_t max_batch_;
