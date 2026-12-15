@@ -74,4 +74,5 @@ models:
 
 `/health`, `/ready` and `/v1/models` are available.
 
-[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md)
+[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md) ·
+[Launch checklist](LAUNCH.md)

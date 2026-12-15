@@ -3,6 +3,28 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.49.0 (2026-12-16) - DS41 component cache, YuE2 + image job APIs, MOSS-Image NPU
+
+### ✨ New features
+- **DeepSeek V4.1 Flash now runs on the component cache** (`5ad49b793`): upstream continuation adapter ported to the fork tree, expert-cache claim sized against RAM with prompt-cache headroom, wide-prefill scratch management, and lookup statistics in both decode paths. Root-caused a gfx1151 driver rejection of per-segment `hipMemSetAccess` (grants now cover the whole mapped prefix), which had capped the expert cache at 0.36 GiB; warm AR measures 17.65 tok/s (ctx16384) vs upstream 18.48 on the same host class.
+- **YuE2 music generation** (`8bd6b4d14`, `f8f41bf8d`): upstream YuE2-3B ported in-tree (MOT backbone, flow-matching acoustic stage, VAE vocoder) behind `serve audio-generation` (one-shot WAV/plan CLI, byte-stable for a seed) plus an HTTP job API (`POST /v1/audio/generations`, poll, WAV download with Range, cancel; queue 1, TTL artifacts, completed-job recovery). Unset sampling falls back to the loaded model defaults, so HTTP and CLI outputs are byte-identical for the same seed (sha256-verified).
+- **Async image job API** (`1e6a9a045`): `POST /v1/images/jobs` queues generation on a worker thread for every image backend; `GET /v1/images/jobs/{id}` polls, `/content` downloads the PNG (Range supported), `DELETE` cancels. Artifacts persist under `--jobs-root` for `--jobs-ttl` seconds and survive restarts. `serve image` gains `--jobs-root`/`--jobs-ttl`.
+- **MOSS-Image-SFT on the XDNA2 NPU** (`42dfded2e`): new `MossDitNpu` (42-layer joint DiT, shared AdaLN modulation, SiTU FFN, 4-axis RoPE, negative-branch layer-22 skip) and a Qwen3.5 hybrid text encoder in the shared NPU decoder (Gated DeltaNet host recurrence with NPU projections, partial rotary 0.25, per-head output gate, zero-centered RMSNorm). Quant modes `kQ8Bfp16` (default) and `kQ4Q4nx` (`MBUFO_MOSS_QUANT=q4`). FLUX.2-shaped VAE decoder channels are now read from `decoder_block_out_channels`. Verified layerwise against fp32 python references (TE cos ≥ 0.999, DiT blocks cos 1.0) and end to end at 512² (Q8/Q4) and 1024²/50 steps warm in 2845.6 s.
+- **Scheduler/cache groundwork** (`76e3d7d85`, `857...`, `e9f9c6718`, `366b99945`, `6c152f825`, `65a2245d6`, `d529bdf44`): SPF prefill with aging, layered prefill yield beside decoders, demand-mapped session pages, shared checkpoint pages on restore, continuous-batching Qwen3-ASR live transcription (LocalAgreement-2), `cache_capture` for read-only prefix reuse, generated-token logprobs on chat/completions/responses, `/tokenize` + `/apply-template` + token details, 128 MiB default request body, and TTFT/throughput histograms on `/metrics`.
+
+### 🐛 Bug fixes
+- DS41: split-shard EOF header handling, IQ1/IQ2 GGUF types, deferred-anchor speculative step acceptance, stale HIP error clearing (`dd015b817`, `0c3dbb46c`).
+- Batched prefill gate unified and F16 KV strides fixed for dense models (`3e9ca1061`); demand-mapped KV pages now back the batched prefill path (`97be9fd1b`).
+- `mbufo_core` HIP compiles at `-O3` without `-ffast-math` to preserve bit-exact RMSNorm (`04a11556e`, `0a1ab47a9`); disk-cache listing once at startup with orphan-only sweep (`7605ee1a7`); bind address-in-use reported fast (`858da125f`).
+- Qwen3-ASR accepts FLAC/MP3/Ogg uploads via libsndfile (`6428bd39e`).
+
+### 🏗️ Refactoring
+- Cache identity keyed on GPU architecture; NPU vision stubbed for NPU-off builds so one binary serves both (`35f4640ee`).
+- `--cache-ram-reserve-bytes` makes the cache ceiling an automatic budget (`bd58bb455`).
+
+### ✅ Verification
+- Long/warm greedy runs match AR hashes for DS41 (short, long-prose, warm-code); YuE2 HTTP vs CLI WAV sha256 identical; MOSS TE/DiT layerwise parity vs fp32 references and visual end-to-end checks in Q8 and Q4; existing `npu_core_test` / `npu_servable_contract_test` green after the VAE decoder parameterization. Production instance untouched throughout.
+
 ## v0.48.0 (2026-12-13) - k8v4 default KV, adaptive K/V rotation, output-freeze goldens
 
 ### ✨ New features
