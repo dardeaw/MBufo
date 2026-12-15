@@ -52,6 +52,9 @@
 #endif
 #include "src/cli/serve/trace.hpp"
 #include "src/cli/serve/tts_service.hpp"
+#include "src/cli/serve/audio_stream.hpp"
+#include "src/cli/serve/yue2_service.hpp"
+#include "src/models/yue2/config.hpp"
 #ifdef MBUFO_HAVE_D3_NPU
 #include "src/cli/serve/d3_service.hpp"
 #endif
@@ -537,6 +540,37 @@ void AddSpeechOptions(ArgParser& parser, bool tts, SpeechOptions* options) {
 
 void PrintServeHelp(std::string_view program_name,
                     std::string_view subcommand) {
+  if (subcommand == "audio-generation") {
+    std::filesystem::path model;
+    std::filesystem::path vae_model;
+    std::string prompt;
+    std::string lyrics;
+    std::string out_path;
+    std::uint64_t seed = 831001;
+    double seconds = 0;
+    bool plan_only = false;
+    ArgParser parser(std::string(program_name) + " serve audio-generation",
+                     "Generate YuE2 music to a WAV file (one-shot).");
+    parser.AddOption("-m", "--model", "DIR", "YuE2-3B model directory",
+                     "Model", &model);
+    parser.AddOption("", "--vae-model", "DIR",
+                     "YuE2-Vae directory (default: beside --model)", "Model",
+                     &vae_model);
+    parser.AddOption("", "--prompt", "TEXT", "Style prompt", "Request",
+                     &prompt);
+    parser.AddOption("", "--lyrics", "TEXT", "Lyrics text", "Request",
+                     &lyrics);
+    parser.AddOption("", "--out", "PATH", "Output WAV path", "Request",
+                     &out_path);
+    parser.AddOption("", "--seed", "N", "Generation seed", "Request", &seed);
+    parser.AddOption("", "--seconds", "N",
+                     "Maximum duration in seconds (0 = model default)",
+                     "Request", &seconds);
+    parser.AddFlag("", "--plan-only", "Only generate the ABC score plan",
+                   "Request", &plan_only);
+    parser.PrintHelp();
+    return;
+  }
   if (subcommand == "image") {
     std::filesystem::path model;
     std::string name = "Qwen-Image-2.1";
@@ -895,7 +929,8 @@ int RunServe(std::span<const char* const> args) {
       continue;
     }
     if (arg == "llm" || arg == "video" || (arg == "tts" || arg == "asr") ||
-        arg == "image" || arg == "d3" || arg == "whisper") {
+        arg == "image" || arg == "d3" || arg == "whisper" ||
+        arg == "audio-generation") {
       subcommand = arg;
       sub_args.erase(sub_args.begin() + static_cast<std::ptrdiff_t>(i));
     } else if (arg == "--help" || arg == "-h" || arg == "help") {
@@ -903,7 +938,8 @@ int RunServe(std::span<const char* const> args) {
           arg == "help" && i + 1 < args.size() ? args[i + 1] : "";
       if (!topic.empty() && topic != "llm" && topic != "video" &&
           topic != "tts" && topic != "asr" && topic != "image" &&
-          topic != "d3" && topic != "whisper") {
+          topic != "d3" && topic != "whisper" &&
+          topic != "audio-generation") {
         std::cerr << "Error: unknown serve command '" << topic << "'\n";
         return 2;
       }
@@ -1200,6 +1236,159 @@ int RunServe(std::span<const char* const> args) {
     }
     load_log.Complete(
         "model=minimax-h3 sessions=1 queue_capacity=1 weights=lazy", false);
+  } else if (subcommand == "audio-generation") {
+    std::filesystem::path model;
+    std::filesystem::path vae_model;
+    std::string prompt;
+    std::string lyrics;
+    std::string out_path;
+    std::uint64_t seed = 831001;
+    double seconds = 0;
+    bool plan_only = false;
+    ArgParser parser("mbufo serve audio-generation",
+                     "Generate YuE2 music to a WAV file (one-shot).");
+    parser.AddOption("-m", "--model", "DIR", "YuE2-3B model directory",
+                     "Model", &model);
+    parser.AddOption("", "--vae-model", "DIR",
+                     "YuE2-Vae directory (default: beside --model)", "Model",
+                     &vae_model);
+    parser.AddOption("", "--prompt", "TEXT", "Style prompt", "Request",
+                     &prompt);
+    parser.AddOption("", "--lyrics", "TEXT", "Lyrics text", "Request",
+                     &lyrics);
+    parser.AddOption("", "--out", "PATH", "Output WAV path", "Request",
+                     &out_path);
+    parser.AddOption("", "--seed", "N", "Generation seed", "Request", &seed);
+    parser.AddOption("", "--seconds", "N",
+                     "Maximum duration in seconds (0 = model default)",
+                     "Request", &seconds);
+    parser.AddFlag("", "--plan-only", "Only generate the ABC score plan",
+                   "Request", &plan_only);
+    if (!parser.Parse(sub_args, &parse_err)) {
+      std::cerr << "Error: " << parse_err << '\n';
+      return 2;
+    }
+    if (parser.IsHelpRequested()) {
+      PrintServeHelp("mbufo", "audio-generation");
+      return 0;
+    }
+    if (!prepare_server_options())
+      return 2;
+    if (model.empty() || prompt.empty() || out_path.empty()) {
+      std::cerr << "Error: --model, --prompt and --out are required\n";
+      return 2;
+    }
+    server::Yue2Service service(server::Yue2ServiceOptions{
+        .model_root = model, .vae_root = vae_model});
+    if (!service.ready()) {
+      std::cerr << "Error loading YuE2: " << service.initialization_error()
+                << '\n';
+      return 1;
+    }
+    server::Yue2Request request;
+    request.prompt = prompt;
+    request.lyrics = lyrics;
+    request.plan_only = plan_only;
+    request.seed = seed;
+    if (seconds > 0)
+      request.duration_seconds = seconds;
+    {
+      std::string cfg_error;
+      models::yue2::GenerationDefaults defaults;
+      models::yue2::BackboneConfig config;
+      if (!models::yue2::LoadBackboneConfig(model, &config, &defaults,
+                                            &cfg_error)) {
+        std::cerr << "Error: " << cfg_error << '\n';
+        return 1;
+      }
+      request.abc = defaults.abc;
+      request.semantic = defaults.semantic;
+    }
+    server::Yue2Result result;
+    std::string gen_error;
+    const auto started = std::chrono::steady_clock::now();
+    const bool ok = service.Generate(
+        request, [] { return false; },
+        [](std::string_view stage, std::uint64_t done, std::uint64_t total) {
+          std::cerr << "yue2 stage=" << stage << " done=" << done;
+          if (total)
+            std::cerr << " total=" << total;
+          std::cerr << '\n';
+          return true;
+        },
+        &result, &gen_error);
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started)
+            .count();
+    if (!ok) {
+      std::cerr << "Error generating YuE2 music: " << gen_error << '\n';
+      return 1;
+    }
+    std::cerr << "yue2 telemetry=" << result.telemetry_json << '\n';
+    std::cerr << "yue2 wall_ms=" << elapsed_ms
+              << " truncated=" << (result.truncated ? 1 : 0) << '\n';
+    if (!result.score_format.empty()) {
+      std::cerr << "yue2 score_format=" << result.score_format << '\n';
+    }
+    if (plan_only) {
+      std::cout << result.score << '\n';
+      return 0;
+    }
+    if (result.sample_rate == 0 || result.samples.empty()) {
+      std::cerr << "Error: YuE2 produced no audio\n";
+      return 1;
+    }
+    const std::uint32_t channels = result.channels == 0 ? 2 : result.channels;
+    const std::string pcm = server::EncodePcm16(result.samples);
+    if (pcm.empty()) {
+      std::cerr << "Error: YuE2 produced invalid audio\n";
+      return 1;
+    }
+    const std::uint16_t block_align =
+        static_cast<std::uint16_t>(channels * 2);
+    const auto data_bytes = static_cast<std::uint32_t>(pcm.size());
+    std::string wav;
+    wav.reserve(44U + data_bytes);
+    const auto put32 = [&wav](std::uint32_t v) {
+      wav.push_back(static_cast<char>(v & 0xFF));
+      wav.push_back(static_cast<char>((v >> 8) & 0xFF));
+      wav.push_back(static_cast<char>((v >> 16) & 0xFF));
+      wav.push_back(static_cast<char>((v >> 24) & 0xFF));
+    };
+    const auto put16 = [&wav](std::uint16_t v) {
+      wav.push_back(static_cast<char>(v & 0xFF));
+      wav.push_back(static_cast<char>((v >> 8) & 0xFF));
+    };
+    wav.append("RIFF", 4);
+    put32(36U + data_bytes);
+    wav.append("WAVEfmt ", 8);
+    put32(16);
+    put16(1);
+    put16(static_cast<std::uint16_t>(channels));
+    put32(result.sample_rate);
+    put32(result.sample_rate * block_align);
+    put16(block_align);
+    put16(16);
+    wav.append("data", 4);
+    put32(data_bytes);
+    wav += pcm;
+    {
+      std::ofstream out(out_path, std::ios::binary);
+      if (!out) {
+        std::cerr << "Error: cannot write " << out_path << '\n';
+        return 1;
+      }
+      out.write(wav.data(), static_cast<std::streamsize>(wav.size()));
+      if (!out) {
+        std::cerr << "Error: failed writing " << out_path << '\n';
+        return 1;
+      }
+    }
+    std::cout << "wrote " << out_path << " rate=" << result.sample_rate
+              << " channels=" << channels
+              << " frames=" << (result.samples.size() / channels) << '\n';
+    return 0;
   } else if (subcommand == "tts" || subcommand == "asr") {
     const bool is_tts = subcommand == "tts";
     SpeechOptions options{.context = is_tts ? 4096U : 1024U};

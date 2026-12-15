@@ -82,6 +82,13 @@ add_subdirectory(src/models/qwen3_tts)
 # Qwen3-ASR — model-private 1.7B speech recognition runtime.
 add_subdirectory(src/models/qwen3_asr)
 
+# Shared Qwen HIP kernels (eager) + YuE2 music generation.
+add_subdirectory(src/models/yue2)
+if (ENGINE_ENABLE_HIP)
+  add_subdirectory(src/families/qwen/eager)
+  add_subdirectory(src/families/qwen/kernels)
+endif()
+
 # Compiler warnings and sanitizers
 option(MBUFO_ENABLE_WARNINGS "Enable compiler warnings" ON)
 option(MBUFO_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
@@ -470,6 +477,7 @@ add_library(mbufo_http STATIC
   src/cli/serve/asr_service.cpp
   src/cli/serve/audio_tts_api.cpp
   src/cli/serve/tts_service.cpp
+  src/cli/serve/yue2_service.cpp
   src/cli/serve/video_api.cpp
   src/cli/serve/video_jobs.cpp
   src/cli/serve/http_server.cpp
@@ -551,7 +559,7 @@ target_compile_definitions(mbufo PRIVATE
   MBUFO_H3_INSTALLED_SOURCE_MANIFEST="${CMAKE_INSTALL_PREFIX}/share/mbufo/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json")
 
 if (ENGINE_ENABLE_HIP)
-  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash)
+  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_yue2_hip)
 endif()
 target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr)
 
