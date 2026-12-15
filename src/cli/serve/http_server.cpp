@@ -2215,8 +2215,14 @@ bool HttpServer::start(std::string* error) {
   }
 
   if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), addr_length) < 0) {
+    const int code = net::LastSocketError();
     if (error != nullptr) {
-      *error = "bind() failed on " + host_ + ":" + std::to_string(port_);
+      *error = "bind() failed on " + host_ + ":" + std::to_string(port_) +
+               " (error " + std::to_string(code) + ")";
+      if (net::IsAddressInUseError(code))
+        *error +=
+            ": the port is already in use, another server (mbufo?) "
+            "listens on it";
     }
     net::CloseSocket(listen_fd_);
     listen_fd_ = -1;

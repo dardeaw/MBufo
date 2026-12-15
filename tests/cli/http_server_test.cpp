@@ -2458,6 +2458,24 @@ void TestDeviceLossWhileWriterBlocked() {
   net::CloseSocket(fd);
 }
 
+void TestSecondBindReportsAddressInUse() {
+  // A second HttpServer on a port already held must fail fast at bind()
+  // with the in-use diagnostic, not silently double-serve.
+  HttpServer first("127.0.0.1", 0, nullptr);
+  std::string error;
+  assert(first.start(&error));
+  const int port = first.port();
+  assert(port > 0);
+  {
+    HttpServer second("127.0.0.1", port, nullptr);
+    std::string bind_error;
+    assert(!second.start(&bind_error));
+    assert(bind_error.rfind("bind() failed on 127.0.0.1:", 0) == 0);
+    assert(bind_error.find("already in use") != std::string::npos);
+  }
+  first.stop();
+}
+
 void TestInvalidBindSettings() {
   for (const int port : {-1, 65536}) {
     HttpServer server("127.0.0.1", port, nullptr);
@@ -3171,6 +3189,7 @@ int main() {
   TestQuietTiersSuppressLifecycle();
   TestLogLevelFilter();
   TestLogLevelNames();
+  TestSecondBindReportsAddressInUse();
   TestInvalidBindSettings();
   TestListenAddresses();
   TestLoadingResponder();

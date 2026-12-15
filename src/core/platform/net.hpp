@@ -40,6 +40,14 @@ void EnsureSocketRuntimeStarted();
 /// Close a socket: closesocket on Windows, close on POSIX.
 void CloseSocket(Socket socket) noexcept;
 
+/// The last socket error: WSAGetLastError on Windows, errno on POSIX.
+int LastSocketError() noexcept;
+
+/// True when `error` (from LastSocketError) says the address is in use:
+/// another listener already holds it. The HTTP server uses it to make a
+/// second instance fail fast at bind() with a clear message.
+bool IsAddressInUseError(int error) noexcept;
+
 /// poll()/WSAPoll() with the platform's native timeout unit.
 int PollSocket(void* descriptors, std::uint32_t count, int timeout_ms);
 

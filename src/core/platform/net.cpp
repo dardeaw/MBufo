@@ -1,5 +1,6 @@
 #include "src/core/platform/net.hpp"
 
+#include <cerrno>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -32,6 +33,22 @@ void CloseSocket(Socket socket) noexcept {
   closesocket(socket);
 #else
   ::close(socket);
+#endif
+}
+
+int LastSocketError() noexcept {
+#if defined(_WIN32)
+  return WSAGetLastError();
+#else
+  return errno;
+#endif
+}
+
+bool IsAddressInUseError(int error) noexcept {
+#if defined(_WIN32)
+  return error == WSAEADDRINUSE;
+#else
+  return error == EADDRINUSE;
 #endif
 }
 
