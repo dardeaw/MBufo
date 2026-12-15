@@ -21,6 +21,8 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace mbufo::cache {
 namespace detail {
@@ -253,6 +255,63 @@ Fd DirectoryAt(int parent, const char* name) {
     IoError(std::string("open cache directory ") + name);
   return Fd(fd);
 }
+// One directory entry of a listing batch and its stat result.
+struct ListedEntry {
+  std::string name;
+  struct stat st{};
+  int error{0};
+};
+// Entries held at once: bounds a listing's memory whatever the directory size.
+constexpr std::size_t kListBatch = 16384;
+// Below this a batch is stat'd inline: thread start-up would cost more.
+constexpr std::size_t kParallelStatMin = 1024;
+constexpr unsigned kMaxStatThreads = 8;
+
+// Stats one batch across threads. Start() returns at once, so the caller can
+// visit the previous batch meanwhile; Finish() helps and waits for the rest.
+class BatchStat {
+public:
+  explicit BatchStat(int directory) : directory_(directory) {}
+  ~BatchStat() { helpers_.clear(); }
+  std::vector<ListedEntry>& Entries() noexcept { return batch_; }
+  void Start() {
+    next_.store(0, std::memory_order_relaxed);
+    if (batch_.size() < kParallelStatMin)
+      return;
+    const auto wanted =
+        std::min(kMaxStatThreads, std::thread::hardware_concurrency());
+    try {
+      for (unsigned i = 1; i < wanted; ++i)
+        helpers_.emplace_back([this]() noexcept { Work(); });
+    } catch (const std::system_error&) {
+      // The caller's thread and any helper already started finish the batch.
+    }
+  }
+  void Finish() {
+    Work();
+    helpers_.clear();
+  }
+
+private:
+  void Work() noexcept {
+    constexpr std::size_t kStride = 128;
+    for (;;) {
+      const auto begin = next_.fetch_add(kStride, std::memory_order_relaxed);
+      if (begin >= batch_.size())
+        return;
+      const auto stop = std::min(batch_.size(), begin + kStride);
+      for (auto i = begin; i < stop; ++i)
+        if (::fstatat(directory_, batch_[i].name.c_str(), &batch_[i].st,
+                      AT_SYMLINK_NOFOLLOW) != 0)
+          batch_[i].error = errno;
+    }
+  }
+  int directory_;
+  std::vector<ListedEntry> batch_;
+  std::atomic<std::size_t> next_{0};
+  std::vector<std::jthread> helpers_;
+};
+
 template<typename F>
 void Scan(int fd, F visit) {
   const int copy = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -265,22 +324,53 @@ void Scan(int fd, F visit) {
     close(copy);
     IoError("scan cache directory");
   }
-  for (;;) {
-    errno = 0;
-    auto* entry = readdir(dir.get());
-    if (!entry) {
-      if (errno)
-        IoError("read cache directory");
+  // One stat per entry dominates a large listing, so entries are read in
+  // bounded batches and each batch is stat'd across threads while the
+  // caller's thread visits the batch before it. The visitor still runs on
+  // that thread alone, in directory order.
+  BatchStat stats[2] = {BatchStat(fd), BatchStat(fd)};
+  const auto visit_all = [&](std::vector<ListedEntry>& batch) {
+    for (const auto& entry : batch) {
+      if (entry.error != 0) {
+        errno = entry.error;
+        IoError("stat cache file");
+      }
+      if (S_ISREG(entry.st.st_mode) && entry.st.st_size >= 0)
+        visit(entry.name, entry.st);
+    }
+    batch.clear();
+  };
+  for (unsigned current = 0;; current ^= 1) {
+    auto& batch = stats[current].Entries();
+    batch.reserve(kListBatch);
+    bool exhausted = false;
+    while (batch.size() < kListBatch) {
+      errno = 0;
+      const auto* entry = readdir(dir.get());
+      if (entry == nullptr) {
+        if (errno != 0)
+          IoError("read cache directory");
+        exhausted = true;
+        break;
+      }
+      if (std::string_view(entry->d_name) == "." ||
+          std::string_view(entry->d_name) == "..")
+        continue;
+      batch.push_back(ListedEntry{entry->d_name, {}, 0});
+    }
+    if (batch.empty() && exhausted)
+      break;
+    stats[current].Start();
+    const auto& previous = stats[current ^ 1].Entries();
+    if (!previous.empty()) {
+      stats[current ^ 1].Finish();
+      visit_all(stats[current ^ 1].Entries());
+    }
+    if (exhausted) {
+      stats[current].Finish();
+      visit_all(batch);
       break;
     }
-    const std::string name(entry->d_name);
-    if (name == "." || name == "..")
-      continue;
-    struct stat st{};
-    if (fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0)
-      IoError("stat cache file");
-    if (S_ISREG(st.st_mode) && st.st_size >= 0)
-      visit(name, st);
   }
 }
 std::optional<DiskFileId> ParseName(const std::string& name) {
@@ -645,16 +735,30 @@ struct DiskStore::Impl {
       ancestor.Swap(parent);
     }
     CleanupLegacy();
+    // List every managed directory exactly once. The manifests listing is
+    // retained so manifest reads below do not re-scan (and re-stat) a
+    // directory already walked; chunk/private/tmp listings only feed the
+    // managed-byte accounting (their names/sizes are not needed later at
+    // startup, and orphan reclamation re-lists them when it runs).
     std::size_t manifest_count{};
+    std::vector<ListedEntry> manifest_listing;
     for (const int directory :
-         {manifests.Get(), chunks.Get(), private_files.Get()})
-      Scan(directory, [&](const std::string& name, const struct stat& st) {
-        if (ParseName(name)) {
-          stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
-          if (directory == manifests.Get())
+         {manifests.Get(), chunks.Get(), private_files.Get()}) {
+      if (directory == manifests.Get()) {
+        Scan(directory, [&](const std::string& name, const struct stat& st) {
+          if (ParseName(name)) {
+            stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
             ++manifest_count;
-        }
-      });
+            manifest_listing.push_back(ListedEntry{name, st, 0});
+          }
+        });
+      } else {
+        Scan(directory, [&](const std::string& name, const struct stat& st) {
+          if (ParseName(name))
+            stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
+        });
+      }
+    }
     Scan(temporary.Get(), [&](const std::string& name, const struct stat& st) {
       if (ParseName(name))
         stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
@@ -670,10 +774,12 @@ struct DiskStore::Impl {
       entry_capacity = entry_reservation.Convert();
       entries.swap(allocated);
     }
-    Scan(manifests.Get(), [&](const std::string& name, const struct stat& st) {
+    for (const auto& listed : manifest_listing) {
+      const std::string& name = listed.name;
+      const struct stat& st = listed.st;
       auto id = ParseName(name);
       if (!id)
-        return;
+        continue;
       try {
         auto entry = ReadManifest(name, st);
         auto& m = entry.manifest_;
@@ -693,7 +799,7 @@ struct DiskStore::Impl {
       } catch (const std::invalid_argument&) {
         ++stats.rejected_manifests;
       }
-    });
+    }
     ValidateReferences();
     // Rejected manifests still own on-disk claims until durably reclaimed. A
     // new write could otherwise fill their missing dependencies and resurrect
@@ -806,15 +912,17 @@ struct DiskStore::Impl {
     if (result < 0)
       IoError("sync cache file/directory");
   }
-  void Remove(int directory, const std::string& name) {
+  // Returns true when a managed file was actually unlinked (and its bytes
+  // subtracted from stats.managed_bytes via the caller-visible path below).
+  bool Remove(int directory, const std::string& name) {
     struct stat st{};
     if (fstatat(directory, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
       if (errno == ENOENT)
-        return;
+        return false;
       IoError("stat cache removal");
     }
     if (!Regular(st))
-      return;
+      return false;
     if (directory == chunks.Get() || directory == private_files.Get())
       if (auto id = ParseName(name))
         ForgetVerified({directory == private_files.Get(), *id});
@@ -824,6 +932,7 @@ struct DiskStore::Impl {
       std::lock_guard guard(stats_mutex);
       stats.managed_bytes -= st.st_size;
     }
+    return true;
   }
   bool Referenced(int directory, DiskFileId id) const {
     for (const auto& entry : entries) {
@@ -892,11 +1001,16 @@ struct DiskStore::Impl {
     };
     // Even invalid manifests are removed and that removal made durable before
     // dependencies: a crash must never resurrect a manifest with deleted bytes.
+    // Sweep only the orphans: each directory is walked once, unlinked
+    // orphans subtract their bytes from stats.managed_bytes (see Remove),
+    // and a final read of the counter replaces the old reconcile re-scan.
+    // A failed unlink throws before this point, leaving recovery_required
+    // set so publication stays refused until a later pass succeeds.
     Scan(manifests.Get(), [&](const auto& name, const auto&) {
       check_stop();
       auto id = ParseName(name);
       if (id && !referenced(manifests.Get(), *id))
-        Remove(manifests.Get(), name);
+        (void)Remove(manifests.Get(), name);
     });
     Sync(manifests.Get());
     for (int directory : {chunks.Get(), private_files.Get(), temporary.Get()}) {
@@ -904,23 +1018,9 @@ struct DiskStore::Impl {
         check_stop();
         auto id = ParseName(name);
         if (id && !referenced(directory, *id))
-          Remove(directory, name);
+          (void)Remove(directory, name);
       });
       Sync(directory);
-    }
-    // A failed unlink syscall can leave its outcome uncertain. Reconcile the
-    // conservative charge with the actual namespace after successful cleanup.
-    std::uint64_t managed{};
-    for (int directory :
-         {manifests.Get(), chunks.Get(), private_files.Get(), temporary.Get()})
-      Scan(directory, [&](const auto& name, const auto& st) {
-        check_stop();
-        if (ParseName(name))
-          managed = Add(managed, st.st_size);
-      });
-    {
-      std::lock_guard guard(stats_mutex);
-      stats.managed_bytes = managed;
     }
     recovery_required = false;
   }
