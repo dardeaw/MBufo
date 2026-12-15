@@ -481,6 +481,21 @@ public:
     return std::nullopt;
   }
 
+  /// Token ids of raw text as a raw prompt tokenizes: control-token spellings
+  /// become their special tokens and nothing is prepended. Empty when the
+  /// backend cannot tell.
+  [[nodiscard]] virtual std::optional<std::vector<std::uint32_t>> tokenize(
+      std::string_view) const {
+    return std::nullopt;
+  }
+
+  /// The prompt text a chat request renders to through the model's chat
+  /// template, before tokenization. Empty when the backend cannot tell.
+  [[nodiscard]] virtual std::optional<std::string> render_chat_prompt(
+      const ChatRequest&) const {
+    return std::nullopt;
+  }
+
   /// Embeds raw texts into fixed-length L2-normalized vectors, one per text in
   /// input order. The default refuses explicitly; a model kind opts in by
   /// overriding and running one prefill per text (no decode, no KV retention),

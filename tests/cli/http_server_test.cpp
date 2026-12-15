@@ -152,6 +152,32 @@ public:
   std::optional<std::size_t> chat_token_count;
   mutable std::size_t counted_messages{0};
   mutable std::size_t counted_tools{0};
+  std::optional<std::vector<std::uint32_t>> tokenize(
+      std::string_view text) const override {
+    if (!tokenize_supported)
+      return std::nullopt;
+    std::vector<std::uint32_t> ids;
+    ids.reserve(text.size());
+    for (const auto ch : text)
+      ids.push_back(static_cast<std::uint8_t>(ch));
+    return ids;
+  }
+  std::optional<std::string> render_chat_prompt(
+      const mbufo::server::ChatRequest& request) const override {
+    if (!render_supported)
+      return std::nullopt;
+    if (render_throws)
+      throw std::invalid_argument("render failed");
+    std::string out;
+    for (const auto& message : request.messages) {
+      out += message.content;
+      out += '\n';
+    }
+    return out;
+  }
+  std::atomic<bool> tokenize_supported{true};
+  std::atomic<bool> render_supported{true};
+  std::atomic<bool> render_throws{false};
   Result complete(std::string_view prompt, std::size_t limit,
                   const mbufo::sampling::SamplingConfig& sampling,
                   const CancellationCheck& cancel, const TokenCallback& token,
@@ -3196,6 +3222,49 @@ void TestRawCompletionCachePrompt() {
   }
 }
 
+void TestTokenizeAndApplyTemplate() {
+  RunningServer server;
+  // /tokenize: llama-server defaults; unsupported options are refused.
+  auto response = server.Post("/tokenize", R"({"content":"AB"})");
+  ExpectStatus(response, 200);
+  assert(response.find("\"tokens\":[65,66]") != std::string::npos);
+  ExpectStatus(
+      server.Post("/tokenize", R"({"content":"AB","parse_special":true})"),
+      200);
+  ExpectStatus(
+      server.Post("/tokenize", R"({"content":"AB","add_special":false})"), 200);
+  for (const auto* invalid :
+       {R"({"content":"AB","add_special":true})",
+        R"({"content":"AB","parse_special":false})",
+        R"({"content":"AB","with_pieces":true})",
+        R"({"content":"AB","add_special":1})", R"({"content":1})", "{}"}) {
+    ExpectStatus(server.Post("/tokenize", invalid), 400);
+  }
+  server.backend->tokenize_supported = false;
+  ExpectStatus(server.Post("/tokenize", R"({"content":"AB"})"), 501);
+  server.backend->tokenize_supported = true;
+
+  // /apply-template: model optional; stream ignored; render errors are 400.
+  response = server.Post("/apply-template",
+                         R"({"messages":[{"role":"user","content":"hi"}]})");
+  ExpectStatus(response, 200);
+  assert(response.find("\"prompt\":\"hi\\n\"") != std::string::npos);
+  ExpectStatus(server.Post("/apply-template",
+                           R"({"model":"test","stream":true,)"
+                           R"("messages":[{"role":"user","content":"yo"}]})"),
+               200);
+  server.backend->render_throws = true;
+  ExpectStatus(server.Post("/apply-template",
+                           R"({"messages":[{"role":"user","content":"hi"}]})"),
+               400);
+  server.backend->render_throws = false;
+  server.backend->render_supported = false;
+  ExpectStatus(server.Post("/apply-template",
+                           R"({"messages":[{"role":"user","content":"hi"}]})"),
+               501);
+  server.backend->render_supported = true;
+}
+
 void TestRawCompletionPromptProgress() {
   RunningServer server;
   server.backend->progress = {
@@ -3258,6 +3327,7 @@ int main() {
   TestGenerationFailureLogsCause();
   TestDeviceLoss();
   TestDeviceLossWhileWriterBlocked();
+  TestTokenizeAndApplyTemplate();
   TestRawCompletionPromptProgress();
   TestRawCompletionCachePrompt();
   TestCompatibilityStopSequences();

@@ -25,9 +25,10 @@ public:
 
   explicit ImageService(const std::filesystem::path& model_root,
                         std::string model_id = "Qwen-Image-2.1",
-                        Runner runner = {});
+                        Runner runner = {}, int steps_override = 0);
   /// Serve through a backend (gpu or npu, see image_backend.hpp).
-  ImageService(std::shared_ptr<ImageBackend> backend, std::string model_id);
+  ImageService(std::shared_ptr<ImageBackend> backend, std::string model_id,
+               int steps_override = 0);
   ~ImageService();
   const std::string& model_id() const { return model_id_; }
   int default_steps() const { return default_steps_; }

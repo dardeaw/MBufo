@@ -259,8 +259,11 @@ std::string String(const json::Value& fields, const char* name,
 }  // namespace
 
 ImageService::ImageService(const std::filesystem::path& root,
-                           std::string model_id, Runner runner)
+                           std::string model_id, Runner runner,
+                           int steps_override)
     : model_id_(std::move(model_id)), runner_(std::move(runner)) {
+  if (steps_override > 0)
+    default_steps_ = steps_override;
   if (model_id_.empty())
     throw std::invalid_argument("image model ID must not be empty");
   if (!runner_) {
@@ -277,13 +280,15 @@ ImageService::ImageService(const std::filesystem::path& root,
   }
 }
 
-ImageService::ImageService(std::shared_ptr<ImageBackend> backend, std::string model_id)
+ImageService::ImageService(std::shared_ptr<ImageBackend> backend,
+                           std::string model_id, int steps_override)
     : model_id_(std::move(model_id)), backend_(std::move(backend)) {
   if (model_id_.empty())
     throw std::invalid_argument("image model ID must not be empty");
   if (!backend_)
     throw std::invalid_argument("image backend must not be null");
-  default_steps_ = backend_->default_steps();
+  default_steps_ =
+      steps_override > 0 ? steps_override : backend_->default_steps();
   runner_ = [b = backend_](const Request& request, const CancellationCheck& cancelled) {
     return b->Generate(request, cancelled);
   };

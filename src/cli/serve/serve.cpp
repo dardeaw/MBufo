@@ -295,7 +295,7 @@ struct ServerOptionHelpTargets {
   std::size_t session_count = 1;
   std::size_t max_connections = 16;
   std::size_t max_request_body_bytes =
-      static_cast<std::size_t>(8) * 1024 * 1024;
+      static_cast<std::size_t>(128) * 1024 * 1024;
   std::string api_key;
   ServerLogOptions log;
 };
@@ -546,6 +546,16 @@ void PrintServeHelp(std::string_view program_name,
                      "Qwen-Image-2.1 safetensors directory", "Model", &model);
     parser.AddOption("", "--served-model-name", "NAME", "Public API model ID",
                      "Model", &name);
+    std::string image_backend_flag;
+    parser.AddOption("", "--backend", "gpu|npu",
+                     "Image backend (default gpu; env MBUFO_IMAGE_BACKEND). "
+                     "npu runs Z-Image-Turbo / FLUX.2-klein "
+                     "in-process on the XDNA2 NPU",
+                     "Model", &image_backend_flag);
+    std::size_t steps_default = 0;
+    parser.AddOption("", "--steps-default", "N",
+                     "Denoising steps for requests that omit 'steps' (2-100)",
+                     "Model", &steps_default);
     ServerOptionHelpTargets server_help;
     AddServerOptionsForHelp(parser, &server_help, false);
     parser.PrintHelp();
@@ -857,7 +867,7 @@ int RunServe(std::span<const char* const> args) {
   std::size_t session_count = 1;
   std::size_t max_connections = 16;
   std::size_t max_request_body_bytes =
-      static_cast<std::size_t>(8) * 1024 * 1024;
+      static_cast<std::size_t>(128) * 1024 * 1024;
   std::string api_key;
   ServerLogOptions log_options;
 
@@ -999,6 +1009,10 @@ int RunServe(std::span<const char* const> args) {
                      "npu runs Z-Image-Turbo / FLUX.2-klein "
                      "in-process on the XDNA2 NPU",
                      "Model", &image_backend_flag);
+    std::size_t steps_default = 0;
+    parser.AddOption("", "--steps-default", "N",
+                     "Denoising steps for requests that omit 'steps' (2-100)",
+                     "Model", &steps_default);
     add_server_options(parser, false);
     if (!parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << '\n';
@@ -1010,6 +1024,10 @@ int RunServe(std::span<const char* const> args) {
     }
     if (!prepare_server_options())
       return 2;
+    if (steps_default != 0 && (steps_default < 2 || steps_default > 100)) {
+      std::cerr << "Error: --steps-default must be an integer from 2 to 100\n";
+      return 2;
+    }
     if (model.empty()) {
       std::cerr << "Error: --model <DIR> is required for image server\n";
       return 2;
@@ -1025,7 +1043,8 @@ int RunServe(std::span<const char* const> args) {
       if (backend_kind == server::ImageBackendKind::kGpu &&
           family == server::ImageFamily::kQwenImage) {
         images = std::make_shared<server::ImageService>(
-            model, name);  // unchanged default path
+            model, name, server::ImageService::Runner{},
+            static_cast<int>(steps_default));
       } else {
         std::string backend_error;
         std::shared_ptr<server::ImageBackend> backend =
@@ -1035,8 +1054,8 @@ int RunServe(std::span<const char* const> args) {
           std::cerr << "Error loading image backend: " << backend_error << '\n';
           return 1;
         }
-        images =
-            std::make_shared<server::ImageService>(std::move(backend), name);
+        images = std::make_shared<server::ImageService>(
+            std::move(backend), name, static_cast<int>(steps_default));
       }
     } catch (const std::exception& error) {
       std::cerr << "Error loading Qwen-Image-2.1: " << error.what() << '\n';

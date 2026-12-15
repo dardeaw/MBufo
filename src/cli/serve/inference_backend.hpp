@@ -290,9 +290,13 @@ public:
 
   /// Token count of raw text (no generation).
   [[nodiscard]] std::size_t count_tokens(std::string_view text) const override;
+  [[nodiscard]] std::optional<std::vector<std::uint32_t>> tokenize(
+      std::string_view text) const override;
 
   /// Prompt tokens of a chat request as generation would prepare them.
   [[nodiscard]] std::optional<std::size_t> count_chat_tokens(
+      const ChatRequest& request) const override;
+  [[nodiscard]] std::optional<std::string> render_chat_prompt(
       const ChatRequest& request) const override;
 
   /// Embeddings for POST /v1/embeddings, dispatched to the loaded model's

@@ -405,6 +405,9 @@ json::Value UsageJson(const TextGenerationBackend::Result& result) {
   json::Value prompt_details = json::Value::object();
   prompt_details["cached_tokens"] = result.cached_prompt_tokens;
   usage["prompt_tokens_details"] = std::move(prompt_details);
+  json::Value completion_details = json::Value::object();
+  completion_details["reasoning_tokens"] = result.reasoning_tokens;
+  usage["completion_tokens_details"] = std::move(completion_details);
 
   const double prompt_per_second = PrefillTokensPerSecond(result);
   const double predicted_per_second =
@@ -523,11 +526,13 @@ bool ReadTextContent(const json::Value* content, std::string* out,
   return true;
 }
 
-bool ReadTextMessages(const json::Value* input,
-                      std::vector<tokenization::ChatMessage>* messages,
-                      bool images_supported, bool responses = false,
-                      std::string* parse_error = nullptr) {
+bool ReadTextMessages(
+    const json::Value* input, std::vector<tokenization::ChatMessage>* messages,
+    bool images_supported, bool responses = false,
+    std::string* parse_error = nullptr,
+    std::size_t image_budget_bytes = core::kMaxEncodedImageBytes) {
   core::ImageReadBudget image_budget;
+  image_budget.remaining_bytes = image_budget_bytes;
   image_budget.accepts_images = images_supported;
   if (input == nullptr || !input->is_array() || input->empty())
     return false;
@@ -1434,7 +1439,7 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
   if (input != nullptr && input->is_string() && !input->str().empty()) {
     messages.push_back({tokenization::ChatRole::kUser, input->str(), "", ""});
   } else if (!ReadTextMessages(input, &messages, b.supports_images(), true,
-                               &input_error)) {
+                               &input_error, req.image_budget_bytes)) {
     return InvalidCompatibilityRequest(input_error);
   }
 
@@ -1523,7 +1528,8 @@ std::optional<HttpResponse> ReadMessagesOutputConfig(
 // controls, tools, system text and the turns.
 std::optional<HttpResponse> ReadAnthropicChat(
     const json::Value& body, TextGenerationBackend& b, ChatRequest* chat,
-    std::size_t* max_tokens, sampling::SamplingConfig* sampling_config) {
+    std::size_t* max_tokens, sampling::SamplingConfig* sampling_config,
+    std::size_t image_budget_bytes = core::kMaxEncodedImageBytes) {
   chat->reasoning = b.reasoning_defaults();
   if (body.is_object()) {
     if (auto error = ReadThinking(body, &chat->reasoning))
@@ -1557,7 +1563,7 @@ std::optional<HttpResponse> ReadAnthropicChat(
       "'messages' must contain text, image, thinking, tool_use or tool_result "
       "blocks";
   if (!ReadTextMessages(body.find("messages"), &messages, b.supports_images(),
-                        false, &messages_error)) {
+                        false, &messages_error, image_budget_bytes)) {
     return InvalidCompatibilityRequest(messages_error);
   }
 
@@ -1582,8 +1588,8 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
   ChatRequest chat;
   std::size_t max_tokens = 0;
   sampling::SamplingConfig sampling_config;
-  if (auto error =
-          ReadAnthropicChat(body, b, &chat, &max_tokens, &sampling_config))
+  if (auto error = ReadAnthropicChat(body, b, &chat, &max_tokens,
+                                     &sampling_config, req.image_budget_bytes))
     return std::move(*error);
   chat.client_id = req.client_id;
   return CreateAnthropicMessage(
@@ -1612,8 +1618,8 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
   ChatRequest chat;
   std::size_t max_tokens = 0;
   sampling::SamplingConfig sampling_config;
-  if (auto error =
-          ReadAnthropicChat(body, b, &chat, &max_tokens, &sampling_config))
+  if (auto error = ReadAnthropicChat(body, b, &chat, &max_tokens,
+                                     &sampling_config, req.image_budget_bytes))
     return std::move(*error);
   {
     // Same family contract as the generation paths: token counting renders
@@ -1639,6 +1645,46 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
 } catch (const std::invalid_argument& error) {
   return Err(400, "Bad Request", error.what(), "invalid_request_error",
              "invalid_prompt");
+}
+
+// llama-server's /tokenize at its defaults: raw text, control-token spellings
+// parsed and nothing prepended, as /completion tokenizes a prompt. The options
+// that would change that are refused rather than ignored.
+HttpResponse LlamaTokenize(const HttpRequest& req, TextGenerationBackend& b) {
+  json::Value body;
+  try {
+    body = json::parse(req.body);
+  } catch (const std::exception& e) {
+    return Err(400, "Bad Request", e.what(), "invalid_request_error",
+               "parse_error");
+  }
+  const auto* content = body.find("content");
+  if (content == nullptr || !content->is_string()) {
+    return InvalidCompatibilityRequest("'content' must be a string");
+  }
+  for (const auto& [field, supported] :
+       {std::pair{"add_special", false}, std::pair{"parse_special", true},
+        std::pair{"with_pieces", false}}) {
+    const auto* value = body.find(field);
+    if (value == nullptr || value->is_null())
+      continue;
+    if (!value->is_bool())
+      return InvalidCompatibilityRequest("'" + std::string(field) +
+                                         "' must be a boolean");
+    if (value->as_bool() != supported)
+      return InvalidCompatibilityRequest("'" + std::string(field) +
+                                         "' is supported only as " +
+                                         (supported ? "true" : "false"));
+  }
+  const auto tokens = b.tokenize(content->str());
+  if (!tokens)
+    return NotImplemented(req, b);
+  json::Value ids = json::Value::array();
+  for (const auto token : *tokens)
+    ids.push_back(static_cast<std::size_t>(token));
+  json::Value resp = json::Value::object();
+  resp["tokens"] = std::move(ids);
+  return Ok(resp);
 }
 
 HttpResponse LlamaCompletion(const HttpRequest& req,
@@ -2257,6 +2303,8 @@ void HttpServer::register_routes() {
   add("POST", "/rerank", NotImplemented);
   add("POST", "/infill", NotImplemented);
   add("POST", "/completion", LlamaCompletion);
+  add("POST", "/apply-template", HandleApplyTemplate);
+  add("POST", "/tokenize", LlamaTokenize);
   add("GET", "/props", LlamaProps);
   add("GET", "/slots", LlamaSlots);
   add("GET", "/v1/slots", LlamaSlots);
@@ -2945,6 +2993,8 @@ void HttpServer::handle_connection(int client_fd) {
 
   const auto start_time = std::chrono::steady_clock::now();
   HttpRequest req;
+  req.image_budget_bytes =
+      RequestImageBudgetBytes(options_.max_request_body_bytes);
   static std::atomic<std::uint64_t> next_request{0};
   if (auto peer = PeerAddress(client_fd); !peer.empty())
     req.client_id = std::move(peer);

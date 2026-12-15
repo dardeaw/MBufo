@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "src/cli/serve/generation_metrics.hpp"
+#include "src/core/image.hpp"
 #include "src/cli/serve/model_registry.hpp"
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
@@ -47,6 +48,9 @@ struct HttpRequest {
   std::string request_id{};
   /// Transport-derived peer address, never read from client headers.
   std::string client_id{"anonymous"};
+  /// Encoded bytes all of this request's images may read; the server sets
+  /// RequestImageBudgetBytes of its body limit before dispatch.
+  std::size_t image_budget_bytes{core::kMaxEncodedImageBytes};
 
   /// URL-decoded value of a query param, or "" if absent.
   std::string query_param(const std::string& key) const;
@@ -101,8 +105,17 @@ struct HttpResponse {
 using Handler =
     std::function<HttpResponse(const HttpRequest&, TextGenerationBackend&)>;
 
+/// Encoded bytes all images of one request may read under a request-body
+/// limit: 3/4 of it, at least core::kMaxEncodedImageBytes, which also bounds
+/// each image.
+[[nodiscard]] constexpr std::size_t RequestImageBudgetBytes(
+    std::size_t max_body_bytes) {
+  return std::max(core::kMaxEncodedImageBytes, max_body_bytes / 4 * 3);
+}
+
 struct HttpServerOptions {
-  std::size_t max_request_body_bytes{static_cast<std::size_t>(8) * 1024 * 1024};
+  std::size_t max_request_body_bytes{static_cast<std::size_t>(128) * 1024 *
+                                     1024};
   std::size_t max_connections{16};
   std::string api_key;
   std::chrono::milliseconds sse_heartbeat_interval{std::chrono::seconds(15)};

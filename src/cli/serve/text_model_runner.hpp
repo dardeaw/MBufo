@@ -421,6 +421,12 @@ public:
   }
   [[nodiscard]] virtual std::optional<std::vector<TextRunnerToken>>
   RenderAndTokenize(const ChatRequest& request) const = 0;
+  /// The prompt text before tokenization. Empty when the runner cannot
+  /// render without tokenizing (the default for most families).
+  [[nodiscard]] virtual std::optional<std::string> RenderPrompt(
+      const ChatRequest&) const {
+    return std::nullopt;
+  }
   [[nodiscard]] virtual std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const {
     for (const auto& message : request.messages) {

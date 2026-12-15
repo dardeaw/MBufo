@@ -2376,6 +2376,19 @@ std::size_t InferenceBackend::count_tokens(std::string_view text) const {
   return 0;
 #endif
 }
+std::optional<std::vector<std::uint32_t>> InferenceBackend::tokenize(
+    std::string_view text) const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr) {
+    return std::nullopt;
+  }
+  return state->scheduler->runner().Tokenize(text);
+#else
+  (void)text;
+  return std::nullopt;
+#endif
+}
 
 std::optional<std::size_t> InferenceBackend::count_chat_tokens(
     const ChatRequest& request) const {
@@ -2397,6 +2410,25 @@ std::optional<std::size_t> InferenceBackend::count_chat_tokens(
 #endif
 }
 
+std::optional<std::string> InferenceBackend::render_chat_prompt(
+    const ChatRequest& request) const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  if (state == nullptr || state->scheduler == nullptr) {
+    return std::nullopt;
+  }
+  // The same preparation as chat()/count_chat_tokens(): constrained tool or
+  // format requests add prompt text before the template is rendered.
+  auto sampling = sampling::SamplingConfig{};
+  auto constrained =
+      ConstrainChatRequest(request, state->scheduler->runner(), &sampling);
+  const auto& effective_request = constrained ? *constrained : request;
+  return state->scheduler->runner().RenderPrompt(effective_request);
+#else
+  (void)request;
+  return std::nullopt;
+#endif
+}
 
 // Rerank dispatch: BERT cross-encoder when a bert artifact is loaded,
 // Qwen yes/no head for Qwen dense artifacts.

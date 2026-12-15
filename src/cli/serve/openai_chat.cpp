@@ -262,4 +262,42 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
   }
 }
 
+HttpResponse HandleApplyTemplate(const HttpRequest& request,
+                                 TextGenerationBackend& backend) {
+  ParsedChatRequest parsed;
+  const auto defaults = backend.sampling_defaults();
+  parsed.max_tokens = defaults.max_tokens;
+  parsed.sampling = defaults.sampling;
+  if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
+    return std::move(*error);
+  }
+  // As in llama-server, `stream` is ignored: the prompt is one JSON response.
+  try {
+    auto prompt = backend.render_chat_prompt(parsed.chat);
+    if (!prompt) {
+      json::Value response = json::Value::object();
+      json::Value error = json::Value::object();
+      error["message"] = "endpoint not implemented on this text model";
+      error["type"] = "server_error";
+      error["code"] = "not_implemented";
+      response["error"] = std::move(error);
+      HttpResponse unavailable;
+      unavailable.status = 501;
+      unavailable.reason = "Not Implemented";
+      unavailable.body = response.dump();
+      return unavailable;
+    }
+    json::Value response = json::Value::object();
+    response["prompt"] = std::move(*prompt);
+    HttpResponse rendered;
+    rendered.body = response.dump();
+    return rendered;
+  } catch (const std::invalid_argument& exception) {
+    return Error(400, "Bad Request", exception.what(), "invalid_prompt");
+  } catch (const std::length_error& exception) {
+    return Error(400, "Bad Request", exception.what(),
+                 "context_length_exceeded");
+  }
+}
+
 }  // namespace mbufo::server
