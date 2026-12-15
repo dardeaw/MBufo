@@ -807,6 +807,11 @@ public:
   }
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
+  /// Splits the following prompt passes into at most `groups` layer groups
+  /// of about equal depth and calls `yield` between them, once the queued
+  /// layers have finished; other sessions may decode there on their own
+  /// executors. One group, or an empty `yield`, restores unsplit passes.
+  void SetPrefillYield(std::size_t groups, std::function<void()> yield);
   void ConfigureVision(
       std::shared_ptr<const models::qwen::vision::Prompt> prompt,
       std::shared_ptr<models::qwen::vision::Encoder> encoder);
@@ -837,6 +842,8 @@ private:
   void CheckPrefillCancellation() const;
   void PrefillLayerCheckpoint(std::uint32_t layer);
   std::function<bool()> cancellation_check_;
+  std::vector<std::uint32_t> yield_layers_;  ///< yield before these, ascending
+  std::function<void()> yield_;
   std::array<hipEvent_t, 2> prefill_events_{};
   void CheckReset() const {
     if (reset_failure_)

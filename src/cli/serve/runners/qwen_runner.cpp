@@ -1262,6 +1262,7 @@ public:
                 .partial_prefill_retention = true,
                 .prefill_rollback = true,
                 .mixed_prefill_decode = true,
+                .layered_prefill = true,
             },
         .persistence = persistence_,
     };
@@ -1422,6 +1423,15 @@ public:
     // Keep the entry recurrence pinned so cancellation can stop between
     // layers without discarding already completed prompt work.
     auto activity = qwen.BeginPrefill();
+    // Arm the layer-group yield the scheduler asked for (1 = unsplit).
+    struct YieldScope {
+      hip::QwenGpuExecutor& executor;
+      explicit YieldScope(hip::QwenGpuExecutor& e) : executor(e) {}
+      ~YieldScope() { executor.SetPrefillYield(1, {}); }
+    } yield_scope(qwen.executor());
+    if (state.prefill_yield_groups() > 1)
+      qwen.executor().SetPrefillYield(state.prefill_yield_groups(),
+                                      [&state] { state.YieldPrefill(); });
     try {
       if (offset != qwen.position()) {
         throw std::logic_error(

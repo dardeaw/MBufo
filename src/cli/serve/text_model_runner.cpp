@@ -1625,6 +1625,19 @@ void TextRunnerPool::Request::PrepareBatchExecution() {
       dynamic_cast<TextRunnerState&>(impl_->lease.state()));
 }
 
+void TextRunnerPool::Request::SetPrefillYield(std::size_t groups,
+                                              std::function<void()> yield) {
+  if (!*this) {
+    throw std::logic_error("text runner request is empty");
+  }
+  if (!impl_->runner->Descriptor().capabilities.layered_prefill) {
+    groups = 1;
+    yield = {};
+  }
+  dynamic_cast<TextRunnerState&>(impl_->lease.state())
+      .SetPrefillYield(groups, std::move(yield));
+}
+
 TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   if (!*this) {
     throw std::logic_error("text runner request is empty");

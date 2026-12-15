@@ -1355,8 +1355,60 @@ struct TextGenerationScheduler::Impl {
                          std::memory_order_release);
   }
 
-  void StepPrefill(const std::shared_ptr<ScheduledRequest>& request,
-                   bool decoder_runnable, bool peer_waiting = false) {
+  // One decode round for sessions other than `prefilling`'s: each due
+  // decoder steps once (in batches per the decode plan). Runs inside the
+  // prefilling request's pass, between layer groups; the pass's own state
+  // is untouched because decoders use their own executors.
+  void YieldDecodeRound(
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
+    if (decoding.empty() || device_lost.load(std::memory_order_acquire))
+      return;
+    const bool due = HasDueDecoder(decoding);
+    while (!decoding.empty()) {
+      const std::size_t candidate_count =
+          due ? static_cast<std::size_t>(
+                    std::count_if(decoding.begin(), decoding.end(),
+                                  [](const auto& r) { return r->decode_due; }))
+              : decoding.size();
+      if (due && candidate_count == 0)
+        break;
+      const auto plan = runner_pool->SelectDecodePlan(candidate_count);
+      const std::size_t batch_size =
+          plan.kind == TextExecutionPlanKind::kBatched
+              ? std::min(candidate_count, plan.physical_width)
+              : 1;
+      std::vector<std::shared_ptr<ScheduledRequest>> batch;
+      batch.reserve(batch_size);
+      for (std::size_t i = 0; i < batch_size; ++i) {
+        auto next = PopDecoder(decoding, due);
+        next->decode_due = false;
+        batch.push_back(std::move(next));
+      }
+      StepDecodeBatch(batch);
+      for (auto& next : batch) {
+        if (IsTerminal(next))
+          continue;
+        if (next->runner_request.SnapshotPending())
+          capturing.push_back(std::move(next));
+        else
+          decoding.push_back(std::move(next));
+      }
+      if (!due)
+        break;
+      // Each due decoder stepped once; stop so one long pass cannot starve
+      // the prefiller's remaining groups.
+      if (std::none_of(decoding.begin(), decoding.end(),
+                       [](const auto& r) { return r->decode_due; }))
+        break;
+    }
+  }
+
+  void StepPrefill(
+      const std::shared_ptr<ScheduledRequest>& request, bool decoder_runnable,
+      bool peer_waiting = false,
+      std::deque<std::shared_ptr<ScheduledRequest>>* decoding = nullptr,
+      std::deque<std::shared_ptr<ScheduledRequest>>* capturing = nullptr) {
     try {
       if (CompleteIfStopped(request)) {
         return;
@@ -1376,8 +1428,30 @@ struct TextGenerationScheduler::Impl {
         request->result.prefill_fallback_reason =
             "incremental_prefill_unavailable";
       }
+      // Beside decoders, split a long pass into layer groups so the other
+      // sessions keep decoding between groups instead of waiting out the
+      // whole pass. Only the unmerged path reaches here; mixed batches
+      // already decode inside their chunk.
+      const bool layered =
+          decoder_runnable && decoding != nullptr && capturing != nullptr &&
+          !decoding->empty() &&
+          runner_pool->runner().Descriptor().capabilities.layered_prefill;
+      if (layered) {
+        request->runner_request.SetPrefillYield(8, [this, decoding, capturing] {
+          YieldDecodeRound(*decoding, *capturing);
+        });
+      }
       const auto start = Clock::now();
-      const auto step = request->runner_request.Prefill(budget);
+      TextPrefillStep step;
+      try {
+        step = request->runner_request.Prefill(budget);
+      } catch (...) {
+        if (layered)
+          request->runner_request.SetPrefillYield(1, {});
+        throw;
+      }
+      if (layered)
+        request->runner_request.SetPrefillYield(1, {});
       const double step_ms =
           std::chrono::duration<double, std::milli>(Clock::now() - start)
               .count();
@@ -2558,7 +2632,7 @@ struct TextGenerationScheduler::Impl {
         auto chosen = PickPrefill(prefilling);
         auto request = std::move(*chosen);
         prefilling.erase(chosen);
-        StepPrefill(request, true);
+        StepPrefill(request, true, false, &decoding, &capturing);
         if (!IsTerminal(request)) {
           if (request->runner_request.SnapshotPending()) {
             capturing.push_back(std::move(request));

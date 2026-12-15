@@ -149,6 +149,9 @@ struct TextRunnerCapabilities {
   bool prefill_rollback{false};
   /// Backend implements AdvanceBatchWithPrefillChunk (mixed decode + prefill).
   bool mixed_prefill_decode{false};
+  /// Runner honors TextRunnerState's prefill yield: a prompt pass may split
+  /// into layer groups and run the callback between them.
+  bool layered_prefill{false};
 };
 
 /// Model-owned compatibility identity for restart-safe snapshots.
@@ -269,6 +272,22 @@ public:
   /// keep the default no-op behavior.
   virtual void SetCancellationCheck(const CancellationCheck&) {}
 
+  /// Layer groups the next prefill pass splits into (1 = unsplit), and the
+  /// callback the pass runs between groups. Set by the scheduler only for
+  /// runners whose executor supports splitting; empty callback = no yield.
+  void SetPrefillYield(std::size_t groups,
+                       std::function<void()> yield) noexcept {
+    prefill_yield_groups_ = groups;
+    prefill_yield_ = std::move(yield);
+  }
+  [[nodiscard]] std::size_t prefill_yield_groups() const noexcept {
+    return prefill_yield_groups_;
+  }
+  void YieldPrefill() const {
+    if (prefill_yield_)
+      prefill_yield_();
+  }
+
   /// Actual request-owned allocations when the provider can measure them.
   [[nodiscard]] virtual TextRunnerMeasuredResources MeasuredResources()
       const noexcept {
@@ -278,6 +297,8 @@ public:
 private:
   bool stop_at_eos_{true};
   std::span<const TextRunnerToken> prefill_lookahead_;
+  std::size_t prefill_yield_groups_{1};
+  std::function<void()> prefill_yield_;
 };
 
 /// Immutable model-owned continuation payload.
@@ -779,6 +800,11 @@ public:
     static constexpr std::size_t kSharedPrefixMinTokens = 512;
 
     void PrepareBatchExecution();
+    /// Split the next prefill pass into `groups` layer groups, running
+    /// `yield` between them. Groups of 1 (or an empty callback) leave the
+    /// pass unsplit. Effective only when the runner advertises layered
+    /// prefill; the callback must not touch this request's state.
+    void SetPrefillYield(std::size_t groups, std::function<void()> yield);
     [[nodiscard]] TextPrefillStep Prefill(std::size_t max_input_tokens);
     /// Merged plain-advance + prefill-chunk step (P3): coworkers are prepared
     /// decode requests whose pending selections ride the same batch. Returns
