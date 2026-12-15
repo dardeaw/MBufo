@@ -171,6 +171,25 @@ What the numbers say:
 - Sweep behind the MTP policy (forced width, `MBUFO_MTP_FORCE_WIDTH`): one draft is the best width at every C >= 2;
   two or more lose (code C4: 129 AR, 157 / 119 / 104 tok/s at 1 / 2 / 3 drafts).
 
+## RadixArk DFlash2 re-verification (2026-12-15, gfx1151)
+
+End-to-end serve check that the RadixArk-converted drafter
+(`Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`) loads and drafts on the current
+engine, after the unified-batch gate/stride fixes. Single stream,
+`UD-Q4_K_M` target, 32K context, greedy, 512-token prose generation:
+
+| Mode | Decode tok/s | Draft tokens | Accepted | Rounds |
+|---|---:|---:|---:|---:|
+| AR | 64.3 | 0 | — | 0 |
+| DFlash2 | 76.2 | 276 | 160 (58%) | 351 |
+
+Short probe (64 max tokens): AR 63.6 tok/s vs DFlash2 73.6 tok/s, draft
+23/17 accepted (74%); both answer correctly. Acceptance here sits between
+the prose rows above (53-62%); the earlier table's C1 DFlash2 cell was
+measured before the gate/stride fixes, so treat this run as the current
+baseline. MTP remains the stronger single-stream drafter on code (see
+tables above); DFlash2's value is the C1 sampled case.
+
 ## TODO
 
 - [ ] Q4_K_XL llama.cpp comparison beyond the 2K row; numerical parity (QUALITY.md).
