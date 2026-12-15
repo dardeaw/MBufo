@@ -769,17 +769,20 @@ public:
       throw std::runtime_error("Gemma4 logit download failed");
     }
     const auto token = static_cast<std::int32_t>(sampler.Sample(host_logits));
+    auto logprobs = sampling::CollectLogprobs(host_logits, static_cast<sampling::TokenId>(token), sampler.config().logprobs);
     if (gemma.stop_at_eos() && model_->IsStopToken(token)) {
       return {
           .stop = true,
-          .token = 0,
+          .token = static_cast<TextRunnerToken>(token),
           .piece = {},
+          .logprobs = std::move(logprobs),
       };
     }
     return {
         .stop = false,
         .token = static_cast<TextRunnerToken>(token),
         .piece = model_->TokenText(token),
+        .logprobs = std::move(logprobs),
     };
   }
 
@@ -826,6 +829,7 @@ public:
         std::min<std::size_t>(max_draft_tokens_, max_tokens - 1));
     std::vector<std::int32_t> block;
     std::string error;
+    gemma.session().SetRoundLogprobs(sampler.config().logprobs);
     if (!gemma.session().SpeculativeRound(0, n_draft, &block, &error) ||
         block.empty()) {
       throw std::runtime_error("Gemma4 speculative decode failed: " + error);
@@ -836,11 +840,18 @@ public:
     step.draft_accepted_tokens = block.size() - 1;
     bool stop = false;
     step.selections.reserve(block.size());
+    const auto& round_logprobs = gemma.session().LastRoundLogprobs();
+    std::size_t lp_index = 0;
     for (const std::int32_t tok : block) {
+      auto logprobs = lp_index < round_logprobs.size()
+                            ? std::optional(round_logprobs[lp_index])
+                            : std::nullopt;
+      ++lp_index;
       // A stop token ends the sequence without being published, matching the
       // single-token path (the engine has still consumed it, so the state
       // position advances past it below).
       if (gemma.stop_at_eos() && model_->IsStopToken(tok)) {
+        step.terminal_logprobs = std::move(logprobs);
         stop = true;
         break;
       }
@@ -848,6 +859,7 @@ public:
           .stop = false,
           .token = static_cast<TextRunnerToken>(tok),
           .piece = model_->TokenText(tok),
+          .logprobs = std::move(logprobs),
       });
     }
     gemma.set_position(gemma.position() + block.size());

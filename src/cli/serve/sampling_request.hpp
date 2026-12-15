@@ -252,6 +252,24 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
     return error;
   }
 
+  output->logprobs.reset();
+  {
+    const auto* enabled = body.find("logprobs");
+    // Completions/Responses use the integer form, parsed by ParseLogprobs.
+    if (enabled && !enabled->is_null() && !enabled->is_bool() &&
+        !enabled->is_number())
+      return SamplingRequestError{"'logprobs' must be a boolean",
+                                  "invalid_logprobs"};
+    std::uint32_t count = 0;
+    if (auto error = detail::ReadSamplingInteger(body, "top_logprobs", 0U, 20U,
+                                                 &count, true))
+      return error;
+    if (enabled && enabled->is_bool() && enabled->as_bool())
+      output->logprobs = count;
+    else if (count)
+      return SamplingRequestError{"'top_logprobs' requires 'logprobs': true",
+                                  "invalid_top_logprobs"};
+  }
   if (auto error = detail::ReadSamplingFloat(body, "temperature",
                                              &output->temperature, true)) {
     return error;

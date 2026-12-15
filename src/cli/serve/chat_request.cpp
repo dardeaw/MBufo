@@ -973,6 +973,7 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                  sampling_error->code.c_str());
   }
   output->sampling = parsed_sampling;
+  output->logprobs_count = parsed_sampling.logprobs;
 
   if (const json::Value* choices = body.find("n");
       choices != nullptr && !choices->is_null() &&
@@ -988,12 +989,10 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                  "unsupported_field");
   }
   for (const std::string_view unsupported :
-       {"logprobs", "top_logprobs", "modalities", "audio"}) {
+       {"modalities", "audio"}) {
     if (const auto* value = body.find(std::string(unsupported));
         value != nullptr && !value->is_null()) {
-      if ((unsupported == "logprobs" && value->is_bool() &&
-           !value->as_bool()) ||
-          (unsupported == "modalities" && value->is_array() &&
+      if ((unsupported == "modalities" && value->is_array() &&
            value->size() == 1 && value->items().front().is_string() &&
            value->items().front().str() == "text"))
         continue;

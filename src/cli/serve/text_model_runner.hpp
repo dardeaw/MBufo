@@ -222,8 +222,10 @@ struct MixedBatchRefused : std::logic_error {
 
 struct TextDecodeSelection {
   bool stop{false};
+  std::optional<sampling::TokenLogprobs> terminal_logprobs;
   TextRunnerToken token{0};
   std::string piece;
+  std::optional<sampling::TokenLogprobs> logprobs;
 };
 
 struct TextDecodeStep {
@@ -236,6 +238,7 @@ struct TextDecodeStep {
   std::size_t lookup_tokens{0};
   std::size_t lookup_accepted_tokens{0};
   bool stop{false};
+  std::optional<sampling::TokenLogprobs> terminal_logprobs;
   /// Execution actually used for this request, including model-owned subgroup
   /// dispatch. A runner's advertised maximum is not evidence of batching.
   TextExecutionPlan execution_plan{};

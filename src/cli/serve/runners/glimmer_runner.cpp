@@ -666,17 +666,20 @@ public:
       throw std::runtime_error("Glimmer token selection has no logits");
     }
     const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    auto logprobs = sampling::CollectLogprobs(logits, static_cast<sampling::TokenId>(token), sampler.config().logprobs);
     if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
       return {
           .stop = true,
-          .token = 0,
+          .token = static_cast<TextRunnerToken>(token),
           .piece = {},
+          .logprobs = std::move(logprobs),
       };
     }
     return {
         .stop = false,
         .token = static_cast<TextRunnerToken>(token),
         .piece = DecodeToken(token),
+        .logprobs = std::move(logprobs),
     };
   }
 
@@ -727,10 +730,17 @@ public:
       return result;
     }
     std::vector<std::int32_t> out;
+    glimmer.session().SetRoundLogprobs(sampler.config().logprobs);
+    std::optional<sampling::TokenLogprobs> first_logprobs;
     if (!glimmer.speculative_pending()) {
       // First token: the target's own prediction after the prompt, committed
       // and left pending.
-      out.assign(1, glimmer.session().SampleGreedy());
+      const auto first_logits = glimmer.session().Logits();
+      const auto first_token =
+          static_cast<std::int32_t>(sampler.Sample(first_logits));
+      out.assign(1, first_token);
+      first_logprobs = sampling::CollectLogprobs(
+          first_logits, first_token, sampler.config().logprobs);
     } else {
       std::string error;
       const std::uint64_t drafted_before = glimmer.draft().drafted();
@@ -748,11 +758,21 @@ public:
       result.draft_accepted_tokens = static_cast<std::size_t>(
           glimmer.draft().accepted() - accepted_before);
     }
+    const auto& session_logprobs = glimmer.session().LastRoundLogprobs();
+    const std::vector<sampling::TokenLogprobs> round_logprobs =
+        first_logprobs ? std::vector<sampling::TokenLogprobs>{*first_logprobs}
+                       : session_logprobs;
+    std::size_t lp_index = 0;
     for (const std::int32_t token : out) {
+      auto logprobs = lp_index < round_logprobs.size()
+                            ? std::optional(round_logprobs[lp_index])
+                            : std::nullopt;
+      ++lp_index;
       glimmer.committed().push_back(token);
       if (result.stop)
         continue;
       if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
+        result.terminal_logprobs = std::move(logprobs);
         result.stop = true;
         continue;
       }
@@ -762,7 +782,8 @@ public:
       result.selections.push_back(
           TextDecodeSelection{.stop = false,
                               .token = static_cast<TextRunnerToken>(token),
-                              .piece = DecodeToken(token)});
+                              .piece = DecodeToken(token),
+                              .logprobs = std::move(logprobs)});
     }
     glimmer.set_speculative_pending(true);
     glimmer.set_position(glimmer.committed().size());

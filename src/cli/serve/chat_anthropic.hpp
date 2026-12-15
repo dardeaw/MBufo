@@ -14,7 +14,8 @@ namespace mbufo::server::chat_internal {
 class AnthropicOutput {
 public:
   AnthropicOutput(std::string model, HttpResponse::BodyWriter writer,
-                  const ChatRequest&)
+                  const ChatRequest&,
+                  std::optional<std::uint32_t> = {})
       : writer_(std::move(writer)) {
     message_ = json::Value::object();
     message_["id"] = RandomId("msg_");
@@ -41,7 +42,10 @@ public:
     return connected_;
   }
 
-  bool Append(std::string_view text, bool reasoning) {
+  void SeedLogprobs(const std::vector<DecodedLogprobs>&) {}
+
+  bool Append(std::string_view text, bool reasoning,
+              const DecodedLogprobs* = nullptr) {
     if (!text.empty() && !CloseTool(false))
       return false;
     // Clear the preceding block's held whitespace before collecting this

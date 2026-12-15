@@ -3564,6 +3564,7 @@ bool Session::SpeculativeRound(std::uint32_t n_draft,
   last_draft_n_ = n_draft;
 
   const std::int32_t t0 = SampleGreedy();
+  last_round_logprobs_.clear();
 
   if (n_draft == 0 || model_->IsStopToken(t0)) {
     if (!Evaluate(t0, error_msg)) return false;
@@ -3586,6 +3587,16 @@ bool Session::SpeculativeRound(std::uint32_t n_draft,
   std::vector<std::int32_t> target_next;
   if (!ForwardWithAllLogits(verify_tokens, anchor_pos, &target_next,
                             error_msg)) {
+    return false;
+  }
+  host_all_logits_.resize(verify_tokens.size() * vocab_rows_);
+  if (!Check(hipMemcpyAsync(host_all_logits_.data(), d_all_logits_,
+                            verify_tokens.size() *
+                                static_cast<std::size_t>(vocab_rows_) *
+                                sizeof(float),
+                            hipMemcpyDeviceToHost, stream_),
+             error_msg, "copy all logits") ||
+      !Check(hipStreamSynchronize(stream_), error_msg, "sync all logits")) {
     return false;
   }
 
@@ -3644,6 +3655,29 @@ bool Session::SpeculativeRound(std::uint32_t n_draft,
     out_tokens->push_back(drafts[i]);
   }
   history_.insert(history_.end(), out_tokens->begin(), out_tokens->end());
+  const auto want_lp = greedy_logprobs_.has_value();
+  if (want_lp) {
+    last_round_logprobs_.clear();
+    if (auto v = sampling::CollectLogprobs(host_logits_, t0, greedy_logprobs_))
+      last_round_logprobs_.push_back(std::move(*v));
+    for (std::uint32_t i = 0; i < accepted; ++i) {
+      const std::span<const float> row(
+          host_all_logits_.data() + static_cast<std::size_t>(i) * vocab_rows_,
+          vocab_rows_);
+      if (auto v = sampling::CollectLogprobs(row, drafts[i], greedy_logprobs_))
+        last_round_logprobs_.push_back(std::move(*v));
+    }
+    if (accepted < n_draft) {
+      const std::span<const float> row(
+          host_all_logits_.data() +
+              static_cast<std::size_t>(accepted) * vocab_rows_,
+          vocab_rows_);
+      const auto corr = static_cast<std::int32_t>(
+          std::max_element(row.begin(), row.end()) - row.begin());
+      if (auto v = sampling::CollectLogprobs(row, corr, greedy_logprobs_))
+        last_round_logprobs_.push_back(std::move(*v));
+    }
+  }
 
   if (accepted == n_draft) {
     return true;
@@ -3686,7 +3720,13 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
       std::min({n_draft, DsparkModel::kMaxDraft, max_avail}));
   last_draft_n_ = n_draft;
 
-  const std::int32_t t0 = static_cast<std::int32_t>(sampler.Sample(Logits()));
+  last_round_logprobs_.clear();
+  const auto t0_logits = Logits();
+  const std::int32_t t0 = static_cast<std::int32_t>(sampler.Sample(t0_logits));
+  if (sampler.config().logprobs)
+    if (auto v = sampling::CollectLogprobs(t0_logits, t0,
+                                           sampler.config().logprobs))
+      last_round_logprobs_.push_back(std::move(*v));
   sampler.Accept(static_cast<sampling::TokenId>(t0));
   if (n_draft == 0 || model_->IsStopToken(t0)) {
     if (!Evaluate(t0, error_msg)) return false;
@@ -3730,6 +3770,9 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
     const auto dist = sampler.Distribution(row);
     const auto d = static_cast<sampling::TokenId>(drafts[accepted]);
     if (sampler.Uniform() < dist.probability(d)) {
+      if (sampler.config().logprobs)
+        if (auto v = sampling::CollectLogprobs(row, d, sampler.config().logprobs))
+          last_round_logprobs_.push_back(std::move(*v));
       sampler.Accept(d);
       ++accepted;
       continue;
@@ -3740,6 +3783,10 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
     replacement = static_cast<std::int32_t>(dist.SampleResidual(
         std::span<const sampling::TokenId>(&cand_id, 1),
         std::span<const float>(&cand_p, 1), sampler.mutable_rng_state()));
+    if (sampler.config().logprobs)
+      if (auto v = sampling::CollectLogprobs(row, *replacement,
+                                             sampler.config().logprobs))
+        last_round_logprobs_.push_back(std::move(*v));
     break;
   }
 

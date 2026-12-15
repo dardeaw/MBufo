@@ -88,6 +88,9 @@ HttpResponse NonStreamingResponse(
     message["tool_calls"] = ToolCallsJson(generated.tool_calls);
   }
   choice["message"] = std::move(message);
+  if (request.logprobs_count)
+    choice["logprobs"] = ChatLogprobs(result.logprobs,
+                                      *request.logprobs_count);
   choice["finish_reason"] = FinishReason(result, !generated.tool_calls.empty());
   choices.push_back(std::move(choice));
   response["choices"] = std::move(choices);
@@ -235,9 +238,22 @@ HttpResponse StreamingResponse(
 
             try {
               const auto result = generation->Wait(
-                  [&](std::string_view piece) {
+                  [&](const TokenPiece& piece_view) {
+                    const std::string_view piece = piece_view.text;
                     if (!begin() || !filter.Push(piece))
                       return false;
+                    if (request.logprobs_count && piece_view.logprobs &&
+                        !filter.in_tools()) {
+                      const std::span<const DecodedLogprobs> span(
+                          piece_view.logprobs, 1);
+                      auto lp = ChatLogprobs(span,
+                                             *request.logprobs_count);
+                      connected = writer(Sse(ChoiceChunk(
+                          id, created, model, json::Value::object(),
+                          nullptr, &lp)));
+                      if (!connected)
+                        return false;
+                    }
                     return !filter.in_tools() || markers.size() > 2 ||
                            tools.Update(StreamingGeneration(
                                             filter, request.chat,

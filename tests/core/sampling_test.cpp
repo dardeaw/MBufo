@@ -1,6 +1,7 @@
 #include "src/core/sampling.hpp"
 
 #include <bit>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -242,6 +243,45 @@ void TestCompactTargetContract() {
   }
 }
 
+void TestCollectLogprobs() {
+  using mbufo::sampling::CollectLogprobs;
+  const std::vector<float> logits{0.0F, 2.0F, 1.0F, -1.0F};
+  // No request: nothing collected.
+  Expect(!CollectLogprobs(logits, 1, std::nullopt).has_value(),
+         "logprobs off collects nothing");
+  // Selected first; top holds the count highest logits in descending order.
+  // count 0 keeps only the selected token.
+  const auto only = CollectLogprobs(logits, 2, 0U);
+  Expect(only.has_value() && only->selected.token == 2 && only->top.empty(),
+         "logprobs 0 keeps only the selected token");
+  const auto all = CollectLogprobs(logits, 2, 4U);
+  Expect(all.has_value() && all->selected.token == 2 &&
+             all->top.size() == 4,
+         "logprobs count covers the ranking");
+  Expect(all->top[0].token == 1 && all->top[1].token == 2 &&
+             all->top[2].token == 0 && all->top[3].token == 3,
+         "logprobs rank descending");
+  Expect(all->selected.logprob < 0.0 && all->top[0].logprob < 0.0 &&
+             all->top[1].logprob == all->selected.logprob,
+         "selected logprob matches its ranked entry");
+  double sum = 0.0;
+  for (const auto& e : all->top)
+    sum += std::exp(e.logprob);
+  Expect(sum > 0.999 && sum < 1.001, "full-vocab logprobs sum to one");
+  const auto two = CollectLogprobs(logits, 1, 2U);
+  Expect(two.has_value() && two->top.size() == 2 &&
+             two->top[0].token == 1 && two->top[1].token == 2,
+         "logprobs 2 keeps the two highest logits");
+  // Out-of-range selected token is refused.
+  bool refused = false;
+  try {
+    (void)CollectLogprobs(logits, 9, 0U);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  Expect(refused, "logprobs selected token must be in the vocabulary");
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +291,7 @@ int main() {
   TestReasoningBudgetKeepsLiteralAnswer();
   TestReasoningBudgetWithGrammar();
   TestCompactTargetContract();
+  TestCollectLogprobs();
   std::cout << "sampling_test passed\n";
   return 0;
 }

@@ -1194,6 +1194,8 @@ struct Session::Impl {
   float* ple_in{nullptr};      // [chunk][layers * ple_dim] per-layer inputs (Gemma 4 E-models)
   float* ple_tmp{nullptr};     // [chunk][layers * ple_dim] scratch (token-embedding gather)
   std::uint32_t last_chunk_n{0};  // logit rows in the last chunk
+  std::optional<std::uint32_t> round_logprobs;
+  std::vector<sampling::TokenLogprobs> last_round_logprobs;
   std::uint32_t last_fwd_n{1};    // tokens in the last forward
   // MTP (Gemma 4 Assistant) speculative draft head, optional.
   std::unique_ptr<MtpDrafter> mtp;
@@ -1642,6 +1644,15 @@ std::span<const float> Session::Logits() const noexcept {
 }
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
+
+const std::vector<sampling::TokenLogprobs>& Session::LastRoundLogprobs()
+    const noexcept {
+  return impl_->last_round_logprobs;
+}
+
+void Session::SetRoundLogprobs(std::optional<std::uint32_t> count) {
+  impl_->round_logprobs = count;
+}
 
 namespace {
 
@@ -3793,6 +3804,30 @@ bool Session::SpeculativeRound(std::int32_t last_token, std::uint32_t n_draft,
     }
   }
 
+  impl_->last_round_logprobs.clear();
+  if (impl_->round_logprobs && !vtoks.empty()) {
+    const std::uint32_t vocab = model_->weights_->config.vocab_size;
+    std::vector<float> rows(vtoks.size() * vocab);
+    if (hipMemcpy(rows.data(), impl_->logits,
+                  rows.size() * sizeof(float),
+                  hipMemcpyDeviceToHost) == hipSuccess) {
+      const std::uint32_t produced = accepted + 1;
+      for (std::uint32_t i = 0; i < produced && i < vtoks.size(); ++i) {
+        const std::span<const float> row(
+            rows.data() + static_cast<std::size_t>(i) * vocab, vocab);
+        if (auto v = sampling::CollectLogprobs(row, vtoks[i],
+                                               impl_->round_logprobs))
+          impl_->last_round_logprobs.push_back(std::move(*v));
+      }
+      if (accepted < n_draft) {
+        const std::span<const float> row(
+            rows.data() + static_cast<std::size_t>(accepted) * vocab, vocab);
+        if (auto v = sampling::CollectLogprobs(row, vbest[accepted],
+                                               impl_->round_logprobs))
+          impl_->last_round_logprobs.push_back(std::move(*v));
+      }
+    }
+  }
   if (!CommitMtpRound(vtoks, vbest, accepted, old_length, out)) {
     return false;
   }

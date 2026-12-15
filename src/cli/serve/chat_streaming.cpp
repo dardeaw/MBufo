@@ -139,12 +139,15 @@ json::Value BaseChunk(std::string_view id, long long created,
 
 json::Value ChoiceChunk(std::string_view id, long long created,
                         std::string_view model, json::Value delta,
-                        const char* finish_reason) {
+                        const char* finish_reason,
+                        const json::Value* logprobs) {
   json::Value chunk = BaseChunk(id, created, model);
   json::Value choices = json::Value::array();
   json::Value choice = json::Value::object();
   choice["index"] = 0;
   choice["delta"] = std::move(delta);
+  if (logprobs != nullptr)
+    choice["logprobs"] = *logprobs;
   if (finish_reason == nullptr) {
     choice["finish_reason"] = json::Value();
   } else {

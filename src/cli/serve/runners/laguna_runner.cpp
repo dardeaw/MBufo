@@ -482,13 +482,15 @@ public:
     if (logits.empty())
       throw std::runtime_error("Laguna token selection has no logits");
     const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    auto logprobs = sampling::CollectLogprobs(logits, static_cast<sampling::TokenId>(token), sampler.config().logprobs);
     if (st.stop_at_eos() && IsTurnStopToken(token)) {
-      return {.stop = true, .token = 0, .piece = {}};
+      return {.stop = true, .token = static_cast<TextRunnerToken>(token), .piece = {}, .logprobs = std::move(logprobs)};
     }
     return {
         .stop = false,
         .token = static_cast<TextRunnerToken>(token),
         .piece = model_->Decode(std::span<const std::int32_t>(&token, 1)),
+        .logprobs = std::move(logprobs),
     };
   }
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {

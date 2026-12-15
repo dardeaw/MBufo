@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "src/cli/serve/component_cache_metrics.hpp"
+#include "src/cli/serve/logprobs.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/text_sampling_defaults.hpp"
@@ -188,7 +189,7 @@ struct DiskCacheDeleteResult {
 class TextGenerationBackend {
 public:
   using CancellationCheck = std::function<bool()>;
-  using TokenCallback = std::function<bool(std::string_view)>;
+  using TokenCallback = std::function<bool(const TokenPiece&)>;
 
   /// llama-server `prompt_progress`; `processed` includes cached tokens.
   struct PromptProgress {
@@ -245,6 +246,7 @@ public:
   struct Result {
     std::optional<ComponentCacheMetrics> component_cache;
     std::string text;
+    std::vector<DecodedLogprobs> logprobs;
     std::vector<tokenization::TokenId> tokens;
     std::size_t prompt_tokens{0};
     std::size_t cached_prompt_tokens{0};

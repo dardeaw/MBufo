@@ -487,17 +487,20 @@ public:
       throw std::runtime_error("Llama token selection has no logits");
     }
     const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    auto logprobs = sampling::CollectLogprobs(logits, static_cast<sampling::TokenId>(token), sampler.config().logprobs);
     if (llama.stop_at_eos() && IsTurnStopToken(token)) {
       return {
           .stop = true,
-          .token = 0,
+          .token = static_cast<TextRunnerToken>(token),
           .piece = {},
+          .logprobs = std::move(logprobs),
       };
     }
     return {
         .stop = false,
         .token = static_cast<TextRunnerToken>(token),
         .piece = DecodeToken(token),
+        .logprobs = std::move(logprobs),
     };
   }
 

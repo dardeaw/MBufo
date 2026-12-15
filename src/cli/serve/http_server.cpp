@@ -679,6 +679,8 @@ struct CompatibilityAllowances {
   bool output_config{false};
   /// Messages tools and tool_choice; Responses uses response_controls.
   bool tools{false};
+  bool logprobs{false};
+  bool int_logprobs{false};
 };
 
 // The served name a validated request selected; responses echo it. A request
@@ -755,6 +757,8 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
         !(field == "thinking" && allowances.thinking) &&
         !(field == "output_config" && allowances.output_config) &&
         !((field == "tools" || field == "tool_choice") && allowances.tools) &&
+        !((field == "logprobs" || field == "top_logprobs") &&
+          allowances.logprobs) &&
         body.contains(field) &&
         !(allowances.response_controls &&
           (field == "text" || field == "reasoning" || field == "tools" ||
@@ -785,6 +789,15 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
                                              sampling_config)) {
     return Err(400, "Bad Request", error->message.c_str(),
                "invalid_request_error", error->code.c_str());
+  }
+  if (allowances.int_logprobs) {
+    if (auto error = ParseLogprobs(body, false, sampling_config))
+      return Err(400, "Bad Request", error->message.c_str(),
+                 "invalid_request_error", error->code.c_str());
+  } else if (allowances.logprobs) {
+    if (auto error = ParseLogprobs(body, true, sampling_config))
+      return Err(400, "Bad Request", error->message.c_str(),
+                 "invalid_request_error", error->code.c_str());
   }
   return std::nullopt;
 }
@@ -994,6 +1007,8 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                                                 .stream = true,
                                                 .stream_options = true,
                                                 .ignore_eos = true,
+                                                .logprobs = true,
+                                                .int_logprobs = true,
                                             })) {
     return std::move(*error);
   }
@@ -1072,13 +1087,17 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
         .streaming_body =
             [generation = std::move(generation), id, created, model,
              include_usage, return_progress,
+             want_logprobs = sampling_config.logprobs.has_value(),
              stream_log](const HttpResponse::BodyWriter& writer) {
               bool started = return_progress;
+              std::vector<DecodedLogprobs> streamed_logprobs;
+              std::size_t streamed_offset = 0;
               const auto write_chunk =
                   [&](std::string_view piece, std::string_view finish_reason,
                       const json::Value* usage = nullptr,
                       const json::Value* timings = nullptr,
-                      const json::Value* progress = nullptr) {
+                      const json::Value* progress = nullptr,
+                      const json::Value* logprobs = nullptr) {
                     json::Value chunk = json::Value::object();
                     chunk["id"] = id;
                     chunk["object"] = "text_completion";
@@ -1089,7 +1108,9 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                       json::Value choice = json::Value::object();
                       choice["text"] = std::string(piece);
                       choice["index"] = 0;
-                      choice["logprobs"] = json::Value();
+                      choice["logprobs"] = logprobs && !logprobs->is_null()
+                                               ? *logprobs
+                                               : json::Value();
                       choice["finish_reason"] =
                           finish_reason.empty()
                               ? json::Value()
@@ -1120,8 +1141,18 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
               }
               try {
                 const auto result = generation->Wait(
-                    [&](std::string_view piece) {
-                      const auto text = decoder.Push(piece, false);
+                    [&](const TokenPiece& piece) {
+                      const auto text = decoder.Push(piece.text, false);
+                      if (want_logprobs && piece.logprobs) {
+                        DecodedLogprobs one = *piece.logprobs;
+                        const std::span<const DecodedLogprobs> span(&one, 1);
+                        auto lp = CompletionLogprobs(span, streamed_offset);
+                        streamed_offset += UnicodeLength(
+                            one.entries.at(0).token);
+                        connected = write_chunk(text, {}, nullptr, nullptr,
+                                                nullptr, &lp);
+                        return connected;
+                      }
                       connected = write_chunk(text, {});
                       return connected;
                     },
@@ -1200,7 +1231,9 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   json::Value c = json::Value::object();
   c["text"] = core::Utf8Decoder{}.Push(res.text, true);
   c["index"] = 0;
-  c["logprobs"] = json::Value();
+  c["logprobs"] = sampling_config.logprobs
+                      ? CompletionLogprobs(res.logprobs)
+                      : json::Value();
   c["finish_reason"] =
       res.finish_reason == TextGenerationBackend::FinishReason::kLength
           ? "length"
@@ -1420,7 +1453,10 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
   if (auto error = ReadCompatibilityOptions(
           body, b, "max_output_tokens", &max_tokens, &sampling_config,
           chat.reasoning.enabled,
-          {.stream = true, .response_controls = true})) {
+          {.stream = true,
+           .response_controls = true,
+           .logprobs = true,
+           .int_logprobs = true})) {
     return std::move(*error);
   }
 

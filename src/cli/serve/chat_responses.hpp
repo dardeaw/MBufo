@@ -15,8 +15,11 @@ namespace mbufo::server::chat_internal {
 class ResponsesOutput {
 public:
   ResponsesOutput(std::string model, HttpResponse::BodyWriter writer,
-                  const ChatRequest& chat)
-      : writer_(std::move(writer)), namespaces_(chat.tool_namespaces) {
+                  const ChatRequest& chat,
+                  std::optional<std::uint32_t> logprobs_count = {})
+      : writer_(std::move(writer)),
+        namespaces_(chat.tool_namespaces),
+        logprobs_count_(logprobs_count) {
     response_ = json::Value::object();
     response_["id"] = RandomId("resp_");
     response_["object"] = "response";
@@ -61,7 +64,10 @@ public:
     return Emit(std::move(event));
   }
 
-  bool Append(std::string_view text, bool reasoning) {
+  bool Append(std::string_view text, bool reasoning,
+              const DecodedLogprobs* logprobs = nullptr) {
+    if (logprobs && logprobs_count_ && !reasoning)
+      pending_logprobs_.push_back(*logprobs);
     if (text.empty())
       return true;
     if (!CloseTool("incomplete"))
@@ -93,8 +99,15 @@ public:
     auto delta = PartEvent(reasoning ? "response.reasoning_summary_text.delta"
                                      : "response.output_text.delta");
     delta["delta"] = std::string(text);
-    if (!reasoning)
-      delta["logprobs"] = json::Value::array();
+    if (!reasoning) {
+      delta["logprobs"] = ResponsesLogprobsJson(pending_logprobs_);
+      if (!pending_logprobs_.empty()) {
+        accumulated_logprobs_.insert(accumulated_logprobs_.end(),
+                                     pending_logprobs_.begin(),
+                                     pending_logprobs_.end());
+        pending_logprobs_.clear();
+      }
+    }
     return Emit(std::move(delta));
   }
 
@@ -148,7 +161,26 @@ public:
     return Emit(std::move(closed));
   }
 
+  // Non-streaming seeding. The caller invokes this after the text filter has
+  // emitted, so text_ holds the visible output. result.logprobs may end with
+  // the terminal stop token, which is not output text and is dropped.
+  void SeedLogprobs(const std::vector<DecodedLogprobs>& logprobs) {
+    if (!accumulated_logprobs_.empty() || !pending_logprobs_.empty())
+      return;
+    std::size_t visible = 0;
+    for (const auto& entry : logprobs) {
+      const auto& piece = entry.entries.at(0).token;
+      if (!text_.empty() && visible + piece.size() > text_.size())
+        break;
+      accumulated_logprobs_.push_back(entry);
+      visible += piece.size();
+    }
+    if (accumulated_logprobs_.empty() && text_.empty())
+      accumulated_logprobs_ = logprobs;
+  }
+
   json::Value Complete(const TextGenerationBackend::Result& result) {
+    SeedLogprobs(result.logprobs);
     const bool limited =
         result.finish_reason == TextGenerationBackend::FinishReason::kLength;
     CloseTool("incomplete");
@@ -199,13 +231,32 @@ private:
     return event;
   }
 
+  json::Value ResponsesLogprobsJson(
+      const std::vector<DecodedLogprobs>& tokens) const {
+    auto result = json::Value::array();
+    for (const auto& token : tokens) {
+      auto entry = LogprobJson(token.entries.at(0));
+      entry["top_logprobs"] = json::Value::array();
+      const std::size_t top =
+          logprobs_count_
+              ? std::min<std::size_t>(*logprobs_count_, token.entries.size())
+              : 0;
+      for (std::size_t i = 0; i < top; ++i)
+        entry["top_logprobs"].push_back(LogprobJson(token.entries[i]));
+      result.push_back(std::move(entry));
+    }
+    return result;
+  }
+
   json::Value Part() const {
     auto part = json::Value::object();
     part["type"] = reasoning_ ? "summary_text" : "output_text";
     part["text"] = text_;
     if (!reasoning_) {
       part["annotations"] = json::Value::array();
-      part["logprobs"] = json::Value::array();
+      part["logprobs"] = accumulated_logprobs_.empty()
+                             ? json::Value::array()
+                             : ResponsesLogprobsJson(accumulated_logprobs_);
     }
     return part;
   }
@@ -217,7 +268,9 @@ private:
                                      : "response.output_text.done");
     done["text"] = text_;
     if (!reasoning_)
-      done["logprobs"] = json::Value::array();
+      done["logprobs"] = accumulated_logprobs_.empty()
+                             ? json::Value::array()
+                             : ResponsesLogprobsJson(accumulated_logprobs_);
     if (!Emit(std::move(done)))
       return false;
     auto part = Part();
@@ -262,6 +315,9 @@ private:
   json::Value tool_;
   std::string tool_arguments_;
   std::string text_;
+  std::optional<std::uint32_t> logprobs_count_;
+  std::vector<DecodedLogprobs> pending_logprobs_;
+  std::vector<DecodedLogprobs> accumulated_logprobs_;
   std::size_t sequence_{0};
   std::size_t output_index_{0};
   bool active_{false};

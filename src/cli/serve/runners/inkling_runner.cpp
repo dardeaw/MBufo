@@ -868,13 +868,20 @@ public:
     if (logits.empty())
       throw std::runtime_error("Inkling token selection has no logits");
     const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    auto logprobs = sampling::CollectLogprobs(
+        logits, static_cast<sampling::TokenId>(token),
+        sampler.config().logprobs);
     if (st.stop_at_eos() && IsTurnStopToken(token)) {
-      return {.stop = true, .token = 0, .piece = {}};
+      return {.stop = true,
+              .token = static_cast<TextRunnerToken>(token),
+              .piece = {},
+              .logprobs = std::move(logprobs)};
     }
     return {
         .stop = false,
         .token = static_cast<TextRunnerToken>(token),
         .piece = model_->Decode(std::span<const std::int32_t>(&token, 1)),
+        .logprobs = std::move(logprobs),
     };
   }
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
@@ -918,6 +925,7 @@ public:
     std::string error;
     bool round_ok = false;
     if (greedy) {
+      st.session().SetGreedyLogprobs(sampler.config().logprobs);
       round_ok =
           st.session().SpeculativeRound(n_draft, &block, &error, boundary);
     } else {
@@ -938,8 +946,15 @@ public:
     step.draft_accepted_tokens = block.size() - 1;
     bool stop = false;
     step.selections.reserve(block.size());
+    const auto& round_logprobs = st.session().LastRoundLogprobs();
+    std::size_t lp_index = 0;
     for (const std::int32_t tok : block) {
+      auto logprobs = lp_index < round_logprobs.size()
+                            ? std::optional(round_logprobs[lp_index])
+                            : std::nullopt;
+      ++lp_index;
       if (st.stop_at_eos() && IsTurnStopToken(tok)) {
+        step.terminal_logprobs = std::move(logprobs);
         stop = true;
         break;
       }
@@ -947,6 +962,7 @@ public:
           .stop = false,
           .token = static_cast<TextRunnerToken>(tok),
           .piece = model_->Decode(std::span<const std::int32_t>(&tok, 1)),
+          .logprobs = std::move(logprobs),
       });
     }
     st.set_position(st.position() + step.selections.size());

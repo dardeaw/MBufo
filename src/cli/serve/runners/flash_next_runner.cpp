@@ -696,16 +696,27 @@ public:
   // Every returned token is committed work and is emitted exactly once.
   void ResolveStepTokens(QwenFlashNextTextRunnerState&, bool engine_stopped,
                          std::span<const std::int32_t> tokens,
-                         TextDecodeStep* step) const {
+                         TextDecodeStep* step,
+                         const QwenFlashNextSession::DecodeResult* decoded =
+                             nullptr) const {
     step->stop = engine_stopped;
     step->selections.reserve(tokens.size());
+    std::size_t index = 0;
     for (const std::int32_t token : tokens) {
+      auto logprobs =
+          decoded && index < decoded->logprobs.size()
+              ? std::optional(decoded->logprobs[index])
+              : std::nullopt;
+      ++index;
       step->selections.push_back({
           .stop = false,
           .token = static_cast<TextRunnerToken>(token),
           .piece = model_->TokenText(token),
+          .logprobs = std::move(logprobs),
       });
     }
+    if (decoded && decoded->terminal_logprobs)
+      step->terminal_logprobs = decoded->terminal_logprobs;
   }
 
   [[nodiscard]] TextDecodeSelection SelectNext(
@@ -720,13 +731,15 @@ public:
           "Qwen3.8-Flash-Next token selection has no logits");
     }
     const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    auto logprobs = sampling::CollectLogprobs(logits, static_cast<sampling::TokenId>(token), sampler.config().logprobs);
     if (EndsTurn(qfn, *model_, token)) {
-      return {.stop = true, .token = 0, .piece = {}};
+      return {.stop = true, .token = static_cast<TextRunnerToken>(token), .piece = {}, .logprobs = std::move(logprobs)};
     }
     return {
         .stop = false,
         .token = static_cast<TextRunnerToken>(token),
         .piece = model_->TokenText(token),
+        .logprobs = std::move(logprobs),
     };
   }
 
@@ -790,7 +803,7 @@ public:
     // draw so the next batch retains the rejection-conditioned distribution.
     sampler.CopyDrawStateFrom(working_sampler);
     TextDecodeStep step;
-    ResolveStepTokens(qfn, decoded.stop, decoded.tokens, &step);
+    ResolveStepTokens(qfn, decoded.stop, decoded.tokens, &step, &decoded);
     qfn.set_position(qfn.session().Position());
     const auto stats_after = qfn.session().Statistics();
     step.draft_rounds = stats_after.cycles - stats_before.cycles;
@@ -985,7 +998,7 @@ public:
       decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
       state.set_position(state.session().Position());
       auto& step = steps[i];
-      ResolveStepTokens(state, results[i].stop, results[i].tokens, &step);
+      ResolveStepTokens(state, results[i].stop, results[i].tokens, &step, &results[i]);
       step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
                              .physical_width = active_count + 1};
       const auto stats = state.session().Statistics();
@@ -1048,7 +1061,7 @@ public:
       decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
       state.set_position(state.session().Position());
       auto& step = steps[i];
-      ResolveStepTokens(state, results[i].stop, results[i].tokens, &step);
+      ResolveStepTokens(state, results[i].stop, results[i].tokens, &step, &results[i]);
       if (active_count > 1 && !results[i].tokens.empty()) {
         step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
                                .physical_width = active_count};

@@ -639,7 +639,12 @@ public:
     if (!frontier_published_) {
       if (!sampler.config().can_use_unmodified_argmax())
         frontier_ = SelectFrontier(sampler);
-      if (!AppendSpeculativeSelection(*frontier_, sampler, result))
+      const auto logprobs =
+          sampler.config().logprobs
+              ? sampling::CollectLogprobs(CopyFrontierLogits(), *frontier_,
+                                          sampler.config().logprobs)
+              : std::nullopt;
+      if (!AppendSpeculativeSelection(*frontier_, sampler, result, logprobs))
         return false;
       frontier_published_ = true;
     }
@@ -679,11 +684,16 @@ public:
                     : TextExecutionPlanKind::kSerial,
         .physical_width = verification.physical_width,
     };
+    std::size_t index = 0;
     for (const TextRunnerToken token : verification.emitted_tokens) {
+      auto logprobs = verification.logprobs.empty()
+                          ? std::nullopt
+                          : std::optional(verification.logprobs.at(index++));
       // Each prediction consumes one input, including a terminal prediction.
       // EOS itself remains the unconsumed frontier and is not published.
       ++position_;
-      if (!AppendSpeculativeSelection(token, sampler, result))
+      if (!AppendSpeculativeSelection(token, sampler, result,
+                                      std::move(logprobs)))
         break;
       rollback_tokens_.push_back(token);
     }
@@ -773,10 +783,12 @@ public:
   }
 
 private:
-  bool AppendSpeculativeSelection(TextRunnerToken token,
-                                  sampling::SamplerState& sampler,
-                                  TextDecodeStep& result) {
+  bool AppendSpeculativeSelection(
+      TextRunnerToken token, sampling::SamplerState& sampler,
+      TextDecodeStep& result,
+      std::optional<sampling::TokenLogprobs> logprobs = {}) {
     if (stop_at_eos() && model_->GetTokenizer().IsStopToken(token)) {
+      result.terminal_logprobs = std::move(logprobs);
       result.stop = true;
       return false;
     }
@@ -784,6 +796,7 @@ private:
         .stop = false,
         .token = token,
         .piece = std::string(model_->GetTokenizer().DecodeToken(token)),
+        .logprobs = std::move(logprobs),
     });
     sequence_.push_back(token);
     set_pending_token(token);
@@ -1428,13 +1441,16 @@ public:
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& qwen = RequireQwenState(state);
     const TextRunnerToken token = qwen.SelectFrontier(sampler);
-    if (EndsTurn(qwen, model_->GetTokenizer(), token)) {
-      return {
-          .stop = true,
-          .token = 0,
-          .piece = {},
-      };
-    }
+    auto logprobs =
+        sampler.config().logprobs
+            ? sampling::CollectLogprobs(qwen.CopyFrontierLogits(), token,
+                                        sampler.config().logprobs)
+            : std::nullopt;
+    if (EndsTurn(qwen, model_->GetTokenizer(), token))
+      return {.stop = true,
+              .token = token,
+              .piece = {},
+              .logprobs = std::move(logprobs)};
     // Keep the selected token separate from the argmax frontier: sampled
     // cancellation and prompt snapshot restore must not replace that argmax.
     qwen.set_pending_token(token);
@@ -1442,6 +1458,7 @@ public:
         .stop = false,
         .token = token,
         .piece = std::string(model_->GetTokenizer().DecodeToken(token)),
+        .logprobs = std::move(logprobs),
     };
   }
 

@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/sampling.hpp"
 #include "src/models/glimmer/weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -224,6 +225,9 @@ class Session final {
   [[nodiscard]] bool CopyTappedRow(std::span<float> host_out,
                                    std::string* error_msg = nullptr) const;
   [[nodiscard]] std::span<const float> Logits() const noexcept;
+  [[nodiscard]] const std::vector<sampling::TokenLogprobs>&
+  LastRoundLogprobs() const noexcept;
+  void SetRoundLogprobs(std::optional<std::uint32_t> count);
   [[nodiscard]] std::uint32_t Length() const noexcept;
   [[nodiscard]] std::int32_t SampleGreedy();
 

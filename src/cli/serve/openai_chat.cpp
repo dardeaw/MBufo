@@ -73,12 +73,13 @@ HttpResponse CreateCompatibilityResponse(
   auto stream_log = std::make_shared<HttpResponse::StreamLog>();
   auto timing = std::make_shared<std::string>();
   const auto run = [generation, initial, chat, markers, closers,
+                    logprobs_count = sampling.logprobs,
                     model = requested_model.empty()
                                 ? backend.model_id()
                                 : std::string(requested_model),
                     stream_log,
                     timing](const HttpResponse::BodyWriter& writer) {
-    Output output(model, writer, chat);
+    Output output(model, writer, chat, logprobs_count);
     bool started = false;
     const auto begin = [&] {
       if (started)
@@ -92,10 +93,11 @@ HttpResponse CreateCompatibilityResponse(
     if (writer && chat.return_progress && !begin())
       return json::Value();
     QuoteTracker quotes;
+    const DecodedLogprobs* pending_piece_logprobs = nullptr;
     StreamingTextFilter filter(
         initial,
         [&](std::string_view piece, bool reasoning) {
-          if (output.Append(piece, reasoning))
+          if (output.Append(piece, reasoning, pending_piece_logprobs))
             return true;
           generation->Cancel();
           return false;
@@ -121,9 +123,14 @@ HttpResponse CreateCompatibilityResponse(
       }
       const auto result =
           writer ? generation->Wait(
-                       [&](std::string_view piece) {
-                         if (!begin() || !filter.Push(piece))
+                       [&](const TokenPiece& piece_view) {
+                         pending_piece_logprobs = piece_view.logprobs;
+                         const std::string_view piece = piece_view.text;
+                         if (!begin() || !filter.Push(piece)) {
+                           pending_piece_logprobs = nullptr;
                            return false;
+                         }
+                         pending_piece_logprobs = nullptr;
                          return !filter.in_tools() || markers.size() > 2 ||
                                 tools.Update(StreamingGeneration(
                                                  filter, chat, initial, markers,
@@ -165,6 +172,8 @@ HttpResponse CreateCompatibilityResponse(
         generation->Cancel();
         return json::Value();
       }
+      if (!writer)
+        output.SeedLogprobs(result.logprobs);
       return output.Complete(result);
     } catch (const std::exception& error) {
       if (!writer || !started)

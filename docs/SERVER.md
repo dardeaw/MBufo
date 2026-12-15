@@ -888,10 +888,20 @@ labelled executed model state. Stops must be nonempty, at most 4 KiB each and
 16 KiB combined. Messages allows up to 64 sequences.
 
 Nullable Chat Completions defaults retain server settings, including sampling
-and token limits. `logprobs: false`, empty `logit_bias`,
+and token limits. Empty `logit_bias`,
 `response_format: {"type":"text"}` and `modalities: ["text"]` are accepted.
-Actual log probabilities, token biases and audio output remain unsupported
-and return explicit errors.
+Token biases and audio output remain unsupported and return explicit errors.
+
+Generated-token log probabilities are reported when requested. Chat
+Completions takes `logprobs: true` with `top_logprobs` (0-20, default 0:
+only the selected token); the choice's `logprobs.content` lists each
+generated token with its log probability, byte array, and the top
+alternatives. Completions and Responses take integer `logprobs` (0-20);
+Completions returns `tokens`, `token_logprobs`, `top_logprobs` and
+`text_offset`, Responses returns per-token entries in the output text
+part. Streaming repeats the same shapes per chunk; the terminal stop
+token is not included. Values above 20, non-boolean Chat `logprobs`, or
+`top_logprobs` without `logprobs: true` are rejected.
 
 llama.cpp sampler fields that mbufo does not implement (`mirostat`,
 `mirostat_tau`, `mirostat_eta`, `typical_p`, `tfs_z`, `dynatemp_range`,
@@ -1001,9 +1011,9 @@ Return an OpenAI-style error object:
 ```json
 {
   "error": {
-    "message": "Unsupported field: logprobs",
+    "message": "Unsupported field: audio",
     "type": "invalid_request_error",
-    "param": "logprobs",
+    "param": "audio",
     "code": "unsupported_parameter"
   }
 }

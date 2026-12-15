@@ -290,6 +290,8 @@ struct Session::Impl {
   std::uint32_t capacity{0};
   std::uint32_t length{0};
   std::vector<float> host_logits;
+  std::optional<std::uint32_t> round_logprobs;
+  std::vector<sampling::TokenLogprobs> last_round_logprobs;
   /// Previously synced prompt tokens: append-only growth forwards only the
   /// delta (O(n) prefix + delta instead of O(n^2) replays).
   std::vector<std::int32_t> synced_;
@@ -1673,6 +1675,7 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   };
   // Plain step: forward the anchor, emit the target's next token (the new pending anchor), keep the draft in lockstep.
   const auto plain_step = [&](std::string* err) -> bool {
+    impl_->last_round_logprobs.clear();
     if (!Forward({&pending, 1}, L, err)) return false;
     if (dflash->primed()) {
       std::vector<float> anchor_feats(feat_width);
@@ -1682,6 +1685,12 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
       dflash->AcceptFeedback(none, static_cast<tokenization::TokenId>(pending));
     }
     out->assign(1, SampleGreedy());
+    if (impl_->round_logprobs) {
+      if (hipStreamSynchronize(0) != hipSuccess) return false;
+      if (auto v = sampling::CollectLogprobs(
+              impl_->host_logits, out->front(), impl_->round_logprobs))
+        impl_->last_round_logprobs.push_back(std::move(*v));
+    }
     return true;
   };
   // max_emit bounds the tokens this step may commit (accepted drafts + bonus), so a caller with a token budget never loses any.
@@ -1723,6 +1732,28 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   std::uint32_t accepted = 0;
   while (accepted < k && static_cast<std::int32_t>(proposal.tokens[accepted]) == vbest[accepted]) ++accepted;
   const std::int32_t bonus = vbest[accepted];
+  impl_->last_round_logprobs.clear();
+  if (impl_->round_logprobs) {
+    const std::size_t vocab = impl_->host_logits.size();
+    std::vector<float> rows(static_cast<std::size_t>(accepted + 1) * vocab);
+    if (hipMemcpy(rows.data(),
+                  impl_->verify_logits,
+                  rows.size() * sizeof(float), hipMemcpyDeviceToHost) ==
+        hipSuccess) {
+      for (std::uint32_t i = 0; i < accepted; ++i) {
+        const std::span<const float> row(
+            rows.data() + static_cast<std::size_t>(i) * vocab, vocab);
+        if (auto v = sampling::CollectLogprobs(
+                row, proposal.tokens[i], impl_->round_logprobs))
+          impl_->last_round_logprobs.push_back(std::move(*v));
+      }
+      const std::span<const float> brow(
+          rows.data() + static_cast<std::size_t>(accepted) * vocab, vocab);
+      if (auto v = sampling::CollectLogprobs(brow, bonus,
+                                             impl_->round_logprobs))
+        impl_->last_round_logprobs.push_back(std::move(*v));
+    }
+  }
   out->clear();
   for (std::uint32_t i = 0; i < accepted; ++i) out->push_back(static_cast<std::int32_t>(proposal.tokens[i]));
   out->push_back(bonus);
@@ -1876,6 +1907,15 @@ std::span<const float> Session::Logits() const noexcept {
 }
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
+
+const std::vector<sampling::TokenLogprobs>& Session::LastRoundLogprobs()
+    const noexcept {
+  return impl_->last_round_logprobs;
+}
+
+void Session::SetRoundLogprobs(std::optional<std::uint32_t> count) {
+  impl_->round_logprobs = count;
+}
 
 namespace {
 

@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/sampling.hpp"
 #include "src/models/gemma4/weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -157,6 +158,9 @@ public:
   /// the preamble of SpeculativeRound. Used by the unified draft backend.
   [[nodiscard]] std::int32_t ResolveDraftAnchor() const;
   [[nodiscard]] std::span<const float> Logits() const noexcept;
+  [[nodiscard]] const std::vector<sampling::TokenLogprobs>&
+  LastRoundLogprobs() const noexcept;
+  void SetRoundLogprobs(std::optional<std::uint32_t> count);
   [[nodiscard]] std::uint32_t Length() const noexcept;
   [[nodiscard]] std::int32_t SampleGreedy() const;
 

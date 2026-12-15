@@ -249,6 +249,13 @@ class Session final {
   [[nodiscard]] std::uint32_t LastDraftCount() const noexcept {
     return last_draft_n_;
   }
+  /// Per-token logprobs collected by the last speculative round (empty when
+  /// logprobs were not requested). Row i is the target distribution that
+  /// produced out_tokens[i].
+  [[nodiscard]] const std::vector<sampling::TokenLogprobs>&
+  LastRoundLogprobs() const noexcept {
+    return last_round_logprobs_;
+  }
   /// Sampled (temperature / top-k / top-p / penalties) speculative round.
   /// The drafter proposes a deterministic block (q = one-hot), each proposal
   /// d is accepted with probability p_target(d) and a rejection draws the
@@ -316,6 +323,13 @@ class Session final {
   double dspark_rej_sum_{2.0};
   std::uint32_t dspark_plain_streak_{0};
   std::uint32_t last_draft_n_{0};
+  std::vector<sampling::TokenLogprobs> last_round_logprobs_;
+  std::optional<std::uint32_t> greedy_logprobs_;
+public:
+  void SetGreedyLogprobs(std::optional<std::uint32_t> count) {
+    greedy_logprobs_ = count;
+  }
+private:
   [[nodiscard]] std::uint32_t ChooseDraftLen(std::uint32_t max_n);
   void UpdateDraftStats(std::uint32_t n_draft, std::uint32_t accepted);
   std::vector<std::int32_t> history_;

@@ -28,6 +28,7 @@ struct ParsedChatRequest {
   // ReasoningAppliedJson for header-only surfaces (SSE, streaming).
   std::size_t max_tokens{0};
   sampling::SamplingConfig sampling;
+  std::optional<std::uint32_t> logprobs_count;
   bool stream{false};
   bool include_usage{false};
 };
@@ -118,7 +119,8 @@ json::Value BaseChunk(std::string_view id, long long created,
                       std::string_view model);
 json::Value ChoiceChunk(std::string_view id, long long created,
                         std::string_view model, json::Value delta,
-                        const char* finish_reason = nullptr);
+                        const char* finish_reason = nullptr,
+                        const json::Value* logprobs = nullptr);
 bool ParseMessage(const json::Value& value, tokenization::ChatMessage* message,
                   core::ImageReadBudget& budget, std::string* error);
 bool ParseHistoricalFunction(const json::Value& function,
