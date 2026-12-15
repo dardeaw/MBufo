@@ -14,6 +14,7 @@ are downloaded separately and are not part of the runtime package.
 | Qwen3-ASR 1.7B | BF16 safetensors; audio to text | [Usage](qwen3-asr/README.md) |
 | Qwen3-Reranker 0.6B | F16 / Q8_0 `qwen3` GGUF; yes/no head scoring | [Usage and verification](qwen3-reranker/README.md) |
 | Qwen3-TTS 12Hz 1.7B | BF16 safetensors; text/reference audio to speech | [Voice modes](qwen3-tts/README.md) |
+| MOSS-Image-SFT (NPU) | BF16 safetensors; text to image | [Usage](moss-image/README.md) |
 | Qwen-Image-2.1 | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1/README.md) |
 | MiniMax H3 FL2VA | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3/README.md) |
 | PP-OCRv5 (NPU) | Paddle det + rec exported to safetensors; image to text | [Status and results](ppocrv5/README.md) |

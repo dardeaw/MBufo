@@ -51,6 +51,7 @@ For quantization compatibility details and loader rules, see [QUANT_FORMATS.md](
 | **Qwen3-TTS 12Hz 1.7B** | 1.7B | Q8 only (Q4 banned, cos 0.981) | `POST /v1/audio/speech` | ✅ Served (`qwen3-tts-1.7b-npu`, incl. ICL voice cloning; speech & speaker encoders on NPU) |
 | **FLUX.2-klein-4B** | 4B DiT | Q8 only (Q4 banned, cos 0.853) | `POST /v1/images/generations`, `/v1/images/edits` | ✅ Served (`flux2-klein-4b-npu`; E2E cos(pipe)=0.9485 q8) |
 | **Z-Image-Turbo** | DiT | Q8 only (Q4 banned, cos 0.975) | `POST /v1/images/generations`, `/v1/images/edits` | ✅ Served (`z-image-turbo-npu`; E2E cos(pipe)=0.9918 q8) |
+| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | Q8 default / Q4 (`MBUFO_MOSS_QUANT=q4`) | `POST /v1/images/generations`, `POST /v1/images/jobs` | ✅ Served (`serve image --backend npu`; TE/DiT layer cos ≥0.999 host path) |
 | **PP-OCRv5** | det + rec | Paddle graph runner (conv/matmul host, NPU attention) | `POST /v1/ocr` | ✅ Served (`ppocrv5-npu`; admin-loadable + MCP `mbufo_ocr`) |
 | **GOT-OCR2** | SAM ViT + 0.5B LM | Graph runner + NPU Q8 decoder | `POST /v1/ocr` | ✅ Served (`got-ocr2-npu`; admin-loadable + MCP `mbufo_ocr`) |
 | **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | Graph runner + NPU Q8 decoder | `POST /v1/vision` | ✅ Served (`internvl2.5-1b-npu`; admin-loadable + MCP `mbufo_vision`) |
