@@ -14,6 +14,7 @@
 
 #include "src/cache/disk_catalog.hpp"
 #include "src/cache/retention.hpp"
+#include "src/cli/serve/device_identity.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/crypto/sha256.hpp"
@@ -222,7 +223,7 @@ struct ComponentTextCache::Impl {
                 slot_ceiling, options ? cache::kDefaultDiskStagingBytes : 0,
                 slot_ceiling}),
         resources(this->runner->CreateComponentCacheResources(ledger, ram)),
-        identity(resources->adapter->CompatibilityIdentity()),
+        identity(OnThisDevice(*resources->adapter)),
         index(ledger),
         retention(ledger, index, &events) {
     metadata = ledger.Reserve(cache::ResourceCategory::kMetadata, sizeof(Impl))

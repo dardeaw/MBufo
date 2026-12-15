@@ -475,6 +475,11 @@ target_link_libraries(mbufo_http PUBLIC mbufo_logging mbufo_core mbufo_qwen3_tts
 if(TARGET mbufo_npu)
   target_sources(mbufo_http PRIVATE src/cli/serve/d3_service.cpp src/cli/serve/whisper_runner.cpp src/cli/serve/qwen_asr_npu_runner.cpp src/cli/serve/qwen_asr_npu_resident_runner.cpp src/cli/serve/qwen_tts_npu_runner.cpp src/cli/serve/npu_image_backend.cpp src/cli/serve/npu_vision_service.cpp)
   target_compile_definitions(mbufo_http PUBLIC MBUFO_HAVE_D3_NPU=1)
+else()
+  # NPU-off builds still call GlobalNpuVisionService() unguarded from
+  # http_server.cpp / model_admin_api.cpp; link the no-op stub so the
+  # release preset links without the FastFlow SDK.
+  target_sources(mbufo_http PRIVATE src/cli/serve/npu_vision_service_stub.cpp)
 endif()
 
 add_executable(mbufo
@@ -487,6 +492,7 @@ add_executable(mbufo
   src/cli/serve/continuation_cache.cpp
   src/cli/serve/continuation_disk_store.cpp
   src/cli/serve/component_text_cache.cpp
+  src/cli/serve/device_identity.cpp
   src/cli/serve/text_model_runner.cpp
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
@@ -1045,6 +1051,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   add_executable(component_text_cache_test
     tests/cli/component_text_cache_test.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/device_identity.cpp
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/text_model_runner.cpp)
@@ -1057,6 +1064,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/device_identity.cpp
   src/cli/serve/text_model_runner.cpp)
   target_link_libraries(text_model_runner_test PRIVATE mbufo_logging mbufo_core mbufo_cache)
   add_test(NAME text_model_runner_test COMMAND text_model_runner_test)
@@ -1067,6 +1075,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
     tests/cli/continuation_disk_store_test.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/device_identity.cpp
   src/cli/serve/text_model_runner.cpp
     src/cli/serve/continuation_cache.cpp)
   target_link_libraries(continuation_disk_store_test PRIVATE mbufo_logging mbufo_core mbufo_cache)
@@ -1086,6 +1095,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
     src/cli/serve/continuation_cache.cpp
     src/cli/serve/continuation_disk_store.cpp
     src/cli/serve/component_text_cache.cpp
+    src/cli/serve/device_identity.cpp
   src/cli/serve/text_model_runner.cpp
     src/cli/serve/text_generation_scheduler.cpp)
   target_link_libraries(text_generation_scheduler_test PRIVATE mbufo_logging mbufo_core mbufo_cache)
