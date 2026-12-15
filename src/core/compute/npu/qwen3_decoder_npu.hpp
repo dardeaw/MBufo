@@ -50,6 +50,21 @@ struct Qwen3NpuDecoderConfig {
   /// Qwen3 normalises q/k per head; Qwen2 (InternVL2.5-1B, GOT-OCR2) does not but has q/k/v biases.
   bool qk_norm = true;
   bool qkv_bias = false;
+  /// Qwen3.5 hybrid layers: empty = every layer is full attention.
+  /// Non-empty entries are "linear_attention" (Gated DeltaNet) or
+  /// "full_attention", one per layer.
+  std::vector<std::string> layer_types;
+  std::size_t gdn_num_k_heads = 0;
+  std::size_t gdn_num_v_heads = 0;
+  std::size_t gdn_key_dim = 0;
+  std::size_t gdn_val_dim = 0;
+  std::size_t gdn_conv_kernel = 0;
+  /// Fraction of head_dim the RoPE rotates (Qwen3.5: 0.25); 1 = full.
+  float rotary_factor = 1.0F;
+  /// q_proj emits [q|gate] concatenated (Qwen3.5 attention output gate).
+  bool attn_output_gate = false;
+  /// Qwen3.5 RMSNorm is zero-centered: x * rsqrt * (1 + weight).
+  bool rms_zero_centered = false;
 };
 
 namespace qwen3_detail {
@@ -81,12 +96,86 @@ inline float SiluLocal(float x) noexcept {
   return x / (1.0F + std::exp(-x));
 }
 
+/// Gated DeltaNet recurrent step over `T` rows (Qwen3.5 linear_attention).
+/// `qkv` [T, qkv_dim] is post-conv mixed_qkv (SiLU applied by caller per
+/// position as the rolling conv state advances); `z` [T, gate_dim] is the
+/// output gate; `a`/`beta` [T, num_v_heads] are the per-step decay/beta
+/// projections. `state` [num_v_heads, val_dim*key_dim] and `conv_state`
+/// [qkv_dim, conv_kernel-1 past rows] carry across calls; the caller feeds
+/// raw (pre-conv) qkv rows one position at a time through `conv_w` instead:
+/// this function takes the already-convolved rows to keep the recurrence
+/// loop here. Output RMSNorm (gated, silu(z)) then out_proj are the
+/// caller's, on `out` [T, gate_dim] pre-projection.
+inline void GdnRecurrent(const float* qkv_conv, const std::size_t T,
+                         const float* a_proj, const float* beta_proj,
+                         const float* a_log, const float* dt_bias,
+                         float* state, const std::size_t num_k_heads,
+                         const std::size_t num_v_heads,
+                         const std::size_t key_dim,
+                         const std::size_t val_dim, float* out) {
+  const std::size_t q_dim = num_k_heads * key_dim;
+  const std::size_t v_dim = num_v_heads * val_dim;
+  for (std::size_t t = 0; t < T; ++t) {
+    const float* row = qkv_conv + t * (2 * q_dim + v_dim);
+    const float* q_ptr = row;
+    const float* k_ptr = row + q_dim;
+    const float* v_ptr = row + 2 * q_dim;
+    for (std::size_t h = 0; h < num_v_heads; ++h) {
+      const std::size_t kh = h * num_k_heads / num_v_heads;
+      const float* q_h = q_ptr + kh * key_dim;
+      const float* k_h = k_ptr + kh * key_dim;
+      const float* v_h = v_ptr + h * val_dim;
+      float* s_mat = state + h * val_dim * key_dim;
+      const float biased = a_proj[t * num_v_heads + h] + dt_bias[h];
+      const float softplus =
+          biased > 20.0F ? biased : std::log1p(std::exp(biased));
+      const float decay = std::exp(-std::exp(a_log[h]) * softplus);
+      const float beta =
+          1.0F / (1.0F + std::exp(-beta_proj[t * num_v_heads + h]));
+      double q_ss = 0.0, k_ss = 0.0;
+      for (std::size_t i = 0; i < key_dim; ++i) {
+        q_ss += (double)q_h[i] * (double)q_h[i];
+        k_ss += (double)k_h[i] * (double)k_h[i];
+      }
+      const float q_scale =
+          (1.0F / std::sqrt((float)key_dim)) /
+          (float)std::sqrt(q_ss + 1e-6);
+      const float inv_k = 1.0F / (float)std::sqrt(k_ss + 1e-6);
+      for (std::size_t i = 0; i < val_dim * key_dim; ++i) {
+        s_mat[i] *= decay;
+      }
+      float* o_h = out + t * v_dim + h * val_dim;
+      // u = S @ k_hat; delta = beta * (v - u); S += delta (x) k_hat; o = S @ q_hat
+      for (std::size_t j = 0; j < val_dim; ++j) {
+        const float* s_row = s_mat + j * key_dim;
+        float u = 0.0F;
+        for (std::size_t i = 0; i < key_dim; ++i) {
+          u += s_row[i] * (k_h[i] * inv_k);
+        }
+        const float d = (v_h[j] - u) * beta;
+        for (std::size_t i = 0; i < key_dim; ++i) {
+          s_mat[j * key_dim + i] += d * (k_h[i] * inv_k);
+        }
+      }
+      for (std::size_t j = 0; j < val_dim; ++j) {
+        const float* s_row = s_mat + j * key_dim;
+        float o = 0.0F;
+        for (std::size_t i = 0; i < key_dim; ++i) {
+          o += s_row[i] * (q_h[i] * q_scale);
+        }
+        o_h[j] = o;
+      }
+    }
+  }
+}
+
 // Per-head QK-norm then RoPE at absolute position `pos`, in place over
 // [n_vec, head_dim]. Mirrors the parity shell's per-position math.
 inline void QkNormRope(float* t, const float* norm_w, std::size_t n_vec,
                        std::size_t head_dim, std::size_t pos, float rope_theta,
-                       float rms_eps) {
-  const std::size_t half = head_dim / 2u;
+                       float rms_eps, std::size_t rot_dim = 0) {
+  const std::size_t rdim = rot_dim ? rot_dim : head_dim;
+  const std::size_t half = rdim / 2u;
   for (std::size_t h = 0; h < n_vec; ++h) {
     float* v = t + h * head_dim;
     if (norm_w != nullptr) {
@@ -102,7 +191,7 @@ inline void QkNormRope(float* t, const float* norm_w, std::size_t n_vec,
     for (std::size_t i = 0; i < half; ++i) {
       const double freq = std::pow(
           static_cast<double>(rope_theta),
-          -2.0 * static_cast<double>(i) / static_cast<double>(head_dim));
+          -2.0 * static_cast<double>(i) / static_cast<double>(rdim));
       const double ang = static_cast<double>(pos) * freq;
       const float cs = static_cast<float>(std::cos(ang));
       const float sn = static_cast<float>(std::sin(ang));
@@ -156,17 +245,19 @@ struct RopeTab {
   std::size_t hd = 0, n = 0;
   float theta = 0;
   std::vector<float> cs, sn;
-  void Ensure(std::size_t hd_, float th, std::size_t upto) {
-    if (hd != hd_ || theta != th) {
-      hd = hd_; theta = th; n = 0; cs.clear(); sn.clear();
+  std::size_t rot_dim = 0;  // 0 = full head_dim
+  void Ensure(std::size_t hd_, float th, std::size_t upto,
+              std::size_t rot_dim_ = 0) {
+    if (hd != hd_ || theta != th || rot_dim != rot_dim_) {
+      hd = hd_; theta = th; rot_dim = rot_dim_; n = 0; cs.clear(); sn.clear();
     }
     if (upto <= n) return;
-    const std::size_t half = hd / 2u;
+    const std::size_t half = (rot_dim ? rot_dim : hd) / 2u;
     cs.resize(upto * half);
     sn.resize(upto * half);
     for (std::size_t pos = n; pos < upto; ++pos)
       for (std::size_t i = 0; i < half; ++i) {
-        const double freq = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(i) / static_cast<double>(hd));
+        const double freq = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(i) / static_cast<double>(rot_dim ? rot_dim : hd));
         const double ang = static_cast<double>(pos) * freq;
         cs[pos * half + i] = static_cast<float>(std::cos(ang));
         sn[pos * half + i] = static_cast<float>(std::sin(ang));
@@ -176,8 +267,8 @@ struct RopeTab {
 };
 
 inline void QkNormRopeTab(float* t, const float* norm_w, std::size_t n_vec, std::size_t head_dim, const float* cs,
-                          const float* sn, float rms_eps) {
-  const std::size_t half = head_dim / 2u;
+                          const float* sn, float rms_eps, std::size_t rot_half = 0) {
+  const std::size_t half = rot_half ? rot_half : head_dim / 2u;
   for (std::size_t h = 0; h < n_vec; ++h) {
     float* v = t + h * head_dim;
     if (norm_w != nullptr) {  // null = Qwen2: rotary only
@@ -319,6 +410,9 @@ public:
     if (!reader_.ReadF32(cfg_.norm_key, cfg_.hidden, &final_norm_w_, error)) {
       return false;
     }
+    if (cfg_.rms_zero_centered) {
+      for (float& v : final_norm_w_) v += 1.0F;
+    }
     pos_ = 0;
     return true;
   }
@@ -342,6 +436,8 @@ public:
     std::vector<float> h(hidden_rows.begin(),
                          hidden_rows.begin() + T * cfg_.hidden);
     kv_.Clear();  // a prefill restarts the sequence at position 0
+    std::fill(gdn_state_.begin(), gdn_state_.end(), 0.0F);
+    std::fill(gdn_conv_.begin(), gdn_conv_.end(), 0.0F);
     if (!RunLayers(&h, T, 0, true, npu_ms, error))
       return false;
     pos_ = T;
@@ -368,6 +464,8 @@ public:
     all_hidden->assign(hidden_rows.begin(),
                        hidden_rows.begin() + T * cfg_.hidden);
     kv_.Clear();
+    std::fill(gdn_state_.begin(), gdn_state_.end(), 0.0F);
+    std::fill(gdn_conv_.begin(), gdn_conv_.end(), 0.0F);
     if (!RunLayers(all_hidden, T, 0, true, npu_ms, error))
       return false;
     pos_ = T;
@@ -397,6 +495,8 @@ public:
     std::vector<std::size_t> layers(tap_layers.begin(), tap_layers.end());
     taps->clear();
     kv_.Clear();
+    std::fill(gdn_state_.begin(), gdn_state_.end(), 0.0F);
+    std::fill(gdn_conv_.begin(), gdn_conv_.end(), 0.0F);
     if (!RunLayers(&h, T, 0, true, npu_ms, error, &layers, taps, key_keep))
       return false;
     pos_ = T;
@@ -678,6 +778,11 @@ private:
     const std::size_t qd = nh * hd;
     const std::size_t kd = nkv * hd;
     const std::size_t group = nh / nkv;
+    const std::size_t rot_dim =
+        cfg_.rotary_factor >= 1.0F
+            ? hd
+            : std::max<std::size_t>(2, (std::size_t)(hd * cfg_.rotary_factor) / 2u * 2u);
+    const std::size_t rot_half = rot_dim / 2u;
     double* const lp = qwen3_detail::g_prof2[append_kv ? 1 : 0];
     double tp = qwen3_detail::NowMs();
     auto lap = [&](int k) { const double n = qwen3_detail::NowMs(); lp[k] += n - tp; tp = n; };
@@ -685,7 +790,8 @@ private:
     static const bool host_scalar = std::getenv("MBUFO_THINKER_HOST_SCALAR") != nullptr;
     const bool fast_host = !host_scalar && hd % 64u == 0 && __builtin_cpu_supports("avx512f");
     const bool ext_rope = ext_rows_ >= pos_base + T && !ext_cs_.empty();
-    if (fast_host && !ext_rope) rope_.Ensure(hd, cfg_.rope_theta, pos_base + T);
+    if (fast_host && !ext_rope)
+      rope_.Ensure(hd, cfg_.rope_theta, pos_base + T, rot_dim);
     const float* rope_cs = ext_rope ? ext_cs_.data() : rope_.cs.data();
     const float* rope_sn = ext_rope ? ext_sn_.data() : rope_.sn.data();
     if (ext_rows_ != 0 && !ext_rope) {
@@ -703,14 +809,25 @@ private:
 
     for (std::size_t li = 0; li < cfg_.layers; ++li) {
       const std::string p = cfg_.layers_prefix + "." + std::to_string(li);
+      const bool layer_is_linear =
+          !cfg_.layer_types.empty() &&
+          cfg_.layer_types[li] == "linear_attention";
       const double tr0 = qwen3_detail::NowMs();
       tp = tr0;
       if (!reader_.ReadF32(p + ".input_layernorm.weight", H, &in_w, error) ||
           !reader_.ReadF32(p + ".post_attention_layernorm.weight", H, &post_w,
                            error) ||
-          (cfg_.qk_norm && (!reader_.ReadF32(p + ".self_attn.q_norm.weight", hd, &qn_w, error) ||
+          (cfg_.qk_norm && !layer_is_linear && (!reader_.ReadF32(p + ".self_attn.q_norm.weight", hd, &qn_w, error) ||
                             !reader_.ReadF32(p + ".self_attn.k_norm.weight", hd, &kn_w, error)))) {
         return false;
+      }
+      if (cfg_.rms_zero_centered) {
+        for (float& v : in_w) v += 1.0F;
+        for (float& v : post_w) v += 1.0F;
+      }
+      if (cfg_.rms_zero_centered) {
+        for (float& v : qn_w) v += 1.0F;
+        for (float& v : kn_w) v += 1.0F;
       }
       const float* qn_p = cfg_.qk_norm ? qn_w.data() : nullptr;
       const float* kn_p = cfg_.qk_norm ? kn_w.data() : nullptr;
@@ -721,10 +838,149 @@ private:
                                  cfg_.rms_eps, x.data() + t * H);
       }
       lap(1);
-      if (!LinearMulti({p + ".self_attn.q_proj.weight", p + ".self_attn.k_proj.weight",
-                        p + ".self_attn.v_proj.weight"},
-                       {qd, kd, kd}, x, T, H, {&q_all, &k_all, &v_all}, npu_ms,
-                       error)) {
+      const bool is_linear =
+          !cfg_.layer_types.empty() &&
+          cfg_.layer_types[li] == "linear_attention";
+      if (is_linear) {
+        // Gated DeltaNet: projections on the NPU, causal conv + recurrence
+        // on the host (state persists across calls in gdn_state_).
+        const std::size_t nkh = cfg_.gdn_num_k_heads;
+        const std::size_t nvh = cfg_.gdn_num_v_heads;
+        const std::size_t kd_g = cfg_.gdn_key_dim;
+        const std::size_t vd_g = cfg_.gdn_val_dim;
+        const std::size_t qkv_dim = 2 * nkh * kd_g + nvh * vd_g;
+        const std::size_t gate_dim = nvh * vd_g;
+        std::vector<float> qkv_all, z_all, a_all, beta_all;
+        if (!LinearMulti(
+                {p + ".linear_attn.in_proj_qkv.weight",
+                 p + ".linear_attn.in_proj_z.weight",
+                 p + ".linear_attn.in_proj_a.weight",
+                 p + ".linear_attn.in_proj_b.weight"},
+                {qkv_dim, gate_dim, nvh, nvh}, x, T, H,
+                {&qkv_all, &z_all, &a_all, &beta_all}, npu_ms, error)) {
+          return false;
+        }
+        std::vector<float> conv_w, a_log, dt_bias, gdn_norm_w;
+        if (!reader_.ReadF32(p + ".linear_attn.conv1d.weight",
+                             qkv_dim * cfg_.gdn_conv_kernel, &conv_w, error) ||
+            !reader_.ReadF32(p + ".linear_attn.A_log", nvh, &a_log, error) ||
+            !reader_.ReadF32(p + ".linear_attn.dt_bias", nvh, &dt_bias,
+                             error) ||
+            !reader_.ReadF32(p + ".linear_attn.norm.weight", vd_g,
+                             &gdn_norm_w, error)) {
+          return false;
+        }
+        // NOTE: the gated output norm (Qwen3_5RMSNormGated) multiplies by
+        // the raw weight; only Qwen3_5RMSNorm sites are zero-centered.
+        if (gdn_state_.size() != cfg_.layers * nvh * vd_g * kd_g) {
+          gdn_state_.assign(cfg_.layers * nvh * vd_g * kd_g, 0.0F);
+          gdn_conv_.assign(cfg_.layers * qkv_dim *
+                               (cfg_.gdn_conv_kernel - 1),
+                           0.0F);
+        }
+        float* state = gdn_state_.data() + li * nvh * vd_g * kd_g;
+        float* conv_state =
+            gdn_conv_.data() + li * qkv_dim * (cfg_.gdn_conv_kernel - 1);
+        std::vector<float> qkv_conv(qkv_all.size());
+        const std::size_t kk = cfg_.gdn_conv_kernel;
+        for (std::size_t t = 0; t < T; ++t) {
+          for (std::size_t c = 0; c < qkv_dim; ++c) {
+            float* cs = conv_state + c * (kk - 1);
+            float dot = qkv_all[t * qkv_dim + c] * conv_w[c * kk + kk - 1];
+            for (std::size_t j = 0; j + 1 < kk; ++j) {
+              dot += cs[j] * conv_w[c * kk + j];
+            }
+            qkv_conv[t * qkv_dim + c] = qwen3_detail::SiluLocal(dot);
+            for (std::size_t j = 0; j + 1 < kk; ++j) {
+              cs[j] = (j + 2 < kk) ? cs[j + 1]
+                                   : qkv_all[t * qkv_dim + c];
+            }
+          }
+        }
+        std::vector<float> gdn_out(T * gate_dim);
+        qwen3_detail::GdnRecurrent(
+            qkv_conv.data(), T, a_all.data(), beta_all.data(), a_log.data(),
+            dt_bias.data(), state, nkh, nvh, kd_g, vd_g, gdn_out.data());
+        // Gated RMSNorm per value head, then gate by silu(z).
+        for (std::size_t t = 0; t < T; ++t) {
+          for (std::size_t hh = 0; hh < nvh; ++hh) {
+            float* row = gdn_out.data() + t * gate_dim + hh * vd_g;
+            const float* zrow = z_all.data() + t * gate_dim + hh * vd_g;
+            double ss = 0.0;
+            for (std::size_t c = 0; c < vd_g; ++c) ss += (double)row[c] * row[c];
+            const float inv =
+                (float)(1.0 / std::sqrt(ss / vd_g + cfg_.rms_eps));
+            for (std::size_t c = 0; c < vd_g; ++c) {
+              row[c] = row[c] * inv * gdn_norm_w[c] *
+                       qwen3_detail::SiluLocal(zrow[c]);
+            }
+          }
+        }
+        if (!LinearNpu(p + ".linear_attn.out_proj.weight", gdn_out, T, H,
+                       gate_dim, &tmp, npu_ms, error)) {
+          return false;
+        }
+        pre_k[li].assign(T * kd, 0.0F);
+        pre_v[li].assign(T * kd, 0.0F);
+        lap(5);
+        for (std::size_t i = 0; i < T * H; ++i) (*h)[i] += tmp[i];
+        for (std::size_t t = 0; t < T; ++t) {
+          qwen3_detail::RmsNormRow(h->data() + t * H, post_w.data(), H,
+                                   cfg_.rms_eps, x.data() + t * H);
+        }
+        lap(6);
+        if (!LinearMulti({p + ".mlp.gate_proj.weight", p + ".mlp.up_proj.weight"},
+                         {F, F}, x, T, H, {&gate, &up}, npu_ms, error)) {
+          return false;
+        }
+        lap(7);
+        if (fast_host) {
+          PoolFor(T * F, [&](std::size_t i0, std::size_t i1) { qwen3_detail::SiluMulAvx512(gate.data() + i0, up.data() + i0, i1 - i0); }, 16384);
+        } else
+        for (std::size_t i = 0; i < T * F; ++i) {
+          gate[i] = qwen3_detail::SiluLocal(gate[i]) * up[i];
+        }
+        lap(8);
+        if (!LinearNpu(p + ".mlp.down_proj.weight", gate, T, H, F, &down,
+                       npu_ms, error)) {
+          return false;
+        }
+        lap(9);
+        for (std::size_t i = 0; i < T * H; ++i) (*h)[i] += down[i];
+        if (tap_layers != nullptr && tap_snaps != nullptr) {
+          for (std::size_t tl : *tap_layers) {
+            if (tl == li) { tap_snaps->push_back(*h); break; }
+          }
+        }
+        continue;
+      }
+      lap(1);
+      std::vector<float> qg_all, gate_all;
+      if (cfg_.attn_output_gate) {
+        // q_proj emits [q | gate] (Qwen3.5): project to 2*qd, then split.
+        if (!LinearMulti({p + ".self_attn.q_proj.weight",
+                          p + ".self_attn.k_proj.weight",
+                          p + ".self_attn.v_proj.weight"},
+                         {2 * qd, kd, kd}, x, T, H, {&qg_all, &k_all, &v_all},
+                         npu_ms, error)) {
+          return false;
+        }
+        // Per-head interleave: q_proj row is [head0(q|gate), head1(q|gate), ...]
+        // (view(..., heads, 2*head_dim) then chunk), NOT one q block + one gate block.
+        q_all.assign(T * qd, 0.0F);
+        gate_all.assign(T * qd, 0.0F);
+        for (std::size_t t = 0; t < T; ++t) {
+          for (std::size_t hh = 0; hh < nh; ++hh) {
+            const float* src = qg_all.data() + t * 2 * qd + hh * 2 * hd;
+            std::copy(src, src + hd, q_all.begin() + t * qd + hh * hd);
+            std::copy(src + hd, src + 2 * hd, gate_all.begin() + t * qd + hh * hd);
+          }
+        }
+      } else if (!LinearMulti({p + ".self_attn.q_proj.weight",
+                               p + ".self_attn.k_proj.weight",
+                               p + ".self_attn.v_proj.weight"},
+                              {qd, kd, kd}, x, T, H, {&q_all, &k_all, &v_all},
+                              npu_ms, error)) {
         return false;
       }
       if (cfg_.qkv_bias) {
@@ -740,21 +996,23 @@ private:
       }
       lap(2);
       if (fast_host) {
-        const std::size_t half = hd / 2u;
+        const std::size_t half = rot_half;
         PoolFor(T, [&](std::size_t t0, std::size_t t1) {
           for (std::size_t t = t0; t < t1; ++t) {
             const float* cs = rope_cs + (pos_base + t) * half;
             const float* sn = rope_sn + (pos_base + t) * half;
-            qwen3_detail::QkNormRopeTab(q_all.data() + t * qd, qn_p, nh, hd, cs, sn, cfg_.rms_eps);
-            qwen3_detail::QkNormRopeTab(k_all.data() + t * kd, kn_p, nkv, hd, cs, sn, cfg_.rms_eps);
+            qwen3_detail::QkNormRopeTab(q_all.data() + t * qd, qn_p, nh, hd, cs, sn, cfg_.rms_eps, rot_half);
+            qwen3_detail::QkNormRopeTab(k_all.data() + t * kd, kn_p, nkv, hd, cs, sn, cfg_.rms_eps, rot_half);
           }
         }, 8);
       } else
       for (std::size_t t = 0; t < T; ++t) {
         qwen3_detail::QkNormRope(q_all.data() + t * qd, qn_p, nh, hd,
-                                 pos_base + t, cfg_.rope_theta, cfg_.rms_eps);
+                                 pos_base + t, cfg_.rope_theta, cfg_.rms_eps,
+                                 rot_dim);
         qwen3_detail::QkNormRope(k_all.data() + t * kd, kn_p, nkv, hd,
-                                 pos_base + t, cfg_.rope_theta, cfg_.rms_eps);
+                                 pos_base + t, cfg_.rope_theta, cfg_.rms_eps,
+                                 rot_dim);
       }
       lap(3);
       attn_out.assign(T * qd, 0.0F);
@@ -843,6 +1101,11 @@ private:
       lap(4);
       pre_k[li] = k_all;
       pre_v[li] = v_all;
+      if (cfg_.attn_output_gate) {
+        for (std::size_t i = 0; i < T * qd; ++i) {
+          attn_out[i] *= 1.0F / (1.0F + std::exp(-gate_all[i]));
+        }
+      }
       if (!LinearNpu(p + ".self_attn.o_proj.weight", attn_out, T, H, qd, &tmp,
                      npu_ms, error)) {
         return false;
@@ -924,6 +1187,9 @@ private:
   std::vector<float> ext_cs_, ext_sn_;
   std::size_t ext_rows_ = 0;
   std::unordered_map<std::size_t, std::vector<float>> inject_;
+  // Gated DeltaNet recurrent state (hybrid layers only), reset on prefill.
+  std::vector<float> gdn_state_;
+  std::vector<float> gdn_conv_;
 };
 
 }  // namespace mbufo::core::npu

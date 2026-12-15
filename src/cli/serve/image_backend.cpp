@@ -47,6 +47,7 @@ ImageFamily DetectImageFamily(const std::filesystem::path& dir) {
   const std::string s = ss.str();
   if (s.find("ZImagePipeline") != std::string::npos) return ImageFamily::kZImageTurbo;
   if (s.find("Flux2KleinPipeline") != std::string::npos) return ImageFamily::kFlux2Klein;
+  if (s.find("MOSSImagePipeline") != std::string::npos) return ImageFamily::kMossImage;
   return ImageFamily::kQwenImage;
 }
 

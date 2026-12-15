@@ -47,6 +47,26 @@ public:
     if (lp != std::string::npos)
       lat_c_ = static_cast<std::size_t>(std::strtoul(cfg.c_str() + lp + 18, nullptr, 10));
     post_quant_ = cfg.find("\"use_post_quant_conv\":true") != std::string::npos;
+    // decoder_block_out_channels (e.g. FLUX.2 [128,256,512,512], MOSS
+    // [96,192,384,384]): up-block outputs run deepest-first.
+    {
+      const std::string key = "\"decoder_block_out_channels\":[";
+      const std::size_t kp = cfg.find(key);
+      if (kp != std::string::npos) {
+        std::vector<std::size_t> chans;
+        const char* cur = cfg.c_str() + kp + key.size();
+        while (*cur != '\0' && *cur != ']') {
+          if (*cur >= '0' && *cur <= '9') {
+            chans.push_back(std::strtoul(cur, const_cast<char**>(&cur), 10));
+          } else {
+            ++cur;
+          }
+        }
+        if (chans.size() == 4) {
+          up_outc_[0] = chans[3]; up_outc_[1] = chans[2]; up_outc_[2] = chans[1]; up_outc_[3] = chans[0];
+        }
+      }
+    }
     return NpuShardReader::OpenDir(vae_dir, &rd_, err);
   }
 
@@ -82,15 +102,15 @@ public:
       });
       x = std::move(y);
     }
-    if (!Conv("decoder.conv_in", lat_c_, 512, 3, x, h, w, &t))
+    if (!Conv("decoder.conv_in", lat_c_, up_outc_[0], 3, x, h, w, &t))
       return false;
     x = std::move(t);
-    c = 512;
+    c = up_outc_[0];
     if (!Resnet("decoder.mid_block.resnets.0", c, c, &x, h, w) ||
         !MidAttention("decoder.mid_block.attentions.0", c, &x, h, w) ||
         !Resnet("decoder.mid_block.resnets.1", c, c, &x, h, w))
       return false;
-    const std::size_t outc[4] = {512, 512, 256, 128};
+    const std::size_t* outc = up_outc_;
     for (std::size_t b = 0; b < 4; ++b) {
       const std::string p = "decoder.up_blocks." + std::to_string(b);
       for (std::size_t r = 0; r < 3; ++r) {
@@ -118,7 +138,7 @@ public:
       }
     }
     GroupNorm("decoder.conv_norm_out", c, h, w, &x, true);
-    if (!Conv("decoder.conv_out", 128, 3, 3, x, h, w, &t))
+    if (!Conv("decoder.conv_out", up_outc_[3], 3, 3, x, h, w, &t))
       return false;
     img->assign(3 * h * w, 0.0F);
     ParFor(h * w, [&](std::size_t b, std::size_t e) {
@@ -131,6 +151,7 @@ public:
 
 private:
   std::size_t lat_c_{16};
+  std::size_t up_outc_[4] = {512, 512, 256, 128};
   bool post_quant_{false};
   std::vector<float> pq_w_, pq_b_;
   bool Load(const std::string& name, std::size_t n, std::vector<float>* out) {

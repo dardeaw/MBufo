@@ -18,6 +18,15 @@ Qwen3NpuDecoderConfig ToGeneric(const TeDecodeConfig& c) {
   g.rms_eps = c.rms_eps;
   g.rope_theta = c.rope_theta;
   g.max_seq = c.max_seq;
+  g.layer_types = c.layer_types;
+  g.gdn_num_k_heads = c.gdn_num_k_heads;
+  g.gdn_num_v_heads = c.gdn_num_v_heads;
+  g.gdn_key_dim = c.gdn_key_dim;
+  g.gdn_val_dim = c.gdn_val_dim;
+  g.gdn_conv_kernel = c.gdn_conv_kernel;
+  g.rotary_factor = c.rotary_factor;
+  g.attn_output_gate = c.attn_output_gate;
+  g.rms_zero_centered = c.rms_zero_centered;
   return g;
 }
 }  // namespace

@@ -16,7 +16,7 @@
 namespace mbufo::server {
 
 enum class ImageBackendKind { kGpu, kNpu };
-enum class ImageFamily { kQwenImage, kZImageTurbo, kFlux2Klein };
+enum class ImageFamily { kQwenImage, kZImageTurbo, kFlux2Klein, kMossImage };
 
 class ImageBackend {
  public:

@@ -30,6 +30,16 @@ struct TeDecodeConfig {
   float rms_eps = 1.0e-6F;
   float rope_theta = 1000000.0F;
   std::size_t max_seq = 512;
+  // Qwen3.5 hybrid support (MOSS-Image): empty = pure full attention.
+  std::vector<std::string> layer_types;
+  std::size_t gdn_num_k_heads = 0;
+  std::size_t gdn_num_v_heads = 0;
+  std::size_t gdn_key_dim = 0;
+  std::size_t gdn_val_dim = 0;
+  std::size_t gdn_conv_kernel = 0;
+  float rotary_factor = 1.0F;
+  bool attn_output_gate = false;
+  bool rms_zero_centered = false;
 };
 
 class TeNpuDecoder {

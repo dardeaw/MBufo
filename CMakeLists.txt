@@ -430,6 +430,7 @@ if (MBUFO_ENABLE_NPU)
     src/core/compute/npu/qwen3_predictor_decode.cpp
     src/core/compute/npu/qwen3_te_decode.cpp
     src/core/compute/npu/flux_dit_npu.cpp
+    src/core/compute/npu/moss_dit_npu.cpp
     src/core/compute/npu/zimage_dit_npu.cpp
     src/core/compute/npu/npu_embgemma2_runtime.cpp
     src/core/compute/npu/npu_bge_runtime.cpp
