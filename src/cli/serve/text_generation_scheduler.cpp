@@ -791,6 +791,9 @@ struct TextGenerationScheduler::Impl {
       FinalizeResult(request, TextGenerationBackend::FinishReason::kCancelled);
       LogDecodeProgress(request, true);
       RecordRequestMetrics(request->result);
+      RecordLatencyMetrics(request->result);
+      if (request->session != kNoSession)
+        RecordSlotMetrics(request->session, request->result);
       FinishAdmissionTicket(request);
       PublishTerminal(request, {}, true);
     } catch (...) {
@@ -977,6 +980,9 @@ struct TextGenerationScheduler::Impl {
     // Recorded here rather than by the HTTP adapter, so a client that leaves
     // before reading the result still counts.
     RecordRequestMetrics(request->result);
+    RecordLatencyMetrics(request->result);
+    if (request->session != kNoSession)
+      RecordSlotMetrics(request->session, request->result);
     FinishAdmissionTicket(request);
     PublishTerminal(request);
   }

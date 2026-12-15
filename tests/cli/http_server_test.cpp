@@ -1017,6 +1017,24 @@ void TestLlamaSlotsAndMetrics() {
     assert(metrics.find("# TYPE " + counter + " counter\n") !=
            std::string::npos);
   }
+  for (const std::string histo : {"mbufo_request_queue_seconds",
+                                  "mbufo_time_to_first_token_seconds",
+                                  "mbufo_inter_token_latency_seconds",
+                                  "mbufo_request_prefill_seconds",
+                                  "mbufo_request_decode_seconds"}) {
+    assert(metrics.find("# TYPE " + histo + " histogram\n") !=
+           std::string::npos);
+    assert(metrics.find(histo + "_bucket{le=\"+Inf\"} ") !=
+           std::string::npos);
+    assert(metrics.find(histo + "_sum ") != std::string::npos);
+    assert(metrics.find(histo + "_count ") != std::string::npos);
+  }
+  assert(metrics.find("# TYPE mbufo_request_success_total counter\n") !=
+         std::string::npos);
+  assert(metrics.find("# TYPE mbufo_prefix_cache_queries_total counter\n") !=
+         std::string::npos);
+  assert(metrics.find("# TYPE mbufo_prefix_cache_hits_total counter\n") !=
+         std::string::npos);
   const std::string ratio_prefix = "llamacpp:kv_cache_usage_ratio ";
   const auto ratio_pos = metrics.find("\n" + ratio_prefix);
   assert(ratio_pos != std::string::npos);

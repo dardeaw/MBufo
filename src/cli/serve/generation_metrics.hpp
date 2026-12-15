@@ -5,7 +5,10 @@
 #include <atomic>
 #include <cstdint>
 #include <iomanip>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <vector>
 
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/core/json.hpp"
@@ -82,6 +85,106 @@ inline std::atomic<std::int64_t>& RequestsDeferred() {
   static std::atomic<std::int64_t> count{0};
   return count;
 }
+
+// Latency histograms (Prometheus buckets, seconds). Buckets run from 1 ms
+// to 1,200 s; observations are cumulative counts per bucket edge.
+inline constexpr double kLatencyBuckets[] = {
+    0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+    30,    60,   120,  300, 600,  1200};
+
+struct LatencyHistogram {
+  std::atomic<std::uint64_t> buckets[18]{};
+  std::atomic<double> sum{0.0};
+  std::atomic<std::uint64_t> count{0};
+  void Observe(double seconds) {
+    const double value = seconds < 0.0 ? 0.0 : seconds;
+    count.fetch_add(1, std::memory_order_relaxed);
+    double current = sum.load(std::memory_order_relaxed);
+    while (!sum.compare_exchange_weak(current, current + value,
+                                      std::memory_order_relaxed)) {
+    }
+    for (std::size_t i = 0; i < 16; ++i)
+      if (value <= kLatencyBuckets[i])
+        buckets[i].fetch_add(1, std::memory_order_relaxed);
+    buckets[16].fetch_add(1, std::memory_order_relaxed);  // +Inf
+  }
+};
+
+inline LatencyHistogram& QueueSeconds() {
+  static LatencyHistogram histogram;
+  return histogram;
+}
+inline LatencyHistogram& FirstTokenSeconds() {
+  static LatencyHistogram histogram;
+  return histogram;
+}
+inline LatencyHistogram& InterTokenSeconds() {
+  static LatencyHistogram histogram;
+  return histogram;
+}
+inline LatencyHistogram& RequestPrefillSeconds() {
+  static LatencyHistogram histogram;
+  return histogram;
+}
+inline LatencyHistogram& RequestDecodeSeconds() {
+  static LatencyHistogram histogram;
+  return histogram;
+}
+
+// Per-request success/failure and cache accounting.
+inline std::atomic<std::uint64_t>& RequestSuccessTotal() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+inline std::atomic<std::uint64_t>& RequestFailureTotal() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+inline std::atomic<std::uint64_t>& PrefixCacheQueriesTotal() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+inline std::atomic<std::uint64_t>& PrefixCacheHitsTotal() {
+  static std::atomic<std::uint64_t> count{0};
+  return count;
+}
+
+// Per-session (slot) throughput counters, labelled by slot index. Series
+// are created on first use; slot 0 is the first session in the pool, the
+// same index `/slots` reports. Sums over slots equal the process totals.
+struct SlotCounters {
+  std::atomic<std::uint64_t> prompt_tokens{0};
+  std::atomic<double> prefill_seconds{0.0};
+  std::atomic<std::uint64_t> generated_tokens{0};
+  std::atomic<double> decode_seconds{0.0};
+};
+
+inline std::vector<std::unique_ptr<SlotCounters>>* SlotTableStorage() {
+  static auto* table = new std::vector<std::unique_ptr<SlotCounters>>();
+  return table;
+}
+
+inline SlotCounters& SlotCountersFor(std::size_t slot) {
+  auto* table = SlotTableStorage();
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+  if (table->size() <= slot)
+    table->resize(slot + 1);
+  if (!(*table)[slot])
+    (*table)[slot] = std::make_unique<SlotCounters>();
+  return *(*table)[slot];
+}
+
+inline std::size_t SlotCountersCount() {
+  auto* table = SlotTableStorage();
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+  return table->size();
+}
+
+inline SlotCounters& SlotCountersAt(std::size_t slot) {
+  return SlotCountersFor(slot);
+}
 }  // namespace detail
 
 inline double PrefillTokensPerSecond(
@@ -91,16 +194,56 @@ inline double PrefillTokensPerSecond(
                                  : 0.0;
 }
 
+inline void AddSeconds(std::atomic<double>& total, double ms) {
+  double current = total.load(std::memory_order_relaxed);
+  while (!total.compare_exchange_weak(current, current + ms / 1000.0,
+                                      std::memory_order_relaxed)) {
+  }
+}
+
+/// Records a finished successful request into the latency histograms and
+/// the success counter. The scheduler calls this on completion and
+/// cancellation paths; requests that end before admission (no queue time)
+/// or before a first token are skipped for the matching histogram.
+inline void RecordLatencyMetrics(const TextGenerationBackend::Result& result) {
+  detail::RequestSuccessTotal().fetch_add(1, std::memory_order_relaxed);
+  if (result.queue_ms > 0.0)
+    detail::QueueSeconds().Observe(result.queue_ms / 1000.0);
+  if (result.ttft_ms > 0.0)
+    detail::FirstTokenSeconds().Observe(result.ttft_ms / 1000.0);
+  if (result.completion_tokens > 1 && result.mean_inter_token_ms > 0.0)
+    detail::InterTokenSeconds().Observe(result.mean_inter_token_ms / 1000.0);
+  if (result.prefill_ms > 0.0)
+    detail::RequestPrefillSeconds().Observe(result.prefill_ms / 1000.0);
+  if (result.decode_ms > 0.0)
+    detail::RequestDecodeSeconds().Observe(result.decode_ms / 1000.0);
+  detail::PrefixCacheQueriesTotal().fetch_add(1, std::memory_order_relaxed);
+  if (result.cached_prompt_tokens > 0)
+    detail::PrefixCacheHitsTotal().fetch_add(1, std::memory_order_relaxed);
+}
+
+/// Adds one slot's finished-request counters. Called by the scheduler with
+/// the session index the request ran on; slot 0 is the first session.
+inline void RecordSlotMetrics(std::size_t slot,
+                              const TextGenerationBackend::Result& result) {
+  auto& counters = detail::SlotCountersFor(slot);
+  counters.prompt_tokens.fetch_add(
+      result.prefill_tokens == 0
+          ? result.prompt_tokens - std::min(result.cached_prompt_tokens,
+                                            result.prompt_tokens)
+          : result.prefill_tokens,
+      std::memory_order_relaxed);
+  AddSeconds(counters.prefill_seconds, result.prefill_ms);
+  counters.generated_tokens.fetch_add(result.completion_tokens,
+                                      std::memory_order_relaxed);
+  AddSeconds(counters.decode_seconds, result.decode_ms);
+}
+
 /// Adds one finished request to the request totals and speed gauges. The
 /// scheduler calls this when a request ends, whether or not its client reads
 /// the result; failed requests are not added.
 inline void RecordRequestMetrics(const TextGenerationBackend::Result& result) {
-  const auto add_seconds = [](std::atomic<double>& total, double ms) {
-    double current = total.load(std::memory_order_relaxed);
-    while (!total.compare_exchange_weak(current, current + ms / 1000.0,
-                                        std::memory_order_relaxed)) {
-    }
-  };
+  const auto& add_seconds = AddSeconds;
   detail::TotalCachedPromptTokens().fetch_add(
       std::min(result.cached_prompt_tokens, result.prompt_tokens),
       std::memory_order_relaxed);
