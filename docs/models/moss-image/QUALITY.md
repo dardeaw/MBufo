@@ -8,7 +8,7 @@ Verified against the fp32 reference (`pipeline_moss_image.py` +
 | TE per-layer hidden cos (host FP32 GEMM path) | ≥ 0.9993 for layers 0–30; final normed output cos 0.946 (last full-attention layer accumulates BF16 boundary rounding) |
 | TE Q8 (`kQ8Bfp16`) vs fp32 | identical layer cosines to host path at sampled layers (0.9998); quant noise negligible at TE depth |
 | DiT per-block output cos (step 0, t=1000, host path) | 1.0 for blocks 0–40, 0.9994 for block 41 |
-| Step-0 velocity cos | 0.952 against the pre-fix TE dump; 0.999+ against the module forward with the same conditioning (see BENCHMARKS) |
+| Step-0 velocity cos | 0.9994 against the module forward (final-linear input cos) with the same conditioning; an earlier 0.952 was measured against a stale pre-fix TE dump and is superseded |
 | End-to-end generation | 512×512 fox-at-dawn PNGs in both Q8 and Q4 modes; visually matches the prompt (snowy forest, sunrise) |
 
 Known gaps:
