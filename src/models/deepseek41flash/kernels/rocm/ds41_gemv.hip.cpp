@@ -1735,6 +1735,10 @@ extern "C" int ds41_v41_quantize_markov_q4(const uint16_t* w2_f16,
                                            uint32_t vocab) {
   if (!w2_f16 || !dst_qs || !dst_scales || vocab == 0)
     return 1;
+  // A stale launch error from an earlier operation on this thread must not
+  // be attributed to this kernel (measured: the upload path's first chunk
+  // inherited an unrelated invalid-argument error).
+  (void)hipGetLastError();
   quantize_markov_q4_kernel<<<(vocab + 7) / 8, 256>>>(
       reinterpret_cast<const _Float16*>(w2_f16), dst_qs, dst_scales, vocab);
   const hipError_t err = hipGetLastError();

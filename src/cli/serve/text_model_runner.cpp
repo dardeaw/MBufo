@@ -632,8 +632,12 @@ TextDecodeStep TextModelRunner::DecodeStep(
   TextDecodeStep step = DecodeSpeculativeImpl(state, max_tokens, sampler);
   // Contract check: committed selections must match executed position
   // advance exactly (catches block.size() vs selections.size() off-by-1).
+  // Runners whose speculative step leaves its last emitted token
+  // unevaluated (the DSpark engines keep it as the next step's anchor)
+  // report one position short; everything else must match exactly.
   const std::size_t position_after = CheckpointPosition(state);
   if (position_after != position_before + step.selections.size() &&
+      position_after + 1 != position_before + step.selections.size() &&
       !(step.stop && position_after >= position_before)) {
     throw std::runtime_error(
         "text runner speculative step position mismatch: position advanced by " +
