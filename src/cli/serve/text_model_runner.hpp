@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,6 +19,7 @@
 #include "src/cache/adapter.hpp"
 #include "src/cache/ledger.hpp"
 #include "src/cli/serve/continuation_cache.hpp"
+#include "src/core/hip/expert_stream/store.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
@@ -193,7 +195,44 @@ struct TextRunnerResourceClaim {
   /// retained_snapshot_capacity_bytes is also the ceiling.
   std::optional<std::size_t> retained_snapshot_ceiling_bytes;
   bool requires_device_runtime_lock{false};
+  /// Experimental: a runner that streams mixture-of-experts weights through
+  /// `expert_stream::Store` lets serving size its expert cache together with
+  /// the prompt cache. Once the sessions and the prompt cache's backing exist,
+  /// serving grants the store what it holds plus the host memory available,
+  /// less `headroom_bytes` and the prompt-cache budget still to commit, and
+  /// calls `Store::Fit` with it.
+  struct ExpertCacheClaim {
+    /// The store to size; it must outlive the runner's sessions. Null: the
+    /// runner does not stream experts and the other fields are ignored.
+    mbufo::expert_stream::Store* store{nullptr};
+    /// Host memory left free after the expert cache: buffers the first prompt
+    /// still allocates, transient prefill peaks and margin against swap.
+    std::size_t headroom_bytes{0};
+    /// The automatic RAM prompt-cache budget per session while experts stream:
+    /// it bounds `retained_snapshot_capacity_bytes` times the sessions. An
+    /// explicit --cache-ram-bytes replaces it. Missing keeps the automatic
+    /// budget as without streaming.
+    std::optional<std::size_t> prompt_cache_share_per_session_bytes;
+  };
+  /// Declared last so positional initializers keep their meaning.
+  ExpertCacheClaim expert_cache{};
 };
+
+/// The automatic RAM prompt-cache budget the claim allows for `sessions`:
+/// `retained_snapshot_capacity_bytes`, bounded by the expert-cache claim's
+/// share per session when it streams experts.
+[[nodiscard]] inline std::size_t AutomaticRetainedBytes(
+    const TextRunnerResourceClaim& claim, std::size_t sessions) {
+  const auto measured = claim.retained_snapshot_capacity_bytes.value_or(0);
+  const auto& experts = claim.expert_cache;
+  if (!experts.store || !experts.prompt_cache_share_per_session_bytes)
+    return measured;
+  const auto share = *experts.prompt_cache_share_per_session_bytes;
+  const auto most = std::numeric_limits<std::size_t>::max();
+  const auto total =
+      sessions && share > most / sessions ? most : share * sessions;
+  return std::min(measured, total);
+}
 
 struct TextRunnerMeasuredResources {
   std::optional<std::size_t> per_request_state_bytes;
@@ -266,6 +305,16 @@ public:
       const noexcept {
     return prefill_lookahead_;
   }
+  /// The whole prompt's token count during a prefill step, 0 outside one. A
+  /// step's prompt ends at its own frontier, which may be a cache boundary
+  /// short of this. A caller driving the runner outside the serve cache
+  /// leaves it 0; treat 0 as the step's own prompt end.
+  void SetPrefillPromptEnd(std::size_t tokens) noexcept {
+    prefill_prompt_end_ = tokens;
+  }
+  [[nodiscard]] std::size_t prefill_prompt_end() const noexcept {
+    return prefill_prompt_end_;
+  }
 
   /// Installs a request-scoped cancellation check for model calls that can
   /// yield internally. Implementations that only yield between work units may
@@ -297,6 +346,7 @@ public:
 private:
   bool stop_at_eos_{true};
   std::span<const TextRunnerToken> prefill_lookahead_;
+  std::size_t prefill_prompt_end_{};
   std::size_t prefill_yield_groups_{1};
   std::function<void()> prefill_yield_;
 };
@@ -504,6 +554,17 @@ public:
   [[nodiscard]] virtual bool HasDecodeFrontier(const TextRunnerState&) const {
     return true;
   }
+  /// Whether the state, live or restored, continues a prompt of
+  /// `prompt_tokens`. A model that skips work on rows far from the prompt's
+  /// end may keep only what longer prompts need; the cache serves a refused
+  /// prompt from a shallower boundary.
+  [[nodiscard]] virtual bool CanContinue(const TextRunnerState&,
+                                         std::size_t /*prompt_tokens*/) const {
+    return true;
+  }
+  /// Called when the pool goes idle: release transient per-prompt resources
+  /// (for example wide prefill rows) so memory returns to caches.
+  virtual void Idle() const {}
 
   /// Optional first-token preview without advancing model state. The caller
   /// supplies a copy of the sampler; normal decoding must reproduce the token.

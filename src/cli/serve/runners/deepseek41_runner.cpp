@@ -37,6 +37,7 @@
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
+#include "src/core/platform/os_info.hpp"
 #include "src/core/pooling_norm.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/qwen/chat_template.hpp"
@@ -56,6 +57,7 @@
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/bge_m3/engine.hpp"
 #include "src/models/bge_reranker/engine.hpp"
+#include "src/models/deepseek41flash/continuation_adapter.hpp"
 #include "src/models/deepseek41flash/dspark_sampler.hpp"
 #include "src/models/deepseek41flash/engine.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
@@ -85,6 +87,39 @@ namespace {
 #if defined(ENGINE_ENABLE_HIP)
 constexpr std::string_view kDeepSeek41StateAbi =
     "deepseek41flash-gfx1151-state-v1";
+
+// The memory left to a streamed model's expert cache depends on the RAM cache,
+// so its automatic budget is room for checkpoints of a whole context: one per
+// session, or one in all with a disk cache, from which conversations evicted
+// from RAM restore in milliseconds.
+// The budget is at least this much in all. One checkpoint per session leaves
+// a single session nothing to branch from: the conversation's frontier evicts
+// the checkpoint a rewritten reply or a side request would restore, and the
+// whole history prefills again. With a disk cache, serving also charges the
+// disk checkpoints' token lists to the RAM cache's metadata, about a tenth of
+// the budget, and they grow with the conversations on disk.
+constexpr std::size_t kRamFloorBytes = std::size_t{1} << 30;
+// Free memory the expert cache leaves once serving sizes it after the
+// sessions: buffers the first prompt still allocates (~0.8 GiB measured at 1,
+// 2 and 4 sessions upstream), transient prefill peaks (~0.3-0.6 GiB) and
+// margin against swap.
+constexpr std::size_t kExpertHeadroomBytes = std::size_t{2} << 30;
+// Free memory a wide prefill keeps beside its rows and the expert store's
+// floor: the routed kernels' per-pass temporaries, which double with the
+// batch, and the dense kernels' scratch growing to the wide batch.
+constexpr std::uint64_t kWidePrefillMarginBytes = std::uint64_t{512} << 20;
+// Prompt-cache transfer streams besides each session's own: one capture or
+// restore batch leases at most this many. The generic default of 64 holds
+// about 0.4 GiB more GPU memory, which streamed builds lose from the expert
+// cache.
+constexpr std::size_t kBatchTransferStreams = 16;
+
+// The RAM cache's host limit. The automatic budget, half the RAM still
+// available, may use the fixed reserve; it shrinks as the backing commits,
+// so the host keeps at least as much as the cache takes.
+std::size_t DeepSeek41CacheCeilingBytes() {
+  return std::max(HostSnapshotCeilingBytes(), HostSnapshotBudgetBytes());
+}
 constexpr std::uint32_t kQwenComponentPayloadVersion = 2;
 constexpr std::size_t kQwenMaxResumeTokens = 9;
 
@@ -152,6 +187,21 @@ std::vector<std::uint8_t> DeepSeek41CompatibilityIdentity(
   return {canonical.begin(), canonical.end()};
 }
 
+// Without file fingerprints the loaded model is the identity; it is valid only
+// inside this process, so it can never match a durable cache.
+std::vector<std::uint8_t> DeepSeek41ProcessIdentity(
+    const void* model, std::uint32_t max_context, bool use_dspark,
+    std::uint32_t max_draft_tokens) {
+  std::ostringstream identity;
+  identity << "schema=mbufo-process-text-continuation-v1\n"
+           << "model_instance=" << model << '\n'
+           << "context_tokens=" << max_context << '\n'
+           << "dspark=" << use_dspark << '\n'
+           << "draft_max_tokens=" << max_draft_tokens << '\n';
+  const std::string canonical = identity.str();
+  return {canonical.begin(), canonical.end()};
+}
+
 std::vector<TextRunnerToken> DeepSeek41RunnerTokens(
     std::span<const int> tokens) {
   std::vector<TextRunnerToken> converted;
@@ -193,28 +243,147 @@ std::string_view ChatRoleName(tokenization::ChatRole role) {
   return "user";
 }
 
+// The wide prefill rows of one long prompt. One session holds them at a
+// time; they are released when its prompt ends, fails or its request ends,
+// and at idle. A session whose acquire failed does not retry, and so does not
+// release more of the expert cache, until its prompt ends.
+class DeepSeek41WidePrefill {
+public:
+  explicit DeepSeek41WidePrefill(
+      std::shared_ptr<models::deepseek41flash::Model> model)
+      : model_(std::move(model)) {}
+
+  // Makes room for the wide rows in the expert cache and maps them. Without
+  // room or a mapping the prompt keeps the default batch.
+  void Acquire(models::deepseek41flash::Session& session,
+               std::size_t remaining) {
+    const std::lock_guard lock(mutex_);
+    auto* store = model_->ExpertStore();
+    const std::uint64_t bytes = session.WideScratchBytes();
+    if (owner_ || refused_ == &session || !bytes)
+      return;
+    const auto start = std::chrono::steady_clock::now();
+    const std::uint64_t need =
+        bytes + (store ? store->FloorBytes() : 0) + kWidePrefillMarginBytes;
+    const std::uint64_t available = platform::AvailableMemoryBytes();
+    const std::uint64_t released =
+        store && available < need ? store->Release(need - available) : 0;
+    const bool held = store && available < need;
+    const auto mapping = std::chrono::steady_clock::now();
+    const std::uint64_t after = platform::AvailableMemoryBytes();
+    const bool mapped = after >= need && session.MapWideScratch();
+    const auto end = std::chrono::steady_clock::now();
+    const auto ms = [](auto from, auto to) {
+      return std::to_string(
+          std::chrono::duration<double, std::milli>(to - from).count());
+    };
+    if (!mapped && held)
+      (void)store->Restore();
+    owner_ = mapped ? &session : nullptr;
+    refused_ = mapped ? nullptr : &session;
+    store_held_ = mapped && held;
+    Logger::Info(
+        "prefill",
+        std::string("event=wide_prefill_acquire mapped=") +
+            (mapped ? "1" : "0") +
+            " remaining_tokens=" + std::to_string(remaining) +
+            " wide_bytes=" + std::to_string(bytes) +
+            " released_bytes=" + std::to_string(released) +
+            " release_ms=" + ms(start, mapping) + " map_ms=" + ms(mapping, end) +
+            " available_before_bytes=" + std::to_string(available) +
+            " available_after_release_bytes=" + std::to_string(after));
+  }
+
+  // Ends `session`'s prompt: releases the rows if it holds them.
+  void End(const models::deepseek41flash::Session& session) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (refused_ == &session)
+      refused_ = nullptr;
+    if (owner_ == &session)
+      ReleaseLocked();
+  }
+
+  // Releases the rows whoever holds them.
+  void Idle() noexcept {
+    const std::lock_guard lock(mutex_);
+    refused_ = nullptr;
+    if (owner_)
+      ReleaseLocked();
+  }
+
+private:
+  // Unmaps the wide rows and lets the expert cache grow back.
+  // Runs on request teardown, so it never throws.
+  void ReleaseLocked() noexcept {
+    const bool store_held = store_held_;
+    owner_ = nullptr;
+    store_held_ = false;
+    try {
+      const auto start = std::chrono::steady_clock::now();
+      model_->ReleaseWideScratch();
+      const auto unmapped = std::chrono::steady_clock::now();
+      std::uint64_t raised = 0;
+      if (auto* store = model_->ExpertStore(); store && store_held)
+        raised = store->Restore();
+      Logger::Info(
+          "prefill",
+          "event=wide_prefill_release unmap_ms=" +
+              std::to_string(
+                  std::chrono::duration<double, std::milli>(unmapped - start)
+                      .count()) +
+              " restored_bytes=" + std::to_string(raised));
+    } catch (...) {
+    }
+  }
+
+  std::shared_ptr<models::deepseek41flash::Model> model_;
+  std::mutex mutex_;
+  const models::deepseek41flash::Session* owner_{};
+  const models::deepseek41flash::Session* refused_{};
+  bool store_held_{false};
+};
+
 class DeepSeek41TextRunnerState final : public TextRunnerState {
 public:
+  // Component-cache path: the session lives in the adapter slot.
+  DeepSeek41TextRunnerState(models::deepseek41flash::Session& session,
+                            cache::Adapter& adapter, cache::Slot& slot,
+                            std::shared_ptr<DeepSeek41WidePrefill> wide)
+      : session_(&session),
+        adapter_(&adapter),
+        slot_(&slot),
+        wide_(std::move(wide)) {}
+
+  // Native snapshot path (legacy pool only).
   DeepSeek41TextRunnerState(
       const std::shared_ptr<models::deepseek41flash::Model>& model,
       std::uint32_t max_context, bool use_dspark) {
     std::string error;
-    session_ = model->CreateSession(
+    owned_session_ = model->CreateSession(
         use_dspark ? mbufo::core::SessionMode::kSpeculative
                    : mbufo::core::SessionMode::kAutoregressive,
         max_context, &error);
-    if (session_ == nullptr) {
+    if (owned_session_ == nullptr) {
       throw std::runtime_error("Failed to create DeepSeek session: " + error);
     }
+    session_ = owned_session_.get();
   }
 
   void SetCancellationCheck(const CancellationCheck& is_cancelled) override {
     session_->SetCancellationCheck(is_cancelled);
+    if (wide_ && !is_cancelled)
+      wide_->End(*session_);
   }
 
   void Invalidate() noexcept override {
     session_->SetCancellationCheck({});
-    session_->Invalidate();
+    if (wide_)
+      wide_->End(*session_);
+    if (slot_ != nullptr) {
+      (void)adapter_->Invalidate(*slot_);
+    } else {
+      session_->Invalidate();
+    }
     position_ = 0;
   }
 
@@ -238,7 +407,11 @@ public:
   void set_position(std::size_t position) noexcept { position_ = position; }
 
 private:
-  std::unique_ptr<models::deepseek41flash::Session> session_;
+  std::unique_ptr<models::deepseek41flash::Session> owned_session_;
+  models::deepseek41flash::Session* session_{};
+  cache::Adapter* adapter_{};
+  cache::Slot* slot_{};
+  std::shared_ptr<DeepSeek41WidePrefill> wide_;
   std::size_t position_{0};
 };
 
@@ -299,11 +472,16 @@ public:
                        std::uint32_t max_context, bool use_dspark,
                        std::uint32_t max_draft_tokens,
                        std::string artifact_fingerprint = {},
-                       std::string support_fingerprint = {})
+                       std::string support_fingerprint = {},
+                       std::size_t ram_share_bytes = 0,
+                       std::size_t sessions = 1)
       : model_(std::move(model)),
+        wide_(std::make_shared<DeepSeek41WidePrefill>(model_)),
         max_context_(max_context),
         use_dspark_(use_dspark),
-        max_draft_tokens_(std::max(max_draft_tokens, 1u)) {
+        max_draft_tokens_(std::max(max_draft_tokens, 1u)),
+        ram_share_bytes_(ram_share_bytes),
+        sessions_(sessions) {
     if (!artifact_fingerprint.empty()) {
       if (use_dspark_ && !IsSha256Hex(support_fingerprint)) {
         throw std::invalid_argument(
@@ -316,8 +494,55 @@ public:
               max_draft_tokens_),
           .payload_version = 1u,
       };
+      component_identity_ = persistence_->compatibility_identity;
+    } else {
+      component_identity_ = DeepSeek41ProcessIdentity(
+          model_.get(), max_context_, use_dspark_, max_draft_tokens_);
     }
   }
+
+  [[nodiscard]] bool UsesComponentCache() const override { return true; }
+
+  [[nodiscard]] std::unique_ptr<ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t ram) const override {
+    (void)ram;
+    auto adapter =
+        std::make_unique<models::deepseek41flash::ContinuationAdapter>(
+            model_, max_context_, component_identity_, use_dspark_);
+    auto resources = CreateHipComponentCacheResources(std::move(adapter),
+                                                      ledger);
+    // One transfer batch leases at most kBatchTransferStreams streams
+    // besides each session's own; the generic default holds more GPU memory
+    // than a streamed build can spare from the expert cache.
+    (void)kBatchTransferStreams;
+    (void)sessions_;
+    return resources;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& deepseek =
+        dynamic_cast<models::deepseek41flash::ContinuationAdapter&>(adapter);
+    return std::make_unique<DeepSeek41TextRunnerState>(
+        deepseek.GetSession(slot), adapter, slot, wide_);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    auto& deepseek = RequireDeepSeek41State(state);
+    if (deepseek.session().Position() != static_cast<int>(position)) {
+      throw std::logic_error("DeepSeek component state position differs");
+    }
+    deepseek.set_position(position);
+  }
+
+  [[nodiscard]] bool CanContinue(const TextRunnerState& state,
+                                 std::size_t prompt_tokens) const override {
+    return RequireDeepSeek41State(state).session().CanContinue(prompt_tokens);
+  }
+
+  void Idle() const override { wide_->Idle(); }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     const bool dspark = use_dspark_;
@@ -348,14 +573,23 @@ public:
     if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
       capacity = free_bytes;
     }
+    // Serving sizes a streamed expert cache after the sessions and the
+    // prompt cache, whose automatic budget is the share per session.
+    TextRunnerResourceClaim::ExpertCacheClaim experts{};
+    if (auto* store = model_->ExpertStore()) {
+      experts.store = store;
+      experts.headroom_bytes = kExpertHeadroomBytes;
+      experts.prompt_cache_share_per_session_bytes = ram_share_bytes_;
+    }
     return {
         .resident_weights_bytes = std::nullopt,
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = std::nullopt,
         .temporary_scratch_bytes = std::nullopt,
         .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
-        .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
+        .retained_snapshot_ceiling_bytes = DeepSeek41CacheCeilingBytes(),
         .requires_device_runtime_lock = true,
+        .expert_cache = experts,
     };
   }
 
@@ -563,8 +797,8 @@ public:
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    return std::make_unique<DeepSeek41TextRunnerState>(model_, max_context_,
-                                                       use_dspark_);
+    throw std::logic_error(
+        "DeepSeek execution slots are owned by the component cache");
   }
 
   void PreparePrefixReuse(
@@ -589,17 +823,56 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("DeepSeek prefill has no remaining input");
     }
+    // A prompt prefilled from its start is a new request, like one that
+    // reuses a prefix (PreparePrefixReuse): its draft policy starts afresh.
+    if (offset == 0) {
+      deepseek.session().BeginRequest();
+    }
 
+    // A long prompt that runs alone takes wider passes: the expert cache
+    // gives back the memory of their rows for the prompt (WidePrefill).
+    // `prompt` ends at the next capture; the whole prompt ends here.
+    const std::size_t whole_end =
+        std::max(prompt.size(), state.prefill_prompt_end());
+    if (max_input_tokens > model_->PrefillBatch() &&
+        deepseek.session().WantsWidePrefill(whole_end - offset)) {
+      wide_->Acquire(deepseek.session(), whole_end - offset);
+    }
+    // A prompt that fails ends here, as one that reaches its end.
+    struct EndOnThrow {
+      DeepSeek41WidePrefill& wide;
+      const models::deepseek41flash::Session& session;
+      int exceptions = std::uncaught_exceptions();
+      ~EndOnThrow() {
+        if (std::uncaught_exceptions() > exceptions)
+          wide.End(session);
+      }
+    } end_on_throw{*wide_, deepseek.session()};
     const std::size_t consumed =
         std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
                                deepseek.session().PrefillCapacity()});
     const std::size_t next_position = offset + consumed;
     const auto prefix = DeepSeekEngineTokens(prompt.first(next_position));
+    // The next step's tokens, whose Engram rows this step reads ahead. A step
+    // ending at a cache frontier continues into the host's lookahead.
+    const auto rest = next_position == prompt.size()
+                          ? state.prefill_lookahead()
+                          : prompt.subspan(next_position);
+    const std::size_t after_size = std::min<std::size_t>(
+        {rest.size(), max_input_tokens, deepseek.session().PrefillCapacity()});
+    const auto after = DeepSeekEngineTokens(rest.first(after_size));
     std::string error;
-    if (!deepseek.session().Sync(prefix, &error)) {
+    // The decoder layers run over the whole prompt's last tokens only, also
+    // when this step ends at a cache boundary: a capture there continues only
+    // prompts whose replay starts within the rows it holds (CanContinue).
+    if (!deepseek.session().Sync(prefix, &error, whole_end, {}, after)) {
+      deepseek.set_position(0);
       throw std::runtime_error("DeepSeek prefill failed: " + error);
     }
     deepseek.set_position(next_position);
+    if (next_position >= whole_end) {
+      wide_->End(deepseek.session());
+    }
     return {
         .consumed_tokens = consumed,
         .decode_ready = next_position == prompt.size(),
@@ -611,7 +884,12 @@ public:
     auto& deepseek = RequireDeepSeek41State(state);
     if (deepseek.position() >= max_context_)
       return {.stop = true, .piece = {}};
+    // A speculative step's last token may be unevaluated.
     std::string error;
+    if (!deepseek.session().EvaluatePending(&error)) {
+      throw std::runtime_error("DeepSeek decode failed: " + error);
+    }
+    deepseek.set_position(deepseek.session().Position());
     std::vector<float> logits = deepseek.session().CopyLogits(&error);
     if (logits.empty()) {
       throw std::runtime_error("DeepSeek token selection failed: " + error);
@@ -717,6 +995,10 @@ public:
         stats_after.support_drafted - stats_before.support_drafted;
     step.draft_accepted_tokens =
         stats_after.support_accepted - stats_before.support_accepted;
+    step.lookup_tokens =
+        stats_after.lookup_copied - stats_before.lookup_copied;
+    step.lookup_accepted_tokens =
+        stats_after.lookup_accepted - stats_before.lookup_accepted;
     return step;
   }
 
@@ -828,6 +1110,10 @@ public:
           stats_after.support_drafted - stats_before[index].support_drafted;
       step.draft_accepted_tokens =
           stats_after.support_accepted - stats_before[index].support_accepted;
+      step.lookup_tokens =
+          stats_after.lookup_copied - stats_before[index].lookup_copied;
+      step.lookup_accepted_tokens =
+          stats_after.lookup_accepted - stats_before[index].lookup_accepted;
     }
     return steps;
   }
@@ -986,9 +1272,13 @@ public:
 
 private:
   std::shared_ptr<models::deepseek41flash::Model> model_;
+  std::shared_ptr<DeepSeek41WidePrefill> wide_;
   std::uint32_t max_context_;
   bool use_dspark_;
   std::uint32_t max_draft_tokens_;
+  std::size_t ram_share_bytes_;
+  std::size_t sessions_;
+  cache::Identity component_identity_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
 };
 
@@ -1039,10 +1329,12 @@ bool FingerprintArtifactFile(std::string_view label,
 std::shared_ptr<TextModelRunner> MakeDeepSeek41Runner(
     std::shared_ptr<models::deepseek41flash::Model> model,
     std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
-    std::string artifact_fingerprint, std::string support_fingerprint) {
+    std::string artifact_fingerprint, std::string support_fingerprint,
+    std::size_t ram_share_bytes, std::size_t sessions) {
   return std::make_shared<DeepSeek41TextRunner>(
       std::move(model), max_context, use_dspark, max_draft_tokens,
-      std::move(artifact_fingerprint), std::move(support_fingerprint));
+      std::move(artifact_fingerprint), std::move(support_fingerprint),
+      ram_share_bytes, sessions);
 }
 
 #endif

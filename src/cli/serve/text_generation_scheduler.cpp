@@ -2560,6 +2560,7 @@ struct TextGenerationScheduler::Impl {
             if (woken || wake())
               break;
             try {
+              runner_pool->runner().Idle();
               if (runner_pool->runner().PollDevice() ==
                   TextModelRunner::DeviceProbeStatus::kLost)
                 MarkDeviceLost("idle device probe failed");

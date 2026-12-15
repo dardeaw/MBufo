@@ -209,7 +209,18 @@ MapResult MapClassPages(int device, ClassRange& range, uint64_t bytes,
   hipMemAccessDesc access{};
   access.location = prop.location;
   access.flags = hipMemAccessFlagsProtReadWrite;
-  if (offset != bytes || hipMemSetAccess(at, bytes, &access, 1) != hipSuccess) {
+  // gfx1151's driver rejects a lone grant for a later segment of an
+  // already-granted range for some segment sizes (probed: create/map
+  // succeed, SetAccess on the new segment alone returns invalid argument,
+  // while one grant over the whole mapped prefix always succeeds).
+  // Grant the prefix [range.base, at + bytes) in one call; re-granting
+  // pages that already hold access is harmless.
+  const bool granted = offset == bytes &&
+                       hipMemSetAccess(range.base, range.mapped + bytes,
+                                       &access, 1) == hipSuccess;
+  if (!granted)
+    (void)hipGetLastError();
+  if (!granted) {
     UnmapPages(at, offset, pages.data(), pages.size());
     return MapResult::kRefused;
   }

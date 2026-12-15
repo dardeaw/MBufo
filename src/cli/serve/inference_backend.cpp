@@ -59,6 +59,7 @@
 #include "src/models/llama/engine.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/deepseek41flash/continuation_adapter.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -1567,11 +1568,41 @@ bool InferenceBackend::load(
     new_state->sampling_defaults.model =
         sampling::TextModelPreset::kDeepSeekV4Flash;
     new_state->sampling_defaults.supplied = {};
+    // The prompt-cache share per session for a streamed expert cache:
+    // room for a whole-context checkpoint per session (one in all with a
+    // disk cache), at least 1 GiB in all. Serving bounds the automatic RAM
+    // prompt-cache budget by it times the sessions, and sizes the expert
+    // cache from what remains.
+    std::size_t ram_share = 0;
+    if (model->StreamsExperts()) {
+      const auto checkpoint =
+          models::deepseek41flash::ContinuationAdapter::
+              FullContextBackingBytes(
+                  max_context, use_dspark,
+                  static_cast<std::size_t>(model->VocabSize()));
+      const bool disk_cache = DiskCacheEnabled(disk_cache_config);
+      const auto most = std::numeric_limits<std::size_t>::max();
+      const auto per_session =
+          checkpoint > most / session_count ? most : checkpoint * session_count;
+      const auto total =
+          std::max(disk_cache ? checkpoint : per_session,
+                   std::size_t{1} << 30);
+      ram_share = total / session_count + (total % session_count != 0);
+      Logger::Info(
+          "cache", "deepseek41 prompt-cache share per session: " +
+                       std::to_string(ram_share) + " bytes (" +
+                       std::to_string(checkpoint) + " for a " +
+                       std::to_string(max_context) + "-token checkpoint, " +
+                       (disk_cache ? "one in all with the disk cache"
+                                   : "one per session") +
+                       ", at least 1 GiB in all" + ")");
+    }
     auto runner = MakeDeepSeek41Runner(
         std::move(model), max_context, use_dspark,
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
-        disk_cache_config.draft_model_artifact_fingerprint);
+        disk_cache_config.draft_model_artifact_fingerprint, ram_share,
+        session_count);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;

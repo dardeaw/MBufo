@@ -46,6 +46,7 @@ target_link_libraries(mbufo_deepseek41flash_mmq PUBLIC
 # changes rounding, and outputs must stay bit-identical.
 add_library(mbufo_deepseek41flash STATIC
   chat_template.cpp
+  continuation_adapter.cpp
   engine.cpp
   tool_calls.cpp
   ${DEEPSEEK41FLASH_RUNTIME_DIR}/expert_store.cpp

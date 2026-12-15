@@ -18,6 +18,7 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/platform/os_info.hpp"
 
 namespace mbufo::server {
 namespace {
@@ -211,10 +212,67 @@ struct ComponentTextCache::Impl {
   std::size_t budget{};
   cache::ResourceCharge metadata;
 
+  // The bytes of backing committed when the first capture may arrive. The
+  // factory pre-commits this much; the rest commits on demand.
+  static constexpr std::size_t kPreparedBackingBytes = std::size_t{2} << 30;
+
+  void FitExpertCache(const TextRunnerResourceClaim::ExpertCacheClaim& claim,
+                      std::size_t backing_bytes) const {
+    if (!claim.store)
+      return;
+#if defined(ENGINE_ENABLE_HIP)
+    // Commit the whole budget before the grant. Where registered pages are
+    // charged to the device heap, later growth must also leave the heap's
+    // dispatch reserve, which the filled expert cache does not leave: a
+    // budget kept back for that growth would stay unused by either cache.
+    const bool whole = resources->commit_backing && resources->prepare_capture &&
+                       backing_bytes > kPreparedBackingBytes;
+    if (whole) {
+      resources->prepare_capture(backing_bytes);
+      if (resources->await_capture)
+        resources->await_capture();
+    }
+    std::size_t prepared = 0;
+    if (whole)
+      prepared = backing_bytes;
+    else if (resources->commit_backing)
+      prepared = std::min(backing_bytes, kPreparedBackingBytes);
+    const std::uint64_t pending = backing_bytes - prepared;
+    const std::uint64_t committed = resources->committed_backing_bytes
+                                        ? resources->committed_backing_bytes()
+                                        : prepared;
+    const std::uint64_t cached = claim.store->GetStats().cache_bytes;
+    const std::uint64_t available = platform::AvailableMemoryBytes();
+    const std::uint64_t keep = claim.headroom_bytes + pending;
+    const std::uint64_t grant =
+        available > keep ? cached + (available - keep)
+                         : cached - std::min(cached, keep - available);
+    Logger::Info(
+        "cache",
+        "schema=component-cache-v1 event=expert_cache_grant "
+        "cached_bytes=" +
+            std::to_string(cached) +
+            " available_bytes=" + std::to_string(available) +
+            " headroom_bytes=" + std::to_string(claim.headroom_bytes) +
+            " prompt_cache_budget_bytes=" + std::to_string(budget) +
+            " prompt_cache_committed_bytes=" + std::to_string(committed) +
+            " prompt_cache_pending_bytes=" + std::to_string(pending) +
+            " grant_bytes=" + std::to_string(grant));
+    if (!claim.store->Fit(grant))
+      Logger::Warn("cache",
+                   "schema=component-cache-v1 event=expert_cache_fit_failed "
+                   "grant_bytes=" +
+                       std::to_string(grant));
+#else
+    (void)backing_bytes;
+#endif
+  }
+
   Impl(std::shared_ptr<TextModelRunner> runner, std::size_t count,
        std::size_t ram, std::size_t slot_ceiling,
        const std::optional<TextRunnerDiskCacheOptions>& options,
-       bool automatic_ram)
+       bool automatic_ram,
+       TextRunnerResourceClaim::ExpertCacheClaim experts = {})
       : runner(std::move(runner)),
         // Disk transfers lease one fixed pinned staging buffer. Its size does
         // not change restore or write speed (#562), and a larger one only
@@ -313,6 +371,7 @@ struct ComponentTextCache::Impl {
       ledger.ConstrainLimits({ram + staging, ram, staging, ram});
     }
     budget = ram;
+    FitExpertCache(experts, ram);
     if (options) {
       catalog = std::make_unique<cache::DiskCatalog>(ledger, *disk, index);
       for (const auto& durable : disk->Entries()) {
@@ -937,10 +996,10 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
 ComponentTextCache::ComponentTextCache(
     std::shared_ptr<TextModelRunner> runner, std::size_t count, std::size_t ram,
     const std::optional<TextRunnerDiskCacheOptions>& disk, bool automatic_ram,
-    std::size_t ceiling)
+    std::size_t ceiling, TextRunnerResourceClaim::ExpertCacheClaim experts)
     : impl_(std::make_unique<Impl>(std::move(runner), count, ram,
                                    std::max(ram, ceiling), disk,
-                                   automatic_ram)) {}
+                                   automatic_ram, std::move(experts))) {}
 ComponentTextCache::~ComponentTextCache() = default;
 std::size_t ComponentTextCache::capacity() const noexcept {
   return impl_->entries.size();
@@ -1103,8 +1162,9 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     // A frontier captured between prefill passes cannot select the next token
     // of a prompt that ends there; serve that prompt from a shallower boundary.
     const auto decodable = [&](std::size_t boundary) {
-      return boundary < prompt.size() ||
-             impl_->runner->HasDecodeFrontier(*request.state);
+      return (boundary < prompt.size() ||
+              impl_->runner->HasDecodeFrontier(*request.state)) &&
+             impl_->runner->CanContinue(*request.state, prompt.size());
     };
     if (live && !decodable(found.selected->boundary)) {
       live.reset();

@@ -1018,6 +1018,17 @@ std::unique_ptr<ComponentCacheResources> CreateHipComponentCacheResources(
     // Short turns need a smaller reserve for private states and row tails.
     backing->pool->GrowAhead((tokens >= 512 ? 2ULL : 1ULL) << 30);
   };
+  result->prepare_capture = [backing](std::size_t bytes) {
+    if (backing->pool)
+      backing->pool->GrowAhead(bytes);
+  };
+  result->await_capture = [backing] {
+    if (backing->pool)
+      backing->pool->WaitForGrowth();
+  };
+  result->committed_backing_bytes = [backing] {
+    return backing->pool ? backing->pool->CommittedBytes() : std::size_t{0};
+  };
   result->can_capture = [backing](auto payloads) {
     return backing->pool->CanFit(payloads);
   };

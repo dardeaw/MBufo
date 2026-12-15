@@ -763,7 +763,7 @@ struct TextRunnerPool::Impl {
     if (validated.runner->UsesComponentCache()) {
       const auto resources = validated.runner->ResourceClaim();
       const auto automatic =
-          resources.retained_snapshot_capacity_bytes.value_or(0);
+          AutomaticRetainedBytes(resources, state_count);
       const auto ceiling =
           resources.retained_snapshot_ceiling_bytes.value_or(automatic);
       const auto requested =
@@ -780,7 +780,8 @@ struct TextRunnerPool::Impl {
       // usage.
       component_cache = std::make_unique<ComponentTextCache>(
           validated.runner, state_count, std::min(requested, ceiling),
-          disk_cache_options, !ram_cache_options.capacity_bytes, ceiling);
+          disk_cache_options, !ram_cache_options.capacity_bytes, ceiling,
+          resources.expert_cache);
       if (disk_cache_options) {
         shared_prefix_min_tokens = disk_cache_options->shared_prefix_min_tokens;
         shared_prefix_max_boundaries =
@@ -1762,10 +1763,14 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     lookahead_end = std::min(lookahead_end, snapshot_position);
   struct ClearLookahead {
     TextRunnerState& state;
-    ~ClearLookahead() { state.SetPrefillLookahead({}); }
+    ~ClearLookahead() {
+      state.SetPrefillLookahead({});
+      state.SetPrefillPromptEnd(0);
+    }
   } clear_lookahead{state};
   state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl_->prompt)
                                 .subspan(frontier, lookahead_end - frontier));
+  state.SetPrefillPromptEnd(impl_->prompt.size());
   auto step =
       in_pass ? impl_->runner->PrefillThrough(
                     state, model_prompt, impl_->prefill_offset,
@@ -1964,10 +1969,14 @@ std::optional<TextPrefillStep> TextRunnerPool::Request::PrefillWithCoworkers(
     lookahead_end = std::min(lookahead_end, snapshot_position);
   struct ClearLookahead {
     TextRunnerState& state;
-    ~ClearLookahead() { state.SetPrefillLookahead({}); }
+    ~ClearLookahead() {
+      state.SetPrefillLookahead({});
+      state.SetPrefillPromptEnd(0);
+    }
   } clear_lookahead{state};
   state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl_->prompt)
                                 .subspan(frontier, lookahead_end - frontier));
+  state.SetPrefillPromptEnd(impl_->prompt.size());
   impl_->state_reusable = false;
   for (auto* coworker : coworkers) {
     coworker->CapturePromptSnapshot();
@@ -2153,10 +2162,14 @@ std::optional<TextPrefillStep> TextRunnerPool::Request::PrefillWithDecoders(
     lookahead_end = std::min(lookahead_end, snapshot_position);
   struct ClearLookahead {
     TextRunnerState& state;
-    ~ClearLookahead() { state.SetPrefillLookahead({}); }
+    ~ClearLookahead() {
+      state.SetPrefillLookahead({});
+      state.SetPrefillPromptEnd(0);
+    }
   } clear_lookahead{state};
   state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl_->prompt)
                                 .subspan(frontier, lookahead_end - frontier));
+  state.SetPrefillPromptEnd(impl_->prompt.size());
 
   impl_->state_reusable = false;
   for (auto* decoder : decoders) {

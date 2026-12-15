@@ -11,6 +11,7 @@
 
 #include "src/cli/serve/component_cache_metrics.hpp"
 #include "src/cli/serve/continuation_cache.hpp"
+#include "src/cli/serve/text_model_runner.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
 
@@ -53,6 +54,14 @@ struct ComponentCacheResources {
   // Optional initialization step after slots allocate. The provider leaves
   // payload backing uncommitted until serving selects the post-slot budget.
   std::function<void(std::size_t)> commit_backing;
+  // Optional: commit up to approximately the bytes asked for of the budget
+  // now (the shared-prefix capture reserve), instead of on demand. Only a
+  // provider with a commit_backing pool sets this.
+  std::function<void(std::size_t)> prepare_capture;
+  // Optional: wait until a prepare_capture commit has landed.
+  std::function<void()> await_capture;
+  // Optional: backing bytes currently committed by the pool (0 if unset).
+  std::function<std::size_t()> committed_backing_bytes;
   // Optional host bytes the slots pinned and charged to the ledger as they
   // allocated. Serving charges them on top of the cache's budget, and adds
   // them back to the runner's claim, which measures the host after them.
@@ -110,10 +119,11 @@ public:
   // Slots allocate under the larger of ram_bytes and ceiling_bytes, so a
   // smaller budget does not refuse what they pin. The RAM limit then becomes
   // the budget plus those pins, within the host ceiling.
-  ComponentTextCache(std::shared_ptr<TextModelRunner>, std::size_t,
-                     std::size_t ram_bytes,
-                     const std::optional<TextRunnerDiskCacheOptions>&,
-                     bool automatic_ram = false, std::size_t ceiling_bytes = 0);
+  ComponentTextCache(
+      std::shared_ptr<TextModelRunner>, std::size_t, std::size_t ram_bytes,
+      const std::optional<TextRunnerDiskCacheOptions>&,
+      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
+      TextRunnerResourceClaim::ExpertCacheClaim experts = {});
   ~ComponentTextCache();
   [[nodiscard]] std::unique_ptr<Lease> Acquire(
       std::span<const ContinuationToken>,
