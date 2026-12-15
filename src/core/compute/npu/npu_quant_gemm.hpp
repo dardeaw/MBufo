@@ -311,6 +311,13 @@ private:
        {"q4_256x256_m128", 128, 9.2, 256, false, true},
        {"q4_256x256_m256", 256, 12.0, 256, false, true}}};
   bool EnsureWideBuffers(WideKernel& wk, std::string* error);
+  /// Allocates the stock-path A/B/C buffers for one phase on first use:
+  /// A slices flagged in `need`, B stage/C slots up to `batch`. Counts
+  /// only; run_phase owns the sizes. False leaves the engine usable on
+  /// the non-pipelined path (same fallback as the second buffer set).
+  bool EnsureStockBuffers(std::size_t dim, const bool* need,
+                          std::size_t n_slices, std::size_t batch,
+                          bool q8, std::string* error);
   std::unique_ptr<hrx::ext::bo> gemv_scratch_c_;
   bool gemv4_nb_ = false;  ///< nb1..nb3 instruction streams loaded (no padding to 4 blocks)
   std::string kernel_dir_;

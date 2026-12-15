@@ -586,36 +586,13 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       }
     }
   }
-  for (std::size_t i = 0; i < kMaxK1024Slices; ++i) {
-    a_bo_1024_[i] =
-        session_->AllocBo(kQuantGemmM * 1024u * sizeof(std::uint16_t), error);
-    if (!a_bo_1024_[i])
-      return false;
-  }
-  for (std::size_t i = 0; i < kMaxK256Slices; ++i) {
-    a_bo_256_[i] =
-        session_->AllocBo(kQuantGemmM * 256u * sizeof(std::uint16_t), error);
-    if (!a_bo_256_[i])
-      return false;
-  }
-  for (std::size_t i = 0; i < kBatch1024; ++i) {
-    b_q8_stage_1024_[i] = session_->AllocBo(kQ8Block1024Bytes, error);
-    b_q4_stage_1024_[i] = session_->AllocBo(kQ4Block1024Bytes, error);
-    c_bo_1024_[i] =
-        session_->AllocBo(kQuantGemmM * 1024u * sizeof(std::uint16_t), error);
-    if (!b_q8_stage_1024_[i] || !b_q4_stage_1024_[i] || !c_bo_1024_[i]) {
-      return false;
-    }
-  }
-  for (std::size_t i = 0; i < kBatch256; ++i) {
-    b_q8_stage_256_[i] = session_->AllocBo(kQ8Block256Bytes, error);
-    b_q4_stage_256_[i] = session_->AllocBo(kQ4Block256Bytes, error);
-    c_bo_256_[i] =
-        session_->AllocBo(kQuantGemmM * 256u * sizeof(std::uint16_t), error);
-    if (!b_q8_stage_256_[i] || !b_q4_stage_256_[i] || !c_bo_256_[i]) {
-      return false;
-    }
-  }
+  // Stock A/B/C staging buffers are allocated on first use (upstream
+  // #1800 shape): Gemm's run_phase only touches the slices marked in
+  // `need` and the first b_cnt stage slots, so eager allocation of every
+  // slice/batch slot (A 16+64, B/C 24+48 per format) wasted device memory
+  // for callers that never reach the stock path. The first set below is
+  // allocated by EnsureStockBuffers() from prep/submit; Init still fails
+  // fast only for kernels that cannot load at all.
 
   for (auto& wk : wide_) {
     if (!wk.loaded || wk.lazy)
@@ -625,6 +602,47 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
   }
 
   ready_ = true;
+  return true;
+}
+
+bool NpuQuantGemmEngine::EnsureStockBuffers(std::size_t dim, const bool* need,
+                                            std::size_t n_slices,
+                                            std::size_t batch, bool q8,
+                                            std::string* error) {
+  const std::size_t a_bytes =
+      kQuantGemmM * dim * sizeof(std::uint16_t);
+  const std::size_t c_bytes = a_bytes;
+  const std::size_t b_bytes =
+      dim == 1024u
+          ? (q8 ? kQ8Block1024Bytes : kQ4Block1024Bytes)
+          : (q8 ? kQ8Block256Bytes : kQ4Block256Bytes);
+  for (std::size_t ks = 0; ks < n_slices; ++ks) {
+    if (!need[ks])
+      continue;
+    auto& slot = dim == 1024u ? a_bo_1024_[ks] : a_bo_256_[ks];
+    if (slot)
+      continue;
+    slot = session_->AllocBo(a_bytes, error);
+    if (!slot)
+      return false;
+  }
+  const std::size_t nc = std::min(batch, dim == 1024u ? kBatch1024 : kBatch256);
+  for (std::size_t i = 0; i < nc; ++i) {
+    auto& b = dim == 1024u
+                  ? (q8 ? b_q8_stage_1024_[i] : b_q4_stage_1024_[i])
+                  : (q8 ? b_q8_stage_256_[i] : b_q4_stage_256_[i]);
+    if (!b) {
+      b = session_->AllocBo(b_bytes, error);
+      if (!b)
+        return false;
+    }
+    auto& c = dim == 1024u ? c_bo_1024_[i] : c_bo_256_[i];
+    if (!c) {
+      c = session_->AllocBo(c_bytes, error);
+      if (!c)
+        return false;
+    }
+  }
   return true;
 }
 
@@ -1473,6 +1491,14 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                        std::unique_ptr<hrx::ext::bo>* c_bo1) -> bool {
     if (blks.empty())
       return true;
+    // First-use allocation. The stock A sets and both B stage sets are
+    // null until touched: stock A slices are flagged in `need`, and the
+    // B stage slots (shared with the wide path) are filled in submit().
+    // EnsureStockBuffers covers A slices plus B slots up to `batch`;
+    // submit() lazily fills any B slot beyond that (wide batches can
+    // exceed the stock batch cap on their first unit).
+    if (!EnsureStockBuffers(dim, need, n_slices, batch, q8, error))
+      return false;
 
     struct Unit {
       std::size_t m0, b0, b_cnt, chunk;
@@ -1585,6 +1611,14 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
           b_ptr = blk->device();
         } else {
           auto& stg = b_stage[i];
+          if (!stg) {
+            stg = session_->AllocBo(
+                dim == 1024u ? (q8 ? kQ8Block1024Bytes : kQ4Block1024Bytes)
+                             : (q8 ? kQ8Block256Bytes : kQ4Block256Bytes),
+                error);
+            if (!stg)
+              return false;
+          }
           if (blk->host_bytes.empty()) {  // composite-only matrix
             if (!W.ExtractBlock(*blk, stg->map<std::uint8_t*>())) {
               if (error != nullptr)
