@@ -171,8 +171,15 @@ bool HrxSession::LoadIronKernelWords(const std::string& name,
 
   try {
     std::uint32_t ord = 0;
+#if defined(MBUFO_HRX_DIGEST_API)
+    // Windows SDK hrx_cpp (5-arg, digest) — see docs/WINDOWS_NPU_PORT.md.
+    hrx_executable_t exe = hrx::build_executable(
+        xclbin_bytes, hrx::compute_xclbin_digest(xclbin_bytes), words.data(),
+        words.size(), &ord);
+#else
     hrx_executable_t exe =
         hrx::build_executable(xclbin_bytes, words.data(), words.size(), &ord);
+#endif
     if (exe == nullptr) {
       if (error != nullptr) {
         *error = "LoadIronKernel: hrx::build_executable failed for " + name +

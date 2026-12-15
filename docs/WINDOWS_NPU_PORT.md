@@ -1,0 +1,115 @@
+# Windows NPU Port (Path B: HRX on both platforms)
+
+Status: in development on branch `feat/windows-npu-hrx`. Goal: one MBufo
+codebase that builds and runs on Linux (existing, unchanged) and on Windows
+(NPU-only, `ENGINE_ENABLE_HIP=OFF`), with the same model/engine code on both.
+
+## Decision: B (keep the HRX backend) over D (switch to XRT)
+
+Two candidate routes existed for Windows NPU support:
+
+- **B — port the existing HRX backend** (`src/core/compute/npu/`,
+  `HrxSession` over `libhrx`/`hrx.dll`). Linux keeps amdxdna via
+  `libhrx.so.0`; Windows links the FastFlow SDK's `hrx.dll`/`hrx.lib`
+  (MCDM/KMT provider) from the relocatable `fastflow-sdk-windows-x86_64.zip`.
+- **D — replace the device seam with upstream gufo's XRT layer**
+  (`src/platform/npu`, `gufo::npu`) and dispatch through `xrt_coreutil.dll`.
+
+B won on evidence gathered 2026-12-16 on the development machine
+(Ryzen AI 7 350 / Krackan, NPU driver 32.0.20101.3760):
+
+1. **The HRX seam already fits our engine.** `HrxSession` exposes
+   `LoadIronKernel` (`hrx::build_executable`), `AllocBo` (`hrx::ext::bo` with
+   `bind_offset_` sub-slicing), `RunKernelSync`/`RunKernelChain`
+   (`hrx::run`/`runlist`). The GEMM streaming design (one resident BO, bind
+   slices at offsets, macro instruction streams) depends on `bind_offset_`.
+   Upstream `gufo::npu::Buffer` binds whole buffers by kernel argument index
+   (opcode-3 convention) with no offset slicing, so D means redesigning the
+   device layer, not swapping it.
+2. **The `hrx_cpp` C++ API is identical on Linux and Windows** (mlir-aie
+   documents backend selection by environment variable, design code
+   unchanged; the Windows SDK self-test dispatch passes on this machine).
+   The only known API skew is `build_executable`: Linux SDK headers
+   (fastflowlm wheel `0.1.0.dev20261110`) take 4 arguments, Windows SDK zip
+   v0.1.0 takes 5 (adds `xclbin_digest`). Handled by a CMake feature-detect
+   (`MBUFO_HRX_DIGEST_API`), not by forking the source.
+3. **HRX on Windows is proven working today** on this machine: `fastflow
+   probe/doctor/self-test` all pass, golden-output dispatch is byte-exact,
+   and FLM v1.0.16's HRX build serves `qwen3:0.6b` (median decode
+   80.3 tok/s vs XRT build 96.0 tok/s — XRT is faster today; see below).
+4. **One backend on both platforms** satisfies the "same MBufo" requirement
+   with a single seam to maintain: Linux = `/dev/accel` amdxdna HAL,
+   Windows = MCDM/KMT HAL, same `libhrx` C++ surface above it.
+
+Known cost of B (accepted): raw decode throughput trails XRT by ~16-20% on
+dispatch-bound small models (measured 2026-12-16, FLM qwen3:0.6b:
+HRX 80.3 vs XRT 96.0 tok/s; TTFT 0.987s vs 0.931s; serving RSS within 50 MB).
+MBufo's GEMM-dominated shapes amortize dispatch overhead better than
+FLM's 0.6B decode loop, and macro-stream batching already exists in
+`HrxSession`. Revisit D only if profiling of MBufo models on Windows shows
+the gap dominates.
+
+## Why the core port is tractable
+
+The platform layer was already designed for Windows (leaf headers document
+Windows semantics: volume serial/file index in `fs.hpp`, `HANDLE`-based
+`PlatformFile`, `%LOCALAPPDATA%`, overlapped I/O notes):
+
+| Leaf | Linux | Windows status |
+|---|---|---|
+| `mapped_file` | `mapped_file.cpp` (internal `_WIN32` branches) | present |
+| `net` | `net.cpp` (internal `_WIN32` branches) | present |
+| `publish` | `publish.cpp` (internal `_WIN32` branches) | present |
+| `os_info` | `os_info.cpp` (internal `_WIN32` branches) | present |
+| `shutdown_signal` | `shutdown_signal.cpp` (internal `_WIN32` branches) | present |
+| `prefault.hpp` | header dual-platform (SEH touch on Windows) | present |
+| `fs` | `fs_posix.cpp` | **`fs_windows.cpp` to write** |
+| `pages` | `pages_posix.cpp` | **`pages_windows.cpp` to write** |
+
+Remaining non-leaf POSIX surface is patterned and small: direct `mmap` in a
+few loaders (`gguf_reader.cpp`, safetensors loaders go through
+`RawMappedFile`), `unistd.h` for `getpid`/`access`/`isatty` in CLI files,
+`fcntl.h` open flags. These get platform helpers or `_WIN32` shims, never
+per-file forks.
+
+## Milestones
+
+1. **Kernel compat probe (decisive)**: load + dispatch MBufo's existing
+   Strix-Halo-built bundles (`add_bf16_262144`, `colsum_*`, `argmax_*`,
+   `q8_256x256`) through Windows `hrx.dll` on Krackan (npu2, 8 columns,
+   firmware 1.1.2.64). Both targets are AIE2P; if bundles load and produce
+   correct results, no IRON recompilation is needed for Windows. If not,
+   the IRON designs in `src/core/compute/npu/assets/` must be recompiled
+   for the Windows target (FastFlow SDK compiler wheel provides the
+   toolchain on Windows).
+2. **Build skeleton**: CMake gate accepts Windows x86-64; WIN32 defines;
+   `fs_windows.cpp`/`pages_windows.cpp`; NPU block links `hrx.lib` (no
+   rpath; `hrx.dll` staged beside executables); digest feature-detect.
+   Linux build untouched and re-verified on .55 after each step.
+3. **First model**: smallest NPU model runtime + a CLI/test driver builds
+   and runs on Windows (target: bge-m3 embedding or the op-graph test
+   drivers under `tools/bench/`).
+4. **Serve**: full `gufo serve` (NPU-only, HIP off) on Windows with
+   vcpkg-provided ICU/CURL/OpenSSL/PNG/JPEG/webp.
+
+## Non-goals (for now)
+
+- HIP/GPU backend on Windows (ROCm Windows targets gfx1151 only; the
+  development machine is gfx1103). Windows builds are NPU + CPU host ops.
+- Merging upstream gufo main (divergence is ~900/800 commits across the
+  Oct-2026 refactor; upstream is used as reference for leaf semantics, not
+  as a merge base).
+- XRT backend (Path D) unless milestone 1 or profiling forces it.
+
+## Environment (development machine)
+
+- Windows 11, Ryzen AI 7 350 (Krackan NPU, `PCI VEN_1022&DEV_17F0`),
+  AMD driver 32.0.20101.3760, XRT 2.21 (driver-bundled), firmware 1.1.2.64.
+- FastFlow SDK Windows zip v0.1.0 (`fastflow-sdk-windows-x86_64.zip`):
+  `MBUFO_NPU_HRX_INCLUDE_DIR=<sdk>/include` (holds `hrx/`),
+  `MBUFO_NPU_INCLUDE_DIR=<sdk>/share/fastflow-sdk/gemma4e/src/include`
+  (holds `hrx_cpp/`, `npu_utils/`), `MBUFO_NPU_LIB_DIR=<sdk>/lib`.
+- Verified 2026-12-16: `fastflow probe` reports 1 usable device
+  (`IpuMcdmDriver`, `windows-kmt`, npu2, 8 columns); `self-test` passes
+  with byte-exact golden output; FLM HRX `validate` passes on this driver
+  (the documented 32.0.203.311 floor is not enforced by v1.0.16 validate).
