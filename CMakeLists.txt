@@ -480,6 +480,8 @@ add_library(mbufo_http STATIC
   src/cli/serve/tts_service.cpp
   src/cli/serve/yue2_service.cpp
   src/cli/serve/audio_jobs.cpp
+  src/cli/serve/image_jobs.cpp
+  src/cli/serve/image_jobs_api.cpp
   src/cli/serve/audio_api.cpp
   src/cli/serve/video_api.cpp
   src/cli/serve/video_jobs.cpp

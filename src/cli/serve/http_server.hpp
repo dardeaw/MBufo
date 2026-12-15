@@ -37,6 +37,7 @@ class TtsService;
 class AsrService;
 class D3Service;
 class ImageService;
+class ImageJobService;
 class WebSocket;
 
 struct HttpRequest {
@@ -149,7 +150,8 @@ public:
              std::shared_ptr<ModelRegistry> registry = nullptr,
              std::shared_ptr<ModelAdminService> admin = nullptr,
              std::shared_ptr<mbufo::core::npu::NpuModelRegistry>
-                 npu_registry = nullptr);
+                 npu_registry = nullptr,
+             std::shared_ptr<ImageJobService> image_jobs = nullptr);
   ~HttpServer();
   /// In-process NPU D3 (served at /v1/systemone instead of the flm sidecar).
   void SetD3Service(std::shared_ptr<D3Service> d3) { d3_ = std::move(d3); }
@@ -193,6 +195,7 @@ private:
   std::shared_ptr<AsrService> asr_;
   std::shared_ptr<D3Service> d3_;
   std::shared_ptr<ImageService> images_;
+  std::shared_ptr<ImageJobService> image_jobs_;
   HttpServerOptions options_;
   std::string api_key_hash_;
   int listen_fd_ = -1;

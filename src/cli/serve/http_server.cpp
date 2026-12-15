@@ -56,6 +56,7 @@
 #include "src/cli/serve/d3_service.hpp"
 #endif
 #include "src/cli/serve/audio_api.hpp"
+#include "src/cli/serve/image_jobs_api.hpp"
 #include "src/cli/serve/video_api.hpp"
 #include "src/cli/serve/video_jobs.hpp"
 #include "src/cli/serve/websocket.hpp"
@@ -2306,7 +2307,8 @@ HttpServer::HttpServer(std::string host, int port,
                        std::shared_ptr<ModelRegistry> registry,
                        std::shared_ptr<ModelAdminService> admin,
                        std::shared_ptr<mbufo::core::npu::NpuModelRegistry>
-                           npu_registry)
+                           npu_registry,
+                       std::shared_ptr<ImageJobService> image_jobs)
     : host_(std::move(host)),
       port_(port),
       backend_(std::move(backend)),
@@ -2318,6 +2320,7 @@ HttpServer::HttpServer(std::string host, int port,
       tts_(std::move(tts)),
       asr_(std::move(asr)),
       images_(std::move(images)),
+      image_jobs_(std::move(image_jobs)),
       options_(std::move(options)) {
   if (options_.max_request_body_bytes == 0 || options_.max_connections == 0) {
     throw std::invalid_argument("HTTP server limits must be positive");
@@ -2675,6 +2678,14 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
                             images_.get());
     return ListModels(backend_.get(), video_jobs_.get(), audio_jobs_.get(),
                       tts_.get(), asr_.get(), images_.get());
+  }
+  if (IsImageJobsApiPath(req.path)) {
+    if (image_jobs_ == nullptr || !image_jobs_->ready()) {
+      return Err(503, "Service Unavailable",
+                 "image job service is not configured", "server_error",
+                 "image_service_unavailable");
+    }
+    return HandleImageJobsApiRequest(req, *image_jobs_);
   }
   if (req.path == "/v1/images/generations" || req.path == "/v1/images/edits") {
     if (images_ != nullptr) {

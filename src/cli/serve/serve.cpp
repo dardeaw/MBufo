@@ -37,6 +37,7 @@
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/image_api.hpp"
 #include "src/cli/serve/image_backend.hpp"
+#include "src/cli/serve/image_jobs.hpp"
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/kv_defaults.hpp"
 #include "src/cli/serve/logging.hpp"
@@ -1028,6 +1029,7 @@ int RunServe(std::span<const char* const> args) {
   std::shared_ptr<server::TtsService> tts;
   std::shared_ptr<server::AsrService> asr;
   std::shared_ptr<server::ImageService> images;
+  std::shared_ptr<server::ImageJobService> image_jobs;
 #ifdef MBUFO_HAVE_D3_NPU
   std::shared_ptr<server::D3Service> d3;
 #endif
@@ -1051,6 +1053,13 @@ int RunServe(std::span<const char* const> args) {
     parser.AddOption("", "--steps-default", "N",
                      "Denoising steps for requests that omit 'steps' (2-100)",
                      "Model", &steps_default);
+    std::filesystem::path jobs_root = "image-jobs";
+    parser.AddOption("", "--jobs-root", "DIR",
+                     "Image job storage directory", "Storage", &jobs_root);
+    std::uint64_t jobs_ttl_seconds = 3600;
+    parser.AddOption("", "--jobs-ttl", "SECONDS",
+                     "Completed image artifact lifetime", "Storage",
+                     &jobs_ttl_seconds);
     add_server_options(parser, false);
     if (!parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << '\n';
@@ -1100,6 +1109,22 @@ int RunServe(std::span<const char* const> args) {
       return 1;
     }
     load_log.Complete("model=" + name + " weights=mapped upload=on_demand");
+    image_jobs = std::make_shared<server::ImageJobService>(
+        server::ImageJobServiceOptions{
+            .storage_root = jobs_root,
+            .queue_capacity = 1,
+            .artifact_ttl = std::chrono::seconds(
+                static_cast<std::chrono::seconds::rep>(jobs_ttl_seconds)),
+            .id_factory = {},
+            .now = {},
+            .runner = {},
+        },
+        images);
+    if (!image_jobs->ready()) {
+      std::cerr << "Error enabling image job service: "
+                << image_jobs->initialization_error() << '\n';
+      return 1;
+    }
 #ifdef MBUFO_HAVE_D3_NPU
   } else if (subcommand == "d3") {
     std::filesystem::path model;
@@ -2433,7 +2458,7 @@ int RunServe(std::span<const char* const> args) {
           .sidecar_proxy =
               server::SidecarProxyConfig::FromEnvironment(subcommand == "llm"),
       },
-      images, registry, admin, npu_reg);
+      images, registry, admin, npu_reg, image_jobs);
 #ifdef MBUFO_HAVE_D3_NPU
   server.SetD3Service(d3);
 #endif
