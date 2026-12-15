@@ -93,6 +93,7 @@ public:
     output_ = std::move(text);
   }
   std::string model_id() const override { return "test"; }
+  void ReleaseDeviceMemory() const override {}
   std::vector<std::string> model_ids() const override { return names; }
   std::vector<std::string> names{"test"};
   bool ready() const override { return true; }
@@ -2957,6 +2958,7 @@ void TestResponseSamplingDefaults() {
     assert(server.backend->calls == calls);
   }
   // cache_capture mirrors cache_prompt: null keeps the default, non-bool 400s.
+  body["cache_prompt"] = mbufo::json::Value();
   ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
   assert(server.backend->LastCall().chat.cache_capture);
   for (const bool capture : {false, true}) {

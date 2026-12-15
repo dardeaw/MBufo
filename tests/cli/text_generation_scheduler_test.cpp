@@ -253,11 +253,19 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
   return *fake;
 }
 
-class FakeRunner final : public TextModelRunner {
+class FakeRunner : public TextModelRunner {
+public:
+  [[nodiscard]] const mbufo::core::engine::DeviceMemoryOwner* OwnedModel()
+      const override {
+    return nullptr;
+  }
+
+private:
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
     return {};
   }
+
 public:
   MBUFO_RUNNER_NO_MIXED_BATCH();
   explicit FakeRunner(std::shared_ptr<FakeControl> control)
@@ -515,11 +523,11 @@ public:
           std::memory_order_relaxed);
   }
 
-  [[nodiscard]] TextDecodeStep DecodeStep(
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       mbufo::sampling::SamplerState& sampler) const override {
     if (!control_->multi_token_decode) {
-      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+      return DecodeSingleStep(state, sampler);
     }
     auto& fake = RequireFakeState(state);
     if (!fake.frontier.has_value()) {
@@ -589,11 +597,34 @@ private:
   std::shared_ptr<FakeControl> control_;
 };
 
+class SnapshotFakeRunner final : public FakeRunner,
+                                 public mbufo::server::ISnapshotCapable {
+public:
+  using FakeRunner::FakeRunner;
+  std::unique_ptr<mbufo::server::TextRunnerSnapshot> CaptureSnapshot(
+      const TextRunnerState& state) const override {
+    return FakeRunner::Snapshot(state);
+  }
+  std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    return FakeRunner::SnapshotPayloadBytes(state);
+  }
+  void RestoreOrFork(
+      TextRunnerState& state,
+      const mbufo::server::TextRunnerSnapshot& snapshot) const override {
+    FakeRunner::RestoreOrFork(state, snapshot);
+  }
+};
+
 std::unique_ptr<TextGenerationScheduler> MakeScheduler(
     const std::shared_ptr<FakeControl>& control, std::size_t capacity,
     TextPrefillPolicy prefill_policy = {},
     TextSchedulerPolicy scheduler_policy = {}) {
-  auto runner = std::make_shared<FakeRunner>(control);
+  std::shared_ptr<TextModelRunner> runner =
+      control->snapshot_callback
+          ? std::shared_ptr<TextModelRunner>(
+                std::make_shared<SnapshotFakeRunner>(control))
+          : std::make_shared<FakeRunner>(control);
   auto pool = std::make_shared<TextRunnerPool>(std::move(runner), capacity);
   return std::make_unique<TextGenerationScheduler>(
       std::move(pool), prefill_policy, scheduler_policy);

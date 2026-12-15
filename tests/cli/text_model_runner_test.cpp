@@ -127,10 +127,18 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
 }
 
 class FakeRunner : public TextModelRunner {
+public:
+  [[nodiscard]] const mbufo::core::engine::DeviceMemoryOwner* OwnedModel()
+      const override {
+    return nullptr;
+  }
+
+private:
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
     return {};
   }
+
 public:
   MBUFO_RUNNER_SERIAL_DECODE_BATCH();
   MBUFO_RUNNER_NO_MIXED_BATCH();
@@ -486,7 +494,8 @@ public:
   std::optional<TextRunnerToken> frontier;
 };
 
-class SnapshotRunner : public FakeRunner {
+class SnapshotRunner : public FakeRunner,
+                       public mbufo::server::ISnapshotCapable {
 public:
   using FakeRunner::FakeRunner;
 
@@ -504,6 +513,11 @@ public:
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
       const TextRunnerState& state) const override {
     ++stats_->snapshot_captures;
     const auto& fake = RequireFakeState(state);

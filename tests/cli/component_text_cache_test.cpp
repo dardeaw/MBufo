@@ -31,10 +31,18 @@ struct State final : TextRunnerState {
   void Invalidate() noexcept override { (void)adapter.Invalidate(slot); }
 };
 class Runner : public TextModelRunner {
+public:
+  [[nodiscard]] const mbufo::core::engine::DeviceMemoryOwner* OwnedModel()
+      const override {
+    return nullptr;
+  }
+
+private:
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
     return {};
   }
+
 public:
   MBUFO_RUNNER_SERIAL_DECODE_BATCH();
   MBUFO_RUNNER_SERIAL_ADVANCE_BATCH();
@@ -1131,14 +1139,20 @@ void BackingPressureKeepsSharedPrefix(bool capacity_check = false) {
   const auto hash = runner->adapter->RecurrentHash(state.slot);
   assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(), false,
                                    SnapshotPurpose::kContinuation, {}));
-  assert(lease->PublishSnapshot(prompt, lease->Capture(), false));
+  bool capture_refused = false;
+  try {
+    assert(lease->PublishSnapshot(prompt, lease->Capture(), false));
+  } catch (const cache::ResourceExhausted&) {
+    capture_refused = true;
+  }
+  assert(capture_refused);
   assert(!runner->recopied_prefixes);
   if (capacity_check)
     assert(runner->rejected_plans && !runner->failed_allocations);
   else
     assert(runner->failed_allocations);
   assert(!lease->HasSnapshotFor(std::span(prompt).first(64)));
-  lease->Invalidate();
+  (void)lease->Commit({}, {}, prompt);
   auto restored = cache.Acquire(prompt, {}, {}, true, 0, true);
   assert(restored->cached_tokens() == prompt.size());
   auto& restored_state = dynamic_cast<State&>(restored->state());
@@ -1556,8 +1570,8 @@ void GridDoesNotSuppressFirstDiskPrompt() {
     assert(lease->TryReserveSnapshot(lease->CaptureBytes(), 42, false,
                                      SnapshotPurpose::kContinuation, {}));
     assert(lease->PublishSnapshot(prompt, lease->Capture(), false));
+    (void)lease->Commit({}, {}, prompt);
     assert(lease->Metrics().disk_queued_bytes > 0);
-    lease->Invalidate();
   }
   {
     auto runner = std::make_shared<Runner>();
@@ -1591,8 +1605,8 @@ void PublishedResidentCheckpointKeepsDiskStep() {
     assert(lease->TryReserveSnapshot(lease->CaptureBytes(), first.size(), false,
                                      SnapshotPurpose::kContinuation, {}));
     assert(lease->PublishSnapshot(first, lease->Capture(), false));
+    (void)lease->Commit({}, {}, first);
     assert(lease->Metrics().disk_queued_bytes > 0);
-    lease->Invalidate();
     // Invalidation releases the execution slot so the idle queue can publish.
     // Wait for completion rather than guessing when a created file is attached.
     for (int i = 0; i < 500 && lease->Metrics().persistence->completed == 0;
@@ -1610,7 +1624,8 @@ void PublishedResidentCheckpointKeepsDiskStep() {
                                    SnapshotPurpose::kContinuation, {}));
   assert(lease->PublishSnapshot(prompt, lease->Capture(), false));
   assert(lease->Metrics().disk_queued_bytes == 0);
-  lease->Invalidate();
+  (void)lease->Commit({}, {}, prompt);
+  assert(lease->Metrics().disk_queued_bytes == 0);
   std::filesystem::remove_all(directory);
 }
 void NearTailDiskBranchSurvivesRestart() {

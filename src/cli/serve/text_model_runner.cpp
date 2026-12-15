@@ -1091,7 +1091,7 @@ struct TextRunnerPool::Request::Impl {
     } else if (fallback_position > 0 &&
                prompt.size() - fallback_position <= 32) {
       snapshot_tokens = prompt;
-      prompt_snapshot_attempted = true;
+      prompt_snapshot_attempted = false;
     } else {
       snapshot_tokens = prompt;
       prompt_snapshot_attempted = false;
@@ -1227,9 +1227,23 @@ struct TextRunnerPool::Request::Impl {
         lease.cached_tokens() == snapshot_tokens.size();
     if (disk_store && !already_persisted) {
       const auto identity = InputIdentity(snapshot_tokens.size());
-      QueueDiskSave(snapshot_tokens, prompt_snapshot,
-                    {identity.begin(), identity.end()}, std::move(disk_capture),
-                    false);
+      if (retain_snapshot) {
+        QueueDiskSave(snapshot_tokens, prompt_snapshot,
+                      {identity.begin(), identity.end()},
+                      std::move(disk_capture), false);
+      } else {
+        const auto started = std::chrono::steady_clock::now();
+        try {
+          snapshot_metrics.disk_queued_bytes += disk_store->SaveAsync(
+              runner, snapshot_tokens, prompt_snapshot,
+              {identity.begin(), identity.end()}, std::move(disk_capture));
+        } catch (...) {
+        }
+        snapshot_metrics.disk_enqueue_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started)
+                .count();
+      }
     }
     disk_capture.reset();
     if (!retain_snapshot)
@@ -2418,6 +2432,7 @@ TextRunnerPool::Request::Cancel() noexcept {
     }
     CommitMetrics metrics = impl_->snapshot_metrics;
     if (capabilities.snapshot && capabilities.fork) {
+      impl_->FlushPendingDiskSaves();
       metrics.snapshot_bytes += impl_->lease.Commit(
           std::move(impl_->snapshot_tokens), std::move(impl_->prompt_snapshot),
           std::move(checkpoint));

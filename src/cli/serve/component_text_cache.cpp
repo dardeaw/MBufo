@@ -1757,7 +1757,17 @@ std::size_t PublishComponentSnapshot(
   if (component && component->durable) {
     if (!persist)
       return 0;
-    lease_impl.deferred_persist_durables.push_back(component->durable);
+    const auto started = Clock::now();
+    try {
+      lease_impl.metrics.disk_queued_bytes +=
+          lease_impl.cache->Persist(component->durable);
+    } catch (const std::exception& error) {
+      Logger::Info("cache", std::string("event=persistence_refused reason=") +
+                                error.what());
+    }
+    lease_impl.metrics.disk_enqueue_ms +=
+        std::chrono::duration<double, std::milli>(Clock::now() - started)
+            .count();
     return 0;
   }
   if (!component || !component->checkpoint)
