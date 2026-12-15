@@ -170,13 +170,12 @@ std::string SnapshotJson(const AudioJobSnapshot& snapshot) {
 int StageProgress(std::string_view stage, std::uint64_t done,
                   std::uint64_t total) {
   const auto scaled = [](int begin, int end, std::uint64_t done,
-                        std::uint64_t total) {
+                         std::uint64_t total) {
     if (total <= 0) {
       return begin;
     }
     const std::uint64_t bounded = std::min(done, total);
-    return begin +
-           static_cast<int>((end - begin) * bounded / total);
+    return begin + static_cast<int>((end - begin) * bounded / total);
   };
   if (stage == "plan") {
     // Token counts are open-ended; report a slow ramp to the band top.
@@ -382,10 +381,9 @@ struct AudioJobService::Impl {
         job->snapshot.id = value.member_str("id");
         job->snapshot.model = value.member_str("model");
         job->snapshot.output_format = value.member_str("output_format");
-        job->snapshot.plan_only =
-            value.find("plan_only") != nullptr
-                ? value.find("plan_only")->as_bool(false)
-                : false;
+        job->snapshot.plan_only = value.find("plan_only") != nullptr
+                                      ? value.find("plan_only")->as_bool(false)
+                                      : false;
         const double progress = value.member_double("progress", -1);
         const double created_at = value.member_double("created_at", -1);
         const double completed_at = value.member_double("completed_at", -1);
@@ -419,8 +417,9 @@ struct AudioJobService::Impl {
         job->snapshot.created_at = static_cast<std::int64_t>(created_at);
         job->snapshot.completed_at = static_cast<std::int64_t>(completed_at);
         job->snapshot.expires_at = static_cast<std::int64_t>(expires_at);
-        job->content_path = entry.path() /
-                            (job->snapshot.plan_only ? "score.txt" : "output.wav");
+        job->content_path =
+            entry.path() /
+            (job->snapshot.plan_only ? "score.txt" : "output.wav");
         if (!IsSafeRegularContent(canonical_storage_root, job->content_path)) {
           std::filesystem::remove_all(entry.path(), filesystem_error);
           filesystem_error.clear();
@@ -464,7 +463,7 @@ struct AudioJobService::Impl {
                  std::clamp(StageProgress(stage, done, total), 1, 99));
     const int bucket =
         total > 0 ? static_cast<int>(10LL * static_cast<long long>(done) /
-                                       static_cast<long long>(total))
+                                     static_cast<long long>(total))
                   : 0;
     if (job->logged_stage != stage || bucket > job->logged_bucket) {
       job->logged_stage = stage;
@@ -570,10 +569,10 @@ struct AudioJobService::Impl {
       }
 
       const auto start_time = std::chrono::steady_clock::now();
-      Logger::Info("audio", "job=" + job->snapshot.id +
-                                " event=started plan_only=" +
-                                std::string(job->snapshot.plan_only ? "1" : "0") +
-                                " " + Logger::MemoryStatus());
+      Logger::Info("audio",
+                   "job=" + job->snapshot.id + " event=started plan_only=" +
+                       std::string(job->snapshot.plan_only ? "1" : "0") + " " +
+                       Logger::MemoryStatus());
       std::string score;
       std::string error;
       bool success = false;
@@ -617,7 +616,8 @@ struct AudioJobService::Impl {
       if (output_ready) {
         content_path = job->directory /
                        (job->snapshot.plan_only ? "score.txt" : "output.wav");
-        output_ready = IsSafeRegularContent(canonical_storage_root, content_path);
+        output_ready =
+            IsSafeRegularContent(canonical_storage_root, content_path);
       }
 
       AudioJobSnapshot snapshot;
@@ -853,8 +853,8 @@ AudioJobContentResult AudioJobService::Content(std::string_view id) {
   result.result = AudioJobResult::kOk;
   result.content = AudioJobContent{
       .path = job->content_path,
-      .media_type = job->snapshot.plan_only ? "text/plain; charset=utf-8"
-                                             : "audio/wav",
+      .media_type =
+          job->snapshot.plan_only ? "text/plain; charset=utf-8" : "audio/wav",
       .bytes = bytes,
   };
   if (job->snapshot.plan_only) {

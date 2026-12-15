@@ -5,18 +5,18 @@
 // norms/RoPE/activations/softmax on the host in FP32.
 
 #include "src/core/compute/npu/moss_dit_npu.hpp"
-#include "src/core/compute/npu/npu_host_adaln.hpp"
 
 #include <cmath>
 #include <cstdlib>
+
+#include "src/core/compute/npu/npu_host_adaln.hpp"
 
 namespace mbufo::core::npu::dit {
 namespace {
 
 // _situ(hidden, gate) = (4*tanh(gate/4)*sigmoid(gate)) * (25*tanh(hidden/25))
 inline float Situ(float hidden, float gate) {
-  const float g = 4.0F * std::tanh(gate / 4.0F) /
-                  (1.0F + std::exp(-gate));
+  const float g = 4.0F * std::tanh(gate / 4.0F) / (1.0F + std::exp(-gate));
   return g * (25.0F * std::tanh(hidden / 25.0F));
 }
 
@@ -25,50 +25,55 @@ inline float Situ(float hidden, float gate) {
 
 // Per-head-dim RMSNorm (q_norm/k_norm): weight [head_dim] broadcast per head.
 void HeadRmsNorm(std::vector<float>* qkv, std::size_t rows, std::size_t dim,
-                 std::size_t heads, std::size_t head_dim,
-                 const float* weight, float eps) {
-  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
-    for (std::size_t r = r0; r < r1; ++r) {
-      float* base = qkv->data() + r * dim;
-      for (std::size_t h = 0; h < heads; ++h) {
-        float* row = base + h * head_dim;
-        double ss = 0.0;
-        for (std::size_t c = 0; c < head_dim; ++c) {
-          ss += static_cast<double>(row[c]) * static_cast<double>(row[c]);
+                 std::size_t heads, std::size_t head_dim, const float* weight,
+                 float eps) {
+  ParFor(
+      rows,
+      [&](std::size_t r0, std::size_t r1) {
+        for (std::size_t r = r0; r < r1; ++r) {
+          float* base = qkv->data() + r * dim;
+          for (std::size_t h = 0; h < heads; ++h) {
+            float* row = base + h * head_dim;
+            double ss = 0.0;
+            for (std::size_t c = 0; c < head_dim; ++c) {
+              ss += static_cast<double>(row[c]) * static_cast<double>(row[c]);
+            }
+            const float inv =
+                static_cast<float>(1.0 / std::sqrt(ss / head_dim + eps));
+            for (std::size_t c = 0; c < head_dim; ++c) {
+              row[c] = row[c] * inv * weight[c];
+            }
+          }
         }
-        const float inv =
-            static_cast<float>(1.0 / std::sqrt(ss / head_dim + eps));
-        for (std::size_t c = 0; c < head_dim; ++c) {
-          row[c] = row[c] * inv * weight[c];
-        }
-      }
-    }
-  }, 16);
+      },
+      16);
 }
 
 // MOSS _rotate: rotate-half (NeoX) form. Tables hold [sin|cos] each of
 // length head_dim/2; x[a|b] -> x*cos + [-b|a]*sin.
-void RotateHalfApply(std::vector<float>* qkv, std::size_t rows,
-                     std::size_t dim, std::size_t heads,
-                     std::size_t head_dim, const float* sin_t,
-                     const float* cos_t) {
+void RotateHalfApply(std::vector<float>* qkv, std::size_t rows, std::size_t dim,
+                     std::size_t heads, std::size_t head_dim,
+                     const float* sin_t, const float* cos_t) {
   const std::size_t half = head_dim / 2u;
-  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
-    for (std::size_t r = r0; r < r1; ++r) {
-      float* base = qkv->data() + r * dim;
-      const float* sn = sin_t + r * half;
-      const float* cs = cos_t + r * half;
-      for (std::size_t h = 0; h < heads; ++h) {
-        float* row = base + h * head_dim;
-        for (std::size_t c = 0; c < half; ++c) {
-          const float a = row[c];
-          const float b = row[half + c];
-          row[c] = a * cs[c] - b * sn[c];
-          row[half + c] = b * cs[c] + a * sn[c];
+  ParFor(
+      rows,
+      [&](std::size_t r0, std::size_t r1) {
+        for (std::size_t r = r0; r < r1; ++r) {
+          float* base = qkv->data() + r * dim;
+          const float* sn = sin_t + r * half;
+          const float* cs = cos_t + r * half;
+          for (std::size_t h = 0; h < heads; ++h) {
+            float* row = base + h * head_dim;
+            for (std::size_t c = 0; c < half; ++c) {
+              const float a = row[c];
+              const float b = row[half + c];
+              row[c] = a * cs[c] - b * sn[c];
+              row[half + c] = b * cs[c] + a * sn[c];
+            }
+          }
         }
-      }
-    }
-  }, 16);
+      },
+      16);
 }
 
 // AdaLN modulate + gated residual, MOSS order/sign conventions kept local.
@@ -137,9 +142,8 @@ bool MossDitNpu::Modulations(std::span<const float> temb,
                 mod, npu_ms, error)) {
     return false;
   }
-  return lin_.Run("video_head_modulation.weight",
-                  "video_head_modulation.bias", temb, 1, 2 * cfg_.d, cfg_.d,
-                  head_mod, npu_ms, error);
+  return lin_.Run("video_head_modulation.weight", "video_head_modulation.bias",
+                  temb, 1, 2 * cfg_.d, cfg_.d, head_mod, npu_ms, error);
 }
 
 bool MossDitNpu::XEmbed(std::span<const float> z, std::size_t patches,
@@ -160,8 +164,7 @@ void MossDitNpu::BuildRopeTables(std::size_t Si, std::size_t St,
   sin_t->assign(S * half, 0.0F);
   std::vector<double> freq(bands);
   for (std::size_t i = 0; i < bands; ++i) {
-    const double exponent =
-        static_cast<double>(i) / static_cast<double>(bands);
+    const double exponent = static_cast<double>(i) / static_cast<double>(bands);
     freq[i] = 1.0 / std::pow((double)cfg_.rope_base, exponent);
   }
   const auto fill = [&](std::size_t row, const double coords[4]) {
@@ -213,8 +216,7 @@ bool MossDitNpu::EncodeContext(std::span<const float> cond, std::size_t tokens,
   }
   const std::size_t half = cfg_.head_dim / 2u;
   for (std::size_t bi = 0; bi < 2; ++bi) {
-    const std::string p =
-        "text_embedder.blocks." + std::to_string(bi) + ".";
+    const std::string p = "text_embedder.blocks." + std::to_string(bi) + ".";
     std::vector<float> n1_w, n2_w, qn_w, kn_w;
     if (!reader_.ReadF32(p + "norm1.weight", D, &n1_w, error) ||
         !reader_.ReadF32(p + "norm2.weight", D, &n2_w, error) ||
@@ -241,8 +243,8 @@ bool MossDitNpu::EncodeContext(std::span<const float> cond, std::size_t tokens,
                 cfg_.eps);
     HeadRmsNorm(&kk, tokens, D, cfg_.heads, cfg_.head_dim, kn_w.data(),
                 cfg_.eps);
-    RotateHalfApply(&qq, tokens, D, cfg_.heads, cfg_.head_dim,
-                    full_sin.data(), full_cos.data());
+    RotateHalfApply(&qq, tokens, D, cfg_.heads, cfg_.head_dim, full_sin.data(),
+                    full_cos.data());
     RotateHalfApply(&kk, tokens, D, cfg_.heads, cfg_.head_dim, full_sin.data(),
                     full_cos.data());
     std::vector<float> ctx;
@@ -257,8 +259,8 @@ bool MossDitNpu::EncodeContext(std::span<const float> cond, std::size_t tokens,
       HostAttention(qq.data(), kk.data(), vv.data(), hp, ctx.data());
     }
     std::vector<float> proj;
-    if (!lin_.Run(p + "proj.weight", p + "proj.bias", ctx, tokens, D, D,
-                  &proj, npu_ms, error)) {
+    if (!lin_.Run(p + "proj.weight", p + "proj.bias", ctx, tokens, D, D, &proj,
+                  npu_ms, error)) {
       return false;
     }
     for (std::size_t i = 0; i < txt->size(); ++i) {
@@ -273,14 +275,17 @@ bool MossDitNpu::EncodeContext(std::span<const float> cond, std::size_t tokens,
                   cfg_.ffn, D, &gate, npu_ms, error)) {
       return false;
     }
-    ParFor(tokens, [&](std::size_t r0, std::size_t r1) {
-      for (std::size_t r = r0; r < r1; ++r) {
-        for (std::size_t c = 0; c < cfg_.ffn; ++c) {
-          up[r * cfg_.ffn + c] =
-              Situ(up[r * cfg_.ffn + c], gate[r * cfg_.ffn + c]);
-        }
-      }
-    }, 16);
+    ParFor(
+        tokens,
+        [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            for (std::size_t c = 0; c < cfg_.ffn; ++c) {
+              up[r * cfg_.ffn + c] =
+                  Situ(up[r * cfg_.ffn + c], gate[r * cfg_.ffn + c]);
+            }
+          }
+        },
+        16);
     std::vector<float> down;
     if (!lin_.Run(p + "ffn_down.weight", p + "ffn_down.bias", up, tokens, D,
                   cfg_.ffn, &down, npu_ms, error)) {
@@ -401,8 +406,8 @@ bool MossDitNpu::VelocityHead(std::span<const float> img, std::size_t Si,
     const float* scale = head_mod.data() + cfg_.d;
     AdaLnModulate(y.data(), Si, cfg_.d, scale, shift);
   }
-  return lin_.Run("final_linear_video.weight", "", y, Si,
-                  cfg_.latent_channels, cfg_.d, v, npu_ms, error);
+  return lin_.Run("final_linear_video.weight", "", y, Si, cfg_.latent_channels,
+                  cfg_.d, v, npu_ms, error);
 }
 
 bool MossDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
@@ -432,13 +437,13 @@ bool MossDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
   for (std::size_t bi = 0; bi < cfg_.layers; ++bi) {
     bool skipped = false;
     for (const std::uint32_t s : skip) {
-      if (s == bi) skipped = true;
+      if (s == bi)
+        skipped = true;
     }
     if (skipped) {
       continue;
     }
-    if (!Block(&x, Si, St, bi, mod.data(), rope_cos, rope_sin, npu_ms,
-               error)) {
+    if (!Block(&x, Si, St, bi, mod.data(), rope_cos, rope_sin, npu_ms, error)) {
       return false;
     }
   }

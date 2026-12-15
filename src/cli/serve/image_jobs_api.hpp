@@ -8,7 +8,8 @@
 
 namespace mbufo::server {
 
-inline constexpr std::string_view kImageJobsApiSchema = "mbufo.image-jobs-api.v1";
+inline constexpr std::string_view kImageJobsApiSchema =
+    "mbufo.image-jobs-api.v1";
 
 [[nodiscard]] bool IsImageJobsApiPath(std::string_view path) noexcept;
 [[nodiscard]] HttpResponse HandleImageJobsApiRequest(const HttpRequest& request,

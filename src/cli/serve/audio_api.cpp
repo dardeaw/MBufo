@@ -1,9 +1,9 @@
 #include "src/cli/serve/audio_api.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
-#include <cctype>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
@@ -137,9 +137,9 @@ bool ParseSampling(const json::Value* value, models::yue2::Sampling* out,
     return true;
   }
   if (!value->is_object() ||
-      !HasOnlyMembers(*value, {"temperature", "top_p", "top_k",
-                               "repetition_penalty", "penalty_window",
-                               "min_tokens", "max_tokens"})) {
+      !HasOnlyMembers(*value,
+                      {"temperature", "top_p", "top_k", "repetition_penalty",
+                       "penalty_window", "min_tokens", "max_tokens"})) {
     *error = "sampling must be an object with only supported fields";
     return false;
   }
@@ -202,10 +202,10 @@ HttpResponse CreateGeneration(const HttpRequest& request,
     return Error(400, "Bad Request", "request body must be a JSON object",
                  "invalid_body");
   }
-  if (!HasOnlyMembers(body,
-                      {"model", "prompt", "lyrics", "score", "plan_only",
-                       "planning", "guidance", "seed", "steps",
-                       "duration_seconds", "sampling", "output_format"})) {
+  if (!HasOnlyMembers(
+          body, {"model", "prompt", "lyrics", "score", "plan_only", "planning",
+                 "guidance", "seed", "steps", "duration_seconds", "sampling",
+                 "output_format"})) {
     return Error(400, "Bad Request",
                  "request contains an unsupported audio generation field",
                  "unsupported_field");
@@ -214,8 +214,7 @@ HttpResponse CreateGeneration(const HttpRequest& request,
   const json::Value* prompt_value = body.find("prompt");
   if (model_value == nullptr || !model_value->is_string() ||
       prompt_value == nullptr || !prompt_value->is_string()) {
-    return Error(400, "Bad Request",
-                 "'model' and 'prompt' must be strings",
+    return Error(400, "Bad Request", "'model' and 'prompt' must be strings",
                  "invalid_parameter_type");
   }
 
@@ -276,27 +275,23 @@ HttpResponse CreateGeneration(const HttpRequest& request,
       return Error(400, "Bad Request", "'guidance' must be a number",
                    "invalid_guidance");
     }
-    job_request.guidance =
-        static_cast<float>(value->as_double(0.0));
+    job_request.guidance = static_cast<float>(value->as_double(0.0));
   }
   if (const json::Value* value = body.find("duration_seconds")) {
     if (!value->is_number()) {
-      return Error(400, "Bad Request",
-                   "'duration_seconds' must be a number",
+      return Error(400, "Bad Request", "'duration_seconds' must be a number",
                    "invalid_duration_seconds");
     }
     job_request.duration_seconds = value->as_double(0.0);
   }
   if (const json::Value* value = body.find("sampling")) {
-    if (!value->is_object() ||
-        !HasOnlyMembers(*value, {"abc", "semantic"})) {
+    if (!value->is_object() || !HasOnlyMembers(*value, {"abc", "semantic"})) {
       return Error(400, "Bad Request",
                    "'sampling' must contain only 'abc' and 'semantic'",
                    "invalid_sampling");
     }
     std::string sampling_error;
-    if (!ParseSampling(value->find("abc"), &job_request.abc,
-                       &sampling_error) ||
+    if (!ParseSampling(value->find("abc"), &job_request.abc, &sampling_error) ||
         !ParseSampling(value->find("semantic"), &job_request.semantic,
                        &sampling_error)) {
       return Error(400, "Bad Request", sampling_error, "invalid_sampling");
@@ -315,8 +310,7 @@ HttpResponse CreateGeneration(const HttpRequest& request,
     return Error(
         status, status == 503 ? "Service Unavailable" : "Bad Request",
         created.error,
-        status == 503 ? "audio_service_unavailable"
-                      : "invalid_audio_request");
+        status == 503 ? "audio_service_unavailable" : "invalid_audio_request");
   }
   HttpResponse response = SnapshotResponse(202, "Accepted", *created.job);
   response.headers.emplace_back("Location",
@@ -425,8 +419,7 @@ HttpResponse GenerationContent(std::string_view id, const HttpRequest& request,
       HttpResponse response = Error(416, "Range Not Satisfiable",
                                     "invalid byte range", "invalid_range");
       response.headers.emplace_back("Content-Range",
-                                    "bytes */" +
-                                        std::to_string(content.bytes));
+                                    "bytes */" + std::to_string(content.bytes));
       response.headers.emplace_back("Accept-Ranges", "bytes");
       return response;
     }
@@ -512,8 +505,7 @@ std::optional<std::pair<std::string_view, bool>> ParseGenerationPath(
 }  // namespace
 
 bool IsAudioApiPath(std::string_view path) noexcept {
-  return path == kGenerationsPath ||
-         path.starts_with("/v1/audio/generations/");
+  return path == kGenerationsPath || path.starts_with("/v1/audio/generations/");
 }
 
 HttpResponse HandleAudioApiRequest(const HttpRequest& request,

@@ -1,9 +1,9 @@
 #include "src/cli/serve/image_jobs_api.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
-#include <cctype>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
@@ -194,8 +194,7 @@ HttpResponse CreateJob(const HttpRequest& request, ImageJobService& service) {
     return Error(
         status, status == 503 ? "Service Unavailable" : "Bad Request",
         created.error,
-        status == 503 ? "image_service_unavailable"
-                      : "invalid_image_request");
+        status == 503 ? "image_service_unavailable" : "invalid_image_request");
   }
   HttpResponse response = SnapshotResponse(202, "Accepted", *created.job);
   response.headers.emplace_back("Location",
@@ -277,7 +276,8 @@ HttpResponse JobContent(std::string_view id, const HttpRequest& request,
   }
   const ImageJobContent& content = *result.content;
   const std::string range_header = request.header("range");
-  ByteRange range{.first = 0, .last = content.bytes == 0 ? 0 : content.bytes - 1};
+  ByteRange range{.first = 0,
+                  .last = content.bytes == 0 ? 0 : content.bytes - 1};
   bool partial = false;
   if (!range_header.empty()) {
     const auto parsed = ParseRange(range_header, content.bytes);

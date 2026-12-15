@@ -111,7 +111,8 @@ bool WriteAtomicBytes(const std::filesystem::path& path,
   std::filesystem::create_directories(path.parent_path(), filesystem_error);
   if (filesystem_error) {
     if (error != nullptr) {
-      *error = "cannot create image job directory: " + filesystem_error.message();
+      *error =
+          "cannot create image job directory: " + filesystem_error.message();
     }
     return false;
   }
@@ -134,7 +135,8 @@ bool WriteAtomicBytes(const std::filesystem::path& path,
   if (filesystem_error) {
     std::filesystem::remove(partial, filesystem_error);
     if (error != nullptr) {
-      *error = "cannot publish image job artifact: " + filesystem_error.message();
+      *error =
+          "cannot publish image job artifact: " + filesystem_error.message();
     }
     return false;
   }
@@ -379,8 +381,8 @@ struct ImageJobService::Impl {
     generation.prompt = request.prompt;
     generation.width = request.width;
     generation.height = request.height;
-    generation.steps = request.steps > 0 ? request.steps
-                                         : image_service->default_steps();
+    generation.steps =
+        request.steps > 0 ? request.steps : image_service->default_steps();
     generation.seed = request.seed;
     ImageService::Result result;
     try {
@@ -438,13 +440,13 @@ struct ImageJobService::Impl {
       bool success = false;
       try {
         if (options.runner) {
-          success = options.runner(job->request, job->directory,
-                                   [job] { return job->cancelled.load(); },
-                                   &error);
+          success = options.runner(
+              job->request, job->directory,
+              [job] { return job->cancelled.load(); }, &error);
         } else {
-          success = RunGeneration(job->request, job->directory,
-                                  [job] { return job->cancelled.load(); },
-                                  &error);
+          success = RunGeneration(
+              job->request, job->directory,
+              [job] { return job->cancelled.load(); }, &error);
         }
       } catch (const std::exception& exception) {
         error = exception.what();
@@ -461,7 +463,8 @@ struct ImageJobService::Impl {
       std::filesystem::path content_path;
       if (output_ready) {
         content_path = job->directory / "output.png";
-        output_ready = IsSafeRegularContent(canonical_storage_root, content_path);
+        output_ready =
+            IsSafeRegularContent(canonical_storage_root, content_path);
       }
 
       ImageJobSnapshot snapshot;
@@ -566,10 +569,9 @@ ImageJobCreateOutcome ImageJobService::Create(const ImageJobRequest& request) {
             .error = initialization_error()};
   }
   if (request.model != model_id() || request.prompt.empty() ||
-      request.prompt.find('\0') != std::string::npos ||
-      request.width <= 0 || request.height <= 0 ||
-      request.width % 16 != 0 || request.height % 16 != 0 ||
-      request.steps < 0 || request.steps > 100) {
+      request.prompt.find('\0') != std::string::npos || request.width <= 0 ||
+      request.height <= 0 || request.width % 16 != 0 ||
+      request.height % 16 != 0 || request.steps < 0 || request.steps > 100) {
     return {.result = ImageJobResult::kInvalid,
             .job = std::nullopt,
             .error = "invalid image job request"};

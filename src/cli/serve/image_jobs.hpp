@@ -14,7 +14,13 @@
 
 namespace mbufo::server {
 
-enum class ImageJobStatus { kQueued, kInProgress, kCompleted, kFailed, kCancelled };
+enum class ImageJobStatus {
+  kQueued,
+  kInProgress,
+  kCompleted,
+  kFailed,
+  kCancelled
+};
 
 [[nodiscard]] std::string_view ToString(ImageJobStatus status) noexcept;
 

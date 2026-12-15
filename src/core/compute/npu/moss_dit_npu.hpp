@@ -51,9 +51,8 @@ public:
   /// rope_cos/sin are the text rows only ([St, head_dim]).
   [[nodiscard]] bool EncodeContext(std::span<const float> cond,
                                    std::size_t tokens, std::size_t grid_h,
-                                   std::size_t grid_w,
-                                   std::vector<float>* txt, double* npu_ms,
-                                   std::string* error);
+                                   std::size_t grid_w, std::vector<float>* txt,
+                                   double* npu_ms, std::string* error);
 
   /// Image patch embed: z [Si, latent_channels] -> img [Si, d].
   [[nodiscard]] bool XEmbed(std::span<const float> z, std::size_t patches,
@@ -72,8 +71,8 @@ public:
   /// One joint block over x [Si+St, d] (img rows first). `mod` is the shared
   /// [6*d] modulation. Layers in `skip` are identity (SKIP guidance).
   [[nodiscard]] bool Block(std::vector<float>* x, std::size_t Si,
-                           std::size_t St, std::size_t bi,
-                           const float* mod, std::span<const float> rope_cos,
+                           std::size_t St, std::size_t bi, const float* mod,
+                           std::span<const float> rope_cos,
                            std::span<const float> rope_sin, double* npu_ms,
                            std::string* error);
 
