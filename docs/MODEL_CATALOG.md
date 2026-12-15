@@ -33,7 +33,7 @@ For quantization compatibility details and loader rules, see [QUANT_FORMATS.md](
 | **bge-m3** | 0.6B XLM-R | — | CLS pooling, Q4_K_M loader, hipBLASLt autotune |
 | **EmbeddingGemma 2** | ~0.3B Gemma-4 encoder (text path) | — | Bidirectional attention: 20 sliding-window (±512) and 4 full layers (`head_dim` 256 / 512), per-layer inputs, mean pooling, 768-d output |
 | **bge-reranker-v2-m3** | Cross-Encoder | — | BERT dispatch, padded batching |
-| **Qwen3-Reranker** | Cross-Encoder | — | Qwen dispatch, shared scoring heads |
+| **Qwen3-Reranker 0.6B** | Cross-Encoder | — | Qwen dispatch, shared scoring heads; F16 / Q8_0 GGUF, `/v1/reranking` |
 | **Qwen3-ASR 1.7B** | 1.7B | — | BF16 safetensors, deterministic greedy decoding |
 | **Qwen3-TTS 12Hz 1.7B** | 1.7B | — | BF16 safetensors, F32 waveform decoder |
 | **Qwen-Image-2.1** | Diffusion transformer | — | BF16 safetensors, Qwen3-VL prompt encoder, RGBA VAE |

@@ -1910,7 +1910,11 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardPromptBatchMulti(
               static_cast<std::size_t>(attn_layer_idx) * layer_el;
         b.v = f16_base + st_total_k +
               static_cast<std::size_t>(attn_layer_idx) * layer_el;
-        b.gate = executor->arena_.d_ssm_gate;
+        // Dense decoders have no output gate rows: the buffer would hold
+        // stale values from an earlier use, so pass null like the legacy
+        // path (PrefillAttentionPost) does.
+        b.gate = config.IsDenseQwenAttention() ? nullptr
+                                               : executor->arena_.d_ssm_gate;
         b.out = executor->arena_.d_ssm_out;
         b.kv_len = st.start_pos + static_cast<std::uint32_t>(st.ctx.batch_size);
         b.q_pos_base = st.start_pos;
@@ -1922,10 +1926,14 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardPromptBatchMulti(
         b.kv_heads = config.num_key_value_heads;
         b.score_scale = 0.0F;
         b.q_stride = 0;
-        b.k_stride = config.head_dim;
-        b.v_stride = config.head_dim;
-        b.k_head_stride = st_maxctx * config.head_dim;
-        b.v_head_stride = st_maxctx * config.head_dim;
+        // The F16 plane is row-major [pos][kv_heads * head_dim] within a
+        // layer (written by the fused QK-norm/RoPE/KV-write kernel), so a
+        // row strides by the full KV width and heads sit inside the row;
+        // only the layer offset advances the base.
+        b.k_stride = config.num_key_value_heads * config.head_dim;
+        b.v_stride = b.k_stride;
+        b.k_head_stride = config.head_dim;
+        b.v_head_stride = config.head_dim;
         b.gate_stride = 0;
         b.out_stride = 0;
         b.window = 0;
