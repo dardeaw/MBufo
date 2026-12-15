@@ -2,6 +2,7 @@
 
 add_library(mbufo_qwen3_asr STATIC
   audio.cpp
+  live_text.cpp
   bpe.cpp
   config.cpp
   hip/transcription_runtime.cpp

@@ -7,6 +7,7 @@
 #include "src/cli/serve/websocket.hpp"
 #include "src/core/json.hpp"
 #include "src/models/qwen3_asr/audio.hpp"
+#include "src/models/qwen3_asr/live_text.hpp"
 
 namespace mbufo::server {
 namespace {
@@ -202,21 +203,70 @@ HttpResponse HandleAsrWebSocket(const HttpRequest& request,
           }
           audio_bytes.clear();
           const auto pcm = models::qwen3_asr::ResampleMono16k(audio);
-          models::qwen3_asr::TranscriptionRequest transcription{
-              .context = prompt, .language = language, .pcm16k = pcm};
           std::string published;
-          transcription.on_text = [&](std::string_view text) {
-            if (!text.starts_with(published))
-              return false;
-            if (text.size() == published.size())
-              return !socket.cancelled();
+          const auto send_delta = [&](std::string_view piece) {
+            if (piece.empty())
+              return true;
             auto delta = json::Value::object();
             delta["type"] = "conversation.item.input_audio_transcription.delta";
             delta["item_id"] = item;
             delta["content_index"] = 0;
-            delta["delta"] = std::string(text.substr(published.size()));
-            published = text;
+            delta["delta"] = std::string(piece);
             return send(std::move(delta));
+          };
+          // Live path (no prompt, English or auto language): before the
+          // commit's full transcribe, take two hypotheses over the growing
+          // utterance and emit their LocalAgreement-2 stable prefix, so text
+          // arrives while speaking. With a prompt or a fixed non-English
+          // language the results differ from a file transcribe, so those
+          // sessions keep the commit-only path below.
+          const bool live =
+              prompt.empty() && (!language.has_value() || language->empty() ||
+                                 language->starts_with("en"));
+          if (live && !socket.cancelled()) {
+            const auto transcribe_prefix = [&](std::size_t samples,
+                                               std::string* text) {
+              if (samples < 1600U)  // < 100 ms at 16 kHz: nothing stable yet
+                return false;
+              models::qwen3_asr::TranscriptionResult partial;
+              std::string failure;
+              return service.Transcribe(
+                  models::qwen3_asr::TranscriptionRequest{
+                      .pcm16k = std::span<const float>(pcm).first(samples)},
+                  [&] { return socket.cancelled(); }, &partial, &failure);
+            };
+            const std::size_t first = pcm.size() * 2U / 3U;
+            const std::size_t second = pcm.size();
+            std::string previous;
+            std::string current;
+            if (transcribe_prefix(first, &previous) &&
+                transcribe_prefix(second, &current)) {
+              const auto stable =
+                  models::qwen3_asr::StableLivePrefix(previous, current);
+              if (!stable.empty()) {
+                published.assign(stable);
+                if (!send_delta(stable))
+                  return;
+              }
+            }
+          }
+          models::qwen3_asr::TranscriptionRequest transcription{
+              .context = prompt, .language = language, .pcm16k = pcm};
+          transcription.on_text = [&](std::string_view text) {
+            if (!text.starts_with(published)) {
+              if (!published.empty() && live) {
+                // The full transcript revised already-sent live text: keep
+                // the sent words and resume after them (LiveFinalSuffix at
+                // completion), so deltas stay append-only meanwhile.
+                return true;
+              }
+              return false;
+            }
+            if (text.size() == published.size())
+              return !socket.cancelled();
+            const std::string piece(text.substr(published.size()));
+            published = text;
+            return send_delta(piece);
           };
           models::qwen3_asr::TranscriptionResult result;
           std::string failure;
@@ -231,6 +281,12 @@ HttpResponse HandleAsrWebSocket(const HttpRequest& request,
                  : "conversation.item.input_audio_transcription.failed";
           completed["item_id"] = item;
           completed["content_index"] = 0;
+          if (ok && live && !published.empty()) {
+            const auto suffix =
+                models::qwen3_asr::LiveFinalSuffix(published, result.text);
+            if (!send_delta(suffix))
+              return;
+          }
           if (ok)
             completed["transcript"] = result.text;
           else {
