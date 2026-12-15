@@ -53,6 +53,7 @@
 #include "src/cli/serve/trace.hpp"
 #include "src/cli/serve/tts_service.hpp"
 #include "src/cli/serve/audio_stream.hpp"
+#include "src/cli/serve/audio_jobs.hpp"
 #include "src/cli/serve/yue2_service.hpp"
 #include "src/models/yue2/config.hpp"
 #ifdef MBUFO_HAVE_D3_NPU
@@ -1023,6 +1024,7 @@ int RunServe(std::span<const char* const> args) {
   std::shared_ptr<server::ModelRegistry> registry;
   std::shared_ptr<server::ModelAdminService> admin;
   std::shared_ptr<server::VideoJobService> video_jobs;
+  std::shared_ptr<server::AudioJobService> audio_jobs;
   std::shared_ptr<server::TtsService> tts;
   std::shared_ptr<server::AsrService> asr;
   std::shared_ptr<server::ImageService> images;
@@ -1264,6 +1266,15 @@ int RunServe(std::span<const char* const> args) {
                      "Request", &seconds);
     parser.AddFlag("", "--plan-only", "Only generate the ABC score plan",
                    "Request", &plan_only);
+    std::filesystem::path storage_root = "audio-jobs";
+    parser.AddOption("", "--jobs-root", "DIR",
+                     "Audio job storage directory (server mode)", "Storage",
+                     &storage_root);
+    std::uint64_t ttl_seconds = 3600;
+    parser.AddOption("", "--ttl", "SECONDS",
+                     "Completed audio artifact lifetime (server mode)",
+                     "Storage", &ttl_seconds);
+    add_server_options(parser, false);
     if (!parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << '\n';
       return 2;
@@ -1274,10 +1285,12 @@ int RunServe(std::span<const char* const> args) {
     }
     if (!prepare_server_options())
       return 2;
-    if (model.empty() || prompt.empty() || out_path.empty()) {
-      std::cerr << "Error: --model, --prompt and --out are required\n";
+    if (model.empty()) {
+      std::cerr << "Error: --model <DIR> is required\n";
       return 2;
     }
+    if (!out_path.empty()) {
+      // One-shot mode: --out writes the WAV (or the plan) and exits.
     server::Yue2Service service(server::Yue2ServiceOptions{
         .model_root = model, .vae_root = vae_model});
     if (!service.ready()) {
@@ -1389,6 +1402,41 @@ int RunServe(std::span<const char* const> args) {
               << " channels=" << channels
               << " frames=" << (result.samples.size() / channels) << '\n';
     return 0;
+    }
+    // Server mode: POST /v1/audio/generations creates jobs on this process.
+    if (ttl_seconds == 0 ||
+        ttl_seconds >
+            static_cast<std::uint64_t>(std::chrono::seconds::max().count())) {
+      std::cerr << "Error: --ttl must be a positive duration\n";
+      return 2;
+    }
+    ModelLoadLog load_log("yue2", model);
+    auto yue2_service = std::make_shared<server::Yue2Service>(
+        server::Yue2ServiceOptions{.model_root = model,
+                                   .vae_root = vae_model});
+    if (!yue2_service->ready()) {
+      std::cerr << "Error loading YuE2: "
+                << yue2_service->initialization_error() << '\n';
+      return 1;
+    }
+    audio_jobs = std::make_shared<server::AudioJobService>(
+        server::AudioJobServiceOptions{
+            .storage_root = storage_root,
+            .queue_capacity = 1,
+            .artifact_ttl = std::chrono::seconds(
+                static_cast<std::chrono::seconds::rep>(ttl_seconds)),
+            .id_factory = {},
+            .now = {},
+            .runner = {},
+        },
+        yue2_service);
+    if (!audio_jobs->ready()) {
+      std::cerr << "Error enabling YuE2 audio service: "
+                << audio_jobs->initialization_error() << '\n';
+      return 1;
+    }
+    load_log.Complete(
+        "model=YuE2-3B sessions=1 queue_capacity=1 weights=loaded", false);
   } else if (subcommand == "tts" || subcommand == "asr") {
     const bool is_tts = subcommand == "tts";
     SpeechOptions options{.context = is_tts ? 4096U : 1024U};
@@ -2372,7 +2420,7 @@ int RunServe(std::span<const char* const> args) {
   // run() joins every request thread, so no hook call outlives it.
   std::atomic<bool> device_lost{false};
   server::HttpServer server(
-      host, port, backend, video_jobs, tts, asr,
+      host, port, backend, video_jobs, audio_jobs, tts, asr,
       server::HttpServerOptions{
           .max_request_body_bytes = max_request_body_bytes,
           .max_connections = max_connections,

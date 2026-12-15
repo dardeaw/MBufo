@@ -55,6 +55,7 @@
 #ifdef MBUFO_HAVE_D3_NPU
 #include "src/cli/serve/d3_service.hpp"
 #endif
+#include "src/cli/serve/audio_api.hpp"
 #include "src/cli/serve/video_api.hpp"
 #include "src/cli/serve/video_jobs.hpp"
 #include "src/cli/serve/websocket.hpp"
@@ -808,6 +809,7 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
 
 HttpResponse ListModels(TextGenerationBackend* backend,
                         const VideoJobService* video_jobs,
+                        const AudioJobService* audio_jobs,
                         const TtsService* tts, const AsrService* asr,
                         const ImageService* images) {
   json::Value resp = json::Value::object();
@@ -855,6 +857,15 @@ HttpResponse ListModels(TextGenerationBackend* backend,
       model["capability"] = "video";
       data.push_back(std::move(model));
     }
+  }
+  if (audio_jobs != nullptr && audio_jobs->ready()) {
+    json::Value model = json::Value::object();
+    model["id"] = audio_jobs->model_id();
+    model["object"] = "model";
+    model["created"] = Now();
+    model["owned_by"] = "operator-supplied-yue2";
+    model["capability"] = "audio_generation";
+    data.push_back(std::move(model));
   }
   if (tts != nullptr && tts->ready()) {
     json::Value model = json::Value::object();
@@ -915,6 +926,7 @@ std::string RequestedModelName(const HttpRequest& req) {
 /// /v1/models for a multi-model registry: one entry per loaded model id.
 HttpResponse RegistryModels(const ModelRegistry& registry,
                             const VideoJobService* video_jobs,
+                            const AudioJobService* audio_jobs,
                             const TtsService* tts, const AsrService* asr,
                             const ImageService* images) {
   json::Value resp = json::Value::object();
@@ -942,6 +954,15 @@ HttpResponse RegistryModels(const ModelRegistry& registry,
     m["id"] = "minimax-h3"; m["object"] = "model"; m["created"] = Now();
     m["owned_by"] = "operator-supplied-minimax"; m["capability"] = "video";
     data.push_back(std::move(m));
+  }
+  if (audio_jobs != nullptr && audio_jobs->ready()) {
+    json::Value model = json::Value::object();
+    model["id"] = audio_jobs->model_id();
+    model["object"] = "model";
+    model["created"] = Now();
+    model["owned_by"] = "operator-supplied-yue2";
+    model["capability"] = "audio_generation";
+    data.push_back(std::move(model));
   }
   if (tts != nullptr && tts->ready()) {
     json::Value m = json::Value::object();
@@ -2277,6 +2298,7 @@ struct HttpServer::ConnectionWorker {
 HttpServer::HttpServer(std::string host, int port,
                        std::shared_ptr<TextGenerationBackend> backend,
                        std::shared_ptr<VideoJobService> video_jobs,
+                       std::shared_ptr<AudioJobService> audio_jobs,
                        std::shared_ptr<TtsService> tts,
                        std::shared_ptr<AsrService> asr,
                        HttpServerOptions options,
@@ -2292,6 +2314,7 @@ HttpServer::HttpServer(std::string host, int port,
       admin_(std::move(admin)),
       npu_registry_(std::move(npu_registry)),
       video_jobs_(std::move(video_jobs)),
+      audio_jobs_(std::move(audio_jobs)),
       tts_(std::move(tts)),
       asr_(std::move(asr)),
       images_(std::move(images)),
@@ -2620,6 +2643,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
         registry_ != nullptr ? registry_->Default() : backend_;
     const bool ready = (active_backend != nullptr && active_backend->ready()) ||
                        (video_jobs_ != nullptr && video_jobs_->ready()) ||
+                       (audio_jobs_ != nullptr && audio_jobs_->ready()) ||
                        (tts_ != nullptr && tts_->ready()) ||
                        (asr_ != nullptr && asr_->ready()) || images_ != nullptr;
     if (!ready) {
@@ -2632,6 +2656,8 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       body["model"] = active_backend->model_id();
     } else if (asr_ != nullptr && asr_->ready()) {
       body["model"] = asr_->model_id();
+    } else if (audio_jobs_ != nullptr && audio_jobs_->ready()) {
+      body["model"] = audio_jobs_->model_id();
     } else if (tts_ != nullptr && tts_->ready()) {
       body["model"] = tts_->model_id();
     } else if (images_ != nullptr) {
@@ -2644,10 +2670,11 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
   if (req.method == "GET" &&
       (req.path == "/v1/models" || req.path == "/models")) {
     if (registry_ != nullptr)
-      return RegistryModels(*registry_, video_jobs_.get(), tts_.get(),
-                            asr_.get(), images_.get());
-    return ListModels(backend_.get(), video_jobs_.get(), tts_.get(), asr_.get(),
-                      images_.get());
+      return RegistryModels(*registry_, video_jobs_.get(),
+                            audio_jobs_.get(), tts_.get(), asr_.get(),
+                            images_.get());
+    return ListModels(backend_.get(), video_jobs_.get(), audio_jobs_.get(),
+                      tts_.get(), asr_.get(), images_.get());
   }
   if (req.path == "/v1/images/generations" || req.path == "/v1/images/edits") {
     if (images_ != nullptr) {
@@ -2687,6 +2714,14 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       return Err(503, "Service Unavailable", "ASR is not configured",
                  "server_error", "asr_service_unavailable");
     return HandleAsrWebSocket(req, *asr_);
+  }
+  if (IsAudioApiPath(req.path)) {
+    if (audio_jobs_ == nullptr || !audio_jobs_->ready()) {
+      return Err(503, "Service Unavailable",
+                 "YuE2 audio service is not configured", "server_error",
+                 "audio_service_unavailable");
+    }
+    return HandleAudioApiRequest(req, *audio_jobs_);
   }
   if (IsVideoApiPath(req.path)) {
     if (video_jobs_ == nullptr || !video_jobs_->ready()) {

@@ -408,6 +408,14 @@ std::string Yue2Service::model_id() const {
   return "YuE2-3B";
 }
 
+models::yue2::GenerationDefaults Yue2Service::generation_defaults() const {
+#if defined(ENGINE_ENABLE_HIP)
+  return impl_->defaults;
+#else
+  return {};
+#endif
+}
+
 std::uint32_t Yue2Service::sample_rate() const {
 #if defined(ENGINE_ENABLE_HIP)
   return impl_->engine ? impl_->engine->SampleRate() : 0;

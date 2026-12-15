@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "src/models/yue2/config.hpp"
 #include "src/models/yue2/protocol.hpp"
 
 namespace mbufo::server {
@@ -56,6 +57,9 @@ public:
   [[nodiscard]] const std::string& initialization_error() const noexcept;
   [[nodiscard]] std::string model_id() const;
   [[nodiscard]] std::uint32_t sample_rate() const;
+  /// The loaded model's generation defaults (sampling + ODE steps), so
+  /// job runners can fill unset request fields exactly like the CLI.
+  [[nodiscard]] models::yue2::GenerationDefaults generation_defaults() const;
 
   /// Synchronous generation (one request at a time). `is_cancelled`, when
   /// set, aborts between stages/steps. On failure returns false and sets

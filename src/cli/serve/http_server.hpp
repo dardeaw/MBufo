@@ -31,6 +31,7 @@ class NpuModelRegistry;
 namespace mbufo::server {
 
 class ModelAdminService;
+class AudioJobService;
 class VideoJobService;
 class TtsService;
 class AsrService;
@@ -140,6 +141,7 @@ public:
   HttpServer(std::string host, int port,
              std::shared_ptr<TextGenerationBackend> backend,
              std::shared_ptr<VideoJobService> video_jobs = nullptr,
+             std::shared_ptr<AudioJobService> audio_jobs = nullptr,
              std::shared_ptr<TtsService> tts = nullptr,
              std::shared_ptr<AsrService> asr = nullptr,
              HttpServerOptions options = {},
@@ -186,6 +188,7 @@ private:
   std::shared_ptr<ModelAdminService> admin_;
   std::shared_ptr<mbufo::core::npu::NpuModelRegistry> npu_registry_;
   std::shared_ptr<VideoJobService> video_jobs_;
+  std::shared_ptr<AudioJobService> audio_jobs_;
   std::shared_ptr<TtsService> tts_;
   std::shared_ptr<AsrService> asr_;
   std::shared_ptr<D3Service> d3_;
