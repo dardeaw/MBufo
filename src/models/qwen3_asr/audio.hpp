@@ -27,6 +27,9 @@ struct LogMelFeatures {
   std::size_t frames{0};
 };
 
+/// Decodes a recorded file: WAV (strict reader), FLAC, MP3, Ogg Vorbis or
+/// Ogg Opus (libsndfile, mixed to mono). At most 8 channels, 192 kHz and
+/// 30 minutes.
 [[nodiscard]] bool DecodeWav(std::span<const std::byte> bytes,
                              AudioBuffer* output, std::string* error = nullptr);
 

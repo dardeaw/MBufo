@@ -11,6 +11,7 @@
   libjpeg,
   libwebp,
   openssl,
+  libsndfile,
   ffmpeg-headless,
   rocmPackages,
   releaseVersion ? null,
@@ -72,6 +73,7 @@ stdenv.mkDerivation {
     libjpeg
     libwebp
     openssl
+    libsndfile
     ffmpeg-headless
     rocmPackages.clr
     rocmPackages.hipblas

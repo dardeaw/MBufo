@@ -1,5 +1,7 @@
 #include "src/models/qwen3_asr/audio.hpp"
 
+#include <sndfile.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -152,6 +154,148 @@ AudioBuffer DecodeWavBytes(std::span<const std::byte> bytes) {
   return output;
 }
 
+// Encoded uploads (FLAC, MP3, Ogg Vorbis/Opus) are decoded from memory with
+// libsndfile through a clamped virtual-IO adapter. ASR only needs mono, so
+// the channels are mixed down while decoding. The WAV reader's caps apply:
+// 1-8 channels, 192 kHz, 30 minutes.
+struct MemoryAudioSource {
+  const std::byte* data{nullptr};
+  std::size_t size{0};
+  std::int64_t position{0};
+};
+
+sf_count_t MemoryGetFilelen(void* user) {
+  return static_cast<sf_count_t>(
+      static_cast<const MemoryAudioSource*>(user)->size);
+}
+
+sf_count_t MemorySeek(sf_count_t offset, int whence, void* user) {
+  auto* source = static_cast<MemoryAudioSource*>(user);
+  std::int64_t base = 0;
+  switch (whence) {
+    case SEEK_SET:
+      base = 0;
+      break;
+    case SEEK_CUR:
+      base = source->position;
+      break;
+    case SEEK_END:
+      base = static_cast<std::int64_t>(source->size);
+      break;
+    default:
+      return -1;
+  }
+  const std::int64_t target = base + static_cast<std::int64_t>(offset);
+  if (target < 0 || target > static_cast<std::int64_t>(source->size))
+    return -1;
+  source->position = target;
+  return static_cast<sf_count_t>(target);
+}
+
+sf_count_t MemoryRead(void* ptr, sf_count_t count, void* user) {
+  auto* source = static_cast<MemoryAudioSource*>(user);
+  if (source->position < 0 ||
+      static_cast<std::size_t>(source->position) >= source->size)
+    return 0;
+  const std::size_t available =
+      source->size - static_cast<std::size_t>(source->position);
+  const std::size_t wanted =
+      count > 0 ? static_cast<std::size_t>(count) : std::size_t{0};
+  const std::size_t copied = std::min(wanted, available);
+  std::memcpy(ptr, source->data + source->position, copied);
+  source->position += static_cast<std::int64_t>(copied);
+  return static_cast<sf_count_t>(copied);
+}
+
+sf_count_t MemoryTell(void* user) {
+  return static_cast<sf_count_t>(
+      static_cast<const MemoryAudioSource*>(user)->position);
+}
+
+[[nodiscard]] bool IsEncodedAudio(std::span<const std::byte> bytes) {
+  const auto starts_with = [&](std::size_t offset, std::string_view tag) {
+    return bytes.size() >= offset + tag.size() &&
+           std::memcmp(bytes.data() + offset, tag.data(), tag.size()) == 0;
+  };
+  // FLAC stream marker.
+  if (starts_with(0, "fLaC"))
+    return true;
+  // Ogg container (Vorbis or Opus inside).
+  if (starts_with(0, "OggS"))
+    return true;
+  // MP3: ID3v2 tag, or an MPEG audio frame sync (0xFFE*).
+  if (starts_with(0, "ID3"))
+    return true;
+  return bytes.size() >= 2 && bytes[0] == std::byte{0xFF} &&
+         (std::to_integer<unsigned char>(bytes[1]) & 0xE0U) == 0xE0U;
+}
+
+AudioBuffer DecodeEncodedBytes(std::span<const std::byte> bytes) {
+  MemoryAudioSource source{
+      .data = bytes.data(), .size = bytes.size(), .position = 0};
+  SF_VIRTUAL_IO vio{};
+  vio.get_filelen = &MemoryGetFilelen;
+  vio.seek = &MemorySeek;
+  vio.read = &MemoryRead;
+  vio.write = nullptr;
+  vio.tell = &MemoryTell;
+  SF_INFO info{};
+  SNDFILE* handle = sf_open_virtual(&vio, SFM_READ, &info, &source);
+  if (handle == nullptr) {
+    throw std::invalid_argument(
+        std::string("Qwen3-ASR audio could not be decoded (") +
+        sf_strerror(nullptr) + ")");
+  }
+  struct Closer {
+    void operator()(SNDFILE* h) const { sf_close(h); }
+  };
+  std::unique_ptr<SNDFILE, Closer> file(handle);
+  if (info.channels == 0 || info.channels > kMaximumChannels ||
+      info.samplerate == 0 ||
+      info.samplerate > static_cast<int>(kMaximumSampleRate) ||
+      info.frames <= 0) {
+    throw std::invalid_argument(
+        "Qwen3-ASR audio must have 1 to 8 channels and at most 192 kHz");
+  }
+  const std::uint64_t frames = static_cast<std::uint64_t>(info.frames);
+  if (frames > kMaximumSeconds * static_cast<std::uint64_t>(info.samplerate)) {
+    throw std::length_error("Qwen3-ASR audio must be at most 30 minutes");
+  }
+  AudioBuffer output{
+      .sample_rate = static_cast<std::uint32_t>(info.samplerate),
+      .channels = 1,
+  };
+  output.samples.reserve(static_cast<std::size_t>(frames));
+  std::vector<float> interleaved(8192U *
+                                 static_cast<std::size_t>(info.channels));
+  while (output.samples.size() < frames) {
+    const sf_count_t got = sf_readf_float(
+        handle, interleaved.data(),
+        static_cast<sf_count_t>(interleaved.size() /
+                                static_cast<std::size_t>(info.channels)));
+    if (got <= 0)
+      break;
+    for (sf_count_t frame = 0; frame < got; ++frame) {
+      double sum = 0.0;
+      for (int channel = 0; channel < info.channels; ++channel) {
+        const float value = interleaved[static_cast<std::size_t>(
+            frame * info.channels + channel)];
+        if (!std::isfinite(value)) {
+          throw std::invalid_argument(
+              "Qwen3-ASR audio contains non-finite samples");
+        }
+        sum += value;
+      }
+      output.samples.push_back(
+          static_cast<float>(sum / static_cast<double>(info.channels)));
+    }
+  }
+  if (output.samples.empty()) {
+    throw std::invalid_argument("Qwen3-ASR audio contains no samples");
+  }
+  return output;
+}
+
 std::int64_t ReflectIndex(std::int64_t index, std::int64_t length) {
   if (length <= 1) {
     return 0;
@@ -293,7 +437,11 @@ bool DecodeWav(std::span<const std::byte> bytes, AudioBuffer* output,
   }
   *output = {};
   try {
-    *output = DecodeWavBytes(bytes);
+    // PCM/float WAV keep the strict reader (bit-exact samples, unchanged
+    // transcripts); encoded uploads go to libsndfile with channels already
+    // mixed to mono.
+    *output = IsEncodedAudio(bytes) ? DecodeEncodedBytes(bytes)
+                                    : DecodeWavBytes(bytes);
     return true;
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
