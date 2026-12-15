@@ -123,7 +123,7 @@ public:
                   const mbufo::sampling::SamplingConfig&,
                   const CancellationCheck&, const TokenCallback&,
                   std::string_view, const std::vector<std::string>&,
-                  bool) override {
+                  bool, bool) override {
     return {};
   }
 

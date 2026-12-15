@@ -153,6 +153,7 @@ public:
       return restored_snapshot_bytes_;
     }
     [[nodiscard]] double restore_ms() const noexcept { return restore_ms_; }
+    [[nodiscard]] bool capturing() const noexcept { return capture_; }
     [[nodiscard]] bool restored_from_disk() const noexcept {
       return restored_from_disk_;
     }
@@ -216,6 +217,7 @@ public:
     std::size_t restored_snapshot_bytes_{0};
     double restore_ms_{0.0};
     bool restored_from_disk_{false};
+    bool capture_{true};
     std::size_t reserved_snapshot_bytes_{0};
     SnapshotPurpose snapshot_purpose_{SnapshotPurpose::kContinuation};
     std::size_t prompt_tokens_{0};
@@ -249,7 +251,8 @@ public:
       std::span<const std::uint8_t> input_identity = {},
       const std::function<void(ContinuationState&)>& prepare_state = {},
       bool reuse_prompt = true, std::size_t stable_prefix_tokens = 0,
-      std::span<const ContinuationInputPrefix> input_prefixes = {});
+      std::span<const ContinuationInputPrefix> input_prefixes = {},
+      bool capture = true);
 
   /// Longest retained prefix of prompt with a matching input identity,
   /// ignoring stable-prefix fallback rules. Leases nothing.

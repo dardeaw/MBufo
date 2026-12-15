@@ -159,6 +159,13 @@ std::optional<HttpResponse> ParseOpenAiResponseControls(const json::Value& body,
                    "invalid_cache_prompt");
     chat->cache_prompt = cache->as_bool();
   }
+  if (const auto* capture = body.find("cache_capture");
+      capture != nullptr && !capture->is_null()) {
+    if (!capture->is_bool())
+      return Error(400, "Bad Request", "'cache_capture' must be a boolean",
+                   "invalid_cache_capture");
+    chat->cache_capture = capture->as_bool();
+  }
   if (const auto* reasoning = body.find("reasoning");
       reasoning && !reasoning->is_null()) {
     if (!reasoning->is_object())

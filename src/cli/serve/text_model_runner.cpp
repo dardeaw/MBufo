@@ -980,6 +980,9 @@ struct TextRunnerPool::Request::Impl {
     }
     if (lease.restored_from_disk() && prefill_offset == prompt.size())
       count = prompt.size();
+    // A read-only lease captures nothing: no early snapshot target.
+    if (!lease.capturing())
+      count = prompt.size();
     // Cancellation can leave a component live frontier past the stable
     // checkpoint. That earlier state cannot be captured here; keep its
     // immutable fallback and freeze the complete prompt before decoding.
@@ -1037,6 +1040,8 @@ struct TextRunnerPool::Request::Impl {
   }
 
   void CapturePromptSnapshot(bool wait = true) noexcept {
+    if (!lease.capturing())
+      return;
     if (boundary_capture) {
       if (!wait && snapshot_future.wait_for(std::chrono::seconds(0)) !=
                        std::future_status::ready)
@@ -1546,7 +1551,8 @@ std::span<const std::uint8_t> TextRunnerPool::Request::input_identity(
 
 std::size_t TextRunnerPool::Request::ShareCheckpoint(
     std::size_t common_tokens) {
-  if (!*this || impl_->decode_ready || impl_->stopped)
+  if (!*this || impl_->decode_ready || impl_->stopped ||
+      !impl_->lease.capturing())
     return 0;
   const auto capabilities = impl_->runner->Descriptor().capabilities;
   if (!capabilities.incremental_prefill || !capabilities.prefix_reuse ||
@@ -2320,6 +2326,14 @@ TextRunnerPool::Request::CommitMetrics TextRunnerPool::Request::Commit() {
     impl_.reset();
     return {};
   }
+  if (!impl_->lease.capturing()) {
+    // Read-only: keep nothing, but still report what was reused.
+    CommitMetrics metrics;
+    metrics.component_cache = component_cache_metrics();
+    impl_->lease.Invalidate();
+    impl_.reset();
+    return metrics;
+  }
   const auto capabilities = impl_->runner->Descriptor().capabilities;
   std::vector<ContinuationToken> checkpoint = impl_->prompt;
   checkpoint.insert(checkpoint.end(), impl_->generated.begin(),
@@ -2372,6 +2386,12 @@ TextRunnerPool::Request::Cancel() noexcept {
     if (!capabilities.prefix_reuse) {
       Invalidate();
       return {};
+    }
+    if (!impl_->lease.capturing()) {
+      CommitMetrics metrics;
+      metrics.component_cache = component_cache_metrics();
+      Invalidate();
+      return metrics;
     }
     std::vector<ContinuationToken> checkpoint;
     if (impl_->state_reusable &&
@@ -2620,7 +2640,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     const sampling::SamplingConfig& sampling_config,
     const CancellationCheck& is_cancelled,
     std::shared_ptr<const TextPromptContext> context, bool reuse_prompt,
-    std::size_t cache_prefix_tokens, bool stop_at_eos) {
+    std::size_t cache_prefix_tokens, bool stop_at_eos, bool capture) {
   sampling_config.Validate();
   if (prompt.empty()) {
     throw std::invalid_argument("text runner prompt must not be empty");
@@ -2640,7 +2660,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
   if (impl_->component_cache) {
     auto lease = impl_->component_cache->Acquire(
         prompt, is_cancelled, context, reuse_prompt, cache_prefix_tokens,
-        stop_at_eos);
+        stop_at_eos, capture);
     if (!lease)
       return {};
     Request request(std::make_unique<Request::Impl>(
@@ -2648,7 +2668,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
         std::move(prompt), std::vector<std::size_t>{}, sampling_config,
         std::move(context), cache_prefix_tokens, capacity() > 1));
     request.impl_->cancelled = is_cancelled;
-    if (reuse_prompt) {
+    if (reuse_prompt && capture) {
       const auto common = impl_->component_cache->CachedPrefixTokens(
           request.prompt(), request.impl_->context.get(), true);
       if (common >=
@@ -2679,7 +2699,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
         text_state.SetStopAtEos(stop_at_eos);
         impl_->validated.runner->SetPromptContext(text_state, context);
       },
-      reuse_prompt, cache_prefix_tokens, input_prefixes);
+      reuse_prompt, cache_prefix_tokens, input_prefixes, capture);
   if (!lease) {
     return {};
   }
@@ -2687,7 +2707,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
   // Freeze it before the first branch mutates it, so peers restore the same
   // decode history instead of feeding generated output through prefill.
   // C1 captures any required fallback immediately before prefill instead.
-  if (impl_->cache->capacity() > 1 && lease.cache_hit() &&
+  if (capture && impl_->cache->capacity() > 1 && lease.cache_hit() &&
       impl_->validated.descriptor.capabilities.snapshot &&
       impl_->validated.descriptor.capabilities.fork &&
       !(is_cancelled && is_cancelled())) {

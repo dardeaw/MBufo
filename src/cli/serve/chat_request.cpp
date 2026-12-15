@@ -845,6 +845,14 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     }
     output->chat.cache_prompt = cache_prompt->as_bool();
   }
+  if (const auto* cache_capture = body.find("cache_capture");
+      cache_capture != nullptr && !cache_capture->is_null()) {
+    if (!cache_capture->is_bool()) {
+      return Error(400, "Bad Request", "'cache_capture' must be a boolean",
+                   "invalid_cache_capture");
+    }
+    output->chat.cache_capture = cache_capture->as_bool();
+  }
   if (const auto error =
           ParseStopSequences(body.find("stop"), StopSequenceFormat::kOpenAi,
                              &output->chat.stop_sequences)) {

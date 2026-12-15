@@ -652,6 +652,8 @@ struct ComponentTextCache::Lease::Impl {
   std::size_t cached{}, restored{}, stable{}, capture_boundary{};
   double restore_time{};
   bool disk_hit{}, active{true}, preserve_source{}, ram_only_capture{false};
+  // False (read-only lease): skip all RAM/disk/frontier retention.
+  bool capture{true};
   cache::CheckpointId source{};
   std::array<cache::CheckpointId, cache::RetentionPolicy::kRecordLimit>
       edit_boundaries{};
@@ -948,7 +950,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     std::span<const ContinuationToken> prompt,
     const ContinuationCache::CancellationCheck& cancelled,
     std::shared_ptr<const TextPromptContext> context, bool reuse,
-    std::size_t stable, bool stop_at_eos) {
+    std::size_t stable, bool stop_at_eos, bool capture) {
   if (cancelled && cancelled())
     return {};
   auto input = Inputs(prompt.size(), context.get());
@@ -967,7 +969,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     if (reuse && !found.selected)
       common =
           impl_->index.CommonPrefixTokens({impl_->identity, prompt, input});
-    if (found.selected && found.selected->live) {
+    if (capture && found.selected && found.selected->live) {
       const auto location = *found.selected->live;
       auto& selected_entry = *impl_->entries.at(location.slot.value - 1);
       if (!selected_entry.busy) {
@@ -1063,6 +1065,12 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         if (ready)
           entry = ready;
       }
+      // A read-only lease that cold-takes the matched frontier's slot would
+      // discard it anyway; continue it in place instead of recomputing.
+      if (!capture && entry && found.selected && found.selected->live &&
+          entry ==
+              impl_->entries.at(found.selected->live->slot.value - 1).get())
+        live = *found.selected->live;
     }
     if (!entry)
       throw cache::SlotBusy();
@@ -1083,6 +1091,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     auto slot = entry->slot->Acquire(live);
     lease = std::make_unique<Lease>(std::make_unique<Lease::Impl>(
         impl_.get(), entry, std::move(slot), prompt, input, stable));
+    lease->impl_->capture = capture;
     auto& request = *lease->impl_;
     request.state->SetCancellationCheck(cancelled);
     request.state->SetStopAtEos(stop_at_eos);
@@ -1498,9 +1507,14 @@ bool ComponentTextCache::Lease::HasSnapshotFor(
        cache::InputIdentity(tokens.size(), At(impl_->input, bound))},
       tokens.size());
 }
+bool ComponentTextCache::Lease::capturing() const noexcept {
+  return impl_->capture;
+}
 bool ComponentTextCache::Lease::TryReserveSnapshot(
     std::size_t bytes, std::size_t boundary, bool preserve,
     SnapshotPurpose purpose, std::span<const ContinuationToken> tokens) {
+  if (!impl_->capture)
+    return false;
   if (!boundary || boundary > impl_->prompt.size() ||
       (bytes > impl_->cache->budget &&
        (!impl_->cache->queue || purpose == SnapshotPurpose::kHistory)))
@@ -1780,6 +1794,10 @@ std::size_t ComponentTextCache::Lease::Commit(
     std::vector<ContinuationToken> tokens,
     std::shared_ptr<const ContinuationSnapshot> snapshot,
     std::vector<ContinuationToken> live) {
+  if (!impl_->capture) {
+    Invalidate();
+    return 0;
+  }
   auto bytes =
       snapshot ? PublishSnapshot(std::move(tokens), std::move(snapshot), true)
                : 0;
@@ -1876,6 +1894,8 @@ void ComponentTextCache::Lease::Invalidate() noexcept {
 
 std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
     std::size_t stable) const {
+  if (!impl_->capture)
+    return {};
   const auto& adapter = *impl_->cache->resources->adapter;
   std::size_t private_bytes = 0;
   for (const auto& d : adapter.Components())
@@ -1936,6 +1956,9 @@ FORWARD_RESULT(std::size_t, cached_tokens, const noexcept, (), ())
 FORWARD_RESULT(std::size_t, restored_snapshot_bytes, const noexcept, (), ())
 FORWARD_RESULT(double, restore_ms, const noexcept, (), ())
 FORWARD_RESULT(bool, restored_from_disk, const noexcept, (), ())
+bool ServingCacheLease::capturing() const noexcept {
+  return component_ ? component_->capturing() : legacy_.capturing();
+}
 FORWARD_RESULT(ContinuationLookup, lookup, const noexcept, (), ())
 FORWARD_RESULT(bool, HasSnapshotFor, const,
                (std::span<const ContinuationToken> tokens), (tokens))

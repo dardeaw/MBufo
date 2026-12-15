@@ -563,6 +563,20 @@ versus not, which reuse identically and interoperate within one conversation.
 `/v1/completions` or `/completion` bypasses lookup for a single request. The
 result can still populate the cache. `null` keeps the default, `true`.
 
+`cache_capture: false` on the same endpoints makes a request read-only with
+respect to the cache: it still restores matching RAM or disk checkpoints when
+`cache_prompt` is `true`, but retains nothing new from this request — no
+prompt, grid, shared-prefix or frontier checkpoints in RAM or on disk, no
+live-frontier indexing on completion or cancellation, and no prefill splits
+for intermediate checkpoints. Continuing another session's idle live frontier
+in place would discard it on release, so the request takes another slot and
+recomputes whatever no checkpoint covers, unless cold selection lands on that
+frontier's slot anyway, in which case it continues there. It can still wait
+behind a capturing peer's shared-prefix checkpoint. Restoring a checkpoint
+still refreshes its recency. `null` keeps the default, `true`; a non-boolean
+returns 400 (`invalid_cache_capture` on Chat and Responses,
+`'cache_capture' must be a boolean` on the completion endpoints).
+
 ## Observing it
 
 | Log line | Meaning |

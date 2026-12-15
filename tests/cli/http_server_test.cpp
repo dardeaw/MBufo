@@ -112,12 +112,13 @@ public:
       const CancellationCheck& cancellation, bool stream, bool ignore_eos,
       std::string_view client_id,
       const std::vector<std::string>& stop_sequences, bool return_progress,
-      bool cache_prompt) override {
+      bool cache_prompt, bool cache_capture) override {
     last_ignore_eos = ignore_eos;
     return std::make_shared<ProgressRequest>(
         TextGenerationBackend::start_complete(
             prompt, max_tokens, sampling, cancellation, stream, false,
-            client_id, stop_sequences, return_progress, cache_prompt),
+            client_id, stop_sequences, return_progress, cache_prompt,
+            cache_capture),
         progress, admit.load());
   }
   std::shared_ptr<GenerationRequest> start_chat(
@@ -156,9 +157,11 @@ public:
                   const CancellationCheck& cancel, const TokenCallback& token,
                   std::string_view client_id = "anonymous",
                   const std::vector<std::string>& stop_sequences = {},
-                  bool cache_prompt = true) override {
+                  bool cache_prompt = true,
+                  bool cache_capture = true) override {
     ++calls;
     last_cache_prompt = cache_prompt;
+    last_cache_capture = cache_capture;
     if (failure == 1)
       throw std::length_error("context exceeded");
     if (failure == 2)
@@ -242,6 +245,7 @@ public:
   std::atomic<int> calls{0};
   std::atomic<bool> last_ignore_eos{false};
   std::atomic<bool> last_cache_prompt{true};
+  std::atomic<bool> last_cache_capture{true};
   std::vector<PromptProgress> progress;
   // Report a scheduler admission before generation, as the HIP backend does.
   std::atomic<bool> admit{false};
@@ -2926,6 +2930,25 @@ void TestResponseSamplingDefaults() {
     ExpectStatus(server.Post("/v1/responses", body.dump()), 400);
     assert(server.backend->calls == calls);
   }
+  // cache_capture mirrors cache_prompt: null keeps the default, non-bool 400s.
+  ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+  assert(server.backend->LastCall().chat.cache_capture);
+  for (const bool capture : {false, true}) {
+    body["cache_capture"] = capture;
+    ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+    assert(server.backend->LastCall().chat.cache_capture == capture);
+  }
+  body["cache_capture"] = false;
+  ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+  body["cache_capture"] = mbufo::json::Value();
+  ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+  assert(server.backend->LastCall().chat.cache_capture);
+  for (const char* invalid : {"0", "\"false\""}) {
+    body["cache_capture"] = mbufo::json::parse(invalid);
+    const int calls = server.backend->calls;
+    ExpectStatus(server.Post("/v1/responses", body.dump()), 400);
+    assert(server.backend->calls == calls);
+  }
 }
 
 void TestStreamingFraming() {
@@ -3146,6 +3169,14 @@ void TestRawCompletionCachePrompt() {
     ExpectStatus(server.Post(path, R"({"prompt":"hello","cache_prompt":true})"),
                  200);
     assert(server.backend->last_cache_prompt);
+    ExpectStatus(
+        server.Post(path, R"({"prompt":"hello","cache_capture":false})"), 200);
+    assert(!server.backend->last_cache_capture);
+    ExpectStatus(
+        server.Post(path, R"({"prompt":"hello","cache_capture":true})"), 200);
+    assert(server.backend->last_cache_capture);
+    ExpectStatus(
+        server.Post(path, R"({"prompt":"hello","cache_capture":0})"), 400);
     // As in llama-server, null keeps the default.
     ExpectStatus(
         server.Post(path, R"({"prompt":"hello","cache_prompt":false})"), 200);

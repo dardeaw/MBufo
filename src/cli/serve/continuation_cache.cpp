@@ -220,6 +220,7 @@ ContinuationCache::Lease::Lease(Lease&& other) noexcept
           std::exchange(other.restored_snapshot_bytes_, 0)),
       restore_ms_(std::exchange(other.restore_ms_, 0.0)),
       restored_from_disk_(std::exchange(other.restored_from_disk_, false)),
+      capture_(other.capture_),
       reserved_snapshot_bytes_(
           std::exchange(other.reserved_snapshot_bytes_, 0)),
       snapshot_purpose_(other.snapshot_purpose_),
@@ -241,6 +242,7 @@ ContinuationCache::Lease& ContinuationCache::Lease::operator=(
     restored_snapshot_bytes_ = std::exchange(other.restored_snapshot_bytes_, 0);
     restore_ms_ = std::exchange(other.restore_ms_, 0.0);
     restored_from_disk_ = std::exchange(other.restored_from_disk_, false);
+    capture_ = other.capture_;
     reserved_snapshot_bytes_ = std::exchange(other.reserved_snapshot_bytes_, 0);
     snapshot_purpose_ = other.snapshot_purpose_;
     prompt_tokens_ = std::exchange(other.prompt_tokens_, 0);
@@ -282,6 +284,8 @@ bool ContinuationCache::Lease::TryReserveSnapshot(
     std::size_t snapshot_bytes, std::size_t token_count, bool preserve_source,
     SnapshotPurpose purpose,
     std::span<const ContinuationToken> replacement_prefix) {
+  if (!capture_)
+    return false;
   if (cache_ == nullptr) {
     throw std::logic_error("continuation cache lease is empty");
   }
@@ -314,6 +318,10 @@ std::size_t ContinuationCache::Lease::Commit(
     std::vector<ContinuationToken> tokens,
     std::shared_ptr<const ContinuationSnapshot> snapshot,
     std::vector<ContinuationToken> live_tokens) {
+  if (!capture_) {
+    Invalidate();
+    return 0;
+  }
   if (cache_ == nullptr) {
     throw std::logic_error("continuation cache lease is empty");
   }
@@ -423,7 +431,7 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     std::span<const std::uint8_t> input_identity,
     const std::function<void(ContinuationState&)>& prepare_state,
     bool reuse_prompt, std::size_t stable_prefix_tokens,
-    std::span<const ContinuationInputPrefix> input_prefixes) {
+    std::span<const ContinuationInputPrefix> input_prefixes, bool capture) {
   if (stable_prefix_tokens > prompt.size())
     throw std::invalid_argument("stable cache prefix exceeds prompt length");
   std::size_t previous = 0;
@@ -519,7 +527,7 @@ ContinuationCache::Lease ContinuationCache::Acquire(
     // A live final frontier can extend the immutable prompt snapshot. Prefer
     // it on equal prefix lengths too: no restoration or D2H copy is needed.
     std::size_t live_source = no_entry;
-    if (reuse_prompt && impl_->snapshot_mode()) {
+    if (capture && reuse_prompt && impl_->snapshot_mode()) {
       for (std::size_t index = 0; index < impl_->entries.size(); ++index) {
         const auto& entry = *impl_->entries[index];
         if (entry.available && !entry.live_tokens.empty() &&
@@ -674,6 +682,14 @@ ContinuationCache::Lease ContinuationCache::Acquire(
       }
       Lease lease(this, selected, cache_hit, cached_tokens, source,
                   restored_snapshot_bytes, restore_ms);
+      lease.capture_ = capture;
+      // Read-only: a cold take of the matched live frontier's slot would
+      // discard that frontier on release. Continue it in place instead:
+      // the slot is already selected/unavailable, so flip the hit kind to
+      // live and skip the restore below.
+      if (!capture && live_hit) {
+        lease.cache_hit_ = true;
+      }
       lease.input_identity_.assign(input_identity.begin(),
                                    input_identity.end());
       lease.input_prefixes_.assign(input_prefixes.begin(),
