@@ -346,8 +346,13 @@ if (ENGINE_ENABLE_HIP)
   # mbufo_core_blocked_kv / mbufo_core_gemm). Without this, the MiniMax H3
   # .hip TUs and snapshot_copy.hip silently compiled at RelWithDebInfo's
   # -O2; dit.hip even carried a stray per-file -O2 on top.
+  # -O3 only, deliberately without -ffast-math: prefill_norm's cached
+  # RMSNorm reduction is required to round identically at every batch
+  # width (serial vs batched DFlash contexts compare bit-exact), and
+  # -ffast-math reassociates that reduction. The other production HIP
+  # libraries keep their existing -ffast-math.
   target_compile_options(mbufo_core PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-command-line-argument>)
+    $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
   target_include_directories(mbufo_core SYSTEM PRIVATE
     ${HIPCUB_INCLUDE_DIR}
     ${ROCPRIM_INCLUDE_DIR})
