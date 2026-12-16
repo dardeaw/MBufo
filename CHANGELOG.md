@@ -5,30 +5,30 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## v1.1.0 (2026-12-17) - LFM3 speed pass, admin download worker, memory-bar truth fixes
 
-### ✨ New features
+### New features
 - **Admin model downloads, card-driven** (`feat(admin)`): series picker shows the card name only; the second step offers certified quant tiers with whole-bundle downloads (model + mmproj/draft companions land in the card directory, no partial shard/fragment offers, no preselected groups, target-subdir field removed). Every model card is certified in `model_mapping.json` (ROCmFP4 joins the flash-next certified set). A built-in download worker replaces the external `hf` CLI dependency; `model_mapping.json` is found beside the exe and pasted HF links are normalized in the download dialog.
 - **LFM3-VL-2B / Qwen3.5-4B model cards** (`feat(serve)`): HF links and native contexts (128K / 256K), mmproj sidecars attached, native-max context as the UI default, and official sampling presets (Qwen3.5 thinking 1.0/0.95/top_k 20, non-thinking 0.7/0.8 + presence 1.5; LFM3 temp 0.1, top_p 1.0, top_k 50, repeat 1.1). Dense Qwen3.5 and LFM3-VL mmproj auto-selection opened in the catalog gate.
 - **Windows tray launcher** (`feat(windows)`): sunshine-style `mbufo-tray` with autostart toggle, first-run shortcuts, bison logo and English menu; `mbufo.ico` embedded via rc and tracked as a build dependency.
 
-### 🚀 Performance
+### Performance
 - **LFM3 decode/prefill kernel pass** (profile-driven, ring by ring): WMMA flash attention for prefill and decode, 4-row gated narrow decode, multi-target QKV+gate narrow decode, fused Q/K norm+rope(+store), fused gated FFN, fused conv decode step, batched dual FFN GEMM, int2 vec_dot loads, branchless scale lookup. Two correctness bugs found and fixed along the way (grouped-attention broadcast NaN, fused-QK partner write-write race, token-slot drain). Detailed A/B records in `docs/baselines/post-v0.49.0/`.
 - **Serve defaults**: `serve llm` is always registry-backed (single-model mode dropped); k8v4 KV default restored in UI/docs with the adaptive tail-loop sampling guard.
 
-### 🐛 Bug fixes
+### Bug fixes
 - **Admin reload SIGFPE (crash on Confirm & Reload)**: retained cache Sessions were destroyed after the backend released the Model, reading a freed config and dividing by a zero `full_attention_interval`. Retained caches are now cleared before any device-memory release (registry Remove, eject, reload, LRU eviction), with zero-guards in `SessionBytes`/`IsLinearLayer`/`SparseMaskWords` as defense in depth.
 - **Memory bar System & KV segment vanished**: segments now use true residency (engine-reported device bytes; sidecar pid RSS from `/proc/<pid>/status`) instead of file-size/peak-RSS estimates that overstated totals and drove the residual negative; the residual is anchored on the OS-reported used total and always renders.
 - **Total RAM always OS-detected**: Linux now reads total/available through the shared `platform::QueryHostMemory()` (/proc/meminfo + sysconf fallback) like Windows (GlobalMemoryStatusEx); the hardcoded 126976 MiB UI fallback and the never-emitted device-total fallback are gone — undetected totals display as unknown.
 - Windows: narrow job args converted to wide with CP_ACP; curl via schannel (OS cert store); HF URLs accepted in the download dialog; version derived from `version.txt` for manual release builds; real memory values on Windows; lfm3 MinGW/clang-cl compile breaks fixed.
 - Sampling: kQwen38 non-thinking defaults restored to presence_penalty 1.5 with temp 0.7 / top_p 0.95 (llama.cpp stability); harness loop guard removed, replaced by the serve-level adaptive guard.
 
-### ✅ Verification
+### Verification
 - Linux (.55, Strix Halo gfx1151): reload E2E (load 32K -> chat -> reload 256K -> chat, process alive, context applied), memory-bar payloads against live `/proc` truth, catalog mmproj auto-selection for LFM3/Qwen3.5-4B, HF card links resolve.
 - Windows (Kraken Point): per the merged v0.50.0/v0.51.0 lines and tray PR #10.
 
 
 ## v1.0.0 (2026-12-16) - unified release: Windows HIP/NPU port + perf line merge
 
-### ✨ New features
+### New features
 - **LFM3-VL-2B GPU runtime** (`feat(lfm3)`): HIP GGUF text+vision engine with serve runner, HF-to-GGUF converter (text + mmproj); ships as BF16/F16 (~3527 pp / ~36 tg) or Q8_0 (~5214 pp / ~89 tg measured token-identical generation). Gated-conv prefill parallelized (+19% pp) and narrow Q8 prequant decode wired at all projection sites (+6-7% tg).
 - **Qwen3.5-4B GPU vision**: encoder templatized for the 24L/1024 ViT alongside Qwen3.8 (mmproj BF16, 676 MB); verified chart reading and regression smoke on Qwen3.8-27B.
 - **Fused llama.cpp tensor naming** (`attn_qkv_gate`, `ssm_beta_alpha`): binder slices fused rows, so current llama.cpp-converted Qwen3.5 files (incl. MTP `block_count=33`) load and generate correctly; row order verified against HF safetensors.
@@ -36,78 +36,78 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 - **DS41 sidecar tools**: expert-tails packer and histogram generator ported to `tools/models/deepseek41flash/`; real histogram generated and deployed (histogram-only; tails measured net-negative on this host and are not enabled).
 - **Windows HIP + NPU port** (merged from fork main v0.50.0/v0.51.0): `windows-hip` preset (GNU clang frontend; clang-cl path measured ~100x slower), `windows-npu` supported configuration, platform leaves (fs/pages/sockets), MSVC HIP compile across the tree, Kraken Point (gfx1152) verified end-to-end; Linux auto-detects Kraken and defaults HIP on.
 
-### 🐛 Bug fixes
+### Bug fixes
 - **F16 decode garble (Qwen family)**: `QuantWarpBlockDot` had no kF16 case - F16 weights fell into the sub-16 default and returned zero projections in decode while prefill (dequant+BLAS) stayed correct, so token 1 was right and everything after garbled. Central kF16 case + dense F32/BF16 cases + `qk==0` row-pointer guard in both quant_ops mirrors. Decode FFN scratch aliasing fixed (gate/up spans were aliased to the activation buffer, corrupting the F16 SwiGLU branch).
 - MOSS-Image production launch: hybrid TE in the NPU decoder, parameterized VAE decoder, `MossDitNpu` Q8/Q4 quant modes, ImageJob API for all image backends; sidecar live in production config.
 - DS41: whole-prefix VMM grant fixes the gfx1151 driver rejection of lone-segment `hipMemSetAccess`; interval/total log units were ms/token, not reads/token (labels corrected).
 
-### ✅ Verification
+### Verification
 - Linux (.55, Strix Halo gfx1151) and Windows (Kraken Point): generation smokes pass (F16 coherent under bench, prompt and serve); see docs/baselines for detailed measurements.
 - Windows (Kraken Point): per v0.50.0/v0.51.0 notes.
 
 
 ## v0.51.0 (2026-12-16) - Windows HIP builds, Kraken Linux HIP default, NPU vision smoke
 
-### ✨ New features
+### New features
 - **Windows HIP backend** (`windows-hip` preset, `docs/WINDOWS_NPU_PORT.md`): one source tree now builds the HIP backend on Windows against an AMD TheRock dist in `HIP_PATH` for gfx1150 (Strix Point), gfx1151 (Strix Halo) and gfx1152 (Kraken Point; `MBUFO_HIP_ARCH` selects, CMake auto-detects the chip on non-Windows). The chainloaded toolchain in `cmake/toolchains/windows-therock.cmake` drives the dist clang in GNU driver mode (the hipcc path) for all languages — the clang-cl frontend's AMDGPU defaults ran the same kernels ~100x slower under the Windows driver. Verified on Kraken Point (860M, gfx1152): Qwen3.5-0.8B via `prompt`/`bench`/`serve llm` at pp128 ~2500 tok/s and tg ~72 tok/s, chat completions including tool calls.
 - **Linux Kraken Point defaults HIP on**: auto-detection maps Kraken (incl. the Ryzen AI 7 350 ES OPN `100-000000713`) to HIP arch gfx1152 instead of forcing NPU-only; Windows still defaults to the supported `windows-npu` configuration.
 - **Windows NPU vision/OCR/embedding verified end-to-end** (Kraken Point, via `/admin/load` + HTTP): PP-OCRv5 (`/v1/ocr`, exact text at 0.985+ confidence), InternVL2.5-1B (`/v1/vision`), SigLIP-Base image embeddings (768-d, `/v1/embeddings`), and EmbeddingGemma2 text embeddings over HIP.
 
-### 🐛 Bug fixes
+### Bug fixes
 - Windows path-B BO-table cap (6 entries per submission in the HRX MCDM ABI): deferred batches flush early, macro slots are clamped, and the 12-binding gemv4 kernels stay unloaded on Windows (decode falls back to the 3-binding q8_gemv kernels).
 - `CpuSkinnyGemm` no longer uses OpenMP: clang-cl misaligned `__m512` stack slots in outlined target-attributed regions (`vmovaps` fault) on every host-conv call in MSVC builds; parallelization now goes through `ParallelForTasks`.
 - Platform-aware defaults for the quant-kernel directory (`$MBUFO_NPU_QUANT_KERNELS`, then `C:/mnt/...` on Windows) and NPU vision model roots (`$MBUFO_VISION_MODELS_DIR` / `$MBUFO_VISION_GRAPHS_DIR`, `%USERPROFILE%` fallback); both Windows presets stage `libopenblas.dll` via `$MBUFO_OPENBLAS_DLL`.
 - EmbeddingGemma2 HIP kernels are `extern "C"`: Windows `hipLaunchKernelGGL` symbol lookup disagrees with anonymous-namespace mangling across host/device passes.
 - MSVC HIP compile fixes across the tree (POSIX guards and platform helpers for getpid/isatty, `VirtualAlloc` anonymous-host copies, `VirtualQuery`-guarded prefault, Winsock `ws2_32` linking, OpenSSL linkage for the DeepSeek-V4.1 target, field-wise `Iq2Tab` init so the Windows HIP linker accepts the __shared__ arrays).
 
-### ✅ Verification
+### Verification
 - Windows (Kraken Point): `windows-hip` full build links; LLM prompt/bench/serve correct; OCR/vision/embedding smokes above pass; MinGW `windows-npu` regression build green.
 - Linux (.55, Strix Halo): same model measures pp128 6919 tok/s / tg 212 tok/s for comparison.
 
 ## v0.50.0 (2026-12-16) - Windows NPU support: one tree for Linux + Windows
 
-### ✨ New features
+### New features
 - **Windows x86-64 NPU-only builds** (`docs/WINDOWS_NPU_PORT.md`, Path B): the same HRX backend serves both OSes (Linux amdxdna via `libhrx.so.0`, Windows MCDM/KMT via `hrx.dll`). CMake auto-detects Strix Halo / Strix Point / Kraken Point from the host CPU string (`-DMBUFO_TARGET_CHIP=` overrides) and defaults HIP arch/on-off per chip/OS; presets `windows-npu`, `windows-npu-test` and `linux-npu` are driven by `FASTFLOW_SDK_DIR` / `VCPKG_ROOT`. `src/core/platform/fs_windows.cpp` and `pages_windows.cpp` added (adapted from upstream gufo, MIT); `MBUFO_PLATFORM_ONLY` builds just the leaves + smoke test. Dependencies via the new `vcpkg.json` manifest (ICU, curl+OpenSSL, PNG, JPEG, webp, libsndfile) on `x64-mingw-static`.
 - **Whisper NPU serve verified on Windows** (Kraken Point): existing Strix-Halo-built kernel bundles load and dispatch unchanged; `serve whisper` transcribes jfk.wav correctly end to end (encoder on NPU, decoder on CPU/OpenBLAS).
 
-### 🐛 Bug fixes
+### Bug fixes
 - Whisper CPU decoder no longer calls through a null OpenBLAS function pointer when the library is absent (clean `failed_` error instead; latent on BLAS-less Linux hosts too).
 - HIP-off full builds fixed: bench.cpp model includes/helpers, runners.hpp engine includes, `expert_stream::Store` forward declaration, unguarded `moe_contract.hpp` include in the serve backend — the cpu-test tree now links the full `mbufo` executable (pre-existing breakage on main).
 
-### ✅ Verification
+### Verification
 - Windows (Kraken Point): full tree builds and links (MinGW + vcpkg), platform smoke 17/17, Whisper end-to-end transcription correct, kernel bundles bit-exact on the add kernel probe.
 - Linux (.55, Strix Halo): HIP-off full build green, `gguf_reader_test` / `gguf_identity_test` / `platform_publish_test` / `platform_prefault_test` pass, HIP `mbufo_llm_cli` compile green.
 
 ## v0.49.0 (2026-12-16) - DS41 component cache, YuE2 + image job APIs, MOSS-Image NPU
 
-### ✨ New features
+### New features
 - **DeepSeek V4.1 Flash now runs on the component cache** (`5ad49b793`): upstream continuation adapter ported to the fork tree, expert-cache claim sized against RAM with prompt-cache headroom, wide-prefill scratch management, and lookup statistics in both decode paths. Root-caused a gfx1151 driver rejection of per-segment `hipMemSetAccess` (grants now cover the whole mapped prefix), which had capped the expert cache at 0.36 GiB; warm AR measures 17.65 tok/s (ctx16384) vs upstream 18.48 on the same host class.
 - **YuE2 music generation** (`8bd6b4d14`, `f8f41bf8d`): upstream YuE2-3B ported in-tree (MOT backbone, flow-matching acoustic stage, VAE vocoder) behind `serve audio-generation` (one-shot WAV/plan CLI, byte-stable for a seed) plus an HTTP job API (`POST /v1/audio/generations`, poll, WAV download with Range, cancel; queue 1, TTL artifacts, completed-job recovery). Unset sampling falls back to the loaded model defaults, so HTTP and CLI outputs are byte-identical for the same seed (sha256-verified).
 - **Async image job API** (`1e6a9a045`): `POST /v1/images/jobs` queues generation on a worker thread for every image backend; `GET /v1/images/jobs/{id}` polls, `/content` downloads the PNG (Range supported), `DELETE` cancels. Artifacts persist under `--jobs-root` for `--jobs-ttl` seconds and survive restarts. `serve image` gains `--jobs-root`/`--jobs-ttl`.
 - **MOSS-Image-SFT on the XDNA2 NPU** (`42dfded2e`): new `MossDitNpu` (42-layer joint DiT, shared AdaLN modulation, SiTU FFN, 4-axis RoPE, negative-branch layer-22 skip) and a Qwen3.5 hybrid text encoder in the shared NPU decoder (Gated DeltaNet host recurrence with NPU projections, partial rotary 0.25, per-head output gate, zero-centered RMSNorm). Quant modes `kQ8Bfp16` (default) and `kQ4Q4nx` (`MBUFO_MOSS_QUANT=q4`). FLUX.2-shaped VAE decoder channels are now read from `decoder_block_out_channels`. Verified layerwise against fp32 python references (TE cos ≥ 0.999, DiT blocks cos 1.0) and end to end at 512² (Q8/Q4) and 1024²/50 steps warm in 2845.6 s.
 - **Scheduler/cache groundwork** (`76e3d7d85`, `857...`, `e9f9c6718`, `366b99945`, `6c152f825`, `65a2245d6`, `d529bdf44`): SPF prefill with aging, layered prefill yield beside decoders, demand-mapped session pages, shared checkpoint pages on restore, continuous-batching Qwen3-ASR live transcription (LocalAgreement-2), `cache_capture` for read-only prefix reuse, generated-token logprobs on chat/completions/responses, `/tokenize` + `/apply-template` + token details, 128 MiB default request body, and TTFT/throughput histograms on `/metrics`.
 
-### 🐛 Bug fixes
+### Bug fixes
 - DS41: split-shard EOF header handling, IQ1/IQ2 GGUF types, deferred-anchor speculative step acceptance, stale HIP error clearing (`dd015b817`, `0c3dbb46c`).
 - Batched prefill gate unified and F16 KV strides fixed for dense models (`3e9ca1061`); demand-mapped KV pages now back the batched prefill path (`97be9fd1b`).
 - `mbufo_core` HIP compiles at `-O3` without `-ffast-math` to preserve bit-exact RMSNorm (`04a11556e`, `0a1ab47a9`); disk-cache listing once at startup with orphan-only sweep (`7605ee1a7`); bind address-in-use reported fast (`858da125f`).
 - Qwen3-ASR accepts FLAC/MP3/Ogg uploads via libsndfile (`6428bd39e`).
 
-### 🏗️ Refactoring
+### Refactoring
 - Cache identity keyed on GPU architecture; NPU vision stubbed for NPU-off builds so one binary serves both (`35f4640ee`).
 - `--cache-ram-reserve-bytes` makes the cache ceiling an automatic budget (`bd58bb455`).
 
-### ✅ Verification
+### Verification
 - Long/warm greedy runs match AR hashes for DS41 (short, long-prose, warm-code); YuE2 HTTP vs CLI WAV sha256 identical; MOSS TE/DiT layerwise parity vs fp32 references and visual end-to-end checks in Q8 and Q4; existing `npu_core_test` / `npu_servable_contract_test` green after the VAE decoder parameterization. Production instance untouched throughout.
 
 ## v0.48.0 (2026-12-13) - k8v4 default KV, adaptive K/V rotation, output-freeze goldens
 
-### ✨ New features
+### New features
 - **KV default is now k8v4** (8-bit keys + 4-bit values) from a single constant (`src/cli/serve/kv_defaults.hpp`) shared by the CLI, Admin API and admin_ops, replacing three drifted q4/q8 sites. At the same 832 B/position as k4v8, k8v4 measured better decode KL (0.120 vs 0.258 max) and argmax agreement (93.2% vs 90.5%) in `docs/KV-V4.md`; rotated-K4 quality remains unmeasured and the GPU matrix is pending. Loads that supply no KV value fall back to f16 only for f16-only architectures (laguna, deepseek4); explicitly supplied values are never rewritten.
 - **Adaptive K4 rotation is the shipped code default**: unset `MBUFO_KV_Q4_ROT` now means adaptive (mode 2, peak/RMS > 3.5) instead of off, so a release without environment setup still rotates. The parser (`KvKeyRotateModeFor` in `core/compute/attention/kv_rotate_mode.hpp`) is shared by the Flash-Next executor and the mixed-batch gate; `0/off/false` disables, `1` rotates every block.
 - **Adaptive rotation for 4-bit V blocks**: the Flash-Next blocked-KV writer mirrors the K-side Hadamard+sign transform on the 4-bit value grid with the same negated-scale flag; dequant and the scalar attention value path inverse-rotate, and the dispatcher refuses Split-K in rotated mode (its kernel never honored the flag). 8-bit values (k4v8) stay unrotated; other engines keep their previous behavior.
 
-### 🏗️ Refactoring
+### Refactoring
 - `openai_chat.cpp` (5,153 lines) split into request/generation/streaming/responses/anthropic TUs behind `chat_internal.hpp`; public API, SSE shapes and tool parsing unchanged (`openai_chat_test` green).
 - **True multi-TU modularization (replaces include-segment splits)**:
   Flash-Next ROCm kernels (`kernels.hip.cpp` + 7 `.hip.hpp` segments) are now
@@ -119,19 +119,19 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
   including a Split-K path that ignored rotated KV blocks).
 - Frozen-output baseline skeleton at `docs/baselines/v0.48.0/` (manifest with commit/toolchain/llama.cpp references and primary model sha256; GPU matrix explicitly pending).
 
-### ✅ Verification
+### Verification
 - CPU goldens: sampling defaults table, KV default + rotation mapping, repeated-history dedup behavior, Qwen chat-template effort snapshots; `openai_chat_test` regression green.
 - Production (Qwen4-35B-A3B): k4v8 / k8v4 / q4 loads; each mode's greedy output matches that mode's own frozen baseline (the modes do not share one hash: k8v4 outputs differ by the known 4-bit-value grid effect), `[kv-rot] mode=2` in the journal, eject returns device memory to baseline.
 
 ## v0.47.0 (2026-12-13) - Per-model context/KV, eject release contract, full-matrix fixes
 
-### ✨ New features and architecture
+### New features and architecture
 - **Per-model catalog from GGUF headers** (backend + Admin UI): each card now carries `architecture`, `native_context`, rope-scaling facts, `yarn_extension_supported` and `kv_cache_options` read from the file itself. YaRN is offered only where the runtime can extend (Flash-Next past its 262144 native); Qwen4-class native-1M models no longer mislabel 512K/1M as YaRN, and the ctx ladder is capped at each model's native (including non-power-of-two natives like 40960).
 - **Compliant eject release contract**: new `core::engine::DeviceMemoryOwner` pure-virtual `ReleaseAllDeviceMemory()` on every engine model, pure-virtual `ReleaseAllDeviceMemory()` on `TextModelRunner`/`EmbeddingRunner`/`RerankRunner`, and pure-virtual `ReleaseDeviceMemory()` on `TextGenerationBackend`. A new engine or runner does not compile until it implements compliant release, so eject can no longer silently leak device residency. `InferenceBackend` forwards the call before dropping the runner; sidecar and in-process NPU paths keep their `Stop`/`Unload` semantics.
 - **Cooperative load cancellation**: `POST /admin/load/cancel` plus a Cancel button in the loading banner; the cancel token is threaded through `InferenceBackend::load` and the laguna/glimmer upload paths (499 `load_cancelled`).
 - **Explicit default semantics**: `is_default` now means an explicitly configured default (startup primary or `set_default`); the first-ready fallback is reported separately as `is_implicit_default`. Encoder left-cards synthesize their single execution slot instead of reporting `total_sessions=0`.
 
-### 🐛 Bug fixes
+### Bug fixes
 - **Gemma4 eject leak**: the weight arena in `UploadWeights` was allocated but never registered, and six `allocations.clear()` sites dropped live device buffers; session arenas were likewise never freed. All allocations are now registered, owned by the model, and freed on release (verified: repeated eject leaves `device_free` stable at ~122GiB instead of draining 5–14GiB per cycle).
 - **HIP mempool retention**: backend construction now sets `releaseThreshold=0` for the whole lifetime so frees return blocks to the OS; destroying/recreating the default pool is avoided (it failed under live streams and leaked the old reservation each cycle).
 - **DeepSeek V4 session creation**: `fill_f32_kernel` launches consistently failed with `hipErrorInvalidArgument`; state tensors are now filled via chunked staged `hipMemcpy`.
@@ -140,7 +140,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 - **Admin catalog honesty**: `gptoss-LLAMAREF` (invalid GGUF magic) delisted; `npu_capable` single-sourced from the architecture gate and aligned with `model_mapping.json`; GPU device filter correctly flips unloaded dual-capable models to the GPU default.
 - **D3 sidecar shadowing**: port-shared d3 tiers no longer shadow each other on eject/load.
 
-### ✅ Verification
+### Verification
 - Full Admin matrix (50 models × ALL/GPU/NPU = 150 cases, laguna-s included): eject-all precondition with device-free gate, left-card parameter fidelity (backend/ctx/kv/sessions/default), functional smoke, eject-release check. 150/150 PASS.
 - Download probe: all 57 mapped HuggingFace repos start, progress, and cancel cleanly with no on-disk residue.
 
@@ -553,11 +553,11 @@ Our own NPU engine (no flm / no GPU in the serving path) now serves speech and i
 
 ### Added (Multi-Model Startup Auto-Load & UI Streamlining)
 - Replaced single `default_model` with `startup_models` array in `ServerConfig` (`src/cli/serve/admin_ops.{hpp,cpp}`, `src/cli/serve/serve.cpp`), enabling automatic boot-time loading of multiple GGUF/NPU models and sidecars across system reboots.
-- Added `📌 Auto-Load` / `📌 Unpin` toggle button directly on loaded model cards to easily pin/unpin live models for startup.
+- Added `Auto-Load` / `Unpin` toggle button directly on loaded model cards to easily pin/unpin live models for startup.
 - Added `Auto-Load on Startup (persist across reboot)` checkbox in the model load configuration modal (`#load-modal`).
 - Streamlined Settings modal Tab 1: replaced redundant configuration form with a clean `Startup Auto-Load Models` card group showing currently configured boot models, primary status, and quick configure/remove controls.
 - Normalized `fp16` to `f16` in `serve.cpp` CLI validation to guarantee persistent config arguments pass option verification.
-- Removed redundant Web UI `🔒 Lock` button (`btn-logout`) and implemented a pre-load auth gate (`body.auth-pending`) that completely hides control plane DOM elements until `/admin/auth/status` authentication succeeds.
+- Removed redundant Web UI `Lock` button (`btn-logout`) and implemented a pre-load auth gate (`body.auth-pending`) that completely hides control plane DOM elements until `/admin/auth/status` authentication succeeds.
 
 ## v0.37.1 (2026-11-22)
 
@@ -588,7 +588,7 @@ Our own NPU engine (no flm / no GPU in the serving path) now serves speech and i
 - HrxBind is real behind `MBUFO_ENABLE_NPU` (`npu_device_hrx.{hpp,cpp}` + CMake `mbufo_npu` lib): open → register xclbin → sync, verified on silicon (`HRX_PROBE_PASS dev=amdxdna`).
 - NPU op registry up to 11 ops with guards (`mha_softmax`, `softmax`, `rope`, `q4nx_dequant` incl. m_tile=64 + 64 KiB L1 check; `RefRmsNormRows` / `RefSoftmaxRows` / `RefRopeTwoHalves`CPU goldens); `npu_kernels_attn.hpp` (GQA/SWA/B-slot/BRnd DMA checks, `RefBidirectionalGqaAttention`, `ValidatePrefillFv`); `aie_linalg_aie2p_conv_even.patch` so non-emulated bf16 MMUL uses round-to-nearest-even (fixes a -0.158 systematic floor-bias).
 - IRON assets on NPU2 silicon: `e06_ffn.py` (EmbGemma2 24-layer FFN chain 3.02 ms, cos 0.9999754), `e07_attn.py` (4 standalone sub-kernels + 24-layer mixed chain S=128 17.387 ms / S=512 119.578 ms), `e08_transformer_e2e.py` (+P4 real-weights 768-d cos 0.9998656), `e09_bge_gemm.py` (64x1024x1024 bf16, cos 0.9999882), `e10_quant_gemm.py` (Q8 bfp16ebs8 EBS8-block + Q4 q4nx on-core dequant, 4 prebuilt xclbins under `npu-kernels/quant_gemm/`); `npu_safetensors_bridge` (1.49 GB model.safetensors → 146.82 MiB packed shards, HF parity bit-exact).
-- Unified model list: README §3 in all three languages now shows the 22 GPU families first, a separator line, then 9 NPU entries (device / format / route / ✅ served vs 🧪 runtime-verified status).
+- Unified model list: README §3 in all three languages now shows the 22 GPU families first, a separator line, then 9 NPU entries (device / format / route / served vs runtime-verified status).
 
 ### Added (NPU Q8/Q4 shared engine across 5 models, all NPU2-silicon verified)
 - New `e10` AIE2P 16-core quantized GEMM core (`q8_256x256` / `q8_1024x1024` / `q4_256x256` / `q4_1024x1024` prebuilt xclbins): Q8 bfp16ebs8 W8A16 (56.25% size) and Q4 q4nx W4A16 per-group-32 with on-core L1 dequant fusion (31.25% size), `NpuQuantGemmEngine` with reusable DMA stage BO pool.
