@@ -2314,13 +2314,17 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
     function renderMemoryBar() {
       const mem = stateModels.memory || {};
-      const totalMib = mem.host_total_mib || mem.device_total_mib || 0;
+      // Total RAM is always OS-detected server-side (host_total_mib);
+      // 0 means detection failed on this machine — show "unknown"
+      // instead of drawing against an invented total.
+      const totalMib = mem.host_total_mib || 0;
       const availMib = mem.host_available_mib || mem.device_free_mib || 0;
       const rssMib = mem.process_rss_mib || 0;
 
       document.getElementById('mem-rss-badge').textContent = 'mbufo RSS: ' + fmtGiB(rssMib);
       document.getElementById('mem-numbers').textContent =
-        'Available: ' + fmtGiB(availMib) + ' / Total Unified RAM: ' + fmtGiB(totalMib) +
+        'Available: ' + fmtGiB(availMib) + ' / Total Unified RAM: ' +
+        (totalMib > 0 ? fmtGiB(totalMib) : 'unknown (detection failed)') +
         ' (Safety Reserve: ' + fmtGiB(mem.safety_margin_mib || 2048) + ')';
 
       const bar = document.getElementById('mem-bar');

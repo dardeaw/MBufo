@@ -423,13 +423,17 @@ struct MemorySnapshot {
 
 MemorySnapshot QueryMemorySnapshot(const MemoryProbe& probe) {
   MemorySnapshot snap;
-#if defined(_WIN32)
-  // Real values from the OS (GlobalMemoryStatusEx via the platform layer);
-  // /proc does not exist here and must not fall back to invented defaults.
+  // Total/available RAM always come from OS detection, on every
+  // platform and every machine: platform::QueryHostMemory reads
+  // /proc/meminfo (MemTotal/MemAvailable, sysconf fallback) on
+  // Linux and GlobalMemoryStatusEx on Windows. Never hardcode a
+  // total (126976 MiB was one Strix Halo SKU) and never invent one:
+  // an undetected total stays 0 and the UI shows "unknown".
   if (const auto host = platform::QueryHostMemory(); host.has_value()) {
     snap.host_total_bytes = host->total_bytes;
     snap.host_available_bytes = host->available_bytes;
   }
+#if defined(_WIN32)
   PROCESS_MEMORY_COUNTERS counters{sizeof(counters)};
   if (GetProcessMemoryInfo(GetCurrentProcess(), &counters,
                            sizeof(counters)) != FALSE) {
@@ -437,10 +441,6 @@ MemorySnapshot QueryMemorySnapshot(const MemoryProbe& probe) {
         static_cast<std::size_t>(counters.WorkingSetSize);
   }
 #else
-  snap.host_total_bytes =
-      ReadProcMemKiB("/proc/meminfo", "MemTotal:") * 1024ull;
-  snap.host_available_bytes =
-      ReadProcMemKiB("/proc/meminfo", "MemAvailable:") * 1024ull;
   snap.process_rss_bytes =
       ReadProcMemKiB("/proc/self/status", "VmRSS:") * 1024ull;
 #endif
