@@ -27,6 +27,7 @@
 #include "src/core/quant/parallel.hpp"
 #include "src/models/laguna/kernels/kernels.hpp"
 
+namespace mbufo::models::laguna {
 namespace {
 // Anonymous RW host copy backing (mmap on POSIX, VirtualAlloc on Windows).
 // Returns nullptr on failure; AnonFree releases either allocation kind.
@@ -86,7 +87,9 @@ static void DropMappedPages(const void* data, std::size_t bytes) noexcept {
   const std::uintptr_t start = addr & ~std::uintptr_t(4095);
   const std::size_t len =
       (addr + bytes - start + 4095) & ~std::uintptr_t(4095);
+#if !defined(_WIN32)
   (void)madvise(reinterpret_cast<void*>(start), len, MADV_DONTNEED);
+#endif
 }
 
 
@@ -109,7 +112,9 @@ static bool CopyMappedRegion(const core::GgufMappedRegion& source, void* copy,
           }
 #endif
           std::memcpy(static_cast<std::uint8_t*>(copy) + offset, input, bytes);
+#if !defined(_WIN32)
           (void)madvise(input, bytes, MADV_DONTNEED);
+#endif
         },
         16);
   } catch (const std::exception&) {

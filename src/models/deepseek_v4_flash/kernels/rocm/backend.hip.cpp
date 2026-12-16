@@ -42,6 +42,7 @@ extern "C" int ds4_hip_q8_fold_take_q81(
 #include <sys/stat.h>
 #include <time.h>
 #include <algorithm>
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 

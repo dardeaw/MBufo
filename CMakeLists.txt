@@ -471,6 +471,11 @@ target_compile_definitions(mbufo_core PRIVATE
 target_link_libraries(mbufo_core PUBLIC mbufo_platform ICU::uc ICU::i18n
   Threads::Threads PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl
   OpenSSL::Crypto)
+if (WIN32)
+  # Winsock for net.cpp/http_server; MinGW links ws2_32 by default, MSVC
+  # requires it explicitly.
+  target_link_libraries(mbufo_core PUBLIC ws2_32)
+endif()
 
 add_subdirectory(src/models/qwen)
 add_subdirectory(src/models/qwen_image_21)

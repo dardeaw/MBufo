@@ -1765,7 +1765,7 @@ static void ds4_acquire_instance_lock(void) {
     }
     g_ds4_lock_handle = handle;
     return;
-#endif
+#else
     const char *path = getenv("DS4_LOCK_FILE");
     if (!path || !path[0]) path = "/tmp/ds4.lock";
 
@@ -1806,6 +1806,7 @@ static void ds4_acquire_instance_lock(void) {
     }
     dprintf(fd, "%ld\n", (long)getpid());
     g_ds4_lock_fd = fd;
+#endif
 }
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {

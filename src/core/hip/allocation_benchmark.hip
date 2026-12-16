@@ -9,6 +9,8 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#else
+#include <windows.h>
 #endif
 
 #include <hip/hip_runtime.h>
@@ -104,8 +106,15 @@ std::uint64_t AvailableMemoryBytes() {
 }
 
 std::uint64_t PageSizeBytes() {
+#if defined(_WIN32)
+  SYSTEM_INFO info{};
+  GetSystemInfo(&info);
+  return info.dwPageSize != 0 ? static_cast<std::uint64_t>(info.dwPageSize)
+                              : 0;
+#else
   const long page_size = sysconf(_SC_PAGESIZE);
   return page_size > 0 ? static_cast<std::uint64_t>(page_size) : 0;
+#endif
 }
 
 std::string HipReason(hipError_t status) {
@@ -1123,7 +1132,11 @@ std::string CurrentIso8601Utc() {
   const auto now = std::chrono::system_clock::now();
   const auto time = std::chrono::system_clock::to_time_t(now);
   std::tm utc{};
+#if defined(_WIN32)
+  (void)gmtime_s(&utc, &time);
+#else
   gmtime_r(&time, &utc);
+#endif
   std::ostringstream output;
   output << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
   return output.str();

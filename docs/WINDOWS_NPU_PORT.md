@@ -152,7 +152,7 @@ load on every family (milestone 1).
 |---|---|---|---|---|
 | Strix Halo (Ryzen AI Max) | gfx1151 | XDNA2 npu5 | `linux-npu` (HIP+NPU) or `release` | `windows-npu` (NPU-only) |
 | Strix Point (Ryzen AI 9 HX) | gfx1150 | XDNA2 npu2 | `linux-npu` (auto gfx1150) | `windows-npu` (NPU-only) |
-| Kraken Point (Ryzen AI 7 350) | gfx1103 (no HIP kernels) | XDNA2 npu2 | `linux-npu` (auto: HIP off) | `windows-npu` (NPU-only) |
+| Kraken Point (Ryzen AI 7 350) | gfx1152 (RDNA 3.5; PCI 1002:1114) | XDNA2 npu2 | `linux-npu` (auto: HIP off) | `windows-npu` (NPU-only); experimental `windows-hip` |
 
 ### Windows
 
@@ -207,3 +207,32 @@ cmake --build build/linux-npu
 ```
 
 `release` (HIP without NPU) and `cpu-test` presets are unchanged.
+
+## Experimental Windows HIP (TheRock, opt-in)
+
+`windows-hip` builds the HIP backend on Windows against an AMD TheRock
+dist (`therock-dist-windows-gfx115X-all-<ver>.tar.gz` from
+`https://stable.repo.amd.com/rocm/core/tarball/`; gfx1152 Kraken /
+gfx1150 Strix Point / gfx1151 Halo). This is validation-in-progress, not
+the supported Windows configuration — `windows-npu` remains the tested
+Windows build. Requires MSVC BuildTools (vcvars environment) for the
+host STL, the dist's clang-cl toolchain (chainloaded), and a one-time
+SDK header patch:
+
+```
+# extract therock-dist-windows-gfx1152-<ver>.tar.gz -> %HIP_PATH%
+python tools\windows\patch_sdk_math.py %HIP_PATH%
+:: vcvars64 environment, then:
+set MBUFO_HIP_ARCH=gfx1152
+cmake --preset windows-hip
+cmake --build build\windows-hip --target mbufo
+```
+
+Verified 2026-12-16 on Kraken Point (860M, gfx1152): full `mbufo.exe`
+builds and links; Qwen3.5-0.8B generates on the iGPU via `prompt`,
+`bench`, and `serve llm` (chat completions incl. tool calls correct).
+Known gaps: decode throughput is ~1 tok/s on this path (weights stay in
+hipHostRegisterMapped host memory; a device-resident copy path is
+future work), `diagnose` does not probe the Windows GPU yet, and on
+small-heap iGPUs `serve llm` needs an explicit `-c <context>` (and
+`-j 1`) so per-session state fits `hipMemGetInfo` free memory.

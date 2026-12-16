@@ -1,9 +1,9 @@
 #if defined(ENGINE_ENABLE_HIP)
 
-#if !defined(_WIN32)
-#include <fcntl.h>
 #include <hip/hip_runtime.h>
 #include <rocblas/rocblas.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
