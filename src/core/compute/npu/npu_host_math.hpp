@@ -2,29 +2,57 @@
 // Host math helpers shared by the NPU code: an optional OpenBLAS sgemm (loaded
 // at run time; absent -> callers keep their scalar code) and an AVX-512 exp.
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <immintrin.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <string>
 
 namespace mbufo::core::npu {
 
 using SgemmFn = void (*)(int, int, int, int, int, int, float, const float*, int,
                          const float*, int, float, float*, int);
 
+/// Runtime library loading (dlopen on POSIX, LoadLibrary on Windows). The
+/// handle is intentionally leaked, mirroring the previous dlopen use: the
+/// resolved function pointer must outlive every caller.
+inline void* DlOpenLib(const char* name) {
+#if defined(_WIN32)
+  return static_cast<void*>(LoadLibraryA(name));
+#else
+  return dlopen(name, RTLD_NOW);
+#endif
+}
+inline void* DlSymLib(void* handle, const char* symbol) {
+#if defined(_WIN32)
+  return reinterpret_cast<void*>(
+      GetProcAddress(static_cast<HMODULE>(handle), symbol));
+#else
+  return dlsym(handle, symbol);
+#endif
+}
+
 /// cblas_sgemm from the OpenMP OpenBLAS build, or nullptr.
 inline SgemmFn HostSgemmFn() {
   static const SgemmFn fn = [] {
-    void* h = dlopen("libopenblaso.so.0", RTLD_NOW);
+#if defined(_WIN32)
+    void* h = DlOpenLib("libopenblas.dll");
+#else
+    void* h = DlOpenLib("libopenblaso.so.0");
+#endif
     if (h == nullptr)
       return SgemmFn{nullptr};
     using SetT = void (*)(int);
-    if (auto st = reinterpret_cast<SetT>(dlsym(h, "openblas_set_num_threads")))
+    if (auto st = reinterpret_cast<SetT>(DlSymLib(h, "openblas_set_num_threads")))
       st(16);
-    return reinterpret_cast<SgemmFn>(dlsym(h, "cblas_sgemm"));
+    return reinterpret_cast<SgemmFn>(DlSymLib(h, "cblas_sgemm"));
   }();
   return fn;
 }
