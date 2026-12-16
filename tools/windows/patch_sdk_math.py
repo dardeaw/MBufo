@@ -48,7 +48,7 @@ def patch_clang_version(version_dir: Path) -> bool:
 
 def guard(text: str, snippets: list[str]) -> str:
     # Each snippet is guarded once; already guarded ones are left alone, so
-    // the script stays idempotent across SDK and script versions.
+    # the script stays idempotent across SDK and script versions.
     for snippet in snippets:
         if GUARD_OPEN + snippet in text or snippet not in text:
             continue

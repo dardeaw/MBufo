@@ -141,6 +141,10 @@ if (MBUFO_TARGET_CHIP STREQUAL "auto")
     set(MBUFO_TARGET_CHIP_RESOLVED "strix-point")
   elseif (_mbufo_chip_upper MATCHES "RYZEN AI [75] (PRO )?(350|340)|RYZEN AI 7 3[0-9]0")
     set(MBUFO_TARGET_CHIP_RESOLVED "kraken-point")
+  elseif (_mbufo_chip_upper MATCHES "100-000000713")
+    # Engineering-sample OPN for the Ryzen AI 7 350 (Kraken Point) unit:
+    # its CPU string carries no "Ryzen AI" marketing name.
+    set(MBUFO_TARGET_CHIP_RESOLVED "kraken-point")
   else()
     # Unknown host: keep the production default (Linux gfx1151). Windows
     # builds are NPU-only regardless of chip, so this only affects the
@@ -153,6 +157,8 @@ else()
 endif()
 if (MBUFO_TARGET_CHIP_RESOLVED STREQUAL "strix-point")
   set(_mbufo_default_hip_arch "gfx1150")
+elseif (MBUFO_TARGET_CHIP_RESOLVED STREQUAL "kraken-point")
+  set(_mbufo_default_hip_arch "gfx1152")
 else()
   set(_mbufo_default_hip_arch "gfx1151")
 endif()
@@ -165,10 +171,10 @@ message(STATUS "mbufo: target chip ${MBUFO_TARGET_CHIP_RESOLVED} on ${CMAKE_SYST
 
 # CPU-only builds exist for host checks; production targets gfx1151 only.
 option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ${_mbufo_default_hip})
-# Experimental Windows HIP (gfx1103 Kraken / gfx1150 Strix Point / gfx1151
-# Halo via a TheRock dist in HIP_PATH): the kernels target gfx1150/gfx1151
-# code paths, so gfx1103 is validation-in-progress, not production. The
-# supported Windows configuration remains NPU-only (HIP off).
+# Experimental Windows HIP (gfx1152 Kraken / gfx1150 Strix Point / gfx1151
+# Halo via a TheRock dist in HIP_PATH): the kernels target the gfx1150/
+# gfx1151 RDNA3.5 code paths, so gfx1152 is validation-in-progress, not
+# production. The supported Windows configuration remains NPU-only.
 option(MBUFO_WINDOWS_HIP_EXPERIMENTAL
   "Allow experimental HIP builds on Windows (TheRock dist required)" OFF)
 if (WIN32 AND ENGINE_ENABLE_HIP AND NOT MBUFO_WINDOWS_HIP_EXPERIMENTAL)
@@ -178,10 +184,11 @@ if (WIN32 AND ENGINE_ENABLE_HIP)
   message(STATUS "mbufo: EXPERIMENTAL Windows HIP build (arch ${CMAKE_HIP_ARCHITECTURES})")
 endif()
 set(CMAKE_HIP_ARCHITECTURES ${_mbufo_default_hip_arch} CACHE STRING "HIP architecture")
-# gfx1150 (Strix Point) kernels share the gfx1151 code paths behind
-# __gfx1150__/__gfx1151__ guards; a fat binary may carry both targets.
-if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES MATCHES "^gfx115[01](;gfx115[01])*$")
-  message(FATAL_ERROR "MBufo kernels require CMAKE_HIP_ARCHITECTURES=gfx1151 (gfx1150 also accepted)")
+# gfx1150 (Strix Point) / gfx1152 (Kraken Point) kernels share the gfx1151
+# RDNA3.5 code paths behind __gfx115x__ guards; a fat binary may carry any
+# combination of these targets.
+if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES MATCHES "^gfx115[0-3](;gfx115[0-3])*$")
+  message(FATAL_ERROR "MBufo kernels require CMAKE_HIP_ARCHITECTURES=gfx1151 (gfx1150/gfx1152/gfx1153 also accepted)")
 endif()
 # Standard ROCm installations; custom prefixes use CMAKE_PREFIX_PATH.
 if (EXISTS /opt/rocm)
