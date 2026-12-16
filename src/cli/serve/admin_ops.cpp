@@ -20,8 +20,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -401,58 +404,6 @@ std::vector<HfCardInfo> LoadHfCards() {
     out.push_back(std::move(c));
   }
   return out;
-}
-
-std::string ResolveHfBinary() {
-  if (const char* e = std::getenv("MBUFO_HF_BIN"); e != nullptr && *e != '\0') {
-    return e;
-  }
-#if defined(_WIN32)
-  const char* path = std::getenv("PATH");
-  const std::string dirs = (path != nullptr) ? path : "";
-  std::string cur;
-  const auto hf_in_dir = [&cur](const char* suffix) {
-    std::error_code ec;
-    const std::string cand = cur + "\\hf" + suffix;
-    return fs::is_regular_file(cand, ec) ? cand : std::string{};
-  };
-  for (std::size_t i = 0; i <= dirs.size(); ++i) {
-    if (i == dirs.size() || dirs[i] == ';') {
-      if (!cur.empty()) {
-        if (std::string cand = hf_in_dir(".exe"); !cand.empty()) return cand;
-        if (std::string cand = hf_in_dir(""); !cand.empty()) return cand;
-        cur.clear();
-      }
-    } else {
-      cur.push_back(dirs[i]);
-    }
-  }
-  if (const char* home = std::getenv("USERPROFILE");
-      home != nullptr && *home != '\0') {
-    for (const char* rel : {"\\.local\\bin\\hf.exe", "\\venv-npu\\bin\\hf.exe"}) {
-      const std::string cand = std::string(home) + rel;
-      std::error_code ec;
-      if (fs::is_regular_file(cand, ec)) return cand;
-    }
-  }
-  return "hf.exe";
-#else
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && *home != '\0') {
-    for (const char* rel : {"/.local/bin/hf", "/venv-npu/bin/hf"}) {
-      const fs::path cand = fs::path(home) / (rel + 1);
-      if (::access(cand.c_str(), X_OK) == 0)
-        return cand.string();
-    }
-  }
-  for (const char* fixed :
-       {"/home/dardeaw/.local/bin/hf", "/home/dardeaw/venv-npu/bin/hf",
-        "/usr/local/bin/hf", "/usr/bin/hf"}) {
-    if (::access(fixed, X_OK) == 0)
-      return fixed;
-  }
-  return "hf";
-#endif
 }
 
 void QueryDiskSpace(const fs::path& dir, std::uint64_t* out_free,
@@ -941,6 +892,14 @@ bool AllFilesExistUnder(const fs::path& dir,
 
 // ---- Background Download Job Registry ----
 
+struct DownloadWorkerState {
+  std::atomic<bool> cancel{false};
+  std::atomic<bool> done{false};
+  bool cancelled{false};
+  int exit_code{0};
+  std::string error;
+};
+
 struct DownloadJob {
   std::string id;
   std::string repo;
@@ -952,10 +911,11 @@ struct DownloadJob {
   std::uint64_t expected_bytes{0};
   std::uint64_t started_epoch{0};
   std::uint64_t finished_epoch{0};
-  pid_t pid{-1};
   std::string status{"running"};  // running, completed, failed, cancelled
   int exit_code{0};
   std::string error;
+  std::thread worker;
+  std::shared_ptr<DownloadWorkerState> worker_state;
 };
 
 std::mutex g_dl_mutex;
@@ -986,48 +946,240 @@ std::uint64_t SumDirectoryBytes(const fs::path& dir) {
   return total;
 }
 
+// ---- Built-in HF downloader (no external `hf` CLI required) ----
+// One worker thread per job downloads the resolved file list with
+// libcurl straight into the target directory. Same code path on
+// Windows and Linux; cancellation is cooperative via the write
+// callback aborting the transfer.
+std::string UrlEncodeRepoPath(std::string_view path) {
+  static const char* hex = "0123456789ABCDEF";
+  std::string out;
+  for (const unsigned char ch : path) {
+    const bool keep = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                      (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' ||
+                      ch == '_' || ch == '~' || ch == '/';
+    if (keep) {
+      out.push_back(static_cast<char>(ch));
+    } else {
+      out.push_back('%');
+      out.push_back(hex[(ch >> 4) & 0xF]);
+      out.push_back(hex[ch & 0xF]);
+    }
+  }
+  return out;
+}
+
+struct DownloadWriteCtx {
+  FILE* fp{nullptr};
+  const std::atomic<bool>* cancel{nullptr};
+};
+
+std::size_t DownloadWriteCb(void* ptr, std::size_t size, std::size_t nmemb,
+                            void* userdata) {
+  const auto* ctx = static_cast<const DownloadWriteCtx*>(userdata);
+  if (ctx->cancel != nullptr && ctx->cancel->load(std::memory_order_acquire))
+    return 0;  // aborts the transfer with CURLE_WRITE_ERROR
+  return std::fwrite(ptr, size, nmemb, ctx->fp);
+}
+
+void DownloadWorkerMain(std::shared_ptr<DownloadWorkerState> state,
+                        std::string repo, std::vector<std::string> files,
+                        bool full_repo, fs::path target_dir,
+                        std::string hf_token, fs::path log_path) {
+  const auto finish = [&state](bool cancelled, int code, std::string error) {
+    state->cancelled = cancelled;
+    state->exit_code = code;
+    state->error = std::move(error);
+    state->done.store(true, std::memory_order_release);
+  };
+  std::ofstream log(log_path, std::ios::app);
+  const auto logline = [&log](const std::string& s) {
+    if (log) {
+      log << s << "\n";
+      log.flush();
+    }
+  };
+  static std::once_flag curl_once;
+  std::call_once(curl_once, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
+
+  std::map<std::string, std::uint64_t> sizes;
+  std::vector<std::string> tree_paths;
+  {
+    std::vector<std::string> hdrs;
+    if (!hf_token.empty())
+      hdrs.push_back("Authorization: Bearer " + hf_token);
+    long code = 0;
+    std::string body, err;
+    const std::string url = "https://huggingface.co/api/models/" + repo +
+                            "/tree/main?recursive=true";
+    const bool ok = HttpGet(url, hdrs, 30, &code, &body, &err) && code == 200;
+    if (!ok) {
+      if (full_repo) {
+        const std::string msg = "failed to list repo files (HTTP " +
+                                std::to_string(code) +
+                                (err.empty() ? "" : ": " + err) + ")";
+        logline("[failed] " + msg);
+        finish(false, 1, msg);
+        return;
+      }
+      logline("warning: repo tree listing failed (HTTP " +
+              std::to_string(code) + "), downloading requested files");
+    } else {
+      try {
+        const auto tree = json::parse(body);
+        if (tree.is_array()) {
+          for (const auto& item : tree.items()) {
+            if (!item.is_object() || item.member_str("type") != "file")
+              continue;
+            const std::string p = item.member_str("path");
+            if (p.empty())
+              continue;
+            std::uint64_t sz = 0;
+            if (const auto* lfs = item.find("lfs");
+                lfs != nullptr && lfs->is_object()) {
+              if (const auto* lsz = lfs->find("size");
+                  lsz != nullptr && lsz->is_number())
+                sz = static_cast<std::uint64_t>(lsz->as_double(0.0));
+            }
+            if (sz == 0) {
+              if (const auto* rsz = item.find("size");
+                  rsz != nullptr && rsz->is_number())
+                sz = static_cast<std::uint64_t>(rsz->as_double(0.0));
+            }
+            sizes[p] = sz;
+            tree_paths.push_back(p);
+          }
+        }
+      } catch (const std::exception& e) {
+        logline(std::string("warning: failed to parse repo tree: ") + e.what());
+      }
+    }
+  }
+
+  std::vector<std::string> todo;
+  if (full_repo) {
+    for (const auto& p : tree_paths) {
+      const std::string low = ToLower(p);
+      const auto has_suffix = [&low](const char* suf) {
+        const std::string s(suf);
+        return low.size() >= s.size() &&
+               low.compare(low.size() - s.size(), s.size(), s) == 0;
+      };
+      if (has_suffix(".png") || has_suffix(".jpg") || has_suffix(".jpeg") ||
+          has_suffix(".webp") || has_suffix(".mp4") || has_suffix(".gif"))
+        continue;
+      todo.push_back(p);
+    }
+  } else {
+    todo = files;
+  }
+  logline("[start] repo=" + repo + " files=" + std::to_string(todo.size()) +
+          " dir=" + target_dir.string());
+
+  for (const auto& rel : todo) {
+    if (state->cancel.load(std::memory_order_acquire)) {
+      logline("[cancelled] at " + rel);
+      finish(true, 130, "");
+      return;
+    }
+    if (!IsValidRepoFilePath(rel)) {
+      logline("[skip-invalid] " + rel);
+      continue;
+    }
+    const fs::path dest = target_dir / fs::path(rel);
+    const auto size_it = sizes.find(rel);
+    const bool have_size = size_it != sizes.end() && size_it->second > 0;
+    if (have_size) {
+      std::error_code ec;
+      const auto existing = fs::file_size(dest, ec);
+      if (!ec && existing == size_it->second) {
+        logline("[skip-existing] " + rel);
+        continue;
+      }
+    }
+    if (dest.has_parent_path()) {
+      std::error_code ec;
+      fs::create_directories(dest.parent_path(), ec);
+    }
+    FILE* fp = std::fopen(dest.string().c_str(), "wb");
+    if (fp == nullptr) {
+      const std::string msg = "cannot create file: " + rel;
+      logline("[failed] " + msg);
+      finish(false, 1, msg);
+      return;
+    }
+    const std::string url = "https://huggingface.co/" + repo +
+                            "/resolve/main/" + UrlEncodeRepoPath(rel);
+    DownloadWriteCtx ctx{fp, &state->cancel};
+    struct curl_slist* chdrs = nullptr;
+    chdrs = curl_slist_append(chdrs, "User-Agent: mbufo-downloader/1.0");
+    if (!hf_token.empty())
+      chdrs =
+          curl_slist_append(chdrs, ("Authorization: Bearer " + hf_token).c_str());
+    CURL* c = curl_easy_init();
+    CURLcode rc = CURLE_FAILED_INIT;
+    if (c != nullptr) {
+      curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+      curl_easy_setopt(c, CURLOPT_HTTPHEADER, chdrs);
+      curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+      curl_easy_setopt(c, CURLOPT_MAXREDIRS, 10L);
+      curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+      curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, &DownloadWriteCb);
+      curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
+      curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+      curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 120L);
+      rc = curl_easy_perform(c);
+      curl_easy_cleanup(c);
+    }
+    curl_slist_free_all(chdrs);
+    std::fclose(fp);
+    if (state->cancel.load(std::memory_order_acquire)) {
+      std::error_code ec;
+      fs::remove(dest, ec);
+      logline("[cancelled] during " + rel);
+      finish(true, 130, "");
+      return;
+    }
+    if (rc != CURLE_OK) {
+      const std::string msg =
+          "curl error downloading " + rel + ": " + curl_easy_strerror(rc);
+      logline("[failed] " + msg);
+      finish(false, 1, msg);
+      return;
+    }
+    if (have_size) {
+      std::error_code ec;
+      const auto got = fs::file_size(dest, ec);
+      if (!ec && got != size_it->second) {
+        const std::string msg = "size mismatch for " + rel + ": got " +
+                                std::to_string(got) + " expected " +
+                                std::to_string(size_it->second);
+        logline("[failed] " + msg);
+        finish(false, 1, msg);
+        return;
+      }
+    }
+    logline("[done] " + rel);
+  }
+  logline("[complete] " + std::to_string(todo.size()) + " file(s)");
+  finish(false, 0, "");
+}
+
 void ReapDownloadJobsLocked() {
   for (auto& job : g_dl_jobs) {
-    if (job.status != "running" || job.pid <= 0)
+    if (job.status != "running" || !job.worker_state)
       continue;
-#if defined(_WIN32)
-    HANDLE proc = JobHandleFor(job.pid);
-    if (proc != nullptr && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
-      DWORD code = 0;
-      (void)GetExitCodeProcess(proc, &code);
-      JobCloseHandle(job.pid);
-      job.finished_epoch = NowEpochSec();
-      job.exit_code = static_cast<int>(code);
-      job.status = (job.exit_code == 0) ? "completed" : "failed";
-      if (job.status == "failed") {
-        job.error = "hf exited with code " + std::to_string(job.exit_code);
-      }
-      job.pid = -1;
-    }
-#else
-    int st = 0;
-    const pid_t r = ::waitpid(job.pid, &st, WNOHANG);
-    if (r == job.pid) {
-      job.finished_epoch = NowEpochSec();
-      if (WIFEXITED(st)) {
-        job.exit_code = WEXITSTATUS(st);
-        job.status = (job.exit_code == 0) ? "completed" : "failed";
-        if (job.status == "failed") {
-          job.error = "hf exited with code " + std::to_string(job.exit_code);
-        }
-      } else if (WIFSIGNALED(st)) {
-        job.exit_code = 128 + WTERMSIG(st);
-        job.status = "cancelled";
-      } else {
-        job.status = "failed";
-      }
-      job.pid = -1;
-    } else if (r < 0 && errno == ECHILD) {
-      job.finished_epoch = NowEpochSec();
-      job.status = "completed";
-      job.pid = -1;
-    }
-#endif
+    if (!job.worker_state->done.load(std::memory_order_acquire))
+      continue;
+    if (job.worker.joinable())
+      job.worker.join();
+    job.finished_epoch = NowEpochSec();
+    job.exit_code = job.worker_state->exit_code;
+    job.error = job.worker_state->error;
+    job.status = job.worker_state->cancelled
+                     ? "cancelled"
+                     : (job.exit_code == 0 ? "completed" : "failed");
+    job.worker_state.reset();
   }
 }
 
@@ -2266,7 +2418,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
   return OkJson(std::move(resp));
 }
 
-// ---- Server-side `hf download` Manager ----
+// ---- Server-side built-in download manager (libcurl worker threads) ----
 
 HttpResponse HandleStartDownload(const HttpRequest& req) {
   json::Value body;
@@ -2401,8 +2553,12 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
                    "insufficient_disk");
   }
 
-  const std::string hf_token = body.member_str("hf_token");
-  const std::string hf_bin = ResolveHfBinary();
+  std::string hf_token = body.member_str("hf_token");
+  if (hf_token.empty()) {
+    if (const char* env_tok = std::getenv("HF_TOKEN");
+        env_tok != nullptr && *env_tok != '\0')
+      hf_token = env_tok;
+  }
 
   std::lock_guard<std::mutex> lock(g_dl_mutex);
   ReapDownloadJobsLocked();
@@ -2423,42 +2579,28 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
   const fs::path log_path =
       ResolveCacheRoot() / "downloads" / (job_id + ".log");
 
-  std::vector<std::string> args = {hf_bin, "download", repo};
-  if (full_repo) {
-    for (const char* pat :
-         {"*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.gif"}) {
-      args.emplace_back("--exclude");
-      args.emplace_back(pat);
-    }
-  } else {
-    for (const auto& f : files) {
-      args.push_back(f);
-    }
-  }
-  args.emplace_back("--local-dir");
-  args.push_back(target_dir.string());
-
-  pid_t child = -1;
-  std::string err;
-  CloseInheritedFdsAndExec(args, log_path.string(), hf_token, &child, &err);
-  if (child < 0) {
-    return ErrJson(500, "Internal Server Error",
-                   "failed launching hf download: " + err,
-                   "download_launch_failed");
-  }
-
+  auto worker_state = std::make_shared<DownloadWorkerState>();
   DownloadJob job;
   job.id = job_id;
   job.repo = repo;
   job.target_subdir = clean_subdir;
   job.target_dir = target_dir.string();
   job.log_path = log_path.string();
-  job.files = std::move(files);
+  job.files = files;
   job.full_repo = full_repo;
   job.expected_bytes = expected_bytes;
   job.started_epoch = NowEpochSec();
-  job.pid = child;
   job.status = "running";
+  job.worker_state = worker_state;
+  try {
+    job.worker = std::thread(DownloadWorkerMain, worker_state, repo, files,
+                             full_repo, target_dir, hf_token, log_path);
+  } catch (const std::exception& e) {
+    return ErrJson(500, "Internal Server Error",
+                   std::string("failed launching download worker: ") +
+                       e.what(),
+                   "download_launch_failed");
+  }
   g_dl_jobs.push_back(std::move(job));
 
   json::Value resp = json::Value::object();
@@ -2466,7 +2608,7 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
   resp["repo"] = repo;
   resp["target_dir"] = target_dir.string();
   resp["status"] = "running";
-  resp["pid"] = static_cast<long long>(child);
+  resp["pid"] = 0;
   return OkJson(std::move(resp));
 }
 
@@ -2486,7 +2628,7 @@ HttpResponse HandleListDownloads(const HttpRequest&) {
     row["full_repo"] = j.full_repo;
     row["file_count"] = static_cast<std::size_t>(j.files.size());
     row["status"] = j.status;
-    row["pid"] = static_cast<long long>(j.pid);
+    row["pid"] = 0;
     row["expected_bytes"] = static_cast<double>(j.expected_bytes);
     row["downloaded_bytes"] = static_cast<double>(downloaded_bytes);
     row["started_epoch"] = static_cast<double>(j.started_epoch);
@@ -2525,44 +2667,27 @@ HttpResponse HandleCancelDownload(const HttpRequest& req) {
   ReapDownloadJobsLocked();
   for (auto& j : g_dl_jobs) {
     if (j.id == id) {
-      if (j.status == "running" && j.pid > 0) {
-#if defined(_WIN32)
-        // No process-group signals: terminate the child directly (the hf
-        // downloader is a single process; grandchildren are not signalled).
-        WinTerminateJobPid(j.pid);
-        {
-          HANDLE proc = JobHandleFor(j.pid);
-          for (int i = 0; i < 10; ++i) {
-            if (proc == nullptr ||
-                WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
-              break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-          }
-          if (proc != nullptr &&
-              WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) {
-            WinTerminateJobPid(j.pid);
-            (void)WaitForSingleObject(proc, INFINITE);
-          }
-          JobCloseHandle(j.pid);
+      if (j.status == "running" && j.worker_state) {
+        // Cooperative cancel: the worker aborts its current transfer
+        // at the next write chunk. Wait briefly for it to wind down;
+        // if it does not, the reap path finalizes it later.
+        j.worker_state->cancel.store(true, std::memory_order_release);
+        for (int i = 0; i < 100 &&
+                        !j.worker_state->done.load(std::memory_order_acquire);
+             ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-#else
-        // Negative PID sends signal to the child's process group (setsid)
-        ::kill(-j.pid, SIGTERM);
-        int st = 0;
-        for (int i = 0; i < 10; ++i) {
-          if (::waitpid(j.pid, &st, WNOHANG) == j.pid)
-            break;
-          ::usleep(100000);
+        if (j.worker_state->done.load(std::memory_order_acquire)) {
+          if (j.worker.joinable())
+            j.worker.join();
+          j.finished_epoch = NowEpochSec();
+          j.exit_code = j.worker_state->exit_code;
+          j.error = j.worker_state->error;
+          j.status = j.worker_state->cancelled
+                         ? "cancelled"
+                         : (j.exit_code == 0 ? "completed" : "failed");
+          j.worker_state.reset();
         }
-        if (::waitpid(j.pid, &st, WNOHANG) == 0) {
-          ::kill(-j.pid, SIGKILL);
-          ::waitpid(j.pid, &st, 0);
-        }
-#endif
-        j.pid = -1;
-        j.status = "cancelled";
-        j.finished_epoch = NowEpochSec();
       }
       json::Value resp = json::Value::object();
       resp["id"] = j.id;
