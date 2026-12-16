@@ -1152,6 +1152,11 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     const bool is_tiel_coder =
         fam_lower.find("tiel-coder") != std::string::npos ||
         id_lower.find("tiel-coder") != std::string::npos;
+    const bool is_qwen35_dense =
+        id_lower.find("qwen3.5-") != std::string::npos &&
+        id_lower.find("35b") == std::string::npos;
+    const bool is_lfm3_vl = fam_lower.find("lfm3") != std::string::npos ||
+                            id_lower.find("lfm3") != std::string::npos;
     const bool is_inkling = fam_lower.find("inkling") != std::string::npos ||
                             id_lower.find("inkling") != std::string::npos;
     if (is_inkling && id_lower.find("q4_k_xl") != std::string::npos) {
@@ -1233,9 +1238,11 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     }
 
     // External --mmproj is only accepted on Qwen3.8-Flash-Next, Qwen3.8-27B,
-    // and Qwen3.5/Ornith 35B-A3B. Prefer BF16 (matching mbufo.service).
+    // Qwen3.5/Ornith 35B-A3B, dense Qwen3.5 (0.8B-9B, embed 2560 gate in
+    // the loader), and LFM3-VL. Prefer BF16 (matching mbufo.service).
     const bool arch_supports_mmproj = is_qwen38_flash_next || is_qwen38_27b ||
-                                      is_qwen35_35b_or_ornith || is_inkling;
+                                      is_qwen35_35b_or_ornith || is_inkling ||
+                                      is_qwen35_dense || is_lfm3_vl;
     std::vector<std::pair<int, std::string>> mm_cands;
     if (arch_supports_mmproj) {
       for (const auto& cf : files) {

@@ -2720,7 +2720,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     function defaultCtxFor(m) {
       const nat = nativeCtxOf(m);
       const isEnc = m && (m.task === 'embedding' || m.task === 'reranker');
-      let want = isEnc ? 8192 : 32768;
+      // Default to the model's native max (ladder caps it): small models
+      // ship their full trained context; only encoder models stay 8K.
+      let want = isEnc ? 8192 : (nat > 0 ? nat : 32768);
       if (nat > 0) want = Math.min(want, nat);
       return want;
     }

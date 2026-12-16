@@ -1,1810 +1,1939 @@
 {
-  "schema_version": 1,
-  "generated_from": "README.md + src/models/* + src/core/compute/npu/*",
-  "notes": {
-    "purpose": "Canonical model capability mapping for MBufo WebUI (/admin) and model catalog auto-detection.",
-    "match_priority": "Match by GGUF general.architecture / safetensors config.json architectures first, then filename_patterns.",
-    "backends": [
-      "gpu_hip",
-      "npu_bf16",
-      "npu_q8_bfp16",
-      "npu_q4_q4nx",
-      "npu_flm_sidecar",
-      "cpu"
-    ]
-  },
-  "models": [
-    {
-      "id": "qwen3.8-flash-next",
-      "name": "Qwen3.8 Flash-Next",
-      "task": "chat",
-      "params": "125B-A6B MoE",
-      "engine": "qwen38_flash_next",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen3moe",
-          "qwen3_next"
-        ],
-        "filename_patterns": [
-          "*Qwen3.8-Flash-Next*",
-          "*Flash-Next*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
-        "repos": [
-          "unsloth/Qwen3.8-Flash-Next-GGUF",
-          "kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX-GGUF",
-          "AtomicChat/Qwen3.8-Flash-Next-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q8_0",
-          "Q6_K",
-          "ROCmFP4",
-          "ROCmFP4_FAST",
-          "MXFP4",
-          "F16",
-          "BF16",
-          "F32",
-          "Q4_K",
-          "Q5_K",
-          "Q4_0",
-          "Q4_1",
-          "Q5_0",
-          "Q2_K",
-          "Q3_K",
-          "IQ4_XS",
-          "IQ4_NL"
-        ],
-        "routed_experts": [
-          "ROCmFP4_FAST",
-          "MXFP4",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q5_1",
-          "Q8_0",
-          "Q4_0",
-          "Q3_K",
-          "Q2_K"
-        ],
-        "recommended": "ROCmFP4-FAST"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [
-        "mtp"
-      ],
-      "kv_cache": [
-        "q8",
-        "f16",
-        "k8v4",
-        "k4v8",
-        "q4"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "qwen3.8-flash-next"
-    },
-    {
-      "id": "qwen4-35b-a3b",
-      "name": "Qwen4 35B-A3B",
-      "task": "chat",
-      "params": "35B-A3B MoE",
-      "engine": "qwen38_flash_next",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen4exp"
-        ],
-        "filename_patterns": [
-          "*Qwen4-35B-A3B*",
-          "*Qwen4-35B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-        "repos": [
-          "unsloth/Qwen4-35B-A3B-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q8_0",
-          "Q6_K",
-          "ROCmFP4",
-          "ROCmFP4_FAST",
-          "MXFP4",
-          "F16",
-          "BF16",
-          "F32",
-          "Q4_K",
-          "Q5_K",
-          "Q4_0",
-          "Q4_1",
-          "Q5_0",
-          "Q2_K",
-          "Q3_K",
-          "IQ4_XS",
-          "IQ4_NL"
-        ],
-        "routed_experts": [
-          "ROCmFP4_FAST",
-          "MXFP4",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q5_1",
-          "Q8_0",
-          "Q4_0",
-          "Q3_K",
-          "Q2_K",
-          "IQ4_XS"
-        ],
-        "recommended": "UD-Q4_K_M"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [
-        "mtp"
-      ],
-      "kv_cache": [
-        "q8",
-        "f16",
-        "k8v4",
-        "k4v8",
-        "q4"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "experimental",
-      "default_subdir": "qwen4-35b-a3b"
-    },
-    {
-      "id": "qwen3.8-27b",
-      "name": "Qwen3.8 27B",
-      "task": "chat",
-      "params": "27B Dense",
-      "engine": "qwen",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen3",
-          "qwen2"
-        ],
-        "filename_patterns": [
-          "*Qwen3.8-27B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/Qwen3.8-27B-GGUF",
-        "repos": [
-          "unsloth/Qwen3.8-27B-GGUF",
-          "kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF",
-          "z-lab/Qwen3.8-27B-DFlash2-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "UD-Q4_K_XL",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q3_K",
-          "IQ4_NL",
-          "IQ4_XS",
-          "IQ3_S",
-          "ROCmFP4",
-          "ROCmFP4_FAST",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [],
-        "recommended": "UD-Q4_K_XL"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [
-        "dflash2"
-      ],
-      "kv_cache": [
-        "q8",
-        "f16",
-        "k8v4",
-        "k4v8",
-        "q4"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "qwen3.8-27b"
-    },
-    {
-      "id": "gemma-4-26b-a4b",
-      "name": "Gemma 4 26B-A4B",
-      "task": "chat",
-      "params": "26B-A4B MoE",
-      "engine": "gemma4",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "gemma4"
-        ],
-        "filename_patterns": [
-          "*gemma-4-26b*",
-          "*Gemma-4-26B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
-        "repos": [
-          "unsloth/gemma-4-26B-A4B-it-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4_0",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [
-          "Q4_0",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "recommended": "Q4_0"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [
-        "mtp"
-      ],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "gemma-4-26b"
-    },
-    {
-      "id": "gemma-4-e4b",
-      "name": "Gemma 4 E4B",
-      "task": "chat",
-      "params": "4B effective",
-      "engine": "gemma4",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "gemma4"
-        ],
-        "filename_patterns": [
-          "*gemma-4-e4b*",
-          "*Gemma-4-E4B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/gemma-4-E4B-it-GGUF",
-        "repos": [
-          "unsloth/gemma-4-E4B-it-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4_0",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [],
-        "recommended": "Q4_0"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "gemma-4-e4b"
-    },
-    {
-      "id": "gemma-4-e2b",
-      "name": "Gemma 4 E2B",
-      "task": "chat",
-      "params": "2B effective",
-      "engine": "gemma4",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "gemma4"
-        ],
-        "filename_patterns": [
-          "*gemma-4-e2b*",
-          "*Gemma-4-E2B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/gemma-4-E2B-it-GGUF",
-        "repos": [
-          "unsloth/gemma-4-E2B-it-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4_0",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [],
-        "recommended": "Q4_0"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "gemma-4-e2b"
-    },
-    {
-      "id": "gemma-4-12b",
-      "name": "Gemma 4 12B",
-      "task": "chat",
-      "params": "12B Dense",
-      "engine": "gemma4",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "gemma4"
-        ],
-        "filename_patterns": [
-          "*gemma-4-12b*",
-          "*Gemma-4-12B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/gemma-4-12b-it-GGUF",
-        "repos": [
-          "unsloth/gemma-4-12b-it-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4_0",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [],
-        "recommended": "Q4_K_M"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "gemma-4-12b"
-    },
-    {
-      "id": "qwen3.5-35b-a3b",
-      "name": "Qwen3.5-35B-A3B",
-      "task": "chat",
-      "params": "35B-A3B MoE",
-      "engine": "qwen",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen35moe"
-        ],
-        "filename_patterns": [
-          "*Qwen3.5-35B*",
-          "*qwen3.5-35b*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
-        "repos": [
-          "unsloth/Qwen3.5-35B-A3B-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q3_K",
-          "IQ4_NL",
-          "IQ4_XS",
-          "IQ3_S",
-          "ROCmFP4",
-          "ROCmFP4_FAST",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [
-          "Q4_0",
-          "Q4_1",
-          "Q5_0",
-          "Q5_1",
-          "Q8_0",
-          "Q2_K",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "IQ2_XXS",
-          "MXFP4",
-          "ROCmFP4",
-          "ROCmFP4_FAST"
-        ],
-        "recommended": "UD-Q4_K_XL"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "qwen3.5-35b"
-    },
-    {
-      "id": "qwen3.6-35b-a3b",
-      "name": "Qwen3.6-35B-A3B",
-      "task": "chat",
-      "params": "35B-A3B MoE",
-      "engine": "qwen",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen35moe"
-        ],
-        "filename_patterns": [
-          "*Qwen3.6-35B*",
-          "*qwen3.6-35b*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/Qwen3.6-35B-A3B-GGUF",
-        "repos": [
-          "unsloth/Qwen3.6-35B-A3B-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "UD-Q4_K_XL",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "ROCmFP4",
-          "ROCmFP4_FAST",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [
-          "UD-Q4_K_XL",
-          "Q4_0",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "MXFP4",
-          "ROCmFP4",
-          "ROCmFP4_FAST"
-        ],
-        "recommended": "UD-Q4_K_XL"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "qwen3.6-35b"
-    },
-    {
-      "id": "ornith-1.5-35b-a3b",
-      "name": "Ornith-1.5-35B-A3B",
-      "task": "chat_vision",
-      "params": "35B-A3B MoE + BF16 Vision",
-      "engine": "qwen",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen35moe"
-        ],
-        "filename_patterns": [
-          "*Ornith-1.5*",
-          "*ornith-1.5*"
-        ]
-      },
-      "huggingface": {
-        "repo": "julianmb/Ornith-1.5-35B-A3B-ROCmFP4-GGUF",
-        "repos": [
-          "julianmb/Ornith-1.5-35B-A3B-ROCmFP4-GGUF"
-        ],
-        "url": "https://huggingface.co/julianmb/Ornith-1.5-35B-A3B-ROCmFP4-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "ROCmFP4",
-          "Q4_K_M",
-          "Q8_0",
-          "BF16"
-        ],
-        "routed_experts": [
-          "ROCmFP4",
-          "Q4_K_M",
-          "Q8_0"
-        ],
-        "recommended": "ROCmFP4"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "ornith-1.5-35b"
-    },
-    {
-      "id": "tiel-coder-35b-a3b",
-      "name": "Tiel-Coder / Cyber-Tiel-Coder-35B-A3B",
-      "task": "chat",
-      "params": "35B-A3B MoE",
-      "engine": "qwen",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen35moe"
-        ],
-        "filename_patterns": [
-          "*Tiel-Coder*",
-          "*Cyber-Tiel-Coder*"
-        ]
-      },
-      "huggingface": {
-        "repo": "peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP",
-        "repos": [
-          "peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP",
-          "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP"
-        ],
-        "url": "https://huggingface.co/peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q3_K",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q8_0"
-        ],
-        "routed_experts": [
-          "Q3_K",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q8_0"
-        ],
-        "recommended": "Q4_K_M"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [
-        "mtp"
-      ],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "tiel-coder-35b-a3b"
-    },
-    {
-      "id": "gpt-oss-20b",
-      "name": "GPT-OSS 20B",
-      "task": "chat",
-      "params": "20B MoE",
-      "engine": "gptoss",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "gptoss",
-          "gpt_oss"
-        ],
-        "filename_patterns": [
-          "*gpt-oss-20b*",
-          "*GPT-OSS-20B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/gpt-oss-20b-GGUF",
-        "repos": [
-          "unsloth/gpt-oss-20b-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/gpt-oss-20b-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q8_0",
-          "Q5_0",
-          "Q4_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [
-          "MXFP4",
-          "Q4_0",
-          "Q8_0",
-          "Q5_1"
-        ],
-        "recommended": "MXFP4"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "gpt-oss-20b"
-    },
-    {
-      "id": "gpt-oss-120b",
-      "name": "GPT-OSS 120B",
-      "task": "chat",
-      "params": "117B MoE",
-      "engine": "gptoss",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "gptoss",
-          "gpt_oss"
-        ],
-        "filename_patterns": [
-          "*gpt-oss-120b*",
-          "*GPT-OSS-120B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/gpt-oss-120b-GGUF",
-        "repos": [
-          "unsloth/gpt-oss-120b-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/gpt-oss-120b-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q8_0",
-          "Q5_0",
-          "Q4_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [
-          "MXFP4",
-          "Q4_0",
-          "Q8_0",
-          "Q5_1"
-        ],
-        "recommended": "MXFP4"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "gpt-oss-120b"
-    },
-    {
-      "id": "muse-glimmer-30b",
-      "name": "Muse Glimmer 30B",
-      "task": "chat",
-      "params": "30B",
-      "engine": "glimmer",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "glimmer"
-        ],
-        "filename_patterns": [
-          "*muse-glimmer-30b*",
-          "*Glimmer*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/Muse-Glimmer-30B-GGUF",
-        "repos": [
-          "unsloth/Muse-Glimmer-30B-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "W8A8",
-          "Q8_0",
-          "Q4_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [],
-        "recommended": "UD-Q4_K_XL"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [
-        "dflash"
-      ],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "muse-glimmer-30b"
-    },
-    {
-      "id": "llama-3.1-8b",
-      "name": "Llama-3.1-8B",
-      "task": "chat",
-      "params": "8B Dense",
-      "engine": "llama",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "llama"
-        ],
-        "filename_patterns": [
-          "*llama-3.1-8b*",
-          "*Llama-3.1-8B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
-        "repos": [
-          "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
-          "MaziyarPanahi/Meta-Llama-3.1-8B-Instruct-GGUF"
-        ],
-        "url": "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4_0",
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [],
-        "recommended": "Q8_0"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "q8",
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "llama-3.1-8b"
-    },
-    {
-      "id": "deepseek-v4-flash",
-      "name": "DeepSeek V4 Flash",
-      "task": "chat",
-      "params": "MoE (~81 GiB resident)",
-      "engine": "deepseek_v4_flash",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "deepseek4",
-          "deepseek2"
-        ],
-        "filename_patterns": [
-          "*deepseek-v4-flash*",
-          "*DeepSeek-V4-Flash*"
-        ]
-      },
-      "huggingface": {
-        "repo": "antirez/deepseek-v4-gguf",
-        "repos": [
-          "antirez/deepseek-v4-gguf",
-          "deepseek-ai/DeepSeek-V4-Flash-0731"
-        ],
-        "url": "https://huggingface.co/antirez/deepseek-v4-gguf",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "IQ2_XXS",
-          "Q2_K",
-          "Q8_0"
-        ],
-        "routed_experts": [
-          "IQ2_XXS",
-          "Q2_K",
-          "Q8_0"
-        ],
-        "recommended": "IQ2_XXS-mix"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [
-        "dspark"
-      ],
-      "kv_cache": [
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages"
-      ],
-      "status": "production",
-      "default_subdir": "deepseek-v4-flash"
-    },
-    {
-      "id": "laguna-xs-2.1",
-      "name": "Laguna-XS-2.1",
-      "task": "chat",
-      "params": "33B-A3B MoE",
-      "engine": "laguna",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "laguna"
-        ],
-        "filename_patterns": [
-          "*Laguna-XS-2.1*",
-          "*laguna-xs-2.1*"
-        ]
-      },
-      "huggingface": {
-        "repo": "poolside/Laguna-XS-2.1-GGUF",
-        "repos": [
-          "poolside/Laguna-XS-2.1-GGUF",
-          "bartowski/Laguna-XS-2.1-GGUF"
-        ],
-        "url": "https://huggingface.co/poolside/Laguna-XS-2.1-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q8_0",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q8_0",
-          "Q4_0",
-          "Q5_1"
-        ],
-        "recommended": "Q4_K_M"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages",
-        "/v1/completions"
-      ],
-      "status": "production",
-      "default_subdir": "laguna-2.1-xs"
-    },
-    {
-      "id": "laguna-s-2.1",
-      "name": "Laguna-S-2.1",
-      "task": "chat",
-      "params": "118B-A8B MoE",
-      "engine": "laguna",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "laguna"
-        ],
-        "filename_patterns": [
-          "*Laguna-S-2.1*",
-          "*laguna-s-2.1*"
-        ]
-      },
-      "huggingface": {
-        "repo": "bartowski/Laguna-S-2.1-GGUF",
-        "repos": [
-          "bartowski/Laguna-S-2.1-GGUF",
-          "poolside/Laguna-S-2.1-GGUF"
-        ],
-        "url": "https://huggingface.co/bartowski/Laguna-S-2.1-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q8_0",
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "F16",
-          "BF16",
-          "F32"
-        ],
-        "routed_experts": [
-          "Q4_K",
-          "Q5_K",
-          "Q6_K",
-          "Q8_0",
-          "Q4_0",
-          "Q5_1"
-        ],
-        "recommended": "Q4_K_M"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages",
-        "/v1/completions"
-      ],
-      "status": "production",
-      "default_subdir": "laguna-2.1-s",
-      "notes": "Official poolside Q4_K_M ships BF16 routed experts in blk.40-47 (non-compliant for Q4_K_M); use bartowski quant (Q4_K/Q6_K throughout, verified header)."
-    },
-    {
-      "id": "inkling-2-mini",
-      "name": "Inkling-2-Mini",
-      "task": "chat",
-      "params": "128x1.8B MoE",
-      "engine": "inkling",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "inkling2"
-        ],
-        "filename_patterns": [
-          "*Inkling-2-Mini*",
-          "*inkling-2-mini*"
-        ]
-      },
-      "huggingface": {
-        "repo": "unsloth/Inkling-2-Mini-GGUF",
-        "repos": [
-          "unsloth/Inkling-2-Mini-GGUF",
-          "ggml-org/Inkling-2-Mini-GGUF",
-          "AtomicChat/Inkling-2-Mini-GGUF"
-        ],
-        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "UD-Q4_K_M",
-          "UD-Q4_K_XL",
-          "UD-Q8_K_XL",
-          "UD-Q3_K_XL",
-          "UD-Q2_K_XL",
-          "UD-IQ4_XS",
-          "UD-IQ3_XXS",
-          "UD-IQ2_XXS",
-          "UD-IQ1_S",
-          "UD-IQ1_M",
-          "Q8_0",
-          "BF16"
-        ],
-        "routed_experts": [
-          "Q5_K",
-          "Q8_0",
-          "NVFP4"
-        ],
-        "recommended": "UD-Q4_K_M"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [
-        "dspark"
-      ],
-      "kv_cache": [
-        "f16"
-      ],
-      "http_routes": [
-        "/v1/chat/completions",
-        "/v1/messages",
-        "/v1/completions"
-      ],
-      "status": "production",
-      "default_subdir": "inkling-2-mini",
-      "note": "thinkingmachines/Inkling-2-Mini-GGUF is gated (HTTP 401 unauthenticated); public mirrors: unsloth (primary), ggml-org, AtomicChat. The h6-lbf16 quant exists only in the gated repo; use UD-Q4_K_M instead. Base safetensors thinkingmachines/Inkling-2-Mini is public."
-    },
-    {
-      "id": "qwen3-embedding-0.6b",
-      "name": "Qwen3-Embedding-0.6B",
-      "task": "embedding",
-      "params": "0.6B",
-      "engine": "qwen",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen3"
-        ],
-        "filename_patterns": [
-          "*qwen3-embedding*",
-          "*Qwen3-Embedding*"
-        ]
-      },
-      "huggingface": {
-        "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
-        "repos": [
-          "Qwen/Qwen3-Embedding-0.6B-GGUF",
-          "mradermacher/Qwen3-Embedding-0.6B-GGUF"
-        ],
-        "url": "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q8_0",
-          "Q4_K_M",
-          "F16"
-        ],
-        "routed_experts": [],
-        "recommended": "Q8_0"
-      },
-      "supported_backends": [
-        "gpu_hip",
-        "npu_bf16"
-      ],
-      "recommended_backend": "gpu_hip",
-      "speculative": [],
-      "kv_cache": [],
-      "http_routes": [
-        "/v1/embeddings"
-      ],
-      "status": "production",
-      "default_subdir": "qwen3-embedding-0.6b"
-    },
-    {
-      "id": "bge-m3",
-      "name": "bge-m3",
-      "task": "embedding",
-      "params": "0.6B XLM-R",
-      "engine": "bge_m3",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "bert",
-          "xlm-roberta"
-        ],
-        "filename_patterns": [
-          "*bge-m3*"
-        ]
-      },
-      "huggingface": {
-        "repo": "gpustack/bge-m3-GGUF",
-        "repos": [
-          "gpustack/bge-m3-GGUF",
-          "lm-kit/bge-m3-gguf"
-        ],
-        "url": "https://huggingface.co/gpustack/bge-m3-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4_K_M",
-          "F16",
-          "BF16",
-          "Q8_0"
-        ],
-        "routed_experts": [],
-        "recommended": "Q4_K_M"
-      },
-      "supported_backends": [
-        "gpu_hip",
-        "npu_bf16"
-      ],
-      "recommended_backend": "gpu_hip",
-      "npu_spec": {
-        "runtime": "npu_bge_runtime",
-        "status": "runtime_verified"
-      },
-      "http_routes": [
-        "/v1/embeddings"
-      ],
-      "status": "production_gpu_plus_npu_verified",
-      "default_subdir": "bge-m3",
-      "note": "GGUF (Q4_K_M / Q8_0 / FP16) for GPU & NPU; NPU2 runs BF16 IRON kernels (auto-upcasts Q4/Q8 GGUF at load)."
-    },
-    {
-      "id": "embeddinggemma-2",
-      "name": "EmbeddingGemma 2",
-      "task": "embedding",
-      "params": "~0.3B (24L, H=512, F=2048, out=768)",
-      "engine": "embeddinggemma2",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "embedding_gemma2"
-        ],
-        "filename_patterns": [
-          "*embeddinggemma-2*",
-          "*embeddinggemma2*"
-        ]
-      },
-      "huggingface": {
-        "repo": "google/embeddinggemma-2",
-        "repos": [
-          "google/embeddinggemma-2"
-        ],
-        "url": "https://huggingface.co/google/embeddinggemma-2",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "BF16",
-          "q8_bfp16",
-          "q4_q4nx"
-        ],
-        "routed_experts": [],
-        "recommended": "BF16"
-      },
-      "supported_backends": [
-        "gpu_hip",
-        "npu_bf16",
-        "npu_q8_bfp16",
-        "npu_q4_q4nx"
-      ],
-      "recommended_backend": "npu_q8_bfp16",
-      "npu_spec": {
-        "runtime": "npu_embgemma2_runtime",
-        "kernel_dir_bf16": "embgemma2_s128",
-        "kernel_dir_quant": "quant_gemm",
-        "fixed_seq_len": 128,
-        "quant_env": {
-          "q8": "MBUFO_NPU_QUANT=q8",
-          "q4": "MBUFO_NPU_QUANT=q4"
-        },
-        "status": "runtime_verified_24L_e2e"
-      },
-      "http_routes": [
-        "/v1/embeddings"
-      ],
-      "status": "production_gpu_plus_npu_verified",
-      "default_subdir": "embeddinggemma-2",
-      "note": "Download BF16 safetensors & convert via tools/convert/embeddinggemma2_to_gguf.py; NPU quantizes to Q8 (bfp16ebs8) / Q4 (q4nx) at load time."
-    },
-    {
-      "id": "bge-reranker-v2-m3",
-      "name": "bge-reranker-v2-m3",
-      "task": "reranking",
-      "params": "Cross-Encoder",
-      "engine": "bge_reranker",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "bert",
-          "xlm-roberta"
-        ],
-        "filename_patterns": [
-          "*bge-reranker*"
-        ]
-      },
-      "huggingface": {
-        "repo": "gpustack/bge-reranker-v2-m3-GGUF",
-        "repos": [
-          "gpustack/bge-reranker-v2-m3-GGUF",
-          "smarttasks/bge-reranker-v2-m3-GGUF"
-        ],
-        "url": "https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4_K_M",
-          "F16",
-          "BF16"
-        ],
-        "routed_experts": [],
-        "recommended": "Q4_K_M"
-      },
-      "supported_backends": [
-        "gpu_hip",
-        "npu_bf16"
-      ],
-      "recommended_backend": "gpu_hip",
-      "npu_spec": {
-        "runtime": "npu_bge_runtime",
-        "status": "runtime_verified"
-      },
-      "http_routes": [
-        "/v1/reranking"
-      ],
-      "status": "production_gpu_plus_npu_verified",
-      "default_subdir": "bge-reranker-v2-m3",
-      "note": "GGUF (Q4_K_M / Q8_0 / FP16) for GPU & NPU; NPU2 runs BF16 IRON kernels (auto-upcasts Q4/Q8 GGUF at load)."
-    },
-    {
-      "id": "qwen3-reranker-0.6b",
-      "name": "Qwen3-Reranker-0.6B",
-      "task": "reranking",
-      "params": "Cross-Encoder (0.6B)",
-      "engine": "qwen_reranker",
-      "format": "gguf",
-      "match": {
-        "gguf_arch": [
-          "qwen3"
-        ],
-        "filename_patterns": [
-          "*qwen3-reranker*",
-          "*Qwen3-Reranker*"
-        ]
-      },
-      "huggingface": {
-        "repo": "mradermacher/Qwen3-Reranker-0.6B-GGUF",
-        "repos": [
-          "mradermacher/Qwen3-Reranker-0.6B-GGUF",
-          "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF"
-        ],
-        "url": "https://huggingface.co/mradermacher/Qwen3-Reranker-0.6B-GGUF",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q8_0",
-          "Q4_K_M",
-          "F16"
-        ],
-        "routed_experts": [],
-        "recommended": "Q8_0"
-      },
-      "supported_backends": [
-        "gpu_hip",
-        "npu_bf16"
-      ],
-      "recommended_backend": "gpu_hip",
-      "http_routes": [
-        "/v1/reranking"
-      ],
-      "status": "production",
-      "default_subdir": "qwen3-reranker-0.6b"
-    },
-    {
-      "id": "qwen3-asr-1.7b",
-      "name": "Qwen3-ASR 1.7B",
-      "task": "asr",
-      "params": "1.7B",
-      "engine": "qwen3_asr",
-      "format": "safetensors",
-      "match": {
-        "config_arch": [
-          "Qwen3ASRForConditionalGeneration"
-        ],
-        "filename_patterns": [
-          "*qwen3-asr-1.7b*",
-          "*Qwen3-ASR-1.7B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "Qwen/Qwen3-ASR-1.7B",
-        "repos": [
-          "Qwen/Qwen3-ASR-1.7B"
-        ],
-        "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "BF16",
-          "q8_bfp16",
-          "q4_q4nx"
-        ],
-        "routed_experts": [],
-        "recommended": "BF16"
-      },
-      "supported_backends": [
-        "gpu_hip",
-        "npu_q8_bfp16"
-      ],
-      "recommended_backend": "gpu_hip",
-      "npu_spec": {
-        "runtime": "npu_quant_models",
-        "kernel_dir_quant": "quant_gemm",
-        "status": "runtime_verified"
-      },
-      "http_routes": [
-        "/v1/audio/transcriptions"
-      ],
-      "status": "production_gpu_plus_npu_verified",
-      "default_subdir": "qwen3-asr-1.7b",
-      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
-    },
-    {
-      "id": "qwen3-tts-12hz-1.7b",
-      "name": "Qwen3-TTS 12Hz 1.7B",
-      "task": "tts",
-      "params": "1.7B",
-      "engine": "qwen3_tts",
-      "format": "safetensors",
-      "match": {
-        "config_arch": [
-          "Qwen3TTSForConditionalGeneration"
-        ],
-        "filename_patterns": [
-          "*qwen3-tts-1.7b*",
-          "*Qwen3-TTS-12Hz-1.7B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-        "repos": [
-          "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
-        ],
-        "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "BF16",
-          "q8_bfp16",
-          "q4_q4nx"
-        ],
-        "routed_experts": [],
-        "recommended": "BF16"
-      },
-      "supported_backends": [
-        "gpu_hip",
-        "npu_q8_bfp16"
-      ],
-      "recommended_backend": "gpu_hip",
-      "npu_spec": {
-        "runtime": "npu_quant_models",
-        "kernel_dir_quant": "quant_gemm",
-        "status": "runtime_verified"
-      },
-      "http_routes": [
-        "/v1/audio/speech"
-      ],
-      "status": "production_gpu_plus_npu_verified",
-      "default_subdir": "qwen3-tts-1.7b-base",
-      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
-    },
-    {
-      "id": "qwen-image-2.1",
-      "name": "Qwen-Image-2.1",
-      "task": "image_generation",
-      "params": "Diffusion Transformer",
-      "engine": "qwen_image_21",
-      "format": "safetensors",
-      "match": {
-        "config_arch": [
-          "QwenImageTransformer2DModel"
-        ],
-        "filename_patterns": [
-          "*qwen-image*",
-          "*Qwen-Image*"
-        ]
-      },
-      "huggingface": {
-        "repo": "Qwen/Qwen-Image-2.1",
-        "repos": [
-          "Qwen/Qwen-Image-2.1"
-        ],
-        "url": "https://huggingface.co/Qwen/Qwen-Image-2.1",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "BF16"
-        ],
-        "routed_experts": [],
-        "recommended": "BF16"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "http_routes": [
-        "/v1/images/generations",
-        "/v1/images/edits"
-      ],
-      "status": "production",
-      "default_subdir": "qwen-image-2.1"
-    },
-    {
-      "id": "minimax-h3",
-      "name": "MiniMax H3 FL2VA",
-      "task": "video_generation",
-      "params": "50-block BF16 Transformer",
-      "engine": "minimax_h3",
-      "format": "safetensors",
-      "match": {
-        "config_arch": [],
-        "filename_patterns": [
-          "*minimax-h3*",
-          "*MiniMax-H3*"
-        ]
-      },
-      "huggingface": {
-        "repo": "MiniMaxAI/MiniMax-H3",
-        "repos": [
-          "MiniMaxAI/MiniMax-H3"
-        ],
-        "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "BF16"
-        ],
-        "routed_experts": [],
-        "recommended": "BF16"
-      },
-      "supported_backends": [
-        "gpu_hip"
-      ],
-      "recommended_backend": "gpu_hip",
-      "http_routes": [
-        "/v1/videos/generations"
-      ],
-      "status": "production",
-      "default_subdir": "minimax-h3"
-    },
-    {
-      "id": "d3-decide",
-      "name": "D3-Lite / Nano / Mini / Turbo / Ultra",
-      "task": "decide",
-      "params": "0.8B / 2B / 4B",
-      "engine": "d3_decide",
-      "format": "flm_q4nx",
-      "match": {
-        "filename_patterns": [
-          "*d3-*",
-          "*D3-*"
-        ]
-      },
-      "huggingface": {
-        "repo": "vllm-sr/d3-lite",
-        "repos": [
-          "vllm-sr/d3-lite",
-          "vllm-sr/d3-nano",
-          "vllm-sr/d3-mini",
-          "vllm-sr/d3-turbo",
-          "vllm-sr/d3-ultra",
-          "FastFlowLM/D3-Lite-NPU2",
-          "FastFlowLM/D3-Nano-NPU2",
-          "FastFlowLM/D3-Mini-NPU2",
-          "FastFlowLM/D3-Turbo-NPU2",
-          "FastFlowLM/D3-Ultra-NPU2"
-        ],
-        "url": "https://huggingface.co/vllm-sr/d3-lite",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4NX"
-        ],
-        "routed_experts": [],
-        "recommended": "Q4NX"
-      },
-      "supported_backends": [
-        "npu_flm_sidecar"
-      ],
-      "recommended_backend": "npu_flm_sidecar",
-      "http_routes": [
-        "/v1/systemone"
-      ],
-      "status": "served_via_router_proxy",
-      "default_subdir": "d3-decide",
-      "note": "Canonical packages: vllm-sr/d3-{lite,nano,mini,turbo,ultra} (safetensors, matches local MODEL_MANIFEST repo_id vllm-sr/d3-lite). FastFlowLM/D3-*-NPU2 are the NPU2-native flm packages."
-    },
-    {
-      "id": "whisper-v3-turbo",
-      "name": "Whisper-V3-Turbo",
-      "task": "asr",
-      "params": "0.8B",
-      "engine": "flm_whisper_sidecar",
-      "format": "flm_q4nx",
-      "match": {
-        "filename_patterns": [
-          "*whisper-v3-turbo*"
-        ]
-      },
-      "huggingface": {
-        "repo": "ggerganov/whisper.cpp",
-        "repos": [
-          "ggerganov/whisper.cpp",
-          "openai/whisper-large-v3-turbo"
-        ],
-        "url": "https://huggingface.co/ggerganov/whisper.cpp/tree/main",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "Q4NX"
-        ],
-        "routed_experts": [],
-        "recommended": "Q4NX"
-      },
-      "supported_backends": [
-        "npu_flm_sidecar"
-      ],
-      "recommended_backend": "npu_flm_sidecar",
-      "http_routes": [
-        "/v1/audio/transcriptions"
-      ],
-      "status": "served_via_router_proxy",
-      "default_subdir": "whisper-v3-turbo",
-      "note": "Download ggml-large-v3-turbo.bin from ggerganov/whisper.cpp into whisper-v3-turbo/ (the sidecar's hardcoded path). openai/whisper-large-v3-turbo is the safetensors original."
-    },
-    {
-      "id": "flux2-klein-4b",
-      "name": "FLUX.2-klein-4B",
-      "task": "image_generation",
-      "params": "4B DiT + Qwen3-4B TE",
-      "engine": "npu_quant_models",
-      "format": "safetensors",
-      "match": {
-        "filename_patterns": [
-          "*flux2-klein-4b*",
-          "*FLUX.2-klein-4B*"
-        ]
-      },
-      "huggingface": {
-        "repo": "black-forest-labs/FLUX.2-klein-4B",
-        "repos": [
-          "black-forest-labs/FLUX.2-klein-4B"
-        ],
-        "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "BF16",
-          "q8_bfp16",
-          "q4_q4nx"
-        ],
-        "routed_experts": [],
-        "recommended": "q4_q4nx"
-      },
-      "supported_backends": [
-        "npu_q8_bfp16"
-      ],
-      "recommended_backend": "npu_q8_bfp16",
-      "npu_spec": {
-        "runtime": "npu_quant_models",
-        "kernel_dir_quant": "quant_gemm",
-        "steps": 4,
-        "status": "runtime_verified"
-      },
-      "http_routes": [],
-      "status": "npu_runtime_verified_no_http",
-      "default_subdir": "flux2-klein-4b",
-      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
-    },
-    {
-      "id": "z-image-turbo",
-      "name": "Z-Image-Turbo",
-      "task": "image_generation",
-      "params": "Single-Stream DiT 30L + Qwen3-4B TE",
-      "engine": "npu_quant_models",
-      "format": "safetensors",
-      "match": {
-        "filename_patterns": [
-          "*z-image-turbo*",
-          "*Z-Image-Turbo*"
-        ]
-      },
-      "huggingface": {
-        "repo": "Tongyi-MAI/Z-Image-Turbo",
-        "repos": [
-          "Tongyi-MAI/Z-Image-Turbo"
-        ],
-        "url": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
-        "is_search_url": false
-      },
-      "quant_formats": {
-        "dense_attention": [
-          "BF16",
-          "q8_bfp16",
-          "q4_q4nx"
-        ],
-        "routed_experts": [],
-        "recommended": "q4_q4nx"
-      },
-      "supported_backends": [
-        "npu_q8_bfp16"
-      ],
-      "recommended_backend": "npu_q8_bfp16",
-      "npu_spec": {
-        "runtime": "npu_quant_models",
-        "kernel_dir_quant": "quant_gemm",
-        "steps": 8,
-        "status": "runtime_verified"
-      },
-      "http_routes": [],
-      "status": "npu_runtime_verified_no_http",
-      "default_subdir": "z-image-turbo",
-      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
-    }
+ "schema_version": 1,
+ "generated_from": "README.md + src/models/* + src/core/compute/npu/*",
+ "notes": {
+  "purpose": "Canonical model capability mapping for MBufo WebUI (/admin) and model catalog auto-detection.",
+  "match_priority": "Match by GGUF general.architecture / safetensors config.json architectures first, then filename_patterns.",
+  "backends": [
+   "gpu_hip",
+   "npu_bf16",
+   "npu_q8_bfp16",
+   "npu_q4_q4nx",
+   "npu_flm_sidecar",
+   "cpu"
   ]
+ },
+ "models": [
+  {
+   "id": "qwen3.8-flash-next",
+   "name": "Qwen3.8 Flash-Next",
+   "task": "chat",
+   "params": "125B-A6B MoE",
+   "engine": "qwen38_flash_next",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen3moe",
+     "qwen3_next"
+    ],
+    "filename_patterns": [
+     "*Qwen3.8-Flash-Next*",
+     "*Flash-Next*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+    "repos": [
+     "unsloth/Qwen3.8-Flash-Next-GGUF",
+     "kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX-GGUF",
+     "AtomicChat/Qwen3.8-Flash-Next-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q6_K",
+     "ROCmFP4",
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "F16",
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q4_0",
+     "Q4_1",
+     "Q5_0",
+     "Q2_K",
+     "Q3_K",
+     "IQ4_XS",
+     "IQ4_NL"
+    ],
+    "routed_experts": [
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q5_1",
+     "Q8_0",
+     "Q4_0",
+     "Q3_K",
+     "Q2_K"
+    ],
+    "recommended": "ROCmFP4-FAST"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "mtp"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16",
+    "k8v4",
+    "k4v8",
+    "q4"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "qwen3.8-flash-next"
+  },
+  {
+   "id": "qwen4-35b-a3b",
+   "name": "Qwen4 35B-A3B",
+   "task": "chat",
+   "params": "35B-A3B MoE",
+   "engine": "qwen38_flash_next",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen4exp"
+    ],
+    "filename_patterns": [
+     "*Qwen4-35B-A3B*",
+     "*Qwen4-35B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "repos": [
+     "unsloth/Qwen4-35B-A3B-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q6_K",
+     "ROCmFP4",
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "F16",
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q4_0",
+     "Q4_1",
+     "Q5_0",
+     "Q2_K",
+     "Q3_K",
+     "IQ4_XS",
+     "IQ4_NL"
+    ],
+    "routed_experts": [
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q5_1",
+     "Q8_0",
+     "Q4_0",
+     "Q3_K",
+     "Q2_K",
+     "IQ4_XS"
+    ],
+    "recommended": "UD-Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "mtp"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16",
+    "k8v4",
+    "k4v8",
+    "q4"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "experimental",
+   "default_subdir": "qwen4-35b-a3b"
+  },
+  {
+   "id": "qwen3.8-27b",
+   "name": "Qwen3.8 27B",
+   "task": "chat",
+   "params": "27B Dense",
+   "engine": "qwen",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen3",
+     "qwen2"
+    ],
+    "filename_patterns": [
+     "*Qwen3.8-27B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/Qwen3.8-27B-GGUF",
+    "repos": [
+     "unsloth/Qwen3.8-27B-GGUF",
+     "kingjones777/Qwen3.8-27B-ROCmFP4-STRIX-MTP-GGUF",
+     "z-lab/Qwen3.8-27B-DFlash2-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "UD-Q4_K_XL",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q3_K",
+     "IQ4_NL",
+     "IQ4_XS",
+     "IQ3_S",
+     "ROCmFP4",
+     "ROCmFP4_FAST",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [],
+    "recommended": "UD-Q4_K_XL"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "dflash2"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16",
+    "k8v4",
+    "k4v8",
+    "q4"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "qwen3.8-27b"
+  },
+  {
+   "id": "gemma-4-26b-a4b",
+   "name": "Gemma 4 26B-A4B",
+   "task": "chat",
+   "params": "26B-A4B MoE",
+   "engine": "gemma4",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "gemma4"
+    ],
+    "filename_patterns": [
+     "*gemma-4-26b*",
+     "*Gemma-4-26B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+    "repos": [
+     "unsloth/gemma-4-26B-A4B-it-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_0",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [
+     "Q4_0",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "recommended": "Q4_0"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "mtp"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "gemma-4-26b"
+  },
+  {
+   "id": "gemma-4-e4b",
+   "name": "Gemma 4 E4B",
+   "task": "chat",
+   "params": "4B effective",
+   "engine": "gemma4",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "gemma4"
+    ],
+    "filename_patterns": [
+     "*gemma-4-e4b*",
+     "*Gemma-4-E4B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/gemma-4-E4B-it-GGUF",
+    "repos": [
+     "unsloth/gemma-4-E4B-it-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_0",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [],
+    "recommended": "Q4_0"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "gemma-4-e4b"
+  },
+  {
+   "id": "gemma-4-e2b",
+   "name": "Gemma 4 E2B",
+   "task": "chat",
+   "params": "2B effective",
+   "engine": "gemma4",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "gemma4"
+    ],
+    "filename_patterns": [
+     "*gemma-4-e2b*",
+     "*Gemma-4-E2B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/gemma-4-E2B-it-GGUF",
+    "repos": [
+     "unsloth/gemma-4-E2B-it-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_0",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [],
+    "recommended": "Q4_0"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "gemma-4-e2b"
+  },
+  {
+   "id": "gemma-4-12b",
+   "name": "Gemma 4 12B",
+   "task": "chat",
+   "params": "12B Dense",
+   "engine": "gemma4",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "gemma4"
+    ],
+    "filename_patterns": [
+     "*gemma-4-12b*",
+     "*Gemma-4-12B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/gemma-4-12b-it-GGUF",
+    "repos": [
+     "unsloth/gemma-4-12b-it-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_0",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "gemma-4-12b"
+  },
+  {
+   "id": "qwen3.5-35b-a3b",
+   "name": "Qwen3.5-35B-A3B",
+   "task": "chat",
+   "params": "35B-A3B MoE",
+   "engine": "qwen",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen35moe"
+    ],
+    "filename_patterns": [
+     "*Qwen3.5-35B*",
+     "*qwen3.5-35b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
+    "repos": [
+     "unsloth/Qwen3.5-35B-A3B-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q3_K",
+     "IQ4_NL",
+     "IQ4_XS",
+     "IQ3_S",
+     "ROCmFP4",
+     "ROCmFP4_FAST",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [
+     "Q4_0",
+     "Q4_1",
+     "Q5_0",
+     "Q5_1",
+     "Q8_0",
+     "Q2_K",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "IQ2_XXS",
+     "MXFP4",
+     "ROCmFP4",
+     "ROCmFP4_FAST"
+    ],
+    "recommended": "UD-Q4_K_XL"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "qwen3.5-35b"
+  },
+  {
+   "id": "qwen3.6-35b-a3b",
+   "name": "Qwen3.6-35B-A3B",
+   "task": "chat",
+   "params": "35B-A3B MoE",
+   "engine": "qwen",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen35moe"
+    ],
+    "filename_patterns": [
+     "*Qwen3.6-35B*",
+     "*qwen3.6-35b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/Qwen3.6-35B-A3B-GGUF",
+    "repos": [
+     "unsloth/Qwen3.6-35B-A3B-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "UD-Q4_K_XL",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "ROCmFP4",
+     "ROCmFP4_FAST",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [
+     "UD-Q4_K_XL",
+     "Q4_0",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "MXFP4",
+     "ROCmFP4",
+     "ROCmFP4_FAST"
+    ],
+    "recommended": "UD-Q4_K_XL"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "qwen3.6-35b"
+  },
+  {
+   "id": "ornith-1.5-35b-a3b",
+   "name": "Ornith-1.5-35B-A3B",
+   "task": "chat_vision",
+   "params": "35B-A3B MoE + BF16 Vision",
+   "engine": "qwen",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen35moe"
+    ],
+    "filename_patterns": [
+     "*Ornith-1.5*",
+     "*ornith-1.5*"
+    ]
+   },
+   "huggingface": {
+    "repo": "julianmb/Ornith-1.5-35B-A3B-ROCmFP4-GGUF",
+    "repos": [
+     "julianmb/Ornith-1.5-35B-A3B-ROCmFP4-GGUF"
+    ],
+    "url": "https://huggingface.co/julianmb/Ornith-1.5-35B-A3B-ROCmFP4-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "ROCmFP4",
+     "Q4_K_M",
+     "Q8_0",
+     "BF16"
+    ],
+    "routed_experts": [
+     "ROCmFP4",
+     "Q4_K_M",
+     "Q8_0"
+    ],
+    "recommended": "ROCmFP4"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "ornith-1.5-35b"
+  },
+  {
+   "id": "tiel-coder-35b-a3b",
+   "name": "Tiel-Coder / Cyber-Tiel-Coder-35B-A3B",
+   "task": "chat",
+   "params": "35B-A3B MoE",
+   "engine": "qwen",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen35moe"
+    ],
+    "filename_patterns": [
+     "*Tiel-Coder*",
+     "*Cyber-Tiel-Coder*"
+    ]
+   },
+   "huggingface": {
+    "repo": "peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP",
+    "repos": [
+     "peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP",
+     "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP"
+    ],
+    "url": "https://huggingface.co/peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q3_K",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "routed_experts": [
+     "Q3_K",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "mtp"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "tiel-coder-35b-a3b"
+  },
+  {
+   "id": "gpt-oss-20b",
+   "name": "GPT-OSS 20B",
+   "task": "chat",
+   "params": "20B MoE",
+   "engine": "gptoss",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "gptoss",
+     "gpt_oss"
+    ],
+    "filename_patterns": [
+     "*gpt-oss-20b*",
+     "*GPT-OSS-20B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/gpt-oss-20b-GGUF",
+    "repos": [
+     "unsloth/gpt-oss-20b-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/gpt-oss-20b-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q5_0",
+     "Q4_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [
+     "MXFP4",
+     "Q4_0",
+     "Q8_0",
+     "Q5_1"
+    ],
+    "recommended": "MXFP4"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "gpt-oss-20b"
+  },
+  {
+   "id": "gpt-oss-120b",
+   "name": "GPT-OSS 120B",
+   "task": "chat",
+   "params": "117B MoE",
+   "engine": "gptoss",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "gptoss",
+     "gpt_oss"
+    ],
+    "filename_patterns": [
+     "*gpt-oss-120b*",
+     "*GPT-OSS-120B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/gpt-oss-120b-GGUF",
+    "repos": [
+     "unsloth/gpt-oss-120b-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/gpt-oss-120b-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q5_0",
+     "Q4_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [
+     "MXFP4",
+     "Q4_0",
+     "Q8_0",
+     "Q5_1"
+    ],
+    "recommended": "MXFP4"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "gpt-oss-120b"
+  },
+  {
+   "id": "muse-glimmer-30b",
+   "name": "Muse Glimmer 30B",
+   "task": "chat",
+   "params": "30B",
+   "engine": "glimmer",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "glimmer"
+    ],
+    "filename_patterns": [
+     "*muse-glimmer-30b*",
+     "*Glimmer*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/Muse-Glimmer-30B-GGUF",
+    "repos": [
+     "unsloth/Muse-Glimmer-30B-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "W8A8",
+     "Q8_0",
+     "Q4_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [],
+    "recommended": "UD-Q4_K_XL"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "dflash"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "muse-glimmer-30b"
+  },
+  {
+   "id": "llama-3.1-8b",
+   "name": "Llama-3.1-8B",
+   "task": "chat",
+   "params": "8B Dense",
+   "engine": "llama",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "llama"
+    ],
+    "filename_patterns": [
+     "*llama-3.1-8b*",
+     "*Llama-3.1-8B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+    "repos": [
+     "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+     "MaziyarPanahi/Meta-Llama-3.1-8B-Instruct-GGUF"
+    ],
+    "url": "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_0",
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [],
+    "recommended": "Q8_0"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "llama-3.1-8b"
+  },
+  {
+   "id": "deepseek-v4-flash",
+   "name": "DeepSeek V4 Flash",
+   "task": "chat",
+   "params": "MoE (~81 GiB resident)",
+   "engine": "deepseek_v4_flash",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "deepseek4",
+     "deepseek2"
+    ],
+    "filename_patterns": [
+     "*deepseek-v4-flash*",
+     "*DeepSeek-V4-Flash*"
+    ]
+   },
+   "huggingface": {
+    "repo": "antirez/deepseek-v4-gguf",
+    "repos": [
+     "antirez/deepseek-v4-gguf",
+     "deepseek-ai/DeepSeek-V4-Flash-0731"
+    ],
+    "url": "https://huggingface.co/antirez/deepseek-v4-gguf",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "IQ2_XXS",
+     "Q2_K",
+     "Q8_0"
+    ],
+    "routed_experts": [
+     "IQ2_XXS",
+     "Q2_K",
+     "Q8_0"
+    ],
+    "recommended": "IQ2_XXS-mix"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "dspark"
+   ],
+   "kv_cache": [
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "production",
+   "default_subdir": "deepseek-v4-flash"
+  },
+  {
+   "id": "laguna-xs-2.1",
+   "name": "Laguna-XS-2.1",
+   "task": "chat",
+   "params": "33B-A3B MoE",
+   "engine": "laguna",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "laguna"
+    ],
+    "filename_patterns": [
+     "*Laguna-XS-2.1*",
+     "*laguna-xs-2.1*"
+    ]
+   },
+   "huggingface": {
+    "repo": "poolside/Laguna-XS-2.1-GGUF",
+    "repos": [
+     "poolside/Laguna-XS-2.1-GGUF",
+     "bartowski/Laguna-XS-2.1-GGUF"
+    ],
+    "url": "https://huggingface.co/poolside/Laguna-XS-2.1-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0",
+     "Q4_0",
+     "Q5_1"
+    ],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/completions"
+   ],
+   "status": "production",
+   "default_subdir": "laguna-2.1-xs"
+  },
+  {
+   "id": "laguna-s-2.1",
+   "name": "Laguna-S-2.1",
+   "task": "chat",
+   "params": "118B-A8B MoE",
+   "engine": "laguna",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "laguna"
+    ],
+    "filename_patterns": [
+     "*Laguna-S-2.1*",
+     "*laguna-s-2.1*"
+    ]
+   },
+   "huggingface": {
+    "repo": "bartowski/Laguna-S-2.1-GGUF",
+    "repos": [
+     "bartowski/Laguna-S-2.1-GGUF",
+     "poolside/Laguna-S-2.1-GGUF"
+    ],
+    "url": "https://huggingface.co/bartowski/Laguna-S-2.1-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "F16",
+     "BF16",
+     "F32"
+    ],
+    "routed_experts": [
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0",
+     "Q4_0",
+     "Q5_1"
+    ],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/completions"
+   ],
+   "status": "production",
+   "default_subdir": "laguna-2.1-s",
+   "notes": "Official poolside Q4_K_M ships BF16 routed experts in blk.40-47 (non-compliant for Q4_K_M); use bartowski quant (Q4_K/Q6_K throughout, verified header)."
+  },
+  {
+   "id": "lfm3-vl-2b",
+   "name": "LFM3-VL-2B",
+   "task": "chat",
+   "params": "2B hybrid (conv+attention)",
+   "engine": "lfm3",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "lfm3"
+    ],
+    "filename_patterns": [
+     "*LFM3-VL-2B*",
+     "*lfm3-vl-2b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "LiquidAI/LFM3-VL-2B-GGUF",
+    "repos": [
+     "LiquidAI/LFM3-VL-2B-GGUF"
+    ],
+    "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16",
+     "F16",
+     "Q8_0",
+     "Q6_K",
+     "Q5_K_M",
+     "Q4_K_M",
+     "NVFP4",
+     "QAD-Q4_0"
+    ],
+    "routed_experts": [],
+    "recommended": "Q8_0"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "experimental",
+   "default_subdir": "lfm3-vl-2b",
+   "native_context": 128000,
+   "mmproj": {
+    "file": "mmproj-LFM3-VL-2B-BF16.gguf"
+   },
+   "draft": null
+  },
+  {
+   "id": "qwen3.5-4b",
+   "name": "Qwen3.5-4B",
+   "task": "chat",
+   "params": "4B dense hybrid",
+   "engine": "qwen",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen35"
+    ],
+    "filename_patterns": [
+     "*Qwen3.5-4B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/Qwen3.5-4B-GGUF",
+    "repos": [
+     "unsloth/Qwen3.5-4B-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16",
+     "Q8_0",
+     "Q6_K",
+     "Q5_K_M",
+     "Q5_K_S",
+     "Q4_K_M",
+     "Q4_K_S",
+     "Q4_1",
+     "Q4_0",
+     "Q3_K_M",
+     "Q3_K_S",
+     "IQ4_XS",
+     "IQ4_NL",
+     "UD-Q4_K_XL",
+     "UD-Q3_K_XL",
+     "UD-Q2_K_XL",
+     "UD-IQ3_XXS",
+     "UD-IQ2_XXS",
+     "UD-IQ2_M"
+    ],
+    "routed_experts": [],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [
+    "q8",
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "experimental",
+   "default_subdir": "qwen3.5-4b",
+   "native_context": 262144,
+   "mmproj": {
+    "file": "mmproj-BF16.gguf"
+   },
+   "draft": null
+  },
+  {
+   "id": "inkling-2-mini",
+   "name": "Inkling-2-Mini",
+   "task": "chat",
+   "params": "128x1.8B MoE",
+   "engine": "inkling",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "inkling2"
+    ],
+    "filename_patterns": [
+     "*Inkling-2-Mini*",
+     "*inkling-2-mini*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/Inkling-2-Mini-GGUF",
+    "repos": [
+     "unsloth/Inkling-2-Mini-GGUF",
+     "ggml-org/Inkling-2-Mini-GGUF",
+     "AtomicChat/Inkling-2-Mini-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "UD-Q4_K_M",
+     "UD-Q4_K_XL",
+     "UD-Q8_K_XL",
+     "UD-Q3_K_XL",
+     "UD-Q2_K_XL",
+     "UD-IQ4_XS",
+     "UD-IQ3_XXS",
+     "UD-IQ2_XXS",
+     "UD-IQ1_S",
+     "UD-IQ1_M",
+     "Q8_0",
+     "BF16"
+    ],
+    "routed_experts": [
+     "Q5_K",
+     "Q8_0",
+     "NVFP4"
+    ],
+    "recommended": "UD-Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "dspark"
+   ],
+   "kv_cache": [
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/completions"
+   ],
+   "status": "production",
+   "default_subdir": "inkling-2-mini",
+   "note": "thinkingmachines/Inkling-2-Mini-GGUF is gated (HTTP 401 unauthenticated); public mirrors: unsloth (primary), ggml-org, AtomicChat. The h6-lbf16 quant exists only in the gated repo; use UD-Q4_K_M instead. Base safetensors thinkingmachines/Inkling-2-Mini is public."
+  },
+  {
+   "id": "qwen3-embedding-0.6b",
+   "name": "Qwen3-Embedding-0.6B",
+   "task": "embedding",
+   "params": "0.6B",
+   "engine": "qwen",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen3"
+    ],
+    "filename_patterns": [
+     "*qwen3-embedding*",
+     "*Qwen3-Embedding*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Qwen/Qwen3-Embedding-0.6B-GGUF",
+    "repos": [
+     "Qwen/Qwen3-Embedding-0.6B-GGUF",
+     "mradermacher/Qwen3-Embedding-0.6B-GGUF"
+    ],
+    "url": "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q4_K_M",
+     "F16"
+    ],
+    "routed_experts": [],
+    "recommended": "Q8_0"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu_bf16"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [],
+   "kv_cache": [],
+   "http_routes": [
+    "/v1/embeddings"
+   ],
+   "status": "production",
+   "default_subdir": "qwen3-embedding-0.6b"
+  },
+  {
+   "id": "bge-m3",
+   "name": "bge-m3",
+   "task": "embedding",
+   "params": "0.6B XLM-R",
+   "engine": "bge_m3",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "bert",
+     "xlm-roberta"
+    ],
+    "filename_patterns": [
+     "*bge-m3*"
+    ]
+   },
+   "huggingface": {
+    "repo": "gpustack/bge-m3-GGUF",
+    "repos": [
+     "gpustack/bge-m3-GGUF",
+     "lm-kit/bge-m3-gguf"
+    ],
+    "url": "https://huggingface.co/gpustack/bge-m3-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_K_M",
+     "F16",
+     "BF16",
+     "Q8_0"
+    ],
+    "routed_experts": [],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu_bf16"
+   ],
+   "recommended_backend": "gpu_hip",
+   "npu_spec": {
+    "runtime": "npu_bge_runtime",
+    "status": "runtime_verified"
+   },
+   "http_routes": [
+    "/v1/embeddings"
+   ],
+   "status": "production_gpu_plus_npu_verified",
+   "default_subdir": "bge-m3",
+   "note": "GGUF (Q4_K_M / Q8_0 / FP16) for GPU & NPU; NPU2 runs BF16 IRON kernels (auto-upcasts Q4/Q8 GGUF at load)."
+  },
+  {
+   "id": "embeddinggemma-2",
+   "name": "EmbeddingGemma 2",
+   "task": "embedding",
+   "params": "~0.3B (24L, H=512, F=2048, out=768)",
+   "engine": "embeddinggemma2",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "embedding_gemma2"
+    ],
+    "filename_patterns": [
+     "*embeddinggemma-2*",
+     "*embeddinggemma2*"
+    ]
+   },
+   "huggingface": {
+    "repo": "google/embeddinggemma-2",
+    "repos": [
+     "google/embeddinggemma-2"
+    ],
+    "url": "https://huggingface.co/google/embeddinggemma-2",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16",
+     "q8_bfp16",
+     "q4_q4nx"
+    ],
+    "routed_experts": [],
+    "recommended": "BF16"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu_bf16",
+    "npu_q8_bfp16",
+    "npu_q4_q4nx"
+   ],
+   "recommended_backend": "npu_q8_bfp16",
+   "npu_spec": {
+    "runtime": "npu_embgemma2_runtime",
+    "kernel_dir_bf16": "embgemma2_s128",
+    "kernel_dir_quant": "quant_gemm",
+    "fixed_seq_len": 128,
+    "quant_env": {
+     "q8": "MBUFO_NPU_QUANT=q8",
+     "q4": "MBUFO_NPU_QUANT=q4"
+    },
+    "status": "runtime_verified_24L_e2e"
+   },
+   "http_routes": [
+    "/v1/embeddings"
+   ],
+   "status": "production_gpu_plus_npu_verified",
+   "default_subdir": "embeddinggemma-2",
+   "note": "Download BF16 safetensors & convert via tools/convert/embeddinggemma2_to_gguf.py; NPU quantizes to Q8 (bfp16ebs8) / Q4 (q4nx) at load time."
+  },
+  {
+   "id": "bge-reranker-v2-m3",
+   "name": "bge-reranker-v2-m3",
+   "task": "reranking",
+   "params": "Cross-Encoder",
+   "engine": "bge_reranker",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "bert",
+     "xlm-roberta"
+    ],
+    "filename_patterns": [
+     "*bge-reranker*"
+    ]
+   },
+   "huggingface": {
+    "repo": "gpustack/bge-reranker-v2-m3-GGUF",
+    "repos": [
+     "gpustack/bge-reranker-v2-m3-GGUF",
+     "smarttasks/bge-reranker-v2-m3-GGUF"
+    ],
+    "url": "https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_K_M",
+     "F16",
+     "BF16"
+    ],
+    "routed_experts": [],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu_bf16"
+   ],
+   "recommended_backend": "gpu_hip",
+   "npu_spec": {
+    "runtime": "npu_bge_runtime",
+    "status": "runtime_verified"
+   },
+   "http_routes": [
+    "/v1/reranking"
+   ],
+   "status": "production_gpu_plus_npu_verified",
+   "default_subdir": "bge-reranker-v2-m3",
+   "note": "GGUF (Q4_K_M / Q8_0 / FP16) for GPU & NPU; NPU2 runs BF16 IRON kernels (auto-upcasts Q4/Q8 GGUF at load)."
+  },
+  {
+   "id": "qwen3-reranker-0.6b",
+   "name": "Qwen3-Reranker-0.6B",
+   "task": "reranking",
+   "params": "Cross-Encoder (0.6B)",
+   "engine": "qwen_reranker",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen3"
+    ],
+    "filename_patterns": [
+     "*qwen3-reranker*",
+     "*Qwen3-Reranker*"
+    ]
+   },
+   "huggingface": {
+    "repo": "mradermacher/Qwen3-Reranker-0.6B-GGUF",
+    "repos": [
+     "mradermacher/Qwen3-Reranker-0.6B-GGUF",
+     "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF"
+    ],
+    "url": "https://huggingface.co/mradermacher/Qwen3-Reranker-0.6B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q4_K_M",
+     "F16"
+    ],
+    "routed_experts": [],
+    "recommended": "Q8_0"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu_bf16"
+   ],
+   "recommended_backend": "gpu_hip",
+   "http_routes": [
+    "/v1/reranking"
+   ],
+   "status": "production",
+   "default_subdir": "qwen3-reranker-0.6b"
+  },
+  {
+   "id": "qwen3-asr-1.7b",
+   "name": "Qwen3-ASR 1.7B",
+   "task": "asr",
+   "params": "1.7B",
+   "engine": "qwen3_asr",
+   "format": "safetensors",
+   "match": {
+    "config_arch": [
+     "Qwen3ASRForConditionalGeneration"
+    ],
+    "filename_patterns": [
+     "*qwen3-asr-1.7b*",
+     "*Qwen3-ASR-1.7B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Qwen/Qwen3-ASR-1.7B",
+    "repos": [
+     "Qwen/Qwen3-ASR-1.7B"
+    ],
+    "url": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16",
+     "q8_bfp16",
+     "q4_q4nx"
+    ],
+    "routed_experts": [],
+    "recommended": "BF16"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu_q8_bfp16"
+   ],
+   "recommended_backend": "gpu_hip",
+   "npu_spec": {
+    "runtime": "npu_quant_models",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified"
+   },
+   "http_routes": [
+    "/v1/audio/transcriptions"
+   ],
+   "status": "production_gpu_plus_npu_verified",
+   "default_subdir": "qwen3-asr-1.7b",
+   "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
+  },
+  {
+   "id": "qwen3-tts-12hz-1.7b",
+   "name": "Qwen3-TTS 12Hz 1.7B",
+   "task": "tts",
+   "params": "1.7B",
+   "engine": "qwen3_tts",
+   "format": "safetensors",
+   "match": {
+    "config_arch": [
+     "Qwen3TTSForConditionalGeneration"
+    ],
+    "filename_patterns": [
+     "*qwen3-tts-1.7b*",
+     "*Qwen3-TTS-12Hz-1.7B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    "repos": [
+     "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+    ],
+    "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16",
+     "q8_bfp16",
+     "q4_q4nx"
+    ],
+    "routed_experts": [],
+    "recommended": "BF16"
+   },
+   "supported_backends": [
+    "gpu_hip",
+    "npu_q8_bfp16"
+   ],
+   "recommended_backend": "gpu_hip",
+   "npu_spec": {
+    "runtime": "npu_quant_models",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified"
+   },
+   "http_routes": [
+    "/v1/audio/speech"
+   ],
+   "status": "production_gpu_plus_npu_verified",
+   "default_subdir": "qwen3-tts-1.7b-base",
+   "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
+  },
+  {
+   "id": "qwen-image-2.1",
+   "name": "Qwen-Image-2.1",
+   "task": "image_generation",
+   "params": "Diffusion Transformer",
+   "engine": "qwen_image_21",
+   "format": "safetensors",
+   "match": {
+    "config_arch": [
+     "QwenImageTransformer2DModel"
+    ],
+    "filename_patterns": [
+     "*qwen-image*",
+     "*Qwen-Image*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Qwen/Qwen-Image-2.1",
+    "repos": [
+     "Qwen/Qwen-Image-2.1"
+    ],
+    "url": "https://huggingface.co/Qwen/Qwen-Image-2.1",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16"
+    ],
+    "routed_experts": [],
+    "recommended": "BF16"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "http_routes": [
+    "/v1/images/generations",
+    "/v1/images/edits"
+   ],
+   "status": "production",
+   "default_subdir": "qwen-image-2.1"
+  },
+  {
+   "id": "minimax-h3",
+   "name": "MiniMax H3 FL2VA",
+   "task": "video_generation",
+   "params": "50-block BF16 Transformer",
+   "engine": "minimax_h3",
+   "format": "safetensors",
+   "match": {
+    "config_arch": [],
+    "filename_patterns": [
+     "*minimax-h3*",
+     "*MiniMax-H3*"
+    ]
+   },
+   "huggingface": {
+    "repo": "MiniMaxAI/MiniMax-H3",
+    "repos": [
+     "MiniMaxAI/MiniMax-H3"
+    ],
+    "url": "https://huggingface.co/MiniMaxAI/MiniMax-H3",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16"
+    ],
+    "routed_experts": [],
+    "recommended": "BF16"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "http_routes": [
+    "/v1/videos/generations"
+   ],
+   "status": "production",
+   "default_subdir": "minimax-h3"
+  },
+  {
+   "id": "d3-decide",
+   "name": "D3-Lite / Nano / Mini / Turbo / Ultra",
+   "task": "decide",
+   "params": "0.8B / 2B / 4B",
+   "engine": "d3_decide",
+   "format": "flm_q4nx",
+   "match": {
+    "filename_patterns": [
+     "*d3-*",
+     "*D3-*"
+    ]
+   },
+   "huggingface": {
+    "repo": "vllm-sr/d3-lite",
+    "repos": [
+     "vllm-sr/d3-lite",
+     "vllm-sr/d3-nano",
+     "vllm-sr/d3-mini",
+     "vllm-sr/d3-turbo",
+     "vllm-sr/d3-ultra",
+     "FastFlowLM/D3-Lite-NPU2",
+     "FastFlowLM/D3-Nano-NPU2",
+     "FastFlowLM/D3-Mini-NPU2",
+     "FastFlowLM/D3-Turbo-NPU2",
+     "FastFlowLM/D3-Ultra-NPU2"
+    ],
+    "url": "https://huggingface.co/vllm-sr/d3-lite",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4NX"
+    ],
+    "routed_experts": [],
+    "recommended": "Q4NX"
+   },
+   "supported_backends": [
+    "npu_flm_sidecar"
+   ],
+   "recommended_backend": "npu_flm_sidecar",
+   "http_routes": [
+    "/v1/systemone"
+   ],
+   "status": "served_via_router_proxy",
+   "default_subdir": "d3-decide",
+   "note": "Canonical packages: vllm-sr/d3-{lite,nano,mini,turbo,ultra} (safetensors, matches local MODEL_MANIFEST repo_id vllm-sr/d3-lite). FastFlowLM/D3-*-NPU2 are the NPU2-native flm packages."
+  },
+  {
+   "id": "whisper-v3-turbo",
+   "name": "Whisper-V3-Turbo",
+   "task": "asr",
+   "params": "0.8B",
+   "engine": "flm_whisper_sidecar",
+   "format": "flm_q4nx",
+   "match": {
+    "filename_patterns": [
+     "*whisper-v3-turbo*"
+    ]
+   },
+   "huggingface": {
+    "repo": "ggerganov/whisper.cpp",
+    "repos": [
+     "ggerganov/whisper.cpp",
+     "openai/whisper-large-v3-turbo"
+    ],
+    "url": "https://huggingface.co/ggerganov/whisper.cpp/tree/main",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4NX"
+    ],
+    "routed_experts": [],
+    "recommended": "Q4NX"
+   },
+   "supported_backends": [
+    "npu_flm_sidecar"
+   ],
+   "recommended_backend": "npu_flm_sidecar",
+   "http_routes": [
+    "/v1/audio/transcriptions"
+   ],
+   "status": "served_via_router_proxy",
+   "default_subdir": "whisper-v3-turbo",
+   "note": "Download ggml-large-v3-turbo.bin from ggerganov/whisper.cpp into whisper-v3-turbo/ (the sidecar's hardcoded path). openai/whisper-large-v3-turbo is the safetensors original."
+  },
+  {
+   "id": "flux2-klein-4b",
+   "name": "FLUX.2-klein-4B",
+   "task": "image_generation",
+   "params": "4B DiT + Qwen3-4B TE",
+   "engine": "npu_quant_models",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*flux2-klein-4b*",
+     "*FLUX.2-klein-4B*"
+    ]
+   },
+   "huggingface": {
+    "repo": "black-forest-labs/FLUX.2-klein-4B",
+    "repos": [
+     "black-forest-labs/FLUX.2-klein-4B"
+    ],
+    "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16",
+     "q8_bfp16",
+     "q4_q4nx"
+    ],
+    "routed_experts": [],
+    "recommended": "q4_q4nx"
+   },
+   "supported_backends": [
+    "npu_q8_bfp16"
+   ],
+   "recommended_backend": "npu_q8_bfp16",
+   "npu_spec": {
+    "runtime": "npu_quant_models",
+    "kernel_dir_quant": "quant_gemm",
+    "steps": 4,
+    "status": "runtime_verified"
+   },
+   "http_routes": [],
+   "status": "npu_runtime_verified_no_http",
+   "default_subdir": "flux2-klein-4b",
+   "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
+  },
+  {
+   "id": "z-image-turbo",
+   "name": "Z-Image-Turbo",
+   "task": "image_generation",
+   "params": "Single-Stream DiT 30L + Qwen3-4B TE",
+   "engine": "npu_quant_models",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*z-image-turbo*",
+     "*Z-Image-Turbo*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Tongyi-MAI/Z-Image-Turbo",
+    "repos": [
+     "Tongyi-MAI/Z-Image-Turbo"
+    ],
+    "url": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16",
+     "q8_bfp16",
+     "q4_q4nx"
+    ],
+    "routed_experts": [],
+    "recommended": "q4_q4nx"
+   },
+   "supported_backends": [
+    "npu_q8_bfp16"
+   ],
+   "recommended_backend": "npu_q8_bfp16",
+   "npu_spec": {
+    "runtime": "npu_quant_models",
+    "kernel_dir_quant": "quant_gemm",
+    "steps": 8,
+    "status": "runtime_verified"
+   },
+   "http_routes": [],
+   "status": "npu_runtime_verified_no_http",
+   "default_subdir": "z-image-turbo",
+   "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
+  }
+ ]
 }
