@@ -662,12 +662,31 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
           I, impl.preq, impl.preq_bytes, stream);
     }
     if (!fused_ffn) {
-      Gemm(l.ffn_gate, impl.normed, impl.ffn_gate, n, I, H, impl.x16, stream,
-           impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
-      Gemm(l.ffn_up, impl.normed, impl.ffn_up, n, I, H, impl.x16, stream,
-           impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
-      llama::kernels::SiluMul(impl.ffn_gate, impl.ffn_up, impl.ffn_act,
-                              static_cast<std::size_t>(n) * I, stream);
+      // Prefill FFN: one quantize of the normed input feeds both GEMMs
+      // (shared activation reads), then SiluMul - identical math to two
+      // Gemm calls, which re-quantized the same input twice.
+      bool batched_ffn = false;
+      if (n > 8 && l.ffn_gate.type == core::GgmlType::kQ8_0 &&
+          l.ffn_up.type == core::GgmlType::kQ8_0 &&
+          impl.q8_act != nullptr &&
+          hip::QuantizedActivationBytes(n, H) <= impl.q8_act_capacity) {
+        hip::LaunchQuantizeActivationQ8_1FromFp32(impl.normed, impl.q8_act, n,
+                                                  H, stream);
+        hip::LaunchBatchedDualQuantGEMMPreQuantized(
+            core::GgmlType::kQ8_0, l.ffn_gate.device, l.ffn_up.device,
+            impl.q8_act, impl.ffn_gate, impl.ffn_up, n, I, H, stream);
+        llama::kernels::SiluMul(impl.ffn_gate, impl.ffn_up, impl.ffn_act,
+                                static_cast<std::size_t>(n) * I, stream);
+        batched_ffn = true;
+      }
+      if (!batched_ffn) {
+        Gemm(l.ffn_gate, impl.normed, impl.ffn_gate, n, I, H, impl.x16, stream,
+             impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
+        Gemm(l.ffn_up, impl.normed, impl.ffn_up, n, I, H, impl.x16, stream,
+             impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
+        llama::kernels::SiluMul(impl.ffn_gate, impl.ffn_up, impl.ffn_act,
+                                static_cast<std::size_t>(n) * I, stream);
+      }
     }
     Gemm(l.ffn_down, impl.ffn_act, impl.ffn_out, n, H, I, impl.x16, stream,
          impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
