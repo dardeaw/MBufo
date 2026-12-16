@@ -14,10 +14,6 @@
     "libpng",
     "libjpeg-turbo",
     "libwebp",
-    "libsndfile",
-    {
-      "name": "openblas",
-      "triplet": "x64-mingw-dynamic"
-    }
+    "libsndfile"
   ]
 }
