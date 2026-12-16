@@ -88,25 +88,30 @@ __global__ void GatedConvPrefillKernel(const float* __restrict__ bct,
                                        std::uint32_t n_tokens,
                                        std::uint32_t hidden,
                                        std::uint32_t kernel) {
-  const std::uint32_t c = blockIdx.x;          // channel
-  const std::uint32_t t = blockIdx.y;          // token
+  // One block per token; threads stride over channels (contiguous in all
+  // three matrices). Per-element math and order are unchanged.
+  const std::uint32_t t = blockIdx.x;
   const float* row = bct + static_cast<std::size_t>(t) * 3 * hidden;
-  // HF order: y = C * conv(B * x). The conv input at position s is
-  // B[s] * x[s] (the state history stores the same product).
-  float acc = 0.0f;
-  for (std::uint32_t j = 0; j < kernel; ++j) {
-    const std::int32_t src = static_cast<std::int32_t>(t) -
-                             static_cast<std::int32_t>(kernel - 1) +
-                             static_cast<std::int32_t>(j);
-    float bx = 0.0f;
-    if (src >= 0) {
-      const float* srow =
-          bct + static_cast<std::size_t>(src) * 3 * hidden;
-      bx = srow[c] * srow[2 * hidden + c];
+  float* out = gated + static_cast<std::size_t>(t) * hidden;
+  for (std::uint32_t c = threadIdx.x; c < hidden; c += blockDim.x) {
+    // HF order: y = C * conv(B * x). The conv input at position s is
+    // B[s] * x[s] (the state history stores the same product).
+    float acc = 0.0f;
+#pragma unroll
+    for (std::uint32_t j = 0; j < kernel; ++j) {
+      const std::int32_t src = static_cast<std::int32_t>(t) -
+                               static_cast<std::int32_t>(kernel - 1) +
+                               static_cast<std::int32_t>(j);
+      float bx = 0.0f;
+      if (src >= 0) {
+        const float* srow = bct + static_cast<std::size_t>(src) * 3 * hidden;
+        bx = srow[c] * srow[2 * hidden + c];
+      }
+      acc +=
+          bx * __half2float(conv_w[static_cast<std::size_t>(j) * hidden + c]);
     }
-    acc += bx * __half2float(conv_w[static_cast<std::size_t>(j) * hidden + c]);
+    out[c] = row[hidden + c] * acc;
   }
-  gated[static_cast<std::size_t>(t) * hidden + c] = row[hidden + c] * acc;
 }
 
 // Persists the last kernel-1 (B*x) rows of a prefill span into state
@@ -291,7 +296,7 @@ void GatedConvPrefill(const float* bct, const __half* conv_w, float* gated,
                       std::uint32_t hidden, std::uint32_t kernel,
                       hipStream_t stream) {
   if (n_tokens == 0) return;
-  hipLaunchKernelGGL(GatedConvPrefillKernel, dim3(hidden, n_tokens), dim3(1),
+  hipLaunchKernelGGL(GatedConvPrefillKernel, dim3(n_tokens), dim3(256),
                      0, stream, bct, conv_w, gated, n_tokens, hidden, kernel);
   if (state != nullptr && kernel > 1) {
     hipLaunchKernelGGL(ConvStateSaveKernel, dim3(hidden), dim3(kernel - 1), 0,
