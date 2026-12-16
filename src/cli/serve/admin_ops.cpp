@@ -1833,9 +1833,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
 
   std::map<std::string, GroupEntry> gguf_groups;
   std::uint64_t safetensors_total_bytes = 0;
-  std::uint64_t safetensors_weight_bytes = 0;
   int safetensors_count = 0;
-  std::vector<std::pair<std::string, std::uint64_t>> individual_st_files;
 
   for (const auto& item : tree.items()) {
     if (!item.is_object())
@@ -1877,9 +1875,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     } else if (low.size() >= 12 &&
                low.substr(low.size() - 12) == ".safetensors") {
       ++safetensors_count;
-      safetensors_weight_bytes += sz;
       safetensors_total_bytes += sz;
-      individual_st_files.emplace_back(path_str, sz);
     } else {
       // Skip large media sample images/videos in README when estimating
       // safetensors repo size
@@ -1943,21 +1939,13 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
               return a.size_bytes < b.size_bytes;
             });
 
-  // Also include individual safetensors if no GGUFs exist and <= 20 files
-  if (gguf_groups.empty() && individual_st_files.size() > 1 &&
-      individual_st_files.size() <= 30) {
-    for (const auto& [fp, sz] : individual_st_files) {
-      GroupEntry g;
-      g.id = fp;
-      g.quant = "Safetensors";
-      g.role = "shard";
-      g.display_name = fp;
-      g.files = {fp};
-      g.size_bytes = sz;
-      g.shards = 1;
-      entries.push_back(std::move(g));
-    }
-  }
+  // NOTE: no per-shard safetensors entries. A lone
+  // model-00001-of-00008.safetensors (without its sibling shards and
+  // config/tokenizer files) is an unusable fragment, and listing the
+  // shards alongside the full-repo bundle double-counted their bytes
+  // in the UI selection total. Safetensors models are only offered as
+  // the single full-repo group above; HandleStartDownload likewise
+  // rejects individual .safetensors files.
 
   json::Value out_files = json::Value::array();
   for (const auto& g : entries) {
@@ -2009,7 +1997,7 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
                    "invalid_request");
   }
 
-  const std::string repo = body.member_str("repo");
+  const std::string repo = NormalizeRepoSlug(body.member_str("repo"));
   if (!IsValidRepoSlug(repo)) {
     return ErrJson(400, "Bad Request", "invalid HuggingFace repo slug",
                    "invalid_repo");
@@ -2046,6 +2034,61 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
   if (!full_repo && files.empty()) {
     return ErrJson(400, "Bad Request", "no files selected for download",
                    "no_files");
+  }
+
+  if (!full_repo) {
+    // Dedupe (a group and its constituent files must never be sent twice).
+    std::set<std::string> seen;
+    std::vector<std::string> deduped;
+    for (const auto& fp : files) {
+      if (seen.insert(fp).second)
+        deduped.push_back(fp);
+    }
+    files = std::move(deduped);
+
+    // A single .safetensors shard without its siblings/config files is
+    // an unusable fragment. Safetensors models must go through the
+    // full-repo path (the Browse UI only offers that one group now).
+    for (const auto& fp : files) {
+      const std::string low = ToLower(fp);
+      if (low.size() >= 12 &&
+          low.substr(low.size() - 12) == ".safetensors") {
+        return ErrJson(400, "Bad Request",
+                       "Safetensors shards cannot be downloaded "
+                       "individually; select the full Safetensors Model "
+                       "group instead: " +
+                           fp,
+                       "incomplete_safetensors");
+      }
+    }
+
+    // Split GGUFs (*-00001-of-00003.gguf) are only usable when every
+    // shard of the group is present. Reject partial sets here; the
+    // Browse UI selects whole groups, so this only fires for stale
+    // UIs or direct API callers.
+    struct SplitExpect {
+      int total{0};
+      std::set<int> idx;
+    };
+    std::map<std::string, SplitExpect> splits;
+    for (const auto& fp : files) {
+      const ParsedGgufInfo pi = ParseGgufPath(fp);
+      if (pi.shard_total > 1) {
+        auto& e = splits[pi.group_key];
+        e.total = pi.shard_total;
+        e.idx.insert(pi.shard_idx);
+      }
+    }
+    for (const auto& [key, e] : splits) {
+      if (static_cast<int>(e.idx.size()) != e.total) {
+        return ErrJson(400, "Bad Request",
+                       "Incomplete split GGUF '" + key + "': got " +
+                           std::to_string(e.idx.size()) + " of " +
+                           std::to_string(e.total) +
+                           " shards; select the whole group",
+                       "incomplete_split_gguf");
+      }
+    }
   }
 
   std::uint64_t expected_bytes = 0;

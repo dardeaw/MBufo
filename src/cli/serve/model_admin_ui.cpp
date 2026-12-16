@@ -1879,7 +1879,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
 
     async function browseHfFiles() {
-      const repo = (document.getElementById('dl-repo').value || '').trim();
+      const repo = normalizeRepoInput(document.getElementById('dl-repo').value);
       if (!repo.includes('/')) { showToast('Enter a valid HF repo slug (org/model)', true); return; }
       const btn = document.getElementById('dl-browse-btn');
       btn.disabled = true; btn.textContent = '⏳ Browsing...';
@@ -1893,7 +1893,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           sub.value = data.suggested_subdir; sub.dataset.auto = '1';
         }
         renderDlBrowseFiles();
-        showToast(`Browsed ${repo}: ${(data.files || []).length} groups`);
+        showToast(`Browsed ${repo}: ${dlVisibleFiles(data).length} groups`);
       } catch (e) {
         showToast('Browse failed: ' + e.message, true);
       } finally {
@@ -1901,11 +1901,22 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       }
     }
 
+    // Visible browse groups. Nothing is preselected: a repo may offer
+    // many quant groups (or a multi-GB bundle), and pre-ticking
+    // everything would download all of it. Individual safetensors
+    // shards are hidden when a full-repo group exists -- a lone shard
+    // is an unusable fragment, and listing it beside the bundle
+    // double-counts its bytes.
+    function dlVisibleFiles(data) {
+      const all = (data && data.files) || [];
+      return all.some(f => f.full_repo) ? all.filter(f => f.role !== 'shard') : all;
+    }
+
     function renderDlBrowseFiles() {
       const box = document.getElementById('dl-browse-files');
       const data = window._dlBrowse;
       if (!data) { box.style.display = 'none'; return; }
-      const files = data.files || [];
+      const files = dlVisibleFiles(data);
       if (!files.length) {
         box.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:12px;">No downloadable files found in this repo.</div>';
         box.style.display = 'block';
@@ -1916,7 +1927,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const onDisk = f.on_disk ? '<span class="badge badge-green">on disk</span>' : '';
         const full = f.full_repo ? '<span class="badge badge-amber">full repo</span>' : '';
         return `<label style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--border);cursor:pointer;">
-          <input type="checkbox" class="dl-file-cb" data-idx="${i}" onchange="updateDlSelection()" ${f.on_disk ? '' : 'checked'} />
+          <input type="checkbox" class="dl-file-cb" data-idx="${i}" onchange="onDlFileToggle(this)" />
           <span style="flex:1;font-size:12px;font-family:var(--mono);">${escHtml(f.name || f.id)}</span>
           <span class="badge">${escHtml(f.quant || '?')}</span>
           ${f.shards > 1 ? `<span class="badge">${f.shards} shards</span>` : ''}
@@ -1931,12 +1942,35 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     function dlSelectedGroups() {
       const data = window._dlBrowse;
       if (!data) return [];
+      const files = dlVisibleFiles(data);
       const out = [];
+      const seen = new Set();
       for (const cb of document.querySelectorAll('.dl-file-cb:checked')) {
-        const f = (data.files || [])[parseInt(cb.dataset.idx, 10)];
-        if (f) out.push(f);
+        const f = files[parseInt(cb.dataset.idx, 10)];
+        if (f && !seen.has(f.id)) { seen.add(f.id); out.push(f); }
       }
-      return out;
+      // A full-repo group already contains every other file; never
+      // combine it with individual groups (would double-count bytes
+      // and re-download the same files).
+      const full = out.find(f => f.full_repo);
+      return full ? [full] : out;
+    }
+
+    function onDlFileToggle(el) {
+      const data = window._dlBrowse;
+      if (data && el.checked) {
+        const files = dlVisibleFiles(data);
+        const me = files[parseInt(el.dataset.idx, 10)];
+        if (me) {
+          document.querySelectorAll('.dl-file-cb').forEach(cb => {
+            if (cb === el) return;
+            const f = files[parseInt(cb.dataset.idx, 10)];
+            if (!f) return;
+            if (me.full_repo || f.full_repo) cb.checked = false;
+          });
+        }
+      }
+      updateDlSelection();
     }
 
     function updateDlSelection() {
@@ -1951,7 +1985,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
 
     async function startDownload() {
-      const repo = (document.getElementById('dl-repo').value || '').trim();
+      const repo = normalizeRepoInput(document.getElementById('dl-repo').value);
       if (!repo.includes('/')) { showToast('Enter a valid HF repo slug (org/model)', true); return; }
       const sel = dlSelectedGroups();
       // Full-repo downloads come from the Browse bundle group ("Full Safetensors
@@ -1964,7 +1998,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         full_repo: full
       };
       if (!full) {
-        body.files = sel.flatMap(f => f.files || []);
+        body.files = [...new Set(sel.flatMap(f => f.files || []))];
         body.total_bytes = window._dlSelectedBytes;
       }
       const btn = document.getElementById('dl-start-btn');
