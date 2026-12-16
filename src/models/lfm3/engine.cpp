@@ -554,7 +554,8 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
           c.num_heads, c.num_kv_heads, c.head_dim,
           sliding ? c.sliding_window : 0u, score_scale, stream);
       Gemm(l.attn_gate, opnorm, impl.gatebuf, n, c.num_heads, H, impl.x16,
-           stream);
+           stream, impl.q8_act, impl.q8_act_capacity, impl.preq,
+           impl.preq_bytes);
       kernels::SigmoidGate(impl.attn_out, impl.gatebuf, impl.attn_out, n,
                            c.num_heads, c.head_dim, stream);
       Gemm(l.wo, impl.attn_out, impl.op_out, n, H, QD, impl.x16, stream,
@@ -618,8 +619,8 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
   llama::kernels::RmsNorm(impl.hidden + static_cast<std::size_t>(n - 1) * H,
                           static_cast<const float*>(w.output_norm.device),
                           impl.normed, 1, H, c.rms_eps, stream);
-  Gemm(w.output, impl.normed, impl.logits, 1, c.vocab_size, H, impl.x16,
-       stream);
+  Gemm(w.output, impl.normed, impl.logits, 1, c.vocab_size, H, impl.x16, stream,
+       impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
   return Check(hipGetLastError(), error_msg, "lfm3 forward");
 }
 
