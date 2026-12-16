@@ -1,14 +1,11 @@
 #include "src/models/qwen38_flash_next/ngram.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <bit>
-#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
 
 #include "src/core/quant/ggml_dequant.hpp"
 
@@ -71,13 +68,14 @@ NgramTable::~NgramTable() {
   for (auto& w : workers_) {
     w.join();
   }
-  if (fd_ >= 0) {
-    ::close(fd_);
+  if (platform::FileValid(fd_)) {
+    platform::CloseFile(fd_);
   }
 }
 
 std::unique_ptr<NgramTable> NgramTable::Open(
-    int file_descriptor, std::uint64_t file_offset, std::uint64_t rows,
+    platform::PlatformFile file_descriptor, std::uint64_t file_offset,
+    std::uint64_t rows,
     std::uint32_t row_dim, core::GgmlType type, std::string* error_msg) {
   std::unique_ptr<NgramTable> t(new NgramTable());
   const std::size_t block =
@@ -108,16 +106,18 @@ std::unique_ptr<NgramTable> NgramTable::Open(
   t->base_offset_ = file_offset;
   // Direct I/O bypasses the page cache; the mapping used for the rest of the
   // model must not be used here or every touched row would stay resident.
-  const auto path = "/proc/self/fd/" + std::to_string(file_descriptor);
-  t->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-  t->direct_ = t->fd_ >= 0;
-  if (t->fd_ < 0) {
-    t->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  // ReopenUnbuffered reopens the same file object without resolving its
+  // path (O_DIRECT on Linux, FILE_FLAG_NO_BUFFERING on Windows).
+  t->fd_ = platform::ReopenUnbuffered(file_descriptor);
+  t->direct_ = platform::FileValid(t->fd_);
+  if (!t->direct_) {
+    bool direct = false;
+    t->fd_ = platform::ReopenRandomReadFile(file_descriptor, &direct);
+    t->direct_ = direct && platform::FileValid(t->fd_);
   }
-  if (t->fd_ < 0) {
+  if (!platform::FileValid(t->fd_)) {
     if (error_msg != nullptr) {
-      *error_msg = std::string("cannot open bound n-gram table: ") +
-                   std::strerror(errno);
+      *error_msg = "cannot open bound n-gram table";
     }
     return nullptr;
   }
@@ -196,14 +196,13 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
       entry != nullptr ? cache_rows_.data() + slot * row_bytes_ : nullptr;
   std::size_t got = 0;
   while (got < needed) {
-    const ssize_t n = ::pread(fd_, base + got, length - got, begin + got);
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
+    std::error_code ec;
+    const std::size_t n =
+        platform::ReadAt(fd_, begin + got, base + got, length - got, ec);
+    if (ec || n == 0) {
       return false;
     }
-    got += static_cast<std::size_t>(n);
+    got += n;
   }
   if (owner != nullptr)
     owner->disk_reads_.fetch_add(1, std::memory_order_relaxed);

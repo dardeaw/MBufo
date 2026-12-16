@@ -13,6 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/core/platform/mapped_file.hpp"
+
 namespace mbufo::minimax_h3 {
 
 enum class DType : std::uint8_t {
@@ -252,6 +254,7 @@ private:
     std::size_t bytes{0};
     std::uint64_t file_offset{0};
     bool registered{false};
+    std::shared_ptr<platform::RawMappedFile> file;
   };
 
   explicit PhaseSession(ResidencyBackend& backend) : backend_(&backend) {}

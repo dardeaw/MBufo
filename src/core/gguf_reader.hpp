@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "src/core/model_config.hpp"
+#include "src/core/platform/mapped_file.hpp"
 
 namespace mbufo::core {
 
@@ -183,8 +184,9 @@ struct GgufTensorInfo {
 struct GgufMappedRegion {
   const void* data{nullptr};
   std::size_t size{0};
-  /// Borrowed descriptor, valid for the reader lifetime; -1 for memory images.
-  int file_descriptor{-1};
+  /// Borrowed handle, valid for the reader lifetime; kInvalidFile for
+  /// memory images.
+  platform::PlatformFile file_descriptor{platform::kInvalidFile};
 };
 
 /// Zero-copy, lightweight GGUF binary reader and tensor indexer.
@@ -276,10 +278,9 @@ private:
   bool ParseHeaders(std::string* error_msg);
 
   const std::uint8_t* data_{nullptr};
-  void* mmap_addr_{nullptr};
   std::size_t size_{0};
-  int fd_{-1};
-  bool owns_mmap_{false};
+  platform::PlatformFile fd_{platform::kInvalidFile};
+  platform::ReadOnlyMappedFile mapped_;
 
   std::uint32_t version_{0};
   std::uint64_t alignment_{32};

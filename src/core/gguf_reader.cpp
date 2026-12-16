@@ -1,10 +1,5 @@
 #include "src/core/gguf_reader.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -60,21 +55,13 @@ bool ReadString(const std::uint8_t* data, std::size_t size, std::size_t& offset,
 
 }  // namespace
 
-GgufReader::~GgufReader() {
-  if (owns_mmap_ && mmap_addr_ != nullptr && size_ > 0) {
-    munmap(mmap_addr_, size_);
-  }
-  if (fd_ >= 0) {
-    close(fd_);
-  }
-}
+GgufReader::~GgufReader() = default;
 
 GgufReader::GgufReader(GgufReader&& other) noexcept
     : data_(other.data_),
-      mmap_addr_(other.mmap_addr_),
       size_(other.size_),
       fd_(other.fd_),
-      owns_mmap_(other.owns_mmap_),
+      mapped_(std::move(other.mapped_)),
       version_(other.version_),
       alignment_(other.alignment_),
       metadata_(std::move(other.metadata_)),
@@ -83,26 +70,16 @@ GgufReader::GgufReader(GgufReader&& other) noexcept
       mapped_regions_(std::move(other.mapped_regions_)),
       shards_(std::move(other.shards_)) {
   other.data_ = nullptr;
-  other.mmap_addr_ = nullptr;
   other.size_ = 0;
-  other.fd_ = -1;
-  other.owns_mmap_ = false;
+  other.fd_ = platform::kInvalidFile;
 }
 
 GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
   if (this != &other) {
-    if (owns_mmap_ && mmap_addr_ != nullptr && size_ > 0) {
-      munmap(mmap_addr_, size_);
-    }
-    if (fd_ >= 0) {
-      close(fd_);
-    }
-
     data_ = other.data_;
-    mmap_addr_ = other.mmap_addr_;
     size_ = other.size_;
     fd_ = other.fd_;
-    owns_mmap_ = other.owns_mmap_;
+    mapped_ = std::move(other.mapped_);
     version_ = other.version_;
     alignment_ = other.alignment_;
     metadata_ = std::move(other.metadata_);
@@ -112,10 +89,8 @@ GgufReader& GgufReader::operator=(GgufReader&& other) noexcept {
     shards_ = std::move(other.shards_);
 
     other.data_ = nullptr;
-    other.mmap_addr_ = nullptr;
     other.size_ = 0;
-    other.fd_ = -1;
-    other.owns_mmap_ = false;
+    other.fd_ = platform::kInvalidFile;
   }
   return *this;
 }
@@ -143,40 +118,24 @@ std::unique_ptr<GgufReader> GgufReader::OpenFile(
 
 std::unique_ptr<GgufReader> GgufReader::OpenSingleFile(
     const std::filesystem::path& path, std::string* error_msg) {
-  const int fd = open(path.c_str(), O_RDONLY);
-  if (fd < 0) {
+  std::string map_error;
+  platform::ReadOnlyMappedFile mapped =
+      platform::ReadOnlyMappedFile::Open(path, &map_error);
+  if (!mapped.valid()) {
     if (error_msg != nullptr) {
       *error_msg = "Failed to open file: " + path.string();
+      if (!map_error.empty()) {
+        *error_msg += ": " + map_error;
+      }
     }
     return nullptr;
   }
-
-  struct stat sb{};
-  if (fstat(fd, &sb) != 0 || sb.st_size <= 0) {
-    close(fd);
-    if (error_msg != nullptr) {
-      *error_msg = "Invalid or empty file: " + path.string();
-    }
-    return nullptr;
-  }
-
-  const auto size = static_cast<std::size_t>(sb.st_size);
-  void* const addr = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-  if (addr == MAP_FAILED) {
-    close(fd);
-    if (error_msg != nullptr) {
-      *error_msg = "Failed to mmap file: " + path.string();
-    }
-    return nullptr;
-  }
-  (void)madvise(addr, size, MADV_SEQUENTIAL);
 
   auto reader = std::unique_ptr<GgufReader>(new GgufReader());
-  reader->mmap_addr_ = addr;
-  reader->data_ = static_cast<const std::uint8_t*>(addr);
-  reader->size_ = size;
-  reader->fd_ = fd;
-  reader->owns_mmap_ = true;
+  reader->mapped_ = std::move(mapped);
+  reader->data_ = reader->mapped_.data();
+  reader->size_ = reader->mapped_.size();
+  reader->fd_ = reader->mapped_.PlatformHandle();
 
   try {
     if (!reader->ParseHeaders(error_msg)) {
@@ -333,11 +292,9 @@ std::unique_ptr<GgufReader> GgufReader::OpenMemory(const void* data,
   }
 
   auto reader = std::unique_ptr<GgufReader>(new GgufReader());
-  reader->mmap_addr_ = nullptr;
   reader->data_ = static_cast<const std::uint8_t*>(data);
   reader->size_ = size;
-  reader->fd_ = -1;
-  reader->owns_mmap_ = false;
+  reader->fd_ = platform::kInvalidFile;
 
   try {
     if (!reader->ParseHeaders(error_msg)) {

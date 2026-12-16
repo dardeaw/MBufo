@@ -1,10 +1,5 @@
 #include "src/models/minimax_h3/runtime.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -656,7 +651,7 @@ void PhaseSession::Release() noexcept {
       backend_->Unregister(iterator->host);
     }
     if (iterator->host != nullptr && iterator->bytes != 0) {
-      munmap(iterator->host, iterator->bytes);
+      iterator->file.reset();
     }
   }
   mappings_.clear();
@@ -721,35 +716,28 @@ std::optional<PhaseSession> PhaseSession::Load(
         return std::nullopt;
       }
       const auto path = inventory.model_root() / interval.shard;
-      const int descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-      if (descriptor < 0) {
-        SetError(error, ErrnoMessage("cannot open", path));
-        return std::nullopt;
-      }
       const std::uint64_t length64 = interval.end - interval.begin;
       if (length64 > std::numeric_limits<std::size_t>::max()) {
-        close(descriptor);
         SetError(error, "MiniMax H3 mapping is too large");
         return std::nullopt;
       }
       const std::size_t length = static_cast<std::size_t>(length64);
-      void* mapping = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, descriptor,
-                           static_cast<off_t>(interval.begin));
-      close(descriptor);
-      if (mapping == MAP_FAILED) {
-        SetError(error, ErrnoMessage("cannot mmap", path));
+      auto file = std::make_shared<platform::RawMappedFile>();
+      if (length == 0 ||
+          !file->OpenRange(path, interval.begin, length,
+                           platform::MapHint::kSequential)) {
+        SetError(error, "cannot map " + path.string());
         return std::nullopt;
       }
-      (void)madvise(mapping, length, MADV_SEQUENTIAL);
-      session.mappings_.push_back(
-          {interval.shard, mapping, nullptr, length, interval.begin, false});
+      void* mapping = file->data;
+      session.mappings_.push_back({interval.shard, mapping, nullptr, length,
+                                    interval.begin, false, std::move(file)});
       session.telemetry_.file_backed_bytes += length;
       if (options.prefault) {
         if (InjectFailure(failures, "prefault", error)) {
           return std::nullopt;
         }
-        const long page_size_long = sysconf(_SC_PAGESIZE);
-        const std::size_t page_size = static_cast<std::size_t>(page_size_long);
+        const std::size_t page_size = platform::SystemPageSize();
         volatile std::uint8_t accumulator = 0;
         const auto* bytes = static_cast<const std::uint8_t*>(mapping);
         for (std::size_t offset = 0; offset < length; offset += page_size) {
@@ -865,7 +853,7 @@ std::optional<PhaseSession> PhaseSession::Load(
         return std::nullopt;
       }
       for (auto& mapping : session.mappings_) {
-        munmap(mapping.host, mapping.bytes);
+        mapping.file.reset();
         mapping.host = nullptr;
       }
       session.mappings_.clear();

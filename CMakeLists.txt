@@ -88,6 +88,14 @@ find_package(CURL REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(PkgConfig REQUIRED)
+# Windows has no system pkg-config; vcpkg installs pkgconf under the
+# toolchain's installed tree. Locate it before the first pkg_check_modules.
+if (WIN32 AND NOT PKG_CONFIG_EXECUTABLE AND DEFINED VCPKG_INSTALLED_DIR
+    AND DEFINED VCPKG_TARGET_TRIPLET)
+  find_program(PKG_CONFIG_EXECUTABLE NAMES pkg-config pkgconf
+    PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/pkgconf/bin"
+    NO_DEFAULT_PATH)
+endif()
 pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 set(MBUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
@@ -95,12 +103,66 @@ set(MBUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
 set(MBUFO_FFPROBE_EXECUTABLE "ffprobe" CACHE STRING
   "FFprobe executable used to validate generated media")
 
+# --- Target auto-detection: one source package, three chip families ---
+# The build host identifies the chip; defaults follow. Override with
+# -DMBUFO_TARGET_CHIP=strix-halo|strix-point|kraken-point (or directly with
+# -DENGINE_ENABLE_HIP / -DCMAKE_HIP_ARCHITECTURES):
+#   Strix Halo   (Ryzen AI Max, gfx1151): HIP gfx1151 where available.
+#   Strix Point  (Ryzen AI 9 HX 3xx / AI 9 3xx, gfx1150): HIP gfx1150.
+#   Kraken Point (Ryzen AI 7 350 class, gfx1103): NPU-only — the HIP
+#     kernels target gfx1150/gfx1151; the XDNA2 NPU serves both OSes.
+# Windows is always NPU-only in this port (docs/WINDOWS_NPU_PORT.md).
+set(MBUFO_TARGET_CHIP "auto" CACHE STRING
+  "Chip family: auto|strix-halo|strix-point|kraken-point")
+set_property(CACHE MBUFO_TARGET_CHIP PROPERTY
+  STRINGS auto strix-halo strix-point kraken-point)
+if (MBUFO_TARGET_CHIP STREQUAL "auto")
+  set(_mbufo_chip_name "")
+  if (WIN32)
+    execute_process(
+      COMMAND reg query "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0" /v ProcessorNameString
+      OUTPUT_VARIABLE _mbufo_chip_name OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+  elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/proc/cpuinfo")
+    file(STRINGS "/proc/cpuinfo" _mbufo_cpu REGEX "model name")
+    if (_mbufo_cpu)
+      list(GET _mbufo_cpu 0 _mbufo_chip_name)
+    endif()
+  endif()
+  if (_mbufo_chip_name MATCHES "Ryzen AI Max")
+    set(MBUFO_TARGET_CHIP_RESOLVED "strix-halo")
+  elseif (_mbufo_chip_name MATCHES "Ryzen AI 9 HX|Ryzen AI 9 3")
+    set(MBUFO_TARGET_CHIP_RESOLVED "strix-point")
+  elseif (_mbufo_chip_name MATCHES "Ryzen AI [75] (PRO )?(350|340)|Ryzen AI 7 3[0-9]0")
+    set(MBUFO_TARGET_CHIP_RESOLVED "kraken-point")
+  else()
+    # Unknown host: keep the production default (Linux gfx1151). Windows
+    # builds are NPU-only regardless of chip, so this only affects the
+    # reported default HIP architecture on Linux.
+    set(MBUFO_TARGET_CHIP_RESOLVED "strix-halo")
+  endif()
+  message(STATUS "mbufo: auto-detected chip '${_mbufo_chip_name}' -> ${MBUFO_TARGET_CHIP_RESOLVED}")
+else()
+  set(MBUFO_TARGET_CHIP_RESOLVED "${MBUFO_TARGET_CHIP}")
+endif()
+if (MBUFO_TARGET_CHIP_RESOLVED STREQUAL "strix-point")
+  set(_mbufo_default_hip_arch "gfx1150")
+else()
+  set(_mbufo_default_hip_arch "gfx1151")
+endif()
+if (WIN32 OR MBUFO_TARGET_CHIP_RESOLVED STREQUAL "kraken-point")
+  set(_mbufo_default_hip "OFF")
+else()
+  set(_mbufo_default_hip "ON")
+endif()
+message(STATUS "mbufo: target chip ${MBUFO_TARGET_CHIP_RESOLVED} on ${CMAKE_SYSTEM_NAME} (HIP default ${_mbufo_default_hip}, arch ${_mbufo_default_hip_arch})")
+
 # CPU-only builds exist for host checks; production targets gfx1151 only.
-option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ON)
+option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ${_mbufo_default_hip})
 if (WIN32 AND ENGINE_ENABLE_HIP)
   message(FATAL_ERROR "Windows builds are NPU-only for now (no HIP backend on Windows): configure with -DENGINE_ENABLE_HIP=OFF (see docs/WINDOWS_NPU_PORT.md)")
 endif()
-set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP architecture")
+set(CMAKE_HIP_ARCHITECTURES ${_mbufo_default_hip_arch} CACHE STRING "HIP architecture")
 # gfx1150 (Strix Point) kernels share the gfx1151 code paths behind
 # __gfx1150__/__gfx1151__ guards; a fat binary may carry both targets.
 if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES MATCHES "^gfx115[01](;gfx115[01])*$")
@@ -384,8 +446,9 @@ target_include_directories(mbufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_compile_definitions(mbufo_core PRIVATE
   MBUFO_FFMPEG_EXECUTABLE="${MBUFO_FFMPEG_EXECUTABLE}"
   MBUFO_FFPROBE_EXECUTABLE="${MBUFO_FFPROBE_EXECUTABLE}")
-target_link_libraries(mbufo_core PUBLIC ICU::uc ICU::i18n Threads::Threads
-  PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl OpenSSL::Crypto)
+target_link_libraries(mbufo_core PUBLIC mbufo_platform ICU::uc ICU::i18n
+  Threads::Threads PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl
+  OpenSSL::Crypto)
 
 add_subdirectory(src/models/qwen)
 add_subdirectory(src/models/qwen_image_21)
@@ -712,7 +775,9 @@ install(FILES
 install(FILES LICENSE NOTICE THIRD_PARTY_NOTICES.md DESTINATION share/licenses/mbufo)
 install(DIRECTORY licenses/ DESTINATION share/licenses/mbufo/third-party)
 install(FILES src/models/deepseek_v4_flash/LICENSE.ds4 DESTINATION share/licenses/mbufo/third-party)
-install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink mbufo \"\$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/mbufo-server\")")
+if (NOT WIN32)
+  install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink mbufo \"\$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/mbufo-server\")")
+endif()
 if (ENGINE_ENABLE_HIP AND MBUFO_BUILD_TOOLS)
   install(TARGETS mbufo-kernel-bench tune_hipblaslt
     DESTINATION bin)
