@@ -394,7 +394,11 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
         env != nullptr && env[0] != '\0') {
       dir = env;
     } else {
+#if defined(_WIN32)
+      dir = "C:/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
+#else
       dir = "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
+#endif
     }
   }
   kernel_dir_ = dir;
