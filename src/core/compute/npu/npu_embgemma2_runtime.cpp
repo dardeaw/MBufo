@@ -131,7 +131,9 @@ void RmsNormWeighted(std::span<const float> x, std::span<const float> w,
   }, 8);
 }
 
-#if defined(__GNUC__) && defined(__x86_64__)
+// target_clones relies on ELF ifunc; PE/Windows targets cannot call it.
+// The scalar body still auto-vectorizes under the build flags there.
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(_WIN32)
 #define EG_CLONES __attribute__((target_clones("avx512f", "avx2,fma", "default")))
 #else
 #define EG_CLONES
