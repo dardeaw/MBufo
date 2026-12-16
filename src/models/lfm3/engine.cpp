@@ -527,12 +527,39 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
                             impl.normed, n, H, c.rms_eps, stream);
     float* opnorm = impl.normed;
     if (l.is_attention) {
-      Gemm(l.wq, opnorm, impl.qbuf, n, QD, H, impl.x16, stream, impl.q8_act,
-           impl.q8_act_capacity, impl.preq, impl.preq_bytes);
-      Gemm(l.wk, opnorm, impl.kbuf, n, KVD, H, impl.x16, stream, impl.q8_act,
-           impl.q8_act_capacity, impl.preq, impl.preq_bytes);
-      Gemm(l.wv, opnorm, impl.vbuf, n, KVD, H, impl.x16, stream, impl.q8_act,
-           impl.q8_act_capacity, impl.preq, impl.preq_bytes);
+      // Decode (n==1, all Q8_0): one prequantize + one QKV GEMV and a
+      // narrow gate GEMV on the same prequantized input (per-row math
+      // identical to four GemvDecode calls). Falls back cleanly.
+      bool fused_qkv = false;
+      if (n == 1 && l.wq.type == core::GgmlType::kQ8_0 &&
+          l.wk.type == core::GgmlType::kQ8_0 &&
+          l.wv.type == core::GgmlType::kQ8_0 &&
+          l.attn_gate.type == core::GgmlType::kQ8_0 &&
+          impl.preq != nullptr &&
+          impl.preq_bytes >=
+              core::compute::gemm::NarrowQ80PrequantBytes(1, H)) {
+        if (core::compute::gemm::PrequantizeQ8_1(opnorm, impl.preq, 1, H,
+                                                  stream) == 0 &&
+            core::compute::gemm::LaunchNarrowQ80QkvDecode(
+                l.wq.device, l.wk.device, l.wv.device, impl.preq, impl.qbuf,
+                impl.kbuf, impl.vbuf, H, QD, KVD, 1,
+                core::compute::gemm::NarrowQ80PrequantStrideBlocks(H),
+                stream) &&
+            core::compute::gemm::LaunchNarrowQ80Decode(
+                l.attn_gate.device, impl.preq, impl.gatebuf, H, c.num_heads,
+                1, core::compute::gemm::NarrowQ80PrequantStrideBlocks(H),
+                stream)) {
+          fused_qkv = true;
+        }
+      }
+      if (!fused_qkv) {
+        Gemm(l.wq, opnorm, impl.qbuf, n, QD, H, impl.x16, stream, impl.q8_act,
+             impl.q8_act_capacity, impl.preq, impl.preq_bytes);
+        Gemm(l.wk, opnorm, impl.kbuf, n, KVD, H, impl.x16, stream, impl.q8_act,
+             impl.q8_act_capacity, impl.preq, impl.preq_bytes);
+        Gemm(l.wv, opnorm, impl.vbuf, n, KVD, H, impl.x16, stream, impl.q8_act,
+             impl.q8_act_capacity, impl.preq, impl.preq_bytes);
+      }
       const bool sliding = l.is_sliding;
       const std::uint32_t rot_dim =
           sliding ? c.head_dim
@@ -573,9 +600,11 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
           impl.qbuf, impl.kv_k[il], impl.kv_v[il], impl.attn_out, n, start_pos,
           c.num_heads, c.num_kv_heads, c.head_dim,
           sliding ? c.sliding_window : 0u, score_scale, stream);
-      Gemm(l.attn_gate, opnorm, impl.gatebuf, n, c.num_heads, H, impl.x16,
-           stream, impl.q8_act, impl.q8_act_capacity, impl.preq,
-           impl.preq_bytes);
+      if (!fused_qkv) {
+        Gemm(l.attn_gate, opnorm, impl.gatebuf, n, c.num_heads, H, impl.x16,
+             stream, impl.q8_act, impl.q8_act_capacity, impl.preq,
+             impl.preq_bytes);
+      }
       kernels::SigmoidGate(impl.attn_out, impl.gatebuf, impl.attn_out, n,
                            c.num_heads, c.head_dim, stream);
       Gemm(l.wo, impl.attn_out, impl.op_out, n, H, QD, impl.x16, stream,
