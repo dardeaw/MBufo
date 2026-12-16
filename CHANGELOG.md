@@ -3,6 +3,20 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.50.0 (2026-12-16) - Windows NPU support: one tree for Linux + Windows
+
+### ✨ New features
+- **Windows x86-64 NPU-only builds** (`docs/WINDOWS_NPU_PORT.md`, Path B): the same HRX backend serves both OSes (Linux amdxdna via `libhrx.so.0`, Windows MCDM/KMT via `hrx.dll`). CMake auto-detects Strix Halo / Strix Point / Kraken Point from the host CPU string (`-DMBUFO_TARGET_CHIP=` overrides) and defaults HIP arch/on-off per chip/OS; presets `windows-npu`, `windows-npu-test` and `linux-npu` are driven by `FASTFLOW_SDK_DIR` / `VCPKG_ROOT`. `src/core/platform/fs_windows.cpp` and `pages_windows.cpp` added (adapted from upstream gufo, MIT); `MBUFO_PLATFORM_ONLY` builds just the leaves + smoke test. Dependencies via the new `vcpkg.json` manifest (ICU, curl+OpenSSL, PNG, JPEG, webp, libsndfile) on `x64-mingw-static`.
+- **Whisper NPU serve verified on Windows** (Kraken Point): existing Strix-Halo-built kernel bundles load and dispatch unchanged; `serve whisper` transcribes jfk.wav correctly end to end (encoder on NPU, decoder on CPU/OpenBLAS).
+
+### 🐛 Bug fixes
+- Whisper CPU decoder no longer calls through a null OpenBLAS function pointer when the library is absent (clean `failed_` error instead; latent on BLAS-less Linux hosts too).
+- HIP-off full builds fixed: bench.cpp model includes/helpers, runners.hpp engine includes, `expert_stream::Store` forward declaration, unguarded `moe_contract.hpp` include in the serve backend — the cpu-test tree now links the full `mbufo` executable (pre-existing breakage on main).
+
+### ✅ Verification
+- Windows (Kraken Point): full tree builds and links (MinGW + vcpkg), platform smoke 17/17, Whisper end-to-end transcription correct, kernel bundles bit-exact on the add kernel probe.
+- Linux (.55, Strix Halo): HIP-off full build green, `gguf_reader_test` / `gguf_identity_test` / `platform_publish_test` / `platform_prefault_test` pass, HIP `mbufo_llm_cli` compile green.
+
 ## v0.49.0 (2026-12-16) - DS41 component cache, YuE2 + image job APIs, MOSS-Image NPU
 
 ### ✨ New features
