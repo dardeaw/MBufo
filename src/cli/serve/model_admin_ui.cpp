@@ -1392,10 +1392,6 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <option value="">— pick a series first —</option>
           </select>
         </div>
-        <div>
-          <label class="field-label">Target Subdir</label>
-          <input id="dl-subdir" placeholder="from card" style="width:180px;font-family:var(--mono);font-size:12px;" />
-        </div>
       </div>
 
       <div id="dl-bundle-info" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px;font-family:var(--mono);color:var(--muted);white-space:pre-wrap;"></div>
@@ -1896,7 +1892,6 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const card = (window._dlCards || [])[parseInt(opt.dataset.i, 10)];
       if (!card) return;
       window._dlCard = card;
-      if (card.default_subdir) document.getElementById('dl-subdir').value = card.default_subdir;
       const hf = card.huggingface || {};
       const repos = [...new Set([hf.repo].concat(hf.repos || []).filter(Boolean))];
       qsel.disabled = true;
@@ -1940,7 +1935,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const line = (tag, f) => `${tag} ${f.name || f.id} (${fmtBytes(f.size_bytes || 0)}${f.shards > 1 ? `, ${f.shards} shards` : ''})`;
       const lines = [line('●', b.main)];
       for (const c of b.companions) lines.push(line(c.role === 'mmproj' ? '+ mmproj' : `+ ${c.kind || 'draft'}`, c));
-      const sub = (document.getElementById('dl-subdir').value || '').trim() || (window._dlCard && window._dlCard.default_subdir) || '';
+      const sub = (window._dlCard && window._dlCard.default_subdir) || '';
       lines.push(b.main.full_repo ? `Full-repo download · Total: ${fmtBytes(b.total)} → ${sub}` : `Total: ${fmtBytes(b.total)} → ${sub}`);
       info.textContent = lines.join('\n');
       info.style.display = 'block';
@@ -1953,7 +1948,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const full = !!b.main.full_repo;
       const body = {
         repo: b.repo,
-        target_subdir: (document.getElementById('dl-subdir').value || '').trim() || undefined,
+        target_subdir: (window._dlCard && window._dlCard.default_subdir) || undefined,
         full_repo: full
       };
       if (!full) {
