@@ -118,6 +118,25 @@ int main(int argc, char** argv) {
     std::vector<std::uint8_t> xdata(xbytes);
     for (auto& byte : xdata)
       byte = static_cast<std::uint8_t>(nxt());
+    // Zero the fp32 scale lanes inside every activation tile so outputs
+    // stay finite; int8 payload bytes and sum sidecar stay pseudo-random.
+    {
+      const std::size_t tiles = (batch + kQ8ActTileTokens - 1) / kQ8ActTileTokens;
+      const std::size_t nblocks = sh.k / 32;
+      for (std::size_t t = 0; t < tiles * nblocks; ++t) {
+        auto* tile = xdata.data() + t * kQ8ActTileBytes;
+        std::memset(tile + kQ8ActScaleOffset, 0, 16 * sizeof(float));
+        // unit scale bit pattern in the first lane lane-0 will broadcast;
+        // set all to 1.0f explicitly:
+        auto* scales = reinterpret_cast<float*>(tile + kQ8ActScaleOffset);
+        for (int i = 0; i < 16; ++i) scales[i] = 1.0F;
+      }
+      // Remaining bytes after the tiled payload are the sum sidecar:
+      // shrink magnitudes so offset corrections stay finite.
+      auto* sums = reinterpret_cast<float*>(xdata.data() + Q8ActTiledBytes(batch, sh.k));
+      const std::size_t nsums = Q8ActSumBytes(batch, sh.k) / sizeof(float);
+      for (std::size_t i = 0; i < nsums; ++i) sums[i] = 0.01F;
+    }
     void* dx = nullptr;
     HIP_OK(hipMalloc(&dx, xbytes));
     HIP_OK(hipMemcpy(dx, xdata.data(), xbytes, hipMemcpyHostToDevice));
