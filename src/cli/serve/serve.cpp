@@ -1044,6 +1044,10 @@ int RunServe(std::span<const char* const> args) {
   std::shared_ptr<server::InferenceBackend> backend;
   std::shared_ptr<server::ModelRegistry> registry;
   std::shared_ptr<server::ModelAdminService> admin;
+  // Assigned inside the llm block (before the multi-model branch) so both
+  // multi-model and single-model admin services share the same loader.
+  server::ModelLoader admin_loader;
+  server::MemoryProbe admin_probe;
   std::shared_ptr<server::VideoJobService> video_jobs;
   std::shared_ptr<server::AudioJobService> audio_jobs;
   std::shared_ptr<server::TtsService> tts;
@@ -1606,6 +1610,8 @@ int RunServe(std::span<const char* const> args) {
     std::size_t cache_disk_staging_bytes = 0;
     bool log_progress = false;
     bool enable_yarn = false;
+    // --multi-model is accepted for compatibility; the registry + admin
+    // loader are always on for serve llm (there is no single-model mode).
     bool multi_model = false;
     std::string trace_path;
     std::filesystem::path config_file;
@@ -1648,9 +1654,10 @@ int RunServe(std::span<const char* const> args) {
         "Model", &enable_yarn);
     llm_parser.AddFlag(
         "", "--multi-model",
-        "Enable the model registry + admin API on this port: the startup "
-        "model is the default, and POST /admin/load|eject add/remove more "
-        "models at runtime. Requests route by their `model` field.",
+        "Compatibility no-op: the model registry is always enabled. The "
+        "startup model (if any) is the default, and POST "
+        "/admin/load|eject add/remove more models at runtime. Requests "
+        "route by their `model` field.",
         "Model", &multi_model);
     llm_parser.AddOption(
         "-n", "--max-tokens", "N",
@@ -1703,7 +1710,7 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption(
         "", "--kv-quant", "MODE",
         "KV cache precision: f16 | q8 | q4 (K4V4) | k8v4 | "
-        "k4v8 (default: k4v8). q4/k8v4/k4v8 ride the blocked-Q8 "
+        "k4v8 (default: k8v4). q4/k8v4/k4v8 ride the blocked-Q8 "
         "codec with packed 4-bit key/value grids "
         "(process-global via MBUFO_KV_Q4/V4)",
         "Model", &kv_cache_quant);
@@ -2067,11 +2074,8 @@ int RunServe(std::span<const char* const> args) {
         static_cast<std::uint32_t>(draft_tokens);
     speculative_config.min_draft_tokens =
         static_cast<std::uint32_t>(min_draft_tokens);
-    if (model.empty() && !multi_model) {
-      std::cerr
-          << "Error: --model <PATH> is required (or pass --multi-model)\n";
-      return 2;
-    }
+    // No --model: start with an empty registry; models are loaded via
+    // /admin/load (the Admin UI catalog) at runtime.
     if (!model.empty()) {
       std::string err;
       ModelLoadLog load_log("text", model);
@@ -2205,7 +2209,154 @@ int RunServe(std::span<const char* const> args) {
       }
     }
 
-    if (multi_model) {
+    // Loader/probe for the admin service. The registry path below is
+    // unconditional for serve llm (there is no single-model mode), so
+    // this is built once here and shared by every llm server shape.
+    admin_loader =
+        [prefill_chunk_tokens, max_pending_requests,
+         max_pending_requests_per_client, max_output_bytes,
+         max_buffered_output_bytes, max_buffered_output_bytes_total,
+         request_timeout_ms, stall_timeout_ms, log_progress,
+         cache_disk_directory, cache_disk_bytes, cache_disk_staging_bytes,
+         cache_ram_bytes, cache_ram_reserve_bytes, max_tokens,
+         sampling_config, reasoning_defaults,
+         draft_tokens,
+         build_artifact =
+             std::string(MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")"),
+        sampling_overrides = SamplingOptionsSupplied(llm_parser)](
+            const server::AdminLoadRequest& spec, std::string* error)
+        -> std::shared_ptr<server::TextGenerationBackend> {
+      // q4/k8v4/k4v8 grids are process-global (MBUFO_KV_Q4/V4): map them
+      // here exactly like --kv-quant does, so /admin/load accepts the same
+      // values. Effective for models whose kernels first run after this
+      // load; already-running models keep their grids until restart.
+      std::string spec_kv = spec.kv_cache_quant;
+      if (spec_kv == "q4" || spec_kv == "k8v4" || spec_kv == "k4v8") {
+        // Process-global grids like --kv-quant: set before first kernels run.
+        // Mid-run changes are inert for already-initialized kernels (same as
+        // the CLI flag after startup); the load itself still proceeds.
+        const bool key4 = spec_kv != "k8v4";
+        const bool val4 = spec_kv != "k4v8";
+#if defined(_WIN32)
+        _putenv_s("MBUFO_KV_Q4", key4 ? "1" : "0");
+        _putenv_s("MBUFO_KV_V4", val4 ? "1" : "0");
+#else
+        ::setenv("MBUFO_KV_Q4", key4 ? "1" : "0", 1);
+        ::setenv("MBUFO_KV_V4", val4 ? "1" : "0", 1);
+#endif
+        spec_kv = "q8";
+      }
+      // NOTE: unlike --kv-quant q8 on the command line, a per-model "q8" here
+      // deliberately does NOT clear a server-wide Q4 grid: clearing mid-run
+      // cannot take effect for already-running kernels anyway.
+      server::TextSpeculativeConfig req_spec{};
+      // An omitted/zero max_draft_tokens means "the serve default"
+      // (--draft-tokens), not "propose nothing": a zero limit made a dflash2
+      // /admin/load run every round with an empty draft and no speedup.
+      const std::uint32_t draft_limit =
+          spec.max_draft_tokens != 0
+              ? static_cast<std::uint32_t>(spec.max_draft_tokens)
+              : static_cast<std::uint32_t>(draft_tokens);
+      if (spec.speculative == "mtp") {
+        req_spec.backend = server::TextSpeculativeBackend::kMtp;
+        req_spec.draft_model_path = spec.draft_model_path;
+        req_spec.max_draft_tokens = draft_limit;
+      } else if (spec.speculative == "dflash2") {
+        req_spec.backend = server::TextSpeculativeBackend::kDFlash;
+        req_spec.draft_model_path = spec.draft_model_path;
+        req_spec.max_draft_tokens = draft_limit;
+      } else if (spec.speculative == "dspark") {
+        req_spec.backend = server::TextSpeculativeBackend::kDSpark;
+        req_spec.draft_model_path = spec.draft_model_path;
+        req_spec.max_draft_tokens = draft_limit;
+      } else {
+        req_spec.backend = server::TextSpeculativeBackend::kDisabled;
+      }
+
+      server::TextDiskCacheConfig req_disk{};
+      if (spec.enable_disk_cache && !cache_disk_directory.empty()) {
+        req_disk.directory = cache_disk_directory;
+        req_disk.capacity_bytes = cache_disk_bytes;
+        req_disk.staging_capacity_bytes = cache_disk_staging_bytes;
+      }
+
+      auto fresh = std::make_shared<server::InferenceBackend>();
+      if (!fresh->load(
+              spec.path, error, spec.max_context, spec.session_count,
+              server::TextPrefillPolicy{.decode_active_tokens =
+                                            prefill_chunk_tokens},
+              server::TextSchedulerPolicy{
+                  .max_pending_requests = max_pending_requests,
+                  .max_pending_requests_per_client =
+                      max_pending_requests_per_client,
+                  .max_output_bytes_per_request = max_output_bytes,
+                  .max_buffered_output_bytes_per_request =
+                      max_buffered_output_bytes,
+                  .max_buffered_output_bytes_total =
+                      max_buffered_output_bytes_total,
+                  .request_timeout =
+                      std::chrono::milliseconds{
+                          static_cast<std::chrono::milliseconds::rep>(
+                              request_timeout_ms)},
+                  .stall_timeout =
+                      std::chrono::milliseconds{
+                          static_cast<std::chrono::milliseconds::rep>(
+                              stall_timeout_ms)},
+                  .log_progress = log_progress},
+              req_spec, req_disk, spec.vision_model_path,
+              server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes, .reserve_bytes = cache_ram_reserve_bytes},
+              spec_kv, spec.enable_yarn,
+              spec.kv_cache_quant_supplied && spec_kv == "q8", spec.device,
+              spec.npu_quant, spec.cancel)) {
+        return nullptr;
+      }
+      // Advertise the registry id + aliases so serves_model() accepts them.
+      std::vector<std::string> ids{spec.id};
+      for (const auto& a : spec.aliases) {
+        if (!a.empty() && a != spec.id)
+          ids.push_back(a);
+      }
+      fresh->set_model_ids(std::move(ids));
+      fresh->set_served_artifact(spec.path, build_artifact);
+      fresh->set_sampling_defaults(
+          max_tokens < 0 ? 0 : static_cast<std::size_t>(max_tokens),
+          sampling_config, sampling_overrides);
+      if (reasoning_defaults.has_value()) {
+        fresh->set_reasoning_defaults(*reasoning_defaults);
+      }
+      return fresh;
+    };
+    // Free-memory probe for the load gate + LRU eviction. Combine
+    // hipMemGetInfo with /proc/meminfo MemAvailable so unified-memory APUs
+    // (Strix Halo) accurately reflect host+GTT memory pressure.
+    admin_probe = []() -> std::optional<std::size_t> {
+      std::optional<std::size_t> best;
+#if defined(ENGINE_ENABLE_HIP)
+      std::size_t free_bytes = 0, total_bytes = 0;
+      if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
+        best = free_bytes;
+#endif
+      std::ifstream meminfo("/proc/meminfo");
+      std::string line;
+      while (std::getline(meminfo, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+          std::istringstream iss(line.substr(13));
+          std::size_t kib = 0;
+          if (iss >> kib) {
+            const std::size_t host_avail = kib * 1024ULL;
+            best =
+                best.has_value() ? std::min(*best, host_avail) : host_avail;
+          }
+          break;
+        }
+      }
+      return best;
+    };
+    server::admin_ops::InitServerRuntime(config_file, port,
+                                         cache_disk_directory,
+                                         cache_disk_bytes, !api_key.empty());
+
+    {  // registry + admin loader: always on for serve llm
       registry = std::make_shared<server::ModelRegistry>();
       std::string primary = "none";
       if (backend != nullptr) {
@@ -2235,151 +2386,8 @@ int RunServe(std::span<const char* const> args) {
         backend.reset();  // Registry is sole owner so /admin/eject frees all
                           // VRAM/RAM.
       }
-      const auto loader =
-          [prefill_chunk_tokens, max_pending_requests,
-           max_pending_requests_per_client, max_output_bytes,
-           max_buffered_output_bytes, max_buffered_output_bytes_total,
-           request_timeout_ms, stall_timeout_ms, log_progress,
-           cache_disk_directory, cache_disk_bytes, cache_disk_staging_bytes,
-           cache_ram_bytes, cache_ram_reserve_bytes, max_tokens,
-           sampling_config, reasoning_defaults,
-           draft_tokens,
-           build_artifact =
-               std::string(MBUFO_RELEASE_VERSION " (" MBUFO_REVISION ")"),
-          sampling_overrides = SamplingOptionsSupplied(llm_parser)](
-              const server::AdminLoadRequest& spec, std::string* error)
-          -> std::shared_ptr<server::TextGenerationBackend> {
-        // q4/k8v4/k4v8 grids are process-global (MBUFO_KV_Q4/V4): map them
-        // here exactly like --kv-quant does, so /admin/load accepts the same
-        // values. Effective for models whose kernels first run after this
-        // load; already-running models keep their grids until restart.
-        std::string spec_kv = spec.kv_cache_quant;
-        if (spec_kv == "q4" || spec_kv == "k8v4" || spec_kv == "k4v8") {
-          // Process-global grids like --kv-quant: set before first kernels run.
-          // Mid-run changes are inert for already-initialized kernels (same as
-          // the CLI flag after startup); the load itself still proceeds.
-          const bool key4 = spec_kv != "k8v4";
-          const bool val4 = spec_kv != "k4v8";
-#if defined(_WIN32)
-          _putenv_s("MBUFO_KV_Q4", key4 ? "1" : "0");
-          _putenv_s("MBUFO_KV_V4", val4 ? "1" : "0");
-#else
-          ::setenv("MBUFO_KV_Q4", key4 ? "1" : "0", 1);
-          ::setenv("MBUFO_KV_V4", val4 ? "1" : "0", 1);
-#endif
-          spec_kv = "q8";
-        }
-        // NOTE: unlike --kv-quant q8 on the command line, a per-model "q8" here
-        // deliberately does NOT clear a server-wide Q4 grid: clearing mid-run
-        // cannot take effect for already-running kernels anyway.
-        server::TextSpeculativeConfig req_spec{};
-        // An omitted/zero max_draft_tokens means "the serve default"
-        // (--draft-tokens), not "propose nothing": a zero limit made a dflash2
-        // /admin/load run every round with an empty draft and no speedup.
-        const std::uint32_t draft_limit =
-            spec.max_draft_tokens != 0
-                ? static_cast<std::uint32_t>(spec.max_draft_tokens)
-                : static_cast<std::uint32_t>(draft_tokens);
-        if (spec.speculative == "mtp") {
-          req_spec.backend = server::TextSpeculativeBackend::kMtp;
-          req_spec.draft_model_path = spec.draft_model_path;
-          req_spec.max_draft_tokens = draft_limit;
-        } else if (spec.speculative == "dflash2") {
-          req_spec.backend = server::TextSpeculativeBackend::kDFlash;
-          req_spec.draft_model_path = spec.draft_model_path;
-          req_spec.max_draft_tokens = draft_limit;
-        } else if (spec.speculative == "dspark") {
-          req_spec.backend = server::TextSpeculativeBackend::kDSpark;
-          req_spec.draft_model_path = spec.draft_model_path;
-          req_spec.max_draft_tokens = draft_limit;
-        } else {
-          req_spec.backend = server::TextSpeculativeBackend::kDisabled;
-        }
-
-        server::TextDiskCacheConfig req_disk{};
-        if (spec.enable_disk_cache && !cache_disk_directory.empty()) {
-          req_disk.directory = cache_disk_directory;
-          req_disk.capacity_bytes = cache_disk_bytes;
-          req_disk.staging_capacity_bytes = cache_disk_staging_bytes;
-        }
-
-        auto fresh = std::make_shared<server::InferenceBackend>();
-        if (!fresh->load(
-                spec.path, error, spec.max_context, spec.session_count,
-                server::TextPrefillPolicy{.decode_active_tokens =
-                                              prefill_chunk_tokens},
-                server::TextSchedulerPolicy{
-                    .max_pending_requests = max_pending_requests,
-                    .max_pending_requests_per_client =
-                        max_pending_requests_per_client,
-                    .max_output_bytes_per_request = max_output_bytes,
-                    .max_buffered_output_bytes_per_request =
-                        max_buffered_output_bytes,
-                    .max_buffered_output_bytes_total =
-                        max_buffered_output_bytes_total,
-                    .request_timeout =
-                        std::chrono::milliseconds{
-                            static_cast<std::chrono::milliseconds::rep>(
-                                request_timeout_ms)},
-                    .stall_timeout =
-                        std::chrono::milliseconds{
-                            static_cast<std::chrono::milliseconds::rep>(
-                                stall_timeout_ms)},
-                    .log_progress = log_progress},
-                req_spec, req_disk, spec.vision_model_path,
-                server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes, .reserve_bytes = cache_ram_reserve_bytes},
-                spec_kv, spec.enable_yarn,
-                spec.kv_cache_quant_supplied && spec_kv == "q8", spec.device,
-                spec.npu_quant, spec.cancel)) {
-          return nullptr;
-        }
-        // Advertise the registry id + aliases so serves_model() accepts them.
-        std::vector<std::string> ids{spec.id};
-        for (const auto& a : spec.aliases) {
-          if (!a.empty() && a != spec.id)
-            ids.push_back(a);
-        }
-        fresh->set_model_ids(std::move(ids));
-        fresh->set_served_artifact(spec.path, build_artifact);
-        fresh->set_sampling_defaults(
-            max_tokens < 0 ? 0 : static_cast<std::size_t>(max_tokens),
-            sampling_config, sampling_overrides);
-        if (reasoning_defaults.has_value()) {
-          fresh->set_reasoning_defaults(*reasoning_defaults);
-        }
-        return fresh;
-      };
-      // Free-memory probe for the load gate + LRU eviction. Combine
-      // hipMemGetInfo with /proc/meminfo MemAvailable so unified-memory APUs
-      // (Strix Halo) accurately reflect host+GTT memory pressure.
-      const auto probe = []() -> std::optional<std::size_t> {
-        std::optional<std::size_t> best;
-#if defined(ENGINE_ENABLE_HIP)
-        std::size_t free_bytes = 0, total_bytes = 0;
-        if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess)
-          best = free_bytes;
-#endif
-        std::ifstream meminfo("/proc/meminfo");
-        std::string line;
-        while (std::getline(meminfo, line)) {
-          if (line.rfind("MemAvailable:", 0) == 0) {
-            std::istringstream iss(line.substr(13));
-            std::size_t kib = 0;
-            if (iss >> kib) {
-              const std::size_t host_avail = kib * 1024ULL;
-              best =
-                  best.has_value() ? std::min(*best, host_avail) : host_avail;
-            }
-            break;
-          }
-        }
-        return best;
-      };
-      server::admin_ops::InitServerRuntime(config_file, port,
-                                           cache_disk_directory,
-                                           cache_disk_bytes, !api_key.empty());
       admin =
-          std::make_shared<server::ModelAdminService>(registry, loader, probe);
+          std::make_shared<server::ModelAdminService>(registry, admin_loader, admin_probe);
       {
         // M6 status plane: NPU descriptors only, no weights loaded.
         auto npu_reg_llm =
@@ -2432,7 +2440,7 @@ int RunServe(std::span<const char* const> args) {
         req.enable_yarn = extra.enable_yarn;
         req.enable_disk_cache = extra.enable_disk_cache;
         std::string ex_err;
-        auto extra_backend = loader(req, &ex_err);
+        auto extra_backend = admin_loader(req, &ex_err);
         if (extra_backend == nullptr) {
           server::Logger::Warn("config", "event=startup_extra_load_failed id=" +
                                              extra.id + " error=" + ex_err);
@@ -2463,6 +2471,7 @@ int RunServe(std::span<const char* const> args) {
                                " admin=/admin/models,/admin/load,/admin/eject");
     }
   }
+
 
   // M6 status plane (all subcommands): NPU descriptors only, no weights.
   auto npu_reg = std::make_shared<mbufo::core::npu::NpuModelRegistry>();

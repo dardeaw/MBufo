@@ -143,9 +143,9 @@ MBufo 主张精度与性能之间的平衡需经严格量测。推荐基准配�
 | --- | --- | --- | --- | --- |
 | `f16` | 基准 | 2048 B | 6.44 GB | 无 KV 量化的参考缓存。 |
 | `q8` | 品质参考 | 1088 B | 3.42 GB | Blocked 8-bit Key 与 Value。 |
-| `k8v4` | 选用 | 832 B | 2.62 GB | 8-bit Key、4-bit Value。 |
+| `k8v4` | **CLI 预设** | 832 B | 2.62 GB | 8-bit Key、4-bit Value；同容量下 decode KL/argmax 最佳（docs/KV-V4.md）。 |
 | `k4v8` | 选用 | 832 B | 2.62 GB | 4-bit Key、8-bit Value。 |
-| `q4`（K4V4） | **CLI 预设** | 576 B | 1.81 GB | Key 与 Value 皆为 4-bit。 |
+| `q4`（K4V4） | 选用 | 576 B | 1.81 GB | Key 与 Value 皆为 4-bit。 |
 
 字节数为表格所测 Flash-Next 布局下的每位置数值；其他架构不同，例如 Qwen4-35B-A3B 仅 40 层中的 10 层保有 KV（2 个 KV 头、head_dim 256）。
 

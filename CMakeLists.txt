@@ -797,7 +797,35 @@ if (WIN32)
         "${MBUFO_OPENBLAS_DLL}" $<TARGET_FILE_DIR:mbufo>
       COMMENT "mbufo: staging libopenblas.dll beside exe")
   endif()
+  # Application icon shared by mbufo.exe and the tray launcher below.
+  # windres/rc depfiles do not track the .ico referenced from the .rc, so
+  # declare it explicitly or icon swaps silently keep the old image.
+  set_source_files_properties(tools/windows/mbufo.rc PROPERTIES
+    OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/windows/mbufo.ico)
+  target_sources(mbufo PRIVATE tools/windows/mbufo.rc)
+  # System-tray launcher (Sunshine-style): icon only, opens the Admin UI,
+  # optionally spawns/stops mbufo.exe serve from mbufo-tray.ini.
+  add_executable(mbufo_tray WIN32 tools/windows/mbufo_tray.cpp tools/windows/mbufo.rc)
+  target_compile_definitions(mbufo_tray PRIVATE UNICODE _UNICODE)
+  if (MINGW)
+    target_link_options(mbufo_tray PRIVATE -municode)
+  endif()
+  target_link_libraries(mbufo_tray PRIVATE shell32 winhttp ole32)
+  set_target_properties(mbufo_tray PROPERTIES
+    WIN32_EXECUTABLE ON OUTPUT_NAME mbufo-tray)
+  add_dependencies(mbufo mbufo_tray)
+  add_custom_command(TARGET mbufo POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      $<TARGET_FILE:mbufo_tray> $<TARGET_FILE_DIR:mbufo>
+    COMMENT "mbufo: staging mbufo-tray.exe beside exe")
 endif()
+
+# Stage the catalog mapping beside the exe so release installs (which run
+# outside a repo checkout) still populate the Admin catalog/dropdown.
+add_custom_command(TARGET mbufo POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/model_mapping.json" $<TARGET_FILE_DIR:mbufo>
+  COMMENT "mbufo: staging model_mapping.json beside exe")
 
 add_custom_target(mbufo-server ALL
   COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:mbufo> ${CMAKE_CURRENT_BINARY_DIR}/mbufo-server
@@ -833,6 +861,7 @@ if (ENGINE_ENABLE_HIP AND MBUFO_BUILD_TOOLS)
 endif()
 
 install(TARGETS mbufo DESTINATION bin)
+install(FILES model_mapping.json DESTINATION share/mbufo)
 install(FILES
   src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json
   DESTINATION share/mbufo/models/minimax_h3)

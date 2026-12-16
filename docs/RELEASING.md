@@ -96,6 +96,15 @@ from that tag and publishes OCI images tagged `X.Y.Z`, `X.Y` and `latest`.
 Rolling Toolboxes images remain separate: they follow MBufo `main` and use `edge`
 and `sha-<revision>` tags.
 
+### Fork Windows release zip (manual)
+
+Windows artifacts are built by hand (no CI job covers Windows). From a
+`vX.Y.Z` tag checkout, configure the `windows-npu` preset with
+`-DMBUFO_RELEASE_VERSION=mbufo-vX.Y.Z` (without it `--version` reports
+`development`), build `mbufo`, and zip `mbufo.exe` with its staged DLLs
+(`hrx.dll`, `libopenblas.dll`, MinGW runtime) plus `docs/WINDOWS_NPU_PORT.md`
+as `WINDOWS.md`. Attach the zip to the GitHub release for the tag.
+
 ## Model launch
 
 The one-time procedure for taking any model from a checkout to a served,

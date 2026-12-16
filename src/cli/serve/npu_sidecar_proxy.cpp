@@ -484,19 +484,32 @@ void WinTerminatePid(long pid) {
   }
 }
 std::wstring WinQuoteSidecarArg(const std::string& argument) {
+  // Narrow args in this codebase are ANSI-codepage strings (e.g.
+  // fs::path::string()); convert properly instead of casting bytes
+  // to wchar_t, which mangles non-ASCII paths (e.g. a CJK username
+  // in C:\Users\<name>\...) into a nonexistent path.
+  std::wstring wide;
+  if (!argument.empty()) {
+    const int n =
+        MultiByteToWideChar(CP_ACP, 0, argument.c_str(), -1, nullptr, 0);
+    if (n > 0) {
+      wide.resize(static_cast<std::size_t>(n - 1));
+      MultiByteToWideChar(CP_ACP, 0, argument.c_str(), -1, wide.data(), n);
+    }
+  }
   std::wstring quoted = L"\"";
   std::size_t backslashes = 0;
-  for (const char ch : argument) {
-    if (ch == '\\') {
+  for (const wchar_t ch : wide) {
+    if (ch == L'\\') {
       ++backslashes;
       continue;
     }
-    if (ch == '"') {
+    if (ch == L'"') {
       quoted.append(backslashes * 2 + 1, L'\\');
       quoted.push_back(L'"');
     } else {
       quoted.append(backslashes, L'\\');
-      quoted.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+      quoted.push_back(ch);
     }
     backslashes = 0;
   }
@@ -712,6 +725,49 @@ std::string SidecarLogPath(const std::string& id) {
   return dir + "/" + id + ".log";
 }
 
+#if defined(_WIN32)
+// flm (the FastFlowLM Windows binary) converts paths through the ANSI code
+// page: a USERPROFILE with non-ASCII characters arrives mojibake'd and
+// every model lookup misses. Give flm sidecars an ASCII home
+// (USERPROFILE/HOME override) and point FLM_MODELINFO_PATH at the SDK
+// share/flm directory (flm appends \model_info.json itself).
+bool IsAsciiText(const std::string& s) {
+  for (const unsigned char c : s)
+    if (c >= 0x80)
+      return false;
+  return true;
+}
+
+std::string FlmAsciiHome() {
+  std::string home;
+  if (const char* e = std::getenv("MBUFO_FLM_HOME");
+      e != nullptr && *e != '\0' && IsAsciiText(e)) {
+    home = e;
+  } else {
+    const std::string exe_dir =
+        std::filesystem::path(SelfExePath()).parent_path().string();
+    home = IsAsciiText(exe_dir) ? exe_dir + "\\.flm-home" : "C:\\MBufoFLM";
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(home + "\\.flm\\models", ec);
+  return home;
+}
+
+std::vector<std::string> FlmWindowsEnvPrefix(const std::string& flm_binary) {
+  const std::string home = FlmAsciiHome();
+  std::vector<std::string> env = {"env", "USERPROFILE=" + home,
+                                  "HOME=" + home,
+                                  "FLM_MODEL_PATH=" + home + "\\.flm"};
+  const std::filesystem::path info_file =
+      std::filesystem::path(flm_binary).parent_path() / ".." / "share" / "flm" /
+      "model_info.json";
+  std::error_code ec;
+  if (std::filesystem::exists(info_file, ec))
+    env.push_back("FLM_MODELINFO_PATH=" + info_file.string());
+  return env;
+}
+#endif
+
 // Build argv (no shell anywhere). Returns false when misconfigured.
 bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
                std::string* error, const SidecarStartOptions& raw_opts = {}) {
@@ -719,14 +775,25 @@ bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
   const std::string port = std::to_string(spec.port);
   const auto opts = NormalizeSidecarOptions(spec, raw_opts);
   switch (spec.kind) {
-    case SidecarLaunchSpec::Kind::kFlmDecision:
-      *out = {ResolveFlmBinary(), "serve", spec.flm_model, "--decision",
-              spec.flm_flag, "--port", port};
-      break;
-    case SidecarLaunchSpec::Kind::kFlmAsr:
-      *out = {ResolveFlmBinary(), "serve", spec.flm_flag, "--asr", "1",
+    case SidecarLaunchSpec::Kind::kFlmDecision: {
+      const std::string flm = ResolveFlmBinary();
+      *out = {flm, "serve", spec.flm_model, "--decision", spec.flm_flag,
               "--port", port};
+#if defined(_WIN32)
+      const auto env_prefix = FlmWindowsEnvPrefix(flm);
+      out->insert(out->begin(), env_prefix.begin(), env_prefix.end());
+#endif
       break;
+    }
+    case SidecarLaunchSpec::Kind::kFlmAsr: {
+      const std::string flm = ResolveFlmBinary();
+      *out = {flm, "serve", spec.flm_flag, "--asr", "1", "--port", port};
+#if defined(_WIN32)
+      const auto env_prefix = FlmWindowsEnvPrefix(flm);
+      out->insert(out->begin(), env_prefix.begin(), env_prefix.end());
+#endif
+      break;
+    }
     case SidecarLaunchSpec::Kind::kGufoTts:
       *out = {SelfExePath(), "serve", "tts", "--model", TtsModelDir(),
               "--port", port};
@@ -983,6 +1050,90 @@ const SidecarLaunchSpec* FindSidecarSpec(std::string_view id) noexcept {
   return nullptr;
 }
 
+namespace {
+
+std::filesystem::path FlmModelsRoot() {
+#if defined(_WIN32)
+  return std::filesystem::path(FlmAsciiHome()) / ".flm" / "models";
+#else
+  const char* home = std::getenv("HOME");
+  if (home == nullptr || *home == '\0')
+    return {};
+  return std::filesystem::path(home) / ".flm" / "models";
+#endif
+}
+
+bool FlmModelPresent(const std::string& flm_flag, bool need_decision_config) {
+  std::string needle = LowerAscii(flm_flag);
+  for (char& c : needle)
+    if (c == ':')
+      c = '-';
+  const auto matches = [&](const std::filesystem::path& root) {
+    if (root.empty())
+      return false;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(root, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      if (!it->is_directory(ec))
+        continue;
+      const std::string name = LowerAscii(it->path().filename().string());
+      if (name.find(needle) == std::string::npos)
+        continue;
+      if (need_decision_config)
+        return std::filesystem::exists(it->path() / "decision_config.json",
+                                       ec);
+      return true;
+    }
+    return false;
+  };
+  // flm's own cache (~/.flm/models, or the ASCII home on Windows) and the
+  // shared models root (Linux hosts stage d3-* under /mnt/nvme-data/...).
+  return matches(FlmModelsRoot()) ||
+         matches(std::filesystem::path(ResolveModelsRoot()));
+}
+
+}  // namespace
+
+bool SidecarModelAvailable(const SidecarLaunchSpec& spec) {
+  std::error_code ec;
+  switch (spec.kind) {
+    case SidecarLaunchSpec::Kind::kFlmDecision:
+      return FlmModelPresent(spec.flm_flag, true);
+    case SidecarLaunchSpec::Kind::kFlmAsr:
+      return FlmModelPresent(spec.flm_flag, false);
+    case SidecarLaunchSpec::Kind::kGufoTts:
+    case SidecarLaunchSpec::Kind::kNpuTts:
+      return std::filesystem::is_directory(TtsModelDir(), ec);
+    case SidecarLaunchSpec::Kind::kGufoAsr:
+    case SidecarLaunchSpec::Kind::kNpuAsr:
+      return std::filesystem::is_directory(AsrModelDir(), ec);
+    case SidecarLaunchSpec::Kind::kNpuWhisper: {
+      std::string ggml =
+          "/mnt/nvme-data/mbufo-models/whisper-v3-turbo/"
+          "ggml-large-v3-turbo.bin";
+      if (const char* e = std::getenv("MBUFO_WHISPER_MODEL");
+          e != nullptr && *e != '\0')
+        ggml = e;
+      return std::filesystem::exists(ggml, ec);
+    }
+    case SidecarLaunchSpec::Kind::kPyImageSidecar: {
+      const std::filesystem::path script =
+          std::filesystem::path(ResolveRepoDir()) /
+          "scripts/mbufo_image_sidecar.py";
+      const std::filesystem::path model_dir =
+          std::filesystem::path(ResolveModelsRoot()) / spec.flm_model;
+      return std::filesystem::exists(script, ec) &&
+             std::filesystem::is_directory(model_dir, ec);
+    }
+    case SidecarLaunchSpec::Kind::kNpuImage: {
+      const std::filesystem::path model_dir =
+          std::filesystem::path(ResolveModelsRoot()) / spec.flm_model;
+      return std::filesystem::is_directory(model_dir, ec);
+    }
+  }
+  return false;
+}
+
 std::string SidecarLaunchDisplay(const SidecarLaunchSpec& spec) {
   // Same argv Start() would exec (env-resolved); joined for display only.
   std::vector<std::string> args;
@@ -1230,7 +1381,11 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
     std::vector<std::wstring> entries;
     if (LPWCH raw = GetEnvironmentStringsW()) {
       for (const wchar_t* p = raw; *p != L'\0'; p += wcslen(p) + 1) {
-        entries.emplace_back(p);
+        // Skip hidden per-drive entries ("=C:=..."): a custom environment
+        // block containing them makes CreateProcessW fail with
+        // ERROR_INVALID_PARAMETER.
+        if (p[0] != L'=')
+          entries.emplace_back(p);
       }
       FreeEnvironmentStringsW(raw);
     }
@@ -1250,6 +1405,13 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
         entries.push_back(needle + std::wstring(value.begin(), value.end()));
       }
     }
+    // CreateProcessW requires the custom environment block sorted by
+    // variable name; appended overrides would otherwise break it
+    // (ERROR_INVALID_PARAMETER).
+    std::sort(entries.begin(), entries.end(),
+              [](const std::wstring& a, const std::wstring& b) {
+                return _wcsicmp(a.c_str(), b.c_str()) < 0;
+              });
     for (const std::wstring& entry : entries) {
       env_block.insert(env_block.end(), entry.begin(), entry.end());
       env_block.push_back(L'\0');

@@ -20,8 +20,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -188,6 +191,23 @@ std::string ReadTailLines(const fs::path& p, std::size_t max_lines = 30) {
   return out;
 }
 
+fs::path SelfExeDir() {
+#if defined(_WIN32)
+  wchar_t buf[MAX_PATH]{};
+  const DWORD n =
+      GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(MAX_PATH));
+  if (n == 0)
+    return {};
+  return fs::path(buf, buf + n).parent_path();
+#else
+  char buf[4096]{};
+  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0)
+    return {};
+  return fs::path(buf, buf + n).parent_path();
+#endif
+}
+
 fs::path ResolveRepoDir() {
   if (const char* e = std::getenv("MBUFO_REPO_DIR");
       e != nullptr && *e != '\0') {
@@ -214,63 +234,176 @@ fs::path ResolveCacheRoot() {
   if (fs::exists("/mnt/nvme-data/mbufo-cache")) {
     return fs::path("/mnt/nvme-data/mbufo-cache");
   }
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && *home != '\0') {
+  const char* home = std::getenv("HOME");
+  if (home == nullptr || *home == '\0')
+    home = std::getenv("USERPROFILE");
+  if (home != nullptr && *home != '\0') {
     return fs::path(home) / ".cache/mbufo";
   }
   return fs::path("/tmp/mbufo-cache");
 }
 
-std::string ResolveHfBinary() {
-  if (const char* e = std::getenv("MBUFO_HF_BIN"); e != nullptr && *e != '\0') {
-    return e;
+// ---- Model-card (model_mapping.json) support tiers for the HF browser ----
+// The card is the certification source for what the engine can run:
+// quant_formats declares quant tokens the engine accepts, the optional
+// certified_quants list marks tokens actually verified in production
+// (.55), speculative[] lists acceptable draft kinds, and mmproj=true
+// declares an external mmproj sidecar is acceptable.
+struct HfCardInfo {
+  std::string id;
+  std::string name;
+  std::vector<std::string> repos;
+  std::vector<std::string> filename_patterns;
+  std::set<std::string> quant_tokens_declared;
+  std::set<std::string> quant_tokens_certified;
+  std::set<std::string> speculative_kinds;
+  bool mmproj{false};
+  std::string default_subdir;
+};
+
+std::string NormalizeQuantToken(std::string_view raw) {
+  std::string s(raw);
+  for (char& c : s) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (c == '-')
+      c = '_';
   }
-#if defined(_WIN32)
-  const char* path = std::getenv("PATH");
-  const std::string dirs = (path != nullptr) ? path : "";
-  std::string cur;
-  const auto hf_in_dir = [&cur](const char* suffix) {
-    std::error_code ec;
-    const std::string cand = cur + "\\hf" + suffix;
-    return fs::is_regular_file(cand, ec) ? cand : std::string{};
-  };
-  for (std::size_t i = 0; i <= dirs.size(); ++i) {
-    if (i == dirs.size() || dirs[i] == ';') {
-      if (!cur.empty()) {
-        if (std::string cand = hf_in_dir(".exe"); !cand.empty()) return cand;
-        if (std::string cand = hf_in_dir(""); !cand.empty()) return cand;
-        cur.clear();
-      }
+  if (s.rfind("ud_", 0) == 0)
+    s.erase(0, 3);
+  return s;
+}
+
+bool QuantTokenMatches(const std::set<std::string>& tokens,
+                       const std::string& norm_file_quant) {
+  if (tokens.count(norm_file_quant) != 0)
+    return true;
+  // Tolerate trailing variant segments: Q4_K_M -> Q4_K, Q2_K_XL -> Q2_K,
+  // MXFP4_MOE -> MXFP4.
+  std::string t = norm_file_quant;
+  while (true) {
+    const auto pos = t.rfind('_');
+    if (pos == std::string::npos || pos == 0)
+      break;
+    t.erase(pos);
+    if (tokens.count(t) != 0)
+      return true;
+  }
+  return false;
+}
+
+bool WildcardMatchLower(std::string_view pattern, std::string_view text) {
+  // Only '*' wildcards; both inputs expected pre-lowered by caller for
+  // pattern, text is lowered here.
+  std::string pat(pattern);
+  std::string txt(text);
+  for (char& c : txt)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  std::size_t p = 0, t = 0, star = std::string::npos, mark = 0;
+  while (t < txt.size()) {
+    if (p < pat.size() && pat[p] == txt[t]) {
+      ++p;
+      ++t;
+    } else if (p < pat.size() && pat[p] == '*') {
+      star = p++;
+      mark = t;
+    } else if (star != std::string::npos) {
+      p = star + 1;
+      t = ++mark;
     } else {
-      cur.push_back(dirs[i]);
+      return false;
     }
   }
-  if (const char* home = std::getenv("USERPROFILE");
-      home != nullptr && *home != '\0') {
-    for (const char* rel : {"\\.local\\bin\\hf.exe", "\\venv-npu\\bin\\hf.exe"}) {
-      const std::string cand = std::string(home) + rel;
-      std::error_code ec;
-      if (fs::is_regular_file(cand, ec)) return cand;
+  while (p < pat.size() && pat[p] == '*')
+    ++p;
+  return p == pat.size();
+}
+
+std::vector<HfCardInfo> LoadHfCards() {
+  std::vector<HfCardInfo> out;
+  const fs::path repo_dir = ResolveRepoDir();
+  const fs::path exe_dir = SelfExeDir();
+  const fs::path cache_file = ResolveCacheRoot() / "model_mapping.json";
+  std::string content;
+  for (const fs::path& cand :
+       {repo_dir / "model_mapping.json", exe_dir / "model_mapping.json",
+        exe_dir / ".." / "share" / "mbufo" / "model_mapping.json",
+        fs::path("model_mapping.json"), cache_file}) {
+    content = ReadWholeFile(cand);
+    if (!content.empty())
+      break;
+  }
+  if (content.empty())
+    return out;
+  json::Value root;
+  try {
+    root = json::parse(content);
+  } catch (...) {
+    return out;
+  }
+  const auto* models = root.is_object() ? root.find("models") : nullptr;
+  if (models == nullptr || !models->is_array())
+    return out;
+  const auto collect_tokens = [](const json::Value* arr,
+                                 std::set<std::string>* into) {
+    if (arr == nullptr || !arr->is_array() || into == nullptr)
+      return;
+    for (const auto& v : arr->items()) {
+      if (v.is_string())
+        into->insert(NormalizeQuantToken(v.str()));
     }
-  }
-  return "hf.exe";
-#else
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && *home != '\0') {
-    for (const char* rel : {"/.local/bin/hf", "/venv-npu/bin/hf"}) {
-      const fs::path cand = fs::path(home) / (rel + 1);
-      if (::access(cand.c_str(), X_OK) == 0)
-        return cand.string();
+  };
+  for (const auto& m : models->items()) {
+    if (!m.is_object())
+      continue;
+    HfCardInfo c;
+    c.id = m.member_str("id");
+    c.name = m.member_str("name");
+    c.default_subdir = m.member_str("default_subdir");
+    if (const auto* mm = m.find("mmproj"); mm != nullptr)
+      c.mmproj = mm->as_bool(false);
+    if (const auto* hf = m.find("huggingface");
+        hf != nullptr && hf->is_object()) {
+      const std::string primary = hf->member_str("repo");
+      if (!primary.empty())
+        c.repos.push_back(primary);
+      if (const auto* repos = hf->find("repos");
+          repos != nullptr && repos->is_array()) {
+        for (const auto& v : repos->items()) {
+          if (v.is_string())
+            c.repos.push_back(v.str());
+        }
+      }
     }
+    if (const auto* match = m.find("match");
+        match != nullptr && match->is_object()) {
+      if (const auto* pats = match->find("filename_patterns");
+          pats != nullptr && pats->is_array()) {
+        for (const auto& v : pats->items()) {
+          if (v.is_string())
+            c.filename_patterns.push_back(ToLower(v.str()));
+        }
+      }
+    }
+    if (const auto* qf = m.find("quant_formats");
+        qf != nullptr && qf->is_object()) {
+      collect_tokens(qf->find("dense_attention"), &c.quant_tokens_declared);
+      collect_tokens(qf->find("routed_experts"), &c.quant_tokens_declared);
+      if (const auto* rec = qf->find("recommended");
+          rec != nullptr && rec->is_string()) {
+        c.quant_tokens_declared.insert(NormalizeQuantToken(rec->str()));
+      }
+    }
+    collect_tokens(m.find("certified_quants"), &c.quant_tokens_certified);
+    if (const auto* spec = m.find("speculative");
+        spec != nullptr && spec->is_array()) {
+      for (const auto& v : spec->items()) {
+        if (v.is_string())
+          c.speculative_kinds.insert(ToLower(v.str()));
+      }
+    }
+    out.push_back(std::move(c));
   }
-  for (const char* fixed :
-       {"/home/dardeaw/.local/bin/hf", "/home/dardeaw/venv-npu/bin/hf",
-        "/usr/local/bin/hf", "/usr/bin/hf"}) {
-    if (::access(fixed, X_OK) == 0)
-      return fixed;
-  }
-  return "hf";
-#endif
+  return out;
 }
 
 void QueryDiskSpace(const fs::path& dir, std::uint64_t* out_free,
@@ -345,6 +478,32 @@ bool HttpGet(const std::string& url,
   if (out_body != nullptr)
     *out_body = std::move(buf);
   return true;
+}
+
+// Accept a pasted HuggingFace repo hyperlink as readily as org/model:
+// strip the host prefix and any trailing path (/tree/main, ?query, ...).
+std::string NormalizeRepoSlug(std::string_view raw) {
+  std::string s(raw);
+  for (const char* prefix :
+       {"https://huggingface.co/", "http://huggingface.co/",
+        "https://hf.co/", "http://hf.co/", "huggingface.co/"}) {
+    if (s.rfind(prefix, 0) == 0) {
+      s.erase(0, std::string(prefix).size());
+      break;
+    }
+  }
+  const auto cut = s.find_first_of("?#");
+  if (cut != std::string::npos)
+    s.erase(cut);
+  while (!s.empty() && s.back() == '/')
+    s.pop_back();
+  const auto first = s.find('/');
+  if (first != std::string::npos) {
+    const auto second = s.find('/', first + 1);
+    if (second != std::string::npos)
+      s.erase(second);
+  }
+  return s;
 }
 
 bool IsValidRepoSlug(std::string_view repo) {
@@ -434,19 +593,32 @@ void WinTerminateJobPid(long pid) {
   }
 }
 std::wstring WinQuoteJobArg(const std::string& argument) {
+  // Narrow args in this codebase are ANSI-codepage strings (e.g.
+  // fs::path::string()); convert properly instead of casting bytes
+  // to wchar_t, which mangles non-ASCII paths (e.g. a CJK username
+  // in C:\Users\<name>\...) into a nonexistent path.
+  std::wstring wide;
+  if (!argument.empty()) {
+    const int n =
+        MultiByteToWideChar(CP_ACP, 0, argument.c_str(), -1, nullptr, 0);
+    if (n > 0) {
+      wide.resize(static_cast<std::size_t>(n - 1));
+      MultiByteToWideChar(CP_ACP, 0, argument.c_str(), -1, wide.data(), n);
+    }
+  }
   std::wstring quoted = L"\"";
   std::size_t backslashes = 0;
-  for (const char ch : argument) {
-    if (ch == '\\') {
+  for (const wchar_t ch : wide) {
+    if (ch == L'\\') {
       ++backslashes;
       continue;
     }
-    if (ch == '"') {
+    if (ch == L'"') {
       quoted.append(backslashes * 2 + 1, L'\\');
       quoted.push_back(L'"');
     } else {
       quoted.append(backslashes, L'\\');
-      quoted.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+      quoted.push_back(ch);
     }
     backslashes = 0;
   }
@@ -613,7 +785,8 @@ void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
 
 struct ParsedGgufInfo {
   std::string quant;
-  std::string role;  // "main", "mmproj", "draft"
+  std::string role;  // "main", "mmproj", "draft", "imatrix"
+  std::string kind;  // draft subkind: "mtp", "dflash2", "dspark", "draft"
   std::string group_key;
   int shard_idx{1};
   int shard_total{1};
@@ -626,8 +799,8 @@ std::string DetectQuantFromFilename(const std::string& path_str) {
       "UD-IQ4_XS|UD-IQ4_NL|UD-IQ3_XXS|UD-IQ3_S|UD-IQ3_M|UD-IQ2_XXS|UD-IQ2_XS|"
       "UD-IQ2_S|UD-IQ2_M|UD-IQ1_M|UD-IQ1_S|"
       "IQ4_NL|IQ4_XS|IQ3_S|IQ3_XS|IQ3_M|IQ3_XXS|IQ2_XXS|IQ2_XS|IQ2_S|IQ2_M|"
-      "IQ1_S|IQ1_M|Q8_0|Q6_K_L|Q6_K|Q5_K_M|Q5_K_S|Q5_K_L|Q5_0|Q5_1|"
-      "Q4_K_M|Q4_K_S|Q4_K_L|Q4_0|Q4_1|Q3_K_L|Q3_K_M|Q3_K_S|Q2_K_L|Q2_K|"
+      "IQ1_S|IQ1_M|Q8_0|Q6_K_L|Q6_K|Q5_K_M|Q5_K_S|Q5_K_L|Q5_K|Q5_0|Q5_1|"
+      "Q4_K_M|Q4_K_S|Q4_K_L|Q4_K|Q4_0|Q4_1|Q3_K_L|Q3_K_M|Q3_K_S|Q2_K_L|Q2_K|"
       "v2q8k|W8A8|W4A16)",
       std::regex::icase);
 
@@ -635,6 +808,14 @@ std::string DetectQuantFromFilename(const std::string& path_str) {
   const fs::path p(path_str);
   const std::string base = p.filename().string();
   std::smatch m;
+  // FP4 family tokens are definitive when present (e.g. kingjones777's
+  // "Q4_0-ROCmFP4-STRIX_LEAN" main model is GGML type ROCmFP4, not Q4_0,
+  // and leftmost-match would otherwise return Q4_0).
+  static const std::regex kFp4Re("(ROCmFP4-FAST|ROCmFP4|MXFP4|ROCmFP3)",
+                                 std::regex::icase);
+  if (std::regex_search(base, m, kFp4Re)) {
+    return m.str(1);
+  }
   if (std::regex_search(base, m, kQuantRe)) {
     return m.str(1);
   }
@@ -648,19 +829,35 @@ std::string DetectQuantFromFilename(const std::string& path_str) {
 ParsedGgufInfo ParseGgufPath(const std::string& rel_path) {
   ParsedGgufInfo info;
   const std::string lower = ToLower(rel_path);
-  if (lower.find("imatrix") != std::string::npos) {
-    info.role = "imatrix";
-  } else if (lower.find("mmproj") != std::string::npos) {
+  info.quant = DetectQuantFromFilename(rel_path);
+  if (lower.find("mmproj") != std::string::npos) {
     info.role = "mmproj";
-  } else if (lower.find("mtp") != std::string::npos ||
-             lower.find("dflash") != std::string::npos ||
-             lower.find("dspark") != std::string::npos ||
-             lower.find("draft") != std::string::npos) {
+  } else if (lower.find("dflash") != std::string::npos) {
     info.role = "draft";
+    info.kind = "dflash2";
+  } else if (lower.find("dspark") != std::string::npos) {
+    info.role = "draft";
+    info.kind = "dspark";
+  } else if (lower.find("mtp") != std::string::npos) {
+    // Covers mtp-* filenames and files under an MTP/ folder.
+    info.role = "draft";
+    info.kind = "mtp";
+  } else if (lower.find("draft") != std::string::npos) {
+    info.role = "draft";
+    info.kind = "draft";
+  } else if (lower.find("overlay") != std::string::npos) {
+    // Shared-experts overlay sidecar (kingjones777 STRIX_LEAN): loaded
+    // alongside its main model, never a standalone model.
+    info.role = "overlay";
+  } else if (lower.find("imatrix") != std::string::npos &&
+             info.quant == "GGUF") {
+    // A quant-bearing file that merely mentions imatrix in its name
+    // (e.g. kingjones777's "...-ROCmFP4-STRIX_LEAN-imatrix-...gguf"
+    // main model) is a main model, not an imatrix data file.
+    info.role = "imatrix";
   } else {
     info.role = "main";
   }
-  info.quant = DetectQuantFromFilename(rel_path);
 
   static const std::regex kShardRe("^(.*)-([0-9]{5})-of-([0-9]{5})\\.gguf$",
                                    std::regex::icase);
@@ -695,6 +892,14 @@ bool AllFilesExistUnder(const fs::path& dir,
 
 // ---- Background Download Job Registry ----
 
+struct DownloadWorkerState {
+  std::atomic<bool> cancel{false};
+  std::atomic<bool> done{false};
+  bool cancelled{false};
+  int exit_code{0};
+  std::string error;
+};
+
 struct DownloadJob {
   std::string id;
   std::string repo;
@@ -706,10 +911,11 @@ struct DownloadJob {
   std::uint64_t expected_bytes{0};
   std::uint64_t started_epoch{0};
   std::uint64_t finished_epoch{0};
-  pid_t pid{-1};
   std::string status{"running"};  // running, completed, failed, cancelled
   int exit_code{0};
   std::string error;
+  std::thread worker;
+  std::shared_ptr<DownloadWorkerState> worker_state;
 };
 
 std::mutex g_dl_mutex;
@@ -740,48 +946,240 @@ std::uint64_t SumDirectoryBytes(const fs::path& dir) {
   return total;
 }
 
+// ---- Built-in HF downloader (no external `hf` CLI required) ----
+// One worker thread per job downloads the resolved file list with
+// libcurl straight into the target directory. Same code path on
+// Windows and Linux; cancellation is cooperative via the write
+// callback aborting the transfer.
+std::string UrlEncodeRepoPath(std::string_view path) {
+  static const char* hex = "0123456789ABCDEF";
+  std::string out;
+  for (const unsigned char ch : path) {
+    const bool keep = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                      (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' ||
+                      ch == '_' || ch == '~' || ch == '/';
+    if (keep) {
+      out.push_back(static_cast<char>(ch));
+    } else {
+      out.push_back('%');
+      out.push_back(hex[(ch >> 4) & 0xF]);
+      out.push_back(hex[ch & 0xF]);
+    }
+  }
+  return out;
+}
+
+struct DownloadWriteCtx {
+  FILE* fp{nullptr};
+  const std::atomic<bool>* cancel{nullptr};
+};
+
+std::size_t DownloadWriteCb(void* ptr, std::size_t size, std::size_t nmemb,
+                            void* userdata) {
+  const auto* ctx = static_cast<const DownloadWriteCtx*>(userdata);
+  if (ctx->cancel != nullptr && ctx->cancel->load(std::memory_order_acquire))
+    return 0;  // aborts the transfer with CURLE_WRITE_ERROR
+  return std::fwrite(ptr, size, nmemb, ctx->fp);
+}
+
+void DownloadWorkerMain(std::shared_ptr<DownloadWorkerState> state,
+                        std::string repo, std::vector<std::string> files,
+                        bool full_repo, fs::path target_dir,
+                        std::string hf_token, fs::path log_path) {
+  const auto finish = [&state](bool cancelled, int code, std::string error) {
+    state->cancelled = cancelled;
+    state->exit_code = code;
+    state->error = std::move(error);
+    state->done.store(true, std::memory_order_release);
+  };
+  std::ofstream log(log_path, std::ios::app);
+  const auto logline = [&log](const std::string& s) {
+    if (log) {
+      log << s << "\n";
+      log.flush();
+    }
+  };
+  static std::once_flag curl_once;
+  std::call_once(curl_once, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
+
+  std::map<std::string, std::uint64_t> sizes;
+  std::vector<std::string> tree_paths;
+  {
+    std::vector<std::string> hdrs;
+    if (!hf_token.empty())
+      hdrs.push_back("Authorization: Bearer " + hf_token);
+    long code = 0;
+    std::string body, err;
+    const std::string url = "https://huggingface.co/api/models/" + repo +
+                            "/tree/main?recursive=true";
+    const bool ok = HttpGet(url, hdrs, 30, &code, &body, &err) && code == 200;
+    if (!ok) {
+      if (full_repo) {
+        const std::string msg = "failed to list repo files (HTTP " +
+                                std::to_string(code) +
+                                (err.empty() ? "" : ": " + err) + ")";
+        logline("[failed] " + msg);
+        finish(false, 1, msg);
+        return;
+      }
+      logline("warning: repo tree listing failed (HTTP " +
+              std::to_string(code) + "), downloading requested files");
+    } else {
+      try {
+        const auto tree = json::parse(body);
+        if (tree.is_array()) {
+          for (const auto& item : tree.items()) {
+            if (!item.is_object() || item.member_str("type") != "file")
+              continue;
+            const std::string p = item.member_str("path");
+            if (p.empty())
+              continue;
+            std::uint64_t sz = 0;
+            if (const auto* lfs = item.find("lfs");
+                lfs != nullptr && lfs->is_object()) {
+              if (const auto* lsz = lfs->find("size");
+                  lsz != nullptr && lsz->is_number())
+                sz = static_cast<std::uint64_t>(lsz->as_double(0.0));
+            }
+            if (sz == 0) {
+              if (const auto* rsz = item.find("size");
+                  rsz != nullptr && rsz->is_number())
+                sz = static_cast<std::uint64_t>(rsz->as_double(0.0));
+            }
+            sizes[p] = sz;
+            tree_paths.push_back(p);
+          }
+        }
+      } catch (const std::exception& e) {
+        logline(std::string("warning: failed to parse repo tree: ") + e.what());
+      }
+    }
+  }
+
+  std::vector<std::string> todo;
+  if (full_repo) {
+    for (const auto& p : tree_paths) {
+      const std::string low = ToLower(p);
+      const auto has_suffix = [&low](const char* suf) {
+        const std::string s(suf);
+        return low.size() >= s.size() &&
+               low.compare(low.size() - s.size(), s.size(), s) == 0;
+      };
+      if (has_suffix(".png") || has_suffix(".jpg") || has_suffix(".jpeg") ||
+          has_suffix(".webp") || has_suffix(".mp4") || has_suffix(".gif"))
+        continue;
+      todo.push_back(p);
+    }
+  } else {
+    todo = files;
+  }
+  logline("[start] repo=" + repo + " files=" + std::to_string(todo.size()) +
+          " dir=" + target_dir.string());
+
+  for (const auto& rel : todo) {
+    if (state->cancel.load(std::memory_order_acquire)) {
+      logline("[cancelled] at " + rel);
+      finish(true, 130, "");
+      return;
+    }
+    if (!IsValidRepoFilePath(rel)) {
+      logline("[skip-invalid] " + rel);
+      continue;
+    }
+    const fs::path dest = target_dir / fs::path(rel);
+    const auto size_it = sizes.find(rel);
+    const bool have_size = size_it != sizes.end() && size_it->second > 0;
+    if (have_size) {
+      std::error_code ec;
+      const auto existing = fs::file_size(dest, ec);
+      if (!ec && existing == size_it->second) {
+        logline("[skip-existing] " + rel);
+        continue;
+      }
+    }
+    if (dest.has_parent_path()) {
+      std::error_code ec;
+      fs::create_directories(dest.parent_path(), ec);
+    }
+    FILE* fp = std::fopen(dest.string().c_str(), "wb");
+    if (fp == nullptr) {
+      const std::string msg = "cannot create file: " + rel;
+      logline("[failed] " + msg);
+      finish(false, 1, msg);
+      return;
+    }
+    const std::string url = "https://huggingface.co/" + repo +
+                            "/resolve/main/" + UrlEncodeRepoPath(rel);
+    DownloadWriteCtx ctx{fp, &state->cancel};
+    struct curl_slist* chdrs = nullptr;
+    chdrs = curl_slist_append(chdrs, "User-Agent: mbufo-downloader/1.0");
+    if (!hf_token.empty())
+      chdrs =
+          curl_slist_append(chdrs, ("Authorization: Bearer " + hf_token).c_str());
+    CURL* c = curl_easy_init();
+    CURLcode rc = CURLE_FAILED_INIT;
+    if (c != nullptr) {
+      curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+      curl_easy_setopt(c, CURLOPT_HTTPHEADER, chdrs);
+      curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+      curl_easy_setopt(c, CURLOPT_MAXREDIRS, 10L);
+      curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+      curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, &DownloadWriteCb);
+      curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
+      curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+      curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 120L);
+      rc = curl_easy_perform(c);
+      curl_easy_cleanup(c);
+    }
+    curl_slist_free_all(chdrs);
+    std::fclose(fp);
+    if (state->cancel.load(std::memory_order_acquire)) {
+      std::error_code ec;
+      fs::remove(dest, ec);
+      logline("[cancelled] during " + rel);
+      finish(true, 130, "");
+      return;
+    }
+    if (rc != CURLE_OK) {
+      const std::string msg =
+          "curl error downloading " + rel + ": " + curl_easy_strerror(rc);
+      logline("[failed] " + msg);
+      finish(false, 1, msg);
+      return;
+    }
+    if (have_size) {
+      std::error_code ec;
+      const auto got = fs::file_size(dest, ec);
+      if (!ec && got != size_it->second) {
+        const std::string msg = "size mismatch for " + rel + ": got " +
+                                std::to_string(got) + " expected " +
+                                std::to_string(size_it->second);
+        logline("[failed] " + msg);
+        finish(false, 1, msg);
+        return;
+      }
+    }
+    logline("[done] " + rel);
+  }
+  logline("[complete] " + std::to_string(todo.size()) + " file(s)");
+  finish(false, 0, "");
+}
+
 void ReapDownloadJobsLocked() {
   for (auto& job : g_dl_jobs) {
-    if (job.status != "running" || job.pid <= 0)
+    if (job.status != "running" || !job.worker_state)
       continue;
-#if defined(_WIN32)
-    HANDLE proc = JobHandleFor(job.pid);
-    if (proc != nullptr && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
-      DWORD code = 0;
-      (void)GetExitCodeProcess(proc, &code);
-      JobCloseHandle(job.pid);
-      job.finished_epoch = NowEpochSec();
-      job.exit_code = static_cast<int>(code);
-      job.status = (job.exit_code == 0) ? "completed" : "failed";
-      if (job.status == "failed") {
-        job.error = "hf exited with code " + std::to_string(job.exit_code);
-      }
-      job.pid = -1;
-    }
-#else
-    int st = 0;
-    const pid_t r = ::waitpid(job.pid, &st, WNOHANG);
-    if (r == job.pid) {
-      job.finished_epoch = NowEpochSec();
-      if (WIFEXITED(st)) {
-        job.exit_code = WEXITSTATUS(st);
-        job.status = (job.exit_code == 0) ? "completed" : "failed";
-        if (job.status == "failed") {
-          job.error = "hf exited with code " + std::to_string(job.exit_code);
-        }
-      } else if (WIFSIGNALED(st)) {
-        job.exit_code = 128 + WTERMSIG(st);
-        job.status = "cancelled";
-      } else {
-        job.status = "failed";
-      }
-      job.pid = -1;
-    } else if (r < 0 && errno == ECHILD) {
-      job.finished_epoch = NowEpochSec();
-      job.status = "completed";
-      job.pid = -1;
-    }
-#endif
+    if (!job.worker_state->done.load(std::memory_order_acquire))
+      continue;
+    if (job.worker.joinable())
+      job.worker.join();
+    job.finished_epoch = NowEpochSec();
+    job.exit_code = job.worker_state->exit_code;
+    job.error = job.worker_state->error;
+    job.status = job.worker_state->cancelled
+                     ? "cancelled"
+                     : (job.exit_code == 0 ? "completed" : "failed");
+    job.worker_state.reset();
   }
 }
 
@@ -1674,9 +2072,15 @@ json::Value ReadPersistentUpdateStatus() {
 
 HttpResponse HandleGetModelMapping(const HttpRequest&) {
   const fs::path repo_dir = ResolveRepoDir();
+  const fs::path exe_dir = SelfExeDir();
   const fs::path cache_file = ResolveCacheRoot() / "model_mapping.json";
-  for (const fs::path& cand : {repo_dir / "model_mapping.json",
-                               fs::path("model_mapping.json"), cache_file}) {
+  // Staged beside the exe at build time (and under share/mbufo when
+  // installed) so release users get a populated catalog/dropdown without
+  // running from a repo checkout.
+  for (const fs::path& cand :
+       {repo_dir / "model_mapping.json", exe_dir / "model_mapping.json",
+        exe_dir / ".." / "share" / "mbufo" / "model_mapping.json",
+        fs::path("model_mapping.json"), cache_file}) {
     std::string content = ReadWholeFile(cand);
     if (!content.empty()) {
       try {
@@ -1714,7 +2118,7 @@ HttpResponse HandleGetMcpSchema(const HttpRequest&) {
 // ---- Option B: Dynamic HF Repo File Browser ----
 
 HttpResponse HandleHfListFiles(const HttpRequest& req) {
-  const std::string repo = req.query_param("repo");
+  const std::string repo = NormalizeRepoSlug(req.query_param("repo"));
   const std::string subdir_q = req.query_param("subdir");
   if (!IsValidRepoSlug(repo)) {
     return ErrJson(400, "Bad Request",
@@ -1773,6 +2177,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     std::string id;
     std::string quant;
     std::string role;
+    std::string kind;
     std::string display_name;
     std::vector<std::string> files;
     std::uint64_t size_bytes{0};
@@ -1782,9 +2187,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
 
   std::map<std::string, GroupEntry> gguf_groups;
   std::uint64_t safetensors_total_bytes = 0;
-  std::uint64_t safetensors_weight_bytes = 0;
   int safetensors_count = 0;
-  std::vector<std::pair<std::string, std::uint64_t>> individual_st_files;
 
   for (const auto& item : tree.items()) {
     if (!item.is_object())
@@ -1818,6 +2221,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
         g.id = pi.group_key;
         g.quant = pi.quant;
         g.role = pi.role;
+        g.kind = pi.kind;
         g.display_name = pi.group_key;
       }
       g.files.push_back(path_str);
@@ -1826,9 +2230,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     } else if (low.size() >= 12 &&
                low.substr(low.size() - 12) == ".safetensors") {
       ++safetensors_count;
-      safetensors_weight_bytes += sz;
       safetensors_total_bytes += sz;
-      individual_st_files.emplace_back(path_str, sz);
     } else {
       // Skip large media sample images/videos in README when estimating
       // safetensors repo size
@@ -1843,7 +2245,53 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     }
   }
 
+  // Card (model_mapping.json) matching: exact repo registration first,
+  // then filename-pattern match for unregistered publishers of a known
+  // base model. The card certifies which quants / mmproj / draft kinds
+  // the engine accepts; the download list only ever shows those.
+  const std::vector<HfCardInfo> cards = LoadHfCards();
+  const HfCardInfo* card = nullptr;
+  std::string card_match;
+  {
+    const std::string repo_lower = ToLower(repo);
+    for (const auto& c : cards) {
+      for (const auto& r : c.repos) {
+        if (ToLower(r) == repo_lower) {
+          card = &c;
+          card_match = "repo";
+          break;
+        }
+      }
+      if (card != nullptr)
+        break;
+    }
+    if (card == nullptr) {
+      for (const auto& c : cards) {
+        bool hit = false;
+        for (const auto& [k, g] : gguf_groups) {
+          for (const auto& pat : c.filename_patterns) {
+            if (WildcardMatchLower(pat, g.display_name)) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit)
+            break;
+        }
+        if (hit) {
+          card = &c;
+          card_match = "pattern";
+          break;
+        }
+      }
+    }
+  }
+
   std::string default_subdir = subdir_q;
+  if (default_subdir.empty() && card != nullptr &&
+      !card->default_subdir.empty()) {
+    default_subdir = card->default_subdir;
+  }
   if (default_subdir.empty()) {
     const auto slash = repo.find('/');
     default_subdir = ToLower(repo.substr(slash + 1));
@@ -1892,21 +2340,13 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
               return a.size_bytes < b.size_bytes;
             });
 
-  // Also include individual safetensors if no GGUFs exist and <= 20 files
-  if (gguf_groups.empty() && individual_st_files.size() > 1 &&
-      individual_st_files.size() <= 30) {
-    for (const auto& [fp, sz] : individual_st_files) {
-      GroupEntry g;
-      g.id = fp;
-      g.quant = "Safetensors";
-      g.role = "shard";
-      g.display_name = fp;
-      g.files = {fp};
-      g.size_bytes = sz;
-      g.shards = 1;
-      entries.push_back(std::move(g));
-    }
-  }
+  // NOTE: no per-shard safetensors entries. A lone
+  // model-00001-of-00008.safetensors (without its sibling shards and
+  // config/tokenizer files) is an unusable fragment, and listing the
+  // shards alongside the full-repo bundle double-counted their bytes
+  // in the UI selection total. Safetensors models are only offered as
+  // the single full-repo group above; HandleStartDownload likewise
+  // rejects individual .safetensors files.
 
   json::Value out_files = json::Value::array();
   for (const auto& g : entries) {
@@ -1918,6 +2358,37 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     item["shards"] = g.shards;
     item["full_repo"] = g.full_repo;
     item["size_bytes"] = static_cast<double>(g.size_bytes);
+    item["kind"] = g.kind;
+    // Support tier vs the matched card (see LoadHfCards). The UI list
+    // only shows certified/supported/companion groups; everything else
+    // (untested repo, undeclared quant, wrong draft kind, imatrix) is
+    // not offered for download.
+    std::string support;
+    if (g.role == "imatrix") {
+      support = "unsupported";
+    } else if (g.full_repo) {
+      support = card != nullptr ? "supported" : "untested";
+    } else if (card == nullptr) {
+      support = "untested";
+    } else if (g.role == "overlay") {
+      support = "companion";
+    } else if (g.role == "mmproj") {
+      support = card->mmproj ? "companion" : "untested";
+    } else if (g.role == "draft") {
+      support = card->speculative_kinds.count(g.kind) != 0 ? "companion"
+                                                           : "unsupported";
+    } else {
+      const std::string q = NormalizeQuantToken(g.quant);
+      if (!card->quant_tokens_certified.empty() &&
+          QuantTokenMatches(card->quant_tokens_certified, q)) {
+        support = "certified";
+      } else if (QuantTokenMatches(card->quant_tokens_declared, q)) {
+        support = "supported";
+      } else {
+        support = "unsupported";
+      }
+    }
+    item["support"] = support;
     std::error_code on_ec;
     const bool on_disk =
         g.full_repo ? (fs::exists(check_dir / "config.json", on_ec) ||
@@ -1936,6 +2407,9 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
 
   json::Value resp = json::Value::object();
   resp["repo"] = repo;
+  resp["card_id"] = card != nullptr ? card->id : "";
+  resp["card_name"] = card != nullptr ? card->name : "";
+  resp["card_match"] = card_match;
   resp["suggested_subdir"] = clean_subdir;
   resp["models_dir"] = models_root.string();
   resp["disk_free_bytes"] = static_cast<double>(disk_free);
@@ -1944,7 +2418,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
   return OkJson(std::move(resp));
 }
 
-// ---- Server-side `hf download` Manager ----
+// ---- Server-side built-in download manager (libcurl worker threads) ----
 
 HttpResponse HandleStartDownload(const HttpRequest& req) {
   json::Value body;
@@ -1958,7 +2432,7 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
                    "invalid_request");
   }
 
-  const std::string repo = body.member_str("repo");
+  const std::string repo = NormalizeRepoSlug(body.member_str("repo"));
   if (!IsValidRepoSlug(repo)) {
     return ErrJson(400, "Bad Request", "invalid HuggingFace repo slug",
                    "invalid_repo");
@@ -1997,6 +2471,61 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
                    "no_files");
   }
 
+  if (!full_repo) {
+    // Dedupe (a group and its constituent files must never be sent twice).
+    std::set<std::string> seen;
+    std::vector<std::string> deduped;
+    for (const auto& fp : files) {
+      if (seen.insert(fp).second)
+        deduped.push_back(fp);
+    }
+    files = std::move(deduped);
+
+    // A single .safetensors shard without its siblings/config files is
+    // an unusable fragment. Safetensors models must go through the
+    // full-repo path (the Browse UI only offers that one group now).
+    for (const auto& fp : files) {
+      const std::string low = ToLower(fp);
+      if (low.size() >= 12 &&
+          low.substr(low.size() - 12) == ".safetensors") {
+        return ErrJson(400, "Bad Request",
+                       "Safetensors shards cannot be downloaded "
+                       "individually; select the full Safetensors Model "
+                       "group instead: " +
+                           fp,
+                       "incomplete_safetensors");
+      }
+    }
+
+    // Split GGUFs (*-00001-of-00003.gguf) are only usable when every
+    // shard of the group is present. Reject partial sets here; the
+    // Browse UI selects whole groups, so this only fires for stale
+    // UIs or direct API callers.
+    struct SplitExpect {
+      int total{0};
+      std::set<int> idx;
+    };
+    std::map<std::string, SplitExpect> splits;
+    for (const auto& fp : files) {
+      const ParsedGgufInfo pi = ParseGgufPath(fp);
+      if (pi.shard_total > 1) {
+        auto& e = splits[pi.group_key];
+        e.total = pi.shard_total;
+        e.idx.insert(pi.shard_idx);
+      }
+    }
+    for (const auto& [key, e] : splits) {
+      if (static_cast<int>(e.idx.size()) != e.total) {
+        return ErrJson(400, "Bad Request",
+                       "Incomplete split GGUF '" + key + "': got " +
+                           std::to_string(e.idx.size()) + " of " +
+                           std::to_string(e.total) +
+                           " shards; select the whole group",
+                       "incomplete_split_gguf");
+      }
+    }
+  }
+
   std::uint64_t expected_bytes = 0;
   if (const auto* tb = body.find("total_bytes");
       tb != nullptr && tb->is_number()) {
@@ -2024,8 +2553,12 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
                    "insufficient_disk");
   }
 
-  const std::string hf_token = body.member_str("hf_token");
-  const std::string hf_bin = ResolveHfBinary();
+  std::string hf_token = body.member_str("hf_token");
+  if (hf_token.empty()) {
+    if (const char* env_tok = std::getenv("HF_TOKEN");
+        env_tok != nullptr && *env_tok != '\0')
+      hf_token = env_tok;
+  }
 
   std::lock_guard<std::mutex> lock(g_dl_mutex);
   ReapDownloadJobsLocked();
@@ -2046,42 +2579,28 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
   const fs::path log_path =
       ResolveCacheRoot() / "downloads" / (job_id + ".log");
 
-  std::vector<std::string> args = {hf_bin, "download", repo};
-  if (full_repo) {
-    for (const char* pat :
-         {"*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.gif"}) {
-      args.emplace_back("--exclude");
-      args.emplace_back(pat);
-    }
-  } else {
-    for (const auto& f : files) {
-      args.push_back(f);
-    }
-  }
-  args.emplace_back("--local-dir");
-  args.push_back(target_dir.string());
-
-  pid_t child = -1;
-  std::string err;
-  CloseInheritedFdsAndExec(args, log_path.string(), hf_token, &child, &err);
-  if (child < 0) {
-    return ErrJson(500, "Internal Server Error",
-                   "failed launching hf download: " + err,
-                   "download_launch_failed");
-  }
-
+  auto worker_state = std::make_shared<DownloadWorkerState>();
   DownloadJob job;
   job.id = job_id;
   job.repo = repo;
   job.target_subdir = clean_subdir;
   job.target_dir = target_dir.string();
   job.log_path = log_path.string();
-  job.files = std::move(files);
+  job.files = files;
   job.full_repo = full_repo;
   job.expected_bytes = expected_bytes;
   job.started_epoch = NowEpochSec();
-  job.pid = child;
   job.status = "running";
+  job.worker_state = worker_state;
+  try {
+    job.worker = std::thread(DownloadWorkerMain, worker_state, repo, files,
+                             full_repo, target_dir, hf_token, log_path);
+  } catch (const std::exception& e) {
+    return ErrJson(500, "Internal Server Error",
+                   std::string("failed launching download worker: ") +
+                       e.what(),
+                   "download_launch_failed");
+  }
   g_dl_jobs.push_back(std::move(job));
 
   json::Value resp = json::Value::object();
@@ -2089,7 +2608,7 @@ HttpResponse HandleStartDownload(const HttpRequest& req) {
   resp["repo"] = repo;
   resp["target_dir"] = target_dir.string();
   resp["status"] = "running";
-  resp["pid"] = static_cast<long long>(child);
+  resp["pid"] = 0;
   return OkJson(std::move(resp));
 }
 
@@ -2109,7 +2628,7 @@ HttpResponse HandleListDownloads(const HttpRequest&) {
     row["full_repo"] = j.full_repo;
     row["file_count"] = static_cast<std::size_t>(j.files.size());
     row["status"] = j.status;
-    row["pid"] = static_cast<long long>(j.pid);
+    row["pid"] = 0;
     row["expected_bytes"] = static_cast<double>(j.expected_bytes);
     row["downloaded_bytes"] = static_cast<double>(downloaded_bytes);
     row["started_epoch"] = static_cast<double>(j.started_epoch);
@@ -2148,44 +2667,27 @@ HttpResponse HandleCancelDownload(const HttpRequest& req) {
   ReapDownloadJobsLocked();
   for (auto& j : g_dl_jobs) {
     if (j.id == id) {
-      if (j.status == "running" && j.pid > 0) {
-#if defined(_WIN32)
-        // No process-group signals: terminate the child directly (the hf
-        // downloader is a single process; grandchildren are not signalled).
-        WinTerminateJobPid(j.pid);
-        {
-          HANDLE proc = JobHandleFor(j.pid);
-          for (int i = 0; i < 10; ++i) {
-            if (proc == nullptr ||
-                WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
-              break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-          }
-          if (proc != nullptr &&
-              WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) {
-            WinTerminateJobPid(j.pid);
-            (void)WaitForSingleObject(proc, INFINITE);
-          }
-          JobCloseHandle(j.pid);
+      if (j.status == "running" && j.worker_state) {
+        // Cooperative cancel: the worker aborts its current transfer
+        // at the next write chunk. Wait briefly for it to wind down;
+        // if it does not, the reap path finalizes it later.
+        j.worker_state->cancel.store(true, std::memory_order_release);
+        for (int i = 0; i < 100 &&
+                        !j.worker_state->done.load(std::memory_order_acquire);
+             ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-#else
-        // Negative PID sends signal to the child's process group (setsid)
-        ::kill(-j.pid, SIGTERM);
-        int st = 0;
-        for (int i = 0; i < 10; ++i) {
-          if (::waitpid(j.pid, &st, WNOHANG) == j.pid)
-            break;
-          ::usleep(100000);
+        if (j.worker_state->done.load(std::memory_order_acquire)) {
+          if (j.worker.joinable())
+            j.worker.join();
+          j.finished_epoch = NowEpochSec();
+          j.exit_code = j.worker_state->exit_code;
+          j.error = j.worker_state->error;
+          j.status = j.worker_state->cancelled
+                         ? "cancelled"
+                         : (j.exit_code == 0 ? "completed" : "failed");
+          j.worker_state.reset();
         }
-        if (::waitpid(j.pid, &st, WNOHANG) == 0) {
-          ::kill(-j.pid, SIGKILL);
-          ::waitpid(j.pid, &st, 0);
-        }
-#endif
-        j.pid = -1;
-        j.status = "cancelled";
-        j.finished_epoch = NowEpochSec();
       }
       json::Value resp = json::Value::object();
       resp["id"] = j.id;

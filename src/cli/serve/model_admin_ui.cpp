@@ -1238,9 +1238,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         <div id="lm-kv-wrap">
           <label class="field-label">KV Cache Quantization</label>
           <select id="lm-kv" style="width:100%;" title="q4/k8v4/k4v8 use packed 4-bit key/value grids and apply server-wide (process-global)">
-            <option value="q4" selected>q4 K4V4 (Recommended)</option>
+            <option value="q4">q4 (K4V4)</option>
             <option value="q8">q8</option>
-            <option value="k8v4">k8v4 (K8V4)</option>
+            <option value="k8v4" selected>k8v4 K8V4 (Recommended)</option>
             <option value="k4v8">k4v8 (K4V8)</option>
             <option value="fp16">fp16</option>
           </select>
@@ -1380,20 +1380,21 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       </div>
 
       <div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-top:10px;">
-        <div style="flex:1;min-width:280px;position:relative;">
-          <label class="field-label">HuggingFace Repo (org/model)</label>
-          <input id="dl-repo" autocomplete="off" placeholder="type to search, e.g. unsloth/Qwen3.8-Flash-Next-GGUF" style="width:100%;font-family:var(--mono);font-size:12px;" oninput="onDlRepoInput()" onfocus="onDlRepoInput()" onchange="onDlRepoChange()" onblur="setTimeout(function(){var b=document.getElementById('dl-repo-suggest'); if(b) b.style.display='none';},150)" />
-          <div id="dl-repo-suggest" style="display:none;position:absolute;left:0;right:0;top:100%;z-index:60;background:#0d1117;border:1px solid var(--border);border-radius:8px;max-height:280px;overflow-y:auto;box-shadow:0 10px 28px rgba(0,0,0,0.55);margin-top:4px;"></div>
+        <div style="flex:1;min-width:240px;">
+          <label class="field-label">1 · Series (model card)</label>
+          <select id="dl-series" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="onDlSeriesChange(this)">
+            <option value="">— pick a series —</option>
+          </select>
         </div>
-        <div>
-          <label class="field-label">Target Subdir</label>
-          <input id="dl-subdir" placeholder="auto from repo name" style="width:210px;font-family:var(--mono);font-size:12px;" oninput="document.getElementById('dl-subdir').dataset.auto=''" />
+        <div style="flex:1;min-width:280px;">
+          <label class="field-label">2 · Model + Quant (certified bundle)</label>
+          <select id="dl-quant" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="onDlQuantChange(this)" disabled>
+            <option value="">— pick a series first —</option>
+          </select>
         </div>
-        <button class="btn-sm btn-primary" id="dl-browse-btn" onclick="browseHfFiles()">🔎 Browse Files</button>
       </div>
 
-      <div id="dl-browse-files" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:8px;max-height:300px;overflow-y:auto;"></div>
-      <div id="dl-selection-summary" style="display:none;margin-top:8px;font-size:12px;font-family:var(--mono);color:var(--muted);"></div>
+      <div id="dl-bundle-info" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px;font-family:var(--mono);color:var(--muted);white-space:pre-wrap;"></div>
 
       <div style="display:flex;gap:12px;align-items:center;margin-top:10px;flex-wrap:wrap;">
         <button class="btn-primary" id="dl-start-btn" onclick="startDownload()">⬇ Start Download</button>
@@ -1772,6 +1773,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         if (res.ok) {
           stateMapping = await res.json();
           mappingSource = 'Local Cache (/admin/model-mapping)';
+          populateDlSeries();
           return true;
         }
       } catch (_) {}
@@ -1784,10 +1786,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       showToast(`Loaded local model_mapping.json (${(stateMapping.models || []).length} models)`);
     }
 
-    // --- HuggingFace download UI (/admin/hf/files + /admin/download*) ---
+    // --- Card-driven bundle download (/admin/hf/files + /admin/download*) ---
+    // Flow: pick a series (model card) -> pick a certified model+quant
+    // -> Start Download fetches the whole bundle (main + the card's
+    // acceptable mmproj + recommended draft) in one job. Only quants
+    // the card certifies are offered; nothing off-card is listed.
     let dlPollTimer = null;
-    window._dlBrowse = null;
-    window._dlSelectedBytes = 0;
+    window._dlBundles = [];
+    window._dlCard = null;
 
     function fmtBytes(b) {
       if (!b || b <= 0) return '0 B';
@@ -1797,53 +1803,69 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       return (i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i];
     }
 
-    function dlRepoEntries() {
-      const seen = new Map();
-      for (const m of (stateMapping && stateMapping.models) || []) {
+    function dlCards() {
+      return ((stateMapping && stateMapping.models) || []).filter(m => {
         const hf = m.huggingface || {};
-        const names = [hf.repo].concat(hf.repos || []).filter(Boolean);
-        for (const r of names) if (!seen.has(r)) seen.set(r, m.name || '');
+        return !!(hf.repo || (hf.repos && hf.repos.length));
+      });
+    }
+
+    function populateDlSeries(presetRepo) {
+      const sel = document.getElementById('dl-series');
+      if (!sel) return;
+      const cards = dlCards();
+      window._dlCards = cards;
+      sel.innerHTML = '<option value="">— pick a series —</option>' + cards.map((m, i) =>
+        `<option value="" data-i="${i}">${escHtml(m.name || m.id)}</option>`).join('');
+      if (presetRepo) {
+        const idx = cards.findIndex(m => {
+          const hf = m.huggingface || {};
+          return [hf.repo].concat(hf.repos || []).filter(Boolean).includes(presetRepo);
+        });
+        if (idx >= 0) { sel.selectedIndex = idx + 1; onDlSeriesChange(sel); }
       }
-      return [...seen.entries()].map(([repo, name]) => ({ repo, name }));
     }
 
-    function hlMatch(text, q) {
-      if (!q) return text;
-      const i = text.toLowerCase().indexOf(q);
-      if (i < 0) return text;
-      return text.slice(0, i) +
-        '<span style="background:rgba(59,130,246,0.35);border-radius:2px;">' +
-        text.slice(i, i + q.length) + '</span>' + text.slice(i + q.length);
+    function dlSizeToken(s) {
+      const m = String(s || '').match(/(\d+(?:\.\d+)?)b/i);
+      return m ? m[1] : '';
     }
 
-    function onDlRepoInput() {
-      const box = document.getElementById('dl-repo-suggest');
-      if (!box) return;
-      const q = (document.getElementById('dl-repo').value || '').trim().toLowerCase();
-      const entries = dlRepoEntries().filter(e =>
-        !q || e.repo.toLowerCase().includes(q) || e.name.toLowerCase().includes(q));
-      box.innerHTML = entries.length
-        ? entries.map(e => `<div class="dl-sug-row" onmousedown="pickDlRepo('${String(e.repo).replace(/'/g, '')}')" style="padding:6px 10px;cursor:pointer;border-bottom:1px solid var(--border);font-size:12px;">
-            <span style="font-family:var(--mono);color:#93c5fd;">${hlMatch(escHtml(e.repo), q)}</span>
-            ${e.name ? `<span style="float:right;color:var(--muted);font-size:11px;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(e.name)}</span>` : ''}
-          </div>`).join('')
-        : '<div style="padding:8px 10px;color:var(--muted);font-size:12px;">No matching repo — type the slug (org/model) directly.</div>';
-      box.style.display = 'block';
-    }
-
-    function pickDlRepo(repo) {
-      document.getElementById('dl-repo').value = repo;
-      document.getElementById('dl-repo-suggest').style.display = 'none';
-      onDlRepoChange();
+    // Bundle companions for a main group within one repo browse result:
+    // the card-acceptable mmproj (single one, else size-token match,
+    // else BF16/F16/Q8_0) and the single recommended draft (prefer
+    // Q8_0, then BF16/F16, non-shared variant first).
+    function dlPickCompanions(files, main) {
+      const out = [];
+      const mm = files.filter(f => f.role === 'mmproj' && f.support === 'companion');
+      if (mm.length === 1) {
+        out.push(mm[0]);
+      } else if (mm.length > 1) {
+        const sz = dlSizeToken(main.name || main.id);
+        let pick = mm.find(f => sz && dlSizeToken(f.name || f.id) === sz);
+        if (!pick) for (const p of ['BF16', 'F16', 'Q8_0']) { pick = mm.find(f => String(f.quant || '').toUpperCase() === p); if (pick) break; }
+        out.push(pick || mm[0]);
+      }
+      for (const f of files) if (f.role === 'overlay' && f.support === 'companion') out.push(f);
+      const drafts = files.filter(f => f.role === 'draft' && f.support === 'companion');
+      if (drafts.length) {
+        const pref = ['Q8_0', 'BF16', 'F16', 'Q6_K', 'Q5_K', 'Q4_K', 'Q4_K_M'];
+        const rank = q => { const i = pref.indexOf(String(q || '').toUpperCase()); return i < 0 ? pref.length : i; };
+        drafts.sort((a, b) => (rank(a.quant) - rank(b.quant)) || ((/shared/i.test(a.name || '') ? 1 : 0) - (/shared/i.test(b.name || '') ? 1 : 0)));
+        out.push(drafts[0]);
+      }
+      return out;
     }
 
     function openDownloadModal(presetRepo) {
-      const inp = document.getElementById('dl-repo');
-      if (inp && presetRepo) { inp.value = presetRepo; onDlRepoChange(); }
-      window._dlBrowse = null;
-      document.getElementById('dl-browse-files').style.display = 'none';
-      document.getElementById('dl-selection-summary').style.display = 'none';
+      window._dlBundles = [];
+      window._dlCard = null;
+      const qi = document.getElementById('dl-quant');
+      if (qi) { qi.innerHTML = '<option value="">— pick a series first —</option>'; qi.disabled = true; }
+      const bi = document.getElementById('dl-bundle-info');
+      if (bi) { bi.style.display = 'none'; bi.textContent = ''; }
       document.getElementById('dl-modal').classList.add('open');
+      populateDlSeries(presetRepo);
       renderDownloadList();
       if (dlPollTimer) clearInterval(dlPollTimer);
       dlPollTimer = setInterval(renderDownloadList, 3000);
@@ -1855,106 +1877,83 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null; }
     }
 
-    function onDlRepoChange() {
-      const repo = (document.getElementById('dl-repo').value || '').trim();
-      const sub = document.getElementById('dl-subdir');
-      if (repo.includes('/') && (!sub.value || sub.dataset.auto === '1')) {
-        sub.value = repo.split('/')[1].toLowerCase();
-        sub.dataset.auto = '1';
-      }
-      window._dlBrowse = null;
-      document.getElementById('dl-browse-files').style.display = 'none';
-      document.getElementById('dl-selection-summary').style.display = 'none';
-    }
-
-    async function browseHfFiles() {
-      const repo = (document.getElementById('dl-repo').value || '').trim();
-      if (!repo.includes('/')) { showToast('Enter a valid HF repo slug (org/model)', true); return; }
-      const btn = document.getElementById('dl-browse-btn');
-      btn.disabled = true; btn.textContent = '⏳ Browsing...';
-      try {
-        const res = await fetch('/admin/hf/files?repo=' + encodeURIComponent(repo), { cache: 'no-store' });
-        const data = await res.json();
-        if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
-        window._dlBrowse = data;
-        const sub = document.getElementById('dl-subdir');
-        if (data.suggested_subdir && (!sub.value || sub.dataset.auto === '1')) {
-          sub.value = data.suggested_subdir; sub.dataset.auto = '1';
-        }
-        renderDlBrowseFiles();
-        showToast(`Browsed ${repo}: ${(data.files || []).length} groups`);
-      } catch (e) {
-        showToast('Browse failed: ' + e.message, true);
-      } finally {
-        btn.disabled = false; btn.textContent = '🔎 Browse Files';
-      }
-    }
-
-    function renderDlBrowseFiles() {
-      const box = document.getElementById('dl-browse-files');
-      const data = window._dlBrowse;
-      if (!data) { box.style.display = 'none'; return; }
-      const files = data.files || [];
-      if (!files.length) {
-        box.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:12px;">No downloadable files found in this repo.</div>';
-        box.style.display = 'block';
-        updateDlSelection();
+    async function onDlSeriesChange(sel) {
+      const opt = sel.selectedOptions && sel.selectedOptions[0];
+      const qsel = document.getElementById('dl-quant');
+      const info = document.getElementById('dl-bundle-info');
+      window._dlBundles = [];
+      window._dlCard = null;
+      info.style.display = 'none'; info.textContent = '';
+      if (!opt || opt.dataset.i === undefined) {
+        qsel.innerHTML = '<option value="">— pick a series first —</option>';
+        qsel.disabled = true;
         return;
       }
-      box.innerHTML = files.map((f, i) => {
-        const onDisk = f.on_disk ? '<span class="badge badge-green">on disk</span>' : '';
-        const full = f.full_repo ? '<span class="badge badge-amber">full repo</span>' : '';
-        return `<label style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--border);cursor:pointer;">
-          <input type="checkbox" class="dl-file-cb" data-idx="${i}" onchange="updateDlSelection()" ${f.on_disk ? '' : 'checked'} />
-          <span style="flex:1;font-size:12px;font-family:var(--mono);">${escHtml(f.name || f.id)}</span>
-          <span class="badge">${escHtml(f.quant || '?')}</span>
-          ${f.shards > 1 ? `<span class="badge">${f.shards} shards</span>` : ''}
-          <span class="badge badge-primary">${fmtBytes(f.size_bytes)}</span>
-          ${full}${onDisk}
-        </label>`;
-      }).join('');
-      box.style.display = 'block';
-      updateDlSelection();
-    }
-
-    function dlSelectedGroups() {
-      const data = window._dlBrowse;
-      if (!data) return [];
-      const out = [];
-      for (const cb of document.querySelectorAll('.dl-file-cb:checked')) {
-        const f = (data.files || [])[parseInt(cb.dataset.idx, 10)];
-        if (f) out.push(f);
+      const card = (window._dlCards || [])[parseInt(opt.dataset.i, 10)];
+      if (!card) return;
+      window._dlCard = card;
+      const hf = card.huggingface || {};
+      const repos = [...new Set([hf.repo].concat(hf.repos || []).filter(Boolean))];
+      qsel.disabled = true;
+      qsel.innerHTML = '<option value="">⏳ loading certified bundles…</option>';
+      const bundles = [];
+      for (const repo of repos) {
+        let data;
+        try {
+          const res = await fetch('/admin/hf/files?repo=' + encodeURIComponent(repo), { cache: 'no-store' });
+          data = await res.json();
+          if (!res.ok) continue;
+        } catch (_) { continue; }
+        const files = data.files || [];
+        let mains = files.filter(f => f.support === 'certified');
+        if (!mains.length && repo === repos[0]) mains = files.filter(f => f.support === 'supported');
+        for (const main of mains) {
+          if (main.full_repo) {
+            bundles.push({ repo, main, companions: [], total: main.size_bytes || 0 });
+            continue;
+          }
+          const comps = dlPickCompanions(files, main);
+          bundles.push({ repo, main, companions: comps, total: (main.size_bytes || 0) + comps.reduce((s, c) => s + (c.size_bytes || 0), 0) });
+        }
       }
-      return out;
+      window._dlBundles = bundles;
+      if (!bundles.length) {
+        qsel.innerHTML = '<option value="">No certified quant in registered repos</option>';
+        info.textContent = 'No certified bundle found: this series has no certified quant in its registered repos yet.';
+        info.style.display = 'block';
+        return;
+      }
+      qsel.innerHTML = bundles.map((b, i) => `<option value="${i}">${escHtml(b.main.quant || b.main.name)} · ${escHtml(b.repo)} · ${fmtBytes(b.total)}</option>`).join('');
+      qsel.disabled = false;
+      onDlQuantChange(qsel);
     }
 
-    function updateDlSelection() {
-      const sel = dlSelectedGroups();
-      const bytes = sel.reduce((s, f) => s + (f.size_bytes || 0), 0);
-      window._dlSelectedBytes = bytes;
-      const el = document.getElementById('dl-selection-summary');
-      el.textContent = sel.length
-        ? `Selected ${sel.length} group(s): ${fmtBytes(bytes)}${sel.some(f => f.full_repo) ? ' (full repo)' : ''}`
-        : '';
-      el.style.display = sel.length ? 'block' : 'none';
+    function onDlQuantChange(sel) {
+      const info = document.getElementById('dl-bundle-info');
+      const b = (window._dlBundles || [])[parseInt(sel.value, 10)];
+      if (!b) { info.style.display = 'none'; info.textContent = ''; return; }
+      const line = (tag, f) => `${tag} ${f.name || f.id} (${fmtBytes(f.size_bytes || 0)}${f.shards > 1 ? `, ${f.shards} shards` : ''})`;
+      const lines = [line('●', b.main)];
+      for (const c of b.companions) lines.push(line(c.role === 'mmproj' ? '+ mmproj' : `+ ${c.kind || 'draft'}`, c));
+      const sub = (window._dlCard && window._dlCard.default_subdir) || '';
+      lines.push(b.main.full_repo ? `Full-repo download · Total: ${fmtBytes(b.total)} → ${sub}` : `Total: ${fmtBytes(b.total)} → ${sub}`);
+      info.textContent = lines.join('\n');
+      info.style.display = 'block';
     }
 
     async function startDownload() {
-      const repo = (document.getElementById('dl-repo').value || '').trim();
-      if (!repo.includes('/')) { showToast('Enter a valid HF repo slug (org/model)', true); return; }
-      const sel = dlSelectedGroups();
-      // Full-repo downloads come from the Browse bundle group ("Full Safetensors
-      // Model ..."); there is no separate checkbox — selecting it sends full_repo.
-      const full = sel.some(f => f.full_repo);
-      if (!full && !sel.length) { showToast('Select at least one file group in Browse', true); return; }
+      const qsel = document.getElementById('dl-quant');
+      const b = (window._dlBundles || [])[parseInt(qsel.value, 10)];
+      if (!b) { showToast('Pick a series and a model + quant first', true); return; }
+      const full = !!b.main.full_repo;
       const body = {
-        repo,
-        target_subdir: (document.getElementById('dl-subdir').value || '').trim() || undefined,
+        repo: b.repo,
+        target_subdir: (window._dlCard && window._dlCard.default_subdir) || undefined,
         full_repo: full
       };
       if (!full) {
-        body.files = sel.flatMap(f => f.files || []);
-        body.total_bytes = window._dlSelectedBytes;
+        body.files = [...new Set([b.main, ...b.companions].flatMap(f => f.files || []))];
+        body.total_bytes = b.total;
       }
       const btn = document.getElementById('dl-start-btn');
       btn.disabled = true;
@@ -1967,9 +1966,6 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const data = await res.json();
         if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
         showToast(`Download started: ${data.id} → ${data.target_dir}`);
-        window._dlBrowse = null;
-        document.getElementById('dl-browse-files').style.display = 'none';
-        document.getElementById('dl-selection-summary').style.display = 'none';
         renderDownloadList();
       } catch (e) {
         showToast('Download failed: ' + e.message, true);
@@ -2318,7 +2314,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
     function renderMemoryBar() {
       const mem = stateModels.memory || {};
-      const totalMib = mem.host_total_mib || mem.device_total_mib || 126976;
+      const totalMib = mem.host_total_mib || mem.device_total_mib || 0;
       const availMib = mem.host_available_mib || mem.device_free_mib || 0;
       const rssMib = mem.process_rss_mib || 0;
 
@@ -2638,6 +2634,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
       filtered.forEach((m, idx) => {
         const isLoaded = m.sidecar ? loadedIds.has(m.id_suggestion) : (loadedPaths.has(m.path) || loadedIds.has(m.id_suggestion));
+        const loadingId = (stateModels.loading && stateModels.loading.active) ? stateModels.loading.id : '';
+        const isLoadingThis = loadingId !== '' && (loadingId === m.id_suggestion || loadingId === m.id);
         const dual = isDualCapable(m);
         const item = document.createElement('div');
         item.className = 'cat-item';
@@ -2671,6 +2669,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         badges.push(`<span class="badge">~${fmtGiB(m.estimated_resident_mib || m.size_mib)} VRAM</span>`);
         if (m.shards > 1) badges.push(`<span class="badge">${m.shards} shards</span>`);
         if (isLoaded) badges.push(`<span class="badge badge-green">LOADED</span>`);
+        if (isLoadingThis) badges.push(`<span class="badge badge-amber">LOADING</span>`);
         if (m.sidecar) {
           badges.push(`<span class="badge">sidecar :${m.default_port}</span>`);
           if (m.running) badges.push(`<span class="badge badge-green">RUNNING</span>`);
@@ -2679,7 +2678,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const isActionable = m.actionable !== false;
         const actionsHtml = !isActionable
           ? `<span class="badge" style="color:var(--muted);" title="Verified on C++ runtime; HTTP serving endpoint not wired yet">🧪 Runtime Only (No HTTP)</span>`
-          : m.sidecar
+          : isLoadingThis
+            ? `<button class="btn-sm btn-primary" disabled>⏳ Loading…</button>`
+            : m.sidecar
             ? (m.running
               ? `<button class="btn-sm" onclick="openLoadModal(${idx})">⚙ Configure</button>
                  <button class="btn-sm btn-danger" onclick="ejectModel(decodeURIComponent('${encodeURIComponent(m.id_suggestion)}'), false)">⏏ Eject</button>`
@@ -2753,9 +2754,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
 
     const KV_LABELS = {
-      q4: 'q4 K4V4 (Recommended)',
+      q4: 'q4 (K4V4)',
       q8: 'q8 (0.5-bit grid)',
-      k8v4: 'k8v4 (K8V4)',
+      k8v4: 'k8v4 K8V4 (Recommended)',
       k4v8: 'k4v8 (K4V8)',
       f16: 'fp16 (Full precision)'
     };
@@ -3017,7 +3018,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       document.getElementById('lm-path').value = m.path || '';
       populateCtxOptions(m, defaultCtxFor(m));
       document.getElementById('lm-sessions').value = '1';
-      populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : 'q4');
+      populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : 'k8v4');
 
       const devSel = document.getElementById('lm-device');
       if (m.sidecar) {
@@ -3390,7 +3391,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         path: m.path,
         context_length: (dev === 'npu' || isEnc) ? 0 : defaultCtxFor(m),
         sessions: 1,
-        kv_quant: isGpuChat ? (kvOpts.includes('q4') ? 'q4' : (kvOpts[0] || 'f16')) : 'f16',
+        kv_quant: isGpuChat ? (kvOpts.includes('k8v4') ? 'k8v4' : (kvOpts[0] || 'f16')) : 'f16',
         device: dev,
         npu_quant: dev === 'npu' ? 'q8' : '',
         speculative: useSpec ? m.suggested_speculative : 'off',

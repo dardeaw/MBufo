@@ -96,6 +96,11 @@ struct SidecarLaunchSpec {
 [[nodiscard]] const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept;
 [[nodiscard]] const SidecarLaunchSpec* FindSidecarSpec(
     std::string_view id) noexcept;
+/// True when the spec's model files are present on this host (flm home
+/// models dir for flm sidecars, model dirs/files for the rest). The admin
+/// catalog only lists available sidecars; a running sidecar is always
+/// listed regardless.
+[[nodiscard]] bool SidecarModelAvailable(const SidecarLaunchSpec& spec);
 
 /// Base URL of the running sidecar that should serve a request of `task`
 /// ("asr" | "tts" | "image_generation") for model name `requested` (may be
