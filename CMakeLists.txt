@@ -798,6 +798,10 @@ if (WIN32)
       COMMENT "mbufo: staging libopenblas.dll beside exe")
   endif()
   # Application icon shared by mbufo.exe and the tray launcher below.
+  # windres/rc depfiles do not track the .ico referenced from the .rc, so
+  # declare it explicitly or icon swaps silently keep the old image.
+  set_source_files_properties(tools/windows/mbufo.rc PROPERTIES
+    OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/windows/mbufo.ico)
   target_sources(mbufo PRIVATE tools/windows/mbufo.rc)
   # System-tray launcher (Sunshine-style): icon only, opens the Admin UI,
   # optionally spawns/stops mbufo.exe serve from mbufo-tray.ini.

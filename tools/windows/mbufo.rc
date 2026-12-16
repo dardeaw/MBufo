@@ -1,2 +1,3 @@
 // MBufo application icon (shared by mbufo.exe and mbufo-tray.exe).
+// Chibi bison-head mark on an amber gradient (tools/windows/mbufo.ico).
 101 ICON "mbufo.ico"
