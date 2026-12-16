@@ -2,10 +2,10 @@
 
 #include <curl/curl.h>
 #include <jpeglib.h>
-#include <netinet/in.h>
 #include <png.h>
-#include <sys/socket.h>
 #include <webp/decode.h>
+
+#include "src/core/platform/net.hpp"  // sockaddr_in/in6 + socket() per-platform
 
 #include <algorithm>
 #include <array>
@@ -537,8 +537,15 @@ std::vector<std::uint8_t> ReadImageUrl(std::string_view url,
         }
         if (!IsPublicImageAddress(ip))
           return CURL_SOCKET_BAD;
+#if defined(_WIN32)
+        // No SOCK_CLOEXEC on Windows; sockets are non-inheritable by
+        // default when created without inheritance flags.
+        return ::socket(endpoint->family, endpoint->socktype,
+                        endpoint->protocol);
+#else
         return ::socket(endpoint->family, endpoint->socktype | SOCK_CLOEXEC,
                         endpoint->protocol);
+#endif
       });
   struct Download {
     std::vector<std::uint8_t>& bytes;

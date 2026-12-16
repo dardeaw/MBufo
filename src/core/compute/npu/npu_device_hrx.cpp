@@ -89,7 +89,13 @@ std::unique_ptr<HrxSession> HrxSession::Open(int index, std::string* error) {
   // (a 24-layer encoder with device-side biases already nears it; a 4B decoder
   // or a DiT does not fit). Raise the limit before the runtime starts, because
   // HRX reads it once. A value the operator set wins.
+#if defined(_WIN32)
+  if (std::getenv("HRX_MEM_POOL_BYTES") == nullptr) {
+    _putenv_s("HRX_MEM_POOL_BYTES", "17179869184");
+  }
+#else
   ::setenv("HRX_MEM_POOL_BYTES", "17179869184", /*overwrite=*/0);
+#endif
   try {
     std::unique_ptr<HrxSession> s(new HrxSession(hrx::device(index), index));
     if (!s->Sync(error))
