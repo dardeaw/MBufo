@@ -607,12 +607,13 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
            impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
     }
     if (c.sandwich_norm) {
-      llama::kernels::RmsNorm(
+      llama::kernels::RmsNormAdd(
           impl.op_out, static_cast<const float*>(l.post_attention_norm.device),
-          impl.op_out, n, H, c.rms_eps, stream);
-    }
-    llama::kernels::ResidualAdd(impl.op_out, impl.hidden,
+          impl.hidden, n, H, c.rms_eps, stream);
+    } else {
+      llama::kernels::ResidualAdd(impl.op_out, impl.hidden,
                                 static_cast<std::size_t>(n) * H, stream);
+    }
 
     // --- FFN block (sandwich norm) ---
     llama::kernels::RmsNorm(impl.hidden,
@@ -648,12 +649,13 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
     Gemm(l.ffn_down, impl.ffn_act, impl.ffn_out, n, H, I, impl.x16, stream,
          impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
     if (c.sandwich_norm) {
-      llama::kernels::RmsNorm(impl.ffn_out,
-                              static_cast<const float*>(l.post_ffn_norm.device),
-                              impl.ffn_out, n, H, c.rms_eps, stream);
-    }
-    llama::kernels::ResidualAdd(impl.ffn_out, impl.hidden,
+      llama::kernels::RmsNormAdd(
+          impl.ffn_out, static_cast<const float*>(l.post_ffn_norm.device),
+          impl.hidden, n, H, c.rms_eps, stream);
+    } else {
+      llama::kernels::ResidualAdd(impl.ffn_out, impl.hidden,
                                 static_cast<std::size_t>(n) * H, stream);
+    }
   }
 
   // Head: final norm + tied embedding logits (last row only).
