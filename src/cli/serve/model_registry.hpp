@@ -24,7 +24,7 @@ namespace mbufo::server {
 /// its last in-flight request finishes: Remove() drops the registry's own
 /// reference immediately, and the GPU memory follows the last shared_ptr.
 struct LoadedModelConfig {
-  std::string kv_cache_quant{"q4"};
+  std::string kv_cache_quant{"k8v4"};
   std::string speculative{"off"};
   std::string draft_model_path;
   std::string vision_model_path;

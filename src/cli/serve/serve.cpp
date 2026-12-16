@@ -1703,7 +1703,7 @@ int RunServe(std::span<const char* const> args) {
     llm_parser.AddOption(
         "", "--kv-quant", "MODE",
         "KV cache precision: f16 | q8 | q4 (K4V4) | k8v4 | "
-        "k4v8 (default: k4v8). q4/k8v4/k4v8 ride the blocked-Q8 "
+        "k4v8 (default: k8v4). q4/k8v4/k4v8 ride the blocked-Q8 "
         "codec with packed 4-bit key/value grids "
         "(process-global via MBUFO_KV_Q4/V4)",
         "Model", &kv_cache_quant);

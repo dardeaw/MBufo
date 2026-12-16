@@ -275,7 +275,10 @@ void AppendMessageSignature(const tokenization::ChatMessage& message,
 }
 
 void CollapseConsecutiveRepeatedHistory(
-    std::vector<tokenization::ChatMessage>* messages) {
+    std::vector<tokenization::ChatMessage>* messages,
+    bool* tail_loop_detected) {
+  if (tail_loop_detected != nullptr)
+    *tail_loop_detected = false;
   auto& history = *messages;
   if (history.size() < 2)
     return;
@@ -328,6 +331,8 @@ void CollapseConsecutiveRepeatedHistory(
     }
     if (end - begin >= 2) {
       const bool at_end = end == units.size();
+      if (at_end && tail_loop_detected != nullptr)
+        *tail_loop_detected = true;
       const std::size_t removed =
           at_end ? (end - begin - 2) : (end - begin - 1);
       if (removed > 0) {
@@ -338,6 +343,12 @@ void CollapseConsecutiveRepeatedHistory(
           keep[u] = 0;
         }
         append_note(begin, removed);
+        if (at_end) {
+          history[units[end - 1].end - 1].content +=
+              "\n[Server loop guard: this exact action already repeated; "
+              "do not repeat it again -- use a different command/tool or "
+              "answer directly.]";
+        }
       }
       begin = end;
       continue;
@@ -364,6 +375,8 @@ void CollapseConsecutiveRepeatedHistory(
       const std::size_t cycles = (segment_end - begin) / 2;
       std::size_t keep_from = segment_end;
       if (at_end && cycles >= 2) {
+        if (tail_loop_detected != nullptr)
+          *tail_loop_detected = true;
         keep_from = segment_end - (partial ? 1 : 2);
       } else if (partial) {
         keep_from = segment_end - 1;
@@ -876,8 +889,10 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     }
     output->chat.messages.push_back(std::move(message));
   }
+  bool tail_loop_detected = false;
   if (RepeatedHistoryDedupEnabled()) {
-    CollapseConsecutiveRepeatedHistory(&output->chat.messages);
+    CollapseConsecutiveRepeatedHistory(&output->chat.messages,
+                                       &tail_loop_detected);
   }
 
   if (auto error = ParseToolControls(body, output))
@@ -971,6 +986,15 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
           &parsed_sampling)) {
     return Error(400, "Bad Request", sampling_error->message,
                  sampling_error->code.c_str());
+  }
+  if (tail_loop_detected && parsed_sampling.temperature > 0.0F) {
+    // Only relax sampling for this turn when a repetition loop is active at
+    // the tail of history; normal turns keep the model preset untouched.
+    parsed_sampling.temperature = std::max(parsed_sampling.temperature, 0.85F);
+    parsed_sampling.top_p = std::max(parsed_sampling.top_p, 0.95F);
+    if (parsed_sampling.top_k > 0) {
+      parsed_sampling.top_k = std::max(parsed_sampling.top_k, 40);
+    }
   }
   output->sampling = parsed_sampling;
   output->logprobs_count = parsed_sampling.logprobs;
