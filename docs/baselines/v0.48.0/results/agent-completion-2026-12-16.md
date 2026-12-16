@@ -40,14 +40,25 @@ matching the organ design rule (never invent what an organ did not return).
    vectors (small inputs) or compute pair scores server-side. This is the
    one organ whose current output contract cannot complete its own task
    class.
-3. **Stale tool list (fixed in source, not yet deployed)**: the running
-   :8742 process lists all organs regardless of loaded state (the
+3. **Stale tool list (fixed, deployed same day)**: the :8742 process at
+   measurement time listed all organs regardless of loaded state (the
    pre-fix `_list_tools` only checked the admin switch). In B the agent
    therefore discovered unavailability by calling, not by omission.
-   `mbufo-mcp` source now lists only loaded capabilities and emits
+   `mbufo-mcp` now lists only loaded capabilities and emits
    `notifications/tools/list_changed` on snapshot change
-   (`tests/test_list_changed.py`); redeploy + rerun B to measure the
-   difference at the list layer.
+   (`tests/test_list_changed.py`); verified live after restart — empty
+   backend lists only `mbufo_status`, loaded organs appear.
+4. **embed return contract (fixed, deployed same day)**: `mbufo_embed`
+   used to return only a confirmation, so no agent could rank pairs from
+   it. It now computes all-pairs cosine in the text summary (and
+   `structuredContent.rankedPairs`). Note the model's own ranking puts
+   (1,2) "dog/rug ~ feline/carpet" (0.549) above (0,2) — the experiment's
+   expected pair was the harness's guess, not ground truth.
+5. **speak retry loop (fixed, deployed same day)**: Base voice models
+   reject preset-voice calls with a raw 400 naming `reference_audio`;
+   the agent retried blindly 8 times. The organ now translates that 400
+   into an actionable hint (supply `reference_audio_path` +
+   `reference_text`, or check `mbufo_status` voices).
 
 Raw per-task transcripts: `/tmp/agent_completion_results.json` (this run).
 Re-running after the :8742 redeploy will supersede the B column.
