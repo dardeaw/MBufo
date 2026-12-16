@@ -703,16 +703,6 @@ add_executable(mbufo
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
   src/cli/serve/runners/runner_common.cpp
-  src/cli/serve/runners/qwen_runner.cpp
-  src/cli/serve/runners/deepseek_runner.cpp
-  src/cli/serve/runners/deepseek41_runner.cpp
-  src/cli/serve/runners/flash_next_runner.cpp
-  src/cli/serve/runners/gptoss_runner.cpp
-  src/cli/serve/runners/laguna_runner.cpp
-  src/cli/serve/runners/inkling_runner.cpp
-  src/cli/serve/runners/llama_runner.cpp
-  src/cli/serve/runners/glimmer_runner.cpp
-  src/cli/serve/runners/gemma4_runner.cpp
   src/cli/serve/encoder_runners.cpp
   src/cli/serve/model_registry.cpp
   src/cli/serve/model_admin_api.cpp
@@ -729,6 +719,20 @@ target_compile_definitions(mbufo PRIVATE
   MBUFO_H3_INSTALLED_SOURCE_MANIFEST="${CMAKE_INSTALL_PREFIX}/share/mbufo/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json")
 
 if (ENGINE_ENABLE_HIP)
+  # HIP text runners: their factories are declared only under
+  # ENGINE_ENABLE_HIP in runners.hpp, and the TUs include HIP headers
+  # unconditionally — HIP-off (Windows NPU-only) builds skip them.
+  target_sources(mbufo PRIVATE
+    src/cli/serve/runners/qwen_runner.cpp
+    src/cli/serve/runners/deepseek_runner.cpp
+    src/cli/serve/runners/deepseek41_runner.cpp
+    src/cli/serve/runners/flash_next_runner.cpp
+    src/cli/serve/runners/gptoss_runner.cpp
+    src/cli/serve/runners/laguna_runner.cpp
+    src/cli/serve/runners/inkling_runner.cpp
+    src/cli/serve/runners/llama_runner.cpp
+    src/cli/serve/runners/glimmer_runner.cpp
+    src/cli/serve/runners/gemma4_runner.cpp)
   target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_yue2_hip)
 endif()
 target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr)
