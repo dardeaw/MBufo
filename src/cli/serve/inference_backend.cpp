@@ -1187,7 +1187,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         reader->GetMetadataUint64("qwen35.embedding_length")
             .value_or(reader->GetMetadataUint64("qwen35moe.embedding_length")
                           .value_or(0));
-    if (qwen_embed_len == 5120 || qwen_embed_len == 2048) {
+    if (qwen_embed_len == 5120 || qwen_embed_len == 2048 ||
+        qwen_embed_len == 2560) {
       vision = models::qwen::vision::Encoder::Open(
           model_path, vision_model_path,
           static_cast<std::uint32_t>(qwen_embed_len));

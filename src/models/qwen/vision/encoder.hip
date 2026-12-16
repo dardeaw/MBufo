@@ -135,6 +135,7 @@ __global__ void Patchify(const std::uint8_t* pixels, Bf16* patches,
       0.5F);
 }
 
+template<unsigned kHidden>
 __global__ void PatchPosition(float* hidden, const float* bias,
                               const float* positions, unsigned grid_height,
                               unsigned grid_width, unsigned count) {
@@ -219,6 +220,7 @@ __global__ void Activate(const float* input, const float* bias, Bf16* output,
   output[i] = Bf16(gelu);
 }
 
+template<unsigned kHidden, unsigned kHeadDim>
 __global__ void QkvRope(const float* input, const float* bias, Bf16* q, Bf16* k,
                         Bf16* v, unsigned count, unsigned grid_width) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -256,7 +258,7 @@ __global__ void QkvRope(const float* input, const float* bias, Bf16* q, Bf16* k,
 
 // Keep bounded rows in registers through normalization. Larger rows retain
 // the streaming path; caching them would spill and reread private memory.
-template<unsigned kValues>
+template<unsigned kValues, float kScale>
 __global__ void Softmax(const float* scores, Bf16* probabilities,
                         unsigned length) {
   const unsigned row = blockIdx.x;
@@ -269,14 +271,14 @@ __global__ void Softmax(const float* scores, Bf16* probabilities,
       const unsigned i = threadIdx.x + j * kThreads;
       values[j] =
           i < length
-              ? Round(Round(scores[row * length + i]) * 0.1178511301977579F)
+              ? Round(Round(scores[row * length + i]) * kScale)
               : -INFINITY;
       maximum = fmaxf(maximum, values[j]);
     }
   } else {
     for (unsigned i = threadIdx.x; i < length; i += kThreads) {
       maximum = fmaxf(maximum, Round(Round(scores[row * length + i]) *
-                                     0.1178511301977579F));
+                                     kScale));
     }
   }
   reduce[threadIdx.x] = maximum;
@@ -304,7 +306,7 @@ __global__ void Softmax(const float* scores, Bf16* probabilities,
     }
   } else {
     for (unsigned i = threadIdx.x; i < length; i += kThreads)
-      sum += expf(Round(Round(scores[row * length + i]) * 0.1178511301977579F) -
+      sum += expf(Round(Round(scores[row * length + i]) * kScale) -
                   maximum);
   }
   reduce[threadIdx.x] = sum;
@@ -325,13 +327,14 @@ __global__ void Softmax(const float* scores, Bf16* probabilities,
   } else {
     for (unsigned i = threadIdx.x; i < length; i += kThreads) {
       probabilities[row * length + i] = Bf16(
-          expf(Round(Round(scores[row * length + i]) * 0.1178511301977579F) -
+          expf(Round(Round(scores[row * length + i]) * kScale) -
                maximum) *
           inverse);
     }
   }
 }
 
+template<unsigned kHidden, unsigned kHeadDim>
 __global__ void AttentionRows(const float* input, Bf16* output, unsigned begin,
                               unsigned rows) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -375,6 +378,7 @@ __device__ __forceinline__ WmmaFragment LoadWmma8Zero(const std::uint16_t* x) {
   return value.f;
 }
 
+template<unsigned kHidden, unsigned kHeadDim, unsigned kFragments, float kScale2>
 __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
                                    const std::uint16_t* __restrict__ keys,
                                    const std::uint16_t* __restrict__ values,
@@ -382,8 +386,8 @@ __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
                                    unsigned count) {
 #if defined(__HIP_DEVICE_COMPILE__)
   __shared__ union {
-    std::uint16_t key[32][88];
-    std::uint16_t value[80][36];
+    std::uint16_t key[32][kHeadDim + 16];
+    std::uint16_t value[kHeadDim + 16][36];
   } staging;
 
   const unsigned tid = threadIdx.x;
@@ -397,17 +401,17 @@ __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
   keys += head_offset;
   values += head_offset;
 
-  WmmaFragment q_frag[5]{};
+  WmmaFragment q_frag[kFragments]{};
   const unsigned qr = first_query + lane % 16;
   if (qr < count) {
     const auto* qp = queries + std::size_t(qr) * kHeadDim;
 #pragma unroll
-    for (int d = 0; d < 4; ++d)
+    for (int d = 0; d + 1 < kFragments; ++d)
       q_frag[d] = LoadWmma16(qp + d * 16);
-    q_frag[4] = LoadWmma8Zero(qp + 64);
+    q_frag[kFragments - 1] = LoadWmma8Zero(qp + (kFragments - 1) * 16);
   }
 
-  WmmaAccumulator result[5]{};
+  WmmaAccumulator result[kFragments]{};
   float maximum = -INFINITY;
   float sum = 0.0F;
 
@@ -421,12 +425,12 @@ __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
                     keys + std::size_t(base + kr) * kHeadDim + kd)
               : uint4{0, 0, 0, 0};
     }
-    staging.key[tid / 8][72 + (tid % 8)] = 0;
+    staging.key[tid / 8][kHeadDim + (tid % 8)] = 0;
     __syncthreads();
 
     WmmaAccumulator scores[2]{};
 #pragma unroll
-    for (int d = 0; d < 5; ++d) {
+    for (int d = 0; d < kFragments; ++d) {
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         const WmmaFragment k_frag =
@@ -451,7 +455,7 @@ __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
       for (int e = 0; e < 8; ++e)
         staging.value[vd + e][vk] = elems[e];
     }
-    staging.value[72 + (tid / 32)][tid % 32] = 0;
+    staging.value[kHeadDim + (tid / 32)][tid % 32] = 0;
 
     if (base + 32 > count) {
 #pragma unroll
@@ -468,7 +472,7 @@ __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         // log2(e) / sqrt(72) for base-2 online softmax.
-        scores[half][i] *= 0.1700232325781962F;
+        scores[half][i] *= kScale2;
         next = fmaxf(next, scores[half][i]);
       }
     }
@@ -499,7 +503,7 @@ __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
     maximum = next;
 
 #pragma unroll
-    for (int d = 0; d < 5; ++d)
+    for (int d = 0; d < kFragments; ++d)
       result[d] *= correction;
 
     __syncthreads();
@@ -508,7 +512,7 @@ __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
     for (int half = 0; half < 2; ++half) {
       const WmmaFragment p_frag = probability_fragments[half];
 #pragma unroll
-      for (int d = 0; d < 5; ++d) {
+      for (int d = 0; d < kFragments; ++d) {
         const WmmaFragment v_frag =
             LoadWmma16(staging.value[d * 16 + lane % 16] + half * 16);
         result[d] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
@@ -523,7 +527,7 @@ __global__ void FlashAttentionWmma(const std::uint16_t* __restrict__ queries,
     const float inv = __builtin_amdgcn_rcpf(sum);
     auto* out = output + std::size_t(row) * kHidden + head * kHeadDim;
 #pragma unroll
-    for (int d = 0; d < 5; ++d) {
+    for (int d = 0; d < kFragments; ++d) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const unsigned dim = d * 16 + 2 * i + lane / 16;
@@ -542,8 +546,21 @@ std::uint16_t ToBf16(float value) {
 }  // namespace
 
 struct Encoder::Impl {
+  // One validated configuration per supported checkpoint family. Anything
+  // outside this whitelist is rejected at load, never approximated.
+  struct Config {
+    unsigned blocks;
+    unsigned hidden;
+    unsigned head_dim;
+    unsigned ffn;
+    unsigned image_size;
+  };
+  static constexpr Config kQwen38{27, kHidden, kHeadDim, kFfn, 768};
+  static constexpr Config kQwen35{24, 1024, 64, 4096, 768};
+
   std::unique_ptr<core::GgufReader> reader;
   std::uint32_t output_width;
+  Config cfg;
   std::string identity;
   std::once_flag identity_once;
   std::atomic<std::size_t> resident_bytes{0};
@@ -567,12 +584,30 @@ struct Encoder::Impl {
     };
     expect("clip.vision.projection_dim", width);
     expect("clip.vision.patch_size", 16);
-    expect("clip.vision.embedding_length", kHidden);
-    expect("clip.vision.feed_forward_length", kFfn);
-    expect("clip.vision.block_count", 27);
-    expect("clip.vision.attention.head_count", kHeads);
+    // Architecture whitelist: Qwen3.8 (27L) or Qwen3.5 (24L). Both share the
+    // operator graph; only dimensions differ.
+    cfg = [&]() -> Config {
+      const auto blocks = reader->GetMetadataUint64("clip.vision.block_count");
+      const auto hidden = reader->GetMetadataUint64(
+          "clip.vision.embedding_length");
+      const auto ffn = reader->GetMetadataUint64(
+          "clip.vision.feed_forward_length");
+      const auto heads = reader->GetMetadataUint64(
+          "clip.vision.attention.head_count");
+      const auto size = reader->GetMetadataUint64("clip.vision.image_size");
+      if (blocks == kQwen38.blocks && hidden == kQwen38.hidden &&
+          ffn == kQwen38.ffn && heads == kHeads && size == kQwen38.image_size &&
+          (width == 5120 || width == 2560 || width == 2048))
+        return kQwen38;
+      if (blocks == kQwen35.blocks && hidden == kQwen35.hidden &&
+          ffn == kQwen35.ffn && heads == kHeads && size == kQwen35.image_size &&
+          width == 2560)
+        return kQwen35;
+      throw std::invalid_argument(
+          "unsupported Qwen vision architecture (block_count/embedding/"
+          "feed_forward/heads/image_size/projection_dim)");
+    }();
     expect("clip.vision.spatial_merge_size", 2);
-    expect("clip.vision.image_size", 768);
     if ((width != 5120 && width != 2560 && width != 2048) ||
         reader->GetMetadataString("general.architecture") != "clip" ||
         reader->GetMetadataString("general.type") != "mmproj" ||
@@ -597,11 +632,11 @@ struct Encoder::Impl {
         deepstack_value
             ? std::get_if<std::vector<std::uint64_t>>(&deepstack_value->value)
             : nullptr;
-    if (!deepstack || deepstack->size() != 27 ||
+    if (!deepstack || deepstack->size() != cfg.blocks ||
         std::any_of(deepstack->begin(), deepstack->end(),
                     [](auto enabled) { return enabled != 0; })) {
       throw std::invalid_argument(
-          "Qwen3.8 vision requires a final-layer-only merger");
+          "Qwen vision requires a final-layer-only merger");
     }
     if (reader->GetMetadataString("clip.projector_type") != "qwen3vl_merger") {
       throw std::invalid_argument("unsupported Qwen vision projector");
@@ -628,33 +663,36 @@ struct Encoder::Impl {
       if (!mapped)
         throw std::invalid_argument("truncated Qwen vision tensor: " + name);
     };
-    for (unsigned layer = 0; layer < 27; ++layer) {
+    const unsigned merge_hidden = cfg.hidden * 4;
+    for (unsigned layer = 0; layer < cfg.blocks; ++layer) {
       const auto prefix = "v.blk." + std::to_string(layer) + ".";
       for (const auto* norm : {"ln1", "ln2"}) {
-        require(prefix + norm + ".weight", {kHidden}, core::GgmlType::kF32);
-        require(prefix + norm + ".bias", {kHidden}, core::GgmlType::kF32);
+        require(prefix + norm + ".weight", {cfg.hidden}, core::GgmlType::kF32);
+        require(prefix + norm + ".bias", {cfg.hidden}, core::GgmlType::kF32);
       }
       for (const auto& [name, in, out] :
-           std::array{std::tuple{"attn_qkv", kHidden, 3 * kHidden},
-                      std::tuple{"attn_out", kHidden, kHidden},
-                      std::tuple{"ffn_up", kHidden, kFfn},
-                      std::tuple{"ffn_down", kFfn, kHidden}}) {
+           std::array{std::tuple{"attn_qkv", cfg.hidden, 3 * cfg.hidden},
+                      std::tuple{"attn_out", cfg.hidden, cfg.hidden},
+                      std::tuple{"ffn_up", cfg.hidden, cfg.ffn},
+                      std::tuple{"ffn_down", cfg.ffn, cfg.hidden}}) {
         require(prefix + name + ".weight", {in, out}, core::GgmlType::kBF16);
         require(prefix + name + ".bias", {out}, core::GgmlType::kF32);
       }
     }
-    require("v.patch_embd.weight", {16, 16, 3, kHidden}, core::GgmlType::kF32);
-    require("v.patch_embd.weight.1", {16, 16, 3, kHidden},
+    require("v.patch_embd.weight", {16, 16, 3, cfg.hidden}, core::GgmlType::kF32);
+    require("v.patch_embd.weight.1", {16, 16, 3, cfg.hidden},
             core::GgmlType::kF32);
-    require("v.patch_embd.bias", {kHidden}, core::GgmlType::kF32);
-    require("v.position_embd.weight", {kHidden, 2304}, core::GgmlType::kF32);
-    require("v.post_ln.weight", {kHidden}, core::GgmlType::kF32);
-    require("v.post_ln.bias", {kHidden}, core::GgmlType::kF32);
-    require("mm.0.weight", {kMergeHidden, kMergeHidden}, core::GgmlType::kBF16);
-    require("mm.0.bias", {kMergeHidden}, core::GgmlType::kF32);
-    require("mm.2.weight", {kMergeHidden, width}, core::GgmlType::kBF16);
+    require("v.patch_embd.bias", {cfg.hidden}, core::GgmlType::kF32);
+    require("v.position_embd.weight", {cfg.hidden, 2304}, core::GgmlType::kF32);
+    require("v.post_ln.weight", {cfg.hidden}, core::GgmlType::kF32);
+    require("v.post_ln.bias", {cfg.hidden}, core::GgmlType::kF32);
+    require("mm.0.weight", {merge_hidden, merge_hidden}, core::GgmlType::kBF16);
+    require("mm.0.bias", {merge_hidden}, core::GgmlType::kF32);
+    require("mm.2.weight", {merge_hidden, width}, core::GgmlType::kBF16);
     require("mm.2.bias", {width}, core::GgmlType::kF32);
-    if (reader->GetTensorCount() != 334) {
+    // Per block: 2 norms x 2 + qkv/out/up/down x (weight+bias) = 12 tensors;
+    // plus patch(3) + position(1) + post_ln(2) + merger(4) = 10.
+    if (reader->GetTensorCount() != cfg.blocks * 12 + 10) {
       throw std::invalid_argument(
           "unexpected tensors in Qwen vision projector");
     }
@@ -701,8 +739,8 @@ struct Encoder::Impl {
         reader->FindTensor("v.patch_embd.weight")->data);
     const auto* second = static_cast<const float*>(
         reader->FindTensor("v.patch_embd.weight.1")->data);
-    std::vector<std::uint16_t> patch(kHidden * kPatchDim);
-    for (unsigned h = 0; h < kHidden; ++h) {
+    std::vector<std::uint16_t> patch(cfg.hidden * kPatchDim);
+    for (unsigned h = 0; h < cfg.hidden; ++h) {
       for (unsigned c = 0; c < 3; ++c) {
         for (unsigned t = 0; t < 2; ++t) {
           for (unsigned p = 0; p < 256; ++p) {
@@ -736,6 +774,188 @@ struct Encoder::Impl {
                             &beta, output, HIP_R_32F, out, HIPBLAS_COMPUTE_32F,
                             HIPBLAS_GEMM_DEFAULT));
   }
+
+  // Encode body instantiated per validated architecture. Dimension
+  // template parameters shadow the file-scope Qwen3.8 constants so the
+  // two supported configurations share one implementation.
+  template<unsigned kHidden, unsigned kHeads, unsigned kHeadDim,
+           unsigned kFfn, unsigned kBlocks, float kScale, float kScale2>
+  std::shared_ptr<const Encoder::Embedding> EncodeRuns(
+      const core::Image& image, const Encoder::Observer& observer,
+      const Encoder::CancellationCheck& is_cancelled) {
+    constexpr unsigned kFragments = (kHeadDim + 15) / 16;
+    constexpr unsigned kMergeHidden = kHidden * 4;
+
+  const auto check_cancelled = [&] {
+    if (is_cancelled && is_cancelled())
+      throw std::runtime_error("vision encoding cancelled");
+  };
+  check_cancelled();
+  if (image.width == 0 || image.height == 0 || image.width % 32 != 0 ||
+      image.height % 32 != 0 ||
+      std::uint64_t{image.width} * image.height > 16777216 ||
+      image.pixels.size() != std::size_t{image.width} * image.height * 3) {
+    throw std::invalid_argument("vision encoder requires a resized RGB32 grid");
+  }
+  this->Upload();
+  const auto stream = this->stream;
+  const unsigned count = (image.width / 16) * (image.height / 16);
+  const unsigned merged = count / 4;
+  Allocation pixels(image.pixels.size());
+  Allocation hidden(std::size_t{count} * kHidden * sizeof(float));
+  Allocation work(std::size_t{count} * std::max(kFfn, 3 * kHidden) *
+                  sizeof(float));
+  Allocation normalized(std::size_t{count} * std::max(kFfn, kPatchDim) *
+                        sizeof(Bf16));
+  Allocation qkv(std::size_t{3} * count * kHidden * sizeof(Bf16));
+  Allocation attention(std::size_t{count} * kHidden * sizeof(Bf16));
+  // Smaller attention tiles reduce scratch traffic for the 4096-patch
+  // shape while preserving its BLAS reductions. Ragged tails require
+  // their existing GEMM shapes to preserve rounding.
+  const unsigned tile = std::min(count, count == 4096 ? 64U : 128U);
+  Allocation scores(std::size_t{kHeads} * tile * count * sizeof(float));
+  Allocation probabilities(std::size_t{kHeads} * tile * count * sizeof(Bf16));
+  Allocation output_tile(std::size_t{tile} * kHidden * sizeof(float));
+  {
+    // The input image can outlive encoding as part of a cached prompt.
+    // Do not leave its pageable vector in ROCr's implicit SVM copy cache.
+    PinnedUpload upload(stream, image.pixels.size());
+    upload.Copy(pixels.data, image.pixels.data(), image.pixels.size());
+  }
+  Patchify<<<(count * kPatchDim + kThreads - 1) / kThreads, kThreads, 0,
+             stream>>>(pixels.As<std::uint8_t>(), normalized.As<Bf16>(),
+                       image.width, image.width / 16, count);
+  this->Gemm("patch", normalized.As<Bf16>(), hidden.As<float>(), count,
+              kHidden, kPatchDim);
+  PatchPosition<kHidden><<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
+                  stream>>>(hidden.As<float>(),
+                            this->FloatWeight("v.patch_embd.bias"),
+                            this->FloatWeight("v.position_embd.weight"),
+                            image.height / 16, image.width / 16, count);
+  const auto observe = [&](const std::string& stage, const float* data,
+                           std::size_t size) {
+    if (!observer)
+      return;
+    std::vector<float> copy(size);
+    Check(hipMemcpyAsync(copy.data(), data, size * sizeof(float),
+                         hipMemcpyDeviceToHost, stream));
+    Check(hipStreamSynchronize(stream));
+    observer(stage, copy);
+  };
+  observe("patch", hidden.As<float>(), std::size_t{count} * kHidden);
+  for (unsigned layer = 0; layer < kBlocks; ++layer) {
+    check_cancelled();
+    const auto prefix = "v.blk." + std::to_string(layer) + ".";
+    LayerNorm<<<count, kThreads, 0, stream>>>(
+        hidden.As<float>(), normalized.As<Bf16>(),
+        this->FloatWeight(prefix + "ln1.weight"),
+        this->FloatWeight(prefix + "ln1.bias"), kHidden);
+    this->Gemm(prefix + "attn_qkv.weight", normalized.As<Bf16>(),
+                work.As<float>(), count, 3 * kHidden, kHidden);
+    auto* q = qkv.As<Bf16>();
+    auto* k = q + count * kHidden;
+    auto* v = k + count * kHidden;
+    QkvRope<kHidden, kHeadDim><<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
+              stream>>>(work.As<float>(),
+                        this->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
+                        count, image.width / 16);
+    if (true) {
+      FlashAttentionWmma<kHidden, kHeadDim, kFragments, kScale2><<<dim3((count + 127) / 128, kHeads), kThreads, 0,
+                           stream>>>(
+          reinterpret_cast<const std::uint16_t*>(q),
+          reinterpret_cast<const std::uint16_t*>(k),
+          reinterpret_cast<const std::uint16_t*>(v),
+          attention.As<Bf16>(), count);
+    } else {
+    for (unsigned begin = 0; begin < count; begin += tile) {
+      check_cancelled();
+      const unsigned rows = std::min(tile, count - begin);
+      constexpr float zero = 0, one = 1;
+      CheckBlas(hipblasGemmStridedBatchedEx(
+          this->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, count, rows, kHeadDim, &one,
+          k, HIP_R_16BF, kHeadDim, count * kHeadDim, q + begin * kHeadDim,
+          HIP_R_16BF, kHeadDim, count * kHeadDim, &zero, scores.data, HIP_R_32F,
+          count, rows * count, kHeads, HIPBLAS_COMPUTE_32F,
+          HIPBLAS_GEMM_DEFAULT));
+      if (count <= 1024)
+        Softmax<4, kScale><<<kHeads * rows, kThreads, 0, stream>>>(
+            scores.As<float>(), probabilities.As<Bf16>(), count);
+      else if (count <= 2048)
+        Softmax<8, kScale><<<kHeads * rows, kThreads, 0, stream>>>(
+            scores.As<float>(), probabilities.As<Bf16>(), count);
+      else if (count <= 4096)
+        Softmax<16, kScale><<<kHeads * rows, kThreads, 0, stream>>>(
+            scores.As<float>(), probabilities.As<Bf16>(), count);
+      else if (count <= 8192)
+        Softmax<32, kScale><<<kHeads * rows, kThreads, 0, stream>>>(
+            scores.As<float>(), probabilities.As<Bf16>(), count);
+      else
+        Softmax<0, kScale><<<kHeads * rows, kThreads, 0, stream>>>(
+            scores.As<float>(), probabilities.As<Bf16>(), count);
+      CheckBlas(hipblasGemmStridedBatchedEx(
+          this->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, kHeadDim, rows, count, &one,
+          v, HIP_R_16BF, kHeadDim, count * kHeadDim, probabilities.data,
+          HIP_R_16BF, count, rows * count, &zero, output_tile.data, HIP_R_32F,
+          kHeadDim, rows * kHeadDim, kHeads, HIPBLAS_COMPUTE_32F,
+          HIPBLAS_GEMM_DEFAULT));
+      AttentionRows<kHidden, kHeadDim><<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0,
+                      stream>>>(output_tile.As<float>(), attention.As<Bf16>(),
+                                begin, rows);
+    }
+    }
+    this->Gemm(prefix + "attn_out.weight", attention.As<Bf16>(),
+                work.As<float>(), count, kHidden, kHidden);
+    BiasResidual<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
+                   stream>>>(hidden.As<float>(), work.As<float>(),
+                             this->FloatWeight(prefix + "attn_out.bias"),
+                             count * kHidden, kHidden);
+    LayerNorm<<<count, kThreads, 0, stream>>>(
+        hidden.As<float>(), normalized.As<Bf16>(),
+        this->FloatWeight(prefix + "ln2.weight"),
+        this->FloatWeight(prefix + "ln2.bias"), kHidden);
+    this->Gemm(prefix + "ffn_up.weight", normalized.As<Bf16>(),
+                work.As<float>(), count, kFfn, kHidden);
+    Activate<<<(count * kFfn + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        work.As<float>(), this->FloatWeight(prefix + "ffn_up.bias"),
+        normalized.As<Bf16>(), count * kFfn, kFfn, true);
+    this->Gemm(prefix + "ffn_down.weight", normalized.As<Bf16>(),
+                work.As<float>(), count, kHidden, kFfn);
+    BiasResidual<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
+                   stream>>>(hidden.As<float>(), work.As<float>(),
+                             this->FloatWeight(prefix + "ffn_down.bias"),
+                             count * kHidden, kHidden);
+    observe("layer" + std::to_string(layer), hidden.As<float>(),
+            std::size_t{count} * kHidden);
+  }
+  LayerNorm<<<count, kThreads, 0, stream>>>(
+      hidden.As<float>(), normalized.As<Bf16>(),
+      this->FloatWeight("v.post_ln.weight"),
+      this->FloatWeight("v.post_ln.bias"), kHidden);
+  this->Gemm("mm.0.weight", normalized.As<Bf16>(), work.As<float>(), merged,
+              kMergeHidden, kMergeHidden);
+  Activate<<<(merged * kMergeHidden + kThreads - 1) / kThreads, kThreads, 0,
+             stream>>>(work.As<float>(), this->FloatWeight("mm.0.bias"),
+                       normalized.As<Bf16>(), merged * kMergeHidden,
+                       kMergeHidden, false);
+  auto embedding = std::shared_ptr<Encoder::Embedding>(new Encoder::Embedding);
+  embedding->rows_ = merged;
+  embedding->width_ = this->output_width;
+  Check(hipMalloc(&embedding->data_,
+                  std::size_t{merged} * embedding->width_ * sizeof(float)));
+  this->Gemm("mm.2.weight", normalized.As<Bf16>(), embedding->data_, merged,
+              embedding->width_, kMergeHidden);
+  Finish<<<(merged * embedding->width_ + kThreads - 1) / kThreads, kThreads, 0,
+           stream>>>(embedding->data_, this->FloatWeight("mm.2.bias"),
+                     merged * embedding->width_, embedding->width_);
+  Check(hipGetLastError());
+  Check(hipStreamSynchronize(stream));
+  check_cancelled();
+  observe("embedding", embedding->data_,
+          std::size_t{merged} * embedding->width_);
+  return embedding;
+
+  }
+
 };
 
 Encoder::Encoder(const std::filesystem::path& path, std::uint32_t width)
@@ -795,172 +1015,20 @@ Encoder::Embedding::~Embedding() {
 std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     const core::Image& image, const Observer& observer,
     const CancellationCheck& is_cancelled) {
-  const auto check_cancelled = [&] {
-    if (is_cancelled && is_cancelled())
-      throw std::runtime_error("vision encoding cancelled");
-  };
-  check_cancelled();
-  if (image.width == 0 || image.height == 0 || image.width % 32 != 0 ||
-      image.height % 32 != 0 ||
-      std::uint64_t{image.width} * image.height > 16777216 ||
-      image.pixels.size() != std::size_t{image.width} * image.height * 3) {
-    throw std::invalid_argument("vision encoder requires a resized RGB32 grid");
+  // Scale literals are the historical Qwen3.8 values (bit-exact); the
+  // Qwen3.5 pair is log2(e)/sqrt(64) and 1/sqrt(64) rounded to float32.
+  switch (impl_->cfg.blocks) {
+    case 27:
+      return impl_->EncodeRuns<kHidden, kHeads, kHeadDim, kFfn, 27,
+                               0.1178511301977579F, 0.1700232325781962F>(
+          image, observer, is_cancelled);
+    case 24:
+      return impl_->EncodeRuns<1024, 16, 64, 4096, 24, 0.125F,
+                               0.1803368777036667F>(image, observer,
+                                                     is_cancelled);
+    default:
+      throw std::invalid_argument("unsupported Qwen vision architecture");
   }
-  impl_->Upload();
-  const auto stream = impl_->stream;
-  const unsigned count = (image.width / 16) * (image.height / 16);
-  const unsigned merged = count / 4;
-  Allocation pixels(image.pixels.size());
-  Allocation hidden(std::size_t{count} * kHidden * sizeof(float));
-  Allocation work(std::size_t{count} * std::max(kFfn, 3 * kHidden) *
-                  sizeof(float));
-  Allocation normalized(std::size_t{count} * std::max(kFfn, kPatchDim) *
-                        sizeof(Bf16));
-  Allocation qkv(std::size_t{3} * count * kHidden * sizeof(Bf16));
-  Allocation attention(std::size_t{count} * kHidden * sizeof(Bf16));
-  // Smaller attention tiles reduce scratch traffic for the 4096-patch
-  // shape while preserving its BLAS reductions. Ragged tails require
-  // their existing GEMM shapes to preserve rounding.
-  const unsigned tile = std::min(count, count == 4096 ? 64U : 128U);
-  Allocation scores(std::size_t{kHeads} * tile * count * sizeof(float));
-  Allocation probabilities(std::size_t{kHeads} * tile * count * sizeof(Bf16));
-  Allocation output_tile(std::size_t{tile} * kHidden * sizeof(float));
-  {
-    // The input image can outlive encoding as part of a cached prompt.
-    // Do not leave its pageable vector in ROCr's implicit SVM copy cache.
-    PinnedUpload upload(stream, image.pixels.size());
-    upload.Copy(pixels.data, image.pixels.data(), image.pixels.size());
-  }
-  Patchify<<<(count * kPatchDim + kThreads - 1) / kThreads, kThreads, 0,
-             stream>>>(pixels.As<std::uint8_t>(), normalized.As<Bf16>(),
-                       image.width, image.width / 16, count);
-  impl_->Gemm("patch", normalized.As<Bf16>(), hidden.As<float>(), count,
-              kHidden, kPatchDim);
-  PatchPosition<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-                  stream>>>(hidden.As<float>(),
-                            impl_->FloatWeight("v.patch_embd.bias"),
-                            impl_->FloatWeight("v.position_embd.weight"),
-                            image.height / 16, image.width / 16, count);
-  const auto observe = [&](const std::string& stage, const float* data,
-                           std::size_t size) {
-    if (!observer)
-      return;
-    std::vector<float> copy(size);
-    Check(hipMemcpyAsync(copy.data(), data, size * sizeof(float),
-                         hipMemcpyDeviceToHost, stream));
-    Check(hipStreamSynchronize(stream));
-    observer(stage, copy);
-  };
-  observe("patch", hidden.As<float>(), std::size_t{count} * kHidden);
-  for (unsigned layer = 0; layer < 27; ++layer) {
-    check_cancelled();
-    const auto prefix = "v.blk." + std::to_string(layer) + ".";
-    LayerNorm<<<count, kThreads, 0, stream>>>(
-        hidden.As<float>(), normalized.As<Bf16>(),
-        impl_->FloatWeight(prefix + "ln1.weight"),
-        impl_->FloatWeight(prefix + "ln1.bias"), kHidden);
-    impl_->Gemm(prefix + "attn_qkv.weight", normalized.As<Bf16>(),
-                work.As<float>(), count, 3 * kHidden, kHidden);
-    auto* q = qkv.As<Bf16>();
-    auto* k = q + count * kHidden;
-    auto* v = k + count * kHidden;
-    QkvRope<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-              stream>>>(work.As<float>(),
-                        impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
-                        count, image.width / 16);
-    if (true) {
-      FlashAttentionWmma<<<dim3((count + 127) / 128, kHeads), kThreads, 0,
-                           stream>>>(
-          reinterpret_cast<const std::uint16_t*>(q),
-          reinterpret_cast<const std::uint16_t*>(k),
-          reinterpret_cast<const std::uint16_t*>(v),
-          attention.As<Bf16>(), count);
-    } else {
-    for (unsigned begin = 0; begin < count; begin += tile) {
-      check_cancelled();
-      const unsigned rows = std::min(tile, count - begin);
-      constexpr float zero = 0, one = 1;
-      CheckBlas(hipblasGemmStridedBatchedEx(
-          impl_->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, count, rows, kHeadDim, &one,
-          k, HIP_R_16BF, kHeadDim, count * kHeadDim, q + begin * kHeadDim,
-          HIP_R_16BF, kHeadDim, count * kHeadDim, &zero, scores.data, HIP_R_32F,
-          count, rows * count, kHeads, HIPBLAS_COMPUTE_32F,
-          HIPBLAS_GEMM_DEFAULT));
-      if (count <= 1024)
-        Softmax<4><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      else if (count <= 2048)
-        Softmax<8><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      else if (count <= 4096)
-        Softmax<16><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      else if (count <= 8192)
-        Softmax<32><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      else
-        Softmax<0><<<kHeads * rows, kThreads, 0, stream>>>(
-            scores.As<float>(), probabilities.As<Bf16>(), count);
-      CheckBlas(hipblasGemmStridedBatchedEx(
-          impl_->blas, HIPBLAS_OP_N, HIPBLAS_OP_N, kHeadDim, rows, count, &one,
-          v, HIP_R_16BF, kHeadDim, count * kHeadDim, probabilities.data,
-          HIP_R_16BF, count, rows * count, &zero, output_tile.data, HIP_R_32F,
-          kHeadDim, rows * kHeadDim, kHeads, HIPBLAS_COMPUTE_32F,
-          HIPBLAS_GEMM_DEFAULT));
-      AttentionRows<<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-                      stream>>>(output_tile.As<float>(), attention.As<Bf16>(),
-                                begin, rows);
-    }
-    }
-    impl_->Gemm(prefix + "attn_out.weight", attention.As<Bf16>(),
-                work.As<float>(), count, kHidden, kHidden);
-    BiasResidual<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-                   stream>>>(hidden.As<float>(), work.As<float>(),
-                             impl_->FloatWeight(prefix + "attn_out.bias"),
-                             count * kHidden, kHidden);
-    LayerNorm<<<count, kThreads, 0, stream>>>(
-        hidden.As<float>(), normalized.As<Bf16>(),
-        impl_->FloatWeight(prefix + "ln2.weight"),
-        impl_->FloatWeight(prefix + "ln2.bias"), kHidden);
-    impl_->Gemm(prefix + "ffn_up.weight", normalized.As<Bf16>(),
-                work.As<float>(), count, kFfn, kHidden);
-    Activate<<<(count * kFfn + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        work.As<float>(), impl_->FloatWeight(prefix + "ffn_up.bias"),
-        normalized.As<Bf16>(), count * kFfn, kFfn, true);
-    impl_->Gemm(prefix + "ffn_down.weight", normalized.As<Bf16>(),
-                work.As<float>(), count, kHidden, kFfn);
-    BiasResidual<<<(count * kHidden + kThreads - 1) / kThreads, kThreads, 0,
-                   stream>>>(hidden.As<float>(), work.As<float>(),
-                             impl_->FloatWeight(prefix + "ffn_down.bias"),
-                             count * kHidden, kHidden);
-    observe("layer" + std::to_string(layer), hidden.As<float>(),
-            std::size_t{count} * kHidden);
-  }
-  LayerNorm<<<count, kThreads, 0, stream>>>(
-      hidden.As<float>(), normalized.As<Bf16>(),
-      impl_->FloatWeight("v.post_ln.weight"),
-      impl_->FloatWeight("v.post_ln.bias"), kHidden);
-  impl_->Gemm("mm.0.weight", normalized.As<Bf16>(), work.As<float>(), merged,
-              kMergeHidden, kMergeHidden);
-  Activate<<<(merged * kMergeHidden + kThreads - 1) / kThreads, kThreads, 0,
-             stream>>>(work.As<float>(), impl_->FloatWeight("mm.0.bias"),
-                       normalized.As<Bf16>(), merged * kMergeHidden,
-                       kMergeHidden, false);
-  auto embedding = std::shared_ptr<Embedding>(new Embedding);
-  embedding->rows_ = merged;
-  embedding->width_ = impl_->output_width;
-  Check(hipMalloc(&embedding->data_,
-                  std::size_t{merged} * embedding->width_ * sizeof(float)));
-  impl_->Gemm("mm.2.weight", normalized.As<Bf16>(), embedding->data_, merged,
-              embedding->width_, kMergeHidden);
-  Finish<<<(merged * embedding->width_ + kThreads - 1) / kThreads, kThreads, 0,
-           stream>>>(embedding->data_, impl_->FloatWeight("mm.2.bias"),
-                     merged * embedding->width_, embedding->width_);
-  Check(hipGetLastError());
-  Check(hipStreamSynchronize(stream));
-  check_cancelled();
-  observe("embedding", embedding->data_,
-          std::size_t{merged} * embedding->width_);
-  return embedding;
 }
+
 }  // namespace mbufo::models::qwen::vision
