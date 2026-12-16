@@ -3,6 +3,26 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.0.0 (2026-12-16) - unified release: Windows HIP/NPU port + perf line merge
+
+### ✨ New features
+- **LFM3-VL-2B GPU runtime** (`feat(lfm3)`): HIP GGUF text+vision engine with serve runner, HF-to-GGUF converter (text + mmproj); ships as BF16/F16 (~3527 pp / ~36 tg) or Q8_0 (~5214 pp / ~89 tg measured token-identical generation). Gated-conv prefill parallelized (+19% pp) and narrow Q8 prequant decode wired at all projection sites (+6-7% tg).
+- **Qwen3.5-4B GPU vision**: encoder templatized for the 24L/1024 ViT alongside Qwen3.8 (mmproj BF16, 676 MB); verified chart reading and regression smoke on Qwen3.8-27B.
+- **Fused llama.cpp tensor naming** (`attn_qkv_gate`, `ssm_beta_alpha`): binder slices fused rows, so current llama.cpp-converted Qwen3.5 files (incl. MTP `block_count=33`) load and generate correctly; row order verified against HF safetensors.
+- **Inkling2 DFlash2 drafter port**: incoai 5-layer DFlash2 behind the existing DraftBlock contract (fc-mixed context injection, dynamic-conv layers, exact top-64 + codebook selector walk), verified against a Python dequant reference; serve acceptance at DSpark parity (~40-45%, coding 33.4 vs DSpark 36.3 tok/s, prose 37.1 vs 36.0). Catalogs/README presets corrected.
+- **DS41 sidecar tools**: expert-tails packer and histogram generator ported to `tools/models/deepseek41flash/`; real histogram generated and deployed (histogram-only; tails measured net-negative on this host and are not enabled).
+- **Windows HIP + NPU port** (merged from fork main v0.50.0/v0.51.0): `windows-hip` preset (GNU clang frontend; clang-cl path measured ~100x slower), `windows-npu` supported configuration, platform leaves (fs/pages/sockets), MSVC HIP compile across the tree, Kraken Point (gfx1152) verified end-to-end; Linux auto-detects Kraken and defaults HIP on.
+
+### 🐛 Bug fixes
+- **F16 decode garble (Qwen family)**: `QuantWarpBlockDot` had no kF16 case - F16 weights fell into the sub-16 default and returned zero projections in decode while prefill (dequant+BLAS) stayed correct, so token 1 was right and everything after garbled. Central kF16 case + dense F32/BF16 cases + `qk==0` row-pointer guard in both quant_ops mirrors. Decode FFN scratch aliasing fixed (gate/up spans were aliased to the activation buffer, corrupting the F16 SwiGLU branch).
+- MOSS-Image production launch: hybrid TE in the NPU decoder, parameterized VAE decoder, `MossDitNpu` Q8/Q4 quant modes, ImageJob API for all image backends; sidecar live in production config.
+- DS41: whole-prefix VMM grant fixes the gfx1151 driver rejection of lone-segment `hipMemSetAccess`; interval/total log units were ms/token, not reads/token (labels corrected).
+
+### ✅ Verification
+- Linux (.55, Strix Halo gfx1151): Qwen3.5-4B pp512 ~2635 / tg128 ~61 vs llama.cpp 1832/60; LFM3-VL-2B Q8_0 pp512 ~5214 / tg128 ~89 vs llama.cpp 5894/102; F16 generation coherent under bench, prompt and serve.
+- Windows (Kraken Point): per v0.50.0/v0.51.0 notes.
+
+
 ## v0.51.0 (2026-12-16) - Windows HIP builds, Kraken Linux HIP default, NPU vision smoke
 
 ### ✨ New features
