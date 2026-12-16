@@ -648,27 +648,33 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
     llama::kernels::RmsNorm(impl.hidden,
                             static_cast<const float*>(l.ffn_norm.device),
                             impl.normed, n, H, c.rms_eps, stream);
-    // Decode (n==1, both Q8_0): fused gated prequant kernel evaluates
-    // silu(gate)*up in one launch (same dot order as gate/up GEMVs +
-    // SiluMul; the has_gate core was validated against the trio).
+    // Decode (n==1, both Q8_0): one triple GEMV over gate+up shares the
+    // prequantized activation and one launch; per-row math identical to
+    // two separate GemvDecode calls. The dummy third leg (r2=1) rewrites
+    // ffn_gate[0] with the identical gate-row-0 value - deterministic.
     bool fused_ffn = false;
     if (n == 1 && l.ffn_gate.type == core::GgmlType::kQ8_0 &&
         l.ffn_up.type == core::GgmlType::kQ8_0 &&
         impl.preq != nullptr &&
         impl.preq_bytes >=
             core::compute::gemm::NarrowQ80PrequantBytes(1, H)) {
-      fused_ffn = core::compute::gemm::LaunchNarrowQ80GatedPrequant(
-          l.ffn_up.device, l.ffn_gate.device, impl.normed, impl.ffn_act, H,
-          I, impl.preq, impl.preq_bytes, stream);
+      if (core::compute::gemm::PrequantizeQ8_1(impl.normed, impl.preq, 1, H, stream) == 0 &&
+          core::compute::gemm::LaunchNarrowQ80TripleDecode(
+              l.ffn_gate.device, l.ffn_up.device, l.ffn_gate.device,
+              impl.preq, impl.ffn_gate, impl.ffn_up, impl.ffn_gate,
+              H, I, I, 1, 1, core::compute::gemm::NarrowQ80PrequantStrideBlocks(H),
+              stream)) {
+        fused_ffn = true;
+      }
     }
     if (!fused_ffn) {
       Gemm(l.ffn_gate, impl.normed, impl.ffn_gate, n, I, H, impl.x16, stream,
            impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
       Gemm(l.ffn_up, impl.normed, impl.ffn_up, n, I, H, impl.x16, stream,
            impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
-      llama::kernels::SiluMul(impl.ffn_gate, impl.ffn_up, impl.ffn_act,
-                              static_cast<std::size_t>(n) * I, stream);
     }
+    llama::kernels::SiluMul(impl.ffn_gate, impl.ffn_up, impl.ffn_act,
+                            static_cast<std::size_t>(n) * I, stream);
     Gemm(l.ffn_down, impl.ffn_act, impl.ffn_out, n, H, I, impl.x16, stream,
          impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
     if (c.sandwich_norm) {
