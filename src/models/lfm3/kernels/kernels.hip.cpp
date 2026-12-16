@@ -296,10 +296,15 @@ __global__ void __launch_bounds__(128) AttentionWindowGroupedKernel(
   const std::uint32_t pos = start_pos + t;
   const std::uint32_t kv_begin = (window == 0 || pos + 1 <= window)
                                      ? 0u : (pos + 1 - window);
-  const float* qrow = q + (static_cast<std::size_t>(t) * heads + h) * d;
   float qf[4];
+  if (t < n_tokens) {
+    const float* qrow = q + (static_cast<std::size_t>(t) * heads + h) * d;
 #pragma unroll
-  for (std::uint32_t u = 0; u < dpl; ++u) qf[u] = qrow[lane * dpl + u];
+    for (std::uint32_t u = 0; u < dpl; ++u) qf[u] = qrow[lane * dpl + u];
+  } else {
+#pragma unroll
+    for (std::uint32_t u = 0; u < dpl; ++u) qf[u] = 0.0f;
+  }
   float m = -1e30f;
   float l = 0.0f;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
@@ -352,7 +357,8 @@ __global__ void __launch_bounds__(128) AttentionWindowGroupedKernel(
   }
   if (t < n_tokens) {
     float* orow = out + (static_cast<std::size_t>(t) * heads + h) * d;
-    const float inv = 1.0f / l;
+    const float lf = __shfl_sync(0xffffffffull, l, 0);
+    const float inv = 1.0f / lf;
     const std::uint32_t e0 = lane * dpl;
     if (dpl > 0) orow[e0 + 0] = acc0 * inv;
     if (dpl > 1) orow[e0 + 1] = acc1 * inv;

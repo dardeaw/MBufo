@@ -728,9 +728,16 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
                error_msg, "ids alloc"))
       return false;
   }
+  // The token slot is read by the Embed kernel inside ForwardSpan;
+  // the whole span must finish before the slot is overwritten by the
+  // next Evaluate. The synchronous hipMemcpy only orders the copy
+  // itself, not the prior span's kernels queued ahead of it, so wait
+  // for the legacy stream to drain first.
+  (void)hipStreamSynchronize(nullptr);
   (void)hipMemcpy(impl.token_slot, &token, sizeof(token),
                   hipMemcpyHostToDevice);
   const bool ok = ForwardSpan(impl.token_slot, 1, impl.length, error_msg);
+  (void)hipStreamSynchronize(nullptr);
   if (!ok)
     return false;
   impl.history.push_back(token);
