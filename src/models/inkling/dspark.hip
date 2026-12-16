@@ -1143,9 +1143,10 @@ void DsparkGemm(const MatT& w, const float* x, __half* x16, __half* wdq,
                                   stream)) {
     return;
   }
-  if (n == 1 && gemm::GemvDecode(w.ptr, static_cast<int>(w.type), x, y, n, m, k,
-                                 preq, preq_bytes,
-                                 stream) == ::mbufo::core::quant::Status::kOk) {
+  if ((n == 1 || (n <= 8U && w.type != core::GgmlType::kQ8_0)) &&
+      gemm::GemvDecode(w.ptr, static_cast<int>(w.type), x, y, n, m, k,
+                       preq, preq_bytes,
+                       stream) == ::mbufo::core::quant::Status::kOk) {
     return;
   }
   gemm::ConvertF32ToF16(x, x16, static_cast<std::size_t>(n) * k, stream);
@@ -1172,6 +1173,11 @@ bool DsparkSession::CaptureContext(
     // Stage concatenated features host-side (4 layers per token), then run
     // fc in <=512-row chunks through the shared prefill GEMM path.
     im.h_feats.resize(static_cast<std::size_t>(n_tokens) * 4ULL * H);
+    // NOTE: the staging copies must wait for stream_ work: a hipMemcpy on
+    // the legacy default stream only synchronizes with *blocking* streams,
+    // and im.stream is created non-blocking — without this wait the reads
+    // race the capture writes and stage zeros/stale rows.
+    WaitStream(im.stream);
     hipError_t elem_err = hipSuccess;
     for (std::uint32_t t = 0; t < n_tokens; ++t) {
       for (std::uint32_t l = 0; l < DsparkModel::kNumTargetLayers; ++l) {
@@ -1274,6 +1280,7 @@ bool DsparkSession::CaptureContext(
   return true;
 }
 
+
 bool DsparkSession::DraftBlock(std::int32_t anchor_token,
                                std::uint32_t anchor_pos, std::uint32_t n_draft,
                                const TensorRef& target_token_embd,
@@ -1329,6 +1336,9 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
       }
       return false;
     }
+    // Upstream Embed: x = rms(emb)*token_embd_norm (a second rms then
+    // applies layer-0 attn_norm into h). A single norm here leaves the
+    // residual stream at the wrong scale for every DFlash2 layer.
     kernels::RmsNormGamma(im0.d2_x, tok_norm, im0.d2_x, 1U, H, mi.rms_eps,
                           im0.stream);
     if (n_draft > 0) {
@@ -1444,8 +1454,10 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
           (l == 4U ? mi.output_norm : mi.d2_layers[l + 1U].attn_norm), im0.d2_h,
           mi.rms_eps, H);
     }
-    kernels::RmsNormGamma(im0.d2_x, mi.output_norm, im0.d2_h, n_blk, H,
-                          mi.rms_eps, im0.stream);
+    // Last layer's ConvAddNorm already wrote rms_norm(x)*output_norm into
+    // d2_h (upstream: the final head/selector rows are exactly those rows).
+    // Do NOT norm again: a second rms_norm(output_norm-rows) destroys the
+    // logits scale the head expects.
     const void* out_dev = target_output.device != nullptr ? target_output.device
                                                           : target_output.data;
     const std::uint32_t vocab = im0.vocab_rows;
@@ -1553,10 +1565,10 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
             mn8[j] = scp[j + 4U] & 63U;
           }
           for (std::uint32_t j = 4U; j < 8U; ++j) {
-            sc8[j] = static_cast<std::uint8_t>((scp[j] & 0x0FU) |
+            sc8[j] = static_cast<std::uint8_t>((scp[j + 4U] & 0x0FU) |
                                                ((scp[j - 4U] >> 6U) << 4U));
-            mn8[j] = static_cast<std::uint8_t>((scp[j] >> 4U) |
-                                               ((scp[j - 4U] >> 6U) << 4U));
+            mn8[j] = static_cast<std::uint8_t>((scp[j + 4U] >> 4U) |
+                                               ((scp[j] >> 6U) << 4U));
           }
           for (std::uint32_t k = 0; k < 4U; ++k) {
             const float d1 = df * static_cast<float>(sc8[2U * k]);

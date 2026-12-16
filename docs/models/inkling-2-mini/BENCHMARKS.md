@@ -57,10 +57,22 @@ Notes:
 `--speculative dflash2 --dflash-model Inkling-2-Mini-DFlash2-Q4_K_M.gguf`
 (sha256 cdc7f89e..., upstream gufo-org/Inkling-2-Mini-DFlash2-GGUF).
 Same DraftBlock contract as DSpark; serve with
-`--speculative dflash2`. Measured locally (h6-lbf16-UD-Q4_K_M):
-pp512 ~1300 tok/s (unchanged), tg128 29.5 tok/s — slower than AR
-(32.3) because acceptance is ~0 with the current draft-side
-numerics (F32 GEMM path + host selector gather). The target verifies
-every token exactly, so output correctness is unaffected; treat
-DFlash2 as available-but-not-yet-faster until acceptance is
-diagnosed with the upstream kernel test.
+`--speculative dflash2`. Measured locally (h6-lbf16-UD-Q4_K_M, serve, greedy, 128 tokens,
+2026-12-16 after the selector/staging fixes below):
+
+| Mode | Coding draft/acc | Coding tok/s | Prose draft/acc | Prose tok/s |
+| --- | --- | --- | --- | --- |
+| AR | — | 32.5 | — | 32.5 |
+| DSpark (Q8_0) | 157 / 67 (43%) | 36.3 | 160 / 66 (41%) | 36.0 |
+| DFlash2 (Q4_K_M) | 114 / 46 (40%) | 33.4 | 158 / 71 (45%) | 37.1 |
+
+DFlash2 is correct and competitive with DSpark (prose slightly
+ahead, coding slightly behind; within noise of one run each). The
+target verifies every token exactly, so draft numerics never affect
+output correctness. Three port bugs were found and fixed against a
+Python dequant reference (per-layer cos > 0.9999): a Q4_K scale
+unpack index error in the codebook gather, a double output_norm on
+the head rows, and a missing stream wait before the host-side
+feature staging copies (legacy-default-stream hipMemcpy does not
+synchronize with the non-blocking capture stream, so the drafter
+ctx was built from zeros). Prefill is unchanged (~1300 tok/s pp512).
