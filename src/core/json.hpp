@@ -45,9 +45,9 @@ public:
   Value(long long v) : type_(Type::kNumber), num_(static_cast<double>(v)) {}
   Value(unsigned long long v)
       : type_(Type::kNumber), num_(static_cast<double>(v)) {}
-#if SIZE_MAX != ULLONG_MAX
-  // Distinct type only on LP64; on LLP64 (Windows) size_t aliases
-  // unsigned long long and the overload above already covers it.
+#if !defined(_WIN32)
+  // Distinct type on LP64; on LLP64 (Windows) size_t IS unsigned long
+  // long, and the overload above already covers it (duplicate otherwise).
   Value(std::size_t v) : type_(Type::kNumber), num_(static_cast<double>(v)) {}
 #endif
   Value(const char* v) : type_(Type::kString), str_(v) {}
