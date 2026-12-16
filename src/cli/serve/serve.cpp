@@ -135,6 +135,13 @@ extern "C" void ReportFatalSignal(int number) {
       digits[length++] = reversed[--count];
     }
   }
+#if defined(_WIN32)
+  (void)_write(2, kPrefix, sizeof(kPrefix) - 1);
+  (void)_write(2, digits, length);
+  (void)_write(2, "\n", 1);
+  (void)std::signal(number, SIG_DFL);
+  (void)std::raise(number);
+#else
   (void)::write(STDERR_FILENO, kPrefix, sizeof(kPrefix) - 1);
   (void)::write(STDERR_FILENO, digits, length);
   (void)::write(STDERR_FILENO, "\n", 1);
@@ -145,9 +152,17 @@ extern "C" void ReportFatalSignal(int number) {
   (void)::sigemptyset(&restore.sa_mask);
   (void)::sigaction(number, &restore, nullptr);
   (void)::raise(number);
+#endif
 }
 
 void InstallFatalSignalReporter() {
+#if defined(_WIN32)
+  // No SIGBUS (or SA_RESETHAND) on Windows; std::signal coverage is
+  // best-effort there — a hard fault still terminates via the OS handler.
+  for (const int number : {SIGABRT, SIGSEGV, SIGILL, SIGFPE}) {
+    (void)std::signal(number, ReportFatalSignal);
+  }
+#else
   struct sigaction action{};
   action.sa_handler = ReportFatalSignal;
   (void)::sigemptyset(&action.sa_mask);
@@ -155,6 +170,7 @@ void InstallFatalSignalReporter() {
   for (const int number : {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE}) {
     (void)::sigaction(number, &action, nullptr);
   }
+#endif
 }
 
 // Installs a terminate handler that names the reason before the process dies.
@@ -2011,15 +2027,25 @@ int RunServe(std::span<const char* const> args) {
         kv_cache_quant == "k4v8") {
       const bool key4 = kv_cache_quant != "k8v4";
       const bool val4 = kv_cache_quant != "k4v8";
+#if defined(_WIN32)
+      _putenv_s("MBUFO_KV_Q4", key4 ? "1" : "0");
+      _putenv_s("MBUFO_KV_V4", val4 ? "1" : "0");
+#else
       ::setenv("MBUFO_KV_Q4", key4 ? "1" : "0", 1);
       ::setenv("MBUFO_KV_V4", val4 ? "1" : "0", 1);
+#endif
       kv_cache_quant = "q8";
     } else if ((llm_parser.WasSupplied("--kv-quant") ||
                 startup_kv_overridden) &&
                kv_cache_quant == "q8") {
       // An explicit q8 wins over any inherited 4-bit grid env vars.
+#if defined(_WIN32)
+      _putenv_s("MBUFO_KV_Q4", "0");
+      _putenv_s("MBUFO_KV_V4", "0");
+#else
       ::setenv("MBUFO_KV_Q4", "0", 1);
       ::setenv("MBUFO_KV_V4", "0", 1);
+#endif
     }
     if (speculative_config.backend == server::TextSpeculativeBackend::kDFlash &&
         (dflash_model_path.empty() || min_draft_tokens != 1)) {
@@ -2230,8 +2256,13 @@ int RunServe(std::span<const char* const> args) {
           // the CLI flag after startup); the load itself still proceeds.
           const bool key4 = spec_kv != "k8v4";
           const bool val4 = spec_kv != "k4v8";
+#if defined(_WIN32)
+          _putenv_s("MBUFO_KV_Q4", key4 ? "1" : "0");
+          _putenv_s("MBUFO_KV_V4", val4 ? "1" : "0");
+#else
           ::setenv("MBUFO_KV_Q4", key4 ? "1" : "0", 1);
           ::setenv("MBUFO_KV_V4", val4 ? "1" : "0", 1);
+#endif
           spec_kv = "q8";
         }
         // NOTE: unlike --kv-quant q8 on the command line, a per-model "q8" here
