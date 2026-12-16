@@ -1393,6 +1393,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                               const QuantWeightMatrix& W, float* C,
                               const float* bias, double* npu_ms_accum,
                               std::string* error) {
+  std::fprintf(stderr, "[dbg] Gemm M=%zu N=%zu K=%zu cpu_w=%p\n", M, W.N, W.K,
+               static_cast<void*>(W.cpu_w_nk.get()));
   if (!ready_ || session_ == nullptr) {
     if (error != nullptr)
       *error = "NpuQuantGemmEngine not initialized";
@@ -1671,6 +1673,9 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
       }
       if (x4)
         flush4();
+      std::fprintf(stderr, "[dbg] RunKernelChain steps=%zu first=%s\n",
+                   steps.size(),
+                   steps.empty() ? "-" : steps[0].first.c_str());
       return session_->RunKernelChain(steps, error);
     };
 

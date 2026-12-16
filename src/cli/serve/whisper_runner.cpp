@@ -109,11 +109,15 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path, std
       std::vector<float> win(kWindow, 0.0F);
       std::copy(samples.begin() + std::ptrdiff_t(off), samples.begin() + std::ptrdiff_t(off + n), win.begin());
       t0 = std::chrono::steady_clock::now();
+      std::fprintf(stderr, "[dbg] mel start\n");
       const auto mel = q::ComputeLogMelFeatures(win);
+      std::fprintf(stderr, "[dbg] mel done frames=%zu\n", mel.values.size());
       res->timings.feature_extraction_ms += Ms(t0);
       t0 = std::chrono::steady_clock::now();
       std::vector<float> enc;
+      std::fprintf(stderr, "[dbg] encode start\n");
       if (!st->encoder.Encode(mel.values, &enc, err)) return false;
+      std::fprintf(stderr, "[dbg] encode done out=%zu\n", enc.size());
       res->timings.audio_encoder_ms += Ms(t0);
       {
         const auto& pe = st->encoder.prof;
