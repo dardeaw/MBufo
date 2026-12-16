@@ -43,6 +43,15 @@ namespace eng = mbufo::core::npu::engine;
 using mbufo::models::qwen3_asr::tokenization::BpeTokenizer;
 using mbufo::models::qwen3_asr::tokenization::TokenId;
 
+// LFM3-VL vision weights (full definition further below, before
+// RunVlmInference).
+struct Lfm3VisionWeights;
+bool LoadLfm3Vision(npu::NpuQuantGemmEngine* engine, const fs::path& model_dir,
+                    Lfm3VisionWeights* w, std::string* error);
+bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
+                   const mbufo::core::Image& img, std::vector<float>* features,
+                   std::size_t* token_count, std::string* error);
+
 struct ModelSpec {
   enum class Kind {
     kPpOcr,
@@ -50,6 +59,7 @@ struct ModelSpec {
     kInternVl,
     kQwen3Vl,
     kQwen35,
+    kLfm3Vl,
     kSiglip,
   };
   std::string id;
@@ -58,7 +68,8 @@ struct ModelSpec {
   std::string capability;
   Kind kind;
   std::string primary_dir;
-  std::string secondary_dir;  // rec_dir for PP-OCR, or vision graph_dir for VLMs
+  std::string
+      secondary_dir;  // rec_dir for PP-OCR, or vision graph_dir for VLMs
   std::size_t resident_mib;
   std::string note;
   int image_size{448};
@@ -98,7 +109,8 @@ std::vector<ModelSpec> BuildSpecs() {
           ppocr_base + "/ppocrv5_server_det",
           ppocr_base + "/ppocrv5_server_rec",
           250,
-          "PaddleOCR v5 text detection + recognition (graph.json + safetensors)",
+          "PaddleOCR v5 text detection + recognition (graph.json + "
+          "safetensors)",
           960,
       },
       {
@@ -150,6 +162,19 @@ std::vector<ModelSpec> BuildSpecs() {
           448,
       },
       {
+          "lfm3-vl-2b-npu",
+          "LFM3-VL-2B (conv+attention ViT + LFM3 LM, NPU)",
+          "vision",
+          "VISION",
+          ModelSpec::Kind::kLfm3Vl,
+          vr + "/lfm3-vl-2b",
+          "",
+          3000,
+          "LiquidAI LFM3-VL 2B multimodal VLM (host vision tower + LFM3 LM "
+          "Q4NX NPU)",
+          448,
+      },
+      {
           "siglip-base-npu",
           "SigLIP-Base-224 (NPU Image Embedding)",
           "embedding",
@@ -170,7 +195,8 @@ std::vector<ModelSpec> BuildSpecs() {
           gr + "/siglip_so400m_real",
           vr + "/siglip-so400m",
           1750,
-          "SigLIP SO400M 384px image embedding encoder (1152-dim, /v1/embeddings)",
+          "SigLIP SO400M 384px image embedding encoder (1152-dim, "
+          "/v1/embeddings)",
           384,
       },
   };
@@ -188,25 +214,30 @@ bool SpecAvailableOnDisk(const ModelSpec& sp) {
   const bool has_weights =
       fs::exists(fs::path(sp.primary_dir) / "model.safetensors", ec) ||
       fs::exists(fs::path(sp.primary_dir) / "model.safetensors.index.json", ec);
+  if (sp.kind == ModelSpec::Kind::kLfm3Vl)
+    return has_weights;
   return has_weights &&
          fs::exists(fs::path(sp.secondary_dir) / "graph.json", ec);
 }
 
 std::size_t DirSizeMib(const fs::path& p) {
   std::error_code ec;
-  if (!fs::exists(p, ec)) return 0;
+  if (!fs::exists(p, ec))
+    return 0;
   std::uintmax_t bytes = 0;
   for (fs::recursive_directory_iterator it(p, ec), end; !ec && it != end;
        it.increment(ec)) {
     std::error_code fec;
-    if (it->is_regular_file(fec)) bytes += it->file_size(fec);
+    if (it->is_regular_file(fec))
+      bytes += it->file_size(fec);
   }
   return static_cast<std::size_t>(bytes >> 20);
 }
 
 std::string ReadSmallFile(const fs::path& p, std::size_t max_bytes) {
   std::ifstream f(p, std::ios::binary);
-  if (!f) throw std::runtime_error("cannot open " + p.string());
+  if (!f)
+    throw std::runtime_error("cannot open " + p.string());
   f.seekg(0, std::ios::end);
   const auto sz = f.tellg();
   if (sz < 0 || static_cast<std::size_t>(sz) > max_bytes) {
@@ -215,37 +246,40 @@ std::string ReadSmallFile(const fs::path& p, std::size_t max_bytes) {
   f.seekg(0, std::ios::beg);
   std::string buf(static_cast<std::size_t>(sz), '\0');
   f.read(buf.data(), sz);
-  if (!f) throw std::runtime_error("cannot read " + p.string());
+  if (!f)
+    throw std::runtime_error("cannot read " + p.string());
   return buf;
 }
 
 bool DecodeBase64(std::string_view in, std::vector<std::uint8_t>* out) {
   static constexpr int kDec[256] = {
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-      52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
-      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-      15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-      41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, 62, -1, -1, -1, 63, 52, 53, 54, 55, 56, 57,
+      58, 59, 60, 61, -1, -1, -1, -1, -1, -1, -1, 0,  1,  2,  3,  4,  5,  6,
+      7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+      25, -1, -1, -1, -1, -1, -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+      37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1, -1, -1, -1,
   };
   out->clear();
   std::uint32_t val = 0;
   int valb = -8;
   for (unsigned char c : in) {
-    if (c == '=') break;
-    if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+    if (c == '=')
+      break;
+    if (c == '\r' || c == '\n' || c == ' ' || c == '\t')
+      continue;
     const int d = kDec[c];
-    if (d == -1) return false;
+    if (d == -1)
+      return false;
     val = (val << 6) + static_cast<std::uint32_t>(d);
     valb += 6;
     if (valb >= 0) {
@@ -257,14 +291,15 @@ bool DecodeBase64(std::string_view in, std::vector<std::uint8_t>* out) {
 }
 
 /// Bilinear resize RGB8 -> normalized CHW float32 [1, 3, dst_h, dst_w].
-std::vector<float> ResizeNormalizeChw(const mbufo::core::Image& img,
-                                      int dst_w, int dst_h,
+std::vector<float> ResizeNormalizeChw(const mbufo::core::Image& img, int dst_w,
+                                      int dst_h,
                                       const std::array<float, 3>& mean,
                                       const std::array<float, 3>& stdv) {
   std::vector<float> out(static_cast<std::size_t>(3) * dst_h * dst_w);
   const int sw = static_cast<int>(img.width);
   const int sh = static_cast<int>(img.height);
-  if (sw <= 0 || sh <= 0 || img.pixels.size() < static_cast<std::size_t>(sw) * sh * 3) {
+  if (sw <= 0 || sh <= 0 ||
+      img.pixels.size() < static_cast<std::size_t>(sw) * sh * 3) {
     return out;
   }
   const float scale_x = static_cast<float>(sw) / static_cast<float>(dst_w);
@@ -279,8 +314,9 @@ std::vector<float> ResizeNormalizeChw(const mbufo::core::Image& img,
     const float wy = sy - static_cast<float>(y0);
 
     for (int x = 0; x < dst_w; ++x) {
-      const float sx = std::clamp((static_cast<float>(x) + 0.5F) * scale_x - 0.5F,
-                                  0.0F, static_cast<float>(sw - 1));
+      const float sx =
+          std::clamp((static_cast<float>(x) + 0.5F) * scale_x - 0.5F, 0.0F,
+                     static_cast<float>(sw - 1));
       const int x0 = static_cast<int>(std::floor(sx));
       const int x1 = std::min(x0 + 1, sw - 1);
       const float wx = sx - static_cast<float>(x0);
@@ -297,21 +333,23 @@ std::vector<float> ResizeNormalizeChw(const mbufo::core::Image& img,
         const float v1 = static_cast<float>(img.pixels[p10 + c]) * (1.0F - wx) +
                          static_cast<float>(img.pixels[p11 + c]) * wx;
         const float v = (v0 * (1.0F - wy) + v1 * wy) / 255.0F;
-        out[static_cast<std::size_t>(c) * plane + idx] = (v - mean[c]) / stdv[c];
+        out[static_cast<std::size_t>(c) * plane + idx] =
+            (v - mean[c]) / stdv[c];
       }
     }
   }
   return out;
 }
 
-/// Builds Qwen3-VL [1, 784, 1536] spatial-merged patches from normalized [3, 448, 448] CHW.
+/// Builds Qwen3-VL [1, 784, 1536] spatial-merged patches from normalized [3,
+/// 448, 448] CHW.
 std::vector<float> MakeQwen3VlPatches(const std::vector<float>& chw448) {
   constexpr int S = 448;
   constexpr int P = 16;
   constexpr int G = S / P;  // 28
   constexpr int M = 2;
-  constexpr int MB = G / M;  // 14
-  constexpr int N = G * G;   // 784
+  constexpr int MB = G / M;          // 14
+  constexpr int N = G * G;           // 784
   constexpr int Kp = 3 * 2 * P * P;  // 1536
   std::vector<float> out(static_cast<std::size_t>(N) * Kp);
   const std::size_t plane = static_cast<std::size_t>(S) * S;
@@ -332,7 +370,8 @@ std::vector<float> MakeQwen3VlPatches(const std::vector<float>& chw448) {
                       static_cast<std::size_t>(c) * plane +
                       static_cast<std::size_t>(y0 + py) * S + (x0 + px);
                   const std::size_t d_idx =
-                      (((static_cast<std::size_t>(c) * 2 + t) * P + py) * P) + px;
+                      (((static_cast<std::size_t>(c) * 2 + t) * P + py) * P) +
+                      px;
                   dst[d_idx] = chw448[src_idx];
                 }
               }
@@ -357,7 +396,8 @@ struct UnifiedBpe {
     std::vector<TokenId> filtered;
     filtered.reserve(ids.size());
     for (TokenId id : ids) {
-      if (!special_ids.contains(id)) filtered.push_back(id);
+      if (!special_ids.contains(id))
+        filtered.push_back(id);
     }
     return bpe->Decode(filtered);
   }
@@ -403,7 +443,8 @@ bool LoadUnifiedBpe(const fs::path& dir, UnifiedBpe* out, std::string* error) {
       if (const json::Value* added = root.find("added_tokens");
           added != nullptr && added->is_array()) {
         for (const auto& item : added->items()) {
-          if (!item.is_object()) continue;
+          if (!item.is_object())
+            continue;
           const std::size_t id = item.find("id")->as_size();
           const std::string content = item.member_str("content");
           tokens[id] = content;
@@ -415,7 +456,8 @@ bool LoadUnifiedBpe(const fs::path& dir, UnifiedBpe* out, std::string* error) {
         }
       }
       for (std::size_t i = 0; i < tokens.size(); ++i) {
-        if (tokens[i].empty()) tokens[i] = "<|gap_" + std::to_string(i) + "|>";
+        if (tokens[i].empty())
+          tokens[i] = "<|gap_" + std::to_string(i) + "|>";
       }
       std::vector<std::string> merges;
       merges.reserve(merges_val->items().size());
@@ -429,7 +471,8 @@ bool LoadUnifiedBpe(const fs::path& dir, UnifiedBpe* out, std::string* error) {
       std::string bpe_err;
       auto bpe = BpeTokenizer::CreateFromVocabulary(
           tokens, merges, specials, &bpe_err, {.eager_decoded_tokens = false});
-      if (!bpe) throw std::runtime_error(bpe_err);
+      if (!bpe)
+        throw std::runtime_error(bpe_err);
       out->bpe = std::move(bpe);
       out->special_ids = std::move(special_ids);
       return true;
@@ -471,27 +514,33 @@ bool LoadUnifiedBpe(const fs::path& dir, UnifiedBpe* out, std::string* error) {
       }
     }
     for (std::size_t i = 0; i < tokens.size(); ++i) {
-      if (tokens[i].empty()) tokens[i] = "<|gap_" + std::to_string(i) + "|>";
+      if (tokens[i].empty())
+        tokens[i] = "<|gap_" + std::to_string(i) + "|>";
     }
     std::vector<std::string> merges;
     {
       std::ifstream mf(dir / "merges.txt");
-      if (!mf) throw std::runtime_error("cannot open merges.txt");
+      if (!mf)
+        throw std::runtime_error("cannot open merges.txt");
       std::string line;
       while (std::getline(mf, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (!line.empty() && !line.starts_with('#')) merges.push_back(line);
+        if (!line.empty() && line.back() == '\r')
+          line.pop_back();
+        if (!line.empty() && !line.starts_with('#'))
+          merges.push_back(line);
       }
     }
     std::string bpe_err;
     auto bpe = BpeTokenizer::CreateFromVocabulary(
         tokens, merges, specials, &bpe_err, {.eager_decoded_tokens = false});
-    if (!bpe) throw std::runtime_error(bpe_err);
+    if (!bpe)
+      throw std::runtime_error(bpe_err);
     out->bpe = std::move(bpe);
     out->special_ids = std::move(special_ids);
     return true;
   } catch (const std::exception& e) {
-    if (error != nullptr) *error = e.what();
+    if (error != nullptr)
+      *error = e.what();
     return false;
   }
 }
@@ -521,8 +570,10 @@ void BuildQwen3VlMrope(std::size_t pre_text_len, int grid_hw,
     for (std::size_t k = 0; k < kHalf; ++k) {
       int pos = pt;
       if (k < 60) {
-        if (k % 3 == 1) pos = ph;
-        else if (k % 3 == 2) pos = pw;
+        if (k % 3 == 1)
+          pos = ph;
+        else if (k % 3 == 2)
+          pos = pw;
       }
       const float ang = static_cast<float>(pos) * inv_freq[k];
       c_dst[k] = std::cos(ang);
@@ -556,6 +607,8 @@ struct LoadedInstance {
   std::shared_ptr<const eng::PaddleGraph> vision_graph;
   std::unique_ptr<eng::VlmLanguageModel> vlm_lm;
   UnifiedBpe tokenizer;
+  // LFM3-VL packed Q4NX vision weights (Lfm3VisionWeights, defined below).
+  std::shared_ptr<void> lfm3_vision;
 };
 
 struct NpuVisionService::Impl {
@@ -567,10 +620,13 @@ struct NpuVisionService::Impl {
   std::map<std::string, std::unique_ptr<LoadedInstance>> loaded;
 
   bool EnsureInfra(std::string* error) {
-    if (infra_ready) return true;
+    if (infra_ready)
+      return true;
     eng::RegisterBuiltinOps(&op_lib);
-    if (!hrx_rt.Init(error)) return false;
-    if (!quant_engine.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm", error)) {
+    if (!hrx_rt.Init(error))
+      return false;
+    if (!quant_engine.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
+                           error)) {
       return false;
     }
     infra_ready = true;
@@ -585,7 +641,8 @@ struct NpuVisionService::Impl {
     }
     for (auto& [id, inst] : loaded) {
       (void)id;
-      if (wanted_task_or_empty.empty() || inst->spec.task == wanted_task_or_empty) {
+      if (wanted_task_or_empty.empty() ||
+          inst->spec.task == wanted_task_or_empty) {
         return inst.get();
       }
     }
@@ -608,7 +665,8 @@ NpuVisionService& GlobalNpuVisionService() {
 std::vector<NpuVisionCatalogEntry> NpuVisionService::DiscoverModels() const {
   std::vector<NpuVisionCatalogEntry> out;
   for (const auto& sp : BuildSpecs()) {
-    if (!SpecAvailableOnDisk(sp)) continue;
+    if (!SpecAvailableOnDisk(sp))
+      continue;
     NpuVisionCatalogEntry e;
     e.id = sp.id;
     e.display_name = sp.display_name;
@@ -617,8 +675,10 @@ std::vector<NpuVisionCatalogEntry> NpuVisionService::DiscoverModels() const {
     e.path = sp.primary_dir;
     e.note = sp.note;
     e.resident_mib = sp.resident_mib;
-    e.disk_mib = DirSizeMib(sp.primary_dir) +
-                 (sp.kind == ModelSpec::Kind::kSiglip ? 0 : DirSizeMib(sp.secondary_dir));
+    e.disk_mib =
+        DirSizeMib(sp.primary_dir) + (sp.kind == ModelSpec::Kind::kSiglip
+                                          ? 0
+                                          : DirSizeMib(sp.secondary_dir));
     out.push_back(std::move(e));
   }
   return out;
@@ -626,7 +686,8 @@ std::vector<NpuVisionCatalogEntry> NpuVisionService::DiscoverModels() const {
 
 bool NpuVisionService::IsKnown(const std::string& id) const {
   for (const auto& sp : BuildSpecs()) {
-    if (sp.id == id) return true;
+    if (sp.id == id)
+      return true;
   }
   return false;
 }
@@ -656,7 +717,8 @@ std::vector<NpuVisionCatalogEntry> NpuVisionService::LoadedModels() const {
 
 bool NpuVisionService::Load(const std::string& id, std::string* error) {
   std::lock_guard lock(impl()->mu);
-  if (impl()->loaded.contains(id)) return true;
+  if (impl()->loaded.contains(id))
+    return true;
 
   ModelSpec spec;
   bool found = false;
@@ -668,14 +730,17 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
     }
   }
   if (!found) {
-    if (error != nullptr) *error = "unknown NPU vision/ocr model: " + id;
+    if (error != nullptr)
+      *error = "unknown NPU vision/ocr model: " + id;
     return false;
   }
   if (!SpecAvailableOnDisk(spec)) {
-    if (error != nullptr) *error = "model weights/graph missing on disk for " + id;
+    if (error != nullptr)
+      *error = "model weights/graph missing on disk for " + id;
     return false;
   }
-  if (!impl()->EnsureInfra(error)) return false;
+  if (!impl()->EnsureInfra(error))
+    return false;
 
   auto inst = std::make_unique<LoadedInstance>();
   inst->spec = spec;
@@ -688,14 +753,27 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
     opt.rec_run.npu_attention_min_tokens = 600;
     inst->ppocr = eng::PpOcrEngine::Load(spec.primary_dir, spec.secondary_dir,
                                          &impl()->op_lib, opt, error);
-    if (!inst->ppocr) return false;
+    if (!inst->ppocr)
+      return false;
   } else if (spec.kind == ModelSpec::Kind::kSiglip) {
     inst->vision_graph = eng::PaddleGraph::Load(spec.primary_dir, error);
-    if (!inst->vision_graph) return false;
+    if (!inst->vision_graph)
+      return false;
   } else {
-    inst->vision_graph = eng::PaddleGraph::Load(spec.secondary_dir, error);
-    if (!inst->vision_graph) return false;
-    if (!LoadUnifiedBpe(spec.primary_dir, &inst->tokenizer, error)) return false;
+    if (spec.kind != ModelSpec::Kind::kLfm3Vl) {
+      inst->vision_graph = eng::PaddleGraph::Load(spec.secondary_dir, error);
+      if (!inst->vision_graph)
+        return false;
+    }
+    if (spec.kind == ModelSpec::Kind::kLfm3Vl) {
+      auto vw = std::make_shared<Lfm3VisionWeights>();
+      if (!LoadLfm3Vision(&impl()->quant_engine, spec.primary_dir, vw.get(),
+                          error))
+        return false;
+      inst->lfm3_vision = vw;
+    }
+    if (!LoadUnifiedBpe(spec.primary_dir, &inst->tokenizer, error))
+      return false;
 
     eng::VlmLmConfig cfg;
     if (spec.kind == ModelSpec::Kind::kGotOcr) {
@@ -770,14 +848,17 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.core.qk_norm = true;
       cfg.core.max_seq = 4096;
       cfg.core.layer_types = {
-          "linear_attention", "linear_attention", "linear_attention", "full_attention",
-          "linear_attention", "linear_attention", "linear_attention", "full_attention",
-          "linear_attention", "linear_attention", "linear_attention", "full_attention",
-          "linear_attention", "linear_attention", "linear_attention", "full_attention",
-          "linear_attention", "linear_attention", "linear_attention", "full_attention",
-          "linear_attention", "linear_attention", "linear_attention", "full_attention",
-          "linear_attention", "linear_attention", "linear_attention", "full_attention",
-          "linear_attention", "linear_attention", "linear_attention", "full_attention"};
+          "linear_attention", "linear_attention", "linear_attention",
+          "full_attention",   "linear_attention", "linear_attention",
+          "linear_attention", "full_attention",   "linear_attention",
+          "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention",
+          "full_attention",   "linear_attention", "linear_attention",
+          "linear_attention", "full_attention",   "linear_attention",
+          "linear_attention", "linear_attention", "full_attention",
+          "linear_attention", "linear_attention", "linear_attention",
+          "full_attention",   "linear_attention", "linear_attention",
+          "linear_attention", "full_attention"};
       cfg.core.gdn_num_k_heads = 16;
       cfg.core.gdn_num_v_heads = 32;
       cfg.core.gdn_key_dim = 128;
@@ -791,9 +872,59 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.vocab = 248320;
       cfg.mode = npu::NpuQuantMode::kQ4Q4nx;
       cfg.eos = {248044, 248046};
+    } else if (spec.kind == ModelSpec::Kind::kLfm3Vl) {
+      cfg.core.layers_prefix = "model.language_model.layers";
+      cfg.core.norm_key = "model.language_model.embedding_norm.weight";
+      cfg.core.layers = 24;
+      cfg.core.hidden = 2048;
+      cfg.core.inter = 7680;
+      cfg.core.n_heads = 16;
+      cfg.core.n_kv_heads = 4;
+      cfg.core.head_dim = 128;
+      cfg.core.rms_eps = 1e-5F;
+      cfg.core.rope_theta = 1000000.0F;
+      cfg.core.qkv_bias = false;
+      cfg.core.qk_norm = true;
+      cfg.core.max_seq = 4096;
+      cfg.core.layer_types = {"conv",
+                              "conv",
+                              "full_attention",
+                              "conv",
+                              "sliding_attention",
+                              "conv",
+                              "full_attention",
+                              "conv",
+                              "sliding_attention",
+                              "conv",
+                              "full_attention",
+                              "conv",
+                              "sliding_attention",
+                              "conv",
+                              "full_attention",
+                              "conv",
+                              "sliding_attention",
+                              "conv",
+                              "full_attention",
+                              "conv",
+                              "sliding_attention",
+                              "conv",
+                              "full_attention",
+                              "conv"};
+      cfg.core.rotary_factor = 0.5F;
+      cfg.core.lfm3 = true;
+      cfg.core.lfm_conv_kernel = 7;
+      cfg.core.lfm_sliding_window = 256;
+      cfg.core.lfm_sliding_rope_theta = 10000.0F;
+      cfg.core.lfm_sliding_rotary_factor = 1.0F;
+      cfg.embed_name = "model.language_model.embed_tokens.weight";
+      cfg.head_name = "";
+      cfg.vocab = 128000;
+      cfg.mode = npu::NpuQuantMode::kQ4Q4nx;
+      cfg.eos = {124900, 124894};
     }
     inst->vlm_lm = std::make_unique<eng::VlmLanguageModel>();
-    if (!inst->vlm_lm->Open(spec.primary_dir, &impl()->quant_engine, std::move(cfg), error)) {
+    if (!inst->vlm_lm->Open(spec.primary_dir, &impl()->quant_engine,
+                            std::move(cfg), error)) {
       return false;
     }
   }
@@ -806,7 +937,8 @@ bool NpuVisionService::Unload(const std::string& id, std::string* error) {
   std::lock_guard lock(impl()->mu);
   auto it = impl()->loaded.find(id);
   if (it == impl()->loaded.end()) {
-    if (error != nullptr) *error = "model not loaded: " + id;
+    if (error != nullptr)
+      *error = "model not loaded: " + id;
     return false;
   }
   impl()->loaded.erase(it);
@@ -822,7 +954,8 @@ bool NpuVisionService::LoadImageSpec(std::string_view spec,
   while (!spec.empty() && (spec.front() == ' ' || spec.front() == '\t'))
     spec.remove_prefix(1);
   if (spec.empty()) {
-    if (error != nullptr) *error = "empty image specification";
+    if (error != nullptr)
+      *error = "empty image specification";
     return false;
   }
   try {
@@ -838,41 +971,613 @@ bool NpuVisionService::LoadImageSpec(std::string_view spec,
       *bytes = mbufo::core::ReadImageFile(fs::path(spec));
       return !bytes->empty();
     }
-    if (DecodeBase64(spec, bytes)) return true;
-    if (error != nullptr) *error = "invalid image path, URL, or base64 payload";
+    if (DecodeBase64(spec, bytes))
+      return true;
+    if (error != nullptr)
+      *error = "invalid image path, URL, or base64 payload";
     return false;
   } catch (const std::exception& e) {
-    if (error != nullptr) *error = e.what();
+    if (error != nullptr)
+      *error = e.what();
     return false;
   }
 }
 
 namespace {
 
+// ------------------------------------------------------------- LFM3-VL vision
+// tower Dynamic smart_resize grid, merge-block patch order and axial RoPE
+// matching the reference processor. Vision GEMMs default to host FP32: the NPU
+// GEMM's BF16 partial sums catastrophically amplify error on this tower's
+// cancellation-heavy activations (feat cos 0.40 vs 0.9994 in FP32; see
+// tests/core/npu_q4_probe_test.cpp). Set MBUFO_LFM3_VISION_Q4NX=1 to pack
+// them Q4NX instead (known-inaccurate, for experimentation only). The LM
+// itself always runs Q4NX on the NPU.
+struct Lfm3VisionWeights {
+  bool ok{false};
+  bool use_q4nx{false};
+  // Each linear keeps both forms when Q4NX is enabled; in the default FP32
+  // form only the fp32 member is populated.
+  struct Lin {
+    std::vector<float> fp32;    // W[N,K] row-major
+    npu::QuantWeightMatrix q4;  // packed (when use_q4nx)
+    std::size_t n{0}, k{0};
+  };
+  Lin patch_w;                    // [1024, 1536]
+  std::vector<float> emb_norm_w;  // [1024]
+  struct Layer {
+    bool is_attention{false};
+    std::vector<float> op_norm_w, ffn_norm_w;
+    Lin conv_in_w, conv_out_w;     // [3072,1024], [1024,1024]
+    std::vector<float> spatial_w;  // [1024,1,3,3]
+    Lin q_w, k_w, v_w, o_w;
+    std::vector<float> qn_w, kn_w;
+    Lin w1, w3, w2;
+  };
+  std::vector<Layer> layers;
+  std::vector<float> proj_ln_w, proj_ln_b, proj1_b, proj2_b;
+  Lin proj1_w, proj2_w;
+};
+
+bool ReadW(const npu::NpuShardReader& r, const std::string& name,
+           std::size_t elems, std::vector<float>* out, std::string* error) {
+  return r.ReadF32(name, elems, out, error);
+}
+
+std::size_t Up256Vision(std::size_t v) {
+  return (v + 255u) / 256u * 256u;
+}
+
+// Read W[N,K] into a Lin (FP32 always kept; Q4NX packing on request).
+bool ReadLin(npu::NpuQuantGemmEngine* engine, bool use_q4nx,
+             const npu::NpuShardReader& r, const std::string& name,
+             std::size_t n, std::size_t k, Lfm3VisionWeights::Lin* out,
+             std::string* error) {
+  out->n = n;
+  out->k = k;
+  if (!r.ReadF32(name, n * k, &out->fp32, error))
+    return false;
+  if (use_q4nx) {
+    const std::size_t np = Up256Vision(n), kp = Up256Vision(k);
+    std::vector<float> padded(out->fp32.begin(), out->fp32.begin() + n * k);
+    if (np != n || kp != k) {
+      padded.assign(np * kp, 0.0F);
+      for (std::size_t i = 0; i < n; ++i)
+        std::copy_n(out->fp32.data() + i * k, k, padded.data() + i * kp);
+    }
+    if (!engine->PackMatrixNK(padded.data(), np, kp, npu::NpuQuantMode::kQ4Q4nx,
+                              true, &out->q4, error))
+      return false;
+  }
+  return true;
+}
+
+bool LoadLfm3Vision(npu::NpuQuantGemmEngine* engine, const fs::path& model_dir,
+                    Lfm3VisionWeights* w, std::string* error) {
+  npu::NpuShardReader r;
+  if (!npu::NpuShardReader::OpenDir(model_dir.string(), &r, error))
+    return false;
+  constexpr std::size_t VH = 1024, FFN = 2560, NH = 16, HD = 64, NKV = 8;
+  constexpr std::size_t QD = NH * HD, KD = NKV * HD;
+  const char* q4env = std::getenv("MBUFO_LFM3_VISION_Q4NX");
+  w->use_q4nx = q4env != nullptr && *q4env != '\0' && *q4env != '0';
+  const bool use_q4nx = w->use_q4nx;
+  const std::string vt = "model.vision_tower.";
+  if (!ReadLin(engine, use_q4nx, r, vt + "patchifier.weight", VH, 1536,
+               &w->patch_w, error) ||
+      !ReadW(r, vt + "embedding_norm.weight", VH, &w->emb_norm_w, error))
+    return false;
+  static const bool kAttn[14] = {false, false, true,  false, true,
+                                 false, true,  false, true,  false,
+                                 true,  false, true,  false};
+  w->layers.resize(14);
+  for (std::size_t li = 0; li < 14; ++li) {
+    auto& L = w->layers[li];
+    L.is_attention = kAttn[li];
+    const std::string p = vt + "layers." + std::to_string(li) + ".";
+    if (!ReadW(r, p + "operator_norm.weight", VH, &L.op_norm_w, error) ||
+        !ReadW(r, p + "ffn_norm.weight", VH, &L.ffn_norm_w, error) ||
+        !ReadLin(engine, use_q4nx, r, p + "feed_forward.w1.weight", FFN, VH,
+                 &L.w1, error) ||
+        !ReadLin(engine, use_q4nx, r, p + "feed_forward.w3.weight", FFN, VH,
+                 &L.w3, error) ||
+        !ReadLin(engine, use_q4nx, r, p + "feed_forward.w2.weight", VH, FFN,
+                 &L.w2, error))
+      return false;
+    if (L.is_attention) {
+      if (!ReadLin(engine, use_q4nx, r, p + "self_attn.q_proj.weight", QD, VH,
+                   &L.q_w, error) ||
+          !ReadLin(engine, use_q4nx, r, p + "self_attn.k_proj.weight", KD, VH,
+                   &L.k_w, error) ||
+          !ReadLin(engine, use_q4nx, r, p + "self_attn.v_proj.weight", KD, VH,
+                   &L.v_w, error) ||
+          !ReadLin(engine, use_q4nx, r, p + "self_attn.out_proj.weight", VH, QD,
+                   &L.o_w, error) ||
+          !ReadW(r, p + "self_attn.q_layernorm.weight", HD, &L.qn_w, error) ||
+          !ReadW(r, p + "self_attn.k_layernorm.weight", HD, &L.kn_w, error))
+        return false;
+    } else {
+      if (!ReadLin(engine, use_q4nx, r, p + "conv.in_proj.weight", 3 * VH, VH,
+                   &L.conv_in_w, error) ||
+          !ReadLin(engine, use_q4nx, r, p + "conv.out_proj.weight", VH, VH,
+                   &L.conv_out_w, error) ||
+          !ReadW(r, p + "conv.spatial_conv.weight", VH * 9, &L.spatial_w,
+                 error))
+        return false;
+    }
+  }
+  const std::string pr = "model.multi_modal_projector.";
+  if (!ReadW(r, pr + "layer_norm.weight", VH, &w->proj_ln_w, error) ||
+      !ReadW(r, pr + "layer_norm.bias", VH, &w->proj_ln_b, error) ||
+      !ReadLin(engine, use_q4nx, r, pr + "linear_1.weight", 4096, 4096,
+               &w->proj1_w, error) ||
+      !ReadW(r, pr + "linear_1.bias", 4096, &w->proj1_b, error) ||
+      !ReadLin(engine, use_q4nx, r, pr + "linear_2.weight", 2048, 4096,
+               &w->proj2_w, error) ||
+      !ReadW(r, pr + "linear_2.bias", 2048, &w->proj2_b, error))
+    return false;
+  w->ok = true;
+  return true;
+}
+
+void RmsNormRows(const float* x, std::size_t rows, std::size_t dim,
+                 const float* wgt, float eps, float* out) {
+  for (std::size_t r = 0; r < rows; ++r) {
+    const float* row = x + r * dim;
+    float* dst = out + r * dim;
+    double ss = 0.0;
+    for (std::size_t i = 0; i < dim; ++i)
+      ss += static_cast<double>(row[i]) * row[i];
+    const float inv = static_cast<float>(
+        1.0 / std::sqrt(ss / static_cast<double>(dim) + eps));
+    for (std::size_t i = 0; i < dim; ++i)
+      dst[i] = row[i] * inv * wgt[i];
+  }
+}
+
+// Vision linear: x[M,K] @ W^T. Default host FP32 (correct under the tower's
+// cancellation-heavy activations); Q4NX only when the weights were packed
+// (use_q4nx) -- see the Lfm3VisionWeights note.
+bool LinearQ4(npu::NpuQuantGemmEngine* engine, const std::vector<float>& x,
+              std::size_t M, std::size_t K, const Lfm3VisionWeights::Lin& lin,
+              std::size_t N, const float* bias, std::vector<float>* y,
+              std::string* error) {
+  if (lin.fp32.empty() || lin.n != N || lin.k != K) {
+    if (error != nullptr)
+      *error = "lfm3 vision linear shape mismatch";
+    return false;
+  }
+  const bool use_q4nx = lin.q4.blocks.size() > 0;
+  if (!use_q4nx) {
+    y->resize(M * N);
+    return npu::NpuQuantGemmEngine::CpuGemmNK(x.data(), M, lin.fp32.data(), N,
+                                              K, bias, y->data(), nullptr);
+  }
+  const npu::QuantWeightMatrix& w = lin.q4;
+  const std::size_t kp = Up256Vision(K);
+  std::vector<float> xp;
+  const float* xptr = x.data();
+  if (kp != K) {
+    xp.assign(M * kp, 0.0F);
+    for (std::size_t r = 0; r < M; ++r)
+      std::copy_n(x.data() + r * K, K, xp.data() + r * kp);
+    xptr = xp.data();
+  }
+  y->resize(M * N);
+  // Gemm with a padded weight returns the padded Np columns; copy the logical
+  // prefix.
+  const std::size_t np = Up256Vision(N);
+  if (np == N) {
+    return engine->Gemm(xptr, M, w, y->data(), bias, nullptr, error);
+  }
+  std::vector<float> yp(M * np);
+  if (!engine->Gemm(xptr, M, w, yp.data(), bias, nullptr, error))
+    return false;
+  for (std::size_t r = 0; r < M; ++r)
+    std::copy_n(yp.data() + r * np, N, y->data() + r * N);
+  return true;
+}
+
+float SiluHost(float v) {
+  return v / (1.0F + std::exp(-v));
+}
+
+// Official smart_resize (factor = patch*merge = 32), Python round-half-even.
+void Lfm3SmartResize(int height, int width, int factor, int* out_h,
+                     int* out_w) {
+  constexpr int kMinPixels = 65536;
+  constexpr int kMaxPixels = 16777216;
+  auto round_half_even = [](double v) {
+    const double fl = std::floor(v);
+    const double diff = v - fl;
+    if (diff > 0.5)
+      return static_cast<long long>(fl + 1.0);
+    if (diff < 0.5)
+      return static_cast<long long>(fl);
+    const long long base = static_cast<long long>(fl);
+    return base % 2 == 0 ? base : base + 1;
+  };
+  long long h_bar =
+      round_half_even(static_cast<double>(height) / factor) * factor;
+  long long w_bar =
+      round_half_even(static_cast<double>(width) / factor) * factor;
+  const long long pixels = static_cast<long long>(h_bar) * w_bar;
+  if (pixels > kMaxPixels) {
+    const double beta = std::sqrt(static_cast<double>(height) *
+                                  static_cast<double>(width) / kMaxPixels);
+    h_bar = std::max<long long>(
+        factor,
+        static_cast<long long>(std::floor(height / beta / factor)) * factor);
+    w_bar = std::max<long long>(
+        factor,
+        static_cast<long long>(std::floor(width / beta / factor)) * factor);
+  } else if (pixels < kMinPixels) {
+    const double beta = std::sqrt(static_cast<double>(kMinPixels) /
+                                  (static_cast<double>(height) * width));
+    h_bar = static_cast<long long>(std::ceil(height * beta / factor)) * factor;
+    w_bar = static_cast<long long>(std::ceil(width * beta / factor)) * factor;
+  }
+  *out_h = static_cast<int>(h_bar);
+  *out_w = static_cast<int>(w_bar);
+}
+
+// Dynamic-grid RGB image -> projector output [grid_h/2 * grid_w/2, 2048].
+bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
+                   const mbufo::core::Image& img, std::vector<float>* features,
+                   std::size_t* token_count, std::string* error) {
+  constexpr std::size_t VH = 1024, OUT = 2048;
+  constexpr int P = 16;
+  constexpr float kEps = 1e-5F;
+  int resized_h = 0, resized_w = 0;
+  Lfm3SmartResize(static_cast<int>(img.height), static_cast<int>(img.width), 32,
+                  &resized_h, &resized_w);
+  const int GH = resized_h / P, GW = resized_w / P;
+  const int MBH = GH / 2, MBW = GW / 2;
+  if (GH <= 0 || GW <= 0 || GH % 2 != 0 || GW % 2 != 0) {
+    if (error)
+      *error = "lfm3 smart_resize produced an invalid grid";
+    return false;
+  }
+  const std::size_t NTOK = static_cast<std::size_t>(GH) * GW;
+  const std::size_t NFEAT = static_cast<std::size_t>(MBH) * MBW;
+
+  // Patchify in merge-block order [block, in-block, C, T(=2 dup), Ph, Pw].
+  auto chw = ResizeNormalizeChw(img, resized_w, resized_h, {0.5F, 0.5F, 0.5F},
+                                {0.5F, 0.5F, 0.5F});
+  constexpr std::size_t KP = 3 * 2 * P * P;  // 1536
+  std::vector<float> patches(NTOK * KP);
+  {
+    std::size_t patch_idx = 0;
+    for (int by = 0; by < MBH; ++by)
+      for (int bx = 0; bx < MBW; ++bx)
+        for (int my = 0; my < 2; ++my)
+          for (int mx = 0; mx < 2; ++mx) {
+            const int y0 = (by * 2 + my) * P, x0 = (bx * 2 + mx) * P;
+            float* dst = patches.data() + patch_idx * KP;
+            for (int c = 0; c < 3; ++c)
+              for (int t = 0; t < 2; ++t)
+                for (int py = 0; py < P; ++py)
+                  for (int px = 0; px < P; ++px) {
+                    const std::size_t src =
+                        static_cast<std::size_t>(c) * resized_h * resized_w +
+                        (y0 + py) * resized_w + (x0 + px);
+                    dst[(((static_cast<std::size_t>(c) * 2 + t) * P + py) * P) +
+                        px] = chw[src];
+                  }
+            ++patch_idx;
+          }
+  }
+  // Patchifier + norm.
+  std::vector<float> h;
+  if (!LinearQ4(engine, patches, NTOK, KP, w.patch_w, VH, nullptr, &h, error)) {
+    if (error)
+      *error = "lfm3 patchifier failed";
+    return false;
+  }
+  RmsNormRows(h.data(), NTOK, VH, w.emb_norm_w.data(), kEps, h.data());
+
+  // Axial RoPE tables: spatial_dim = head_dim/2 = 32, inv_freq over 32 (16
+  // values). Final layout per Lfm3VlVisionRotaryEmbedding: freq_hw =
+  // concat(freq_h, freq_w) (32), then concat(freq_hw, freq_hw) (64) so the
+  // rotate-half pairs (i, i+32) share the same angle.
+  constexpr std::size_t HD = 64, SPATIAL = HD / 2, NFREQ = SPATIAL / 2;
+  std::vector<float> inv_freq(NFREQ);
+  for (std::size_t i = 0; i < NFREQ; ++i)
+    inv_freq[i] = static_cast<float>(
+        1.0 / std::pow(1000000.0, (2.0 * static_cast<double>(i)) /
+                                      static_cast<double>(SPATIAL)));
+  std::vector<float> rcos(NTOK * HD), rsin(NTOK * HD);
+  {
+    std::size_t idx = 0;
+    for (int by = 0; by < MBH; ++by)
+      for (int bx = 0; bx < MBW; ++bx)
+        for (int my = 0; my < 2; ++my)
+          for (int mx = 0; mx < 2; ++mx) {
+            const int ph = by * 2 + my, pw = bx * 2 + mx;
+            for (std::size_t k = 0; k < HD; ++k) {
+              const std::size_t kk = k % SPATIAL;  // inside freq_hw
+              const double pos = static_cast<double>(kk < NFREQ ? ph : pw);
+              const double ang = pos * inv_freq[kk % NFREQ];
+              rcos[idx * HD + k] = static_cast<float>(std::cos(ang));
+              rsin[idx * HD + k] = static_cast<float>(std::sin(ang));
+            }
+            ++idx;
+          }
+  }
+  constexpr std::size_t HALF = HD / 2;
+
+  std::vector<float> x, op_out, normed;
+  std::vector<float> q, k, v, ctx;
+  for (const auto& L : w.layers) {
+    x.assign(NTOK * VH, 0.0F);
+    RmsNormRows(h.data(), NTOK, VH, L.op_norm_w.data(), kEps, x.data());
+    if (L.is_attention) {
+      constexpr std::size_t NH = 16, NKV = 8, QD = NH * HD, KD = NKV * HD;
+      constexpr std::size_t GROUP = NH / NKV;
+      if (!LinearQ4(engine, x, NTOK, VH, L.q_w, QD, nullptr, &q, error) ||
+          !LinearQ4(engine, x, NTOK, VH, L.k_w, KD, nullptr, &k, error) ||
+          !LinearQ4(engine, x, NTOK, VH, L.v_w, KD, nullptr, &v, error)) {
+        if (error)
+          *error = "lfm3 vision attention projection failed";
+        return false;
+      }
+      auto rms_head = [&](float* t, std::size_t nvec, const float* wgt) {
+        for (std::size_t row = 0; row < NTOK; ++row)
+          for (std::size_t hh = 0; hh < nvec; ++hh)
+            RmsNormRows(t + (row * nvec + hh) * HD, 1, HD, wgt, kEps,
+                        t + (row * nvec + hh) * HD);
+      };
+      rms_head(q.data(), NH, L.qn_w.data());
+      rms_head(k.data(), NKV, L.kn_w.data());
+      // Axial RoPE (rotate-half over the whole head_dim).
+      for (std::size_t row = 0; row < NTOK; ++row) {
+        const float* cs = rcos.data() + row * HD;
+        const float* sn = rsin.data() + row * HD;
+        for (float* base : {q.data() + row * QD, k.data() + row * KD}) {
+          const std::size_t nvec = base == q.data() + row * QD ? NH : NKV;
+          for (std::size_t hh = 0; hh < nvec; ++hh) {
+            float* vec = base + hh * HD;
+            for (std::size_t i = 0; i < HALF; ++i) {
+              const float x0 = vec[i], x1 = vec[HALF + i];
+              vec[i] = x0 * cs[i] - x1 * sn[i];
+              vec[HALF + i] = x1 * cs[i] + x0 * sn[i];
+            }
+          }
+        }
+      }
+      ctx.assign(NTOK * QD, 0.0F);
+      const float scale = 1.0F / std::sqrt(static_cast<float>(HD));
+      for (std::size_t row = 0; row < NTOK; ++row)
+        for (std::size_t hh = 0; hh < NH; ++hh) {
+          const std::size_t kvh = hh / GROUP;
+          std::vector<float> scores(NTOK);
+          float mx = -1e30F;
+          for (std::size_t j = 0; j < NTOK; ++j) {
+            double dot = 0.0;
+            const float* qq = q.data() + row * QD + hh * HD;
+            const float* kk = k.data() + j * KD + kvh * HD;
+            for (std::size_t c = 0; c < HD; ++c)
+              dot += qq[c] * kk[c];
+            scores[j] = static_cast<float>(dot) * scale;
+            mx = std::max(mx, scores[j]);
+          }
+          double sum = 0.0;
+          for (std::size_t j = 0; j < NTOK; ++j) {
+            scores[j] = std::exp(scores[j] - mx);
+            sum += scores[j];
+          }
+          const float inv = sum > 0 ? static_cast<float>(1.0 / sum) : 0.0F;
+          float* dst = ctx.data() + row * QD + hh * HD;
+          for (std::size_t j = 0; j < NTOK; ++j) {
+            const float p = scores[j] * inv;
+            const float* vv = v.data() + j * KD + kvh * HD;
+            for (std::size_t c = 0; c < HD; ++c)
+              dst[c] += p * vv[c];
+          }
+        }
+      if (!LinearQ4(engine, ctx, NTOK, QD, L.o_w, VH, nullptr, &op_out,
+                    error)) {
+        if (error)
+          *error = "lfm3 vision out_proj failed";
+        return false;
+      }
+    } else {
+      // Gated depthwise 3x3 conv on the raster grid (merge-block -> raster).
+      std::vector<float> bcx;
+      if (!LinearQ4(engine, x, NTOK, VH, L.conv_in_w, 3 * VH, nullptr, &bcx,
+                    error)) {
+        if (error)
+          *error = "lfm3 vision conv in_proj failed";
+        return false;
+      }
+      std::vector<float> gated(NTOK * VH);
+      for (std::size_t i = 0; i < NTOK; ++i)
+        for (std::size_t c = 0; c < VH; ++c)
+          gated[i * VH + c] =
+              bcx[i * 3 * VH + c] * bcx[i * 3 * VH + 2 * VH + c];
+      std::vector<float> raster(NTOK * VH);
+      {
+        std::size_t idx = 0;
+        for (int by = 0; by < MBH; ++by)
+          for (int bx = 0; bx < MBW; ++bx)
+            for (int my = 0; my < 2; ++my)
+              for (int mx = 0; mx < 2; ++mx) {
+                const int gy = by * 2 + my, gx = bx * 2 + mx;
+                std::copy_n(gated.data() + idx * VH, VH,
+                            raster.data() +
+                                (static_cast<std::size_t>(gy) * GW + gx) * VH);
+                ++idx;
+              }
+      }
+      std::vector<float> convd(NTOK * VH, 0.0F);
+      for (int gy = 0; gy < GH; ++gy)
+        for (int gx = 0; gx < GW; ++gx)
+          for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+              const int yy = gy + dy, xx = gx + dx;
+              if (yy < 0 || xx < 0 || yy >= GH || xx >= GW)
+                continue;
+              const float* src =
+                  raster.data() + (static_cast<std::size_t>(yy) * GW + xx) * VH;
+              float* dst =
+                  convd.data() + (static_cast<std::size_t>(gy) * GW + gx) * VH;
+              const std::size_t tap =
+                  static_cast<std::size_t>((dy + 1) * 3 + (dx + 1));
+              for (std::size_t c = 0; c < VH; ++c)
+                dst[c] += src[c] * L.spatial_w[c * 9 + tap];
+            }
+      std::vector<float> merged(NTOK * VH);
+      {
+        std::size_t idx = 0;
+        for (int by = 0; by < MBH; ++by)
+          for (int bx = 0; bx < MBW; ++bx)
+            for (int my = 0; my < 2; ++my)
+              for (int mx = 0; mx < 2; ++mx) {
+                const int gy = by * 2 + my, gx = bx * 2 + mx;
+                std::copy_n(convd.data() +
+                                (static_cast<std::size_t>(gy) * GW + gx) * VH,
+                            VH, merged.data() + idx * VH);
+                ++idx;
+              }
+      }
+      std::vector<float> gated2(NTOK * VH);
+      for (std::size_t i = 0; i < NTOK; ++i)
+        for (std::size_t c = 0; c < VH; ++c)
+          gated2[i * VH + c] = bcx[i * 3 * VH + VH + c] * merged[i * VH + c];
+      if (!LinearQ4(engine, gated2, NTOK, VH, L.conv_out_w, VH, nullptr,
+                    &op_out, error)) {
+        if (error)
+          *error = "lfm3 vision conv out_proj failed";
+        return false;
+      }
+    }
+    for (std::size_t i = 0; i < NTOK * VH; ++i)
+      h[i] += op_out[i];
+    // FFN sandwich-free: ffn_norm -> MLP -> residual (vision layers have no
+    // post norms).
+    normed.assign(NTOK * VH, 0.0F);
+    RmsNormRows(h.data(), NTOK, VH, L.ffn_norm_w.data(), kEps, normed.data());
+    std::vector<float> w1o, w3o;
+    if (!LinearQ4(engine, normed, NTOK, VH, L.w1, 2560, nullptr, &w1o, error) ||
+        !LinearQ4(engine, normed, NTOK, VH, L.w3, 2560, nullptr, &w3o, error)) {
+      if (error)
+        *error = "lfm3 vision MLP proj failed";
+      return false;
+    }
+    for (std::size_t i = 0; i < w1o.size(); ++i)
+      w1o[i] = SiluHost(w1o[i]) * w3o[i];
+    std::vector<float> ffn;
+    if (!LinearQ4(engine, w1o, NTOK, 2560, L.w2, VH, nullptr, &ffn, error)) {
+      if (error)
+        *error = "lfm3 vision MLP down failed";
+      return false;
+    }
+    for (std::size_t i = 0; i < NTOK * VH; ++i)
+      h[i] += ffn[i];
+  }
+
+  // Projector: LayerNorm per vision token, merge 2x2 (block-major already),
+  // linear1 + GELU(exact in config) + linear2.
+  std::vector<float> ln(NTOK * VH);
+  for (std::size_t row = 0; row < NTOK; ++row) {
+    const float* src = h.data() + row * VH;
+    float* dst = ln.data() + row * VH;
+    double mean = 0.0;
+    for (std::size_t c = 0; c < VH; ++c)
+      mean += src[c];
+    mean /= static_cast<double>(VH);
+    double var = 0.0;
+    for (std::size_t c = 0; c < VH; ++c) {
+      const double d = src[c] - mean;
+      var += d * d;
+    }
+    const float inv = static_cast<float>(1.0 / std::sqrt(var / VH + 1e-6));
+    for (std::size_t c = 0; c < VH; ++c)
+      dst[c] = (src[c] - static_cast<float>(mean)) * inv * w.proj_ln_w[c] +
+               w.proj_ln_b[c];
+  }
+  std::vector<float> merged_feat(NFEAT * 4 * VH);
+  std::copy(ln.begin(), ln.end(), merged_feat.begin());
+  std::vector<float> hid;
+  if (!LinearQ4(engine, merged_feat, NFEAT, 4 * VH, w.proj1_w, 4096,
+                w.proj1_b.data(), &hid, error)) {
+    if (error)
+      *error = "lfm3 projector linear1 failed";
+    return false;
+  }
+  for (std::size_t i = 0; i < hid.size(); ++i) {
+    const float v = hid[i];
+    hid[i] = 0.5F * v * (1.0F + std::erf(v / std::sqrt(2.0F)));  // exact GELU
+  }
+  if (!LinearQ4(engine, hid, NFEAT, 4096, w.proj2_w, OUT, w.proj2_b.data(),
+                features, error)) {
+    if (error)
+      *error = "lfm3 projector linear2 failed";
+    return false;
+  }
+  *token_count = NFEAT;
+  if (const char* dump = std::getenv("MBUFO_LFM3_FEAT_DUMP");
+      dump != nullptr && *dump != '\0') {
+    if (FILE* f = std::fopen(dump, "wb")) {
+      std::fwrite(features->data(), sizeof(float), features->size(), f);
+      std::fclose(f);
+    }
+  }
+  return true;
+}
+
 bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
                      eng::HrxNpuRuntime& rt,
+                     npu::NpuQuantGemmEngine* quant_engine,
                      std::span<const std::uint8_t> image_bytes,
                      std::string_view prompt, std::size_t max_tokens,
                      std::string* reply_text, std::size_t* prompt_tokens,
                      std::size_t* completion_tokens, std::string* error) {
   mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
+  const bool is_lfm3 = inst.spec.kind == ModelSpec::Kind::kLfm3Vl;
   eng::PaddleRunOptions run_opt;
   run_opt.runtime = &rt;
   run_opt.npu_attention_min_tokens = 600;
-  eng::PaddleGraphRunner vis_runner(inst.vision_graph, &lib, run_opt);
+  std::unique_ptr<eng::PaddleGraphRunner> vis_runner;
+  if (!is_lfm3) {
+    vis_runner = std::make_unique<eng::PaddleGraphRunner>(inst.vision_graph,
+                                                          &lib, run_opt);
+  }
 
   std::vector<eng::PaddleTensor> vis_out;
   eng::PaddleTensor x_in;
 
-  if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
+  if (is_lfm3) {
+    const auto* vw =
+        static_cast<const Lfm3VisionWeights*>(inst.lfm3_vision.get());
+    if (vw == nullptr || !vw->ok) {
+      if (error != nullptr)
+        *error = "lfm3 vision weights not loaded";
+      return false;
+    }
+    // The quant engine lives in Impl; RunVlmInference is called with its
+    // op library/runtime but not the engine pointer, so reach it via the
+    // global service impl through a thread-local set by Load/Run entry.
+    // (Set in NpuVisionService::Load and refreshed here from inst owner.)
+    eng::PaddleTensor feat;
+    std::size_t ntok = 0;
+    if (quant_engine == nullptr ||
+        !RunLfm3Vision(quant_engine, *vw, img, &feat.data, &ntok, error)) {
+      if (error != nullptr && error->empty())
+        *error = "lfm3 vision tower failed";
+      return false;
+    }
+    feat.shape = {1, ntok, 2048};
+    vis_out.push_back(std::move(feat));
+  } else if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
     x_in.shape = {1, 3, 1024, 1024};
-    x_in.data = ResizeNormalizeChw(
-        img, 1024, 1024, {0.48145466F, 0.4578275F, 0.40821073F},
-        {0.26862954F, 0.26130258F, 0.27577711F});
+    x_in.data = ResizeNormalizeChw(img, 1024, 1024,
+                                   {0.48145466F, 0.4578275F, 0.40821073F},
+                                   {0.26862954F, 0.26130258F, 0.27577711F});
   } else if (inst.spec.kind == ModelSpec::Kind::kInternVl) {
     x_in.shape = {1, 3, 448, 448};
-    x_in.data = ResizeNormalizeChw(
-        img, 448, 448, {0.485F, 0.456F, 0.406F}, {0.229F, 0.224F, 0.225F});
+    x_in.data = ResizeNormalizeChw(img, 448, 448, {0.485F, 0.456F, 0.406F},
+                                   {0.229F, 0.224F, 0.225F});
   } else {
     x_in.shape = {1, 784, 1536};
     auto chw = ResizeNormalizeChw(img, 448, 448, {0.5F, 0.5F, 0.5F},
@@ -880,9 +1585,11 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
     x_in.data = MakeQwen3VlPatches(chw);
   }
 
-  if (!vis_runner.Run(x_in, &vis_out, error)) return false;
+  if (!is_lfm3 && !vis_runner->Run(x_in, &vis_out, error))
+    return false;
   if (vis_out.empty()) {
-    if (error != nullptr) *error = "vision graph returned no outputs";
+    if (error != nullptr)
+      *error = "vision graph returned no outputs";
     return false;
   }
 
@@ -900,33 +1607,49 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
     img_tok_count = 256;
     pre_ids = inst.tokenizer.Encode(
-        "<|im_start|>system\nYou should follow the instructions carefully and explain your answers in detail.<|im_end|>\n<|im_start|>user\n<img>");
-    post_ids = inst.tokenizer.Encode("</img>\n" + pstr + "<|im_end|>\n<|im_start|>assistant\n");
+        "<|im_start|>system\nYou should follow the instructions carefully and "
+        "explain your answers in detail.<|im_end|>\n<|im_start|>user\n<img>");
+    post_ids = inst.tokenizer.Encode("</img>\n" + pstr +
+                                     "<|im_end|>\n<|im_start|>assistant\n");
   } else if (inst.spec.kind == ModelSpec::Kind::kInternVl) {
     img_tok_count = 256;
     pre_ids = inst.tokenizer.Encode(
-        "<|im_start|>system\n你是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华大学及多家合作单位联合开发的多模态大语言模型。<|im_end|>\n<|im_start|>user\n<img>");
-    post_ids = inst.tokenizer.Encode("</img>\n" + pstr + "<|im_end|>\n<|im_start|>assistant\n");
+        "<|im_start|>"
+        "system\n你是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华"
+        "大学及多家合作单位联合开发的多模态大语言模型。<|im_end|>\n<|im_start|>"
+        "user\n<img>");
+    post_ids = inst.tokenizer.Encode("</img>\n" + pstr +
+                                     "<|im_end|>\n<|im_start|>assistant\n");
+  } else if (inst.spec.kind == ModelSpec::Kind::kLfm3Vl) {
+    img_tok_count = vis_out[0].shape.size() >= 2 ? vis_out[0].shape[1] : 0;
+    pre_ids = inst.tokenizer.Encode(
+        "<|startoftext|><|im_start|>user\n<|vision_start|>");
+    post_ids =
+        inst.tokenizer.Encode("<|vision_end|>" + pstr +
+                              "<|im_end|>\n<|im_start|>assistant\n<think>\n");
   } else {
     img_tok_count = 196;
     pre_ids = inst.tokenizer.Encode("<|im_start|>user\n<|vision_start|>");
-    post_ids = inst.tokenizer.Encode(
-        "<|vision_end|>" + pstr + "<|im_end|>\n<|im_start|>assistant\n");
+    post_ids = inst.tokenizer.Encode("<|vision_end|>" + pstr +
+                                     "<|im_end|>\n<|im_start|>assistant\n");
   }
 
-  const std::size_t H = inst.spec.kind == ModelSpec::Kind::kGotOcr
-                            ? 1024
-                            : (inst.spec.kind == ModelSpec::Kind::kInternVl
-                                   ? 896
-                                   : (inst.spec.kind == ModelSpec::Kind::kQwen35 ? 2560 : 2048));
+  const std::size_t H =
+      inst.spec.kind == ModelSpec::Kind::kGotOcr
+          ? 1024
+          : (inst.spec.kind == ModelSpec::Kind::kInternVl
+                 ? 896
+                 : (inst.spec.kind == ModelSpec::Kind::kQwen35 ? 2560 : 2048));
   if (vis_out[0].data.size() < img_tok_count * H) {
-    if (error != nullptr) *error = "vision output size mismatch";
+    if (error != nullptr)
+      *error = "vision output size mismatch";
     return false;
   }
 
   const std::size_t T = pre_ids.size() + img_tok_count + post_ids.size();
-  const std::size_t cap_new = std::clamp<std::size_t>(
-      max_tokens == 0 ? 512 : max_tokens, 1, 2048 - std::min<std::size_t>(T + 8, 2040));
+  const std::size_t cap_new =
+      std::clamp<std::size_t>(max_tokens == 0 ? 512 : max_tokens, 1,
+                              2048 - std::min<std::size_t>(T + 8, 2040));
 
   std::vector<float> prompt_rows;
   prompt_rows.reserve(T * H);
@@ -947,7 +1670,8 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
     inst.vlm_lm->SetRope(std::move(cs), std::move(sn), rope_rows);
     static constexpr std::array<std::size_t, 3> kDsLayers = {0, 1, 2};
     for (std::size_t k = 0; k < 3; ++k) {
-      if (1 + k < vis_out.size() && vis_out[1 + k].data.size() >= img_tok_count * H) {
+      if (1 + k < vis_out.size() &&
+          vis_out[1 + k].data.size() >= img_tok_count * H) {
         std::vector<float> inj(T * H, 0.0F);
         std::copy_n(vis_out[1 + k].data.data(), img_tok_count * H,
                     inj.data() + pre_ids.size() * H);
@@ -963,8 +1687,10 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   }
 
   *reply_text = inst.tokenizer.Decode(gen_ids);
-  if (prompt_tokens != nullptr) *prompt_tokens = T;
-  if (completion_tokens != nullptr) *completion_tokens = gen_ids.size();
+  if (prompt_tokens != nullptr)
+    *prompt_tokens = T;
+  if (completion_tokens != nullptr)
+    *completion_tokens = gen_ids.size();
   return true;
 }
 
@@ -972,10 +1698,8 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
 
 bool NpuVisionService::RunOcr(const std::string& requested_model,
                               std::span<const std::uint8_t> image_bytes,
-                              std::string_view prompt,
-                              std::string* used_model,
-                              json::Value* result_json,
-                              std::string* error) {
+                              std::string_view prompt, std::string* used_model,
+                              json::Value* result_json, std::string* error) {
   std::lock_guard lock(impl()->mu);
   LoadedInstance* inst = impl()->FindLoaded(requested_model, "ocr");
   if (inst == nullptr && requested_model.empty()) {
@@ -985,7 +1709,8 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
   if (inst == nullptr) {
     if (error != nullptr) {
       *error = requested_model.empty()
-                   ? "no OCR or Vision model loaded (load ppocrv5-npu or got-ocr2-npu in /admin)"
+                   ? "no OCR or Vision model loaded (load ppocrv5-npu or "
+                     "got-ocr2-npu in /admin)"
                    : "model '" + requested_model + "' is not loaded";
     }
     return false;
@@ -995,12 +1720,14 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
   if (inst->spec.kind == ModelSpec::Kind::kPpOcr) {
     mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
     eng::PpOcrEngine::PageResult page;
-    if (!inst->ppocr->RecognizePage(img, &page, error)) return false;
+    if (!inst->ppocr->RecognizePage(img, &page, error))
+      return false;
 
     std::string full_text;
     json::Value lines = json::Value::array();
     for (std::size_t i = 0; i < page.lines.size(); ++i) {
-      if (i > 0) full_text.push_back('\n');
+      if (i > 0)
+        full_text.push_back('\n');
       full_text += page.lines[i].text;
       json::Value row = json::Value::object();
       row["text"] = page.lines[i].text;
@@ -1033,13 +1760,14 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
   std::string reply;
   std::size_t p_tok = 0, c_tok = 0;
   const std::string ocr_prompt =
-      prompt.empty()
-          ? (inst->spec.kind == ModelSpec::Kind::kGotOcr
-                 ? "OCR: "
-                 : "Transcribe all visible text in this image accurately without commentary.")
-          : std::string(prompt);
-  if (!RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt, image_bytes,
-                       ocr_prompt, 768, &reply, &p_tok, &c_tok, error)) {
+      prompt.empty() ? (inst->spec.kind == ModelSpec::Kind::kGotOcr
+                            ? "OCR: "
+                            : "Transcribe all visible text in this image "
+                              "accurately without commentary.")
+                     : std::string(prompt);
+  if (!RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
+                       &impl()->quant_engine, image_bytes, ocr_prompt, 768,
+                       &reply, &p_tok, &c_tok, error)) {
     return false;
   }
   json::Value out = json::Value::object();
@@ -1052,15 +1780,12 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
   return true;
 }
 
-bool NpuVisionService::RunVisionChat(const std::string& requested_model,
-                                     std::span<const std::uint8_t> image_bytes,
-                                     std::string_view prompt,
-                                     std::size_t max_tokens,
-                                     std::string* used_model,
-                                     std::string* reply_text,
-                                     std::size_t* prompt_tokens,
-                                     std::size_t* completion_tokens,
-                                     std::string* error) {
+bool NpuVisionService::RunVisionChat(
+    const std::string& requested_model,
+    std::span<const std::uint8_t> image_bytes, std::string_view prompt,
+    std::size_t max_tokens, std::string* used_model, std::string* reply_text,
+    std::size_t* prompt_tokens, std::size_t* completion_tokens,
+    std::string* error) {
   std::lock_guard lock(impl()->mu);
   LoadedInstance* inst = impl()->FindLoaded(requested_model, "embedding");
   if (inst == nullptr && requested_model.empty()) {
@@ -1079,28 +1804,33 @@ bool NpuVisionService::RunVisionChat(const std::string& requested_model,
   if (inst->spec.kind == ModelSpec::Kind::kPpOcr) {
     mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
     eng::PpOcrEngine::PageResult page;
-    if (!inst->ppocr->RecognizePage(img, &page, error)) return false;
+    if (!inst->ppocr->RecognizePage(img, &page, error))
+      return false;
     std::string full_text;
     for (std::size_t i = 0; i < page.lines.size(); ++i) {
-      if (i > 0) full_text.push_back('\n');
+      if (i > 0)
+        full_text.push_back('\n');
       full_text += page.lines[i].text;
     }
     *reply_text = std::move(full_text);
-    if (prompt_tokens != nullptr) *prompt_tokens = 0;
-    if (completion_tokens != nullptr) *completion_tokens = 0;
+    if (prompt_tokens != nullptr)
+      *prompt_tokens = 0;
+    if (completion_tokens != nullptr)
+      *completion_tokens = 0;
     return true;
   }
 
   if (inst->spec.kind == ModelSpec::Kind::kSiglip) {
     if (error != nullptr) {
-      *error = "siglip produces image embeddings (/v1/embeddings), not chat text";
+      *error =
+          "siglip produces image embeddings (/v1/embeddings), not chat text";
     }
     return false;
   }
 
-  return RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt, image_bytes,
-                         prompt, max_tokens, reply_text, prompt_tokens,
-                         completion_tokens, error);
+  return RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
+                         &impl()->quant_engine, image_bytes, prompt, max_tokens,
+                         reply_text, prompt_tokens, completion_tokens, error);
 }
 
 bool NpuVisionService::RunVisionEmbed(const std::string& requested_model,
@@ -1122,7 +1852,9 @@ bool NpuVisionService::RunVisionEmbed(const std::string& requested_model,
   }
   if (inst == nullptr || inst->spec.kind != ModelSpec::Kind::kSiglip) {
     if (error != nullptr) {
-      *error = "no SigLIP model loaded (load siglip-base-npu or siglip-so400m-npu in /admin)";
+      *error =
+          "no SigLIP model loaded (load siglip-base-npu or siglip-so400m-npu "
+          "in /admin)";
     }
     return false;
   }
@@ -1137,19 +1869,24 @@ bool NpuVisionService::RunVisionEmbed(const std::string& requested_model,
 
   eng::PaddleTensor x_in;
   x_in.shape = {1, 3, S, S};
-  x_in.data = ResizeNormalizeChw(img, S, S, {0.5F, 0.5F, 0.5F},
-                                 {0.5F, 0.5F, 0.5F});
+  x_in.data =
+      ResizeNormalizeChw(img, S, S, {0.5F, 0.5F, 0.5F}, {0.5F, 0.5F, 0.5F});
   std::vector<eng::PaddleTensor> outs;
-  if (!runner.Run(x_in, &outs, error)) return false;
+  if (!runner.Run(x_in, &outs, error))
+    return false;
   if (outs.empty() || outs[0].data.empty()) {
-    if (error != nullptr) *error = "siglip returned empty output";
+    if (error != nullptr)
+      *error = "siglip returned empty output";
     return false;
   }
   *embedding = std::move(outs[0].data);
   double norm_sq = 0.0;
-  for (float v : *embedding) norm_sq += static_cast<double>(v) * v;
-  const float inv = norm_sq > 0.0 ? static_cast<float>(1.0 / std::sqrt(norm_sq)) : 1.0F;
-  for (float& v : *embedding) v *= inv;
+  for (float v : *embedding)
+    norm_sq += static_cast<double>(v) * v;
+  const float inv =
+      norm_sq > 0.0 ? static_cast<float>(1.0 / std::sqrt(norm_sq)) : 1.0F;
+  for (float& v : *embedding)
+    v *= inv;
   return true;
 }
 
