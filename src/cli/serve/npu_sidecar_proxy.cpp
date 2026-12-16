@@ -678,12 +678,20 @@ std::string ResolveModelsRoot() {
 }
 
 std::string ResolveImagePython() {
-  if (const char* e = std::getenv("MBUFO_IMAGE_PYTHON");
-      e != nullptr && *e != '\0' && ::access(e, X_OK) == 0) {
+  const char* e = std::getenv("MBUFO_IMAGE_PYTHON");
+#if defined(_WIN32)
+  if (e != nullptr && *e != '\0') {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(e, ec)) return e;
+  }
+  return "python";  // resolved via PATH (PATHEXT) at spawn time
+#else
+  if (e != nullptr && *e != '\0' && ::access(e, X_OK) == 0) {
     return e;
   }
   if (::access("/usr/bin/python3", X_OK) == 0) return "/usr/bin/python3";
   return "python3";
+#endif
 }
 
 SidecarStartOptions NormalizeSidecarOptions(const SidecarLaunchSpec& spec,
