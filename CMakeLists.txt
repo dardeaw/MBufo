@@ -797,6 +797,21 @@ if (WIN32)
         "${MBUFO_OPENBLAS_DLL}" $<TARGET_FILE_DIR:mbufo>
       COMMENT "mbufo: staging libopenblas.dll beside exe")
   endif()
+  # System-tray launcher (Sunshine-style): icon only, opens the Admin UI,
+  # optionally spawns/stops mbufo.exe serve from mbufo-tray.ini.
+  add_executable(mbufo_tray WIN32 tools/windows/mbufo_tray.cpp)
+  target_compile_definitions(mbufo_tray PRIVATE UNICODE _UNICODE)
+  if (MINGW)
+    target_link_options(mbufo_tray PRIVATE -municode)
+  endif()
+  target_link_libraries(mbufo_tray PRIVATE shell32 winhttp)
+  set_target_properties(mbufo_tray PROPERTIES
+    WIN32_EXECUTABLE ON OUTPUT_NAME mbufo-tray)
+  add_dependencies(mbufo mbufo_tray)
+  add_custom_command(TARGET mbufo POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      $<TARGET_FILE:mbufo_tray> $<TARGET_FILE_DIR:mbufo>
+    COMMENT "mbufo: staging mbufo-tray.exe beside exe")
 endif()
 
 add_custom_target(mbufo-server ALL
