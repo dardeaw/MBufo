@@ -303,14 +303,13 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     const int& kbx, const int& iqs) {
   const block_q8_0* bq8_0 = (const block_q8_0*)vbq + kbx;
 
-  int v[VDR_Q8_0_Q8_1_MMVQ];
-  int u[VDR_Q8_0_Q8_1_MMVQ];
-
-#pragma unroll
-  for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
-    v[i] = get_int_b2(bq8_0->qs, iqs + i);
-    u[i] = get_int_b4(bq8_1->qs, iqs + i);
-  }
+  // iqs is even (multiple of VDR=2): the two int32 packs live in one
+  // 8-byte-aligned int2 at int2-index iqs/2. Bit-identical bytes to the
+  // two get_int_b2/get_int_b4 gathers (byte offset 4*iqs, 4*(iqs+1)).
+  const int2 v2 = reinterpret_cast<const int2*>(bq8_0->qs)[iqs / 2];
+  const int2 u2 = reinterpret_cast<const int2*>(bq8_1->qs)[iqs / 2];
+  const int v[VDR_Q8_0_Q8_1_MMVQ] = {v2.x, v2.y};
+  const int u[VDR_Q8_0_Q8_1_MMVQ] = {u2.x, u2.y};
 
   return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(
       v, u, bq8_0->d, __low2half(bq8_1->ds));
