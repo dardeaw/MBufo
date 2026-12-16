@@ -294,6 +294,7 @@ void CloseWinHandle(HANDLE* handle) {
 }
 
 struct WinChild {
+  WinChild() = default;
   HANDLE process = nullptr;
   HANDLE thread = nullptr;
   ~WinChild() {
@@ -335,7 +336,7 @@ bool WinCreatePipeEnds(HANDLE* read_end, HANDLE* write_end,
 bool RunCapture(const char* program, std::vector<std::string> storage,
                 std::string* output, std::string* error) {
 #if defined(_WIN32)
-  const std::wstring command_line = WinCommandLine(program, storage);
+  std::wstring command_line = WinCommandLine(program, storage);
   HANDLE read_end = nullptr;
   HANDLE write_end = nullptr;
   if (!WinCreatePipeEnds(&read_end, &write_end, /*read_inherited=*/false,
@@ -606,7 +607,7 @@ bool WriteSynchronizedMp4Windows(
       "18",         "-pix_fmt",  "yuv420p",   "-c:a",    "aac",
       "-b:a",       "192k",      "-movflags", "+faststart", output_path,
   };
-  const std::wstring command_line =
+  std::wstring command_line =
       WinCommandLine(FfmpegProgram(), argument_storage);
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
