@@ -21,6 +21,8 @@ are downloaded separately and are not part of the runtime package.
 | SigLIP base / so400m (NPU) | HF safetensors; image embeddings | [Status and results](siglip/README.md) |
 | InternVL2.5-1B (NPU) | Original-format safetensors; text/images | [Status and results](internvl2.5-1b/README.md) |
 | GOT-OCR2 (NPU) | HF safetensors; document image to text | [Status and results](got-ocr2/README.md) |
+| Qwen3.5-4B (NPU) | BF16 safetensors; text/images | [Usage](qwen3.5-4b/README.md) |
+| LFM3-VL-2B (NPU) | BF16 safetensors; text/images | [Usage](lfm3-vl-2b/README.md) |
 | Qwen3-VL-2B (NPU) | bf16 safetensors; text/images | [Status and results](qwen3-vl-2b/README.md) |
 
 Each model folder contains:
