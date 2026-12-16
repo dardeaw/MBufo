@@ -275,11 +275,7 @@ void AppendMessageSignature(const tokenization::ChatMessage& message,
 }
 
 void CollapseConsecutiveRepeatedHistory(
-    std::vector<tokenization::ChatMessage>* messages,
-    std::size_t* tail_repeat_count) {
-  if (tail_repeat_count != nullptr)
-    *tail_repeat_count = 0;
-  std::size_t max_tail_repeats = 0;
+    std::vector<tokenization::ChatMessage>* messages) {
   auto& history = *messages;
   if (history.size() < 2)
     return;
@@ -332,8 +328,6 @@ void CollapseConsecutiveRepeatedHistory(
     }
     if (end - begin >= 2) {
       const bool at_end = end == units.size();
-      if (at_end)
-        max_tail_repeats = std::max(max_tail_repeats, end - begin);
       const std::size_t removed =
           at_end ? (end - begin - 2) : (end - begin - 1);
       if (removed > 0) {
@@ -344,16 +338,6 @@ void CollapseConsecutiveRepeatedHistory(
           keep[u] = 0;
         }
         append_note(begin, removed);
-        if (at_end) {
-          history[units[end - 1].end - 1].content +=
-              (end - begin >= 4)
-                  ? "\n[Server loop guard: tool calling has been paused for "
-                    "this turn to break an infinite loop. Summarize what you "
-                    "have found so far and answer the user directly.]"
-                  : "\n[Server loop guard: this exact action already repeated; "
-                    "do not repeat it again -- use a different command/tool or "
-                    "answer directly.]";
-        }
       }
       begin = end;
       continue;
@@ -380,7 +364,6 @@ void CollapseConsecutiveRepeatedHistory(
       const std::size_t cycles = (segment_end - begin) / 2;
       std::size_t keep_from = segment_end;
       if (at_end && cycles >= 2) {
-        max_tail_repeats = std::max(max_tail_repeats, cycles);
         keep_from = segment_end - (partial ? 1 : 2);
       } else if (partial) {
         keep_from = segment_end - 1;
@@ -399,38 +382,6 @@ void CollapseConsecutiveRepeatedHistory(
     }
     ++begin;
   }
-  // Also catch interleaved / bouncing loops (e.g. A -> B -> C -> A -> B -> A)
-  // in the recent 10-unit tail window.
-  {
-    const std::size_t window_begin =
-        units.size() > 10 ? units.size() - 10 : 0;
-    std::size_t window_max = 0;
-    for (std::size_t i = window_begin; i < units.size(); ++i) {
-      if (!units[i].collapsible)
-        continue;
-      std::size_t count = 1;
-      for (std::size_t j = i + 1; j < units.size(); ++j) {
-        if (units[j].collapsible && units[j].signature == units[i].signature)
-          ++count;
-      }
-      if (count > window_max)
-        window_max = count;
-    }
-    if (window_max >= 3 && !removed_any) {
-      history[units.back().end - 1].content +=
-          (window_max >= 4)
-              ? "\n[Server loop guard: tool calling has been paused for this "
-                "turn to break an infinite loop. Summarize what you have found "
-                "so far and answer the user directly.]"
-              : "\n[Server loop guard: an identical action has repeated " +
-                    std::to_string(window_max) +
-                    " times in recent turns; do not repeat it again -- use a "
-                    "different tool/command or answer directly.]";
-    }
-    max_tail_repeats = std::max(max_tail_repeats, window_max);
-  }
-  if (tail_repeat_count != nullptr)
-    *tail_repeat_count = max_tail_repeats;
   if (!removed_any)
     return;
   std::vector<tokenization::ChatMessage> kept;
@@ -925,21 +876,12 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     }
     output->chat.messages.push_back(std::move(message));
   }
-  std::size_t tail_repeat_count = 0;
   if (RepeatedHistoryDedupEnabled()) {
-    CollapseConsecutiveRepeatedHistory(&output->chat.messages,
-                                       &tail_repeat_count);
+    CollapseConsecutiveRepeatedHistory(&output->chat.messages);
   }
 
   if (auto error = ParseToolControls(body, output))
     return error;
-  if (tail_repeat_count >= 4 && !output->chat.tools.empty() &&
-      output->chat.tool_choice == ChatRequest::ToolChoice::kAuto) {
-    // Circuit breaker: after 4 repeats in the tail window, pause tool calling
-    // for this turn so the model answers the user directly instead of looping.
-    output->chat.tool_choice = ChatRequest::ToolChoice::kNone;
-    output->chat.constrained_tools = false;
-  }
   std::string parse_error;
 
   if (!ParseReasoningOptions(body, &output->chat.reasoning, &parse_error)) {
@@ -1029,15 +971,6 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
           &parsed_sampling)) {
     return Error(400, "Bad Request", sampling_error->message,
                  sampling_error->code.c_str());
-  }
-  if (tail_repeat_count >= 2 && parsed_sampling.temperature > 0.0F) {
-    // Only relax sampling for this turn when a repetition loop is active at
-    // the tail of history; normal turns keep the model preset untouched.
-    parsed_sampling.temperature = std::max(parsed_sampling.temperature, 0.85F);
-    parsed_sampling.top_p = std::max(parsed_sampling.top_p, 0.95F);
-    if (parsed_sampling.top_k > 0) {
-      parsed_sampling.top_k = std::max(parsed_sampling.top_k, 40);
-    }
   }
   output->sampling = parsed_sampling;
   output->logprobs_count = parsed_sampling.logprobs;
