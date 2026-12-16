@@ -705,6 +705,44 @@ void mul_mat_vec_q8_multi(const NarrowQ80MultiArgs args,
 }
 
 
+// 4-row variant of mul_mat_vec_q8_multi for the single-token case:
+// each wave owns one (target, row), 4 rows per 128-thread block.
+// Same vec_dot order and warp reduction as the 1-row kernel.
+__global__ void __launch_bounds__(128) mul_mat_vec_q8_multi4(
+    const NarrowQ80MultiArgs args,
+    const block_q8_1* __restrict__ input,
+    const uint32_t ncols_x) {
+  constexpr int qi = QI8_0;
+  constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t row = blockIdx.x * 4u + wave;
+  uint32_t idx = 0;
+  uint32_t prev = 0;
+  for (uint32_t i = 0; i < args.n_targets; ++i) {
+    if (row < args.cum_rows[i]) {
+      idx = i;
+      break;
+    }
+    prev = args.cum_rows[i];
+  }
+  if (row >= args.cum_rows[args.n_targets - 1]) return;
+  const void* weights = args.w[idx];
+  float* output = args.out[idx];
+  const uint32_t rrow = row - prev;
+  const int blocks_per_row = static_cast<int>(ncols_x / QK8_0);
+  const int row_offset = static_cast<int>(rrow) * blocks_per_row;
+  const int kqs = vdr * (lane % (qi / vdr));
+  float sum = 0.0f;
+  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+       kbx += blocks_per_iter) {
+    sum += vec_dot_q8_0_q8_1(weights, input + kbx, row_offset + kbx, kqs);
+  }
+  sum = warp_reduce_sum<32>(sum);
+  if (lane == 0) output[rrow] = sum;
+}
+
 template <int ncols_dst, bool scatter = false>
 __launch_bounds__(32, 1) __global__
 void mul_mat_vec_q8_qkv(const void* __restrict__ wq,
@@ -795,7 +833,9 @@ bool LaunchNarrowQ80MultiDecode(const NarrowQ80Target* targets, std::size_t n_ta
   const auto grid = static_cast<unsigned>(total_rows);
   switch (tokens) {
     case 1:
-      nq::mul_mat_vec_q8_multi<1, false><<<grid, 32, 0, stream>>>(args, q8_input, ncols, stride);
+      nq::mul_mat_vec_q8_multi4<<<
+          static_cast<unsigned>((total_rows + 3) / 4), 128, 0, stream>>>(
+          args, q8_input, ncols);
       break;
     case 2:
       nq::mul_mat_vec_q8_multi<2, true><<<grid, 32, 0, stream>>>(args, q8_input, ncols, stride);
