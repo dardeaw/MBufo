@@ -1255,7 +1255,7 @@ void Lfm3SmartResize(int height, int width, int factor, int* out_h,
 bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
                    const mbufo::core::Image& img, std::vector<float>* features,
                    std::size_t* token_count, std::string* error) {
-  constexpr std::size_t VH = 1024, OUT = 2048;
+  constexpr std::size_t VH = 1024, OUT_DIM = 2048;
   constexpr int P = 16;
   constexpr float kEps = 1e-5F;
   int resized_h = 0, resized_w = 0;
@@ -1550,7 +1550,7 @@ bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
     const float v = hid[i];
     hid[i] = 0.5F * v * (1.0F + std::erf(v / std::sqrt(2.0F)));  // exact GELU
   }
-  if (!LinearQ4(engine, hid, NFEAT, 4096, w.proj2_w, OUT, w.proj2_b.data(),
+  if (!LinearQ4(engine, hid, NFEAT, 4096, w.proj2_w, OUT_DIM, w.proj2_b.data(),
                 features, error)) {
     if (error)
       *error = "lfm3 projector linear2 failed";
@@ -1608,7 +1608,7 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
         *error = "lfm3 vision tower failed";
       return false;
     }
-    feat.shape = {1, ntok, 2048};
+    feat.shape = {1, static_cast<long long>(ntok), 2048};
     vis_out.push_back(std::move(feat));
   } else if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
     x_in.shape = {1, 3, 1024, 1024};

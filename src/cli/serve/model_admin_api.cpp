@@ -31,6 +31,12 @@
 #include "src/core/compute/npu/npu_servable.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
+#include "src/core/platform/os_info.hpp"
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace mbufo::server {
 namespace {
@@ -339,6 +345,7 @@ std::size_t EstimateResidentBytes(const std::string& path) {
                                   512 * kMib);
 }
 
+#if !defined(_WIN32)
 std::size_t ReadProcMemKiB(const char* file_path, std::string_view key) {
   std::ifstream input(file_path);
   std::string line;
@@ -352,6 +359,7 @@ std::size_t ReadProcMemKiB(const char* file_path, std::string_view key) {
   }
   return 0;
 }
+#endif  // !defined(_WIN32) ReadProcMemKiB
 
 struct MemorySnapshot {
   std::size_t host_total_bytes{0};
@@ -391,12 +399,27 @@ struct MemorySnapshot {
 
 MemorySnapshot QueryMemorySnapshot(const MemoryProbe& probe) {
   MemorySnapshot snap;
+#if defined(_WIN32)
+  // Real values from the OS (GlobalMemoryStatusEx via the platform layer);
+  // /proc does not exist here and must not fall back to invented defaults.
+  if (const auto host = platform::QueryHostMemory(); host.has_value()) {
+    snap.host_total_bytes = host->total_bytes;
+    snap.host_available_bytes = host->available_bytes;
+  }
+  PROCESS_MEMORY_COUNTERS counters{sizeof(counters)};
+  if (GetProcessMemoryInfo(GetCurrentProcess(), &counters,
+                           sizeof(counters)) != FALSE) {
+    snap.process_rss_bytes =
+        static_cast<std::size_t>(counters.WorkingSetSize);
+  }
+#else
   snap.host_total_bytes =
       ReadProcMemKiB("/proc/meminfo", "MemTotal:") * 1024ull;
   snap.host_available_bytes =
       ReadProcMemKiB("/proc/meminfo", "MemAvailable:") * 1024ull;
   snap.process_rss_bytes =
       ReadProcMemKiB("/proc/self/status", "VmRSS:") * 1024ull;
+#endif
   if (probe) {
     snap.device_free_bytes = probe();
   }

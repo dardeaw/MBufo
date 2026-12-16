@@ -2318,7 +2318,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
     function renderMemoryBar() {
       const mem = stateModels.memory || {};
-      const totalMib = mem.host_total_mib || mem.device_total_mib || 126976;
+      const totalMib = mem.host_total_mib || mem.device_total_mib || 0;
       const availMib = mem.host_available_mib || mem.device_free_mib || 0;
       const rssMib = mem.process_rss_mib || 0;
 
