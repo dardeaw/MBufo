@@ -12,8 +12,9 @@ patchifier) and multi_modal_projector.*. This script exports both halves:
   convention (token_embd, attn_norm / post_attention_norm / ffn_norm /
   post_ffn_norm, ssm_in / ssm_conv1d / ssm_out for conv layers,
   attn_q/k/v/output + attn_gate + attn_q_norm/k_norm for attention layers,
-  ffn_gate=w1 / ffn_up=w3 / ffn_down=w2, output_norm). Weights stay BF16,
-  norms F32. `lfm3.layer_types` records the per-layer kind strings
+  ffn_gate=w1 / ffn_up=w3 / ffn_down=w2, output_norm). Weights and norms
+  are stored F32; the loader narrows matrices to F16 on device.
+  `lfm3.layer_types` records the per-layer kind strings
   ("conv" | "full_attention" | "sliding_attention") from the config.
 - mmproj GGUF, architecture `clip`, projector_type `lfm3_merger`: vision
   tensors under `v.blk.N.*` (ln1/ln2, attn_qkv fused? no — kept separate as
@@ -37,16 +38,15 @@ ARCH = "lfm3"
 
 
 def put(w, name, tensor):
-    """HF [out, in] -> gguf [in, out] (row-major flip handled by writer
-    convention: gguf stores [inner..outer], we pass the transposed numpy
-    view in C order)."""
+    """HF [out, in] -> GGUF [in, out]: the gguf writer reverses the numpy
+    shape when writing dims, so pass the HF array unchanged in C order."""
     t = tensor.detach().to(torch.float32) if tensor.dtype != torch.float32 else tensor
-    w.add_tensor(name, t.numpy().T.copy() if t.ndim == 2 else t.numpy())
+    w.add_tensor(name, t.numpy().copy())
 
 
 def put_f32(w, name, tensor):
     t = tensor.detach().float()
-    w.add_tensor(name, t.numpy().T.copy() if t.ndim == 2 else t.numpy())
+    w.add_tensor(name, t.numpy().copy())
 
 
 def main():
@@ -105,9 +105,10 @@ def main():
         w.add_eos_token_id(tc["eos_token_id"])
         w.add_pad_token_id(tc["pad_token_id"])
 
-        # Embedding table: HF [vocab, hidden] -> gguf [hidden, vocab].
+        # Embedding table: HF [vocab, hidden]; the writer reverses dims,
+        # so pass it unchanged (gguf dims become [hidden, vocab]).
         put(w, "token_embd.weight",
-            T("model.language_model.embed_tokens.weight").T.contiguous())
+            T("model.language_model.embed_tokens.weight"))
         put_f32(w, "output_norm.weight", T("model.language_model.embedding_norm.weight"))
 
         for i in range(n_layers):
@@ -124,9 +125,11 @@ def main():
             kind = layer_types[i]
             if kind == "conv":
                 put(w, gp + "ssm_in.weight", T(p + "conv.in_proj.weight"))
-                # HF depthwise conv weight [2048, 1, 7] -> gguf [7, 2048]
+                # HF depthwise conv weight [2048, 1, 7] -> numpy [7, 2048]:
+                # tap-major rows; the writer reverses it to gguf [2048, 7].
                 cwv = T(p + "conv.conv.weight").float()
-                w.add_tensor(gp + "ssm_conv1d.weight", cwv.numpy().reshape(2048, 7).T.copy())
+                w.add_tensor(gp + "ssm_conv1d.weight",
+                             cwv.numpy().reshape(2048, 7).T.copy())
                 put(w, gp + "ssm_out.weight", T(p + "conv.out_proj.weight"))
             else:
                 put(w, gp + "attn_q.weight", T(p + "self_attn.q_proj.weight"))
@@ -173,15 +176,17 @@ def main():
         m.add_key_value("clip.vision.rope_theta", float(vc["rope_parameters"]["rope_theta"]), VT.FLOAT32)
 
         # Patchifier [1024, 1536] with K = [C, T, Ph, Pw] -> split temporal
-        # halves into .weight / .weight.1 like Qwen mmproj patch embd.
+        # halves into .weight / .weight.1. Keep each half in HF native
+        # [hidden, 768] C-order; the writer reverses dims to gguf
+        # [768, hidden] with rows = hidden, which is exactly the GEMM
+        # layout the HIP vision encoder consumes. (The previous
+        # transposed [768, hidden] numpy payload scrambled every row.)
         pw = T("model.vision_tower.patchifier.weight").float()  # [1024, 3*2*16*16]
         pw = pw.reshape(1024, 3, 2, 16, 16)
         for t in (0, 1):
-            half = pw[:, :, t].reshape(1024, 3 * 256).T.contiguous()  # [768, 1024]
-            # gguf patch embd shape convention: [16, 16, 3, hidden]
-            g = half.reshape(16, 16, 3, 1024) if t == 0 else half.reshape(16, 16, 3, 1024)
+            half = pw[:, :, t].reshape(1024, 3 * 256).contiguous()  # [1024, 768]
             name = "v.patch_embd.weight" if t == 0 else "v.patch_embd.weight.1"
-            m.add_tensor(name, g.numpy().copy())
+            m.add_tensor(name, half.numpy().copy())
         put_f32(m, "v.embedding_norm.weight", T("model.vision_tower.embedding_norm.weight"))
 
         for i in range(vc["num_hidden_layers"]):
@@ -195,9 +200,12 @@ def main():
             kind = vc["layer_types"][i]
             if kind == "conv":
                 put(m, gp + "conv_in.weight", T(p + "conv.in_proj.weight"))
-                # [1024, 1, 3, 3] -> gguf [3, 3, 1024]
+                # HF [1024, 1, 3, 3]; write [1024, 9] channel-major so the
+                # writer reverses dims to gguf [1024, 3, 3] with
+                # w[c, tap] rows intact for the spatial kernel.
                 sw = T(p + "conv.spatial_conv.weight").float()
-                m.add_tensor(gp + "spatial_conv.weight", sw.numpy().reshape(1024, 9).T.copy().reshape(3, 3, 1024))
+                m.add_tensor(gp + "spatial_conv.weight",
+                             sw.numpy().reshape(1024, 9).copy())
                 put(m, gp + "conv_out.weight", T(p + "conv.out_proj.weight"))
             else:
                 put(m, gp + "attn_q.weight", T(p + "self_attn.q_proj.weight"))

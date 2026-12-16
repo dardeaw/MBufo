@@ -56,6 +56,7 @@
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
+#include "src/models/lfm3/engine.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/inkling/engine.hpp"
@@ -1145,6 +1146,42 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
 
+  if (reader->GetMetadataString("general.architecture") == "lfm3") {
+    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+      SetError(error,
+               "LFM3 HTTP models do not support speculative decoding "
+               "(pass --speculative off)");
+      return false;
+    }
+    if (kv_cache_quant != "f16") {
+      SetError(error, "LFM3 HTTP models only support --kv-cache-quant f16");
+      return false;
+    }
+    auto model = models::lfm3::Model::Load(
+        model_path,
+        models::lfm3::ModelOptions{
+            .max_context = max_context,
+            .kv_cache_quant = kv_cache_quant,
+            .vision_model_path = vision_model_path,
+        },
+        &load_error);
+    if (model == nullptr) {
+      SetError(error, "Failed to create LFM3 model: " + load_error);
+      return false;
+    }
+    std::cerr << "[lfm3] kv_cache_quant=" << kv_cache_quant
+              << " vision=" << (!vision_model_path.empty() ? "on" : "off")
+              << '\n';
+    if (DiskCacheEnabled(resolved_disk_cache_config)) {
+      SetError(error,
+               "LFM3 HTTP models do not support the persistent disk cache");
+      return false;
+    }
+    return load(std::move(model), error, max_context, session_count,
+                prefill_policy, scheduler_policy, speculative_config,
+                std::move(resolved_disk_cache_config), ram_cache_config);
+  }
+
   if (reader->GetMetadataString("general.architecture") == "gpt-oss") {
     if (!vision_model_path.empty()) {
       SetError(error, "GPT-OSS HTTP models do not support --mmproj");
@@ -2019,6 +2056,59 @@ bool InferenceBackend::load(
     new_state->supports_images = false;
     auto runner =
         MakeLlamaRunner(std::move(model), max_context);
+    new_state->model_id = runner->Descriptor().model_id;
+    new_state->max_context = max_context;
+    auto runner_pool = std::make_shared<TextRunnerPool>(
+        std::move(runner), session_count, std::nullopt, ram_cache_config);
+    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
+        std::move(runner_pool), prefill_policy, scheduler_policy);
+    {
+      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      impl_->state = std::move(new_state);
+    }
+    return true;
+  } catch (const std::exception& exception) {
+    SetError(error, exception.what());
+    return false;
+  }
+}
+
+bool InferenceBackend::load(
+    std::shared_ptr<models::lfm3::Model> model, std::string* error,
+    std::uint32_t max_context, std::size_t session_count,
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    TextSpeculativeConfig speculative_config,
+    TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config) {
+  if (model == nullptr) {
+    SetError(error, "LFM3 model must not be null");
+    return false;
+  }
+  if (max_context == 0) max_context = model->MaxContext();
+  if (session_count == 0) {
+    SetError(error, "HTTP session count must be at least one");
+    return false;
+  }
+  if (max_context == 0 || max_context > model->MaxContext()) {
+    SetError(error, "HTTP context exceeds the loaded LFM3 model context");
+    return false;
+  }
+  if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(error, "LFM3 HTTP models do not support speculative decoding");
+    return false;
+  }
+  if (DiskCacheEnabled(disk_cache_config)) {
+    SetError(error,
+             "LFM3 HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  try {
+    auto new_state = std::make_shared<Impl::State>();
+    new_state->sampling_defaults.model =
+        sampling::TextModelPreset::kUnspecified;
+    new_state->sampling_defaults.supplied = {};
+    new_state->supports_images = model->HasVision();
+    auto runner = MakeLfm3Runner(std::move(model), max_context);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     auto runner_pool = std::make_shared<TextRunnerPool>(

@@ -18,6 +18,7 @@
 #include "src/models/gptoss/engine.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/laguna/engine.hpp"
+#include "src/models/lfm3/engine.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -71,6 +72,9 @@ namespace mbufo::server {
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeGemma4Runner(
     std::shared_ptr<models::gemma4::Model> model, std::uint32_t max_context,
     std::string mtp_model_path, std::uint32_t max_draft_tokens);
+
+[[nodiscard]] std::shared_ptr<TextModelRunner> MakeLfm3Runner(
+    std::shared_ptr<models::lfm3::Model> model, std::uint32_t max_context);
 #endif
 
 }  // namespace mbufo::server

@@ -92,6 +92,7 @@ enum class ReasoningFamily : std::uint8_t {
   kLlama,
   kGlimmer,
   kGemma4,
+  kLfm3,
 };
 
 inline std::optional<ReasoningEffort> TryParseReasoningEffort(
@@ -177,6 +178,12 @@ inline ReasoningCapability CapabilityForFamily(ReasoningFamily family) {
     case ReasoningFamily::kGemma4:
       // Same pass-through, but the budget tags are empty so budgets do
       // not apply either. Advertised honestly as kUnknown.
+      return cap;
+    case ReasoningFamily::kLfm3:
+      // Official LFM3 template can open <think> by default; budgets are
+      // enforced by the runner's think tags.
+      cap.support = ThinkingSupport::kNative;
+      cap.supports_budget = true;
       return cap;
     case ReasoningFamily::kLlama:
     case ReasoningFamily::kUnknown:

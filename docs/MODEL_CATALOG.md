@@ -60,7 +60,7 @@ For quantization compatibility details and loader rules, see [QUANT_FORMATS.md](
 | **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | Graph runner + NPU Q8 decoder | `POST /v1/vision` | ✅ Served (`internvl2.5-1b-npu`; admin-loadable + MCP `mbufo_vision`) |
 | **Qwen3-VL-2B** | ViT + 2B LM | Graph runner + NPU Q8 decoder | `POST /v1/vision` | ✅ Served (`qwen3-vl-2b-npu`; admin-loadable + MCP `mbufo_vision`) |
 | **Qwen3.5-4B** | 24L ViT + hybrid 4B LM | Graph runner + NPU Q4NX decoder | `POST /v1/vision` | ✅ Served (`qwen3.5-4b-npu`; admin-loadable) |
-| **LFM3-VL-2B** | conv/attn ViT + LFM3 2B LM | Host FP32 vision + NPU Q4NX decoder | `POST /v1/vision` | ✅ Served (`lfm3-vl-2b-npu`; admin-loadable) |
+| **LFM3-VL-2B** | conv/attn ViT + LFM3 2B LM | Host FP32 vision + NPU Q4NX decoder; GPU HIP GGUF (text + mmproj) | `POST /v1/vision`; OpenAI chat on GPU | ✅ Served (`lfm3-vl-2b-npu`; admin-loadable) / GPU `serve llm --mmproj` |
 | **SigLIP base / so400m** | Vision tower | Graph runner, NPU attention | `POST /v1/embeddings` | ✅ Served (`siglip-base-npu`, `siglip-so400m-npu`; image embeddings + MCP `mbufo_embed`) |
 | **EmbeddingGemma 2** | ~0.3B | Q8 bfp16ebs8 (op graph) / Q4 q4nx | `/v1/embeddings` (NPU lane) | 🧪 NPU for longer inputs; host-fp32 twin serves inputs up to 128 tokens (`MBUFO_EMB_CPU_MAX_TOKENS`) |
 | **bge-m3** | 0.6B XLM-R | Q8 (op graph) | `/v1/embeddings` (NPU lane) | 🧪 NPU for longer inputs; host twin up to 12 tokens (encoder cos 0.999924) |

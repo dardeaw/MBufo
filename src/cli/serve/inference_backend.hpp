@@ -39,6 +39,9 @@ class Model;
 namespace mbufo::models::llama {
 class Model;
 }
+namespace mbufo::models::lfm3 {
+class Model;
+}
 namespace mbufo::models::laguna {
 class Model;
 }
@@ -225,6 +228,17 @@ public:
             TextDiskCacheConfig disk_cache_config = {},
             TextRunnerRamCacheOptions ram_cache_config = {});
   bool load(std::shared_ptr<models::llama::Model> model,
+            std::string* error, std::uint32_t max_context = 0,
+            std::size_t session_count = 1,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {},
+            TextSpeculativeConfig speculative_config = {},
+            TextDiskCacheConfig disk_cache_config = {},
+            TextRunnerRamCacheOptions ram_cache_config = {});
+  /// Installs a previously loaded LFM3 model with request-owned
+  /// Sync/Evaluate sessions and native snapshots. The persistent disk
+  /// cache is rejected until its payload version is pinned.
+  bool load(std::shared_ptr<models::lfm3::Model> model,
             std::string* error, std::uint32_t max_context = 0,
             std::size_t session_count = 1,
             TextPrefillPolicy prefill_policy = {},

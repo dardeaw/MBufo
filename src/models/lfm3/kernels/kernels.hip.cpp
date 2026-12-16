@@ -1,0 +1,334 @@
+// LFM3-only kernels. Everything else shared rides llama::kernels / core.
+#include "src/models/lfm3/kernels/kernels.hpp"
+
+#include <cmath>
+
+namespace mbufo::models::lfm3::kernels {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Per-head RMSNorm: one wavefront per (token, head); head_dim up to 256.
+// ---------------------------------------------------------------------------
+__global__ void HeadRmsNormKernel(const float* __restrict__ x,
+                                  const float* __restrict__ gamma,
+                                  float* __restrict__ out,
+                                  std::uint32_t heads, std::uint32_t d,
+                                  float eps) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  const float* row = x + (static_cast<std::size_t>(t) * heads + h) * d;
+  __shared__ float red[8];
+  __shared__ float inv_s;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t warp = threadIdx.x >> 5;
+  float v = 0.0f;
+  for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+    const float x0 = row[i];
+    v += x0 * x0;
+  }
+  v += __shfl_down_sync(0xffffffffull, v, 16);
+  v += __shfl_down_sync(0xffffffffull, v, 8);
+  v += __shfl_down_sync(0xffffffffull, v, 4);
+  v += __shfl_down_sync(0xffffffffull, v, 2);
+  v += __shfl_down_sync(0xffffffffull, v, 1);
+  if (lane == 0) red[warp] = v;
+  __syncthreads();
+  float total = 0.0f;
+  if (threadIdx.x < 8) total = red[threadIdx.x];
+  total += __shfl_down_sync(0xffffffffull, total, 4);
+  total += __shfl_down_sync(0xffffffffull, total, 2);
+  total += __shfl_down_sync(0xffffffffull, total, 1);
+  if (threadIdx.x == 0) inv_s = rsqrtf(total / static_cast<float>(d) + eps);
+  __syncthreads();
+  const float inv = inv_s;
+  float* orow = out + (static_cast<std::size_t>(t) * heads + h) * d;
+  for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+    orow[i] = row[i] * inv * gamma[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-tail partial RoPE, rotate-half layout (HF apply_rotary_pos_emb):
+// pairs are (i, i + rot_dim/2) for i < rot_dim/2; frequencies follow the
+// FULL head_dim progression; dims >= rot_dim are untouched.
+// ---------------------------------------------------------------------------
+__global__ void RopeZeroTailKernel(float* __restrict__ x, std::uint32_t heads,
+                                   std::uint32_t head_dim,
+                                   std::uint32_t rot_dim,
+                                   std::uint32_t start_pos, float theta) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  const std::uint32_t i = threadIdx.x;  // 0 .. rot_dim/2
+  if (i >= rot_dim / 2) return;
+  float* row = x + (static_cast<std::size_t>(t) * heads + h) * head_dim;
+  const float pos = static_cast<float>(start_pos + t);
+  const float inv_freq =
+      1.0f / powf(theta, (2.0f * static_cast<float>(i)) /
+                             static_cast<float>(head_dim));
+  const float ang = pos * inv_freq;
+  const float c = cosf(ang);
+  const float s = sinf(ang);
+  const std::uint32_t half = rot_dim / 2;
+  const float a = row[i];
+  const float b = row[i + half];
+  row[i] = a * c - b * s;
+  row[i + half] = a * s + b * c;
+}
+
+// ---------------------------------------------------------------------------
+// Gated depthwise causal conv.
+// Layouts: bct[t] = [B(0..H), C(H..2H), x(2H..3H)]; conv_w is [H, K] F16
+// (kernel taps in order: tap j multiplies position t-(K-1)+j); state is
+// [K-1, H] F32 rolling x-history (oldest first), zeroed at sequence start.
+// Prefill: one block per channel; threads stride over taps.
+// ---------------------------------------------------------------------------
+__global__ void GatedConvPrefillKernel(const float* __restrict__ bct,
+                                       const __half* __restrict__ conv_w,
+                                       float* __restrict__ gated,
+                                       std::uint32_t n_tokens,
+                                       std::uint32_t hidden,
+                                       std::uint32_t kernel) {
+  const std::uint32_t c = blockIdx.x;          // channel
+  const std::uint32_t t = blockIdx.y;          // token
+  const float* row = bct + static_cast<std::size_t>(t) * 3 * hidden;
+  // HF order: y = C * conv(B * x). The conv input at position s is
+  // B[s] * x[s] (the state history stores the same product).
+  float acc = 0.0f;
+  for (std::uint32_t j = 0; j < kernel; ++j) {
+    const std::int32_t src = static_cast<std::int32_t>(t) -
+                             static_cast<std::int32_t>(kernel - 1) +
+                             static_cast<std::int32_t>(j);
+    float bx = 0.0f;
+    if (src >= 0) {
+      const float* srow =
+          bct + static_cast<std::size_t>(src) * 3 * hidden;
+      bx = srow[c] * srow[2 * hidden + c];
+    }
+    acc += bx * __half2float(conv_w[static_cast<std::size_t>(j) * hidden + c]);
+  }
+  gated[static_cast<std::size_t>(t) * hidden + c] = row[hidden + c] * acc;
+}
+
+// Persists the last kernel-1 (B*x) rows of a prefill span into state
+// (HF caches the post-multiplication hidden states).
+__global__ void ConvStateSaveKernel(const float* __restrict__ bct,
+                                    float* __restrict__ state,
+                                    std::uint32_t n_tokens,
+                                    std::uint32_t hidden,
+                                    std::uint32_t kernel) {
+  const std::uint32_t c = blockIdx.x;
+  const std::uint32_t i = threadIdx.x;
+  const std::uint32_t keep = kernel - 1;
+  if (i >= keep) return;
+  const std::int32_t src = static_cast<std::int32_t>(n_tokens) -
+                           static_cast<std::int32_t>(keep) +
+                           static_cast<std::int32_t>(i);
+  float v = 0.0f;
+  if (src >= 0) {
+    const float* srow = bct + static_cast<std::size_t>(src) * 3 * hidden;
+    v = srow[c] * srow[2 * hidden + c];
+  }
+  state[static_cast<std::size_t>(i) * hidden + c] = v;
+}
+
+// Decode step: state holds the previous K-1 x values (oldest first). The
+// new row's x enters at tap K-1; afterwards the state shifts left by one
+// and stores the new x at the end. One block per channel.
+__global__ void GatedConvDecodeKernel(const float* __restrict__ bct_row,
+                                      const __half* __restrict__ conv_w,
+                                      float* __restrict__ gated,
+                                      float* __restrict__ state,
+                                      std::uint32_t hidden,
+                                      std::uint32_t kernel) {
+  const std::uint32_t c = blockIdx.x;
+  const float* st = state + c;
+  const __half* wcol = conv_w + c;
+  float acc = 0.0f;
+  for (std::uint32_t j = 0; j + 1 < kernel; ++j) {
+    acc += st[j * hidden] * __half2float(wcol[j * hidden]);
+  }
+  // State holds B*x history; the new row enters as B*x too.
+  const float bx_new = bct_row[c] * bct_row[2 * hidden + c];
+  acc += bx_new * __half2float(wcol[(kernel - 1) * hidden]);
+  gated[c] = bct_row[hidden + c] * acc;
+}
+
+// Compact shift kernel: state[c + j*H] = (j+1 < K-1) ? old state[c+(j+1)*H]
+// : B_new[c] * x_new[c]. Launched over (channel-blocks x (K-1) threads).
+__global__ void ConvStateShiftKernel(float* __restrict__ state,
+                                     const float* __restrict__ bct_row,
+                                     std::uint32_t hidden,
+                                     std::uint32_t kernel) {
+  const std::uint32_t c = blockIdx.x;
+  const std::uint32_t j = threadIdx.x;
+  if (j + 1 >= kernel) return;
+  float* dst = state + static_cast<std::size_t>(j) * hidden + c;
+  *dst = (j + 2 < kernel) ? state[static_cast<std::size_t>(j + 1) * hidden + c]
+                          : bct_row[c] * bct_row[2 * hidden + c];
+}
+
+// ---------------------------------------------------------------------------
+// Per-head sigmoid gate.
+// ---------------------------------------------------------------------------
+__global__ void SigmoidGateKernel(const float* __restrict__ attn,
+                                  const float* __restrict__ gate,
+                                  float* __restrict__ out,
+                                  std::uint32_t heads, std::uint32_t d) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  const std::size_t base =
+      (static_cast<std::size_t>(t) * heads + h) * d;
+  const float g = 1.0f / (1.0f + expf(-gate[static_cast<std::size_t>(t) * heads + h]));
+  for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+    out[base + i] = attn[base + i] * g;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sliding-window F16 attention (llama AttentionF16 shape + window start).
+// ---------------------------------------------------------------------------
+__global__ void AttentionWindowKernel(
+    const float* __restrict__ q, const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache, float* __restrict__ out,
+    std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t window,
+    float score_scale) {
+  const std::uint32_t h = blockIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t lane = threadIdx.x;
+  const std::uint32_t kvh = h / (heads / kv_heads);
+  const std::uint32_t pos = start_pos + t;
+  const std::uint32_t kv_begin = (window == 0 || pos + 1 <= window)
+                                     ? 0u
+                                     : (pos + 1 - window);
+  const std::uint32_t dpl = d <= 32u ? 1u : d / 32u;
+  const bool active = (lane * dpl < d);
+  const float* qrow = q + (static_cast<std::size_t>(t) * heads + h) * d;
+  float m = -1e30f;
+  float l = 0.0f;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  for (std::uint32_t j = kv_begin; j <= pos; ++j) {
+    const __half* krow =
+        k_cache + (static_cast<std::size_t>(j) * kv_heads + kvh) * d;
+    float dot = 0.0f;
+    if (active) {
+      for (std::uint32_t u = 0; u < dpl; ++u) {
+        const std::uint32_t e = lane * dpl + u;
+        dot += (e < d) ? qrow[e] * __half2float(krow[e]) : 0.0f;
+      }
+    }
+    dot += __shfl_down_sync(0xffffffffull, dot, 16);
+    dot += __shfl_down_sync(0xffffffffull, dot, 8);
+    dot += __shfl_down_sync(0xffffffffull, dot, 4);
+    dot += __shfl_down_sync(0xffffffffull, dot, 2);
+    dot += __shfl_down_sync(0xffffffffull, dot, 1);
+    const float full = __shfl_sync(0xffffffffull, dot, 0);
+    const float score = full * score_scale;
+    float m_new = m;
+    if (lane == 0) {
+      m_new = m > score ? m : score;
+    }
+    const float msh = __shfl_sync(0xffffffffull, m_new, 0);
+    const float corr = (lane == 0 && m == -1e30f) ? 0.0f : expf(m - msh);
+    const float wgt = expf(score - msh);
+    if (active) {
+      const __half* vrow =
+          v_cache + (static_cast<std::size_t>(j) * kv_heads + kvh) * d;
+      const std::uint32_t e0 = lane * dpl;
+      const float vs0 =
+          (dpl > 0 && e0 + 0 < d) ? __half2float(vrow[e0 + 0]) : 0.0f;
+      const float vs1 =
+          (dpl > 1 && e0 + 1 < d) ? __half2float(vrow[e0 + 1]) : 0.0f;
+      const float vs2 =
+          (dpl > 2 && e0 + 2 < d) ? __half2float(vrow[e0 + 2]) : 0.0f;
+      const float vs3 =
+          (dpl > 3 && e0 + 3 < d) ? __half2float(vrow[e0 + 3]) : 0.0f;
+      acc0 = acc0 * corr + wgt * vs0;
+      acc1 = acc1 * corr + wgt * vs1;
+      acc2 = acc2 * corr + wgt * vs2;
+      acc3 = acc3 * corr + wgt * vs3;
+    }
+    m = msh;
+    if (lane == 0) {
+      l = l * corr + wgt;
+    }
+  }
+  const float mf = __shfl_sync(0xffffffffull, m, 0);
+  const float lf = __shfl_sync(0xffffffffull, l, 0);
+  if (active) {
+    float* orow = out + (static_cast<std::size_t>(t) * heads + h) * d;
+    const float inv = 1.0f / lf;
+    const std::uint32_t e0 = lane * dpl;
+    const float fix = expf(m - mf) * inv;
+    if (dpl > 0 && e0 + 0 < d) orow[e0 + 0] = acc0 * fix;
+    if (dpl > 1 && e0 + 1 < d) orow[e0 + 1] = acc1 * fix;
+    if (dpl > 2 && e0 + 2 < d) orow[e0 + 2] = acc2 * fix;
+    if (dpl > 3 && e0 + 3 < d) orow[e0 + 3] = acc3 * fix;
+  }
+}
+
+}  // namespace
+
+void HeadRmsNorm(const float* x, const float* gamma, float* out,
+                 std::uint32_t n_tokens, std::uint32_t heads,
+                 std::uint32_t head_dim, float eps, hipStream_t stream) {
+  if (n_tokens == 0) return;
+  hipLaunchKernelGGL(HeadRmsNormKernel, dim3(n_tokens, heads), dim3(256), 0,
+                     stream, x, gamma, out, heads, head_dim, eps);
+}
+
+void RopeZeroTail(float* x, std::uint32_t n_tokens, std::uint32_t heads,
+                  std::uint32_t head_dim, std::uint32_t rot_dim,
+                  std::uint32_t start_pos, float theta, hipStream_t stream) {
+  if (n_tokens == 0 || rot_dim == 0) return;
+  hipLaunchKernelGGL(RopeZeroTailKernel, dim3(n_tokens, heads),
+                     dim3(rot_dim / 2), 0, stream, x, heads, head_dim, rot_dim,
+                     start_pos, theta);
+}
+
+void GatedConvPrefill(const float* bct, const __half* conv_w, float* gated,
+                      float* state, std::uint32_t n_tokens,
+                      std::uint32_t hidden, std::uint32_t kernel,
+                      hipStream_t stream) {
+  if (n_tokens == 0) return;
+  hipLaunchKernelGGL(GatedConvPrefillKernel, dim3(hidden, n_tokens), dim3(1),
+                     0, stream, bct, conv_w, gated, n_tokens, hidden, kernel);
+  if (state != nullptr && kernel > 1) {
+    hipLaunchKernelGGL(ConvStateSaveKernel, dim3(hidden), dim3(kernel - 1), 0,
+                       stream, bct, state, n_tokens, hidden, kernel);
+  }
+}
+
+void GatedConvDecode(const float* bct_row, const __half* conv_w, float* gated,
+                     float* state, std::uint32_t hidden, std::uint32_t kernel,
+                     hipStream_t stream) {
+  hipLaunchKernelGGL(GatedConvDecodeKernel, dim3(hidden), dim3(1), 0, stream,
+                     bct_row, conv_w, gated, state, hidden, kernel);
+  if (kernel > 1) {
+    hipLaunchKernelGGL(ConvStateShiftKernel, dim3(hidden),
+                       dim3(kernel - 1), 0, stream, state, bct_row, hidden,
+                       kernel);
+  }
+}
+
+void SigmoidGate(const float* attn, const float* gate, float* out,
+                 std::uint32_t n_tokens, std::uint32_t heads,
+                 std::uint32_t head_dim, hipStream_t stream) {
+  if (n_tokens == 0) return;
+  hipLaunchKernelGGL(SigmoidGateKernel, dim3(n_tokens, heads), dim3(256), 0,
+                     stream, attn, gate, out, heads, head_dim);
+}
+
+void AttentionF16Window(const float* q, const __half* k_cache,
+                        const __half* v_cache, float* out,
+                        std::uint32_t n_tokens, std::uint32_t start_pos,
+                        std::uint32_t heads, std::uint32_t kv_heads,
+                        std::uint32_t d, std::uint32_t window,
+                        float score_scale, hipStream_t stream) {
+  if (n_tokens == 0) return;
+  hipLaunchKernelGGL(AttentionWindowKernel, dim3(heads, n_tokens), dim3(32), 0,
+                     stream, q, k_cache, v_cache, out, n_tokens, start_pos,
+                     heads, kv_heads, d, window, score_scale);
+}
+
+}  // namespace mbufo::models::lfm3::kernels
