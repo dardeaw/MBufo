@@ -523,11 +523,11 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
     float* opnorm = impl.normed;
     if (l.is_attention) {
       Gemm(l.wq, opnorm, impl.qbuf, n, QD, H, impl.x16, stream, impl.q8_act,
-           impl.q8_act_capacity);
+           impl.q8_act_capacity, impl.preq, impl.preq_bytes);
       Gemm(l.wk, opnorm, impl.kbuf, n, KVD, H, impl.x16, stream, impl.q8_act,
-           impl.q8_act_capacity);
+           impl.q8_act_capacity, impl.preq, impl.preq_bytes);
       Gemm(l.wv, opnorm, impl.vbuf, n, KVD, H, impl.x16, stream, impl.q8_act,
-           impl.q8_act_capacity);
+           impl.q8_act_capacity, impl.preq, impl.preq_bytes);
       kernels::HeadRmsNorm(
           impl.qbuf, static_cast<const float*>(l.attn_q_norm.device), impl.qbuf,
           n, c.num_heads, c.head_dim, c.rms_eps, stream);
@@ -567,7 +567,7 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
       // 7680 >= 6144) as scratch.
       float* bct = impl.ffn_gate;
       Gemm(l.ssm_in, opnorm, bct, n, 3 * H, H, impl.x16, stream, impl.q8_act,
-           impl.q8_act_capacity);
+           impl.q8_act_capacity, impl.preq, impl.preq_bytes);
       const __half* conv_w = static_cast<const __half*>(l.ssm_conv1d.device);
       if (n == 1) {
         kernels::GatedConvDecode(bct, conv_w, impl.gated, impl.conv_state[il],
