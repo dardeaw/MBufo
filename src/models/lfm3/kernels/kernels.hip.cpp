@@ -171,28 +171,21 @@ __global__ void __launch_bounds__(256) GatedConvDecodeFusedKernel(
     std::uint32_t hidden, std::uint32_t kernel) {
   const std::uint32_t c0 = blockIdx.x * blockDim.x + threadIdx.x;
   if (c0 >= hidden) return;
-  const float bx_new = bct_row[c0] * bct_row[2 * hidden + c0];
+  float bx_new = bct_row[c0] * bct_row[2 * hidden + c0];
   float acc = 0.0f;
-  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f, t4 = 0.0f, t5 = 0.0f,
-        t6 = 0.0f;
-  // kernel <= 8 (launcher guard): taps 0..kernel-2 from state, in order.
-  if (kernel > 1) { t0 = state[c0]; acc += t0 * __half2float(conv_w[c0]); }
-  if (kernel > 2) { t1 = state[hidden + c0]; acc += t1 * __half2float(conv_w[hidden + c0]); }
-  if (kernel > 3) { t2 = state[2 * hidden + c0]; acc += t2 * __half2float(conv_w[2 * hidden + c0]); }
-  if (kernel > 4) { t3 = state[3 * hidden + c0]; acc += t3 * __half2float(conv_w[3 * hidden + c0]); }
-  if (kernel > 5) { t4 = state[4 * hidden + c0]; acc += t4 * __half2float(conv_w[4 * hidden + c0]); }
-  if (kernel > 6) { t5 = state[5 * hidden + c0]; acc += t5 * __half2float(conv_w[5 * hidden + c0]); }
-  if (kernel > 7) { t6 = state[6 * hidden + c0]; acc += t6 * __half2float(conv_w[6 * hidden + c0]); }
+  float taps[8];
+#pragma unroll
+  for (std::uint32_t j = 0; j + 1 < kernel; ++j) {
+    taps[j] = state[j * hidden + c0];
+    acc += taps[j] * __half2float(conv_w[j * hidden + c0]);
+  }
   acc += bx_new * __half2float(conv_w[(kernel - 1) * hidden + c0]);
   gated[c0] = bct_row[hidden + c0] * acc;
   // shift (reads already-captured taps; last slot gets bx_new)
-  if (kernel > 1) state[c0] = (kernel > 2) ? t1 : bx_new;
-  if (kernel > 2) state[hidden + c0] = (kernel > 3) ? t2 : bx_new;
-  if (kernel > 3) state[2 * hidden + c0] = (kernel > 4) ? t3 : bx_new;
-  if (kernel > 4) state[3 * hidden + c0] = (kernel > 5) ? t4 : bx_new;
-  if (kernel > 5) state[4 * hidden + c0] = (kernel > 6) ? t5 : bx_new;
-  if (kernel > 6) state[5 * hidden + c0] = (kernel > 7) ? t6 : bx_new;
-  if (kernel > 7) state[6 * hidden + c0] = bx_new;
+  for (std::uint32_t j = 0; j + 1 < kernel; ++j) {
+    state[j * hidden + c0] =
+        (j + 2 < kernel) ? taps[j + 1] : bx_new;
+  }
 }
 
 // Compact shift kernel: state[c + j*H] = (j+1 < K-1) ? old state[c+(j+1)*H]
