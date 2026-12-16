@@ -1,6 +1,3 @@
-#include "src/models/inkling/dspark.hpp"
-#include "src/models/inkling/stream_wait.hpp"
-
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -13,16 +10,19 @@
 
 #include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/models/inkling/dspark.hpp"
 #include "src/models/inkling/kernels/kernels.hpp"
+#include "src/models/inkling/stream_wait.hpp"
 
 namespace mbufo::models::inkling {
 namespace {
 
 inline bool CheckHip(hipError_t err, std::string* msg, const char* what) {
-  if (err == hipSuccess) return true;
+  if (err == hipSuccess)
+    return true;
   if (msg != nullptr) {
-    *msg = std::string("inkling-dspark: ") + what + ": " +
-           hipGetErrorString(err);
+    *msg =
+        std::string("inkling-dspark: ") + what + ": " + hipGetErrorString(err);
   }
   return false;
 }
@@ -64,16 +64,18 @@ __global__ void HeadRmsNormRopeF16StoreKernel(
     const float x0 = src[i0];
     const float x1 = src[i1];
     float ss = x0 * x0 + x1 * x1;
-    for (int off = 16; off > 0; off /= 2) ss += __shfl_xor(ss, off);
+    for (int off = 16; off > 0; off /= 2)
+      ss += __shfl_xor(ss, off);
     __shared__ float sm[2];
-    if ((tid & 31U) == 0U) sm[tid >> 5] = ss;
+    if ((tid & 31U) == 0U)
+      sm[tid >> 5] = ss;
     __syncthreads();
-    const float inv = rsqrtf((sm[0] + sm[1]) / static_cast<float>(head_dim) + eps);
+    const float inv =
+        rsqrtf((sm[0] + sm[1]) / static_cast<float>(head_dim) + eps);
     const float y0 = x0 * inv * q_norm[i0];
     const float y1 = x1 * inv * q_norm[i1];
-    const float freq =
-        powf(rope_theta, -2.0F * static_cast<float>(tid) /
-                             static_cast<float>(head_dim));
+    const float freq = powf(rope_theta, -2.0F * static_cast<float>(tid) /
+                                            static_cast<float>(head_dim));
     const float ang = static_cast<float>(pos) * freq;
     float s, c;
     __sincosf(ang, &s, &c);
@@ -92,16 +94,18 @@ __global__ void HeadRmsNormRopeF16StoreKernel(
     const float x0 = ksrc[i0];
     const float x1 = ksrc[i1];
     float ss = x0 * x0 + x1 * x1;
-    for (int off = 16; off > 0; off /= 2) ss += __shfl_xor(ss, off);
+    for (int off = 16; off > 0; off /= 2)
+      ss += __shfl_xor(ss, off);
     __shared__ float sm[2];
-    if ((tid & 31U) == 0U) sm[tid >> 5] = ss;
+    if ((tid & 31U) == 0U)
+      sm[tid >> 5] = ss;
     __syncthreads();
-    const float inv = rsqrtf((sm[0] + sm[1]) / static_cast<float>(head_dim) + eps);
+    const float inv =
+        rsqrtf((sm[0] + sm[1]) / static_cast<float>(head_dim) + eps);
     const float y0 = x0 * inv * k_norm[i0];
     const float y1 = x1 * inv * k_norm[i1];
-    const float freq =
-        powf(rope_theta, -2.0F * static_cast<float>(tid) /
-                             static_cast<float>(head_dim));
+    const float freq = powf(rope_theta, -2.0F * static_cast<float>(tid) /
+                                            static_cast<float>(head_dim));
     const float ang = static_cast<float>(pos) * freq;
     float s, c;
     __sincosf(ang, &s, &c);
@@ -136,16 +140,18 @@ __global__ void StoreCtxKvF16Kernel(
   const float k0 = ksrc[i0];
   const float k1 = ksrc[i1];
   float sk = k0 * k0 + k1 * k1;
-  for (int off = 16; off > 0; off /= 2) sk += __shfl_xor(sk, off);
+  for (int off = 16; off > 0; off /= 2)
+    sk += __shfl_xor(sk, off);
   __shared__ float sm[2];
-  if ((tid & 31U) == 0U) sm[tid >> 5] = sk;
+  if ((tid & 31U) == 0U)
+    sm[tid >> 5] = sk;
   __syncthreads();
-  const float invk = rsqrtf((sm[0] + sm[1]) / static_cast<float>(head_dim) + eps);
+  const float invk =
+      rsqrtf((sm[0] + sm[1]) / static_cast<float>(head_dim) + eps);
   const float ky0 = k0 * invk * k_norm[i0];
   const float ky1 = k1 * invk * k_norm[i1];
-  const float freq =
-      powf(rope_theta, -2.0F * static_cast<float>(tid) /
-                           static_cast<float>(head_dim));
+  const float freq = powf(rope_theta, -2.0F * static_cast<float>(tid) /
+                                          static_cast<float>(head_dim));
   const float ang = static_cast<float>(pos) * freq;
   float s, c;
   __sincosf(ang, &s, &c);
@@ -157,16 +163,204 @@ __global__ void StoreCtxKvF16Kernel(
   const float v1 = vsrc[i1];
   if (v_norm != nullptr) {
     float sv = v0 * v0 + v1 * v1;
-    for (int off = 16; off > 0; off /= 2) sv += __shfl_xor(sv, off);
-    if ((tid & 31U) == 0U) sm[tid >> 5] = sv;
+    for (int off = 16; off > 0; off /= 2)
+      sv += __shfl_xor(sv, off);
+    if ((tid & 31U) == 0U)
+      sm[tid >> 5] = sv;
     __syncthreads();
-    const float invv = rsqrtf((sm[0] + sm[1]) / static_cast<float>(head_dim) + eps);
+    const float invv =
+        rsqrtf((sm[0] + sm[1]) / static_cast<float>(head_dim) + eps);
     v_cache[kv_off + i0] = __float2half(v0 * invv * v_norm[i0]);
-    v_cache[kv_off + i1] =
-        __float2half(v1 * invv * v_norm[i1]);
+    v_cache[kv_off + i1] = __float2half(v1 * invv * v_norm[i1]);
   } else {
     v_cache[kv_off + i0] = __float2half(v0);
     v_cache[kv_off + i1] = __float2half(v1);
+  }
+}
+
+// ---- DFlash2 kernels (5 layers, block 8, heads 32/8, head_dim 128) ----
+// Dynamic grouped convolution over the 8 block rows: two taps, 144 groups
+// of 16 channels. coef layout: [row][side 2][tap 2][group 144].
+__global__ void DflashDynConvKernel(const float* __restrict__ x,
+                                    const float* __restrict__ coef,
+                                    const float* __restrict__ base, int side,
+                                    float* __restrict__ out,
+                                    std::uint32_t n_rows,
+                                    std::uint32_t hidden) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= static_cast<std::size_t>(n_rows) * hidden)
+    return;
+  const std::uint32_t t = static_cast<std::uint32_t>(i / hidden);
+  const std::uint32_t c = static_cast<std::uint32_t>(i % hidden);
+  const std::uint32_t g = c / 16U;
+  const float* cf = coef + static_cast<std::size_t>(t) * 576U +
+                    static_cast<std::size_t>(side) * 288U;
+  const float* b = base + static_cast<std::size_t>(side) * 2U * hidden;
+  float y = (b[c] + cf[g]) * x[i];
+  if (t % 8U != 0U) {
+    y += (b[hidden + c] + cf[144U + g]) * x[i - hidden];
+  }
+  out[i] = y;
+}
+
+// x += DynConv(y, side 1); h = rms_norm(x) * w. One block (768 threads,
+// 3 channels each) per row.
+__global__ void DflashConvAddNormKernel(const float* __restrict__ y,
+                                        const float* __restrict__ coef,
+                                        const float* __restrict__ base,
+                                        float* __restrict__ x,
+                                        const float* __restrict__ w,
+                                        float* __restrict__ h, float eps,
+                                        std::uint32_t hidden) {
+  __shared__ float red[24];
+  const std::uint32_t r = blockIdx.x;
+  const float* cf = coef + static_cast<std::size_t>(r) * 576U + 288U;
+  const float* b = base + 2U * hidden;
+  float v[3], ss = 0.0F;
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    const std::uint32_t c = threadIdx.x + 768U * static_cast<std::uint32_t>(t);
+    const std::uint32_t g = c / 16U;
+    const std::size_t o = static_cast<std::size_t>(r) * hidden + c;
+    float yc = (b[c] + cf[g]) * y[o];
+    if (r % 8U != 0U) {
+      yc += (b[hidden + c] + cf[144U + g]) * y[o - hidden];
+    }
+    v[t] = x[o] + yc;
+    x[o] = v[t];
+    ss += v[t] * v[t];
+  }
+  for (int off = 16; off > 0; off >>= 1)
+    ss += __shfl_xor(ss, off);
+  if ((threadIdx.x & 31U) == 0U)
+    red[threadIdx.x >> 5] = ss;
+  __syncthreads();
+  float tot = 0.0F;
+#pragma unroll
+  for (int i = 0; i < 24; ++i)
+    tot += red[i];
+  const float inv = rsqrtf(tot / static_cast<float>(hidden) + eps);
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    const std::uint32_t c = threadIdx.x + 768U * static_cast<std::uint32_t>(t);
+    const std::size_t o = static_cast<std::size_t>(r) * hidden + c;
+    h[o] = v[t] * inv * w[c];
+  }
+}
+
+// NeoX rope + per-head RMS norm, in place on q/k rows [8, heads, 128].
+// Grid (8 rows, q_heads+kv_heads), block 64 (lane d holds dims d and d+64).
+__global__ void DflashQkNormRopeKernel(
+    float* __restrict__ q, float* __restrict__ k, const float* __restrict__ qn,
+    const float* __restrict__ kn, const std::int32_t* __restrict__ pos,
+    float theta, float eps, std::uint32_t q_heads, std::uint32_t kv_heads) {
+  __shared__ float red[2];
+  const std::uint32_t r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+  const bool isq = h < q_heads;
+  float* x =
+      isq ? q + (static_cast<std::size_t>(r) * q_heads + h) * 128U
+          : k + (static_cast<std::size_t>(r) * kv_heads + (h - q_heads)) * 128U;
+  const float* w = isq ? qn : kn;
+  float x0 = x[d], x1 = x[d + 64U];
+  float ss = x0 * x0 + x1 * x1;
+  for (int off = 16; off > 0; off >>= 1)
+    ss += __shfl_xor(ss, off);
+  if ((d & 31U) == 0U)
+    red[d >> 5] = ss;
+  __syncthreads();
+  const float inv = rsqrtf((red[0] + red[1]) / 128.0F + eps);
+  x0 = x0 * inv * w[d];
+  x1 = x1 * inv * w[d + 64U];
+  const float freq = powf(theta, -2.0F * static_cast<float>(d) / 128.0F);
+  const float ang =
+      static_cast<float>(*pos + static_cast<std::int32_t>(r)) * freq;
+  float sn, cs;
+  __sincosf(ang, &sn, &cs);
+  const float a = x0, b = x1;
+  x[d] = a * cs - b * sn;
+  x[d + 64U] = b * cs + a * sn;
+}
+
+// Selector: one block per session. score[c] = softcap30(val[c] +
+// P[pred] . S[cand_c] . h), candidates walked in token order for sampled
+// draws (target's linear draw); greedy in bench mode takes the argmax.
+// seq fields are device pointers into the session scratch.
+struct DflashSelectSeq {
+  const float* vals;  // [7][16]
+  const int* ids;     // [7][16]
+  const float* hid;   // [7][256]
+  const float* sf;    // [7][16][256]
+  const float* pf;    // [7][16][256]
+  const float* pa;    // [256]
+  int* tokens;        // host-visible via d2_ids reuse? device [7]
+  float* conf;        // device [7]
+  int n;
+  float temperature;
+};
+__global__ void __launch_bounds__(256)
+    DflashSelectKernel(float cap, DflashSelectSeq q) {
+  __shared__ float red[8][16];
+  __shared__ float corr[16];
+  __shared__ int pred;
+  const int r = threadIdx.x, w = r / 32, l = r % 32;
+  for (int j = 0; j < q.n; ++j) {
+    const float* pr = j == 0 ? q.pa
+                             : q.pf + ((static_cast<std::size_t>(j - 1) * 16U +
+                                        static_cast<std::size_t>(pred)) *
+                                       256U);
+    const float a = pr[r] * q.hid[static_cast<std::size_t>(j) * 256U + r];
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      float v = a * q.sf[(static_cast<std::size_t>(j) * 16U +
+                          static_cast<std::size_t>(c)) *
+                             256U +
+                         r];
+      for (int off = 16; off > 0; off >>= 1)
+        v += __shfl_xor(v, off);
+      if (l == 0)
+        red[w][c] = v;
+    }
+    __syncthreads();
+    if (r < 16) {
+      float t = 0.0F;
+      for (int x = 0; x < 8; ++x)
+        t += red[x][r];
+      corr[r] = t;
+    }
+    __syncthreads();
+    if (r == 0) {
+      float sc[16], mx = -1e30F;
+      int best = 0;
+      for (int c = 0; c < 16; ++c) {
+        const float z = q.vals[static_cast<std::size_t>(j) * 16U + c] + corr[c];
+        sc[c] = cap > 0.0F ? cap * tanhf(z / cap) : z;
+        if (sc[c] > mx) {
+          mx = sc[c];
+          best = c;
+        }
+      }
+      float zz = 0.0F;
+      for (int c = 0; c < 16; ++c)
+        zz += __expf(sc[c] - mx);
+      q.tokens[j] = q.ids[static_cast<std::size_t>(j) * 16U + best];
+      q.conf[j] = 1.0F / zz;
+      pred = best;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void DflashSelfStoreKernel(const float* __restrict__ k,
+                                      const float* __restrict__ v,
+                                      __half* __restrict__ k_self,
+                                      __half* __restrict__ v_self,
+                                      std::size_t total) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < total) {
+    k_self[i] = __float2half(k[i]);
+    v_self[i] = __float2half(v[i]);
   }
 }
 
@@ -188,10 +382,9 @@ __global__ void DsparkBlockAttnKernel(
   const std::size_t kv_off_h = static_cast<std::size_t>(kvh) * 128U + lane * 4U;
 
   const std::uint32_t ctx_end = anchor_pos;
-  const std::uint32_t ctx_lo =
-      (window > 0 && anchor_pos + tok + 1U > window)
-          ? (anchor_pos + tok + 1U - window)
-          : 0U;
+  const std::uint32_t ctx_lo = (window > 0 && anchor_pos + tok + 1U > window)
+                                   ? (anchor_pos + tok + 1U - window)
+                                   : 0U;
 
   float m = -1e30F;
   float l = 0.0F;
@@ -204,7 +397,8 @@ __global__ void DsparkBlockAttnKernel(
     const float2 k0 = __half22float2(kh[0]);
     const float2 k1 = __half22float2(kh[1]);
     float dot = q4.x * k0.x + q4.y * k0.y + q4.z * k1.x + q4.w * k1.y;
-    for (int o = 16; o > 0; o /= 2) dot += __shfl_xor(dot, o);
+    for (int o = 16; o > 0; o /= 2)
+      dot += __shfl_xor(dot, o);
     const float sc = dot * scale;
     const float m_new = fmaxf(m, sc);
     const float alpha = __expf(m - m_new);
@@ -221,8 +415,10 @@ __global__ void DsparkBlockAttnKernel(
     m = m_new;
   };
 
-  for (std::uint32_t p = ctx_lo; p < ctx_end; ++p) attend(k_ctx, v_ctx, p);
-  for (std::uint32_t p = 0; p < n_block; ++p) attend(k_self, v_self, p);
+  for (std::uint32_t p = ctx_lo; p < ctx_end; ++p)
+    attend(k_ctx, v_ctx, p);
+  for (std::uint32_t p = 0; p < n_block; ++p)
+    attend(k_self, v_self, p);
 
   const float inv = (l > 0.0F) ? (1.0F / l) : 0.0F;
   *reinterpret_cast<float4*>(
@@ -246,7 +442,8 @@ __global__ void AddResidualKernel(float* __restrict__ x,
                                   std::size_t total) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < total) x[i] += y[i];
+  if (i < total)
+    x[i] += y[i];
 }
 
 __global__ void CopyMaskEmbdKernel(const float* __restrict__ mask_embd,
@@ -264,14 +461,17 @@ __device__ __forceinline__ float Bf16ToF32(std::uint16_t u) {
   return __uint_as_float(static_cast<std::uint32_t>(u) << 16);
 }
 
-__global__ void MarkovBuildZKernel(
-    const float* __restrict__ state, const std::uint16_t* __restrict__ w1,
-    const std::int32_t* __restrict__ d_prev_tok, const float* __restrict__ h_k,
-    const float* __restrict__ mk_ctx, float* __restrict__ z,
-    std::uint32_t rank, std::uint32_t hidden, std::uint32_t vocab) {
+__global__ void MarkovBuildZKernel(const float* __restrict__ state,
+                                   const std::uint16_t* __restrict__ w1,
+                                   const std::int32_t* __restrict__ d_prev_tok,
+                                   const float* __restrict__ h_k,
+                                   const float* __restrict__ mk_ctx,
+                                   float* __restrict__ z, std::uint32_t rank,
+                                   std::uint32_t hidden, std::uint32_t vocab) {
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   const std::uint32_t total = 2U * rank + 2U * hidden;
-  if (i >= total) return;
+  if (i >= total)
+    return;
   if (i < rank) {
     z[i] = state[i];
   } else if (i < 2U * rank) {
@@ -280,9 +480,10 @@ __global__ void MarkovBuildZKernel(
         (raw >= 0 && static_cast<std::uint32_t>(raw) < vocab)
             ? static_cast<std::uint32_t>(raw)
             : 0U;
-    z[i] = (raw >= 0 && static_cast<std::uint32_t>(raw) < vocab)
-               ? Bf16ToF32(w1[static_cast<std::size_t>(tok) * rank + (i - rank)])
-               : 0.0F;
+    z[i] =
+        (raw >= 0 && static_cast<std::uint32_t>(raw) < vocab)
+            ? Bf16ToF32(w1[static_cast<std::size_t>(tok) * rank + (i - rank)])
+            : 0.0F;
   } else if (i < 2U * rank + hidden) {
     z[i] = h_k[i - 2U * rank];
   } else {
@@ -297,16 +498,19 @@ __global__ void JointProjBf16Kernel(const std::uint16_t* __restrict__ w,
                                     std::uint32_t cols) {
   // grid = rows, block = 128 (4 wave32s)
   const std::uint32_t r = blockIdx.x;
-  if (r >= rows) return;
+  if (r >= rows)
+    return;
   const std::uint32_t tid = threadIdx.x;
   const std::uint16_t* wrow = w + static_cast<std::size_t>(r) * cols;
   float sum = 0.0F;
   for (std::uint32_t c = tid; c < cols; c += 128U) {
     sum += Bf16ToF32(wrow[c]) * z[c];
   }
-  for (int off = 16; off > 0; off /= 2) sum += __shfl_xor(sum, off);
+  for (int off = 16; off > 0; off /= 2)
+    sum += __shfl_xor(sum, off);
   __shared__ float sm[4];
-  if ((tid & 31U) == 0U) sm[tid >> 5] = sum;
+  if ((tid & 31U) == 0U)
+    sm[tid >> 5] = sum;
   __syncthreads();
   if (tid == 0U) {
     out[r] = sm[0] + sm[1] + sm[2] + sm[3] + bias[r];
@@ -317,7 +521,8 @@ __global__ void GruStepKernel(const float* __restrict__ proj,
                               float* __restrict__ state,
                               float* __restrict__ out, std::uint32_t rank) {
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rank) return;
+  if (i >= rank)
+    return;
   const float g = 1.0F / (1.0F + __expf(-proj[i]));
   const float c = tanhf(proj[rank + i]);
   state[i] = g * state[i] + (1.0F - g) * c;
@@ -332,13 +537,15 @@ __global__ void MarkovW2AddKernel(const std::uint16_t* __restrict__ w2,
   // 8 threads per vocab row -> 32 rows per 256-thread block
   __shared__ float s_out[256];
   const std::uint32_t tid = threadIdx.x;
-  if (tid < rank) s_out[tid] = out_vec[tid];
+  if (tid < rank)
+    s_out[tid] = out_vec[tid];
   __syncthreads();
 
   const std::uint32_t row_in_blk = tid >> 3;
   const std::uint32_t lane8 = tid & 7U;
   const std::uint32_t v = blockIdx.x * 32U + row_in_blk;
-  if (v >= vocab) return;
+  if (v >= vocab)
+    return;
 
   const std::uint16_t* wrow = w2 + static_cast<std::size_t>(v) * rank;
   const std::uint32_t k0 = lane8 * 32U;
@@ -352,7 +559,8 @@ __global__ void MarkovW2AddKernel(const std::uint16_t* __restrict__ w2,
            Bf16ToF32(u[2]) * s_out[k0 + j + 2U] +
            Bf16ToF32(u[3]) * s_out[k0 + j + 3U];
   }
-  for (int off = 4; off > 0; off /= 2) sum += __shfl_xor(sum, off);
+  for (int off = 4; off > 0; off /= 2)
+    sum += __shfl_xor(sum, off);
   if (lane8 == 0U) {
     logits[v] += sum + bias[v];
   }
@@ -380,6 +588,11 @@ struct DsparkModel::Impl {
     Mat attn_k_ctx{};
     Mat attn_v_ctx{};
     Mat attn_output{};
+    // DFlash2 only: dynamic-conv bases/projections (unused by DSpark).
+    const float* attn_conv_base{nullptr};
+    const float* ffn_conv_base{nullptr};
+    Mat attn_conv_proj{};
+    Mat ffn_conv_proj{};
     Mat ffn_gate{};
     Mat ffn_up{};
     Mat ffn_down{};
@@ -413,10 +626,21 @@ struct DsparkModel::Impl {
   const std::uint16_t* markov_w2{nullptr};
   const float* markov_w2_b{nullptr};
   std::array<Layer, kNumLayers> layers;
+  // DFlash2 only (kind == kDflash2): 5 layers, fc mix of the concatenated
+  // features, and the candidate selector's codebooks.
+  std::array<Layer, 5> d2_layers{};
+  Layer::Mat fc{};
+  const float* enc_norm{nullptr};
+  Layer::Mat sel_hidden{};
+  Layer::Mat sel_pred{};
+  Layer::Mat sel_succ{};
+  std::uint32_t sel_vocab_rows{0};
+  std::int32_t mask_id{200056};
 
   ~Impl() {
     for (void* p : device_allocs) {
-      if (p != nullptr) (void)hipFree(p);
+      if (p != nullptr)
+        (void)hipFree(p);
     }
   }
 };
@@ -429,15 +653,18 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
                                                std::string* error_msg) {
   (void)vocab_size;
   auto reader = core::GgufReader::OpenFile(dspark_path, error_msg);
-  if (!reader) return nullptr;
+  if (!reader)
+    return nullptr;
   if (reader->GetMetadataString("general.architecture") != "dflash") {
-    if (error_msg != nullptr) *error_msg = "dspark: expected dflash gguf";
+    if (error_msg != nullptr)
+      *error_msg = "dspark: expected dflash gguf";
     return nullptr;
   }
   const std::uint32_t h =
       reader->GetMetadataUint32("dflash.embedding_length").value_or(0);
   if (h != hidden_size) {
-    if (error_msg != nullptr) *error_msg = "dspark: hidden_size mismatch";
+    if (error_msg != nullptr)
+      *error_msg = "dspark: hidden_size mismatch";
     return nullptr;
   }
 
@@ -446,14 +673,23 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
   auto& im = *m->impl_;
   im.reader = std::move(reader);
   im.hidden = h;
-  im.ff = im.reader->GetMetadataUint32("dflash.feed_forward_length").value_or(9216);
-  im.q_heads = im.reader->GetMetadataUint32("dflash.attention.head_count").value_or(24);
-  im.kv_heads = im.reader->GetMetadataUint32("dflash.attention.head_count_kv").value_or(8);
-  im.head_dim = im.reader->GetMetadataUint32("dflash.attention.key_length").value_or(128);
-  im.window = im.reader->GetMetadataUint32("dflash.attention.sliding_window").value_or(1025);
-  im.rope_theta = im.reader->GetMetadataFloat32("dflash.rope.freq_base").value_or(1000000.0F);
-  im.rms_eps = im.reader->GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon").value_or(1e-6F);
-  im.softcap = im.reader->GetMetadataFloat32("dflash.final_logit_softcapping").value_or(30.0F);
+  im.ff =
+      im.reader->GetMetadataUint32("dflash.feed_forward_length").value_or(9216);
+  im.q_heads =
+      im.reader->GetMetadataUint32("dflash.attention.head_count").value_or(24);
+  im.kv_heads = im.reader->GetMetadataUint32("dflash.attention.head_count_kv")
+                    .value_or(8);
+  im.head_dim =
+      im.reader->GetMetadataUint32("dflash.attention.key_length").value_or(128);
+  im.window = im.reader->GetMetadataUint32("dflash.attention.sliding_window")
+                  .value_or(1025);
+  im.rope_theta = im.reader->GetMetadataFloat32("dflash.rope.freq_base")
+                      .value_or(1000000.0F);
+  im.rms_eps =
+      im.reader->GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon")
+          .value_or(1e-6F);
+  im.softcap = im.reader->GetMetadataFloat32("dflash.final_logit_softcapping")
+                   .value_or(30.0F);
 
   auto alloc_upload = [&](const std::string& name, const void* host_ptr,
                           std::size_t bytes, const void** out_ptr) -> bool {
@@ -461,7 +697,8 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
     if (!CheckHip(hipMalloc(&dev, bytes), error_msg, name.c_str()) ||
         !CheckHip(hipMemcpy(dev, host_ptr, bytes, hipMemcpyHostToDevice),
                   error_msg, name.c_str())) {
-      if (dev != nullptr) (void)hipFree(dev);
+      if (dev != nullptr)
+        (void)hipFree(dev);
       return false;
     }
     im.device_allocs.push_back(dev);
@@ -472,7 +709,8 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
   auto up_f32 = [&](const std::string& n, const float** p) -> bool {
     const auto* t = im.reader->FindTensor(n);
     if (t == nullptr) {
-      if (error_msg != nullptr) *error_msg = "dspark: missing tensor " + n;
+      if (error_msg != nullptr)
+        *error_msg = "dspark: missing tensor " + n;
       return false;
     }
     const std::size_t cnt = t->ElementCount();
@@ -490,13 +728,15 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
       return alloc_upload(n, tmp.data(), cnt * sizeof(float),
                           reinterpret_cast<const void**>(p));
     }
-    if (error_msg != nullptr) *error_msg = "dspark: bad f32/bf16 tensor " + n;
+    if (error_msg != nullptr)
+      *error_msg = "dspark: bad f32/bf16 tensor " + n;
     return false;
   };
   auto up_mat = [&](const std::string& n, Impl::Layer::Mat* out) -> bool {
     const auto* t = im.reader->FindTensor(n);
     if (t == nullptr) {
-      if (error_msg != nullptr) *error_msg = "dspark: missing tensor " + n;
+      if (error_msg != nullptr)
+        *error_msg = "dspark: missing tensor " + n;
       return false;
     }
     if (t->type == core::GgmlType::kQ8_0) {
@@ -524,13 +764,22 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
       return alloc_upload(n, tmp.data(), cnt * sizeof(std::uint16_t),
                           &out->ptr);
     }
-    if (error_msg != nullptr) *error_msg = "dspark: bad mat tensor " + n;
+    if (t->type == core::GgmlType::kQ4_K || t->type == core::GgmlType::kQ6_K ||
+        t->type == core::GgmlType::kQ4_0 || t->type == core::GgmlType::kQ5_K ||
+        t->type == core::GgmlType::kQ8_K) {
+      // K-quant blocks are 256/32-element; upload raw bytes, RowBytes-sized.
+      out->type = t->type;
+      return alloc_upload(n, t->data, t->size_bytes, &out->ptr);
+    }
+    if (error_msg != nullptr)
+      *error_msg = "dspark: bad mat tensor " + n;
     return false;
   };
   auto up_bf16 = [&](const std::string& n, const std::uint16_t** p) -> bool {
     const auto* t = im.reader->FindTensor(n);
     if (t == nullptr) {
-      if (error_msg != nullptr) *error_msg = "dspark: missing tensor " + n;
+      if (error_msg != nullptr)
+        *error_msg = "dspark: missing tensor " + n;
       return false;
     }
     const std::size_t cnt = t->ElementCount();
@@ -549,10 +798,84 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
       return alloc_upload(n, tmp.data(), cnt * sizeof(std::uint16_t),
                           reinterpret_cast<const void**>(p));
     }
-    if (error_msg != nullptr) *error_msg = "dspark: bad bf16 tensor " + n;
+    if (error_msg != nullptr)
+      *error_msg = "dspark: bad bf16 tensor " + n;
     return false;
   };
 
+  const bool dflash2 = [&] {
+    const auto nblk =
+        im.reader->GetMetadataUint32("dflash.block_count").value_or(0);
+    return nblk == 5U && im.reader->FindTensor("fc.weight") != nullptr &&
+           im.reader->FindTensor("selector_hidden.weight") != nullptr;
+  }();
+  if (dflash2) {
+    m->kind_ = DsparkModel::Kind::kDflash2;
+    if (im.reader->GetMetadataUint32("dflash.embedding_length").value_or(0) !=
+            2304U ||
+        im.reader->GetMetadataUint32("dflash.feed_forward_length")
+                .value_or(0) != 6912U ||
+        im.reader->GetMetadataUint32("dflash.attention.head_count")
+                .value_or(0) != 32U ||
+        im.reader->GetMetadataUint32("dflash.attention.head_count_kv")
+                .value_or(0) != 8U ||
+        im.reader->GetMetadataUint32("dflash.block_size").value_or(0) != 8U ||
+        im.reader->GetMetadataUint32("dflash.conv_kernel_size").value_or(0) !=
+            2U ||
+        im.reader->GetMetadataUint32("dflash.conv_group_size").value_or(0) !=
+            16U ||
+        im.reader->GetMetadataUint32("dflash.selector_rank").value_or(0) !=
+            256U ||
+        im.reader->GetMetadataUint32("dflash.selector_top_k").value_or(0) !=
+            16U ||
+        im.reader->GetMetadataUint32("dflash.attention.sliding_window")
+                .value_or(0) != 2048U ||
+        im.reader->GetMetadataString("dflash.selector_softcap_mode") !=
+            "after_correction") {
+      if (error_msg != nullptr) {
+        *error_msg = "dspark: unsupported DFlash2 hyperparameters";
+      }
+      return nullptr;
+    }
+    im.mask_id = static_cast<std::int32_t>(
+        im.reader->GetMetadataUint32("tokenizer.ggml.mask_token_id")
+            .value_or(200056U));
+    if (!up_mat("fc.weight", &im.fc) ||
+        !up_f32("enc.output_norm.weight", &im.enc_norm) ||
+        !up_f32("output_norm.weight", &im.output_norm) ||
+        !up_mat("selector_hidden.weight", &im.sel_hidden) ||
+        !up_mat("selector_predecessor.weight", &im.sel_pred) ||
+        !up_mat("selector_successor.weight", &im.sel_succ)) {
+      return nullptr;
+    }
+    const auto* pred = im.reader->FindTensor("selector_predecessor.weight");
+    im.sel_vocab_rows =
+        pred != nullptr
+            ? static_cast<std::uint32_t>(pred->ElementCount() / 256U)
+            : 0U;
+    for (std::uint32_t i = 0; i < 5U; ++i) {
+      const std::string pfx = "blk." + std::to_string(i) + ".";
+      auto& l = im.d2_layers[i];
+      if (!up_f32(pfx + "attn_norm.weight", &l.attn_norm) ||
+          !up_f32(pfx + "ffn_norm.weight", &l.ffn_norm) ||
+          !up_f32(pfx + "attn_q_norm.weight", &l.attn_q_norm) ||
+          !up_f32(pfx + "attn_k_norm.weight", &l.attn_k_norm) ||
+          !up_mat(pfx + "attn_q.weight", &l.attn_q) ||
+          !up_mat(pfx + "attn_k.weight", &l.attn_k) ||
+          !up_mat(pfx + "attn_v.weight", &l.attn_v) ||
+          !up_mat(pfx + "attn_output.weight", &l.attn_output) ||
+          !up_mat(pfx + "ffn_gate.weight", &l.ffn_gate) ||
+          !up_mat(pfx + "ffn_up.weight", &l.ffn_up) ||
+          !up_mat(pfx + "ffn_down.weight", &l.ffn_down) ||
+          !up_f32(pfx + "attn_conv_base", &l.attn_conv_base) ||
+          !up_f32(pfx + "ffn_conv_base", &l.ffn_conv_base) ||
+          !up_mat(pfx + "attn_conv_proj.weight", &l.attn_conv_proj) ||
+          !up_mat(pfx + "ffn_conv_proj.weight", &l.ffn_conv_proj)) {
+        return nullptr;
+      }
+    }
+    return m;
+  }
   if (!up_f32("mask_embd.weight", &im.mask_embd) ||
       !up_f32("token_embd_norm.weight", &im.token_embd_norm) ||
       !up_f32("output_norm.weight", &im.output_norm)) {
@@ -610,8 +933,39 @@ struct DsparkSession::Impl {
   std::uint32_t vocab_rows{0};
   std::vector<void*> allocs;
 
-  std::array<__half*, DsparkModel::kNumLayers> k_ctx_cache{};
-  std::array<__half*, DsparkModel::kNumLayers> v_ctx_cache{};
+  // Sized for the 5-layer DFlash2; DSpark uses the first 3.
+  std::array<__half*, 5> k_ctx_cache{};
+  std::array<__half*, 5> v_ctx_cache{};
+  std::uint32_t ctx_valid{0};  // DFlash2: highest injected position + 1
+  std::uint32_t ctx_first{0};  // DFlash2: first valid position (gaps reset)
+  // DFlash2 block scratch: [8, dim] rows x/h/q/k/v/y/g/u + conv coefficients.
+  float* d2_x{nullptr};
+  float* d2_h{nullptr};
+  float* d2_q{nullptr};
+  float* d2_k{nullptr};
+  float* d2_v{nullptr};
+  float* d2_o{nullptr};
+  float* d2_y{nullptr};
+  float* d2_g{nullptr};
+  float* d2_u{nullptr};
+  float* d2_coef{nullptr};
+  float* d2_pre{nullptr};  // [n_ctx_chunk, 1024] K/V GEMM output staging
+  float* d2_vpre{nullptr};
+  float* d2_hid{nullptr};   // [8, 256] selector hidden
+  float* d2_succ{nullptr};  // gathered codebook rows (host-staged F32)
+  float* d2_pred{nullptr};
+  float* d2_panc{nullptr};
+  float* d2_candv{nullptr};  // [8, 64] shortlist logits
+  std::int32_t* d2_candi{nullptr};
+  float* d2_vals{nullptr};  // [8, 16] top-16 values
+  std::int32_t* d2_ids{nullptr};
+  float* d2_h16f{nullptr};    // [8, hidden] F16-rounded normed rows
+  float* d2_fcbuf{nullptr};   // [512, 4*hidden] staged features
+  float* d2_enc{nullptr};     // [512, hidden] fc output / encoded rows
+  std::vector<float> h_succ;  // host staging for gathered rows
+  std::vector<float> h_pred;
+  std::vector<float> h_panc;
+  std::vector<float> h_feats;  // host-staged [n, 4*hidden] features
   __half* k_self{nullptr};
   __half* v_self{nullptr};
 
@@ -645,18 +999,22 @@ struct DsparkSession::Impl {
   std::size_t snap_stage_bytes{0};
 
   ~Impl() {
-    if (snap_stage != nullptr) (void)hipHostFree(snap_stage);
+    if (snap_stage != nullptr)
+      (void)hipHostFree(snap_stage);
     for (void* p : allocs) {
-      if (p != nullptr) (void)hipFree(p);
+      if (p != nullptr)
+        (void)hipFree(p);
     }
   }
 };
 
 DsparkSession::~DsparkSession() = default;
 
-std::unique_ptr<DsparkSession> DsparkSession::Create(
-    const DsparkModel& model, std::uint32_t max_context,
-    std::uint32_t vocab_rows, hipStream_t stream, std::string* error_msg) {
+std::unique_ptr<DsparkSession> DsparkSession::Create(const DsparkModel& model,
+                                                     std::uint32_t max_context,
+                                                     std::uint32_t vocab_rows,
+                                                     hipStream_t stream,
+                                                     std::string* error_msg) {
   auto s = std::unique_ptr<DsparkSession>(new DsparkSession());
   s->impl_ = std::make_unique<Impl>();
   auto& im = *s->impl_;
@@ -670,13 +1028,15 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(
 
   auto alloc = [&](auto** ptr, std::size_t bytes, const char* what) -> bool {
     void* dev = nullptr;
-    if (!CheckHip(hipMalloc(&dev, bytes), error_msg, what)) return false;
+    if (!CheckHip(hipMalloc(&dev, bytes), error_msg, what))
+      return false;
     im.allocs.push_back(dev);
     *ptr = reinterpret_cast<std::remove_reference_t<decltype(*ptr)>>(dev);
     return true;
   };
 
-  for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
+  const std::uint32_t n_draft_layers = model.NumLayers();
+  for (std::uint32_t i = 0; i < n_draft_layers; ++i) {
     if (!alloc(&im.k_ctx_cache[i],
                static_cast<std::size_t>(max_context) * kv_dim * sizeof(__half),
                "k_ctx") ||
@@ -686,9 +1046,43 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(
       return nullptr;
     }
   }
+  if (model.kind() == DsparkModel::Kind::kDflash2) {
+    const std::uint32_t H = mi.hidden;
+    const std::uint32_t QD = 4096U, KVD = 1024U, FF = 6912U;
+    if (!alloc(&im.d2_x, 8ULL * H * sizeof(float), "d2_x") ||
+        !alloc(&im.d2_h, 8ULL * H * sizeof(float), "d2_h") ||
+        !alloc(&im.d2_q, 8ULL * QD * sizeof(float), "d2_q") ||
+        !alloc(&im.d2_k, 8ULL * KVD * sizeof(float), "d2_k") ||
+        !alloc(&im.d2_v, 8ULL * KVD * sizeof(float), "d2_v") ||
+        !alloc(&im.d2_o, 8ULL * QD * sizeof(float), "d2_o") ||
+        !alloc(&im.d2_y, 8ULL * H * sizeof(float), "d2_y") ||
+        !alloc(&im.d2_g, 8ULL * FF * sizeof(float), "d2_g") ||
+        !alloc(&im.d2_u, 8ULL * FF * sizeof(float), "d2_u") ||
+        !alloc(&im.d2_coef, 8ULL * 576ULL * sizeof(float), "d2_coef") ||
+        !alloc(&im.d2_pre, 512ULL * KVD * sizeof(float), "d2_kpre") ||
+        !alloc(&im.d2_vpre, 512ULL * KVD * sizeof(float), "d2_vpre") ||
+        !alloc(&im.d2_hid, 8ULL * 256ULL * sizeof(float), "d2_hid") ||
+        !alloc(&im.d2_succ, 8ULL * 64ULL * 256ULL * sizeof(float), "d2_succ") ||
+        !alloc(&im.d2_pred, 8ULL * 64ULL * 256ULL * sizeof(float), "d2_pred") ||
+        !alloc(&im.d2_panc, 256ULL * sizeof(float), "d2_panc") ||
+        !alloc(&im.d2_candv, 8ULL * 64ULL * sizeof(float), "d2_candv") ||
+        !alloc(&im.d2_candi, 8ULL * 64ULL * sizeof(std::int32_t), "d2_candi") ||
+        !alloc(&im.d2_vals, 8ULL * 16ULL * sizeof(float), "d2_vals") ||
+        !alloc(&im.d2_ids, 8ULL * 16ULL * sizeof(std::int32_t), "d2_ids") ||
+        !alloc(&im.d2_h16f, 8ULL * H * sizeof(float), "d2_h16f") ||
+        !alloc(&im.d2_fcbuf, 512ULL * 4ULL * H * sizeof(float), "d2_fcbuf") ||
+        !alloc(&im.d2_enc, 512ULL * H * sizeof(float), "d2_enc")) {
+      return nullptr;
+    }
+    im.h_succ.resize(8ULL * 64ULL * 256ULL);
+    im.h_pred.resize(8ULL * 64ULL * 256ULL);
+    im.h_panc.resize(256ULL);
+  }
   if (!alloc(&im.k_self, 8ULL * kv_dim * sizeof(__half), "k_self") ||
       !alloc(&im.v_self, 8ULL * kv_dim * sizeof(__half), "v_self") ||
-      !alloc(&im.d_ctx_buf, static_cast<std::size_t>(max_context) * mi.hidden * sizeof(float), "ctx_buf") ||
+      !alloc(&im.d_ctx_buf,
+             static_cast<std::size_t>(max_context) * mi.hidden * sizeof(float),
+             "ctx_buf") ||
       !alloc(&im.d_x, 8ULL * mi.hidden * sizeof(float), "x") ||
       !alloc(&im.d_xn, 8ULL * mi.hidden * sizeof(float), "xn") ||
       !alloc(&im.d_q, 8ULL * q_dim * sizeof(float), "q") ||
@@ -702,24 +1096,31 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(
       !alloc(&im.d_tok, 8ULL * sizeof(std::int32_t), "tok") ||
       !alloc(&im.d_arg, 8ULL * sizeof(std::int32_t), "arg") ||
       !alloc(&im.d_arg_scratch,
-             8ULL * 64ULL * sizeof(core::compute::gemm::ArgmaxCandidate), "arg_s") ||
+             8ULL * 64ULL * sizeof(core::compute::gemm::ArgmaxCandidate),
+             "arg_s") ||
       !alloc(&im.d_preq, 256ULL * 1024ULL, "preq") ||
       !alloc(&im.d_x16, 8ULL * mi.ff * sizeof(__half), "x16") ||
-      !alloc(&im.d_x16_ctx, 512ULL * mi.hidden * sizeof(__half), "x16_ctx") ||
+      !alloc(&im.d_x16_ctx, 512ULL * 4ULL * mi.hidden * sizeof(__half),
+             "x16_ctx") ||
       !alloc(&im.d_k_ctx_tmp, 512ULL * kv_dim * sizeof(float), "k_ctx_tmp") ||
       !alloc(&im.d_v_ctx_tmp, 512ULL * kv_dim * sizeof(float), "v_ctx_tmp") ||
-      !alloc(&im.d_wdq, static_cast<std::size_t>(mi.ff) * mi.hidden * sizeof(__half), "wdq")) {
+      !alloc(&im.d_wdq,
+             static_cast<std::size_t>(std::max<std::uint32_t>(mi.ff, 9216U)) *
+                 mi.hidden * sizeof(__half),
+             "wdq")) {
     return nullptr;
   }
   if (mi.has_markov) {
-    if (!alloc(&im.d_markov_ctx,
-               static_cast<std::size_t>(max_context) * mi.hidden * sizeof(float),
-               "mk_ctx") ||
+    if (!alloc(
+            &im.d_markov_ctx,
+            static_cast<std::size_t>(max_context) * mi.hidden * sizeof(float),
+            "mk_ctx") ||
         !alloc(&im.d_mk_state, mi.markov_rank * sizeof(float), "mk_state") ||
         !alloc(&im.d_mk_z,
                (2ULL * mi.markov_rank + 2ULL * mi.hidden) * sizeof(float),
                "mk_z") ||
-        !alloc(&im.d_mk_proj, 3ULL * mi.markov_rank * sizeof(float), "mk_proj") ||
+        !alloc(&im.d_mk_proj, 3ULL * mi.markov_rank * sizeof(float),
+               "mk_proj") ||
         !alloc(&im.d_mk_out, mi.markov_rank * sizeof(float), "mk_out")) {
       return nullptr;
     }
@@ -728,7 +1129,7 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(
 }
 
 namespace {
-template <typename MatT>
+template<typename MatT>
 void DsparkGemm(const MatT& w, const float* x, __half* x16, __half* wdq,
                 std::size_t wdq_bytes, void* preq, std::size_t preq_bytes,
                 float* y, std::uint32_t n, std::uint32_t m, std::uint32_t k,
@@ -742,9 +1143,9 @@ void DsparkGemm(const MatT& w, const float* x, __half* x16, __half* wdq,
                                   stream)) {
     return;
   }
-  if (n == 1 &&
-      gemm::GemvDecode(w.ptr, static_cast<int>(w.type), x, y, n, m, k, preq,
-                       preq_bytes, stream) == ::mbufo::core::quant::Status::kOk) {
+  if (n == 1 && gemm::GemvDecode(w.ptr, static_cast<int>(w.type), x, y, n, m, k,
+                                 preq, preq_bytes,
+                                 stream) == ::mbufo::core::quant::Status::kOk) {
     return;
   }
   gemm::ConvertF32ToF16(x, x16, static_cast<std::size_t>(n) * k, stream);
@@ -756,12 +1157,81 @@ void DsparkGemm(const MatT& w, const float* x, __half* x16, __half* wdq,
 bool DsparkSession::CaptureContext(
     const std::array<const float*, DsparkModel::kNumTargetLayers>& target_h,
     std::uint32_t start_pos, std::uint32_t n_tokens, std::string* error_msg) {
-  if (n_tokens == 0) return true;
+  if (n_tokens == 0)
+    return true;
   auto& im = *impl_;
+  if (im.model->kind() == DsparkModel::Kind::kDflash2) {
+    const auto& mi = im.model->impl();
+    const std::uint32_t H = mi.hidden;
+    const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
+    const std::size_t wdq_bytes =
+        static_cast<std::size_t>(mi.ff) * mi.hidden * 2ULL;
+    if (start_pos > im.ctx_valid || start_pos < im.ctx_first) {
+      im.ctx_first = start_pos;
+    }
+    // Stage concatenated features host-side (4 layers per token), then run
+    // fc in <=512-row chunks through the shared prefill GEMM path.
+    im.h_feats.resize(static_cast<std::size_t>(n_tokens) * 4ULL * H);
+    hipError_t elem_err = hipSuccess;
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+      for (std::uint32_t l = 0; l < DsparkModel::kNumTargetLayers; ++l) {
+        elem_err = hipMemcpy(
+            im.h_feats.data() + (static_cast<std::size_t>(t) * 4U + l) * H,
+            target_h[l] + static_cast<std::size_t>(t) * H, H * sizeof(float),
+            hipMemcpyDeviceToHost);
+        if (elem_err != hipSuccess)
+          break;
+      }
+      if (elem_err != hipSuccess)
+        break;
+    }
+    if (elem_err != hipSuccess) {
+      if (error_msg != nullptr)
+        *error_msg = "dspark: feature staging failed";
+      return false;
+    }
+    // Device feature buffer: reuse d_ctx_buf ([max_ctx, hidden] floats; the
+    // chunked fc reads at most 512*4*H floats from its front).
+    float* d_feats = im.d2_fcbuf;
+    for (std::uint32_t off = 0; off < n_tokens; off += 512U) {
+      const std::uint32_t cnt = std::min(512U, n_tokens - off);
+      const std::size_t fbytes =
+          static_cast<std::size_t>(cnt) * 4ULL * H * sizeof(float);
+      if (hipMemcpyAsync(
+              d_feats,
+              im.h_feats.data() + static_cast<std::size_t>(off) * 4ULL * H,
+              fbytes, hipMemcpyHostToDevice, im.stream) != hipSuccess) {
+        if (error_msg != nullptr)
+          *error_msg = "dspark: feature upload failed";
+        return false;
+      }
+      DsparkGemm(mi.fc, d_feats, im.d_x16_ctx, im.d_wdq, wdq_bytes, im.d_preq,
+                 256ULL * 1024ULL, im.d2_enc, cnt, H, 4U * H, im.stream);
+      kernels::RmsNormGamma(im.d2_enc, mi.enc_norm, im.d2_enc, cnt, H,
+                            mi.rms_eps, im.stream);
+      for (std::uint32_t l = 0; l < 5U; ++l) {
+        const auto& ly = mi.d2_layers[l];
+        DsparkGemm(ly.attn_k, im.d2_enc, im.d_x16_ctx, im.d_wdq, wdq_bytes,
+                   im.d_preq, 256ULL * 1024ULL, im.d2_pre, cnt, kv_dim, H,
+                   im.stream);
+        DsparkGemm(ly.attn_v, im.d2_enc, im.d_x16_ctx, im.d_wdq, wdq_bytes,
+                   im.d_preq, 256ULL * 1024ULL, im.d2_vpre, cnt, kv_dim, H,
+                   im.stream);
+        hipLaunchKernelGGL(
+            StoreCtxKvF16Kernel, dim3(cnt, mi.kv_heads), dim3(mi.head_dim >> 1),
+            0, im.stream, im.d2_pre, im.d2_vpre, ly.attn_k_norm, nullptr,
+            im.k_ctx_cache[l], im.v_ctx_cache[l], start_pos + off, mi.kv_heads,
+            mi.head_dim, mi.rms_eps, mi.rope_theta);
+      }
+    }
+    im.ctx_valid = start_pos + n_tokens;
+    return true;
+  }
   const auto& mi = im.model->impl();
   const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
   const std::size_t elems = static_cast<std::size_t>(n_tokens) * mi.hidden;
-  const std::size_t wdq_bytes = static_cast<std::size_t>(mi.ff) * mi.hidden * 2ULL;
+  const std::size_t wdq_bytes =
+      static_cast<std::size_t>(mi.ff) * mi.hidden * 2ULL;
 
   for (std::uint32_t b = 0; b < DsparkModel::kNumLayers; ++b) {
     const auto& l = mi.layers[b];
@@ -771,18 +1241,21 @@ bool DsparkSession::CaptureContext(
                        elems);
     kernels::RmsNormGamma(im.d_ctx_buf, l.ctx_norm, im.d_ctx_buf, n_tokens,
                           mi.hidden, mi.rms_eps, im.stream);
-    // Process in chunks of 512 -> k_ctx, v_ctx (avoids 256x per-8-token Q8_0 dequant!)
+    // Process in chunks of 512 -> k_ctx, v_ctx (avoids 256x per-8-token Q8_0
+    // dequant!)
     for (std::uint32_t off = 0; off < n_tokens; off += 512U) {
       const std::uint32_t cnt = std::min(512U, n_tokens - off);
-      DsparkGemm(l.attn_k_ctx, im.d_ctx_buf + static_cast<std::size_t>(off) * mi.hidden,
+      DsparkGemm(l.attn_k_ctx,
+                 im.d_ctx_buf + static_cast<std::size_t>(off) * mi.hidden,
                  im.d_x16_ctx, im.d_wdq, wdq_bytes, im.d_preq, 256ULL * 1024ULL,
                  im.d_k_ctx_tmp, cnt, kv_dim, mi.hidden, im.stream);
-      DsparkGemm(l.attn_v_ctx, im.d_ctx_buf + static_cast<std::size_t>(off) * mi.hidden,
+      DsparkGemm(l.attn_v_ctx,
+                 im.d_ctx_buf + static_cast<std::size_t>(off) * mi.hidden,
                  im.d_x16_ctx, im.d_wdq, wdq_bytes, im.d_preq, 256ULL * 1024ULL,
                  im.d_v_ctx_tmp, cnt, kv_dim, mi.hidden, im.stream);
       hipLaunchKernelGGL(StoreCtxKvF16Kernel, dim3(cnt, mi.kv_heads),
                          dim3(mi.head_dim >> 1), 0, im.stream, im.d_k_ctx_tmp,
-                 im.d_v_ctx_tmp, l.attn_k_ctx_norm, l.attn_v_ctx_norm,
+                         im.d_v_ctx_tmp, l.attn_k_ctx_norm, l.attn_v_ctx_norm,
                          im.k_ctx_cache[b], im.v_ctx_cache[b], start_pos + off,
                          mi.kv_heads, mi.head_dim, mi.rms_eps, mi.rope_theta);
     }
@@ -801,13 +1274,357 @@ bool DsparkSession::CaptureContext(
   return true;
 }
 
-bool DsparkSession::DraftBlock(
-    std::int32_t anchor_token, std::uint32_t anchor_pos,
-    std::uint32_t n_draft, const TensorRef& target_token_embd,
-    const TensorRef& target_output, std::vector<std::int32_t>* out_drafts,
-    std::string* error_msg) {
+bool DsparkSession::DraftBlock(std::int32_t anchor_token,
+                               std::uint32_t anchor_pos, std::uint32_t n_draft,
+                               const TensorRef& target_token_embd,
+                               const TensorRef& target_output,
+                               std::vector<std::int32_t>* out_drafts,
+                               std::string* error_msg,
+                               const TensorRef* target_token_embd_norm) {
+  auto& im0 = *impl_;
+  if (im0.model->kind() == DsparkModel::Kind::kDflash2) {
+    const auto& mi = im0.model->impl();
+    const std::uint32_t H = mi.hidden;
+    const std::uint32_t QD = mi.q_heads * mi.head_dim;
+    const std::uint32_t KVD = mi.kv_heads * mi.head_dim;
+    const std::uint32_t FF = mi.ff;
+    const std::uint32_t n_blk = 1U + n_draft;
+    const std::size_t wdq_bytes = static_cast<std::size_t>(FF) * H * 2ULL;
+    if (n_draft == 0 || n_draft > DsparkModel::kMaxDraft) {
+      if (error_msg != nullptr)
+        *error_msg = "dspark: invalid n_draft";
+      return false;
+    }
+    // Block rows: row 0 = anchor embedding (target token_embd gather +
+    // token_embd norm), rows 1..7 = mask rows. Local token_embd_norm is the
+    // target's; DFlash2 has no own embedding table.
+    if (hipMemcpyAsync(im0.d_tok, &anchor_token, sizeof(std::int32_t),
+                       hipMemcpyHostToDevice, im0.stream) != hipSuccess) {
+      if (error_msg != nullptr)
+        *error_msg = "dspark: copy anchor failed";
+      return false;
+    }
+    const void* emb_dev = target_token_embd.device != nullptr
+                              ? target_token_embd.device
+                              : target_token_embd.data;
+    if (!core::compute::gemm::EmbedGather(
+            emb_dev, static_cast<int>(target_token_embd.type), im0.d_tok,
+            im0.d2_x, 1, H, im0.stream)) {
+      if (error_msg != nullptr)
+        *error_msg = "dspark: EmbedGather failed";
+      return false;
+    }
+    // Anchor row: target embedding scaled by its own token_embd_norm.
+    // (The engine passes weights_->token_embd_norm; DSpark keeps its own
+    // copy inside the draft GGUF and ignores this argument.)
+    const float* tok_norm = target_token_embd_norm != nullptr
+                                ? static_cast<const float*>(
+                                      target_token_embd_norm->device != nullptr
+                                          ? target_token_embd_norm->device
+                                          : target_token_embd_norm->data)
+                                : mi.token_embd_norm;
+    if (tok_norm == nullptr) {
+      if (error_msg != nullptr) {
+        *error_msg = "dspark: DFlash2 requires the target token_embd_norm";
+      }
+      return false;
+    }
+    kernels::RmsNormGamma(im0.d2_x, tok_norm, im0.d2_x, 1U, H, mi.rms_eps,
+                          im0.stream);
+    if (n_draft > 0) {
+      // Mask rows: the target embedding of the mask token, normed the same
+      // way (upstream Embed precomputes exactly this row once).
+      if (hipMemcpyAsync(im0.d_tok, &mi.mask_id, sizeof(std::int32_t),
+                         hipMemcpyHostToDevice, im0.stream) != hipSuccess ||
+          !core::compute::gemm::EmbedGather(
+              emb_dev, static_cast<int>(target_token_embd.type), im0.d_tok,
+              im0.d2_h, 1, H, im0.stream)) {
+        if (error_msg != nullptr) {
+          *error_msg = "dspark: mask EmbedGather failed";
+        }
+        return false;
+      }
+      kernels::RmsNormGamma(im0.d2_h, tok_norm, im0.d2_h, 1U, H, mi.rms_eps,
+                            im0.stream);
+      // Row 0 back to the anchor: EmbedGather wrote row 0 earlier; the mask
+      // gather above clobbered d2_h only. Broadcast mask row to rows 1..7.
+      for (std::uint32_t r = 1; r <= n_draft; ++r) {
+        hipMemcpyAsync(im0.d2_x + static_cast<std::size_t>(r) * H, im0.d2_h,
+                       H * sizeof(float), hipMemcpyDeviceToDevice, im0.stream);
+      }
+    }
+    const float attn_scale = 1.0F / std::sqrt(static_cast<float>(mi.head_dim));
+    std::vector<float> h_out(static_cast<std::size_t>(n_blk) * H);
+    for (std::uint32_t l = 0; l < 5U; ++l) {
+      const auto& ly = mi.d2_layers[l];
+      kernels::RmsNormGamma(im0.d2_x, ly.attn_norm, im0.d2_h, n_blk, H,
+                            mi.rms_eps, im0.stream);
+      DsparkGemm(ly.attn_conv_proj, im0.d2_h, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_coef, n_blk, 576U, H,
+                 im0.stream);
+      hipLaunchKernelGGL(
+          DflashDynConvKernel,
+          dim3(static_cast<unsigned>(
+              (static_cast<std::size_t>(n_blk) * H + 255U) / 256U)),
+          dim3(256), 0, im0.stream, im0.d2_h, im0.d2_coef, ly.attn_conv_base, 0,
+          im0.d2_y, n_blk, H);
+      hipMemcpyAsync(im0.d2_h, im0.d2_y,
+                     static_cast<std::size_t>(n_blk) * H * sizeof(float),
+                     hipMemcpyDeviceToDevice, im0.stream);
+      DsparkGemm(ly.attn_q, im0.d2_h, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_q, n_blk, QD, H,
+                 im0.stream);
+      DsparkGemm(ly.attn_k, im0.d2_h, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_k, n_blk, KVD, H,
+                 im0.stream);
+      DsparkGemm(ly.attn_v, im0.d2_h, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_v, n_blk, KVD, H,
+                 im0.stream);
+      {
+        std::int32_t pos_copy = static_cast<std::int32_t>(anchor_pos);
+        (void)hipMemcpyAsync(im0.d_tok, &pos_copy, sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, im0.stream);
+      }
+      hipLaunchKernelGGL(DflashQkNormRopeKernel,
+                         dim3(n_blk, mi.q_heads + mi.kv_heads), dim3(64), 0,
+                         im0.stream, im0.d2_q, im0.d2_k, ly.attn_q_norm,
+                         ly.attn_k_norm, im0.d_tok, mi.rope_theta, mi.rms_eps,
+                         mi.q_heads, mi.kv_heads);
+      // Block self K/V: the roped F32 block keys/values cast into the F16
+      // self cache the attention kernel reads (rows 0..n_blk-1). No second
+      // norm/rope: DflashQkNormRopeKernel already applied both in place.
+      hipLaunchKernelGGL(
+          DflashSelfStoreKernel,
+          dim3(static_cast<unsigned>(
+              (static_cast<std::size_t>(n_blk) * KVD + 255U) / 256U)),
+          dim3(256), 0, im0.stream, im0.d2_k, im0.d2_v, im0.k_self, im0.v_self,
+          static_cast<std::size_t>(n_blk) * KVD);
+      hipLaunchKernelGGL(DsparkBlockAttnKernel, dim3(n_blk, mi.q_heads),
+                         dim3(32), 0, im0.stream, im0.d2_q, im0.k_ctx_cache[l],
+                         im0.v_ctx_cache[l], im0.k_self, im0.v_self, im0.d2_o,
+                         anchor_pos, n_blk, mi.window, mi.q_heads, mi.kv_heads,
+                         attn_scale);
+      (void)0;
+      DsparkGemm(ly.attn_output, im0.d2_o, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_y, n_blk, H, QD,
+                 im0.stream);
+      hipLaunchKernelGGL(DflashConvAddNormKernel, dim3(n_blk), dim3(768), 0,
+                         im0.stream, im0.d2_y, im0.d2_coef, ly.attn_conv_base,
+                         im0.d2_x, ly.ffn_norm, im0.d2_h, mi.rms_eps, H);
+      DsparkGemm(ly.ffn_conv_proj, im0.d2_h, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_coef, n_blk, 576U, H,
+                 im0.stream);
+      hipLaunchKernelGGL(
+          DflashDynConvKernel,
+          dim3(static_cast<unsigned>(
+              (static_cast<std::size_t>(n_blk) * H + 255U) / 256U)),
+          dim3(256), 0, im0.stream, im0.d2_h, im0.d2_coef, ly.ffn_conv_base, 0,
+          im0.d2_y, n_blk, H);
+      hipMemcpyAsync(im0.d2_h, im0.d2_y,
+                     static_cast<std::size_t>(n_blk) * H * sizeof(float),
+                     hipMemcpyDeviceToDevice, im0.stream);
+      DsparkGemm(ly.ffn_gate, im0.d2_h, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_g, n_blk, FF, H,
+                 im0.stream);
+      DsparkGemm(ly.ffn_up, im0.d2_h, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_u, n_blk, FF, H,
+                 im0.stream);
+      hipLaunchKernelGGL(
+          SwiGluMulKernel,
+          dim3(static_cast<unsigned>(
+              (static_cast<std::size_t>(n_blk) * FF + 255U) / 256U)),
+          dim3(256), 0, im0.stream, im0.d2_g, im0.d2_u, im0.d2_g,
+          static_cast<std::size_t>(n_blk) * FF);
+      DsparkGemm(ly.ffn_down, im0.d2_g, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_y, n_blk, H, FF,
+                 im0.stream);
+      hipLaunchKernelGGL(
+          DflashConvAddNormKernel, dim3(n_blk), dim3(768), 0, im0.stream,
+          im0.d2_y, im0.d2_coef, ly.ffn_conv_base, im0.d2_x,
+          (l == 4U ? mi.output_norm : mi.d2_layers[l + 1U].attn_norm), im0.d2_h,
+          mi.rms_eps, H);
+    }
+    kernels::RmsNormGamma(im0.d2_x, mi.output_norm, im0.d2_h, n_blk, H,
+                          mi.rms_eps, im0.stream);
+    const void* out_dev = target_output.device != nullptr ? target_output.device
+                                                          : target_output.data;
+    const std::uint32_t vocab = im0.vocab_rows;
+    core::compute::gemm::ConvertF32ToF16(im0.d2_h + H, im0.d_x16,
+                                         static_cast<std::size_t>(n_draft) * H,
+                                         im0.stream);
+    if (core::compute::gemm::QuantGemmPrefill(
+            out_dev, static_cast<int>(target_output.type), im0.d_x16,
+            im0.d_logits, n_draft, vocab, H, im0.d_wdq, wdq_bytes,
+            im0.stream) != ::mbufo::core::quant::Status::kOk) {
+      if (error_msg != nullptr)
+        *error_msg = "dspark: lm_head failed";
+      return false;
+    }
+    core::compute::gemm::SoftCap(im0.d_logits, mi.softcap,
+                                 static_cast<std::size_t>(n_draft) * vocab,
+                                 im0.stream);
+    // Selector (greedy): head logits -> top-64 shortlist -> exact rescore
+    // -> top-16 -> codebook transition walk. All selection math runs
+    // host-side on staged logits/hidden rows; the walk itself is the
+    // device DflashSelectKernel.
+    {
+      const std::uint32_t vocab = im0.vocab_rows;
+      std::vector<float> h_logits(static_cast<std::size_t>(n_draft) * vocab);
+      std::vector<float> h_hid(static_cast<std::size_t>(n_blk) * H);
+      WaitStream(im0.stream);
+      if (hipMemcpy(h_logits.data(), im0.d_logits,
+                    h_logits.size() * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess ||
+          hipMemcpy(h_hid.data(), im0.d2_h, h_hid.size() * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        if (error_msg != nullptr)
+          *error_msg = "dspark: selector staging failed";
+        return false;
+      }
+      // hid = sel_hidden @ h16(rows 1..n_draft) on device (F32 GEMM path)
+      DsparkGemm(mi.sel_hidden, im0.d2_h + H, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d2_hid, n_draft, 256U, H,
+                 im0.stream);
+      // top-64 shortlist per row from the exact head logits.
+      struct Cand {
+        float v;
+        std::int32_t id;
+      };
+      std::vector<Cand> shortlist(static_cast<std::size_t>(n_draft) * 64U);
+      for (std::uint32_t r = 0; r < n_draft; ++r) {
+        Cand* lst = &shortlist[static_cast<std::size_t>(r) * 64U];
+        std::uint32_t nb = 0;
+        for (std::uint32_t v = 0; v < vocab; ++v) {
+          const float val = h_logits[static_cast<std::size_t>(r) * vocab + v];
+          std::uint32_t at = nb;
+          while (at > 0 &&
+                 (lst[at - 1].v < val ||
+                  (lst[at - 1].v == val && lst[at - 1].id > (std::int32_t)v))) {
+            --at;
+          }
+          if (at >= 64U)
+            continue;
+          const std::uint32_t lim = std::min(63U, nb);
+          for (std::uint32_t i2 = lim; i2 > at; --i2)
+            lst[i2] = lst[i2 - 1];
+          lst[at] = {val, static_cast<std::int32_t>(v)};
+          if (nb < 64U)
+            ++nb;
+        }
+      }
+      std::vector<float> h_vals(static_cast<std::size_t>(n_draft) * 16U);
+      std::vector<std::int32_t> h_ids(static_cast<std::size_t>(n_draft) * 16U);
+      for (std::uint32_t r = 0; r < n_draft; ++r) {
+        Cand* lst = &shortlist[static_cast<std::size_t>(r) * 64U];
+        float* vals = &h_vals[static_cast<std::size_t>(r) * 16U];
+        std::int32_t* ids = &h_ids[static_cast<std::size_t>(r) * 16U];
+        for (std::uint32_t k = 0; k < 16U; ++k) {
+          vals[k] = lst[k].v;
+          ids[k] = lst[k].id;
+        }
+      }
+      if (hipMemcpyAsync(im0.d2_vals, h_vals.data(),
+                         h_vals.size() * sizeof(float), hipMemcpyHostToDevice,
+                         im0.stream) != hipSuccess ||
+          hipMemcpyAsync(im0.d2_ids, h_ids.data(),
+                         h_ids.size() * sizeof(std::int32_t),
+                         hipMemcpyHostToDevice, im0.stream) != hipSuccess) {
+        if (error_msg != nullptr)
+          *error_msg = "dspark: selector upload failed";
+        return false;
+      }
+      // Gather codebook rows for the 16*n_draft candidates + anchor.
+      {
+        const auto* gp = static_cast<const std::uint8_t*>(mi.sel_pred.ptr);
+        const auto* gs = static_cast<const std::uint8_t*>(mi.sel_succ.ptr);
+        auto row_f32 = [](const std::uint8_t* base, std::int32_t tok,
+                          std::uint32_t rank, float* dst) {
+          // One Q4_K block per 256 elements; rank == 256 here.
+          const std::uint8_t* blk = base + static_cast<std::size_t>(tok) * 144U;
+          __half d, dmin;
+          std::memcpy(&d, blk, 2);
+          std::memcpy(&dmin, blk + 2, 2);
+          const float df = __half2float(d), mf = __half2float(dmin);
+          const std::uint8_t* scp = blk + 4;
+          const std::uint8_t* qs = blk + 16;
+          std::uint8_t sc8[8], mn8[8];
+          for (std::uint32_t j = 0; j < 4U; ++j) {
+            sc8[j] = scp[j] & 63U;
+            mn8[j] = scp[j + 4U] & 63U;
+          }
+          for (std::uint32_t j = 4U; j < 8U; ++j) {
+            sc8[j] = static_cast<std::uint8_t>((scp[j] & 0x0FU) |
+                                               ((scp[j - 4U] >> 6U) << 4U));
+            mn8[j] = static_cast<std::uint8_t>((scp[j] >> 4U) |
+                                               ((scp[j - 4U] >> 6U) << 4U));
+          }
+          for (std::uint32_t k = 0; k < 4U; ++k) {
+            const float d1 = df * static_cast<float>(sc8[2U * k]);
+            const float m1 = mf * static_cast<float>(mn8[2U * k]);
+            const float d2v = df * static_cast<float>(sc8[2U * k + 1U]);
+            const float m2 = mf * static_cast<float>(mn8[2U * k + 1U]);
+            for (std::uint32_t e = 0; e < 32U; ++e) {
+              const std::uint8_t byte = qs[k * 32U + e];
+              dst[k * 64U + e] = static_cast<float>(byte & 0x0FU) * d1 - m1;
+              dst[k * 64U + 32U + e] =
+                  static_cast<float>(byte >> 4U) * d2v - m2;
+            }
+          }
+          (void)rank;
+        };
+        for (std::uint32_t i = 0; i < n_draft * 16U; ++i) {
+          row_f32(gs, h_ids[i], 256U,
+                  &im0.h_succ[static_cast<std::size_t>(i) * 256U]);
+          row_f32(gp, h_ids[i], 256U,
+                  &im0.h_pred[static_cast<std::size_t>(i) * 256U]);
+        }
+        row_f32(gp, anchor_token, 256U, im0.h_panc.data());
+      }
+      if (hipMemcpyAsync(im0.d2_succ, im0.h_succ.data(),
+                         im0.h_succ.size() * sizeof(float),
+                         hipMemcpyHostToDevice, im0.stream) != hipSuccess ||
+          hipMemcpyAsync(im0.d2_pred, im0.h_pred.data(),
+                         im0.h_pred.size() * sizeof(float),
+                         hipMemcpyHostToDevice, im0.stream) != hipSuccess ||
+          hipMemcpyAsync(im0.d2_panc, im0.h_panc.data(), 256U * sizeof(float),
+                         hipMemcpyHostToDevice, im0.stream) != hipSuccess) {
+        if (error_msg != nullptr)
+          *error_msg = "dspark: codebook upload failed";
+        return false;
+      }
+      DflashSelectSeq seq{};
+      seq.vals = im0.d2_vals;
+      seq.ids = im0.d2_ids;
+      seq.hid = im0.d2_hid;
+      seq.sf = im0.d2_succ;
+      seq.pf = im0.d2_pred;
+      seq.pa = im0.d2_panc;
+      seq.tokens = im0.d_arg;
+      seq.conf = im0.d2_h16f;
+      seq.n = static_cast<int>(n_draft);
+      seq.temperature = 0.0F;
+      hipLaunchKernelGGL(DflashSelectKernel, dim3(1), dim3(256), 0, im0.stream,
+                         mi.softcap, seq);
+      if (hipGetLastError() != hipSuccess) {
+        if (error_msg != nullptr)
+          *error_msg = "dspark: selector launch failed";
+        return false;
+      }
+      out_drafts->resize(n_draft);
+      WaitStream(im0.stream);
+      if (hipMemcpy(out_drafts->data(), im0.d_arg,
+                    n_draft * sizeof(std::int32_t),
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        if (error_msg != nullptr)
+          *error_msg = "dspark: copy drafts failed";
+        return false;
+      }
+    }
+    return true;
+  }
   if (n_draft == 0 || n_draft > DsparkModel::kMaxDraft) {
-    if (error_msg != nullptr) *error_msg = "dspark: invalid n_draft";
+    if (error_msg != nullptr)
+      *error_msg = "dspark: invalid n_draft";
     return false;
   }
   auto& im = *impl_;
@@ -815,7 +1632,8 @@ bool DsparkSession::DraftBlock(
   const std::uint32_t n_blk = 1U + n_draft;
   const std::uint32_t q_dim = mi.q_heads * mi.head_dim;
   const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
-  const std::size_t wdq_bytes = static_cast<std::size_t>(mi.ff) * mi.hidden * 2ULL;
+  const std::size_t wdq_bytes =
+      static_cast<std::size_t>(mi.ff) * mi.hidden * 2ULL;
 
   if (!CheckHip(hipMemcpyAsync(im.d_tok, &anchor_token, sizeof(std::int32_t),
                                hipMemcpyHostToDevice, im.stream),
@@ -825,7 +1643,8 @@ bool DsparkSession::DraftBlock(
   if (!core::compute::gemm::EmbedGather(
           target_token_embd.device, static_cast<int>(target_token_embd.type),
           im.d_tok, im.d_x, 1, mi.hidden, im.stream)) {
-    if (error_msg != nullptr) *error_msg = "dspark: EmbedGather failed";
+    if (error_msg != nullptr)
+      *error_msg = "dspark: EmbedGather failed";
     return false;
   }
   kernels::RmsNormGamma(im.d_x, mi.token_embd_norm, im.d_x, 1, mi.hidden,
@@ -845,19 +1664,20 @@ bool DsparkSession::DraftBlock(
                256ULL * 1024ULL, im.d_k, n_blk, kv_dim, mi.hidden, im.stream);
     DsparkGemm(l.attn_v, im.d_xn, im.d_x16, im.d_wdq, wdq_bytes, im.d_preq,
                256ULL * 1024ULL, im.d_v, n_blk, kv_dim, mi.hidden, im.stream);
-    hipLaunchKernelGGL(HeadRmsNormRopeF16StoreKernel,
-                       dim3(n_blk, mi.q_heads + mi.kv_heads),
-                       dim3(mi.head_dim >> 1), 0, im.stream, im.d_q, im.d_k,
-                       im.d_v, l.attn_q_norm, l.attn_k_norm, im.k_self,
-                       im.v_self, im.d_q, anchor_pos, mi.q_heads, mi.kv_heads,
-                       mi.head_dim, mi.rms_eps, mi.rope_theta);
-    // Note: HeadRmsNormRopeF16StoreKernel wrote k_self/v_self at offset `anchor_pos`!
-    // Pass k_self/v_self shifted by `-anchor_pos`? Easier: pass `0` as start_pos for k_self/v_self?
-    // Wait: RoPE needs `anchor_pos + tok`, while k_self/v_self index is `tok`!
-    // Wait: in HeadRmsNormRopeF16StoreKernel, kv_off used `pos = start_pos + tok`.
-    // For k_self/v_self (sized 8), `kv_off` MUST be `(tok * kv_heads + h) * head_dim`!
-    // Let's fix that by passing `k_self - anchor_pos * kv_dim`? No, separate param or `0`!
-    // (We'll fix HeadRmsNormRopeF16StoreKernel to use `tok` for k_cache/v_cache below.)
+    hipLaunchKernelGGL(
+        HeadRmsNormRopeF16StoreKernel, dim3(n_blk, mi.q_heads + mi.kv_heads),
+        dim3(mi.head_dim >> 1), 0, im.stream, im.d_q, im.d_k, im.d_v,
+        l.attn_q_norm, l.attn_k_norm, im.k_self, im.v_self, im.d_q, anchor_pos,
+        mi.q_heads, mi.kv_heads, mi.head_dim, mi.rms_eps, mi.rope_theta);
+    // Note: HeadRmsNormRopeF16StoreKernel wrote k_self/v_self at offset
+    // `anchor_pos`! Pass k_self/v_self shifted by `-anchor_pos`? Easier: pass
+    // `0` as start_pos for k_self/v_self? Wait: RoPE needs `anchor_pos + tok`,
+    // while k_self/v_self index is `tok`! Wait: in
+    // HeadRmsNormRopeF16StoreKernel, kv_off used `pos = start_pos + tok`. For
+    // k_self/v_self (sized 8), `kv_off` MUST be `(tok * kv_heads + h) *
+    // head_dim`! Let's fix that by passing `k_self - anchor_pos * kv_dim`? No,
+    // separate param or `0`! (We'll fix HeadRmsNormRopeF16StoreKernel to use
+    // `tok` for k_cache/v_cache below.)
     hipLaunchKernelGGL(DsparkBlockAttnKernel, dim3(n_blk, mi.q_heads), dim3(32),
                        0, im.stream, im.d_q, im.k_ctx_cache[b],
                        im.v_ctx_cache[b], im.k_self, im.v_self, im.d_attn,
@@ -891,16 +1711,17 @@ bool DsparkSession::DraftBlock(
   kernels::RmsNormGamma(im.d_x, mi.output_norm, im.d_xn, n_blk, mi.hidden,
                         mi.rms_eps, im.stream);
   // Project positions 1..n_draft via target lm_head
-  const void* out_dev =
-      target_output.device != nullptr ? target_output.device : target_output.data;
+  const void* out_dev = target_output.device != nullptr ? target_output.device
+                                                        : target_output.data;
   core::compute::gemm::ConvertF32ToF16(
       im.d_xn + mi.hidden, im.d_x16,
       static_cast<std::size_t>(n_draft) * mi.hidden, im.stream);
   if (core::compute::gemm::QuantGemmPrefill(
           out_dev, static_cast<int>(target_output.type), im.d_x16, im.d_logits,
-          n_draft, im.vocab_rows, mi.hidden, im.d_wdq, wdq_bytes, im.stream) !=
-      ::mbufo::core::quant::Status::kOk) {
-    if (error_msg != nullptr) *error_msg = "dspark: lm_head QuantGemmPrefill failed";
+          n_draft, im.vocab_rows, mi.hidden, im.d_wdq, wdq_bytes,
+          im.stream) != ::mbufo::core::quant::Status::kOk) {
+    if (error_msg != nullptr)
+      *error_msg = "dspark: lm_head QuantGemmPrefill failed";
     return false;
   }
   if (mi.has_markov) {
@@ -931,17 +1752,18 @@ bool DsparkSession::DraftBlock(
       hipLaunchKernelGGL(GruStepKernel, dim3((mi.markov_rank + 255U) / 256U),
                          dim3(256), 0, im.stream, im.d_mk_proj, im.d_mk_state,
                          im.d_mk_out, mi.markov_rank);
-      hipLaunchKernelGGL(MarkovW2AddKernel,
-                         dim3((mi.markov_vocab + 31U) / 32U), dim3(256), 0,
-                         im.stream, mi.markov_w2, mi.markov_w2_b, im.d_mk_out,
-                         lg_k, mi.markov_vocab, mi.markov_rank);
-      core::compute::gemm::SoftCap(lg_k, mi.softcap, mi.markov_vocab, im.stream);
+      hipLaunchKernelGGL(MarkovW2AddKernel, dim3((mi.markov_vocab + 31U) / 32U),
+                         dim3(256), 0, im.stream, mi.markov_w2, mi.markov_w2_b,
+                         im.d_mk_out, lg_k, mi.markov_vocab, mi.markov_rank);
+      core::compute::gemm::SoftCap(lg_k, mi.softcap, mi.markov_vocab,
+                                   im.stream);
       core::compute::gemm::Argmax(lg_k, scratch, im.d_arg + k, 1,
                                   mi.markov_vocab, im.stream);
     }
   } else {
     core::compute::gemm::Argmax(
-        im.d_logits, static_cast<core::compute::gemm::ArgmaxCandidate*>(im.d_arg_scratch),
+        im.d_logits,
+        static_cast<core::compute::gemm::ArgmaxCandidate*>(im.d_arg_scratch),
         im.d_arg, n_draft, im.vocab_rows, im.stream);
   }
   out_drafts->resize(n_draft);
@@ -957,10 +1779,12 @@ bool DsparkSession::DraftBlock(
 }
 
 std::size_t DsparkSession::SnapshotBytes(std::uint32_t pos) const noexcept {
-  if (!impl_ || !impl_->model || pos == 0) return 0;
+  if (!impl_ || !impl_->model || pos == 0)
+    return 0;
   const auto& mi = impl_->model->impl();
   const std::uint32_t clamped = std::min(pos, impl_->max_context);
-  const std::size_t kv_dim = static_cast<std::size_t>(mi.kv_heads) * mi.head_dim;
+  const std::size_t kv_dim =
+      static_cast<std::size_t>(mi.kv_heads) * mi.head_dim;
   std::size_t total = static_cast<std::size_t>(DsparkModel::kNumLayers) * 2ULL *
                       clamped * kv_dim * sizeof(std::uint16_t);
   if (impl_->d_markov_ctx != nullptr) {
@@ -972,13 +1796,15 @@ std::size_t DsparkSession::SnapshotBytes(std::uint32_t pos) const noexcept {
 bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
                                  std::string* error_msg) const {
   if (!impl_ || !impl_->model || out == nullptr) {
-    if (error_msg) *error_msg = "dspark: invalid snapshot target";
+    if (error_msg)
+      *error_msg = "dspark: invalid snapshot target";
     return false;
   }
   auto& im = *impl_;
   const auto& mi = im.model->impl();
   if (pos > im.max_context) {
-    if (error_msg) *error_msg = "dspark: snapshot pos exceeds max_context";
+    if (error_msg)
+      *error_msg = "dspark: snapshot pos exceeds max_context";
     return false;
   }
   out->pos = pos;
@@ -986,8 +1812,9 @@ bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
   out->hidden = mi.hidden;
   const std::size_t kv_elems = static_cast<std::size_t>(pos) * out->kv_dim;
   const std::size_t kv_bytes = kv_elems * sizeof(__half);
-  const std::size_t mk_elems =
-      (im.d_markov_ctx != nullptr) ? static_cast<std::size_t>(pos) * mi.hidden : 0;
+  const std::size_t mk_elems = (im.d_markov_ctx != nullptr)
+                                   ? static_cast<std::size_t>(pos) * mi.hidden
+                                   : 0;
   const std::size_t mk_bytes = mk_elems * sizeof(float);
   const std::size_t max_bytes = std::max(kv_bytes, mk_bytes);
   if (max_bytes > 0 && im.snap_stage_bytes < max_bytes) {
@@ -996,15 +1823,17 @@ bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
       im.snap_stage = nullptr;
       im.snap_stage_bytes = 0;
     }
-    if (!CheckHip(hipHostMalloc(&im.snap_stage, max_bytes, hipHostMallocDefault),
-                  error_msg, "dspark snap stage")) {
+    if (!CheckHip(
+            hipHostMalloc(&im.snap_stage, max_bytes, hipHostMallocDefault),
+            error_msg, "dspark snap stage")) {
       return false;
     }
     im.snap_stage_bytes = max_bytes;
   }
-  auto copy_d2h = [&](void* dst_vec_data, const void* src_dev, std::size_t bytes,
-                      const char* what) -> bool {
-    if (bytes == 0) return true;
+  auto copy_d2h = [&](void* dst_vec_data, const void* src_dev,
+                      std::size_t bytes, const char* what) -> bool {
+    if (bytes == 0)
+      return true;
     if (!CheckHip(hipMemcpyAsync(im.snap_stage, src_dev, bytes,
                                  hipMemcpyDeviceToHost, im.stream),
                   error_msg, what) ||
@@ -1017,14 +1846,17 @@ bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
   for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
     out->k_ctx[i].resize(kv_elems);
     out->v_ctx[i].resize(kv_elems);
-    if (!copy_d2h(out->k_ctx[i].data(), im.k_ctx_cache[i], kv_bytes, "dspark snap k_ctx") ||
-        !copy_d2h(out->v_ctx[i].data(), im.v_ctx_cache[i], kv_bytes, "dspark snap v_ctx")) {
+    if (!copy_d2h(out->k_ctx[i].data(), im.k_ctx_cache[i], kv_bytes,
+                  "dspark snap k_ctx") ||
+        !copy_d2h(out->v_ctx[i].data(), im.v_ctx_cache[i], kv_bytes,
+                  "dspark snap v_ctx")) {
       return false;
     }
   }
   if (im.d_markov_ctx != nullptr) {
     out->markov_ctx.resize(mk_elems);
-    if (!copy_d2h(out->markov_ctx.data(), im.d_markov_ctx, mk_bytes, "dspark snap markov_ctx")) {
+    if (!copy_d2h(out->markov_ctx.data(), im.d_markov_ctx, mk_bytes,
+                  "dspark snap markov_ctx")) {
       return false;
     }
   } else {
@@ -1036,20 +1868,23 @@ bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
 bool DsparkSession::RestoreSnapshot(const Snapshot& snap,
                                     std::string* error_msg) {
   if (!impl_ || !impl_->model) {
-    if (error_msg) *error_msg = "dspark: uninitialized session";
+    if (error_msg)
+      *error_msg = "dspark: uninitialized session";
     return false;
   }
   auto& im = *impl_;
   const auto& mi = im.model->impl();
   if (snap.pos > im.max_context || snap.kv_dim != mi.kv_heads * mi.head_dim ||
       snap.hidden != mi.hidden) {
-    if (error_msg) *error_msg = "dspark: snapshot shape mismatch";
+    if (error_msg)
+      *error_msg = "dspark: snapshot shape mismatch";
     return false;
   }
   const std::size_t kv_elems = static_cast<std::size_t>(snap.pos) * snap.kv_dim;
   for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
     if (snap.k_ctx[i].size() != kv_elems || snap.v_ctx[i].size() != kv_elems) {
-      if (error_msg) *error_msg = "dspark: snapshot buffer size mismatch";
+      if (error_msg)
+        *error_msg = "dspark: snapshot buffer size mismatch";
       return false;
     }
     if (kv_elems > 0) {
@@ -1068,7 +1903,8 @@ bool DsparkSession::RestoreSnapshot(const Snapshot& snap,
   if (im.d_markov_ctx != nullptr) {
     const std::size_t mk_elems = static_cast<std::size_t>(snap.pos) * mi.hidden;
     if (snap.markov_ctx.size() != mk_elems) {
-      if (error_msg) *error_msg = "dspark: markov snapshot size mismatch";
+      if (error_msg)
+        *error_msg = "dspark: markov snapshot size mismatch";
       return false;
     }
     if (mk_elems > 0 &&

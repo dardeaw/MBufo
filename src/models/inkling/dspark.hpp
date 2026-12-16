@@ -1,6 +1,8 @@
 #ifndef MBUFO_MODELS_INKLING_DSPARK_HPP_
 #define MBUFO_MODELS_INKLING_DSPARK_HPP_
 
+#include <hip/hip_runtime.h>
+
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -8,16 +10,20 @@
 #include <string>
 #include <vector>
 
-#include <hip/hip_runtime.h>
-
 #include "src/models/inkling/weights.hpp"
 
 namespace mbufo::models::inkling {
 
-/// DSpark / DFlash 3-layer block-diffusion drafter for Inkling-2-Mini.
+/// Block-diffusion drafter for Inkling-2-Mini: the model's own 3-layer
+/// DSpark, or incoai's 5-layer DFlash2 (gguf arch `dflash`, 5 blocks, with a
+/// candidate selector). Both propose up to 7 tokens after an anchor; the
+/// target verifies every proposal exactly, so drafter arithmetic is not part
+/// of the numerical contract. The class name is historic: `DsparkModel`
+/// serves both kinds, discriminated by `kind()`.
 class DsparkModel {
- public:
-  static constexpr std::uint32_t kNumLayers = 3;
+public:
+  enum class Kind { kDspark, kDflash2 };
+  static constexpr std::uint32_t kNumLayers = 3;  // DSpark layers (DFlash2: 5)
   static constexpr std::uint32_t kBlockSize = 8;
   static constexpr std::uint32_t kMaxDraft = kBlockSize - 1;  // 7
   static constexpr std::uint32_t kNumTargetLayers = 4;
@@ -34,6 +40,11 @@ class DsparkModel {
     return resident_bytes_;
   }
   [[nodiscard]] std::uint32_t MaxDraft() const noexcept { return kMaxDraft; }
+  [[nodiscard]] Kind kind() const noexcept { return kind_; }
+  /// Drafter layer count (3 for DSpark, 5 for DFlash2).
+  [[nodiscard]] std::uint32_t NumLayers() const noexcept {
+    return kind_ == Kind::kDflash2 ? 5U : kNumLayers;
+  }
   [[nodiscard]] const std::array<std::uint32_t, kNumTargetLayers>&
   TargetLayers() const noexcept {
     return target_layers_;
@@ -42,15 +53,16 @@ class DsparkModel {
   struct Impl;
   [[nodiscard]] Impl& impl() const noexcept { return *impl_; }
 
- private:
+private:
   DsparkModel() = default;
   std::unique_ptr<Impl> impl_;
+  Kind kind_{Kind::kDspark};
   std::size_t resident_bytes_{0};
   std::array<std::uint32_t, kNumTargetLayers> target_layers_{5, 23, 41, 48};
 };
 
 class DsparkSession {
- public:
+public:
   ~DsparkSession();
   DsparkSession(const DsparkSession&) = delete;
   DsparkSession& operator=(const DsparkSession&) = delete;
@@ -59,8 +71,8 @@ class DsparkSession {
       const DsparkModel& model, std::uint32_t max_context,
       std::uint32_t vocab_rows, hipStream_t stream, std::string* error_msg);
 
-  /// Store target hidden states [4][n_tokens, hidden] at [start_pos..start_pos+n_tokens)
-  /// into DSpark context KV cache.
+  /// Store target hidden states [4][n_tokens, hidden] at
+  /// [start_pos..start_pos+n_tokens) into DSpark context KV cache.
   [[nodiscard]] bool CaptureContext(
       const std::array<const float*, DsparkModel::kNumTargetLayers>& target_h,
       std::uint32_t start_pos, std::uint32_t n_tokens, std::string* error_msg);
@@ -70,19 +82,21 @@ class DsparkSession {
       std::int32_t anchor_token, std::uint32_t anchor_pos,
       std::uint32_t n_draft, const TensorRef& target_token_embd,
       const TensorRef& target_output, std::vector<std::int32_t>* out_drafts,
-      std::string* error_msg);
+      std::string* error_msg,
+      const TensorRef* target_token_embd_norm = nullptr);
 
   struct Snapshot {
     std::uint32_t pos{0};
     std::uint32_t kv_dim{0};
     std::uint32_t hidden{0};
-    std::array<std::vector<std::uint16_t>, DsparkModel::kNumLayers> k_ctx;
-    std::array<std::vector<std::uint16_t>, DsparkModel::kNumLayers> v_ctx;
+    // Sized for the 5-layer DFlash2; DSpark uses the first 3.
+    std::array<std::vector<std::uint16_t>, 5> k_ctx;
+    std::array<std::vector<std::uint16_t>, 5> v_ctx;
     std::vector<float> markov_ctx;
 
     [[nodiscard]] std::size_t PayloadBytes() const noexcept {
       std::size_t total = markov_ctx.size() * sizeof(float);
-      for (std::size_t i = 0; i < DsparkModel::kNumLayers; ++i) {
+      for (std::size_t i = 0; i < k_ctx.size(); ++i) {
         total += (k_ctx[i].size() + v_ctx[i].size()) * sizeof(std::uint16_t);
       }
       return total;
@@ -95,7 +109,7 @@ class DsparkSession {
   [[nodiscard]] bool RestoreSnapshot(const Snapshot& snap,
                                      std::string* error_msg);
 
- private:
+private:
   DsparkSession() = default;
   struct Impl;
   std::unique_ptr<Impl> impl_;

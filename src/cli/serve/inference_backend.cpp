@@ -1073,17 +1073,20 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   if (reader->GetMetadataString("general.architecture") == "inkling2") {
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kDSpark &&
-        speculative_config.backend != TextSpeculativeBackend::kMtp) {
+        speculative_config.backend != TextSpeculativeBackend::kMtp &&
+        speculative_config.backend != TextSpeculativeBackend::kDFlash) {
       SetError(error,
-               "Inkling HTTP models support only DSpark speculative decoding "
-               "(--speculative dspark --dspark-model PATH) or --speculative off");
+               "Inkling HTTP models support DSpark or DFlash2 speculative "
+               "decoding (--speculative dspark|dflash2 --dspark-model PATH) "
+               "or --speculative off");
       return false;
     }
     const bool want_dspark =
         speculative_config.backend == TextSpeculativeBackend::kDSpark ||
-        speculative_config.backend == TextSpeculativeBackend::kMtp;
+        speculative_config.backend == TextSpeculativeBackend::kMtp ||
+        speculative_config.backend == TextSpeculativeBackend::kDFlash;
     if (want_dspark && speculative_config.draft_model_path.empty()) {
-      SetError(error, "Inkling DSpark HTTP decoding requires --dspark-model (or --mtp-model)");
+      SetError(error, "Inkling speculative decoding requires --dspark-model (or --mtp-model/--dflash-model)");
       return false;
     }
     auto model = models::inkling::Model::Load(
@@ -1919,8 +1922,11 @@ bool InferenceBackend::load(
   }
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
       speculative_config.backend != TextSpeculativeBackend::kDSpark &&
-      speculative_config.backend != TextSpeculativeBackend::kMtp) {
-    SetError(error, "Inkling HTTP models support only DSpark speculative decoding");
+      speculative_config.backend != TextSpeculativeBackend::kMtp &&
+      speculative_config.backend != TextSpeculativeBackend::kDFlash) {
+    SetError(error,
+             "Inkling HTTP models support DSpark or DFlash2 speculative "
+             "decoding or --speculative off");
     return false;
   }
   if (DiskCacheEnabled(disk_cache_config)) {
@@ -1934,7 +1940,8 @@ bool InferenceBackend::load(
     new_state->supports_images = model->HasVision();
     const bool want_dspark =
         (speculative_config.backend == TextSpeculativeBackend::kDSpark ||
-         speculative_config.backend == TextSpeculativeBackend::kMtp) &&
+         speculative_config.backend == TextSpeculativeBackend::kMtp ||
+         speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
         model->HasDspark();
     const std::uint32_t max_draft = want_dspark
         ? (speculative_config.max_draft_tokens > 0

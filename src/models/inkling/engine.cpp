@@ -3575,7 +3575,7 @@ bool Session::SpeculativeRound(std::uint32_t n_draft,
   std::vector<std::int32_t> drafts;
   const auto& w = *model_->weights_;
   if (!dspark_->DraftBlock(t0, anchor_pos, n_draft, w.token_embd, w.output,
-                           &drafts, error_msg)) {
+                           &drafts, error_msg, &w.token_embd_norm)) {
     return false;
   }
 
@@ -3737,7 +3737,7 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
   std::vector<std::int32_t> drafts;
   const auto& w = *model_->weights_;
   if (!dspark_->DraftBlock(t0, anchor_pos, n_draft, w.token_embd, w.output,
-                           &drafts, error_msg)) {
+                           &drafts, error_msg, &w.token_embd_norm)) {
     return false;
   }
   std::vector<std::int32_t> verify_tokens;
