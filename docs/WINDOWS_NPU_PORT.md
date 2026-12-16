@@ -246,9 +246,12 @@ cmake --build build\windows-hip --target mbufo
 
 Verified 2026-12-16 on Kraken Point (860M, gfx1152): full `mbufo.exe`
 builds and links; Qwen3.5-0.8B generates on the iGPU via `prompt`,
-`bench`, and `serve llm` (chat completions incl. tool calls correct).
-Known gaps: decode throughput is ~1 tok/s on this path (weights stay in
-hipHostRegisterMapped host memory; a device-resident copy path is
-future work), `diagnose` does not probe the Windows GPU yet, and on
-small-heap iGPUs `serve llm` needs an explicit `-c <context>` (and
-`-j 1`) so per-session state fits `hipMemGetInfo` free memory.
+`bench`, and `serve llm` (chat completions incl. tool calls correct),
+at pp128 ~2500 tok/s / tg ~75 tok/s. Performance note: the toolchain
+file deliberately uses clang/clang++ in GNU driver mode for all
+languages — the clang-cl frontend's AMDGPU defaults made the same
+kernels ~100x slower under the Windows driver (tg ~1 tok/s, GPU event
+time 1.16 s/token vs ~12 ms). Known gaps: `diagnose` does not probe
+the Windows GPU yet, and on small-heap iGPUs `serve llm` needs an
+explicit `-c <context>` (and `-j 1`) so per-session state fits
+`hipMemGetInfo` free memory.
