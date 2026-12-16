@@ -34,6 +34,32 @@ QwenTensorRef ExtractTensorRef(const core::GgufReader& reader,
           .available_bytes = available_bytes};
 }
 
+// Row-slice view into an encoded tensor (for fused qkv_gate / beta_alpha
+// tensors from newer llama.cpp converters). `row_offset`/`rows` count
+// output rows of width `cols`; encoded layouts are block-contiguous so the
+// byte offset is the encoded size of the skipped elements.
+[[nodiscard]] QwenTensorRef SubTensorRows(const QwenTensorRef& src,
+                                          std::size_t row_offset,
+                                          std::size_t rows, std::size_t cols) {
+  if (src.empty() || cols == 0)
+    return {};
+  const std::size_t skipped = row_offset * cols;
+  const std::size_t mine = rows * cols;
+  if (skipped + mine > src.num_elements)
+    return {};
+  const std::size_t skip_bytes =
+      mbufo::quant::EncodedSizeBytes(src.type, skipped);
+  const std::size_t my_bytes = mbufo::quant::EncodedSizeBytes(src.type, mine);
+  if (my_bytes == 0)
+    return {};
+  if (skip_bytes + my_bytes > src.available_bytes)
+    return {};
+  return {.data = static_cast<const std::uint8_t*>(src.data) + skip_bytes,
+          .type = src.type,
+          .num_elements = mine,
+          .available_bytes = src.available_bytes - skip_bytes};
+}
+
 enum class TensorRole : std::uint8_t {
   kEmbedding,
   kNorm,
@@ -235,6 +261,19 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
       if (l.attn_gate.empty()) {
         l.attn_gate = ExtractTensorRef(reader, prefix + "wqkv_gate.weight");
       }
+      if (l.attn_qkv.empty() && l.attn_gate.empty()) {
+        // Newer llama.cpp converters fuse [attn_qkv | attn_gate] into one
+        // tensor (rows: qkv first, then gate). Slice views keep the rest of
+        // the binder and every kernel unchanged.
+        const auto fused =
+            ExtractTensorRef(reader, prefix + "attn_qkv_gate.weight");
+        const std::size_t qkv_rows = weights.config.SsmQkvSize();
+        l.attn_qkv =
+            SubTensorRows(fused, 0, qkv_rows, weights.config.hidden_size);
+        l.attn_gate =
+            SubTensorRows(fused, qkv_rows, weights.config.ssm_inner_size,
+                          weights.config.hidden_size);
+      }
       l.ssm_a = ExtractTensorRef(reader, prefix + "ssm_a");
       if (l.ssm_a.empty()) {
         l.ssm_a = ExtractTensorRef(reader, prefix + "ssm_a.weight");
@@ -252,6 +291,16 @@ std::optional<QwenModelWeights> QwenModelWeights::LoadFromGguf(
       }
       l.ssm_alpha = ExtractTensorRef(reader, prefix + "ssm_alpha.weight");
       l.ssm_beta = ExtractTensorRef(reader, prefix + "ssm_beta.weight");
+      if (l.ssm_alpha.empty() && l.ssm_beta.empty()) {
+        // Newer converters fuse [beta | alpha] into ssm_beta_alpha
+        // (beta rows first; see llama qwen35.cpp view offsets).
+        const auto fused =
+            ExtractTensorRef(reader, prefix + "ssm_beta_alpha.weight");
+        const std::size_t rank = weights.config.ssm_time_step_rank;
+        l.ssm_beta = SubTensorRows(fused, 0, rank, weights.config.hidden_size);
+        l.ssm_alpha =
+            SubTensorRows(fused, rank, rank, weights.config.hidden_size);
+      }
       l.ssm_norm = ExtractTensorRef(reader, prefix + "ssm_norm.weight");
       l.ssm_out = ExtractTensorRef(reader, prefix + "ssm_out.weight");
     }
