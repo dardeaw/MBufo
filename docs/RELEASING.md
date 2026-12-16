@@ -95,3 +95,115 @@ After Release Please creates a GitHub Release, the same workflow sends its exact
 from that tag and publishes OCI images tagged `X.Y.Z`, `X.Y` and `latest`.
 Rolling Toolboxes images remain separate: they follow MBufo `main` and use `edge`
 and `sha-<revision>` tags.
+
+## Model launch
+
+The one-time procedure for taking any model from a checkout to a served,
+verified model. Per-model specifics (exact commands, numbers, caveats)
+live in the model's own card under `docs/models/<model>/`. Test commands
+are in [TESTING.md](TESTING.md); startup/admin operations in
+[SETUP_AND_MCP.md](SETUP_AND_MCP.md). Skip items only when the model
+class genuinely lacks them.
+
+### 1. Weights and derived files
+
+- [ ] Download the official weights to the models root (`/mnt/nvme-data/...`).
+      Nothing weight-sized enters git.
+- [ ] Verify every file the loader opens is present. Some checkouts ship
+      incomplete ancillary files — generate derived files only from the
+      downloaded artifacts themselves (e.g. tokenizer `vocab.json` /
+      `merges.txt` / `added_tokens_decoder` exported from `tokenizer.json`
+      when the loader requires them but upstream omits them). Record any
+      derivation in the model card.
+- [ ] For generated bundles (graph exports, packed shards, sidecar
+      artifacts): record the exact generation command/script in the model
+      card or `EXPERIMENTS.md`, including the input checkpoint revision.
+
+### 2. Build
+
+- [ ] Build the variant the backend needs (`nix build` for production; a
+      preset build for development). NPU backends require
+      `MBUFO_ENABLE_NPU=ON`; HIP backends require the release preset.
+- [ ] Confirm the binary fails fast on a wrong-backend invocation (e.g.
+      `--backend npu` on a non-NPU build must refuse, not silently fall
+      back) before declaring the build good.
+
+### 3. Registration
+
+- [ ] Backend registration in code: model spec / sidecar card / engine
+      dispatch, with the served model id, display name, task, and defaults
+      (quantization, steps, warmup) as constants near the registration.
+- [ ] Catalog rows in `MODEL_CATALOG.md` **and both localized editions**
+      (`MODEL_CATALOG.zh-Hant.md`, `MODEL_CATALOG.zh-CN.md`) — the three
+      must carry the same model set. Add the quantization-format row when
+      the engine accepts formats no other listed engine does.
+- [ ] Index row in `docs/models/README.md`.
+- [ ] Production auto-start (`startup_models` in the operator-owned
+      `server_config.json`) is a separate, deliberate step: admin
+      discoverability never requires it, and it is changed only on the
+      operator's instruction. Mirror an existing entry of the same task
+      class when asked.
+
+### 4. Smoke verification — before declaring launch
+
+All of these, on an isolated port with the production service untouched:
+
+- [ ] `/health` → 200; `/v1/models` lists the served id.
+- [ ] Every public route the model exposes answers once: sync generation,
+      the jobs API (submit → poll → content → delete), and any
+      model-specific route (vision, audio, embeddings, rerank).
+- [ ] Output correctness against an independent oracle where one exists:
+      greedy token agreement, layerwise cosine, image PSNR/cosine, or a
+      same-seed byte-identical check (HTTP vs CLI). State the metric and
+      threshold in the model card; "it returned 200" is not a pass.
+- [ ] Negative paths spot-checked: unknown model id (404), malformed
+      payload (400), delete/cancel semantics.
+- [ ] Existing suites still green (see [TESTING.md](TESTING.md)).
+- [ ] Production untouched: `8741/health` OK before and after; no leaked
+      test servers (all test PIDs terminated).
+
+Record the smoke results (metric, threshold, date, binary revision) in
+the model card's verification section.
+
+### 5. Docs and cleanup
+
+- [ ] `docs/models/<model>/README.md` — card (acquisition, modes, usage).
+- [ ] `BENCHMARKS.md` / `QUALITY.md` where measurements exist, with scope
+      and date; mark missing cells as TODO explicitly.
+- [ ] Remove all diagnostics before committing: no `*_DUMP` env hooks, no
+      probe tests, no debug prints (grep the diff for them); delete test
+      servers, temp outputs, and probe binaries before the final check.
+
+### 6. Known gaps — accepted, written down
+
+List every accepted gap in the model card before launch (unmeasured
+timings, missing parity gates, unsupported modes). A gap that is written
+down is a decision; a gap that is discovered later is a bug.
+
+Timings follow `AGENTS.md`: mandatory per request/phase at 5% and 3 ms
+tolerance, never averaged across requests. One commit per launch item;
+stage only task-owned paths.
+
+### Worked reference: MOSS-Image-SFT
+
+The first model launched through this procedure. Its model-specific
+notes:
+
+- Weights: `OpenMOSS-Team/MOSS-Image-SFT` (~27 GB) to the models root.
+  The loader requires three tokenizer files upstream omits
+  (`vocab.json`, `merges.txt`, `added_tokens_decoder` inside
+  `tokenizer_config.json`); generate them from `tokenizer/tokenizer.json`
+  (`model.vocab`, `model.merges` with the `#version: 0.2` header,
+  `added_tokens`).
+- Build: NPU backend — `MBUFO_ENABLE_NPU=ON`; run with
+  `mbufo serve image --model <dir> --backend npu
+  --served-model-name MOSS-Image-SFT`. A non-NPU build fails fast with
+  "this build has no NPU support".
+- Registration: sidecar card `moss-image-sft-npu` (port 8790, task
+  `image_generation`, 50 default steps) in `npu_sidecar_proxy.cpp`.
+  Auto-start via a `startup_models` entry (mirror `z-image-turbo-npu`)
+  is operator-owned and deliberately not applied.
+- Known gaps at launch: 512×512/50-step warm timing not recorded
+  (1024²/50 = 2845.6 s is); no PSNR/cos E2E parity gate vs the python
+  pipeline yet (layerwise parity is the gate); Q4 parity is visual only;
+  image editing unsupported on this backend.
