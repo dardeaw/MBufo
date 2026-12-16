@@ -533,12 +533,6 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
            impl.q8_act_capacity, impl.preq, impl.preq_bytes);
       Gemm(l.wv, opnorm, impl.vbuf, n, KVD, H, impl.x16, stream, impl.q8_act,
            impl.q8_act_capacity, impl.preq, impl.preq_bytes);
-      kernels::HeadRmsNorm(
-          impl.qbuf, static_cast<const float*>(l.attn_q_norm.device), impl.qbuf,
-          n, c.num_heads, c.head_dim, c.rms_eps, stream);
-      kernels::HeadRmsNorm(
-          impl.kbuf, static_cast<const float*>(l.attn_k_norm.device), impl.kbuf,
-          n, c.num_kv_heads, c.head_dim, c.rms_eps, stream);
       const bool sliding = l.is_sliding;
       const std::uint32_t rot_dim =
           sliding ? c.head_dim
@@ -546,12 +540,33 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
                                                c.rope_partial_full) &
                         ~1u;
       const float theta = sliding ? c.rope_theta_sliding : c.rope_theta_full;
-      kernels::RopeZeroTail(impl.qbuf, n, c.num_heads, c.head_dim, rot_dim,
-                            start_pos, theta, stream);
-      kernels::RopeZeroTail(impl.kbuf, n, c.num_kv_heads, c.head_dim, rot_dim,
-                            start_pos, theta, stream);
-      llama::kernels::StoreKvF16(impl.kbuf, impl.kv_k[il], n, KVD, start_pos,
-                                 stream);
+      // Decode (n==1, d==128): fused norm+rope(+store) kernels reproduce
+      // HeadRmsNorm+RopeZeroTail(+StoreKvF16) bit-for-bit with fewer
+      // launches. V store stays separate (V has no norm/rope).
+      const bool fused_qk = (n == 1 && c.head_dim == 128u);
+      if (fused_qk) {
+        kernels::QNormRopeFused(impl.qbuf,
+                                static_cast<const float*>(l.attn_q_norm.device),
+                                n, c.num_heads, c.head_dim, rot_dim, start_pos,
+                                theta, c.rms_eps, stream);
+        kernels::KNormRopeStoreFused(
+            impl.kbuf, static_cast<const float*>(l.attn_k_norm.device),
+            impl.kv_k[il], n, c.num_kv_heads, c.head_dim, rot_dim, start_pos,
+            theta, c.rms_eps, stream);
+      } else {
+        kernels::HeadRmsNorm(
+            impl.qbuf, static_cast<const float*>(l.attn_q_norm.device), impl.qbuf,
+            n, c.num_heads, c.head_dim, c.rms_eps, stream);
+        kernels::HeadRmsNorm(
+            impl.kbuf, static_cast<const float*>(l.attn_k_norm.device), impl.kbuf,
+            n, c.num_kv_heads, c.head_dim, c.rms_eps, stream);
+        kernels::RopeZeroTail(impl.qbuf, n, c.num_heads, c.head_dim, rot_dim,
+                              start_pos, theta, stream);
+        kernels::RopeZeroTail(impl.kbuf, n, c.num_kv_heads, c.head_dim, rot_dim,
+                              start_pos, theta, stream);
+        llama::kernels::StoreKvF16(impl.kbuf, impl.kv_k[il], n, KVD, start_pos,
+                                   stream);
+      }
       llama::kernels::StoreKvF16(impl.vbuf, impl.kv_v[il], n, KVD, start_pos,
                                  stream);
       kernels::AttentionF16Window(

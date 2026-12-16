@@ -30,6 +30,21 @@ void RopeZeroTail(float* x, std::uint32_t n_tokens, std::uint32_t heads,
                   std::uint32_t head_dim, std::uint32_t rot_dim,
                   std::uint32_t start_pos, float theta, hipStream_t stream);
 
+/// Fused per-head norm + zero-tail RoPE for Q (decode, bit-identical to
+/// HeadRmsNorm followed by RopeZeroTail; see kernel notes).
+void QNormRopeFused(float* x, const float* gamma, std::uint32_t n_tokens,
+                    std::uint32_t heads, std::uint32_t head_dim,
+                    std::uint32_t rot_dim, std::uint32_t start_pos,
+                    float theta, float eps, hipStream_t stream);
+
+/// Fused per-head norm + zero-tail RoPE + F16 KV store for K (decode,
+/// bit-identical to HeadRmsNorm + RopeZeroTail + StoreKvF16).
+void KNormRopeStoreFused(float* x, const float* gamma, __half* kv_cache,
+                         std::uint32_t n_tokens, std::uint32_t heads,
+                         std::uint32_t head_dim, std::uint32_t rot_dim,
+                         std::uint32_t start_pos, float theta, float eps,
+                         hipStream_t stream);
+
 /// Prefill gated depthwise causal conv for one layer over a token span.
 /// `bct` is [tokens, 3*hidden] (B|C|x chunks); writes gated [tokens, hidden]
 /// and the last kernel-1 inputs into `state` ([kernel-1, hidden] F32).

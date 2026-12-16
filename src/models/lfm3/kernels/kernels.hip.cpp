@@ -76,6 +76,162 @@ __global__ void RopeZeroTailKernel(float* __restrict__ x, std::uint32_t heads,
 }
 
 // ---------------------------------------------------------------------------
+// Fused per-head norm + zero-tail RoPE (+ KV store for K). Same reduction
+// tree as HeadRmsNormKernel above (256 threads, warp sums in LDS): the
+// ssq accumulation order, the (4,2,1) second-level reduce on lane 0 of
+// each warp, and the rsqrtf broadcast are copied verbatim, and the RoPE
+// pair math matches RopeZeroTailKernel. Fusing only removes launches
+// and intermediate global round-trips; every value is bit-identical.
+// The Q variant writes the rotated row back in place; the K variant
+// additionally stores the rotated row (half-rounded) into the F16 cache
+// plane at start_pos, matching RopeZeroTail followed by StoreKvF16.
+// Guards: n_tokens == 1 (decode), d == 128 (production), rot_dim even.
+// ---------------------------------------------------------------------------
+__global__ void QNormRopeFusedKernel(float* __restrict__ x,
+                                     const float* __restrict__ gamma,
+                                     std::uint32_t heads,
+                                     std::uint32_t d,
+                                     std::uint32_t rot_dim,
+                                     std::uint32_t start_pos, float theta,
+                                     float eps) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  float* row = x + (static_cast<std::size_t>(t) * heads + h) * d;
+  __shared__ float red[8];
+  __shared__ float inv_s;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t warp = threadIdx.x >> 5;
+  float v = 0.0f;
+  for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+    const float x0 = row[i];
+    v += x0 * x0;
+  }
+  v += __shfl_down_sync(0xffffffffull, v, 16);
+  v += __shfl_down_sync(0xffffffffull, v, 8);
+  v += __shfl_down_sync(0xffffffffull, v, 4);
+  v += __shfl_down_sync(0xffffffffull, v, 2);
+  v += __shfl_down_sync(0xffffffffull, v, 1);
+  if (lane == 0) red[warp] = v;
+  __syncthreads();
+  float total = 0.0f;
+  if (threadIdx.x < 8) total = red[threadIdx.x];
+  total += __shfl_down_sync(0xffffffffull, total, 4);
+  total += __shfl_down_sync(0xffffffffull, total, 2);
+  total += __shfl_down_sync(0xffffffffull, total, 1);
+  if (threadIdx.x == 0) inv_s = rsqrtf(total / static_cast<float>(d) + eps);
+  __syncthreads();
+  const float inv = inv_s;
+  const std::uint32_t i = threadIdx.x;
+  if (i < d) {
+    float nv = row[i] * inv * gamma[i];
+    const std::uint32_t half = rot_dim / 2;
+    if (i < half) {
+      const float nb = row[i + half] * inv * gamma[i + half];
+      const float pos = static_cast<float>(start_pos + t);
+      const float inv_freq =
+          1.0f / powf(theta, (2.0f * static_cast<float>(i)) /
+                                 static_cast<float>(d));
+      const float ang = pos * inv_freq;
+      const float c = cosf(ang);
+      const float sn = sinf(ang);
+      row[i] = nv * c - nb * sn;
+      row[i + half] = nb * c + nv * sn;
+      return;
+    }
+    if (i < rot_dim) {
+      const std::uint32_t j = i - half;
+      const float na = row[j] * inv * gamma[j];
+      const float pos = static_cast<float>(start_pos + t);
+      const float inv_freq =
+          1.0f / powf(theta, (2.0f * static_cast<float>(j)) /
+                                 static_cast<float>(d));
+      const float ang = pos * inv_freq;
+      const float c = cosf(ang);
+      const float sn = sinf(ang);
+      row[i] = nv * c + na * sn;
+      return;
+    }
+    row[i] = nv;
+  }
+}
+
+__global__ void KNormRopeStoreFusedKernel(float* __restrict__ x,
+                                          const float* __restrict__ gamma,
+                                          __half* __restrict__ kv_cache,
+                                          std::uint32_t heads,
+                                          std::uint32_t d,
+                                          std::uint32_t rot_dim,
+                                          std::uint32_t start_pos,
+                                          float theta, float eps) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  float* row = x + (static_cast<std::size_t>(t) * heads + h) * d;
+  __shared__ float red[8];
+  __shared__ float inv_s;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t warp = threadIdx.x >> 5;
+  float v = 0.0f;
+  for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+    const float x0 = row[i];
+    v += x0 * x0;
+  }
+  v += __shfl_down_sync(0xffffffffull, v, 16);
+  v += __shfl_down_sync(0xffffffffull, v, 8);
+  v += __shfl_down_sync(0xffffffffull, v, 4);
+  v += __shfl_down_sync(0xffffffffull, v, 2);
+  v += __shfl_down_sync(0xffffffffull, v, 1);
+  if (lane == 0) red[warp] = v;
+  __syncthreads();
+  float total = 0.0f;
+  if (threadIdx.x < 8) total = red[threadIdx.x];
+  total += __shfl_down_sync(0xffffffffull, total, 4);
+  total += __shfl_down_sync(0xffffffffull, total, 2);
+  total += __shfl_down_sync(0xffffffffull, total, 1);
+  if (threadIdx.x == 0) inv_s = rsqrtf(total / static_cast<float>(d) + eps);
+  __syncthreads();
+  const float inv = inv_s;
+  __half* dst = kv_cache + (static_cast<std::size_t>(start_pos + t) * heads + h) * d;
+  const std::uint32_t i = threadIdx.x;
+  if (i >= d) return;
+  float nv = row[i] * inv * gamma[i];
+  const std::uint32_t half = rot_dim / 2;
+  float outv = nv;
+  if (i < half) {
+    const float nb = row[i + half] * inv * gamma[i + half];
+    const float pos = static_cast<float>(start_pos + t);
+    const float inv_freq =
+        1.0f / powf(theta, (2.0f * static_cast<float>(i)) /
+                               static_cast<float>(d));
+    const float ang = pos * inv_freq;
+    const float c = cosf(ang);
+    const float sn = sinf(ang);
+    outv = nv * c - nb * sn;
+    row[i] = outv;
+    row[i + half] = nb * c + nv * sn;
+    dst[i] = __float2half(outv);
+    dst[i + half] = __float2half(row[i + half]);
+    return;
+  }
+  if (i < rot_dim) {
+    const std::uint32_t j = i - half;
+    const float na = row[j] * inv * gamma[j];
+    const float pos = static_cast<float>(start_pos + t);
+    const float inv_freq =
+        1.0f / powf(theta, (2.0f * static_cast<float>(j)) /
+                               static_cast<float>(d));
+    const float ang = pos * inv_freq;
+    const float c = cosf(ang);
+    const float sn = sinf(ang);
+    outv = nv * c + na * sn;
+    row[i] = outv;
+    dst[i] = __float2half(outv);
+    return;
+  }
+  row[i] = nv;
+  dst[i] = __float2half(nv);
+}
+
+// ---------------------------------------------------------------------------
 // Gated depthwise causal conv.
 // Layouts: bct[t] = [B(0..H), C(H..2H), x(2H..3H)]; conv_w is [H, K] F16
 // (kernel taps in order: tap j multiplies position t-(K-1)+j); state is
@@ -418,6 +574,27 @@ void RopeZeroTail(float* x, std::uint32_t n_tokens, std::uint32_t heads,
   hipLaunchKernelGGL(RopeZeroTailKernel, dim3(n_tokens, heads),
                      dim3(rot_dim / 2), 0, stream, x, heads, head_dim, rot_dim,
                      start_pos, theta);
+}
+
+void QNormRopeFused(float* x, const float* gamma, std::uint32_t n_tokens,
+                    std::uint32_t heads, std::uint32_t head_dim,
+                    std::uint32_t rot_dim, std::uint32_t start_pos,
+                    float theta, float eps, hipStream_t stream) {
+  if (n_tokens == 0 || rot_dim == 0) return;
+  hipLaunchKernelGGL(QNormRopeFusedKernel, dim3(n_tokens, heads),
+                     dim3(256), 0, stream, x, gamma, heads, head_dim,
+                     rot_dim, start_pos, theta, eps);
+}
+
+void KNormRopeStoreFused(float* x, const float* gamma, __half* kv_cache,
+                         std::uint32_t n_tokens, std::uint32_t heads,
+                         std::uint32_t head_dim, std::uint32_t rot_dim,
+                         std::uint32_t start_pos, float theta, float eps,
+                         hipStream_t stream) {
+  if (n_tokens == 0 || rot_dim == 0) return;
+  hipLaunchKernelGGL(KNormRopeStoreFusedKernel, dim3(n_tokens, heads),
+                     dim3(256), 0, stream, x, gamma, kv_cache, heads,
+                     head_dim, rot_dim, start_pos, theta, eps);
 }
 
 void GatedConvPrefill(const float* bct, const __half* conv_w, float* gated,
