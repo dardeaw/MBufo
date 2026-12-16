@@ -76,11 +76,11 @@ inline SamplingConfig ResolveTextSampling(TextModelPreset model,
       result.top_k = 20;
       result.min_p = 0.0F;
       if (!thinking.value_or(true)) {
-        result.temperature = 0.8F;
+        result.temperature = 0.7F;
         result.top_p = 0.95F;
         result.top_k = 40;
         result.min_p = 0.05F;
-        result.presence_penalty = 0.0F;
+        result.presence_penalty = 1.5F;
       }
     }
   }
