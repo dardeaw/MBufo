@@ -60,6 +60,7 @@
 #include "src/models/laguna/engine.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/deepseek41flash/continuation_adapter.hpp"
+#include "src/models/deepseek41flash/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
