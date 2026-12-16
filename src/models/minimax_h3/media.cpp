@@ -1,12 +1,22 @@
 #include "src/models/minimax_h3/media.hpp"
 
 #include <errno.h>
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -31,17 +41,25 @@
 #define MBUFO_FFPROBE_EXECUTABLE "ffprobe"
 #endif
 
+#if !defined(_WIN32)
 // POSIX requires the process environment through a mutable-pointer ABI even
 // though posix_spawnp does not mutate it.
 extern char**
     environ;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+#endif
 
 namespace mbufo::minimax_h3 {
+
+// Defined below; forward-declared so the Windows mux implementation in the
+// anonymous namespace can share its delivery-contract tail.
+bool ProbeMediaFile(const std::filesystem::path& path, MediaProbe* probe,
+                    std::string* error);
 namespace {
 
 constexpr std::size_t kIoChunkBytes = 4U << 20U;
 constexpr int kAudioChunkSamples = 4096;
 
+#if !defined(_WIN32)
 bool EnsureSigpipeIgnored(std::string* error) {
   static std::once_flag once;
   static int failure = 0;
@@ -62,6 +80,7 @@ bool EnsureSigpipeIgnored(std::string* error) {
   }
   return false;
 }
+#endif  // !WIN32 (EnsureSigpipeIgnored)
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -84,9 +103,14 @@ const char* FfprobeProgram() {
 std::filesystem::path PartialMediaPath(
     const std::filesystem::path& destination) {
   static std::atomic<std::uint64_t> sequence{0};
+#if defined(_WIN32)
+  const std::uint64_t process_id = GetCurrentProcessId();
+#else
+  const std::uint64_t process_id = static_cast<std::uint64_t>(::getpid());
+#endif
   const std::string name =
       destination.filename().string() + ".mbufo-partial-" +
-      std::to_string(static_cast<std::uint64_t>(getpid())) + "-" +
+      std::to_string(process_id) + "-" +
       std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + ".mp4";
   return destination.parent_path() / name;
 }
@@ -95,6 +119,7 @@ bool IsCancelled(const CancellationToken* cancellation) {
   return cancellation != nullptr && cancellation->IsCancelled();
 }
 
+#if !defined(_WIN32)
 void CloseFd(int* descriptor) {
   if (*descriptor >= 0) {
     while (close(*descriptor) != 0 && errno == EINTR) {
@@ -160,6 +185,7 @@ bool WaitForChild(pid_t child, int* status, std::string* error) {
   }
   return true;
 }
+#endif  // !WIN32 (posix pipe/spawn helpers)
 
 bool ParseInteger(std::string_view text, int* output) {
   if (text.empty()) {
@@ -217,8 +243,163 @@ std::vector<char*> MutableArgv(std::span<std::string> storage) {
   return arguments;
 }
 
+#if defined(_WIN32)
+// ---- Windows child-process helpers (CreateProcess + inheritable pipes) ----
+// The POSIX path below uses posix_spawn with dup2 file actions; Windows has
+// no fd inheritance beyond the three standard handles, so each call site
+// shapes STARTUPINFO explicitly and sets HANDLE_FLAG_INHERIT per end:
+// a pipe end the child inherits must be the std handle it reads/writes,
+// and the peer end must NOT be inherited or EOF never arrives.
+
+std::wstring WinQuoteArg(const std::string& argument) {
+  std::wstring quoted = L"\"";
+  std::size_t backslashes = 0;
+  for (const char ch : argument) {
+    if (ch == '\\') {
+      ++backslashes;
+      continue;
+    }
+    if (ch == '"') {
+      quoted.append(backslashes * 2 + 1, L'\\');
+      quoted.push_back(L'"');
+    } else {
+      quoted.append(backslashes, L'\\');
+      quoted.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+    }
+    backslashes = 0;
+  }
+  quoted.append(backslashes * 2, L'\\');
+  quoted.push_back(L'"');
+  return quoted;
+}
+
+// storage[0] is the argv[0] placeholder (as with posix_spawnp's argv);
+// the executable token is `program`, the remaining storage entries follow.
+std::wstring WinCommandLine(const char* program,
+                            const std::vector<std::string>& storage) {
+  std::wstring line = WinQuoteArg(program);
+  for (std::size_t i = 1; i < storage.size(); ++i) {
+    line.push_back(L' ');
+    line += WinQuoteArg(storage[i]);
+  }
+  return line;
+}
+
+void CloseWinHandle(HANDLE* handle) {
+  if (handle != nullptr && *handle != nullptr &&
+      *handle != INVALID_HANDLE_VALUE) {
+    CloseHandle(*handle);
+    *handle = nullptr;
+  }
+}
+
+struct WinChild {
+  HANDLE process = nullptr;
+  HANDLE thread = nullptr;
+  ~WinChild() {
+    CloseWinHandle(&thread);
+    CloseWinHandle(&process);
+  }
+  WinChild(const WinChild&) = delete;
+  WinChild& operator=(const WinChild&) = delete;
+};
+
+bool WinWaitChild(WinChild* child, DWORD* exit_code) {
+  if (child == nullptr || child->process == nullptr ||
+      WaitForSingleObject(child->process, INFINITE) != WAIT_OBJECT_0) {
+    return false;
+  }
+  return GetExitCodeProcess(child->process, exit_code) != 0;
+}
+
+void WinTerminateChild(WinChild* child) {
+  if (child != nullptr && child->process != nullptr &&
+      WaitForSingleObject(child->process, 0) != WAIT_OBJECT_0) {
+    (void)TerminateProcess(child->process, 1);
+  }
+}
+
+bool WinCreatePipeEnds(HANDLE* read_end, HANDLE* write_end,
+                       bool read_inherited, bool write_inherited) {
+  if (!CreatePipe(read_end, write_end, nullptr, 0)) {
+    return false;
+  }
+  SetHandleInformation(*read_end, HANDLE_FLAG_INHERIT,
+                       read_inherited ? 1 : 0);
+  SetHandleInformation(*write_end, HANDLE_FLAG_INHERIT,
+                       write_inherited ? 1 : 0);
+  return true;
+}
+#endif  // _WIN32 helpers
+
 bool RunCapture(const char* program, std::vector<std::string> storage,
                 std::string* output, std::string* error) {
+#if defined(_WIN32)
+  const std::wstring command_line = WinCommandLine(program, storage);
+  HANDLE read_end = nullptr;
+  HANDLE write_end = nullptr;
+  if (!WinCreatePipeEnds(&read_end, &write_end, /*read_inherited=*/false,
+                         /*write_inherited=*/true)) {
+    SetError(error, "cannot create media inspection pipe: windows error " +
+                        std::to_string(GetLastError()));
+    return false;
+  }
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  startup.hStdOutput = write_end;
+  startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  WinChild child;
+  PROCESS_INFORMATION info{};
+  const bool spawned =
+      CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, TRUE, 0,
+                     nullptr, nullptr, &startup, &info) != 0;
+  const DWORD spawn_error = GetLastError();
+  CloseWinHandle(&write_end);
+  if (!spawned) {
+    CloseWinHandle(&read_end);
+    SetError(error, "cannot start " + std::string(program) +
+                        ": windows error " + std::to_string(spawn_error));
+    return false;
+  }
+  child.process = info.hProcess;
+  child.thread = info.hThread;
+  output->clear();
+  std::array<char, 4096> buffer{};
+  bool oversize = false;
+  while (true) {
+    DWORD amount = 0;
+    if (!ReadFile(read_end, buffer.data(),
+                  static_cast<DWORD>(buffer.size()), &amount, nullptr) ||
+        amount == 0) {
+      break;
+    }
+    if (output->size() + amount > (1U << 20U)) {
+      oversize = true;
+      break;
+    }
+    output->append(buffer.data(), amount);
+  }
+  CloseWinHandle(&read_end);
+  DWORD exit_code = 0;
+  if (oversize) {
+    WinTerminateChild(&child);
+    (void)WinWaitChild(&child, &exit_code);
+    SetError(error, "media inspection output exceeded 1 MiB");
+    return false;
+  }
+  if (!WinWaitChild(&child, &exit_code)) {
+    SetError(error, std::string(program) + " exited with status -1");
+    return false;
+  }
+  if (exit_code != 0) {
+    SetError(error, std::string(program) + " exited with status " +
+                        std::to_string(exit_code));
+    return false;
+  }
+  return true;
+#else
   std::vector<char*> arguments = MutableArgv(storage);
   int stream[2] = {-1, -1};
   if (pipe(stream) != 0) {
@@ -282,6 +463,7 @@ bool RunCapture(const char* program, std::vector<std::string> storage,
     return false;
   }
   return true;
+#endif  // _WIN32 RunCapture branch
 }
 
 using KeyValues = std::vector<std::pair<std::string, std::string>>;
@@ -314,6 +496,248 @@ const std::string* FindValue(const KeyValues& values, std::string_view key) {
   }
   return nullptr;
 }
+
+#if defined(_WIN32)
+// Windows variant: ffmpeg cannot take a second input pipe as fd N (there
+// is no fd table to dup2 into; STARTUPINFO carries only the three standard
+// handles, and ffmpeg's pipe: inputs read CRT fds), so the interleaved
+// audio is spooled to a temp file and passed by path while video still
+// streams over stdin. The writer thread checks cancellation between
+// WriteFile chunks; a blocked write ends when the child exits (broken
+// pipe) — there is no poll()-style timed wait on a synchronous handle.
+bool WriteSynchronizedMp4Windows(
+    const std::filesystem::path& path,
+    const std::filesystem::path& partial_path,
+    std::span<const std::uint8_t> rgb24, int frame_count,
+    const MediaVideoOptions& video,
+    std::span<const float> channel_major_pcm, int samples, int channels,
+    int sample_rate, const CancellationToken* cancellation,
+    MediaMuxTelemetry* telemetry, std::string* error) {
+  const std::uint64_t frame_bytes =
+      static_cast<std::uint64_t>(video.input_width) * video.input_height * 3U;
+  const std::uint64_t video_bytes_total =
+      frame_bytes * static_cast<std::uint64_t>(frame_count);
+  const std::uint64_t audio_bytes_total =
+      static_cast<std::uint64_t>(samples) * channels * sizeof(float);
+  std::uint64_t written_video = 0;
+  std::size_t maximum_audio_staging = 0;
+  std::error_code filesystem_error;
+
+  const std::filesystem::path audio_temp =
+      partial_path.parent_path() /
+      (partial_path.filename().string() + ".audio.f32");
+  struct AudioTempGuard {
+    std::filesystem::path path;
+    ~AudioTempGuard() {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  } audio_guard{audio_temp};
+
+  {
+    std::ofstream out(audio_temp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      SetError(error, "cannot create FFmpeg audio temp file: " +
+                          audio_temp.string());
+      return false;
+    }
+    std::vector<float> interleaved(
+        static_cast<std::size_t>(kAudioChunkSamples) * channels);
+    maximum_audio_staging = interleaved.size() * sizeof(float);
+    int offset = 0;
+    while (offset < samples) {
+      if (IsCancelled(cancellation)) {
+        if (telemetry != nullptr) {
+          telemetry->cancelled = true;
+        }
+        SetError(error, "MiniMax H3 media mux cancelled");
+        return false;
+      }
+      const int chunk = std::min(kAudioChunkSamples, samples - offset);
+      for (int sample = 0; sample < chunk; ++sample) {
+        for (int channel = 0; channel < channels; ++channel) {
+          interleaved[static_cast<std::size_t>(sample) * channels + channel] =
+              channel_major_pcm[static_cast<std::size_t>(channel) * samples +
+                                offset + sample];
+        }
+      }
+      out.write(reinterpret_cast<const char*>(interleaved.data()),
+                static_cast<std::streamsize>(chunk) * channels *
+                    static_cast<std::streamsize>(sizeof(float)));
+      if (!out) {
+        SetError(error, "cannot write FFmpeg audio temp file");
+        return false;
+      }
+      offset += chunk;
+    }
+    out.flush();
+    if (!out) {
+      SetError(error, "cannot write FFmpeg audio temp file");
+      return false;
+    }
+  }
+
+  HANDLE video_read = nullptr;
+  HANDLE video_write = nullptr;
+  if (!WinCreatePipeEnds(&video_read, &video_write,
+                         /*read_inherited=*/true,
+                         /*write_inherited=*/false)) {
+    SetError(error, "cannot create FFmpeg media pipes: windows error " +
+                        std::to_string(GetLastError()));
+    return false;
+  }
+  const std::string size = std::to_string(video.input_width) + "x" +
+                           std::to_string(video.input_height);
+  const std::string output_size = std::to_string(video.output_width) + ":" +
+                                  std::to_string(video.output_height);
+  const std::string rate = std::to_string(video.fps);
+  const std::string audio_rate = std::to_string(sample_rate);
+  const std::string audio_channels = std::to_string(channels);
+  const std::string audio_input = audio_temp.string();
+  const std::string output_path = partial_path.string();
+  const std::vector<std::string> argument_storage = {
+      "ffmpeg",     "-y",        "-loglevel", "error",   "-f",
+      "rawvideo",   "-pixel_format", "rgb24", "-video_size", size,
+      "-framerate", rate,        "-i",        "pipe:0",  "-f",
+      "f32le",      "-ar",       audio_rate,  "-ac",     audio_channels,
+      "-i",         audio_input, "-map",      "0:v:0",   "-map",
+      "1:a:0",      "-vf",       "scale=" + output_size + ":flags=lanczos,setsar=1",
+      "-c:v",       "libx264",   "-preset",   "fast",    "-crf",
+      "18",         "-pix_fmt",  "yuv420p",   "-c:a",    "aac",
+      "-b:a",       "192k",      "-movflags", "+faststart", output_path,
+  };
+  const std::wstring command_line =
+      WinCommandLine(FfmpegProgram(), argument_storage);
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = video_read;
+  startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+  startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  WinChild child;
+  PROCESS_INFORMATION info{};
+  const bool spawned =
+      CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, TRUE, 0,
+                     nullptr, nullptr, &startup, &info) != 0;
+  const DWORD spawn_error = GetLastError();
+  CloseWinHandle(&video_read);
+  if (!spawned) {
+    CloseWinHandle(&video_write);
+    std::filesystem::remove(partial_path, filesystem_error);
+    SetError(error, "cannot start FFmpeg: windows error " +
+                        std::to_string(spawn_error));
+    return false;
+  }
+  child.process = info.hProcess;
+  child.thread = info.hThread;
+
+  std::atomic<bool> stop{false};
+  std::atomic<DWORD> video_error{0};
+  HANDLE writer_handle = video_write;
+  video_write = nullptr;
+  std::thread video_thread([&] {
+    const std::uint8_t* cursor = rgb24.data();
+    std::size_t remaining = rgb24.size();
+    while (remaining != 0 && !stop.load(std::memory_order_acquire)) {
+      if (IsCancelled(cancellation)) {
+        stop.store(true, std::memory_order_release);
+        break;
+      }
+      const std::size_t request = std::min(remaining, kIoChunkBytes);
+      DWORD amount = 0;
+      if (!WriteFile(writer_handle, cursor, static_cast<DWORD>(request),
+                     &amount, nullptr) ||
+          amount == 0) {
+        if (!IsCancelled(cancellation) &&
+            !stop.load(std::memory_order_acquire)) {
+          video_error.store(GetLastError(), std::memory_order_release);
+        }
+        stop.store(true, std::memory_order_release);
+        break;
+      }
+      cursor += amount;
+      remaining -= amount;
+      written_video += amount;
+    }
+    CloseWinHandle(&writer_handle);
+  });
+  video_thread.join();
+  const bool cancelled = IsCancelled(cancellation);
+  if (stop.load(std::memory_order_acquire) || cancelled) {
+    WinTerminateChild(&child);
+  }
+  DWORD exit_code = 0;
+  const bool waited = WinWaitChild(&child, &exit_code);
+  if (telemetry != nullptr) {
+    telemetry->video_bytes = written_video;
+    telemetry->audio_bytes = audio_bytes_total;
+    telemetry->maximum_audio_staging_bytes = maximum_audio_staging;
+    telemetry->child_status = waited ? static_cast<int>(exit_code) : -1;
+    telemetry->cancelled = cancelled;
+  }
+  if (!waited) {
+    std::filesystem::remove(partial_path, filesystem_error);
+    SetError(error, "cannot wait for media process");
+    return false;
+  }
+  if (cancelled) {
+    std::filesystem::remove(partial_path, filesystem_error);
+    SetError(error, "MiniMax H3 media mux cancelled");
+    return false;
+  }
+  if (video_error.load(std::memory_order_acquire) != 0) {
+    std::filesystem::remove(partial_path, filesystem_error);
+    SetError(error, "cannot stream generated media to FFmpeg: windows error " +
+                        std::to_string(video_error.load(
+                            std::memory_order_relaxed)));
+    return false;
+  }
+  if (exit_code != 0) {
+    std::filesystem::remove(partial_path, filesystem_error);
+    SetError(error, "FFmpeg exited with status " + std::to_string(exit_code));
+    return false;
+  }
+  if (written_video != video_bytes_total) {
+    std::filesystem::remove(partial_path, filesystem_error);
+    SetError(error, "FFmpeg media streams ended before all bytes were sent");
+    return false;
+  }
+  MediaProbe probe;
+  const double expected_video_duration =
+      static_cast<double>(frame_count) / video.fps;
+  const double expected_audio_duration =
+      static_cast<double>(samples) / sample_rate;
+  if (!ProbeMediaFile(partial_path, &probe, error) ||
+      probe.video_codec != "h264" || probe.audio_codec != "aac" ||
+      probe.width != video.output_width ||
+      probe.height != video.output_height ||
+      std::abs(probe.video_frame_rate - video.fps) > 1.0e-6 ||
+      probe.audio_channels != channels ||
+      probe.audio_sample_rate != sample_rate ||
+      std::abs(probe.video_start_seconds - probe.audio_start_seconds) >
+          1.0 / sample_rate ||
+      std::abs(probe.video_duration_seconds - expected_video_duration) >
+          1.0 / video.fps ||
+      std::abs(probe.audio_duration_seconds - expected_audio_duration) >
+          2048.0 / sample_rate ||
+      std::abs(probe.video_duration_seconds - probe.audio_duration_seconds) >
+          0.075) {
+    std::filesystem::remove(partial_path, filesystem_error);
+    if (error != nullptr && error->empty()) {
+      *error = "generated MiniMax H3 media violates the delivery contract";
+    }
+    return false;
+  }
+  std::filesystem::rename(partial_path, path, filesystem_error);
+  if (filesystem_error) {
+    const std::string message = filesystem_error.message();
+    std::filesystem::remove(partial_path, filesystem_error);
+    SetError(error, "cannot publish generated media: " + message);
+    return false;
+  }
+  return true;
+}
+#endif  // _WIN32 WriteSynchronizedMp4Windows
 
 }  // namespace
 
@@ -369,6 +793,14 @@ bool WriteSynchronizedMp4(const std::filesystem::path& path,
   const std::filesystem::path partial_path = PartialMediaPath(path);
   std::filesystem::remove(partial_path, filesystem_error);
   filesystem_error.clear();
+#if defined(_WIN32)
+  // No fd-table dup2 on Windows: spool audio to a temp file (see the
+  // Windows implementation above); everything before this point is shared.
+  return WriteSynchronizedMp4Windows(path, partial_path, rgb24, frame_count,
+                                     video, channel_major_pcm, samples,
+                                     channels, sample_rate, cancellation,
+                                     telemetry, error);
+#else
 
   int video_pipe[2] = {-1, -1};
   int audio_pipe[2] = {-1, -1};
@@ -650,6 +1082,7 @@ bool WriteSynchronizedMp4(const std::filesystem::path& path,
     return false;
   }
   return true;
+#endif  // !_WIN32 (posix WriteSynchronizedMp4 body)
 }
 
 bool WriteSynchronizedMp4(const std::filesystem::path& path,
