@@ -158,6 +158,40 @@ __global__ void GatedConvDecodeKernel(const float* __restrict__ bct_row,
   gated[c] = bct_row[hidden + c] * acc;
 }
 
+// Fused conv decode step: same per-channel math and tap order as
+// GatedConvDecodeKernel + ConvStateShiftKernel, one launch with a real
+// thread block. Taps are captured in scalars BEFORE any shift write,
+// so the shift reads registers, never the state being overwritten.
+__global__ void __launch_bounds__(256) GatedConvDecodeFusedKernel(
+    const float* __restrict__ bct_row, const __half* __restrict__ conv_w,
+    float* __restrict__ gated, float* __restrict__ state,
+    std::uint32_t hidden, std::uint32_t kernel) {
+  const std::uint32_t c0 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c0 >= hidden) return;
+  const float bx_new = bct_row[c0] * bct_row[2 * hidden + c0];
+  float acc = 0.0f;
+  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f, t4 = 0.0f, t5 = 0.0f,
+        t6 = 0.0f;
+  // kernel <= 8 (launcher guard): taps 0..kernel-2 from state, in order.
+  if (kernel > 1) { t0 = state[c0]; acc += t0 * __half2float(conv_w[c0]); }
+  if (kernel > 2) { t1 = state[hidden + c0]; acc += t1 * __half2float(conv_w[hidden + c0]); }
+  if (kernel > 3) { t2 = state[2 * hidden + c0]; acc += t2 * __half2float(conv_w[2 * hidden + c0]); }
+  if (kernel > 4) { t3 = state[3 * hidden + c0]; acc += t3 * __half2float(conv_w[3 * hidden + c0]); }
+  if (kernel > 5) { t4 = state[4 * hidden + c0]; acc += t4 * __half2float(conv_w[4 * hidden + c0]); }
+  if (kernel > 6) { t5 = state[5 * hidden + c0]; acc += t5 * __half2float(conv_w[5 * hidden + c0]); }
+  if (kernel > 7) { t6 = state[6 * hidden + c0]; acc += t6 * __half2float(conv_w[6 * hidden + c0]); }
+  acc += bx_new * __half2float(conv_w[(kernel - 1) * hidden + c0]);
+  gated[c0] = bct_row[hidden + c0] * acc;
+  // shift from captured taps; last slot receives bx_new
+  if (kernel > 1) state[c0] = (kernel > 2) ? t1 : bx_new;
+  if (kernel > 2) state[hidden + c0] = (kernel > 3) ? t2 : bx_new;
+  if (kernel > 3) state[2 * hidden + c0] = (kernel > 4) ? t3 : bx_new;
+  if (kernel > 4) state[3 * hidden + c0] = (kernel > 5) ? t4 : bx_new;
+  if (kernel > 5) state[4 * hidden + c0] = (kernel > 6) ? t5 : bx_new;
+  if (kernel > 6) state[5 * hidden + c0] = (kernel > 7) ? t6 : bx_new;
+  if (kernel > 7) state[6 * hidden + c0] = bx_new;
+}
+
 // Compact shift kernel: state[c + j*H] = (j+1 < K-1) ? old state[c+(j+1)*H]
 // : B_new[c] * x_new[c]. Launched over (channel-blocks x (K-1) threads).
 __global__ void ConvStateShiftKernel(float* __restrict__ state,
@@ -402,6 +436,12 @@ void GatedConvPrefill(const float* bct, const __half* conv_w, float* gated,
 void GatedConvDecode(const float* bct_row, const __half* conv_w, float* gated,
                      float* state, std::uint32_t hidden, std::uint32_t kernel,
                      hipStream_t stream) {
+  if (kernel <= 8u && state != nullptr) {
+    hipLaunchKernelGGL(GatedConvDecodeFusedKernel,
+                       dim3((hidden + 255u) / 256u), dim3(256), 0, stream,
+                       bct_row, conv_w, gated, state, hidden, kernel);
+    return;
+  }
   hipLaunchKernelGGL(GatedConvDecodeKernel, dim3(hidden), dim3(1), 0, stream,
                      bct_row, conv_w, gated, state, hidden, kernel);
   if (kernel > 1) {
