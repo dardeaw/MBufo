@@ -2464,6 +2464,31 @@ int RunServe(std::span<const char* const> args) {
     }
   }
 
+  // Single-model llm: register the primary backend in a display-only
+  // registry so /admin/models shows it as loaded instead of an empty
+  // catalog while the process is clearly serving it (RSS > 0). HttpServer
+  // routing still uses the direct backend (the `registry` variable stays
+  // null on this path); ejecting here only affects the display registry.
+  std::shared_ptr<server::ModelRegistry> single_model_registry;
+  if (subcommand == "llm" && backend != nullptr) {
+    single_model_registry = std::make_shared<server::ModelRegistry>();
+    const auto ids = backend->model_ids();
+    const std::string primary =
+        ids.empty() ? backend->model_id() : ids.front();
+    std::vector<std::string> aliases(ids.begin() + (ids.empty() ? 0 : 1),
+                                     ids.end());
+    server::LoadedModelConfig cfg;
+    cfg.is_default = true;
+    std::string reg_err;
+    if (!single_model_registry->Add(primary, std::move(aliases), backend,
+                                     &reg_err, std::move(cfg))) {
+      server::Logger::Warn("server",
+                           "event=single_primary_register_failed error=" +
+                               reg_err);
+      single_model_registry.reset();
+    }
+  }
+
   // M6 status plane (all subcommands): NPU descriptors only, no weights.
   auto npu_reg = std::make_shared<mbufo::core::npu::NpuModelRegistry>();
   server::npu_wire::PopulateNpuRegistry(npu_reg.get(), nullptr);
@@ -2471,8 +2496,8 @@ int RunServe(std::span<const char* const> args) {
   if (admin == nullptr) {
     // asr/tts/image/video: read-only admin (catalog + mapping +
     // NPU status + NPU load/eject). No GPU registry/loader here.
-    admin =
-        std::make_shared<server::ModelAdminService>(nullptr, nullptr, nullptr);
+    admin = std::make_shared<server::ModelAdminService>(single_model_registry,
+                                                         nullptr, nullptr);
   }
   // NOTE: overwrites the llm-block registry with an identical fresh
   // copy; both are populated + probed, no loads yet at this point.

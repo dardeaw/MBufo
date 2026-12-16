@@ -1490,6 +1490,10 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
   {
     auto push_sidecar = [&](const SidecarLaunchSpec& spec) {
       const auto sc_status = GlobalSidecarManager().GetStatus(spec.id);
+      // Catalog honesty: only list sidecars whose model files are present
+      // on this host (a running sidecar is always listed).
+      if (!sc_status.running && !SidecarModelAvailable(spec))
+        return;
       std::filesystem::path img_dir;
       std::uint64_t disk_mib = spec.estimated_resident_mib;
       if (spec.is_image()) {

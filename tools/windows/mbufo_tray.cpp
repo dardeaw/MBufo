@@ -234,12 +234,28 @@ bool SpawnServer() {
     std::wstring entry = L"spawning: " + command;
     LogLine(entry.c_str());
   }
+  // The tray is a GUI-subsystem process (no stdio handles of its own);
+  // passing those NULL handles through USESTDHANDLES makes the child
+  // exit at startup. Redirect the child's output to a log file instead.
+  SECURITY_ATTRIBUTES inherit_sa{sizeof(inherit_sa), nullptr, TRUE};
+  HANDLE server_log = CreateFileW(
+      (g_exe_dir + L"\\mbufo-server.log").c_str(), GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit_sa, OPEN_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (server_log == INVALID_HANDLE_VALUE)
+    server_log = nullptr;
   STARTUPINFOW startup{sizeof(startup)};
-  startup.dwFlags = STARTF_USESHOWWINDOW;
+  startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
   startup.wShowWindow = SW_HIDE;
-  if (!CreateProcessW(g_mbufo_exe.c_str(), command.data(), nullptr, nullptr,
-                      FALSE, 0, nullptr, g_exe_dir.c_str(), &startup,
-                      &g_child)) {
+  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  startup.hStdOutput = server_log;
+  startup.hStdError = server_log;
+  const BOOL spawned = CreateProcessW(g_mbufo_exe.c_str(), command.data(),
+                                      nullptr, nullptr, TRUE, 0, nullptr,
+                                      g_exe_dir.c_str(), &startup, &g_child);
+  if (server_log != nullptr)
+    CloseHandle(server_log);
+  if (!spawned) {
     wchar_t buffer[128]{};
     swprintf_s(buffer, L"spawn failed: CreateProcess error=%lu cmd=%s",
                GetLastError(), command.c_str());
