@@ -212,7 +212,6 @@ public:
       return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
     };
     prof = Prof{};
-    std::fprintf(stderr, "[dbg] Encode entry mel=%zu\n", mel.size());
     const auto t_all = Clock::now();
     static const bool host_attn = std::getenv("NPU_WHISPER_HOST_ATTN") != nullptr;
     auto t0 = Clock::now();
@@ -228,10 +227,8 @@ public:
         }
     }, 64);
     double g = 0;
-    std::fprintf(stderr, "[dbg] conv1 Gemm start\n");
     if (!eng_->Gemm(a.data(), kFramesIn, conv1_, c.data(), b1_.data(), &g, err))
       return false;
-    std::fprintf(stderr, "[dbg] conv1 Gemm done\n");
     ParFor(c.size(), [&](std::size_t b, std::size_t e) {
       GeluErf(c.data() + b, c.data() + b, e - b);
     }, 8192);
@@ -248,10 +245,8 @@ public:
             std::memcpy(dst, c.data() + std::size_t(s) * kD, kD * sizeof(float));
         }
     }, 64);
-    std::fprintf(stderr, "[dbg] conv2 Gemm start\n");
     if (!eng_->Gemm(a2.data(), kTokens, conv2_, x.data(), b2_.data(), &g, err))
       return false;
-    std::fprintf(stderr, "[dbg] conv2 Gemm done\n");
     ParFor(x.size(), [&](std::size_t b, std::size_t e) {
       GeluErf(x.data() + b, x.data() + b, e - b);
       for (std::size_t i = b; i < e; ++i) x[i] += pos_[i];
