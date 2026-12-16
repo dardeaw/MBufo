@@ -108,6 +108,8 @@ struct DraftSession::Impl {
   std::int32_t* d_tok{nullptr};  ///< [chunk] staged block token ids (device)
   float* splitk_partials{nullptr};
   core::compute::gemm::ArgmaxCandidate* argmax_scratch{nullptr};
+  void* preq{nullptr};  ///< Q8_1 activations for narrow lm_head decode
+  std::size_t preq_bytes{0};
   std::int32_t* argmax_out{nullptr};
   std::uint32_t capacity{0};
   std::uint32_t length{0};
@@ -150,6 +152,8 @@ struct DraftSession::Impl {
     argmax_scratch = buffers.Alloc<core::compute::gemm::ArgmaxCandidate>(
         core::compute::gemm::kArgmaxParts, error);
     argmax_out = buffers.Alloc<std::int32_t>(1, error);
+    preq_bytes = core::compute::gemm::NarrowQ80PrequantBytes(1, hidden_dim);
+    preq = buffers.Alloc<std::uint8_t>(preq_bytes, error);
     host_logits.assign(vocab, 0.0f);
     return feat != nullptr && enc_normed != nullptr &&
            fused != nullptr && hidden != nullptr &&
@@ -160,7 +164,7 @@ struct DraftSession::Impl {
            d_pos != nullptr && d_pos_win != nullptr &&
            d_pos_full != nullptr && d_tok != nullptr &&
            splitk_partials != nullptr && argmax_scratch != nullptr &&
-           argmax_out != nullptr;
+           argmax_out != nullptr && preq != nullptr;
   }
 };
 
@@ -1125,7 +1129,7 @@ bool DraftSession::ScoreRow(std::uint32_t i, std::string* error_msg) {
   const void* dev =
       head.output.device != nullptr ? head.output.device : head.output.data;
   if (core::compute::gemm::GemvDecode(dev, static_cast<int>(head.output.type), impl.normed, impl.logits, 1,
-                                      head.vocab_size, hidden, nullptr, 0, stream) !=
+                                      head.vocab_size, hidden, impl.preq, impl.preq_bytes, stream) !=
       core::quant::Status::kOk) {
     core::compute::gemm::GemvBatched(dev, static_cast<int>(head.output.type), head.output.RowBytes(), hidden,
                                      impl.normed, impl.logits, 1, head.vocab_size, 0.0F, stream);
