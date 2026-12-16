@@ -745,6 +745,26 @@ if (ENGINE_ENABLE_HIP)
 endif()
 target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr mbufo_yue2)
 
+if (WIN32)
+  # Stage runtime DLLs beside the executable: hrx.dll from the FastFlow SDK
+  # (bin/ next to the lib dir) and libopenblas.dll when provided (the CPU
+  # fallback GEMMs soft-load it by name; see docs/WINDOWS_NPU_PORT.md).
+  set(MBUFO_OPENBLAS_DLL "" CACHE FILEPATH
+    "Path to libopenblas.dll to stage beside the Windows exe (optional)")
+  if (MBUFO_ENABLE_NPU AND EXISTS "${MBUFO_NPU_LIB_DIR}/../bin/hrx.dll")
+    add_custom_command(TARGET mbufo POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${MBUFO_NPU_LIB_DIR}/../bin/hrx.dll" $<TARGET_FILE_DIR:mbufo>
+      COMMENT "mbufo: staging hrx.dll beside exe")
+  endif()
+  if (MBUFO_OPENBLAS_DLL)
+    add_custom_command(TARGET mbufo POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${MBUFO_OPENBLAS_DLL}" $<TARGET_FILE_DIR:mbufo>
+      COMMENT "mbufo: staging libopenblas.dll beside exe")
+  endif()
+endif()
+
 add_custom_target(mbufo-server ALL
   COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:mbufo> ${CMAKE_CURRENT_BINARY_DIR}/mbufo-server
   DEPENDS mbufo

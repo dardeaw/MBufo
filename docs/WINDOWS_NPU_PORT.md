@@ -3,9 +3,9 @@
 Status: in development on branch `feat/windows-npu-hrx`. Goal: one MBufo
 codebase that builds and runs on Linux (existing, unchanged) and on Windows
 (NPU-only, `ENGINE_ENABLE_HIP=OFF`), with the same model/engine code on both.
-Milestones 1-2 are done (kernel compat probe green, platform leaves build
-and smoke-test clean on Windows); milestones 3-4 (first model, full serve)
-remain.
+Milestones 1-3 are done (kernel compat probe green, platform leaves
+smoke-clean, Whisper NPU serve transcribes correctly on Windows);
+milestone 4 (packaging/release) is in flight.
 
 ## Decision: B (keep the HRX backend) over D (switch to XRT)
 
@@ -106,8 +106,16 @@ per-file forks.
 3. **First model**: smallest NPU model runtime + a CLI/test driver builds
    and runs on Windows (target: bge-m3 embedding or the op-graph test
    drivers under `tools/bench/`).
+   **Done (2026-12-16):** `serve whisper` on NPU transcribes jfk.wav
+   correctly on Kraken Point under Windows (encoder on NPU, decoder on
+   CPU/OpenBLAS; ~3.6 s end-to-end). One latent crash found and fixed on
+   the way: the CPU whisper decoder called through a null OpenBLAS
+   function pointer when the library was absent.
 4. **Serve**: full `gufo serve` (NPU-only, HIP off) on Windows with
    vcpkg-provided ICU/CURL/OpenSSL/PNG/JPEG/webp.
+   **Done in progress:** the full `mbufo` executable builds and serves on
+   Windows (MinGW g++ + vcpkg `x64-mingw-static`; CMake stages `hrx.dll`
+   beside the exe). Remaining: release packaging (zip + tag).
 
 ## Non-goals (for now)
 
@@ -171,6 +179,14 @@ Notes:
   `%FASTFLOW_SDK_DIR%\bin`) or `%FASTFLOW_SDK_DIR%\bin` on PATH.
 - GPU compute is not used on Windows in this port (no HIP backend for
   these gfx revisions there); models run on the NPU with CPU host ops.
+- CPU fallback GEMMs soft-load OpenBLAS by name (`libopenblas.dll`); the
+  whisper CPU decoder fails cleanly without it. Stage the official
+  OpenBLAS mingw64 `libopenblas.dll` (0.3.29+ x64 zip, `bin/`) beside the
+  exe, or pass `-DMBUFO_OPENBLAS_DLL=<path>` at configure time — CMake
+  stages both `hrx.dll` and it beside the executable automatically.
+- `mbufo diagnose` on Windows reports unknown GPU/CPU inventory (its
+  sysfs/HIP probes are Linux-only) rather than the reference Strix Halo
+  machine; use `fastflow probe` for the NPU truth on Windows.
 - Kernel/model bundles: point the server at the same model directory the
   Linux install uses (e.g. `/mnt/nvme-data/mbufo-models` equivalent) —
   bundles are platform-independent artifacts.
