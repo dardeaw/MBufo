@@ -3,6 +3,29 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.1.0 (2026-12-17) - LFM3 speed pass, admin download worker, memory-bar truth fixes
+
+### ✨ New features
+- **Admin model downloads, card-driven** (`feat(admin)`): series picker shows the card name only; the second step offers certified quant tiers with whole-bundle downloads (model + mmproj/draft companions land in the card directory, no partial shard/fragment offers, no preselected groups, target-subdir field removed). Every model card is certified in `model_mapping.json` (ROCmFP4 joins the flash-next certified set). A built-in download worker replaces the external `hf` CLI dependency; `model_mapping.json` is found beside the exe and pasted HF links are normalized in the download dialog.
+- **LFM3-VL-2B / Qwen3.5-4B model cards** (`feat(serve)`): HF links and native contexts (128K / 256K), mmproj sidecars attached, native-max context as the UI default, and official sampling presets (Qwen3.5 thinking 1.0/0.95/top_k 20, non-thinking 0.7/0.8 + presence 1.5; LFM3 temp 0.1, top_p 1.0, top_k 50, repeat 1.1). Dense Qwen3.5 and LFM3-VL mmproj auto-selection opened in the catalog gate.
+- **Windows tray launcher** (`feat(windows)`): sunshine-style `mbufo-tray` with autostart toggle, first-run shortcuts, bison logo and English menu; `mbufo.ico` embedded via rc and tracked as a build dependency.
+
+### 🚀 Performance
+- **LFM3 decode/prefill kernel pass** (profile-driven, ring by ring): WMMA flash attention for prefill and decode, 4-row gated narrow decode, multi-target QKV+gate narrow decode, fused Q/K norm+rope(+store), fused gated FFN, fused conv decode step, batched dual FFN GEMM, int2 vec_dot loads, branchless scale lookup. Two correctness bugs found and fixed along the way (grouped-attention broadcast NaN, fused-QK partner write-write race, token-slot drain). Detailed A/B records in `docs/baselines/post-v0.49.0/`.
+- **Serve defaults**: `serve llm` is always registry-backed (single-model mode dropped); k8v4 KV default restored in UI/docs with the adaptive tail-loop sampling guard.
+
+### 🐛 Bug fixes
+- **Admin reload SIGFPE (crash on Confirm & Reload)**: retained cache Sessions were destroyed after the backend released the Model, reading a freed config and dividing by a zero `full_attention_interval`. Retained caches are now cleared before any device-memory release (registry Remove, eject, reload, LRU eviction), with zero-guards in `SessionBytes`/`IsLinearLayer`/`SparseMaskWords` as defense in depth.
+- **Memory bar System & KV segment vanished**: segments now use true residency (engine-reported device bytes; sidecar pid RSS from `/proc/<pid>/status`) instead of file-size/peak-RSS estimates that overstated totals and drove the residual negative; the residual is anchored on the OS-reported used total and always renders.
+- **Total RAM always OS-detected**: Linux now reads total/available through the shared `platform::QueryHostMemory()` (/proc/meminfo + sysconf fallback) like Windows (GlobalMemoryStatusEx); the hardcoded 126976 MiB UI fallback and the never-emitted device-total fallback are gone — undetected totals display as unknown.
+- Windows: narrow job args converted to wide with CP_ACP; curl via schannel (OS cert store); HF URLs accepted in the download dialog; version derived from `version.txt` for manual release builds; real memory values on Windows; lfm3 MinGW/clang-cl compile breaks fixed.
+- Sampling: kQwen38 non-thinking defaults restored to presence_penalty 1.5 with temp 0.7 / top_p 0.95 (llama.cpp stability); harness loop guard removed, replaced by the serve-level adaptive guard.
+
+### ✅ Verification
+- Linux (.55, Strix Halo gfx1151): reload E2E (load 32K -> chat -> reload 256K -> chat, process alive, context applied), memory-bar payloads against live `/proc` truth, catalog mmproj auto-selection for LFM3/Qwen3.5-4B, HF card links resolve.
+- Windows (Kraken Point): per the merged v0.50.0/v0.51.0 lines and tray PR #10.
+
+
 ## v1.0.0 (2026-12-16) - unified release: Windows HIP/NPU port + perf line merge
 
 ### ✨ New features
