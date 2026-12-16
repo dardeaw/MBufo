@@ -1,7 +1,9 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 
+#if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -25,6 +27,7 @@
 #include "src/core/compute/attention/attention_dispatcher.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/hip/managed_alloc.hpp"
+#include "src/core/platform/mapped_file.hpp"  // SystemPageSize
 #include "src/core/hip/snapshot_transfer.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/dflash2_kernels.hpp"
@@ -158,8 +161,8 @@ std::uint32_t IndexerCapacity(const Config& c, std::uint32_t batch,
 
 void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
                             std::uint64_t worker_limit = 4) {
-  const long page = sysconf(_SC_PAGESIZE);
-  if (page <= 0)
+  const std::uint64_t page = platform::SystemPageSize();
+  if (page == 0)
     return;
   const auto address = reinterpret_cast<std::uintptr_t>(data);
   const auto skip = (page - address % page) % page;
@@ -170,6 +173,18 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
     return;
   // Populate before huge-page advice to avoid synchronous UMA compaction on
   // first touch. Borrowed checkpoints prepare host pages only when exported.
+  // Windows has no MADV_POPULATE_WRITE: fault each page by touching its
+  // first byte in place (content-preserving, unlike a memset).
+  const auto populate_range = [&](std::uint8_t* begin_ptr, std::uint64_t len) {
+#if defined(_WIN32)
+    for (std::uint64_t off = 0; off < len; off += page) {
+      volatile std::uint8_t* byte = begin_ptr + off;
+      *byte = *byte;
+    }
+#else
+    (void)madvise(begin_ptr, len, MADV_POPULATE_WRITE);
+#endif
+  };
   const auto workers = std::max<std::uint64_t>(
       1, std::min<std::uint64_t>(worker_limit, length / (32ULL << 20)));
   const auto pages = length / page;
@@ -178,13 +193,15 @@ void PopulateSnapshotPrefix(std::uint8_t* data, std::uint64_t bytes,
     for (std::uint64_t worker = 1; worker < workers; ++worker) {
       const auto begin = pages * worker / workers * page;
       const auto end = pages * (worker + 1) / workers * page;
-      faults.emplace_back([=] {
-        (void)madvise(data + skip + begin, end - begin, MADV_POPULATE_WRITE);
+      faults.emplace_back([&, begin, end] {
+        populate_range(data + skip + begin, end - begin);
       });
     }
-    (void)madvise(data + skip, pages / workers * page, MADV_POPULATE_WRITE);
+    populate_range(data + skip, pages / workers * page);
   }
+#if !defined(_WIN32)
   (void)madvise(data + skip, length, MADV_HUGEPAGE);
+#endif
 }
 
 }  // namespace

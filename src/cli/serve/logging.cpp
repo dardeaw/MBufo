@@ -1,6 +1,6 @@
 #include "src/cli/serve/logging.hpp"
 
-#include <unistd.h>
+#include "src/core/platform/mapped_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -124,7 +124,7 @@ void Logger::Log(LogLevel level, std::string_view component,
     return;
   }
   static const bool color =
-      std::getenv("NO_COLOR") == nullptr && ::isatty(STDERR_FILENO) != 0;
+      std::getenv("NO_COLOR") == nullptr && platform::StderrIsTerminal();
   const char* tag = level == LogLevel::kError   ? "ERROR"
                     : level == LogLevel::kWarn  ? "WARN"
                     : level == LogLevel::kDebug ? "DEBUG"

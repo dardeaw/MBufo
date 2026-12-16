@@ -1,6 +1,8 @@
 #include "src/cache/disk.hpp"
 
+#if !defined(_WIN32)
 #include <dirent.h>
+#endif
 #include <fcntl.h>
 #include <immintrin.h>
 #include <sys/stat.h>
@@ -233,6 +235,19 @@ MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
 // Stat snapshot used by the cache layer's identity checks. MinGW's
 // struct stat has no st_atim/st_mtim/st_ctim timespec members, so Windows
 // carries its own snapshot type with the same field names.
+#if defined(_WIN32)
+// MSVC/clang-cl headers provide neither POSIX mode_t/ssize_t nor O_ACCMODE
+// (MinGW headers provide all three, which is why this only surfaces on the
+// MSVC-based HIP build). dev_t/ino_t do exist in MSVC's <sys/stat.h>.
+using mode_t = unsigned int;
+using ssize_t = SSIZE_T;
+#ifndef O_ACCMODE
+#define O_ACCMODE 3
+#endif
+#ifndef S_ISREG
+#define S_ISREG(m) (((m)&S_IFMT) == S_IFREG)
+#endif
+#endif
 #if defined(_WIN32)
 struct WinStatCompat {
   dev_t st_dev{};

@@ -1,6 +1,6 @@
 #include "src/cli/video/video.hpp"
 
-#include <unistd.h>
+#include "src/core/platform/os_info.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -185,7 +185,7 @@ bool WriteAtomic(const std::filesystem::path& path, std::string_view contents,
     return false;
   }
   const std::filesystem::path partial = path.string() + ".mbufo-partial-" +
-                                        std::to_string(getpid()) + "-" +
+                                        std::to_string(platform::ProcessId()) + "-" +
                                         std::to_string(NextReportNonce());
   {
     std::ofstream output(partial, std::ios::binary | std::ios::trunc);

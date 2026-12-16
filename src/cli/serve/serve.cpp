@@ -1,6 +1,10 @@
 #include "src/cli/serve/serve.hpp"
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#else
+#include <io.h>
+#endif
 
 #include <algorithm>
 #include <atomic>

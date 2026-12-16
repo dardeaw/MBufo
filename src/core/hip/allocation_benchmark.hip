@@ -2,12 +2,14 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
 
 #include <hip/hip_runtime.h>
 
@@ -59,6 +61,9 @@ struct FaultSnapshot {
 };
 
 FaultSnapshot ReadFaults() {
+#if defined(_WIN32)
+  return {};  // No getrusage equivalent is used; faults stay zero.
+#else
   rusage usage{};
   if (getrusage(RUSAGE_SELF, &usage) != 0) {
     return {};
@@ -67,6 +72,7 @@ FaultSnapshot ReadFaults() {
       .minor = static_cast<std::uint64_t>(usage.ru_minflt),
       .major = static_cast<std::uint64_t>(usage.ru_majflt),
   };
+#endif
 }
 
 AllocationFaultDelta FaultDelta(FaultSnapshot before, FaultSnapshot after) {
@@ -252,12 +258,14 @@ public:
     if (host_registered_ && host_ != nullptr) {
       (void)hipHostUnregister(host_);
     }
+#if !defined(_WIN32)
     if (mapping_ != nullptr && mapping_size_ != 0) {
       (void)munmap(mapping_, mapping_size_);
     }
     if (fd_ >= 0) {
       (void)close(fd_);
     }
+#endif
     if (stream_ != nullptr) {
       (void)hipStreamDestroy(stream_);
     }
@@ -328,6 +336,11 @@ void MeasureCpuCall(AllocationPhaseResult* phase, Function&& function) {
 }
 
 std::string MincoreEvidence(void* pointer, std::size_t size) {
+#if defined(_WIN32)
+  (void)pointer;
+  (void)size;
+  return "mincore unavailable on Windows";
+#else
   if (pointer == nullptr || size == 0) {
     return "mincore unavailable: no host mapping";
   }
@@ -362,6 +375,7 @@ std::string MincoreEvidence(void* pointer, std::size_t size) {
   }
   return std::to_string(resident) + "/" + std::to_string(page_count) +
          " pages resident";
+#endif
 }
 
 std::uint32_t KernelBlocks() {
@@ -533,6 +547,7 @@ bool CreateResource(AllocationKind kind, std::size_t size,
           "HIP exposes only a mapped host alias and no physical GPU residency.";
       const FaultSnapshot before_faults = ReadFaults();
       const auto begin = std::chrono::steady_clock::now();
+#if !defined(_WIN32)
       resource->fd_ = static_cast<int>(
           syscall(SYS_memfd_create, "mbufo-allocation-benchmark", MFD_CLOEXEC));
       if (resource->fd_ >= 0 &&
@@ -544,13 +559,18 @@ bool CreateResource(AllocationKind kind, std::size_t size,
           resource->mapping_ = nullptr;
         }
       }
+#endif
       const auto end = std::chrono::steady_clock::now();
       allocation.raw_repetitions.push_back(
           std::chrono::duration<double, std::milli>(end - begin).count());
       allocation.faults = FaultDelta(before_faults, ReadFaults());
       if (resource->fd_ < 0 || resource->mapping_ == nullptr) {
         allocation.status = "unavailable";
+#if defined(_WIN32)
+        allocation.reason = "memfd allocation unavailable on Windows";
+#else
         allocation.reason = "memfd_create/ftruncate/mmap failed";
+#endif
         status = hipErrorOutOfMemory;
       } else {
         resource->host_ = resource->mapping_;

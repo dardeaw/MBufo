@@ -2,7 +2,9 @@
 #include "src/cli/serve/runners/runner_common.hpp"
 #include "src/cli/serve/inference_backend.hpp"
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif

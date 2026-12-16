@@ -4,7 +4,17 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <atomic>
 #include <cerrno>
 #include <thread>
@@ -17,8 +27,26 @@
 #include "src/core/quant/parallel.hpp"
 #include "src/models/laguna/kernels/kernels.hpp"
 
-namespace mbufo::models::laguna {
 namespace {
+// Anonymous RW host copy backing (mmap on POSIX, VirtualAlloc on Windows).
+// Returns nullptr on failure; AnonFree releases either allocation kind.
+#if defined(_WIN32)
+inline void* AnonAlloc(std::size_t bytes) {
+  return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+inline void AnonFree(void* pointer, std::size_t) noexcept {
+  if (pointer != nullptr) (void)VirtualFree(pointer, 0, MEM_RELEASE);
+}
+#else
+inline void* AnonAlloc(std::size_t bytes) {
+  void* pointer = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return pointer == MAP_FAILED ? nullptr : pointer;
+}
+inline void AnonFree(void* pointer, std::size_t bytes) noexcept {
+  if (pointer != nullptr) (void)munmap(pointer, bytes);
+}
+#endif
 
 constexpr std::uint32_t kMaxChunk = 512;
 
@@ -330,7 +358,7 @@ void Model::ReleaseAllDeviceMemory() const {
   for (auto& r : registered_regions_) {
     if (r.host_copy != nullptr) {
       (void)hipHostUnregister(r.host_copy);
-      (void)munmap(r.host_copy, r.size);
+      AnonFree(r.host_copy, r.size);
       r.host_copy = nullptr;
     }
   }
@@ -369,28 +397,29 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   // arithmetic at chunk boundaries (GPU page fault on first chat), so
   // register whole regions only.
   for (const auto& reg : m->reader_->GetMappedRegions()) {
-    void* host_copy = mmap(nullptr, reg.size, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (host_copy == MAP_FAILED) {
-      if (error_msg != nullptr) *error_msg = "laguna: mmap host_copy failed";
+    void* host_copy = AnonAlloc(reg.size);
+    if (host_copy == nullptr) {
+      if (error_msg != nullptr) *error_msg = "laguna: host_copy allocation failed";
       return nullptr;
     }
+#if !defined(_WIN32)
     (void)madvise(host_copy, reg.size, MADV_HUGEPAGE);
+#endif
     if (!CopyMappedRegion(reg, host_copy, error_msg)) {
-      (void)munmap(host_copy, reg.size);
+      AnonFree(host_copy, reg.size);
       return nullptr;
     }
     if (!Check(hipHostRegister(host_copy, reg.size,
                                hipHostRegisterMapped | hipHostRegisterReadOnly),
                error_msg, "hipHostRegister")) {
-      (void)munmap(host_copy, reg.size);
+      AnonFree(host_copy, reg.size);
       return nullptr;
     }
     void* device_data = nullptr;
     if (!Check(hipHostGetDevicePointer(&device_data, host_copy, 0), error_msg,
                "hipHostGetDevicePointer")) {
       (void)hipHostUnregister(host_copy);
-      (void)munmap(host_copy, reg.size);
+      AnonFree(host_copy, reg.size);
       return nullptr;
     }
     m->registered_regions_.push_back(

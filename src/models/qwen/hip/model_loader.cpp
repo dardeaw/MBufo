@@ -1,5 +1,15 @@
 #if defined(ENGINE_ENABLE_HIP)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -24,11 +34,30 @@
 namespace mbufo::hip {
 namespace {
 
+// Anonymous RW host copy backing (mmap on POSIX, VirtualAlloc on Windows).
+#if defined(_WIN32)
+inline void* AnonAlloc(std::size_t bytes) {
+  return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+inline void AnonFree(void* pointer, std::size_t) noexcept {
+  if (pointer != nullptr) (void)VirtualFree(pointer, 0, MEM_RELEASE);
+}
+#else
+inline void* AnonAlloc(std::size_t bytes) {
+  void* pointer = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return pointer == MAP_FAILED ? nullptr : pointer;
+}
+inline void AnonFree(void* pointer, std::size_t bytes) noexcept {
+  if (pointer != nullptr) (void)munmap(pointer, bytes);
+}
+#endif
+
 void ReleaseWeightRegions(std::vector<QwenGpuWeightRegion>& regions) noexcept {
   for (auto& region : regions) {
     if (region.host_copy != nullptr) {
       (void)hipHostUnregister(region.host_copy);
-      (void)munmap(region.host_copy, region.size);
+      AnonFree(region.host_copy, region.size);
     }
     region = {};
   }
@@ -46,6 +75,7 @@ void CopyMappedWeights(const core::GgufMappedRegion& source, void* copy) {
         auto* input = const_cast<std::uint8_t*>(
                           static_cast<const std::uint8_t*>(source.data)) +
                       offset;
+#if !defined(_WIN32)
         if (madvise(input, bytes, MADV_POPULATE_READ) != 0) {
           // ParallelForTasks rethrows the first worker exception after
           // joining, preserving the original system_error contract.
@@ -53,23 +83,27 @@ void CopyMappedWeights(const core::GgufMappedRegion& source, void* copy) {
           throw std::system_error(e, std::generic_category(),
                                   "cannot read mapped Qwen weights");
         }
+#endif
         std::memcpy(static_cast<std::uint8_t*>(copy) + offset, input, bytes);
         // The immutable copy now owns these resident bytes. Keep the original
         // mapping valid for the reader without retaining its populated PTEs.
+#if !defined(_WIN32)
         (void)madvise(input, bytes, MADV_DONTNEED);
+#endif
       },
       16);
 }
 
 [[nodiscard]] hipError_t MapRegisteredRegion(
     const core::GgufMappedRegion& source, QwenGpuWeightRegion& destination) {
-  void* host_copy = mmap(nullptr, source.size, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (host_copy == MAP_FAILED)
+  void* host_copy = AnonAlloc(source.size);
+  if (host_copy == nullptr)
     return hipErrorOutOfMemory;
-  const auto unmap = [&](void* pointer) { (void)munmap(pointer, source.size); };
+  const auto unmap = [&](void* pointer) { AnonFree(pointer, source.size); };
   std::unique_ptr<void, decltype(unmap)> owned_copy(host_copy, unmap);
+#if !defined(_WIN32)
   (void)madvise(host_copy, source.size, MADV_HUGEPAGE);
+#endif
   CopyMappedWeights(source, host_copy);
   const auto register_error = hipHostRegister(
       host_copy, source.size, hipHostRegisterMapped | hipHostRegisterReadOnly);

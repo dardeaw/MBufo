@@ -1,10 +1,12 @@
 #if defined(ENGINE_ENABLE_HIP)
 
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <hip/hip_runtime.h>
 #include <rocblas/rocblas.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -22,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/platform/mapped_file.hpp"
 #include "src/models/minimax_h3/denoiser.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
@@ -99,12 +102,16 @@ struct Faults {
 };
 
 Faults ReadFaults() {
+#if defined(_WIN32)
+  return {};  // No getrusage equivalent is used; faults stay zero.
+#else
   struct rusage usage{};
   if (getrusage(RUSAGE_SELF, &usage) != 0) {
     return {};
   }
   return {static_cast<std::uint64_t>(usage.ru_minflt),
           static_cast<std::uint64_t>(usage.ru_majflt)};
+#endif
 }
 
 std::uint64_t ReadSwapBytes() {
@@ -214,8 +221,8 @@ bool LoadTensor(const ModelInventory& inventory,
     return false;
   }
   const std::filesystem::path path = inventory.model_root() / descriptor.shard;
-  const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (file < 0) {
+  const platform::PlatformFile file = platform::OpenReadFile(path);
+  if (!platform::FileValid(file)) {
     SetError(error, "cannot open MiniMax H3 shard " + path.string());
     output->Reset();
     return false;
@@ -232,11 +239,10 @@ bool LoadTensor(const ModelInventory& inventory,
     const std::size_t chunk = std::min(staging_bytes, bytes - copied);
     std::size_t read_bytes = 0;
     while (read_bytes < chunk) {
-      const ssize_t result = pread(
+      const std::size_t result = platform::ReadFileAt(
           file, static_cast<std::byte*>(staging) + read_bytes,
-          chunk - read_bytes,
-          static_cast<off_t>(descriptor.file_offset + copied + read_bytes));
-      if (result <= 0) {
+          chunk - read_bytes, descriptor.file_offset + copied + read_bytes);
+      if (result == 0) {
         SetError(error,
                  "short read loading MiniMax H3 tensor " + descriptor.name);
         success = false;
@@ -262,7 +268,7 @@ bool LoadTensor(const ModelInventory& inventory,
     }
     copied += chunk;
   }
-  (void)close(file);
+  platform::CloseFile(file);
   if (!success) {
     output->Reset();
   }
@@ -277,25 +283,25 @@ bool ReadTensorHost(const ModelInventory& inventory,
     return false;
   }
   const std::filesystem::path path = inventory.model_root() / descriptor.shard;
-  const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (file < 0) {
+  const platform::PlatformFile file = platform::OpenReadFile(path);
+  if (!platform::FileValid(file)) {
     SetError(error, "cannot open MiniMax H3 shard " + path.string());
     return false;
   }
   std::size_t completed = 0;
   while (completed < bytes) {
-    const ssize_t result = pread(
+    const std::size_t result = platform::ReadFileAt(
         file, static_cast<std::byte*>(output) + completed, bytes - completed,
-        static_cast<off_t>(descriptor.file_offset + completed));
-    if (result <= 0) {
-      (void)close(file);
+        descriptor.file_offset + completed);
+    if (result == 0) {
+      platform::CloseFile(file);
       SetError(error,
                "short host read loading MiniMax H3 tensor " + descriptor.name);
       return false;
     }
     completed += static_cast<std::size_t>(result);
   }
-  (void)close(file);
+  platform::CloseFile(file);
   return true;
 }
 

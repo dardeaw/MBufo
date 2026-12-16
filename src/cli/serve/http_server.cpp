@@ -6,6 +6,7 @@
 
 #if defined(_WIN32)
 using pollfd = WSAPOLLFD;
+using ssize_t = SSIZE_T;  // MSVC headers provide no POSIX ssize_t
 #endif
 
 #include <algorithm>

@@ -11,15 +11,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -35,7 +47,13 @@
 
 static uint32_t g_ds4_compress_ratios[DS4_N_LAYER] = {0};
 
+#if defined(_WIN32)
+static HANDLE g_ds4_lock_handle = nullptr;
+static bool ds4_lock_held() { return g_ds4_lock_handle != nullptr; }
+#else
 static int g_ds4_lock_fd = -1;
+static bool ds4_lock_held() { return g_ds4_lock_fd >= 0; }
+#endif
 
 /* =========================================================================
  * GGUF Quant Block Formats.
@@ -149,9 +167,15 @@ void *ds4_xrealloc(void *ptr, size_t size) {
 }
 
 double ds4_now_seconds(void) {
+#if defined(_WIN32)
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1.0e-9;
+#endif
 }
 
 static void cursor_error(ds4_cursor *c, const char *msg) {
@@ -478,8 +502,14 @@ static void model_close(ds4_model *m) {
     if (!m) return;
     free(m->kv);
     free(m->tensors);
+#if defined(_WIN32)
+    if (m->map) UnmapViewOfFile(m->map);
+    if (m->map_section) CloseHandle(static_cast<HANDLE>(m->map_section));
+    if (m->map_file) CloseHandle(static_cast<HANDLE>(m->map_file));
+#else
     if (m->map) munmap((void *)m->map, (size_t)m->size);
     if (m->fd >= 0) close(m->fd);
+#endif
     memset(m, 0, sizeof(*m));
     m->fd = -1;
 }
@@ -575,6 +605,28 @@ static void model_open(ds4_model *m, const char *path) {
     memset(m, 0, sizeof(*m));
     m->fd = -1;
 
+#if defined(_WIN32)
+    HANDLE file = CreateFileW(
+        std::filesystem::path(path).wstring().c_str(), GENERIC_READ,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        ds4_die_errno("cannot open model", path);
+    LARGE_INTEGER file_size{};
+    if (!GetFileSizeEx(file, &file_size))
+        ds4_die_errno("cannot stat model", path);
+    if (file_size.QuadPart < 32)
+        ds4_die("model file is too small to be GGUF");
+    HANDLE section =
+        CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (section == nullptr) ds4_die_errno("cannot mmap model", path);
+    void *map = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+    if (map == nullptr) ds4_die_errno("cannot mmap model", path);
+    m->map_file = file;
+    m->map_section = section;
+    m->map = static_cast<const uint8_t *>(map);
+    m->size = (uint64_t)file_size.QuadPart;
+#else
     int fd = open(path, O_RDONLY);
     if (fd == -1) ds4_die_errno("cannot open model", path);
     m->fd = fd;
@@ -589,6 +641,7 @@ static void model_open(ds4_model *m, const char *path) {
     m->fd = fd;
     m->map = static_cast<const uint8_t *>(map);
     m->size = (uint64_t)st.st_size;
+#endif
 
     ds4_cursor c = cursor_at(m, 0);
     uint32_t magic;
@@ -1639,15 +1692,80 @@ void ds4_dspark_close(ds4_dspark_model *d) {
  */
 
 static void ds4_release_instance_lock(void) {
+#if defined(_WIN32)
+    if (g_ds4_lock_handle != nullptr) {
+        CloseHandle(g_ds4_lock_handle);
+        g_ds4_lock_handle = nullptr;
+    }
+#else
     if (g_ds4_lock_fd >= 0) {
         close(g_ds4_lock_fd);
         g_ds4_lock_fd = -1;
     }
+#endif
 }
 
 /* Refuse to start a second ds4 process.  The model can map tens of GiB, so a
  * stale accidental second run is more dangerous than a normal CLI error. */
 static void ds4_acquire_instance_lock(void) {
+#if defined(_WIN32)
+    std::filesystem::path path;
+    if (const char *env_path = getenv("DS4_LOCK_FILE");
+        env_path && env_path[0]) {
+        path = env_path;
+    } else {
+        wchar_t temp_dir[MAX_PATH];
+        const DWORD n = GetTempPathW(MAX_PATH, temp_dir);
+        if (n == 0 || n >= MAX_PATH)
+            throw std::runtime_error("DeepSeek instance lock unavailable");
+        path = std::filesystem::path(temp_dir) / L"mbufo-ds4.lock";
+    }
+    HANDLE handle = CreateFileW(path.wstring().c_str(),
+                                GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "ds4: failed to open lock file %ls: %lu\n",
+                path.wstring().c_str(), (unsigned long)GetLastError());
+        throw std::runtime_error("DeepSeek instance lock unavailable");
+    }
+    OVERLAPPED overlapped{};
+    if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0, 1, 0, &overlapped)) {
+        if (GetLastError() == ERROR_LOCK_VIOLATION) {
+            char buf[64];
+            DWORD read_count = 0;
+            long owner = -1;
+            if (ReadFile(handle, buf, sizeof(buf) - 1, &read_count, nullptr) &&
+                read_count > 0) {
+                buf[read_count] = '\0';
+                owner = strtol(buf, nullptr, 10);
+            }
+            if (owner > 0) {
+                fprintf(stderr, "ds4: another ds4 process is already running (pid %ld); refusing to start\n", owner);
+            } else {
+                fprintf(stderr, "ds4: another ds4 process is already running; refusing to start\n");
+            }
+            CloseHandle(handle);
+            throw std::runtime_error("DeepSeek instance lock unavailable");
+        }
+        fprintf(stderr, "ds4: failed to lock %ls: %lu\n",
+                path.wstring().c_str(), (unsigned long)GetLastError());
+        CloseHandle(handle);
+        throw std::runtime_error("DeepSeek instance lock unavailable");
+    }
+    LARGE_INTEGER zero{};
+    (void)SetFilePointerEx(handle, zero, nullptr, FILE_BEGIN);
+    (void)SetEndOfFile(handle);
+    char pid_buf[32];
+    const int pid_len = snprintf(pid_buf, sizeof(pid_buf), "%ld\n",
+                                 (long)GetCurrentProcessId());
+    if (pid_len > 0) {
+        DWORD written = 0;
+        (void)WriteFile(handle, pid_buf, (DWORD)pid_len, &written, nullptr);
+    }
+    g_ds4_lock_handle = handle;
+    return;
+#endif
     const char *path = getenv("DS4_LOCK_FILE");
     if (!path || !path[0]) path = "/tmp/ds4.lock";
 
@@ -1697,7 +1815,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     return 1;
   static std::mutex load_mutex;
   const std::lock_guard lock(load_mutex);
-  if (g_ds4_lock_fd >= 0) {
+  if (ds4_lock_held()) {
     fprintf(stderr, "ds4: a DeepSeek engine is already open\n");
     return 1;
   }

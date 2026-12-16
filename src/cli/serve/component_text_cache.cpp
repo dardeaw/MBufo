@@ -29,6 +29,9 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/crypto/sha256.hpp"
+#if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/expert_stream/store.hpp"  // complete Store for FitExpertCache
+#endif
 #include "src/core/platform/os_info.hpp"
 
 namespace mbufo::server {
