@@ -806,7 +806,7 @@ if (WIN32)
   if (MINGW)
     target_link_options(mbufo_tray PRIVATE -municode)
   endif()
-  target_link_libraries(mbufo_tray PRIVATE shell32 winhttp)
+  target_link_libraries(mbufo_tray PRIVATE shell32 winhttp ole32)
   set_target_properties(mbufo_tray PROPERTIES
     WIN32_EXECUTABLE ON OUTPUT_NAME mbufo-tray)
   add_dependencies(mbufo mbufo_tray)

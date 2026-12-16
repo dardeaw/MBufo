@@ -16,6 +16,8 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 #include <winhttp.h>
 
 #include <cstdio>
@@ -33,6 +35,10 @@ constexpr int kTimerId = 1;
 constexpr int kMenuAdmin = 1001;
 constexpr int kMenuRestart = 1002;
 constexpr int kMenuQuit = 1003;
+constexpr int kMenuAutostart = 1004;
+constexpr wchar_t kRunKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kRunValue[] = L"MBufoTray";
 
 HWND g_window = nullptr;
 NOTIFYICONDATAW g_icon{sizeof(g_icon)};
@@ -42,21 +48,98 @@ bool g_child_spawned = false;
 int g_port = 8080;
 std::wstring g_serve_args;
 std::wstring g_exe_dir;
+std::wstring g_self_path;
 std::wstring g_mbufo_exe;
 bool g_server_running = false;
+bool g_first_run = false;
 
-std::wstring ExeDir() {
+std::wstring ExePath() {
   wchar_t buffer[MAX_PATH]{};
   const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
-  std::wstring path(buffer, length);
+  return std::wstring(buffer, length);
+}
+
+std::wstring ExeDir() {
+  const std::wstring path = ExePath();
   const std::size_t slash = path.find_last_of(L"\\/");
   return slash == std::wstring::npos ? L"." : path.substr(0, slash);
+}
+
+// Start-with-Windows via the per-user Run key (no admin needed).
+bool AutostartEnabled() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &key) !=
+      ERROR_SUCCESS)
+    return false;
+  wchar_t buffer[MAX_PATH]{};
+  DWORD size = sizeof(buffer);
+  const bool on = RegQueryValueExW(key, kRunValue, nullptr, nullptr,
+                                   reinterpret_cast<LPBYTE>(buffer),
+                                   &size) == ERROR_SUCCESS;
+  RegCloseKey(key);
+  return on;
+}
+
+void SetAutostart(bool enable) {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE,
+                      nullptr, &key, nullptr) != ERROR_SUCCESS)
+    return;
+  if (enable) {
+    const std::wstring value = L"\"" + g_self_path + L"\"";
+    RegSetValueExW(key, kRunValue, 0, REG_SZ,
+                   reinterpret_cast<const BYTE*>(value.c_str()),
+                   static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+  } else {
+    RegDeleteValueW(key, kRunValue);
+  }
+  RegCloseKey(key);
+}
+
+// First run: put a shortcut where Windows users actually look for apps —
+// the desktop and the Start menu — so launching MBufo manually is a
+// double-click, not hunting through the release folder.
+void CreateShortcuts() {
+  if (CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED) != S_OK &&
+      CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED) != RPC_E_CHANGED_MODE)
+    return;
+  IShellLinkW* link = nullptr;
+  if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_IShellLinkW,
+                                 reinterpret_cast<void**>(&link)))) {
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_IPersistFile,
+                                       reinterpret_cast<void**>(&file)))) {
+      link->SetPath(g_self_path.c_str());
+      link->SetDescription(L"MBufo");
+      link->SetIconLocation(g_self_path.c_str(), 0);
+      const auto save_to = [&](int folder_id, const wchar_t* subdir) {
+        wchar_t folder[MAX_PATH]{};
+        if (FAILED(SHGetFolderPathW(nullptr, folder_id, nullptr, 0, folder)))
+          return;
+        std::wstring path = std::wstring(folder) + L"\\";
+        if (subdir != nullptr && subdir[0] != L'\0') {
+          CreateDirectoryW((path + subdir).c_str(), nullptr);
+          path += std::wstring(subdir) + L"\\";
+        }
+        path += L"MBufo.lnk";
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+          file->Save(path.c_str(), TRUE);
+      };
+      save_to(CSIDL_DESKTOP, L"");
+      save_to(CSIDL_PROGRAMS, L"MBufo");
+      file->Release();
+    }
+    link->Release();
+  }
+  CoUninitialize();
 }
 
 void LoadSettings() {
   const std::wstring ini = g_exe_dir + L"\\mbufo-tray.ini";
   const bool ini_exists =
       GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES;
+  g_first_run = !ini_exists;
   g_port = static_cast<int>(GetPrivateProfileIntW(
       L"mbufo", L"port", 8080, ini.c_str()));
   wchar_t args[1024]{};
@@ -184,6 +267,9 @@ void ShowContextMenu() {
   AppendMenuW(menu, MF_STRING, kMenuAdmin, L"Open Admin UI");
   AppendMenuW(menu, MF_STRING | (g_child_spawned ? MF_ENABLED : MF_DISABLED),
               kMenuRestart, L"Restart Server");
+  AppendMenuW(menu, MF_STRING |
+                        (AutostartEnabled() ? MF_CHECKED : MF_UNCHECKED),
+              kMenuAutostart, L"Start with Windows");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kMenuQuit,
               g_child_spawned ? L"Quit MBufo" : L"Quit Tray Icon");
@@ -220,6 +306,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wparam,
           StopSpawnedServer();
           SpawnServer();
           return 0;
+        case kMenuAutostart:
+          SetAutostart(!AutostartEnabled());
+          return 0;
         case kMenuQuit:
           DestroyWindow(window);
           return 0;
@@ -250,6 +339,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
     return 0;
   }
 
+  g_self_path = ExePath();
   g_exe_dir = ExeDir();
   LoadSettings();
 
@@ -280,6 +370,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
   g_icon.uVersion = NOTIFYICON_VERSION_4;
   Shell_NotifyIconW(NIM_SETVERSION, &g_icon);
 
+  if (g_first_run)
+    CreateShortcuts();
   if (!g_serve_args.empty())
     SpawnServer();
   g_server_running = ServerResponds();
