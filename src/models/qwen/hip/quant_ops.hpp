@@ -818,6 +818,8 @@ __device__ inline float QuantWarpBlockDot(
   const char* row =
       (type == core::GgmlType::kF16)
           ? reinterpret_cast<const char*>(base) + (row_idx * K * sizeof(__half))
+      : (qk == 0)
+          ? static_cast<const char*>(base)
           : static_cast<const char*>(base) + (row_idx * (K / qk * block_bytes));
   const std::size_t num_blocks = (qk == 0) ? 0 : K / qk;
   const std::size_t chunk = (num_blocks + num_warps - 1) / num_warps;
@@ -825,6 +827,37 @@ __device__ inline float QuantWarpBlockDot(
   const std::size_t b1 = (b0 + chunk < num_blocks) ? (b0 + chunk) : num_blocks;
   float sumf = 0.0F;
   switch (type) {
+    case core::GgmlType::kF32: {
+      const auto* frow = reinterpret_cast<const float*>(base) + (row_idx * K);
+      const std::size_t slice = (K + num_warps - 1) / num_warps;
+      const std::size_t begin = warp_id * slice;
+      const std::size_t end = (begin + slice < K) ? (begin + slice) : K;
+      float dot = 0.0F;
+      for (std::size_t i = begin + lane_id; i < end; i += 32) {
+        dot += frow[i] * static_cast<float>(x[i]);
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        dot += __shfl_xor(dot, off);
+      }
+      sumf = dot;
+      break;
+    }
+    case core::GgmlType::kBF16: {
+      const auto* brow =
+          reinterpret_cast<const hip_bfloat16*>(base) + (row_idx * K);
+      const std::size_t slice = (K + num_warps - 1) / num_warps;
+      const std::size_t begin = warp_id * slice;
+      const std::size_t end = (begin + slice < K) ? (begin + slice) : K;
+      float dot = 0.0F;
+      for (std::size_t i = begin + lane_id; i < end; i += 32) {
+        dot += static_cast<float>(brow[i]) * static_cast<float>(x[i]);
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        dot += __shfl_xor(dot, off);
+      }
+      sumf = dot;
+      break;
+    }
     case core::GgmlType::kF16: {
       // F16 weights reach this shared dot from the fused projection kernels
       // (SSM/QKV/SwiGLU), which only special-case BF16/F32/Q8_0/Q8_K + the
