@@ -12,8 +12,8 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(_MSC_VER)
-#include <malloc.h>  // _aligned_malloc/_aligned_free
+#if defined(_WIN32)
+#include <malloc.h>  // _aligned_malloc/_aligned_free (MSVC and MinGW)
 #endif
 
 #include "src/core/crypto/sha256.hpp"
@@ -171,7 +171,7 @@ void HashFile(crypto::Sha256Hasher& hash, pf::PlatformFile fd,
                                    : pf::kInvalidFile);
   struct AlignedFree {
     void operator()(void* p) const noexcept {
-#if defined(_MSC_VER)
+#if defined(_WIN32)
       _aligned_free(p);
 #else
       std::free(p);
@@ -190,12 +190,12 @@ void HashFile(crypto::Sha256Hasher& hash, pf::PlatformFile fd,
     if (next == size)
       return;
     if (!slot.buffer) {
-#if defined(_MSC_VER)
+#if defined(_WIN32)
       slot.buffer.reset(static_cast<std::uint8_t*>(
           _aligned_malloc(kChunk, kAlignment)));
 #else
-      slot.buffer.reset(
-          static_cast<std::uint8_t*>(::aligned_alloc(kAlignment, kChunk)));
+      slot.buffer.reset(static_cast<std::uint8_t*>(
+          std::aligned_alloc(kAlignment, kChunk)));
 #endif
       if (!slot.buffer)
         throw std::bad_alloc();
