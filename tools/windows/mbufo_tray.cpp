@@ -213,7 +213,11 @@ void LogLine(const wchar_t* what) {
   FILE* file = nullptr;
   const std::wstring path = g_exe_dir + L"\\mbufo-tray.log";
   if (_wfopen_s(&file, path.c_str(), L"a") == 0 && file != nullptr) {
-    fwprintf(file, L"%s\n", what);
+    // Log text is ASCII by construction (paths included); write narrow.
+    std::string narrow;
+    for (const wchar_t* p = what; *p != L'\0'; ++p)
+      narrow.push_back(*p < 0x80 ? static_cast<char>(*p) : '?');
+    fprintf(file, "%s\n", narrow.c_str());
     fclose(file);
   }
 }
@@ -226,6 +230,10 @@ bool SpawnServer() {
     return false;
   }
   std::wstring command = L"\"" + g_mbufo_exe + L"\" serve " + g_serve_args;
+  {
+    std::wstring entry = L"spawning: " + command;
+    LogLine(entry.c_str());
+  }
   STARTUPINFOW startup{sizeof(startup)};
   startup.dwFlags = STARTF_USESHOWWINDOW;
   startup.wShowWindow = SW_HIDE;
