@@ -47,3 +47,10 @@ mbufo serve llm --model Qwen3.5-4B-Q4_K_M.gguf \
 
 Verified: chart smoke through `/v1/chat/completions` reads the title and all
 four values (28/83/10/75); Qwen3.8-27B GPU vision regression smoke passes.
+
+Throughput (same Q4_K_M file, Strix Halo, 2026-12-16): MBufo pp512 ~2700
+tok/s vs llama.cpp ~1832 (1.48x), tg128 ~62 vs ~60 (small win). Prefill 2x
+(llama.cpp ~3665) is not reached; tile/routing variants were exhausted
+without beating the (128,128,2,4,1) wave64 configuration - see
+`docs/baselines/post-v0.49.0/perf-2026-12-16.md` for the full experiment
+record.
