@@ -112,12 +112,13 @@ bool UploadWeights(ModelWeights& w, std::vector<void*>& owned,
 void Gemm(const TensorRef& w, const float* x, float* y, std::uint32_t n,
           std::uint32_t m, std::uint32_t k, __half* x16_scratch,
           hipStream_t stream, void* q8_act_scratch = nullptr,
-          std::size_t q8_act_capacity = 0) {
+          std::size_t q8_act_capacity = 0, void* preq_scratch = nullptr,
+          std::size_t preq_bytes = 0) {
   namespace gemm = core::compute::gemm;
   const void* dev = w.device != nullptr ? w.device : w.data;
-  if (n <= 8 &&
-      gemm::GemvDecode(dev, static_cast<int>(w.type), x, y, n, m, k, nullptr, 0,
-                       stream) == ::mbufo::core::quant::Status::kOk) {
+  if (n <= 8 && gemm::GemvDecode(dev, static_cast<int>(w.type), x, y, n, m, k,
+                                 preq_scratch, preq_bytes,
+                                 stream) == ::mbufo::core::quant::Status::kOk) {
     return;
   }
   if (n <= 8) {
@@ -127,10 +128,9 @@ void Gemm(const TensorRef& w, const float* x, float* y, std::uint32_t n,
   }
   if (w.type == core::GgmlType::kQ8_0 && q8_act_scratch != nullptr &&
       hip::QuantizedActivationBytes(n, k) <= q8_act_capacity) {
-    hip::LaunchQuantizeActivationQ8_1FromFp32(x, q8_act_scratch, n, k,
-                                                       stream);
-    hip::LaunchBatchedQuantGEMMPreQuantized(
-        w.type, dev, q8_act_scratch, y, n, m, k, stream);
+    hip::LaunchQuantizeActivationQ8_1FromFp32(x, q8_act_scratch, n, k, stream);
+    hip::LaunchBatchedQuantGEMMPreQuantized(w.type, dev, q8_act_scratch, y, n,
+                                            m, k, stream);
     return;
   }
   llama::kernels::F32ToF16(x, x16_scratch, static_cast<std::size_t>(n) * k,
@@ -171,6 +171,8 @@ struct Session::Impl {
   __half* x16{nullptr};       // [n, max(H, I, vocab-in)] F16 GEMM staging
   void* q8_act{nullptr};     // tiled Q8_1 activation staging (prefill)
   std::size_t q8_act_capacity{0};
+  void* preq{nullptr};       // Q8_1 activations for narrow decode GEMV
+  std::size_t preq_bytes{0};
   std::vector<__half*> kv_k;  // per layer (attention layers only)
   std::vector<__half*> kv_v;
   std::vector<float*> conv_state;  // per layer [K-1, H] (conv layers only)
@@ -204,6 +206,7 @@ struct Session::Impl {
     free(img_feats);
     free(x16);
     free(q8_act);
+    free(preq);
     for (auto* p : kv_k)
       free(p);
     for (auto* p : kv_v)
@@ -246,6 +249,10 @@ struct Session::Impl {
         hip::QuantizedActivationBytes(n, std::max(h, i));
     if (!Check(hipMalloc(reinterpret_cast<void**>(&q8_act), q8_act_capacity),
                error_msg, "q8 act alloc"))
+      return false;
+    preq_bytes = core::compute::gemm::NarrowQ80PrequantBytes(8, std::max(h, i));
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&preq), preq_bytes),
+               error_msg, "preq alloc"))
       return false;
     if (!Check(hipMalloc(reinterpret_cast<void**>(&argmax_scratch),
                          core::compute::gemm::kArgmaxParts *
@@ -551,7 +558,7 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
       kernels::SigmoidGate(impl.attn_out, impl.gatebuf, impl.attn_out, n,
                            c.num_heads, c.head_dim, stream);
       Gemm(l.wo, impl.attn_out, impl.op_out, n, H, QD, impl.x16, stream,
-           impl.q8_act, impl.q8_act_capacity);
+           impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
     } else {
       // Gated short-conv: normed -> ssm_in (B|C|x) -> gated conv -> ssm_out.
       // impl.gated doubles as the B|C|x buffer's low half? No: B|C|x needs
@@ -576,7 +583,7 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
                                   n, H, c.conv_kernel, stream);
       }
       Gemm(l.ssm_out, impl.gated, impl.op_out, n, H, H, impl.x16, stream,
-           impl.q8_act, impl.q8_act_capacity);
+           impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
     }
     if (c.sandwich_norm) {
       llama::kernels::RmsNorm(
@@ -591,13 +598,13 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
                             static_cast<const float*>(l.ffn_norm.device),
                             impl.normed, n, H, c.rms_eps, stream);
     Gemm(l.ffn_gate, impl.normed, impl.ffn_gate, n, I, H, impl.x16, stream,
-         impl.q8_act, impl.q8_act_capacity);
+         impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
     Gemm(l.ffn_up, impl.normed, impl.ffn_up, n, I, H, impl.x16, stream,
-         impl.q8_act, impl.q8_act_capacity);
+         impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
     llama::kernels::SiluMul(impl.ffn_gate, impl.ffn_up, impl.ffn_act,
                             static_cast<std::size_t>(n) * I, stream);
     Gemm(l.ffn_down, impl.ffn_act, impl.ffn_out, n, H, I, impl.x16, stream,
-         impl.q8_act, impl.q8_act_capacity);
+         impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
     if (c.sandwich_norm) {
       llama::kernels::RmsNorm(impl.ffn_out,
                               static_cast<const float*>(l.post_ffn_norm.device),
