@@ -335,6 +335,9 @@ struct ReadTask {
   /* Prefetch bookkeeping of the owning job; null for demand reads. */
   std::atomic<uint64_t>* job_bytes = nullptr;
   std::atomic<bool>* job_failed = nullptr;
+  /* Instrumentation: 1 when the span comes from the expert-tails file,
+   * 0 otherwise. Counted by ReadPool into tails_tasks/tails_bytes. */
+  uint32_t from_tails = 0;
 };
 
 /* A recorded router prediction: the ids live in caller-owned pinned memory
@@ -623,6 +626,8 @@ public:
 
   uint64_t direct_reads() const { return direct_reads_.load(); }
   uint64_t buffered_reads() const { return buffered_reads_.load(); }
+  uint64_t tails_tasks() const { return tails_tasks_.load(); }
+  uint64_t tails_bytes() const { return tails_bytes_.load(); }
 
 private:
   void ReleaseResources() {
@@ -674,6 +679,10 @@ private:
     }
     if (task.job_bytes)
       task.job_bytes->fetch_add(task.bytes);
+    if (task.from_tails) {
+      tails_tasks_.fetch_add(1);
+      tails_bytes_.fetch_add(task.bytes);
+    }
     return true;
   }
 
@@ -753,6 +762,7 @@ private:
   uint64_t wake_ = 0;
   bool stopping_ = false;
   std::atomic<uint64_t> direct_reads_{0}, buffered_reads_{0};
+  std::atomic<uint64_t> tails_tasks_{0}, tails_bytes_{0};
   std::atomic<uint64_t> orphaned_{0};
 };
 
@@ -1871,10 +1881,12 @@ uint64_t task_bytes(uint64_t offset, uint64_t left) {
  * a worker reads a task whole into its pinned buffer. */
 void append_reads(platform::PlatformFile file, platform::PlatformFile direct,
                   uint64_t offset, uint64_t bytes, uint8_t* dst,
-                  std::vector<ReadTask>& tasks) {
+                  std::vector<ReadTask>& tasks, uint32_t from_tails = 0) {
   for (uint64_t done = 0; done < bytes;) {
     const uint64_t n = task_bytes(offset + done, bytes - done);
-    tasks.push_back({file, direct, offset + done, n, dst + done});
+    tasks.push_back(
+        {file, direct, offset + done, n, dst + done, nullptr, nullptr,
+         from_tails});
     done += n;
   }
 }
@@ -1895,7 +1907,7 @@ void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
   append_reads(src.file, src.direct, offset, t.cut, dst, tasks);
   append_reads(store->tail_file, store->tail_direct,
                t.first + (uint64_t)e * t.stride, src.bytes - t.cut, dst + t.cut,
-               tasks);
+               tasks, 1);
 }
 
 /* Demand read tasks. Experts with a stage row (`row_of`, assigned in
@@ -2739,9 +2751,12 @@ void Store::Log() const {
       static_cast<double>(s.prefetch_dropped_bytes) / kGiB);
   mbufo::server::Logger::LogFormatted(
       mbufo::server::LogLevel::kInfo, tag,
-      "expert reads: %llu direct, %llu buffered",
+      "expert reads: %llu direct, %llu buffered, %llu tails tasks, "
+      "%.2f GiB tails bytes",
       static_cast<unsigned long long>(store->readers->direct_reads()),
-      static_cast<unsigned long long>(store->readers->buffered_reads()));
+      static_cast<unsigned long long>(store->readers->buffered_reads()),
+      static_cast<unsigned long long>(store->readers->tails_tasks()),
+      static_cast<double>(store->readers->tails_bytes()) / kGiB);
 }
 
 bool Store::Fit(uint64_t grant_bytes) {
