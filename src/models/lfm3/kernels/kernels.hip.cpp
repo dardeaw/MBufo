@@ -140,7 +140,7 @@ __global__ void QNormRopeFusedKernel(float* __restrict__ x,
     const float sn = sinf(ang);
     row[i] = nv * c - nb * sn;
     row[i + half] = nb * c + nv * sn;
-  } else if (i < d) {
+  } else if (i >= rot_dim && i < d) {
     row[i] = nv;
   }
 }
@@ -203,7 +203,7 @@ __global__ void KNormRopeStoreFusedKernel(float* __restrict__ x,
     row[i + half] = ob;
     dst[i] = __float2half(oa);
     dst[i + half] = __float2half(ob);
-  } else if (i < d) {
+  } else if (i >= rot_dim && i < d) {
     row[i] = nv;
     dst[i] = __float2half(nv);
   }

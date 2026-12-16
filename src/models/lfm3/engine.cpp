@@ -576,13 +576,10 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
                                 static_cast<const float*>(l.attn_q_norm.device),
                                 n, c.num_heads, c.head_dim, rot_dim, start_pos,
                                 theta, c.rms_eps, stream);
-        kernels::HeadRmsNorm(
-            impl.kbuf, static_cast<const float*>(l.attn_k_norm.device), impl.kbuf,
-            n, c.num_kv_heads, c.head_dim, c.rms_eps, stream);
-        kernels::RopeZeroTail(impl.kbuf, n, c.num_kv_heads, c.head_dim, rot_dim,
-                              start_pos, theta, stream);
-        llama::kernels::StoreKvF16(impl.kbuf, impl.kv_k[il], n, KVD, start_pos,
-                                   stream);
+        kernels::KNormRopeStoreFused(
+            impl.kbuf, static_cast<const float*>(l.attn_k_norm.device),
+            impl.kv_k[il], n, c.num_kv_heads, c.head_dim, rot_dim, start_pos,
+            theta, c.rms_eps, stream);
       } else {
         kernels::HeadRmsNorm(
             impl.qbuf, static_cast<const float*>(l.attn_q_norm.device), impl.qbuf,
