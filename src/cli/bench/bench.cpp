@@ -22,16 +22,16 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
-#include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
-#include "src/models/deepseek_v4_flash/engine.hpp"
-#include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/gemma4/engine.hpp"
 #include "src/testing/compare/logit_comparator.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
+#include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/gemma4/engine.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
