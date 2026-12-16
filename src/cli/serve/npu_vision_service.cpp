@@ -27,6 +27,7 @@
 #include "src/core/compute/npu/engine/npu_paddle_graph.hpp"
 #include "src/core/compute/npu/engine/npu_ppocr.hpp"
 #include "src/core/compute/npu/engine/npu_vlm_lm.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_servable.hpp"
 #include "src/core/image.hpp"
@@ -1347,34 +1348,45 @@ bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
       }
       ctx.assign(NTOK * QD, 0.0F);
       const float scale = 1.0F / std::sqrt(static_cast<float>(HD));
-      for (std::size_t row = 0; row < NTOK; ++row)
-        for (std::size_t hh = 0; hh < NH; ++hh) {
-          const std::size_t kvh = hh / GROUP;
-          std::vector<float> scores(NTOK);
-          float mx = -1e30F;
-          for (std::size_t j = 0; j < NTOK; ++j) {
-            double dot = 0.0;
-            const float* qq = q.data() + row * QD + hh * HD;
-            const float* kk = k.data() + j * KD + kvh * HD;
-            for (std::size_t c = 0; c < HD; ++c)
-              dot += qq[c] * kk[c];
-            scores[j] = static_cast<float>(dot) * scale;
-            mx = std::max(mx, scores[j]);
-          }
-          double sum = 0.0;
-          for (std::size_t j = 0; j < NTOK; ++j) {
-            scores[j] = std::exp(scores[j] - mx);
-            sum += scores[j];
-          }
-          const float inv = sum > 0 ? static_cast<float>(1.0 / sum) : 0.0F;
-          float* dst = ctx.data() + row * QD + hh * HD;
-          for (std::size_t j = 0; j < NTOK; ++j) {
-            const float p = scores[j] * inv;
-            const float* vv = v.data() + j * KD + kvh * HD;
-            for (std::size_t c = 0; c < HD; ++c)
-              dst[c] += p * vv[c];
-          }
-        }
+      // Bidirectional attention over all (row, head) pairs on the host pool;
+      // each worker owns its scores scratch. FP32 accumulation throughout.
+      npu::PoolFor(
+          NTOK * NH,
+          [&](std::size_t w0, std::size_t w1) {
+            std::vector<float> scores(NTOK);
+            for (std::size_t wi = w0; wi < w1; ++wi) {
+              const std::size_t row = wi / NH, hh = wi % NH;
+              const std::size_t kvh = hh / GROUP;
+              const float* __restrict__ qq = q.data() + row * QD + hh * HD;
+              float mx = -1e30F;
+              for (std::size_t j = 0; j < NTOK; ++j) {
+                const float* __restrict__ kk = k.data() + j * KD + kvh * HD;
+                float dot = 0.0F;
+#pragma omp simd reduction(+ : dot)
+                for (std::size_t c = 0; c < HD; ++c)
+                  dot += qq[c] * kk[c];
+                scores[j] = dot * scale;
+                mx = std::max(mx, scores[j]);
+              }
+              double sum = 0.0;
+              for (std::size_t j = 0; j < NTOK; ++j) {
+                scores[j] = std::exp(scores[j] - mx);
+                sum += scores[j];
+              }
+              const float inv = sum > 0 ? static_cast<float>(1.0 / sum) : 0.0F;
+              float* __restrict__ dst = ctx.data() + row * QD + hh * HD;
+              for (std::size_t c = 0; c < HD; ++c)
+                dst[c] = 0.0F;
+              for (std::size_t j = 0; j < NTOK; ++j) {
+                const float p = scores[j] * inv;
+                const float* __restrict__ vv = v.data() + j * KD + kvh * HD;
+#pragma omp simd
+                for (std::size_t c = 0; c < HD; ++c)
+                  dst[c] += p * vv[c];
+              }
+            }
+          },
+          8);
       if (!LinearQ4(engine, ctx, NTOK, QD, L.o_w, VH, nullptr, &op_out,
                     error)) {
         if (error)
