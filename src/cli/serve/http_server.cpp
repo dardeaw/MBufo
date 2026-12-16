@@ -2232,8 +2232,8 @@ void LoadingResponder::serve() {
     pollfd listener{.fd = listen_fd_, .events = POLLIN, .revents = 0};
     if (net::PollSocket(&listener, 1, 100) <= 0)
       continue;
-    const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
-    if (client_fd < 0)
+    const net::Socket client_fd = ::accept(listen_fd_, nullptr, nullptr);
+    if (client_fd == kInvalidSocket)
       continue;
     std::string head;
     const auto deadline = std::chrono::steady_clock::now() + kRequestWait;
@@ -2500,13 +2500,24 @@ void HttpServer::run(bool handle_signals) {
     }
     pollfd descriptor{.fd = listen_fd_, .events = POLLIN, .revents = 0};
     const int ready = net::PollSocket(&descriptor, 1, 100);
-    if (ready < 0 && errno != EINTR)
-      throw std::system_error(errno, std::generic_category(),
-                              "poll HTTP listener");
+    if (ready < 0) {
+#if defined(_WIN32)
+      const int code = net::LastSocketError();
+      if (code != WSAEINTR) {
+        throw std::system_error(code, std::system_category(),
+                                "poll HTTP listener");
+      }
+#else
+      if (errno != EINTR) {
+        throw std::system_error(errno, std::generic_category(),
+                                "poll HTTP listener");
+      }
+#endif
+    }
     if (ready <= 0)
       continue;
-    const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
-    if (client_fd < 0) {
+    const net::Socket client_fd = ::accept(listen_fd_, nullptr, nullptr);
+    if (client_fd == kInvalidSocket) {
       if (stopped_.load(std::memory_order_acquire)) {
         break;
       }
@@ -2516,6 +2527,9 @@ void HttpServer::run(bool handle_signals) {
       net::CloseSocket(client_fd);
       break;
     }
+    // Accepted sockets inherit the listener's non-blocking mode on Windows
+    // (POSIX never inherits O_NONBLOCK); connection workers block in recv.
+    (void)net::SetBlocking(client_fd);
 
     reap_workers();
     auto worker = std::make_unique<ConnectionWorker>();
@@ -2532,7 +2546,7 @@ void HttpServer::run(bool handle_signals) {
           {
             const std::lock_guard<std::mutex> lock(workers_mutex_);
             net::CloseSocket(worker_ptr->fd);
-            worker_ptr->fd = -1;
+            worker_ptr->fd = kInvalidSocket;
           }
           worker_ptr->done.store(true, std::memory_order_release);
         });
