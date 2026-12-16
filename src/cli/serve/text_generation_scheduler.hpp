@@ -127,6 +127,7 @@ public:
   TextGenerationScheduler& operator=(TextGenerationScheduler&&) = delete;
 
   [[nodiscard]] const TextModelRunner& runner() const noexcept;
+  [[nodiscard]] TextRunnerPool& runner_pool() noexcept;
   [[nodiscard]] std::size_t capacity() const noexcept;
   /// Set once a failed work unit finds the runner's device unusable; later
   /// submissions and failures report TextGenerationErrorCode::kDeviceLost.

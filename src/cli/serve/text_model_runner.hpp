@@ -957,6 +957,10 @@ public:
   [[nodiscard]] DiskCacheDeleteResult RetireDiskCache(
       const std::vector<std::uint64_t>& ids, bool delete_all,
       bool delete_incompatible);
+  /// Drops every retained cache slot (and the Sessions they own)
+  /// before the runner's device memory is released. Must run before
+  /// ReleaseAllDeviceMemory on eject/reload.
+  void ClearRetainedCaches();
 
 private:
   struct Impl;

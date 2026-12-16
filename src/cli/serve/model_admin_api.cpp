@@ -42,6 +42,16 @@ std::uint64_t NowSteadyMs() {
           .count());
 }
 
+/// Defense in depth: drop retained cache Sessions before the backend's
+/// device memory is released (registry Remove does the same; this
+/// covers any path that releases memory first).
+void ClearBackendRetainedCaches(const std::string& id,
+                                ModelRegistry* registry) {
+  if (registry == nullptr) return;
+  if (auto backend = registry->Resolve(id); backend != nullptr)
+    backend->ClearRetainedCaches();
+}
+
 HttpResponse AdminOk(json::Value body) {
   return {
       .status = 200,
@@ -1921,6 +1931,7 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
                         "insufficient_memory");
       }
       for (const auto& victim : registry_->LruCandidates()) {
+        ClearBackendRetainedCaches(victim, registry_.get());
         std::string rm_err;
         if (!registry_->Remove(victim, &rm_err))
           continue;
@@ -2157,6 +2168,7 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
   // listed with its NPU weights released: report that precisely and retry
   // once instead of leaving a half-ejected model behind silently.
   mbufo::core::npu::NpuServableRegistry::Global().Unload(id);
+  ClearBackendRetainedCaches(id, registry_.get());
   if (!registry_->Remove(id, &error) && registry_->HasId(id)) {
     Logger::Warn("admin", "event=eject_retry id=" + id + " error=" + error);
     error.clear();
@@ -2535,6 +2547,7 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   } clear_guard{this};
 
   std::string rm_err;
+  ClearBackendRetainedCaches(target_id, registry_.get());
   if (!registry_->Remove(target_id, &rm_err))
     return AdminErr(409, "Conflict", rm_err, "eject_failed");
 #if defined(__GLIBC__)
@@ -2580,6 +2593,7 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
                             std::to_string(*free_bytes >> 20) + " MiB");
       }
       for (const auto& victim : registry_->LruCandidates()) {
+        ClearBackendRetainedCaches(victim, registry_.get());
         std::string v_err;
         if (!registry_->Remove(victim, &v_err))
           continue;

@@ -363,6 +363,11 @@ public:
   /// runner/engine). Idempotent; the serve layer calls it before dropping
   /// the backend on eject.
   virtual void ReleaseDeviceMemory() const = 0;
+  /// Drop retained cache slots (destroying their Sessions) BEFORE
+  /// ReleaseDeviceMemory: a surviving Session destructor reaches back
+  /// into the Model/Executor, so freeing device memory first turns
+  /// teardown into a use-after-free. Default: no retained caches.
+  virtual void ClearRetainedCaches() {}
   /// True once a failed generation showed that the execution device can no
   /// longer run work, for example after a GPU reset. The loss is permanent.
   [[nodiscard]] virtual bool device_lost() const { return false; }

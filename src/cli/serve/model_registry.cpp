@@ -67,7 +67,13 @@ bool ModelRegistry::Remove(const std::string& id, std::string* error) {
     return false;
   }
   // Destroy outside mutex_ so freeing multi-GB VRAM/host buffers does not
-  // block concurrent Resolve()/List() calls.
+  // block concurrent Resolve()/List() calls. Clear retained cache
+  // Sessions FIRST: their destructors reach back into the Model
+  // (TrimRollback -> SessionBytes), so releasing device memory while
+  // a cache still owns Sessions turns their teardown into a
+  // use-after-free (the admin reload SIGFPE).
+  if (removed->backend != nullptr)
+    removed->backend->ClearRetainedCaches();
   removed.reset();
   return true;
 }

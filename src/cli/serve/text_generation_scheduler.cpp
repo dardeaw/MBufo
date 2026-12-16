@@ -2900,6 +2900,10 @@ TextGenerationScheduler::TextGenerationScheduler(
 
 TextGenerationScheduler::~TextGenerationScheduler() = default;
 
+TextRunnerPool& TextGenerationScheduler::runner_pool() noexcept {
+  return *impl_->runner_pool;
+}
+
 const TextModelRunner& TextGenerationScheduler::runner() const noexcept {
   return impl_->runner_pool->runner();
 }

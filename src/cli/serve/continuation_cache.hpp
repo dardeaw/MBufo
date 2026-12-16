@@ -270,6 +270,11 @@ public:
       std::span<const std::uint8_t> input_identity = {},
       std::span<const ContinuationInputPrefix> input_prefixes = {}) const;
 
+  /// Resets every retained execution state in place (entries keep
+  /// their slots for reuse). Eject/reload must call this BEFORE the
+  /// runner's device memory is released: a retained State's destructor
+  /// reaches back into the Model/Executor.
+  void ClearRetained();
   [[nodiscard]] std::size_t capacity() const noexcept;
   /// Immutable checkpoint records, independent of execution capacity().
   [[nodiscard]] std::size_t entry_capacity() const noexcept;

@@ -101,6 +101,9 @@ public:
   /// Eject contract: forward device-memory release to the runner/engine so
   /// dropping this backend actually returns device residency. Idempotent.
   void ReleaseDeviceMemory() const override;
+  /// Drops retained cache slots (destroying their Sessions) so a later
+  /// ReleaseDeviceMemory cannot free the Model out from under them.
+  void ClearRetainedCaches() override;
 
   InferenceBackend(const InferenceBackend&) = delete;
   InferenceBackend& operator=(const InferenceBackend&) = delete;

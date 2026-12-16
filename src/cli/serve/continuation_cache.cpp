@@ -410,6 +410,13 @@ ContinuationCache::ContinuationCache(std::size_t capacity,
   }
 }
 
+void ContinuationCache::ClearRetained() {
+  const std::lock_guard lock(impl_->mutex);
+  for (auto& entry : impl_->entries) {
+    if (entry->state) entry->state->Invalidate();
+  }
+}
+
 ContinuationCache::~ContinuationCache() = default;
 
 bool ContinuationCache::Lease::HasSnapshotFor(

@@ -1611,6 +1611,18 @@ DiskCacheDeleteResult ComponentTextCache::RetireDiskCache(
   res.remaining_managed_bytes = impl_->disk->Stats().managed_bytes;
   return res;
 }
+void ComponentTextCache::ClearRetained() {
+  std::lock_guard lock(impl_->mutex);
+  impl_->entries.clear();
+  impl_->pending.fill(nullptr);
+  impl_->pending_durable.fill(nullptr);
+  impl_->index.~PrefixIndex();
+  new (&impl_->index) cache::PrefixIndex(impl_->ledger);
+  impl_->index.Register(impl_->identity,
+                        impl_->resources->adapter->Components(),
+                        impl_->digest);
+}
+
 ComponentTextCache::Lease::Lease(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 ComponentTextCache::Lease::~Lease() {

@@ -107,7 +107,8 @@ struct Config {
   }
 
   [[nodiscard]] bool IsLinearLayer(std::uint32_t layer) const noexcept {
-    return layer < num_layers && ((layer + 1) % full_attention_interval) != 0;
+    return full_attention_interval != 0 && layer < num_layers &&
+           ((layer + 1) % full_attention_interval) != 0;
   }
   [[nodiscard]] bool IsPleLayer(std::uint32_t layer) const noexcept {
     return ple_layer >= 0 && layer == static_cast<std::uint32_t>(ple_layer);
@@ -121,7 +122,9 @@ struct Config {
   [[nodiscard]] std::uint32_t SparseMaskWords(
       std::uint32_t context) const noexcept {
     const std::uint32_t blocks =
-        (context + compress_ratio - 1) / compress_ratio;
+        compress_ratio == 0
+            ? context
+            : (context + compress_ratio - 1) / compress_ratio;
     return (blocks + 31) / 32;
   }
 

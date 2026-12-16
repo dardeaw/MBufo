@@ -145,6 +145,12 @@ public:
   [[nodiscard]] DiskCacheDeleteResult RetireDiskCache(
       const std::vector<std::uint64_t>& ids, bool delete_all,
       bool delete_incompatible);
+  // Drops every retained slot/entry (destroying their live Sessions)
+  // without touching the on-disk catalog. Eject/reload must call this
+  // BEFORE releasing device memory: a retained Session's destructor
+  // reaches back into the Model/Executor, so freeing those first
+  // turns the destructor into a use-after-free.
+  void ClearRetained();
 
 private:
   std::unique_ptr<Impl> impl_;

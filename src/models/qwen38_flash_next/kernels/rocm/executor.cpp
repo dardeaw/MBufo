@@ -1683,6 +1683,13 @@ std::size_t Executor::SessionBytes(
     core::SessionMode mode, std::uint32_t max_context,
     std::uint32_t rollback_depth) const noexcept {
   const auto& c = config();
+  // After ReleaseAllDeviceMemory a surviving Session may still be
+  // destroyed (its owner_ Executor/DeviceModel are already freed);
+  // every config field then reads as garbage, and dividing by a zero
+  // interval is the crash we saw on admin reload. Zero interval means
+  // "no live model": report no rollback bytes and let teardown finish.
+  if (c.full_attention_interval == 0 || c.compress_ratio == 0)
+    return 0;
   const std::size_t attention = c.num_layers / c.full_attention_interval;
   const std::size_t linear = c.num_layers - attention;
   const std::size_t conv =

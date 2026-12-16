@@ -2502,6 +2502,11 @@ TextRunnerPool::TextRunnerPool(
 
 TextRunnerPool::~TextRunnerPool() = default;
 
+void TextRunnerPool::ClearRetainedCaches() {
+  if (impl_->component_cache) impl_->component_cache->ClearRetained();
+  if (impl_->cache) impl_->cache->ClearRetained();
+}
+
 const TextModelRunner& TextRunnerPool::runner() const noexcept {
   return *impl_->validated.runner;
 }
