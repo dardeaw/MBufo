@@ -2,7 +2,9 @@
 #include "src/cli/serve/runners/runner_common.hpp"
 #include "src/cli/serve/inference_backend.hpp"
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -761,11 +763,18 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     if (target_dev == "npu") {
 #ifdef MBUFO_ENABLE_NPU
       if (!npu_quant.empty()) {
+#if defined(_WIN32)
+        // No unsetenv on MSVC; an empty value reads back as "not q8/q4"
+        // like an absent one (see MBUFO_NPU_QUANT readers).
+        (void)_putenv_s("MBUFO_NPU_QUANT",
+                        npu_quant == "bf16" ? "" : npu_quant.c_str());
+#else
         if (npu_quant == "bf16") {
           ::unsetenv("MBUFO_NPU_QUANT");
         } else {
           ::setenv("MBUFO_NPU_QUANT", npu_quant.c_str(), 1);
         }
+#endif
       }
       std::string npu_err;
       const bool eg_ok = LoadNpuServable(

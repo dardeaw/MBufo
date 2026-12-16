@@ -23,6 +23,14 @@ std::size_t PageSizeBytes() {
 #endif
 }
 
+std::uint64_t ProcessId() noexcept {
+#if defined(_WIN32)
+  return static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+  return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
 std::uint64_t AvailableMemoryBytes() {
 #if defined(_WIN32)
   MEMORYSTATUSEX status{};

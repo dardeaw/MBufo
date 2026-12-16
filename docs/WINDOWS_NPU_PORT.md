@@ -116,11 +116,27 @@ per-file forks.
    **Done in progress:** the full `mbufo` executable builds and serves on
    Windows (MinGW g++ + vcpkg `x64-mingw-static`; CMake stages `hrx.dll`
    beside the exe). Remaining: release packaging (zip + tag).
+5. **Vision/OCR/embedding smoke** (NPU vision service, Windows):
+   PP-OCRv5 (`/admin/load` + `/v1/ocr`), InternVL2.5-1B
+   (`/v1/vision`), SigLIP-Base (`/v1/embeddings`, 768-d) all verified
+   end-to-end on Kraken Point (2026-12-16), via the `windows-hip` exe
+   (the HTTP text path requires HIP; NPU vision service runs in-process).
+   Fixes landed: platform-aware quant-kernel/vision-model paths,
+   `MBUFO_OPENBLAS_DLL` staging in both Windows presets, a Windows
+   BO-table cap (6 entries/submission — deferred batches flush early;
+   the 12-binding gemv4 kernels stay unloaded on Windows and decode
+   falls back to 3-binding q8_gemv), and the clang-cl OpenMP/AVX-512
+   outlined-region misalignment crash in `CpuSkinnyGemm` (now
+   `ParallelForTasks`). Text embedding (EmbeddingGemma2, HIP) also
+   verified; its kernels are `extern "C"` because Windows
+   `hipLaunchKernelGGL` name lookup disagrees with anonymous-namespace
+   mangling across host/device passes.
 
 ## Non-goals (for now)
 
-- HIP/GPU backend on Windows (ROCm Windows targets gfx1151 only; the
-  development machine is gfx1103). Windows builds are NPU + CPU host ops.
+- Production HIP/GPU backend on Windows. An experimental opt-in exists
+  (`windows-hip` preset via TheRock, see below); the supported Windows
+  configuration remains NPU + CPU host ops.
 - Merging upstream gufo main (divergence is ~900/800 commits across the
   Oct-2026 refactor; upstream is used as reference for leaf semantics, not
   as a merge base).
@@ -152,7 +168,7 @@ load on every family (milestone 1).
 |---|---|---|---|---|
 | Strix Halo (Ryzen AI Max) | gfx1151 | XDNA2 npu5 | `linux-npu` (HIP+NPU) or `release` | `windows-npu` (NPU-only) |
 | Strix Point (Ryzen AI 9 HX) | gfx1150 | XDNA2 npu2 | `linux-npu` (auto gfx1150) | `windows-npu` (NPU-only) |
-| Kraken Point (Ryzen AI 7 350) | gfx1103 (no HIP kernels) | XDNA2 npu2 | `linux-npu` (auto: HIP off) | `windows-npu` (NPU-only) |
+| Kraken Point (Ryzen AI 7 350) | gfx1152 (RDNA 3.5; PCI 1002:1114) | XDNA2 npu2 | `linux-npu` (auto: HIP gfx1152 + NPU) | `windows-npu` (NPU-only); experimental `windows-hip` |
 
 ### Windows
 
@@ -207,3 +223,35 @@ cmake --build build/linux-npu
 ```
 
 `release` (HIP without NPU) and `cpu-test` presets are unchanged.
+
+## Experimental Windows HIP (TheRock, opt-in)
+
+`windows-hip` builds the HIP backend on Windows against an AMD TheRock
+dist (`therock-dist-windows-gfx115X-all-<ver>.tar.gz` from
+`https://stable.repo.amd.com/rocm/core/tarball/`; gfx1152 Kraken /
+gfx1150 Strix Point / gfx1151 Halo). This is validation-in-progress, not
+the supported Windows configuration — `windows-npu` remains the tested
+Windows build. Requires MSVC BuildTools (vcvars environment) for the
+host STL, the dist's clang-cl toolchain (chainloaded), and a one-time
+SDK header patch:
+
+```
+# extract therock-dist-windows-gfx1152-<ver>.tar.gz -> %HIP_PATH%
+python tools\windows\patch_sdk_math.py %HIP_PATH%
+:: vcvars64 environment, then:
+set MBUFO_HIP_ARCH=gfx1152
+cmake --preset windows-hip
+cmake --build build\windows-hip --target mbufo
+```
+
+Verified 2026-12-16 on Kraken Point (860M, gfx1152): full `mbufo.exe`
+builds and links; Qwen3.5-0.8B generates on the iGPU via `prompt`,
+`bench`, and `serve llm` (chat completions incl. tool calls correct),
+at pp128 ~2500 tok/s / tg ~75 tok/s. Performance note: the toolchain
+file deliberately uses clang/clang++ in GNU driver mode for all
+languages — the clang-cl frontend's AMDGPU defaults made the same
+kernels ~100x slower under the Windows driver (tg ~1 tok/s, GPU event
+time 1.16 s/token vs ~12 ms). Known gaps: `diagnose` does not probe
+the Windows GPU yet, and on small-heap iGPUs `serve llm` needs an
+explicit `-c <context>` (and `-j 1`) so per-session state fits
+`hipMemGetInfo` free memory.

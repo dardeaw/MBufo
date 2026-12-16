@@ -3173,10 +3173,10 @@ __device__ __forceinline__ uint4 BlockedDequant8Half(
   const __half2 h2 = __float22half2_rn(make_float2(f1.x, f1.y));
   const __half2 h3 = __float22half2_rn(make_float2(f1.z, f1.w));
   uint4 packed;
-  std::memcpy(&packed.x, &h0, 4);
-  std::memcpy(&packed.y, &h1, 4);
-  std::memcpy(&packed.z, &h2, 4);
-  std::memcpy(&packed.w, &h3, 4);
+  __builtin_memcpy(&packed.x, &h0, 4);
+  __builtin_memcpy(&packed.y, &h1, 4);
+  __builtin_memcpy(&packed.z, &h2, 4);
+  __builtin_memcpy(&packed.w, &h3, 4);
   return packed;
 }
 

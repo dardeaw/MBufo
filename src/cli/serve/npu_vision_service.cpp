@@ -66,14 +66,24 @@ struct ModelSpec {
 std::string HomeDir() {
   if (const char* h = std::getenv("HOME"); h != nullptr && *h != '\0')
     return h;
+#if defined(_WIN32)
+  if (const char* h = std::getenv("USERPROFILE"); h != nullptr && *h != '\0')
+    return h;
+  return "C:/Users/dardeaw";
+#else
   return "/home/dardeaw";
+#endif
 }
 
 std::string VisionRoot() {
   if (const char* v = std::getenv("MBUFO_VISION_MODELS_DIR");
       v != nullptr && *v != '\0')
     return v;
+#if defined(_WIN32)
+  return "C:/mnt/nvme-data/vision-models";
+#else
   return "/mnt/nvme-data/vision-models";
+#endif
 }
 
 std::string GraphRefRoot() {
@@ -554,7 +564,9 @@ struct NpuVisionService::Impl {
     if (infra_ready) return true;
     eng::RegisterBuiltinOps(&op_lib);
     if (!hrx_rt.Init(error)) return false;
-    if (!quant_engine.Init("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm", error)) {
+    // Empty dir: Init resolves $MBUFO_NPU_QUANT_KERNELS, then the
+    // platform default (see npu_quant_gemm.cpp).
+    if (!quant_engine.Init("", error)) {
       return false;
     }
     infra_ready = true;

@@ -4,12 +4,14 @@
 // h3_text_encoder.c at 8974cc055ea9c02fcd14cc27dfda3e1027c05153 (MIT).
 // Dense projections and residency/prefetch are independent ROCm/HIP code.
 
+#if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -31,6 +33,7 @@
 #include <vector>
 
 #include "src/core/mapped_prefetch.hpp"
+#include "src/core/platform/mapped_file.hpp"
 #include "src/models/minimax_h3/prompt_encoder.hpp"
 #include "src/models/minimax_h3/prompt_encoder_ops.hip.hpp"
 
@@ -212,6 +215,9 @@ struct HostMapping {
   std::uint64_t file_offset{0};
   void* device{nullptr};
   bool registered{false};
+#if defined(_WIN32)
+  platform::RawMappedFile mapped;  // owns the mapping behind `host`
+#endif
 
   HostMapping() = default;
   HostMapping(const HostMapping&) = delete;
@@ -222,6 +228,9 @@ struct HostMapping {
         bytes(std::exchange(other.bytes, 0)),
         file_offset(other.file_offset),
         device(std::exchange(other.device, nullptr)),
+#if defined(_WIN32)
+        mapped(std::exchange(other.mapped, {})),
+#endif
         registered(std::exchange(other.registered, false)) {}
   HostMapping& operator=(HostMapping&& other) noexcept {
     if (this != &other) {
@@ -231,6 +240,9 @@ struct HostMapping {
       bytes = std::exchange(other.bytes, 0);
       file_offset = other.file_offset;
       device = std::exchange(other.device, nullptr);
+#if defined(_WIN32)
+      mapped = std::exchange(other.mapped, {});
+#endif
       registered = std::exchange(other.registered, false);
     }
     return *this;
@@ -244,7 +256,11 @@ struct HostMapping {
       registered = false;
     }
     if (host != nullptr && bytes != 0) {
+#if defined(_WIN32)
+      mapped.Close();
+#else
       (void)munmap(host, bytes);
+#endif
       host = nullptr;
     }
     device = nullptr;
@@ -254,8 +270,8 @@ struct HostMapping {
 
 std::vector<FileInterval> BuildIntervals(
     std::span<const TensorDescriptor* const> descriptors) {
-  const long page_size_value = sysconf(_SC_PAGESIZE);
-  if (page_size_value <= 0) {
+  const std::size_t page_size_value = platform::SystemPageSize();
+  if (page_size_value == 0) {
     throw std::runtime_error("cannot determine host page size");
   }
   const auto page_size = static_cast<std::uint64_t>(page_size_value);
@@ -341,19 +357,29 @@ BatchLoadResult LoadBatch(const ModelInventory& inventory,
         return result;
       }
       const auto path = inventory.model_root() / interval.shard;
+      const std::uint64_t length64 = interval.end - interval.begin;
+      if (length64 > std::numeric_limits<std::size_t>::max()) {
+        result.error = "H3 text mapping is too large";
+        return result;
+      }
+      const auto length = static_cast<std::size_t>(length64);
+#if defined(_WIN32)
+      platform::RawMappedFile mapped_file;
+      std::string map_error;
+      if (!mapped_file.OpenRange(path, interval.begin, length,
+                                 platform::MapHint::kNone, &map_error)) {
+        result.error = "cannot map H3 text shard " + path.string() + ": " +
+                       map_error;
+        return result;
+      }
+      void* host = mapped_file.data;
+#else
       const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
       if (file < 0) {
         result.error = "cannot open H3 text shard " + path.string() + ": " +
                        std::strerror(errno);
         return result;
       }
-      const std::uint64_t length64 = interval.end - interval.begin;
-      if (length64 > std::numeric_limits<std::size_t>::max()) {
-        close(file);
-        result.error = "H3 text mapping is too large";
-        return result;
-      }
-      const auto length = static_cast<std::size_t>(length64);
       void* host = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, file,
                         static_cast<off_t>(interval.begin));
       close(file);
@@ -362,8 +388,12 @@ BatchLoadResult LoadBatch(const ModelInventory& inventory,
                        std::strerror(errno);
         return result;
       }
+#endif
       HostMapping mapping;
       mapping.shard = interval.shard;
+#if defined(_WIN32)
+      mapping.mapped = mapped_file;
+#endif
       mapping.host = host;
       mapping.bytes = length;
       mapping.file_offset = interval.begin;

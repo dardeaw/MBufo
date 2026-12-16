@@ -1,13 +1,24 @@
 #include "src/core/hip/committed_backing.hpp"
 
 #include <hip/hip_runtime.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -25,6 +36,59 @@ struct CommittedPages {
   explicit operator bool() const { return data != nullptr; }
 };
 
+#if defined(_WIN32)
+// VirtualAlloc-committed pages, populated in parallel below, then registered
+// with the GPU. Windows has no THP promotion or MADV_POPULATE_WRITE: a
+// memset pass materializes the committed pages instead. PinHostPages is a
+// no-op here (see host_allocations.cpp); this function's own
+// hipHostRegister is the single registration, as on POSIX.
+CommittedPages CommitPages(std::size_t bytes) {
+  constexpr std::size_t page = 4096;
+  if (!bytes)
+    return {};
+  void* data = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE,
+                            PAGE_READWRITE);
+  if (!data)
+    return {};
+  const auto workers = std::min<std::size_t>(4, bytes / (128ULL << 20));
+  const auto populate = [&](std::size_t begin, std::size_t end) {
+    // Bound each call so request-side heap growth can make progress.
+    constexpr std::size_t piece = 64ULL << 10;
+    for (auto offset = begin; offset < end; offset += piece) {
+      const auto length = std::min(piece, end - offset);
+      std::memset(static_cast<std::byte*>(data) + offset, 0, length);
+    }
+  };
+  if (workers >= 2) {
+    std::array<std::jthread, 3> faults;
+    std::size_t next = 0;
+    for (std::size_t i = 0; i + 1 < workers; ++i) {
+      const auto end = (bytes / page) * (i + 1) / workers * page;
+      try {
+        faults[i] = std::jthread(populate, next, end);
+      } catch (...) {
+        break;
+      }
+      next = end;
+    }
+    populate(next, bytes);
+  } else
+    populate(0, bytes);
+  const int pin = PinHostPages(data, bytes);
+  if (hipHostRegister(data, bytes, hipHostRegisterDefault) != hipSuccess) {
+    UnpinHostPages(pin);
+    VirtualFree(data, 0, MEM_RELEASE);
+    return {};
+  }
+  return {data, pin};
+}
+void ReleasePages(CommittedPages pages, std::size_t bytes) {
+  (void)bytes;
+  (void)hipHostUnregister(pages.data);
+  UnpinHostPages(pages.pin);
+  VirtualFree(pages.data, 0, MEM_RELEASE);
+}
+#else
 // Ordinary anonymous pages, then registered with the GPU. Opt out of THP
 // before population: later huge-page promotion can invalidate GPU mappings.
 CommittedPages CommitPages(std::size_t bytes) {
@@ -92,6 +156,7 @@ void ReleasePages(CommittedPages pages, std::size_t bytes) {
   UnpinHostPages(pages.pin);
   munmap(pages.data, bytes);
 }
+#endif  // _WIN32 CommitPages/ReleasePages
 }  // namespace
 struct BackingState {
   cache::ResourceCharge metadata;

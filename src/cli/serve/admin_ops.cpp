@@ -395,6 +395,9 @@ bool IsValidRepoFilePath(std::string_view fp) {
 }
 
 #if defined(_WIN32)
+// MSVC's <sys/types.h> has no pid_t (MinGW provides it). DWORD process ids
+// fit int for every use here (job table keys, -1 = none).
+using pid_t = int;
 // Handles for spawned download children, keyed by pid (Windows has no
 // waitpid; the job table stores only the pid). Guarded by g_dl_mutex at
 // every use site below (spawn stores before the job is published).

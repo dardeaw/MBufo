@@ -1,4 +1,6 @@
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"

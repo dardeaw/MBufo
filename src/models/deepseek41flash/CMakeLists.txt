@@ -99,4 +99,5 @@ target_link_libraries(mbufo_deepseek41flash PUBLIC
   roc::hipblas
   roc::hipblaslt
   Threads::Threads
+  OpenSSL::Crypto
   ${CMAKE_DL_LIBS})

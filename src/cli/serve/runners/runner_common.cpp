@@ -1,6 +1,8 @@
 #include "src/cli/serve/runners/runner_common.hpp"
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include "src/cli/serve/inference_backend.hpp"
 #if defined(__GLIBC__)

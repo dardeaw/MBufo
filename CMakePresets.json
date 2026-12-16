@@ -72,6 +72,7 @@
         "BUILD_TESTING": "OFF",
         "ENGINE_ENABLE_HIP": "OFF",
         "MBUFO_ENABLE_NPU": "ON",
+        "MBUFO_OPENBLAS_DLL": "$env{MBUFO_OPENBLAS_DLL}",
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-mingw-static",
         "VCPKG_HOST_TRIPLET": "x64-mingw-static",
@@ -87,6 +88,28 @@
       "inherits": "windows-npu",
       "cacheVariables": {
         "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "windows-hip",
+      "displayName": "Windows HIP experimental (TheRock)",
+      "description": "Experimental Windows HIP build (gfx1152 Kraken / gfx1150 Strix Point / gfx1151 Halo) via a TheRock dist in HIP_PATH; requires env HIP_PATH, MBUFO_HIP_ARCH (e.g. gfx1152), FASTFLOW_SDK_DIR, VCPKG_ROOT. Host compiler is the dist clang-cl (chainloaded toolchain); vcpkg triplet x64-windows. Supported Windows configuration remains windows-npu. See docs/WINDOWS_NPU_PORT.md.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUILD_TESTING": "OFF",
+        "ENGINE_ENABLE_HIP": "ON",
+        "MBUFO_WINDOWS_HIP_EXPERIMENTAL": "ON",
+        "CMAKE_HIP_ARCHITECTURES": "$env{MBUFO_HIP_ARCH}",
+        "MBUFO_ENABLE_NPU": "ON",
+        "MBUFO_OPENBLAS_DLL": "$env{MBUFO_OPENBLAS_DLL}",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchains/windows-therock.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_HOST_TRIPLET": "x64-windows",
+        "MBUFO_NPU_INCLUDE_DIR": "$env{FASTFLOW_SDK_DIR}/share/fastflow-sdk/gemma4e/src/include",
+        "MBUFO_NPU_HRX_INCLUDE_DIR": "$env{FASTFLOW_SDK_DIR}/include",
+        "MBUFO_NPU_LIB_DIR": "$env{FASTFLOW_SDK_DIR}/lib"
       }
     },
     {
@@ -112,6 +135,11 @@
       "name": "windows-npu-test",
       "displayName": "Windows NPU Tests",
       "configurePreset": "windows-npu-test"
+    },
+    {
+      "name": "windows-hip",
+      "displayName": "Windows HIP experimental (TheRock)",
+      "configurePreset": "windows-hip"
     },
     {
       "name": "linux-npu",

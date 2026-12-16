@@ -1,15 +1,33 @@
 #include "src/core/hip/host_allocations.hpp"
 
+#if !defined(_WIN32)
 #include <linux/io_uring.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <new>
+#include <vector>
 
 namespace mbufo::hip {
 
+#if defined(_WIN32)
+// Windows has no io_uring buffer registration and no CPU page compaction
+// migrating GPU-registered host pages. There is therefore no extra pin to
+// take: the HIP registration itself (hipHostMalloc, or an explicit
+// hipHostRegister by the caller as in committed_backing.cpp) is the pin,
+// exactly the fallback the POSIX path retains when io_uring refuses.
+// Returning -1 keeps PinnedBytes()==0, matching the documented semantics.
+int PinHostPages(void* data, std::size_t bytes) noexcept {
+  (void)data;
+  (void)bytes;
+  return -1;
+}
+
+void UnpinHostPages(int pin) noexcept { (void)pin; }
+#else
 int PinHostPages(void* data, std::size_t bytes) noexcept {
   if (!data || !bytes)
     return -1;
@@ -44,6 +62,7 @@ void UnpinHostPages(int ring) noexcept {
     close(ring);
   }
 }
+#endif  // _WIN32 Pin/UnpinHostPages
 
 HostAllocations::~HostAllocations() {
   Reset();

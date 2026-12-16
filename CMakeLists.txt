@@ -114,9 +114,10 @@ set(MBUFO_FFPROBE_EXECUTABLE "ffprobe" CACHE STRING
 # -DENGINE_ENABLE_HIP / -DCMAKE_HIP_ARCHITECTURES):
 #   Strix Halo   (Ryzen AI Max, gfx1151): HIP gfx1151 where available.
 #   Strix Point  (Ryzen AI 9 HX 3xx / AI 9 3xx, gfx1150): HIP gfx1150.
-#   Kraken Point (Ryzen AI 7 350 class, gfx1103): NPU-only — the HIP
-#     kernels target gfx1150/gfx1151; the XDNA2 NPU serves both OSes.
-# Windows is always NPU-only in this port (docs/WINDOWS_NPU_PORT.md).
+#   Kraken Point (Ryzen AI 7 350 class, gfx1152): HIP gfx1152 — the HIP
+#     kernels share the gfx1150/gfx1151 RDNA3.5 code paths.
+# Windows defaults to NPU-only in this port (HIP is opt-in experimental,
+# see below and docs/WINDOWS_NPU_PORT.md).
 set(MBUFO_TARGET_CHIP "auto" CACHE STRING
   "Chip family: auto|strix-halo|strix-point|kraken-point")
 set_property(CACHE MBUFO_TARGET_CHIP PROPERTY
@@ -141,6 +142,10 @@ if (MBUFO_TARGET_CHIP STREQUAL "auto")
     set(MBUFO_TARGET_CHIP_RESOLVED "strix-point")
   elseif (_mbufo_chip_upper MATCHES "RYZEN AI [75] (PRO )?(350|340)|RYZEN AI 7 3[0-9]0")
     set(MBUFO_TARGET_CHIP_RESOLVED "kraken-point")
+  elseif (_mbufo_chip_upper MATCHES "100-000000713")
+    # Engineering-sample OPN for the Ryzen AI 7 350 (Kraken Point) unit:
+    # its CPU string carries no "Ryzen AI" marketing name.
+    set(MBUFO_TARGET_CHIP_RESOLVED "kraken-point")
   else()
     # Unknown host: keep the production default (Linux gfx1151). Windows
     # builds are NPU-only regardless of chip, so this only affects the
@@ -153,10 +158,12 @@ else()
 endif()
 if (MBUFO_TARGET_CHIP_RESOLVED STREQUAL "strix-point")
   set(_mbufo_default_hip_arch "gfx1150")
+elseif (MBUFO_TARGET_CHIP_RESOLVED STREQUAL "kraken-point")
+  set(_mbufo_default_hip_arch "gfx1152")
 else()
   set(_mbufo_default_hip_arch "gfx1151")
 endif()
-if (WIN32 OR MBUFO_TARGET_CHIP_RESOLVED STREQUAL "kraken-point")
+if (WIN32)
   set(_mbufo_default_hip "OFF")
 else()
   set(_mbufo_default_hip "ON")
@@ -165,14 +172,24 @@ message(STATUS "mbufo: target chip ${MBUFO_TARGET_CHIP_RESOLVED} on ${CMAKE_SYST
 
 # CPU-only builds exist for host checks; production targets gfx1151 only.
 option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ${_mbufo_default_hip})
+# Experimental Windows HIP (gfx1152 Kraken / gfx1150 Strix Point / gfx1151
+# Halo via a TheRock dist in HIP_PATH): the kernels target the gfx1150/
+# gfx1151 RDNA3.5 code paths, so gfx1152 is validation-in-progress, not
+# production. The supported Windows configuration remains NPU-only.
+option(MBUFO_WINDOWS_HIP_EXPERIMENTAL
+  "Allow experimental HIP builds on Windows (TheRock dist required)" OFF)
+if (WIN32 AND ENGINE_ENABLE_HIP AND NOT MBUFO_WINDOWS_HIP_EXPERIMENTAL)
+  message(FATAL_ERROR "Windows builds are NPU-only unless the experimental HIP path is enabled: configure with -DENGINE_ENABLE_HIP=OFF, or -DMBUFO_WINDOWS_HIP_EXPERIMENTAL=ON with a TheRock dist in HIP_PATH (see docs/WINDOWS_NPU_PORT.md)")
+endif()
 if (WIN32 AND ENGINE_ENABLE_HIP)
-  message(FATAL_ERROR "Windows builds are NPU-only for now (no HIP backend on Windows): configure with -DENGINE_ENABLE_HIP=OFF (see docs/WINDOWS_NPU_PORT.md)")
+  message(STATUS "mbufo: EXPERIMENTAL Windows HIP build (arch ${CMAKE_HIP_ARCHITECTURES})")
 endif()
 set(CMAKE_HIP_ARCHITECTURES ${_mbufo_default_hip_arch} CACHE STRING "HIP architecture")
-# gfx1150 (Strix Point) kernels share the gfx1151 code paths behind
-# __gfx1150__/__gfx1151__ guards; a fat binary may carry both targets.
-if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES MATCHES "^gfx115[01](;gfx115[01])*$")
-  message(FATAL_ERROR "MBufo kernels require CMAKE_HIP_ARCHITECTURES=gfx1151 (gfx1150 also accepted)")
+# gfx1150 (Strix Point) / gfx1152 (Kraken Point) kernels share the gfx1151
+# RDNA3.5 code paths behind __gfx115x__ guards; a fat binary may carry any
+# combination of these targets.
+if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES MATCHES "^gfx115[0-3](;gfx115[0-3])*$")
+  message(FATAL_ERROR "MBufo kernels require CMAKE_HIP_ARCHITECTURES=gfx1151 (gfx1150/gfx1152/gfx1153 also accepted)")
 endif()
 # Standard ROCm installations; custom prefixes use CMAKE_PREFIX_PATH.
 if (EXISTS /opt/rocm)
@@ -455,6 +472,11 @@ target_compile_definitions(mbufo_core PRIVATE
 target_link_libraries(mbufo_core PUBLIC mbufo_platform ICU::uc ICU::i18n
   Threads::Threads PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl
   OpenSSL::Crypto)
+if (WIN32)
+  # Winsock for net.cpp/http_server; MinGW links ws2_32 by default, MSVC
+  # requires it explicitly.
+  target_link_libraries(mbufo_core PUBLIC ws2_32)
+endif()
 
 add_subdirectory(src/models/qwen)
 add_subdirectory(src/models/qwen_image_21)

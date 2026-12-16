@@ -3,6 +3,24 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.51.0 (2026-12-16) - Windows HIP builds, Kraken Linux HIP default, NPU vision smoke
+
+### ✨ New features
+- **Windows HIP backend** (`windows-hip` preset, `docs/WINDOWS_NPU_PORT.md`): one source tree now builds the HIP backend on Windows against an AMD TheRock dist in `HIP_PATH` for gfx1150 (Strix Point), gfx1151 (Strix Halo) and gfx1152 (Kraken Point; `MBUFO_HIP_ARCH` selects, CMake auto-detects the chip on non-Windows). The chainloaded toolchain in `cmake/toolchains/windows-therock.cmake` drives the dist clang in GNU driver mode (the hipcc path) for all languages — the clang-cl frontend's AMDGPU defaults ran the same kernels ~100x slower under the Windows driver. Verified on Kraken Point (860M, gfx1152): Qwen3.5-0.8B via `prompt`/`bench`/`serve llm` at pp128 ~2500 tok/s and tg ~72 tok/s, chat completions including tool calls.
+- **Linux Kraken Point defaults HIP on**: auto-detection maps Kraken (incl. the Ryzen AI 7 350 ES OPN `100-000000713`) to HIP arch gfx1152 instead of forcing NPU-only; Windows still defaults to the supported `windows-npu` configuration.
+- **Windows NPU vision/OCR/embedding verified end-to-end** (Kraken Point, via `/admin/load` + HTTP): PP-OCRv5 (`/v1/ocr`, exact text at 0.985+ confidence), InternVL2.5-1B (`/v1/vision`), SigLIP-Base image embeddings (768-d, `/v1/embeddings`), and EmbeddingGemma2 text embeddings over HIP.
+
+### 🐛 Bug fixes
+- Windows path-B BO-table cap (6 entries per submission in the HRX MCDM ABI): deferred batches flush early, macro slots are clamped, and the 12-binding gemv4 kernels stay unloaded on Windows (decode falls back to the 3-binding q8_gemv kernels).
+- `CpuSkinnyGemm` no longer uses OpenMP: clang-cl misaligned `__m512` stack slots in outlined target-attributed regions (`vmovaps` fault) on every host-conv call in MSVC builds; parallelization now goes through `ParallelForTasks`.
+- Platform-aware defaults for the quant-kernel directory (`$MBUFO_NPU_QUANT_KERNELS`, then `C:/mnt/...` on Windows) and NPU vision model roots (`$MBUFO_VISION_MODELS_DIR` / `$MBUFO_VISION_GRAPHS_DIR`, `%USERPROFILE%` fallback); both Windows presets stage `libopenblas.dll` via `$MBUFO_OPENBLAS_DLL`.
+- EmbeddingGemma2 HIP kernels are `extern "C"`: Windows `hipLaunchKernelGGL` symbol lookup disagrees with anonymous-namespace mangling across host/device passes.
+- MSVC HIP compile fixes across the tree (POSIX guards and platform helpers for getpid/isatty, `VirtualAlloc` anonymous-host copies, `VirtualQuery`-guarded prefault, Winsock `ws2_32` linking, OpenSSL linkage for the DeepSeek-V4.1 target, field-wise `Iq2Tab` init so the Windows HIP linker accepts the __shared__ arrays).
+
+### ✅ Verification
+- Windows (Kraken Point): `windows-hip` full build links; LLM prompt/bench/serve correct; OCR/vision/embedding smokes above pass; MinGW `windows-npu` regression build green.
+- Linux (.55, Strix Halo): same model measures pp128 6919 tok/s / tg 212 tok/s for comparison.
+
 ## v0.50.0 (2026-12-16) - Windows NPU support: one tree for Linux + Windows
 
 ### ✨ New features

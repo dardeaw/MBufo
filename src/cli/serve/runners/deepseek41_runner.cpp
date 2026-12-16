@@ -1,10 +1,15 @@
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
 #if defined(__GLIBC__)
 #include <malloc.h>
+#endif
+#if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/expert_stream/store.hpp"  // complete Store (see below)
 #endif
 
 #include <algorithm>

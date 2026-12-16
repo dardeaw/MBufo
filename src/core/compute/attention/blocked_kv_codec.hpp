@@ -16,9 +16,10 @@
 // so one header serves host code (unit tests, host-side validation), g++
 // translation units (engine.cpp via kernels.hpp) and HIP device code.
 // Half<->float uses exact integer bit manipulation (round-to-nearest-even,
-// IEEE-754) instead of __float2half/__half2float; the FP8 encoder
-// bit-casts through memcpy instead of __float_as_uint. Both substitutions
-// are bit-exact by construction.
+// IEEE-754) instead of __float2half/__half2float; bit-casts go through
+// __builtin_memcpy instead of __float_as_uint (MSVC's std::memcpy is
+// host-only and cannot be referenced from __host__ __device__ code).
+// Both substitutions are bit-exact by construction.
 //
 // Layout recap (shared with blocked_kv::KvBlockedRowBytes): every 32
 // elements form one block. Q8/FP8 blocks hold 32 code bytes + one f16
@@ -81,13 +82,13 @@ namespace mbufo::core::compute::blocked_kv {
     f = sign | ((exp + 112u) << 23) | (mant << 13);
   }
   float out = 0.0F;
-  std::memcpy(&out, &f, sizeof(out));
+  __builtin_memcpy(&out, &f, sizeof(out));
   return out;
 }
 
 [[nodiscard]] __host__ __device__ inline std::uint16_t FloatToHalfBits(float f) noexcept {
   std::uint32_t u = 0;
-  std::memcpy(&u, &f, sizeof(u));
+  __builtin_memcpy(&u, &f, sizeof(u));
   const std::uint32_t sign = (u >> 16) & 0x8000u;
   const std::uint32_t exp = (u >> 23) & 0xFFu;
   const std::uint32_t mant = u & 0x7FFFFFu;
@@ -174,7 +175,7 @@ struct KvCodecFp8 {
   static constexpr std::uint32_t kBlockBytes = 34u;
   static __host__ __device__ inline Elem Encode(float x) noexcept {
     std::uint32_t bits = 0;
-    std::memcpy(&bits, &x, sizeof(bits));
+    __builtin_memcpy(&bits, &x, sizeof(bits));
     const std::uint32_t sign = (bits >> 24) & 0x80u;
     const float a = std::fabsf(x);
     if (!(a == a))  // NaN keeps the format's NaN encoding
@@ -212,7 +213,7 @@ struct KvCodecFp8 {
     std::uint32_t bits =
         sign | ((exp + 120u) << 23u) | ((f & 0x7u) << 20u);
     float v = 0.0F;
-    std::memcpy(&v, &bits, sizeof(v));
+    __builtin_memcpy(&v, &bits, sizeof(v));
     return v;
   }
 };
@@ -251,14 +252,14 @@ struct KvCodecQ4 {
 /// Store a block scale as f16 bits (exact conversion, see above).
 __host__ __device__ inline void StoreScaleF16(std::uint8_t* dst_scale2, float scale) noexcept {
   const std::uint16_t h = FloatToHalfBits(scale);
-  std::memcpy(dst_scale2, &h, sizeof(h));
+  __builtin_memcpy(dst_scale2, &h, sizeof(h));
 }
 
 /// Load a block scale from f16 bits (exact conversion, see above).
 [[nodiscard]] __host__ __device__ inline float LoadScaleF16(
     const std::uint8_t* blk_scale2) noexcept {
   std::uint16_t h = 0;
-  std::memcpy(&h, blk_scale2, sizeof(h));
+  __builtin_memcpy(&h, blk_scale2, sizeof(h));
   return HalfBitsToFloat(h);
 }
 

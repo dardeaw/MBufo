@@ -1,6 +1,6 @@
 #include "src/cli/banner.hpp"
 
-#include <unistd.h>
+#include "src/core/platform/mapped_file.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -45,7 +45,7 @@ void PrintStartupBanner(std::string_view version,
     return;
   printed = true;
 
-  if (::isatty(STDERR_FILENO) == 0 || SuppressesBanner(options))
+  if (!platform::StderrIsTerminal() || SuppressesBanner(options))
     return;
 
   const bool color = std::getenv("NO_COLOR") == nullptr;

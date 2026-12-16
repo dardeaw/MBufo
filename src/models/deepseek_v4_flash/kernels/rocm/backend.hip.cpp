@@ -31,15 +31,18 @@ extern "C" int ds4_hip_q8_fold_take_q81(
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <pthread.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 #include <algorithm>
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 
