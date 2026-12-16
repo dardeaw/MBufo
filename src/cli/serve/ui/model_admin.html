@@ -2619,6 +2619,8 @@
 
       filtered.forEach((m, idx) => {
         const isLoaded = m.sidecar ? loadedIds.has(m.id_suggestion) : (loadedPaths.has(m.path) || loadedIds.has(m.id_suggestion));
+        const loadingId = (stateModels.loading && stateModels.loading.active) ? stateModels.loading.id : '';
+        const isLoadingThis = loadingId !== '' && (loadingId === m.id_suggestion || loadingId === m.id);
         const dual = isDualCapable(m);
         const item = document.createElement('div');
         item.className = 'cat-item';
@@ -2652,6 +2654,7 @@
         badges.push(`<span class="badge">~${fmtGiB(m.estimated_resident_mib || m.size_mib)} VRAM</span>`);
         if (m.shards > 1) badges.push(`<span class="badge">${m.shards} shards</span>`);
         if (isLoaded) badges.push(`<span class="badge badge-green">LOADED</span>`);
+        if (isLoadingThis) badges.push(`<span class="badge badge-amber">LOADING</span>`);
         if (m.sidecar) {
           badges.push(`<span class="badge">sidecar :${m.default_port}</span>`);
           if (m.running) badges.push(`<span class="badge badge-green">RUNNING</span>`);
@@ -2660,7 +2663,9 @@
         const isActionable = m.actionable !== false;
         const actionsHtml = !isActionable
           ? `<span class="badge" style="color:var(--muted);" title="Verified on C++ runtime; HTTP serving endpoint not wired yet">🧪 Runtime Only (No HTTP)</span>`
-          : m.sidecar
+          : isLoadingThis
+            ? `<button class="btn-sm btn-primary" disabled>⏳ Loading…</button>`
+            : m.sidecar
             ? (m.running
               ? `<button class="btn-sm" onclick="openLoadModal(${idx})">⚙ Configure</button>
                  <button class="btn-sm btn-danger" onclick="ejectModel(decodeURIComponent('${encodeURIComponent(m.id_suggestion)}'), false)">⏏ Eject</button>`
