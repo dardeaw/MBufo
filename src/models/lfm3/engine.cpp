@@ -167,6 +167,7 @@ struct Session::Impl {
   float* logits{nullptr};    // [vocab]
   core::compute::gemm::ArgmaxCandidate* argmax_scratch{nullptr};
   std::int32_t* argmax_out{nullptr};
+  std::int32_t* token_slot{nullptr};  // [1] pinned device token for Evaluate
   float* img_feats{nullptr};  // device copy of injected image features
   __half* x16{nullptr};       // [n, max(H, I, vocab-in)] F16 GEMM staging
   void* q8_act{nullptr};     // tiled Q8_1 activation staging (prefill)
@@ -203,6 +204,7 @@ struct Session::Impl {
     free(logits);
     free(argmax_scratch);
     free(argmax_out);
+    free(token_slot);
     free(img_feats);
     free(x16);
     free(q8_act);
@@ -260,7 +262,10 @@ struct Session::Impl {
                error_msg, "argmax scratch alloc") ||
         !Check(hipMalloc(reinterpret_cast<void**>(&argmax_out),
                          sizeof(std::int32_t)),
-               error_msg, "argmax out alloc"))
+               error_msg, "argmax out alloc") ||
+        !Check(hipMalloc(reinterpret_cast<void**>(&token_slot),
+                         sizeof(std::int32_t)),
+               error_msg, "token slot alloc"))
       return false;
     kv_k.assign(c.num_layers, nullptr);
     kv_v.assign(c.num_layers, nullptr);
@@ -717,13 +722,15 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
       *error_msg = "lfm3 Evaluate: context full";
     return false;
   }
-  std::int32_t* d_id = nullptr;
-  if (!Check(hipMalloc(reinterpret_cast<void**>(&d_id), sizeof(token)),
-             error_msg, "ids alloc"))
-    return false;
-  (void)hipMemcpy(d_id, &token, sizeof(token), hipMemcpyHostToDevice);
-  const bool ok = ForwardSpan(d_id, 1, impl.length, error_msg);
-  (void)hipFree(d_id);
+  if (impl.token_slot == nullptr) {
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&impl.token_slot),
+                         sizeof(token)),
+               error_msg, "ids alloc"))
+      return false;
+  }
+  (void)hipMemcpy(impl.token_slot, &token, sizeof(token),
+                  hipMemcpyHostToDevice);
+  const bool ok = ForwardSpan(impl.token_slot, 1, impl.length, error_msg);
   if (!ok)
     return false;
   impl.history.push_back(token);
