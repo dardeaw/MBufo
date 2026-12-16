@@ -347,6 +347,32 @@ bool HttpGet(const std::string& url,
   return true;
 }
 
+// Accept a pasted HuggingFace repo hyperlink as readily as org/model:
+// strip the host prefix and any trailing path (/tree/main, ?query, ...).
+std::string NormalizeRepoSlug(std::string_view raw) {
+  std::string s(raw);
+  for (const char* prefix :
+       {"https://huggingface.co/", "http://huggingface.co/",
+        "https://hf.co/", "http://hf.co/", "huggingface.co/"}) {
+    if (s.rfind(prefix, 0) == 0) {
+      s.erase(0, std::string(prefix).size());
+      break;
+    }
+  }
+  const auto cut = s.find_first_of("?#");
+  if (cut != std::string::npos)
+    s.erase(cut);
+  while (!s.empty() && s.back() == '/')
+    s.pop_back();
+  const auto first = s.find('/');
+  if (first != std::string::npos) {
+    const auto second = s.find('/', first + 1);
+    if (second != std::string::npos)
+      s.erase(second);
+  }
+  return s;
+}
+
 bool IsValidRepoSlug(std::string_view repo) {
   const auto slash = repo.find('/');
   if (slash == std::string_view::npos || slash == 0 ||
@@ -1714,7 +1740,7 @@ HttpResponse HandleGetMcpSchema(const HttpRequest&) {
 // ---- Option B: Dynamic HF Repo File Browser ----
 
 HttpResponse HandleHfListFiles(const HttpRequest& req) {
-  const std::string repo = req.query_param("repo");
+  const std::string repo = NormalizeRepoSlug(req.query_param("repo"));
   const std::string subdir_q = req.query_param("subdir");
   if (!IsValidRepoSlug(repo)) {
     return ErrJson(400, "Bad Request",

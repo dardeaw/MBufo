@@ -1382,7 +1382,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       <div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-top:10px;">
         <div style="flex:1;min-width:280px;position:relative;">
           <label class="field-label">HuggingFace Repo (org/model)</label>
-          <input id="dl-repo" autocomplete="off" placeholder="type to search, e.g. unsloth/Qwen3.8-Flash-Next-GGUF" style="width:100%;font-family:var(--mono);font-size:12px;" oninput="onDlRepoInput()" onfocus="onDlRepoInput()" onchange="onDlRepoChange()" onblur="setTimeout(function(){var b=document.getElementById('dl-repo-suggest'); if(b) b.style.display='none';},150)" />
+          <input id="dl-repo" autocomplete="off" placeholder="paste HF repo link or org/model, e.g. https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF" style="width:100%;font-family:var(--mono);font-size:12px;" oninput="onDlRepoInput()" onfocus="onDlRepoInput()" onchange="onDlRepoChange()" onblur="setTimeout(function(){var b=document.getElementById('dl-repo-suggest'); if(b) b.style.display='none';},150)" />
           <div id="dl-repo-suggest" style="display:none;position:absolute;left:0;right:0;top:100%;z-index:60;background:#0d1117;border:1px solid var(--border);border-radius:8px;max-height:280px;overflow-y:auto;box-shadow:0 10px 28px rgba(0,0,0,0.55);margin-top:4px;"></div>
         </div>
         <div>
