@@ -93,6 +93,7 @@
         "/v1/chat/completions",
         "/v1/messages"
       ],
+      "mmproj": true,
       "status": "production",
       "default_subdir": "qwen3.8-flash-next"
     },
@@ -115,7 +116,9 @@
       "huggingface": {
         "repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "repos": [
-          "unsloth/Qwen4-35B-A3B-GGUF"
+          "unsloth/Qwen4-35B-A3B-GGUF",
+          "kingjones777/Qwen4-35B-A3B-ROCmFP4-GGUF",
+          "FreedomAISVR/Qwen4-35B-A3B-MTP-MXFP4-MOE-GGUF"
         ],
         "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
         "is_search_url": false
@@ -172,6 +175,12 @@
       "http_routes": [
         "/v1/chat/completions",
         "/v1/messages"
+      ],
+      "mmproj": true,
+      "certified_quants": [
+        "MXFP4",
+        "Q4_K_M",
+        "Q8_0"
       ],
       "status": "experimental",
       "default_subdir": "qwen4-35b-a3b"
@@ -240,6 +249,7 @@
         "/v1/chat/completions",
         "/v1/messages"
       ],
+      "mmproj": true,
       "status": "production",
       "default_subdir": "qwen3.8-27b"
     },

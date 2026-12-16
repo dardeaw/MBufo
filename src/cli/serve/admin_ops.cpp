@@ -240,6 +240,169 @@ fs::path ResolveCacheRoot() {
   return fs::path("/tmp/mbufo-cache");
 }
 
+// ---- Model-card (model_mapping.json) support tiers for the HF browser ----
+// The card is the certification source for what the engine can run:
+// quant_formats declares quant tokens the engine accepts, the optional
+// certified_quants list marks tokens actually verified in production
+// (.55), speculative[] lists acceptable draft kinds, and mmproj=true
+// declares an external mmproj sidecar is acceptable.
+struct HfCardInfo {
+  std::string id;
+  std::string name;
+  std::vector<std::string> repos;
+  std::vector<std::string> filename_patterns;
+  std::set<std::string> quant_tokens_declared;
+  std::set<std::string> quant_tokens_certified;
+  std::set<std::string> speculative_kinds;
+  bool mmproj{false};
+  std::string default_subdir;
+};
+
+std::string NormalizeQuantToken(std::string_view raw) {
+  std::string s(raw);
+  for (char& c : s) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (c == '-')
+      c = '_';
+  }
+  if (s.rfind("ud_", 0) == 0)
+    s.erase(0, 3);
+  return s;
+}
+
+bool QuantTokenMatches(const std::set<std::string>& tokens,
+                       const std::string& norm_file_quant) {
+  if (tokens.count(norm_file_quant) != 0)
+    return true;
+  // Tolerate trailing variant segments: Q4_K_M -> Q4_K, Q2_K_XL -> Q2_K,
+  // MXFP4_MOE -> MXFP4.
+  std::string t = norm_file_quant;
+  while (true) {
+    const auto pos = t.rfind('_');
+    if (pos == std::string::npos || pos == 0)
+      break;
+    t.erase(pos);
+    if (tokens.count(t) != 0)
+      return true;
+  }
+  return false;
+}
+
+bool WildcardMatchLower(std::string_view pattern, std::string_view text) {
+  // Only '*' wildcards; both inputs expected pre-lowered by caller for
+  // pattern, text is lowered here.
+  std::string pat(pattern);
+  std::string txt(text);
+  for (char& c : txt)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  std::size_t p = 0, t = 0, star = std::string::npos, mark = 0;
+  while (t < txt.size()) {
+    if (p < pat.size() && pat[p] == txt[t]) {
+      ++p;
+      ++t;
+    } else if (p < pat.size() && pat[p] == '*') {
+      star = p++;
+      mark = t;
+    } else if (star != std::string::npos) {
+      p = star + 1;
+      t = ++mark;
+    } else {
+      return false;
+    }
+  }
+  while (p < pat.size() && pat[p] == '*')
+    ++p;
+  return p == pat.size();
+}
+
+std::vector<HfCardInfo> LoadHfCards() {
+  std::vector<HfCardInfo> out;
+  const fs::path repo_dir = ResolveRepoDir();
+  const fs::path exe_dir = SelfExeDir();
+  const fs::path cache_file = ResolveCacheRoot() / "model_mapping.json";
+  std::string content;
+  for (const fs::path& cand :
+       {repo_dir / "model_mapping.json", exe_dir / "model_mapping.json",
+        exe_dir / ".." / "share" / "mbufo" / "model_mapping.json",
+        fs::path("model_mapping.json"), cache_file}) {
+    content = ReadWholeFile(cand);
+    if (!content.empty())
+      break;
+  }
+  if (content.empty())
+    return out;
+  json::Value root;
+  try {
+    root = json::parse(content);
+  } catch (...) {
+    return out;
+  }
+  const auto* models = root.is_object() ? root.find("models") : nullptr;
+  if (models == nullptr || !models->is_array())
+    return out;
+  const auto collect_tokens = [](const json::Value* arr,
+                                 std::set<std::string>* into) {
+    if (arr == nullptr || !arr->is_array() || into == nullptr)
+      return;
+    for (const auto& v : arr->items()) {
+      if (v.is_string())
+        into->insert(NormalizeQuantToken(v.str()));
+    }
+  };
+  for (const auto& m : models->items()) {
+    if (!m.is_object())
+      continue;
+    HfCardInfo c;
+    c.id = m.member_str("id");
+    c.name = m.member_str("name");
+    c.default_subdir = m.member_str("default_subdir");
+    if (const auto* mm = m.find("mmproj"); mm != nullptr)
+      c.mmproj = mm->as_bool(false);
+    if (const auto* hf = m.find("huggingface");
+        hf != nullptr && hf->is_object()) {
+      const std::string primary = hf->member_str("repo");
+      if (!primary.empty())
+        c.repos.push_back(primary);
+      if (const auto* repos = hf->find("repos");
+          repos != nullptr && repos->is_array()) {
+        for (const auto& v : repos->items()) {
+          if (v.is_string())
+            c.repos.push_back(v.str());
+        }
+      }
+    }
+    if (const auto* match = m.find("match");
+        match != nullptr && match->is_object()) {
+      if (const auto* pats = match->find("filename_patterns");
+          pats != nullptr && pats->is_array()) {
+        for (const auto& v : pats->items()) {
+          if (v.is_string())
+            c.filename_patterns.push_back(ToLower(v.str()));
+        }
+      }
+    }
+    if (const auto* qf = m.find("quant_formats");
+        qf != nullptr && qf->is_object()) {
+      collect_tokens(qf->find("dense_attention"), &c.quant_tokens_declared);
+      collect_tokens(qf->find("routed_experts"), &c.quant_tokens_declared);
+      if (const auto* rec = qf->find("recommended");
+          rec != nullptr && rec->is_string()) {
+        c.quant_tokens_declared.insert(NormalizeQuantToken(rec->str()));
+      }
+    }
+    collect_tokens(m.find("certified_quants"), &c.quant_tokens_certified);
+    if (const auto* spec = m.find("speculative");
+        spec != nullptr && spec->is_array()) {
+      for (const auto& v : spec->items()) {
+        if (v.is_string())
+          c.speculative_kinds.insert(ToLower(v.str()));
+      }
+    }
+    out.push_back(std::move(c));
+  }
+  return out;
+}
+
 std::string ResolveHfBinary() {
   if (const char* e = std::getenv("MBUFO_HF_BIN"); e != nullptr && *e != '\0') {
     return e;
@@ -658,7 +821,8 @@ void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
 
 struct ParsedGgufInfo {
   std::string quant;
-  std::string role;  // "main", "mmproj", "draft"
+  std::string role;  // "main", "mmproj", "draft", "imatrix"
+  std::string kind;  // draft subkind: "mtp", "dflash2", "dspark", "draft"
   std::string group_key;
   int shard_idx{1};
   int shard_total{1};
@@ -671,8 +835,8 @@ std::string DetectQuantFromFilename(const std::string& path_str) {
       "UD-IQ4_XS|UD-IQ4_NL|UD-IQ3_XXS|UD-IQ3_S|UD-IQ3_M|UD-IQ2_XXS|UD-IQ2_XS|"
       "UD-IQ2_S|UD-IQ2_M|UD-IQ1_M|UD-IQ1_S|"
       "IQ4_NL|IQ4_XS|IQ3_S|IQ3_XS|IQ3_M|IQ3_XXS|IQ2_XXS|IQ2_XS|IQ2_S|IQ2_M|"
-      "IQ1_S|IQ1_M|Q8_0|Q6_K_L|Q6_K|Q5_K_M|Q5_K_S|Q5_K_L|Q5_0|Q5_1|"
-      "Q4_K_M|Q4_K_S|Q4_K_L|Q4_0|Q4_1|Q3_K_L|Q3_K_M|Q3_K_S|Q2_K_L|Q2_K|"
+      "IQ1_S|IQ1_M|Q8_0|Q6_K_L|Q6_K|Q5_K_M|Q5_K_S|Q5_K_L|Q5_K|Q5_0|Q5_1|"
+      "Q4_K_M|Q4_K_S|Q4_K_L|Q4_K|Q4_0|Q4_1|Q3_K_L|Q3_K_M|Q3_K_S|Q2_K_L|Q2_K|"
       "v2q8k|W8A8|W4A16)",
       std::regex::icase);
 
@@ -693,19 +857,31 @@ std::string DetectQuantFromFilename(const std::string& path_str) {
 ParsedGgufInfo ParseGgufPath(const std::string& rel_path) {
   ParsedGgufInfo info;
   const std::string lower = ToLower(rel_path);
-  if (lower.find("imatrix") != std::string::npos) {
-    info.role = "imatrix";
-  } else if (lower.find("mmproj") != std::string::npos) {
+  info.quant = DetectQuantFromFilename(rel_path);
+  if (lower.find("mmproj") != std::string::npos) {
     info.role = "mmproj";
-  } else if (lower.find("mtp") != std::string::npos ||
-             lower.find("dflash") != std::string::npos ||
-             lower.find("dspark") != std::string::npos ||
-             lower.find("draft") != std::string::npos) {
+  } else if (lower.find("dflash") != std::string::npos) {
     info.role = "draft";
+    info.kind = "dflash2";
+  } else if (lower.find("dspark") != std::string::npos) {
+    info.role = "draft";
+    info.kind = "dspark";
+  } else if (lower.find("mtp") != std::string::npos) {
+    // Covers mtp-* filenames and files under an MTP/ folder.
+    info.role = "draft";
+    info.kind = "mtp";
+  } else if (lower.find("draft") != std::string::npos) {
+    info.role = "draft";
+    info.kind = "draft";
+  } else if (lower.find("imatrix") != std::string::npos &&
+             info.quant == "GGUF") {
+    // A quant-bearing file that merely mentions imatrix in its name
+    // (e.g. kingjones777's "...-ROCmFP4-STRIX_LEAN-imatrix-...gguf"
+    // main model) is a main model, not an imatrix data file.
+    info.role = "imatrix";
   } else {
     info.role = "main";
   }
-  info.quant = DetectQuantFromFilename(rel_path);
 
   static const std::regex kShardRe("^(.*)-([0-9]{5})-of-([0-9]{5})\\.gguf$",
                                    std::regex::icase);
@@ -1824,6 +2000,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     std::string id;
     std::string quant;
     std::string role;
+    std::string kind;
     std::string display_name;
     std::vector<std::string> files;
     std::uint64_t size_bytes{0};
@@ -1867,6 +2044,7 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
         g.id = pi.group_key;
         g.quant = pi.quant;
         g.role = pi.role;
+        g.kind = pi.kind;
         g.display_name = pi.group_key;
       }
       g.files.push_back(path_str);
@@ -1890,7 +2068,53 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     }
   }
 
+  // Card (model_mapping.json) matching: exact repo registration first,
+  // then filename-pattern match for unregistered publishers of a known
+  // base model. The card certifies which quants / mmproj / draft kinds
+  // the engine accepts; the download list only ever shows those.
+  const std::vector<HfCardInfo> cards = LoadHfCards();
+  const HfCardInfo* card = nullptr;
+  std::string card_match;
+  {
+    const std::string repo_lower = ToLower(repo);
+    for (const auto& c : cards) {
+      for (const auto& r : c.repos) {
+        if (ToLower(r) == repo_lower) {
+          card = &c;
+          card_match = "repo";
+          break;
+        }
+      }
+      if (card != nullptr)
+        break;
+    }
+    if (card == nullptr) {
+      for (const auto& c : cards) {
+        bool hit = false;
+        for (const auto& [k, g] : gguf_groups) {
+          for (const auto& pat : c.filename_patterns) {
+            if (WildcardMatchLower(pat, g.display_name)) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit)
+            break;
+        }
+        if (hit) {
+          card = &c;
+          card_match = "pattern";
+          break;
+        }
+      }
+    }
+  }
+
   std::string default_subdir = subdir_q;
+  if (default_subdir.empty() && card != nullptr &&
+      !card->default_subdir.empty()) {
+    default_subdir = card->default_subdir;
+  }
   if (default_subdir.empty()) {
     const auto slash = repo.find('/');
     default_subdir = ToLower(repo.substr(slash + 1));
@@ -1957,6 +2181,35 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
     item["shards"] = g.shards;
     item["full_repo"] = g.full_repo;
     item["size_bytes"] = static_cast<double>(g.size_bytes);
+    item["kind"] = g.kind;
+    // Support tier vs the matched card (see LoadHfCards). The UI list
+    // only shows certified/supported/companion groups; everything else
+    // (untested repo, undeclared quant, wrong draft kind, imatrix) is
+    // not offered for download.
+    std::string support;
+    if (g.role == "imatrix") {
+      support = "unsupported";
+    } else if (g.full_repo) {
+      support = card != nullptr ? "supported" : "untested";
+    } else if (card == nullptr) {
+      support = "untested";
+    } else if (g.role == "mmproj") {
+      support = card->mmproj ? "companion" : "untested";
+    } else if (g.role == "draft") {
+      support = card->speculative_kinds.count(g.kind) != 0 ? "companion"
+                                                           : "unsupported";
+    } else {
+      const std::string q = NormalizeQuantToken(g.quant);
+      if (!card->quant_tokens_certified.empty() &&
+          QuantTokenMatches(card->quant_tokens_certified, q)) {
+        support = "certified";
+      } else if (QuantTokenMatches(card->quant_tokens_declared, q)) {
+        support = "supported";
+      } else {
+        support = "unsupported";
+      }
+    }
+    item["support"] = support;
     std::error_code on_ec;
     const bool on_disk =
         g.full_repo ? (fs::exists(check_dir / "config.json", on_ec) ||
@@ -1975,6 +2228,9 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
 
   json::Value resp = json::Value::object();
   resp["repo"] = repo;
+  resp["card_id"] = card != nullptr ? card->id : "";
+  resp["card_name"] = card != nullptr ? card->name : "";
+  resp["card_match"] = card_match;
   resp["suggested_subdir"] = clean_subdir;
   resp["models_dir"] = models_root.string();
   resp["disk_free_bytes"] = static_cast<double>(disk_free);
