@@ -9,8 +9,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <bcrypt.h>
 #include <windows.h>
+#include <bcrypt.h>  // after windows.h (needs windef types)
 #endif
 
 #include <algorithm>
