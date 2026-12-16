@@ -484,19 +484,32 @@ void WinTerminatePid(long pid) {
   }
 }
 std::wstring WinQuoteSidecarArg(const std::string& argument) {
+  // Narrow args in this codebase are ANSI-codepage strings (e.g.
+  // fs::path::string()); convert properly instead of casting bytes
+  // to wchar_t, which mangles non-ASCII paths (e.g. a CJK username
+  // in C:\Users\<name>\...) into a nonexistent path.
+  std::wstring wide;
+  if (!argument.empty()) {
+    const int n =
+        MultiByteToWideChar(CP_ACP, 0, argument.c_str(), -1, nullptr, 0);
+    if (n > 0) {
+      wide.resize(static_cast<std::size_t>(n - 1));
+      MultiByteToWideChar(CP_ACP, 0, argument.c_str(), -1, wide.data(), n);
+    }
+  }
   std::wstring quoted = L"\"";
   std::size_t backslashes = 0;
-  for (const char ch : argument) {
-    if (ch == '\\') {
+  for (const wchar_t ch : wide) {
+    if (ch == L'\\') {
       ++backslashes;
       continue;
     }
-    if (ch == '"') {
+    if (ch == L'"') {
       quoted.append(backslashes * 2 + 1, L'\\');
       quoted.push_back(L'"');
     } else {
       quoted.append(backslashes, L'\\');
-      quoted.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+      quoted.push_back(ch);
     }
     backslashes = 0;
   }
