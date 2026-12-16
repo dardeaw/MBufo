@@ -44,6 +44,8 @@
 #include "mbufo_build_version.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
+#include "src/core/platform/fs.hpp"
+#include "src/core/platform/mapped_file.hpp"
 
 namespace mbufo::server::admin_ops {
 namespace {
@@ -223,6 +225,36 @@ std::string ResolveHfBinary() {
   if (const char* e = std::getenv("MBUFO_HF_BIN"); e != nullptr && *e != '\0') {
     return e;
   }
+#if defined(_WIN32)
+  const char* path = std::getenv("PATH");
+  const std::string dirs = (path != nullptr) ? path : "";
+  std::string cur;
+  const auto hf_in_dir = [&cur](const char* suffix) {
+    std::error_code ec;
+    const std::string cand = cur + "\\hf" + suffix;
+    return fs::is_regular_file(cand, ec) ? cand : std::string{};
+  };
+  for (std::size_t i = 0; i <= dirs.size(); ++i) {
+    if (i == dirs.size() || dirs[i] == ';') {
+      if (!cur.empty()) {
+        if (std::string cand = hf_in_dir(".exe"); !cand.empty()) return cand;
+        if (std::string cand = hf_in_dir(""); !cand.empty()) return cand;
+        cur.clear();
+      }
+    } else {
+      cur.push_back(dirs[i]);
+    }
+  }
+  if (const char* home = std::getenv("USERPROFILE");
+      home != nullptr && *home != '\0') {
+    for (const char* rel : {"\\.local\\bin\\hf.exe", "\\venv-npu\\bin\\hf.exe"}) {
+      const std::string cand = std::string(home) + rel;
+      std::error_code ec;
+      if (fs::is_regular_file(cand, ec)) return cand;
+    }
+  }
+  return "hf.exe";
+#else
   if (const char* home = std::getenv("HOME");
       home != nullptr && *home != '\0') {
     for (const char* rel : {"/.local/bin/hf", "/venv-npu/bin/hf"}) {
@@ -238,6 +270,7 @@ std::string ResolveHfBinary() {
       return fixed;
   }
   return "hf";
+#endif
 }
 
 void QueryDiskSpace(const fs::path& dir, std::uint64_t* out_free,
@@ -360,6 +393,65 @@ bool IsValidRepoFilePath(std::string_view fp) {
   }
   return true;
 }
+
+#if defined(_WIN32)
+// Handles for spawned download children, keyed by pid (Windows has no
+// waitpid; the job table stores only the pid). Guarded by g_dl_mutex at
+// every use site below (spawn stores before the job is published).
+std::unordered_map<long, HANDLE>& JobHandles() {
+  static std::unordered_map<long, HANDLE> handles;
+  return handles;
+}
+HANDLE JobHandleFor(long pid) {
+  const auto it = JobHandles().find(pid);
+  return it != JobHandles().end() ? it->second : nullptr;
+}
+void JobCloseHandle(long pid) {
+  const auto it = JobHandles().find(pid);
+  if (it != JobHandles().end()) {
+    CloseHandle(it->second);
+    JobHandles().erase(it);
+  }
+}
+void WinTerminateJobPid(long pid) {
+  HANDLE proc = JobHandleFor(pid);
+  bool opened = false;
+  if (proc == nullptr) {
+    proc = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                       FALSE, static_cast<DWORD>(pid));
+    opened = proc != nullptr;
+  }
+  if (proc != nullptr) {
+    if (WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) {
+      (void)TerminateProcess(proc, 1);
+    }
+    if (opened) {
+      CloseHandle(proc);
+    }
+  }
+}
+std::wstring WinQuoteJobArg(const std::string& argument) {
+  std::wstring quoted = L"\"";
+  std::size_t backslashes = 0;
+  for (const char ch : argument) {
+    if (ch == '\\') {
+      ++backslashes;
+      continue;
+    }
+    if (ch == '"') {
+      quoted.append(backslashes * 2 + 1, L'\\');
+      quoted.push_back(L'"');
+    } else {
+      quoted.append(backslashes, L'\\');
+      quoted.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+    }
+    backslashes = 0;
+  }
+  quoted.append(backslashes * 2, L'\\');
+  quoted.push_back(L'"');
+  return quoted;
+}
+#endif  // _WIN32 job helpers
 
 void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
                               const std::string& log_path,
@@ -621,65 +713,6 @@ std::mutex g_dl_mutex;
 std::vector<DownloadJob> g_dl_jobs;
 std::uint64_t g_dl_seq = 0;
 
-#if defined(_WIN32)
-// Handles for spawned download children, keyed by pid (Windows has no
-// waitpid; the job table stores only the pid). Guarded by g_dl_mutex at
-// every use site below (spawn stores before the job is published).
-std::unordered_map<long, HANDLE>& JobHandles() {
-  static std::unordered_map<long, HANDLE> handles;
-  return handles;
-}
-HANDLE JobHandleFor(long pid) {
-  const auto it = JobHandles().find(pid);
-  return it != JobHandles().end() ? it->second : nullptr;
-}
-void JobCloseHandle(long pid) {
-  const auto it = JobHandles().find(pid);
-  if (it != JobHandles().end()) {
-    CloseHandle(it->second);
-    JobHandles().erase(it);
-  }
-}
-void WinTerminateJobPid(long pid) {
-  HANDLE proc = JobHandleFor(pid);
-  bool opened = false;
-  if (proc == nullptr) {
-    proc = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                       FALSE, static_cast<DWORD>(pid));
-    opened = proc != nullptr;
-  }
-  if (proc != nullptr) {
-    if (WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) {
-      (void)TerminateProcess(proc, 1);
-    }
-    if (opened) {
-      CloseHandle(proc);
-    }
-  }
-}
-std::wstring WinQuoteJobArg(const std::string& argument) {
-  std::wstring quoted = L"\"";
-  std::size_t backslashes = 0;
-  for (const char ch : argument) {
-    if (ch == '\\') {
-      ++backslashes;
-      continue;
-    }
-    if (ch == '"') {
-      quoted.append(backslashes * 2 + 1, L'\\');
-      quoted.push_back(L'"');
-    } else {
-      quoted.append(backslashes, L'\\');
-      quoted.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
-    }
-    backslashes = 0;
-  }
-  quoted.append(backslashes * 2, L'\\');
-  quoted.push_back(L'"');
-  return quoted;
-}
-#endif  // _WIN32 job helpers
-
 std::uint64_t SumDirectoryBytes(const fs::path& dir) {
   std::error_code ec;
   if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec))
@@ -906,6 +939,43 @@ bool WritePrivateFileAtomic(const fs::path& p, const std::string& content,
       return false;
     }
   }
+#if defined(_WIN32)
+  const fs::path tmp = p.string() + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      if (error != nullptr)
+        *error = "cannot open temp file: " + tmp.string();
+      return false;
+    }
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+    if (!out) {
+      out.close();
+      fs::remove(tmp, ec);
+      if (error != nullptr)
+        *error = "write failed: " + tmp.string();
+      return false;
+    }
+    out.close();
+    // Best-effort durability flush (the POSIX path fsyncs before rename).
+    HANDLE h = CreateFileW(tmp.wstring().c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      FlushFileBuffers(h);
+      CloseHandle(h);
+    }
+  }
+  fs::rename(tmp, p, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    if (error != nullptr)
+      *error = "rename failed: " + ec.message();
+    return false;
+  }
+  return true;
+#else
   const fs::path tmp = p.string() + ".tmp";
   const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) {
@@ -936,6 +1006,7 @@ bool WritePrivateFileAtomic(const fs::path& p, const std::string& content,
     return false;
   }
   return true;
+#endif
 }
 
 json::Value DefaultModelToJson(const DefaultModelConfig& d) {
@@ -1515,9 +1586,18 @@ bool ParseOfflineManifest(const fs::path& file_path, OfflineManifestMeta* out) {
   meta.chunk_filenames.assign(seen_chunks.begin(), seen_chunks.end());
   meta.private_filenames.assign(seen_priv.begin(), seen_priv.end());
 
-  struct stat st{};
-  if (::stat(file_path.c_str(), &st) == 0) {
-    meta.mtime_epoch = static_cast<std::int64_t>(st.st_mtime);
+  {
+    std::string open_error;
+    const platform::PlatformFile mf =
+        platform::OpenReadFile(file_path, &open_error);
+    if (platform::FileValid(mf)) {
+      platform::FileInfo mf_info{};
+      std::error_code stat_ec;
+      if (platform::Stat(mf, &mf_info, stat_ec)) {
+        meta.mtime_epoch = mf_info.modified_ns / 1000000000LL;
+      }
+      platform::CloseFile(mf);
+    }
   }
   *out = std::move(meta);
   return true;
@@ -2961,7 +3041,7 @@ HttpResponse HandleServerRestart(const HttpRequest&) {
   std::thread([]() {
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
 #if defined(_WIN32)
-    std::raise(SIGTERM);
+    ::raise(SIGTERM);
 #else
     ::kill(::getpid(), SIGTERM);
 #endif
