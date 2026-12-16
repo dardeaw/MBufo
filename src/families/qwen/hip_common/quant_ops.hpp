@@ -715,7 +715,7 @@ __device__ inline float QuantWarpSub16Dot(core::GgmlType type,
   float sumf = 0.0F;
   QuantSub16 sub;
   for (std::size_t sb = s0 + lane_id; sb < s1; sb += 32) {
-    DecodeQuantSub16(decode_type, row, sb, sub);
+    DecodeQuantSub16<true>(decode_type, row, sb, sub);
     const TX* xb = x + (sb * 16);
     float dot = 0.0F;
     float xsum = 0.0F;

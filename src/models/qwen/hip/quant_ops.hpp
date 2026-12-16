@@ -939,7 +939,7 @@ __device__ inline float QuantWarpBlockDot(
       const std::size_t s1 = b1 * (qk / 16);
       QuantSub16 sub;
       for (std::size_t sb = s0 + lane_id; sb < s1; sb += 32) {
-        DecodeQuantSub16(type, row, sb, sub);
+        DecodeQuantSub16<true>(type, row, sb, sub);
         const TX* xb = x + (sb * 16);
         float dot = 0.0F;
         float xsum = 0.0F;
