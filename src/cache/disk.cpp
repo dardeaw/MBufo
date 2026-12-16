@@ -230,6 +230,28 @@ MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
     Invalid();
   return plan;
 }
+// Stat snapshot used by the cache layer's identity checks. MinGW's
+// struct stat has no st_atim/st_mtim/st_ctim timespec members, so Windows
+// carries its own snapshot type with the same field names.
+#if defined(_WIN32)
+struct WinStatCompat {
+  dev_t st_dev{};
+  ino_t st_ino{};
+  mode_t st_mode{};
+  nlink_t st_nlink{};
+  off_t st_size{};
+  time_t st_atime{};
+  time_t st_mtime{};
+  time_t st_ctime{};
+  struct timespec st_atim {};
+  struct timespec st_mtim {};
+  struct timespec st_ctim {};
+};
+using DiskStat = WinStatCompat;
+#else
+using DiskStat = struct stat;
+#endif
+
 #if defined(_WIN32)
 // ---- Windows fd compatibility for the cache disk layer ----
 // This file was written against POSIX fd APIs with directory fds as anchors.
@@ -245,6 +267,12 @@ MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
 #endif
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0x200000
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0x800
+#endif
+#ifndef S_IFLNK
+#define S_IFLNK 0120000
 #endif
 #ifndef AT_SYMLINK_NOFOLLOW
 #define AT_SYMLINK_NOFOLLOW 0x100
@@ -320,7 +348,7 @@ int WinCloseFd(int fd) {
   CloseHandle(entry.handle);
   return 0;
 }
-bool WinFillStat(HANDLE handle, struct stat* st) {
+bool WinFillStat(HANDLE handle, DiskStat* st) {
   BY_HANDLE_FILE_INFORMATION info{};
   if (handle == INVALID_HANDLE_VALUE ||
       !GetFileInformationByHandle(handle, &info)) {
@@ -343,11 +371,10 @@ bool WinFillStat(HANDLE handle, struct stat* st) {
                     : (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
                           ? S_IFDIR
                           : S_IFREG;
-  const auto to_timespec = [](const FILETIME& ft) {
+  const auto to_timespec = [](const LARGE_INTEGER& ft) {
     struct timespec ts {};
-    if (ft.dwHighDateTime == 0 && ft.dwLowDateTime == 0) return ts;
-    const std::uint64_t ticks =
-        (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    if (ft.QuadPart <= 0) return ts;
+    const std::uint64_t ticks = static_cast<std::uint64_t>(ft.QuadPart);
     constexpr std::uint64_t kEpochOffset100ns = 116444736000000000ULL;
     const std::uint64_t since_epoch =
         ticks > kEpochOffset100ns ? ticks - kEpochOffset100ns : 0;
@@ -417,7 +444,7 @@ int WinOpenPath(const std::filesystem::path& path, int flags) {
 int WinOpenAt(int dirfd, const char* name, int flags) {
   return WinOpenPath(WinJoinPath(dirfd, name), flags);
 }
-int WinFstat(int fd, struct stat* st) {
+int WinFstat(int fd, DiskStat* st) {
   HANDLE h = WinHandleFor(fd);
   if (h == INVALID_HANDLE_VALUE) {
     errno = EBADF;
@@ -425,7 +452,7 @@ int WinFstat(int fd, struct stat* st) {
   }
   return WinFillStat(h, st) ? 0 : WinSetErrno(GetLastError());
 }
-int WinFstatAt(int dirfd, const char* name, struct stat* st, int flags) {
+int WinFstatAt(int dirfd, const char* name, DiskStat* st, int flags) {
   const auto path = WinJoinPath(dirfd, name);
   const bool nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
   HANDLE h = CreateFileW(path.wstring().c_str(), FILE_READ_ATTRIBUTES,
@@ -582,7 +609,7 @@ platform::Directory DirectoryAt(const platform::Directory& parent,
 // One directory entry of a listing batch and its stat result.
 struct ListedEntry {
   std::string name;
-  struct stat st{};
+  DiskStat st{};
   int error{0};
 };
 template<typename F>
@@ -595,7 +622,7 @@ void Scan(const platform::Directory& dir, F visit) {
       dir,
       [&](std::string_view name, const platform::FileInfo& info) {
         if (!info.regular) return;
-        struct stat st{};
+        DiskStat st{};
         st.st_dev = static_cast<dev_t>(info.device);
         st.st_ino = static_cast<ino_t>(info.inode);
         st.st_size = static_cast<off_t>(info.size);
@@ -633,7 +660,7 @@ std::optional<DiskFileId> ParseName(const std::string& name) {
   }
   return id;
 }
-bool Regular(const struct stat& st) {
+bool Regular(const DiskStat& st) {
   return S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_nlink == 1;
 }
 bool Contains(const DiskManifest& manifest, bool private_file,
@@ -978,7 +1005,7 @@ struct DiskStore::Impl {
     for (const platform::Directory* directory :
          {&manifests, &chunks, &private_files}) {
       if (directory == &manifests) {
-        Scan(*directory, [&](const std::string& name, const struct stat& st) {
+        Scan(*directory, [&](const std::string& name, const DiskStat& st) {
           if (ParseName(name)) {
             stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
             ++manifest_count;
@@ -986,13 +1013,13 @@ struct DiskStore::Impl {
           }
         });
       } else {
-        Scan(*directory, [&](const std::string& name, const struct stat& st) {
+        Scan(*directory, [&](const std::string& name, const DiskStat& st) {
           if (ParseName(name))
             stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
         });
       }
     }
-    Scan(temporary, [&](const std::string& name, const struct stat& st) {
+    Scan(temporary, [&](const std::string& name, const DiskStat& st) {
       if (ParseName(name))
         stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
     });
@@ -1009,7 +1036,7 @@ struct DiskStore::Impl {
     }
     for (const auto& listed : manifest_listing) {
       const std::string& name = listed.name;
-      const struct stat& st = listed.st;
+      const DiskStat& st = listed.st;
       auto id = ParseName(name);
       if (!id)
         continue;
@@ -1378,7 +1405,7 @@ struct DiskStore::Impl {
           }
         }
     }
-    struct stat st{};
+    DiskStat st{};
     Fd fd;
     {
       CostTimer timer(publication_stats.filesystem_ns);
@@ -1442,7 +1469,7 @@ struct DiskStore::Impl {
       }
       remaining -= n;
     }
-    struct stat after{};
+    DiskStat after{};
     int final_status;
     {
       CostTimer timer(publication_stats.filesystem_ns);
@@ -1809,7 +1836,7 @@ struct DiskStore::Impl {
     Fd lock(DiskOpenPath(root.Path() / "LOCK",
                          O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
                              O_NONBLOCK));
-    struct stat st{};
+    DiskStat st{};
 #if defined(_WIN32)
     const bool stat_ok = lock.Get() >= 0 && WinFstat(lock.Get(), &st) == 0;
 #else
@@ -1830,7 +1857,7 @@ struct DiskStore::Impl {
     return lock;
   }
   void CleanupLegacy() {
-    Scan(root, [&](const std::string& name, const struct stat& st) {
+    Scan(root, [&](const std::string& name, const DiskStat& st) {
       if (!Regular(st))
         return;
       bool managed = name.starts_with(".tmp-");
@@ -1838,7 +1865,7 @@ struct DiskStore::Impl {
         const Fd file(DiskOpenPath(root.Path() / name,
                                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
                                        O_NONBLOCK));
-        struct stat current{};
+        DiskStat current{};
 #if defined(_WIN32)
         const bool stat_ok =
             file.Get() >= 0 && WinFstat(file.Get(), &current) == 0;
@@ -1879,13 +1906,13 @@ struct DiskStore::Impl {
       }
     });
   }
-  DurableEntry ReadManifest(const std::string& name, const struct stat& found) {
+  DurableEntry ReadManifest(const std::string& name, const DiskStat& found) {
     if (!Regular(found) || found.st_size < 20 ||
         std::uint64_t(found.st_size) > kMaxManifestBytes)
       Invalid();
     const Fd file(DiskOpenPath(manifests.Path() / name,
                                O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
-    struct stat st{};
+    DiskStat st{};
 #if defined(_WIN32)
     const bool stat_ok = file.Get() >= 0 && WinFstat(file.Get(), &st) == 0;
 #else
@@ -2055,7 +2082,7 @@ void DiskStore::PrefetchPayload(const DiskSnapshot& snapshot, bool private_file,
       private_file ? impl_->private_files : impl_->chunks;
   Fd file(DiskOpenPath(directory.Path() / DiskFileName(payload.file),
                        O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-  struct stat status{};
+  DiskStat status{};
 #if defined(_WIN32)
   const bool stat_ok = file.Get() >= 0 && WinFstat(file.Get(), &status) == 0;
 #else
@@ -2096,7 +2123,7 @@ DiskReadStats DiskStore::ReadPayload(
       private_file ? impl_->private_files : impl_->chunks;
   Fd file(DiskOpenPath(directory.Path() / DiskFileName(payload.file),
                        O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-  struct stat before{}, after{};
+  DiskStat before{}, after{};
 #if defined(_WIN32)
   const bool before_ok = file.Get() >= 0 && WinFstat(file.Get(), &before) == 0;
 #else

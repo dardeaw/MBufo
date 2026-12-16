@@ -2,6 +2,9 @@
 
 #include <sys/stat.h>
 
+#include "src/core/platform/fs.hpp"
+#include "src/core/platform/mapped_file.hpp"
+
 #include <algorithm>
 #include <map>
 #include <set>
@@ -282,10 +285,15 @@ std::vector<DiskCatalogEntryInfo> DiskCatalog::ListEntries(
       const auto mf_path =
           directory / ("v" + std::to_string(kDiskFormatVersion)) /
           "manifests" / info.manifest_file;
-      struct stat st{};
-      if (::stat(mf_path.c_str(), &st) == 0) {
-        info.manifest_bytes = static_cast<std::uint64_t>(st.st_size);
-        info.mtime_epoch = static_cast<std::int64_t>(st.st_mtime);
+      std::error_code ec;
+      const platform::PlatformFile mf = platform::OpenReadFile(mf_path, &ec);
+      if (platform::FileValid(mf)) {
+        platform::FileInfo mf_info{};
+        if (platform::Stat(mf, &mf_info, ec)) {
+          info.manifest_bytes = mf_info.size;
+          info.mtime_epoch = mf_info.modified_ns / 1000000000LL;
+        }
+        platform::CloseFile(mf);
       }
     }
     out.push_back(std::move(info));
