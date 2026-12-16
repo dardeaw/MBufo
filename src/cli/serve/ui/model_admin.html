@@ -1233,9 +1233,9 @@
         <div id="lm-kv-wrap">
           <label class="field-label">KV Cache Quantization</label>
           <select id="lm-kv" style="width:100%;" title="q4/k8v4/k4v8 use packed 4-bit key/value grids and apply server-wide (process-global)">
-            <option value="q4" selected>q4 K4V4 (Recommended)</option>
+            <option value="q4">q4 (K4V4)</option>
             <option value="q8">q8</option>
-            <option value="k8v4">k8v4 (K8V4)</option>
+            <option value="k8v4" selected>k8v4 K8V4 (Recommended)</option>
             <option value="k4v8">k4v8 (K4V8)</option>
             <option value="fp16">fp16</option>
           </select>
@@ -2737,9 +2737,9 @@
     }
 
     const KV_LABELS = {
-      q4: 'q4 K4V4 (Recommended)',
+      q4: 'q4 (K4V4)',
       q8: 'q8 (0.5-bit grid)',
-      k8v4: 'k8v4 (K8V4)',
+      k8v4: 'k8v4 K8V4 (Recommended)',
       k4v8: 'k4v8 (K4V8)',
       f16: 'fp16 (Full precision)'
     };
@@ -3001,7 +3001,7 @@
       document.getElementById('lm-path').value = m.path || '';
       populateCtxOptions(m, defaultCtxFor(m));
       document.getElementById('lm-sessions').value = '1';
-      populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : 'q4');
+      populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : 'k8v4');
 
       const devSel = document.getElementById('lm-device');
       if (m.sidecar) {
@@ -3374,7 +3374,7 @@
         path: m.path,
         context_length: (dev === 'npu' || isEnc) ? 0 : defaultCtxFor(m),
         sessions: 1,
-        kv_quant: isGpuChat ? (kvOpts.includes('q4') ? 'q4' : (kvOpts[0] || 'f16')) : 'f16',
+        kv_quant: isGpuChat ? (kvOpts.includes('k8v4') ? 'k8v4' : (kvOpts[0] || 'f16')) : 'f16',
         device: dev,
         npu_quant: dev === 'npu' ? 'q8' : '',
         speculative: useSpec ? m.suggested_speculative : 'off',
