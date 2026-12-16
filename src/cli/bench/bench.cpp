@@ -22,10 +22,13 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
+#include "src/models/deepseek41flash/dspark_sampler.hpp"
+#include "src/models/deepseek41flash/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
-#include "src/models/qwen38_flash_next/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
+#include "src/models/lfm3/engine.hpp"
+#include "src/models/qwen38_flash_next/engine.hpp"
 #include "src/testing/compare/logit_comparator.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -345,6 +348,10 @@ bool ValidatePrefill(hip::QwenGpuExecutor& executor,
 
 bool IsDeepSeekV4Flash(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture") == "deepseek4";
+}
+
+bool IsDeepSeek41Flash(const core::GgufReader& reader) {
+  return reader.GetMetadataString("general.architecture") == "deepseek41";
 }
 
 std::vector<int> MakeDeepSeekBenchmarkTokens(
@@ -876,6 +883,266 @@ bool IsQwen38FlashNext(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture") == "qwen4exp";
 }
 
+int RunDeepSeek41Benchmark(
+    const BenchOptions& options,
+    const std::shared_ptr<const core::GgufReader>& reader,
+    std::chrono::steady_clock::time_point model_load_start) {
+  namespace ds41 = models::deepseek41flash;
+  if (!options.speculative_backend.empty() &&
+      options.speculative_backend != "dspark") {
+    std::cerr << "Error: DeepSeek V4.1 supports only --speculative dspark "
+                 "or off\n";
+    return 1;
+  }
+  const bool dspark = options.speculative_backend == "dspark";
+  if (dspark && options.dspark_model_path.empty()) {
+    std::cerr << "Error: --speculative dspark requires --dspark-model\n";
+    return 1;
+  }
+  if (options.concurrency != std::vector<std::size_t>{1}) {
+    std::cerr << "Error: DeepSeek V4.1 bench supports C1; use the serving "
+                 "benchmark for concurrent requests\n";
+    return 1;
+  }
+  const auto max_or_zero = [](const std::vector<std::size_t>& values) {
+    return values.empty() ? std::size_t{0}
+                          : *std::max_element(values.begin(), values.end());
+  };
+  const std::size_t required_context = std::max(
+      {std::size_t{4096},
+       max_or_zero(options.n_depths) + max_or_zero(options.n_prompts) +
+           max_or_zero(options.n_gens),
+       max_or_zero(options.n_depths) > 0
+           ? max_or_zero(options.n_depths) + max_or_zero(options.n_gens) + 1
+           : std::size_t{0}});
+  if (required_context > std::numeric_limits<std::uint32_t>::max()) {
+    std::cerr << "Error: benchmark workload exceeds the context range\n";
+    return 1;
+  }
+  std::string error;
+  auto model = ds41::Model::Load(
+      options.model_path,
+      ds41::ModelOptions{
+          .max_context = static_cast<std::uint32_t>(required_context),
+          .prefill_batch = 0,
+          .stream_experts = true,
+          .dspark_model_path = dspark ? options.dspark_model_path : "",
+      },
+      &error);
+  if (model == nullptr) {
+    std::cerr << "Error creating DeepSeek V4.1 model: " << error << '\n';
+    PrintModelLoadTime(model_load_start, false);
+    return 1;
+  }
+  (void)model->FitExpertCache();
+  PrintModelLoadTime(model_load_start);
+
+  std::vector<int> tokens;
+  {
+    const auto pattern = model->Tokenize(
+        "The quick brown fox jumps over the lazy dog. "
+        "Strix Halo executes this deterministic benchmark sequence. ");
+    if (pattern.empty()) {
+      std::cerr << "Error: benchmark token pattern is empty\n";
+      return 1;
+    }
+    tokens.resize(required_context);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      tokens[i] = pattern[i % pattern.size()];
+    }
+  }
+
+  const auto make_session = [&](std::string* err) {
+    return model->CreateSession(
+        dspark ? mbufo::core::SessionMode::kSpeculative
+               : mbufo::core::SessionMode::kAutoregressive,
+        static_cast<std::uint32_t>(required_context), err);
+  };
+
+  const double size_gib =
+      static_cast<double>(reader->GetSize()) / (1024.0 * 1024.0 * 1024.0);
+  const auto model_name = model->ModelName();
+  std::cout << "| " << std::left << std::setw(32) << "model"
+            << " | " << std::right << std::setw(10) << "size"
+            << " | " << std::left << std::setw(10) << "backend"
+            << " | " << std::right << std::setw(18) << "test"
+            << " | " << std::right << std::setw(21) << "t/s"
+            << " |\n"
+            << "| " << std::string(32, '-') << " | " << std::string(10, '-')
+            << " | " << std::string(10, '-') << " | " << std::string(18, '-')
+            << " | " << std::string(21, '-') << " |\n";
+  std::ostringstream size_text;
+  size_text << std::fixed << std::setprecision(2) << size_gib << " GiB";
+  const auto print_result = [&](std::string_view test_name,
+                                const std::vector<double>& runs) {
+    double mean = 0.0;
+    for (double v : runs)
+      mean += v;
+    mean /= static_cast<double>(runs.size());
+    double var = 0.0;
+    for (double v : runs)
+      var += (v - mean) * (v - mean);
+    var /= static_cast<double>(runs.size());
+    const double stddev = std::sqrt(var);
+    std::ostringstream throughput;
+    throughput << std::fixed << std::setprecision(2) << mean << " ± " << stddev;
+    std::cout << "| " << std::left << std::setw(32) << model_name << " | "
+              << std::right << std::setw(10) << size_text.str() << " | "
+              << std::left << std::setw(10) << "ROCm (HIP)"
+              << " | " << std::right << std::setw(18) << test_name << " | "
+              << std::right << std::setw(21) << throughput.str() << " |\n"
+              << std::flush;
+  };
+
+  for (const std::size_t depth : options.n_depths) {
+    for (const std::size_t prompt_length : options.n_prompts) {
+      if (depth + prompt_length >= required_context) {
+        std::cerr << "Error: prompt benchmark exceeds context\n";
+        return 1;
+      }
+      std::vector<double> runs;
+      for (std::size_t repetition = 0; repetition <= options.repetitions;
+           ++repetition) {
+        auto session = make_session(&error);
+        if (!session ||
+            (depth > 0 &&
+             !session->Sync(std::span(tokens).first(depth), &error))) {
+          std::cerr << "Error preparing depth: " << error << '\n';
+          return 1;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (!session->Sync(std::span(tokens).first(depth + prompt_length),
+                           &error)) {
+          std::cerr << "Error running prefill: " << error << '\n';
+          return 1;
+        }
+        const double secs = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+        if (repetition > 0)
+          runs.push_back(prompt_length / secs);
+      }
+      if (runs.empty())
+        runs.push_back(0.0);
+      std::ostringstream name;
+      name << "pp" << prompt_length;
+      print_result(name.str(), runs);
+    }
+  }
+
+  const bool sampled = !options.sampling.can_use_unmodified_argmax();
+  for (const std::size_t depth : options.n_depths) {
+    for (const std::size_t gen_length : options.n_gens) {
+      if (depth + gen_length >= required_context) {
+        std::cerr << "Error: decode benchmark exceeds context\n";
+        return 1;
+      }
+      std::vector<double> runs;
+      for (std::size_t repetition = 0; repetition <= options.repetitions;
+           ++repetition) {
+        auto session = make_session(&error);
+        if (!session ||
+            (depth > 0 &&
+             !session->Sync(std::span(tokens).first(depth), &error))) {
+          std::cerr << "Error preparing depth: " << error << '\n';
+          return 1;
+        }
+        if (depth == 0 && !session->Sync(std::span(tokens).first(16), &error)) {
+          std::cerr << "Error preparing decode prefix: " << error << '\n';
+          return 1;
+        }
+        session->BeginRequest();
+        const auto start = std::chrono::steady_clock::now();
+        std::size_t generated = 0;
+        if (dspark && session->DsparkEnabled()) {
+          const std::vector<sampling::TokenId> history(
+              tokens.begin(),
+              tokens.begin() + std::max<std::size_t>(depth, 16));
+          sampling::SamplerState sampler(options.sampling, history);
+          std::unique_ptr<ds41::DsparkSamplerBridge> bridge;
+          const ds41_dspark_sampler* hook = nullptr;
+          if (sampled) {
+            bridge = std::make_unique<ds41::DsparkSamplerBridge>(sampler);
+            hook = bridge->hook();
+          }
+          while (generated < gen_length) {
+            std::vector<int> emitted;
+            if (!session->DsparkStep(
+                    gen_length - generated,
+                    static_cast<std::uint32_t>(options.draft_tokens), &emitted,
+                    &error, hook)) {
+              std::cerr << "Error running DSpark decode: " << error << '\n';
+              return 1;
+            }
+            if (emitted.empty() || emitted.size() > gen_length - generated) {
+              std::cerr << "Error: DSpark returned an invalid token count\n";
+              return 1;
+            }
+            if (sampled && bridge) {
+              sampler.SetRngState(bridge->rng_state());
+              for (const int token : emitted) {
+                sampler.Accept(static_cast<sampling::TokenId>(token));
+              }
+            }
+            generated += emitted.size();
+          }
+        } else {
+          sampling::SamplerState sampler(
+              options.sampling,
+              std::vector<sampling::TokenId>(
+                  tokens.begin(),
+                  tokens.begin() + std::max<std::size_t>(depth, 16)));
+          for (; generated < gen_length; ++generated) {
+            int token = 0;
+            if (sampled) {
+              const auto logits = session->CopyLogits(&error);
+              if (logits.empty()) {
+                std::cerr << "Error reading logits: " << error << '\n';
+                return 1;
+              }
+              token = static_cast<int>(sampler.Sample(logits));
+              sampler.Accept(static_cast<sampling::TokenId>(token));
+            } else {
+              token = session->SelectNext(0.0F, nullptr);
+              if (token < 0) {
+                std::cerr << "Error selecting next token\n";
+                return 1;
+              }
+            }
+            if (generated + 1 == gen_length) {
+              break;
+            }
+            if (!session->Evaluate(token, &error)) {
+              std::cerr << "Error running decode: " << error << '\n';
+              return 1;
+            }
+          }
+          generated = gen_length;
+        }
+        const double secs = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+        if (repetition > 0)
+          runs.push_back(gen_length / secs);
+        if (options.verbose) {
+          const auto stats = session->DsparkStatistics();
+          std::cerr << "DeepSeekV4.1 tg depth=" << depth
+                    << " accepted=" << stats.support_accepted
+                    << " drafted=" << stats.support_drafted
+                    << " steps=" << stats.steps << " skipped=" << stats.skipped
+                    << '\n';
+        }
+      }
+      if (runs.empty())
+        runs.push_back(0.0);
+      std::ostringstream name;
+      name << "tg" << gen_length;
+      print_result(name.str(), runs);
+    }
+  }
+  return 0;
+}
+
 int RunQwen38FlashNextBenchmark(
     const BenchOptions& options,
     const std::shared_ptr<const core::GgufReader>& reader,
@@ -919,7 +1186,8 @@ int RunQwen38FlashNextBenchmark(
     return 1;
   }
   if ((mtp || dflash2) && options.min_draft_tokens != 1) {
-    std::cerr << "Error: Flash-Next speculative requires --min-draft-tokens 1\n";
+    std::cerr
+        << "Error: Flash-Next speculative requires --min-draft-tokens 1\n";
     return 1;
   }
   if (required_context > std::numeric_limits<std::uint32_t>::max()) {
@@ -1288,24 +1556,24 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
   return opt;
 }
 
-
 namespace {
 bool IsGemma4(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture") == "gemma4";
 }
+bool IsLfm3(const core::GgufReader& reader) {
+  return reader.GetMetadataString("general.architecture") == "lfm3";
+}
 }  // namespace
 
-int RunGemmaBenchmark(
-    const BenchOptions& options,
-    const std::shared_ptr<const core::GgufReader>& reader,
-    std::chrono::steady_clock::time_point model_load_start) {
-  namespace gm = models::gemma4;
+int RunLfm3Benchmark(const BenchOptions& options,
+                     const std::shared_ptr<const core::GgufReader>& reader,
+                     std::chrono::steady_clock::time_point model_load_start) {
   if (!options.speculative_backend.empty()) {
-    std::cerr << "Error: Gemma bench does not support --speculative\n";
+    std::cerr << "Error: LFM3 bench does not support --speculative\n";
     return 1;
   }
   if (options.concurrency != std::vector<std::size_t>{1}) {
-    std::cerr << "Error: Gemma bench supports C1; use the serving benchmark "
+    std::cerr << "Error: LFM3 bench supports C1; use the serving benchmark "
                  "for concurrent requests\n";
     return 1;
   }
@@ -1313,44 +1581,34 @@ int RunGemmaBenchmark(
     return values.empty() ? std::size_t{0}
                           : *std::max_element(values.begin(), values.end());
   };
-  const std::size_t max_tokens =
-      std::max({max_or_zero(options.n_depths), max_or_zero(options.n_prompts),
-                max_or_zero(options.n_gens)});
-  if (max_tokens > std::numeric_limits<std::uint32_t>::max()) {
+  const std::size_t required_context = std::max<std::size_t>(
+      4096, max_or_zero(options.n_depths) + max_or_zero(options.n_prompts) +
+                max_or_zero(options.n_gens));
+  if (required_context > std::numeric_limits<std::uint32_t>::max()) {
     std::cerr << "Error: benchmark workload exceeds the context range\n";
     return 1;
   }
-  const std::size_t required_context =
-      std::max<std::size_t>(4096, max_or_zero(options.n_depths) +
-                                      max_or_zero(options.n_prompts) +
-                                      max_or_zero(options.n_gens));
-  std::string kv = "f16";
-  if (const char* kv_env = std::getenv("GEMMA4_KV_QUANT")) {
-    kv = kv_env;
-    if (kv != "f16" && kv != "q8") {
-      std::cerr << "Error: GEMMA4_KV_QUANT must be f16 or q8\n";
-      return 1;
-    }
-  }
   std::string error;
-  gm::ModelOptions model_options;
-  model_options.max_context = static_cast<std::uint32_t>(required_context);
-  model_options.decode_concurrency = 1;
-  model_options.kv_cache_quant = kv;
-  auto model = gm::Model::Load(options.model_path, model_options, &error);
+  auto model = models::lfm3::Model::Load(
+      options.model_path,
+      models::lfm3::ModelOptions{
+          .max_context = static_cast<std::uint32_t>(required_context),
+          .kv_cache_quant = "f16",
+      },
+      &error);
   if (model == nullptr) {
-    std::cerr << "Error creating Gemma model: " << error << '\n';
+    std::cerr << "Error creating LFM3 model: " << error << '\n';
     PrintModelLoadTime(model_load_start, false);
     return 1;
   }
   PrintModelLoadTime(model_load_start);
-  std::cout << "[Gemma] kv_cache_quant=" << kv << '\n';
 
   std::vector<std::int32_t> tokens;
   {
     const auto pattern = model->Tokenize(
         "The quick brown fox jumps over the lazy dog. "
-        "Strix Halo executes this deterministic benchmark sequence. ");
+        "Strix Halo executes this deterministic benchmark sequence. ",
+        /*add_bos=*/false);
     if (pattern.empty()) {
       std::cerr << "Error: benchmark token pattern is empty\n";
       return 1;
@@ -1363,10 +1621,12 @@ int RunGemmaBenchmark(
 
   const auto summarize = [](const std::vector<double>& runs) {
     double mean = 0.0;
-    for (double v : runs) mean += v;
+    for (double v : runs)
+      mean += v;
     mean /= static_cast<double>(runs.size());
     double var = 0.0;
-    for (double v : runs) var += (v - mean) * (v - mean);
+    for (double v : runs)
+      var += (v - mean) * (v - mean);
     var /= static_cast<double>(runs.size());
     return std::make_pair(mean, std::sqrt(var));
   };
@@ -1418,13 +1678,14 @@ int RunGemmaBenchmark(
           std::cerr << "Error running prefill: " << error << '\n';
           return 1;
         }
-        const double secs =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                          start)
-                .count();
-        if (repetition > 0) runs.push_back(prompt_length / secs);
+        const double secs = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+        if (repetition > 0)
+          runs.push_back(prompt_length / secs);
       }
-      if (runs.empty()) runs.push_back(0.0);
+      if (runs.empty())
+        runs.push_back(0.0);
       const auto [mean, stddev] = summarize(runs);
       std::ostringstream name;
       name << "pp" << prompt_length;
@@ -1458,13 +1719,195 @@ int RunGemmaBenchmark(
           }
           token = session->SampleGreedy();
         }
-        const double secs =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                          start)
-                .count();
-        if (repetition > 0) runs.push_back(generated / secs);
+        const double secs = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+        if (repetition > 0)
+          runs.push_back(generated / secs);
       }
-      if (runs.empty()) runs.push_back(0.0);
+      if (runs.empty())
+        runs.push_back(0.0);
+      const auto [mean, stddev] = summarize(runs);
+      std::ostringstream name;
+      name << "tg" << gen_length;
+      print_result(name.str(), mean, stddev);
+    }
+  }
+  return 0;
+}
+
+int RunGemmaBenchmark(const BenchOptions& options,
+                      const std::shared_ptr<const core::GgufReader>& reader,
+                      std::chrono::steady_clock::time_point model_load_start) {
+  namespace gm = models::gemma4;
+  if (!options.speculative_backend.empty()) {
+    std::cerr << "Error: Gemma bench does not support --speculative\n";
+    return 1;
+  }
+  if (options.concurrency != std::vector<std::size_t>{1}) {
+    std::cerr << "Error: Gemma bench supports C1; use the serving benchmark "
+                 "for concurrent requests\n";
+    return 1;
+  }
+  const auto max_or_zero = [](const std::vector<std::size_t>& values) {
+    return values.empty() ? std::size_t{0}
+                          : *std::max_element(values.begin(), values.end());
+  };
+  const std::size_t max_tokens =
+      std::max({max_or_zero(options.n_depths), max_or_zero(options.n_prompts),
+                max_or_zero(options.n_gens)});
+  if (max_tokens > std::numeric_limits<std::uint32_t>::max()) {
+    std::cerr << "Error: benchmark workload exceeds the context range\n";
+    return 1;
+  }
+  const std::size_t required_context = std::max<std::size_t>(
+      4096, max_or_zero(options.n_depths) + max_or_zero(options.n_prompts) +
+                max_or_zero(options.n_gens));
+  std::string kv = "f16";
+  if (const char* kv_env = std::getenv("GEMMA4_KV_QUANT")) {
+    kv = kv_env;
+    if (kv != "f16" && kv != "q8") {
+      std::cerr << "Error: GEMMA4_KV_QUANT must be f16 or q8\n";
+      return 1;
+    }
+  }
+  std::string error;
+  gm::ModelOptions model_options;
+  model_options.max_context = static_cast<std::uint32_t>(required_context);
+  model_options.decode_concurrency = 1;
+  model_options.kv_cache_quant = kv;
+  auto model = gm::Model::Load(options.model_path, model_options, &error);
+  if (model == nullptr) {
+    std::cerr << "Error creating Gemma model: " << error << '\n';
+    PrintModelLoadTime(model_load_start, false);
+    return 1;
+  }
+  PrintModelLoadTime(model_load_start);
+  std::cout << "[Gemma] kv_cache_quant=" << kv << '\n';
+
+  std::vector<std::int32_t> tokens;
+  {
+    const auto pattern = model->Tokenize(
+        "The quick brown fox jumps over the lazy dog. "
+        "Strix Halo executes this deterministic benchmark sequence. ");
+    if (pattern.empty()) {
+      std::cerr << "Error: benchmark token pattern is empty\n";
+      return 1;
+    }
+    tokens.resize(required_context);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      tokens[i] = pattern[i % pattern.size()];
+    }
+  }
+
+  const auto summarize = [](const std::vector<double>& runs) {
+    double mean = 0.0;
+    for (double v : runs)
+      mean += v;
+    mean /= static_cast<double>(runs.size());
+    double var = 0.0;
+    for (double v : runs)
+      var += (v - mean) * (v - mean);
+    var /= static_cast<double>(runs.size());
+    return std::make_pair(mean, std::sqrt(var));
+  };
+  const double size_gib =
+      static_cast<double>(reader->GetSize()) / (1024.0 * 1024.0 * 1024.0);
+  const auto model_name = model->ModelName();
+  std::cout << "| " << std::left << std::setw(32) << "model"
+            << " | " << std::right << std::setw(10) << "size"
+            << " | " << std::left << std::setw(10) << "backend"
+            << " | " << std::right << std::setw(18) << "test"
+            << " | " << std::right << std::setw(21) << "t/s"
+            << " |\n"
+            << "| " << std::string(32, '-') << " | " << std::string(10, '-')
+            << " | " << std::string(10, '-') << " | " << std::string(18, '-')
+            << " | " << std::string(21, '-') << " |\n";
+  std::ostringstream size_text;
+  size_text << std::fixed << std::setprecision(2) << size_gib << " GiB";
+  const auto print_result = [&](std::string_view test_name, double mean,
+                                double stddev) {
+    std::ostringstream throughput;
+    throughput << std::fixed << std::setprecision(2) << mean << " ± " << stddev;
+    std::cout << "| " << std::left << std::setw(32) << model_name << " | "
+              << std::right << std::setw(10) << size_text.str() << " | "
+              << std::left << std::setw(10) << "ROCm (HIP)"
+              << " | " << std::right << std::setw(18) << test_name << " | "
+              << std::right << std::setw(21) << throughput.str() << " |\n"
+              << std::flush;
+  };
+
+  for (const std::size_t depth : options.n_depths) {
+    for (const std::size_t prompt_length : options.n_prompts) {
+      if (depth + prompt_length >= required_context) {
+        std::cerr << "Error: prompt benchmark exceeds context\n";
+        return 1;
+      }
+      std::vector<double> runs;
+      for (std::size_t repetition = 0; repetition <= options.repetitions;
+           ++repetition) {
+        auto session = model->CreateSession(&error);
+        if (!session ||
+            (depth > 0 &&
+             !session->Sync(std::span(tokens).first(depth), &error))) {
+          std::cerr << "Error preparing depth: " << error << '\n';
+          return 1;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (!session->Sync(std::span(tokens).first(depth + prompt_length),
+                           &error)) {
+          std::cerr << "Error running prefill: " << error << '\n';
+          return 1;
+        }
+        const double secs = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+        if (repetition > 0)
+          runs.push_back(prompt_length / secs);
+      }
+      if (runs.empty())
+        runs.push_back(0.0);
+      const auto [mean, stddev] = summarize(runs);
+      std::ostringstream name;
+      name << "pp" << prompt_length;
+      print_result(name.str(), mean, stddev);
+    }
+  }
+
+  for (const std::size_t depth : options.n_depths) {
+    for (const std::size_t gen_length : options.n_gens) {
+      if (depth + gen_length >= required_context) {
+        std::cerr << "Error: decode benchmark exceeds context\n";
+        return 1;
+      }
+      std::vector<double> runs;
+      for (std::size_t repetition = 0; repetition <= options.repetitions;
+           ++repetition) {
+        auto session = model->CreateSession(&error);
+        if (!session ||
+            (depth > 0 &&
+             !session->Sync(std::span(tokens).first(depth), &error))) {
+          std::cerr << "Error preparing depth: " << error << '\n';
+          return 1;
+        }
+        std::int32_t token = session->SampleGreedy();
+        const auto start = std::chrono::steady_clock::now();
+        std::size_t generated = 0;
+        for (; generated < gen_length; ++generated) {
+          if (!session->Evaluate(token, &error)) {
+            std::cerr << "Error running decode: " << error << '\n';
+            return 1;
+          }
+          token = session->SampleGreedy();
+        }
+        const double secs = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+        if (repetition > 0)
+          runs.push_back(generated / secs);
+      }
+      if (runs.empty())
+        runs.push_back(0.0);
       const auto [mean, stddev] = summarize(runs);
       std::ostringstream name;
       name << "tg" << gen_length;
@@ -1513,11 +1956,17 @@ int RunBench(std::span<const char* const> args) {
   if (IsDeepSeekV4Flash(*reader)) {
     return RunDeepSeekBenchmark(opt, reader, model_load_start);
   }
+  if (IsDeepSeek41Flash(*reader)) {
+    return RunDeepSeek41Benchmark(opt, reader, model_load_start);
+  }
   if (IsQwen38FlashNext(*reader)) {
     return RunQwen38FlashNextBenchmark(opt, reader, model_load_start);
   }
   if (IsGemma4(*reader)) {
     return RunGemmaBenchmark(opt, reader, model_load_start);
+  }
+  if (IsLfm3(*reader)) {
+    return RunLfm3Benchmark(opt, reader, model_load_start);
   }
   if (reader->GetMetadataString("general.architecture") == "gpt-oss") {
     std::cerr << "Error: gpt-oss models are not supported by the Qwen GPU "
