@@ -39,6 +39,7 @@ model in this repo — one `model.gguf` + one `mmproj.gguf`):
 | File | Contents |
 | --- | --- |
 | `LFM3-VL-2B-BF16.gguf` | text decoder, `general.architecture=lfm3` (weights/norms stored F32; the loader narrows matrices to F16 on device) |
+| `LFM3-VL-2B-Q8_0.gguf` | same decoder quantized to Q8_0 by `tools/convert/quantize_gguf_q8.py` (matrix tensors only; `ssm_conv1d` stays dense F16 because the gated-conv kernels read it as halves). ~4933 tok/s pp512, ~85 tok/s tg128 (vs ~3527 / ~36 for the BF16/F16 file) |
 | `mmproj-LFM3-VL-2B-BF16.gguf` | vision tower + projector, `clip` / `lfm3_merger` |
 
 ```sh
@@ -61,8 +62,7 @@ and expands each image to `<|vision_start|>` + N×`<|image|>` +
 Verified against the HF `transformers` reference layer-by-layer: every
 vision layer cosine ≈ 1.000000 (max abs diff ~1e-5) and projector features
 cosine 0.999999. Chart smoke (640×420 「各組得分」) reads 戊28 / 乙83 / 甲10 /
-丙75 correctly; text smoke answers arithmetic correctly (~36 tok/s decode,
-~33 tok/s with an image prompt). The three bugs this took to find (all
+丙75 correctly; text smoke answers arithmetic correctly (BF16/F16 file ~36 tok/s decode; the Q8_0 file above is ~85 tok/s). The three bugs this took to find (all
 fixed, none present in the NPU path): the converter's `put()` transposed
 twice (writer already reverses dims), the HIP patchify indexed interleaved
 RGB as planar CHW, and the axial-RoPE partner half used the H frequencies
