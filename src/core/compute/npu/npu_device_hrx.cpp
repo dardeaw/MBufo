@@ -65,7 +65,9 @@ bool RemapPatchArgs(std::vector<std::uint32_t>* w, const std::vector<std::uint32
 
 HrxSession::HrxSession(hrx::device dev, int index)
     : device_(std::move(dev)),
+#if !defined(_WIN32)
       mgr_(device_npu2, &device_, false),
+#endif
       index_(index) {
   const char* m = std::getenv("MBUFO_NPU_MACRO");
   const char* mf = std::getenv("MBUFO_NPU_MACRO_FFN");
@@ -102,6 +104,16 @@ std::unique_ptr<HrxSession> HrxSession::Open(int index, std::string* error) {
 
 bool HrxSession::RegisterXclbin(const std::string& name,
                                 const std::string& path, std::string* error) {
+#if defined(_WIN32)
+  // Legacy xclbin-manager path (npu_utils) is Linux/amdxdna-only: its
+  // header pulls in DRM ioctl UAPI. All current models use LoadIronKernel.
+  (void)name;
+  (void)path;
+  if (error != nullptr) {
+    *error = "RegisterXclbin: legacy xclbin manager unavailable on Windows";
+  }
+  return false;
+#else
   if (name.empty() || path.empty()) {
     if (error != nullptr)
       *error = "RegisterXclbin: empty name or path";
@@ -123,6 +135,7 @@ bool HrxSession::RegisterXclbin(const std::string& name,
     }
     return false;
   }
+#endif
 }
 
 bool HrxSession::LoadIronKernel(const std::string& name,
@@ -556,6 +569,7 @@ bool HrxSession::Sync(std::string* error) {
   return true;
 }
 
+#if !defined(_WIN32)
 npu_app_manager* HrxSession::App(const std::string& name) {
   auto it = apps_.find(name);
   return it != apps_.end() ? it->second : nullptr;
@@ -564,6 +578,7 @@ npu_app_manager* HrxSession::App(const std::string& name) {
 bool HrxSession::HasApp(const std::string& name) const {
   return apps_.count(name) != 0u;
 }
+#endif
 
 std::string HrxSession::device_info() const {
   try {
