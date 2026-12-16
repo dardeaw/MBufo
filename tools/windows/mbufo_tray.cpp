@@ -55,6 +55,8 @@ std::wstring ExeDir() {
 
 void LoadSettings() {
   const std::wstring ini = g_exe_dir + L"\\mbufo-tray.ini";
+  const bool ini_exists =
+      GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES;
   g_port = static_cast<int>(GetPrivateProfileIntW(
       L"mbufo", L"port", 8080, ini.c_str()));
   wchar_t args[1024]{};
@@ -62,6 +64,14 @@ void LoadSettings() {
                            static_cast<DWORD>(sizeof(args) / sizeof(args[0])),
                            ini.c_str());
   g_serve_args = args;
+  if (!ini_exists) {
+    // First run (double-click from the release zip): start the Admin UI in
+    // multi-model mode with no primary model; models are loaded/downloaded
+    // from the Admin UI catalog. An ini with empty serve_args instead
+    // means monitor-only (server started by the user).
+    g_serve_args = L"llm --multi-model -i 127.0.0.1 -p " +
+                   std::to_wstring(g_port);
+  }
   g_mbufo_exe = g_exe_dir + L"\\mbufo.exe";
 }
 
@@ -111,8 +121,8 @@ bool ServerResponds() {
 }
 
 void UpdateTrayTip() {
-  const wchar_t* state = g_server_running ? L"執行中" : L"未啟動";
-  swprintf_s(g_icon.szTip, L"MBufo（%s，連接埠 %d）", state, g_port);
+  const wchar_t* state = g_server_running ? L"running" : L"not running";
+  swprintf_s(g_icon.szTip, L"MBufo (%s, port %d)", state, g_port);
   Shell_NotifyIconW(NIM_MODIFY, &g_icon);
 }
 
@@ -171,12 +181,12 @@ void ShowContextMenu() {
   POINT cursor{};
   GetCursorPos(&cursor);
   HMENU menu = CreatePopupMenu();
-  AppendMenuW(menu, MF_STRING, kMenuAdmin, L"開啟管理介面");
+  AppendMenuW(menu, MF_STRING, kMenuAdmin, L"Open Admin UI");
   AppendMenuW(menu, MF_STRING | (g_child_spawned ? MF_ENABLED : MF_DISABLED),
-              kMenuRestart, L"重新啟動伺服器");
+              kMenuRestart, L"Restart Server");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kMenuQuit,
-              g_child_spawned ? L"結束 MBufo" : L"結束托盤圖示");
+              g_child_spawned ? L"Quit MBufo" : L"Quit Tray Icon");
   SetForegroundWindow(g_window);
   TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, cursor.x, cursor.y, 0,
                  g_window, nullptr);
@@ -264,7 +274,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
   g_icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
   g_icon.uCallbackMessage = kTrayCallback;
   g_icon.hIcon = g_icon_handle;
-  swprintf_s(g_icon.szTip, L"MBufo（連接埠 %d）", g_port);
+  swprintf_s(g_icon.szTip, L"MBufo (port %d)", g_port);
   if (Shell_NotifyIconW(NIM_ADD, &g_icon) == FALSE)
     return 1;
   g_icon.uVersion = NOTIFYICON_VERSION_4;

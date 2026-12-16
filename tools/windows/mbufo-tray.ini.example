@@ -1,7 +1,10 @@
 ; MBufo tray launcher settings. Copy to mbufo-tray.ini beside mbufo.exe.
 ; port: health-check port and Admin UI URL port (http://127.0.0.1:<port>/admin)
 ; serve_args: arguments after `mbufo serve` when the tray spawns the server.
-;             Leave empty to only monitor a server you started yourself.
+;             No ini file at all = tray auto-starts multi-model mode
+;             (llm --multi-model -i 127.0.0.1 -p <port>) and you load
+;             models from the Admin UI. An ini with empty serve_args
+;             monitors only a server you started yourself.
 [mbufo]
 port=8080
 serve_args=

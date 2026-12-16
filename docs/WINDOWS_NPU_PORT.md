@@ -205,10 +205,13 @@ Notes:
   machine; use `fastflow probe` for the NPU truth on Windows.
 - `mbufo-tray.exe` (staged beside `mbufo.exe`) is a Sunshine-style tray
   launcher: icon in the notification area, click opens the Admin UI,
-  right-click menu restarts/quits the server it spawned. Optional
-  `mbufo-tray.ini` beside the exe sets `port=` and `serve_args=` (see
-  `tools/windows/mbufo-tray.ini.example`); without `serve_args` it only
-  monitors a server started elsewhere.
+  right-click menu restarts/quits the server it spawned. Double-clicking
+  it with no `mbufo-tray.ini` beside it auto-starts the server in
+  multi-model mode (`serve llm --multi-model`) so models can be
+  downloaded/loaded from the Admin UI catalog; an ini (see
+  `tools/windows/mbufo-tray.ini.example`) overrides `port=` /
+  `serve_args=`, and an ini with empty `serve_args` monitors only a
+  server started elsewhere.
 - Kernel/model bundles: point the server at the same model directory the
   Linux install uses (e.g. `/mnt/nvme-data/mbufo-models` equivalent) —
   bundles are platform-independent artifacts.
