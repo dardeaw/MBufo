@@ -540,18 +540,16 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
           impl.preq_bytes >=
               core::compute::gemm::NarrowQ80PrequantBytes(1, H)) {
         if (core::compute::gemm::PrequantizeQ8_1(opnorm, impl.preq, 1, H,
-                                                  stream) == 0 &&
-            core::compute::gemm::LaunchNarrowQ80QkvDecode(
-                l.wq.device, l.wk.device, l.wv.device, impl.preq, impl.qbuf,
-                impl.kbuf, impl.vbuf, H, QD, KVD, 1,
-                core::compute::gemm::NarrowQ80PrequantStrideBlocks(H),
-                stream) &&
-            core::compute::gemm::LaunchNarrowQ80Decode(
-                l.attn_gate.device, impl.preq, impl.gatebuf, H, c.num_heads,
-                1, core::compute::gemm::NarrowQ80PrequantStrideBlocks(H),
-                stream)) {
-          fused_qkv = true;
-        }
+                                                  stream) == 0) {
+        const core::compute::gemm::NarrowQ80Target targets[4] = {
+            {l.wq.device, impl.qbuf, QD},
+            {l.wk.device, impl.kbuf, KVD},
+            {l.wv.device, impl.vbuf, KVD},
+            {l.attn_gate.device, impl.gatebuf, c.num_heads}};
+        fused_qkv = core::compute::gemm::LaunchNarrowQ80MultiDecode(
+            targets, 4, impl.preq, H, 1,
+            core::compute::gemm::NarrowQ80PrequantStrideBlocks(H), stream);
+      }
       }
       if (!fused_qkv) {
         Gemm(l.wq, opnorm, impl.qbuf, n, QD, H, impl.x16, stream, impl.q8_act,
