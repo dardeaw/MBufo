@@ -595,13 +595,14 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
       }
       llama::kernels::StoreKvF16(impl.vbuf, impl.kv_v[il], n, KVD, start_pos,
                                  stream);
-      // Prefill WMMA flash (d=128, any even GQA ratio, sliding window
-      // supported); decode (n==1) and unsupported shapes keep the
-      // scalar grouped window kernel. Math: F16 QK/P with F32 online
-      // softmax - different rounding than the scalar path, standard
-      // flash tradeoff; validated by generation determinism checks.
+      // WMMA flash attention (d=128, any even GQA ratio, sliding
+      // window native) for prefill AND decode; unsupported shapes
+      // keep the scalar grouped window kernel. Math: F16 QK/P with
+      // F32 online softmax - different rounding than the scalar
+      // path, standard flash tradeoff; validated by generation
+      // determinism checks.
       const bool flashed =
-          n >= 16 &&
+          n >= 1 &&
           core::compute::flash_wmma_gqa::FlashWmmaPrefill(
               impl.qbuf, impl.kv_k[il], impl.kv_v[il], nullptr, impl.attn_out,
               n, start_pos, c.num_heads, c.num_kv_heads, c.head_dim,
