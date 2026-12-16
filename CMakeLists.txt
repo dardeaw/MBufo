@@ -820,6 +820,13 @@ if (WIN32)
     COMMENT "mbufo: staging mbufo-tray.exe beside exe")
 endif()
 
+# Stage the catalog mapping beside the exe so release installs (which run
+# outside a repo checkout) still populate the Admin catalog/dropdown.
+add_custom_command(TARGET mbufo POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/model_mapping.json" $<TARGET_FILE_DIR:mbufo>
+  COMMENT "mbufo: staging model_mapping.json beside exe")
+
 add_custom_target(mbufo-server ALL
   COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:mbufo> ${CMAKE_CURRENT_BINARY_DIR}/mbufo-server
   DEPENDS mbufo
@@ -854,6 +861,7 @@ if (ENGINE_ENABLE_HIP AND MBUFO_BUILD_TOOLS)
 endif()
 
 install(TARGETS mbufo DESTINATION bin)
+install(FILES model_mapping.json DESTINATION share/mbufo)
 install(FILES
   src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json
   DESTINATION share/mbufo/models/minimax_h3)

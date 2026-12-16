@@ -1816,10 +1816,21 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         text.slice(i, i + q.length) + '</span>' + text.slice(i + q.length);
     }
 
+    // Accept a pasted HF hyperlink (https://huggingface.co/org/model/...)
+    // as readily as a bare org/model slug when filtering and deriving subdir.
+    function normalizeRepoInput(v) {
+      let s = (v || '').trim();
+      s = s.replace(/^https?:\/\/(www\.)?huggingface\.co\//i, '')
+           .replace(/^huggingface\.co\//i, '');
+      s = s.split(/[?#]/)[0].replace(/\/+$/, '');
+      const parts = s.split('/').filter(Boolean);
+      return parts.length >= 2 ? parts[0] + '/' + parts[1] : s;
+    }
+
     function onDlRepoInput() {
       const box = document.getElementById('dl-repo-suggest');
       if (!box) return;
-      const q = (document.getElementById('dl-repo').value || '').trim().toLowerCase();
+      const q = normalizeRepoInput(document.getElementById('dl-repo').value).toLowerCase();
       const entries = dlRepoEntries().filter(e =>
         !q || e.repo.toLowerCase().includes(q) || e.name.toLowerCase().includes(q));
       box.innerHTML = entries.length
@@ -1856,7 +1867,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
 
     function onDlRepoChange() {
-      const repo = (document.getElementById('dl-repo').value || '').trim();
+      const repo = normalizeRepoInput(document.getElementById('dl-repo').value);
       const sub = document.getElementById('dl-subdir');
       if (repo.includes('/') && (!sub.value || sub.dataset.auto === '1')) {
         sub.value = repo.split('/')[1].toLowerCase();

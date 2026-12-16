@@ -188,6 +188,23 @@ std::string ReadTailLines(const fs::path& p, std::size_t max_lines = 30) {
   return out;
 }
 
+fs::path SelfExeDir() {
+#if defined(_WIN32)
+  wchar_t buf[MAX_PATH]{};
+  const DWORD n =
+      GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(MAX_PATH));
+  if (n == 0)
+    return {};
+  return fs::path(buf, buf + n).parent_path();
+#else
+  char buf[4096]{};
+  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0)
+    return {};
+  return fs::path(buf, buf + n).parent_path();
+#endif
+}
+
 fs::path ResolveRepoDir() {
   if (const char* e = std::getenv("MBUFO_REPO_DIR");
       e != nullptr && *e != '\0') {
@@ -214,8 +231,10 @@ fs::path ResolveCacheRoot() {
   if (fs::exists("/mnt/nvme-data/mbufo-cache")) {
     return fs::path("/mnt/nvme-data/mbufo-cache");
   }
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && *home != '\0') {
+  const char* home = std::getenv("HOME");
+  if (home == nullptr || *home == '\0')
+    home = std::getenv("USERPROFILE");
+  if (home != nullptr && *home != '\0') {
     return fs::path(home) / ".cache/mbufo";
   }
   return fs::path("/tmp/mbufo-cache");
@@ -1700,9 +1719,15 @@ json::Value ReadPersistentUpdateStatus() {
 
 HttpResponse HandleGetModelMapping(const HttpRequest&) {
   const fs::path repo_dir = ResolveRepoDir();
+  const fs::path exe_dir = SelfExeDir();
   const fs::path cache_file = ResolveCacheRoot() / "model_mapping.json";
-  for (const fs::path& cand : {repo_dir / "model_mapping.json",
-                               fs::path("model_mapping.json"), cache_file}) {
+  // Staged beside the exe at build time (and under share/mbufo when
+  // installed) so release users get a populated catalog/dropdown without
+  // running from a repo checkout.
+  for (const fs::path& cand :
+       {repo_dir / "model_mapping.json", exe_dir / "model_mapping.json",
+        exe_dir / ".." / "share" / "mbufo" / "model_mapping.json",
+        fs::path("model_mapping.json"), cache_file}) {
     std::string content = ReadWholeFile(cand);
     if (!content.empty()) {
       try {
