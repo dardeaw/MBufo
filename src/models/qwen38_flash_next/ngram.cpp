@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <system_error>
 
+#include "src/core/platform/fs.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 
 namespace mbufo::models::qwen38_flash_next {
@@ -112,7 +113,7 @@ std::unique_ptr<NgramTable> NgramTable::Open(
   t->direct_ = platform::FileValid(t->fd_);
   if (!t->direct_) {
     bool direct = false;
-    t->fd_ = platform::ReopenRandomReadFile(file_descriptor, &direct);
+    t->fd_ = platform::ReopenRandomReadFile(file_descriptor, direct);
     t->direct_ = direct && platform::FileValid(t->fd_);
   }
   if (!platform::FileValid(t->fd_)) {

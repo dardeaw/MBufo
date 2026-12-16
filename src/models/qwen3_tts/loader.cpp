@@ -172,8 +172,8 @@ std::vector<MappedRegion> LoadResult::RegionsFor(
   std::vector<MappedRegion> result;
   if (!store)
     return result;
-  const auto page_size = sysconf(_SC_PAGESIZE);
-  if (page_size <= 0 || page_size % 16 != 0)
+  const auto page_size = platform::SystemPageSize();
+  if (page_size == 0 || page_size % 16 != 0)
     throw std::runtime_error("TTS cannot determine mapped weight alignment");
   for (const auto& region : mapped_regions) {
     std::size_t begin = region.size, end = 0;
