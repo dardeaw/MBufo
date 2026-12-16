@@ -42,7 +42,7 @@ bool MirrorTensor(TensorRef& t, std::vector<void*>& owned,
   if (!Check(hipMalloc(&dev, t.size_bytes), error_msg, "weight mirror alloc"))
     return false;
   if (!Check(hipMemcpy(dev, t.data, t.size_bytes, hipMemcpyHostToDevice),
-            error_msg, "weight mirror copy")) {
+             error_msg, "weight mirror copy")) {
     (void)hipFree(dev);
     return false;
   }
@@ -53,7 +53,7 @@ bool MirrorTensor(TensorRef& t, std::vector<void*>& owned,
                                      static_cast<__half*>(dev),
                                      t.size_bytes / 2, nullptr);
     if (!Check(hipStreamSynchronize(nullptr), error_msg,
-              "bf16 upload convert")) {
+               "bf16 upload convert")) {
       return false;
     }
     t.type = core::GgmlType::kF16;
@@ -89,8 +89,7 @@ bool UploadWeights(ModelWeights& w, std::vector<void*>& owned,
     return false;
   for (auto& l : w.layers) {
     if (!M(l.attn_norm) || !M(l.post_attention_norm) || !M(l.ffn_norm) ||
-        !M(l.post_ffn_norm) || !M(l.ffn_gate) || !M(l.ffn_up) ||
-        !M(l.ffn_down))
+        !M(l.post_ffn_norm) || !M(l.ffn_gate) || !M(l.ffn_up) || !M(l.ffn_down))
       return false;
     if (l.is_attention) {
       if (!M(l.wq) || !M(l.wk) || !M(l.wv) || !M(l.wo) || !M(l.attn_gate) ||
@@ -104,26 +103,37 @@ bool UploadWeights(ModelWeights& w, std::vector<void*>& owned,
   return true;
 }
 
-// Shared GEMM shape (llama convention): prefill (n > 8) stages F16
-// activations through DenseF16Gemm/UnquantizedF16Gemm; decode uses the
-// batched GEMV. Writes Y[n, m] = X[n, k] * W[m, k]^T.
+// Shared GEMM shape: decode rides the type-dispatched GemvDecode (F16
+// dense and quantized alike); prefill stages F16 activations once and
+// rides QuantGemmPrefill (F16 unquantized, Q8_0 dense, K-quants
+// dequantized). Falls back to the legacy batched GEMV for shapes the
+// dispatcher refuses. Writes Y[n, m] = X[n, k] * W[m, k]^T.
 void Gemm(const TensorRef& w, const float* x, float* y, std::uint32_t n,
           std::uint32_t m, std::uint32_t k, __half* x16_scratch,
           hipStream_t stream) {
-  if (n <= 8) {
-    core::compute::gemm::GemvBatched(w.device, static_cast<int>(w.type),
-                                     w.RowBytes(), k, x, y, n, m, 0.0F,
-                                     stream);
+  namespace gemm = core::compute::gemm;
+  const void* dev = w.device != nullptr ? w.device : w.data;
+  if (n <= 8 &&
+      gemm::GemvDecode(dev, static_cast<int>(w.type), x, y, n, m, k, nullptr, 0,
+                       stream) == ::mbufo::core::quant::Status::kOk) {
     return;
   }
-  llama::kernels::F32ToF16(x, x16_scratch,
-                           static_cast<std::size_t>(n) * k, stream);
+  if (n <= 8) {
+    gemm::GemvBatched(dev, static_cast<int>(w.type), w.RowBytes(), k, x, y, n,
+                      m, 0.0F, stream);
+    return;
+  }
+  llama::kernels::F32ToF16(x, x16_scratch, static_cast<std::size_t>(n) * k,
+                           stream);
+  if (gemm::QuantGemmPrefill(dev, static_cast<int>(w.type), x16_scratch, y, n,
+                             m, k, nullptr, 0,
+                             stream) == ::mbufo::core::quant::Status::kOk) {
+    return;
+  }
   if (w.type == core::GgmlType::kF16) {
-    core::compute::gemm::UnquantizedF16Gemm(
-        w.device, x16_scratch, y, n, m, k, stream);
+    gemm::UnquantizedF16Gemm(dev, x16_scratch, y, n, m, k, stream);
   } else {
-    core::compute::gemm::DenseF16Gemm(w.device, x16_scratch, y, n, m, k,
-                                      stream);
+    gemm::DenseF16Gemm(dev, x16_scratch, y, n, m, k, stream);
   }
 }
 
@@ -145,33 +155,54 @@ struct Session::Impl {
   float* ffn_act{nullptr};   // [n, I]
   float* ffn_out{nullptr};   // [n, H]
   float* logits{nullptr};    // [vocab]
-  float* img_feats{nullptr}; // device copy of injected image features
-  __half* x16{nullptr};      // [n, max(H, I, vocab-in)] F16 GEMM staging
+  core::compute::gemm::ArgmaxCandidate* argmax_scratch{nullptr};
+  std::int32_t* argmax_out{nullptr};
+  float* img_feats{nullptr};  // device copy of injected image features
+  __half* x16{nullptr};       // [n, max(H, I, vocab-in)] F16 GEMM staging
   std::vector<__half*> kv_k;  // per layer (attention layers only)
   std::vector<__half*> kv_v;
   std::vector<float*> conv_state;  // per layer [K-1, H] (conv layers only)
   std::vector<std::int32_t> history;
-  std::vector<float> pending_feats;               // host copy until Forward
-  std::vector<std::uint32_t> pending_positions;   // absolute positions
+  std::vector<float> pending_feats;              // host copy until Forward
+  std::vector<std::uint32_t> pending_positions;  // absolute positions
   std::uint32_t length{0};
   std::size_t cap_tokens{0};
 
   ~Impl() {
     auto free = [](auto* p) {
-      if (p != nullptr) (void)hipFree(p);
+      if (p != nullptr)
+        (void)hipFree(p);
     };
-    free(hidden); free(normed); free(op_out); free(qbuf); free(kbuf);
-    free(vbuf); free(attn_out); free(gated); free(gatebuf); free(ffn_gate);
-    free(ffn_up); free(ffn_act); free(ffn_out); free(logits);
-    free(img_feats); free(x16);
-    for (auto* p : kv_k) free(p);
-    for (auto* p : kv_v) free(p);
-    for (auto* p : conv_state) free(p);
+    free(hidden);
+    free(normed);
+    free(op_out);
+    free(qbuf);
+    free(kbuf);
+    free(vbuf);
+    free(attn_out);
+    free(gated);
+    free(gatebuf);
+    free(ffn_gate);
+    free(ffn_up);
+    free(ffn_act);
+    free(ffn_out);
+    free(logits);
+    free(argmax_scratch);
+    free(argmax_out);
+    free(img_feats);
+    free(x16);
+    for (auto* p : kv_k)
+      free(p);
+    for (auto* p : kv_v)
+      free(p);
+    for (auto* p : conv_state)
+      free(p);
   }
 
   bool Ensure(const ModelWeights& w, std::uint32_t max_context,
               std::string* error_msg) {
-    if (cap_tokens >= max_context) return true;
+    if (cap_tokens >= max_context)
+      return true;
     const auto& c = w.config;
     const std::size_t n = max_context;
     const std::size_t h = c.hidden_size;
@@ -179,9 +210,9 @@ struct Session::Impl {
     const std::size_t qd = c.num_heads * c.head_dim;
     const std::size_t kvd = c.num_kv_heads * c.head_dim;
     auto alloc = [&](float** p, std::size_t elems) {
-      return Check(hipMalloc(reinterpret_cast<void**>(p),
-                             elems * sizeof(float)),
-                   error_msg, "buffer alloc");
+      return Check(
+          hipMalloc(reinterpret_cast<void**>(p), elems * sizeof(float)),
+          error_msg, "buffer alloc");
     };
     if (!alloc(&hidden, n * h) || !alloc(&normed, n * h) ||
         !alloc(&op_out, n * h) || !alloc(&qbuf, n * qd) ||
@@ -191,10 +222,20 @@ struct Session::Impl {
         !alloc(&ffn_up, n * i) || !alloc(&ffn_act, n * i) ||
         !alloc(&ffn_out, n * h) || !alloc(&logits, c.vocab_size))
       return false;
-    if (!Check(hipMalloc(reinterpret_cast<void**>(&x16),
-                         n * std::max({h, i, static_cast<std::size_t>(c.vocab_size)}) *
-                             sizeof(__half)),
-               error_msg, "buffer alloc"))
+    if (!Check(
+            hipMalloc(
+                reinterpret_cast<void**>(&x16),
+                n * std::max({h, i, static_cast<std::size_t>(c.vocab_size)}) *
+                    sizeof(__half)),
+            error_msg, "buffer alloc"))
+      return false;
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&argmax_scratch),
+                         core::compute::gemm::kArgmaxParts *
+                             sizeof(core::compute::gemm::ArgmaxCandidate)),
+               error_msg, "argmax scratch alloc") ||
+        !Check(hipMalloc(reinterpret_cast<void**>(&argmax_out),
+                         sizeof(std::int32_t)),
+               error_msg, "argmax out alloc"))
       return false;
     kv_k.assign(c.num_layers, nullptr);
     kv_v.assign(c.num_layers, nullptr);
@@ -211,7 +252,8 @@ struct Session::Impl {
       } else if (c.conv_kernel > 1) {
         const std::size_t elems =
             static_cast<std::size_t>(c.conv_kernel - 1) * h;
-        if (!alloc(&conv_state[il], elems)) return false;
+        if (!alloc(&conv_state[il], elems))
+          return false;
         if (!Check(hipMemset(conv_state[il], 0, elems * sizeof(float)),
                    error_msg, "conv state init"))
           return false;
@@ -225,7 +267,9 @@ struct Session::Impl {
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
-Model::~Model() { ReleaseAllDeviceMemory(); }
+Model::~Model() {
+  ReleaseAllDeviceMemory();
+}
 
 void Model::ReleaseAllDeviceMemory() const {
   for (void* p : device_allocations_) {
@@ -257,15 +301,14 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     model_owner->options_.max_context =
         model_owner->weights_->config.context_length;
   }
-  if (!UploadWeights(*model_owner->weights_,
-                     model_owner->device_allocations_, &load_error)) {
+  if (!UploadWeights(*model_owner->weights_, model_owner->device_allocations_,
+                     &load_error)) {
     if (error_msg != nullptr)
       *error_msg = "Failed to mirror LFM3 weights to device: " + load_error;
     return nullptr;
   }
-  auto tokenizer =
-      tokenization::QwenTokenizer::CreateFromGguf(*model_owner->reader_,
-                                                  &load_error);
+  auto tokenizer = tokenization::QwenTokenizer::CreateFromGguf(
+      *model_owner->reader_, &load_error);
   if (tokenizer == nullptr) {
     if (error_msg != nullptr)
       *error_msg = "Failed to create LFM3 tokenizer: " + load_error;
@@ -313,7 +356,9 @@ std::uint32_t Model::VocabSize() const noexcept {
   return weights_->config.vocab_size;
 }
 
-std::string Model::ModelName() const { return "lfm3"; }
+std::string Model::ModelName() const {
+  return "lfm3";
+}
 
 std::size_t Model::ResidentBytes() const noexcept {
   std::size_t total = 0;
@@ -322,13 +367,26 @@ std::size_t Model::ResidentBytes() const noexcept {
   add(weights_->output_norm);
   add(weights_->output);
   for (const auto& l : weights_->layers) {
-    add(l.attn_norm); add(l.post_attention_norm); add(l.ffn_norm);
-    add(l.post_ffn_norm); add(l.ffn_gate); add(l.ffn_up); add(l.ffn_down);
-    add(l.wq); add(l.wk); add(l.wv); add(l.wo); add(l.attn_gate);
-    add(l.attn_q_norm); add(l.attn_k_norm);
-    add(l.ssm_in); add(l.ssm_conv1d); add(l.ssm_out);
+    add(l.attn_norm);
+    add(l.post_attention_norm);
+    add(l.ffn_norm);
+    add(l.post_ffn_norm);
+    add(l.ffn_gate);
+    add(l.ffn_up);
+    add(l.ffn_down);
+    add(l.wq);
+    add(l.wk);
+    add(l.wv);
+    add(l.wo);
+    add(l.attn_gate);
+    add(l.attn_q_norm);
+    add(l.attn_k_norm);
+    add(l.ssm_in);
+    add(l.ssm_conv1d);
+    add(l.ssm_out);
   }
-  if (vision_) total += vision_->ResidentBytes();
+  if (vision_)
+    total += vision_->ResidentBytes();
   return total;
 }
 
@@ -353,11 +411,12 @@ Session::Session(std::shared_ptr<Model> model, std::string* error_msg)
 Session::~Session() = default;
 
 std::unique_ptr<Session> Model::CreateSession(std::string* error_msg) {
-  auto session = std::unique_ptr<Session>(
-      new Session(shared_from_this(), error_msg));
+  auto session =
+      std::unique_ptr<Session>(new Session(shared_from_this(), error_msg));
   std::string error;
   if (!session->impl_->Ensure(*weights_, options_.max_context, &error)) {
-    if (error_msg != nullptr) *error_msg = error;
+    if (error_msg != nullptr)
+      *error_msg = error;
     return nullptr;
   }
   return session;
@@ -373,7 +432,7 @@ void Session::SetImageFeatures(std::vector<float> features,
 // `ids` are device token ids (already uploaded by the caller) or nullptr
 // when hidden states were prefilled by image injection.
 bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
-                     std::uint32_t start_pos, std::string* error_msg) {
+                          std::uint32_t start_pos, std::string* error_msg) {
   auto& impl = *impl_;
   auto& model = *model_;
   const auto& w = *model.weights_;
@@ -413,11 +472,11 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
     // counts are small (<= ~1024) and this runs once per request.)
     for (std::uint32_t r = 0; r < rows; ++r) {
       const std::uint32_t pos = impl.pending_positions[r];
-      if (pos < start_pos || pos >= start_pos + n) continue;
+      if (pos < start_pos || pos >= start_pos + n)
+        continue;
       if (!Check(hipMemcpy(impl.hidden +
                                static_cast<std::size_t>(pos - start_pos) * H,
-                           impl.img_feats +
-                               static_cast<std::size_t>(r) * H,
+                           impl.img_feats + static_cast<std::size_t>(r) * H,
                            H * sizeof(float), hipMemcpyDeviceToDevice),
                  error_msg, "image feats inject"))
         return false;
@@ -433,35 +492,41 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const auto& l = w.layers[il];
     // --- operator block (sandwich norm) ---
-    llama::kernels::RmsNorm(impl.hidden, static_cast<const float*>(l.attn_norm.device),
+    llama::kernels::RmsNorm(impl.hidden,
+                            static_cast<const float*>(l.attn_norm.device),
                             impl.normed, n, H, c.rms_eps, stream);
     float* opnorm = impl.normed;
     if (l.is_attention) {
       Gemm(l.wq, opnorm, impl.qbuf, n, QD, H, impl.x16, stream);
       Gemm(l.wk, opnorm, impl.kbuf, n, KVD, H, impl.x16, stream);
       Gemm(l.wv, opnorm, impl.vbuf, n, KVD, H, impl.x16, stream);
-      kernels::HeadRmsNorm(impl.qbuf, static_cast<const float*>(l.attn_q_norm.device),
-                           impl.qbuf, n, c.num_heads, c.head_dim, c.rms_eps, stream);
-      kernels::HeadRmsNorm(impl.kbuf, static_cast<const float*>(l.attn_k_norm.device),
-                           impl.kbuf, n, c.num_kv_heads, c.head_dim, c.rms_eps, stream);
+      kernels::HeadRmsNorm(
+          impl.qbuf, static_cast<const float*>(l.attn_q_norm.device), impl.qbuf,
+          n, c.num_heads, c.head_dim, c.rms_eps, stream);
+      kernels::HeadRmsNorm(
+          impl.kbuf, static_cast<const float*>(l.attn_k_norm.device), impl.kbuf,
+          n, c.num_kv_heads, c.head_dim, c.rms_eps, stream);
       const bool sliding = l.is_sliding;
       const std::uint32_t rot_dim =
           sliding ? c.head_dim
-                  : static_cast<std::uint32_t>(
-                        static_cast<float>(c.head_dim) * c.rope_partial_full) &
+                  : static_cast<std::uint32_t>(static_cast<float>(c.head_dim) *
+                                               c.rope_partial_full) &
                         ~1u;
       const float theta = sliding ? c.rope_theta_sliding : c.rope_theta_full;
       kernels::RopeZeroTail(impl.qbuf, n, c.num_heads, c.head_dim, rot_dim,
                             start_pos, theta, stream);
       kernels::RopeZeroTail(impl.kbuf, n, c.num_kv_heads, c.head_dim, rot_dim,
                             start_pos, theta, stream);
-      llama::kernels::StoreKvF16(impl.kbuf, impl.kv_k[il], n, KVD, start_pos, stream);
-      llama::kernels::StoreKvF16(impl.vbuf, impl.kv_v[il], n, KVD, start_pos, stream);
+      llama::kernels::StoreKvF16(impl.kbuf, impl.kv_k[il], n, KVD, start_pos,
+                                 stream);
+      llama::kernels::StoreKvF16(impl.vbuf, impl.kv_v[il], n, KVD, start_pos,
+                                 stream);
       kernels::AttentionF16Window(
           impl.qbuf, impl.kv_k[il], impl.kv_v[il], impl.attn_out, n, start_pos,
           c.num_heads, c.num_kv_heads, c.head_dim,
           sliding ? c.sliding_window : 0u, score_scale, stream);
-      Gemm(l.attn_gate, opnorm, impl.gatebuf, n, c.num_heads, H, impl.x16, stream);
+      Gemm(l.attn_gate, opnorm, impl.gatebuf, n, c.num_heads, H, impl.x16,
+           stream);
       kernels::SigmoidGate(impl.attn_out, impl.gatebuf, impl.attn_out, n,
                            c.num_heads, c.head_dim, stream);
       Gemm(l.wo, impl.attn_out, impl.op_out, n, H, QD, impl.x16, stream);
@@ -477,7 +542,8 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
         kernels::GatedConvDecode(bct, conv_w, impl.gated, impl.conv_state[il],
                                  H, c.conv_kernel, stream);
       } else {
-        float* st = (start_pos == 0) ? impl.conv_state[il] : impl.conv_state[il];
+        float* st =
+            (start_pos == 0) ? impl.conv_state[il] : impl.conv_state[il];
         // Prefill reads history from state only through the save kernel at
         // the end; positions before the span have no B*x rows in bct, so a
         // nonzero start_pos prefill (extension) must go through decode
@@ -489,14 +555,16 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
       Gemm(l.ssm_out, impl.gated, impl.op_out, n, H, H, impl.x16, stream);
     }
     if (c.sandwich_norm) {
-      llama::kernels::RmsNorm(impl.op_out, static_cast<const float*>(l.post_attention_norm.device),
-                              impl.op_out, n, H, c.rms_eps, stream);
+      llama::kernels::RmsNorm(
+          impl.op_out, static_cast<const float*>(l.post_attention_norm.device),
+          impl.op_out, n, H, c.rms_eps, stream);
     }
     llama::kernels::ResidualAdd(impl.op_out, impl.hidden,
                                 static_cast<std::size_t>(n) * H, stream);
 
     // --- FFN block (sandwich norm) ---
-    llama::kernels::RmsNorm(impl.hidden, static_cast<const float*>(l.ffn_norm.device),
+    llama::kernels::RmsNorm(impl.hidden,
+                            static_cast<const float*>(l.ffn_norm.device),
                             impl.normed, n, H, c.rms_eps, stream);
     Gemm(l.ffn_gate, impl.normed, impl.ffn_gate, n, I, H, impl.x16, stream);
     Gemm(l.ffn_up, impl.normed, impl.ffn_up, n, I, H, impl.x16, stream);
@@ -504,7 +572,8 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
                             static_cast<std::size_t>(n) * I, stream);
     Gemm(l.ffn_down, impl.ffn_act, impl.ffn_out, n, H, I, impl.x16, stream);
     if (c.sandwich_norm) {
-      llama::kernels::RmsNorm(impl.ffn_out, static_cast<const float*>(l.post_ffn_norm.device),
+      llama::kernels::RmsNorm(impl.ffn_out,
+                              static_cast<const float*>(l.post_ffn_norm.device),
                               impl.ffn_out, n, H, c.rms_eps, stream);
     }
     llama::kernels::ResidualAdd(impl.ffn_out, impl.hidden,
@@ -515,18 +584,21 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
   llama::kernels::RmsNorm(impl.hidden + static_cast<std::size_t>(n - 1) * H,
                           static_cast<const float*>(w.output_norm.device),
                           impl.normed, 1, H, c.rms_eps, stream);
-  Gemm(w.output, impl.normed, impl.logits, 1, c.vocab_size, H, impl.x16, stream);
+  Gemm(w.output, impl.normed, impl.logits, 1, c.vocab_size, H, impl.x16,
+       stream);
   return Check(hipGetLastError(), error_msg, "lfm3 forward");
 }
 
 bool Session::Sync(std::span<const std::int32_t> prompt,
                    std::string* error_msg) {
   if (prompt.empty()) {
-    if (error_msg != nullptr) *error_msg = "lfm3 Sync: empty prompt";
+    if (error_msg != nullptr)
+      *error_msg = "lfm3 Sync: empty prompt";
     return false;
   }
   if (prompt.size() > model_->options_.max_context) {
-    if (error_msg != nullptr) *error_msg = "lfm3 Sync: prompt exceeds context";
+    if (error_msg != nullptr)
+      *error_msg = "lfm3 Sync: prompt exceeds context";
     return false;
   }
   auto& impl = *impl_;
@@ -536,8 +608,10 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
          impl.history[common] == prompt[common]) {
     ++common;
   }
-  const bool identical = common == prompt.size() && common == impl.history.size();
-  if (identical) return true;
+  const bool identical =
+      common == prompt.size() && common == impl.history.size();
+  if (identical)
+    return true;
 
   std::uint32_t start_pos = 0;
   std::span<const std::int32_t> span = prompt;
@@ -585,16 +659,16 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   bool ok = true;
   if (extension) {
     for (std::size_t off = 0; off < span.size() && ok; ++off) {
-      ok = ForwardSpan( d_ids + off, 1,
-                       start_pos + static_cast<std::uint32_t>(off),
-                       error_msg);
+      ok = ForwardSpan(d_ids + off, 1,
+                       start_pos + static_cast<std::uint32_t>(off), error_msg);
     }
   } else {
-    ok = ForwardSpan( d_ids, static_cast<std::uint32_t>(span.size()), 0,
+    ok = ForwardSpan(d_ids, static_cast<std::uint32_t>(span.size()), 0,
                      error_msg);
   }
   (void)hipFree(d_ids);
-  if (!ok) return false;
+  if (!ok)
+    return false;
 
   impl.history.assign(prompt.begin(), prompt.end());
   impl.length = static_cast<std::uint32_t>(prompt.size());
@@ -604,7 +678,8 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
 bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
   auto& impl = *impl_;
   if (impl.length >= model_->options_.max_context) {
-    if (error_msg != nullptr) *error_msg = "lfm3 Evaluate: context full";
+    if (error_msg != nullptr)
+      *error_msg = "lfm3 Evaluate: context full";
     return false;
   }
   std::int32_t* d_id = nullptr;
@@ -612,9 +687,10 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
              error_msg, "ids alloc"))
     return false;
   (void)hipMemcpy(d_id, &token, sizeof(token), hipMemcpyHostToDevice);
-  const bool ok = ForwardSpan( d_id, 1, impl.length, error_msg);
+  const bool ok = ForwardSpan(d_id, 1, impl.length, error_msg);
   (void)hipFree(d_id);
-  if (!ok) return false;
+  if (!ok)
+    return false;
   impl.history.push_back(token);
   impl.length += 1;
   return true;
@@ -622,10 +698,12 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
 
 bool Session::Forward(std::span<const std::int32_t> tokens,
                       std::uint32_t start_pos, std::string* error_msg) {
-  if (tokens.empty()) return true;
+  if (tokens.empty())
+    return true;
   auto& impl = *impl_;
   if (start_pos + tokens.size() > model_->options_.max_context) {
-    if (error_msg != nullptr) *error_msg = "lfm3 Forward: exceeds context";
+    if (error_msg != nullptr)
+      *error_msg = "lfm3 Forward: exceeds context";
     return false;
   }
   std::int32_t* d_ids = nullptr;
@@ -635,10 +713,11 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
     return false;
   (void)hipMemcpy(d_ids, tokens.data(), tokens.size() * sizeof(std::int32_t),
                   hipMemcpyHostToDevice);
-  const bool ok = ForwardSpan( d_ids, static_cast<std::uint32_t>(tokens.size()),
+  const bool ok = ForwardSpan(d_ids, static_cast<std::uint32_t>(tokens.size()),
                               start_pos, error_msg);
   (void)hipFree(d_ids);
-  if (!ok) return false;
+  if (!ok)
+    return false;
   // Forward is a span evaluation starting at start_pos; model the committed
   // suffix for the next Sync classification.
   if (start_pos + tokens.size() > impl.history.size()) {
@@ -657,18 +736,17 @@ std::span<const float> Session::Logits() const noexcept {
   return {impl.logits, model_->weights_->config.vocab_size};
 }
 
-std::uint32_t Session::Length() const noexcept { return impl_->length; }
+std::uint32_t Session::Length() const noexcept {
+  return impl_->length;
+}
 
 std::int32_t Session::SampleGreedy() {
-  const auto& c = model_->weights_->config;
-  std::vector<float> host(c.vocab_size);
-  (void)hipMemcpy(host.data(), impl_->logits, c.vocab_size * sizeof(float),
-                  hipMemcpyDeviceToHost);
-  std::int32_t best = 0;
-  for (std::uint32_t i = 1; i < c.vocab_size; ++i) {
-    if (host[i] > host[best]) best = static_cast<std::int32_t>(i);
-  }
-  return best;
+  auto& impl = *impl_;
+  core::compute::gemm::Argmax(impl.logits, impl.argmax_scratch, impl.argmax_out,
+                              1, model_->weights_->config.vocab_size, nullptr);
+  std::int32_t tok = -1;
+  (void)hipMemcpy(&tok, impl.argmax_out, sizeof(tok), hipMemcpyDeviceToHost);
+  return tok;
 }
 
 // ---------------------------------------------------------------------------
@@ -687,8 +765,8 @@ struct SnapHeader {
 
 std::size_t Session::SnapshotPayloadBytes() const {
   const auto& c = model_->weights_->config;
-  std::size_t bytes = sizeof(SnapHeader) +
-                      impl_->history.size() * sizeof(std::int32_t);
+  std::size_t bytes =
+      sizeof(SnapHeader) + impl_->history.size() * sizeof(std::int32_t);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
       bytes += 2ull * impl_->length * c.num_kv_heads * c.head_dim *
@@ -706,12 +784,16 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> dst,
                             std::string* error_msg) const {
   const auto& c = model_->weights_->config;
   if (dst.size() != SnapshotPayloadBytes()) {
-    if (error_msg != nullptr) *error_msg = "lfm3 snapshot size mismatch";
+    if (error_msg != nullptr)
+      *error_msg = "lfm3 snapshot size mismatch";
     return false;
   }
   std::uint8_t* p = dst.data();
-  SnapHeader h{impl_->length, c.num_layers, model_->options_.max_context,
-               c.hidden_size, c.num_kv_heads * c.head_dim,
+  SnapHeader h{impl_->length,
+               c.num_layers,
+               model_->options_.max_context,
+               c.hidden_size,
+               c.num_kv_heads * c.head_dim,
                c.conv_kernel > 0 ? c.conv_kernel - 1 : 0};
   std::memcpy(p, &h, sizeof(h));
   p += sizeof(h);
@@ -719,24 +801,26 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> dst,
               impl_->history.size() * sizeof(std::int32_t));
   p += impl_->history.size() * sizeof(std::int32_t);
   auto copy_out = [&](const void* src, std::size_t bytes) {
-    if (bytes == 0) return true;
-    return Check(hipMemcpy(p, src, bytes, hipMemcpyDeviceToHost),
-                 error_msg, "snapshot copy");
+    if (bytes == 0)
+      return true;
+    return Check(hipMemcpy(p, src, bytes, hipMemcpyDeviceToHost), error_msg,
+                 "snapshot copy");
   };
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
-      const std::size_t bytes =
-          static_cast<std::size_t>(impl_->length) * c.num_kv_heads *
-          c.head_dim * sizeof(std::uint16_t);
-      if (!copy_out(impl_->kv_k[il], bytes) || !copy_out(impl_->kv_v[il], bytes))
+      const std::size_t bytes = static_cast<std::size_t>(impl_->length) *
+                                c.num_kv_heads * c.head_dim *
+                                sizeof(std::uint16_t);
+      if (!copy_out(impl_->kv_k[il], bytes) ||
+          !copy_out(impl_->kv_v[il], bytes))
         return false;
       p += 2 * bytes;
     }
     if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {
-      const std::size_t bytes =
-          static_cast<std::size_t>(c.conv_kernel - 1) * c.hidden_size *
-          sizeof(float);
-      if (!copy_out(impl_->conv_state[il], bytes)) return false;
+      const std::size_t bytes = static_cast<std::size_t>(c.conv_kernel - 1) *
+                                c.hidden_size * sizeof(float);
+      if (!copy_out(impl_->conv_state[il], bytes))
+        return false;
       p += bytes;
     }
   }
@@ -747,7 +831,8 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
                                  std::string* error_msg) {
   const auto& c = model_->weights_->config;
   if (payload.size() != SnapshotPayloadBytes()) {
-    if (error_msg != nullptr) *error_msg = "lfm3 snapshot size mismatch";
+    if (error_msg != nullptr)
+      *error_msg = "lfm3 snapshot size mismatch";
     return false;
   }
   const std::uint8_t* p = payload.data();
@@ -756,7 +841,8 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
   p += sizeof(h);
   if (h.layers != c.num_layers || h.hidden != c.hidden_size ||
       h.kvdim != c.num_kv_heads * c.head_dim || h.length > impl_->cap_tokens) {
-    if (error_msg != nullptr) *error_msg = "lfm3 snapshot header mismatch";
+    if (error_msg != nullptr)
+      *error_msg = "lfm3 snapshot header mismatch";
     return false;
   }
   impl_->history.assign(reinterpret_cast<const std::int32_t*>(p),
@@ -764,24 +850,25 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
   p += h.length * sizeof(std::int32_t);
   impl_->length = h.length;
   auto copy_in = [&](void* dst, std::size_t bytes) {
-    if (bytes == 0) return true;
-    return Check(hipMemcpy(dst, p, bytes, hipMemcpyHostToDevice),
-                 error_msg, "snapshot restore");
+    if (bytes == 0)
+      return true;
+    return Check(hipMemcpy(dst, p, bytes, hipMemcpyHostToDevice), error_msg,
+                 "snapshot restore");
   };
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
-      const std::size_t bytes =
-          static_cast<std::size_t>(impl_->length) * c.num_kv_heads *
-          c.head_dim * sizeof(std::uint16_t);
+      const std::size_t bytes = static_cast<std::size_t>(impl_->length) *
+                                c.num_kv_heads * c.head_dim *
+                                sizeof(std::uint16_t);
       if (!copy_in(impl_->kv_k[il], bytes) || !copy_in(impl_->kv_v[il], bytes))
         return false;
       p += 2 * bytes;
     }
     if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {
-      const std::size_t bytes =
-          static_cast<std::size_t>(c.conv_kernel - 1) * c.hidden_size *
-          sizeof(float);
-      if (!copy_in(impl_->conv_state[il], bytes)) return false;
+      const std::size_t bytes = static_cast<std::size_t>(c.conv_kernel - 1) *
+                                c.hidden_size * sizeof(float);
+      if (!copy_in(impl_->conv_state[il], bytes))
+        return false;
       p += bytes;
     }
   }
@@ -799,7 +886,8 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
   }
   auto snapshot = std::unique_ptr<SessionSnapshot>(new SessionSnapshot());
   snapshot->payload_.resize(total);
-  if (!WriteSnapshot(snapshot->payload_, error_msg)) return nullptr;
+  if (!WriteSnapshot(snapshot->payload_, error_msg))
+    return nullptr;
   snapshot->length_ = impl_->length;
   return snapshot;
 }

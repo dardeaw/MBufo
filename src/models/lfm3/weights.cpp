@@ -46,6 +46,11 @@ struct Binder {
     case core::GgmlType::kF32:
     case core::GgmlType::kF16:
     case core::GgmlType::kBF16:
+    case core::GgmlType::kQ8_0:
+    case core::GgmlType::kQ4_0:
+    case core::GgmlType::kQ4_K:
+    case core::GgmlType::kQ5_K:
+    case core::GgmlType::kQ6_K:
       return true;
     default:
       return false;
@@ -61,6 +66,16 @@ std::size_t TensorRef::RowBytes() const noexcept {
     case core::GgmlType::kF16:
     case core::GgmlType::kBF16:
       return static_cast<std::size_t>(cols) * 2;
+    case core::GgmlType::kQ8_0:
+      return cols % 32 == 0 ? static_cast<std::size_t>(cols / 32) * 34 : 0;
+    case core::GgmlType::kQ4_0:
+      return cols % 32 == 0 ? static_cast<std::size_t>(cols / 32) * 18 : 0;
+    case core::GgmlType::kQ4_K:
+      return cols % 256 == 0 ? static_cast<std::size_t>(cols / 256) * 144 : 0;
+    case core::GgmlType::kQ5_K:
+      return cols % 256 == 0 ? static_cast<std::size_t>(cols / 256) * 176 : 0;
+    case core::GgmlType::kQ6_K:
+      return cols % 256 == 0 ? static_cast<std::size_t>(cols / 256) * 210 : 0;
     default:
       return 0;
   }
@@ -113,11 +128,13 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
       l.attn_k_norm = b.Get(p + "attn_k_norm.weight", config->head_dim);
     } else {
       l.ssm_in = b.Get(p + "ssm_in.weight", hidden, 3 * hidden);
-      l.ssm_conv1d = b.Get(p + "ssm_conv1d.weight", hidden, config->conv_kernel);
+      l.ssm_conv1d =
+          b.Get(p + "ssm_conv1d.weight", hidden, config->conv_kernel);
       l.ssm_out = b.Get(p + "ssm_out.weight", hidden, hidden);
     }
 
-    l.ffn_gate = b.Get(p + "ffn_gate.weight", hidden, config->intermediate_size);
+    l.ffn_gate =
+        b.Get(p + "ffn_gate.weight", hidden, config->intermediate_size);
     l.ffn_up = b.Get(p + "ffn_up.weight", hidden, config->intermediate_size);
     l.ffn_down =
         b.Get(p + "ffn_down.weight", config->intermediate_size, hidden);
