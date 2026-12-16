@@ -3,6 +3,9 @@
 Status: in development on branch `feat/windows-npu-hrx`. Goal: one MBufo
 codebase that builds and runs on Linux (existing, unchanged) and on Windows
 (NPU-only, `ENGINE_ENABLE_HIP=OFF`), with the same model/engine code on both.
+Milestones 1-2 are done (kernel compat probe green, platform leaves build
+and smoke-test clean on Windows); milestones 3-4 (first model, full serve)
+remain.
 
 ## Decision: B (keep the HRX backend) over D (switch to XRT)
 
@@ -63,8 +66,8 @@ Windows semantics: volume serial/file index in `fs.hpp`, `HANDLE`-based
 | `os_info` | `os_info.cpp` (internal `_WIN32` branches) | present |
 | `shutdown_signal` | `shutdown_signal.cpp` (internal `_WIN32` branches) | present |
 | `prefault.hpp` | header dual-platform (SEH touch on Windows) | present |
-| `fs` | `fs_posix.cpp` | **`fs_windows.cpp` to write** |
-| `pages` | `pages_posix.cpp` | **`pages_windows.cpp` to write** |
+| `fs` | `fs_posix.cpp` | `fs_windows.cpp` (adapted from upstream, MIT) |
+| `pages` | `pages_posix.cpp` | `pages_windows.cpp` (adapted from upstream, MIT) |
 
 Remaining non-leaf POSIX surface is patterned and small: direct `mmap` in a
 few loaders (`gguf_reader.cpp`, safetensors loaders go through
@@ -82,10 +85,24 @@ per-file forks.
    the IRON designs in `src/core/compute/npu/assets/` must be recompiled
    for the Windows target (FastFlow SDK compiler wheel provides the
    toolchain on Windows).
+   **Verdict (2026-12-16): PASS.** `add_bf16_262144`, `colsum_c8_bf16`,
+   `argmax_bf16_152064`, `gelu_bf16_262144`, `overlay_q8/ovl` and
+   `flash_c128_h16_p1024` all `LOAD_OK` through Windows `hrx.dll` on
+   Krackan; `add_bf16_262144` dispatches bit-exact over all 262144
+   elements (~126 us per sync dispatch at default powermode). No IRON
+   recompilation needed. (Probe contract note: retain the executable
+   before each `hrx::run`, exactly as `HrxSession::RunKernelSync` does —
+   the run destructor releases its reference.)
 2. **Build skeleton**: CMake gate accepts Windows x86-64; WIN32 defines;
    `fs_windows.cpp`/`pages_windows.cpp`; NPU block links `hrx.lib` (no
    rpath; `hrx.dll` staged beside executables); digest feature-detect.
    Linux build untouched and re-verified on .55 after each step.
+   **Done (2026-12-16):** `MBUFO_PLATFORM_ONLY` builds `mbufo_platform` +
+   `tests/platform/platform_smoke.cpp`; 17/17 checks pass on Windows
+   (MinGW g++ bring-up toolchain; MSVC Build Tools install to be retried
+   with a long timeout — first attempts died on a 30 s tool timeout and a
+   winget 0x8A15002E). One portability fix landed in `mapped_file.cpp`
+   (`isatty` spelling under MinGW vs MSVC `_isatty`).
 3. **First model**: smallest NPU model runtime + a CLI/test driver builds
    and runs on Windows (target: bge-m3 embedding or the op-graph test
    drivers under `tools/bench/`).

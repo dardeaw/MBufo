@@ -42,6 +42,46 @@ if (MBUFO_CCACHE_PROGRAM)
 else()
   message(STATUS "mbufo: ccache not found, compiling without a launcher")
 endif()
+
+# Platform leaves: mapped files, fs and page management. *_posix.cpp on
+# Linux, *_windows.cpp on Windows (docs/WINDOWS_NPU_PORT.md). Always built
+# (not HIP-gated) so Windows NPU-only builds link the same leaves; the HIP
+# memory library links this instead of compiling its own copies.
+if (WIN32)
+  set(MBUFO_PLATFORM_FS_SRC src/core/platform/fs_windows.cpp)
+  set(MBUFO_PLATFORM_PAGES_SRC src/core/platform/pages_windows.cpp)
+else()
+  set(MBUFO_PLATFORM_FS_SRC src/core/platform/fs_posix.cpp)
+  set(MBUFO_PLATFORM_PAGES_SRC src/core/platform/pages_posix.cpp)
+endif()
+add_library(mbufo_platform STATIC
+  src/core/platform/mapped_file.cpp
+  ${MBUFO_PLATFORM_FS_SRC}
+  ${MBUFO_PLATFORM_PAGES_SRC})
+target_include_directories(mbufo_platform PUBLIC ${PROJECT_SOURCE_DIR})
+if (BUILD_TESTING)
+  target_compile_options(mbufo_platform PRIVATE
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>)
+endif()
+
+# Windows bring-up builds only the platform leaves and their smoke test
+# before the full tree is ported (mirrors upstream gufo's
+# GUFO_PLATFORM_ONLY). Configure with -DMBUFO_PLATFORM_ONLY=ON.
+option(MBUFO_PLATFORM_ONLY
+  "Build only the platform leaves and their smoke test" OFF)
+if (MBUFO_PLATFORM_ONLY)
+  find_package(Threads REQUIRED)
+  if (BUILD_TESTING)
+    include(CTest)
+    add_executable(mbufo_platform_smoke
+      tests/platform/platform_smoke.cpp)
+    target_link_libraries(mbufo_platform_smoke PRIVATE
+      mbufo_platform Threads::Threads)
+    add_test(NAME mbufo_platform_smoke COMMAND mbufo_platform_smoke)
+  endif()
+  return()
+endif()
+
 find_package(ICU REQUIRED COMPONENTS uc i18n)
 find_package(Threads REQUIRED)
 find_package(CURL REQUIRED)
@@ -125,27 +165,6 @@ endif()
 
 add_subdirectory(src/cache)
 add_subdirectory(src/mem)
-
-# Platform leaves: mapped files, fs and page management. *_posix.cpp on
-# Linux, *_windows.cpp on Windows (docs/WINDOWS_NPU_PORT.md). Always built
-# (not HIP-gated) so Windows NPU-only builds link the same leaves; the HIP
-# memory library below links this instead of compiling its own copies.
-if (WIN32)
-  set(MBUFO_PLATFORM_FS_SRC src/core/platform/fs_windows.cpp)
-  set(MBUFO_PLATFORM_PAGES_SRC src/core/platform/pages_windows.cpp)
-else()
-  set(MBUFO_PLATFORM_FS_SRC src/core/platform/fs_posix.cpp)
-  set(MBUFO_PLATFORM_PAGES_SRC src/core/platform/pages_posix.cpp)
-endif()
-add_library(mbufo_platform STATIC
-  src/core/platform/mapped_file.cpp
-  ${MBUFO_PLATFORM_FS_SRC}
-  ${MBUFO_PLATFORM_PAGES_SRC})
-target_include_directories(mbufo_platform PUBLIC ${PROJECT_SOURCE_DIR})
-if (BUILD_TESTING)
-  target_compile_options(mbufo_platform PRIVATE
-    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>)
-endif()
 
 if (ENGINE_ENABLE_HIP)
   add_library(mbufo_hip_host STATIC src/core/hip/host_allocations.cpp)

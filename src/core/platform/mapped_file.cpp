@@ -8,6 +8,11 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#if defined(__MINGW32__)
+#include <unistd.h>  // MinGW spelling of isatty(); MSVC uses _isatty in <io.h>.
+#else
+#include <io.h>
+#endif
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -522,7 +527,7 @@ PlatformFile ReopenCachedRandomReadFile(PlatformFile file) noexcept {
 }
 
 bool StderrIsTerminal() noexcept {
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(__MINGW32__)
   return ::_isatty(2) != 0;
 #else
   return ::isatty(2) != 0;
