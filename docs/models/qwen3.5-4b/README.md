@@ -29,3 +29,21 @@ root. The generated graph bundle lives in the graph-ref root (`qwen35_4b`).
 | --- | --- |
 | Chart smoke (640×420 「各組得分」) | Title and all four values (28/10/83/75) read correctly |
 | Existing NPU tests | `npu_core_test`, `npu_servable_contract_test` green |
+
+## GPU (HIP) path
+
+The same model also serves images on the GPU runner: text =
+`Qwen3.5-4B-Q4_K_M.gguf`, vision = `mmproj-Qwen3.5-4B-BF16.gguf` (generated
+with llama.cpp's `convert_hf_to_gguf.py --mmproj --outtype bf16` from the HF
+checkpoint; 24 blocks, hidden 1024, merger to 2560, no DeepStack). The shared
+`models::qwen::vision::Encoder` validates the mmproj against a two-entry
+whitelist (Qwen3.8 27L/1152 and Qwen3.5 24L/1024) and templatizes its kernels
+per architecture; inference selects the encoder by `qwen35.embedding_length`.
+
+```sh
+mbufo serve llm --model Qwen3.5-4B-Q4_K_M.gguf \
+  --mmproj mmproj-Qwen3.5-4B-BF16.gguf --host 127.0.0.1 --port 8741
+```
+
+Verified: chart smoke through `/v1/chat/completions` reads the title and all
+four values (28/83/10/75); Qwen3.8-27B GPU vision regression smoke passes.
