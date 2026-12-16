@@ -735,7 +735,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/gemma4_runner.cpp)
   target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_yue2_hip)
 endif()
-target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr)
+target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr mbufo_yue2)
 
 add_custom_target(mbufo-server ALL
   COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:mbufo> ${CMAKE_CURRENT_BINARY_DIR}/mbufo-server

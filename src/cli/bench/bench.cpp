@@ -1203,6 +1203,7 @@ bool ResolveFlashNextBenchYarn(
       static_cast<std::uint32_t>(context), native, options.enable_yarn, scaling,
       error);
 }
+#endif  // ENGINE_ENABLE_HIP (FlashNext bench helpers)
 
 void PrintBenchHelp(std::string_view program_name) {
   BenchOptions opt;
@@ -1291,7 +1292,7 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
   return opt;
 }
 
-
+#if defined(ENGINE_ENABLE_HIP)
 namespace {
 bool IsGemma4(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture") == "gemma4";
