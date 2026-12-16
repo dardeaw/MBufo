@@ -165,8 +165,17 @@ message(STATUS "mbufo: target chip ${MBUFO_TARGET_CHIP_RESOLVED} on ${CMAKE_SYST
 
 # CPU-only builds exist for host checks; production targets gfx1151 only.
 option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ${_mbufo_default_hip})
+# Experimental Windows HIP (gfx1103 Kraken / gfx1150 Strix Point / gfx1151
+# Halo via a TheRock dist in HIP_PATH): the kernels target gfx1150/gfx1151
+# code paths, so gfx1103 is validation-in-progress, not production. The
+# supported Windows configuration remains NPU-only (HIP off).
+option(MBUFO_WINDOWS_HIP_EXPERIMENTAL
+  "Allow experimental HIP builds on Windows (TheRock dist required)" OFF)
+if (WIN32 AND ENGINE_ENABLE_HIP AND NOT MBUFO_WINDOWS_HIP_EXPERIMENTAL)
+  message(FATAL_ERROR "Windows builds are NPU-only unless the experimental HIP path is enabled: configure with -DENGINE_ENABLE_HIP=OFF, or -DMBUFO_WINDOWS_HIP_EXPERIMENTAL=ON with a TheRock dist in HIP_PATH (see docs/WINDOWS_NPU_PORT.md)")
+endif()
 if (WIN32 AND ENGINE_ENABLE_HIP)
-  message(FATAL_ERROR "Windows builds are NPU-only for now (no HIP backend on Windows): configure with -DENGINE_ENABLE_HIP=OFF (see docs/WINDOWS_NPU_PORT.md)")
+  message(STATUS "mbufo: EXPERIMENTAL Windows HIP build (arch ${CMAKE_HIP_ARCHITECTURES})")
 endif()
 set(CMAKE_HIP_ARCHITECTURES ${_mbufo_default_hip_arch} CACHE STRING "HIP architecture")
 # gfx1150 (Strix Point) kernels share the gfx1151 code paths behind
