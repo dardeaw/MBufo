@@ -140,7 +140,7 @@ bool ParseTools(const json::Value* tools,
 bool RepeatedHistoryDedupEnabled();
 void CollapseConsecutiveRepeatedHistory(
     std::vector<tokenization::ChatMessage>* messages,
-    bool* tail_loop_detected = nullptr);
+    std::size_t* tail_repeat_count = nullptr);
 std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                                          TextGenerationBackend& backend,
                                          ParsedChatRequest* output);

@@ -276,9 +276,10 @@ void AppendMessageSignature(const tokenization::ChatMessage& message,
 
 void CollapseConsecutiveRepeatedHistory(
     std::vector<tokenization::ChatMessage>* messages,
-    bool* tail_loop_detected) {
-  if (tail_loop_detected != nullptr)
-    *tail_loop_detected = false;
+    std::size_t* tail_repeat_count) {
+  if (tail_repeat_count != nullptr)
+    *tail_repeat_count = 0;
+  std::size_t max_tail_repeats = 0;
   auto& history = *messages;
   if (history.size() < 2)
     return;
@@ -331,8 +332,8 @@ void CollapseConsecutiveRepeatedHistory(
     }
     if (end - begin >= 2) {
       const bool at_end = end == units.size();
-      if (at_end && tail_loop_detected != nullptr)
-        *tail_loop_detected = true;
+      if (at_end)
+        max_tail_repeats = std::max(max_tail_repeats, end - begin);
       const std::size_t removed =
           at_end ? (end - begin - 2) : (end - begin - 1);
       if (removed > 0) {
@@ -345,9 +346,13 @@ void CollapseConsecutiveRepeatedHistory(
         append_note(begin, removed);
         if (at_end) {
           history[units[end - 1].end - 1].content +=
-              "\n[Server loop guard: this exact action already repeated; "
-              "do not repeat it again -- use a different command/tool or "
-              "answer directly.]";
+              (end - begin >= 4)
+                  ? "\n[Server loop guard: tool calling has been paused for "
+                    "this turn to break an infinite loop. Summarize what you "
+                    "have found so far and answer the user directly.]"
+                  : "\n[Server loop guard: this exact action already repeated; "
+                    "do not repeat it again -- use a different command/tool or "
+                    "answer directly.]";
         }
       }
       begin = end;
@@ -375,8 +380,7 @@ void CollapseConsecutiveRepeatedHistory(
       const std::size_t cycles = (segment_end - begin) / 2;
       std::size_t keep_from = segment_end;
       if (at_end && cycles >= 2) {
-        if (tail_loop_detected != nullptr)
-          *tail_loop_detected = true;
+        max_tail_repeats = std::max(max_tail_repeats, cycles);
         keep_from = segment_end - (partial ? 1 : 2);
       } else if (partial) {
         keep_from = segment_end - 1;
@@ -395,13 +399,12 @@ void CollapseConsecutiveRepeatedHistory(
     }
     ++begin;
   }
-  // Also catch interleaved / slightly-mutated loops (e.g. A -> B(28) -> A ->
-  // B(30) -> A) where the same collapsible unit repeats in the recent tail
-  // window without being strictly consecutive or exact period-2.
-  if (tail_loop_detected != nullptr && !*tail_loop_detected) {
+  // Also catch interleaved / bouncing loops (e.g. A -> B -> C -> A -> B -> A)
+  // in the recent 10-unit tail window.
+  {
     const std::size_t window_begin =
-        units.size() > 8 ? units.size() - 8 : 0;
-    std::size_t max_repeats = 0;
+        units.size() > 10 ? units.size() - 10 : 0;
+    std::size_t window_max = 0;
     for (std::size_t i = window_begin; i < units.size(); ++i) {
       if (!units[i].collapsible)
         continue;
@@ -410,20 +413,24 @@ void CollapseConsecutiveRepeatedHistory(
         if (units[j].collapsible && units[j].signature == units[i].signature)
           ++count;
       }
-      if (count > max_repeats)
-        max_repeats = count;
+      if (count > window_max)
+        window_max = count;
     }
-    if (max_repeats >= 2) {
-      *tail_loop_detected = true;
-      if (max_repeats >= 3 && !removed_any) {
-        history[units.back().end - 1].content +=
-            "\n[Server loop guard: an identical action has repeated " +
-            std::to_string(max_repeats) +
-            " times in recent turns; do not repeat it again -- use a "
-            "different tool/command or answer directly.]";
-      }
+    if (window_max >= 3 && !removed_any) {
+      history[units.back().end - 1].content +=
+          (window_max >= 4)
+              ? "\n[Server loop guard: tool calling has been paused for this "
+                "turn to break an infinite loop. Summarize what you have found "
+                "so far and answer the user directly.]"
+              : "\n[Server loop guard: an identical action has repeated " +
+                    std::to_string(window_max) +
+                    " times in recent turns; do not repeat it again -- use a "
+                    "different tool/command or answer directly.]";
     }
+    max_tail_repeats = std::max(max_tail_repeats, window_max);
   }
+  if (tail_repeat_count != nullptr)
+    *tail_repeat_count = max_tail_repeats;
   if (!removed_any)
     return;
   std::vector<tokenization::ChatMessage> kept;
@@ -918,14 +925,21 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     }
     output->chat.messages.push_back(std::move(message));
   }
-  bool tail_loop_detected = false;
+  std::size_t tail_repeat_count = 0;
   if (RepeatedHistoryDedupEnabled()) {
     CollapseConsecutiveRepeatedHistory(&output->chat.messages,
-                                       &tail_loop_detected);
+                                       &tail_repeat_count);
   }
 
   if (auto error = ParseToolControls(body, output))
     return error;
+  if (tail_repeat_count >= 4 && !output->chat.tools.empty() &&
+      output->chat.tool_choice == ChatRequest::ToolChoice::kAuto) {
+    // Circuit breaker: after 4 repeats in the tail window, pause tool calling
+    // for this turn so the model answers the user directly instead of looping.
+    output->chat.tool_choice = ChatRequest::ToolChoice::kNone;
+    output->chat.constrained_tools = false;
+  }
   std::string parse_error;
 
   if (!ParseReasoningOptions(body, &output->chat.reasoning, &parse_error)) {
@@ -1016,7 +1030,7 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     return Error(400, "Bad Request", sampling_error->message,
                  sampling_error->code.c_str());
   }
-  if (tail_loop_detected && parsed_sampling.temperature > 0.0F) {
+  if (tail_repeat_count >= 2 && parsed_sampling.temperature > 0.0F) {
     // Only relax sampling for this turn when a repetition loop is active at
     // the tail of history; normal turns keep the model preset untouched.
     parsed_sampling.temperature = std::max(parsed_sampling.temperature, 0.85F);
