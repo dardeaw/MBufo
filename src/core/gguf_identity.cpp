@@ -76,6 +76,12 @@ pf::Directory OpenCacheDirectory() {
   if (ec) {
     return {};
   }
+  // The leaf must be owner-only (the check below rejects group/other
+  // access); create_directories applies the umask, so tighten explicitly
+  // like the old mkdir(0700) did. Best effort: the check still guards.
+  std::filesystem::permissions(
+      path, std::filesystem::perms::owner_all,
+      std::filesystem::perm_options::replace, ec);
   pf::Directory dir;
   if (!dir.Open(path, ec)) {
     return {};
