@@ -130,3 +130,64 @@ per-file forks.
   (`IpuMcdmDriver`, `windows-kmt`, npu2, 8 columns); `self-test` passes
   with byte-exact golden output; FLM HRX `validate` passes on this driver
   (the documented 32.0.203.311 floor is not enforced by v1.0.16 validate).
+
+## Installing from source (auto-detect)
+
+One source tree serves all three chip families on both OSes. CMake detects
+the chip from the host CPU string (`-DMBUFO_TARGET_CHIP=strix-halo|
+strix-point|kraken-point` overrides) and defaults the HIP architecture and
+on/off per chip/OS; the NPU backend is the same HRX code everywhere
+(Linux: amdxdna; Windows: MCDM/KMT), and the same compiled kernel bundles
+load on every family (milestone 1).
+
+| Chip | GPU (HIP) | NPU | Linux preset | Windows preset |
+|---|---|---|---|---|
+| Strix Halo (Ryzen AI Max) | gfx1151 | XDNA2 npu5 | `linux-npu` (HIP+NPU) or `release` | `windows-npu` (NPU-only) |
+| Strix Point (Ryzen AI 9 HX) | gfx1150 | XDNA2 npu2 | `linux-npu` (auto gfx1150) | `windows-npu` (NPU-only) |
+| Kraken Point (Ryzen AI 7 350) | gfx1103 (no HIP kernels) | XDNA2 npu2 | `linux-npu` (auto: HIP off) | `windows-npu` (NPU-only) |
+
+### Windows
+
+Prereqs: CMake + Ninja, a C++20 compiler (MinGW-w64 g++ or MSVC; PATH must
+find it first), git. Then:
+
+```
+git clone https://github.com/Microsoft/vcpkg %VCPKG_ROOT%   (any path, ASCII recommended)
+%VCPKG_ROOT%\bootstrap-vcpkg.bat -disableMetrics
+# extract fastflow-sdk-windows-x86_64.zip (FastFlow SDK release) -> %FASTFLOW_SDK_DIR%
+vcpkg install --triplet x64-mingw-static --host-triplet x64-mingw-static ^
+  --x-manifest-root=.          # uses this repo's vcpkg.json; run from the repo root
+cmake --preset windows-npu-test   # or windows-npu for a tests-off build
+cmake --build build\windows-npu-test
+```
+
+Notes:
+
+- MinGW's GNU toolchain cannot work under a non-ASCII user profile path
+  (its own driver/linker mangle it): keep the toolchain, vcpkg checkout,
+  the FastFlow SDK extraction and the build tree on ASCII-only paths
+  (e.g. `C:\dev\...`). Dependencies are statically linked for MinGW; the
+  exe still needs `hrx.dll` beside it (distribute from
+  `%FASTFLOW_SDK_DIR%\bin`) or `%FASTFLOW_SDK_DIR%\bin` on PATH.
+- GPU compute is not used on Windows in this port (no HIP backend for
+  these gfx revisions there); models run on the NPU with CPU host ops.
+- Kernel/model bundles: point the server at the same model directory the
+  Linux install uses (e.g. `/mnt/nvme-data/mbufo-models` equivalent) —
+  bundles are platform-independent artifacts.
+
+### Linux
+
+Prereqs: ROCm (HIP chips), ICU/curl/OpenSSL/PNG/JPEG/webp/libsndfile
+system packages, CMake + Ninja, and the FastFlow SDK (pip wheels
+`fastflow-sdk-runtime` + `fastflow-sdk-fastflowlm` in a venv, or the
+extracted `fastflow-sdk-linux-x86_64` archive) with `FASTFLOW_SDK_DIR`
+pointing at the tree that holds `include/`, `lib/` and
+`share/fastflow-sdk/gemma4e/src/include/`:
+
+```
+export FASTFLOW_SDK_DIR=/path/to/fastflow-sdk-linux-x86_64
+cmake --preset linux-npu
+cmake --build build/linux-npu
+```
+
+`release` (HIP without NPU) and `cpu-test` presets are unchanged.
