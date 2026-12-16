@@ -395,6 +395,35 @@ void CollapseConsecutiveRepeatedHistory(
     }
     ++begin;
   }
+  // Also catch interleaved / slightly-mutated loops (e.g. A -> B(28) -> A ->
+  // B(30) -> A) where the same collapsible unit repeats in the recent tail
+  // window without being strictly consecutive or exact period-2.
+  if (tail_loop_detected != nullptr && !*tail_loop_detected) {
+    const std::size_t window_begin =
+        units.size() > 8 ? units.size() - 8 : 0;
+    std::size_t max_repeats = 0;
+    for (std::size_t i = window_begin; i < units.size(); ++i) {
+      if (!units[i].collapsible)
+        continue;
+      std::size_t count = 1;
+      for (std::size_t j = i + 1; j < units.size(); ++j) {
+        if (units[j].collapsible && units[j].signature == units[i].signature)
+          ++count;
+      }
+      if (count > max_repeats)
+        max_repeats = count;
+    }
+    if (max_repeats >= 2) {
+      *tail_loop_detected = true;
+      if (max_repeats >= 3 && !removed_any) {
+        history[units.back().end - 1].content +=
+            "\n[Server loop guard: an identical action has repeated " +
+            std::to_string(max_repeats) +
+            " times in recent turns; do not repeat it again -- use a "
+            "different tool/command or answer directly.]";
+      }
+    }
+  }
   if (!removed_any)
     return;
   std::vector<tokenization::ChatMessage> kept;
