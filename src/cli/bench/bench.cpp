@@ -1173,6 +1173,9 @@ int RunQwen38FlashNextBenchmark(
 
 }  // namespace
 
+// Bench model helpers below call HIP-only engines (Flash-Next, Gemma4);
+// they are only reached from the ENGINE_ENABLE_HIP branch of RunBench.
+#if defined(ENGINE_ENABLE_HIP)
 std::size_t FlashNextBenchContext(const BenchOptions& options) {
   const auto max_or_zero = [](const std::vector<std::size_t>& values) {
     return values.empty() ? std::size_t{0}
@@ -1473,6 +1476,7 @@ int RunGemmaBenchmark(
   }
   return 0;
 }
+#endif  // ENGINE_ENABLE_HIP (bench model helpers)
 
 int RunBench(std::span<const char* const> args) {
   std::string parse_err;
