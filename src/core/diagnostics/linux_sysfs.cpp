@@ -1,6 +1,8 @@
 #include "src/core/diagnostics/linux_sysfs.h"
 
+#if !defined(_WIN32)
 #include <sys/utsname.h>
+#endif
 
 #include <charconv>
 #include <fstream>
@@ -52,6 +54,12 @@ std::optional<std::string> LinuxSysfs::ReadFile(
 }
 
 std::optional<HostUnameInfo> LinuxSysfs::QueryUname() const {
+#if defined(_WIN32)
+  // No uname(2) and no /proc on Windows; diagnostics that need the kernel
+  // identity report unavailable there (callers already handle nullopt).
+  (void)ReadFile(proc_root_ / "version");
+  return std::nullopt;
+#else
   const auto version_opt = ReadFile(proc_root_ / "version");
   struct utsname uts{};
   if (uname(&uts) == 0) {
@@ -64,6 +72,7 @@ std::optional<HostUnameInfo> LinuxSysfs::QueryUname() const {
     return info;
   }
   return std::nullopt;
+#endif
 }
 
 std::optional<HostCpuInfo> LinuxSysfs::QueryCpuInfo() const {

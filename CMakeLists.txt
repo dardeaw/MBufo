@@ -1,7 +1,19 @@
 cmake_minimum_required(VERSION 3.21)
 project(mbufo LANGUAGES C CXX)
-if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-  message(FATAL_ERROR "MBufo requires Linux x86-64 with an AMD gfx1151 GPU")
+# Linux x86-64 is the production target (gfx1151 HIP + amdxdna NPU).
+# Windows x86-64 is a supported NPU-only build target (HRX over the
+# Windows MCDM/KMT provider; see docs/WINDOWS_NPU_PORT.md). Both share
+# one source tree; platform differences live in src/core/platform/ leaves
+# and in the NPU backend's CMake link rules below.
+if (NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+    OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  message(FATAL_ERROR "MBufo requires Linux or Windows on x86-64 (production: Linux with an AMD gfx1151 GPU; Windows: NPU-only, -DENGINE_ENABLE_HIP=OFF)")
+endif()
+if (WIN32)
+  # Declared before any subdirectory: windows.h must never define the
+  # min/max macros that break std::min/std::max and device headers.
+  # PSAPI_VERSION=2 resolves GetProcessMemoryInfo through kernel32.
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN PSAPI_VERSION=2)
 endif()
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
@@ -30,12 +42,65 @@ if (MBUFO_CCACHE_PROGRAM)
 else()
   message(STATUS "mbufo: ccache not found, compiling without a launcher")
 endif()
+
+# Platform leaves: mapped files, fs and page management. *_posix.cpp on
+# Linux, *_windows.cpp on Windows (docs/WINDOWS_NPU_PORT.md). Always built
+# (not HIP-gated) so Windows NPU-only builds link the same leaves; the HIP
+# memory library links this instead of compiling its own copies.
+if (WIN32)
+  set(MBUFO_PLATFORM_FS_SRC src/core/platform/fs_windows.cpp)
+  set(MBUFO_PLATFORM_PAGES_SRC src/core/platform/pages_windows.cpp)
+else()
+  set(MBUFO_PLATFORM_FS_SRC src/core/platform/fs_posix.cpp)
+  set(MBUFO_PLATFORM_PAGES_SRC src/core/platform/pages_posix.cpp)
+endif()
+add_library(mbufo_platform STATIC
+  src/core/platform/mapped_file.cpp
+  ${MBUFO_PLATFORM_FS_SRC}
+  ${MBUFO_PLATFORM_PAGES_SRC})
+target_include_directories(mbufo_platform PUBLIC ${PROJECT_SOURCE_DIR})
+if (BUILD_TESTING)
+  target_compile_options(mbufo_platform PRIVATE
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>)
+endif()
+
+# Windows bring-up builds only the platform leaves and their smoke test
+# before the full tree is ported (mirrors upstream gufo's
+# GUFO_PLATFORM_ONLY). Configure with -DMBUFO_PLATFORM_ONLY=ON.
+option(MBUFO_PLATFORM_ONLY
+  "Build only the platform leaves and their smoke test" OFF)
+if (MBUFO_PLATFORM_ONLY)
+  find_package(Threads REQUIRED)
+  if (BUILD_TESTING)
+    include(CTest)
+    add_executable(mbufo_platform_smoke
+      tests/platform/platform_smoke.cpp)
+    target_link_libraries(mbufo_platform_smoke PRIVATE
+      mbufo_platform Threads::Threads)
+    add_test(NAME mbufo_platform_smoke COMMAND mbufo_platform_smoke)
+  endif()
+  return()
+endif()
+
 find_package(ICU REQUIRED COMPONENTS uc i18n)
 find_package(Threads REQUIRED)
 find_package(CURL REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(PkgConfig REQUIRED)
+# Windows has no system pkg-config; vcpkg installs pkgconf under the
+# toolchain's installed tree. Locate it before the first pkg_check_modules.
+if (WIN32 AND NOT PKG_CONFIG_EXECUTABLE AND DEFINED VCPKG_INSTALLED_DIR
+    AND DEFINED VCPKG_TARGET_TRIPLET)
+  find_program(PKG_CONFIG_EXECUTABLE NAMES pkg-config pkgconf
+    PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/pkgconf/bin"
+    NO_DEFAULT_PATH)
+endif()
+if (WIN32 AND NOT PKG_CONFIG_EXECUTABLE)
+  # Fall back to PATH (MinGW-w64 ships pkgconf.exe; the vcpkg pkgconf port
+  # does not build for x64-mingw-static as of 2026-12).
+  find_program(PKG_CONFIG_EXECUTABLE NAMES pkg-config pkgconf)
+endif()
 pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 set(MBUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
@@ -43,9 +108,67 @@ set(MBUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
 set(MBUFO_FFPROBE_EXECUTABLE "ffprobe" CACHE STRING
   "FFprobe executable used to validate generated media")
 
+# --- Target auto-detection: one source package, three chip families ---
+# The build host identifies the chip; defaults follow. Override with
+# -DMBUFO_TARGET_CHIP=strix-halo|strix-point|kraken-point (or directly with
+# -DENGINE_ENABLE_HIP / -DCMAKE_HIP_ARCHITECTURES):
+#   Strix Halo   (Ryzen AI Max, gfx1151): HIP gfx1151 where available.
+#   Strix Point  (Ryzen AI 9 HX 3xx / AI 9 3xx, gfx1150): HIP gfx1150.
+#   Kraken Point (Ryzen AI 7 350 class, gfx1103): NPU-only — the HIP
+#     kernels target gfx1150/gfx1151; the XDNA2 NPU serves both OSes.
+# Windows is always NPU-only in this port (docs/WINDOWS_NPU_PORT.md).
+set(MBUFO_TARGET_CHIP "auto" CACHE STRING
+  "Chip family: auto|strix-halo|strix-point|kraken-point")
+set_property(CACHE MBUFO_TARGET_CHIP PROPERTY
+  STRINGS auto strix-halo strix-point kraken-point)
+if (MBUFO_TARGET_CHIP STREQUAL "auto")
+  set(_mbufo_chip_name "")
+  if (WIN32)
+    execute_process(
+      COMMAND reg query "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0" /v ProcessorNameString
+      OUTPUT_VARIABLE _mbufo_chip_name OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+  elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/proc/cpuinfo")
+    file(STRINGS "/proc/cpuinfo" _mbufo_cpu REGEX "model name")
+    if (_mbufo_cpu)
+      list(GET _mbufo_cpu 0 _mbufo_chip_name)
+    endif()
+  endif()
+  string(TOUPPER "${_mbufo_chip_name}" _mbufo_chip_upper)
+  if (_mbufo_chip_upper MATCHES "RYZEN AI MAX")
+    set(MBUFO_TARGET_CHIP_RESOLVED "strix-halo")
+  elseif (_mbufo_chip_upper MATCHES "RYZEN AI 9 HX|RYZEN AI 9 3")
+    set(MBUFO_TARGET_CHIP_RESOLVED "strix-point")
+  elseif (_mbufo_chip_upper MATCHES "RYZEN AI [75] (PRO )?(350|340)|RYZEN AI 7 3[0-9]0")
+    set(MBUFO_TARGET_CHIP_RESOLVED "kraken-point")
+  else()
+    # Unknown host: keep the production default (Linux gfx1151). Windows
+    # builds are NPU-only regardless of chip, so this only affects the
+    # reported default HIP architecture on Linux.
+    set(MBUFO_TARGET_CHIP_RESOLVED "strix-halo")
+  endif()
+  message(STATUS "mbufo: auto-detected chip '${_mbufo_chip_name}' -> ${MBUFO_TARGET_CHIP_RESOLVED}")
+else()
+  set(MBUFO_TARGET_CHIP_RESOLVED "${MBUFO_TARGET_CHIP}")
+endif()
+if (MBUFO_TARGET_CHIP_RESOLVED STREQUAL "strix-point")
+  set(_mbufo_default_hip_arch "gfx1150")
+else()
+  set(_mbufo_default_hip_arch "gfx1151")
+endif()
+if (WIN32 OR MBUFO_TARGET_CHIP_RESOLVED STREQUAL "kraken-point")
+  set(_mbufo_default_hip "OFF")
+else()
+  set(_mbufo_default_hip "ON")
+endif()
+message(STATUS "mbufo: target chip ${MBUFO_TARGET_CHIP_RESOLVED} on ${CMAKE_SYSTEM_NAME} (HIP default ${_mbufo_default_hip}, arch ${_mbufo_default_hip_arch})")
+
 # CPU-only builds exist for host checks; production targets gfx1151 only.
-option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ON)
-set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP architecture")
+option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ${_mbufo_default_hip})
+if (WIN32 AND ENGINE_ENABLE_HIP)
+  message(FATAL_ERROR "Windows builds are NPU-only for now (no HIP backend on Windows): configure with -DENGINE_ENABLE_HIP=OFF (see docs/WINDOWS_NPU_PORT.md)")
+endif()
+set(CMAKE_HIP_ARCHITECTURES ${_mbufo_default_hip_arch} CACHE STRING "HIP architecture")
 # gfx1150 (Strix Point) kernels share the gfx1151 code paths behind
 # __gfx1150__/__gfx1151__ guards; a fat binary may carry both targets.
 if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES MATCHES "^gfx115[01](;gfx115[01])*$")
@@ -96,12 +219,16 @@ option(MBUFO_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSan
 if (MBUFO_ENABLE_WARNINGS)
   if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra -Wpedantic)
+  elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_compile_options(/W4)
   endif()
 endif()
 
-if (MBUFO_ENABLE_SANITIZERS)
+if (MBUFO_ENABLE_SANITIZERS AND NOT WIN32)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined)
+elseif (MBUFO_ENABLE_SANITIZERS)
+  message(WARNING "mbufo: sanitizers are not supported on Windows; ignoring MBUFO_ENABLE_SANITIZERS")
 endif()
 
 add_subdirectory(src/cache)
@@ -128,11 +255,8 @@ if (ENGINE_ENABLE_HIP)
     src/core/hip/address_space.cpp
     src/core/hip/remap_barrier_device.cpp
     src/core/hip/expert_stream/store.cpp
-    src/core/platform/pages_posix.cpp
-    src/core/platform/mapped_file.cpp
-    src/core/platform/fs_posix.cpp
     src/core/platform/publish.cpp)
-  target_link_libraries(mbufo_mem_hip PUBLIC mbufo_mem mbufo_hip_host hip::host)
+  target_link_libraries(mbufo_mem_hip PUBLIC mbufo_mem mbufo_platform mbufo_hip_host hip::host)
   target_include_directories(mbufo_mem_hip PUBLIC ${PROJECT_SOURCE_DIR})
   target_compile_definitions(mbufo_mem_hip PUBLIC ENGINE_ENABLE_HIP=1)
   if (BUILD_TESTING)
@@ -328,8 +452,9 @@ target_include_directories(mbufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_compile_definitions(mbufo_core PRIVATE
   MBUFO_FFMPEG_EXECUTABLE="${MBUFO_FFMPEG_EXECUTABLE}"
   MBUFO_FFPROBE_EXECUTABLE="${MBUFO_FFPROBE_EXECUTABLE}")
-target_link_libraries(mbufo_core PUBLIC ICU::uc ICU::i18n Threads::Threads
-  PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl OpenSSL::Crypto)
+target_link_libraries(mbufo_core PUBLIC mbufo_platform ICU::uc ICU::i18n
+  Threads::Threads PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl
+  OpenSSL::Crypto)
 
 add_subdirectory(src/models/qwen)
 add_subdirectory(src/models/qwen_image_21)
@@ -390,15 +515,17 @@ if (ENGINE_ENABLE_HIP)
     roc::hipblaslt roc::rocblas)
 endif()
 
-# XDNA2 NPU backend (Strix Halo). Default OFF: it needs the FastFlow SDK
-# (hrx headers + libhrx), which is not part of a stock ROCm install.
-# Default builds are byte-for-byte unaffected when this stays OFF.
+# XDNA2 NPU backend (Linux: amdxdna via libhrx.so.0; Windows: MCDM/KMT
+# via hrx.dll — same hrx_cpp surface, see docs/WINDOWS_NPU_PORT.md).
+# Default OFF: it needs the FastFlow SDK (hrx headers + libhrx), which is
+# not part of a stock ROCm install. Default builds are byte-for-byte
+# unaffected when this stays OFF.
 option(MBUFO_ENABLE_NPU "Build the XDNA2 NPU backend (needs FastFlow SDK)" OFF)
 set(MBUFO_NPU_INCLUDE_DIR "" CACHE PATH
   "FastFlow SDK include dir holding hrx_cpp/ and npu_utils/")
 set(MBUFO_NPU_HRX_INCLUDE_DIR "" CACHE PATH
   "FastFlow runtime include dir holding hrx/hrx_runtime.h and hrx_amdxdna.h")
-set(MBUFO_NPU_LIB_DIR "" CACHE PATH "Directory containing libhrx.so.0")
+set(MBUFO_NPU_LIB_DIR "" CACHE PATH "Directory containing libhrx.so.0 (Linux) or hrx.lib/hrx.dll (Windows)")
 if (MBUFO_ENABLE_NPU)
   if (MBUFO_NPU_INCLUDE_DIR STREQUAL ""
       OR MBUFO_NPU_HRX_INCLUDE_DIR STREQUAL ""
@@ -415,13 +542,56 @@ if (MBUFO_ENABLE_NPU)
   # branch inside the FastFlow headers (without it they demand XRT headers,
   # which are not installed).
   target_compile_definitions(mbufo_npu PUBLIC MBUFO_ENABLE_NPU=1 FLM_USE_HRX=1)
-  find_library(MBUFO_HRX_LIB NAMES libhrx.so.0 hrx PATHS ${MBUFO_NPU_LIB_DIR}
-    NO_DEFAULT_PATH)
+  # Linux links libhrx.so.0 and finds it at runtime via rpath; Windows
+  # links the hrx.lib import library and loads hrx.dll from beside the
+  # executable (during development: SDK bin/ on PATH or beside the exe).
+  if (WIN32)
+    find_library(MBUFO_HRX_LIB NAMES hrx PATHS ${MBUFO_NPU_LIB_DIR}
+      NO_DEFAULT_PATH)
+  else()
+    find_library(MBUFO_HRX_LIB NAMES libhrx.so.0 hrx PATHS ${MBUFO_NPU_LIB_DIR}
+      NO_DEFAULT_PATH)
+  endif()
   if (NOT MBUFO_HRX_LIB)
     message(FATAL_ERROR "libhrx not found under ${MBUFO_NPU_LIB_DIR}")
   endif()
   target_link_libraries(mbufo_npu PUBLIC ${MBUFO_HRX_LIB} Threads::Threads)
-  target_link_options(mbufo_npu PUBLIC "-Wl,-rpath,${MBUFO_NPU_LIB_DIR}")
+  if (NOT WIN32)
+    target_link_options(mbufo_npu PUBLIC "-Wl,-rpath,${MBUFO_NPU_LIB_DIR}")
+  endif()
+  # hrx_cpp's build_executable gained an xclbin_digest parameter after the
+  # Linux dev-snapshot headers MBufo originally built against (4-arg form);
+  # the Windows SDK zip ships the 5-arg form. Probe once so one source
+  # compiles with either SDK generation (see docs/WINDOWS_NPU_PORT.md).
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_INCLUDES
+    ${MBUFO_NPU_INCLUDE_DIR} ${MBUFO_NPU_HRX_INCLUDE_DIR}
+    ${MBUFO_NPU_HRX_INCLUDE_DIR}/hrx)
+  set(CMAKE_REQUIRED_LIBRARIES ${MBUFO_HRX_LIB})
+  if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    set(CMAKE_REQUIRED_FLAGS "/EHsc")
+  endif()
+  check_cxx_source_compiles("
+#include <climits>
+#include <vector>
+#include \"hrx_cpp/hrx_cpp.hpp\"
+int main() {
+  std::vector<unsigned char> b;
+  std::vector<unsigned int> w;
+  unsigned int ord = 0;
+  hrx_executable_t e = hrx::build_executable(
+      b, hrx::compute_xclbin_digest(b), w.data(), w.size(), &ord);
+  (void)e;
+  return 0;
+}
+" MBUFO_HRX_HAS_DIGEST_API)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if (MBUFO_HRX_HAS_DIGEST_API)
+    target_compile_definitions(mbufo_npu PUBLIC MBUFO_HRX_DIGEST_API=1)
+    message(STATUS "mbufo: hrx_cpp digest build_executable API detected")
+  endif()
   target_link_libraries(mbufo_core PUBLIC mbufo_npu)
   target_sources(mbufo_core PRIVATE
     src/core/compute/npu/npu_quant_gemm.cpp
@@ -513,6 +683,9 @@ add_custom_target(mbufo_build_version ALL
 add_dependencies(mbufo_http mbufo_build_version)
 target_include_directories(mbufo_http PUBLIC ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(mbufo_http PUBLIC mbufo_logging mbufo_core mbufo_qwen3_tts mbufo_qwen3_asr mbufo_qwen_image_21 CURL::libcurl)
+if (WIN32)
+  target_link_libraries(mbufo_http PRIVATE bcrypt)  # BCryptGenRandom (component cache nonce)
+endif()
 if(TARGET mbufo_npu)
   target_sources(mbufo_http PRIVATE src/cli/serve/d3_service.cpp src/cli/serve/whisper_runner.cpp src/cli/serve/qwen_asr_npu_runner.cpp src/cli/serve/qwen_asr_npu_resident_runner.cpp src/cli/serve/qwen_tts_npu_runner.cpp src/cli/serve/npu_image_backend.cpp src/cli/serve/npu_vision_service.cpp)
   target_compile_definitions(mbufo_http PUBLIC MBUFO_HAVE_D3_NPU=1)
@@ -538,16 +711,6 @@ add_executable(mbufo
   src/cli/serve/text_generation_scheduler.cpp
   src/cli/serve/inference_backend.cpp
   src/cli/serve/runners/runner_common.cpp
-  src/cli/serve/runners/qwen_runner.cpp
-  src/cli/serve/runners/deepseek_runner.cpp
-  src/cli/serve/runners/deepseek41_runner.cpp
-  src/cli/serve/runners/flash_next_runner.cpp
-  src/cli/serve/runners/gptoss_runner.cpp
-  src/cli/serve/runners/laguna_runner.cpp
-  src/cli/serve/runners/inkling_runner.cpp
-  src/cli/serve/runners/llama_runner.cpp
-  src/cli/serve/runners/glimmer_runner.cpp
-  src/cli/serve/runners/gemma4_runner.cpp
   src/cli/serve/encoder_runners.cpp
   src/cli/serve/model_registry.cpp
   src/cli/serve/model_admin_api.cpp
@@ -564,9 +727,43 @@ target_compile_definitions(mbufo PRIVATE
   MBUFO_H3_INSTALLED_SOURCE_MANIFEST="${CMAKE_INSTALL_PREFIX}/share/mbufo/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json")
 
 if (ENGINE_ENABLE_HIP)
+  # HIP text runners: their factories are declared only under
+  # ENGINE_ENABLE_HIP in runners.hpp, and the TUs include HIP headers
+  # unconditionally — HIP-off (Windows NPU-only) builds skip them.
+  target_sources(mbufo PRIVATE
+    src/cli/serve/runners/qwen_runner.cpp
+    src/cli/serve/runners/deepseek_runner.cpp
+    src/cli/serve/runners/deepseek41_runner.cpp
+    src/cli/serve/runners/flash_next_runner.cpp
+    src/cli/serve/runners/gptoss_runner.cpp
+    src/cli/serve/runners/laguna_runner.cpp
+    src/cli/serve/runners/inkling_runner.cpp
+    src/cli/serve/runners/llama_runner.cpp
+    src/cli/serve/runners/glimmer_runner.cpp
+    src/cli/serve/runners/gemma4_runner.cpp)
   target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_yue2_hip)
 endif()
-target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr)
+target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr mbufo_yue2)
+
+if (WIN32)
+  # Stage runtime DLLs beside the executable: hrx.dll from the FastFlow SDK
+  # (bin/ next to the lib dir) and libopenblas.dll when provided (the CPU
+  # fallback GEMMs soft-load it by name; see docs/WINDOWS_NPU_PORT.md).
+  set(MBUFO_OPENBLAS_DLL "" CACHE FILEPATH
+    "Path to libopenblas.dll to stage beside the Windows exe (optional)")
+  if (MBUFO_ENABLE_NPU AND EXISTS "${MBUFO_NPU_LIB_DIR}/../bin/hrx.dll")
+    add_custom_command(TARGET mbufo POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${MBUFO_NPU_LIB_DIR}/../bin/hrx.dll" $<TARGET_FILE_DIR:mbufo>
+      COMMENT "mbufo: staging hrx.dll beside exe")
+  endif()
+  if (MBUFO_OPENBLAS_DLL)
+    add_custom_command(TARGET mbufo POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${MBUFO_OPENBLAS_DLL}" $<TARGET_FILE_DIR:mbufo>
+      COMMENT "mbufo: staging libopenblas.dll beside exe")
+  endif()
+endif()
 
 add_custom_target(mbufo-server ALL
   COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:mbufo> ${CMAKE_CURRENT_BINARY_DIR}/mbufo-server
@@ -611,7 +808,9 @@ install(FILES
 install(FILES LICENSE NOTICE THIRD_PARTY_NOTICES.md DESTINATION share/licenses/mbufo)
 install(DIRECTORY licenses/ DESTINATION share/licenses/mbufo/third-party)
 install(FILES src/models/deepseek_v4_flash/LICENSE.ds4 DESTINATION share/licenses/mbufo/third-party)
-install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink mbufo \"\$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/mbufo-server\")")
+if (NOT WIN32)
+  install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E create_symlink mbufo \"\$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/bin/mbufo-server\")")
+endif()
 if (ENGINE_ENABLE_HIP AND MBUFO_BUILD_TOOLS)
   install(TARGETS mbufo-kernel-bench tune_hipblaslt
     DESTINATION bin)

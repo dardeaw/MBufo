@@ -65,7 +65,9 @@ bool RemapPatchArgs(std::vector<std::uint32_t>* w, const std::vector<std::uint32
 
 HrxSession::HrxSession(hrx::device dev, int index)
     : device_(std::move(dev)),
+#if !defined(_WIN32)
       mgr_(device_npu2, &device_, false),
+#endif
       index_(index) {
   const char* m = std::getenv("MBUFO_NPU_MACRO");
   const char* mf = std::getenv("MBUFO_NPU_MACRO_FFN");
@@ -87,7 +89,13 @@ std::unique_ptr<HrxSession> HrxSession::Open(int index, std::string* error) {
   // (a 24-layer encoder with device-side biases already nears it; a 4B decoder
   // or a DiT does not fit). Raise the limit before the runtime starts, because
   // HRX reads it once. A value the operator set wins.
+#if defined(_WIN32)
+  if (std::getenv("HRX_MEM_POOL_BYTES") == nullptr) {
+    _putenv_s("HRX_MEM_POOL_BYTES", "17179869184");
+  }
+#else
   ::setenv("HRX_MEM_POOL_BYTES", "17179869184", /*overwrite=*/0);
+#endif
   try {
     std::unique_ptr<HrxSession> s(new HrxSession(hrx::device(index), index));
     if (!s->Sync(error))
@@ -102,6 +110,16 @@ std::unique_ptr<HrxSession> HrxSession::Open(int index, std::string* error) {
 
 bool HrxSession::RegisterXclbin(const std::string& name,
                                 const std::string& path, std::string* error) {
+#if defined(_WIN32)
+  // Legacy xclbin-manager path (npu_utils) is Linux/amdxdna-only: its
+  // header pulls in DRM ioctl UAPI. All current models use LoadIronKernel.
+  (void)name;
+  (void)path;
+  if (error != nullptr) {
+    *error = "RegisterXclbin: legacy xclbin manager unavailable on Windows";
+  }
+  return false;
+#else
   if (name.empty() || path.empty()) {
     if (error != nullptr)
       *error = "RegisterXclbin: empty name or path";
@@ -123,6 +141,7 @@ bool HrxSession::RegisterXclbin(const std::string& name,
     }
     return false;
   }
+#endif
 }
 
 bool HrxSession::LoadIronKernel(const std::string& name,
@@ -171,8 +190,15 @@ bool HrxSession::LoadIronKernelWords(const std::string& name,
 
   try {
     std::uint32_t ord = 0;
+#if defined(MBUFO_HRX_DIGEST_API)
+    // Windows SDK hrx_cpp (5-arg, digest) — see docs/WINDOWS_NPU_PORT.md.
+    hrx_executable_t exe = hrx::build_executable(
+        xclbin_bytes, hrx::compute_xclbin_digest(xclbin_bytes), words.data(),
+        words.size(), &ord);
+#else
     hrx_executable_t exe =
         hrx::build_executable(xclbin_bytes, words.data(), words.size(), &ord);
+#endif
     if (exe == nullptr) {
       if (error != nullptr) {
         *error = "LoadIronKernel: hrx::build_executable failed for " + name +
@@ -549,6 +575,7 @@ bool HrxSession::Sync(std::string* error) {
   return true;
 }
 
+#if !defined(_WIN32)
 npu_app_manager* HrxSession::App(const std::string& name) {
   auto it = apps_.find(name);
   return it != apps_.end() ? it->second : nullptr;
@@ -557,6 +584,7 @@ npu_app_manager* HrxSession::App(const std::string& name) {
 bool HrxSession::HasApp(const std::string& name) const {
   return apps_.count(name) != 0u;
 }
+#endif
 
 std::string HrxSession::device_info() const {
   try {

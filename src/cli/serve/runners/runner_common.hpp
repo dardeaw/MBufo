@@ -19,12 +19,13 @@
 #include "src/core/compute/npu/npu_lane.hpp"
 #include "src/core/compute/npu/npu_scheduler.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/mem/shared_rows.hpp"
+#if defined(ENGINE_ENABLE_HIP)
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/hip_utils.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/transfer_pool.hpp"
-#include "src/mem/shared_rows.hpp"
 #include "src/models/gemma4/engine.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
@@ -33,6 +34,35 @@
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/vision/image_cache.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
+#endif
+
+// Forward declarations for the model handles named by the type aliases and
+// helper declarations below; the full headers are HIP-only (above) and are
+// included by the runner TUs that own the concrete types.
+namespace mbufo::models::gemma4 {
+class Model;
+}
+namespace mbufo::models::glimmer {
+class Model;
+}
+namespace mbufo::models::gptoss {
+class Model;
+}
+namespace mbufo::models::inkling {
+class Model;
+}
+namespace mbufo::models::laguna {
+class Model;
+}
+namespace mbufo::models::llama {
+class Model;
+}
+namespace mbufo::models::qwen::vision {
+class Encoder;
+}
+namespace mbufo::models::qwen38_flash_next {
+class Model;
+}
 
 namespace mbufo::server {
 

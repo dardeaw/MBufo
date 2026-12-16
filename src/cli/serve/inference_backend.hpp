@@ -13,7 +13,6 @@
 
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
-#include "src/models/deepseek41flash/engine.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 
 namespace mbufo::hip {
@@ -40,6 +39,9 @@ namespace mbufo::models::llama {
 class Model;
 }
 namespace mbufo::models::laguna {
+class Model;
+}
+namespace mbufo::models::deepseek41flash {
 class Model;
 }
 

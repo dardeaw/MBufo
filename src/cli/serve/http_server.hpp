@@ -19,6 +19,7 @@
 #include "src/cli/serve/model_registry.hpp"
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
+#include "src/core/platform/net.hpp"
 
 namespace mbufo {
 namespace core {
@@ -29,6 +30,12 @@ class NpuModelRegistry;
 }  // namespace mbufo
 
 namespace mbufo::server {
+
+#if defined(_WIN32)
+inline constexpr net::Socket kInvalidSocket = INVALID_SOCKET;
+#else
+inline constexpr net::Socket kInvalidSocket = -1;
+#endif
 
 class ModelAdminService;
 class AudioJobService;
@@ -198,7 +205,7 @@ private:
   std::shared_ptr<ImageJobService> image_jobs_;
   HttpServerOptions options_;
   std::string api_key_hash_;
-  int listen_fd_ = -1;
+  net::Socket listen_fd_ = kInvalidSocket;
   std::atomic<bool> stopped_{false};
   std::atomic<bool> device_lost_reported_{false};
   std::mutex workers_mutex_;
@@ -226,7 +233,9 @@ public:
   LoadingResponder& operator=(LoadingResponder&&) = delete;
 
   /// True while the responder owns the listen socket.
-  [[nodiscard]] bool listening() const noexcept { return listen_fd_ >= 0; }
+  [[nodiscard]] bool listening() const noexcept {
+    return listen_fd_ != kInvalidSocket;
+  }
 
   /// Stops answering and releases the port. Returns within one poll interval
   /// plus the bounded wait for a request that is still arriving.
@@ -235,7 +244,7 @@ public:
 private:
   void serve();
 
-  int listen_fd_ = -1;
+  net::Socket listen_fd_ = kInvalidSocket;
   std::atomic<bool> stopped_{false};
   std::thread thread_;
 };

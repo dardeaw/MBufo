@@ -2,14 +2,11 @@
 #include "src/cli/serve/npu_vision_service.hpp"
 #include "src/cli/serve/model_admin_ui.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
+#include "src/core/platform/net.hpp"  // sockets/poll/inet per platform
+
+#if defined(_WIN32)
+using pollfd = WSAPOLLFD;
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -97,10 +94,10 @@ private:
 // Socket I/O helpers
 // ---------------------------------------------------------------------------
 
-bool ReadUntil(std::string& out, int fd, std::string_view delim) {
+bool ReadUntil(std::string& out, net::Socket fd, std::string_view delim) {
   char buf[4096];
   while (out.find(delim) == std::string::npos) {
-    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    const ssize_t n = static_cast<ssize_t>(::recv(fd, buf, sizeof(buf), 0));
     if (n <= 0)
       return false;
     out.append(buf, static_cast<std::size_t>(n));
@@ -110,13 +107,13 @@ bool ReadUntil(std::string& out, int fd, std::string_view delim) {
   return true;
 }
 
-bool ReadN(std::string& out, int fd, std::size_t n) {
+bool ReadN(std::string& out, net::Socket fd, std::size_t n) {
   out.reserve(n);
   std::size_t got = 0;
   char buf[4096];
   while (got < n) {
     const std::size_t want = std::min(sizeof(buf), n - got);
-    const ssize_t r = ::read(fd, buf, want);
+    const ssize_t r = static_cast<ssize_t>(::recv(fd, buf, want, 0));
     if (r <= 0)
       return false;
     out.append(buf, static_cast<std::size_t>(r));
@@ -125,7 +122,7 @@ bool ReadN(std::string& out, int fd, std::size_t n) {
   return true;
 }
 
-bool SendAll(int fd, std::string_view data) {
+bool SendAll(net::Socket fd, std::string_view data) {
   std::size_t sent = 0;
   while (sent < data.size()) {
     const ssize_t n = static_cast<ssize_t>(
@@ -137,7 +134,8 @@ bool SendAll(int fd, std::string_view data) {
   return true;
 }
 
-bool SendChunk(int fd, std::string_view data, std::string_view prefix = {}) {
+bool SendChunk(net::Socket fd, std::string_view data,
+               std::string_view prefix = {}) {
   if (data.empty())
     return prefix.empty() || SendAll(fd, prefix);
   char header[2 * sizeof(std::size_t) + 2];
@@ -160,7 +158,7 @@ bool SendChunk(int fd, std::string_view data, std::string_view prefix = {}) {
          SendAll(fd, data) && SendAll(fd, "\r\n");
 }
 
-bool IsPeerDisconnected(int fd) noexcept {
+bool IsPeerDisconnected(net::Socket fd) noexcept {
   pollfd descriptor{
       .fd = fd,
       .events = POLLIN | POLLERR | POLLHUP,
@@ -181,9 +179,18 @@ bool IsPeerDisconnected(int fd) noexcept {
   if ((descriptor.revents & POLLIN) == 0)
     return false;
   char byte;
+#if defined(_WIN32)
+  // Accepted sockets inherit the listener's non-blocking mode on Windows,
+  // so a plain peek recv already fails fast instead of blocking.
+  const auto count = ::recv(fd, &byte, 1, MSG_PEEK);
+  const int code = net::LastSocketError();
+  return count == 0 ||
+         (count < 0 && code != WSAEWOULDBLOCK && code != WSAEINTR);
+#else
   const auto count = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
   return count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
                         errno != EINTR);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2175,9 +2182,9 @@ LoadingResponder::LoadingResponder(const std::string& host, int port) {
   // Match HttpServer::start, which binds the same address after stop().
   const int yes = 1;
   const int no = 0;
-  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
   if ((addr.ss_family == AF_INET6 &&
-       ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no)) != 0) ||
+       ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&no), sizeof(no)) != 0) ||
       ::bind(fd, reinterpret_cast<sockaddr*>(&addr), addr_length) < 0 ||
       ::listen(fd, 16) < 0) {
     const int error = errno;
@@ -2199,9 +2206,9 @@ void LoadingResponder::stop() {
   stopped_.store(true, std::memory_order_release);
   if (thread_.joinable())
     thread_.join();
-  if (listen_fd_ >= 0) {
+  if (listen_fd_ != kInvalidSocket) {
     net::CloseSocket(listen_fd_);
-    listen_fd_ = -1;
+    listen_fd_ = kInvalidSocket;
   }
 }
 
@@ -2225,8 +2232,8 @@ void LoadingResponder::serve() {
     pollfd listener{.fd = listen_fd_, .events = POLLIN, .revents = 0};
     if (net::PollSocket(&listener, 1, 100) <= 0)
       continue;
-    const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
-    if (client_fd < 0)
+    const net::Socket client_fd = ::accept(listen_fd_, nullptr, nullptr);
+    if (client_fd == kInvalidSocket)
       continue;
     std::string head;
     const auto deadline = std::chrono::steady_clock::now() + kRequestWait;
@@ -2291,7 +2298,7 @@ std::string HttpRequest::query_param(const std::string& key) const {
 // ---------------------------------------------------------------------------
 
 struct HttpServer::ConnectionWorker {
-  int fd{-1};  // Protected by workers_mutex_, including shutdown and close.
+  net::Socket fd{kInvalidSocket};  // Protected by workers_mutex_, incl. shutdown/close.
   std::atomic<bool> done{false};
   std::jthread thread;
 };
@@ -2335,7 +2342,7 @@ HttpServer::HttpServer(std::string host, int port,
 
 HttpServer::~HttpServer() {
   stop();
-  if (listen_fd_ >= 0) {
+  if (listen_fd_ != kInvalidSocket) {
     net::CloseSocket(listen_fd_);
   }
 }
@@ -2381,7 +2388,7 @@ void HttpServer::register_routes() {
 
 bool HttpServer::start(std::string* error) {
   net::EnsureSocketRuntimeStarted();
-  if (listen_fd_ >= 0 || stopped_.load(std::memory_order_acquire)) {
+  if (listen_fd_ != kInvalidSocket || stopped_.load(std::memory_order_acquire)) {
     if (error != nullptr) {
       *error = "HTTP server has already been started or stopped";
     }
@@ -2406,17 +2413,17 @@ bool HttpServer::start(std::string* error) {
     return false;
   }
   const int yes = 1;
-  ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
   // `::` serves IPv4 clients too. Set it explicitly: the kernel default
   // follows net.ipv6.bindv6only, which differs between hosts.
   const int no = 0;
   if (addr.ss_family == AF_INET6 &&
-      ::setsockopt(listen_fd_, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no)) !=
+      ::setsockopt(listen_fd_, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&no), sizeof(no)) !=
           0) {
     if (error != nullptr)
       *error = "setsockopt(IPV6_V6ONLY) failed";
     net::CloseSocket(listen_fd_);
-    listen_fd_ = -1;
+    listen_fd_ = kInvalidSocket;
     return false;
   }
 
@@ -2431,14 +2438,14 @@ bool HttpServer::start(std::string* error) {
             "listens on it";
     }
     net::CloseSocket(listen_fd_);
-    listen_fd_ = -1;
+    listen_fd_ = kInvalidSocket;
     return false;
   }
   if (::listen(listen_fd_, 16) < 0) {
     if (error != nullptr)
       *error = "listen() failed";
     net::CloseSocket(listen_fd_);
-    listen_fd_ = -1;
+    listen_fd_ = kInvalidSocket;
     return false;
   }
   if (port_ == 0) {
@@ -2450,7 +2457,7 @@ bool HttpServer::start(std::string* error) {
         *error = "getsockname() failed";
       }
       net::CloseSocket(listen_fd_);
-      listen_fd_ = -1;
+      listen_fd_ = kInvalidSocket;
       return false;
     }
     port_ = ntohs(bound.ss_family == AF_INET6
@@ -2493,13 +2500,24 @@ void HttpServer::run(bool handle_signals) {
     }
     pollfd descriptor{.fd = listen_fd_, .events = POLLIN, .revents = 0};
     const int ready = net::PollSocket(&descriptor, 1, 100);
-    if (ready < 0 && errno != EINTR)
-      throw std::system_error(errno, std::generic_category(),
-                              "poll HTTP listener");
+    if (ready < 0) {
+#if defined(_WIN32)
+      const int code = net::LastSocketError();
+      if (code != WSAEINTR) {
+        throw std::system_error(code, std::system_category(),
+                                "poll HTTP listener");
+      }
+#else
+      if (errno != EINTR) {
+        throw std::system_error(errno, std::generic_category(),
+                                "poll HTTP listener");
+      }
+#endif
+    }
     if (ready <= 0)
       continue;
-    const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
-    if (client_fd < 0) {
+    const net::Socket client_fd = ::accept(listen_fd_, nullptr, nullptr);
+    if (client_fd == kInvalidSocket) {
       if (stopped_.load(std::memory_order_acquire)) {
         break;
       }
@@ -2509,6 +2527,9 @@ void HttpServer::run(bool handle_signals) {
       net::CloseSocket(client_fd);
       break;
     }
+    // Accepted sockets inherit the listener's non-blocking mode on Windows
+    // (POSIX never inherits O_NONBLOCK); connection workers block in recv.
+    (void)net::SetBlocking(client_fd);
 
     reap_workers();
     auto worker = std::make_unique<ConnectionWorker>();
@@ -2525,7 +2546,7 @@ void HttpServer::run(bool handle_signals) {
           {
             const std::lock_guard<std::mutex> lock(workers_mutex_);
             net::CloseSocket(worker_ptr->fd);
-            worker_ptr->fd = -1;
+            worker_ptr->fd = kInvalidSocket;
           }
           worker_ptr->done.store(true, std::memory_order_release);
         });
@@ -2546,7 +2567,7 @@ void HttpServer::run(bool handle_signals) {
 
 void HttpServer::stop() {
   const bool was_stopped = stopped_.exchange(true, std::memory_order_acq_rel);
-  if (!was_stopped && listen_fd_ >= 0) {
+  if (!was_stopped && listen_fd_ != kInvalidSocket) {
     // Keep the descriptor owned until destruction: run() may still be inside
     // accept(). Closing here allows it to observe a reused descriptor.
     (void)::shutdown(listen_fd_, SHUT_RDWR);

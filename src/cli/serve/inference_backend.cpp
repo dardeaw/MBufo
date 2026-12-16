@@ -43,6 +43,7 @@
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/vision/image_cache.hpp"
+#include "src/core/engine/moe_contract.hpp"  // HIP-free; used unguarded below.
 
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/core/hip/committed_backing.hpp"
@@ -60,6 +61,7 @@
 #include "src/models/laguna/engine.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/deepseek41flash/continuation_adapter.hpp"
+#include "src/models/deepseek41flash/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"

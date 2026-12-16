@@ -14,7 +14,9 @@
 #include <vector>
 
 #include "hrx_cpp/hrx_cpp.hpp"
+#if !defined(_WIN32)
 #include "npu_utils/npu_utils_hrx.hpp"
+#endif
 
 namespace mbufo::core::npu {
 
@@ -146,8 +148,10 @@ public:
     return allocated_bytes_;
   }
 
+#if !defined(_WIN32)
   npu_app_manager* App(const std::string& name);
   bool HasApp(const std::string& name) const;
+#endif
   std::string device_info() const;
 
 private:
@@ -178,8 +182,10 @@ private:
   std::uint64_t allocated_bytes_{0};
   HrxSession(hrx::device dev, int index);
   hrx::device device_;
+#if !defined(_WIN32)
   npu_xclbin_manager mgr_;
   std::unordered_map<std::string, npu_app_manager*> apps_;
+#endif
   std::unordered_map<std::string, HrxExecutable> iron_kernels_;
   int index_;
 };

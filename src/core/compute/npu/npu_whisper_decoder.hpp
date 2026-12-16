@@ -151,6 +151,14 @@ public:
       return;
     }
     const SgemmFn gemm = HostSgemmFn();
+    if (gemm == nullptr) {
+      // No OpenBLAS shared library on this host (the Windows build normally
+      // stages libopenblas.dll beside the exe): fail cleanly, never call
+      // through a null pointer.
+      failed_ = true;
+      err_ = "OpenBLAS not available for the CPU whisper decoder";
+      return;
+    }
     for (auto& L : L_) {
       L.ckv_k.assign(kEnc * kD, 0.0F);
       L.ckv_v.assign(kEnc * kD, 0.0F);

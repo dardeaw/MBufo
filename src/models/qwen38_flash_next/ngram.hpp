@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/platform/mapped_file.hpp"
 #include "src/models/qwen38_flash_next/config.hpp"
 
 namespace mbufo::models::qwen38_flash_next {
@@ -80,9 +81,10 @@ public:
   NgramTable(const NgramTable&) = delete;
   NgramTable& operator=(const NgramTable&) = delete;
 
-  /// Borrows the bound GGUF descriptor during Open; retains its own handle.
+  /// Borrows the bound GGUF handle during Open; retains its own handle.
   [[nodiscard]] static std::unique_ptr<NgramTable> Open(
-      int file_descriptor, std::uint64_t file_offset, std::uint64_t rows,
+      platform::PlatformFile file_descriptor, std::uint64_t file_offset,
+      std::uint64_t rows,
       std::uint32_t row_dim, core::GgmlType type,
       std::string* error_msg = nullptr);
 
@@ -137,7 +139,7 @@ private:
   std::vector<std::uint8_t> cache_rows_;
   std::size_t cache_count_{0};
 
-  int fd_{-1};
+  platform::PlatformFile fd_{platform::kInvalidFile};
   bool direct_{false};
   std::uint64_t base_offset_{0};
   std::uint64_t rows_{0};

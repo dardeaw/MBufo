@@ -1,8 +1,5 @@
 #include "src/cli/serve/trace.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -15,6 +12,8 @@
 #include <utility>
 
 #include "src/cli/serve/logging.hpp"
+#include "src/core/platform/fs.hpp"
+#include "src/core/platform/mapped_file.hpp"
 #include "src/core/utf8.hpp"
 
 namespace mbufo::server {
@@ -27,8 +26,8 @@ std::mutex& TraceMutex() {
 
 // Guarded by TraceMutex. `Enabled()` reads the flag below instead, so call
 // sites that only ask whether to build a record never contend for the lock.
-int& TraceFd() {
-  static int fd = -1;
+platform::PlatformFile& TraceFd() {
+  static platform::PlatformFile fd = platform::kInvalidFile;
   return fd;
 }
 
@@ -59,7 +58,11 @@ std::string CurrentTimestamp() {
                           .count() %
                       1000;
   std::tm calendar{};
+#if defined(_WIN32)
+  (void)localtime_s(&calendar, &seconds);
+#else
   ::localtime_r(&seconds, &calendar);
+#endif
   std::array<char, 40> buffer{};
   const auto written = std::strftime(buffer.data(), buffer.size(),
                                      "%Y-%m-%d %H:%M:%S", &calendar);
@@ -72,14 +75,14 @@ std::string CurrentTimestamp() {
 }  // namespace
 
 std::optional<std::string> Trace::Open(const std::string& path) {
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
-                        S_IRUSR | S_IWUSR);
-  if (fd < 0) {
-    return std::string(std::strerror(errno));
+  std::error_code ec;
+  platform::PlatformFile fd = platform::OpenForAppend(path, ec);
+  if (!platform::FileValid(fd)) {
+    return ec.message();
   }
   const std::lock_guard lock(TraceMutex());
-  if (TraceFd() >= 0) {
-    ::close(TraceFd());
+  if (platform::FileValid(TraceFd())) {
+    platform::CloseFile(TraceFd());
   }
   TraceFd() = fd;
   TraceEnabled().store(true, std::memory_order_release);
@@ -89,9 +92,9 @@ std::optional<std::string> Trace::Open(const std::string& path) {
 void Trace::Close() {
   const std::lock_guard lock(TraceMutex());
   TraceEnabled().store(false, std::memory_order_release);
-  if (TraceFd() >= 0) {
-    ::close(TraceFd());
-    TraceFd() = -1;
+  if (platform::FileValid(TraceFd())) {
+    platform::CloseFile(TraceFd());
+    TraceFd() = platform::kInvalidFile;
   }
 }
 
@@ -125,37 +128,36 @@ void Trace::Write(const json::Value& record) {
   // concurrently. A failed write drops the record rather than stalling a
   // request on a full disk.
   const std::lock_guard lock(TraceMutex());
-  const int fd = TraceFd();
-  if (fd < 0) {
+  const platform::PlatformFile fd = TraceFd();
+  if (!platform::FileValid(fd)) {
     return;
   }
   // Every writer holds the lock, so the record starts at the current end. A
   // pipe or terminal cannot seek, and a torn record there cannot be undone.
-  const off_t start = ::lseek(fd, 0, SEEK_END);
+  std::error_code ec;
+  const std::uint64_t start = platform::SeekToEnd(fd, ec);
+  const bool seekable = !ec;
   std::string_view pending = text;
   while (!pending.empty()) {
-    const ssize_t written = ::write(fd, pending.data(), pending.size());
-    if (written < 0 && errno == EINTR) {
-      continue;
-    }
-    if (written <= 0) {
-      const std::string reason =
-          written < 0 ? std::strerror(errno) : "short write";
+    const std::size_t written =
+        platform::Write(fd, pending.data(), pending.size(), ec);
+    if (written == 0) {
+      const std::string reason = ec ? ec.message() : "short write";
       // A torn prefix would join the next record into one invalid line, so it
       // is cut back to the record's start. A sink that cannot be cut back
       // would corrupt every later record, and is closed instead.
       if (pending.size() == text.size() ||
-          (start >= 0 && ::ftruncate(fd, start) == 0)) {
+          (seekable && platform::Truncate(fd, start, ec))) {
         ReportWriteFailure(reason);
         return;
       }
-      ::close(fd);
-      TraceFd() = -1;
+      platform::CloseFile(fd);
+      TraceFd() = platform::kInvalidFile;
       TraceEnabled().store(false, std::memory_order_release);
       Logger::Warn("trace", "event=trace_disabled reason=" + reason);
       return;
     }
-    pending.remove_prefix(static_cast<std::size_t>(written));
+    pending.remove_prefix(written);
   }
 }
 

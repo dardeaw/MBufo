@@ -61,9 +61,63 @@
         "ENGINE_ENABLE_HIP": "ON",
         "MBUFO_BUILD_TOOLS": "ON"
       }
+    },
+    {
+      "name": "windows-npu",
+      "displayName": "Windows NPU-only (MinGW + vcpkg)",
+      "description": "Windows x86-64 NPU build for Strix Halo / Strix Point / Kraken Point: HIP off, HRX backend (MCDM/KMT). Requires env FASTFLOW_SDK_DIR (extracted fastflow-sdk-windows-x86_64.zip) and VCPKG_ROOT (vcpkg checkout; deps install with --triplet x64-mingw-static --host-triplet x64-mingw-static). See docs/WINDOWS_NPU_PORT.md.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUILD_TESTING": "OFF",
+        "ENGINE_ENABLE_HIP": "OFF",
+        "MBUFO_ENABLE_NPU": "ON",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-mingw-static",
+        "VCPKG_HOST_TRIPLET": "x64-mingw-static",
+        "MBUFO_NPU_INCLUDE_DIR": "$env{FASTFLOW_SDK_DIR}/share/fastflow-sdk/gemma4e/src/include",
+        "MBUFO_NPU_HRX_INCLUDE_DIR": "$env{FASTFLOW_SDK_DIR}/include",
+        "MBUFO_NPU_LIB_DIR": "$env{FASTFLOW_SDK_DIR}/lib"
+      }
+    },
+    {
+      "name": "windows-npu-test",
+      "displayName": "Windows NPU Tests",
+      "description": "Windows build with tests (platform smoke + NPU host tests)",
+      "inherits": "windows-npu",
+      "cacheVariables": {
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "linux-npu",
+      "displayName": "Linux HIP + NPU",
+      "description": "Production Linux build (auto-detected chip) with the HRX NPU backend. Requires env FASTFLOW_SDK_DIR (extracted fastflow-sdk-linux-x86_64) and system ROCm/deps.",
+      "inherits": "release",
+      "cacheVariables": {
+        "MBUFO_ENABLE_NPU": "ON",
+        "MBUFO_NPU_INCLUDE_DIR": "$env{FASTFLOW_SDK_DIR}/share/fastflow-sdk/gemma4e/src/include",
+        "MBUFO_NPU_HRX_INCLUDE_DIR": "$env{FASTFLOW_SDK_DIR}/include",
+        "MBUFO_NPU_LIB_DIR": "$env{FASTFLOW_SDK_DIR}/lib"
+      }
     }
   ],
   "buildPresets": [
+    {
+      "name": "windows-npu",
+      "displayName": "Windows NPU-only",
+      "configurePreset": "windows-npu"
+    },
+    {
+      "name": "windows-npu-test",
+      "displayName": "Windows NPU Tests",
+      "configurePreset": "windows-npu-test"
+    },
+    {
+      "name": "linux-npu",
+      "displayName": "Linux HIP + NPU",
+      "configurePreset": "linux-npu"
+    },
     {
       "name": "release",
       "displayName": "Release",
@@ -93,6 +147,14 @@
     }
   ],
   "testPresets": [
+    {
+      "name": "windows-npu",
+      "displayName": "Windows NPU Tests",
+      "configurePreset": "windows-npu-test",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
     {
       "name": "cpu-sanitizer",
       "displayName": "CPU ASan and UBSan Tests",

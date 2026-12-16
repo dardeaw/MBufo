@@ -140,6 +140,7 @@ bool FingerprintArtifactFile(std::string_view label,
   return FingerprintArtifact(label, *reader, fingerprint, error);
 }
 
+#if defined(ENGINE_ENABLE_HIP)
 void PrepareVision(
     const std::shared_ptr<models::qwen::vision::Encoder>& encoder) {
   if (!encoder)
@@ -166,6 +167,7 @@ void PrepareVision(
                    " device_heap_free_bytes=" + std::to_string(heap_free) +
                    " " + Logger::MemoryStatus());
 }
+#endif  // ENGINE_ENABLE_HIP (PrepareVision uploads to the GPU)
 
 #ifdef MBUFO_ENABLE_NPU
 mbufo::npu::NpuLaneConfig NpuLaneConfigForDevice(const std::string& device) {

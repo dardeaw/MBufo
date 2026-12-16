@@ -1,10 +1,5 @@
 #include "src/models/qwen3_tts/loader.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +12,7 @@
 #include <utility>
 
 #include "src/core/json.hpp"
+#include "src/core/platform/mapped_file.hpp"
 
 namespace mbufo::models::qwen3_tts {
 namespace {
@@ -33,51 +29,31 @@ public:
   MappedFile& operator=(const MappedFile&) = delete;
 
   MappedFile(MappedFile&& other) noexcept
-      : base_(std::exchange(other.base_, nullptr)), size_(other.size_) {}
+      : mapped_(std::move(other.mapped_)) {}
 
   MappedFile& operator=(MappedFile&& other) noexcept {
     if (this != &other) {
-      Unmap();
-      base_ = std::exchange(other.base_, nullptr);
-      size_ = other.size_;
+      mapped_ = std::move(other.mapped_);
     }
     return *this;
   }
 
-  void* base() const { return base_; }
-  std::size_t size() const { return size_; }
+  void* base() const {
+    return const_cast<std::uint8_t*>(mapped_.data());
+  }
+  std::size_t size() const { return mapped_.size(); }
 
   /// Maps the file read-only. Returns false on failure.
   bool Open(const std::string& path) {
-    struct stat status{};
-    if (stat(path.c_str(), &status) != 0 || status.st_size <= 0) {
-      return false;
-    }
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-      return false;
-    }
-    void* mapped = mmap(nullptr, static_cast<std::size_t>(status.st_size),
-                        PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapped == MAP_FAILED) {
-      return false;
-    }
-    base_ = mapped;
-    size_ = static_cast<std::size_t>(status.st_size);
-    return true;
+    mapped_ = platform::ReadOnlyMappedFile::Open(
+        std::filesystem::path(path));
+    return mapped_.valid();
   }
 
 private:
-  void Unmap() {
-    if (base_ != nullptr) {
-      munmap(base_, size_);
-      base_ = nullptr;
-    }
-  }
+  void Unmap() { mapped_.Close(); }
 
-  void* base_ = nullptr;
-  std::size_t size_ = 0;
+  platform::ReadOnlyMappedFile mapped_;
 };
 
 DType DTypeFromString(std::string_view name) {
@@ -196,8 +172,8 @@ std::vector<MappedRegion> LoadResult::RegionsFor(
   std::vector<MappedRegion> result;
   if (!store)
     return result;
-  const auto page_size = sysconf(_SC_PAGESIZE);
-  if (page_size <= 0 || page_size % 16 != 0)
+  const auto page_size = platform::SystemPageSize();
+  if (page_size == 0 || page_size % 16 != 0)
     throw std::runtime_error("TTS cannot determine mapped weight alignment");
   for (const auto& region : mapped_regions) {
     std::size_t begin = region.size, end = 0;

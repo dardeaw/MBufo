@@ -349,11 +349,15 @@ int RunVideo(std::span<const char* const> args) {
   }
 
   g_cancel_requested = 0;
+#if defined(_WIN32)
+  const auto previous_handler = std::signal(SIGINT, HandleInterrupt);
+#else
   struct sigaction action{};
   action.sa_handler = HandleInterrupt;
   sigemptyset(&action.sa_mask);
   struct sigaction previous{};
   (void)sigaction(SIGINT, &action, &previous);
+#endif
   minimax_h3::CancellationToken cancellation;
   std::jthread interrupt_watcher([&cancellation](const std::stop_token& stop) {
     while (!stop.stop_requested()) {
@@ -371,7 +375,11 @@ int RunVideo(std::span<const char* const> args) {
       &error);
   interrupt_watcher.request_stop();
   interrupt_watcher.join();
+#if defined(_WIN32)
+  (void)std::signal(SIGINT, previous_handler);
+#else
   (void)sigaction(SIGINT, &previous, nullptr);
+#endif
   if (!generated) {
     std::cerr << "Error: " << error << '\n';
     return cancellation.IsCancelled() ? 130 : 1;

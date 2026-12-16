@@ -16,7 +16,11 @@
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/quant/parallel.hpp"
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 namespace {
 bool CpuBaselineOn() {
   static const bool on = std::getenv("MBUFO_NPU_CPU_BASELINE") != nullptr;
@@ -26,14 +30,35 @@ thread_local bool g_cpu_pack_scope = false;  // CpuPackScope (Stage 66)
 bool CpuPackOn() { return CpuBaselineOn() || g_cpu_pack_scope; }
 using SgemmFn = void (*)(int, int, int, int, int, int, float, const float*, int,
                          const float*, int, float, float*, int);
+// Runtime library loading (dlopen on POSIX, LoadLibrary on Windows); the
+// handle is intentionally leaked so the function pointer outlives callers.
+void* DlOpenLib(const char* name) {
+#if defined(_WIN32)
+  return static_cast<void*>(LoadLibraryA(name));
+#else
+  return dlopen(name, RTLD_NOW);
+#endif
+}
+void* DlSymLib(void* handle, const char* symbol) {
+#if defined(_WIN32)
+  return reinterpret_cast<void*>(
+      GetProcAddress(static_cast<HMODULE>(handle), symbol));
+#else
+  return dlsym(handle, symbol);
+#endif
+}
 SgemmFn CpuSgemmFn() {
   static SgemmFn fn = [] {
-    void* h = dlopen("libopenblaso.so.0", RTLD_NOW);
+#if defined(_WIN32)
+    void* h = DlOpenLib("libopenblas.dll");
+#else
+    void* h = DlOpenLib("libopenblaso.so.0");
+#endif
     if (h == nullptr) return SgemmFn{nullptr};
     using SetT = void (*)(int);
-    if (auto st = reinterpret_cast<SetT>(dlsym(h, "openblas_set_num_threads")))
+    if (auto st = reinterpret_cast<SetT>(DlSymLib(h, "openblas_set_num_threads")))
       st(std::getenv("MBUFO_CPU_THREADS") != nullptr ? std::atoi(std::getenv("MBUFO_CPU_THREADS")) : 16);
-    return reinterpret_cast<SgemmFn>(dlsym(h, "cblas_sgemm"));
+    return reinterpret_cast<SgemmFn>(DlSymLib(h, "cblas_sgemm"));
   }();
   return fn;
 }

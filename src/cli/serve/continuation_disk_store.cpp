@@ -1,10 +1,26 @@
 #include "src/cli/serve/continuation_disk_store.hpp"
 
-#include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifndef LOCK_EX
+#define LOCK_EX 2
+#define LOCK_SH 1
+#define LOCK_NB 4
+#define LOCK_UN 8
+#endif
+#endif
 
 #include <algorithm>
 #include <array>
@@ -35,6 +51,8 @@
 #include <vector>
 
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/platform/fs.hpp"
+#include "src/core/platform/mapped_file.hpp"
 
 namespace mbufo::server {
 namespace {
@@ -94,39 +112,43 @@ constexpr std::string_view kTemporaryPrefix = ".tmp-";
 class ScopedFileDescriptor {
 public:
   ScopedFileDescriptor() = default;
-  explicit ScopedFileDescriptor(int descriptor) noexcept
+  explicit ScopedFileDescriptor(platform::PlatformFile descriptor) noexcept
       : descriptor_(descriptor) {}
-  ~ScopedFileDescriptor() {
-    if (descriptor_ >= 0) {
-      ::close(descriptor_);
-    }
-  }
+  ~ScopedFileDescriptor() { Close(); }
 
   ScopedFileDescriptor(const ScopedFileDescriptor&) = delete;
   ScopedFileDescriptor& operator=(const ScopedFileDescriptor&) = delete;
 
   ScopedFileDescriptor(ScopedFileDescriptor&& other) noexcept
-      : descriptor_(std::exchange(other.descriptor_, -1)) {}
+      : descriptor_(
+            std::exchange(other.descriptor_, platform::kInvalidFile)) {}
   ScopedFileDescriptor& operator=(ScopedFileDescriptor&& other) noexcept {
     if (this != &other) {
-      if (descriptor_ >= 0) {
-        ::close(descriptor_);
-      }
-      descriptor_ = std::exchange(other.descriptor_, -1);
+      Close();
+      descriptor_ =
+          std::exchange(other.descriptor_, platform::kInvalidFile);
     }
     return *this;
   }
 
-  [[nodiscard]] int get() const noexcept { return descriptor_; }
-  [[nodiscard]] int release() noexcept {
-    return std::exchange(descriptor_, -1);
+  [[nodiscard]] platform::PlatformFile get() const noexcept {
+    return descriptor_;
+  }
+  [[nodiscard]] platform::PlatformFile release() noexcept {
+    return std::exchange(descriptor_, platform::kInvalidFile);
   }
   [[nodiscard]] explicit operator bool() const noexcept {
-    return descriptor_ >= 0;
+    return platform::FileValid(descriptor_);
   }
 
 private:
-  int descriptor_{-1};
+  void Close() noexcept {
+    if (platform::FileValid(descriptor_)) {
+      platform::CloseFile(descriptor_);
+      descriptor_ = platform::kInvalidFile;
+    }
+  }
+  platform::PlatformFile descriptor_{platform::kInvalidFile};
 };
 
 class ScopedOperationPermit {
@@ -166,19 +188,32 @@ private:
 
 class ScopedFileLock {
 public:
-  ScopedFileLock(int descriptor, int operation) noexcept
-      : descriptor_(descriptor) {
+  ScopedFileLock(platform::PlatformFile file, int operation) noexcept
+      : file_(file) {
+#if defined(_WIN32)
+    OVERLAPPED overlapped{};
+    DWORD flags = 0;
+    if (operation & LOCK_EX) flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    if (operation & LOCK_NB) flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    acquired_ = LockFileEx(file_, flags, 0, 1, 0, &overlapped) != 0;
+#else
     int result;
     do {
-      result = ::flock(descriptor_, operation);
+      result = ::flock(file_, operation);
     } while (result != 0 && errno == EINTR);
     acquired_ = result == 0;
+#endif
   }
 
   ~ScopedFileLock() {
     if (acquired_) {
-      while (::flock(descriptor_, LOCK_UN) != 0 && errno == EINTR) {
+#if defined(_WIN32)
+      OVERLAPPED overlapped{};
+      (void)UnlockFileEx(file_, 0, 1, 0, &overlapped);
+#else
+      while (::flock(file_, LOCK_UN) != 0 && errno == EINTR) {
       }
+#endif
     }
   }
 
@@ -188,7 +223,7 @@ public:
   ScopedFileLock& operator=(const ScopedFileLock&) = delete;
 
 private:
-  int descriptor_;
+  platform::PlatformFile file_;
   bool acquired_{false};
 };
 
@@ -291,40 +326,32 @@ std::string ErrnoMessage(std::string_view operation) {
   return std::string(operation) + ": " + std::strerror(errno);
 }
 
-bool WriteAll(int descriptor, std::span<const std::uint8_t> bytes) noexcept {
+bool WriteAll(platform::PlatformFile file,
+              std::span<const std::uint8_t> bytes) noexcept {
   std::size_t offset = 0;
   while (offset < bytes.size()) {
-    const ssize_t written =
-        ::write(descriptor, bytes.data() + offset, bytes.size() - offset);
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return false;
-    }
+    std::error_code ec;
+    const std::size_t written = platform::Write(
+        file, bytes.data() + offset, bytes.size() - offset, ec);
     if (written == 0) {
       return false;
     }
-    offset += static_cast<std::size_t>(written);
+    offset += written;
   }
   return true;
 }
 
-bool ReadAll(int descriptor, std::span<std::uint8_t> bytes) noexcept {
+bool ReadAll(platform::PlatformFile file,
+             std::span<std::uint8_t> bytes) noexcept {
   std::size_t offset = 0;
   while (offset < bytes.size()) {
-    const ssize_t count =
-        ::read(descriptor, bytes.data() + offset, bytes.size() - offset);
-    if (count < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return false;
-    }
+    std::error_code ec;
+    const std::size_t count = platform::Read(
+        file, bytes.data() + offset, bytes.size() - offset, ec);
     if (count == 0) {
       return false;
     }
-    offset += static_cast<std::size_t>(count);
+    offset += count;
   }
   return true;
 }
@@ -596,9 +623,7 @@ struct ContinuationDiskStore::Impl {
     queue_changed.notify_all();
     if (writer.joinable())
       writer.join();
-    if (directory_fd >= 0) {
-      ::close(directory_fd);
-    }
+
   }
 
   void PersistQueued() noexcept {
@@ -669,27 +694,34 @@ struct ContinuationDiskStore::Impl {
       }
     }
 
-    struct stat status{};
-    if (::lstat(options.directory.c_str(), &status) != 0) {
+    platform::Directory dir;
+    if (!dir.Open(options.directory, error)) {
       throw std::runtime_error(
-          ErrnoMessage("failed to inspect continuation disk directory"));
+          "failed to open continuation disk directory: " + error.message());
     }
-    if (!S_ISDIR(status.st_mode) || S_ISLNK(status.st_mode) ||
-        status.st_uid != ::geteuid()) {
+    // Ownership/privacy: stat the leaf through its parent and require the
+    // owner-only policy (Directory::Open already refused a symlink leaf).
+    {
+      platform::Directory parent;
+      const auto parent_path = options.directory.parent_path();
+      platform::FileInfo info{};
+      const std::string leaf = options.directory.filename().string();
+      const bool owned =
+          parent.Open(parent_path.empty() ? std::filesystem::path(".")
+                                          : parent_path,
+                      error) &&
+          platform::StatAt(parent, leaf, false, &info, error) &&
+          !info.regular && platform::OwnerOnly(info, 0, 0);
+      if (!owned) {
+        throw std::runtime_error(
+            "continuation disk directory is not a private owned directory");
+      }
+    }
+    if (!platform::RestrictToOwner(options.directory)) {
       throw std::runtime_error(
-          "continuation disk directory is not a private owned directory");
+          "failed to secure continuation disk directory");
     }
-    if (::chmod(options.directory.c_str(), S_IRWXU) != 0) {
-      throw std::runtime_error(
-          ErrnoMessage("failed to secure continuation disk directory"));
-    }
-
-    directory_fd = ::open(options.directory.c_str(),
-                          O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (directory_fd < 0) {
-      throw std::runtime_error(
-          ErrnoMessage("failed to open continuation disk directory"));
-    }
+    directory_ = std::move(dir);
   }
 
   void Emit(ContinuationDiskEventAction action,
@@ -759,19 +791,16 @@ struct ContinuationDiskStore::Impl {
   }
 
   [[nodiscard]] bool SafeRegularFile(std::string_view filename,
-                                     struct stat* status) const noexcept {
+                                     platform::FileInfo* info) const noexcept {
     if (filename.empty() || filename.find('/') != std::string_view::npos ||
-        filename.find("..") != std::string_view::npos || status == nullptr) {
+        filename.find("..") != std::string_view::npos || info == nullptr) {
       return false;
     }
-    if (::fstatat(directory_fd, std::string(filename).c_str(), status,
-                  AT_SYMLINK_NOFOLLOW) != 0) {
+    std::error_code ec;
+    if (!platform::StatAt(directory_, filename, false, info, ec)) {
       return false;
     }
-    return S_ISREG(status->st_mode) && !S_ISLNK(status->st_mode) &&
-           status->st_uid == ::geteuid() &&
-           (status->st_mode & (S_IRWXG | S_IRWXO)) == 0 &&
-           (status->st_mode & S_IRUSR) != 0;
+    return info->regular && platform::OwnerOnly(*info, 0077, 0400);
   }
 
   [[nodiscard]] bool ReadImage(std::string_view filename,
@@ -781,54 +810,54 @@ struct ContinuationDiskStore::Impl {
     if (image == nullptr || failure_reason == nullptr) {
       return false;
     }
-    struct stat status{};
+    platform::FileInfo status{};
     if (!SafeRegularFile(filename, &status)) {
       *failure_reason = ContinuationDiskEventReason::kUnsafeFile;
       return false;
     }
-    if (file_bytes != nullptr && status.st_size > 0)
-      *file_bytes = static_cast<std::size_t>(status.st_size);
-    if (status.st_size <= 0 ||
-        static_cast<std::uint64_t>(status.st_size) >
-            static_cast<std::uint64_t>(options.staging_capacity_bytes)) {
-      *failure_reason = status.st_size > 0
+    if (file_bytes != nullptr)
+      *file_bytes = static_cast<std::size_t>(status.size);
+    if (status.size == 0 || status.size > options.staging_capacity_bytes) {
+      *failure_reason = status.size > 0
                             ? ContinuationDiskEventReason::kStagingCapacity
                             : ContinuationDiskEventReason::kCorrupt;
       return false;
     }
-    const ScopedFileDescriptor file(
-        ::openat(directory_fd, std::string(filename).c_str(),
-                 O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    std::error_code open_ec;
+    const ScopedFileDescriptor file(platform::OpenAt(
+        directory_, filename, platform::FileMode::kRead, open_ec));
     if (!file) {
       *failure_reason = ContinuationDiskEventReason::kIoFailure;
       return false;
     }
-    image->resize(static_cast<std::size_t>(status.st_size));
+    image->resize(static_cast<std::size_t>(status.size));
     if (!ReadAll(file.get(), *image)) {
       *failure_reason = ContinuationDiskEventReason::kIoFailure;
       return false;
     }
     std::uint8_t trailing = 0;
     while (true) {
-      const ssize_t count = ::read(file.get(), &trailing, 1);
-      if (count < 0 && errno == EINTR) {
-        continue;
+      std::error_code ec;
+      const std::size_t count = platform::Read(file.get(), &trailing, 1, ec);
+      if (count == 0 && ec) {
+        *failure_reason = ContinuationDiskEventReason::kIoFailure;
+        return false;
       }
       if (count != 0) {
-        *failure_reason = count < 0 ? ContinuationDiskEventReason::kIoFailure
-                                    : ContinuationDiskEventReason::kCorrupt;
+        *failure_reason = ContinuationDiskEventReason::kCorrupt;
         return false;
       }
       break;
     }
     // Restore uses the in-memory copy; drop the page-cache one.
-    (void)::posix_fadvise(file.get(), 0, 0, POSIX_FADV_DONTNEED);
+    platform::Advise(file.get(), platform::AdviseHint::kDontNeed, 0, 0);
     return true;
   }
 
   void RemoveFileOnly(std::string_view filename) const noexcept {
     if (!filename.empty()) {
-      (void)::unlinkat(directory_fd, std::string(filename).c_str(), 0);
+      std::error_code ec;
+      (void)platform::Unlink(directory_, filename, ec);
     }
   }
 
@@ -847,7 +876,11 @@ struct ContinuationDiskStore::Impl {
         // Publishers hold a shared directory lock from before temporary-file
         // creation through rename. Defer orphan cleanup while any is active;
         // readers must not wait for another store's potentially long write.
-        const ScopedFileLock cleanup_lock(directory_fd, LOCK_EX | LOCK_NB);
+        std::error_code lock_ec;
+        const ScopedFileDescriptor lock_file(platform::OpenAt(
+            directory_, ".lock", platform::FileMode::kOpenOrCreate, lock_ec));
+        const ScopedFileLock cleanup_lock(lock_file.get(),
+                                          LOCK_EX | LOCK_NB);
         if (cleanup_lock)
           RemoveFileOnly(filename);
         continue;
@@ -971,8 +1004,9 @@ struct ContinuationDiskStore::Impl {
     if (entry == entries.end()) {
       return true;
     }
-    if (::unlinkat(directory_fd, entry->filename.c_str(), 0) != 0 &&
-        errno != ENOENT) {
+    std::error_code unlink_ec;
+    if (!platform::Unlink(directory_, entry->filename, unlink_ec) &&
+        unlink_ec != std::errc::no_such_file_or_directory) {
       Emit(ContinuationDiskEventAction::kSkipped,
            ContinuationDiskEventReason::kIoFailure, entry->file_bytes,
            entry->payload_bytes, entry->tokens.size());
@@ -1042,10 +1076,10 @@ struct ContinuationDiskStore::Impl {
     for (int attempt = 0; attempt < 64; ++attempt) {
       const std::string filename =
           digest + "-" + UniqueSuffix() + std::string(kFileSuffix);
-      struct stat status{};
-      if (::fstatat(directory_fd, filename.c_str(), &status,
-                    AT_SYMLINK_NOFOLLOW) != 0 &&
-          errno == ENOENT) {
+      platform::FileInfo info{};
+      std::error_code ec;
+      if (!platform::StatAt(directory_, filename, false, &info, ec) &&
+          ec == std::errc::no_such_file_or_directory) {
         return filename;
       }
     }
@@ -1059,16 +1093,20 @@ struct ContinuationDiskStore::Impl {
                                   std::size_t payload_bytes) {
     // Save serializes publishers in this instance with write_mutex, and
     // startup indexing completes before its worker starts. Thus no two lock
-    // owners in this instance can share directory_fd's open file description.
-    const ScopedFileLock publication_lock(directory_fd, LOCK_SH);
+    // owners in this instance can share the lock file's open description.
+    // (POSIX locks the directory itself; Windows locks a lock file in it —
+    // same cooperating processes, same exclusion.)
+    std::error_code lock_ec;
+    const ScopedFileDescriptor lock_file(platform::OpenAt(
+        directory_, ".lock", platform::FileMode::kOpenOrCreate, lock_ec));
+    const ScopedFileLock publication_lock(lock_file.get(), LOCK_SH);
     if (!publication_lock)
       return false;
     const std::string temporary_filename =
         std::string(kTemporaryPrefix) + UniqueSuffix();
-    ScopedFileDescriptor temporary(
-        ::openat(directory_fd, temporary_filename.c_str(),
-                 O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                 S_IRUSR | S_IWUSR));
+    ScopedFileDescriptor temporary(platform::OpenAt(
+        directory_, temporary_filename, platform::FileMode::kCreateNew,
+        lock_ec));
     if (!temporary) {
       return false;
     }
@@ -1100,7 +1138,8 @@ struct ContinuationDiskStore::Impl {
         throw std::runtime_error("snapshot serialization truncated");
       }
       const auto checksum = hasher.FinishHex();
-      if (::lseek(temporary.get(), kChecksumOffset, SEEK_SET) < 0 ||
+      std::error_code seek_ec;
+      if (!platform::SeekTo(temporary.get(), kChecksumOffset, seek_ec) ||
           !WriteAll(temporary.get(),
                     {reinterpret_cast<const std::uint8_t*>(checksum.data()),
                      checksum.size()})) {
@@ -1109,28 +1148,28 @@ struct ContinuationDiskStore::Impl {
     } catch (...) {
       valid = false;
     }
-    valid = valid && ::fsync(temporary.get()) == 0;
+    {
+      std::error_code sync_ec;
+      valid = valid && platform::SyncFile(temporary.get(), sync_ec);
+    }
     if (valid) {
       // The image is durable now. Drop its clean pages so multi-GB snapshots
       // don't accumulate in the page cache.
-      (void)::posix_fadvise(temporary.get(), 0, 0, POSIX_FADV_DONTNEED);
+      platform::Advise(temporary.get(), platform::AdviseHint::kDontNeed, 0, 0);
     }
-    const int raw_descriptor = temporary.release();
-    if (::close(raw_descriptor) != 0) {
-      valid = false;
-    }
+    platform::CloseFile(temporary.release());
     if (!valid) {
       RemoveFileOnly(temporary_filename);
       return false;
     }
-    if (::renameat(directory_fd, temporary_filename.c_str(), directory_fd,
-                   std::string(final_filename).c_str()) != 0) {
+    if (!platform::Rename(directory_, temporary_filename, directory_,
+                          std::string(final_filename), lock_ec)) {
       RemoveFileOnly(temporary_filename);
       return false;
     }
-    if (::fsync(directory_fd) != 0) {
+    if (!platform::SyncDirectory(directory_, lock_ec)) {
       RemoveFileOnly(final_filename);
-      (void)::fsync(directory_fd);
+      (void)platform::SyncDirectory(directory_, lock_ec);
       return false;
     }
     return true;
@@ -1398,8 +1437,7 @@ struct ContinuationDiskStore::Impl {
 
   void TouchEntry(EntryIterator entry) {
     entry->last_access = std::filesystem::file_time_type::clock::now();
-    (void)::utimensat(directory_fd, entry->filename.c_str(), nullptr,
-                      AT_SYMLINK_NOFOLLOW);
+    (void)platform::TouchAt(directory_, entry->filename);
   }
 
   [[nodiscard]] std::vector<std::size_t> SharedPrefixBoundaries(
@@ -1472,7 +1510,7 @@ struct ContinuationDiskStore::Impl {
   ContinuationDiskStoreOptions options;
   EventSink event_sink;
   KeyHashFunction key_hash;
-  int directory_fd{-1};
+  platform::Directory directory_;
   mutable std::binary_semaphore operation_gate{1};
   std::mutex write_mutex;
   std::list<Entry> entries;

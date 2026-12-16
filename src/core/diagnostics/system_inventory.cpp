@@ -7,6 +7,8 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#include "src/core/platform/os_info.hpp"
+
 namespace mbufo::diagnostics {
 
 namespace {
@@ -112,6 +114,36 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
   }
 #else
   inv.gpu.availability = "uncompiled (ENGINE_ENABLE_HIP=OFF)";
+#endif
+
+#if defined(_WIN32)
+  // The sysfs/HIP inventory above reads Linux interfaces and falls back to
+  // the reference-machine defaults on Windows. Report unknowns instead of
+  // claiming Strix Halo hardware that is not there; the NPU is probed by
+  // the HRX runtime (fastflow probe), not by this inventory.
+  inv.gpu.name = "unknown (not probed on Windows)";
+  inv.gpu.architecture = "unknown";
+  inv.gpu.raw_arch_name.clear();
+  inv.gpu.compute_units = 0;
+  inv.gpu.driver_name = "amdkmdag (Windows display driver)";
+  inv.gpu.pci_id.clear();
+  inv.gpu.pci_slot.clear();
+  inv.gpu.power_mode = "unknown";
+  inv.gpu.availability = "not probed on Windows (NPU via HRX/MCDM)";
+  inv.gpu.source = "Windows (sysfs/HIP inventory unavailable)";
+  inv.toolchain.kernel_release = "windows";
+  inv.toolchain.amdgpu_status = "n/a (Windows)";
+  inv.toolchain.rocm_version = "n/a (Windows NPU via HRX/MCDM)";
+  inv.toolchain.cxx_compiler = "see build (MinGW-w64/MSVC)";
+  inv.toolchain.source = "Windows";
+  if (const auto mem = platform::QueryHostMemory()) {
+    inv.memory.total_bytes = mem->total_bytes;
+    inv.memory.available_bytes = mem->available_bytes;
+    inv.memory.free_bytes = mem->available_bytes;
+    inv.memory.is_unified = true;
+    inv.memory.memory_type = "system RAM";
+    inv.memory.source = "GlobalMemoryStatusEx";
+  }
 #endif
 
   return inv;

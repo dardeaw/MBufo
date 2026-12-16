@@ -20,7 +20,7 @@
 #endif
 
 namespace mbufo::platform {
-#if defined(_WIN32)
+#if defined(_WIN32) && (defined(_MSC_VER) || defined(__clang__))
 namespace detail {
 
 inline int PrefaultExceptionFilter(EXCEPTION_POINTERS* exception,
@@ -52,6 +52,21 @@ inline DWORD TouchMappedPages(std::uintptr_t begin, std::size_t bytes,
                                       &error)) {
   }
   return error;
+}
+
+}  // namespace detail
+#elif defined(_WIN32)
+namespace detail {
+// MinGW-w64 g++ has no SEH __try syntax; touch directly. Callers only
+// prefault validated mappings, so a fault here means a corrupt mapping
+// that would crash a later read anyway.
+inline DWORD TouchMappedPages(std::uintptr_t begin, std::size_t bytes,
+                              std::size_t page_size) noexcept {
+  const auto* touch = reinterpret_cast<volatile const std::uint8_t*>(begin);
+  for (std::size_t i = 0; i < bytes; i += page_size) {
+    static_cast<void>(touch[i]);
+  }
+  return ERROR_SUCCESS;
 }
 
 }  // namespace detail
@@ -92,8 +107,10 @@ inline void PrefaultMappedRange(const void* data, std::size_t bytes) {
   const auto chunks = bytes / kChunkBytes + (bytes % kChunkBytes != 0);
   std::atomic<std::size_t> next{0};
   std::atomic<int> failure{0};
-#if defined(_WIN32)
+#if defined(_WIN32) && (defined(_MSC_VER) || defined(__clang__))
   // Windows 8+; returns immediately, prefetching into the standby list.
+  // (MinGW headers/ld do not expose it reliably; the touch loop below
+  // still faults the pages in on that toolchain.)
   WIN32_MEMORY_RANGE_ENTRY entry{reinterpret_cast<void*>(begin), bytes};
   PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
 #endif

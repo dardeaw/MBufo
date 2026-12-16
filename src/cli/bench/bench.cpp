@@ -22,16 +22,16 @@
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
-#include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
-#include "src/models/deepseek_v4_flash/engine.hpp"
-#include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/gemma4/engine.hpp"
 #include "src/testing/compare/logit_comparator.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 
 #include "src/core/hip/hip_utils.hpp"
+#include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
+#include "src/models/deepseek_v4_flash/engine.hpp"
+#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/gemma4/engine.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
@@ -1173,6 +1173,9 @@ int RunQwen38FlashNextBenchmark(
 
 }  // namespace
 
+// Bench model helpers below call HIP-only engines (Flash-Next, Gemma4);
+// they are only reached from the ENGINE_ENABLE_HIP branch of RunBench.
+#if defined(ENGINE_ENABLE_HIP)
 std::size_t FlashNextBenchContext(const BenchOptions& options) {
   const auto max_or_zero = [](const std::vector<std::size_t>& values) {
     return values.empty() ? std::size_t{0}
@@ -1200,6 +1203,7 @@ bool ResolveFlashNextBenchYarn(
       static_cast<std::uint32_t>(context), native, options.enable_yarn, scaling,
       error);
 }
+#endif  // ENGINE_ENABLE_HIP (FlashNext bench helpers)
 
 void PrintBenchHelp(std::string_view program_name) {
   BenchOptions opt;
@@ -1288,7 +1292,7 @@ std::optional<BenchOptions> ParseBenchOptions(std::span<const char* const> args,
   return opt;
 }
 
-
+#if defined(ENGINE_ENABLE_HIP)
 namespace {
 bool IsGemma4(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture") == "gemma4";
@@ -1473,6 +1477,7 @@ int RunGemmaBenchmark(
   }
   return 0;
 }
+#endif  // ENGINE_ENABLE_HIP (bench model helpers)
 
 int RunBench(std::span<const char* const> args) {
   std::string parse_err;
