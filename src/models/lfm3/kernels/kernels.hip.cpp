@@ -158,6 +158,36 @@ __global__ void GatedConvDecodeKernel(const float* __restrict__ bct_row,
   gated[c] = bct_row[hidden + c] * acc;
 }
 
+// Fused conv decode step: same per-channel math/order as
+// GatedConvDecodeKernel + ConvStateShiftKernel, in one launch with a
+// real thread block per channel tile (256 threads x 8 channels).
+// State read for tap j+1 must happen before the shift overwrites it,
+// so taps are read into registers first (kernel <= 8 taps in practice;
+// the loop here is structural, taps beyond 8 fall back by tap count
+// guard in the launcher).
+__global__ void __launch_bounds__(256) GatedConvDecodeFusedKernel(
+    const float* __restrict__ bct_row, const __half* __restrict__ conv_w,
+    float* __restrict__ gated, float* __restrict__ state,
+    std::uint32_t hidden, std::uint32_t kernel) {
+  const std::uint32_t c0 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c0 >= hidden) return;
+  float bx_new = bct_row[c0] * bct_row[2 * hidden + c0];
+  float acc = 0.0f;
+  float taps[8];
+#pragma unroll
+  for (std::uint32_t j = 0; j + 1 < kernel; ++j) {
+    taps[j] = state[j * hidden + c0];
+    acc += taps[j] * __half2float(conv_w[j * hidden + c0]);
+  }
+  acc += bx_new * __half2float(conv_w[(kernel - 1) * hidden + c0]);
+  gated[c0] = bct_row[hidden + c0] * acc;
+  // shift (reads already-captured taps; last slot gets bx_new)
+  for (std::uint32_t j = 0; j + 1 < kernel; ++j) {
+    state[j * hidden + c0] =
+        (j + 2 < kernel) ? taps[j + 1] : bx_new;
+  }
+}
+
 // Compact shift kernel: state[c + j*H] = (j+1 < K-1) ? old state[c+(j+1)*H]
 // : B_new[c] * x_new[c]. Launched over (channel-blocks x (K-1) threads).
 __global__ void ConvStateShiftKernel(float* __restrict__ state,
@@ -396,6 +426,12 @@ void GatedConvPrefill(const float* bct, const __half* conv_w, float* gated,
 void GatedConvDecode(const float* bct_row, const __half* conv_w, float* gated,
                      float* state, std::uint32_t hidden, std::uint32_t kernel,
                      hipStream_t stream) {
+  if (kernel <= 8u) {
+    hipLaunchKernelGGL(GatedConvDecodeFusedKernel,
+                       dim3((hidden + 255u) / 256u), dim3(256), 0, stream,
+                       bct_row, conv_w, gated, state, hidden, kernel);
+    return;
+  }
   hipLaunchKernelGGL(GatedConvDecodeKernel, dim3(hidden), dim3(1), 0, stream,
                      bct_row, conv_w, gated, state, hidden, kernel);
   if (kernel > 1) {
