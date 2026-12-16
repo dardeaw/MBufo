@@ -1000,8 +1000,12 @@ struct Lfm3VisionWeights {
   // Each linear keeps both forms when Q4NX is enabled; in the default FP32
   // form only the fp32 member is populated.
   struct Lin {
-    std::vector<float> fp32;    // W[N,K] row-major
-    npu::QuantWeightMatrix q4;  // packed (when use_q4nx)
+    // Weights are stored BF16 (the checkpoint's native format, 2 bytes/elem):
+    // converting to FP32 on use is exact, so host GEMMs keep full precision
+    // at half the resident memory of FP32 storage (379 MB vs 758 MB total).
+    std::vector<std::uint16_t> bf16;     // W[N,K] row-major, BF16 bits
+    mutable std::vector<float> scratch;  // FP32 conversion buffer (host path)
+    npu::QuantWeightMatrix q4;           // packed (when use_q4nx)
     std::size_t n{0}, k{0};
   };
   Lin patch_w;                    // [1024, 1536]
@@ -1036,15 +1040,24 @@ bool ReadLin(npu::NpuQuantGemmEngine* engine, bool use_q4nx,
              std::string* error) {
   out->n = n;
   out->k = k;
-  if (!r.ReadF32(name, n * k, &out->fp32, error))
+  std::vector<float> fp32;
+  if (!r.ReadF32(name, n * k, &fp32, error))
     return false;
+  // The checkpoint stores these weights in BF16, so FP32 -> BF16 here is
+  // exact (every value came from a BF16 bit pattern).
+  out->bf16.resize(fp32.size());
+  for (std::size_t i = 0; i < fp32.size(); ++i) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &fp32[i], sizeof(bits));
+    out->bf16[i] = static_cast<std::uint16_t>(bits >> 16U);
+  }
   if (use_q4nx) {
     const std::size_t np = Up256Vision(n), kp = Up256Vision(k);
-    std::vector<float> padded(out->fp32.begin(), out->fp32.begin() + n * k);
+    std::vector<float> padded(fp32.begin(), fp32.begin() + n * k);
     if (np != n || kp != k) {
       padded.assign(np * kp, 0.0F);
       for (std::size_t i = 0; i < n; ++i)
-        std::copy_n(out->fp32.data() + i * k, k, padded.data() + i * kp);
+        std::copy_n(fp32.data() + i * k, k, padded.data() + i * kp);
     }
     if (!engine->PackMatrixNK(padded.data(), np, kp, npu::NpuQuantMode::kQ4Q4nx,
                               true, &out->q4, error))
@@ -1143,16 +1156,22 @@ bool LinearQ4(npu::NpuQuantGemmEngine* engine, const std::vector<float>& x,
               std::size_t M, std::size_t K, const Lfm3VisionWeights::Lin& lin,
               std::size_t N, const float* bias, std::vector<float>* y,
               std::string* error) {
-  if (lin.fp32.empty() || lin.n != N || lin.k != K) {
+  if (lin.bf16.empty() || lin.n != N || lin.k != K) {
     if (error != nullptr)
       *error = "lfm3 vision linear shape mismatch";
     return false;
   }
   const bool use_q4nx = lin.q4.blocks.size() > 0;
   if (!use_q4nx) {
+    if (lin.scratch.size() != lin.bf16.size())
+      lin.scratch.resize(lin.bf16.size());
+    for (std::size_t i = 0; i < lin.bf16.size(); ++i) {
+      const std::uint32_t bits = static_cast<std::uint32_t>(lin.bf16[i]) << 16U;
+      std::memcpy(&lin.scratch[i], &bits, sizeof(float));
+    }
     y->resize(M * N);
-    return npu::NpuQuantGemmEngine::CpuGemmNK(x.data(), M, lin.fp32.data(), N,
-                                              K, bias, y->data(), nullptr);
+    return npu::NpuQuantGemmEngine::CpuGemmNK(x.data(), M, lin.scratch.data(),
+                                              N, K, bias, y->data(), nullptr);
   }
   const npu::QuantWeightMatrix& w = lin.q4;
   const std::size_t kp = Up256Vision(K);

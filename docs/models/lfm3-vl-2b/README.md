@@ -16,7 +16,9 @@ Status: end-to-end validated through the NPU vision service (`/v1/vision`).
   accumulation all stay at cos 0.94, so the loss is inside the kernel's
   in-block accumulation, which no host-side workaround recovers. Set
   `MBUFO_LFM3_VISION_Q4NX=1` to pack vision GEMMs Q4NX anyway
-  (known-inaccurate).
+  (known-inaccurate). Vision weights are stored BF16 (379 MB resident; the
+  checkpoint's native format, so the FP32 conversion on use is exact) and
+  the LM runs Q4NX.
 - Language: LFM3 (2048/7680, 16/4 heads, head_dim 128, 24 layers) with
   gated short-conv layers (width-7 depthwise, rolling state), sandwich
   norms, per-head sigmoid attention gate, sliding-window (256) layers and
