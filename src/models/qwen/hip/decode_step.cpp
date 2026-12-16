@@ -289,8 +289,8 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
       // d_ffn_act, out = d_ffn_out) directly.
       const auto ffn_view = mbufo::models::qwen::MakeFfnView(layer, config);
       mbufo::models::qwen::FfnForward(
-          module_ctx, ffn_view, decode_scratch.normed, ffn_scratch.activation,
-          ffn_scratch.activation, ffn_scratch.activation, ffn_scratch.out);
+          module_ctx, ffn_view, decode_scratch.normed, ffn_scratch.gate,
+          ffn_scratch.up, ffn_scratch.activation, ffn_scratch.out);
     }
 
     // Residual Add
