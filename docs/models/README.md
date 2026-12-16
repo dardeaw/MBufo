@@ -7,6 +7,9 @@ are downloaded separately and are not part of the runtime package.
 | Model | Weights / supported inputs | Guide |
 | --- | --- | --- |
 | DeepSeek V4 Flash | Flash 0731 mixed IQ2/Q2/Q8 GGUF; text | [Usage and modes](deepseek-v4-flash/README.md) |
+| DeepSeek V4.1 Flash | UD-IQ2_XXS GGUF + DSpark draft; text | [Usage and modes](deepseek-v4-flash/README.md) |
+| Qwen3.5 Dense (0.8B–9B) | Q4_K_M GGUF; text | [Usage and verification](qwen3.5-4b/README.md) |
+| YuE2-3B (GPU) | BF16 safetensors; text to music | `serve audio-generation` / `/v1/audio/generations` |
 | Qwen3.8 27B | Q4/Q8 GGUF; text/images | [Usage and modes](qwen3.8-27b/README.md) |
 | Qwen4-35B-A3B | `qwen4exp` UD-Q4_K_XL / UD-Q4_K_M GGUF + MTP sidecar; text/images | [Usage and modes](qwen4-35b-a3b/README.md) |
 | Qwen3.8 Flash-Next | Sharded Q4 GGUF; text/images | [Usage and modes](qwen3.8-flash-next/README.md) |

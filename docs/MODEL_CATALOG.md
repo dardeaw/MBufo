@@ -27,6 +27,9 @@ For quantization compatibility details and loader rules, see [QUANT_FORMATS.md](
 | **Muse Glimmer 30B** | 30B | DFlash (~89%) | ATEM tool calling, W8A8 / Q8_0 execution |
 | **Llama-3.1-8B** | 8B Dense | — | Standard dense GQA support |
 | **DeepSeek V4 Flash** | MoE (IQ2/Q2/Q8 mixed GGUF) | DSpark | MLA decode, ds4-parity kernels, ~81 GiB resident |
+| **DeepSeek V4.1 Flash** | MoE (UD-IQ2_XXS GGUF + DSpark draft) | DSpark | MLA decode, Engram layers, streamed IQ1_S experts with component-cache claim, wide prefill |
+| **Qwen3.5 Dense (0.8B / 2B / 4B / 9B)** | 0.8–9B Dense | — | Hybrid Gated-DeltaNet/attention (`qwen35`) on the Qwen HIP runner; measured on 9B Q4_K_M (see [MIXED_BATCH](MIXED_BATCH.md)); the 4B is also served as an NPU vision model (below) |
+| **YuE2-3B** | 3B MoT | — | Music generation: ABC plan → semantic → acoustic flow matching → VAE vocoder; `serve audio-generation` + HTTP job API (`/v1/audio/generations`) |
 | **Inkling-2-Mini** | 26B-A5.4B Loop-MoE | DSpark (BF16 / Q8_0) | 3x looped core + `mmproj-BF16` Vision, WMMA Split-K verify, native tool calling |
 | **Laguna 2.1 (XS / S)** | 33B-A3B / 118B-A8B MoE | — | Hybrid 1:3 Global (YaRN) / SWA-512 RoPE, softplus per-head gate, sigmoid+bias top-8/10 MoE + shared expert |
 | **Qwen3-Embedding-0.6B** | 0.6B | — | Single-prefill pooled executor |

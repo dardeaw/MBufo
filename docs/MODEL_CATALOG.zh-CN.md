@@ -27,6 +27,9 @@
 | **Muse Glimmer 30B** | 30B | DFlash（约 89%） | ATEM 工具调用、W8A8 / Q8_0 支持 |
 | **Llama-3.1-8B** | 8B Dense | — | 标准 Dense GQA 支持 |
 | **DeepSeek V4 Flash** | MoE（IQ2/Q2/Q8 混合 GGUF） | DSpark | MLA decode、ds4 一致 kernel、约 81 GiB 常驻 |
+| **DeepSeek V4.1 Flash** | MoE（UD-IQ2_XXS GGUF + DSpark draft） | DSpark | MLA decode、Engram 层、流式 IQ1_S experts（component-cache claim）、wide prefill |
+| **Qwen3.5 Dense（0.8B / 2B / 4B / 9B）** | 0.8–9B Dense | — | Hybrid Gated-DeltaNet/attention（`qwen35`）走 Qwen HIP runner；9B Q4_K_M 已实测（见 [MIXED_BATCH](MIXED_BATCH.md)）；4B 另有 NPU vision 入口（见下） |
+| **YuE2-3B** | 3B MoT | — | 音乐生成：ABC plan → semantic → acoustic flow matching → VAE vocoder；`serve audio-generation` + HTTP job API（`/v1/audio/generations`） |
 | **Inkling-2-Mini** | 26B-A5.4B Loop-MoE | DSpark（BF16 / Q8_0） | 3x 循环核心 + `mmproj-BF16` 视觉、WMMA Split-K 验证、原生 Tool Calling |
 | **Laguna 2.1 (XS / S)** | 33B-A3B / 118B-A8B MoE | — | 1:3 全局（YaRN）/ SWA-512 双 RoPE、per-head softplus gate、sigmoid+bias top-8/10 MoE + 共享专家 |
 | **Qwen3-Embedding-0.6B** | 0.6B | — | 缓存池化 Single-Prefill 执行器 |
@@ -51,10 +54,13 @@
 | **Qwen3-TTS 12Hz 1.7B** | 1.7B | 仅 Q8（禁用 Q4，cos 0.981） | `POST /v1/audio/speech` | ✅ 已上线（`qwen3-tts-1.7b-npu`，含 ICL 声音克隆；语音与说话人编码器在 NPU） |
 | **FLUX.2-klein-4B** | 4B DiT | 仅 Q8（禁用 Q4，cos 0.853） | `POST /v1/images/generations`、`/v1/images/edits` | ✅ 已上线（`flux2-klein-4b-npu`；E2E cos(pipe)=0.9485 q8） |
 | **Z-Image-Turbo** | DiT | 仅 Q8（禁用 Q4，cos 0.975） | `POST /v1/images/generations`、`/v1/images/edits` | ✅ 已上线（`z-image-turbo-npu`；E2E cos(pipe)=0.9918 q8） |
+| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | Q8 默认 / Q4（`MBUFO_MOSS_QUANT=q4`） | `POST /v1/images/generations`、`POST /v1/images/jobs` | ✅ Served（`serve image --backend npu`；TE/DiT 逐层 cos ≥0.999 host path） |
 | **PP-OCRv5** | det + rec | Paddle 图执行器（卷积／矩阵乘在主机，长序列注意力在 NPU） | `POST /v1/ocr` | ✅ 已上线（`ppocrv5-npu`；可于 `/admin` 加载，并提供 MCP `mbufo_ocr`） |
 | **GOT-OCR2** | SAM ViT + 0.5B LM | 图执行器 + NPU Q8 解码器 | `POST /v1/ocr` | ✅ 已上线（`got-ocr2-npu`；可于 `/admin` 加载，并提供 MCP `mbufo_ocr`） |
 | **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | 图执行器 + NPU Q8 解码器 | `POST /v1/vision` | ✅ 已上线（`internvl2.5-1b-npu`；可于 `/admin` 加载，并提供 MCP `mbufo_vision`） |
 | **Qwen3-VL-2B** | ViT + 2B LM | 图执行器 + NPU Q8 解码器 | `POST /v1/vision` | ✅ 已上线（`qwen3-vl-2b-npu`；可于 `/admin` 加载，并提供 MCP `mbufo_vision`） |
+| **Qwen3.5-4B** | 24L ViT + hybrid 4B LM | Graph runner + NPU Q4NX decoder | `POST /v1/vision` | ✅ Served（`qwen3.5-4b-npu`；admin-loadable） |
+| **LFM3-VL-2B** | conv/attn ViT + LFM3 2B LM | Host FP32 vision + NPU Q4NX decoder | `POST /v1/vision` | ✅ Served（`lfm3-vl-2b-npu`；admin-loadable） |
 | **SigLIP base / so400m** | 视觉塔 | 图执行器，NPU 注意力 | `POST /v1/embeddings` | ✅ 已上线（`siglip-base-npu`、`siglip-so400m-npu`；图像向量嵌入 + MCP `mbufo_embed`） |
 | **EmbeddingGemma 2** | 约 0.3B | Q8 bfp16ebs8（算子图）/ Q4 q4nx | `/v1/embeddings`（NPU lane） | 🧪 较长输入走 NPU；128 token 以内由主机 fp32 孪生模型服务（`MBUFO_EMB_CPU_MAX_TOKENS`） |
 | **bge-m3** | 0.6B XLM-R | Q8（算子图） | `/v1/embeddings`（NPU lane） | 🧪 较长输入走 NPU；12 token 以内走主机孪生模型（编码器 cos 0.999924） |
