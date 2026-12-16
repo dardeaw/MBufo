@@ -1819,11 +1819,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       if (!sel) return;
       const cards = dlCards();
       window._dlCards = cards;
-      sel.innerHTML = '<option value="">— pick a series —</option>' + cards.map((m, i) => {
-        const hf = m.huggingface || {};
-        const repo = hf.repo || (hf.repos || [])[0] || '';
-        return `<option value="" data-i="${i}">${escHtml(m.name || m.id)} · ${escHtml(repo)}</option>`;
-      }).join('');
+      sel.innerHTML = '<option value="">— pick a series —</option>' + cards.map((m, i) =>
+        `<option value="" data-i="${i}">${escHtml(m.name || m.id)}</option>`).join('');
       if (presetRepo) {
         const idx = cards.findIndex(m => {
           const hf = m.huggingface || {};
