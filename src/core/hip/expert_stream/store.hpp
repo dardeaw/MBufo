@@ -112,6 +112,8 @@ struct Stats {
   uint64_t cache_bytes = 0;
   uint64_t prefetch_bytes = 0;          // staged by background prefetch jobs
   uint64_t prefetch_dropped_bytes = 0;  // prefetched bytes no prepare consumed
+  uint64_t tails_tasks = 0;             // reads served from the tails file
+  uint64_t tails_bytes = 0;             // bytes served from the tails file
 };
 
 /* What Prepare stages for the layer, for work overlapped with the reads. The

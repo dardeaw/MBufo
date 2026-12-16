@@ -2538,6 +2538,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                                .count();
   if (layer == store->n_layer - 1 &&
       store->stats.tokens >= store->logged_tokens + 64) {
+    store->stats.tails_tasks = store->readers->tails_tasks();
+    store->stats.tails_bytes = store->readers->tails_bytes();
     const Stats s = store->stats;
     const Stats old = store->logged_stats;
     const uint64_t uses = s.uses - old.uses, hits = s.hits - old.hits;
@@ -2546,14 +2548,18 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     mbufo::server::Logger::LogFormatted(
         mbufo::server::LogLevel::kInfo, tag,
         "expert cache interval: %.1f%% route hits, %.2f MiB read/token "
-        "(%.1f%% prefetched), %.2f ms host wait/token (%.2f routes, %.2f "
-        "reads), %.2f GiB allocated, %llu tokens",
+        "(%.1f%% prefetched, %.2f MiB from tails), %.2f ms host wait/token "
+        "(%.2f stall routes ms, %.2f read wait ms), %.2f GiB allocated, "
+        "%llu tokens",
         uses ? 100.0 * static_cast<double>(hits) / uses : 0.0,
         tokens ? static_cast<double>(read) / tokens / (1u << 20) : 0.0,
         read ? 100.0 *
                    static_cast<double>(s.prefetch_bytes - old.prefetch_bytes) /
                    read
              : 0.0,
+        tokens ? static_cast<double>(s.tails_bytes - old.tails_bytes) /
+                     tokens / (1u << 20)
+               : 0.0,
         tokens ? static_cast<double>(s.stall_ns - old.stall_ns) / tokens / 1e6
                : 0.0,
         tokens ? static_cast<double>(s.route_wait_ns - old.route_wait_ns) /
