@@ -2519,7 +2519,6 @@
 
         const badges = [];
         badges.push(renderBackendBadge(m));
-        if (m.sidecar) badges.push(`<span class="badge badge-green">RUNNING</span>`);
         if (m.is_default) badges.push(`<span class="badge badge-primary">★ PRIMARY DEFAULT</span>`);
         else if (m.lru_rank > 0 && !m.sidecar) badges.push(`<span class="badge">LRU #${m.lru_rank}</span>`);
         if (isPinned) badges.push(`<span class="badge badge-amber" title="Loads automatically on server boot or restart">📌 AUTO-LOAD</span>`);
@@ -2671,7 +2670,6 @@
         if (isLoadingThis) badges.push(`<span class="badge badge-amber">LOADING</span>`);
         if (m.sidecar) {
           badges.push(`<span class="badge">sidecar :${m.default_port}</span>`);
-          if (m.running) badges.push(`<span class="badge badge-green">RUNNING</span>`);
         }
 
         const isActionable = m.actionable !== false;

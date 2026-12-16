@@ -27,13 +27,26 @@ if(NOT RC_SHORT EQUAL 0 OR GIT_SHORT STREQUAL "")
   set(GIT_SHORT "unknown")
 endif()
 
+# The release tag is the nearest vX.Y.Z (v1.1.0 style); legacy
+# mbufo-v* tags are only a fallback for pre-rename checkouts. A
+# plain describe would otherwise keep reporting a stale tag from
+# an older checkout lineage (mbufo-v0.51.0) after the rename.
 execute_process(
-  COMMAND git -C "${SRC_DIR}" describe --tags --match "mbufo-v*" --abbrev=0
+  COMMAND git -C "${SRC_DIR}" describe --tags --match "v[0-9]*.[0-9]*.[0-9]*" --abbrev=0
   OUTPUT_VARIABLE GIT_TAG
   OUTPUT_STRIP_TRAILING_WHITESPACE
   ERROR_QUIET
   RESULT_VARIABLE RC_TAG
 )
+if(NOT RC_TAG EQUAL 0 OR GIT_TAG STREQUAL "")
+  execute_process(
+    COMMAND git -C "${SRC_DIR}" describe --tags --match "mbufo-v*" --abbrev=0
+    OUTPUT_VARIABLE GIT_TAG
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE RC_TAG
+  )
+endif()
 if(NOT RC_TAG EQUAL 0 OR GIT_TAG STREQUAL "")
   execute_process(
     COMMAND git -C "${SRC_DIR}" describe --tags --abbrev=0
@@ -57,6 +70,8 @@ if(NOT RC_TAG EQUAL 0 OR GIT_TAG STREQUAL "")
     set(GIT_TAG "mbufo-v0.0.0")
   endif()
 endif()
+
+string(REGEX REPLACE "^mbufo-v" "v" GIT_TAG "${GIT_TAG}")
 
 string(TIMESTAMP BUILD_UTC "%Y-%m-%dT%H:%M:%SZ" UTC)
 
