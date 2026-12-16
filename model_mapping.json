@@ -97,7 +97,8 @@
       "certified_quants": [
         "ROCmFP4_FAST",
         "MXFP4",
-        "UD-Q4_K_XL"
+        "UD-Q4_K_XL",
+        "ROCmFP4"
       ],
       "status": "production",
       "default_subdir": "qwen3.8-flash-next"
@@ -256,7 +257,12 @@
       ],
       "mmproj": true,
       "status": "production",
-      "default_subdir": "qwen3.8-27b"
+      "default_subdir": "qwen3.8-27b",
+      "certified_quants": [
+        "UD-Q4_K_XL",
+        "ROCmFP4",
+        "ROCmFP4_FAST"
+      ]
     },
     {
       "id": "gemma-4-26b-a4b",
@@ -321,7 +327,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "gemma-4-26b"
+      "default_subdir": "gemma-4-26b",
+      "certified_quants": [
+        "Q4_0"
+      ]
     },
     {
       "id": "gemma-4-e4b",
@@ -375,7 +384,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "gemma-4-e4b"
+      "default_subdir": "gemma-4-e4b",
+      "certified_quants": [
+        "Q4_0"
+      ]
     },
     {
       "id": "gemma-4-e2b",
@@ -429,7 +441,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "gemma-4-e2b"
+      "default_subdir": "gemma-4-e2b",
+      "certified_quants": [
+        "Q4_0"
+      ]
     },
     {
       "id": "gemma-4-12b",
@@ -483,7 +498,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "gemma-4-12b"
+      "default_subdir": "gemma-4-12b",
+      "certified_quants": [
+        "Q4_K_M"
+      ]
     },
     {
       "id": "qwen3.5-35b-a3b",
@@ -556,7 +574,14 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "qwen3.5-35b"
+      "default_subdir": "qwen3.5-35b",
+      "mmproj": true,
+      "certified_quants": [
+        "UD-Q4_K_XL",
+        "ROCmFP4",
+        "ROCmFP4_FAST",
+        "MXFP4"
+      ]
     },
     {
       "id": "qwen3.6-35b-a3b",
@@ -622,7 +647,13 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "qwen3.6-35b"
+      "default_subdir": "qwen3.6-35b",
+      "certified_quants": [
+        "UD-Q4_K_XL",
+        "ROCmFP4",
+        "ROCmFP4_FAST",
+        "MXFP4"
+      ]
     },
     {
       "id": "ornith-1.5-35b-a3b",
@@ -676,7 +707,11 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "ornith-1.5-35b"
+      "default_subdir": "ornith-1.5-35b",
+      "mmproj": true,
+      "certified_quants": [
+        "ROCmFP4"
+      ]
     },
     {
       "id": "tiel-coder-35b-a3b",
@@ -736,7 +771,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "tiel-coder-35b-a3b"
+      "default_subdir": "tiel-coder-35b-a3b",
+      "certified_quants": [
+        "Q4_K_M"
+      ]
     },
     {
       "id": "gpt-oss-20b",
@@ -794,7 +832,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "gpt-oss-20b"
+      "default_subdir": "gpt-oss-20b",
+      "certified_quants": [
+        "MXFP4"
+      ]
     },
     {
       "id": "gpt-oss-120b",
@@ -852,7 +893,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "gpt-oss-120b"
+      "default_subdir": "gpt-oss-120b",
+      "certified_quants": [
+        "MXFP4"
+      ]
     },
     {
       "id": "muse-glimmer-30b",
@@ -909,7 +953,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "muse-glimmer-30b"
+      "default_subdir": "muse-glimmer-30b",
+      "certified_quants": [
+        "UD-Q4_K_XL"
+      ]
     },
     {
       "id": "llama-3.1-8b",
@@ -964,7 +1011,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "llama-3.1-8b"
+      "default_subdir": "llama-3.1-8b",
+      "certified_quants": [
+        "Q8_0"
+      ]
     },
     {
       "id": "deepseek-v4-flash",
@@ -1020,7 +1070,10 @@
         "/v1/messages"
       ],
       "status": "production",
-      "default_subdir": "deepseek-v4-flash"
+      "default_subdir": "deepseek-v4-flash",
+      "certified_quants": [
+        "IQ2_XXS-mix"
+      ]
     },
     {
       "id": "laguna-xs-2.1",
@@ -1081,7 +1134,10 @@
         "/v1/completions"
       ],
       "status": "production",
-      "default_subdir": "laguna-2.1-xs"
+      "default_subdir": "laguna-2.1-xs",
+      "certified_quants": [
+        "Q4_K_M"
+      ]
     },
     {
       "id": "laguna-s-2.1",
@@ -1143,7 +1199,10 @@
       ],
       "status": "production",
       "default_subdir": "laguna-2.1-s",
-      "notes": "Official poolside Q4_K_M ships BF16 routed experts in blk.40-47 (non-compliant for Q4_K_M); use bartowski quant (Q4_K/Q6_K throughout, verified header)."
+      "notes": "Official poolside Q4_K_M ships BF16 routed experts in blk.40-47 (non-compliant for Q4_K_M); use bartowski quant (Q4_K/Q6_K throughout, verified header).",
+      "certified_quants": [
+        "Q4_K_M"
+      ]
     },
     {
       "id": "inkling-2-mini",
@@ -1210,7 +1269,11 @@
       ],
       "status": "production",
       "default_subdir": "inkling-2-mini",
-      "note": "thinkingmachines/Inkling-2-Mini-GGUF is gated (HTTP 401 unauthenticated); public mirrors: unsloth (primary), ggml-org, AtomicChat. The h6-lbf16 quant exists only in the gated repo; use UD-Q4_K_M instead. Base safetensors thinkingmachines/Inkling-2-Mini is public."
+      "note": "thinkingmachines/Inkling-2-Mini-GGUF is gated (HTTP 401 unauthenticated); public mirrors: unsloth (primary), ggml-org, AtomicChat. The h6-lbf16 quant exists only in the gated repo; use UD-Q4_K_M instead. Base safetensors thinkingmachines/Inkling-2-Mini is public.",
+      "mmproj": true,
+      "certified_quants": [
+        "UD-Q4_K_M"
+      ]
     },
     {
       "id": "qwen3-embedding-0.6b",
@@ -1257,7 +1320,10 @@
         "/v1/embeddings"
       ],
       "status": "production",
-      "default_subdir": "qwen3-embedding-0.6b"
+      "default_subdir": "qwen3-embedding-0.6b",
+      "certified_quants": [
+        "Q8_0"
+      ]
     },
     {
       "id": "bge-m3",
@@ -1308,7 +1374,11 @@
       ],
       "status": "production_gpu_plus_npu_verified",
       "default_subdir": "bge-m3",
-      "note": "GGUF (Q4_K_M / Q8_0 / FP16) for GPU & NPU; NPU2 runs BF16 IRON kernels (auto-upcasts Q4/Q8 GGUF at load)."
+      "note": "GGUF (Q4_K_M / Q8_0 / FP16) for GPU & NPU; NPU2 runs BF16 IRON kernels (auto-upcasts Q4/Q8 GGUF at load).",
+      "speculative": [],
+      "certified_quants": [
+        "Q4_K_M"
+      ]
     },
     {
       "id": "embeddinggemma-2",
@@ -1366,7 +1436,11 @@
       ],
       "status": "production_gpu_plus_npu_verified",
       "default_subdir": "embeddinggemma-2",
-      "note": "Download BF16 safetensors & convert via tools/convert/embeddinggemma2_to_gguf.py; NPU quantizes to Q8 (bfp16ebs8) / Q4 (q4nx) at load time."
+      "note": "Download BF16 safetensors & convert via tools/convert/embeddinggemma2_to_gguf.py; NPU quantizes to Q8 (bfp16ebs8) / Q4 (q4nx) at load time.",
+      "speculative": [],
+      "certified_quants": [
+        "BF16"
+      ]
     },
     {
       "id": "bge-reranker-v2-m3",
@@ -1416,7 +1490,11 @@
       ],
       "status": "production_gpu_plus_npu_verified",
       "default_subdir": "bge-reranker-v2-m3",
-      "note": "GGUF (Q4_K_M / Q8_0 / FP16) for GPU & NPU; NPU2 runs BF16 IRON kernels (auto-upcasts Q4/Q8 GGUF at load)."
+      "note": "GGUF (Q4_K_M / Q8_0 / FP16) for GPU & NPU; NPU2 runs BF16 IRON kernels (auto-upcasts Q4/Q8 GGUF at load).",
+      "speculative": [],
+      "certified_quants": [
+        "Q4_K_M"
+      ]
     },
     {
       "id": "qwen3-reranker-0.6b",
@@ -1461,7 +1539,11 @@
         "/v1/reranking"
       ],
       "status": "production",
-      "default_subdir": "qwen3-reranker-0.6b"
+      "default_subdir": "qwen3-reranker-0.6b",
+      "speculative": [],
+      "certified_quants": [
+        "Q8_0"
+      ]
     },
     {
       "id": "qwen3-asr-1.7b",
@@ -1511,7 +1593,11 @@
       ],
       "status": "production_gpu_plus_npu_verified",
       "default_subdir": "qwen3-asr-1.7b",
-      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
+      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed).",
+      "speculative": [],
+      "certified_quants": [
+        "BF16"
+      ]
     },
     {
       "id": "qwen3-tts-12hz-1.7b",
@@ -1561,7 +1647,11 @@
       ],
       "status": "production_gpu_plus_npu_verified",
       "default_subdir": "qwen3-tts-1.7b-base",
-      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
+      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed).",
+      "speculative": [],
+      "certified_quants": [
+        "BF16"
+      ]
     },
     {
       "id": "qwen-image-2.1",
@@ -1603,7 +1693,11 @@
         "/v1/images/edits"
       ],
       "status": "production",
-      "default_subdir": "qwen-image-2.1"
+      "default_subdir": "qwen-image-2.1",
+      "speculative": [],
+      "certified_quants": [
+        "BF16"
+      ]
     },
     {
       "id": "minimax-h3",
@@ -1642,7 +1736,11 @@
         "/v1/videos/generations"
       ],
       "status": "production",
-      "default_subdir": "minimax-h3"
+      "default_subdir": "minimax-h3",
+      "speculative": [],
+      "certified_quants": [
+        "BF16"
+      ]
     },
     {
       "id": "d3-decide",
@@ -1690,7 +1788,11 @@
       ],
       "status": "served_via_router_proxy",
       "default_subdir": "d3-decide",
-      "note": "Canonical packages: vllm-sr/d3-{lite,nano,mini,turbo,ultra} (safetensors, matches local MODEL_MANIFEST repo_id vllm-sr/d3-lite). FastFlowLM/D3-*-NPU2 are the NPU2-native flm packages."
+      "note": "Canonical packages: vllm-sr/d3-{lite,nano,mini,turbo,ultra} (safetensors, matches local MODEL_MANIFEST repo_id vllm-sr/d3-lite). FastFlowLM/D3-*-NPU2 are the NPU2-native flm packages.",
+      "speculative": [],
+      "certified_quants": [
+        "Q4NX"
+      ]
     },
     {
       "id": "whisper-v3-turbo",
@@ -1729,7 +1831,11 @@
       ],
       "status": "served_via_router_proxy",
       "default_subdir": "whisper-v3-turbo",
-      "note": "Download ggml-large-v3-turbo.bin from ggerganov/whisper.cpp into whisper-v3-turbo/ (the sidecar's hardcoded path). openai/whisper-large-v3-turbo is the safetensors original."
+      "note": "Download ggml-large-v3-turbo.bin from ggerganov/whisper.cpp into whisper-v3-turbo/ (the sidecar's hardcoded path). openai/whisper-large-v3-turbo is the safetensors original.",
+      "speculative": [],
+      "certified_quants": [
+        "Q4NX"
+      ]
     },
     {
       "id": "flux2-klein-4b",
@@ -1774,7 +1880,11 @@
       "http_routes": [],
       "status": "npu_runtime_verified_no_http",
       "default_subdir": "flux2-klein-4b",
-      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
+      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed).",
+      "speculative": [],
+      "certified_quants": [
+        "q4_q4nx"
+      ]
     },
     {
       "id": "z-image-turbo",
@@ -1819,7 +1929,11 @@
       "http_routes": [],
       "status": "npu_runtime_verified_no_http",
       "default_subdir": "z-image-turbo",
-      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed)."
+      "note": "Download BF16 safetensors; NPU quantizes weights to Q8 (bfp16ebs8) at load time (no pre-quantized Q4/Q8 HF files needed).",
+      "speculative": [],
+      "certified_quants": [
+        "q4_q4nx"
+      ]
     }
   ]
 }
