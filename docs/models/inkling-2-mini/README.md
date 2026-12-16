@@ -14,6 +14,8 @@ Text chat works end to end; long prompts are supported via chunked prefill.
 | Artifact | Pinned identity |
 | --- | --- |
 | thinkingmachines Inkling-2-Mini GGUF (h6-lbf16-UD-Q4_K_M) | operator-supplied file |
+| DSpark draft (BF16 / Q8_0) | operator-supplied file |
+| DFlash2 draft `Inkling-2-Mini-DFlash2-Q4_K_M.gguf` | sha256 `cdc7f89e…ed421` (upstream `gufo-org/Inkling-2-Mini-DFlash2-GGUF`) |
 | Reference HF checkpoint (ground truth only) | local `inkling-2-mini-hf` safetensors |
 
 The operator obtains the checkpoint and accepts its terms independently.
@@ -36,7 +38,20 @@ Build with `nix build` (or the repo CMake `build/inkling` target) and use
 ```sh
 mbufo serve llm \
   --model <models-dir>/inkling-2-mini/Inkling-2-Mini-h6-lbf16-UD-Q4_K_M.gguf \
-  -c 4096 --sessions 1 -p 8742 -i 127.0.0.1
+  -c 4096 --sessions 1 -p 18742 -i 127.0.0.1
+```
+
+Optional speculative decoding (target verifies every token, so output is
+unaffected either way). Measured acceptance/speed is in
+[Benchmarks](BENCHMARKS.md):
+
+```sh
+# DSpark draft
+mbufo serve llm --model <backbone.gguf> \
+  --speculative dspark --dspark-model <models-dir>/inkling-2-mini/dspark-Inkling-2-Mini-Q8_0.gguf
+# DFlash2 draft (5-layer, candidate selector)
+mbufo serve llm --model <backbone.gguf> \
+  --speculative dflash2 --dflash-model <models-dir>/inkling-2-mini/Inkling-2-Mini-DFlash2-Q4_K_M.gguf
 ```
 
 Required environment for single-instance tests (production service must be
@@ -50,7 +65,7 @@ export LD_LIBRARY_PATH=/opt/rocm/lib MBUFO_KV_WMMA=1 MBUFO_KV_I8=2
 Single-token smoke test (`Say OK.`, greedy):
 
 ```sh
-curl -s http://127.0.0.1:8742/v1/chat/completions \
+curl -s http://127.0.0.1:18742/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"Inkling-2-Mini","messages":[{"role":"user","content":"Say OK."}],"max_tokens":1,"temperature":0}'
 ```
