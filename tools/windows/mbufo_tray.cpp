@@ -254,7 +254,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int) {
   if (g_window == nullptr)
     return 1;
 
-  g_icon_handle = ExtractIconW(instance, g_mbufo_exe.c_str(), 0);
+  g_icon_handle = LoadIconW(instance, MAKEINTRESOURCEW(101));
+  if (g_icon_handle == nullptr)
+    g_icon_handle = ExtractIconW(instance, g_mbufo_exe.c_str(), 0);
   if (g_icon_handle == nullptr)
     g_icon_handle = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));  // IDI_APPLICATION
   g_icon.hWnd = g_window;

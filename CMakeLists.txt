@@ -797,9 +797,11 @@ if (WIN32)
         "${MBUFO_OPENBLAS_DLL}" $<TARGET_FILE_DIR:mbufo>
       COMMENT "mbufo: staging libopenblas.dll beside exe")
   endif()
+  # Application icon shared by mbufo.exe and the tray launcher below.
+  target_sources(mbufo PRIVATE tools/windows/mbufo.rc)
   # System-tray launcher (Sunshine-style): icon only, opens the Admin UI,
   # optionally spawns/stops mbufo.exe serve from mbufo-tray.ini.
-  add_executable(mbufo_tray WIN32 tools/windows/mbufo_tray.cpp)
+  add_executable(mbufo_tray WIN32 tools/windows/mbufo_tray.cpp tools/windows/mbufo.rc)
   target_compile_definitions(mbufo_tray PRIVATE UNICODE _UNICODE)
   if (MINGW)
     target_link_options(mbufo_tray PRIVATE -municode)
