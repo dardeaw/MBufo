@@ -2332,17 +2332,21 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       bar.innerHTML = '';
       legend.innerHTML = '';
 
+      // Segment on true residency (engine-reported device bytes, or
+      // the sidecar pid's RSS); fall back to the file-size estimate
+      // only where no truth exists (NPU in-process encoders).
+      const segMibOf = m => m.device_resident_mib ||
+                            m.estimated_resident_mib ||
+                            m.file_size_mib || 2048;
       let modelsSumMib = 0;
       const models = stateModels.models || [];
-      models.forEach(m => {
-        modelsSumMib += (m.estimated_resident_mib || m.file_size_mib || 2048);
-      });
+      models.forEach(m => { modelsSumMib += segMibOf(m); });
 
       const usedTotalMib = Math.max(0, totalMib - availMib);
       const scaleDenom = Math.max(totalMib, modelsSumMib + availMib);
 
       models.forEach((m, idx) => {
-        const est = m.estimated_resident_mib || m.file_size_mib || 2048;
+        const est = segMibOf(m);
         const pct = Math.max(1.5, Math.min(100, (est / scaleDenom) * 100));
         const be = backendOf(m);
         const color = be === 'NPU' ? NPU_COLOR : GPU_COLOR;
@@ -2361,8 +2365,18 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         legend.appendChild(item);
       });
 
+      // Residual anchored on the OS-reported used total, NOT on the
+      // sum of per-model segments: when estimates overstate (sidecar
+      // peak-RSS specs, file-size estimates), the old subtraction
+      // went negative and this segment + legend vanished entirely.
+      // availMib is the kernel's own MemAvailable, so the residual
+      // is System & KV by construction and always renders.
       const otherSystemMib = Math.max(0, usedTotalMib - modelsSumMib);
-      if (otherSystemMib > 512) {
+      const sysSegMib = otherSystemMib > 512
+        ? otherSystemMib
+        : Math.max(1024, usedTotalMib - Math.min(modelsSumMib, usedTotalMib));
+      if (sysSegMib > 0) {
+        const otherSystemMib = sysSegMib;
         const pct = Math.max(1, (otherSystemMib / scaleDenom) * 100);
         const seg = document.createElement('div');
         seg.className = 'mem-seg';

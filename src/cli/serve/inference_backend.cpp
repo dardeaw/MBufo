@@ -238,6 +238,18 @@ void InferenceBackend::ClearRetainedCaches() {
   }
 }
 
+std::size_t InferenceBackend::device_resident_bytes() const {
+  std::shared_ptr<const Impl::State> state;
+  {
+    const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    state = impl_->state;
+  }
+  if (state == nullptr || state->scheduler == nullptr) return 0;
+  return state->scheduler->runner()
+      .ResourceClaim()
+      .resident_weights_bytes.value_or(0);
+}
+
 void InferenceBackend::ReleaseDeviceMemory() const {
 #if defined(ENGINE_ENABLE_HIP)
   if (device_lost()) return;

@@ -368,6 +368,14 @@ public:
   /// into the Model/Executor, so freeing device memory first turns
   /// teardown into a use-after-free. Default: no retained caches.
   virtual void ClearRetainedCaches() {}
+  /// True device residency (weights + vision encoder, never estimate):
+  /// what the Unified Memory bar segments and subtracts from the
+  /// OS-reported used total to derive the System & KV residual.
+  /// 0 = not measurable (encoder/NPU backends); caller falls back
+  /// to its file-size estimate.
+  [[nodiscard]] virtual std::size_t device_resident_bytes() const {
+    return 0;
+  }
   /// True once a failed generation showed that the execution device can no
   /// longer run work, for example after a GPU reset. The loss is permanent.
   [[nodiscard]] virtual bool device_lost() const { return false; }

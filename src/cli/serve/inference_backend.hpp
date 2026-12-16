@@ -104,6 +104,7 @@ public:
   /// Drops retained cache slots (destroying their Sessions) so a later
   /// ReleaseDeviceMemory cannot free the Model out from under them.
   void ClearRetainedCaches() override;
+  [[nodiscard]] std::size_t device_resident_bytes() const override;
 
   InferenceBackend(const InferenceBackend&) = delete;
   InferenceBackend& operator=(const InferenceBackend&) = delete;

@@ -363,6 +363,20 @@ std::size_t ReadProcMemKiB(const char* file_path, std::string_view key) {
   return 0;
 }
 
+/// True resident set of one pid from /proc/<pid>/status, 0 when the
+/// process is gone or unreadable. Sidecar rows segment the memory
+/// bar on this instead of their static peak-RSS spec estimate
+/// (moss-image-sft-npu claims 27.3 GiB but idles at ~1.4 GiB RSS;
+/// the overstatement drove the System & KV residual negative and
+/// the segment vanished).
+std::size_t ProcessRssBytes(std::int32_t pid) {
+  if (pid <= 0) return 0;
+  return ReadProcMemKiB(
+             ("/proc/" + std::to_string(pid) + "/status").c_str(),
+             "VmRSS:") *
+         1024ull;
+}
+
 struct MemorySnapshot {
   std::size_t host_total_bytes{0};
   std::size_t host_available_bytes{0};
@@ -729,6 +743,16 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
         info.path.empty() ? 0 : EstimateResidentBytes(info.path);
     row["file_size_mib"] = file_bytes >> 20;
     row["estimated_resident_mib"] = est_bytes >> 20;
+    // True device residency when the backend can report one; the
+    // memory bar segments on this, never on the file-size estimate
+    // (which overstates weights-only models by the KV/session state
+    // it cannot see and swallowed the System & KV residual).
+    {
+      std::size_t dev_bytes = 0;
+      if (auto backend = registry_->Resolve(info.id); backend != nullptr)
+        dev_bytes = backend->device_resident_bytes();
+      if (dev_bytes > 0) row["device_resident_mib"] = dev_bytes >> 20;
+    }
     row["backend"] = info.backend.empty() ? "gpu" : info.backend;
 
     int lru_rank = -1;
@@ -798,6 +822,8 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
     row["default_port"] = spec->port;
     row["endpoint"] = spec->endpoint;
     row["pid"] = static_cast<std::int64_t>(st.pid);
+    if (const std::size_t rss = ProcessRssBytes(st.pid); rss > 0)
+      row["device_resident_mib"] = rss >> 20;
     row["external"] = st.external;
     row["warm"] = st.warm;
     row["warmup_ms"] = st.warmup_ms;
