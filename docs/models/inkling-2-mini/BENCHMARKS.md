@@ -51,3 +51,16 @@ Notes:
 - [ ] L4 / boundary-layer router flips: reduce sensitivity or document as noise floor.
 - [ ] Re-run PP/TG against llama once a mutually loadable file exists (re-check upstream support at each release freeze).
 - [ ] Long-context (8K+) prefill/decode throughput curve.
+
+## DFlash2 drafter (2026-12-16 port)
+
+`--speculative dflash2 --dflash-model Inkling-2-Mini-DFlash2-Q4_K_M.gguf`
+(sha256 cdc7f89e..., upstream gufo-org/Inkling-2-Mini-DFlash2-GGUF).
+Same DraftBlock contract as DSpark; serve with
+`--speculative dflash2`. Measured locally (h6-lbf16-UD-Q4_K_M):
+pp512 ~1300 tok/s (unchanged), tg128 29.5 tok/s — slower than AR
+(32.3) because acceptance is ~0 with the current draft-side
+numerics (F32 GEMM path + host selector gather). The target verifies
+every token exactly, so output correctness is unaffected; treat
+DFlash2 as available-but-not-yet-faster until acceptance is
+diagnosed with the upstream kernel test.

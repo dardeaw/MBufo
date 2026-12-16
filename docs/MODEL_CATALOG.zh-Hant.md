@@ -30,7 +30,7 @@
 | **DeepSeek V4.1 Flash** | MoE（UD-IQ2_XXS GGUF + DSpark draft） | DSpark | MLA decode、Engram 層、串流 IQ1_S experts（component-cache claim）、wide prefill |
 | **Qwen3.5 Dense（0.8B / 2B / 4B / 9B）** | 0.8–9B Dense | — | Hybrid Gated-DeltaNet/attention（`qwen35`）走 Qwen HIP runner；9B Q4_K_M 已實測（見 [MIXED_BATCH](MIXED_BATCH.md)）；4B 另有 GPU（mmproj）與 NPU vision 入口（見下） |
 | **YuE2-3B** | 3B MoT | — | 音樂生成：ABC plan → semantic → acoustic flow matching → VAE vocoder；`serve audio-generation` + HTTP job API（`/v1/audio/generations`） |
-| **Inkling-2-Mini** | 26B-A5.4B Loop-MoE | DSpark（BF16 / Q8_0） | 3x 循環核心 + `mmproj-BF16` 視覺、WMMA Split-K 驗證、原生 Tool Calling |
+| **Inkling-2-Mini** | 26B-A5.4B Loop-MoE | DSpark（BF16 / Q8_0）/ DFlash2（Q4_K_M）| 3x 循環核心 + `mmproj-BF16` 視覺、WMMA Split-K 驗證、原生 Tool Calling |
 | **Laguna 2.1 (XS / S)** | 33B-A3B / 118B-A8B MoE | — | 1:3 全域（YaRN）/ SWA-512 雙 RoPE、per-head softplus gate、sigmoid+bias top-8/10 MoE + 共享專家 |
 | **Qwen3-Embedding-0.6B** | 0.6B | — | 快取池化 Single-Prefill 執行器 |
 | **bge-m3** | 0.6B XLM-R | — | CLS 池化、Q4_K_M 載入器、hipBLASLt 調優 |
