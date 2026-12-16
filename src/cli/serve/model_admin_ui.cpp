@@ -1380,28 +1380,25 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       </div>
 
       <div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-top:10px;">
-        <div style="flex:1;min-width:280px;position:relative;">
-          <label class="field-label">HuggingFace Repo (org/model)</label>
-          <input id="dl-repo" autocomplete="off" placeholder="paste HF repo link or org/model, e.g. https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF" style="width:100%;font-family:var(--mono);font-size:12px;" oninput="onDlRepoInput()" onfocus="onDlRepoInput()" onchange="onDlRepoChange()" onblur="setTimeout(function(){var b=document.getElementById('dl-repo-suggest'); if(b) b.style.display='none';},150)" />
-          <div id="dl-repo-suggest" style="display:none;position:absolute;left:0;right:0;top:100%;z-index:60;background:#0d1117;border:1px solid var(--border);border-radius:8px;max-height:280px;overflow-y:auto;box-shadow:0 10px 28px rgba(0,0,0,0.55);margin-top:4px;"></div>
+        <div style="flex:1;min-width:240px;">
+          <label class="field-label">1 · Series (model card)</label>
+          <select id="dl-series" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="onDlSeriesChange(this)">
+            <option value="">— pick a series —</option>
+          </select>
+        </div>
+        <div style="flex:1;min-width:280px;">
+          <label class="field-label">2 · Model + Quant (certified bundle)</label>
+          <select id="dl-quant" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="onDlQuantChange(this)" disabled>
+            <option value="">— pick a series first —</option>
+          </select>
         </div>
         <div>
           <label class="field-label">Target Subdir</label>
-          <input id="dl-subdir" placeholder="auto from repo name" style="width:210px;font-family:var(--mono);font-size:12px;" oninput="document.getElementById('dl-subdir').dataset.auto=''" />
+          <input id="dl-subdir" placeholder="from card" style="width:180px;font-family:var(--mono);font-size:12px;" />
         </div>
-        <button class="btn-sm btn-primary" id="dl-browse-btn" onclick="browseHfFiles()">🔎 Browse Files</button>
       </div>
 
-      <div style="margin-top:10px;">
-        <label class="field-label">Model Card (bundle list from model_mapping.json)</label>
-        <select id="dl-card-select" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="onDlCardPick(this)">
-          <option value="">— pick a model card —</option>
-        </select>
-        <div id="dl-card-link" style="font-size:11px;font-family:var(--mono);color:var(--muted);margin-top:2px;"></div>
-      </div>
-
-      <div id="dl-browse-files" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:8px;max-height:300px;overflow-y:auto;"></div>
-      <div id="dl-selection-summary" style="display:none;margin-top:8px;font-size:12px;font-family:var(--mono);color:var(--muted);"></div>
+      <div id="dl-bundle-info" style="display:none;margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px;font-family:var(--mono);color:var(--muted);white-space:pre-wrap;"></div>
 
       <div style="display:flex;gap:12px;align-items:center;margin-top:10px;flex-wrap:wrap;">
         <button class="btn-primary" id="dl-start-btn" onclick="startDownload()">⬇ Start Download</button>
@@ -1780,7 +1777,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         if (res.ok) {
           stateMapping = await res.json();
           mappingSource = 'Local Cache (/admin/model-mapping)';
-          populateDlCardPicker();
+          populateDlSeries();
           return true;
         }
       } catch (_) {}
@@ -1793,10 +1790,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       showToast(`Loaded local model_mapping.json (${(stateMapping.models || []).length} models)`);
     }
 
-    // --- HuggingFace download UI (/admin/hf/files + /admin/download*) ---
+    // --- Card-driven bundle download (/admin/hf/files + /admin/download*) ---
+    // Flow: pick a series (model card) -> pick a certified model+quant
+    // -> Start Download fetches the whole bundle (main + the card's
+    // acceptable mmproj + recommended draft) in one job. Only quants
+    // the card certifies are offered; nothing off-card is listed.
     let dlPollTimer = null;
-    window._dlBrowse = null;
-    window._dlSelectedBytes = 0;
+    window._dlBundles = [];
+    window._dlCard = null;
 
     function fmtBytes(b) {
       if (!b || b <= 0) return '0 B';
@@ -1806,65 +1807,72 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       return (i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i];
     }
 
-    function dlRepoEntries() {
-      const seen = new Map();
-      for (const m of (stateMapping && stateMapping.models) || []) {
+    function dlCards() {
+      return ((stateMapping && stateMapping.models) || []).filter(m => {
         const hf = m.huggingface || {};
-        const names = [hf.repo].concat(hf.repos || []).filter(Boolean);
-        for (const r of names) if (!seen.has(r)) seen.set(r, m.name || '');
+        return !!(hf.repo || (hf.repos && hf.repos.length));
+      });
+    }
+
+    function populateDlSeries(presetRepo) {
+      const sel = document.getElementById('dl-series');
+      if (!sel) return;
+      const cards = dlCards();
+      window._dlCards = cards;
+      sel.innerHTML = '<option value="">— pick a series —</option>' + cards.map((m, i) => {
+        const hf = m.huggingface || {};
+        const repo = hf.repo || (hf.repos || [])[0] || '';
+        return `<option value="" data-i="${i}">${escHtml(m.name || m.id)} · ${escHtml(repo)}</option>`;
+      }).join('');
+      if (presetRepo) {
+        const idx = cards.findIndex(m => {
+          const hf = m.huggingface || {};
+          return [hf.repo].concat(hf.repos || []).filter(Boolean).includes(presetRepo);
+        });
+        if (idx >= 0) { sel.selectedIndex = idx + 1; onDlSeriesChange(sel); }
       }
-      return [...seen.entries()].map(([repo, name]) => ({ repo, name }));
     }
 
-    function hlMatch(text, q) {
-      if (!q) return text;
-      const i = text.toLowerCase().indexOf(q);
-      if (i < 0) return text;
-      return text.slice(0, i) +
-        '<span style="background:rgba(59,130,246,0.35);border-radius:2px;">' +
-        text.slice(i, i + q.length) + '</span>' + text.slice(i + q.length);
+    function dlSizeToken(s) {
+      const m = String(s || '').match(/(\d+(?:\.\d+)?)b/i);
+      return m ? m[1] : '';
     }
 
-    // Accept a pasted HF hyperlink (https://huggingface.co/org/model/...)
-    // as readily as a bare org/model slug when filtering and deriving subdir.
-    function normalizeRepoInput(v) {
-      let s = (v || '').trim();
-      s = s.replace(/^https?:\/\/(www\.)?huggingface\.co\//i, '')
-           .replace(/^huggingface\.co\//i, '');
-      s = s.split(/[?#]/)[0].replace(/\/+$/, '');
-      const parts = s.split('/').filter(Boolean);
-      return parts.length >= 2 ? parts[0] + '/' + parts[1] : s;
-    }
-
-    function onDlRepoInput() {
-      const box = document.getElementById('dl-repo-suggest');
-      if (!box) return;
-      const q = normalizeRepoInput(document.getElementById('dl-repo').value).toLowerCase();
-      const entries = dlRepoEntries().filter(e =>
-        !q || e.repo.toLowerCase().includes(q) || e.name.toLowerCase().includes(q));
-      box.innerHTML = entries.length
-        ? entries.map(e => `<div class="dl-sug-row" onmousedown="pickDlRepo('${String(e.repo).replace(/'/g, '')}')" style="padding:6px 10px;cursor:pointer;border-bottom:1px solid var(--border);font-size:12px;">
-            <span style="font-family:var(--mono);color:#93c5fd;">${hlMatch(escHtml(e.repo), q)}</span>
-            ${e.name ? `<span style="float:right;color:var(--muted);font-size:11px;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(e.name)}</span>` : ''}
-          </div>`).join('')
-        : '<div style="padding:8px 10px;color:var(--muted);font-size:12px;">No matching repo — type the slug (org/model) directly.</div>';
-      box.style.display = 'block';
-    }
-
-    function pickDlRepo(repo) {
-      document.getElementById('dl-repo').value = repo;
-      document.getElementById('dl-repo-suggest').style.display = 'none';
-      onDlRepoChange();
+    // Bundle companions for a main group within one repo browse result:
+    // the card-acceptable mmproj (single one, else size-token match,
+    // else BF16/F16/Q8_0) and the single recommended draft (prefer
+    // Q8_0, then BF16/F16, non-shared variant first).
+    function dlPickCompanions(files, main) {
+      const out = [];
+      const mm = files.filter(f => f.role === 'mmproj' && f.support === 'companion');
+      if (mm.length === 1) {
+        out.push(mm[0]);
+      } else if (mm.length > 1) {
+        const sz = dlSizeToken(main.name || main.id);
+        let pick = mm.find(f => sz && dlSizeToken(f.name || f.id) === sz);
+        if (!pick) for (const p of ['BF16', 'F16', 'Q8_0']) { pick = mm.find(f => String(f.quant || '').toUpperCase() === p); if (pick) break; }
+        out.push(pick || mm[0]);
+      }
+      for (const f of files) if (f.role === 'overlay' && f.support === 'companion') out.push(f);
+      const drafts = files.filter(f => f.role === 'draft' && f.support === 'companion');
+      if (drafts.length) {
+        const pref = ['Q8_0', 'BF16', 'F16', 'Q6_K', 'Q5_K', 'Q4_K', 'Q4_K_M'];
+        const rank = q => { const i = pref.indexOf(String(q || '').toUpperCase()); return i < 0 ? pref.length : i; };
+        drafts.sort((a, b) => (rank(a.quant) - rank(b.quant)) || ((/shared/i.test(a.name || '') ? 1 : 0) - (/shared/i.test(b.name || '') ? 1 : 0)));
+        out.push(drafts[0]);
+      }
+      return out;
     }
 
     function openDownloadModal(presetRepo) {
-      const inp = document.getElementById('dl-repo');
-      if (inp && presetRepo) { inp.value = presetRepo; onDlRepoChange(); }
-      window._dlBrowse = null;
-      document.getElementById('dl-browse-files').style.display = 'none';
-      document.getElementById('dl-selection-summary').style.display = 'none';
+      window._dlBundles = [];
+      window._dlCard = null;
+      const qi = document.getElementById('dl-quant');
+      if (qi) { qi.innerHTML = '<option value="">— pick a series first —</option>'; qi.disabled = true; }
+      const bi = document.getElementById('dl-bundle-info');
+      if (bi) { bi.style.display = 'none'; bi.textContent = ''; }
       document.getElementById('dl-modal').classList.add('open');
-      populateDlCardPicker();
+      populateDlSeries(presetRepo);
       renderDownloadList();
       if (dlPollTimer) clearInterval(dlPollTimer);
       dlPollTimer = setInterval(renderDownloadList, 3000);
@@ -1876,228 +1884,84 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null; }
     }
 
-    function onDlRepoChange() {
-      const repo = normalizeRepoInput(document.getElementById('dl-repo').value);
-      const sub = document.getElementById('dl-subdir');
-      if (repo.includes('/') && (!sub.value || sub.dataset.auto === '1')) {
-        sub.value = repo.split('/')[1].toLowerCase();
-        sub.dataset.auto = '1';
-      }
-      window._dlBrowse = null;
-      document.getElementById('dl-browse-files').style.display = 'none';
-      document.getElementById('dl-selection-summary').style.display = 'none';
-    }
-
-    async function browseHfFiles() {
-      const repo = normalizeRepoInput(document.getElementById('dl-repo').value);
-      if (!repo.includes('/')) { showToast('Enter a valid HF repo slug (org/model)', true); return; }
-      const btn = document.getElementById('dl-browse-btn');
-      btn.disabled = true; btn.textContent = '⏳ Browsing...';
-      try {
-        const res = await fetch('/admin/hf/files?repo=' + encodeURIComponent(repo), { cache: 'no-store' });
-        const data = await res.json();
-        if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
-        window._dlBrowse = data;
-        const sub = document.getElementById('dl-subdir');
-        if (data.suggested_subdir && (!sub.value || sub.dataset.auto === '1')) {
-          sub.value = data.suggested_subdir; sub.dataset.auto = '1';
-        }
-        renderDlBrowseFiles();
-        showToast(`Browsed ${repo}: ${dlVisibleFiles(data).length} groups`);
-      } catch (e) {
-        showToast('Browse failed: ' + e.message, true);
-      } finally {
-        btn.disabled = false; btn.textContent = '🔎 Browse Files';
-      }
-    }
-
-    // The download list is card-driven: only groups the matched model
-    // card certifies (certified/supported mains and acceptable
-    // mmproj/draft companions) are ever shown. Anything not on the
-    // card -- undeclared quants, wrong draft kinds, imatrix, repos
-    // with no matching card -- does not appear in the list at all.
-    // Nothing is preselected; checking a main group auto-checks its
-    // bundle companions (see onDlFileToggle).
-    function dlVisibleFiles(data) {
-      const all = (data && data.files) || [];
-      return all.filter(f => f.support === 'certified' || f.support === 'supported' || f.support === 'companion');
-    }
-
-    // Card picker: the list of downloadable models comes from the
-    // model cards (model_mapping.json), each carrying its HF repo link.
-    function populateDlCardPicker() {
-      const sel = document.getElementById('dl-card-select');
-      if (!sel) return;
-      const models = ((stateMapping && stateMapping.models) || []).filter(m => {
-        const hf = m.huggingface || {};
-        return !!(hf.repo || (hf.repos && hf.repos.length));
-      });
-      window._dlCards = models;
-      sel.innerHTML = '<option value="">— pick a model card —</option>' + models.map((m, i) => {
-        const hf = m.huggingface || {};
-        const repo = hf.repo || (hf.repos || [])[0] || '';
-        return `<option value="" data-i="${i}">${escHtml(m.name || m.id)} · ${escHtml(repo)}</option>`;
-      }).join('');
-    }
-
-    function onDlCardPick(sel) {
+    async function onDlSeriesChange(sel) {
       const opt = sel.selectedOptions && sel.selectedOptions[0];
-      const link = document.getElementById('dl-card-link');
-      if (!opt || opt.dataset.i === undefined) { if (link) link.innerHTML = ''; return; }
-      const m = (window._dlCards || [])[parseInt(opt.dataset.i, 10)];
-      if (!m) return;
-      const hf = m.huggingface || {};
-      const repo = hf.repo || (hf.repos || [])[0] || '';
-      document.getElementById('dl-repo').value = repo;
-      const sub = document.getElementById('dl-subdir');
-      if (m.default_subdir) { sub.value = m.default_subdir; sub.dataset.auto = '1'; }
-      window._dlBrowse = null;
-      document.getElementById('dl-browse-files').style.display = 'none';
-      document.getElementById('dl-selection-summary').style.display = 'none';
-      if (link) link.innerHTML = repo ? `<a href="https://huggingface.co/${escHtml(repo)}" target="_blank" rel="noopener">${escHtml(repo)}</a>` : '';
-      browseHfFiles();
-    }
-
-    function renderDlBrowseFiles() {
-      const box = document.getElementById('dl-browse-files');
-      const data = window._dlBrowse;
-      if (!data) { box.style.display = 'none'; return; }
-      const files = dlVisibleFiles(data);
-      if (!files.length) {
-        const msg = data.card_id
-          ? 'No card-certified files found in this repo for this model card.'
-          : 'This repo does not match any model card (model_mapping.json), so it is not in the download list. Pick a model card above.';
-        box.innerHTML = `<div style="padding:10px;color:var(--muted);font-size:12px;">${msg}</div>`;
-        box.style.display = 'block';
-        updateDlSelection();
+      const qsel = document.getElementById('dl-quant');
+      const info = document.getElementById('dl-bundle-info');
+      window._dlBundles = [];
+      window._dlCard = null;
+      info.style.display = 'none'; info.textContent = '';
+      if (!opt || opt.dataset.i === undefined) {
+        qsel.innerHTML = '<option value="">— pick a series first —</option>';
+        qsel.disabled = true;
         return;
       }
-      const cardHead = data.card_id ? `<div style="padding:6px 10px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);">Card: <span style="color:#93c5fd;font-family:var(--mono);">${escHtml(data.card_name || data.card_id)}</span> · certified bundle below — pick a main quant, companions follow.</div>` : '';
-      box.innerHTML = cardHead + files.map((f, i) => {
-        const onDisk = f.on_disk ? '<span class="badge badge-green">on disk</span>' : '';
-        const full = f.full_repo ? '<span class="badge badge-amber">full repo</span>' : '';
-        const sup = f.support === 'certified' ? '<span class="badge badge-green">✓ certified</span>'
-          : f.support === 'companion' ? `<span class="badge badge-primary">bundle ${escHtml(f.role === 'mmproj' ? 'mmproj' : (f.kind || 'draft'))}</span>`
-          : '<span class="badge badge-green">card-supported</span>';
-        return `<label style="display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--border);cursor:pointer;">
-          <input type="checkbox" class="dl-file-cb" data-idx="${i}" onchange="onDlFileToggle(this)" />
-          <span style="flex:1;font-size:12px;font-family:var(--mono);">${escHtml(f.name || f.id)}</span>
-          <span class="badge">${escHtml(f.quant || '?')}</span>
-          ${f.shards > 1 ? `<span class="badge">${f.shards} shards</span>` : ''}
-          <span class="badge badge-primary">${fmtBytes(f.size_bytes)}</span>
-          ${sup}${full}${onDisk}
-        </label>`;
-      }).join('');
-      box.style.display = 'block';
-      updateDlSelection();
-    }
-
-    function dlSelectedGroups() {
-      const data = window._dlBrowse;
-      if (!data) return [];
-      const files = dlVisibleFiles(data);
-      const out = [];
-      const seen = new Set();
-      for (const cb of document.querySelectorAll('.dl-file-cb:checked')) {
-        const f = files[parseInt(cb.dataset.idx, 10)];
-        if (f && !seen.has(f.id)) { seen.add(f.id); out.push(f); }
-      }
-      // A full-repo group already contains every other file; never
-      // combine it with individual groups (would double-count bytes
-      // and re-download the same files).
-      const full = out.find(f => f.full_repo);
-      return full ? [full] : out;
-    }
-
-    function dlSizeToken(s) {
-      const m = String(s || '').match(/(\d+(?:\.\d+)?)b/i);
-      return m ? m[1] : '';
-    }
-
-    // Bundle companions for a main group: the card-acceptable mmproj
-    // (single one, else size-token match, else BF16/F16/Q8_0) and the
-    // single recommended draft (prefer Q8_0, then BF16/F16).
-    function dlCompanionIdx(files, mainIdx) {
-      const main = files[mainIdx];
-      const out = [];
-      const indexed = files.map((f, i) => [f, i]);
-      const mm = indexed.filter(([f]) => f.role === 'mmproj' && f.support === 'companion');
-      if (mm.length === 1) {
-        out.push(mm[0][1]);
-      } else if (mm.length > 1) {
-        const sz = dlSizeToken(main.name || main.id);
-        const pref = ['BF16', 'F16', 'Q8_0'];
-        const pick = mm.find(([f]) => sz && dlSizeToken(f.name || f.id) === sz)
-          || mm.find(([f]) => pref.includes(String(f.quant || '').toUpperCase()))
-          || mm[0];
-        out.push(pick[1]);
-      }
-      const drafts = indexed.filter(([f]) => f.role === 'draft' && f.support === 'companion');
-      if (drafts.length) {
-        const pref = ['Q8_0', 'BF16', 'F16', 'Q6_K', 'Q5_K', 'Q4_K', 'Q4_K_M'];
-        const rank = q => { const i = pref.indexOf(String(q || '').toUpperCase()); return i < 0 ? pref.length : i; };
-        drafts.sort((a, b) => (rank(a[0].quant) - rank(b[0].quant)) || ((/shared/i.test(a[0].name || '') ? 1 : 0) - (/shared/i.test(b[0].name || '') ? 1 : 0)));
-        out.push(drafts[0][1]);
-      }
-      return out;
-    }
-
-    function onDlFileToggle(el) {
-      const data = window._dlBrowse;
-      if (data) {
-        const files = dlVisibleFiles(data);
-        const me = files[parseInt(el.dataset.idx, 10)];
-        if (me && el.checked) {
-          document.querySelectorAll('.dl-file-cb').forEach(cb => {
-            if (cb === el) return;
-            const f = files[parseInt(cb.dataset.idx, 10)];
-            if (!f) return;
-            if (me.full_repo || f.full_repo) cb.checked = false;
-          });
-        }
-        // Bundle sync: companions follow checked mains. Manual
-        // companion toggles are respected (sync only runs on mains).
-        if (me && me.role === 'main') {
-          const byIdx = {};
-          document.querySelectorAll('.dl-file-cb').forEach(cb => { byIdx[parseInt(cb.dataset.idx, 10)] = cb; });
-          files.forEach((f, i) => { if ((f.role === 'mmproj' || f.role === 'draft') && byIdx[i]) byIdx[i].checked = false; });
-          files.forEach((f, i) => {
-            if (f.role === 'main' && byIdx[i] && byIdx[i].checked) {
-              dlCompanionIdx(files, i).forEach(ci => { if (byIdx[ci]) byIdx[ci].checked = true; });
-            }
-          });
+      const card = (window._dlCards || [])[parseInt(opt.dataset.i, 10)];
+      if (!card) return;
+      window._dlCard = card;
+      if (card.default_subdir) document.getElementById('dl-subdir').value = card.default_subdir;
+      const hf = card.huggingface || {};
+      const repos = [...new Set([hf.repo].concat(hf.repos || []).filter(Boolean))];
+      qsel.disabled = true;
+      qsel.innerHTML = '<option value="">⏳ loading certified bundles…</option>';
+      const bundles = [];
+      for (const repo of repos) {
+        let data;
+        try {
+          const res = await fetch('/admin/hf/files?repo=' + encodeURIComponent(repo), { cache: 'no-store' });
+          data = await res.json();
+          if (!res.ok) continue;
+        } catch (_) { continue; }
+        const files = data.files || [];
+        let mains = files.filter(f => f.support === 'certified');
+        if (!mains.length && repo === repos[0]) mains = files.filter(f => f.support === 'supported');
+        for (const main of mains) {
+          if (main.full_repo) {
+            bundles.push({ repo, main, companions: [], total: main.size_bytes || 0 });
+            continue;
+          }
+          const comps = dlPickCompanions(files, main);
+          bundles.push({ repo, main, companions: comps, total: (main.size_bytes || 0) + comps.reduce((s, c) => s + (c.size_bytes || 0), 0) });
         }
       }
-      updateDlSelection();
+      window._dlBundles = bundles;
+      if (!bundles.length) {
+        qsel.innerHTML = '<option value="">No certified quant in registered repos</option>';
+        info.textContent = 'No certified bundle found: this series has no certified quant in its registered repos yet.';
+        info.style.display = 'block';
+        return;
+      }
+      qsel.innerHTML = bundles.map((b, i) => `<option value="${i}">${escHtml(b.main.quant || b.main.name)} · ${escHtml(b.repo)} · ${fmtBytes(b.total)}</option>`).join('');
+      qsel.disabled = false;
+      onDlQuantChange(qsel);
     }
 
-    function updateDlSelection() {
-      const sel = dlSelectedGroups();
-      const bytes = sel.reduce((s, f) => s + (f.size_bytes || 0), 0);
-      window._dlSelectedBytes = bytes;
-      const el = document.getElementById('dl-selection-summary');
-      el.textContent = sel.length
-        ? `Selected ${sel.length} group(s): ${fmtBytes(bytes)}${sel.some(f => f.full_repo) ? ' (full repo)' : ''}`
-        : '';
-      el.style.display = sel.length ? 'block' : 'none';
+    function onDlQuantChange(sel) {
+      const info = document.getElementById('dl-bundle-info');
+      const b = (window._dlBundles || [])[parseInt(sel.value, 10)];
+      if (!b) { info.style.display = 'none'; info.textContent = ''; return; }
+      const line = (tag, f) => `${tag} ${f.name || f.id} (${fmtBytes(f.size_bytes || 0)}${f.shards > 1 ? `, ${f.shards} shards` : ''})`;
+      const lines = [line('●', b.main)];
+      for (const c of b.companions) lines.push(line(c.role === 'mmproj' ? '+ mmproj' : `+ ${c.kind || 'draft'}`, c));
+      const sub = (document.getElementById('dl-subdir').value || '').trim() || (window._dlCard && window._dlCard.default_subdir) || '';
+      lines.push(b.main.full_repo ? `Full-repo download · Total: ${fmtBytes(b.total)} → ${sub}` : `Total: ${fmtBytes(b.total)} → ${sub}`);
+      info.textContent = lines.join('\n');
+      info.style.display = 'block';
     }
 
     async function startDownload() {
-      const repo = normalizeRepoInput(document.getElementById('dl-repo').value);
-      if (!repo.includes('/')) { showToast('Enter a valid HF repo slug (org/model)', true); return; }
-      const sel = dlSelectedGroups();
-      // Full-repo downloads come from the Browse bundle group ("Full Safetensors
-      // Model ..."); there is no separate checkbox — selecting it sends full_repo.
-      const full = sel.some(f => f.full_repo);
-      if (!full && !sel.length) { showToast('Select at least one file group in Browse', true); return; }
+      const qsel = document.getElementById('dl-quant');
+      const b = (window._dlBundles || [])[parseInt(qsel.value, 10)];
+      if (!b) { showToast('Pick a series and a model + quant first', true); return; }
+      const full = !!b.main.full_repo;
       const body = {
-        repo,
+        repo: b.repo,
         target_subdir: (document.getElementById('dl-subdir').value || '').trim() || undefined,
         full_repo: full
       };
       if (!full) {
-        body.files = [...new Set(sel.flatMap(f => f.files || []))];
-        body.total_bytes = window._dlSelectedBytes;
+        body.files = [...new Set([b.main, ...b.companions].flatMap(f => f.files || []))];
+        body.total_bytes = b.total;
       }
       const btn = document.getElementById('dl-start-btn');
       btn.disabled = true;
@@ -2110,9 +1974,6 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const data = await res.json();
         if (!res.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + res.status));
         showToast(`Download started: ${data.id} → ${data.target_dir}`);
-        window._dlBrowse = null;
-        document.getElementById('dl-browse-files').style.display = 'none';
-        document.getElementById('dl-selection-summary').style.display = 'none';
         renderDownloadList();
       } catch (e) {
         showToast('Download failed: ' + e.message, true);

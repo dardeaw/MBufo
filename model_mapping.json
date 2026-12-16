@@ -94,6 +94,11 @@
         "/v1/messages"
       ],
       "mmproj": true,
+      "certified_quants": [
+        "ROCmFP4_FAST",
+        "MXFP4",
+        "UD-Q4_K_XL"
+      ],
       "status": "production",
       "default_subdir": "qwen3.8-flash-next"
     },

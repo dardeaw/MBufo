@@ -844,6 +844,14 @@ std::string DetectQuantFromFilename(const std::string& path_str) {
   const fs::path p(path_str);
   const std::string base = p.filename().string();
   std::smatch m;
+  // FP4 family tokens are definitive when present (e.g. kingjones777's
+  // "Q4_0-ROCmFP4-STRIX_LEAN" main model is GGML type ROCmFP4, not Q4_0,
+  // and leftmost-match would otherwise return Q4_0).
+  static const std::regex kFp4Re("(ROCmFP4-FAST|ROCmFP4|MXFP4|ROCmFP3)",
+                                 std::regex::icase);
+  if (std::regex_search(base, m, kFp4Re)) {
+    return m.str(1);
+  }
   if (std::regex_search(base, m, kQuantRe)) {
     return m.str(1);
   }
@@ -873,6 +881,10 @@ ParsedGgufInfo ParseGgufPath(const std::string& rel_path) {
   } else if (lower.find("draft") != std::string::npos) {
     info.role = "draft";
     info.kind = "draft";
+  } else if (lower.find("overlay") != std::string::npos) {
+    // Shared-experts overlay sidecar (kingjones777 STRIX_LEAN): loaded
+    // alongside its main model, never a standalone model.
+    info.role = "overlay";
   } else if (lower.find("imatrix") != std::string::npos &&
              info.quant == "GGUF") {
     // A quant-bearing file that merely mentions imatrix in its name
@@ -2193,6 +2205,8 @@ HttpResponse HandleHfListFiles(const HttpRequest& req) {
       support = card != nullptr ? "supported" : "untested";
     } else if (card == nullptr) {
       support = "untested";
+    } else if (g.role == "overlay") {
+      support = "companion";
     } else if (g.role == "mmproj") {
       support = card->mmproj ? "companion" : "untested";
     } else if (g.role == "draft") {
