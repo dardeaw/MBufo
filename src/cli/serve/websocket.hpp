@@ -19,7 +19,7 @@ namespace mbufo::server {
 // The reader handles close/ping even while inference or socket output is busy.
 class WebSocket {
 public:
-  WebSocket(int fd, std::string buffered);
+  WebSocket(net::Socket fd, std::string buffered);
   ~WebSocket();
   WebSocket(const WebSocket&) = delete;
   WebSocket& operator=(const WebSocket&) = delete;
@@ -34,7 +34,7 @@ private:
   void ReadLoop();
   bool Read(char* data, std::size_t size);
   bool Send(std::uint8_t opcode, std::string_view bytes);
-  int fd_;
+  net::Socket fd_;
   std::string buffered_;
   std::size_t offset_{0};
   std::atomic<bool> closed_{false};

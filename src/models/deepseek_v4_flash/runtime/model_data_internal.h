@@ -72,6 +72,10 @@ struct ds4_tensor {
 struct ds4_model {
     int fd;
     const uint8_t *map;
+#if defined(_WIN32)
+    void *map_file;    // CreateFile handle backing `map` (fd stays -1)
+    void *map_section; // CreateFileMapping handle backing `map`
+#endif
     uint64_t size;
     uint32_t version;
     uint64_t n_kv;

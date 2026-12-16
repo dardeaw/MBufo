@@ -40,8 +40,9 @@ class NpuEmbGemma2Runtime {
   [[nodiscard]] bool InitQuant(
       const core::GgufReader& reader,
       const models::embeddinggemma2::Config& cfg, NpuQuantMode mode,
-      const std::string& quant_kernel_dir =
-          "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm",
+      // Empty: NpuQuantGemmEngine::Init resolves $MBUFO_NPU_QUANT_KERNELS,
+      // then the platform default (see npu_quant_gemm.cpp).
+      const std::string& quant_kernel_dir = "",
       std::string* error = nullptr);
 
   /// Runs 24 interleaved layers (Attention + GeGLU FFN on NPU2 + PLE + scalar)

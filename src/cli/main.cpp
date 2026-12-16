@@ -188,7 +188,11 @@ static void ImportLegacyEnvironment() {
     legacy.emplace_back(std::string("MBUFO_") + std::string(*e + 5, static_cast<std::size_t>(eq - *e - 5)), std::string(eq + 1));
   }
   for (const auto& [name, value] : legacy) {
+#if defined(_WIN32)
+    if (std::getenv(name.c_str()) == nullptr) _putenv_s(name.c_str(), value.c_str());
+#else
     if (std::getenv(name.c_str()) == nullptr) ::setenv(name.c_str(), value.c_str(), 0);
+#endif
   }
 }
 

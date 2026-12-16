@@ -17,7 +17,9 @@
 #include <cstring>
 #include <vector>
 
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 
 #include "src/core/compute/attention/attention_dispatcher.hpp"
 #include "src/core/compute/attention/blocked_kv.hpp"
@@ -199,8 +201,11 @@ inline bool ZeroCopyEnabled() {
 }
 
 // Drops clean file pages never needed again after their H2D copy (see
-// MirrorTensor). Aligned conservatively; failure is non-fatal.
+// MirrorTensor). Aligned conservatively; failure is non-fatal. Windows
+// section mappings have no madvise equivalent; the OS reclaims clean
+// pages itself, so this is a no-op there.
 inline void DropFilePages(const void* ptr, std::size_t size) {
+#if !defined(_WIN32)
   const std::uintptr_t base =
       reinterpret_cast<std::uintptr_t>(ptr) & ~std::uintptr_t(4095);
   const std::uintptr_t end =
@@ -209,6 +214,10 @@ inline void DropFilePages(const void* ptr, std::size_t size) {
   if (end > base) {
     (void)madvise(reinterpret_cast<void*>(base), end - base, MADV_DONTNEED);
   }
+#else
+  (void)ptr;
+  (void)size;
+#endif
 }
 
 // Mirrors one weight tensor to device; converted tensors stay packed (the

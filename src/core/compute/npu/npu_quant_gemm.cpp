@@ -16,7 +16,11 @@
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/quant/parallel.hpp"
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 namespace {
 bool CpuBaselineOn() {
   static const bool on = std::getenv("MBUFO_NPU_CPU_BASELINE") != nullptr;
@@ -26,14 +30,35 @@ thread_local bool g_cpu_pack_scope = false;  // CpuPackScope (Stage 66)
 bool CpuPackOn() { return CpuBaselineOn() || g_cpu_pack_scope; }
 using SgemmFn = void (*)(int, int, int, int, int, int, float, const float*, int,
                          const float*, int, float, float*, int);
+// Runtime library loading (dlopen on POSIX, LoadLibrary on Windows); the
+// handle is intentionally leaked so the function pointer outlives callers.
+void* DlOpenLib(const char* name) {
+#if defined(_WIN32)
+  return static_cast<void*>(LoadLibraryA(name));
+#else
+  return dlopen(name, RTLD_NOW);
+#endif
+}
+void* DlSymLib(void* handle, const char* symbol) {
+#if defined(_WIN32)
+  return reinterpret_cast<void*>(
+      GetProcAddress(static_cast<HMODULE>(handle), symbol));
+#else
+  return dlsym(handle, symbol);
+#endif
+}
 SgemmFn CpuSgemmFn() {
   static SgemmFn fn = [] {
-    void* h = dlopen("libopenblaso.so.0", RTLD_NOW);
+#if defined(_WIN32)
+    void* h = DlOpenLib("libopenblas.dll");
+#else
+    void* h = DlOpenLib("libopenblaso.so.0");
+#endif
     if (h == nullptr) return SgemmFn{nullptr};
     using SetT = void (*)(int);
-    if (auto st = reinterpret_cast<SetT>(dlsym(h, "openblas_set_num_threads")))
+    if (auto st = reinterpret_cast<SetT>(DlSymLib(h, "openblas_set_num_threads")))
       st(std::getenv("MBUFO_CPU_THREADS") != nullptr ? std::atoi(std::getenv("MBUFO_CPU_THREADS")) : 16);
-    return reinterpret_cast<SgemmFn>(dlsym(h, "cblas_sgemm"));
+    return reinterpret_cast<SgemmFn>(DlSymLib(h, "cblas_sgemm"));
   }();
   return fn;
 }
@@ -42,14 +67,14 @@ SgemmFn CpuSgemmFn() {
 // CPU baseline for small M (decode / short sequences): memory-bound, so split
 // the weight rows across all threads; each thread streams its rows once and
 // reuses every weight row (L1) for up to 8 activation rows at a time.
-__attribute__((target("avx512f"))) void CpuSkinnyGemm(
-    const float* A, std::size_t M, const float* W, std::size_t N, std::size_t K,
-    const float* bias, float* C) {
-  const int nt = std::getenv("MBUFO_CPU_THREADS") != nullptr
-                     ? std::atoi(std::getenv("MBUFO_CPU_THREADS")) : 16;
-#pragma omp parallel for num_threads(nt) schedule(static)
-  for (std::ptrdiff_t n = 0; n < std::ptrdiff_t(N); ++n) {
-    const float* w = W + std::size_t(n) * K;
+struct CpuSkinnyGemmRow {
+  const float* A;
+  const float* W;
+  const float* bias;
+  float* C;
+  std::size_t M, N, K;
+  __attribute__((target("avx512f"))) void operator()(std::size_t n) const {
+    const float* w = W + n * K;
     for (std::size_t m0 = 0; m0 < M; m0 += 8) {
       const std::size_t mb = std::min<std::size_t>(8, M - m0);
       __m512 acc[8];
@@ -60,10 +85,24 @@ __attribute__((target("avx512f"))) void CpuSkinnyGemm(
           acc[j] = _mm512_fmadd_ps(wv, _mm512_loadu_ps(A + (m0 + j) * K + k), acc[j]);
       }
       for (std::size_t j = 0; j < mb; ++j)
-        C[(m0 + j) * N + std::size_t(n)] =
+        C[(m0 + j) * N + n] =
             _mm512_reduce_add_ps(acc[j]) + (bias != nullptr ? bias[n] : 0.0F);
     }
   }
+};
+
+void CpuSkinnyGemm(
+    const float* A, std::size_t M, const float* W, std::size_t N, std::size_t K,
+    const float* bias, float* C) {
+  const unsigned nt = std::getenv("MBUFO_CPU_THREADS") != nullptr
+                          ? static_cast<unsigned>(
+                                std::atoi(std::getenv("MBUFO_CPU_THREADS")))
+                          : 16;
+  // ParallelForTasks, not OpenMP: clang-cl misaligns the __m512 stack slots
+  // of OpenMP-outlined regions inside target-attributed functions (vmovaps
+  // #GP on Windows), which crashed every host-conv call in the MSVC build.
+  ::mbufo::quant::ParallelForTasks(
+      N, CpuSkinnyGemmRow{A, W, bias, C, M, N, K}, nt);
 }
 }  // namespace
 
@@ -369,7 +408,11 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
         env != nullptr && env[0] != '\0') {
       dir = env;
     } else {
+#if defined(_WIN32)
+      dir = "C:/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
+#else
       dir = "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
+#endif
     }
   }
   kernel_dir_ = dir;
@@ -536,8 +579,16 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
     if (v == 1 || v == 2 || v == 4)
       gv_smax_ = static_cast<std::size_t>(v);
   }
+#if defined(_WIN32)
+  // The Windows MCDM path-B BO table permits 6 bindings per dispatch;
+  // every gemv4 variant binds 12 (4 groups x A/B/C, padded). Keep them
+  // unloaded on Windows so decode uses the 3-binding q8_gemv kernels.
+  const bool no_gemv4 = true;
+#else
+  const bool no_gemv4 = std::getenv("MBUFO_NPU_NO_GEMV4") != nullptr;
+#endif
   if (std::getenv("MBUFO_NPU_NO_GEMV") == nullptr && std::getenv("MBUFO_NPU_NO_GEMV_KSCALE") == nullptr &&
-      std::filesystem::exists(dir + "/q8_gemv4_kv.xclbin")) {
+      !no_gemv4 && std::filesystem::exists(dir + "/q8_gemv4_kv.xclbin")) {
     bool ok = true;
     std::string kv_err;
     for (const char* s : {"1", "2", "4"}) {
@@ -563,10 +614,9 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
         std::getenv("MBUFO_NPU_NO_GEMV") != nullptr)
       continue;
     if (wn == "q8_gemv_1024x1024" &&
-        std::filesystem::exists(dir + "/q8_gemv4_1024x1024.xclbin") &&
-        std::getenv("MBUFO_NPU_NO_GEMV4") == nullptr)
+        std::filesystem::exists(dir + "/q8_gemv4_1024x1024.xclbin") && !no_gemv4)
       continue;
-    if (wn == "q8_gemv4_1024x1024" && std::getenv("MBUFO_NPU_NO_GEMV4") != nullptr)
+    if (wn == "q8_gemv4_1024x1024" && no_gemv4)
       continue;
     if (wk.lazy && std::getenv("MBUFO_NPU_NO_WIDE_NEW") != nullptr)
       continue;

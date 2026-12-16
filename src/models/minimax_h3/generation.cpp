@@ -1,6 +1,6 @@
 #include "src/models/minimax_h3/generation.hpp"
 
-#include <unistd.h>
+#include "src/core/platform/os_info.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -53,6 +53,7 @@ std::uint64_t NextOutputNonce() {
   static std::atomic_uint64_t nonce{0};
   return nonce.fetch_add(1, std::memory_order_relaxed);
 }
+
 
 std::uint8_t QuantizeRgb(float source) {
   const float value =
@@ -137,7 +138,7 @@ bool WriteAtomic(const std::filesystem::path& path, std::string_view contents,
     return false;
   }
   const std::filesystem::path partial = path.string() + ".mbufo-partial-" +
-                                        std::to_string(::getpid()) + "-" +
+                                        std::to_string(platform::ProcessId()) + "-" +
                                         std::to_string(NextOutputNonce());
   {
     std::ofstream output(partial, std::ios::binary | std::ios::trunc);
@@ -199,7 +200,7 @@ bool WriteFramesAtomic(const std::filesystem::path& directory,
   const std::filesystem::path partial =
       parent /
       (directory.filename().string() + ".mbufo-partial-" +
-       std::to_string(::getpid()) + "-" + std::to_string(NextOutputNonce()));
+       std::to_string(platform::ProcessId()) + "-" + std::to_string(NextOutputNonce()));
   std::filesystem::remove_all(partial, filesystem_error);
   filesystem_error.clear();
   std::filesystem::create_directories(partial, filesystem_error);
@@ -295,7 +296,7 @@ bool WriteLatentsAtomic(const std::filesystem::path& directory,
   const std::filesystem::path partial =
       parent /
       (directory.filename().string() + ".mbufo-partial-" +
-       std::to_string(::getpid()) + "-" + std::to_string(NextOutputNonce()));
+       std::to_string(platform::ProcessId()) + "-" + std::to_string(NextOutputNonce()));
   std::filesystem::remove_all(partial, filesystem_error);
   filesystem_error.clear();
   std::filesystem::create_directories(partial, filesystem_error);

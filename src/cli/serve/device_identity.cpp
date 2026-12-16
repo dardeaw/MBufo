@@ -31,7 +31,7 @@ std::string ThisDeviceArch() {
 
 cache::Identity OnThisDevice(const cache::Adapter& adapter) {
   static const std::string arch = ThisDeviceArch();
-  static const bool logged = [arch] {
+  static const bool logged = [] {
     Logger::Info("cache", "schema=component-cache-v1 event=device_identity "
                           "device_arch=" +
                               std::string(cache::DeviceArchLabel(arch)));

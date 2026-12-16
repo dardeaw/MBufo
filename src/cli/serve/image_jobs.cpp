@@ -1,6 +1,6 @@
 #include "src/cli/serve/image_jobs.hpp"
 
-#include <unistd.h>
+#include "src/core/platform/os_info.hpp"
 
 #include <algorithm>
 #include <array>
@@ -117,7 +117,7 @@ bool WriteAtomicBytes(const std::filesystem::path& path,
     return false;
   }
   const std::filesystem::path partial = path.string() + ".mbufo-partial-" +
-                                        std::to_string(getpid()) + "-" +
+                                        std::to_string(platform::ProcessId()) + "-" +
                                         std::to_string(NextFileNonce());
   {
     std::ofstream output(partial, std::ios::binary | std::ios::trunc);

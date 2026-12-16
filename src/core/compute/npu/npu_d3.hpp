@@ -31,7 +31,8 @@ inline void D3ParFor(std::size_t n, F&& fn, std::size_t min_chunk = 1) {
   PoolFor(n, std::forward<F>(fn), min_chunk);
 }
 
-#if defined(__GNUC__) && defined(__x86_64__)
+// target_clones relies on ELF ifunc; PE/Windows targets cannot call it.
+#if defined(__GNUC__) && defined(__x86_64__) && !defined(_WIN32)
 #define D3_CLONES __attribute__((target_clones("avx512f", "avx2,fma", "default")))
 #else
 #define D3_CLONES

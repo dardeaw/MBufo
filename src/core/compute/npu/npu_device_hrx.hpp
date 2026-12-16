@@ -14,7 +14,9 @@
 #include <vector>
 
 #include "hrx_cpp/hrx_cpp.hpp"
+#if !defined(_WIN32)
 #include "npu_utils/npu_utils_hrx.hpp"
+#endif
 
 namespace mbufo::core::npu {
 
@@ -146,8 +148,10 @@ public:
     return allocated_bytes_;
   }
 
+#if !defined(_WIN32)
   npu_app_manager* App(const std::string& name);
   bool HasApp(const std::string& name) const;
+#endif
   std::string device_info() const;
 
 private:
@@ -163,6 +167,20 @@ private:
   bool EmitMacroBuffer(std::string* error, const std::string& why = "flush");
   bool macro_trace_{false};
   bool RecordRun(const std::string& name, const std::vector<hrx_buffer_ref_t>& binds, std::string* error);
+  // Distinct BO triples recorded since the last stream flush. The Windows
+  // MCDM path-B ABI caps a submission's BO table at 6 entries (the SDK
+  // fails the whole dispatch at wait time above it, e.g. an InternVL
+  // vision chain with 12); recording past the cap flushes+waits first.
+  // $MBUFO_NPU_BO_CAP overrides; unlimited off-Windows by default.
+  std::vector<hrx_buffer_ref_t> bo_seen_;
+#if defined(_WIN32)
+  std::size_t bo_cap_{6};
+#else
+  std::size_t bo_cap_{static_cast<std::size_t>(-1)};
+#endif
+  bool BoCapWouldExceed(const std::vector<hrx_buffer_ref_t>& binds) const;
+  void BoNoteRecorded(const std::vector<hrx_buffer_ref_t>& binds);
+  bool FlushForBoCap(const std::vector<hrx_buffer_ref_t>& binds, std::string* error);
   std::unordered_map<std::string, IronSrc> iron_src_;
   std::vector<MacroStep> macro_buf_;
   std::unordered_map<std::string, std::string> macro_cache_;
@@ -178,8 +196,10 @@ private:
   std::uint64_t allocated_bytes_{0};
   HrxSession(hrx::device dev, int index);
   hrx::device device_;
+#if !defined(_WIN32)
   npu_xclbin_manager mgr_;
   std::unordered_map<std::string, npu_app_manager*> apps_;
+#endif
   std::unordered_map<std::string, HrxExecutable> iron_kernels_;
   int index_;
 };

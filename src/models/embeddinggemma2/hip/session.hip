@@ -75,7 +75,11 @@ __device__ inline float GeluTanh(float x) {
 }
 
 // h[t] = table[id] * scale (F32 residual) and the F16 copy for the PLE GEMM.
-__global__ void EmbedGatherKernel(const std::uint32_t* ids, const __half* table,
+// extern "C": hipLaunchKernelGGL resolves kernels by symbol name at
+// runtime; on Windows the anonymous-namespace mangled name differs
+// between host and device passes and the lookup fails. Plain C names
+// match on both passes (and on Linux).
+extern "C" __global__ void EmbedGatherKernel(const std::uint32_t* ids, const __half* table,
                                   float scale, int hidden, float* h,
                                   __half* emb16) {
   const int t = blockIdx.x;
@@ -88,7 +92,7 @@ __global__ void EmbedGatherKernel(const std::uint32_t* ids, const __half* table,
 }
 
 // out16[t] = rms(h[t]) * w  (F16 GEMM input).
-__global__ void RmsNormF16Kernel(const float* h, const float* w, int hidden,
+extern "C" __global__ void RmsNormF16Kernel(const float* h, const float* w, int hidden,
                                  float eps, __half* out) {
   __shared__ float sh[8];
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * hidden;
@@ -103,7 +107,7 @@ __global__ void RmsNormF16Kernel(const float* h, const float* w, int hidden,
 }
 
 // out[t] = rms(h[t]) * w  (F32, final norm).
-__global__ void RmsNormF32Kernel(const float* h, const float* w, int hidden,
+extern "C" __global__ void RmsNormF32Kernel(const float* h, const float* w, int hidden,
                                  float eps, float* out) {
   __shared__ float sh[8];
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * hidden;
@@ -118,7 +122,7 @@ __global__ void RmsNormF32Kernel(const float* h, const float* w, int hidden,
 }
 
 // h = (h + rms(y) * w) * post_scale
-__global__ void RmsAddKernel(float* h, const float* y, const float* w,
+extern "C" __global__ void RmsAddKernel(float* h, const float* y, const float* w,
                              int hidden, float eps, float post_scale) {
   __shared__ float sh[8];
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * hidden;
@@ -133,7 +137,7 @@ __global__ void RmsAddKernel(float* h, const float* y, const float* w,
 }
 
 // PLE side input for one layer: pl = rms(raw * hidden^-0.5) * w, in place.
-__global__ void PleNormKernel(float* raw, const float* w, int width,
+extern "C" __global__ void PleNormKernel(float* raw, const float* w, int width,
                               float pre_scale, float eps) {
   __shared__ float sh[8];
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * width;
@@ -147,14 +151,14 @@ __global__ void PleNormKernel(float* raw, const float* w, int width,
     raw[base + i] = raw[base + i] * pre_scale * inv * w[i];
 }
 
-__global__ void HToF16Kernel(const float* h, std::size_t count, __half* out) {
+extern "C" __global__ void HToF16Kernel(const float* h, std::size_t count, __half* out) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) out[i] = __float2half(h[i]);
 }
 
 // out16 = gelu(g) * pl
-__global__ void PleGateKernel(const float* g, const float* pl, std::size_t count,
+extern "C" __global__ void PleGateKernel(const float* g, const float* pl, std::size_t count,
                               __half* out) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -162,7 +166,7 @@ __global__ void PleGateKernel(const float* g, const float* pl, std::size_t count
 }
 
 // out16[t][j] = gelu(gu[t][j]) * gu[t][F + j]
-__global__ void GegluKernel(const float* gu, int ffn, std::size_t rows,
+extern "C" __global__ void GegluKernel(const float* gu, int ffn, std::size_t rows,
                             __half* out) {
   const std::size_t i =
       static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -175,7 +179,7 @@ __global__ void GegluKernel(const float* gu, int ffn, std::size_t rows,
 
 // Splits the fused QKV GEMM output; q/k get a weighted RMS norm + RoPE, v an
 // unweighted RMS norm. One block per (token, head-slot).
-__global__ void QkvPostKernel(const float* qkv, const float* qn, const float* kn,
+extern "C" __global__ void QkvPostKernel(const float* qkv, const float* qn, const float* kn,
                               int heads, int kvh, int d, float theta, float eps,
                               __half* q_out, __half* k_out, __half* v_out,
                               const std::uint32_t* pos) {
@@ -222,7 +226,7 @@ __global__ void QkvPostKernel(const float* qkv, const float* qn, const float* kn
 
 // Row softmax over one query chunk's scores. scores: [heads][rows][nk] F32 for
 // keys k0..k0+nk-1; query row r is absolute position q0+r. window < 0: full.
-__global__ void SoftmaxKernel(const float* s, int rows, int nk, int q0, int k0,
+extern "C" __global__ void SoftmaxKernel(const float* s, int rows, int nk, int q0, int k0,
                               int window, __half* p) {
   __shared__ float sh[8];
   const int r = blockIdx.x, head = blockIdx.y;
@@ -246,7 +250,7 @@ __global__ void SoftmaxKernel(const float* s, int rows, int nk, int q0, int k0,
   }
 }
 
-__global__ void ColMeanKernel(const float* x, int rows, int cols, float* out) {
+extern "C" __global__ void ColMeanKernel(const float* x, int rows, int cols, float* out) {
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= cols) return;
   float acc = 0.0F;
@@ -255,7 +259,7 @@ __global__ void ColMeanKernel(const float* x, int rows, int cols, float* out) {
 }
 
 // out[o] = sum_k mean[k] * W[o][k]; one block per output.
-__global__ void MatVecKernel(const float* mean, const __half* w, int k, float* out) {
+extern "C" __global__ void MatVecKernel(const float* mean, const __half* w, int k, float* out) {
   __shared__ float sh[8];
   float acc = 0.0F;
   for (int i = threadIdx.x; i < k; i += blockDim.x)

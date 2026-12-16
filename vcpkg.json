@@ -1,0 +1,19 @@
+{
+  "name": "mbufo",
+  "version-string": "0.50.0",
+  "description": "MBufo dependencies for the Windows build (see docs/WINDOWS_NPU_PORT.md). Linux builds use system packages and ignore this manifest.",
+  "dependencies": [
+    "icu",
+    {
+      "name": "curl",
+      "features": [
+        "openssl"
+      ]
+    },
+    "openssl",
+    "libpng",
+    "libjpeg-turbo",
+    "libwebp",
+    "libsndfile"
+  ]
+}

@@ -1,12 +1,22 @@
 #include "src/cli/serve/admin_ops.hpp"
 
 #include <curl/curl.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -27,12 +37,15 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "mbufo_build_version.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
+#include "src/core/platform/fs.hpp"
+#include "src/core/platform/mapped_file.hpp"
 
 namespace mbufo::server::admin_ops {
 namespace {
@@ -92,7 +105,11 @@ std::uint64_t NowEpochSec() {
 std::string NowIsoUtc() {
   const std::time_t t = std::time(nullptr);
   std::tm tm_utc{};
+#if defined(_WIN32)
+  (void)gmtime_s(&tm_utc, &t);
+#else
   gmtime_r(&t, &tm_utc);
+#endif
   char buf[32];
   std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
   return std::string(buf);
@@ -208,6 +225,36 @@ std::string ResolveHfBinary() {
   if (const char* e = std::getenv("MBUFO_HF_BIN"); e != nullptr && *e != '\0') {
     return e;
   }
+#if defined(_WIN32)
+  const char* path = std::getenv("PATH");
+  const std::string dirs = (path != nullptr) ? path : "";
+  std::string cur;
+  const auto hf_in_dir = [&cur](const char* suffix) {
+    std::error_code ec;
+    const std::string cand = cur + "\\hf" + suffix;
+    return fs::is_regular_file(cand, ec) ? cand : std::string{};
+  };
+  for (std::size_t i = 0; i <= dirs.size(); ++i) {
+    if (i == dirs.size() || dirs[i] == ';') {
+      if (!cur.empty()) {
+        if (std::string cand = hf_in_dir(".exe"); !cand.empty()) return cand;
+        if (std::string cand = hf_in_dir(""); !cand.empty()) return cand;
+        cur.clear();
+      }
+    } else {
+      cur.push_back(dirs[i]);
+    }
+  }
+  if (const char* home = std::getenv("USERPROFILE");
+      home != nullptr && *home != '\0') {
+    for (const char* rel : {"\\.local\\bin\\hf.exe", "\\venv-npu\\bin\\hf.exe"}) {
+      const std::string cand = std::string(home) + rel;
+      std::error_code ec;
+      if (fs::is_regular_file(cand, ec)) return cand;
+    }
+  }
+  return "hf.exe";
+#else
   if (const char* home = std::getenv("HOME");
       home != nullptr && *home != '\0') {
     for (const char* rel : {"/.local/bin/hf", "/venv-npu/bin/hf"}) {
@@ -223,6 +270,7 @@ std::string ResolveHfBinary() {
       return fixed;
   }
   return "hf";
+#endif
 }
 
 void QueryDiskSpace(const fs::path& dir, std::uint64_t* out_free,
@@ -346,12 +394,158 @@ bool IsValidRepoFilePath(std::string_view fp) {
   return true;
 }
 
+#if defined(_WIN32)
+// MSVC's <sys/types.h> has no pid_t (MinGW provides it). DWORD process ids
+// fit int for every use here (job table keys, -1 = none).
+using pid_t = int;
+// Handles for spawned download children, keyed by pid (Windows has no
+// waitpid; the job table stores only the pid). Guarded by g_dl_mutex at
+// every use site below (spawn stores before the job is published).
+std::unordered_map<long, HANDLE>& JobHandles() {
+  static std::unordered_map<long, HANDLE> handles;
+  return handles;
+}
+HANDLE JobHandleFor(long pid) {
+  const auto it = JobHandles().find(pid);
+  return it != JobHandles().end() ? it->second : nullptr;
+}
+void JobCloseHandle(long pid) {
+  const auto it = JobHandles().find(pid);
+  if (it != JobHandles().end()) {
+    CloseHandle(it->second);
+    JobHandles().erase(it);
+  }
+}
+void WinTerminateJobPid(long pid) {
+  HANDLE proc = JobHandleFor(pid);
+  bool opened = false;
+  if (proc == nullptr) {
+    proc = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                       FALSE, static_cast<DWORD>(pid));
+    opened = proc != nullptr;
+  }
+  if (proc != nullptr) {
+    if (WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) {
+      (void)TerminateProcess(proc, 1);
+    }
+    if (opened) {
+      CloseHandle(proc);
+    }
+  }
+}
+std::wstring WinQuoteJobArg(const std::string& argument) {
+  std::wstring quoted = L"\"";
+  std::size_t backslashes = 0;
+  for (const char ch : argument) {
+    if (ch == '\\') {
+      ++backslashes;
+      continue;
+    }
+    if (ch == '"') {
+      quoted.append(backslashes * 2 + 1, L'\\');
+      quoted.push_back(L'"');
+    } else {
+      quoted.append(backslashes, L'\\');
+      quoted.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+    }
+    backslashes = 0;
+  }
+  quoted.append(backslashes * 2, L'\\');
+  quoted.push_back(L'"');
+  return quoted;
+}
+#endif  // _WIN32 job helpers
+
 void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
                               const std::string& log_path,
                               const std::string& extra_hf_token, pid_t* out_pid,
                               std::string* error) {
   std::error_code ec;
   fs::create_directories(fs::path(log_path).parent_path(), ec);
+#if defined(_WIN32)
+  SECURITY_ATTRIBUTES inherit_sa{};
+  inherit_sa.nLength = sizeof(inherit_sa);
+  inherit_sa.bInheritHandle = TRUE;
+  HANDLE log_handle =
+      CreateFileW(fs::path(log_path).wstring().c_str(), FILE_APPEND_DATA,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit_sa, OPEN_ALWAYS,
+                  FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (log_handle == INVALID_HANDLE_VALUE) {
+    if (error != nullptr) {
+      *error = "cannot open log " + log_path + ": windows error " +
+               std::to_string(GetLastError());
+    }
+    *out_pid = -1;
+    return;
+  }
+  HANDLE null_input =
+      CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                  &inherit_sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  std::wstring command_line;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (i != 0) command_line.push_back(L' ');
+    command_line += WinQuoteJobArg(args[i]);
+  }
+  std::vector<wchar_t> env_block;
+  wchar_t* env_ptr = nullptr;
+  if (!extra_hf_token.empty()) {
+    std::vector<std::wstring> entries;
+    if (LPWCH raw = GetEnvironmentStringsW()) {
+      for (const wchar_t* p = raw; *p != L'\0'; p += wcslen(p) + 1) {
+        entries.emplace_back(p);
+      }
+      FreeEnvironmentStringsW(raw);
+    }
+    const std::wstring needle = L"HF_TOKEN=";
+    const std::wstring value(extra_hf_token.begin(), extra_hf_token.end());
+    bool replaced = false;
+    for (std::wstring& entry : entries) {
+      if (entry.size() >= needle.size() &&
+          _wcsnicmp(entry.c_str(), needle.c_str(), needle.size()) == 0) {
+        entry = needle + value;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      entries.push_back(needle + value);
+    }
+    for (const std::wstring& entry : entries) {
+      env_block.insert(env_block.end(), entry.begin(), entry.end());
+      env_block.push_back(L'\0');
+    }
+    env_block.push_back(L'\0');
+    env_ptr = env_block.data();
+  }
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = null_input != INVALID_HANDLE_VALUE
+                            ? null_input
+                            : GetStdHandle(STD_INPUT_HANDLE);
+  startup.hStdOutput = log_handle;
+  startup.hStdError = log_handle;
+  PROCESS_INFORMATION info{};
+  const BOOL spawned = CreateProcessW(
+      nullptr, command_line.data(), nullptr, nullptr, TRUE,
+      CREATE_NEW_PROCESS_GROUP, env_ptr, nullptr, &startup, &info);
+  const DWORD spawn_error = GetLastError();
+  CloseHandle(log_handle);
+  if (null_input != INVALID_HANDLE_VALUE) {
+    CloseHandle(null_input);
+  }
+  if (!spawned) {
+    if (error != nullptr) {
+      *error = "fork failed: windows error " + std::to_string(spawn_error);
+    }
+    *out_pid = -1;
+    return;
+  }
+  *out_pid = static_cast<pid_t>(info.dwProcessId);
+  JobHandles()[static_cast<long>(*out_pid)] = info.hProcess;
+  CloseHandle(info.hThread);
+  return;
+#else
   const int log_fd =
       ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (log_fd < 0) {
@@ -412,6 +606,7 @@ void CloseInheritedFdsAndExec(const std::vector<std::string>& args,
   }
   ::close(log_fd);
   *out_pid = child;
+#endif
 }
 
 // ---- Quantization & shard grouping for Option B HF Browser ----
@@ -549,6 +744,21 @@ void ReapDownloadJobsLocked() {
   for (auto& job : g_dl_jobs) {
     if (job.status != "running" || job.pid <= 0)
       continue;
+#if defined(_WIN32)
+    HANDLE proc = JobHandleFor(job.pid);
+    if (proc != nullptr && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
+      DWORD code = 0;
+      (void)GetExitCodeProcess(proc, &code);
+      JobCloseHandle(job.pid);
+      job.finished_epoch = NowEpochSec();
+      job.exit_code = static_cast<int>(code);
+      job.status = (job.exit_code == 0) ? "completed" : "failed";
+      if (job.status == "failed") {
+        job.error = "hf exited with code " + std::to_string(job.exit_code);
+      }
+      job.pid = -1;
+    }
+#else
     int st = 0;
     const pid_t r = ::waitpid(job.pid, &st, WNOHANG);
     if (r == job.pid) {
@@ -571,6 +781,7 @@ void ReapDownloadJobsLocked() {
       job.status = "completed";
       job.pid = -1;
     }
+#endif
   }
 }
 
@@ -731,6 +942,43 @@ bool WritePrivateFileAtomic(const fs::path& p, const std::string& content,
       return false;
     }
   }
+#if defined(_WIN32)
+  const fs::path tmp = p.string() + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      if (error != nullptr)
+        *error = "cannot open temp file: " + tmp.string();
+      return false;
+    }
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+    if (!out) {
+      out.close();
+      fs::remove(tmp, ec);
+      if (error != nullptr)
+        *error = "write failed: " + tmp.string();
+      return false;
+    }
+    out.close();
+    // Best-effort durability flush (the POSIX path fsyncs before rename).
+    HANDLE h = CreateFileW(tmp.wstring().c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      FlushFileBuffers(h);
+      CloseHandle(h);
+    }
+  }
+  fs::rename(tmp, p, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    if (error != nullptr)
+      *error = "rename failed: " + ec.message();
+    return false;
+  }
+  return true;
+#else
   const fs::path tmp = p.string() + ".tmp";
   const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) {
@@ -761,6 +1009,7 @@ bool WritePrivateFileAtomic(const fs::path& p, const std::string& content,
     return false;
   }
   return true;
+#endif
 }
 
 json::Value DefaultModelToJson(const DefaultModelConfig& d) {
@@ -1340,9 +1589,18 @@ bool ParseOfflineManifest(const fs::path& file_path, OfflineManifestMeta* out) {
   meta.chunk_filenames.assign(seen_chunks.begin(), seen_chunks.end());
   meta.private_filenames.assign(seen_priv.begin(), seen_priv.end());
 
-  struct stat st{};
-  if (::stat(file_path.c_str(), &st) == 0) {
-    meta.mtime_epoch = static_cast<std::int64_t>(st.st_mtime);
+  {
+    std::string open_error;
+    const platform::PlatformFile mf =
+        platform::OpenReadFile(file_path, &open_error);
+    if (platform::FileValid(mf)) {
+      platform::FileInfo mf_info{};
+      std::error_code stat_ec;
+      if (platform::Stat(mf, &mf_info, stat_ec)) {
+        meta.mtime_epoch = mf_info.modified_ns / 1000000000LL;
+      }
+      platform::CloseFile(mf);
+    }
   }
   *out = std::move(meta);
   return true;
@@ -1891,6 +2149,27 @@ HttpResponse HandleCancelDownload(const HttpRequest& req) {
   for (auto& j : g_dl_jobs) {
     if (j.id == id) {
       if (j.status == "running" && j.pid > 0) {
+#if defined(_WIN32)
+        // No process-group signals: terminate the child directly (the hf
+        // downloader is a single process; grandchildren are not signalled).
+        WinTerminateJobPid(j.pid);
+        {
+          HANDLE proc = JobHandleFor(j.pid);
+          for (int i = 0; i < 10; ++i) {
+            if (proc == nullptr ||
+                WaitForSingleObject(proc, 0) == WAIT_OBJECT_0) {
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          }
+          if (proc != nullptr &&
+              WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) {
+            WinTerminateJobPid(j.pid);
+            (void)WaitForSingleObject(proc, INFINITE);
+          }
+          JobCloseHandle(j.pid);
+        }
+#else
         // Negative PID sends signal to the child's process group (setsid)
         ::kill(-j.pid, SIGTERM);
         int st = 0;
@@ -1903,6 +2182,7 @@ HttpResponse HandleCancelDownload(const HttpRequest& req) {
           ::kill(-j.pid, SIGKILL);
           ::waitpid(j.pid, &st, 0);
         }
+#endif
         j.pid = -1;
         j.status = "cancelled";
         j.finished_epoch = NowEpochSec();
@@ -2763,7 +3043,11 @@ HttpResponse HandleServerRestart(const HttpRequest&) {
   resp["target_port"] = static_cast<std::size_t>(target_port);
   std::thread([]() {
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
+#if defined(_WIN32)
+    ::raise(SIGTERM);
+#else
     ::kill(::getpid(), SIGTERM);
+#endif
   }).detach();
   return OkJson(std::move(resp));
 }

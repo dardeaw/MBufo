@@ -65,7 +65,9 @@ bool RemapPatchArgs(std::vector<std::uint32_t>* w, const std::vector<std::uint32
 
 HrxSession::HrxSession(hrx::device dev, int index)
     : device_(std::move(dev)),
+#if !defined(_WIN32)
       mgr_(device_npu2, &device_, false),
+#endif
       index_(index) {
   const char* m = std::getenv("MBUFO_NPU_MACRO");
   const char* mf = std::getenv("MBUFO_NPU_MACRO_FFN");
@@ -75,7 +77,26 @@ HrxSession::HrxSession(hrx::device dev, int index)
     macro_slots_ = std::max<std::size_t>(4, static_cast<std::size_t>(std::atoi(sl)));
   if (const char* mx = std::getenv("MBUFO_NPU_MACRO_MAX"))
     macro_max_ = std::max<std::size_t>(2, static_cast<std::size_t>(std::atoi(mx)));
+  if (const char* bc = std::getenv("MBUFO_NPU_BO_CAP"))
+    bo_cap_ = std::max<std::size_t>(1, static_cast<std::size_t>(std::atoi(bc)));
+#if defined(_WIN32)
+  // A macro dispatch binds every distinct slot at once; never exceed the
+  // Windows path-B BO table ABI cap (see bo_seen_ in the header).
+  macro_slots_ = std::min(macro_slots_, bo_cap_);
+#endif
 }
+
+namespace {
+
+bool BoSeenContains(const std::vector<hrx_buffer_ref_t>& seen,
+                    const hrx_buffer_ref_t& b) {
+  for (const auto& s : seen)
+    if (s.buffer == b.buffer && s.offset == b.offset && s.length == b.length)
+      return true;
+  return false;
+}
+
+}  // namespace
 
 HrxSession::~HrxSession() {
   ClearIronKernels();
@@ -87,7 +108,13 @@ std::unique_ptr<HrxSession> HrxSession::Open(int index, std::string* error) {
   // (a 24-layer encoder with device-side biases already nears it; a 4B decoder
   // or a DiT does not fit). Raise the limit before the runtime starts, because
   // HRX reads it once. A value the operator set wins.
+#if defined(_WIN32)
+  if (std::getenv("HRX_MEM_POOL_BYTES") == nullptr) {
+    _putenv_s("HRX_MEM_POOL_BYTES", "17179869184");
+  }
+#else
   ::setenv("HRX_MEM_POOL_BYTES", "17179869184", /*overwrite=*/0);
+#endif
   try {
     std::unique_ptr<HrxSession> s(new HrxSession(hrx::device(index), index));
     if (!s->Sync(error))
@@ -102,6 +129,16 @@ std::unique_ptr<HrxSession> HrxSession::Open(int index, std::string* error) {
 
 bool HrxSession::RegisterXclbin(const std::string& name,
                                 const std::string& path, std::string* error) {
+#if defined(_WIN32)
+  // Legacy xclbin-manager path (npu_utils) is Linux/amdxdna-only: its
+  // header pulls in DRM ioctl UAPI. All current models use LoadIronKernel.
+  (void)name;
+  (void)path;
+  if (error != nullptr) {
+    *error = "RegisterXclbin: legacy xclbin manager unavailable on Windows";
+  }
+  return false;
+#else
   if (name.empty() || path.empty()) {
     if (error != nullptr)
       *error = "RegisterXclbin: empty name or path";
@@ -123,6 +160,7 @@ bool HrxSession::RegisterXclbin(const std::string& name,
     }
     return false;
   }
+#endif
 }
 
 bool HrxSession::LoadIronKernel(const std::string& name,
@@ -171,8 +209,15 @@ bool HrxSession::LoadIronKernelWords(const std::string& name,
 
   try {
     std::uint32_t ord = 0;
+#if defined(MBUFO_HRX_DIGEST_API)
+    // Windows SDK hrx_cpp (5-arg, digest) — see docs/WINDOWS_NPU_PORT.md.
+    hrx_executable_t exe = hrx::build_executable(
+        xclbin_bytes, hrx::compute_xclbin_digest(xclbin_bytes), words.data(),
+        words.size(), &ord);
+#else
     hrx_executable_t exe =
         hrx::build_executable(xclbin_bytes, words.data(), words.size(), &ord);
+#endif
     if (exe == nullptr) {
       if (error != nullptr) {
         *error = "LoadIronKernel: hrx::build_executable failed for " + name +
@@ -233,11 +278,48 @@ std::unique_ptr<hrx::ext::bo> HrxSession::AllocBo(std::size_t bytes,
   }
 }
 
+bool HrxSession::BoCapWouldExceed(
+    const std::vector<hrx_buffer_ref_t>& binds) const {
+  if (bo_cap_ == static_cast<std::size_t>(-1))
+    return false;
+  std::size_t distinct = bo_seen_.size();
+  for (std::size_t i = 0; i < binds.size(); ++i) {
+    const auto& b = binds[i];
+    if (BoSeenContains(bo_seen_, b))
+      continue;
+    bool dup = false;
+    for (std::size_t j = 0; j < i; ++j)
+      if (binds[j].buffer == b.buffer && binds[j].offset == b.offset &&
+          binds[j].length == b.length) {
+        dup = true;
+        break;
+      }
+    if (!dup && ++distinct > bo_cap_)
+      return true;
+  }
+  return false;
+}
+
+void HrxSession::BoNoteRecorded(const std::vector<hrx_buffer_ref_t>& binds) {
+  for (const auto& b : binds)
+    if (!BoSeenContains(bo_seen_, b))
+      bo_seen_.push_back(b);
+}
+
+bool HrxSession::FlushForBoCap(const std::vector<hrx_buffer_ref_t>& binds,
+                               std::string* error) {
+  if (!BoCapWouldExceed(binds))
+    return true;
+  return FlushPending(error);
+}
+
 bool HrxSession::FlushPending(std::string* error) {
   if (!EmitMacroBuffer(error))
     return false;
-  if (pending_.empty())
+  if (pending_.empty()) {
+    bo_seen_.clear();
     return true;
+  }
   const auto t0 = std::chrono::steady_clock::now();
   bool bad = hrx::hrx_report(hrx_stream_flush(hrx::rt().stream),
                              "HrxSession::FlushPending flush");
@@ -250,6 +332,7 @@ bool HrxSession::FlushPending(std::string* error) {
         hrx::hrx_mark_dispatched(r.binds_);
   }
   pending_.clear();
+  bo_seen_.clear();
   unflushed_ = 0;
   ++chain_stats_.chains;
   chain_stats_.wall_ms += std::chrono::duration<double, std::milli>(
@@ -271,6 +354,7 @@ bool HrxSession::Kick(std::string* error) {
       *error = "Kick: stream flush failed";
     return false;
   }
+  bo_seen_.clear();  // flushed batch sealed its BO table
   return true;
 }
 
@@ -320,6 +404,8 @@ bool HrxSession::RecordRun(const std::string& name, const std::vector<hrx_buffer
       *error = "RecordRun: unknown kernel " + name;
     return false;
   }
+  if (!FlushForBoCap(binds, error))
+    return false;
   hrx_executable_retain(it->second.exe);
   hrx::run r(it->second.exe, it->second.ordinal);
   r.binds_ = binds;
@@ -328,6 +414,7 @@ bool HrxSession::RecordRun(const std::string& name, const std::vector<hrx_buffer
       *error = "RecordRun: record failed for " + name;
     return false;
   }
+  BoNoteRecorded(binds);
   pending_.push_back(std::move(r));
   if (++unflushed_ >= 24) {
     unflushed_ = 0;
@@ -336,6 +423,7 @@ bool HrxSession::RecordRun(const std::string& name, const std::vector<hrx_buffer
         *error = "RecordRun: deferred flush failed";
       return false;
     }
+    bo_seen_.clear();  // flushed batch sealed its BO table
   }
   return true;
 }
@@ -447,7 +535,36 @@ bool HrxSession::RunKernelChain(
   try {
     hrx::runlist rl;
     const auto t_chain0 = std::chrono::steady_clock::now();
+    // Windows path-B BO table cap (see bo_seen_): flush the runlist before
+    // a step would push its distinct BO count past the cap. Stream order
+    // preserves the chain's data dependencies across submissions.
+    std::vector<hrx_buffer_ref_t> rl_seen;
+    std::size_t rl_steps = 0;
+    const auto flush_rl = [&]() -> bool {
+      if (rl_steps == 0)
+        return true;
+      rl.execute();
+      const auto st = rl.wait();
+      ++chain_stats_.chains;
+      chain_stats_.wall_ms += std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t_chain0)
+                                  .count();
+      if (st != ERT_CMD_STATE_COMPLETED) {
+        if (error != nullptr)
+          *error = "RunKernelChain: chain execution failed";
+        return false;
+      }
+      rl = hrx::runlist{};
+      rl_seen.clear();
+      rl_steps = 0;
+      return true;
+    };
     for (const auto& [name, bindings] : steps) {
+      if (std::getenv("MBUFO_NPU_BO_DEBUG") != nullptr)
+        std::fprintf(stderr,
+                     "[bo-cap] step=%s binds=%zu defer=%d macro=%d seen=%zu pending=%zu\n",
+                     name.c_str(), bindings.size(), defer_ok_ ? 1 : 0,
+                     macro_on_ ? 1 : 0, bo_seen_.size(), pending_.size());
       auto& pk = chain_stats_.per_kernel[name];
       ++pk.first;
       ++chain_stats_.dispatches;
@@ -483,8 +600,8 @@ bool HrxSession::RunKernelChain(
         if (!EmitMacroBuffer(error, "break by " + name))
           return false;
       }
-      hrx_executable_retain(it->second.exe);
-      hrx::run r(it->second.exe, it->second.ordinal);
+      std::vector<hrx_buffer_ref_t> binds;
+      binds.reserve(bindings.size());
       for (const hrx::bo* b : bindings) {
         if (b == nullptr) {
           if (error != nullptr) {
@@ -492,14 +609,21 @@ bool HrxSession::RunKernelChain(
           }
           return false;
         }
-        r.add_binding(*b);
+        binds.push_back({b->handle(), b->bind_offset_, b->size()});
       }
+      hrx_executable_retain(it->second.exe);
+      hrx::run r(it->second.exe, it->second.ordinal);
+      for (const hrx::bo* b : bindings)
+        r.add_binding(*b);
       if (defer_ok_) {
+        if (!FlushForBoCap(binds, error))
+          return false;
         if (!r.record()) {
           if (error != nullptr)
             *error = "RunKernelChain: deferred record failed for " + name;
           return false;
         }
+        BoNoteRecorded(binds);
         pending_.push_back(std::move(r));
         if (++unflushed_ >= 24) {
           unflushed_ = 0;
@@ -509,25 +633,54 @@ bool HrxSession::RunKernelChain(
               *error = "RunKernelChain: deferred flush failed";
             return false;
           }
+          bo_seen_.clear();  // flushed batch sealed its BO table
         }
         continue;
       }
+      if (bo_cap_ != static_cast<std::size_t>(-1) && binds.size() > bo_cap_) {
+        // Single dispatch wider than the path-B runlist BO cap (e.g.
+        // q8_gemv4_kv's 12 bindings): submit it alone via the stream,
+        // whose per-dispatch BO table is not the runlist's.
+        if (!flush_rl())
+          return false;
+        if (!r.record()) {
+          if (error != nullptr)
+            *error = "RunKernelChain: oversized-step record failed for " + name;
+          return false;
+        }
+        pending_.push_back(std::move(r));
+        if (!FlushPending(error))
+          return false;
+        continue;
+      }
+      if (bo_cap_ != static_cast<std::size_t>(-1) && rl_steps > 0) {
+        std::size_t distinct = rl_seen.size();
+        for (std::size_t i = 0; i < binds.size(); ++i) {
+          const auto& b = binds[i];
+          if (BoSeenContains(rl_seen, b))
+            continue;
+          bool dup = false;
+          for (std::size_t j = 0; j < i; ++j)
+            if (binds[j].buffer == b.buffer && binds[j].offset == b.offset &&
+                binds[j].length == b.length) {
+              dup = true;
+              break;
+            }
+          if (!dup)
+            ++distinct;
+        }
+        if (distinct > bo_cap_ && !flush_rl())
+          return false;
+      }
+      for (const auto& b : binds)
+        if (!BoSeenContains(rl_seen, b))
+          rl_seen.push_back(b);
       rl.add(std::move(r));
+      ++rl_steps;
     }
     if (defer_ok_)
       return true;
-    rl.execute();
-    const auto st = rl.wait();
-    ++chain_stats_.chains;
-    chain_stats_.wall_ms += std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t_chain0)
-                                .count();
-    if (st != ERT_CMD_STATE_COMPLETED) {
-      if (error != nullptr)
-        *error = "RunKernelChain: chain execution failed";
-      return false;
-    }
-    return true;
+    return flush_rl();
   } catch (const std::exception& e) {
     if (error != nullptr) {
       *error = std::string("RunKernelChain: ") + e.what();
@@ -549,6 +702,7 @@ bool HrxSession::Sync(std::string* error) {
   return true;
 }
 
+#if !defined(_WIN32)
 npu_app_manager* HrxSession::App(const std::string& name) {
   auto it = apps_.find(name);
   return it != apps_.end() ? it->second : nullptr;
@@ -557,6 +711,7 @@ npu_app_manager* HrxSession::App(const std::string& name) {
 bool HrxSession::HasApp(const std::string& name) const {
   return apps_.count(name) != 0u;
 }
+#endif
 
 std::string HrxSession::device_info() const {
   try {

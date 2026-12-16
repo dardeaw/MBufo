@@ -9,18 +9,29 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "src/cli/serve/http_server.hpp"
 #include "src/core/compute/npu/npu_lane.hpp"
@@ -386,6 +397,20 @@ bool ProbeUrl(const std::string& base_url, const std::string& path,
 
 bool PidAlive(long pid) {
   if (pid <= 0) return false;
+#if defined(_WIN32)
+  HANDLE proc =
+      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                  static_cast<DWORD>(pid));
+  if (proc == nullptr) {
+    // Access denied still proves the pid exists; invalid parameter does not.
+    return GetLastError() == ERROR_ACCESS_DENIED;
+  }
+  DWORD exit_code = 0;
+  const bool alive =
+      GetExitCodeProcess(proc, &exit_code) != 0 && exit_code == STILL_ACTIVE;
+  CloseHandle(proc);
+  return alive;
+#else
   if (::kill(static_cast<pid_t>(pid), 0) != 0) return errno != ESRCH;
   // kill(pid, 0) succeeds on zombies; an unreaped <defunct> child must
   // not count as a running sidecar (it holds no port and serves nothing).
@@ -403,11 +428,95 @@ bool PidAlive(long pid) {
   std::fclose(f);
   if (n != 3) return true;
   return state != 'Z' && state != 'X' && state != 'x';
+#endif
 }
+
+#if defined(_WIN32)
+// Process handles for sidecars this process spawned, keyed by pid. Windows
+// has no waitpid; the table Entry stores only the pid, so the process
+// handle lives here until the child is reaped (Stop/IsRunning) or a failed
+// Start cleans it up. CREATE_NEW_PROCESS_GROUP mirrors the POSIX setsid.
+std::mutex& OwnChildrenMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+std::unordered_map<long, HANDLE>& OwnChildren() {
+  static std::unordered_map<long, HANDLE> children;
+  return children;
+}
+void OwnChildStore(long pid, HANDLE handle) {
+  const std::lock_guard lock(OwnChildrenMutex());
+  OwnChildren()[pid] = handle;
+}
+HANDLE OwnChildHandle(long pid) {
+  const std::lock_guard lock(OwnChildrenMutex());
+  const auto it = OwnChildren().find(pid);
+  return it != OwnChildren().end() ? it->second : nullptr;
+}
+void OwnChildClose(long pid) {
+  std::lock_guard lock(OwnChildrenMutex());
+  const auto it = OwnChildren().find(pid);
+  if (it != OwnChildren().end()) {
+    CloseHandle(it->second);
+    OwnChildren().erase(it);
+  }
+}
+bool OwnChildExited(long pid) {
+  HANDLE proc = OwnChildHandle(pid);
+  return proc != nullptr &&
+         WaitForSingleObject(proc, 0) == WAIT_OBJECT_0;
+}
+void WinTerminatePid(long pid) {
+  HANDLE proc = OwnChildHandle(pid);
+  bool opened = false;
+  if (proc == nullptr) {
+    proc = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                       FALSE, static_cast<DWORD>(pid));
+    opened = proc != nullptr;
+  }
+  if (proc != nullptr) {
+    if (WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) {
+      (void)TerminateProcess(proc, 1);
+    }
+    if (opened) {
+      CloseHandle(proc);
+    }
+  }
+}
+std::wstring WinQuoteSidecarArg(const std::string& argument) {
+  std::wstring quoted = L"\"";
+  std::size_t backslashes = 0;
+  for (const char ch : argument) {
+    if (ch == '\\') {
+      ++backslashes;
+      continue;
+    }
+    if (ch == '"') {
+      quoted.append(backslashes * 2 + 1, L'\\');
+      quoted.push_back(L'"');
+    } else {
+      quoted.append(backslashes, L'\\');
+      quoted.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+    }
+    backslashes = 0;
+  }
+  quoted.append(backslashes * 2, L'\\');
+  quoted.push_back(L'"');
+  return quoted;
+}
+#endif  // _WIN32 sidecar process helpers
 
 // Best-effort lookup of a sidecar pid by matching its argv tokens
 // (e.g. {"flm", "whisper-v3:turbo", "--port", "8764"}). Returns -1.
 long FindPidByArgv(const std::vector<std::string>& needles) {
+#if defined(_WIN32)
+  // Reading another process's command line on Windows needs remote PEB
+  // access (not worth the fragility here): adoption by argv match is
+  // unavailable, so Start() refuses to adopt a foreign listener instead
+  // of mislabeling it. PidAlive/Stop still work by pid.
+  (void)needles;
+  return -1;
+#else
   namespace fs = std::filesystem;
   std::error_code ec;
   for (const auto& entry : fs::directory_iterator("/proc", ec)) {
@@ -443,6 +552,7 @@ long FindPidByArgv(const std::vector<std::string>& needles) {
     }
   }
   return -1;
+#endif
 }
 
 std::string ResolveFlmBinary() {
@@ -450,6 +560,37 @@ std::string ResolveFlmBinary() {
       e != nullptr && *e != '\0') {
     return e;
   }
+#if defined(_WIN32)
+  // PATH split on ';', candidates with and without .exe (PATHEXT).
+  const char* path = std::getenv("PATH");
+  const std::string dirs = (path != nullptr) ? path : "";
+  std::string cur;
+  const auto flm_in_dir = [&cur](const char* suffix) {
+    std::error_code ec;
+    const std::string cand = cur + "\\flm" + suffix;
+    return std::filesystem::is_regular_file(cand, ec) ? cand : std::string{};
+  };
+  for (std::size_t i = 0; i <= dirs.size(); ++i) {
+    if (i == dirs.size() || dirs[i] == ';') {
+      if (!cur.empty()) {
+        if (std::string cand = flm_in_dir(".exe"); !cand.empty()) return cand;
+        if (std::string cand = flm_in_dir(""); !cand.empty()) return cand;
+        cur.clear();
+      }
+    } else {
+      cur.push_back(dirs[i]);
+    }
+  }
+  if (const char* home = std::getenv("USERPROFILE");
+      home != nullptr && *home != '\0') {
+    for (const char* rel : {"\\.flm\\flm.exe", "\\flm\\flm.exe"}) {
+      const std::string cand = std::string(home) + rel;
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(cand, ec)) return cand;
+    }
+  }
+  return "flm.exe";  // last resort: CreateProcess reports into the log
+#else
   // PATH lookup: walk PATH manually so behavior is explicit and logged.
   const char* path = std::getenv("PATH");
   const std::string dirs = (path != nullptr) ? path : "/usr/bin:/bin";
@@ -476,13 +617,24 @@ std::string ResolveFlmBinary() {
     if (::access(fixed, X_OK) == 0) return fixed;
   }
   return "flm";  // last resort: let execvp report the error into the log
+#endif
 }
 
 std::string SelfExePath() {
+#if defined(_WIN32)
+  wchar_t buf[4096] = {0};
+  const DWORD n =
+      GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+  if (n > 0) {
+    return std::filesystem::path(buf).string();
+  }
+  return "mbufo.exe";
+#else
   char buf[4096] = {0};
   const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
   if (n > 0) return std::string(buf, static_cast<std::size_t>(n));
   return "mbufo";
+#endif
 }
 
 std::string TtsModelDir() {
@@ -526,12 +678,20 @@ std::string ResolveModelsRoot() {
 }
 
 std::string ResolveImagePython() {
-  if (const char* e = std::getenv("MBUFO_IMAGE_PYTHON");
-      e != nullptr && *e != '\0' && ::access(e, X_OK) == 0) {
+  const char* e = std::getenv("MBUFO_IMAGE_PYTHON");
+#if defined(_WIN32)
+  if (e != nullptr && *e != '\0') {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(e, ec)) return e;
+  }
+  return "python";  // resolved via PATH (PATHEXT) at spawn time
+#else
+  if (e != nullptr && *e != '\0' && ::access(e, X_OK) == 0) {
     return e;
   }
   if (::access("/usr/bin/python3", X_OK) == 0) return "/usr/bin/python3";
   return "python3";
+#endif
 }
 
 SidecarStartOptions NormalizeSidecarOptions(const SidecarLaunchSpec& spec,
@@ -851,8 +1011,12 @@ bool SidecarManager::IsRunning(const std::string& id) {
   if (it != table_.end() && it->second.pid > 0) {
     if (PidAlive(it->second.pid)) return true;
     // Reap our own dead child to avoid zombies, then drop the record.
+#if defined(_WIN32)
+    OwnChildClose(it->second.pid);
+#else
     int status = 0;
     ::waitpid(static_cast<pid_t>(it->second.pid), &status, WNOHANG);
+#endif
     table_.erase(it);
   }
   return false;
@@ -1008,12 +1172,155 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
   const auto norm_opts = NormalizeSidecarOptions(*spec, options);
   std::vector<std::string> args;
   if (!BuildArgv(*spec, &args, error, norm_opts)) return false;
+#if !defined(_WIN32)
   std::vector<char*> argv;
   argv.reserve(args.size() + 1);
   for (auto& a : args) argv.push_back(a.data());
   argv.push_back(nullptr);
+#endif
 
   const std::string log_path = SidecarLogPath(id);
+  long child_pid = -1;
+#if defined(_WIN32)
+  // Strip a leading env(1) launcher ("env", KEY=VAL..., program): Windows
+  // has no /usr/bin/env; the pairs become the child's environment block.
+  std::vector<std::string> launch_args = args;
+  std::vector<std::pair<std::string, std::string>> env_overrides;
+  if (!launch_args.empty() &&
+      (launch_args[0] == "env" || launch_args[0] == "env.exe" ||
+       launch_args[0].ends_with("/usr/bin/env") ||
+       launch_args[0].ends_with("\\env.exe"))) {
+    std::size_t i = 1;
+    while (i < launch_args.size()) {
+      const std::size_t eq = launch_args[i].find('=');
+      if (eq == std::string::npos) break;
+      env_overrides.emplace_back(launch_args[i].substr(0, eq),
+                                  launch_args[i].substr(eq + 1));
+      ++i;
+    }
+    launch_args.erase(launch_args.begin(),
+                      launch_args.begin() + static_cast<long>(i));
+  }
+  if (launch_args.empty()) {
+    if (error != nullptr) *error = "cannot resolve launcher binary";
+    return false;
+  }
+  SECURITY_ATTRIBUTES inherit_sa{};
+  inherit_sa.nLength = sizeof(inherit_sa);
+  inherit_sa.bInheritHandle = TRUE;
+  HANDLE log_handle =
+      CreateFileW(std::filesystem::path(log_path).wstring().c_str(),
+                  FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                  &inherit_sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (log_handle == INVALID_HANDLE_VALUE) {
+    if (error != nullptr) {
+      *error = "cannot open sidecar log " + log_path + ": windows error " +
+               std::to_string(GetLastError());
+    }
+    return false;
+  }
+  std::wstring command_line;
+  for (std::size_t i = 0; i < launch_args.size(); ++i) {
+    if (i != 0) command_line.push_back(L' ');
+    command_line += WinQuoteSidecarArg(launch_args[i]);
+  }
+  std::vector<wchar_t> env_block;
+  wchar_t* env_ptr = nullptr;
+  if (!env_overrides.empty()) {
+    std::vector<std::wstring> entries;
+    if (LPWCH raw = GetEnvironmentStringsW()) {
+      for (const wchar_t* p = raw; *p != L'\0'; p += wcslen(p) + 1) {
+        entries.emplace_back(p);
+      }
+      FreeEnvironmentStringsW(raw);
+    }
+    for (const auto& [key, value] : env_overrides) {
+      const std::wstring needle =
+          std::wstring(key.begin(), key.end()) + L"=";
+      bool replaced = false;
+      for (std::wstring& entry : entries) {
+        if (entry.size() >= needle.size() &&
+            _wcsnicmp(entry.c_str(), needle.c_str(), needle.size()) == 0) {
+          entry = needle + std::wstring(value.begin(), value.end());
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        entries.push_back(needle + std::wstring(value.begin(), value.end()));
+      }
+    }
+    for (const std::wstring& entry : entries) {
+      env_block.insert(env_block.end(), entry.begin(), entry.end());
+      env_block.push_back(L'\0');
+    }
+    env_block.push_back(L'\0');
+    env_ptr = env_block.data();
+  }
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  startup.hStdOutput = log_handle;
+  startup.hStdError = log_handle;
+  PROCESS_INFORMATION info{};
+  const BOOL spawned = CreateProcessW(
+      nullptr, command_line.data(), nullptr, nullptr, TRUE,
+      CREATE_NEW_PROCESS_GROUP, env_ptr, nullptr, &startup, &info);
+  const DWORD spawn_error = GetLastError();
+  CloseHandle(log_handle);
+  if (!spawned) {
+    if (error != nullptr) {
+      *error = "sidecar '" + id + "' exited during startup (code " +
+               std::to_string(spawn_error) + "); see " + log_path;
+    }
+    return false;
+  }
+  child_pid = static_cast<long>(info.dwProcessId);
+  OwnChildStore(child_pid, info.hProcess);
+  CloseHandle(info.hThread);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  bool ready = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (OwnChildExited(child_pid)) {
+      DWORD code = 0;
+      HANDLE proc = OwnChildHandle(child_pid);
+      if (proc != nullptr) {
+        (void)GetExitCodeProcess(proc, &code);
+      }
+      OwnChildClose(child_pid);
+      if (error != nullptr) {
+        *error = "sidecar '" + id + "' exited during startup (code " +
+                 std::to_string(static_cast<long>(code)) + "); see " +
+                 log_path;
+      }
+      return false;
+    }
+    if (ProbeUrl(spec->base_url, spec->health_path, 2000)) {
+      ready = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+  }
+  if (!ready) {
+    WinTerminatePid(child_pid);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    if (!OwnChildExited(child_pid)) {
+      WinTerminatePid(child_pid);
+      HANDLE proc = OwnChildHandle(child_pid);
+      if (proc != nullptr) {
+        (void)WaitForSingleObject(proc, INFINITE);
+      }
+    }
+    OwnChildClose(child_pid);
+    if (error != nullptr) {
+      *error = "sidecar '" + id + "' did not answer " + spec->base_url +
+               spec->health_path + " in time; see " + log_path;
+    }
+    return false;
+  }
+#else
   const int log_fd =
       ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (log_fd < 0) {
@@ -1046,6 +1353,7 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
     ::_exit(127);  // exec failed; reason is in the log file
   }
   ::close(log_fd);
+  child_pid = static_cast<long>(child);
   // Health-gate: wait until the sidecar answers, else kill the child so a
   // bad launch (bad binary, busy port) never lingers headless.
   const auto deadline =
@@ -1082,10 +1390,10 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
     }
     return false;
   }
+#endif  // _WIN32 / POSIX spawn + health-gate
   {
     std::lock_guard<std::mutex> lock(mu_);
-    table_[id] =
-        Entry{static_cast<long>(child), false, spec->base_url, norm_opts};
+    table_[id] = Entry{child_pid, false, spec->base_url, norm_opts};
   }
   // Best-effort: a failed warmup leaves the sidecar running with
   // warm=false + warmup_error so the admin UI can surface it.
@@ -1113,8 +1421,12 @@ bool SidecarManager::Stop(const std::string& id, std::string* error) {
         ++it;
       else if (other != nullptr && other->port == spec->port &&
                it->second.pid > 0 && !PidAlive(it->second.pid)) {
+#if defined(_WIN32)
+        OwnChildClose(it->second.pid);
+#else
         int status = 0;
         ::waitpid(static_cast<pid_t>(it->second.pid), &status, WNOHANG);
+#endif
         it = table_.erase(it);
       } else {
         ++it;
@@ -1128,10 +1440,16 @@ bool SidecarManager::Stop(const std::string& id, std::string* error) {
     if (it == table_.end() || it->second.pid <= 0 ||
         !PidAlive(it->second.pid)) {
       if (it != table_.end()) {
+#if defined(_WIN32)
+        if (it->second.pid > 0) {
+          OwnChildClose(it->second.pid);
+        }
+#else
         int status = 0;
         if (it->second.pid > 0) {
           ::waitpid(static_cast<pid_t>(it->second.pid), &status, WNOHANG);
         }
+#endif
         table_.erase(it);
       }
       // Idempotent: desired state is stopped; already-stopped satisfies
@@ -1140,15 +1458,26 @@ bool SidecarManager::Stop(const std::string& id, std::string* error) {
     }
     pid = it->second.pid;
   }
+#if defined(_WIN32)
+  WinTerminatePid(pid);
+#else
   ::kill(static_cast<pid_t>(pid), SIGTERM);
+#endif
   bool gone = false;
   for (int i = 0; i < 150; ++i) {  // ~15 s grace
+#if defined(_WIN32)
+    if (OwnChildExited(pid)) {
+      gone = true;
+      break;
+    }
+#else
     int status = 0;
     if (::waitpid(static_cast<pid_t>(pid), &status, WNOHANG) ==
         static_cast<pid_t>(pid)) {
       gone = true;
       break;
     }
+#endif
     if (!PidAlive(pid)) {
       // Not our child (adopted): no waitpid possible; gone is gone.
       gone = true;
@@ -1156,10 +1485,18 @@ bool SidecarManager::Stop(const std::string& id, std::string* error) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
+#if defined(_WIN32)
+  if (!gone) WinTerminatePid(pid);
+#else
   if (!gone) ::kill(static_cast<pid_t>(pid), SIGKILL);
+#endif
   {
+#if defined(_WIN32)
+    OwnChildClose(pid);
+#else
     int status = 0;
     ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+#endif
     std::lock_guard<std::mutex> lock(mu_);
     table_.erase(id);
     // Same-pid sibling records (legacy double-claim) die with the process.

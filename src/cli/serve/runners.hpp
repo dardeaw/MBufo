@@ -11,6 +11,7 @@
 
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
+#if defined(ENGINE_ENABLE_HIP)
 #include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/models/deepseek41flash/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
@@ -23,6 +24,7 @@
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
+#endif
 
 namespace mbufo::server {
 

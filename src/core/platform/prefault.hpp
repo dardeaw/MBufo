@@ -22,36 +22,27 @@
 namespace mbufo::platform {
 #if defined(_WIN32)
 namespace detail {
-
-inline int PrefaultExceptionFilter(EXCEPTION_POINTERS* exception,
-                                   std::uintptr_t begin, std::size_t bytes,
-                                   DWORD* error) noexcept {
-  const auto* record = exception->ExceptionRecord;
-  if ((record->ExceptionCode != EXCEPTION_IN_PAGE_ERROR &&
-       record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) ||
-      record->NumberParameters < 2)
-    return EXCEPTION_CONTINUE_SEARCH;
-  const auto address = record->ExceptionInformation[1];
-  if (address < begin || address - begin >= bytes)
-    return EXCEPTION_CONTINUE_SEARCH;
-  *error = record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR ? ERROR_READ_FAULT
-                                                            : ERROR_NOACCESS;
-  return EXCEPTION_EXECUTE_HANDLER;
-}
-
-// Keep SEH in a helper with no C++ objects requiring stack unwinding. Faults
-// must be caught on the worker that touches the mapping, before joining it.
+// Touch each page only after VirtualQuery confirms it committed and
+// readable. (SEH __try is unavailable under clang-cl on x64, and MinGW g++
+// has no SEH syntax at all; callers keep the mapping alive for the call,
+// so query-then-touch cannot race an unmap on valid inputs.)
 inline DWORD TouchMappedPages(std::uintptr_t begin, std::size_t bytes,
                               std::size_t page_size) noexcept {
-  DWORD error = ERROR_SUCCESS;
-  __try {
-    const auto* touch = reinterpret_cast<volatile const std::uint8_t*>(begin);
-    for (std::size_t i = 0; i < bytes; i += page_size)
-      static_cast<void>(touch[i]);
-  } __except (PrefaultExceptionFilter(GetExceptionInformation(), begin, bytes,
-                                      &error)) {
+  const auto* touch = reinterpret_cast<volatile const std::uint8_t*>(begin);
+  for (std::size_t i = 0; i < bytes; i += page_size) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(begin + i), &info,
+                     sizeof(info)) != sizeof(info) ||
+        info.State != MEM_COMMIT)
+      return ERROR_NOACCESS;
+    const DWORD protect = info.Protect & 0xFFU;
+    if (protect != PAGE_READONLY && protect != PAGE_READWRITE &&
+        protect != PAGE_WRITECOPY && protect != PAGE_EXECUTE_READ &&
+        protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY)
+      return ERROR_NOACCESS;
+    static_cast<void>(touch[i]);
   }
-  return error;
+  return ERROR_SUCCESS;
 }
 
 }  // namespace detail
@@ -92,8 +83,10 @@ inline void PrefaultMappedRange(const void* data, std::size_t bytes) {
   const auto chunks = bytes / kChunkBytes + (bytes % kChunkBytes != 0);
   std::atomic<std::size_t> next{0};
   std::atomic<int> failure{0};
-#if defined(_WIN32)
+#if defined(_WIN32) && (defined(_MSC_VER) || defined(__clang__))
   // Windows 8+; returns immediately, prefetching into the standby list.
+  // (MinGW headers/ld do not expose it reliably; the touch loop below
+  // still faults the pages in on that toolchain.)
   WIN32_MEMORY_RANGE_ENTRY entry{reinterpret_cast<void*>(begin), bytes};
   PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
 #endif

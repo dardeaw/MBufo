@@ -10,6 +10,11 @@ namespace mbufo::platform {
 /// OS page size in bytes; never zero.
 std::size_t PageSizeBytes();
 
+/// Current process id (GetCurrentProcessId on Windows, getpid elsewhere).
+/// For temp/output naming uniqueness; callers must not treat it as a
+/// security token.
+[[nodiscard]] std::uint64_t ProcessId() noexcept;
+
 /// Best-effort physically available memory in bytes. Linux reports
 /// sysconf(_SC_AVPHYS_PAGES) times the page size; Windows reports
 /// GlobalMemoryStatusEx available physical memory. Callers layer their own

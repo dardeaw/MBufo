@@ -950,7 +950,12 @@ __global__ void __launch_bounds__(kWave* kWaves)
     StageIq2<kType>(iq2_words, iq2_signs);
     __syncthreads();
   }
-  const Iq2Tab tab{iq2_words, iq2_signs};
+  // Field-wise init, not brace-init: a const aggregate initialized from
+  // __shared__ arrays is promoted to a device global whose addrspacecast
+  // initializer the Windows HIP linker rejects.
+  Iq2Tab tab;
+  tab.words = iq2_words;
+  tab.signs = iq2_signs;
   const int lane = threadIdx.x % kWave;
   const int wave = threadIdx.x / kWave;
   const int t = lane % 8;
@@ -1200,7 +1205,9 @@ __global__ void __launch_bounds__(kWave* kWaves) expert_group_lane_kernel(
     StageIq2<kType>(iq2_words, iq2_signs);
   }
   __syncthreads();
-  const Iq2Tab tab{iq2_words, iq2_signs};
+  Iq2Tab tab;
+  tab.words = iq2_words;
+  tab.signs = iq2_signs;
   const int lane = threadIdx.x % kWave;
   const int wave = threadIdx.x / kWave;
   const int t = lane % 8;
@@ -1369,7 +1376,9 @@ __global__ void __launch_bounds__(kWave* kWaves) expert_group_task_kernel(
     StageIq2<kType>(smem.tab.iq2_words, smem.tab.iq2_signs);
   }
   __syncthreads();
-  const Iq2Tab tab{smem.tab.iq2_words, smem.tab.iq2_signs};
+  Iq2Tab tab;
+  tab.words = smem.tab.iq2_words;
+  tab.signs = smem.tab.iq2_signs;
   const int lane = threadIdx.x % kWave;
   const int t = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
   const uint32_t row0 = blockIdx.x * kRows;

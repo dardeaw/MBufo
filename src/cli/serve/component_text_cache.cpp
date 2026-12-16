@@ -1,6 +1,17 @@
 #include "src/cli/serve/component_text_cache.hpp"
 
+#if !defined(_WIN32)
 #include <sys/random.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>  // after windows.h (needs windef types)
+#endif
 
 #include <algorithm>
 #include <array>
@@ -18,6 +29,9 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/crypto/sha256.hpp"
+#if defined(ENGINE_ENABLE_HIP)
+#include "src/core/hip/expert_stream/store.hpp"  // complete Store for FitExpertCache
+#endif
 #include "src/core/platform/os_info.hpp"
 
 namespace mbufo::server {
@@ -289,9 +303,16 @@ struct ComponentTextCache::Impl {
     crypto::Sha256Hasher hash;
     hash.Update(identity);
     digest = hash.Finish();
+#if defined(_WIN32)
+    if (BCryptGenRandom(nullptr, nonce.data(),
+                        static_cast<ULONG>(nonce.size()),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+      throw std::runtime_error("cannot obtain cache publication nonce");
+#else
     if (getrandom(nonce.data(), nonce.size(), 0) !=
         static_cast<ssize_t>(nonce.size()))
       throw std::runtime_error("cannot obtain cache publication nonce");
+#endif
     index.Register(identity, resources->adapter->Components(), digest);
     if (options) {
       const auto row_bytes =

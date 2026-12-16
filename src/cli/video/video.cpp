@@ -1,6 +1,6 @@
 #include "src/cli/video/video.hpp"
 
-#include <unistd.h>
+#include "src/core/platform/os_info.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -185,7 +185,7 @@ bool WriteAtomic(const std::filesystem::path& path, std::string_view contents,
     return false;
   }
   const std::filesystem::path partial = path.string() + ".mbufo-partial-" +
-                                        std::to_string(getpid()) + "-" +
+                                        std::to_string(platform::ProcessId()) + "-" +
                                         std::to_string(NextReportNonce());
   {
     std::ofstream output(partial, std::ios::binary | std::ios::trunc);
@@ -349,11 +349,15 @@ int RunVideo(std::span<const char* const> args) {
   }
 
   g_cancel_requested = 0;
+#if defined(_WIN32)
+  const auto previous_handler = std::signal(SIGINT, HandleInterrupt);
+#else
   struct sigaction action{};
   action.sa_handler = HandleInterrupt;
   sigemptyset(&action.sa_mask);
   struct sigaction previous{};
   (void)sigaction(SIGINT, &action, &previous);
+#endif
   minimax_h3::CancellationToken cancellation;
   std::jthread interrupt_watcher([&cancellation](const std::stop_token& stop) {
     while (!stop.stop_requested()) {
@@ -371,7 +375,11 @@ int RunVideo(std::span<const char* const> args) {
       &error);
   interrupt_watcher.request_stop();
   interrupt_watcher.join();
+#if defined(_WIN32)
+  (void)std::signal(SIGINT, previous_handler);
+#else
   (void)sigaction(SIGINT, &previous, nullptr);
+#endif
   if (!generated) {
     std::cerr << "Error: " << error << '\n';
     return cancellation.IsCancelled() ? 130 : 1;

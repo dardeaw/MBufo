@@ -19,12 +19,15 @@
 #include "src/cache/adapter.hpp"
 #include "src/cache/ledger.hpp"
 #include "src/cli/serve/continuation_cache.hpp"
-#include "src/core/hip/expert_stream/store.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
 #include "src/core/sampling.hpp"
+
+namespace mbufo::expert_stream {
+class Store;  // Full definition (HIP) included by runners that own one.
+}  // namespace mbufo::expert_stream
 
 namespace mbufo::server {
 

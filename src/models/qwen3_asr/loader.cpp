@@ -1,10 +1,5 @@
 #include "src/models/qwen3_asr/loader.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +12,10 @@
 #include <utility>
 
 #include "src/core/json.hpp"
+#include "src/core/platform/mapped_file.hpp"
+#if !defined(_WIN32)
+#include <sys/mman.h>  // madvise(MADV_DONTNEED) in ReleaseHostPages below.
+#endif
 
 namespace mbufo::models::qwen3_asr {
 namespace {
@@ -32,42 +31,19 @@ public:
   MappedFile& operator=(MappedFile&&) = delete;
 
   [[nodiscard]] bool Open(const std::filesystem::path& path) {
-    struct stat status{};
-    if (stat(path.c_str(), &status) != 0 || status.st_size <= 0) {
-      return false;
-    }
-    const int descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (descriptor < 0) {
-      return false;
-    }
-    void* mapping = mmap(nullptr, static_cast<std::size_t>(status.st_size),
-                         PROT_READ, MAP_PRIVATE, descriptor, 0);
-    close(descriptor);
-    if (mapping == MAP_FAILED) {
-      return false;
-    }
-    data_ = mapping;
-    size_ = static_cast<std::size_t>(status.st_size);
-    (void)madvise(data_, size_, MADV_SEQUENTIAL);
-    return true;
+    mapped_ = platform::ReadOnlyMappedFile::Open(path);
+    return mapped_.valid();
   }
 
   [[nodiscard]] const std::byte* data() const noexcept {
-    return static_cast<const std::byte*>(data_);
+    return reinterpret_cast<const std::byte*>(mapped_.data());
   }
-  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] std::size_t size() const noexcept { return mapped_.size(); }
 
 private:
-  void Reset() noexcept {
-    if (data_ != nullptr) {
-      (void)munmap(data_, size_);
-      data_ = nullptr;
-      size_ = 0;
-    }
-  }
+  void Reset() noexcept { mapped_.Close(); }
 
-  void* data_{nullptr};
-  std::size_t size_{0};
+  platform::ReadOnlyMappedFile mapped_;
 };
 
 DType ParseDType(std::string_view name) noexcept {
@@ -175,7 +151,7 @@ bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
 }  // namespace
 
 void LoadResult::ReleaseHostPages() const noexcept {
-  const auto page_bytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+  const auto page_bytes = platform::SystemPageSize();
   if (page_bytes == 0)
     return;
   for (const auto& region : mapped_regions) {
@@ -184,7 +160,14 @@ void LoadResult::ReleaseHostPages() const noexcept {
     const auto end = base + region.size;
     if (end <= begin)
       continue;
+#if defined(_WIN32)
+    // No page-eviction primitive for file mappings on Windows; pages stay
+    // resident until the mapping is released. Acceptable there.
+    (void)begin;
+    (void)end;
+#else
     (void)madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+#endif
   }
 }
 
@@ -193,10 +176,9 @@ std::vector<MappedRegion> LoadResult::RegionsFor(
   std::vector<MappedRegion> result;
   if (!store)
     return result;
-  const auto system_page_bytes = sysconf(_SC_PAGESIZE);
-  if (system_page_bytes <= 0 || system_page_bytes % 16 != 0)
+  const auto page_bytes = platform::SystemPageSize();
+  if (page_bytes == 0 || page_bytes % 16 != 0)
     throw std::runtime_error("ASR cannot determine mapped weight alignment");
-  const auto page_bytes = static_cast<std::size_t>(system_page_bytes);
   for (const auto& region : mapped_regions) {
     std::size_t begin = region.size, end = 0;
     const auto base = reinterpret_cast<std::uintptr_t>(region.data);

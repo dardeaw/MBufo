@@ -3,6 +3,38 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v0.51.0 (2026-12-16) - Windows HIP builds, Kraken Linux HIP default, NPU vision smoke
+
+### ✨ New features
+- **Windows HIP backend** (`windows-hip` preset, `docs/WINDOWS_NPU_PORT.md`): one source tree now builds the HIP backend on Windows against an AMD TheRock dist in `HIP_PATH` for gfx1150 (Strix Point), gfx1151 (Strix Halo) and gfx1152 (Kraken Point; `MBUFO_HIP_ARCH` selects, CMake auto-detects the chip on non-Windows). The chainloaded toolchain in `cmake/toolchains/windows-therock.cmake` drives the dist clang in GNU driver mode (the hipcc path) for all languages — the clang-cl frontend's AMDGPU defaults ran the same kernels ~100x slower under the Windows driver. Verified on Kraken Point (860M, gfx1152): Qwen3.5-0.8B via `prompt`/`bench`/`serve llm` at pp128 ~2500 tok/s and tg ~72 tok/s, chat completions including tool calls.
+- **Linux Kraken Point defaults HIP on**: auto-detection maps Kraken (incl. the Ryzen AI 7 350 ES OPN `100-000000713`) to HIP arch gfx1152 instead of forcing NPU-only; Windows still defaults to the supported `windows-npu` configuration.
+- **Windows NPU vision/OCR/embedding verified end-to-end** (Kraken Point, via `/admin/load` + HTTP): PP-OCRv5 (`/v1/ocr`, exact text at 0.985+ confidence), InternVL2.5-1B (`/v1/vision`), SigLIP-Base image embeddings (768-d, `/v1/embeddings`), and EmbeddingGemma2 text embeddings over HIP.
+
+### 🐛 Bug fixes
+- Windows path-B BO-table cap (6 entries per submission in the HRX MCDM ABI): deferred batches flush early, macro slots are clamped, and the 12-binding gemv4 kernels stay unloaded on Windows (decode falls back to the 3-binding q8_gemv kernels).
+- `CpuSkinnyGemm` no longer uses OpenMP: clang-cl misaligned `__m512` stack slots in outlined target-attributed regions (`vmovaps` fault) on every host-conv call in MSVC builds; parallelization now goes through `ParallelForTasks`.
+- Platform-aware defaults for the quant-kernel directory (`$MBUFO_NPU_QUANT_KERNELS`, then `C:/mnt/...` on Windows) and NPU vision model roots (`$MBUFO_VISION_MODELS_DIR` / `$MBUFO_VISION_GRAPHS_DIR`, `%USERPROFILE%` fallback); both Windows presets stage `libopenblas.dll` via `$MBUFO_OPENBLAS_DLL`.
+- EmbeddingGemma2 HIP kernels are `extern "C"`: Windows `hipLaunchKernelGGL` symbol lookup disagrees with anonymous-namespace mangling across host/device passes.
+- MSVC HIP compile fixes across the tree (POSIX guards and platform helpers for getpid/isatty, `VirtualAlloc` anonymous-host copies, `VirtualQuery`-guarded prefault, Winsock `ws2_32` linking, OpenSSL linkage for the DeepSeek-V4.1 target, field-wise `Iq2Tab` init so the Windows HIP linker accepts the __shared__ arrays).
+
+### ✅ Verification
+- Windows (Kraken Point): `windows-hip` full build links; LLM prompt/bench/serve correct; OCR/vision/embedding smokes above pass; MinGW `windows-npu` regression build green.
+- Linux (.55, Strix Halo): same model measures pp128 6919 tok/s / tg 212 tok/s for comparison.
+
+## v0.50.0 (2026-12-16) - Windows NPU support: one tree for Linux + Windows
+
+### ✨ New features
+- **Windows x86-64 NPU-only builds** (`docs/WINDOWS_NPU_PORT.md`, Path B): the same HRX backend serves both OSes (Linux amdxdna via `libhrx.so.0`, Windows MCDM/KMT via `hrx.dll`). CMake auto-detects Strix Halo / Strix Point / Kraken Point from the host CPU string (`-DMBUFO_TARGET_CHIP=` overrides) and defaults HIP arch/on-off per chip/OS; presets `windows-npu`, `windows-npu-test` and `linux-npu` are driven by `FASTFLOW_SDK_DIR` / `VCPKG_ROOT`. `src/core/platform/fs_windows.cpp` and `pages_windows.cpp` added (adapted from upstream gufo, MIT); `MBUFO_PLATFORM_ONLY` builds just the leaves + smoke test. Dependencies via the new `vcpkg.json` manifest (ICU, curl+OpenSSL, PNG, JPEG, webp, libsndfile) on `x64-mingw-static`.
+- **Whisper NPU serve verified on Windows** (Kraken Point): existing Strix-Halo-built kernel bundles load and dispatch unchanged; `serve whisper` transcribes jfk.wav correctly end to end (encoder on NPU, decoder on CPU/OpenBLAS).
+
+### 🐛 Bug fixes
+- Whisper CPU decoder no longer calls through a null OpenBLAS function pointer when the library is absent (clean `failed_` error instead; latent on BLAS-less Linux hosts too).
+- HIP-off full builds fixed: bench.cpp model includes/helpers, runners.hpp engine includes, `expert_stream::Store` forward declaration, unguarded `moe_contract.hpp` include in the serve backend — the cpu-test tree now links the full `mbufo` executable (pre-existing breakage on main).
+
+### ✅ Verification
+- Windows (Kraken Point): full tree builds and links (MinGW + vcpkg), platform smoke 17/17, Whisper end-to-end transcription correct, kernel bundles bit-exact on the add kernel probe.
+- Linux (.55, Strix Halo): HIP-off full build green, `gguf_reader_test` / `gguf_identity_test` / `platform_publish_test` / `platform_prefault_test` pass, HIP `mbufo_llm_cli` compile green.
+
 ## v0.49.0 (2026-12-16) - DS41 component cache, YuE2 + image job APIs, MOSS-Image NPU
 
 ### ✨ New features

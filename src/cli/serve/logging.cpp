@@ -1,6 +1,6 @@
 #include "src/cli/serve/logging.hpp"
 
-#include <unistd.h>
+#include "src/core/platform/mapped_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -54,7 +54,11 @@ std::string CurrentTimestamp() {
   const auto now = std::chrono::system_clock::now();
   const auto seconds = std::chrono::system_clock::to_time_t(now);
   std::tm calendar{};
+#if defined(_WIN32)
+  (void)localtime_s(&calendar, &seconds);
+#else
   ::localtime_r(&seconds, &calendar);
+#endif
   std::array<char, 32> buffer{};
   const auto written = std::strftime(buffer.data(), buffer.size(),
                                      "%Y-%m-%d %H:%M:%S", &calendar);
@@ -120,7 +124,7 @@ void Logger::Log(LogLevel level, std::string_view component,
     return;
   }
   static const bool color =
-      std::getenv("NO_COLOR") == nullptr && ::isatty(STDERR_FILENO) != 0;
+      std::getenv("NO_COLOR") == nullptr && platform::StderrIsTerminal();
   const char* tag = level == LogLevel::kError   ? "ERROR"
                     : level == LogLevel::kWarn  ? "WARN"
                     : level == LogLevel::kDebug ? "DEBUG"

@@ -2,7 +2,9 @@
 #include "src/cli/serve/runners/runner_common.hpp"
 #include "src/cli/serve/inference_backend.hpp"
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -43,6 +45,7 @@
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/vision/image_cache.hpp"
+#include "src/core/engine/moe_contract.hpp"  // HIP-free; used unguarded below.
 
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/core/hip/committed_backing.hpp"
@@ -61,6 +64,7 @@
 #include "src/models/laguna/engine.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/deepseek41flash/continuation_adapter.hpp"
+#include "src/models/deepseek41flash/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -760,11 +764,18 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     if (target_dev == "npu") {
 #ifdef MBUFO_ENABLE_NPU
       if (!npu_quant.empty()) {
+#if defined(_WIN32)
+        // No unsetenv on MSVC; an empty value reads back as "not q8/q4"
+        // like an absent one (see MBUFO_NPU_QUANT readers).
+        (void)_putenv_s("MBUFO_NPU_QUANT",
+                        npu_quant == "bf16" ? "" : npu_quant.c_str());
+#else
         if (npu_quant == "bf16") {
           ::unsetenv("MBUFO_NPU_QUANT");
         } else {
           ::setenv("MBUFO_NPU_QUANT", npu_quant.c_str(), 1);
         }
+#endif
       }
       std::string npu_err;
       const bool eg_ok = LoadNpuServable(
