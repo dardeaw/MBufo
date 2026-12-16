@@ -441,6 +441,43 @@ __global__ void __launch_bounds__(128) mul_mat_vec_q8_4row(
   if (lane == 0u) output[row] = sum;
 }
 
+// 4-row gated variant of mul_mat_vec_q8_4row: each wave owns one row
+// and accumulates BOTH the up dot and the gate dot over the same
+// blocks in the same order; the silu multiply happens after the two
+// warp reductions, exactly as mul_mat_vec_q8<1, true> does. Bit-
+// identical per-row results; only the launch geometry differs (4 rows
+// per 128-thread block instead of 1 row per 32-thread block).
+__global__ void __launch_bounds__(128) mul_mat_vec_q8_gated4row(
+    const void* __restrict__ weights,
+    const void* __restrict__ gate,
+    const narrow_q8::block_q8_1* __restrict__ input,
+    float* __restrict__ output, const uint32_t ncols_x,
+    const uint32_t nrows_y) {
+  using namespace narrow_q8;
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t row = blockIdx.x * 4u + wave;
+  if (row >= nrows_y) return;
+
+  constexpr int qi = QI8_0;
+  constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int blocks_per_row = static_cast<int>(ncols_x / QK8_0);
+  const int row_offset = static_cast<int>(row) * blocks_per_row;
+  const int kqs = vdr * (lane % (qi / vdr));
+
+  float sum = 0.0f;
+  float gate_sum = 0.0f;
+  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+       kbx += blocks_per_iter) {
+    sum += vec_dot_q8_0_q8_1(weights, input + kbx, row_offset + kbx, kqs);
+    gate_sum += vec_dot_q8_0_q8_1(gate, input + kbx, row_offset + kbx, kqs);
+  }
+  sum = warp_reduce_sum<32>(sum);
+  gate_sum = warp_reduce_sum<32>(gate_sum);
+  if (lane == 0u) output[row] = sum * ggml_hip_op_silu_single(gate_sum);
+}
+
 __global__ void __launch_bounds__(128) mul_mat_vec_q8_triple(
     const void* __restrict__ w0, const void* __restrict__ w1,
     const void* __restrict__ w2, const narrow_q8::block_q8_1* __restrict__ input,
@@ -595,10 +632,11 @@ bool LaunchNarrowQ80GatedPrequant(const void* up_w, const void* gate_w,
   const auto nrows = static_cast<std::uint32_t>(rows);
   const auto stride =
       static_cast<std::uint32_t>(NarrowQ80PrequantStrideBlocks(k));
-  const auto grid = static_cast<unsigned>(rows);
-  nq::mul_mat_vec_q8<1, true>
-      <<<grid, 32, 0, stream>>>(up_w, gate_w, q8_input, output, ncols, nrows,
-                                stride);
+  (void)stride;
+  const auto grid =
+      static_cast<unsigned>((rows + 3) / 4);
+  mul_mat_vec_q8_gated4row<<<grid, 128, 0, stream>>>(
+      up_w, gate_w, q8_input, output, ncols, nrows);
   return true;
 }
 
