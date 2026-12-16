@@ -3,11 +3,20 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <immintrin.h>
-#include <linux/fs.h>
-#include <sys/file.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <sys/file.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +32,9 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+#include "src/core/platform/fs.hpp"
+#include "src/core/platform/mapped_file.hpp"
 
 namespace mbufo::cache {
 namespace detail {
@@ -218,12 +230,321 @@ MetadataPlan PlanMetadata(std::span<const std::uint8_t> bytes) {
     Invalid();
   return plan;
 }
+#if defined(_WIN32)
+// ---- Windows fd compatibility for the cache disk layer ----
+// This file was written against POSIX fd APIs with directory fds as anchors.
+// On Windows, directories are pf::Directory path objects (see fs.hpp) while
+// files keep small integer handles into this registry, so the existing
+// Fd-based logic (batch stats, identity checks, locking) is unchanged.
+// Fd's destructor closes through the registry (releasing any flock).
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0x8000
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0x100000
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0x200000
+#endif
+#ifndef AT_SYMLINK_NOFOLLOW
+#define AT_SYMLINK_NOFOLLOW 0x100
+#endif
+#ifndef AT_FDCWD
+#define AT_FDCWD (-100)
+#endif
+#ifndef LOCK_EX
+#define LOCK_EX 2
+#define LOCK_SH 1
+#define LOCK_NB 4
+#define LOCK_UN 8
+#endif
+
+struct WinFdEntry {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  std::filesystem::path path;
+  bool is_dir = false;
+};
+std::mutex& WinRegMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+std::unordered_map<int, WinFdEntry>& WinReg() {
+  static std::unordered_map<int, WinFdEntry> reg;
+  return reg;
+}
+int WinRegisterFd(WinFdEntry entry) {
+  static std::atomic<int> next_fd{3};
+  const int fd = next_fd.fetch_add(1, std::memory_order_relaxed);
+  const std::lock_guard lock(WinRegMutex());
+  WinReg()[fd] = std::move(entry);
+  return fd;
+}
+bool WinFindFd(int fd, WinFdEntry* out) {
+  const std::lock_guard lock(WinRegMutex());
+  const auto it = WinReg().find(fd);
+  if (it == WinReg().end()) return false;
+  *out = it->second;
+  return true;
+}
+HANDLE WinHandleFor(int fd) {
+  WinFdEntry entry;
+  return WinFindFd(fd, &entry) ? entry.handle : INVALID_HANDLE_VALUE;
+}
+int WinSetErrno(DWORD code) {
+  errno = code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND ||
+                  code == ERROR_INVALID_NAME
+              ? ENOENT
+              : code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS
+                  ? EEXIST
+                  : code == ERROR_ACCESS_DENIED ||
+                            code == ERROR_SHARING_VIOLATION
+                        ? EACCES
+                        : code == ERROR_INVALID_HANDLE
+                            ? EBADF
+                            : code == ERROR_LOCK_VIOLATION
+                                ? EWOULDBLOCK
+                                : code == ERROR_DIR_NOT_EMPTY ? ENOTEMPTY
+                                                              : EIO;
+  return -1;
+}
+int WinCloseFd(int fd) {
+  WinFdEntry entry;
+  if (!WinFindFd(fd, &entry)) {
+    errno = EBADF;
+    return -1;
+  }
+  {
+    const std::lock_guard lock(WinRegMutex());
+    WinReg().erase(fd);
+  }
+  CloseHandle(entry.handle);
+  return 0;
+}
+bool WinFillStat(HANDLE handle, struct stat* st) {
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (handle == INVALID_HANDLE_VALUE ||
+      !GetFileInformationByHandle(handle, &info)) {
+    return false;
+  }
+  FILE_BASIC_INFO basic{};
+  const bool have_basic = GetFileInformationByHandleEx(
+                              handle, FileBasicInfo, &basic, sizeof(basic)) != 0;
+  std::memset(st, 0, sizeof(*st));
+  st->st_dev = info.dwVolumeSerialNumber;
+  st->st_ino = static_cast<ino_t>(
+      (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) |
+      info.nFileIndexLow);
+  st->st_nlink = info.nNumberOfLinks;
+  st->st_size = static_cast<off_t>(
+      (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |
+      info.nFileSizeLow);
+  st->st_mode = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                    ? S_IFLNK
+                    : (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                          ? S_IFDIR
+                          : S_IFREG;
+  const auto to_timespec = [](const FILETIME& ft) {
+    struct timespec ts {};
+    if (ft.dwHighDateTime == 0 && ft.dwLowDateTime == 0) return ts;
+    const std::uint64_t ticks =
+        (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    constexpr std::uint64_t kEpochOffset100ns = 116444736000000000ULL;
+    const std::uint64_t since_epoch =
+        ticks > kEpochOffset100ns ? ticks - kEpochOffset100ns : 0;
+    ts.tv_sec = static_cast<time_t>(since_epoch / 10000000ULL);
+    ts.tv_nsec = static_cast<long>((since_epoch % 10000000ULL) * 100ULL);
+    return ts;
+  };
+  if (have_basic) {
+    st->st_atim = to_timespec(basic.LastAccessTime);
+    st->st_mtim = to_timespec(basic.LastWriteTime);
+    st->st_ctim = to_timespec(basic.ChangeTime.QuadPart != 0
+                                  ? basic.ChangeTime
+                                  : basic.CreationTime);
+    st->st_atime = st->st_atim.tv_sec;
+    st->st_mtime = st->st_mtim.tv_sec;
+    st->st_ctime = st->st_ctim.tv_sec;
+  }
+  return true;
+}
+std::filesystem::path WinJoinPath(int dirfd, const char* name) {
+  std::filesystem::path p(name);
+  if (p.is_absolute()) return p;
+  WinFdEntry entry;
+  if (dirfd != AT_FDCWD && WinFindFd(dirfd, &entry)) {
+    return std::filesystem::weakly_canonical(entry.path / p);
+  }
+  return p;
+}
+int WinOpenPath(const std::filesystem::path& path, int flags) {
+  DWORD access = GENERIC_READ;
+  if ((flags & O_ACCMODE) == O_WRONLY) {
+    access = GENERIC_WRITE;
+  } else if ((flags & O_ACCMODE) == O_RDWR) {
+    access = GENERIC_READ | GENERIC_WRITE;
+  }
+  DWORD disposition = OPEN_EXISTING;
+  if (flags & O_CREAT) {
+    disposition = (flags & O_EXCL) ? CREATE_NEW : OPEN_ALWAYS;
+  } else if (flags & O_TRUNC) {
+    disposition = TRUNCATE_EXISTING;
+  }
+  DWORD create_flags = FILE_ATTRIBUTE_NORMAL;
+  if (flags & O_DIRECTORY) create_flags |= FILE_FLAG_BACKUP_SEMANTICS;
+  if (flags & O_NOFOLLOW) create_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+  HANDLE h = CreateFileW(path.wstring().c_str(), access,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, disposition, create_flags, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return WinSetErrno(GetLastError());
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool have_info = GetFileInformationByHandle(h, &info) != 0;
+  const bool is_link =
+      have_info && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+  const bool is_dir =
+      have_info && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+  if ((flags & O_NOFOLLOW) && is_link) {
+    CloseHandle(h);
+    errno = ELOOP;
+    return -1;
+  }
+  if ((flags & O_DIRECTORY) && !is_dir) {
+    CloseHandle(h);
+    errno = ENOTDIR;
+    return -1;
+  }
+  return WinRegisterFd({h, path, is_dir});
+}
+int WinOpenAt(int dirfd, const char* name, int flags) {
+  return WinOpenPath(WinJoinPath(dirfd, name), flags);
+}
+int WinFstat(int fd, struct stat* st) {
+  HANDLE h = WinHandleFor(fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+  }
+  return WinFillStat(h, st) ? 0 : WinSetErrno(GetLastError());
+}
+int WinFstatAt(int dirfd, const char* name, struct stat* st, int flags) {
+  const auto path = WinJoinPath(dirfd, name);
+  const bool nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
+  HANDLE h = CreateFileW(path.wstring().c_str(), FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS |
+                             (nofollow ? FILE_FLAG_OPEN_REPARSE_POINT : 0),
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE) return WinSetErrno(GetLastError());
+  const bool ok = WinFillStat(h, st);
+  const DWORD err = GetLastError();
+  CloseHandle(h);
+  return ok ? 0 : WinSetErrno(err);
+}
+int WinMkdirAt(int dirfd, const char* name) {
+  if (!CreateDirectoryW(WinJoinPath(dirfd, name).wstring().c_str(), nullptr)) {
+    return WinSetErrno(GetLastError());
+  }
+  return 0;
+}
+int WinUnlinkAt(int dirfd, const char* name) {
+  if (!DeleteFileW(WinJoinPath(dirfd, name).wstring().c_str())) {
+    return WinSetErrno(GetLastError());
+  }
+  return 0;
+}
+int WinSyncFd(int fd) {
+  WinFdEntry entry;
+  if (!WinFindFd(fd, &entry)) {
+    errno = EBADF;
+    return -1;
+  }
+  if (entry.is_dir) return 0;  // No directory flush; pf::SyncDirectory stance.
+  return FlushFileBuffers(entry.handle) ? 0 : WinSetErrno(GetLastError());
+}
+int WinFlock(int fd, int operation) {
+  HANDLE h = WinHandleFor(fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+  }
+  OVERLAPPED overlapped{};
+  if (operation & LOCK_UN) {
+    return UnlockFileEx(h, 0, 1, 0, &overlapped)
+               ? 0
+               : WinSetErrno(GetLastError());
+  }
+  DWORD flags = 0;
+  if (operation & LOCK_EX) flags |= LOCKFILE_EXCLUSIVE_LOCK;
+  if (operation & LOCK_NB) flags |= LOCKFILE_FAIL_IMMEDIATELY;
+  return LockFileEx(h, flags, 0, 1, 0, &overlapped)
+             ? 0
+             : WinSetErrno(GetLastError());
+}
+ssize_t WinRead(int fd, void* buffer, std::size_t bytes) {
+  HANDLE h = WinHandleFor(fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+  }
+  DWORD amount = 0;
+  if (!ReadFile(h, buffer, static_cast<DWORD>(bytes), &amount, nullptr)) {
+    return WinSetErrno(GetLastError());
+  }
+  return static_cast<ssize_t>(amount);
+}
+ssize_t WinWrite(int fd, const void* buffer, std::size_t bytes) {
+  HANDLE h = WinHandleFor(fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+  }
+  DWORD amount = 0;
+  if (!WriteFile(h, buffer, static_cast<DWORD>(bytes), &amount, nullptr)) {
+    return WinSetErrno(GetLastError());
+  }
+  return static_cast<ssize_t>(amount);
+}
+// No page-cache advice on Windows (pf::Advise is a no-op there too).
+int WinAdvise(int fd, off_t offset, off_t length) {
+  (void)fd;
+  (void)offset;
+  (void)length;
+  return 0;
+}
+// RenameNoReplace across registry directory fds, via the platform leaves.
+int WinRenameNoReplace(int from_dir, const char* from_name, int to_dir,
+                       const char* to_name) {
+  WinFdEntry from_entry, to_entry;
+  if (!WinFindFd(from_dir, &from_entry) || !WinFindFd(to_dir, &to_entry)) {
+    errno = EBADF;
+    return -1;
+  }
+  platform::Directory from_dir_obj, to_dir_obj;
+  std::error_code ec;
+  if (!from_dir_obj.Open(from_entry.path, ec) ||
+      !to_dir_obj.Open(to_entry.path, ec)) {
+    errno = EIO;
+    return -1;
+  }
+  const platform::RenameResult result =
+      platform::RenameNoReplace(from_dir_obj, from_name, to_dir_obj, to_name, ec);
+  if (result == platform::RenameResult::kRenamed) return 0;
+  errno = result == platform::RenameResult::kTargetExists ? EEXIST : EIO;
+  return -1;
+}
+#endif  // _WIN32 fd shim
+
 class Fd {
 public:
   explicit Fd(int value = -1) : value_(value) {}
   ~Fd() {
-    if (value_ >= 0)
+    if (value_ >= 0) {
+#if defined(_WIN32)
+      WinCloseFd(value_);
+#else
       close(value_);
+#endif
+    }
   }
   Fd(Fd&& o) noexcept : value_(o.value_) { o.value_ = -1; }
   Fd(const Fd&) = delete;
@@ -235,25 +556,28 @@ public:
 private:
   int value_;
 };
+// Path-based open for cache files (directories are pf::Directory objects;
+// files keep registry fds on Windows, real fds on POSIX).
+Fd DiskOpenPath(const std::filesystem::path& path, int flags) {
+#if defined(_WIN32)
+  return Fd(WinOpenPath(path, flags));
+#else
+  return Fd(::open(path.c_str(), flags, 0600));
+#endif
+}
+
 [[noreturn]] void IoError(const std::string& message) {
   throw std::runtime_error(message + ": " + std::strerror(errno));
 }
-void SyncFd(int fd) {
-  int result;
-  do {
-    result = fsync(fd);
-  } while (result < 0 && errno == EINTR);
-  if (result < 0)
-    IoError("sync cache file/directory");
-}
-Fd DirectoryAt(int parent, const char* name) {
-  if (mkdirat(parent, name, 0700) < 0 && errno != EEXIST)
+platform::Directory DirectoryAt(const platform::Directory& parent,
+                                const char* name) {
+  std::error_code ec;
+  if (!platform::MakeDirectoryAt(parent, name, ec))
     IoError("create cache directory");
-  const int fd =
-      openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0)
+  platform::Directory dir;
+  if (!dir.Open(parent.Path() / name, ec))
     IoError(std::string("open cache directory ") + name);
-  return Fd(fd);
+  return dir;
 }
 // One directory entry of a listing batch and its stat result.
 struct ListedEntry {
@@ -261,117 +585,34 @@ struct ListedEntry {
   struct stat st{};
   int error{0};
 };
-// Entries held at once: bounds a listing's memory whatever the directory size.
-constexpr std::size_t kListBatch = 16384;
-// Below this a batch is stat'd inline: thread start-up would cost more.
-constexpr std::size_t kParallelStatMin = 1024;
-constexpr unsigned kMaxStatThreads = 8;
-
-// Stats one batch across threads. Start() returns at once, so the caller can
-// visit the previous batch meanwhile; Finish() helps and waits for the rest.
-class BatchStat {
-public:
-  explicit BatchStat(int directory) : directory_(directory) {}
-  ~BatchStat() { helpers_.clear(); }
-  std::vector<ListedEntry>& Entries() noexcept { return batch_; }
-  void Start() {
-    next_.store(0, std::memory_order_relaxed);
-    if (batch_.size() < kParallelStatMin)
-      return;
-    const auto wanted =
-        std::min(kMaxStatThreads, std::thread::hardware_concurrency());
-    try {
-      for (unsigned i = 1; i < wanted; ++i)
-        helpers_.emplace_back([this]() noexcept { Work(); });
-    } catch (const std::system_error&) {
-      // The caller's thread and any helper already started finish the batch.
-    }
-  }
-  void Finish() {
-    Work();
-    helpers_.clear();
-  }
-
-private:
-  void Work() noexcept {
-    constexpr std::size_t kStride = 128;
-    for (;;) {
-      const auto begin = next_.fetch_add(kStride, std::memory_order_relaxed);
-      if (begin >= batch_.size())
-        return;
-      const auto stop = std::min(batch_.size(), begin + kStride);
-      for (auto i = begin; i < stop; ++i)
-        if (::fstatat(directory_, batch_[i].name.c_str(), &batch_[i].st,
-                      AT_SYMLINK_NOFOLLOW) != 0)
-          batch_[i].error = errno;
-    }
-  }
-  int directory_;
-  std::vector<ListedEntry> batch_;
-  std::atomic<std::size_t> next_{0};
-  std::vector<std::jthread> helpers_;
-};
-
 template<typename F>
-void Scan(int fd, F visit) {
-  const int copy = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (copy < 0)
-    IoError("open cache scan");
-  auto close_directory = [](DIR* d) { closedir(d); };
-  const std::unique_ptr<DIR, decltype(close_directory)> dir(fdopendir(copy),
-                                                            close_directory);
-  if (!dir) {
-    close(copy);
-    IoError("scan cache directory");
-  }
-  // One stat per entry dominates a large listing, so entries are read in
-  // bounded batches and each batch is stat'd across threads while the
-  // caller's thread visits the batch before it. The visitor still runs on
-  // that thread alone, in directory order.
-  BatchStat stats[2] = {BatchStat(fd), BatchStat(fd)};
-  const auto visit_all = [&](std::vector<ListedEntry>& batch) {
-    for (const auto& entry : batch) {
-      if (entry.error != 0) {
-        errno = entry.error;
-        IoError("stat cache file");
-      }
-      if (S_ISREG(entry.st.st_mode) && entry.st.st_size >= 0)
-        visit(entry.name, entry.st);
-    }
-    batch.clear();
-  };
-  for (unsigned current = 0;; current ^= 1) {
-    auto& batch = stats[current].Entries();
-    batch.reserve(kListBatch);
-    bool exhausted = false;
-    while (batch.size() < kListBatch) {
-      errno = 0;
-      const auto* entry = readdir(dir.get());
-      if (entry == nullptr) {
-        if (errno != 0)
-          IoError("read cache directory");
-        exhausted = true;
-        break;
-      }
-      if (std::string_view(entry->d_name) == "." ||
-          std::string_view(entry->d_name) == "..")
-        continue;
-      batch.push_back(ListedEntry{entry->d_name, {}, 0});
-    }
-    if (batch.empty() && exhausted)
-      break;
-    stats[current].Start();
-    const auto& previous = stats[current ^ 1].Entries();
-    if (!previous.empty()) {
-      stats[current ^ 1].Finish();
-      visit_all(stats[current ^ 1].Entries());
-    }
-    if (exhausted) {
-      stats[current].Finish();
-      visit_all(batch);
-      break;
-    }
-  }
+void Scan(const platform::Directory& dir, F visit) {
+  // platform::ListDirectory stats entries in bounded batches (parallel on
+  // POSIX, sequential on Windows) and visits in directory order on this
+  // thread; convert FileInfo back to the stat snapshot shape callers use.
+  std::error_code ec;
+  const bool ok = platform::ListDirectory(
+      dir,
+      [&](std::string_view name, const platform::FileInfo& info) {
+        if (!info.regular) return;
+        struct stat st{};
+        st.st_dev = static_cast<dev_t>(info.device);
+        st.st_ino = static_cast<ino_t>(info.inode);
+        st.st_size = static_cast<off_t>(info.size);
+        st.st_nlink = info.links;
+        st.st_mode = S_IFREG;
+        st.st_mtim.tv_sec =
+            static_cast<time_t>(info.modified_ns / 1000000000LL);
+        st.st_mtim.tv_nsec =
+            static_cast<long>(info.modified_ns % 1000000000LL);
+        st.st_ctim.tv_sec =
+            static_cast<time_t>(info.changed_ns / 1000000000LL);
+        st.st_ctim.tv_nsec =
+            static_cast<long>(info.changed_ns % 1000000000LL);
+        visit(std::string(name), st);
+      },
+      ec);
+  if (!ok) IoError("scan cache directory");
 }
 std::optional<DiskFileId> ParseName(const std::string& name) {
   if (name.size() != 36 || name.substr(32) != ".bin")
@@ -617,7 +858,9 @@ std::string DiskFileName(DiskFileId id) {
 struct DiskStore::Impl {
   ResourceLedger* ledger;
   ResourceCharge metadata, entry_capacity;
-  Fd root, lock, version, manifests, chunks, private_files, temporary;
+  platform::Directory root;
+  Fd lock;
+  platform::Directory version, manifests, chunks, private_files, temporary;
   DiskStartupStats stats;
   std::vector<DurableEntry> entries;
   std::uint64_t budget_bytes;
@@ -708,31 +951,21 @@ struct DiskStore::Impl {
       : ledger(&l),
         metadata(reservation.Convert()),
         root(OpenRoot(path)),
-        lock(OpenLock(root.Get(), path)),
-        version(DirectoryAt(root.Get(), "v2")),
-        manifests(DirectoryAt(version.Get(), "manifests")),
-        chunks(DirectoryAt(version.Get(), "chunks")),
-        private_files(DirectoryAt(version.Get(), "private")),
-        temporary(DirectoryAt(version.Get(), "tmp")),
+        lock(OpenLock(root, path)),
+        version(DirectoryAt(root, "v2")),
+        manifests(DirectoryAt(version, "manifests")),
+        chunks(DirectoryAt(version, "chunks")),
+        private_files(DirectoryAt(version, "private")),
+        temporary(DirectoryAt(version, "tmp")),
         budget_bytes(budget) {
     // Persist the layout, including a newly created root and ancestors, before
     // any checkpoint can rely on these directory entries.
-    for (int fd : {version.Get(), root.Get()})
-      SyncFd(fd);
-    Fd ancestor(openat(root.Get(), "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    for (;;) {
-      if (ancestor.Get() < 0)
-        IoError("open cache parent");
-      SyncFd(ancestor.Get());
-      Fd parent(
-          openat(ancestor.Get(), "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-      struct stat a{}, b{};
-      if (parent.Get() < 0 || fstat(ancestor.Get(), &a) < 0 ||
-          fstat(parent.Get(), &b) < 0)
-        IoError("stat cache parent");
-      if (a.st_dev == b.st_dev && a.st_ino == b.st_ino)
-        break;
-      ancestor.Swap(parent);
+    SyncDir(version);
+    SyncDir(root);
+    {
+      std::error_code ec;
+      if (!platform::SyncAncestors(root, ec))
+        IoError("sync cache ancestors");
     }
     CleanupLegacy();
     // List every managed directory exactly once. The manifests listing is
@@ -742,10 +975,10 @@ struct DiskStore::Impl {
     // startup, and orphan reclamation re-lists them when it runs).
     std::size_t manifest_count{};
     std::vector<ListedEntry> manifest_listing;
-    for (const int directory :
-         {manifests.Get(), chunks.Get(), private_files.Get()}) {
-      if (directory == manifests.Get()) {
-        Scan(directory, [&](const std::string& name, const struct stat& st) {
+    for (const platform::Directory* directory :
+         {&manifests, &chunks, &private_files}) {
+      if (directory == &manifests) {
+        Scan(*directory, [&](const std::string& name, const struct stat& st) {
           if (ParseName(name)) {
             stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
             ++manifest_count;
@@ -753,13 +986,13 @@ struct DiskStore::Impl {
           }
         });
       } else {
-        Scan(directory, [&](const std::string& name, const struct stat& st) {
+        Scan(*directory, [&](const std::string& name, const struct stat& st) {
           if (ParseName(name))
             stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
         });
       }
     }
-    Scan(temporary.Get(), [&](const std::string& name, const struct stat& st) {
+    Scan(temporary, [&](const std::string& name, const struct stat& st) {
       if (ParseName(name))
         stats.managed_bytes = Add(stats.managed_bytes, st.st_size);
     });
@@ -786,10 +1019,10 @@ struct DiskStore::Impl {
         bool available = true;
         for (const auto& c : m.components) {
           for (const auto& p : c.chunks)
-            available = Check(chunks.Get(), p) && available;
+            available = Check(chunks, p) && available;
           for (auto p : {c.tail, c.private_state})
             if (p)
-              available = Check(private_files.Get(), *p) && available;
+              available = Check(private_files, *p) && available;
         }
         if (!available)
           Invalid();
@@ -808,9 +1041,9 @@ struct DiskStore::Impl {
     // A process abort can leave unsynced renames or deletions in any managed
     // namespace. Persist the discovered namespace before exposing entries or
     // spending deletion credits; no payload reads or orphan cleanup are needed.
-    for (int fd :
-         {manifests.Get(), chunks.Get(), private_files.Get(), temporary.Get()})
-      SyncFd(fd);
+    for (const platform::Directory* dir :
+         {&manifests, &chunks, &private_files, &temporary})
+      SyncDir(*dir);
     std::sort(entries.begin(), entries.end(),
               [](const auto& a, const auto& b) { return a.file_ < b.file_; });
   }
@@ -898,11 +1131,15 @@ struct DiskStore::Impl {
       return remove;
     });
   }
-  void Sync(int fd) {
+  void SyncFileFd(const Fd& file) {
     auto begin = std::chrono::steady_clock::now();
     int result;
     do {
-      result = fsync(fd);
+#if defined(_WIN32)
+      result = WinSyncFd(file.Get());
+#else
+      result = fsync(file.Get());
+#endif
     } while (result < 0 && errno == EINTR);
     ++publication_stats.fsync_calls;
     publication_stats.fsync_ns +=
@@ -912,38 +1149,51 @@ struct DiskStore::Impl {
     if (result < 0)
       IoError("sync cache file/directory");
   }
+  void SyncDir(const platform::Directory& dir) {
+    auto begin = std::chrono::steady_clock::now();
+    std::error_code ec;
+    const bool ok = platform::SyncDirectory(dir, ec);
+    ++publication_stats.fsync_calls;
+    publication_stats.fsync_ns +=
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - begin)
+            .count();
+    if (!ok)
+      IoError("sync cache file/directory");
+  }
   // Returns true when a managed file was actually unlinked (and its bytes
   // subtracted from stats.managed_bytes via the caller-visible path below).
-  bool Remove(int directory, const std::string& name) {
-    struct stat st{};
-    if (fstatat(directory, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0) {
-      if (errno == ENOENT)
+  bool Remove(const platform::Directory& directory, const std::string& name) {
+    platform::FileInfo info{};
+    std::error_code ec;
+    if (!platform::StatAt(directory, name, false, &info, ec)) {
+      if (ec == std::errc::no_such_file_or_directory)
         return false;
       IoError("stat cache removal");
     }
-    if (!Regular(st))
+    if (!info.regular)
       return false;
-    if (directory == chunks.Get() || directory == private_files.Get())
+    if (&directory == &chunks || &directory == &private_files)
       if (auto id = ParseName(name))
-        ForgetVerified({directory == private_files.Get(), *id});
-    if (unlinkat(directory, name.c_str(), 0) < 0)
+        ForgetVerified({&directory == &private_files, *id});
+    if (!platform::Unlink(directory, name, ec))
       IoError("remove cache file");
     {
       std::lock_guard guard(stats_mutex);
-      stats.managed_bytes -= st.st_size;
+      stats.managed_bytes -= info.size;
     }
     return true;
   }
-  bool Referenced(int directory, DiskFileId id) const {
+  bool Referenced(const platform::Directory& directory, DiskFileId id) const {
     for (const auto& entry : entries) {
-      if (directory == manifests.Get() && entry.file_ == id)
+      if (&directory == &manifests && entry.file_ == id)
         return true;
       for (const auto& c : entry.manifest_.components) {
-        if (directory == chunks.Get())
+        if (&directory == &chunks)
           for (const auto& p : c.chunks)
             if (p.file == id)
               return true;
-        if (directory == private_files.Get())
+        if (&directory == &private_files)
           for (auto p : {c.tail, c.private_state})
             if (p && p->file == id)
               return true;
@@ -986,12 +1236,13 @@ struct DiskStore::Impl {
             ref_private.insert(payload->file);
       }
     }
-    const auto referenced = [&](int directory, const DiskFileId& id) {
-      if (directory == manifests.Get())
+    const auto referenced = [&](const platform::Directory* directory,
+                                const DiskFileId& id) {
+      if (directory == &manifests)
         return ref_manifests.contains(id);
-      if (directory == chunks.Get())
+      if (directory == &chunks)
         return ref_chunks.contains(id);
-      if (directory == private_files.Get())
+      if (directory == &private_files)
         return ref_private.contains(id);
       return false;  // as Referenced(): temporary files are never referenced
     };
@@ -1006,28 +1257,30 @@ struct DiskStore::Impl {
     // and a final read of the counter replaces the old reconcile re-scan.
     // A failed unlink throws before this point, leaving recovery_required
     // set so publication stays refused until a later pass succeeds.
-    Scan(manifests.Get(), [&](const auto& name, const auto&) {
+    Scan(manifests, [&](const auto& name, const auto&) {
       check_stop();
       auto id = ParseName(name);
-      if (id && !referenced(manifests.Get(), *id))
-        (void)Remove(manifests.Get(), name);
+      if (id && !referenced(&manifests, *id))
+        (void)Remove(manifests, name);
     });
-    Sync(manifests.Get());
-    for (int directory : {chunks.Get(), private_files.Get(), temporary.Get()}) {
-      Scan(directory, [&](const auto& name, const auto&) {
+    SyncDir(manifests);
+    for (const platform::Directory* directory :
+         {&chunks, &private_files, &temporary}) {
+      Scan(*directory, [&](const auto& name, const auto&) {
         check_stop();
         auto id = ParseName(name);
         if (id && !referenced(directory, *id))
-          (void)Remove(directory, name);
+          (void)Remove(*directory, name);
       });
-      Sync(directory);
+      SyncDir(*directory);
     }
     recovery_required = false;
   }
-  void Rename(int target, const std::string& name) {
+  void Rename(const platform::Directory& target, const std::string& name) {
     CostTimer timer(publication_stats.filesystem_ns);
-    if (syscall(SYS_renameat2, temporary.Get(), name.c_str(), target,
-                name.c_str(), RENAME_NOREPLACE) < 0)
+    std::error_code ec;
+    if (platform::RenameNoReplace(temporary, name, target, name, ec) !=
+        platform::RenameResult::kRenamed)
       IoError("publish cache file");
   }
   void WriteFile(int fd, std::span<const std::uint8_t> bytes) {
@@ -1035,7 +1288,11 @@ struct DiskStore::Impl {
       ssize_t n;
       {
         CostTimer timer(publication_stats.filesystem_ns);
+#if defined(_WIN32)
+        n = WinWrite(fd, bytes.data(), bytes.size());
+#else
         n = write(fd, bytes.data(), bytes.size());
+#endif
       }
       if (n < 0 && errno == EINTR)
         continue;
@@ -1054,18 +1311,19 @@ struct DiskStore::Impl {
   }
   Fd Create(const std::string& name) {
     CostTimer timer(publication_stats.filesystem_ns);
-    Fd fd(openat(temporary.Get(), name.c_str(),
-                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    Fd fd(DiskOpenPath(temporary.Path() / name,
+                       O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC));
     if (fd.Get() < 0)
       IoError("create temporary cache file");
     return fd;
   }
-  bool Exists(int directory, const std::string& name) {
+  bool Exists(const platform::Directory& directory, const std::string& name) {
     CostTimer timer(publication_stats.filesystem_ns);
-    struct stat st{};
-    if (fstatat(directory, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0)
+    platform::FileInfo info{};
+    std::error_code ec;
+    if (platform::StatAt(directory, name, false, &info, ec))
       return true;
-    if (errno != ENOENT)
+    if (ec != std::errc::no_such_file_or_directory)
       IoError("stat publication destination");
     return false;
   }
@@ -1098,7 +1356,7 @@ struct DiskStore::Impl {
     result->metadata = admission.Convert();
     return result;
   }
-  void Verify(int directory, const DiskPayload& payload,
+  void Verify(const platform::Directory& directory, const DiskPayload& payload,
               std::span<std::uint8_t> staging = {},
               const DiskStagingAccess* access = nullptr) {
     // Reject a caller's conflicting claim without poisoning existing owners.
@@ -1107,7 +1365,7 @@ struct DiskStore::Impl {
       std::lock_guard guard(index_mutex);
       for (const auto& entry : entries)
         for (const auto& component : entry.manifest_.components) {
-          if (directory == private_files.Get()) {
+          if (&directory == &private_files) {
             for (const auto& existing :
                  {component.tail, component.private_state})
               if (existing && existing->file == payload.file &&
@@ -1120,20 +1378,24 @@ struct DiskStore::Impl {
           }
         }
     }
-    int descriptor;
     struct stat st{};
+    Fd fd;
     {
       CostTimer timer(publication_stats.filesystem_ns);
-      descriptor = openat(directory, DiskFileName(payload.file).c_str(),
-                          O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+      Fd opened = DiskOpenPath(directory.Path() / DiskFileName(payload.file),
+                               O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+      fd.Swap(opened);
     }
-    Fd fd(descriptor);
     int status;
     {
       CostTimer timer(publication_stats.filesystem_ns);
+#if defined(_WIN32)
+      status = WinFstat(fd.Get(), &st);
+#else
       status = fstat(fd.Get(), &st);
+#endif
     }
-    const bool private_file = directory == private_files.Get();
+    const bool private_file = &directory == &private_files;
     if (fd.Get() < 0 || status < 0 || !Regular(st) ||
         std::uint64_t(st.st_size) != payload.bytes)
       DependencyFailure(private_file, payload.file);
@@ -1162,13 +1424,18 @@ struct DiskStore::Impl {
       ssize_t n;
       {
         CostTimer timer(publication_stats.filesystem_ns);
+#if defined(_WIN32)
+        n = WinRead(fd.Get(), staging.data(),
+                    std::min<std::uint64_t>(remaining, staging.size()));
+#else
         n = read(fd.Get(), staging.data(),
                  std::min<std::uint64_t>(remaining, staging.size()));
+#endif
       }
       if (n < 0 && errno == EINTR)
         continue;
       if (n <= 0)
-        DependencyFailure(directory == private_files.Get(), payload.file);
+        DependencyFailure(&directory == &private_files, payload.file);
       {
         CostTimer timer(publication_stats.checksum_ns);
         crc = DiskChecksum(staging.first(n), crc);
@@ -1179,7 +1446,11 @@ struct DiskStore::Impl {
     int final_status;
     {
       CostTimer timer(publication_stats.filesystem_ns);
+#if defined(_WIN32)
+      final_status = WinFstat(fd.Get(), &after);
+#else
       final_status = fstat(fd.Get(), &after);
+#endif
     }
     if (crc != payload.checksum || final_status < 0 || !Regular(after) ||
         st.st_dev != after.st_dev || st.st_ino != after.st_ino ||
@@ -1193,7 +1464,11 @@ struct DiskStore::Impl {
     {
       // Verified; drop the pages this re-read brought in.
       CostTimer timer(publication_stats.filesystem_ns);
+#if defined(_WIN32)
+      (void)WinAdvise(fd.Get(), 0, 0);
+#else
       (void)posix_fadvise(fd.Get(), 0, 0, POSIX_FADV_DONTNEED);
+#endif
     }
   }
   void Publish(DiskFileId file, const DiskManifest& m,
@@ -1229,7 +1504,7 @@ struct DiskStore::Impl {
         std::make_shared<const ResourceCharge>(pin_reservation.Convert());
     candidate.metadata_ = retained.Convert();
     auto name = DiskFileName(file);
-    if (Exists(manifests.Get(), name) || Exists(temporary.Get(), name))
+    if (Exists(manifests, name) || Exists(temporary, name))
       Invalid();
     std::map<std::pair<bool, DiskFileId>, DiskPayload> dependencies;
     for (const auto& c : m.components) {
@@ -1283,8 +1558,7 @@ struct DiskStore::Impl {
     if (check_capacity) {
       std::uint64_t required = bytes.size();
       for (const auto& [key, payload] : dependencies)
-        if (!Referenced(key.first ? private_files.Get() : chunks.Get(),
-                        payload.file))
+        if (!Referenced(key.first ? private_files : chunks, payload.file))
           required = Add(required, payload.bytes);
       // Eviction can retry this publication many times. Refuse it before
       // reading and checksumming the shared prefix on every failed attempt.
@@ -1294,7 +1568,7 @@ struct DiskStore::Impl {
     }
     std::uint64_t additional = bytes.size();
     for (auto& [key, p] : dependencies) {
-      int dir = key.first ? private_files.Get() : chunks.Get();
+      const platform::Directory& dir = key.first ? private_files : chunks;
       if (Referenced(dir, p.file)) {
         // Streamed captures do not hash their immutable sources up front.
         // A queued continuation may reuse a chunk published by an earlier
@@ -1340,7 +1614,7 @@ struct DiskStore::Impl {
         continue;
       }
       if (Exists(dir, DiskFileName(p.file)) ||
-          Exists(temporary.Get(), DiskFileName(p.file)))
+          Exists(temporary, DiskFileName(p.file)))
         Invalid();
       if (p.file == file)
         Invalid();  // temporary namespace is shared
@@ -1403,7 +1677,7 @@ struct DiskStore::Impl {
       // filesystem existence after validating claims, never from this
       // candidate.
       for (auto& [key, p] : dependencies) {
-        int dir = key.first ? private_files.Get() : chunks.Get();
+        const platform::Directory& dir = key.first ? private_files : chunks;
         auto payload_name = DiskFileName(p.file);
         if (Exists(dir, payload_name))
           continue;
@@ -1455,22 +1729,26 @@ struct DiskStore::Impl {
           }
         }
         DISK_STEP(kPayloadWritten);
-        Sync(fd.Get());
+        SyncFileFd(fd);
         {
           // The payload is durable; drop its clean pages so multi-GB snapshots
           // don't accumulate in the page cache.
           CostTimer timer(publication_stats.filesystem_ns);
+#if defined(_WIN32)
+          (void)WinAdvise(fd.Get(), 0, 0);
+#else
           (void)posix_fadvise(fd.Get(), 0, 0, POSIX_FADV_DONTNEED);
+#endif
         }
         DISK_STEP(kPayloadSynced);
         Rename(dir, payload_name);
         DISK_STEP(kPayloadRenamed);
       }
-      Sync(temporary.Get());
+      SyncDir(temporary);
       DISK_STEP(kTemporaryDirectorySynced);
-      Sync(chunks.Get());
+      SyncDir(chunks);
       DISK_STEP(kChunkDirectorySynced);
-      Sync(private_files.Get());
+      SyncDir(private_files);
       DISK_STEP(kDependenciesSynced);
       index_guard.lock();
       if (!entries.back().available_)
@@ -1484,14 +1762,14 @@ struct DiskStore::Impl {
       auto fd = Create(name);
       WriteFile(fd.Get(), bytes);
       DISK_STEP(kManifestWritten);
-      Sync(fd.Get());
+      SyncFileFd(fd);
       DISK_STEP(kManifestSynced);
       manifest_attempted = true;
-      Rename(manifests.Get(), name);
+      Rename(manifests, name);
       DISK_STEP(kManifestRenamed);
-      Sync(manifests.Get());
+      SyncDir(manifests);
       DISK_STEP(kManifestDirectorySynced);
-      Sync(temporary.Get());
+      SyncDir(temporary);
       DISK_STEP(kFinalTemporaryDirectorySynced);
       index_guard.lock();
       if (!entries.back().available_)
@@ -1510,7 +1788,7 @@ struct DiskStore::Impl {
       throw;
     }
   }
-  static Fd OpenRoot(const std::filesystem::path& path) {
+  static platform::Directory OpenRoot(const std::filesystem::path& path) {
     // Do not collapse '..': an earlier component may be a symlink and the
     // kernel's configured-directory resolution must remain authoritative.
     auto root_path = path;
@@ -1520,21 +1798,31 @@ struct DiskStore::Impl {
     if (root_path.empty())
       root_path = ".";
     std::filesystem::create_directories(root_path);
-    const int fd = open(root_path.c_str(),
-                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
+    platform::Directory dir;
+    std::error_code ec;
+    if (!dir.Open(root_path, ec))
       IoError("open cache directory " + path.string());
-    return Fd(fd);
+    return dir;
   }
-  static Fd OpenLock(int root, const std::filesystem::path& path) {
-    Fd lock(openat(root, "LOCK",
-                   O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                   0600));
+  static Fd OpenLock(const platform::Directory& root,
+                     const std::filesystem::path& path) {
+    Fd lock(DiskOpenPath(root.Path() / "LOCK",
+                         O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
+                             O_NONBLOCK));
     struct stat st{};
-    if (lock.Get() < 0 || fstat(lock.Get(), &st) < 0 || !Regular(st))
+#if defined(_WIN32)
+    const bool stat_ok = lock.Get() >= 0 && WinFstat(lock.Get(), &st) == 0;
+#else
+    const bool stat_ok = lock.Get() >= 0 && fstat(lock.Get(), &st) == 0;
+#endif
+    if (!stat_ok || !Regular(st))
       throw std::runtime_error("invalid cache ownership lock in " +
                                path.string());
+#if defined(_WIN32)
+    if (WinFlock(lock.Get(), LOCK_EX | LOCK_NB) < 0)
+#else
     if (flock(lock.Get(), LOCK_EX | LOCK_NB) < 0)
+#endif
       throw std::runtime_error(
           "cache directory ownership unavailable (another process may own "
           "it): " +
@@ -1542,22 +1830,34 @@ struct DiskStore::Impl {
     return lock;
   }
   void CleanupLegacy() {
-    Scan(root.Get(), [&](const std::string& name, const struct stat& st) {
+    Scan(root, [&](const std::string& name, const struct stat& st) {
       if (!Regular(st))
         return;
       bool managed = name.starts_with(".tmp-");
       if (!managed && name.ends_with(".kvc")) {
-        const Fd file(openat(root.Get(), name.c_str(),
-                             O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        const Fd file(DiskOpenPath(root.Path() / name,
+                                   O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
+                                       O_NONBLOCK));
         struct stat current{};
-        if (file.Get() < 0 || fstat(file.Get(), &current) < 0 ||
-            !Regular(current))
+#if defined(_WIN32)
+        const bool stat_ok =
+            file.Get() >= 0 && WinFstat(file.Get(), &current) == 0;
+#else
+        const bool stat_ok =
+            file.Get() >= 0 && fstat(file.Get(), &current) == 0;
+#endif
+        if (!stat_ok || !Regular(current))
           return;
         std::array<char, 4> magic{};
         std::size_t offset{};
         while (offset < magic.size()) {
+#if defined(_WIN32)
+          auto n =
+              WinRead(file.Get(), magic.data() + offset, magic.size() - offset);
+#else
           auto n =
               read(file.Get(), magic.data() + offset, magic.size() - offset);
+#endif
           if (n < 0 && errno == EINTR)
             continue;
           if (n < 0)
@@ -1571,7 +1871,8 @@ struct DiskStore::Impl {
                   magic == std::array<char, 4>{'G', 'U', 'F', 'O'};
       }
       if (managed) {
-        if (unlinkat(root.Get(), name.c_str(), 0) < 0)
+        std::error_code unlink_ec;
+        if (!platform::Unlink(root, name, unlink_ec))
           IoError("remove legacy cache file");
         stats.removed_legacy_bytes =
             Add(stats.removed_legacy_bytes, st.st_size);
@@ -1582,18 +1883,27 @@ struct DiskStore::Impl {
     if (!Regular(found) || found.st_size < 20 ||
         std::uint64_t(found.st_size) > kMaxManifestBytes)
       Invalid();
-    const Fd file(openat(manifests.Get(), name.c_str(),
-                         O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    const Fd file(DiskOpenPath(manifests.Path() / name,
+                               O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     struct stat st{};
-    if (file.Get() < 0 || fstat(file.Get(), &st) < 0 || !Regular(st) ||
-        st.st_size != found.st_size)
+#if defined(_WIN32)
+    const bool stat_ok = file.Get() >= 0 && WinFstat(file.Get(), &st) == 0;
+#else
+    const bool stat_ok = file.Get() >= 0 && fstat(file.Get(), &st) == 0;
+#endif
+    if (!stat_ok || !Regular(st) || st.st_size != found.st_size)
       Invalid();
     auto read_reservation =
         ledger->Reserve(ResourceCategory::kMetadata, st.st_size);
     std::vector<std::uint8_t> bytes(st.st_size);
     std::size_t offset{};
     while (offset < bytes.size()) {
+#if defined(_WIN32)
+      auto n =
+          WinRead(file.Get(), bytes.data() + offset, bytes.size() - offset);
+#else
       auto n = read(file.Get(), bytes.data() + offset, bytes.size() - offset);
+#endif
       if (n < 0 && errno == EINTR)
         continue;
       if (n <= 0)
@@ -1629,12 +1939,13 @@ struct DiskStore::Impl {
       entry.metadata_ = retained.Convert();
     return entry;
   }
-  bool Check(int directory, const DiskPayload& p) {
+  bool Check(const platform::Directory& directory, const DiskPayload& p) {
     ++stats.dependency_stats;
-    struct stat st{};
-    return fstatat(directory, DiskFileName(p.file).c_str(), &st,
-                   AT_SYMLINK_NOFOLLOW) == 0 &&
-           Regular(st) && std::uint64_t(st.st_size) == p.bytes;
+    platform::FileInfo info{};
+    std::error_code ec;
+    return platform::StatAt(directory, DiskFileName(p.file), false, &info,
+                            ec) &&
+           info.regular && info.links == 1 && info.size == p.bytes;
   }
 };
 DurableEntry& DurableEntry::operator=(DurableEntry&& other) noexcept {
@@ -1740,14 +2051,23 @@ void DiskStore::PrefetchPayload(const DiskSnapshot& snapshot, bool private_file,
   bytes = std::min(bytes, payload.bytes);
   if (!bytes)
     return;
-  const int directory =
-      private_file ? impl_->private_files.Get() : impl_->chunks.Get();
-  Fd file(openat(directory, DiskFileName(payload.file).c_str(),
-                 O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+  const platform::Directory& directory =
+      private_file ? impl_->private_files : impl_->chunks;
+  Fd file(DiskOpenPath(directory.Path() / DiskFileName(payload.file),
+                       O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   struct stat status{};
-  if (file.Get() >= 0 && fstat(file.Get(), &status) == 0 && Regular(status))
+#if defined(_WIN32)
+  const bool stat_ok = file.Get() >= 0 && WinFstat(file.Get(), &status) == 0;
+#else
+  const bool stat_ok = file.Get() >= 0 && fstat(file.Get(), &status) == 0;
+#endif
+  if (stat_ok && Regular(status))
+#if defined(_WIN32)
+    (void)WinAdvise(file.Get(), 0, static_cast<off_t>(bytes));
+#else
     (void)posix_fadvise(file.Get(), 0, static_cast<off_t>(bytes),
                         POSIX_FADV_WILLNEED);
+#endif
 }
 DiskReadStats DiskStore::ReadPayload(
     const DiskSnapshot& snapshot, bool private_file, const DiskPayload& payload,
@@ -1772,12 +2092,17 @@ DiskReadStats DiskStore::ReadPayload(
       *observation = stats;
   }};
   auto begin = Clock::now();
-  const int directory =
-      private_file ? impl_->private_files.Get() : impl_->chunks.Get();
-  Fd file(openat(directory, DiskFileName(payload.file).c_str(),
-                 O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+  const platform::Directory& directory =
+      private_file ? impl_->private_files : impl_->chunks;
+  Fd file(DiskOpenPath(directory.Path() / DiskFileName(payload.file),
+                       O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   struct stat before{}, after{};
-  if (file.Get() < 0 || fstat(file.Get(), &before) < 0 || !Regular(before) ||
+#if defined(_WIN32)
+  const bool before_ok = file.Get() >= 0 && WinFstat(file.Get(), &before) == 0;
+#else
+  const bool before_ok = file.Get() >= 0 && fstat(file.Get(), &before) == 0;
+#endif
+  if (!before_ok || !Regular(before) ||
       std::uint64_t(before.st_size) != payload.bytes)
     impl_->DependencyFailure(private_file, payload.file);
   const Impl::FileIdentity identity{before.st_dev,  before.st_ino,
@@ -1793,7 +2118,12 @@ DiskReadStats DiskStore::ReadPayload(
     begin = Clock::now();
     std::size_t filled{};
     while (filled < piece.size()) {
+#if defined(_WIN32)
+      auto n =
+          WinRead(file.Get(), piece.data() + filled, piece.size() - filled);
+#else
       auto n = read(file.Get(), piece.data() + filled, piece.size() - filled);
+#endif
       if (n < 0 && errno == EINTR)
         continue;
       if (n <= 0)
@@ -1811,14 +2141,23 @@ DiskReadStats DiskStore::ReadPayload(
     offset += piece.size();
   }
   begin = Clock::now();
-  if (fstat(file.Get(), &after) < 0 || !Regular(after) ||
+#if defined(_WIN32)
+  const bool after_ok = WinFstat(file.Get(), &after) == 0;
+#else
+  const bool after_ok = fstat(file.Get(), &after) == 0;
+#endif
+  if (!after_ok || !Regular(after) ||
       identity != Impl::FileIdentity{after.st_dev, after.st_ino, after.st_size,
                                      after.st_mtim, after.st_ctim,
                                      payload.checksum} ||
       (!stats.verification_cached && checksum != payload.checksum))
     impl_->DependencyFailure(private_file, payload.file);
   // The consumer holds the bytes now; drop the page-cache copy.
+#if defined(_WIN32)
+  (void)WinAdvise(file.Get(), 0, 0);
+#else
   (void)posix_fadvise(file.Get(), 0, 0, POSIX_FADV_DONTNEED);
+#endif
   stats.filesystem_ns += elapsed(begin);
   if (!stats.verification_cached)
     impl_->RememberVerified(key, identity);
