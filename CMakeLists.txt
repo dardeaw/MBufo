@@ -27,8 +27,34 @@ set(CMAKE_C_EXTENSIONS ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(MBUFO_RELEASE_VERSION "development" CACHE STRING "MBufo release version")
+# Single version source: version.txt. --version (MBUFO_RELEASE_VERSION),
+# the generated build header (kGitTag/build_sha), and the self-update
+# check all derive from it, so they cannot disagree. FORCE is required:
+# an existing build dir already caches the old default ("development"),
+# and a plain CACHE set would silently keep it forever. When
+# version.txt is present it always wins; command-line -D overrides are
+# only honored on trees without version.txt.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt")
+  file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt" _mbufo_version_file LIMIT_COUNT 1)
+  string(STRIP "${_mbufo_version_file}" _mbufo_version_file)
+endif()
+if(_mbufo_version_file)
+  set(MBUFO_RELEASE_VERSION "${_mbufo_version_file}" CACHE STRING "MBufo release version" FORCE)
+else()
+  set(MBUFO_RELEASE_VERSION "development" CACHE STRING "MBufo release version")
+endif()
 set(MBUFO_REVISION "unknown" CACHE STRING "MBufo source revision")
+if(MBUFO_REVISION STREQUAL "unknown")
+  execute_process(
+    COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=8 HEAD
+    OUTPUT_VARIABLE _mbufo_revision_git
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE _mbufo_revision_rc)
+  if(_mbufo_revision_rc EQUAL 0 AND _mbufo_revision_git)
+    set(MBUFO_REVISION "${_mbufo_revision_git}" CACHE STRING "MBufo source revision" FORCE)
+  endif()
+endif()
 include_directories(${CMAKE_SOURCE_DIR})
 
 # Reuse the compiler cache whenever it is installed, as the CPU check
@@ -700,9 +726,13 @@ add_custom_target(mbufo_build_version ALL
   COMMAND ${CMAKE_COMMAND}
     -DSRC_DIR=${CMAKE_SOURCE_DIR}
     -DOUT_FILE=${CMAKE_BINARY_DIR}/generated/mbufo_build_version.hpp
+    -DMBUFO_RELEASE_VERSION=${MBUFO_RELEASE_VERSION}
     -P ${CMAKE_SOURCE_DIR}/cmake/gen_version_header.cmake
+  DEPENDS "${CMAKE_SOURCE_DIR}/version.txt"
   BYPRODUCTS ${CMAKE_BINARY_DIR}/generated/mbufo_build_version.hpp
 )
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/version.txt")
 add_dependencies(mbufo_http mbufo_build_version)
 target_include_directories(mbufo_http PUBLIC ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(mbufo_http PUBLIC mbufo_logging mbufo_core mbufo_qwen3_tts mbufo_qwen3_asr mbufo_qwen_image_21 CURL::libcurl)
