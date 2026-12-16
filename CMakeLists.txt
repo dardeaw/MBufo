@@ -114,9 +114,10 @@ set(MBUFO_FFPROBE_EXECUTABLE "ffprobe" CACHE STRING
 # -DENGINE_ENABLE_HIP / -DCMAKE_HIP_ARCHITECTURES):
 #   Strix Halo   (Ryzen AI Max, gfx1151): HIP gfx1151 where available.
 #   Strix Point  (Ryzen AI 9 HX 3xx / AI 9 3xx, gfx1150): HIP gfx1150.
-#   Kraken Point (Ryzen AI 7 350 class, gfx1103): NPU-only — the HIP
-#     kernels target gfx1150/gfx1151; the XDNA2 NPU serves both OSes.
-# Windows is always NPU-only in this port (docs/WINDOWS_NPU_PORT.md).
+#   Kraken Point (Ryzen AI 7 350 class, gfx1152): HIP gfx1152 — the HIP
+#     kernels share the gfx1150/gfx1151 RDNA3.5 code paths.
+# Windows defaults to NPU-only in this port (HIP is opt-in experimental,
+# see below and docs/WINDOWS_NPU_PORT.md).
 set(MBUFO_TARGET_CHIP "auto" CACHE STRING
   "Chip family: auto|strix-halo|strix-point|kraken-point")
 set_property(CACHE MBUFO_TARGET_CHIP PROPERTY
@@ -162,7 +163,7 @@ elseif (MBUFO_TARGET_CHIP_RESOLVED STREQUAL "kraken-point")
 else()
   set(_mbufo_default_hip_arch "gfx1151")
 endif()
-if (WIN32 OR MBUFO_TARGET_CHIP_RESOLVED STREQUAL "kraken-point")
+if (WIN32)
   set(_mbufo_default_hip "OFF")
 else()
   set(_mbufo_default_hip "ON")

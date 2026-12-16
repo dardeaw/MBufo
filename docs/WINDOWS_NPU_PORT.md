@@ -119,8 +119,9 @@ per-file forks.
 
 ## Non-goals (for now)
 
-- HIP/GPU backend on Windows (ROCm Windows targets gfx1151 only; the
-  development machine is gfx1103). Windows builds are NPU + CPU host ops.
+- Production HIP/GPU backend on Windows. An experimental opt-in exists
+  (`windows-hip` preset via TheRock, see below); the supported Windows
+  configuration remains NPU + CPU host ops.
 - Merging upstream gufo main (divergence is ~900/800 commits across the
   Oct-2026 refactor; upstream is used as reference for leaf semantics, not
   as a merge base).
@@ -152,7 +153,7 @@ load on every family (milestone 1).
 |---|---|---|---|---|
 | Strix Halo (Ryzen AI Max) | gfx1151 | XDNA2 npu5 | `linux-npu` (HIP+NPU) or `release` | `windows-npu` (NPU-only) |
 | Strix Point (Ryzen AI 9 HX) | gfx1150 | XDNA2 npu2 | `linux-npu` (auto gfx1150) | `windows-npu` (NPU-only) |
-| Kraken Point (Ryzen AI 7 350) | gfx1152 (RDNA 3.5; PCI 1002:1114) | XDNA2 npu2 | `linux-npu` (auto: HIP off) | `windows-npu` (NPU-only); experimental `windows-hip` |
+| Kraken Point (Ryzen AI 7 350) | gfx1152 (RDNA 3.5; PCI 1002:1114) | XDNA2 npu2 | `linux-npu` (auto: HIP gfx1152 + NPU) | `windows-npu` (NPU-only); experimental `windows-hip` |
 
 ### Windows
 
