@@ -54,7 +54,11 @@ std::string CurrentTimestamp() {
   const auto now = std::chrono::system_clock::now();
   const auto seconds = std::chrono::system_clock::to_time_t(now);
   std::tm calendar{};
+#if defined(_WIN32)
+  (void)localtime_s(&calendar, &seconds);
+#else
   ::localtime_r(&seconds, &calendar);
+#endif
   std::array<char, 32> buffer{};
   const auto written = std::strftime(buffer.data(), buffer.size(),
                                      "%Y-%m-%d %H:%M:%S", &calendar);
