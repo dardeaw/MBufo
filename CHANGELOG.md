@@ -19,7 +19,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 - DS41: whole-prefix VMM grant fixes the gfx1151 driver rejection of lone-segment `hipMemSetAccess`; interval/total log units were ms/token, not reads/token (labels corrected).
 
 ### ✅ Verification
-- Linux (.55, Strix Halo gfx1151): Qwen3.5-4B pp512 ~2635 / tg128 ~61 vs llama.cpp 1832/60; LFM3-VL-2B Q8_0 pp512 ~5214 / tg128 ~89 vs llama.cpp 5894/102; F16 generation coherent under bench, prompt and serve.
+- Linux (.55, Strix Halo gfx1151) and Windows (Kraken Point): generation smokes pass (F16 coherent under bench, prompt and serve); see docs/baselines for detailed measurements.
 - Windows (Kraken Point): per v0.50.0/v0.51.0 notes.
 
 
