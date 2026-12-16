@@ -20,7 +20,11 @@ std::string CurrentIso8601Utc() {
   const auto now = std::chrono::system_clock::now();
   const auto time_t_now = std::chrono::system_clock::to_time_t(now);
   std::tm tm_utc{};
+#if defined(_WIN32)
+  (void)gmtime_s(&tm_utc, &time_t_now);
+#else
   gmtime_r(&time_t_now, &tm_utc);
+#endif
 
   std::ostringstream oss;
   oss << std::put_time(&tm_utc, "%Y-%m-%dT%H:%M:%SZ");
