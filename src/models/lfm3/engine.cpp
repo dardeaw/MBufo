@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/compute/attention/flash_wmma_gqa.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/lfm3/kernels/kernels.hpp"
 #include "src/models/llama/kernels/kernels.hpp"
@@ -596,10 +597,23 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
       }
       llama::kernels::StoreKvF16(impl.vbuf, impl.kv_v[il], n, KVD, start_pos,
                                  stream);
-      kernels::AttentionF16Window(
-          impl.qbuf, impl.kv_k[il], impl.kv_v[il], impl.attn_out, n, start_pos,
-          c.num_heads, c.num_kv_heads, c.head_dim,
-          sliding ? c.sliding_window : 0u, score_scale, stream);
+      // Prefill WMMA flash (d=128, any even GQA ratio, sliding window
+      // supported); decode (n==1) and unsupported shapes keep the
+      // scalar grouped window kernel. Math: F16 QK/P with F32 online
+      // softmax - different rounding than the scalar path, standard
+      // flash tradeoff; validated by generation determinism checks.
+      const bool flashed =
+          n >= 16 &&
+          core::compute::flash_wmma_gqa::FlashWmmaPrefill(
+              impl.qbuf, impl.kv_k[il], impl.kv_v[il], nullptr, impl.attn_out,
+              n, start_pos, c.num_heads, c.num_kv_heads, c.head_dim,
+              sliding ? c.sliding_window : 0u, score_scale, stream);
+      if (!flashed) {
+        kernels::AttentionF16Window(
+            impl.qbuf, impl.kv_k[il], impl.kv_v[il], impl.attn_out, n, start_pos,
+            c.num_heads, c.num_kv_heads, c.head_dim,
+            sliding ? c.sliding_window : 0u, score_scale, stream);
+      }
       if (!fused_qkv) {
         Gemm(l.attn_gate, opnorm, impl.gatebuf, n, c.num_heads, H, impl.x16,
              stream, impl.q8_act, impl.q8_act_capacity, impl.preq,
