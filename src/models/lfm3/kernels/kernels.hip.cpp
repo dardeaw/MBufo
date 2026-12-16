@@ -272,6 +272,95 @@ __global__ void AttentionWindowKernel(
   }
 }
 
+// Grouped prefill attention: one block (4 waves) covers 4 consecutive
+// query tokens of the SAME head; KV tiles of 32 rows are staged in LDS
+// once per block instead of being re-read from global per token.
+// Per-wave state stays scalar (m/l/acc[dpl]) exactly like
+// AttentionWindowKernel; per-(token,head) math and j order identical.
+__global__ void __launch_bounds__(128) AttentionWindowGroupedKernel(
+    const float* __restrict__ q, const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache, float* __restrict__ out,
+    std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t window,
+    float score_scale) {
+  __shared__ __half s_k[32][128];
+  __shared__ __half s_v[32][128];
+  const std::uint32_t h = blockIdx.x;
+  const std::uint32_t t0 = blockIdx.y * 4u;
+  const std::uint32_t wave = threadIdx.x >> 5;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t kvh = h / (heads / kv_heads);
+  const std::uint32_t t = t0 + wave;
+  const std::uint32_t dpl = d / 32u;
+  const std::uint32_t pos = start_pos + t;
+  const std::uint32_t kv_begin = (window == 0 || pos + 1 <= window)
+                                     ? 0u : (pos + 1 - window);
+  const float* qrow = q + (static_cast<std::size_t>(t) * heads + h) * d;
+  float qf[4];
+#pragma unroll
+  for (std::uint32_t u = 0; u < dpl; ++u) qf[u] = qrow[lane * dpl + u];
+  float m = -1e30f;
+  float l = 0.0f;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  const std::uint32_t pos_max = start_pos + min(t0 + 4u, n_tokens) - 1u;
+  const std::uint32_t tile_begin = (window == 0 || pos_max + 1 <= window)
+                                       ? 0u : (pos_max + 1 - window);
+  for (std::uint32_t tile = tile_begin; tile <= pos_max; tile += 32u) {
+    const std::uint32_t tile_hi = min(tile + 32u, pos_max + 1u);
+    for (std::uint32_t flat = tid; flat < 32u * d; flat += 128u) {
+      const std::uint32_t jr = flat / d, e = flat % d;
+      const std::uint32_t j = tile + jr;
+      if (j < tile_hi) {
+        s_k[jr][e] = k_cache[(static_cast<std::size_t>(j) * kv_heads + kvh) * d + e];
+        s_v[jr][e] = v_cache[(static_cast<std::size_t>(j) * kv_heads + kvh) * d + e];
+      }
+    }
+    __syncthreads();
+    const std::uint32_t j0 = max(tile, kv_begin);
+    const std::uint32_t j1 = min(tile_hi, pos + 1u);
+    for (std::uint32_t j = j0; j < j1; ++j) {
+      const std::uint32_t jr = j - tile;
+      float dot = 0.0f;
+#pragma unroll
+      for (std::uint32_t u = 0; u < dpl; ++u)
+        dot += qf[u] * __half2float(s_k[jr][lane * dpl + u]);
+      dot += __shfl_down_sync(0xffffffffull, dot, 16);
+      dot += __shfl_down_sync(0xffffffffull, dot, 8);
+      dot += __shfl_down_sync(0xffffffffull, dot, 4);
+      dot += __shfl_down_sync(0xffffffffull, dot, 2);
+      dot += __shfl_down_sync(0xffffffffull, dot, 1);
+      const float full = __shfl_sync(0xffffffffull, dot, 0);
+      const float score = full * score_scale;
+      float m_new = m;
+      if (lane == 0) m_new = m > score ? m : score;
+      const float msh = __shfl_sync(0xffffffffull, m_new, 0);
+      const float corr = (lane == 0 && m == -1e30f) ? 0.0f : expf(m - msh);
+      const float wgt = expf(score - msh);
+#pragma unroll
+      for (std::uint32_t u = 0; u < dpl; ++u) {
+        const float vv = __half2float(s_v[jr][lane * dpl + u]);
+        if (u == 0) acc0 = acc0 * corr + wgt * vv;
+        else if (u == 1) acc1 = acc1 * corr + wgt * vv;
+        else if (u == 2) acc2 = acc2 * corr + wgt * vv;
+        else acc3 = acc3 * corr + wgt * vv;
+      }
+      m = msh;
+      if (lane == 0) l = l * corr + wgt;
+    }
+    __syncthreads();
+  }
+  if (t < n_tokens) {
+    float* orow = out + (static_cast<std::size_t>(t) * heads + h) * d;
+    const float inv = 1.0f / l;
+    const std::uint32_t e0 = lane * dpl;
+    if (dpl > 0) orow[e0 + 0] = acc0 * inv;
+    if (dpl > 1) orow[e0 + 1] = acc1 * inv;
+    if (dpl > 2) orow[e0 + 2] = acc2 * inv;
+    if (dpl > 3) orow[e0 + 3] = acc3 * inv;
+  }
+}
+
 }  // namespace
 
 void HeadRmsNorm(const float* x, const float* gamma, float* out,
@@ -331,9 +420,16 @@ void AttentionF16Window(const float* q, const __half* k_cache,
                         std::uint32_t d, std::uint32_t window,
                         float score_scale, hipStream_t stream) {
   if (n_tokens == 0) return;
+  if (d == 128u && n_tokens >= 4u) {
+    hipLaunchKernelGGL(AttentionWindowGroupedKernel,
+                       dim3(heads, (n_tokens + 3u) / 4u), dim3(128), 0,
+                       stream, q, k_cache, v_cache, out, n_tokens, start_pos,
+                       heads, kv_heads, d, window, score_scale);
+    return;
+  }
   hipLaunchKernelGGL(AttentionWindowKernel, dim3(heads, n_tokens), dim3(32), 0,
                      stream, q, k_cache, v_cache, out, n_tokens, start_pos,
-                     heads, kv_heads, d, window, score_scale);
+                       heads, kv_heads, d, window, score_scale);
 }
 
 }  // namespace mbufo::models::lfm3::kernels
