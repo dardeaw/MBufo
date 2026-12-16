@@ -285,8 +285,10 @@ std::vector<DiskCatalogEntryInfo> DiskCatalog::ListEntries(
       const auto mf_path =
           directory / ("v" + std::to_string(kDiskFormatVersion)) /
           "manifests" / info.manifest_file;
+      std::string open_error;
+      const platform::PlatformFile mf =
+          platform::OpenReadFile(mf_path, &open_error);
       std::error_code ec;
-      const platform::PlatformFile mf = platform::OpenReadFile(mf_path, &ec);
       if (platform::FileValid(mf)) {
         platform::FileInfo mf_info{};
         if (platform::Stat(mf, &mf_info, ec)) {

@@ -238,7 +238,7 @@ struct WinStatCompat {
   dev_t st_dev{};
   ino_t st_ino{};
   mode_t st_mode{};
-  nlink_t st_nlink{};
+  unsigned int st_nlink{};
   off_t st_size{};
   time_t st_atime{};
   time_t st_mtime{};
@@ -2219,18 +2219,18 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
   entries.erase(it);
   index_guard.unlock();
   try {
-    Remove(manifests.Get(), DiskFileName(retired.file_));
-    Sync(manifests.Get());
+    Remove(manifests, DiskFileName(retired.file_));
+    SyncDir(manifests);
     for (const auto& c : retired.manifest_.components) {
       for (const auto& p : c.chunks)
-        if (!Referenced(chunks.Get(), p.file))
-          Remove(chunks.Get(), DiskFileName(p.file));
+        if (!Referenced(chunks, p.file))
+          Remove(chunks, DiskFileName(p.file));
       for (auto p : {c.tail, c.private_state})
-        if (p && !Referenced(private_files.Get(), p->file))
-          Remove(private_files.Get(), DiskFileName(p->file));
+        if (p && !Referenced(private_files, p->file))
+          Remove(private_files, DiskFileName(p->file));
     }
-    Sync(chunks.Get());
-    Sync(private_files.Get());
+    SyncDir(chunks);
+    SyncDir(private_files);
     return DiskRetireResult::kRetired;
   } catch (...) {
     // Both checkpoint identities and freed payload capacity remain uncertain
