@@ -96,6 +96,11 @@ if (WIN32 AND NOT PKG_CONFIG_EXECUTABLE AND DEFINED VCPKG_INSTALLED_DIR
     PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/pkgconf/bin"
     NO_DEFAULT_PATH)
 endif()
+if (WIN32 AND NOT PKG_CONFIG_EXECUTABLE)
+  # Fall back to PATH (MinGW-w64 ships pkgconf.exe; the vcpkg pkgconf port
+  # does not build for x64-mingw-static as of 2026-12).
+  find_program(PKG_CONFIG_EXECUTABLE NAMES pkg-config pkgconf)
+endif()
 pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 set(MBUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
