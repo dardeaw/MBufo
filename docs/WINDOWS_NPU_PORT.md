@@ -116,6 +116,21 @@ per-file forks.
    **Done in progress:** the full `mbufo` executable builds and serves on
    Windows (MinGW g++ + vcpkg `x64-mingw-static`; CMake stages `hrx.dll`
    beside the exe). Remaining: release packaging (zip + tag).
+5. **Vision/OCR/embedding smoke** (NPU vision service, Windows):
+   PP-OCRv5 (`/admin/load` + `/v1/ocr`), InternVL2.5-1B
+   (`/v1/vision`), SigLIP-Base (`/v1/embeddings`, 768-d) all verified
+   end-to-end on Kraken Point (2026-12-16), via the `windows-hip` exe
+   (the HTTP text path requires HIP; NPU vision service runs in-process).
+   Fixes landed: platform-aware quant-kernel/vision-model paths,
+   `MBUFO_OPENBLAS_DLL` staging in both Windows presets, a Windows
+   BO-table cap (6 entries/submission — deferred batches flush early;
+   the 12-binding gemv4 kernels stay unloaded on Windows and decode
+   falls back to 3-binding q8_gemv), and the clang-cl OpenMP/AVX-512
+   outlined-region misalignment crash in `CpuSkinnyGemm` (now
+   `ParallelForTasks`). Text embedding (EmbeddingGemma2, HIP) also
+   verified; its kernels are `extern "C"` because Windows
+   `hipLaunchKernelGGL` name lookup disagrees with anonymous-namespace
+   mangling across host/device passes.
 
 ## Non-goals (for now)
 
