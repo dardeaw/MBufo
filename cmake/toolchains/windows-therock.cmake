@@ -21,5 +21,23 @@ endif()
 set(CMAKE_C_COMPILER "${MBUFO_CLANG_CL}")
 set(CMAKE_CXX_COMPILER "${MBUFO_CLANG_CL}")
 set(CMAKE_HIP_COMPILER "${MBUFO_CLANG_CL}")
+# CMake 4.5's MT detection keys off the registry Windows SDK version and
+# can miss mt.exe even when vcvars put Kits bin/<ver>/x64 on PATH (leaving
+# CMAKE_MT-NOTFOUND and failing vs_link_exe's manifest RC pass). Locate the
+# newest installed Kits x64 mt.exe explicitly.
+if (WIN32 AND NOT CMAKE_MT)
+  file(GLOB _mbufo_kits_bins
+    "C:/Program Files (x86)/Windows Kits/10/bin/10.0.*/x64")
+  if (_mbufo_kits_bins)
+    list(SORT _mbufo_kits_bins)
+    list(GET _mbufo_kits_bins -1 _mbufo_kits_bin)
+    if (EXISTS "${_mbufo_kits_bin}/mt.exe")
+      set(CMAKE_MT "${_mbufo_kits_bin}/mt.exe" CACHE FILEPATH
+        "Manifest tool (mt.exe)" FORCE)
+    endif()
+  endif()
+  unset(_mbufo_kits_bins)
+  unset(_mbufo_kits_bin)
+endif()
 list(APPEND CMAKE_PREFIX_PATH "${MBUFO_HIP_ROOT}")
 set(ROCM_PATH "${MBUFO_HIP_ROOT}" CACHE PATH "HIP runtime root")
