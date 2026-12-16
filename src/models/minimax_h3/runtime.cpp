@@ -10,6 +10,7 @@
 #include <sstream>
 #include <utility>
 
+#include "src/core/platform/fs.hpp"
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/sha256.hpp"
 
@@ -33,11 +34,7 @@ void SetError(std::string* error, std::string message) {
   }
 }
 
-std::string ErrnoMessage(std::string_view operation,
-                         const std::filesystem::path& path) {
-  return std::string(operation) + " " + path.string() + ": " +
-         std::strerror(errno);
-}
+
 
 const json::Value& RequireField(const json::Value& object,
                                 std::string_view key) {
@@ -103,18 +100,19 @@ Phase TensorPhase(std::string_view component, std::string_view name) {
   return Phase::kDitCore;
 }
 
-bool ReadExact(int descriptor, void* output, std::size_t bytes,
+bool ReadExact(platform::PlatformFile file, void* output, std::size_t bytes,
                std::uint64_t offset) {
   auto* destination = static_cast<std::byte*>(output);
   std::size_t completed = 0;
   while (completed < bytes) {
-    const ssize_t result =
-        pread(descriptor, destination + completed, bytes - completed,
-              static_cast<off_t>(offset + completed));
-    if (result <= 0) {
+    std::error_code ec;
+    const std::size_t result =
+        platform::ReadAt(file, offset + completed, destination + completed,
+                         bytes - completed, ec);
+    if (ec || result == 0) {
       return false;
     }
-    completed += static_cast<std::size_t>(result);
+    completed += result;
   }
   return true;
 }
@@ -144,39 +142,48 @@ struct ParsedHeader {
 
 ParsedHeader ParseSafetensorsHeader(const std::filesystem::path& path,
                                     InspectionTelemetry* telemetry) {
-  const int descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (descriptor < 0) {
-    throw json::Error(ErrnoMessage("cannot open", path));
+  std::string open_error;
+  const platform::PlatformFile descriptor =
+      platform::OpenReadFile(path, &open_error);
+  if (!platform::FileValid(descriptor)) {
+    throw json::Error("cannot open " + path.string() +
+                      (open_error.empty() ? std::string{}
+                                          : ": " + open_error));
   }
-  struct stat status{};
-  if (fstat(descriptor, &status) != 0 || status.st_size < 8) {
-    close(descriptor);
+  struct DescriptorGuard {
+    platform::PlatformFile file;
+    ~DescriptorGuard() {
+      if (platform::FileValid(file)) {
+        platform::CloseFile(file);
+      }
+    }
+  } guard{descriptor};
+  platform::FileInfo status{};
+  std::error_code stat_ec;
+  if (!platform::Stat(descriptor, &status, stat_ec) || !status.regular ||
+      status.size < 8) {
     throw json::Error("invalid safetensors file " + path.string());
   }
   std::array<std::byte, 8> encoded_length{};
   if (!ReadExact(descriptor, encoded_length.data(), encoded_length.size(), 0)) {
-    close(descriptor);
     throw json::Error("cannot read safetensors length " + path.string());
   }
   const std::uint64_t header_bytes = DecodeLittleEndian64(encoded_length);
   if (header_bytes == 0 || header_bytes > kMaximumHeaderBytes ||
-      header_bytes > static_cast<std::uint64_t>(status.st_size) - 8U) {
-    close(descriptor);
+      header_bytes > status.size - 8U) {
     throw json::Error("invalid safetensors header length " + path.string());
   }
   std::string header(static_cast<std::size_t>(header_bytes), '\0');
   if (!ReadExact(descriptor, header.data(), header.size(), 8)) {
-    close(descriptor);
     throw json::Error("cannot read safetensors header " + path.string());
   }
-  close(descriptor);
   telemetry->safetensors_header_bytes_read += 8U + header_bytes;
 
   const json::Value root = json::Parse(header);
   const auto& object = root.AsObject();
   ParsedHeader parsed;
   parsed.payload_offset = 8U + header_bytes;
-  parsed.file_bytes = static_cast<std::uint64_t>(status.st_size);
+  parsed.file_bytes = status.size;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
   for (const auto& [name, value] : object) {
     if (name == "__metadata__") {
@@ -276,11 +283,10 @@ struct FileInterval {
 
 std::vector<FileInterval> BuildIntervals(
     std::span<const TensorDescriptor* const> tensors) {
-  const long page_size_long = sysconf(_SC_PAGESIZE);
-  if (page_size_long <= 0) {
+  const std::uint64_t page_size = platform::SystemPageSize();
+  if (page_size == 0) {
     throw std::runtime_error("cannot determine host page size");
   }
-  const std::uint64_t page_size = static_cast<std::uint64_t>(page_size_long);
   std::vector<FileInterval> intervals;
   intervals.reserve(tensors.size());
   for (const TensorDescriptor* tensor : tensors) {

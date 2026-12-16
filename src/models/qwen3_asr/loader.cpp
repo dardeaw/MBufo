@@ -13,6 +13,9 @@
 
 #include "src/core/json.hpp"
 #include "src/core/platform/mapped_file.hpp"
+#if !defined(_WIN32)
+#include <sys/mman.h>  // madvise(MADV_DONTNEED) in ReleaseHostPages below.
+#endif
 
 namespace mbufo::models::qwen3_asr {
 namespace {
@@ -148,7 +151,7 @@ bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
 }  // namespace
 
 void LoadResult::ReleaseHostPages() const noexcept {
-  const auto page_bytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+  const auto page_bytes = platform::SystemPageSize();
   if (page_bytes == 0)
     return;
   for (const auto& region : mapped_regions) {
@@ -157,7 +160,14 @@ void LoadResult::ReleaseHostPages() const noexcept {
     const auto end = base + region.size;
     if (end <= begin)
       continue;
+#if defined(_WIN32)
+    // No page-eviction primitive for file mappings on Windows; pages stay
+    // resident until the mapping is released. Acceptable there.
+    (void)begin;
+    (void)end;
+#else
     (void)madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+#endif
   }
 }
 
@@ -166,10 +176,9 @@ std::vector<MappedRegion> LoadResult::RegionsFor(
   std::vector<MappedRegion> result;
   if (!store)
     return result;
-  const auto system_page_bytes = sysconf(_SC_PAGESIZE);
-  if (system_page_bytes <= 0 || system_page_bytes % 16 != 0)
+  const auto page_bytes = platform::SystemPageSize();
+  if (page_bytes == 0 || page_bytes % 16 != 0)
     throw std::runtime_error("ASR cannot determine mapped weight alignment");
-  const auto page_bytes = static_cast<std::size_t>(system_page_bytes);
   for (const auto& region : mapped_regions) {
     std::size_t begin = region.size, end = 0;
     const auto base = reinterpret_cast<std::uintptr_t>(region.data);
