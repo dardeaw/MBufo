@@ -60,6 +60,7 @@
 | **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | 图执行器 + NPU Q8 解码器 | `POST /v1/vision` | ✅ 已上线（`internvl2.5-1b-npu`；可于 `/admin` 加载，并提供 MCP `mbufo_vision`） |
 | **Qwen3-VL-2B** | ViT + 2B LM | 图执行器 + NPU Q8 解码器 | `POST /v1/vision` | ✅ 已上线（`qwen3-vl-2b-npu`；可于 `/admin` 加载，并提供 MCP `mbufo_vision`） |
 | **Qwen3.5-4B** | 24L ViT + hybrid 4B LM | Graph runner + NPU Q4NX decoder | `POST /v1/vision` | ✅ Served（`qwen3.5-4b-npu`；admin-loadable） |
+| **Qwen3.5-2B** | 24L ViT + hybrid 2B LM | Graph runner + NPU Q8 decoder | `POST /v1/vision` | ✅ 已上线（`qwen3.5-2b-npu`；admin-loadable） |
 | **Qwen3.5-4B Claude-4.6-Opus Distilled v2** | 24L ViT + hybrid 4B LM（推理蒸馏） | Graph runner（原厂 vision bundle）+ NPU Q4NX decoder | `POST /v1/vision` | ✅ 已上线（`qwen3.5-4b-opus-distilled-npu`；admin-loadable） |
 | **LFM3-VL-2B** | conv/attn ViT + LFM3 2B LM | Host FP32 vision + NPU Q4NX decoder；GPU HIP GGUF（text + mmproj；Q8_0 约 4933 pp / 85 tg tok/s） | `POST /v1/vision`；GPU OpenAI chat | ✅ Served（`lfm3-vl-2b-npu`；admin-loadable）／GPU `serve llm --mmproj` |
 | **SigLIP base / so400m** | 视觉塔 | 图执行器，NPU 注意力 | `POST /v1/embeddings` | ✅ 已上线（`siglip-base-npu`、`siglip-so400m-npu`；图像向量嵌入 + MCP `mbufo_embed`） |

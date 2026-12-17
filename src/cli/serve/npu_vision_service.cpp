@@ -27,6 +27,7 @@
 #include "src/core/compute/npu/engine/npu_paddle_graph.hpp"
 #include "src/core/compute/npu/engine/npu_ppocr.hpp"
 #include "src/core/compute/npu/engine/npu_vlm_lm.hpp"
+#include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_servable.hpp"
@@ -74,6 +75,9 @@ struct ModelSpec {
   std::size_t resident_mib;
   std::string note;
   int image_size{448};
+  /// LM hidden width for kQwen35 (0 = 2560, the 4B default). Distinguishes
+  /// Qwen3.5-2B (2048) from Qwen3.5-4B (2560) sharing the same kind.
+  std::size_t hidden{0};
 };
 
 std::string HomeDir() {
@@ -186,6 +190,19 @@ std::vector<ModelSpec> BuildSpecs() {
           "hybrid LM Q4NX NPU); base Qwen/Qwen3.5-4B, vision tower "
           "unchanged from the stock checkpoint",
           448,
+      },
+      {
+          "qwen3.5-2b-npu",
+          "Qwen3.5-2B (ViT + hybrid GDN LM, NPU)",
+          "vision",
+          "VISION",
+          ModelSpec::Kind::kQwen35,
+          vr + "/qwen3.5-2b",
+          gr + "/qwen35_2b",
+          3800,
+          "Qwen3.5 2B multimodal VLM (448px ViT + Qwen3.5 hybrid LM Q8 NPU)",
+          448,
+          2048,
       },
       {
           "lfm3-vl-2b-npu",
@@ -819,7 +836,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.embed_name = "language_model.model.embed_tokens.weight";
       cfg.head_name = "";
       cfg.vocab = 151860;
-      cfg.mode = npu::NpuQuantMode::kQ8Bfp16;
+      cfg.mode = npu::NpuQuantMode::kQ4Q4nx;
       cfg.eos = {151645, 151643};
     } else if (spec.kind == ModelSpec::Kind::kInternVl) {
       cfg.core.layers_prefix = "language_model.model.layers";
@@ -860,13 +877,14 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.mode = npu::NpuQuantMode::kQ8Bfp16;
       cfg.eos = {151645, 151643};
     } else if (spec.kind == ModelSpec::Kind::kQwen35) {
+      const bool is2b = spec.hidden == 2048;
       cfg.core.layers_prefix = "model.language_model.layers";
       cfg.core.norm_key = "model.language_model.norm.weight";
-      cfg.core.layers = 32;
-      cfg.core.hidden = 2560;
-      cfg.core.inter = 9216;
-      cfg.core.n_heads = 16;
-      cfg.core.n_kv_heads = 4;
+      cfg.core.layers = is2b ? 24 : 32;
+      cfg.core.hidden = is2b ? 2048 : 2560;
+      cfg.core.inter = is2b ? 6144 : 9216;
+      cfg.core.n_heads = is2b ? 8 : 16;
+      cfg.core.n_kv_heads = is2b ? 2 : 4;
       cfg.core.head_dim = 256;
       cfg.core.rms_eps = 1e-6F;
       cfg.core.rope_theta = 10000000.0F;
@@ -886,7 +904,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
           "full_attention",   "linear_attention", "linear_attention",
           "linear_attention", "full_attention"};
       cfg.core.gdn_num_k_heads = 16;
-      cfg.core.gdn_num_v_heads = 32;
+      cfg.core.gdn_num_v_heads = is2b ? 16 : 32;
       cfg.core.gdn_key_dim = 128;
       cfg.core.gdn_val_dim = 128;
       cfg.core.gdn_conv_kernel = 4;
@@ -896,7 +914,9 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.embed_name = "model.language_model.embed_tokens.weight";
       cfg.head_name = "";
       cfg.vocab = 248320;
-      cfg.mode = npu::NpuQuantMode::kQ4Q4nx;
+      // Q8 (bfp16ebs8) has a real M<=16 GEMV path (q8_gemv4_kv); Q4NX does
+      // not (falls to the 64-row stock kernel, ~2.4 tok/s decode measured).
+      cfg.mode = npu::NpuQuantMode::kQ8Bfp16;
       cfg.eos = {248044, 248046};
     } else if (spec.kind == ModelSpec::Kind::kLfm3Vl) {
       cfg.core.layers_prefix = "model.language_model.layers";
@@ -1701,7 +1721,9 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
           ? 1024
           : (inst.spec.kind == ModelSpec::Kind::kInternVl
                  ? 896
-                 : (inst.spec.kind == ModelSpec::Kind::kQwen35 ? 2560 : 2048));
+                 : (inst.spec.kind == ModelSpec::Kind::kQwen35
+                 ? (inst.spec.hidden != 0 ? inst.spec.hidden : 2560)
+                 : 2048));
   if (vis_out[0].data.size() < img_tok_count * H) {
     if (error != nullptr)
       *error = "vision output size mismatch";
@@ -1744,8 +1766,31 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
 
   std::vector<std::uint32_t> gen_ids;
   eng::VlmLmStats st;
+  static const bool prof_on = std::getenv("MBUFO_VISION_PROF") != nullptr;
+  if (prof_on) {
+    std::memset(core::npu::qwen3_detail::g_prof2, 0, sizeof(core::npu::qwen3_detail::g_prof2));
+    std::memset(core::npu::qwen3_detail::g_prof, 0, sizeof(core::npu::qwen3_detail::g_prof));
+    if (quant_engine != nullptr) quant_engine->ResetStats();
+
+  }
   if (!inst.vlm_lm->Generate(prompt_rows, T, cap_new, &gen_ids, &st, error)) {
     return false;
+  }
+  if (prof_on) {
+    using namespace core::npu::qwen3_detail;
+    static const char* nm[] = {"reads+resid", "in-norm", "qkv-gemm", "qknorm+rope", "attention", "o-gemm+kvcopy",
+                               "resid+post-norm", "gateup-gemm", "silu*up", "down-gemm", "kv-commit"};
+    for (int r = 0; r < 2; ++r) {
+      std::fprintf(stderr, "[vision-prof] %s (%.0f calls, %zu new):", r == 0 ? "decode" : "prefill", g_prof2[r][11], gen_ids.size());
+      for (int k = 0; k < 11; ++k) std::fprintf(stderr, " %s %.0f", nm[k], g_prof2[r][k]);
+      std::fprintf(stderr, "\n");
+    }
+    std::fprintf(stderr, "[vision-prof] run_layers %.0f linear %.0f head %.0f reads %.0f | prefill %.0fms decode %.0fms npu %.0fms\n",
+                 g_prof[0], g_prof[1], g_prof[2], g_prof[3], st.prefill_ms, st.decode_ms, st.npu_ms);
+    const auto& gs = quant_engine->stats();
+    std::fprintf(stderr, "[vision-prof] gemm calls=%llu wall=%.0f npu=%.0f host=%.0f (%.0f%% host)\n",
+                 (unsigned long long)gs.calls, gs.wall_ms, gs.npu_ms, gs.host_ms(),
+                 100.0 * gs.host_ms() / std::max(gs.wall_ms, 1e-9));
   }
 
   *reply_text = inst.tokenizer.Decode(gen_ids);

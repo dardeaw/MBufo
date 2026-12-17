@@ -71,7 +71,10 @@ HrxSession::HrxSession(hrx::device dev, int index)
       index_(index) {
   const char* m = std::getenv("MBUFO_NPU_MACRO");
   const char* mf = std::getenv("MBUFO_NPU_MACRO_FFN");
-  macro_on_ = (m != nullptr && m[0] == '1') || (mf != nullptr && mf[0] == '1');
+  // Macro streams merge consecutive same-xclbin dispatches into one firmware
+  // submission (FLM-style whole-sequence issue). On by default; set
+  // MBUFO_NPU_MACRO=0 to fall back to per-step recording.
+  macro_on_ = !((m != nullptr && m[0] == '0') || (mf != nullptr && mf[0] == '0'));
   if (const char* tr = std::getenv("MBUFO_NPU_MACRO_TRACE")) macro_trace_ = tr[0] == '1';
   if (const char* sl = std::getenv("MBUFO_NPU_MACRO_SLOTS"))
     macro_slots_ = std::max<std::size_t>(4, static_cast<std::size_t>(std::atoi(sl)));

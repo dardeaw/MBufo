@@ -27,7 +27,8 @@ bool CpuBaselineOn() {
   return on;
 }
 thread_local bool g_cpu_pack_scope = false;  // CpuPackScope (Stage 66)
-bool CpuPackOn() { return CpuBaselineOn() || g_cpu_pack_scope; }
+thread_local bool g_cpu_decode_copy = false;  // CpuPackScope(decode_copy=true)
+bool CpuPackOn() { return CpuBaselineOn() || g_cpu_pack_scope || g_cpu_decode_copy; }
 using SgemmFn = void (*)(int, int, int, int, int, int, float, const float*, int,
                          const float*, int, float, float*, int);
 // Runtime library loading (dlopen on POSIX, LoadLibrary on Windows); the
@@ -341,11 +342,17 @@ void DequantTileQ4Q4nxToFloatKN(const std::uint8_t* in_2560,
 }
 
 bool CpuPackRequested() { return CpuPackOn(); }
-CpuPackScope::CpuPackScope(bool on) : prev_(g_cpu_pack_scope) {
+CpuPackScope::CpuPackScope(bool on, bool decode_copy)
+    : prev_(g_cpu_pack_scope), prev_decode_copy_(g_cpu_decode_copy) {
   if (on)
     g_cpu_pack_scope = true;
+  if (decode_copy)
+    g_cpu_decode_copy = true;
 }
-CpuPackScope::~CpuPackScope() { g_cpu_pack_scope = prev_; }
+CpuPackScope::~CpuPackScope() {
+  g_cpu_pack_scope = prev_;
+  g_cpu_decode_copy = prev_decode_copy_;
+}
 
 NpuQuantGemmEngine::NpuQuantGemmEngine() = default;
 NpuQuantGemmEngine::~NpuQuantGemmEngine() {
@@ -924,7 +931,7 @@ bool NpuQuantGemmEngine::PackMatrixKN(const float* w_kn, std::size_t K,
   }
   out->K = K;
   out->N = N;
-  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
+  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !g_cpu_decode_copy && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
     out->Kp = K;  // CpuPackScope: host-only matrix, nothing is scheduled on the NPU
     out->Np = N;
     out->blocks.clear();
@@ -1022,7 +1029,7 @@ bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
     out->cpu_w_nk = std::make_shared<std::vector<float>>(w_nk, w_nk + N * K);
   out->K = K;
   out->N = N;
-  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
+  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !g_cpu_decode_copy && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
     out->Kp = K;  // CpuPackScope: host-only matrix, nothing is scheduled on the NPU
     out->Np = N;
     out->blocks.clear();
@@ -1101,7 +1108,7 @@ bool NpuQuantGemmEngine::PackMatrixBf16NK(
   }
   out->K = K;
   out->N = N;
-  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
+  if (out->cpu_w_nk != nullptr && g_cpu_pack_scope && !g_cpu_decode_copy && !std::getenv("MBUFO_DBG_KEEP_BLOCKS") && CpuSgemmFn() != nullptr) {
     out->Kp = K;  // CpuPackScope: host-only matrix, nothing is scheduled on the NPU
     out->Np = N;
     out->blocks.clear();
@@ -1299,7 +1306,12 @@ bool NpuQuantGemmEngine::BuildGemvChunks(const QuantWeightMatrix& W, std::string
 int NpuQuantGemmEngine::GemvKv(const float* A, std::size_t M, const QuantWeightMatrix& W, float* C,
                                double* npu_ms_accum, std::string* error) {
   const std::size_t K = W.K, N = W.N;
-  if (W.Kp == 0 || W.Np == 0 || W.Kp % 1024 != 0 || W.Np % 1024 != 0 || W.cpu_w_nk != nullptr)
+  // Note: W.cpu_w_nk (exact fp32 host copy) may coexist with NPU blocks when
+  // the matrix was packed under a CpuPackScope (decode_copy / baseline
+  // byproduct). It must not veto the Q8 GEMV: Gemm() above already routed
+  // Q4NX/host-only cases to the host, so reaching here with mode==Q8 means
+  // the NPU blocks are the intended path and the host copy is incidental.
+  if (W.Kp == 0 || W.Np == 0 || W.Kp % 1024 != 0 || W.Np % 1024 != 0)
     return 0;
   const std::size_t kbs = W.Kp / 1024, nbs = W.Np / 1024;
   if (W.blocks.size() != kbs * nbs || kbs > kMaxK1024Slices)
@@ -1360,8 +1372,77 @@ int NpuQuantGemmEngine::GemvKv(const float* A, std::size_t M, const QuantWeightM
   for (std::size_t ci = 0; ci < chunks.size(); ++ci)
     for (std::size_t nb = 0; nb < nbs; ++nb)
       items.push_back({ci, nb});
-  const std::size_t window = gv_c_.size() / 4 * 4;
-  for (std::size_t w0 = 0; w0 < items.size(); w0 += window) {
+  const std::size_t window = 48;  // kBatch1024*2; banks are kPipe x window in gv_c_
+  // Deferred stream for the whole matrix: RunKernelChain only records, the
+  // per-window FlushPending above submits+waits. This lets the host prepare
+  // the next window's steps while the device runs the current one, instead
+  // of a full round trip per window.
+  struct GvDeferGuard {
+    HrxSession* s; bool prev;
+    ~GvDeferGuard() { std::string e; (void)s->FlushPending(&e); s->SetDeferred(prev); }
+  } gv_guard{session_.get(), session_->deferred()};
+  session_->SetDeferred(true);
+  // Pipeline: submit kPipe windows before waiting+accumulating the oldest.
+  // gv_c_ slots are split into kPipe banks of `window` entries; window w
+  // uses bank (w % kPipe), so its results stay valid until accumulated.
+  constexpr std::size_t kPipe = 4;
+  struct PendWin { std::size_t w0, w1, slot_base; };
+  std::vector<PendWin> pend;
+  auto accumulate_window = [&](const PendWin& pw) -> bool {
+    const std::size_t w0 = pw.w0, w1 = pw.w1, slot_base = pw.slot_base;
+    if (M == 1) {
+      struct AccItem { const std::uint16_t* src; std::size_t n0, n_valid; };
+      std::vector<AccItem> acc;
+      acc.reserve(w1 - w0);
+      for (std::size_t i = w0; i < w1; ++i) {
+        const std::size_t n0 = items[i].nb * 1024;
+        const std::size_t n_valid = std::min<std::size_t>(1024, N - n0);
+        gv_c_[slot_base + (i - w0)]->invalidate();
+        acc.push_back({gv_c_[slot_base + (i - w0)]->map<const std::uint16_t*>(), n0, n_valid});
+      }
+      const std::size_t nthreads =
+          std::min<std::size_t>(acc.size(), static_cast<std::size_t>(HostThreads()));
+      if (nthreads > 1) {
+        ::mbufo::quant::ParallelForTasks(
+            nthreads,
+            [&](std::size_t tid) {
+              const std::size_t chunk_n = (N + nthreads - 1) / nthreads;
+              const std::size_t lo = tid * chunk_n;
+              const std::size_t hi = std::min(N, lo + chunk_n);
+              if (lo >= hi) return;
+              for (const auto& a : acc) {
+                const std::size_t s0 = std::max(lo, a.n0);
+                const std::size_t s1 = std::min(hi, a.n0 + a.n_valid);
+                if (s0 >= s1) continue;
+                const std::uint16_t* src = a.src + (s0 - a.n0);
+                for (std::size_t n = s0; n < s1; ++n)
+                  C[n] += Bf16BitsToFloat(src[n - s0]);
+              }
+            },
+            (unsigned)nthreads);
+      } else {
+        for (const auto& a : acc)
+          for (std::size_t n = 0; n < a.n_valid; ++n)
+            C[a.n0 + n] += Bf16BitsToFloat(a.src[n]);
+      }
+      return true;
+    }
+    for (std::size_t i = w0; i < w1; ++i) {
+      const std::size_t n0 = items[i].nb * 1024, n_valid = std::min<std::size_t>(1024, N - n0);
+      gv_c_[slot_base + (i - w0)]->invalidate();
+      const auto* src = gv_c_[slot_base + (i - w0)]->map<const std::uint16_t*>();
+      for (std::size_t r = 0; r < M; ++r) {
+        float* dst = C + r * N + n0;
+        const std::uint16_t* row = src + r * 1024;
+        for (std::size_t n = 0; n < n_valid; ++n)
+          dst[n] += Bf16BitsToFloat(row[n]);
+      }
+    }
+    return true;
+  };
+  std::size_t win_idx = 0;
+  for (std::size_t w0 = 0; w0 < items.size(); w0 += window, ++win_idx) {
+    const std::size_t slot_base = (win_idx % kPipe) * window;
     const std::size_t w1 = std::min(items.size(), w0 + window);
     std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
     for (std::size_t i = w0; i < w1;) {
@@ -1370,15 +1451,15 @@ int NpuQuantGemmEngine::GemvKv(const float* A, std::size_t M, const QuantWeightM
       std::size_t j = i;
       while (j < w1 && ga.size() < 4 && chunks[items[j].ci].s == s) {
         const Item& it = items[j];
-        if (!gv_c_[j - w0]) {
-          gv_c_[j - w0] = session_->AllocBo(16u * 1024u * sizeof(std::uint16_t), error);
-          if (!gv_c_[j - w0])
+        if (!gv_c_[slot_base + (j - w0)]) {
+          gv_c_[slot_base + (j - w0)] = session_->AllocBo(16u * 1024u * sizeof(std::uint16_t), error);
+          if (!gv_c_[slot_base + (j - w0)])
             return -1;
         }
         ga.push_back(gv_a_[it.ci].get());
         gb.push_back(s >= 2 ? static_cast<const hrx::bo*>(chunks[it.ci].regions[it.nb].get())
                             : grid[chunks[it.ci].kb0 * nbs + it.nb]->device());
-        gc.push_back(gv_c_[j - w0].get());
+        gc.push_back(gv_c_[slot_base + (j - w0)].get());
         ++j;
       }
       const std::size_t n_real = ga.size();
@@ -1394,24 +1475,83 @@ int NpuQuantGemmEngine::GemvKv(const float* A, std::size_t M, const QuantWeightM
       steps.push_back({"q8_gemv4_kv_k" + std::to_string(s) + "_nb" + std::to_string(n_real), std::move(args)});
       i = j;
     }
-    const auto t0 = std::chrono::steady_clock::now();
     if (!session_->RunKernelChain(steps, error))
       return -1;
-    if (npu_ms_accum != nullptr)
-      *npu_ms_accum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    for (std::size_t i = w0; i < w1; ++i) {
-      const std::size_t n0 = items[i].nb * 1024, n_valid = std::min<std::size_t>(1024, N - n0);
-      gv_c_[i - w0]->invalidate();
-      const auto* src = gv_c_[i - w0]->map<const std::uint16_t*>();
-      for (std::size_t r = 0; r < M; ++r) {
-        float* dst = C + r * N + n0;
-        const std::uint16_t* row = src + r * 1024;
-        for (std::size_t n = 0; n < n_valid; ++n)
-          dst[n] += Bf16BitsToFloat(row[n]);
-      }
+    pend.push_back({w0, w1, slot_base});
+    if (pend.size() >= kPipe) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool flush_ok = session_->FlushPending(error);
+      if (npu_ms_accum != nullptr)
+        *npu_ms_accum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (!flush_ok)
+        return -1;
+      for (const auto& pw : pend)
+        if (!accumulate_window(pw))
+          return -1;
+      pend.clear();
     }
   }
+  if (!pend.empty()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool flush_ok = session_->FlushPending(error);
+    if (npu_ms_accum != nullptr)
+      *npu_ms_accum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!flush_ok)
+      return -1;
+    for (const auto& pw : pend)
+      if (!accumulate_window(pw))
+        return -1;
+    pend.clear();
+  }
   return 1;
+}
+
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx512f,avx512bf16"))) static void F32ToBf16RowAvx512(
+    const float* __restrict src, std::uint16_t* __restrict dst, std::size_t n) {
+  std::size_t i = 0;
+  for (; i + 16u <= n; i += 16u) {
+    __m512 vf = _mm512_loadu_ps(src + i);
+    __m256bh vb = _mm512_cvtneps_pbh(vf);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), (__m256i)vb);
+  }
+  for (; i < n; ++i) dst[i] = FloatToBf16Rne(src[i]);
+}
+
+__attribute__((target("avx512f"))) static void AccumBf16RowAvx512(
+    const std::uint16_t* __restrict src, float* __restrict dst, std::size_t n) {
+  std::size_t i = 0;
+  for (; i + 16u <= n; i += 16u) {
+    __m256i vh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    __m512i vi = _mm512_slli_epi32(_mm512_cvtepu16_epi32(vh), 16);
+    __m512 vd = _mm512_loadu_ps(dst + i);
+    _mm512_storeu_ps(dst + i, _mm512_add_ps(vd, _mm512_castsi512_ps(vi)));
+  }
+  for (; i < n; ++i) dst[i] += Bf16BitsToFloat(src[i]);
+}
+#endif
+
+static inline void F32ToBf16RowFast(const float* src, std::uint16_t* dst, std::size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+  static const bool has_bf16 = __builtin_cpu_supports("avx512bf16");
+  if (has_bf16) {
+    F32ToBf16RowAvx512(src, dst, n);
+    return;
+  }
+#endif
+  for (std::size_t i = 0; i < n; ++i) dst[i] = FloatToBf16Rne(src[i]);
+}
+
+static inline void AccumBf16RowFast(const std::uint16_t* src, float* dst, std::size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+  static const bool has_f = __builtin_cpu_supports("avx512f");
+  if (has_f) {
+    AccumBf16RowAvx512(src, dst, n);
+    return;
+  }
+#endif
+  for (std::size_t i = 0; i < n; ++i) dst[i] += Bf16BitsToFloat(src[i]);
 }
 
 bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
@@ -1429,7 +1569,17 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     return false;
   }
 
-  if (W.cpu_w_nk != nullptr && CpuSgemmFn() != nullptr) {
+  // Heterogeneous routing (Q4NX decode only): a Q4NX matrix carrying both
+  // NPU blocks and an exact fp32 host copy (CpuPackScope decode_copy) runs
+  // prefill (M>16) on the NPU and single-token decode (M<=16) on the host
+  // skinny GEMV, because Q4NX has no M<=16 GEMV kernel. Q8 matrices always
+  // take the NPU path (q8_gemv4_kv below); the host copy on a Q8 matrix is
+  // only a byproduct of CpuPackOn() during packing and must not divert
+  // decode. Host-only packs (blocks dropped) and the process-wide CPU
+  // baseline run on the CPU regardless of mode.
+  if (W.cpu_w_nk != nullptr && CpuSgemmFn() != nullptr &&
+      (W.blocks.empty() || CpuBaselineOn() ||
+       (M <= 16 && W.mode == NpuQuantMode::kQ4Q4nx))) {
     const std::size_t Kc = W.K, Nc = W.N;
     const auto cpu_t0 = std::chrono::steady_clock::now();
     struct CpuTimer {
@@ -1607,14 +1757,17 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         // Columns at or beyond the logical K are padding: zero activations.
         const std::size_t k_valid = k0 < K ? std::min(dim, K - k0) : 0;
         auto* a_dst = a_bo[ks]->map<std::uint16_t*>();
-        std::memset(a_dst, 0, rows * dim * sizeof(std::uint16_t));
+        if (m_valid < rows) {
+          std::memset(a_dst + m_valid * dim, 0, (rows - m_valid) * dim * sizeof(std::uint16_t));
+        }
 #pragma omp parallel for schedule(static) \
     num_threads(HostThreads()) if (m_valid >= 16)
         for (std::size_t r = 0; r < m_valid; ++r) {
           const float* a_src = A + (u.m0 + r) * K + k0;
           std::uint16_t* a_row = a_dst + r * dim;
-          for (std::size_t k = 0; k < k_valid; ++k) {
-            a_row[k] = FloatToBf16Rne(a_src[k]);
+          F32ToBf16RowFast(a_src, a_row, k_valid);
+          if (k_valid < dim) {
+            std::memset(a_row + k_valid, 0, (dim - k_valid) * sizeof(std::uint16_t));
           }
         }
         a_bo[ks]->flush();
@@ -1721,9 +1874,7 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         for (std::size_t i = 0; i < u.b_cnt; ++i) {
           float* c_dst = C + (u.m0 + r) * N + blks[u.b0 + i]->n0;
           const std::uint16_t* c_row = c_src[i] + r * dim;
-          for (std::size_t n = 0; n < n_valid[i]; ++n) {
-            c_dst[n] += Bf16BitsToFloat(c_row[n]);
-          }
+          AccumBf16RowFast(c_row, c_dst, n_valid[i]);
         }
       }
     };

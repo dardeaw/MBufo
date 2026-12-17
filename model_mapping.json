@@ -1281,7 +1281,9 @@
    "huggingface": {
     "repo": "unsloth/Qwen3.5-4B-GGUF",
     "repos": [
-     "unsloth/Qwen3.5-4B-GGUF"
+     "unsloth/Qwen3.5-4B-GGUF",
+     "Jackrong/Qwen3.5-4B-Claude-4.6-Opus-Reasoning-Distilled-v2-GGUF",
+     "unsloth/Qwen3.5-2B-GGUF"
     ],
     "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF",
     "is_search_url": false
@@ -1327,63 +1329,6 @@
    ],
    "status": "experimental",
    "default_subdir": "qwen3.5-4b",
-   "native_context": 262144,
-   "mmproj": {
-    "file": "mmproj-BF16.gguf"
-   },
-   "draft": null
-  },
-  {
-   "id": "qwen3.5-4b-claude-opus-distilled",
-   "name": "Qwen3.5-4B Claude-4.6-Opus Reasoning Distilled v2",
-   "task": "chat",
-   "params": "4B dense hybrid (reasoning-distilled)",
-   "engine": "qwen",
-   "format": "gguf",
-   "match": {
-    "gguf_arch": [
-     "qwen35"
-    ],
-    "filename_patterns": [
-     "*Qwen3.5-4B.Claude*",
-     "*Qwen3.5-4B.Q4_K_M*"
-    ]
-   },
-   "huggingface": {
-    "repo": "Jackrong/Qwen3.5-4B-Claude-4.6-Opus-Reasoning-Distilled-v2-GGUF",
-    "repos": [
-     "Jackrong/Qwen3.5-4B-Claude-4.6-Opus-Reasoning-Distilled-v2-GGUF"
-    ],
-    "url": "https://huggingface.co/Jackrong/Qwen3.5-4B-Claude-4.6-Opus-Reasoning-Distilled-v2-GGUF",
-    "is_search_url": false
-   },
-   "quant_formats": {
-    "dense_attention": [
-     "BF16",
-     "Q8_0",
-     "Q6_K",
-     "Q5_K_M",
-     "Q4_K_M"
-    ],
-    "routed_experts": [],
-    "recommended": "Q4_K_M"
-   },
-   "supported_backends": [
-    "gpu_hip",
-    "npu"
-   ],
-   "recommended_backend": "npu",
-   "speculative": [],
-   "kv_cache": [
-    "q8",
-    "f16"
-   ],
-   "http_routes": [
-    "/v1/chat/completions",
-    "/v1/messages"
-   ],
-   "status": "experimental",
-   "default_subdir": "qwen3.5-4b-distilled",
    "native_context": 262144,
    "mmproj": {
     "file": "mmproj-BF16.gguf"

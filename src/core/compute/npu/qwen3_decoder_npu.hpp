@@ -28,7 +28,10 @@
 #include "src/core/compute/kv_cache/gqa_kv_cache.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/compute/npu/npu_lm_head.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
+#include "src/core/compute/npu/npu_decode_layer.hpp"
+#include "src/core/compute/npu/npu_prefill_layer.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
 namespace mbufo::core::npu {
@@ -121,6 +124,282 @@ inline float SiluLocal(float x) noexcept {
 /// this function takes the already-convolved rows to keep the recurrence
 /// loop here. Output RMSNorm (gated, silu(z)) then out_proj are the
 /// caller's, on `out` [T, gate_dim] pre-projection.
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx512f,fma"))) inline void GdnHeadStep128Avx512(
+    const float* __restrict q_h, const float* __restrict k_h,
+    const float* __restrict v_h, float decay, float beta, float q_scale,
+    float inv_k, float* __restrict s_mat, float* __restrict o_h) {
+  const __m512 v_decay = _mm512_set1_ps(decay);
+  const __m512 v_invk = _mm512_set1_ps(inv_k);
+  const __m512 v_qsc = _mm512_set1_ps(q_scale);
+  __m512 kh[8], qh[8];
+  for (int i = 0; i < 8; ++i) {
+    kh[i] = _mm512_mul_ps(_mm512_loadu_ps(k_h + i * 16), v_invk);
+    qh[i] = _mm512_mul_ps(_mm512_loadu_ps(q_h + i * 16), v_qsc);
+  }
+  for (int j = 0; j < 128; ++j) {
+    float* __restrict sr = s_mat + j * 128;
+    __m512 sv[8];
+    __m512 acc_u = _mm512_setzero_ps();
+    for (int i = 0; i < 8; ++i) {
+      sv[i] = _mm512_mul_ps(_mm512_loadu_ps(sr + i * 16), v_decay);
+      acc_u = _mm512_fmadd_ps(sv[i], kh[i], acc_u);
+    }
+    const float u = _mm512_reduce_add_ps(acc_u);
+    const float d = (v_h[j] - u) * beta;
+    const __m512 vd = _mm512_set1_ps(d);
+    __m512 acc_o = _mm512_setzero_ps();
+    for (int i = 0; i < 8; ++i) {
+      sv[i] = _mm512_fmadd_ps(vd, kh[i], sv[i]);
+      _mm512_storeu_ps(sr + i * 16, sv[i]);
+      acc_o = _mm512_fmadd_ps(sv[i], qh[i], acc_o);
+    }
+    o_h[j] = _mm512_reduce_add_ps(acc_o);
+  }
+}
+
+// Register-resident multi-step GDN recurrence for Prefill (T > 1):
+// Each 2 rows of s_mat (16 ZMM registers) stay in CPU registers across all T tokens!
+__attribute__((target("avx512f,fma"))) inline void GdnHeadPrefill128Avx512(
+    std::size_t T, const float* __restrict k_hat_all,
+    const float* __restrict q_hat_all, const float* __restrict v_all,
+    const float* __restrict decays, const float* __restrict betas,
+    float* __restrict s_mat, float* __restrict out_h, std::size_t v_dim) {
+  for (int j = 0; j < 128; j += 2) {
+    float* __restrict sr0 = s_mat + j * 128;
+    float* __restrict sr1 = s_mat + (j + 1) * 128;
+    __m512 s0[8], s1[8];
+    for (int i = 0; i < 8; ++i) {
+      s0[i] = _mm512_loadu_ps(sr0 + i * 16);
+      s1[i] = _mm512_loadu_ps(sr1 + i * 16);
+    }
+    for (std::size_t t = 0; t < T; ++t) {
+      const float* __restrict kh = k_hat_all + t * 128;
+      const float* __restrict qh = q_hat_all + t * 128;
+      const __m512 vdec = _mm512_set1_ps(decays[t]);
+      const float beta = betas[t];
+      __m512 u0 = _mm512_setzero_ps(), u1 = _mm512_setzero_ps();
+      for (int i = 0; i < 8; ++i) {
+        const __m512 kv = _mm512_loadu_ps(kh + i * 16);
+        s0[i] = _mm512_mul_ps(s0[i], vdec);
+        s1[i] = _mm512_mul_ps(s1[i], vdec);
+        u0 = _mm512_fmadd_ps(s0[i], kv, u0);
+        u1 = _mm512_fmadd_ps(s1[i], kv, u1);
+      }
+      const float* __restrict vt = v_all + t * v_dim;
+      const __m512 d0 = _mm512_set1_ps((vt[j] - _mm512_reduce_add_ps(u0)) * beta);
+      const __m512 d1 = _mm512_set1_ps((vt[j + 1] - _mm512_reduce_add_ps(u1)) * beta);
+      __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+      for (int i = 0; i < 8; ++i) {
+        const __m512 kv = _mm512_loadu_ps(kh + i * 16);
+        const __m512 qv = _mm512_loadu_ps(qh + i * 16);
+        s0[i] = _mm512_fmadd_ps(d0, kv, s0[i]);
+        s1[i] = _mm512_fmadd_ps(d1, kv, s1[i]);
+        o0 = _mm512_fmadd_ps(s0[i], qv, o0);
+        o1 = _mm512_fmadd_ps(s1[i], qv, o1);
+      }
+      float* __restrict ot = out_h + t * v_dim;
+      ot[j] = _mm512_reduce_add_ps(o0);
+      ot[j + 1] = _mm512_reduce_add_ps(o1);
+    }
+    for (int i = 0; i < 8; ++i) {
+      _mm512_storeu_ps(sr0 + i * 16, s0[i]);
+      _mm512_storeu_ps(sr1 + i * 16, s1[i]);
+    }
+  }
+}
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+// 128x128 Chunkwise Parallel GDN (C = 64) in L1/L2-resident AVX-512.
+// Mathematically identical to GdnHeadPrefill128Avx512, with zero-reduce S^T
+// matmuls and O(L) exp() calls.
+__attribute__((target("avx512f,fma"))) inline void GdnHeadChunk64Avx512(
+    std::size_t T, const float* __restrict k_hat_all,
+    const float* __restrict q_hat_all, const float* __restrict v_all,
+    const float* __restrict decays, const float* __restrict betas,
+    float* __restrict s_mat, float* __restrict out_h, std::size_t v_dim) {
+  constexpr std::size_t C = 64;
+  alignas(64) float k_sc[C * 128], q_sc[C * 128], k_end[C * 128];
+  alignas(64) float u_init[C * 128], d_mat[C * 128], o_mat[C * 128];
+  alignas(64) float s_t[128 * 128];
+  alignas(64) float kk[C * C], qk[C * C], exp_g[C], inv_exp_g[C];
+
+  for (std::size_t t0 = 0; t0 < T; t0 += C) {
+    const std::size_t L = std::min(C, T - t0);
+    double g_prod = 1.0;
+    for (std::size_t t = 0; t < L; ++t) {
+      g_prod *= static_cast<double>(decays[t0 + t]);
+      const float eg = static_cast<float>(g_prod);
+      const float ieg = (eg > 1.0e-30F) ? (1.0F / eg) : 1.0e30F;
+      exp_g[t] = eg;
+      inv_exp_g[t] = ieg;
+      const __m512 vg = _mm512_set1_ps(eg);
+      const float* kh = k_hat_all + (t0 + t) * 128;
+      const float* qh = q_hat_all + (t0 + t) * 128;
+      for (int i = 0; i < 8; ++i) {
+        _mm512_store_ps(k_sc + t * 128 + i * 16, _mm512_mul_ps(_mm512_loadu_ps(kh + i * 16), vg));
+        _mm512_store_ps(q_sc + t * 128 + i * 16, _mm512_mul_ps(_mm512_loadu_ps(qh + i * 16), vg));
+      }
+    }
+    const float g_end = exp_g[L - 1];
+    for (std::size_t t = 0; t < L; ++t) {
+      const __m512 vge = _mm512_set1_ps(g_end * inv_exp_g[t]);
+      const float* kh = k_hat_all + (t0 + t) * 128;
+      for (int i = 0; i < 8; ++i) {
+        _mm512_store_ps(k_end + t * 128 + i * 16, _mm512_mul_ps(_mm512_loadu_ps(kh + i * 16), vge));
+      }
+    }
+
+    // Transpose S[128, 128] -> s_t[128, 128] so S^T columns are contiguous
+    for (int j = 0; j < 128; ++j) {
+      const float* sr = s_mat + j * 128;
+      for (int i = 0; i < 128; ++i) s_t[i * 128 + j] = sr[i];
+    }
+
+    // 1. U_init[L, 128] = K_sc @ S^T and O_init[L, 128] = Q_sc @ S^T (2 rows of t at once, zero reduces!)
+    for (std::size_t t = 0; t + 1 < L; t += 2) {
+      __m512 uk0[8], uk1[8], uq0[8], uq1[8];
+      for (int b = 0; b < 8; ++b) {
+        uk0[b] = _mm512_setzero_ps(); uk1[b] = _mm512_setzero_ps();
+        uq0[b] = _mm512_setzero_ps(); uq1[b] = _mm512_setzero_ps();
+      }
+      const float* k0p = k_sc + t * 128;
+      const float* k1p = k_sc + (t + 1) * 128;
+      const float* q0p = q_sc + t * 128;
+      const float* q1p = q_sc + (t + 1) * 128;
+      for (int i = 0; i < 128; ++i) {
+        const __m512 vk0 = _mm512_set1_ps(k0p[i]);
+        const __m512 vk1 = _mm512_set1_ps(k1p[i]);
+        const __m512 vq0 = _mm512_set1_ps(q0p[i]);
+        const __m512 vq1 = _mm512_set1_ps(q1p[i]);
+        const float* st_r = s_t + i * 128;
+        for (int b = 0; b < 8; ++b) {
+          const __m512 sv = _mm512_load_ps(st_r + b * 16);
+          uk0[b] = _mm512_fmadd_ps(vk0, sv, uk0[b]);
+          uk1[b] = _mm512_fmadd_ps(vk1, sv, uk1[b]);
+          uq0[b] = _mm512_fmadd_ps(vq0, sv, uq0[b]);
+          uq1[b] = _mm512_fmadd_ps(vq1, sv, uq1[b]);
+        }
+      }
+      for (int b = 0; b < 8; ++b) {
+        _mm512_store_ps(u_init + t * 128 + b * 16, uk0[b]);
+        _mm512_store_ps(u_init + (t + 1) * 128 + b * 16, uk1[b]);
+        _mm512_store_ps(o_mat + t * 128 + b * 16, uq0[b]);
+        _mm512_store_ps(o_mat + (t + 1) * 128 + b * 16, uq1[b]);
+      }
+    }
+    if (L & 1u) {
+      const std::size_t t = L - 1;
+      __m512 uk[8], uq[8];
+      for (int b = 0; b < 8; ++b) { uk[b] = _mm512_setzero_ps(); uq[b] = _mm512_setzero_ps(); }
+      const float* kp = k_sc + t * 128;
+      const float* qp = q_sc + t * 128;
+      for (int i = 0; i < 128; ++i) {
+        const __m512 vk = _mm512_set1_ps(kp[i]);
+        const __m512 vq = _mm512_set1_ps(qp[i]);
+        const float* st_r = s_t + i * 128;
+        for (int b = 0; b < 8; ++b) {
+          const __m512 sv = _mm512_load_ps(st_r + b * 16);
+          uk[b] = _mm512_fmadd_ps(vk, sv, uk[b]);
+          uq[b] = _mm512_fmadd_ps(vq, sv, uq[b]);
+        }
+      }
+      for (int b = 0; b < 8; ++b) {
+        _mm512_store_ps(u_init + t * 128 + b * 16, uk[b]);
+        _mm512_store_ps(o_mat + t * 128 + b * 16, uq[b]);
+      }
+    }
+
+    // 2. Lower-triangular K_K and Q_K using O(1) exp_g[t] * inv_exp_g[i]
+    for (std::size_t t = 0; t < L; ++t) {
+      const float* kt = k_hat_all + (t0 + t) * 128;
+      const float* qt = q_hat_all + (t0 + t) * 128;
+      const float eg_t = exp_g[t];
+      for (std::size_t i = 0; i <= t; ++i) {
+        const float* ki = k_hat_all + (t0 + i) * 128;
+        __m512 ak = _mm512_setzero_ps(), aq = _mm512_setzero_ps();
+        for (int b = 0; b < 8; ++b) {
+          const __m512 kiv = _mm512_loadu_ps(ki + b * 16);
+          ak = _mm512_fmadd_ps(_mm512_loadu_ps(kt + b * 16), kiv, ak);
+          aq = _mm512_fmadd_ps(_mm512_loadu_ps(qt + b * 16), kiv, aq);
+        }
+        const float dec = eg_t * inv_exp_g[i];
+        kk[t * C + i] = _mm512_reduce_add_ps(ak) * dec;
+        qk[t * C + i] = _mm512_reduce_add_ps(aq) * dec;
+      }
+    }
+
+    // 3. Sequential D[t, :] kept in 8 ZMM registers
+    for (std::size_t t = 0; t < L; ++t) {
+      const float* vt = v_all + (t0 + t) * v_dim;
+      const float* ut = u_init + t * 128;
+      __m512 acc[8];
+      for (int b = 0; b < 8; ++b) {
+        acc[b] = _mm512_sub_ps(_mm512_loadu_ps(vt + b * 16), _mm512_load_ps(ut + b * 16));
+      }
+      for (std::size_t i = 0; i < t; ++i) {
+        const __m512 a = _mm512_set1_ps(kk[t * C + i]);
+        const float* di = d_mat + i * 128;
+        for (int b = 0; b < 8; ++b) {
+          acc[b] = _mm512_fnmadd_ps(a, _mm512_load_ps(di + b * 16), acc[b]);
+        }
+      }
+      const __m512 vbeta = _mm512_set1_ps(betas[t0 + t]);
+      float* dt = d_mat + t * 128;
+      for (int b = 0; b < 8; ++b) {
+        _mm512_store_ps(dt + b * 16, _mm512_mul_ps(acc[b], vbeta));
+      }
+    }
+
+    // 4. O[t, :] += sum_{i<=t} qk[t, i] * D[i, :]
+    for (std::size_t t = 0; t < L; ++t) {
+      float* ot = o_mat + t * 128;
+      __m512 acc[8];
+      for (int b = 0; b < 8; ++b) acc[b] = _mm512_load_ps(ot + b * 16);
+      for (std::size_t i = 0; i <= t; ++i) {
+        const __m512 a = _mm512_set1_ps(qk[t * C + i]);
+        const float* di = d_mat + i * 128;
+        for (int b = 0; b < 8; ++b) {
+          acc[b] = _mm512_fmadd_ps(a, _mm512_load_ps(di + b * 16), acc[b]);
+        }
+      }
+      float* out_dst = out_h + (t0 + t) * v_dim;
+      for (int b = 0; b < 8; ++b) _mm512_storeu_ps(out_dst + b * 16, acc[b]);
+    }
+
+    // 5. Update S = g_end * S + D^T @ K_end
+    const __m512 vgend = _mm512_set1_ps(g_end);
+    for (std::size_t j = 0; j < 128; ++j) {
+      float* sr = s_mat + j * 128;
+      __m512 sv[8];
+      for (int b = 0; b < 8; ++b) sv[b] = _mm512_mul_ps(_mm512_loadu_ps(sr + b * 16), vgend);
+      for (std::size_t i = 0; i < L; ++i) {
+        const __m512 vd = _mm512_set1_ps(d_mat[i * 128 + j]);
+        const float* ki = k_end + i * 128;
+        for (int b = 0; b < 8; ++b) sv[b] = _mm512_fmadd_ps(vd, _mm512_load_ps(ki + b * 16), sv[b]);
+      }
+      for (int b = 0; b < 8; ++b) _mm512_storeu_ps(sr + b * 16, sv[b]);
+    }
+  }
+}
+#endif
+
+template <class Fn>
+inline void RunGdnHeadLoop(std::size_t n_heads, Fn&& fn, bool parallel = true) {
+#ifdef _OPENMP
+  if (parallel && n_heads >= 4) {
+    #pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t h = 0; h < static_cast<std::ptrdiff_t>(n_heads); ++h) {
+      fn(static_cast<std::size_t>(h));
+    }
+    return;
+  }
+#endif
+  (void)parallel;
+  for (std::size_t h = 0; h < n_heads; ++h) fn(h);
+}
+
 inline void GdnRecurrent(const float* qkv_conv, const std::size_t T,
                          const float* a_proj, const float* beta_proj,
                          const float* a_log, const float* dt_bias, float* state,
@@ -130,21 +409,63 @@ inline void GdnRecurrent(const float* qkv_conv, const std::size_t T,
                          float* out) {
   const std::size_t q_dim = num_k_heads * key_dim;
   const std::size_t v_dim = num_v_heads * val_dim;
-  for (std::size_t t = 0; t < T; ++t) {
-    const float* row = qkv_conv + t * (2 * q_dim + v_dim);
-    const float* q_ptr = row;
-    const float* k_ptr = row + q_dim;
-    const float* v_ptr = row + 2 * q_dim;
-    for (std::size_t h = 0; h < num_v_heads; ++h) {
-      const std::size_t kh = h * num_k_heads / num_v_heads;
-      const float* q_h = q_ptr + kh * key_dim;
-      const float* k_h = k_ptr + kh * key_dim;
-      const float* v_h = v_ptr + h * val_dim;
-      float* s_mat = state + h * val_dim * key_dim;
-      const float biased = a_proj[t * num_v_heads + h] + dt_bias[h];
+  const std::size_t stride = 2 * q_dim + v_dim;
+  RunGdnHeadLoop(num_v_heads, [&](std::size_t h) {
+    const std::size_t kh_idx = h * num_k_heads / num_v_heads;
+    float* s_mat = state + h * val_dim * key_dim;
+    const float a_exp = std::exp(a_log[h]);
+    const float dt_b = dt_bias[h];
+
+#if defined(__x86_64__) || defined(_M_X64)
+    if (T > 1 && key_dim == 128 && val_dim == 128) {
+      std::vector<float> k_hat(T * 128), q_hat(T * 128), decays(T), betas(T);
+      const float inv_sqrt_d = 1.0F / std::sqrt(128.0F);
+      for (std::size_t t = 0; t < T; ++t) {
+        const float* row = qkv_conv + t * stride;
+        const float* q_h = row + kh_idx * 128;
+        const float* k_h = row + q_dim + kh_idx * 128;
+        const float biased = a_proj[t * num_v_heads + h] + dt_b;
+        const float softplus = biased > 20.0F ? biased : std::log1p(std::exp(biased));
+        decays[t] = std::exp(-a_exp * softplus);
+        betas[t] = 1.0F / (1.0F + std::exp(-beta_proj[t * num_v_heads + h]));
+        double q_ss = 0.0, k_ss = 0.0;
+        for (int i = 0; i < 128; ++i) {
+          q_ss += (double)q_h[i] * (double)q_h[i];
+          k_ss += (double)k_h[i] * (double)k_h[i];
+        }
+        const float qs = inv_sqrt_d / (float)std::sqrt(q_ss + 1e-6);
+        const float ik = 1.0F / (float)std::sqrt(k_ss + 1e-6);
+        float* kh_dst = k_hat.data() + t * 128;
+        float* qh_dst = q_hat.data() + t * 128;
+        for (int i = 0; i < 128; ++i) {
+          kh_dst[i] = k_h[i] * ik;
+          qh_dst[i] = q_h[i] * qs;
+        }
+      }
+      if (T >= 16) {
+        GdnHeadChunk64Avx512(T, k_hat.data(), q_hat.data(),
+                             qkv_conv + 2 * q_dim + h * 128,
+                             decays.data(), betas.data(), s_mat,
+                             out + h * 128, v_dim);
+      } else {
+        GdnHeadPrefill128Avx512(T, k_hat.data(), q_hat.data(),
+                                qkv_conv + 2 * q_dim + h * 128,
+                                decays.data(), betas.data(), s_mat,
+                                out + h * 128, v_dim);
+      }
+      return;
+    }
+#endif
+
+    for (std::size_t t = 0; t < T; ++t) {
+      const float* row = qkv_conv + t * stride;
+      const float* q_h = row + kh_idx * key_dim;
+      const float* k_h = row + q_dim + kh_idx * key_dim;
+      const float* v_h = row + 2 * q_dim + h * val_dim;
+      const float biased = a_proj[t * num_v_heads + h] + dt_b;
       const float softplus =
           biased > 20.0F ? biased : std::log1p(std::exp(biased));
-      const float decay = std::exp(-std::exp(a_log[h]) * softplus);
+      const float decay = std::exp(-a_exp * softplus);
       const float beta =
           1.0F / (1.0F + std::exp(-beta_proj[t * num_v_heads + h]));
       double q_ss = 0.0, k_ss = 0.0;
@@ -155,35 +476,30 @@ inline void GdnRecurrent(const float* qkv_conv, const std::size_t T,
       const float q_scale =
           (1.0F / std::sqrt((float)key_dim)) / (float)std::sqrt(q_ss + 1e-6);
       const float inv_k = 1.0F / (float)std::sqrt(k_ss + 1e-6);
-      for (std::size_t i = 0; i < val_dim * key_dim; ++i) {
-        s_mat[i] *= decay;
-      }
       float* o_h = out + t * v_dim + h * val_dim;
-      // u = S @ k_hat; delta = beta * (v - u); S += delta (x) k_hat; o = S @
-      // q_hat
+#if defined(__x86_64__) || defined(_M_X64)
+      if (key_dim == 128 && val_dim == 128) {
+        GdnHeadStep128Avx512(q_h, k_h, v_h, decay, beta, q_scale, inv_k, s_mat, o_h);
+        continue;
+      }
+#endif
+      for (std::size_t i = 0; i < val_dim * key_dim; ++i) s_mat[i] *= decay;
       for (std::size_t j = 0; j < val_dim; ++j) {
         const float* s_row = s_mat + j * key_dim;
         float u = 0.0F;
-        for (std::size_t i = 0; i < key_dim; ++i) {
-          u += s_row[i] * (k_h[i] * inv_k);
-        }
+        for (std::size_t i = 0; i < key_dim; ++i) u += s_row[i] * (k_h[i] * inv_k);
         const float d = (v_h[j] - u) * beta;
-        for (std::size_t i = 0; i < key_dim; ++i) {
-          s_mat[j * key_dim + i] += d * (k_h[i] * inv_k);
-        }
+        for (std::size_t i = 0; i < key_dim; ++i) s_mat[j * key_dim + i] += d * (k_h[i] * inv_k);
       }
       for (std::size_t j = 0; j < val_dim; ++j) {
         const float* s_row = s_mat + j * key_dim;
         float o = 0.0F;
-        for (std::size_t i = 0; i < key_dim; ++i) {
-          o += s_row[i] * (q_h[i] * q_scale);
-        }
+        for (std::size_t i = 0; i < key_dim; ++i) o += s_row[i] * (q_h[i] * q_scale);
         o_h[j] = o;
       }
     }
-  }
+  }, T > 1);
 }
-
 // Per-head QK-norm then RoPE at absolute position `pos`, in place over
 // [n_vec, head_dim]. Mirrors the parity shell's per-position math.
 inline void QkNormRope(float* t, const float* norm_w, std::size_t n_vec,
@@ -455,6 +771,9 @@ __attribute__((target("avx512f"))) inline void SiluMulAvx512(float* gate,
 }
 
 }  // namespace qwen3_detail
+}  // namespace mbufo::core::npu
+#include "src/core/compute/npu/npu_gdn_decode_layer.hpp"
+namespace mbufo::core::npu {
 
 class Qwen3NpuDecoder {
 public:
@@ -473,6 +792,19 @@ public:
       return false;
     engine_ = engine;
     host_ = CpuPackRequested();
+    // Heterogeneous CPU-first placement for Q4NX: every cached matrix keeps
+    // BOTH an exact fp32 host copy (for M=1 decode GEMV) and its NPU blocks
+    // (for M>1 prefill). Q4NX has no M<=16 GEMV kernel (only Q8 ships
+    // q8_gemv / gemv4_kv), so decode at M=1 on the 64-row stock kernel is
+    // dispatch-bound (~2.4 tok/s measured); the host skinny GEMV wins there.
+    // Gemm() routes M<=16 to the host copy when one exists (see
+    // NpuQuantGemmEngine::Gemm). MBUFO_NPU_CPU_BASELINE=1 still forces
+    // host-only packs (blocks dropped); MBUFO_NPU_Q4_DECODE_CPU=1 disables
+    // the extra host copy and restores pure-NPU decode.
+    hybrid_cpu_decode_ =
+        (mode == NpuQuantMode::kQ4Q4nx) &&
+        (std::getenv("MBUFO_NPU_Q4_DECODE_CPU") == nullptr) &&
+        (std::getenv("MBUFO_NPU_DECODE_CPU_OFF") == nullptr);
     mode_ = mode;
     cfg_ = config;
     kv_ = kv::GqaKvCache(kv::GqaKvConfig{cfg_.layers, cfg_.n_kv_heads,
@@ -485,7 +817,30 @@ public:
         v += 1.0F;
     }
     pos_ = 0;
+    if (!PreloadSmallLayerWeights(error)) {
+      return false;
+    }
+    if (!InitDecodeLayers(error)) {
+      return false;
+    }
+    if (!InitPrefillLayers(error)) {
+      return false;
+    }
     return true;
+  }
+
+  [[nodiscard]] std::size_t FusedLayerCount() const noexcept {
+    std::size_t n = 0;
+    for (const auto& op : decode_layers_) {
+      if (op && op->kind() != DecodeLayerKind::kFallback) ++n;
+    }
+    return n;
+  }
+
+  [[nodiscard]] std::string DecodePlacementSummary() const {
+    const std::size_t fused = FusedLayerCount();
+    return "fused=" + std::to_string(fused) + "/" +
+           std::to_string(decode_layers_.size());
   }
 
   /// Prefill `T` hidden rows [T, hidden]; fills KV cache, sets pos=T,
@@ -512,6 +867,11 @@ public:
     std::fill(lfm_conv_state_.begin(), lfm_conv_state_.end(), 0.0F);
     if (!RunLayers(&h, T, 0, true, npu_ms, error))
       return false;
+    for (auto& op : decode_layers_) {
+      if (op && op->kind() != DecodeLayerKind::kFallback) {
+        if (!op->SyncKvFromHost(kv_, kv_.filled(), error)) return false;
+      }
+    }
     pos_ = T;
     last_hidden->assign(h.end() - cfg_.hidden, h.end());
     return true;
@@ -632,7 +992,7 @@ public:
         auto m = std::make_unique<QuantWeightMatrix>();
         if (!PackNK(head_table.data(), vocab, cfg_.hidden, ModeFor("", true),
                     true, m.get(), error,
-                    std::getenv("NPU_DEC_FORCE1024") != nullptr))
+                    true /* force1024: decode-friendly 1024-block schedule */))
           return false;
         it = wcache_.emplace(key, std::move(m)).first;
       }
@@ -655,6 +1015,28 @@ public:
                                 std::size_t vocab, std::uint32_t* top1,
                                 double* npu_ms = nullptr,
                                 std::string* error = nullptr) {
+    if (cfg_.cache_weights && !std::getenv("MBUFO_NPU_NO_LM_HEAD") &&
+        hidden.size() >= cfg_.hidden && head_table.size() >= vocab * cfg_.hidden &&
+        final_norm_w_.size() >= cfg_.hidden &&
+        NpuLmHeadOp::HasCompiledKernel(cfg_.hidden, vocab,
+                                       NpuLmHeadOp::DefaultKernelsDir())) {
+      const std::string key =
+          "lmhead@" +
+          std::to_string(reinterpret_cast<std::uintptr_t>(head_table.data())) +
+          ":" + std::to_string(vocab);
+      auto it = lm_head_cache_.find(key);
+      if (it == lm_head_cache_.end()) {
+        auto op = std::make_unique<NpuLmHeadOp>();
+        std::string lm_err;
+        if (op->Prepare(engine_, head_table.data(), vocab, cfg_.hidden,
+                        final_norm_w_.data(), &lm_err)) {
+          it = lm_head_cache_.emplace(key, std::move(op)).first;
+        }
+      }
+      if (it != lm_head_cache_.end()) {
+        return it->second->Top1Raw(hidden.data(), top1, npu_ms, error);
+      }
+    }
     std::vector<float> normed;
     NormLastHidden(hidden, &normed);
     std::vector<float> logits;
@@ -780,9 +1162,17 @@ private:
         row += Ns[i];
       }
       auto m = std::make_unique<QuantWeightMatrix>();
-      const auto padded = PadNK(all.data(), Nsum, K);
-      if (!PackNK(padded.data(), Up256(Nsum), Up256(K), ModeFor(names[0]), true,
-                  m.get(), error))
+      const auto mode = ModeFor(names[0]);
+      const std::size_t n_pad =
+          (mode == NpuQuantMode::kQ4Q4nx && Nsum >= 1024u)
+              ? (((Nsum + 1023u) / 1024u) * 1024u)
+              : Up256(Nsum);
+      const std::size_t k_pad = Up256(K);
+      std::vector<float> padded(n_pad * k_pad, 0.0F);
+      for (std::size_t r = 0; r < Nsum; ++r) {
+        std::copy_n(all.data() + r * K, K, padded.data() + r * k_pad);
+      }
+      if (!PackNK(padded.data(), n_pad, k_pad, mode, true, m.get(), error, true))
         return false;
       it = wcache_.emplace(key, std::move(m)).first;
     }
@@ -823,7 +1213,7 @@ private:
         const auto padded = PadNK(w.data(), N, K);
         if (!PackNK(padded.data(), Up256(N), Up256(K), ModeFor(weight_name),
                     true, m.get(), error,
-                    std::getenv("NPU_DEC_FORCE1024") != nullptr))
+                    true /* force1024: decode-friendly 1024-block schedule */))
           return false;
         it = wcache_.emplace(weight_name, std::move(m)).first;
       }
@@ -859,7 +1249,7 @@ private:
                                 const QuantWeightMatrix& qm, std::size_t N,
                                 std::size_t K, float* y, double* npu_ms,
                                 std::string* error) {
-    const std::size_t Np = Up256(N), Kp = Up256(K);
+    const std::size_t Np = std::max(Up256(N), qm.N), Kp = Up256(K);
     if (Np == N && Kp == K)
       return engine_->Gemm(x, M, qm, y, nullptr, npu_ms, error);
     std::vector<float> xp(M * Kp, 0.0F), yp(M * Np);
@@ -930,7 +1320,7 @@ private:
         cfg_.lfm3 && !cfg_.layer_types.empty() &&
         std::find(cfg_.layer_types.begin(), cfg_.layer_types.end(),
                   "sliding_attention") != cfg_.layer_types.end();
-    if (fast_host && !ext_rope) {
+    if ((fast_host || !decode_layers_.empty()) && !ext_rope) {
       if (cfg_.lfm3) {
         rope_.EnsureLfm3(hd, cfg_.rope_theta, pos_base + T, rot_dim);
         if (use_sliding_rope)
@@ -976,6 +1366,48 @@ private:
     }
 
     for (std::size_t li = 0; li < cfg_.layers; ++li) {
+      if (!append_kv && T == 1 && tap_layers == nullptr &&
+          li < decode_layers_.size() && decode_layers_[li] &&
+          decode_layers_[li]->kind() != DecodeLayerKind::kFallback) {
+        DecodeStepContext ctx;
+        ctx.pos = pos_base;
+        ctx.max_l = cfg_.max_seq;
+        ctx.rope_cs = rope_cs + pos_base * rot_half;
+        ctx.rope_sn = rope_sn + pos_base * rot_half;
+        if (decode_layers_[li]->kind() == DecodeLayerKind::kFusedGdn) {
+          const std::size_t nkh = cfg_.gdn_num_k_heads;
+          const std::size_t nvh = cfg_.gdn_num_v_heads;
+          const std::size_t kd_g = cfg_.gdn_key_dim;
+          const std::size_t vd_g = cfg_.gdn_val_dim;
+          const std::size_t qkv_dim = 2u * nkh * kd_g + nvh * vd_g;
+          if (gdn_state_.size() != cfg_.layers * nvh * vd_g * kd_g) {
+            gdn_state_.assign(cfg_.layers * nvh * vd_g * kd_g, 0.0F);
+            gdn_conv_.assign(cfg_.layers * qkv_dim * (cfg_.gdn_conv_kernel - 1u), 0.0F);
+          }
+          ctx.gdn_state = gdn_state_.data() + li * nvh * vd_g * kd_g;
+          ctx.gdn_conv_state =
+              gdn_conv_.data() + li * qkv_dim * (cfg_.gdn_conv_kernel - 1u);
+        }
+        if (!shared_x_bo_ && engine_ && engine_->session()) {
+          shared_x_bo_ = engine_->session()->AllocBo(H * sizeof(std::uint16_t), error);
+          if (!shared_x_bo_) return false;
+        }
+        const bool prev_fused =
+            (li > 0 && li - 1 < decode_layers_.size() && decode_layers_[li - 1] &&
+             decode_layers_[li - 1]->kind() != DecodeLayerKind::kFallback);
+        const bool next_fused =
+            (li + 1 < decode_layers_.size() && decode_layers_[li + 1] &&
+             decode_layers_[li + 1]->kind() != DecodeLayerKind::kFallback);
+        ctx.shared_x_bo_mut = shared_x_bo_.get();
+        ctx.skip_x_upload = prev_fused;
+        ctx.skip_x_download = next_fused;
+        ctx.npu_ms = npu_ms;
+        if (!decode_layers_[li]->Step(std::span<float>(h->data(), H), ctx,
+                                      error)) {
+          return false;
+        }
+        continue;
+      }
       const std::string p = cfg_.layers_prefix + "." + std::to_string(li);
       const bool layer_is_linear = !cfg_.layer_types.empty() &&
                                    cfg_.layer_types[li] == "linear_attention";
@@ -985,44 +1417,16 @@ private:
                                  cfg_.layer_types[li] == "conv";
       const bool layer_is_sliding = cfg_.lfm3 && !cfg_.layer_types.empty() &&
                                     cfg_.layer_types[li] == "sliding_attention";
-      if (cfg_.lfm3) {
-        // Conv layers have no q/k norm weights; attention layers use the
-        // same q_norm/k_norm names as Qwen.
-        if (!reader_.ReadF32(p + in_norm_name, H, &in_w, error) ||
-            !reader_.ReadF32(p + post_norm_name, H, &post_w, error) ||
-            !reader_.ReadF32(p + ".post_operator_norm.weight", H, &post_op_w,
-                             error) ||
-            !reader_.ReadF32(p + ".post_ffn_norm.weight", H, &post_ffn_w,
-                             error) ||
-            (!layer_is_conv && (!reader_.ReadF32(p + ".self_attn.q_norm.weight",
-                                                 hd, &qn_w, error) ||
-                                !reader_.ReadF32(p + ".self_attn.k_norm.weight",
-                                                 hd, &kn_w, error)))) {
-          return false;
-        }
-      } else if (!reader_.ReadF32(p + in_norm_name, H, &in_w, error) ||
-                 !reader_.ReadF32(p + post_norm_name, H, &post_w, error) ||
-                 (cfg_.qk_norm && !layer_is_linear &&
-                  (!reader_.ReadF32(p + ".self_attn.q_norm.weight", hd, &qn_w,
-                                    error) ||
-                   !reader_.ReadF32(p + ".self_attn.k_norm.weight", hd, &kn_w,
-                                    error)))) {
-        return false;
-      }
-      if (cfg_.rms_zero_centered) {
-        for (float& v : in_w)
-          v += 1.0F;
-        for (float& v : post_w)
-          v += 1.0F;
-      }
-      if (cfg_.rms_zero_centered) {
-        for (float& v : qn_w)
-          v += 1.0F;
-        for (float& v : kn_w)
-          v += 1.0F;
-      }
-      const float* qn_p = cfg_.qk_norm ? qn_w.data() : nullptr;
-      const float* kn_p = cfg_.qk_norm ? kn_w.data() : nullptr;
+      const auto& sw = layer_small_w_[li];
+      const std::vector<float>& in_w = sw.in_w;
+      const std::vector<float>& post_w = sw.post_w;
+      const std::vector<float>& post_op_w = sw.post_op_w;
+      const std::vector<float>& post_ffn_w = sw.post_ffn_w;
+      const std::vector<float>& qn_w = sw.qn_w;
+      const std::vector<float>& kn_w = sw.kn_w;
+      const float* qn_p = sw.qn_w.empty() ? nullptr : sw.qn_w.data();
+      const float* kn_p = sw.kn_w.empty() ? nullptr : sw.kn_w.data();
+
       qwen3_detail::g_prof[3] += qwen3_detail::NowMs() - tr0;
       lap(0);
       for (std::size_t t = 0; t < T; ++t) {
@@ -1129,16 +1533,10 @@ private:
                          error)) {
           return false;
         }
-        std::vector<float> conv_w, a_log, dt_bias, gdn_norm_w;
-        if (!reader_.ReadF32(p + ".linear_attn.conv1d.weight",
-                             qkv_dim * cfg_.gdn_conv_kernel, &conv_w, error) ||
-            !reader_.ReadF32(p + ".linear_attn.A_log", nvh, &a_log, error) ||
-            !reader_.ReadF32(p + ".linear_attn.dt_bias", nvh, &dt_bias,
-                             error) ||
-            !reader_.ReadF32(p + ".linear_attn.norm.weight", vd_g, &gdn_norm_w,
-                             error)) {
-          return false;
-        }
+        const std::vector<float>& conv_w = sw.conv_w;
+        const std::vector<float>& a_log = sw.a_log;
+        const std::vector<float>& dt_bias = sw.dt_bias;
+        const std::vector<float>& gdn_norm_w = sw.gdn_norm_w;
         // NOTE: the gated output norm (Qwen3_5RMSNormGated) multiplies by
         // the raw weight; only Qwen3_5RMSNorm sites are zero-centered.
         if (gdn_state_.size() != cfg_.layers * nvh * vd_g * kd_g) {
@@ -1151,16 +1549,47 @@ private:
             gdn_conv_.data() + li * qkv_dim * (cfg_.gdn_conv_kernel - 1);
         std::vector<float> qkv_conv(qkv_all.size());
         const std::size_t kk = cfg_.gdn_conv_kernel;
-        for (std::size_t t = 0; t < T; ++t) {
+        if (T >= 16 && kk == 4) {
+#ifdef _OPENMP
+          #pragma omp parallel for schedule(static)
+#endif
+          for (std::ptrdiff_t cb = 0; cb < static_cast<std::ptrdiff_t>(qkv_dim); cb += 64) {
+            const std::size_t c0 = static_cast<std::size_t>(cb);
+            const std::size_t c1 = std::min(c0 + 64u, qkv_dim);
+            float s0[64], s1[64], s2[64], w0[64], w1[64], w2[64], w3[64];
+            for (std::size_t k = 0; k < c1 - c0; ++k) {
+              const float* cs = conv_state + (c0 + k) * 3u;
+              const float* cw = conv_w.data() + (c0 + k) * 4u;
+              s0[k] = cs[0]; s1[k] = cs[1]; s2[k] = cs[2];
+              w0[k] = cw[0]; w1[k] = cw[1]; w2[k] = cw[2]; w3[k] = cw[3];
+            }
+            for (std::size_t t = 0; t < T; ++t) {
+              const float* src = qkv_all.data() + t * qkv_dim + c0;
+              float* dst = qkv_conv.data() + t * qkv_dim + c0;
+              for (std::size_t k = 0; k < c1 - c0; ++k) {
+                const float cur = src[k];
+                const float dot = cur * w3[k] + s0[k] * w0[k] + s1[k] * w1[k] + s2[k] * w2[k];
+                dst[k] = dot / (1.0F + std::exp(-dot));
+                s0[k] = s1[k]; s1[k] = s2[k]; s2[k] = cur;
+              }
+            }
+            for (std::size_t k = 0; k < c1 - c0; ++k) {
+              float* cs = conv_state + (c0 + k) * 3u;
+              cs[0] = s0[k]; cs[1] = s1[k]; cs[2] = s2[k];
+            }
+          }
+        } else {
           for (std::size_t c = 0; c < qkv_dim; ++c) {
             float* cs = conv_state + c * (kk - 1);
-            float dot = qkv_all[t * qkv_dim + c] * conv_w[c * kk + kk - 1];
-            for (std::size_t j = 0; j + 1 < kk; ++j) {
-              dot += cs[j] * conv_w[c * kk + j];
-            }
-            qkv_conv[t * qkv_dim + c] = qwen3_detail::SiluLocal(dot);
-            for (std::size_t j = 0; j + 1 < kk; ++j) {
-              cs[j] = (j + 2 < kk) ? cs[j + 1] : qkv_all[t * qkv_dim + c];
+            const float* cw = conv_w.data() + c * kk;
+            for (std::size_t t = 0; t < T; ++t) {
+              const float cur = qkv_all[t * qkv_dim + c];
+              float dot = cur * cw[kk - 1];
+              for (std::size_t j = 0; j + 1 < kk; ++j) dot += cs[j] * cw[j];
+              qkv_conv[t * qkv_dim + c] = qwen3_detail::SiluLocal(dot);
+              for (std::size_t j = 0; j + 1 < kk; ++j) {
+                cs[j] = (j + 2 < kk) ? cs[j + 1] : cur;
+              }
             }
           }
         }
@@ -1169,7 +1598,11 @@ private:
             qkv_conv.data(), T, a_all.data(), beta_all.data(), a_log.data(),
             dt_bias.data(), state, nkh, nvh, kd_g, vd_g, gdn_out.data());
         // Gated RMSNorm per value head, then gate by silu(z).
-        for (std::size_t t = 0; t < T; ++t) {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (T >= 8)
+#endif
+        for (std::ptrdiff_t ti = 0; ti < static_cast<std::ptrdiff_t>(T); ++ti) {
+          const std::size_t t = static_cast<std::size_t>(ti);
           for (std::size_t hh = 0; hh < nvh; ++hh) {
             float* row = gdn_out.data() + t * gate_dim + hh * vd_g;
             const float* zrow = z_all.data() + t * gate_dim + hh * vd_g;
@@ -1533,10 +1966,14 @@ private:
     const std::size_t n_new = append_kv ? T : 1;
     for (std::size_t t = 0; t < n_new; ++t) {
       for (std::size_t li = 0; li < cfg_.layers; ++li) {
-        std::copy(pre_k[li].data() + t * kd, pre_k[li].data() + (t + 1) * kd,
-                  kl.data() + li * kd);
-        std::copy(pre_v[li].data() + t * kd, pre_v[li].data() + (t + 1) * kd,
-                  vl.data() + li * kd);
+        if (pre_k[li].size() >= (t + 1) * kd) {
+          std::copy(pre_k[li].data() + t * kd, pre_k[li].data() + (t + 1) * kd,
+                    kl.data() + li * kd);
+        }
+        if (pre_v[li].size() >= (t + 1) * kd) {
+          std::copy(pre_v[li].data() + t * kd, pre_v[li].data() + (t + 1) * kd,
+                    vl.data() + li * kd);
+        }
       }
       kv_.Append(kl, vl);
     }
@@ -1547,9 +1984,11 @@ private:
   NpuQuantGemmEngine* engine_ = nullptr;
   bool host_ = false;  // weights are packed lazily at first use: keep the
                        // CpuPackScope chosen at Open
+  bool hybrid_cpu_decode_ = false;  // Q4NX: keep host fp32 copy beside NPU
+                                    // blocks; Gemm routes M<=16 to the host
   template<class... A>
   bool PackNK(A&&... a) {
-    CpuPackScope scope(host_);
+    CpuPackScope scope(host_, hybrid_cpu_decode_);
     return engine_->PackMatrixNK(std::forward<A>(a)...);
   }
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
@@ -1557,6 +1996,7 @@ private:
   NpuShardReader reader_;
   kv::GqaKvCache kv_;
   std::unordered_map<std::string, std::unique_ptr<QuantWeightMatrix>> wcache_;
+  std::unordered_map<std::string, std::unique_ptr<NpuLmHeadOp>> lm_head_cache_;
   std::vector<float> final_norm_w_;
   std::size_t pos_ = 0;
   qwen3_detail::RopeTab rope_;
@@ -1567,7 +2007,170 @@ private:
   std::vector<float> gdn_state_;
   // LFM3 short-conv rolling state [layers, kernel-1, hidden], reset on prefill.
   std::vector<float> lfm_conv_state_;
+  [[nodiscard]] bool PreloadSmallLayerWeights(std::string* error) {
+    layer_small_w_.assign(cfg_.layers, {});
+    const std::string in_norm_name =
+        cfg_.lfm3 ? ".operator_norm.weight" : ".input_layernorm.weight";
+    const std::string post_norm_name =
+        cfg_.lfm3 ? ".ffn_norm.weight" : ".post_attention_layernorm.weight";
+    const std::size_t H = cfg_.hidden;
+    const std::size_t hd = cfg_.head_dim;
+    for (std::size_t li = 0; li < cfg_.layers; ++li) {
+      auto& sw = layer_small_w_[li];
+      const std::string p = cfg_.layers_prefix + "." + std::to_string(li);
+      if (!reader_.ReadF32(p + in_norm_name, H, &sw.in_w, error) ||
+          !reader_.ReadF32(p + post_norm_name, H, &sw.post_w, error)) {
+        return false;
+      }
+      if (cfg_.rms_zero_centered) {
+        for (float& v : sw.in_w) v += 1.0F;
+        for (float& v : sw.post_w) v += 1.0F;
+      }
+      const bool is_linear = !cfg_.layer_types.empty() &&
+                             cfg_.layer_types[li] == "linear_attention";
+      if (!is_linear && cfg_.qk_norm && !cfg_.lfm3) {
+        if (!reader_.ReadF32(p + ".self_attn.q_norm.weight", hd, &sw.qn_w, error) ||
+            !reader_.ReadF32(p + ".self_attn.k_norm.weight", hd, &sw.kn_w, error)) {
+          return false;
+        }
+        if (cfg_.rms_zero_centered) {
+          for (float& v : sw.qn_w) v += 1.0F;
+          for (float& v : sw.kn_w) v += 1.0F;
+        }
+      }
+      if (cfg_.lfm3) {
+        const bool layer_is_conv = !cfg_.layer_types.empty() &&
+                                   cfg_.layer_types[li] == "conv";
+        if (!reader_.ReadF32(p + ".post_operator_norm.weight", H, &sw.post_op_w, error) ||
+            !reader_.ReadF32(p + ".post_ffn_norm.weight", H, &sw.post_ffn_w, error) ||
+            (!layer_is_conv && (!reader_.ReadF32(p + ".self_attn.q_norm.weight", hd, &sw.qn_w, error) ||
+                                !reader_.ReadF32(p + ".self_attn.k_norm.weight", hd, &sw.kn_w, error)))) {
+          return false;
+        }
+      }
+      if (is_linear && !cfg_.lfm3) {
+        const std::size_t nkh = cfg_.gdn_num_k_heads;
+        const std::size_t nvh = cfg_.gdn_num_v_heads;
+        const std::size_t kd_g = cfg_.gdn_key_dim;
+        const std::size_t vd_g = cfg_.gdn_val_dim;
+        const std::size_t qkv_dim = 2 * nkh * kd_g + nvh * vd_g;
+        if (!reader_.ReadF32(p + ".linear_attn.conv1d.weight",
+                             qkv_dim * cfg_.gdn_conv_kernel, &sw.conv_w, error) ||
+            !reader_.ReadF32(p + ".linear_attn.A_log", nvh, &sw.a_log, error) ||
+            !reader_.ReadF32(p + ".linear_attn.dt_bias", nvh, &sw.dt_bias, error) ||
+            !reader_.ReadF32(p + ".linear_attn.norm.weight", vd_g, &sw.gdn_norm_w, error)) {
+          return false;
+        }
+      }
+      sw.loaded = true;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool InitPrefillLayers(std::string* /*error*/) {
+    prefill_layers_.clear();
+    prefill_layers_.reserve(cfg_.layers);
+    for (std::size_t li = 0; li < cfg_.layers; ++li) {
+      prefill_layers_.push_back(std::make_unique<FallbackPrefillLayerOp>(
+          li, [](std::size_t, std::span<float>, const PrefillStepContext&,
+                 std::span<float>, std::span<float>, std::string*) { return true; }));
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool InitDecodeLayers(std::string* error) {
+    decode_layers_.clear();
+    decode_layers_.reserve(cfg_.layers);
+    const char* no_fused_env = std::getenv("MBUFO_NPU_NO_FUSED");
+    const bool no_fused = (no_fused_env != nullptr && no_fused_env[0] == '1');
+    const char* req_fused_env = std::getenv("MBUFO_NPU_REQUIRE_FUSED");
+    const bool req_fused = (req_fused_env != nullptr && req_fused_env[0] == '1');
+    const char* kdir_env = std::getenv("MBUFO_NPU_KERNELS_DIR");
+#if defined(_WIN32)
+    const std::string kdir = (kdir_env != nullptr && kdir_env[0] != '\0')
+                                 ? std::string(kdir_env)
+                                 : std::string("C:/mbufo-models/npu-kernels/quant_gemm");
+#else
+    const std::string kdir = (kdir_env != nullptr && kdir_env[0] != '\0')
+                                 ? std::string(kdir_env)
+                                 : std::string("/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm");
+#endif
+    for (std::size_t li = 0; li < cfg_.layers; ++li) {
+      DecodeLayerSpec spec;
+      spec.layer_idx = li;
+      spec.hidden = cfg_.hidden;
+      spec.inter = cfg_.inter;
+      spec.n_heads = cfg_.n_heads;
+      spec.n_kv_heads = cfg_.n_kv_heads;
+      spec.head_dim = cfg_.head_dim;
+      spec.max_seq = cfg_.max_seq;
+      spec.rms_eps = cfg_.rms_eps;
+      spec.rope_theta = cfg_.rope_theta;
+      spec.rotary_factor = cfg_.rotary_factor;
+      spec.qk_norm = cfg_.qk_norm;
+      spec.qkv_bias = cfg_.qkv_bias;
+      spec.attn_output_gate = cfg_.attn_output_gate;
+      spec.rms_zero_centered = cfg_.rms_zero_centered;
+      spec.has_external_rope = !ext_cs_.empty();
+      spec.layer_type = cfg_.layer_types.empty()
+                            ? std::string("full_attention")
+                            : cfg_.layer_types[li];
+      spec.gdn_nkh = cfg_.gdn_num_k_heads;
+      spec.gdn_nvh = cfg_.gdn_num_v_heads;
+      spec.gdn_kd = cfg_.gdn_key_dim;
+      spec.gdn_vd = cfg_.gdn_val_dim;
+      spec.gdn_conv_kernel = cfg_.gdn_conv_kernel;
+      spec.layers_prefix = cfg_.layers_prefix;
+
+      bool used_fused = false;
+      if (!no_fused && !cfg_.lfm3 &&
+          FusedDecodeLayerOp::HasCompiledKernel(spec, kdir)) {
+        auto fused = std::make_unique<FusedDecodeLayerOp>(spec, engine_, &reader_);
+        std::string ferr;
+        if (fused->Prepare(&ferr)) {
+          decode_layers_.push_back(std::move(fused));
+          used_fused = true;
+        } else if (req_fused) {
+          if (error != nullptr) *error = ferr;
+          return false;
+        }
+      } else if (!no_fused && !cfg_.lfm3 &&
+                 FusedGdnDecodeLayerOp::HasCompiledKernel(spec, kdir)) {
+        auto fused_gdn =
+            std::make_unique<FusedGdnDecodeLayerOp>(spec, engine_, &reader_);
+        std::string ferr;
+        if (fused_gdn->Prepare(&ferr)) {
+          decode_layers_.push_back(std::move(fused_gdn));
+          used_fused = true;
+        }
+      } else if (req_fused && !cfg_.lfm3 &&
+                 spec.layer_type == "full_attention") {
+        if (error != nullptr) {
+          *error = "MBUFO_NPU_REQUIRE_FUSED=1: missing fused kernel for " +
+                   FusedDecodeLayerOp::KernelStem(spec);
+        }
+        return false;
+      }
+      if (!used_fused) {
+        auto fb = std::make_unique<FallbackDecodeLayerOp>(
+            li, FallbackDecodeLayerOp::StepFn{});
+        decode_layers_.push_back(std::move(fb));
+      }
+    }
+    return true;
+  }
+
   std::vector<float> gdn_conv_;
+  struct LayerSmallWeights {
+    std::vector<float> in_w, post_w, qn_w, kn_w;
+    std::vector<float> post_op_w, post_ffn_w;
+    std::vector<float> conv_w, a_log, dt_bias, gdn_norm_w;
+    bool loaded = false;
+  };
+  std::vector<LayerSmallWeights> layer_small_w_;
+  std::vector<std::unique_ptr<IDecodeLayerOp>> decode_layers_;
+  std::unique_ptr<hrx::bo> shared_x_bo_;
+  std::vector<std::unique_ptr<IPrefillLayerOp>> prefill_layers_;
 };
 
 }  // namespace mbufo::core::npu

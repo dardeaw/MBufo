@@ -92,13 +92,20 @@ class VlmLanguageModel {
   }
 
  private:
-  /// Final norm + LM head (host GEMV over the full vocabulary: 150k x hidden is ~0.15 GFLOP per token).
+  /// Final norm + LM head greedy top-1. Uses the decoder's NPU GEMV head
+  /// (LogitsTop1: Q4NX host pack / Q8 gemv_kv) when available, else the
+  /// host fp32 GEMV over the full vocabulary.
   [[nodiscard]] std::uint32_t Top1(const std::vector<float>& hidden) {
     const std::size_t H = cfg_.core.hidden, V = cfg_.vocab;
+    const float* w = head_.empty() ? embed_.data() : head_.data();
+    std::uint32_t top = 0;
+    if (dec_.LogitsTop1(hidden, std::span<const float>(w, V * H), V, &top,
+                         nullptr, nullptr)) {
+      return top;
+    }
     std::vector<float> normed, scores(V);
     dec_.NormLastHidden(hidden, &normed);
     const std::vector<float> zero(V, 0.0F);
-    const float* w = head_.empty() ? embed_.data() : head_.data();
     (void)NpuQuantGemmEngine::CpuGemmNK(normed.data(), 1, w, V, H, zero.data(), scores.data(), nullptr);
     return static_cast<std::uint32_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
   }
