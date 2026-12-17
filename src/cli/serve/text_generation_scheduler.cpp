@@ -1744,6 +1744,28 @@ struct TextGenerationScheduler::Impl {
       return;
     }
 
+    // A plain batch can exceed the widest validated plan (e.g. the mixed
+    // prefill+decode path prepares every resident decoder). AdvanceBatch
+    // rejects oversized batches, so step in plan-sized chunks instead of
+    // failing the whole batch (generation_failed for every request).
+    {
+      const auto initial_plan = runner_pool->SelectDecodePlan(prepared.size());
+      if (initial_plan.kind == TextExecutionPlanKind::kBatched &&
+          initial_plan.physical_width > 1 &&
+          prepared.size() > initial_plan.physical_width) {
+        for (std::size_t begin = 0; begin < prepared.size();) {
+          const std::size_t chunk_size = std::min<std::size_t>(
+              initial_plan.physical_width, prepared.size() - begin);
+          std::vector<PreparedDecode> chunk(
+              prepared.begin() + begin,
+              prepared.begin() + begin + chunk_size);
+          ExecutePreparedDecodeBatch(chunk);
+          begin += chunk_size;
+        }
+        return;
+      }
+    }
+
     const auto plan = runner_pool->SelectDecodePlan(prepared.size());
     if (plan.kind != TextExecutionPlanKind::kBatched) {
       for (const auto& item : prepared) {
