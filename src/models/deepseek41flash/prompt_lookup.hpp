@@ -48,7 +48,7 @@ public:
   static constexpr std::size_t kMinMatch = 12;
   /// Sampled code and field extraction often share short syntax without
   /// sharing the continuation. Establish a longer match before resuming.
-  static constexpr std::size_t kSampledMinMatch = 24;
+  static constexpr std::size_t kSampledMinMatch = 12;
   static constexpr std::size_t kMaxMatch = 64;
   static constexpr std::size_t kMaxCandidates = 16;
   static constexpr std::size_t kResumeMinMatch = 5;
