@@ -1888,7 +1888,7 @@ private:
   }
   [[nodiscard]] std::size_t MaximumDecodeBatchWidth() const noexcept {
     const std::size_t rows_per_session = dflash_model_ != nullptr ? 8 : 1;
-    return std::clamp<std::size_t>(max_context_ / rows_per_session, 1, 8);
+    return std::clamp<std::size_t>(max_context_ / rows_per_session, 1, 16);
   }
 
   mutable models::qwen::vision::ImageCache image_cache_;

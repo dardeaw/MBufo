@@ -159,7 +159,7 @@ __global__ void SSMConvKernel(
 
 namespace {
 struct SsmSequenceBatch {
-  SsmSequenceState sequences[8];
+  SsmSequenceState sequences[16];
 };
 }  // namespace
 
@@ -256,7 +256,7 @@ void LaunchSSMConvRecurrenceBatch(
     hipStream_t stream, QwenRecurrentStateStorage state_storage) {
   if (sequences.empty())
     return;
-  if (sequences.size() > 8)
+  if (sequences.size() > 16)
     throw std::invalid_argument("SSM batch exceeds eight sequences");
   if (sequences.size() == 1) {
     const auto& sequence = sequences.front();

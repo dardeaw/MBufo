@@ -734,9 +734,9 @@ __global__ void dflash_selector_finalize_kernel(
 }
 
 struct SelectorBatch {
-  DFlashSelectorSequence sequences[8];
-  uint32_t row_offsets[8];
-  uint32_t token_offsets[8];
+  DFlashSelectorSequence sequences[16];
+  uint32_t row_offsets[16];
+  uint32_t token_offsets[16];
 };
 
 __global__ void dflash_selector_finalize_batch_kernel(
@@ -932,7 +932,7 @@ void LaunchDFlashSelectorBatch(
     std::span<const DFlashSelectorSequence> sequences, std::uint32_t vocab_size,
     std::uint32_t selector_rank, std::uint32_t selector_top_k,
     hipStream_t stream) {
-  if (sequences.empty() || sequences.size() > 8 || logits == nullptr ||
+  if (sequences.empty() || sequences.size() > 16 || logits == nullptr ||
       projected_hidden == nullptr || predecessor_codebook_bf16 == nullptr ||
       successor_codebook_bf16 == nullptr || tokens == nullptr ||
       partial_scores == nullptr || partial_ids == nullptr || vocab_size == 0 ||

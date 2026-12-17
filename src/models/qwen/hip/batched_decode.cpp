@@ -22,7 +22,7 @@
 namespace mbufo::hip {
 namespace {
 
-constexpr std::size_t kMaxDecodeBatch = 8;
+constexpr std::size_t kMaxDecodeBatch = 16;
 
 [[nodiscard]] constexpr bool SupportsExactSharedProjection(
     core::GgmlType type) noexcept {

@@ -126,8 +126,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                                    const ModelOptions& options,
                                    std::string* error_msg) {
   std::shared_ptr<Model> m(new Model());
-  if (options.decode_concurrency == 0 || options.decode_concurrency > 8) {
-    AssignError(error_msg, "decode concurrency must be between one and eight");
+  if (options.decode_concurrency == 0 || options.decode_concurrency > 16) {
+    AssignError(error_msg, "decode concurrency must be between one and sixteen");
     return nullptr;
   }
   if (options.kv_cache_quant != "f16" && options.kv_cache_quant != "q8") {
@@ -1847,14 +1847,14 @@ bool Session::DecodeStep(std::size_t max_tokens,
 template<class Request>
 bool Session::RunIsolatedBatch(std::span<const Request> requests,
                                std::string* error_msg) {
-  if (requests.empty() || requests.size() > 8) {
-    AssignError(error_msg, "batch must contain 1..8 sessions");
+  if (requests.empty() || requests.size() > 16) {
+    AssignError(error_msg, "batch must contain 1..16 sessions");
     return false;
   }
-  std::array<BatchOutcome, 8> outcomes{};
-  std::array<std::uint64_t, 8> epochs{};
-  std::array<sampling::SamplerState::DrawState, 8> draws{};
-  std::array<speculative::PromptLookup<>::State, 8> lookup_states{};
+  std::array<BatchOutcome, 16> outcomes{};
+  std::array<std::uint64_t, 16> epochs{};
+  std::array<sampling::SamplerState::DrawState, 16> draws{};
+  std::array<speculative::PromptLookup<>::State, 16> lookup_states{};
   std::vector<Request> active;
   active.reserve(requests.size());
   Model* model = nullptr;
@@ -1985,7 +1985,7 @@ bool Session::DecodeBatchWithChunk(std::span<const DecodeRequest> requests,
     AssignError(error_msg, what);
     return false;
   };
-  if (requests.empty() || requests.size() > 8 || chunk_session == nullptr ||
+  if (requests.empty() || requests.size() > 16 || chunk_session == nullptr ||
       chunk.empty() || chunk_outcome == nullptr)
     return refuse("mixed MTP batch needs decodes and a chunk");
   Model* model = chunk_session->model_.get();
@@ -2025,9 +2025,9 @@ bool Session::DecodeBatchWithChunk(std::span<const DecodeRequest> requests,
   } catch (const std::exception& exception) {
     return refuse(exception.what());
   }
-  std::array<std::uint64_t, 8> epochs{};
-  std::array<sampling::SamplerState::DrawState, 8> draws{};
-  std::array<speculative::PromptLookup<>::State, 8> lookup_states{};
+  std::array<std::uint64_t, 16> epochs{};
+  std::array<sampling::SamplerState::DrawState, 16> draws{};
+  std::array<speculative::PromptLookup<>::State, 16> lookup_states{};
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const auto& r = requests[i];
     *r.outcome = {};
@@ -2136,7 +2136,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       std::ranges::none_of(requests, [](const auto& request) {
         return request.sampler->config().uses_random_sampling();
       })) {
-    std::array<MtpBatchController::Row, 8> rows{};
+    std::array<MtpBatchController::Row, 16> rows{};
     for (std::size_t i = 0; i < requests.size(); ++i) {
       const auto& r = requests[i];
       const auto cap = std::min<std::size_t>(
@@ -2465,7 +2465,7 @@ bool Session::MixedBatchImpl(std::span<const DecodeRequest> requests,
       std::ranges::none_of(requests, [](const auto& request) {
         return request.sampler->config().uses_random_sampling();
       })) {
-    std::array<MtpBatchController::Row, 8> rows{};
+    std::array<MtpBatchController::Row, 16> rows{};
     for (std::size_t i = 0; i < requests.size(); ++i) {
       const auto& r = requests[i];
       const auto cap = std::min<std::size_t>(

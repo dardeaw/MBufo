@@ -99,13 +99,13 @@ bool Model::EvaluateBatch(std::span<const SessionBatchItem> items,
                           std::string* error_msg, bool* interrupted) const {
   if (interrupted)
     *interrupted = false;
-  if (items.size() < 2 || items.size() > 8) {
+  if (items.size() < 2 || items.size() > 16) {
     AssignError(error_msg,
                 "DeepSeek batch decode requires two to eight sessions");
     return false;
   }
 
-  std::array<ds4_session_batch_item, 8> native_items{};
+  std::array<ds4_session_batch_item, 16> native_items{};
   std::size_t item_count = 0;
   for (const auto& item : items) {
     if (item.session == nullptr || item.session->model_.get() != this) {
@@ -136,15 +136,15 @@ bool Model::DsparkStepBatch(std::span<const SessionDsparkBatchItem> items,
                             std::string* error_msg, bool* interrupted) const {
   if (interrupted)
     *interrupted = false;
-  if (items.empty() || items.size() > 8) {
+  if (items.empty() || items.size() > 16) {
     AssignError(error_msg,
                 "DeepSeek DSpark batch requires one to eight sessions");
     return false;
   }
 
-  std::array<std::array<int, 32>, 8> blocks{};
-  std::array<int, 8> produced{};
-  std::array<ds4_session_dspark_batch_item, 8> native_items{};
+  std::array<std::array<int, 32>, 16> blocks{};
+  std::array<int, 16> produced{};
+  std::array<ds4_session_dspark_batch_item, 16> native_items{};
   for (std::size_t index = 0; index < items.size(); ++index) {
     const SessionDsparkBatchItem& item = items[index];
     if (item.session == nullptr || item.session->model_.get() != this ||

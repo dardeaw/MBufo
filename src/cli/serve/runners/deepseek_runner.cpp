@@ -340,7 +340,7 @@ public:
                 .incremental_text_is_exact = true,
                 .multi_token_decode = dspark,
                 .batched_multi_token_decode = dspark,
-                .batched_multi_token_decode_max_width = 8u,
+                .batched_multi_token_decode_max_width = 16u,
                 .prefix_reuse = true,
             },
         .persistence = persistence_,
@@ -372,7 +372,7 @@ public:
             .physical_width = 1,
         },
     };
-    for (std::size_t width = 2; width <= 8; ++width) {
+    for (std::size_t width = 2; width <= 16; ++width) {
       plans.push_back({
           .kind = TextExecutionPlanKind::kBatched,
           .physical_width = width,
@@ -762,12 +762,12 @@ public:
     }
     // Greedy and sampled requests share one DSpark cohort; the runtime keeps
     // the greedy verifier for items without a sampler.
-    std::array<models::deepseek_v4_flash::SessionDsparkBatchItem, 8> items{};
-    std::array<DeepSeekTextRunnerState*, 8> states{};
-    std::array<models::deepseek_v4_flash::Session::DsparkStats, 8>
+    std::array<models::deepseek_v4_flash::SessionDsparkBatchItem, 16> items{};
+    std::array<DeepSeekTextRunnerState*, 16> states{};
+    std::array<models::deepseek_v4_flash::Session::DsparkStats, 16>
         stats_before{};
-    std::array<std::vector<int>, 8> emitted{};
-    std::array<std::optional<models::deepseek_v4_flash::DsparkSamplerBridge>, 8>
+    std::array<std::vector<int>, 16> emitted{};
+    std::array<std::optional<models::deepseek_v4_flash::DsparkSamplerBridge>, 16>
         bridges{};
     for (std::size_t index = 0; index < decodes.size(); ++index) {
       auto& deepseek = RequireDeepSeekState(decodes[index].state.get());
@@ -852,8 +852,8 @@ public:
           "DeepSeek batched decode requires two to eight sessions");
     }
 
-    std::array<models::deepseek_v4_flash::SessionBatchItem, 8> items{};
-    std::array<DeepSeekTextRunnerState*, 8> states{};
+    std::array<models::deepseek_v4_flash::SessionBatchItem, 16> items{};
+    std::array<DeepSeekTextRunnerState*, 16> states{};
     std::size_t item_count = 0;
     for (const auto& advance : advances) {
       if (advance.token >

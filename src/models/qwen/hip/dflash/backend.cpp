@@ -317,9 +317,9 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeForRequest(
 
 std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
     std::span<const speculative::DraftProposalRequest> requests) {
-  if (requests.size() < 2 || requests.size() > 8)
+  if (requests.size() < 2 || requests.size() > 16)
     return IDraftBackend::ProposeBatch(requests);
-  std::array<QwenDFlashGpuDraftBackend*, 8> backends{};
+  std::array<QwenDFlashGpuDraftBackend*, 16> backends{};
   for (std::size_t index = 0; index < requests.size(); ++index) {
     auto* backend =
         dynamic_cast<QwenDFlashGpuDraftBackend*>(requests[index].backend);

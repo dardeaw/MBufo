@@ -125,7 +125,7 @@ std::size_t QwenDFlashGpuExecutor::BatchScratchBytes(
 
 void QwenDFlashGpuExecutor::InjectTargetContextBatch(
     std::span<const QwenDFlashContextRequest> requests) {
-  if (requests.empty() || requests.size() > 8 ||
+  if (requests.empty() || requests.size() > 16 ||
       requests.front().executor == nullptr)
     throw std::invalid_argument(
         "DFlash2 context batch requires one to eight sessions");
@@ -134,7 +134,7 @@ void QwenDFlashGpuExecutor::InjectTargetContextBatch(
   const auto& weights = coordinator.model_->GetWeights();
   const auto feature_width = coordinator.GetTargetFeaturesSize();
   std::array<std::size_t, 9> offsets{};
-  std::array<std::uint32_t, 8> counts{};
+  std::array<std::uint32_t, 16> counts{};
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     const auto* executor = request.executor;
@@ -263,7 +263,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
       request.executor->CheckContinuation();
   }
 
-  if (requests.empty() || requests.size() > 8 ||
+  if (requests.empty() || requests.size() > 16 ||
       requests.front().executor == nullptr)
     throw std::invalid_argument(
         "DFlash2 block batch requires one to eight sessions");
@@ -272,7 +272,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   const auto& draft = coordinator.model_->GetDFlashConfig();
   const auto& weights = coordinator.model_->GetWeights();
   std::array<std::size_t, 9> offsets{};
-  std::array<std::uint32_t, 8> counts{};
+  std::array<std::uint32_t, 16> counts{};
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     const auto* executor = request.executor;
@@ -493,7 +493,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   ProjectBlock(weights.output, scratch.hidden, scratch.logits, proposal_rows,
                config.vocab_size, hidden_size, stream);
   emit("logits", scratch.logits, config.vocab_size, true);
-  std::array<kernels::DFlashSelectorSequence, 8> sequences{};
+  std::array<kernels::DFlashSelectorSequence, 16> sequences{};
   for (std::size_t index = 0; index < requests.size(); ++index)
     sequences[index] = {counts[index], requests[index].temperature,
                         requests[index].executor->PrepareDraftSampling(

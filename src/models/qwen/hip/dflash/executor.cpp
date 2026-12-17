@@ -568,7 +568,7 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
     const QwenDFlashGpuModel& model, std::uint32_t max_context,
     std::size_t max_batch_width) {
   if (max_context == 0 || max_context > model.GetConfig().context_length ||
-      max_batch_width == 0 || max_batch_width > 8)
+      max_batch_width == 0 || max_batch_width > 16)
     throw std::invalid_argument("DFlash memory estimate has invalid limits");
   const auto& config = model.GetConfig();
   const auto& draft = model.GetDFlashConfig();
