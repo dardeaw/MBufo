@@ -173,6 +173,21 @@ std::vector<ModelSpec> BuildSpecs() {
           448,
       },
       {
+          "qwen3.5-4b-opus-distilled-npu",
+          "Qwen3.5-4B Claude-4.6-Opus Reasoning Distilled v2 (ViT + "
+          "hybrid GDN LM, NPU)",
+          "vision",
+          "VISION",
+          ModelSpec::Kind::kQwen35,
+          vr + "/qwen3.5-4b-distilled-lm",
+          gr + "/qwen35_4b",
+          4600,
+          "Qwen3.5 4B Opus-distilled reasoning VLM (448px ViT + Qwen3.5 "
+          "hybrid LM Q4NX NPU); base Qwen/Qwen3.5-4B, vision tower "
+          "unchanged from the stock checkpoint",
+          448,
+      },
+      {
           "lfm3-vl-2b-npu",
           "LFM3-VL-2B (conv+attention ViT + LFM3 LM, NPU)",
           "vision",
@@ -1671,8 +1686,14 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   } else {
     img_tok_count = 196;
     pre_ids = inst.tokenizer.Encode("<|im_start|>user\n<|vision_start|>");
+    // kQwen35 (stock AND distilled) always opens generation with
+    // <think>: both checkpoints' templates end the prompt with
+    // "<|im_start|>assistant\n<think>\n". The distilled LM was
+    // trained to emit reasoning first; without the forced think
+    // opener it degenerates into a numbered-list loop. Stock
+    // tolerates it (empty think block) -- same framing for both.
     post_ids = inst.tokenizer.Encode("<|vision_end|>" + pstr +
-                                     "<|im_end|>\n<|im_start|>assistant\n");
+                                     "<|im_end|>\n<|im_start|>assistant\n<think>\n");
   }
 
   const std::size_t H =

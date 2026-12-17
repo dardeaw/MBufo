@@ -631,7 +631,8 @@ std::shared_ptr<models::qwen::vision::Encoder> LoadQwenVision(
       reader.GetMetadataUint64("qwen35.embedding_length")
           .value_or(reader.GetMetadataUint64("qwen35moe.embedding_length")
                         .value_or(0));
-  if (qwen_embed_len != 5120 && qwen_embed_len != 2048) {
+  if (qwen_embed_len != 5120 && qwen_embed_len != 2048 &&
+      qwen_embed_len != 2560) {
     throw std::invalid_argument(
         "image input supports Qwen3.8-27B, Flash-Next, and Qwen3.5/Ornith 35B-A3B");
   }
