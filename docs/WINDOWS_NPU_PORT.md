@@ -1,11 +1,17 @@
 # Windows NPU Port (Path B: HRX on both platforms)
 
-Status: in development on branch `feat/windows-npu-hrx`. Goal: one MBufo
-codebase that builds and runs on Linux (existing, unchanged) and on Windows
-(NPU-only, `ENGINE_ENABLE_HIP=OFF`), with the same model/engine code on both.
-Milestones 1-3 are done (kernel compat probe green, platform leaves
-smoke-clean, Whisper NPU serve transcribes correctly on Windows);
-milestone 4 (packaging/release) is in flight.
+Status (2026-12-19): one MBufo codebase builds and runs on Linux (production)
+and on Windows with the same model/engine code on both. Windows has two exe
+flavors: `windows-npu` (NPU-only, `ENGINE_ENABLE_HIP=OFF`, no HIP imports) and
+`windows-hip` (GPU LLM + the same in-process NPU services; this is what the
+local production server on port 8741 runs). Milestones 1-5 are done and every
+modality passes a correctness smoke on Windows (`tools/windows/smoke.ps1`).
+What remains is **speed, not correctness** (see "Windows performance findings"
+below), plus release packaging (zip + tag).
+
+Division of labor while Linux kernel work is in flight on the Strix Halo box:
+`src/core/compute/npu/` kernels, xclbin designs and `CMakeLists.txt` are owned
+there; Windows-side changes stay in platform leaves, serve code, docs and tools.
 
 ## Backend policy (2026-12-18)
 
@@ -47,6 +53,94 @@ Windows findings (2026-12-18, Krackan dev machine, windows-npu build):
   2. `npu_quant_gemm.cpp` disables `ovl.xclbin` auto-overlay and pipelined overlap on `_WIN32` (plus `runlist` fallback in `HrxSession::FlushPending`), eliminating Windows MCDM `0xc01e0200`.
   3. `qwen3_decoder_npu.hpp` disables the broken `GdnHeadChunk64Avx512` path (`GdnHeadStep128Avx512` active), fixing VLM garble.
   Chart smoke (`chart.png`) passes accurately (`A: 28`, `B: 83`, `C: 15`, `214` tokens).
+
+## Windows performance findings (2026-12-19, `windows-hip` build serving :8741)
+
+All modalities are correct; the gap to Linux/FLM is speed. Measured on the
+Krackan dev machine through the production server (warm unless noted):
+
+| Modality | Windows | Reference | Notes |
+|---|---:|---|---|
+| Whisper-V3-Turbo, 11 s clip | 3.8 s (standalone and as a :8741 sidecar) | FLM 1.66 s | encoder 3.40 s (GEMM 2.34, attention 0.72, LN 0.17, GELU 0.09, conv 0.03); decoder only 0.30 s for 26 tokens |
+| Qwen3-ASR-1.7B, 11 s clip | 7.4 s via :8741 | Whisper 3.8 s | verbatim transcript |
+| Qwen3-TTS-1.7B voice clone | 52.8 s via :8741 (200 KB WAV) | Linux not re-measured | the :8741 proxy used to cut at 120 s (502) when a run was slow; TTS forwarding now allows 600 s like the image route |
+| Qwen3.5-4B vision, chart.png | 7.8 s for ViT + 212-token prefill, then **0.65-0.7 s/token** decode (1.5 tok/s); 200 tokens took 155 s via :8741 | Linux fused decode 67 ms/token (14.9 tok/s) | first request after load adds ~14 s of lazy weight packing; reading is correct (A 28, B 83, C 15) |
+| Qwen3.5-0.8B GGUF on the iGPU (gfx1152) | decode 72.7 tok/s | - | HIP path, no NPU involved |
+
+Where decode time goes (`MBUFO_VISION_PROF=1`, ms per generated token):
+`gateup-gemm` 226, `o-gemm+kvcopy` 186, `down-gemm` 112, `qkv-gemm` 32,
+attention about 1. NPU time is 93% of the GEMM wall and host work 7%, so
+Windows decode is dispatch/GEMM-bound on the NPU, not host-bound. Causes found
+in the code and kernel directory:
+
+- The Windows kernel directory has no `fused_layer/` xclbins (`FusedDecodeLayerOp`,
+  `FusedGdnDecodeLayerOp`, hybrid and LM-head kernels are Linux build artifacts), so
+  every layer runs `FallbackDecodeLayerOp` with one synchronous dispatch per GEMM.
+- The 12-binding `q8_gemv4_kv` kernels cannot load under the 6-entry BO-table cap,
+  so decode uses the 3-binding `q8_gemv` fallback.
+- `ovl.xclbin` auto-overlay and pipelined overlap are disabled on `_WIN32` (the
+  `0xc01e0200` workaround), which removes the overlap the Linux path relies on.
+
+Next steps for Windows speed, in order: copy the compiled `fused_layer/*.xclbin`
+set (5-BO full-attention, 4/5-BO GDN and hybrid, LM-head) from the Linux build host
+into the Windows kernel directory and load them through `hrx.dll` (their BO count
+is within the 6-entry cap); then re-test whether pipelined overlap can be re-enabled
+once a dispatch is a whole layer instead of a single GEMM.
+
+Open observations (not yet explained): an earlier :8741 process ran every NPU
+modality about 1.5-2x slower than the same exe run standalone (Whisper 5.9 vs
+3.85 s, ASR 13.2 vs 7.4 s, TTS 114 vs 53 s, vision 1.2 vs 0.65 s/token) while
+process power throttling (EcoQoS) was off; after a restart the slowdown is gone,
+so it looks like process or NPU state that degraded over a long uptime rather
+than a build difference. If it comes back, restart the server and compare before
+profiling. Ejecting NPU models also leaves the server above its idle baseline
+(about 66 MB idle, 2.6-3.5 GB resident after loading and ejecting vision once),
+which needs a leak check.
+
+Operational note: start the server from a shell that has the user environment
+(`MBUFO_MODELS_DIR`, `MBUFO_VISION_MODELS_DIR`, `MBUFO_VISION_GRAPHS_DIR`).
+A tray started from a shell without them serves an empty catalog (only the
+sidecars). The `MBufoTray` autostart entry in HKCU Run gets the right
+environment at logon.
+
+## Smoke test
+
+`tools/windows/smoke.ps1` drives a running server over HTTP and checks every
+modality: `llm` (GPU chat), `whisper`, `asr`, `tts` (voice clone from a
+reference clip), `vision` (Qwen3.5-4B chart reading). Each NPU model is loaded
+through `/admin/load` and ejected afterwards, models that were already loaded
+are left alone, and nothing is killed. Exit code 0 means every selected check
+passed.
+
+```
+powershell -File tools\windows\smoke.ps1                      # all checks against :8741
+powershell -File tools\windows\smoke.ps1 -Only whisper,asr    # a subset
+powershell -File tools\windows\smoke.ps1 -Skip tts,vision     # skip the slow ones
+```
+
+TTS and vision take minutes on Windows today (see the table above); the
+defaults wait up to 15 minutes per request.
+
+## Vision bundles (graph_ref)
+
+The NPU vision models need two things under the vision roots:
+
+- weights under `$MBUFO_VISION_MODELS_DIR` (the Hugging Face checkpoint as-is,
+  for example `qwen3.5-4b/` with the sharded safetensors, tokenizer and config);
+- a generated graph bundle under `$MBUFO_VISION_GRAPHS_DIR` (for example
+  `qwen35_4b/` holding `graph.json` and an FP32 `model.safetensors`, about
+  1.3 GB for the 4B ViT and merger).
+
+On the dev machine both variables are user environment variables
+(`C:\mt\mbufo-models` and `C:\mt\vision-graphs\graph_ref`). Bundles are
+platform-independent artifacts, so copy them from the Linux build host
+(`/home/dardeaw/testsets/graph_ref/<name>`) instead of regenerating them on
+Windows. The generator is not in this repository: it was a one-off script
+(`build_qwen35_graph.py`, run against the stock checkpoint; the 2B bundle
+`qwen35_2b` is identical except for the merger output width 2048) that only
+existed in `/tmp` on the Linux host. Recover it from there, or rebuild it from
+`docs/models/qwen3.5-4b/README.md` (graph layout) before the next new vision
+model, and check it into `tools/` at that point.
 
 ## Decision: B (keep the HRX backend) over D (switch to XRT)
 
