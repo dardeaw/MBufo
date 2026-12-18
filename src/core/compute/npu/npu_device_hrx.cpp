@@ -105,6 +105,21 @@ HrxSession::~HrxSession() {
   ClearIronKernels();
 }
 
+void ShutdownHrxDevice() {
+  // Same teardown as hrx::Runtime::~Runtime, but leaving the object usable:
+  // rt() re-runs ensure() because dev is null again.
+  hrx::Runtime& r = hrx::Runtime::get();
+  if (r.dev == nullptr || !hrx::runtime_owns_shutdown())
+    return;
+  if (r.stream != nullptr)
+    hrx_stream_release(r.stream);
+  r.stream = nullptr;
+  hrx::hrx_report(hrx_gpu_shutdown(), "hrx_gpu_shutdown");
+  hrx::runtime_owns_shutdown() = false;
+  r.dev = nullptr;
+  r.ok = false;
+}
+
 std::unique_ptr<HrxSession> HrxSession::Open(int index, std::string* error) {
   // HRX allows one process about 1 GiB of buffer objects unless told otherwise,
   // and the NPU models need far more than that once their weights are resident

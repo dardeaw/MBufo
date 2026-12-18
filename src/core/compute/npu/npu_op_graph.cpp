@@ -1081,6 +1081,11 @@ std::shared_ptr<NpuQuantGemmEngine> SharedQuantEngine(std::string* error) {
   return e;
 }
 
+bool SharedQuantEngineIdle() {
+  std::lock_guard<std::mutex> lock(g_engine_mu);
+  return g_engine.expired();
+}
+
 void ReleaseSharedQuantEngine() {
   std::lock_guard<std::mutex> lock(g_engine_mu);
   g_engine.reset();

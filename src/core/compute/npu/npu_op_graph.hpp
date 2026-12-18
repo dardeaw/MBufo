@@ -301,5 +301,7 @@ private:
     std::string* error);
 /// Drops the process-wide engine reference (models still holding it keep it).
 void ReleaseSharedQuantEngine();
+/// True when no model holds the shared engine (nothing on the HRX device).
+[[nodiscard]] bool SharedQuantEngineIdle();
 
 }  // namespace mbufo::core::npu::graph

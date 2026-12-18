@@ -204,4 +204,11 @@ private:
   int index_;
 };
 
+/// Shuts the process-wide HRX device down so its buffer heap goes back to the
+/// OS (HRX keeps freed buffer memory in the device heap for reuse and never
+/// returns it while the device lives). Only valid when no HrxSession, buffer or
+/// kernel is alive; the next HrxSession::Open starts the device again. Does
+/// nothing when this module did not start the device.
+void ShutdownHrxDevice();
+
 }  // namespace mbufo::core::npu

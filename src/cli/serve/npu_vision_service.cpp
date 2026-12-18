@@ -28,7 +28,9 @@
 #include "src/core/compute/npu/engine/npu_ppocr.hpp"
 #include "src/core/compute/npu/engine/npu_vlm_lm.hpp"
 #include "src/core/compute/npu/qwen3_decoder_npu.hpp"
+#include "src/core/compute/npu/npu_device_hrx.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_servable.hpp"
 #include "src/core/image.hpp"
@@ -656,17 +658,21 @@ struct LoadedInstance {
 
 struct NpuVisionService::Impl {
   mutable std::mutex mu;
-  bool infra_ready{false};
+  bool infra_ready{false};  ///< op_lib filled (once per process)
+  bool hrx_ready{false};    ///< hrx_rt initialised (redone after a device shutdown)
   eng::NpuOpLibrary op_lib;
   eng::HrxNpuRuntime hrx_rt;
   std::map<std::string, std::unique_ptr<LoadedInstance>> loaded;
 
   bool EnsureInfra(std::string* error) {
-    if (infra_ready)
-      return true;
-    eng::RegisterBuiltinOps(&op_lib);
-    if (!hrx_rt.Init(error)) return false;
-    infra_ready = true;
+    if (!infra_ready) {
+      eng::RegisterBuiltinOps(&op_lib);
+      infra_ready = true;
+    }
+    if (!hrx_ready) {
+      if (!hrx_rt.Init(error)) return false;
+      hrx_ready = true;
+    }
     return true;
   }
 
@@ -982,6 +988,20 @@ bool NpuVisionService::Unload(const std::string& id, std::string* error) {
     return false;
   }
   impl()->loaded.erase(it);
+#if defined(_WIN32)
+  // HRX keeps freed buffer memory in the device heap for reuse and never gives
+  // it back while the device lives: an ejected 4B model left ~2.7 GB resident
+  // and ~4.7 GB committed behind. With nothing left on the device, shut it
+  // down (resident memory drops to ~0.3 GB); the next Load starts it again.
+  // Windows only for now: the Linux amdxdna path has not been checked with a
+  // device restart.
+  if (impl()->loaded.empty() && impl()->hrx_ready) {
+    impl()->hrx_rt.Shutdown();
+    impl()->hrx_ready = false;
+    if (::mbufo::core::npu::graph::SharedQuantEngineIdle())
+      ::mbufo::core::npu::ShutdownHrxDevice();
+  }
+#endif
 #ifdef __linux__
   malloc_trim(0);
 #endif

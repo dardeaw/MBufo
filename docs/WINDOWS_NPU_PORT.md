@@ -95,34 +95,36 @@ so it looks like process or NPU state that degraded over a long uptime rather
 than a build difference. If it comes back, restart the server and compare before
 profiling.
 
-Memory after ejecting an in-process NPU model (checked 2026-12-19, fresh
-`windows-hip` server, Qwen3.5-4B vision): it is not an unbounded leak, but the
-host memory is not returned to the OS.
+Memory after ejecting an in-process NPU model (fixed 2026-12-19, Windows).
+Cause: HRX keeps freed buffer memory in its device heap (128 MB slabs) for
+reuse and never returns it while the device lives, so after one inference
+request an ejected Qwen3.5-4B vision model left about 4.7 GB committed
+(2.7 GB resident) in the server. It was not a growing leak: a load/eject cycle
+without a request returned to baseline, and retention was flat across cycles.
+Not the cause (each tried and measured): returning freed CRT heap (`HeapCompact`
+/ `_heapmin`), emptying the `HrxNpuRuntime` matrix pool, synchronising the
+stream, clearing the loaded iron kernels (the last one also breaks flash
+attention for the next request).
 
-- Load + eject without a request returns to the baseline.
-- After one inference request the process keeps about 4.7 GB of committed
-  private memory (baseline 18 MB) even after `/admin/eject`: a few large blocks
-  (2.4 GB + 2 x 0.5 GB) while loaded, then about 36 blocks of 128 MB afterwards.
-- The retained amount is flat across cycles (peak 14.37 / 14.40 / 14.42 GB,
-  retained 6.39 / 6.41 / 6.42 GB with the GPU runtime also initialised, so
-  about +25 MB per load/eject/request cycle) and the next load reuses it
-  (reload takes about 4 s), which points at a pooled allocation (packed-weight
-  and GEMV BO arenas, or the HRX runtime's BO allocator) that is kept for the life
-  of the process rather than a lost pointer.
-- Returning freed CRT heap to the OS does not change it: a `HeapCompact` /
-  `_heapmin` call after eject (the Windows counterpart of the `malloc_trim(0)`
-  already used on Linux) left the retained size unchanged, so it was not kept.
-- Physical impact is smaller than the commit figure: the working set of the
-  idle server falls to about 120 MB once the OS trims it, and the commit limit
-  here is 62 GB, but one 4B model can hold about 4.7 GB of commit for the life of
-  the process.
+Fix: `NpuVisionService::Unload` now, once the last in-process model is gone,
+shuts down the runtime and, when no other model holds the shared quant engine
+(`graph::SharedQuantEngineIdle()`), the HRX device itself
+(`npu::ShutdownHrxDevice()`); the next load starts it again. Windows only: the
+Linux amdxdna path has not been checked with a device restart.
 
-Next step: find who owns those 128 MB blocks (trace `HrxSession::AllocBo` frees,
-or ask the runtime whether freed BOs are pooled). Because the NPU weight arenas
-live under `src/core/compute/npu/`, the fix belongs with the Linux kernel work.
-Until then the reliable way to return the memory is a server restart, or running
-vision out of process like the ASR/TTS/Whisper sidecars (ejecting a sidecar stops
-its process and releases everything).
+Measured on a throwaway server (vision load, request, eject, three cycles) and
+on 8741 after the full smoke test:
+
+| After eject                  | Before | After          |
+| ---------------------------- | ------ | -------------- |
+| Resident (working set)       | 2.7 GB | 0.3-0.5 GB     |
+| Committed (private bytes)    | 4.7 GB | 2.3-2.6 GB     |
+
+Still open: about 2.3 GB of commit remains as 17 untouched 128 MB slabs, which
+look pinned by a few buffers that outlive the engine (it does not grow across
+cycles and is mostly not resident). Finding those buffers means tracing
+`HrxSession::AllocBo` lifetimes; ejecting a sidecar model (ASR/TTS/Whisper) is
+unaffected because it stops its process.
 
 Operational note: start the server from a shell that has the user environment
 (`MBUFO_MODELS_DIR`, `MBUFO_VISION_MODELS_DIR`, `MBUFO_VISION_GRAPHS_DIR`).
