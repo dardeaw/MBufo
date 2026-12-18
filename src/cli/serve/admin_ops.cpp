@@ -224,9 +224,20 @@ fs::path ResolveModelsRoot() {
       e != nullptr && *e != '\0') {
     return fs::path(e);
   }
+#if defined(_WIN32)
+  if (const char* home = std::getenv("USERPROFILE");
+      home != nullptr && *home != '\0') {
+    const fs::path p = fs::path(home) / ".mbufo" / "models";
+    if (fs::exists(p)) return p;
+  }
+  if (fs::exists("C:/mt/mbufo-models")) {
+    return fs::path("C:/mt/mbufo-models");
+  }
+#else
   if (fs::exists("/mnt/nvme-data/mbufo-models")) {
     return fs::path("/mnt/nvme-data/mbufo-models");
   }
+#endif
   return fs::path("models");
 }
 

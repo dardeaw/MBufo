@@ -379,10 +379,15 @@ std::size_t ReadProcMemKiB(const char* file_path, std::string_view key) {
 /// the segment vanished).
 std::size_t ProcessRssBytes(std::int32_t pid) {
   if (pid <= 0) return 0;
+#if defined(_WIN32)
+  // Windows: /proc doesn't exist, return 0 (will use static estimates)
+  return 0;
+#else
   return ReadProcMemKiB(
              ("/proc/" + std::to_string(pid) + "/status").c_str(),
              "VmRSS:") *
          1024ull;
+#endif
 }
 
 struct MemorySnapshot {

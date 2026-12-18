@@ -684,9 +684,20 @@ std::string ResolveModelsRoot() {
     return e;
   }
   std::error_code ec;
+#if defined(_WIN32)
+  if (const char* home = std::getenv("USERPROFILE");
+      home != nullptr && *home != '\0') {
+    const auto p = std::filesystem::path(home) / ".mbufo" / "models";
+    if (std::filesystem::exists(p, ec)) return p.string();
+  }
+  if (std::filesystem::exists("C:/mt/mbufo-models", ec)) {
+    return "C:/mt/mbufo-models";
+  }
+#else
   if (std::filesystem::exists("/mnt/nvme-data/mbufo-models", ec)) {
     return "/mnt/nvme-data/mbufo-models";
   }
+#endif
   return "models";
 }
 

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -417,7 +418,7 @@ inline void GdnRecurrent(const float* qkv_conv, const std::size_t T,
     const float dt_b = dt_bias[h];
 
 #if defined(__x86_64__) || defined(_M_X64)
-    if (T > 1 && key_dim == 128 && val_dim == 128) {
+    if (false && T > 1 && key_dim == 128 && val_dim == 128) {
       std::vector<float> k_hat(T * 128), q_hat(T * 128), decays(T), betas(T);
       const float inv_sqrt_d = 1.0F / std::sqrt(128.0F);
       for (std::size_t t = 0; t < T; ++t) {
@@ -1789,7 +1790,7 @@ private:
               }
             },
             1);
-      } else if (fast_host) {
+      } else if (fast_host && !append_kv) {
         // Decode: one query per head straight over the KV cache.
         const float* Kc = kv_.K(li);
         const float* Vc = kv_.V(li);

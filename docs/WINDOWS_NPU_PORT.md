@@ -7,6 +7,47 @@ Milestones 1-3 are done (kernel compat probe green, platform leaves
 smoke-clean, Whisper NPU serve transcribes correctly on Windows);
 milestone 4 (packaging/release) is in flight.
 
+## Backend policy (2026-12-18)
+
+Modality-to-backend assignment is fixed by design, not by preset:
+
+- **GPU = LLM only.** The HIP backend serves chat/completions and nothing
+  else. GPU time/memory must not be consumed by audio/vision workloads.
+- **NPU+CPU = everything else.** ASR, TTS, Whisper, vision, embedding,
+  rerank and image run on the HRX NPU backend with CPU heterogeneous
+  offload (host decode layers, `CpuPackScope` host GEMM, KV/norms on host).
+  CPU is always present, so this path needs no HIP code at all.
+
+Consequences:
+
+- NPU builds (`windows-npu`/`linux-npu`, `ENGINE_ENABLE_HIP=OFF`) compile
+  no HIP code: HIP sources are excluded at build time (compile firewall),
+  not merely disabled by a runtime switch. The hip/npu preset axis is
+  being retired in favor of per-OS presets with capability auto-detection
+  (`FASTFLOW_SDK_DIR` -> NPU, ROCm presence -> HIP) and runtime hardware
+  probing for defaults (e.g. gfx1151 -> GPU default, gfx1152 -> NPU).
+- Backend selection is unified: one `--backend gpu|npu` per serve
+  subcommand (image already has it; ASR/TTS gaining it). Env vars remain
+  only as fallback for sidecar batch launching. The remaining env knobs
+  are behavior (`MBUFO_NPU_NO_FUSED`, `MBUFO_NPU_QUANT`) or paths
+  (`MBUFO_*_MODELS_DIR`), not selection.
+- GPU+NPU heterogeneous serving (encoder on GPU + decoder on NPU, GPU
+  prefill + NPU decode) is a future opt-in `--backend hybrid`, not a
+  default; on small iGPUs (gfx1152) sync/transfer costs likely erase the
+  gain.
+
+Windows findings (2026-12-18, Krackan dev machine, windows-npu build):
+
+- **HIP isolation verified**: `objdump -p build/windows-npu/mbufo.exe` imports zero HIP/ROCm/rocBLAS DLLs; `serve asr/tts --backend gpu` fails fast with a clear error on HIP-off builds.
+- **Whisper NPU**: transcribes `jfk.wav` verbatim (`3732 ms`).
+- **Qwen3-ASR NPU (`--backend npu`)**: fixed prefill bug in `Qwen3NpuDecoder::RunLayersImpl` (`else if (fast_host && !append_kv)` so AVX-512 hosts do not fall into `T=1` `DecodeHead` during prefill). Transcribes `jfk.wav` verbatim (`14130.2 ms`).
+- **Qwen3-TTS NPU (`--backend npu`)**: fixed by the same prefill branch fix; Base ICL synthesis completes cleanly (`HTTP 200`, `41718.2 ms`, `161324` bytes WAV).
+- **Qwen3.5-4B Vision NPU (`qwen3.5-4b-npu`)**: fixed three Windows/VLM issues:
+  1. `npu_vision_service.cpp` now shares `hrx_rt.quant()` instead of opening a second `HrxSession`.
+  2. `npu_quant_gemm.cpp` disables `ovl.xclbin` auto-overlay and pipelined overlap on `_WIN32` (plus `runlist` fallback in `HrxSession::FlushPending`), eliminating Windows MCDM `0xc01e0200`.
+  3. `qwen3_decoder_npu.hpp` disables the broken `GdnHeadChunk64Avx512` path (`GdnHeadStep128Avx512` active), fixing VLM garble.
+  Chart smoke (`chart.png`) passes accurately (`A: 28`, `B: 83`, `C: 15`, `214` tokens).
+
 ## Decision: B (keep the HRX backend) over D (switch to XRT)
 
 Two candidate routes existed for Windows NPU support:

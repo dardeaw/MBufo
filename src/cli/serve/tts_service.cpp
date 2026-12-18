@@ -80,14 +80,34 @@ struct TtsService::Impl {
         options.voices.push_back(name);
       }
     }
+    const char* backend_env = std::getenv("MBUFO_TTS_BACKEND");
+    const std::string backend = !options.backend.empty()
+                                    ? options.backend
+                                    : (backend_env != nullptr ? backend_env : "");
+    if (!backend.empty() && backend != "npu" && backend != "gpu") {
+      initialization_error = "invalid TTS backend (expected gpu or npu): " + backend;
+      return;
+    }
+#if defined(ENGINE_ENABLE_HIP)
+    const bool want_npu = (backend == "npu");
+#else
+    if (backend == "gpu") {
+      initialization_error =
+          "GPU backend requested for TTS, but this binary was built without HIP";
+      return;
+    }
+    const bool want_npu = (backend.empty() || backend == "npu");
+#endif
 #ifdef MBUFO_HAVE_D3_NPU
-    // MBUFO_TTS_BACKEND=npu: talker, predictor, vocoder on the NPU (Base checkpoint, speaker_embedding_only cloning).
-    if (!options.runner) {
-      const char* backend = std::getenv("MBUFO_TTS_BACKEND");
-      if (backend != nullptr && std::strcmp(backend, "npu") == 0) {
-        options.runner = MakeQwenTtsNpuRunner(options.model_root.string(), &initialization_error);
-        if (!options.runner) return;
-      }
+    if (!options.runner && want_npu) {
+      options.runner = MakeQwenTtsNpuRunner(options.model_root.string(), &initialization_error);
+      if (!options.runner) return;
+    }
+#else
+    if (want_npu) {
+      initialization_error =
+          "NPU backend requested for TTS, but NPU support is not compiled in";
+      return;
     }
 #endif
     if (!options.runner) {

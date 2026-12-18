@@ -41,6 +41,7 @@ struct TtsServiceOptions {
   models::qwen3_tts::ModelVariant variant{
       models::qwen3_tts::ModelVariant::kCustomVoice};
   std::string model_id;
+  std::string backend;
   std::vector<std::string> voices;
   std::map<std::string, TtsVoicePreset> voice_presets;
   Runner runner;

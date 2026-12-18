@@ -487,6 +487,7 @@ struct SpeechOptions {
   std::filesystem::path model;
   std::size_t context;
   std::string served_model_name;
+  std::string backend;
   std::vector<std::pair<std::string, std::string>> voice_specs;
   std::map<std::string, std::string> voice_text_specs;
   std::map<std::string, std::string> voice_lang_specs;
@@ -503,6 +504,10 @@ void AddSpeechOptions(ArgParser& parser, bool tts, SpeechOptions* options) {
                    "Model", &options->context);
   parser.AddOption("", "--served-model-name", "NAME", "Public API model ID",
                    "Model", &options->served_model_name);
+  parser.AddOption("", "--backend", "gpu|npu",
+                   tts ? "TTS backend (default: npu on HIP-off builds, gpu on HIP builds; env MBUFO_TTS_BACKEND)"
+                       : "ASR backend (default: npu on HIP-off builds, gpu on HIP builds; env MBUFO_ASR_BACKEND)",
+                   "Model", &options->backend);
   if (!tts)
     return;
   parser.AddCustomOption(
@@ -1514,6 +1519,11 @@ int RunServe(std::span<const char* const> args) {
                 << '\n';
       return 2;
     }
+    if (!options.backend.empty() && options.backend != "gpu" &&
+        options.backend != "npu") {
+      std::cerr << "Error: --backend must be gpu or npu\n";
+      return 2;
+    }
     ModelLoadLog load_log(subcommand, options.model);
     if (is_tts) {
       std::map<std::string, server::TtsVoicePreset> voice_presets;
@@ -1529,6 +1539,7 @@ int RunServe(std::span<const char* const> args) {
             .native_context_tokens = options.context,
             .validate_model = true,
             .model_id = options.served_model_name,
+            .backend = options.backend,
             .voices = {},
             .voice_presets = std::move(voice_presets),
             .runner = {},
@@ -1552,6 +1563,7 @@ int RunServe(std::span<const char* const> args) {
             .native_context_tokens = options.context,
             .validate_model = true,
             .model_id = options.served_model_name,
+            .backend = options.backend,
             .runner = {},
         });
       } catch (const std::exception& error) {

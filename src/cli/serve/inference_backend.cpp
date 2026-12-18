@@ -228,6 +228,7 @@ InferenceBackend::InferenceBackend() : impl_(std::make_unique<Impl>()) {
 }
 
 void InferenceBackend::ClearRetainedCaches() {
+#if defined(ENGINE_ENABLE_HIP)
   std::shared_ptr<const Impl::State> state;
   {
     const std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -236,9 +237,11 @@ void InferenceBackend::ClearRetainedCaches() {
   if (state != nullptr && state->scheduler != nullptr) {
     state->scheduler->runner_pool().ClearRetainedCaches();
   }
+#endif
 }
 
 std::size_t InferenceBackend::device_resident_bytes() const {
+#if defined(ENGINE_ENABLE_HIP)
   std::shared_ptr<const Impl::State> state;
   {
     const std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -248,6 +251,9 @@ std::size_t InferenceBackend::device_resident_bytes() const {
   return state->scheduler->runner()
       .ResourceClaim()
       .resident_weights_bytes.value_or(0);
+#else
+  return 0;
+#endif
 }
 
 void InferenceBackend::ReleaseDeviceMemory() const {

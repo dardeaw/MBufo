@@ -80,14 +80,34 @@ struct AsrService::Impl {
     if (options.model_id.empty()) {
       options.model_id = "qwen3-asr-1.7b";
     }
+    const char* backend_env = std::getenv("MBUFO_ASR_BACKEND");
+    const std::string backend = !options.backend.empty()
+                                    ? options.backend
+                                    : (backend_env != nullptr ? backend_env : "");
+    if (!backend.empty() && backend != "npu" && backend != "gpu") {
+      initialization_error = "invalid ASR backend (expected gpu or npu): " + backend;
+      return;
+    }
+#if defined(ENGINE_ENABLE_HIP)
+    const bool want_npu = (backend == "npu");
+#else
+    if (backend == "gpu") {
+      initialization_error =
+          "GPU backend requested for ASR, but this binary was built without HIP";
+      return;
+    }
+    const bool want_npu = (backend.empty() || backend == "npu");
+#endif
 #ifdef MBUFO_HAVE_D3_NPU
-    // MBUFO_ASR_BACKEND=npu: the whole model (audio tower + thinker + LM head) on the XDNA2 NPU, no GPU.
-    if (!options.runner) {
-      const char* backend = std::getenv("MBUFO_ASR_BACKEND");
-      if (backend != nullptr && std::strcmp(backend, "npu") == 0) {
-        options.runner = MakeQwenAsrNpuRunner(options.model_root.string(), &initialization_error);
-        if (!options.runner) return;
-      }
+    if (!options.runner && want_npu) {
+      options.runner = MakeQwenAsrNpuRunner(options.model_root.string(), &initialization_error);
+      if (!options.runner) return;
+    }
+#else
+    if (want_npu) {
+      initialization_error =
+          "NPU backend requested for ASR, but NPU support is not compiled in";
+      return;
     }
 #endif
     if (!options.runner) {

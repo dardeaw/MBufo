@@ -446,11 +446,13 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
   if (const char* od = std::getenv("MBUFO_NPU_OVERLAY_DIR");
       od != nullptr && od[0] != '\0') {
     overlay_dir = od;
+#if !defined(_WIN32)
   } else if (const char* off = std::getenv("MBUFO_NPU_NO_OVERLAY");
              off == nullptr || off[0] == '\0' || off[0] == '0') {
     const std::string cand = dir + "/../overlay_q8";
     if (std::filesystem::exists(cand + "/ovl.xclbin"))
       overlay_dir = cand;
+#endif
   }
   if (!overlay_dir.empty()) {
     const char* od = overlay_dir.c_str();
@@ -1718,7 +1720,11 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     // weights, so nothing is staged while a dispatch runs): while the device
     // works on unit u the host converts the activations of the next chunk and
     // accumulates the result of unit u-1.
+#if defined(_WIN32)
+    bool pipelined = false;
+#else
     bool pipelined = a_bo1 != nullptr && c_bo1 != nullptr;
+#endif
     for (const QuantWeightBlock* b : blks)
       if (b->device() == nullptr) {
         pipelined = false;

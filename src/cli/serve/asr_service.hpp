@@ -21,6 +21,7 @@ struct AsrServiceOptions {
   std::size_t native_context_tokens{1024};
   bool validate_model{true};
   std::string model_id;
+  std::string backend;
   Runner runner;
 };
 

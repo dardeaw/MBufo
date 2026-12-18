@@ -329,6 +329,31 @@ bool HrxSession::FlushPending(std::string* error) {
   bad = hrx::hrx_report(hrx_stream_wait(hrx::rt().stream),
                         "HrxSession::FlushPending wait") ||
         bad;
+#if defined(_WIN32)
+  if (bad) {
+    bool replay_ok = true;
+    for (const auto& orig : pending_) {
+      if (orig.exe_ == nullptr) {
+        replay_ok = false;
+        break;
+      }
+      hrx_executable_retain(orig.exe_);
+      hrx::run single(orig.exe_, orig.ord_);
+      single.binds_ = orig.binds_;
+      hrx::runlist rl;
+      rl.add(std::move(single));
+      rl.execute();
+      if (rl.wait() != ERT_CMD_STATE_COMPLETED) {
+        replay_ok = false;
+        break;
+      }
+    }
+    if (replay_ok) {
+      bad = false;
+      defer_ok_ = false;
+    }
+  }
+#endif
   if (!bad) {
     for (auto& r : pending_)
       if (r.submitted_)

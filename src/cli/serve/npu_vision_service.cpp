@@ -97,7 +97,7 @@ std::string VisionRoot() {
       v != nullptr && *v != '\0')
     return v;
 #if defined(_WIN32)
-  return "C:/mnt/nvme-data/vision-models";
+  return HomeDir() + "/.mbufo/vision-models";
 #else
   return "/mnt/nvme-data/vision-models";
 #endif
@@ -659,19 +659,13 @@ struct NpuVisionService::Impl {
   bool infra_ready{false};
   eng::NpuOpLibrary op_lib;
   eng::HrxNpuRuntime hrx_rt;
-  npu::NpuQuantGemmEngine quant_engine;
   std::map<std::string, std::unique_ptr<LoadedInstance>> loaded;
 
   bool EnsureInfra(std::string* error) {
     if (infra_ready)
       return true;
     eng::RegisterBuiltinOps(&op_lib);
-if (!hrx_rt.Init(error)) return false;
-    // Empty dir: Init resolves $MBUFO_NPU_QUANT_KERNELS, then the
-    // platform default (see npu_quant_gemm.cpp).
-    if (!quant_engine.Init("", error)) {
-      return false;
-    }
+    if (!hrx_rt.Init(error)) return false;
     infra_ready = true;
     return true;
   }
@@ -810,7 +804,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
     }
     if (spec.kind == ModelSpec::Kind::kLfm3Vl) {
       auto vw = std::make_shared<Lfm3VisionWeights>();
-      if (!LoadLfm3Vision(&impl()->quant_engine, spec.primary_dir, vw.get(),
+      if (!LoadLfm3Vision(impl()->hrx_rt.quant(), spec.primary_dir, vw.get(),
                           error))
         return false;
       inst->lfm3_vision = vw;
@@ -969,7 +963,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.eos = {124900, 124894};
     }
     inst->vlm_lm = std::make_unique<eng::VlmLanguageModel>();
-    if (!inst->vlm_lm->Open(spec.primary_dir, &impl()->quant_engine,
+    if (!inst->vlm_lm->Open(spec.primary_dir, impl()->hrx_rt.quant(),
                             std::move(cfg), error)) {
       return false;
     }
@@ -1873,7 +1867,7 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
                               "accurately without commentary.")
                      : std::string(prompt);
   if (!RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
-                       &impl()->quant_engine, image_bytes, ocr_prompt, 768,
+                       impl()->hrx_rt.quant(), image_bytes, ocr_prompt, 768,
                        &reply, &p_tok, &c_tok, error)) {
     return false;
   }
@@ -1936,7 +1930,7 @@ bool NpuVisionService::RunVisionChat(
   }
 
   return RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
-                         &impl()->quant_engine, image_bytes, prompt, max_tokens,
+                         impl()->hrx_rt.quant(), image_bytes, prompt, max_tokens,
                          reply_text, prompt_tokens, completion_tokens, error);
 }
 
