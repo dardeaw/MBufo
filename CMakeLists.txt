@@ -722,17 +722,23 @@ add_library(mbufo_http STATIC
   # the engine library, so no translation unit is linked twice.
   src/models/deepseek_v4_flash/tool_calls.cpp
 )
+set(MBUFO_VERSION_FILE "${CMAKE_SOURCE_DIR}/version.txt")
+if(NOT EXISTS "${MBUFO_VERSION_FILE}")
+  set(MBUFO_VERSION_FILE "")
+endif()
 add_custom_target(mbufo_build_version ALL
   COMMAND ${CMAKE_COMMAND}
     -DSRC_DIR=${CMAKE_SOURCE_DIR}
     -DOUT_FILE=${CMAKE_BINARY_DIR}/generated/mbufo_build_version.hpp
     -DMBUFO_RELEASE_VERSION=${MBUFO_RELEASE_VERSION}
     -P ${CMAKE_SOURCE_DIR}/cmake/gen_version_header.cmake
-  DEPENDS "${CMAKE_SOURCE_DIR}/version.txt"
+  DEPENDS ${MBUFO_VERSION_FILE}
   BYPRODUCTS ${CMAKE_BINARY_DIR}/generated/mbufo_build_version.hpp
 )
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${CMAKE_SOURCE_DIR}/version.txt")
+if(MBUFO_VERSION_FILE)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${MBUFO_VERSION_FILE}")
+endif()
 add_dependencies(mbufo_http mbufo_build_version)
 target_include_directories(mbufo_http PUBLIC ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(mbufo_http PUBLIC mbufo_logging mbufo_core mbufo_qwen3_tts mbufo_qwen3_asr mbufo_qwen_image_21 CURL::libcurl)

@@ -40,10 +40,13 @@ let
       in
       pathString == root
       || builtins.elem relativePath [ "CMakeLists.txt" "LICENSE" "NOTICE" "THIRD_PARTY_NOTICES.md" ]
+      || relativePath == "model_mapping.json"
       || relativePath == "licenses"
       || lib.hasPrefix "licenses/" relativePath
       || relativePath == "cmake"
       || lib.hasPrefix "cmake/" relativePath
+      || relativePath == "include"
+      || lib.hasPrefix "include/" relativePath
       || relativePath == "src"
       || lib.hasPrefix "src/" relativePath
       || relativePath == "tests"
