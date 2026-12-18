@@ -93,9 +93,36 @@ modality about 1.5-2x slower than the same exe run standalone (Whisper 5.9 vs
 process power throttling (EcoQoS) was off; after a restart the slowdown is gone,
 so it looks like process or NPU state that degraded over a long uptime rather
 than a build difference. If it comes back, restart the server and compare before
-profiling. Ejecting NPU models also leaves the server above its idle baseline
-(about 66 MB idle, 2.6-3.5 GB resident after loading and ejecting vision once),
-which needs a leak check.
+profiling.
+
+Memory after ejecting an in-process NPU model (checked 2026-12-19, fresh
+`windows-hip` server, Qwen3.5-4B vision): it is not an unbounded leak, but the
+host memory is not returned to the OS.
+
+- Load + eject without a request returns to the baseline.
+- After one inference request the process keeps about 4.7 GB of committed
+  private memory (baseline 18 MB) even after `/admin/eject`: a few large blocks
+  (2.4 GB + 2 x 0.5 GB) while loaded, then about 36 blocks of 128 MB afterwards.
+- The retained amount is flat across cycles (peak 14.37 / 14.40 / 14.42 GB,
+  retained 6.39 / 6.41 / 6.42 GB with the GPU runtime also initialised, so
+  about +25 MB per load/eject/request cycle) and the next load reuses it
+  (reload takes about 4 s), which points at a pooled allocation (packed-weight
+  and GEMV BO arenas, or the HRX runtime's BO allocator) that is kept for the life
+  of the process rather than a lost pointer.
+- Returning freed CRT heap to the OS does not change it: a `HeapCompact` /
+  `_heapmin` call after eject (the Windows counterpart of the `malloc_trim(0)`
+  already used on Linux) left the retained size unchanged, so it was not kept.
+- Physical impact is smaller than the commit figure: the working set of the
+  idle server falls to about 120 MB once the OS trims it, and the commit limit
+  here is 62 GB, but one 4B model can hold about 4.7 GB of commit for the life of
+  the process.
+
+Next step: find who owns those 128 MB blocks (trace `HrxSession::AllocBo` frees,
+or ask the runtime whether freed BOs are pooled). Because the NPU weight arenas
+live under `src/core/compute/npu/`, the fix belongs with the Linux kernel work.
+Until then the reliable way to return the memory is a server restart, or running
+vision out of process like the ASR/TTS/Whisper sidecars (ejecting a sidecar stops
+its process and releases everything).
 
 Operational note: start the server from a shell that has the user environment
 (`MBUFO_MODELS_DIR`, `MBUFO_VISION_MODELS_DIR`, `MBUFO_VISION_GRAPHS_DIR`).

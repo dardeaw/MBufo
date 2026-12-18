@@ -35,6 +35,9 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# `powershell -File smoke.ps1 -Only a,b` delivers "a,b" as one string; split it.
+$Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Skip = @($Skip | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $script:Results = New-Object System.Collections.Generic.List[object]
 $script:TmpDir = if (Test-Path 'C:\mt\hiptest') { 'C:\mt\hiptest' } else { $env:TEMP }
 
