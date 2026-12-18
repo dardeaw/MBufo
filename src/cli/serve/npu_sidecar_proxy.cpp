@@ -650,12 +650,19 @@ std::string SelfExePath() {
 #endif
 }
 
+std::string ResolveModelsRoot();
+
 std::string TtsModelDir() {
   if (const char* e = std::getenv("MBUFO_TTS_MODEL_DIR");
       e != nullptr && *e != '\0') {
     return e;
   }
-  return "/mnt/nvme-data/mbufo-models/qwen3-tts-1.7b-base";
+  std::error_code ec;
+  const auto root = std::filesystem::path(ResolveModelsRoot());
+  if (std::filesystem::is_directory(root / "qwen3-tts-12hz-1.7b", ec)) {
+    return (root / "qwen3-tts-12hz-1.7b").string();
+  }
+  return (root / "qwen3-tts-1.7b-base").string();
 }
 
 std::string AsrModelDir() {
@@ -663,7 +670,18 @@ std::string AsrModelDir() {
       e != nullptr && *e != '\0') {
     return e;
   }
-  return "/mnt/nvme-data/mbufo-models/qwen3-asr-1.7b";
+  return (std::filesystem::path(ResolveModelsRoot()) / "qwen3-asr-1.7b")
+      .string();
+}
+
+std::string WhisperModelPath() {
+  if (const char* e = std::getenv("MBUFO_WHISPER_MODEL");
+      e != nullptr && *e != '\0') {
+    return e;
+  }
+  return (std::filesystem::path(ResolveModelsRoot()) / "whisper-v3-turbo" /
+          "ggml-large-v3-turbo.bin")
+      .string();
 }
 
 std::string ResolveRepoDir() {
@@ -828,17 +846,15 @@ bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
       break;
     }
     case SidecarLaunchSpec::Kind::kNpuAsr:
-      *out = {"/usr/bin/env", "MBUFO_ASR_BACKEND=npu", SelfExePath(), "serve",
-              "asr", "--model", AsrModelDir(), "--port", port};
+      *out = {SelfExePath(), "serve", "asr", "--backend", "npu",
+              "--model", AsrModelDir(), "--port", port};
       break;
     case SidecarLaunchSpec::Kind::kNpuTts:
-      *out = {"/usr/bin/env", "MBUFO_TTS_BACKEND=npu", SelfExePath(), "serve",
-              "tts", "--model", TtsModelDir(), "--port", port};
+      *out = {SelfExePath(), "serve", "tts", "--backend", "npu",
+              "--model", TtsModelDir(), "--port", port};
       break;
     case SidecarLaunchSpec::Kind::kNpuWhisper: {
-      std::string ggml = "/mnt/nvme-data/mbufo-models/whisper-v3-turbo/ggml-large-v3-turbo.bin";
-      if (const char* e = std::getenv("MBUFO_WHISPER_MODEL"); e != nullptr && *e != '\0') ggml = e;
-      *out = {SelfExePath(), "serve", "whisper", "-m", ggml,
+      *out = {SelfExePath(), "serve", "whisper", "-m", WhisperModelPath(),
               "--served-model-name", "whisper-v3-turbo", "--port", port};
       break;
     }
@@ -936,22 +952,7 @@ const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
       {"whisper-turbo-npu", "Whisper-V3-Turbo (XDNA2 NPU, in-process)", "npu", "asr", "AUDIO", 8764,
        "http://127.0.0.1:8764", "/health", "/v1/audio/transcriptions", 2500,
        SidecarLaunchSpec::Kind::kNpuWhisper, "", ""},
-      {"qwen3-tts-1.7b", "Qwen3-TTS-12Hz-1.7B-Base (gufo sidecar)", "gpu", "tts", "AUDIO", 8765,
-       "http://127.0.0.1:8765", "/v1/audio/voices", "/v1/audio/speech", 4700,
-       SidecarLaunchSpec::Kind::kGufoTts, "", ""},
-      {"qwen3-asr-1.7b", "Qwen3-ASR-1.7B (gufo sidecar)", "gpu", "asr", "AUDIO", 8767,
-       "http://127.0.0.1:8767", "/health", "/v1/audio/transcriptions", 4500,
-       SidecarLaunchSpec::Kind::kGufoAsr, "", ""},
-      {"flux2-klein-4b", "FLUX.2-klein-4B (ROCm GPU diffusers)", "gpu",
-       "image_generation", "IMAGE", 8768, "http://127.0.0.1:8768", "/health",
-       "/v1/images/generations", 15500,
-       SidecarLaunchSpec::Kind::kPyImageSidecar, "flux2-klein-4b", "", 4},
-      {"z-image-turbo", "Z-Image-Turbo (ROCm GPU diffusers)", "gpu",
-       "image_generation", "IMAGE", 8769, "http://127.0.0.1:8769", "/health",
-       "/v1/images/generations", 18000,
-       SidecarLaunchSpec::Kind::kPyImageSidecar, "z-image-turbo", "", 9},
-      // In-process XDNA2 NPU variants (own processes and ports, so they run
-      // next to the GPU variants above; route by model id, e.g. "z-image-turbo-npu").
+      // In-process XDNA2 NPU variants (safetensors -> NPU-only; GPU sidecars removed).
       {"qwen3-asr-1.7b-npu", "Qwen3-ASR-1.7B (XDNA2 NPU, in-process)", "npu", "asr", "AUDIO", 8787,
        "http://127.0.0.1:8787", "/health", "/v1/audio/transcriptions", 5000,
        SidecarLaunchSpec::Kind::kNpuAsr, "", ""},
@@ -1118,15 +1119,8 @@ bool SidecarModelAvailable(const SidecarLaunchSpec& spec) {
     case SidecarLaunchSpec::Kind::kGufoAsr:
     case SidecarLaunchSpec::Kind::kNpuAsr:
       return std::filesystem::is_directory(AsrModelDir(), ec);
-    case SidecarLaunchSpec::Kind::kNpuWhisper: {
-      std::string ggml =
-          "/mnt/nvme-data/mbufo-models/whisper-v3-turbo/"
-          "ggml-large-v3-turbo.bin";
-      if (const char* e = std::getenv("MBUFO_WHISPER_MODEL");
-          e != nullptr && *e != '\0')
-        ggml = e;
-      return std::filesystem::exists(ggml, ec);
-    }
+    case SidecarLaunchSpec::Kind::kNpuWhisper:
+      return std::filesystem::exists(WhisperModelPath(), ec);
     case SidecarLaunchSpec::Kind::kPyImageSidecar: {
       const std::filesystem::path script =
           std::filesystem::path(ResolveRepoDir()) /

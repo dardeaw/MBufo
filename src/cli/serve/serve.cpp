@@ -1916,8 +1916,8 @@ int RunServe(std::span<const char* const> args) {
                     : dm.kv_cache_quant;
             startup_kv_overridden = true;
           }
-          startup_device = dm.device.empty() ? "gpu" : dm.device;
-          startup_npu_quant = dm.npu_quant;
+          startup_device = (dm.device == "npu") ? "npu" : "gpu";
+          startup_npu_quant = (startup_device == "npu") ? dm.npu_quant : "";
           speculative_backend = dm.speculative.empty() ? "off" : dm.speculative;
           if (speculative_backend == "mtp") {
             mtp_model_path = dm.draft_model_path;
@@ -2444,8 +2444,8 @@ int RunServe(std::span<const char* const> args) {
                                  ? std::string(server::kDefaultKvQuant)
                                  : extra.kv_cache_quant;
         req.kv_cache_quant_supplied = !extra.kv_cache_quant.empty();
-        req.device = extra.device.empty() ? "gpu" : extra.device;
-        req.npu_quant = extra.npu_quant;
+        req.device = (extra.device == "npu") ? "npu" : "gpu";
+        req.npu_quant = (req.device == "npu") ? extra.npu_quant : "";
         req.speculative = extra.speculative.empty() ? "off" : extra.speculative;
         req.draft_model_path = extra.draft_model_path;
         req.vision_model_path = extra.vision_model_path;

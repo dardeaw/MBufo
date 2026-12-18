@@ -6,10 +6,8 @@
   "match_priority": "Match by GGUF general.architecture / safetensors config.json architectures first, then filename_patterns.",
   "backends": [
    "gpu_hip",
-   "npu_bf16",
-   "npu_q8_bfp16",
-   "npu_q4_q4nx",
-   "npu_flm_sidecar",
+   "npu",
+   "npu_sidecar",
    "cpu"
   ]
  },
@@ -1243,8 +1241,7 @@
     "recommended": "Q8_0"
    },
    "supported_backends": [
-    "gpu_hip",
-    "npu"
+    "gpu_hip"
    ],
    "recommended_backend": "gpu_hip",
    "speculative": [],
@@ -1314,8 +1311,7 @@
     "recommended": "Q4_K_M"
    },
    "supported_backends": [
-    "gpu_hip",
-    "npu"
+    "gpu_hip"
    ],
    "recommended_backend": "gpu_hip",
    "speculative": [],
@@ -1442,7 +1438,7 @@
    },
    "supported_backends": [
     "gpu_hip",
-    "npu_bf16"
+    "npu"
    ],
    "recommended_backend": "gpu_hip",
    "speculative": [],
@@ -1454,7 +1450,11 @@
    "default_subdir": "qwen3-embedding-0.6b",
    "certified_quants": [
     "Q8_0"
-   ]
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8"
   },
   {
    "id": "bge-m3",
@@ -1493,7 +1493,7 @@
    },
    "supported_backends": [
     "gpu_hip",
-    "npu_bf16"
+    "npu"
    ],
    "recommended_backend": "gpu_hip",
    "npu_spec": {
@@ -1509,7 +1509,11 @@
    "speculative": [],
    "certified_quants": [
     "Q4_K_M"
-   ]
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8"
   },
   {
    "id": "embeddinggemma-2",
@@ -1546,11 +1550,9 @@
    },
    "supported_backends": [
     "gpu_hip",
-    "npu_bf16",
-    "npu_q8_bfp16",
-    "npu_q4_q4nx"
+    "npu"
    ],
-   "recommended_backend": "npu_q8_bfp16",
+   "recommended_backend": "npu",
    "npu_spec": {
     "runtime": "npu_embgemma2_runtime",
     "kernel_dir_bf16": "embgemma2_s128",
@@ -1571,7 +1573,13 @@
    "speculative": [],
    "certified_quants": [
     "BF16"
-   ]
+   ],
+   "npu_quants": [
+    "bf16",
+    "q8",
+    "q4"
+   ],
+   "recommended_npu_quant": "q8"
   },
   {
    "id": "bge-reranker-v2-m3",
@@ -1609,7 +1617,7 @@
    },
    "supported_backends": [
     "gpu_hip",
-    "npu_bf16"
+    "npu"
    ],
    "recommended_backend": "gpu_hip",
    "npu_spec": {
@@ -1625,7 +1633,11 @@
    "speculative": [],
    "certified_quants": [
     "Q4_K_M"
-   ]
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8"
   },
   {
    "id": "qwen3-reranker-0.6b",
@@ -1663,7 +1675,7 @@
    },
    "supported_backends": [
     "gpu_hip",
-    "npu_bf16"
+    "npu"
    ],
    "recommended_backend": "gpu_hip",
    "http_routes": [
@@ -1674,7 +1686,11 @@
    "speculative": [],
    "certified_quants": [
     "Q8_0"
-   ]
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8"
   },
   {
    "id": "qwen3-asr-1.7b",
@@ -1710,10 +1726,9 @@
     "recommended": "BF16"
    },
    "supported_backends": [
-    "gpu_hip",
-    "npu_q8_bfp16"
+    "npu"
    ],
-   "recommended_backend": "gpu_hip",
+   "recommended_backend": "npu",
    "npu_spec": {
     "runtime": "npu_quant_models",
     "kernel_dir_quant": "quant_gemm",
@@ -1728,7 +1743,11 @@
    "speculative": [],
    "certified_quants": [
     "BF16"
-   ]
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8"
   },
   {
    "id": "qwen3-tts-12hz-1.7b",
@@ -1764,10 +1783,9 @@
     "recommended": "BF16"
    },
    "supported_backends": [
-    "gpu_hip",
-    "npu_q8_bfp16"
+    "npu"
    ],
-   "recommended_backend": "gpu_hip",
+   "recommended_backend": "npu",
    "npu_spec": {
     "runtime": "npu_quant_models",
     "kernel_dir_quant": "quant_gemm",
@@ -1782,7 +1800,11 @@
    "speculative": [],
    "certified_quants": [
     "BF16"
-   ]
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8"
   },
   {
    "id": "qwen-image-2.1",
@@ -1911,9 +1933,9 @@
     "recommended": "Q4NX"
    },
    "supported_backends": [
-    "npu_flm_sidecar"
+    "npu_sidecar"
    ],
-   "recommended_backend": "npu_flm_sidecar",
+   "recommended_backend": "npu_sidecar",
    "http_routes": [
     "/v1/systemone"
    ],
@@ -1954,9 +1976,9 @@
     "recommended": "Q4NX"
    },
    "supported_backends": [
-    "npu_flm_sidecar"
+    "npu_sidecar"
    ],
-   "recommended_backend": "npu_flm_sidecar",
+   "recommended_backend": "npu_sidecar",
    "http_routes": [
     "/v1/audio/transcriptions"
    ],
@@ -1999,9 +2021,9 @@
     "recommended": "q4_q4nx"
    },
    "supported_backends": [
-    "npu_q8_bfp16"
+    "npu"
    ],
-   "recommended_backend": "npu_q8_bfp16",
+   "recommended_backend": "npu",
    "npu_spec": {
     "runtime": "npu_quant_models",
     "kernel_dir_quant": "quant_gemm",
@@ -2015,7 +2037,11 @@
    "speculative": [],
    "certified_quants": [
     "q4_q4nx"
-   ]
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8"
   },
   {
    "id": "z-image-turbo",
@@ -2048,9 +2074,9 @@
     "recommended": "q4_q4nx"
    },
    "supported_backends": [
-    "npu_q8_bfp16"
+    "npu"
    ],
-   "recommended_backend": "npu_q8_bfp16",
+   "recommended_backend": "npu",
    "npu_spec": {
     "runtime": "npu_quant_models",
     "kernel_dir_quant": "quant_gemm",
@@ -2064,7 +2090,11 @@
    "speculative": [],
    "certified_quants": [
     "q4_q4nx"
-   ]
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8"
   }
  ]
 }

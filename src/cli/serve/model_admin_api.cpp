@@ -134,9 +134,26 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
   // the arch but its 1048576 native already covers the ladder, so the UI
   // treats >native options as YaRN only for Flash-Next via native_context).
   facts.yarn_extension_supported = (a == "qwen4exp");
-  // NPU lane truth, mirroring the same gate: only these encoder archs run on
-  // XDNA2 in-process. Single source for catalog + UI device switching.
-  facts.npu_capable = (a == "embedding_gemma2" || a == "bert" || a == "qwen3");
+  // NPU lane truth, mirroring InferenceBackend::load: only these encoder
+  // archs run on XDNA2 in-process (qwen3 chat GGUFs are GPU-only).
+  bool qwen3_encoder = false;
+  if (a == "qwen3") {
+    if (reader->GetMetadataUint32("qwen3.pooling_type").has_value()) {
+      qwen3_encoder = true;
+    } else {
+      std::string ident(reader->GetMetadataString("general.name").value_or(""));
+      ident += ' ';
+      ident += reader->GetMetadataString("general.basename").value_or("");
+      ident += ' ';
+      ident += path;
+      for (auto& ch : ident) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      qwen3_encoder = (ident.find("rerank") != std::string::npos);
+    }
+  }
+  facts.npu_capable =
+      (a == "embedding_gemma2" || a == "bert" || qwen3_encoder);
   return facts;
 }
 
@@ -1352,13 +1369,29 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["family"] = f.family;
     item["path"] = full_path;
     item["relative_path"] = rel_path;
-    // In-process GGUF entries are HIP/GPU resident (see npu_lane.hpp).
     item["backend"] = "gpu";
     item["sidecar"] = false;
     item["actionable"] = true;
-    // Single source: the GGUF architecture gate in InferenceBackend::load
-    // (bert / embedding_gemma2 / qwen3 encoders run on the NPU lane).
+    item["execution_kind"] = "gguf";
     item["npu_capable"] = facts.npu_capable;
+    {
+      json::Value devs = json::Value::array();
+      devs.push_back("gpu");
+      if (facts.npu_capable)
+        devs.push_back("npu");
+      item["allowed_devices"] = std::move(devs);
+      json::Value nqs = json::Value::array();
+      if (facts.npu_capable) {
+        if (facts.architecture == "embedding_gemma2") {
+          nqs.push_back("bf16");
+          nqs.push_back("q8");
+          nqs.push_back("q4");
+        } else {
+          nqs.push_back("q8");
+        }
+      }
+      item["allowed_npu_quants"] = std::move(nqs);
+    }
     item["architecture"] = facts.architecture;
     item["native_context"] = facts.native_context;
     item["yarn_extension_supported"] = facts.yarn_extension_supported;
@@ -1509,6 +1542,18 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       item["is_default"] = false;
       item["running"] = npu_loaded;
       item["npu_capable"] = ed.npu_capable;
+      item["execution_kind"] = (std::string(ed.backend) == "npu")
+                                   ? "npu_safetensors"
+                                   : "gpu_safetensors";
+      {
+        json::Value devs = json::Value::array();
+        devs.push_back(ed.backend);
+        item["allowed_devices"] = std::move(devs);
+        json::Value nqs = json::Value::array();
+        if (ed.npu_capable)
+          nqs.push_back("q8");
+        item["allowed_npu_quants"] = std::move(nqs);
+      }
       item["path"] = dir.string();
       item["suggested_mmproj"] = "";
       item["suggested_draft"] = "";
@@ -1586,6 +1631,14 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       item["capabilities"] = std::move(caps);
       item["backend"] = spec.backend;
       item["sidecar"] = true;
+      item["execution_kind"] =
+          (std::string(spec.backend) == "npu") ? "npu_sidecar" : "gpu_sidecar";
+      {
+        json::Value devs = json::Value::array();
+        devs.push_back(spec.backend);
+        item["allowed_devices"] = std::move(devs);
+        item["allowed_npu_quants"] = json::Value::array();
+      }
       item["warm"] = sc_status.warm;
       item["warmup_ms"] = sc_status.warmup_ms;
       item["actionable"] = true;
@@ -1652,6 +1705,18 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["sidecar"] = false;
     item["actionable"] = true;
     item["npu_capable"] = true;
+    item["execution_kind"] = "npu_safetensors";
+    {
+      json::Value devs = json::Value::array();
+      devs.push_back("npu");
+      item["allowed_devices"] = std::move(devs);
+      json::Value nqs = json::Value::array();
+      const bool is_q4nx =
+          (v.id.find("got-ocr") != std::string::npos ||
+           v.id.find("lfm3") != std::string::npos);
+      nqs.push_back(is_q4nx ? "q4nx" : "q8");
+      item["allowed_npu_quants"] = std::move(nqs);
+    }
     item["note"] = v.note;
     item["size_mib"] = static_cast<std::uint64_t>(v.disk_mib);
     item["file_size_mib"] = static_cast<std::uint64_t>(v.disk_mib);
@@ -1725,6 +1790,14 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       auto npu_spec = npu_registry_->Resolve(npu_id);
       if (npu_spec != nullptr &&
           npu_spec->kind == mbufo::core::npu::NpuArtifactKind::kNpuInProcess) {
+        const std::string req_dev =
+            pre.is_object() ? pre.member_str("device", "npu") : "npu";
+        if (req_dev != "npu") {
+          return AdminErr(400, "Bad Request",
+                          "NPU in-process model '" + npu_id +
+                              "' only supports device='npu'",
+                          "invalid_device");
+        }
 #ifdef MBUFO_ENABLE_NPU
         const std::string quant =
             pre.is_object() ? pre.member_str("npu_quant", "q8") : "q8";
@@ -1787,6 +1860,28 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       }
     }
     if (!npu_id.empty() && GlobalNpuVisionService().IsKnown(npu_id)) {
+      const std::string req_dev =
+          pre.is_object() ? pre.member_str("device", "npu") : "npu";
+      if (req_dev != "npu") {
+        return AdminErr(400, "Bad Request",
+                        "NPU vision model '" + npu_id +
+                            "' only supports device='npu'",
+                        "invalid_device");
+      }
+      const std::string req_nq =
+          pre.is_object() ? pre.member_str("npu_quant", "") : "";
+      if (!req_nq.empty()) {
+        const bool is_q4nx =
+            (npu_id.find("got-ocr") != std::string::npos ||
+             npu_id.find("lfm3") != std::string::npos);
+        const std::string want_nq = is_q4nx ? "q4nx" : "q8";
+        if (req_nq != want_nq) {
+          return AdminErr(400, "Bad Request",
+                          "npu_quant for '" + npu_id + "' is fixed to '" +
+                              want_nq + "'",
+                          "invalid_npu_quant");
+        }
+      }
 #ifdef MBUFO_ENABLE_NPU
       {
         std::lock_guard lock(loading_state_mutex_);
@@ -1898,6 +1993,12 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
         body.member_str("id", body.member_str("model", ""));
     if (const auto* sc0 = !want_id.empty() ? FindSidecarSpec(want_id) : nullptr;
         sc0 != nullptr) {
+      if (request.device != sc0->backend) {
+        return AdminErr(400, "Bad Request",
+                        "Sidecar '" + want_id + "' only supports device='" +
+                            std::string(sc0->backend) + "'",
+                        "invalid_device");
+      }
       request.id = want_id;
       std::lock_guard serialize(load_mutex_);
       {
@@ -1965,6 +2066,33 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
                     "dynamic model loading is not enabled", "loader_disabled");
   if (request.path.empty())
     return AdminErr(400, "Bad Request", "'path' is required", "missing_path");
+  {
+    const GgufCatalogFacts gf = ReadGgufCatalogFacts(request.path);
+    if (request.device == "npu" && !gf.npu_capable) {
+      return AdminErr(400, "Bad Request",
+                      "GGUF architecture '" + gf.architecture +
+                          "' only supports device='gpu'",
+                      "invalid_device");
+    }
+    if (request.device == "npu" && !request.npu_quant.empty()) {
+      if (gf.architecture == "embedding_gemma2") {
+        if (request.npu_quant != "bf16" && request.npu_quant != "q8" &&
+            request.npu_quant != "q4") {
+          return AdminErr(400, "Bad Request",
+                          "npu_quant for embeddinggemma-2 must be bf16, q8, or q4",
+                          "invalid_npu_quant");
+        }
+      } else if (request.npu_quant != "q8") {
+        return AdminErr(400, "Bad Request",
+                        "npu_quant for '" + gf.architecture +
+                            "' is fixed to 'q8'",
+                        "invalid_npu_quant");
+      }
+    }
+    if (request.device == "gpu") {
+      request.npu_quant.clear();
+    }
+  }
   if (request.session_count == 0)
     request.session_count = 1;
   if (request.id.empty())
@@ -2511,6 +2639,33 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   request.path = body.member_str("path", old_info->path);
   if (request.path.empty())
     return AdminErr(400, "Bad Request", "'path' is required", "missing_path");
+  {
+    const GgufCatalogFacts gf = ReadGgufCatalogFacts(request.path);
+    if (request.device == "npu" && !gf.npu_capable) {
+      return AdminErr(400, "Bad Request",
+                      "GGUF architecture '" + gf.architecture +
+                          "' only supports device='gpu'",
+                      "invalid_device");
+    }
+    if (request.device == "npu" && !request.npu_quant.empty()) {
+      if (gf.architecture == "embedding_gemma2") {
+        if (request.npu_quant != "bf16" && request.npu_quant != "q8" &&
+            request.npu_quant != "q4") {
+          return AdminErr(400, "Bad Request",
+                          "npu_quant for embeddinggemma-2 must be bf16, q8, or q4",
+                          "invalid_npu_quant");
+        }
+      } else if (request.npu_quant != "q8") {
+        return AdminErr(400, "Bad Request",
+                        "npu_quant for '" + gf.architecture +
+                            "' is fixed to 'q8'",
+                        "invalid_npu_quant");
+      }
+    }
+    if (request.device == "gpu") {
+      request.npu_quant.clear();
+    }
+  }
 
   if (const auto* aliases = body.find("aliases");
       aliases != nullptr && aliases->is_array()) {

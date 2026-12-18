@@ -1718,47 +1718,38 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       return null;
     }
 
-    function mappingSupportsGpu(entry) {
-      return !!(entry && (entry.supported_backends || []).some(b => b.startsWith('gpu')));
+    function allowedDevicesOf(m) {
+      if (m && Array.isArray(m.allowed_devices) && m.allowed_devices.length > 0) {
+        return m.allowed_devices.map(d => String(d).toLowerCase());
+      }
+      if (m && m.sidecar) return [backendOf(m) === 'NPU' ? 'npu' : 'gpu'];
+      if (m && (m.backend || '').toLowerCase() === 'npu') return ['npu'];
+      if (m && m.npu_capable) return ['gpu', 'npu'];
+      return ['gpu'];
     }
 
-    function mappingSupportsNpu(entry) {
-      return !!(entry && (entry.supported_backends || []).some(b => b.startsWith('npu')));
+    function allowedNpuQuantsOf(m) {
+      if (m && Array.isArray(m.allowed_npu_quants)) {
+        return m.allowed_npu_quants.map(q => String(q).toLowerCase());
+      }
+      return [];
     }
 
     function isDualCapable(m) {
-      const entry = m._mapping || findMappingForCatalog(m);
-      if (entry) return mappingSupportsGpu(entry) && mappingSupportsNpu(entry);
-      return !!m.npu_capable && !m.sidecar;
+      return allowedDevicesOf(m).length > 1;
     }
 
     function defaultDeviceFor(m) {
-      const entry = m._mapping || findMappingForCatalog(m);
-      if (m.sidecar) return backendOf(m) === 'NPU' ? 'npu' : 'gpu';
-      if ((m.backend || '').toLowerCase() === 'npu') return 'npu';
-      if (entry) {
-        const hasGpu = mappingSupportsGpu(entry);
-        const hasNpu = mappingSupportsNpu(entry);
-        if (hasGpu && hasNpu) return 'npu';  // dual-capable defaults to NPU
-        if (hasNpu && !hasGpu) return 'npu';
-      }
-      if (m.npu_capable) return 'npu';
-      return 'gpu';
+      const devs = allowedDevicesOf(m);
+      if (devs.length === 1) return devs[0];
+      return devs.includes('npu') ? 'npu' : 'gpu';
     }
 
-    // Effective catalog default: the static default above, except that an
-    // explicit GPU device filter temporarily flips an UNLOADED dual-capable
-    // (GPU+NPU) model to GPU. A loaded model always reports its actual
-    // backend and never a "(Default)" badge. Pure-NPU models stay 'npu'
-    // (filtered out under GPU anyway); NPU/ALL filters keep the static
-    // default. Nothing is persisted.
     function catalogDefaultDeviceFor(m, isLoaded) {
-      const base = defaultDeviceFor(m);
-      if (base !== 'npu' || m.sidecar || isLoaded) return base;
-      if (m.loaded || m.running) return (m.backend || '').toLowerCase() === 'npu' ? 'npu' : 'gpu';
-      if (selectedDevice !== 'GPU') return base;
-      if (!isDualCapable(m)) return base;
-      return 'gpu';
+      if (isLoaded || (m && (m.loaded || m.running))) {
+        return (m.backend || '').toLowerCase() === 'npu' ? 'npu' : 'gpu';
+      }
+      return defaultDeviceFor(m);
     }
 
     function isCatalogModelLoaded(m) {
@@ -2058,17 +2049,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
 
     function supportsDevice(m, dev) {
-      if (m.sidecar) return backendOf(m) === dev;
-      const entry = m._mapping || findMappingForCatalog(m);
-      if (dev === 'NPU') {
-        if (backendOf(m) === 'NPU' || m.npu_capable) return true;
-        return mappingSupportsNpu(entry);
-      }
-      if (dev === 'GPU') {
-        if (backendOf(m) === 'GPU') return true;
-        return mappingSupportsGpu(entry);
-      }
-      return true;
+      return allowedDevicesOf(m).includes(String(dev).toLowerCase());
     }
 
     function renderDevicePills() {
@@ -2654,19 +2635,15 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const badges = [];
         if (m.sidecar) {
           badges.push(renderBackendBadge(m));
-        } else if (dual) {
-          if (isLoaded) {
-            // Loaded dual-capable models show only their actual backend.
-            badges.push(renderBackendBadge(m));
-          } else if (catalogDefaultDeviceFor(m, isLoaded) === 'gpu') {
-            badges.push(`<span class="badge badge-primary" title="Default: GPU (GPU filter active; switchable to NPU in Configure)">🎮 GPU (Default)</span>`);
-            badges.push(`<span class="badge badge-amber" title="Also supports NPU (XDNA2)">⚡ NPU</span>`);
-          } else {
-            badges.push(`<span class="badge badge-amber" title="Default: NPU (switchable to GPU in Configure)">⚡ NPU (Default)</span>`);
-            badges.push(`<span class="badge badge-primary" title="Also supports GPU HIP">🎮 GPU</span>`);
-          }
+        } else if (dual && !isLoaded) {
+          badges.push(`<span class="badge badge-amber" title="GGUF dual-path: supports NPU">⚡ NPU</span>`);
+          badges.push(`<span class="badge badge-primary" title="GGUF dual-path: supports GPU HIP">🎮 GPU</span>`);
         } else {
           badges.push(renderBackendBadge(m));
+        }
+        const nqs = allowedNpuQuantsOf(m);
+        if (nqs.length === 1 && defaultDeviceFor(m) === 'npu') {
+          badges.push(`<span class="badge">${escHtml(nqs[0].toUpperCase())}</span>`);
         }
         badges.push(renderCapabilityBadges(m.capabilities || []));
         badges.push(`<span class="badge">~${fmtGiB(m.estimated_resident_mib || m.size_mib)} VRAM</span>`);
@@ -2899,13 +2876,22 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       if (!isGpuChat) document.getElementById('lm-kv').value = 'fp16';
       else if (resetSelections) populateKvOptions(m, document.getElementById('lm-kv').value);
 
-      const isEmbGemma = (m.id_suggestion || '').toLowerCase().includes('embeddinggemma');
-      const npuInProcess =
-        !isSidecar && typeof backendOf === 'function' &&
-        backendOf(m) === 'NPU';
+      const devs = allowedDevicesOf(m);
+      const devWrap = document.getElementById('lm-device-wrap');
+      if (devWrap) devWrap.style.display = (devs.length > 1) ? 'block' : 'none';
+
+      const nqs = allowedNpuQuantsOf(m);
       document.getElementById('lm-npu-quant-wrap').style.display =
-        (dev === 'npu' && !isSidecar && (isEmbGemma || npuInProcess)) ? 'block' : 'none';
-      document.getElementById('lm-npu-note').style.display = (dev === 'npu') ? 'block' : 'none';
+        (dev === 'npu' && !isSidecar && nqs.length > 1) ? 'block' : 'none';
+      const npuNote = document.getElementById('lm-npu-note');
+      if (dev === 'npu') {
+        const fixedTxt = nqs.length === 1 ? ` · Fixed Quant: ${nqs[0].toUpperCase()}` : '';
+        const lockTxt = devs.length === 1 ? ' · Device locked by artifact type' : '';
+        npuNote.textContent = `⚡ NPU (XDNA2) executes requests serially via NpuDeviceLock + AdmissionQueue${fixedTxt}${lockTxt}.`;
+        npuNote.style.display = 'block';
+      } else {
+        npuNote.style.display = 'none';
+      }
 
       // Speculative & Draft Path: auto-select default when supported; hide when unsupported.
       const compatDrafts = Array.isArray(m.compatible_drafts) ? m.compatible_drafts : [];
@@ -3023,26 +3009,12 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : 'k8v4');
 
       const devSel = document.getElementById('lm-device');
-      if (m.sidecar) {
-        const scDual = isDualCapable(m);
-        devSel.value = defaultDeviceFor(m);
-        devSel.disabled = !scDual;
-        devSel.title = scDual
-          ? 'Sidecar launch path runs on GPU (HIP); NPU runtime verified in model mapping but no NPU sidecar launcher is wired yet'
-          : (backendOf(m) === 'NPU' ? 'NPU sidecar' : 'GPU sidecar');
-      } else {
-        const dual = isDualCapable(m);
-        const npuOk = !!(m.npu_capable || (m._mapping && mappingSupportsNpu(m._mapping)) || backendOf(m) === 'NPU');
-        const gpuOk = !m._mapping || mappingSupportsGpu(m._mapping) || backendOf(m) === 'GPU';
-        const effDev = catalogDefaultDeviceFor(m, isCatalogModelLoaded(m));
-        devSel.value = effDev;
-        devSel.disabled = !(dual || (npuOk && gpuOk));
-        devSel.title = (dual || (npuOk && gpuOk))
-          ? (effDev === 'gpu' && selectedDevice === 'GPU'
-             ? 'GPU filter active: dual-capable model defaults to GPU, switchable to NPU'
-             : 'Dual-capable: defaults to NPU, switchable between NPU and GPU')
-          : (npuOk ? 'NPU model' : 'GPU model');
-      }
+      const devs = allowedDevicesOf(m);
+      devSel.value = catalogDefaultDeviceFor(m, isCatalogModelLoaded(m));
+      devSel.disabled = devs.length <= 1;
+      devSel.title = devs.length > 1
+        ? 'Dual-capable GGUF encoder: switch between NPU and GPU here.'
+        : `Locked to ${devSel.value.toUpperCase()} by artifact kind (${m.execution_kind || 'fixed'})`;
 
       document.getElementById('lm-img-dtype').value = m.image_dtype || 'bf16';
       document.getElementById('lm-img-steps').value = m.image_steps || (m.id_suggestion && m.id_suggestion.includes('z-image') ? 9 : 4);
@@ -3174,16 +3146,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
       const devSel = document.getElementById('lm-device');
       const curDev = (loaded.backend || '').toLowerCase() === 'npu' ? 'npu' : 'gpu';
-      if (merged.sidecar) {
-        devSel.value = curDev;
-        devSel.disabled = true;
-      } else {
-        const dual = isDualCapable(merged);
-        const npuOk = !!(merged.npu_capable || (merged._mapping && mappingSupportsNpu(merged._mapping)) || curDev === 'npu');
-        const gpuOk = !merged._mapping || mappingSupportsGpu(merged._mapping) || curDev === 'gpu';
-        devSel.value = curDev;
-        devSel.disabled = !(dual || (npuOk && gpuOk));
-      }
+      devSel.value = curDev;
+      devSel.disabled = allowedDevicesOf(merged).length <= 1;
 
       populateCtxOptions(merged, loaded.context_length || defaultCtxFor(merged));
 
@@ -3279,16 +3243,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
       const devSel = document.getElementById('lm-device');
       const curDev = (item.device || '').toLowerCase() === 'npu' ? 'npu' : 'gpu';
-      if (merged.sidecar) {
-        devSel.value = curDev;
-        devSel.disabled = true;
-      } else {
-        const dual = isDualCapable(merged);
-        const npuOk = !!(merged.npu_capable || (merged._mapping && mappingSupportsNpu(merged._mapping)) || curDev === 'npu');
-        const gpuOk = !merged._mapping || mappingSupportsGpu(merged._mapping) || curDev === 'gpu';
-        devSel.value = curDev;
-        devSel.disabled = !(dual || (npuOk && gpuOk));
-      }
+      devSel.value = curDev;
+      devSel.disabled = allowedDevicesOf(merged).length <= 1;
 
       populateCtxOptions(merged, item.max_context || defaultCtxFor(merged));
 
@@ -3395,7 +3351,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         sessions: 1,
         kv_quant: isGpuChat ? (kvOpts.includes('k8v4') ? 'k8v4' : (kvOpts[0] || 'f16')) : 'f16',
         device: dev,
-        npu_quant: dev === 'npu' ? 'q8' : '',
+        npu_quant: (dev === 'npu' && !m.sidecar) ? (allowedNpuQuantsOf(m)[0] || 'q8') : '',
         speculative: useSpec ? m.suggested_speculative : 'off',
         draft_model_path: useSpec ? m.suggested_draft : '',
         mmproj_path: (isGpuChat && m.supports_mmproj && m.suggested_mmproj) ? m.suggested_mmproj : '',
@@ -3517,7 +3473,11 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           ? document.getElementById('lm-kv').value
           : 'fp16',
         device: dev,
-        npu_quant: (dev === 'npu' && document.getElementById('lm-npu-quant-wrap').style.display !== 'none') ? document.getElementById('lm-npu-quant').value : '',
+        npu_quant: (dev === 'npu' && !m.sidecar)
+          ? (document.getElementById('lm-npu-quant-wrap').style.display !== 'none'
+              ? document.getElementById('lm-npu-quant').value
+              : (allowedNpuQuantsOf(m)[0] || 'q8'))
+          : '',
         speculative: specVal,
         draft_model_path: draftVal,
         mmproj_path: mmVal,
