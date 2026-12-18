@@ -2815,15 +2815,16 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     {
       std::string m = RequestedModelName(req);
       const std::string t = ResolveRunningSidecarBase("tts", m);
+      // Voice-clone synthesis on the NPU runs for minutes, far past the 120 s
+      // proxy default; match the image-generation sidecar route (600 s).
       if (!t.empty())
         return ForwardSidecarRequest(req, t, options_.sidecar_proxy.connect_timeout_ms,
-                                     options_.sidecar_proxy.request_timeout_ms);
+                                     600000L);
     }
     if (options_.sidecar_proxy.enabled &&
         !options_.sidecar_proxy.tts_base_url.empty()) {
       return ForwardSidecarRequest(req, options_.sidecar_proxy.tts_base_url,
-                                   options_.sidecar_proxy.connect_timeout_ms,
-                                   options_.sidecar_proxy.request_timeout_ms);
+                                   options_.sidecar_proxy.connect_timeout_ms, 600000L);
     }
     return Err(503, "Service Unavailable",
                "Qwen3-TTS audio service is not configured", "server_error",
