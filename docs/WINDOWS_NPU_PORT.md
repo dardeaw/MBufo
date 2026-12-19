@@ -550,27 +550,45 @@ explicit `-c <context>` (and `-j 1`) so per-session state fits
 | **Qwen3-TTS NPU** | `vocoder` warm | `4,508 ms` | **`2,750 ms`** | **1.64x** |
 
 ### 待 `.55` 回歸後接手處理（本輪為避免衝突未修改）
-- `src/core/compute/npu/qwen3_decoder_npu.hpp:1764` 存在 `if (false && fast_host && append_kv)`，啟用後預期可再大幅縮短 ASR/TTS prefill attention（目前約 `482 ms` / `428 ms`）。
+- `src/core/compute/npu/qwen3_decoder_npu.hpp:1764` 存在 `if (false && fast_host && append_kv)`，啟用後預期可再大幅縮短 ASR/TTS/VLM prefill attention（目前 ASR `482 ms` / TTS `428 ms`）。
 - Qwen3-TTS `generate` 剩餘 `~39s` 主要位於 `src/core/compute/npu/npu_quant_gemm.cpp` 的 CPU FP32 `sgemm`，可朝 Q8/Q4 CPU GEMV 或 NPU fused layer 推進。
 - 將 `.55` 已編譯的 `fused_layer/*.xclbin`（full-attention、GDN、hybrid、LM-head）同步到 Windows kernel 目錄，並將 GDN ↔ FullAttn 切換瓶頸收斂。
+- 補量並優化**全品類**待辦模型（不可漏掉 **DiT/VAE、Reranker、Embedding、Decision/D3、OCR/Vision Encoder**，見下表）。
 
-### CPU vs NPU 異構分工對照表（現況 & xclbin 優化後預期）
+### 全模型 CPU ↔ NPU 異構優化總表與待辦清單（2026-12-19 盤點自 `model_mapping.json` + `npu_vision_service.cpp` + `npu_sidecar_proxy.cpp`）
 
-> **更新提醒**：下表反映 **2026-12-19**（未同步最新 `fused_layer/*.xclbin` 前）的實測狀態。
-> **待 `.55` 回歸並完成所有待辦 xclbin / kernel 優化後，必須重測並更新此表。**
+> **更新提醒**：下表反映 **2026-12-19**（`033196ce` + `da1902f4`，未同步最新 `fused_layer/*.xclbin` 前）的狀態。
+> **待 `.55` 回歸並完成所有待辦 xclbin / kernel 優化後，必須逐項重測並更新此表。**
 
-**決策總原則**：
-- 算力密集、批量大（`M > 1`）或已 Fuse 成單一 dispatch → **NPU**。
-- 頻寬密集（`M = 1` 且無 Fuse）、獨立小算子、控制邏輯/快取 → **CPU (`PoolFor` / 量化)**。
+**核心切分原則**：
+- **要「還給 NPU」的 CPU 工作**（算力密集、`M > 1` 或已 Fuse 成單一 dispatch）：
+  1. 無 fused xclbin 的 LLM/VLM/ASR/TTS `M=1` Decode GEMV（補齊對應 shape 的 Fused `.xclbin` 後整層還給 NPU）。
+  2. `prompt` / `denoise` 的長序列 Attention（TE prefill attention、DiT joint `[txt; img]` attention）→ 交給 FlashAttention / wide GEMM xclbin。
+  3. DiT **VAE `im2col Conv GEMM`**（目前 `npu_gemm_=false` 留 CPU；待 Block FP16 / wide GEMM 變強後重測 `MBUFO_VAE_NPU=1`）。
+  4. 大詞表 LM Head（僅在實作 **on-chip device argmax**、不搬整包 logits 回 host 時才值得還給 NPU）。
+- **8T `PoolFor` 優化後「留 CPU / 丟 CPU」的工作**（頻寬受限或延遲受限）：
+  1. 獨立小算子（Norm、RoPE、SiLU/GELU、Snake、殘差相加、Upsample、`im2col`/pack/unpack）— 除非被 fuse 進同一顆 xclbin 的 SRAM 裡。
+  2. 未有 fused xclbin 前的 `M=1` Decode 與大詞表 Argmax → **走 CPU 量化（Q8/Q4）**（禁止整顆丟 FP32 `sgemm`）。
+  3. 小形狀/串行遞迴（TTS 5L Predictor、單步 GDN recurrence、小 batch D3 決策頭）、控制邏輯、Tokenizer、Mel、參考音訊快取（TTS `41 ms`）。
 
-| 模型 / 算子階段 | 現況最佳分工 (2026-12-19) | 現況實測依據 | xclbin 優化完成後是否改觀 |
-|---|---|---|---|
-| **Encoder（Whisper / Qwen3-ASR / SigLIP / BGE / EmbeddingGemma）** | **NPU**（GEMM/Conv2d/FlashAttn）+ **CPU**（LN/GELU/pack） | ASR encoder layers：NPU **`222 ms`** vs CPU FP32 `533 ms`（**2.4x**） | 不改觀（NPU 差距再拉大） |
-| **LLM / VLM / ASR Prefill（`M > 1`）** | **NPU**（QKV/O/GateUp/Down GEMM） | ASR prefill (161 tok)：NPU **`999 ms`** vs CPU FP32 `1,383 ms`（**1.38x**） | 不改觀（Wide GEMM / GDN PP 會更快） |
-| **Decode（`M = 1`）— 已有 Fused xclbin** | **NPU**（整層 Fused Decode Layer） | `.55` 實測：`Qwen3-VL-2B` **`25.5 tok/s`**、`Qwen3.5-2B` **`19.8 tok/s`** | 保持 NPU（消除 GDN↔Attn 切換後再加速） |
-| **Decode（`M = 1`）— 無 Fused xclbin** | **CPU 量化（Q8/Q4）** 暫代（禁整顆丟 FP32） | 非 fused NPU 僅 `5.6 tok/s`，大矩陣 `gateup` 連 CPU FP32 都贏 NPU 17%；DDR5 `57.6 GB/s` 跑 1.7B Q4 理論 `60 tok/s` | **會整格翻給 NPU**（補齊對應 shape Fused xclbin 後） |
-| **大詞表 LM Head Argmax（如 `151k × 2048`）** | **CPU Q8** | ASR `head`：CPU Q8 **`8.5 ms/tok`**（`222 ms`/26 tok） | **可能改觀**（若 NPU 實作 Q4NX + **on-chip device argmax**） |
-| **小形狀 / 串行遞迴（GDN 單步、TTS 5L Predictor）** | **CPU** | 單步運算小，跨 `.xclbin` 切換一次吃掉數 ms | 部分改觀（若合進同一顆 hybrid xclbin） |
-| **獨立 Norm / RoPE / Activation / Residual / Mask Attention** | **CPU (`PoolFor`)** | 搬去 NPU 的 dispatch + BO sync 成本高於計算本身 | 不改觀（除非包進 Fused xclbin 內部 SRAM 順手算完） |
-| **TTS 參考音訊快取 / Sampling / Tokenize / 後處理** | **CPU** | `prompt+spk` 快取命中 **`41 ms`**（原 `5.46 s`） | 不改觀（純控制與快取） |
-| **TTS Vocoder（Snake / DW / ConvT overlap-add）** | **NPU**（大 Conv/Linear）+ **CPU (`PoolFor`)**（Snake/DW/RoPE） | 8T `PoolFor` 後 warm **`2.75 s`**（原 `4.51 s`） | 維持異構（大 GEMM 隨 xclbin 加速，host op 留 CPU） |
+| 類別 | 模型 ID（含 `*-npu` 變體） | 已完成 CPU 優化 (`033196ce` / `da1902f4`) | 現況實測 | 待測：要**還給 NPU** | 待辦：留/丟 **CPU (8T+量化)** |
+|---|---|---|---|---|---|
+| **VLM / LLM** | `qwen3-vl-2b-npu` | `HostThreads()` 8T、`HostAttention`、`PoolFor` | `.55` fused `25.5 tok/s`；Windows 無 xclbin | 同步 fused xclbin、修 garble (M-RoPE/DeepStack)、開 `qwen3_decoder_npu.hpp:1764` | 獨立 Norm/RoPE/控制邏輯 |
+| **VLM / LLM** | `qwen3.5-2b-npu` / `qwen3.5-4b-npu` / `qwen3.5-4b-opus-distilled-npu` | 同上（`PoolFor` + `npu_op_graph.cpp`） | `.55` 2B `19.8 tok/s`、4B `11.6 tok/s`；Windows 4B `1.5 tok/s` | GDN+FullAttn 合併 `.xclbin` 消切換、GDN PP、同步 xclbin | 非 fused 過渡期改 Q8/Q4；host GDN 若無 1-disp |
+| **VLM / OCR** | `internvl2.5-1b-npu` / `got-ocr2-npu` | `npu_op_graph.cpp` 6 處 OMP→`PoolFor` | 待 `.55` 重測 | Fused decode 補 `qkv_bias=true` 支援 | Vision patch 後處理、Norm/RoPE |
+| **VLM** | `lfm3-vl-2b-npu` | `npu_op_graph.cpp` + `HostAttention` | 待 `.55` 重測 | Wide prefill GEMM / 後續評估 fused | 結構差異大（sandwich norm+conv+SWA+gate），decode 先走 CPU Q8/Q4 |
+| **ASR** | `qwen3-asr-1.7b` | **Q8 `head` (11.24x)**、`npu_asr_encoder` `PoolFor`、`npu_op_graph` | warm **`6.58 s`**（原 `11.09 s`；`head 222 ms`） | Thinker Fused xclbin、`prefill attn` (`482 ms` 開 `line 1764`) | Mel、Q8 `head`（除非有 device argmax） |
+| **ASR** | `whisper-v3-turbo` | `npu_whisper_encoder` + `npu_flash_attention` OMP 修復 | warm **`3.56 s`**（原 `4.52 s`；`att_call 422 ms`） | Encoder GEMM/FlashAttn 對齊 FLM (`1.66 s`) | Decoder（26 tok 僅 `0.34 s`）與 LN/GELU/prep 留 CPU（A/B 後再決定） |
+| **TTS** | `qwen3-tts-12hz-1.7b` | 音訊快取（warm `41 ms`）、`vocoder` + `speaker`/`speech` encoder `PoolFor` + RoPE 外提 | cold **`52.8 s`** / warm **`45.3 s`**；`vocoder 2.75 s` | Talker 28L 接 fused xclbin（與 `Qwen3-VL-2B` 同幾何）、Vocoder 大 Conv 重測 NPU | Predictor 5L 改 CPU Q8/Q4（目前 `npu_quant_gemm` FP32 `~39 s`）、Snake/DW/RoPE/快取留 CPU |
+| **Embedding** | `bge-m3` | `npu_bge_runtime.cpp` OMP→`PoolFor` + `npu_device_gemm.cpp` | 待重測 | Wide GEMM / FlashAttn xclbin（比對 `.55` lemonade） | Tokenize、pooling、L2 norm 留 CPU |
+| **Embedding** | `embeddinggemma-2` (`bf16`/`q8`/`q4`) | `npu_embgemma2_runtime.cpp` OMP→`PoolFor` | 待重測 | Wide GEMM + 三種量化精度對齊 NPU vs FLM | PLE / small ops / pooling 留 CPU |
+| **Embedding** | `qwen3-embedding-0.6b` | `HostThreads()` 8T + `npu_op_graph.cpp` | 待重測 | Prefill wide GEMM 加速、對比 FLM | 小模型/短句 latency-bound 評估是否直接走 CPU Q8 |
+| **Reranker** | `bge-reranker-v2-m3` | `npu_bge_runtime.cpp` / `npu_op_graph.cpp` OMP→`PoolFor` | 待重測 | Batch cross-encoder wide GEMM（比對 `.55` lemonade） | Softmax / score 排序留 CPU |
+| **Reranker** | `qwen3-reranker-0.6b` | `HostThreads()` 8T + `npu_op_graph.cpp` | 待重測 | Prefill wide GEMM 加速、對比 FLM | 短 pair score head / 控制邏輯留 CPU |
+| **Vision / OCR** | `siglip-base-npu` / `siglip-so400m-npu` / `ppocrv5-npu` | `npu_op_graph.cpp` / `npu_device_gemm.cpp` / `npu_host_conv2d.hpp` | 待重測 | ViT/Conv wide GEMM 與 FlashAttn | 影像 resize/preprocess、CTC/box 解碼留 CPU |
+| **Decision** | `d3-decide` (`d3-lite-npu` / `d3-nano-npu` / `d3-mini-npu`) | `npu_host_threads.hpp` (`PoolFor` 已在 `npu_d3.hpp` 啟用) | 待重測（對標 FLM） | 主幹 GEMM / Attention wide xclbin 加速 | 小形狀/短序列 `M=1` 評估 CPU Q8/Q4 vs NPU 延遲 |
+| **DiT + VAE** | `flux2-klein-4b` | `npu_vae_decoder` (`gn_cache_` + memcpy + `PoolFor`)、`npu_host_norm` 單次串流、`dit_npu_common` | **本機已驗** `512×512` 4-step warm **`61.17 s`**（`prompt 20.61` / `denoise 34.58` / `vae 5.98 s`） | TE prefill attn、DiT joint attn、**重測 `MBUFO_VAE_NPU=1`**（Conv GEMM） | GroupNorm/SiLU/Upsample/AdaLN/RoPE/Residual 留 CPU |
+| **DiT + VAE** | `z-image-turbo` | 同 `flux2-klein-4b` + `zimage_dit_npu.cpp` `PoolFor` | 待 `.55` 或拉取驗證 | 30L DiT wide GEMM、joint attn、重測 `MBUFO_VAE_NPU=1` | 同上 |
+| **DiT + VAE** | `moss-image-sft-npu` | 同 `flux2-klein-4b` + `moss_dit_npu.cpp` `PoolFor` | 需 >27 GiB RAM（`.55` 專用） | DiT wide GEMM、attn、重測 `MBUFO_VAE_NPU=1` | 同上 |
+
+*(註：`qwen3.8-flash-next`、`qwen4-35b-a3b`、`qwen3.8-27b`、`gemma-4-*`、`qwen3.5-35b-a3b`、`qwen3.6-35b-a3b`、`gpt-oss-*`、`llama-3.1-8b`、`deepseek-v4-flash` 等 GGUF chat 模型與 `qwen-image-2.1` / `minimax-h3` 走 GPU HIP，不列入本 NPU/CPU 異構表。)*
