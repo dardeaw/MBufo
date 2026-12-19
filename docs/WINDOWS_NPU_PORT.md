@@ -496,3 +496,53 @@ time 1.16 s/token vs ~12 ms). Known gaps: `diagnose` does not probe
 the Windows GPU yet, and on small-heap iGPUs `serve llm` needs an
 explicit `-c <context>` (and `-j 1`) so per-session state fits
 `hipMemGetInfo` free memory.
+
+## Host CPU 異構優化指南與交接清單 (2026-12-19)
+
+以下為本機 Windows（8C/16T AMD APU，DDR5 實測頻寬 **57.6 GB/s**，`windows-hip` 無 OpenMP）實戰整理出的通用優化訣竅，未來新增模型或移植到 Windows/Linux 皆可直接照做。
+
+### 核心優化訣竅（Playbook）
+
+1. **別相信 `#pragma omp` 在 Windows 有生效**
+   - `windows-hip`（Clang + HIP）未找到 `OpenMP_CXX_FLAGS`，因此所有 `#pragma omp parallel for` 會靜默退化成**單執行緒**，且 `HostThreads()` 原先在 `!defined(_OPENMP)` 分支直接回傳 `1`。
+   - **準則**：所有 host 平行迴圈統一走 `mbufo::core::npu::PoolFor()`（不依賴 OpenMP、重用常駐 worker pool、無重複建執行緒開銷）。若要保留跨平台可調性，預設以**實體核心數**（`hardware_concurrency() / 2`，避免 SMT spin-wait 競爭）為主，並保留 `MBUFO_HOST_THREADS` 環境變數覆寫。
+
+2. **優先將高頻呼叫的 `ParFor` 換成 `PoolFor`**
+   - `ParFor()` 每次呼叫都會 `emplace_back` + `join` 一批 `std::thread`。在多層 Transformer / Conv（如 Whisper 32 層、ASR 11 chunk × 3 conv、TTS 編碼器/vocoder）會累積數十至上百次執行緒建立開銷。
+   - **準則**：除非確定可能有多個呼叫者同時搶用（如 NPU engine 內部管線），一律改用 `PoolFor()`。
+
+3. **Decode 頻寬瓶頸：禁止用 FP32 跑大矩陣 GEMV，改用量化權重（Q8/Q4）**
+   - 本機 DDR5 實測頻寬約 **57.6 GB/s**（由 Qwen3-ASR `head` `1.245 GB / 21.6 ms` 反推）。
+   - 以 1.7B LLM 為例：FP32 每 token 讀 `6.8 GB`（理論上限 `8.5 tok/s`），而 **Q8 僅 `1.8 GB`（理論 `32 tok/s`）**、**Q4 僅 `0.95 GB`（理論 `60 tok/s`）**。
+   - **實例**：Qwen3-ASR `head`（`151,936 × 2,048`）由原本走 `HeadLogits` + `logits` 配置（`2,496 ms`/26 tok）→ 多執行緒 FP32 argmax（`575 ms`）→ **per-row Q8 `int8` + `float scale`**（`222 ms` = `8.5 ms/tok`，**總計 11.24x**；首次建表僅 `173 ms`，文字輸出完全一致）。
+
+4. **異構切分原則（NPU vs CPU）**
+   - **Prefill / Encoder**：實測 NPU 全面贏過 CPU FP32（Qwen3-ASR encoder `2.18x`、prefill `1.38x`），一律優先放 NPU。
+   - **Decode**：
+     - 已有 fused NPU xclbin 時走 NPU fused decode layer。
+     - 尚未有 fused kernel 時，**不可**直接整顆丟給 `MBUFO_NPU_CPU_BASELINE=1`（FP32 `sgemm` 會讓 Qwen3-ASR 整體慢 25%）；但大矩陣（如 `gateup-gemm`）CPU 已能贏過非 fused NPU，長期正解是 **CPU Q8/Q4 GEMV** 或補齊 **NPU fused decode**。
+
+5. **小細節累積加速**
+   - **Hoist 不變量**：如 TTS Vocoder `Rope()` 將 `inv_freq` 與 `sin`/`cos` 外提到 head 迴圈之外（減少 16 倍計算）。
+   - **去堆疊/重複配置**：將迴圈內的 `std::vector<float>`（如 `normed`、`logits`、Vocoder `sc[72]`）移出迴圈或改用固定大小堆疊陣列。
+   - **參考音訊快取**：如 TTS `prompt+spk` 以音訊 FNV-1a hash 快取（cold `2,161 ms` → warm **`41 ms`**）。
+   - **跳過無效計算**：`HostAttention` 在 causal/window 條件下直接略過 mask 外的點積。
+
+6. **測速鐵律**
+   - Windows APU 的 boost/TDP 波動大，前後跨時段比較容易失真；**必須同一次腳本內背靠背 A/B**（例如用 `MBUFO_HOST_THREADS=1` vs `8`、`MBUFO_ASR_FP32_HEAD=1` vs Q8），並同時檢查輸出文字或 WAV byte size 完全一致。
+
+### 已驗證成果（`033196ce`，`jfk.wav` 同條件實測）
+
+| 模型 | 關鍵指標 | 1T (舊預設) | 優化後 (8T + PoolFor + OMP修復 + Q8) | 加速 |
+|---|---|---:|---:|---:|
+| **Whisper NPU** | warm total / encoder | `4,519 / 4,022 ms` | **`3,560 / 3,118 ms`** | **1.27x / 1.29x** |
+| **Whisper NPU** | `ln` / `gelu` / `att_call` | `309 / 143 / 664 ms` | **`52 / 32 / 422 ms`** | **5.94x / 4.47x / 1.57x** |
+| **Qwen3-ASR NPU** | warm total | `11,092 ms` | **`6,575 ms`** | **1.69x** (`-4.52s`) |
+| **Qwen3-ASR NPU** | `head` (26 tok) | `2,496 ms` | **`222 ms`** (`8.5 ms/tok`) | **11.24x** |
+| **Qwen3-ASR NPU** | encoder total / layers | `1,173 / 758 ms` | **`501 / 222 ms`** | **2.34x / 3.41x** |
+| **Qwen3-TTS NPU** | `prompt+spk` cold / warm | `5,457 / 41 ms` | **`2,161 / 41 ms`** | **2.53x** (warm 快取) |
+| **Qwen3-TTS NPU** | `vocoder` warm | `4,508 ms` | **`2,750 ms`** | **1.64x** |
+
+### 待 `.55` 回歸後接手處理（本輪為避免衝突未修改）
+- `src/core/compute/npu/qwen3_decoder_npu.hpp:1764` 存在 `if (false && fast_host && append_kv)`，啟用後預期可再大幅縮短 ASR/TTS prefill attention（目前約 `482 ms` / `428 ms`）。
+- Qwen3-TTS `generate` 剩餘 `~39s` 主要位於 `src/core/compute/npu/npu_quant_gemm.cpp` 的 CPU FP32 `sgemm`，可朝 Q8/Q4 CPU GEMV 或 NPU fused layer 推進。
