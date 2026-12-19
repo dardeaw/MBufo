@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -1500,6 +1501,12 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
       impl_->state = std::move(new_state);
     }
     return true;
+  } catch (const std::bad_alloc&) {
+    SetError(error,
+             "out of memory while allocating Qwen sessions for max_context=" +
+                 std::to_string(max_context) +
+                 "; free memory or load with a smaller max_context");
+    return false;
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
