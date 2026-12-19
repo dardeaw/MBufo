@@ -32,11 +32,14 @@ Consequences:
   being retired in favor of per-OS presets with capability auto-detection
   (`FASTFLOW_SDK_DIR` -> NPU, ROCm presence -> HIP) and runtime hardware
   probing for defaults (e.g. gfx1151 -> GPU default, gfx1152 -> NPU).
-- Backend selection is unified: one `--backend gpu|npu` per serve
-  subcommand (image already has it; ASR/TTS gaining it). Env vars remain
-  only as fallback for sidecar batch launching. The remaining env knobs
-  are behavior (`MBUFO_NPU_NO_FUSED`, `MBUFO_NPU_QUANT`) or paths
-  (`MBUFO_*_MODELS_DIR`), not selection.
+- **Artifact-driven routing (updated 2026-12-19, `0bc9e7e9` / `b9f5bee4`).**
+  Device placement comes from the artifact kind in `model_mapping.json`
+  (`gpu_hip` / `npu` / `npu_sidecar`), not from legacy backend env vars.
+  `MBUFO_ASR_BACKEND`, `MBUFO_TTS_BACKEND`, and `MBUFO_IMAGE_BACKEND` have been
+  removed; dev/diagnostic flags (`MBUFO_NPU_NO_FUSED`, `MBUFO_NPU_CPU_BASELINE`,
+  `MBUFO_TTS_ALL_NPU`, `MBUFO_TTS_ALL_HOST`, `MBUFO_HOST_THREADS`,
+  `MBUFO_ASR_FP32_HEAD`, `MBUFO_ASR_OLD_HEAD`) and path vars
+  (`MBUFO_*_MODELS_DIR`, `MBUFO_VISION_GRAPHS_DIR`) remain.
 - GPU+NPU heterogeneous serving (encoder on GPU + decoder on NPU, GPU
   prefill + NPU decode) is a future opt-in `--backend hybrid`, not a
   default; on small iGPUs (gfx1152) sync/transfer costs likely erase the
@@ -69,25 +72,28 @@ Halo box (.55) was offline during this work and is expected back on
 | TTS reference speed | No baseline: FLM v1.0.16 has no TTS model and Linux was never measured for the same request. | .55: time the same voice-clone request on Linux |
 | Autostart | Statically verified (HKCU Run `MBufoTray` points at an existing exe, the user environment variables are persisted, and a server started with only the registry environment serves the full catalog). A real reboot has not been done yet. | Reboot once, then run the smoke test |
 | Vision graph generator | `build_qwen35_graph.py` exists only in `/tmp` on the Linux host. | .55: copy it into `tools/` |
-| Merge risk | Small additive edits were made under `src/core/compute/npu/` (`ShutdownHrxDevice`, `SharedQuantEngineIdle`). | .55: expect a trivial conflict in `npu_device_hrx.*` and `npu_op_graph.*` |
+| Merge risk | `033196ce` (13 CPU-opt files) and `0bc9e7e9`/`b9f5bee4` (serve routing) are pushed to `origin/main` and do not touch `.55`'s uncommitted kernel files. Older additive edits (`ShutdownHrxDevice`, `SharedQuantEngineIdle`) touched `npu_device_hrx.*` and `npu_op_graph.*`. | .55: `git pull` cleanly; resolve only trivial context conflict in `npu_device_hrx.*` if any |
 
 ## Windows performance findings (2026-12-19, `windows-hip` build serving :8741)
 
 All modalities are correct; the gap to Linux/FLM is speed. Measured warm unless
 noted:
 
-| Modality | Windows | Reference | Notes |
-|---|---:|---|---|
-| Whisper-V3-Turbo, 11 s clip | 3.8 s (standalone and as a :8741 sidecar) | FLM 1.66 s | encoder 3.40 s (GEMM 2.34, attention 0.72, LN 0.17, GELU 0.09, conv 0.03); decoder only 0.30 s for 26 tokens |
-| Qwen3-ASR-1.7B, 11 s clip | 7.4 s via :8741 | Whisper 3.8 s | verbatim transcript |
-| Qwen3-TTS-1.7B voice clone, 4.16 s of audio (52 frames) | 53-55 s via :8741; 85 s when run on a second server beside the idle production one | none (FLM has no TTS model, Linux not measured) | the same request ranged 53-128 s over the day, so compare only back-to-back runs; the :8741 proxy used to cut at 120 s (502), TTS forwarding now allows 600 s like the image route |
-| Qwen3.5-4B vision, chart.png | 7.8 s for ViT + 212-token prefill, then **0.65-0.7 s/token** decode (1.5 tok/s); 200 tokens took 155 s via :8741 | Linux fused decode 67 ms/token (14.9 tok/s) | first request after load adds about 14 s of lazy weight packing; reading is correct (A 28, B 83, C 15) |
-| Qwen3.5-0.8B GGUF on the iGPU (gfx1152) | decode 68-73 tok/s | - | HIP path, no NPU involved |
+| Modality | Before CPU-opt (2026-12-19 AM) | After `033196ce` (8T `PoolFor` + OMP fix + Q8 head) | Reference | Notes |
+|---|---:|---:|---|---|
+| Whisper-V3-Turbo, 11 s clip | 3.8–4.5 s | **3.56 s** (standalone, warm) | FLM 1.66 s | encoder 3.12 s (GEMM 2.47, attention 0.50, LN 0.05, GELU 0.03, conv 0.03); decoder 0.34 s for 26 tokens |
+| Qwen3-ASR-1.7B, 11 s clip | 7.4–11.1 s | **6.58 s** (standalone, warm) | Whisper 3.56 s | verbatim transcript; `head` (26 tok) 2,496 → **222 ms** (Q8) |
+| Qwen3-TTS-1.7B voice clone, 4.16–4.48 s audio | 53–55 s (cold 66 s) | **45.3 s warm / 52.8–56.0 s cold** | none (FLM has no TTS model, Linux not measured) | `prompt+spk` cold 5.46 → **2.16 s**, warm **41 ms** (cached); `vocoder` warm 4.51 → **2.75 s**; remaining ~39 s is `npu_quant_gemm.cpp` CPU FP32 `sgemm` |
+| Qwen3.5-4B vision, chart.png | 7.8 s prefill + 0.65–0.7 s/tok (1.5 tok/s) | not re-measured after `033196ce` | Linux fused decode 67 ms/tok (14.9 tok/s) | first request adds ~14 s lazy pack; reading correct (A 28, B 83, C 15) |
+| Qwen3.5-0.8B GGUF on iGPU (gfx1152) | decode 68–73 tok/s | unchanged | - | HIP path, no NPU involved |
 
 ### Where the time goes
 
-All three NPU workloads are dispatch/GEMM-bound on the NPU, not host-bound, and
-nothing outside `src/core/compute/npu/` accounts for a meaningful share.
+NPU workloads are primarily dispatch/GEMM-bound on the NPU once host ops are
+parallelized, **but** before `033196ce` Windows also suffered severe host-side
+single-threading because `windows-hip` builds without OpenMP (`HostThreads()`
+returned `1`, leaving 12 `#pragma omp` loops single-threaded). After fixing
+that (see "Host CPU 異構優化指南與交接清單" below), the remaining gaps are:
 
 - **Vision decode** (`MBUFO_VISION_PROF=1`, ms per generated token): `gateup-gemm`
   226, `o-gemm+kvcopy` 186, `down-gemm` 112, `qkv-gemm` 32, attention about 1.
@@ -546,3 +552,25 @@ explicit `-c <context>` (and `-j 1`) so per-session state fits
 ### 待 `.55` 回歸後接手處理（本輪為避免衝突未修改）
 - `src/core/compute/npu/qwen3_decoder_npu.hpp:1764` 存在 `if (false && fast_host && append_kv)`，啟用後預期可再大幅縮短 ASR/TTS prefill attention（目前約 `482 ms` / `428 ms`）。
 - Qwen3-TTS `generate` 剩餘 `~39s` 主要位於 `src/core/compute/npu/npu_quant_gemm.cpp` 的 CPU FP32 `sgemm`，可朝 Q8/Q4 CPU GEMV 或 NPU fused layer 推進。
+- 將 `.55` 已編譯的 `fused_layer/*.xclbin`（full-attention、GDN、hybrid、LM-head）同步到 Windows kernel 目錄，並將 GDN ↔ FullAttn 切換瓶頸收斂。
+
+### CPU vs NPU 異構分工對照表（現況 & xclbin 優化後預期）
+
+> **更新提醒**：下表反映 **2026-12-19**（未同步最新 `fused_layer/*.xclbin` 前）的實測狀態。
+> **待 `.55` 回歸並完成所有待辦 xclbin / kernel 優化後，必須重測並更新此表。**
+
+**決策總原則**：
+- 算力密集、批量大（`M > 1`）或已 Fuse 成單一 dispatch → **NPU**。
+- 頻寬密集（`M = 1` 且無 Fuse）、獨立小算子、控制邏輯/快取 → **CPU (`PoolFor` / 量化)**。
+
+| 模型 / 算子階段 | 現況最佳分工 (2026-12-19) | 現況實測依據 | xclbin 優化完成後是否改觀 |
+|---|---|---|---|
+| **Encoder（Whisper / Qwen3-ASR / SigLIP / BGE / EmbeddingGemma）** | **NPU**（GEMM/Conv2d/FlashAttn）+ **CPU**（LN/GELU/pack） | ASR encoder layers：NPU **`222 ms`** vs CPU FP32 `533 ms`（**2.4x**） | 不改觀（NPU 差距再拉大） |
+| **LLM / VLM / ASR Prefill（`M > 1`）** | **NPU**（QKV/O/GateUp/Down GEMM） | ASR prefill (161 tok)：NPU **`999 ms`** vs CPU FP32 `1,383 ms`（**1.38x**） | 不改觀（Wide GEMM / GDN PP 會更快） |
+| **Decode（`M = 1`）— 已有 Fused xclbin** | **NPU**（整層 Fused Decode Layer） | `.55` 實測：`Qwen3-VL-2B` **`25.5 tok/s`**、`Qwen3.5-2B` **`19.8 tok/s`** | 保持 NPU（消除 GDN↔Attn 切換後再加速） |
+| **Decode（`M = 1`）— 無 Fused xclbin** | **CPU 量化（Q8/Q4）** 暫代（禁整顆丟 FP32） | 非 fused NPU 僅 `5.6 tok/s`，大矩陣 `gateup` 連 CPU FP32 都贏 NPU 17%；DDR5 `57.6 GB/s` 跑 1.7B Q4 理論 `60 tok/s` | **會整格翻給 NPU**（補齊對應 shape Fused xclbin 後） |
+| **大詞表 LM Head Argmax（如 `151k × 2048`）** | **CPU Q8** | ASR `head`：CPU Q8 **`8.5 ms/tok`**（`222 ms`/26 tok） | **可能改觀**（若 NPU 實作 Q4NX + **on-chip device argmax**） |
+| **小形狀 / 串行遞迴（GDN 單步、TTS 5L Predictor）** | **CPU** | 單步運算小，跨 `.xclbin` 切換一次吃掉數 ms | 部分改觀（若合進同一顆 hybrid xclbin） |
+| **獨立 Norm / RoPE / Activation / Residual / Mask Attention** | **CPU (`PoolFor`)** | 搬去 NPU 的 dispatch + BO sync 成本高於計算本身 | 不改觀（除非包進 Fused xclbin 內部 SRAM 順手算完） |
+| **TTS 參考音訊快取 / Sampling / Tokenize / 後處理** | **CPU** | `prompt+spk` 快取命中 **`41 ms`**（原 `5.46 s`） | 不改觀（純控制與快取） |
+| **TTS Vocoder（Snake / DW / ConvT overlap-add）** | **NPU**（大 Conv/Linear）+ **CPU (`PoolFor`)**（Snake/DW/RoPE） | 8T `PoolFor` 後 warm **`2.75 s`**（原 `4.51 s`） | 維持異構（大 GEMM 隨 xclbin 加速，host op 留 CPU） |
