@@ -272,6 +272,21 @@ Implementation (`src/cli/serve/d3_service.cpp`, engine
 - Verification status: FLM-vs-native probability battery pending (choice
   agreement + max |Δp|); see smoke results in the handoff log.
 
+## Qwen3-VL-2B bundle self-generation (2026-12-20)
+
+`qwen3-vl-2b-npu` bundles are generated locally by
+`tools/build_qwen3vl_bundle.py` from the stock HF checkpoint
+(`Qwen/Qwen3-VL-2B-Instruct`); the loader does not auto-generate this
+family yet (kQwen35 only). Key details: same ViT block topology as
+Qwen3.5 plus DeepStack merger branches after blocks 5/11/17 (fetches
+ordered main, ds0, ds1, ds2); axial 2D rope (h-angle dims 0-15, w-angle
+dims 16-31, duplicated to 64); pos/rope rows must be permuted to the
+host patchify's spatial-merge token order. Verified end-to-end on
+Windows (chart values correct).
+
+GOT-OCR2 bundle generation is deferred: encoder graph derivation from
+the upstream modeling code is not yet done (weights are downloaded).
+
 ## Vision bundles (graph_ref)
 
 The NPU vision models need two things under the vision roots:

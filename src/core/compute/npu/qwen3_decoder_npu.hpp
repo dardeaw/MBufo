@@ -55,8 +55,9 @@ struct Qwen3NpuDecoderConfig {
   bool cache_weights = false;
   /// LogitsTop1 fallback tier: use the shared RowQ8 CPU head when no device
   /// lm_head kernel exists. On by default (validated lossless-argmax for
-  /// ASR/VLM); TTS wrappers turn it off (greedy codec-token flips measured).
-  /// MBUFO_NPU_Q8_HEAD=1 force-enables; MBUFO_NPU_FP32_HEAD=1 force-disables.
+  /// ASR/VLM; TTS measured greedy codec-token flips vs FP32 but keeps the
+  /// default per product decision). MBUFO_NPU_Q8_HEAD=1 force-enables;
+  /// MBUFO_NPU_FP32_HEAD=1 force-disables.
   bool q8_head_fallback = true;
   /// Qwen3 normalises q/k per head; Qwen2 (InternVL2.5-1B, GOT-OCR2) does not
   /// but has q/k/v biases.
