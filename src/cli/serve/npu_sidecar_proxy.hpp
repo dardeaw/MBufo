@@ -79,8 +79,8 @@ struct SidecarLaunchSpec {
     kGufoAsr,
     kPyImageSidecar,
     kNpuImage,    // mbufo serve image --backend npu (in-process XDNA2 pipeline)
-    kNpuAsr,      // mbufo serve asr with MBUFO_ASR_BACKEND=npu
-    kNpuTts,      // mbufo serve tts with MBUFO_TTS_BACKEND=npu
+    kNpuAsr,      // mbufo serve asr --backend npu
+    kNpuTts,      // mbufo serve tts --backend npu
     kNpuWhisper   // mbufo serve whisper (own NPU engine, replaces flm)
   } kind;
   std::string flm_model;  // e.g. "llama3.2:1b" or model subdir for image sidecars

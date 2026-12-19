@@ -505,8 +505,8 @@ void AddSpeechOptions(ArgParser& parser, bool tts, SpeechOptions* options) {
   parser.AddOption("", "--served-model-name", "NAME", "Public API model ID",
                    "Model", &options->served_model_name);
   parser.AddOption("", "--backend", "gpu|npu",
-                   tts ? "TTS backend (default: npu on HIP-off builds, gpu on HIP builds; env MBUFO_TTS_BACKEND)"
-                       : "ASR backend (default: npu on HIP-off builds, gpu on HIP builds; env MBUFO_ASR_BACKEND)",
+                   tts ? "TTS backend override (default: auto / npu when built with NPU)"
+                       : "ASR backend override (default: auto / npu when built with NPU)",
                    "Model", &options->backend);
   if (!tts)
     return;
@@ -609,9 +609,8 @@ void PrintServeHelp(std::string_view program_name,
                      "Model", &name);
     std::string image_backend_flag;
     parser.AddOption("", "--backend", "gpu|npu",
-                     "Image backend (default gpu; env MBUFO_IMAGE_BACKEND). "
-                     "npu runs Z-Image-Turbo / FLUX.2-klein "
-                     "in-process on the XDNA2 NPU",
+                     "Image backend override (default: auto from model_index.json). "
+                     "Qwen-Image -> GPU; Z-Image / FLUX / MOSS -> NPU",
                      "Model", &image_backend_flag);
     std::size_t steps_default = 0;
     parser.AddOption("", "--steps-default", "N",
@@ -1074,9 +1073,8 @@ int RunServe(std::span<const char* const> args) {
                      "Model", &name);
     std::string image_backend_flag;
     parser.AddOption("", "--backend", "gpu|npu",
-                     "Image backend (default gpu; env MBUFO_IMAGE_BACKEND). "
-                     "npu runs Z-Image-Turbo / FLUX.2-klein "
-                     "in-process on the XDNA2 NPU",
+                     "Image backend override (default: auto from model_index.json). "
+                     "Qwen-Image -> GPU; Z-Image / FLUX / MOSS -> NPU",
                      "Model", &image_backend_flag);
     std::size_t steps_default = 0;
     parser.AddOption("", "--steps-default", "N",
@@ -1109,12 +1107,16 @@ int RunServe(std::span<const char* const> args) {
       return 2;
     }
     ModelLoadLog load_log("qwen_image_21", model);
-    server::ImageBackendKind backend_kind = server::ImageBackendKind::kGpu;
-    if (!server::ParseImageBackendKind(image_backend_flag, &backend_kind)) {
+    const server::ImageFamily family = server::DetectImageFamily(model);
+    server::ImageBackendKind backend_kind =
+        (family == server::ImageFamily::kQwenImage)
+            ? server::ImageBackendKind::kGpu
+            : server::ImageBackendKind::kNpu;
+    if (!image_backend_flag.empty() &&
+        !server::ParseImageBackendKind(image_backend_flag, &backend_kind)) {
       std::cerr << "Error: --backend must be gpu or npu\n";
       return 2;
     }
-    const server::ImageFamily family = server::DetectImageFamily(model);
     try {
       if (backend_kind == server::ImageBackendKind::kGpu &&
           family == server::ImageFamily::kQwenImage) {

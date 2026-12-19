@@ -30,10 +30,6 @@ class GpuQwenImageBackend final : public ImageBackend {
 
 bool ParseImageBackendKind(const std::string& flag, ImageBackendKind* out) {
   std::string v = flag;
-  if (v.empty()) {
-    const char* env = std::getenv("MBUFO_IMAGE_BACKEND");
-    v = env != nullptr ? env : "gpu";
-  }
   std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return char(std::tolower(c)); });
   if (v.empty() || v == "gpu") { *out = ImageBackendKind::kGpu; return true; }
   if (v == "npu") { *out = ImageBackendKind::kNpu; return true; }

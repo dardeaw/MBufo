@@ -5,7 +5,7 @@
 //         admin launches, so they have no in-process GPU backend here.
 //   npu : the XDNA2 pipeline (text encoder -> DiT steps -> VAE decode, every GEMM/conv on the NPU), Z-Image-Turbo and
 //         FLUX.2-klein.
-// Selection: --backend gpu|npu, or MBUFO_IMAGE_BACKEND=gpu|npu (flag wins); the default is gpu.
+// Selection: auto-detected from model_index.json (Qwen-Image -> GPU, others -> NPU), overridable by --backend gpu|npu.
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -31,7 +31,7 @@ class ImageBackend {
   virtual Result Generate(const Request& request, const CancellationCheck& cancelled) = 0;
 };
 
-/// "gpu" / "npu" (case-insensitive); empty -> MBUFO_IMAGE_BACKEND -> gpu. False for anything else.
+/// "gpu" / "npu" (case-insensitive); empty defaults to gpu (callers auto-detect by family when empty). False for anything else.
 [[nodiscard]] bool ParseImageBackendKind(const std::string& flag, ImageBackendKind* out);
 /// Family from <dir>/model_index.json `_class_name` (ZImagePipeline, Flux2KleinPipeline, otherwise Qwen-Image).
 [[nodiscard]] ImageFamily DetectImageFamily(const std::filesystem::path& dir);

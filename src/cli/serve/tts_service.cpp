@@ -80,15 +80,14 @@ struct TtsService::Impl {
         options.voices.push_back(name);
       }
     }
-    const char* backend_env = std::getenv("MBUFO_TTS_BACKEND");
-    const std::string backend = !options.backend.empty()
-                                    ? options.backend
-                                    : (backend_env != nullptr ? backend_env : "");
+    const std::string backend = options.backend;
     if (!backend.empty() && backend != "npu" && backend != "gpu") {
       initialization_error = "invalid TTS backend (expected gpu or npu): " + backend;
       return;
     }
-#if defined(ENGINE_ENABLE_HIP)
+#if defined(ENGINE_ENABLE_HIP) && defined(MBUFO_HAVE_D3_NPU)
+    const bool want_npu = (backend.empty() || backend == "npu");
+#elif defined(ENGINE_ENABLE_HIP)
     const bool want_npu = (backend == "npu");
 #else
     if (backend == "gpu") {
