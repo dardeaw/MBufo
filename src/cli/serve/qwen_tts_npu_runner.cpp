@@ -40,7 +40,37 @@ struct State {
   NpuTtsSpeakerEncoder spkenc;  // reference audio -> 2048-d speaker embedding
   std::mutex mu;
   std::string dir;
+  // Cache reference-audio speaker/speech encodings (same --voice avoids ~15s NPU recompute).
+  struct RefCacheEntry {
+    std::uint64_t hash = 0;
+    std::size_t samples_len = 0;
+    std::uint32_t sample_rate = 0;
+    std::vector<float> spk_emb;
+    bool has_icl = false;
+    std::vector<std::uint32_t> ref_codes;
+    std::size_t ref_frames = 0;
+    std::vector<float> rcodec;
+  };
+  std::vector<RefCacheEntry> ref_cache;
 };
+
+std::uint64_t HashRefAudio(const q::AudioBuffer& a) {
+  std::uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](const void* p, std::size_t n) {
+    const auto* b = static_cast<const std::uint8_t*>(p);
+    for (std::size_t i = 0; i < n; ++i) {
+      h ^= b[i];
+      h *= 1099511628211ULL;
+    }
+  };
+  mix(&a.sample_rate, sizeof(a.sample_rate));
+  const std::size_t n = a.samples.size();
+  mix(&n, sizeof(n));
+  if (n > 0) {
+    mix(a.samples.data(), n * sizeof(float));
+  }
+  return h;
+}
 
 }  // namespace
 
@@ -119,9 +149,35 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
     auto codec = [&](std::span<const std::uint32_t> t, std::vector<float>* o) {
       return st->rd.GatherRowsF32("talker.model.codec_embedding.weight", t, 2048, o, &e);
     };
-    const auto wave24 = q::ResampleMono(req.reference_audio, 24000);
+    const std::uint64_t ref_hash = HashRefAudio(req.reference_audio);
+    State::RefCacheEntry* cached = nullptr;
+    for (auto& entry : st->ref_cache) {
+      if (entry.hash == ref_hash &&
+          entry.samples_len == req.reference_audio.samples.size() &&
+          entry.sample_rate == req.reference_audio.sample_rate) {
+        cached = &entry;
+        break;
+      }
+    }
     std::vector<float> spk_emb;
-    if (!st->spkenc.Encode(wave24, &spk_emb)) return fail("speaker encoder: " + st->spkenc.error());
+    std::vector<float> wave24_buf;
+    auto ensure_wave24 = [&]() -> const std::vector<float>& {
+      if (wave24_buf.empty()) wave24_buf = q::ResampleMono(req.reference_audio, 24000);
+      return wave24_buf;
+    };
+    if (cached != nullptr && !cached->spk_emb.empty()) {
+      spk_emb = cached->spk_emb;
+    } else {
+      if (!st->spkenc.Encode(ensure_wave24(), &spk_emb)) return fail("speaker encoder: " + st->spkenc.error());
+      if (cached == nullptr) {
+        if (st->ref_cache.size() >= 8) st->ref_cache.erase(st->ref_cache.begin());
+        st->ref_cache.push_back({ref_hash, req.reference_audio.samples.size(),
+                                 req.reference_audio.sample_rate, spk_emb, false, {}, 0, {}});
+        cached = &st->ref_cache.back();
+      } else {
+        cached->spk_emb = spk_emb;
+      }
+    }
     std::string lang = req.language.empty() ? "english" : req.language;
     std::transform(lang.begin(), lang.end(), lang.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     const auto li = tk.codec_language_id.find(lang);
@@ -152,27 +208,39 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
       std::vector<std::uint32_t> rids;
       if (!st->tok.EncodeReferencePrompt(req.reference_text, &rids, &e)) return fail(e);
       if (rids.size() < 5) return fail("reference text too short");
-      if (!st->senc.Encode(wave24, &ref_codes, &ref_frames)) return fail("speech encoder: " + st->senc.error());
+      std::vector<float> rcodec;
+      if (cached != nullptr && cached->has_icl) {
+        ref_codes = cached->ref_codes;
+        ref_frames = cached->ref_frames;
+        rcodec = cached->rcodec;
+      } else {
+        if (!st->senc.Encode(ensure_wave24(), &ref_codes, &ref_frames)) return fail("speech encoder: " + st->senc.error());
+        // codec_bos, then one summed 16-group codec embedding per reference frame
+        const std::uint32_t bos1[1] = {tk.codec_bos_id};
+        if (!codec(bos1, &rcodec)) return fail(e);
+        std::vector<float> sum(ref_frames * 2048, 0.0F), part;
+        std::vector<std::uint32_t> col(ref_frames);
+        for (std::size_t g = 0; g < 16; ++g) {
+          for (std::size_t f = 0; f < ref_frames; ++f) col[f] = ref_codes[f * 16 + g];
+          const bool ok = g == 0 ? st->rd.GatherRowsF32("talker.model.codec_embedding.weight", col, 2048, &part, &e)
+                                 : st->rd.GatherRowsF32("talker.code_predictor.model.codec_embedding." +
+                                                            std::to_string(g - 1) + ".weight",
+                                                        col, 2048, &part, &e);
+          if (!ok) return fail(e);
+          for (std::size_t i = 0; i < sum.size(); ++i) sum[i] += part[i];
+        }
+        rcodec.insert(rcodec.end(), sum.begin(), sum.end());
+        if (cached != nullptr) {
+          cached->has_icl = true;
+          cached->ref_codes = ref_codes;
+          cached->ref_frames = ref_frames;
+          cached->rcodec = rcodec;
+        }
+      }
       std::vector<std::uint32_t> comb(rids.begin() + 3, rids.end() - 2);
       comb.insert(comb.end(), ids.begin() + 3, ids.end() - 5);
       std::vector<float> ctext;
       if (!project(comb, &ctext)) return fail(e);
-      // codec_bos, then one summed 16-group codec embedding per reference frame
-      const std::uint32_t bos1[1] = {tk.codec_bos_id};
-      std::vector<float> rcodec;
-      if (!codec(bos1, &rcodec)) return fail(e);
-      std::vector<float> sum(ref_frames * 2048, 0.0F), part;
-      std::vector<std::uint32_t> col(ref_frames);
-      for (std::size_t g = 0; g < 16; ++g) {
-        for (std::size_t f = 0; f < ref_frames; ++f) col[f] = ref_codes[f * 16 + g];
-        const bool ok = g == 0 ? st->rd.GatherRowsF32("talker.model.codec_embedding.weight", col, 2048, &part, &e)
-                               : st->rd.GatherRowsF32("talker.code_predictor.model.codec_embedding." +
-                                                          std::to_string(g - 1) + ".weight",
-                                                      col, 2048, &part, &e);
-        if (!ok) return fail(e);
-        for (std::size_t i = 0; i < sum.size(); ++i) sum[i] += part[i];
-      }
-      rcodec.insert(rcodec.end(), sum.begin(), sum.end());
       q::IclPromptInput iin{.hidden_size = 2048, .role = role, .codec = cod, .combined_text = ctext,
                             .reference_codec = rcodec, .tts_bos = {special.data(), 2048},
                             .tts_eos = {special.data() + 2048, 2048}, .tts_pad = {special.data() + 4096, 2048}};
