@@ -70,7 +70,7 @@ public:
     // attentive statistics pooling
     t0 = Clock::now();
     std::vector<float> asp_in(F * 4608);
-    ParFor(1536, [&](std::size_t b, std::size_t e) {
+    PoolFor(1536, [&](std::size_t b, std::size_t e) {
       for (std::size_t c = b; c < e; ++c) {
         float sum = 0, sq = 0;
         for (std::size_t r = 0; r < F; ++r) { const float v = agg[r * 1536 + c]; sum += v; sq = std::fma(v, v, sq); }
@@ -91,7 +91,7 @@ public:
     for (float& v : a1) v = std::tanh(v);
     if (!Conv(asp_conv_, a1, F, &a2)) return false;
     t0 = Clock::now();
-    ParFor(1536, [&](std::size_t b, std::size_t e) {  // softmax over time per channel
+    PoolFor(1536, [&](std::size_t b, std::size_t e) {  // softmax over time per channel
       for (std::size_t c = b; c < e; ++c) {
         float mx = -std::numeric_limits<float>::infinity();
         for (std::size_t r = 0; r < F; ++r) mx = std::max(mx, a2[r * 1536 + c]);
@@ -102,7 +102,7 @@ public:
       }
     }, 16);
     std::vector<float> pooled(3072);
-    ParFor(1536, [&](std::size_t b, std::size_t e) {
+    PoolFor(1536, [&](std::size_t b, std::size_t e) {
       for (std::size_t c = b; c < e; ++c) {
         float mean = 0, second = 0;
         for (std::size_t r = 0; r < F; ++r) {
@@ -135,7 +135,7 @@ private:
     return v;
   }
   static void Round(std::vector<float>* v) {
-    ParFor(v->size(), [&](std::size_t b, std::size_t e) {
+    PoolFor(v->size(), [&](std::size_t b, std::size_t e) {
       for (std::size_t k = b; k < e; ++k) (*v)[k] = Bf((*v)[k]);
     }, 65536);
   }
@@ -198,7 +198,7 @@ private:
 
   bool RunG(const G& g, const float* A, std::size_t m, float* C) {
     if (cpu_) {
-      ParFor(m, [&](std::size_t b, std::size_t e) {
+      PoolFor(m, [&](std::size_t b, std::size_t e) {
         for (std::size_t r = b; r < e; ++r)
           for (std::size_t c = 0; c < g.n; ++c) {
             const float* w = &g.w_cpu[c * g.k];
@@ -232,7 +232,7 @@ private:
         A = &x[t1 * cv.cin];
       } else {
         a.assign(m * g.kp, 0.0F);
-        ParFor(m, [&](std::size_t b, std::size_t e) {
+        PoolFor(m, [&](std::size_t b, std::size_t e) {
           for (std::size_t i = b; i < e; ++i)
             for (std::size_t tap = 0; tap < cv.k; ++tap) {
               const std::ptrdiff_t s = Reflect(std::ptrdiff_t(t1 + i + tap * cv.dil) - pad, std::ptrdiff_t(T));
@@ -359,7 +359,7 @@ private:
     std::vector<float> mag(kBins * F, 0.0F), win(kFft);
     for (std::size_t i = 0; i < kFft; ++i)
       win[i] = 0.5F - 0.5F * std::cos(2.0F * std::numbers::pi_v<float> * float(i) / float(kFft));
-    ParFor(F, [&](std::size_t b, std::size_t e) {
+    PoolFor(F, [&](std::size_t b, std::size_t e) {
       std::vector<std::complex<float>> sp(kFft);
       for (std::size_t f = b; f < e; ++f) {
         for (std::size_t i = 0; i < kFft; ++i) sp[i] = std::complex<float>(pad[f * kHop + i] * win[i], 0.0F);
@@ -369,7 +369,7 @@ private:
     }, 4);
     const auto& fb = Filterbank();
     out->resize(F * kMel);
-    ParFor(F, [&](std::size_t b, std::size_t e) {
+    PoolFor(F, [&](std::size_t b, std::size_t e) {
       for (std::size_t f = b; f < e; ++f)
         for (std::size_t m = 0; m < kMel; ++m) {
           long double sum = 0.0;

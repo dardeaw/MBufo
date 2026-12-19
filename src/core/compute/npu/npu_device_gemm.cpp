@@ -365,9 +365,10 @@ bool NpuDeviceGemm::Upload(const float* x, std::size_t rows, std::size_t cols,
   auto* base = out->bo->map<std::uint16_t*>();
   const std::size_t chunks = out->rows_pad / kChunk,
                     slices = out->cols_pad / kSlice;
-#pragma omp parallel for collapse(2) num_threads(HostThreads()) schedule(static)
-  for (std::size_t c = 0; c < chunks; ++c) {
-    for (std::size_t s = 0; s < slices; ++s) {
+  PoolFor(chunks * slices, [&](std::size_t w0, std::size_t w1) {
+    for (std::size_t w = w0; w < w1; ++w) {
+      const std::size_t c = w / slices;
+      const std::size_t s = w % slices;
       std::uint16_t* blk =
           base + out->BlockOffset(c, s) / sizeof(std::uint16_t);
       const std::size_t col0 = s * kSlice;
@@ -387,7 +388,7 @@ bool NpuDeviceGemm::Upload(const float* x, std::size_t rows, std::size_t cols,
         }
       }
     }
-  }
+  }, 1);
   out->bo->flush();
   return true;
 }
@@ -396,18 +397,19 @@ void NpuDeviceGemm::Download(const NpuDeviceMatrix& m, float* out) const {
   m.bo->invalidate();
   const auto* base = m.bo->map<const std::uint16_t*>();
   const std::size_t slices = m.cols_pad / kSlice;
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-  for (std::size_t row = 0; row < m.rows; ++row) {
-    const std::size_t c = row / kChunk, r = row % kChunk;
-    for (std::size_t s = 0; s < slices; ++s) {
-      const std::uint16_t* blk =
-          base + m.BlockOffset(c, s) / sizeof(std::uint16_t) + r * kSlice;
-      const std::size_t col0 = s * kSlice;
-      const std::size_t n = col0 < m.cols ? std::min(kSlice, m.cols - col0) : 0;
-      for (std::size_t i = 0; i < n; ++i)
-        out[row * m.cols + col0 + i] = Bf16BitsToFloat(blk[i]);
+  PoolFor(m.rows, [&](std::size_t r0, std::size_t r1) {
+    for (std::size_t row = r0; row < r1; ++row) {
+      const std::size_t c = row / kChunk, r = row % kChunk;
+      for (std::size_t s = 0; s < slices; ++s) {
+        const std::uint16_t* blk =
+            base + m.BlockOffset(c, s) / sizeof(std::uint16_t) + r * kSlice;
+        const std::size_t col0 = s * kSlice;
+        const std::size_t n = col0 < m.cols ? std::min(kSlice, m.cols - col0) : 0;
+        for (std::size_t i = 0; i < n; ++i)
+          out[row * m.cols + col0 + i] = Bf16BitsToFloat(blk[i]);
+      }
     }
-  }
+  }, 16);
 }
 
 bool NpuDeviceGemm::MakeBias(const float* bias, std::size_t n,

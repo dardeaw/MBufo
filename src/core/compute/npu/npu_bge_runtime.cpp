@@ -201,39 +201,40 @@ bool NpuBgeRuntime::ForwardCls(std::span<const std::uint32_t> ids,
     }
 
     // Exact bidirectional multi-head attention across heads.
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-    for (std::size_t hh = 0; hh < heads; ++hh) {
-      float* sc = scores.data() + hh * n * n;
-      for (std::size_t i = 0; i < n; ++i) {
-        const float* qi = q.data() + i * h + hh * hd;
-        double row_max = -1e300;
-        for (std::size_t j = 0; j < n; ++j) {
-          const float* kj = k.data() + j * h + hh * hd;
-          double dot = 0.0;
-          for (std::size_t d = 0; d < hd; ++d) {
-            dot += static_cast<double>(qi[d]) * static_cast<double>(kj[d]);
+    PoolFor(heads, [&](std::size_t h0, std::size_t h1) {
+      for (std::size_t hh = h0; hh < h1; ++hh) {
+        float* sc = scores.data() + hh * n * n;
+        for (std::size_t i = 0; i < n; ++i) {
+          const float* qi = q.data() + i * h + hh * hd;
+          double row_max = -1e300;
+          for (std::size_t j = 0; j < n; ++j) {
+            const float* kj = k.data() + j * h + hh * hd;
+            double dot = 0.0;
+            for (std::size_t d = 0; d < hd; ++d) {
+              dot += static_cast<double>(qi[d]) * static_cast<double>(kj[d]);
+            }
+            const double s = dot * scale;
+            sc[i * n + j] = static_cast<float>(s);
+            if (s > row_max) row_max = s;
           }
-          const double s = dot * scale;
-          sc[i * n + j] = static_cast<float>(s);
-          if (s > row_max) row_max = s;
-        }
-        double sum = 0.0;
-        for (std::size_t j = 0; j < n; ++j) {
-          const double e = std::exp(sc[i * n + j] - row_max);
-          sc[i * n + j] = static_cast<float>(e);
-          sum += e;
-        }
-        const float inv = static_cast<float>(1.0 / sum);
-        for (std::size_t j = 0; j < n; ++j) sc[i * n + j] *= inv;
-        float* ci = ctx.data() + i * h + hh * hd;
-        std::fill(ci, ci + hd, 0.0F);
-        for (std::size_t j = 0; j < n; ++j) {
-          const float w = sc[i * n + j];
-          const float* vj = v.data() + j * h + hh * hd;
-          for (std::size_t d = 0; d < hd; ++d) ci[d] += w * vj[d];
+          double sum = 0.0;
+          for (std::size_t j = 0; j < n; ++j) {
+            const double e = std::exp(sc[i * n + j] - row_max);
+            sc[i * n + j] = static_cast<float>(e);
+            sum += e;
+          }
+          const float inv = static_cast<float>(1.0 / sum);
+          for (std::size_t j = 0; j < n; ++j) sc[i * n + j] *= inv;
+          float* ci = ctx.data() + i * h + hh * hd;
+          std::fill(ci, ci + hd, 0.0F);
+          for (std::size_t j = 0; j < n; ++j) {
+            const float w = sc[i * n + j];
+            const float* vj = v.data() + j * h + hh * hd;
+            for (std::size_t d = 0; d < hd; ++d) ci[d] += w * vj[d];
+          }
         }
       }
-    }
+    }, 1);
 
     // Attention O projection on NPU2.
     for (std::size_t r0 = 0; r0 < n; r0 += kChunkRows) {

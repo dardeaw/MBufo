@@ -369,19 +369,24 @@ void MatMulF32TransposedB(std::span<const float> a, std::span<const float> bt,
                           std::size_t m, std::size_t n, std::size_t k,
                           std::vector<float>* out) {
   out->assign(m * n, 0.0F);
-#pragma omp parallel for num_threads(HostThreads()) schedule(static) if (m * n >= 4096)
-  for (std::size_t r = 0; r < m; ++r) {
-    const float* ar = a.data() + r * k;
-    float* orow = out->data() + r * n;
-    for (std::size_t c = 0; c < n; ++c) {
-      const float* bcol = bt.data() + c * k;
-      double acc = 0.0;
-      for (std::size_t i = 0; i < k; ++i) {
-        acc += static_cast<double>(ar[i]) * static_cast<double>(bcol[i]);
+  auto run_rows = [&](std::size_t r0, std::size_t r1) {
+    for (std::size_t r = r0; r < r1; ++r) {
+      const float* ar = a.data() + r * k;
+      float* orow = out->data() + r * n;
+      for (std::size_t c = 0; c < n; ++c) {
+        const float* bcol = bt.data() + c * k;
+        double acc = 0.0;
+        for (std::size_t i = 0; i < k; ++i) {
+          acc += static_cast<double>(ar[i]) * static_cast<double>(bcol[i]);
+        }
+        orow[c] = static_cast<float>(acc);
       }
-      orow[c] = static_cast<float>(acc);
     }
-  }
+  };
+  if (m * n >= 4096)
+    PoolFor(m, run_rows, 4);
+  else
+    run_rows(0, m);
 }
 
 }  // namespace

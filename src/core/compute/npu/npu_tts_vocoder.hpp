@@ -49,7 +49,7 @@ public:
     auto t = Clock::now();
     // --- quantizer
     std::vector<float> sem(F * 256), aco(F * 256, 0.0F), h(F * 512), ap(F * 512);
-    ParFor(F, [&](std::size_t b, std::size_t e) {
+    PoolFor(F, [&](std::size_t b, std::size_t e) {
       for (std::size_t f = b; f < e; ++f) {
         const std::uint32_t c0 = codes[f * 16];
         for (std::size_t i = 0; i < 256; ++i)
@@ -87,7 +87,7 @@ public:
       std::vector<float> wide;
       if (!Linear(st.pw1, nm, T, &wide)) return false;
       t = Clock::now();
-      ParFor(wide.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(wide.size(), [&](std::size_t b, std::size_t e) {
         GeluErf(wide.data() + b, wide.data() + b, e - b);
       }, 16384);
       prof.other_ms += Ms(t);
@@ -316,7 +316,7 @@ private:
       if (sg == nullptr) { *err_ = "no OpenBLAS"; return false; }
       sg(101, 111, 112, int(m), int(g.n), int(g.k), 1.0F, A, int(g.k), g.w_cpu.data(),
          int(g.k), 0.0F, C, int(g.n));
-      ParFor(m, [&](std::size_t b, std::size_t e) {
+      PoolFor(m, [&](std::size_t b, std::size_t e) {
         for (std::size_t r = b; r < e; ++r)
           for (std::size_t c = 0; c < g.n; ++c) C[r * g.n + c] += g.bias[c];
       }, 256);
@@ -361,7 +361,7 @@ private:
         A = &x[t1 * cv.cin];
       } else {
         a.assign(m * g.kp, 0.0F);
-        ParFor(m, [&](std::size_t b, std::size_t e) {
+        PoolFor(m, [&](std::size_t b, std::size_t e) {
           for (std::size_t i = b; i < e; ++i)
             for (std::size_t tap = 0; tap < cv.k; ++tap) {
               const std::ptrdiff_t s =
@@ -378,7 +378,7 @@ private:
       } else {
         c.resize(m * g.np);
         if (!RunG(g, A, m, c.data())) return false;
-        ParFor(m, [&](std::size_t b, std::size_t e) {
+        PoolFor(m, [&](std::size_t b, std::size_t e) {
           for (std::size_t i = b; i < e; ++i)
             std::memcpy(&(*y)[(t1 + i) * cv.cout], &c[i * g.np], cv.cout * sizeof(float));
         }, 64);
@@ -408,7 +408,7 @@ private:
       c.resize(m * g.np);
       if (!RunG(g, A, m, c.data())) return false;
       // overlap-add: input step t -> output steps t*stride + tap
-      ParFor(m, [&](std::size_t b, std::size_t e) {
+      PoolFor(m, [&](std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i) {
           const float* row = &c[i * g.np];
           for (std::size_t tap = 0; tap < cv.k; ++tap) {
@@ -421,7 +421,7 @@ private:
       }, 8);
     }
     (void)N;
-    ParFor(To, [&](std::size_t b, std::size_t e) {
+    PoolFor(To, [&](std::size_t b, std::size_t e) {
       for (std::size_t r = b; r < e; ++r)
         for (std::size_t co = 0; co < cv.cout; ++co) (*y)[r * cv.cout + co] += cv.bias[co];
     }, 256);
@@ -434,7 +434,7 @@ private:
              std::vector<float>* y) {
     const auto t0 = Clock::now();
     y->resize(x.size());
-    ParFor(T, [&](std::size_t b, std::size_t e) {
+    PoolFor(T, [&](std::size_t b, std::size_t e) {
       for (std::size_t r = b; r < e; ++r) {
         const float* p = &x[r * C];
         float* o = &(*y)[r * C];
@@ -444,13 +444,13 @@ private:
     prof.snake_ms += Ms(t0);
   }
   static void Add(std::vector<float>* a, const std::vector<float>& b) {
-    ParFor(a->size(), [&](std::size_t s, std::size_t e) {
+    PoolFor(a->size(), [&](std::size_t s, std::size_t e) {
       for (std::size_t i = s; i < e; ++i) (*a)[i] += b[i];
     }, 65536);
   }
   static void ScaleAdd(std::vector<float>* r, const std::vector<float>& u,
                        const std::vector<float>& sc, std::size_t T, std::size_t C) {
-    ParFor(T, [&](std::size_t b, std::size_t e) {
+    PoolFor(T, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t)
         for (std::size_t c = 0; c < C; ++c)
           (*r)[t * C + c] += u[t * C + c] * sc[c];
@@ -460,7 +460,7 @@ private:
                         const std::vector<float>& b, std::size_t T, std::size_t C,
                         float eps, std::vector<float>* y) {
     y->resize(x.size());
-    ParFor(T, [&](std::size_t b0, std::size_t e0) {
+    PoolFor(T, [&](std::size_t b0, std::size_t e0) {
       for (std::size_t r = b0; r < e0; ++r) {
         const float* p = &x[r * C];
         double s = 0, ss = 0;
@@ -475,7 +475,7 @@ private:
   static void RmsNorm(const std::vector<float>& x, const std::vector<float>& w,
                       std::size_t T, std::size_t C, std::vector<float>* y) {
     y->resize(x.size());
-    ParFor(T, [&](std::size_t b0, std::size_t e0) {
+    PoolFor(T, [&](std::size_t b0, std::size_t e0) {
       for (std::size_t r = b0; r < e0; ++r) {
         const float* p = &x[r * C];
         double ss = 0;
@@ -501,8 +501,8 @@ private:
         return false;
       t0 = Clock::now();
       Rope(&q, &k, F);
-      ParFor(F * 16, [&](std::size_t b, std::size_t e) {
-        std::vector<float> sc(72);
+      PoolFor(F * 16, [&](std::size_t b, std::size_t e) {
+        float sc[72];
         for (std::size_t it = b; it < e; ++it) {
           const std::size_t t = it / 16, h = it % 16;
           const std::size_t first = t + 1 > 72 ? t + 1 - 72 : 0;
@@ -530,7 +530,7 @@ private:
       prof.other_ms += Ms(t0);
       if (!Linear(L.gate, nrm, F, &gt) || !Linear(L.up, nrm, F, &up)) return false;
       t0 = Clock::now();
-      ParFor(F * 1024, [&](std::size_t b, std::size_t e) {
+      PoolFor(F * 1024, [&](std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i) act[i] = gt[i] / (1.0F + std::exp(-gt[i])) * up[i];
       }, 4096);
       prof.other_ms += Ms(t0);
@@ -545,19 +545,26 @@ private:
     return true;
   }
   static void Rope(std::vector<float>* q, std::vector<float>* k, std::size_t F) {
-    ParFor(F, [&](std::size_t b, std::size_t e) {
-      for (std::size_t t = b; t < e; ++t)
-        for (std::size_t h = 0; h < 16; ++h)
-          for (std::size_t p = 0; p < 32; ++p) {
-            const float ang = float(t) * std::pow(10000.0F, -2.0F * float(p) / 64.0F);
-            const float sn = std::sin(ang), cs = std::cos(ang);
-            const std::size_t base = t * 1024 + h * 64 + p;
-            for (auto* m : {q, k}) {
-              const float l = (*m)[base], r = (*m)[base + 32];
-              (*m)[base] = l * cs - r * sn;
-              (*m)[base + 32] = r * cs + l * sn;
-            }
+    float inv_freq[32];
+    for (std::size_t p = 0; p < 32; ++p)
+      inv_freq[p] = std::pow(10000.0F, -2.0F * float(p) / 64.0F);
+    PoolFor(F, [&](std::size_t b, std::size_t e) {
+      for (std::size_t t = b; t < e; ++t) {
+        for (std::size_t p = 0; p < 32; ++p) {
+          const float ang = float(t) * inv_freq[p];
+          const float sn = std::sin(ang), cs = std::cos(ang);
+          const std::size_t row_base = t * 1024 + p;
+          for (std::size_t h = 0; h < 16; ++h) {
+            const std::size_t base = row_base + h * 64;
+            const float ql = (*q)[base], qr = (*q)[base + 32];
+            (*q)[base] = ql * cs - qr * sn;
+            (*q)[base + 32] = qr * cs + ql * sn;
+            const float kl = (*k)[base], kr = (*k)[base + 32];
+            (*k)[base] = kl * cs - kr * sn;
+            (*k)[base + 32] = kr * cs + kl * sn;
           }
+        }
+      }
     }, 8);
   }
 

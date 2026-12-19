@@ -13,6 +13,7 @@
 #include <thread>
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -24,10 +25,17 @@ namespace mbufo::core::npu {
 
 [[nodiscard]] inline int HostThreads() noexcept {
   static const int n = [] {
+    if (const char* e = std::getenv("MBUFO_HOST_THREADS")) {
+      const int v = std::atoi(e);
+      if (v > 0) return std::min(32, v);
+    }
 #ifdef _OPENMP
     return std::max(1, std::min(16, omp_get_max_threads()));
 #else
-    return 1;
+    const unsigned hw = std::thread::hardware_concurrency();
+    // Prefer physical cores (avoid SMT sibling spin-wait contention).
+    const unsigned phys = hw >= 4 ? hw / 2 : hw;
+    return static_cast<int>(std::max<unsigned>(1, std::min<unsigned>(16, phys)));
 #endif
   }();
   return n;
@@ -62,8 +70,7 @@ class HostPool {
 
  private:
   HostPool() {
-    unsigned hw = std::thread::hardware_concurrency();
-    const std::size_t nt = std::max<unsigned>(1, std::min<unsigned>(16, hw));
+    const std::size_t nt = static_cast<std::size_t>(std::max(1, HostThreads()));
     for (std::size_t i = 1; i < nt; ++i) workers_.emplace_back([this] { Loop(); });
   }
   ~HostPool() {

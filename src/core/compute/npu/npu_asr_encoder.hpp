@@ -375,7 +375,7 @@ private:
     const std::size_t Ho = (H + 2 - 3) / 2 + 1, Wo = (W + 2 - 3) / 2 + 1;
     const auto& w = conv_w_[li];  // [cout, cin, 3, 3]
     const auto& b = conv_b_[li];
-    ParFor(Ho * Wo, [&](std::size_t b0, std::size_t e0) {
+    PoolFor(Ho * Wo, [&](std::size_t b0, std::size_t e0) {
       for (std::size_t p = b0; p < e0; ++p) {
         const std::size_t py = p / Wo * 2, px = p % Wo * 2;
         for (std::size_t co = 0; co < kCh; ++co) {
@@ -418,7 +418,7 @@ private:
                                 c1.data(), &st->npu_ms, error, 4096, 2)) {
         return false;
       }
-      ParFor(c1.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(c1.size(), [&](std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i)
           c1[i] = Gelu(c1[i]);
       });
@@ -428,7 +428,7 @@ private:
                                 c2.data(), &st->npu_ms, error, 4096, 2)) {
         return false;
       }
-      ParFor(c2.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(c2.size(), [&](std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i)
           c2[i] = Gelu(c2[i]);
       });
@@ -438,7 +438,7 @@ private:
                                 c3.data(), &st->npu_ms, error, 4096, 2)) {
         return false;
       }
-      ParFor(c3.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(c3.size(), [&](std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i)
           c3[i] = Gelu(c3[i]);
       });
@@ -454,7 +454,7 @@ private:
     std::vector<float> proj(chunks * kTime * kHidden);
     const std::size_t rows = chunks * kTime;
     if (cfg_.reference) {
-      ParFor(rows, [&](std::size_t b, std::size_t e) {
+      PoolFor(rows, [&](std::size_t b, std::size_t e) {
         for (std::size_t r = b; r < e; ++r)
           for (std::size_t n = 0; n < kHidden; ++n) {
             double acc = 0;

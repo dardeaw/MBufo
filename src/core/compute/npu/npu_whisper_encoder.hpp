@@ -217,7 +217,7 @@ public:
     auto t0 = Clock::now();
     // conv1: im2col [3000, 512]
     std::vector<float> a(kFramesIn * 512, 0.0F), c(kFramesIn * kD);
-    ParFor(kFramesIn, [&](std::size_t b, std::size_t e) {
+    PoolFor(kFramesIn, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t)
         for (std::size_t tap = 0; tap < 3; ++tap) {
           const std::ptrdiff_t s = std::ptrdiff_t(t + tap) - 1;
@@ -229,12 +229,12 @@ public:
     double g = 0;
     if (!eng_->Gemm(a.data(), kFramesIn, conv1_, c.data(), b1_.data(), &g, err))
       return false;
-    ParFor(c.size(), [&](std::size_t b, std::size_t e) {
+    PoolFor(c.size(), [&](std::size_t b, std::size_t e) {
       GeluErf(c.data() + b, c.data() + b, e - b);
     }, 8192);
     // conv2 stride 2: im2col [1500, 3840]
     std::vector<float> a2(kTokens * 3840), x(kTokens * kD);
-    ParFor(kTokens, [&](std::size_t b, std::size_t e) {
+    PoolFor(kTokens, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t)
         for (std::size_t tap = 0; tap < 3; ++tap) {
           const std::ptrdiff_t s = std::ptrdiff_t(2 * t + tap) - 1;
@@ -247,7 +247,7 @@ public:
     }, 64);
     if (!eng_->Gemm(a2.data(), kTokens, conv2_, x.data(), b2_.data(), &g, err))
       return false;
-    ParFor(x.size(), [&](std::size_t b, std::size_t e) {
+    PoolFor(x.size(), [&](std::size_t b, std::size_t e) {
       GeluErf(x.data() + b, x.data() + b, e - b);
       for (std::size_t i = b; i < e; ++i) x[i] += pos_[i];
     }, 8192);
@@ -283,7 +283,7 @@ public:
       if (!host_attn) {
         const auto tp0 = Clock::now();
         const float qs = 1.41421356F;  // kernel scale is 1/sqrt(128), want 1/sqrt(64)
-        ParFor(kTokens, [&](std::size_t b, std::size_t e) {
+        PoolFor(kTokens, [&](std::size_t b, std::size_t e) {
           for (std::size_t r = b; r < e; ++r)
             for (std::size_t hh = 0; hh < kHeads; ++hh) {
               const std::size_t s = r * kD + hh * kHd, d = r * kHeads * 128 + hh * 128;
@@ -302,7 +302,7 @@ public:
         prof.att_call_ms += ms(tp1);
         if (fok) {
           const auto tp2 = Clock::now();
-          ParFor(kTokens, [&](std::size_t b, std::size_t e) {
+          PoolFor(kTokens, [&](std::size_t b, std::size_t e) {
             for (std::size_t r = b; r < e; ++r)
               for (std::size_t hh = 0; hh < kHeads; ++hh)
                 std::memcpy(&ctx[r * kD + hh * kHd], &cp[r * kHeads * 128 + hh * 128],
@@ -324,14 +324,14 @@ public:
       prof.flash_ms += ms(t);
       if (!gemm(ctx, L.o, L.bo, &o)) return false;
       t = Clock::now();
-      ParFor(x.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(x.size(), [&](std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i) x[i] += o[i];
       }, 16384);
       LayerNorm(x, L.mw, L.mb, &h);
       prof.ln_ms += ms(t);
       if (!gemm(h, L.f1, L.b1, &f1)) return false;
       t = Clock::now();
-      ParFor(f1.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(f1.size(), [&](std::size_t b, std::size_t e) {
         GeluErf(f1.data() + b, f1.data() + b, e - b);
       }, 16384);
       prof.act_ms += ms(t);
@@ -339,7 +339,7 @@ public:
       if (!eng_->Gemm(f1.data(), kTokens, L.f2, f2.data(), L.b2.data(), &g, err))
         return false;
       prof.gemm_ms += ms(t2);
-      ParFor(x.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(x.size(), [&](std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i) x[i] += f2[i];
       }, 16384);
     }
@@ -356,7 +356,7 @@ private:
   static void LayerNorm(const std::vector<float>& x, const std::vector<float>& w,
                         const std::vector<float>& b, std::vector<float>* y) {
     y->resize(x.size());
-    ParFor(kTokens, [&](std::size_t r0, std::size_t r1) {
+    PoolFor(kTokens, [&](std::size_t r0, std::size_t r1) {
       for (std::size_t r = r0; r < r1; ++r) {
         const float* p = x.data() + r * kD;
         double s = 0, ss = 0;

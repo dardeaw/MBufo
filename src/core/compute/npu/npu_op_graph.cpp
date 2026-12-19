@@ -74,28 +74,29 @@ std::string Fail(std::string* error, const std::string& msg) {
 // of Q makes the packer's floor reproduce the rounded value exactly (the
 // product q*Q is exact in fp32), halving the error and removing the bias.
 void RoundBfp16Ebs8NK(float* w, std::size_t N, std::size_t K) {
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-  for (std::size_t n = 0; n < N; ++n) {
-    for (std::size_t g = 0; g + 8 <= K; g += 8) {
-      float* p = w + n * K + g;
-      std::uint32_t max_exp = 0;
-      bool finite = true;
-      for (int i = 0; i < 8; ++i) {
-        if (!std::isfinite(p[i]))
-          finite = false;
-        std::uint32_t bits;
-        std::memcpy(&bits, &p[i], sizeof(bits));
-        max_exp = std::max<std::uint32_t>(max_exp, (bits >> 23U) & 0xFFU);
-      }
-      if (!finite || max_exp < 16U)
-        continue;  // zero/denormal: leave
-      const float q = std::ldexp(1.0F, static_cast<int>(max_exp) - 133);
-      for (int i = 0; i < 8; ++i) {
-        const float r = std::nearbyint(p[i] / q);
-        p[i] = std::clamp(r, -127.0F, 127.0F) * q;
+  PoolFor(N, [&](std::size_t n0, std::size_t n1) {
+    for (std::size_t n = n0; n < n1; ++n) {
+      for (std::size_t g = 0; g + 8 <= K; g += 8) {
+        float* p = w + n * K + g;
+        std::uint32_t max_exp = 0;
+        bool finite = true;
+        for (int i = 0; i < 8; ++i) {
+          if (!std::isfinite(p[i]))
+            finite = false;
+          std::uint32_t bits;
+          std::memcpy(&bits, &p[i], sizeof(bits));
+          max_exp = std::max<std::uint32_t>(max_exp, (bits >> 23U) & 0xFFU);
+        }
+        if (!finite || max_exp < 16U)
+          continue;  // zero/denormal: leave
+        const float q = std::ldexp(1.0F, static_cast<int>(max_exp) - 133);
+        for (int i = 0; i < 8; ++i) {
+          const float r = std::nearbyint(p[i] / q);
+          p[i] = std::clamp(r, -127.0F, 127.0F) * q;
+        }
       }
     }
-  }
+  }, 64);
 }
 
 
@@ -155,10 +156,15 @@ void Tensor::ReadRow(std::size_t r, float* dst) const {
 
 void Tensor::ReadAll(std::vector<float>* out) const {
   out->resize(rows * cols);
-#pragma omp parallel for num_threads(HostThreads()) \
-    schedule(static) if (rows > 64)
-  for (std::size_t r = 0; r < rows; ++r)
-    ReadRow(r, out->data() + r * cols);
+  if (rows > 64) {
+    PoolFor(rows, [&](std::size_t r0, std::size_t r1) {
+      for (std::size_t r = r0; r < r1; ++r)
+        ReadRow(r, out->data() + r * cols);
+    }, 64);
+  } else {
+    for (std::size_t r = 0; r < rows; ++r)
+      ReadRow(r, out->data() + r * cols);
+  }
 }
 
 // ---------------------------------------------------------------- builders --
@@ -810,18 +816,19 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
           return false;
         }
         out.assign(in->rows * N, 0.0F);
-#pragma omp parallel for collapse(2) num_threads(HostThreads()) schedule(static)
-        for (std::size_t r = 0; r < in->rows; ++r) {
-          for (std::size_t n = 0; n < N; ++n) {
+        PoolFor(in->rows, [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
             const float* a = in->v.data() + r * K;
-            const float* b = w.data() + n * K;
-            double acc = 0.0;
-            for (std::size_t k = 0; k < K; ++k)
-              acc += double(a[k]) * b[k];
-            out[r * N + n] =
-                static_cast<float>(acc) + (bias != nullptr ? bias[n] : 0.0F);
+            for (std::size_t n = 0; n < N; ++n) {
+              const float* b = w.data() + n * K;
+              double acc = 0.0;
+              for (std::size_t k = 0; k < K; ++k)
+                acc += double(a[k]) * b[k];
+              out[r * N + n] =
+                  static_cast<float>(acc) + (bias != nullptr ? bias[n] : 0.0F);
+            }
           }
-        }
+        }, 4);
       }
       set(op.out, std::move(out), in->rows, N);
       break;
@@ -846,20 +853,21 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
       std::vector<float> kv = k->v;
       auto head_rms = [&](std::vector<float>& x, std::size_t heads,
                           const std::vector<float>* w) {
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-        for (std::size_t r = 0; r < n; ++r) {
-          for (std::size_t h = 0; h < heads; ++h) {
-            float* p = x.data() + r * heads * hd + h * hd;
-            double ss = 0.0;
-            for (std::size_t d = 0; d < hd; ++d)
-              ss += double(p[d]) * p[d];
-            const float inv = static_cast<float>(
-                1.0 / std::sqrt(ss / static_cast<double>(hd) + op.eps));
-            for (std::size_t d = 0; d < hd; ++d) {
-              p[d] = p[d] * inv * (w != nullptr ? (*w)[d] : 1.0F);
+        PoolFor(n, [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            for (std::size_t h = 0; h < heads; ++h) {
+              float* p = x.data() + r * heads * hd + h * hd;
+              double ss = 0.0;
+              for (std::size_t d = 0; d < hd; ++d)
+                ss += double(p[d]) * p[d];
+              const float inv = static_cast<float>(
+                  1.0 / std::sqrt(ss / static_cast<double>(hd) + op.eps));
+              for (std::size_t d = 0; d < hd; ++d) {
+                p[d] = p[d] * inv * (w != nullptr ? (*w)[d] : 1.0F);
+              }
             }
           }
-        }
+        }, 16);
       };
       if (!op.w2.empty())
         head_rms(qv, H, &small_.at(op.w2));
@@ -880,20 +888,21 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
               -2.0 * static_cast<double>(i) / static_cast<double>(hd)));
         }
         auto rope = [&](std::vector<float>& x, std::size_t heads) {
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-          for (std::size_t r = 0; r < n; ++r) {
-            for (std::size_t i = 0; i < h2; ++i) {
-              const double ang = static_cast<double>(r) * inv_freq[i];
-              const float cs = static_cast<float>(std::cos(ang));
-              const float sn = static_cast<float>(std::sin(ang));
-              for (std::size_t h = 0; h < heads; ++h) {
-                float* p = x.data() + r * heads * hd + h * hd;
-                const float a = p[i], b = p[i + h2];
-                p[i] = a * cs - b * sn;
-                p[i + h2] = b * cs + a * sn;
+          PoolFor(n, [&](std::size_t r0, std::size_t r1) {
+            for (std::size_t r = r0; r < r1; ++r) {
+              for (std::size_t i = 0; i < h2; ++i) {
+                const double ang = static_cast<double>(r) * inv_freq[i];
+                const float cs = static_cast<float>(std::cos(ang));
+                const float sn = static_cast<float>(std::sin(ang));
+                for (std::size_t h = 0; h < heads; ++h) {
+                  float* p = x.data() + r * heads * hd + h * hd;
+                  const float a = p[i], b = p[i + h2];
+                  p[i] = a * cs - b * sn;
+                  p[i + h2] = b * cs + a * sn;
+                }
               }
             }
-          }
+          }, 16);
         };
         rope(qv, H);
         rope(kv, KVH);
@@ -919,7 +928,7 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
       if (in == nullptr)
         return false;
       std::vector<float> out(in->v.size());
-      ParFor(out.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(out.size(), [&](std::size_t b, std::size_t e) {
         GeluErf(in->v.data() + b, out.data() + b, e - b);
       }, 4096);
       set(op.out, std::move(out), in->rows, in->cols);
@@ -935,10 +944,11 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
         return false;
       }
       std::vector<float> out(g->v.size());
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-      for (std::size_t i = 0; i < out.size(); ++i) {
-        out[i] = Silu(g->v[i]) * u->v[i];
-      }
+      PoolFor(out.size(), [&](std::size_t b, std::size_t e) {
+        for (std::size_t i = b; i < e; ++i) {
+          out[i] = Silu(g->v[i]) * u->v[i];
+        }
+      }, 4096);
       set(op.out, std::move(out), g->rows, g->cols);
       break;
     }

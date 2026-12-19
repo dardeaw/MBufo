@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -10,6 +11,7 @@
 
 #include "src/core/utf8.hpp"
 #include "src/core/compute/npu/npu_asr_encoder.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 #include "src/models/qwen3_asr/audio.hpp"
@@ -27,6 +29,93 @@ using core::npu::Qwen3NpuDecoderConfig;
 
 constexpr std::size_t kHidden = 2048, kVocab = 151936, kVocabPad = 152064, kMaxCtx = 1024;  // pad: packer needs N % 256 == 0
 constexpr std::uint32_t kAudioPad = 151676, kEndOfText = 151643, kImEnd = 151645;
+
+struct EmbedQ8 {
+  std::vector<std::int8_t> data;  // [vocab, hidden]
+  std::vector<float> scale;       // [vocab]
+  const float* src_ptr{nullptr};
+  bool ready{false};
+};
+
+void BuildEmbedQ8(const float* embed, std::size_t vocab, std::size_t hidden, EmbedQ8* q) {
+  q->data.resize(vocab * hidden);
+  q->scale.resize(vocab);
+  core::npu::PoolFor(vocab, [&](std::size_t r0, std::size_t r1) {
+    for (std::size_t r = r0; r < r1; ++r) {
+      const float* src = embed + r * hidden;
+      float amax = 0.0F;
+      for (std::size_t d = 0; d < hidden; ++d) {
+        const float a = std::fabs(src[d]);
+        if (a > amax) amax = a;
+      }
+      const float sc = amax > 0.0F ? (amax / 127.0F) : 0.0F;
+      const float inv = amax > 0.0F ? (127.0F / amax) : 0.0F;
+      q->scale[r] = sc;
+      std::int8_t* dst = q->data.data() + r * hidden;
+      for (std::size_t d = 0; d < hidden; ++d) {
+        int v = static_cast<int>(std::lrintf(src[d] * inv));
+        dst[d] = static_cast<std::int8_t>(std::clamp(v, -127, 127));
+      }
+    }
+  }, 512);
+  q->ready = true;
+}
+
+std::uint32_t ArgmaxEmbedQ8(const float* x, const EmbedQ8& q, std::size_t vocab, std::size_t hidden) {
+  std::mutex mu;
+  float best_val = -INFINITY;
+  std::uint32_t best_idx = 0;
+  core::npu::PoolFor(vocab, [&](std::size_t r0, std::size_t r1) {
+    float lb = -INFINITY;
+    std::uint32_t li = 0;
+    for (std::size_t r = r0; r < r1; ++r) {
+      const std::int8_t* w = q.data.data() + r * hidden;
+      float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;
+      for (std::size_t d = 0; d < hidden; d += 4) {
+        s0 += x[d] * static_cast<float>(w[d]);
+        s1 += x[d + 1] * static_cast<float>(w[d + 1]);
+        s2 += x[d + 2] * static_cast<float>(w[d + 2]);
+        s3 += x[d + 3] * static_cast<float>(w[d + 3]);
+      }
+      const float val = ((s0 + s1) + (s2 + s3)) * q.scale[r];
+      if (val > lb) { lb = val; li = std::uint32_t(r); }
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    if (lb > best_val || (lb == best_val && li < best_idx)) {
+      best_val = lb;
+      best_idx = li;
+    }
+  }, 512);
+  return best_idx;
+}
+
+std::uint32_t ArgmaxEmbedFp32(const float* x, const float* embed, std::size_t vocab, std::size_t hidden) {
+  std::mutex mu;
+  float best_val = -INFINITY;
+  std::uint32_t best_idx = 0;
+  core::npu::PoolFor(vocab, [&](std::size_t r0, std::size_t r1) {
+    float lb = -INFINITY;
+    std::uint32_t li = 0;
+    for (std::size_t r = r0; r < r1; ++r) {
+      const float* w = embed + r * hidden;
+      float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;
+      for (std::size_t d = 0; d < hidden; d += 4) {
+        s0 += x[d] * w[d];
+        s1 += x[d + 1] * w[d + 1];
+        s2 += x[d + 2] * w[d + 2];
+        s3 += x[d + 3] * w[d + 3];
+      }
+      const float val = (s0 + s1) + (s2 + s3);
+      if (val > lb) { lb = val; li = std::uint32_t(r); }
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    if (lb > best_val || (lb == best_val && li < best_idx)) {
+      best_val = lb;
+      best_idx = li;
+    }
+  }, 512);
+  return best_idx;
+}
 
 double Ms(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -162,15 +251,32 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
       if (!st->thinker.Prefill(rows, prompt.size(), &h, nullptr, &e)) return fail(e);
       p_prefill += Ms(t_pf);
       std::vector<std::uint32_t> gen;
+      std::vector<float> normed, logits;
+      static const bool use_old_head = std::getenv("MBUFO_ASR_OLD_HEAD") != nullptr;
+      static const bool use_fp32_head = std::getenv("MBUFO_ASR_FP32_HEAD") != nullptr;
+      static std::mutex q8_mu;
+      static EmbedQ8 embed_q8;
+      if (!use_old_head && !use_fp32_head) {
+        std::lock_guard<std::mutex> lk(q8_mu);
+        if (!embed_q8.ready || embed_q8.src_ptr != st->embed.data()) {
+          BuildEmbedQ8(st->embed.data(), kVocab, kHidden, &embed_q8);
+          embed_q8.src_ptr = st->embed.data();
+        }
+      }
       while (gen.size() < max_new) {
         if (cancelled && cancelled()) return fail("cancelled");
         std::uint32_t top = 0;
-        std::vector<float> normed, logits;
         st->thinker.NormLastHidden(h, &normed);
         const auto t_hd = std::chrono::steady_clock::now();
-        if (!st->thinker.HeadLogits(normed, st->embed, kVocabPad, &logits, nullptr, &e)) return fail(e);
+        if (use_old_head) {
+          if (!st->thinker.HeadLogits(normed, st->embed, kVocabPad, &logits, nullptr, &e)) return fail(e);
+          top = std::uint32_t(std::max_element(logits.begin(), logits.begin() + kVocab) - logits.begin());
+        } else if (use_fp32_head) {
+          top = ArgmaxEmbedFp32(normed.data(), st->embed.data(), kVocab, kHidden);
+        } else {
+          top = ArgmaxEmbedQ8(normed.data(), embed_q8, kVocab, kHidden);
+        }
         p_head += Ms(t_hd);
-        top = std::uint32_t(std::max_element(logits.begin(), logits.begin() + kVocab) - logits.begin());
         gen.push_back(top);
         if (top == kEndOfText || top == kImEnd) break;
         if (req.on_text) {

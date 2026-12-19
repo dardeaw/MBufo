@@ -67,7 +67,7 @@ public:
       Elu(&u);
       if (!Conv(r.c2, u, L, &t)) return false;
       const auto h0 = Clock::now();
-      ParFor(x.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(x.size(), [&](std::size_t b, std::size_t e) {
         for (std::size_t k = b; k < e; ++k) x[k] = Bf(x[k] + t[k]);
       }, 65536);
       Elu(&x);
@@ -94,7 +94,7 @@ public:
       LayerNorm(x, ly.n2w, ly.n2b, L, D, &nrm);
       if (!Linear(ly.fc1, nrm, L, &f)) return false;
       const auto h1 = Clock::now();
-      ParFor(f.size(), [&](std::size_t b, std::size_t e) {
+      PoolFor(f.size(), [&](std::size_t b, std::size_t e) {
         for (std::size_t k = b; k < e; ++k) {
           const float v = f[k];
           f[k] = Bf(0.5F * v * (1.0F + std::erf(v * 0.70710678118654752440F)));
@@ -262,7 +262,7 @@ private:
 
   bool RunG(const G& g, const float* A, std::size_t m, float* C) {
     if (cpu_) {
-      ParFor(m, [&](std::size_t b, std::size_t e) {
+      PoolFor(m, [&](std::size_t b, std::size_t e) {
         for (std::size_t r = b; r < e; ++r)
           for (std::size_t c = 0; c < g.n; ++c) {
             const float* w = &g.w_cpu[c * g.k];
@@ -294,7 +294,7 @@ private:
       if (!RunG(g, A, m, c.data())) return false;
       for (std::size_t r = 0; r < m; ++r) std::memcpy(&(*y)[r * g.n], &c[r * g.np], g.n * sizeof(float));
     }
-    ParFor(y->size(), [&](std::size_t b, std::size_t e) {
+    PoolFor(y->size(), [&](std::size_t b, std::size_t e) {
       for (std::size_t k = b; k < e; ++k) (*y)[k] = Bf((*y)[k]);
     }, 65536);
     prof.lin_ms += Ms(t0);
@@ -316,7 +316,7 @@ private:
         A = &x[t1 * cv.cin];
       } else {
         a.assign(m * g.kp, 0.0F);
-        ParFor(m, [&](std::size_t b, std::size_t e) {
+        PoolFor(m, [&](std::size_t b, std::size_t e) {
           for (std::size_t i = b; i < e; ++i)
             for (std::size_t tap = 0; tap < cv.k; ++tap) {
               std::ptrdiff_t s = std::ptrdiff_t((t1 + i) * cv.stride + tap) - lpad;
@@ -336,13 +336,13 @@ private:
       } else {
         c.resize(m * g.np);
         if (!RunG(g, A, m, c.data())) return false;
-        ParFor(m, [&](std::size_t b, std::size_t e) {
+        PoolFor(m, [&](std::size_t b, std::size_t e) {
           for (std::size_t i = b; i < e; ++i)
             std::memcpy(&dst[i * cv.cout], &c[i * g.np], cv.cout * sizeof(float));
         }, 64);
       }
     }
-    ParFor(y->size(), [&](std::size_t b, std::size_t e) {
+    PoolFor(y->size(), [&](std::size_t b, std::size_t e) {
       for (std::size_t k = b; k < e; ++k) (*y)[k] = Bf((*y)[k]);
     }, 65536);
     prof.conv_ms += Ms(t0);
@@ -352,7 +352,7 @@ private:
   // ---- host ops
   void Elu(std::vector<float>* v) {
     const auto t0 = Clock::now();
-    ParFor(v->size(), [&](std::size_t b, std::size_t e) {
+    PoolFor(v->size(), [&](std::size_t b, std::size_t e) {
       for (std::size_t k = b; k < e; ++k) {
         float x = (*v)[k];
         if (x < 0.0F) x = std::expm1(x);
@@ -365,7 +365,7 @@ private:
                  const std::vector<float>& b, std::size_t T, std::size_t C, std::vector<float>* y) {
     const auto t0 = Clock::now();
     y->resize(x.size());
-    ParFor(T, [&](std::size_t b0, std::size_t e0) {
+    PoolFor(T, [&](std::size_t b0, std::size_t e0) {
       for (std::size_t r = b0; r < e0; ++r) {
         const float* p = &x[r * C];
         float s = 0;
@@ -382,7 +382,7 @@ private:
   }
   void ScaleAdd(std::vector<float>* r, const std::vector<float>& u, const std::vector<float>& sc,
                 std::size_t T, std::size_t C) {
-    ParFor(T, [&](std::size_t b, std::size_t e) {
+    PoolFor(T, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t)
         for (std::size_t c = 0; c < C; ++c)
           (*r)[t * C + c] = Bf((*r)[t * C + c] + u[t * C + c] * sc[c]);
@@ -394,7 +394,7 @@ private:
     std::vector<float> inv(half);
     for (std::size_t i = 0; i < half; ++i)
       inv[i] = std::pow(p_.rope_theta, -2.0F * float(i) / float(hd));
-    ParFor(T, [&](std::size_t b, std::size_t e) {
+    PoolFor(T, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t)
         for (std::size_t h = 0; h < p_.heads; ++h)
           for (std::size_t i = 0; i < half; ++i) {
@@ -413,7 +413,7 @@ private:
     const std::size_t hd = p_.head_dim, W = 1536;
     out->assign(T * 512, 0.0F);
     const float scale = 1.0F / std::sqrt(float(hd));
-    ParFor(T * p_.heads, [&](std::size_t b, std::size_t e) {
+    PoolFor(T * p_.heads, [&](std::size_t b, std::size_t e) {
       std::vector<float> sc(T);
       for (std::size_t idx = b; idx < e; ++idx) {
         const std::size_t t = idx / p_.heads, h = idx % p_.heads;
@@ -443,7 +443,7 @@ private:
   /// Nearest centroid per frame (ties -> lowest code); optionally residual -= centroid.
   void Quantize(std::vector<float>& x, std::size_t T, const std::vector<float>& cb, std::size_t group,
                 bool update, std::vector<std::uint32_t>* codes) {
-    ParFor(T, [&](std::size_t b, std::size_t e) {
+    PoolFor(T, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t) {
         const float* v = &x[t * 256];
         float best = std::numeric_limits<float>::infinity();

@@ -164,18 +164,19 @@ bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
   const std::size_t row = heads * kHeadDim;
   auto pack = [&](const float* src, hrx::ext::bo* bo) {
     auto* dst = bo->map<std::uint16_t*>();
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-    for (std::size_t h = 0; h < heads; ++h) {
-      std::uint16_t* d = dst + h * pad * kHeadDim;
-      for (std::size_t t = 0; t < n; ++t) {
-        const float* s = src + t * row + h * kHeadDim;
-        for (std::size_t i = 0; i < kHeadDim; ++i) {
-          d[t * kHeadDim + i] = FloatToBf16Rne(s[i]);
+    PoolFor(heads, [&](std::size_t h0, std::size_t h1) {
+      for (std::size_t h = h0; h < h1; ++h) {
+        std::uint16_t* d = dst + h * pad * kHeadDim;
+        for (std::size_t t = 0; t < n; ++t) {
+          const float* s = src + t * row + h * kHeadDim;
+          for (std::size_t i = 0; i < kHeadDim; ++i) {
+            d[t * kHeadDim + i] = FloatToBf16Rne(s[i]);
+          }
         }
+        std::memset(d + n * kHeadDim, 0,
+                    (pad - n) * kHeadDim * sizeof(std::uint16_t));
       }
-      std::memset(d + n * kHeadDim, 0,
-                  (pad - n) * kHeadDim * sizeof(std::uint16_t));
-    }
+    }, 1);
     bo->flush();
   };
   pack(q, q_.get());
@@ -190,16 +191,17 @@ bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
   const auto fp2 = std::chrono::steady_clock::now();
   o_->invalidate();
   const auto* src = o_->map<const std::uint16_t*>();
-#pragma omp parallel for num_threads(HostThreads()) schedule(static)
-  for (std::size_t h = 0; h < heads; ++h) {
-    const std::uint16_t* s = src + h * pad * kHeadDim;
-    for (std::size_t t = 0; t < n; ++t) {
-      float* d = ctx + t * row + h * kHeadDim;
-      for (std::size_t i = 0; i < kHeadDim; ++i) {
-        d[i] = Bf16BitsToFloat(s[t * kHeadDim + i]);
+  PoolFor(heads, [&](std::size_t h0, std::size_t h1) {
+    for (std::size_t h = h0; h < h1; ++h) {
+      const std::uint16_t* s = src + h * pad * kHeadDim;
+      for (std::size_t t = 0; t < n; ++t) {
+        float* d = ctx + t * row + h * kHeadDim;
+        for (std::size_t i = 0; i < kHeadDim; ++i) {
+          d[i] = Bf16BitsToFloat(s[t * kHeadDim + i]);
+        }
       }
     }
-  }
+  }, 1);
   if (std::getenv("NPU_FLASH_PROF") != nullptr) {
     const auto fp3 = std::chrono::steady_clock::now();
     auto d = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
