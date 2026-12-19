@@ -30,6 +30,7 @@
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_lm_head.hpp"
+#include "src/core/compute/npu/npu_row_q8_head.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_decode_layer.hpp"
 #include "src/core/compute/npu/npu_prefill_layer.hpp"
@@ -1040,6 +1041,26 @@ public:
     }
     std::vector<float> normed;
     NormLastHidden(hidden, &normed);
+    // No device lm_head kernel for this shape: portable CPU Q8 head
+    // (per-row symmetric int8; 1/4 the FP32 traffic). MBUFO_NPU_FP32_HEAD=1
+    // restores the FP32 HeadLogits path for A/B.
+    if (cfg_.cache_weights && std::getenv("MBUFO_NPU_FP32_HEAD") == nullptr) {
+      const std::string key =
+          "rowq8@" +
+          std::to_string(reinterpret_cast<std::uintptr_t>(head_table.data())) +
+          ":" + std::to_string(vocab);
+      auto it = rowq8_cache_.find(key);
+      if (it == rowq8_cache_.end()) {
+        RowQ8Head q8;
+        if (q8.Build(head_table.data(), vocab, cfg_.hidden)) {
+          it = rowq8_cache_.emplace(key, std::move(q8)).first;
+        }
+      }
+      if (it != rowq8_cache_.end()) {
+        *top1 = it->second.Argmax(normed.data());
+        return true;
+      }
+    }
     std::vector<float> logits;
     if (!HeadLogits(normed, head_table, vocab, &logits, npu_ms, error)) {
       return false;
@@ -1998,6 +2019,7 @@ private:
   kv::GqaKvCache kv_;
   std::unordered_map<std::string, std::unique_ptr<QuantWeightMatrix>> wcache_;
   std::unordered_map<std::string, std::unique_ptr<NpuLmHeadOp>> lm_head_cache_;
+  std::unordered_map<std::string, RowQ8Head> rowq8_cache_;
   std::vector<float> final_norm_w_;
   std::size_t pos_ = 0;
   qwen3_detail::RopeTab rope_;

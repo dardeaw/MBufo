@@ -25,6 +25,7 @@
 
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 #include "src/core/compute/npu/engine/npu_paddle_graph.hpp"
+#include "src/core/compute/npu/npu_vision_bundle_gen.hpp"
 #include "src/core/compute/npu/engine/npu_ppocr.hpp"
 #include "src/core/compute/npu/engine/npu_vlm_lm.hpp"
 #include "src/core/compute/npu/qwen3_decoder_npu.hpp"
@@ -259,7 +260,10 @@ bool SpecAvailableOnDisk(const ModelSpec& sp) {
   const bool has_weights =
       fs::exists(fs::path(sp.primary_dir) / "model.safetensors", ec) ||
       fs::exists(fs::path(sp.primary_dir) / "model.safetensors.index.json", ec);
-  if (sp.kind == ModelSpec::Kind::kLfm3Vl)
+  // LFM3-VL loads weights directly; Qwen3.5 bundles are generated from the
+  // checkpoint on first load when missing (see GenerateQwen35Bundle).
+  if (sp.kind == ModelSpec::Kind::kLfm3Vl ||
+      sp.kind == ModelSpec::Kind::kQwen35)
     return has_weights;
   return has_weights &&
          fs::exists(fs::path(sp.secondary_dir) / "graph.json", ec);
@@ -806,6 +810,18 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       return false;
   } else {
     if (spec.kind != ModelSpec::Kind::kLfm3Vl) {
+      if (spec.kind == ModelSpec::Kind::kQwen35) {
+        std::error_code bec;
+        const fs::path bundle_dir(spec.secondary_dir);
+        if (!fs::exists(bundle_dir / "graph.json", bec) ||
+            !fs::exists(bundle_dir / "model.safetensors", bec)) {
+          // No prebuilt bundle: generate it from the HF checkpoint weights
+          // (one-time, ~1.3 GB write) so admin download alone is sufficient.
+          if (!npu::GenerateQwen35Bundle(spec.primary_dir,
+                                         spec.secondary_dir, error))
+            return false;
+        }
+      }
       inst->vision_graph = eng::PaddleGraph::Load(spec.secondary_dir, error);
       if (!inst->vision_graph)
         return false;
