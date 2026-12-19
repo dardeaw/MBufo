@@ -6,8 +6,8 @@ flavors: `windows-npu` (NPU-only, `ENGINE_ENABLE_HIP=OFF`, no HIP imports) and
 `windows-hip` (GPU LLM + the same in-process NPU services; this is what the
 local production server on port 8741 runs). Milestones 1-5 are done and every
 modality passes a correctness smoke on Windows (`tools/windows/smoke.ps1`).
-What remains is **speed, not correctness** (see "Windows performance findings"
-below), plus release packaging (zip + tag).
+What remains is **speed, not correctness** (see "Handoff status" and "Windows
+performance findings" below), plus release packaging (zip + tag).
 
 Division of labor while Linux kernel work is in flight on the Strix Halo box:
 `src/core/compute/npu/` kernels, xclbin designs and `CMakeLists.txt` are owned
@@ -54,24 +54,53 @@ Windows findings (2026-12-18, Krackan dev machine, windows-npu build):
   3. `qwen3_decoder_npu.hpp` disables the broken `GdnHeadChunk64Avx512` path (`GdnHeadStep128Avx512` active), fixing VLM garble.
   Chart smoke (`chart.png`) passes accurately (`A: 28`, `B: 83`, `C: 15`, `214` tokens).
 
+## Handoff status (2026-12-19)
+
+Everything below was measured on the Krackan dev machine (Ryzen AI 7 350,
+XDNA2) through the production server on :8741 (`windows-hip` build). The Strix
+Halo box (.55) was offline during this work and is expected back on
+2026-12-20; the table separates what Windows closed from what waits for it.
+
+| Area | State | Next owner / action |
+|---|---|---|
+| Correctness, all modalities | Done. `tools/windows/smoke.ps1` passes against :8741 (health, llm, whisper, asr, tts, vision). | - |
+| NPU memory after eject | Fixed on Windows (see "Memory after ejecting"). Linux behavior with a device restart is unverified. | .55: run the load/request/eject cycle once on Linux |
+| Speed of Whisper, ASR, TTS, vision | Not a bug. Every GEMM is one synchronous NPU dispatch because the Windows kernel directory has no `fused_layer/` xclbins. | .55: copy the compiled `fused_layer/*.xclbin` set; Windows then loads them through `hrx.dll` |
+| TTS reference speed | No baseline: FLM v1.0.16 has no TTS model and Linux was never measured for the same request. | .55: time the same voice-clone request on Linux |
+| Autostart | Statically verified (HKCU Run `MBufoTray` points at an existing exe, the user environment variables are persisted, and a server started with only the registry environment serves the full catalog). A real reboot has not been done yet. | Reboot once, then run the smoke test |
+| Vision graph generator | `build_qwen35_graph.py` exists only in `/tmp` on the Linux host. | .55: copy it into `tools/` |
+| Merge risk | Small additive edits were made under `src/core/compute/npu/` (`ShutdownHrxDevice`, `SharedQuantEngineIdle`). | .55: expect a trivial conflict in `npu_device_hrx.*` and `npu_op_graph.*` |
+
 ## Windows performance findings (2026-12-19, `windows-hip` build serving :8741)
 
-All modalities are correct; the gap to Linux/FLM is speed. Measured on the
-Krackan dev machine through the production server (warm unless noted):
+All modalities are correct; the gap to Linux/FLM is speed. Measured warm unless
+noted:
 
 | Modality | Windows | Reference | Notes |
 |---|---:|---|---|
 | Whisper-V3-Turbo, 11 s clip | 3.8 s (standalone and as a :8741 sidecar) | FLM 1.66 s | encoder 3.40 s (GEMM 2.34, attention 0.72, LN 0.17, GELU 0.09, conv 0.03); decoder only 0.30 s for 26 tokens |
 | Qwen3-ASR-1.7B, 11 s clip | 7.4 s via :8741 | Whisper 3.8 s | verbatim transcript |
-| Qwen3-TTS-1.7B voice clone | 52.8 s via :8741 (200 KB WAV) | Linux not re-measured | the :8741 proxy used to cut at 120 s (502) when a run was slow; TTS forwarding now allows 600 s like the image route |
-| Qwen3.5-4B vision, chart.png | 7.8 s for ViT + 212-token prefill, then **0.65-0.7 s/token** decode (1.5 tok/s); 200 tokens took 155 s via :8741 | Linux fused decode 67 ms/token (14.9 tok/s) | first request after load adds ~14 s of lazy weight packing; reading is correct (A 28, B 83, C 15) |
-| Qwen3.5-0.8B GGUF on the iGPU (gfx1152) | decode 72.7 tok/s | - | HIP path, no NPU involved |
+| Qwen3-TTS-1.7B voice clone, 4.16 s of audio (52 frames) | 53-55 s via :8741; 85 s when run on a second server beside the idle production one | none (FLM has no TTS model, Linux not measured) | the same request ranged 53-128 s over the day, so compare only back-to-back runs; the :8741 proxy used to cut at 120 s (502), TTS forwarding now allows 600 s like the image route |
+| Qwen3.5-4B vision, chart.png | 7.8 s for ViT + 212-token prefill, then **0.65-0.7 s/token** decode (1.5 tok/s); 200 tokens took 155 s via :8741 | Linux fused decode 67 ms/token (14.9 tok/s) | first request after load adds about 14 s of lazy weight packing; reading is correct (A 28, B 83, C 15) |
+| Qwen3.5-0.8B GGUF on the iGPU (gfx1152) | decode 68-73 tok/s | - | HIP path, no NPU involved |
 
-Where decode time goes (`MBUFO_VISION_PROF=1`, ms per generated token):
-`gateup-gemm` 226, `o-gemm+kvcopy` 186, `down-gemm` 112, `qkv-gemm` 32,
-attention about 1. NPU time is 93% of the GEMM wall and host work 7%, so
-Windows decode is dispatch/GEMM-bound on the NPU, not host-bound. Causes found
-in the code and kernel directory:
+### Where the time goes
+
+All three NPU workloads are dispatch/GEMM-bound on the NPU, not host-bound, and
+nothing outside `src/core/compute/npu/` accounts for a meaningful share.
+
+- **Vision decode** (`MBUFO_VISION_PROF=1`, ms per generated token): `gateup-gemm`
+  226, `o-gemm+kvcopy` 186, `down-gemm` 112, `qkv-gemm` 32, attention about 1.
+  NPU time is 93% of the GEMM wall and host work 7%.
+- **TTS** (`MBUFO_TTS_PROF=1`, one 52-frame request, 85 s in total): prompt and
+  speaker encoding 5.7 s, talker+predictor generate 73.8 s, vocoder 5.8 s.
+  Inside generate, the 780 decode calls spend `gateup-gemm` 14.1 s, `qkv-gemm`
+  13.2 s, `down-gemm` 13.1 s and `o-gemm+kvcopy` 12.7 s (53 s of GEMM);
+  attention is 0.5 s and every host step is below 0.1 s.
+- **Whisper**: the encoder GEMM is 2.34 s of the 3.8 s, and the sidecar adds
+  nothing over the standalone run.
+
+Causes found in the code and kernel directory:
 
 - The Windows kernel directory has no `fused_layer/` xclbins (`FusedDecodeLayerOp`,
   `FusedGdnDecodeLayerOp`, hybrid and LM-head kernels are Linux build artifacts), so
@@ -87,15 +116,20 @@ into the Windows kernel directory and load them through `hrx.dll` (their BO coun
 is within the 6-entry cap); then re-test whether pipelined overlap can be re-enabled
 once a dispatch is a whole layer instead of a single GEMM.
 
-Open observations (not yet explained): an earlier :8741 process ran every NPU
+Open observation (not yet explained): an earlier :8741 process ran every NPU
 modality about 1.5-2x slower than the same exe run standalone (Whisper 5.9 vs
 3.85 s, ASR 13.2 vs 7.4 s, TTS 114 vs 53 s, vision 1.2 vs 0.65 s/token) while
 process power throttling (EcoQoS) was off; after a restart the slowdown is gone,
 so it looks like process or NPU state that degraded over a long uptime rather
 than a build difference. If it comes back, restart the server and compare before
-profiling.
+profiling. It also appeared once right after a fresh restart on 2026-12-19 (full
+smoke on a just-built exe: Whisper 3.8 s and ASR 7.8 s normal, but TTS 85 s and
+vision 383 s against 55 s and 157 s earlier the same day), so it is not tied to
+uptime alone; the long TTS/vision requests are the ones that stretch. Whether it
+is thermal or power state, or contention with another NPU client, is still open.
 
-Memory after ejecting an in-process NPU model (fixed 2026-12-19, Windows).
+## Memory after ejecting an in-process NPU model (fixed 2026-12-19, Windows)
+
 Cause: HRX keeps freed buffer memory in its device heap (128 MB slabs) for
 reuse and never returns it while the device lives, so after one inference
 request an ejected Qwen3.5-4B vision model left about 4.7 GB committed
@@ -124,19 +158,46 @@ What the remaining ~2.3 GB of commit is (traced 2026-12-19 by hooking
 NtAllocateVirtualMemory and matching the surviving addresses): not HRX and not
 a leak. HRX itself holds nothing at shutdown (a tracker on every owning BO showed
 0 live). The 16 untouched 128 MiB regions are OpenBLAS's per-thread work buffers
-(libopenblas.dll, 16 threads set in 
-pu_host_math.hpp), allocated by the
+(libopenblas.dll, 16 threads set in `npu_host_math.hpp`), allocated by the
 host sgemm path and kept until the DLL unloads; OpenBLAS exports no way to free
 them. They are bounded (threads x 128 MiB), do not grow across cycles and are
 almost all paged out (the whole process has a ~50 MB working set 10 s after eject).
 Lowering the thread count would shrink them but slows host sgemm, so it was
 left alone. Ejecting a sidecar model (ASR/TTS/Whisper) is unaffected because it
 stops its process.
-Operational note: start the server from a shell that has the user environment
-(`MBUFO_MODELS_DIR`, `MBUFO_VISION_MODELS_DIR`, `MBUFO_VISION_GRAPHS_DIR`).
-A tray started from a shell without them serves an empty catalog (only the
-sidecars). The `MBufoTray` autostart entry in HKCU Run gets the right
-environment at logon.
+
+## Operating notes (Windows)
+
+- **Environment.** Start the server from a shell that has the user environment
+  (`MBUFO_MODELS_DIR`, `MBUFO_VISION_MODELS_DIR`, `MBUFO_VISION_GRAPHS_DIR`).
+  A tray started from a shell without them serves an empty catalog (only the
+  sidecars). The `MBufoTray` autostart entry in HKCU Run gets the right
+  environment at logon.
+- **Sidecar logs.** Sidecar stdout/stderr, including the profile lines above,
+  goes to `<drive>:\tmp\mbufo-sidecars\<model-id>.log`, or `MBUFO_SIDECAR_LOG_DIR`
+  when set.
+- **GGUF load and `max_context`.** Loading a GGUF with the default
+  `max_context` (the model maximum, 262144 for Qwen3.5) needs about 4 GB of
+  session memory, and the machine shares 21.7 GB between host and iGPU. A second
+  `mbufo serve` process next to :8741 therefore failed with `bad allocation` at
+  the sessions phase (131072 and lower load, and `sessions=1` does not help at
+  262144), while :8741 itself loads it. The failure depends on free memory at that
+  moment: right after a fresh :8741 start the same default load succeeded on a
+  second server. The error text is now "out of memory while allocating Qwen
+  sessions for max_context=N; free memory or load with a smaller max_context"; it
+  compiles but was not observed live because the condition could not be recreated
+  on demand. Pass `max_context` to `/admin/load` on throwaway servers. The earlier
+  check in `/admin/load` (`insufficient_memory`, estimated from weights only) does
+  not account for the session memory of a large `max_context`.
+- **Build tree.** `C:\mt\mbufo-latest` is a plain copy of this repository (the
+  toolchain needs an ASCII path). `powershell -File tools\windows\sync-build-tree.ps1
+  [-DryRun]` copies only files whose content differs (ignoring CRLF/LF) and stamps
+  them with the current time so ninja rebuilds them. Copy-Item alone keeps the old
+  mtime and the build silently skips the change. The final `mbufo-server` symlink
+  step of the build fails without symlink privilege and is harmless.
+- **Formatting.** `tools/ci/check-format.py` needs the Nix-pinned clang-format and
+  its file list is too long for a Windows command line. With a local clang-format
+  (other version than CI), check only the files you touched.
 
 ## Smoke test
 
