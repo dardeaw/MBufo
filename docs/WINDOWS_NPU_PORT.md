@@ -184,9 +184,10 @@ stops its process.
   262144), while :8741 itself loads it. The failure depends on free memory at that
   moment: right after a fresh :8741 start the same default load succeeded on a
   second server. The error text is now "out of memory while allocating Qwen
-  sessions for max_context=N; free memory or load with a smaller max_context"; it
-  compiles but was not observed live because the condition could not be recreated
-  on demand. Pass `max_context` to `/admin/load` on throwaway servers. The earlier
+  sessions for max_context=N; free memory or load with a smaller max_context". It
+  was observed live (2026-12-19) with :8741 holding the Qwen3.5-4B vision model
+  (about 9.7 GB still available) and a second server loading the 0.8B GGUF at the
+  default context. Pass `max_context` to `/admin/load` on throwaway servers. The earlier
   check in `/admin/load` (`insufficient_memory`, estimated from weights only) does
   not account for the session memory of a large `max_context`.
 - **Build tree.** `C:\mt\mbufo-latest` is a plain copy of this repository (the
