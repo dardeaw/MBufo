@@ -659,7 +659,7 @@ struct LoadedInstance {
 struct NpuVisionService::Impl {
   mutable std::mutex mu;
   bool infra_ready{false};  ///< op_lib filled (once per process)
-  bool hrx_ready{false};    ///< hrx_rt initialised (redone after a device shutdown)
+  bool hrx_ready{false};    ///< hrx_rt up (redone after device shutdown)
   eng::NpuOpLibrary op_lib;
   eng::HrxNpuRuntime hrx_rt;
   std::map<std::string, std::unique_ptr<LoadedInstance>> loaded;
@@ -670,7 +670,9 @@ struct NpuVisionService::Impl {
       infra_ready = true;
     }
     if (!hrx_ready) {
-      if (!hrx_rt.Init(error)) return false;
+      if (!hrx_rt.Init(error)) {
+        return false;
+      }
       hrx_ready = true;
     }
     return true;
