@@ -2,6 +2,8 @@
 
 #include "src/core/compute/npu/qwen3_talker_decode.hpp"
 
+#include <cstdlib>
+
 namespace mbufo::core::npu {
 
 namespace {
@@ -52,6 +54,17 @@ bool TalkerNpuDecoder::CodecLogits(std::span<const float> hidden,
                                    std::string* error) {
   std::vector<float> normed;
   dec_.NormLastHidden(hidden, &normed);
+  // Shared RowQ8 head (1/4 the FP32 traffic), on by default;
+  // MBUFO_TTS_FP32_HEAD=1 forces the FP32 engine path for A/B.
+  if (std::getenv("MBUFO_TTS_FP32_HEAD") == nullptr) {
+    if (!codec_q8_.ready)
+      codec_q8_.Build(codec_head_.data(), cfg_.codec_vocab, cfg_.hidden);
+    if (codec_q8_.ready) {
+      logits->resize(cfg_.codec_vocab);
+      codec_q8_.Logits(normed.data(), logits->data());
+      return true;
+    }
+  }
   return dec_.HeadLogits(normed, codec_head_, cfg_.codec_vocab, logits, npu_ms,
                          error);
 }

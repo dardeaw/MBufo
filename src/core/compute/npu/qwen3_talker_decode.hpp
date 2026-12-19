@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/npu_row_q8_head.hpp"
 #include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 
 namespace mbufo::core::npu {
@@ -83,6 +84,7 @@ class TalkerNpuDecoder {
   Qwen3NpuDecoder dec_;
   TalkerDecodeConfig cfg_;
   std::vector<float> codec_head_;  // [codec_vocab, hidden] f32
+  RowQ8Head codec_q8_;             // lazy per-row Q8 copy for CodecLogits
 };
 
 /// Frame input embedding: text_embedding + codec_embed[c0] + sum of the

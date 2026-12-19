@@ -105,7 +105,12 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
   json::Value answers = json::Value::object();
   std::size_t prompt_tokens = 0;
   std::lock_guard<std::mutex> lk(mu_);
-  struct Pending { std::string qid, type; std::vector<std::string> keys; };
+  struct Pending {
+    std::string qid, type;
+    std::vector<std::string> keys;
+    std::vector<std::string> texts;
+    bool is_score{false};
+  };
   std::vector<Pending> pend;
   std::vector<std::vector<std::uint32_t>> seqs;
   for (const auto& [qid, q] : qs->members()) {
@@ -132,8 +137,30 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
         texts.push_back(d != nullptr && !d->is_null() && !(d->is_string() && d->str().empty())
                             ? Describe(*d) : fb[i]);
       }
+    } else if (type == "score") {
+      const json::Value* cr = q.find("criteria");
+      if (cr == nullptr || !cr->is_array() || cr->items().size() < 2 ||
+          cr->items().size() > 10) {
+        *message = qid + ": score criteria must be an ordered list of 2 to 10 levels";
+        return false;
+      }
+      for (std::size_t i = 0; i < cr->items().size(); ++i) {
+        keys.push_back(std::to_string(i));
+        texts.push_back(Describe(cr->items()[i]));
+      }
+      bool bad = false;
+      for (auto& t : texts) bad = bad || t.empty();
+      {
+        auto sorted = texts;
+        std::sort(sorted.begin(), sorted.end());
+        bad = bad || std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end();
+      }
+      if (bad) {
+        *message = qid + ": score levels must be distinct and nonempty";
+        return false;
+      }
     } else {
-      *message = qid + ": unsupported question type '" + type + "' (choice or noul)";
+      *message = qid + ": unsupported question type '" + type + "' (choice, noul or score)";
       return false;
     }
     const json::Value* ins = q.find("instructions");
@@ -151,7 +178,7 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
     to.parse_special_tokens = true;
     const auto ids = impl_->tok->Encode(prompt, to);
     prompt_tokens += ids.size();
-    pend.push_back({qid, type, keys});
+    pend.push_back({qid, type, keys, texts, type == "score"});
     seqs.emplace_back(ids.begin(), ids.end());
   }
   // ONE batched NPU pass for every question of the request.
@@ -176,9 +203,29 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
     double sum = 0;
     for (std::size_t i = 0; i < n; ++i) { sh[i] = std::exp(double(logits[i] - mx)); sum += sh[i]; }
     for (auto& v : sh) v /= sum;
+    auto confidence = [](const std::vector<double>& v) {
+      if (v.size() < 2) return 1.0;
+      double h = 0;
+      for (double p : v)
+        if (p > 0) h -= p * std::log(p);
+      return std::clamp(1.0 - h / std::log((double)v.size()), 0.0, 1.0);
+    };
     json::Value a = json::Value::object();
     a["type"] = type;
-    if (type == "noul") {
+    if (pend[qi].is_score) {
+      double score = 0;
+      json::Value pr = json::Value::object();
+      json::Value legend = json::Value::object();
+      for (std::size_t i = 0; i < n; ++i) {
+        score += (double)i * sh[i];
+        pr[keys[i]] = sh[i];
+        legend[keys[i]] = pend[qi].texts[i];
+      }
+      a["score"] = score;
+      a["probabilities"] = std::move(pr);
+      a["confidence"] = confidence(sh);
+      a["legend"] = std::move(legend);
+    } else if (type == "noul") {
       a["noul"] = sh[1];
     } else {
       std::size_t best = 0;
@@ -187,13 +234,13 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
       json::Value pr = json::Value::object();
       for (std::size_t i = 0; i < n; ++i) pr[keys[i]] = sh[i];
       a["probabilities"] = std::move(pr);
+      a["confidence"] = confidence(sh);
     }
     answers[qid] = std::move(a);
   }
   json::Value usage = json::Value::object();
-  usage["prompt_tokens"] = prompt_tokens;
-  usage["completion_tokens"] = 0;
-  usage["total_tokens"] = prompt_tokens;
+  usage["input_tokens"] = prompt_tokens;
+  usage["output_tokens"] = 0;
   (*out) = json::Value::object();
   (*out)["model"] = model_id_;
   (*out)["answers"] = std::move(answers);

@@ -22,6 +22,7 @@
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
+#include "src/core/compute/npu/npu_row_q8_head.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
 namespace mbufo::core::npu {
@@ -280,10 +281,17 @@ class NpuD3 {
   /// Probabilities over the 255 answer codes from the last-position hidden.
   void Readout(const float* last, std::vector<float>* logits, std::vector<float>* probs) const {
     logits->assign(kCodes, 0.0F);
-    for (std::size_t c = 0; c < kCodes; ++c) {
-      double s = 0;
-      for (std::size_t i = 0; i < H_; ++i) s += double(readout_[c * H_ + i]) * last[i];
-      (*logits)[c] = float(s / temperature_);
+    // Shared RowQ8 head tier (per-row int8, AVX2/512 dot); FP32 loop below is
+    // the fallback. MBUFO_D3_FP32_READOUT=1 forces FP32 for A/B accuracy.
+    if (readout_q8_.ready && std::getenv("MBUFO_D3_FP32_READOUT") == nullptr) {
+      readout_q8_.Logits(last, logits->data());
+      for (auto& v : *logits) v = float(v / temperature_);
+    } else {
+      for (std::size_t c = 0; c < kCodes; ++c) {
+        double s = 0;
+        for (std::size_t i = 0; i < H_; ++i) s += double(readout_[c * H_ + i]) * last[i];
+        (*logits)[c] = float(s / temperature_);
+      }
     }
     float mx = *std::max_element(logits->begin(), logits->end());
     probs->resize(kCodes);
@@ -439,7 +447,9 @@ class NpuD3 {
   bool LoadReadout(const std::string& dir) {
     NpuShardReader ro;
     if (!NpuShardReader::OpenDir(dir, &ro, err_)) return false;
-    return ro.ReadF32("weight", kCodes * H_, &readout_, err_);
+    if (!ro.ReadF32("weight", kCodes * H_, &readout_, err_)) return false;
+    readout_q8_.Build(readout_.data(), kCodes, H_);
+    return true;
   }
 
   // ---- GEMM wrappers
@@ -684,6 +694,7 @@ class NpuD3 {
   float eps_{1e-6F};
   double rope_theta_{1e7}, temperature_{1.0};
   std::vector<float> norm_, readout_;
+  RowQ8Head readout_q8_;  // quantized copy of readout_ for the Readout GEMV
   std::vector<std::size_t> bounds_, tok_start_, tok_end_;
   std::vector<Layer> layers_;
 };

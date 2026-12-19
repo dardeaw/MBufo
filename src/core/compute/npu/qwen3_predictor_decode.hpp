@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/npu_row_q8_head.hpp"
 #include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 
 namespace mbufo::core::npu {
@@ -125,6 +126,7 @@ class PredictorNpuDecoder {
   std::vector<std::vector<float>> group_embeds_;  // 15 x [2048, 2048]
   std::vector<std::uint32_t> prev_codes_;
   std::vector<std::vector<float>> heads_;         // 15 x [2048, 1024]
+  mutable std::vector<RowQ8Head> heads_q8_;       // lazy per-head Q8 copies
 };
 
 }  // namespace mbufo::core::npu

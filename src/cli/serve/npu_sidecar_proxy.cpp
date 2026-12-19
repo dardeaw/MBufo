@@ -797,6 +797,16 @@ std::vector<std::string> FlmWindowsEnvPrefix(const std::string& flm_binary) {
 }
 #endif
 
+// Native D3 model dir: <models root>/<tier subdir> (e.g. d3-nano), or the
+// MBUFO_D3_MODEL_DIR override when set.
+std::string D3ModelDir(const SidecarLaunchSpec& spec) {
+  if (const char* e = std::getenv("MBUFO_D3_MODEL_DIR");
+      e != nullptr && *e != '\0')
+    return e;
+  return (std::filesystem::path(ResolveModelsRoot()) / spec.flm_model)
+      .string();
+}
+
 // Build argv (no shell anywhere). Returns false when misconfigured.
 bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
                std::string* error, const SidecarStartOptions& raw_opts = {}) {
@@ -804,23 +814,15 @@ bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
   const std::string port = std::to_string(spec.port);
   const auto opts = NormalizeSidecarOptions(spec, raw_opts);
   switch (spec.kind) {
-    case SidecarLaunchSpec::Kind::kFlmDecision: {
-      const std::string flm = ResolveFlmBinary();
-      *out = {flm, "serve", spec.flm_model, "--decision", spec.flm_flag,
-              "--port", port};
-#if defined(_WIN32)
-      const auto env_prefix = FlmWindowsEnvPrefix(flm);
-      out->insert(out->begin(), env_prefix.begin(), env_prefix.end());
-#endif
-      break;
-    }
-    case SidecarLaunchSpec::Kind::kFlmAsr: {
-      const std::string flm = ResolveFlmBinary();
-      *out = {flm, "serve", spec.flm_flag, "--asr", "1", "--port", port};
-#if defined(_WIN32)
-      const auto env_prefix = FlmWindowsEnvPrefix(flm);
-      out->insert(out->begin(), env_prefix.begin(), env_prefix.end());
-#endif
+    case SidecarLaunchSpec::Kind::kMbufoDecide: {
+      const std::string dir = D3ModelDir(spec);
+      std::error_code ec;
+      if (!std::filesystem::is_directory(dir, ec)) {
+        if (error != nullptr) *error = "missing d3 model directory: " + dir;
+        return false;
+      }
+      *out = {SelfExePath(), "serve", "d3", "--model", dir,
+              "--served-model-name", spec.flm_model, "--port", port};
       break;
     }
     case SidecarLaunchSpec::Kind::kGufoTts:
@@ -934,21 +936,21 @@ bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
 
 const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
   static const std::vector<SidecarLaunchSpec> kSpecs = {
-      {"d3-lite-npu", "D3-Lite-NPU2 (flm sidecar)", "npu", "decide", "DECIDE", 8766,
+      {"d3-lite-npu", "D3-Lite-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
        "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 900,
-       SidecarLaunchSpec::Kind::kFlmDecision, "llama3.2:1b", "d3:lite"},
-      {"d3-nano-npu", "D3-Nano-NPU2 (flm sidecar)", "npu", "decide", "DECIDE", 8766,
+       SidecarLaunchSpec::Kind::kMbufoDecide, "d3-lite", ""},
+      {"d3-nano-npu", "D3-Nano-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
        "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 1800,
-       SidecarLaunchSpec::Kind::kFlmDecision, "llama3.2:1b", "d3:nano"},
-      {"d3-mini-npu", "D3-Mini-NPU2 (flm sidecar)", "npu", "decide", "DECIDE", 8766,
+       SidecarLaunchSpec::Kind::kMbufoDecide, "d3-nano", ""},
+      {"d3-mini-npu", "D3-Mini-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
        "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 3200,
-       SidecarLaunchSpec::Kind::kFlmDecision, "llama3.2:1b", "d3:mini"},
-      {"d3-turbo-npu", "D3-Turbo-NPU2 (flm sidecar)", "npu", "decide", "DECIDE", 8766,
+       SidecarLaunchSpec::Kind::kMbufoDecide, "d3-mini", ""},
+      {"d3-turbo-npu", "D3-Turbo-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
        "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 6400,
-       SidecarLaunchSpec::Kind::kFlmDecision, "llama3.2:1b", "d3:turbo"},
-      {"d3-ultra-npu", "D3-Ultra-NPU2 (flm sidecar)", "npu", "decide", "DECIDE", 8766,
+       SidecarLaunchSpec::Kind::kMbufoDecide, "d3-turbo", ""},
+      {"d3-ultra-npu", "D3-Ultra-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
        "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 12000,
-       SidecarLaunchSpec::Kind::kFlmDecision, "llama3.2:1b", "d3:ultra"},
+       SidecarLaunchSpec::Kind::kMbufoDecide, "d3-ultra", ""},
       {"whisper-turbo-npu", "Whisper-V3-Turbo (XDNA2 NPU, in-process)", "npu", "asr", "AUDIO", 8764,
        "http://127.0.0.1:8764", "/health", "/v1/audio/transcriptions", 2500,
        SidecarLaunchSpec::Kind::kNpuWhisper, "", ""},
@@ -1109,10 +1111,12 @@ bool FlmModelPresent(const std::string& flm_flag, bool need_decision_config) {
 bool SidecarModelAvailable(const SidecarLaunchSpec& spec) {
   std::error_code ec;
   switch (spec.kind) {
-    case SidecarLaunchSpec::Kind::kFlmDecision:
-      return FlmModelPresent(spec.flm_flag, true);
-    case SidecarLaunchSpec::Kind::kFlmAsr:
-      return FlmModelPresent(spec.flm_flag, false);
+    case SidecarLaunchSpec::Kind::kMbufoDecide: {
+      const std::filesystem::path dir(D3ModelDir(spec));
+      return std::filesystem::exists(dir / "decision_config.json", ec) &&
+             (std::filesystem::exists(dir / "model.safetensors", ec) ||
+              std::filesystem::exists(dir / "model.safetensors.index.json", ec));
+    }
     case SidecarLaunchSpec::Kind::kGufoTts:
     case SidecarLaunchSpec::Kind::kNpuTts:
       return std::filesystem::is_directory(TtsModelDir(), ec);
@@ -1288,13 +1292,8 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
   if (ProbeUrl(spec->base_url, spec->health_path, 1500)) {
     std::vector<std::string> needles;
     switch (spec->kind) {
-      case SidecarLaunchSpec::Kind::kFlmDecision:
-        needles = {"flm", spec->flm_flag, "--port",
-                   std::to_string(spec->port)};
-        break;
-      case SidecarLaunchSpec::Kind::kFlmAsr:
-        needles = {"flm", spec->flm_flag, "--port",
-                   std::to_string(spec->port)};
+      case SidecarLaunchSpec::Kind::kMbufoDecide:
+        needles = {"serve", "d3", "--port", std::to_string(spec->port)};
         break;
       case SidecarLaunchSpec::Kind::kGufoTts:
         needles = {"serve", "tts", "--port", std::to_string(spec->port)};
@@ -1316,7 +1315,7 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
       if (error != nullptr)
         *error = "port " + std::to_string(spec->port) +
                  " is already served by a different sidecar (expected argv " +
-                 spec->flm_flag + "); eject it first";
+                 spec->flm_model + "); eject it first";
       return false;
     }
     std::lock_guard<std::mutex> lock(mu_);

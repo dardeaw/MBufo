@@ -73,8 +73,7 @@ struct SidecarLaunchSpec {
   // argv builders need runtime env (flm path, TTS model dir), so the
   // table stores a kind tag and argv is materialized per Start() call.
   enum class Kind {
-    kFlmDecision,
-    kFlmAsr,
+    kMbufoDecide,  // mbufo serve d3 (own NPU engine, replaces flm sidecar)
     kGufoTts,
     kGufoAsr,
     kPyImageSidecar,

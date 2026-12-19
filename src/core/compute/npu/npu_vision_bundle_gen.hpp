@@ -369,8 +369,9 @@ inline bool GenerateQwen35Bundle(const std::string& ckpt_dir,
       std::string x = ln_out(cur, b + "ln1.w", b + "ln1.b");
       x = gw.Add(gw.Matmul(x, b + "qkv.w"), b + "qkv.b");
       std::string q, k, v;
-      const long long bounds[4] = {0, (long long)hidden, (long long)2 * hidden,
-                                   (long long)3 * hidden};
+      const long long bounds[4] = {0, static_cast<long long>(hidden),
+                                   static_cast<long long>(2 * hidden),
+                                   static_cast<long long>(3 * hidden)};
       std::string* slices[3] = {&q, &k, &v};
       for (int s = 0; s < 3; ++s) {
         *slices[s] = gw.Fresh();

@@ -104,6 +104,36 @@ struct RowQ8Head {
 
  private:
 #if defined(MBUFO_ROWQ8_HAS_AVX2_RUNTIME)
+  __attribute__((target("avx512f,avx512bw,fma"))) static float DotRowAvx512(
+      const float* x, const std::int8_t* w, std::size_t n) {
+    // 32 elems/iter: int8 -> epi32 (zmm) -> ps -> FMA. The loop is
+    // conversion-bound (Calibrated: ~312 MB/token traffic is not the limit
+    // at ~57 GB/s; per-element cvt throughput is), so wider conversions win.
+    __m512 acc = _mm512_setzero_ps();
+    std::size_t d = 0;
+    for (; d + 32 <= n; d += 32) {
+      const __m512i lo =
+          _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d)));
+      const __m512i hi =
+          _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d + 16)));
+      acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + d), _mm512_cvtepi32_ps(lo), acc);
+      acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + d + 16), _mm512_cvtepi32_ps(hi), acc);
+    }
+    for (; d + 16 <= n; d += 16) {
+      const __m512i v =
+          _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d)));
+      acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + d), _mm512_cvtepi32_ps(v), acc);
+    }
+    float val = _mm512_reduce_add_ps(acc);
+    for (; d < n; ++d) val += x[d] * static_cast<float>(w[d]);
+    return val;
+  }
+  static bool HasAvx512() {
+    static const bool ok = __builtin_cpu_supports("avx512f") &&
+                           __builtin_cpu_supports("avx512bw") &&
+                           __builtin_cpu_supports("fma");
+    return ok;
+  }
   __attribute__((target("avx2,fma"))) static float DotRowAvx2(const float* x,
                                                               const std::int8_t* w,
                                                               std::size_t n) {
@@ -135,6 +165,7 @@ struct RowQ8Head {
   [[nodiscard]] float DotRow(const float* x, std::size_t r) const {
     const std::int8_t* w = data.data() + r * hidden;
 #if defined(MBUFO_ROWQ8_HAS_AVX2_RUNTIME)
+    if (HasAvx512()) return DotRowAvx512(x, w, hidden) * scale[r];
     if (HasAvx2()) return DotRowAvx2(x, w, hidden) * scale[r];
 #endif
     float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;

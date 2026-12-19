@@ -104,6 +104,18 @@ bool PredictorNpuDecoder::HeadLogits(std::size_t head,
   }
   std::vector<float> normed;
   dec_.NormLastHidden(hidden, &normed);
+  // Shared RowQ8 head (1/4 the FP32 traffic), on by default;
+  // MBUFO_TTS_FP32_HEAD=1 forces the FP32 engine path for A/B.
+  if (std::getenv("MBUFO_TTS_FP32_HEAD") == nullptr) {
+    if (heads_q8_.size() != heads_.size()) heads_q8_.resize(heads_.size());
+    RowQ8Head& q8 = heads_q8_[head];
+    if (!q8.ready) q8.Build(heads_[head].data(), cfg_.vocab, cfg_.hidden);
+    if (q8.ready) {
+      logits->resize(cfg_.vocab);
+      q8.Logits(normed.data(), logits->data());
+      return true;
+    }
+  }
   return dec_.HeadLogits(normed, heads_[head], cfg_.vocab, logits, npu_ms,
                          error);
 }

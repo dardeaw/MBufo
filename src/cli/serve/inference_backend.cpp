@@ -695,10 +695,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     for (auto& ch : ident) {
       ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
-    const bool qwen_is_embed =
-        reader->GetMetadataUint32("qwen3.pooling_type").has_value();
+    // pooling_type: 3 = Qwen3-Embedding (last-token), 4 = Qwen3-Reranker
+    // (last-token + yes/no head). Presence alone misroutes rerankers to the
+    // embedder, so key on the value; fall back to the name check when the
+    // metadata is absent.
+    const auto pooling_type = reader->GetMetadataUint32("qwen3.pooling_type");
     const bool qwen_is_rerank =
-        !qwen_is_embed && ident.find("rerank") != std::string::npos;
+        (pooling_type.has_value() && pooling_type.value() == 4) ||
+        (!pooling_type.has_value() &&
+         ident.find("rerank") != std::string::npos);
+    const bool qwen_is_embed = pooling_type.has_value() && !qwen_is_rerank;
     if (!qwen_is_embed && !qwen_is_rerank) {
       SetError(error,
                "NPU qwen3 supports only Qwen3-Embedding (pooling_type "

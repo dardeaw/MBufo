@@ -53,6 +53,11 @@ struct Qwen3NpuDecoderConfig {
   /// Keep every packed weight resident across calls (decode loops: talker,
   /// predictor). Off = read + pack per call (one-shot prefill users).
   bool cache_weights = false;
+  /// LogitsTop1 fallback tier: use the shared RowQ8 CPU head when no device
+  /// lm_head kernel exists. On by default (validated lossless-argmax for
+  /// ASR/VLM); TTS wrappers turn it off (greedy codec-token flips measured).
+  /// MBUFO_NPU_Q8_HEAD=1 force-enables; MBUFO_NPU_FP32_HEAD=1 force-disables.
+  bool q8_head_fallback = true;
   /// Qwen3 normalises q/k per head; Qwen2 (InternVL2.5-1B, GOT-OCR2) does not
   /// but has q/k/v biases.
   bool qk_norm = true;
@@ -1042,9 +1047,17 @@ public:
     std::vector<float> normed;
     NormLastHidden(hidden, &normed);
     // No device lm_head kernel for this shape: portable CPU Q8 head
-    // (per-row symmetric int8; 1/4 the FP32 traffic). MBUFO_NPU_FP32_HEAD=1
-    // restores the FP32 HeadLogits path for A/B.
-    if (cfg_.cache_weights && std::getenv("MBUFO_NPU_FP32_HEAD") == nullptr) {
+    // (per-row symmetric int8; 1/4 the FP32 traffic). Gated by
+    // cfg_.q8_head_fallback (TTS wrappers disable it: measured greedy
+    // codec-token flips); MBUFO_NPU_Q8_HEAD=1 force-enables,
+    // MBUFO_NPU_FP32_HEAD=1 force-disables (A/B).
+    const bool q8_head_ok =
+        cfg_.q8_head_fallback &&
+        std::getenv("MBUFO_NPU_FP32_HEAD") == nullptr;
+    const bool q8_head_forced =
+        std::getenv("MBUFO_NPU_Q8_HEAD") != nullptr &&
+        std::getenv("MBUFO_NPU_FP32_HEAD") == nullptr;
+    if (cfg_.cache_weights && (q8_head_ok || q8_head_forced)) {
       const std::string key =
           "rowq8@" +
           std::to_string(reinterpret_cast<std::uintptr_t>(head_table.data())) +

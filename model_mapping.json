@@ -1901,7 +1901,7 @@
    "task": "decide",
    "params": "0.8B / 2B / 4B",
    "engine": "d3_decide",
-   "format": "flm_q4nx",
+   "format": "safetensors",
    "match": {
     "filename_patterns": [
      "*d3-*",
@@ -1927,24 +1927,26 @@
    },
    "quant_formats": {
     "dense_attention": [
-     "Q4NX"
+     "Q8",
+     "Q4"
     ],
     "routed_experts": [],
-    "recommended": "Q4NX"
+    "recommended": "Q8"
    },
    "supported_backends": [
-    "npu_sidecar"
+    "npu"
    ],
-   "recommended_backend": "npu_sidecar",
+   "recommended_backend": "npu",
    "http_routes": [
     "/v1/systemone"
    ],
-   "status": "served_via_router_proxy",
-   "default_subdir": "d3-decide",
-   "note": "Canonical packages: vllm-sr/d3-{lite,nano,mini,turbo,ultra} (safetensors, matches local MODEL_MANIFEST repo_id vllm-sr/d3-lite). FastFlowLM/D3-*-NPU2 are the NPU2-native flm packages.",
+   "status": "native_npu_inprocess",
+   "default_subdir": "d3-nano",
+   "note": "Native MBufo engine (serve d3 / d3-*-npu sidecar spawns own binary, no FLM). Canonical packages: vllm-sr/d3-{lite,nano,mini,turbo,ultra} safetensors under <models>/d3-<tier>/.",
    "speculative": [],
    "certified_quants": [
-    "Q4NX"
+    "Q8",
+    "Q4"
    ]
   },
   {
@@ -1952,8 +1954,8 @@
    "name": "Whisper-V3-Turbo",
    "task": "asr",
    "params": "0.8B",
-   "engine": "flm_whisper_sidecar",
-   "format": "flm_q4nx",
+   "engine": "whisper_npu",
+   "format": "gguf",
    "match": {
     "filename_patterns": [
      "*whisper-v3-turbo*"
@@ -1970,24 +1972,24 @@
    },
    "quant_formats": {
     "dense_attention": [
-     "Q4NX"
+     "Q5_0"
     ],
     "routed_experts": [],
-    "recommended": "Q4NX"
+    "recommended": "Q5_0"
    },
    "supported_backends": [
-    "npu_sidecar"
+    "npu"
    ],
-   "recommended_backend": "npu_sidecar",
+   "recommended_backend": "npu",
    "http_routes": [
     "/v1/audio/transcriptions"
    ],
-   "status": "served_via_router_proxy",
+   "status": "native_npu_inprocess",
    "default_subdir": "whisper-v3-turbo",
-   "note": "Download ggml-large-v3-turbo.bin from ggerganov/whisper.cpp into whisper-v3-turbo/ (the sidecar's hardcoded path). openai/whisper-large-v3-turbo is the safetensors original.",
+   "note": "Native MBufo engine (serve whisper / whisper-turbo-npu sidecar spawns own binary, no FLM). Download ggml-large-v3-turbo.bin from ggerganov/whisper.cpp into whisper-v3-turbo/.",
    "speculative": [],
    "certified_quants": [
-    "Q4NX"
+    "Q5_0"
    ]
   },
   {

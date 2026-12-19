@@ -172,6 +172,14 @@ Lowering the thread count would shrink them but slows host sgemm, so it was
 left alone. Ejecting a sidecar model (ASR/TTS/Whisper) is unaffected because it
 stops its process.
 
+Known limitation (2026-12-20): on the `windows-npu` build, GGUF loads through
+the llm server's admin API (embedding/reranker/chat) fail with
+"HTTP inference requires the HIP backend" — the embedding branches of
+`InferenceBackend::load()` sit inside the `#if ENGINE_ENABLE_HIP` guard.
+Use the `windows-hip` build (the :8741 production server) for GGUF
+embedding/rerank loads until the guard is restructured; NPU servables
+(sidecars, vision, ASR/TTS/Whisper/D3 devices) are unaffected.
+
 ## Operating notes (Windows)
 
 - **Environment.** Start the server from a shell that has the user environment
@@ -223,6 +231,46 @@ powershell -File tools\windows\smoke.ps1 -Skip tts,vision     # skip the slow on
 
 TTS and vision take minutes on Windows today (see the table above); the
 defaults wait up to 15 minutes per request.
+
+## D3 decide (native, replaces FLM sidecar)
+
+Contract: upstream `d3-code-readout-v1`, wire-compatible with FastFlowLM's
+`/v1/systemone` so existing clients keep working.
+
+- `POST /v1/systemone` `{"state": any, "questions": {id: {type, criteria,
+  instructions?}}, "model"?}` → `{"model", "answers", "usage"}`.
+- `choice`: `criteria {key: description|null}` (1..255) →
+  `{"type":"choice","choice":key,"probabilities":{key:p},"confidence":1-H/ln(n)}`.
+- `noul`: optional criteria for `"false"`/`"true"` →
+  `{"type":"noul","noul":P(true)}`.
+- `score`: `criteria [level, ...]` (2..10) →
+  `{"type":"score","score":Σ i·pᵢ,"probabilities":{"0":p,...},"confidence":...,"legend":{...}}`.
+- `usage`: `{"input_tokens": N, "output_tokens": 0}`. Malformed questions →
+  HTTP 422 `{"detail": ...}` (native returns a plain message; upstream's
+  `invalid_questions` map is a documented difference).
+
+Implementation (`src/cli/serve/d3_service.cpp`, engine
+`src/core/compute/npu/npu_d3.hpp`):
+
+- Loads the HF safetensors package (`vllm-sr/d3-*`) directly — no FLM model
+  files involved. Tower: Qwen3.5 backbone (hybrid GDN causal scan + full
+  attention NON-causal for D3), weights packed Q8 (default) or Q4 on the NPU
+  engine; readout (`readout.safetensors`, [255, hidden]) on host.
+- Prompt bytes are pinned by `d3_format.py` semantics: fixed system prompt,
+  `State:` / `Question:` / `Options:` rendering with codes `A..` assigned in
+  option order, closing line, empty think block. Tokenized with the package
+  `tokenizer.json`.
+- Readout: last-token hidden → 255 code logits → subset softmax over the
+  question's options (temperature from `decision_config.json`, default 1.0).
+  The readout GEMV itself uses the shared `RowQ8Head` quantization tier
+  (see Backend policy) once the device-kernel tier is unavailable.
+- Images/videos: not supported by the native runner yet (422 with message);
+  text-only is the verified path. Admin specs `d3-*-npu` launch
+  `mbufo serve d3` (kind `kMbufoDecide`); the FLM `--decision` spawn route
+  has been removed. Model dirs: `<models root>/d3-{lite,nano,mini,turbo,ultra}`
+  (override `MBUFO_D3_MODEL_DIR`).
+- Verification status: FLM-vs-native probability battery pending (choice
+  agreement + max |Δp|); see smoke results in the handoff log.
 
 ## Vision bundles (graph_ref)
 
