@@ -120,12 +120,18 @@ on 8741 after the full smoke test:
 | Resident (working set)       | 2.7 GB | 0.3-0.5 GB     |
 | Committed (private bytes)    | 4.7 GB | 2.3-2.6 GB     |
 
-Still open: about 2.3 GB of commit remains as 17 untouched 128 MB slabs, which
-look pinned by a few buffers that outlive the engine (it does not grow across
-cycles and is mostly not resident). Finding those buffers means tracing
-`HrxSession::AllocBo` lifetimes; ejecting a sidecar model (ASR/TTS/Whisper) is
-unaffected because it stops its process.
-
+What the remaining ~2.3 GB of commit is (traced 2026-12-19 by hooking
+NtAllocateVirtualMemory and matching the surviving addresses): not HRX and not
+a leak. HRX itself holds nothing at shutdown (a tracker on every owning BO showed
+0 live). The 16 untouched 128 MiB regions are OpenBLAS's per-thread work buffers
+(libopenblas.dll, 16 threads set in 
+pu_host_math.hpp), allocated by the
+host sgemm path and kept until the DLL unloads; OpenBLAS exports no way to free
+them. They are bounded (threads x 128 MiB), do not grow across cycles and are
+almost all paged out (the whole process has a ~50 MB working set 10 s after eject).
+Lowering the thread count would shrink them but slows host sgemm, so it was
+left alone. Ejecting a sidecar model (ASR/TTS/Whisper) is unaffected because it
+stops its process.
 Operational note: start the server from a shell that has the user environment
 (`MBUFO_MODELS_DIR`, `MBUFO_VISION_MODELS_DIR`, `MBUFO_VISION_GRAPHS_DIR`).
 A tray started from a shell without them serves an empty catalog (only the
