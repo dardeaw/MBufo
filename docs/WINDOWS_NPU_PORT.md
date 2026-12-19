@@ -269,8 +269,10 @@ Implementation (`src/cli/serve/d3_service.cpp`, engine
   `mbufo serve d3` (kind `kMbufoDecide`); the FLM `--decision` spawn route
   has been removed. Model dirs: `<models root>/d3-{lite,nano,mini,turbo,ultra}`
   (override `MBUFO_D3_MODEL_DIR`).
-- Verification status: FLM-vs-native probability battery pending (choice
-  agreement + max |Δp|); see smoke results in the handoff log.
+- Verification status: FLM-vs-native battery done (choice/noul/score
+  agree, max |Δp| <= 0.069 pre-readout-Q8; readout Q8 vs FP32 diff
+  0.0008); lite/mini spot-checked. turbo/ultra (51 GB) not yet smoked
+  on the 21 GB Windows box.
 
 ## Qwen3-VL-2B bundle self-generation (2026-12-20)
 
@@ -296,6 +298,22 @@ assembled by `tools/build_got_hf.py` (key remap to
 Qwen2.5 BPE base with GOT added_tokens `<img>`=151857 etc.).
 Verified end-to-end on Windows: `/v1/ocr` on the chart fixture reads
 the values correctly (32s wall).
+
+## Head quantization verification addendum (2026-12-20)
+
+Servable Qwen3-ASR (`qwen_asr_npu_runner.cpp`) does not use the shared
+decoder `LogitsTop1` tiers; it has its own head path with no device
+lm_head tier: default shared `RowQ8Head`, `MBUFO_ASR_FP32_HEAD=1`
+inline FP32 argmax, `MBUFO_ASR_OLD_HEAD=1` legacy full `HeadLogits`.
+Measured via admin-loaded `qwen3-asr-1.7b-npu` on `jfk.wav`
+(identical transcript in all three): Q8 12.84s, FP32 13.13s,
+OLD 14.21s wall.
+
+TTS sampled mode (greedy:false, seed=42) under the Q8 head is
+byte-identical to FP32 on the test utterance (same SHA-256, 88320
+frames @24kHz); the greedy-mode codec-token divergence documented
+under Backend policy remains, hence `MBUFO_TTS_FP32_HEAD=1` stays as
+the escape hatch while Q8 stays default-on per product decision.
 
 ## Vision bundles (graph_ref)
 
