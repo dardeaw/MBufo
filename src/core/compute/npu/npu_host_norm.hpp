@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <mutex>
 #include <vector>
 
 #include "src/core/compute/npu/npu_host_math.hpp"
@@ -22,24 +23,42 @@ inline void GroupNormChannelsLast(float* x, std::size_t positions, std::size_t c
                                   const float* beta, double eps, bool silu) {
   const std::size_t cg = c / groups;
   std::vector<float> sc(c), sh(c);
-  ParFor(groups, [&](std::size_t g0, std::size_t g1) {
-    for (std::size_t gi = g0; gi < g1; ++gi) {
-      double s = 0, s2 = 0;
-      for (std::size_t i = 0; i < positions; ++i)
-        for (std::size_t ch = gi * cg; ch < (gi + 1) * cg; ++ch) {
-          const double v = x[i * c + ch];
+  std::vector<double> gs(groups, 0.0), gs2(groups, 0.0);
+  std::mutex red_mu;
+  // Single sequential streaming pass over positions: avoids reading large NHWC
+  // tensors `groups` (32) separate times with strided access.
+  PoolFor(positions, [&](std::size_t p0, std::size_t p1) {
+    std::vector<double> ls(groups, 0.0), ls2(groups, 0.0);
+    for (std::size_t i = p0; i < p1; ++i) {
+      const float* row = x + i * c;
+      for (std::size_t gi = 0; gi < groups; ++gi) {
+        const std::size_t ch0 = gi * cg;
+        double s = 0.0, s2 = 0.0;
+        for (std::size_t k = 0; k < cg; ++k) {
+          const double v = row[ch0 + k];
           s += v;
           s2 += v * v;
         }
-      const double n = double(cg * positions), mean = s / n;
-      const double inv = 1.0 / std::sqrt(s2 / n - mean * mean + eps);
-      for (std::size_t ch = gi * cg; ch < (gi + 1) * cg; ++ch) {
-        sc[ch] = float(inv * gamma[ch]);
-        sh[ch] = float(beta[ch] - mean * inv * gamma[ch]);
+        ls[gi] += s;
+        ls2[gi] += s2;
       }
     }
-  }, 1);
-  ParFor(positions, [&](std::size_t p0, std::size_t p1) {
+    std::lock_guard<std::mutex> lk(red_mu);
+    for (std::size_t gi = 0; gi < groups; ++gi) {
+      gs[gi] += ls[gi];
+      gs2[gi] += ls2[gi];
+    }
+  }, 64);
+  const double n = static_cast<double>(cg * positions);
+  for (std::size_t gi = 0; gi < groups; ++gi) {
+    const double mean = gs[gi] / n;
+    const double inv = 1.0 / std::sqrt(gs2[gi] / n - mean * mean + eps);
+    for (std::size_t ch = gi * cg; ch < (gi + 1) * cg; ++ch) {
+      sc[ch] = static_cast<float>(inv * gamma[ch]);
+      sh[ch] = static_cast<float>(beta[ch] - mean * inv * gamma[ch]);
+    }
+  }
+  PoolFor(positions, [&](std::size_t p0, std::size_t p1) {
     for (std::size_t i = p0; i < p1; ++i) {
       float* row = x + i * c;
       for (std::size_t ch = 0; ch < c; ++ch) {
@@ -47,7 +66,7 @@ inline void GroupNormChannelsLast(float* x, std::size_t positions, std::size_t c
         row[ch] = silu ? v / (1.0F + std::exp(-v)) : v;
       }
     }
-  });
+  }, 64);
 }
 
 }  // namespace mbufo::core::npu

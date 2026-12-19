@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -81,25 +82,25 @@ public:
     prof = Prof{};
     std::size_t c = lat_c_, h = H, w = W;
     std::vector<float> x(h * w * c);
-    ParFor(h * w, [&](std::size_t b, std::size_t e) {
+    PoolFor(h * w, [&](std::size_t b, std::size_t e) {
       for (std::size_t p = b; p < e; ++p)
         for (std::size_t ch = 0; ch < c; ++ch)
           x[p * c + ch] = z[ch * h * w + p];
-    });
+    }, 1024);
     std::vector<float> t;
     if (post_quant_) {  // 1x1 conv c->c on the host (tiny: c*c MACs per pixel)
       if (pq_w_.empty() &&
           (!Load("post_quant_conv.weight", c * c, &pq_w_) || !Load("post_quant_conv.bias", c, &pq_b_)))
         return false;
       std::vector<float> y(x.size());
-      ParFor(h * w, [&](std::size_t b, std::size_t e) {
+      PoolFor(h * w, [&](std::size_t b, std::size_t e) {
         for (std::size_t p = b; p < e; ++p)
           for (std::size_t o = 0; o < c; ++o) {
             float acc = pq_b_[o];
             for (std::size_t i = 0; i < c; ++i) acc += pq_w_[o * c + i] * x[p * c + i];
             y[p * c + o] = acc;
           }
-      });
+      }, 256);
       x = std::move(y);
     }
     if (!Conv("decoder.conv_in", lat_c_, up_outc_[0], 3, x, h, w, &t))
@@ -122,13 +123,19 @@ public:
         const auto tu = std::chrono::steady_clock::now();
         std::vector<float> up(c * 4 * h * w);
         const std::size_t w2 = 2 * w;
-        ParFor(2 * h, [&](std::size_t b0, std::size_t e0) {
-          for (std::size_t y = b0; y < e0; ++y)
-            for (std::size_t xx = 0; xx < w2; ++xx)
-              std::copy(x.begin() + (y / 2 * w + xx / 2) * c,
-                        x.begin() + (y / 2 * w + xx / 2 + 1) * c,
-                        up.begin() + (y * w2 + xx) * c);
-        });
+        PoolFor(h, [&](std::size_t b0, std::size_t e0) {
+          const std::size_t row_bytes = w2 * c * sizeof(float);
+          for (std::size_t ry = b0; ry < e0; ++ry) {
+            const float* src = x.data() + ry * w * c;
+            float* dst0 = up.data() + (2 * ry) * w2 * c;
+            for (std::size_t rx = 0; rx < w; ++rx) {
+              const float* s = src + rx * c;
+              std::memcpy(dst0 + (2 * rx) * c, s, c * sizeof(float));
+              std::memcpy(dst0 + (2 * rx + 1) * c, s, c * sizeof(float));
+            }
+            std::memcpy(dst0 + w2 * c, dst0, row_bytes);
+          }
+        }, 4);
         h *= 2;
         w *= 2;
         prof.up_ms += Ms(tu);
@@ -141,11 +148,11 @@ public:
     if (!Conv("decoder.conv_out", up_outc_[3], 3, 3, x, h, w, &t))
       return false;
     img->assign(3 * h * w, 0.0F);
-    ParFor(h * w, [&](std::size_t b, std::size_t e) {
+    PoolFor(h * w, [&](std::size_t b, std::size_t e) {
       for (std::size_t p = b; p < e; ++p)
         for (std::size_t ch = 0; ch < 3; ++ch)
           (*img)[ch * h * w + p] = t[p * 3 + ch];
-    });
+    }, 4096);
     return true;
   }
 
@@ -191,10 +198,15 @@ private:
   void GroupNorm(const std::string& name, std::size_t c, std::size_t h,
                  std::size_t w, std::vector<float>* x, bool silu) {
     const auto t0 = std::chrono::steady_clock::now();
-    std::vector<float> g, b;
-    Load(name + ".weight", c, &g);
-    Load(name + ".bias", c, &b);
-    GroupNormChannelsLast(x->data(), h * w, c, 32, g.data(), b.data(), 1e-6, silu);
+    auto it = gn_cache_.find(name);
+    if (it == gn_cache_.end()) {
+      std::vector<float> g, b;
+      Load(name + ".weight", c, &g);
+      Load(name + ".bias", c, &b);
+      it = gn_cache_.emplace(name, std::make_pair(std::move(g), std::move(b))).first;
+    }
+    GroupNormChannelsLast(x->data(), h * w, c, 32, it->second.first.data(),
+                          it->second.second.data(), 1e-6, silu);
     prof.gn_ms += Ms(t0);
   }
 
@@ -215,10 +227,10 @@ private:
       scp = &sc;
     }
     const auto ta = std::chrono::steady_clock::now();
-    ParFor(t.size(), [&](std::size_t b, std::size_t e) {
+    PoolFor(t.size(), [&](std::size_t b, std::size_t e) {
       for (std::size_t i = b; i < e; ++i)
         t[i] += (*scp)[i];
-    }, 4096);
+    }, 16384);
     prof.add_ms += Ms(ta);
     *x = std::move(t);
     return true;
@@ -254,20 +266,23 @@ private:
         const std::size_t bn = std::min(kBlk, hw - i0);
         gemm(101, 111, 112, int(bn), int(hw), int(c), scale, q.data() + i0 * c,
              int(c), k.data(), int(c), 0.0F, S.data(), int(hw));
-        ParFor(bn, [&](std::size_t r0, std::size_t r1) {
+        PoolFor(bn, [&](std::size_t r0, std::size_t r1) {
           for (std::size_t r = r0; r < r1; ++r)
             sums[r] = SoftmaxExpRow(S.data() + r * hw, hw);
         }, 8);
         gemm(101, 111, 111, int(bn), int(c), int(hw), 1.0F, S.data(), int(hw),
              v.data(), int(c), 0.0F, o.data() + i0 * c, int(c));
-        for (std::size_t r = 0; r < bn; ++r) {
-          const float inv = 1.0F / sums[r];
-          for (std::size_t ch = 0; ch < c; ++ch)
-            o[(i0 + r) * c + ch] *= inv;
-        }
+        PoolFor(bn, [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            const float inv = 1.0F / sums[r];
+            float* orow = o.data() + (i0 + r) * c;
+            for (std::size_t ch = 0; ch < c; ++ch)
+              orow[ch] *= inv;
+          }
+        }, 16);
       }
     } else
-    ParFor(hw, [&](std::size_t i0, std::size_t i1) {
+    PoolFor(hw, [&](std::size_t i0, std::size_t i1) {
       std::vector<float> s(hw);
       for (std::size_t i = i0; i < i1; ++i) {
         float mx = -1e30F;
@@ -301,8 +316,10 @@ private:
     y.resize(hw * c);
     if (!RunConv2dNhwc(eng_, *cw, o.data(), h, w, y.data(), npu_ms_, err_))
       return false;
-    for (std::size_t i = 0; i < x->size(); ++i)
-      (*x)[i] += y[i];
+    PoolFor(x->size(), [&](std::size_t b, std::size_t e) {
+      for (std::size_t i = b; i < e; ++i)
+        (*x)[i] += y[i];
+    }, 16384);
     return true;
   }
 
@@ -311,6 +328,7 @@ private:
   // Default: fp32 host GEMM (faster than the NPU for the VAE, Stage 52). MBUFO_VAE_NPU=1 selects the NPU GEMM.
   bool npu_gemm_{std::getenv("MBUFO_VAE_NPU") != nullptr};
   std::map<std::string, std::unique_ptr<Conv2dWeights>> cache_;
+  std::map<std::string, std::pair<std::vector<float>, std::vector<float>>> gn_cache_;
   double* npu_ms_{nullptr};
   std::string* err_{nullptr};
 };

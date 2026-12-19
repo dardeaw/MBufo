@@ -27,7 +27,7 @@ inline float Situ(float hidden, float gate) {
 void HeadRmsNorm(std::vector<float>* qkv, std::size_t rows, std::size_t dim,
                  std::size_t heads, std::size_t head_dim, const float* weight,
                  float eps) {
-  ParFor(
+  PoolFor(
       rows,
       [&](std::size_t r0, std::size_t r1) {
         for (std::size_t r = r0; r < r1; ++r) {
@@ -55,7 +55,7 @@ void RotateHalfApply(std::vector<float>* qkv, std::size_t rows, std::size_t dim,
                      std::size_t heads, std::size_t head_dim,
                      const float* sin_t, const float* cos_t) {
   const std::size_t half = head_dim / 2u;
-  ParFor(
+  PoolFor(
       rows,
       [&](std::size_t r0, std::size_t r1) {
         for (std::size_t r = r0; r < r1; ++r) {
@@ -275,7 +275,7 @@ bool MossDitNpu::EncodeContext(std::span<const float> cond, std::size_t tokens,
                   cfg_.ffn, D, &gate, npu_ms, error)) {
       return false;
     }
-    ParFor(
+    PoolFor(
         tokens,
         [&](std::size_t r0, std::size_t r1) {
           for (std::size_t r = r0; r < r1; ++r) {

@@ -27,7 +27,7 @@ namespace mbufo::core::npu {
 inline void DepthwiseConv2dNhwc(const float* x, std::size_t H, std::size_t W, std::size_t C, const float* w_tap_major,
                                 const float* bias, std::size_t kh, std::size_t kw, const Conv2dGeom& geo, float* y) {
   const std::size_t Ho = geo.Ho(H, kh), Wo = geo.Wo(W, kw);
-  ParFor(Ho, [&](std::size_t b, std::size_t e) {
+  PoolFor(Ho, [&](std::size_t b, std::size_t e) {
     for (std::size_t oy = b; oy < e; ++oy)
       for (std::size_t ox = 0; ox < Wo; ++ox) {
         float* out = y + (oy * Wo + ox) * C;
@@ -67,7 +67,7 @@ inline void DepthwiseConv2dNhwc(const float* x, std::size_t H, std::size_t W, st
   std::vector<float> c(P * N);
   if (!NpuQuantGemmEngine::CpuGemmNK(x, P, nk, N, cin, bias_n, c.data(), nullptr)) return false;
   const std::size_t OW = W * kw;
-  ParFor(P, [&](std::size_t b, std::size_t e) {
+  PoolFor(P, [&](std::size_t b, std::size_t e) {
     for (std::size_t p = b; p < e; ++p) {
       const std::size_t py = p / W, px = p % W;
       for (std::size_t i = 0; i < kh; ++i)

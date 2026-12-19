@@ -68,7 +68,7 @@ inline void RmsNormRows(const float* x, const float* w_or_null,
                         std::size_t rows, std::size_t cols, float eps,
                         std::vector<float>* out) {
   out->resize(rows * cols);
-  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
+  PoolFor(rows, [&](std::size_t r0, std::size_t r1) {
     for (std::size_t r = r0; r < r1; ++r) {
       const float* xr = x + r * cols;
       float* yr = out->data() + r * cols;
@@ -86,7 +86,7 @@ inline void RmsNormRows(const float* x, const float* w_or_null,
 }
 
 inline void SiluInPlace(std::vector<float>& v) {
-  ParFor(v.size(), [&](std::size_t b, std::size_t e) {
+  PoolFor(v.size(), [&](std::size_t b, std::size_t e) {
     for (std::size_t i = b; i < e; ++i)
       v[i] = v[i] / (1.0F + std::exp(-v[i]));
   }, 8192);
@@ -96,7 +96,7 @@ inline void SiluInPlace(std::vector<float>& v) {
 inline void LayerNormRows(const float* x, std::size_t rows, std::size_t cols,
                           float eps, std::vector<float>* out) {
   out->resize(rows * cols);
-  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
+  PoolFor(rows, [&](std::size_t r0, std::size_t r1) {
     for (std::size_t r = r0; r < r1; ++r) {
       const float* xr = x + r * cols;
       float* yr = out->data() + r * cols;
@@ -164,7 +164,7 @@ inline void RopeApplyTables(std::vector<float>* qkv, std::size_t rows,
   if (total_dim == 0)
     total_dim = dim;
   const std::size_t heads = dim / total_dim;
-  ParFor(rows, [&](std::size_t r0, std::size_t r1) {
+  PoolFor(rows, [&](std::size_t r0, std::size_t r1) {
     for (std::size_t s = r0; s < r1; ++s) {
       float* v = qkv->data() + s * dim;
       const float* co = cos_t.data() + s * total_dim;
@@ -346,7 +346,7 @@ inline void JointAttnTables(
   const std::size_t kd = n_kv_heads * head_dim;
   std::vector<float> q = q_in;
   std::vector<float> k = k_in;
-  ParFor(Sq, [&](std::size_t t0, std::size_t t1) {
+  PoolFor(Sq, [&](std::size_t t0, std::size_t t1) {
     for (std::size_t t = t0; t < t1; ++t) {
       for (std::size_t h = 0; h < n_heads; ++h) {
         float* qh = q.data() + t * qd + h * head_dim;
@@ -363,7 +363,7 @@ inline void JointAttnTables(
       }
     }
   }, 16);
-  ParFor(Sk, [&](std::size_t t0, std::size_t t1) {
+  PoolFor(Sk, [&](std::size_t t0, std::size_t t1) {
     for (std::size_t t = t0; t < t1; ++t) {
       for (std::size_t h = 0; h < n_kv_heads; ++h) {
         float* kh = k.data() + t * kd + h * head_dim;

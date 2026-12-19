@@ -164,7 +164,7 @@ qn.resize(seq * D);
 kn.resize(seq * D);
 { const auto _t=std::chrono::steady_clock::now();
   
-  ParFor(seq, [&](std::size_t t0, std::size_t t1) {
+  PoolFor(seq, [&](std::size_t t0, std::size_t t1) {
     for (std::size_t t = t0; t < t1; ++t) {
       for (std::size_t hh = 0; hh < cfg_.heads; ++hh) {
         std::copy(nq_w.begin(), nq_w.end(),
@@ -202,7 +202,7 @@ kn.resize(seq * D);
     return false;
   }
 { const auto _t=std::chrono::steady_clock::now();
-  ParFor(seq * F, [&](std::size_t b, std::size_t e) {
+  PoolFor(seq * F, [&](std::size_t b, std::size_t e) {
     for (std::size_t i = b; i < e; ++i)
       w1[i] = (w1[i] / (1.0F + std::exp(-w1[i]))) * w3[i];
   }, 8192);

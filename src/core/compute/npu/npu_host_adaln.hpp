@@ -28,7 +28,7 @@ __attribute__((target("avx512f"))) inline void AdaLnRowAvx(float* row, const flo
 /// x[t][c] = x[t][c] * (1 + scale[c]) (+ shift[c] when shift != null), in place. Separate multiply and
 /// add (no FMA) so results match the scalar form bit for bit.
 inline void AdaLnModulate(float* x, std::size_t T, std::size_t D, const float* scale, const float* shift) {
-  ParFor(T, [&](std::size_t t0, std::size_t t1) {
+  PoolFor(T, [&](std::size_t t0, std::size_t t1) {
     for (std::size_t t = t0; t < t1; ++t) {
       float* row = x + t * D;
       std::size_t c = 0;
@@ -53,7 +53,7 @@ inline void GatedResidualAdd(float* h, const float* y, std::size_t T, std::size_
   std::vector<float> g(D, 1.0F);
   if (gate != nullptr)
     for (std::size_t c = 0; c < D; ++c) g[c] = tanh_gate ? std::tanh(gate[c]) : gate[c];
-  ParFor(T, [&](std::size_t t0, std::size_t t1) {
+  PoolFor(T, [&](std::size_t t0, std::size_t t1) {
     for (std::size_t t = t0; t < t1; ++t) {
       float* hr = h + t * D;
       const float* yr = y + t * D;
