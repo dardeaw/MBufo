@@ -39,6 +39,19 @@ struct DraftConfig {
   // Block-diffusion mask token (`tokenizer.ggml.mask_token_id` in the
   // artifact): proposals decode [id_last, mask * k] in one block.
   std::uint32_t mask_token_id{0};
+  // DFlash2 (muse-glimmer 1.5): per-layer dynamic short convolutions and a
+  // selector lattice over the top-k candidates. All zero for DFlash1.
+  std::uint32_t block_size{16};
+  std::uint32_t conv_kernel{0};
+  std::uint32_t conv_group{0};
+  std::uint32_t selector_rank{0};
+  std::uint32_t selector_top_k{0};
+  float logit_scale{0.0F};              ///< draft-side scale of the head logits (0 = none)
+  float final_logit_softcapping{0.0F};  ///< draft-side soft cap of the head logits (0 = none)
+  [[nodiscard]] bool dflash2() const noexcept { return selector_rank != 0; }
+  [[nodiscard]] std::uint32_t conv_projected() const noexcept {
+    return conv_group == 0 ? 0 : 2 * conv_kernel * (hidden_size / conv_group);
+  }
 
   [[nodiscard]] static std::optional<DraftConfig> FromGguf(
       const core::GgufReader& gguf, std::string* error_msg = nullptr);
@@ -70,6 +83,12 @@ struct DraftLayerWeights {
   DraftTensorRef ffn_gate;
   DraftTensorRef ffn_up;
   DraftTensorRef ffn_down;
+  // DFlash2 only: F32 [side][tap][hidden] base taps and F16 projections
+  // hidden -> 2 * kernel * groups of the per-token tap coefficients.
+  DraftTensorRef attn_conv_base;
+  DraftTensorRef attn_conv_proj;
+  DraftTensorRef ffn_conv_base;
+  DraftTensorRef ffn_conv_proj;
 };
 
 struct DraftModelWeights {
@@ -80,6 +99,11 @@ struct DraftModelWeights {
   /// RMSNorm over the fused features (encoder norm).
   DraftTensorRef enc_norm;
   DraftTensorRef output_norm;
+  // DFlash2 only: F16 selector tables [vocab][rank] and the [rank][hidden]
+  // gate projection.
+  DraftTensorRef selector_hidden;
+  DraftTensorRef selector_prev;
+  DraftTensorRef selector_next;
 
   [[nodiscard]] static std::optional<DraftModelWeights> Bind(
       const core::GgufReader& reader,

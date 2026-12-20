@@ -85,6 +85,10 @@ class DraftModel final : public std::enable_shared_from_this<DraftModel> {
   }
   [[nodiscard]] std::uint32_t HiddenSize() const noexcept;
   [[nodiscard]] std::uint32_t MaskTokenId() const noexcept;
+  /// DFlash2 artifact (conv + selector lattice) rather than DFlash1.
+  [[nodiscard]] bool IsDflash2() const noexcept;
+  /// Trained block width (anchor + masks); a DFlash2 proposal drafts at most BlockSize() - 1 tokens.
+  [[nodiscard]] std::uint32_t BlockSize() const noexcept;
   [[nodiscard]] const std::vector<std::uint32_t>& TargetLayerIds() const noexcept {
     return target_layer_ids_;
   }
@@ -138,6 +142,10 @@ class DraftSession final {
   /// token of each row (count <= 32). The weights of the (large) output head are read once instead of once per row.
   [[nodiscard]] bool ScoreRows(std::uint32_t first, std::uint32_t count, std::vector<std::int32_t>* tokens,
                                std::string* error_msg = nullptr);
+  /// DFlash2: scores block rows [1, count] (after ForwardBlock) through the target head, builds the selector lattice
+  /// over each row's top-k candidates and walks it greedily from `anchor`: tokens[i] is the draft for block row i + 1.
+  [[nodiscard]] bool ScoreLattice(std::int32_t anchor, std::uint32_t count, std::vector<std::int32_t>* tokens,
+                                  std::string* error_msg = nullptr);
   /// Moves the length marker back (used by the backend to roll back
   /// unaccepted proposals). KV rows beyond the marker stay valid and are
   /// overwritten by later forwards.

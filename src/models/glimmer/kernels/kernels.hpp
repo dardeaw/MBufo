@@ -104,6 +104,24 @@ bool AttentionF16MQB(const float* q, const __half* k_cache,
                      std::uint32_t d, hipStream_t stream, float score_scale,
                      std::uint32_t window = 0);
 
+/// DFlash2 dynamic short convolution (see dflash2.hip.cpp). `x` and `out`
+/// are [n_tokens][hidden] and must not alias; `dyn` is the per-token
+/// [side][tap][group] projection, `base` the F32 [side][tap][hidden] table.
+void Dflash2Conv(const float* x, const float* dyn, const float* base, float* out,
+                 std::uint32_t n_tokens, std::uint32_t hidden,
+                 std::uint32_t kernel, std::uint32_t group_size,
+                 std::uint32_t side, hipStream_t stream);
+/// Per-row top-k (k <= 32) of [rows][vocab] logits: ids and values.
+void Dflash2TopK(const float* logits, std::int32_t* out_ids, float* out_vals,
+                 std::uint32_t rows, std::uint32_t vocab, std::uint32_t k,
+                 hipStream_t stream);
+/// Selector lattice rows [k candidate ids][k*k transition scores].
+void Dflash2Lattice(const std::int32_t* cand, const float* unary,
+                    const float* gate, const void* sel_prev,
+                    const void* sel_next, std::int32_t anchor, float* out,
+                    std::uint32_t rows, std::uint32_t top_k, std::uint32_t rank,
+                    float softcap, hipStream_t stream);
+
 }  // namespace mbufo::models::glimmer::kernels
 
 #endif  // MBUFO_MODELS_GLIMMER_KERNELS_KERNELS_HPP_

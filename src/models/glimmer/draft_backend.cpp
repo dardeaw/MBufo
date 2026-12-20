@@ -96,7 +96,9 @@ std::unique_ptr<GlimmerDflashDraftBackend> GlimmerDflashDraftBackend::CreateFrom
     return nullptr;
   }
   if (max_draft_tokens == 0) max_draft_tokens = 4;
-  if (max_draft_tokens > kMaxDraftTokens) max_draft_tokens = kMaxDraftTokens;  // target verify width - 1 (anchor row)
+  if (max_draft_tokens > kMaxDraftTokens) max_draft_tokens = kMaxDraftTokens;
+  if (shared->model->IsDflash2() && shared->model->BlockSize() > 1 && max_draft_tokens > shared->model->BlockSize() - 1)
+    max_draft_tokens = shared->model->BlockSize() - 1;  // the selector is trained on one block  // target verify width - 1 (anchor row)
   std::string error;
   auto session = shared->model->CreateSession(&error);
   if (session == nullptr) {
@@ -208,6 +210,16 @@ bool GlimmerDflashDraftBackend::AppendTargetContext(
   return true;
 }
 
+namespace {
+
+// DFlash1 drafts greedy argmax rows; DFlash2 walks the selector lattice from the anchor token.
+bool ScoreProposal(draft::DraftSession& session, const draft::DraftModel& model, std::int32_t anchor, std::uint32_t k,
+                   std::vector<std::int32_t>* tokens, std::string* error) {
+  return model.IsDflash2() ? session.ScoreLattice(anchor, k, tokens, error) : session.ScoreRows(1, k, tokens, error);
+}
+
+}  // namespace
+
 speculative::DraftProposal GlimmerDflashDraftBackend::Propose(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens) {
@@ -256,7 +268,7 @@ speculative::DraftProposal GlimmerDflashDraftBackend::Propose(
   }
   // Greedy argmax per mask position (reference top_k=10/p_min=0 at temp 0), all rows in one head GEMM.
   std::vector<std::int32_t> greedy;
-  if (!session.ScoreRows(1, k, &greedy, &error)) {
+  if (!ScoreProposal(session, *draft_model_, anchor, k, &greedy, &error)) {
     (void)session.Rewind(base, nullptr);
     return speculative::DraftProposal{};
   }
@@ -298,7 +310,7 @@ speculative::DraftProposal GlimmerDflashDraftBackend::ProposeFromPending(
     return speculative::DraftProposal{};
   }
   std::vector<std::int32_t> greedy;
-  if (!session.ScoreRows(1, k, &greedy, &error)) {
+  if (!ScoreProposal(session, *draft_model_, static_cast<std::int32_t>(committed.back()), k, &greedy, &error)) {
     (void)session.Rewind(base, nullptr);
     return speculative::DraftProposal{};
   }

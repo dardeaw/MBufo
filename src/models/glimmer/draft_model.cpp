@@ -65,6 +65,22 @@ std::optional<DraftConfig> DraftConfig::FromGguf(
     c.rms_eps = *eps;
   }
   c.sliding_window = r.U32Opt("dflash.attention.sliding_window", 2048);
+  c.block_size = r.U32Opt("dflash.block_size", 16);
+  c.conv_kernel = r.U32Opt("dflash.conv_kernel_size", 0);
+  c.conv_group = r.U32Opt("dflash.conv_group_size", 0);
+  c.selector_rank = r.U32Opt("dflash.selector_rank", 0);
+  c.selector_top_k = r.U32Opt("dflash.selector_top_k", 0);
+  if (const auto v = gguf.GetMetadataFloat32("dflash.logit_scale"))
+    c.logit_scale = *v;
+  if (const auto v = gguf.GetMetadataFloat32("dflash.final_logit_softcapping"))
+    c.final_logit_softcapping = *v;
+  if (gguf.FindTensor("selector_hidden.weight") != nullptr &&
+      (c.selector_rank == 0 || c.selector_top_k == 0 || c.conv_kernel == 0 ||
+       c.conv_group == 0 || c.hidden_size % c.conv_group != 0 ||
+       c.selector_top_k * c.selector_top_k > 1024 || c.selector_top_k > 32)) {
+    r.Fail("dflash2 artifact is missing or has invalid conv/selector metadata");
+    return std::nullopt;
+  }
   // target layers: `dflash.target_layers` (also accept `target_layer_ids`).
   c.target_layer_ids.clear();
   {
@@ -117,6 +133,14 @@ bool DequantToF32(const core::GgufTensorInfo& info, std::vector<float>& out,
     case core::GgmlType::kF32:
       std::memcpy(out.data(), info.data, out.size() * sizeof(float));
       return true;
+    case core::GgmlType::kBF16: {
+      const auto* s = static_cast<const std::uint16_t*>(info.data);
+      for (std::size_t i = 0; i < out.size(); ++i) {
+        const std::uint32_t bits = static_cast<std::uint32_t>(s[i]) << 16;
+        std::memcpy(&out[i], &bits, sizeof(float));
+      }
+      return true;
+    }
     case core::GgmlType::kF16: {
       const auto* s = static_cast<const std::uint16_t*>(info.data);
       for (std::size_t i = 0; i < out.size(); ++i) {
@@ -187,7 +211,8 @@ std::optional<DraftModelWeights> DraftModelWeights::Bind(
       static_cast<std::uint64_t>(config->target_layer_ids.size()) * hidden;
 
   auto mirror = [&](const std::string& name, DraftTensorRef& ref,
-                    std::uint64_t cols, std::uint64_t rows) -> bool {
+                    std::uint64_t cols, std::uint64_t rows,
+                    bool as_f32 = false) -> bool {
     const auto* info = reader.FindTensor(name);
     if (info == nullptr) {
       if (error_msg != nullptr && error_msg->empty())
@@ -227,7 +252,7 @@ std::optional<DraftModelWeights> DraftModelWeights::Bind(
     } else {
       if (!DequantToF32(*info, host, error_msg))
         return false;
-      if (rows > 1) {
+      if (rows > 1 && !as_f32) {
         half.resize(host.size());
         for (std::size_t i = 0; i < host.size(); ++i) half[i] = __float2half(host[i]);
         src = half.data();
@@ -267,6 +292,24 @@ std::optional<DraftModelWeights> DraftModelWeights::Bind(
   if (!mirror("output_norm.weight", w.output_norm, hidden, 1))
     return std::nullopt;
 
+  if (config->dflash2()) {
+    const std::uint64_t vocab_rows = 0;  // vocabulary comes from the tensor itself
+    (void)vocab_rows;
+    const auto* prev = reader.FindTensor("selector_predecessor.weight");
+    if (prev == nullptr || prev->dimensions.size() < 2) {
+      if (error_msg != nullptr && error_msg->empty())
+        *error_msg = "missing draft tensor selector_predecessor.weight";
+      return std::nullopt;
+    }
+    const std::uint64_t vocab = prev->dimensions[1];
+    if (!mirror("selector_hidden.weight", w.selector_hidden, hidden,
+                config->selector_rank) ||
+        !mirror("selector_predecessor.weight", w.selector_prev,
+                config->selector_rank, vocab) ||
+        !mirror("selector_successor.weight", w.selector_next,
+                config->selector_rank, vocab))
+      return std::nullopt;
+  }
   w.layers.resize(config->num_layers);
   const std::uint64_t qdim =
       static_cast<std::uint64_t>(config->num_heads) * config->head_dim;
@@ -302,6 +345,18 @@ std::optional<DraftModelWeights> DraftModelWeights::Bind(
     if (!mirror(p + "ffn_down.weight", l.ffn_down, config->intermediate_size,
                 hidden))
       return std::nullopt;
+    if (config->dflash2()) {
+      const std::uint64_t projected = config->conv_projected();
+      if (!mirror(p + "attn_conv_base", l.attn_conv_base, hidden,
+                  config->conv_kernel, true) ||
+          !mirror(p + "attn_conv_proj.weight", l.attn_conv_proj, hidden,
+                  projected) ||
+          !mirror(p + "ffn_conv_base", l.ffn_conv_base, hidden,
+                  config->conv_kernel, true) ||
+          !mirror(p + "ffn_conv_proj.weight", l.ffn_conv_proj, hidden,
+                  projected))
+        return std::nullopt;
+    }
   }
   return w;
 }

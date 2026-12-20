@@ -115,6 +115,14 @@ struct DraftSession::Impl {
   std::uint32_t length{0};
   std::uint32_t feat_width{0};  ///< n_taps * hidden
   std::vector<float> host_logits;
+  // DFlash2 scratch (sized 1 for DFlash1 artifacts).
+  float* dyn{nullptr};        ///< [chunk][2 * kernel * groups] per-token tap coefficients
+  float* conv_buf{nullptr};   ///< [chunk][hidden] conv output (never aliases its input)
+  std::int32_t* topk_ids{nullptr};  ///< [kMaxScoreRows][top_k]
+  float* topk_vals{nullptr};        ///< [kMaxScoreRows][top_k]
+  float* gate_buf{nullptr};         ///< [kMaxScoreRows][rank]
+  float* lattice{nullptr};          ///< [kMaxScoreRows][top_k + top_k^2]
+  std::vector<float> host_lattice;
 
   [[nodiscard]] bool Ensure(const DraftConfig& c, std::uint32_t capacity,
                             std::uint32_t vocab, std::string* error) {
@@ -155,7 +163,18 @@ struct DraftSession::Impl {
     preq_bytes = core::compute::gemm::NarrowQ80PrequantBytes(1, hidden_dim);
     preq = buffers.Alloc<std::uint8_t>(preq_bytes, error);
     host_logits.assign(vocab, 0.0f);
-    return feat != nullptr && enc_normed != nullptr &&
+    const std::size_t proj = std::max<std::size_t>(c.conv_projected(), 1);
+    const std::size_t top_k = std::max<std::size_t>(c.selector_top_k, 1);
+    const std::size_t rank = std::max<std::size_t>(c.selector_rank, 1);
+    dyn = buffers.Alloc<float>(chunk * proj, error);
+    conv_buf = buffers.Alloc<float>(chunk * hidden_dim, error);
+    topk_ids = buffers.Alloc<std::int32_t>(kMaxScoreRows * top_k, error);
+    topk_vals = buffers.Alloc<float>(kMaxScoreRows * top_k, error);
+    gate_buf = buffers.Alloc<float>(kMaxScoreRows * rank, error);
+    lattice = buffers.Alloc<float>(kMaxScoreRows * (top_k + top_k * top_k), error);
+    host_lattice.assign(kMaxScoreRows * (top_k + top_k * top_k), 0.0f);
+    return dyn != nullptr && conv_buf != nullptr && topk_ids != nullptr && topk_vals != nullptr &&
+           gate_buf != nullptr && lattice != nullptr && feat != nullptr && enc_normed != nullptr &&
            fused != nullptr && hidden != nullptr &&
            normed != nullptr && qbuf != nullptr && kbuf != nullptr &&
            vbuf != nullptr && attn_out != nullptr && gate_out != nullptr &&
@@ -216,6 +235,14 @@ std::shared_ptr<DraftModel> DraftModel::Load(
 
 std::uint32_t DraftModel::HiddenSize() const noexcept {
   return weights_ != nullptr ? weights_->config.hidden_size : 0;
+}
+
+bool DraftModel::IsDflash2() const noexcept {
+  return weights_ != nullptr && weights_->config.dflash2();
+}
+
+std::uint32_t DraftModel::BlockSize() const noexcept {
+  return weights_ != nullptr ? weights_->config.block_size : 0;
 }
 
 std::uint32_t DraftModel::MaskTokenId() const noexcept {
@@ -316,9 +343,17 @@ void DraftSession::ForwardBlockLayer(DraftSession& s, std::uint32_t il,
   kernels::RmsNorm(hidden_buf,
                    static_cast<const float*>(l.attn_norm.device),
                    impl.normed, n, hidden, c.rms_eps, stream);
-  DraftGemm(l.wq, impl.normed, impl.qbuf, n, qdim, hidden, stream);
-  DraftGemm(l.wk, impl.normed, impl.kbuf, n, kvdim, hidden, stream);
-  DraftGemm(l.wv, impl.normed, impl.vbuf, n, kvdim, hidden, stream);
+  // DFlash2: dynamic short convolution on the normed block rows before QKV.
+  const float* attn_in = impl.normed;
+  if (c.dflash2()) {
+    DraftGemm(l.attn_conv_proj, impl.normed, impl.dyn, n, c.conv_projected(), hidden, stream);
+    kernels::Dflash2Conv(impl.normed, impl.dyn, static_cast<const float*>(l.attn_conv_base.device), impl.conv_buf, n,
+                         hidden, c.conv_kernel, c.conv_group, 0, stream);
+    attn_in = impl.conv_buf;
+  }
+  DraftGemm(l.wq, attn_in, impl.qbuf, n, qdim, hidden, stream);
+  DraftGemm(l.wk, attn_in, impl.kbuf, n, kvdim, hidden, stream);
+  DraftGemm(l.wv, attn_in, impl.vbuf, n, kvdim, hidden, stream);
   // QK-norm (per-head RMS over d).
   kernels::RmsNorm(impl.qbuf,
                    static_cast<const float*>(l.attn_q_norm.device),
@@ -759,24 +794,41 @@ void DraftSession::ForwardBlockLayer(DraftSession& s, std::uint32_t il,
   }
   // No attention gate, no post-attention norm: plain residual add.
   DraftGemm(l.wo, impl.attn_out, impl.ffn_out, n, hidden, qdim, stream);
-  kernels::ResidualAdd(impl.ffn_out, hidden_buf,
-                       static_cast<std::size_t>(n) * hidden, stream);
+  if (c.dflash2()) {  // output-side convolution of the attention projection (same tap coefficients)
+    kernels::Dflash2Conv(impl.ffn_out, impl.dyn, static_cast<const float*>(l.attn_conv_base.device), impl.conv_buf, n,
+                         hidden, c.conv_kernel, c.conv_group, 1, stream);
+    kernels::ResidualAdd(impl.conv_buf, hidden_buf, static_cast<std::size_t>(n) * hidden, stream);
+  } else {
+    kernels::ResidualAdd(impl.ffn_out, hidden_buf, static_cast<std::size_t>(n) * hidden, stream);
+  }
 
   // FFN block (SwiGLU, no post-FFN norm).
   kernels::RmsNorm(hidden_buf,
                    static_cast<const float*>(l.ffn_norm.device),
                    impl.normed, n, hidden, c.rms_eps, stream);
-  DraftGemm(l.ffn_gate, impl.normed, impl.gate_out, n,
+  const float* ffn_in = impl.normed;
+  if (c.dflash2()) {
+    DraftGemm(l.ffn_conv_proj, impl.normed, impl.dyn, n, c.conv_projected(), hidden, stream);
+    kernels::Dflash2Conv(impl.normed, impl.dyn, static_cast<const float*>(l.ffn_conv_base.device), impl.conv_buf, n,
+                         hidden, c.conv_kernel, c.conv_group, 0, stream);
+    ffn_in = impl.conv_buf;
+  }
+  DraftGemm(l.ffn_gate, ffn_in, impl.gate_out, n,
             c.intermediate_size, hidden, stream);
-  DraftGemm(l.ffn_up, impl.normed, impl.up_out, n, c.intermediate_size,
+  DraftGemm(l.ffn_up, ffn_in, impl.up_out, n, c.intermediate_size,
             hidden, stream);
   kernels::SiluMul(impl.gate_out, impl.up_out, impl.gate_out,
                    static_cast<std::size_t>(n) * c.intermediate_size,
                    stream);
   DraftGemm(l.ffn_down, impl.gate_out, impl.ffn_out, n, hidden,
             c.intermediate_size, stream);
-  kernels::ResidualAdd(impl.ffn_out, hidden_buf,
-                       static_cast<std::size_t>(n) * hidden, stream);
+  if (c.dflash2()) {
+    kernels::Dflash2Conv(impl.ffn_out, impl.dyn, static_cast<const float*>(l.ffn_conv_base.device), impl.conv_buf, n,
+                         hidden, c.conv_kernel, c.conv_group, 1, stream);
+    kernels::ResidualAdd(impl.conv_buf, hidden_buf, static_cast<std::size_t>(n) * hidden, stream);
+  } else {
+    kernels::ResidualAdd(impl.ffn_out, hidden_buf, static_cast<std::size_t>(n) * hidden, stream);
+  }
 }
 
 bool DraftSession::FuseRows(std::span<const float> feats, std::uint32_t n,
@@ -1201,6 +1253,66 @@ bool DraftSession::ScoreRows(std::uint32_t first, std::uint32_t count, std::vect
   tokens->assign(count, -1);
   (void)hipMemcpyAsync(tokens->data(), impl.score_out, count * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream);
   (void)hipStreamSynchronize(stream);
+  return true;
+}
+
+bool DraftSession::ScoreLattice(std::int32_t anchor, std::uint32_t count, std::vector<std::int32_t>* tokens,
+                                std::string* error_msg) {
+  auto& w = *model_->weights_;
+  const auto& c = w.config;
+  const auto& head = model_->target_head_;
+  if (!c.dflash2() || head.output.empty() || head.vocab_size == 0 || tokens == nullptr) {
+    if (error_msg != nullptr) *error_msg = "glimmer draft lattice needs a DFlash2 artifact and a bound target head";
+    return false;
+  }
+  if (count == 0 || count > kMaxScoreRows || count + 1 > kDraftChunk) {
+    if (error_msg != nullptr) *error_msg = "glimmer draft ScoreLattice is out of range";
+    return false;
+  }
+  const std::uint32_t hidden = c.hidden_size;
+  const std::uint32_t vocab = head.vocab_size;
+  const std::uint32_t top_k = c.selector_top_k;
+  const std::uint32_t rank = c.selector_rank;
+  auto& impl = *impl_;
+  hipStream_t stream = 0;
+  // Block rows 1..count (row 0 is the anchor): output norm, target head logits (the draft artifact's own scale/cap
+  // only; its selector was trained against raw head logits), then the selector lattice.
+  kernels::RmsNorm(impl.hidden + static_cast<std::size_t>(1) * hidden,
+                   static_cast<const float*>(w.output_norm.device), impl.normed, count, hidden, c.rms_eps, stream);
+  const void* dev = head.output.device != nullptr ? head.output.device : head.output.data;
+  const int type = static_cast<int>(head.output.type);
+  if (core::compute::gemm::GemvDecode(dev, type, impl.normed, impl.score_logits, count, vocab, hidden, nullptr, 0,
+                                      stream) != core::quant::Status::kOk) {
+    for (std::uint32_t r = 0; r < count; ++r) {
+      core::compute::gemm::GemvBatched(dev, type, head.output.RowBytes(), hidden,
+                                       impl.normed + static_cast<std::size_t>(r) * hidden,
+                                       impl.score_logits + static_cast<std::size_t>(r) * vocab, 1, vocab, 0.0F, stream);
+    }
+  }
+  const std::size_t logit_count = static_cast<std::size_t>(count) * vocab;
+  if (c.logit_scale > 0.0F && c.logit_scale != 1.0F)
+    kernels::ScaleInplace(impl.score_logits, c.logit_scale, logit_count, stream);
+  if (c.final_logit_softcapping > 0.0F)
+    kernels::SoftCap(impl.score_logits, c.final_logit_softcapping, logit_count, stream);
+  DraftGemm(w.selector_hidden, impl.normed, impl.gate_buf, count, rank, hidden, stream);
+  kernels::Dflash2TopK(impl.score_logits, impl.topk_ids, impl.topk_vals, count, vocab, top_k, stream);
+  kernels::Dflash2Lattice(impl.topk_ids, impl.topk_vals, impl.gate_buf, w.selector_prev.device, w.selector_next.device,
+                          anchor, impl.lattice, count, top_k, rank, 0.0F, stream);
+  const std::size_t row_width = static_cast<std::size_t>(top_k) + static_cast<std::size_t>(top_k) * top_k;
+  (void)hipMemcpyAsync(impl.host_lattice.data(), impl.lattice, count * row_width * sizeof(float),
+                       hipMemcpyDeviceToHost, stream);
+  (void)hipStreamSynchronize(stream);
+  // Greedy walk (llama.cpp draft-dflash2, temperature 1, no p_min): each row's scores are read at the slab of the
+  // previous pick; the argmax successor is the row's draft token and the next slab.
+  tokens->clear();
+  tokens->reserve(count);
+  std::uint32_t pred = 0;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const float* row = impl.host_lattice.data() + static_cast<std::size_t>(i) * row_width;
+    const float* scores = row + top_k + static_cast<std::size_t>(pred) * top_k;
+    pred = static_cast<std::uint32_t>(std::max_element(scores, scores + top_k) - scores);
+    tokens->push_back(static_cast<std::int32_t>(row[pred]));
+  }
   return true;
 }
 

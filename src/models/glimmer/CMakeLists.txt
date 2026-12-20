@@ -12,11 +12,13 @@ if (ENGINE_ENABLE_HIP)
   target_sources(mbufo_glimmer PRIVATE
     kernels/kernels.hip.cpp
     kernels/attn_f16_mqb.hip.cpp
+    kernels/dflash2.hip.cpp
     engine.cpp
     draft_model.cpp
     draft_engine.cpp
     draft_backend.cpp)
   set_source_files_properties(kernels/kernels.hip.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(kernels/dflash2.hip.cpp PROPERTIES LANGUAGE HIP)
   set_source_files_properties(kernels/attn_f16_mqb.hip.cpp PROPERTIES
     LANGUAGE HIP)
   target_compile_options(mbufo_glimmer PRIVATE
