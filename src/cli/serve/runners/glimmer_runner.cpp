@@ -5,6 +5,7 @@
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
+#include "src/cli/serve/runners/glimmer_chat_v15.hpp"
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -342,6 +343,8 @@ public:
   [[nodiscard]] std::size_t feat_width() const noexcept { return feat_width_; }
   [[nodiscard]] std::uint32_t hidden() const noexcept { return hidden_; }
 
+  glimmer_v15::OutputTranslator& recipients() noexcept { return recipients_; }
+
   void ResetSpeculative() noexcept {
     spec_primed_ = false;
     spec_pending_ = false;
@@ -394,6 +397,7 @@ public:
 
 private:
   std::unique_ptr<GlimmerSession> session_;
+  glimmer_v15::OutputTranslator recipients_;
   std::size_t position_{0};
   std::uint32_t hidden_{0};
   std::size_t feat_width_{0};
@@ -561,7 +565,11 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools};
-    const std::string prompt = GlimmerRenderPrompt(request.messages, tools);
+    const std::string prompt =
+        model_->weights().config.recipient_chat
+            ? glimmer_v15::RenderPrompt(request.messages, tools,
+                                        request.reasoning)
+            : GlimmerRenderPrompt(request.messages, tools);
     if (prompt.empty())
       return std::nullopt;
     return Tokenize(prompt);
@@ -569,6 +577,10 @@ public:
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest&) const override {
+    // 1.5 output is translated to `<think>..</think>answer`; let the shared
+    // parser detect the reasoning envelope.
+    if (model_->weights().config.recipient_chat)
+      return TextGenerationBackend::InitialOutputState::kAuto;
     return TextGenerationBackend::InitialOutputState::kContent;
   }
 
@@ -589,8 +601,12 @@ public:
     return std::ranges::find(turn_stops_, token) != turn_stops_.end();
   }
 
-  [[nodiscard]] std::string DecodeToken(std::int32_t token) const {
-    return model_->Decode(std::span<const std::int32_t>(&token, 1));
+  [[nodiscard]] std::string DecodeToken(GlimmerTextRunnerState& glimmer,
+                                        std::int32_t token) const {
+    std::string piece = model_->Decode(std::span<const std::int32_t>(&token, 1));
+    if (!model_->weights().config.recipient_chat)
+      return piece;
+    return glimmer.recipients().Feed(piece);
   }
 
   // Glimmer Sync replays only the delta when the prompt extends the retained
@@ -652,6 +668,8 @@ public:
       throw std::runtime_error("Glimmer prefill failed: " + error);
     }
     glimmer.set_position(next_position);
+    if (next_position == prompt.size())
+      glimmer.recipients().Reset();
     return {
         .consumed_tokens = consumed,
         .decode_ready = next_position == prompt.size(),
@@ -680,7 +698,7 @@ public:
     return {
         .stop = false,
         .token = static_cast<TextRunnerToken>(token),
-        .piece = DecodeToken(token),
+        .piece = DecodeToken(glimmer, token),
         .logprobs = std::move(logprobs),
     };
   }
@@ -784,7 +802,7 @@ public:
       result.selections.push_back(
           TextDecodeSelection{.stop = false,
                               .token = static_cast<TextRunnerToken>(token),
-                              .piece = DecodeToken(token),
+                              .piece = DecodeToken(glimmer, token),
                               .logprobs = std::move(logprobs)});
     }
     glimmer.set_speculative_pending(true);
@@ -844,7 +862,7 @@ public:
         steps[lane].selections.push_back(TextDecodeSelection{
             .stop = false,
             .token = static_cast<TextRunnerToken>(pending[k]),
-            .piece = DecodeToken(pending[k]),
+            .piece = DecodeToken(glimmer, pending[k]),
         });
       }
     }

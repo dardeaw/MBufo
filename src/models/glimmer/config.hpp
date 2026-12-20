@@ -31,12 +31,19 @@ struct Config {
   float final_logit_softcapping{20.0F};  ///< muse-glimmer.final_logit_softcapping.
 
   std::uint32_t sliding_window{0};    ///< muse-glimmer.attention.sliding_window.
-  std::uint32_t sliding_period{0};    ///< muse-glimmer.attention.sliding_window_pattern.
+  std::uint32_t sliding_period{0};    ///< muse-glimmer.attention.sliding_window_pattern (scalar form).
+  /// Per-layer SWA flags when sliding_window_pattern is a bool array (1.5);
+  /// empty for the scalar period form (1.0). Takes precedence over the period.
+  std::vector<bool> swa_layers;
+  /// 1.5 chat format (recipient messages), detected from the embedded template.
+  bool recipient_chat{false};
 
   /// SWA membership: layers with (il % period) < period - 1 use the sliding
   /// window (and RoPE); the every-period-th layer is dense full attention
   /// without RoPE (llama.cpp set_swa_pattern semantics, dense_first=false).
   [[nodiscard]] bool LayerIsSwa(std::uint32_t layer) const noexcept {
+    if (layer < swa_layers.size())
+      return swa_layers[layer];
     return sliding_period == 0 || (layer % sliding_period) < sliding_period - 1;
   }
 

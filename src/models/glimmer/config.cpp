@@ -72,6 +72,25 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
       r.U32Opt("muse-glimmer.attention.sliding_window", 0);
   c.sliding_period =
       r.U32Opt("muse-glimmer.attention.sliding_window_pattern", 0);
+  if (const auto* meta =
+          gguf.FindMetadata("muse-glimmer.attention.sliding_window_pattern")) {
+    if (const auto* flags =
+            std::get_if<std::vector<std::uint64_t>>(&meta->value)) {
+      for (const auto flag : *flags)
+        c.swa_layers.push_back(flag != 0);
+    } else if (const auto* sflags =
+                   std::get_if<std::vector<std::int64_t>>(&meta->value)) {
+      for (const auto flag : *sflags)
+        c.swa_layers.push_back(flag != 0);
+    }
+    if (!c.swa_layers.empty() && c.swa_layers.size() != c.num_layers) {
+      r.Fail("muse-glimmer sliding_window_pattern length does not match block_count");
+      return std::nullopt;
+    }
+  }
+  if (const auto tmpl = gguf.GetMetadataString("tokenizer.chat_template")) {
+    c.recipient_chat = tmpl->find("reasoning_effort_map") != std::string_view::npos;
+  }
   const auto* embd = gguf.FindTensor("token_embd.weight");
   if (embd == nullptr || embd->dimensions.size() < 2 || c.hidden_size == 0 ||
       embd->dimensions[0] != c.hidden_size) {
