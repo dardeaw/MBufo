@@ -8,36 +8,34 @@
 
 ## 主打模型
 
-本版起 MBufo 以兩款旗艦模型為主軸：**Mistral 5 Nano**（NemoChonk-Nano-95B-A7B-Preview）與 **Qwen4-35B-A3B**。
+MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistral 5 Nano**（NemoChonk-Nano-95B-A7B-Preview）。
 
 | 模型 | Prefill | Decode | 備註 |
 | --- | --- | --- | --- |
-| **Mistral 5 Nano** 95B-A7B，MXFP4_MOE / UD-Q4_K_XL | 1,600–2,100 tok/s（512–8K 提示） | 一般 38 tok/s，**MTP 62–100 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 混合批次解碼、分層預填、Mistral 工具呼叫。此架構沒有 llama.cpp 可對照。 |
-| **Qwen4-35B-A3B** Q4_K_XL / Q4_K_M | 3,051（2K）/ 2,735（128K） | 87 tok/s（散文），重複文本最高 218 | 見 §1 單流表。 |
+| **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 §2。 |
+| **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 §2。 |
+| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,600–2,100 tok/s（512–8K 提示） | 一般 38 tok/s，**MTP 62–100 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/nemochonk-nano/README.md)、[效能](docs/models/nemochonk-nano/BENCHMARKS.md)。 |
 
-MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 MTP 未測）。細節：
-[NemoChonk-Nano](docs/models/nemochonk-nano/README.md)、[效能](docs/models/nemochonk-nano/BENCHMARKS.md)。
+Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 MTP 未測）。
+
+
 <img width="1429" alt="MBufo Multi-Model Router & Control Plane (/admin)" src="assets/mbufo-admin.png" />
 
 **核心特點**
 
-- **高併發**：單台 Strix Halo 節點在 16 路以上併發下維持滿載，每路最長可達 256K 上下文（§1）。
-- **公平排程**：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死（§1）。
-- **多模型單端口**：32 個目錄模型（GPU、NPU 與 CPU 後端）並行服務，可透過內建 `/admin` 控制台在執行期載入與卸載（§3）。
-- **多種量化格式**：K 系列、IQ4、MXFP4、ROCmFP4 等，各引擎的支援清單見[支援的量化格式](docs/MODEL_CATALOG.zh-Hant.md#3-支援的量化格式)（§3）。
-- **FlashAttention 與 Split-K 注意力**：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近（§2）。
-- **高效 KV 快取**：分塊 INT8 與 4-bit 緊湊佈局，顯著降低每個會話佔用的記憶體（§2）。
-- **低精度運算**：以量化權重降低記憶體頻寬需求與成本（§2）。
-- **投機解碼**：支援 MTP、DFlash、DSpark（§1）。
+- **高併發**：單台 Strix Halo 節點在 16 路以上併發下維持滿載，每路最長可達 256K 上下文（§2）。
+- **公平排程**：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死（§2）。
+- **多模型單端口**：35 筆 `model_mapping.json` 條目與 10 張 in-process NPU 視覺／OCR／生圖卡片並行服務，可於 `/admin` 動態熱載入與卸載（§1、§4）。
+- **多種量化格式**：K 系列、IQ4、MXFP4、ROCmFP4 等，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md#3-支援的量化格式)（§3）。
+- **FlashAttention 與 Split-K 注意力**：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近（§3）。
+- **高效 KV 快取**：分塊 INT8 與 4-bit 緊湊佈局，顯著降低每個會話佔用的記憶體（§3）。
+- **低精度運算**：以量化權重降低記憶體頻寬需求與成本（§3）。
+- **投機解碼**：支援 MTP、DFlash、DSpark（§2）。
+- **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux（Strix Halo）與 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
+- **NPU 異構優化**：原生 XDNA2 fused decode layer、`d=64`/`d=128` FlashAttention、融合 QKV 與 AVX-512 BF16/VNNI `HostLmHead`（Q8/Q4）＋ `PoolFor` CPU 異構卸載；於 Qwen3.5-2B/4B 與 EmbeddingGemma 2 領先 `FLM v1.0.16`，Whisper-V3-Turbo warm 打平、cold 快 1.93x（[NPU 異構武功秘笈](docs/NPU_HETEROGENEOUS_PLAYBOOK.md)、[基準測試](docs/BENCHMARKS.md)）。
+- **多模型 MCP Server**：單一端點統一整合 MCP 工具，涵蓋對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖等所有已載入模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
 
-**目錄：** [核心特性](#mbufo-核心特性) ·
-[§1 高併發架構](#1-高併發架構) ·
-[§2 低精度計算與成本優化](#2-低精度計算與成本優化) ·
-[§3 模型清單、`/admin` 與設定指南](#3-模型清單admin-與設定指南) ·
-[效能基準](#效能基準gfx1151-strix-halo) ·
-[從原始碼建置](#從原始碼建置) ·
-[文件索引](#文件索引) ·
-[相容性與限制](#相容性與限制)
+**目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#4-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
 
 ---
 
@@ -47,13 +45,39 @@ MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 M
 | --- | --- | --- |
 | **極速響應** | **短請求 TTFT 0.7 秒** | 具備防飢餓公平調度機制，短請求即便遭遇 25 萬 token 超長 Prefill 併發，首字延遲仍穩定壓在 0.7 秒內，保證輸出位元精確無失真。 |
 | **極限省容** | **KV 快取記憶體減半** | Blocked-Q8 快取架構讓單一 262,144 (256K) token 請求的 KV 佔用從 6.44 GB 驟降至 3.42 GB（4-bit 模式更可低至 1.81 GB）。 |
-| **全能託管** | **21 個 GGUF 模型家族**（另有 4 個 safetensors：ASR、TTS、圖像、影音） | 單一 HTTP 端口統一服務，涵蓋 Flash-Next、27B、Gemma 4、MoE 模型、Embedding 與 Reranker，支援動態熱載入與無重啟卸載。 |
+| **全能託管** | **35 筆目錄條目**（`28` GGUF、`3` GPU safetensors）＋ **10 張 NPU 視覺／OCR／生圖卡片** | 單一 HTTP 端口統一服務，涵蓋對話、MoE、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖，支援動態熱載入與無重啟卸載。 |
 
-> §1 與 §2 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
+> §2 與 §3 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
 
 ---
 
-## 1. 高併發架構
+## 1. 支援模型
+
+模型依執行後端（**GPU** 與 **NPU**）與類別分類，並依**模型發布順序由新到舊**排列。完整規格與支援量化格式請見 **[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)**。
+
+### GPU（HIP）
+
+| 類別 | 模型（新 → 舊） |
+| --- | --- |
+| **對話／程式／推理** | Mistral 5 Nano (NemoChonk-Nano 95B-A7B) · Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
+| **視覺（VLM）** | LFM3-VL-2B *(GGUF + mmproj)* |
+| **向量嵌入與重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 |
+| **圖像／影音／音樂** | Qwen-Image-2.1 · YuE2-3B · MiniMax H3 |
+
+### NPU（+ CPU 異構，XDNA2）
+
+| 類別 | 模型（新 → 舊） |
+| --- | --- |
+| **視覺（VLM）** | LFM3-VL-2B · Qwen3.5-4B Opus-Distilled v2 · Qwen3.5 (4B / 2B) · Qwen3-VL-2B · InternVL2.5-1B |
+| **OCR** | PP-OCRv5 · GOT-OCR2 |
+| **語音（ASR / TTS）** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
+| **決策** | D3-Decide (lite / nano / mini / turbo / ultra) |
+| **向量嵌入與重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 · SigLIP (base / so400m) |
+| **生圖** | MOSS-Image-SFT · FLUX.2-klein-4B · Z-Image-Turbo |
+
+---
+
+## 2. 高併發架構
 
 在高併發服務場景中，吞吐量並非唯一指標。系統能否在滿載下保持高可用，關鍵取決於兩大核心要素：
 
@@ -89,6 +113,9 @@ MBufo 將 Prefill Chunk 與 Decode 步驟合併至同一個 `ForwardBatch` 與�
 | 27B FP4-FAST | 534 | 512 | 392 | 22.5 | 52.5 |
 | Qwen4-35B Q4_K_XL | 3051 | 2950 | 2735 | 87.1 | 69.1 |
 | Qwen4-35B Q4_K_M | 3074 | 2937 | 2732 | 81.0 | 218.5 |
+| Mistral 5 Nano MXFP4_MOE | 2074 | - | - | 62-100 (MTP; 38 plain) | - |
+
+Mistral 5 Nano（MXFP4_MOE）以 `-c 16384` 測得：2K 欄為 2,562 token 提示，更長上下文與重複文本未測；Decode 一般 38 tok/s，三個提示下 MTP 為 62–100 tok/s。
 
 ### 負載下三引擎對比（開啟用 MTP）
 
@@ -143,7 +170,7 @@ MBufo 在多路負載下展現出最優異的線性擴展能力（總吞吐平�
 
 ---
 
-## 2. 低精度計算與成本優化
+## 3. 低精度計算與成本優化
 
 MBufo 主張精度與效能之間的平衡需經嚴格量測。推薦基準配置為 `--kv-quant q8` 搭配 ROCmFP4 或 Q4_K 權重。
 
@@ -213,26 +240,26 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 說明：
 - DeepSeek V4 的對照為該 llama.cpp 建置自帶的 `deepseek4` 支援，使用預設批次大小 512；本次未使用 ds4 參考專案。
 - llama.cpp 批次大小：Gemma 4 與 Glimmer 為 2048，Qwen3.6 為 1024（2048 曾使測試機當機，其最佳成績可能更高），GPT-OSS 經 `llama-server` 為 8192。
-- bge-m3 單次輸入可達模型原生的 8192 token。輸入長度會按約 12% 的間隔分桶並做精確的鍵遮罩，不同長度的請求因此共用已調優的 GEMM 方案；調優結果快取在磁碟（`MBUFO_TUNE_CACHE`，默认 `~/.cache/mbufo/bge_tune_v1.txt`），新形狀的第一次請求仍需付出一次性調優時間。
+- bge-m3 單次輸入可達模型原生的 8192 token。輸入長度會按約 12% 的間隔分桶並做精確的鍵遮罩，不同長度的請求因此共用已調優的 GEMM 方案；調優結果快取在磁碟（`MBUFO_TUNE_CACHE`，預設 `~/.cache/mbufo/bge_tune_v1.txt`），新形狀的第一次請求仍需付出一次性調優時間。
 - Qwen3-Reranker：MBufo 套用該模型要求的提示模板（每篇文件約多 27% token），並且每次請求只預填一次共用的系統指令與查詢前綴，而不是每篇文件各算一次（分數完全相同）。該 llama.cpp 建置的 `/rerank` 未套用，在 8 篇相關與 40 篇無關文件的測試中，它的前 8 名裡沒有任何一篇相關文件，MBufo 則把 8 篇相關文件全排在最前。
 
 - Inkling-2-Mini（UD-Q4_K_M、h6，關閉推測解碼，經 HTTP 服務測得）：2K tokens prefill 1,325 tok/s，23K tokens 1,053 tok/s；2K 上下文 decode 31.6 tok/s。該 llama.cpp 版本無法載入其循環架構，故無 llama.cpp 對照。
 
-- Qwen4-35B-A3B 兩列：llama.cpp `4066b9d40`（已支援 `qwen4exp`），同一份權重，MBufo 用 blocked-Q8 KV、llama.cpp 用 F16，兩邊皆關閉投機解碼。下方 Benchmarks 一節是 F16 KV、開 DFlash2 的數字。
+- Qwen4-35B-A3B（`UD-Q4_K_M`，F16 KV，經 HTTP，空閒 GPU，貪婪解碼，128 tokens，llama.cpp `4066b9d40`）：Prefill 於 2K 為 **3,090 / 1,088 tok/s**、62K 為 **2,900 / 691 tok/s**（MBufo / llama.cpp）。關閉投機解碼時 Decode 於 2K 為 **62.0 / 40.6 tok/s**、62K 為 **60.3 / 30.9 tok/s**。開啟 DFlash2 投機解碼後，`UD-Q4_K_XL` 程式碼貪婪生成達 **116.8 tok/s**，`UD-Q4_K_M` 重複文本生成達 **218.5 tok/s**（完整 F16 KV 階梯與接受率見[基準測試專頁](docs/models/qwen4-35b-a3b/BENCHMARKS.md)）。
 
 - EmbeddingGemma 2（BF16，文字路徑；`tools/convert/embeddinggemma2_to_gguf.py`）尚不受 llama.cpp 支援，因此沒有 llama.cpp 對照。MBufo 的向量與獨立的 PyTorch 實作一致（6 段 4 到 908 token 的文字，餘弦相似度 1.000000）。經 HTTP 服務，15 到 23 token 的請求約 10 ms，908 token 為 76 ms（11.9K tok/s）；同一節點上以 32 個 CPU 執行緒（FP32）執行的 PyTorch 實作，13 token 需要 24.7 ms，908 token 需要 364 ms（這台機器上的 PyTorch ROCm 無法執行）。
 
 ---
 
-## 3. 模型清單、`/admin` 與設定指南
+## 4. 啟動、/admin 與 MCP 指南
 
-完整模型家族對照表、啟動方式、進入 `/admin` 控制台、MCP Server 接線與 Agent 用戶端調參說明已獨立拆分為多語系專章：
+完整模型規格與量化格式、`/admin` 操作、MCP Server 接線與 Agent 用戶端設定請見下方專章：
 
-| 指南文件 | 涵蓋內容 |
+| 指南 | 內容 |
 | --- | --- |
-| **[模型清單與量化格式總表](docs/MODEL_CATALOG.zh-Hant.md)** | 21 個 GGUF 家族、4 個 GPU safetensors 家族、XDNA2 Strix Halo NPU 全模型狀態（`D3`、`Whisper`、`Qwen3-ASR/TTS`、`FLUX.2`、`Z-Image`、`PP-OCRv5`、`GOT-OCR2`、`InternVL2.5`、`Qwen3-VL-2B`、`SigLIP`、`EmbeddingGemma 2`、`bge-m3/reranker`）與各引擎量化矩陣 |
-| **[啟動、`/admin` 與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)** | `serve llm` 與 `--multi-model` 啟動方式、進入與操作 `http://<host>:8741/admin`、API 端點、開啟 MCP Server（`:8742/mcp` / stdio）、即時器官綁定與每張模型卡預設參數調優（`mcp.organs`） |
-| **[Agent 用戶端設定指南](docs/AGENT_CLIENTS.zh-Hant.md)** | OpenCode、DSH、Codex 等用戶端接線、Thinking 控制、採樣預設表與防重複循環規範 |
+| **[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)** | 完整 GPU 與 NPU 模型矩陣、雙路徑說明與支援量化格式 |
+| **[啟動、/admin 與 MCP](docs/SETUP_AND_MCP.zh-Hant.md)** | 啟動旗標、`/admin` 控制台、REST API 與 MCP Server 設定 |
+| **[Agent 用戶端設定](docs/AGENT_CLIENTS.zh-Hant.md)** | OpenCode、DSH、Codex 接線、Thinking 控制與防重複循環規範 |
 
 快速啟動預覽（完整旗標與 API 範例請見[啟動、`/admin` 與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）：
 
@@ -245,9 +272,9 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 
 ## 效能基準（gfx1151 Strix Halo）
 
-效能基準總覽與各模型實測：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)（`Qwen4-35B-A3B` 目前為 **實驗性 / experimental** 狀態）。
+效能基準總覽與各模型實測：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
-測試條件（本版本重新測量，經 HTTP 服務）：冷啟動 KV（每請求獨立 Prompt）、關閉思考模式、F16 KV、單會話 `-j 1`、上下文 262,144。27B 採用 DFlash2 投機解碼，Flash-Next 採用 MTP 投機解碼。Prefill 為服務端回報的提示處理速率；Decode 為 128 至 256 token 生成三次的中位數，會隨草稿接受率波動。
+測試條件（本版本重新測量，經 HTTP 服務）：冷啟動 KV（每請求獨立 Prompt）、關閉思考模式、F16 KV、單會話 `-j 1`、上下文 262,144。27B 與 Qwen4-35B 採用 DFlash2 投機解碼，Flash-Next 採用 MTP 投機解碼。Prefill 為服務端回報的提示處理速率；Decode 為 128 至 256 token 生成三次的中位數，會隨草稿接受率波動。
 
 ### Prefill 吞吐量（tok/s，越高越好）
 
@@ -264,11 +291,11 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 
 | 測試場景 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
 |---|---:|---:|---:|---:|---:|---:|
-| 散文生成 (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 85.2 |
-| 費氏數列生成 (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.7** |
-| JSON 結構生成 (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | **105.7** | 82.0 |
-| 程式碼貪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 83.9 |
-| 重複文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **155.6** |
+| 散文生成 (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 |
+| 費氏數列生成 (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** |
+| JSON 結構生成 (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** |
+| 程式碼貪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 |
+| 重複文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** |
 
 註：`Qwen4-35B-A3B` `UD-Q4_K_M`（推薦）與 `UD-Q4_K_XL`於 `tool_ladder.py`（`0..32K`）皆為 **18/18 PASS**。
 

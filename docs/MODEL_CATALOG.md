@@ -14,7 +14,7 @@ Routing is strictly **artifact-driven** (`gpu_hip` / `npu` / `npu_sidecar`); see
 | Model | Parameters | Speculative Draft | Backend / Format | Highlights |
 | --- | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next** (Primary) | 125B-A6B MoE | MTP | `gpu_hip` GGUF | ROCmFP4-FAST / UD-Q4_K_XL, Blocked-Q8 KV |
-| **Qwen4 35B-A3B** (experimental) | 35B-A3B MoE | MTP / DFlash2 | `gpu_hip` GGUF | `qwen4exp`, UD-Q4_K_M (rec.) / MXFP4_MOE / Q8_0 / UD-Q4_K_XL + BF16 Vision |
+| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP / DFlash2 | `gpu_hip` GGUF | `qwen4exp`, UD-Q4_K_M (rec.) / MXFP4_MOE / Q8_0 / UD-Q4_K_XL + BF16 Vision |
 | **Qwen3.8 27B** | 27B Dense | DFlash2 (inc. Q8) | `gpu_hip` GGUF | Dense + MoE paths; UD-Q4_K_XL recommended |
 | **Gemma 4 26B-A4B** | 26B-A4B MoE | MTP (F16 mirror) | `gpu_hip` GGUF | Native tool use, SWA shared Q8 layers |
 | **Gemma 4 E4B / E2B** | 4B / 2B effective | — | `gpu_hip` GGUF | Q4_0 QAT; PLE (Q6_K gather), shared-KV, 8 heads × d256/d512 |
