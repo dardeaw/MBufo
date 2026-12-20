@@ -1047,8 +1047,14 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "NemoChonk HTTP models do not support --mmproj yet");
       return false;
     }
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error, "NemoChonk HTTP models do not support speculative decoding yet (pass --speculative off)");
+    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+        speculative_config.backend != TextSpeculativeBackend::kMtp) {
+      SetError(error, "NemoChonk HTTP models support only MTP speculative decoding (--speculative mtp --draft-model <sidecar.gguf>)");
+      return false;
+    }
+    if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
+        speculative_config.draft_model_path.empty()) {
+      SetError(error, "NemoChonk MTP needs the sidecar GGUF as --draft-model");
       return false;
     }
     if (session_count == 0) {
@@ -1064,7 +1070,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       return false;
     }
     try {
-      auto runner = MakeNemoChonkRunner(model_path, max_context, error);
+      auto runner = MakeNemoChonkRunner(
+          model_path, max_context, error,
+          speculative_config.backend == TextSpeculativeBackend::kMtp
+              ? speculative_config.draft_model_path
+              : std::string{},
+          speculative_config.max_draft_tokens,
+          speculative_config.min_draft_tokens);
       if (runner == nullptr)
         return false;
       auto new_state = std::make_shared<Impl::State>();

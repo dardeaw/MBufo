@@ -16,6 +16,7 @@ target_link_libraries(mbufo_nemochonk PUBLIC mbufo_core Threads::Threads)
 if (ENGINE_ENABLE_HIP)
   target_sources(mbufo_nemochonk PRIVATE
     nemochonk_engine.cpp
+    nemochonk_speculative.cpp
     hip/nemochonk_kernels.hip
     hip/nemochonk_prefill.hip
     hip/nemochonk_sparse_gemv.hip
