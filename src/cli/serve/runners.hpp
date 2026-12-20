@@ -67,6 +67,10 @@ namespace mbufo::server {
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeLlamaRunner(
     std::shared_ptr<models::llama::Model> model, std::uint32_t max_context);
 
+[[nodiscard]] std::shared_ptr<TextModelRunner> MakeNemoChonkRunner(
+    const std::string& model_path, std::uint32_t max_context,
+    std::string* error);
+
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeGlimmerRunner(
     std::shared_ptr<models::glimmer::Model> model, std::uint32_t max_context,
     const std::shared_ptr<void>& shared_draft, std::uint32_t draft_tokens);

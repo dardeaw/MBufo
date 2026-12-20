@@ -292,6 +292,7 @@ if (ENGINE_ENABLE_HIP)
   add_library(mbufo_mem_hip STATIC
     src/core/hip/state_region.cpp
     src/core/hip/state_page_pool.cpp
+    src/core/hip/scratch_arena.cpp
     src/core/hip/state_lendable_range.cpp
     src/core/hip/state_shared_page.cpp
     src/core/hip/session_state.cpp
@@ -515,6 +516,7 @@ add_subdirectory(src/models/llama)
 add_subdirectory(src/models/laguna)
 add_subdirectory(src/models/inkling)
 add_subdirectory(src/models/glimmer)
+add_subdirectory(src/models/nemochonk)
 add_subdirectory(src/models/gptoss)
 add_subdirectory(src/models/lfm3)
 
@@ -675,7 +677,7 @@ add_library(mbufo_llm_cli STATIC
   src/cli/prompt/prompt.cpp)
 target_link_libraries(mbufo_llm_cli PUBLIC mbufo_core mbufo_qwen38_flash_next)
 if(ENGINE_ENABLE_HIP)
-  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_gptoss mbufo_lfm3)
+  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
 endif()
 
 add_library(mbufo_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cpp)
@@ -780,6 +782,7 @@ add_executable(mbufo
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/llama_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/lfm3_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/glimmer_runner.cpp>
+  $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/nemochonk_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/gemma4_runner.cpp>
   src/cli/serve/encoder_runners.cpp
   src/cli/serve/model_registry.cpp
@@ -810,6 +813,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/inkling_runner.cpp
     src/cli/serve/runners/llama_runner.cpp
     src/cli/serve/runners/glimmer_runner.cpp
+    src/cli/serve/runners/nemochonk_runner.cpp
     src/cli/serve/runners/gemma4_runner.cpp)
   target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_yue2_hip)
 endif()

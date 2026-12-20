@@ -1042,6 +1042,48 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     return true;
   }
 
+  if (reader->GetMetadataString("general.architecture") == "nemochonk") {
+    if (!vision_model_path.empty()) {
+      SetError(error, "NemoChonk HTTP models do not support --mmproj yet");
+      return false;
+    }
+    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+      SetError(error, "NemoChonk HTTP models do not support speculative decoding yet (pass --speculative off)");
+      return false;
+    }
+    if (session_count == 0) {
+      SetError(error, "HTTP session count must be at least one");
+      return false;
+    }
+    if (DiskCacheEnabled(resolved_disk_cache_config)) {
+      SetError(error, "NemoChonk HTTP models do not support the persistent disk cache");
+      return false;
+    }
+    if (load_cancelled()) {
+      SetError(error, "load cancelled");
+      return false;
+    }
+    try {
+      auto runner = MakeNemoChonkRunner(model_path, max_context, error);
+      if (runner == nullptr)
+        return false;
+      auto new_state = std::make_shared<Impl::State>();
+      new_state->sampling_defaults.model = sampling::TextModelPreset::kUnspecified;
+      new_state->sampling_defaults.supplied = {};
+      new_state->supports_images = false;
+      new_state->model_id = runner->Descriptor().model_id;
+      new_state->max_context = runner->Descriptor().max_context;
+      auto runner_pool = std::make_shared<TextRunnerPool>(std::move(runner), session_count, std::nullopt, ram_cache_config);
+      new_state->scheduler = std::make_shared<TextGenerationScheduler>(std::move(runner_pool), prefill_policy, scheduler_policy);
+      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      impl_->state = std::move(new_state);
+      return true;
+    } catch (const std::exception& exception) {
+      SetError(error, exception.what());
+      return false;
+    }
+  }
+
   if (reader->GetMetadataString("general.architecture") == "muse-glimmer") {
     if (!vision_model_path.empty()) {
       SetError(error, "Glimmer HTTP models do not support --mmproj");

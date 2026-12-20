@@ -20,29 +20,38 @@
 #endif
 
 namespace mbufo::platform {
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
 namespace detail {
-// Touch each page only after VirtualQuery confirms it committed and
-// readable. (SEH __try is unavailable under clang-cl on x64, and MinGW g++
-// has no SEH syntax at all; callers keep the mapping alive for the call,
-// so query-then-touch cannot race an unmap on valid inputs.)
+
+inline int PrefaultExceptionFilter(EXCEPTION_POINTERS* exception,
+                                   std::uintptr_t begin, std::size_t bytes,
+                                   DWORD* error) noexcept {
+  const auto* record = exception->ExceptionRecord;
+  if ((record->ExceptionCode != EXCEPTION_IN_PAGE_ERROR &&
+       record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) ||
+      record->NumberParameters < 2)
+    return EXCEPTION_CONTINUE_SEARCH;
+  const auto address = record->ExceptionInformation[1];
+  if (address < begin || address - begin >= bytes)
+    return EXCEPTION_CONTINUE_SEARCH;
+  *error = record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR ? ERROR_READ_FAULT
+                                                            : ERROR_NOACCESS;
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// Keep SEH in a helper with no C++ objects requiring stack unwinding. Faults
+// must be caught on the worker that touches the mapping, before joining it.
 inline DWORD TouchMappedPages(std::uintptr_t begin, std::size_t bytes,
                               std::size_t page_size) noexcept {
-  const auto* touch = reinterpret_cast<volatile const std::uint8_t*>(begin);
-  for (std::size_t i = 0; i < bytes; i += page_size) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (VirtualQuery(reinterpret_cast<const void*>(begin + i), &info,
-                     sizeof(info)) != sizeof(info) ||
-        info.State != MEM_COMMIT)
-      return ERROR_NOACCESS;
-    const DWORD protect = info.Protect & 0xFFU;
-    if (protect != PAGE_READONLY && protect != PAGE_READWRITE &&
-        protect != PAGE_WRITECOPY && protect != PAGE_EXECUTE_READ &&
-        protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY)
-      return ERROR_NOACCESS;
-    static_cast<void>(touch[i]);
+  DWORD error = ERROR_SUCCESS;
+  __try {
+    const auto* touch = reinterpret_cast<volatile const std::uint8_t*>(begin);
+    for (std::size_t i = 0; i < bytes; i += page_size)
+      static_cast<void>(touch[i]);
+  } __except (PrefaultExceptionFilter(GetExceptionInformation(), begin, bytes,
+                                      &error)) {
   }
-  return ERROR_SUCCESS;
+  return error;
 }
 
 }  // namespace detail
@@ -56,6 +65,13 @@ inline DWORD TouchMappedPages(std::uintptr_t begin, std::size_t bytes,
 /// asks the memory manager to prefetch the range into the standby list and
 /// then touches pages in parallel so failures surface before registration.
 inline void PrefaultMappedRange(const void* data, std::size_t bytes) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  // Host-only population never runs in a device pass of a .hip translation
+  // unit; the device pass only needs this declaration to parse.
+  static_cast<void>(data);
+  static_cast<void>(bytes);
+  return;
+#else
   if (bytes == 0)
     return;
 #if defined(_WIN32)
@@ -83,10 +99,8 @@ inline void PrefaultMappedRange(const void* data, std::size_t bytes) {
   const auto chunks = bytes / kChunkBytes + (bytes % kChunkBytes != 0);
   std::atomic<std::size_t> next{0};
   std::atomic<int> failure{0};
-#if defined(_WIN32) && (defined(_MSC_VER) || defined(__clang__))
+#if defined(_WIN32)
   // Windows 8+; returns immediately, prefetching into the standby list.
-  // (MinGW headers/ld do not expose it reliably; the touch loop below
-  // still faults the pages in on that toolchain.)
   WIN32_MEMORY_RANGE_ENTRY entry{reinterpret_cast<void*>(begin), bytes};
   PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
 #endif
@@ -125,6 +139,64 @@ inline void PrefaultMappedRange(const void* data, std::size_t bytes) {
                             "cannot read mapped weights");
 #endif
   }
+#endif  // !__HIP_DEVICE_COMPILE__
+}
+
+/// Drop this process's resident pages of a read-only file mapping once its
+/// contents have been copied elsewhere (device upload done and synchronized).
+/// The mapping stays valid: a later read refaults the page from the file, so
+/// this is safe even if a host read remains. Never call it on a range that is
+/// hipHostRegister'ed, where the mapping is the GPU-visible weight memory.
+/// Best effort: failures are ignored.
+///
+/// Windows keeps every touched page of a file view in the working set until
+/// memory runs out (#829). VirtualUnlock on pages that are not locked removes
+/// them from the working set; they stay in the standby list, so a later read
+/// is a soft fault. Pages locked with VirtualLock are unlocked instead. The
+/// range must lie within one view.
+inline void ReleaseMappedPages(const void* data, std::size_t bytes) noexcept {
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(_WIN32)
+  const long page_size = ::sysconf(_SC_PAGESIZE);
+  if (!data || bytes == 0 || page_size <= 0)
+    return;
+  const auto address = reinterpret_cast<std::uintptr_t>(data);
+  const auto skip = address % static_cast<std::size_t>(page_size);
+  (void)::madvise(reinterpret_cast<void*>(address - skip), bytes + skip,
+                  MADV_DONTNEED);
+#elif !defined(__HIP_DEVICE_COMPILE__)
+  if (!data || bytes == 0)
+    return;
+  SYSTEM_INFO info{};
+  GetSystemInfo(&info);
+  const std::size_t page_size =
+      info.dwPageSize != 0 ? static_cast<std::size_t>(info.dwPageSize) : 4096U;
+  const auto address = reinterpret_cast<std::uintptr_t>(data);
+  const auto skip = address % page_size;
+  // Returns FALSE with ERROR_NOT_LOCKED after trimming the unlocked pages.
+  (void)VirtualUnlock(reinterpret_cast<void*>(address - skip), bytes + skip);
+#else
+  static_cast<void>(data);
+  static_cast<void>(bytes);
+#endif
+}
+
+/// ReleaseMappedPages for the part of [data, data + bytes) that lies inside
+/// the view [view, view + view_bytes); nothing for host memory outside it
+/// (heap copies are never trimmed).
+inline void ReleaseMappedRange(const void* view, std::size_t view_bytes,
+                               const void* data, std::size_t bytes) noexcept {
+  if (!view || !data || view_bytes == 0 || bytes == 0)
+    return;
+  const auto base = reinterpret_cast<std::uintptr_t>(view);
+  const auto address = reinterpret_cast<std::uintptr_t>(data);
+  const std::size_t skip = address < base ? base - address : 0;
+  if (skip >= bytes)
+    return;
+  const std::size_t offset = address + skip - base;
+  if (offset >= view_bytes)
+    return;
+  ReleaseMappedPages(reinterpret_cast<const void*>(address + skip),
+                     std::min(bytes - skip, view_bytes - offset));
 }
 
 }  // namespace mbufo::platform
