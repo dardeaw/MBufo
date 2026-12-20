@@ -127,7 +127,7 @@ such as `slow` or `external-model`. Add cheap host contracts to `mbufo_pr_target
 in [cmake/Checks.cmake](../cmake/Checks.cmake) only when they belong in every PR;
 model oracles stay out of the hosted set.
 
-**A model.** Create `src/models/<model>` with its own `CMakeLists.txt` exporting
+**A model.** Read the [new engine guide](NEW_ENGINE_GUIDE.md) first; it lists the foundation contracts and every registration point. Create `src/models/<model>` with its own `CMakeLists.txt` exporting
 a `mbufo_<model>` library, attach it with `add_subdirectory`, keep kernels under
 `kernels/` and the CPU reference behind `EXCLUDE_FROM_ALL`. Add tests under
 `tests/models/<model>`, a row in [the model index](models/README.md), and the
