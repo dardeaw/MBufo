@@ -45,7 +45,7 @@
 
 | 類別 | 模型（新 → 舊） |
 | --- | --- |
-| **對話／程式／推理** | Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B（實驗） · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
+| **對話／程式／推理** | Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
 | **視覺（VLM）** | LFM3-VL-2B *(GGUF + mmproj)* |
 | **向量嵌入與重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 |
 | **圖像／影音／音樂** | Qwen-Image-2.1 · YuE2-3B · MiniMax H3 |
@@ -255,7 +255,7 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 
 ## 效能基準（gfx1151 Strix Halo）
 
-效能基準總覽與各模型實測：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)（`Qwen4-35B-A3B` 目前為 **實驗性 / experimental** 狀態）。
+效能基準總覽與各模型實測：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 測試條件（本版本重新測量，經 HTTP 服務）：冷啟動 KV（每請求獨立 Prompt）、關閉思考模式、F16 KV、單會話 `-j 1`、上下文 262,144。27B 與 Qwen4-35B 採用 DFlash2 投機解碼，Flash-Next 採用 MTP 投機解碼。Prefill 為服務端回報的提示處理速率；Decode 為 128 至 256 token 生成三次的中位數，會隨草稿接受率波動。
 

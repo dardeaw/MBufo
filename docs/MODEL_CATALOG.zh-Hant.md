@@ -14,7 +14,7 @@
 | 模型 | 參數量 | 投機草稿支援 | 後端／格式 | 特性與架構亮點 |
 | --- | --- | --- | --- | --- |
 | **Qwen3.8 Flash-Next**（主力） | 125B-A6B MoE | MTP | `gpu_hip` GGUF | ROCmFP4-FAST / UD-Q4_K_XL、Blocked-Q8 KV |
-| **Qwen4 35B-A3B**（實驗性） | 35B-A3B MoE | MTP / DFlash2 | `gpu_hip` GGUF | `qwen4exp`，UD-Q4_K_M（推薦）/ MXFP4_MOE / Q8_0 / UD-Q4_K_XL + BF16 視覺 |
+| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP / DFlash2 | `gpu_hip` GGUF | `qwen4exp`，UD-Q4_K_M（推薦）/ MXFP4_MOE / Q8_0 / UD-Q4_K_XL + BF16 視覺 |
 | **Qwen3.8 27B** | 27B Dense | DFlash2（含 Q8） | `gpu_hip` GGUF | 支援 Dense 與 MoE 路徑，推薦 UD-Q4_K_XL |
 | **Gemma 4 26B-A4B** | 26B-A4B MoE | MTP（F16 鏡像） | `gpu_hip` GGUF | 原生 Tool 呼叫、SWA 共用 Q8 層 |
 | **Gemma 4 E4B / E2B** | 4B / 2B 有效參數 | — | `gpu_hip` GGUF | Q4_0 QAT；PLE（Q6_K gather）、共用 KV 層、8 heads × d256/d512 |
