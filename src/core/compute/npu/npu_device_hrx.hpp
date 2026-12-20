@@ -191,6 +191,7 @@ private:
   ChainStats chain_stats_;
   bool defer_ok_{false};
   std::vector<hrx::run> pending_;
+  std::string pending_xclbin_;
   std::size_t unflushed_{0};
   std::string last_kernel_;
   std::uint64_t allocated_bytes_{0};

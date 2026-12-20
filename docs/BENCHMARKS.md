@@ -1,163 +1,100 @@
-# Benchmark methodology
+# MBufo Benchmarks
 
-Build with `nix build` and measure binaries under `result/bin`. Per-model
-results and qualification gaps live in:
+Per-model measurements, FLM / llama.cpp comparisons, and correctness checks live under `docs/models/<model>/BENCHMARKS.md`. Models are split by their primary execution backend: **NPU (+ CPU heterogeneous, XDNA2)** and **GPU (HIP, `gfx1151` Strix Halo)**.
 
-- [DeepSeek V4 Flash](models/deepseek-v4-flash/BENCHMARKS.md)
-- [Qwen3.8 27B](models/qwen3.8-27b/BENCHMARKS.md)
-- [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/BENCHMARKS.md)
-- [Qwen4-35B-A3B](models/qwen4-35b-a3b/BENCHMARKS.md)
-- [Inkling-2-Mini](models/inkling-2-mini/BENCHMARKS.md)
-- [Gemma 4 26B-A4B](models/gemma-4-26b/BENCHMARKS.md) (complement to the Flash-Next primary)
-- [Qwen3-TTS](models/qwen3-tts/BENCHMARKS.md)
-- [Qwen3-ASR](models/qwen3-asr/BENCHMARKS.md)
-- [MiniMax H3](models/minimax-h3/BENCHMARKS.md)
+> **Upstream note**: Pre-fork Nix build instructions and duplicated claims (`docs/PUBLIC_CLAIMS.md`) have been removed. NPU-primary models (`qwen3-asr`, `qwen3-tts`) now report MBufo XDNA2 NPU results rather than pre-fork 2026-09 GPU numbers. Pre-fork GPU baselines still retained under GPU models are explicitly dated. Optimization playbook: [NPU_HETEROGENEOUS_PLAYBOOK.md](NPU_HETEROGENEOUS_PLAYBOOK.md).
 
-## Model benchmark driver
+## 1. NPU (+ CPU Heterogeneous, XDNA2)
 
-`tools/bench/model-bench.py` measures the tables of a model's `BENCHMARKS.md`
-over HTTP for MBufo and for the reference project of its category (llama.cpp
-for Qwen; antirez/ds4 for DeepSeek), writes per-table artifacts, and renders the tables
-and SVG charts between the `<!-- bench:<id> -->` markers. Workloads and table
-layouts are declared in `docs/models/<model>/artifacts/bench.json`; the
-`benchmark-model` skill in `.agents/skills` describes the procedure.
+Primary Strix Halo `.55` measurements are from Phase 1–5 + shared-helper sweep (2026-12-20, `build/linux-npu` with `npu_host_bf16.hpp`, `HostQ8Mat`, `HostLmHead` Q8/Q4 VNNI, `FlashAttentionD64`, `PoolFor`), compared same-machine / same-session against **`FLM v1.0.16`** where supported. See also [WINDOWS_NPU_PORT.md](WINDOWS_NPU_PORT.md) and [MODEL_CATALOG.md](MODEL_CATALOG.md).
 
-Reference runtimes are explicitly selected Nix packages, excluded from MBufo,
-the normal development shell and hosted checks:
+### VLM / Multimodal
 
-| Reference | Package | Executable |
-| --- | --- | --- |
-| Qwen AR / DFlash2 | `.#llama-cpp-reference` | `llama-server` |
-| Flash-Next MTP | `.#llama-cpp-mtp-reference` | `llama-server-mtp` |
-| DeepSeek AR / DSpark | `.#ds4-reference` | `ds4-server`, `ds4-bench` |
+| Model | MBufo (`.55` warm) | FLM v1.0.16 | Correctness | Details |
+| --- | --- | --- | --- | --- |
+| Qwen3.5-2B (`qwen3.5-2b-npu`) | PP **1,048.6 tok/s** (`473 ms`, `pt=496`; `245 ms` `pt=218`) / TG **39.73 tok/s** (Q4 head) / **36.32** (Q8) | PP 944.7 / TG 28.36 (**+11.0% / +40.1%**) | Chart PASS (`甲10/乙83/丙75/戊28`); Win 6-BO `9.69 s` | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
+| Qwen3.5-4B (`qwen3.5-4b-npu`) | PP **415.1 tok/s** (`1,195 ms`, `pt=496`; `609 ms` `pt=218`) / TG **17.39 tok/s** (`MBUFO_NPU_Q4_HEAD=1`) / **16.49** (Q8 default) | PP 686.6 / TG 17.24 (**TG BEATS FLM**) | Chart PASS (Q8 & Q4; minor phrasing diff); `gdn_1d_design.py` `MM2S wait=True` fixed (OFF until `.55` re-export); Win 6-BO `21.14 s` warm / `57.3 s` cold smoke | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
+| Qwen3.5-4B Opus-distilled | PP `595 ms` (`pt=218`) / TG **17.42 tok/s** (Q4 head) | N/A | Chart PASS (`戊/甲/丙`) | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
+| Qwen3-VL-2B (`qwen3-vl-2b-npu`) | PP **1,059.8 tok/s** (`468 ms`) / TG **31.17 tok/s** | N/A | No garble (`戊28/乙83/甲10/丙75`); 50/50 smoke | [BENCHMARKS](models/qwen3-vl-2b/BENCHMARKS.md) |
+| LFM3-VL-2B (`lfm3-vl-2b-npu`) | Host vision ~3.5 s / Q4NX `13.0 s` (`279+96` tok) | N/A | ✅ **Fixed** (`defer_win` → `all_fused` + `attn_min_k` guard); reads `A: 28, B: 83, C: 15` | [BENCHMARKS](models/lfm3-vl-2b/BENCHMARKS.md) |
+| InternVL2.5-1B | Validated (unfused `qkv_bias`; Phase 5 timing pending) | N/A | 39/50 exact, count 15/15, MC 13/15 | [BENCHMARKS](models/internvl2.5-1b/BENCHMARKS.md) |
+| GOT-OCR2 | Vision ~5.9 s / page, decode 27–31 ms/tok | N/A | 8/10 exact, CER 8.98% (ref 9.10%) | [BENCHMARKS](models/got-ocr2/BENCHMARKS.md) |
 
-For example, enter the development shell and add only the needed baseline:
+### Audio (ASR / TTS)
 
-```sh
-nix develop
-nix shell .#llama-cpp-reference .#llama-cpp-mtp-reference
-python3 tools/bench/model-bench.py --model qwen3.8-flash-next --gguf "$MODEL" \
-  --mtp "$MTP" run --target reference --table single-mtp
-```
+| Model | MBufo (`.55` warm) | FLM v1.0.16 | Correctness | Details |
+| --- | --- | --- | --- | --- |
+| Qwen3-ASR 1.7B | **1,176 ms** (`jfk.wav`; `head 76 ms`, RSS −891 MiB) | N/A | Verbatim JFK match | [BENCHMARKS](models/qwen3-asr/BENCHMARKS.md) |
+| Whisper-V3-Turbo | **1,128 ms** warm / **1,141 ms** cold (`d64`+QKV+Q8 dec) | 1,119–1,131 ms warm / 2,207 ms cold (**1.93x cold, tie warm**) | Verbatim JFK match; Win direct **`2,498 ms`** (`smoke.ps1` `3,719 ms`); native (no `flm`) | [BENCHMARKS](models/whisper-v3-turbo/BENCHMARKS.md) |
+| Qwen3-TTS 12Hz 1.7B (Base) | **15.47 s** (128f, cold 18.41 s, **RTF 1.45x**) | N/A | HTTP 200 WAV; sampled Q8=FP32 byte-identical | [BENCHMARKS](models/qwen3-tts/BENCHMARKS.md) |
 
-DeepSeek's HTTP payload omits pp/tg durations. The driver reads the pinned
-server's existing stage timers from its log and checks them against HTTP token
-counts. Native `ds4-bench` also supports single-session AR/DSpark, but not
-concurrency. The pinned ROCm server disables DSpark when batching, so C>1
-DSpark comparisons are **N/A**. See the
-[DS4 method](models/deepseek-v4-flash/QUALITY.md#benchmark-method).
+### Decision, Embedding, Reranker & Vision Encoders
 
-New or refreshed text-model cards use the same pp2048 prose/copying prompts
-for single-user d0 and concurrency, with tg128. The driver shares their prompt
-generator and records prompt hashes. C1 should cross-check d0; investigate
-input, cache, controller and timing differences before attributing a gap to
-batching. Short repeated-word corpora remain useful quality probes, but their
-rates cannot replace these matched workloads.
+| Model | MBufo (`.55` warm) | FLM v1.0.16 | Correctness | Details |
+| --- | --- | --- | --- | --- |
+| D3-Decide (`d3-lite`) | **100.2 ms** (`119 tok`) | 98.9 ms (tie, `1.3 ms`) | Prob diff `0.00026`; Windows `maxpdiff ≤ 0.069` | [BENCHMARKS](models/d3-decide/BENCHMARKS.md) |
+| EmbeddingGemma 2 | **75.7 ms** (`dim=768`) | 170.7 ms (**2.25x faster**) | Smoke PASS; PyTorch ref cos 1.000000 | [BENCHMARKS](models/embeddinggemma-2/BENCHMARKS.md) |
+| BGE-M3 | **59.9 ms** (`dim=1024`) | N/A | Smoke PASS (`.55` & Windows) | [BENCHMARKS](models/bge-m3/BENCHMARKS.md) |
+| Qwen3-Embedding 0.6B | **77.0 ms** (`dim=1024`) | N/A | Smoke PASS (`.55` & Windows) | [BENCHMARKS](models/qwen3-embedding/BENCHMARKS.md) |
+| BGE-Reranker-v2-M3 | **144.0 ms** (3 docs, `/v1/reranking`) | N/A | Smoke PASS (`pooling_type=4` fix) | [BENCHMARKS](models/bge-reranker-v2-m3/BENCHMARKS.md) |
+| Qwen3-Reranker 0.6B | **271.3 ms** (3 docs, `/v1/reranking`) | N/A | Smoke PASS; GPU ranking verified | [BENCHMARKS](models/qwen3-reranker/BENCHMARKS.md) |
+| PP-OCRv5 | ~2.7 s / page (host-dominated) | N/A | Cos 1.0; rec CER 1.63% (ref 1.49%) | [BENCHMARKS](models/ppocrv5/BENCHMARKS.md) |
+| SigLIP (`base` / `so400m`) | 9.4 s / 80.9 s (100 images, NPU attn) | N/A | Recall identical, min cos ≥ 0.99975 | [BENCHMARKS](models/siglip/BENCHMARKS.md) |
 
-For decode comparisons, set `prefill_first: true` in the concurrency table.
-Prepare every session with the full prompt and one output token, wait for all
-preparations, then time identical tg128 requests with prefix reuse. The driver
-pins llama.cpp slots and rejects replay exceeding four prompt tokens. This keeps
-peers' long prefills outside llama.cpp's elapsed generation timer; MBufo reports
-active decode time. Preserve a separate fresh AR completion-hash control.
+### Image Generation (DiT on NPU + VAE on CPU)
 
-## Direct and serving measurements
+| Model | MBufo (`.55` warm, 512×512 4s) | FLM v1.0.16 | Correctness | Details |
+| --- | --- | --- | --- | --- |
+| FLUX.2-klein-4B | **23.59 s** (CPU VAE **2.51 s** vs NPU 4.75 s, **1.89x**) | N/A | PNG PASS; Windows 1T vs 8T byte-identical | [BENCHMARKS](models/flux2-klein-4b/BENCHMARKS.md) |
+| Z-Image-Turbo | **34.99 s** (CPU VAE **2.47 s** vs NPU 4.86 s, **1.97x**) | N/A | PNG PASS (`.55` & Windows) | [BENCHMARKS](models/z-image-turbo/BENCHMARKS.md) |
+| MOSS-Image-SFT | 2,845.6 s (1024×1024, 50s Q8) | N/A | TE L0–30 cos ≥ 0.9993; DiT step-0 cos 0.9994 | [BENCHMARKS](models/moss-image/BENCHMARKS.md) |
 
-`mbufo bench` measures the model path. Keep model artifact, prompt length,
-generation length, context depth, speculative mode, and sampling controls
-fixed when comparing runs. `pp2048` means 2,048 new prompt tokens; context
-depth is separate from the amount of new prefill work.
+### Phase 5 Heterogeneous Split Summary (`.55`)
+- **LM Head → CPU Q8 VNNI `HostLmHead`**: beats `NpuLmHeadOp` by `+6.1 tok/s` on `qwen3.5-2b-npu` and eliminates `4B` `ERT_CMD_CHAIN` failure.
+- **DiT VAE → CPU `PoolFor`**: beats NPU VAE by `1.89x` (`FLUX.2-klein-4B`) and `1.97x` (`Z-Image-Turbo`).
+- **Prefill / Encoder GEMMs & Fused Decode Layers → NPU**.
+- **Prefill Norms / Residuals / Pack → CPU `PoolFor` + AVX-512**.
 
-`tools/serving/mbufo-serving-bench.py` measures HTTP serving with synchronized
-requests. It distinguishes server-stage prefill/decode throughput, scheduler
-and client TTFT, token ITL, whole-request throughput, and aggregate concurrency
-throughput. C1 serving and a direct single-user benchmark are comparable only
-when prompt, cache state, sampling, speculation, and timed scope match.
+---
 
-Model tables report the **sum of individual request decode rates** in each
-concurrent group, averaged across measured groups. Prefill and queue time
-remain in the latency diagnostics. Pending measurements are **TODO**;
-comparisons prevented by missing reference features are **N/A**, with a reason.
-Whole-request throughput is not a substitute for decode timings.
+## 2. GPU (HIP, `gfx1151` Strix Halo)
 
-`--endpoint-profile openai` supports other OpenAI-compatible servers. Missing
-server-stage metrics remain null. `--reference-report` compares completion
-hashes against an existing C1 reference; category filters select a focused
-subset. Qualify acceptance with a fresh server so prompt-cache hits do not
-hide work. See [serving benchmark commands](PERFORMANCE.md) for invocation.
+### Large LLMs & Multimodal Generation
 
-`tools/bench/speculative-corpus.py` compares direct autoregressive and
-speculative token traces. Request correctness, acceptance, and end-to-end
-speed are separate requirements.
+| Model | Baseline / Date | Reference | Status / Details |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B | MBufo Dec 2026 (`MXFP4_MOE`, `UD-Q4_K_M/XL`) | `llama.cpp 4066b9d40` | AR/MTP + tool ladder 18/18 — [BENCHMARKS](models/qwen4-35b-a3b/BENCHMARKS.md) |
+| Inkling-2-Mini | MBufo Dec 2026 (`UD-Q4_K_M`, AR + DFlash2) | N/A (unsupported by llama.cpp) | Parity + DFlash2 — [BENCHMARKS](models/inkling-2-mini/BENCHMARKS.md) |
+| Gemma 4 26B-A4B | MBufo (`Q4_0`, AR + MTP) | `llama.cpp` | Tool ladder 15/15 (0–24k) — [BENCHMARKS](models/gemma-4-26b/BENCHMARKS.md) |
+| Qwen3.8 Flash-Next | Oct 2026 (pre-fork baseline, `UD-Q4_K_XL` + MTP) | `llama.cpp b11069 / 6fcaa16f` | [BENCHMARKS](models/qwen3.8-flash-next/BENCHMARKS.md) |
+| Qwen3.8 27B | Oct 2026 (pre-fork baseline, Q4/Q8 + DFlash2) | `llama.cpp b11069` | [BENCHMARKS](models/qwen3.8-27b/BENCHMARKS.md) |
+| DeepSeek V4 Flash | Sept 2026 (pre-fork baseline, `IQ2XXS` + DSpark) | `antirez/ds4 0aaea5a2` | [BENCHMARKS](models/deepseek-v4-flash/BENCHMARKS.md) |
+| Qwen-Image-2.1 | Sept 2026 (2-step control; 40-step TODO) | — | [BENCHMARKS](models/qwen-image-2.1/BENCHMARKS.md) |
+| MiniMax H3 | Sept 2026 (component traces; E2E TODO) | — | [BENCHMARKS](models/minimax-h3/BENCHMARKS.md) |
 
-## Quality method (matched-token, per position)
+### Dual-Path GPU Numbers (cross-listed above)
 
-Use the independent references and model-owned limits described in
-[testing](TESTING.md). Tokenize once and feed teacher and candidate the same
-predetermined history. Compare full next-token distributions before appending
-the next evaluation token. Free-running text cannot isolate numerical error
-after the first differing choice.
+- **Qwen3.5-4B (`Q4_K_M` GGUF, HIP, 2026-12-16)**: `pp512 2,715 tok/s` vs `llama.cpp 1,832` (**1.48x**), `tg128 61.5` vs `60.4` — [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md)
+- **LFM3-VL-2B (`Q8_0` GGUF, HIP, 2026-12-16)**: `pp512 4,808–5,159 tok/s`, `tg128 82.8–85.5 tok/s` — [BENCHMARKS](models/lfm3-vl-2b/BENCHMARKS.md)
+- **Qwen3-Reranker 0.6B (`Q8_0` GGUF, HIP, 2026-12-15)**: 3 pairs `45.8 ms` (vs F16 `235.9 ms`) — [BENCHMARKS](models/qwen3-reranker/BENCHMARKS.md)
 
-```text
-p_t = softmax(teacher_logits)
-p_c = softmax(candidate_logits)
-KL  = sum_v p_t[v] * (log p_t[v] - log p_c[v])
-NLL = -log(p_c[target_token])
-```
+---
 
-Record non-finite counts, normalized-logit error, KL, teacher-token
-NLL/perplexity, top-1 agreement, and top-k overlap as applicable. Aggregates
-are over scored positions. A changed tokenizer, template, suite, or history
-changes the comparison identity.
+## 3. Methodology
 
-Capability evaluation is separate: [mbufo eval](CLI.md#benchmarks-and-evaluations) grades free-running
-answers through the OpenAI-compatible server.
+### Reporting rules
+- **Always separate execution path, mode, and cache state**: NPU fused vs fallback, AR vs speculative (MTP/DFlash2/DSpark), cold vs warm, and CPU thread count (`MBUFO_HOST_THREADS`).
+- **Compare same machine, same session**: NPU models compare against **`FLM v1.0.16`**; GPU GGUF models compare against **`llama.cpp`** (or `antirez/ds4` for DeepSeek).
+- **Correctness is mandatory alongside speed**: record transcript match (ASR/Whisper), chart read / token parity (VLM/OCR), probability delta (D3), cosine similarity / PSNR (embeddings/image), and valid playable WAV/PNG output. A numerical mismatch or device error is never a passing result.
+- **Keep raw traces outside Git**: logs, captures, and generated media stay in ignored `artifacts/` or temp directories.
 
-## Focused kernel measurements
+### Measurement tools
+- **GPU LLM driver**: `tools/bench/model-bench.py` (writes per-table JSON under `docs/models/<model>/artifacts/` and renders `<!-- bench:<id> -->` sections).
+- **Serving HTTP benchmark**: `tools/serving/mbufo-serving-bench.py` (supports `--endpoint-profile openai` for external servers).
+- **Direct CLI**: `mbufo bench` measures the model path directly.
+- **Quality method (matched-token, per position)**: feed teacher and candidate identical predetermined history and record KL divergence, NLL, top-1 agreement, and cosine similarity (see [TESTING.md](TESTING.md)).
+- **Windows NPU smoke**: `tools/windows/smoke.ps1` validates health, LLM, Whisper, ASR, TTS, and Vision against `:8741`.
+- **Kernel profiling**: `mbufo-kernel-bench` (GPU HIP) and `MBUFO_VISION_PROF=1` / `MBUFO_TTS_PROF=1` (NPU).
 
-Build development tools with `cmake --preset gpu-test` and
-`cmake --build --preset gpu-test --target mbufo-kernel-bench tune_hipblaslt`.
-They are omitted from the production package.
-
-`mbufo-kernel-bench` exercises production HIP entry points without loading a
-model. Correctness sentinels run outside the timed interval:
-
-```sh
-./build/gpu-test/mbufo-kernel-bench --help
-./build/gpu-test/mbufo-kernel-bench \
-  --case decode-attention --context 4096,8192,12288,16384 \
-  --warmup 5 --repetitions 30 --json
-```
-
-Standalone microbenchmarks under `tools/bench` and model-specific tool folders
-report component correctness alongside timing. Their numbers do not replace
-end-to-end model measurements. Collect profiler traces separately and use
-[the performance guide](PERFORMANCE.md) to identify the limiting operation.
-
-## Reporting and artifact retention
-
-Record model/engine revisions, artifact hashes, hardware/software fingerprint,
-power profile and CPU/GPU temperatures, input identity, context, output count,
-sampling, concurrency, cache state, oracle identity, and the exact timed scope.
-A numerical mismatch or device failure is not a passing result. Add repetitions
-when timing noise or a suspected regression requires them.
-
-Checked-in JSON retains fixtures, model provenance, controller calibration,
-and bounded result summaries. Serving summaries preserve aggregate metrics,
-per-case completion hashes, and the original report digest. Raw samples,
-profiler traces, generated tuning databases, and full-logit captures stay in
-ignored `artifacts/`, except for independent reference data needed by a
-maintained correctness test.
-
-Serving reports exclude endpoint hosts, prompts, generated text, model paths,
-raw token IDs, and timestamps. The canonical machine fingerprint excludes
-hostnames, usernames, secrets, timestamps, and private paths.
-`mbufo diagnose --validate-artifact` validates its supported diagnostic schema;
-each model/tool owns the validation of its own result schema.
-
-Downloaded tokenizer files and `.direnv` shell state are local artifacts.
-Count tracked source, including HIP translation units, with:
-
-```sh
-nix run nixpkgs#cloc -- --vcs=git --force-lang=C++,hip
-```
+### DeepSeek V4 Flash note
+DeepSeek's HTTP payload omits pp/tg durations; `model-bench.py` reads the pinned server's stage timers from its log. See [DS4 method](models/deepseek-v4-flash/QUALITY.md#benchmark-method).

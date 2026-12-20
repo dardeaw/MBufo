@@ -62,6 +62,7 @@ namespace mbufo::core::npu {
 struct HostLmHead {
   std::vector<std::int8_t> data;  // [vocab, hidden]
   std::vector<float> scale;       // [vocab, ngroups]; ngroups==1 in row mode
+  std::vector<std::int32_t> row_sum;  // [vocab] in per-row mode for AVX-512 VNNI
   std::size_t vocab{0};
   std::size_t hidden{0};
   std::size_t group_size{0};  // 0 = per-row; else dims per scale
@@ -79,6 +80,8 @@ struct HostLmHead {
     ngroups = group_size_ == 0 ? 1 : (hidden_ + group_size_ - 1) / group_size_;
     data.resize(vocab * hidden);
     scale.assign(vocab * ngroups, 0.0F);
+    if (ngroups == 1) row_sum.assign(vocab, 0);
+    else row_sum.clear();
     PoolFor(vocab,
             [&](std::size_t r0, std::size_t r1) {
               for (std::size_t r = r0; r < r1; ++r) {
@@ -96,10 +99,14 @@ struct HostLmHead {
                   }
                   scale[r * ngroups + g] = amax > 0.0F ? (amax / 127.0F) : 0.0F;
                   const float inv = amax > 0.0F ? (127.0F / amax) : 0.0F;
+                  std::int32_t rsum = 0;
                   for (std::size_t d = d0; d < d1; ++d) {
                     int v = static_cast<int>(std::lrintf(src[d] * inv));
-                    dst[d] = static_cast<std::int8_t>(std::clamp(v, -127, 127));
+                    const std::int8_t qv = static_cast<std::int8_t>(std::clamp(v, -127, 127));
+                    dst[d] = qv;
+                    rsum += qv;
                   }
+                  if (ngroups == 1) row_sum[r] = rsum;
                 }
               }
             },
@@ -110,12 +117,54 @@ struct HostLmHead {
   }
 
   // Greedy argmax over all rows.
-  [[nodiscard]] std::uint32_t Argmax(const float* x) const {
+  [[nodiscard]] std::uint32_t Argmax(const float* x, std::size_t limit = 0) const {
     if (!ready || x == nullptr) return 0;
+    const std::size_t V = (limit > 0 && limit < vocab) ? limit : vocab;
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+    if (ngroups == 1 && hidden >= 64 && row_sum.size() == vocab && HasAvx512Vnni()) {
+      float amax = 0.0F;
+      for (std::size_t d = 0; d < hidden; ++d) {
+        const float a = std::fabs(x[d]);
+        if (a > amax) amax = a;
+      }
+      if (amax > 0.0F) {
+        const float x_inv = 127.0F / amax;
+        std::vector<std::uint8_t> xu(hidden);
+        for (std::size_t d = 0; d < hidden; ++d) {
+          const int v = std::clamp(static_cast<int>(std::lrintf(x[d] * x_inv)), -127, 127);
+          xu[d] = static_cast<std::uint8_t>(v + 128);
+        }
+        std::mutex mu;
+        float best_val = -INFINITY;
+        std::uint32_t best_idx = 0;
+        PoolFor(V,
+                [&](std::size_t r0, std::size_t r1) {
+                  float lb = -INFINITY;
+                  std::uint32_t li = 0;
+                  for (std::size_t r = r0; r < r1; ++r) {
+                    const std::int32_t dot = DotVnniAvx512(
+                        xu.data(), data.data() + r * hidden, 128 * row_sum[r], hidden);
+                    const float val = static_cast<float>(dot) * scale[r];
+                    if (val > lb) {
+                      lb = val;
+                      li = std::uint32_t(r);
+                    }
+                  }
+                  std::lock_guard<std::mutex> lk(mu);
+                  if (lb > best_val || (lb == best_val && li < best_idx)) {
+                    best_val = lb;
+                    best_idx = li;
+                  }
+                },
+                512);
+        return best_idx;
+      }
+    }
+#endif
     std::mutex mu;
     float best_val = -INFINITY;
     std::uint32_t best_idx = 0;
-    PoolFor(vocab,
+    PoolFor(V,
             [&](std::size_t r0, std::size_t r1) {
               float lb = -INFINITY;
               std::uint32_t li = 0;
@@ -196,16 +245,28 @@ struct HostLmHead {
     // 32 elems/iter: int8 -> epi32 (zmm) -> ps -> FMA. The loop is
     // conversion-bound (Calibrated: ~312 MB/token traffic is not the limit
     // at ~57 GB/s; per-element cvt throughput is), so wider conversions win.
-    __m512 acc = _mm512_setzero_ps();
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps();
+    __m512 acc3 = _mm512_setzero_ps();
     std::size_t d = 0;
-    for (; d + 32 <= n; d += 32) {
-      const __m512i lo =
-          _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d)));
-      const __m512i hi =
-          _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d + 16)));
-      acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + d), _mm512_cvtepi32_ps(lo), acc);
-      acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + d + 16), _mm512_cvtepi32_ps(hi), acc);
+    for (; d + 64 <= n; d += 64) {
+      const __m512i i0 = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d)));
+      const __m512i i1 = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d + 16)));
+      const __m512i i2 = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d + 32)));
+      const __m512i i3 = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d + 48)));
+      acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(x + d), _mm512_cvtepi32_ps(i0), acc0);
+      acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(x + d + 16), _mm512_cvtepi32_ps(i1), acc1);
+      acc2 = _mm512_fmadd_ps(_mm512_loadu_ps(x + d + 32), _mm512_cvtepi32_ps(i2), acc2);
+      acc3 = _mm512_fmadd_ps(_mm512_loadu_ps(x + d + 48), _mm512_cvtepi32_ps(i3), acc3);
     }
+    for (; d + 32 <= n; d += 32) {
+      const __m512i lo = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d)));
+      const __m512i hi = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d + 16)));
+      acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(x + d), _mm512_cvtepi32_ps(lo), acc0);
+      acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(x + d + 16), _mm512_cvtepi32_ps(hi), acc1);
+    }
+    __m512 acc = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
     for (; d + 16 <= n; d += 16) {
       const __m512i v =
           _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d)));
@@ -221,18 +282,45 @@ struct HostLmHead {
                            __builtin_cpu_supports("fma");
     return ok;
   }
+  static bool HasAvx512Vnni() {
+    static const bool ok = __builtin_cpu_supports("avx512f") &&
+                           __builtin_cpu_supports("avx512bw") &&
+                           __builtin_cpu_supports("avx512vnni") &&
+                           std::getenv("MBUFO_HOSTLMHEAD_NO_VNNI") == nullptr;
+    return ok;
+  }
+  __attribute__((target("avx512f,avx512bw,avx512vnni"))) static std::int32_t DotVnniAvx512(
+      const std::uint8_t* xu, const std::int8_t* w, std::int32_t zero_corr, std::size_t n) {
+    __m512i a0 = _mm512_setzero_si512();
+    __m512i a1 = _mm512_setzero_si512();
+    std::size_t d = 0;
+    for (; d + 128 <= n; d += 128) {
+      a0 = _mm512_dpbusd_epi32(a0, _mm512_loadu_si512(xu + d), _mm512_loadu_si512(w + d));
+      a1 = _mm512_dpbusd_epi32(a1, _mm512_loadu_si512(xu + d + 64), _mm512_loadu_si512(w + d + 64));
+    }
+    for (; d + 64 <= n; d += 64) {
+      a0 = _mm512_dpbusd_epi32(a0, _mm512_loadu_si512(xu + d), _mm512_loadu_si512(w + d));
+    }
+    std::int32_t acc = _mm512_reduce_add_epi32(_mm512_add_epi32(a0, a1));
+    for (; d < n; ++d) {
+      acc += static_cast<std::int32_t>(xu[d]) * static_cast<std::int32_t>(w[d]);
+    }
+    return acc - zero_corr;
+  }
   __attribute__((target("avx2,fma"))) static float DotSegAvx2(const float* x,
                                                               const std::int8_t* w,
                                                               std::size_t n) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
     std::size_t d = 0;
     for (; d + 16 <= n; d += 16) {
       const __m128i wi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + d));
       const __m256i lo = _mm256_cvtepi8_epi32(wi);
       const __m256i hi = _mm256_cvtepi8_epi32(_mm_srli_si128(wi, 8));
-      acc = _mm256_fmadd_ps(_mm256_loadu_ps(x + d), _mm256_cvtepi32_ps(lo), acc);
-      acc = _mm256_fmadd_ps(_mm256_loadu_ps(x + d + 8), _mm256_cvtepi32_ps(hi), acc);
+      acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(x + d), _mm256_cvtepi32_ps(lo), acc0);
+      acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(x + d + 8), _mm256_cvtepi32_ps(hi), acc1);
     }
+    __m256 acc = _mm256_add_ps(acc0, acc1);
     __m128 lo = _mm256_castps256_ps128(acc);
     __m128 hi = _mm256_extractf128_ps(acc, 1);
     __m128 s = _mm_add_ps(lo, hi);
@@ -280,6 +368,320 @@ struct HostLmHead {
     return val;
   }
 };
+
+
+// Group-wise (G=64) symmetric 4-bit host LM head using unsigned nibble + 8
+// packing and AVX-512 VNNI dpbusd (129+ GB/s on Strix Halo Zen 5).
+// Layout per 64-element group (32 bytes): low nibble = w[0..31]+8, high nibble = w[32..63]+8.
+struct HostLmHeadQ4 {
+  static constexpr std::size_t kGroup = 64;
+  std::vector<std::uint8_t> data;   // [vocab, hidden/2]
+  std::vector<std::uint16_t> scale; // [vocab, hidden/64] bf16
+  std::size_t vocab{0};
+  std::size_t hidden{0};
+  std::size_t ngroups{0};
+  bool ready{false};
+
+  static inline float Bf16ToF32(std::uint16_t b) {
+    const std::uint32_t u = static_cast<std::uint32_t>(b) << 16U;
+    float f;
+    __builtin_memcpy(&f, &u, sizeof(f));
+    return f;
+  }
+  static inline std::uint16_t F32ToBf16(float f) {
+    std::uint32_t u;
+    __builtin_memcpy(&u, &f, sizeof(u));
+    return static_cast<std::uint16_t>((u + 0x7FFFU + ((u >> 16U) & 1U)) >> 16U);
+  }
+
+  bool Build(const float* table, std::size_t vocab_, std::size_t hidden_) {
+    if (table == nullptr || vocab_ == 0 || hidden_ == 0 || (hidden_ % kGroup) != 0) {
+      return false;
+    }
+    vocab = vocab_;
+    hidden = hidden_;
+    ngroups = hidden_ / kGroup;
+    data.resize(vocab * (hidden / 2));
+    scale.resize(vocab * ngroups);
+    PoolFor(vocab,
+            [&](std::size_t r0, std::size_t r1) {
+              for (std::size_t r = r0; r < r1; ++r) {
+                const float* src = table + r * hidden;
+                std::uint8_t* dst = data.data() + r * (hidden / 2);
+                std::uint16_t* sc = scale.data() + r * ngroups;
+                for (std::size_t g = 0; g < ngroups; ++g) {
+                  const float* wg = src + g * kGroup;
+                  float amax = 0.0F;
+                  for (std::size_t d = 0; d < kGroup; ++d) {
+                    const float a = std::fabs(wg[d]);
+                    if (a > amax) amax = a;
+                  }
+                  const float sf = amax > 0.0F ? (amax / 7.0F) : 0.0F;
+                  sc[g] = F32ToBf16(sf);
+                  const float inv = amax > 0.0F ? (7.0F / amax) : 0.0F;
+                  std::uint8_t* dg = dst + g * 32;
+                  for (std::size_t d = 0; d < 32; ++d) {
+                    const int q0 = std::clamp(static_cast<int>(std::lrintf(wg[d] * inv)), -7, 7) + 8;
+                    const int q1 = std::clamp(static_cast<int>(std::lrintf(wg[d + 32] * inv)), -7, 7) + 8;
+                    dg[d] = static_cast<std::uint8_t>(q0 | (q1 << 4));
+                  }
+                }
+              }
+            },
+            512);
+    ready = true;
+    return true;
+  }
+
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+  static bool HasAvx512Vnni() {
+    static const bool ok = __builtin_cpu_supports("avx512f") &&
+                           __builtin_cpu_supports("avx512bw") &&
+                           __builtin_cpu_supports("avx512vnni") &&
+                           std::getenv("MBUFO_HOSTLMHEAD_NO_VNNI") == nullptr;
+    return ok;
+  }
+  __attribute__((target("avx512f,avx512bw,avx512vnni,fma")))
+  static float RowDotQ4VnniAvx512(const std::uint8_t* pw,
+                                  const std::uint16_t* sc,
+                                  const std::int8_t* xs,
+                                  const float* xsum8,
+                                  std::size_t ngroups) {
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    __m512 acc = _mm512_setzero_ps();
+    float corr = 0.0F;
+    for (std::size_t g = 0; g < ngroups; ++g) {
+      const float sg = Bf16ToF32(sc[g]);
+      const __m256i raw = _mm256_loadu_si256(
+          reinterpret_cast<const __m256i*>(pw + g * 32));
+      const __m512i w64 = _mm512_inserti64x4(
+          _mm512_castsi256_si512(_mm256_and_si256(raw, mask0f)),
+          _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f), 1);
+      const __m512i xv = _mm512_loadu_si512(xs + g * kGroup);
+      const __m512i dot =
+          _mm512_dpbusd_epi32(_mm512_setzero_si512(), w64, xv);
+      acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), _mm512_set1_ps(sg), acc);
+      corr += xsum8[g] * sg;
+    }
+    return _mm512_reduce_add_ps(acc) - corr;
+  }
+  std::uint32_t ArgmaxVnniAvx512(const std::int8_t* xs, const float* xsum8) const {
+    std::mutex mu;
+    float best_val = -INFINITY;
+    std::uint32_t best_idx = 0;
+    const std::size_t row_bytes = hidden / 2;
+    PoolFor(vocab,
+            [&](std::size_t r0, std::size_t r1) {
+              float lb = -INFINITY;
+              std::uint32_t li = 0;
+              for (std::size_t r = r0; r < r1; ++r) {
+                const float val = RowDotQ4VnniAvx512(
+                    data.data() + r * row_bytes,
+                    scale.data() + r * ngroups, xs, xsum8, ngroups);
+                if (val > lb) {
+                  lb = val;
+                  li = static_cast<std::uint32_t>(r);
+                }
+              }
+              std::lock_guard<std::mutex> lk(mu);
+              if (lb > best_val || (lb == best_val && li < best_idx)) {
+                best_val = lb;
+                best_idx = li;
+              }
+            },
+            512);
+    return best_idx;
+  }
+#endif
+
+  [[nodiscard]] std::uint32_t Argmax(const float* x) const {
+    if (!ready || x == nullptr) return 0;
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+    if (HasAvx512Vnni()) {
+      float amax = 0.0F;
+      for (std::size_t d = 0; d < hidden; ++d) {
+        const float a = std::fabs(x[d]);
+        if (a > amax) amax = a;
+      }
+      if (amax > 0.0F) {
+        const float x_inv = 127.0F / amax;
+        alignas(64) std::int8_t xs_buf[8192];
+        std::vector<std::int8_t> xs_vec;
+        std::int8_t* xs = xs_buf;
+        if (hidden > sizeof(xs_buf)) {
+          xs_vec.resize(hidden);
+          xs = xs_vec.data();
+        }
+        float xsum8_buf[128];
+        std::vector<float> xsum8_vec;
+        float* xsum8 = xsum8_buf;
+        if (ngroups > 128) {
+          xsum8_vec.resize(ngroups);
+          xsum8 = xsum8_vec.data();
+        }
+        for (std::size_t g = 0; g < ngroups; ++g) {
+          std::int32_t sum = 0;
+          for (std::size_t d = 0; d < kGroup; ++d) {
+            const std::size_t idx = g * kGroup + d;
+            const std::int8_t q = static_cast<std::int8_t>(
+                std::clamp(static_cast<int>(std::lrintf(x[idx] * x_inv)), -127, 127));
+            xs[idx] = q;
+            sum += q;
+          }
+          xsum8[g] = static_cast<float>(8 * sum);
+        }
+        return ArgmaxVnniAvx512(xs, xsum8);
+      }
+    }
+#endif
+    std::mutex mu;
+    float best_val = -INFINITY;
+    std::uint32_t best_idx = 0;
+    PoolFor(vocab,
+            [&](std::size_t r0, std::size_t r1) {
+              float lb = -INFINITY;
+              std::uint32_t li = 0;
+              const std::size_t row_bytes = hidden / 2;
+              for (std::size_t r = r0; r < r1; ++r) {
+                const std::uint8_t* pw = data.data() + r * row_bytes;
+                const std::uint16_t* sc = scale.data() + r * ngroups;
+                float val = 0.0F;
+                for (std::size_t g = 0; g < ngroups; ++g) {
+                  const float s = Bf16ToF32(sc[g]);
+                  const std::uint8_t* pg = pw + g * 32;
+                  const float* xg = x + g * kGroup;
+                  float gs = 0.0F;
+                  for (std::size_t d = 0; d < 32; ++d) {
+                    gs += static_cast<float>(int(pg[d] & 0x0FU) - 8) * xg[d];
+                    gs += static_cast<float>(int(pg[d] >> 4U) - 8) * xg[d + 32];
+                  }
+                  val += gs * s;
+                }
+                if (val > lb) {
+                  lb = val;
+                  li = static_cast<std::uint32_t>(r);
+                }
+              }
+              std::lock_guard<std::mutex> lk(mu);
+              if (lb > best_val || (lb == best_val && li < best_idx)) {
+                best_val = lb;
+                best_idx = li;
+              }
+            },
+            512);
+    return best_idx;
+  }
+
+  [[nodiscard]] std::size_t BytesResident() const {
+    return data.size() + scale.size() * sizeof(std::uint16_t);
+  }
+};
+
+
+// Shared per-row symmetric int8 matrix + AVX-512 VNNI dpbusd MatVec helper
+// for small memory-bound CPU decode layers (e.g. Whisper 4L decoder).
+struct HostQ8Mat {
+  std::vector<std::int8_t> w;
+  std::vector<float> scale;
+  std::vector<std::int32_t> row_sum;
+  std::size_t N{0}, K{0};
+  bool ready{false};
+  void Set(const std::vector<float>& f, std::size_t n, std::size_t k) {
+    N = n;
+    K = k;
+    w.resize(n * k);
+    scale.resize(n);
+    row_sum.resize(n);
+    PoolFor(n, [&](std::size_t r0, std::size_t r1) {
+      for (std::size_t r = r0; r < r1; ++r) {
+        const float* sr = f.data() + r * k;
+        std::int8_t* dr = w.data() + r * k;
+        float am = 0.0F;
+        for (std::size_t i = 0; i < k; ++i) am = std::max(am, std::fabs(sr[i]));
+        scale[r] = am > 0.0F ? (am / 127.0F) : 0.0F;
+        const float inv = am > 0.0F ? (127.0F / am) : 0.0F;
+        std::int32_t rsum = 0;
+        for (std::size_t i = 0; i < k; ++i) {
+          const auto q = static_cast<std::int8_t>(
+              std::clamp(static_cast<int>(std::lrintf(sr[i] * inv)), -127, 127));
+          dr[i] = q;
+          rsum += q;
+        }
+        row_sum[r] = rsum;
+      }
+    }, 64);
+    ready = true;
+  }
+};
+
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+__attribute__((target("avx512f,avx512bw,avx512vnni")))
+inline std::int32_t HostQ8DotVnni(const std::uint8_t* xu, const std::int8_t* w,
+                                  std::int32_t zero_corr, std::size_t K) {
+  __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+  std::size_t k = 0;
+  for (; k + 128 <= K; k += 128) {
+    a0 = _mm512_dpbusd_epi32(a0, _mm512_loadu_si512(xu + k),
+                             _mm512_loadu_si512(w + k));
+    a1 = _mm512_dpbusd_epi32(a1, _mm512_loadu_si512(xu + k + 64),
+                             _mm512_loadu_si512(w + k + 64));
+  }
+  for (; k + 64 <= K; k += 64) {
+    a0 = _mm512_dpbusd_epi32(a0, _mm512_loadu_si512(xu + k),
+                             _mm512_loadu_si512(w + k));
+  }
+  std::int32_t acc = _mm512_reduce_add_epi32(_mm512_add_epi32(a0, a1));
+  for (; k < K; ++k) acc += static_cast<std::int32_t>(xu[k]) * static_cast<std::int32_t>(w[k]);
+  return acc - zero_corr;
+}
+#endif
+
+inline void MatVecQ8(const HostQ8Mat& M, const float* x, const float* bias, float* y) {
+  float am = 0.0F;
+  for (std::size_t i = 0; i < M.K; ++i) am = std::max(am, std::fabs(x[i]));
+  if (am == 0.0F) {
+    for (std::size_t n = 0; n < M.N; ++n) y[n] = bias != nullptr ? bias[n] : 0.0F;
+    return;
+  }
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+  static const bool has_vnni = __builtin_cpu_supports("avx512f") &&
+                               __builtin_cpu_supports("avx512bw") &&
+                               __builtin_cpu_supports("avx512vnni") &&
+                               std::getenv("MBUFO_HOSTLMHEAD_NO_VNNI") == nullptr;
+  if (has_vnni) {
+    const float xinv = 127.0F / am;
+    const float unscale = 1.0F / xinv;
+    alignas(64) std::uint8_t xu_buf[8192];
+    std::vector<std::uint8_t> xu_vec;
+    std::uint8_t* xu = xu_buf;
+    if (M.K > sizeof(xu_buf)) {
+      xu_vec.resize(M.K);
+      xu = xu_vec.data();
+    }
+    for (std::size_t i = 0; i < M.K; ++i) {
+      const int q = std::clamp(static_cast<int>(std::lrintf(x[i] * xinv)), -127, 127);
+      xu[i] = static_cast<std::uint8_t>(q + 128);
+    }
+    PoolFor(M.N, [&](std::size_t n0, std::size_t n1) {
+      for (std::size_t n = n0; n < n1; ++n) {
+        const std::int32_t dot =
+            HostQ8DotVnni(xu, M.w.data() + n * M.K, 128 * M.row_sum[n], M.K);
+        y[n] = static_cast<float>(dot) * M.scale[n] * unscale +
+               (bias != nullptr ? bias[n] : 0.0F);
+      }
+    }, 128);
+    return;
+  }
+#endif
+  PoolFor(M.N, [&](std::size_t n0, std::size_t n1) {
+    for (std::size_t n = n0; n < n1; ++n) {
+      const std::int8_t* wr = M.w.data() + n * M.K;
+      float s = 0.0F;
+      for (std::size_t i = 0; i < M.K; ++i) s += x[i] * static_cast<float>(wr[i]);
+      y[n] = s * M.scale[n] + (bias != nullptr ? bias[n] : 0.0F);
+    }
+  }, 128);
+}
 
 // Debug-only: append a normed hidden row to the MBUFO_HEAD_DUMP binary
 // file (records: uint32 tag, uint32 hidden, float[hidden]). No-op unless

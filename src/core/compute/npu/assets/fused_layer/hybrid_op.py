@@ -36,11 +36,18 @@ from hybrid_design import (
 )
 
 
+# in_proj / gate must match the C++ FusedGdnDecodeLayerOp packing exactly:
+#   in_proj = in_proj_pad_ = round_up512(qkv_dim + gate_dim + 2*nvh)
+#     2B: qkv=6144 gate=2048 nvh=16 -> m_in=8224 -> pad 8704
+#     4B: qkv=8192 gate=4096 nvh=32 -> m_in=12352 -> pad 12800
+#   gate = true gate_dim = nvh*vd (out_proj K), NOT model_dim.
+# The previous values (6144/8192, gate=model_dim for 4B) made the device
+# kernel wait for rows that never arrived -> dispatch timeout (DEADLINE_EXCEEDED).
 GEOMS = {
     "2b": dict(hidden=2048, inter=6144, heads=8, kv=2, dh=256,
-               in_proj=6144, gate=2048),
+               in_proj=8704, gate=2048),
     "4b": dict(hidden=2560, inter=9216, heads=16, kv=4, dh=256,
-               in_proj=8192, gate=2560),
+               in_proj=12800, gate=4096),
 }
 
 

@@ -173,7 +173,7 @@ def arg_sizes(g: Qwen3GdnGeometry):
     }
 
 
-def _sequence(g: Qwen3GdnGeometry, phase: int, x_arg, proj_arg, rms_arg, gdn_io_arg):
+def _sequence(g: Qwen3GdnGeometry, phase: int, x_arg, proj_arg, rms_arg, gdn_io_arg, context_len, max_l):
     D = g.model_dim
     weights = weight_layout(g)
 
@@ -255,6 +255,8 @@ def qwen3_gdn_layer(dev, g: Qwen3GdnGeometry, phase: int = 0, *, kernels=None):
             np.ndarray[(sizes["proj"],), _BF16],
             np.ndarray[(sizes["rms"],), _BF16],
             np.ndarray[(sizes["gdn_io"],), _BF16],
+            np.int32,
+            np.int32,
         ],
     )
     workers = []

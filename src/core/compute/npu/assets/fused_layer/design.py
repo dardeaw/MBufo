@@ -127,8 +127,8 @@ ATTN_KV_LOCKS = dict(
 ATTN_QK_LOCKS = dict(k_prod_lock=2, k_cons_lock=3, l_prod_lock=ATTN_HANDSHAKE_LOCK)
 
 RTP_ADDRESSES = {
-    "attn_qk": 0xF000,
-    "attn_kv": 0xF000,
+    "attn_qk": 57344,
+    "attn_kv": 14976,
 }
 
 
@@ -300,7 +300,7 @@ def _sequence(g: Qwen3DecodeGeometry, rtp, x_arg, proj_arg, rms_arg, rope_rms_ar
 
     window = []
     def flush(force=False):
-        limit = 0 if force else 4
+        limit = 0 if force else 2
         while len(window) > limit:
             for task, token in window.pop(0):
                 if token:
@@ -347,8 +347,8 @@ def _sequence(g: Qwen3DecodeGeometry, rtp, x_arg, proj_arg, rms_arg, rope_rms_ar
     flush(force=True)
 
     d2m = _ceil_mul(L, LK) * _as_i32(dk)
-    emit(leg("move_k", kv_arg.op, 0, d2m))
-    emit(leg("move_v", kv_arg.op, v_cache_off, d2m))
+    emit(leg("move_k", kv_arg.op, 0, d2m, pkt=12))
+    emit(leg("move_v", kv_arg.op, v_cache_off, d2m, pkt=12))
 
     for name in ("o", "up_gate", "down"):
         move_weights(weights[name])
@@ -580,15 +580,19 @@ def qwen3_decode_layer(dev, g: Qwen3DecodeGeometry, *, kernels=None):
     amt = t["attn_mem"]
     k_row = NKV * DH
     pair_w = 2 * DH
-    kv_tap = TensorAccessPattern((LK, k_row), 0, [kv_pairs, pair_w // 8, LK, 8], [pair_w, 8, k_row, 1])
+    # FLM two-KV-head orders: k=(k_row//8,16,8)/strides(8,k_row,1),
+    # v=(k_row//8,LK,8)/strides(8,k_row,1). Local multi-pair tap looped pairs
+    # per chunk; FLM order sends whole rows for the kernel's transpose loads.
+    k_tap = TensorAccessPattern((LK, k_row), 0, [k_row // 8, 16, 8], [8, k_row, 1])
+    v_tap = TensorAccessPattern((LK, k_row), 0, [k_row // 8, LK, 8], [8, k_row, 1])
     amt_chans = []
-    for ch, (key, lids) in enumerate((("k", (0, 1)), ("v", (3, 4)))):
+    for ch, (key, lids, tap) in enumerate((("k", (0, 1), k_tap), ("v", (3, 4), v_tap))):
         b0 = Buffer(type=np.ndarray[(LK, k_row), _BF16], name=f"amt_{key}0", tile=amt)
         b1 = Buffer(type=np.ndarray[(LK, k_row), _BF16], name=f"amt_{key}1", tile=amt)
         prod, cons = ctx.add_locks(amt, [(lids[0], 2), (lids[1], 0)])
         amt_chans += [
             DmaChannel(DMAChannelDir.S2MM, ch, ping_pong(b0, b1, prod, cons)),
-            DmaChannel(DMAChannelDir.MM2S, ch, ping_pong(b0, b1, cons, prod, tap=kv_tap)),
+            DmaChannel(DMAChannelDir.MM2S, ch, ping_pong(b0, b1, cons, prod, tap=tap)),
         ]
     rt.add_tile_dma(TileDma(amt, amt_chans))
 
@@ -623,8 +627,8 @@ def qwen3_decode_layer(dev, g: Qwen3DecodeGeometry, *, kernels=None):
     _connect(rt, kv_t, 0, proj_x, 3, pkt_id=_X_FROM_ATTN)
     _connect(rt, glu_t, 0, proj_x, 3, pkt_id=_X_FROM_GLU)
 
-    _connect(rt, kv_shim, 0, amt, 0, shim_symbol="move_k")
-    _connect(rt, kv_shim, 1, amt, 1, shim_symbol="move_v")
+    _connect(rt, kv_shim, 0, amt, 0, pkt_id=12, shim_symbol="move_k")
+    _connect(rt, kv_shim, 1, amt, 1, pkt_id=12, shim_symbol="move_v")
     _connect(rt, amt, 0, qk_t, 1)
     _connect(rt, amt, 1, kv_t, 1)
 

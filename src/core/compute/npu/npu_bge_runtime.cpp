@@ -10,7 +10,7 @@
 #include "src/core/compute/gelu/gelu.hpp"
 #include "src/core/compute/layernorm/layernorm.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
-#include "src/core/compute/npu/npu_pooling.hpp"
+#include "src/core/compute/npu/npu_host_bf16.hpp"
 
 namespace mbufo::core::npu {
 namespace {
@@ -46,9 +46,7 @@ void PackChunkBf16(const float* src, std::size_t valid_rows,
   for (std::size_t r = 0; r < valid_rows; ++r) {
     const float* s = src + r * src_stride + src_col_offset;
     std::uint16_t* d = dst + r * K;
-    for (std::size_t c = 0; c < K; ++c) {
-      d[c] = FloatToBf16Rne(s[c]);
-    }
+    PackBf16Row(s, d, K);
   }
   dst_bo.flush();
 }
@@ -62,9 +60,7 @@ void UnpackChunkAddBias(hrx::ext::bo& src_bo, std::size_t valid_rows,
   for (std::size_t r = 0; r < valid_rows; ++r) {
     const std::uint16_t* s = src + r * N;
     float* d = dst + r * dst_stride;
-    for (std::size_t c = 0; c < N; ++c) {
-      d[c] = Bf16BitsToFloat(s[c]) + (bias != nullptr ? bias[c] : 0.0F);
-    }
+    UnpackBf16AddBiasRow(s, bias, d, N);
   }
 }
 

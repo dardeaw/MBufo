@@ -123,6 +123,7 @@ tests/quality/compsec.json
 
 # Internal handoff/backlog notes: kept locally, never pushed
 docs/NPU_*.md
+!docs/NPU_HETEROGENEOUS_PLAYBOOK.md
 docs/HALOGEN_*.md
 
 # Production-host local files: never commit these. Run configs carry the

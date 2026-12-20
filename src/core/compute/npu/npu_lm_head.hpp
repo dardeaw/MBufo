@@ -3,6 +3,9 @@
 // Uses stock AIE2P IRON LMHead xclbin+insts (<= 3 BOs: y_out, w_q4nx, [x, gamma]).
 
 #include <algorithm>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -20,6 +23,50 @@
 
 namespace mbufo::core::npu {
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx512f"))) inline std::uint32_t ArgmaxBf16Avx512(
+    const std::uint16_t* y, std::size_t n) {
+  std::size_t i = 0;
+  std::uint32_t best_idx = 0;
+  float best_val = -1e38F;
+  if (n >= 16u) {
+    __m512 vmax = _mm512_set1_ps(-1e38F);
+    __m512i vidx = _mm512_setzero_si512();
+    const __m512i vstep = _mm512_set1_epi32(16);
+    __m512i vcur = _mm512_set_epi32(15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+    for (; i + 16u <= n; i += 16u) {
+      __m256i vh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + i));
+      __m512i vi = _mm512_slli_epi32(_mm512_cvtepu16_epi32(vh), 16);
+      __m512 vf = _mm512_castsi512_ps(vi);
+      __mmask16 m = _mm512_cmp_ps_mask(vf, vmax, _CMP_GT_OQ);
+      vmax = _mm512_mask_mov_ps(vmax, m, vf);
+      vidx = _mm512_mask_mov_epi32(vidx, m, vcur);
+      vcur = _mm512_add_epi32(vcur, vstep);
+    }
+    alignas(64) float fbuf[16];
+    alignas(64) std::uint32_t ibuf[16];
+    _mm512_store_ps(fbuf, vmax);
+    _mm512_store_si512(ibuf, vidx);
+    for (int k = 0; k < 16; ++k) {
+      if (fbuf[k] > best_val || (fbuf[k] == best_val && ibuf[k] < best_idx)) {
+        best_val = fbuf[k];
+        best_idx = ibuf[k];
+      }
+    }
+  }
+  for (; i < n; ++i) {
+    std::uint32_t u = static_cast<std::uint32_t>(y[i]) << 16;
+    float v;
+    std::memcpy(&v, &u, sizeof(float));
+    if (v > best_val) {
+      best_val = v;
+      best_idx = static_cast<std::uint32_t>(i);
+    }
+  }
+  return best_idx;
+}
+#endif
+
 class NpuLmHeadOp {
  public:
   [[nodiscard]] static std::string DefaultKernelsDir() {
@@ -27,7 +74,7 @@ class NpuLmHeadOp {
       if (env[0] != '\0') return std::string(env);
     }
 #if defined(_WIN32)
-    return "C:/mbufo-models/npu-kernels/quant_gemm";
+    return "C:/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
 #else
     return "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
 #endif
@@ -142,15 +189,21 @@ class NpuLmHeadOp {
                              double* npu_ms = nullptr,
                              std::string* error = nullptr) {
     if (!RunRaw(hidden, npu_ms, error)) return false;
-    std::memcpy(y_host_.data(), y_bo_->map<const std::uint16_t*>(),
-                vocab_ * sizeof(std::uint16_t));
+    const auto* y_ptr = y_bo_->map<const std::uint16_t*>();
     std::uint32_t best_idx = 0;
-    float best_val = fused_detail::Bf16ToF32(y_host_[0]);
-    for (std::size_t i = 1; i < vocab_; ++i) {
-      const float v = fused_detail::Bf16ToF32(y_host_[i]);
-      if (v > best_val) {
-        best_val = v;
-        best_idx = static_cast<std::uint32_t>(i);
+#if defined(__x86_64__) || defined(_M_X64)
+    if (__builtin_cpu_supports("avx512f")) {
+      best_idx = ArgmaxBf16Avx512(y_ptr, vocab_);
+    } else
+#endif
+    {
+      float best_val = fused_detail::Bf16ToF32(y_ptr[0]);
+      for (std::size_t i = 1; i < vocab_; ++i) {
+        const float v = fused_detail::Bf16ToF32(y_ptr[i]);
+        if (v > best_val) {
+          best_val = v;
+          best_idx = static_cast<std::uint32_t>(i);
+        }
       }
     }
     if (top1_out != nullptr) *top1_out = best_idx;
@@ -235,12 +288,8 @@ class NpuLmHeadOp {
                           std::size_t vocab_pad, std::uint8_t* dst) {
     const std::size_t rounds = vocab_pad / 1024u;
     const std::size_t k_blocks = dim / 256u;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
-#endif
-    for (std::ptrdiff_t rnd_s = 0; rnd_s < static_cast<std::ptrdiff_t>(rounds);
-         ++rnd_s) {
-      const std::size_t rnd = static_cast<std::size_t>(rnd_s);
+    PoolFor(rounds, [&](std::size_t r0, std::size_t r1) {
+      for (std::size_t rnd = r0; rnd < r1; ++rnd) {
       for (std::size_t col = 0; col < 8u; ++col) {
         for (std::size_t kb = 0; kb < k_blocks; ++kb) {
           const std::size_t k0 = kb * 256u;
@@ -301,7 +350,8 @@ class NpuLmHeadOp {
           }
         }
       }
-    }
+      }
+    }, 1);
   }
 
   bool prepared_ = false;

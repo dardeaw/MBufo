@@ -233,7 +233,7 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 
 ## 性能基准（gfx1151 Strix Halo）
 
-对外口径与模式声明：[docs/PUBLIC_CLAIMS.md](docs/PUBLIC_CLAIMS.md)（`Qwen4-35B-A3B` 目前为 **实验性 / experimental** 状态）。
+性能基准总览与各模型实测：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)（`Qwen4-35B-A3B` 目前为 **实验性 / experimental** 状态）。
 
 测试条件（本版本重新测量，经 HTTP 服务）：冷启动 KV（每请求独立 Prompt）、关闭思考模式、F16 KV、单会话 `-j 1`、上下文 262,144。27B 采用 DFlash2 投机解码，Flash-Next 采用 MTP 投机解码。Prefill 为服务端回报的提示处理速率；Decode 为 128 至 256 token 生成三次的中位数，会随草稿接受率波动。
 

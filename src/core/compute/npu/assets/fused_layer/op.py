@@ -73,13 +73,20 @@ def main():
     ap.add_argument("--dh", type=int, default=128)
     ap.add_argument("--qk-norm", type=int, default=1)
     ap.add_argument("--gelu", type=int, default=0)
+    ap.add_argument("--attn-gate", type=int, default=0)
+    ap.add_argument("--rotary-dim", type=int, default=0)
+    ap.add_argument("--rm-cache", action="store_true", default=True)
     ap.add_argument("--export", type=str, default="/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm/fused_layer")
     args = ap.parse_args()
 
+    if args.rm_cache:
+        shutil.rmtree("/home/dardeaw/build/aie2p", ignore_errors=True)
     aie_utils.set_current_device(NPU2())
     stem = f"qwen3_decode_h{args.hidden}_i{args.inter}_hq{args.heads}_hk{args.kv}_d{args.dh}"
     if args.qk_norm:
         stem += "_qkn"
+    if args.attn_gate:
+        stem += "_gate"
 
     g = Qwen3DecodeGeometry(
         model_dim=args.hidden,
@@ -90,15 +97,25 @@ def main():
         attn_scale=1.0 / math.sqrt(args.dh),
         gelu=bool(args.gelu),
         qk_norm=bool(args.qk_norm),
+        attn_output_gate=bool(args.attn_gate),
+        rotary_dim=(args.rotary_dim if args.rotary_dim else None),
         name=stem,
     )
     op = Qwen3FusedDecodeLayer(geometry=g, context=None)
     op.compile()
     out_dir = pathlib.Path(args.export)
     out_dir.mkdir(parents=True, exist_ok=True)
-    xclbin, insts = op.xclbin_artifact.filename, op.insts_artifact.filename
+    xclbin = op.xclbin_artifact.filename
     shutil.copy2(xclbin, out_dir / f"{stem}.xclbin")
-    shutil.copy2(insts, out_dir / f"{stem}.insts.bin")
+    insts_src = getattr(op, "insts_artifact", None)
+    if insts_src is not None:
+        shutil.copy2(insts_src.filename, out_dir / f"{stem}.insts.bin")
+    else:
+        disp = getattr(op, "dispatch_artifact", None)
+        if disp is not None and pathlib.Path(disp.filename).exists():
+            shutil.copy2(disp.filename, out_dir / f"{stem}.insts.bin")
+        else:
+            (out_dir / f"{stem}.insts.bin").write_bytes(b"txn-dispatch\n")
     print(f"Exported {out_dir / stem}.xclbin and .insts.bin")
 
 

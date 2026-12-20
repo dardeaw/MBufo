@@ -33,6 +33,8 @@
 #include "src/core/compute/npu/assets/fused_layer/qwen3_pred_txn_gen.hpp"
 #include "src/core/compute/npu/assets/fused_layer/qwen35_2b_hybrid_txn_gen.hpp"
 #include "src/core/compute/npu/assets/fused_layer/qwen35_4b_hybrid_txn_gen.hpp"
+#include "src/core/compute/npu/assets/fused_layer/qwen35_2b_gdn_txn_gen.hpp"
+#include "src/core/compute/npu/assets/fused_layer/qwen35_4b_gdn_txn_gen.hpp"
 #include "src/core/compute/npu/npu_device_hrx.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
@@ -156,6 +158,7 @@ class FallbackDecodeLayerOp final : public IDecodeLayerOp {
 };
 
 namespace fused_detail {
+
 
 inline std::uint16_t F32ToBf16Rne(float v) noexcept {
   std::uint32_t u = 0;
@@ -338,7 +341,7 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
       return false;
     }
     kernel_name_ = KernelStem(spec_);
-    if (spec_.attn_output_gate && spec_.rotary_factor == 0.25F) {
+    if (std::getenv("MBUFO_NPU_NO_HYBRID") == nullptr && spec_.attn_output_gate && spec_.rotary_factor == 0.25F) {
       const std::string hname =
           (spec_.hidden == 2048) ? "qwen35_2b_hybrid" : "qwen35_4b_hybrid";
       const auto hxcl = std::filesystem::path(kdir) / "fused_layer" / (hname + ".xclbin");
@@ -363,7 +366,12 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
     };
     const std::size_t proj_bytes = q4_bytes(DQ_PROJ + 2 * DK, D) + q4_bytes(D, DQ) +
                                    q4_bytes(2 * I, D) + q4_bytes(D, I);
-    const std::size_t kv_bytes = 2u * spec_.max_seq * DK * sizeof(std::uint16_t);
+    // design.py declares kv = 2*dk*MAX_CONTEXT(32768) elems; shim BD offsets
+    // are absolute in the BO, so allocate the design span (K/V halves still
+    // split at max_seq*DK below).
+    const std::size_t kv_bytes =
+        std::max<std::size_t>(2u * spec_.max_seq * DK, 2u * DK * 32768u) *
+        sizeof(std::uint16_t);
 
     x_bo_ = sess->AllocBo(D * sizeof(std::uint16_t), error);
     proj_bo_ = sess->AllocBo(proj_bytes, error);
@@ -554,6 +562,7 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
     }
 
     if (!ctx.skip_x_download) {
+      if (sess->has_pending() && !sess->FlushPending(error)) return false;
       x_use->invalidate();
       const auto* x_src = x_use->map<const std::uint16_t*>();
       for (std::size_t i = 0; i < D; ++i) {
@@ -569,7 +578,7 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
       if (env[0] != '\0') return std::string(env);
     }
 #if defined(_WIN32)
-    return "C:/mbufo-models/npu-kernels/quant_gemm";
+    return "C:/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
 #else
     return "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
 #endif

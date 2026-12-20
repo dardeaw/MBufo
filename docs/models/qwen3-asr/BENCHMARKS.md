@@ -1,60 +1,35 @@
-# Qwen3-ASR benchmarks
+# Qwen3-ASR 1.7B benchmarks (NPU)
 
-2026-09-21, Linux gfx1151, BF16, Nix production binary `ce73ab914d06`
-(SHA-256 prefix). Resident model; one warmup and three timed requests.
-RTF = request time / input duration, lower is better.
+Active execution path is **XDNA2 NPU + CPU heterogeneous** (`mbufo serve asr` / `/v1/audio/transcriptions`, Q8 `HostLmHead` enabled by default). Historical pre-fork GPU BF16 Nix measurements (2026-09-21, `985.67 ms` on 15.05 s audio) are superseded and remain in Git history; see [QUALITY.md](QUALITY.md) for the independent PyTorch oracle checks.
 
-Warm-file-cache CLI model setup: **0.37 s**. Cold HTTP readiness after dependency
-removal: **TODO**. The decoder excludes the audio tower's weights, saving
-**606 MiB** of device storage; the complete 49-token transcript still passes.
+## `.55` Strix Halo (Linux, XDNA2, Phase 1–5, 2026-12-20)
 
-## Single request
+Warm `jfk.wav` (11 s English clip, 26 output tokens), `build/linux-npu` (`2e3d41b7c` + Phase 1/3/VNNI patches):
 
-15.05125-second English recording, 49 greedy output tokens matching the official
-reference. Timings include audio decoding, features, encoder and text generation;
-model loading is excluded.
+| Metric | MBufo (Q8 `HostLmHead` + `PoolFor`) | FP32 head baseline | FLM v1.0.16 | Notes |
+| --- | ---: | ---: | --- | --- |
+| Total (warm) | **1,176 ms** | 1,449 ms | N/A (no Qwen3-ASR) | Earlier 1st-pass Q8 was `1,234 ms`; Whisper reference `1,170 ms` |
+| Encoder | 216 ms | — | — | NPU |
+| Prefill | 222 ms | — | — | NPU |
+| Decode (26 tok) | 654 ms | — | — | — |
+| LM head (26 tok) | **76 ms** (`2.92 ms/tok`) | 291 ms | — | **3.78x faster** vs FP32 head |
+| RSS | **7,098 MiB** | 7,989 MiB | — | **−891 MiB** after releasing tied FP32 head weights |
 
-| Metric | Result |
-| --- | ---: |
-| Median request | 985.67 ms |
-| RTF | 0.0655 |
-| Audio seconds per wall second | 15.27 |
-| Audio encoder | 33.25 ms |
-| Text prefill and generation | 944.25 ms |
+## Windows (Krackan XDNA2, `:8741` `windows-hip` build, 2026-12-19–20)
 
-Stage medians are measured separately; do not sum them into another headline.
-Native convolutions remove MIOpen and improve the encoder by 8.2% in the matched
-control. Complete-request latency remains about 0.99 s because text generation
-dominates; no substantial whole-model gain is claimed.
-See [quality](QUALITY.md) and the
-[measurement record](artifacts/native-convolution.json).
+Warm `jfk.wav` (11 s, 26 output tokens), no `fused_layer/*.xclbin` synced yet:
 
-## Concurrent HTTP
+| Run | Total (warm) | LM head (26 tok) | Notes |
+| --- | ---: | ---: | --- |
+| 1T baseline (no OpenMP) | 11,092 ms | 2,496 ms | Pre-`033196ce` |
+| 8T `PoolFor` + Q8 head (`033196ce`) | **6,575 ms** | **222 ms** (`8.5 ms/tok`) | **1.69x total / 11.24x head**; FP32 head `575 ms` |
+| Admin servable (`qwen3-asr-1.7b-npu`) | **12.84 s** (Q8) | — | FP32 `13.13 s`, OLD `HeadLogits` `14.21 s`; identical text |
 
-| C | Current latency / throughput |
-| ---: | --- |
-| 1 | See the resident control above; HTTP adds transport overhead. |
-| 2 / 4 / 6 / 8 | TODO: refresh after chunk-level admission changes. |
+## Correctness
 
-GPU work remains serialized between chunks. CPU frontend preparation can overlap
-for two requests, and long recordings yield device admission between chunks.
-File SSE and committed Realtime utterances preserve buffered transcript output.
-
-## Profile and reproduction
-
-The final warm request in the separate profile has 13,253 dispatches,
-1,275.19 ms of GPU work and a 1,308.67 ms kernel span: **97.4% GPU-busy**.
-It contains three native convolution launches; no im2col tensor or MIOpen
-launch loop remains. Text and library projections dominate. Profiling overhead
-is excluded from the timing table; the measured unprofiled request is 985.67 ms.
-
-```sh
-nix build
-nix develop -c python3 src/models/qwen3_asr/tools/benchmark.py \
-  --model "$MODEL" --audio speech.wav --warmup 1 --repeat 3
-```
-
-The benchmark uses the CLI's decoded sample count and supports float WAV.
-Record fixture/model/binary identities. Profile separately with
-`tools/prof/prof.py --stages qwen-asr`; raw traces stay outside Git.
-Long-form corpus accuracy and current concurrent throughput remain **TODO**.
+| Check | Result |
+| --- | --- |
+| `.55` `jfk.wav` transcript (Q8 vs FP32 head) | Exact verbatim match |
+| Windows `jfk.wav` transcript (Q8 / FP32 / OLD) | Exact verbatim match |
+| Windows encoder NPU vs host-ref | Cosine **0.99969**; mel/embed/prompt IDs verified byte-exact vs Python |
+| Pre-fork GPU BF16 reference (2026-09-21) | 49/49 greedy token IDs vs official PyTorch; see [QUALITY.md](QUALITY.md) |

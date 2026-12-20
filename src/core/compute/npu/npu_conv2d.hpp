@@ -154,7 +154,7 @@ struct Conv2dGeom {
     const std::size_t m = std::min(tile_px, G - p0);
     const auto ta = now();
     a.resize(m * cw.kp);
-    ParFor(m, [&](std::size_t b, std::size_t e) {
+    PoolFor(m, [&](std::size_t b, std::size_t e) {
       for (std::size_t i = b; i < e; ++i) {
         float* row = a.data() + i * cw.kp;
         std::memset(row, 0, cw.kp * sizeof(float));
@@ -195,7 +195,7 @@ struct Conv2dGeom {
       return false;
     t_gm += ms(tg);
     const auto tu = now();
-    ParFor(m, [&](std::size_t b, std::size_t e) {
+    PoolFor(m, [&](std::size_t b, std::size_t e) {
       for (std::size_t i = b; i < e; ++i)
         for (std::size_t j = 0; j < g; ++j) {
           const std::size_t local = (p0 + i) * g + j;
@@ -266,14 +266,14 @@ struct Conv2dGeom {
                                     std::size_t tile_px = 16384) {
   const std::size_t HW = H * W;
   std::vector<float> xn(HW * cw.cin), yn(HW * cw.cout);
-  ParFor(HW, [&](std::size_t b, std::size_t e) {
+  PoolFor(HW, [&](std::size_t b, std::size_t e) {
     for (std::size_t p = b; p < e; ++p)
       for (std::size_t ci = 0; ci < cw.cin; ++ci)
         xn[p * cw.cin + ci] = x[ci * HW + p];
   });
   if (!RunConv2dNhwc(eng, cw, xn.data(), H, W, yn.data(), npu_ms, err, tile_px))
     return false;
-  ParFor(HW, [&](std::size_t b, std::size_t e) {
+  PoolFor(HW, [&](std::size_t b, std::size_t e) {
     for (std::size_t p = b; p < e; ++p)
       for (std::size_t co = 0; co < cw.cout; ++co)
         y[co * HW + p] = yn[p * cw.cout + co];

@@ -11,7 +11,7 @@
 #include "src/core/compute/npu/npu_host_act.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
-#include "src/core/compute/npu/npu_pooling.hpp"
+#include "src/core/compute/npu/npu_host_bf16.hpp"
 
 namespace mbufo::core::npu {
 namespace {
@@ -31,9 +31,7 @@ bool ReadTensorBf16(const core::GgufReader& reader, const std::string& name,
   }
   if (t->type == core::GgmlType::kF32) {
     const auto* src = static_cast<const float*>(t->data);
-    for (std::size_t i = 0; i < expected_elems; ++i) {
-      (*out)[i] = FloatToBf16Rne(src[i]);
-    }
+    PackBf16Row(src, out->data(), expected_elems);
     return true;
   }
   if (error != nullptr) *error = "unsupported tensor type for BF16: " + name;
@@ -55,9 +53,7 @@ bool ReadTensorF32(const core::GgufReader& reader, const std::string& name,
   }
   if (t->type == core::GgmlType::kBF16) {
     const auto* src = static_cast<const std::uint16_t*>(t->data);
-    for (std::size_t i = 0; i < expected_elems; ++i) {
-      (*out)[i] = Bf16BitsToFloat(src[i]);
-    }
+    UnpackBf16Row(src, out->data(), expected_elems);
     return true;
   }
   if (error != nullptr) *error = "unsupported tensor type for F32: " + name;

@@ -71,10 +71,7 @@ HrxSession::HrxSession(hrx::device dev, int index)
       index_(index) {
   const char* m = std::getenv("MBUFO_NPU_MACRO");
   const char* mf = std::getenv("MBUFO_NPU_MACRO_FFN");
-  // Macro streams merge consecutive same-xclbin dispatches into one firmware
-  // submission (FLM-style whole-sequence issue). On by default; set
-  // MBUFO_NPU_MACRO=0 to fall back to per-step recording.
-  macro_on_ = !((m != nullptr && m[0] == '0') || (mf != nullptr && mf[0] == '0'));
+  macro_on_ = (m != nullptr && m[0] == '1') || (mf != nullptr && mf[0] == '1');
   if (const char* tr = std::getenv("MBUFO_NPU_MACRO_TRACE")) macro_trace_ = tr[0] == '1';
   if (const char* sl = std::getenv("MBUFO_NPU_MACRO_SLOTS"))
     macro_slots_ = std::max<std::size_t>(4, static_cast<std::size_t>(std::atoi(sl)));
@@ -375,6 +372,7 @@ bool HrxSession::FlushPending(std::string* error) {
         hrx::hrx_mark_dispatched(r.binds_);
   }
   pending_.clear();
+  pending_xclbin_.clear();
   bo_seen_.clear();
   unflushed_ = 0;
   ++chain_stats_.chains;
@@ -404,6 +402,30 @@ bool HrxSession::Kick(std::string* error) {
 bool HrxSession::RunKernelSync(const std::string& name,
                                const std::vector<const hrx::bo*>& bindings,
                                std::string* error) {
+  static const bool defer_sync =
+      std::getenv("MBUFO_NPU_NO_DEFER_SYNC") == nullptr;
+  if (defer_ok_ && defer_sync) {
+    // Never mix two different xclbins in one deferred stream batch (AMDXDNA KMQ hangs).
+    const auto src_it = iron_src_.find(name);
+    const std::string& xcl = (src_it != iron_src_.end()) ? src_it->second.xclbin : name;
+    if (!pending_.empty() && !pending_xclbin_.empty() && pending_xclbin_ != xcl) {
+      if (!FlushPending(error))
+        return false;
+    }
+    pending_xclbin_ = xcl;
+    // Deferred: record only. Caller must FlushPending before any host read
+    // of a BO these dispatches touch (GDN mid-step reads enforce this).
+    if (!RecordRun(name,
+                   [&] {
+                     std::vector<hrx_buffer_ref_t> b;
+                     for (const hrx::bo* p : bindings)
+                       if (p != nullptr) b.push_back({p->handle(), p->bind_offset_, p->size()});
+                     return b;
+                   }(),
+                   error))
+      return false;
+    return true;
+  }
   if (!FlushPending(error))
     return false;
   auto it = iron_kernels_.find(name);

@@ -572,7 +572,7 @@ public:
     const float* x = a->host.data();
     const std::size_t n = y.size();
     const OpKind k = kind_;
-    ParFor(
+    PoolFor(
         n,
         [&](std::size_t b, std::size_t en) {
           for (std::size_t i = b; i < en; ++i) {
@@ -646,7 +646,7 @@ public:
     const float* sh = weights_[1].data;
     std::vector<float> y(a->host.size());
     const float* x = a->host.data();
-    ParFor(
+    PoolFor(
         a->rows,
         [&](std::size_t b, std::size_t en) {
           for (std::size_t r = b; r < en; ++r)
@@ -714,7 +714,7 @@ public:
     const std::size_t C = a->cols;
     std::vector<float> y(oh_ * ow_ * C);
     const float* x = a->host.data();
-    ParFor(
+    PoolFor(
         oh_,
         [&](std::size_t b, std::size_t en) {
           for (std::size_t oy = b; oy < en; ++oy)

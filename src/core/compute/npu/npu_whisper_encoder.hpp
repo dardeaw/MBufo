@@ -134,7 +134,7 @@ public:
                                kLayers = 32, kMel = 128, kFramesIn = 3000,
                                kTokens = 1500;
   struct Prof {
-    double conv_ms{0}, gemm_ms{0}, flash_ms{0}, ln_ms{0}, act_ms{0}, total_ms{0}, att_prep_ms{0}, att_call_ms{0}, att_post_ms{0};
+    double conv_ms{0}, gemm_ms{0}, gemm_npu_ms{0}, flash_ms{0}, ln_ms{0}, act_ms{0}, total_ms{0}, att_prep_ms{0}, att_call_ms{0}, att_post_ms{0};
   } prof;
 
   GgmlWhisperFile* file() { return &file_; }
@@ -142,11 +142,14 @@ public:
     eng_ = eng;
     if (!file_.Open(path, err)) return false;
     std::vector<float> w;
+    static const bool enc_q4 = std::getenv("MBUFO_WHISPER_ENC_Q4") != nullptr &&
+                               std::getenv("MBUFO_WHISPER_ENC_Q4")[0] != '0';
+    const NpuQuantMode lin_mode = enc_q4 ? NpuQuantMode::kQ4Q4nx : NpuQuantMode::kQ8Bfp16;
     auto pack = [&](const std::string& n, std::size_t N, std::size_t K,
                     QuantWeightMatrix* out) {
       if (!file_.Read(n, N * K, &w, err)) return false;
-      graph::RoundBfp16Ebs8NK(w.data(), N, K);
-      return eng_->PackMatrixNK(w.data(), N, K, NpuQuantMode::kQ8Bfp16, true, out,
+      if (lin_mode == NpuQuantMode::kQ8Bfp16) graph::RoundBfp16Ebs8NK(w.data(), N, K);
+      return eng_->PackMatrixNK(w.data(), N, K, lin_mode, true, out,
                                 err, true);
     };
     auto vec = [&](const std::string& n, std::size_t c, std::vector<float>* o) {
@@ -185,14 +188,26 @@ public:
     for (std::size_t l = 0; l < kLayers; ++l) {
       const std::string p = "encoder.blocks." + std::to_string(l) + ".";
       Layer& L = layers_[l];
-      if (!pack(p + "attn.query.weight", kD, kD, &L.q) ||
-          !pack(p + "attn.key.weight", kD, kD, &L.k) ||
-          !pack(p + "attn.value.weight", kD, kD, &L.v) ||
-          !pack(p + "attn.out.weight", kD, kD, &L.o) ||
+      {
+        std::vector<float> wq, wk, wv;
+        if (!file_.Read(p + "attn.query.weight", kD * kD, &wq, err) ||
+            !file_.Read(p + "attn.key.weight", kD * kD, &wk, err) ||
+            !file_.Read(p + "attn.value.weight", kD * kD, &wv, err))
+          return false;
+        w.resize(3 * kD * kD);
+        std::memcpy(w.data(), wq.data(), kD * kD * sizeof(float));
+        std::memcpy(w.data() + kD * kD, wk.data(), kD * kD * sizeof(float));
+        std::memcpy(w.data() + 2 * kD * kD, wv.data(), kD * kD * sizeof(float));
+        if (lin_mode == NpuQuantMode::kQ8Bfp16) graph::RoundBfp16Ebs8NK(w.data(), 3 * kD, kD);
+        if (!eng_->PackMatrixNK(w.data(), 3 * kD, kD, lin_mode, true, &L.qkv, err, true))
+          return false;
+      }
+      std::vector<float> bq_tmp, bv_tmp;
+      if (!pack(p + "attn.out.weight", kD, kD, &L.o) ||
           !pack(p + "mlp.0.weight", kFf, kD, &L.f1) ||
           !pack(p + "mlp.2.weight", kD, kFf, &L.f2) ||
-          !vec(p + "attn.query.bias", kD, &L.bq) ||
-          !vec(p + "attn.value.bias", kD, &L.bv) ||
+          !vec(p + "attn.query.bias", kD, &bq_tmp) ||
+          !vec(p + "attn.value.bias", kD, &bv_tmp) ||
           !vec(p + "attn.out.bias", kD, &L.bo) ||
           !vec(p + "mlp.0.bias", kFf, &L.b1) ||
           !vec(p + "mlp.2.bias", kD, &L.b2) ||
@@ -200,6 +215,9 @@ public:
           !vec(p + "attn_ln.bias", kD, &L.ab) ||
           !vec(p + "mlp_ln.weight", kD, &L.mw) || !vec(p + "mlp_ln.bias", kD, &L.mb))
         return false;
+      L.bqkv.assign(3 * kD, 0.0F);
+      std::memcpy(L.bqkv.data(), bq_tmp.data(), kD * sizeof(float));
+      std::memcpy(L.bqkv.data() + 2 * kD, bv_tmp.data(), kD * sizeof(float));
     }
     return true;
   }
@@ -259,6 +277,7 @@ public:
     std::fill(qp.begin(), qp.end(), 0.0F);
     std::fill(kp.begin(), kp.end(), 0.0F);
     std::fill(vp.begin(), vp.end(), 0.0F);
+    std::vector<float> qkv(kTokens * 3 * kD);
     q.resize(kTokens * kD); k.resize(kTokens * kD); v.resize(kTokens * kD);
     o.resize(kTokens * kD); f1.resize(kTokens * kFf); f2.resize(kTokens * kD);
     auto gemm = [&](const std::vector<float>& A, const QuantWeightMatrix& W,
@@ -267,6 +286,7 @@ public:
       const bool ok = eng_->Gemm(A.data(), kTokens, W, C->data(),
                                  bias.empty() ? nullptr : bias.data(), &g, err);
       prof.gemm_ms += ms(t);
+      prof.gemm_npu_ms += g; g = 0;
       return ok;
     };
     const std::vector<float> none;
@@ -275,12 +295,36 @@ public:
       auto t = Clock::now();
       LayerNorm(x, L.aw, L.ab, &h);
       prof.ln_ms += ms(t);
-      if (!gemm(h, L.q, L.bq, &q) || !gemm(h, L.k, none, &k) ||
-          !gemm(h, L.v, L.bv, &v))
+      if (!gemm(h, L.qkv, L.bqkv, &qkv))
         return false;
       t = Clock::now();
       bool done = false;
       if (!host_attn) {
+        static const bool force_d128 = std::getenv("MBUFO_WHISPER_D128_ATTN") != nullptr;
+        if (!force_d128 && eng_->FlashAttentionD64Supports(kTokens, kHeads)) {
+          std::string fe64;
+          const auto tp1 = Clock::now();
+          if (eng_->FlashAttentionD64(qkv.data(), qkv.data() + kD, qkv.data() + 2 * kD,
+                                      kTokens, kHeads, ctx.data(), &fe64, 3 * kD)) {
+            prof.att_call_ms += ms(tp1);
+            done = true;
+          } else if (l == 0) {
+            std::fprintf(stderr, "[whisper] flash d64 unavailable (%s), fallback d128\n",
+                         fe64.c_str());
+          }
+        }
+      }
+      if (!done) {
+        PoolFor(kTokens, [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            const float* src = qkv.data() + r * 3 * kD;
+            std::memcpy(q.data() + r * kD, src, kD * sizeof(float));
+            std::memcpy(k.data() + r * kD, src + kD, kD * sizeof(float));
+            std::memcpy(v.data() + r * kD, src + 2 * kD, kD * sizeof(float));
+          }
+        }, 64);
+      }
+      if (!host_attn && !done) {
         const auto tp0 = Clock::now();
         const float qs = 1.41421356F;  // kernel scale is 1/sqrt(128), want 1/sqrt(64)
         PoolFor(kTokens, [&](std::size_t b, std::size_t e) {
@@ -324,10 +368,7 @@ public:
       prof.flash_ms += ms(t);
       if (!gemm(ctx, L.o, L.bo, &o)) return false;
       t = Clock::now();
-      PoolFor(x.size(), [&](std::size_t b, std::size_t e) {
-        for (std::size_t i = b; i < e; ++i) x[i] += o[i];
-      }, 16384);
-      LayerNorm(x, L.mw, L.mb, &h);
+      ResidLayerNorm(&x, o, L.mw, L.mb, &h);
       prof.ln_ms += ms(t);
       if (!gemm(h, L.f1, L.b1, &f1)) return false;
       t = Clock::now();
@@ -338,20 +379,21 @@ public:
       const auto t2 = Clock::now();
       if (!eng_->Gemm(f1.data(), kTokens, L.f2, f2.data(), L.b2.data(), &g, err))
         return false;
-      prof.gemm_ms += ms(t2);
+      prof.gemm_ms += ms(t2); prof.gemm_npu_ms += g; g = 0;
       PoolFor(x.size(), [&](std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i) x[i] += f2[i];
       }, 16384);
     }
     LayerNorm(x, lnp_w_, lnp_b_, out);
+    if (std::getenv("MBUFO_WHISPER_PROF")) std::fprintf(stderr, "[wh-enc-gemm] wall=%.1f npu=%.1f host=%.1f (%.0f%% host)\n", prof.gemm_ms, prof.gemm_npu_ms, prof.gemm_ms - prof.gemm_npu_ms, prof.gemm_ms > 0 ? 100.0 * (prof.gemm_ms - prof.gemm_npu_ms) / prof.gemm_ms : 0.0);
     prof.total_ms = ms(t_all);
     return true;
   }
 
 private:
   struct Layer {
-    QuantWeightMatrix q, k, v, o, f1, f2;
-    std::vector<float> bq, bv, bo, b1, b2, aw, ab, mw, mb;
+    QuantWeightMatrix qkv, o, f1, f2;
+    std::vector<float> bqkv, bo, b1, b2, aw, ab, mw, mb;
   };
   static void LayerNorm(const std::vector<float>& x, const std::vector<float>& w,
                         const std::vector<float>& b, std::vector<float>* y) {
@@ -359,13 +401,38 @@ private:
     PoolFor(kTokens, [&](std::size_t r0, std::size_t r1) {
       for (std::size_t r = r0; r < r1; ++r) {
         const float* p = x.data() + r * kD;
-        double s = 0, ss = 0;
-        for (std::size_t i = 0; i < kD; ++i) { s += p[i]; ss += double(p[i]) * p[i]; }
-        const double mean = s / kD, var = ss / kD - mean * mean;
-        const float inv = float(1.0 / std::sqrt(var + 1e-5));
+        float s = 0.0F, ss = 0.0F;
+        for (std::size_t i = 0; i < kD; ++i) { s += p[i]; ss += p[i] * p[i]; }
+        const float mean = s * (1.0F / float(kD));
+        const float var = std::max(0.0F, ss * (1.0F / float(kD)) - mean * mean);
+        const float inv = 1.0F / std::sqrt(var + 1e-5F);
         float* o = y->data() + r * kD;
         for (std::size_t i = 0; i < kD; ++i)
-          o[i] = (p[i] - float(mean)) * inv * w[i] + b[i];
+          o[i] = (p[i] - mean) * inv * w[i] + b[i];
+      }
+    }, 16);
+  }
+  static void ResidLayerNorm(std::vector<float>* x, const std::vector<float>& add,
+                             const std::vector<float>& w,
+                             const std::vector<float>& b, std::vector<float>* y) {
+    y->resize(x->size());
+    PoolFor(kTokens, [&](std::size_t r0, std::size_t r1) {
+      for (std::size_t r = r0; r < r1; ++r) {
+        float* p = x->data() + r * kD;
+        const float* ap = add.data() + r * kD;
+        float s = 0.0F, ss = 0.0F;
+        for (std::size_t i = 0; i < kD; ++i) {
+          const float v = p[i] + ap[i];
+          p[i] = v;
+          s += v;
+          ss += v * v;
+        }
+        const float mean = s * (1.0F / float(kD));
+        const float var = std::max(0.0F, ss * (1.0F / float(kD)) - mean * mean);
+        const float inv = 1.0F / std::sqrt(var + 1e-5F);
+        float* o = y->data() + r * kD;
+        for (std::size_t i = 0; i < kD; ++i)
+          o[i] = (p[i] - mean) * inv * w[i] + b[i];
       }
     }, 16);
   }

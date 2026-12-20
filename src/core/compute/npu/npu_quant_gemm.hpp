@@ -152,23 +152,16 @@ struct QuantWeightMatrix {
 /// the engine keeps only an exact fp32 host copy (no NPU blocks, no device upload) and `Gemm` runs it on the CPU
 /// (OpenBLAS / AVX-512 skinny kernel). Components that read CpuPackRequested() at Open (the TTS vocoder, speaker and
 /// speech encoders) take their host path too. MBUFO_NPU_CPU_BASELINE=1 still forces this for the whole process.
-/// With decode_copy (second ctor arg) the NPU blocks are kept alongside the
-/// host copy and `Gemm` picks per call: M<=16 to the host skinny GEMV, larger
-/// M (prefill) to the NPU blocks.
 bool CpuPackRequested();
 class CpuPackScope {
 public:
-  /// `decode_copy`: also keep an exact fp32 host copy, but do NOT drop the
-  /// NPU blocks. Gemm() then routes M<=16 (decode) to the host copy and
-  /// M>1 (prefill) to the NPU blocks of the same matrix.
-  explicit CpuPackScope(bool on = true, bool decode_copy = false);
+  explicit CpuPackScope(bool on = true);
   ~CpuPackScope();
   CpuPackScope(const CpuPackScope&) = delete;
   CpuPackScope& operator=(const CpuPackScope&) = delete;
 
 private:
   bool prev_;
-  bool prev_decode_copy_{false};
 };
 
 class NpuQuantGemmEngine {
@@ -254,6 +247,11 @@ public:
                                     std::size_t heads, float* ctx,
                                     std::string* error = nullptr);
   [[nodiscard]] bool FlashAttentionSupports(std::size_t n, std::size_t heads);
+  [[nodiscard]] bool FlashAttentionD64(const float* q, const float* k,
+                                       const float* v, std::size_t n,
+                                       std::size_t heads, float* ctx,
+                                       std::string* error, std::size_t src_row_stride = 0);
+  [[nodiscard]] bool FlashAttentionD64Supports(std::size_t n, std::size_t heads);
 
   /// Execute `C[M, N] = A[M, K] @ W[K, N]` (+ optional `bias[N]`) on NPU2
   /// silicon. Handles arbitrary `M >= 1` in 64-row chunks and accumulates
@@ -279,7 +277,7 @@ private:
   bool gv_trace_on_ = false;  ///< MBUFO_NPU_GEMV_TRACE=1: per (K, N, plan) call count and ms, printed at exit
   std::map<std::string, std::pair<std::size_t, double>> gv_trace_;
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> gv_a_;  ///< one A chunk ([16][s*1024] bf16) per K chunk
-  std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024 * 8> gv_c_;  ///< 4 pipeline slots x 48-entry window   ///< one [16][1024] bf16 result per block
+  std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024 * 2> gv_c_;   ///< one [16][1024] bf16 result per block
 
   bool ready_{false};
   NpuGemmStats stats_;
@@ -332,6 +330,7 @@ private:
   std::unique_ptr<hrx::ext::bo> overlay_dummy_;
   std::unique_ptr<HrxSession> session_;
   std::unique_ptr<NpuFlashAttention> flash_;
+  std::unique_ptr<NpuFlashAttention> flash_d64_;
   QuantWeightMatrix evict_w_;  ///< 256x256 weight for the eviction dispatch
 
   std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo_1024_;
