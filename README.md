@@ -12,7 +12,7 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 
 - **High concurrency**: a single Strix Halo node stays saturated with 16+ concurrent streams, each with up to 256K tokens of context (§1).
 - **Fair scheduling**: prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load (§1).
-- **Multiple models, one port**: 32 catalog models (GPU, NPU and CPU backends) served side by side, loaded and unloaded at runtime from the built-in `/admin` console (§3).
+- **Multiple models, one port**: 34 `model_mapping.json` entries (`27` GGUF, `28` `gpu_hip`, `11` `npu`) plus 10 in-process NPU vision/OCR/image safetensors cards served side by side, loaded and unloaded at runtime from the built-in `/admin` console (§3).
 - **Multiple quantization formats**: K-quants, IQ4, MXFP4, ROCmFP4 and more; see [Supported Quantization Formats](docs/MODEL_CATALOG.md#3-supported-quantization-formats) for each engine (§3).
 - **FlashAttention and Split-K attention**: WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K (§2).
 - **Efficient KV cache**: blocked INT8 and compact 4-bit layouts that cut the memory each session holds (§2).
@@ -39,7 +39,7 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 | --- | --- | --- |
 | **Instant Response** | **Short-request TTFT 0.7 s** | An anti-starvation fairness scheduler guarantees that short queries arriving during massive 250K-token prefill batches begin generating in 0.7 seconds with bit-exact greedy outputs. |
 | **Memory Efficiency** | **KV memory cut by ~50%** | The Blocked-Q8 cache holds a 262,144-token session in just 3.42 GB (compared to 6.44 GB for F16), with 4-bit value/key options reaching down to 1.81 GB. |
-| **Unified Serving** | **21 GGUF model families** (+4 safetensors: ASR, TTS, image, audiovisual) | A single HTTP port dynamically hosts and routes chat models, MoE, embeddings, and cross-encoders with zero-downtime hot swapping. |
+| **Unified Serving** | **34 mapping entries** (`27` GGUF, `3` GPU safetensors) + **10 NPU vision/OCR/image cards** | A single HTTP port dynamically hosts and routes chat models, MoE, vision, OCR, ASR, TTS, decision, embeddings, rerankers, and image generation with zero-downtime hot swapping. |
 
 > Figures in §1 and §2 other than the llama.cpp comparison (mixed batch, fairness, the engine comparison under load, int8 WMMA) come from earlier releases and are documented in `docs/MIXED_BATCH.md` and `docs/KV-V4.md`. The llama.cpp comparison and the Benchmarks section were measured again for this release. The Flash-Next Q8 KV prefill figures (v0.41.2: about 1,611–1,669 tok/s) come from that release's CHANGELOG entry and were not re-measured for this README.
 
@@ -222,7 +222,7 @@ Detailed model tables, multi-model `/admin` entry steps, MCP Server setup, and A
 
 | Guide | What it covers |
 | --- | --- |
-| **[Model Catalog & Quantization Formats](docs/MODEL_CATALOG.md)** | All 21 GGUF families, 4 GPU safetensors families, XDNA2 Strix Halo NPU models (`D3`, `Whisper`, `Qwen3-ASR/TTS`, `FLUX.2`, `Z-Image`, `PP-OCRv5`, `GOT-OCR2`, `InternVL2.5`, `Qwen3-VL-2B`, `SigLIP`, `EmbeddingGemma 2`, `bge-m3/reranker`), and per-engine quant matrix |
+| **[Model Catalog & Quantization Formats](docs/MODEL_CATALOG.md)** | All 34 `model_mapping.json` entries (`27` GGUF, `28` `gpu_hip`, `11` `npu`), 3 GPU safetensors families, and 10 in-process NPU vision/OCR/image safetensors cards (`Qwen3.5`, `Qwen3-VL-2B`, `LFM3-VL-2B`, `InternVL2.5`, `GOT-OCR2`, `PP-OCRv5`, `SigLIP`, `Whisper`, `Qwen3-ASR/TTS`, `D3`, `FLUX.2`, `Z-Image`, `MOSS-Image`, `EmbeddingGemma 2`, `bge-m3/reranker`, `Qwen3-Emb/Reranker`), plus per-engine quant matrix |
 | **[Startup, `/admin` & MCP Server Setup](docs/SETUP_AND_MCP.md)** | `serve llm` & `--multi-model` startup, opening & using `http://<host>:8741/admin`, `/v1/*` + `/admin/*` endpoints, enabling MCP Server (`:8742/mcp` / stdio), live organ assignment & per-card Layer-2 parameter tuning (`mcp.organs`) |
 | **[Configuring Agent Clients](docs/AGENT_CLIENTS.md)** | OpenCode, DSH, Codex & generic OpenAI-compatible client setup, thinking controls, sampling presets, and anti-loop rules |
 
