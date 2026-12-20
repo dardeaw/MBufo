@@ -717,3 +717,39 @@ explicit `-c <context>` (and `-j 1`) so per-session state fits
 | **DiT + VAE** | `moss-image-sft-npu` | 同 `flux2-klein-4b` + `moss_dit_npu.cpp` `PoolFor` | 需 >27 GiB RAM（`.55` 專用） | DiT wide GEMM、attn、重測 `MBUFO_VAE_NPU=1` | 同上 |
 
 *(註：`qwen3.8-flash-next`、`qwen4-35b-a3b`、`qwen3.8-27b`、`gemma-4-*`、`qwen3.5-35b-a3b`、`qwen3.6-35b-a3b`、`gpt-oss-*`、`llama-3.1-8b`、`deepseek-v4-flash` 等 GGUF chat 模型與 `qwen-image-2.1` / `minimax-h3` 走 GPU HIP，不列入本 NPU/CPU 異構表。)*
+
+## .55 Linux Phase 1–5 實測與異構洗牌定案 (2026-12-20)
+
+> 對應 `.55`（`192.168.68.55`，Strix Halo Zen 5，`/home/dardeaw/DSHProject/gufo-work`）`HEAD 2e3d41b7c` + 本機 kernel work + Phase 1/3/VNNI 編輯（已編譯 `build/linux-npu`，**未 commit / 未 push / 未部署生產 `/home/dardeaw/mbufo-prod/`**）。完整細節見 `.55` `docs/NPU_FUSED_LAYER_HANDOFF.md` Section 10 與 `%TEMP%\opencode\windows-npu-progress.md`。
+
+### Phase 5 異構洗牌結論（實測翻轉舊假設）
+
+1. **LM Head 還給 CPU Q8 `HostLmHead`（AVX-512 VNNI `vpdpbusd`）**：`qwen3.5-2b-npu` 實測 **`35.85 tok/s`**（原 `NpuLmHeadOp` `29.71 tok/s`，**+6.1 tok/s**，零 `.xclbin` 切換），並消除 `qwen3.5-4b-npu` 第 2 請求 `ERT_CMD_CHAIN ert state 1` 錯誤（`MBUFO_NPU_USE_DEV_LM_HEAD=1` 保留作 A/B）。
+2. **DiT VAE 確定留 CPU**：即使在 `.55` Strix Halo，`FLUX.2-klein-4B`（CPU `2,508.6 ms` vs NPU `4,745.1 ms`，**1.89x**）與 `Z-Image-Turbo`（CPU `2,472.8 ms` vs NPU `4,859.7 ms`，**1.97x**）均為 CPU 勝出。
+3. **Prefill Host Norm / Residual / Pack / `npu_quant_gemm` 統一改 `PoolFor` + `RmsNormRowAvx512`**：消除 `HostPool` 與 `libgomp` 競爭；`in-norm 20–33 → 2–3 ms`、`resid+post-norm 30–42 → 3–5 ms`。
+4. **留 NPU**：所有 `M > 1` Prefill / Encoder GEMM（Qwen3.5、VL、ASR、Whisper、BGE、EmbGemma2、Reranker）與已 Fuse 的 `M=1` Decode Layer。
+5. **留 GPU (HIP)**：大型 GGUF Chat LLM（新 GPU 引擎軌道）。
+
+### `.55` 實測總表（vs `FLM v1.0.16` 同機基準）
+
+| 模型 | `.55` MBufo 實測（warm） | `FLM v1.0.16` 基準 | 關鍵結論 |
+|---|---|---|---|
+| `qwen3.5-2b-npu` (`pt=496`) | PP **`473 ms` (`1,048.6 tok/s`)**｜TG wall **`36.35`** / true **`35.85 tok/s`** (`27.89 ms/tok`) | PP `944.7 tok/s`｜TG `28.36 tok/s` | **PP +11.0%、TG +28.2%** |
+| `qwen3.5-4b-npu` (`pt=496`) | PP **`1,195 ms` (`415.1 tok/s`)**｜TG wall **`16.24`** / true **`16.12 tok/s`** (`62.02 ms/tok`) | PP `686.6 tok/s`｜TG `17.24 tok/s` | 零 `ERT_CMD_CHAIN`；TG 差 **`4.0 ms/tok`** |
+| `qwen3-vl-2b-npu` (`pt=496`) | PP **`468 ms` (`1,059.8 tok/s`)**｜TG **`31.17 tok/s`** | — | **無亂碼**（`戊 28, 乙 83, 甲 10, 丙 75`），較 `25.50` 再 +22.2% |
+| `qwen3-asr-1.7b` (`jfk.wav`) | **`1,176 ms`**（`head 76 ms` = `2.92 ms/tok`，`-891 MiB` RSS） | — | `head` 較 FP32 (`291 ms`) **3.78x**，逐字一致 |
+| `whisper-v3-turbo` (`jfk.wav`) | **`1,461 ms`**（`decode 102 ms` Q8 vs `120 ms` BF16；`enc 1,304 ms`） | `1,170 ms` (cold `2.301 s`) | 差 `291 ms`（主要在 encoder） |
+| `qwen3-tts-1.7b-base` (128 frames) | cold `18.41 s`｜warm **`15.47 s`**（RTF `1.45x`） | — | 首次 Linux 基準；`prompt+spk 9 ms`、`voc 2,369 ms` |
+| `d3-lite` (`119 tok`) | **`100.2 ms`**（`yes=0.99648`, `conf=0.96622`） | `98.9 ms`（`yes=0.99622`） | **平手（`1.3 ms`）**，機率差 `0.00026` |
+| `embeddinggemma-2` (`dim=768`) | cold `94.1 ms`｜warm **`75.7 ms`** | `170.7 ms` (`embed-gemma:300m`) | **快 2.25x** |
+| `bge-m3` / `qwen3-embedding` | warm **`59.9 ms`** / **`77.0 ms`** | — | NPU Q8 基準完成 |
+| `bge-reranker-v2-m3` / `qwen3-reranker` | warm **`144.0 ms`** / **`271.3 ms`**（3 docs, `/v1/reranking`） | — | NPU Q8 基準完成 |
+| `flux2-klein-4b` (`512×512`, 4 steps) | CPU VAE **`2,508.6 ms`**（總 **`23.59 s`**）vs NPU VAE `4,745.1 ms`（`25.60 s`） | — | **CPU 勝 1.89x** |
+| `z-image-turbo` (`512×512`, 4 steps) | CPU VAE **`2,472.8 ms`**（總 **`34.99 s`**）vs NPU VAE `4,859.7 ms`（`36.47 s`） | — | **CPU 勝 1.97x** |
+
+### 後續非阻斷待辦
+
+- 4B `HostLmHead` Q4 選項：Zen 5 microbench（`248,320 × 2,560`, 16T）已測得 Q4 AVX-512 **`3.16 ms`**（`318 MB/tok`）vs Q8 VNNI **`5.43 ms`** / `fp32cvt_4acc` `6.09 ms`，可望將 4B TG 壓到打平/超越 FLM `17.24 tok/s`。
+- 4B `gdn_1d` (`1-dispatch`) 安全測試：須先於 `.55` 裝設 watchdog drop-in（現 `RuntimeWatchdogUSec=0`）。
+- 將 `.55` `fused_layer/*.xclbin` 同步至 Windows kernel 目錄並驗證 6-BO 相容。
+- 決定是否將 `.55` 未提交編輯（9 檔：`npu_host_lm_head.hpp`、`npu_whisper_decoder.hpp`、`qwen3_decoder_npu.hpp`、`npu_lm_head.hpp`、`npu_quant_gemm.cpp`、`npu_conv2d.hpp`、`npu_paddle_graph.cpp`、`npu_builtin_host.cpp` 與既有 `CMakeLists.txt` 等）commit / push / 部署生產。

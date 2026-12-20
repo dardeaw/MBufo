@@ -1,0 +1,69 @@
+# NPU 異構優化武功秘笈（XDNA2 + Zen 5 / Krackan Playbook）
+
+> 適用於 AMD Strix Halo（`.55`, Linux Zen 5 + XDNA2 8-col）與 Krackan（Windows + XDNA2）。所有招式皆已在 MBufo 實戰驗證並抽成共用標頭，未來新增模型或移植新硬體請優先照本指南處理。
+
+## 1. Phase 5 異構切分黃金法則（實測定案）
+
+| 工作負載 | 歸屬 | 依據 / 實測結論 |
+| --- | --- | --- |
+| `M > 1` Prefill / Encoder GEMM | **NPU** | 算力密集（Qwen3.5、VL、ASR、Whisper、BGE、EmbGemma2、Reranker） |
+| 已有 `fused_layer/*.xclbin` 的 `M=1` Decode | **NPU** | 整層 fuse 單一/少次 dispatch（Qwen3.5-2B/4B、Qwen3-VL-2B） |
+| **大詞表 LM Head (`vocab >= 50k`)** | **CPU (`HostLmHead` Q8 / Q4 VNNI)** | `.55` `qwen3.5-2b-npu` CPU Q8 **`35.85`** 贏 `NpuLmHeadOp` `29.71` (`+6.1 tok/s`)、Q4 **`39.73 tok/s`**；並消除 `4B` req-2 `ERT_CMD_CHAIN` 失敗 |
+| **DiT VAE Decode (`im2col` Conv)** | **CPU (`PoolFor` 單次串流 GroupNorm)** | `.55` 實測雙勝：`FLUX.2-klein-4B` **1.89x**（`2.51` vs `4.75 s`）、`Z-Image-Turbo` **1.97x**（`2.47` vs `4.86 s`） |
+| **小形狀 CPU Decoder (e.g. Whisper 4L)** | **CPU (`HostQ8Mat` VNNI)** | 頻寬減半 + `dpbusd`，decode `105 → 80–85 ms` |
+| **Norm / Residual / RoPE / GELU / BF16 pack** | **CPU (`PoolFor` + AVX-512)** | `npu_host_bf16.hpp` + `RmsNormRowAvx512`；消除 `HostPool` vs `libgomp` 競爭 |
+| **大型 GGUF Chat LLM** | **GPU (HIP)** | 獨立 GPU 引擎軌道 |
+
+## 2. 九大已驗證優化招式
+
+### 招式 1：共用 `npu_host_bf16.hpp`（AVX-512 BF16 pack / unpack / accumulate）
+- **位置**：`src/core/compute/npu/npu_host_bf16.hpp`
+- **原理**：使用 `_mm512_cvtne2ps_pbh`（一次轉 32 floats）與 `_mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16)`，並以 `tail-only memset` 略過無 padding 區塊的整塊清零。
+- **已接入**：`npu_flash_attention.cpp`、`npu_quant_gemm.cpp`、`npu_bge_runtime.cpp`、`npu_embgemma2_runtime.cpp`、`npu_device_gemm.cpp`。
+- **實測收益**：Whisper `FlashAttention` `pack 37.7 → 9.6 ms`（**3.93x**）、`unpack 19.0 → 6.5 ms`（**2.92x**）；`qwen3.5-4b` PP `619 → 597 ms`、`2b` `251 → 244 ms`。
+
+### 招式 2：`HostLmHeadQ4`（`G=64`, BF16 scale, AVX-512 VNNI `dpbusd`）
+- **位置**：`src/core/compute/npu/npu_host_lm_head.hpp`（以 `MBUFO_NPU_Q4_HEAD=1` 啟用）
+- **原理**：將每組 64 權重打包成 32 bytes（低 nibble = `w[0..31]+8`，高 nibble = `w[32..63]+8`），以 `_mm256_srli_epi16` + `_mm512_inserti64x4` 一拍展開為 64 個 u8，搭配 int8 啟動值直接跑 `_mm512_dpbusd_epi32`，以 `xsum8[g] * scale[g]` 消除 zero-point。
+- **實測收益**：
+  - Zen 5 microbench（`248,320 × 2,560`, 16T）：**`2.61 ms`（`129.4 GB/s`, `cos=0.994041`）**（vs Q8 VNNI `5.43 ms`、`fp32cvt_4acc` `6.09 ms`）。
+  - `qwen3.5-4b-npu`：head `5.60 → 3.05 ms/tok`（**1.84x**），TRUE decode **`17.39 tok/s`**（**打敗 FLM v1.0.16 `17.24`**）。
+  - `qwen3.5-2b-npu`：head `4.48 → 2.42 ms/tok`（**1.85x**），TRUE decode **`39.73 tok/s`**（**贏 FLM `28.36` +40.1%**）。
+  - `qwen3.5-4b-opus-distilled-npu`：TRUE decode **`17.42 tok/s`**（PP `595 ms`）。
+- **GCC 注意**：內層 `PoolFor` lambda 不繼承外層 `__attribute__((target(...)))`，必須將 SIMD 迴圈拆成獨立 `static` helper 函式。
+
+### 招式 3：共用 `HostQ8Mat` + `HostLmHead::Argmax(x, limit)`
+- **位置**：`src/core/compute/npu/npu_host_lm_head.hpp`
+- **用法**：將小型 CPU decode 層從 `Bf16Mat`（2B/elem）換成 `HostQ8Mat`（1B/elem + VNNI `dpbusd`），並在只需貪婪解碼且尾端 vocab 需屏蔽時呼叫 `Argmax(x, limit)`（如 Whisper `limit=50258`）。
+- **實測收益**：Whisper 4L decode `105 → 80–85 ms`（逐字稿完全一致）。
+
+### 招式 4：原生 `head_dim` FlashAttention（消除 padding）
+- **位置**：`src/core/compute/npu/assets/e16_flash_mha_export.py`（已修硬編 `128` 檔名 bug）、`npu_flash_attention.hpp/.cpp`（支援 `head_dim` 參數）、`npu_quant_gemm.hpp/.cpp`（`FlashAttentionD64`）。
+- **指令**：`FLASH_D=64 ~/venv-npu/bin/python e16_flash_mha_export.py <out_dir> 20:1536`（匯出前必清 `build/aie2p`！）。
+- **實測收益**：Whisper `attention` **`392 ms` (`d=128`) → `217–218 ms` (`d=64` + BF16 SIMD)**（**1.80x**，`prep/post` 歸零）；Windows Krackan 同步 `flash_d64_h20_p1536` 後 `serve whisper` direct warm 由 `3,560 ms` 降至 **`2,498 ms`**（`attn 254 ms`, `prep/post 0`）。
+
+### 招式 5：融合 `Q/K/V` GEMM + 零拷貝 `src_row_stride`
+- **位置**：`npu_whisper_encoder.hpp` + `NpuFlashAttention::Run(..., src_row_stride)`。
+- **原理**：將 `Q/K/V` 併成單一 `[3*D, D]` `QuantWeightMatrix`，省去 64 次 dispatch 與 `h` 重 pack，並直接以 `src_row_stride = 3 * kD` 餵給 `FlashAttentionD64`，省去 736 MB split memcpy。
+- **實測收益**：Whisper `encoder` `1,216 → 982 ms`（`gemm 906 → 717 ms`）。
+
+### 招式 6：融合 `ResidLayerNorm`（float）+ 全域統一 `PoolFor`
+- 禁止在同一條管線混用 `#pragma omp`（`libgomp`）與 `PoolFor`（`HostPool`），否則會產生嚴重 spin-wait 競爭；Windows `windows-hip` 更因無 OpenMP 會靜默退化成 **1T**！
+- **實測收益**：Windows Whisper `4,519 → 3,560 ms`、Qwen3-ASR `11,092 → 6,575 ms`；`.55` Qwen3.5 `in-norm 20–33 → 2–3 ms`、`resid+post-norm 30–42 → 3–5 ms`。
+
+### 招式 7：Windows `fused_layer/*.xclbin` 6-BO 同步
+- **關鍵修正**：`npu_decode_layer.hpp` / `npu_lm_head.hpp` 預設路徑統一為 `C:/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm`（與 `npu_quant_gemm.cpp` 一致），並持久化 User 環境變數 `MBUFO_NPU_KERNELS_DIR`。
+- **實測收益**（`MBUFO_NPU_REQUIRE_FUSED=1`，64 檔 `9.45 MiB`）：Windows Krackan `qwen3.5-2b-npu` **`9.69 s`**（req1 decode **`18.5 tok/s`**，原 200 tok `90.4 s`）、`qwen3.5-4b-npu` **`21.14 s`**（原 `~91–97 s`）。
+
+### 招式 8：`.55` 硬體 Watchdog 持久化正確寫法
+- `/etc/systemd/system.conf.d/watchdog.conf` 必須寫 **`RuntimeWatchdogSec=60s`** / **`RebootWatchdogSec=10min`**（**不是** `USec`！`USec` 只是 `systemctl show` 顯示名稱，寫進去會被 systemd 直接忽略！）。
+- 搭配 `/etc/sysctl.d/99-mbufo-watchdog.conf`：`kernel.panic=10`、`softlockup_panic=1`、`hardlockup_panic=1`、`hung_task_panic=1`。
+- 執行 `sudo systemctl daemon-reexec` 後用 `systemctl show --property=RuntimeWatchdogUSec` 確認為 `1min`、`journalctl` 顯示 `SP5100 TCO timer`。
+
+### 招式 9：踩雷警示（不要重踩！）
+1. **IRON kernel cache 污染**：編譯每個 geometry 前必清 `rm -rf build/aie2p /home/dardeaw/build/aie2p build/Qwen3_FusedDecode_* build/Qwen3_Gdn_*`。
+2. **Q4NX 在 compute-bound `M=1500` block GEMM 不會變快**：Whisper encoder 實測 `MBUFO_WHISPER_ENC_Q4=1`（`852 ms`）與 Q8（`841 ms`）同速。
+3. **`MBUFO_NPU_Q4_HEAD=1` 不可盲目全域開啟**：Qwen3.5-2B/4B/Opus-distilled 全部通過；但 **`lfm3-vl-2b-npu`** 在 `.55` 上即使切回 Q8 也出現非 UTF-8 亂碼（既有 bug，獨立待查）。
+4. **`4B gdn_1d` (`1-dispatch`) 目前會逾時卡死**：`MBUFO_NPU_GDN_1DISP=1` 實測 `/v1/vision` req 1 逾時 `45 s`，維持關閉。
+5. **`amdxdna` PM resume Oops 風險**：`.55` 長時間頻繁 load/eject 後曾出現 `aie2_hwctx_resume_cb` Oops（`-12 ENOMEM`），避免在未重開機的情況下強行接手已卡死的 NPU 行程；且重開機前務必確認背景 `rsync`/任務已結束。
+6. **單一 port 測試腳本防殘留**：背景 `env ... mbufo &` 用 `kill -9 $!` 可能殺不到子行程；ABBA 測速一律用獨立 port + `pkill -9 -f <port>`。

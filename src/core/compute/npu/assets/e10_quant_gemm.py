@@ -248,6 +248,108 @@ def build_gemm_q8(K_dim: int, N_dim: int, m_blocks: int = 1, variant: str = "gem
     return gemm_q8_kernel
 
 
+
+
+def build_gemm_q8_c8(K_dim: int = 1024, N_dim: int = 1024, m_blocks: int = 4):
+    """32-core 4x8 W8A16 (bfp16ebs8) GEMM: C[64*m_blocks, N_dim] = A[64*m_blocks, K_dim] @ B_q8[K_dim, N_dim]."""
+    MB = m_blocks
+    M, R, C, MT, KT, NT = 64 * MB, 4, 8, 16, 64, 64
+    assert MB in (1, 2, 4)
+    DC = max(2, min(2 * MB, 4))
+    K_tiles = K_dim // KT
+    N_col = N_dim // C
+    N_tiles_col = N_col // NT
+
+    mm_base = K.mm_bfp(MT, KT, NT, mixed=True)
+    a_ty = np.ndarray[(MT * KT,), np.dtype[bf16]]
+    b_ty = np.ndarray[(Q8_TILE_BYTES,), np.dtype[np.uint8]]
+    c_ty = np.ndarray[(MT * NT,), np.dtype[bf16]]
+    c2_ty = np.ndarray[(2 * MT * NT,), np.dtype[bf16]]
+    mm_k = mm_base.object_file.bind(
+        "matmul_vectorized_different_datatypes", [a_ty, b_ty, c_ty]
+    )
+    z_k, ce_k = K.zero((MT * NT,), bf16), K.conv_even()
+    tap_tile_a = TensorAccessPattern([MT * KT], 0, [2, 8, 8, 8], [512, 8, 64, 1])
+    tap_c1 = TensorAccessPattern([MT * NT], 0, [2, 8, 8, 8], [512, 8, 64, 1])
+    a_cols = [4, 5, 6, 7]
+    col_b_bytes = N_tiles_col * K_tiles * Q8_TILE_BYTES
+    total_b_bytes = C * col_b_bytes
+    A_ty = np.ndarray[(M * K_dim,), np.dtype[bf16]]
+    B_ty = np.ndarray[(total_b_bytes,), np.dtype[np.uint8]]
+    C_ty = np.ndarray[(M * N_dim,), np.dtype[bf16]]
+
+    @iron.jit
+    def gemm_q8_c8_kernel(A_in: In, B_in: In, C_out: Out):
+        of_a_in = [ObjectFifo(a_ty, depth=4, name=f"q8c8_ai_{r}") for r in range(R)]
+        of_a_bc = [
+            of_a_in[r].cons(depth=2).forward(tile=Tile(a_cols[r], 1), depth=2, to_stream=tap_tile_a, name=f"q8c8_ab_{r}")
+            for r in range(R)
+        ]
+        of_b_in = [ObjectFifo(b_ty, depth=4, name=f"q8c8_bi_{c}") for c in range(C)]
+        of_b_mem = [
+            of_b_in[c].cons(depth=2).forward(tile=Tile(c, 1), depth=2, name=f"q8c8_bm_{c}")
+            for c in range(C)
+        ]
+        of_c_out = [[ObjectFifo(c2_ty, depth=DC, to_stream=tap_c1, name=f"q8c8_co_{c}_{pr}") for pr in range(2)] for c in range(C)]
+        of_c_in = [[None] * R for _ in range(C)]
+        for c in range(C):
+            for pr in range(2):
+                subs = of_c_out[c][pr].prod().join(
+                    [0, MT * NT], tile=Tile(c, 1), depths=[DC, DC], obj_types=[c_ty, c_ty],
+                    names=[f"q8c8_ci_{c}_{pr*2}", f"q8c8_ci_{c}_{pr*2+1}"],
+                )
+                of_c_in[c][pr * 2], of_c_in[c][pr * 2 + 1] = subs[0], subs[1]
+
+        def gemm_body(oa, ob, oc, mm_fn, z_fn, ce_fn):
+            ce_fn()
+            for _ in range_(N_tiles_col):
+                cts = oc.acquire(MB)
+                for mb in range(MB):
+                    z_fn(cts if MB == 1 else cts[mb])
+                for _ in range_(K_tiles):
+                    w = ob.acquire(1)
+                    for mb in range(MB):
+                        a = oa.acquire(1)
+                        mm_fn(a, w, cts if MB == 1 else cts[mb])
+                        oa.release(1)
+                    ob.release(1)
+                oc.release(MB)
+
+        workers = [
+            Worker(
+                gemm_body,
+                fn_args=[of_a_bc[r].cons(), of_b_mem[c].cons(), of_c_in[c][r].prod(), mm_k, z_k, ce_k],
+                tile=Tile(c, 2 + r),
+            )
+            for c in range(C)
+            for r in range(R)
+        ]
+        a_hdls = [of_a_in[r].prod(tile=Tile(a_cols[r], 0)) for r in range(R)]
+        b_hdls = [of_b_in[c].prod(tile=Tile(c, 0)) for c in range(C)]
+        c_hdls = [of_c_out[c][pr].cons(tile=Tile(c, 0)) for c in range(C) for pr in range(2)]
+
+        def seq(A_t, B_t, C_t, *hdls):
+            ahs, bhs, chs = hdls[:R], hdls[R : R + C], hdls[R + C :]
+            tg = TaskGroup()
+            for r in range(R):
+                tap_a = TensorAccessPattern([M * K_dim], (r * MT) * K_dim, [K_tiles, MB, MT, KT], [KT, 64 * K_dim, K_dim, 1])
+                for _ in range(N_tiles_col):
+                    ahs[r].fill(A_t, tap=tap_a, group=tg)
+            for c in range(C):
+                tap_w = TensorAccessPattern([total_b_bytes], c * col_b_bytes, [1, 1, N_tiles_col * K_tiles, Q8_TILE_BYTES], [1, 1, Q8_TILE_BYTES, 1])
+                bhs[c].fill(B_t, tap=tap_w, group=tg)
+                for pr in range(2):
+                    ch = chs[c * 2 + pr]
+                    row_off = pr * (2 * MT)
+                    tap_c = TensorAccessPattern([M * N_dim], row_off * N_dim + c * N_col, [N_tiles_col, MB, 2 * MT, NT], [NT, 64 * N_dim, N_dim, 1])
+                    ch.drain(C_t, tap=tap_c, wait=True, group=tg)
+            tg.finish()
+
+        rt = Runtime(seq, [A_ty, B_ty, C_ty, *a_hdls, *b_hdls, *c_hdls])
+        return Program(DEV, rt, workers=workers).resolve_program()
+
+    return gemm_q8_c8_kernel
+
 def selector_b_q8(K_dim: int = 1024, N_dim: int = 1024) -> np.ndarray:
     """Constant B for variant "sum": per column c, tile nt, kt: identity where kt % 4 == c, zero otherwise."""
     C, KT, NT = 4, 64, 64

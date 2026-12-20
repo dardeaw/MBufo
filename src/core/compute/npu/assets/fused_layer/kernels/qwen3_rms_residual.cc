@@ -38,10 +38,10 @@ void qwen3_rms_residual(bf16 *restrict y, bf16 *restrict x_ping,
   _lock_release_p(y, y_cons_lock, QKV_REPEATS);
 
   // 2. Receive O_proj output -> residual add -> Post-attention RMSNorm -> Gate+Up
+  x = x_pingpong.next(x_ping, x_pong);
   _lock_acquire_p(x, x_cons_lock);
   _lock_acquire_p(y, y_prod_lock, QKV_REPEATS);
   *pkt_id_ptr = 0;
-  x = x_pingpong.next(x_ping, x_pong);
   residual_add<MODEL_DIM>(temp_buf, x_buf, x);
   _lock_release_p(x, x_prod_lock);
   copy_vectorized<bf16, MODEL_DIM>(x_buf, temp_buf);
@@ -49,9 +49,9 @@ void qwen3_rms_residual(bf16 *restrict y, bf16 *restrict x_ping,
   _lock_release_p(y, y_cons_lock, UP_GATE_REPEATS);
 
   // 3. Receive Down_proj output -> final residual add -> output to x_shim
+  x = x_pingpong.next(x_ping, x_pong);
   _lock_acquire_p(x, x_cons_lock);
   _lock_acquire_p(y, y_prod_lock, UP_GATE_REPEATS);
-  x = x_pingpong.next(x_ping, x_pong);
   _lock_acquire_p(y_final, out_prod_lock, 1);
   residual_add<MODEL_DIM>(y_final, x_buf, x);
   _lock_release_p(w, w_prod_lock);

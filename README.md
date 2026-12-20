@@ -234,7 +234,7 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 
 ## Benchmarks (gfx1151 Strix Halo)
 
-Public claim scope and exact modes: [docs/PUBLIC_CLAIMS.md](docs/PUBLIC_CLAIMS.md) (`Qwen4-35B-A3B` is currently **experimental**).
+Benchmark overview and per-model cards: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (`Qwen4-35B-A3B` is currently **experimental**).
 
 Conditions (re-measured for this release, through the HTTP server): cold KV (unique prompt per request), `think` disabled, F16 KV, one session (`-j 1`), context 262,144. Speculative engines: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP. Prefill is the server-reported prompt rate; decode is the median of three runs of a 128 to 256-token completion, so it moves with draft acceptance.
 

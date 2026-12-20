@@ -7,7 +7,7 @@
 #include <filesystem>
 
 #include "src/core/compute/npu/npu_host_threads.hpp"
-#include "src/core/compute/npu/npu_pooling.hpp"
+#include "src/core/compute/npu/npu_host_bf16.hpp"
 
 namespace mbufo::core::npu {
 
@@ -379,8 +379,7 @@ bool NpuDeviceGemm::Upload(const float* x, std::size_t rows, std::size_t cols,
         std::uint16_t* d = blk + r * kSlice;
         if (row < rows) {
           const float* src = x + row * cols + col0;
-          for (std::size_t i = 0; i < valid_cols; ++i)
-            d[i] = FloatToBf16Rne(src[i]);
+          PackBf16Row(src, d, valid_cols);
           std::memset(d + valid_cols, 0,
                       (kSlice - valid_cols) * sizeof(std::uint16_t));
         } else {
@@ -405,8 +404,7 @@ void NpuDeviceGemm::Download(const NpuDeviceMatrix& m, float* out) const {
             base + m.BlockOffset(c, s) / sizeof(std::uint16_t) + r * kSlice;
         const std::size_t col0 = s * kSlice;
         const std::size_t n = col0 < m.cols ? std::min(kSlice, m.cols - col0) : 0;
-        for (std::size_t i = 0; i < n; ++i)
-          out[row * m.cols + col0 + i] = Bf16BitsToFloat(blk[i]);
+        UnpackBf16Row(blk, out + row * m.cols + col0, n);
       }
     }
   }, 16);
@@ -454,8 +452,7 @@ void NpuDeviceGemm::DownloadRows(const NpuDeviceMatrix& m, std::size_t row0,
       const std::size_t col0 = s * kSlice;
       const std::size_t cnt =
           col0 < m.cols ? std::min(kSlice, m.cols - col0) : 0;
-      for (std::size_t k = 0; k < cnt; ++k)
-        out[i * m.cols + col0 + k] = Bf16BitsToFloat(blk[k]);
+      UnpackBf16Row(blk, out + i * m.cols + col0, cnt);
     }
   }
 }

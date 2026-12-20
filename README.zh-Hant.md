@@ -233,7 +233,7 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 
 ## 效能基準（gfx1151 Strix Halo）
 
-對外口徑與模式聲明：[docs/PUBLIC_CLAIMS.md](docs/PUBLIC_CLAIMS.md)（`Qwen4-35B-A3B` 目前為 **實驗性 / experimental** 狀態）。
+效能基準總覽與各模型實測：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)（`Qwen4-35B-A3B` 目前為 **實驗性 / experimental** 狀態）。
 
 測試條件（本版本重新測量，經 HTTP 服務）：冷啟動 KV（每請求獨立 Prompt）、關閉思考模式、F16 KV、單會話 `-j 1`、上下文 262,144。27B 採用 DFlash2 投機解碼，Flash-Next 採用 MTP 投機解碼。Prefill 為服務端回報的提示處理速率；Decode 為 128 至 256 token 生成三次的中位數，會隨草稿接受率波動。
 

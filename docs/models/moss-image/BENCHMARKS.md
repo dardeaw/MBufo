@@ -22,3 +22,7 @@ step (CFG). Denoising dominates; use the jobs API for these runs.
 Concurrent requests are isolated and queued (queue capacity 1 for jobs;
 the synchronous API serializes on the backend mutex). Do not report the
 12-step smoke runs as normal generation performance.
+
+## Correctness
+
+FLM v1.0.16 comparison: **N/A**. See [QUALITY.md](QUALITY.md) for TE layerwise cosine (`≥ 0.9993` for L0–30, final `0.946`), DiT block cosine (`1.0` for blocks 0–40, `0.9994` for block 41), step-0 velocity cosine (`0.9994`), and visual 512×512 verification.

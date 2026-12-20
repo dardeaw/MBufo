@@ -30,7 +30,7 @@ def main():
         op_a, build = F.build_op(H, pad, 8, kvh, work)
         a = insts_of(op_a, build)
         dev = os.environ.get("FLASH_LAYOUT") == "device"
-        base = out / (f"flash_dev{'c' if F.CAUSAL else ''}_d{F.D}_h{H}{f'_k{kvh}' if kvh else ''}_p{pad}" if dev else f"flash_{'c' if F.CAUSAL else 'd'}128_h{H}{f'_k{kvh}' if kvh else ''}_p{pad}")
+        base = out / (f"flash_dev{'c' if F.CAUSAL else ''}_d{F.D}_h{H}{f'_k{kvh}' if kvh else ''}_p{pad}" if dev else f"flash_{'c' if F.CAUSAL else 'd'}{F.D}_h{H}{f'_k{kvh}' if kvh else ''}_p{pad}")
         shutil.copy(build / f"{op_a.name}.xclbin", str(base) + ".xclbin")
         a.tofile(str(base) + ".insts.bin")
         op_b, build_b = F.build_op(H, pad - 1, 8, kvh, work)

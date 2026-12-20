@@ -1,92 +1,37 @@
-# Qwen3-TTS benchmarks
+# Qwen3-TTS 12Hz 1.7B benchmarks (NPU)
 
-2026-09-20, Linux gfx1151, BF16, Nix production build
-`8e4ba46f9dd0` (binary SHA-256 prefix). Resident models; ASR 1.7B loaded but idle.
-The same [37-word paragraph](QUALITY.md) is used for all three variants:
-seed 42, automatic language, talker T 0.7 / top-k 20 / top-p 0.85,
-predictor T 0.8 / top-k 30 / top-p 0.9.
+Active execution path is **XDNA2 NPU + CPU heterogeneous** (`mbufo serve tts` / `/v1/audio/speech`). Historical pre-fork GPU BF16 Nix measurements (2026-09-20, 64 frames `2.018–2.234 s`) are superseded and remain in Git history; see [QUALITY.md](QUALITY.md) for the independent PyTorch oracle checks.
 
-## Loading
+FLM v1.0.16 does **not** ship a TTS model, so there is no FLM comparison baseline.
 
-2026-09-21, one cold-file-cache launch to HTTP readiness at context 4096:
+## `.55` Strix Halo (Linux, XDNA2, Phase 1–5, 2026-12-20)
 
-| Variant | Ready |
-| --- | ---: |
-| CustomVoice | 1.59 s |
-| VoiceDesign | 1.48 s |
-| Base ICL | 1.84 s |
+First Linux NPU baseline: `qwen3-tts-1.7b-base`, **128 codec frames** (`10.67 s` audio), `build/linux-npu`:
 
-Short seed-42 control, “Hello from MBufo.”: warm complete WAV latency is
-**0.57 / 0.51 / 0.74 s** respectively. Base uses that same 1.36-second speech
-as its reference; fresh-process and resident replay produce identical WAVs.
-Base's first request takes **0.86 s** including lazy reference encoders,
-versus **0.60 / 0.54 s** for CustomVoice/VoiceDesign.
+| Metric | Cold | Warm | Notes |
+| --- | ---: | ---: | --- |
+| Total wall | 18.41 s | **15.47 s** | **RTF 1.45x** (lower is better) |
+| `prompt + spk` | 1,077 ms | **9 ms** | Reference-audio FNV-1a cache hit |
+| `generate` (talker + predictor) | 15,025 ms | **13,084 ms** | `run_layers 10,113 ms`, head+misc `2,971 ms` |
+| `vocoder` | 2,302 ms | **2,369 ms** | CPU `PoolFor` |
 
-Component-only uploads exclude **215 MiB** of unused speech-encoder weights
-from CustomVoice/VoiceDesign and **238 MiB** including Base's separately
-loaded speaker encoder.
+## Windows (Krackan XDNA2, `:8741` `windows-hip` build, 2026-12-19–20)
 
-## Single request
+`jfk.wav` voice-clone request (`SIZE = 215,084` bytes WAV), no `fused_layer/*.xclbin` synced yet:
 
-64 codec frames = 5.12 seconds of audio. Buffered latency is the median of three
-requests after one warmup; PCM streaming is one separate check.
-RTF = request time / generated audio duration, lower is better.
-
-| Variant | Buffered WAV | RTF | First PCM audio | Complete PCM |
-| --- | ---: | ---: | ---: | ---: |
-| CustomVoice | 2.018 s | 0.394 | 0.201 s | 2.059 s |
-| VoiceDesign | 2.024 s | 0.395 | 0.201 s | 2.065 s |
-| Base ICL | 2.234 s | 0.436 | 0.345 s | 2.247 s |
-
-All three variants return identical buffered/streamed PCM and repeat their
-seeded waveforms exactly. Base uses a cached 15.05-second reference clip with
-its complete transcript. Encoder features and waveform-reference state are
-cached; reference-code talker prefill remains part of each request.
-Its latency is not directly comparable to text-only CustomVoice/VoiceDesign.
-
-The first streamed chunk contains four codec frames (320 ms of audio);
-subsequent chunks contain 16. This changes delivery latency, not generated audio.
-Natural-EOS duration and intelligibility are reported in
-[quality](QUALITY.md), separately from fixed-work speed checks.
-
-## Transports and concurrency
-
-One warmed loopback check per transport; WebSocket uses TCP_NODELAY:
-
-| Transport | First audio | Complete request |
+| Stage | Before (`1T` / pre-`033196ce`) | After (`8T` `PoolFor` + RoPE hoist + cache) |
 | --- | ---: | ---: |
-| PCM HTTP | 0.199 s | 2.053 s |
-| SSE | 0.201 s | 2.051 s |
-| WebSocket | 0.199 s | 2.048 s |
+| `prompt + spk` (cold / warm) | 5,457 ms / 41 ms | **2,161 ms / 41 ms** (**2.53x cold**) |
+| `vocoder` (warm) | 4,508 ms | **2,750 ms** (**1.64x**) |
+| Total (warm) | 47.27 s | **45.30 s** |
 
-WAV, PCM, SSE and WebSocket return identical PCM bytes.
+## Correctness
 
-| C | Request completion times |
-| ---: | --- |
-| 1 | 2.018 s |
-| 2 | 2.025 / 4.046 s |
-| 4 / 6 / 8 | TODO |
-
-TTS execution remains serialized; streaming delivers audio earlier.
-Queued requests are cancellable. Concurrency does not imply batched model work.
-
-## Profile and reproduction
-
-Isolated warm 64-frame profiles exclude loading, warmup and idle server time:
-
-| Variant | Dispatches | GPU work | GPU busy / kernel span | Projection share |
-| --- | ---: | ---: | ---: | ---: |
-| CustomVoice | 68,241 | 1.899 s | 90.5% | 76.6% |
-| VoiceDesign | 68,054 | 1.915 s | 90.5% | 76.1% |
-| Base ICL | 69,737 | 2.107 s | 90.9% | 69.3% |
-
-Projection traffic remains the main bottleneck. Base additionally spends 16.7%
-in library prefill/waveform operations and 5.7% in talker/predictor attention.
-Profile overhead is excluded from the timing tables.
-
-Use the [server examples](README.md) with the settings above. Record model and
-binary identities, exact text/reference, output duration, wall time and RTF.
-Warm the resident model once; run the profiler separately with
-`tools/prof/prof.py` and `--stages qwen-tts`. Raw profiles and audio stay outside
-Git. Retained and rejected optimizations are listed in
-[experiments](EXPERIMENTS.md).
+| Check | Result |
+| --- | --- |
+| `.55` Base ICL synthesis | HTTP 200, valid 128-frame (10.67 s) WAV |
+| Windows Base ICL synthesis | HTTP 200, playable WAV (`215,084 B` warm; smoke `161,324 B`) |
+| Q8 vs FP32 head (Windows, sampled `seed=42`, `greedy:false`) | **Byte-identical WAV** (`hash 55fa1bd9`, `88,320` frames) |
+| Q8 vs FP32 head (Windows, `greedy:true`) | Diverges (`105,600` vs `111,360` frames); per-row Q8 default, `MBUFO_TTS_FP32_HEAD=1` opt-out |
+| Group-wise g128 head evaluation | Rejected for TTS (real-hidden MAE worse, sampled diverged across 2 runs); stays per-row Q8 |
+| Pre-fork GPU BF16 reference (2026-09-21) | Talker prompt cos 1.0, Base speaker cos 0.999997; see [QUALITY.md](QUALITY.md) |

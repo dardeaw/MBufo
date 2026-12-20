@@ -1097,6 +1097,9 @@ if (BUILD_TESTING)
       LABELS "npu;hardware;quant"
       RESOURCE_LOCK npu)
 
+    add_executable(npu_fused_layer_test tests/core/npu_fused_layer_test.cpp)
+    target_link_libraries(npu_fused_layer_test PRIVATE mbufo_core mbufo_npu)
+
     add_executable(npu_predictor_decode_test tests/core/npu_predictor_decode_test.cpp)
     target_link_libraries(npu_predictor_decode_test PRIVATE mbufo_core mbufo_npu)
     add_test(NAME npu_predictor_decode_test COMMAND npu_predictor_decode_test)

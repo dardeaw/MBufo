@@ -13,18 +13,19 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/npu_host_lm_head.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_whisper_encoder.hpp"
 
 namespace mbufo::core::npu {
 
-__attribute__((target("avx512f"))) inline void MatVec(const float* W, std::size_t N,
-                                                       std::size_t K, const float* x,
-                                                       const float* bias, float* y) {
-#pragma omp parallel for num_threads(16) schedule(static)
-  for (std::ptrdiff_t n = 0; n < std::ptrdiff_t(N); ++n) {
-    const float* w = W + std::size_t(n) * K;
+__attribute__((target("avx512f"))) inline void MatVecRange(const float* W, std::size_t n0,
+                                                            std::size_t n1, std::size_t K,
+                                                            const float* x, const float* bias,
+                                                            float* y) {
+  for (std::size_t n = n0; n < n1; ++n) {
+    const float* w = W + n * K;
     __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
     std::size_t k = 0;
     for (; k + 32 <= K; k += 32) {
@@ -36,6 +37,16 @@ __attribute__((target("avx512f"))) inline void MatVec(const float* W, std::size_
     y[n] = s + (bias != nullptr ? bias[n] : 0.0F);
   }
 }
+
+inline void MatVec(const float* W, std::size_t N, std::size_t K, const float* x,
+                   const float* bias, float* y) {
+  PoolFor(N, [&](std::size_t n0, std::size_t n1) {
+    MatVecRange(W, n0, n1, K, x, bias, y);
+  }, 64);
+}
+
+
+using Q8Mat = HostQ8Mat;
 
 /// bf16 weights (halves the traffic of the memory-bound decode), fp32 activations.
 struct Bf16Mat {
@@ -52,12 +63,12 @@ struct Bf16Mat {
   }
 };
 
-__attribute__((target("avx512f"))) inline void MatVecBf16(const Bf16Mat& M, const float* x,
-                                                          const float* bias, float* y) {
-  const std::size_t N = M.N, K = M.K;
-#pragma omp parallel for num_threads(16) schedule(static)
-  for (std::ptrdiff_t n = 0; n < std::ptrdiff_t(N); ++n) {
-    const std::uint16_t* w = M.w.data() + std::size_t(n) * K;
+__attribute__((target("avx512f"))) inline void MatVecBf16Range(const Bf16Mat& M, std::size_t n0,
+                                                                std::size_t n1, const float* x,
+                                                                const float* bias, float* y) {
+  const std::size_t K = M.K;
+  for (std::size_t n = n0; n < n1; ++n) {
+    const std::uint16_t* w = M.w.data() + n * K;
     __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
     std::size_t k = 0;
     for (; k + 32 <= K; k += 32) {
@@ -77,6 +88,12 @@ __attribute__((target("avx512f"))) inline void MatVecBf16(const Bf16Mat& M, cons
     }
     y[n] = s + (bias != nullptr ? bias[n] : 0.0F);
   }
+}
+
+inline void MatVecBf16(const Bf16Mat& M, const float* x, const float* bias, float* y) {
+  PoolFor(M.N, [&](std::size_t n0, std::size_t n1) {
+    MatVecBf16Range(M, n0, n1, x, bias, y);
+  }, 64);
 }
 
 class WhisperDecoderCpu {
@@ -118,11 +135,19 @@ public:
           !rd("mlp_ln.weight", kD, &L.mw) || !rd("mlp_ln.bias", kD, &L.mb))
         return false;
     }
-    emb_b_.Set(emb_, kVocab, kD);
+    use_bf16_head_ = std::getenv("MBUFO_WHISPER_BF16_HEAD") != nullptr;
+    if (use_bf16_head_) {
+      emb_b_.Set(emb_, kVocab, kD);
+    } else {
+      emb_q8_.Build(emb_.data(), kVocab, kD);
+    }
     for (auto& L : L_) {
       L.bwq.Set(L.wq, kD, kD); L.bwk.Set(L.wk, kD, kD); L.bwv.Set(L.wv, kD, kD);
       L.bwo.Set(L.wo, kD, kD); L.bcq.Set(L.cq, kD, kD); L.bco.Set(L.co, kD, kD);
       L.bw1.Set(L.w1, kFf, kD); L.bw2.Set(L.w2, kD, kFf);
+      L.qwq.Set(L.wq, kD, kD); L.qwk.Set(L.wk, kD, kD); L.qwv.Set(L.wv, kD, kD);
+      L.qwo.Set(L.wo, kD, kD); L.qcq.Set(L.cq, kD, kD); L.qco.Set(L.co, kD, kD);
+      L.qw1.Set(L.w1, kFf, kD); L.qw2.Set(L.w2, kD, kFf);
     }
     if (eng_ != nullptr && !PackNpu(err)) return false;
     return true;
@@ -141,10 +166,12 @@ public:
         L.ckv_k.resize(kEnc * kD);
         L.ckv_v.resize(kEnc * kD);
         if (!eng_->Gemm(enc.data(), kEnc, L.ckv_q, kv.data(), L.bckv.data(), nullptr, &err_)) { failed_ = true; return; }
-        for (std::size_t r = 0; r < kEnc; ++r) {
-          std::memcpy(&L.ckv_k[r * kD], &kv[r * 2 * kD], kD * sizeof(float));
-          std::memcpy(&L.ckv_v[r * kD], &kv[r * 2 * kD + kD], kD * sizeof(float));
-        }
+        PoolFor(kEnc, [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            std::memcpy(&L.ckv_k[r * kD], &kv[r * 2 * kD], kD * sizeof(float));
+            std::memcpy(&L.ckv_v[r * kD], &kv[r * 2 * kD + kD], kD * sizeof(float));
+          }
+        }, 64);
         L.sk.clear();
         L.sv.clear();
       }
@@ -183,17 +210,26 @@ public:
     int tok = prompt[0];
     std::size_t pos = 0;
     for (std::size_t step = 0; step < prompt.size() + max_new; ++step) {
-      Step(tok, pos, &logits);
-      if (failed_) return out;
-      ++pos;
-      if (step + 1 < prompt.size()) {
-        tok = prompt[step + 1];
-        continue;
+      const bool need_logits = (step + 1 >= prompt.size());
+      if (need_logits && eng_ == nullptr && !use_bf16_head_ && emb_q8_.ready && !out.empty()) {
+        int fast_tok = -1;
+        StepCpu(tok, pos, nullptr, &fast_tok);
+        if (failed_) return out;
+        ++pos;
+        tok = fast_tok;
+      } else {
+        Step(tok, pos, need_logits ? &logits : nullptr);
+        if (failed_) return out;
+        ++pos;
+        if (!need_logits) {
+          tok = prompt[step + 1];
+          continue;
+        }
+        // text tokens + eot only; no blank / eot as the very first token
+        for (std::size_t i = 50258; i < kVocab; ++i) logits[i] = -1e30F;
+        if (out.empty()) { logits[eot] = -1e30F; logits[220] = -1e30F; }
+        tok = int(std::max_element(logits.begin(), logits.end()) - logits.begin());
       }
-      // text tokens + eot only; no blank / eot as the very first token
-      for (std::size_t i = 50258; i < kVocab; ++i) logits[i] = -1e30F;
-      if (out.empty()) { logits[eot] = -1e30F; logits[220] = -1e30F; }
-      tok = int(std::max_element(logits.begin(), logits.end()) - logits.begin());
       if (tok == eot) break;
       out.push_back(tok);
     }
@@ -216,6 +252,7 @@ private:
         cw, cb, w1, b1, w2, b2, mw, mb;
     std::vector<float> sk, sv, ckv_k, ckv_v;
     Bf16Mat bwq, bwk, bwv, bwo, bcq, bco, bw1, bw2;
+    Q8Mat qwq, qwk, qwv, qwo, qcq, qco, qw1, qw2;
     QuantWeightMatrix qkv_q, o_q, cq_q, co_q, w1_q, w2_q, ckv_q;  // NPU path
     std::vector<float> bqkv, bckv;
   };
@@ -260,12 +297,13 @@ private:
     static const bool scalar = std::getenv("MBUFO_WHISPER_ATTN_SCALAR") != nullptr;
     if (!scalar && kHd == 64 && __builtin_cpu_supports("avx512f")) {
       if (n >= 256) {
-#pragma omp parallel for num_threads(10) schedule(static)
-        for (std::ptrdiff_t hi = 0; hi < std::ptrdiff_t(kHeads); ++hi) {
+        PoolFor(kHeads, [&](std::size_t h0, std::size_t h1) {
           std::vector<float> sc(n);
-          AttendHeadAvx(q + std::size_t(hi) * kHd, K + std::size_t(hi) * kHd, V + std::size_t(hi) * kHd, n,
-                        ctx + std::size_t(hi) * kHd, sc.data());
-        }
+          for (std::size_t h = h0; h < h1; ++h) {
+            AttendHeadAvx(q + h * kHd, K + h * kHd, V + h * kHd, n,
+                          ctx + h * kHd, sc.data());
+          }
+        }, 1);
       } else {
         std::vector<float> sc(n);
         for (std::size_t h = 0; h < kHeads; ++h)
@@ -273,27 +311,27 @@ private:
       }
       return;
     }
-#pragma omp parallel for num_threads(10) schedule(static)
-    for (std::ptrdiff_t hi = 0; hi < std::ptrdiff_t(kHeads); ++hi) {
-      const std::size_t h = std::size_t(hi);
+    PoolFor(kHeads, [&](std::size_t h0, std::size_t h1) {
       std::vector<float> sc(n);
-      float mx = -1e30F;
-      for (std::size_t t = 0; t < n; ++t) {
-        const float* k = K + t * kD + h * kHd;
-        float d = 0;
-        for (std::size_t i = 0; i < kHd; ++i) d += q[h * kHd + i] * k[i];
-        sc[t] = d * 0.125F;
-        mx = std::max(mx, sc[t]);
+      for (std::size_t h = h0; h < h1; ++h) {
+        float mx = -1e30F;
+        for (std::size_t t = 0; t < n; ++t) {
+          const float* k = K + t * kD + h * kHd;
+          float d = 0;
+          for (std::size_t i = 0; i < kHd; ++i) d += q[h * kHd + i] * k[i];
+          sc[t] = d * 0.125F;
+          mx = std::max(mx, sc[t]);
+        }
+        float sum = 0;
+        for (std::size_t t = 0; t < n; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+        for (std::size_t i = 0; i < kHd; ++i) ctx[h * kHd + i] = 0;
+        for (std::size_t t = 0; t < n; ++t) {
+          const float p = sc[t] / sum;
+          const float* v = V + t * kD + h * kHd;
+          for (std::size_t i = 0; i < kHd; ++i) ctx[h * kHd + i] += p * v[i];
+        }
       }
-      float sum = 0;
-      for (std::size_t t = 0; t < n; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
-      for (std::size_t i = 0; i < kHd; ++i) ctx[h * kHd + i] = 0;
-      for (std::size_t t = 0; t < n; ++t) {
-        const float p = sc[t] / sum;
-        const float* v = V + t * kD + h * kHd;
-        for (std::size_t i = 0; i < kHd; ++i) ctx[h * kHd + i] += p * v[i];
-      }
-    }
+    }, 1);
   }
   bool PackNpu(std::string* err) {
     auto pack = [&](std::vector<float>& w, std::size_t N, std::size_t K, QuantWeightMatrix* out) {
@@ -363,37 +401,61 @@ private:
       if (!Lin(L.w2_q, f.data(), L.b2.data(), o.data())) return;
       for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
     }
+    if (logits == nullptr) return;
     LN(x.data(), lnw_, lnb_, h.data());
     std::vector<float> lg(kVocabPad);
     if (Lin(emb_q_, h.data(), nullptr, lg.data())) std::copy(lg.begin(), lg.begin() + kVocab, logits->begin());
   }
   void Step(int tok, std::size_t pos, std::vector<float>* logits) {
     if (eng_ != nullptr) { StepNpu(tok, pos, logits); return; }
+    StepCpu(tok, pos, logits, nullptr);
+  }
+  void StepCpu(int tok, std::size_t pos, std::vector<float>* logits, int* fast_top1) {
     std::vector<float> x(kD), h(kD), q(kD), k(kD), v(kD), ctx(kD), o(kD), f(kFf);
     for (std::size_t i = 0; i < kD; ++i) x[i] = emb_[std::size_t(tok) * kD + i] + pos_[pos * kD + i];
     for (auto& L : L_) {
       LN(x.data(), L.aw, L.ab, h.data());
-      MatVecBf16(L.bwq, h.data(), L.bq.data(), q.data());
-      MatVecBf16(L.bwk, h.data(), nullptr, k.data());
-      MatVecBf16(L.bwv, h.data(), L.bv.data(), v.data());
+      if (!use_bf16_dec_ && L.qwq.ready) {
+        MatVecQ8(L.qwq, h.data(), L.bq.data(), q.data());
+        MatVecQ8(L.qwk, h.data(), nullptr, k.data());
+        MatVecQ8(L.qwv, h.data(), L.bv.data(), v.data());
+      } else {
+        MatVecBf16(L.bwq, h.data(), L.bq.data(), q.data());
+        MatVecBf16(L.bwk, h.data(), nullptr, k.data());
+        MatVecBf16(L.bwv, h.data(), L.bv.data(), v.data());
+      }
       L.sk.insert(L.sk.end(), k.begin(), k.end());
       L.sv.insert(L.sv.end(), v.begin(), v.end());
       Attend(q.data(), L.sk.data(), L.sv.data(), pos + 1, ctx.data());
-      MatVecBf16(L.bwo, ctx.data(), L.bo.data(), o.data());
+      if (!use_bf16_dec_ && L.qwo.ready) MatVecQ8(L.qwo, ctx.data(), L.bo.data(), o.data());
+      else MatVecBf16(L.bwo, ctx.data(), L.bo.data(), o.data());
       for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
       LN(x.data(), L.cw, L.cb, h.data());
-      MatVecBf16(L.bcq, h.data(), L.cbq.data(), q.data());
+      if (!use_bf16_dec_ && L.qcq.ready) MatVecQ8(L.qcq, h.data(), L.cbq.data(), q.data());
+      else MatVecBf16(L.bcq, h.data(), L.cbq.data(), q.data());
       Attend(q.data(), L.ckv_k.data(), L.ckv_v.data(), kEnc, ctx.data());
-      MatVecBf16(L.bco, ctx.data(), L.cbo.data(), o.data());
+      if (!use_bf16_dec_ && L.qco.ready) MatVecQ8(L.qco, ctx.data(), L.cbo.data(), o.data());
+      else MatVecBf16(L.bco, ctx.data(), L.cbo.data(), o.data());
       for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
       LN(x.data(), L.mw, L.mb, h.data());
-      MatVecBf16(L.bw1, h.data(), L.b1.data(), f.data());
+      if (!use_bf16_dec_ && L.qw1.ready) MatVecQ8(L.qw1, h.data(), L.b1.data(), f.data());
+      else MatVecBf16(L.bw1, h.data(), L.b1.data(), f.data());
       GeluErf(f.data(), f.data(), kFf);
-      MatVecBf16(L.bw2, f.data(), L.b2.data(), o.data());
+      if (!use_bf16_dec_ && L.qw2.ready) MatVecQ8(L.qw2, f.data(), L.b2.data(), o.data());
+      else MatVecBf16(L.bw2, f.data(), L.b2.data(), o.data());
       for (std::size_t i = 0; i < kD; ++i) x[i] += o[i];
     }
+    if (logits == nullptr && fast_top1 == nullptr) return;
     LN(x.data(), lnw_, lnb_, h.data());
-    MatVecBf16(emb_b_, h.data(), nullptr, logits->data());
+    if (fast_top1 != nullptr) {
+      *fast_top1 = static_cast<int>(emb_q8_.Argmax(h.data(), 50258));
+      return;
+    }
+    if (!use_bf16_head_ && emb_q8_.ready) {
+      emb_q8_.Logits(h.data(), logits->data());
+    } else {
+      MatVecBf16(emb_b_, h.data(), nullptr, logits->data());
+    }
   }
 
   GgmlWhisperFile* f_{nullptr};
@@ -407,6 +469,9 @@ private:
  private:
   std::vector<float> emb_, pos_, lnw_, lnb_;
   Bf16Mat emb_b_;
+  HostLmHead emb_q8_;
+  bool use_bf16_head_{false};
+  bool use_bf16_dec_{std::getenv("MBUFO_WHISPER_DEC_BF16") != nullptr};
   std::vector<Layer> L_;
 };
 

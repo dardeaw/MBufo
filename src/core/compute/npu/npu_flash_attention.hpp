@@ -30,7 +30,8 @@ public:
   static constexpr std::size_t kPadUnit = 512;  ///< 64-row blocks x 8 pipelines
 
   /// Scans `dir` for bundles. `session` must outlive this object.
-  NpuFlashAttention(HrxSession* session, std::string dir);
+  NpuFlashAttention(HrxSession* session, std::string dir,
+                    std::size_t head_dim = kHeadDim);
 
   [[nodiscard]] static std::size_t PaddedLength(std::size_t n) noexcept {
     return (n + kPadUnit - 1) / kPadUnit * kPadUnit;
@@ -51,7 +52,7 @@ public:
   /// NPU, the result comes back as bf16 widened to fp32.
   [[nodiscard]] bool Run(const float* q, const float* k, const float* v,
                          std::size_t n, std::size_t heads, float* ctx,
-                         std::string* error);
+                         std::string* error, std::size_t src_row_stride = 0);
 
 private:
   struct Bundle {
@@ -64,6 +65,7 @@ private:
 
   HrxSession* session_;
   std::string dir_;
+  std::size_t head_dim_{kHeadDim};
   std::map<std::pair<std::size_t, std::size_t>, Bundle>
       bundles_;  ///< (heads, pad)
   EvictFn evict_;

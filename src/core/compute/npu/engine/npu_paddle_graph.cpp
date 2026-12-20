@@ -164,7 +164,7 @@ void PaddleGraphRunner::ToLogical(Val* v) {
   const std::size_t C = static_cast<std::size_t>(v->shape[1]), P = static_cast<std::size_t>(v->shape[2] * v->shape[3]);
   std::vector<float> y(v->t.host.size());
   const float* x = v->t.host.data();
-  ParFor(C, [&](std::size_t b, std::size_t e) {
+  PoolFor(C, [&](std::size_t b, std::size_t e) {
     for (std::size_t c = b; c < e; ++c)
       for (std::size_t p = 0; p < P; ++p) y[c * P + p] = x[p * C + c];
   }, 8);
@@ -179,7 +179,7 @@ bool PaddleGraphRunner::ToNhwc(Val* v) {
   const std::size_t C = static_cast<std::size_t>(v->shape[1]), P = static_cast<std::size_t>(v->shape[2] * v->shape[3]);
   std::vector<float> y(v->t.host.size());
   const float* x = v->t.host.data();
-  ParFor(P, [&](std::size_t b, std::size_t e) {
+  PoolFor(P, [&](std::size_t b, std::size_t e) {
     for (std::size_t p = b; p < e; ++p)
       for (std::size_t c = 0; c < C; ++c) y[p * C + c] = x[c * P + p];
   }, 64);
@@ -267,7 +267,7 @@ std::vector<float> Permute(const std::vector<float>& x, const std::vector<std::i
   for (std::size_t i = nd; i-- > 1;) out_stride[i - 1] = out_stride[i] * static_cast<std::size_t>((*out_shape)[i]);
   std::vector<float> y(x.size());
   const std::size_t n = x.size();
-  ParFor(n, [&](std::size_t b, std::size_t e) {
+  PoolFor(n, [&](std::size_t b, std::size_t e) {
     for (std::size_t o = b; o < e; ++o) {
       std::size_t rem = o, src = 0;
       for (std::size_t i = 0; i < nd; ++i) {
@@ -434,7 +434,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     if (same || (!pd.empty() && (pd[0] != 0 || pd[1] != 0))) return Fail(e, "avg pool: only unpadded windows are implemented");
     const std::size_t Ho = (ceil_mode ? (H - kh + sh - 1) / sh : (H - kh) / sh) + 1, Wo = (ceil_mode ? (W - kw + sw - 1) / sw : (W - kw) / sw) + 1;
     std::vector<float> y(Ho * Wo * C);
-    ParFor(Ho, [&](std::size_t b, std::size_t en) {
+    PoolFor(Ho, [&](std::size_t b, std::size_t en) {
       for (std::size_t oy = b; oy < en; ++oy)
         for (std::size_t ox = 0; ox < Wo; ++ox) {
           float* out = y.data() + (oy * Wo + ox) * C;
@@ -590,7 +590,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     if (big->nhwc) {
       if (sn != static_cast<std::size_t>(big->shape[1])) return Fail(e, "add: cannot broadcast onto an NHWC tensor");
       const std::size_t C = sn;
-      ParFor(y.size() / C, [&](std::size_t b, std::size_t en) {
+      PoolFor(y.size() / C, [&](std::size_t b, std::size_t en) {
         for (std::size_t r = b; r < en; ++r)
           for (std::size_t cc = 0; cc < C; ++cc) y[r * C + cc] = big->t.host[r * C + cc] + small->t.host[cc];
       }, 64);
@@ -598,14 +598,14 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
       const std::size_t P = static_cast<std::size_t>(big->shape[2] * big->shape[3]);
       for (std::size_t i = 0; i < y.size(); ++i) y[i] = big->t.host[i] + small->t.host[(i / P) % sn];
     } else if (!big->shape.empty() && static_cast<std::size_t>(big->shape.back()) == sn) {
-      ParFor(y.size() / sn, [&](std::size_t b, std::size_t en) {
+      PoolFor(y.size() / sn, [&](std::size_t b, std::size_t en) {
         for (std::size_t r = b; r < en; ++r)
           for (std::size_t cc = 0; cc < sn; ++cc) y[r * sn + cc] = big->t.host[r * sn + cc] + small->t.host[cc];
       }, 64);
     } else if (a->shape == b->shape) {
       ToLogical(a);
       ToLogical(b);
-      ParFor(y.size(), [&](std::size_t lo, std::size_t hi) {
+      PoolFor(y.size(), [&](std::size_t lo, std::size_t hi) {
         for (std::size_t i = lo; i < hi; ++i) y[i] = a->t.host[i] + b->t.host[i];
       }, 8192);
     } else {
@@ -626,7 +626,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     const bool tanh_form = n.AttrBool("approximate");
     std::vector<float> y(x->t.host.size());
     const float* xp = x->t.host.data();
-    ParFor(y.size(), [&](std::size_t b, std::size_t en) {
+    PoolFor(y.size(), [&](std::size_t b, std::size_t en) {
       for (std::size_t i = b; i < en; ++i) {
         const float v = xp[i];
         y[i] = tanh_form ? 0.5F * v * (1.0F + std::tanh(0.7978845608028654F * (v + 0.044715F * v * v * v)))
@@ -725,7 +725,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     if (cs->t.host.size() != N * D || sn->t.host.size() != N * D) return Fail(e, "rope: cos/sin table is not [N, head_dim]");
     std::vector<float> y(x->t.host.size());
     const float* xp = x->t.host.data();
-    ParFor(N, [&](std::size_t b, std::size_t en) {
+    PoolFor(N, [&](std::size_t b, std::size_t en) {
       for (std::size_t t = b; t < en; ++t)
         for (std::size_t h = 0; h < Hh; ++h) {
           const float* xr = xp + (t * Hh + h) * D;
@@ -856,7 +856,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
       for (std::size_t b = 0; b < B; ++b)
         for (std::size_t h = 0; h < heads; ++h) head_task(b, h, true);
     } else {
-      ParFor(B * heads, [&](std::size_t lo, std::size_t hi) {
+      PoolFor(B * heads, [&](std::size_t lo, std::size_t hi) {
         for (std::size_t t = lo; t < hi; ++t) head_task(t / heads, t % heads, false);
       }, 1);
     }
@@ -982,7 +982,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     if (ax != -1 && ax != static_cast<int>(x->shape.size()) - 1) return Fail(e, "softmax: only the last axis is implemented");
     const std::size_t C = static_cast<std::size_t>(x->shape.back()), R = x->t.host.size() / C;
     std::vector<float> y(x->t.host.size());
-    ParFor(R, [&](std::size_t b, std::size_t en) {
+    PoolFor(R, [&](std::size_t b, std::size_t en) {
       for (std::size_t r = b; r < en; ++r) {
         const float* p = x->t.host.data() + r * C;
         float m = p[0];
@@ -1062,7 +1062,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
       batch *= static_cast<std::size_t>(a->shape[i]);
     }
     std::vector<float> y(batch * M * N);
-    ParFor(batch * M, [&](std::size_t lo, std::size_t hi) {
+    PoolFor(batch * M, [&](std::size_t lo, std::size_t hi) {
       for (std::size_t r = lo; r < hi; ++r) {
         const std::size_t bi = r / M;
         const float* ap = a->t.host.data() + r * K;
