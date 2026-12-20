@@ -249,6 +249,11 @@ class Session final {
   /// WMMA flash for a chunk) instead of the unified launcher, whose
   /// arithmetic differs in the last bits; the layer-synchronous schedule is
   /// the same.
+  /// Single-token decode of 2..kMaxVerify sessions in one joint pass: the
+  /// QKV, output, FFN and head GEMMs run once over all sessions' rows (the
+  /// weights are read once); RoPE, the KV write and attention stay
+  /// per-session. False with nothing mutated when the batch is not eligible.
+  [[nodiscard]] static bool DecodeBatchJoint(std::span<BatchItem> items);
   [[nodiscard]] static bool DecodeBatchImpl(std::span<BatchItem> items,
                                             bool exact,
                                             std::string* error_msg);

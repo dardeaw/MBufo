@@ -1190,6 +1190,187 @@ bool Session::StepBatchExact(std::span<BatchItem> items,
   return DecodeBatchImpl(items, /*exact=*/true, error_msg);
 }
 
+bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
+  namespace mb = core::compute::mixed_batch;
+  namespace blocked = core::compute::blocked_kv;
+  const auto count = static_cast<std::uint32_t>(items.size());
+  if (count < 2 || count > kMaxVerify || !UnifiedBatchEnabled())
+    return false;
+  Model* model =
+      (items[0].session != nullptr) ? items[0].session->model_.get() : nullptr;
+  if (model == nullptr)
+    return false;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    Session* s = items[i].session;
+    if (s == nullptr || s->model_.get() != model || items[i].tokens.size() != 1 ||
+        !s->impl_->tap_layers_.empty() ||
+        s->impl_->length + 1 > s->impl_->capacity)
+      return false;
+    for (std::size_t j = 0; j < i; ++j)
+      if (items[j].session == s)
+        return false;
+  }
+  std::string scratch_error;
+  if (!model->EnsureMixedScratch(mb::MixedBatchScratchBytes(items.size()),
+                                 &scratch_error))
+    return false;
+  const auto& w = *model->weights_;
+  const auto& c = w.config;
+  const std::uint32_t hidden = c.hidden_size;
+  const std::uint32_t d = c.head_dim;
+  const std::uint32_t qdim = c.num_heads * d;
+  const std::uint32_t kvdim = c.num_kv_heads * d;
+  const bool use_blocked = model->options_.kv_cache_quant == "q8";
+  hipStream_t stream = 0;
+  auto& i0 = *items[0].session->impl_;
+  const auto gemm = [&](const auto& weight, const float* in, float* out,
+                        std::uint32_t n_out, std::uint32_t n_in) {
+    GlimmerGemm(weight, in, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes,
+                i0.wdq, i0.wdq_bytes, &i0.predq, out, count, n_out, n_in,
+                stream);
+  };
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& impl = *items[i].session->impl_;
+    const std::int32_t token = items[i].tokens[0];
+    (void)hipMemcpyAsync(impl.d_tokens, &token, sizeof(token),
+                         hipMemcpyHostToDevice, stream);
+    if (use_blocked) {
+      const std::uint32_t pos = impl.length;
+      (void)hipMemcpyAsync(impl.d_pos, &pos, sizeof(pos), hipMemcpyHostToDevice,
+                           stream);
+    }
+    kernels::Embed(w.token_embd.device, w.token_embd.type, impl.d_tokens,
+                   i0.hidden + i * hidden, 1, hidden, stream);
+  }
+  kernels::RmsNormPlain(i0.hidden, i0.hidden, count, hidden, c.rms_eps, stream);
+  mb::MixedBlk blks[mb::kMaxMixedBlks];
+  const float score_scale = 1.0F / std::sqrt(static_cast<float>(d));
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    const auto& l = w.layers[il];
+    const bool swa = c.LayerIsSwa(il);
+    const std::uint32_t window = swa ? c.sliding_window : 0;
+    kernels::RmsNorm(i0.hidden, static_cast<const float*>(l.attn_norm.device),
+                     i0.normed, count, hidden, c.rms_eps, stream);
+    gemm(l.wq, i0.normed, i0.qbuf, qdim, hidden);
+    gemm(l.wk, i0.normed, i0.kbuf, kvdim, hidden);
+    gemm(l.wv, i0.normed, i0.vbuf, kvdim, hidden);
+    kernels::RmsNorm(i0.qbuf, static_cast<const float*>(l.attn_q_norm.device),
+                     i0.qbuf, count * c.num_heads, d, c.rms_eps, stream);
+    kernels::RmsNorm(i0.kbuf, static_cast<const float*>(l.attn_k_norm.device),
+                     i0.kbuf, count * c.num_kv_heads, d, c.rms_eps, stream);
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& impl = *items[i].session->impl_;
+      float* qrow = i0.qbuf + i * qdim;
+      float* krow = i0.kbuf + i * kvdim;
+      float* vrow = i0.vbuf + i * kvdim;
+      if (swa) {
+        kernels::Rope(qrow, 1, c.num_heads, d, impl.length, c.rope_theta_swa,
+                      stream);
+        kernels::Rope(krow, 1, c.num_kv_heads, d, impl.length,
+                      c.rope_theta_swa, stream);
+      }
+      if (use_blocked) {
+        (void)blocked::QuantizeKvRows(krow, kvdim, d, impl.buffers.kv_bk[il],
+                                      kvdim, c.num_kv_heads, d, 1,
+                                      blocked::KvCodec::kQ8, 127.0F, 34,
+                                      impl.d_pos, stream);
+        (void)blocked::QuantizeKvRows(vrow, kvdim, d, impl.buffers.kv_bv[il],
+                                      kvdim, c.num_kv_heads, d, 1,
+                                      blocked::KvCodec::kQ8, 127.0F, 34,
+                                      impl.d_pos, stream);
+      } else {
+        kernels::StoreKvF16(krow, impl.buffers.kv_k[il], 1, kvdim, impl.length,
+                            stream);
+        kernels::StoreKvF16(vrow, impl.buffers.kv_v[il], 1, kvdim, impl.length,
+                            stream);
+      }
+    }
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      Session* s = items[i].session;
+      auto& impl = *s->impl_;
+      mb::MixedBlk& b = blks[i];
+      b.q = i0.qbuf + i * qdim;
+      b.gate = nullptr;
+      b.out = i0.attn_out + i * qdim;
+      b.head_dim = d;
+      b.heads = c.num_heads;
+      b.kv_heads = c.num_kv_heads;
+      b.score_scale = score_scale;
+      b.q_stride = 0;
+      b.k_stride = 0;
+      b.v_stride = 0;
+      b.k_head_stride = 0;
+      b.v_head_stride = 0;
+      b.gate_stride = 0;
+      b.out_stride = 0;
+      b.key_block_bytes = 34;
+      b.value_block_bytes = 34;
+      if (!use_blocked) {
+        b.k = impl.buffers.kv_k[il];
+        b.v = impl.buffers.kv_v[il];
+        b.k_codec = mb::MixedKvCodec::kF16;
+        b.v_codec = mb::MixedKvCodec::kF16;
+        b.window = window;
+        b.kv_len = impl.length + 1;
+        b.q_pos_base = impl.length;
+        b.n_rows = 1;
+      } else {
+        const std::uint8_t* k2 = nullptr;
+        const std::uint8_t* v2 = nullptr;
+        const std::uint32_t* sp = nullptr;
+        std::uint32_t rebased = 0;
+        SwaShiftedKV(*s, il, window, impl.length, stream, k2, v2, sp, rebased);
+        (void)sp;
+        b.k = k2;
+        b.v = v2;
+        b.k_codec = mb::MixedKvCodec::kQ8;
+        b.v_codec = mb::MixedKvCodec::kQ8;
+        b.window = 0;
+        b.kv_len = rebased + 1;
+        b.q_pos_base = rebased;
+        b.n_rows = 1;
+      }
+    }
+    if (!mb::LaunchMixedBatchAttention(blks, items.size(), model->mixed_scratch_,
+                                       model->mixed_scratch_bytes_, stream)) {
+      // The unified launcher refused: each session's own attention core runs
+      // on its row (the K/V are already stored).
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        auto& impl = *items[i].session->impl_;
+        (void)hipMemcpyAsync(impl.qbuf, i0.qbuf + i * qdim,
+                             qdim * sizeof(float), hipMemcpyDeviceToDevice,
+                             stream);
+        ForwardLayerAttn(*items[i].session, il, 1, impl.length, stream,
+                         /*try_unified=*/false);
+        (void)hipMemcpyAsync(i0.attn_out + i * qdim, impl.attn_out,
+                             qdim * sizeof(float), hipMemcpyDeviceToDevice,
+                             stream);
+      }
+    }
+    ForwardLayerPost(*items[0].session, il, count, i0.length, stream, nullptr);
+  }
+  kernels::RmsNorm(i0.hidden, static_cast<const float*>(w.output_norm.device),
+                   i0.normed, count, hidden, c.rms_eps, stream);
+  float* rows_out = i0.verify_logits;
+  gemm(w.output, i0.normed, rows_out, c.vocab_size, hidden);
+  const std::size_t total = static_cast<std::size_t>(count) * c.vocab_size;
+  if (c.logit_scale != 1.0F)
+    kernels::ScaleInplace(rows_out, c.logit_scale, total, stream);
+  kernels::SoftCap(rows_out, c.final_logit_softcapping, total, stream);
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& impl = *items[i].session->impl_;
+    (void)hipMemcpyAsync(impl.logits, rows_out + i * c.vocab_size,
+                         static_cast<std::size_t>(c.vocab_size) * sizeof(float),
+                         hipMemcpyDeviceToDevice, stream);
+    (void)hipMemcpyAsync(impl.host_logits.data(), impl.logits,
+                         impl.host_logits.size() * sizeof(float),
+                         hipMemcpyDeviceToHost, stream);
+    impl.length += 1;
+  }
+  (void)hipStreamSynchronize(stream);
+  return true;
+}
+
 bool Session::DecodeBatchImpl(std::span<BatchItem> items, bool exact,
                               std::string* error_msg) {
   namespace mb = core::compute::mixed_batch;
@@ -1200,6 +1381,9 @@ bool Session::DecodeBatchImpl(std::span<BatchItem> items, bool exact,
   };
   if (items.empty() || items.size() > mb::kMaxMixedBlks)
     return fail("glimmer DecodeBatch needs 1..32 batch items");
+  // Decode-only batches share one weight pass across the sessions.
+  if (DecodeBatchJoint(items))
+    return true;
   Model* model =
       (items[0].session != nullptr) ? items[0].session->model_.get() : nullptr;
   if (model == nullptr)
