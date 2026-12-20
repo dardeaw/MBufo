@@ -68,7 +68,8 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 
 | 类别 | 模型（新 → 旧） |
 | --- | --- |
-| **视觉（VLM）** | LFM3-VL-2B · Qwen3.5-4B Opus-Distilled v2 · Qwen3.5 (4B / 2B) · Qwen3-VL-2B · InternVL2.5-1B |
+| **多模态 LLM** *（经 `/v1/vision`）* | Qwen3.5-4B Opus-Distilled v2 *（推理蒸馏 + 原厂 ViT）* · Qwen3.5 (4B / 2B) |
+| **视觉（VLM）** | LFM3-VL-2B · Qwen3-VL-2B · InternVL2.5-1B |
 | **OCR** | PP-OCRv5 · GOT-OCR2 |
 | **语音（ASR / TTS）** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
 | **决策** | D3-Decide (lite / nano / mini / turbo / ultra) |

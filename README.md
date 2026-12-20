@@ -67,7 +67,8 @@ Models are split by execution backend (**GPU** and **NPU**) and category, ordere
 
 | Category | Models (newest → oldest) |
 | --- | --- |
-| **Vision (VLM)** | LFM3-VL-2B · Qwen3.5-4B Opus-Distilled v2 · Qwen3.5 (4B / 2B) · Qwen3-VL-2B · InternVL2.5-1B |
+| **Multimodal LLM** *(via `/v1/vision`)* | Qwen3.5-4B Opus-Distilled v2 *(reasoning distill + stock ViT)* · Qwen3.5 (4B / 2B) |
+| **Vision (VLM)** | LFM3-VL-2B · Qwen3-VL-2B · InternVL2.5-1B |
 | **OCR** | PP-OCRv5 · GOT-OCR2 |
 | **Audio (ASR / TTS)** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
 | **Decision** | D3-Decide (lite / nano / mini / turbo / ultra) |
