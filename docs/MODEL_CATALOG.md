@@ -25,6 +25,7 @@ Routing is strictly **artifact-driven** (`gpu_hip` / `npu` / `npu_sidecar`); see
 | **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF | `qwen35moe` coding/CTF fine-tunes (`-GGUF-MTP`) |
 | **GPT-OSS 20B / 120B** | 20B / 117B MoE | — | `gpu_hip` GGUF | Native MXFP4 GEMM; zero-copy streaming for 120B |
 | **Muse Glimmer 30B** | 30B | DFlash2 | `gpu_hip` GGUF | ATEM tool calling, W8A8 / Q8_0 |
+| **NemoChonk-Nano 95B-A7B (Mistral 5 Nano)** | 95B-A7B MoE | MTP | `gpu_hip` GGUF | Hybrid GDN + MQA/indexer, 512 experts / top-10, Mistral v15 tool calls; MXFP4_MOE and UD-Q4_K_XL |
 | **Llama-3.1-8B** | 8B Dense | — | `gpu_hip` GGUF | Standard dense GQA |
 | **DeepSeek V4 / V4.1 Flash** | MoE | DSpark | `gpu_hip` GGUF | MLA decode, IQ2/Q2/Q8 / UD-IQ2_XXS + Engram |
 | **Qwen3.5 Dense (0.8B / 2B / 4B / 9B)** | 0.8–9B Dense | — | `gpu_hip` GGUF | Hybrid GDN/attn (`qwen35`); 4B also has NPU safetensors vision card |
@@ -84,6 +85,7 @@ Per-model tuning and benchmark folders: [docs/models/README.md](models/README.md
 | **Gemma 4 (26B-A4B, E4B, E2B, 12B)** | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16 / BF16 / F32 | same (Q4_0 fast MoE path) |
 | **GPT-OSS 20B / 120B** | Q8_0, Q5_0, Q4_K, F16 / BF16 / F32 | MXFP4 (native), Q4_0, Q8_0, Q5_1 |
 | **Muse Glimmer, Llama-3.1** | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16 / BF16 / F32 | — |
+| **NemoChonk (Mistral 5 Nano)** | MXFP4_MOE, UD-Q4_K_XL (Q8_0 / F16 / F32 norms and mix weights) | MXFP4, Q4_K |
 | **DeepSeek V4 / V4.1 Flash** | Mixed IQ2_XXS / Q2_K / Q8_0 (V4.1: UD-IQ2_XXS) | IQ2_XXS, Q2_K, Q4_K (V4.1: streamed IQ1_S) |
 | **Inkling-2-Mini** | Q8_0, Q4_K, Q5_K, Q6_K kept (others→F16) | NVFP4→Q4_0; Q4_0, Q8_0 kept; K-quants→Q8_0 |
 | **Laguna 2.1 (XS / S)** | Q4_K_M; BF16→F16 at load | Q6_K expert-down→Q8_0 at load |

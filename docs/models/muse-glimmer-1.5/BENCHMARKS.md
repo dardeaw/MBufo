@@ -40,5 +40,45 @@ prefill is much slower than decode-only. Not yet investigated: whether
 whether the prefill chunk can ride the joint pass (`DecodeBatchWithChunk`
 still uses the per-session loop).
 
-Decode with the DFlash2 draft (single stream): 15.0-18.2 tok/s, acceptance
-17-19%, versus 12.2 tok/s plain.
+## Prefill
+
+Synthetic text, cold, `-c 16384`, HTTP `usage` (llama.cpp: `llama-server`
+`/completion` timings, same prompts):
+
+| Prompt tokens | MBufo | llama.cpp |
+| --- | --- | --- |
+| about 2.7K | 460-465 tok/s | 439 tok/s |
+| about 10K | 462-470 tok/s | 388 tok/s |
+
+Profile of a 10K-token prefill (`rocprofv3 --kernel-trace`): the tiled F16
+WMMA GEMM takes 16.0 s of 22 s (73%, about 35 TFLOPS), weight dequantization
+2.4 s (11%, repeated for every 2,048-token pass because prefix-cache boundaries
+split the prompt), F32-to-F16 activation conversion 1.0 s, flash attention
+0.9 s. Routing the same F16 weights through hipBLASLt instead gave 464-469
+tok/s (+1%), so the GEMM is near the hardware's F16 rate. The 550 tok/s goal
+was not reached.
+
+## Decode with DFlash2
+
+`--speculative dflash2 --dflash-model draft/dflash-Q4_K_M.gguf`, single stream,
+300 greedy tokens, three prompts (plain decode: 12.8 tok/s on each):
+
+| Draft | Prompt 1 | Prompt 2 | Prompt 3 |
+| --- | --- | --- | --- |
+| `dflash-Q4_K_M` | 49.9 tok/s | 29.8 tok/s | **66.5 tok/s** |
+| `dflash-Q8_0` | 29.9 tok/s | 17.9 tok/s | 43.8 tok/s |
+| `prakhar-Q2_K` | does not load (draft tensors fail to bind) | | |
+
+X Greedy output matches plain decoding exactly on
+prompt 1; on prompts 2 and 3 it diverges after 111 and 559 characters (batched
+verification rounds differently from single-row decode at near-tied logits).
+
+DFlash2 serves one stream at a time: 4 concurrent clients reach only 8 tok/s
+aggregate with the draft on, against 35.5 tok/s without it. Use plain decoding
+when several clients are active.
+
+## Verification suite
+
+`tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder` passes
+plain (ladder 9/9 at 0 / 2048 / 8192 tokens) and with DFlash2 (6/6 at 0 / 2048).
+Numeric and bench suites do not apply (`mbufo bench` is Qwen-only).

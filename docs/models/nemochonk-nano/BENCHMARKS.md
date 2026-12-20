@@ -23,10 +23,44 @@ perplexity, no reference comparison.
 
 ## Speed (single stream)
 
-| Quantization | Decode | Prefill (27 tokens) |
-| --- | --- | --- |
-| MXFP4_MOE | 38.0 tok/s | 252.8 tok/s |
-| UD-Q4_K_XL | 38.0 tok/s | not measured |
+| Quantization | Decode (plain) | Decode (MTP) | Prefill |
+| --- | --- | --- | --- |
+| MXFP4_MOE | 38.0 tok/s | **62-100 tok/s** | see ladder below |
+| UD-Q4_K_XL | 38.0 tok/s | not measured | not measured |
+
+Prefill ladder (MXFP4_MOE, synthetic text, cold, thinking on, HTTP `usage`):
+
+| Prompt tokens | Prefill |
+| --- | --- |
+| 658 | 1,605 tok/s |
+| 2,562 | 2,074 tok/s |
+| 5,102 | 1,651 tok/s |
+| 9,944 | 2,109 tok/s |
+
+The earlier 253 tok/s figure came from a 27-token prompt and is dominated by
+fixed per-pass cost; it is not the throughput.
+
+## Speculative decoding (MTP)
+
+`--speculative mtp --mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf -d 5`,
+MXFP4_MOE, `-j 2`, 300 greedy tokens per prompt:
+
+| Prompt | Plain | MTP (client) | Accepted / proposed |
+| --- | --- | --- | --- |
+| 1 | 38 tok/s | 77.7 tok/s | 189 / 262 |
+| 2 | 38 tok/s | 62.0 tok/s | 155 / 300 |
+| 3 | 38 tok/s | 100.0 tok/s | 106 / 122 |
+
+Greedy output is byte-identical to plain decoding on all three prompts. MTP
+under concurrent clients and with UD-Q4_K_XL was not measured.
+
+## Verification suite
+
+`tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder
+--tool-lengths 0,2048,8192` passes (tool ladder 9/9) with MTP on. The numeric
+and bench suites do not apply: `mbufo bench` only supports the Qwen executor.
+The full `tools/bench/model-bench.py` harness was not run (it needs a
+reference server, and none exists for this architecture).
 
 ## Concurrency (MXFP4_MOE, `-j 4`, 200 tokens each, HTTP)
 
@@ -37,4 +71,4 @@ perplexity, no reference comparison.
 | 3 decode + one 4k-token prompt | batched, layered prefill | 54.8 tok/s while the prompt prefills; the prompt finishes in 8.5 s |
 
 With `-j 1` the same 4 clients queue one at a time (38.2 tok/s).
-Not measured: batched width 8, long contexts, MTP.
+Not measured: batched width 8, long contexts, MTP under concurrency.

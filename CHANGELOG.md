@@ -3,6 +3,37 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.2.0 (2026-12-21) - NemoChonk-Nano (Mistral 5 Nano) and Glimmer 1.5 engines, MTP/DFlash2 speculative decoding
+
+### New features
+- **NemoChonk-Nano-95B-A7B-Preview engine ("Mistral 5 Nano")** (`feat(nemochonk)`): GPU engine built on the mbufo runner foundation (`HipTextModelRunner`, `TextModelRunner` NVI contract), no upstream-only code paths. 40 layers of hybrid GDN + MQA/indexer attention, 512 experts / 10 routed, tekken tokenizer, Mistral v15 chat template. Loads `MXFP4_MOE` and `UD-Q4_K_XL`, including the F16 mix weights and Q8_0 indexer projection of the MXFP4 file (widened on upload).
+- **Mixed-batch scheduling for NemoChonk**: batched decode for 2..8 sessions (`batched-w2..w8` plans), layered prefill with yield points so decoders keep running during a long prompt, and the shared mixed prefill/decode capability flags.
+- **NemoChonk MTP speculative decoding** (`--speculative mtp --mtp-model <sidecar> -d 5`): the NemoChonk MTP sidecar (nextn block) drives verification through the shared `SpeculativeVerifier`; greedy output is identical to plain decoding on the three tested prompts.
+- **Mistral v15 tool calls** (`[TOOL_CALLS]name[ARGS]{json}`): new `ToolFormat::kMistral`, `MistralDialect`, a streaming-safe parser and the runner hook. Tool-call markers without a `<` are now found by `EarliestMarker`.
+- **Muse Glimmer 1.5 30B**: chat template and sliding-window attention for the 1.5 line, IQ3_XXS / IQ3_S / IQ2_S weight support, DFlash2 draft binding (community `dflash-*` drafts), model card.
+- **`docs/NEW_ENGINE_GUIDE.md`**: rules for adding an engine on the mbufo foundation.
+- Catalog: `nemochonk-nano-95b-a7b` registered in `model_mapping.json` and the three model catalogs; Glimmer entry lists the new quants.
+
+### Performance (Strix Halo gfx1151, `.55`, greedy)
+- **NemoChonk MXFP4_MOE**: prefill **1,600-2,100 tok/s** (512-8K prompts); decode 38 tok/s plain, **62-100 tok/s with MTP** (acceptance 56-87%); 4 concurrent clients **97 tok/s** aggregate (2.5x).
+- **Glimmer 30B Q4_K_XL**: prefill **460-470 tok/s** (llama.cpp HIP: 439 at 2K, 388 at 8K); decode 12.8 tok/s plain (llama.cpp 14.1); with the `dflash-Q4_K_M` draft **30-66 tok/s** (median 50) on three prompts.
+- **Glimmer joint decode pass** (`Session::DecodeBatchJoint`): batched sessions now share one weight read for QKV, FFN and the output head; 4 clients 13.1 -> 35.5 tok/s (llama.cpp 47.9).
+
+### Bug fixes
+- Tool calls written inside an unclosed reasoning block (ATEM and Mistral headers are self-identifying) were left in `reasoning_content`; they are now parsed as calls.
+- `tools/bench/verify_suite.py` and `tool_ladder.py`: token budgets were too small for reasoning models (empty content with `finish=length`); raised to 768 / 1024.
+
+### Verification
+- `verify_suite.py` semantic, tools_noop and tool_ladder (0 / 2048 / 8192 tokens) pass on NemoChonk MXFP4_MOE with MTP (9/9 ladder) and on Glimmer Q4_K_XL, plain and with DFlash2 (ladder 9/9 and 6/6).
+- Not covered: the numeric and bench suites (`mbufo bench` only supports the Qwen executor), vision/mmproj for NemoChonk, prefix-cache snapshots for NemoChonk, UD-Q4_K_XL under MTP, and the full `model-bench.py` harness (no llama.cpp reference exists for the `nemochonk` architecture).
+
+### Known limitations
+- Glimmer prefill target of 550 tok/s was **not reached** (460-470): 73% of prefill time is the tiled F16 WMMA GEMM at about 35 TFLOPS; a hipBLASLt A/B gave +1%. Per-chunk weight dequantization costs another 11% because prefix-cache boundaries split long prompts into 2,048-token passes.
+- Glimmer with DFlash2 is single-stream: 4 concurrent clients reach only 8 tok/s aggregate (plain batched decode: 35.5 tok/s). Use plain decoding for concurrent serving.
+- Glimmer greedy output with DFlash2 diverges from plain decoding at near-tied logits in 2 of 3 prompts (batched verification numerics); not bit-identical.
+- No split-K or flash-attention changes were made in this release: Glimmer already uses the shared WMMA flash prefill and Split-K decode readers, and NemoChonk keeps its own attention kernels.
+- `mbufo.service` on `.55` still sets `LD_LIBRARY_PATH=/opt/rocm/lib`; the NPU node there is wedged and needs a driver reset.
+
 ## v1.1.0 (2026-12-17) - LFM3 speed pass, admin download worker, memory-bar truth fixes
 
 ### New features

@@ -25,6 +25,7 @@
 | **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF | `qwen35moe` 程式開發／CTF 微調版（`-GGUF-MTP`） |
 | **GPT-OSS 20B / 120B** | 20B / 117B MoE | — | `gpu_hip` GGUF | 原生 MXFP4 GEMM；120B 支援零拷貝串流 |
 | **Muse Glimmer 30B** | 30B | DFlash2 | `gpu_hip` GGUF | ATEM 工具呼叫、W8A8 / Q8_0 |
+| **NemoChonk-Nano 95B-A7B（Mistral 5 Nano）** | 95B-A7B MoE | MTP | `gpu_hip` GGUF | 混合 GDN + MQA/indexer、512 專家 / top-10、Mistral v15 工具呼叫；MXFP4_MOE 與 UD-Q4_K_XL |
 | **Llama-3.1-8B** | 8B Dense | — | `gpu_hip` GGUF | 標準 Dense GQA |
 | **DeepSeek V4 / V4.1 Flash** | MoE | DSpark | `gpu_hip` GGUF | MLA decode、IQ2/Q2/Q8 / UD-IQ2_XXS + Engram |
 | **Qwen3.5 Dense（0.8B / 2B / 4B / 9B）** | 0.8–9B Dense | — | `gpu_hip` GGUF | Hybrid GDN/attn（`qwen35`）；4B 另有 NPU safetensors 視覺卡片 |
@@ -84,6 +85,7 @@
 | **Gemma 4（26B-A4B、E4B、E2B、12B）** | Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、F16 / BF16 / F32 | 同左（Q4_0 走快速 MoE 路徑） |
 | **GPT-OSS 20B / 120B** | Q8_0、Q5_0、Q4_K、F16 / BF16 / F32 | MXFP4（原生）、Q4_0、Q8_0、Q5_1 |
 | **Muse Glimmer、Llama-3.1** | Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、F16 / BF16 / F32 | — |
+| **NemoChonk（Mistral 5 Nano）** | MXFP4_MOE、UD-Q4_K_XL（範數與混合權重為 Q8_0 / F16 / F32） | MXFP4、Q4_K |
 | **DeepSeek V4 / V4.1 Flash** | IQ2_XXS / Q2_K / Q8_0 混合（V4.1：UD-IQ2_XXS） | IQ2_XXS、Q2_K、Q4_K（V4.1：串流 IQ1_S） |
 | **Inkling-2-Mini** | 保留 Q8_0、Q4_K、Q5_K、Q6_K（其他→F16） | NVFP4→Q4_0；保留 Q4_0、Q8_0；K-quant→Q8_0 |
 | **Laguna 2.1（XS / S）** | Q4_K_M；BF16 載入時轉 F16 | Q6_K 專家 down 載入時轉 Q8_0 |

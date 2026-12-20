@@ -922,15 +922,19 @@
    },
    "quant_formats": {
     "dense_attention": [
-     "W8A8",
-     "Q8_0",
+     "BF16",
+     "F16",
+     "F32",
+     "IQ2_S",
+     "IQ3_S",
+     "IQ3_XXS",
+     "Q2_K",
      "Q4_0",
      "Q4_K",
      "Q5_K",
      "Q6_K",
-     "F16",
-     "BF16",
-     "F32"
+     "Q8_0",
+     "W8A8"
     ],
     "routed_experts": [],
     "recommended": "UD-Q4_K_XL"
@@ -953,6 +957,66 @@
    "status": "production",
    "default_subdir": "muse-glimmer-30b",
    "certified_quants": [
+    "UD-Q4_K_XL",
+    "UD-Q2_K_XL"
+   ]
+  },
+  {
+   "id": "nemochonk-nano-95b-a7b",
+   "name": "NemoChonk-Nano 95B-A7B (Mistral 5 Nano)",
+   "task": "chat",
+   "params": "95B-A7B MoE",
+   "engine": "nemochonk",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "nemochonk"
+    ],
+    "filename_patterns": [
+     "*NemoChonk*",
+     "*nemochonk*"
+    ]
+   },
+   "huggingface": {
+    "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "repos": [
+     "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+    ],
+    "url": "https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q4_K",
+     "Q6_K",
+     "F16",
+     "F32"
+    ],
+    "routed_experts": [
+     "MXFP4",
+     "Q4_K"
+    ],
+    "recommended": "MXFP4_MOE"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "mtp"
+   ],
+   "kv_cache": [
+    "f16"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "status": "preview",
+   "default_subdir": "nemochonk-nano",
+   "certified_quants": [
+    "MXFP4_MOE",
     "UD-Q4_K_XL"
    ]
   },

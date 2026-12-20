@@ -5,6 +5,18 @@
 最初源自 [gufo](https://github.com/gufo-org/gufo)，之后已大幅重写。
 
 > [English Version](README.md) · [繁體中文版](README.zh-Hant.md)
+
+## 主打模型
+
+本版起 MBufo 以两款旗舰模型为主线：**Mistral 5 Nano**（NemoChonk-Nano-95B-A7B-Preview）与 **Qwen4-35B-A3B**。
+
+| 模型 | Prefill | Decode | 备注 |
+| --- | --- | --- | --- |
+| **Mistral 5 Nano** 95B-A7B，MXFP4_MOE / UD-Q4_K_XL | 1,600–2,100 tok/s（512–8K 提示） | 常规 38 tok/s，**MTP 62–100 tok/s**（greedy 输出相同）；4 路并发合计 97 tok/s | 混合批处理解码、分层预填充、Mistral 工具调用。该架构没有 llama.cpp 可对照。 |
+| **Qwen4-35B-A3B** Q4_K_XL / Q4_K_M | 3,051（2K）/ 2,735（128K） | 87 tok/s（散文），重复文本最高 218 | 见 §1 单流表。 |
+
+MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 tok/s（预填充与 MTP 未测）。详情：
+[NemoChonk-Nano](docs/models/nemochonk-nano/README.md)、[性能](docs/models/nemochonk-nano/BENCHMARKS.md)。
 <img width="1429" alt="MBufo Multi-Model Router & Control Plane (/admin)" src="assets/mbufo-admin.png" />
 
 **核心特点**

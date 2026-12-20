@@ -6,6 +6,19 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 
 > [繁體中文版](README.zh-Hant.md) · [简体中文版](README.zh-CN.md)
 
+## Headline models
+
+From this release MBufo is positioned around two flagship models:
+**Mistral 5 Nano** (NemoChonk-Nano-95B-A7B-Preview) and **Qwen4-35B-A3B**.
+
+| Model | Prefill | Decode | Notes |
+| --- | --- | --- | --- |
+| **Mistral 5 Nano** 95B-A7B, MXFP4_MOE / UD-Q4_K_XL | 1,600-2,100 tok/s (512-8K prompts) | 38 tok/s plain, **62-100 tok/s with MTP** (greedy output identical); 4 clients: 97 tok/s aggregate | Mixed-batch decode, layered prefill, Mistral tool calls. No llama.cpp reference exists for this architecture. |
+| **Qwen4-35B-A3B** Q4_K_XL / Q4_K_M | 3,051 (2K) / 2,735 (128K) | 87 tok/s (prose), up to 218 (repetitive) | See the single-stream table in §1. |
+
+MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the same 38 tok/s plain (prefill and MTP not measured). Per-model details:
+[NemoChonk-Nano](docs/models/nemochonk-nano/README.md), [benchmarks](docs/models/nemochonk-nano/BENCHMARKS.md).
+
 <img width="1429" alt="MBufo Multi-Model Router & Control Plane (/admin)" src="assets/mbufo-admin.png" />
 
 **Key features**
@@ -17,7 +30,7 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 - **FlashAttention and Split-K attention**: WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K (§2).
 - **Efficient KV cache**: blocked INT8 and compact 4-bit layouts that cut the memory each session holds (§2).
 - **Low-precision compute**: quantized weights reduce memory traffic and cost (§2).
-- **Speculative decoding**: MTP, DFlash and DSpark drafting (§1).
+- **Speculative decoding**: MTP (Mistral 5 Nano, Qwen), DFlash2 (Glimmer 1.5, Qwen) and DSpark drafting (§1).
 
 **Contents:** [Key Highlights](#mbufo-key-highlights) ·
 [§1 High Concurrency Architecture](#1-high-concurrency-architecture) ·
