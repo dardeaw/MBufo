@@ -49,6 +49,12 @@ struct GemmaToolSyntax {
 };
 
 // Muse Glimmer native tool-call framing (canonical chat template).
+// Mistral v15: [TOOL_CALLS]name[ARGS]{json object}, one marker per call.
+struct MistralToolSyntax {
+  static constexpr std::string_view kCallsOpen = "[TOOL_CALLS]";
+  static constexpr std::string_view kArgs = "[ARGS]";
+};
+
 struct AtemToolSyntax {
   static constexpr std::string_view kCallsOpen = "<atem:function_calls>";
   static constexpr std::string_view kInvokeOpen = "<atem:invoke";
@@ -107,6 +113,12 @@ ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
           models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpen)
     // (Phase 2: served by DeepSeekDialect.)
     return DeepSeekDialectInstance().Markers().reasoning_envelope;
+  // ATEM and Mistral headers are self-identifying: a reasoning block that ends
+  // (EOS) with the call written inside it still carries that call.
+  if (markers.size() == 1 &&
+      (markers.front() == AtemToolSyntax::kCallsOpen ||
+       markers.front() == MistralToolSyntax::kCallsOpen))
+    return markers;
   // Gemma never emits a reasoning envelope: no thought tags means no
   // implicit reasoning boundary to detect, constrained or not.
   return {};
@@ -1252,12 +1264,6 @@ void ParseAtemCalls(
     }
   }
 }
-
-// Mistral v15: [TOOL_CALLS]name[ARGS]{json object}, one marker per call.
-struct MistralToolSyntax {
-  static constexpr std::string_view kCallsOpen = "[TOOL_CALLS]";
-  static constexpr std::string_view kArgs = "[ARGS]";
-};
 
 // End (exclusive) of the JSON object that starts at text[0] == '{', or npos
 // while it is unfinished.

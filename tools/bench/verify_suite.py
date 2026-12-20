@@ -227,7 +227,7 @@ def run_tools_noop(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
             "model": model_id,
             "messages": [{"role": "user", "content": c["prompt"]}],
             "temperature": 0.0,
-            "max_tokens": 128,
+            "max_tokens": 768,
         }
         body.update(c["extra"])
         resp = http_json(base_url + "/v1/chat/completions", body)
@@ -278,7 +278,7 @@ def run_tool_loop(
             "tools": tools,
             "temperature": 0.0,
             "presence_penalty": 0.0,
-            "max_tokens": 128,
+            "max_tokens": 768,
         })
         m = resp["choices"][0]["message"]
         tcs = m.get("tool_calls") or []
@@ -299,7 +299,7 @@ def run_tool_loop(
             "tools": tools,
             "temperature": 0.0,
             "presence_penalty": 0.0,
-            "max_tokens": 128,
+            "max_tokens": 768,
         })
         final_text = (resp["choices"][0]["message"].get("content") or "").strip()
     final_ok = "42719" in final_text
@@ -321,7 +321,7 @@ def run_tool_loop(
             "top_p": 0.8,
             "top_k": 20,
             "presence_penalty": 0.0,
-            "max_tokens": 128,
+            "max_tokens": 768,
         })
         ch = resp["choices"][0]
         m = ch["message"]

@@ -80,7 +80,7 @@ TOOL_CHOICE = _args.tool_choice
 LENGTHS = [int(x) for x in _args.lengths.split(",")]
 
 
-def call(messages, max_tokens=256):
+def call(messages, max_tokens=1024):
     body = json.dumps({"model": MODEL, "messages": messages,
                        "tools": TOOLS, "tool_choice": TOOL_CHOICE,
                        "temperature": 0.0, "max_tokens": max_tokens,
