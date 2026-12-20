@@ -54,10 +54,14 @@ bool TalkerNpuDecoder::CodecLogits(std::span<const float> hidden,
                                    std::string* error) {
   std::vector<float> normed;
   dec_.NormLastHidden(hidden, &normed);
+  HostLmHeadDumpHidden(0x2000, normed.data(), normed.size());
   // Shared RowQ8 head (1/4 the FP32 traffic), on by default;
   // MBUFO_TTS_FP32_HEAD=1 forces the FP32 engine path for A/B.
   if (std::getenv("MBUFO_TTS_FP32_HEAD") == nullptr) {
     if (!codec_q8_.ready)
+      // Per-row scales stay the wired mode for TTS: the group-wise gate
+      // (real-hidden logit cosine/top-1 + sampled-trajectory A/B, see
+      // docs/WINDOWS_NPU_PORT.md) favors per-row on this head.
       codec_q8_.Build(codec_head_.data(), cfg_.codec_vocab, cfg_.hidden);
     if (codec_q8_.ready) {
       logits->resize(cfg_.codec_vocab);

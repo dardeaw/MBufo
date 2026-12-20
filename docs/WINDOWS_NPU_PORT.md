@@ -301,6 +301,23 @@ the values correctly (32s wall).
 
 ## Head quantization verification addendum (2026-12-20)
 
+Shared host head: `HostLmHead` (`npu_host_lm_head.hpp`; the old
+`RowQ8Head` header is a compat shim) exposes `Argmax` (greedy),
+`Logits` (full vocab; caller applies temperature/top_k/top_p/
+repetition penalty), `TopK`, and `EmbedRow` (tied lookup). Tier order
+is unchanged everywhere: device lm_head kernel first, host Q8 second,
+FP32 last — the host tier never overrides an available device kernel
+(Windows simply has no compiled kernels, so host Q8 is the default
+there). Instances are model-State members built at load (no statics);
+eject frees them with the instance.
+
+Memory policy: after `Build`, tied tables drop FP32 and serve lookups
+via `EmbedRow`. Servable ASR does this by default (sidecar log:
+`fp32 1188.0 MB released, q8 resident 297.3 MB` for the
+151936x2048 embed; transcripts identical on both fixtures, eject +
+reload rebuilds). Untied heads keep FP32 only when their A/B env
+fallback is set at load. Decoder-side caches never held FP32 copies.
+
 Servable Qwen3-ASR (`qwen_asr_npu_runner.cpp`) does not use the shared
 decoder `LogitsTop1` tiers; it has its own head path with no device
 lm_head tier: default shared `RowQ8Head`, `MBUFO_ASR_FP32_HEAD=1`
@@ -309,11 +326,28 @@ Measured via admin-loaded `qwen3-asr-1.7b-npu` on `jfk.wav`
 (identical transcript in all three): Q8 12.84s, FP32 13.13s,
 OLD 14.21s wall.
 
-TTS sampled mode (greedy:false, seed=42) under the Q8 head is
-byte-identical to FP32 on the test utterance (same SHA-256, 88320
-frames @24kHz); the greedy-mode codec-token divergence documented
-under Backend policy remains, hence `MBUFO_TTS_FP32_HEAD=1` stays as
-the escape hatch while Q8 stays default-on per product decision.
+Group-wise Q8 (64/128 dims per scale) exists in `HostLmHead` for
+logit-sensitive paths, gated on verification: logit cosine + top-1
+agreement on REAL hidden rows (dumped via `MBUFO_HEAD_DUMP` from an
+FP32 run) plus an end-to-end A/B. Synthetic-hidden mirrors are not a
+sufficient gate — they rated group128 better on the TTS tables, but
+on real talker hiddens (n=46) per-row had lower top-1 logit MAE
+(0.0129 vs 0.0157; top-1 agreement 100% both) and end-to-end sampled
+TTS matched FP32 under per-row while group128 diverged (111360 vs
+88320 frames, both runs). So: D3 readout is wired group128
+(probabilities match per-row within 0.002 e2e); TTS talker/predictor
+stay per-row; greedy ASR/Whisper/VLM stay per-row (verified
+identical outputs). Revisit group wiring only with real-hidden dumps
+from the target path.
+
+TTS determinism caveat: wav hashes are load-dependent (FP32 greedy
+run-to-run hashes differ at identical frame counts; sampled matches
+FP32 under matched back-to-back conditions: SHA-256 `55fa1bd9…`,
+88320 frames). Judge TTS modes by frames/decoded content + the
+real-hidden gate, not single-run hashes. The greedy codec-token
+divergence documented under Backend policy remains, hence
+`MBUFO_TTS_FP32_HEAD=1` stays as the escape hatch while Q8 stays
+default-on per product decision.
 
 ## Vision bundles (graph_ref)
 

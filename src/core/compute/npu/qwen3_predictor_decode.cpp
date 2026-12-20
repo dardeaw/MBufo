@@ -104,11 +104,16 @@ bool PredictorNpuDecoder::HeadLogits(std::size_t head,
   }
   std::vector<float> normed;
   dec_.NormLastHidden(hidden, &normed);
+  HostLmHeadDumpHidden(0x1000 + static_cast<std::uint32_t>(head), normed.data(),
+                        normed.size());
   // Shared RowQ8 head (1/4 the FP32 traffic), on by default;
   // MBUFO_TTS_FP32_HEAD=1 forces the FP32 engine path for A/B.
   if (std::getenv("MBUFO_TTS_FP32_HEAD") == nullptr) {
     if (heads_q8_.size() != heads_.size()) heads_q8_.resize(heads_.size());
     RowQ8Head& q8 = heads_q8_[head];
+    // Per-row mode (same gate outcome as the talker codec head; see
+    // docs/WINDOWS_NPU_PORT.md). Group-wise remains available in
+    // HostLmHead for paths that pass the real-hidden verification.
     if (!q8.ready) q8.Build(heads_[head].data(), cfg_.vocab, cfg_.hidden);
     if (q8.ready) {
       logits->resize(cfg_.vocab);

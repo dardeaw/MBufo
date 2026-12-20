@@ -12,7 +12,7 @@
 #include "src/core/utf8.hpp"
 #include "src/core/compute/npu/npu_asr_encoder.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
-#include "src/core/compute/npu/npu_row_q8_head.hpp"
+#include "src/core/compute/npu/npu_host_lm_head.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 #include "src/models/qwen3_asr/audio.hpp"
@@ -32,7 +32,9 @@ constexpr std::size_t kHidden = 2048, kVocab = 151936, kVocabPad = 152064, kMaxC
 constexpr std::uint32_t kAudioPad = 151676, kEndOfText = 151643, kImEnd = 151645;
 
 // Shared per-row Q8 head lives in core/compute/npu/npu_row_q8_head.hpp
-// (RowQ8Head); the FP32 argmax below remains as the A/B fallback.
+// (HostLmHead in npu_host_lm_head.hpp); the FP32 argmax below remains as
+// the A/B fallback. Greedy ASR keeps the verified per-row mode; see the
+// group-wise wiring rule in docs/WINDOWS_NPU_PORT.md.
 
 std::uint32_t ArgmaxEmbedFp32(const float* x, const float* embed, std::size_t vocab, std::size_t hidden) {
   std::mutex mu;
@@ -88,7 +90,14 @@ struct State {
   NpuAsrEncoder encoder;
   Qwen3NpuDecoder thinker;
   q::Tokenizer tokenizer;
-  std::vector<float> embed;  // [vocab, hidden] fp32 (tied LM head)
+  // Tied embed/head table. In the default Q8 mode the FP32 table is
+  // released after Build (rows are dequantized on lookup via embed_head);
+  // it stays resident only for the FP32/OLD A/B fallbacks.
+  std::vector<float> embed;  // [vocabpad, hidden] fp32, may be empty (Q8 mode)
+  core::npu::HostLmHead embed_head;  // per-row Q8 head+embed, built at load
+  bool embed_fp32_resident{true};
+  bool use_old_head{false};
+  bool use_fp32_head{false};
   std::mutex mu;
 };
 
@@ -115,6 +124,25 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
     if (!st->thinker.ReadF32("thinker.model.embed_tokens.weight", kVocab * kHidden, &tmp, error)) return {};
     st->embed.assign(kVocabPad * kHidden, 0.0F);
     std::copy(tmp.begin(), tmp.end(), st->embed.begin());
+  }
+  // Head mode is decided once at load (envs are process-level). Default:
+  // build the shared host Q8 head now (no first-request jitter) and drop
+  // the FP32 table -- tied lookups dequantize single rows via EmbedRow.
+  st->use_old_head = std::getenv("MBUFO_ASR_OLD_HEAD") != nullptr;
+  st->use_fp32_head = std::getenv("MBUFO_ASR_FP32_HEAD") != nullptr;
+  if (!st->use_old_head && !st->use_fp32_head) {
+    if (!st->embed_head.Build(st->embed.data(), kVocab, kHidden)) {
+      if (error != nullptr) *error = "failed to build Q8 ASR embed head";
+      return {};
+    }
+    const double fp32_mb = double(kVocabPad * kHidden * sizeof(float)) / 1048576.0;
+    const double q8_mb = double(st->embed_head.BytesResident()) / 1048576.0;
+    std::vector<float>().swap(st->embed);
+    st->embed_fp32_resident = false;
+    std::fprintf(stderr,
+                 "[asr-head] vocab %zu x hidden %zu: fp32 %.1f MB released, "
+                 "q8 resident %.1f MB (tied rows dequantized on lookup)\n",
+                 kVocab, kHidden, fp32_mb, q8_mb);
   }
   if (!q::Tokenizer::Load(root, &st->tokenizer, error)) return {};
 
@@ -156,6 +184,12 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
     const auto chunks = q::SplitAudio(wave, q::AudioSamplesForTokenBudget(kMaxCtx - overhead - max_new));
     res->chunks = chunks.size();
     std::string prev_lang, published;
+    std::vector<float> embed_row_storage(kHidden);
+    const auto embed_row_of = [&](std::uint32_t id) -> const float* {
+      if (st->embed_fp32_resident) return &st->embed[std::size_t(id) * kHidden];
+      st->embed_head.EmbedRow(id, embed_row_storage.data());
+      return embed_row_storage.data();
+    };
     for (const auto& ch : chunks) {
       if (cancelled && cancelled()) return fail("cancelled");
       std::span<const float> cw = wave.subspan(ch.offset, ch.samples);
@@ -187,7 +221,7 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
       std::vector<float> rows(prompt.size() * kHidden);
       std::size_t a = 0;
       for (std::size_t i = 0; i < prompt.size(); ++i) {
-        const float* src = prompt[i] == kAudioPad ? &aud[(a++) * kHidden] : &st->embed[std::size_t(prompt[i]) * kHidden];
+        const float* src = prompt[i] == kAudioPad ? &aud[(a++) * kHidden] : embed_row_of(prompt[i]);
         std::memcpy(&rows[i * kHidden], src, kHidden * sizeof(float));
       }
       std::vector<float> h;
@@ -197,29 +231,20 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
       p_prefill += Ms(t_pf);
       std::vector<std::uint32_t> gen;
       std::vector<float> normed, logits;
-      static const bool use_old_head = std::getenv("MBUFO_ASR_OLD_HEAD") != nullptr;
-      static const bool use_fp32_head = std::getenv("MBUFO_ASR_FP32_HEAD") != nullptr;
-      static std::mutex q8_mu;
-      static core::npu::RowQ8Head embed_q8;
-      if (!use_old_head && !use_fp32_head) {
-        std::lock_guard<std::mutex> lk(q8_mu);
-        if (!embed_q8.ready || embed_q8.src_ptr != st->embed.data()) {
-          embed_q8.Build(st->embed.data(), kVocab, kHidden);
-          embed_q8.src_ptr = st->embed.data();
-        }
-      }
+      // Head mode + Q8 table were resolved at load (see State); the Q8
+      // head is an instance member, built once, freed on eject.
       while (gen.size() < max_new) {
         if (cancelled && cancelled()) return fail("cancelled");
         std::uint32_t top = 0;
         st->thinker.NormLastHidden(h, &normed);
         const auto t_hd = std::chrono::steady_clock::now();
-        if (use_old_head) {
+        if (st->use_old_head) {
           if (!st->thinker.HeadLogits(normed, st->embed, kVocabPad, &logits, nullptr, &e)) return fail(e);
           top = std::uint32_t(std::max_element(logits.begin(), logits.begin() + kVocab) - logits.begin());
-        } else if (use_fp32_head) {
+        } else if (st->use_fp32_head) {
           top = ArgmaxEmbedFp32(normed.data(), st->embed.data(), kVocab, kHidden);
         } else {
-          top = embed_q8.Argmax(normed.data());
+          top = st->embed_head.Argmax(normed.data());
         }
         p_head += Ms(t_hd);
         gen.push_back(top);
@@ -237,7 +262,7 @@ AsrServiceOptions::Runner MakeQwenAsrNpuRunner(const std::string& root, std::str
         }
         if (gen.size() >= max_new) break;
         const auto t_ds = std::chrono::steady_clock::now();
-        if (!st->thinker.DecodeStep(std::span<const float>(&st->embed[std::size_t(top) * kHidden], kHidden), &h, nullptr, &e))
+        if (!st->thinker.DecodeStep(std::span<const float>(embed_row_of(top), kHidden), &h, nullptr, &e))
           return fail(e);
         p_step += Ms(t_ds);
         ++p_steps;

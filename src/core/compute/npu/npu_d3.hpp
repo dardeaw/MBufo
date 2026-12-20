@@ -281,7 +281,7 @@ class NpuD3 {
   /// Probabilities over the 255 answer codes from the last-position hidden.
   void Readout(const float* last, std::vector<float>* logits, std::vector<float>* probs) const {
     logits->assign(kCodes, 0.0F);
-    // Shared RowQ8 head tier (per-row int8, AVX2/512 dot); FP32 loop below is
+    // Shared host head tier (group-wise int8, AVX2/512 dot); FP32 loop below is
     // the fallback. MBUFO_D3_FP32_READOUT=1 forces FP32 for A/B accuracy.
     if (readout_q8_.ready && std::getenv("MBUFO_D3_FP32_READOUT") == nullptr) {
       readout_q8_.Logits(last, logits->data());
@@ -448,7 +448,8 @@ class NpuD3 {
     NpuShardReader ro;
     if (!NpuShardReader::OpenDir(dir, &ro, err_)) return false;
     if (!ro.ReadF32("weight", kCodes * H_, &readout_, err_)) return false;
-    readout_q8_.Build(readout_.data(), kCodes, H_);
+    // Group-wise (128): decision probabilities are logit-sensitive.
+    readout_q8_.Build(readout_.data(), kCodes, H_, 128);
     return true;
   }
 
