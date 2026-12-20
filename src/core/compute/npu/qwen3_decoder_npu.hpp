@@ -851,14 +851,19 @@ public:
       return false;
     }
     std::vector<float> h(hidden_row.begin(), hidden_row.begin() + cfg_.hidden);
-    // Deferred window (env MBUFO_NPU_DEFER_SYNC=1): record the whole token's
-    // fused layer dispatches, flush once at the end. GDN mid-step host reads
-    // still go through RunKernelSync->record only, so the caller MUST flush
-    // before reading gdn_io contents -- handled by forcing sync at GDN reads
-    // via has_pending check in Step (see npu_gdn_decode_layer.hpp).
+    // Deferred window: only when ALL decode layers are fused (fallback layers
+    // such as LFM3/InternVL/GOT-OCR2 call RunKernelSync and immediately read
+    // output BOs on the host; deferring them reads stale memory / garbles).
     HrxSession* sess = (engine_ && engine_->ready()) ? engine_->session() : nullptr;
+    bool all_fused = !decode_layers_.empty();
+    for (const auto& dl : decode_layers_) {
+      if (!dl || dl->kind() == DecodeLayerKind::kFallback) {
+        all_fused = false;
+        break;
+      }
+    }
     const bool defer_win = sess != nullptr &&
-        std::getenv("MBUFO_NPU_NO_DEFER_SYNC") == nullptr && !decode_layers_.empty();
+        std::getenv("MBUFO_NPU_NO_DEFER_SYNC") == nullptr && all_fused;
     if (defer_win) sess->SetDeferred(true);
     bool ok = RunLayers(&h, 1, pos_, false, npu_ms, error);
     if (defer_win) {
@@ -2103,7 +2108,7 @@ private:
               }
             },
             1);
-      } else if (fast_host && !append_kv) {
+      } else if (fast_host && !append_kv && attn_min_k == 0) {
         // Decode: one query per head straight over the KV cache.
         const float* Kc = kv_.K(li);
         const float* Vc = kv_.V(li);

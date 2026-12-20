@@ -13,10 +13,10 @@ Primary Strix Halo `.55` measurements are from Phase 1–5 + shared-helper sweep
 | Model | MBufo (`.55` warm) | FLM v1.0.16 | Correctness | Details |
 | --- | --- | --- | --- | --- |
 | Qwen3.5-2B (`qwen3.5-2b-npu`) | PP **1,048.6 tok/s** (`473 ms`, `pt=496`; `245 ms` `pt=218`) / TG **39.73 tok/s** (Q4 head) / **36.32** (Q8) | PP 944.7 / TG 28.36 (**+11.0% / +40.1%**) | Chart PASS (`甲10/乙83/丙75/戊28`); Win 6-BO `9.69 s` | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
-| Qwen3.5-4B (`qwen3.5-4b-npu`) | PP **415.1 tok/s** (`1,195 ms`, `pt=496`; `609 ms` `pt=218`) / TG **17.39 tok/s** (Q4 head) / **16.49** (Q8) | PP 686.6 / TG 17.24 (**TG BEATS FLM**) | Chart PASS; zero `ERT_CMD_CHAIN`; `gdn_1d` hung (OFF); Win 6-BO `21.14 s` warm / `57.3 s` cold smoke | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
+| Qwen3.5-4B (`qwen3.5-4b-npu`) | PP **415.1 tok/s** (`1,195 ms`, `pt=496`; `609 ms` `pt=218`) / TG **17.39 tok/s** (`MBUFO_NPU_Q4_HEAD=1`) / **16.49** (Q8 default) | PP 686.6 / TG 17.24 (**TG BEATS FLM**) | Chart PASS (Q8 & Q4; minor phrasing diff); `gdn_1d_design.py` `MM2S wait=True` fixed (OFF until `.55` re-export); Win 6-BO `21.14 s` warm / `57.3 s` cold smoke | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
 | Qwen3.5-4B Opus-distilled | PP `595 ms` (`pt=218`) / TG **17.42 tok/s** (Q4 head) | N/A | Chart PASS (`戊/甲/丙`) | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
 | Qwen3-VL-2B (`qwen3-vl-2b-npu`) | PP **1,059.8 tok/s** (`468 ms`) / TG **31.17 tok/s** | N/A | No garble (`戊28/乙83/甲10/丙75`); 50/50 smoke | [BENCHMARKS](models/qwen3-vl-2b/BENCHMARKS.md) |
-| LFM3-VL-2B (`lfm3-vl-2b-npu`) | Host vision ~3.5 s / Q4NX `13.0 s` (`279+96` tok) | N/A | ⚠️ `.55` garble (non-UTF-8, both Q4 & Q8 head) | [BENCHMARKS](models/lfm3-vl-2b/BENCHMARKS.md) |
+| LFM3-VL-2B (`lfm3-vl-2b-npu`) | Host vision ~3.5 s / Q4NX `13.0 s` (`279+96` tok) | N/A | ✅ **Fixed** (`defer_win` → `all_fused` + `attn_min_k` guard); reads `A: 28, B: 83, C: 15` | [BENCHMARKS](models/lfm3-vl-2b/BENCHMARKS.md) |
 | InternVL2.5-1B | Validated (unfused `qkv_bias`; Phase 5 timing pending) | N/A | 39/50 exact, count 15/15, MC 13/15 | [BENCHMARKS](models/internvl2.5-1b/BENCHMARKS.md) |
 | GOT-OCR2 | Vision ~5.9 s / page, decode 27–31 ms/tok | N/A | 8/10 exact, CER 8.98% (ref 9.10%) | [BENCHMARKS](models/got-ocr2/BENCHMARKS.md) |
 

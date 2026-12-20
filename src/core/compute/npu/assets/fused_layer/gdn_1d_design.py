@@ -201,18 +201,21 @@ def _sequence_1d(g: Qwen3GdnGeometry, n_vh: int, x_arg, proj_arg, rms_arg, gdn_i
     dma_free_task(recv_in)
 
     # 2. GDN Mid: conv1d + prep + rec4 + gated_norm (all in-place on gdn_state_arg & gdn_io_arg)
+    # Every MM2S fill must also wait=True so shim DMA BDs are fully retired
+    # before Phase 1 starts and before the next layer re-programs BDs 0..3
+    # (without MM2S waits, back-to-back L0/L1/L2 calls deadlock at L2 with ert state 8).
     tg = TaskGroup()
     io_len = (n_conv + n_gate + 1) * 1024
-    ih.fill(gdn_io_arg, tap=TensorAccessPattern([io_len], 0, [1, 1, 1, io_len], [0, 0, 0, 1]), group=tg)
+    ih.fill(gdn_io_arg, tap=TensorAccessPattern([io_len], 0, [1, 1, 1, io_len], [0, 0, 0, 1]), wait=True, group=tg)
     # Stream interleaved [n_conv, 7, 1024] + 1024 params in 1 BD; drain cs_out back into cs slots via 2D TAP in 1 BD
-    cwh.fill(gdn_state_arg, tap=TensorAccessPattern([off_S + n_vh * 4 * 128 * 32], 0, [1, 1, 1, n_conv * 7 * 1024 + 1024], [0, 0, 0, 1]), group=tg)
+    cwh.fill(gdn_state_arg, tap=TensorAccessPattern([off_S + n_vh * 4 * 128 * 32], 0, [1, 1, 1, n_conv * 7 * 1024 + 1024], [0, 0, 0, 1]), wait=True, group=tg)
     coh.drain(gdn_state_arg, tap=TensorAccessPattern([off_S + n_vh * 4 * 128 * 32], 4 * 1024, [1, n_conv, 1, 3072], [0, 7 * 1024, 0, 1]), wait=True, group=tg)
     goh.drain(gdn_io_arg, tap=TensorAccessPattern([io_len], 0, [1, 1, 1, g.gate_dim], [0, 0, 0, 1]), wait=True, group=tg)
     for pr in range(2):
         sih[pr].fill(
             gdn_state_arg,
             tap=TensorAccessPattern([off_S + n_vh * 4 * 128 * 32], off_S + pr * 2 * 128 * 32, [1, n_vh, 1, 2 * 128 * 32], [0, 4 * 128 * 32, 0, 1]),
-            group=tg,
+            wait=True, group=tg,
         )
         soh[pr].drain(
             gdn_state_arg,

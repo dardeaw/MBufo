@@ -49,7 +49,7 @@
 | **Qwen3.5-4B** | 4B hybrid | Safetensors；**Q4NX** fused hybrid + CPU `HostLmHead` Q8/Q4 | `POST /v1/vision` | ✅ **TG 17.39 tok/s（赢 FLM `17.24`）**；Win 6-BO 已验证 |
 | **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | 原厂 vision bundle + 蒸馏 LM；**Q4NX** fused + CPU `HostLmHead` Q8/Q4 | `POST /v1/vision` | ✅ **TG 17.42 tok/s**（PP `595 ms`，chart PASS） |
 | **Qwen3-VL-2B** | ViT + 2B LM | 图执行器 + **Q4NX** fused `qwen3_2b` + CPU `HostLmHead` Q8 | `POST /v1/vision` | ✅ **TG 31.17 tok/s**，无乱码（`50/50` smoke） |
-| **LFM3-VL-2B** | ViT + 2B LM | Host FP32 视觉 + NPU **Q4NX** fallback（未 fuse） | `POST /v1/vision` | ⚠️ `.55` 目前输出非 UTF-8 乱码（调查中）；GPU GGUF 正常 |
+| **LFM3-VL-2B** | ViT + 2B LM | Host FP32 视觉 + NPU **Q4NX** fallback（未 fuse） | `POST /v1/vision` | ✅ **已修复**（`all_fused` `defer_win` + `attn_min_k` guard）；chart PASS |
 | **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | 图执行器 + NPU **Q8**（`qkv_bias=true`，未 fuse） | `POST /v1/vision` | ✅ 已验证（`39/50` exact，count `15/15`） |
 | **GOT-OCR2** | SAM ViT + 0.5B LM | 图执行器 + NPU **Q8**（`qkv_bias=true`，未 fuse） | `POST /v1/ocr` | ✅ 已验证（CER `8.98%` vs ref `9.10%`） |
 | **Whisper-V3-Turbo** | 0.8B | 原生 `mbufo serve whisper`；**Q8** enc + **`d=64` Flash** + 融合 `QKV` + CPU **`HostQ8Mat` VNNI** dec | `POST /v1/audio/transcriptions` | ✅ **Cold 快 1.93x / warm 打平 FLM v1.0.16**（`1,128 ms`） |

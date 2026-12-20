@@ -63,7 +63,8 @@
 ### 招式 9：踩雷警示（不要重踩！）
 1. **IRON kernel cache 污染**：編譯每個 geometry 前必清 `rm -rf build/aie2p /home/dardeaw/build/aie2p build/Qwen3_FusedDecode_* build/Qwen3_Gdn_*`。
 2. **Q4NX 在 compute-bound `M=1500` block GEMM 不會變快**：Whisper encoder 實測 `MBUFO_WHISPER_ENC_Q4=1`（`852 ms`）與 Q8（`841 ms`）同速。
-3. **`MBUFO_NPU_Q4_HEAD=1` 不可盲目全域開啟**：Qwen3.5-2B/4B/Opus-distilled 全部通過；但 **`lfm3-vl-2b-npu`** 在 `.55` 上即使切回 Q8 也出現非 UTF-8 亂碼（既有 bug，獨立待查）。
-4. **`4B gdn_1d` (`1-dispatch`) 目前會逾時卡死**：`MBUFO_NPU_GDN_1DISP=1` 實測 `/v1/vision` req 1 逾時 `45 s`，維持關閉。
-5. **`amdxdna` PM resume Oops 風險**：`.55` 長時間頻繁 load/eject 後曾出現 `aie2_hwctx_resume_cb` Oops（`-12 ENOMEM`），避免在未重開機的情況下強行接手已卡死的 NPU 行程；且重開機前務必確認背景 `rsync`/任務已結束。
-6. **單一 port 測試腳本防殘留**：背景 `env ... mbufo &` 用 `kill -9 $!` 可能殺不到子行程；ABBA 測速一律用獨立 port + `pkill -9 -f <port>`。
+3. **`MBUFO_NPU_Q4_HEAD=1` 維持 opt-in 快模式（Q8 預設）**：Windows 256-token 實測 Q8 vs FP32、Q4 vs FP32、Q4 vs Q8 皆在用詞同義處出現分歧（token-for-token greedy parity = `False`），但 2B/4B 圖表讀值皆 100% PASS（2B `22.1 s` vs Q8 `23.6 s`、4B `53.1 s` vs Q8 `55.4 s`）。決策：預設保留 Q8（logit cosine 較高），要贏 FLM v1.0.16 速度開 `MBUFO_NPU_Q4_HEAD=1`。
+4. **`gdn_1d` (`1-dispatch`) 根因已修於 `gdn_1d_design.py`**：`2B` 與 `4B` 在 Windows 皆於 `L0/L1` 成功、`L2` 死鎖（`ert state 8`, `fence=4`），真因為 4 條 `MM2S` `fill` 缺少 `wait=True`（`txn_gen` 零 `MM2S` `txn_append_sync`）。已補上 `wait=True`；待 `.55` 重開機重編 `.xclbin` 前維持關閉 `MBUFO_NPU_GDN_1DISP`。
+5. **非 fused 模型不可開 `defer_win`（已修）**：`qwen3_decoder_npu.hpp` 已將 `defer_win` 收斂為 `all_fused`（修正 LFM3/InternVL/GOT-OCR2 讀到過期 BO 的非 UTF-8 亂碼），並補上 `attn_min_k == 0` 保護 LFM3 sliding-window 解碼。
+6. **`amdxdna` PM resume Oops 風險**：`.55` 長時間頻繁 load/eject 後曾出現 `aie2_hwctx_resume_cb` Oops（`-12 ENOMEM`），避免在未重開機的情況下強行接手已卡死的 NPU 行程；且重開機前務必確認背景 `rsync`/任務已結束。
+7. **單一 port 測試腳本防殘留**：背景 `env ... mbufo &` 用 `kill -9 $!` 可能殺不到子行程；ABBA 測速一律用獨立 port + `pkill -9 -f <port>`。

@@ -49,7 +49,7 @@ All entries below run **natively in-process** (or via MBufo's own `serve <modali
 | **Qwen3.5-4B** | 4B hybrid | Safetensors; **Q4NX** fused hybrid + CPU `HostLmHead` Q8/Q4 | `POST /v1/vision` | ✅ **TG 17.39 tok/s (beats FLM `17.24`)**; Win 6-BO verified |
 | **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | Stock vision bundle + distilled LM; **Q4NX** fused + CPU `HostLmHead` Q8/Q4 | `POST /v1/vision` | ✅ **TG 17.42 tok/s** (PP `595 ms`, chart PASS) |
 | **Qwen3-VL-2B** | ViT + 2B LM | Graph runner + **Q4NX** fused `qwen3_2b` + CPU `HostLmHead` Q8 | `POST /v1/vision` | ✅ **TG 31.17 tok/s**, no garble (`50/50` smoke) |
-| **LFM3-VL-2B** | ViT + 2B LM | Host FP32 vision + NPU **Q4NX** fallback (not fused) | `POST /v1/vision` | ⚠️ `.55` currently outputs non-UTF-8 garble (under investigation); GPU GGUF works |
+| **LFM3-VL-2B** | ViT + 2B LM | Host FP32 vision + NPU **Q4NX** fallback (not fused) | `POST /v1/vision` | ✅ **Fixed** (`all_fused` `defer_win` + `attn_min_k` guard); chart PASS |
 | **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | Graph runner + NPU **Q8** (`qkv_bias=true`, not fused) | `POST /v1/vision` | ✅ Validated (`39/50` exact, count `15/15`) |
 | **GOT-OCR2** | SAM ViT + 0.5B LM | Graph runner + NPU **Q8** (`qkv_bias=true`, not fused) | `POST /v1/ocr` | ✅ Validated (CER `8.98%` vs ref `9.10%`) |
 | **Whisper-V3-Turbo** | 0.8B | Native `mbufo serve whisper`; **Q8** enc + **`d=64` Flash** + fused `QKV` + CPU **`HostQ8Mat` VNNI** dec | `POST /v1/audio/transcriptions` | ✅ **Cold 1.93x faster / warm tied vs FLM v1.0.16** (`1,128 ms`) |

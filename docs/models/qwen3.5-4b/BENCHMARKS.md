@@ -26,7 +26,11 @@ Clean unique-port A/B (`chart_00.png`, `prompt=235`, `completion=256`, `[vision-
 ### Additional `.55` Results
 - **`HostLmHeadQ4` Zen 5 microbench** (`248,320 × 2,560`, 16T): `G=64` (bf16 scales) **`2.61 ms` (`129.4 GB/s`, `cos=0.994041`)**, per-row `2.36 ms` (`135.1 GB/s`, `cos=0.987123`), vs Q8 VNNI `5.43 ms` / `fp32cvt_4acc` `6.09 ms`.
 - **LM Head reshuffle (Phase 5)**: CPU Q8 VNNI beat `NpuLmHeadOp` (`35.85` vs `29.71 tok/s` on 2B) and eliminated `4B` req-2 `ERT_CMD_CHAIN` crash; CPU Q4 VNNI pushed 4B past FLM `17.24 tok/s`.
-- **`4B gdn_1d` (`1-dispatch`) safety validation**: `.55` hardware watchdog (`SP5100 TCO timer`, `RuntimeWatchdogUSec=1min` via `RuntimeWatchdogSec=60s` + `/etc/sysctl.d/99-mbufo-watchdog.conf`) is active. Under `MBUFO_NPU_GDN_1DISP=1`, `qwen3.5-4b-npu` loaded (`14.8 s`) but **hung / timed out on `/v1/vision` req 1 (`45 s`)**; `dmesg` showed no new `amdxdna` errors. **`gdn_1d` remains OFF** pending dedicated IRON kernel debugging.
+- **`4B` / `2B gdn_1d` (`1-dispatch`) root cause fixed in design**: Both `qwen3.5-2b-npu` and `qwen3.5-4b-npu` reproduced the exact hang at `L2` (`ert state 8`, `fence=4`) on Windows even with `MBUFO_NPU_NO_DEFER_SYNC=1` (and `.55` timed out at `45 s` under watchdog protection). Inspecting `qwen35_2b_gdn_1d_txn_gen.hpp` revealed zero `MM2S` `txn_append_sync` tokens for `col=4`/`col=5` because `ih.fill`, `cwh.fill`, and `sih[pr].fill` in `gdn_1d_design.py` omitted `wait=True`. Added `wait=True` to all 4 `MM2S` fills in `gdn_1d_design.py`; **`MBUFO_NPU_GDN_1DISP` stays OFF** until `.55` re-exports `qwen35_{2b,4b}_gdn_1d.xclbin` after reboot.
+- **`MBUFO_NPU_Q4_HEAD=1` greedy parity decision (Windows Krackan, `chart.png`, 256 tok)**:
+  - `qwen3.5-2b-npu`: FP32 `44,580 ms` / Q8 `23,591 ms` / Q4 **`22,067 ms`** (**1.07x vs Q8, 2.02x vs FP32**) — all PASS (`A: 28, C: 15, B: 83`).
+  - `qwen3.5-4b-npu`: Q8 `55,402 ms` / Q4 **`53,066 ms`** (**1.04x vs Q8**) — all PASS (`A: 28, B: 83, C: 15`).
+  - Exact token-for-token parity is `False` across **all** pairs (`q8==fp32`, `q4==fp32`, `q4==q8` on minor phrasing synonyms such as `"extract"` vs `"identify"`). **Policy**: keep **`Q8` as default** (higher logit cosine) and **`MBUFO_NPU_Q4_HEAD=1` as the supported fast-mode flag** (beats FLM v1.0.16 on both 2B and 4B).
 - **4B wide GEMM trace**: all 128 prefill GEMMs hit `q8_1024x1024_m256` (`blks256=0`, no tail bug).
 
 ## Windows (Krackan XDNA2, `:8741` `windows-hip` build, 2026-12-20)

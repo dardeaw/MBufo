@@ -20,6 +20,6 @@ Dual-path model: **NPU** (`lfm3-vl-2b-npu`, safetensors LM on NPU Q4NX + host FP
 | Check | Result |
 | --- | --- |
 | NPU projector features vs transformers FP32 | Cosine **0.9994** (NPU GEMM rejected at cos 0.40) |
-| NPU chart smoke (`640×420` 「各組得分」) | Prior run: 28/10/75 read correctly (83 merged). **2026-12-20 `.55` Sweep A regression: garbled / non-UTF-8 output with both `MBUFO_NPU_Q4_HEAD=1` and default Q8 head** — needs investigation before NPU production use |
+| NPU chart smoke (`chart.png` / `640×420` 「各組得分」) | **Fixed (2026-12-21)**: prior garble (`.55` & Windows, across Q4/Q8/FP32 heads) was caused by `qwen3_decoder_npu.hpp` enabling `defer_win` on `!decode_layers_.empty()` even for non-fused fallback layers (reading stale BOs), plus missing `attn_min_k == 0` check on sliding-window decode (`filled >= 256`). After fixing `defer_win` to `all_fused` and guarding `attn_min_k == 0`, reads `A: 28, B: 83, C: 15` cleanly |
 | GPU vision layer-by-layer vs transformers | Cosine ≈ **1.000000**, projector **0.999999**; chart reads `戊28 / 乙83 / 甲10 / 丙75` |
 | Windows NPU smoke | PASS |
