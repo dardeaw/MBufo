@@ -1,6 +1,8 @@
 #ifndef MBUFO_MODELS_QWEN_HIP_QUANT_OPS_HPP_
 #define MBUFO_MODELS_QWEN_HIP_QUANT_OPS_HPP_
 
+#include "src/core/quant/iq2_tables.hpp"
+#include "src/core/quant/iq_grid_tables.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -194,6 +196,26 @@ struct IQ3SBlock {
 };
 static_assert(sizeof(IQ3SBlock) == 110, "block_iq3_s must be 110 bytes");
 
+// block_iq3_xxs ({half d; uint8 qs[96];}, 98 bytes): 64 grid-index bytes then
+// eight uint32 words of (four 7-bit sign selectors, 4-bit scale).
+constexpr std::size_t kIQ3XXSBlockSize = 256;
+struct IQ3XXSBlock {
+  __half d;
+  std::uint8_t qs[96];
+};
+static_assert(sizeof(IQ3XXSBlock) == 98, "block_iq3_xxs must be 98 bytes");
+
+// block_iq2_s ({half d; uint8 qs[64]; uint8 qh[8]; uint8 scales[8];}, 82
+// bytes): qs holds 32 grid-index bytes followed by 32 sign bytes.
+constexpr std::size_t kIQ2SBlockSize = 256;
+struct IQ2SBlock {
+  __half d;
+  std::uint8_t qs[64];
+  std::uint8_t qh[8];
+  std::uint8_t scales[8];
+};
+static_assert(sizeof(IQ2SBlock) == 82, "block_iq2_s must be 82 bytes");
+
 // Non-linear 4-bit codebook shared by IQ4_NL and IQ4_XS. Mirrors
 // quant::kValuesIq4Nl (kvalues_iq4nl in ggml-common.h).
 __device__ inline constexpr std::int8_t kDeviceValuesIq4Nl[16] = {
@@ -221,6 +243,10 @@ __device__ inline std::size_t QuantBlockBytes(core::GgmlType t) {
       return sizeof(IQ4XSBlock);
     case core::GgmlType::kIQ3_S:
       return sizeof(IQ3SBlock);
+    case core::GgmlType::kIQ3_XXS:
+      return sizeof(IQ3XXSBlock);
+    case core::GgmlType::kIQ2_S:
+      return sizeof(IQ2SBlock);
     case core::GgmlType::kQ4_0_ROCMFP4:
       return sizeof(block_q4_0_rocmfp4);
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
@@ -250,6 +276,10 @@ __device__ inline std::size_t QuantBlockQK(core::GgmlType t) {
       return kIQ4XSBlockSize;
     case core::GgmlType::kIQ3_S:
       return kIQ3SBlockSize;
+    case core::GgmlType::kIQ3_XXS:
+      return kIQ3XXSBlockSize;
+    case core::GgmlType::kIQ2_S:
+      return kIQ2SBlockSize;
     case core::GgmlType::kQ4_0_ROCMFP4:
     case core::GgmlType::kQ4_0_ROCMFP4_FAST:
       return 32;
@@ -758,6 +788,49 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
       out.scale = __half2float(blk.d) * static_cast<float>(1 + (2 * nibble));
       return;
     }
+    case core::GgmlType::kIQ3_XXS: {
+      const auto& blk = static_cast<const IQ3XXSBlock*>(row)[sub16 / 16];
+      const std::size_t sb32 = (sub16 / 2) % 8;
+      const std::size_t within0 = (sub16 % 2) * 16;
+      std::uint32_t aux32;
+      __builtin_memcpy(&aux32, blk.qs + 64 + (sb32 * 4), 4);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const std::size_t within = within0 + static_cast<std::size_t>(j);
+        const std::size_t l = within / 8;
+        const std::size_t jj = within % 8;
+        const std::uint32_t grid =
+            ::mbufo::core::quant::detail::kIq3xxsGrid[blk.qs[(sb32 * 8) + (2 * l) + (jj / 4)]];
+        const int magnitude = static_cast<int>((grid >> (8U * (jj % 4))) & 0xFFU);
+        const bool negate =
+            (::mbufo::core::quant::detail::kIq2Signs[(aux32 >> (7U * static_cast<unsigned>(l))) & 127U] &
+             (1U << jj)) != 0U;
+        out.q[j] = static_cast<std::int8_t>(negate ? -magnitude : magnitude);
+      }
+      out.scale = __half2float(blk.d) * (0.5F + static_cast<float>(aux32 >> 28)) * 0.5F;
+      return;
+    }
+    case core::GgmlType::kIQ2_S: {
+      const auto& blk = static_cast<const IQ2SBlock*>(row)[sub16 / 16];
+      const std::size_t sb32 = (sub16 / 2) % 8;
+      const std::size_t half16 = sub16 % 2;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const std::size_t l = (half16 * 2) + (static_cast<std::size_t>(j) / 8);
+        const std::size_t jj = static_cast<std::size_t>(j) % 8;
+        const std::uint32_t grid_index =
+            static_cast<std::uint32_t>(blk.qs[(sb32 * 4) + l]) |
+            ((static_cast<std::uint32_t>(blk.qh[sb32]) << (8U - (2U * static_cast<unsigned>(l)))) & 0x300U);
+        const int magnitude =
+            static_cast<int>((::mbufo::core::quant::detail::kIq2sGrid[grid_index] >> (8U * jj)) & 0xFFU);
+        const bool negate = (blk.qs[32 + (sb32 * 4) + l] & (1U << jj)) != 0U;
+        out.q[j] = static_cast<std::int8_t>(negate ? -magnitude : magnitude);
+      }
+      const std::uint8_t sc = blk.scales[sb32];
+      const unsigned nibble = (half16 == 0) ? (sc & 0x0FU) : (sc >> 4U);
+      out.scale = __half2float(blk.d) * (0.5F + static_cast<float>(nibble)) * 0.25F;
+      return;
+    }
     default:
       break;
   }
@@ -791,7 +864,8 @@ __device__ inline bool IsSub16DecodedQuant(core::GgmlType t) noexcept {
   return t == core::GgmlType::kQ4_K || t == core::GgmlType::kQ5_K ||
          t == core::GgmlType::kQ6_K || t == core::GgmlType::kQ3_K ||
          t == core::GgmlType::kIQ4_NL || t == core::GgmlType::kIQ4_XS ||
-         t == core::GgmlType::kIQ3_S || t == core::GgmlType::kQ4_0_ROCMFP4 ||
+         t == core::GgmlType::kIQ3_S || t == core::GgmlType::kIQ3_XXS ||
+         t == core::GgmlType::kIQ2_S || t == core::GgmlType::kQ4_0_ROCMFP4 ||
          t == core::GgmlType::kQ4_0_ROCMFP4_FAST;
 }
 

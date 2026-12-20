@@ -22,6 +22,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/core/quant/iq2_tables.hpp"
+#include "src/core/quant/iq_grid_tables.hpp"
 #include "src/core/quant/quant_status.hpp"
 
 #include <concepts>
@@ -35,7 +36,7 @@ namespace mbufo::core::quant {
 /// GGML type codes (same values as core::GgmlType / the MBUFO_GEMM_* codes).
 enum class FormatId : int {
   kF32 = 0, kF16 = 1, kQ4_0 = 2, kQ4_1 = 3, kQ5_0 = 6, kQ5_1 = 7, kQ8_0 = 8, kQ2_K = 10, kQ4_K = 12, kQ5_K = 13, kIQ2_XXS = 16,
-  kQ6_K = 14, kQ3_K = 11, kIQ4_NL = 20, kIQ4_XS = 23, kBF16 = 30, kMXFP4 = 39, kQ4_0_ROCMFP4 = 100, kQ4_0_ROCMFP4_FAST = 101, kQ3_0_ROCMFPX = 104,
+  kQ6_K = 14, kQ3_K = 11, kIQ3_XXS = 18, kIQ3_S = 21, kIQ2_S = 22, kIQ4_NL = 20, kIQ4_XS = 23, kBF16 = 30, kMXFP4 = 39, kQ4_0_ROCMFP4 = 100, kQ4_0_ROCMFP4_FAST = 101, kQ3_0_ROCMFPX = 104,
 };
 
 /// How single-token (1..8 rows) decode GEMV is provided for a format.
@@ -476,6 +477,79 @@ template <> struct Traits<FormatId::kIQ2_XXS> {
   }
 };
 
+/// IQ3_XXS: fp16 scale + 96 bytes (64 grid-index bytes, then eight uint32 words of four 7-bit sign selectors and a 4-bit
+/// scale per 32-weight sub-block); every 4 weights are one entry of the 256-word grid. Same order as ggml
+/// dequantize_row_iq3_xxs.
+template <> struct Traits<FormatId::kIQ3_XXS> {
+  static constexpr FormatId kId = FormatId::kIQ3_XXS;
+  static constexpr unsigned kBlockElems = 256, kBlockBytes = 98;
+  static constexpr DecodePath kDecode = DecodePath::kBlockGemv;
+  static constexpr PrefillPath kPrefill = PrefillPath::kDequantF16;
+  MBUFO_QT_FN static std::size_t RowBytes(std::size_t cols) { return cols / 256 * 98; }
+  MBUFO_QT_FN static bool ColsOk(std::size_t cols) { return cols != 0 && cols % 256 == 0; }
+  MBUFO_QT_FN static float Element(const std::uint8_t* row, std::uint32_t i) {
+    const std::uint8_t* blk = row + static_cast<std::size_t>(i / 256) * 98;
+    const std::uint32_t e = i % 256, ib32 = e / 32u, r = e % 32u, l = r / 8u, j = r % 8u;
+    const std::uint8_t* qs = blk + 2;
+    const std::uint32_t aux32 = detail::U32At(qs + 64 + ib32 * 4u);
+    const float db = detail::HalfAt(blk) * (0.5F + static_cast<float>(aux32 >> 28)) * 0.5F;
+    const std::uint32_t grid = detail::kIq3xxsGrid[qs[ib32 * 8u + 2u * l + (j / 4u)]];
+    const float g = static_cast<float>((grid >> (8u * (j % 4u))) & 0xFFu);
+    const bool neg = (detail::kIq2Signs[(aux32 >> (7u * l)) & 127u] & (1u << j)) != 0u;
+    return db * g * (neg ? -1.0F : 1.0F);
+  }
+};
+
+/// IQ3_S: fp16 scale, 64 grid-index bytes, 8 high-bit bytes, 32 sign bytes, 4 bytes of 4-bit sub-block scales; every
+/// 4 weights are one entry of the 512-word grid (9-bit index). Same order as ggml dequantize_row_iq3_s.
+template <> struct Traits<FormatId::kIQ3_S> {
+  static constexpr FormatId kId = FormatId::kIQ3_S;
+  static constexpr unsigned kBlockElems = 256, kBlockBytes = 110;
+  static constexpr DecodePath kDecode = DecodePath::kBlockGemv;
+  static constexpr PrefillPath kPrefill = PrefillPath::kDequantF16;
+  MBUFO_QT_FN static std::size_t RowBytes(std::size_t cols) { return cols / 256 * 110; }
+  MBUFO_QT_FN static bool ColsOk(std::size_t cols) { return cols != 0 && cols % 256 == 0; }
+  MBUFO_QT_FN static float Element(const std::uint8_t* row, std::uint32_t i) {
+    const std::uint8_t* blk = row + static_cast<std::size_t>(i / 256) * 110;
+    const std::uint32_t e = i % 256, sb = e / 32u, r = e % 32u, l = r / 8u, j = r % 8u, half = j / 4u;
+    const std::uint8_t* qs = blk + 2;
+    const std::uint8_t* qh = blk + 66;
+    const std::uint8_t* signs = blk + 74;
+    const std::uint8_t sc = blk[106 + sb / 2u];
+    const float db = detail::HalfAt(blk) * static_cast<float>(1u + 2u * ((sb % 2u == 0u) ? (sc & 0xFu) : (sc >> 4)));
+    const std::uint32_t idx = static_cast<std::uint32_t>(qs[sb * 8u + 2u * l + half]) |
+                              ((static_cast<std::uint32_t>(qh[sb]) << (8u - 2u * l - half)) & 256u);
+    const float g = static_cast<float>((detail::kIq3sGrid[idx] >> (8u * (j % 4u))) & 0xFFu);
+    const bool neg = (signs[sb * 4u + l] & (1u << j)) != 0u;
+    return db * g * (neg ? -1.0F : 1.0F);
+  }
+};
+
+/// IQ2_S: fp16 scale, 32 grid-index bytes, 32 sign bytes, 8 high-bit bytes, 8 bytes of 4-bit scales (two per
+/// 32-weight sub-block, one per 16); every 8 weights are one entry of the 1024-entry grid. Same order as ggml
+/// dequantize_row_iq2_s.
+template <> struct Traits<FormatId::kIQ2_S> {
+  static constexpr FormatId kId = FormatId::kIQ2_S;
+  static constexpr unsigned kBlockElems = 256, kBlockBytes = 82;
+  static constexpr DecodePath kDecode = DecodePath::kBlockGemv;
+  static constexpr PrefillPath kPrefill = PrefillPath::kDequantF16;
+  MBUFO_QT_FN static std::size_t RowBytes(std::size_t cols) { return cols / 256 * 82; }
+  MBUFO_QT_FN static bool ColsOk(std::size_t cols) { return cols != 0 && cols % 256 == 0; }
+  MBUFO_QT_FN static float Element(const std::uint8_t* row, std::uint32_t i) {
+    const std::uint8_t* blk = row + static_cast<std::size_t>(i / 256) * 82;
+    const std::uint32_t e = i % 256, sb = e / 32u, r = e % 32u, l = r / 8u, j = r % 8u;
+    const std::uint8_t* qs = blk + 2;
+    const std::uint8_t* qh = blk + 66;
+    const std::uint8_t sc = blk[74 + sb];
+    const float dl = detail::HalfAt(blk) * (0.5F + static_cast<float>(l < 2u ? (sc & 0xFu) : (sc >> 4))) * 0.25F;
+    const std::uint32_t idx = static_cast<std::uint32_t>(qs[sb * 4u + l]) |
+                              ((static_cast<std::uint32_t>(qh[sb]) << (8u - 2u * l)) & 0x300u);
+    const float g = static_cast<float>(static_cast<std::uint32_t>((detail::kIq2sGrid[idx] >> (8u * j)) & 0xFFu));
+    const bool neg = (qs[32u + sb * 4u + l] & (1u << j)) != 0u;
+    return dl * g * (neg ? -1.0F : 1.0F);
+  }
+};
+
 /// What every format must provide. Adding a format to AllFormats without these fails to compile.
 template <class T>
 concept QuantFormat = requires(const std::uint8_t* row, std::size_t n, std::uint32_t i) {
@@ -529,7 +603,7 @@ using AllFormats =
     FormatList<Traits<FormatId::kF32>, Traits<FormatId::kF16>, Traits<FormatId::kBF16>, Traits<FormatId::kQ4_0>,
                Traits<FormatId::kQ4_1>, Traits<FormatId::kQ5_0>, Traits<FormatId::kQ5_1>, Traits<FormatId::kQ8_0>,
                Traits<FormatId::kQ2_K>, Traits<FormatId::kQ3_K>, Traits<FormatId::kIQ4_NL>, Traits<FormatId::kIQ4_XS>,
-               Traits<FormatId::kIQ2_XXS>, Traits<FormatId::kQ4_K>, Traits<FormatId::kQ5_K>, Traits<FormatId::kQ6_K>,
+               Traits<FormatId::kIQ2_XXS>, Traits<FormatId::kIQ3_XXS>, Traits<FormatId::kIQ3_S>, Traits<FormatId::kIQ2_S>, Traits<FormatId::kQ4_K>, Traits<FormatId::kQ5_K>, Traits<FormatId::kQ6_K>,
                Traits<FormatId::kMXFP4>, Traits<FormatId::kQ4_0_ROCMFP4>, Traits<FormatId::kQ4_0_ROCMFP4_FAST>,
                Traits<FormatId::kQ3_0_ROCMFPX>>;
 static_assert(AllFormats::kAllValid, "every listed format must satisfy QuantFormat");

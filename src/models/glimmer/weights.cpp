@@ -49,6 +49,9 @@ struct Binder {
     case core::GgmlType::kQ4_K:
     case core::GgmlType::kQ5_K:
     case core::GgmlType::kQ6_K:
+    case core::GgmlType::kIQ3_XXS:
+    case core::GgmlType::kIQ3_S:
+    case core::GgmlType::kIQ2_S:
       return true;
     default:
       return false;
@@ -74,6 +77,12 @@ std::size_t TensorRef::RowBytes() const noexcept {
       return static_cast<std::size_t>(cols / 256) * 176;
     case core::GgmlType::kQ6_K:
       return static_cast<std::size_t>(cols / 256) * 210;
+    case core::GgmlType::kIQ3_XXS:
+      return static_cast<std::size_t>(cols / 256) * 98;
+    case core::GgmlType::kIQ3_S:
+      return static_cast<std::size_t>(cols / 256) * 110;
+    case core::GgmlType::kIQ2_S:
+      return static_cast<std::size_t>(cols / 256) * 82;
     default:
       return 0;
   }
