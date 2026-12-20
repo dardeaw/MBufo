@@ -1,0 +1,47 @@
+# NemoChonk-Nano-95B-A7B-Preview
+
+GPU engine (HIP, `gfx1151`) for `general.architecture=nemochonk` GGUFs
+("Mistral 5" preview). Ported from upstream onto the MBufo foundation
+(`src/core/hip/*`, `src/mem/*`, runner on `HipTextModelRunner`).
+
+| Item | Value |
+| --- | --- |
+| Layers / hidden | 40 / 3072, hybrid GDN (GDP) + MQA-with-indexer attention |
+| MoE | 512 experts, 10 routed + 1 shared, latent 768, hyper-connections x3 |
+| Context | 1,048,576 (serve with `-c`) |
+| Tokenizer | Tekken BPE (`tekken-num3`), Mistral v15 chat template, `[THINK]` reasoning |
+| Weights | `MXFP4_MOE` (2 shards) and `UD-Q4_K_XL`, both Q8_0 dense + MXFP4 experts |
+
+```
+mbufo serve llm -m NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 16384 -j 4
+```
+
+## Serving
+
+- **Mixed-batch scheduling**: `SupportedPlans` offers serial and batched widths
+  2..8. `AdvanceBatch` runs one token for each of up to 8 sessions in a single
+  weight pass (`Engine::DecodeBatch`). Prompt passes are layered
+  (`layered_prefill`): the engine yields between block groups so the
+  scheduler's decode round runs while a long prompt is prefilling.
+- Reasoning effort (`low`/`high`/`max`) maps to `[MODEL_SETTINGS]`; `[THINK]`
+  pieces stream as `reasoning_content`.
+
+## Tensor-type notes
+
+The MXFP4_MOE file stores `hc_attn_mix`/`hc_ffn_mix` as F16 and
+`indexer.proj` as Q8_0 where UD-Q4_K_XL stores F32. The loader widens them on
+the host (`WeightLoader::HostFloats`).
+
+## Not covered yet
+
+MTP sidecar, vision (`mmproj`), tool-call parsing (`[TOOL_CALLS]` is emitted
+raw), prefix/snapshot cache, `--speculative`, disk cache. The runner refuses
+the flags that need them. `reasoning_capability` still reports the generic
+family.
+
+## Environment note
+
+On `.55` the wedged `amdxdna` NPU node makes HSA initialisation hang
+(`D` state in `amdxdna_drm_open`). Test servers were started in a private
+mount namespace with `/dev/accel/accel0` masked. This is a host problem, not
+an engine one; it needs an NPU driver reset or reboot.
