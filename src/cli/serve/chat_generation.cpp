@@ -84,6 +84,8 @@ ToolMarkerSet ToolMarkers(
   if (*format == Format::kAtem)
     // (Phase 2: served by AtemDialect.)
     return AtemDialectInstance().Markers().openers;
+  if (*format == Format::kMistral)
+    return MistralDialectInstance().Markers().openers;
   if (*format == Format::kLlama)
     return LlamaDialectInstance().Markers().openers;
   if (*format == Format::kInkling)
@@ -137,6 +139,8 @@ ToolCloserSet ToolClosers(
   if (*format == Format::kAtem)
     // (Phase 2: served by AtemDialect.)
     return AtemDialectInstance().Markers().closers;
+  if (*format == Format::kMistral)
+    return MistralDialectInstance().Markers().closers;
   if (*format == Format::kLlama)
     return LlamaDialectInstance().Markers().closers;
   if (*format == Format::kInkling)
@@ -225,8 +229,29 @@ std::optional<json::Value> TryParseJson(std::string_view value) noexcept {
 // *explaining* the format; an answer that names its tags must not be parsed
 // or cut at them (#383). `full` is the whole response so the surrounding
 // lines are visible.
+std::size_t EarliestAngleMarker(std::string_view full, ToolMarkerSet markers,
+                                QuoteTracker& quotes, std::size_t from);
+
+// Markers without a '<' (Mistral's [TOOL_CALLS]) are searched for directly.
 std::size_t EarliestMarker(std::string_view full, ToolMarkerSet markers,
                            QuoteTracker& quotes, std::size_t from) {
+  std::size_t best = EarliestAngleMarker(full, markers, quotes, from);
+  for (const auto marker : markers) {
+    if (marker.find('<') != std::string_view::npos)
+      continue;
+    for (auto at = full.find(marker, from); at != std::string_view::npos;
+         at = full.find(marker, at + 1)) {
+      if (quotes.QuotedAt(at))
+        continue;
+      best = std::min(best, at);
+      break;
+    }
+  }
+  return best;
+}
+
+std::size_t EarliestAngleMarker(std::string_view full, ToolMarkerSet markers,
+                                QuoteTracker& quotes, std::size_t from) {
   for (std::size_t position = from; position < full.size();) {
     const std::size_t next = full.find('<', position);
     if (next == std::string_view::npos) {
@@ -1228,6 +1253,156 @@ void ParseAtemCalls(
   }
 }
 
+// Mistral v15: [TOOL_CALLS]name[ARGS]{json object}, one marker per call.
+struct MistralToolSyntax {
+  static constexpr std::string_view kCallsOpen = "[TOOL_CALLS]";
+  static constexpr std::string_view kArgs = "[ARGS]";
+};
+
+// End (exclusive) of the JSON object that starts at text[0] == '{', or npos
+// while it is unfinished.
+std::size_t MistralObjectEnd(std::string_view text) {
+  int depth = 0;
+  bool in_string = false, escaped = false;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (c == '\\')
+        escaped = true;
+      else if (c == '"')
+        in_string = false;
+      continue;
+    }
+    if (c == '"')
+      in_string = true;
+    else if (c == '{')
+      ++depth;
+    else if (c == '}' && --depth == 0)
+      return i + 1;
+  }
+  return std::string_view::npos;
+}
+
+// Splits a JSON object's top level into (key, raw value text) pairs.
+bool SplitMistralObject(
+    std::string_view object,
+    std::vector<std::pair<std::string, std::string>>* params) {
+  std::size_t i = 1;
+  const auto skip = [&] {
+    while (i < object.size() &&
+           std::isspace(static_cast<unsigned char>(object[i])))
+      ++i;
+  };
+  const auto scan_value = [&](std::size_t from) {
+    int depth = 0;
+    bool in_string = false, escaped = false;
+    std::size_t j = from;
+    for (; j < object.size(); ++j) {
+      const char c = object[j];
+      if (in_string) {
+        if (escaped)
+          escaped = false;
+        else if (c == '\\')
+          escaped = true;
+        else if (c == '"')
+          in_string = false;
+        continue;
+      }
+      if (c == '"')
+        in_string = true;
+      else if (c == '{' || c == '[')
+        ++depth;
+      else if ((c == '}' || c == ']') && depth > 0)
+        --depth;
+      else if (depth == 0 && (c == ',' || c == '}'))
+        break;
+    }
+    return j;
+  };
+  skip();
+  if (i < object.size() && object[i] == '}')
+    return true;
+  while (i < object.size()) {
+    skip();
+    if (i >= object.size() || object[i] != '"')
+      return false;
+    std::size_t key_end = i + 1;
+    bool escaped = false;
+    for (; key_end < object.size(); ++key_end) {
+      if (escaped)
+        escaped = false;
+      else if (object[key_end] == '\\')
+        escaped = true;
+      else if (object[key_end] == '"')
+        break;
+    }
+    if (key_end >= object.size())
+      return false;
+    const auto key_json = object.substr(i, key_end - i + 1);
+    std::string key(key_json.substr(1, key_json.size() - 2));
+    if (const auto parsed = TryParseJson(key_json); parsed && parsed->is_string())
+      key = parsed->get_str();
+    i = key_end + 1;
+    skip();
+    if (i >= object.size() || object[i] != ':')
+      return false;
+    ++i;
+    skip();
+    const std::size_t end = scan_value(i);
+    if (end > object.size())
+      return false;
+    params->emplace_back(std::move(key), std::string(object.substr(i, end - i)));
+    i = end;
+    if (i < object.size() && object[i] == ',') {
+      ++i;
+      continue;
+    }
+    break;
+  }
+  return true;
+}
+
+void ParseMistralCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
+  std::size_t cursor = 0;
+  while ((cursor = text.find(MistralToolSyntax::kCallsOpen, cursor)) !=
+         std::string_view::npos) {
+    const std::size_t marker_begin = cursor;
+    std::size_t at = cursor + MistralToolSyntax::kCallsOpen.size();
+    const std::size_t args = text.find(MistralToolSyntax::kArgs, at);
+    cursor = at;
+    if (args == std::string_view::npos)
+      break;
+    const std::string name(Trim(text.substr(at, args - at)));
+    const std::size_t body = args + MistralToolSyntax::kArgs.size();
+    if (body >= text.size() || text[body] != '{')
+      continue;
+    const std::size_t len = MistralObjectEnd(text.substr(body));
+    if (len == std::string_view::npos)
+      break;
+    cursor = body + len;
+    const bool known =
+        tools.empty() || std::ranges::any_of(tools, [&](const auto& tool) {
+          return tool.name == name;
+        });
+    std::vector<std::pair<std::string, std::string>> params;
+    ParsedToolCall call;
+    call.name = name;
+    if (known && !name.empty() &&
+        SplitMistralObject(text.substr(body, len), &params) &&
+        ParseAtemArgs(params, &call.arguments)) {
+      call.id = RandomId("call_");
+      calls->push_back(std::move(call));
+      if (spans)
+        spans->emplace_back(marker_begin, cursor);
+    }
+  }
+}
+
 bool ParseGemmaArgs(
     std::string_view args_text,
     std::vector<tokenization::ChatMessage::ToolArgument>* arguments) {
@@ -1766,6 +1941,10 @@ ParsedGeneration ParseGeneration(
              text_from_tools.starts_with(AtemToolSyntax::kCallsOpen))
       ParseAtemCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
     else if (markers.size() == 1 &&
+             markers.front() == MistralToolSyntax::kCallsOpen &&
+             text_from_tools.starts_with(MistralToolSyntax::kCallsOpen))
+      ParseMistralCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
+    else if (markers.size() == 1 &&
              markers.front() == LlamaToolSyntax::kCallOpen &&
              text_from_tools.starts_with(LlamaToolSyntax::kCallOpen))
       ParseLlamaCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
@@ -1913,7 +2092,12 @@ ParsedGeneration ParseStructuredGeneration(
         markers.size() == 1 && markers.front() == AtemToolSyntax::kCallsOpen;
     const bool llama =
         markers.size() == 1 && markers.front() == LlamaToolSyntax::kCallOpen;
-    if (gemma)
+    const bool mistral = markers.size() == 1 &&
+                         markers.front() == MistralToolSyntax::kCallsOpen;
+    if (mistral)
+      ParseMistralCalls(content, tools, &call.tool_calls,
+                        tool_only ? &spans : nullptr);
+    else if (gemma)
       ParseGemmaCalls(content, tools, &call.tool_calls,
                       tool_only ? &spans : nullptr);
     else if (atem)

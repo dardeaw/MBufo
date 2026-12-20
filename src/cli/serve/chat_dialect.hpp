@@ -135,6 +135,19 @@ class GemmaDialect final : public IChatDialect {
 
 [[nodiscard]] const IChatDialect& GemmaDialectInstance() noexcept;
 
+// Mistral v15 framing ([TOOL_CALLS]name[ARGS]{json}, one marker per call).
+// No closers, no reasoning envelope.
+class MistralDialect final : public IChatDialect {
+ public:
+  [[nodiscard]] DialectMarkers Markers() const noexcept override;
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
+      const noexcept override {
+    return sampling::JsonConstraint::ToolFormat::kMistral;
+  }
+};
+
+[[nodiscard]] const IChatDialect& MistralDialectInstance() noexcept;
+
 // Muse Glimmer (ATEM) framing (<atem:function_calls> ... </atem:function_calls>).
 // No reasoning envelope.
 class AtemDialect final : public IChatDialect {

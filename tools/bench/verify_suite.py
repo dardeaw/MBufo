@@ -183,7 +183,9 @@ def run_semantic(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
                 "model": model_id,
                 "messages": [{"role": "user", "content": c["prompt"]}],
                 "temperature": 0.0,
-                "max_tokens": 128,
+                # Reasoning models spend part of the budget thinking before
+                # the answer; 128 tokens left them with empty content.
+                "max_tokens": 768,
             },
         )
         msg = resp["choices"][0]["message"]

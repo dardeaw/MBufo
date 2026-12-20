@@ -163,6 +163,21 @@ const IChatDialect& AtemDialectInstance() noexcept {
   return kInstance;
 }
 
+constexpr std::array<std::string_view, 1> kMistralOpeners{"[TOOL_CALLS]"};
+
+DialectMarkers MistralDialect::Markers() const noexcept {
+  return {
+      .openers = kMistralOpeners,
+      .closers = {},
+      .reasoning_envelope = {},
+  };
+}
+
+const IChatDialect& MistralDialectInstance() noexcept {
+  static const MistralDialect kInstance;
+  return kInstance;
+}
+
 // Mirrors openai_chat.cpp's former inkling opener. No closers, no envelope.
 constexpr std::array<std::string_view, 1> kInklingOpeners{"<|message_model|>"};
 

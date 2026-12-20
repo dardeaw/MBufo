@@ -143,6 +143,9 @@ public:
       (void)hipFree(argmax_dev_);
   }
 
+  sampling::JsonConstraint::ToolFormat ToolFormat() const override {
+    return sampling::JsonConstraint::ToolFormat::kMistral;
+  }
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return owner_.get();
   }

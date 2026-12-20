@@ -1781,7 +1781,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   // Gemma and ATEM constrain only the call envelope (see WithTools);
   // per-tool argument grammars are unused, so any valid grammar object
   // suffices.
-  if (format == ToolFormat::kInkling) format = ToolFormat::kJson;
+  if (format == ToolFormat::kInkling || format == ToolFormat::kMistral)
+    format = ToolFormat::kJson;
   if (format == ToolFormat::kGemma || format == ToolFormat::kAtem) {
     auto object = Object();
     const std::lock_guard lock(mutex);
@@ -1875,7 +1876,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
 std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
     ToolFormat format) {
   if (format == ToolFormat::kJson || format == ToolFormat::kInkling ||
-      format == ToolFormat::kGemma || format == ToolFormat::kAtem)
+      format == ToolFormat::kMistral || format == ToolFormat::kGemma ||
+      format == ToolFormat::kAtem)
     return Object();
   static const auto qwen = [] {
     const auto schema = json::Value::object();
@@ -2008,6 +2010,10 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     grammar->rules_.push_back({std::move(bytes)});
     return id;
   };
+  // Mistral calls are free text the parser reads; a required call falls back
+  // to the JSON envelope grammar.
+  if (format == ToolFormat::kMistral)
+    format = ToolFormat::kJson;
   const bool deepseek = format == ToolFormat::kDeepSeek;
   const bool gemma = format == ToolFormat::kGemma;
   const bool atem = format == ToolFormat::kAtem;
