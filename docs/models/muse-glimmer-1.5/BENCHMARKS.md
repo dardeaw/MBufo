@@ -69,7 +69,8 @@ was not reached.
 | `dflash-Q8_0` | 29.9 tok/s | 17.9 tok/s | 43.8 tok/s |
 | `prakhar-Q2_K` | does not load (draft tensors fail to bind) | | |
 
-X Greedy output matches plain decoding exactly on
+The earlier 15-18 tok/s measurement (acceptance 17-19%) is superseded by
+these runs; the cause of the difference was not isolated. Greedy output matches plain decoding exactly on
 prompt 1; on prompts 2 and 3 it diverges after 111 and 559 characters (batched
 verification rounds differently from single-row decode at near-tied logits).
 
