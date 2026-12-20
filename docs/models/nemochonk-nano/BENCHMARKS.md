@@ -72,3 +72,15 @@ reference server, and none exists for this architecture).
 
 With `-j 1` the same 4 clients queue one at a time (38.2 tok/s).
 Not measured: batched width 8, long contexts, MTP under concurrency.
+
+## Long-context single stream (MXFP4_MOE, MTP on, `-c 140000`, 2026-12-21)
+
+| Prompt tokens | Prefill |
+| --- | --- |
+| 2,070 | 1,974 tok/s |
+| 32,264 | 2,103 tok/s |
+| 127,744 | 2,028 tok/s (4 passes of 32,768) |
+
+Decode, 400 greedy tokens with MTP: essay prompt 57.1 tok/s (165 of 367
+drafts accepted), "banana x200" prompt 65.4 tok/s (208 of 363). Plain decode
+38 tok/s.

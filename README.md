@@ -14,7 +14,7 @@ MBufo's flagship models are **Qwen4-35B-A3B**, **Qwen3.8 Flash-Next** and **Mist
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s (2K) / 2,735 (128K) | 87 tok/s prose, MTP/DFlash2 speculative | Single-stream table in §2. |
 | **Qwen3.8 Flash-Next** (125B-A6B) ROCmFP4 | 1,733 tok/s (2K) / 1,585 (128K) | 54 tok/s prose, 78 repetitive (MTP) | Single-stream table in §2. |
-| **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 1,600-2,100 tok/s (512-8K prompts) | 38 tok/s plain, **62-100 tok/s with MTP** (greedy output identical); 4 clients: 97 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/nemochonk-nano/README.md), [benchmarks](docs/models/nemochonk-nano/BENCHMARKS.md). |
+| **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 1,974 (2K) / 2,103 (32K) / 2,028 (128K) tok/s | 38 tok/s plain, **57 prose / 65 repetitive with MTP** (greedy output identical); 4 clients: 97 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/nemochonk-nano/README.md), [benchmarks](docs/models/nemochonk-nano/BENCHMARKS.md). |
 
 Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the same 38 tok/s plain (prefill and MTP not measured).
 
@@ -113,9 +113,9 @@ One request at a time on one Strix Halo node, cold KV, F16 KV, speculative decod
 | 27B FP4-FAST | 534 | 512 | 392 | 22.5 | 52.5 |
 | Qwen4-35B Q4_K_XL | 3051 | 2950 | 2735 | 87.1 | 69.1 |
 | Qwen4-35B Q4_K_M | 3074 | 2937 | 2732 | 81.0 | 218.5 |
-| Mistral 5 Nano MXFP4_MOE | 2074 | - | - | 62-100 (MTP; 38 plain) | - |
+| Mistral 5 Nano MXFP4_MOE | 1974 | 2103 | 2028 | 57.1 | 65.4 |
 
-Mistral 5 Nano (MXFP4_MOE) was measured at `-c 16384`: the 2K column is a 2,562-token prompt, longer contexts and repetitive text were not measured; decode is 38 tok/s plain and 62-100 tok/s with MTP across three prompts.
+Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 140000`): prefill on synthetic text prompts of about 2K / 32K / 128K tokens (2,070 / 32,264 / 127,744), decode over 400 greedy tokens (essay prompt / "banana x200" prompt). Plain decode is 38 tok/s on a short prompt.
 
 ### Engine Comparison Under Load (MTP Enabled)
 

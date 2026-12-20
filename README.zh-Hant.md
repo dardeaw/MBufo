@@ -14,7 +14,7 @@ MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistra
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 §2。 |
 | **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 §2。 |
-| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,600–2,100 tok/s（512–8K 提示） | 一般 38 tok/s，**MTP 62–100 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/nemochonk-nano/README.md)、[效能](docs/models/nemochonk-nano/BENCHMARKS.md)。 |
+| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,974（2K）/ 2,103（32K）/ 2,028（128K）tok/s | 一般 38 tok/s，**MTP 散文 57 / 重複 65 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/nemochonk-nano/README.md)、[效能](docs/models/nemochonk-nano/BENCHMARKS.md)。 |
 
 Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 MTP 未測）。
 
@@ -114,9 +114,9 @@ MBufo 將 Prefill Chunk 與 Decode 步驟合併至同一個 `ForwardBatch` 與�
 | 27B FP4-FAST | 534 | 512 | 392 | 22.5 | 52.5 |
 | Qwen4-35B Q4_K_XL | 3051 | 2950 | 2735 | 87.1 | 69.1 |
 | Qwen4-35B Q4_K_M | 3074 | 2937 | 2732 | 81.0 | 218.5 |
-| Mistral 5 Nano MXFP4_MOE | 2074 | - | - | 62-100 (MTP; 38 plain) | - |
+| Mistral 5 Nano MXFP4_MOE | 1974 | 2103 | 2028 | 57.1 | 65.4 |
 
-Mistral 5 Nano（MXFP4_MOE）以 `-c 16384` 測得：2K 欄為 2,562 token 提示，更長上下文與重複文本未測；Decode 一般 38 tok/s，三個提示下 MTP 為 62–100 tok/s。
+Mistral 5 Nano（MXFP4_MOE、MTP 開啟、`-c 140000`）：Prefill 為合成文字提示約 2K / 32K / 128K token（2,070 / 32,264 / 127,744），Decode 為 400 token greedy（長文提示 / 「banana x200」提示）。一般解碼在短提示下為 38 tok/s。
 
 ### 負載下三引擎對比（開啟用 MTP）
 
