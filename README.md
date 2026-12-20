@@ -10,26 +10,19 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 
 **Key features**
 
-- **High concurrency**: a single Strix Halo node stays saturated with 16+ concurrent streams, each with up to 256K tokens of context (§1).
-- **Fair scheduling**: prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load (§1).
-- **Multiple models, one port**: 34 `model_mapping.json` entries (`27` GGUF, `28` `gpu_hip`, `11` `npu`) plus 10 in-process NPU vision/OCR/image safetensors cards served side by side, loaded and unloaded at runtime from the built-in `/admin` console (§3).
-- **Multiple quantization formats**: K-quants, IQ4, MXFP4, ROCmFP4 and more; see [Supported Quantization Formats](docs/MODEL_CATALOG.md#3-supported-quantization-formats) for each engine (§3).
-- **FlashAttention and Split-K attention**: WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K (§2).
-- **Efficient KV cache**: blocked INT8 and compact 4-bit layouts that cut the memory each session holds (§2).
-- **Low-precision compute**: quantized weights reduce memory traffic and cost (§2).
-- **Speculative decoding**: MTP, DFlash and DSpark drafting (§1).
+- **High concurrency**: a single Strix Halo node stays saturated with 16+ concurrent streams, each with up to 256K tokens of context (§2).
+- **Fair scheduling**: prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load (§2).
+- **Multiple models, one port**: 34 `model_mapping.json` entries plus 10 in-process NPU vision/OCR/image cards served side by side, hot-swapped from `/admin` (§1, §4).
+- **Multiple quantization formats**: K-quants, IQ4, MXFP4, ROCmFP4 and more; see [Model Catalog](docs/MODEL_CATALOG.md#3-supported-quantization-formats) (§3).
+- **FlashAttention and Split-K attention**: WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K (§3).
+- **Efficient KV cache**: blocked INT8 and compact 4-bit layouts that cut the memory each session holds (§3).
+- **Low-precision compute**: quantized weights reduce memory traffic and cost (§3).
+- **Speculative decoding**: MTP, DFlash and DSpark drafting (§2).
 - **Dual-OS support (Linux & Windows)**: runs natively on Linux (Strix Halo) and Windows (Krackan / Strix Halo, with `mbufo-tray` system-tray launcher), sharing the same `/admin` console, OpenAI-compatible API, and XDNA2 NPU kernels ([Windows NPU Port](docs/WINDOWS_NPU_PORT.md)).
 - **NPU + CPU heterogeneous optimization**: native XDNA2 fused decode layers, `d=64`/`d=128` FlashAttention, fused QKV, and AVX-512 BF16/VNNI `HostLmHead` (Q8/Q4) + `PoolFor` CPU offloading — beating `FLM v1.0.16` on Qwen3.5-2B/4B and EmbeddingGemma 2, and tying warm Whisper-V3-Turbo (1.93x faster cold) ([NPU Playbook](docs/NPU_HETEROGENEOUS_PLAYBOOK.md), [Benchmarks](docs/BENCHMARKS.md)).
 - **Multi-model MCP Server**: unified MCP integration exposing loaded chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-generation models from one endpoint ([Setup & MCP Guide](docs/SETUP_AND_MCP.md)).
 
-**Contents:** [Key Highlights](#mbufo-key-highlights) ·
-[§1 High Concurrency Architecture](#1-high-concurrency-architecture) ·
-[§2 Low-Precision Compute & Memory Optimization](#2-low-precision-compute--memory-optimization) ·
-[§3 Models, `/admin` & Setup Guides](#3-models-admin--setup-guides) ·
-[Benchmarks](#benchmarks-gfx1151-strix-halo) ·
-[Build from Source](#build-from-source) ·
-[Documentation Index](#documentation-index) ·
-[Compatibility & Limits](#compatibility--limits)
+**Contents:** [Models](#1-supported-models) · [Concurrency](#2-high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#4-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
 
 ---
 
@@ -41,11 +34,37 @@ Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily 
 | **Memory Efficiency** | **KV memory cut by ~50%** | The Blocked-Q8 cache holds a 262,144-token session in just 3.42 GB (compared to 6.44 GB for F16), with 4-bit value/key options reaching down to 1.81 GB. |
 | **Unified Serving** | **34 mapping entries** (`27` GGUF, `3` GPU safetensors) + **10 NPU vision/OCR/image cards** | A single HTTP port dynamically hosts and routes chat models, MoE, vision, OCR, ASR, TTS, decision, embeddings, rerankers, and image generation with zero-downtime hot swapping. |
 
-> Figures in §1 and §2 other than the llama.cpp comparison (mixed batch, fairness, the engine comparison under load, int8 WMMA) come from earlier releases and are documented in `docs/MIXED_BATCH.md` and `docs/KV-V4.md`. The llama.cpp comparison and the Benchmarks section were measured again for this release. The Flash-Next Q8 KV prefill figures (v0.41.2: about 1,611–1,669 tok/s) come from that release's CHANGELOG entry and were not re-measured for this README.
+> Figures in §2 and §3 other than the llama.cpp comparison (mixed batch, fairness, the engine comparison under load, int8 WMMA) come from earlier releases and are documented in `docs/MIXED_BATCH.md` and `docs/KV-V4.md`. The llama.cpp comparison and the Benchmarks section were measured again for this release. The Flash-Next Q8 KV prefill figures (v0.41.2: about 1,611–1,669 tok/s) come from that release's CHANGELOG entry and were not re-measured for this README.
 
 ---
 
-## 1. High Concurrency Architecture
+## 1. Supported Models
+
+Models are split by execution backend (**GPU** and **NPU**) and category, ordered from **newest to oldest release**. For full details and supported quantization formats, see **[Model Catalog](docs/MODEL_CATALOG.md)**.
+
+### GPU (HIP)
+
+| Category | Models (newest → oldest) |
+| --- | --- |
+| **Chat / Coding / Reasoning** | Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B (exp.) · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
+| **Vision (VLM)** | LFM3-VL-2B *(GGUF + mmproj)* |
+| **Embedding & Reranking** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 |
+| **Image / Video / Music** | Qwen-Image-2.1 · YuE2-3B · MiniMax H3 |
+
+### NPU (+ CPU Heterogeneous, XDNA2)
+
+| Category | Models (newest → oldest) |
+| --- | --- |
+| **Vision (VLM)** | LFM3-VL-2B · Qwen3.5-4B Opus-Distilled v2 · Qwen3.5 (4B / 2B) · Qwen3-VL-2B · InternVL2.5-1B |
+| **OCR** | PP-OCRv5 · GOT-OCR2 |
+| **Audio (ASR / TTS)** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
+| **Decision** | D3-Decide (lite / nano / mini / turbo / ultra) |
+| **Embedding & Reranking** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 · SigLIP (base / so400m) |
+| **Image Generation** | MOSS-Image-SFT · FLUX.2-klein-4B · Z-Image-Turbo |
+
+---
+
+## 2. High Concurrency Architecture
 
 In high-concurrency serving, raw throughput is only half the equation. Usability under sustained load depends on two crucial metrics:
 
@@ -135,7 +154,7 @@ Coordinated through a unified Draft Registry across model families:
 
 ---
 
-## 2. Low-Precision Compute & Memory Optimization
+## 3. Low-Precision Compute & Memory Optimization
 
 MBufo delivers measured trade-offs between precision, speed, and memory. The CLI default KV mode is `k8v4` (8-bit keys, 4-bit values); `q8` is the reference-quality setting and the one the quickstart examples pass explicitly. Pair either with ROCmFP4 or Q4_K weights.
 
@@ -216,15 +235,15 @@ Notes:
 
 ---
 
-## 3. Models, `/admin` & Setup Guides
+## 4. Setup, /admin & MCP Guides
 
-Detailed model tables, multi-model `/admin` entry steps, MCP Server setup, and Agent client configuration have been moved into dedicated guides (all available in English, 繁體中文, and 简体中文):
+Detailed model specifications, `/admin` workflows, MCP Server setup, and Agent client configuration live in dedicated guides (English, 繁體中文, and 简体中文):
 
-| Guide | What it covers |
+| Guide | Description |
 | --- | --- |
-| **[Model Catalog & Quantization Formats](docs/MODEL_CATALOG.md)** | All 34 `model_mapping.json` entries (`27` GGUF, `28` `gpu_hip`, `11` `npu`), 3 GPU safetensors families, and 10 in-process NPU vision/OCR/image safetensors cards (`Qwen3.5`, `Qwen3-VL-2B`, `LFM3-VL-2B`, `InternVL2.5`, `GOT-OCR2`, `PP-OCRv5`, `SigLIP`, `Whisper`, `Qwen3-ASR/TTS`, `D3`, `FLUX.2`, `Z-Image`, `MOSS-Image`, `EmbeddingGemma 2`, `bge-m3/reranker`, `Qwen3-Emb/Reranker`), plus per-engine quant matrix |
-| **[Startup, `/admin` & MCP Server Setup](docs/SETUP_AND_MCP.md)** | `serve llm` & `--multi-model` startup, opening & using `http://<host>:8741/admin`, `/v1/*` + `/admin/*` endpoints, enabling MCP Server (`:8742/mcp` / stdio), live organ assignment & per-card Layer-2 parameter tuning (`mcp.organs`) |
-| **[Configuring Agent Clients](docs/AGENT_CLIENTS.md)** | OpenCode, DSH, Codex & generic OpenAI-compatible client setup, thinking controls, sampling presets, and anti-loop rules |
+| **[Model Catalog](docs/MODEL_CATALOG.md)** | Full GPU & NPU model matrix and supported quantization formats |
+| **[Setup, /admin & MCP](docs/SETUP_AND_MCP.md)** | Startup flags, `/admin` console, REST API, and MCP Server setup |
+| **[Agent Clients](docs/AGENT_CLIENTS.md)** | OpenCode, DSH, Codex setup, thinking controls, and anti-loop rules |
 
 Quick launch teaser (see [Setup & MCP Guide](docs/SETUP_AND_MCP.md) for all flags and API examples):
 

@@ -9,26 +9,19 @@
 
 **核心特點**
 
-- **高併發**：單台 Strix Halo 節點在 16 路以上併發下維持滿載，每路最長可達 256K 上下文（§1）。
-- **公平排程**：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死（§1）。
-- **多模型單端口**：34 筆 `model_mapping.json` 條目（`27` 個 GGUF、`28` 個 `gpu_hip`、`11` 個 `npu`）與 10 張 in-process NPU 視覺／OCR／生圖 safetensors 卡片並行服務，可透過內建 `/admin` 控制台在執行期載入與卸載（§3）。
-- **多種量化格式**：K 系列、IQ4、MXFP4、ROCmFP4 等，各引擎的支援清單見[支援的量化格式](docs/MODEL_CATALOG.zh-Hant.md#3-支援的量化格式)（§3）。
-- **FlashAttention 與 Split-K 注意力**：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近（§2）。
-- **高效 KV 快取**：分塊 INT8 與 4-bit 緊湊佈局，顯著降低每個會話佔用的記憶體（§2）。
-- **低精度運算**：以量化權重降低記憶體頻寬需求與成本（§2）。
-- **投機解碼**：支援 MTP、DFlash、DSpark（§1）。
+- **高併發**：單台 Strix Halo 節點在 16 路以上併發下維持滿載，每路最長可達 256K 上下文（§2）。
+- **公平排程**：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死（§2）。
+- **多模型單端口**：34 筆 `model_mapping.json` 條目與 10 張 in-process NPU 視覺／OCR／生圖卡片並行服務，可於 `/admin` 動態熱載入與卸載（§1、§4）。
+- **多種量化格式**：K 系列、IQ4、MXFP4、ROCmFP4 等，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md#3-支援的量化格式)（§3）。
+- **FlashAttention 與 Split-K 注意力**：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近（§3）。
+- **高效 KV 快取**：分塊 INT8 與 4-bit 緊湊佈局，顯著降低每個會話佔用的記憶體（§3）。
+- **低精度運算**：以量化權重降低記憶體頻寬需求與成本（§3）。
+- **投機解碼**：支援 MTP、DFlash、DSpark（§2）。
 - **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux（Strix Halo）與 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
 - **NPU 異構優化**：原生 XDNA2 fused decode layer、`d=64`/`d=128` FlashAttention、融合 QKV 與 AVX-512 BF16/VNNI `HostLmHead`（Q8/Q4）＋ `PoolFor` CPU 異構卸載；於 Qwen3.5-2B/4B 與 EmbeddingGemma 2 領先 `FLM v1.0.16`，Whisper-V3-Turbo warm 打平、cold 快 1.93x（[NPU 異構武功秘笈](docs/NPU_HETEROGENEOUS_PLAYBOOK.md)、[基準測試](docs/BENCHMARKS.md)）。
 - **多模型 MCP Server**：單一端點統一整合 MCP 工具，涵蓋對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖等所有已載入模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
 
-**目錄：** [核心特性](#mbufo-核心特性) ·
-[§1 高併發架構](#1-高併發架構) ·
-[§2 低精度計算與成本優化](#2-低精度計算與成本優化) ·
-[§3 模型清單、`/admin` 與設定指南](#3-模型清單admin-與設定指南) ·
-[效能基準](#效能基準gfx1151-strix-halo) ·
-[從原始碼建置](#從原始碼建置) ·
-[文件索引](#文件索引) ·
-[相容性與限制](#相容性與限制)
+**目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#4-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
 
 ---
 
@@ -40,11 +33,37 @@
 | **極限省容** | **KV 快取記憶體減半** | Blocked-Q8 快取架構讓單一 262,144 (256K) token 請求的 KV 佔用從 6.44 GB 驟降至 3.42 GB（4-bit 模式更可低至 1.81 GB）。 |
 | **全能託管** | **34 筆目錄條目**（`27` GGUF、`3` GPU safetensors）＋ **10 張 NPU 視覺／OCR／生圖卡片** | 單一 HTTP 端口統一服務，涵蓋對話、MoE、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖，支援動態熱載入與無重啟卸載。 |
 
-> §1 與 §2 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
+> §2 與 §3 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
 
 ---
 
-## 1. 高併發架構
+## 1. 支援模型
+
+模型依執行後端（**GPU** 與 **NPU**）與類別分類，並依**模型發布順序由新到舊**排列。完整規格與支援量化格式請見 **[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)**。
+
+### GPU（HIP）
+
+| 類別 | 模型（新 → 舊） |
+| --- | --- |
+| **對話／程式／推理** | Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B（實驗） · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
+| **視覺（VLM）** | LFM3-VL-2B *(GGUF + mmproj)* |
+| **向量嵌入與重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 |
+| **圖像／影音／音樂** | Qwen-Image-2.1 · YuE2-3B · MiniMax H3 |
+
+### NPU（+ CPU 異構，XDNA2）
+
+| 類別 | 模型（新 → 舊） |
+| --- | --- |
+| **視覺（VLM）** | LFM3-VL-2B · Qwen3.5-4B Opus-Distilled v2 · Qwen3.5 (4B / 2B) · Qwen3-VL-2B · InternVL2.5-1B |
+| **OCR** | PP-OCRv5 · GOT-OCR2 |
+| **語音（ASR / TTS）** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
+| **決策** | D3-Decide (lite / nano / mini / turbo / ultra) |
+| **向量嵌入與重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 · SigLIP (base / so400m) |
+| **生圖** | MOSS-Image-SFT · FLUX.2-klein-4B · Z-Image-Turbo |
+
+---
+
+## 2. 高併發架構
 
 在高併發服務場景中，吞吐量並非唯一指標。系統能否在滿載下保持高可用，關鍵取決於兩大核心要素：
 
@@ -134,7 +153,7 @@ MBufo 在多路負載下展現出最優異的線性擴展能力（總吞吐平�
 
 ---
 
-## 2. 低精度計算與成本優化
+## 3. 低精度計算與成本優化
 
 MBufo 主張精度與效能之間的平衡需經嚴格量測。推薦基準配置為 `--kv-quant q8` 搭配 ROCmFP4 或 Q4_K 權重。
 
@@ -215,15 +234,15 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 
 ---
 
-## 3. 模型清單、`/admin` 與設定指南
+## 4. 啟動、/admin 與 MCP 指南
 
-完整模型家族對照表、啟動方式、進入 `/admin` 控制台、MCP Server 接線與 Agent 用戶端調參說明已獨立拆分為多語系專章：
+完整模型規格與量化格式、`/admin` 操作、MCP Server 接線與 Agent 用戶端設定請見下方專章：
 
-| 指南文件 | 涵蓋內容 |
+| 指南 | 內容 |
 | --- | --- |
-| **[模型清單與量化格式總表](docs/MODEL_CATALOG.zh-Hant.md)** | 全部 34 筆 `model_mapping.json` 條目（`27` GGUF、`28` `gpu_hip`、`11` `npu`）、3 個 GPU safetensors 家族與 10 張 in-process NPU 視覺／OCR／生圖 safetensors 卡片（`Qwen3.5`、`Qwen3-VL-2B`、`LFM3-VL-2B`、`InternVL2.5`、`GOT-OCR2`、`PP-OCRv5`、`SigLIP`、`Whisper`、`Qwen3-ASR/TTS`、`D3`、`FLUX.2`、`Z-Image`、`MOSS-Image`、`EmbeddingGemma 2`、`bge-m3/reranker`、`Qwen3-Emb/Reranker`）與各引擎量化矩陣 |
-| **[啟動、`/admin` 與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)** | `serve llm` 與 `--multi-model` 啟動方式、進入與操作 `http://<host>:8741/admin`、API 端點、開啟 MCP Server（`:8742/mcp` / stdio）、即時器官綁定與每張模型卡預設參數調優（`mcp.organs`） |
-| **[Agent 用戶端設定指南](docs/AGENT_CLIENTS.zh-Hant.md)** | OpenCode、DSH、Codex 等用戶端接線、Thinking 控制、採樣預設表與防重複循環規範 |
+| **[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)** | 完整 GPU 與 NPU 模型矩陣、雙路徑說明與支援量化格式 |
+| **[啟動、/admin 與 MCP](docs/SETUP_AND_MCP.zh-Hant.md)** | 啟動旗標、`/admin` 控制台、REST API 與 MCP Server 設定 |
+| **[Agent 用戶端設定](docs/AGENT_CLIENTS.zh-Hant.md)** | OpenCode、DSH、Codex 接線、Thinking 控制與防重複循環規範 |
 
 快速啟動預覽（完整旗標與 API 範例請見[啟動、`/admin` 與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）：
 
