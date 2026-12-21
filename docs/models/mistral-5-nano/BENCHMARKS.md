@@ -105,7 +105,7 @@ Concurrency: 4 clients, plain batched decode, 97 tok/s aggregate (MXFP4_MOE). Re
 
 ## Prompt cache (snapshot / fork / prefix reuse), 2026-12-21
 
-NemoChonk used to report snapshot=false, fork=false, prefix_reuse=false, so every request prefilled its whole prompt. Now (without MTP) a session snapshot (K/V/indexer rows of every MQA block, GDP state + conv of every GDP block, frontier logits; host memory, ~50 MB at 1.7K tokens) is retained and restored by the shared continuation cache. With --speculative (MTP) the cache stays off: the MTP rows / h_last restore path is written but not verified.
+Mistral 5 Nano used to report snapshot=false, fork=false, prefix_reuse=false, so every request prefilled its whole prompt. Now (without MTP) a session snapshot (K/V/indexer rows of every MQA block, GDP state + conv of every GDP block, frontier logits; host memory, ~50 MB at 1.7K tokens) is retained and restored by the shared continuation cache. With --speculative (MTP) the cache stays off: the MTP rows / h_last restore path is written but not verified.
 
 Test (MXFP4_MOE, ~1670-token prompt = same long text + different one-line question, greedy, 4 sessions, no MTP):
 | request | prefill tokens | cached tokens | wall (48 generated tokens) |

@@ -1,7 +1,7 @@
 # Mistral 5 Nano (95B-A7B Preview)
 
-GPU engine (HIP, `gfx1151`) for `general.architecture=nemochonk` GGUFs
-("Mistral 5" preview). Ported from upstream onto the MBufo foundation
+GPU engine (HIP, `gfx1151`) for Mistral 5 Nano GGUFs (GGUF architecture
+`nemochonk`, the name inside the file). Ported from upstream onto the MBufo foundation
 (`src/core/hip/*`, `src/mem/*`, runner on `HipTextModelRunner`).
 
 | Item | Value |
