@@ -5,6 +5,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## Unreleased - Glimmer prefill
 
+- nemochonk (Mistral 5 Nano): PrefillChunks wired (per-lane Prefill in one call); parity with single stream, first-token logprobs identical.
 - gptoss: PrefillChunks (concurrent prompts in one call, per-session arithmetic identical to Extend); 4 concurrent ~1K prompts 2258-2319 vs single 2204-2274 tok/s. New capability flag prefill_chunks_at_frontier (qwen only) gates merging at capture frontiers.
 - qwen: PrefillChunks (merged cold prefill for chunks >= 512 rows, F16 KV); parity with serial (2310-2440 vs 2203-2348 tok/s), output unchanged. PrefillMany: runners without in-pass checkpoints may join at capture frontiers.
 - serve: prefill steps are max(--prefill-chunk, 2048) rows while only other prefills wait (no runnable decoder); MBUFO_PEER_PREFILL_TOKENS overrides. Mistral 5 Nano 4 concurrent long prompts 1351-1440 -> 1679-1829 tok/s (single stream parity); Glimmer unchanged; greedy output unchanged.

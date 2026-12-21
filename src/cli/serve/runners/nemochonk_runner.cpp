@@ -2,6 +2,7 @@
 // engine sessions with serial one-token decode. No prefix snapshots, MTP,
 // vision or tool-call parsing yet (see docs/models/mistral-5-nano/README.md).
 #include <algorithm>
+#include <iostream>
 #include <array>
 #include <memory>
 #include <cmath>
@@ -606,6 +607,36 @@ public:
     }
     st.has_logits = last;
     return {.consumed_tokens = n, .decode_ready = last};
+  }
+
+  // Concurrently admitted prompts: every eligible lane takes its next chunk in this one call. Each lane runs the
+  // unchanged single-session Prefill (same arithmetic, same layer yield), so this is parity by construction; it
+  // wires the interface so one cross-session MoE pass can replace the loop later.
+  [[nodiscard]] bool PrefillChunks(
+      std::span<TextRunnerPrefillLane> lanes) const override {
+    if (lanes.size() < 2)
+      throw MixedBatchRefused("NemoChonk multi-prefill needs two lanes");
+    std::size_t eligible = 0;
+    for (auto& lane : lanes) {
+      auto& st = Require(lane.state.get());
+      if (lane.offset == st.session().position() && lane.offset < lane.prompt.size() &&
+          lane.max_input_tokens != 0)
+        ++eligible;
+    }
+    if (eligible < 2)
+      throw MixedBatchRefused("NemoChonk multi-prefill has fewer than two eligible lanes");
+    for (auto& lane : lanes) {
+      auto& st = Require(lane.state.get());
+      if (lane.offset != st.session().position() || lane.offset >= lane.prompt.size() ||
+          lane.max_input_tokens == 0)
+        continue;
+      lane.step = Prefill(lane.state.get(), lane.prompt, lane.offset, lane.max_input_tokens);
+      lane.ran = true;
+    }
+    static const bool trace = std::getenv("MBUFO_MIXED_TRACE") != nullptr;
+    if (trace)
+      std::cerr << "[nemochonk-multiprefill] lanes=" << eligible << '\n';
+    return true;
   }
 
   [[nodiscard]] TextDecodeSelection SelectNext(

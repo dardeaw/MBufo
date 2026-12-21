@@ -128,3 +128,9 @@ Before: waiting peers capped every prefill step at --prefill-chunk (512 rows); s
 | ~1000-1250 tokens each | 1640-1805 | 1351-1440 (-18%) | 1679-1829 (tie or better) |
 | ~230-350 tokens each | 842-1095 | 844-1073 | 840-972 (tie) |
 Greedy output (120 tokens incl. reasoning) of 4 distinct prompts run concurrently equals the same prompts one by one (4/4). Same server with `--prefill-chunk 8192` gave 1671-1759, confirming the cause. A merged multi-request pass (PrefillChunks) is still not implemented and is not needed to reach single-stream speed.
+
+
+## PrefillChunks wired, 2026-12-21
+
+NemoRunner::PrefillChunks takes every eligible lane's next chunk in one call; each lane runs the unchanged single-session Prefill (same arithmetic and layer yield), so it is parity by construction and the interface is ready for one cross-session MoE pass later (trace: MBUFO_MIXED_TRACE prints `[nemochonk-multiprefill] lanes=N`; 11 merged calls in the run below).
+Cold unique prompts, max_tokens=1, MXFP4, no MTP, tok/s over prompt tokens: single stream (~1100-1750 tokens) 1525-1677; 4 clients (~1300-1700 tokens each) 1525-1765. First-token top-5 logprobs of 4 concurrent distinct ~700-token prompts equal one-by-one exactly (difference 0.0, 4/4).
