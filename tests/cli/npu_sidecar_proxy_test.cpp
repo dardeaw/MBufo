@@ -184,7 +184,8 @@ void TestSidecarProxyAndProbe() {
   opts.sidecar_proxy.asr_base_url = upstream.base_url();
   opts.sidecar_proxy.tts_base_url = upstream.base_url();
 
-  HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, nullptr, opts);
+  HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    opts);
   std::string err;
   assert(server.start(&err));
   std::jthread srv_thread([&] { server.run(false); });
@@ -245,7 +246,7 @@ void TestSidecarProxyAndProbe() {
   down_opts.sidecar_proxy.decide_base_url = "http://127.0.0.1:1";
   down_opts.sidecar_proxy.connect_timeout_ms = 200;
   HttpServer down_srv("127.0.0.1", 0, nullptr, nullptr, nullptr, nullptr,
-                      down_opts);
+                      nullptr, down_opts);
   assert(down_srv.start(&err));
   std::jthread down_thread([&] { down_srv.run(false); });
   const std::string r502 = SendRawHttp(

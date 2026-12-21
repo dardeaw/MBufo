@@ -299,7 +299,7 @@ public:
                          bool handle_signals = false,
                          std::string host = "127.0.0.1")
       : backend(std::make_shared<FakeBackend>()),
-        server(std::move(host), 0, backend, nullptr, nullptr, nullptr,
+        server(std::move(host), 0, backend, nullptr, nullptr, nullptr, nullptr,
                std::move(options)) {
     server.add("GET", "/peer", [](const auto& request, auto&) {
       return mbufo::server::HttpResponse{.body = request.client_id};
