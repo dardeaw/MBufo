@@ -6,7 +6,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 ## Unreleased - Glimmer prefill
 
 - Serve: shared-prefix reuse now engages for short shared prompts (SharedPrefixMinTokens 512 -> 64, SharedCheckpointSlack 64 -> 16; MBUFO_SHARED_PREFIX_MIN / MBUFO_SHARED_CHECKPOINT_SLACK restore the old values). Glimmer, 4 concurrent requests: prefill 1.9 s -> 0.54 s; single 184-token request 0.78 s -> 0.21 s. Applies to every engine; only Glimmer verified.
-- Serve: concurrently admitted prompts prefill in one pass (TextModelRunner::PrefillChunks, TextRunnerPool::Request::PrefillMany, scheduler TryStepMultiPrefill); Glimmer implements it (Session::PrefillBatch). Direct prefill measurement: 4 concurrent requests 242 -> 355-380 tok/s. Runners without PrefillChunks keep the single-prefill step. MBUFO_MULTI_PREFILL=0 disables.
+- Serve: concurrently admitted prompts prefill in one pass (always on, no switch; runners without PrefillChunks refuse and fall back) (TextModelRunner::PrefillChunks, TextRunnerPool::Request::PrefillMany, scheduler TryStepMultiPrefill); Glimmer implements it (Session::PrefillBatch). Direct prefill measurement: 4 concurrent requests 242 -> 355-380 tok/s. Runners without PrefillChunks keep the single-prefill step. MBUFO_MULTI_PREFILL=0 disables.
 - Glimmer decode: int8 dp4a Q4_K GEMV for 2..4 rows (gemv_q8_multi.hip, approach from llama.cpp mmvq), merged Q/K/V/gate and FFN gate/up launches. 4-client decode ~+5% in noisy A/B (32-34 tok/s). Not bit-identical to the WMMA path; disable with MBUFO_GLIMMER_Q8_MULTI=0.
 ### Performance (Strix Halo gfx1151, `.55`, Glimmer 30B Q4_K_XL, greedy, single stream)
 - **Prefill 460 -> about 525-535 tok/s** (3.7K and 9K prompts, measured on an otherwise quiet box; 550 not reached).

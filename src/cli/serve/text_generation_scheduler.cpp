@@ -2316,16 +2316,11 @@ struct TextGenerationScheduler::Impl {
   // Several prefilling requests (no decoder resident) advance one chunk each in ONE backend pass; the rows are
   // concatenated so every weight is read once instead of once per request. Returns false (nothing consumed) when the
   // runner refuses or fewer than two requests can join: the caller then runs the ordinary single-prefill step.
-  // MBUFO_MULTI_PREFILL=0 disables.
   bool TryStepMultiPrefill(
       std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
       std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
-    static const bool enabled = [] {
-      const char* e = std::getenv("MBUFO_MULTI_PREFILL");
-      return e == nullptr || e[0] != '0';
-    }();
-    if (!enabled || prefilling.size() < 2 || !incremental_prefill_supported)
+    if (prefilling.size() < 2 || !incremental_prefill_supported)
       return false;
     constexpr std::size_t kMaxJoin = 8;
     std::vector<std::shared_ptr<ScheduledRequest>> picked;

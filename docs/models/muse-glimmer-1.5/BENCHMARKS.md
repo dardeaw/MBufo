@@ -191,7 +191,7 @@ Short-prompt TTFT is better attacked by prefilling concurrently admitted prompts
 
 New generic runner entry point TextModelRunner::PrefillChunks (default: refuse -> old path), pool TextRunnerPool::Request::PrefillMany (per-request frontier/checkpoint/snapshot logic copied from PrefillWithCoworkers) and scheduler TextRunnerPool step TryStepMultiPrefill (when >=2 requests are prefilling and no decoder is resident; MBUFO_MULTI_PREFILL=0 disables). Glimmer implements it with Session::PrefillBatch: the rows of all chunks are concatenated so every projection and the FFN read each weight once (per-session attention cores unchanged). Total rows per pass are capped at the engine chunk size.
 
-CORRECTION: the first numbers recorded here (conc.py aggregate, 27-28 -> 33.5 tok/s, rsync running) were end-to-end throughput including decode, not prefill speed. Direct prefill measurement (gb/pf.py: 4 concurrent requests, max_tokens=1, 731 prompt tokens in total, no rsync): MBUFO_MULTI_PREFILL=0: 3.02 s = 242 tok/s; multi-prefill on: 1.92-2.06 s = 355-380 tok/s (+50-57%). verify_suite after the change: plain 9/9, dflash2 6/6.
+CORRECTION: the first numbers recorded here (conc.py aggregate, 27-28 -> 33.5 tok/s, rsync running) were end-to-end throughput including decode, not prefill speed. Direct prefill measurement (gb/pf.py: 4 concurrent requests, max_tokens=1, 731 prompt tokens in total, no rsync): multi-prefill off (switch since removed): 3.02 s = 242 tok/s; multi-prefill on: 1.92-2.06 s = 355-380 tok/s (+50-57%). verify_suite after the change: plain 9/9, dflash2 6/6.
 
 
 ### Why llama.cpp prefill looked 2-4x faster: shared prompt-prefix reuse
