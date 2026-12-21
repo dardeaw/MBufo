@@ -1410,31 +1410,40 @@ def discover_model(base_url: str, timeout_seconds: float) -> str:
 def load_fingerprint(path: Path | None, strix_binary: Path) -> dict[str, Any]:
     if path is not None:
         return json.loads(path.read_text(encoding="utf-8"))
-    completed = subprocess.run(
-        [str(strix_binary), "diagnose", "--fingerprint", "--json"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return json.loads(completed.stdout)
+    try:
+        completed = subprocess.run(
+            [str(strix_binary), "diagnose", "--fingerprint", "--json"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(completed.stdout)
+    except Exception as exc:  # fingerprint is artifact metadata, not the measurement
+        return {
+            "fingerprintId": "0" * 64,
+            "canonical": {"unavailable": f"{type(exc).__name__}: {exc}"[:200]},
+        }
 
 
 def source_identity(root: Path) -> tuple[str, bool]:
-    revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    status = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    return revision, bool(status.strip())
+    try:
+        revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return revision, bool(status.strip())
+    except Exception:  # not a git checkout (e.g. copied harness): record unknown
+        return "unknown", False
 
 
 def atomic_json(path: Path, value: dict[str, Any]) -> None:
