@@ -12,8 +12,8 @@ MBufo's flagship models are **Qwen4-35B-A3B**, **Qwen3.8 Flash-Next** and **Mist
 
 | Model | Prefill | Decode | Notes |
 | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s (2K) / 2,735 (128K) | 87 tok/s prose, MTP/DFlash2 speculative | Single-stream table in §2. |
-| **Qwen3.8 Flash-Next** (125B-A6B) ROCmFP4 | 1,733 tok/s (2K) / 1,585 (128K) | 54 tok/s prose, 78 repetitive (MTP) | Single-stream table in §2. |
+| **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s (2K) / 2,735 (128K) | 87 tok/s prose, MTP/DFlash2 speculative | Single-stream table in [§2](#2-high-concurrency-architecture). |
+| **Qwen3.8 Flash-Next** (125B-A6B) ROCmFP4 | 1,733 tok/s (2K) / 1,585 (128K) | 54 tok/s prose, 78 repetitive (MTP) | Single-stream table in [§2](#2-high-concurrency-architecture). |
 | **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 1,974 (2K) / 2,103 (32K) / 2,028 (128K) tok/s | 38 tok/s plain, **57 prose / 65 repetitive with MTP** (greedy output identical); 4 clients: 97 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
 
 Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the same 38 tok/s plain (prefill and MTP not measured).
@@ -22,17 +22,16 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 
 **Key features**
 
-- **High concurrency**: a single Strix Halo node stays saturated with 16+ concurrent streams, each with up to 256K tokens of context (§2).
-- **Fair scheduling**: prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load (§2).
-- **Multiple models, one port**: 35 `model_mapping.json` entries plus 10 in-process NPU vision/OCR/image cards served side by side, hot-swapped from `/admin` (§1, §4).
-- **Multiple quantization formats**: K-quants, IQ4, MXFP4, ROCmFP4 and more; see [Model Catalog](docs/MODEL_CATALOG.md#3-supported-quantization-formats) (§3).
-- **FlashAttention and Split-K attention**: WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K (§3).
-- **Efficient KV cache**: blocked INT8 and compact 4-bit layouts that cut the memory each session holds (§3).
-- **Low-precision compute**: quantized weights reduce memory traffic and cost (§3).
-- **Speculative decoding**: MTP (Qwen, Mistral 5 Nano), DFlash2 (Qwen, Glimmer 1.5) and DSpark drafting (§2).
+- **Multiple models, one port** ([§1](#1-supported-models), [§4](#4-setup-admin--mcp-guides)): 35 `model_mapping.json` entries plus 10 in-process NPU vision/OCR/image cards served side by side, hot-swapped from `/admin`.
+- **High concurrency** ([§2](#2-high-concurrency-architecture)): a single Strix Halo node stays saturated with 16+ concurrent streams, each with up to 256K tokens of context.
+- **Fair scheduling** ([§2](#2-high-concurrency-architecture)): prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load.
+- **Speculative decoding** ([§2](#2-high-concurrency-architecture)): MTP (Qwen, Mistral 5 Nano), DFlash2 (Qwen, Glimmer 1.5) and DSpark drafting.
+- **FlashAttention and Split-K attention** ([§3](#3-low-precision-compute--memory-optimization)): WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K.
+- **Efficient KV cache** ([§3](#3-low-precision-compute--memory-optimization)): blocked INT8 and compact 4-bit layouts that cut the memory each session holds.
+- **Low-precision compute & quantization** ([§3](#3-low-precision-compute--memory-optimization)): K-quants, IQ4, MXFP4, ROCmFP4 and more reduce memory traffic and cost; see [Model Catalog](docs/MODEL_CATALOG.md#3-supported-quantization-formats).
+- **Multi-model MCP Server** ([§4](#4-setup-admin--mcp-guides)): unified MCP integration exposing loaded chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-generation models from one endpoint ([Setup & MCP Guide](docs/SETUP_AND_MCP.md)).
 - **Dual-OS support (Linux & Windows)**: runs natively on Linux (Strix Halo) and Windows (Krackan / Strix Halo, with `mbufo-tray` system-tray launcher), sharing the same `/admin` console, OpenAI-compatible API, and XDNA2 NPU kernels ([Windows NPU Port](docs/WINDOWS_NPU_PORT.md)).
 - **NPU + CPU heterogeneous optimization**: native XDNA2 fused decode layers, `d=64`/`d=128` FlashAttention, fused QKV, and AVX-512 BF16/VNNI `HostLmHead` (Q8/Q4) + `PoolFor` CPU offloading — beating `FLM v1.0.16` on Qwen3.5-2B/4B and EmbeddingGemma 2, and tying warm Whisper-V3-Turbo (1.93x faster cold) ([NPU Playbook](docs/NPU_HETEROGENEOUS_PLAYBOOK.md), [Benchmarks](docs/BENCHMARKS.md)).
-- **Multi-model MCP Server**: unified MCP integration exposing loaded chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-generation models from one endpoint ([Setup & MCP Guide](docs/SETUP_AND_MCP.md)).
 
 **Contents:** [Models](#1-supported-models) · [Concurrency](#2-high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#4-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
 

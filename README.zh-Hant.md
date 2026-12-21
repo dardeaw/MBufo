@@ -12,28 +12,26 @@ MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistra
 
 | 模型 | Prefill | Decode | 備註 |
 | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 §2。 |
-| **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 §2。 |
+| **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 [§2](#2-高併發架構)。 |
+| **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 [§2](#2-高併發架構)。 |
 | **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,974（2K）/ 2,103（32K）/ 2,028（128K）tok/s | 一般 38 tok/s，**MTP 散文 57 / 重複 65 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/mistral-5-nano/README.md)、[效能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
 
 Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 MTP 未測）。
-
 
 <img width="1429" alt="MBufo Multi-Model Router & Control Plane (/admin)" src="assets/mbufo-admin.png" />
 
 **核心特點**
 
-- **高併發**：單台 Strix Halo 節點在 16 路以上併發下維持滿載，每路最長可達 256K 上下文（§2）。
-- **公平排程**：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死（§2）。
-- **多模型單端口**：35 筆 `model_mapping.json` 條目與 10 張 in-process NPU 視覺／OCR／生圖卡片並行服務，可於 `/admin` 動態熱載入與卸載（§1、§4）。
-- **多種量化格式**：K 系列、IQ4、MXFP4、ROCmFP4 等，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md#3-支援的量化格式)（§3）。
-- **FlashAttention 與 Split-K 注意力**：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近（§3）。
-- **高效 KV 快取**：分塊 INT8 與 4-bit 緊湊佈局，顯著降低每個會話佔用的記憶體（§3）。
-- **低精度運算**：以量化權重降低記憶體頻寬需求與成本（§3）。
-- **投機解碼**：支援 MTP、DFlash、DSpark（§2）。
+- **多模型單端口**（[§1](#1-支援模型)、[§4](#4-啟動admin-與-mcp-指南)）：35 筆 `model_mapping.json` 條目與 10 張 in-process NPU 視覺／OCR／生圖卡片並行服務，可於 `/admin` 動態熱載入與卸載。
+- **高併發**（[§2](#2-高併發架構)）：單台 Strix Halo 節點在 16 路以上併發下維持滿載，每路最長可達 256K 上下文。
+- **公平排程**（[§2](#2-高併發架構)）：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死。
+- **投機解碼**（[§2](#2-高併發架構)）：支援 MTP（Qwen、Mistral 5 Nano）、DFlash2（Qwen、Glimmer 1.5）與 DSpark。
+- **FlashAttention 與 Split-K 注意力**（[§3](#3-低精度計算與成本優化)）：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近。
+- **高效 KV 快取**（[§3](#3-低精度計算與成本優化)）：分塊 INT8 與 4-bit 緊湊佈局，顯著降低每個會話佔用的記憶體。
+- **低精度運算與量化格式**（[§3](#3-低精度計算與成本優化)）：支援 K 系列、IQ4、MXFP4、ROCmFP4 等降低記憶體頻寬與成本，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md#3-支援的量化格式)。
+- **多模型 MCP Server**（[§4](#4-啟動admin-與-mcp-指南)）：單一端點統一整合 MCP 工具，涵蓋對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖等所有已載入模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
 - **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux（Strix Halo）與 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
 - **NPU 異構優化**：原生 XDNA2 fused decode layer、`d=64`/`d=128` FlashAttention、融合 QKV 與 AVX-512 BF16/VNNI `HostLmHead`（Q8/Q4）＋ `PoolFor` CPU 異構卸載；於 Qwen3.5-2B/4B 與 EmbeddingGemma 2 領先 `FLM v1.0.16`，Whisper-V3-Turbo warm 打平、cold 快 1.93x（[NPU 異構武功秘笈](docs/NPU_HETEROGENEOUS_PLAYBOOK.md)、[基準測試](docs/BENCHMARKS.md)）。
-- **多模型 MCP Server**：單一端點統一整合 MCP 工具，涵蓋對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖等所有已載入模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
 
 **目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#4-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
 
