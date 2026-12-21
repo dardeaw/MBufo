@@ -252,7 +252,7 @@ Features that are not interfaces (still need a row): MoE geometry and routed GEM
 | `MoeCapable` | `src/core/engine/moe_contract.hpp` | MoE contract (routing, shared experts, expert formats); validated at load. |
 | `SnapshotCapable` | `src/core/engine/engine_batch.hpp` | Engine-level state snapshot / restore. |
 | `VisionCapable` | `src/core/engine/engine_batch.hpp` | Image input. |
-| `IWeightSource` | ? | Weight loading source (resident / streamed). |
+| `IWeightSource` | `src/core/compute/npu/engine/npu_engine.hpp` | NPU engines only: weight loading source. |
 | `IDraftBackend` | `src/core/speculative/draft_backend.hpp`, `src/models/glimmer/engine.hpp`, `src/models/glimmer/engine_adapter.hpp` | Draft model for speculative decoding. |
 | `IDraftBackendSnapshot` | `src/core/speculative/draft_backend.hpp` | Draft backend state snapshot for rollback. |
 | `ISpeculativeTargetExecutor` | `src/core/speculative/speculative_verifier.hpp` | Target-side verification for speculation. |
