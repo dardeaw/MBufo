@@ -77,8 +77,9 @@ explicit gaps so future engine work can systematically close parity gaps.
 | Attention contract | `AttentionCapable` (`attention_contract.hpp`), `blocked_kv.hpp`, split-K | `NpuFlashAttention` (`npu_flash_attention.hpp`), `NpuQuantGemmEngine::FlashAttentionD64`, `FusedDecodeLayerOp` | **Partial**: No `AttentionCapable`-style declarative contract validator yet; `head_dim` padding vs native export is verified per-kernel (`d=64`, `d=128`). |
 | MoE contract | `MoeCapable` (`moe_contract.hpp`), `RowDot<F>` | N/A (current NPU lineup is dense, hybrid GDN+attn, encoder/decoder, or DiT) | **N/A** until an MoE NPU engine is added. |
 | Quantization traits | `core/quant/quant_traits.hpp`, `QUANT_FORMATS.md` | `NpuQuantMode` (`kBf16`, `kQ8Bfp16`, `kQ4Q4nx` in `npu_quant_gemm.hpp`), plus host `HostLmHead` (Q8) / `HostLmHeadQ4` (Q4 `G=64` VNNI) / `HostQ8Mat` | **Partial**: Formats are verified per model; Q4 is banned on accuracy-sensitive paths (ASR cos `0.968`, TTS cos `0.981`, FLUX cos `0.853`, Z-Image cos `0.975`). |
-| KV cache layout | `f16` / `q8` / `k8v4` / `k4v8` / `q4` (`kv_defaults.hpp`), blocked Q8 | Host `kv::GqaKvCache` synced via `SyncKvFromHost()` into fused decode layer device KV BO (bounded by `max_seq`) | **Partial**: No `k8v4`/`k4v8` quantized KV on NPU; sliding-window models require `attn_min_k == 0` guard in `qwen3_decoder_npu.hpp`. |
-| Continuation / snapshots | `continuation_contract.hpp`, `SnapshotCapable`, `ISnapshotCapable`, `cache::Adapter`, persistent disk cache | Encoder / prompt / speaker-embedding caches inside individual runners; no generic `ISnapshotCapable` or disk prompt cache | **Gap**: Multi-turn KV / recurrent state snapshot & disk persistence are not yet unified across NPU engines. |
+| KV cache layout | `f16` / `q8` / `k8v4` / `k4v8` / `q4` (`kv_defaults.hpp`), blocked Q8 | Host `kv::GqaKvCache` synced via `SyncKvFromHost()` into fused decode layer device KV BO (bounded by `max_seq`); snapshot KV compression reuses canonical `blocked_kv::KvCodecQ8` (`MBUFO_NPU_KV_CACHE_FORMAT=q8`, `3.76×` smaller, `cos=0.999986`), defaulting to `f32` for exact parity | **Partial (aligned codec)**: Snapshot KV reuses zero-HIP `blocked_kv_codec.hpp` (`kF32` default for 100% token-exact parity; `q8_blocked` opt-in). No in-kernel `k8v4`/`k4v8` device KV yet; sliding-window models keep `attn_min_k == 0` guard in `qwen3_decoder_npu.hpp`. |
+| Continuation / snapshots | `continuation_contract.hpp`, `SnapshotCapable`, `ISnapshotCapable`, `cache::Adapter`, persistent disk cache | `Qwen3NpuSnapshot` (`npu_snapshot.hpp`, `MNPS` v1 + SHA-256), `NpuPrefixCache` (`npu_prefix_cache.{hpp,cpp}`, `cache::ResourceLedger` LRU + atomic `.mnps` disk persistence wired to `--cache-disk` / `MBUFO_NPU_CACHE_DIR`), `CaptureSnapshot` / `RestoreSnapshot` / `PrefillAppend` / `Continuation()` on `Qwen3NpuDecoder` & `VlmLanguageModel`, 2-tier cache (`image_prefix`, `full_prefix`) in `NpuVisionService` | **Aligned (VLM / multimodal LLM)**: Verified 100% `IDENTICAL` cold-vs-hit parity across `qwen3.5-2b-npu`, `qwen3.5-4b-npu`, and `lfm3-vl-2b-npu` (`f32` default), plus disk cache hit across server restart. ASR/TTS/DiT still use modality-specific caches. |
+| Sampling / JSON / reasoning | `src/core/sampling.hpp`, `src/core/json_constraint.hpp`, `src/core/reasoning.hpp` | `HostLmHeadQ4::Logits()`, `Qwen3NpuDecoder::ComputeLogits()`, `VlmLanguageModel::GenerateWithOptions()` / `DecodeFromHidden()`, `NpuVisionService`, and `/v1/vision` HTTP handler reuse shared `SamplerState`, `ConstraintVocabulary` (padded to `vlm_lm->vocab()`), and `reasoning.hpp` (`<think>\n</think>\n` opener for JSON-constrained Qwen3.5/LFM3), keeping greedy `Argmax()` fast-path intact | **Aligned (VLM / multimodal LLM)**: Deterministic seeded sampling and strict `json_schema` verified live on `.102`. |
 | Speculative decoding | `IDraftBackend`, `IDraftBackendSnapshot`, `ISpeculativeTargetExecutor`, `DraftBackendRegistry` | None yet | **Gap**: Candidate future work once target decode stability & bandwidth headroom are profiled. |
 | Serving runner & batching | `HipTextModelRunner`, `TextRunnerCapabilities`, `DecodeBatch`, `PrefillChunks`, mixed prefill+decode | `NpuVisionService`, `QAsrNpuRunner`, `QTtsNpuRunner`, `mbufo serve whisper\|d3`, serialized via `NpuAdmissionQueue` / `NpuScheduler` (`npu_admission.hpp`, `npu_lane.hpp`, `npu_scheduler.hpp`) | **Intentional divergence**: XDNA2 executes serialized 1-at-a-time per device (`NpuDeviceLock` + admission queue). No cross-request mixed batching yet. |
 | Device execution & chaining | HIP streams, graph capture, async queues | `HrxSession` (`npu_device_hrx.hpp`): `LoadIronKernel`, `RunKernelSync`, `RunKernelChain`, `SetDeferred` / `FlushPending` | **Hardware-bound**: Must stay `<= 6` BO bindings per submission for Windows HRX MCDM. |
@@ -151,6 +152,8 @@ state for **each row below** either `native` (with test/benchmark evidence) or
 | `npu_host_lm_head.hpp` | `src/core/compute/npu/npu_host_lm_head.hpp` | Shared CPU LM head & small-matrix helpers: `HostLmHead` (Q8, `Argmax(x, limit)`), `HostLmHeadQ4` (Q4 `G=64` VNNI, `MBUFO_NPU_Q4_HEAD=1`), `HostQ8Mat` (small CPU decoders). |
 | `npu_host_threads.hpp` | `src/core/compute/npu/npu_host_threads.hpp` | `PoolFor` parallel loop dispatcher. Always use instead of `#pragma omp`. |
 | `npu_host_{norm,act,conv1d,conv2d,adaln,math,attention}.hpp` | `src/core/compute/npu/` | Shared host norms (incl. fused `ResidLayerNorm`), activations, convolutions, AdaLN, math, and reference attention. |
+| `npu_snapshot.hpp` | `src/core/compute/npu/npu_snapshot.hpp` | HIP-free `Qwen3NpuSnapshot` (`MNPS` v1 + SHA-256) and `SnapshotKvFormat` (`kF32` exact default, `kQ8Blocked` reusing `src/core/compute/attention/blocked_kv_codec.hpp`). Recurrent (`gdn_state`, `gdn_conv`) and `lfm_conv_state` stay FP32. |
+| `npu_prefix_cache.{hpp,cpp}` | `src/core/compute/npu/npu_prefix_cache.{hpp,cpp}` | HIP-free prefix cache backed by `mbufo::cache::ResourceLedger` (RAM budget + LRU eviction) and optional atomic `.mnps` disk persistence (`--cache-disk` / `MBUFO_NPU_CACHE_DIR`). |
 | `npu_vision_bundle_gen.hpp` | `src/core/compute/npu/npu_vision_bundle_gen.hpp` | Generated kernel bundle table; do not hand-edit generated entries. |
 
 New shared NPU helpers or contracts must be added to this section in the same
@@ -275,3 +278,29 @@ exact command.
   `defer_win` to `all_fused` and guards `fast_host && !append_kv` with
   `attn_min_k == 0` so `lfm3-vl-2b-npu`, `InternVL2.5`, and `GOT-OCR2` stay
   corruption-free.
+- **Prefix cache / snapshot KV format & `.102` verification (`2026-12-21`)**:
+  - `MBUFO_NPU_KV_CACHE_FORMAT` defaults to **`f32`** (100% `IDENTICAL`
+    cold-vs-hit parity across `qwen3.5-2b-npu`, `qwen3.5-4b-npu` GDN hybrid,
+    and `lfm3-vl-2b-npu` sliding-window + short-conv).
+  - Opt-in **`MBUFO_NPU_KV_CACHE_FORMAT=q8`** (or `q8_blocked`) reuses
+    `blocked_kv::KvCodecQ8` (`cos_k=0.999986`, `cos_v=0.999986`, **`3.76×`**
+    smaller KV; `.mnps` on disk: `2B` `~31.4–32.0 MiB`, `4B` `~82.2–83.7 MiB`,
+    `LFM3` `~6.3–6.8 MiB`). Exact on `2B`; minor 1-word phrasing drift inside
+    greedy `<think>` on `4B` (char `326`) and `LFM3` (char `344`) with identical
+    extracted values.
+  - Verified `.102` Krackan timings (`chart.png`, `q8_blocked` run):
+    - `qwen3.5-2b-npu`: cold(nc) `20,282 ms` -> `full_prefix` hit `5,828 ms`
+      (`vis=0, rst=4.4, pf=0`) -> `image_prefix` hit `3,984 ms` (vs Q2 cold
+      `10,391 ms`, **2.6× faster**); `json_schema` `1,469 ms` exact
+      `{"A": 28, "B": 83, "C": 15}`; seeded sampling deterministic
+      (`1,750 / 1,781 ms`); disk cache hit across restart `6,375 ms`
+      (`vis=0, rst=4.0, pf=0`).
+    - `qwen3.5-4b-npu`: cold(nc) `47,735 ms` -> `full_prefix` hit `12,094 ms`
+      (`vis=0, rst=11.0, pf=0`) -> `image_prefix` hit `8,500 ms`
+      (`vis=0, rst=8.3, pf=1,032`).
+    - `lfm3-vl-2b-npu`: cold(nc) `66,812 ms` -> `full_prefix` hit `55,515 ms`
+      (`vis=0, rst=1.8, pf=0`) -> `image_prefix` hit `1,547 ms`
+      (`vis=0, rst=1.7, pf=440`, clean UTF-8).
+  - **Tokenizer vs LM-head vocab trap**: Qwen3.5 `tokenizer.json` reports
+    `248,077` tokens while LM head logits are padded to `248,320`; always pad
+    `ConstraintVocabulary` to `vlm_lm->vocab()` with empty/non-stop pieces.

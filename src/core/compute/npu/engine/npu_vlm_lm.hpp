@@ -17,6 +17,7 @@
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 #include "src/core/compute/npu/qwen3_decoder_npu.hpp"
+#include "src/core/sampling.hpp"
 
 namespace mbufo::core::npu::engine {
 
@@ -32,6 +33,13 @@ struct VlmLmConfig {
 struct VlmLmStats {
   double prefill_ms = 0, decode_ms = 0, npu_ms = 0;
   std::size_t prompt_tokens = 0, new_tokens = 0;
+};
+
+struct VlmGenerateOptions {
+  /// Optional request-owned sampler (temperature / top_k / top_p / min_p /
+  /// penalties / JsonConstraint / ReasoningBudget). When null or unmodified
+  /// greedy, uses the fast LogitsTop1 Argmax() path.
+  mbufo::sampling::SamplerState* sampler = nullptr;
 };
 
 class VlmLanguageModel {
@@ -62,28 +70,39 @@ class VlmLanguageModel {
     return rows;
   }
 
-  /// Greedy generation from T embedded prompt rows. The model must be freshly opened (one prompt per instance).
-  [[nodiscard]] bool Generate(std::span<const float> prompt_rows, std::size_t T, std::size_t max_new, std::vector<std::uint32_t>* out,
+  /// Greedy generation from T embedded prompt rows. Backwards-compatible wrapper
+  /// around GenerateWithOptions.
+  [[nodiscard]] bool Generate(std::span<const float> prompt_rows, std::size_t T,
+                              std::size_t max_new,
+                              std::vector<std::uint32_t>* out,
                               VlmLmStats* stats, std::string* error) {
+    return GenerateWithOptions(prompt_rows, T, max_new, {}, out, stats, error);
+  }
+
+  /// Generation with optional shared SamplerState (sampling, penalties,
+  /// JSON schema constraints, reasoning budgets). Greedy requests stay on the
+  /// fast Argmax() path.
+  [[nodiscard]] bool GenerateWithOptions(std::span<const float> prompt_rows,
+                                         std::size_t T, std::size_t max_new,
+                                         const VlmGenerateOptions& opt,
+                                         std::vector<std::uint32_t>* out,
+                                         VlmLmStats* stats,
+                                         std::string* error) {
     using Clock = std::chrono::steady_clock;
-    const std::size_t H = cfg_.core.hidden;
     double npu_ms = 0;
     std::vector<float> hidden;
     const auto t0 = Clock::now();
     if (!dec_.Prefill(prompt_rows, T, &hidden, &npu_ms, error)) return false;
     dec_.ClearLayerInjects();
     const auto t1 = Clock::now();
-    out->clear();
-    std::uint32_t tok = Top1(hidden);
-    for (std::size_t i = 0; i < max_new; ++i) {
-      out->push_back(tok);
-      if (std::find(cfg_.eos.begin(), cfg_.eos.end(), tok) != cfg_.eos.end() || i + 1 == max_new) break;
-      if (!dec_.DecodeStep(std::span<const float>(embed_.data() + static_cast<std::size_t>(tok) * H, H), &hidden, &npu_ms, error)) return false;
-      tok = Top1(hidden);
+    if (!DecodeFromHidden(hidden, max_new, opt, out, &npu_ms, error)) {
+      return false;
     }
     if (stats != nullptr) {
-      stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-      stats->decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+      stats->prefill_ms =
+          std::chrono::duration<double, std::milli>(t1 - t0).count();
+      stats->decode_ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
       stats->npu_ms = npu_ms;
       stats->prompt_tokens = T;
       stats->new_tokens = out->size();
@@ -91,10 +110,114 @@ class VlmLanguageModel {
     return true;
   }
 
+  /// Prefills a prefix `[0, T)` and returns the final-layer hidden row.
+  [[nodiscard]] bool PrefillPrefix(std::span<const float> rows, std::size_t T,
+                                   std::vector<float>* last_hidden,
+                                   double* npu_ms, std::string* error) {
+    const bool ok = dec_.Prefill(rows, T, last_hidden, npu_ms, error);
+    dec_.ClearLayerInjects();
+    return ok;
+  }
+
+  /// Appends `[pos, pos + T_new)` on top of an already-prefilled / restored
+  /// prefix and returns the final-layer hidden row.
+  [[nodiscard]] bool PrefillAppend(std::span<const float> rows,
+                                   std::size_t T_new,
+                                   std::vector<float>* last_hidden,
+                                   double* npu_ms, std::string* error) {
+    const bool ok = dec_.PrefillAppend(rows, T_new, last_hidden, npu_ms, error);
+    dec_.ClearLayerInjects();
+    return ok;
+  }
+
+  /// Continues autoregressive decoding from a prefill boundary `last_hidden`.
+  [[nodiscard]] bool DecodeFromHidden(std::span<const float> last_hidden,
+                                      std::size_t max_new,
+                                      const VlmGenerateOptions& opt,
+                                      std::vector<std::uint32_t>* out,
+                                      double* npu_ms, std::string* error) {
+    const std::size_t H = cfg_.core.hidden;
+    std::vector<float> hidden(last_hidden.begin(),
+                              last_hidden.begin() + std::min(H, last_hidden.size()));
+    out->clear();
+    if (max_new == 0) return true;
+    std::uint32_t tok = 0;
+    if (!SelectToken(hidden, opt.sampler, &tok, npu_ms, error)) return false;
+    for (std::size_t i = 0; i < max_new; ++i) {
+      out->push_back(tok);
+      if (opt.sampler != nullptr) opt.sampler->Accept(tok);
+      if (std::find(cfg_.eos.begin(), cfg_.eos.end(), tok) != cfg_.eos.end() ||
+          i + 1 == max_new) {
+        break;
+      }
+      if (!dec_.DecodeStep(
+              std::span<const float>(
+                  embed_.data() + static_cast<std::size_t>(tok) * H, H),
+              &hidden, npu_ms, error)) {
+        return false;
+      }
+      if (!SelectToken(hidden, opt.sampler, &tok, npu_ms, error)) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::shared_ptr<Qwen3NpuSnapshot> CaptureSnapshot(
+      const std::string& compat_id,
+      SnapshotKvFormat kv_format = SnapshotKvFormat::kQ8Blocked,
+      std::span<const float> last_hidden = {}) const {
+    return dec_.CaptureSnapshot(compat_id, kv_format, last_hidden);
+  }
+
+  [[nodiscard]] bool RestoreSnapshot(const Qwen3NpuSnapshot& snap,
+                                     std::string* error) {
+    return dec_.RestoreSnapshot(snap, error);
+  }
+
+  [[nodiscard]] std::size_t vocab() const noexcept { return cfg_.vocab; }
+  [[nodiscard]] const Qwen3NpuDecoderConfig& decoder_config() const noexcept {
+    return dec_.config();
+  }
+  [[nodiscard]] NpuQuantMode quant_mode() const noexcept { return cfg_.mode; }
+  [[nodiscard]] static mbufo::core::engine::ContinuationDeclaration
+  Continuation() {
+    return Qwen3NpuDecoder::Continuation();
+  }
+
  private:
-  /// Final norm + LM head greedy top-1. Uses the decoder's NPU GEMV head
-  /// (LogitsTop1: Q4NX host pack / Q8 gemv_kv) when available, else the
-  /// host fp32 GEMV over the full vocabulary.
+  [[nodiscard]] bool SelectToken(const std::vector<float>& hidden,
+                                 mbufo::sampling::SamplerState* sampler,
+                                 std::uint32_t* tok, double* npu_ms,
+                                 std::string* error) {
+    if (sampler != nullptr) {
+      if (auto forced = sampler->ForcedToken()) {
+        *tok = *forced;
+        return true;
+      }
+      const bool unmodified_greedy =
+          sampler->config().can_use_unmodified_argmax();
+      if (unmodified_greedy) {
+        const std::uint32_t cand = Top1(hidden);
+        if (sampler->CanSelectArgmax(cand, false)) {
+          *tok = cand;
+          return true;
+        }
+      }
+      const std::size_t H = cfg_.core.hidden, V = cfg_.vocab;
+      const float* w = head_.empty() ? embed_.data() : head_.data();
+      std::vector<float> logits;
+      if (!dec_.ComputeLogits(hidden, std::span<const float>(w, V * H), V,
+                              &logits, npu_ms, error)) {
+        return false;
+      }
+      *tok = sampler->Sample(logits);
+      return true;
+    }
+    *tok = Top1(hidden);
+    return true;
+  }
+
+  /// Final norm + LM head greedy top-1. Uses the decoder's tiered LM-head cache
+  /// (HostLmHeadQ4 / RowQ8Head / NpuLmHeadOp / FP32 fallback).
   [[nodiscard]] std::uint32_t Top1(const std::vector<float>& hidden) {
     const std::size_t H = cfg_.core.hidden, V = cfg_.vocab;
     const float* w = head_.empty() ? embed_.data() : head_.data();

@@ -575,6 +575,87 @@ struct HostLmHeadQ4 {
   [[nodiscard]] std::size_t BytesResident() const {
     return data.size() + scale.size() * sizeof(std::uint16_t);
   }
+
+  /// Writes full [vocab] unscaled logits for sampling / JSON constraints.
+  /// Reuses the exact AVX-512 VNNI path when available and rescales by
+  /// `amax / 127.0F` so temperature / softmax match the FP32 scale.
+  void Logits(const float* x, float* out) const {
+    if (!ready || x == nullptr || out == nullptr) return;
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+    if (HasAvx512Vnni()) {
+      float amax = 0.0F;
+      for (std::size_t d = 0; d < hidden; ++d) {
+        const float a = std::fabs(x[d]);
+        if (a > amax) amax = a;
+      }
+      if (amax == 0.0F) {
+        std::fill_n(out, vocab, 0.0F);
+        return;
+      }
+      const float x_scale = amax / 127.0F;
+      const float x_inv = 127.0F / amax;
+      alignas(64) std::int8_t xs_buf[8192];
+      std::vector<std::int8_t> xs_vec;
+      std::int8_t* xs = xs_buf;
+      if (hidden > sizeof(xs_buf)) {
+        xs_vec.resize(hidden);
+        xs = xs_vec.data();
+      }
+      float xsum8_buf[128];
+      std::vector<float> xsum8_vec;
+      float* xsum8 = xsum8_buf;
+      if (ngroups > 128) {
+        xsum8_vec.resize(ngroups);
+        xsum8 = xsum8_vec.data();
+      }
+      for (std::size_t g = 0; g < ngroups; ++g) {
+        std::int32_t sum = 0;
+        for (std::size_t d = 0; d < kGroup; ++d) {
+          const std::size_t idx = g * kGroup + d;
+          const std::int8_t q = static_cast<std::int8_t>(
+              std::clamp(static_cast<int>(std::lrintf(x[idx] * x_inv)), -127, 127));
+          xs[idx] = q;
+          sum += q;
+        }
+        xsum8[g] = static_cast<float>(8 * sum);
+      }
+      const std::size_t row_bytes = hidden / 2;
+      PoolFor(vocab,
+              [&](std::size_t r0, std::size_t r1) {
+                for (std::size_t r = r0; r < r1; ++r) {
+                  out[r] = RowDotQ4VnniAvx512(
+                               data.data() + r * row_bytes,
+                               scale.data() + r * ngroups, xs, xsum8, ngroups) *
+                           x_scale;
+                }
+              },
+              512);
+      return;
+    }
+#endif
+    const std::size_t row_bytes = hidden / 2;
+    PoolFor(vocab,
+            [&](std::size_t r0, std::size_t r1) {
+              for (std::size_t r = r0; r < r1; ++r) {
+                const std::uint8_t* pw = data.data() + r * row_bytes;
+                const std::uint16_t* sc = scale.data() + r * ngroups;
+                float val = 0.0F;
+                for (std::size_t g = 0; g < ngroups; ++g) {
+                  const float s = Bf16ToF32(sc[g]);
+                  const std::uint8_t* pg = pw + g * 32;
+                  const float* xg = x + g * kGroup;
+                  float gs = 0.0F;
+                  for (std::size_t d = 0; d < 32; ++d) {
+                    gs += static_cast<float>(int(pg[d] & 0x0FU) - 8) * xg[d];
+                    gs += static_cast<float>(int(pg[d] >> 4U) - 8) * xg[d + 32];
+                  }
+                  val += gs * s;
+                }
+                out[r] = val;
+              }
+            },
+            512);
+  }
 };
 
 

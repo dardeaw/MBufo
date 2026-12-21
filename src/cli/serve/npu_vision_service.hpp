@@ -7,7 +7,9 @@
 #include <string_view>
 #include <vector>
 
+#include "src/core/compute/npu/npu_prefix_cache.hpp"
 #include "src/core/json.hpp"
+#include "src/core/sampling.hpp"
 
 namespace mbufo::server {
 
@@ -20,6 +22,27 @@ struct NpuVisionCatalogEntry {
   std::string note;
   std::size_t resident_mib{0};
   std::size_t disk_mib{0};
+};
+
+struct NpuVisionRequestOptions {
+  std::size_t max_tokens{512};
+  mbufo::sampling::SamplingConfig sampling{};
+  /// Optional OpenAI-style response_format object (`json_object` / `json_schema`).
+  json::Value response_format{};
+  /// Enable NPU image-prefix / full-prefix snapshot cache (default: true).
+  bool use_cache{true};
+};
+
+struct NpuVisionTelemetry {
+  bool cache_hit{false};
+  std::string cache_kind{"miss"};  // "miss" | "image_prefix" | "full_prefix"
+  std::size_t cached_prefix_tokens{0};
+  std::string kv_format{"q8_blocked"};
+  double vision_ms{0.0};
+  double prefill_ms{0.0};
+  double decode_ms{0.0};
+  double npu_ms{0.0};
+  double cache_restore_ms{0.0};
 };
 
 class NpuVisionService {
@@ -61,6 +84,23 @@ public:
                                    std::size_t* prompt_tokens,
                                    std::size_t* completion_tokens,
                                    std::string* error);
+
+  [[nodiscard]] bool RunVisionChatWithOptions(
+      const std::string& requested_model,
+      std::span<const std::uint8_t> image_bytes,
+      std::string_view prompt,
+      const NpuVisionRequestOptions& options,
+      std::string* used_model,
+      std::string* reply_text,
+      std::size_t* prompt_tokens,
+      std::size_t* completion_tokens,
+      NpuVisionTelemetry* telemetry,
+      std::string* error);
+
+  /// Optional disk persistence directory for NPU prefix snapshots.
+  void SetPrefixCacheDiskDir(const std::string& dir,
+                             std::size_t budget_bytes = 0);
+  [[nodiscard]] mbufo::core::npu::NpuPrefixCacheStats PrefixCacheStats() const;
 
   [[nodiscard]] bool RunVisionEmbed(const std::string& requested_model,
                                     std::span<const std::uint8_t> image_bytes,

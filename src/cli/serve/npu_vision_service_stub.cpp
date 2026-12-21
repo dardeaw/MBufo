@@ -69,6 +69,19 @@ bool NpuVisionService::RunVisionChat(const std::string&,
   return Fail(error);
 }
 
+bool NpuVisionService::RunVisionChatWithOptions(
+    const std::string&, std::span<const std::uint8_t>, std::string_view,
+    const NpuVisionRequestOptions&, std::string*, std::string*, std::size_t*,
+    std::size_t*, NpuVisionTelemetry*, std::string* error) {
+  return Fail(error);
+}
+
+void NpuVisionService::SetPrefixCacheDiskDir(const std::string&, std::size_t) {}
+
+mbufo::core::npu::NpuPrefixCacheStats NpuVisionService::PrefixCacheStats() const {
+  return {};
+}
+
 bool NpuVisionService::RunVisionEmbed(const std::string&,
                                        std::span<const std::uint8_t>,
                                        std::string*,

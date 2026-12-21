@@ -491,12 +491,13 @@ add_library(mbufo_core STATIC
   src/core/engine/moe_contract.cpp
   src/core/engine/attention_contract.cpp
   src/core/engine/continuation_contract.cpp
+  src/core/compute/npu/npu_prefix_cache.cpp
 )
 target_include_directories(mbufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_compile_definitions(mbufo_core PRIVATE
   MBUFO_FFMPEG_EXECUTABLE="${MBUFO_FFMPEG_EXECUTABLE}"
   MBUFO_FFPROBE_EXECUTABLE="${MBUFO_FFPROBE_EXECUTABLE}")
-target_link_libraries(mbufo_core PUBLIC mbufo_platform ICU::uc ICU::i18n
+target_link_libraries(mbufo_core PUBLIC mbufo_platform mbufo_cache ICU::uc ICU::i18n
   Threads::Threads PNG::PNG JPEG::JPEG PkgConfig::WEBP CURL::libcurl
   OpenSSL::Crypto)
 if (WIN32)
@@ -1019,6 +1020,11 @@ if (BUILD_TESTING)
   target_link_libraries(npu_core_test PRIVATE mbufo_core)
   add_test(NAME npu_core_test COMMAND npu_core_test)
   set_tests_properties(npu_core_test PROPERTIES LABELS "cpu;core;npu")
+
+  add_executable(npu_prefix_cache_test tests/core/npu_prefix_cache_test.cpp)
+  target_link_libraries(npu_prefix_cache_test PRIVATE mbufo_core)
+  add_test(NAME npu_prefix_cache_test COMMAND npu_prefix_cache_test)
+  set_tests_properties(npu_prefix_cache_test PROPERTIES LABELS "cpu;core;npu")
 
   add_executable(npu_servable_contract_test tests/core/npu_servable_contract_test.cpp)
   target_link_libraries(npu_servable_contract_test PRIVATE mbufo_core)
