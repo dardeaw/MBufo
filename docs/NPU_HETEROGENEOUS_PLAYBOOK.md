@@ -1,6 +1,6 @@
 # NPU 異構優化武功秘笈（XDNA2 + Zen 5 / Krackan Playbook）
 
-> 適用於 AMD Strix Halo（`.55`, Linux Zen 5 + XDNA2 8-col）與 Krackan（Windows + XDNA2）。所有招式皆已在 MBufo 實戰驗證並抽成共用標頭，未來新增模型或移植新硬體請優先照本指南處理。
+> 適用於 AMD Strix Halo（`.55`, Linux Zen 5 + XDNA2 8-col）與 Krackan（Windows + XDNA2）。所有招式皆已在 MBufo 實戰驗證並抽成共用標頭，未來新增模型或移植新硬體請優先照本指南處理。新增／移植 NPU 引擎與對標 GPU 契約清單請見 [NEW_NPU_ENGINE_GUIDE.md](NEW_NPU_ENGINE_GUIDE.md)。
 
 ## 1. Phase 5 異構切分黃金法則（實測定案）
 
