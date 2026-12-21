@@ -1475,6 +1475,63 @@ bool Session::RunLayerSynchronous(std::span<Session*> lanes,
   return true;
 }
 
+bool Session::PrefillBatch(std::span<const ChunkItem> items, std::string* error_msg) {
+  const auto fail = [&](const char* m) {
+    if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
+    return false;
+  };
+  if (items.size() < 2) return fail("gptoss prefill batch needs two chunks");
+  Model* model = items[0].session != nullptr ? items[0].session->model_.get() : nullptr;
+  if (model == nullptr) return fail("gptoss prefill batch has no session");
+  const std::uint32_t vocab = model->weights_->config.vocab_size;
+  const std::size_t k = kMaxChunk;
+  struct Plan {
+    std::uint32_t start;
+    std::span<const std::int32_t> tokens;
+  };
+  std::vector<Plan> plans;
+  plans.reserve(items.size());
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const ChunkItem& it = items[i];
+    if (it.session == nullptr || it.session->model_.get() != model) return fail("gptoss prefill batch model mismatch");
+    for (std::size_t j = 0; j < i; ++j)
+      if (items[j].session == it.session) return fail("gptoss prefill batch duplicate session");
+    const std::size_t size = it.prefix.size();
+    if (size == 0 || size > model->options_.max_context) return fail("gptoss chunk prefix exceeds KV capacity");
+    // Exactly what Extend runs for this piece: from the retained length (which may sit inside a block after an
+    // earlier piece ended at a capture frontier) to the end of that block or the prompt, as one Forward.
+    if (it.offset >= size || size > ((it.offset / k) + 1) * k)
+      return fail("gptoss chunk does not stay inside one prefill block");
+    if (it.offset != 0 && it.session->impl_->length != it.offset)
+      return fail("gptoss chunk does not continue the retained prefix");
+    const auto toks = it.prefix.subspan(it.offset);
+    for (std::int32_t t : toks)
+      if (t < 0 || static_cast<std::uint32_t>(t) >= vocab) return fail("gptoss chunk token out of range");
+    plans.push_back({static_cast<std::uint32_t>(it.offset), toks});
+  }
+  const auto& w = *model->weights_;
+  const std::uint32_t hidden = w.config.hidden_size;
+  hipStream_t stream = 0;
+  const bool q8 = model->options_.kv_cache_quant == "q8";
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& impl = *items[i].session->impl_;
+    const auto n = static_cast<std::uint32_t>(plans[i].tokens.size());
+    if (q8) (void)hipMemcpyAsync(impl.d_pos, &plans[i].start, sizeof(plans[i].start), hipMemcpyHostToDevice, stream);
+    (void)hipMemcpyAsync(impl.d_tokens, plans[i].tokens.data(), n * sizeof(std::int32_t), hipMemcpyHostToDevice, stream);
+    kernels::Embed(w.token_embd.device, w.token_embd.type, impl.d_tokens, impl.hidden, n, hidden, stream);
+  }
+  // One session after another (layers outermost per session): with no cross-session GEMM stacking yet there is
+  // nothing to gain from interleaving layers, and interleaving two prefill sessions measured different logits
+  // (shared per-model state between layers), whereas this is bit-identical to Extend.
+  for (std::size_t i = 0; i < items.size(); ++i)
+    for (std::uint32_t il = 0; il < w.config.num_layers; ++il)
+      ForwardLayer(*items[i].session, il, static_cast<std::uint32_t>(plans[i].tokens.size()), plans[i].start, stream);
+  for (std::size_t i = 0; i < items.size(); ++i)
+    ForwardFinish(*items[i].session, static_cast<std::uint32_t>(plans[i].tokens.size()), plans[i].start, stream);
+  (void)hipStreamSynchronize(0);
+  return true;
+}
+
 bool Session::EvaluateBatch(std::span<Session*> lanes,
                             std::span<const std::int32_t> tokens,
                             std::string* error_msg) {

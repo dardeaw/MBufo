@@ -125,3 +125,13 @@ gpt-oss-20b-UD-Q4_K_XL.gguf does not load in the gptoss engine ("unsupported sou
 ## Scheduler: prefill step size while only prefills wait, 2026-12-21
 
 When no decoder is runnable and peers wait, the step is max(--prefill-chunk, 2048) rows (env MBUFO_PEER_PREFILL_TOKENS) instead of --prefill-chunk (512). With a decoder runnable it stays --prefill-chunk. Mistral 5 Nano 4 concurrent ~1K prompts: 1351-1440 -> 1679-1829 tok/s (single stream 1640-1805). Muse Glimmer 1.5 30B: single 544-549, 4 concurrent ~1K prompts 519-550 (no regression; short prompts keep the multi-prefill gain).
+
+
+## gptoss: concurrent cold prefill wired (PrefillChunks), 2026-12-21
+
+GptOssSession::PrefillBatch + GptOssTextRunner::PrefillChunks (gpt-oss-20b Q4_K_M from unsloth; the UD-Q4_K_XL file does not load in this engine). Lanes compute whole prefill pieces exactly like Prefill/Extend (from the retained length to the end of its block, one piece per pass) and run one session after another inside the call, since there is no cross-session GEMM stack yet; the interface is wired for a later one. Cold unique prompts, max_tokens=1, tok/s over prompt tokens:
+| case | single | 4 clients |
+|---|---|---|
+| ~1000-1300 tokens each | 2204-2274 | 2258-2319 |
+| ~250-330 tokens each | 1843-2354 | 1992-2348 |
+First-token top-5 logprobs of 4 concurrent distinct ~700-token prompts versus the same prompts one by one: merged lanes identical (difference 0.0 on lanes 1-3, both repetitions). Lane 0 (the request that starts alone and is not merged) differs by 5e-08 / 0.22 on an alternative token with or without the merge: concurrency changes gptoss numerics for that lane independent of this change (open). Three earlier attempts differed: resuming at the block start instead of the retained length (different partition), and interleaving layers of two prefill sessions (shared per-model state); both are fixed in the final code.

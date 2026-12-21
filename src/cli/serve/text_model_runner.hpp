@@ -158,6 +158,9 @@ struct TextRunnerCapabilities {
   /// Runner honors TextRunnerState's prefill yield: a prompt pass may split
   /// into layer groups and run the callback between them.
   bool layered_prefill{false};
+  /// PrefillChunks may run a chunk that ends at a capture frontier (prompt snapshot / checkpoint) short of the
+  /// prompt end: the captures run after the step. Verified per engine against sequential output.
+  bool prefill_chunks_at_frontier{false};
 };
 
 /// Model-owned compatibility identity for restart-safe snapshots.

@@ -425,6 +425,70 @@ public:
     return true;
   }
 
+  // Concurrently admitted prompts: every lane's next chunk (kept inside one Sync block) runs in one
+  // layer-synchronous pass (GptOssSession::PrefillBatch). Each session still runs its own kernels, so
+  // this is parity with the serial path today; it wires the interface for a later cross-session GEMM stack.
+  [[nodiscard]] bool PrefillChunks(
+      std::span<TextRunnerPrefillLane> lanes) const override {
+    // Mirrors Prefill: the engine only computes whole prefill pieces (up to the last grid boundary at or before
+    // the consumed position, everything once the prompt is complete) and keeps the rest pending, so the pieces
+    // never depend on how the scheduler slices its budget. Lanes with nothing to compute only advance.
+    struct Plan {
+      std::size_t lane, consumed, from, to;
+    };
+    std::vector<Plan> plans;
+    std::size_t computing = 0;
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      auto& lane = lanes[i];
+      auto& st = RequireGptOssState(lane.state.get());
+      if (lane.offset != st.position() || lane.offset >= lane.prompt.size() ||
+          lane.max_input_tokens == 0)
+        continue;
+      std::size_t consumed = std::min(lane.max_input_tokens, lane.prompt.size() - lane.offset);
+      const std::size_t next = lane.offset + consumed;
+      if (next > max_context_)
+        continue;
+      const std::size_t from = lane.offset == 0 ? 0 : st.session().Length();
+      std::size_t to = std::max(from, GptOssSession::PrefillTarget(next, lane.prompt.size()));
+      if (to > from) {
+        to = std::min(to, GptOssSession::MixedChunkEnd(from));  // one prefill piece per pass
+        if (to <= lane.offset)
+          continue;
+        consumed = to - lane.offset;
+        ++computing;
+      }
+      plans.push_back({i, consumed, from, to});
+    }
+    if (computing < 2)
+      throw MixedBatchRefused("gptoss multi-prefill has fewer than two computing lanes");
+    std::vector<std::vector<std::int32_t>> prefixes;
+    prefixes.reserve(plans.size());
+    std::vector<GptOssSession::ChunkItem> items;
+    for (const auto& plan : plans) {
+      if (plan.to <= plan.from)
+        continue;
+      auto& lane = lanes[plan.lane];
+      prefixes.push_back(GptOssEngineTokens(lane.prompt.first(plan.to)));
+      items.push_back({&RequireGptOssState(lane.state.get()).session(),
+                       std::span<const std::int32_t>(prefixes.back()), plan.from});
+    }
+    std::string error;
+    if (!GptOssSession::PrefillBatch(items, &error))
+      throw MixedBatchRefused("gptoss multi-prefill refused cleanly: " + error);
+    for (const auto& plan : plans) {
+      auto& lane = lanes[plan.lane];
+      const std::size_t next = lane.offset + plan.consumed;
+      RequireGptOssState(lane.state.get()).set_position(next);
+      lane.step = {.consumed_tokens = plan.consumed,
+                   .decode_ready = next == lane.prompt.size()};
+      lane.ran = true;
+    }
+    static const bool trace = std::getenv("MBUFO_GPTOSS_MIXED_TRACE") != nullptr;
+    if (trace)
+      std::fprintf(stderr, "[gptoss-multiprefill] lanes=%zu\n", items.size());
+    return true;
+  }
+
   // GPT-OSS has no multi-token decode, so there is no verify pass to ride.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
       std::span<const TextRunnerDecode>, TextRunnerState&,

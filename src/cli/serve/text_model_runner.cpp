@@ -2107,11 +2107,11 @@ std::vector<std::optional<TextPrefillStep>> TextRunnerPool::Request::PrefillMany
       frontier = std::min(frontier, im.checkpoints.front());
     if (!im.boundaries.empty())
       frontier = std::min(frontier, im.boundaries.front());
-    // A chunk that ends at a capture frontier short of the prompt end: runners with in-pass checkpoints keep the
-    // legacy partition; the others stop their chunk AT the frontier (budget above) and the captures below run
-    // after the step, exactly as in Prefill, so they may join.
+    // A chunk that ends at a capture frontier short of the prompt end keeps the legacy partition unless the runner
+    // declares prefill_chunks_at_frontier (it stops its chunk AT the frontier and the captures below run after
+    // the step, exactly as in Prefill).
     if (frontier < im.prompt.size() && im.prefill_offset + budget >= frontier &&
-        im.runner->Descriptor().capabilities.in_pass_checkpoint)
+        !im.runner->Descriptor().capabilities.prefill_chunks_at_frontier)
       continue;
     if (im.cancelled && im.cancelled())
       throw std::runtime_error("generation cancelled");

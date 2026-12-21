@@ -142,6 +142,16 @@ class Session final {
       std::span<Session*> lanes, std::span<const std::int32_t> tokens,
       Session* chunk_session, std::span<const std::int32_t> chunk_prefix,
       std::size_t chunk_offset, std::string* error_msg = nullptr);
+  /// One prefill chunk of one session (prefix through the END of the chunk, `offset` its first row).
+  struct ChunkItem {
+    Session* session{nullptr};
+    std::span<const std::int32_t> prefix;
+    std::size_t offset{0};
+  };
+  /// Several sessions' prefill chunks in one layer-synchronous pass (each session runs its own Forward kernels, so
+  /// every chunk is bit-identical to its stand-alone Extend; only the layer loop is shared). Each chunk must stay
+  /// inside one prefill block (see MixedChunkEnd). False with nothing mutated on any validation failure.
+  [[nodiscard]] static bool PrefillBatch(std::span<const ChunkItem> items, std::string* error_msg = nullptr);
   /// Largest prefix end a merged chunk starting at `offset` may reach (the
   /// end of the Sync block containing `offset`).
   [[nodiscard]] static std::size_t MixedChunkEnd(std::size_t offset);

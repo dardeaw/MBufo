@@ -1278,6 +1278,7 @@ public:
                 .prefill_rollback = true,
                 .mixed_prefill_decode = true,
                 .layered_prefill = true,
+                .prefill_chunks_at_frontier = true,
             },
         .persistence = persistence_,
     };
