@@ -278,24 +278,27 @@ Conditions (re-measured for this release, through the HTTP server): cold KV (uni
 
 ### Prefill (tok/s, higher is better)
 
-| Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
-|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** |
-| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 |
-| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 |
-| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 |
-| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 |
-| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** |
+| Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 1974 |
+| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | — |
+| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2103 |
+| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | — |
+| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2028 |
+| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | — |
+
 
 ### Decode (tok/s; speculative enabled where the model has a draft: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP)
 
-| Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M |
-|---|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 |
-| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** |
-| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** |
-| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 |
-| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** |
+| Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 57.1 |
+| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | — |
+| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | — |
+| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | — |
+| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 65.4 |
+
+Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 140000`): prefill measured on ~2K / 32K / 128K-token prompts (2,070 / 32,264 / 127,744); decode over 400 greedy tokens, where the prose row is an essay prompt and the repetitive row a "banana x200" prompt (plain decode without MTP: 38 tok/s). "—" = not measured yet.
 
 Note: Both `Qwen4-35B-A3B` `UD-Q4_K_M` (recommended) and `UD-Q4_K_XL` pass `tool_ladder.py` (`0..32K`) **18/18**.
 
