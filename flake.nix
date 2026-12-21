@@ -246,6 +246,7 @@
             files = [
               ".clang-format"
               "CMakeLists.txt"
+              "model_mapping.json"
               "docs/RELEASING.md"
               "tools/prof/prof.py"
               "tools/bench/speculative-corpus.py"
