@@ -157,17 +157,17 @@ private:
   struct Record {
     std::shared_ptr<const Checkpoint> checkpoint;
     IndexEntryId entry;
-    RetentionPurpose purpose{};
     Rows stable{};
     std::uint64_t last_used{};
     // work_tokens_ at the last hit/admission of this record.
     std::uint64_t last_work_tokens{};
     // admitted_bytes_ at the last reuse of this record's conversation.
     std::optional<std::uint64_t> reused_at;
-    // Two continuations once extended this record directly.
-    bool forked{false};
     // Retained records extending this one, by slot.
     std::bitset<kRecordLimit> below;
+    RetentionPurpose purpose{};
+    // Two continuations once extended this record directly.
+    bool forked{false};
   };
   std::size_t Find(CheckpointId) const;
   bool Branch(std::size_t) const;

@@ -599,8 +599,12 @@ bool RetentionPolicy::Admit(const RetentionRequest& r, const Capture& capture) {
                                             : 1);
       work_tokens_ += work;
       auto& e = records_[target];
-      e = {std::move(checkpoint), entry, purpose, r.stable, ++clock_,
-           work_tokens_};
+      e = {.checkpoint = std::move(checkpoint),
+           .entry = entry,
+           .stable = r.stable,
+           .last_used = ++clock_,
+           .last_work_tokens = work_tokens_,
+           .purpose = purpose};
       ++size_;
       // Keep each event's exact total without recounting every retained
       // checkpoint after each individual eviction or insertion.
