@@ -74,13 +74,26 @@ these runs; the cause of the difference was not isolated. Greedy output matches 
 prompt 1; on prompts 2 and 3 it diverges after 111 and 559 characters (batched
 verification rounds differently from single-row decode at near-tied logits).
 
-DFlash2 is a one-stream accelerator, so with two or more resident requests the
-runner now demotes every lane to plain joint batched decode (draft taps off, the
-pending token forwarded in one shared pass) instead of serializing drafts. Before
-this change 4 concurrent clients reached only 8 tok/s aggregate with the draft on;
-now they reach 35.5 tok/s (the same as the draft-off server), while a single
-client keeps the full DFlash2 rate (49.5 / 29.5 / 65.5 tok/s). A new request on a
-session re-arms the draft taps, so speculation returns once the load drops.
+### Concurrent decode keeps DFlash2 on (2026-12-21, latest)
+
+With two or more resident requests each lane drafts on its own draft session and
+all lanes' verify rows go through the target in ONE layer-synchronous pass
+(weights read once, at most 32 rows in total, so 4 lanes draft up to 7 tokens
+each). History: 8 tok/s (draft on, serialized) -> 35.5-38.4 (lanes demoted to plain
+batched decode) -> **51.7 tok/s** now.
+
+`gb/conc.py`, 4 clients x 200 greedy tokens, thinking on, q8 KV, both sides DFlash2
+(`UD-Q4_K_XL` + `dflash-Q4_K_M`, llama.cpp `--parallel 4`):
+
+| Clients | MBufo | llama.cpp |
+| --- | --- | --- |
+| 1 | 27.8 tok/s | 29.4 tok/s |
+| 4 (aggregate) | **51.7 tok/s** | 46.8-47.1 tok/s |
+
+Correctness: 4 prompts, 150 tokens each, run alone vs all four at once: 2 of 4 are
+byte-identical, 2 diverge after about 500 characters (different verify row count
+rounds differently at near-tied logits; not compared against a pre-change run).
+2- and 8-client rates were not measured.
 
 ## Verification suite
 
@@ -105,7 +118,7 @@ UD-Q4_K_XL, `-j 1`, cold KV, through the HTTP server, reference `llama.cpp 3f4c9
 
 Measured on three mixed prompts (not the standard scenarios): plain 12.8 tok/s; DFlash2 49.9 / 29.8 / 66.5 tok/s. Prefill at about 10K tokens: 462-470 tok/s (llama.cpp 388).
 
-Concurrency: 4 clients, plain batched decode 35.5 tok/s aggregate (llama.cpp 47.9); with DFlash2 enabled the lanes now fall back to the same batched decode (before: 8 tok/s).
+Concurrency: 4 clients, DFlash2 on with joint verify across lanes 51.7 tok/s aggregate (llama.cpp 46.8-47.1); plain batched decode was 35.5 (llama.cpp 47.9 in an earlier run).
 
 ## Prefill and skinny-row work (2026-12-21, later)
 
