@@ -102,7 +102,7 @@ MBufo 将 Prefill Chunk 与 Decode 步骤合并至同一个 `ForwardBatch` 与�
 
 在服务层将 Decode 步骤以预处理批次推进（`StepDecodeBatch` / `ExecutePreparedDecodeBatch`），底层注意力内核全面接入共用 Split-K 解码读取器（`blocked_splitk`）。在共用 Q8 下，Gemma 4 SWA 层解码性能提升，27B 注意力层直接读取开销极低，且 F16 输出维持全精度位元精确。
 
-### 单流速度：Flash-Next、Qwen4 与 27B
+### 单流速度：Flash-Next、Qwen4、27B 与 Mistral 5 Nano
 
 单节点 Strix Halo、一次一个请求、冷启动 KV、F16 KV、开启投机解码（tok/s，本版本经 HTTP 服务测量）。完整表格见「性能基准」一节。
 

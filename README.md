@@ -101,7 +101,7 @@ MBufo merges the prefill chunk and decode rows into a single `ForwardBatch` and 
 
 The serving layer advances decoders via prepared batches (`StepDecodeBatch` / `ExecutePreparedDecodeBatch`), and attention work routes through a unified Split-K decode reader (`blocked_splitk`). In shared Q8, Gemma 4 SWA layers and 27B attention layers decode with minimal overhead, while F16 paths remain fully bit-exact.
 
-### Single-Stream Speed: Flash-Next, Qwen4, and 27B
+### Single-Stream Speed: Flash-Next, Qwen4, 27B, and Mistral 5 Nano
 
 One request at a time on one Strix Halo node, cold KV, F16 KV, speculative decoding on (tok/s, measured through the HTTP server for this release). Full tables are in [Benchmarks](#benchmarks-gfx1151-strix-halo).
 
