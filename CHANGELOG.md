@@ -3,32 +3,83 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
-## Unreleased - Glimmer prefill
+## v1.3.0 (2026-12-21) - Concurrent prefill, Glimmer 1.5 & Mistral 5 Nano vision/speculative, NPU prefix cache & rotated KV
 
-- glimmer (Muse Glimmer 1.5): image input on by default (`mmproj-*.gguf` beside the model). GPU encoder (50-layer ViT with window/global attention, Q8_0 weights dequantised to F16, Lanczos preprocess in `core/image_resize`), Session::SetInputRows injects the image features at the placeholder positions; image features are part of the prompt-cache identity. ~1 s encode for 726 tokens. Encoder weights load lazily on the first image request (loading them at start made the last session fault on the 4th request; cause not found). Prefill merging (PrefillChunks / mixed batch) is skipped for lanes that carry images.
-- Glimmer DFlash2 decode: two-stage draft top-k (6.3 -> ~1 ms per round) and one launch per 8 block rows in the draft attention (was one pair per row). Same greedy output and acceptance. Thinking on, DFlash2 both sides, same Q4_K_XL + dflash Q4_K_M: short prompt 148 vs llama.cpp 139 tok/s, 4.7K prompt 52-54 vs 52-54 tok/s (about tied), cold prefill 520 vs 423 tok/s.
-- Glimmer concurrent decode keeps DFlash2 on: 2+ resident requests now draft per lane and verify all lanes in ONE target pass (weights read once; at most 32 rows total, so 4 lanes draft up to 7 tokens each) instead of dropping to plain batched decode. Thinking on, DFlash2 both sides, 4 clients x 200 tokens: 51.7 tok/s aggregate vs 38.4 before and llama.cpp 46.8-47.1 (1 client 27.8 vs llama 29.4, unchanged path). Output of 2 of 4 test prompts is byte-identical to single-stream; the other 2 drift after ~500 chars (different row count in the verify pass, same as any batch-size change).
-- Mistral 5 Nano: image input (Pixtral vision tower, `mmproj-*.gguf` found automatically, on by default). Own HIP encoder (WMMA flash attention, 30 layers, 2-D RoPE, 2x2 merge); a 1540x1540-class image encodes in ~5 s, typical ones in ~1 s; features are cached per image so repeats and follow-up questions prefill only the new text. Verified by answering questions about a test picture; not compared numerically against llama.cpp.
-- Mistral 5 Nano: MTP speculative decoding on by default (companion `mtp-*.gguf` found automatically, ~74 vs ~38 tok/s); fixes MTP loading (snapshot/fork/prefix_reuse now advertised under MTP), prompt cache works with MTP.
-- serve: companion defaults by architecture (`companion_defaults.hpp`). Muse Glimmer 1.5 loads its `dflash-*` draft automatically (speculative on by default, 12.2 -> 37.9 tok/s single stream); explicit `--speculative` / `speculative` / `draft_model_path` still win.
-- lfm3: prefill of a span that continues an earlier one (prompt-cache boundary, prompts >~2300 tokens) is one pass instead of one token at a time; conv state read in the prefill kernel. 3044-token prompt 8.2 s -> 0.51 s, output identical to the unsplit prompt.
-- serve: PrefillLanesViaPrefill (opt-in PrefillChunks body; per-lane Prefill in one call; MBUFO_NO_LANE_PREFILL=1 off). Wired for gemma4, laguna, inkling, lfm3; parity with the single stream, first-token output identical where checkable.
-- Mistral 5 Nano: PrefillChunks wired (per-lane Prefill in one call); parity with single stream, first-token logprobs identical.
-- gptoss: PrefillChunks (concurrent prompts in one call, per-session arithmetic identical to Extend); 4 concurrent ~1K prompts 2258-2319 vs single 2204-2274 tok/s. New capability flag prefill_chunks_at_frontier (qwen only) gates merging at capture frontiers.
-- qwen: PrefillChunks (merged cold prefill for chunks >= 512 rows, F16 KV); parity with serial (2310-2440 vs 2203-2348 tok/s), output unchanged. PrefillMany: runners without in-pass checkpoints may join at capture frontiers.
-- serve: prefill steps are max(--prefill-chunk, 2048) rows while only other prefills wait (no runnable decoder); MBUFO_PEER_PREFILL_TOKENS overrides. Mistral 5 Nano 4 concurrent long prompts 1351-1440 -> 1679-1829 tok/s (single stream parity); Glimmer unchanged; greedy output unchanged.
-- llama engine: concurrent prompts prefill in one pass (LlamaSession::PrefillBatch / PrefillChunks). 4 short cold prompts: 890-990 -> 1077-1120 tok/s (1337-1567 with LLAMA_PREFILL_CHUNK=2048); long prompts unchanged; greedy output unchanged.
-- Mistral 5 Nano: prompt cache (session snapshot, fork, prefix reuse) without MTP: repeat / shared-prefix requests prefill only the new tail (1670 -> 8 tokens). SharedCheckpointSlack default 16 -> 4.
-- Serve: shared-prefix reuse now engages for short shared prompts (SharedPrefixMinTokens 512 -> 64, SharedCheckpointSlack 64 -> 16; MBUFO_SHARED_PREFIX_MIN / MBUFO_SHARED_CHECKPOINT_SLACK restore the old values). Glimmer, 4 concurrent requests: prefill 1.9 s -> 0.54 s; single 184-token request 0.78 s -> 0.21 s. Applies to every engine; only Glimmer verified.
-- Serve: concurrently admitted prompts prefill in one pass (always on, no switch; runners without PrefillChunks refuse and fall back) (TextModelRunner::PrefillChunks, TextRunnerPool::Request::PrefillMany, scheduler TryStepMultiPrefill); Glimmer implements it (Session::PrefillBatch). Direct prefill measurement: 4 concurrent requests 242 -> 355-380 tok/s. Runners without PrefillChunks keep the single-prefill step. MBUFO_MULTI_PREFILL=0 disables.
-- Glimmer decode: int8 dp4a Q4_K GEMV for 2..4 rows (gemv_q8_multi.hip, approach from llama.cpp mmvq), merged Q/K/V/gate and FFN gate/up launches. 4-client decode ~+5% in noisy A/B (32-34 tok/s). Not bit-identical to the WMMA path; disable with MBUFO_GLIMMER_Q8_MULTI=0.
-### Performance (Strix Halo gfx1151, `.55`, Glimmer 30B Q4_K_XL, greedy, single stream)
-- **Prefill 460 -> about 525-535 tok/s** (3.7K and 9K prompts, measured on an otherwise quiet box; 550 not reached).
-  - `DequantRowsF16Tiled` has a Q4_K kernel that decodes the scale/min once per 8-element chunk instead of per element: 157 -> 215 GB/s (the memory limit), output bit-identical to the generic kernel.
-  - Glimmer reuses the F16 copy of the activation across K/V (after Q), the attention gate and FFN up (after gate) instead of converting again.
-  - SiluMul and SigmoidMul write the F16 GEMM operand directly for the FFN-down and O projections (n > 192, non-Q8_0 weights); `F32ToF16` is vectorized. Results equal the old two-step path bit for bit.
-- Tried and not adopted: other WMMA tile shapes (128x128, 128x256, K-step 64, minimum 2 blocks/CU), mid-step LDS stores, fusing the F32 to F16 conversion into the GEMM B load (all slower than the 256x128 tile at about 36 TFLOPS), overlapping dequantization with the GEMM on a second stream (slower than serial), prefill chunks of 4096/8192 (no gain beyond the above).
-- Decode with 2..8 rows is unchanged (4 clients about 35 tok/s); profile and analysis are in `docs/models/muse-glimmer-1.5/BENCHMARKS.md`.
+Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bringing multimodal vision and default speculative decoding to both **Muse Glimmer 1.5** and **Mistral 5 Nano**, all-engine concurrent prefill (`PrefillChunks`), unified **NPU prefix cache + shared sampling/JSON constraints + adaptive Hadamard-rotated KV quantization** with fused AVX-512 attention, and consolidated benchmark/documentation standards.
+
+### Highlights
+
+- **Muse Glimmer 1.5 30B**: GPU vision encoder on by default, DFlash2 auto-loading by default, two-stage top-k (`6.3 -> ~1 ms`), 8-row draft attention launches, joint DFlash2 verify across concurrent sessions (**4 clients `38.4 -> 51.7 tok/s`**), and prefill lifted **`460 -> 525-535 tok/s`**.
+- **Mistral 5 Nano (95B-A7B Preview)**: renamed everywhere user-facing from NemoChonk-Nano, Pixtral GPU vision tower on by default (`mmproj-*.gguf`), MTP speculative decoding on by default (`~74 vs ~38 tok/s`) with snapshot/fork/prefix reuse, and `PrefillChunks`.
+- **All-engine concurrent prefill (`multi-prefill` always on)**: unified `PrefillChunks` / `PrefillMany` / `TryStepMultiPrefill` across Glimmer, Mistral 5 Nano, Qwen, Llama, GPT-OSS, Gemma 4, Laguna, Inkling, and LFM3, plus short shared-prefix reuse (`min 64, slack 16`).
+- **NPU foundation parity & KV quantization (`MBUFO_NPU_KV_CACHE_FORMAT`)**: HIP-free `Qwen3NpuSnapshot` (`MNPS` v1 + SHA-256) and `NpuPrefixCache` (LRU `ResourceLedger` + atomic `.mnps` disk cache), shared `sampling` + `json_constraint` + `reasoning.hpp` on `/v1/vision`, canonical shared Hadamard+sign rotation extracted into `blocked_kv_codec.hpp`, and fused AVX-512 CPU attention with pre-rotated Q and dual-accumulator V (zero per-token inverse FWHT).
+
+### New features
+
+#### GPU engines & serving
+- **Muse Glimmer 1.5 vision** (`4fc35c62`): image input on by default (`mmproj-*.gguf` beside the model). GPU encoder (50-layer ViT with window/global attention, Q8_0 weights dequantised to F16, Lanczos preprocess in `core/image_resize`); `Session::SetInputRows` injects image features at placeholder positions and includes image features in prompt-cache identity (~1 s encode for 726 tokens). Encoder weights load lazily on the first image request (loading at startup faulted the last session on the 4th request; root cause open). Prefill merging (`PrefillChunks` / mixed batch) is skipped for lanes carrying images.
+- **Mistral 5 Nano Pixtral vision** (`1c244847`): image input on by default via companion `mmproj-*.gguf` using a dedicated HIP encoder (WMMA flash attention, 30 layers, 2-D RoPE, 2x2 merge; ~1 s typical, ~5 s for 1540x1540 class). Features are cached per image so follow-up questions prefill only new text.
+- **Architecture-based companion defaults** (`99fd4b5a`, `34c9fdf6`): `companion_defaults.hpp` auto-loads `dflash-*` drafts for Muse Glimmer 1.5 (`12.2 -> 37.9 tok/s` single stream) and `mtp-*.gguf` sidecars for Mistral 5 Nano (`~38 -> ~74 tok/s`); explicit `--speculative` / `speculative` / `draft_model_path` flags still take precedence.
+- **Mistral 5 Nano prompt cache & MTP snapshot reuse** (`b33d5cb4`, `34c9fdf6`): session snapshot, fork, and prefix reuse enabled both standalone and under MTP (repeat/shared-prefix requests prefill only the tail, `1670 -> 8` tokens). `SharedCheckpointSlack` default tightened `16 -> 4`.
+- **`/v1/models` vision capability** (`3937ec3f`): advertises image input whenever a loaded model has vision support.
+- **Mistral 5 Nano naming alignment** (`f8875ec0`, `d34c64c7`, `0652385a`, `f2fb2e47`): renamed user-facing labels and docs from `NemoChonk-Nano` to **Mistral 5 Nano**; model folder moved from `docs/models/nemochonk-nano/` to `docs/models/mistral-5-nano/`.
+- **Multi-prefill always on & short shared-prefix reuse** (`aad80a19`, `f4f97692`, `a7fd4ec3`, `bd374635`): concurrently admitted prompts prefill in one pass (`TextModelRunner::PrefillChunks`, `TextRunnerPool::Request::PrefillMany`, scheduler `TryStepMultiPrefill`; `MBUFO_MULTI_PREFILL=0` disables). Prefill steps expand to `max(--prefill-chunk, 2048)` while only prefills wait (`MBUFO_PEER_PREFILL_TOKENS` overrides). `SharedPrefixMinTokens` lowered `512 -> 64`, `SharedCheckpointSlack` `64 -> 16` (`MBUFO_SHARED_PREFIX_MIN` / `MBUFO_SHARED_CHECKPOINT_SLACK` override).
+- **`PrefillChunks` engine coverage**:
+  - `qwen` (`2c57e8a1`): merged cold prefill for chunks >= 512 rows (F16 KV); adds `PrefillMany` for joining at capture frontiers.
+  - `gptoss` (`4532cc31`): `PrefillBatch` with per-session arithmetic identical to `Extend`; adds `prefill_chunks_at_frontier` capability (qwen only).
+  - `nemochonk` / Mistral 5 Nano (`4a89d6f0`): per-lane `Prefill` in one call; first-token logprobs identical.
+  - `llama` (`65d58a6c`): `LlamaSession::PrefillBatch` / `PrefillChunks`; greedy output unchanged.
+  - `gemma4`, `laguna`, `inkling`, `lfm3` (`5b527ba1`, `8a5c41c9`): `PrefillLanesViaPrefill` (`MBUFO_NO_LANE_PREFILL=1` disables); LFM3 extension prefill runs in one pass reading rolling conv state (`3044`-token prompt `8.2 s -> 0.51 s`, identical output).
+- **Catalog correction** (`41b22cbd`): `gpt-oss-20b` certified quant updated to `Q4_K_M` (`UD-Q4_K_XL` does not load).
+
+#### NPU engines & cross-platform foundation
+- **NPU prefix cache & state snapshots** (`482b12ad`): new HIP-free `npu_snapshot.hpp` (`MNPS` v1 + SHA-256 checksum, FP32 `gdn_state` / `gdn_conv` / `lfm_conv_state` / `last_hidden`) and `npu_prefix_cache.{hpp,cpp}` (`mbufo::cache::ResourceLedger` LRU eviction + atomic `.mnps` disk persistence wired to `--cache-disk` / `MBUFO_NPU_CACHE_DIR`). Two-tier caching in `NpuVisionService` (`image_prefix` skips ViT + image prefill; `full_prefix` skips ViT + 100% prefill). `CaptureSnapshot`, `RestoreSnapshot`, `PrefillAppend`, and `ContinuationDeclaration` added to `Qwen3NpuDecoder` and `VlmLanguageModel`.
+- **Shared `sampling` + `json_constraint` + `reasoning.hpp` on `/v1/vision`** (`482b12ad`): wired through `HostLmHeadQ4::Logits()`, `Qwen3NpuDecoder::ComputeLogits()`, `VlmLanguageModel::GenerateWithOptions()`, and `NpuVisionService` while preserving the greedy `Argmax()` fast path. Pads `ConstraintVocabulary` to `vlm_lm->vocab()` (Qwen3.5 tokenizer `248,077` vs LM head `248,320`) and emits `<think>\n</think>\n` opener for JSON-constrained reasoning requests.
+- **Shared adaptive Hadamard+sign KV rotation (`blocked_kv_codec.hpp`)** (`7f82475b`): extracted `KvRotSign` (`0xA5A5F0F3u`), `KvFwht32`, `KvForwardRotate32`, `KvInverseRotate32`, and `KvMaybeRotateBlock` (`mode=2`: `peak/RMS > 3.5`, negated f16 scale flag, zero extra metadata) from `blocked_kv.hip.cpp` so GPU and NPU share one canonical definition.
+- **NPU blocked KV formats & fused AVX-512 attention** (`7f82475b`, `ac97114f`): `npu_snapshot.hpp` supports `f32` (default for exact parity), `q8_blocked`, `q8_rot`, `k8v4`, `k8v4_rot`, `q4_blocked`, and `q4_rot` via `MBUFO_NPU_KV_CACHE_FORMAT`, with `PoolFor` parallel pack/unpack and separate K/V `row_bytes` for `K8V4`. New `npu_blocked_kv_attn.hpp` provides zero-copy `BlockedKvCache` and fused AVX-512 attention (`DecodeHeadBlocked`, `PrefillAppendAttnBlocked`, `DecodeHeadWindowF32`, `PrefillAppendAttnF32`) using pre-rotated Q (`(1/32) * KvForwardRotate32(q)`) and dual V accumulators (zero per-token inverse FWHT). Fused `.xclbin` layers skip redundant runtime `blocked_kv_` writes while retaining compressed `.mnps` snapshots.
+- **NPU engine guide & `gdn_1d` hardware diagnostics** (`25c9b030`, `5d2ddb9a`, `fe4ef1c9`): added `docs/NEW_NPU_ENGINE_GUIDE.md` with GPU<->NPU parity map; fixed duplicate `inline` and `extern "C"` tail in `gdn_1d_op.py`; documented `.55` persistent udev rule `99-amdxdna-no-runtime-pm.rules` and why `MBUFO_NPU_GDN_1DISP` stays OFF (deadlock is inside `hybrid_attn` on `gdn_1d -> hybrid.xclbin` switch).
+- **Unit tests** (`482b12ad`, `7f82475b`): added `tests/core/npu_prefix_cache_test.cpp` covering Q8/K8V4/Q4 + adaptive rotation cosine, `DecodeHeadBlocked` / `PrefillAppendAttnBlocked` parity (`< 1e-4`), zero-copy import/export, `MNPS` integrity/compat rejection, `ResourceLedger` LRU + disk restart persistence, `ContinuationContract`, deterministic seeded sampling, and `JsonConstraint` masking.
+
+### Performance
+
+#### Strix Halo (`gfx1151`, `.55`, greedy)
+- **Muse Glimmer 1.5 prefill: `460 -> ~525-535 tok/s`** (`64a4fd42`, 3.7K & 9K prompts; target 550 not reached):
+  - `DequantRowsF16Tiled` Q4_K kernel decodes scale/min once per 8-element chunk (`157 -> 215 GB/s`, bit-identical).
+  - Reuses F16 activation copy across K/V, attention gate, and FFN up.
+  - `SiluMul` / `SigmoidMul` write F16 GEMM operand directly (bit-identical); vectorized `F32ToF16`.
+- **Muse Glimmer 1.5 DFlash2 decode & concurrency** (`c8a82c09`, `69a19414`, `91ca9b79`, `a11ef71d`, `ad83d560`):
+  - Two-stage draft top-k (`6.3 -> ~1 ms/round`, identical selection) and up to 8 block rows per draft attention launch.
+  - Short prompt (thinking on, DFlash2 both sides): **`148` vs llama.cpp `139 tok/s` (+6%)**; 4.7K prompt `52-54` tied; cold prefill **`520` vs `423 tok/s` (+23%)**.
+  - Joint DFlash2 verify across concurrent sessions (2+ active lanes draft per lane and verify in one target pass, <= 32 rows total): **4 clients x 200 tokens `38.4 -> 51.7 tok/s`** vs llama.cpp `46.8-47.1` (1 client `27.8` vs `29.4`).
+  - Int8 dp4a skinny-row Q4_K GEMV (`gemv_q8_multi.hip`, 2..4 rows) with merged QKV-gate and FFN gate/up launches (`~+5%` 4-client decode; `MBUFO_GLIMMER_Q8_MULTI=0` disables).
+- **Concurrent prefill scaling**:
+  - Glimmer 4 concurrent requests: `242 -> 355-380 tok/s`; short shared prefix `1.9 s -> 0.54 s`; single 184-token request `0.78 s -> 0.21 s`.
+  - Mistral 5 Nano 4 concurrent long prompts: `1351-1440 -> 1679-1829 tok/s` (single-stream parity).
+  - GPT-OSS 4 concurrent ~1K prompts: `2258-2319` vs single `2204-2274 tok/s`.
+  - Qwen merged cold prefill: `2310-2440` vs serial `2203-2348 tok/s`.
+  - Llama 4 short cold prompts: `890-990 -> 1077-1120 tok/s` (`1337-1567` with `LLAMA_PREFILL_CHUNK=2048`).
+  - LFM3 continuation prefill (3044 tokens): **`8.2 s -> 0.51 s`** (bit-identical).
+
+#### Krackan Point (Windows `.102`, NPU prefix cache & fused AVX-512 KV)
+- **Prefix cache + zero-copy `PrefillAppendAttnF32` / direct `kv_` commit** (`chart.png`):
+  - `qwen3.5-2b-npu` (`f32`): cold `20,282 ms` -> `full_prefix` **`4,713 ms`** (prior `5,828 ms`, **-19%**, overall **4.3x**), `image_prefix` **`2,796 ms`** (prior `3,984 ms`, **-30%**), `IDENTICAL`; `json_schema` `1,469 ms` exact `{"A": 28, "B": 83, "C": 15}`; disk hit across restart `6,375 ms`.
+  - `qwen3.5-4b-npu` (`f32`): cold `47,735 ms` -> `full_prefix` **`10,545 ms`** (prior `12,094 ms`, **-13%**, overall **4.5x**), `image_prefix` **`7,087 ms`** (prior `8,500 ms`, **-17%**), `IDENTICAL`.
+- **Adaptive Hadamard+sign rotated KV (`mode=2`) & fused AVX-512 attention**:
+  - Outlier cosine (`peak/RMS >> 3.5`): `q8_blocked` `0.999927` -> `q8_rot` **`0.999994`** (12x less error); `k8v4` V `0.983365` -> `k8v4_rot` **`0.997966`** (8.2x less error, `4.92x` KV ratio); `q4_blocked` `0.984610` -> `q4_rot` **`0.998118`** (`7.11x` KV ratio).
+  - AVX-512 microbench (`d=128`): `seq=4096` `f32` `119.9 us` -> `k8v4_rot` **`62.6 us` (1.91x)**, `q4_rot` **`77.2 us` (1.55x)**; `seq=16384` `f32` `903.4 us` -> `q8_blocked` **`450.8 us` (2.00x)**, `q8_rot` `605.7 us` (1.49x).
+  - `lfm3-vl-2b-npu` (non-fused CPU attention + sliding-window): `f32` `62,917 / 60,676 / 26,325 ms` (`63.77 MiB`) -> **`q8_rot`** `19.44 MiB` (`3.28x`, **`IDENTICAL`** — fixes unrotated `q8_blocked` `DIFF@344`), **`k8v4_rot`** `h1=44,515 ms` (**-27%**), `h2=19,448 ms` (**-26%**), `15.66 MiB` (`4.07x`, **`IDENTICAL`**), **`q4_rot`** `c1=46,491 ms` (**-26%**), `h1=43,852 ms` (**-28%**), `11.89 MiB` (**`5.36x`**, **`IDENTICAL`**).
+
+### Documentation, Benchmarks & CI
+- **Standardized benchmarks** (`47a514e0`, `3a1745ac`, `b00d9519`, `e28419ba`, `62031c72`, `92008584`, `6d03ad31`): consolidated to two standard harnesses (`v2fast_bench` PP ladder to 250K + decode scenarios, and `fairness_probe` TTFT/ITL under prefill); README performance tables ordered newest-to-oldest with Glimmer 1.5 (plain + DFlash2) and Mistral 5 Nano rows across EN / TW / CN.
+- **README & guides** (`4d53fa36`, `8ecd12ca`, `9e5d2210`, `163b58fb`, `ac97114f`): aligned `§1`–`§4` links across EN / TW / CN, split NPU multimodal LLM from pure VLM rows, documented NPU LLM/VLM KV quantization support in all three READMEs, added GPU `§2.10` interface map, and clarified `IWeightSource` is NPU-only.
+- **CI & link fixes** (`c588bf0b`, `f7c4435e`): fixed 5 broken doc links (`check-docs.py` **PASSED: 159 files / 853+ links**), added `pkgsSys.libsndfile` to `staticAnalysisCheck` and `mkTestCheck` in `flake.nix`, and decoupled `formatCheck` from `prCheck` (kept as explicit `.#checks.<sys>.format`) until the deferred repo-wide formatting pass lands after concurrent engine branches merge.
+
+### Known limitations & notes
+- **Concurrent Glimmer DFlash2**: 2 of 4 test prompts are byte-identical to single-stream; the other 2 drift after ~500 chars due to different row counts in the batched verify pass.
+- **NPU `MBUFO_NPU_GDN_1DISP`**: remains **OFF** (passing with `MBUFO_NPU_NO_HYBRID=1`, but regresses warm latency `+39–56%` without `hybrid.xclbin`).
+- **NPU fused `.xclbin` device KV**: runtime `q4`/`k8v4` compressed KV currently applies to non-fused CPU-attention models (e.g., `LFM3-VL-2B`) and `.mnps` snapshots; in-kernel `.xclbin` device KV BO compression remains future kernel geometry work.
+- **Formatting check**: `nix build .#checks.x86_64-linux.format` remains available as an explicit target; the repo-wide 577-file `clang-format` sweep is deferred until concurrent engine branches merge.
+- **Glimmer prefill experiments not adopted**: alternate WMMA tile shapes (`128x128`, `128x256`, K-step 64, min 2 blocks/CU), mid-step LDS stores, fusing F32->F16 into GEMM B load, dual-stream dequant overlap, and 4096/8192 prefill chunks (all slower or flat vs the `256x128` tile at ~36 TFLOPS; see `docs/models/muse-glimmer-1.5/BENCHMARKS.md`).
 
 ## v1.2.0 (2026-12-21) - Mistral 5 Nano and Glimmer 1.5 engines, MTP/DFlash2 speculative decoding
 
