@@ -2909,10 +2909,10 @@ void TestResponseSamplingDefaults() {
         assert(call.chat.reasoning.enabled == thinking);
         assert(call.chat.response_format);
         assert(call.sampling.temperature == (qwen_off ? 0.7F : 1.0F));
-        assert(call.sampling.top_p == (qwen_off ? 0.8F : 0.95F));
+        assert(call.sampling.top_p == 0.95F);
         assert(call.sampling.presence_penalty == (qwen_off ? 1.5F : 0.0F));
         assert(call.sampling.top_k ==
-               (model == TextModelPreset::kQwen38 ? 20 : 0));
+               (model == TextModelPreset::kQwen38 ? (qwen_off ? 40 : 20) : 0));
         // Explicit CLI values survive reasoning changes and SDK nulls.
         server.backend->defaults.sampling.temperature = 0.25F;
         server.backend->defaults.sampling.top_k = 0;
@@ -2921,7 +2921,7 @@ void TestResponseSamplingDefaults() {
         ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
         call = server.backend->LastCall();
         assert(call.sampling.temperature == 0.25F && call.sampling.top_k == 0);
-        assert(call.sampling.top_p == (qwen_off ? 0.8F : 0.95F));
+        assert(call.sampling.top_p == 0.95F);
         // Per-request zero overrides both CLI and model values, also streamed.
         body["temperature"] = 0;
         body["presence_penalty"] = 0;

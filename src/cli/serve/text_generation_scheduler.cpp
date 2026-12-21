@@ -2196,6 +2196,10 @@ struct TextGenerationScheduler::Impl {
         incremental_prefill_supported
             ? prefill_policy.decode_active_tokens
             : prefill_req->runner_request.prompt_tokens();
+    if (!incremental_prefill_supported) {
+      prefill_req->result.prefill_fallback_reason =
+          "incremental_prefill_unavailable";
+    }
     prefill_req->phase.store(TextRequestPhase::kPrefilling,
                              std::memory_order_release);
     const auto start = Clock::now();

@@ -1592,7 +1592,7 @@ void TestModelSamplingDefaults() {
              config.top_k == 20 && config.presence_penalty == 0.0F,
          "Qwen defaults follow thinking-on template");
   config = send(R"(,"chat_template_kwargs":{"enable_thinking":false})");
-  Expect(config.temperature == 0.7F && config.top_p == 0.8F &&
+  Expect(config.temperature == 0.7F && config.top_p == 0.95F &&
              config.presence_penalty == 1.5F,
          "Request thinking-off selects its model preset");
   backend.reasoning_defaults_value.enabled = false;
@@ -1608,7 +1608,7 @@ void TestModelSamplingDefaults() {
   backend.defaults.supplied.top_k = true;
   config = send("");
   Expect(config.temperature == 0.2F && config.top_k == 0 &&
-             config.top_p == 0.8F && config.presence_penalty == 1.5F,
+             config.top_p == 0.95F && config.presence_penalty == 1.5F,
          "Partial server override preserves other model defaults");
   config = send(R"(,"temperature":0,"presence_penalty":0,"top_k":40)");
   Expect(config.temperature == 0.0F && config.presence_penalty == 0.0F &&

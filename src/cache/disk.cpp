@@ -1213,7 +1213,7 @@ struct DiskStore::Impl {
         return false;
       IoError("stat cache removal");
     }
-    if (!info.regular)
+    if (!info.regular || info.links != 1)
       return false;
     if (&directory == &chunks || &directory == &private_files)
       if (auto id = ParseName(name))

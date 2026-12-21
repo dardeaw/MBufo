@@ -256,8 +256,8 @@ std::array<std::uint64_t, 4> RetentionPolicy::PressureOrder(
                                 e.purpose == RetentionPurpose::kBranchPoint));
   const auto depth =
       std::numeric_limits<std::uint64_t>::max() - e.checkpoint->Boundary();
-  if (work_protected)
-    return {4, fork ? 2U : covered ? 0U : 1U, recency, depth};
+  if (work_protected && (fork || !covered))
+    return {4, fork ? 2U : 1U, recency, depth};
   if (reused && !cheap)
     return {3, fork ? 2U : covered ? 0U : 1U, recency, depth};
   return {2, recency, shared ? 2U : covered ? 0U : 1U, depth};
