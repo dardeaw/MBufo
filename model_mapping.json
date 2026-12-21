@@ -832,7 +832,7 @@
    "status": "production",
    "default_subdir": "gpt-oss-20b",
    "certified_quants": [
-    "MXFP4"
+    "Q4_K_M"
    ]
   },
   {
