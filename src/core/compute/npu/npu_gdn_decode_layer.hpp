@@ -424,6 +424,12 @@ class FusedGdnDecodeLayerOp final : public IDecodeLayerOp {
     return true;
   }
 
+  /// Forces the next 1-dispatch step (if enabled) to re-upload host GDN
+  /// conv/recurrent state after a snapshot restore or sequence reset.
+  void InvalidateDeviceState() noexcept {
+    last_decode_pos_ = static_cast<std::size_t>(-10);
+  }
+
   [[nodiscard]] bool Step(std::span<float> hidden_io,
                           const DecodeStepContext& ctx,
                           std::string* error) override {

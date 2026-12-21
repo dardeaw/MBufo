@@ -51,9 +51,11 @@ never bolt them on beside them.
 - **Production switches stay honest**: Keep proven optimizations on by default.
   Temporary `MBUFO_*` A/B probes must be removed before shipping unless
   explicitly retained as a documented operator policy flag (such as
-  `MBUFO_NPU_Q4_HEAD=1` fast mode or `MBUFO_NPU_REQUIRE_FUSED=1` gate). Do
-  **not** enable `MBUFO_NPU_GDN_1DISP=1` until the `gdn_1d` `.xclbin` files are
-  re-exported from the fixed `gdn_1d_design.py`.
+  `MBUFO_NPU_Q4_HEAD=1` fast mode or `MBUFO_NPU_REQUIRE_FUSED=1` gate). Keep
+  `MBUFO_NPU_GDN_1DISP` **OFF**: `gdn_1d` itself passes when paired with
+  `MBUFO_NPU_NO_HYBRID=1`, but switching away from `hybrid.xclbin` regresses
+  warm latency by +39–56% (and pairing `gdn_1d` with `hybrid.xclbin` deadlocks
+  at `L3` `hybrid_attn` polling `col=7, row=0, reg=0x1d22c`).
 - **Never touch production `:8741` while developing**: Test on an isolated free
   port with your own PID and stop only what you started (`:8742` is MCP on the
   dev box). Verify `/health` on `:8741` before and after.
@@ -75,8 +77,9 @@ explicit gaps so future engine work can systematically close parity gaps.
 | Attention contract | `AttentionCapable` (`attention_contract.hpp`), `blocked_kv.hpp`, split-K | `NpuFlashAttention` (`npu_flash_attention.hpp`), `NpuQuantGemmEngine::FlashAttentionD64`, `FusedDecodeLayerOp` | **Partial**: No `AttentionCapable`-style declarative contract validator yet; `head_dim` padding vs native export is verified per-kernel (`d=64`, `d=128`). |
 | MoE contract | `MoeCapable` (`moe_contract.hpp`), `RowDot<F>` | N/A (current NPU lineup is dense, hybrid GDN+attn, encoder/decoder, or DiT) | **N/A** until an MoE NPU engine is added. |
 | Quantization traits | `core/quant/quant_traits.hpp`, `QUANT_FORMATS.md` | `NpuQuantMode` (`kBf16`, `kQ8Bfp16`, `kQ4Q4nx` in `npu_quant_gemm.hpp`), plus host `HostLmHead` (Q8) / `HostLmHeadQ4` (Q4 `G=64` VNNI) / `HostQ8Mat` | **Partial**: Formats are verified per model; Q4 is banned on accuracy-sensitive paths (ASR cos `0.968`, TTS cos `0.981`, FLUX cos `0.853`, Z-Image cos `0.975`). |
-| KV cache layout | `f16` / `q8` / `k8v4` / `k4v8` / `q4` (`kv_defaults.hpp`), blocked Q8 | Host `kv::GqaKvCache` synced via `SyncKvFromHost()` into fused decode layer device KV BO (bounded by `max_seq`) | **Partial**: No `k8v4`/`k4v8` quantized KV on NPU; sliding-window models require `attn_min_k == 0` guard in `qwen3_decoder_npu.hpp`. |
-| Continuation / snapshots | `continuation_contract.hpp`, `SnapshotCapable`, `ISnapshotCapable`, `cache::Adapter`, persistent disk cache | Encoder / prompt / speaker-embedding caches inside individual runners; no generic `ISnapshotCapable` or disk prompt cache | **Gap**: Multi-turn KV / recurrent state snapshot & disk persistence are not yet unified across NPU engines. |
+| KV cache layout | `f16` / `q8` / `k8v4` / `k4v8` / `q4` (`kv_defaults.hpp`), blocked Q8, adaptive Hadamard+sign rotation (`KvMaybeRotateBlock`) | Host `kv::GqaKvCache` synced via `SyncKvFromHost()` into fused decode layer device KV BO (bounded by `max_seq`); **canonical shared `blocked_kv_codec.hpp`** (`KvCodecQ8`, `KvCodecQ4`, `KvForwardRotate32`, `KvInverseRotate32`, `KvMaybeRotateBlock` `mode=2` `peak/RMS > 3.5`) powers `q8_blocked` / `q8_rot` / `k8v4` / `k8v4_rot` / `q4_blocked` / `q4_rot` snapshots **and** runtime fused AVX-512 CPU attention (`npu_blocked_kv_attn.hpp`: pre-rotated Q + dual-acc V, zero per-token inverse FWHT) on non-fused / sliding-window layers | **Aligned (codec + CPU runtime)**; `f32` default for 100% exact parity, `q8_rot`/`k8v4_rot`/`q4_rot` opt-in via `MBUFO_NPU_KV_CACHE_FORMAT`. In-kernel `.xclbin` `q4`/`k8v4` device KV BO remains future `.xclbin` geometry work. |
+| Continuation / snapshots | `continuation_contract.hpp`, `SnapshotCapable`, `ISnapshotCapable`, `cache::Adapter`, persistent disk cache | `Qwen3NpuSnapshot` (`npu_snapshot.hpp`, `MNPS` v1 + SHA-256), `NpuPrefixCache` (`npu_prefix_cache.{hpp,cpp}`, `cache::ResourceLedger` LRU + atomic `.mnps` disk persistence wired to `--cache-disk` / `MBUFO_NPU_CACHE_DIR`), `CaptureSnapshot` / `RestoreSnapshot` / `PrefillAppend` / `Continuation()` on `Qwen3NpuDecoder` & `VlmLanguageModel`, 2-tier cache (`image_prefix`, `full_prefix`) in `NpuVisionService` | **Aligned (VLM / multimodal LLM)**: Verified 100% `IDENTICAL` cold-vs-hit parity across `qwen3.5-2b-npu`, `qwen3.5-4b-npu`, and `lfm3-vl-2b-npu` (`f32` default), plus disk cache hit across server restart. ASR/TTS/DiT still use modality-specific caches. |
+| Sampling / JSON / reasoning | `src/core/sampling.hpp`, `src/core/json_constraint.hpp`, `src/core/reasoning.hpp` | `HostLmHeadQ4::Logits()`, `Qwen3NpuDecoder::ComputeLogits()`, `VlmLanguageModel::GenerateWithOptions()` / `DecodeFromHidden()`, `NpuVisionService`, and `/v1/vision` HTTP handler reuse shared `SamplerState`, `ConstraintVocabulary` (padded to `vlm_lm->vocab()`), and `reasoning.hpp` (`<think>\n</think>\n` opener for JSON-constrained Qwen3.5/LFM3), keeping greedy `Argmax()` fast-path intact | **Aligned (VLM / multimodal LLM)**: Deterministic seeded sampling and strict `json_schema` verified live on `.102`. |
 | Speculative decoding | `IDraftBackend`, `IDraftBackendSnapshot`, `ISpeculativeTargetExecutor`, `DraftBackendRegistry` | None yet | **Gap**: Candidate future work once target decode stability & bandwidth headroom are profiled. |
 | Serving runner & batching | `HipTextModelRunner`, `TextRunnerCapabilities`, `DecodeBatch`, `PrefillChunks`, mixed prefill+decode | `NpuVisionService`, `QAsrNpuRunner`, `QTtsNpuRunner`, `mbufo serve whisper\|d3`, serialized via `NpuAdmissionQueue` / `NpuScheduler` (`npu_admission.hpp`, `npu_lane.hpp`, `npu_scheduler.hpp`) | **Intentional divergence**: XDNA2 executes serialized 1-at-a-time per device (`NpuDeviceLock` + admission queue). No cross-request mixed batching yet. |
 | Device execution & chaining | HIP streams, graph capture, async queues | `HrxSession` (`npu_device_hrx.hpp`): `LoadIronKernel`, `RunKernelSync`, `RunKernelChain`, `SetDeferred` / `FlushPending` | **Hardware-bound**: Must stay `<= 6` BO bindings per submission for Windows HRX MCDM. |
@@ -149,6 +152,9 @@ state for **each row below** either `native` (with test/benchmark evidence) or
 | `npu_host_lm_head.hpp` | `src/core/compute/npu/npu_host_lm_head.hpp` | Shared CPU LM head & small-matrix helpers: `HostLmHead` (Q8, `Argmax(x, limit)`), `HostLmHeadQ4` (Q4 `G=64` VNNI, `MBUFO_NPU_Q4_HEAD=1`), `HostQ8Mat` (small CPU decoders). |
 | `npu_host_threads.hpp` | `src/core/compute/npu/npu_host_threads.hpp` | `PoolFor` parallel loop dispatcher. Always use instead of `#pragma omp`. |
 | `npu_host_{norm,act,conv1d,conv2d,adaln,math,attention}.hpp` | `src/core/compute/npu/` | Shared host norms (incl. fused `ResidLayerNorm`), activations, convolutions, AdaLN, math, and reference attention. |
+| `npu_snapshot.hpp` | `src/core/compute/npu/npu_snapshot.hpp` | HIP-free `Qwen3NpuSnapshot` (`MNPS` v1 + SHA-256) and `SnapshotKvFormat` (`kF32` exact default; `kQ8Blocked`, `kQ8RotBlocked`, `kK8V4Blocked`, `kK8V4RotBlocked`, `kQ4Blocked`, `kQ4RotBlocked` reusing `src/core/compute/attention/blocked_kv_codec.hpp` with adaptive `mode=2` rotation & negated f16 scale flag; `PoolFor` parallel pack/unpack). Recurrent (`gdn_state`, `gdn_conv`) and `lfm_conv_state` stay FP32. |
+| `npu_blocked_kv_attn.hpp` | `src/core/compute/npu/npu_blocked_kv_attn.hpp` | HIP-free `BlockedKvCache` (zero-copy snapshot import/export) and fused AVX-512 attention (`DecodeHeadBlocked`, `PrefillAppendAttnBlocked`, `DecodeHeadWindowF32`, `PrefillAppendAttnF32`). Pre-rotates Q once per head (`(1/32) * KvForwardRotate32(q)`) and uses dual V accumulators so `KvInverseRotate32` runs once per 32-element output block (zero per-token FWHT). |
+| `npu_prefix_cache.{hpp,cpp}` | `src/core/compute/npu/npu_prefix_cache.{hpp,cpp}` | HIP-free prefix cache backed by `mbufo::cache::ResourceLedger` (RAM budget + LRU eviction) and optional atomic `.mnps` disk persistence (`--cache-disk` / `MBUFO_NPU_CACHE_DIR`). |
 | `npu_vision_bundle_gen.hpp` | `src/core/compute/npu/npu_vision_bundle_gen.hpp` | Generated kernel bundle table; do not hand-edit generated entries. |
 
 New shared NPU helpers or contracts must be added to this section in the same
@@ -244,16 +250,23 @@ exact command.
   `power/control=auto` (`autosuspend_delay_ms=5000`). Previous wedge root cause
   in `journalctl -b -1` was `amdxdna_pm_resume` -> `aie2_hw_start: Allocate async
   events failed, ret -12` -> `Oops: aie2_hwctx_resume_cb`. Never try to kill
-  `D`-state tasks or mask `/dev/accel/accel0` in production; a persistent udev
-  rule setting `ATTR{power/control}="on"` is the recommended mitigation.
+  `D`-state tasks or mask `/dev/accel/accel0` in production; persistent udev
+  rule `/etc/udev/rules.d/99-amdxdna-no-runtime-pm.rules` locks
+  `ATTR{power/control}="on"` (installed on `.55`).
 - **`.55` hardware watchdog**: `/etc/systemd/system.conf.d/watchdog.conf` must
   use **`RuntimeWatchdogSec=60s`** / **`RebootWatchdogSec=10min`** (not
   `USec`, which systemd ignores), paired with
   `/etc/sysctl.d/99-mbufo-watchdog.conf` (`kernel.panic=10`,
   `softlockup_panic=1`, `hardlockup_panic=1`, `hung_task_panic=1`).
-- **`gdn_1d` (`MBUFO_NPU_GDN_1DISP`)**: Leave **OFF** until
-  `qwen35_{2b,4b}_gdn_1d.xclbin` are re-exported on `.55` with the `wait=True`
-  fix in `gdn_1d_design.py`.
+- **`gdn_1d` (`MBUFO_NPU_GDN_1DISP`)**: Keep **OFF**. After rebuilding on `.55`
+  with `wait=True` (`sync 400→404` 2B / `576→580` 4B), `gdn_1d` passes all 18
+  GDN layers (`L0..L22`) when paired with `MBUFO_NPU_NO_HYBRID=1`, proving the
+  `0x1aa` / `0x2ca` deadlock is inside `qwen35_{2b,4b}_hybrid_attn`
+  (`col=7, row=0, reg=0x1d22c`) on `gdn_1d.xclbin -> hybrid.xclbin` switch.
+  However, disabling `hybrid.xclbin` loses zero-switch pipelining (`2B` warm
+  `12.67` vs `8.10 s`; `4B` `17.15` vs `12.30 s`), so 2-dispatch
+  `hybrid.xclbin` remains the production default until `gdn_1d` is merged into
+  `hybrid.xclbin`.
 - **`MBUFO_NPU_Q4_HEAD=1` policy**: Keep `Q8` as default (higher logit cosine);
   expose `MBUFO_NPU_Q4_HEAD=1` as opt-in fast mode (beats `FLM v1.0.16` on
   `qwen3.5-2b-npu` `39.73` vs `28.36` and `qwen3.5-4b-npu` `17.39` vs `17.24`).
@@ -266,3 +279,62 @@ exact command.
   `defer_win` to `all_fused` and guards `fast_host && !append_kv` with
   `attn_min_k == 0` so `lfm3-vl-2b-npu`, `InternVL2.5`, and `GOT-OCR2` stay
   corruption-free.
+- **Prefix cache / snapshot KV format & `.102` verification (`2026-12-21`)**:
+  - `MBUFO_NPU_KV_CACHE_FORMAT` defaults to **`f32`** (100% `IDENTICAL`
+    cold-vs-hit parity across `qwen3.5-2b-npu`, `qwen3.5-4b-npu` GDN hybrid,
+    and `lfm3-vl-2b-npu` sliding-window + short-conv).
+  - Opt-in **`MBUFO_NPU_KV_CACHE_FORMAT=q8`** (or `q8_blocked`) reuses
+    `blocked_kv::KvCodecQ8` (`cos_k=0.999986`, `cos_v=0.999986`, **`3.76×`**
+    smaller KV; `.mnps` on disk: `2B` `~31.4–32.0 MiB`, `4B` `~82.2–83.7 MiB`,
+    `LFM3` `~6.3–6.8 MiB`). Exact on `2B`; minor 1-word phrasing drift inside
+    greedy `<think>` on `4B` (char `326`) and `LFM3` (char `344`) with identical
+    extracted values.
+  - Verified `.102` Krackan timings (`chart.png`, `q8_blocked` run):
+    - `qwen3.5-2b-npu`: cold(nc) `20,282 ms` -> `full_prefix` hit `5,828 ms`
+      (`vis=0, rst=4.4, pf=0`) -> `image_prefix` hit `3,984 ms` (vs Q2 cold
+      `10,391 ms`, **2.6× faster**); `json_schema` `1,469 ms` exact
+      `{"A": 28, "B": 83, "C": 15}`; seeded sampling deterministic
+      (`1,750 / 1,781 ms`); disk cache hit across restart `6,375 ms`
+      (`vis=0, rst=4.0, pf=0`).
+    - `qwen3.5-4b-npu`: cold(nc) `47,735 ms` -> `full_prefix` hit `12,094 ms`
+      (`vis=0, rst=11.0, pf=0`) -> `image_prefix` hit `8,500 ms`
+      (`vis=0, rst=8.3, pf=1,032`).
+    - `lfm3-vl-2b-npu`: cold(nc) `66,812 ms` -> `full_prefix` hit `55,515 ms`
+      (`vis=0, rst=1.8, pf=0`) -> `image_prefix` hit `1,547 ms`
+      (`vis=0, rst=1.7, pf=440`, clean UTF-8).
+  - **Tokenizer vs LM-head vocab trap**: Qwen3.5 `tokenizer.json` reports
+    `248,077` tokens while LM head logits are padded to `248,320`; always pad
+    `ConstraintVocabulary` to `vlm_lm->vocab()` with empty/non-stop pieces.
+- **Adaptive Hadamard+sign rotated KV & fused AVX-512 attention (`.102`, `2026-12-21`)**:
+  - `KvRotSign` (`0xA5A5F0F3u`), `KvFwht32`, `KvForwardRotate32`,
+    `KvInverseRotate32`, and `KvMaybeRotateBlock` (`mode=2`: `peak/RMS > 3.5`)
+    now live once in `src/core/compute/attention/blocked_kv_codec.hpp` and are
+    shared by GPU `blocked_kv.hip.cpp` and NPU `npu_snapshot.hpp` /
+    `npu_blocked_kv_attn.hpp`.
+  - Unit test outlier cosine (`peak/RMS >> 3.5`): `q8_blocked` `0.999927` ->
+    `q8_rot` **`0.999994`** (12× less error); `k8v4` V `0.983365` -> `k8v4_rot`
+    **`0.997966`** (8.2× less error, `4.92×` KV ratio); `q4_blocked` `0.984610`
+    -> `q4_rot` **`0.998118`** (`7.11×` KV ratio).
+  - AVX-512 microbench (`d=128`, `npu_prefix_cache_test`):
+    - `seq=4096`: `f32` `119.9 us/head` | `k8v4_rot` **`62.6 us` (`1.91×`)** |
+      `q4_rot` **`77.2 us` (`1.55×`)**.
+    - `seq=16384`: `f32` `903.4 us/head` | `q8_blocked` **`450.8 us` (`2.00×`)**
+      | `q8_rot` `605.7 us` (`1.49×`) | `k8v4_rot` `672.0 us` (`1.34×`) |
+      `q4_rot` `711.0 us` (`1.27×`).
+  - End-to-end `.102` (`chart.png`, after zero-copy `PrefillAppendAttnF32` /
+    direct `kv_` commit / fused `DecodeHeadBlocked`):
+    - `qwen3.5-2b-npu`: `f32` `c1=12,686 / h1=4,713 / h2=2,796 ms`
+      (`137.18 MiB`, `IDENTICAL`) | `q8_rot` `93.05 MiB` `IDENTICAL` |
+      `k8v4_rot` `89.29 MiB` `IDENTICAL` | `q4_rot` `h1=4,602 / h2=2,771 ms`
+      (`85.54 MiB`, `DIFF@310` trailing period).
+    - `qwen3.5-4b-npu`: `f32` `c1=24,191 / h1=10,545 / h2=7,087 ms`
+      (`361.28 MiB`, `IDENTICAL`) | `q8_rot` `243.60 MiB` (`DIFF@111`) |
+      `k8v4_rot` `233.58 MiB` (`DIFF@111`) | `q4_rot`
+      `h1=9,467 / h2=5,996 ms` (`223.57 MiB`, `IDENTICAL`).
+    - `lfm3-vl-2b-npu` (non-fused CPU attention + sliding-window):
+      `f32` `c1=62,917 / h1=60,676 / h2=26,325 ms` (`63.77 MiB`, `IDENTICAL`) |
+      `q8_rot` `19.44 MiB` (`3.28×`, **`IDENTICAL`** — rotation fixed unrotated
+      `q8_blocked` `DIFF@344`) | `k8v4_rot` `h1=44,515 / h2=19,448 ms`
+      (`15.66 MiB`, `4.07×`, **`IDENTICAL`**) | `q4_rot`
+      **`c1=46,491 / h1=43,852 / h2=21,979 ms`** (`11.89 MiB`, **`5.36×`**,
+      **`IDENTICAL`**).

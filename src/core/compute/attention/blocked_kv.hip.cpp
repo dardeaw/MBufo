@@ -125,50 +125,11 @@ __device__ float BlockMax(float v, float* shared) {
 // scale is too coarse for post-RoPE K, where outliers collapse the small dims
 // to zero). q/gate are unchanged.
 // --- K4 Hadamard+sign rotation (MBUFO_KV_Q4_ROT) ---------------------------
-// Forward (quantize side): y = H32 * D * x per 32-element K block, D = fixed
-// sign mask. Inverse (read side): x = D * H32 * y / 32. H32 is the
-// unnormalized Sylvester Hadamard (its own inverse up to the factor 32).
-// A rotated block is flagged by negating its stored f16 scale: scales are
-// always positive otherwise, so every reader stays backward compatible and
-// the flag travels with the cache bytes.
-__device__ __forceinline__ float KvRotSign(std::uint32_t i) noexcept {
-  return ((0xA5A5F0F3u >> (i & 31u)) & 1u) != 0u ? -1.0f : 1.0f;
-}
-
-__device__ __forceinline__ void KvFwht32(float* v) noexcept {
-#pragma unroll
-  for (std::uint32_t len = 1; len < 32; len <<= 1) {
-#pragma unroll
-    for (std::uint32_t i = 0; i < 32; i += 2 * len) {
-#pragma unroll
-      for (std::uint32_t j = 0; j < len; ++j) {
-        const float u = v[i + j];
-        const float w = v[i + j + len];
-        v[i + j] = u + w;
-        v[i + j + len] = u - w;
-      }
-    }
-  }
-}
-
-// Decide (mode 1 = always, 2 = adaptive peak/RMS > 3.5) and rotate in place.
-// Returns true when the block was rotated (caller negates the stored scale).
-__device__ __forceinline__ bool KvMaybeRotateBlock(float* v, std::uint32_t n,
-                                                   float amax, float sumsq,
-                                                   int mode) noexcept {
-  if (mode == 0 || n != 32 || amax == 0.0f)
-    return false;
-  if (mode == 2) {
-    const float rms = sqrtf(sumsq / 32.0f);
-    if (!(rms > 0.0f) || amax / rms <= 3.5f)
-      return false;
-  }
-#pragma unroll
-  for (std::uint32_t k = 0; k < 32; ++k)
-    v[k] *= KvRotSign(k);
-  KvFwht32(v);
-  return true;
-}
+// Canonical definitions live in blocked_kv_codec.hpp so GPU and NPU share
+// one implementation (sign mask 0xA5A5F0F3u, H32, negated f16 scale flag).
+using blocked_kv::KvFwht32;
+using blocked_kv::KvMaybeRotateBlock;
+using blocked_kv::KvRotSign;
 
 // Inverse rotation where lane == element index within the block (warp-wide).
 __device__ __forceinline__ float KvInverseRotateWarp(

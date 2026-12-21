@@ -47,6 +47,7 @@
 #include "src/cli/serve/kv_defaults.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/model_admin_api.hpp"
+#include "src/cli/serve/npu_vision_service.hpp"
 #include "src/cli/serve/model_registry.hpp"
 #include "src/cli/serve/npu_serve_wire.hpp"
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
@@ -2255,6 +2256,11 @@ int RunServe(std::span<const char* const> args) {
       }
     }
 
+    // Wire optional --cache-disk into the NPU prefix snapshot cache as well.
+    if (!cache_disk_directory.empty()) {
+      server::GlobalNpuVisionService().SetPrefixCacheDiskDir(
+          (cache_disk_directory / "npu-prefix").string(), cache_disk_bytes);
+    }
     // Loader/probe for the admin service. The registry path below is
     // unconditional for serve llm (there is no single-model mode), so
     // this is built once here and shared by every llm server shape.

@@ -2896,10 +2896,36 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       return Err(400, "Bad Request", lerr.c_str(), "invalid_request_error", "invalid_image");
     std::string reply, used, rerr;
     std::size_t p_tok = 0, c_tok = 0;
-    const std::size_t max_tok = body.member_size("max_tokens", 512);
-    if (!GlobalNpuVisionService().RunVisionChat(body.member_str("model"), img_bytes,
-                                                body.member_str("prompt"), max_tok,
-                                                &used, &reply, &p_tok, &c_tok, &rerr)) {
+    NpuVisionRequestOptions vopt;
+    vopt.max_tokens = body.member_size("max_tokens", 512);
+    if (const auto* cv = body.find("cache"); cv && cv->is_bool())
+      vopt.use_cache = cv->as_bool(true);
+    if (const auto* v = body.find("temperature"); v && v->is_number())
+      vopt.sampling.temperature = static_cast<float>(v->as_double());
+    if (const auto* v = body.find("top_k"); v && v->is_number())
+      vopt.sampling.top_k = static_cast<std::int32_t>(v->as_double());
+    if (const auto* v = body.find("top_p"); v && v->is_number())
+      vopt.sampling.top_p = static_cast<float>(v->as_double());
+    if (const auto* v = body.find("min_p"); v && v->is_number())
+      vopt.sampling.min_p = static_cast<float>(v->as_double());
+    if (const auto* v = body.find("min_keep"); v && v->is_number())
+      vopt.sampling.min_keep = static_cast<std::size_t>(v->as_size());
+    if (const auto* v = body.find("seed"); v && v->is_number())
+      vopt.sampling.seed = static_cast<std::int64_t>(v->as_double());
+    if (const auto* v = body.find("repeat_penalty"); v && v->is_number())
+      vopt.sampling.repeat_penalty = static_cast<float>(v->as_double());
+    if (const auto* v = body.find("repeat_last_n"); v && v->is_number())
+      vopt.sampling.repeat_last_n = static_cast<std::size_t>(v->as_size());
+    if (const auto* v = body.find("frequency_penalty"); v && v->is_number())
+      vopt.sampling.frequency_penalty = static_cast<float>(v->as_double());
+    if (const auto* v = body.find("presence_penalty"); v && v->is_number())
+      vopt.sampling.presence_penalty = static_cast<float>(v->as_double());
+    if (const auto* rf = body.find("response_format"); rf && rf->is_object())
+      vopt.response_format = *rf;
+    NpuVisionTelemetry tel;
+    if (!GlobalNpuVisionService().RunVisionChatWithOptions(
+            body.member_str("model"), img_bytes, body.member_str("prompt"),
+            vopt, &used, &reply, &p_tok, &c_tok, &tel, &rerr)) {
       return Err(503, "Service Unavailable", rerr.c_str(), "server_error", "vision_unavailable");
     }
     json::Value out = json::Value::object();
@@ -2910,6 +2936,19 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     usage["completion_tokens"] = static_cast<std::uint64_t>(c_tok);
     usage["total_tokens"] = static_cast<std::uint64_t>(p_tok + c_tok);
     out["usage"] = std::move(usage);
+    json::Value cache_info = json::Value::object();
+    cache_info["hit"] = tel.cache_hit;
+    cache_info["kind"] = tel.cache_kind;
+    cache_info["cached_prefix_tokens"] = static_cast<std::uint64_t>(tel.cached_prefix_tokens);
+    cache_info["kv_format"] = tel.kv_format;
+    out["cache"] = std::move(cache_info);
+    json::Value timings = json::Value::object();
+    timings["vision_ms"] = tel.vision_ms;
+    timings["cache_restore_ms"] = tel.cache_restore_ms;
+    timings["prefill_ms"] = tel.prefill_ms;
+    timings["decode_ms"] = tel.decode_ms;
+    timings["npu_ms"] = tel.npu_ms;
+    out["timings"] = std::move(timings);
     return Ok(out);
   }
   if (req.method == "POST" && req.path == "/v1/embeddings") {

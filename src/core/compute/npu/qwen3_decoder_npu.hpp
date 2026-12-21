@@ -33,6 +33,9 @@
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_decode_layer.hpp"
 #include "src/core/compute/npu/npu_lm_head.hpp"
+#include "src/core/compute/npu/npu_snapshot.hpp"
+#include "src/core/compute/npu/npu_blocked_kv_attn.hpp"
+#include "src/core/engine/continuation_contract.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
 namespace mbufo::core::npu {
@@ -740,6 +743,33 @@ public:
     return n;
   }
 
+  /// Enables/disables the runtime compressed blocked-KV cache for non-fused
+  /// CPU attention layers (`q8_blocked`, `q8_rot`, `k8v4`, `k8v4_rot`,
+  /// `q4_blocked`, `q4_rot`). Fused `.xclbin` decode layers keep device KV BOs
+  /// synced from FP32 `kv_`, so we skip maintaining a duplicate runtime
+  /// blocked cache there (snapshots still compress with the requested format).
+  void SetRuntimeKvFormat(SnapshotKvFormat fmt) {
+    const SnapshotKvFormat eff =
+        FusedLayerCount() > 0u ? SnapshotKvFormat::kF32 : fmt;
+    if (blocked_kv_.format() == eff &&
+        (eff == SnapshotKvFormat::kF32 || blocked_kv_.active())) {
+      return;
+    }
+    blocked_kv_.Reset(eff, cfg_.layers, cfg_.n_kv_heads, cfg_.head_dim,
+                      cfg_.max_seq);
+    if (blocked_kv_.active() && kv_.filled() > 0u) {
+      const std::size_t filled = kv_.filled();
+      for (std::size_t li = 0u; li < cfg_.layers; ++li) {
+        blocked_kv_.WriteRows(li, 0u, kv_.K(li), kv_.V(li), filled);
+      }
+      blocked_kv_.SetFilled(filled);
+    }
+  }
+
+  [[nodiscard]] SnapshotKvFormat runtime_kv_format() const noexcept {
+    return blocked_kv_.active() ? blocked_kv_.format() : SnapshotKvFormat::kF32;
+  }
+
   /// Prefill `T` hidden rows [T, hidden]; fills KV cache, sets pos=T,
   /// returns final-layer hidden of the last row.
   [[nodiscard]] bool Prefill(std::span<const float> hidden_rows, std::size_t T,
@@ -759,6 +789,7 @@ public:
     std::vector<float> h(hidden_rows.begin(),
                          hidden_rows.begin() + T * cfg_.hidden);
     kv_.Clear();  // a prefill restarts the sequence at position 0
+    blocked_kv_.Clear();
     std::fill(gdn_state_.begin(), gdn_state_.end(), 0.0F);
     std::fill(gdn_conv_.begin(), gdn_conv_.end(), 0.0F);
     std::fill(lfm_conv_state_.begin(), lfm_conv_state_.end(), 0.0F);
@@ -772,6 +803,132 @@ public:
     pos_ = T;
     last_hidden->assign(h.end() - cfg_.hidden, h.end());
     return true;
+  }
+
+  /// Incremental prefill appending `T_new` hidden rows at current `pos()`.
+  /// Preserves existing KV cache rows `[0, pos_)`, GDN recurrent/conv states,
+  /// and LFM3 short-conv rolling state. Syncs all fused decode layers' device
+  /// KV BOs to `[0, pos_ + T_new)`.
+  [[nodiscard]] bool PrefillAppend(std::span<const float> hidden_rows,
+                                   std::size_t T_new,
+                                   std::vector<float>* last_hidden,
+                                   double* npu_ms = nullptr,
+                                   std::string* error = nullptr) {
+    if (T_new == 0 || hidden_rows.size() < T_new * cfg_.hidden) {
+      if (error != nullptr) *error = "bad prefill append input";
+      return false;
+    }
+    if (pos_ + T_new > cfg_.max_seq) {
+      if (error != nullptr) *error = "prefill append exceeds max_seq";
+      return false;
+    }
+    if (pos_ == 0) {
+      return Prefill(hidden_rows, T_new, last_hidden, npu_ms, error);
+    }
+    std::vector<float> h(hidden_rows.begin(),
+                         hidden_rows.begin() + T_new * cfg_.hidden);
+    if (!RunLayers(&h, T_new, pos_, true, npu_ms, error)) return false;
+    for (auto& op : decode_layers_) {
+      if (op && op->kind() != DecodeLayerKind::kFallback) {
+        if (!op->SyncKvFromHost(kv_, kv_.filled(), error)) return false;
+      }
+    }
+    pos_ += T_new;
+    last_hidden->assign(h.end() - cfg_.hidden, h.end());
+    return true;
+  }
+
+  /// Captures a compact snapshot at the current exact token boundary `pos_`.
+  /// Must be called right after Prefill() / PrefillAppend() (before fused
+  /// decode overwrites device-only KV).
+  [[nodiscard]] std::shared_ptr<Qwen3NpuSnapshot> CaptureSnapshot(
+      const std::string& compat_id,
+      SnapshotKvFormat kv_format = SnapshotKvFormat::kQ8Blocked,
+      std::span<const float> last_hidden = {}) const {
+    auto snap = std::make_shared<Qwen3NpuSnapshot>();
+    snap->compat_id = compat_id;
+    snap->pos = pos_;
+    snap->layers = cfg_.layers;
+    snap->kv_heads = cfg_.n_kv_heads;
+    snap->head_dim = cfg_.head_dim;
+    snap->kv_format = kv_format;
+    if (blocked_kv_.active() && blocked_kv_.format() == kv_format &&
+        blocked_kv_.filled() >= pos_ &&
+        FusedLayerCount() == 0u &&
+        blocked_kv_.ExportToSnapshot(snap.get())) {
+      // Zero-copy snapshot export straight from the active blocked KV cache!
+    } else {
+      const std::size_t k_layer_bytes = pos_ * snap->kv_k_row_bytes();
+      const std::size_t v_layer_bytes = pos_ * snap->kv_v_row_bytes();
+      snap->kv_k.resize(cfg_.layers * k_layer_bytes);
+      snap->kv_v.resize(cfg_.layers * v_layer_bytes);
+      for (std::size_t li = 0; li < cfg_.layers; ++li) {
+        snap->PackKvLayer(li, kv_.K(li), kv_.V(li));
+      }
+    }
+    snap->gdn_state = gdn_state_;
+    snap->gdn_conv = gdn_conv_;
+    snap->lfm_conv_state = lfm_conv_state_;
+    if (!last_hidden.empty()) {
+      snap->last_hidden.assign(last_hidden.begin(), last_hidden.end());
+    }
+    return snap;
+  }
+
+  /// Restores decoder state from a validated snapshot and resyncs every fused
+  /// decode layer's device KV BO and GDN upload position.
+  [[nodiscard]] bool RestoreSnapshot(const Qwen3NpuSnapshot& snap,
+                                     std::string* error = nullptr) {
+    if (!snap.valid_layout() || snap.layers != cfg_.layers ||
+        snap.kv_heads != cfg_.n_kv_heads || snap.head_dim != cfg_.head_dim) {
+      if (error != nullptr) *error = "snapshot geometry mismatch";
+      return false;
+    }
+    if (snap.pos > cfg_.max_seq) {
+      if (error != nullptr) *error = "snapshot pos exceeds max_seq";
+      return false;
+    }
+    kv_.Clear();
+    const bool zero_copy_blocked =
+        blocked_kv_.active() && blocked_kv_.format() == snap.kv_format &&
+        FusedLayerCount() == 0u && blocked_kv_.ImportFromSnapshot(snap);
+    if (!zero_copy_blocked) {
+      for (std::size_t li = 0; li < cfg_.layers; ++li) {
+        snap.UnpackKvLayer(li, kv_.KMut(li), kv_.VMut(li));
+      }
+      if (blocked_kv_.active()) {
+        if (!blocked_kv_.ImportFromSnapshot(snap)) {
+          for (std::size_t li = 0; li < cfg_.layers; ++li) {
+            blocked_kv_.WriteRows(li, 0u, kv_.K(li), kv_.V(li), snap.pos);
+          }
+          blocked_kv_.SetFilled(snap.pos);
+        }
+      }
+    }
+    kv_.SetFilled(snap.pos);
+    gdn_state_ = snap.gdn_state;
+    gdn_conv_ = snap.gdn_conv;
+    lfm_conv_state_ = snap.lfm_conv_state;
+    pos_ = snap.pos;
+    for (auto& op : decode_layers_) {
+      if (!op) continue;
+      if (op->kind() == DecodeLayerKind::kFusedFullAttn) {
+        if (!op->SyncKvFromHost(kv_, kv_.filled(), error)) return false;
+      } else if (op->kind() == DecodeLayerKind::kFusedGdn) {
+        static_cast<FusedGdnDecodeLayerOp*>(op.get())->InvalidateDeviceState();
+      }
+    }
+    return true;
+  }
+
+  /// Continuation contract declaration matching `continuation_contract.hpp`.
+  [[nodiscard]] static mbufo::core::engine::ContinuationDeclaration
+  Continuation() {
+    return {
+        mbufo::core::engine::ContinuationFeature::Yes(),  // snapshot
+        mbufo::core::engine::ContinuationFeature::Yes(),  // runner_prefix_reuse
+        mbufo::core::engine::ContinuationFeature::Yes(),  // component_cache (via NpuPrefixCache + ResourceLedger + disk)
+    };
   }
 
   /// Prefill variant returning the full final-layer sequence [T, hidden]
@@ -1018,6 +1175,70 @@ public:
     *top1 = static_cast<std::uint32_t>(
         std::max_element(logits.begin(), logits.end()) - logits.begin());
     return true;
+  }
+
+  /// Full [vocab] logits using the same tiered host LM-head cache as
+  /// LogitsTop1 (Q4 G=64 when MBUFO_NPU_Q4_HEAD=1 -> Q8 HostLmHead -> FP32
+  /// HeadLogits). Used by shared sampling / JSON schema constraints.
+  [[nodiscard]] bool ComputeLogits(std::span<const float> hidden,
+                                   std::span<const float> head_table,
+                                   std::size_t vocab,
+                                   std::vector<float>* logits,
+                                   double* npu_ms = nullptr,
+                                   std::string* error = nullptr) {
+    if (hidden.size() < cfg_.hidden ||
+        head_table.size() < vocab * cfg_.hidden || logits == nullptr) {
+      if (error != nullptr) *error = "bad ComputeLogits input";
+      return false;
+    }
+    std::vector<float> normed;
+    NormLastHidden(hidden, &normed);
+    const bool q8_head_ok =
+        cfg_.q8_head_fallback &&
+        std::getenv("MBUFO_NPU_FP32_HEAD") == nullptr;
+    const bool q8_head_forced =
+        std::getenv("MBUFO_NPU_Q8_HEAD") != nullptr &&
+        std::getenv("MBUFO_NPU_FP32_HEAD") == nullptr;
+    static const bool q4_head_env =
+        std::getenv("MBUFO_NPU_Q4_HEAD") != nullptr &&
+        std::getenv("MBUFO_NPU_Q4_HEAD")[0] != '0';
+    logits->resize(vocab);
+    if (cfg_.cache_weights && q4_head_env && (q8_head_ok || q8_head_forced) &&
+        (cfg_.hidden % HostLmHeadQ4::kGroup) == 0) {
+      const std::string key4 =
+          "rowq4@" +
+          std::to_string(reinterpret_cast<std::uintptr_t>(head_table.data())) +
+          ":" + std::to_string(vocab);
+      auto it4 = rowq4_cache_.find(key4);
+      if (it4 == rowq4_cache_.end()) {
+        HostLmHeadQ4 q4;
+        if (q4.Build(head_table.data(), vocab, cfg_.hidden)) {
+          it4 = rowq4_cache_.emplace(key4, std::move(q4)).first;
+        }
+      }
+      if (it4 != rowq4_cache_.end()) {
+        it4->second.Logits(normed.data(), logits->data());
+        return true;
+      }
+    }
+    if (cfg_.cache_weights && (q8_head_ok || q8_head_forced)) {
+      const std::string key =
+          "rowq8@" +
+          std::to_string(reinterpret_cast<std::uintptr_t>(head_table.data())) +
+          ":" + std::to_string(vocab);
+      auto it = rowq8_cache_.find(key);
+      if (it == rowq8_cache_.end()) {
+        RowQ8Head q8;
+        if (q8.Build(head_table.data(), vocab, cfg_.hidden)) {
+          it = rowq8_cache_.emplace(key, std::move(q8)).first;
+        }
+      }
+      if (it != rowq8_cache_.end()) {
+        it->second.Logits(normed.data(), logits->data());
+        return true;
+      }
+    }
+    return HeadLogits(normed, head_table, vocab, logits, npu_ms, error);
   }
 
   /// Raw weight read passthrough (embeds, heads, projections).
@@ -2079,7 +2300,7 @@ private:
           *error = "invalid LFM3 sliding window";
         return false;
       }
-      if (fast_host && append_kv && attn_min_k == 0) {
+      if (fast_host && append_kv && attn_min_k == 0 && pos_base == 0) {
         // Prefill: 4-query tiles per head on the shared pool; K/V read in place
         // (no per-(query, head) slices).
         const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
@@ -2109,75 +2330,169 @@ private:
             },
             1);
       } else if (fast_host && !append_kv && attn_min_k == 0) {
-        // Decode: one query per head straight over the KV cache.
-        const float* Kc = kv_.K(li);
-        const float* Vc = kv_.V(li);
-        const std::size_t filled = kv_.filled();
+        // Decode: one query per head straight over the KV cache (fused
+        // blocked-KV path with pre-rotated Q + dual-acc V when active).
         const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
-        PoolFor(
-            nh,
-            [&](std::size_t h0, std::size_t h1) {
-              std::vector<float> sc(filled + 1);
-              for (std::size_t hh = h0; hh < h1; ++hh) {
-                const std::size_t kvh = hh / group;
-                qwen3_detail::DecodeHead(q_all.data() + hh * hd, Kc + kvh * hd,
-                                         Vc + kvh * hd, filled, kd,
-                                         k_all.data() + kvh * hd,
-                                         v_all.data() + kvh * hd, hd, scale,
-                                         sc.data(), attn_out.data() + hh * hd);
-              }
-            },
-            4);
+        if (blocked_kv_.active() && (hd % 32u) == 0u) {
+          const auto fmt = blocked_kv_.format();
+          const std::uint8_t* Kb = blocked_kv_.KLayer(li);
+          const std::uint8_t* Vb = blocked_kv_.VLayer(li);
+          const std::size_t krb = blocked_kv_.k_row_bytes();
+          const std::size_t vrb = blocked_kv_.v_row_bytes();
+          const std::size_t khb = blocked_kv_.k_head_bytes();
+          const std::size_t vhb = blocked_kv_.v_head_bytes();
+          const std::size_t filled = blocked_kv_.filled();
+          PoolFor(
+              nh,
+              [&](std::size_t h0, std::size_t h1) {
+                std::vector<float> sc(filled + 1u);
+                for (std::size_t hh = h0; hh < h1; ++hh) {
+                  const std::size_t kvh = hh / group;
+                  blocked_attn::DecodeHeadBlocked(
+                      fmt, q_all.data() + hh * hd, Kb, krb, kvh * khb, Vb, vrb,
+                      kvh * vhb, 0u, filled, k_all.data() + kvh * hd,
+                      v_all.data() + kvh * hd, hd, scale, sc.data(),
+                      attn_out.data() + hh * hd);
+                }
+              },
+              4);
+        } else {
+          const float* Kc = kv_.K(li);
+          const float* Vc = kv_.V(li);
+          const std::size_t filled = kv_.filled();
+          PoolFor(
+              nh,
+              [&](std::size_t h0, std::size_t h1) {
+                std::vector<float> sc(filled + 1);
+                for (std::size_t hh = h0; hh < h1; ++hh) {
+                  const std::size_t kvh = hh / group;
+                  qwen3_detail::DecodeHead(
+                      q_all.data() + hh * hd, Kc + kvh * hd, Vc + kvh * hd,
+                      filled, kd, k_all.data() + kvh * hd,
+                      v_all.data() + kvh * hd, hd, scale, sc.data(),
+                      attn_out.data() + hh * hd);
+                }
+              },
+              4);
+        }
       } else if (append_kv) {
-        // Prefill: causal attention over the prompt rows; key_keep masks
-        // padding keys (pipeline causal+padding mask equivalent).
-        for (std::size_t t = 0; t < T; ++t) {
-          for (std::size_t hh = 0; hh < nh; ++hh) {
-            const std::size_t kvh = hh / group;
-            kh_slice.clear();
-            vh_slice.clear();
-            const std::size_t k_begin =
-                layer_is_sliding && t >= attn_min_k ? t - attn_min_k : 0;
-            for (std::size_t k = k_begin; k <= t; ++k) {
-              if (key_keep != nullptr && (*key_keep)[k] == 0)
-                continue;
-              const float* ksrc = k_all.data() + k * kd + kvh * hd;
-              const float* vsrc = v_all.data() + k * kd + kvh * hd;
-              kh_slice.insert(kh_slice.end(), ksrc, ksrc + hd);
-              vh_slice.insert(vh_slice.end(), vsrc, vsrc + hd);
-            }
-            const std::size_t n_keep = kh_slice.size() / hd;
-            qwen3_detail::AttnOneQuery(q_all.data() + t * qd + hh * hd,
-                                       kh_slice.data(), vh_slice.data(), n_keep,
-                                       hd, attn_out.data() + t * qd + hh * hd);
-          }
+        // Prefill (including incremental append when pos_base > 0):
+        // zero-copy strided AVX-512 causal attention over cached
+        // [k_begin, pos_base) + new [new_begin, t]. Uses blocked-KV directly
+        // when active (zero FP32 unpack).
+        const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
+        const std::uint8_t* keep =
+            key_keep != nullptr ? key_keep->data() : nullptr;
+        if (blocked_kv_.active() && (hd % 32u) == 0u && pos_base > 0u) {
+          const auto fmt = blocked_kv_.format();
+          const std::uint8_t* Kb = blocked_kv_.KLayer(li);
+          const std::uint8_t* Vb = blocked_kv_.VLayer(li);
+          const std::size_t krb = blocked_kv_.k_row_bytes();
+          const std::size_t vrb = blocked_kv_.v_row_bytes();
+          const std::size_t khb = blocked_kv_.k_head_bytes();
+          const std::size_t vhb = blocked_kv_.v_head_bytes();
+          PoolFor(
+              T * nh,
+              [&](std::size_t w0, std::size_t w1) {
+                std::vector<float> sc_buf;
+                for (std::size_t wi = w0; wi < w1; ++wi) {
+                  const std::size_t t = wi / nh;
+                  const std::size_t hh = wi % nh;
+                  const std::size_t kvh = hh / group;
+                  const std::size_t abs_t = pos_base + t;
+                  const std::size_t k_begin =
+                      layer_is_sliding && abs_t >= attn_min_k
+                          ? abs_t - attn_min_k
+                          : 0;
+                  const std::size_t new_begin =
+                      k_begin > pos_base ? k_begin - pos_base : 0;
+                  blocked_attn::PrefillAppendAttnBlocked(
+                      fmt, q_all.data() + t * qd + hh * hd, Kb, krb, kvh * khb,
+                      Vb, vrb, kvh * vhb, k_begin, pos_base,
+                      k_all.data() + kvh * hd, v_all.data() + kvh * hd,
+                      new_begin, t, keep, kd, hd, scale, &sc_buf,
+                      attn_out.data() + t * qd + hh * hd);
+                }
+              },
+              4);
+        } else {
+          const float* Kc = pos_base > 0 ? kv_.K(li) : nullptr;
+          const float* Vc = pos_base > 0 ? kv_.V(li) : nullptr;
+          PoolFor(
+              T * nh,
+              [&](std::size_t w0, std::size_t w1) {
+                std::vector<float> sc_buf;
+                for (std::size_t wi = w0; wi < w1; ++wi) {
+                  const std::size_t t = wi / nh;
+                  const std::size_t hh = wi % nh;
+                  const std::size_t kvh = hh / group;
+                  const std::size_t abs_t = pos_base + t;
+                  const std::size_t k_begin =
+                      layer_is_sliding && abs_t >= attn_min_k
+                          ? abs_t - attn_min_k
+                          : 0;
+                  const std::size_t new_begin =
+                      k_begin > pos_base ? k_begin - pos_base : 0;
+                  blocked_attn::PrefillAppendAttnF32(
+                      q_all.data() + t * qd + hh * hd,
+                      Kc != nullptr ? Kc + kvh * hd : nullptr,
+                      Vc != nullptr ? Vc + kvh * hd : nullptr, k_begin, pos_base,
+                      k_all.data() + kvh * hd, v_all.data() + kvh * hd,
+                      new_begin, t, keep, kd, hd, scale, &sc_buf,
+                      attn_out.data() + t * qd + hh * hd);
+                }
+              },
+              4);
         }
       } else {
-        // Decode: single query at absolute position pos_base over cache.
-        const float* Kc = kv_.K(li);
-        const float* Vc = kv_.V(li);
-        const std::size_t filled = kv_.filled();
-        const std::size_t cache_begin =
-            layer_is_sliding && filled > attn_min_k ? filled - attn_min_k : 0;
-        const std::size_t visible = filled - cache_begin + 1;
-        for (std::size_t hh = 0; hh < nh; ++hh) {
-          const std::size_t kvh = hh / group;
-          kh_slice.resize(visible * hd);
-          vh_slice.resize(visible * hd);
-          for (std::size_t k = cache_begin; k < filled; ++k) {
-            const std::size_t dst = k - cache_begin;
-            const float* ksrc = Kc + k * kd + kvh * hd;
-            const float* vsrc = Vc + k * kd + kvh * hd;
-            std::copy(ksrc, ksrc + hd, kh_slice.data() + dst * hd);
-            std::copy(vsrc, vsrc + hd, vh_slice.data() + dst * hd);
-          }
-          std::copy(k_all.data() + kvh * hd, k_all.data() + kvh * hd + hd,
-                    kh_slice.data() + (visible - 1) * hd);
-          std::copy(v_all.data() + kvh * hd, v_all.data() + kvh * hd + hd,
-                    vh_slice.data() + (visible - 1) * hd);
-          qwen3_detail::AttnOneQuery(q_all.data() + hh * hd, kh_slice.data(),
-                                     vh_slice.data(), visible, hd,
-                                     attn_out.data() + hh * hd);
+        // Decode (including LFM3 sliding-window): parallel zero-copy over
+        // blocked-KV (when active) or strided FP32 KV cache.
+        const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
+        if (blocked_kv_.active() && (hd % 32u) == 0u) {
+          const auto fmt = blocked_kv_.format();
+          const std::uint8_t* Kb = blocked_kv_.KLayer(li);
+          const std::uint8_t* Vb = blocked_kv_.VLayer(li);
+          const std::size_t krb = blocked_kv_.k_row_bytes();
+          const std::size_t vrb = blocked_kv_.v_row_bytes();
+          const std::size_t khb = blocked_kv_.k_head_bytes();
+          const std::size_t vhb = blocked_kv_.v_head_bytes();
+          const std::size_t filled = blocked_kv_.filled();
+          const std::size_t cache_begin =
+              layer_is_sliding && filled > attn_min_k ? filled - attn_min_k : 0;
+          PoolFor(
+              nh,
+              [&](std::size_t h0, std::size_t h1) {
+                std::vector<float> sc(filled - cache_begin + 1u);
+                for (std::size_t hh = h0; hh < h1; ++hh) {
+                  const std::size_t kvh = hh / group;
+                  blocked_attn::DecodeHeadBlocked(
+                      fmt, q_all.data() + hh * hd, Kb, krb, kvh * khb, Vb, vrb,
+                      kvh * vhb, cache_begin, filled, k_all.data() + kvh * hd,
+                      v_all.data() + kvh * hd, hd, scale, sc.data(),
+                      attn_out.data() + hh * hd);
+                }
+              },
+              4);
+        } else {
+          const float* Kc = kv_.K(li);
+          const float* Vc = kv_.V(li);
+          const std::size_t filled = kv_.filled();
+          const std::size_t cache_begin =
+              layer_is_sliding && filled > attn_min_k ? filled - attn_min_k : 0;
+          PoolFor(
+              nh,
+              [&](std::size_t h0, std::size_t h1) {
+                std::vector<float> sc(filled - cache_begin + 1u);
+                for (std::size_t hh = h0; hh < h1; ++hh) {
+                  const std::size_t kvh = hh / group;
+                  blocked_attn::DecodeHeadWindowF32(
+                      q_all.data() + hh * hd, Kc + kvh * hd, Vc + kvh * hd,
+                      cache_begin, filled, kd, k_all.data() + kvh * hd,
+                      v_all.data() + kvh * hd, hd, scale, sc.data(),
+                      attn_out.data() + hh * hd);
+                }
+              },
+              4);
         }
       }
       lap(4);
@@ -2303,20 +2618,42 @@ private:
     // kernel and never fill pre_k/pre_v; only commit rows that were staged.
     // Their host slots stay zeroed (kl/vl are zero-initialized), which is
     // correct because nothing reads host KV for a fused layer afterwards.
-    std::vector<float> kl(cfg_.layers * kd), vl(cfg_.layers * kd);
+    // Direct per-layer KV commit (eliminates row-by-row kl/vl scratch copies
+    // across all layers). When blocked_kv_ is active (non-fused blocked-KV
+    // decode mode), write packed rows at the same boundary.
     const std::size_t n_new = append_kv ? T : 1;
-    for (std::size_t t = 0; t < n_new; ++t) {
+    const std::size_t prev_filled = kv_.filled();
+    const std::size_t commit_n =
+        prev_filled < cfg_.max_seq
+            ? std::min(n_new, cfg_.max_seq - prev_filled)
+            : 0u;
+    if (commit_n > 0u) {
+      const bool write_f32_kv = !blocked_kv_.active() || FusedLayerCount() > 0u;
       for (std::size_t li = 0; li < cfg_.layers; ++li) {
-        if (pre_k[li].size() >= (t + 1) * kd) {
-          std::copy(pre_k[li].data() + t * kd, pre_k[li].data() + (t + 1) * kd,
-                    kl.data() + li * kd);
+        const bool has_rows = pre_k[li].size() >= commit_n * kd &&
+                              pre_v[li].size() >= commit_n * kd;
+        if (write_f32_kv) {
+          float* kdst = kv_.KMut(li) + prev_filled * kd;
+          float* vdst = kv_.VMut(li) + prev_filled * kd;
+          if (has_rows) {
+            std::memcpy(kdst, pre_k[li].data(), commit_n * kd * sizeof(float));
+            std::memcpy(vdst, pre_v[li].data(), commit_n * kd * sizeof(float));
+          } else {
+            std::memset(kdst, 0, commit_n * kd * sizeof(float));
+            std::memset(vdst, 0, commit_n * kd * sizeof(float));
+          }
         }
-        if (pre_v[li].size() >= (t + 1) * kd) {
-          std::copy(pre_v[li].data() + t * kd, pre_v[li].data() + (t + 1) * kd,
-                    vl.data() + li * kd);
+        if (blocked_kv_.active()) {
+          if (has_rows) {
+            blocked_kv_.WriteRows(li, prev_filled, pre_k[li].data(),
+                                  pre_v[li].data(), commit_n);
+          }
         }
       }
-      kv_.Append(kl, vl);
+      kv_.SetFilled(prev_filled + commit_n);
+      if (blocked_kv_.active()) {
+        blocked_kv_.SetFilled(prev_filled + commit_n);
+      }
     }
     lap(10);
     return true;
@@ -2334,6 +2671,7 @@ private:
   Qwen3NpuDecoderConfig cfg_;
   NpuShardReader reader_;
   kv::GqaKvCache kv_;
+  blocked_attn::BlockedKvCache blocked_kv_;
   std::unordered_map<std::string, std::unique_ptr<QuantWeightMatrix>> wcache_;
   std::unordered_map<std::string, RowQ8Head> rowq8_cache_;
   std::unordered_map<std::string, HostLmHeadQ4> rowq4_cache_;

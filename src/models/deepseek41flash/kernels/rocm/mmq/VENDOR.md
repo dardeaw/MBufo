@@ -26,4 +26,4 @@ execution.
 When importing upstream changes, retain the HIP implementation and rerun
 `deepseek41flash.mmq_typed`, which checks every quantized type the V4.1 builds use
 against a matvec reference. Current measurements belong in the model's
-[BENCHMARKS.md](../../../../../../docs/internal/models/deepseek-v4.1-flash/BENCHMARKS.md).
+`docs/internal/models/deepseek-v4.1-flash/BENCHMARKS.md`.

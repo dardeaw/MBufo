@@ -168,3 +168,22 @@ Cold prompts, 1 client: 3044 tokens 8.2 s -> 0.51 s; 2317-3948 tokens now 5755-6
 ## Mistral 5 Nano: MTP on by default, cache works with MTP, 2026-12-21
 
 `companion_defaults.hpp` also picks `mtp-*.gguf` (beside the quant folder) for the `nemochonk` architecture. MTP mode previously could not load (the runner implements `ISnapshotCapable` but switched snapshot support off under MTP, which the descriptor check rejects); snapshot, fork and prefix reuse are now advertised in both modes. UD-Q4_K_XL started with no speculative flag: `speculative=mtp`; greedy, 120 new tokens, ~1000-token prompt: 74.1 tok/s (115 draft tokens, 72 accepted) vs ~38 plain. The identical second request hits the cache (1001 cached tokens, 0 prefilled) with identical output and identical draft counts (115/72). A request that only shares a system prompt with an earlier one missed (the shared-prefix snapshot is taken at the divergence, the next request reuses it).
+
+## Standard benchmark scripts
+
+Two standard harnesses produce the numbers in this document. Quote them, not fixture guesses:
+
+- **`tools/bench/v2fast_bench.py` — single-stream PP/TG.** Cold prefill ladder 2048→250000 tokens (context 262144, unique-nonce filler so no prefix reuse) + five decode scenarios (prose/fib/json/code/repeat); reads server-side `prompt_tokens_per_second` / `completion_tokens_per_second`.
+  ```bash
+  python3 tools/bench/v2fast_bench.py --url http://127.0.0.1:8741/v1/chat/completions \
+      --model <served-model-name> --out bench-out --phase all
+  ```
+- **`tools/bench/serving_bench.py` — multi-stream throughput + fairness/ITL.** Two modes:
+  - `throughput`: concurrency sweep (aggregate tok/s + per-request TTFT/ITL distributions) via `tools/mbufo/serving_bench.py`.
+  - `fairness`: S1 anti-starvation probe — short-request TTFT and resident-decoder inter-token latency (ITL median/max) while a long prefill runs; reports degradation ratios.
+  ```bash
+  python3 tools/bench/serving_bench.py throughput --base-url http://127.0.0.1:8741 --model <served-model-name> ...
+  python3 tools/bench/serving_bench.py fairness --url http://127.0.0.1:8741 --model <served-model-name>
+  ```
+- `tools/bench/verify_suite.py` — correctness suites only (numeric prefill validation, semantic, tools_noop, tool ladder). Speed measurement moved to the two harnesses above.
+- `tools/bench/model-bench.py` — renders the per-model tables under `docs/models/<model>/BENCHMARKS.md` from artifacts (depth sweeps, multi-user, loading, memory); its multi-user tables run on the serving_bench engine.

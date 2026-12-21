@@ -33,9 +33,14 @@
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
+#include "src/core/compute/npu/npu_prefix_cache.hpp"
 #include "src/core/compute/npu/npu_servable.hpp"
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
+#include "src/core/json_constraint.hpp"
+#include "src/core/reasoning.hpp"
+#include "src/core/sampling.hpp"
 #include "src/models/qwen3_asr/bpe.hpp"
 #include "src/models/qwen3_asr/tokenizer.hpp"
 
@@ -656,6 +661,9 @@ struct LoadedInstance {
   std::shared_ptr<const eng::PaddleGraph> vision_graph;
   std::unique_ptr<eng::VlmLanguageModel> vlm_lm;
   UnifiedBpe tokenizer;
+  std::vector<std::uint32_t> eos;
+  std::mutex vocab_mu;
+  std::shared_ptr<const mbufo::sampling::ConstraintVocabulary> constraint_vocab;
   // LFM3-VL packed Q4NX vision weights (Lfm3VisionWeights, defined below).
   std::shared_ptr<void> lfm3_vision;
 };
@@ -666,6 +674,18 @@ struct NpuVisionService::Impl {
   bool hrx_ready{false};    ///< hrx_rt up (redone after device shutdown)
   eng::NpuOpLibrary op_lib;
   eng::HrxNpuRuntime hrx_rt;
+  npu::NpuPrefixCache prefix_cache{[] {
+    npu::NpuPrefixCacheOptions opts;
+    if (const char* d = std::getenv("MBUFO_NPU_CACHE_DIR"); d && d[0] != '\0') {
+      opts.disk_dir = d;
+    }
+    if (const char* mb = std::getenv("MBUFO_NPU_CACHE_RAM_MIB");
+        mb && mb[0] != '\0') {
+      const auto v = static_cast<std::size_t>(std::strtoull(mb, nullptr, 10));
+      if (v > 0) opts.ram_budget_bytes = v * 1024ull * 1024ull;
+    }
+    return opts;
+  }()};
   std::map<std::string, std::unique_ptr<LoadedInstance>> loaded;
 
   bool EnsureInfra(std::string* error) {
@@ -986,6 +1006,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.mode = npu::NpuQuantMode::kQ4Q4nx;
       cfg.eos = {124900, 124894};
     }
+    inst->eos = cfg.eos;
     inst->vlm_lm = std::make_unique<eng::VlmLanguageModel>();
     if (!inst->vlm_lm->Open(spec.primary_dir, impl()->hrx_rt.quant(),
                             std::move(cfg), error)) {
@@ -1634,93 +1655,213 @@ bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
   return true;
 }
 
+npu::SnapshotKvFormat ResolveSnapshotKvFormat() {
+  const char* env = std::getenv("MBUFO_NPU_KV_CACHE_FORMAT");
+  if (env == nullptr || *env == '\0') return npu::SnapshotKvFormat::kF32;
+  if (std::strcmp(env, "q8") == 0 || std::strcmp(env, "q8_blocked") == 0) {
+    return npu::SnapshotKvFormat::kQ8Blocked;
+  }
+  if (std::strcmp(env, "q8_rot") == 0) {
+    return npu::SnapshotKvFormat::kQ8RotBlocked;
+  }
+  if (std::strcmp(env, "k8v4") == 0) {
+    return npu::SnapshotKvFormat::kK8V4Blocked;
+  }
+  if (std::strcmp(env, "k8v4_rot") == 0) {
+    return npu::SnapshotKvFormat::kK8V4RotBlocked;
+  }
+  if (std::strcmp(env, "q4") == 0 || std::strcmp(env, "q4_blocked") == 0) {
+    return npu::SnapshotKvFormat::kQ4Blocked;
+  }
+  if (std::strcmp(env, "q4_rot") == 0) {
+    return npu::SnapshotKvFormat::kQ4RotBlocked;
+  }
+  return npu::SnapshotKvFormat::kF32;
+}
+
+std::string MakeSnapshotCompatId(const LoadedInstance& inst,
+                                 npu::SnapshotKvFormat kv_fmt) {
+  const auto& dc = inst.vlm_lm->decoder_config();
+  std::ostringstream oss;
+  oss << inst.spec.id << "|m=" << static_cast<int>(inst.vlm_lm->quant_mode())
+      << "|h=" << dc.hidden << "|l=" << dc.layers
+      << "|kvh=" << dc.n_kv_heads << "|hd=" << dc.head_dim
+      << "|lfm=" << (dc.lfm3 ? 1 : 0) << "|sw=" << dc.lfm_sliding_window
+      << "|kv=" << npu::SnapshotKvFormatName(kv_fmt)
+      << "|v1";
+  return oss.str();
+}
+
+std::string EncodeTokenIdsBlob(std::span<const TokenId> ids) {
+  std::string out(ids.size() * sizeof(std::uint32_t), '\0');
+  if (!ids.empty()) {
+    std::memcpy(out.data(), ids.data(), out.size());
+  }
+  return out;
+}
+
+std::size_t ImageTokenCountFor(const LoadedInstance& inst,
+                               const std::vector<eng::PaddleTensor>& vis_out) {
+  if (inst.spec.kind == ModelSpec::Kind::kGotOcr ||
+      inst.spec.kind == ModelSpec::Kind::kInternVl) {
+    return 256;
+  }
+  if (inst.spec.kind == ModelSpec::Kind::kLfm3Vl) {
+    return (!vis_out.empty() && vis_out[0].shape.size() >= 2)
+               ? static_cast<std::size_t>(vis_out[0].shape[1])
+               : 0;
+  }
+  return 196;
+}
+
+ReasoningFamily ReasoningFamilyForVisionKind(ModelSpec::Kind kind) noexcept {
+  switch (kind) {
+    case ModelSpec::Kind::kQwen35:
+    case ModelSpec::Kind::kQwen3Vl:
+      return ReasoningFamily::kQwen;
+    case ModelSpec::Kind::kLfm3Vl:
+      return ReasoningFamily::kLfm3;
+    default:
+      return ReasoningFamily::kUnknown;
+  }
+}
+
+std::shared_ptr<const mbufo::sampling::ConstraintVocabulary>
+GetOrBuildConstraintVocab(LoadedInstance& inst) {
+  std::lock_guard<std::mutex> lk(inst.vocab_mu);
+  if (inst.constraint_vocab) return inst.constraint_vocab;
+  if (!inst.tokenizer.bpe || !inst.vlm_lm) return nullptr;
+  const std::uint32_t bpe_size =
+      static_cast<std::uint32_t>(inst.tokenizer.bpe->GetVocabSize());
+  // Pad ConstraintVocabulary to the LM-head logits width so SamplerState
+  // never rejects a padded embedding matrix (e.g. Qwen3.5 248077 -> 248320).
+  const std::uint32_t logits_size =
+      static_cast<std::uint32_t>(inst.vlm_lm->vocab());
+  const std::uint32_t vocab_size = std::max(bpe_size, logits_size);
+  std::unordered_set<std::uint32_t> stops(inst.eos.begin(), inst.eos.end());
+  auto vocab = std::make_shared<mbufo::sampling::ConstraintVocabulary>(
+      vocab_size, [&](std::uint32_t id) {
+        mbufo::sampling::ConstraintVocabulary::Piece piece;
+        if (id >= bpe_size) {
+          piece.stop = false;
+          return piece;
+        }
+        piece.stop = stops.contains(id);
+        if (!inst.tokenizer.special_ids.contains(id) &&
+            !inst.tokenizer.bpe->IsSpecialToken(id)) {
+          piece.text = inst.tokenizer.bpe->DecodeTokenCopy(id);
+        }
+        return piece;
+      });
+  inst.constraint_vocab = vocab;
+  return vocab;
+}
+
+std::shared_ptr<const mbufo::sampling::TokenConstraint>
+CompileResponseFormatConstraint(LoadedInstance& inst,
+                                const json::Value& response_format,
+                                std::string* error) {
+  if (!response_format.is_object()) return nullptr;
+  const std::string type = response_format.member_str("type", "");
+  if (type.empty() || type == "text") return nullptr;
+  std::shared_ptr<const mbufo::sampling::JsonConstraint> grammar;
+  try {
+    if (type == "json_object") {
+      grammar = mbufo::sampling::JsonConstraint::Object();
+    } else if (type == "json_schema") {
+      const json::Value* js = response_format.find("json_schema");
+      const json::Value* schema =
+          (js != nullptr && js->is_object()) ? js->find("schema") : nullptr;
+      const json::Value* strict_v =
+          (js != nullptr && js->is_object()) ? js->find("strict") : nullptr;
+      const bool strict =
+          (strict_v != nullptr && strict_v->is_bool()) ? strict_v->as_bool(false) : false;
+      if (schema == nullptr || !schema->is_object()) {
+        if (error != nullptr) *error = "json_schema requires object 'schema'";
+        return nullptr;
+      }
+      grammar = mbufo::sampling::JsonConstraint::Compile(*schema, strict,
+                                                         /*open_objects=*/true);
+    } else {
+      if (error != nullptr) *error = "unsupported response_format type: " + type;
+      return nullptr;
+    }
+  } catch (const std::exception& e) {
+    if (error != nullptr) *error = std::string("invalid response_format: ") + e.what();
+    return nullptr;
+  }
+  auto vocab = GetOrBuildConstraintVocab(inst);
+  if (!vocab) {
+    if (error != nullptr) *error = "tokenizer vocabulary unavailable for json constraint";
+    return nullptr;
+  }
+  auto tc = std::make_shared<mbufo::sampling::TokenConstraint>();
+  tc->grammar = std::move(grammar);
+  tc->vocabulary = std::move(vocab);
+  return tc;
+}
+
 bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
                      eng::HrxNpuRuntime& rt,
                      npu::NpuQuantGemmEngine* quant_engine,
+                     npu::NpuPrefixCache& prefix_cache,
                      std::span<const std::uint8_t> image_bytes,
-                     std::string_view prompt, std::size_t max_tokens,
+                     std::string_view prompt,
+                     const NpuVisionRequestOptions& options,
                      std::string* reply_text, std::size_t* prompt_tokens,
-                     std::size_t* completion_tokens, std::string* error) {
-  mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
+                     std::size_t* completion_tokens,
+                     NpuVisionTelemetry* telemetry, std::string* error) {
+  using Clock = std::chrono::steady_clock;
   const bool is_lfm3 = inst.spec.kind == ModelSpec::Kind::kLfm3Vl;
-  eng::PaddleRunOptions run_opt;
-  run_opt.runtime = &rt;
-  run_opt.npu_attention_min_tokens = 600;
-  std::unique_ptr<eng::PaddleGraphRunner> vis_runner;
-  if (!is_lfm3) {
-    vis_runner = std::make_unique<eng::PaddleGraphRunner>(inst.vision_graph,
-                                                          &lib, run_opt);
-  }
+  const auto kv_fmt = ResolveSnapshotKvFormat();
+  inst.vlm_lm->SetRuntimeKvFormat(kv_fmt);
+  const std::string compat_id = MakeSnapshotCompatId(inst, kv_fmt);
+  const std::string image_sha = mbufo::crypto::Sha256Hex(image_bytes);
+  const ReasoningFamily rfam = ReasoningFamilyForVisionKind(inst.spec.kind);
+  (void)CapabilityForFamily(rfam);
 
-  std::vector<eng::PaddleTensor> vis_out;
-  eng::PaddleTensor x_in;
+  NpuVisionTelemetry tel;
+  tel.kv_format = npu::SnapshotKvFormatName(kv_fmt);
 
-  if (is_lfm3) {
-    const auto* vw =
-        static_cast<const Lfm3VisionWeights*>(inst.lfm3_vision.get());
-    if (vw == nullptr || !vw->ok) {
-      if (error != nullptr)
-        *error = "lfm3 vision weights not loaded";
+  // Validate / compile sampling + optional response_format JSON constraint
+  // BEFORE encoding post_ids so reasoning-capable templates can close the
+  // <think> block when pure JSON output is requested.
+  mbufo::sampling::SamplingConfig sc = options.sampling;
+  if (options.response_format.is_object() && !sc.constraint) {
+    std::string cerr;
+    sc.constraint =
+        CompileResponseFormatConstraint(inst, options.response_format, &cerr);
+    if (!sc.constraint && !cerr.empty()) {
+      if (error != nullptr) *error = cerr;
       return false;
     }
-    // The quant engine lives in Impl; RunVlmInference is called with its
-    // op library/runtime but not the engine pointer, so reach it via the
-    // global service impl through a thread-local set by Load/Run entry.
-    // (Set in NpuVisionService::Load and refreshed here from inst owner.)
-    eng::PaddleTensor feat;
-    std::size_t ntok = 0;
-    if (quant_engine == nullptr ||
-        !RunLfm3Vision(quant_engine, *vw, img, &feat.data, &ntok, error)) {
-      if (error != nullptr && error->empty())
-        *error = "lfm3 vision tower failed";
-      return false;
-    }
-    feat.shape = {1, static_cast<long long>(ntok), 2048};
-    vis_out.push_back(std::move(feat));
-  } else if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
-    x_in.shape = {1, 3, 1024, 1024};
-    x_in.data = ResizeNormalizeChw(img, 1024, 1024,
-                                   {0.48145466F, 0.4578275F, 0.40821073F},
-                                   {0.26862954F, 0.26130258F, 0.27577711F});
-  } else if (inst.spec.kind == ModelSpec::Kind::kInternVl) {
-    x_in.shape = {1, 3, 448, 448};
-    x_in.data = ResizeNormalizeChw(img, 448, 448, {0.485F, 0.456F, 0.406F},
-                                   {0.229F, 0.224F, 0.225F});
-  } else {
-    x_in.shape = {1, 784, 1536};
-    auto chw = ResizeNormalizeChw(img, 448, 448, {0.5F, 0.5F, 0.5F},
-                                  {0.5F, 0.5F, 0.5F});
-    x_in.data = MakeQwen3VlPatches(chw);
   }
-
-  if (!is_lfm3 && !vis_runner->Run(x_in, &vis_out, error))
-    return false;
-  if (vis_out.empty()) {
-    if (error != nullptr)
-      *error = "vision graph returned no outputs";
+  try {
+    sc.Validate();
+  } catch (const std::exception& e) {
+    if (error != nullptr) *error = e.what();
     return false;
   }
 
+  // Build prompt token templates up-front so we can compute prefix cache keys
+  // BEFORE running the vision tower.
   std::vector<TokenId> pre_ids;
   std::vector<TokenId> post_ids;
-  std::size_t img_tok_count = 0;
-
   const std::string pstr =
       prompt.empty()
           ? (inst.spec.kind == ModelSpec::Kind::kGotOcr
                  ? "OCR: "
                  : "Describe the image and transcribe any visible text.")
           : std::string(prompt);
+  const bool force_direct_json = sc.constraint != nullptr;
 
   if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
-    img_tok_count = 256;
     pre_ids = inst.tokenizer.Encode(
         "<|im_start|>system\nYou should follow the instructions carefully and "
         "explain your answers in detail.<|im_end|>\n<|im_start|>user\n<img>");
     post_ids = inst.tokenizer.Encode("</img>\n" + pstr +
                                      "<|im_end|>\n<|im_start|>assistant\n");
   } else if (inst.spec.kind == ModelSpec::Kind::kInternVl) {
-    img_tok_count = 256;
     pre_ids = inst.tokenizer.Encode(
         "<|im_start|>"
         "system\n你是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华"
@@ -1728,24 +1869,21 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
         "user\n<img>");
     post_ids = inst.tokenizer.Encode("</img>\n" + pstr +
                                      "<|im_end|>\n<|im_start|>assistant\n");
-  } else if (inst.spec.kind == ModelSpec::Kind::kLfm3Vl) {
-    img_tok_count = vis_out[0].shape.size() >= 2 ? vis_out[0].shape[1] : 0;
+  } else if (is_lfm3) {
     pre_ids = inst.tokenizer.Encode(
         "<|startoftext|><|im_start|>user\n<|vision_start|>");
-    post_ids =
-        inst.tokenizer.Encode("<|vision_end|>" + pstr +
-                              "<|im_end|>\n<|im_start|>assistant\n<think>\n");
+    post_ids = inst.tokenizer.Encode(
+        "<|vision_end|>" + pstr +
+        (force_direct_json
+             ? "<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+             : "<|im_end|>\n<|im_start|>assistant\n<think>\n"));
   } else {
-    img_tok_count = 196;
     pre_ids = inst.tokenizer.Encode("<|im_start|>user\n<|vision_start|>");
-    // kQwen35 (stock AND distilled) always opens generation with
-    // <think>: both checkpoints' templates end the prompt with
-    // "<|im_start|>assistant\n<think>\n". The distilled LM was
-    // trained to emit reasoning first; without the forced think
-    // opener it degenerates into a numbered-list loop. Stock
-    // tolerates it (empty think block) -- same framing for both.
-    post_ids = inst.tokenizer.Encode("<|vision_end|>" + pstr +
-                                     "<|im_end|>\n<|im_start|>assistant\n<think>\n");
+    post_ids = inst.tokenizer.Encode(
+        "<|vision_end|>" + pstr +
+        (force_direct_json
+             ? "<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+             : "<|im_end|>\n<|im_start|>assistant\n<think>\n"));
   }
 
   const std::size_t H =
@@ -1754,82 +1892,260 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
           : (inst.spec.kind == ModelSpec::Kind::kInternVl
                  ? 896
                  : (inst.spec.kind == ModelSpec::Kind::kQwen35
-                 ? (inst.spec.hidden != 0 ? inst.spec.hidden : 2560)
-                 : 2048));
-  if (vis_out[0].data.size() < img_tok_count * H) {
-    if (error != nullptr)
-      *error = "vision output size mismatch";
-    return false;
+                        ? (inst.spec.hidden != 0 ? inst.spec.hidden : 2560)
+                        : 2048));
+
+  const std::string pre_blob = EncodeTokenIdsBlob(pre_ids);
+  const std::string post_blob = EncodeTokenIdsBlob(post_ids);
+  const std::string img_key =
+      npu::NpuPrefixCache::MakeKey(compat_id, "img", image_sha, pre_blob);
+  const std::string full_key = npu::NpuPrefixCache::MakeKey(
+      compat_id, "full", image_sha, pre_blob + post_blob);
+
+  std::shared_ptr<const npu::Qwen3NpuSnapshot> full_snap;
+  std::shared_ptr<const npu::Qwen3NpuSnapshot> img_snap;
+  const bool cache_allowed = options.use_cache &&
+                             std::getenv("MBUFO_NPU_NO_PREFIX_CACHE") == nullptr;
+  if (cache_allowed) {
+    full_snap = prefix_cache.Lookup(full_key, compat_id);
+    if (full_snap && full_snap->last_hidden.size() < H) {
+      full_snap.reset();
+    }
+    if (!full_snap) {
+      img_snap = prefix_cache.Lookup(img_key, compat_id);
+    }
   }
 
-  const std::size_t T = pre_ids.size() + img_tok_count + post_ids.size();
-  const std::size_t cap_new =
-      std::clamp<std::size_t>(max_tokens == 0 ? 512 : max_tokens, 1,
-                              2048 - std::min<std::size_t>(T + 8, 2040));
+  std::vector<float> last_hidden;
+  std::size_t T = 0;
+  std::size_t cap_new = 0;
+  double npu_ms = 0.0;
 
-  std::vector<float> prompt_rows;
-  prompt_rows.reserve(T * H);
-  {
-    const auto e_pre = inst.vlm_lm->Embed(pre_ids);
-    prompt_rows.insert(prompt_rows.end(), e_pre.begin(), e_pre.end());
-    prompt_rows.insert(prompt_rows.end(), vis_out[0].data.begin(),
-                       vis_out[0].data.begin() + img_tok_count * H);
+  if (full_snap) {
+    // EXACT REPEAT HIT: skip ViT and 100% of prefill!
+    T = full_snap->pos;
+    cap_new = std::clamp<std::size_t>(
+        options.max_tokens == 0 ? 512 : options.max_tokens, 1,
+        2048 - std::min<std::size_t>(T + 8, 2040));
+    if (inst.spec.kind == ModelSpec::Kind::kQwen3Vl) {
+      std::vector<float> cs, sn;
+      std::size_t rope_rows = 0;
+      BuildQwen3VlMrope(pre_ids.size(), 14, post_ids.size(), cap_new, &cs, &sn,
+                        &rope_rows);
+      inst.vlm_lm->SetRope(std::move(cs), std::move(sn), rope_rows);
+    }
+    const auto tr0 = Clock::now();
+    if (!inst.vlm_lm->RestoreSnapshot(*full_snap, error)) return false;
+    tel.cache_restore_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+    tel.cache_hit = true;
+    tel.cache_kind = "full_prefix";
+    tel.cached_prefix_tokens = T;
+    last_hidden = full_snap->last_hidden;
+  } else if (img_snap) {
+    // IMAGE-PREFIX HIT: skip ViT and image-prefix prefill; append only post_ids!
+    const std::size_t P_img = img_snap->pos;
+    T = P_img + post_ids.size();
+    cap_new = std::clamp<std::size_t>(
+        options.max_tokens == 0 ? 512 : options.max_tokens, 1,
+        2048 - std::min<std::size_t>(T + 8, 2040));
+    if (inst.spec.kind == ModelSpec::Kind::kQwen3Vl) {
+      std::vector<float> cs, sn;
+      std::size_t rope_rows = 0;
+      BuildQwen3VlMrope(pre_ids.size(), 14, post_ids.size(), cap_new, &cs, &sn,
+                        &rope_rows);
+      inst.vlm_lm->SetRope(std::move(cs), std::move(sn), rope_rows);
+    }
+    const auto tr0 = Clock::now();
+    if (!inst.vlm_lm->RestoreSnapshot(*img_snap, error)) return false;
+    tel.cache_restore_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+    tel.cache_hit = true;
+    tel.cache_kind = "image_prefix";
+    tel.cached_prefix_tokens = P_img;
+    const auto tp0 = Clock::now();
     const auto e_post = inst.vlm_lm->Embed(post_ids);
-    prompt_rows.insert(prompt_rows.end(), e_post.begin(), e_post.end());
-  }
+    if (!inst.vlm_lm->PrefillAppend(e_post, post_ids.size(), &last_hidden,
+                                    &npu_ms, error)) {
+      return false;
+    }
+    tel.prefill_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+    if (cache_allowed) {
+      prefix_cache.Store(full_key,
+                         inst.vlm_lm->CaptureSnapshot(compat_id, kv_fmt,
+                                                      last_hidden));
+    }
+  } else {
+    // COLD MISS: run ViT, prefill image prefix (cache img_key), append post_ids
+    // (cache full_key).
+    const auto tv0 = Clock::now();
+    mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
+    eng::PaddleRunOptions run_opt;
+    run_opt.runtime = &rt;
+    run_opt.npu_attention_min_tokens = 600;
+    std::unique_ptr<eng::PaddleGraphRunner> vis_runner;
+    if (!is_lfm3) {
+      vis_runner = std::make_unique<eng::PaddleGraphRunner>(inst.vision_graph,
+                                                            &lib, run_opt);
+    }
+    std::vector<eng::PaddleTensor> vis_out;
+    eng::PaddleTensor x_in;
+    if (is_lfm3) {
+      const auto* vw =
+          static_cast<const Lfm3VisionWeights*>(inst.lfm3_vision.get());
+      if (vw == nullptr || !vw->ok) {
+        if (error != nullptr) *error = "lfm3 vision weights not loaded";
+        return false;
+      }
+      eng::PaddleTensor feat;
+      std::size_t ntok = 0;
+      if (quant_engine == nullptr ||
+          !RunLfm3Vision(quant_engine, *vw, img, &feat.data, &ntok, error)) {
+        if (error != nullptr && error->empty())
+          *error = "lfm3 vision tower failed";
+        return false;
+      }
+      feat.shape = {1, static_cast<long long>(ntok), 2048};
+      vis_out.push_back(std::move(feat));
+    } else if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
+      x_in.shape = {1, 3, 1024, 1024};
+      x_in.data = ResizeNormalizeChw(img, 1024, 1024,
+                                     {0.48145466F, 0.4578275F, 0.40821073F},
+                                     {0.26862954F, 0.26130258F, 0.27577711F});
+    } else if (inst.spec.kind == ModelSpec::Kind::kInternVl) {
+      x_in.shape = {1, 3, 448, 448};
+      x_in.data = ResizeNormalizeChw(img, 448, 448, {0.485F, 0.456F, 0.406F},
+                                     {0.229F, 0.224F, 0.225F});
+    } else {
+      x_in.shape = {1, 784, 1536};
+      auto chw = ResizeNormalizeChw(img, 448, 448, {0.5F, 0.5F, 0.5F},
+                                    {0.5F, 0.5F, 0.5F});
+      x_in.data = MakeQwen3VlPatches(chw);
+    }
+    if (!is_lfm3 && !vis_runner->Run(x_in, &vis_out, error)) return false;
+    if (vis_out.empty()) {
+      if (error != nullptr) *error = "vision graph returned no outputs";
+      return false;
+    }
+    const std::size_t img_tok_count = ImageTokenCountFor(inst, vis_out);
+    if (vis_out[0].data.size() < img_tok_count * H) {
+      if (error != nullptr) *error = "vision output size mismatch";
+      return false;
+    }
+    tel.vision_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
 
-  if (inst.spec.kind == ModelSpec::Kind::kQwen3Vl) {
-    std::vector<float> cs, sn;
-    std::size_t rope_rows = 0;
-    BuildQwen3VlMrope(pre_ids.size(), 14, post_ids.size(), cap_new, &cs, &sn,
-                      &rope_rows);
-    inst.vlm_lm->SetRope(std::move(cs), std::move(sn), rope_rows);
-    static constexpr std::array<std::size_t, 3> kDsLayers = {0, 1, 2};
-    for (std::size_t k = 0; k < 3; ++k) {
-      if (1 + k < vis_out.size() &&
-          vis_out[1 + k].data.size() >= img_tok_count * H) {
-        std::vector<float> inj(T * H, 0.0F);
-        std::copy_n(vis_out[1 + k].data.data(), img_tok_count * H,
-                    inj.data() + pre_ids.size() * H);
-        inst.vlm_lm->SetDeepstack(kDsLayers[k], std::move(inj));
+    const std::size_t P_img = pre_ids.size() + img_tok_count;
+    T = P_img + post_ids.size();
+    cap_new = std::clamp<std::size_t>(
+        options.max_tokens == 0 ? 512 : options.max_tokens, 1,
+        2048 - std::min<std::size_t>(T + 8, 2040));
+
+    if (inst.spec.kind == ModelSpec::Kind::kQwen3Vl) {
+      std::vector<float> cs, sn;
+      std::size_t rope_rows = 0;
+      BuildQwen3VlMrope(pre_ids.size(), 14, post_ids.size(), cap_new, &cs, &sn,
+                        &rope_rows);
+      inst.vlm_lm->SetRope(std::move(cs), std::move(sn), rope_rows);
+      static constexpr std::array<std::size_t, 3> kDsLayers = {0, 1, 2};
+      for (std::size_t k = 0; k < 3; ++k) {
+        if (1 + k < vis_out.size() &&
+            vis_out[1 + k].data.size() >= img_tok_count * H) {
+          std::vector<float> inj(P_img * H, 0.0F);
+          std::copy_n(vis_out[1 + k].data.data(), img_tok_count * H,
+                      inj.data() + pre_ids.size() * H);
+          inst.vlm_lm->SetDeepstack(kDsLayers[k], std::move(inj));
+        }
       }
     }
+
+    const auto tp0 = Clock::now();
+    std::vector<float> img_rows;
+    img_rows.reserve(P_img * H);
+    const auto e_pre = inst.vlm_lm->Embed(pre_ids);
+    img_rows.insert(img_rows.end(), e_pre.begin(), e_pre.end());
+    img_rows.insert(img_rows.end(), vis_out[0].data.begin(),
+                    vis_out[0].data.begin() + img_tok_count * H);
+    std::vector<float> img_last_hidden;
+    if (!inst.vlm_lm->PrefillPrefix(img_rows, P_img, &img_last_hidden, &npu_ms,
+                                    error)) {
+      return false;
+    }
+    if (cache_allowed) {
+      prefix_cache.Store(img_key,
+                         inst.vlm_lm->CaptureSnapshot(compat_id, kv_fmt,
+                                                      img_last_hidden));
+    }
+    const auto e_post = inst.vlm_lm->Embed(post_ids);
+    if (!inst.vlm_lm->PrefillAppend(e_post, post_ids.size(), &last_hidden,
+                                    &npu_ms, error)) {
+      return false;
+    }
+    if (cache_allowed) {
+      prefix_cache.Store(full_key,
+                         inst.vlm_lm->CaptureSnapshot(compat_id, kv_fmt,
+                                                      last_hidden));
+    }
+    tel.prefill_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+  }
+
+  std::vector<mbufo::sampling::TokenId> history;
+  history.reserve(pre_ids.size() + post_ids.size());
+  history.insert(history.end(), pre_ids.begin(), pre_ids.end());
+  history.insert(history.end(), post_ids.begin(), post_ids.end());
+  mbufo::sampling::SamplerState sampler(sc, history);
+
+  eng::VlmGenerateOptions gen_opt;
+  gen_opt.sampler = &sampler;
+
+  static const bool prof_on = std::getenv("MBUFO_VISION_PROF") != nullptr;
+  if (prof_on) {
+    std::memset(core::npu::qwen3_detail::g_prof2, 0,
+                sizeof(core::npu::qwen3_detail::g_prof2));
+    std::memset(core::npu::qwen3_detail::g_prof, 0,
+                sizeof(core::npu::qwen3_detail::g_prof));
+    if (quant_engine != nullptr) quant_engine->ResetStats();
   }
 
   std::vector<std::uint32_t> gen_ids;
-  eng::VlmLmStats st;
-  static const bool prof_on = std::getenv("MBUFO_VISION_PROF") != nullptr;
-  if (prof_on) {
-    std::memset(core::npu::qwen3_detail::g_prof2, 0, sizeof(core::npu::qwen3_detail::g_prof2));
-    std::memset(core::npu::qwen3_detail::g_prof, 0, sizeof(core::npu::qwen3_detail::g_prof));
-    if (quant_engine != nullptr) quant_engine->ResetStats();
-
-  }
-  if (!inst.vlm_lm->Generate(prompt_rows, T, cap_new, &gen_ids, &st, error)) {
+  const auto td0 = Clock::now();
+  if (!inst.vlm_lm->DecodeFromHidden(last_hidden, cap_new, gen_opt, &gen_ids,
+                                     &npu_ms, error)) {
     return false;
   }
+  tel.decode_ms =
+      std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+  tel.npu_ms = npu_ms;
+
   if (prof_on) {
     using namespace core::npu::qwen3_detail;
-    static const char* nm[] = {"reads+resid", "in-norm", "qkv-gemm", "qknorm+rope", "attention", "o-gemm+kvcopy",
-                               "resid+post-norm", "gateup-gemm", "silu*up", "down-gemm", "kv-commit"};
+    static const char* nm[] = {"reads+resid", "in-norm", "qkv-gemm",
+                               "qknorm+rope", "attention", "o-gemm+kvcopy",
+                               "resid+post-norm", "gateup-gemm", "silu*up",
+                               "down-gemm", "kv-commit"};
     for (int r = 0; r < 2; ++r) {
-      std::fprintf(stderr, "[vision-prof] %s (%.0f calls, %zu new):", r == 0 ? "decode" : "prefill", g_prof2[r][11], gen_ids.size());
-      for (int k = 0; k < 11; ++k) std::fprintf(stderr, " %s %.0f", nm[k], g_prof2[r][k]);
+      std::fprintf(stderr, "[vision-prof] %s (%.0f calls, %zu new):",
+                   r == 0 ? "decode" : "prefill", g_prof2[r][11],
+                   gen_ids.size());
+      for (int k = 0; k < 11; ++k)
+        std::fprintf(stderr, " %s %.0f", nm[k], g_prof2[r][k]);
       std::fprintf(stderr, "\n");
     }
-    std::fprintf(stderr, "[vision-prof] run_layers %.0f linear %.0f head %.0f reads %.0f | prefill %.0fms decode %.0fms npu %.0fms\n",
-                 g_prof[0], g_prof[1], g_prof[2], g_prof[3], st.prefill_ms, st.decode_ms, st.npu_ms);
-    const auto& gs = quant_engine->stats();
-    std::fprintf(stderr, "[vision-prof] gemm calls=%llu wall=%.0f npu=%.0f host=%.0f (%.0f%% host)\n",
-                 (unsigned long long)gs.calls, gs.wall_ms, gs.npu_ms, gs.host_ms(),
-                 100.0 * gs.host_ms() / std::max(gs.wall_ms, 1e-9));
+    std::fprintf(stderr,
+                 "[vision-prof] run_layers %.0f linear %.0f head %.0f reads "
+                 "%.0f | vis %.0fms prefill %.0fms decode %.0fms npu %.0fms "
+                 "cache=%s(%zu)\n",
+                 g_prof[0], g_prof[1], g_prof[2], g_prof[3], tel.vision_ms,
+                 tel.prefill_ms, tel.decode_ms, tel.npu_ms,
+                 tel.cache_kind.c_str(), tel.cached_prefix_tokens);
   }
 
   *reply_text = inst.tokenizer.Decode(gen_ids);
-  if (prompt_tokens != nullptr)
-    *prompt_tokens = T;
-  if (completion_tokens != nullptr)
-    *completion_tokens = gen_ids.size();
+  if (prompt_tokens != nullptr) *prompt_tokens = T;
+  if (completion_tokens != nullptr) *completion_tokens = gen_ids.size();
+  if (telemetry != nullptr) *telemetry = std::move(tel);
   return true;
 }
 
@@ -1904,9 +2220,12 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
                             : "Transcribe all visible text in this image "
                               "accurately without commentary.")
                      : std::string(prompt);
+  NpuVisionRequestOptions ocr_opt;
+  ocr_opt.max_tokens = 768;
   if (!RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
-                       impl()->hrx_rt.quant(), image_bytes, ocr_prompt, 768,
-                       &reply, &p_tok, &c_tok, error)) {
+                       impl()->hrx_rt.quant(), impl()->prefix_cache,
+                       image_bytes, ocr_prompt, ocr_opt, &reply, &p_tok,
+                       &c_tok, nullptr, error)) {
     return false;
   }
   json::Value out = json::Value::object();
@@ -1924,6 +2243,20 @@ bool NpuVisionService::RunVisionChat(
     std::span<const std::uint8_t> image_bytes, std::string_view prompt,
     std::size_t max_tokens, std::string* used_model, std::string* reply_text,
     std::size_t* prompt_tokens, std::size_t* completion_tokens,
+    std::string* error) {
+  NpuVisionRequestOptions opt;
+  opt.max_tokens = max_tokens;
+  return RunVisionChatWithOptions(requested_model, image_bytes, prompt, opt,
+                                  used_model, reply_text, prompt_tokens,
+                                  completion_tokens, nullptr, error);
+}
+
+bool NpuVisionService::RunVisionChatWithOptions(
+    const std::string& requested_model,
+    std::span<const std::uint8_t> image_bytes, std::string_view prompt,
+    const NpuVisionRequestOptions& options, std::string* used_model,
+    std::string* reply_text, std::size_t* prompt_tokens,
+    std::size_t* completion_tokens, NpuVisionTelemetry* telemetry,
     std::string* error) {
   std::lock_guard lock(impl()->mu);
   LoadedInstance* inst = impl()->FindLoaded(requested_model, "embedding");
@@ -1968,8 +2301,18 @@ bool NpuVisionService::RunVisionChat(
   }
 
   return RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
-                         impl()->hrx_rt.quant(), image_bytes, prompt, max_tokens,
-                         reply_text, prompt_tokens, completion_tokens, error);
+                         impl()->hrx_rt.quant(), impl()->prefix_cache,
+                         image_bytes, prompt, options, reply_text,
+                         prompt_tokens, completion_tokens, telemetry, error);
+}
+
+void NpuVisionService::SetPrefixCacheDiskDir(const std::string& dir,
+                                             std::size_t budget_bytes) {
+  impl()->prefix_cache.SetDiskDir(dir, budget_bytes);
+}
+
+mbufo::core::npu::NpuPrefixCacheStats NpuVisionService::PrefixCacheStats() const {
+  return impl()->prefix_cache.Stats();
 }
 
 bool NpuVisionService::RunVisionEmbed(const std::string& requested_model,
