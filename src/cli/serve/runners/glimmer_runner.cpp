@@ -488,8 +488,9 @@ public:
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = shared_draft_ != nullptr,
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0,
+                .batched_multi_token_decode = shared_draft_ != nullptr,
+                .batched_multi_token_decode_max_width =
+                    shared_draft_ != nullptr ? std::size_t{8} : std::size_t{0},
                 .prefix_reuse = false,
                 .mixed_prefill_decode = shared_draft_ == nullptr,
             },
@@ -634,9 +635,14 @@ public:
     if (glimmer.speculative_enabled()) {
       // DFlash: capture the tapped-layer features of every prompt row during
       // the prefill; the draft is primed with them once the prompt is complete.
-      if (offset == 0)
-        glimmer.ResetSpeculative();
       const auto tap_ids = glimmer.draft().TargetHiddenLayerIds();
+      if (offset == 0) {
+        glimmer.ResetSpeculative();
+        // A previous request on this session may have left speculation for
+        // plain batched decode (taps off); re-arm them for this prompt.
+        if (!glimmer.session().EnableDraftTaps(tap_ids, &error))
+          throw std::runtime_error("Glimmer draft taps failed: " + error);
+      }
       GlimmerSession::TapSink sink;
       sink.layers.assign(tap_ids.begin(), tap_ids.end());
       std::vector<float> staging;
@@ -810,11 +816,71 @@ public:
     return result;
   }
 
+  // Leaves speculation for every lane of a multi-request decode batch (see
+  // DecodeBatch). A lane with a pending speculative token has not forwarded it
+  // through the target yet, so its logits are stale: forward those tokens in one
+  // joint pass first, then mark the lane plain.
+  void DemoteSpeculation(std::span<const TextRunnerDecode> decodes) const {
+    std::vector<std::int32_t> tokens;
+    std::vector<std::size_t> lanes;
+    tokens.reserve(decodes.size());
+    // Draft feature taps make the engine refuse the joint decode pass; they
+    // are only needed while speculating.
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      auto& g = RequireGlimmerState(decodes[i].state.get());
+      if (g.speculative_enabled()) {
+        std::string tap_error;
+        (void)g.session().EnableDraftTaps(std::span<const std::uint32_t>{},
+                                          &tap_error);
+      }
+    }
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      auto& glimmer = RequireGlimmerState(decodes[i].state.get());
+      if (!glimmer.speculative_enabled())
+        continue;
+      if (glimmer.speculative_pending() && !glimmer.committed().empty()) {
+        tokens.push_back(glimmer.committed().back());
+        lanes.push_back(i);
+      }
+    }
+    std::vector<GlimmerSession::BatchItem> items;
+    items.reserve(lanes.size());
+    for (std::size_t k = 0; k < lanes.size(); ++k) {
+      auto& glimmer = RequireGlimmerState(decodes[lanes[k]].state.get());
+      items.push_back(
+          {&glimmer.session(), std::span<const std::int32_t>(&tokens[k], 1)});
+    }
+    std::string error;
+    if (items.size() >= 2 && GlimmerSession::StepBatchExact(items, &error)) {
+      // joint pass done
+    } else {
+      for (std::size_t k = 0; k < lanes.size(); ++k) {
+        auto& glimmer = RequireGlimmerState(decodes[lanes[k]].state.get());
+        if (!glimmer.session().Evaluate(tokens[k], &error))
+          throw std::runtime_error("Glimmer speculation hand-off failed: " +
+                                   error);
+      }
+    }
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      auto& glimmer = RequireGlimmerState(decodes[i].state.get());
+      if (glimmer.speculative_enabled())
+        glimmer.ResetSpeculative();
+    }
+  }
+
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2 || shared_draft_ != nullptr) {
+    if (decodes.size() < 2) {
       return SerialDecodeBatch(decodes);
     }
+    // Several resident requests share one draft model, so drafting serializes
+    // them (every switch re-primes the draft) and each round wastes a verify
+    // pass: 4 clients measured 8 tok/s against 35 tok/s plain-batched. Past one
+    // request the lanes drop to plain batched decode for the rest of their
+    // generation: forward each lane's committed-but-pending token, then share
+    // one weight read per step like the non-speculative runner.
+    if (shared_draft_ != nullptr)
+      DemoteSpeculation(decodes);
     std::vector<std::int32_t> pending;
     pending.reserve(decodes.size());
     std::vector<std::size_t> active;

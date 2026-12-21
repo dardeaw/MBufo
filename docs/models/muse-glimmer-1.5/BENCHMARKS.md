@@ -74,9 +74,13 @@ these runs; the cause of the difference was not isolated. Greedy output matches 
 prompt 1; on prompts 2 and 3 it diverges after 111 and 559 characters (batched
 verification rounds differently from single-row decode at near-tied logits).
 
-DFlash2 serves one stream at a time: 4 concurrent clients reach only 8 tok/s
-aggregate with the draft on, against 35.5 tok/s without it. Use plain decoding
-when several clients are active.
+DFlash2 is a one-stream accelerator, so with two or more resident requests the
+runner now demotes every lane to plain joint batched decode (draft taps off, the
+pending token forwarded in one shared pass) instead of serializing drafts. Before
+this change 4 concurrent clients reached only 8 tok/s aggregate with the draft on;
+now they reach 35.5 tok/s (the same as the draft-off server), while a single
+client keeps the full DFlash2 rate (49.5 / 29.5 / 65.5 tok/s). A new request on a
+session re-arms the draft taps, so speculation returns once the load drops.
 
 ## Verification suite
 

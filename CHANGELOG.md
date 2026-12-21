@@ -29,7 +29,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ### Known limitations
 - Glimmer prefill target of 550 tok/s was **not reached** (460-470): 73% of prefill time is the tiled F16 WMMA GEMM at about 35 TFLOPS; a hipBLASLt A/B gave +1%. Per-chunk weight dequantization costs another 11% because prefix-cache boundaries split long prompts into 2,048-token passes.
-- Glimmer with DFlash2 is single-stream: 4 concurrent clients reach only 8 tok/s aggregate (plain batched decode: 35.5 tok/s). Use plain decoding for concurrent serving.
+- Glimmer with DFlash2: speculation applies to a lone stream; with two or more active requests the lanes fall back to plain joint batched decode (4 clients: 35.5 tok/s aggregate, up from 8 tok/s before the fix). Plain batched decode is still below llama.cpp (47.9 tok/s at 4 clients).
 - Glimmer greedy output with DFlash2 diverges from plain decoding at near-tied logits in 2 of 3 prompts (batched verification numerics); not bit-identical.
 - No split-K or flash-attention changes were made in this release: Glimmer already uses the shared WMMA flash prefill and Split-K decode readers, and NemoChonk keeps its own attention kernels.
 - `mbufo.service` on `.55` still sets `LD_LIBRARY_PATH=/opt/rocm/lib`; the NPU node there is wedged and needs a driver reset.
