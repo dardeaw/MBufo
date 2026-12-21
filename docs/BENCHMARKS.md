@@ -156,3 +156,7 @@ Cold prompts, 1 client: 3044 tokens 8.2 s -> 0.51 s; 2317-3948 tokens now 5755-6
 ## inkling: cold output is not repeatable between runs (open, not caused by the merge), 2026-12-21
 
 4 fixed ~700-word prompts, temperature 0, 40 tokens, fresh server per run: sequential vs sequential differs in 1 of 4 prompts; sequential vs concurrent differs in 1-3 of 4; concurrent vs concurrent differs in 4 of 4. Repeats on one server (prompt cache hits) are identical 4/4. So the engine's cold prefill/decode result varies run to run (not concurrency, not the lane merge: merge off behaves the same). Root cause not found; inkling returns no logprobs, so the first differing step is not located yet.
+
+## Glimmer regression after the scheduler / runner changes, 2026-12-21
+
+`tools/bench/verify_suite.py --url` against a Glimmer 30B server (context 16384): plain `--suites semantic,tools_noop,tool_ladder --tool-lengths 0,2048,8192` 9/9 pass; `--speculative dflash2` (dflash-Q4_K_M draft) `--tool-lengths 0,2048` 6/6 pass.
