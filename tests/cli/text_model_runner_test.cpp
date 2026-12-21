@@ -1757,8 +1757,8 @@ void TestRamLearnsDivergenceBoundaries() {
   const auto [third_cached, third_steps] = run(conversation(1000, 30000));
   Expect(third_cached == 1000 && third_steps == std::vector<std::size_t>{600},
          "later conversations restore the learned boundary exactly");
-  const auto [short_cached, short_steps] = run(conversation(300, 40000));
-  Expect(short_cached == 0 && short_steps == std::vector<std::size_t>{900},
+  const auto [short_cached, short_steps] = run(conversation(32, 40000));
+  Expect(short_cached == 0 && short_steps == std::vector<std::size_t>{632},
          "a short shared prefix is not worth an extra checkpoint");
   // An edit near the end diverges inside this request's own final tokens;
   // its stable checkpoint covers that, so no extra copy is taken.

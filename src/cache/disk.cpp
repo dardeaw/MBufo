@@ -1294,27 +1294,41 @@ struct DiskStore::Impl {
     };
     // Even invalid manifests are removed and that removal made durable before
     // dependencies: a crash must never resurrect a manifest with deleted bytes.
-    // Sweep only the orphans: each directory is walked once, unlinked
-    // orphans subtract their bytes from stats.managed_bytes (see Remove),
-    // and a final read of the counter replaces the old reconcile re-scan.
-    // A failed unlink throws before this point, leaving recovery_required
-    // set so publication stays refused until a later pass succeeds.
-    Scan(manifests, [&](const auto& name, const auto&) {
+    // Sweep only the orphans in a single walk per directory, while
+    // accumulating the byte total of surviving referenced files. After a
+    // failed unlink syscall whose outcome was uncertain (file vanished on
+    // disk while Remove() threw before subtracting info.size), reconciling
+    // stats.managed_bytes from the surviving namespace avoids permanent
+    // byte-accounting drift without adding a second directory walk.
+    std::uint64_t remaining_bytes{};
+    Scan(manifests, [&](const auto& name, const DiskStat& st) {
       check_stop();
       auto id = ParseName(name);
-      if (id && !referenced(&manifests, *id))
+      if (!id)
+        return;
+      if (!referenced(&manifests, *id))
         (void)Remove(manifests, name);
+      else
+        remaining_bytes = Add(remaining_bytes, st.st_size);
     });
     SyncDir(manifests);
     for (const platform::Directory* directory :
          {&chunks, &private_files, &temporary}) {
-      Scan(*directory, [&](const auto& name, const auto&) {
+      Scan(*directory, [&](const auto& name, const DiskStat& st) {
         check_stop();
         auto id = ParseName(name);
-        if (id && !referenced(directory, *id))
+        if (!id)
+          return;
+        if (!referenced(directory, *id))
           (void)Remove(*directory, name);
+        else
+          remaining_bytes = Add(remaining_bytes, st.st_size);
       });
       SyncDir(*directory);
+    }
+    {
+      std::lock_guard guard(stats_mutex);
+      stats.managed_bytes = remaining_bytes;
     }
     recovery_required = false;
   }

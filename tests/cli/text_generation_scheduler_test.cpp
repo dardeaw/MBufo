@@ -2519,9 +2519,13 @@ void TestSnapshotDoesNotBlockOtherRequests() {
     const auto second_result = result.get();
     Expect(second_result.tokens == ExpectedTokens(2, 7),
            "other request stays independent");
-    Expect(second_result.max_prefill_chunk_tokens == 2 &&
-               second_result.prefill_chunks == 4,
-           "prefill stays bounded while an already-published request captures");
+    // No decoder is runnable while first is blocked in snapshot capture, so
+    // StepPrefill expands the peer step to max(decode_active_tokens,
+    // PeerPrefillTokens()) (default 2048), letting the 7-token prompt finish
+    // in a single pass.
+    Expect(second_result.max_prefill_chunk_tokens == 7 &&
+               second_result.prefill_chunks == 1,
+           "peer prefill uses peer budget while an already-published request captures");
     const auto first_result = first.Wait();
     Expect(first_result.tokens == ExpectedTokens(1, 7),
            "captured request resumes exactly");

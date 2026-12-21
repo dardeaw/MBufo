@@ -606,7 +606,7 @@ void SharedPeerReusesTheCurrentStableCapture() {
   for (const bool settled : {false, true}) {
     auto runner = std::make_shared<Runner>();
     TextRunnerPool pool(runner, 2);
-    std::vector<TextRunnerToken> prompt(40);
+    std::vector<TextRunnerToken> prompt(37);
     std::iota(prompt.begin(), prompt.end(), 10);
     auto leader = pool.Acquire(prompt, {}, {}, {}, true, 33);
     const auto first = leader.Prefill(64);
@@ -616,10 +616,10 @@ void SharedPeerReusesTheCurrentStableCapture() {
     assert(leader.ShareCheckpoint(prompt.size()) == 33 &&
            "sharing inserted an extra prefill after the stable boundary");
     const auto last = leader.Prefill(64);
-    assert(last.consumed_tokens == 7 && last.decode_ready);
+    assert(last.consumed_tokens == 4 && last.decode_ready);
     auto peer = pool.Acquire(prompt, {}, {}, {}, true, 33);
     assert(peer.cached_prompt_tokens() == 33);
-    assert(peer.Prefill(64).consumed_tokens == 7);
+    assert(peer.Prefill(64).consumed_tokens == 4);
     assert(Generate(peer) == Generate(leader));
     peer.Invalidate();
     leader.Invalidate();

@@ -103,7 +103,7 @@ struct AsrService::Impl {
       if (!options.runner) return;
     }
 #else
-    if (want_npu) {
+    if (!options.runner && want_npu) {
       initialization_error =
           "NPU backend requested for ASR, but NPU support is not compiled in";
       return;

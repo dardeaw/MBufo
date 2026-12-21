@@ -1213,8 +1213,9 @@ void TestCompatibilityRequests() {
     server.backend->reasoning.enabled = false;
     response_body(server.Post(endpoint.path, body.dump()));
     const auto preset = server.backend->LastCall().sampling;
-    assert(preset.temperature == 0.7F && preset.top_p == 0.8F &&
-           preset.top_k == 20 && preset.presence_penalty == 1.5F);
+    assert(preset.temperature == 0.7F && preset.top_p == 0.95F &&
+           preset.top_k == 40 && preset.min_p == 0.05F &&
+           preset.presence_penalty == 1.5F);
     server.backend->defaults.sampling.top_k = 0;
     server.backend->defaults.supplied.top_k = true;
     body["temperature"] = 0;
@@ -1222,7 +1223,7 @@ void TestCompatibilityRequests() {
     response_body(server.Post(endpoint.path, body.dump()));
     const auto overridden = server.backend->LastCall().sampling;
     assert(overridden.temperature == 0 && overridden.top_k == 0 &&
-           overridden.top_p == 0.8F && overridden.presence_penalty == 0);
+           overridden.top_p == 0.95F && overridden.presence_penalty == 0);
     server.backend->defaults = {};
     server.backend->reasoning = {};
     body["model"] = "test";

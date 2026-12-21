@@ -352,13 +352,17 @@ void CheapCheckpointsGiveWayFirst() {
 }
 void ReusedCheapCheckpointKeepsRecency() {
   // A short checkpoint restored one request ago is not cheap any more: its
-  // next turn would be a full miss (state-edges). It competes by recency.
+  // next turn would be a full miss (state-edges). Once `idle` has aged out of
+  // length-aware work protection (elapsed >= 16 tokens), they compete by
+  // recency.
   PressureFixture f;
   const auto idle = f.Add(Conversation(1, 16));
   const auto restored = f.Add(Conversation(2, 7));
   const auto other = f.Add(Conversation(3, 7));
+  const auto third = f.Add(Conversation(4, 7));
   f.policy.Touch(restored);
   assert(f.Reclaim() == other);
+  assert(f.Reclaim() == third);
   assert(f.Reclaim() == idle);
   assert(f.Reclaim() == restored);
 }

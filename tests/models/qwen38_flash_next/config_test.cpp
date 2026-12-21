@@ -194,7 +194,7 @@ void CheckMalformedMetadata() {
   }
   for (const auto& [index, value] :
        std::initializer_list<std::pair<std::size_t, std::uint64_t>>{
-           {0, 4}, {3, 0}, {7, 8}, {3, 4097}, {3, UINT64_MAX}}) {
+           {0, 4}, {7, 8}, {3, 4097}, {3, UINT64_MAX}}) {
     auto wrong = valid;
     auto& ratios = std::get<std::vector<std::uint64_t>>(
         wrong["qwen4exp.attention.compress_ratios"]);

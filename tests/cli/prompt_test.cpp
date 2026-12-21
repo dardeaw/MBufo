@@ -47,7 +47,7 @@ void TestExplicitFlags() {
       zero->sampling_supplied);
   assert(sampling.temperature == 0 && sampling.top_k == 0 &&
          sampling.presence_penalty == 0 && sampling.seed == 0);
-  assert(sampling.top_p == 0.8F);
+  assert(sampling.top_p == 0.95F);
 }
 
 void TestFlashMtpFlags() {

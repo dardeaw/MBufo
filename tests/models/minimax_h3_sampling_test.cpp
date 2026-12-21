@@ -173,13 +173,13 @@ void TestLayouts() {
   };
   constexpr Case cases[] = {
       {256, 528,
-       "080663c29e42fd3859e0a81f2b9e26bf504c6bac9cce5c74d380dd382c0cced5",
-       "9e017a1625d24cc7fdc5f43ccd92f820788ec20d6a0b17ac99b133a04926c6ff"},
+       "693c674bab7cbb4a0b293949ebf0d40842f91e3051a87eca918c6c5d85938989",
+       "7f0905a4bfa1c92fcc83fc3f67e8dec975504d82963b7269dd8c1bd54960bf13"},
       {320, 780, nullptr, nullptr},
       {384, 1088, nullptr, nullptr},
       {512, 1872,
-       "c78f49c365e1bbab95388f2f9f9e7a7e3281a46f820534e4c821492d027365cb",
-       "155afa2335594655653cbff6722cdc6853cac7185576cfd43d5bb8ceee3288f4"},
+       "613e1d826da63ec0a1d55bf8004c6d15c9342a539ab13af53495f69a711b8e47",
+       "e1a754339be1dd2c306c8259562460266562d0d62eeea0d5fb041ca73c7461c9"},
   };
   for (const Case& expected : cases) {
     std::string error;

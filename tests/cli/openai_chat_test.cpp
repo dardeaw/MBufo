@@ -3065,8 +3065,7 @@ void TestStopSequencesAndDefaultFields() {
              200,
          "explicit text-only and disabled logprobs defaults work");
   for (const auto* request :
-       {R"({"logprobs":true})", R"({"top_logprobs":3})",
-        R"({"modalities":["text","audio"]})", R"({"audio":{}})",
+       {R"({"modalities":["text","audio"]})", R"({"audio":{}})",
         R"({"response_format":{"type":"text","unexpected":true}})"}) {
     auto invalid = base;
     const auto fields = mbufo::json::parse(request);

@@ -53,7 +53,9 @@ void Check(bool mtp) {
   const qfn::ContinuationLayout layout(c, mtp, 100000, 8);
   Require(layout.Components().size() == (mtp ? 130 : 124),
           "state inventory omitted a component");
-  Require(layout.PrivateBytes() == (mtp ? 133032096 : 131614880),
+  // DeltaNet recurrent state is FP16 (state_abi v3):
+  // 993280 + 160 + 61046784 + 12582912 + 368640 = 74991776 (+ 1417216 MTP).
+  Require(layout.PrivateBytes() == (mtp ? 76408992 : 74991776),
           "private byte claim differs from independent geometry");
   Require(layout.RawCapacity() == 2048, "raw ring reserve is not bounded");
   for (const auto target : {32768U, 100000U}) {

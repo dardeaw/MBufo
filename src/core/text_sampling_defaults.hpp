@@ -44,8 +44,8 @@ inline TextModelPreset TextPreset(const core::ModelConfig& config) {
        config.vocab_size == 248320))
     return TextModelPreset::kQwen38;
   // qwen35 shares the Qwen3.8 official sampling (thinking 1.0/0.95/20,
-  // non-thinking 0.7/0.8/20 + presence 1.5) but is its own preset so
-  // the 64-layer/5120 Flash-Next fingerprint above stays the only
+  // non-thinking 0.7/0.95/40/min_p 0.05 + presence 1.5) but is its own preset
+  // so the 64-layer/5120 Flash-Next fingerprint above stays the only
   // kQwen38 trigger. Default arch in ModelConfig is already "qwen35".
   if (config.architecture == "qwen35" ||
       config.architecture == "qwen35moe")

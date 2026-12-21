@@ -162,8 +162,9 @@ def main():
     check(["serve", "llm", "--log-level=debug", "--model", "missing.gguf"], 1,
           "Error loading model")
     check(["bench", "--help"], 0, "Path to GGUF model file (required)")
-    for args in (["serve"], ["serve", "llm"], ["bench"],
-                 ["serve", "llm", "--model", ""], ["bench", "--model", ""]):
+    # serve / serve llm are always registry-backed and start without --model;
+    # bench still requires an explicit non-empty model path.
+    for args in (["bench"], ["bench", "--model", ""]):
         check(args, 2, "--model <PATH> is required")
     check(["bench", "--model", "missing.gguf"], 1,
           "Error loading GGUF model 'missing.gguf'")
