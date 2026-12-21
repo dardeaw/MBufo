@@ -1,10 +1,11 @@
 # Mistral 5 Nano (95B-A7B Preview) benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-21
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-22
 with the standard harnesses (`tools/bench/v2fast_bench.py` for single-stream,
 `tools/bench/serving_bench.py throughput` for multi-stream) against
-`mbufo-v1.2.0-r7`. Weights: `MXFP4_MOE` (2 shards) + Q8_0 MTP sidecar,
-`--kv-quant q8`.
+`mbufo-v1.2.0-r7`. Weights: `MXFP4_MOE` (2 shards) + Q8_0 MTP sidecar
+(speculative decoding on by default), `--kv-quant q8`, thinking off, quiet
+machine (no other benchmark or request running during the runs).
 
 ## llama.cpp comparison
 
@@ -23,86 +24,101 @@ only (below), not against another engine.
 
 This is a smoke test, not a quality evaluation: no recall ladder, no
 perplexity, no reference comparison. Greedy output is byte-identical between
-plain and MTP decoding on all three MTP prompts measured earlier
-(acceptance 106–189 of 122–300 drafted).
+plain and MTP decoding on the three MTP prompts measured earlier
+(acceptance 106-189 of 122-300 drafted).
 
-## Single-stream speed (`v2fast_bench.py`, MXFP4_MOE, MTP on, `-c 262144 -j 1`)
+## Single-stream cold prefill, 2K to 246K (`v2fast_bench.py`, `-c 262144`, `--sessions 1`)
 
-Cold prefill ladder — unique-nonce filler, no prefix reuse, server-side
-`prompt_tokens_per_second`:
+Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
+`prompt_tokens_per_second`, one request per rung:
 
-| Target | Actual tokens | Prefill |
-| --- | ---: | ---: |
-| 2048 | 1,688 | 1,811 tok/s |
-| 4096 | 3,863 | 623 tok/s |
-| 8192 | 8,473 | 1,779 tok/s |
-| 16384 | 16,378 | 1,115 tok/s |
-| 32768 | 32,303 | 1,082 tok/s |
-| 65536 | 67,556 | 1,201 tok/s |
+| Target | Actual tokens | Prefill | Wall |
+| --- | ---: | ---: | ---: |
+| 2048 | 1,689 | 2,040 tok/s | 0.9 s |
+| 4096 | 3,864 | 2,021 tok/s | 2.0 s |
+| 8192 | 8,600 | 1,982 tok/s | 4.4 s |
+| 16384 | 15,694 | 2,114 tok/s | 7.5 s |
+| 32768 | 35,314 | 2,012 tok/s | 17.7 s |
+| 65536 | 61,805 | 2,147 tok/s | 29.0 s |
+| 131072 | 133,093 | 2,079 tok/s | 64.3 s |
+| 250000 | 246,276 | 1,957 tok/s | 126.3 s |
 
-The 4096 rung reads low in this run (first-touch page-in of the weights
-after the tiny 2048 rung); treat ~1.1–1.8k tok/s as the steady prefill band.
-Earlier `verify_suite.py` ladder runs (2026-12-21, `-c 140000`) measured
-1,974–2,103 tok/s at 2K/32K/128K — same order, run-to-run variance dominates
-the difference. Only rungs up to 64K are reported here by scope.
+Prefill is flat at about 2.0-2.1K tok/s from 2K to 246K tokens (spread
+1,957-2,147, +-5%). Prompts under about 1K tokens read lower (1.2-1.8K tok/s)
+because of fixed per-pass cost, not throughput.
 
-Decode scenarios (server-side `completion_tokens_per_second`, MTP instance):
+### Run-to-run stability
 
-| Scenario | Temp | Decode | Draft accepted/proposed |
-| --- | ---: | ---: | --- |
-| prose | 0.4 | 37.0 tok/s | — (draft disengaged at temp>0) |
-| fibonacci | 0.4 | 36.8 tok/s | — |
-| json | 0 | 80.2 tok/s | 65 / 100 |
-| greedy code | 0 | 76.1 tok/s | 75 / 110 |
-| repetitive | 0 | 76.3 tok/s | 149 / 227 |
+An earlier pass of this ladder on the shared production server (other models
+resident) read 623-1,811 tok/s with unexplained dips (4K rung 623, 16K-64K
+about 1.1-1.2K). That was not reproducible on an otherwise idle machine: this
+pass, a repeat on the same build with `--sessions 2`, the production binary and
+the release build all gave 1,935-2,127 tok/s on the 2K-16K rungs (about 20
+single requests, plus 4-request groups at 1.5K-16K tokens: 1,985-2,123), and the
+first request after a fresh model load is not slower (2,062 tok/s). The
+engine itself is stable; the earlier dips are consistent with other work
+competing for the GPU or unified memory (the host runs close to its RAM limit
+with `vm.swappiness=100` and several resident models), but that cause was
+not proven. Quote prefill numbers only from an idle machine.
 
-Plain (no-MTP) decode is 38 tok/s (earlier measurement); at temperature 0
-the MTP sidecar roughly doubles it on structured/repetitive output.
+## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
-## Multi-stream throughput (`serving_bench.py throughput`, C1–C8)
+Server-side `completion_tokens_per_second`, MTP on:
 
-Plain launch (`-j 8`, `-c 32768`, kv q8; the server auto-engages the MTP
-sidecar at low concurrency — draft share collapses by C6–C8), homogeneous
-corpus, `canonical-serving-v1`, 128 output tokens, temp 0, 3 repetitions:
+| Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
+| --- | ---: | ---: | ---: | --- |
+| prose | 0.4 | 256 | 37.0 tok/s | none (draft disengaged at temp > 0) |
+| fibonacci | 0.4 | 256 | 37.0 tok/s | none |
+| json | 0 | 101 | 78.5 tok/s | 62 / 98 |
+| greedy code | 0 | 128 | 72.9 tok/s | 72 / 109 |
+| repetitive | 0 | 256 | 67.3 tok/s | 133 / 230 |
 
-| Concurrency | Aggregate output | TTFT median | ITL median | ITL max p95 |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 66.0 tok/s | 325 ms | 12.6 ms | 72 ms |
-| 2 | 75.4 tok/s | 655 ms | 19.4 ms | 1,293 ms |
-| 4 | 90.1 tok/s | 1,317 ms | 33.1 ms | 190 ms |
-| 6 | 102.8 tok/s | 1,989 ms | 41.5 ms | 1,863 ms |
-| 8 | 116.4 tok/s | 2,665 ms | 48.0 ms | 183 ms |
+Plain (no-MTP) decode is 38 tok/s; at temperature 0 the MTP sidecar roughly
+doubles it on structured and repetitive output.
 
-Execution plan reported `serial-fallback` at every level (physical width 1);
-aggregate throughput still scales 1.8x from C1 to C8. The >1s max-ITL
-spikes at C2/C6 coincide with concurrent prefill rounds (prefill blocking
-decode slots) — the fairness probe (`serving_bench.py fairness`) quantifies
-exactly this effect; not run in this pass.
+## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
+
+Server: `--sessions 8 -c 32768`, kv q8, MTP sidecar on. Homogeneous corpus,
+`canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
+repetitions per level:
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 3 | 65.4 | 80.2 | 12.6 / 13.4 ms | 1.92 / 2.02 s | 1,316 |
+| 2 | 6 | 83.8 | 55.0 | 18.9 / 20.0 ms | 3.02 / 3.11 s | 1,295 |
+| 4 | 12 | 90.4 | 31.1 | 33.3 / 34.6 ms | 5.54 / 5.72 s | 1,280 |
+| 6 | 18 | 108.0 | 25.4 | 40.1 / 40.9 ms | 7.09 / 7.18 s | 1,269 |
+| 8 | 24 | 115.0 | 20.8 | 48.9 / 49.5 ms | 8.88 / 8.95 s | 1,269 |
+
+Aggregate output scales 1.76x from C1 to C8. The draft is engaged at low
+concurrency (C1 232/342 drafted tokens accepted) and effectively off from C6
+(18/37, 11/12). TTFT is not reported by this harness version (columns `-`).
+The fairness probe (`serving_bench.py fairness`) was not run.
 
 ## Verification suite
 
 `tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder
---tool-lengths 0,2048,8192` passes (tool ladder 9/9) with MTP on. The numeric
-suite does not apply: `mbufo bench` only supports the Qwen executor. The full
-`tools/bench/model-bench.py` harness was not run (it needs a reference
-server, and none exists for this architecture).
+--tool-lengths 0,2048,8192` passes (tool ladder 9/9) with MTP on. Not re-run in
+this pass. The numeric suite does not apply: `mbufo bench` only supports the
+Qwen executor. The full `tools/bench/model-bench.py` harness was not run (it
+needs a reference server, and none exists for this architecture).
 
 ## Single-stream matrix (the standard card from `docs/BENCHMARKS.md`)
 
-MXFP4_MOE, measured 2026-12-21 as above. "—" = not measured.
+MXFP4_MOE, measured 2026-12-22 as above. "-" = not measured.
 
-| Prefill (tok/s) | 2K | 8K | 32K | 64K | 128K |
-|---|---:|---:|---:|---:|---:|
-| MXFP4_MOE | 1811 | 1779 | 1082 | 1201 | — |
-| UD-Q4_K_XL | — | — | — | — | — |
+| Prefill (tok/s) | 2K | 8K | 32K | 64K | 128K | 250K |
+|---|---:|---:|---:|---:|---:|---:|
+| MXFP4_MOE | 2040 | 1982 | 2012 | 2147 | 2079 | 1957 |
+| UD-Q4_K_XL | - | - | - | - | - | - |
 
 | Decode (tok/s) | Prose | Fibonacci | JSON | Greedy code /128 | Repetitive |
 |---|---:|---:|---:|---:|---:|
-| MXFP4_MOE, MTP | 37.0* | 36.8* | 80.2 | 76.1 | 76.3 |
-| MXFP4_MOE, plain | 38 | — | — | — | — |
-| UD-Q4_K_XL, plain | 38 | — | — | — | — |
+| MXFP4_MOE, MTP | 37.0* | 37.0* | 78.5 | 72.9 | 67.3 |
+| MXFP4_MOE, plain | 38 | - | - | - | - |
+| UD-Q4_K_XL, plain | 38 | - | - | - | - |
 
-\* temp 0.4 (draft disengaged). Concurrency: C1→C8 aggregate
-66→116 tok/s (table above). Reference engine: none (llama.cpp has no
+\* temp 0.4 (draft disengaged). Concurrency: C1 to C8 aggregate output
+65 to 115 tok/s (table above). Reference engine: none (llama.cpp has no
 `nemochonk` architecture), so correctness is greedy equality between AR and
 MTP plus the `verify_suite.py` ladder (9/9).
