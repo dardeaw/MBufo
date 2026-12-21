@@ -114,3 +114,9 @@ Cold unique prompts, max_tokens=1, no rsync, tok/s over all prompt tokens (gb/pf
 | 4 clients x ~230 tokens, LLAMA_PREFILL_CHUNK=2048 (all 4 join) | - | 1337-1567 |
 | 4 clients x ~1000-1500 tokens | 1384-1408 | 1401-1438 (compute bound, no gain) |
 Greedy output of 4 distinct prompts (40 tokens) run concurrently equals the same prompts run one by one (4/4). Only short prompts gain; long prompts already fill the GEMMs. Note LLAMA_PREFILL_CHUNK also moves the canonical prefill grid, so it changes prompt arithmetic versus the default.
+
+
+## gemma4 / gptoss: concurrent cold prefill not implemented, 2026-12-21
+
+gemma-4-12b Q4_K_M, cold unique prompts, max_tokens=1, no rsync, tok/s over prompt tokens: 1 client x ~280 tokens 615-694; 4 clients x ~270 tokens 612-708 (serial, equal to a single stream); 1 client x ~1000 tokens 799-852; 4 clients x ~1000-1200 tokens 724-819. A single stream already runs near the compute ceiling (about 19 TFLOPs at 800 tok/s), so joining prompts could lift only the short case by an estimated 1.2x, while the engine needs per-prompt PLE, shared-KV layers and per-row RoPE split out of ForwardLayerPre. Not worth the change; not implemented.
+gpt-oss-20b-UD-Q4_K_XL.gguf does not load in the gptoss engine ("unsupported source type for Q8 conversion: blk.5.attn_output.weight"), so no gptoss measurement or implementation was possible with the weights available (the 120b needs a copy of about 60 GB).
