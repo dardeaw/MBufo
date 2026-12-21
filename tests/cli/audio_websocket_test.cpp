@@ -189,7 +189,7 @@ int main() {
         return !request.on_text ||
                (request.on_text("Hello") && request.on_text(result->text));
       }});
-  HttpServer server("127.0.0.1", 0, nullptr, nullptr, tts, asr,
+  HttpServer server("127.0.0.1", 0, nullptr, nullptr, nullptr, tts, asr,
                     {.api_key = "test"});
   std::string error;
   assert(server.start(&error));
