@@ -51,9 +51,11 @@ never bolt them on beside them.
 - **Production switches stay honest**: Keep proven optimizations on by default.
   Temporary `MBUFO_*` A/B probes must be removed before shipping unless
   explicitly retained as a documented operator policy flag (such as
-  `MBUFO_NPU_Q4_HEAD=1` fast mode or `MBUFO_NPU_REQUIRE_FUSED=1` gate). Do
-  **not** enable `MBUFO_NPU_GDN_1DISP=1` until the `gdn_1d` `.xclbin` files are
-  re-exported from the fixed `gdn_1d_design.py`.
+  `MBUFO_NPU_Q4_HEAD=1` fast mode or `MBUFO_NPU_REQUIRE_FUSED=1` gate). Keep
+  `MBUFO_NPU_GDN_1DISP` **OFF**: `gdn_1d` itself passes when paired with
+  `MBUFO_NPU_NO_HYBRID=1`, but switching away from `hybrid.xclbin` regresses
+  warm latency by +39–56% (and pairing `gdn_1d` with `hybrid.xclbin` deadlocks
+  at `L3` `hybrid_attn` polling `col=7, row=0, reg=0x1d22c`).
 - **Never touch production `:8741` while developing**: Test on an isolated free
   port with your own PID and stop only what you started (`:8742` is MCP on the
   dev box). Verify `/health` on `:8741` before and after.
@@ -244,16 +246,23 @@ exact command.
   `power/control=auto` (`autosuspend_delay_ms=5000`). Previous wedge root cause
   in `journalctl -b -1` was `amdxdna_pm_resume` -> `aie2_hw_start: Allocate async
   events failed, ret -12` -> `Oops: aie2_hwctx_resume_cb`. Never try to kill
-  `D`-state tasks or mask `/dev/accel/accel0` in production; a persistent udev
-  rule setting `ATTR{power/control}="on"` is the recommended mitigation.
+  `D`-state tasks or mask `/dev/accel/accel0` in production; persistent udev
+  rule `/etc/udev/rules.d/99-amdxdna-no-runtime-pm.rules` locks
+  `ATTR{power/control}="on"` (installed on `.55`).
 - **`.55` hardware watchdog**: `/etc/systemd/system.conf.d/watchdog.conf` must
   use **`RuntimeWatchdogSec=60s`** / **`RebootWatchdogSec=10min`** (not
   `USec`, which systemd ignores), paired with
   `/etc/sysctl.d/99-mbufo-watchdog.conf` (`kernel.panic=10`,
   `softlockup_panic=1`, `hardlockup_panic=1`, `hung_task_panic=1`).
-- **`gdn_1d` (`MBUFO_NPU_GDN_1DISP`)**: Leave **OFF** until
-  `qwen35_{2b,4b}_gdn_1d.xclbin` are re-exported on `.55` with the `wait=True`
-  fix in `gdn_1d_design.py`.
+- **`gdn_1d` (`MBUFO_NPU_GDN_1DISP`)**: Keep **OFF**. After rebuilding on `.55`
+  with `wait=True` (`sync 400→404` 2B / `576→580` 4B), `gdn_1d` passes all 18
+  GDN layers (`L0..L22`) when paired with `MBUFO_NPU_NO_HYBRID=1`, proving the
+  `0x1aa` / `0x2ca` deadlock is inside `qwen35_{2b,4b}_hybrid_attn`
+  (`col=7, row=0, reg=0x1d22c`) on `gdn_1d.xclbin -> hybrid.xclbin` switch.
+  However, disabling `hybrid.xclbin` loses zero-switch pipelining (`2B` warm
+  `12.67` vs `8.10 s`; `4B` `17.15` vs `12.30 s`), so 2-dispatch
+  `hybrid.xclbin` remains the production default until `gdn_1d` is merged into
+  `hybrid.xclbin`.
 - **`MBUFO_NPU_Q4_HEAD=1` policy**: Keep `Q8` as default (higher logit cosine);
   expose `MBUFO_NPU_Q4_HEAD=1` as opt-in fast mode (beats `FLM v1.0.16` on
   `qwen3.5-2b-npu` `39.73` vs `28.36` and `qwen3.5-4b-npu` `17.39` vs `17.24`).
