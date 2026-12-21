@@ -1682,6 +1682,140 @@ bool Session::DecodeBatchWithChunk(std::span<BatchItem> decodes,
   return true;
 }
 
+std::uint32_t Session::PrefillChunkRows() { return kMaxChunk; }
+
+bool Session::PrefillBatch(std::span<const ChunkItem> chunks, std::string* error_msg, bool* refused) {
+  namespace blocked = core::compute::blocked_kv;
+  if (refused != nullptr) *refused = false;
+  const auto refuse = [&](const std::string& m) {
+    if (refused != nullptr) *refused = true;
+    if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
+    return false;
+  };
+  const std::size_t count = chunks.size();
+  if (count < 2 || count > core::compute::mixed_batch::kMaxMixedBlks || !UnifiedBatchEnabled())
+    return refuse("glimmer prefill batch shape unsupported");
+  Model* model = chunks[0].session != nullptr ? chunks[0].session->model_.get() : nullptr;
+  if (model == nullptr) return refuse("glimmer prefill batch has a null session");
+  std::vector<std::uint32_t> rows(count), starts(count);
+  std::uint32_t total = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    Session* s = chunks[i].session;
+    if (s == nullptr || s->model_.get() != model || !s->impl_->tap_layers_.empty())
+      return refuse("glimmer prefill batch session invalid");
+    for (std::size_t j = 0; j < i; ++j)
+      if (chunks[j].session == s) return refuse("glimmer prefill batch has a duplicate session");
+    if (chunks[i].offset >= chunks[i].prompt.size()) return refuse("glimmer prefill chunk is empty");
+    if (chunks[i].prompt.size() > s->impl_->capacity) return refuse("glimmer prefill prompt exceeds KV capacity");
+    auto& impl = *s->impl_;
+    const auto& prev = impl.synced_;
+    std::size_t start = 0;
+    if (!prev.empty() && chunks[i].prompt.size() >= prev.size() && impl.length == prev.size() &&
+        std::equal(prev.begin(), prev.end(), chunks[i].prompt.begin()))
+      start = prev.size();
+    if (start != chunks[i].offset) return refuse("glimmer prefill chunk does not continue the synced prefix");
+    rows[i] = static_cast<std::uint32_t>(chunks[i].prompt.size() - chunks[i].offset);
+    starts[i] = static_cast<std::uint32_t>(start);
+    total += rows[i];
+  }
+  if (total > kMaxChunk) return refuse("glimmer prefill batch exceeds the chunk row cap");
+  for (std::size_t i = 0; i < count; ++i)
+    if (starts[i] == 0) chunks[i].session->impl_->length = 0;  // fresh prompt: Sync resets the frontier
+  const auto& w = *model->weights_;
+  const auto& c = w.config;
+  const std::uint32_t hidden = c.hidden_size, d = c.head_dim, qdim = c.num_heads * d, kvdim = c.num_kv_heads * d;
+  const bool use_blocked = model->options_.kv_cache_quant == "q8";
+  hipStream_t stream = 0;
+  auto& i0 = *chunks[0].session->impl_;
+  i0.gate_ready = false;
+  std::vector<std::uint32_t> off(count);
+  {
+    std::uint32_t o = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      off[i] = o;
+      o += rows[i];
+    }
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    auto& impl = *chunks[i].session->impl_;
+    std::vector<std::int32_t> host_tokens(chunks[i].prompt.begin() + chunks[i].offset, chunks[i].prompt.end());
+    (void)hipMemcpyAsync(impl.d_tokens, host_tokens.data(), host_tokens.size() * sizeof(std::int32_t),
+                         hipMemcpyHostToDevice, stream);
+    if (use_blocked) {
+      const std::uint32_t pos = impl.length;
+      (void)hipMemcpyAsync(impl.d_pos, &pos, sizeof(pos), hipMemcpyHostToDevice, stream);
+    }
+    kernels::Embed(w.token_embd.device, w.token_embd.type, impl.d_tokens,
+                   i0.hidden + static_cast<std::size_t>(off[i]) * hidden, rows[i], hidden, stream);
+    // The staged copies above read host_tokens: make sure they are consumed before it dies.
+    (void)hipStreamSynchronize(stream);
+  }
+  kernels::RmsNormPlain(i0.hidden, i0.hidden, total, hidden, c.rms_eps, stream);
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    const auto& l = w.layers[il];
+    const bool swa = c.LayerIsSwa(il);
+    kernels::RmsNorm(i0.hidden, static_cast<const float*>(l.attn_norm.device), i0.normed, total, hidden, c.rms_eps,
+                     stream);
+    GlimmerGemm(l.wq, i0.normed, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes, i0.wdq, i0.wdq_bytes, &i0.predq,
+                i0.qbuf, total, qdim, hidden, stream, &i0.x16_state, /*reuse_x16=*/false);
+    GlimmerGemm(l.wk, i0.normed, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes, i0.wdq, i0.wdq_bytes, &i0.predq,
+                i0.kbuf, total, kvdim, hidden, stream, &i0.x16_state, /*reuse_x16=*/true);
+    GlimmerGemm(l.wv, i0.normed, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes, i0.wdq, i0.wdq_bytes, &i0.predq,
+                i0.vbuf, total, kvdim, hidden, stream, &i0.x16_state, /*reuse_x16=*/true);
+    kernels::RmsNorm(i0.qbuf, static_cast<const float*>(l.attn_q_norm.device), i0.qbuf, total * c.num_heads, d,
+                     c.rms_eps, stream);
+    kernels::RmsNorm(i0.kbuf, static_cast<const float*>(l.attn_k_norm.device), i0.kbuf, total * c.num_kv_heads, d,
+                     c.rms_eps, stream);
+    for (std::size_t i = 0; i < count; ++i) {
+      auto& impl = *chunks[i].session->impl_;
+      float* qrow = i0.qbuf + static_cast<std::size_t>(off[i]) * qdim;
+      float* krow = i0.kbuf + static_cast<std::size_t>(off[i]) * kvdim;
+      float* vrow = i0.vbuf + static_cast<std::size_t>(off[i]) * kvdim;
+      if (swa) {
+        kernels::Rope(qrow, rows[i], c.num_heads, d, impl.length, c.rope_theta_swa, stream);
+        kernels::Rope(krow, rows[i], c.num_kv_heads, d, impl.length, c.rope_theta_swa, stream);
+      }
+      if (use_blocked) {
+        (void)blocked::QuantizeKvRows(krow, kvdim, d, impl.buffers.kv_bk[il], kvdim, c.num_kv_heads, d, rows[i],
+                                      blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+        (void)blocked::QuantizeKvRows(vrow, kvdim, d, impl.buffers.kv_bv[il], kvdim, c.num_kv_heads, d, rows[i],
+                                      blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+      } else {
+        kernels::StoreKvF16(krow, impl.buffers.kv_k[il], rows[i], kvdim, impl.length, stream);
+        kernels::StoreKvF16(vrow, impl.buffers.kv_v[il], rows[i], kvdim, impl.length, stream);
+      }
+    }
+    // Attention stays the per-session core (exactly what Forward runs); item 0 already sits at row 0 of the shared
+    // buffers, the others are staged through their own q/attn_out planes.
+    for (std::size_t i = 0; i < count; ++i) {
+      auto& impl = *chunks[i].session->impl_;
+      if (i > 0) {
+        (void)hipMemcpyAsync(impl.qbuf, i0.qbuf + static_cast<std::size_t>(off[i]) * qdim,
+                             static_cast<std::size_t>(rows[i]) * qdim * sizeof(float), hipMemcpyDeviceToDevice,
+                             stream);
+      }
+      ForwardLayerAttn(*chunks[i].session, il, rows[i], impl.length, stream, /*try_unified=*/true);
+      if (i > 0) {
+        (void)hipMemcpyAsync(i0.attn_out + static_cast<std::size_t>(off[i]) * qdim, impl.attn_out,
+                             static_cast<std::size_t>(rows[i]) * qdim * sizeof(float), hipMemcpyDeviceToDevice,
+                             stream);
+      }
+    }
+    ForwardLayerPost(*chunks[0].session, il, total, i0.length, stream, nullptr);
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    auto& impl = *chunks[i].session->impl_;
+    if (i > 0) {
+      (void)hipMemcpyAsync(impl.hidden, i0.hidden + static_cast<std::size_t>(off[i]) * hidden,
+                           static_cast<std::size_t>(rows[i]) * hidden * sizeof(float), hipMemcpyDeviceToDevice,
+                           stream);
+    }
+    ForwardFinish(*chunks[i].session, rows[i], impl.length, stream, /*all_logits=*/false);
+  }
+  (void)hipStreamSynchronize(stream);
+  for (std::size_t i = 0; i < count; ++i) chunks[i].session->impl_->synced_.assign(chunks[i].prompt.begin(), chunks[i].prompt.end());
+  return true;
+}
 bool Session::Verify(std::span<const std::int32_t> tokens,
                      std::uint32_t start_pos, std::vector<std::int32_t>& vbest,
                      std::string* error_msg, TapSink* tap) {

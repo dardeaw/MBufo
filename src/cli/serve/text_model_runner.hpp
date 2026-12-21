@@ -375,6 +375,16 @@ struct TextRunnerAdvance {
   std::exception_ptr* failure{nullptr};
 };
 
+/// One request of a multi-prefill pass (TextModelRunner::PrefillChunks).
+struct TextRunnerPrefillLane {
+  std::reference_wrapper<TextRunnerState> state;
+  std::span<const TextRunnerToken> prompt;  ///< prompt through the frontier
+  std::size_t offset{0};                    ///< first row of this chunk
+  std::size_t max_input_tokens{0};
+  TextPrefillStep step{};  ///< out: consumed rows / decode_ready when ran
+  bool ran{false};         ///< out: the lane advanced
+};
+
 struct TextRunnerDecode {
   std::reference_wrapper<TextRunnerState> state;
   std::size_t max_tokens{0};
@@ -691,6 +701,12 @@ public:
                               std::span<const TextRunnerToken> prompt,
                               std::size_t offset, std::size_t max_input_tokens,
                               TextPrefillStep& chunk_step) const = 0;
+  /// Several requests each prefill their next chunk in ONE backend pass (the rows are concatenated so every weight
+  /// is read once). Lanes the runner could not fit keep ran=false. Return false after partial work; throw
+  /// MixedBatchRefused with nothing mutated when the runner cannot do this (the default).
+  [[nodiscard]] virtual bool PrefillChunks(std::span<TextRunnerPrefillLane>) const {
+    throw MixedBatchRefused("runner has no multi-request prefill");
+  }
   /// Explicit fallbacks for runners with no native batch path (see the
   /// MBUFO_RUNNER_* macros after this class).
   [[nodiscard]] std::vector<TextDecodeStep> SerialDecodeBatch(
@@ -886,6 +902,10 @@ public:
         std::size_t max_input_tokens, std::span<Request*> decoders,
         std::span<const std::size_t> max_tokens,
         std::vector<TextDecodeStep>& decode_steps);
+    /// Advance one chunk of every request in ONE backend pass (see TextModelRunner::PrefillChunks). One optional step
+    /// per request; nullopt = it did not run. All nullopt when fewer than two can join or the runner refuses.
+    [[nodiscard]] static std::vector<std::optional<TextPrefillStep>> PrefillMany(std::span<Request*> reqs,
+                                                                                 std::size_t max_input_tokens);
     [[nodiscard]] TextDecodeSelection SelectNext();
     void Advance();
     [[nodiscard]] TextDecodeStep DecodeStep(std::size_t max_tokens);

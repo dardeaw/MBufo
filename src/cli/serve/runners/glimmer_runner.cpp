@@ -974,6 +974,72 @@ public:
     }
   }
 
+  // Several prefilling requests advance one chunk each in ONE layer-synchronous engine pass (rows concatenated: every
+  // weight is read once). Lanes are taken in order until the engine's chunk-row cap is full; the rest keep ran=false.
+  [[nodiscard]] bool PrefillChunks(
+      std::span<TextRunnerPrefillLane> lanes) const override {
+    const auto refuse = [&](const std::string& why) {
+      throw MixedBatchRefused(why);
+    };
+    if (shared_draft_ != nullptr || lanes.size() < 2 ||
+        lanes.size() > kGlimmerMaxBatchLanes)
+      refuse("glimmer multi-prefill preconditions unmet");
+    const std::size_t cap = GlimmerSession::PrefillChunkRows();
+    std::size_t total = 0;
+    std::vector<std::size_t> chosen, consumed_rows;
+    std::vector<std::vector<std::int32_t>> prefixes;
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      auto& lane = lanes[i];
+      auto& st = RequireGlimmerState(lane.state.get());
+      if (lane.offset != st.position() || lane.offset >= lane.prompt.size() ||
+          lane.max_input_tokens == 0)
+        continue;
+      std::size_t consumed = std::min(
+          {lane.max_input_tokens, lane.prompt.size() - lane.offset,
+           kGlimmerMaxChunkRows});
+      if (total + consumed > cap) {
+        if (cap <= total || cap - total < 16)
+          break;
+        consumed = cap - total;
+      }
+      if (lane.offset + consumed > max_context_)
+        continue;
+      total += consumed;
+      chosen.push_back(i);
+      consumed_rows.push_back(consumed);
+    }
+    if (chosen.size() < 2)
+      refuse("glimmer multi-prefill has fewer than two eligible lanes");
+    prefixes.reserve(chosen.size());
+    std::vector<GlimmerSession::ChunkItem> chunks;
+    chunks.reserve(chosen.size());
+    for (std::size_t k = 0; k < chosen.size(); ++k) {
+      auto& lane = lanes[chosen[k]];
+      prefixes.push_back(GlimmerEngineTokens(
+          lane.prompt.first(lane.offset + consumed_rows[k])));
+      chunks.push_back({&RequireGlimmerState(lane.state.get()).session(),
+                        std::span<const std::int32_t>(prefixes.back()),
+                        lane.offset});
+    }
+    std::string error;
+    bool refused = false;
+    if (!GlimmerSession::PrefillBatch(chunks, &error, &refused)) {
+      if (refused)
+        refuse("glimmer multi-prefill refused: " + error);
+      for (const auto idx : chosen)
+        RequireGlimmerState(lanes[idx].state.get()).set_position(0);
+      throw std::runtime_error("Glimmer multi-prefill failed: " + error);
+    }
+    for (std::size_t k = 0; k < chosen.size(); ++k) {
+      auto& lane = lanes[chosen[k]];
+      const std::size_t next = lane.offset + consumed_rows[k];
+      RequireGlimmerState(lane.state.get()).set_position(next);
+      lane.step = {.consumed_tokens = consumed_rows[k],
+                   .decode_ready = next == lane.prompt.size()};
+      lane.ran = true;
+    }
+    return true;
+  }
   // Merged plain-advance + prefill chunk: the chunk rows ride the same
   // layer-synchronous engine pass as the single-token advances. Bit-identical
   // to Prefill (Sync of the same delta) followed by AdvanceBatch; the chunk is

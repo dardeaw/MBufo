@@ -162,6 +162,14 @@ class Session final {
       std::span<BatchItem> decodes, const ChunkItem& chunk,
       std::string* error_msg = nullptr, bool* refused = nullptr);
 
+  /// Rows one prefill chunk (and so one PrefillBatch pass) can hold.
+  [[nodiscard]] static std::uint32_t PrefillChunkRows();
+  /// Several sessions prefill their next chunk in ONE layer-synchronous pass: the rows of all chunks are concatenated
+  /// so every projection reads each weight once (attention stays per session). Same refusal contract as
+  /// DecodeBatchWithChunk; total rows must fit one prefill chunk.
+  [[nodiscard]] static bool PrefillBatch(std::span<const ChunkItem> chunks, std::string* error_msg = nullptr,
+                                         bool* refused = nullptr);
+
   /// Reprocesses the prompt in 512-token chunks. Append-only growth
   /// (the new prompt extends the previously synced prefix) forwards only
   /// the delta; anything else falls back to a full resync from 0.

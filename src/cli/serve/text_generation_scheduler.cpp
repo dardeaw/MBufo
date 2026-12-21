@@ -2313,6 +2313,86 @@ struct TextGenerationScheduler::Impl {
     return true;
   }
 
+  // Several prefilling requests (no decoder resident) advance one chunk each in ONE backend pass; the rows are
+  // concatenated so every weight is read once instead of once per request. Returns false (nothing consumed) when the
+  // runner refuses or fewer than two requests can join: the caller then runs the ordinary single-prefill step.
+  // MBUFO_MULTI_PREFILL=0 disables.
+  bool TryStepMultiPrefill(
+      std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
+    static const bool enabled = [] {
+      const char* e = std::getenv("MBUFO_MULTI_PREFILL");
+      return e == nullptr || e[0] != '0';
+    }();
+    if (!enabled || prefilling.size() < 2 || !incremental_prefill_supported)
+      return false;
+    constexpr std::size_t kMaxJoin = 8;
+    std::vector<std::shared_ptr<ScheduledRequest>> picked;
+    std::vector<TextRunnerPool::Request*> reqs;
+    std::size_t budget = 0;
+    for (const auto& r : prefilling) {
+      if (picked.size() == kMaxJoin)
+        break;
+      if (!r->runner_request || r->runner_request.SnapshotPending() ||
+          IsTerminal(r) || CancellationRequested(r))
+        continue;
+      picked.push_back(r);
+      reqs.push_back(&r->runner_request);
+      budget = std::max(budget, r->runner_request.prompt_tokens());
+    }
+    if (picked.size() < 2)
+      return false;
+    if (device_lost.load(std::memory_order_acquire))
+      return false;
+    for (const auto& r : picked)
+      r->phase.store(TextRequestPhase::kPrefilling, std::memory_order_release);
+    const auto start = Clock::now();
+    std::vector<std::optional<TextPrefillStep>> steps;
+    try {
+      steps = TextRunnerPool::Request::PrefillMany(reqs, budget);
+    } catch (...) {
+      const auto failure = ClassifyFailure(std::current_exception());
+      for (const auto& r : picked) {
+        prefilling.erase(std::find(prefilling.begin(), prefilling.end(), r));
+        if (!CompleteIfStopped(r))
+          CompleteFailure(r, failure);
+      }
+      return true;
+    }
+    std::size_t consumed_total = 0;
+    for (const auto& s : steps)
+      if (s.has_value())
+        consumed_total += s->consumed_tokens;
+    if (consumed_total == 0)
+      return false;
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    if (MixedTraceEnabled())
+      std::fprintf(stderr, "[multi-prefill] lanes=%zu rows=%zu ms=%.0f\n",
+                   picked.size(), consumed_total, elapsed_ms);
+    for (std::size_t i = 0; i < picked.size(); ++i) {
+      if (!steps[i].has_value())
+        continue;
+      auto request = picked[i];
+      prefilling.erase(std::find(prefilling.begin(), prefilling.end(), request));
+      const double share = elapsed_ms *
+                           static_cast<double>(steps[i]->consumed_tokens) /
+                           static_cast<double>(consumed_total);
+      FinishPrefillStep(request, *steps[i], share, false, false);
+      if (!IsTerminal(request)) {
+        if (request->runner_request.SnapshotPending()) {
+          capturing.push_back(std::move(request));
+        } else if (request->runner_request.prefill_complete()) {
+          request->decode_due = true;
+          decoding.push_back(std::move(request));
+        } else {
+          prefilling.push_back(std::move(request));
+        }
+      }
+    }
+    return true;
+  }
   // Mixed prefill+decode step (P3): one prefill chunk rides the same batch
   // as plain decodes via pool PrefillWithCoworkers. Returns true when handled
   // (merged, or legacy-fallback completed inline); false runs the legacy
@@ -2700,6 +2780,8 @@ struct TextGenerationScheduler::Impl {
         continue;
       }
 
+      if (TryStepMultiPrefill(prefilling, decoding, capturing))
+        continue;
       auto chosen = PickPrefill(prefilling);
       auto request = std::move(*chosen);
       prefilling.erase(chosen);

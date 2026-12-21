@@ -2042,6 +2042,155 @@ std::optional<TextPrefillStep> TextRunnerPool::Request::PrefillWithCoworkers(
   return step;
 }
 
+// Several prefilling requests of one runner advance one chunk each in ONE backend pass (the runner concatenates the
+// rows so every weight is read once). Mirrors PrefillWithCoworkers per request (frontier / checkpoint / snapshot
+// clipping and the post-step captures); a request that is not a vanilla interior segment simply does not join. Returns
+// one optional step per request: nullopt = did not run (nothing consumed), the caller keeps it queued. With fewer than
+// two joiners, or when the runner refuses, everything is nullopt and only idempotent captures happened.
+std::vector<std::optional<TextPrefillStep>> TextRunnerPool::Request::PrefillMany(
+    std::span<Request*> reqs, std::size_t max_input_tokens) {
+  std::vector<std::optional<TextPrefillStep>> out(reqs.size());
+  if (reqs.size() < 2 || max_input_tokens == 0)
+    return out;
+  struct Ctx {
+    std::size_t index{0};
+    Request* req{nullptr};
+    std::size_t budget{0};
+    std::size_t remaining{0};
+    std::size_t snapshot_position{0};
+    std::span<const TextRunnerToken> model_prompt;
+    TextRunnerState* state{nullptr};
+    bool rearm{false};
+  };
+  std::vector<Ctx> ctxs;
+  struct Guard {
+    std::vector<Ctx>* ctxs;
+    ~Guard() {
+      for (auto& c : *ctxs) {
+        c.state->SetPrefillLookahead({});
+        c.state->SetPrefillPromptEnd(0);
+        if (c.rearm)
+          c.state->SetCancellationCheck(*&c.req->impl_->cancelled);
+      }
+    }
+  } guard{&ctxs};
+  const auto runner = reqs[0] != nullptr && *reqs[0] ? reqs[0]->impl_->runner : nullptr;
+  if (runner == nullptr)
+    return out;
+  for (std::size_t index = 0; index < reqs.size(); ++index) {
+    Request* r = reqs[index];
+    if (r == nullptr || !*r)
+      continue;
+    auto& im = *r->impl_;
+    if (im.runner != runner || im.pending_selection.has_value() || im.stopped ||
+        im.decode_ready || im.disk_store || (im.cancelled && im.cancelled()))
+      continue;
+    std::size_t budget = max_input_tokens;
+    const std::size_t unbounded_remaining = im.prompt.size() - im.prefill_offset;
+    if (unbounded_remaining >= 512)
+      im.lease.PreparePrefill(std::min(unbounded_remaining, budget));
+    im.CapturePromptSnapshot();
+    const auto snapshot_position = im.snapshot_tokens.size();
+    while (!im.boundaries.empty() && im.boundaries.front() <= im.prefill_offset)
+      im.boundaries.erase(im.boundaries.begin());
+    if (!im.boundaries.empty())
+      budget = std::min(budget, im.boundaries.front() - im.prefill_offset);
+    while (!im.checkpoints.empty() && im.checkpoints.front() <= im.prefill_offset)
+      im.checkpoints.erase(im.checkpoints.begin());
+    if (!im.checkpoints.empty())
+      budget = std::min(budget, im.checkpoints.front() - im.prefill_offset);
+    if (im.prefill_offset < snapshot_position)
+      budget = std::min(budget, snapshot_position - im.prefill_offset);
+    const std::size_t remaining = im.prompt.size() - im.prefill_offset;
+    auto frontier = im.prefill_offset < snapshot_position ? snapshot_position : im.prompt.size();
+    if (!im.checkpoints.empty())
+      frontier = std::min(frontier, im.checkpoints.front());
+    if (!im.boundaries.empty())
+      frontier = std::min(frontier, im.boundaries.front());
+    if (frontier < im.prompt.size() && im.prefill_offset + budget >= frontier)
+      continue;  // chunk would end at a capture frontier short of the prompt end: legacy path keeps the partition
+    if (im.cancelled && im.cancelled())
+      throw std::runtime_error("generation cancelled");
+    auto& state = dynamic_cast<TextRunnerState&>(im.lease.state());
+    const auto capabilities = im.runner->Descriptor().capabilities;
+    Ctx c;
+    c.index = index;
+    c.req = r;
+    c.budget = budget;
+    c.remaining = remaining;
+    c.snapshot_position = snapshot_position;
+    c.model_prompt = std::span<const TextRunnerToken>(im.prompt).first(frontier);
+    c.state = &state;
+    c.rearm = capabilities.partial_prefill_retention && !capabilities.prefill_rollback && im.cancelled;
+    if (c.rearm)
+      state.SetCancellationCheck({});
+    auto lookahead_end = im.prompt.size();
+    for (const auto point : im.checkpoints)
+      if (point > frontier)
+        lookahead_end = std::min(lookahead_end, point);
+    for (const auto point : im.boundaries)
+      if (point > frontier)
+        lookahead_end = std::min(lookahead_end, point);
+    if (snapshot_position > frontier)
+      lookahead_end = std::min(lookahead_end, snapshot_position);
+    state.SetPrefillLookahead(std::span<const TextRunnerToken>(im.prompt).subspan(frontier, lookahead_end - frontier));
+    state.SetPrefillPromptEnd(im.prompt.size());
+    ctxs.push_back(c);
+  }
+  if (ctxs.size() < 2)
+    return out;
+  std::vector<TextRunnerPrefillLane> lanes;
+  lanes.reserve(ctxs.size());
+  for (auto& c : ctxs) {
+    c.req->impl_->state_reusable = false;
+    lanes.push_back({.state = *c.state,
+                     .prompt = c.model_prompt,
+                     .offset = c.req->impl_->prefill_offset,
+                     .max_input_tokens = c.budget});
+  }
+  bool ok = false;
+  try {
+    ok = runner->PrefillChunks(lanes);
+  } catch (const MixedBatchRefused&) {
+    for (auto& c : ctxs)
+      c.req->impl_->state_reusable = true;
+    return out;
+  }
+  for (std::size_t i = 0; i < ctxs.size(); ++i) {
+    auto& c = ctxs[i];
+    auto& im = *c.req->impl_;
+    if (!ok || !lanes[i].ran) {
+      im.state_reusable = true;
+      continue;
+    }
+    TextPrefillStep step = lanes[i].step;
+    const std::size_t maximum_consumed = std::min(c.remaining, c.budget);
+    if (step.consumed_tokens == 0 || step.consumed_tokens > maximum_consumed)
+      throw std::runtime_error("text runner returned an invalid prefill token count");
+    im.prefill_offset += step.consumed_tokens;
+    const bool reached_frontier = im.prefill_offset == im.prompt.size();
+    if (step.decode_ready != (im.prefill_offset == c.model_prompt.size()))
+      throw std::runtime_error("text runner returned an inconsistent prefill boundary");
+    im.decode_ready = reached_frontier;
+    step.decode_ready = reached_frontier;
+    im.state_reusable = true;
+    if (!reached_frontier && im.prefill_offset == c.snapshot_position)
+      im.CapturePromptSnapshot(false);
+    const bool history = !im.checkpoints.empty() && im.checkpoints.front() == im.prefill_offset;
+    const bool shared = !im.boundaries.empty() && im.boundaries.front() == im.prefill_offset;
+    if (history)
+      im.checkpoints.erase(im.checkpoints.begin());
+    if (shared)
+      im.boundaries.erase(im.boundaries.begin());
+    const bool shared_with_peers =
+        history && std::ranges::find(im.shared_checkpoints, im.prefill_offset) != im.shared_checkpoints.end();
+    if ((history || shared) && im.prefill_offset != c.snapshot_position)
+      im.CaptureBoundarySnapshot(im.prefill_offset, history, shared,
+                                 shared_with_peers ? SnapshotPurpose::kBranchPoint : SnapshotPurpose::kHistory);
+    out[c.index] = step;
+  }
+  return out;
+}
 // Prefill step riding one multi-token (MTP) decode step of `decoders`.
 // Mirrors Prefill line for line with the in-pass capture disabled: the budget
 // stops at the next boundary, checkpoint or prompt-snapshot position, and the
