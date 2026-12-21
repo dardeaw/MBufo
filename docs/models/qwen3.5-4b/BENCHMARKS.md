@@ -71,3 +71,14 @@ Tried wiring TextModelRunner::PrefillChunks to QwenGpuExecutor::ForwardPromptBat
 | 4 x ~1000-1200 tokens | 2356-2418 | 2349-2451 |
 | 4 x ~250 tokens | 1548-1618 | 1392-1428 |
 No gain (slightly worse on short prompts). Prefill at this size is compute-bound (~2400 tok/s on 4B), one prompt already fills the GEMMs, and the existing multi path shares only attention launches. Not shipped. A real gain would need the projections/FFN GEMMs of several sessions fused into one pass, which only pays for short prompts. Glimmer gained because its old short-prompt path was a 12-pass grouped GEMV.
+
+
+## Concurrent cold prefill wired (PrefillChunks), 2026-12-21
+
+QwenTextRunner::PrefillChunks runs lanes with a full-size chunk (>= 512 rows, F16 KV) in one ForwardPromptBatchMulti pass (trace: MBUFO_MIXED_TRACE prints `[qwen-multiprefill] lanes=N rows=M`; 3 lanes joined in the 4-client run). Smaller chunks stay serial because the merged pass measured slower there (4 x ~250 tokens: 1392-1428 merged vs 1548-1618 serial). The GEMMs are still per session, so this is parity, not a speedup; the point is that the interface is wired for a later cross-session GEMM stack.
+Qwen3.5-4B Q4_K_M, --kv-quant f16, 4 sessions, cold unique prompts, max_tokens=1, tok/s over prompt tokens:
+| case | single | 4 clients |
+|---|---|---|
+| ~900-1300 tokens each | 2203-2348 | 2310-2440 |
+| ~250 tokens each (serial path) | - | 1615-1681 |
+Greedy output of 4 distinct ~700-token prompts run concurrently equals one by one (4/4). PrefillMany now also lets runners without in-pass checkpoints join when a chunk ends at a capture frontier (captures run after the step as in Prefill).

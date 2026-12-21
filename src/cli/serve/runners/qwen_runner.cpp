@@ -566,6 +566,8 @@ public:
     rollback_position_.reset();
   }
 
+  [[nodiscard]] bool HasResumeTokens() const noexcept { return !resume_tokens_.empty(); }
+
   bool ResumeGeneratedToken(TextRunnerToken token, bool decode_ready) {
     if (resume_tokens_.empty())
       return false;
@@ -1505,6 +1507,85 @@ public:
       activity.Rollback();
       return {.interrupted = true};
     }
+  }
+
+  // Concurrently admitted prompts: lanes with a full-size chunk join one layer-synchronous pass
+  // (QwenGpuExecutor::ForwardPromptBatchMulti: shared batch envelope, unified attention). Small chunks
+  // (< kMergeMinRows) stay on the serial path, where the merged pass measured slower (4 x ~250 tokens:
+  // 1392-1428 merged vs 1548-1618 serial tok/s); at ~1000 rows it ties (2349-2451 vs 2356-2418).
+  // F16 KV only (blocked-Q8 refuses). Keeps the interface wired so a future cross-session GEMM stack
+  // lifts every engine together.
+  [[nodiscard]] bool PrefillChunks(
+      std::span<TextRunnerPrefillLane> lanes) const override {
+    constexpr std::size_t kMergeMinRows = 512;
+    constexpr std::size_t kMaxLanes = 8;
+    if (dflash_model_ != nullptr)
+      throw MixedBatchRefused("Qwen DFlash sessions do not merge");
+    struct Pick {
+      std::size_t lane;
+      std::size_t consumed;
+      bool last;
+    };
+    std::vector<Pick> picks;
+    std::size_t rows = 0;
+    std::size_t cap = 0;
+    for (std::size_t i = 0; i < lanes.size() && picks.size() < kMaxLanes; ++i) {
+      auto& lane = lanes[i];
+      auto& qwen = RequireQwenState(lane.state.get());
+      if (qwen.speculative() || qwen.HasResumeTokens() ||
+          lane.offset != qwen.position() || lane.offset >= lane.prompt.size() ||
+          lane.max_input_tokens == 0)
+        continue;
+      if (cap == 0)
+        cap = qwen.executor().GetMaxPromptBatch();
+      const std::size_t consumed = std::min<std::size_t>(
+          {lane.max_input_tokens, lane.prompt.size() - lane.offset,
+           qwen.executor().GetMaxPromptBatch()});
+      if (consumed < kMergeMinRows || rows + consumed > cap)
+        continue;
+      rows += consumed;
+      picks.push_back({i, consumed, lane.offset + consumed == lane.prompt.size()});
+    }
+    if (picks.size() < 2)
+      throw MixedBatchRefused("Qwen multi-prefill has fewer than two eligible lanes");
+    std::vector<hip::QwenPromptBatchItem> items;
+    items.reserve(picks.size());
+    std::vector<std::unique_ptr<QwenTextRunnerState::PrefillScope>> scopes;
+    scopes.reserve(picks.size());
+    for (const auto& pick : picks) {
+      auto& lane = lanes[pick.lane];
+      auto& qwen = RequireQwenState(lane.state.get());
+      scopes.push_back(std::make_unique<QwenTextRunnerState::PrefillScope>(qwen));
+      items.push_back({&qwen.executor(),
+                       lane.prompt.subspan(lane.offset, pick.consumed),
+                       static_cast<std::uint32_t>(lane.offset), pick.last});
+    }
+    std::vector<TextRunnerToken> frontiers;
+    try {
+      frontiers = hip::QwenGpuExecutor::ForwardPromptBatchMulti(items);
+    } catch (const std::logic_error& error) {
+      for (auto& scope : scopes)
+        scope->Rollback();
+      throw MixedBatchRefused(std::string("Qwen multi-prefill refused: ") +
+                              error.what());
+    } catch (...) {
+      for (auto& scope : scopes)
+        scope->Rollback();
+      throw;
+    }
+    if (std::getenv("MBUFO_MIXED_TRACE") != nullptr)
+      std::cerr << "[qwen-multiprefill] lanes=" << picks.size() << " rows=" << rows << '\n';
+    for (std::size_t k = 0; k < picks.size(); ++k) {
+      auto& lane = lanes[picks[k].lane];
+      auto& qwen = RequireQwenState(lane.state.get());
+      qwen.set_position(lane.offset + picks[k].consumed);
+      if (picks[k].last)
+        qwen.set_frontier(frontiers[k]);
+      lane.step = {.consumed_tokens = picks[k].consumed,
+                   .decode_ready = picks[k].last};
+      lane.ran = true;
+    }
+    return true;
   }
 
   [[nodiscard]] TextDecodeSelection SelectNext(
