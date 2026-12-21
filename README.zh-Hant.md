@@ -14,7 +14,7 @@ MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistra
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 [§2](#2-高併發架構)。 |
 | **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 [§2](#2-高併發架構)。 |
-| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,974（2K）/ 2,103（32K）/ 2,028（128K）tok/s | 一般 38 tok/s，**MTP 散文 57 / 重複 65 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/mistral-5-nano/README.md)、[效能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
+| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,974（2K）/ 2,103（32K）/ 2,028（128K）tok/s | **MTP 散文 57 / 重複 65 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/mistral-5-nano/README.md)、[效能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
 
 Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 MTP 未測）。
 
