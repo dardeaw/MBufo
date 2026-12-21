@@ -109,8 +109,34 @@ struct PrefillCancelled : std::runtime_error {
   PrefillCancelled() : std::runtime_error("generation cancelled") {}
 };
 
+/// A session's complete continuation state at one position, held in host
+/// memory: K/V/indexer rows of every MQA block, every GDP block's recurrent
+/// state and conv window, the frontier logits and, with an MTP head, its rows
+/// and h_last. Restoring it into any session of the same engine reproduces the
+/// session exactly as it stood.
+class SessionSnapshot {
+public:
+  [[nodiscard]] std::size_t SizeBytes() const {
+    return data_.size() + history_.size() * sizeof(std::int32_t);
+  }
+  [[nodiscard]] std::size_t position() const { return position_; }
+
+private:
+  friend class Session;
+  std::size_t position_{0};
+  std::size_t mtp_rows_{0};
+  std::vector<std::int32_t> history_;
+  std::vector<unsigned char> data_;
+};
+
 class Session {
 public:
+  /// Host bytes SaveSnapshot needs at the current position.
+  [[nodiscard]] std::size_t SnapshotBytes() const;
+  /// Copies the state out (synchronous). The engine stream must be idle.
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot() const;
+  /// Replaces this session's state with the snapshot's (synchronous).
+  void RestoreSnapshot(const SessionSnapshot& snapshot);
   [[nodiscard]] std::size_t position() const { return pos_; }
   void set_position(std::size_t p) { pos_ = p; }
   [[nodiscard]] std::shared_ptr<mem::StateAccount> account() const;

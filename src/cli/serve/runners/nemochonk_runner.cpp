@@ -127,7 +127,19 @@ std::string_view EffortName(const ReasoningOptions& r) {
   }
 }
 
-class NemoRunner final : public HipTextModelRunner {
+class NemoTextRunnerSnapshot final : public TextRunnerSnapshot {
+public:
+  NemoTextRunnerSnapshot(std::shared_ptr<NemoOwner> owner,
+                         std::unique_ptr<nc::SessionSnapshot> snapshot)
+      : owner(std::move(owner)), snapshot(std::move(snapshot)) {}
+  [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
+    return snapshot == nullptr ? 0 : snapshot->SizeBytes();
+  }
+  std::shared_ptr<NemoOwner> owner;
+  std::unique_ptr<nc::SessionSnapshot> snapshot;
+};
+
+class NemoRunner final : public HipTextModelRunner, public ISnapshotCapable {
 public:
   NemoRunner(std::shared_ptr<NemoOwner> owner,
              std::unique_ptr<nt::Tokenizer> tokenizer, std::uint32_t max_context,
@@ -326,6 +338,49 @@ public:
   }
   MBUFO_RUNNER_NO_MIXED_BATCH()
 
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      const TextRunnerState& state) const override {
+    const auto& session = Require(state).session();
+    const std::size_t bytes =
+        session.SnapshotBytes() + session.history().size() * sizeof(std::int32_t);
+    if (bytes == 0)
+      throw std::runtime_error("NemoChonk snapshot has no computed state");
+    return bytes;
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
+      const TextRunnerState& state) const override {
+    return CaptureSnapshot(state);
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
+      const TextRunnerState& state) const override {
+    const auto& st = Require(state);
+    if (st.session().position() == 0)
+      throw std::logic_error("NemoChonk snapshot of an empty session");
+    const std::lock_guard lock(owner_->mutex);
+    HipOk(hipStreamSynchronize(owner_->engine().stream()), "snapshot sync");
+    return std::make_unique<NemoTextRunnerSnapshot>(
+        owner_, st.session().SaveSnapshot());
+  }
+  void RestoreOrFork(TextRunnerState& state,
+                     const TextRunnerSnapshot& snapshot) const override {
+    const auto* snap = dynamic_cast<const NemoTextRunnerSnapshot*>(&snapshot);
+    if (snap == nullptr || snap->owner.get() != owner_.get() ||
+        snap->snapshot == nullptr)
+      throw std::invalid_argument(
+          "NemoChonk snapshot does not belong to this model");
+    auto& st = Require(state);
+    st.pending.reset();
+    const std::lock_guard lock(owner_->mutex);
+    HipOk(hipStreamSynchronize(owner_->engine().stream()), "restore sync");
+    try {
+      st.session().RestoreSnapshot(*snap->snapshot);
+    } catch (...) {
+      st.session().set_position(0);
+      throw;
+    }
+    st.has_logits = true;
+  }
+
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {.model_id = model_id_,
             .state_abi = std::string(kStateAbi),
@@ -333,8 +388,8 @@ public:
             .capabilities =
                 TextRunnerCapabilities{
                     .incremental_prefill = true,
-                    .snapshot = false,
-                    .fork = false,
+                    .snapshot = spec_ == nullptr,  // MTP rows/h_last restore untested
+                    .fork = spec_ == nullptr,
                     .final_token_advance_required = false,
                     .incremental_text_is_exact = true,
                     .multi_token_decode = spec_ != nullptr,
@@ -343,7 +398,7 @@ public:
                         spec_ != nullptr
                             ? static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch)
                             : 0,
-                    .prefix_reuse = false,
+                    .prefix_reuse = spec_ == nullptr,
                     .mixed_prefill_decode = false,
                     // Prompt passes split into layer groups; the scheduler's
                     // decode round runs between them (the mixed schedule).

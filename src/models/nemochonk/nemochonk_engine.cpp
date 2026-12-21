@@ -687,6 +687,131 @@ void Session::BackMtpRows(std::size_t first, std::size_t end) {
     throw std::runtime_error("nemochonk: cannot settle MTP pages: " + error);
 }
 
+namespace {
+struct SnapshotLayout {
+  std::size_t mqa_row_bytes = Config::kHeadDim * 2 * 2 + Config::kIdxDim * 2;
+  std::size_t gdp_state_bytes =
+      static_cast<std::size_t>(Config::kGdpHeads) * Config::kGdpValue *
+      Config::kGdpKey * 4;
+  std::size_t gdp_conv_bytes =
+      static_cast<std::size_t>(Config::kGdpConv - 1) * Config::kGdpChannels * 4;
+  std::size_t logits_bytes = static_cast<std::size_t>(Config::kVocab) * 4;
+  std::size_t h_last_bytes = static_cast<std::size_t>(Config::kEmbd) * 4;
+};
+void HipCopy(void* dst, const void* src, std::size_t bytes, hipMemcpyKind kind,
+             const char* what) {
+  if (bytes == 0)
+    return;
+  const hipError_t e = hipMemcpy(dst, src, bytes, kind);
+  if (e != hipSuccess) {
+    (void)hipGetLastError();
+    throw std::runtime_error(std::string("nemochonk snapshot ") + what + ": " +
+                             hipGetErrorString(e));
+  }
+}
+}  // namespace
+
+std::size_t Session::SnapshotBytes() const {
+  const SnapshotLayout L;
+  std::size_t bytes = L.logits_bytes;
+  for (std::size_t i = 0; i < mqa.size(); ++i) {
+    if (mqa[i].k != nullptr)
+      bytes += pos_ * L.mqa_row_bytes;
+    if (gdp[i].state != nullptr)
+      bytes += L.gdp_state_bytes + L.gdp_conv_bytes;
+  }
+  if (h_last_ != nullptr)
+    bytes += mtp_rows_ * L.mqa_row_bytes + L.h_last_bytes;
+  return bytes;
+}
+
+std::unique_ptr<SessionSnapshot> Session::SaveSnapshot() const {
+  const SnapshotLayout L;
+  auto snap = std::make_unique<SessionSnapshot>();
+  snap->position_ = pos_;
+  snap->mtp_rows_ = mtp_rows_;
+  snap->history_ = history_;
+  snap->data_.resize(SnapshotBytes());
+  unsigned char* out = snap->data_.data();
+  const auto rows_out = [&](const Mqa& m, std::size_t rows) {
+    const std::size_t kb = rows * Config::kHeadDim * 2;
+    const std::size_t ib = rows * Config::kIdxDim * 2;
+    HipCopy(out, m.k, kb, hipMemcpyDeviceToHost, "K");
+    out += kb;
+    HipCopy(out, m.v, kb, hipMemcpyDeviceToHost, "V");
+    out += kb;
+    HipCopy(out, m.idx, ib, hipMemcpyDeviceToHost, "idx");
+    out += ib;
+  };
+  for (std::size_t i = 0; i < mqa.size(); ++i) {
+    if (mqa[i].k != nullptr)
+      rows_out(mqa[i], pos_);
+    if (gdp[i].state != nullptr) {
+      HipCopy(out, gdp[i].state, L.gdp_state_bytes, hipMemcpyDeviceToHost,
+              "gdp state");
+      out += L.gdp_state_bytes;
+      HipCopy(out, gdp[i].conv, L.gdp_conv_bytes, hipMemcpyDeviceToHost,
+              "gdp conv");
+      out += L.gdp_conv_bytes;
+    }
+  }
+  HipCopy(out, logits_, L.logits_bytes, hipMemcpyDeviceToHost, "logits");
+  out += L.logits_bytes;
+  if (h_last_ != nullptr) {
+    rows_out(mtp, mtp_rows_);
+    HipCopy(out, h_last_, L.h_last_bytes, hipMemcpyDeviceToHost, "h_last");
+    out += L.h_last_bytes;
+  }
+  return snap;
+}
+
+void Session::RestoreSnapshot(const SessionSnapshot& snap) {
+  const SnapshotLayout L;
+  const std::size_t pos = snap.position_;
+  const std::size_t mtp_rows = snap.mtp_rows_;
+  pos_ = 0;
+  mtp_rows_ = 0;
+  history_.clear();
+  if (pos > 0)
+    BackRows(0, pos);
+  if (h_last_ != nullptr && mtp_rows > 0)
+    BackMtpRows(0, mtp_rows);
+  const unsigned char* in = snap.data_.data();
+  const auto rows_in = [&](const Mqa& m, std::size_t rows) {
+    const std::size_t kb = rows * Config::kHeadDim * 2;
+    const std::size_t ib = rows * Config::kIdxDim * 2;
+    HipCopy(m.k, in, kb, hipMemcpyHostToDevice, "K");
+    in += kb;
+    HipCopy(m.v, in, kb, hipMemcpyHostToDevice, "V");
+    in += kb;
+    HipCopy(m.idx, in, ib, hipMemcpyHostToDevice, "idx");
+    in += ib;
+  };
+  for (std::size_t i = 0; i < mqa.size(); ++i) {
+    if (mqa[i].k != nullptr)
+      rows_in(mqa[i], pos);
+    if (gdp[i].state != nullptr) {
+      HipCopy(gdp[i].state, in, L.gdp_state_bytes, hipMemcpyHostToDevice,
+              "gdp state");
+      in += L.gdp_state_bytes;
+      HipCopy(gdp[i].conv, in, L.gdp_conv_bytes, hipMemcpyHostToDevice,
+              "gdp conv");
+      in += L.gdp_conv_bytes;
+    }
+  }
+  HipCopy(logits_, in, L.logits_bytes, hipMemcpyHostToDevice, "logits");
+  in += L.logits_bytes;
+  if (h_last_ != nullptr) {
+    rows_in(mtp, mtp_rows);
+    HipCopy(h_last_, in, L.h_last_bytes, hipMemcpyHostToDevice, "h_last");
+    in += L.h_last_bytes;
+  }
+  pos_ = pos;
+  mtp_rows_ = mtp_rows;
+  history_ = snap.history_;
+  logits_screened_ = false;
+}
+
 Engine::~Engine() {
   for (auto ev : cancel_ev_)
     if (ev != nullptr)

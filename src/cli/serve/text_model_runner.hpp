@@ -875,11 +875,11 @@ public:
     /// A planned checkpoint this close to the shared position is cheaper to
     /// use than capturing another one: followers prefill the gap themselves.
     static std::size_t SharedCheckpointSlack() {
-      // MBUFO_SHARED_CHECKPOINT_SLACK overrides (default 16, was 64).
+      // MBUFO_SHARED_CHECKPOINT_SLACK overrides (default 4, was 64).
       static const std::size_t v = [] {
         const char* e = std::getenv("MBUFO_SHARED_CHECKPOINT_SLACK");
-        const long n = e != nullptr ? std::atol(e) : 16;
-        return n >= 0 ? static_cast<std::size_t>(n) : std::size_t{16};
+        const long n = e != nullptr ? std::atol(e) : 4;
+        return n >= 0 ? static_cast<std::size_t>(n) : std::size_t{4};
       }();
       return v;
     }

@@ -101,3 +101,19 @@ MXFP4_MOE, MTP on, `-c 140000`, `-j 1`, cold KV, through the HTTP server. "—" 
 | UD-Q4_K_XL, plain | 38 | — | — | — | — |
 
 Concurrency: 4 clients, plain batched decode, 97 tok/s aggregate (MXFP4_MOE). Reference engine: none (llama.cpp has no `nemochonk` architecture), so correctness is greedy equality between AR and MTP plus the `verify_suite.py` ladder (9/9).
+
+
+## Prompt cache (snapshot / fork / prefix reuse), 2026-12-21
+
+NemoChonk used to report snapshot=false, fork=false, prefix_reuse=false, so every request prefilled its whole prompt. Now (without MTP) a session snapshot (K/V/indexer rows of every MQA block, GDP state + conv of every GDP block, frontier logits; host memory, ~50 MB at 1.7K tokens) is retained and restored by the shared continuation cache. With --speculative (MTP) the cache stays off: the MTP rows / h_last restore path is written but not verified.
+
+Test (MXFP4_MOE, ~1670-token prompt = same long text + different one-line question, greedy, 4 sessions, no MTP):
+| request | prefill tokens | cached tokens | wall (48 generated tokens) |
+|---|---|---|---|
+| A cold | 1672 | 0 | 2.05 s |
+| B (shares 1663 tokens with A) | 1670 | 0 | 2.12 s |
+| D (shares 1663 with A/B) | 9 | 1663 | 1.28 s |
+| E (same) | 8 | 1663 | 1.28 s |
+| exact repeat of B | 0 | 1673 | 0.60 s vs 1.47 s cold (24 tokens) |
+Greedy output of the cached prefix request E and of the exact repeat equals the cold output byte for byte. Cold prefill itself is unchanged (~1100-1900 tok/s at 1.7K tokens). The first request after a shared prefix still prefills fully; the shared checkpoint is learned from the second one and used from the third on.
+Also: SharedCheckpointSlack default 16 -> 4, so a short final message after a long shared system prompt (here a 7-token tail) can create the shared checkpoint.
