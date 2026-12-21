@@ -2017,6 +2017,18 @@ int RunServe(std::span<const char* const> args) {
     if (speculative_backend.empty() && !dspark_model_path.empty()) {
       speculative_backend = "dspark";
     }
+    // No --mmproj: use the vision projector beside the model.
+    if (vision_model_path.empty() && !model.empty()) {
+      std::string arch_error;
+      if (const auto reader = core::GgufReader::OpenFile(model, &arch_error)) {
+        const auto arch = reader->GetMetadataString("general.architecture");
+        vision_model_path =
+            server::CompanionDefaultsFor(
+                arch.has_value() ? std::string_view(*arch) : std::string_view{},
+                model)
+                .vision_model_path;
+      }
+    }
     // No speculative flag and no draft named: use the companion draft beside
     // the model (explicit --speculative off still wins).
     if (!llm_parser.WasSupplied("--speculative") && speculative_backend.empty() &&

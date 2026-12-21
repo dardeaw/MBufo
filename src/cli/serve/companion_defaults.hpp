@@ -80,6 +80,10 @@ namespace detail {
     if (mtp.empty()) mtp = detail::GgufWithPrefix(dir.parent_path(), "mtp-");
     out.draft_model_path = detail::Pick(mtp, "q8_0");
     if (!out.draft_model_path.empty()) out.speculative = "mtp";
+    // The Pixtral projector ships as mmproj-*.gguf at the same level.
+    auto mm = detail::GgufWithPrefix(dir, "mmproj");
+    if (mm.empty()) mm = detail::GgufWithPrefix(dir.parent_path(), "mmproj");
+    out.vision_model_path = detail::Pick(mm, "bf16");
   }
   return out;
 }

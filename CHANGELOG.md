@@ -5,6 +5,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## Unreleased - Glimmer prefill
 
+- nemochonk (Mistral 5 Nano): image input (Pixtral vision tower, `mmproj-*.gguf` found automatically, on by default). Own HIP encoder (WMMA flash attention, 30 layers, 2-D RoPE, 2x2 merge); a 1540x1540-class image encodes in ~5 s, typical ones in ~1 s; features are cached per image so repeats and follow-up questions prefill only the new text. Verified by answering questions about a test picture; not compared numerically against llama.cpp.
 - nemochonk (Mistral 5 Nano): MTP speculative decoding on by default (companion `mtp-*.gguf` found automatically, ~74 vs ~38 tok/s); fixes MTP loading (snapshot/fork/prefix_reuse now advertised under MTP), prompt cache works with MTP.
 - serve: companion defaults by architecture (`companion_defaults.hpp`). Muse Glimmer 1.5 loads its `dflash-*` draft automatically (speculative on by default, 12.2 -> 37.9 tok/s single stream); explicit `--speculative` / `speculative` / `draft_model_path` still win.
 - lfm3: prefill of a span that continues an earlier one (prompt-cache boundary, prompts >~2300 tokens) is one pass instead of one token at a time; conv state read in the prefill kernel. 3044-token prompt 8.2 s -> 0.51 s, output identical to the unsplit prompt.

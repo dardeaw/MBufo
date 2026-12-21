@@ -58,6 +58,14 @@ int main() {
   Expect(fs::path(d.draft_model_path).filename() == "mtp-NemoChonk-Q8_0.gguf",
          "nemochonk draft is the mtp file");
 
+  Expect(CompanionDefaultsFor("nemochonk", nemo).vision_model_path.empty(),
+         "nemochonk without an mmproj file -> no vision");
+  Touch(root / "nemo" / "mmproj-F16.gguf");
+  Touch(root / "nemo" / "mmproj-BF16.gguf");
+  d = CompanionDefaultsFor("nemochonk", nemo);
+  Expect(fs::path(d.vision_model_path).filename() == "mmproj-BF16.gguf",
+         "nemochonk mmproj one level up, BF16 preferred");
+
   fs::remove_all(root);
   if (failures == 0) std::cout << "companion_defaults_test: ok\n";
   return failures == 0 ? 0 : 1;

@@ -1043,10 +1043,6 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   }
 
   if (reader->GetMetadataString("general.architecture") == "nemochonk") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "NemoChonk HTTP models do not support --mmproj yet");
-      return false;
-    }
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kMtp) {
       SetError(error, "NemoChonk HTTP models support only MTP speculative decoding (--speculative mtp --draft-model <sidecar.gguf>)");
@@ -1076,13 +1072,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
               ? speculative_config.draft_model_path
               : std::string{},
           speculative_config.max_draft_tokens,
-          speculative_config.min_draft_tokens);
+          speculative_config.min_draft_tokens, vision_model_path);
       if (runner == nullptr)
         return false;
       auto new_state = std::make_shared<Impl::State>();
       new_state->sampling_defaults.model = sampling::TextModelPreset::kUnspecified;
       new_state->sampling_defaults.supplied = {};
-      new_state->supports_images = false;
+      new_state->supports_images = !vision_model_path.empty();
       new_state->model_id = runner->Descriptor().model_id;
       new_state->max_context = runner->Descriptor().max_context;
       auto runner_pool = std::make_shared<TextRunnerPool>(std::move(runner), session_count, std::nullopt, ram_cache_config);

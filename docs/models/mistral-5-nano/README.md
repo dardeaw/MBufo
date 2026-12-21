@@ -34,11 +34,18 @@ the host (`WeightLoader::HostFloats`).
 
 ## Not covered yet
 
-Vision (`mmproj`), tool-call parsing (`[TOOL_CALLS]` is emitted raw), disk
-cache. The runner refuses the flags that need them.
+Tool-call parsing (`[TOOL_CALLS]` is emitted raw) and disk cache. The runner
+refuses the flags that need them.
 
 ## On by default
 
+- **Vision**: the `mmproj-*.gguf` beside the quant folders (`nemochonk-nano/mmproj-BF16.gguf`) is loaded
+  automatically; send images as OpenAI `image_url` parts (data URL or http). Pixtral tower on the GPU,
+  up to 1540 px on the long side (about 2100 image tokens max); the encoded features are cached per
+  image, so a repeat or a follow-up question about the same picture only prefills the new text.
+  Without an mmproj file the model stays text only and an image request is refused with a clear error.
+  Checked on a test picture (shapes plus text) and with two images in one message; not compared
+  number-for-number against llama.cpp.
 - **MTP speculative decoding**: the `mtp-*.gguf` head beside the quant folders
   (`nemochonk-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`) is loaded
   automatically by `serve llm --model` and `/admin/load`; no flag. Turn it off

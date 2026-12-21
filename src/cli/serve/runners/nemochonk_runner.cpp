@@ -25,6 +25,11 @@
 #include "src/models/nemochonk/nemochonk_speculative.hpp"
 #include "src/models/nemochonk/text/nemochonk_chat_template.hpp"
 #include "src/models/nemochonk/text/nemochonk_tokenizer.hpp"
+#include "src/models/nemochonk/vision.hpp"
+#include "src/core/crypto/sha256.hpp"
+#include "src/core/image.hpp"
+#include <list>
+#include <unordered_map>
 
 #if defined(ENGINE_ENABLE_HIP)
 namespace mbufo::server {
@@ -59,6 +64,18 @@ private:
   mutable std::unique_ptr<nc::Engine> engine_;
 };
 
+/// Image inputs of one request: embedding rows that replace the token
+/// embeddings of [first, first + count) (the [IMG] / [IMG_BREAK] positions).
+struct NemoImageContext final : TextPromptContext {
+  struct Span {
+    std::size_t first{0};
+    std::size_t count{0};
+    std::size_t feature_row{0};  ///< Row of `features` the span starts at.
+  };
+  std::vector<float> features;  ///< Rows of 3072 F32, all images in order.
+  std::vector<Span> spans;
+};
+
 class NemoState final : public TextRunnerState, public nc::NemoChonkSlot {
 public:
   explicit NemoState(std::shared_ptr<NemoOwner> owner)
@@ -69,8 +86,37 @@ public:
     const std::lock_guard lock(owner_->mutex);
     session_.reset();
     session_ = owner_->engine().NewSession();
+    if (!image_rows_.empty())
+      session_->SetInputRows(image_rows_);
     has_logits = false;
     pending.reset();
+  }
+  ~NemoState() override {
+    if (image_dev_ != nullptr)
+      (void)hipFree(image_dev_);
+  }
+  /// Replaces the request's image rows (device copy, kept until replaced).
+  void SetImages(const NemoImageContext* context) {
+    const std::lock_guard lock(owner_->mutex);
+    if (session_)
+      session_->SetInputRows({});
+    image_rows_.clear();
+    if (image_dev_ != nullptr) {
+      (void)hipFree(image_dev_);
+      image_dev_ = nullptr;
+    }
+    if (context == nullptr || context->features.empty())
+      return;
+    HipOk(hipMalloc(&image_dev_, context->features.size() * sizeof(float)),
+          "image rows alloc");
+    HipOk(hipMemcpy(image_dev_, context->features.data(),
+                    context->features.size() * sizeof(float),
+                    hipMemcpyHostToDevice),
+          "image rows upload");
+    for (const auto& span : context->spans)
+      image_rows_.push_back(
+          {span.first, span.count, image_dev_ + span.feature_row * 3072});
+    session_->SetInputRows(image_rows_);
   }
   void SetCancellationCheck(const CancellationCheck& check) override {
     cancelled = check;
@@ -96,6 +142,8 @@ public:
 private:
   std::shared_ptr<NemoOwner> owner_;
   std::unique_ptr<nc::Session> session_;
+  float* image_dev_{nullptr};
+  std::vector<nc::Session::InputRows> image_rows_;
 };
 
 NemoState& Require(TextRunnerState& state) {
@@ -159,6 +207,10 @@ public:
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kMistral;
   }
+  void EnableVision(std::unique_ptr<nc::vision::Encoder> encoder) {
+    vision_ = std::move(encoder);
+  }
+  [[nodiscard]] bool HasVision() const noexcept { return vision_ != nullptr; }
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return owner_.get();
   }
@@ -460,72 +512,76 @@ public:
 
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
-    std::vector<nt::Message> messages;
-    for (const auto& m : request.messages) {
-      if (!m.images.empty())
-        throw std::invalid_argument("NemoChonk images are not supported yet");
-      nt::Message out;
-      switch (m.role) {
-        case tokenization::ChatRole::kSystem:
-        case tokenization::ChatRole::kDeveloper:
-          out.role = "system";
-          break;
-        case tokenization::ChatRole::kAssistant:
-          out.role = "assistant";
-          break;
-        case tokenization::ChatRole::kTool:
-          out.role = "tool";
-          break;
-        default:
-          out.role = "user";
+    std::vector<nt::ImageTokens> grids;
+    if (HasImages(request))
+      for (const auto& image : DecodeImages(request)) {
+        const auto size = nc::vision::TargetSize(image.width, image.height);
+        grids.push_back({static_cast<int>(size.width / nc::vision::kAlign),
+                         static_cast<int>(size.height / nc::vision::kAlign)});
       }
-      out.content = m.content + m.framing_suffix;
-      out.reasoning = m.thought;
-      out.tool_call_id = m.tool_call_id;
-      for (const auto& call : m.tool_calls) {
-        nt::ToolCall c;
-        c.id = call.id;
-        c.name = call.name;
-        c.arguments = nt::json::Value::Object();
-        for (const auto& a : call.arguments) {
-          nt::json::Value v;
-          std::string why;
-          if (a.is_string || !nt::json::Parse(a.value, &v, &why))
-            v = nt::json::Value::String(a.value);
-          c.arguments.Set(a.name, std::move(v));
-        }
-        out.tool_calls.push_back(std::move(c));
-      }
-      messages.push_back(std::move(out));
+    const nt::PromptTokens prompt = BuildPrompt(request, grids);
+    return std::vector<TextRunnerToken>(prompt.ids.begin(), prompt.ids.end());
+  }
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    if (!HasImages(request)) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens)
+        return std::nullopt;
+      return TextPreparedPrompt{std::move(*tokens), {}, 0};
     }
-    std::vector<nt::json::Value> tools;
-    if (request.tool_choice != ChatRequest::ToolChoice::kNone) {
-      for (const auto& t : request.tools) {
-        nt::json::Value def;
-        std::string why;
-        if (!nt::json::Parse(t.definition_json, &def, &why))
-          throw std::invalid_argument("bad tool definition: " + why);
-        if (def.Find("type") == nullptr) {
-          nt::json::Value wrapped = nt::json::Value::Object();
-          wrapped.Set("type", nt::json::Value::String("function"));
-          wrapped.Set("function", std::move(def));
-          def = std::move(wrapped);
-        }
-        tools.push_back(std::move(def));
-      }
+    const auto decoded = DecodeImages(request);
+    std::vector<std::shared_ptr<const EncodedImage>> encoded;
+    std::vector<nt::ImageTokens> grids;
+    for (const auto& image : decoded) {
+      encoded.push_back(Encode(image));
+      grids.push_back({static_cast<int>(encoded.back()->cols),
+                       static_cast<int>(encoded.back()->rows)});
     }
-    nt::RenderOptions options;
-    if (const auto effort = EffortName(request.reasoning); !effort.empty())
-      options.reasoning_effort = std::string(effort);
-    nt::Rendered rendered;
-    std::string error;
-    if (!nt::RenderChat(messages, tools, options, &rendered, &error))
-      throw std::invalid_argument(error);
-    nt::PromptTokens prompt;
-    if (!nt::Tokenize(*tok_, rendered, {}, &prompt, &error))
-      throw std::invalid_argument(error);
-    std::vector<TextRunnerToken> out(prompt.ids.begin(), prompt.ids.end());
-    return out;
+    const nt::PromptTokens prompt = BuildPrompt(request, grids);
+    auto context = std::make_shared<NemoImageContext>();
+    std::vector<std::uint8_t> running;
+    for (const auto& span : prompt.images) {
+      const auto& e = *encoded.at(static_cast<std::size_t>(span.image));
+      const std::size_t count =
+          (static_cast<std::size_t>(span.grid.cols) + 1) *
+              static_cast<std::size_t>(span.grid.rows) - 1;
+      if (e.features.size() != count * 3072)
+        throw std::logic_error("NemoChonk image feature rows do not match the prompt");
+      context->cache_prefixes.push_back({span.first, running});
+      running.insert(running.end(), e.identity.begin(), e.identity.end());
+      context->spans.push_back(
+          {span.first, count, context->features.size() / 3072});
+      context->features.insert(context->features.end(), e.features.begin(),
+                               e.features.end());
+    }
+    context->cache_identity = std::move(running);
+    return TextPreparedPrompt{
+        std::vector<TextRunnerToken>(prompt.ids.begin(), prompt.ids.end()),
+        std::move(context), 0};
+  }
+
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    const auto tokens = RenderAndTokenize(request);
+    if (!tokens)
+      return std::nullopt;
+    return tokens->size();
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto& st = Require(state);
+    if (!context) {
+      st.SetImages(nullptr);
+      return;
+    }
+    const auto* image = dynamic_cast<const NemoImageContext*>(context.get());
+    if (image == nullptr)
+      throw std::invalid_argument("invalid NemoChonk prompt context");
+    st.SetImages(image);
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
@@ -809,6 +865,186 @@ private:
   std::int32_t* argmax_dev_{nullptr};
   std::unique_ptr<nc::NemoChonkVerifyShared> spec_;  // engine with MTP
   speculative::SpeculativeOptions spec_options_;
+  std::unique_ptr<nc::vision::Encoder> vision_;
+
+  struct EncodedImage {
+    std::uint32_t cols{0};
+    std::uint32_t rows{0};
+    std::vector<float> features;
+    std::vector<std::uint8_t> identity;  ///< sha256 of weights id + pixels.
+  };
+  mutable std::mutex image_mutex_;
+  mutable std::list<std::pair<std::string, std::shared_ptr<const EncodedImage>>>
+      image_lru_;
+  mutable std::unordered_map<
+      std::string,
+      decltype(image_lru_)::iterator>
+      image_index_;
+  mutable std::size_t image_bytes_{0};
+  static constexpr std::size_t kImageCacheBytes = std::size_t{512} << 20;
+
+  static bool HasImages(const ChatRequest& request) {
+    for (const auto& m : request.messages)
+      if (!m.images.empty())
+        return true;
+    return false;
+  }
+
+  /// Decoded RGB8 images in request order.
+  [[nodiscard]] std::vector<core::Image> DecodeImages(
+      const ChatRequest& request) const {
+    if (!vision_)
+      throw std::invalid_argument(
+          "image input requires the vision projector (--mmproj mmproj-*.gguf)");
+    std::vector<core::Image> out;
+    for (const auto& m : request.messages)
+      for (const auto& image : m.images) {
+        if (!image.bytes)
+          throw std::invalid_argument("image part has no data");
+        out.push_back(core::DecodeImage(*image.bytes));
+      }
+    return out;
+  }
+
+  /// Features of one image, from the LRU when its pixels were seen before.
+  [[nodiscard]] std::shared_ptr<const EncodedImage> Encode(
+      const core::Image& image) const {
+    crypto::Sha256Hasher hasher;
+    const std::string& id = vision_->identity();
+    hasher.Update({reinterpret_cast<const std::uint8_t*>(id.data()), id.size()});
+    const std::uint32_t dims[2] = {image.width, image.height};
+    hasher.Update({reinterpret_cast<const std::uint8_t*>(dims), sizeof dims});
+    hasher.Update(image.pixels);
+    const auto digest = hasher.Finish();
+    const std::string key(reinterpret_cast<const char*>(digest.data()),
+                          digest.size());
+    {
+      const std::lock_guard lock(image_mutex_);
+      const auto found = image_index_.find(key);
+      if (found != image_index_.end()) {
+        image_lru_.splice(image_lru_.begin(), image_lru_, found->second);
+        return found->second->second;
+      }
+    }
+    const auto pre = nc::vision::Preprocess(image);
+    auto out = std::make_shared<EncodedImage>();
+    std::string error;
+    if (!vision_->Encode(pre, &out->features, &error))
+      throw std::runtime_error("NemoChonk vision encode failed: " + error);
+    out->cols = pre.cols;
+    out->rows = pre.rows;
+    out->identity.assign(digest.begin(), digest.end());
+    const std::lock_guard lock(image_mutex_);
+    if (image_index_.find(key) == image_index_.end()) {
+      image_bytes_ += out->features.size() * sizeof(float);
+      image_lru_.emplace_front(key, out);
+      image_index_[key] = image_lru_.begin();
+      while (image_bytes_ > kImageCacheBytes && image_lru_.size() > 1) {
+        image_bytes_ -= image_lru_.back().second->features.size() * sizeof(float);
+        image_index_.erase(image_lru_.back().first);
+        image_lru_.pop_back();
+      }
+    }
+    return out;
+  }
+
+  /// The chat template's prompt; `grids` holds one entry per request image.
+  [[nodiscard]] nt::PromptTokens BuildPrompt(
+      const ChatRequest& request,
+      const std::vector<nt::ImageTokens>& grids) const {
+    std::vector<nt::Message> messages;
+    int next_image = 0;
+    for (const auto& m : request.messages) {
+      nt::Message out;
+      switch (m.role) {
+        case tokenization::ChatRole::kSystem:
+        case tokenization::ChatRole::kDeveloper:
+          out.role = "system";
+          break;
+        case tokenization::ChatRole::kAssistant:
+          out.role = "assistant";
+          break;
+        case tokenization::ChatRole::kTool:
+          out.role = "tool";
+          break;
+        default:
+          out.role = "user";
+      }
+      if (m.images.empty()) {
+        out.content = m.content + m.framing_suffix;
+      } else {
+        out.content_kind = nt::Message::Content::kParts;
+        std::size_t cursor = 0;
+        for (const auto& image : m.images) {
+          (void)image;
+          const std::size_t at = std::min(image.offset, m.content.size());
+          if (at > cursor) {
+            nt::ContentPart text;
+            text.kind = nt::ContentPart::Kind::kText;
+            text.text = m.content.substr(cursor, at - cursor);
+            out.parts.push_back(std::move(text));
+          }
+          nt::ContentPart part;
+          part.kind = nt::ContentPart::Kind::kImage;
+          part.image = next_image++;
+          out.parts.push_back(std::move(part));
+          cursor = at;
+        }
+        const std::string rest = m.content.substr(cursor) + m.framing_suffix;
+        if (!rest.empty()) {
+          nt::ContentPart text;
+          text.kind = nt::ContentPart::Kind::kText;
+          text.text = rest;
+          out.parts.push_back(std::move(text));
+        }
+      }
+      out.reasoning = m.thought;
+      out.tool_call_id = m.tool_call_id;
+      for (const auto& call : m.tool_calls) {
+        nt::ToolCall c;
+        c.id = call.id;
+        c.name = call.name;
+        c.arguments = nt::json::Value::Object();
+        for (const auto& a : call.arguments) {
+          nt::json::Value v;
+          std::string why;
+          if (a.is_string || !nt::json::Parse(a.value, &v, &why))
+            v = nt::json::Value::String(a.value);
+          c.arguments.Set(a.name, std::move(v));
+        }
+        out.tool_calls.push_back(std::move(c));
+      }
+      messages.push_back(std::move(out));
+    }
+    std::vector<nt::json::Value> tools;
+    if (request.tool_choice != ChatRequest::ToolChoice::kNone) {
+      for (const auto& t : request.tools) {
+        nt::json::Value def;
+        std::string why;
+        if (!nt::json::Parse(t.definition_json, &def, &why))
+          throw std::invalid_argument("bad tool definition: " + why);
+        if (def.Find("type") == nullptr) {
+          nt::json::Value wrapped = nt::json::Value::Object();
+          wrapped.Set("type", nt::json::Value::String("function"));
+          wrapped.Set("function", std::move(def));
+          def = std::move(wrapped);
+        }
+        tools.push_back(std::move(def));
+      }
+    }
+    nt::RenderOptions options;
+    if (const auto effort = EffortName(request.reasoning); !effort.empty())
+      options.reasoning_effort = std::string(effort);
+    nt::Rendered rendered;
+    std::string error;
+    if (!nt::RenderChat(messages, tools, options, &rendered, &error))
+      throw std::invalid_argument(error);
+    nt::PromptTokens prompt;
+    if (!nt::Tokenize(*tok_, rendered, grids, &prompt, &error))
+      throw std::invalid_argument(error);
+    // <s> leads every prompt (Tokenize above renders the template's text).
+    return prompt;
+  }
 };
 
 }  // namespace
@@ -816,7 +1052,8 @@ private:
 std::shared_ptr<TextModelRunner> MakeNemoChonkRunner(
     const std::string& model_path, std::uint32_t max_context,
     std::string* error, const std::string& mtp_model_path,
-    std::uint32_t max_drafts, std::uint32_t min_drafts) {
+    std::uint32_t max_drafts, std::uint32_t min_drafts,
+    const std::string& vision_model_path) {
   try {
     std::string why;
     auto engine = nc::Engine::Load(model_path, max_context, &why, mtp_model_path);
@@ -835,6 +1072,14 @@ std::shared_ptr<TextModelRunner> MakeNemoChonkRunner(
         std::move(owner), std::move(tok), context, "nemochonk-nano-95b-a7b");
     if (!mtp_model_path.empty())
       runner->EnableMtp(max_drafts, min_drafts);
+    if (!vision_model_path.empty()) {
+      auto encoder = nc::vision::Encoder::Load(vision_model_path, &why);
+      if (encoder == nullptr) {
+        SetError(error, "nemochonk: vision: " + why);
+        return nullptr;
+      }
+      runner->EnableVision(std::move(encoder));
+    }
     return runner;
   } catch (const std::exception& exception) {
     SetError(error, std::string("nemochonk: ") + exception.what());

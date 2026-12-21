@@ -1987,6 +1987,12 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       request.draft_model_path = companions.draft_model_path;
     }
   }
+  // Vision works without a flag too: the projector beside the model.
+  if (request.vision_model_path.empty() && !request.path.empty()) {
+    const auto companions = CompanionDefaultsFor(
+        ReadGgufCatalogFacts(request.path).architecture, request.path);
+    request.vision_model_path = companions.vision_model_path;
+  }
   request.enable_disk_cache = body.find("enable_disk_cache") != nullptr &&
                               body.find("enable_disk_cache")->as_bool(false);
   const bool set_default = body.find("set_default") != nullptr &&
