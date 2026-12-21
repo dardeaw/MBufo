@@ -1,10 +1,35 @@
 # MBufo Benchmarks
 
-Per-model measurements, FLM / llama.cpp comparisons, and correctness checks live under `docs/models/<model>/BENCHMARKS.md`. Models are split by their primary execution backend: **NPU (+ CPU heterogeneous, XDNA2)** and **GPU (HIP, `gfx1151` Strix Halo)**.
+Per-model measurements, FLM / llama.cpp comparisons, and correctness checks live under `docs/models/<model>/BENCHMARKS.md`. Models are split by their primary execution backend: **GPU (HIP, `gfx1151` Strix Halo)** first, then **NPU (+ CPU heterogeneous, XDNA2)**.
 
 > **Upstream note**: Pre-fork Nix build instructions and duplicated claims (`docs/PUBLIC_CLAIMS.md`) have been removed. NPU-primary models (`qwen3-asr`, `qwen3-tts`) now report MBufo XDNA2 NPU results rather than pre-fork 2026-09 GPU numbers. Pre-fork GPU baselines still retained under GPU models are explicitly dated. Optimization playbook: [NPU_HETEROGENEOUS_PLAYBOOK.md](NPU_HETEROGENEOUS_PLAYBOOK.md).
 
-## 1. NPU (+ CPU Heterogeneous, XDNA2)
+## 1. GPU (HIP, `gfx1151` Strix Halo)
+
+### Large LLMs & Multimodal Generation
+
+| Model | Baseline / Date | Reference | Status / Details |
+| --- | --- | --- | --- |
+| Mistral 5 Nano (95B-A7B Preview) | MBufo Dec 2026 (`MXFP4_MOE`, `UD-Q4_K_XL`, AR + MTP) | N/A (llama.cpp has no `nemochonk` architecture) | `verify_suite.py` ladder 9/9; prefill 1,974-2,103 tok/s (2K-128K), MTP decode 57-65 tok/s; long-context and UD-Q4_K_XL cells pending — [BENCHMARKS](models/mistral-5-nano/BENCHMARKS.md) |
+| Muse Glimmer 1.5 (30B dense) | MBufo Dec 2026 (`UD-Q4_K_XL`, AR + DFlash2) | `llama.cpp 3f4c934` (HIP) | Parity vs llama.cpp greedy; prefill 460-470 vs 439 tok/s (2K); DFlash2 decode 29.5-65.5 tok/s (plain 12.8); ladder 9/9 (plain) / 6/6 (DFlash2) — [BENCHMARKS](models/muse-glimmer-1.5/BENCHMARKS.md) |
+| Qwen4-35B-A3B | MBufo Dec 2026 (`MXFP4_MOE`, `UD-Q4_K_M/XL`) | `llama.cpp 4066b9d40` | AR/MTP + tool ladder 18/18 — [BENCHMARKS](models/qwen4-35b-a3b/BENCHMARKS.md) |
+| Inkling-2-Mini | MBufo Dec 2026 (`UD-Q4_K_M`, AR + DFlash2) | N/A (unsupported by llama.cpp) | Parity + DFlash2 — [BENCHMARKS](models/inkling-2-mini/BENCHMARKS.md) |
+| Gemma 4 26B-A4B | MBufo (`Q4_0`, AR + MTP) | `llama.cpp` | Tool ladder 15/15 (0–24k) — [BENCHMARKS](models/gemma-4-26b/BENCHMARKS.md) |
+| Qwen3.8 Flash-Next | Oct 2026 (pre-fork baseline, `UD-Q4_K_XL` + MTP) | `llama.cpp b11069 / 6fcaa16f` | [BENCHMARKS](models/qwen3.8-flash-next/BENCHMARKS.md) |
+| Qwen3.8 27B | Oct 2026 (pre-fork baseline, Q4/Q8 + DFlash2) | `llama.cpp b11069` | [BENCHMARKS](models/qwen3.8-27b/BENCHMARKS.md) |
+| DeepSeek V4 Flash | Sept 2026 (pre-fork baseline, `IQ2XXS` + DSpark) | `antirez/ds4 0aaea5a2` | [BENCHMARKS](models/deepseek-v4-flash/BENCHMARKS.md) |
+| Qwen-Image-2.1 | Sept 2026 (2-step control; 40-step TODO) | — | [BENCHMARKS](models/qwen-image-2.1/BENCHMARKS.md) |
+| MiniMax H3 | Sept 2026 (component traces; E2E TODO) | — | [BENCHMARKS](models/minimax-h3/BENCHMARKS.md) |
+
+### Dual-Path GPU Numbers (cross-listed above)
+
+- **Qwen3.5-4B (`Q4_K_M` GGUF, HIP, 2026-12-16)**: `pp512 2,715 tok/s` vs `llama.cpp 1,832` (**1.48x**), `tg128 61.5` vs `60.4` — [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md)
+- **LFM3-VL-2B (`Q8_0` GGUF, HIP, 2026-12-16)**: `pp512 4,808–5,159 tok/s`, `tg128 82.8–85.5 tok/s` — [BENCHMARKS](models/lfm3-vl-2b/BENCHMARKS.md)
+- **Qwen3-Reranker 0.6B (`Q8_0` GGUF, HIP, 2026-12-15)**: 3 pairs `45.8 ms` (vs F16 `235.9 ms`) — [BENCHMARKS](models/qwen3-reranker/BENCHMARKS.md)
+
+---
+
+## 2. NPU (+ CPU Heterogeneous, XDNA2)
 
 Primary Strix Halo `.55` measurements are from Phase 1–5 + shared-helper sweep (2026-12-20, `build/linux-npu` with `npu_host_bf16.hpp`, `HostQ8Mat`, `HostLmHead` Q8/Q4 VNNI, `FlashAttentionD64`, `PoolFor`), compared same-machine / same-session against **`FLM v1.0.16`** where supported. See also [WINDOWS_NPU_PORT.md](WINDOWS_NPU_PORT.md) and [MODEL_CATALOG.md](MODEL_CATALOG.md).
 
@@ -57,32 +82,10 @@ Primary Strix Halo `.55` measurements are from Phase 1–5 + shared-helper sweep
 
 ---
 
-## 2. GPU (HIP, `gfx1151` Strix Halo)
-
-### Large LLMs & Multimodal Generation
-
-| Model | Baseline / Date | Reference | Status / Details |
-| --- | --- | --- | --- |
-| Qwen4-35B-A3B | MBufo Dec 2026 (`MXFP4_MOE`, `UD-Q4_K_M/XL`) | `llama.cpp 4066b9d40` | AR/MTP + tool ladder 18/18 — [BENCHMARKS](models/qwen4-35b-a3b/BENCHMARKS.md) |
-| Inkling-2-Mini | MBufo Dec 2026 (`UD-Q4_K_M`, AR + DFlash2) | N/A (unsupported by llama.cpp) | Parity + DFlash2 — [BENCHMARKS](models/inkling-2-mini/BENCHMARKS.md) |
-| Gemma 4 26B-A4B | MBufo (`Q4_0`, AR + MTP) | `llama.cpp` | Tool ladder 15/15 (0–24k) — [BENCHMARKS](models/gemma-4-26b/BENCHMARKS.md) |
-| Qwen3.8 Flash-Next | Oct 2026 (pre-fork baseline, `UD-Q4_K_XL` + MTP) | `llama.cpp b11069 / 6fcaa16f` | [BENCHMARKS](models/qwen3.8-flash-next/BENCHMARKS.md) |
-| Qwen3.8 27B | Oct 2026 (pre-fork baseline, Q4/Q8 + DFlash2) | `llama.cpp b11069` | [BENCHMARKS](models/qwen3.8-27b/BENCHMARKS.md) |
-| DeepSeek V4 Flash | Sept 2026 (pre-fork baseline, `IQ2XXS` + DSpark) | `antirez/ds4 0aaea5a2` | [BENCHMARKS](models/deepseek-v4-flash/BENCHMARKS.md) |
-| Qwen-Image-2.1 | Sept 2026 (2-step control; 40-step TODO) | — | [BENCHMARKS](models/qwen-image-2.1/BENCHMARKS.md) |
-| MiniMax H3 | Sept 2026 (component traces; E2E TODO) | — | [BENCHMARKS](models/minimax-h3/BENCHMARKS.md) |
-
-### Dual-Path GPU Numbers (cross-listed above)
-
-- **Qwen3.5-4B (`Q4_K_M` GGUF, HIP, 2026-12-16)**: `pp512 2,715 tok/s` vs `llama.cpp 1,832` (**1.48x**), `tg128 61.5` vs `60.4` — [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md)
-- **LFM3-VL-2B (`Q8_0` GGUF, HIP, 2026-12-16)**: `pp512 4,808–5,159 tok/s`, `tg128 82.8–85.5 tok/s` — [BENCHMARKS](models/lfm3-vl-2b/BENCHMARKS.md)
-- **Qwen3-Reranker 0.6B (`Q8_0` GGUF, HIP, 2026-12-15)**: 3 pairs `45.8 ms` (vs F16 `235.9 ms`) — [BENCHMARKS](models/qwen3-reranker/BENCHMARKS.md)
-
----
-
 ## 3. Methodology
 
 ### Reporting rules
+- **A model is listed here only with its own card**: every new model adds a row to the table of its backend section (newest first) and a `docs/models/<model>/BENCHMARKS.md` that records the engine and quant, the reference engine and build (or why none exists), correctness against that reference (greedy text parity, `tools/bench/verify_suite.py` results), and the single-stream table (prefill at 2K / 8K / 32K / 64K / 128K, decode for prose, Fibonacci, JSON, greedy code and repetitive text) plus the 4-client aggregate. Cells that were not measured are written as "—" and named as pending in the card.
 - **Always separate execution path, mode, and cache state**: NPU fused vs fallback, AR vs speculative (MTP/DFlash2/DSpark), cold vs warm, and CPU thread count (`MBUFO_HOST_THREADS`).
 - **Compare same machine, same session**: NPU models compare against **`FLM v1.0.16`**; GPU GGUF models compare against **`llama.cpp`** (or `antirez/ds4` for DeepSeek).
 - **Correctness is mandatory alongside speed**: record transcript match (ASR/Whisper), chart read / token parity (VLM/OCR), probability delta (D3), cosine similarity / PSNR (embeddings/image), and valid playable WAV/PNG output. A numerical mismatch or device error is never a passing result.

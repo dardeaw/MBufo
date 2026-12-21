@@ -84,3 +84,20 @@ Not measured: batched width 8, long contexts, MTP under concurrency.
 Decode, 400 greedy tokens with MTP: essay prompt 57.1 tok/s (165 of 367
 drafts accepted), "banana x200" prompt 65.4 tok/s (208 of 363). Plain decode
 38 tok/s.
+
+## Single-stream matrix (the standard card from `docs/BENCHMARKS.md`)
+
+MXFP4_MOE, MTP on, `-c 140000`, `-j 1`, cold KV, through the HTTP server. "—" = not measured yet (to be filled with `tools/bench/model-bench.py` after the Glimmer GEMM work frees the machine; the 95B weights do not fit next to the production models).
+
+| Prefill (tok/s) | 2K | 8K | 32K | 64K | 128K |
+|---|---:|---:|---:|---:|---:|
+| MXFP4_MOE | 1974 | — | 2103 | — | 2028 |
+| UD-Q4_K_XL | — | — | — | — | — |
+
+| Decode (tok/s) | Prose | Fibonacci | JSON | Greedy code /128 | Repetitive |
+|---|---:|---:|---:|---:|---:|
+| MXFP4_MOE, MTP | 57.1 | — | — | — | 65.4 |
+| MXFP4_MOE, plain | 38 | — | — | — | — |
+| UD-Q4_K_XL, plain | 38 | — | — | — | — |
+
+Concurrency: 4 clients, plain batched decode, 97 tok/s aggregate (MXFP4_MOE). Reference engine: none (llama.cpp has no `nemochonk` architecture), so correctness is greedy equality between AR and MTP plus the `verify_suite.py` ladder (9/9).

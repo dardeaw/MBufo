@@ -87,3 +87,22 @@ session re-arms the draft taps, so speculation returns once the load drops.
 `tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder` passes
 plain (ladder 9/9 at 0 / 2048 / 8192 tokens) and with DFlash2 (6/6 at 0 / 2048).
 Numeric and bench suites do not apply (`mbufo bench` is Qwen-only).
+
+## Single-stream matrix (the standard card from `docs/BENCHMARKS.md`)
+
+UD-Q4_K_XL, `-j 1`, cold KV, through the HTTP server, reference `llama.cpp 3f4c934`. "—" = not measured yet (to be filled with `tools/bench/model-bench.py` after the GEMM work).
+
+| Prefill (tok/s) | 2K | 8K | 32K | 64K | 128K |
+|---|---:|---:|---:|---:|---:|
+| MBufo | 460-470 | — | — | — | — |
+| llama.cpp | 439 | — | — | — | — |
+
+| Decode (tok/s) | Prose | Fibonacci | JSON | Greedy code /128 | Repetitive |
+|---|---:|---:|---:|---:|---:|
+| MBufo plain | 12.8 | — | — | — | — |
+| MBufo DFlash2 (`dflash-Q4_K_M`) | — | — | — | — | — |
+| llama.cpp | 14.1 | — | — | — | — |
+
+Measured on three mixed prompts (not the standard scenarios): plain 12.8 tok/s; DFlash2 49.9 / 29.8 / 66.5 tok/s. Prefill at about 10K tokens: 462-470 tok/s (llama.cpp 388).
+
+Concurrency: 4 clients, plain batched decode 35.5 tok/s aggregate (llama.cpp 47.9); with DFlash2 enabled the lanes now fall back to the same batched decode (before: 8 tok/s).
