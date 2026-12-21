@@ -164,3 +164,7 @@ Cold prompts, 1 client: 3044 tokens 8.2 s -> 0.51 s; 2317-3948 tokens now 5755-6
 ## Glimmer: speculative decoding on by default, 2026-12-21
 
 `src/cli/serve/companion_defaults.hpp` (`CompanionDefaultsFor`, keyed by GGUF architecture, golden test `companion_defaults_test`) picks the companion draft when the caller names none; `serve llm --model` and `/admin/load` both use it. Muse Glimmer 1.5 30B UD-Q4_K_XL started with no speculative flag: log shows `speculative=dflash2`; greedy, 300 new tokens, single stream, code prompt: 37.9 / 37.8 tok/s (900 draft tokens, 207 accepted per request) vs 12.2 tok/s plain decode.
+
+## Mistral 5 Nano: MTP on by default, cache works with MTP, 2026-12-21
+
+`companion_defaults.hpp` also picks `mtp-*.gguf` (beside the quant folder) for the `nemochonk` architecture. MTP mode previously could not load (the runner implements `ISnapshotCapable` but switched snapshot support off under MTP, which the descriptor check rejects); snapshot, fork and prefix reuse are now advertised in both modes. UD-Q4_K_XL started with no speculative flag: `speculative=mtp`; greedy, 120 new tokens, ~1000-token prompt: 74.1 tok/s (115 draft tokens, 72 accepted) vs ~38 plain. The identical second request hits the cache (1001 cached tokens, 0 prefilled) with identical output and identical draft counts (115/72). A request that only shares a system prompt with an earlier one missed (the shared-prefix snapshot is taken at the divergence, the next request reuses it).

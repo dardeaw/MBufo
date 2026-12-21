@@ -389,8 +389,8 @@ public:
             .capabilities =
                 TextRunnerCapabilities{
                     .incremental_prefill = true,
-                    .snapshot = spec_ == nullptr,  // MTP rows/h_last restore untested
-                    .fork = spec_ == nullptr,
+                    .snapshot = true,  // snapshots carry the MTP rows and h_last
+                    .fork = true,
                     .final_token_advance_required = false,
                     .incremental_text_is_exact = true,
                     .multi_token_decode = spec_ != nullptr,
@@ -399,7 +399,7 @@ public:
                         spec_ != nullptr
                             ? static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch)
                             : 0,
-                    .prefix_reuse = spec_ == nullptr,
+                    .prefix_reuse = true,
                     .mixed_prefill_decode = false,
                     // Prompt passes split into layer groups; the scheduler's
                     // decode round runs between them (the mixed schedule).

@@ -73,6 +73,13 @@ namespace detail {
     drafts.insert(drafts.end(), more.begin(), more.end());
     out.draft_model_path = detail::Pick(drafts, "q4_k_m");
     if (!out.draft_model_path.empty()) out.speculative = "dflash2";
+  } else if (arch == "nemochonk") {
+    // Mistral 5 Nano: the MTP head ships as mtp-*.gguf next to the quant
+    // folders (nemochonk-nano/q4kxl/ and nemochonk-nano/mxfp4/ share one).
+    auto mtp = detail::GgufWithPrefix(dir, "mtp-");
+    if (mtp.empty()) mtp = detail::GgufWithPrefix(dir.parent_path(), "mtp-");
+    out.draft_model_path = detail::Pick(mtp, "q8_0");
+    if (!out.draft_model_path.empty()) out.speculative = "mtp";
   }
   return out;
 }

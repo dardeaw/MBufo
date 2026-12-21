@@ -47,6 +47,17 @@ int main() {
   Expect(fs::path(d.draft_model_path).filename() == "dflash-Q4_K_M.gguf",
          "Q4_K_M draft preferred when present");
 
+  // Mistral 5 Nano: model in a quant subfolder, MTP head one level up.
+  Touch(root / "nemo" / "q4kxl" / "NemoChonk-UD-Q4_K_XL-00001-of-00002.gguf");
+  const fs::path nemo = root / "nemo" / "q4kxl" / "NemoChonk-UD-Q4_K_XL-00001-of-00002.gguf";
+  Expect(CompanionDefaultsFor("nemochonk", nemo).speculative.empty(),
+         "nemochonk without an MTP file -> off");
+  Touch(root / "nemo" / "mtp-NemoChonk-Q8_0.gguf");
+  d = CompanionDefaultsFor("nemochonk", nemo);
+  Expect(d.speculative == "mtp", "mtp-*.gguf one level up -> mtp");
+  Expect(fs::path(d.draft_model_path).filename() == "mtp-NemoChonk-Q8_0.gguf",
+         "nemochonk draft is the mtp file");
+
   fs::remove_all(root);
   if (failures == 0) std::cout << "companion_defaults_test: ok\n";
   return failures == 0 ? 0 : 1;

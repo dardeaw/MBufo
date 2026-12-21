@@ -34,9 +34,18 @@ the host (`WeightLoader::HostFloats`).
 
 ## Not covered yet
 
-MTP sidecar, vision (`mmproj`), tool-call parsing (`[TOOL_CALLS]` is emitted
-raw), prefix/snapshot cache, `--speculative`, disk cache. The runner refuses
-the flags that need them. `reasoning_capability` still reports the generic
+Vision (`mmproj`), tool-call parsing (`[TOOL_CALLS]` is emitted raw), disk
+cache. The runner refuses the flags that need them.
+
+## On by default
+
+- **MTP speculative decoding**: the `mtp-*.gguf` head beside the quant folders
+  (`nemochonk-nano/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`) is loaded
+  automatically by `serve llm --model` and `/admin/load`; no flag. Turn it off
+  with `--speculative off` / `"speculative":"off"`. Greedy output is identical to
+  plain decode (the verifier decides every token).
+- **Prompt cache and shared-prefix reuse** work together with MTP (snapshots carry
+  the MTP rows and `h_last`). `reasoning_capability` still reports the generic
 family.
 
 ## Environment note
