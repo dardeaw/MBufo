@@ -748,7 +748,7 @@ if(MBUFO_VERSION_FILE)
 endif()
 add_dependencies(mbufo_http mbufo_build_version)
 target_include_directories(mbufo_http PUBLIC ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(mbufo_http PUBLIC mbufo_logging mbufo_core mbufo_qwen3_tts mbufo_qwen3_asr mbufo_qwen_image_21 CURL::libcurl)
+target_link_libraries(mbufo_http PUBLIC mbufo_logging mbufo_core mbufo_qwen3_tts mbufo_qwen3_asr mbufo_qwen_image_21 mbufo_yue2 CURL::libcurl)
 if (WIN32)
   target_link_libraries(mbufo_http PRIVATE bcrypt)  # BCryptGenRandom (component cache nonce)
 endif()
@@ -1343,7 +1343,11 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   target_link_libraries(npu_sidecar_proxy_test PRIVATE mbufo_http)
   add_test(NAME npu_sidecar_proxy_test COMMAND npu_sidecar_proxy_test)
   set_tests_properties(npu_sidecar_proxy_test PROPERTIES LABELS "cpu;server;http;npu" TIMEOUT 30)
-  add_executable(audio_websocket_test tests/cli/audio_websocket_test.cpp)
+  add_executable(audio_websocket_test
+    tests/cli/audio_websocket_test.cpp
+    src/cli/serve/model_admin_api.cpp
+    src/cli/serve/model_admin_ui.cpp
+    src/cli/serve/model_registry.cpp)
   target_link_libraries(audio_websocket_test PRIVATE mbufo_http)
   add_test(NAME audio_websocket_test COMMAND audio_websocket_test)
   set_tests_properties(audio_websocket_test PROPERTIES LABELS "cpu;server;audio" TIMEOUT 30)
