@@ -317,6 +317,7 @@
               pkgsSys.libjpeg
               pkgsSys.libwebp
               pkgsSys.openssl
+              pkgsSys.libsndfile
             ];
             src = staticAnalysisSource;
           } ''
@@ -434,6 +435,7 @@
               pkgsSys.libjpeg
               pkgsSys.libwebp
               pkgsSys.openssl
+              pkgsSys.libsndfile
             ];
             src = testSource;
           } ''
