@@ -161,3 +161,14 @@ Microbench n=4 (us, WMMA -> Q8): q/gate 93->83, k/v 45->12, wo 85->77, ffn gate/
 4 clients plain batched decode, measured while an external rsync was running (machine not quiet; quiet reference before rsync was 35.5 tok/s with the old path): old build 30.0/32.5, Q8 on 32.2-34.0, Q8 off 31.3/32.7 tok/s. About +5% in noisy A/B; 47.9 not reached. Remaining gap is non-GEMV overhead (~25-33 ms/step: per-session rope/KV-quant launches, split-K attention, ~2300 kernels/step, launch gaps).
 
 Numerics: not bit-identical to the WMMA path (relL2 ~3e-3, int8 activations as in llama.cpp). verify_suite passes: plain 9/9, dflash2 6/6.
+
+### What llama.cpp does for 2..8 decode rows (read from source, rocprofv3 trace of build 3f4c934, 4 slots)
+
+Source: ggml/src/ggml-cuda/mmq-few.cu (+ mmvq.cu for 1 column). Trace: llama-server -ngl 99 -np 4 -fa on under rocprofv3, 4 clients, greedy.
+
+- 1 column: mul_mat_vec_q<Q4_K,1> (dp4a, Q8_1 activations), ~206 us for an ffn-size matrix at ~211 GB/s; a fused gate/up variant exists (mul_mat_vec_q<..,1,true>).
+- 2..24 columns on RDNA (gfx11/12): mul_mat_q_few_wmma<Q4_K,half>: block = 16 weight rows x 4 warps (128 threads, 216 VGPR, 1 block/CU), each warp takes whole 256-value superblocks (iu = warp, +4), lane%16 = weight row, so each lane streams one row superblock (144 B) with 16-byte loads, no LDS staging; int8 WMMA 16x16x16, per 32-value sub-block two WMMAs, int32 C scaled by d*sc, the min term uses the Q8_1 sum; warps reduce across K through LDS. Activations are pre-quantized by quantize_mmq_few_q8_1 straight into the WMMA fragment layout (~2 us/launch). half=true handles up to 8 columns.
+- Measured (4 clients): ffn gate and ffn up each 354 us (m=19968,k=6656, ~211 GB/s), q/gate 81 us, output head 3.4 ms. Our Q8MultiKernel<4> at n=4: ffn gate/up 358 us, head 3.5 ms, k/v 12 us, so per-matrix bandwidth is at parity (~210-215 GB/s on both). The kernel is not where llama.cpp 47 tok/s comes from.
+- Launch fusion: llama.cpp does not merge Q/K/V or gate/up for n>1 (separate launches). Per decode step it launches ~1435 kernels (GPU busy 81 ms of 85.7 ms wall; 46.9 tok/s at 4 clients under the same rsync noise as our 33 tok/s run). Our step has ~1750 kernels (mixed n=1/n=4 trace estimate). Its small kernels are fused: rms_norm fused with Q8_1 quantize (rms_norm_f32<..block_q8_1>), rms_norm_mul_rope, k_set_rows for KV write, flash_attn_tile ~10 us per layer.
+- Not ported: the WMMA few-row kernel. At n<=4 our dp4a kernel already matches it; it would only help n=5..8 (ours is ALU bound there, 120-137 GB/s) and is ~800 lines of fragment-layout code.
+- Remaining gap candidates (not done): fuse rms_norm with the Q8_1 quantize of its output, fuse rms_norm+rope, batch per-session QuantizeKv/Rope across sessions, fuse Silu into the Q8_1 quantize of the ffn_down input.
