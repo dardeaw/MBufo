@@ -479,6 +479,74 @@ public:
     };
   }
 
+  // Concurrently admitted prompts: every lane that completes a canonical-grid piece in this call joins one
+  // layer-synchronous pass (LlamaSession::PrefillBatch); lanes with nothing to compute only advance their position.
+  [[nodiscard]] bool PrefillChunks(
+      std::span<TextRunnerPrefillLane> lanes) const override {
+    if (lanes.size() < 2)
+      throw MixedBatchRefused("llama multi-prefill needs two lanes");
+    struct Plan {
+      std::size_t lane, consumed, from, to;
+    };
+    std::vector<Plan> plans;
+    std::size_t rows = 0;
+    const std::size_t cap = LlamaSession::PrefillBatchRows();
+    std::size_t computing = 0;
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      auto& lane = lanes[i];
+      auto& llama = RequireLlamaState(lane.state.get());
+      if (lane.offset != llama.position() || lane.offset >= lane.prompt.size() ||
+          lane.max_input_tokens == 0)
+        continue;
+      const std::size_t consumed =
+          std::min(lane.max_input_tokens, lane.prompt.size() - lane.offset);
+      const std::size_t next = lane.offset + consumed;
+      if (next > max_context_)
+        continue;
+      const std::size_t from = lane.offset == 0 ? 0 : llama.session().Length();
+      const std::size_t to = std::max(
+          from, std::size_t{LlamaSession::PrefillTarget(next, lane.prompt.size())});
+      if (to > from) {
+        if (rows + (to - from) > cap)
+          continue;
+        rows += to - from;
+        ++computing;
+      }
+      plans.push_back({i, consumed, from, to});
+    }
+    if (computing < 2)
+      throw MixedBatchRefused("llama multi-prefill has fewer than two computing lanes");
+    std::vector<std::vector<std::int32_t>> prefixes;
+    prefixes.reserve(plans.size());
+    std::vector<LlamaSession::ChunkItem> chunks;
+    for (const auto& plan : plans) {
+      if (plan.to <= plan.from)
+        continue;
+      auto& lane = lanes[plan.lane];
+      prefixes.push_back(LlamaEngineTokens(lane.prompt.first(plan.to)));
+      chunks.push_back({&RequireLlamaState(lane.state.get()).session(),
+                        std::span<const std::int32_t>(prefixes.back()), plan.from});
+    }
+    std::string error;
+    bool refused = false;
+    if (!LlamaSession::PrefillBatch(chunks, &error, &refused)) {
+      if (refused)
+        throw MixedBatchRefused("llama multi-prefill refused: " + error);
+      for (const auto& plan : plans)
+        RequireLlamaState(lanes[plan.lane].state.get()).set_position(0);
+      throw std::runtime_error("Llama multi-prefill failed: " + error);
+    }
+    for (const auto& plan : plans) {
+      auto& lane = lanes[plan.lane];
+      const std::size_t next = lane.offset + plan.consumed;
+      RequireLlamaState(lane.state.get()).set_position(next);
+      lane.step = {.consumed_tokens = plan.consumed,
+                   .decode_ready = next == lane.prompt.size()};
+      lane.ran = true;
+    }
+    return true;
+  }
+
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& llama = RequireLlamaState(state);

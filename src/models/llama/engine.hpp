@@ -158,6 +158,14 @@ class Session final {
     std::span<const std::int32_t> prompt;
     std::size_t offset{0};
   };
+  /// Rows one joint prefill pass can hold (the per-session scratch height).
+  [[nodiscard]] static std::uint32_t PrefillBatchRows() noexcept;
+  /// Several sessions' prompt pieces (each ChunkItem: prompt through the END of the piece, offset its first row;
+  /// every piece must be one canonical-grid piece, i.e. what Extend would run in a single Forward) in ONE
+  /// layer-synchronous pass: the projections, FFN and norms run on the concatenated rows so each weight is read
+  /// once, attention and KV stay per session. A false return with `*refused` set mutated nothing.
+  [[nodiscard]] static bool PrefillBatch(std::span<const ChunkItem> items, std::string* error_msg = nullptr,
+                                         bool* refused = nullptr);
   /// StepBatch plus one session's prefill chunk (Extend) in the same call, validated up front. The chunk never
   /// shares a GEMM with the lanes, so both halves are bit-identical to running them separately. A false return with
   /// `*refused` set mutated nothing; otherwise `*lanes_advanced` tells whether the lanes already took their step.

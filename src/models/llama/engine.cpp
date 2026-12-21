@@ -1253,6 +1253,102 @@ bool Session::StepBatch(std::span<const LaneItem> lanes, std::string* error_msg,
   return StepLanes(lanes, error_msg);
 }
 
+std::uint32_t Session::PrefillBatchRows() noexcept { return kMaxChunk; }
+
+bool Session::PrefillBatch(std::span<const ChunkItem> items, std::string* error_msg, bool* refused) {
+  if (refused != nullptr) *refused = false;
+  if (items.size() < 2) return Refuse(error_msg, refused, "llama prefill batch needs two pieces");
+  Session* first = items[0].session;
+  const Model* model = first != nullptr ? first->model_.get() : nullptr;
+  if (model == nullptr) return Refuse(error_msg, refused, "llama prefill batch has no session");
+  std::size_t total = 0;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const ChunkItem& it = items[i];
+    if (it.session == nullptr || it.session->model_.get() != model)
+      return Refuse(error_msg, refused, "llama prefill batch model mismatch");
+    for (std::size_t j = 0; j < i; ++j)
+      if (items[j].session == it.session) return Refuse(error_msg, refused, "llama prefill batch duplicate session");
+    if (it.offset >= it.prompt.size() || it.prompt.size() > model->options_.max_context ||
+        (it.offset != 0 && it.offset != it.session->impl_->length))
+      return Refuse(error_msg, refused, "llama prefill piece does not continue the retained prefix");
+    const std::size_t rows = it.prompt.size() - it.offset;
+    const std::size_t grid_end = std::min<std::size_t>(it.prompt.size(), (it.offset / kMaxChunk + 1) * kMaxChunk);
+    if (grid_end != it.prompt.size())
+      return Refuse(error_msg, refused, "llama prefill piece spans several grid pieces");
+    total += rows;
+  }
+  if (total > kMaxChunk) return Refuse(error_msg, refused, "llama prefill batch exceeds one pass");
+  const auto& w = *model->weights_;
+  const auto& c = w.config;
+  const std::uint32_t hidden = c.hidden_size;
+  const std::uint32_t qdim = c.num_heads * c.head_dim;
+  const std::uint32_t kvdim = c.num_kv_heads * c.head_dim;
+  const std::uint32_t ff = c.intermediate_size;
+  const bool use_blocked = model->options_.kv_cache_quant == "q8";
+  hipStream_t stream = 0;
+  auto& b = *first->impl_;
+  const auto tot = static_cast<std::uint32_t>(total);
+
+  std::vector<std::uint32_t> row0(items.size()), rows(items.size());
+  std::vector<std::int32_t> host_tokens;
+  host_tokens.reserve(total);
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    row0[i] = static_cast<std::uint32_t>(host_tokens.size());
+    rows[i] = static_cast<std::uint32_t>(items[i].prompt.size() - items[i].offset);
+    host_tokens.insert(host_tokens.end(), items[i].prompt.begin() + static_cast<std::ptrdiff_t>(items[i].offset),
+                       items[i].prompt.end());
+  }
+  (void)hipMemcpy(b.d_tokens, host_tokens.data(), host_tokens.size() * sizeof(std::int32_t), hipMemcpyHostToDevice);
+  kernels::Embed(w.token_embd.device, w.token_embd.type, b.d_tokens, b.hidden, tot, hidden, stream);
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    const auto& l = w.layers[il];
+    kernels::RmsNorm(b.hidden, static_cast<const float*>(l.attn_norm.device), b.normed, tot, hidden, c.rms_eps, stream);
+    LlamaGemm(&b.predq, l.wq, b.normed, b.x16, b.qbuf, tot, qdim, hidden, stream);
+    LlamaGemm(&b.predq, l.wk, b.normed, b.x16, b.kbuf, tot, kvdim, hidden, stream);
+    LlamaGemm(&b.predq, l.wv, b.normed, b.x16, b.vbuf, tot, kvdim, hidden, stream);
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      Session& s = *items[i].session;
+      auto& li = *s.impl_;
+      const auto start = static_cast<std::uint32_t>(items[i].offset);
+      if (use_blocked) (void)hipMemcpyAsync(li.d_pos, &start, sizeof(start), hipMemcpyHostToDevice, stream);
+      float* const saved[4] = {li.qbuf, li.kbuf, li.vbuf, li.attn_out};
+      li.qbuf = b.qbuf + static_cast<std::size_t>(row0[i]) * qdim;
+      li.kbuf = b.kbuf + static_cast<std::size_t>(row0[i]) * kvdim;
+      li.vbuf = b.vbuf + static_cast<std::size_t>(row0[i]) * kvdim;
+      li.attn_out = b.attn_out + static_cast<std::size_t>(row0[i]) * qdim;
+      AttentionCore(s, il, rows[i], start, stream);
+      li.qbuf = saved[0];
+      li.kbuf = saved[1];
+      li.vbuf = saved[2];
+      li.attn_out = saved[3];
+    }
+    LlamaGemm(&b.predq, l.wo, b.attn_out, b.x16, b.ffn_out, tot, hidden, qdim, stream);
+    kernels::ResidualAdd(b.ffn_out, b.hidden, static_cast<std::size_t>(tot) * hidden, stream);
+    kernels::RmsNorm(b.hidden, static_cast<const float*>(l.ffn_norm.device), b.normed, tot, hidden, c.rms_eps, stream);
+    LlamaGemm(&b.predq, l.ffn_gate, b.normed, b.x16, b.gate_out, tot, ff, hidden, stream);
+    LlamaGemm(&b.predq, l.ffn_up, b.normed, b.x16, b.up_out, tot, ff, hidden, stream);
+    kernels::SiluMul(b.gate_out, b.up_out, b.gate_out, static_cast<std::size_t>(tot) * ff, stream);
+    LlamaGemm(&b.predq, l.ffn_down, b.gate_out, b.x16, b.ffn_out, tot, hidden, ff, stream);
+    kernels::ResidualAdd(b.ffn_out, b.hidden, static_cast<std::size_t>(tot) * hidden, stream);
+  }
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    Session& s = *items[i].session;
+    auto& li = *s.impl_;
+    const auto start = static_cast<std::uint32_t>(items[i].offset);
+    if (use_blocked) (void)hipMemcpyAsync(li.d_pos, &start, sizeof(start), hipMemcpyHostToDevice, stream);
+    float* const saved_hidden = li.hidden;
+    li.hidden = b.hidden + static_cast<std::size_t>(row0[i]) * hidden;
+    ForwardFinish(s, rows[i], start, stream);
+    li.hidden = saved_hidden;
+  }
+  const hipError_t err = hipStreamSynchronize(stream);
+  if (err != hipSuccess) {
+    if (error_msg != nullptr) *error_msg = std::string("llama prefill batch sync: ") + hipGetErrorString(err);
+    return false;
+  }
+  return true;
+}
+
 bool Session::DecodeBatchWithChunk(std::span<const LaneItem> lanes, const ChunkItem& chunk, std::string* error_msg,
                                    bool* refused, bool* lanes_advanced) {
   if (refused != nullptr) *refused = false;

@@ -101,3 +101,16 @@ Primary Strix Halo `.55` measurements are from Phase 1–5 + shared-helper sweep
 
 ### DeepSeek V4 Flash note
 DeepSeek's HTTP payload omits pp/tg durations; `model-bench.py` reads the pinned server's stage timers from its log. See [DS4 method](models/deepseek-v4-flash/QUALITY.md#benchmark-method).
+
+
+## llama engine: concurrent cold prefill (Meta-Llama-3.1-8B-Instruct Q8_0), 2026-12-21
+
+LlamaSession::PrefillBatch + LlamaTextRunner::PrefillChunks: concurrently admitted prompts whose canonical-grid piece completes in the same call run in one layer-synchronous pass (projections/FFN/norms on the concatenated rows, attention and KV per session). Total rows are capped at the prefill chunk (LLAMA_PREFILL_CHUNK, default 512).
+Cold unique prompts, max_tokens=1, no rsync, tok/s over all prompt tokens (gb/pf2.py):
+| case | before (one at a time) | after |
+|---|---|---|
+| 1 client x ~200 tokens | 780-860 | 790-970 (unchanged path) |
+| 4 clients x ~230 tokens, default chunk 512 (2 prompts join per pass) | 890-990 | 1077-1120 |
+| 4 clients x ~230 tokens, LLAMA_PREFILL_CHUNK=2048 (all 4 join) | - | 1337-1567 |
+| 4 clients x ~1000-1500 tokens | 1384-1408 | 1401-1438 (compute bound, no gain) |
+Greedy output of 4 distinct prompts (40 tokens) run concurrently equals the same prompts run one by one (4/4). Only short prompts gain; long prompts already fill the GEMMs. Note LLAMA_PREFILL_CHUNK also moves the canonical prefill grid, so it changes prompt arithmetic versus the default.
