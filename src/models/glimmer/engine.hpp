@@ -178,6 +178,16 @@ class Session final {
   [[nodiscard]] bool Sync(std::span<const std::int32_t> prompt,
                           std::string* error_msg = nullptr,
                           TapSink* tap = nullptr);
+  /// Rows that replace the token embeddings of [first, first + count) (image
+  /// features, [count][hidden] F32 on the device, valid until replaced). `key`
+  /// identifies the content: a different key forgets the synced prefix so
+  /// stale KV rows are never reused for other pixels.
+  struct InputRows {
+    std::size_t first{0};
+    std::size_t count{0};
+    const float* rows{nullptr};
+  };
+  void SetInputRows(std::span<const InputRows> rows, const std::string& key);
   /// Appends one token and runs one forward step.
   [[nodiscard]] bool Evaluate(std::int32_t token,
                               std::string* error_msg = nullptr);

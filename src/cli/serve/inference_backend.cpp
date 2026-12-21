@@ -1093,10 +1093,6 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   }
 
   if (reader->GetMetadataString("general.architecture") == "muse-glimmer") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "Glimmer HTTP models do not support --mmproj");
-      return false;
-    }
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kDFlash) {
       SetError(error,
@@ -1129,7 +1125,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     }
     return load(std::move(model), error, max_context, session_count,
                 prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
+                std::move(resolved_disk_cache_config), ram_cache_config,
+                vision_model_path);
   }
 
   if (reader->GetMetadataString("general.architecture") == "laguna") {
@@ -1872,7 +1869,8 @@ bool InferenceBackend::load(
     TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
     TextSpeculativeConfig speculative_config,
     TextDiskCacheConfig disk_cache_config,
-    TextRunnerRamCacheOptions ram_cache_config) {
+    TextRunnerRamCacheOptions ram_cache_config,
+    const std::string& vision_model_path) {
   if (model == nullptr) {
     SetError(error, "Glimmer model must not be null");
     return false;
@@ -1918,7 +1916,7 @@ bool InferenceBackend::load(
     new_state->sampling_defaults.model =
         sampling::TextModelPreset::kUnspecified;
     new_state->sampling_defaults.supplied = {};
-    new_state->supports_images = false;
+    new_state->supports_images = !vision_model_path.empty();
     const bool plain_session = shared_draft == nullptr;
     const std::uint32_t draft_tokens =
         // 15 draft tokens (16 verify rows = one WMMA token tile) measured best on Glimmer Q4 (mean 37.9 tok/s over six
@@ -1926,7 +1924,7 @@ bool InferenceBackend::load(
         std::min<std::uint32_t>(speculative_config.max_draft_tokens == 5 ? 15u : speculative_config.max_draft_tokens,
                                 models::glimmer::kMaxDraftTokens);
     std::shared_ptr<void> shared_alias = shared_draft;
-    auto runner = MakeGlimmerRunner(std::move(model), max_context, shared_alias, draft_tokens);
+    auto runner = MakeGlimmerRunner(std::move(model), max_context, shared_alias, draft_tokens, vision_model_path);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     auto runner_pool = std::make_shared<TextRunnerPool>(

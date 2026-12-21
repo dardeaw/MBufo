@@ -3,7 +3,8 @@
 # tokenizer (extended with the llama4 pre-tokenizer mode).
 add_library(mbufo_glimmer STATIC
   config.cpp
-  weights.cpp)
+  weights.cpp
+  vision_preprocess.cpp)
 
 target_include_directories(mbufo_glimmer PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(mbufo_glimmer PUBLIC mbufo_core Threads::Threads)
@@ -13,12 +14,14 @@ if (ENGINE_ENABLE_HIP)
     kernels/kernels.hip.cpp
     kernels/attn_f16_mqb.hip.cpp
     kernels/dflash2.hip.cpp
+    vision.hip
     engine.cpp
     draft_model.cpp
     draft_engine.cpp
     draft_backend.cpp)
   set_source_files_properties(kernels/kernels.hip.cpp PROPERTIES LANGUAGE HIP)
   set_source_files_properties(kernels/dflash2.hip.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(vision.hip PROPERTIES LANGUAGE HIP)
   set_source_files_properties(kernels/attn_f16_mqb.hip.cpp PROPERTIES
     LANGUAGE HIP)
   target_compile_options(mbufo_glimmer PRIVATE
@@ -28,6 +31,7 @@ if (ENGINE_ENABLE_HIP)
     mbufo_core
     mbufo_core_gemm
     mbufo_core_blocked_kv
+    mbufo_llama
     hip::host roc::hipblas)
 endif()
 # L1 registry adapter (EngineModel/SpeculativeSession over glimmer

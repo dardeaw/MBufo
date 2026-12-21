@@ -71,7 +71,8 @@ namespace mbufo::server {
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeGlimmerRunner(
     std::shared_ptr<models::glimmer::Model> model, std::uint32_t max_context,
-    const std::shared_ptr<void>& shared_draft, std::uint32_t draft_tokens);
+    const std::shared_ptr<void>& shared_draft, std::uint32_t draft_tokens,
+    const std::string& vision_model_path = {});
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeGemma4Runner(
     std::shared_ptr<models::gemma4::Model> model, std::uint32_t max_context,

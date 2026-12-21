@@ -73,6 +73,9 @@ namespace detail {
     drafts.insert(drafts.end(), more.begin(), more.end());
     out.draft_model_path = detail::Pick(drafts, "q4_k_m");
     if (!out.draft_model_path.empty()) out.speculative = "dflash2";
+    // The vision projector ships as mmproj-*.gguf beside the model.
+    out.vision_model_path =
+        detail::Pick(detail::GgufWithPrefix(dir, "mmproj"), "q8_0");
   } else if (arch == "nemochonk") {
     // Mistral 5 Nano: the MTP head ships as mtp-*.gguf next to the quant
     // folders (nemochonk-nano/q4kxl/ and nemochonk-nano/mxfp4/ share one).

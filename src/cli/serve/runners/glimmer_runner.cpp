@@ -6,6 +6,11 @@
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
 #include "src/cli/serve/runners/glimmer_chat_v15.hpp"
+#include "src/core/crypto/sha256.hpp"
+#include "src/core/image.hpp"
+#include "src/models/glimmer/vision.hpp"
+#include <list>
+#include <unordered_map>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -273,6 +278,20 @@ std::string GlimmerRenderPrompt(
   return out;
 }
 
+namespace gv = ::mbufo::models::glimmer::vision;
+
+/// Image inputs of one request: feature rows that replace the embeddings of
+/// [first, first + count) (the placeholder positions between the image markers).
+struct GlimmerImageContext final : TextPromptContext {
+  struct Span {
+    std::size_t first{0};
+    std::size_t count{0};
+    std::size_t feature_row{0};
+  };
+  std::vector<float> features;  ///< rows of kProjDim F32, all images in order
+  std::vector<Span> spans;
+};
+
 class GlimmerTextRunnerState final : public TextRunnerState {
 public:
   using SharedDraft = models::glimmer::GlimmerDflashDraftBackend::SharedDraft;
@@ -313,6 +332,36 @@ public:
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
       const noexcept override {
     return {};
+  }
+
+  ~GlimmerTextRunnerState() override {
+    if (image_dev_ != nullptr)
+      (void)hipFree(image_dev_);
+  }
+  [[nodiscard]] bool has_images() const noexcept { return !image_rows_.empty(); }
+  /// Replaces the request's image rows (device copy kept until replaced).
+  void SetImages(const GlimmerImageContext* context) {
+    session_->SetInputRows({}, {});
+    image_rows_.clear();
+    if (image_dev_ != nullptr) {
+      (void)hipFree(image_dev_);
+      image_dev_ = nullptr;
+    }
+    if (context == nullptr || context->features.empty())
+      return;
+    const std::size_t bytes = context->features.size() * sizeof(float);
+    if (hipMalloc(&image_dev_, bytes) != hipSuccess ||
+        hipMemcpy(image_dev_, context->features.data(), bytes,
+                  hipMemcpyHostToDevice) != hipSuccess) {
+      (void)hipGetLastError();
+      throw std::runtime_error("Glimmer image rows upload failed");
+    }
+    for (const auto& span : context->spans)
+      image_rows_.push_back({span.first, span.count,
+                             image_dev_ + span.feature_row * gv::Encoder::kProjDim});
+    session_->SetInputRows(
+        image_rows_, std::string(context->cache_identity.begin(),
+                                 context->cache_identity.end()));
   }
 
   [[nodiscard]] GlimmerSession& session() const { return *session_; }
@@ -396,6 +445,8 @@ public:
   }
 
 private:
+  float* image_dev_{nullptr};
+  std::vector<GlimmerSession::InputRows> image_rows_;
   std::unique_ptr<GlimmerSession> session_;
   glimmer_v15::OutputTranslator recipients_;
   std::size_t position_{0};
@@ -473,6 +524,77 @@ public:
         turn_stops_.push_back(static_cast<std::int32_t>(*id));
       }
     }
+  }
+
+  /// The encoder itself loads on the first image request (resident weights
+  /// must not move the sessions' device allocations).
+  void EnableVision(std::string mmproj_path) {
+    for (const auto& [name, slot] :
+         {std::pair<const char*, std::int32_t*>{"<|image_start|>", &image_start_},
+          {"<|image|>", &image_pad_},
+          {"<|image_end|>", &image_end_}}) {
+      const auto id = model_->tokenizer().FindSpecialToken(name);
+      if (!id)
+        throw std::runtime_error(std::string("Glimmer vocabulary has no ") + name);
+      *slot = static_cast<std::int32_t>(*id);
+    }
+    vision_path_ = std::move(mmproj_path);
+  }
+
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    const auto tokens = RenderAndTokenize(request);
+    if (!tokens)
+      return std::nullopt;
+    return tokens->size();
+  }
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    if (!HasImages(request)) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens)
+        return std::nullopt;
+      return TextPreparedPrompt{std::move(*tokens), {}, 0};
+    }
+    std::vector<std::shared_ptr<const EncodedImage>> encoded;
+    std::vector<std::size_t> counts;
+    for (const auto& image : DecodeImages(request)) {
+      encoded.push_back(Encode(image));
+      counts.push_back(static_cast<std::size_t>(encoded.back()->cols) *
+                       encoded.back()->rows);
+    }
+    std::vector<ImageSpan> spans;
+    auto tokens = BuildImageTokens(request, counts, &spans);
+    auto context = std::make_shared<GlimmerImageContext>();
+    std::vector<std::uint8_t> running;
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+      const auto& e = *encoded.at(i);
+      if (e.features.size() != spans[i].count * gv::Encoder::kProjDim)
+        throw std::logic_error("Glimmer image feature rows do not match the prompt");
+      context->cache_prefixes.push_back({spans[i].first, running});
+      running.insert(running.end(), e.identity.begin(), e.identity.end());
+      context->spans.push_back({spans[i].first, spans[i].count,
+                                context->features.size() / gv::Encoder::kProjDim});
+      context->features.insert(context->features.end(), e.features.begin(),
+                               e.features.end());
+    }
+    context->cache_identity = std::move(running);
+    return TextPreparedPrompt{std::move(tokens), std::move(context), 0};
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto& st = RequireGlimmerState(state);
+    if (!context) {
+      st.SetImages(nullptr);
+      return;
+    }
+    const auto* image = dynamic_cast<const GlimmerImageContext*>(context.get());
+    if (image == nullptr)
+      throw std::invalid_argument("invalid Glimmer prompt context");
+    st.SetImages(image);
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
@@ -566,6 +688,15 @@ public:
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
             : std::span<const tokenization::ChatTool>{request.tools};
+    if (HasImages(request)) {
+      std::vector<std::size_t> counts;
+      for (const auto& image : DecodeImages(request)) {
+        const auto size = gv::TargetSize(image.width, image.height);
+        counts.push_back(static_cast<std::size_t>(size.width / gv::kAlign) *
+                         (size.height / gv::kAlign));
+      }
+      return BuildImageTokens(request, counts, nullptr);
+    }
     const std::string prompt =
         model_->weights().config.recipient_chat
             ? glimmer_v15::RenderPrompt(request.messages, tools,
@@ -991,6 +1122,8 @@ public:
     for (std::size_t i = 0; i < lanes.size(); ++i) {
       auto& lane = lanes[i];
       auto& st = RequireGlimmerState(lane.state.get());
+      if (st.has_images())
+        refuse("glimmer multi-prefill does not carry image rows");
       if (lane.offset != st.position() || lane.offset >= lane.prompt.size() ||
           lane.max_input_tokens == 0)
         continue;
@@ -1060,6 +1193,8 @@ public:
       throw MixedBatchRefused(why);
     };
     auto& chunk_state = RequireGlimmerState(prefill_state);
+    if (chunk_state.has_images())
+      refuse("glimmer mixed batch does not carry image rows");
     if (trace)
       std::fprintf(stderr,
                    "[glimmer-mixed] enter lanes=%zu offset=%zu pos=%zu\n",
@@ -1157,6 +1292,160 @@ protected:
   std::uint32_t max_draft_tokens_{0};
   // Turn-boundary stops from the template's turn closers.
   std::vector<std::int32_t> turn_stops_;
+
+  std::string vision_path_;
+  mutable std::mutex vision_mutex_;
+  mutable std::unique_ptr<gv::Encoder> vision_;
+  gv::Encoder& Vision() const {
+    const std::lock_guard lock(vision_mutex_);
+    if (!vision_) {
+      std::string error;
+      vision_ = gv::Encoder::Load(vision_path_, &error);
+      if (!vision_)
+        throw std::runtime_error("Glimmer vision projector failed to load: " + error);
+    }
+    return *vision_;
+  }
+  std::int32_t image_start_{-1}, image_pad_{-1}, image_end_{-1};
+  struct EncodedImage {
+    std::uint32_t cols{0};
+    std::uint32_t rows{0};
+    std::vector<float> features;
+    std::vector<std::uint8_t> identity;  ///< sha256 of weights id + pixels
+  };
+  struct ImageSpan {
+    std::size_t first;
+    std::size_t count;
+  };
+  mutable std::mutex image_mutex_;
+  mutable std::list<std::pair<std::string, std::shared_ptr<const EncodedImage>>>
+      image_lru_;
+  mutable std::unordered_map<std::string, decltype(image_lru_)::iterator>
+      image_index_;
+  mutable std::size_t image_bytes_{0};
+  static constexpr std::size_t kImageCacheBytes = std::size_t{512} << 20;
+
+  static bool HasImages(const ChatRequest& request) {
+    for (const auto& m : request.messages)
+      if (!m.images.empty())
+        return true;
+    return false;
+  }
+
+  [[nodiscard]] std::vector<core::Image> DecodeImages(
+      const ChatRequest& request) const {
+    if (vision_path_.empty())
+      throw std::invalid_argument(
+          "image input requires the vision projector (--mmproj mmproj-*.gguf)");
+    std::vector<core::Image> out;
+    for (const auto& m : request.messages)
+      for (const auto& image : m.images) {
+        if (!image.bytes)
+          throw std::invalid_argument("image part has no data");
+        out.push_back(core::DecodeImage(*image.bytes));
+      }
+    return out;
+  }
+
+  [[nodiscard]] std::shared_ptr<const EncodedImage> Encode(
+      const core::Image& image) const {
+    crypto::Sha256Hasher hasher;
+    const std::string& id = Vision().identity();
+    hasher.Update({reinterpret_cast<const std::uint8_t*>(id.data()), id.size()});
+    const std::uint32_t dims[2] = {image.width, image.height};
+    hasher.Update({reinterpret_cast<const std::uint8_t*>(dims), sizeof dims});
+    hasher.Update(image.pixels);
+    const auto digest = hasher.Finish();
+    const std::string key(reinterpret_cast<const char*>(digest.data()),
+                          digest.size());
+    {
+      const std::lock_guard lock(image_mutex_);
+      const auto found = image_index_.find(key);
+      if (found != image_index_.end()) {
+        image_lru_.splice(image_lru_.begin(), image_lru_, found->second);
+        return found->second->second;
+      }
+    }
+    const auto pre = gv::Preprocess(image);
+    auto out = std::make_shared<EncodedImage>();
+    std::string error;
+    if (!Vision().Encode(pre, &out->features, &error))
+      throw std::runtime_error("Glimmer vision encode failed: " + error);
+    out->cols = pre.cols;
+    out->rows = pre.rows;
+    out->identity.assign(digest.begin(), digest.end());
+    const std::lock_guard lock(image_mutex_);
+    if (image_index_.find(key) == image_index_.end()) {
+      image_bytes_ += out->features.size() * sizeof(float);
+      image_lru_.emplace_front(key, out);
+      image_index_[key] = image_lru_.begin();
+      while (image_bytes_ > kImageCacheBytes && image_lru_.size() > 1) {
+        image_bytes_ -= image_lru_.back().second->features.size() * sizeof(float);
+        image_index_.erase(image_lru_.back().first);
+        image_lru_.pop_back();
+      }
+    }
+    return out;
+  }
+
+  /// The chat prompt with every image replaced by
+  /// <|image_start|> + counts[i] placeholder rows + <|image_end|>.
+  [[nodiscard]] std::vector<TextRunnerToken> BuildImageTokens(
+      const ChatRequest& request, const std::vector<std::size_t>& counts,
+      std::vector<ImageSpan>* spans) const {
+    static constexpr std::string_view kMarker = "\x01\x02GLIMMER_IMAGE\x02\x01";
+    const auto tools =
+        request.tool_choice == ChatRequest::ToolChoice::kNone
+            ? std::span<const tokenization::ChatTool>{}
+            : std::span<const tokenization::ChatTool>{request.tools};
+    std::vector<tokenization::ChatMessage> messages = request.messages;
+    for (auto& m : messages) {
+      if (m.images.empty())
+        continue;
+      std::string content;
+      std::size_t cursor = 0;
+      for (const auto& image : m.images) {
+        const std::size_t at = std::min(image.offset, m.content.size());
+        if (at < cursor)
+          throw std::invalid_argument("image offsets must be ascending");
+        content.append(m.content, cursor, at - cursor);
+        content.append(kMarker);
+        cursor = at;
+      }
+      content.append(m.content, cursor, std::string::npos);
+      m.content = std::move(content);
+    }
+    const std::string prompt =
+        model_->weights().config.recipient_chat
+            ? glimmer_v15::RenderPrompt(messages, tools, request.reasoning)
+            : GlimmerRenderPrompt(messages, tools);
+    std::vector<TextRunnerToken> out;
+    std::size_t pos = 0, image = 0;
+    bool first = true;
+    for (;;) {
+      const std::size_t at = prompt.find(kMarker, pos);
+      const std::string piece =
+          prompt.substr(pos, at == std::string::npos ? std::string::npos : at - pos);
+      if (!piece.empty() || first)
+        for (const std::int32_t id : model_->Tokenize(piece, first))
+          out.push_back(static_cast<TextRunnerToken>(id));
+      first = false;
+      if (at == std::string::npos)
+        break;
+      if (image >= counts.size())
+        throw std::logic_error("more image markers than images");
+      out.push_back(static_cast<TextRunnerToken>(image_start_));
+      if (spans != nullptr)
+        spans->push_back({out.size(), counts[image]});
+      out.insert(out.end(), counts[image], static_cast<TextRunnerToken>(image_pad_));
+      out.push_back(static_cast<TextRunnerToken>(image_end_));
+      ++image;
+      pos = at + kMarker.size();
+    }
+    if (image != counts.size())
+      throw std::logic_error("an image marker was lost in the chat template");
+    return out;
+  }
 };
 
 // Plain (draft-less) Glimmer sessions: the whole computed state lives in the
@@ -1588,15 +1877,24 @@ std::string Gemma4RenderPrompt(
 
 std::shared_ptr<TextModelRunner> MakeGlimmerRunner(
     std::shared_ptr<models::glimmer::Model> model, std::uint32_t max_context,
-    const std::shared_ptr<void>& shared_draft, std::uint32_t draft_tokens) {
+    const std::shared_ptr<void>& shared_draft, std::uint32_t draft_tokens,
+    const std::string& vision_model_path) {
   auto shared = std::static_pointer_cast<GlimmerTextRunnerState::SharedDraft>(
       shared_draft);
+  if (!vision_model_path.empty() && !std::filesystem::exists(vision_model_path))
+    throw std::runtime_error("Glimmer vision projector not found: " + vision_model_path);
   if (shared == nullptr) {
-    return std::make_shared<GlimmerSnapshotTextRunner>(
+    auto runner = std::make_shared<GlimmerSnapshotTextRunner>(
         std::move(model), max_context, std::move(shared), draft_tokens);
+    if (!vision_model_path.empty())
+      runner->EnableVision(vision_model_path);
+    return runner;
   }
-  return std::make_shared<GlimmerTextRunner>(std::move(model), max_context,
-                                             std::move(shared), draft_tokens);
+  auto runner = std::make_shared<GlimmerTextRunner>(std::move(model), max_context,
+                                                    std::move(shared), draft_tokens);
+  if (!vision_model_path.empty())
+    runner->EnableVision(vision_model_path);
+  return runner;
 }
 
 #endif

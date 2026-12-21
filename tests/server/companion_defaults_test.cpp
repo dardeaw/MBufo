@@ -47,6 +47,13 @@ int main() {
   Expect(fs::path(d.draft_model_path).filename() == "dflash-Q4_K_M.gguf",
          "Q4_K_M draft preferred when present");
 
+  Expect(CompanionDefaultsFor("muse-glimmer", model).vision_model_path.empty(),
+         "glimmer without an mmproj file -> no vision");
+  Touch(root / "mmproj-Muse-Q8_0.gguf");
+  d = CompanionDefaultsFor("muse-glimmer", model);
+  Expect(fs::path(d.vision_model_path).filename() == "mmproj-Muse-Q8_0.gguf",
+         "glimmer mmproj beside the model");
+
   // Mistral 5 Nano: model in a quant subfolder, MTP head one level up.
   Touch(root / "nemo" / "q4kxl" / "NemoChonk-UD-Q4_K_XL-00001-of-00002.gguf");
   const fs::path nemo = root / "nemo" / "q4kxl" / "NemoChonk-UD-Q4_K_XL-00001-of-00002.gguf";

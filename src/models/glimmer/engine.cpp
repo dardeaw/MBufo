@@ -317,8 +317,25 @@ struct SessionBuffers {
 
 }  // namespace
 
+// Overwrites the embedding rows of absolute positions [pos0, pos0 + n) that an
+// input-row span covers (image features); `dst` is the [n][hidden] staging.
+void ApplyInputRows(const std::vector<Session::InputRows>& spans, float* dst,
+                    std::size_t pos0, std::size_t n, std::uint32_t hidden,
+                    hipStream_t stream) {
+  for (const auto& r : spans) {
+    const std::size_t lo = std::max(r.first, pos0);
+    const std::size_t hi = std::min(r.first + r.count, pos0 + n);
+    if (lo >= hi) continue;
+    (void)hipMemcpyAsync(dst + (lo - pos0) * hidden, r.rows + (lo - r.first) * hidden,
+                         (hi - lo) * hidden * sizeof(float),
+                         hipMemcpyDeviceToDevice, stream);
+  }
+}
+
 struct Session::Impl {
   SessionBuffers buffers;
+  std::vector<Session::InputRows> input_rows;  ///< image feature spans
+  std::string rows_key;                        ///< identity of input_rows
   float* hidden{nullptr};
   PreDequant predq;                 ///< current layer's tiled F16 weights (layer-major prefill)
   __half* predq_arena{nullptr};     ///< one layer's worth of tiled F16 weights
@@ -1203,6 +1220,8 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
   kernels::Embed(w.token_embd.device, w.token_embd.type,
                  impl.d_tokens, impl.hidden, n, hidden,
                  stream);
+  if (!impl.input_rows.empty())
+    ApplyInputRows(impl.input_rows, impl.hidden, start_pos, n, hidden, stream);
   // Embedding RMSNorm (no gamma), mirroring the reference embd_norm.
   kernels::RmsNormPlain(impl.hidden, impl.hidden, n, hidden,
                         w.config.rms_eps,
@@ -1640,6 +1659,8 @@ bool Session::DecodeBatchWithChunk(std::span<BatchItem> decodes,
   if (cs == nullptr || decodes.empty() ||
       decodes.size() + 1 > mb::kMaxMixedBlks)
     return refuse("glimmer mixed batch shape unsupported");
+  if (!cs->impl_->input_rows.empty())
+    return refuse("glimmer mixed chunk session carries image rows");
   if (chunk.offset >= chunk.prompt.size())
     return refuse("glimmer mixed chunk is empty");
   const std::size_t n = chunk.prompt.size() - chunk.offset;
@@ -1703,6 +1724,8 @@ bool Session::PrefillBatch(std::span<const ChunkItem> chunks, std::string* error
     Session* s = chunks[i].session;
     if (s == nullptr || s->model_.get() != model || !s->impl_->tap_layers_.empty())
       return refuse("glimmer prefill batch session invalid");
+    if (!s->impl_->input_rows.empty())
+      return refuse("glimmer prefill batch session carries image rows");
     for (std::size_t j = 0; j < i; ++j)
       if (chunks[j].session == s) return refuse("glimmer prefill batch has a duplicate session");
     if (chunks[i].offset >= chunks[i].prompt.size()) return refuse("glimmer prefill chunk is empty");
@@ -2264,6 +2287,8 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
                       hipMemcpyHostToDevice);
       const std::uint32_t n = static_cast<std::uint32_t>(c.len);
       kernels::Embed(w.token_embd.device, w.token_embd.type, impl.d_tokens, slice(c), n, hidden, stream);
+      if (!impl.input_rows.empty())
+        ApplyInputRows(impl.input_rows, slice(c), c.off, n, hidden, stream);
       kernels::RmsNormPlain(slice(c), slice(c), n, hidden, w.config.rms_eps, stream);
     }
     for (std::uint32_t il = 0; il < w.config.num_layers; ++il) {
@@ -2319,6 +2344,16 @@ std::span<const float> Session::Logits() const noexcept {
 }
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
+
+void Session::SetInputRows(std::span<const InputRows> rows, const std::string& key) {
+  auto& impl = *impl_;
+  if (key != impl.rows_key) {
+    impl.synced_.clear();
+    impl.length = 0;
+    impl.rows_key = key;
+  }
+  impl.input_rows.assign(rows.begin(), rows.end());
+}
 
 const std::vector<sampling::TokenLogprobs>& Session::LastRoundLogprobs()
     const noexcept {

@@ -959,7 +959,8 @@
    "certified_quants": [
     "UD-Q4_K_XL",
     "UD-Q2_K_XL"
-   ]
+   ],
+   "mmproj": true
   },
   {
    "id": "nemochonk-nano-95b-a7b",
@@ -1018,7 +1019,8 @@
    "certified_quants": [
     "MXFP4_MOE",
     "UD-Q4_K_XL"
-   ]
+   ],
+   "mmproj": true
   },
   {
    "id": "llama-3.1-8b",

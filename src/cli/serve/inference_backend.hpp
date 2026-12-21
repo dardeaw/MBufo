@@ -198,7 +198,8 @@ public:
             TextSchedulerPolicy scheduler_policy = {},
             TextSpeculativeConfig speculative_config = {},
             TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerRamCacheOptions ram_cache_config = {});
+            TextRunnerRamCacheOptions ram_cache_config = {},
+            const std::string& vision_model_path = {});
   /// Installs a previously loaded GPT-OSS model with request-owned
   /// Sync/Evaluate sessions. GPT-OSS prefills incrementally over the
   /// retained prefix and exposes no continuation snapshots, so the

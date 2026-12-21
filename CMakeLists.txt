@@ -463,6 +463,7 @@ add_library(mbufo_core STATIC
   src/core/platform/publish.cpp
   src/core/platform/os_info.cpp
   src/core/image.cpp
+  src/core/image_resize.cpp
   src/core/crypto/sha256.cpp
   src/core/gguf_reader.cpp
   src/core/gguf_identity.cpp
