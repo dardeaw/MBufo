@@ -5,6 +5,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## Unreleased - Glimmer prefill
 
+- Glimmer decode: int8 dp4a Q4_K GEMV for 2..4 rows (gemv_q8_multi.hip, approach from llama.cpp mmvq), merged Q/K/V/gate and FFN gate/up launches. 4-client decode ~+5% in noisy A/B (32-34 tok/s). Not bit-identical to the WMMA path; disable with MBUFO_GLIMMER_Q8_MULTI=0.
 ### Performance (Strix Halo gfx1151, `.55`, Glimmer 30B Q4_K_XL, greedy, single stream)
 - **Prefill 460 -> about 525-535 tok/s** (3.7K and 9K prompts, measured on an otherwise quiet box; 550 not reached).
   - `DequantRowsF16Tiled` has a Q4_K kernel that decodes the scale/min once per 8-element chunk instead of per element: 157 -> 215 GB/s (the memory limit), output bit-identical to the generic kernel.

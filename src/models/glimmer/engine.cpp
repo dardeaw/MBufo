@@ -165,6 +165,37 @@ struct X16State {
   return n_tokens > core::compute::gemm::kQuantGemvGroupedMaxTokens && type != core::GgmlType::kQ8_0;
 }
 
+// Multi-row decode (2..kQ8MultiMax tokens) of Q4_K weights: the activations are quantized to Q8_1 once and one or several
+// weights that share them run in one int8-dot launch (QuantGemvQ8Group, after llama.cpp's mul_mat_vec_q). Beyond the
+// row limit the WMMA kernel is faster (the int8 kernel turns ALU bound), below it the weights stream at ~200 GB/s.
+// MBUFO_GLIMMER_Q8_MULTI=<max rows> (0 disables, default 4).
+[[nodiscard]] std::uint32_t Q8MultiMaxRows() {
+  static const std::uint32_t v = [] {
+    const char* e = std::getenv("MBUFO_GLIMMER_Q8_MULTI");
+    if (e == nullptr) return 4u;
+    const long n = std::atol(e);
+    return n < 0 ? 0u : (n > 8 ? 8u : static_cast<std::uint32_t>(n));
+  }();
+  return v;
+}
+
+bool TryQ8Group(const TensorRef* const* ws, float* const* ys, int nw, const float* x, std::uint32_t n_tokens,
+                std::uint32_t k, void* preq_scratch, std::size_t preq_bytes, hipStream_t stream) {
+  namespace gemm = core::compute::gemm;
+  if (n_tokens < 2 || n_tokens > Q8MultiMaxRows() || nw < 1 || nw > 4 || preq_scratch == nullptr || k % 256 != 0 ||
+      preq_bytes < gemm::PreqQ81Bytes(n_tokens, k))
+    return false;
+  const void* dev[4];
+  std::size_t rows[4];
+  for (int i = 0; i < nw; ++i) {
+    if (ws[i]->type != core::GgmlType::kQ4_K || ws[i]->cols != k) return false;
+    dev[i] = ws[i]->device != nullptr ? ws[i]->device : ws[i]->data;
+    rows[i] = ws[i]->rows;
+  }
+  if (gemm::PrequantizeQ8_1(x, preq_scratch, n_tokens, k, stream) != 0) return false;
+  return gemm::QuantGemvQ8Group(dev, ys, rows, nw, preq_scratch, gemm::PreqQ81RowPad(k) / 32, n_tokens, k, stream);
+}
+
 void GlimmerGemm(const TensorRef& w, const float* x, __half* x16,
                  void* q8tiled, void* preq_scratch, std::size_t preq_bytes,
                  __half* wdq, std::size_t wdq_bytes, const PreDequant* predq, float* y,
@@ -183,6 +214,11 @@ void GlimmerGemm(const TensorRef& w, const float* x, __half* x16,
   };
   const void* dev = w.device != nullptr ? w.device : w.data;
   const int type = static_cast<int>(w.type);
+  {
+    const TensorRef* wp = &w;
+    float* yp = y;
+    if (TryQ8Group(&wp, &yp, 1, x, n_tokens, k, preq_scratch, preq_bytes, stream)) return;
+  }
   if (n_tokens <= core::compute::gemm::kQuantGemvGroupedMaxTokens) {
     // Decode / short verify batches: the core picks the kernel per format (narrow Q8_0 prequant, K-quant block GEMV, wave32
     // GEMV). Formats without a decode kernel (Q6_K) report kUnsupportedType and use the dense path below.
@@ -295,6 +331,7 @@ struct Session::Impl {
   float* gate_out{nullptr};
   float* up_out{nullptr};
   float* gate_attn{nullptr};  ///< attention output gate activations [n, qdim]
+  bool gate_ready{false};     ///< the joint decode pass already computed gate_attn together with Q/K/V
   float* ffn_out{nullptr};
   float* logits{nullptr};
   float* verify_logits{nullptr};  ///< [kMaxVerify, vocab] batched verify rows
@@ -955,8 +992,12 @@ void Session::ForwardLayerPost(Session& s, std::uint32_t il, std::uint32_t n,
 
   float* hidden_buf = impl.hidden;
   // Attention output gate: attn_out *= sigmoid(gate_proj(pre-attn hidden)).
-  GlimmerGemm(l.gate, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.gate_attn, n, qdim,
-              hidden, stream, &impl.x16_state, /*reuse_x16=*/true);  // normed is untouched since the Q projection
+  if (impl.gate_ready) {
+    impl.gate_ready = false;  // computed with Q/K/V by the joint decode pass
+  } else {
+    GlimmerGemm(l.gate, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.gate_attn, n, qdim,
+                hidden, stream, &impl.x16_state, /*reuse_x16=*/true);  // normed is untouched since the Q projection
+  }
   if (ReadsOnlyF16Input(l.wo.type, n) && qdim % 4 == 0) {
     kernels::SigmoidMulToF16(impl.gate_attn, impl.attn_out, impl.x16, static_cast<std::size_t>(n) * qdim, stream);
     impl.x16_state = X16State{impl.attn_out, n, qdim};
@@ -975,10 +1016,16 @@ void Session::ForwardLayerPost(Session& s, std::uint32_t il, std::uint32_t n,
   kernels::RmsNorm(hidden_buf,
                    static_cast<const float*>(l.ffn_norm.device),
                    impl.normed, n, hidden, c.rms_eps, stream);
-  GlimmerGemm(l.ffn_gate, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.gate_out, n,
-            c.intermediate_size, hidden, stream, &impl.x16_state, /*reuse_x16=*/false);
-  GlimmerGemm(l.ffn_up, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.up_out, n,
-            c.intermediate_size, hidden, stream, &impl.x16_state, /*reuse_x16=*/true);
+  {
+    const TensorRef* ws[2] = {&l.ffn_gate, &l.ffn_up};
+    float* ys[2] = {impl.gate_out, impl.up_out};
+    if (!TryQ8Group(ws, ys, 2, impl.normed, n, hidden, impl.preq_scratch, impl.preq_bytes, stream)) {
+      GlimmerGemm(l.ffn_gate, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.gate_out, n,
+                  c.intermediate_size, hidden, stream, &impl.x16_state, /*reuse_x16=*/false);
+      GlimmerGemm(l.ffn_up, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.up_out, n,
+                  c.intermediate_size, hidden, stream, &impl.x16_state, /*reuse_x16=*/true);
+    }
+  }
   const bool down_f16 = ReadsOnlyF16Input(l.ffn_down.type, n) && c.intermediate_size % 4 == 0;
   if (down_f16) {
     kernels::SiluMulToF16(impl.gate_out, impl.up_out, impl.x16, static_cast<std::size_t>(n) * c.intermediate_size,
@@ -1290,9 +1337,17 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
     const std::uint32_t window = swa ? c.sliding_window : 0;
     kernels::RmsNorm(i0.hidden, static_cast<const float*>(l.attn_norm.device),
                      i0.normed, count, hidden, c.rms_eps, stream);
-    gemm(l.wq, i0.normed, i0.qbuf, qdim, hidden);
-    gemm(l.wk, i0.normed, i0.kbuf, kvdim, hidden);
-    gemm(l.wv, i0.normed, i0.vbuf, kvdim, hidden);
+    {
+      const TensorRef* ws[4] = {&l.wq, &l.wk, &l.wv, &l.gate};
+      float* ys[4] = {i0.qbuf, i0.kbuf, i0.vbuf, i0.gate_attn};
+      if (TryQ8Group(ws, ys, 4, i0.normed, count, hidden, i0.preq_scratch, i0.preq_bytes, stream)) {
+        i0.gate_ready = true;
+      } else {
+        gemm(l.wq, i0.normed, i0.qbuf, qdim, hidden);
+        gemm(l.wk, i0.normed, i0.kbuf, kvdim, hidden);
+        gemm(l.wv, i0.normed, i0.vbuf, kvdim, hidden);
+      }
+    }
     kernels::RmsNorm(i0.qbuf, static_cast<const float*>(l.attn_q_norm.device),
                      i0.qbuf, count * c.num_heads, d, c.rms_eps, stream);
     kernels::RmsNorm(i0.kbuf, static_cast<const float*>(l.attn_k_norm.device),

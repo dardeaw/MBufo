@@ -151,3 +151,13 @@ kernels. A simpler multi-row kernel without the staged activation pipeline was
 3-4x slower, so that change was not made; closing the gap to llama.cpp's 47.9
 tok/s would need a better multi-row kernel (K/V in particular) and fused
 launches for Q/K/V/gate and FFN gate/up. Decode is unchanged in this commit.
+
+### Skinny-row decode: int8 dp4a GEMV (2..4 rows)
+
+New kernel src/core/compute/gemm/gemv_q8_multi.hip, ported from the approach of llama.cpp mmvq (MIT): activations quantized once to Q8_1, Q4_K x Q8_1 int8 dot products, one accumulator per column. Q/K/V/gate and FFN gate/up are merged into single launches (QuantGemvQ8Group). Default max rows 4 (env MBUFO_GLIMMER_Q8_MULTI=0 disables, up to 8; n=8 is ALU-bound at 120-137 GB/s).
+
+Microbench n=4 (us, WMMA -> Q8): q/gate 93->83, k/v 45->12, wo 85->77, ffn gate/up 398->358, ffn down 414->379, head 3485->3575.
+
+4 clients plain batched decode, measured while an external rsync was running (machine not quiet; quiet reference before rsync was 35.5 tok/s with the old path): old build 30.0/32.5, Q8 on 32.2-34.0, Q8 off 31.3/32.7 tok/s. About +5% in noisy A/B; 47.9 not reached. Remaining gap is non-GEMV overhead (~25-33 ms/step: per-session rope/KV-quant launches, split-K attention, ~2300 kernels/step, launch gaps).
+
+Numerics: not bit-identical to the WMMA path (relL2 ~3e-3, int8 activations as in llama.cpp). verify_suite passes: plain 9/9, dflash2 6/6.

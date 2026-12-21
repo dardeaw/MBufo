@@ -98,6 +98,16 @@ inline constexpr std::size_t kQuantGemvMultiMaxTokens = 32;
 inline constexpr std::size_t kQuantGemvGroupedMaxTokens = 192;
 bool QuantGemvMulti(const void* w, int type, const float* x, float* y, std::size_t n_tokens, std::size_t m,
                     std::size_t k, hipStream_t stream);
+/// Q4_K multi-row (1..8 tokens) decode GEMM against Q8_1-quantized activations (PrequantizeQ8_1 output, row stride
+/// `x_stride_blocks` blocks of 36 bytes), 1..4 weights sharing the input in one launch. After llama.cpp mul_mat_vec_q:
+/// int8 dot products, memory bound. Activation rounding differs from the F32/F16 kernels (~1e-3 relative).
+bool QuantGemvQ8Group(const void* const* w, float* const* y, const std::size_t* m, int n_weights, const void* x_q8,
+                      std::size_t x_stride_blocks, std::size_t n_tokens, std::size_t k, hipStream_t stream);
+/// QuantGemvMulti for 1..4 weights of the same format and the same input X in ONE launch (Q/K/V/attention gate, FFN
+/// gate/up): y[i] = W[i] * X, m[i] rows each. Identical results to separate QuantGemvMulti calls; small matrices stop
+/// paying a whole launch (K/V are 256 rows = 4 blocks) and the tail of one matrix overlaps the next.
+bool QuantGemvMultiGroup(const void* const* w, float* const* y, const std::size_t* m, int n_weights, int type,
+                         const float* x, std::size_t n_tokens, std::size_t k, hipStream_t stream);
 
 // ---- 27B block GEMV shapes (from gemv_quant.hip) ----
 void LaunchQ8KBlockGEMV(const void* A, core::GgmlType type, const float* x,

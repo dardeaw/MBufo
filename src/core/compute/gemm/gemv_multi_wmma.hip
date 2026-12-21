@@ -40,11 +40,29 @@ __device__ __forceinline__ unsigned SwapHalves(unsigned v) {  // value of the sa
 // superblock lives in LDS (double buffered, shared by the four waves), the packed weights of the next superblock are
 // prefetched into registers while the current one is consumed. Per 32-element sub-block the two 16-lane halves decode
 // one 16-element A fragment each and swap them, so no dequantization work is duplicated.
+// Up to four weights that share the input X (e.g. Q/K/V/attention-gate, or FFN gate/up) run in ONE launch: block b serves
+// segment s when seg_start[s] <= b < seg_start[s + 1], so small matrices (K/V: 256 rows = 4 blocks) overlap with large ones
+// instead of occupying the GPU alone for a full launch.
+struct MultiSegs {
+  const std::uint8_t* w[4];
+  float* y[4];
+  std::uint32_t m[4];
+  std::uint32_t start[5];  // first block of each segment, start[n] = grid size
+  int n;
+};
+
 template <class R, int kTokTiles>
-__global__ __launch_bounds__(128) void QuantGemvMultiKernel(const std::uint8_t* __restrict__ w,
-                                                            std::size_t row_bytes, const float* __restrict__ x,
-                                                            float* __restrict__ y, std::uint32_t n_tokens,
-                                                            std::uint32_t m, std::uint32_t k) {
+__global__ __launch_bounds__(128) void QuantGemvMultiKernel(MultiSegs segs, std::size_t row_bytes,
+                                                            const float* __restrict__ x, std::uint32_t n_tokens,
+                                                            std::uint32_t k) {
+  int seg = 0;
+#pragma unroll
+  for (int i = 1; i < 4; ++i)
+    if (i < segs.n && blockIdx.x >= segs.start[i]) seg = i;
+  const std::uint8_t* __restrict__ w = segs.w[seg];
+  float* __restrict__ y = segs.y[seg];
+  const std::uint32_t m = segs.m[seg];
+  const std::uint32_t block_in_seg = blockIdx.x - segs.start[seg];
   constexpr std::uint32_t kXStride = 264;  // halves per LDS token row (256 + 8 pad): 16-byte aligned, bank friendly
   constexpr std::uint32_t kXIter = kTokTiles * 16 * 64 / 128;  // float4 per thread per superblock
   __shared__ __attribute__((aligned(16))) __half xs[2][kTokTiles * 16][kXStride];
@@ -53,7 +71,7 @@ __global__ __launch_bounds__(128) void QuantGemvMultiKernel(const std::uint8_t* 
   const std::uint32_t wave = tid >> 5u;
   const std::uint32_t sub = lane & 15u;
   const std::uint32_t half_id = lane >> 4u;
-  const std::uint32_t row0 = (blockIdx.x * 4u + wave) * 16u;
+  const std::uint32_t row0 = (block_in_seg * 4u + wave) * 16u;
   const bool wave_live = row0 < m;  // dead waves still take part in the barriers (rows are clamped, stores skipped)
   const std::uint8_t* wrow = w + static_cast<std::size_t>(wave_live ? row0 + sub : sub) * row_bytes;
   const std::uint32_t nsb = k / 256u;
@@ -147,35 +165,49 @@ __global__ __launch_bounds__(128) void QuantGemvMultiKernel(const std::uint8_t* 
 }
 
 template <class R>
-bool Launch(const void* w, std::size_t row_bytes, const float* x, float* y, std::size_t n, std::size_t m,
-            std::size_t k, hipStream_t stream) {
-  const dim3 grid(static_cast<unsigned>((m / 16 + 3) / 4));
+bool Launch(const MultiSegs& segs, std::size_t row_bytes, const float* x, std::size_t n, std::size_t k,
+            hipStream_t stream) {
+  const dim3 grid(segs.start[segs.n]);
   if (n <= 16)
-    hipLaunchKernelGGL((QuantGemvMultiKernel<R, 1>), grid, dim3(128), 0, stream,
-                       static_cast<const std::uint8_t*>(w), row_bytes, x, y, static_cast<std::uint32_t>(n),
-                       static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(k));
+    hipLaunchKernelGGL((QuantGemvMultiKernel<R, 1>), grid, dim3(128), 0, stream, segs, row_bytes, x,
+                       static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k));
   else
-    hipLaunchKernelGGL((QuantGemvMultiKernel<R, 2>), grid, dim3(128), 0, stream,
-                       static_cast<const std::uint8_t*>(w), row_bytes, x, y, static_cast<std::uint32_t>(n),
-                       static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(k));
+    hipLaunchKernelGGL((QuantGemvMultiKernel<R, 2>), grid, dim3(128), 0, stream, segs, row_bytes, x,
+                       static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k));
   return true;
 }
 
 }  // namespace
 
-bool QuantGemvMulti(const void* w, int type, const float* x, float* y, std::size_t n_tokens, std::size_t m,
-                    std::size_t k, hipStream_t stream) {
-  if (w == nullptr || x == nullptr || y == nullptr || n_tokens == 0 || n_tokens > kQuantGemvMultiMaxTokens ||
-      m == 0 || m % 16 != 0 || k == 0 || k % 256 != 0 || reinterpret_cast<std::uintptr_t>(w) % 16 != 0 ||
+bool QuantGemvMultiGroup(const void* const* w, float* const* y, const std::size_t* m, int n_weights, int type,
+                         const float* x, std::size_t n_tokens, std::size_t k, hipStream_t stream) {
+  if (w == nullptr || y == nullptr || m == nullptr || x == nullptr || n_weights < 1 || n_weights > 4 ||
+      n_tokens == 0 || n_tokens > kQuantGemvMultiMaxTokens || k == 0 || k % 256 != 0 ||
       reinterpret_cast<std::uintptr_t>(x) % 16 != 0)
     return false;
+  MultiSegs segs{};
+  segs.n = n_weights;
+  for (int i = 0; i < n_weights; ++i) {
+    if (w[i] == nullptr || y[i] == nullptr || m[i] == 0 || m[i] % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(w[i]) % 16 != 0)
+      return false;
+    segs.w[i] = static_cast<const std::uint8_t*>(w[i]);
+    segs.y[i] = y[i];
+    segs.m[i] = static_cast<std::uint32_t>(m[i]);
+    segs.start[i + 1] = segs.start[i] + static_cast<std::uint32_t>((m[i] / 16 + 3) / 4);
+  }
   namespace q = ::mbufo::core::quant;
   bool launched = false;
   (void)q::RowFormats::Dispatch(type, [&](auto fm) {
     using R = decltype(fm);
-    if constexpr (q::TileDecodeFormat<R>) launched = Launch<R>(w, R::RowBytes(k), x, y, n_tokens, m, k, stream);
+    if constexpr (q::TileDecodeFormat<R>) launched = Launch<R>(segs, R::RowBytes(k), x, n_tokens, k, stream);
   });
   return launched;
+}
+
+bool QuantGemvMulti(const void* w, int type, const float* x, float* y, std::size_t n_tokens, std::size_t m,
+                    std::size_t k, hipStream_t stream) {
+  return QuantGemvMultiGroup(&w, &y, &m, 1, type, x, n_tokens, k, stream);
 }
 
 }  // namespace mbufo::core::compute::gemm
