@@ -159,6 +159,10 @@ class FakeRunner final : public TextModelRunner {
     return {};
   }
 public:
+  [[nodiscard]] const mbufo::core::engine::DeviceMemoryOwner* OwnedModel()
+      const override {
+    return nullptr;
+  }
   MBUFO_RUNNER_SERIAL_DECODE_BATCH();
   MBUFO_RUNNER_SERIAL_ADVANCE_BATCH();
   MBUFO_RUNNER_NO_MIXED_BATCH();
