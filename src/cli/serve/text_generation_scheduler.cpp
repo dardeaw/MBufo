@@ -48,6 +48,16 @@ namespace {
 constexpr std::size_t kDecodeProgressInterval = 50;
 constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
 
+// Prefill step size when only other prefills are waiting (no decoder is runnable). Env MBUFO_PEER_PREFILL_TOKENS.
+inline std::size_t PeerPrefillTokens() {
+  static const std::size_t v = [] {
+    const char* e = std::getenv("MBUFO_PEER_PREFILL_TOKENS");
+    const long n = e != nullptr ? std::atol(e) : 2048;
+    return n > 0 ? static_cast<std::size_t>(n) : std::size_t{2048};
+  }();
+  return v;
+}
+
 struct OutputBudget {
   explicit OutputBudget(std::size_t byte_limit) : limit(byte_limit) {}
 
@@ -1420,9 +1430,14 @@ struct TextGenerationScheduler::Impl {
       // Long prefills alone retain the model's efficient chunk size.
       const bool bounded_prefill =
           incremental_prefill_supported && (decoder_runnable || peer_waiting);
-      const std::size_t budget = bounded_prefill
+      // A decoder needs a round every decode_active_tokens; peers that only wait on another prefill can
+      // take a bigger step (small passes starve MoE GEMMs: 4 concurrent ~1K prompts ran 18% below a single
+      // stream on Mistral 5 Nano at 512-row steps).
+      const std::size_t peer_budget = std::max(prefill_policy.decode_active_tokens, PeerPrefillTokens());
+      const std::size_t budget = decoder_runnable
                                      ? prefill_policy.decode_active_tokens
-                                     : request->runner_request.prompt_tokens();
+                                     : bounded_prefill ? peer_budget
+                                                       : request->runner_request.prompt_tokens();
       if ((decoder_runnable || runner_pool->capacity() > 1) &&
           !incremental_prefill_supported) {
         request->result.prefill_fallback_reason =

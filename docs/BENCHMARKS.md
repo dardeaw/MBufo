@@ -120,3 +120,8 @@ Greedy output of 4 distinct prompts (40 tokens) run concurrently equals the same
 
 gemma-4-12b Q4_K_M, cold unique prompts, max_tokens=1, no rsync, tok/s over prompt tokens: 1 client x ~280 tokens 615-694; 4 clients x ~270 tokens 612-708 (serial, equal to a single stream); 1 client x ~1000 tokens 799-852; 4 clients x ~1000-1200 tokens 724-819. A single stream already runs near the compute ceiling (about 19 TFLOPs at 800 tok/s), so joining prompts could lift only the short case by an estimated 1.2x, while the engine needs per-prompt PLE, shared-KV layers and per-row RoPE split out of ForwardLayerPre. Not worth the change; not implemented.
 gpt-oss-20b-UD-Q4_K_XL.gguf does not load in the gptoss engine ("unsupported source type for Q8 conversion: blk.5.attn_output.weight"), so no gptoss measurement or implementation was possible with the weights available (the 120b needs a copy of about 60 GB).
+
+
+## Scheduler: prefill step size while only prefills wait, 2026-12-21
+
+When no decoder is runnable and peers wait, the step is max(--prefill-chunk, 2048) rows (env MBUFO_PEER_PREFILL_TOKENS) instead of --prefill-chunk (512). With a decoder runnable it stays --prefill-chunk. Mistral 5 Nano 4 concurrent ~1K prompts: 1351-1440 -> 1679-1829 tok/s (single stream 1640-1805). Muse Glimmer 1.5 30B: single 544-549, 4 concurrent ~1K prompts 519-550 (no regression; short prompts keep the multi-prefill gain).

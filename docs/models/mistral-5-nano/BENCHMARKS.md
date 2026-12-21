@@ -117,3 +117,14 @@ Test (MXFP4_MOE, ~1670-token prompt = same long text + different one-line questi
 | exact repeat of B | 0 | 1673 | 0.60 s vs 1.47 s cold (24 tokens) |
 Greedy output of the cached prefix request E and of the exact repeat equals the cold output byte for byte. Cold prefill itself is unchanged (~1100-1900 tok/s at 1.7K tokens). The first request after a shared prefix still prefills fully; the shared checkpoint is learned from the second one and used from the third on.
 Also: SharedCheckpointSlack default 16 -> 4, so a short final message after a long shared system prompt (here a 7-token tail) can create the shared checkpoint.
+
+
+## Concurrent cold prefill (default scheduler), 2026-12-21
+
+Cold unique prompts, max_tokens=1, no rsync, tok/s over all prompt tokens (gb/pf2.py), MXFP4, --sessions 4, no MTP.
+Before: waiting peers capped every prefill step at --prefill-chunk (512 rows); small passes starve the MoE GEMMs.
+| case | single stream | 4 clients, before | 4 clients, after (step 2048 when only prefills wait) |
+|---|---|---|---|
+| ~1000-1250 tokens each | 1640-1805 | 1351-1440 (-18%) | 1679-1829 (tie or better) |
+| ~230-350 tokens each | 842-1095 | 844-1073 | 840-972 (tie) |
+Greedy output (120 tokens incl. reasoning) of 4 distinct prompts run concurrently equals the same prompts one by one (4/4). Same server with `--prefill-chunk 8192` gave 1671-1759, confirming the cause. A merged multi-request pass (PrefillChunks) is still not implemented and is not needed to reach single-stream speed.
