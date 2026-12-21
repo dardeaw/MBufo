@@ -4,6 +4,22 @@ Per-model measurements, FLM / llama.cpp comparisons, and correctness checks live
 
 > **Upstream note**: Pre-fork Nix build instructions and duplicated claims (`docs/PUBLIC_CLAIMS.md`) have been removed. NPU-primary models (`qwen3-asr`, `qwen3-tts`) now report MBufo XDNA2 NPU results rather than pre-fork 2026-09 GPU numbers. Pre-fork GPU baselines still retained under GPU models are explicitly dated. Optimization playbook: [NPU_HETEROGENEOUS_PLAYBOOK.md](NPU_HETEROGENEOUS_PLAYBOOK.md).
 
+## Standard benchmark scripts
+
+The numbers below are produced with these harnesses — quote them, not fixture guesses:
+
+- **`tools/bench/v2fast_bench.py` — the standard PP/TG protocol.** Cold prefill ladder 2048→250000 tokens (context 262144, unique-nonce filler so no prefix reuse) + five decode scenarios (prose/fib/json/code/repeat); reads server-side `prompt_tokens_per_second` / `completion_tokens_per_second`.
+  ```bash
+  python3 tools/bench/v2fast_bench.py --url http://127.0.0.1:8741/v1/chat/completions \
+      --model <served-model-name> --out bench-out --phase all
+  ```
+- **`tools/bench/fairness_probe.py` — scheduling fairness.** Short-request TTFT and resident-decoder inter-token latency (ITL median/max) while a long prefill runs; reports degradation ratios (README S1 anti-starvation workload).
+  ```bash
+  python3 tools/bench/fairness_probe.py http://127.0.0.1:8741 <served-model-name>
+  ```
+- `tools/bench/verify_suite.py` — correctness + bench suites (numeric prefill validation, semantic, tools, tool ladder, PP ladder + TG + concurrency).
+- `tools/bench/model-bench.py` — renders the per-model tables under `docs/models/<model>/BENCHMARKS.md` from artifacts (depth sweeps, multi-user, loading, memory).
+
 ## 1. GPU (HIP, `gfx1151` Strix Halo)
 
 ### Large LLMs & Multimodal Generation
