@@ -117,9 +117,9 @@ void Dflash2Conv(const float* x, const float* dyn, const float* base, float* out
                  std::uint32_t kernel, std::uint32_t group_size,
                  std::uint32_t side, hipStream_t stream);
 /// Per-row top-k (k <= 32) of [rows][vocab] logits: ids and values.
-void Dflash2TopK(const float* logits, std::int32_t* out_ids, float* out_vals,
-                 std::uint32_t rows, std::uint32_t vocab, std::uint32_t k,
-                 hipStream_t stream);
+/// tmp_ids/tmp_vals: scratch of rows * 64 * k entries (64 = max vocab splits of 8192).
+void Dflash2TopK(const float* logits, std::int32_t* out_ids, float* out_vals, std::int32_t* tmp_ids,
+                 float* tmp_vals, std::uint32_t rows, std::uint32_t vocab, std::uint32_t k, hipStream_t stream);
 /// Selector lattice rows [k candidate ids][k*k transition scores].
 void Dflash2Lattice(const std::int32_t* cand, const float* unary,
                     const float* gate, const void* sel_prev,

@@ -120,6 +120,8 @@ struct DraftSession::Impl {
   float* conv_buf{nullptr};   ///< [chunk][hidden] conv output (never aliases its input)
   std::int32_t* topk_ids{nullptr};  ///< [kMaxScoreRows][top_k]
   float* topk_vals{nullptr};        ///< [kMaxScoreRows][top_k]
+  std::int32_t* topk_tmp_ids{nullptr};  ///< [kMaxScoreRows][64 splits][top_k]
+  float* topk_tmp_vals{nullptr};
   float* gate_buf{nullptr};         ///< [kMaxScoreRows][rank]
   float* lattice{nullptr};          ///< [kMaxScoreRows][top_k + top_k^2]
   std::vector<float> host_lattice;
@@ -170,10 +172,12 @@ struct DraftSession::Impl {
     conv_buf = buffers.Alloc<float>(chunk * hidden_dim, error);
     topk_ids = buffers.Alloc<std::int32_t>(kMaxScoreRows * top_k, error);
     topk_vals = buffers.Alloc<float>(kMaxScoreRows * top_k, error);
+    topk_tmp_ids = buffers.Alloc<std::int32_t>(kMaxScoreRows * 64 * top_k, error);
+    topk_tmp_vals = buffers.Alloc<float>(kMaxScoreRows * 64 * top_k, error);
     gate_buf = buffers.Alloc<float>(kMaxScoreRows * rank, error);
     lattice = buffers.Alloc<float>(kMaxScoreRows * (top_k + top_k * top_k), error);
     host_lattice.assign(kMaxScoreRows * (top_k + top_k * top_k), 0.0f);
-    return dyn != nullptr && conv_buf != nullptr && topk_ids != nullptr && topk_vals != nullptr &&
+    return dyn != nullptr && conv_buf != nullptr && topk_ids != nullptr && topk_vals != nullptr && topk_tmp_ids != nullptr && topk_tmp_vals != nullptr &&
            gate_buf != nullptr && lattice != nullptr && feat != nullptr && enc_normed != nullptr &&
            fused != nullptr && hidden != nullptr &&
            normed != nullptr && qbuf != nullptr && kbuf != nullptr &&
@@ -1295,7 +1299,8 @@ bool DraftSession::ScoreLattice(std::int32_t anchor, std::uint32_t count, std::v
   if (c.final_logit_softcapping > 0.0F)
     kernels::SoftCap(impl.score_logits, c.final_logit_softcapping, logit_count, stream);
   DraftGemm(w.selector_hidden, impl.normed, impl.gate_buf, count, rank, hidden, stream);
-  kernels::Dflash2TopK(impl.score_logits, impl.topk_ids, impl.topk_vals, count, vocab, top_k, stream);
+  kernels::Dflash2TopK(impl.score_logits, impl.topk_ids, impl.topk_vals, impl.topk_tmp_ids, impl.topk_tmp_vals, count, vocab,
+                      top_k, stream);
   kernels::Dflash2Lattice(impl.topk_ids, impl.topk_vals, impl.gate_buf, w.selector_prev.device, w.selector_next.device,
                           anchor, impl.lattice, count, top_k, rank, 0.0F, stream);
   const std::size_t row_width = static_cast<std::size_t>(top_k) + static_cast<std::size_t>(top_k) * top_k;

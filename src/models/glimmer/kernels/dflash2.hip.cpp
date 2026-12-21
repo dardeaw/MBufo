@@ -43,30 +43,49 @@ __global__ void Dflash2ConvKernel(const float* __restrict__ x,
   out[static_cast<std::size_t>(t) * hidden + c] = acc;
 }
 
-// Per-row top-k by k passes of block-wide argmax (k <= 32). Ties keep the
-// lowest index, so the selection is deterministic.
+// Per-row top-k (k <= 32), two stages. Stage 1: each (row, split) block loads its vocab slice into LDS and takes its
+// top-k by k block-wide argmax passes (taken entries are overwritten with -inf). Stage 2: one block per row merges the
+// split winners the same way. Ties keep the lowest index in both stages, so the result equals a single global pass.
 constexpr std::uint32_t kTopKThreads = 256;
 constexpr std::uint32_t kTopKMax = 32;
+constexpr std::uint32_t kTopKSlice = 8192;
+constexpr std::uint32_t kTopKMaxSplits = 64;
 
-__global__ void Dflash2TopKKernel(const float* __restrict__ logits,
-                                  std::int32_t* __restrict__ out_ids,
-                                  float* __restrict__ out_vals,
-                                  std::uint32_t vocab, std::uint32_t k) {
-  const float* row = logits + static_cast<std::size_t>(blockIdx.x) * vocab;
+__device__ inline bool TopKBetter(float v, std::int32_t i, float bv, std::int32_t bi) {
+  return v > bv || (v == bv && i < bi);
+}
+
+__device__ inline void TopKBlockArgmax(float* s_val, std::int32_t* s_idx) {
+  for (std::uint32_t stride = kTopKThreads / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride &&
+        TopKBetter(s_val[threadIdx.x + stride], s_idx[threadIdx.x + stride], s_val[threadIdx.x], s_idx[threadIdx.x])) {
+      s_val[threadIdx.x] = s_val[threadIdx.x + stride];
+      s_idx[threadIdx.x] = s_idx[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void Dflash2TopKSliceKernel(const float* __restrict__ logits, std::int32_t* __restrict__ tmp_ids,
+                                       float* __restrict__ tmp_vals, std::uint32_t vocab, std::uint32_t k,
+                                       std::uint32_t splits) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t split = blockIdx.y;
+  const std::uint32_t begin = split * kTopKSlice;
+  const std::uint32_t end = min(begin + kTopKSlice, vocab);
+  __shared__ float slice[kTopKSlice];
   __shared__ float s_val[kTopKThreads];
   __shared__ std::int32_t s_idx[kTopKThreads];
-  __shared__ std::int32_t chosen[kTopKMax];
+  const float* src = logits + static_cast<std::size_t>(row) * vocab;
+  for (std::uint32_t i = begin + threadIdx.x; i < end; i += kTopKThreads) slice[i - begin] = src[i];
+  __syncthreads();
+  const std::size_t base = (static_cast<std::size_t>(row) * splits + split) * k;
   for (std::uint32_t pass = 0; pass < k; ++pass) {
-    float best = -3.0e38F;
+    float best = -INFINITY;
     std::int32_t best_i = 0x7fffffff;
-    for (std::uint32_t i = threadIdx.x; i < vocab; i += kTopKThreads) {
-      bool taken = false;
-      for (std::uint32_t j = 0; j < pass; ++j)
-        taken |= (chosen[j] == static_cast<std::int32_t>(i));
-      if (taken)
-        continue;
-      const float v = row[i];
-      if (v > best || (v == best && static_cast<std::int32_t>(i) < best_i)) {
+    for (std::uint32_t i = begin + threadIdx.x; i < end; i += kTopKThreads) {
+      const float v = slice[i - begin];
+      if (TopKBetter(v, static_cast<std::int32_t>(i), best, best_i)) {
         best = v;
         best_i = static_cast<std::int32_t>(i);
       }
@@ -74,22 +93,61 @@ __global__ void Dflash2TopKKernel(const float* __restrict__ logits,
     s_val[threadIdx.x] = best;
     s_idx[threadIdx.x] = best_i;
     __syncthreads();
+    TopKBlockArgmax(s_val, s_idx);
+    if (threadIdx.x == 0) {
+      tmp_ids[base + pass] = s_idx[0];
+      tmp_vals[base + pass] = s_val[0];
+      if (s_idx[0] != 0x7fffffff) slice[s_idx[0] - begin] = -INFINITY;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void Dflash2TopKMergeKernel(const std::int32_t* __restrict__ tmp_ids, const float* __restrict__ tmp_vals,
+                                       std::int32_t* __restrict__ out_ids, float* __restrict__ out_vals,
+                                       std::uint32_t k, std::uint32_t splits) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t n = splits * k;
+  __shared__ float cv[kTopKMaxSplits * kTopKMax];
+  __shared__ std::int32_t ci[kTopKMaxSplits * kTopKMax];
+  __shared__ float s_val[kTopKThreads];
+  __shared__ std::int32_t s_idx[kTopKThreads];
+  __shared__ std::uint32_t s_pos[kTopKThreads];
+  const std::size_t base = static_cast<std::size_t>(row) * n;
+  for (std::uint32_t i = threadIdx.x; i < n; i += kTopKThreads) {
+    cv[i] = tmp_vals[base + i];
+    ci[i] = tmp_ids[base + i];
+  }
+  __syncthreads();
+  for (std::uint32_t pass = 0; pass < k; ++pass) {
+    float best = -INFINITY;
+    std::int32_t best_i = 0x7fffffff;
+    std::uint32_t best_p = 0;
+    for (std::uint32_t i = threadIdx.x; i < n; i += kTopKThreads) {
+      if (TopKBetter(cv[i], ci[i], best, best_i)) {
+        best = cv[i];
+        best_i = ci[i];
+        best_p = i;
+      }
+    }
+    s_val[threadIdx.x] = best;
+    s_idx[threadIdx.x] = best_i;
+    s_pos[threadIdx.x] = best_p;
+    __syncthreads();
     for (std::uint32_t stride = kTopKThreads / 2; stride > 0; stride >>= 1) {
-      if (threadIdx.x < stride) {
-        const float ov = s_val[threadIdx.x + stride];
-        const std::int32_t oi = s_idx[threadIdx.x + stride];
-        if (ov > s_val[threadIdx.x] ||
-            (ov == s_val[threadIdx.x] && oi < s_idx[threadIdx.x])) {
-          s_val[threadIdx.x] = ov;
-          s_idx[threadIdx.x] = oi;
-        }
+      if (threadIdx.x < stride &&
+          TopKBetter(s_val[threadIdx.x + stride], s_idx[threadIdx.x + stride], s_val[threadIdx.x], s_idx[threadIdx.x])) {
+        s_val[threadIdx.x] = s_val[threadIdx.x + stride];
+        s_idx[threadIdx.x] = s_idx[threadIdx.x + stride];
+        s_pos[threadIdx.x] = s_pos[threadIdx.x + stride];
       }
       __syncthreads();
     }
     if (threadIdx.x == 0) {
-      chosen[pass] = s_idx[0];
-      out_ids[static_cast<std::size_t>(blockIdx.x) * k + pass] = s_idx[0];
-      out_vals[static_cast<std::size_t>(blockIdx.x) * k + pass] = s_val[0];
+      out_ids[static_cast<std::size_t>(row) * k + pass] = s_idx[0];
+      out_vals[static_cast<std::size_t>(row) * k + pass] = s_val[0];
+      cv[s_pos[0]] = -INFINITY;
+      ci[s_pos[0]] = 0x7fffffff;
     }
     __syncthreads();
   }
@@ -146,13 +204,17 @@ void Dflash2Conv(const float* x, const float* dyn, const float* base, float* out
                      kernel, group_size, side);
 }
 
-void Dflash2TopK(const float* logits, std::int32_t* out_ids, float* out_vals,
-                 std::uint32_t rows, std::uint32_t vocab, std::uint32_t k,
-                 hipStream_t stream) {
+void Dflash2TopK(const float* logits, std::int32_t* out_ids, float* out_vals, std::int32_t* tmp_ids,
+                 float* tmp_vals, std::uint32_t rows, std::uint32_t vocab, std::uint32_t k, hipStream_t stream) {
   if (rows == 0 || k == 0 || k > kTopKMax)
     return;
-  hipLaunchKernelGGL(Dflash2TopKKernel, dim3(rows), dim3(kTopKThreads), 0,
-                     stream, logits, out_ids, out_vals, vocab, k);
+  const std::uint32_t splits = (vocab + kTopKSlice - 1) / kTopKSlice;
+  if (splits == 0 || splits > kTopKMaxSplits)
+    return;
+  hipLaunchKernelGGL(Dflash2TopKSliceKernel, dim3(rows, splits), dim3(kTopKThreads), 0, stream, logits, tmp_ids,
+                     tmp_vals, vocab, k, splits);
+  hipLaunchKernelGGL(Dflash2TopKMergeKernel, dim3(rows), dim3(kTopKThreads), 0, stream, tmp_ids, tmp_vals, out_ids,
+                     out_vals, k, splits);
 }
 
 void Dflash2Lattice(const std::int32_t* cand, const float* unary,
