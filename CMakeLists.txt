@@ -687,6 +687,7 @@ endif()
 add_library(mbufo_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cpp)
 target_include_directories(mbufo_logging PUBLIC ${PROJECT_SOURCE_DIR})
 target_compile_features(mbufo_logging PUBLIC cxx_std_20)
+target_link_libraries(mbufo_logging PUBLIC mbufo_platform)
 
 # The imported DeepSeek V4 Flash runtime routes its informational messages
 # through the shared logger instead of writing to stderr directly, so it needs
