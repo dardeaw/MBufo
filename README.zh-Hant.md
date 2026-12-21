@@ -8,13 +8,13 @@
 
 ## 主打模型
 
-MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistral 5 Nano**（NemoChonk-Nano-95B-A7B-Preview）。
+MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistral 5 Nano**（95B-A7B Preview）。
 
 | 模型 | Prefill | Decode | 備註 |
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 §2。 |
 | **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 §2。 |
-| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,974（2K）/ 2,103（32K）/ 2,028（128K）tok/s | 一般 38 tok/s，**MTP 散文 57 / 重複 65 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/nemochonk-nano/README.md)、[效能](docs/models/nemochonk-nano/BENCHMARKS.md)。 |
+| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,974（2K）/ 2,103（32K）/ 2,028（128K）tok/s | 一般 38 tok/s，**MTP 散文 57 / 重複 65 tok/s**（greedy 輸出相同）；4 路併發合計 97 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/mistral-5-nano/README.md)、[效能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
 
 Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 MTP 未測）。
 
@@ -59,7 +59,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 | 類別 | 模型（新 → 舊） |
 | --- | --- |
-| **對話／程式／推理** | Mistral 5 Nano (NemoChonk-Nano 95B-A7B) · Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
+| **對話／程式／推理** | Mistral 5 Nano (95B-A7B) · Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
 | **視覺（VLM）** | LFM3-VL-2B *(GGUF + mmproj)* |
 | **向量嵌入與重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 |
 | **圖像／影音／音樂** | Qwen-Image-2.1 · YuE2-3B · MiniMax H3 |

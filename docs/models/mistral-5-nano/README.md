@@ -1,4 +1,4 @@
-# NemoChonk-Nano-95B-A7B-Preview
+# Mistral 5 Nano (95B-A7B Preview)
 
 GPU engine (HIP, `gfx1151`) for `general.architecture=nemochonk` GGUFs
 ("Mistral 5" preview). Ported from upstream onto the MBufo foundation

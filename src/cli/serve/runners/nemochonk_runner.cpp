@@ -1,6 +1,6 @@
 // NemoChonk-Nano 95B-A7B text runner: tokenizer + Mistral chat template,
 // engine sessions with serial one-token decode. No prefix snapshots, MTP,
-// vision or tool-call parsing yet (see docs/models/nemochonk-nano/README.md).
+// vision or tool-call parsing yet (see docs/models/mistral-5-nano/README.md).
 #include <algorithm>
 #include <array>
 #include <memory>

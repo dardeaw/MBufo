@@ -963,7 +963,7 @@
   },
   {
    "id": "nemochonk-nano-95b-a7b",
-   "name": "NemoChonk-Nano 95B-A7B (Mistral 5 Nano)",
+   "name": "Mistral 5 Nano 95B-A7B",
    "task": "chat",
    "params": "95B-A7B MoE",
    "engine": "nemochonk",

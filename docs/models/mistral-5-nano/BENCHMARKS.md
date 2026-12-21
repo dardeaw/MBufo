@@ -1,4 +1,4 @@
-# NemoChonk-Nano-95B-A7B-Preview benchmarks
+# Mistral 5 Nano (95B-A7B Preview) benchmarks
 
 AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, 2026-12-21.
 Greedy decoding, `-c 16384`, thinking on.

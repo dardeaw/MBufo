@@ -318,7 +318,7 @@ these keys; the work is variant coverage and the draft:
 - Check long contexts: the SWA chunk-versus-window rule and the KV memory at the
   lengths the card claims.
 
-### NemoChonk-Nano 95B-A7B (`nemochonk`, Mistral 5 ecosystem)
+### Mistral 5 Nano 95B-A7B (`nemochonk` architecture)
 
 Hybrid of SSM (GDN-like) layers and attention, 40 layers, hidden 3072, 512
 routed experts with 10 active plus one shared expert, latent MoE (latent width
