@@ -1587,7 +1587,7 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
   // after it was published. Reuse that nearby frontier instead of inserting
   // another pass a few tokens later (for example, splitting framing 6 + 1).
   if (offset && impl_->lease.component() &&
-      target - offset <= kSharedCheckpointSlack) {
+      target - offset <= SharedCheckpointSlack()) {
     const bool capturing =
         impl_->snapshot_future.valid() &&
         (impl_->boundary_capture || impl_->snapshot_tokens.size() == offset);
@@ -1612,7 +1612,7 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
     consider(position);
   auto& checkpoints = impl_->checkpoints;
   const auto position =
-      planned != 0 && target - planned <= kSharedCheckpointSlack ? planned
+      planned != 0 && target - planned <= SharedCheckpointSlack() ? planned
                                                                  : target;
   if (position == target && !std::ranges::binary_search(checkpoints, target))
     checkpoints.insert(std::ranges::upper_bound(checkpoints, target), target);
@@ -2871,8 +2871,8 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
       const auto common = impl_->component_cache->CachedPrefixTokens(
           request.prompt(), request.impl_->context.get(), true);
       if (common >=
-              request.prefill_position() + Request::kSharedPrefixMinTokens &&
-          (common + Request::kSharedCheckpointSlack < request.prompt_tokens() ||
+              request.prefill_position() + Request::SharedPrefixMinTokens() &&
+          (common + Request::SharedCheckpointSlack() < request.prompt_tokens() ||
            (impl_->shared_prefix_max_boundaries &&
             common >= impl_->shared_prefix_min_tokens &&
             common < request.prompt_tokens())))
@@ -3015,8 +3015,8 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     const auto shared = impl_->cache->CommonPrefixTokens(
         request.prompt(), identity, input_prefixes);
     if (shared >=
-            request.prefill_position() + Request::kSharedPrefixMinTokens &&
-        shared + Request::kSharedCheckpointSlack < request.prompt_tokens()) {
+            request.prefill_position() + Request::SharedPrefixMinTokens() &&
+        shared + Request::SharedCheckpointSlack() < request.prompt_tokens()) {
       const auto position = request.ShareCheckpoint(shared);
       if (position != 0 && Logger::Enabled(LogLevel::kDebug)) {
         std::ostringstream line;

@@ -1076,7 +1076,7 @@ struct TextGenerationScheduler::Impl {
     const auto minimum_gain =
         leader->runner_request.cached_prompt_tokens() > cached
             ? std::size_t{1}
-            : TextRunnerPool::Request::kSharedPrefixMinTokens;
+            : TextRunnerPool::Request::SharedPrefixMinTokens();
     if (common < cached + minimum_gain)
       return false;
     const auto position = leader->runner_request.ShareCheckpoint(common);

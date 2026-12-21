@@ -191,4 +191,23 @@ Short-prompt TTFT is better attacked by prefilling concurrently admitted prompts
 
 New generic runner entry point TextModelRunner::PrefillChunks (default: refuse -> old path), pool TextRunnerPool::Request::PrefillMany (per-request frontier/checkpoint/snapshot logic copied from PrefillWithCoworkers) and scheduler TextRunnerPool step TryStepMultiPrefill (when >=2 requests are prefilling and no decoder is resident; MBUFO_MULTI_PREFILL=0 disables). Glimmer implements it with Session::PrefillBatch: the rows of all chunks are concatenated so every projection and the FFN read each weight once (per-session attention cores unchanged). Total rows per pass are capped at the engine chunk size.
 
-4 clients x 64 tokens (conc.py 18743 4 64), same binary, interleaved A/B, an rsync was running (machine not quiet): MBUFO_MULTI_PREFILL=0: 9.0 / 9.0 / 9.0 / 9.3 / 9.4 / 9.5 s = 27.0-28.4 tok/s; default (multi-prefill on): 7.63 / 7.67 / 7.67 / 7.64 s = 33.4-33.5 tok/s, about +18-24%. verify_suite after the change: plain 9/9, dflash2 6/6.
+CORRECTION: the first numbers recorded here (conc.py aggregate, 27-28 -> 33.5 tok/s, rsync running) were end-to-end throughput including decode, not prefill speed. Direct prefill measurement (gb/pf.py: 4 concurrent requests, max_tokens=1, 731 prompt tokens in total, no rsync): MBUFO_MULTI_PREFILL=0: 3.02 s = 242 tok/s; multi-prefill on: 1.92-2.06 s = 355-380 tok/s (+50-57%). verify_suite after the change: plain 9/9, dflash2 6/6.
+
+
+### Why llama.cpp prefill looked 2-4x faster: shared prompt-prefix reuse
+
+Same prompts (15-word user messages): our chat template makes ~180 prompt tokens (llama.cpp 177-183), of which ~145 are the identical template/system prefix. llama-server reuses that prefix from its slot cache (timings: prompt_n=32 computed, cache_n=145 reused, 273 ms), so its quoted 575-1035 prompt tok/s are mostly cache hits. Our scheduler already has a shared-prefix checkpoint mechanism, but it only engaged for >=512 shared tokens and a divergence >=64 tokens before the prompt end, so a 145-token template never qualified and every request prefilled all ~184 tokens (0.78 s).
+
+Change: TextRunnerPool::Request::SharedPrefixMinTokens() (default 512 -> 64) and SharedCheckpointSlack() (64 -> 16), overridable with MBUFO_SHARED_PREFIX_MIN / MBUFO_SHARED_CHECKPOINT_SLACK (set 512 / 64 to restore the old behaviour). This is shared serve code, so every engine inherits the new defaults; only Glimmer is verified.
+
+Prefill, 4 concurrent requests, max_tokens=1 (731 tokens), quiet machine (no rsync):
+| | wall | tok/s over all prompt tokens |
+|---|---|---|
+| multi-prefill off, old thresholds | 3.02 s | 242 |
+| multi-prefill on, old thresholds | 1.92-2.06 s | 355-380 |
+| multi-prefill on + prefix reuse (new defaults) | 0.54 s | 1360 |
+| llama.cpp (prompt cache hits, prompt_n=32 of 177) | 0.70 s | 1035 |
+
+Single request (184 tokens): 0.78 s -> 0.21 s (llama.cpp 0.32 s). Tokens actually computed per request drop to ~25-37 of ~184. verify_suite with the new defaults: plain 9/9, dflash2 6/6.
+
+Decode, same session, 4 clients x 256 tokens (conc.py, quiet machine): ours 41.9 / 42.8 tok/s, llama.cpp 48.2 / 49.9 tok/s (-14%). The remaining gap is decode (kernel count and per-step overhead, see the step-timeline section above).

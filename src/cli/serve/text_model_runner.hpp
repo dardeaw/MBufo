@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -873,11 +874,28 @@ public:
     [[nodiscard]] std::size_t ShareCheckpoint(std::size_t common_tokens);
     /// A planned checkpoint this close to the shared position is cheaper to
     /// use than capturing another one: followers prefill the gap themselves.
-    static constexpr std::size_t kSharedCheckpointSlack = 64;
+    static std::size_t SharedCheckpointSlack() {
+      // MBUFO_SHARED_CHECKPOINT_SLACK overrides (default 16, was 64).
+      static const std::size_t v = [] {
+        const char* e = std::getenv("MBUFO_SHARED_CHECKPOINT_SLACK");
+        const long n = e != nullptr ? std::atol(e) : 16;
+        return n >= 0 ? static_cast<std::size_t>(n) : std::size_t{16};
+      }();
+      return v;
+    }
     /// A shared prefix must add at least this many tokens to what a request
     /// can already restore before it waits for a peer or captures an extra
     /// checkpoint for later requests. Shorter gaps cost less to prefill again.
-    static constexpr std::size_t kSharedPrefixMinTokens = 512;
+    static std::size_t SharedPrefixMinTokens() {
+      // MBUFO_SHARED_PREFIX_MIN overrides (default 64, was 512): short shared system prompts only pay off when the
+      // checkpoint is cheap, so engines with small state can lower it.
+      static const std::size_t v = [] {
+        const char* e = std::getenv("MBUFO_SHARED_PREFIX_MIN");
+        const long n = e != nullptr ? std::atol(e) : 64;
+        return n >= 1 ? static_cast<std::size_t>(n) : std::size_t{64};
+      }();
+      return v;
+    }
 
     void PrepareBatchExecution();
     /// Split the next prefill pass into `groups` layer groups, running
