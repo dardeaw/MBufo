@@ -745,13 +745,17 @@ public:
 
   /// Enables/disables the runtime compressed blocked-KV cache for non-fused
   /// CPU attention layers (`q8_blocked`, `q8_rot`, `k8v4`, `k8v4_rot`,
-  /// `q4_blocked`, `q4_rot`). `kF32` disables it and uses `kv_`.
+  /// `q4_blocked`, `q4_rot`). Fused `.xclbin` decode layers keep device KV BOs
+  /// synced from FP32 `kv_`, so we skip maintaining a duplicate runtime
+  /// blocked cache there (snapshots still compress with the requested format).
   void SetRuntimeKvFormat(SnapshotKvFormat fmt) {
-    if (blocked_kv_.format() == fmt &&
-        (fmt == SnapshotKvFormat::kF32 || blocked_kv_.active())) {
+    const SnapshotKvFormat eff =
+        FusedLayerCount() > 0u ? SnapshotKvFormat::kF32 : fmt;
+    if (blocked_kv_.format() == eff &&
+        (eff == SnapshotKvFormat::kF32 || blocked_kv_.active())) {
       return;
     }
-    blocked_kv_.Reset(fmt, cfg_.layers, cfg_.n_kv_heads, cfg_.head_dim,
+    blocked_kv_.Reset(eff, cfg_.layers, cfg_.n_kv_heads, cfg_.head_dim,
                       cfg_.max_seq);
     if (blocked_kv_.active() && kv_.filled() > 0u) {
       const std::size_t filled = kv_.filled();
