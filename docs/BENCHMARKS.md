@@ -4,22 +4,6 @@ Per-model measurements, FLM / llama.cpp comparisons, and correctness checks live
 
 > **Upstream note**: Pre-fork Nix build instructions and duplicated claims (`docs/PUBLIC_CLAIMS.md`) have been removed. NPU-primary models (`qwen3-asr`, `qwen3-tts`) now report MBufo XDNA2 NPU results rather than pre-fork 2026-09 GPU numbers. Pre-fork GPU baselines still retained under GPU models are explicitly dated. Optimization playbook: [NPU_HETEROGENEOUS_PLAYBOOK.md](NPU_HETEROGENEOUS_PLAYBOOK.md).
 
-## Standard benchmark scripts
-
-The numbers below are produced with these harnesses — quote them, not fixture guesses:
-
-- **`tools/bench/v2fast_bench.py` — the standard PP/TG protocol.** Cold prefill ladder 2048→250000 tokens (context 262144, unique-nonce filler so no prefix reuse) + five decode scenarios (prose/fib/json/code/repeat); reads server-side `prompt_tokens_per_second` / `completion_tokens_per_second`.
-  ```bash
-  python3 tools/bench/v2fast_bench.py --url http://127.0.0.1:8741/v1/chat/completions \
-      --model <served-model-name> --out bench-out --phase all
-  ```
-- **`tools/bench/fairness_probe.py` — scheduling fairness.** Short-request TTFT and resident-decoder inter-token latency (ITL median/max) while a long prefill runs; reports degradation ratios (README S1 anti-starvation workload).
-  ```bash
-  python3 tools/bench/fairness_probe.py http://127.0.0.1:8741 <served-model-name>
-  ```
-- `tools/bench/verify_suite.py` — correctness + bench suites (numeric prefill validation, semantic, tools, tool ladder, PP ladder + TG + concurrency).
-- `tools/bench/model-bench.py` — renders the per-model tables under `docs/models/<model>/BENCHMARKS.md` from artifacts (depth sweeps, multi-user, loading, memory).
-
 ## 1. GPU (HIP, `gfx1151` Strix Halo)
 
 ### Large LLMs & Multimodal Generation
@@ -117,3 +101,22 @@ Primary Strix Halo `.55` measurements are from Phase 1–5 + shared-helper sweep
 
 ### DeepSeek V4 Flash note
 DeepSeek's HTTP payload omits pp/tg durations; `model-bench.py` reads the pinned server's stage timers from its log. See [DS4 method](models/deepseek-v4-flash/QUALITY.md#benchmark-method).
+
+## Standard benchmark scripts
+
+Two standard harnesses produce the numbers in this document. Quote them, not fixture guesses:
+
+- **`tools/bench/v2fast_bench.py` — single-stream PP/TG.** Cold prefill ladder 2048→250000 tokens (context 262144, unique-nonce filler so no prefix reuse) + five decode scenarios (prose/fib/json/code/repeat); reads server-side `prompt_tokens_per_second` / `completion_tokens_per_second`.
+  ```bash
+  python3 tools/bench/v2fast_bench.py --url http://127.0.0.1:8741/v1/chat/completions \
+      --model <served-model-name> --out bench-out --phase all
+  ```
+- **`tools/bench/serving_bench.py` — multi-stream throughput + fairness/ITL.** Two modes:
+  - `throughput`: concurrency sweep (aggregate tok/s + per-request TTFT/ITL distributions) via `tools/mbufo/serving_bench.py`.
+  - `fairness`: S1 anti-starvation probe — short-request TTFT and resident-decoder inter-token latency (ITL median/max) while a long prefill runs; reports degradation ratios.
+  ```bash
+  python3 tools/bench/serving_bench.py throughput --base-url http://127.0.0.1:8741 --model <served-model-name> ...
+  python3 tools/bench/serving_bench.py fairness --url http://127.0.0.1:8741 --model <served-model-name>
+  ```
+- `tools/bench/verify_suite.py` — correctness suites only (numeric prefill validation, semantic, tools_noop, tool ladder). Speed measurement moved to the two harnesses above.
+- `tools/bench/model-bench.py` — renders the per-model tables under `docs/models/<model>/BENCHMARKS.md` from artifacts (depth sweeps, multi-user, loading, memory); its multi-user tables run on the serving_bench engine.
