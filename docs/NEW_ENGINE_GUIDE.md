@@ -222,6 +222,47 @@ if written in the model card.
 - A vision model derives `VisionCapable` and pairs an `mmproj` GGUF; document the
   pairing and cache identity of images.
 
+### 2.10 Foundation feature and interface map (fill this in for every engine)
+
+Every special foundation feature has an interface or a flag. A new or changed engine states, for EACH row below, either `native` (with the test or benchmark that proves it) or `not supported: <reason>`. A row left empty is a review failure. Copy the table into `docs/models/<model>/README.md`.
+
+Features that are not interfaces (still need a row): MoE geometry and routed GEMM (`moe_contract.hpp`, `tools/bench/moe_contract_check`), FlashAttention / split-K decode (`attention_contract.hpp`, `tools/bench/flash_decode_check`, `blocked_splitk_check`), mixed batch fairness and budgets ([MIXED_BATCH.md](MIXED_BATCH.md)), shared-prefix reuse, KV quant modes.
+
+**Serve-level (`TextModelRunner`)**
+
+| Interface / flag | Where | What it means and the traps |
+|---|---|---|
+| `TextRunnerCapabilities` flags | `src/cli/serve/text_model_runner.hpp` | Every serve-level feature is declared here: `incremental_prefill`, `snapshot`, `fork`, `prefix_reuse`, `in_pass_checkpoint`, `partial_prefill_retention`, `prefill_rollback`, `mixed_prefill_decode`, `layered_prefill`, `multi_token_decode`, `batched_multi_token_decode` (+ max width). A flag that is true without its function is a bug; a flag left false is a feature the engine silently lacks. |
+| `PrefillChunks` | `text_model_runner.hpp` (`TextModelRunner`) | Concurrent cold prefill: several requests' chunks in ONE pass. Default throws `MixedBatchRefused` (= serial, always safe). Implement only if the measured 4-client cold prefill beats serial (compute-bound engines gain nothing; Glimmer +50%, llama short prompts +15%, qwen no gain). |
+| `DecodeBatch`, `AdvanceBatch`, `AdvanceBatchWithPrefillChunk`, `DecodeBatchWithPrefillChunk` | `text_model_runner.hpp` | Batched decode and decode+prefill mixing. Native or an explicit `MBUFO_RUNNER_SERIAL_DECODE_BATCH` / `MBUFO_RUNNER_SERIAL_ADVANCE_BATCH` / `MBUFO_RUNNER_NO_MIXED_BATCH` macro; the compiler rejects an omission. |
+| `ISnapshotCapable` (`SnapshotPayloadBytes`, `CaptureSnapshot`, `RestoreOrFork`) | `text_model_runner.hpp` | Continuation cache and prompt-prefix reuse for engines whose state is one blob. `SnapshotPayloadBytes` MUST equal the captured size exactly (history bytes included) or the log shows `reservation_mismatch` and the snapshot is skipped. Turn it off when speculative decoding is on unless the restore path is tested with it. |
+| `UsesComponentCache`, `BindComponentState`, `ReconcileComponentState` (`cache::Adapter`) | `text_model_runner.hpp`, `src/cache` | Component cache for engines with several state parts (SWA / compressed / indexer ...). Alternative to `ISnapshotCapable`, not an addition. |
+| `CheckpointPosition`, `PrefillCheckpointBytes`, `PrefillThrough`, `PreparePrefixReuse` | `text_model_runner.hpp` | Shared-prefix learning: where a checkpoint may be taken inside a prompt, and its cost. Scheduler rule: a checkpoint is learned when `shared >= prefill_pos + min` and `shared + slack < prompt_tokens`; the 2nd request learns it, the 3rd hits. Tunables `MBUFO_SHARED_PREFIX_MIN` (default 64) and `MBUFO_SHARED_CHECKPOINT_SLACK` (default 4) apply to every engine. |
+| Persistent snapshot (`PersistentSnapshotPayloadBytes`, `SerializePersistentSnapshot`, `StreamPersistentSnapshot`, `RestorePersistentSnapshot`) + `TextRunnerDescriptor::persistence` | `text_model_runner.hpp` | Disk prompt cache that survives a restart. |
+| `SupportsConstrainedSpeculative`, `DecodeSpeculativeImpl`, `NgramRows` | `text_model_runner.hpp` | Speculative decoding and n-gram drafting hooks at serve level. |
+| `ToolFormat`, `ReasoningBudgetTags`, `reasoning_capability`, `PreparePrompt`, `RenderPrompt`, `CountPromptTokens` | `text_model_runner.hpp` | Tool-call format, reasoning budget, chat template and token counting. |
+| `ResourceClaim`, `MeasuredResources`, `SupportedPlans`, `PollDevice`, `DeviceUsable`, `ReleaseAllDeviceMemory`, `Idle` | `text_model_runner.hpp` | Memory admission, device health, eject on unload. A runner that cannot release device memory leaks into the next model. |
+| `SetCancellationCheck`, `PrepareCancellation` | `text_model_runner.hpp` | Cancellation. Pair with `prefill_rollback` / `partial_prefill_retention` / `layered_prefill`. |
+
+**Core / engine-level (probed with `dynamic_cast` or implemented by the engine)**
+
+| Interface | Where | Purpose |
+|---|---|---|
+| `AttentionCapable` | `src/core/engine/attention_contract.hpp` | Attention contract (groups, SWA, sinks, KV modes); validated at load. |
+| `MoeCapable` | `src/core/engine/moe_contract.hpp` | MoE contract (routing, shared experts, expert formats); validated at load. |
+| `SnapshotCapable` | `src/core/engine/engine_batch.hpp` | Engine-level state snapshot / restore. |
+| `VisionCapable` | `src/core/engine/engine_batch.hpp` | Image input. |
+| `IWeightSource` | ? | Weight loading source (resident / streamed). |
+| `IDraftBackend` | `src/core/speculative/draft_backend.hpp`, `src/models/glimmer/engine.hpp`, `src/models/glimmer/engine_adapter.hpp` | Draft model for speculative decoding. |
+| `IDraftBackendSnapshot` | `src/core/speculative/draft_backend.hpp` | Draft backend state snapshot for rollback. |
+| `ISpeculativeTargetExecutor` | `src/core/speculative/speculative_verifier.hpp` | Target-side verification for speculation. |
+| `IChatDialect` | `src/cli/serve/chat_dialect.hpp` | Chat template dialect per model family. |
+| `IPrefillLayerOp` | `src/core/compute/npu/npu_prefill_layer.hpp` | NPU prefill layer op. |
+| `IDecodeLayerOp` | `src/core/compute/npu/npu_decode_layer.hpp` | NPU decode layer op. |
+| `INpuServable` | `src/core/compute/npu/npu_servable.hpp` | NPU-served model. |
+
+New foundation features must be added to this section in the same change that introduces them, so the next engine author sees them.
+
 ## 3. Package skeleton
 
 ```
@@ -273,6 +314,8 @@ Smallest check that covers the change; model-level checks before performance.
 | Attention / state | long-context boundary, SWA boundary, snapshot/restore, fresh versus reused state |
 | Speculation | greedy equals AR; sampled replay with fixed seed; acceptance numbers |
 | Batching | batched/merged lanes equal solo, bit for bit |
+| Concurrent cold prefill | 4 clients with unique prompts, `max_tokens=1`, tok/s over all prompt tokens versus one at a time; greedy output equal to sequential; a tie or better is kept, a loss is not shipped. Never quote a prompt-cache hit as prefill speed |
+| Prompt cache / shared prefix | repeat and shared-head prompts report cached tokens, output byte-identical to a cold run, no `reservation_mismatch` in the log |
 | Serving | direct versus HTTP, concurrent independent requests, cancellation, multi-turn reuse, restart with disk cache |
 | Contracts | the registry accepts the model (attention, MoE, continuation validation), `tools/bench/moe_contract_check`, `tools/bench/attn_contract_check` |
 | Retrieval | a needle recall test at 32K / 128K and at the engine's maximum length for every KV mode the model offers |
@@ -287,6 +330,7 @@ command.
 Follow [RELEASING.md "Model launch"](RELEASING.md#model-launch) (weights,
 build, registration, smoke on an isolated port, docs, known gaps) and add:
 
+- [ ] Section 2.10 table filled in for every row (`native` + proof, or `not supported` + reason).
 - [ ] Section 2 answers written in the model card (attention groups, MoE
       geometry, formats, continuation, speculation, KV modes, batching).
 - [ ] Registry validation passes at load (no contract problems).
