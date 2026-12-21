@@ -144,7 +144,7 @@ First-token top-5 logprobs of 4 concurrent distinct ~700-token prompts versus th
 |---|---|---|---|
 | gemma4 (12B Q4_K_M) | 680-824 | 635-811 (short 674-688) | first-token top-5 logprobs identical 4/4 |
 | laguna (XS 2.1 Q4_K_M) | 1319-1504 | 1366-1451 (short 891-1076) | first-token top-5 logprobs identical 4/4 |
-| inkling (2-Mini UD-Q4_K_XL) | 1082-1173 | 1093-1150 (short 775-909) | no logprobs; first 40 tokens differ for 1-2 of 4 lanes with the merge on AND with it off (concurrency alone changes inkling's output), so no merge-specific change shown |
+| inkling (2-Mini UD-Q4_K_XL) | 1082-1173 | 1093-1150 (short 775-909) | no logprobs; first 40 tokens differ for 1-2 of 4 lanes between ANY two cold runs, sequential vs sequential on fresh servers included (see below), so the merge adds nothing |
 | lfm3 (VL-2B Q8_0, --kv-quant f16) | 6057-6437 | 6217-6377 (short 4852-5011) | first 40 tokens identical 4/4 |
 lfm3 prompts longer than ~2300 tokens used to drop to 180-570 tok/s with or without the merge: see the lfm3 extension fix below. Not wired (could not be tested without risking memory): deepseek41 (IQ2 shards about 95 GB), deepseek (v4 flash, no local weights), flash_next (127 GB). The first gemma4 attempt stalled while another process held GPU queues; rerun clean.
 
@@ -152,3 +152,7 @@ lfm3 prompts longer than ~2300 tokens used to drop to 180-570 tok/s with or with
 
 Cause: the prompt cache stops a prefill at the shared-prefix boundary, so a prompt of >~2300 tokens arrives as two spans. `Session::Sync` ran the second span (an extension) one token at a time at decode speed (~11 ms/token) because the conv prefill kernel could not read the rolling conv state. Fix: `GatedConvPrefill` takes `has_history`, reads positions before the span from the state, and the state save keeps old rows for short spans; the extension is one pass.
 Cold prompts, 1 client: 3044 tokens 8.2 s -> 0.51 s; 2317-3948 tokens now 5755-6017 tok/s (were 184-569). 4 clients x ~1100 words (7-11K tokens): 6000-6113 tok/s every run (were 379-1689 merge on, 698-3287 off). Check: whole prompt (shared-prefix cache off) vs split prompt, 3 prompts of 2023-2689 tokens: first-token logprob and top-5 identical (0.0), 40-token text identical.
+
+## inkling: cold output is not repeatable between runs (open, not caused by the merge), 2026-12-21
+
+4 fixed ~700-word prompts, temperature 0, 40 tokens, fresh server per run: sequential vs sequential differs in 1 of 4 prompts; sequential vs concurrent differs in 1-3 of 4; concurrent vs concurrent differs in 4 of 4. Repeats on one server (prompt cache hits) are identical 4/4. So the engine's cold prefill/decode result varies run to run (not concurrency, not the lane merge: merge off behaves the same). Root cause not found; inkling returns no logprobs, so the first differing step is not located yet.
