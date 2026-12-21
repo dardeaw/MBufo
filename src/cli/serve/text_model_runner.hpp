@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -710,6 +711,29 @@ public:
   /// MixedBatchRefused with nothing mutated when the runner cannot do this (the default).
   [[nodiscard]] virtual bool PrefillChunks(std::span<TextRunnerPrefillLane>) const {
     throw MixedBatchRefused("runner has no multi-request prefill");
+  }
+  /// Ready-made PrefillChunks body for engines without a cross-session pass yet: every eligible lane runs this
+  /// runner's own Prefill inside one call (identical arithmetic by construction). Opt in with
+  /// `bool PrefillChunks(lanes) const override { return PrefillLanesViaPrefill(lanes); }`; replace it with a real
+  /// merged pass when the engine can stack lanes. Refuses (nothing mutated) with fewer than two eligible lanes.
+  [[nodiscard]] bool PrefillLanesViaPrefill(std::span<TextRunnerPrefillLane> lanes) const {
+    if (std::getenv("MBUFO_NO_LANE_PREFILL") != nullptr)
+      throw MixedBatchRefused("per-lane multi-prefill disabled by env");
+    std::size_t eligible = 0;
+    for (const auto& lane : lanes)
+      if (lane.offset < lane.prompt.size() && lane.max_input_tokens != 0)
+        ++eligible;
+    if (eligible < 2)
+      throw MixedBatchRefused("fewer than two eligible prefill lanes");
+    for (auto& lane : lanes) {
+      if (lane.offset >= lane.prompt.size() || lane.max_input_tokens == 0)
+        continue;
+      lane.step = Prefill(lane.state.get(), lane.prompt, lane.offset, lane.max_input_tokens);
+      lane.ran = !lane.step.interrupted && lane.step.consumed_tokens != 0;
+    }
+    if (std::getenv("MBUFO_MIXED_TRACE") != nullptr)
+      std::fprintf(stderr, "[multiprefill-via-prefill] lanes=%zu\n", eligible);
+    return true;
   }
   /// Explicit fallbacks for runners with no native batch path (see the
   /// MBUFO_RUNNER_* macros after this class).

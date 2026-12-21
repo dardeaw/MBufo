@@ -5,6 +5,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## Unreleased - Glimmer prefill
 
+- serve: PrefillLanesViaPrefill (opt-in PrefillChunks body; per-lane Prefill in one call; MBUFO_NO_LANE_PREFILL=1 off). Wired for gemma4, laguna, inkling, lfm3; parity with the single stream, first-token output identical where checkable.
 - nemochonk (Mistral 5 Nano): PrefillChunks wired (per-lane Prefill in one call); parity with single stream, first-token logprobs identical.
 - gptoss: PrefillChunks (concurrent prompts in one call, per-session arithmetic identical to Extend); 4 concurrent ~1K prompts 2258-2319 vs single 2204-2274 tok/s. New capability flag prefill_chunks_at_frontier (qwen only) gates merging at capture frontiers.
 - qwen: PrefillChunks (merged cold prefill for chunks >= 512 rows, F16 KV); parity with serial (2310-2440 vs 2203-2348 tok/s), output unchanged. PrefillMany: runners without in-pass checkpoints may join at capture frontiers.

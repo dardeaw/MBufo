@@ -135,3 +135,15 @@ GptOssSession::PrefillBatch + GptOssTextRunner::PrefillChunks (gpt-oss-20b Q4_K_
 | ~1000-1300 tokens each | 2204-2274 | 2258-2319 |
 | ~250-330 tokens each | 1843-2354 | 1992-2348 |
 First-token top-5 logprobs of 4 concurrent distinct ~700-token prompts versus the same prompts one by one: merged lanes identical (difference 0.0 on lanes 1-3, both repetitions). Lane 0 (the request that starts alone and is not merged) differs by 5e-08 / 0.22 on an alternative token with or without the merge: concurrency changes gptoss numerics for that lane independent of this change (open). Three earlier attempts differed: resuming at the block start instead of the retained length (different partition), and interleaving layers of two prefill sessions (shared per-model state); both are fixed in the final code.
+
+
+## PrefillChunks wired for gemma4, laguna, inkling, lfm3 (per-lane Prefill in one call), 2026-12-21
+
+`TextModelRunner::PrefillLanesViaPrefill` (opt-in; `MBUFO_NO_LANE_PREFILL=1` turns it off; `MBUFO_MIXED_TRACE=1` prints `[multiprefill-via-prefill] lanes=N`). Every eligible lane runs the engine's own Prefill inside one call, so the arithmetic is the single-session arithmetic and the interface is ready for a real cross-session pass. Cold unique prompts, max_tokens=1, tok/s over prompt tokens, 1 client vs 4 clients (~1000-1500 tokens each):
+| engine (model) | single | 4 clients | check |
+|---|---|---|---|
+| gemma4 (12B Q4_K_M) | 680-824 | 635-811 (short 674-688) | first-token top-5 logprobs identical 4/4 |
+| laguna (XS 2.1 Q4_K_M) | 1319-1504 | 1366-1451 (short 891-1076) | first-token top-5 logprobs identical 4/4 |
+| inkling (2-Mini UD-Q4_K_XL) | 1082-1173 | 1093-1150 (short 775-909) | no logprobs; first 40 tokens differ for 1-2 of 4 lanes with the merge on AND with it off (concurrency alone changes inkling's output), so no merge-specific change shown |
+| lfm3 (VL-2B Q8_0, --kv-quant f16) | 6057-6437 | 6217-6377 (short 4852-5011) | first 40 tokens identical 4/4 |
+lfm3 with ~2200-token prompts is erratic with or without the merge (4 clients: 379-1689 tok/s merge on, 698-3287 off), a pre-existing property. Not wired (could not be tested without risking memory): deepseek41 (IQ2 shards about 95 GB), deepseek (v4 flash, no local weights), flash_next (127 GB). The first gemma4 attempt stalled while another process held GPU queues; rerun clean.

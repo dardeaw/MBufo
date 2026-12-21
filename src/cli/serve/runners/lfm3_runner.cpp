@@ -468,6 +468,12 @@ class Lfm3TextRunner final : public HipTextModelRunner,
     return model_->Decode(std::span<const std::int32_t>(&token, 1));
   }
 
+  // Concurrent prompts: per-lane Prefill in one call (PrefillLanesViaPrefill); parity, interface wired.
+  [[nodiscard]] bool PrefillChunks(
+      std::span<TextRunnerPrefillLane> lanes) const override {
+    return PrefillLanesViaPrefill(lanes);
+  }
+
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {

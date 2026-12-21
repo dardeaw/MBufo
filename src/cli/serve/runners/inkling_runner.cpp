@@ -705,6 +705,12 @@ public:
       return true;
     return std::ranges::find(turn_stops_, token) != turn_stops_.end();
   }
+  // Concurrent prompts: per-lane Prefill in one call (PrefillLanesViaPrefill); parity, interface wired.
+  [[nodiscard]] bool PrefillChunks(
+      std::span<TextRunnerPrefillLane> lanes) const override {
+    return PrefillLanesViaPrefill(lanes);
+  }
+
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
