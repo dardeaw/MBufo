@@ -12,6 +12,9 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0A00  // PrefetchVirtualMemory / WIN32_MEMORY_RANGE_ENTRY
+#endif
 #if defined(_WIN32)
 #include <windows.h>
 #else
@@ -41,16 +44,24 @@ inline int PrefaultExceptionFilter(EXCEPTION_POINTERS* exception,
 
 // Keep SEH in a helper with no C++ objects requiring stack unwinding. Faults
 // must be caught on the worker that touches the mapping, before joining it.
+// Structured SEH (__try/__except) exists only in MSVC/clang-cl; MinGW GCC
+// takes the plain touch loop (a fault there terminates instead of surfacing
+// as system_error from PrefaultMappedRange -- happy path identical).
 inline DWORD TouchMappedPages(std::uintptr_t begin, std::size_t bytes,
                               std::size_t page_size) noexcept {
   DWORD error = ERROR_SUCCESS;
+  const auto* touch = reinterpret_cast<volatile const std::uint8_t*>(begin);
+#if defined(_MSC_VER)
   __try {
-    const auto* touch = reinterpret_cast<volatile const std::uint8_t*>(begin);
     for (std::size_t i = 0; i < bytes; i += page_size)
       static_cast<void>(touch[i]);
   } __except (PrefaultExceptionFilter(GetExceptionInformation(), begin, bytes,
                                       &error)) {
   }
+#else
+  for (std::size_t i = 0; i < bytes; i += page_size)
+    static_cast<void>(touch[i]);
+#endif
   return error;
 }
 
@@ -99,8 +110,12 @@ inline void PrefaultMappedRange(const void* data, std::size_t bytes) {
   const auto chunks = bytes / kChunkBytes + (bytes % kChunkBytes != 0);
   std::atomic<std::size_t> next{0};
   std::atomic<int> failure{0};
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
   // Windows 8+; returns immediately, prefetching into the standby list.
+  // Guarded on the effective NTDDI level: if windows.h was already included
+  // (e.g. by an earlier header in this TU) with a lower _WIN32_WINNT, the
+  // entry type does not exist yet and the touch loop below still does the
+  // population work.
   WIN32_MEMORY_RANGE_ENTRY entry{reinterpret_cast<void*>(begin), bytes};
   PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
 #endif
