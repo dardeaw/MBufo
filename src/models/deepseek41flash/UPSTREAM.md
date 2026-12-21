@@ -35,7 +35,7 @@ from it. The V4 engine itself stays unchanged.
   continuation cache.
 - `runtime/expert_rank.inc` is the built-in ranking that warms the expert
   cache, derived from IndrasMirror's `rank-1017-v4.bin`
-  ([license](../../../licenses/xolotl-expert-rank.txt)).
+  (upstream license file `licenses/xolotl-expert-rank.txt`).
 - `tools/probe/` holds the model-file probes used for the quality checks;
   `tools/models/deepseek41flash/` holds the Engram split tool and the
   generator of `runtime/expert_rank.inc`.

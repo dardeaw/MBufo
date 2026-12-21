@@ -114,7 +114,7 @@ curl http://localhost:8741/admin/eject -H "Content-Type: application/json" -d '{
 
 ## 3. 配置 MCP Server（`mbufo-mcp` ＋ `Settings > 🧩 MCP Server`）
 
-MBufo 通过 [`mbufo-mcp`](../../mbufo-mcp/README.md) 将非大脑的“器官模型”（生图、TTS、ASR、Vision、OCR、Embedding、Rerank、Decision）包装为 MCP Tools。大脑（Chat LLM）**刻意不开放为 tool**，避免大脑反过来调用自己。
+MBufo 通过 `mbufo-mcp` 将非大脑的“器官模型”（生图、TTS、ASR、Vision、OCR、Embedding、Rerank、Decision）包装为 MCP Tools。大脑（Chat LLM）**刻意不开放为 tool**，避免大脑反过来调用自己。
 
 ### 3.1 在 `/admin` 开启与调整配置
 

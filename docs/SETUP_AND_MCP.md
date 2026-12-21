@@ -114,7 +114,7 @@ curl http://localhost:8741/admin/eject -H "Content-Type: application/json" -d '{
 
 ## 3. MCP Server Setup (`mbufo-mcp` + `Settings > 🧩 MCP Server`)
 
-MBufo exposes its non-chat "organ" models (Image Generation, TTS, ASR, Vision, OCR, Embedding, Rerank, Decision) as MCP tools via [`mbufo-mcp`](../../mbufo-mcp/README.md). Chat LLMs are **intentionally excluded** as tools (the calling LLM is already the brain).
+MBufo exposes its non-chat "organ" models (Image Generation, TTS, ASR, Vision, OCR, Embedding, Rerank, Decision) as MCP tools via `mbufo-mcp`. Chat LLMs are **intentionally excluded** as tools (the calling LLM is already the brain).
 
 ### 3.1 Enable & Configure in `/admin`
 
