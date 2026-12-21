@@ -106,3 +106,48 @@ UD-Q4_K_XL, `-j 1`, cold KV, through the HTTP server, reference `llama.cpp 3f4c9
 Measured on three mixed prompts (not the standard scenarios): plain 12.8 tok/s; DFlash2 49.9 / 29.8 / 66.5 tok/s. Prefill at about 10K tokens: 462-470 tok/s (llama.cpp 388).
 
 Concurrency: 4 clients, plain batched decode 35.5 tok/s aggregate (llama.cpp 47.9); with DFlash2 enabled the lanes now fall back to the same batched decode (before: 8 tok/s).
+
+## Prefill and skinny-row work (2026-12-21, later)
+
+Single-stream cold prefill, same method as above, `.55`:
+
+| Build | 3.7K tokens | 9K tokens |
+| --- | --- | --- |
+| before | 455-460 tok/s | 460-470 tok/s |
+| after (Q4_K dequant kernel, F16 reuse, fused SiluMul/SigmoidMul to F16) | 527-535 tok/s | 504-526 tok/s |
+
+The "after" numbers were taken on a quiet machine. Later runs overlapped with a
+large `rsync` of model files from the same NVMe (kswapd active) and read lower
+for both builds (before 430-462, after 458-472), so a clean re-measurement is
+still advisable. **The 550 tok/s goal was not reached.**
+
+What changed (all bit-identical to the old arithmetic):
+
+- Q4_K tiled dequantization decodes the sub-block scale once per 8 elements:
+  157 -> 215 GB/s, i.e. memory bound. Dequantization went from 11% to about 7.5%
+  of prefill time and cannot shrink further without writing less F16.
+- F32 to F16 conversion is vectorized and skipped when the F16 copy of the same
+  activation is already in `x16` (K/V, attention gate, FFN up); SiluMul and
+  SigmoidMul write F16 directly for FFN-down and O.
+
+Why the GEMM was not rewritten further: in the server the tiled kernel runs at
+34-36 TFLOPS (microbenchmark 36.5) on a 256x128 tile with 250 VGPRs, one block
+per CU. Alternatives measured on the Glimmer shapes (2048 tokens): 128x128 and
+128x256 tiles 20-30 TFLOPS, K-step 64 with 2 blocks/CU 30, converting F32
+activations inside the B load 21-31, storing the next LDS stage between the two
+K halves 31. Overlapping the dequantization of the next weight on a second
+stream made the layer sequence slower (240 ms vs 222 ms serial). Prefill chunks
+of 4096 or 8192 tokens add nothing once the dequantizer is at its memory limit.
+With GEMM about 76% of prefill time, 550 tok/s needs roughly 38 TFLOPS or no
+per-chunk dequantization.
+
+Decode with 4 clients (profile of the joint pass, 4 rows, all weights Q4_K):
+about 80 ms of the 113 ms step is `QuantGemvMulti` (FFN gate/up 386 us per call,
+O and FFN down 227 us average, Q/gate 91 us, K/V 37 us for 1 MB because only
+4 blocks run), versus 67.7 ms if every matrix ran at the single-row kernel's
+bandwidth (`QuantGemvSingle`, 216-224 GB/s; the multi-row kernel reaches
+170-203 GB/s). Another 6 ms is per-session split-K attention and 8 ms small
+kernels. A simpler multi-row kernel without the staged activation pipeline was
+3-4x slower, so that change was not made; closing the gap to llama.cpp's 47.9
+tok/s would need a better multi-row kernel (K/V in particular) and fused
+launches for Q/K/V/gate and FFN gate/up. Decode is unchanged in this commit.

@@ -70,6 +70,11 @@ void SoftCap(float* x, float cap, std::size_t count, hipStream_t stream);
 /// out[i] = x[i] * s (scalar multiply for the output gain).
 void ScaleInplace(float* x, float s, std::size_t count, hipStream_t stream);
 
+/// F16 = round_to_f16(silu(gate) * up) / round_to_f16(sigmoid(gate) * x): the GEMM input produced without an F32 round trip
+/// (bit-identical to SiluMul / SigmoidMul followed by F32ToF16). count must be a multiple of 4, pointers 16-byte aligned.
+void SiluMulToF16(const float* gate, const float* up, __half* out16, std::size_t count, hipStream_t stream);
+void SigmoidMulToF16(const float* gate, const float* x, __half* out16, std::size_t count, hipStream_t stream);
+
 /// F32 -> F16 elementwise (activation staging for DenseF16Gemm).
 void F32ToF16(const float* in, __half* out, std::size_t count,
               hipStream_t stream);

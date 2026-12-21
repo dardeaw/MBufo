@@ -1,6 +1,7 @@
 // Llama dense-decoder kernels: simple, obviously-correct implementations.
 // Prefill throughput comes from the shared core (DenseF16Gemm / Split-K);
 // these kernels handle the elementwise and narrow-bandwidth work.
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include "src/core/compute/gemm/gemm.hpp"
@@ -130,6 +131,56 @@ __global__ void SiluMulKernel(const float* __restrict__ gate,
     return;
   const float g = gate[i];
   out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
+// Fused epilogues for the prefill GEMM input: the F16 operand is produced directly (same F32 arithmetic as the F32 kernel,
+// rounded once to F16, so the result equals F32ToF16(SiluMul(...)) bit for bit) instead of writing F32 and converting.
+__global__ void SiluMulF16Kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                 __half* __restrict__ out, std::size_t count4) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count4)
+    return;
+  const float4 g = reinterpret_cast<const float4*>(gate)[i];
+  const float4 u = reinterpret_cast<const float4*>(up)[i];
+  const float r0 = (g.x / (1.0f + expf(-g.x))) * u.x;
+  const float r1 = (g.y / (1.0f + expf(-g.y))) * u.y;
+  const float r2 = (g.z / (1.0f + expf(-g.z))) * u.z;
+  const float r3 = (g.w / (1.0f + expf(-g.w))) * u.w;
+  const __half2 a = __floats2half2_rn(r0, r1), b = __floats2half2_rn(r2, r3);
+  uint2 packed;
+  packed.x = __builtin_bit_cast(unsigned, a);
+  packed.y = __builtin_bit_cast(unsigned, b);
+  reinterpret_cast<uint2*>(out)[i] = packed;
+}
+
+__global__ void SigmoidMulF16Kernel(const float* __restrict__ gate, const float* __restrict__ x,
+                                    __half* __restrict__ out, std::size_t count4) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count4)
+    return;
+  const float4 g = reinterpret_cast<const float4*>(gate)[i];
+  const float4 v = reinterpret_cast<const float4*>(x)[i];
+  const float r0 = (1.0f / (1.0f + expf(-g.x))) * v.x;
+  const float r1 = (1.0f / (1.0f + expf(-g.y))) * v.y;
+  const float r2 = (1.0f / (1.0f + expf(-g.z))) * v.z;
+  const float r3 = (1.0f / (1.0f + expf(-g.w))) * v.w;
+  const __half2 a = __floats2half2_rn(r0, r1), b = __floats2half2_rn(r2, r3);
+  uint2 packed;
+  packed.x = __builtin_bit_cast(unsigned, a);
+  packed.y = __builtin_bit_cast(unsigned, b);
+  reinterpret_cast<uint2*>(out)[i] = packed;
+}
+
+__global__ void F32ToF16Vec4Kernel(const float* __restrict__ in, __half* __restrict__ out, std::size_t count4) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count4)
+    return;
+  const float4 v = reinterpret_cast<const float4*>(in)[i];
+  const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+  uint2 packed;
+  packed.x = __builtin_bit_cast(unsigned, a);
+  packed.y = __builtin_bit_cast(unsigned, b);
+  reinterpret_cast<uint2*>(out)[i] = packed;
 }
 
 __global__ void F32ToF16Kernel(const float* __restrict__ in,
@@ -380,11 +431,36 @@ void SiluMul(const float* gate, const float* up, float* out, std::size_t count,
                      dim3(bs), 0, stream, gate, up, out, count);
 }
 
+void SiluMulToF16(const float* gate, const float* up, __half* out16, std::size_t count, hipStream_t stream) {
+  if (count == 0)
+    return;
+  const std::uint32_t bs = 256;
+  const std::size_t c4 = count / 4;
+  hipLaunchKernelGGL(SiluMulF16Kernel, dim3(static_cast<std::uint32_t>((c4 + bs - 1) / bs)), dim3(bs), 0, stream,
+                     gate, up, out16, c4);
+}
+
+void SigmoidMulToF16(const float* gate, const float* x, __half* out16, std::size_t count, hipStream_t stream) {
+  if (count == 0)
+    return;
+  const std::uint32_t bs = 256;
+  const std::size_t c4 = count / 4;
+  hipLaunchKernelGGL(SigmoidMulF16Kernel, dim3(static_cast<std::uint32_t>((c4 + bs - 1) / bs)), dim3(bs), 0, stream,
+                     gate, x, out16, c4);
+}
+
 void F32ToF16(const float* in, __half* out, std::size_t count,
               hipStream_t stream) {
   if (count == 0)
     return;
   const std::uint32_t bs = 256;
+  if (count % 4 == 0 && reinterpret_cast<std::uintptr_t>(in) % 16 == 0 &&
+      reinterpret_cast<std::uintptr_t>(out) % 8 == 0) {
+    const std::size_t c4 = count / 4;
+    hipLaunchKernelGGL(F32ToF16Vec4Kernel, dim3(static_cast<std::uint32_t>((c4 + bs - 1) / bs)), dim3(bs), 0, stream,
+                       in, out, c4);
+    return;
+  }
   hipLaunchKernelGGL(F32ToF16Kernel,
                      dim3(static_cast<std::uint32_t>((count + bs - 1) / bs)),
                      dim3(bs), 0, stream, in, out, count);

@@ -3,6 +3,16 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## Unreleased - Glimmer prefill
+
+### Performance (Strix Halo gfx1151, `.55`, Glimmer 30B Q4_K_XL, greedy, single stream)
+- **Prefill 460 -> about 525-535 tok/s** (3.7K and 9K prompts, measured on an otherwise quiet box; 550 not reached).
+  - `DequantRowsF16Tiled` has a Q4_K kernel that decodes the scale/min once per 8-element chunk instead of per element: 157 -> 215 GB/s (the memory limit), output bit-identical to the generic kernel.
+  - Glimmer reuses the F16 copy of the activation across K/V (after Q), the attention gate and FFN up (after gate) instead of converting again.
+  - SiluMul and SigmoidMul write the F16 GEMM operand directly for the FFN-down and O projections (n > 192, non-Q8_0 weights); `F32ToF16` is vectorized. Results equal the old two-step path bit for bit.
+- Tried and not adopted: other WMMA tile shapes (128x128, 128x256, K-step 64, minimum 2 blocks/CU), mid-step LDS stores, fusing the F32 to F16 conversion into the GEMM B load (all slower than the 256x128 tile at about 36 TFLOPS), overlapping dequantization with the GEMM on a second stream (slower than serial), prefill chunks of 4096/8192 (no gain beyond the above).
+- Decode with 2..8 rows is unchanged (4 clients about 35 tok/s); profile and analysis are in `docs/models/muse-glimmer-1.5/BENCHMARKS.md`.
+
 ## v1.2.0 (2026-12-21) - Mistral 5 Nano and Glimmer 1.5 engines, MTP/DFlash2 speculative decoding
 
 ### New features

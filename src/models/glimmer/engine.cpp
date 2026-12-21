@@ -148,13 +148,39 @@ bool UploadWeights(ModelWeights& w, std::vector<void*>& owned,
 // GemvBatched route (narrow misses keep yesterday's numerics bit-for-bit).
 using PreDequant = core::compute::gemm::PreDequant;
 
+// Which F32 activation x16 currently holds the F16 copy of. A projection that follows another one on the SAME activation
+// (K/V after Q, FFN up after gate) passes reuse_x16 and skips the F32->F16 conversion when the tracked source, token
+// count and width still match; every conversion updates the tracking, so a route that did not convert (W8A8, decode)
+// can never leave a stale copy behind.
+struct X16State {
+  const float* src{nullptr};
+  std::size_t n{0};
+  std::size_t k{0};
+};
+
+// True when the projection reads only the F16 copy of its input at this batch size (K/Q/F16 weights beyond the decode
+// GEMV range): the producing elementwise kernel may then write F16 straight into x16 and skip the F32 tensor. Q8_0
+// (W8A8 quantizes the F32 input itself) and the decode range (F32 GEMV) keep the F32 path.
+[[nodiscard]] bool ReadsOnlyF16Input(core::GgmlType type, std::uint32_t n_tokens) {
+  return n_tokens > core::compute::gemm::kQuantGemvGroupedMaxTokens && type != core::GgmlType::kQ8_0;
+}
+
 void GlimmerGemm(const TensorRef& w, const float* x, __half* x16,
                  void* q8tiled, void* preq_scratch, std::size_t preq_bytes,
                  __half* wdq, std::size_t wdq_bytes, const PreDequant* predq, float* y,
                  std::uint32_t n_tokens,
-                 std::uint32_t m, std::uint32_t k, hipStream_t stream) {
+                 std::uint32_t m, std::uint32_t k, hipStream_t stream,
+                 X16State* x16s = nullptr, bool reuse_x16 = false) {
   namespace gemm = core::compute::gemm;
   namespace quant = core::quant;
+  if (x16s != nullptr && !reuse_x16) *x16s = X16State{};  // a fresh activation: nothing tracked until a route converts it
+  const auto to_f16 = [&](const float* src, std::size_t n_rows) {
+    if (x16s != nullptr) {
+      if (reuse_x16 && x16s->src == src && x16s->n == n_rows && x16s->k == k) return;
+      *x16s = X16State{src, n_rows, k};
+    }
+    kernels::F32ToF16(src, x16, n_rows * k, stream);
+  };
   const void* dev = w.device != nullptr ? w.device : w.data;
   const int type = static_cast<int>(w.type);
   if (n_tokens <= core::compute::gemm::kQuantGemvGroupedMaxTokens) {
@@ -193,7 +219,7 @@ void GlimmerGemm(const TensorRef& w, const float* x, __half* x16,
     if (w8a8_ok && tail_n != 0) {
       const float* xt = x + static_cast<std::size_t>(main_n) * k;
       float* yt = y + static_cast<std::size_t>(main_n) * m;
-      kernels::F32ToF16(xt, x16, tail_n * k, stream);
+      to_f16(xt, tail_n);
       core::compute::gemm::DenseF16Gemm(dev, x16, yt, tail_n, m, k, stream);
       return;
     }
@@ -203,11 +229,11 @@ void GlimmerGemm(const TensorRef& w, const float* x, __half* x16,
   }
   if (predq != nullptr && predq->count != 0) {
     if (const __half* wt = predq->Find(dev)) {
-      kernels::F32ToF16(x, x16, static_cast<std::size_t>(n_tokens) * k, stream);
+      to_f16(x, n_tokens);
       if (gemm::TiledF16Gemm(wt, x16, y, n_tokens, m, k, stream)) return;
     }
   }
-  kernels::F32ToF16(x, x16, static_cast<std::size_t>(n_tokens) * k, stream);
+  to_f16(x, n_tokens);
   // Batched path for every format: Q8_0 dense GEMM, F16 unquantized GEMM, everything else dequantized into
   // the session's F16 scratch (QuantGemmPrefill decides; an unsupported format aborts, never miscomputes).
   const quant::Status st =
@@ -274,6 +300,7 @@ struct Session::Impl {
   float* verify_logits{nullptr};  ///< [kMaxVerify, vocab] batched verify rows
   std::int32_t* verify_out{nullptr};  ///< [kMaxVerify] device verify argmax
   __half* x16{nullptr};
+  X16State x16_state;
   void* q8tiled{nullptr};
   void* preq_scratch{nullptr};  ///< session arena for preq-q81 narrow decode
   __half* wdq{nullptr};         ///< F16 scratch for dequantized K-quant weights
@@ -645,11 +672,11 @@ void Session::ForwardLayerPre(Session& s, std::uint32_t il, std::uint32_t n,
                    static_cast<const float*>(l.attn_norm.device),
                    impl.normed, n, hidden, c.rms_eps, stream);
   GlimmerGemm(l.wq, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.qbuf, n, qdim,
-              hidden, stream);
+              hidden, stream, &impl.x16_state, /*reuse_x16=*/false);
   GlimmerGemm(l.wk, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.kbuf, n, kvdim,
-              hidden, stream);
+              hidden, stream, &impl.x16_state, /*reuse_x16=*/true);
   GlimmerGemm(l.wv, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.vbuf, n, kvdim,
-              hidden, stream);
+              hidden, stream, &impl.x16_state, /*reuse_x16=*/true);
   // QK-norm (per-head RMS over d; absorbs the qk_scale_factor).
   kernels::RmsNorm(impl.qbuf,
                    static_cast<const float*>(l.attn_q_norm.device),
@@ -929,12 +956,17 @@ void Session::ForwardLayerPost(Session& s, std::uint32_t il, std::uint32_t n,
   float* hidden_buf = impl.hidden;
   // Attention output gate: attn_out *= sigmoid(gate_proj(pre-attn hidden)).
   GlimmerGemm(l.gate, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.gate_attn, n, qdim,
-              hidden, stream);
-  kernels::SigmoidMul(impl.gate_attn, impl.attn_out, impl.attn_out,
-                      static_cast<std::size_t>(n) * qdim, stream);
+              hidden, stream, &impl.x16_state, /*reuse_x16=*/true);  // normed is untouched since the Q projection
+  if (ReadsOnlyF16Input(l.wo.type, n) && qdim % 4 == 0) {
+    kernels::SigmoidMulToF16(impl.gate_attn, impl.attn_out, impl.x16, static_cast<std::size_t>(n) * qdim, stream);
+    impl.x16_state = X16State{impl.attn_out, n, qdim};
+  } else {
+    kernels::SigmoidMul(impl.gate_attn, impl.attn_out, impl.attn_out,
+                        static_cast<std::size_t>(n) * qdim, stream);
+  }
   // o_proj, post-attention norm (eps 1e-8), residual add.
   GlimmerGemm(l.wo, impl.attn_out, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.ffn_out, n, hidden,
-              qdim, stream);
+              qdim, stream, &impl.x16_state, /*reuse_x16=*/ReadsOnlyF16Input(l.wo.type, n) && qdim % 4 == 0);
   kernels::RmsNormAdd(impl.ffn_out,
                       static_cast<const float*>(l.attn_post_norm.device),
                       hidden_buf, n, hidden, c.post_norm_eps, stream);
@@ -944,14 +976,21 @@ void Session::ForwardLayerPost(Session& s, std::uint32_t il, std::uint32_t n,
                    static_cast<const float*>(l.ffn_norm.device),
                    impl.normed, n, hidden, c.rms_eps, stream);
   GlimmerGemm(l.ffn_gate, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.gate_out, n,
-            c.intermediate_size, hidden, stream);
+            c.intermediate_size, hidden, stream, &impl.x16_state, /*reuse_x16=*/false);
   GlimmerGemm(l.ffn_up, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.up_out, n,
-            c.intermediate_size, hidden, stream);
-  kernels::SiluMul(impl.gate_out, impl.up_out, impl.gate_out,
-                   static_cast<std::size_t>(n) * c.intermediate_size,
-                   stream);
+            c.intermediate_size, hidden, stream, &impl.x16_state, /*reuse_x16=*/true);
+  const bool down_f16 = ReadsOnlyF16Input(l.ffn_down.type, n) && c.intermediate_size % 4 == 0;
+  if (down_f16) {
+    kernels::SiluMulToF16(impl.gate_out, impl.up_out, impl.x16, static_cast<std::size_t>(n) * c.intermediate_size,
+                          stream);
+    impl.x16_state = X16State{impl.gate_out, n, c.intermediate_size};
+  } else {
+    kernels::SiluMul(impl.gate_out, impl.up_out, impl.gate_out,
+                     static_cast<std::size_t>(n) * c.intermediate_size,
+                     stream);
+  }
   GlimmerGemm(l.ffn_down, impl.gate_out, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.ffn_out, n,
-            hidden, c.intermediate_size, stream);
+            hidden, c.intermediate_size, stream, &impl.x16_state, /*reuse_x16=*/down_f16);
   if (getenv("GLIMMER_DUMP_QKV") != nullptr && n <= 32 && il < 2) {
     (void)hipStreamSynchronize(stream);
     auto dump3 = [&](const float* dev, std::size_t cnt, const char* name) {
