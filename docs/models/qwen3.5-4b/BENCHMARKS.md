@@ -61,3 +61,13 @@ From `docs/baselines/post-v0.49.0/perf-2026-12-16.md` (`Qwen3.5-4B-Q4_K_M.gguf`,
 | Harness cosine (fused vs fallback, DSH baseline) | Prefill **1.0000**; attn-only step0 `0.9970` → step3 `0.9863`; full fused step0 `0.9856` → final `0.9051` (Q4NX vs Q8+BF16 drift) |
 | Q4NX numpy sim vs device | Cosine **0.99994** |
 | `qwen3.5-4b-npu` multi-request stability (`.55`) | PASS — zero `ERT_CMD_CHAIN` crash with CPU `HostLmHead` (Q8 or Q4) |
+
+## Concurrent cold prefill (multi-prompt prefill), 2026-12-21
+
+Tried wiring TextModelRunner::PrefillChunks to QwenGpuExecutor::ForwardPromptBatchMulti (layer-synchronous, one unified attention launch; the GEMMs are NOT fused across sessions). Qwen3.5-4B Q4_K_M, F16 KV, 4 sessions, max_tokens=1, unique cold prompts, quiet machine:
+| clients x prompt | tok/s over all prompt tokens, single path | with PrefillChunks (2-3 lanes joined, traced) |
+|---|---|---|
+| 1 x ~1000-1350 tokens | 2392-2406 | - |
+| 4 x ~1000-1200 tokens | 2356-2418 | 2349-2451 |
+| 4 x ~250 tokens | 1548-1618 | 1392-1428 |
+No gain (slightly worse on short prompts). Prefill at this size is compute-bound (~2400 tok/s on 4B), one prompt already fills the GEMMs, and the existing multi path shares only attention launches. Not shipped. A real gain would need the projections/FFN GEMMs of several sessions fused into one pass, which only pays for short prompts. Glimmer gained because its old short-prompt path was a 12-pass grouped GEMV.
