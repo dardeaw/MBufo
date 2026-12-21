@@ -2079,7 +2079,7 @@ bool Session::SpeculativeRound(speculative::IDraftBackend& draft,
 
 bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
                               std::uint32_t n_draft, std::vector<std::int32_t>* out, std::string* error_msg,
-                              std::uint32_t max_emit) {
+                              std::uint32_t max_emit, SpecSelector* selector) {
   const auto fail = [&](const std::string& m) {
     if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
     return false;
@@ -2165,8 +2165,24 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   const auto tp2 = std::chrono::steady_clock::now();
   // Row j of the verify batch predicts position L + j + 1: draft d_{j+1} is accepted while it equals row j's argmax.
   std::uint32_t accepted = 0;
-  while (accepted < k && static_cast<std::int32_t>(proposal.tokens[accepted]) == vbest[accepted]) ++accepted;
-  const std::int32_t bonus = vbest[accepted];
+  std::int32_t bonus = 0;
+  if (selector == nullptr) {
+    while (accepted < k && static_cast<std::int32_t>(proposal.tokens[accepted]) == vbest[accepted]) ++accepted;
+    bonus = vbest[accepted];
+  } else {
+    const std::size_t sel_vocab = impl_->host_logits.size();
+    for (;;) {
+      const std::int32_t choice =
+          selector->Choose(accepted, vbest[accepted], impl_->verify_logits + static_cast<std::size_t>(accepted) * sel_vocab);
+      if (accepted < k && static_cast<std::int32_t>(proposal.tokens[accepted]) == choice) {
+        selector->Accept(choice);
+        ++accepted;
+        continue;
+      }
+      bonus = choice;
+      break;
+    }
+  }
   impl_->last_round_logprobs.clear();
   if (impl_->round_logprobs) {
     const std::size_t vocab = impl_->host_logits.size();
@@ -2694,6 +2710,14 @@ std::span<const float> Session::Logits() const noexcept {
 }
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
+
+std::span<const std::int32_t> Session::SyncedTokens() const noexcept { return impl_->synced_; }
+
+void Session::TruncateTo(std::uint32_t n) noexcept {
+  if (n >= impl_->length) return;
+  impl_->length = n;
+  impl_->synced_.clear();
+}
 
 void Session::SetInputRows(std::span<const InputRows> rows, const std::string& key) {
   auto& impl = *impl_;

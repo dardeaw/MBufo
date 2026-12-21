@@ -230,9 +230,18 @@ class Session final {
   /// newly committed tokens [accepted drafts..., bonus]; the driver appends them to `committed`. Afterwards Length() covers
   /// the anchor and the accepted drafts and Logits() are the distribution whose argmax is the bonus. Requires
   /// EnableDraftTaps with the backend's tap layers and a primed draft.
+  /// Decides what the target "says" at each verify row when the plain device argmax is not the whole story (a
+  /// sampler grammar that restricts some positions). Choose() gets the row's device logits and the device argmax;
+  /// Accept() is told every draft token that was accepted so the selector's own state can follow.
+  struct SpecSelector {
+    virtual ~SpecSelector() = default;
+    virtual std::int32_t Choose(std::uint32_t row, std::int32_t device_argmax, const float* device_row_logits) = 0;
+    virtual void Accept(std::int32_t token) = 0;
+  };
   [[nodiscard]] bool SpeculativeStep(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
                                      std::uint32_t n_draft, std::vector<std::int32_t>* out,
-                                     std::string* error_msg = nullptr, std::uint32_t max_emit = 32);
+                                     std::string* error_msg = nullptr, std::uint32_t max_emit = 32,
+                                     SpecSelector* selector = nullptr);
   /// One lane of a joint speculative round (see SpeculativeStepBatch).
   struct SpecBatchItem {
     Session* session{nullptr};
@@ -262,6 +271,10 @@ class Session final {
   LastRoundLogprobs() const noexcept;
   void SetRoundLogprobs(std::optional<std::uint32_t> count);
   [[nodiscard]] std::uint32_t Length() const noexcept;
+  /// Tokens forwarded into KV so far (the snapshot's synced ledger); empty after speculative surgery.
+  [[nodiscard]] std::span<const std::int32_t> SyncedTokens() const noexcept;
+  /// Forgets the K/V rows past `n` (speculative rounds can run a few tokens past a stop). No-op when n >= Length().
+  void TruncateTo(std::uint32_t n) noexcept;
   [[nodiscard]] std::int32_t SampleGreedy();
 
   /// Snapshot of the computed state: header + synced-token ledger + last logits + KV rows [0, Length()) of every layer

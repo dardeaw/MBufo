@@ -394,11 +394,22 @@ public:
 
   glimmer_v15::OutputTranslator& recipients() noexcept { return recipients_; }
 
+  /// Leaves speculation for the rest of this request (the pending anchor must already be forwarded).
+  void StopSpeculating() noexcept {
+    spec_primed_ = false;
+    spec_pending_ = false;
+    prime_pending_ = false;
+    prime_ids_.clear();
+  }
+
   void ResetSpeculative() noexcept {
     spec_primed_ = false;
     spec_pending_ = false;
     committed_.clear();
     feats_.clear();
+    feats_gap_ = false;
+    prime_pending_ = false;
+    prime_ids_.clear();
     if (draft_ != nullptr)
       draft_->Reset();
   }
@@ -408,6 +419,10 @@ public:
   /// any layer / chunk order.
   void StoreTapRows(std::size_t slot, std::uint32_t start, std::uint32_t n,
                     const std::vector<float>& rows) {
+    // Rows for a retained prefix that this state never captured (a live session reused across requests) cannot be
+    // reconstructed: the draft stays unprimed and the request decodes plainly.
+    if (feat_width_ != 0 && static_cast<std::size_t>(start) * feat_width_ > feats_.size())
+      feats_gap_ = true;
     const std::size_t need =
         (static_cast<std::size_t>(start) + n) * feat_width_;
     if (feats_.size() < need)
@@ -422,7 +437,9 @@ public:
   /// Primes the draft with the captured features of the whole prompt; the draft
   /// then follows the verified commits.
   [[nodiscard]] bool PrimeDraft(std::span<const TextRunnerToken> prompt) {
-    if (draft_ == nullptr || feats_.size() != prompt.size() * feat_width_)
+    prime_pending_ = false;
+    prime_ids_.clear();
+    if (draft_ == nullptr || feats_gap_ || feats_.size() != prompt.size() * feat_width_)
       return false;
     std::vector<tokenization::TokenId> ids;
     ids.reserve(prompt.size());
@@ -439,9 +456,38 @@ public:
     ctx.first_token = ids.back();
     spec_pending_ = false;
     spec_primed_ = draft_->PrimeTargetContext(ctx);
-    feats_.clear();
-    feats_.shrink_to_fit();
+    // The prompt features stay (host memory) so the prompt cache can snapshot them with the KV: a restored
+    // prefix must be able to prime the draft again without recomputing the prompt.
     return spec_primed_;
+  }
+  /// Prompt features kept for prompt-cache snapshots: [rows][feat_width].
+  [[nodiscard]] const std::vector<float>& prompt_feats() const noexcept { return feats_; }
+  void SetPromptFeats(std::vector<float> feats) {
+    feats_ = std::move(feats);
+    feats_gap_ = false;
+  }
+  /// A restored snapshot whose prompt is already complete never reaches
+  /// Prefill, so the draft would stay unprimed for the whole request.
+  /// Remember the restored token ids and prime lazily at first decode
+  /// (a remainder Prefill primes normally and clears this).
+  void SetPrimePending(std::vector<std::int32_t> ids) {
+    prime_ids_ = std::move(ids);
+    prime_pending_ = true;
+  }
+  [[nodiscard]] bool prime_pending() const noexcept { return prime_pending_; }
+  bool TryPrimeFromRestore() {
+    if (!prime_pending_)
+      return spec_primed_;
+    prime_pending_ = false;
+    std::vector<TextRunnerToken> ids;
+    ids.reserve(prime_ids_.size());
+    for (const std::int32_t t : prime_ids_)
+      ids.push_back(static_cast<TextRunnerToken>(t));
+    prime_ids_.clear();
+    if (PrimeDraft(ids))
+      return true;
+    ResetSpeculative();
+    return false;
   }
 
 private:
@@ -457,21 +503,41 @@ private:
   std::vector<float> feats_;
   bool spec_primed_{false};
   bool spec_pending_{false};
+  bool feats_gap_{false};
+  bool prime_pending_{false};
+  std::vector<std::int32_t> prime_ids_;
 };
+
+inline std::uint16_t FloatToBf16(float v) noexcept {
+  std::uint32_t bits;
+  std::memcpy(&bits, &v, sizeof(bits));
+  bits += 0x7FFFU + ((bits >> 16) & 1U);  // round to nearest even
+  return static_cast<std::uint16_t>(bits >> 16);
+}
+inline float Bf16ToFloat(std::uint16_t h) noexcept {
+  const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16;
+  float v;
+  std::memcpy(&v, &bits, sizeof(v));
+  return v;
+}
 
 class GlimmerTextRunnerSnapshot final : public TextRunnerSnapshot {
 public:
   GlimmerTextRunnerSnapshot(
       std::shared_ptr<GlimmerModel> model,
       std::unique_ptr<models::glimmer::SessionSnapshot> snapshot,
-      std::size_t position)
+      std::size_t position, std::vector<std::uint16_t> feats = {})
       : model(std::move(model)),
         snapshot(std::move(snapshot)),
-        position(position) {}
+        position(position),
+        feats(std::move(feats)) {}
 
   [[nodiscard]] std::size_t PayloadBytes() const noexcept override {
-    return snapshot == nullptr ? 0 : snapshot->SizeBytes();
+    return (snapshot == nullptr ? 0 : snapshot->SizeBytes()) + feats.size() * sizeof(std::uint16_t);
   }
+
+  /// DFlash target features of the snapshot's prompt rows (bfloat16), empty without a draft.
+  std::vector<std::uint16_t> feats;
 
   std::shared_ptr<GlimmerModel> model;
   std::unique_ptr<models::glimmer::SessionSnapshot> snapshot;
@@ -864,6 +930,33 @@ public:
   // round, so the verify batch [pending, drafts...] is the only target forward
   // per round. Any other request (sampling, penalties, grammar) decodes plainly
   // through the base step.
+  // The step itself falls back to one token whenever it cannot speculate (sampling, penalties, a closed grammar
+  // mask, ...), so the NVI gate may hand it constrained requests too.
+  [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
+    return shared_draft_ != nullptr;
+  }
+
+  // Follows a copy of the request sampler through a speculative round: where its grammar restricts the next token
+  // the verify row is sampled on the host under the mask, elsewhere the device argmax stands.
+  class ConstraintSelector final : public GlimmerSession::SpecSelector {
+   public:
+    ConstraintSelector(const sampling::SamplerState& sampler, std::size_t vocab)
+        : working_(sampler), vocab_(vocab) {}
+    std::int32_t Choose(std::uint32_t, std::int32_t device_argmax, const float* device_row_logits) override {
+      if (!working_.NeedsConstraintMask())
+        return device_argmax;
+      std::vector<float> host(vocab_);
+      if (hipMemcpy(host.data(), device_row_logits, vocab_ * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+        throw std::runtime_error("Glimmer constrained verify row download failed");
+      return static_cast<std::int32_t>(working_.Sample(host));
+    }
+    void Accept(std::int32_t token) override { working_.Accept(static_cast<sampling::TokenId>(token)); }
+
+   private:
+    sampling::SamplerState working_;
+    std::size_t vocab_;
+  };
+
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
@@ -872,15 +965,32 @@ public:
           "text runner decode step budget must be at least one token");
     }
     auto& glimmer = RequireGlimmerState(state);
+    if (glimmer.prime_pending())
+      (void)glimmer.TryPrimeFromRestore();
+    // Plain greedy, or greedy under a lazy tool grammar (requests that carry `tools`): the grammar admits the
+    // whole vocabulary until a call starts, so rounds run speculatively while the mask is open and the selector
+    // below applies the mask at any verify row where it closes. Inside a call (mask restrictive) the step is the
+    // ordinary single-token one.
+    const auto& cfg = sampler.config();
+    const bool greedy_constrained = cfg.constraint != nullptr && cfg.temperature == 0.0F &&
+                                    !cfg.penalties_enabled() && !cfg.reasoning_budget && !cfg.logprobs.has_value();
     const bool speculate = shared_draft_ != nullptr &&
                            glimmer.speculative_enabled() &&
                            glimmer.speculative_primed() &&
-                           sampler.config().can_use_unmodified_argmax() &&
+                           (cfg.can_use_unmodified_argmax() || greedy_constrained) &&
                            !sampler.ForcedToken().has_value() &&
-                           sampler.config().constraint == nullptr &&
                            !sampler.NeedsConstraintMask();
-    if (!speculate)
+    if (!speculate) {
+      if (glimmer.speculative_pending() && !glimmer.committed().empty()) {
+        // A grammar-restricted position (inside a tool call) ends this request's speculation: forward the pending
+        // anchor so session length and committed tokens agree again, then decode plainly.
+        std::string error;
+        if (!glimmer.session().Evaluate(glimmer.committed().back(), &error))
+          throw std::runtime_error("Glimmer decode failed: " + error);
+        glimmer.StopSpeculating();
+      }
       return DecodeSingleStep(state, sampler);
+    }
     TextDecodeStep result;
     if (glimmer.position() >= max_context_) {
       result.stop = true;
@@ -902,11 +1012,13 @@ public:
       std::string error;
       const std::uint64_t drafted_before = glimmer.draft().drafted();
       const std::uint64_t accepted_before = glimmer.draft().accepted();
+      ConstraintSelector selector(sampler, glimmer.session().Logits().size());
       if (!glimmer.session().SpeculativeStep(
               glimmer.draft(), glimmer.committed(), max_draft_tokens_, &out,
               &error,
               static_cast<std::uint32_t>(
-                  std::min<std::size_t>(max_tokens, 32)))) {
+                  std::min<std::size_t>(max_tokens, 32)),
+              greedy_constrained ? &selector : nullptr)) {
         throw std::runtime_error("Glimmer speculative decode failed: " + error);
       }
       result.draft_rounds = 1;
@@ -915,6 +1027,7 @@ public:
       result.draft_accepted_tokens = static_cast<std::size_t>(
           glimmer.draft().accepted() - accepted_before);
     }
+    const std::size_t committed_before = glimmer.committed().size();
     const auto& session_logprobs = glimmer.session().LastRoundLogprobs();
     const std::vector<sampling::TokenLogprobs> round_logprobs =
         first_logprobs ? std::vector<sampling::TokenLogprobs>{*first_logprobs}
@@ -942,7 +1055,25 @@ public:
                               .piece = DecodeToken(glimmer, token),
                               .logprobs = std::move(logprobs)});
     }
-    glimmer.set_speculative_pending(true);
+    if (result.stop) {
+      // The round may have run past the stop token: drop everything beyond what was published so the retained
+      // session (prompt cache) covers exactly the visible history.
+      glimmer.committed().resize(committed_before + result.selections.size());
+      auto& session = glimmer.session();
+      session.TruncateTo(static_cast<std::uint32_t>(glimmer.committed().size()));
+      glimmer.set_speculative_pending(!glimmer.committed().empty() &&
+                                      session.Length() + 1 == glimmer.committed().size());
+    } else {
+      glimmer.set_speculative_pending(true);
+    }
+    if (glimmer.speculative_pending() && result.stop) {
+      // The request ends with this round: forward the last published token so the retained session covers exactly
+      // the history (prompt cache reuse of the whole conversation) instead of leaving it one token short.
+      std::string error;
+      if (!glimmer.session().Evaluate(glimmer.committed().back(), &error))
+        throw std::runtime_error("Glimmer decode failed: " + error);
+      glimmer.set_speculative_pending(false);
+    }
     glimmer.set_position(glimmer.committed().size());
     return result;
   }
@@ -958,6 +1089,8 @@ public:
     for (std::size_t i = 0; i < n; ++i) {
       auto& glimmer = RequireGlimmerState(decodes[i].state.get());
       auto& sampler = decodes[i].sampler.get();
+      if (glimmer.prime_pending())
+        (void)glimmer.TryPrimeFromRestore();
       if (decodes[i].max_tokens == 0 || !glimmer.speculative_enabled() || !glimmer.speculative_primed() ||
           !sampler.config().can_use_unmodified_argmax() || sampler.ForcedToken().has_value() ||
           sampler.config().constraint != nullptr || sampler.NeedsConstraintMask() ||
@@ -1532,7 +1665,8 @@ protected:
 
 // Plain (draft-less) Glimmer sessions: the whole computed state lives in the
 // engine session, so it can be snapshotted and forked. With a DFlash draft the
-// primed draft state lives outside the session, so the draft runner (the base
+// primed draft state lives outside the session; the snapshot also carries the prompt features (bf16) so a
+// restored prefix can prime the draft again (the base
 // class) stays snapshot-free; ValidateRunner ties the capability flags to this
 // inheritance.
 class GlimmerSnapshotTextRunner final : public GlimmerTextRunner,
@@ -1556,11 +1690,11 @@ public:
   // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override {
-    const std::size_t bytes =
-        RequireGlimmerState(state).session().SnapshotPayloadBytes();
+    const auto& glimmer = RequireGlimmerState(state);
+    const std::size_t bytes = glimmer.session().SnapshotPayloadBytes();
     if (bytes == 0)
       throw std::runtime_error("Glimmer snapshot has no snapshotable state");
-    return bytes;
+    return bytes + (glimmer.speculative_enabled() ? glimmer.prompt_feats().size() * sizeof(std::uint16_t) : 0);
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
@@ -1573,8 +1707,15 @@ public:
     auto snapshot = glimmer.session().SaveSnapshot(&error);
     if (snapshot == nullptr)
       throw std::runtime_error("Glimmer snapshot failed: " + error);
+    std::vector<std::uint16_t> feats;
+    if (glimmer.speculative_enabled()) {
+      const auto& rows = glimmer.prompt_feats();
+      feats.reserve(rows.size());
+      for (const float v : rows)
+        feats.push_back(FloatToBf16(v));
+    }
     return std::make_unique<GlimmerTextRunnerSnapshot>(
-        model_, std::move(snapshot), glimmer.session().Length());
+        model_, std::move(snapshot), glimmer.session().Length(), std::move(feats));
   }
 
   void RestoreOrFork(TextRunnerState& state,
@@ -1588,11 +1729,35 @@ public:
     auto& restored = RequireGlimmerState(state);
     std::string error;
     restored.ResetSpeculative();
+    // A fully restored prompt never reaches Prefill's completion reset: the
+    // recipient translator must not inherit the previous request's stream
+    // state (a leftover in-body translator passes the next response's
+    // "to=self<|message|>" header through verbatim).
+    restored.recipients().Reset();
     if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
       restored.set_position(0);
       throw std::runtime_error("Glimmer snapshot restore failed: " + error);
     }
     restored.set_position(typed->position);
+    if (restored.speculative_enabled()) {
+      // Taps back on (a demoted lane had them off) and the prompt features of the restored rows, so the draft can
+      // be primed once the rest of the prompt is prefilled. A snapshot without matching features simply leaves
+      // the draft unprimed (plain decode for this request).
+      const auto tap_ids = restored.draft().TargetHiddenLayerIds();
+      if (!restored.session().EnableDraftTaps(tap_ids, &error))
+        throw std::runtime_error("Glimmer draft taps failed: " + error);
+      std::vector<float> feats;
+      if (typed->feats.size() == typed->position * restored.feat_width()) {
+        feats.reserve(typed->feats.size());
+        for (const std::uint16_t h : typed->feats)
+          feats.push_back(Bf16ToFloat(h));
+      }
+      const bool feats_matched = !feats.empty();
+      const auto synced = restored.session().SyncedTokens();
+      restored.SetPromptFeats(std::move(feats));
+      if (feats_matched && synced.size() == typed->position)
+        restored.SetPrimePending({synced.begin(), synced.end()});
+    }
   }
 };
 
@@ -1965,15 +2130,8 @@ std::shared_ptr<TextModelRunner> MakeGlimmerRunner(
       shared_draft);
   if (!vision_model_path.empty() && !std::filesystem::exists(vision_model_path))
     throw std::runtime_error("Glimmer vision projector not found: " + vision_model_path);
-  if (shared == nullptr) {
-    auto runner = std::make_shared<GlimmerSnapshotTextRunner>(
-        std::move(model), max_context, std::move(shared), draft_tokens);
-    if (!vision_model_path.empty())
-      runner->EnableVision(vision_model_path);
-    return runner;
-  }
-  auto runner = std::make_shared<GlimmerTextRunner>(std::move(model), max_context,
-                                                    std::move(shared), draft_tokens);
+  auto runner = std::make_shared<GlimmerSnapshotTextRunner>(
+      std::move(model), max_context, std::move(shared), draft_tokens);
   if (!vision_model_path.empty())
     runner->EnableVision(vision_model_path);
   return runner;

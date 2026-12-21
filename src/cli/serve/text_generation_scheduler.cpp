@@ -1337,6 +1337,10 @@ struct TextGenerationScheduler::Impl {
     request->live_prefill_tokens.store(request->result.prefill_tokens,
                                        std::memory_order_relaxed);
     last_prefill_request_id = request->id;
+    if (step_ms > 50.0 && step.consumed_tokens >= 1024) {
+      const double tps = static_cast<double>(step.consumed_tokens) * 1000.0 / step_ms;
+      solo_prefill_tps = solo_prefill_tps <= 0.0 ? tps : 0.7 * solo_prefill_tps + 0.3 * tps;
+    }
     prefilled_tokens += step.consumed_tokens;
     detail::TotalPromptTokens().fetch_add(step.consumed_tokens,
                                           std::memory_order_relaxed);
@@ -1438,7 +1442,19 @@ struct TextGenerationScheduler::Impl {
           bounded_prefill ? (decoder_runnable
                                  ? prefill_policy.decode_active_tokens
                                  : peer_budget)
-                          : request->runner_request.prompt_tokens();
+                          // A lone prefill on a multi-session server still goes in bounded steps: a
+                          // single call over a 12K-25K prompt blocked admission and cancellation for
+                          // the whole prefill, so a request arriving meanwhile queued for seconds
+                          // (measured on Glimmer: a 10-token request waited 11.5 s behind a 6K prompt).
+                          // Slow-prefill models only (measured < 1000 tok/s): a fast model's
+                          // single pass ends sooner than the wait is felt, and splitting it costs
+                          // 3-9% on Mistral 5 Nano. The first step (rate unknown) is bounded too,
+                          // which is how the rate gets learned.
+                          : (incremental_prefill_supported && runner_pool->capacity() > 1 &&
+                             solo_prefill_tps < 1000.0)
+                                ? std::clamp(static_cast<std::size_t>(solo_prefill_tps * 3.0),
+                                             peer_budget, std::size_t{16384})
+                                : request->runner_request.prompt_tokens();
       if ((decoder_runnable || runner_pool->capacity() > 1) &&
           !incremental_prefill_supported) {
         request->result.prefill_fallback_reason =
@@ -2847,6 +2863,8 @@ struct TextGenerationScheduler::Impl {
   // Prompt tokens prefilled since startup; prompts age by others' share.
   std::size_t prefilled_tokens{0};
   std::uint64_t last_prefill_request_id{0};
+  // Smoothed prefill rate (tokens/s) of this model, learned from bounded steps; sizes a lone prefill's step to ~3 s.
+  double solo_prefill_tps{0.0};
   std::atomic<std::uint64_t> next_request_id{1};
   // Written by the scheduler thread and read by the stall monitor. `progress`
   // advances when a request is admitted, a work unit starts, a pending
