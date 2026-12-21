@@ -951,6 +951,7 @@ HttpResponse RegistryModels(const ModelRegistry& registry,
       model["context_length"] = static_cast<std::size_t>(info.max_context);
     json::Value input_modalities = json::Value::array();
     input_modalities.push_back("text");
+    if (info.supports_images) input_modalities.push_back("image");
     model["reasoning"] = ReasoningCapabilityJson(info.reasoning);
     model["reasoning_options"] = ReasoningOptionsJson(info.reasoning);
     json::Value architecture = json::Value::object();
