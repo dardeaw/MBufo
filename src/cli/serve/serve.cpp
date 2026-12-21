@@ -43,6 +43,7 @@
 #include "src/cli/serve/image_backend.hpp"
 #include "src/cli/serve/image_jobs.hpp"
 #include "src/cli/serve/inference_backend.hpp"
+#include "src/cli/serve/companion_defaults.hpp"
 #include "src/cli/serve/kv_defaults.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/model_admin_api.hpp"
@@ -2015,6 +2016,25 @@ int RunServe(std::span<const char* const> args) {
     server::TextSpeculativeConfig speculative_config;
     if (speculative_backend.empty() && !dspark_model_path.empty()) {
       speculative_backend = "dspark";
+    }
+    // No speculative flag and no draft named: use the companion draft beside
+    // the model (explicit --speculative off still wins).
+    if (!llm_parser.WasSupplied("--speculative") && speculative_backend.empty() &&
+        dflash_model_path.empty() && mtp_model_path.empty() &&
+        dspark_model_path.empty() && !model.empty()) {
+      std::string arch_error;
+      if (const auto reader = core::GgufReader::OpenFile(model, &arch_error)) {
+        const auto arch = reader->GetMetadataString("general.architecture");
+        const auto companions = server::CompanionDefaultsFor(
+            arch.has_value() ? std::string_view(*arch) : std::string_view{}, model);
+        if (companions.speculative == "dflash2") {
+          speculative_backend = "dflash2";
+          dflash_model_path = companions.draft_model_path;
+        } else if (companions.speculative == "mtp") {
+          speculative_backend = "mtp";
+          mtp_model_path = companions.draft_model_path;
+        }
+      }
     }
     if (speculative_backend.empty() || speculative_backend == "off") {
       speculative_config.backend = server::TextSpeculativeBackend::kDisabled;

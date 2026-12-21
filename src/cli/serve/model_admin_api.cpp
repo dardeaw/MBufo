@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "src/cli/serve/admin_ops.hpp"
+#include "src/cli/serve/companion_defaults.hpp"
 #include "src/cli/serve/kv_defaults.hpp"
 #include "src/cli/serve/npu_serve_wire.hpp"
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
@@ -1975,6 +1976,17 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   request.speculative = body.member_str("speculative", "off");
   request.draft_model_path = body.member_str("draft_model_path");
   request.max_draft_tokens = body.member_size("max_draft_tokens", 0);
+  // Nothing named: use the companions found beside the model, so speculative
+  // decoding (and vision, once the engine has it) work without any setting.
+  if (body.find("speculative") == nullptr && request.draft_model_path.empty() &&
+      !request.path.empty()) {
+    const auto companions = CompanionDefaultsFor(
+        ReadGgufCatalogFacts(request.path).architecture, request.path);
+    if (!companions.speculative.empty()) {
+      request.speculative = companions.speculative;
+      request.draft_model_path = companions.draft_model_path;
+    }
+  }
   request.enable_disk_cache = body.find("enable_disk_cache") != nullptr &&
                               body.find("enable_disk_cache")->as_bool(false);
   const bool set_default = body.find("set_default") != nullptr &&

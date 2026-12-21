@@ -1,0 +1,53 @@
+// Golden test for companion defaults: speculative draft (and vision) are chosen
+// from files beside the model when the caller names none.
+
+#include "src/cli/serve/companion_defaults.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string_view>
+
+namespace {
+int failures = 0;
+void Expect(bool c, std::string_view m) {
+  if (!c) {
+    std::cerr << "FAIL: " << m << '\n';
+    ++failures;
+  }
+}
+void Touch(const std::filesystem::path& p) {
+  std::filesystem::create_directories(p.parent_path());
+  std::ofstream(p) << "x";
+}
+}  // namespace
+
+int main() {
+  using namespace mbufo::server;
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "mbufo_companion_defaults_test";
+  fs::remove_all(root);
+  Touch(root / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf");
+  const fs::path model = root / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+
+  Expect(CompanionDefaultsFor("muse-glimmer", model).speculative.empty(),
+         "no draft present -> speculative stays off");
+  Expect(CompanionDefaultsFor("qwen", model).speculative.empty(),
+         "unrelated architecture -> off");
+
+  Touch(root / "draft" / "dflash-Q8_0.gguf");
+  Touch(root / "draft" / "prakhar-Q2_K.gguf");
+  auto d = CompanionDefaultsFor("muse-glimmer", model);
+  Expect(d.speculative == "dflash2", "dflash draft beside model -> dflash2");
+  Expect(fs::path(d.draft_model_path).filename() == "dflash-Q8_0.gguf",
+         "only dflash-* drafts are candidates (prakhar-* is not)");
+
+  Touch(root / "draft" / "dflash-Q4_K_M.gguf");
+  d = CompanionDefaultsFor("muse-glimmer", model);
+  Expect(fs::path(d.draft_model_path).filename() == "dflash-Q4_K_M.gguf",
+         "Q4_K_M draft preferred when present");
+
+  fs::remove_all(root);
+  if (failures == 0) std::cout << "companion_defaults_test: ok\n";
+  return failures == 0 ? 0 : 1;
+}

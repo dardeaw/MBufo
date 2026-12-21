@@ -160,3 +160,7 @@ Cold prompts, 1 client: 3044 tokens 8.2 s -> 0.51 s; 2317-3948 tokens now 5755-6
 ## Glimmer regression after the scheduler / runner changes, 2026-12-21
 
 `tools/bench/verify_suite.py --url` against a Glimmer 30B server (context 16384): plain `--suites semantic,tools_noop,tool_ladder --tool-lengths 0,2048,8192` 9/9 pass; `--speculative dflash2` (dflash-Q4_K_M draft) `--tool-lengths 0,2048` 6/6 pass.
+
+## Glimmer: speculative decoding on by default, 2026-12-21
+
+`src/cli/serve/companion_defaults.hpp` (`CompanionDefaultsFor`, keyed by GGUF architecture, golden test `companion_defaults_test`) picks the companion draft when the caller names none; `serve llm --model` and `/admin/load` both use it. Muse Glimmer 1.5 30B UD-Q4_K_XL started with no speculative flag: log shows `speculative=dflash2`; greedy, 300 new tokens, single stream, code prompt: 37.9 / 37.8 tok/s (900 draft tokens, 207 accepted per request) vs 12.2 tok/s plain decode.

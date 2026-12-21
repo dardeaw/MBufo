@@ -13,7 +13,7 @@ encoding, the IQ-family quants of the `UD-Q2_K_XL` file, and the DFlash2 compani
 | `UD-Q2_K_XL` (12.4 GB; Q4_K, Q5_K, IQ3_XXS, IQ3_S, IQ2_S) | loads and generates coherently; decode ≈ 10.3 tok/s (slower than Q4: the IQ sub-16 decode is compute-bound), prefill ≈ 129 tok/s. No numeric oracle or quality sweep yet. |
 | Chat format | recipient messages (`<|start|>ROLE [to=…]<|message|>…<|eom|>/<|eot|>`); reasoning (`to=self`) is surfaced as `reasoning_content`, tool calls (`<atem:function_calls>`) as `tool_calls` |
 | Reasoning effort | `reasoning_effort` maps low 8 / medium 32 / high 256 / xhigh 512 (default xhigh; `enable_thinking=false` → 8) |
-| DFlash2 draft (`--speculative dflash2 --dflash-model <draft>.gguf -d 15`) | supported; see below |
+| DFlash2 draft | supported and **on by default**: a `dflash-*.gguf` beside the model or in its `draft/` folder is loaded automatically (CLI `serve llm --model` and `/admin/load`), Q4_K_M preferred; no flag needed. Name another draft with `--dflash-model`, or turn it off with `--speculative off` / `"speculative":"off"`. See below |
 
 ## DFlash2 draft
 

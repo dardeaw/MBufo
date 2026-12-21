@@ -1293,6 +1293,10 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   target_link_libraries(kv_defaults_test PRIVATE mbufo_core)
   add_test(NAME kv_defaults_test COMMAND kv_defaults_test)
   set_tests_properties(kv_defaults_test PROPERTIES LABELS "cpu;server;golden")
+  add_executable(companion_defaults_test tests/server/companion_defaults_test.cpp)
+  target_link_libraries(companion_defaults_test PRIVATE mbufo_core)
+  add_test(NAME companion_defaults_test COMMAND companion_defaults_test)
+  set_tests_properties(companion_defaults_test PROPERTIES LABELS "cpu;server;golden")
 
   add_executable(chat_dedup_test
     tests/server/chat_dedup_test.cpp
