@@ -81,7 +81,9 @@ bool AttentionBlockedSplitK(const float* q, const std::uint8_t* k_cache,
                             hipStream_t stream, float score_scale,
                             std::uint32_t key_block_bytes,
                             std::uint32_t value_block_bytes, float* partials,
-                            std::size_t partials_bytes);
+                            std::size_t partials_bytes,
+                            /// 1: causal rows (row t sees start_pos + t + 1 keys); 0: every row sees start_pos + 1 keys.
+                            std::uint32_t row_step = 1);
 
 /// Row-chunk Split-K decode (GQA-grouped kernel only: heads / kv_heads in {1,2,4,8}). The split of one query row is a
 /// function of that row's own length alone: chunk = max(chunk_base, ceil(n_kv / 32) rounded up to 32) keys per split,

@@ -485,6 +485,24 @@ void DraftSession::ForwardBlockLayer(DraftSession& s, std::uint32_t il,
           c.num_heads, c.num_kv_heads, d, /*ratio=*/1, 34, 34,
           blocked::KvCodec::kQ8, stream, score_scale);
     }
+  } else if (route == attn_disp::AttentionRoute::kBlockedSplitK && n > 1 &&
+             [&] {
+               // Every block row sees the same keys: run up to kBlockedSplitKMaxTokens rows per launch with
+               // row_step 0 instead of one launch pair per row.
+               constexpr std::uint32_t kMaxRows = core::compute::blocked_splitk::kBlockedSplitKMaxTokens;
+               for (std::uint32_t t0 = 0; t0 < n; t0 += kMaxRows) {
+                 const std::uint32_t rows = std::min(kMaxRows, n - t0);
+                 if (!core::compute::blocked_splitk::AttentionBlockedSplitK<
+                         core::compute::blocked_splitk::KvCodecQ8, 128>(
+                         impl.qbuf + static_cast<std::size_t>(t0) * qdim, k2, v2,
+                         impl.attn_out + static_cast<std::size_t>(t0) * qdim, rows, sp, kv_len, c.num_heads,
+                         c.num_kv_heads, d, stream, score_scale, 34, 34, impl.splitk_partials,
+                         core::compute::blocked_splitk::AttentionBlockedSplitKScratchBytes(), 0))
+                   return false;
+               }
+               return true;
+             }()) {
+    // batched above
   } else for (std::uint32_t t = 0; t < n; ++t) {
     const float* q_row =
         impl.qbuf + static_cast<std::size_t>(t) * qdim;

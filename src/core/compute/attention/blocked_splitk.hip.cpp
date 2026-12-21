@@ -333,14 +333,15 @@ __launch_bounds__(32) __global__ void AttentionBlockedSplitKGqaKernel(
     const std::uint32_t* __restrict__ start_pos, std::uint32_t heads,
     std::uint32_t kv_heads, float score_scale, std::uint32_t splits,
     std::uint32_t chunk, std::uint32_t key_block_bytes,
-    std::uint32_t value_block_bytes) {
+    std::uint32_t value_block_bytes, std::uint32_t row_step) {
   constexpr std::uint32_t kB = kD / 32;  // 32-element blocks per head row
   constexpr std::uint32_t kU = kD / 64;  // dim pairs per lane in the PV pass
   const std::uint32_t kvh = blockIdx.x;
   const std::uint32_t t = blockIdx.y;
   const std::uint32_t s = blockIdx.z;
   const std::uint32_t lane = threadIdx.x;  // 0..31, one wave
-  const std::uint32_t pos = *start_pos + t;
+  // row_step 1: causal rows (row t sees start_pos + t + 1 keys); 0: every row sees start_pos + 1 keys.
+  const std::uint32_t pos = *start_pos + t * row_step;
   const std::uint32_t n_kv = pos + 1;
   // kRowChunk: `chunk` is the base of this row's own chunk size (RowChunkKeys), `splits` the partial stride; blocks past the
   // row's last split have nothing to do and write nothing (the row's merge folds only its own splits).
@@ -472,12 +473,12 @@ void LaunchGqa(const float* q, const std::uint8_t* k_cache,
                std::uint32_t kv_heads, std::uint32_t n_tokens, float score_scale,
                std::uint32_t splits, std::uint32_t chunk,
                std::uint32_t key_block_bytes, std::uint32_t value_block_bytes,
-               hipStream_t stream) {
+               hipStream_t stream, std::uint32_t row_step = 1) {
   hipLaunchKernelGGL((AttentionBlockedSplitKGqaKernel<kD, kQ, kRowChunk>),
                      dim3(kv_heads, n_tokens, splits), dim3(32), 0, stream, q,
                      k_cache, v_cache, partials, start_pos, heads, kv_heads,
                      score_scale, splits, chunk, key_block_bytes,
-                     value_block_bytes);
+                     value_block_bytes, row_step);
 }
 
 
@@ -916,13 +917,13 @@ bool DispatchGqa(const float* q, const std::uint8_t* k_cache,
                  std::uint32_t kv_heads, std::uint32_t n_tokens,
                  float score_scale, std::uint32_t splits, std::uint32_t chunk,
                  std::uint32_t key_block_bytes, std::uint32_t value_block_bytes,
-                 hipStream_t stream) {
+                 hipStream_t stream, std::uint32_t row_step = 1) {
   const std::uint32_t qpg = heads / kv_heads;
 #define MBUFO_GQA_CASE(Q)                                                        \
   case Q:                                                                       \
     LaunchGqa<kD, Q>(q, k_cache, v_cache, partials, start_pos, heads, kv_heads, \
                      n_tokens, score_scale, splits, chunk, key_block_bytes,     \
-                     value_block_bytes, stream);                                \
+                     value_block_bytes, stream, row_step);                      \
     return true;
   switch (qpg) {
     MBUFO_GQA_CASE(1)
@@ -933,7 +934,7 @@ bool DispatchGqa(const float* q, const std::uint8_t* k_cache,
       if constexpr (kD == 128) {
         LaunchGqa<kD, 16>(q, k_cache, v_cache, partials, start_pos, heads,
                           kv_heads, n_tokens, score_scale, splits, chunk,
-                          key_block_bytes, value_block_bytes, stream);
+                          key_block_bytes, value_block_bytes, stream, row_step);
         return true;
       }
       return false;
@@ -959,7 +960,7 @@ bool AttentionBlockedSplitK(const float* q, const std::uint8_t* k_cache,
                             hipStream_t stream, float score_scale,
                             std::uint32_t key_block_bytes,
                             std::uint32_t value_block_bytes, float* partials,
-                            std::size_t partials_bytes) {
+                            std::size_t partials_bytes, std::uint32_t row_step) {
   static_assert(kHeadDim == 256 || kHeadDim == 128,
                 "blocked Split-K decode is d=128/256 only");
   const std::uint32_t kMaxHeads = (kHeadDim == 256) ? 16u : 32u;
@@ -1003,12 +1004,13 @@ bool AttentionBlockedSplitK(const float* q, const std::uint8_t* k_cache,
   if (gqa_ok &&
       DispatchGqa<kHeadDim>(q, k_cache, v_cache, partials, start_pos, heads,
                             kv_heads, n_tokens, score_scale, splits, chunk,
-                            key_block_bytes, value_block_bytes, stream)) {
+                            key_block_bytes, value_block_bytes, stream, row_step)) {
     hipLaunchKernelGGL((AttentionBlockedSplitKMergeKernel<kHeadDim>),
                        dim3(heads, n_tokens), dim3(kThreads), 0, stream,
                        partials, out, heads, splits);
     return true;
   }
+  if (row_step != 1) return false;  // only the grouped kernel supports non-causal rows
   hipLaunchKernelGGL((AttentionBlockedSplitKKernel<Codec, kHeadDim>),
                      dim3(heads, n_tokens, splits), dim3(kThreads), 0, stream,
                      q, k_cache, v_cache, partials, start_pos, heads, kv_heads,
@@ -1149,13 +1151,13 @@ template bool AttentionBlockedSplitK<KvCodecQ8, 256>(
     const float*, const std::uint8_t*, const std::uint8_t*, float*,
     std::uint32_t, const std::uint32_t*, std::uint32_t, std::uint32_t,
     std::uint32_t, std::uint32_t, hipStream_t, float, std::uint32_t,
-    std::uint32_t, float*, std::size_t);
+    std::uint32_t, float*, std::size_t, std::uint32_t);
 
 template bool AttentionBlockedSplitK<KvCodecQ8, 128>(
     const float*, const std::uint8_t*, const std::uint8_t*, float*,
     std::uint32_t, const std::uint32_t*, std::uint32_t, std::uint32_t,
     std::uint32_t, std::uint32_t, hipStream_t, float, std::uint32_t,
-    std::uint32_t, float*, std::size_t);
+    std::uint32_t, float*, std::size_t, std::uint32_t);
 
 }  // namespace mbufo::core::compute::blocked_splitk
 #endif  // ENGINE_ENABLE_HIP
