@@ -474,7 +474,7 @@ struct Session::Impl {
           error);
     }
     argmax_scratch = buffers.Alloc<core::compute::gemm::ArgmaxCandidate>(
-        core::compute::gemm::kArgmaxParts, error);
+        core::compute::gemm::kArgmaxParts * kMaxVerify, error);
     argmax_out = buffers.Alloc<std::int32_t>(1, error);
     verify_out = buffers.Alloc<std::int32_t>(kMaxVerify, error);
     host_logits.assign(w.config.vocab_size, 0.0f);
@@ -2224,6 +2224,356 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
     const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     std::fprintf(stderr, "[spec] k=%u accepted=%u propose=%.1f ms verify=%.1f ms commit=%.1f ms\n", k, accepted,
                  ms(tp0, tp1), ms(tp1, tp2), ms(tp2, tp3));
+  }
+  return true;
+}
+
+
+bool Session::VerifyBatch(std::span<VerifyItem> items, std::vector<std::vector<std::int32_t>>& vbest,
+                          std::vector<std::uint32_t>& row_offset, std::string* error_msg) {
+  namespace mb = core::compute::mixed_batch;
+  namespace blocked = core::compute::blocked_kv;
+  const auto fail = [&](const std::string& m) {
+    if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
+    return false;
+  };
+  const auto count = static_cast<std::uint32_t>(items.size());
+  if (count < 2 || count > mb::kMaxMixedBlks || !UnifiedBatchEnabled()) return fail("glimmer VerifyBatch not eligible");
+  Model* model = items[0].session != nullptr ? items[0].session->model_.get() : nullptr;
+  if (model == nullptr) return fail("glimmer VerifyBatch has a null session");
+  row_offset.assign(count, 0);
+  std::uint32_t total = 0;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    Session* s = items[i].session;
+    if (s == nullptr || s->model_.get() != model) return fail("glimmer VerifyBatch sessions must share one model");
+    const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+    if (n == 0 || s->impl_->length + n > s->impl_->capacity || s->impl_->length + n > model->options_.max_context ||
+        !s->impl_->input_rows.empty())
+      return fail("glimmer VerifyBatch item not eligible");
+    for (std::uint32_t j = 0; j < i; ++j)
+      if (items[j].session == s) return fail("glimmer VerifyBatch session repeated");
+    row_offset[i] = total;
+    total += n;
+  }
+  if (total > kMaxVerify) return fail("glimmer VerifyBatch rows exceed 32");
+  std::string scratch_error;
+  if (!model->EnsureMixedScratch(mb::MixedBatchScratchBytes(count), &scratch_error)) return fail(scratch_error);
+  const auto& w = *model->weights_;
+  const auto& c = w.config;
+  const std::uint32_t hidden = c.hidden_size;
+  const std::uint32_t d = c.head_dim;
+  const std::uint32_t qdim = c.num_heads * d;
+  const std::uint32_t kvdim = c.num_kv_heads * d;
+  const bool use_blocked = model->options_.kv_cache_quant == "q8";
+  hipStream_t stream = 0;
+  auto& i0 = *items[0].session->impl_;
+  const auto gemm = [&](const auto& weight, const float* in, float* out, std::uint32_t n_out, std::uint32_t n_in) {
+    GlimmerGemm(weight, in, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes, i0.wdq, i0.wdq_bytes, &i0.predq, out,
+                total, n_out, n_in, stream);
+  };
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto& impl = *items[i].session->impl_;
+    const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+    std::vector<std::int32_t> host_tokens(items[i].tokens.begin(), items[i].tokens.end());
+    (void)hipMemcpyAsync(impl.d_tokens, host_tokens.data(), host_tokens.size() * sizeof(std::int32_t),
+                         hipMemcpyHostToDevice, stream);
+    if (use_blocked) {
+      const std::uint32_t pos = impl.length;
+      (void)hipMemcpyAsync(impl.d_pos, &pos, sizeof(pos), hipMemcpyHostToDevice, stream);
+    }
+    kernels::Embed(w.token_embd.device, w.token_embd.type, impl.d_tokens,
+                   i0.hidden + static_cast<std::size_t>(row_offset[i]) * hidden, n, hidden, stream);
+  }
+  kernels::RmsNormPlain(i0.hidden, i0.hidden, total, hidden, c.rms_eps, stream);
+  mb::MixedBlk blks[mb::kMaxMixedBlks];
+  const float score_scale = 1.0F / std::sqrt(static_cast<float>(d));
+  const bool vdbg = std::getenv("GLIMMER_VB_SYNC") != nullptr;
+  const auto vchk = [&](const char* what, std::uint32_t il) {
+    if (!vdbg || il > 1) return;
+    const hipError_t st = hipDeviceSynchronize();
+    std::fprintf(stderr, "[vb] L%u %s -> %s\n", il, what, hipGetErrorString(st));
+  };
+  vchk("embed", 0);
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    const auto& l = w.layers[il];
+    const bool swa = c.LayerIsSwa(il);
+    const std::uint32_t window = swa ? c.sliding_window : 0;
+    kernels::RmsNorm(i0.hidden, static_cast<const float*>(l.attn_norm.device), i0.normed, total, hidden, c.rms_eps,
+                     stream);
+    vchk("norm", il);
+    {
+      const TensorRef* ws[4] = {&l.wq, &l.wk, &l.wv, &l.gate};
+      float* ys[4] = {i0.qbuf, i0.kbuf, i0.vbuf, i0.gate_attn};
+      if (TryQ8Group(ws, ys, 4, i0.normed, total, hidden, i0.preq_scratch, i0.preq_bytes, stream)) {
+        i0.gate_ready = true;
+      } else {
+        GlimmerGemm(l.wq, i0.normed, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes, i0.wdq, i0.wdq_bytes,
+                    &i0.predq, i0.qbuf, total, qdim, hidden, stream, &i0.x16_state, /*reuse_x16=*/false);
+        GlimmerGemm(l.wk, i0.normed, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes, i0.wdq, i0.wdq_bytes,
+                    &i0.predq, i0.kbuf, total, kvdim, hidden, stream, &i0.x16_state, /*reuse_x16=*/true);
+        GlimmerGemm(l.wv, i0.normed, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes, i0.wdq, i0.wdq_bytes,
+                    &i0.predq, i0.vbuf, total, kvdim, hidden, stream, &i0.x16_state, /*reuse_x16=*/true);
+      }
+    }
+    vchk("qkv", il);
+    kernels::RmsNorm(i0.qbuf, static_cast<const float*>(l.attn_q_norm.device), i0.qbuf, total * c.num_heads, d,
+                     c.rms_eps, stream);
+    kernels::RmsNorm(i0.kbuf, static_cast<const float*>(l.attn_k_norm.device), i0.kbuf, total * c.num_kv_heads, d,
+                     c.rms_eps, stream);
+    for (std::uint32_t i = 0; i < count; ++i) {
+      auto& impl = *items[i].session->impl_;
+      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+      float* qrow = i0.qbuf + static_cast<std::size_t>(row_offset[i]) * qdim;
+      float* krow = i0.kbuf + static_cast<std::size_t>(row_offset[i]) * kvdim;
+      float* vrow = i0.vbuf + static_cast<std::size_t>(row_offset[i]) * kvdim;
+      if (swa) {
+        kernels::Rope(qrow, n, c.num_heads, d, impl.length, c.rope_theta_swa, stream);
+        kernels::Rope(krow, n, c.num_kv_heads, d, impl.length, c.rope_theta_swa, stream);
+      }
+      if (use_blocked) {
+        (void)blocked::QuantizeKvRows(krow, kvdim, d, impl.buffers.kv_bk[il], kvdim, c.num_kv_heads, d, n,
+                                      blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+        (void)blocked::QuantizeKvRows(vrow, kvdim, d, impl.buffers.kv_bv[il], kvdim, c.num_kv_heads, d, n,
+                                      blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+      } else {
+        kernels::StoreKvF16(krow, impl.buffers.kv_k[il], n, kvdim, impl.length, stream);
+        kernels::StoreKvF16(vrow, impl.buffers.kv_v[il], n, kvdim, impl.length, stream);
+      }
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+      Session* s = items[i].session;
+      auto& impl = *s->impl_;
+      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+      mb::MixedBlk& b = blks[i];
+      b.q = i0.qbuf + static_cast<std::size_t>(row_offset[i]) * qdim;
+      b.gate = nullptr;
+      b.out = i0.attn_out + static_cast<std::size_t>(row_offset[i]) * qdim;
+      b.head_dim = d;
+      b.heads = c.num_heads;
+      b.kv_heads = c.num_kv_heads;
+      b.score_scale = score_scale;
+      b.q_stride = 0;
+      b.k_stride = 0;
+      b.v_stride = 0;
+      b.k_head_stride = 0;
+      b.v_head_stride = 0;
+      b.gate_stride = 0;
+      b.out_stride = 0;
+      b.key_block_bytes = 34;
+      b.value_block_bytes = 34;
+      if (!use_blocked) {
+        b.k = impl.buffers.kv_k[il];
+        b.v = impl.buffers.kv_v[il];
+        b.k_codec = mb::MixedKvCodec::kF16;
+        b.v_codec = mb::MixedKvCodec::kF16;
+        b.window = window;
+        b.kv_len = impl.length + n;
+        b.q_pos_base = impl.length;
+        b.n_rows = n;
+      } else {
+        const std::uint8_t* k2 = nullptr;
+        const std::uint8_t* v2 = nullptr;
+        const std::uint32_t* sp = nullptr;
+        std::uint32_t rebased = 0;
+        SwaShiftedKV(*s, il, window, impl.length, stream, k2, v2, sp, rebased);
+        (void)sp;
+        b.k = k2;
+        b.v = v2;
+        b.k_codec = mb::MixedKvCodec::kQ8;
+        b.v_codec = mb::MixedKvCodec::kQ8;
+        b.window = 0;
+        b.kv_len = rebased + n;
+        b.q_pos_base = rebased;
+        b.n_rows = n;
+      }
+    }
+    vchk("kvstore", il);
+    const bool unified_ok = mb::LaunchMixedBatchAttention(blks, count, model->mixed_scratch_, model->mixed_scratch_bytes_, stream);
+    if (vdbg && il < 2) std::fprintf(stderr, "[vb] L%u unified=%d\n", il, unified_ok ? 1 : 0);
+    vchk("attn-unified", il);
+    if (!unified_ok) {
+      for (std::uint32_t i = 0; i < count; ++i) {
+        auto& impl = *items[i].session->impl_;
+        const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+        const std::size_t off = static_cast<std::size_t>(row_offset[i]) * qdim;
+        (void)hipMemcpyAsync(impl.qbuf, i0.qbuf + off, static_cast<std::size_t>(n) * qdim * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream);
+        ForwardLayerAttn(*items[i].session, il, n, impl.length, stream, /*try_unified=*/false);
+        (void)hipMemcpyAsync(i0.attn_out + off, impl.attn_out, static_cast<std::size_t>(n) * qdim * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream);
+      }
+    }
+    vchk("attn", il);
+    ForwardLayerPost(*items[0].session, il, total, i0.length, stream, nullptr);
+    if (std::getenv("GLIMMER_VB_SYNC") != nullptr) {
+      const hipError_t st = hipStreamSynchronize(stream);
+      if (st != hipSuccess) {
+        std::fprintf(stderr, "[verify-batch] layer %u failed: %s\n", il, hipGetErrorString(st));
+        return fail("glimmer VerifyBatch device error");
+      }
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+      TapSink* tap = items[i].tap;
+      if (tap == nullptr || !tap->fn) continue;
+      for (const std::uint32_t tapped : tap->layers) {
+        if (tapped == il) {
+          tap->fn(il, i0.hidden + static_cast<std::size_t>(row_offset[i]) * hidden,
+                  static_cast<std::uint32_t>(items[i].tokens.size()), items[i].session->impl_->length);
+        }
+      }
+    }
+  }
+  vchk("layers-done", 0);
+  kernels::RmsNorm(i0.hidden, static_cast<const float*>(w.output_norm.device), i0.normed, total, hidden, c.rms_eps,
+                   stream);
+  vchk("final-norm", 0);
+  float* rows_out = i0.verify_logits;
+  gemm(w.output, i0.normed, rows_out, c.vocab_size, hidden);
+  vchk("head-gemm", 0);
+  const std::size_t total_logits = static_cast<std::size_t>(total) * c.vocab_size;
+  if (c.logit_scale != 1.0F) kernels::ScaleInplace(rows_out, c.logit_scale, total_logits, stream);
+  kernels::SoftCap(rows_out, c.final_logit_softcapping, total_logits, stream);
+  vchk("softcap", 0);
+  core::compute::gemm::Argmax(i0.verify_logits, i0.argmax_scratch, i0.verify_out, total, c.vocab_size, 0);
+  vchk("argmax", 0);
+  std::vector<std::int32_t> all(total, -1);
+  if (hipMemcpy(all.data(), i0.verify_out, total * sizeof(std::int32_t), hipMemcpyDeviceToHost) != hipSuccess)
+    return fail("glimmer VerifyBatch device error");
+  vbest.assign(count, {});
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+    vbest[i].assign(all.begin() + row_offset[i], all.begin() + row_offset[i] + n);
+  }
+  return true;
+}
+
+bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* error_msg) {
+  const auto fail = [&](const std::string& m) {
+    if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
+    return false;
+  };
+  const auto count = static_cast<std::uint32_t>(items.size());
+  if (count < 2 || count > kMaxVerify) return fail("glimmer SpeculativeStepBatch needs 2..32 lanes");
+  struct Lane {
+    GlimmerDflashDraftBackend* dflash{nullptr};
+    std::vector<std::uint32_t> taps;
+    std::uint32_t hidden{0};
+    std::uint32_t feat_width{0};
+    std::uint32_t L{0};
+    std::int32_t pending{0};
+    std::uint32_t k{0};
+    speculative::DraftProposal proposal;
+    std::vector<std::vector<float>> tap_rows;
+    TapSink sink;
+    std::vector<std::int32_t> vtoks;
+  };
+  std::vector<Lane> lanes(count);
+  const std::uint32_t budget = kMaxVerify / count;
+  if (budget < 1) return fail("glimmer SpeculativeStepBatch has too many lanes");
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto& it = items[i];
+    auto& ln = lanes[i];
+    if (it.session == nullptr || it.draft == nullptr || it.out == nullptr || it.committed.empty())
+      return fail("glimmer SpeculativeStepBatch lane is incomplete");
+    auto& impl = *it.session->impl_;
+    if (impl.length == 0 || it.committed.size() != static_cast<std::size_t>(impl.length) + 1 || impl.round_logprobs)
+      return fail("glimmer SpeculativeStepBatch lane not eligible");
+    ln.dflash = dynamic_cast<GlimmerDflashDraftBackend*>(it.draft);
+    if (ln.dflash == nullptr || !ln.dflash->primed()) return fail("glimmer SpeculativeStepBatch draft not primed");
+    const auto tap_span = ln.dflash->TargetHiddenLayerIds();
+    ln.taps.assign(tap_span.begin(), tap_span.end());
+    if (ln.taps.empty() || impl.tap_layers_ != ln.taps) return fail("draft tap mismatch");
+    ln.hidden = it.session->model_->weights_->config.hidden_size;
+    ln.feat_width = static_cast<std::uint32_t>(ln.taps.size()) * ln.hidden;
+    ln.L = impl.length;
+    ln.pending = it.committed.back();
+    if (ln.L + 1 > impl.capacity) return fail("glimmer context exhausted");
+    ln.k = std::min({it.n_draft, budget - 1, impl.capacity - ln.L - 1, it.max_emit > 0 ? it.max_emit - 1 : 0u});
+    for (std::uint32_t j = 0; j < i; ++j)
+      if (items[j].session == it.session) return fail("glimmer SpeculativeStepBatch session repeated");
+  }
+  // Draft every lane (each keeps its own draft session), then verify all rows jointly.
+  const bool dbg = std::getenv("GLIMMER_VB_SYNC") != nullptr;
+  const auto stage = [&](const char* what, std::uint32_t lane) {
+    if (!dbg) return;
+    const hipError_t st = hipDeviceSynchronize();
+    std::fprintf(stderr, "[sb] %s lane=%u -> %s\n", what, lane, hipGetErrorString(st));
+  };
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto& it = items[i];
+    auto& ln = lanes[i];
+    it.session->impl_->synced_.clear();  // the verify performs KV surgery past L
+    if (ln.k > 0) {
+      std::vector<tokenization::TokenId> advisory;
+      advisory.reserve(it.committed.size());
+      for (const std::int32_t t : it.committed) advisory.push_back(static_cast<tokenization::TokenId>(t));
+      ln.proposal = ln.dflash->ProposeFromPending(advisory, ln.k);
+    }
+    stage("propose", i);
+    ln.k = std::min(static_cast<std::uint32_t>(ln.proposal.tokens.size()), budget - 1);
+    ln.vtoks.reserve(ln.k + 1);
+    ln.vtoks.push_back(ln.pending);
+    for (std::uint32_t t = 0; t < ln.k; ++t) ln.vtoks.push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
+    ln.tap_rows.assign(ln.taps.size(), {});
+    ln.sink.layers = ln.taps;
+    Lane* lp = &ln;
+    ln.sink.fn = [lp](std::uint32_t il, const float* d_rows, std::uint32_t n, std::uint32_t) {
+      for (std::size_t s = 0; s < lp->taps.size(); ++s) {
+        if (lp->taps[s] == il) {
+          lp->tap_rows[s].assign(static_cast<std::size_t>(n) * lp->hidden, 0.0F);
+          (void)hipMemcpy(lp->tap_rows[s].data(), d_rows, static_cast<std::size_t>(n) * lp->hidden * sizeof(float),
+                          hipMemcpyDeviceToHost);
+        }
+      }
+    };
+  }
+  std::vector<VerifyItem> vitems(count);
+  for (std::uint32_t i = 0; i < count; ++i) vitems[i] = {items[i].session, lanes[i].vtoks, &lanes[i].sink};
+  std::vector<std::vector<std::int32_t>> vbest;
+  std::vector<std::uint32_t> row_offset;
+  stage("pre-verify", 99);
+  if (!VerifyBatch(vitems, vbest, row_offset, error_msg)) return false;
+  stage("verify", 99);
+  auto& i0 = *items[0].session->impl_;
+  const std::size_t vocab = i0.host_logits.size();
+  hipStream_t stream = 0;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto& it = items[i];
+    auto& ln = lanes[i];
+    auto& impl = *it.session->impl_;
+    std::uint32_t accepted = 0;
+    while (accepted < ln.k && static_cast<std::int32_t>(ln.proposal.tokens[accepted]) == vbest[i][accepted]) ++accepted;
+    const std::int32_t bonus = vbest[i][accepted];
+    impl.last_round_logprobs.clear();
+    it.out->clear();
+    for (std::uint32_t t = 0; t < accepted; ++t) it.out->push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
+    it.out->push_back(bonus);
+    impl.length = ln.L + accepted + 1;
+    (void)hipMemcpyAsync(impl.logits, i0.verify_logits + static_cast<std::size_t>(row_offset[i] + accepted) * vocab,
+                         vocab * sizeof(float), hipMemcpyDeviceToDevice, stream);
+    (void)hipMemcpyAsync(impl.host_logits.data(), impl.logits, vocab * sizeof(float), hipMemcpyDeviceToHost, stream);
+    (void)hipStreamSynchronize(0);
+    std::vector<std::int32_t> commit_toks;
+    commit_toks.reserve(accepted + 1);
+    commit_toks.push_back(ln.pending);
+    for (std::uint32_t t = 0; t < accepted; ++t) commit_toks.push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
+    std::vector<float> commit_feats;
+    commit_feats.reserve(static_cast<std::size_t>(accepted + 1) * ln.feat_width);
+    for (std::uint32_t j = 0; j <= accepted; ++j)
+      for (std::size_t s = 0; s < ln.taps.size(); ++s) {
+        const float* row = ln.tap_rows[s].data() + static_cast<std::size_t>(j) * ln.hidden;
+        commit_feats.insert(commit_feats.end(), row, row + ln.hidden);
+      }
+    std::vector<tokenization::TokenId> ids(commit_toks.begin(), commit_toks.end());
+    speculative::DraftTargetContext ctx;
+    ctx.prompt_tokens = ids;
+    ctx.prompt_hidden_states = commit_feats;
+    ctx.hidden_size = ln.feat_width;
+    ctx.first_token = ids[0];
+    if (!ln.dflash->AppendTargetContext(ctx, ln.L)) return fail("glimmer draft append failed");
+    std::vector<tokenization::TokenId> matched(ln.proposal.tokens.begin(), ln.proposal.tokens.begin() + accepted);
+    ln.dflash->AcceptFeedback(matched, static_cast<tokenization::TokenId>(bonus));
+    stage("commit", i);
   }
   return true;
 }

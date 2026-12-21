@@ -233,6 +233,21 @@ class Session final {
   [[nodiscard]] bool SpeculativeStep(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
                                      std::uint32_t n_draft, std::vector<std::int32_t>* out,
                                      std::string* error_msg = nullptr, std::uint32_t max_emit = 32);
+  /// One lane of a joint speculative round (see SpeculativeStepBatch).
+  struct SpecBatchItem {
+    Session* session{nullptr};
+    speculative::IDraftBackend* draft{nullptr};
+    std::span<const std::int32_t> committed;  ///< as SpeculativeStep: last element is the pending anchor
+    std::uint32_t n_draft{0};
+    std::uint32_t max_emit{32};
+    std::vector<std::int32_t>* out{nullptr};  ///< receives [accepted drafts..., bonus]
+  };
+  /// SpeculativeStep for 2..N sessions at once: every lane drafts on its own, then ALL lanes' verify rows
+  /// ([anchor, drafts...]) run in ONE layer-synchronous target pass (each weight is read once), then every lane
+  /// commits exactly like SpeculativeStep. Total verify rows are capped at 32, so each lane drafts at most
+  /// 32 / lanes - 1 tokens. Returns false with nothing mutated when a lane is not eligible (no logprobs, primed
+  /// draft, tap setup, capacity) so the caller can run the lanes one by one.
+  [[nodiscard]] static bool SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* error_msg = nullptr);
   /// Enables tapped-layer last-row staging for draft feature capture
   /// (allocates [layers][hidden] device staging; every forward refreshes
   /// the tapped rows). `layers` are zero-based tapped layer outputs and
@@ -272,6 +287,16 @@ class Session final {
   /// weights are read once); RoPE, the KV write and attention stay
   /// per-session. False with nothing mutated when the batch is not eligible.
   [[nodiscard]] static bool DecodeBatchJoint(std::span<BatchItem> items);
+  struct VerifyItem {
+    Session* session{nullptr};
+    std::span<const std::int32_t> tokens;  ///< [anchor, drafts...], forwarded at the session's Length()
+    TapSink* tap{nullptr};
+  };
+  /// Joint multi-row verify: one layer-synchronous pass over every item's rows (weights read once). Per-item argmax
+  /// goes to `vbest[i]`; the logits of item i's rows stay in item 0's verify_logits at `row_offset[i]`. Sessions'
+  /// lengths are NOT advanced.
+  [[nodiscard]] static bool VerifyBatch(std::span<VerifyItem> items, std::vector<std::vector<std::int32_t>>& vbest,
+                                        std::vector<std::uint32_t>& row_offset, std::string* error_msg);
   [[nodiscard]] static bool DecodeBatchImpl(std::span<BatchItem> items,
                                             bool exact,
                                             std::string* error_msg);

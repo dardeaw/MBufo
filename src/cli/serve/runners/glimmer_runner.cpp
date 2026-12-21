@@ -947,6 +947,85 @@ public:
     return result;
   }
 
+  // Joint speculative decode for 2+ resident requests: every lane drafts on its own draft session and ALL lanes' verify
+  // rows run in one target pass (each weight read once). Lanes that have not taken their first token yet do so here (a
+  // sample of the prompt logits, no forward). Returns false, with nothing mutated, when any lane cannot speculate
+  // (sampling, penalties, grammar, logprobs, context end) so the caller falls back to plain batched decode.
+  [[nodiscard]] bool TrySpeculativeBatch(std::span<const TextRunnerDecode> decodes,
+                                         std::vector<TextDecodeStep>& steps) const {
+    const std::size_t n = decodes.size();
+    if (n < 2 || n > 32) return false;
+    for (std::size_t i = 0; i < n; ++i) {
+      auto& glimmer = RequireGlimmerState(decodes[i].state.get());
+      auto& sampler = decodes[i].sampler.get();
+      if (decodes[i].max_tokens == 0 || !glimmer.speculative_enabled() || !glimmer.speculative_primed() ||
+          !sampler.config().can_use_unmodified_argmax() || sampler.ForcedToken().has_value() ||
+          sampler.config().constraint != nullptr || sampler.NeedsConstraintMask() ||
+          sampler.config().logprobs.has_value() || glimmer.position() >= max_context_)
+        return false;
+    }
+    std::vector<GlimmerSession::SpecBatchItem> items;
+    std::vector<std::size_t> lane_of;
+    std::vector<std::vector<std::int32_t>> outs(n);
+    std::vector<std::uint64_t> drafted_before(n, 0), accepted_before(n, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+      auto& glimmer = RequireGlimmerState(decodes[i].state.get());
+      if (!glimmer.speculative_pending()) continue;
+      drafted_before[i] = glimmer.draft().drafted();
+      accepted_before[i] = glimmer.draft().accepted();
+      items.push_back(GlimmerSession::SpecBatchItem{
+          .session = &glimmer.session(),
+          .draft = &glimmer.draft(),
+          .committed = glimmer.committed(),
+          .n_draft = static_cast<std::uint32_t>(max_draft_tokens_),
+          .max_emit = static_cast<std::uint32_t>(std::min<std::size_t>(decodes[i].max_tokens, 32)),
+          .out = &outs[i]});
+      lane_of.push_back(i);
+    }
+    if (items.size() >= 2) {
+      std::string error;
+      if (!GlimmerSession::SpeculativeStepBatch(items, &error)) return false;
+    } else if (items.size() == 1) {
+      // A single speculating lane: its own (wider) round.
+      const std::size_t i = lane_of[0];
+      auto& glimmer = RequireGlimmerState(decodes[i].state.get());
+      std::string error;
+      if (!glimmer.session().SpeculativeStep(glimmer.draft(), glimmer.committed(), max_draft_tokens_, &outs[i], &error,
+                                            items[0].max_emit))
+        throw std::runtime_error("Glimmer speculative decode failed: " + error);
+    }
+    steps.assign(n, TextDecodeStep{});
+    for (std::size_t i = 0; i < n; ++i) {
+      auto& glimmer = RequireGlimmerState(decodes[i].state.get());
+      auto& sampler = decodes[i].sampler.get();
+      auto& result = steps[i];
+      std::vector<std::int32_t>& out = outs[i];
+      if (std::find(lane_of.begin(), lane_of.end(), i) != lane_of.end()) {
+        result.draft_rounds = 1;
+        result.draft_tokens = static_cast<std::size_t>(glimmer.draft().drafted() - drafted_before[i]);
+        result.draft_accepted_tokens = static_cast<std::size_t>(glimmer.draft().accepted() - accepted_before[i]);
+      } else {
+        const auto first_logits = glimmer.session().Logits();
+        out.assign(1, static_cast<std::int32_t>(sampler.Sample(first_logits)));
+      }
+      for (const std::int32_t token : out) {
+        glimmer.committed().push_back(token);
+        if (result.stop) continue;
+        if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
+          result.stop = true;
+          continue;
+        }
+        result.selections.push_back(TextDecodeSelection{.stop = false,
+                                                       .token = static_cast<TextRunnerToken>(token),
+                                                       .piece = DecodeToken(glimmer, token),
+                                                       .logprobs = std::nullopt});
+      }
+      glimmer.set_speculative_pending(true);
+      glimmer.set_position(glimmer.committed().size());
+    }
+    return true;
+  }
+
   // Leaves speculation for every lane of a multi-request decode batch (see
   // DecodeBatch). A lane with a pending speculative token has not forwarded it
   // through the target yet, so its logits are stale: forward those tokens in one
@@ -1010,8 +1089,11 @@ public:
     // request the lanes drop to plain batched decode for the rest of their
     // generation: forward each lane's committed-but-pending token, then share
     // one weight read per step like the non-speculative runner.
-    if (shared_draft_ != nullptr)
+    if (shared_draft_ != nullptr) {
+      std::vector<TextDecodeStep> spec_steps;
+      if (TrySpeculativeBatch(decodes, spec_steps)) return spec_steps;
       DemoteSpeculation(decodes);
+    }
     std::vector<std::int32_t> pending;
     pending.reserve(decodes.size());
     std::vector<std::size_t> active;
