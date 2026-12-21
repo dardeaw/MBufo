@@ -73,7 +73,13 @@ def main():
     mlir_dir = pathlib.Path("build") / f"{op.name}.mlir.d"
     dgen = (mlir_dir / "dispatch_gen.cpp").read_text()
     dgen = dgen.replace('#include "aie/Runtime/TxnEncoding.h"', '#pragma once\n#include "src/core/compute/npu/assets/fused_layer/TxnEncoding.h"', 1)
-    dgen = dgen.replace("std::optional<std::vector<uint32_t>> generate_txn_main_sequence", f"inline std::optional<std::vector<uint32_t>> generate_txn_{stem}", 1)
+    dgen = dgen.replace("std::optional<std::vector<uint32_t>> generate_txn_main_sequence", f"std::optional<std::vector<uint32_t>> generate_txn_{stem}", 1)
+    sig = f"std::optional<std::vector<uint32_t>> generate_txn_{stem}"
+    if f"inline {sig}" not in dgen:
+        dgen = dgen.replace(sig, f"inline {sig}", 1)
+    marker = 'extern "C" AIE_DISPATCH_EXPORT'
+    if marker in dgen:
+        dgen = dgen.split(marker, 1)[0]
     hpp_path = pathlib.Path(__file__).resolve().parent / f"{stem}_txn_gen.hpp"
     hpp_path.write_text(dgen)
     print(f"Exported {stem}.xclbin ({(out_dir / f'{stem}.xclbin').stat().st_size} B) + {hpp_path.name} ({hpp_path.stat().st_size} B) -> {out_dir}")
