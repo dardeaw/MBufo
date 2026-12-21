@@ -1,6 +1,6 @@
 add_library(mbufo_cache STATIC completion.cpp identity.cpp ledger.cpp checkpoint.cpp prefix_index.cpp slot.cpp retention.cpp disk.cpp disk_catalog.cpp streaming.cpp)
 target_include_directories(mbufo_cache PUBLIC ${PROJECT_SOURCE_DIR})
-target_link_libraries(mbufo_cache PUBLIC Threads::Threads)
+target_link_libraries(mbufo_cache PUBLIC Threads::Threads mbufo_platform)
 if (BUILD_TESTING)
   target_compile_options(mbufo_cache PRIVATE -UNDEBUG)
   target_compile_definitions(mbufo_cache PUBLIC MBUFO_CACHE_TESTING)

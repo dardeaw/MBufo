@@ -67,9 +67,10 @@ def violations(root: Path, project_root: Path | None = None) -> list[str]:
 def link_violations(metadata: Path) -> list[str]:
     if not metadata.is_file():
         return [f"{metadata}: cache link metadata is missing"]
-    # Only this reviewed CPU platform dependency may be linked. Arbitrary relay
-    # targets are rejected too, so they cannot hide a transitive model/HIP link.
-    allowed = {"Threads::Threads"}
+    # Only these reviewed CPU platform dependencies may be linked. Arbitrary
+    # relay targets are rejected too, so they cannot hide a transitive
+    # model/HIP link.
+    allowed = {"Threads::Threads", "mbufo_platform"}
     return [f"mbufo_cache: unapproved dependency {library}"
             for line in metadata.read_text().splitlines()
             for library in line.split(";") if library and library not in allowed]
