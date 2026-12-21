@@ -239,6 +239,84 @@ struct KvCodecQ4 {
 };
 
 // ---------------------------------------------------------------------------
+// Shared Hadamard+sign block rotation (used by both GPU blocked_kv.hip.cpp
+// and NPU blocked KV snapshots / fused CPU dequant attention).
+//
+// Forward: y = H32 * D * x per 32-element block, D = fixed sign mask.
+// Inverse: x = D * H32 * y * (1/32). H32 is the unnormalized Sylvester
+// Hadamard (symmetric, self-inverse up to 32). A rotated block is flagged
+// by negating its stored f16 scale: scales are always positive otherwise,
+// so no extra metadata is needed and the flag travels with cache bytes.
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] __host__ __device__ inline float KvRotSign(
+    std::uint32_t i) noexcept {
+  return ((0xA5A5F0F3u >> (i & 31u)) & 1u) != 0u ? -1.0f : 1.0f;
+}
+
+__host__ __device__ inline void KvFwht32(float* v) noexcept {
+#if defined(__HIPCC__)
+#pragma unroll
+#endif
+  for (std::uint32_t len = 1u; len < 32u; len <<= 1u) {
+#if defined(__HIPCC__)
+#pragma unroll
+#endif
+    for (std::uint32_t i = 0u; i < 32u; i += 2u * len) {
+#if defined(__HIPCC__)
+#pragma unroll
+#endif
+      for (std::uint32_t j = 0u; j < len; ++j) {
+        const float u = v[i + j];
+        const float w = v[i + j + len];
+        v[i + j] = u + w;
+        v[i + j + len] = u - w;
+      }
+    }
+  }
+}
+
+/// Forward block rotation: y = H32 * (D * x).
+__host__ __device__ inline void KvForwardRotate32(float* v) noexcept {
+#if defined(__HIPCC__)
+#pragma unroll
+#endif
+  for (std::uint32_t k = 0u; k < 32u; ++k) {
+    v[k] *= KvRotSign(k);
+  }
+  KvFwht32(v);
+}
+
+/// Inverse block rotation: x = (1/32) * D * (H32 * y).
+/// Note: Because H32 is symmetric, the same transform (scaled by 1/32)
+/// applied to a query block Q lets attention dot Q_rot directly against
+/// rotated K blocks without per-token inverse transforms.
+__host__ __device__ inline void KvInverseRotate32(float* v) noexcept {
+  KvFwht32(v);
+#if defined(__HIPCC__)
+#pragma unroll
+#endif
+  for (std::uint32_t k = 0u; k < 32u; ++k) {
+    v[k] *= (1.0f / 32.0f) * KvRotSign(k);
+  }
+}
+
+/// Decide (mode 0 = off, 1 = always, 2 = adaptive peak/RMS > 3.5) and rotate
+/// `v[0..31]` in place. Returns true when rotated (caller negates the stored
+/// f16 scale).
+__host__ __device__ inline bool KvMaybeRotateBlock(float* v, std::uint32_t n,
+                                                   float amax, float sumsq,
+                                                   int mode) noexcept {
+  if (mode == 0 || n != 32u || amax == 0.0f) return false;
+  if (mode == 2) {
+    const float rms = std::sqrt(sumsq / 32.0f);
+    if (!(rms > 0.0f) || amax / rms <= 3.5f) return false;
+  }
+  KvForwardRotate32(v);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Shared per-block helpers. Kernels keep their own loop structure and
 // reduction shape, but every scale, code and nibble below comes from here.
 // ---------------------------------------------------------------------------

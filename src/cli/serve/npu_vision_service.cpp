@@ -1657,9 +1657,24 @@ bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
 
 npu::SnapshotKvFormat ResolveSnapshotKvFormat() {
   const char* env = std::getenv("MBUFO_NPU_KV_CACHE_FORMAT");
-  if (env != nullptr &&
-      (std::strcmp(env, "q8") == 0 || std::strcmp(env, "q8_blocked") == 0)) {
+  if (env == nullptr || *env == '\0') return npu::SnapshotKvFormat::kF32;
+  if (std::strcmp(env, "q8") == 0 || std::strcmp(env, "q8_blocked") == 0) {
     return npu::SnapshotKvFormat::kQ8Blocked;
+  }
+  if (std::strcmp(env, "q8_rot") == 0) {
+    return npu::SnapshotKvFormat::kQ8RotBlocked;
+  }
+  if (std::strcmp(env, "k8v4") == 0) {
+    return npu::SnapshotKvFormat::kK8V4Blocked;
+  }
+  if (std::strcmp(env, "k8v4_rot") == 0) {
+    return npu::SnapshotKvFormat::kK8V4RotBlocked;
+  }
+  if (std::strcmp(env, "q4") == 0 || std::strcmp(env, "q4_blocked") == 0) {
+    return npu::SnapshotKvFormat::kQ4Blocked;
+  }
+  if (std::strcmp(env, "q4_rot") == 0) {
+    return npu::SnapshotKvFormat::kQ4RotBlocked;
   }
   return npu::SnapshotKvFormat::kF32;
 }
@@ -1799,6 +1814,7 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   using Clock = std::chrono::steady_clock;
   const bool is_lfm3 = inst.spec.kind == ModelSpec::Kind::kLfm3Vl;
   const auto kv_fmt = ResolveSnapshotKvFormat();
+  inst.vlm_lm->SetRuntimeKvFormat(kv_fmt);
   const std::string compat_id = MakeSnapshotCompatId(inst, kv_fmt);
   const std::string image_sha = mbufo::crypto::Sha256Hex(image_bytes);
   const ReasoningFamily rfam = ReasoningFamilyForVisionKind(inst.spec.kind);

@@ -3,6 +3,7 @@
 // ContinuationDeclaration validation, and shared sampling + JSON constraint
 // integration (zero HIP / zero NPU hardware required).
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/npu_blocked_kv_attn.hpp"
 #include "src/core/compute/npu/npu_prefix_cache.hpp"
 #include "src/core/compute/npu/npu_snapshot.hpp"
 #include "src/core/engine/continuation_contract.hpp"
@@ -219,11 +221,213 @@ void TestSamplingAndJsonConstraint() {
 
 }  // namespace
 
+void TestRotatedFormatsAndFusedAttn() {
+  using namespace mbufo::core::npu;
+  constexpr std::size_t kLayers = 2;
+  constexpr std::size_t kPos = 128;
+  constexpr std::size_t kKvh = 4;
+  constexpr std::size_t kHd = 128;
+  constexpr std::size_t kKvDim = kKvh * kHd;
+
+  // Synthetic post-RoPE KV with sharp channel outliers (10x spike on lane 3).
+  std::mt19937 rng(7);
+  std::normal_distribution<float> dist(0.0F, 0.5F);
+  std::vector<float> orig_k(kLayers * kPos * kKvDim);
+  std::vector<float> orig_v(kLayers * kPos * kKvDim);
+  for (std::size_t i = 0; i < orig_k.size(); ++i) {
+    orig_k[i] = dist(rng);
+    orig_v[i] = dist(rng);
+    if ((i % 32u) == 3u) {
+      orig_k[i] *= 18.0F;  // peak/RMS >> 3.5 -> triggers adaptive rotation
+      orig_v[i] *= 16.0F;
+    }
+  }
+
+  const SnapshotKvFormat fmts[] = {
+      SnapshotKvFormat::kQ8Blocked,    SnapshotKvFormat::kQ8RotBlocked,
+      SnapshotKvFormat::kK8V4Blocked,  SnapshotKvFormat::kK8V4RotBlocked,
+      SnapshotKvFormat::kQ4Blocked,    SnapshotKvFormat::kQ4RotBlocked,
+  };
+  double ck_q4 = 0.0, ck_q4_rot = 0.0, cv_q4 = 0.0, cv_q4_rot = 0.0;
+  for (auto fmt : fmts) {
+    Qwen3NpuSnapshot snap;
+    snap.compat_id = "rot-test|v1";
+    snap.pos = kPos;
+    snap.layers = kLayers;
+    snap.kv_heads = kKvh;
+    snap.head_dim = kHd;
+    snap.kv_format = fmt;
+    const std::size_t klb = kPos * snap.kv_k_row_bytes();
+    const std::size_t vlb = kPos * snap.kv_v_row_bytes();
+    snap.kv_k.resize(kLayers * klb);
+    snap.kv_v.resize(kLayers * vlb);
+    for (std::size_t l = 0; l < kLayers; ++l) {
+      snap.PackKvLayer(l, orig_k.data() + l * kPos * kKvDim,
+                       orig_v.data() + l * kPos * kKvDim);
+    }
+    Check(snap.valid_layout(), "rotated snapshot valid_layout");
+    const double ratio =
+        static_cast<double>(snap.uncompressed_kv_bytes()) /
+        static_cast<double>(snap.kv_k.size() + snap.kv_v.size());
+    std::vector<float> dec_k(orig_k.size()), dec_v(orig_v.size());
+    for (std::size_t l = 0; l < kLayers; ++l) {
+      snap.UnpackKvLayer(l, dec_k.data() + l * kPos * kKvDim,
+                         dec_v.data() + l * kPos * kKvDim);
+    }
+    const double ck = Cosine(orig_k, dec_k);
+    const double cv = Cosine(orig_v, dec_v);
+    std::fprintf(stderr, "[test] %-10s ratio=%.2fx cos_k=%.6f cos_v=%.6f\n",
+                 SnapshotKvFormatName(fmt), ratio, ck, cv);
+    if (fmt == SnapshotKvFormat::kQ4Blocked) {
+      ck_q4 = ck;
+      cv_q4 = cv;
+    } else if (fmt == SnapshotKvFormat::kQ4RotBlocked) {
+      ck_q4_rot = ck;
+      cv_q4_rot = cv;
+    }
+
+    // Round-trip MNPS v1 serialization
+    auto raw = snap.Serialize();
+    Qwen3NpuSnapshot loaded;
+    std::string err;
+    Check(Qwen3NpuSnapshot::Deserialize(raw, "rot-test|v1", &loaded, &err),
+          "MNPS round-trip for rotated/k8v4/q4 format");
+
+    // Zero-copy BlockedKvCache Export/Import + fused DecodeHeadBlocked parity
+    // vs explicit unpacked FP32 DecodeHeadWindowF32!
+    blocked_attn::BlockedKvCache bkv_cache;
+    bkv_cache.Reset(fmt, kLayers, kKvh, kHd, kPos + 16u);
+    Check(bkv_cache.ImportFromSnapshot(loaded),
+          "BlockedKvCache zero-copy ImportFromSnapshot");
+    Qwen3NpuSnapshot exported;
+    exported.compat_id = "rot-test|v1";
+    exported.pos = kPos;
+    exported.layers = kLayers;
+    exported.kv_heads = kKvh;
+    exported.head_dim = kHd;
+    exported.kv_format = fmt;
+    Check(bkv_cache.ExportToSnapshot(&exported),
+          "BlockedKvCache zero-copy ExportToSnapshot");
+    Check(exported.kv_k == snap.kv_k && exported.kv_v == snap.kv_v,
+          "BlockedKvCache zero-copy export byte-identical");
+
+    std::vector<float> q(kHd), kx(kHd), vx(kHd);
+    for (std::size_t c = 0; c < kHd; ++c) {
+      q[c] = dist(rng);
+      kx[c] = dist(rng);
+      vx[c] = dist(rng);
+    }
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kHd));
+    std::vector<float> sc_buf(kPos + 1u), out_fused(kHd), out_ref(kHd);
+    blocked_attn::DecodeHeadBlocked(
+        fmt, q.data(), bkv_cache.KLayer(0), bkv_cache.k_row_bytes(),
+        bkv_cache.k_head_bytes(), bkv_cache.VLayer(0), bkv_cache.v_row_bytes(),
+        bkv_cache.v_head_bytes(), 0u, kPos, kx.data(), vx.data(), kHd, scale,
+        sc_buf.data(), out_fused.data());
+    blocked_attn::DecodeHeadWindowF32(
+        q.data(), dec_k.data() + kHd, dec_v.data() + kHd, 0u, kPos, kKvDim,
+        kx.data(), vx.data(), kHd, scale, sc_buf.data(), out_ref.data());
+    float max_err = 0.0F;
+    for (std::size_t c = 0; c < kHd; ++c) {
+      max_err = std::max(max_err, std::fabs(out_fused[c] - out_ref[c]));
+    }
+    Check(max_err < 1.0e-4F,
+          "DecodeHeadBlocked matches unpacked FP32 reference (< 1e-4)");
+
+    // PrefillAppendAttnBlocked parity vs PrefillAppendAttnF32
+    std::vector<float> sc_a, sc_b, out_pa(kHd), out_pa_ref(kHd);
+    blocked_attn::PrefillAppendAttnBlocked(
+        fmt, q.data(), bkv_cache.KLayer(0), bkv_cache.k_row_bytes(),
+        bkv_cache.k_head_bytes(), bkv_cache.VLayer(0), bkv_cache.v_row_bytes(),
+        bkv_cache.v_head_bytes(), 16u, kPos, kx.data(), vx.data(), 0u, 0u,
+        nullptr, kKvDim, kHd, scale, &sc_a, out_pa.data());
+    blocked_attn::PrefillAppendAttnF32(
+        q.data(), dec_k.data() + kHd, dec_v.data() + kHd, 16u, kPos, kx.data(),
+        vx.data(), 0u, 0u, nullptr, kKvDim, kHd, scale, &sc_b,
+        out_pa_ref.data());
+    float pa_err = 0.0F;
+    for (std::size_t c = 0; c < kHd; ++c) {
+      pa_err = std::max(pa_err, std::fabs(out_pa[c] - out_pa_ref[c]));
+    }
+    Check(pa_err < 1.0e-4F,
+          "PrefillAppendAttnBlocked matches unpacked FP32 reference (< 1e-4)");
+  }
+  Check(ck_q4_rot > ck_q4 && cv_q4_rot > cv_q4,
+        "Adaptive Hadamard rotation strictly improves Q4 outlier cosine");
+}
+
+void BenchBlockedKvDecodeAttn() {
+  using namespace mbufo::core::npu;
+  for (std::size_t kPos : {std::size_t(4096), std::size_t(16384)}) {
+    constexpr std::size_t kKvh = 4;
+    constexpr std::size_t kHd = 128;
+    constexpr std::size_t kKvDim = kKvh * kHd;
+    const int kIters = kPos <= 4096 ? 200 : 80;
+
+    std::mt19937 rng(123);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    std::vector<float> fk(kPos * kKvDim), fv(kPos * kKvDim);
+    for (std::size_t i = 0; i < fk.size(); ++i) {
+      fk[i] = dist(rng);
+      fv[i] = dist(rng);
+      if ((i % 32u) == 5u) {
+        fk[i] *= 10.0F;
+        fv[i] *= 10.0F;
+      }
+    }
+    std::vector<float> q(kHd), kx(kHd), vx(kHd), out(kHd), sc(kPos + 1u);
+    for (std::size_t c = 0; c < kHd; ++c) {
+      q[c] = dist(rng);
+      kx[c] = dist(rng);
+      vx[c] = dist(rng);
+    }
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kHd));
+    auto now_ms = []() {
+      return std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+    };
+
+    double t0 = now_ms();
+    for (int it = 0; it < kIters; ++it) {
+      blocked_attn::DecodeHeadWindowF32(q.data(), fk.data(), fv.data(), 0u,
+                                        kPos, kKvDim, kx.data(), vx.data(), kHd,
+                                        scale, sc.data(), out.data());
+    }
+    const double f32_us = (now_ms() - t0) * 1000.0 / kIters;
+    std::fprintf(stderr, "[bench] seq=%5zu d=%zu f32        %.1f us/head\n",
+                 kPos, kHd, f32_us);
+
+    for (auto fmt : {SnapshotKvFormat::kQ8Blocked,
+                     SnapshotKvFormat::kQ8RotBlocked,
+                     SnapshotKvFormat::kK8V4RotBlocked,
+                     SnapshotKvFormat::kQ4RotBlocked}) {
+      blocked_attn::BlockedKvCache c;
+      c.Reset(fmt, 1u, kKvh, kHd, kPos + 1u);
+      c.WriteRows(0u, 0u, fk.data(), fv.data(), kPos);
+      c.SetFilled(kPos);
+      t0 = now_ms();
+      for (int it = 0; it < kIters; ++it) {
+        blocked_attn::DecodeHeadBlocked(
+            fmt, q.data(), c.KLayer(0), c.k_row_bytes(), 0u, c.VLayer(0),
+            c.v_row_bytes(), 0u, 0u, kPos, kx.data(), vx.data(), kHd, scale,
+            sc.data(), out.data());
+      }
+      const double us = (now_ms() - t0) * 1000.0 / kIters;
+      std::fprintf(stderr,
+                   "[bench] seq=%5zu d=%zu %-10s %.1f us/head (%.2fx vs f32)\n",
+                   kPos, kHd, SnapshotKvFormatName(fmt), us, f32_us / us);
+    }
+  }
+}
+
 int main() {
   TestQ8KvRoundTrip();
+  TestRotatedFormatsAndFusedAttn();
   TestPrefixCacheLruAndDisk();
   TestContinuationContract();
   TestSamplingAndJsonConstraint();
+  BenchBlockedKvDecodeAttn();
   std::printf("%s (%d failure(s))\n", g_failures == 0 ? "ALL PASS" : "FAILED",
               g_failures);
   return g_failures == 0 ? 0 : 1;

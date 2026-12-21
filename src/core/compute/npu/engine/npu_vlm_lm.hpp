@@ -173,6 +173,10 @@ class VlmLanguageModel {
     return dec_.RestoreSnapshot(snap, error);
   }
 
+  void SetRuntimeKvFormat(SnapshotKvFormat fmt) { dec_.SetRuntimeKvFormat(fmt); }
+  [[nodiscard]] SnapshotKvFormat runtime_kv_format() const noexcept {
+    return dec_.runtime_kv_format();
+  }
   [[nodiscard]] std::size_t vocab() const noexcept { return cfg_.vocab; }
   [[nodiscard]] const Qwen3NpuDecoderConfig& decoder_config() const noexcept {
     return dec_.config();
