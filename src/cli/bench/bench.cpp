@@ -1442,9 +1442,8 @@ int RunQwen38FlashNextBenchmark(
 
 }  // namespace
 
-// Bench model helpers below call HIP-only engines (Flash-Next, Gemma4);
-// they are only reached from the ENGINE_ENABLE_HIP branch of RunBench.
-#if defined(ENGINE_ENABLE_HIP)
+// Pure CPU context/YaRN sizing helpers (tested by bench_cli_test on CPU-only
+// builds as well as HIP builds).
 std::size_t FlashNextBenchContext(const BenchOptions& options) {
   const auto max_or_zero = [](const std::vector<std::size_t>& values) {
     return values.empty() ? std::size_t{0}
@@ -1472,7 +1471,6 @@ bool ResolveFlashNextBenchYarn(
       static_cast<std::uint32_t>(context), native, options.enable_yarn, scaling,
       error);
 }
-#endif  // ENGINE_ENABLE_HIP (FlashNext bench helpers)
 
 void PrintBenchHelp(std::string_view program_name) {
   BenchOptions opt;
