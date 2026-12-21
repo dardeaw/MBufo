@@ -221,7 +221,8 @@ __global__ void GatedConvPrefillKernel(const float* __restrict__ bct,
                                        float* __restrict__ gated,
                                        std::uint32_t n_tokens,
                                        std::uint32_t hidden,
-                                       std::uint32_t kernel) {
+                                       std::uint32_t kernel,
+                                       const float* __restrict__ hist) {
   // One block per token; threads stride over channels (contiguous in all
   // three matrices). Per-element math and order are unchanged.
   const std::uint32_t t = blockIdx.x;
@@ -240,6 +241,10 @@ __global__ void GatedConvPrefillKernel(const float* __restrict__ bct,
       if (src >= 0) {
         const float* srow = bct + static_cast<std::size_t>(src) * 3 * hidden;
         bx = srow[c] * srow[2 * hidden + c];
+      } else if (hist != nullptr) {
+        // Extension span: positions before the span come from the rolling
+        // state (oldest first, kernel-1 rows).
+        bx = hist[static_cast<std::size_t>(src + static_cast<std::int32_t>(kernel - 1)) * hidden + c];
       }
       acc +=
           bx * __half2float(conv_w[static_cast<std::size_t>(j) * hidden + c]);
@@ -254,7 +259,7 @@ __global__ void ConvStateSaveKernel(const float* __restrict__ bct,
                                     float* __restrict__ state,
                                     std::uint32_t n_tokens,
                                     std::uint32_t hidden,
-                                    std::uint32_t kernel) {
+                                    std::uint32_t kernel, bool has_history) {
   const std::uint32_t c = blockIdx.x;
   const std::uint32_t i = threadIdx.x;
   const std::uint32_t keep = kernel - 1;
@@ -266,7 +271,12 @@ __global__ void ConvStateSaveKernel(const float* __restrict__ bct,
   if (src >= 0) {
     const float* srow = bct + static_cast<std::size_t>(src) * 3 * hidden;
     v = srow[c] * srow[2 * hidden + c];
+  } else if (has_history) {
+    // Span shorter than the history window: keep the tail of the old rows
+    // (old row n_tokens+i). Read all before any thread writes.
+    v = state[static_cast<std::size_t>(n_tokens + i) * hidden + c];
   }
+  __syncthreads();
   state[static_cast<std::size_t>(i) * hidden + c] = v;
 }
 
@@ -578,13 +588,17 @@ void KNormRopeStoreFused(float* x, const float* gamma, __half* kv_cache,
 void GatedConvPrefill(const float* bct, const __half* conv_w, float* gated,
                       float* state, std::uint32_t n_tokens,
                       std::uint32_t hidden, std::uint32_t kernel,
-                      hipStream_t stream) {
+                      hipStream_t stream, bool has_history) {
   if (n_tokens == 0) return;
   hipLaunchKernelGGL(GatedConvPrefillKernel, dim3(n_tokens), dim3(256),
-                     0, stream, bct, conv_w, gated, n_tokens, hidden, kernel);
+                     0, stream, bct, conv_w, gated, n_tokens, hidden, kernel,
+                     (has_history && state != nullptr)
+                         ? static_cast<const float*>(state)
+                         : static_cast<const float*>(nullptr));
   if (state != nullptr && kernel > 1) {
     hipLaunchKernelGGL(ConvStateSaveKernel, dim3(hidden), dim3(kernel - 1), 0,
-                       stream, bct, state, n_tokens, hidden, kernel);
+                       stream, bct, state, n_tokens, hidden, kernel,
+                       has_history);
   }
 }
 

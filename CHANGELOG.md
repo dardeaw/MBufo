@@ -5,6 +5,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## Unreleased - Glimmer prefill
 
+- lfm3: prefill of a span that continues an earlier one (prompt-cache boundary, prompts >~2300 tokens) is one pass instead of one token at a time; conv state read in the prefill kernel. 3044-token prompt 8.2 s -> 0.51 s, output identical to the unsplit prompt.
 - serve: PrefillLanesViaPrefill (opt-in PrefillChunks body; per-lane Prefill in one call; MBUFO_NO_LANE_PREFILL=1 off). Wired for gemma4, laguna, inkling, lfm3; parity with the single stream, first-token output identical where checkable.
 - nemochonk (Mistral 5 Nano): PrefillChunks wired (per-lane Prefill in one call); parity with single stream, first-token logprobs identical.
 - gptoss: PrefillChunks (concurrent prompts in one call, per-session arithmetic identical to Extend); 4 concurrent ~1K prompts 2258-2319 vs single 2204-2274 tok/s. New capability flag prefill_chunks_at_frontier (qwen only) gates merging at capture frontiers.

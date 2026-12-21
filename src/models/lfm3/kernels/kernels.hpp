@@ -48,11 +48,13 @@ void KNormRopeStoreFused(float* x, const float* gamma, __half* kv_cache,
 /// Prefill gated depthwise causal conv for one layer over a token span.
 /// `bct` is [tokens, 3*hidden] (B|C|x chunks); writes gated [tokens, hidden]
 /// and the last kernel-1 inputs into `state` ([kernel-1, hidden] F32).
-/// `state` must be zeroed by the caller at sequence start.
+/// `state` must be zeroed by the caller at sequence start. With
+/// `has_history` the span continues an earlier one: positions before it are
+/// read from `state` (the same rows the decode kernel uses).
 void GatedConvPrefill(const float* bct, const __half* conv_w, float* gated,
                       float* state, std::uint32_t n_tokens,
                       std::uint32_t hidden, std::uint32_t kernel,
-                      hipStream_t stream);
+                      hipStream_t stream, bool has_history = false);
 
 /// Single-token decode step of the gated depthwise conv: reads the rolling
 /// state ([kernel-1, hidden]), shifts it by the new `bct` row, writes the

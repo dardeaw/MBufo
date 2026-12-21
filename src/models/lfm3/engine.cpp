@@ -643,7 +643,7 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
         // steps. Extensions are handled by Sync chunking (see Sync).
         (void)st;
         kernels::GatedConvPrefill(bct, conv_w, impl.gated, impl.conv_state[il],
-                                  n, H, c.conv_kernel, stream);
+                                  n, H, c.conv_kernel, stream, start_pos != 0);
       }
       Gemm(l.ssm_out, impl.gated, impl.op_out, n, H, H, impl.x16, stream,
            impl.q8_act, impl.q8_act_capacity, impl.preq, impl.preq_bytes);
@@ -790,15 +790,11 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   // only to the activation-size bound, and one span is bounded by
   // max_context which the buffers already cover.
   bool ok = true;
-  if (extension) {
-    for (std::size_t off = 0; off < span.size() && ok; ++off) {
-      ok = ForwardSpan(d_ids + off, 1,
-                       start_pos + static_cast<std::uint32_t>(off), error_msg);
-    }
-  } else {
-    ok = ForwardSpan(d_ids, static_cast<std::uint32_t>(span.size()), 0,
-                     error_msg);
-  }
+  // An extension runs as ONE span too: the conv prefill kernel reads the
+  // rolling state for positions before the span (was: one token at a time,
+  // decode speed, for every chunk after the first).
+  ok = ForwardSpan(d_ids, static_cast<std::uint32_t>(span.size()), start_pos,
+                   error_msg);
   (void)hipFree(d_ids);
   if (!ok)
     return false;
