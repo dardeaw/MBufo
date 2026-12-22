@@ -3570,6 +3570,8 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
                             paired_gate_type && WidePrefill(n_tokens));
   return ExpertMatrixRows(n_tokens) &&
          (l.ffn_gate_exps.type == GgmlType::kQ4_0 ||
+          l.ffn_gate_exps.type == GgmlType::kQ5_1 ||
+          l.ffn_gate_exps.type == GgmlType::kQ8_0 ||
           l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K ||
           l.ffn_gate_exps.type == GgmlType::kMXFP4 ||
@@ -3687,7 +3689,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // materializing the gate; decode-time batches keep separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
     const WeightType gate_type =
-        l.ffn_gate_exps.type == GgmlType::kQ4_0    ? WeightType::kQ4_0
+        l.ffn_gate_exps.type == GgmlType::kQ8_0    ? WeightType::kQ8_0
+        : l.ffn_gate_exps.type == GgmlType::kQ5_1  ? WeightType::kQ5_1
+        : l.ffn_gate_exps.type == GgmlType::kQ4_0    ? WeightType::kQ4_0
         : l.ffn_gate_exps.type == GgmlType::kQ5_K  ? WeightType::kQ5_K
         : l.ffn_gate_exps.type == GgmlType::kMXFP4 ? WeightType::kMXFP4
         : l.ffn_gate_exps.type == GgmlType::kQ4_0_ROCMFP4_FAST
