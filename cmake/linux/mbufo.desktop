@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MBufo
+Comment=Open the MBufo admin console (start "mbufo serve" first)
+Exec=xdg-open http://127.0.0.1:8080/admin
+Icon=mbufo
+Terminal=false
+Categories=Development;Utility;

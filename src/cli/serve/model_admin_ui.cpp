@@ -9,24 +9,39 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MBufo Router & Multi-Model Control Plane (:8741)</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2214%22%20fill%3D%22%23000%22/%3E%3Cpath%20fill%3D%22%23c6c6c6%22%20d%3D%22M7%2050%20L18%2014%20L28%2014%20L41%2050%20L30.5%2050%20L23%2029%20L17%2050Z%22/%3E%3Cpath%20fill%3D%22%23848484%22%20d%3D%22M57%2050%20L46%2014%20L36%2014%20L23%2050%20L33.5%2050%20L41%2029%20L47%2050Z%22/%3E%3Cpath%20fill%3D%22%23ffffff%22%20d%3D%22M32%2025.08%20L37.18%2039.41%20L33.5%2050%20L30.5%2050%20L26.82%2039.41Z%22/%3E%3C/svg%3E">
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0b0e14;
-      --panel: #131822;
-      --panel-alt: #1a2130;
-      --border: #263044;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #3b82f6;
-      --accent-hover: #2563eb;
-      --green: #10b981;
-      --amber: #f59e0b;
-      --red: #ef4444;
-      --purple: #8b5cf6;
-      --cyan: #06b6d4;
-      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
-      --mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+      --bg: #0a0b0e;
+      --panel: rgba(30, 33, 41, 0.58);
+      --panel-alt: rgba(255, 255, 255, 0.045);
+      --panel-solid: #1a1d24;
+      --inset: rgba(0, 0, 0, 0.30);
+      --hover: rgba(255, 255, 255, 0.09);
+      --border: rgba(255, 255, 255, 0.11);
+      --border-strong: rgba(255, 255, 255, 0.24);
+      --text: #f3f5f8;
+      --text-2: #d8dce3;
+      --muted: #b2b8c3;
+      --link: #9dd6ff;
+      --accent: #e9edf3;
+      --on-accent: #0d0f13;
+      /* Device colors. VRAM bar, legend, dots, card edges, badges and filters all read these. */
+      --gpu: #00c2de;
+      --on-gpu: #03171b;
+      --gpu-text: #72ddf0;
+      --npu: #da1a22; /* AMD red, a shade deeper so white text stays readable */
+      --on-npu: #ffffff;
+      --npu-text: #ff979b;
+      --sys: #565c69;
+      --green: #3ddc97;
+      --green-text: #93f0c7;
+      --warn-text: #ffdf99;
+      --red: #ff5c63;
+      --red-text: #ffa8ac;
+      --font: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, "Open Sans", "Noto Sans", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+      --mono: "JetBrains Mono", "Cascadia Mono", "Fira Code", "DejaVu Sans Mono", Consolas, monospace;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html {
@@ -34,7 +49,12 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       overflow: hidden;
     }
     body {
-      background: var(--bg);
+      background:
+        radial-gradient(1100px 560px at 4% -12%, rgba(0, 194, 222, 0.28), transparent 62%),
+        radial-gradient(950px 540px at 98% -10%, rgba(218, 26, 34, 0.32), transparent 60%),
+        radial-gradient(1000px 640px at 62% 118%, rgba(118, 132, 170, 0.22), transparent 62%),
+        var(--bg);
+      background-attachment: fixed;
       color: var(--text);
       font-family: var(--font);
       font-size: 14px;
@@ -44,61 +64,80 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       overflow: hidden;
       display: flex;
       flex-direction: column;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--link); }
+    code {
+      font-family: var(--mono);
+      font-size: max(12px, 0.93em);
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.09);
+      border-radius: 4px;
+      padding: 1px 5px;
     }
     header {
-      background: var(--panel);
+      background: rgba(14, 16, 21, 0.48);
+      -webkit-backdrop-filter: blur(18px) saturate(150%);
+      backdrop-filter: blur(18px) saturate(150%);
       border-bottom: 1px solid var(--border);
-      padding: 10px 24px;
+      padding: 12px 20px;
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
       flex-shrink: 0;
       z-index: 20;
     }
     .brand {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 16px;
+      min-width: 0;
+      flex: 1 1 480px;
     }
+    /* "Mixed" mark: two different peaks overlap into an M, the overlap in white. */
     .brand-logo {
-      width: 34px;
-      height: 34px;
-      border-radius: 8px;
-      background: linear-gradient(135deg, var(--accent), var(--purple));
+      flex-shrink: 0;
       display: flex;
       align-items: center;
-      justify-content: center;
-      font-weight: 800;
-      font-size: 16px;
-      color: #fff;
-      box-shadow: 0 2px 10px rgba(59,130,246,0.35);
+      height: 36px;
+      padding-right: 16px;
+      border-right: 1px solid var(--border-strong);
+    }
+    .brand-logo svg {
+      width: 44px;
+      height: auto;
     }
     .brand h1 {
-      font-size: 16px;
+      font-size: 17px;
       font-weight: 700;
-      letter-spacing: 0.2px;
+      letter-spacing: 0.1px;
     }
     .brand-sub {
-      font-size: 12px;
+      font-size: 12.5px;
       color: var(--muted);
     }
     .header-actions {
       display: flex;
       align-items: center;
-      gap: 12px;
+      flex-wrap: wrap;
+      gap: 10px;
     }
     .status-pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
+      gap: 7px;
+      padding: 5px 12px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 600;
-      background: rgba(16, 185, 129, 0.12);
-      color: var(--green);
-      border: 1px solid rgba(16, 185, 129, 0.3);
+      background: rgba(61, 220, 151, 0.13);
+      color: var(--green-text);
+      border: 1px solid rgba(61, 220, 151, 0.36);
     }
+    .status-pill.is-starting { background: rgba(255, 209, 102, 0.14); color: var(--warn-text); border-color: rgba(255, 209, 102, 0.40); }
+    .status-pill.is-offline { background: rgba(255, 92, 99, 0.16); color: var(--red-text); border-color: rgba(255, 92, 99, 0.45); }
     .status-dot {
       width: 8px;
       height: 8px;
@@ -106,79 +145,79 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       background: currentColor;
       box-shadow: 0 0 8px currentColor;
     }
+    /* Sections run edge to edge and are split by hairlines, not boxed and spaced apart. */
     .container {
       width: 100%;
-      max-width: 1480px;
-      margin: 0 auto;
-      padding: 12px 24px 0;
       display: flex;
       flex-direction: column;
-      gap: 12px;
       flex: 1 1 0%;
       min-height: 0;
       overflow: hidden;
     }
     .card {
       background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 18px 20px;
     }
     .card-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 14px;
       gap: 12px;
       flex-wrap: wrap;
       flex-shrink: 0;
     }
     .card-title {
-      font-size: 15px;
+      font-size: 16px;
       font-weight: 700;
       display: flex;
       align-items: center;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 10px;
     }
     .badge {
       display: inline-flex;
       align-items: center;
-      padding: 2px 8px;
+      gap: 4px;
+      padding: 1px 9px;
+      min-height: 22px;
       border-radius: 6px;
-      font-size: 11px;
+      font-size: 12px;
       font-weight: 600;
-      font-family: var(--mono);
-      background: var(--panel-alt);
-      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text-2);
       border: 1px solid var(--border);
     }
-    .badge-primary { background: rgba(59,130,246,0.15); color: #60a5fa; border-color: rgba(59,130,246,0.35); }
-    .badge-green { background: rgba(16,185,129,0.15); color: #34d399; border-color: rgba(16,185,129,0.35); }
-    .badge-amber { background: rgba(245,158,11,0.15); color: #fbbf24; border-color: rgba(245,158,11,0.35); }
-    .badge-purple { background: rgba(139,92,246,0.15); color: #a78bfa; border-color: rgba(139,92,246,0.35); }
-    .badge-cyan { background: rgba(6,182,212,0.15); color: #22d3ee; border-color: rgba(6,182,212,0.35); }
-    .badge-red { background: rgba(239,68,68,0.15); color: #f87171; border-color: rgba(239,68,68,0.35); }
+    .badge-primary { background: rgba(255, 255, 255, 0.16); color: #fff; border-color: var(--border-strong); }
+    .badge-gpu { background: var(--gpu); color: var(--on-gpu); border-color: var(--gpu); font-weight: 700; }
+    .badge-npu { background: var(--npu); color: var(--on-npu); border-color: var(--npu); font-weight: 700; }
+    .badge-gpu.is-alt { background: transparent; color: var(--gpu-text); }
+    .badge-npu.is-alt { background: transparent; color: var(--npu-text); }
+    .badge-green { background: rgba(61, 220, 151, 0.14); color: var(--green-text); border-color: rgba(61, 220, 151, 0.38); }
+    .badge-amber { background: rgba(255, 209, 102, 0.14); color: var(--warn-text); border-color: rgba(255, 209, 102, 0.40); }
+    .badge-red { background: rgba(255, 92, 99, 0.15); color: var(--red-text); border-color: rgba(255, 92, 99, 0.42); }
     .cap-pill {
       display: inline-flex;
       align-items: center;
-      gap: 3px;
-      padding: 2px 8px;
+      padding: 1px 9px;
+      min-height: 22px;
       border-radius: 999px;
-      font-size: 10px;
+      font-size: 12px;
       font-weight: 700;
-      font-family: var(--mono);
-      letter-spacing: 0.2px;
+      letter-spacing: 0.4px;
       flex-shrink: 0;
-      border: 1px solid transparent;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text-2);
+      border: 1px solid rgba(255, 255, 255, 0.16);
     }
-    .cap-chat   { background: rgba(59,130,246,0.18); color: #93c5fd; border-color: rgba(59,130,246,0.45); }
-    .cap-decide { background: rgba(99,102,241,0.18); color: #a5b4fc; border-color: rgba(99,102,241,0.45); }
-    .cap-embed  { background: rgba(16,185,129,0.18); color: #34d399; border-color: rgba(16,185,129,0.45); }
-    .cap-rerank { background: rgba(245,158,11,0.18); color: #fbbf24; border-color: rgba(245,158,11,0.45); }
-    .cap-vision { background: rgba(168,85,247,0.20); color: #d8b4fe; border-color: rgba(168,85,247,0.48); }
-    .cap-audio  { background: rgba(236,72,153,0.20); color: #f472b6; border-color: rgba(236,72,153,0.48); }
-    .cap-tools  { background: rgba(14,165,233,0.15); color: #7dd3fc; border-color: rgba(14,165,233,0.38); }
-    .cap-spec   { background: rgba(6,182,212,0.18); color: #22d3ee; border-color: rgba(6,182,212,0.42); }
+    .count-chips {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-2);
+    }
 
     /* LM Studio style Segmented Memory Bar */
     .mem-summary {
@@ -192,10 +231,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
     .mem-bar-outer {
       width: 100%;
-      height: 24px;
-      background: #090c10;
+      height: 30px;
+      background: var(--inset);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 9px;
       overflow: hidden;
       display: flex;
       position: relative;
@@ -203,61 +242,64 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     .mem-seg {
       height: 100%;
       transition: width 0.3s ease;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 11px;
-      font-family: var(--mono);
-      font-weight: 600;
+      display: block;
+      text-align: center;
+      line-height: 28px;
+      text-overflow: ellipsis;
+      padding: 0 4px;
+      font-size: 12px;
+      font-weight: 700;
       color: #fff;
       overflow: hidden;
       white-space: nowrap;
-      border-right: 1px solid rgba(0,0,0,0.4);
+      border-right: 2px solid rgba(8, 9, 12, 0.85);
     }
-    .mem-seg-preview {
-      background: repeating-linear-gradient(
-        45deg,
-        rgba(245, 158, 11, 0.45),
-        rgba(245, 158, 11, 0.45) 8px,
-        rgba(245, 158, 11, 0.2) 8px,
-        rgba(245, 158, 11, 0.2) 16px
-      );
-      border: 1px dashed var(--amber);
-      color: #fde68a;
+    .mem-seg.is-gpu { color: var(--on-gpu); }
+    .mem-seg.is-npu { color: var(--on-npu); }
+    .mem-seg-preview.is-gpu {
+      background: repeating-linear-gradient(45deg, rgba(0, 194, 222, 0.48) 0 8px, rgba(0, 194, 222, 0.20) 8px 16px);
+      border: 1px dashed var(--gpu);
+      color: #fff;
+    }
+    .mem-seg-preview.is-npu {
+      background: repeating-linear-gradient(45deg, rgba(218, 26, 34, 0.75) 0 8px, rgba(218, 26, 34, 0.35) 8px 16px);
+      border: 1px dashed var(--npu-text);
+      color: #fff;
     }
     .mem-legend {
       display: flex;
       flex-wrap: wrap;
-      gap: 14px;
-      margin-top: 8px;
-      font-size: 12px;
-      color: var(--muted);
+      gap: 6px 20px;
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--text-2);
     }
     .mem-legend-item {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
     }
     .mem-swatch {
-      width: 10px;
-      height: 10px;
+      width: 12px;
+      height: 12px;
       border-radius: 3px;
+      flex-shrink: 0;
     }
     .gate-banner {
-      margin-top: 8px;
+      margin-top: 10px;
       padding: 0 12px;
-      border-radius: 8px;
-      font-size: 12px;
+      border-radius: 9px;
+      font-size: 13px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      height: 32px;
-      min-height: 32px;
-      max-height: 32px;
+      height: 34px;
+      min-height: 34px;
+      max-height: 34px;
       white-space: nowrap;
       overflow: hidden;
-      background: rgba(148, 163, 184, 0.06);
+      background: var(--inset);
       border: 1px solid var(--border);
       color: var(--muted);
     }
@@ -272,20 +314,19 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       flex-shrink: 0;
       white-space: nowrap;
       font-family: var(--mono);
+      font-size: 12px;
     }
     .mem-card-sticky {
       flex-shrink: 0;
-      padding: 12px 18px;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+      padding: 12px 20px 14px;
+      border-bottom: 1px solid var(--border-strong);
     }
 
-    /* Main Grid — viewport-docked 2-column layout (no outer double scrollbar) */
+    /* Two panes docked to the window's left, right and bottom edges, one divider between them. */
     .main-grid {
       display: grid;
       grid-template-columns: minmax(0, 46%) minmax(0, 54%);
       grid-template-rows: minmax(0, 1fr);
-      gap: 16px;
-      align-items: stretch;
       width: 100%;
       flex: 1 1 0%;
       min-height: 0;
@@ -295,46 +336,61 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       flex-direction: column;
       min-width: 0;
       min-height: 0;
-      max-width: 100%;
-      width: 100%;
-      height: 100%;
       overflow: hidden;
-      padding: 14px 18px 0;
-      border-bottom: none;
-      border-bottom-left-radius: 0;
-      border-bottom-right-radius: 0;
     }
+    .main-grid > .card + .card { border-left: 1px solid var(--border-strong); }
     .main-grid > .card > .card-header {
-      margin-bottom: 10px;
+      min-height: 52px;
+      padding: 10px 20px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pane-foot {
+      flex-shrink: 0;
+      padding: 9px 20px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    #catalog-roots {
+      flex: 1;
+      min-width: 0;
+      text-align: right;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     /* Active Models */
     .loaded-list {
       display: flex;
       flex-direction: column;
-      gap: 12px;
       flex: 1 1 0%;
       min-height: 0;
       overflow-y: auto;
       overflow-x: hidden;
-      scrollbar-gutter: stable;
-      padding-right: 4px;
-      padding-bottom: 16px;
+      container-type: inline-size;
     }
+    .loaded-list > div:not(.model-card), .catalog-list > div:not(.cat-item) { margin: 16px 20px; }
+    .is-gpu { --dev: var(--gpu); }
+    .is-npu { --dev: var(--npu); }
     .model-card {
       flex-shrink: 0;
       background: var(--panel-alt);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-left: 4px solid var(--dev, var(--border-strong));
+      border-radius: 11px;
       padding: 14px 16px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      transition: border-color 0.2s;
+      gap: 9px;
+      transition: background 0.15s, border-color 0.15s;
     }
-    .model-card.is-default {
-      border-color: rgba(59, 130, 246, 0.55);
-      box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.2);
+    .model-card.is-default { background: rgba(255, 255, 255, 0.075); }
+    /* In the pane a loaded model is a row with a device rail; the cards in Settings stay boxed. */
+    .loaded-list > .model-card {
+      border-width: 0 0 1px 4px;
+      border-radius: 0;
+      padding: 14px 20px 14px 16px;
     }
     .model-top {
       display: flex;
@@ -343,22 +399,42 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       gap: 10px;
       flex-wrap: wrap;
     }
+    .model-top > div:first-child {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      min-width: 0;
+    }
     .model-id {
-      font-size: 15px;
+      font-size: 15.5px;
       font-weight: 700;
       font-family: var(--mono);
       color: #fff;
       display: flex;
       align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
+      gap: 9px;
+      overflow-wrap: anywhere;
     }
+    .dev-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--dev);
+      box-shadow: 0 0 9px var(--dev);
+      flex-shrink: 0;
+    }
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .tag-row > span { white-space: nowrap; }
     .model-path {
-      font-size: 11px;
+      font-size: 12px;
       font-family: var(--mono);
       color: var(--muted);
       word-break: break-all;
-      margin-top: 2px;
     }
     .model-meta {
       display: flex;
@@ -371,120 +447,109 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     .slots-bar {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 6px;
-      flex-wrap: nowrap;
-      white-space: nowrap;
-      overflow: hidden;
-      background: rgba(0,0,0,0.25);
-      padding: 6px 10px;
-      border-radius: 6px;
-      border: 1px solid rgba(255,255,255,0.05);
+      background: var(--inset);
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.06);
     }
     .slot-pill {
       font-family: var(--mono);
-      font-size: 11px;
-      padding: 2px 7px;
+      font-size: 12px;
+      padding: 2px 8px;
       flex: 0 0 auto;
-      min-width: 96px;
+      min-width: 108px;
       text-align: center;
-      border-radius: 4px;
-      background: #1f2937;
-      color: #9ca3af;
-      border: 1px solid #374151;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text-2);
+      border: 1px solid var(--border);
     }
     .slot-pill.busy {
-      background: rgba(16, 185, 129, 0.2);
-      color: #34d399;
-      border-color: rgba(16, 185, 129, 0.5);
+      background: rgba(61, 220, 151, 0.18);
+      color: var(--green-text);
+      border-color: rgba(61, 220, 151, 0.50);
       animation: pulse 1.6s infinite;
     }
     @keyframes pulse {
       0%, 100% { opacity: 1; }
-      50% { opacity: 0.6; }
+      50% { opacity: 0.75; }
     }
     .model-actions {
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
     }
+    .slots-bar.is-slots {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    /* Two across, or four when the pane is wide enough: never three with one left over. */
+    @container (min-width: 850px) {
+      .slots-bar.is-slots { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+    .loaded-list .slots-bar { background: none; border: 0; padding: 0; }
 
     /* Buttons & Inputs */
     button, .btn {
-      background: var(--panel-alt);
+      background: rgba(255, 255, 255, 0.07);
       color: var(--text);
-      border: 1px solid var(--border);
-      padding: 6px 12px;
-      border-radius: 7px;
-      font-size: 12px;
+      border: 1px solid var(--border-strong);
+      padding: 6px 13px;
+      border-radius: 8px;
+      font-family: var(--font);
+      font-size: 13px;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 6px;
-      transition: all 0.15s;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
     }
-    button:hover { background: #242f44; border-color: #3b4b6b; }
+    button:hover { background: rgba(255, 255, 255, 0.15); border-color: rgba(255, 255, 255, 0.42); }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-    .btn-danger { background: rgba(239,68,68,0.12); border-color: rgba(239,68,68,0.35); color: #f87171; }
-    .btn-danger:hover { background: rgba(239,68,68,0.24); }
-    .btn-sm { padding: 4px 9px; font-size: 11px; }
+    button.is-on { background: rgba(255, 255, 255, 0.18); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+    .btn-primary:hover { background: #fff; border-color: #fff; color: var(--on-accent); }
+    /* Red is the NPU color, so destructive actions only turn red on hover. */
+    .btn-danger:hover { background: rgba(255, 92, 99, 0.24); border-color: var(--red); color: #fff; }
+    .btn-sm { padding: 4px 11px; font-size: 12.5px; }
 
-    input[type="text"], input[type="number"], select, textarea {
-      background: #0d1117;
+    input[type="text"], input[type="number"], input[type="password"], select, textarea {
+      background: rgba(0, 0, 0, 0.38);
       color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 7px 10px;
-      font-size: 13px;
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 8px 11px;
+      font-size: 13.5px;
       font-family: var(--font);
       outline: none;
     }
+    select, option, optgroup { background-color: var(--panel-solid); color: var(--text); }
+    input::placeholder, textarea::placeholder { color: #99a0ac; }
     input:focus, select:focus, textarea:focus {
-      border-color: var(--accent);
+      border-color: #fff;
+      box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.13);
     }
+    input[type="checkbox"] { accent-color: var(--accent); }
 
     /* Catalog */
     .catalog-controls {
       display: flex;
-      gap: 8px;
-      margin-bottom: 8px;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 20px 0;
       flex-wrap: wrap;
       flex-shrink: 0;
     }
-    .catalog-controls input { flex: 1; min-width: 180px; }
+    .catalog-controls input { flex: 1; min-width: 220px; }
+    .catalog-controls .cap-tabs { flex: 0 0 auto; }
     .filter-panel {
-      background: #0c1017;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 8px 12px;
-      margin-bottom: 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
+      padding: 10px 20px 12px;
+      border-bottom: 1px solid var(--border);
       flex-shrink: 0;
-    }
-    .filter-row {
-      display: flex;
-      align-items: flex-start;
-      gap: 10px;
-    }
-    .filter-row + .filter-row {
-      padding-top: 9px;
-      border-top: 1px dashed rgba(255, 255, 255, 0.08);
-    }
-    .filter-dim-label {
-      font-size: 10px;
-      font-weight: 700;
-      font-family: var(--mono);
-      text-transform: uppercase;
-      letter-spacing: 0.6px;
-      color: #64748b;
-      min-width: 78px;
-      padding-top: 5px;
-      flex-shrink: 0;
-      user-select: none;
     }
     /* Dimension 1: Capability & Modality Segmented Tabs */
     .cap-tabs {
@@ -494,48 +559,43 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       flex: 1;
     }
     .cap-tab {
-      padding: 5px 11px;
-      border-radius: 7px;
-      font-size: 12px;
+      padding: 4px 11px;
+      border-radius: 8px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
-      background: #151c28;
-      border: 1px solid #263248;
-      color: #cbd5e1;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      color: var(--text-2);
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      transition: all 0.15s ease;
+      gap: 6px;
+      transition: background 0.15s, border-color 0.15s;
     }
-    .cap-tab:hover {
-      border-color: #475569;
-      background: #1e293b;
-      color: #fff;
-    }
+    .cap-tab:hover { border-color: var(--border-strong); background: var(--hover); color: #fff; }
     .cap-tab .cap-cnt {
       font-family: var(--mono);
-      font-size: 10px;
-      padding: 1px 5px;
-      border-radius: 4px;
-      background: rgba(0, 0, 0, 0.35);
-      color: #94a3b8;
+      font-size: 12px;
+      padding: 0 6px;
+      border-radius: 5px;
+      background: rgba(0, 0, 0, 0.36);
+      color: var(--muted);
     }
-    .cap-tab.active[data-cap="ALL"]       { background: rgba(59,130,246,0.22); border-color: #3b82f6; color: #93c5fd; box-shadow: 0 0 12px rgba(59,130,246,0.2); }
-    .cap-tab.active[data-cap="CHAT"]      { background: rgba(59,130,246,0.25); border-color: #3b82f6; color: #bfdbfe; box-shadow: 0 0 12px rgba(59,130,246,0.22); }
-    .cap-tab.active[data-cap="DECIDE"]    { background: rgba(99,102,241,0.25); border-color: #6366f1; color: #c7d2fe; box-shadow: 0 0 12px rgba(99,102,241,0.22); }
-    .cap-tab.active[data-cap="EMBEDDING"] { background: rgba(16,185,129,0.22); border-color: #10b981; color: #6ee7b7; box-shadow: 0 0 12px rgba(16,185,129,0.2); }
-    .cap-tab.active[data-cap="RERANKER"]  { background: rgba(245,158,11,0.22); border-color: #f59e0b; color: #fde68a; box-shadow: 0 0 12px rgba(245,158,11,0.2); }
-    .cap-tab.active[data-cap="VISION"]    { background: rgba(168,85,247,0.25); border-color: #a855f7; color: #e9d5ff; box-shadow: 0 0 12px rgba(168,85,247,0.22); }
-    .cap-tab.active[data-cap="AUDIO"]     { background: rgba(236,72,153,0.25); border-color: #ec4899; color: #fbcfe8; box-shadow: 0 0 12px rgba(236,72,153,0.22); }
-    .cap-tab.active[data-cap="TOOLS"]     { background: rgba(14,165,233,0.22); border-color: #0ea5e9; color: #bae6fd; box-shadow: 0 0 12px rgba(14,165,233,0.2); }
-    /* Device (NPU/GPU) switch pills — same row language as capability pills. */
-    .cap-tab.active[data-dev="ALL"] { background: rgba(59,130,246,0.22); border-color: #3b82f6; color: #93c5fd; box-shadow: 0 0 12px rgba(59,130,246,0.2); }
-    .cap-tab.active[data-dev="GPU"] { background: rgba(59,130,246,0.25); border-color: #3b82f6; color: #bfdbfe; box-shadow: 0 0 12px rgba(59,130,246,0.25); }
-    .cap-tab.active[data-dev="NPU"] { background: rgba(245,158,11,0.25); border-color: #f59e0b; color: #fde68a; box-shadow: 0 0 12px rgba(245,158,11,0.25); }
-    .cap-tab.active .cap-cnt {
-      background: rgba(255, 255, 255, 0.16);
-      color: #fff;
+    .cap-tab.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+    .cap-tab.active .cap-cnt { background: rgba(0, 0, 0, 0.12); color: var(--on-accent); }
+    /* Device (NPU/GPU) switch pills carry the same colors as the VRAM bar. */
+    .cap-tab[data-dev="GPU"]::before, .cap-tab[data-dev="NPU"]::before {
+      content: "";
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
     }
+    .cap-tab[data-dev="GPU"]::before { background: var(--gpu); }
+    .cap-tab[data-dev="NPU"]::before { background: var(--npu); }
+    .cap-tab.active[data-dev="GPU"] { background: var(--gpu); border-color: var(--gpu); color: var(--on-gpu); }
+    .cap-tab.active[data-dev="NPU"] { background: var(--npu); border-color: var(--npu); color: var(--on-npu); }
+    .cap-tab.active[data-dev="NPU"] .cap-cnt { background: rgba(0, 0, 0, 0.28); color: var(--on-npu); }
+    .cap-tab.active[data-dev="GPU"]::before, .cap-tab.active[data-dev="NPU"]::before { display: none; }
 
     /* Dimension 2: Model Family / Directory Compact Monospace Chips */
     .family-pills {
@@ -546,84 +606,59 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
     .family-pill {
       padding: 2px 8px;
-      border-radius: 4px;
-      font-size: 11px;
+      border-radius: 5px;
+      font-size: 12px;
       font-family: var(--mono);
       cursor: pointer;
       background: transparent;
-      border: 1px solid #222c3c;
-      color: #64748b;
-      transition: all 0.12s ease;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      transition: background 0.12s;
     }
-    .family-pill:hover {
-      border-color: #3b4b6b;
-      color: #cbd5e1;
-      background: rgba(255, 255, 255, 0.03);
-    }
-    .family-pill.active {
-      background: #1e293b;
-      border-color: #64748b;
-      color: #f8fafc;
-      font-weight: 600;
-    }
+    .family-pill:hover { border-color: var(--border-strong); color: #fff; background: var(--hover); }
+    .family-pill.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
     .catalog-list {
       display: flex;
       flex-direction: column;
-      gap: 8px;
       flex: 1 1 0%;
       min-height: 0;
       overflow-y: auto;
       overflow-x: hidden;
-      scrollbar-gutter: stable;
-      padding-right: 4px;
-      padding-bottom: 16px;
       width: 100%;
       min-width: 0;
     }
     .cat-item {
-      background: var(--panel-alt);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 14px;
       width: 100%;
       min-width: 0;
       flex-shrink: 0;
-      transition: border-color 0.15s;
+      transition: background 0.15s;
     }
-    .cat-item:hover { border-color: #3b4b6b; }
-    .cat-info { min-width: 0; flex: 1; }
+    .cat-item:hover { background: var(--hover); }
+    .cat-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 6px; }
     .cat-name {
-      font-weight: 600;
-      font-size: 13px;
+      font-weight: 700;
+      font-size: 14.5px;
       color: #fff;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: nowrap;
-      overflow: hidden;
-      white-space: nowrap;
-    }
-    .cat-name > span:first-child {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      min-width: 0;
-    }
-    .cat-name > .badge {
-      flex-shrink: 0;
+      overflow-wrap: anywhere;
+      line-height: 1.35;
     }
     .cat-rel {
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: 12px;
       color: var(--muted);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .cat-actions { display: flex; gap: 6px; flex-shrink: 0; }
+    .cat-item .btn-primary { background: rgba(255, 255, 255, 0.15); border-color: rgba(255, 255, 255, 0.46); color: #fff; }
+    .cat-item .btn-primary:hover { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 
     /* Playground */
     .playground-grid {
@@ -644,18 +679,16 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       border: 1px solid var(--border);
     }
     .field-label {
-      font-size: 11px;
+      font-size: 12.5px;
       font-weight: 600;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.4px;
-      margin-bottom: 4px;
+      color: var(--text-2);
+      margin-bottom: 5px;
       display: block;
     }
     .pg-chat {
       display: flex;
       flex-direction: column;
-      background: #0d1117;
+      background: var(--inset);
       border: 1px solid var(--border);
       border-radius: 10px;
       height: 360px;
@@ -679,8 +712,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
     .msg-user {
       align-self: flex-end;
-      background: rgba(59,130,246,0.2);
-      border: 1px solid rgba(59,130,246,0.4);
+      background: rgba(255, 255, 255, 0.16);
+      border: 1px solid var(--border-strong);
     }
     .msg-assistant {
       align-self: flex-start;
@@ -701,7 +734,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       display: flex;
       gap: 14px;
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: 12px;
       color: var(--muted);
       margin-top: 8px;
       flex-wrap: wrap;
@@ -711,8 +744,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(0,0,0,0.7);
-      backdrop-filter: blur(3px);
+      background: rgba(5, 6, 9, 0.34);
+      -webkit-backdrop-filter: blur(11px);
+      backdrop-filter: blur(11px);
       display: none;
       align-items: center;
       justify-content: center;
@@ -721,18 +755,20 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
     .modal-backdrop.open { display: flex; }
     .modal {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
+      background: rgba(30, 33, 42, 0.74);
+      -webkit-backdrop-filter: blur(26px) saturate(150%);
+      backdrop-filter: blur(26px) saturate(150%);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
       width: 100%;
       max-width: 620px;
       max-height: 92vh;
       overflow-y: auto;
-      padding: 20px;
+      padding: 22px;
       display: flex;
       flex-direction: column;
       gap: 14px;
-      box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 24px 60px rgba(0, 0, 0, 0.60);
     }
     .form-grid {
       display: grid;
@@ -744,17 +780,34 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       display: flex;
       align-items: center;
       gap: 8px;
-      font-size: 13px;
+      font-size: 13.5px;
       cursor: pointer;
+    }
+    .npu-note {
+      background: rgba(218, 26, 34, 0.18);
+      border: 1px solid rgba(255, 92, 99, 0.60);
+      color: #ffd9db;
+      padding: 8px 11px;
+      border-radius: 9px;
+      font-size: 13px;
+    }
+    .warn-note {
+      background: rgba(255, 209, 102, 0.12);
+      border: 1px solid rgba(255, 209, 102, 0.40);
+      color: var(--warn-text);
+      padding: 8px 11px;
+      border-radius: 9px;
+      font-size: 13px;
     }
 
     /* Update & Loading Banners */
     #update-banner { flex-shrink: 0; }
+    .info-banner, .loading-banner {
+      background: rgba(255, 255, 255, 0.08);
+      border-bottom: 1px solid var(--border-strong);
+      padding: 12px 20px;
+    }
     .loading-banner {
-      background: rgba(59, 130, 246, 0.14);
-      border: 1px solid rgba(59, 130, 246, 0.45);
-      border-radius: 10px;
-      padding: 12px 16px;
       display: none;
       align-items: center;
       justify-content: space-between;
@@ -764,8 +817,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     .spinner {
       width: 16px;
       height: 16px;
-      border: 2px solid rgba(96,165,250,0.3);
-      border-top-color: #60a5fa;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      border-top-color: #fff;
       border-radius: 50%;
       animation: spin 0.8s linear infinite;
     }
@@ -781,8 +834,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       flex-wrap: wrap;
       padding: 8px 10px;
       border: 1px solid var(--border);
-      border-radius: 7px;
-      background: #090c10;
+      border-radius: 9px;
+      background: var(--inset);
     }
     .mcp-http-field {
       display: flex;
@@ -790,9 +843,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       gap: 4px;
     }
     .mcp-http-field label {
-      font-size: 11px;
+      font-size: 12px;
       font-weight: 600;
-      color: var(--muted);
+      color: var(--text-2);
     }
     .tab-bar {
       display: flex;
@@ -802,26 +855,22 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       padding-bottom: 10px;
     }
     .tab-btn {
-      padding: 7px 12px;
-      font-size: 12px;
+      padding: 7px 13px;
+      font-size: 13px;
       font-weight: 600;
-      border-radius: 7px;
+      border-radius: 8px;
       border: 1px solid var(--border);
-      background: #0d1117;
-      color: var(--muted);
+      background: var(--inset);
+      color: var(--text-2);
       cursor: pointer;
     }
-    .tab-btn.active {
-      background: rgba(59,130,246,0.18);
-      border-color: rgba(59,130,246,0.55);
-      color: #93c5fd;
-    }
+    .tab-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
     .tab-pane { display: none; flex-direction: column; gap: 12px; }
     .tab-pane.active { display: flex; }
     .settings-section {
-      background: #0d1117;
+      background: var(--inset);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 12px;
       padding: 12px 14px;
       display: flex;
       flex-direction: column;
@@ -829,9 +878,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
     .mcp-row {
       border: 1px solid var(--border);
-      border-radius: 7px;
+      border-radius: 9px;
       padding: 6px 10px;
-      background: #090c10;
+      background: var(--panel-alt);
       display: flex;
       flex-direction: column;
       gap: 4px;
@@ -844,7 +893,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     .mcp-organ-label {
       width: 148px;
       flex-shrink: 0;
-      font-size: 12px;
+      font-size: 13px;
       font-weight: 600;
       white-space: nowrap;
       overflow: hidden;
@@ -856,10 +905,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       font-family: var(--mono);
       font-size: 12px;
       padding: 5px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: #0d1117;
-      color: var(--fg);
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--panel-solid);
+      color: var(--text);
     }
     .mcp-organ-status {
       flex-shrink: 0;
@@ -872,40 +921,35 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       display: inline-block;
       width: 11px;
       height: 11px;
-      border: 2px solid rgba(96,165,250,0.3);
-      border-top-color: #60a5fa;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      border-top-color: #fff;
       border-radius: 50%;
       animation: spin 0.8s linear infinite;
       margin-right: 5px;
       vertical-align: -1px;
     }
     .mcp-warn {
-      font-size: 11px;
+      font-size: 12px;
       padding-left: 158px;
       line-height: 1.35;
     }
     .mcp-param-btn {
-      padding: 3px 8px;
-      font-size: 11px;
-      border-radius: 5px;
-      border: 1px solid var(--border);
-      background: #131822;
+      padding: 3px 9px;
+      font-size: 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: rgba(255, 255, 255, 0.07);
       color: var(--text);
       cursor: pointer;
       white-space: nowrap;
     }
-    .mcp-param-btn:hover { border-color: #60a5fa; }
-    .mcp-param-btn.has-custom {
-      border-color: rgba(59,130,246,0.55);
-      background: rgba(59,130,246,0.12);
-      color: #93c5fd;
-    }
+    .mcp-param-btn.has-custom { background: rgba(255, 255, 255, 0.18); }
     .mcp-params-panel {
       margin-top: 4px;
       padding: 8px 10px;
       border-top: 1px dashed var(--border);
-      background: #0d1117;
-      border-radius: 6px;
+      background: var(--inset);
+      border-radius: 7px;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -916,7 +960,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       justify-content: space-between;
       gap: 8px;
       flex-wrap: wrap;
-      font-size: 11px;
+      font-size: 12px;
     }
     .mcp-params-grid {
       display: grid;
@@ -929,8 +973,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       gap: 3px;
     }
     .mcp-param-field label {
-      font-size: 11px;
-      color: var(--muted);
+      font-size: 12px;
+      color: var(--text-2);
       font-weight: 600;
       display: flex;
       justify-content: space-between;
@@ -942,16 +986,13 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       font-family: var(--mono);
       font-size: 12px;
       padding: 4px 7px;
-      border-radius: 5px;
-      border: 1px solid var(--border);
-      background: #090c10;
-      color: var(--text);
+      border-radius: 6px;
       width: 100%;
     }
     .mcp-param-help {
-      font-size: 10px;
+      font-size: 12px;
       color: var(--muted);
-      line-height: 1.25;
+      line-height: 1.3;
     }
     body.auth-pending header,
     body.auth-pending .container {
@@ -961,33 +1002,34 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       max-height: 300px;
       overflow: auto;
       border: 1px solid var(--border);
-      border-radius: 8px;
-      background: #090c10;
+      border-radius: 9px;
+      background: var(--inset);
     }
     .cache-table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 11px;
+      font-size: 12px;
       font-family: var(--mono);
     }
     .cache-table th, .cache-table td {
-      padding: 7px 8px;
-      border-bottom: 1px solid rgba(255,255,255,0.06);
+      padding: 8px 9px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       text-align: left;
       white-space: nowrap;
     }
     .cache-table th {
       position: sticky;
       top: 0;
-      background: #111827;
-      color: var(--muted);
+      background: var(--panel-solid);
+      color: var(--text-2);
       z-index: 2;
     }
     .auth-overlay {
       position: fixed;
       inset: 0;
-      background: rgba(6, 9, 14, 0.94);
-      backdrop-filter: blur(8px);
+      background: rgba(7, 8, 12, 0.84);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
       display: none;
       align-items: center;
       justify-content: center;
@@ -996,36 +1038,38 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
     .auth-overlay.open { display: flex; }
     .auth-card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 14px;
+      background: rgba(29, 32, 40, 0.90);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
       width: min(420px, 95vw);
       padding: 24px;
       display: flex;
       flex-direction: column;
       gap: 14px;
-      box-shadow: 0 24px 60px rgba(0,0,0,0.75);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.70);
     }
 
     .toast {
       position: fixed;
       bottom: 20px;
       right: 20px;
-      background: #1e293b;
-      border: 1px solid #475569;
+      background: rgba(34, 38, 47, 0.90);
+      -webkit-backdrop-filter: blur(16px);
+      backdrop-filter: blur(16px);
+      border: 1px solid var(--border-strong);
       color: #fff;
-      padding: 10px 16px;
-      border-radius: 8px;
-      font-size: 13px;
+      padding: 11px 16px;
+      border-radius: 10px;
+      font-size: 13.5px;
       z-index: 100;
       display: none;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
     }
 
     /* Subtle dark scrollbars for internal containers */
     .loaded-list, .catalog-list, .modal, #dl-list, #dl-browse-files, #dl-jobs-box, #update-log-tail {
       scrollbar-width: thin;
-      scrollbar-color: #2d3a52 transparent;
+      scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
     }
     .loaded-list::-webkit-scrollbar, .catalog-list::-webkit-scrollbar, .modal::-webkit-scrollbar,
     #dl-list::-webkit-scrollbar, #dl-browse-files::-webkit-scrollbar, #dl-jobs-box::-webkit-scrollbar, #update-log-tail::-webkit-scrollbar {
@@ -1038,12 +1082,12 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
     .loaded-list::-webkit-scrollbar-thumb, .catalog-list::-webkit-scrollbar-thumb, .modal::-webkit-scrollbar-thumb,
     #dl-list::-webkit-scrollbar-thumb, #dl-browse-files::-webkit-scrollbar-thumb, #dl-jobs-box::-webkit-scrollbar-thumb, #update-log-tail::-webkit-scrollbar-thumb {
-      background: #2d3a52;
+      background: rgba(255, 255, 255, 0.20);
       border-radius: 999px;
     }
     .loaded-list::-webkit-scrollbar-thumb:hover, .catalog-list::-webkit-scrollbar-thumb:hover, .modal::-webkit-scrollbar-thumb:hover,
     #dl-list::-webkit-scrollbar-thumb:hover, #dl-browse-files::-webkit-scrollbar-thumb:hover, #dl-jobs-box::-webkit-scrollbar-thumb:hover, #update-log-tail::-webkit-scrollbar-thumb:hover {
-      background: #475569;
+      background: rgba(255, 255, 255, 0.34);
     }
 
     /* Responsive fallback for narrow or ultra-short viewports */
@@ -1060,33 +1104,45 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       .container {
         flex: none;
         overflow: visible;
-        padding: 16px 20px 24px;
       }
       .main-grid {
         grid-template-columns: minmax(0, 1fr);
         grid-template-rows: auto;
         flex: none;
       }
-      .main-grid > .card {
-        height: auto;
-        border-bottom: 1px solid var(--border);
-        border-bottom-left-radius: 12px;
-        border-bottom-right-radius: 12px;
-        padding-bottom: 16px;
+      .main-grid > .card + .card {
+        border-left: 0;
+        border-top: 1px solid var(--border-strong);
       }
       .loaded-list, .catalog-list {
         flex: none;
         max-height: 60vh;
-        padding-bottom: 4px;
+      }
+      /* Wrapped but still a fixed height: growing on hover would move the catalog under the pointer. */
+      .gate-banner {
+        height: 48px;
+        min-height: 48px;
+        max-height: 48px;
+        line-height: 1.35;
+      }
+      .gate-banner > span:first-child {
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        white-space: normal;
       }
     }
-      .dl-sug-row:hover { background: rgba(59,130,246,0.14); }
+    @media (max-width: 720px) {
+      .gate-banner { height: 64px; min-height: 64px; max-height: 64px; }
+      .gate-banner > span:first-child { -webkit-line-clamp: 3; }
+    }
+    .dl-sug-row:hover { background: var(--hover); }
   </style>
 </head>
 <body class="auth-pending">
   <header>
     <div class="brand">
-      <div class="brand-logo">G</div>
+      <div class="brand-logo"><svg viewBox="7 14 50 36" role="img" aria-label="MBufo"><path fill="#c6c6c6" d="M7 50 L18 14 L28 14 L41 50 L30.5 50 L23 29 L17 50Z"/><path fill="#848484" d="M57 50 L46 14 L36 14 L23 50 L33.5 50 L41 29 L47 50Z"/><path fill="#ffffff" d="M32 25.08 L37.18 39.41 L33.5 50 L30.5 50 L26.82 39.41Z"/></svg></div>
       <div>
         <h1>MBufo Multi-Model Router & Control Plane</h1>
         <div class="brand-sub">Unified Port :<span id="brand-port">8741</span> · OpenAI /v1/chat/completions · Anthropic /v1/messages · Dynamic Hot-Load & LRU Eviction</div>
@@ -1103,7 +1159,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
   <div class="container">
     <!-- GitHub Self-Update Banner -->
-    <div id="update-banner" style="display:none;background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.45);border-radius:10px;padding:12px 16px;flex-direction:column;gap:8px;">
+    <div id="update-banner" class="info-banner" style="display:none;flex-direction:column;gap:8px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <span id="update-phase-badge" class="badge badge-amber">UPDATE AVAILABLE</span>
@@ -1115,7 +1171,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           <button class="btn-sm btn-primary" id="btn-apply-update" onclick="applyServerUpdate()">🚀 Update & Restart Server</button>
         </div>
       </div>
-      <pre id="update-log-tail" style="display:none;margin:0;background:#090c10;border:1px solid var(--border);border-radius:6px;padding:8px 10px;font-family:var(--mono);font-size:11px;color:#cbd5e1;max-height:130px;overflow-y:auto;white-space:pre-wrap;"></pre>
+      <pre id="update-log-tail" style="display:none;margin:0;background:var(--inset);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font-family:var(--mono);font-size:12px;color:var(--text-2);max-height:130px;overflow-y:auto;white-space:pre-wrap;"></pre>
     </div>
 
     <!-- Loading In-Progress Banner -->
@@ -1157,13 +1213,11 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         <div class="card-header">
           <div class="card-title">
             <span>Loaded Models & Live Slots</span>
-            <span id="loaded-count" class="badge badge-green">0 loaded</span>
-          </div>
-          <div style="font-size:12px;color:var(--muted);">
-            Requests route by <code style="color:#93c5fd;">"model"</code> field or fallback to Primary
+            <span id="loaded-count" class="count-chips">0 loaded</span>
           </div>
         </div>
         <div id="loaded-list" class="loaded-list"></div>
+        <div class="pane-foot">Requests route by <code>"model"</code> field or fallback to Primary</div>
       </div>
 
       <!-- Right: Local GGUF Catalog -->
@@ -1173,21 +1227,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <span>Model Catalog</span>
             <span id="catalog-count" class="badge">0 GGUFs</span>
           </div>
-          <span id="catalog-roots" style="font-size:11px;font-family:var(--mono);color:var(--muted);"></span>
+          <span id="catalog-roots" style="font-size:12px;font-family:var(--mono);color:var(--muted);"></span>
         </div>
         <div class="catalog-controls">
-          <input type="text" id="cat-search" placeholder="Search model name, quant, capability (e.g. bge, rerank, vision, 27B)..." oninput="renderCatalog()" />
+          <input type="text" id="cat-search" placeholder="Search name, quant, capability…" oninput="renderCatalog()" />
+          <div class="cap-tabs" id="dev-pills" aria-label="Device"></div>
         </div>
         <div class="filter-panel">
-          <div class="filter-row">
-            <div class="filter-dim-label">CAPABILITY</div>
-            <div class="cap-tabs" id="cap-pills"></div>
-          </div>
-          <div class="filter-row">
-            <div class="filter-dim-label">DEVICE</div>
-            <div class="cap-tabs" id="dev-pills"></div>
-          </div>
-
+          <div class="cap-tabs" id="cap-pills" aria-label="Capability"></div>
         </div>
         <div class="catalog-list" id="catalog-list"></div>
       </div>
@@ -1215,7 +1262,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           <label class="field-label">GGUF Path</label>
           <input type="text" id="lm-path" style="width:100%;font-family:var(--mono);font-size:12px;" />
         </div>
-        <div class="form-full" id="lm-sidecar-info" style="display:none;background:#090c10;border:1px solid var(--border);padding:8px 10px;border-radius:8px;font-size:12px;font-family:var(--mono);color:var(--muted);"></div>
+        <div class="form-full" id="lm-sidecar-info" style="display:none;background:var(--inset);border:1px solid var(--border);padding:8px 10px;border-radius:8px;font-size:12px;font-family:var(--mono);color:var(--muted);"></div>
         <div id="lm-ctx-wrap">
           <label class="field-label">Context Length (-c)</label>
           <select id="lm-ctx" style="width:100%;" onchange="onModalCtxChange()">
@@ -1248,8 +1295,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         <div id="lm-device-wrap">
           <label class="field-label">Compute Device</label>
           <select id="lm-device" style="width:100%;" onchange="onModalDeviceChange()" title="Dual-capable models default to NPU; switch between NPU and GPU here.">
-            <option value="npu">&#x26A1; NPU (XDNA2)</option>
-            <option value="gpu" selected>&#x1F3AE; GPU (HIP)</option>
+            <option value="npu">NPU (XDNA2)</option>
+            <option value="gpu" selected>GPU (HIP)</option>
           </select>
         </div>
         <div id="lm-npu-quant-wrap" style="display:none;">
@@ -1260,8 +1307,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <option value="bf16">BF16 (Native)</option>
           </select>
         </div>
-        <div class="form-full" id="lm-npu-note" style="display:none;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.35);color:#fbbf24;padding:8px 10px;border-radius:8px;font-size:12px;">
-          &#x26A1; NPU (XDNA2) executes requests serially via NpuDeviceLock + AdmissionQueue (1 active execution at a time — no GPU Parallel Sessions or KV Cache Quantization).
+        <div class="form-full npu-note" id="lm-npu-note" style="display:none;">
+          NPU (XDNA2) executes requests serially via NpuDeviceLock + AdmissionQueue (1 active execution at a time — no GPU Parallel Sessions or KV Cache Quantization).
         </div>
         <div id="lm-spec-wrap" style="display:none;">
           <label class="field-label">Speculative / MTP Mode</label>
@@ -1277,8 +1324,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           <label class="field-label">Vision mmproj Sidecar Path (Auto-Selected)</label>
           <select id="lm-mmproj" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="updateModalEstimate()"></select>
         </div>
-        <div class="form-full" id="lm-image-wrap" style="display:none;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
-          <div style="font-size:12px;font-weight:600;color:#93c5fd;margin-bottom:8px;">🎨 Image Generation Sidecar Parameters (ROCm HIP / diffusers)</div>
+        <div class="form-full" id="lm-image-wrap" style="display:none;background:var(--inset);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+          <div style="font-size:12px;font-weight:600;color:var(--text);margin-bottom:8px;">🎨 Image Generation Sidecar Parameters (ROCm HIP / diffusers)</div>
           <div class="form-grid">
             <div>
               <label class="field-label">Precision (dtype)</label>
@@ -1329,7 +1376,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           </label>
         </div>
       </div>
-      <div id="lm-reasoning" style="background:#090c10;border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;margin-bottom:10px;">
+      <div id="lm-reasoning" style="background:var(--inset);border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;margin-bottom:10px;">
         <div style="font-weight:700;margin-bottom:6px;">&#129504; Thinking / Reasoning <span id="lm-reason-cap" style="color:var(--muted);font-weight:400;"></span></div>
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;align-items:end;">
           <label style="display:block;">Enabled
@@ -1355,12 +1402,12 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           </label>
         </div>
         <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:8px;align-items:center;">
-          <span id="lm-reason-status" style="color:var(--muted);font-size:11px;"></span>
+          <span id="lm-reason-status" style="color:var(--muted);font-size:12px;"></span>
           <button class="btn-sm btn-primary" onclick="applyReasoning()">Apply (no reload)</button>
         </div>
-        <div style="color:var(--muted);font-size:11px;margin-top:4px;">Reloading the model resets these to the server default. Switching off is refused on always-think families (e.g. inkling).</div>
+        <div style="color:var(--muted);font-size:12px;margin-top:4px;">Reloading the model resets these to the server default. Switching off is refused on always-think families (e.g. inkling).</div>
       </div>
-      <div id="lm-estimate" style="background:#090c10;border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;font-family:var(--mono);"></div>
+      <div id="lm-estimate" style="background:var(--inset);border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;font-family:var(--mono);"></div>
       <div style="display:flex;justify-content:flex-end;gap:10px;">
         <button onclick="closeLoadModal()">Cancel</button>
         <button class="btn-primary" id="lm-submit" onclick="submitLoadModal()">Load Model Now</button>
@@ -1374,7 +1421,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
         <div>
           <h3 style="font-size:16px;">⬇ Download Models from HuggingFace</h3>
-          <div style="font-size:11px;color:var(--muted);margin-top:2px;">Background <code>hf download</code> jobs into MBUFO_MODELS_DIR · disk-space gated · cancelable</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">Background <code>hf download</code> jobs into MBUFO_MODELS_DIR · disk-space gated · cancelable</div>
         </div>
         <button class="btn-sm" onclick="closeDownloadModal()">✕</button>
       </div>
@@ -1417,7 +1464,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
         <div>
           <h3 style="font-size:16px;" id="routes-title">Routes</h3>
-          <div style="font-size:11px;color:var(--muted);margin-top:2px;" id="routes-sub"></div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;" id="routes-sub"></div>
         </div>
         <button class="btn-sm" onclick="closeRoutesModal()">✕</button>
       </div>
@@ -1427,7 +1474,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         <button class="btn-sm" onclick="copyText(document.getElementById('routes-base').value)">📋 Copy</button>
       </div>
       <div id="routes-list" style="display:flex;flex-direction:column;gap:8px;"></div>
-      <div style="font-size:11px;color:var(--muted);">Send the model id shown above in the request's <code>model</code> field. If an API key is configured, add <code>Authorization: Bearer &lt;key&gt;</code>. Edit the Base URL if clients reach this server by another host name or IP.</div>
+      <div style="font-size:12px;color:var(--muted);">Send the model id shown above in the request's <code>model</code> field. If an API key is configured, add <code>Authorization: Bearer &lt;key&gt;</code>. Edit the Base URL if clients reach this server by another host name or IP.</div>
     </div>
   </div>
 
@@ -1436,7 +1483,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
         <div>
           <h3 style="font-size:16px;">Server Settings & Storage Management</h3>
-          <div style="font-size:11px;color:var(--muted);margin-top:2px;">Persistent across reboots via server_config.json · Live Auth & Disk Cache Controls</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">Persistent across reboots via server_config.json · Live Auth & Disk Cache Controls</div>
         </div>
         <button class="btn-sm" onclick="closeSettingsModal()">✕</button>
       </div>
@@ -1455,7 +1502,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
             <div>
               <strong id="set-startup-count" style="font-size:13px;">Startup Auto-Load Models (0)</strong>
-              <div style="font-size:11px;color:var(--muted);margin-top:2px;">Models configured to load automatically on server boot or restart. Pin models using "📌 Auto-Load" on loaded cards or check the option during load.</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">Models configured to load automatically on server boot or restart. Pin models using "📌 Auto-Load" on loaded cards or check the option during load.</div>
             </div>
             <button class="btn-sm" onclick="confirmAndRestartServer()">↻ Restart Server</button>
           </div>
@@ -1468,10 +1515,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         <div class="settings-section">
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:12px;font-family:var(--mono);">
             <div>Running Port: <strong id="set-port-running" style="color:var(--green);">:8741</strong></div>
-            <div>Configured Boot Port: <strong id="set-port-configured" style="color:#60a5fa;">:8741</strong></div>
+            <div>Configured Boot Port: <strong id="set-port-configured" style="color:var(--link);">:8741</strong></div>
             <div style="grid-column:1 / -1;color:var(--muted);">Config File: <span id="set-port-config-path">--</span></div>
           </div>
-          <div id="set-port-restart-note" style="display:none;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);color:#fbbf24;padding:8px 10px;border-radius:8px;font-size:12px;">
+          <div id="set-port-restart-note" class="warn-note" style="display:none;">
             Configured port differs from running port — click Restart Server to bind the new port.
           </div>
           <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
@@ -1482,7 +1529,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <button onclick="savePortSetting(false)">💾 Save Port Only</button>
             <button class="btn-primary" onclick="savePortSetting(true)">🚀 Save Port & Restart Server</button>
           </div>
-          <div id="set-restart-status" style="display:none;background:#090c10;border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;font-family:var(--mono);"></div>
+          <div id="set-restart-status" style="display:none;background:var(--inset);border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;font-family:var(--mono);"></div>
         </div>
       </div>
 
@@ -1519,7 +1566,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <button class="btn-sm" onclick="copyApiKeyInput()">📋 Copy</button>
             <button class="btn-sm btn-danger" onclick="clearApiKeySetting()">Clear Key</button>
           </div>
-          <div id="set-cli-key-note" style="display:none;font-size:11px;color:#fbbf24;">Note: Server was launched with CLI --api-key (also accepted on /v1/*).</div>
+          <div id="set-cli-key-note" style="display:none;font-size:12px;color:var(--warn-text);">Note: Server was launched with CLI --api-key (also accepted on /v1/*).</div>
         </div>
 
         <div style="display:flex;justify-content:flex-end;gap:8px;">
@@ -1531,7 +1578,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       <div class="tab-pane" id="set-tab-cache">
         <div class="settings-section">
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;font-family:var(--mono);">
-            <div>Dir: <strong id="cache-summary-dir" style="color:#93c5fd;">--</strong></div>
+            <div>Dir: <strong id="cache-summary-dir" style="color:var(--text);">--</strong></div>
             <div>Store Mode: <strong id="cache-summary-mode">--</strong></div>
             <div>Entries: <strong id="cache-summary-counts">--</strong></div>
             <div>Managed Usage: <strong id="cache-summary-usage">--</strong></div>
@@ -1575,10 +1622,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <div>
               <strong style="font-size:13px;">MCP Server & Organ Binding (Live)</strong>
-              <span style="font-size:11px;color:var(--muted);margin-left:8px;">Organ slots are non-persistent · Enable toggle persists in server_config.json</span>
+              <span style="font-size:12px;color:var(--muted);margin-left:8px;">Organ slots are non-persistent · Enable toggle persists in server_config.json</span>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <label class="checkbox-row" style="margin:0;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:#0d1117;cursor:pointer;">
+              <label class="checkbox-row" style="margin:0;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:var(--inset);cursor:pointer;">
                 <input type="checkbox" id="set-mcp-enabled" onchange="toggleMcpEnabled(this.checked)" />
                 <span style="font-size:12px;font-weight:600;">Enable MCP Server</span>
               </label>
@@ -1590,7 +1637,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <div class="mcp-http-field" style="flex:1.4;min-width:260px;">
               <label for="set-mcp-url">MCP Server URL <span style="font-weight:400;">(Read-only · Streamable HTTP)</span></label>
               <div style="display:flex;gap:6px;">
-                <input type="text" id="set-mcp-url" readonly style="flex:1;font-family:var(--mono);font-size:12px;color:#93c5fd;background:#0d1117;cursor:default;" />
+                <input type="text" id="set-mcp-url" readonly style="flex:1;font-family:var(--mono);font-size:12px;color:var(--text);background:var(--inset);cursor:default;" />
                 <button type="button" class="btn-sm" onclick="copyMcpUrl()" title="Copy MCP URL">📋 Copy</button>
               </div>
             </div>
@@ -2009,17 +2056,17 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             ? '<span class="badge badge-green">DONE</span>'
             : `<span class="badge">${escHtml(j.status || '?')}</span>`;
         const bar = j.expected_bytes > 0
-          ? `<div style="height:6px;background:#1e293b;border-radius:3px;margin-top:4px;"><div style="height:6px;width:${pct.toFixed(1)}%;background:${j.status === 'running' ? 'var(--accent)' : 'var(--green)'};border-radius:3px;"></div></div>`
+          ? `<div style="height:6px;background:var(--inset);border-radius:3px;margin-top:4px;"><div style="height:6px;width:${pct.toFixed(1)}%;background:${j.status === 'running' ? 'var(--accent)' : 'var(--green)'};border-radius:3px;"></div></div>`
           : '';
         const cancelBtn = j.status === 'running'
           ? `<button class="btn-sm btn-danger" onclick="cancelDownload('${escHtml(j.id)}')">⏹ Cancel</button>`
           : '';
         const log = j.log_tail
-          ? `<pre style="margin:6px 0 0;background:#090c10;border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:11px;color:#94a3b8;max-height:90px;overflow-y:auto;white-space:pre-wrap;">${escHtml(j.log_tail)}</pre>`
+          ? `<pre style="margin:6px 0 0;background:var(--inset);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;color:var(--muted);max-height:90px;overflow-y:auto;white-space:pre-wrap;">${escHtml(j.log_tail)}</pre>`
           : '';
         return `<div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;">
-            <span style="font-family:var(--mono);color:#93c5fd;">${escHtml(j.repo)}</span>
+            <span style="font-family:var(--mono);color:var(--text);">${escHtml(j.repo)}</span>
             <span class="badge">→ ${escHtml(j.target_subdir || '')}</span>
             ${statusBadge}
             <span style="font-family:var(--mono);color:var(--muted);">${fmtBytes(j.downloaded_bytes)}${j.expected_bytes > 0 ? ' / ' + fmtBytes(j.expected_bytes) : ''}</span>
@@ -2028,14 +2075,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             ${cancelBtn}
           </div>
           ${bar}
-          ${j.error ? `<div style="margin-top:4px;font-size:11px;color:var(--red);">${escHtml(j.error)}</div>` : ''}
+          ${j.error ? `<div style="margin-top:4px;font-size:12px;color:var(--red);">${escHtml(j.error)}</div>` : ''}
           ${log}
         </div>`;
       }).join('');
     }
 
-    const GPU_COLOR = '#3b82f6';
-    const NPU_COLOR = '#f59e0b';
+    const GPU_COLOR = 'var(--gpu)';
+    const NPU_COLOR = 'var(--npu)';
 
     function backendOf(m) {
       const b = (m && m.backend ? String(m.backend) : 'gpu').toLowerCase();
@@ -2044,8 +2091,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
     function renderBackendBadge(m) {
       const be = backendOf(m);
-      if (be === 'NPU') return `<span class="badge badge-amber" title="Runs on the XDNA2 NPU (own engine process, or flm for D3)">⚡ NPU</span>`;
-      return `<span class="badge badge-primary" title="Runs on GPU (HIP in-process)">🎮 GPU</span>`;
+      if (be === 'NPU') return `<span class="badge badge-npu" title="Runs on the XDNA2 NPU (own engine process, or flm for D3)">NPU</span>`;
+      return `<span class="badge badge-gpu" title="Runs on GPU (HIP in-process)">GPU</span>`;
     }
 
     function supportsDevice(m, dev) {
@@ -2063,8 +2110,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       });
       const defs = [
         { key: 'ALL', label: 'All Devices' },
-        { key: 'GPU', label: '🎮 GPU' },
-        { key: 'NPU', label: '⚡ NPU' }
+        { key: 'GPU', label: 'GPU' },
+        { key: 'NPU', label: 'NPU' }
       ];
       devContainer.innerHTML = '';
       defs.forEach(dd => {
@@ -2086,16 +2133,16 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     function renderCapabilityBadges(caps) {
       const list = Array.isArray(caps) ? caps : [];
       return list.map(c => {
-        if (c === 'CHAT')      return `<span class="cap-pill cap-chat" title="Chat / Reasoning LLM (/v1/chat/completions)">💬 CHAT</span>`;
-        if (c === 'DECIDE')    return `<span class="cap-pill cap-decide" title="D3 Fast Decision Engine (/v1/systemone)">⚡ DECIDE</span>`;
-        if (c === 'EMBEDDING') return `<span class="cap-pill cap-embed" title="Vector Embeddings (/v1/embeddings)">🧬 EMBEDDING</span>`;
-        if (c === 'RERANKER')  return `<span class="cap-pill cap-rerank" title="Cross-Encoder / Relevance Reranker (/v1/reranking)">🎯 RERANKER</span>`;
-        if (c === 'VISION')    return `<span class="cap-pill cap-vision" title="Multimodal Vision (Image Input)">👁 VISION</span>`;
-        if (c === 'IMAGE')     return `<span class="cap-pill cap-vision" title="Image Generation">🎨 IMAGE</span>`;
-        if (c === 'AUDIO' || c === 'SPEECH') return `<span class="cap-pill cap-audio" title="Multimodal Audio">🎧 AUDIO</span>`;
-        if (c === 'TOOLS')     return `<span class="cap-pill cap-tools" title="Function & Tool Calling">🛠 TOOLS</span>`;
+        if (c === 'CHAT')      return `<span class="cap-pill cap-chat" title="Chat / Reasoning LLM (/v1/chat/completions)">CHAT</span>`;
+        if (c === 'DECIDE')    return `<span class="cap-pill cap-decide" title="D3 Fast Decision Engine (/v1/systemone)">DECIDE</span>`;
+        if (c === 'EMBEDDING') return `<span class="cap-pill cap-embed" title="Vector Embeddings (/v1/embeddings)">EMBEDDING</span>`;
+        if (c === 'RERANKER')  return `<span class="cap-pill cap-rerank" title="Cross-Encoder / Relevance Reranker (/v1/reranking)">RERANKER</span>`;
+        if (c === 'VISION')    return `<span class="cap-pill cap-vision" title="Multimodal Vision (Image Input)">VISION</span>`;
+        if (c === 'IMAGE')     return `<span class="cap-pill cap-vision" title="Image Generation">IMAGE</span>`;
+        if (c === 'AUDIO' || c === 'SPEECH') return `<span class="cap-pill cap-audio" title="Multimodal Audio">AUDIO</span>`;
+        if (c === 'TOOLS')     return `<span class="cap-pill cap-tools" title="Function & Tool Calling">TOOLS</span>`;
         if (c === 'MTP' || c === 'DFLASH2' || c === 'DSPARK')
-          return `<span class="cap-pill cap-spec" title="Speculative Decoding (${c})">⚡ ${c}</span>`;
+          return `<span class="cap-pill cap-spec" title="Speculative Decoding (${c})">${c}</span>`;
         return `<span class="cap-pill">${c}</span>`;
       }).join('');
     }
@@ -2103,7 +2150,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     function showToast(msg, isError = false) {
       const t = document.getElementById('toast');
       t.textContent = msg;
-      t.style.borderColor = isError ? 'var(--red)' : '#475569';
+      t.style.borderColor = isError ? 'var(--red)' : 'var(--border-strong)';
       t.style.display = 'block';
       clearTimeout(window._toastTimer);
       window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 4200);
@@ -2128,19 +2175,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
     function setConnStatus(mode, text) {
       const pill = document.getElementById('conn-pill');
-      if (mode === 'online') {
-        pill.style.color = 'var(--green)';
-        pill.style.background = 'rgba(16, 185, 129, 0.12)';
-        pill.style.borderColor = 'rgba(16, 185, 129, 0.3)';
-      } else if (mode === 'starting') {
-        pill.style.color = 'var(--amber)';
-        pill.style.background = 'rgba(245, 158, 11, 0.14)';
-        pill.style.borderColor = 'rgba(245, 158, 11, 0.38)';
-      } else {
-        pill.style.color = 'var(--red)';
-        pill.style.background = 'rgba(239, 68, 68, 0.15)';
-        pill.style.borderColor = 'rgba(239, 68, 68, 0.42)';
-      }
+      pill.className = 'status-pill is-' + mode;
       pill.innerHTML = `<span class="status-dot"></span> ${text}`;
     }
 
@@ -2201,7 +2236,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         document.getElementById('mem-legend').innerHTML = '';
         document.getElementById('loaded-count').textContent = '0 loaded (offline)';
         document.getElementById('loaded-list').innerHTML =
-          `<div style="padding:24px;text-align:center;color:var(--red);border:1px dashed rgba(239,68,68,0.4);border-radius:8px;">mbufo.service (:8741) is offline. Stale model cards cleared.</div>`;
+          `<div style="padding:24px;text-align:center;color:var(--red);border:1px dashed var(--red);border-radius:8px;">mbufo.service (:8741) is offline. Stale model cards cleared.</div>`;
         return false;
       }
     }
@@ -2333,7 +2368,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const color = be === 'NPU' ? NPU_COLOR : GPU_COLOR;
 
         const seg = document.createElement('div');
-        seg.className = 'mem-seg';
+        seg.className = 'mem-seg ' + (be === 'NPU' ? 'is-npu' : 'is-gpu');
         seg.style.width = pct + '%';
         seg.style.background = color;
         seg.title = be + ' · ' + m.id + ': ~' + fmtGiB(est);
@@ -2362,14 +2397,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const seg = document.createElement('div');
         seg.className = 'mem-seg';
         seg.style.width = pct + '%';
-        seg.style.background = '#334155';
+        seg.style.background = 'var(--sys)';
         seg.title = 'OS / KV Buffers / Other: ' + fmtGiB(otherSystemMib);
         if (pct > 7) seg.textContent = 'System & KV (' + fmtGiB(otherSystemMib) + ')';
         bar.appendChild(seg);
 
         const item = document.createElement('div');
         item.className = 'mem-legend-item';
-        item.innerHTML = `<span class="mem-swatch" style="background:#334155"></span><span>System & KV Pools (${fmtGiB(otherSystemMib)})</span>`;
+        item.innerHTML = `<span class="mem-swatch" style="background:var(--sys)"></span><span>System & KV Pools (${fmtGiB(otherSystemMib)})</span>`;
         legend.appendChild(item);
       }
 
@@ -2380,7 +2415,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const pct = Math.min((availMib / scaleDenom) * 100, (needMib / scaleDenom) * 100);
         if (pct > 0.5) {
           const seg = document.createElement('div');
-          seg.className = 'mem-seg mem-seg-preview';
+          seg.className = 'mem-seg mem-seg-preview ' + (previewModel.dev === 'npu' ? 'is-npu' : 'is-gpu');
           seg.style.width = pct + '%';
           seg.textContent = '+' + fmtGiB(needMib);
           bar.appendChild(seg);
@@ -2388,29 +2423,29 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         if (needMib <= safeAvail) {
           const msg = `✓ ${previewModel.name} (~${fmtGiB(needMib)}) fits alongside currently loaded models without eviction!`;
           gateBanner.title = msg;
-          gateBanner.style.borderColor = 'rgba(16,185,129,0.4)';
-          gateBanner.style.background = 'rgba(16,185,129,0.1)';
-          gateBanner.style.color = '#6ee7b7';
+          gateBanner.style.borderColor = 'rgba(61,220,151,0.45)';
+          gateBanner.style.background = 'rgba(61,220,151,0.12)';
+          gateBanner.style.color = 'var(--green-text)';
           gateBanner.innerHTML = `<span>✓ <strong>${previewModel.name}</strong> (~${fmtGiB(needMib)}) fits alongside currently loaded models without eviction!</span><span>Free after load: ~${fmtGiB(safeAvail - needMib)}</span>`;
         } else {
           const msg = `⚠ ${previewModel.name} needs ~${fmtGiB(needMib)} (Safe free: ${fmtGiB(safeAvail)}). Loading will trigger LRU eviction of idle models if allow_evict=true.`;
           gateBanner.title = msg;
-          gateBanner.style.borderColor = 'rgba(245,158,11,0.45)';
-          gateBanner.style.background = 'rgba(245,158,11,0.12)';
-          gateBanner.style.color = '#fcd34d';
+          gateBanner.style.borderColor = 'rgba(255,209,102,0.45)';
+          gateBanner.style.background = 'rgba(255,209,102,0.12)';
+          gateBanner.style.color = 'var(--warn-text)';
           gateBanner.innerHTML = `<span>⚠ <strong>${previewModel.name}</strong> needs ~${fmtGiB(needMib)} (Safe free: ${fmtGiB(safeAvail)}). Loading will trigger LRU eviction of idle models if allow_evict=true.</span><span>Shortfall: ~${fmtGiB(needMib - safeAvail)}</span>`;
         }
       } else {
         gateBanner.title = '';
         gateBanner.style.borderColor = 'var(--border)';
-        gateBanner.style.background = 'rgba(148, 163, 184, 0.06)';
+        gateBanner.style.background = 'var(--inset)';
         gateBanner.style.color = 'var(--muted)';
         gateBanner.innerHTML = `<span>Hover over any model in the Catalog to preview memory fit & LRU eviction impact</span><span>Safe Free Pool: ${fmtGiB(safeAvail)}</span>`;
       }
 
       const freeItem = document.createElement('div');
       freeItem.className = 'mem-legend-item';
-      freeItem.innerHTML = `<span class="mem-swatch" style="background:#090c10;border:1px solid #475569"></span><span>Free Available (${fmtGiB(availMib)})</span>`;
+      freeItem.innerHTML = `<span class="mem-swatch" style="background:var(--inset);border:1px solid var(--border-strong)"></span><span>Free Available (${fmtGiB(availMib)})</span>`;
       legend.appendChild(freeItem);
     }
 
@@ -2487,8 +2522,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const models = allModels;
       const nGpu = allModels.filter(m => backendOf(m) === 'GPU').length;
       const nNpu = allModels.filter(m => backendOf(m) === 'NPU').length;
-      document.getElementById('loaded-count').textContent =
-        allModels.length + ' loaded (🎮 ' + nGpu + ' GPU · ⚡ ' + nNpu + ' NPU)';
+      document.getElementById('loaded-count').innerHTML =
+        `<span>${allModels.length} loaded</span><span class="badge badge-gpu">${nGpu} GPU</span><span class="badge badge-npu">${nNpu} NPU</span>`;
 
       if (models.length === 0) {
         container.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);">No models currently loaded. Choose one from the Catalog to load.</div>`;
@@ -2500,18 +2535,17 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const card = document.createElement('div');
         const be = backendOf(m);
         const isPinned = !!findStartupEntry(m);
-        card.className = 'model-card' + (m.is_default ? ' is-default' : '');
-        card.style.borderLeft = '3px solid ' + (be === 'NPU' ? NPU_COLOR : GPU_COLOR);
+        card.className = 'model-card ' + (be === 'NPU' ? 'is-npu' : 'is-gpu') + (m.is_default ? ' is-default' : '');
 
-        const badges = [];
-        badges.push(renderBackendBadge(m));
-        if (m.is_default) badges.push(`<span class="badge badge-primary">★ PRIMARY DEFAULT</span>`);
-        else if (m.lru_rank > 0 && !m.sidecar) badges.push(`<span class="badge">LRU #${m.lru_rank}</span>`);
-        if (isPinned) badges.push(`<span class="badge badge-amber" title="Loads automatically on server boot or restart">📌 AUTO-LOAD</span>`);
-        if (m.ready && !m.sidecar) badges.push(`<span class="badge badge-green">READY</span>`);
-        badges.push(renderCapabilityBadges(m.capabilities || []));
-        if (!m.sidecar) badges.push(`<span class="badge">CTX: ${(m.context_length / 1024).toFixed(0)}K</span>`);
-        badges.push(`<span class="badge">~${fmtGiB(m.estimated_resident_mib || m.file_size_mib)}</span>`);
+        const stateTags = [renderBackendBadge(m)];
+        if (m.ready && !m.sidecar) stateTags.push(`<span class="badge badge-green">READY</span>`);
+        if (m.is_default) stateTags.push(`<span class="badge badge-primary">★ PRIMARY DEFAULT</span>`);
+        else if (m.lru_rank > 0 && !m.sidecar) stateTags.push(`<span class="badge">LRU #${m.lru_rank}</span>`);
+        if (isPinned) stateTags.push(`<span class="badge" title="Loads automatically on server boot or restart">📌 AUTO-LOAD</span>`);
+
+        const specTags = [renderCapabilityBadges(m.capabilities || [])];
+        if (!m.sidecar) specTags.push(`<span class="badge">CTX: ${(m.context_length / 1024).toFixed(0)}K</span>`);
+        specTags.push(`<span class="badge">~${fmtGiB(m.estimated_resident_mib || m.file_size_mib)}</span>`);
 
         const slotsHtml = (m.sessions || []).map(s => {
           const cls = s.busy ? 'slot-pill busy' : 'slot-pill';
@@ -2520,17 +2554,12 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         }).join('');
 
         card.innerHTML = `
-          <div class="model-top">
-            <div>
-              <div class="model-id">
-                <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${be === 'NPU' ? NPU_COLOR : GPU_COLOR}"></span>
-                <span>${m.id}</span>
-                ${badges.join('')}
-              </div>
-              <div class="model-path">${m.model_path}</div>
-            </div>
+          <div class="model-id"><span class="dev-dot"></span><span>${m.id}</span></div>
+          <div class="tag-row">${stateTags.join('')}</div>
+          <div class="tag-row">${specTags.join('')}</div>
+          <div class="model-path">${m.model_path}</div>
           <div class="model-actions">
-            <button class="btn-sm ${isPinned ? 'badge-amber' : ''}" onclick="toggleLoadedAutoLoad(decodeURIComponent('${encodeURIComponent(m.id)}'), ${isPinned ? 'false' : 'true'})" title="${isPinned ? 'Remove from startup auto-load list' : 'Add to startup auto-load list'}">${isPinned ? '📌 Unpin' : '📌 Auto-Load'}</button>
+            <button class="btn-sm ${isPinned ? 'is-on' : ''}" onclick="toggleLoadedAutoLoad(decodeURIComponent('${encodeURIComponent(m.id)}'), ${isPinned ? 'false' : 'true'})" title="${isPinned ? 'Remove from startup auto-load list' : 'Add to startup auto-load list'}">${isPinned ? '📌 Unpin' : '📌 Auto-Load'}</button>
             <button class="btn-sm" onclick="openRoutesModal(decodeURIComponent('${encodeURIComponent(m.id)}'), ${m.sidecar ? 'true' : 'false'})" title="List the API routes of this model, with copyable URLs">🔗 Routes</button>
             <button class="btn-sm" onclick="openReloadModal(decodeURIComponent('${encodeURIComponent(m.id)}'))" title="Reconfigure parameters & reload this model">⚙ Configure</button>
             ${m.sidecar
@@ -2538,10 +2567,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
               : `${(!m.is_default && m.task !== 'embedding' && m.task !== 'reranker') ? `<button class="btn-sm" onclick="setPrimaryModel(decodeURIComponent('${encodeURIComponent(m.id)}'))">★ Set Primary</button>` : ''}
                   <button class="btn-sm btn-danger" onclick="ejectModel(decodeURIComponent('${encodeURIComponent(m.id)}'), ${m.busy})">⏏ Eject</button>`}
           </div>
-        </div>
         ${m.sidecar
           ? `<div class="slots-bar">
-               <span style="font-size:11px;color:var(--muted);">${m.task === 'image_generation' && be === 'NPU'
+               <span style="font-size:12px;color:var(--muted);">${m.task === 'image_generation' && be === 'NPU'
                  ? `XDNA2 NPU in-process image pipeline (text encoder → DiT → VAE)`
                  : m.task === 'image_generation'
                  ? `ROCm diffusers sidecar · dtype: ${escHtml(m.image_dtype || 'bf16')} · steps: ${m.image_steps || 4} · size: ${escHtml(m.image_size || '1024x1024')} · offload: ${escHtml(m.image_cpu_offload || 'none')}`
@@ -2549,10 +2577,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
              </div>`
           : be === 'NPU'
             ? `<div class="slots-bar">
-                 <span style="font-size:11px;color:#fbbf24;">⚡ XDNA2 NPU2 · Serialized queue (NpuScheduler)</span>
-                 <span style="margin-left:auto;font-size:11px;color:var(--muted);">Idle: ${fmtDuration(m.idle_ms || 0)}</span>
+                 <span style="font-size:12px;font-weight:600;color:var(--npu-text);">XDNA2 NPU2 · Serialized queue (NpuScheduler)</span>
+                 <span style="margin-left:auto;font-size:12px;color:var(--muted);">Idle: ${fmtDuration(m.idle_ms || 0)}</span>
                </div>`
-            : `<div class="slots-bar">${slotsHtml}</div>`}
+            : `<div class="slots-bar is-slots">${slotsHtml}</div>`}
         `;
         container.appendChild(card);
       });
@@ -2563,14 +2591,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const models = stateCatalog.models || [];
       const capDefs = [
         { key: 'ALL',       label: 'All Capabilities', match: () => true },
-        { key: 'CHAT',      label: '💬 Chat LLM',     match: m => (m.capabilities || []).includes('CHAT') },
-        { key: 'DECIDE',    label: '⚡ Decide (D3)',  match: m => (m.capabilities || []).includes('DECIDE') },
-        { key: 'EMBEDDING', label: '🧬 Embedding',     match: m => (m.capabilities || []).includes('EMBEDDING') },
-        { key: 'RERANKER',  label: '🎯 Reranker',      match: m => (m.capabilities || []).includes('RERANKER') },
-        { key: 'VISION',    label: '👁 Vision',        match: m => (m.capabilities || []).includes('VISION') },
-        { key: 'IMAGE',     label: '🎨 Image',         match: m => (m.capabilities || []).includes('IMAGE') },
-        { key: 'AUDIO',     label: '🎧 Audio',         match: m => (m.capabilities || []).includes('AUDIO') },
-        { key: 'TOOLS',     label: '🛠 Tools',         match: m => (m.capabilities || []).includes('TOOLS') }
+        { key: 'CHAT',      label: 'Chat LLM',     match: m => (m.capabilities || []).includes('CHAT') },
+        { key: 'DECIDE',    label: 'Decide (D3)',  match: m => (m.capabilities || []).includes('DECIDE') },
+        { key: 'EMBEDDING', label: 'Embedding',     match: m => (m.capabilities || []).includes('EMBEDDING') },
+        { key: 'RERANKER',  label: 'Reranker',      match: m => (m.capabilities || []).includes('RERANKER') },
+        { key: 'VISION',    label: 'Vision',        match: m => (m.capabilities || []).includes('VISION') },
+        { key: 'IMAGE',     label: 'Image',         match: m => (m.capabilities || []).includes('IMAGE') },
+        { key: 'AUDIO',     label: 'Audio',         match: m => (m.capabilities || []).includes('AUDIO') },
+        { key: 'TOOLS',     label: 'Tools',         match: m => (m.capabilities || []).includes('TOOLS') }
       ];
       if (capContainer) {
         capContainer.innerHTML = '';
@@ -2624,7 +2652,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const item = document.createElement('div');
         item.className = 'cat-item';
         item.onmouseenter = () => {
-          previewModel = { name: m.id_suggestion, estMib: (m.estimated_resident_mib || m.size_mib || 0) };
+          previewModel = { name: m.id_suggestion, estMib: (m.estimated_resident_mib || m.size_mib || 0),
+            dev: (m.sidecar || isLoaded) ? backendOf(m).toLowerCase() : catalogDefaultDeviceFor(m, false) };
           renderMemoryBar();
         };
         item.onmouseleave = () => {
@@ -2636,8 +2665,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         if (m.sidecar) {
           badges.push(renderBackendBadge(m));
         } else if (dual && !isLoaded) {
-          badges.push(`<span class="badge badge-amber" title="GGUF dual-path: supports NPU">⚡ NPU</span>`);
-          badges.push(`<span class="badge badge-primary" title="GGUF dual-path: supports GPU HIP">🎮 GPU</span>`);
+          badges.push(`<span class="badge badge-npu" title="GGUF dual-path: supports NPU">NPU</span>`);
+          badges.push(`<span class="badge badge-gpu" title="GGUF dual-path: supports GPU HIP">GPU</span>`);
         } else {
           badges.push(renderBackendBadge(m));
         }
@@ -2663,22 +2692,20 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             ? (m.running
               ? `<button class="btn-sm" onclick="openLoadModal(${idx})">⚙ Configure</button>
                  <button class="btn-sm btn-danger" onclick="ejectModel(decodeURIComponent('${encodeURIComponent(m.id_suggestion)}'), false)">⏏ Eject</button>`
-              : `<button class="btn-sm btn-primary" onclick="openLoadModal(${idx})">⚡ Load</button>`)
+              : `<button class="btn-sm btn-primary" onclick="openLoadModal(${idx})">Load</button>`)
             : (isLoaded
               ? ''
-              : `<button class="btn-sm btn-primary" onclick="openLoadModal(${idx})">⚡ Load</button>`);
+              : `<button class="btn-sm btn-primary" onclick="openLoadModal(${idx})">Load</button>`);
 
         item.innerHTML = `
           <div class="cat-info">
-            <div class="cat-name">
-              <span>${m.id_suggestion}</span>
-              ${badges.join('')}
-            </div>
+            <div class="cat-name">${m.id_suggestion}</div>
+            <div class="tag-row">${badges.join('')}</div>
             <div class="cat-rel" title="${m.path}">${m.relative_path}</div>
             ${(!m.actionable && m.note) ? `<div class="cat-rel" style="color:var(--muted);font-style:italic;">${m.note}</div>` : ''}
             ${m.sidecar ? `<div class="cat-rel" style="color:var(--muted);">POST ${m.endpoint} · ${backendOf(m)} sidecar</div>` : ''}
           </div>
-          <div style="display:flex;gap:6px;flex-shrink:0;">
+          <div class="cat-actions">
             ${actionsHtml}
           </div>
         `;
@@ -3803,14 +3830,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <code style="flex:1;word-break:break-all;font-size:12px;">${escHtml(url)}</code>
             <button class="btn-sm" data-act="url">📋 URL</button>
             <button class="btn-sm" data-act="curl">📋 curl</button>
-          </div>${spec.note ? `<div style="font-size:11px;color:var(--muted);">${escHtml(spec.note)}</div>` : ''}`;
+          </div>${spec.note ? `<div style="font-size:12px;color:var(--muted);">${escHtml(spec.note)}</div>` : ''}`;
         row.querySelector('[data-act="url"]').onclick = () => copyText(url);
         row.querySelector('[data-act="curl"]').onclick = () => copyText(curlFor(base, spec));
         list.appendChild(row);
       });
       if (routesCtx.sidecar && routesCtx.path) {
         const direct = document.createElement('div');
-        direct.style.cssText = 'font-size:11px;color:var(--muted);';
+        direct.style.cssText = 'font-size:12px;color:var(--muted);';
         direct.textContent = 'Direct upstream (same machine only): ' + routesCtx.path + (routesCtx.endpoint || '');
         list.appendChild(direct);
       }
@@ -4390,14 +4417,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const chosen = candidates.find(c => c.id === selectedId) || null;
         let statusHtml = `<span class="badge">Not Loaded</span>`;
         let warnText = '';
-        let warnColor = '#fbbf24';
+        let warnColor = 'var(--warn-text)';
 
         if (loadingId) {
           statusHtml = `<span class="badge badge-primary"><span class="mcp-spinner"></span>Loading...</span>`;
         } else if (window._mcpError[org.key]) {
           statusHtml = `<span class="badge badge-red">⚠ Load Blocked</span>`;
           warnText = `⚠ ${window._mcpError[org.key]}`;
-          warnColor = '#f87171';
+          warnColor = 'var(--red-text)';
         } else if (chosen && chosen.loaded) {
           statusHtml = `<span class="badge badge-green">READY · Loaded</span>`;
         } else if (chosen && !chosen.loaded) {
@@ -4405,7 +4432,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           if (insufficient) {
             statusHtml = `<span class="badge badge-red">⚠ Low RAM/VRAM</span>`;
             warnText = `⚠ Insufficient RAM/VRAM (~${fmtGiB(chosen.estMib)} needed, ~${fmtGiB(safeAvailMib)} safely available)`;
-            warnColor = '#f87171';
+            warnColor = 'var(--red-text)';
           } else {
             statusHtml = `<span class="badge badge-amber">Not Loaded</span>`;
           }
@@ -4472,7 +4499,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
                 <div class="mcp-params-head">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     <span style="color:var(--muted);font-weight:600;">Card defaults (${escHtml(mcpCap)}):</span>
-                    <select class="mcp-param-card-select" style="font-family:var(--mono);font-size:11px;padding:2px 6px;border-radius:5px;border:1px solid var(--border);background:#090c10;color:var(--text);">
+                    <select class="mcp-param-card-select" style="font-family:var(--mono);font-size:12px;padding:2px 6px;border-radius:5px;border:1px solid var(--border);background:var(--inset);color:var(--text);">
                       ${candidates.map(c => `<option value="${escHtml(c.id)}"${c.id === paramModelId ? ' selected' : ''}>${escHtml(c.id)}${c.loaded ? ' (Loaded)' : ''}</option>`).join('')}
                     </select>
                     <span class="badge ${customKeys > 0 ? 'badge-primary' : ''}">${customKeys > 0 ? `Custom (${customKeys})` : 'Layer-3 Defaults'}</span>
@@ -4483,7 +4510,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
                   </div>
                 </div>
                 ${schemaDefs.length === 0
-                  ? `<div style="font-size:11px;color:var(--muted);">No tunable layer-2 parameters for <code>${escHtml(mcpCap)}</code> (${escHtml(paramModelId)}).</div>`
+                  ? `<div style="font-size:12px;color:var(--muted);">No tunable layer-2 parameters for <code>${escHtml(mcpCap)}</code> (${escHtml(paramModelId)}).</div>`
                   : `<div class="mcp-params-grid">
                       ${schemaDefs.map(p => {
                         const effDefault = (p.key in cardDefaults) ? cardDefaults[p.key] : p.default;
@@ -4494,7 +4521,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
                         let ctrl = '';
                         if (p.kind === 'bool') {
                           const checked = displayVal ? ' checked' : '';
-                          ctrl = `<label class="checkbox-row" style="margin:0;padding:4px 6px;border:1px solid var(--border);border-radius:5px;background:#090c10;"><input type="checkbox" data-param-key="${escHtml(p.key)}"${checked} /> <span style="font-size:11px;">${effDefault ? 'Default: On' : 'Default: Off'}</span></label>`;
+                          ctrl = `<label class="checkbox-row" style="margin:0;padding:4px 6px;border:1px solid var(--border);border-radius:5px;background:var(--inset);"><input type="checkbox" data-param-key="${escHtml(p.key)}"${checked} /> <span style="font-size:12px;">${effDefault ? 'Default: On' : 'Default: Off'}</span></label>`;
                         } else if (p.kind === 'enum') {
                           const opts = p.enum || [];
                           const needEmpty = (effDefault === null || effDefault === undefined || effDefault === '');
@@ -4512,7 +4539,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
                           const curV = (displayVal !== null && displayVal !== undefined) ? String(displayVal) : '';
                           ctrl = `<input type="text" data-param-key="${escHtml(p.key)}" value="${escHtml(curV)}" placeholder="${escHtml(ph)}" />`;
                         }
-                        return `<div class="mcp-param-field"${helpAttr}><label>${labelHtml}<span style="font-weight:400;font-family:var(--mono);opacity:0.75;">${escHtml(p.key)}</span></label>${ctrl}${p.help ? `<div class="mcp-param-help">${escHtml(p.help)}</div>` : ''}</div>`;
+                        return `<div class="mcp-param-field"${helpAttr}><label>${labelHtml}<span style="font-weight:400;font-family:var(--mono);color:var(--muted);">${escHtml(p.key)}</span></label>${ctrl}${p.help ? `<div class="mcp-param-help">${escHtml(p.help)}</div>` : ''}</div>`;
                       }).join('')}
                     </div>`
                 }
@@ -4608,7 +4635,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const dev = (m.device || 'gpu').toLowerCase() === 'npu' ? 'NPU' : 'GPU';
         const isLoaded = loadedList.some(lm => lm.id === m.id || (!m.sidecar && m.path && (lm.model_path === m.path || lm.path === m.path)));
         const badges = [];
-        badges.push(dev === 'NPU' ? '<span class="badge badge-amber">⚡ NPU</span>' : '<span class="badge badge-primary">🎮 GPU</span>');
+        badges.push(dev === 'NPU' ? '<span class="badge badge-npu">NPU</span>' : '<span class="badge badge-gpu">GPU</span>');
         if (m.primary) badges.push('<span class="badge badge-primary">★ PRIMARY</span>');
         if (isLoaded) badges.push('<span class="badge badge-green">LOADED</span>');
         if (m.sidecar) {
@@ -4633,14 +4660,11 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const canPrimary = !m.sidecar && !m.primary && (!m.task || m.task === 'chat');
         const subText = m.path || (m.sidecar ? `${m.task || 'sidecar'} managed process` : '');
         return `
-          <div class="model-card${m.primary ? ' is-default' : ''}" style="border-left:3px solid ${dev === 'NPU' ? NPU_COLOR : GPU_COLOR};">
+          <div class="model-card ${dev === 'NPU' ? 'is-npu' : 'is-gpu'}${m.primary ? ' is-default' : ''}">
             <div class="model-top">
               <div>
-                <div class="model-id">
-                  <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${dev === 'NPU' ? NPU_COLOR : GPU_COLOR}"></span>
-                  <span>${escHtml(m.id)}</span>
-                  ${badges.join('')}
-                </div>
+                <div class="model-id"><span class="dev-dot"></span><span>${escHtml(m.id)}</span></div>
+                <div class="tag-row">${badges.join('')}</div>
                 <div class="model-path">${escHtml(subText)}</div>
               </div>
               <div class="model-actions">
@@ -4741,7 +4765,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       stopBackgroundPollers();
       if (stBox) {
         stBox.style.display = 'block';
-        stBox.innerHTML = `Restarting mbufo server on port <strong>:${targetPort}</strong>... Waiting for /health... (<a href="${newUrl}" style="color:#60a5fa;">${newUrl}</a>)`;
+        stBox.innerHTML = `Restarting mbufo server on port <strong>:${targetPort}</strong>... Waiting for /health... (<a href="${newUrl}" style="color:var(--link);">${newUrl}</a>)`;
       }
       try {
         await fetch('/admin/server/restart', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });

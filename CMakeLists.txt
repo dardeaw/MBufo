@@ -906,6 +906,15 @@ if (ENGINE_ENABLE_HIP AND MBUFO_BUILD_TOOLS)
 endif()
 
 install(TARGETS mbufo DESTINATION bin)
+if (WIN32)
+  # The tray launcher carries the application icon and creates the desktop and
+  # Start menu shortcuts on first run, so every install must ship it.
+  install(TARGETS mbufo_tray DESTINATION bin)
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # No tray on Linux: ship the icon and a launcher that opens the Admin UI.
+  install(FILES cmake/linux/mbufo.svg DESTINATION share/icons/hicolor/scalable/apps)
+  install(FILES cmake/linux/mbufo.desktop DESTINATION share/applications)
+endif()
 install(FILES model_mapping.json DESTINATION share/mbufo)
 install(FILES
   src/models/minimax_h3/MINIMAX_H3_FL2VA_BF16.source-manifest.json
