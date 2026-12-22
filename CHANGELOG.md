@@ -3,6 +3,18 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.3.2 (2026-12-22) - Cross-engine grammar prefix forcing, dialect salvage parsers
+
+Patch release since v1.3.1 (`95b3846`), confined to the shared chat grammar/dialect/parser layer. Deployed to production on `.55` (port 8741).
+
+### Bug fixes
+
+- **Grammar prefix transition (Qwen/DeepSeek/JSON formats)**: prose automata now transition on the envelope prefix and the call arm consumes the closing bracket first, so malformed envelopes (pythonic kwargs, fused invoke names, replaced characters) are masked at generation instead of leaking as content. Extends the v1.3.1 ATEM/Gemma fix to the remaining formats.
+- **Dialect opener widening**: qwen/gemma/deepseek/mistral/llama openers are prefixes, so malformed blocks still route to their parsers; every dispatch front-comparison uses the same prefix constants.
+- **Parser salvage (Qwen/Mistral/Llama)**: lenient fallbacks convert pythonic kwargs, single-quoted JSON, and missing-tag variants into structured calls when they unambiguously name one known tool.
+- **DeepSeek DSML lenient scan**: whitespace-tolerant invoke/parameter tags (spaced `<｜DSML｜ invoke ...>` variants) now convert to structured calls.
+- **DeepSeek checkpoint common-prefix extension** (both runtimes): sync truncates the checkpoint to the longest valid prefix instead of resetting the session when the rendered continuation diverges from generated tokens.
+
 ## v1.3.1 (2026-12-22) - Glimmer prompt-cache corruption fix, tools speculative decoding, slow-prefill slicing
 
 Patch release with one commit since v1.3.0 (`8e82fb494`), confined to the Muse Glimmer 1.5 runner/engine and the shared generation scheduler. Deployed to production as `mbufo-v1.2.0-r8` on `.55` (port 8741).
