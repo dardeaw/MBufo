@@ -99,8 +99,9 @@ const IChatDialect& QwenDialectInstance() noexcept {
 // Mirrors openai_chat.cpp's former deepseek opener pair + envelope pair.
 // Closers are an empty set: DeepSeek content is everything outside its
 // native call block (no echo to strip).
-constexpr std::array<std::string_view, 1> kDeepSeekOpeners{
-    "<｜DSML｜"};
+constexpr std::array<std::string_view, 2> kDeepSeekOpeners{
+    models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpenWithSeparator,
+    models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpen};
 constexpr std::array<std::string_view, 2> kDeepSeekReasoningEnvelope{
     models::deepseek_v4_flash::DeepSeekToolSyntax::kNativeCallOpenWithSeparator,
     models::deepseek_v4_flash::DeepSeekToolSyntax::kNativeCallOpen};

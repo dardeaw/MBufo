@@ -16,6 +16,8 @@ Patch release since v1.3.2 (`a8db478`), confined to the Qwen4-Flash-Next executo
 - PP 37.8K cold: Q8_0 2265 -> 2858 tok/s; MXFP4_MOE 2868 tok/s; UD-Q4_K_M (KV q8) 2781 tok/s.
 - TG (MTP speculative): Q8_0 ~90 tok/s post-fix.
 - rocprofv3 PP breakdown post-fix: RoutedF16GEMM 22.6%, WMMA causal attention 13.2%, DenseF16 GEMM ~21%, fused HcCombineMoeF16 8.2%.
+- Standard bench (`tools/bench/v2fast_bench.py --phase all`, KV f16, 262K ctx, DFlash2): PP ladder 2809.9 (2K) / 2857.6 (32K) / 2674.0 (128K) / 2498.3 (250K) tok/s; TG prose 65.8 / fibonacci 113.5 / JSON 87.1 / code 137.8 / repetitive 71.4 tok/s.
+- CI fixes so the tag passes check-pr (63/63): copy-path tool arms consume the envelope '>' via a shared entry wrapper (prose entries fall back to prose on deviating bytes, strict entries keep masking); DSML span derives its closing envelope from the actual opener tag; salvage paths no longer resurrect truncated, conflicting, or nested-literal calls; DeepSeek TC_SEPARATOR and partial-marker-as-prose handling restored.
 
 ## v1.3.2 (2026-12-22) - Cross-engine grammar prefix forcing, dialect salvage parsers
 

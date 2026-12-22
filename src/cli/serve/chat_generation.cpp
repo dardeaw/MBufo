@@ -271,6 +271,33 @@ std::size_t EarliestMarker(std::string_view full, ToolMarkerSet markers,
   return best;
 }
 
+// True when the longest marker matching at `pos` carries a complete tag
+// opener (terminator present). Prefix-only matches are prose fragments in
+// auto mode: a partial marker at the end, or a bare invoke example.
+bool MarkerCompleteAt(std::string_view full, std::size_t pos,
+                      ToolMarkerSet markers) {
+  std::size_t best = 0;
+  for (const auto marker : markers)
+    if (full.substr(pos).starts_with(marker))
+      best = std::max(best, marker.size());
+  if (!best)
+    return false;
+  const auto matched = full.substr(pos, best);
+  if (matched.ends_with('>') || matched.ends_with(']'))
+    return true;
+  const auto next = pos + best;
+  if (next < full.size() && (full[next] == '>' || full[next] == ']'))
+    return true;
+  // Prefix-only match: complete only when the tag it opens is an envelope
+  // tag. A bare invoke tag or an unterminated partial marker is prose.
+  const auto gt = full.find('>', pos);
+  if (gt == std::string_view::npos)
+    return false;
+  const auto tag = full.substr(pos, gt - pos + 1);
+  return tag.find("tool_calls") != std::string_view::npos ||
+         tag.find("tool_call") != std::string_view::npos;
+}
+
 std::size_t EarliestAngleMarker(std::string_view full, ToolMarkerSet markers,
                                 QuoteTracker& quotes, std::size_t from) {
   for (std::size_t position = from; position < full.size();) {
@@ -908,15 +935,32 @@ void ParseDsmlCalls(
   // The Qwen opener is not an envelope for this dialect even when the JSON
   // fallback grammar admits both.
   std::vector<std::string_view> dialect_markers;
-  dialect_markers.reserve(markers.size());
+  dialect_markers.reserve(markers.size() + 2);
+  // Envelope openers only: a bare DSML prefix would turn a bare invoke
+  // example into a false envelope for the span scanner. The canonical
+  // full forms cover the JSON fallback, whose marker list carries only
+  // the prefix.
+  dialect_markers.push_back(
+      models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpenWithSeparator);
+  dialect_markers.push_back(
+      models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpen);
+  dialect_markers.push_back("<｜DSML｜tool_calls｜>");
   for (const auto marker : markers) {
-    if (marker != kQwenCallPrefix)
+    if (marker != kQwenCallPrefix &&
+        marker.find("tool_calls") != std::string_view::npos)
       dialect_markers.push_back(marker);
   }
   std::vector<models::deepseek_v4_flash::ScannedToolCall> scanned;
   models::deepseek_v4_flash::ScanDeepSeekToolCalls(text, dialect_markers,
                                                    &scanned, spans, partial);
-  if (scanned.empty() && !partial) {
+  // Salvage only when no strict invoke opener exists: if one is present
+  // the scanner already adjudicated it (valid, rejected, or truncated),
+  // and resurrecting it leniently would execute incomplete calls.
+  const bool strict_invoke_present =
+      std::ranges::any_of(
+          models::deepseek_v4_flash::DeepSeekToolSyntax::kInvokeOpens,
+          [&](std::string_view open) { return text.find(open) != std::string_view::npos; });
+  if (scanned.empty() && !partial && !strict_invoke_present) {
     // Lenient DSML: tags with whitespace after the pipe separators
     // (`<｜DSML｜ invoke name="...">`) miss every strict variant.
     const auto tag_at = [&](std::size_t invoke_pos) {
@@ -981,6 +1025,17 @@ void ParseDsmlCalls(
         cur = close_gt + 1;
       }
       if (!closed || params.empty()) continue;
+      // A conflicting duplicate parameter is rejected by the strict
+      // scanner; the lenient path must not resurrect it first-wins.
+      bool conflict = false;
+      for (std::size_t i = 0; i < params.size() && !conflict; ++i)
+        for (std::size_t j = i + 1; j < params.size(); ++j)
+          if (params[i].first == params[j].first &&
+              params[i].second != params[j].second) {
+            conflict = true;
+            break;
+          }
+      if (conflict) continue;
       ParsedToolCall call;
       call.name = name;
       if (!ParseAtemArgs(params, &call.arguments)) continue;
@@ -2305,7 +2360,35 @@ void SalvageQwenCalls(
   std::size_t cursor = 0;
   while ((cursor = text.find(kQwenCallPrefix, cursor)) != std::string_view::npos) {
     const std::size_t marker_begin = cursor;
-    const std::size_t close_at = text.find(kClose, cursor);
+    // A native <function=...> envelope owns everything through its
+    // </function> closer, including literal markers inside parameter
+    // values. An unfinished native envelope occupies the rest of the
+    // text: never recover a nested example from inside its values
+    // (mirrors ScanQwenToolCall's framed-progress rule).
+    bool native_outer = false;
+    {
+      std::size_t i = marker_begin + kQwenCallPrefix.size();
+      while (i < text.size() &&
+             std::isspace(static_cast<unsigned char>(text[i])))
+        ++i;
+      if (i < text.size() && text[i] == '>') ++i;
+      while (i < text.size() &&
+             std::isspace(static_cast<unsigned char>(text[i])))
+        ++i;
+      native_outer = text.substr(i).starts_with("<function=");
+      if (native_outer) {
+        const auto function_close = text.find("</function>", i);
+        const auto native_close =
+            function_close == std::string_view::npos
+                ? std::string_view::npos
+                : text.find(kClose, function_close);
+        if (native_close == std::string_view::npos)
+          return;
+      }
+    }
+    const std::size_t close_at =
+        native_outer ? text.find(kClose, text.find("</function>", marker_begin))
+                     : text.find(kClose, cursor);
     const std::size_t region_end =
         close_at == std::string_view::npos ? text.size() : close_at;
     const std::string_view region =
@@ -2346,8 +2429,18 @@ void SalvageQwenCalls(
       if (known) {
         std::vector<std::pair<std::string, std::string>> params;
         bool ok = false;
+        std::size_t content_begin = kQwenCallPrefix.size();
+        while (content_begin < region.size() &&
+               std::isspace(static_cast<unsigned char>(region[content_begin])))
+          ++content_begin;
+        if (content_begin < region.size() && region[content_begin] == '>')
+          ++content_begin;
         if (const std::size_t obj = region.find('{', name_end);
-            obj != std::string_view::npos) {
+            obj != std::string_view::npos &&
+            region.find('<', content_begin) >= obj) {
+          // Genuine JSON/bare envelopes reach their object directly; a '<'
+          // before it means the name/object came from nested markup inside
+          // an argument (a literal example), not from this envelope.
           const std::size_t len = MistralObjectEnd(region.substr(obj));
           if (len != std::string_view::npos)
             ok = SplitMistralObject(region.substr(obj, len), &params);
@@ -2387,7 +2480,9 @@ void SalvageQwenCalls(
           }
           ok = !params.empty();
         }
-        if (ok) {
+        // An envelope interrupted before its closer (e.g. length stop
+        // after a balanced JSON object) is not a complete call.
+        if (ok && close_at != std::string_view::npos) {
           ParsedToolCall call;
           call.name = name;
           if (ParseAtemArgs(params, &call.arguments)) {
@@ -2399,7 +2494,8 @@ void SalvageQwenCalls(
         }
       }
     }
-    cursor = pushed ? consumed : marker_begin + kQwenCallPrefix.size();
+    cursor = (pushed || native_outer) ? consumed
+                                       : marker_begin + kQwenCallPrefix.size();
   }
 }
 
@@ -2690,6 +2786,10 @@ ParsedGeneration ParseGeneration(
           if (const auto held =
                   HeldMarkerPrefix(full, full.size(), markers, quotes))
             unfinished = full.size() - held;
+        if (unfinished != std::string_view::npos &&
+            choice != ChatRequest::ToolChoice::kRequired &&
+            !MarkerCompleteAt(full, unfinished, markers))
+          unfinished = std::string_view::npos;
         text += ContentBefore(full, cursor, unfinished, closers, quotes, tools,
                               true);
       }
@@ -2742,6 +2842,9 @@ ParsedGeneration ParseStructuredGeneration(
         return parsed;
       parsed.reasoning_content = std::string(raw.substr(0, call));
       raw.remove_prefix(call);
+      // The matched envelope may carry its reasoning separator (DeepSeek
+      // TC_SEPARATOR); it belongs to the boundary, not to the content.
+      raw = AfterReasoningSeparator(raw, markers);
     } else {
       parsed.reasoning_content = std::string(raw.substr(0, end));
       if (end == std::string_view::npos)
@@ -2832,6 +2935,10 @@ ParsedGeneration ParseStructuredGeneration(
           unfinished = tail.size() - held;
         }
       }
+      if (unfinished != std::string_view::npos &&
+          choice != ChatRequest::ToolChoice::kRequired &&
+          !MarkerCompleteAt(content, cursor + unfinished, markers))
+        unfinished = std::string_view::npos;
       const std::size_t limit = spans.empty() ? marker : unfinished;
       const std::size_t stop = limit == std::string_view::npos
                                    ? content.size()

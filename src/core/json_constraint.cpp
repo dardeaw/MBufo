@@ -2067,8 +2067,65 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   auto text = [&](std::uint32_t target) {
     return text_until(marker, target);
   };
+  // The prose automaton transitions on the envelope PREFIX; the entry
+  // wrapper then consumes the closing '>' before the invoke/call body.
+  // A deviating byte after the prefix (pythonic '(', fused parameter
+  // name, replacement char) is masked out instead of falling back to
+  // prose, so malformed envelopes cannot be generated under constraint.
+  // Subsequent parallel calls that never consumed a marker prefix (e.g.
+  // consecutive DeepSeek invokes in one tool_calls block) enter the
+  // body-only `calls` rule directly and must not expect the '>'.
+  const bool prefix_marker = gemma || atem || deepseek ||
+                             format == ToolFormat::kQwen ||
+                             format == ToolFormat::kJson ||
+                             format == ToolFormat::kLlama;
+  const std::uint32_t envelope_gt =
+      prefix_marker ? literal(">") : UINT32_MAX;
+  const std::uint32_t open_calls =
+      prefix_marker ? static_cast<std::uint32_t>(grammar->rules_.size())
+                    : calls;
+  if (prefix_marker)
+    grammar->rules_.push_back({{envelope_gt, calls}});
+  // Prose reaches the envelope through a wrapper that falls back to the
+  // prose automaton when the byte after the prefix is not '>': visible
+  // literals such as `<tool_calls>` are prose, not dead ends. Strict
+  // entries (tool-only root, post-call parallel) use open_calls directly
+  // and keep masking deviating bytes.
+  const bool prose_prefix =
+      prefix_marker && plain_answer && !inkling;
+  const std::uint32_t prose_open =
+      prose_prefix ? static_cast<std::uint32_t>(grammar->rules_.size())
+                   : open_calls;
+  if (prose_prefix)
+    grammar->rules_.push_back({});
   const auto prose =
-      plain_answer && !inkling ? text(calls) : UINT32_MAX;
+      plain_answer && !inkling ? text(prose_open) : UINT32_MAX;
+  if (prose_prefix) {
+    check_capacity(0, marker.size() + 1, 0);
+    grammar->rules_[prose_open].push_back({envelope_gt, calls});
+    std::vector<std::bitset<256>> fallback(marker.size() + 1);
+    for (unsigned byte = 0; byte < 256; ++byte) {
+      if (byte == '>')
+        continue;
+      std::string candidate(marker);
+      candidate += static_cast<char>(byte);
+      auto matched = std::min(candidate.size(), marker.size());
+      while (matched && !candidate.ends_with(marker.substr(0, matched)))
+        --matched;
+      fallback[matched].set(byte);
+    }
+    for (std::size_t matched = 0; matched <= marker.size(); ++matched) {
+      if (fallback[matched].none())
+        continue;
+      const auto terminal =
+          static_cast<std::uint32_t>(kTerminal | grammar->classes_.size());
+      grammar->classes_.push_back(fallback[matched]);
+      grammar->rules_[prose_open].push_back(
+          {terminal, matched == marker.size()
+                         ? prose_open
+                         : prose + static_cast<std::uint32_t>(matched)});
+    }
+  }
   // As in llama.cpp's DeepSeek V4 and Qwen3-Coder parsers, calls end the
   // output: parallel calls share one DeepSeek block, Qwen calls may follow
   // each other, and no text may follow them. Text after a call is where
@@ -2107,13 +2164,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
       grammar->rules_[space].push_back({double_newline, padding});
       grammar->rules_[after] = {{space}};
       if (parallel)
-        grammar->rules_[after].push_back({space, literal(marker), calls});
+        grammar->rules_[after].push_back({space, literal(marker), open_calls});
     } else if (parallel && !deepseek && !gemma && !atem && !inkling) {
       // Gemma's template interleaves a tool_response between calls, so
       // consecutive parallel calls are off-distribution; the envelope
       // always ends the turn after one call.
       const auto begin = literal(marker);
-      grammar->rules_[after].push_back({begin, calls});
+      grammar->rules_[after].push_back({begin, open_calls});
     }
   }
   if (deepseek) {
@@ -2149,11 +2206,6 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   // A deviating byte after the prefix (pythonic '(', fused parameter
   // name, replacement char) is masked out instead of falling back to
   // prose, so malformed envelopes cannot be generated under constraint.
-  const bool prefix_marker = gemma || atem || qwen || deepseek ||
-                             format == ToolFormat::kJson ||
-                             format == ToolFormat::kLlama;
-  const std::uint32_t envelope_gt =
-      prefix_marker ? literal(">") : UINT32_MAX;
   if (inkling) {
     const auto msg_model = literal("<|message_model|>");
     const auto think_open = literal("<|content_thinking|>");
@@ -2182,22 +2234,16 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
         : deepseek ? "\n<｜DSML｜invoke name=\"" + name + "\">\n"
                    : "\n<function=" + name + ">\n");
     if (gemma) {
-      grammar->rules_[calls].push_back(
-          {envelope_gt, begin, gemma_args, after});
+      grammar->rules_[calls].push_back({begin, gemma_args, after});
       continue;
     }
     if (atem) {
-      grammar->rules_[calls].push_back(
-          {envelope_gt, begin, atem_args, after});
+      grammar->rules_[calls].push_back({begin, atem_args, after});
       continue;
     }
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
-      if (envelope_gt != UINT32_MAX)
-        grammar->rules_[calls].push_back(
-            {envelope_gt, begin, found->second, end, after});
-      else
-        grammar->rules_[calls].push_back({begin, found->second, end, after});
+      grammar->rules_[calls].push_back({begin, found->second, end, after});
       if (format == ToolFormat::kQwen || format == ToolFormat::kDeepSeek) {
         const auto named = literal(name + (deepseek ? "\">\n" : ">\n"));
         grammar->rules_[grammar->reasoning_tool_root_].push_back(
@@ -2249,7 +2295,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   else if (plain_answer && !required)
     alternatives.push_back({prose});
   else if (format == ToolFormat::kJson)
-    alternatives.push_back({literal(marker), calls});
+    alternatives.push_back({literal(marker), open_calls});
   else {
     std::bitset<256> whitespace;
     for (const unsigned char byte : std::string_view(" \t\r\n"))
@@ -2259,7 +2305,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     grammar->classes_.push_back(whitespace);
     const auto ws = static_cast<std::uint32_t>(grammar->rules_.size());
     grammar->rules_.push_back({{}, {terminal, ws}});
-    alternatives.push_back({ws, literal(marker), calls});
+    alternatives.push_back({ws, literal(marker), open_calls});
   }
   check_capacity(1, 0, 0);
   grammar->root_ = grammar->rules_.size();

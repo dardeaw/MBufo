@@ -95,10 +95,18 @@ void ScanDeepSeekToolCalls(
         // Bare invocation examples outside an outer envelope are prose.
         if (begin == std::string_view::npos)
           break;
+        // Markers may be prefixes (e.g. "<｜DSML｜"); derive the closing
+        // envelope from the actual opener tag in the text so the span
+        // covers the whole block instead of ending at the prefix.
+        const auto gt = text.find('>', begin);
+        if (gt == std::string_view::npos)
+          break;
+        const auto full_open = text.substr(begin, gt - begin + 1);
+        (void)opening;
         envelope_begin = begin;
         envelope_end =
-            "</" + std::string(opening.substr(opening.find('<') + 1));
-        cursor = begin + opening.size();
+            "</" + std::string(full_open.substr(full_open.find('<') + 1));
+        cursor = gt + 1;
         continue;
       }
       if (const auto end = text.find(envelope_end, cursor);
