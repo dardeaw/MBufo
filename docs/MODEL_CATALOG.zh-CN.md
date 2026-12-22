@@ -13,35 +13,35 @@
 
 | 模型 | 参数量 | 投机草稿支持 | 后端／格式 | 支持量化 |
 | --- | --- | --- | --- | --- |
-| **Mistral 5 Nano 95B-A7B** | 95B-A7B MoE | MTP | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: Q8_0, Q4_K, Q6_K, F16, F32; 专家: MXFP4, Q4_K |
-| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL; 专家: ROCmFP4_FAST, MXFP4, Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, Q4_0, Q3_K, Q2_K, IQ4_XS |
-| **Inkling-2-Mini** | 128x1.8B MoE | DSpark | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ4_XS, UD-IQ3_XXS, UD-IQ2_XXS, UD-IQ1_S, UD-IQ1_M, Q8_0, BF16; 专家: Q5_K, Q8_0, NVFP4 |
-| **LFM3-VL-2B** | 2B hybrid (conv+attention) | — | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: BF16, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M, NVFP4, QAD-Q4_0 |
-| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | — | `gpu_hip` GGUF（亦可 NPU） | 稠密／注意力: BF16, q8_bfp16, q4_q4nx |
-| **Qwen-Image-2.1** | Diffusion Transformer | — | `gpu_hip` Safetensors | 稠密／注意力: BF16 |
-| **Ornith-1.5-35B-A3B** | 35B-A3B MoE + BF16 Vision | — | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: ROCmFP4, Q4_K_M, Q8_0, BF16; 专家: ROCmFP4, Q4_K_M, Q8_0 |
-| **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF | 稠密／注意力: Q3_K, Q4_K, Q5_K, Q6_K, Q8_0 |
-| **Qwen3.8 Flash-Next (Primary)** | 125B-A6B MoE | MTP | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL; 专家: ROCmFP4_FAST, MXFP4, Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, Q4_0, Q3_K, Q2_K |
-| **Muse Glimmer 30B** | 30B | DFlash2 | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: BF16, F16, F32, IQ2_S, IQ3_S, IQ3_XXS, Q2_K, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, W8A8 |
-| **Qwen3.8 27B** | 27B Dense | DFlash2 | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: UD-Q4_K_XL, Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, ROCmFP4, ROCmFP4_FAST, F16, BF16, F32 |
-| **MiniMax H3 FL2VA** | 50-block BF16 Transformer | — | `gpu_hip` Safetensors | 稠密／注意力: BF16 |
-| **Laguna-S-2.1** | 118B-A8B MoE | — | `gpu_hip` GGUF | 稠密／注意力: Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32; 专家: Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_1 |
-| **Laguna-XS-2.1** | 33B-A3B MoE | — | `gpu_hip` GGUF | 稠密／注意力: Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16, F32; 专家: Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_1 |
-| **DeepSeek V4 Flash** | MoE (~81 GiB resident) | DSpark | `gpu_hip` GGUF | 稠密／注意力: IQ2_XXS, Q2_K, Q8_0 |
-| **Qwen3.6-35B-A3B** | 35B-A3B MoE | — | `gpu_hip` GGUF | 稠密／注意力: UD-Q4_K_XL, Q8_0, Q4_K, Q5_K, Q6_K, ROCmFP4, ROCmFP4_FAST, F16, BF16, F32; 专家: UD-Q4_K_XL, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4, ROCmFP4, ROCmFP4_FAST |
-| **Gemma 4 26B-A4B** | 26B-A4B MoE | MTP | `gpu_hip` GGUF | 稠密／注意力: Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
-| **Gemma 4 E4B** | 4B effective | — | `gpu_hip` GGUF | 稠密／注意力: Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
-| **Gemma 4 E2B** | 2B effective | — | `gpu_hip` GGUF | 稠密／注意力: Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
-| **Gemma 4 12B** | 12B Dense | — | `gpu_hip` GGUF | 稠密／注意力: Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
-| **Qwen3.5-4B** | 4B dense hybrid | — | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: BF16, Q8_0, Q6_K, Q5_K_M, Q5_K_S, Q4_K_M, Q4_K_S, Q4_1, Q4_0, Q3_K_M, Q3_K_S, IQ4_XS, IQ4_NL, UD-Q4_K_XL, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ2_XXS, UD-IQ2_M |
-| **Qwen3.5-35B-A3B** | 35B-A3B MoE | — | `gpu_hip` GGUF + `mmproj` | 稠密／注意力: Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, ROCmFP4, ROCmFP4_FAST, F16, BF16, F32; 专家: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST |
-| **GPT-OSS 120B** | 117B MoE | — | `gpu_hip` GGUF | 稠密／注意力: Q8_0, Q5_0, Q4_K, F16, BF16, F32; 专家: MXFP4, Q4_0, Q8_0, Q5_1 |
-| **GPT-OSS 20B** | 20B MoE | — | `gpu_hip` GGUF | 稠密／注意力: Q8_0, Q5_0, Q4_K, F16, BF16, F32; 专家: MXFP4, Q4_0, Q8_0, Q5_1 |
-| **Qwen3-Reranker-0.6B** | Cross-Encoder (0.6B) | — | `gpu_hip` GGUF（亦可 NPU） | 稠密／注意力: Q8_0, Q4_K_M, F16 |
-| **Qwen3-Embedding-0.6B** | 0.6B | — | `gpu_hip` GGUF（亦可 NPU） | 稠密／注意力: Q8_0, Q4_K_M, F16 |
-| **bge-m3** | 0.6B XLM-R | — | `gpu_hip` GGUF（亦可 NPU） | 稠密／注意力: Q4_K_M, F16, BF16, Q8_0 |
-| **bge-reranker-v2-m3** | Cross-Encoder | — | `gpu_hip` GGUF（亦可 NPU） | 稠密／注意力: Q4_K_M, F16, BF16 |
-| **Llama-3.1-8B** | 8B Dense | — | `gpu_hip` GGUF | 稠密／注意力: Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
+| **Mistral 5 Nano 95B-A7B** | 95B-A7B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q4_K, Q6_K, F16, F32, MXFP4 |
+| **Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |
+| **Inkling-2-Mini** | 128x1.8B MoE | DSpark | `gpu_hip` GGUF + `mmproj` | UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ4_XS, UD-IQ3_XXS, UD-IQ2_XXS, UD-IQ1_S, UD-IQ1_M, Q8_0, BF16, Q5_K, NVFP4 |
+| **LFM3-VL-2B** | 2B hybrid (conv+attention) | — | `gpu_hip` GGUF + `mmproj` | BF16, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M, NVFP4, QAD-Q4_0 |
+| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | — | `gpu_hip` GGUF（亦可 NPU） | BF16, q8_bfp16, q4_q4nx |
+| **Qwen-Image-2.1** | Diffusion Transformer | — | `gpu_hip` Safetensors | BF16 |
+| **Ornith-1.5-35B-A3B** | 35B-A3B MoE + BF16 Vision | — | `gpu_hip` GGUF + `mmproj` | ROCmFP4, Q4_K_M, Q8_0, BF16 |
+| **Tiel-Coder / Cyber-Tiel-Coder-35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF | Q3_K, Q4_K, Q5_K, Q6_K, Q8_0 |
+| **Qwen3.8 Flash-Next (Primary)** | 125B-A6B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |
+| **Muse Glimmer 30B** | 30B | DFlash2 | `gpu_hip` GGUF + `mmproj` | BF16, F16, F32, IQ2_S, IQ3_S, IQ3_XXS, Q2_K, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, W8A8 |
+| **Qwen3.8 27B** | 27B Dense | DFlash2 | `gpu_hip` GGUF + `mmproj` | UD-Q4_K_XL, Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, ROCmFP4, ROCmFP4_FAST, F16, BF16, F32 |
+| **MiniMax H3 FL2VA** | 50-block BF16 Transformer | — | `gpu_hip` Safetensors | BF16 |
+| **Laguna-S-2.1** | 118B-A8B MoE | — | `gpu_hip` GGUF | Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32, Q4_0, Q5_1 |
+| **Laguna-XS-2.1** | 33B-A3B MoE | — | `gpu_hip` GGUF | Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16, F32, Q4_0, Q5_1 |
+| **DeepSeek V4 Flash** | MoE (~81 GiB resident) | DSpark | `gpu_hip` GGUF | IQ2_XXS, Q2_K, Q8_0 |
+| **Qwen3.6-35B-A3B** | 35B-A3B MoE | — | `gpu_hip` GGUF | UD-Q4_K_XL, Q8_0, Q4_K, Q5_K, Q6_K, ROCmFP4, ROCmFP4_FAST, F16, BF16, F32, Q4_0, MXFP4 |
+| **Gemma 4 26B-A4B** | 26B-A4B MoE | MTP | `gpu_hip` GGUF | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
+| **Gemma 4 E4B** | 4B effective | — | `gpu_hip` GGUF | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
+| **Gemma 4 E2B** | 2B effective | — | `gpu_hip` GGUF | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
+| **Gemma 4 12B** | 12B Dense | — | `gpu_hip` GGUF | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
+| **Qwen3.5-4B** | 4B dense hybrid | — | `gpu_hip` GGUF + `mmproj` | BF16, Q8_0, Q6_K, Q5_K_M, Q5_K_S, Q4_K_M, Q4_K_S, Q4_1, Q4_0, Q3_K_M, Q3_K_S, IQ4_XS, IQ4_NL, UD-Q4_K_XL, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ2_XXS, UD-IQ2_M |
+| **Qwen3.5-35B-A3B** | 35B-A3B MoE | — | `gpu_hip` GGUF + `mmproj` | Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, ROCmFP4, ROCmFP4_FAST, F16, BF16, F32, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, IQ2_XXS, MXFP4 |
+| **GPT-OSS 120B** | 117B MoE | — | `gpu_hip` GGUF | Q8_0, Q5_0, Q4_K, F16, BF16, F32, MXFP4, Q4_0, Q5_1 |
+| **GPT-OSS 20B** | 20B MoE | — | `gpu_hip` GGUF | Q8_0, Q5_0, Q4_K, F16, BF16, F32, MXFP4, Q4_0, Q5_1 |
+| **Qwen3-Reranker-0.6B** | Cross-Encoder (0.6B) | — | `gpu_hip` GGUF（亦可 NPU） | Q8_0, Q4_K_M, F16 |
+| **Qwen3-Embedding-0.6B** | 0.6B | — | `gpu_hip` GGUF（亦可 NPU） | Q8_0, Q4_K_M, F16 |
+| **bge-m3** | 0.6B XLM-R | — | `gpu_hip` GGUF（亦可 NPU） | Q4_K_M, F16, BF16, Q8_0 |
+| **bge-reranker-v2-m3** | Cross-Encoder | — | `gpu_hip` GGUF（亦可 NPU） | Q4_K_M, F16, BF16 |
+| **Llama-3.1-8B** | 8B Dense | — | `gpu_hip` GGUF | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16, BF16, F32 |
 ---
 
 ## 2. ⚡ NPU（+ CPU 异构，XDNA2）
@@ -50,28 +50,28 @@
 
 | 模型 | 参数量 | 支持量化 | 模型种类 | 状态 |
 | --- | --- | --- | --- | --- |
-| **Qwen3.5-2B** | 2B hybrid | 稠密／注意力: BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **PP +11.0% / TG +40.1% 赢 FLM v1.0.16**（`39.73 tok/s`） |
-| **Qwen3.5-4B** | 4B hybrid | 稠密／注意力: BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 17.39 tok/s（赢 FLM `17.24`）**；Win 6-BO 已验证 |
-| **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | 稠密／注意力: BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 17.42 tok/s**（PP `595 ms`，chart PASS） |
-| **Qwen3-VL-2B** | ViT + 2B LM | 稠密／注意力: BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 31.17 tok/s**，无乱码（`50/50` smoke） |
-| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | 稠密／注意力: BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ 已验证（`39/50` exact，count `15/15`） |
-| **LFM3-VL-2B** | ViT + 2B LM | 稠密／注意力: FP32 (host vision tower); 专家: q4_q4nx (LM) | 对话／视觉 VLM | ✅ **已修复**（`all_fused` `defer_win` + `attn_min_k` guard）；chart PASS |
-| **GOT-OCR2** | SAM ViT + 0.5B LM | 稠密／注意力: BF16 (safetensors on disk), q4_q4nx (NPU load-time quant) | OCR | ✅ 已验证（CER `8.98%` vs ref `9.10%`） |
-| **PP-OCRv5** | det + rec | 稠密／注意力: FP32 (Paddle graph on disk), NPU graph attn >=600 tokens | OCR | ✅ 已验证（rec CER `1.63%`，约 `2.7 s`/页） |
-| **Whisper-V3-Turbo** | 0.8B | 稠密／注意力: Q5_0 | ASR（语音转文字） | ✅ **Cold 快 1.93x / warm 打平 FLM v1.0.16**（`1,128 ms`） |
-| **Qwen3-ASR 1.7B** | 1.7B | 稠密／注意力: BF16, q8_bfp16, q4_q4nx | ASR（语音转文字） | ✅ **`1,176 ms`** warm（`head 76 ms`，RSS `−891 MiB`） |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | 稠密／注意力: BF16, q8_bfp16, q4_q4nx | TTS（文字转语音） | ✅ **`15.47 s`** warm 128f（RTF `1.45x`，`prompt+spk 9 ms`） |
-| **D3-Decide (`lite` / `nano` / `mini` / `turbo` / `ultra`)** | 0.8B / 2B / 4B | 稠密／注意力: Q8, Q4 | 决策（快速路由） |  |
-| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | 稠密／注意力: BF16, q8_bfp16, q4_q4nx | 向量／重排 | ✅ **`75.7 ms`** vs FLM **`170.7 ms`（快 2.25x）** |
-| **bge-m3** | 0.6B XLM-R | 稠密／注意力: Q4_K_M, F16, BF16, Q8_0 | 向量／重排 | ✅ **`59.9 ms`** warm（`dim=1024`） |
-| **Qwen3-Embedding 0.6B** | 0.6B | 稠密／注意力: Q8_0, Q4_K_M, F16 | 向量／重排 | ✅ **`77.0 ms`** warm（`dim=1024`） |
-| **bge-reranker-v2-m3** | Cross-Encoder | 稠密／注意力: Q4_K_M, F16, BF16 | 向量／重排 | ✅ **`144.0 ms`** warm（3 docs） |
-| **Qwen3-Reranker 0.6B** | Cross-Encoder (0.6B) | 稠密／注意力: Q8_0, Q4_K_M, F16 | 向量／重排 | ✅ **`271.3 ms`** warm（3 docs） |
-| **SigLIP-Base-224** | Vision tower (768-dim) | 稠密／注意力: FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 已验证（每 100 张 `9.4 s` / `80.9 s`） |
-| **SigLIP-SO400M-384** | Vision tower (1152-dim) | 稠密／注意力: FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 已验证（每 100 张 `9.4 s` / `80.9 s`） |
-| **FLUX.2-klein-4B** | 4B DiT + Qwen3-4B TE | 稠密／注意力: BF16, q8_bfp16, q4_q4nx | 生图 | ✅ **`23.59 s`** warm（CPU VAE 比 NPU 快 **1.89x**） |
-| **Z-Image-Turbo** | Single-Stream DiT 30L + Qwen3-4B TE | 稠密／注意力: BF16, q8_bfp16, q4_q4nx | 生图 | ✅ **`34.99 s`** warm（CPU VAE 比 NPU 快 **1.97x**） |
-| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | 稠密／注意力: BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant, default), q4_q4nx (MBUFO_MOSS_QUANT=q4) | 生图 | ✅ 已验证（`1024²` 50s `2,845.6 s`，cos ≥ `0.9993`） |
+| **Qwen3.5-2B** | 2B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **PP +11.0% / TG +40.1% 赢 FLM v1.0.16**（`39.73 tok/s`） |
+| **Qwen3.5-4B** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 17.39 tok/s（赢 FLM `17.24`）**；Win 6-BO 已验证 |
+| **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 17.42 tok/s**（PP `595 ms`，chart PASS） |
+| **Qwen3-VL-2B** | ViT + 2B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 31.17 tok/s**，无乱码（`50/50` smoke） |
+| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ 已验证（`39/50` exact，count `15/15`） |
+| **LFM3-VL-2B** | ViT + 2B LM | FP32 (host vision tower), q4_q4nx (LM) | 对话／视觉 VLM | ✅ **已修复**（`all_fused` `defer_win` + `attn_min_k` guard）；chart PASS |
+| **GOT-OCR2** | SAM ViT + 0.5B LM | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant) | OCR | ✅ 已验证（CER `8.98%` vs ref `9.10%`） |
+| **PP-OCRv5** | det + rec | FP32 (Paddle graph on disk), NPU graph attn >=600 tokens | OCR | ✅ 已验证（rec CER `1.63%`，约 `2.7 s`/页） |
+| **Whisper-V3-Turbo** | 0.8B | Q5_0 | ASR（语音转文字） | ✅ **Cold 快 1.93x / warm 打平 FLM v1.0.16**（`1,128 ms`） |
+| **Qwen3-ASR 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | ASR（语音转文字） | ✅ **`1,176 ms`** warm（`head 76 ms`，RSS `−891 MiB`） |
+| **Qwen3-TTS 12Hz 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | TTS（文字转语音） | ✅ **`15.47 s`** warm 128f（RTF `1.45x`，`prompt+spk 9 ms`） |
+| **D3-Decide (`lite` / `nano` / `mini` / `turbo` / `ultra`)** | 0.8B / 2B / 4B | Q8, Q4 | 决策（快速路由） |  |
+| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | BF16, q8_bfp16, q4_q4nx | 向量／重排 | ✅ **`75.7 ms`** vs FLM **`170.7 ms`（快 2.25x）** |
+| **bge-m3** | 0.6B XLM-R | Q4_K_M, F16, BF16, Q8_0 | 向量／重排 | ✅ **`59.9 ms`** warm（`dim=1024`） |
+| **Qwen3-Embedding 0.6B** | 0.6B | Q8_0, Q4_K_M, F16 | 向量／重排 | ✅ **`77.0 ms`** warm（`dim=1024`） |
+| **bge-reranker-v2-m3** | Cross-Encoder | Q4_K_M, F16, BF16 | 向量／重排 | ✅ **`144.0 ms`** warm（3 docs） |
+| **Qwen3-Reranker 0.6B** | Cross-Encoder (0.6B) | Q8_0, Q4_K_M, F16 | 向量／重排 | ✅ **`271.3 ms`** warm（3 docs） |
+| **SigLIP-Base-224** | Vision tower (768-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 已验证（每 100 张 `9.4 s` / `80.9 s`） |
+| **SigLIP-SO400M-384** | Vision tower (1152-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 已验证（每 100 张 `9.4 s` / `80.9 s`） |
+| **FLUX.2-klein-4B** | 4B DiT + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | 生图 | ✅ **`23.59 s`** warm（CPU VAE 比 NPU 快 **1.89x**） |
+| **Z-Image-Turbo** | Single-Stream DiT 30L + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | 生图 | ✅ **`34.99 s`** warm（CPU VAE 比 NPU 快 **1.97x**） |
+| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant, default), q4_q4nx (MBUFO_MOSS_QUANT=q4) | 生图 | ✅ 已验证（`1024²` 50s `2,845.6 s`，cos ≥ `0.9993`） |
 
 > 说明：`qwen3-asr-1.7b`、`qwen3-tts-12hz-1.7b`、`flux2-klein-4b`、`z-image-turbo`、`whisper-v3-turbo` 在 `model_mapping.json` 中均为 **NPU-only**（`supported_backends: ["npu"]`）；旧版 GPU sidecar 已移除。
 
