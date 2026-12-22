@@ -22,30 +22,18 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 **核心特點**
 
-- **多模型單端口**（[§1](#1-支援模型)、[§4](#4-啟動admin-與-mcp-指南)）：35 筆 `model_mapping.json` 條目與 10 張 in-process NPU 視覺／OCR／生圖卡片並行服務，可於 `/admin` 動態熱載入與卸載。
-- **高併發**（[§2](#2-高併發架構)）：單台 Strix Halo 節點在 16 路以上併發下維持滿載，每路最長可達 256K 上下文。
+- **多模型單端口**（[§1](#1-支援模型)、[§4](#4-啟動admin-與-mcp-指南)）：45 筆 `model_mapping.json` 條目（`29` GPU、`21` NPU 可用，含重疊）並行服務，可於 `/admin` 動態熱載入與卸載。
+- **高併發**（[§2](#2-高併發架構)）：單台 Strix Halo 節點可同時服務 16 路以上併發、每路最長 256K 上下文，並採防飢餓公平調度（25 萬 token 預填批次下短請求 TTFT 仍在次秒級）。
 - **公平排程**（[§2](#2-高併發架構)）：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死。
-- **投機解碼**（[§2](#2-高併發架構)）：支援 MTP（Qwen、Mistral 5 Nano）、DFlash2（Qwen、Glimmer 1.5）與 DSpark。
+- **投機解碼**（[§2](#2-高併發架構)）：支援 MTP（Flash-Next、Qwen4、Mistral 5 Nano、Tiel-Coder、Gemma 4 26B）、DFlash2（27B、Glimmer）與 DSpark（DeepSeek V4 Flash、Inkling-2-Mini）；各模型草稿種類見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)的投機草稿欄。
 - **FlashAttention 與 Split-K 注意力**（[§3](#3-低精度計算與成本優化)）：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近。
-- **高效 KV 快取**（[§3](#3-低精度計算與成本優化)）：分塊 INT8 與 4-bit 緊湊佈局，顯著降低每個會話佔用的記憶體。
+- **高效 KV 快取**（[§3](#3-低精度計算與成本優化)）：分塊 INT8 與 4-bit 緊湊佈局，KV 記憶體約減半（256K 會話：F16 6.44 GB → Q8 3.42 GB → Q4 1.81 GB）。
 - **低精度運算與量化格式**（[§3](#3-低精度計算與成本優化)）：支援 K 系列、IQ4、MXFP4、ROCmFP4 等降低記憶體頻寬與成本，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)。
 - **多模型 MCP Server**（[§4](#4-啟動admin-與-mcp-指南)）：單一端點統一整合 MCP 工具，涵蓋對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖等所有已載入模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
 - **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux（Strix Halo）與 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
 - **NPU 異構優化**：原生 XDNA2 fused decode layer、`d=64`/`d=128` FlashAttention、融合 QKV 與 AVX-512 BF16/VNNI `HostLmHead`（Q8/Q4）＋ `PoolFor` CPU 異構卸載；於 Qwen3.5-2B/4B 與 EmbeddingGemma 2 領先 `FLM v1.0.16`，Whisper-V3-Turbo warm 打平、cold 快 1.93x（[NPU 異構武功秘笈](docs/NPU_HETEROGENEOUS_PLAYBOOK.md)、[基準測試](docs/BENCHMARKS.md)）。
 
 **目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#4-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
-
----
-
-## MBufo 核心特性
-
-| 特性 | 指標 | 說明 |
-| --- | --- | --- |
-| **極速響應** | **短請求 TTFT 0.7 秒** | 具備防飢餓公平調度機制，短請求即便遭遇 25 萬 token 超長 Prefill 併發，首字延遲仍穩定壓在 0.7 秒內，保證輸出位元精確無失真。 |
-| **極限省容** | **KV 快取記憶體減半** | Blocked-Q8 快取架構讓單一 262,144 (256K) token 請求的 KV 佔用從 6.44 GB 驟降至 3.42 GB（4-bit 模式更可低至 1.81 GB）。 |
-| **全能託管** | **35 筆目錄條目**（`28` GGUF、`3` GPU safetensors）＋ **10 張 NPU 視覺／OCR／生圖卡片** | 單一 HTTP 端口統一服務，涵蓋對話、MoE、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖，支援動態熱載入與無重啟卸載。 |
-
-> §2 與 §3 中除 llama.cpp 對比以外的數據（混合批次、公平性、並發引擎對比、int8 WMMA）來自早期版本，記錄於 `docs/MIXED_BATCH.md` 與 `docs/KV-V4.md`。llama.cpp 對比與「基準測試」一節已在本版本重新測量。 Flash-Next Q8 KV prefill 數據（v0.41.2，約 1,611–1,669 tok/s）來自各自版本的 CHANGELOG，並未為本 README 重新測量。
 
 ---
 

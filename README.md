@@ -22,30 +22,18 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 
 **Key features**
 
-- **Multiple models, one port** ([§1](#1-supported-models), [§4](#4-setup-admin--mcp-guides)): 35 `model_mapping.json` entries plus 10 in-process NPU vision/OCR/image cards served side by side, hot-swapped from `/admin`.
-- **High concurrency** ([§2](#2-high-concurrency-architecture)): a single Strix Halo node stays saturated with 16+ concurrent streams, each with up to 256K tokens of context.
+- **Multiple models, one port** ([§1](#1-supported-models), [§4](#4-setup-admin--mcp-guides)): 45 `model_mapping.json` entries (`29` GPU, `21` NPU-capable, overlapping) served side by side, hot-swapped from `/admin`.
+- **High concurrency** ([§2](#2-high-concurrency-architecture)): a single Strix Halo node serves 16+ concurrent streams with up to 256K tokens of context each, with anti-starvation fairness (short-request TTFT stays sub-second under a 250K-token prefill batch).
 - **Fair scheduling** ([§2](#2-high-concurrency-architecture)): prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load.
-- **Speculative decoding** ([§2](#2-high-concurrency-architecture)): MTP (Qwen, Mistral 5 Nano), DFlash2 (Qwen, Glimmer 1.5) and DSpark drafting.
+- **Speculative decoding** ([§2](#2-high-concurrency-architecture)): MTP (Flash-Next, Qwen4, Mistral 5 Nano, Tiel-Coder, Gemma 4 26B), DFlash2 (27B, Glimmer) and DSpark (DeepSeek V4 Flash, Inkling-2-Mini) drafting; see the Speculative Draft column in [Model Catalog](docs/MODEL_CATALOG.md).
 - **FlashAttention and Split-K attention** ([§3](#3-low-precision-compute--memory-optimization)): WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K.
-- **Efficient KV cache** ([§3](#3-low-precision-compute--memory-optimization)): blocked INT8 and compact 4-bit layouts that cut the memory each session holds.
+- **Efficient KV cache** ([§3](#3-low-precision-compute--memory-optimization)): blocked INT8 and compact 4-bit layouts that roughly halve KV memory (256K session: 6.44 GB F16 → 3.42 GB Q8 → 1.81 GB Q4).
 - **Low-precision compute & quantization** ([§3](#3-low-precision-compute--memory-optimization)): K-quants, IQ4, MXFP4, ROCmFP4 and more reduce memory traffic and cost; see [Model Catalog](docs/MODEL_CATALOG.md).
 - **Multi-model MCP Server** ([§4](#4-setup-admin--mcp-guides)): unified MCP integration exposing loaded chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-generation models from one endpoint ([Setup & MCP Guide](docs/SETUP_AND_MCP.md)).
 - **Dual-OS support (Linux & Windows)**: runs natively on Linux (Strix Halo) and Windows (Krackan / Strix Halo, with `mbufo-tray` system-tray launcher), sharing the same `/admin` console, OpenAI-compatible API, and XDNA2 NPU kernels ([Windows NPU Port](docs/WINDOWS_NPU_PORT.md)).
 - **NPU + CPU heterogeneous optimization**: native XDNA2 fused decode layers, `d=64`/`d=128` FlashAttention, fused QKV, and AVX-512 BF16/VNNI `HostLmHead` (Q8/Q4) + `PoolFor` CPU offloading — beating `FLM v1.0.16` on Qwen3.5-2B/4B and EmbeddingGemma 2, and tying warm Whisper-V3-Turbo (1.93x faster cold) ([NPU Playbook](docs/NPU_HETEROGENEOUS_PLAYBOOK.md), [Benchmarks](docs/BENCHMARKS.md)).
 
 **Contents:** [Models](#1-supported-models) · [Concurrency](#2-high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#4-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
-
----
-
-## MBufo Key Highlights
-
-| Highlight | Metric | What it means |
-| --- | --- | --- |
-| **Instant Response** | **Short-request TTFT 0.7 s** | An anti-starvation fairness scheduler guarantees that short queries arriving during massive 250K-token prefill batches begin generating in 0.7 seconds with bit-exact greedy outputs. |
-| **Memory Efficiency** | **KV memory cut by ~50%** | The Blocked-Q8 cache holds a 262,144-token session in just 3.42 GB (compared to 6.44 GB for F16), with 4-bit value/key options reaching down to 1.81 GB. |
-| **Unified Serving** | **35 mapping entries** (`28` GGUF, `3` GPU safetensors) + **10 NPU vision/OCR/image cards** | A single HTTP port dynamically hosts and routes chat models, MoE, vision, OCR, ASR, TTS, decision, embeddings, rerankers, and image generation with zero-downtime hot swapping. |
-
-> Figures in §2 and §3 other than the llama.cpp comparison (mixed batch, fairness, the engine comparison under load, int8 WMMA) come from earlier releases and are documented in `docs/MIXED_BATCH.md` and `docs/KV-V4.md`. The llama.cpp comparison and the Benchmarks section were measured again for this release. The Flash-Next Q8 KV prefill figures (v0.41.2: about 1,611–1,669 tok/s) come from that release's CHANGELOG entry and were not re-measured for this README.
 
 ---
 
