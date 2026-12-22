@@ -17,8 +17,7 @@ MBufo's flagship models are **Qwen4-35B-A3B**, **Qwen3.8 Flash-Next** and **Mist
 | **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 2,040 (2K) / 2,012 (32K) / 2,079 (128K) tok/s | **78.5 JSON / 72.9 code / 67.3 repetitive (temp 0, MTP)**; plain 38 tok/s; 8 clients: 115 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
 
 Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the same 38 tok/s plain (prefill and MTP not measured).
-
-<img width="1429" alt="MBufo Multi-Model Router & Control Plane (/admin)" src="assets/mbufo-admin.png" />
+<img width="1276" height="830" alt="image" src="https://github.com/user-attachments/assets/ef64e236-27fc-438b-91aa-80b2a6fb5a0f" />
 
 **Key features**
 
