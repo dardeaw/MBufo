@@ -3,6 +3,26 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.3.1 (2026-12-22) - Glimmer prompt-cache corruption fix, tools speculative decoding, slow-prefill slicing
+
+Patch release with one commit since v1.3.0 (`8e82fb494`), confined to the Muse Glimmer 1.5 runner/engine and the shared generation scheduler. Deployed to production as `mbufo-v1.2.0-r8` on `.55` (port 8741).
+
+### Bug fixes
+
+- **Glimmer prompt-cache restore leaked response header tokens** (`8e82fb494`): a fully restored prompt never reaches `Prefill`, so the recipient output translator (`glimmer_v15::OutputTranslator`) was never reset and inherited the previous request's stream state; the next response's `to=self<|message|>` header passed through verbatim and every answer on a reused lane started with it. `RestoreOrFork` now resets the translator. Reproduced with identical prompts against a warm-cache server (speculative on and off); snapshot KV/logits were verified identical -- the bug was output-stage state, not the snapshot.
+- **Pending anchor forwarded at step-budget end** (`8e82fb494`): the speculative step forwarded the pending token whenever a round filled the per-step `max_tokens` budget, which is not request end; it now forwards only on an actual stop, with the session truncated to exactly the visible history (`Session::TruncateTo`) so prompt-cache snapshots cover the published tokens.
+
+### New features
+
+- **Glimmer speculative decoding for greedy `tools` requests** (`8e82fb494`): rounds run while the lazy tool grammar admits the full vocabulary, with a sampler-following selector applying the mask at any verify row where it closes; a restrictive position ends speculation for the rest of the request. Measured on `.55` (Glimmer Q4, tools, greedy): **12.7 -> 19.5-25.0 tok/s**, with identical tool name/arguments (plain-text continuations may diverge at near-tie tokens due to verify-batch numerics, as with any batched decode).
+- **Draft priming from prompt-cache snapshots** (`8e82fb494`): snapshots now carry the prompt tap features (bf16) alongside KV, so a restored prefix primes the DFlash draft again instead of decoding plainly; a full-hit restore primes lazily at first decode (`Session::SyncedTokens`). Cache-hit requests now speculate at the cold rate (identical draft counts; ~44 tok/s vs ~13 tok/s plain on the reference prompt). Snapshots whose features do not cover the retained rows leave the draft unprimed rather than priming on gaps.
+- **Slow-prefill slicing for lone requests** (`8e82fb494`, scheduler): models measured below 1000 tok/s prefill now step in ~3 s slices on multi-session servers so admission/cancellation is not blocked behind a single 12K-25K pass (a 10-token request once waited 11.5 s behind a Glimmer 6K prompt). Fast models are unaffected after the first bounded step learns the rate: Mistral 5 Nano prefill re-measured 2024 / 2121 / 2136 tok/s at 2K / 16K / 64K (vs 2040 / 2114 / 2147 in v1.3.0).
+
+### Validation (.55, Glimmer Q4)
+
+- Cold/warm x speculative on/off outputs identical; 4-concurrent and sequential cache-hit outputs match r7 (one section differs only by a batch-vs-serial greedy tie-break; both variants are r7 outputs).
+- `tools/bench/verify_suite.py` (speculative on): OVERALL PASS -- semantic 3/3, tools-noop 3/3, tool ladder 12/12.
+
 ## v1.3.0 (2026-12-21) - Concurrent prefill, Glimmer 1.5 & Mistral 5 Nano vision/speculative, NPU prefix cache & rotated KV
 
 Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bringing multimodal vision and default speculative decoding to both **Muse Glimmer 1.5** and **Mistral 5 Nano**, all-engine concurrent prefill (`PrefillChunks`), unified **NPU prefix cache + shared sampling/JSON constraints + adaptive Hadamard-rotated KV quantization** with fused AVX-512 attention, and consolidated benchmark/documentation standards.
