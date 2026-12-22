@@ -3231,10 +3231,22 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   // multi-turn growth from O(n^2) replays into O(n) prefix + delta.
   std::size_t start = 0;
   const auto prev = impl_->synced_.Tokens();
-  if (!prev.empty() && impl_->synced_.Valid() && prompt.size() >= prev.size() &&
-      impl_->length >= prev.size() &&
-      std::equal(prev.begin(), prev.end(), prompt.begin())) {
-    start = prev.size();
+  if (!prev.empty() && impl_->synced_.Valid() && impl_->length >= prev.size()) {
+    // Longest valid KV prefix: the ledger may diverge from the rendered
+    // prompt partway (retained state carries generated tokens). Forward
+    // only from the divergence point instead of a full resync.
+    std::size_t common = 0;
+    const std::size_t lim = std::min(prev.size(), prompt.size());
+    while (common < lim && prev[common] == prompt[common]) ++common;
+    if (common == prev.size() && prompt.size() >= prev.size()) {
+      start = prev.size();
+    } else if (common > 0 && common < prompt.size()) {
+      start = common;
+      impl_->length = common;  // rows past common are overwritten below
+    } else {
+      impl_->length = 0;
+      impl_->mtp_blk_dirty = true;
+    }
   } else {
     impl_->length = 0;
     // A full resync rewrites the KV caches from position 0; a blocked-KV

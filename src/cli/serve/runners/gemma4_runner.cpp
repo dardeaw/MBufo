@@ -870,7 +870,8 @@ public:
           .logprobs = std::move(logprobs),
       });
     }
-    gemma.set_position(gemma.position() + block.size());
+    gemma.set_position(gemma.position() +
+                       (stop ? step.selections.size() : block.size()));
     step.stop = stop;
     return step;
   }
