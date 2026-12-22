@@ -2020,7 +2020,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   const bool inkling = format == ToolFormat::kInkling;
   const std::string_view marker =
       inkling ? "<|message_model|>"
-      : (gemma || atem) ? (gemma ? "<|tool_call>" : "<atem:function_calls>")
+      : (gemma || atem) ? (gemma ? "<|tool_call" : "<atem:function_calls")
             : deepseek ? "<｜DSML｜tool_calls>" : "<tool_call>";
   const auto end = literal(format == ToolFormat::kJson ? "}</tool_call>"
                             : inkling ? "}<|end_message|>"
@@ -2144,6 +2144,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
       atem ? text_until("</atem:function_calls>", after) : UINT32_MAX;
   const std::uint32_t atem_args =
       atem ? text_until("</atem:invoke>", atem_tail) : UINT32_MAX;
+  // The prose automaton transitions on the envelope PREFIX; the call
+  // arm must then consume the closing '>' before the invoke/call body.
+  // A deviating byte after the prefix (pythonic '(', fused parameter
+  // name, replacement char) is masked out instead of falling back to
+  // prose, so malformed envelopes cannot be generated under constraint.
+  const std::uint32_t envelope_gt =
+      (gemma || atem) ? literal(">") : UINT32_MAX;
   if (inkling) {
     const auto msg_model = literal("<|message_model|>");
     const auto think_open = literal("<|content_thinking|>");
@@ -2172,11 +2179,13 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
         : deepseek ? "\n<｜DSML｜invoke name=\"" + name + "\">\n"
                    : "\n<function=" + name + ">\n");
     if (gemma) {
-      grammar->rules_[calls].push_back({begin, gemma_args, after});
+      grammar->rules_[calls].push_back(
+          {envelope_gt, begin, gemma_args, after});
       continue;
     }
     if (atem) {
-      grammar->rules_[calls].push_back({begin, atem_args, after});
+      grammar->rules_[calls].push_back(
+          {envelope_gt, begin, atem_args, after});
       continue;
     }
     if (const auto found = imported.find(arguments.get());
