@@ -14,7 +14,7 @@ MBufo's flagship models are **Qwen4-35B-A3B**, **Qwen3.8 Flash-Next** and **Mist
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s (2K) / 2,735 (128K) | 87 tok/s prose, MTP/DFlash2 speculative | Single-stream table in [§2](#2-high-concurrency-architecture). |
 | **Qwen3.8 Flash-Next** (125B-A6B) ROCmFP4 | 1,733 tok/s (2K) / 1,585 (128K) | 54 tok/s prose, 78 repetitive (MTP) | Single-stream table in [§2](#2-high-concurrency-architecture). |
-| **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 1,974 (2K) / 2,103 (32K) / 2,028 (128K) tok/s | **57 prose / 65 repetitive with MTP** (greedy output identical); 4 clients: 97 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
+| **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 2,040 (2K) / 2,012 (32K) / 2,079 (128K) tok/s | 37 prose/fibonacci (temp 0.4, draft off), **78.5 JSON / 72.9 code / 67.3 repetitive (temp 0, MTP)**; plain 38 tok/s; 8 clients: 115 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
 
 Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the same 38 tok/s plain (prefill and MTP not measured).
 
@@ -112,9 +112,9 @@ One request at a time on one Strix Halo node, cold KV, F16 KV, speculative decod
 | 27B FP4-FAST | 534 | 512 | 392 | 22.5 | 52.5 |
 | Qwen4-35B Q4_K_XL | 3051 | 2950 | 2735 | 87.1 | 69.1 |
 | Qwen4-35B Q4_K_M | 3074 | 2937 | 2732 | 81.0 | 218.5 |
-| Mistral 5 Nano MXFP4_MOE | 1974 | 2103 | 2028 | 57.1 | 65.4 |
+| Mistral 5 Nano MXFP4_MOE | 2040 | 2012 | 2079 | 37.0* | 67.3 |
 
-Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 140000`): prefill on synthetic text prompts of about 2K / 32K / 128K tokens (2,070 / 32,264 / 127,744), decode over 400 greedy tokens (essay prompt / "banana x200" prompt). Plain decode is 38 tok/s on a short prompt.
+Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 262144`, re-measured 2026-12-22, idle machine): prefill flat at ~2.0K tok/s from 2K to 246K (1,689–246,276 actual tokens); decode scenarios via `v2fast_bench.py --phase decode`: prose/fibonacci at temp 0.4 run at plain speed (37.0*, draft disengaged at temp > 0), JSON/code/repetitive at temp 0 double with MTP (78.5 / 72.9 / 67.3). Plain decode is 38 tok/s. Full ladder and C1–C8 throughput in [BENCHMARKS.md](docs/models/mistral-5-nano/BENCHMARKS.md).
 
 ### Engine Comparison Under Load (MTP Enabled)
 
@@ -281,25 +281,25 @@ Conditions (re-measured for this release, through the HTTP server): cold KV (uni
 
 | Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 1974 |
-| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | — |
-| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2103 |
-| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | — |
-| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2028 |
-| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | — |
+| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 |
+| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 |
+| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 |
+| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 |
+| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 |
+| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 |
 
 
 ### Decode (tok/s; speculative enabled where the model has a draft: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP)
 
 | Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 57.1 |
-| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | — |
-| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | — |
-| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | — |
-| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 65.4 |
+| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* |
+| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* |
+| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 |
+| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 |
+| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 |
 
-Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 140000`): prefill measured on ~2K / 32K / 128K-token prompts (2,070 / 32,264 / 127,744); decode over 400 greedy tokens, where the prose row is an essay prompt and the repetitive row a "banana x200" prompt (plain decode without MTP: 38 tok/s). "—" = not measured yet.
+Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 262144`, re-measured 2026-12-22 on an idle machine): prefill flat at ~2.0K tok/s from 2K to 246K; decode via `v2fast_bench.py --phase decode` (256 tokens). *Prose/fibonacci at temp 0.4 run at plain speed — the draft disengages above temp 0 (37.0 tok/s); the temp-0 rows roughly double with MTP (plain decode: 38 tok/s).
 
 Note: Both `Qwen4-35B-A3B` `UD-Q4_K_M` (recommended) and `UD-Q4_K_XL` pass `tool_ladder.py` (`0..32K`) **18/18**.
 
