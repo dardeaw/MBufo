@@ -55,7 +55,7 @@ constexpr std::uint32_t kRows = 16;               // queries per wave (one WMMA 
 constexpr std::uint32_t kKeys = 64;               // keys per K/V tile
 constexpr std::uint32_t kKeyBlocks = kKeys / 16;  // 4 key blocks per tile
 constexpr std::uint32_t kVtStride = kKeys + 8;    // V^T tile row stride (halves)
-constexpr std::uint32_t QB = 2;  // 16-query blocks per block: 2x the queries share every K/V tile load
+constexpr std::uint32_t QB = 4;  // 16-query blocks per block: 4x the queries share every K/V tile load (Radiance-style wider query tile: fewer K/V re-reads at long context)
 
 template <std::uint32_t kHeadDim, std::uint32_t kHeadWaves, std::uint32_t kQBlocks>
 __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks) void FlashWmmaKernel(
@@ -209,8 +209,10 @@ __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks) void FlashWmmaKernel(
       for (std::uint32_t t = 0; t < 4; ++t) own[kbk][t] = PackHalves(pw[2 * t], pw[2 * t + 1]);
     }
     l_run = l_run * alpha + psum;
+    if (alpha != 1.0F) {
 #pragma unroll
-    for (std::uint32_t dt = 0; dt < kDimTiles; ++dt) o_acc[dt] *= alpha;
+      for (std::uint32_t dt = 0; dt < kDimTiles; ++dt) o_acc[dt] *= alpha;
+    }
 
     // O^T += V^T P^T: B operand per key block = [even keys 0..14 | odd keys 1..15] of this lane's query.
 #pragma unroll
