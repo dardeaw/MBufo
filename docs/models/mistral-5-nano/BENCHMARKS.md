@@ -67,11 +67,11 @@ Server-side `completion_tokens_per_second`, MTP on:
 
 | Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | --- |
-| prose | 0.4 | 256 | 37.0 tok/s | none (draft disengaged at temp > 0) |
-| fibonacci | 0.4 | 256 | 37.0 tok/s | none |
-| json | 0 | 101 | 78.5 tok/s | 62 / 98 |
-| greedy code | 0 | 128 | 72.9 tok/s | 72 / 109 |
-| repetitive | 0 | 256 | 67.3 tok/s | 133 / 230 |
+| prose | 0.4 | 256 | 36.7 tok/s | none (draft disengaged at temp > 0, re-measured with MTP on) |
+| fibonacci | 0.4 | 256 | 36.6 tok/s | none |
+| json | 0 | 101 | 82.5 tok/s | 64 / 93 |
+| greedy code | 0 | 128 | 76.1 tok/s | 76 / 111 |
+| repetitive | 0 | 256 | 75.5 tok/s | 151 / 230 |
 
 Plain (no-MTP) decode is 38 tok/s; at temperature 0 the MTP sidecar roughly
 doubles it on structured and repetitive output.
