@@ -332,6 +332,97 @@ void ApplyInputRows(const std::vector<Session::InputRows>& spans, float* dst,
   }
 }
 
+// Token ledger mirroring KV rows [0, length): Sync forwards only the
+// delta when the ledger is valid and matches the prompt prefix.
+// Speculative verify rounds perform KV surgery past the anchor, so they
+// run under a Surgery guard: BeginSurgery invalidates the ledger and
+// Commit rebuilds it for exactly the forwarded tokens. An uncommitted
+// guard at scope exit is a programming error (abort in debug builds;
+// release logs and keeps the invalid state, which Sync treats as a
+// full resync -- slow but correct). There is deliberately no clear():
+// every invalidation is an explicit Reset/Invalidate paired with a
+// length reset, or a Surgery.
+struct SyncedLedger {
+  std::vector<std::int32_t> tokens;
+  bool valid{true};
+  [[nodiscard]] bool empty() const noexcept { return tokens.empty(); }
+  [[nodiscard]] std::size_t size() const noexcept { return tokens.size(); }
+  [[nodiscard]] std::span<const std::int32_t> Tokens() const noexcept {
+    return tokens;
+  }
+  [[nodiscard]] bool ValidFor(std::size_t length) const noexcept {
+    return valid && tokens.size() == length;
+  }
+  void Reset() noexcept {
+    tokens.clear();
+    valid = true;
+  }
+  void Invalidate() noexcept {
+    tokens.clear();
+    valid = false;
+  }
+  void Rebuild(std::span<const std::int32_t> forwarded) {
+    tokens.assign(forwarded.begin(), forwarded.end());
+    valid = true;
+  }
+  void AppendToken(std::int32_t token) {
+    if (valid) tokens.push_back(token);
+  }
+  void AppendTokens(std::span<const std::int32_t> forwarded) {
+    if (valid) tokens.insert(tokens.end(), forwarded.begin(), forwarded.end());
+  }
+  void AppendIfSynced(std::size_t length_before,
+                      std::span<const std::int32_t> forwarded) {
+    if (ValidFor(length_before)) AppendTokens(forwarded);
+  }
+  void TruncateTo(std::size_t n) {
+    if (valid && tokens.size() > n) tokens.resize(n);
+  }
+  class Surgery {
+   public:
+    explicit Surgery(SyncedLedger& ledger) : ledger_(&ledger) {
+      ledger_->valid = false;
+    }
+    Surgery(const Surgery&) = delete;
+    Surgery& operator=(const Surgery&) = delete;
+    Surgery(Surgery&& other) noexcept
+        : ledger_(other.ledger_), committed_(other.committed_) {
+      other.ledger_ = nullptr;
+    }
+    ~Surgery() {
+      if (!committed_ && ledger_ != nullptr) {
+#ifndef NDEBUG
+        std::fprintf(stderr,
+                     "[glimmer] FATAL synced ledger surgery exited "
+                     "without Commit\n");
+        std::abort();
+#else
+        std::fprintf(stderr,
+                     "[glimmer] synced ledger surgery exited without "
+                     "Commit (resync fallback)\n");
+#endif
+      }
+    }
+    void Commit(std::span<const std::int32_t> forwarded) {
+      ledger_->Rebuild(forwarded);
+      committed_ = true;
+    }
+    void Commit(std::span<const std::int32_t> prefix,
+                std::span<const std::int32_t> appended) {
+      ledger_->tokens.assign(prefix.begin(), prefix.end());
+      ledger_->tokens.insert(ledger_->tokens.end(), appended.begin(),
+                             appended.end());
+      ledger_->valid = true;
+      committed_ = true;
+    }
+
+   private:
+    SyncedLedger* ledger_;
+    bool committed_{false};
+  };
+  [[nodiscard]] Surgery BeginSurgery() { return Surgery(*this); }
+};
+
 struct Session::Impl {
   SessionBuffers buffers;
   std::vector<Session::InputRows> input_rows;  ///< image feature spans
@@ -375,7 +466,7 @@ struct Session::Impl {
   std::vector<sampling::TokenLogprobs> last_round_logprobs;
   /// Previously synced prompt tokens: append-only growth forwards only the
   /// delta (O(n) prefix + delta instead of O(n^2) replays).
-  std::vector<std::int32_t> synced_;
+  SyncedLedger synced_;
   /// Zero-based tapped layer outputs for draft feature capture (empty =
   /// taps disabled). Staging holds the last forwarded row per tap.
   std::vector<std::uint32_t> tap_layers_;
@@ -1506,8 +1597,7 @@ bool Session::DecodeBatchImpl(std::span<BatchItem> items, bool exact,
     for (std::size_t i = 0; i < items.size(); ++i) {
       if (!synced_ok[i]) continue;
       auto& impl = *items[i].session->impl_;
-      impl.synced_.insert(impl.synced_.end(), items[i].tokens.begin(),
-                           items[i].tokens.end());
+      impl.synced_.AppendTokens(items[i].tokens);
     }
   };
   if (DecodeBatchJoint(items)) {
@@ -1698,10 +1788,10 @@ bool Session::DecodeBatchWithChunk(std::span<BatchItem> decodes,
   // Mirror Sync's start selection exactly: the chunk must begin where Sync
   // would begin forwarding, otherwise the legacy path owns this prompt.
   auto& cimpl = *cs->impl_;
-  const auto& prev = cimpl.synced_;
+  const auto prev = cimpl.synced_.Tokens();
   std::size_t start = 0;
   if (!prev.empty() && chunk.prompt.size() >= prev.size() &&
-      cimpl.length == prev.size() &&
+      cimpl.synced_.ValidFor(cimpl.length) &&
       std::equal(prev.begin(), prev.end(), chunk.prompt.begin())) {
     start = prev.size();
   }
@@ -1717,7 +1807,7 @@ bool Session::DecodeBatchWithChunk(std::span<BatchItem> decodes,
       *error_msg = error;
     return false;
   }
-  cimpl.synced_.assign(chunk.prompt.begin(), chunk.prompt.end());
+  cimpl.synced_.Rebuild(chunk.prompt);
   return true;
 }
 
@@ -1749,9 +1839,9 @@ bool Session::PrefillBatch(std::span<const ChunkItem> chunks, std::string* error
     if (chunks[i].offset >= chunks[i].prompt.size()) return refuse("glimmer prefill chunk is empty");
     if (chunks[i].prompt.size() > s->impl_->capacity) return refuse("glimmer prefill prompt exceeds KV capacity");
     auto& impl = *s->impl_;
-    const auto& prev = impl.synced_;
+    const auto prev = impl.synced_.Tokens();
     std::size_t start = 0;
-    if (!prev.empty() && chunks[i].prompt.size() >= prev.size() && impl.length == prev.size() &&
+    if (!prev.empty() && chunks[i].prompt.size() >= prev.size() && impl.synced_.ValidFor(impl.length) &&
         std::equal(prev.begin(), prev.end(), chunks[i].prompt.begin()))
       start = prev.size();
     if (start != chunks[i].offset) return refuse("glimmer prefill chunk does not continue the synced prefix");
@@ -1854,7 +1944,7 @@ bool Session::PrefillBatch(std::span<const ChunkItem> chunks, std::string* error
     ForwardFinish(*chunks[i].session, rows[i], impl.length, stream, /*all_logits=*/false);
   }
   (void)hipStreamSynchronize(stream);
-  for (std::size_t i = 0; i < count; ++i) chunks[i].session->impl_->synced_.assign(chunks[i].prompt.begin(), chunks[i].prompt.end());
+  for (std::size_t i = 0; i < count; ++i) chunks[i].session->impl_->synced_.Rebuild(chunks[i].prompt);
   return true;
 }
 bool Session::Verify(std::span<const std::int32_t> tokens,
@@ -1969,10 +2059,15 @@ bool Session::SpeculativeRound(speculative::IDraftBackend& draft,
   // Plain step shared by the spec-off / no-room / no-proposal paths.
   // It advances the target AND the draft (bonus-equivalent single row),
   // keeping the two in lockstep.
+  auto surgery = impl_->synced_.BeginSurgery();
   auto plain_step = [&](std::string* err) -> bool {
     out->assign(1, T0);
     if (!Forward({&T0, 1}, P, err))
       return false;
+    {
+      const std::int32_t one[1] = {T0};
+      surgery.Commit(prefix, std::span<const std::int32_t>(one, 1));
+    }
     if (dflash->primed()) {
       std::vector<float> anchor_feats(feat_width);
       if (!CopyTappedRow(anchor_feats, err))
@@ -2006,9 +2101,8 @@ bool Session::SpeculativeRound(speculative::IDraftBackend& draft,
   advisory.reserve(prefix.size());
   for (const std::int32_t t : prefix)
     advisory.push_back(static_cast<tokenization::TokenId>(t));
-  // The verify below performs KV surgery past P; drop the
-  // incremental-Sync marker conservatively (next Sync fully resyncs).
-  impl_->synced_.clear();
+  // The verify below performs KV surgery past P; the ledger was
+  // invalidated by the Surgery guard and is rebuilt at commit.
   auto proposal = draft.Propose(advisory, P, k);
   if (proposal.tokens.empty())
     return plain_step(error_msg);
@@ -2065,9 +2159,13 @@ bool Session::SpeculativeRound(speculative::IDraftBackend& draft,
   for (std::uint32_t i = 0; i < accepted; ++i)
     commit_toks.push_back(proposal.tokens[i]);
   commit_toks.push_back(static_cast<tokenization::TokenId>(bonus));
-  impl_->synced_.assign(prefix.begin(), prefix.end());
-  for (const auto t : commit_toks)
-    impl_->synced_.push_back(static_cast<std::int32_t>(t));
+  {
+    std::vector<std::int32_t> committed_ids;
+    committed_ids.reserve(commit_toks.size());
+    for (const auto t : commit_toks)
+      committed_ids.push_back(static_cast<std::int32_t>(t));
+    surgery.Commit(prefix, committed_ids);
+  }
   std::vector<float> commit_feats;
   commit_feats.reserve(static_cast<std::size_t>(accepted + 1) * feat_width);
   for (std::uint32_t j = 0; j < accepted; ++j) {
@@ -2119,6 +2217,7 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   const std::uint32_t L = impl_->length;  // forwarded tokens; the pending anchor sits at position L
   const std::int32_t pending = committed.back();
   if (L + 1 > impl_->capacity) return fail("glimmer context exhausted");
+  auto surgery = impl_->synced_.BeginSurgery();
   const auto append_to_draft = [&](std::span<const std::int32_t> toks, std::span<const float> feats,
                                    std::uint32_t position) {
     std::vector<tokenization::TokenId> ids(toks.begin(), toks.end());
@@ -2133,11 +2232,7 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   const auto plain_step = [&](std::string* err) -> bool {
     impl_->last_round_logprobs.clear();
     if (!Forward({&pending, 1}, L, err)) return false;
-    if (impl_->synced_.size() == L) {
-      impl_->synced_.push_back(pending);
-    } else {
-      impl_->synced_.assign(committed.begin(), committed.end());
-    }
+    surgery.Commit(committed);
     if (dflash->primed()) {
       std::vector<float> anchor_feats(feat_width);
       if (!CopyTappedRow(anchor_feats, err)) return false;
@@ -2160,7 +2255,7 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   std::vector<tokenization::TokenId> advisory;
   advisory.reserve(committed.size());
   for (const std::int32_t t : committed) advisory.push_back(static_cast<tokenization::TokenId>(t));
-  impl_->synced_.clear();  // the verify below performs KV surgery past L
+  // (ledger invalidated by the Surgery guard above; rebuilt at commit)
   const bool prof = std::getenv("GLIMMER_SPEC_PROF") != nullptr;
   const auto tp0 = std::chrono::steady_clock::now();
   auto proposal = dflash->ProposeFromPending(advisory, k);
@@ -2241,9 +2336,13 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   // rebuild it for exactly the forwarded tokens (anchor + accepted
   // drafts) so the next Sync extends incrementally instead of
   // resyncing the whole prompt.
-  impl_->synced_.assign(committed.begin(), committed.end());
-  for (std::uint32_t i = 0; i < accepted; ++i)
-    impl_->synced_.push_back(static_cast<std::int32_t>(proposal.tokens[i]));
+  {
+    std::vector<std::int32_t> accepted_ids;
+    accepted_ids.reserve(accepted);
+    for (std::uint32_t i = 0; i < accepted; ++i)
+      accepted_ids.push_back(static_cast<std::int32_t>(proposal.tokens[i]));
+    surgery.Commit(committed, accepted_ids);
+  }
   {
     auto& impl = *impl_;
     const std::size_t vocab = impl.host_logits.size();
@@ -2548,10 +2647,12 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     const hipError_t st = hipDeviceSynchronize();
     std::fprintf(stderr, "[sb] %s lane=%u -> %s\n", what, lane, hipGetErrorString(st));
   };
+  std::vector<SyncedLedger::Surgery> surgeries;
+  surgeries.reserve(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     auto& it = items[i];
     auto& ln = lanes[i];
-    it.session->impl_->synced_.clear();  // the verify performs KV surgery past L
+    surgeries.emplace_back(it.session->impl_->synced_);
     if (ln.k > 0) {
       std::vector<tokenization::TokenId> advisory;
       advisory.reserve(it.committed.size());
@@ -2598,9 +2699,14 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     for (std::uint32_t t = 0; t < accepted; ++t) it.out->push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
     it.out->push_back(bonus);
     impl.length = ln.L + accepted + 1;
-    impl.synced_.assign(it.committed.begin(), it.committed.end());
-    for (std::uint32_t t = 0; t < accepted; ++t)
-      impl.synced_.push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
+    {
+      std::vector<std::int32_t> accepted_ids;
+      accepted_ids.reserve(accepted);
+      for (std::uint32_t t = 0; t < accepted; ++t)
+        accepted_ids.push_back(
+            static_cast<std::int32_t>(ln.proposal.tokens[t]));
+      surgeries[i].Commit(it.committed, accepted_ids);
+    }
     (void)hipMemcpyAsync(impl.logits, i0.verify_logits + static_cast<std::size_t>(row_offset[i] + accepted) * vocab,
                          vocab * sizeof(float), hipMemcpyDeviceToDevice, stream);
     (void)hipMemcpyAsync(impl.host_logits.data(), impl.logits, vocab * sizeof(float), hipMemcpyDeviceToHost, stream);
@@ -2643,7 +2749,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   // full resync from 0. This turns append-only multi-turn growth from O(n^2)
   // replays into O(n) prefix + delta.
   std::size_t start = 0;
-  const auto& prev = impl_->synced_;
+  const auto prev = impl_->synced_.Tokens();
   // Length must match the synced prefix exactly: tokens evaluated past
   // it leave a stale tail that a zero-length delta would never refresh
   // (stale length and last-row logits), so any drift forces resync.
@@ -2652,7 +2758,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   // rendered form in the next turn differs), KV rows [0, common) are
   // still valid: truncate there and forward only the delta instead of
   // resyncing the whole prompt (~20 s at 10K tokens).
-  if (!prev.empty() && impl_->length == prev.size()) {
+  if (!prev.empty() && impl_->synced_.ValidFor(impl_->length)) {
     const std::size_t lim = std::min(prev.size(), prompt.size());
     std::size_t common = 0;
     while (common < lim && prev[common] == prompt[common]) ++common;
@@ -2745,15 +2851,16 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
       off += len;
     }
   }
-  impl_->synced_.assign(prompt.begin(), prompt.end());
+  impl_->synced_.Rebuild(prompt);
   (void)hipStreamSynchronize(0);
   return true;
 }
 
 bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
-  const bool synced_valid = impl_->synced_.size() == impl_->length;
+  const std::uint32_t length_before = impl_->length;
   if (!Forward({&token, 1}, impl_->length, error_msg)) return false;
-  if (synced_valid) impl_->synced_.push_back(token);
+  impl_->synced_.AppendIfSynced(
+      length_before, std::span<const std::int32_t>(&token, 1));
   return true;
 }
 
@@ -2763,7 +2870,7 @@ std::span<const float> Session::Logits() const noexcept {
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
 
-std::span<const std::int32_t> Session::SyncedTokens() const noexcept { return impl_->synced_; }
+std::span<const std::int32_t> Session::SyncedTokens() const noexcept { return impl_->synced_.Tokens(); }
 
 void Session::TruncateTo(std::uint32_t n) noexcept {
   if (n >= impl_->length) return;
@@ -2771,13 +2878,13 @@ void Session::TruncateTo(std::uint32_t n) noexcept {
   // Rows [0, n) keep their tokens; shrink the ledger with the length
   // instead of dropping it (dropping forced the next Sync to resync
   // the whole prompt on retained-lane continuation).
-  if (impl_->synced_.size() > n) impl_->synced_.resize(n);
+  impl_->synced_.TruncateTo(n);
 }
 
 void Session::SetInputRows(std::span<const InputRows> rows, const std::string& key) {
   auto& impl = *impl_;
   if (key != impl.rows_key) {
-    impl.synced_.clear();
+    impl.synced_.Reset();
     impl.length = 0;
     impl.rows_key = key;
   }
@@ -2816,10 +2923,10 @@ bool SnapFail(std::string* error_msg, const char* what) {
 
 std::size_t Session::SnapshotPayloadBytes() const noexcept {
   const auto& impl = *impl_;
-  if (impl.length == 0 || impl.host_logits.empty() || impl.synced_.size() != impl.length) return 0;
+  if (impl.length == 0 || impl.host_logits.empty() || !impl.synced_.ValidFor(impl.length)) return 0;
   const auto& c = model_->weights_->config;
   const bool blocked = model_->options_.kv_cache_quant == "q8";
-  return sizeof(SnapshotHeader) + impl.synced_.size() * sizeof(std::int32_t) +
+  return sizeof(SnapshotHeader) + impl.synced_.Tokens().size() * sizeof(std::int32_t) +
          impl.host_logits.size() * sizeof(float) +
          static_cast<std::size_t>(c.num_layers) * 2 * impl.length * SnapKvRowBytes(c, blocked);
 }
@@ -2834,12 +2941,12 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   const std::uint32_t rb = SnapKvRowBytes(c, blocked);
   const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, impl.length, blocked ? 1u : 0u, c.num_layers, rb,
                               static_cast<std::uint32_t>(impl.host_logits.size()),
-                              static_cast<std::uint32_t>(impl.synced_.size())};
+                              static_cast<std::uint32_t>(impl.synced_.Tokens().size())};
   std::uint8_t* out = destination.data();
   std::memcpy(out, &header, sizeof(header));
   out += sizeof(header);
-  std::memcpy(out, impl.synced_.data(), impl.synced_.size() * sizeof(std::int32_t));
-  out += impl.synced_.size() * sizeof(std::int32_t);
+  std::memcpy(out, impl.synced_.Tokens().data(), impl.synced_.Tokens().size() * sizeof(std::int32_t));
+  out += impl.synced_.Tokens().size() * sizeof(std::int32_t);
   std::memcpy(out, impl.host_logits.data(), impl.host_logits.size() * sizeof(float));
   out += impl.host_logits.size() * sizeof(float);
   const std::size_t bytes = static_cast<std::size_t>(impl.length) * rb;
@@ -2881,7 +2988,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   in += logits.size() * sizeof(float);
   // Invalidate first: a failed copy must not leave a session that looks valid at its old length.
   impl.length = 0;
-  impl.synced_.clear();
+  impl.synced_.Invalidate();
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     void* k = blocked ? static_cast<void*>(impl.buffers.kv_bk[il]) : static_cast<void*>(impl.buffers.kv_k[il]);
     void* v = blocked ? static_cast<void*>(impl.buffers.kv_bv[il]) : static_cast<void*>(impl.buffers.kv_v[il]);
@@ -2894,7 +3001,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   if (hipMemcpy(impl.logits, logits.data(), logits.size() * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
     return SnapFail(error_msg, "glimmer restore logits copy failed");
   impl.host_logits = std::move(logits);
-  impl.synced_ = std::move(synced);
+  impl.synced_.Rebuild(synced);
   impl.length = h.length;
   return true;
 }
