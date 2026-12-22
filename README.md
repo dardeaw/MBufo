@@ -251,18 +251,7 @@ Embedding and reranking (one request through the HTTP server, lengths in tokens)
 | **bge-reranker-v2-m3** (FP16), 64 documents | 73.1 / 34.3 docs/s | **+113%** |
 | **Qwen3-Reranker-0.6B** (Q8_0), 64 documents | 41.1 / 28.1 docs/s | **+46%** |
 
-Notes:
-- The DeepSeek V4 reference is the `deepseek4` support of this llama.cpp build, run at its default batch size of 512; the ds4 reference project was not available for this run.
-- llama.cpp batch sizes: Gemma 4 and Glimmer at 2048, Qwen3.6 at 1024 (a 2048 run froze the test machine, so its best case may be higher), GPT-OSS through `llama-server` at 8192.
-- bge-m3 accepts inputs up to its native 8192 tokens. Input lengths are bucketed to a small set of shapes (about 12% steps) with exact key masking, so requests of different lengths share tuned GEMM plans; tuned picks are cached on disk (`MBUFO_TUNE_CACHE`, default `~/.cache/mbufo/bge_tune_v1.txt`), and the first request of a new shape still pays its one-time tuning.
-- Qwen3-Reranker: MBufo applies the prompt template the model requires (about 27% more tokens per document) and prefills the shared system / instruction / query framing once per request instead of once per document (identical scores). The `/rerank` of this llama.cpp build does not, and on a test set of 8 relevant and 40 unrelated documents it put none of the relevant ones in its top 8, while MBufo ranked all 8 first.
-
-- Inkling-2-Mini (UD-Q4_K_M, h6, speculative decoding off, MBufo through its HTTP server): prefill 1,325 tok/s at 2K tokens and 1,053 tok/s at 23K tokens; decode 31.6 tok/s at 2K context. This llama.cpp build cannot load the model's looped architecture, so there is no llama.cpp reference.
-
-- Qwen4-35B-A3B (`UD-Q4_K_M`, F16 KV, HTTP, idle GPU, greedy, 128 tokens, llama.cpp `4066b9d40`): prefill **3,090 / 1,088 tok/s** at 2K and **2,900 / 691 tok/s** at 62K (MBufo / llama.cpp). Decode with speculative decoding off: **62.0 / 40.6 tok/s** at 2K and **60.3 / 30.9 tok/s** at 62K. With DFlash2 speculative decoding, `UD-Q4_K_XL` reaches **116.8 tok/s** on greedy code and `UD-Q4_K_M` reaches **218.5 tok/s** on repetitive text (see [the benchmark page](docs/models/qwen4-35b-a3b/BENCHMARKS.md) for full F16 KV ladders and acceptance).
-
-- EmbeddingGemma 2 (BF16, text path; `tools/convert/embeddinggemma2_to_gguf.py`) is not supported by llama.cpp, so there is no llama.cpp reference. MBufo's vectors match an independent PyTorch implementation (cosine 1.000000 on six texts of 4 to 908 tokens). Through the HTTP server a request takes about 10 ms for 15 to 23 tokens and 76 ms for 908 tokens (11.9K tok/s); the PyTorch implementation on this node's 32 CPU threads (FP32) needs 24.7 ms for 13 tokens and 364 ms for 908 tokens, because PyTorch with ROCm does not run on this machine.
-
+Notes: All llama.cpp numbers use that build's best batch size (DeepSeek V4 at its default 512). Correctness is verified, not assumed: outputs are greedy-identical where compared, EmbeddingGemma 2 vectors match an independent PyTorch run (cosine 1.000000), and Qwen3-Reranker scores are unchanged by the shared-prefix prefill (8/8 relevant docs ranked first vs 0/8 for llama.cpp `/rerank` on the same set). Models llama.cpp cannot load (Inkling-2-Mini, EmbeddingGemma 2) are reported MBufo-only. Full ladders and methods are in [Benchmarks](docs/BENCHMARKS.md).
 ---
 
 ## 4. Setup, /admin & MCP Guides

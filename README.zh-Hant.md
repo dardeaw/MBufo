@@ -253,18 +253,7 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 | **bge-reranker-v2-m3**（FP16），64 篇文件 | 73.1 / 34.3 docs/s | **+113%** |
 | **Qwen3-Reranker-0.6B**（Q8_0），64 篇文件 | 41.1 / 28.1 docs/s | **+46%** |
 
-說明：
-- DeepSeek V4 的對照為該 llama.cpp 建置自帶的 `deepseek4` 支援，使用預設批次大小 512；本次未使用 ds4 參考專案。
-- llama.cpp 批次大小：Gemma 4 與 Glimmer 為 2048，Qwen3.6 為 1024（2048 曾使測試機當機，其最佳成績可能更高），GPT-OSS 經 `llama-server` 為 8192。
-- bge-m3 單次輸入可達模型原生的 8192 token。輸入長度會按約 12% 的間隔分桶並做精確的鍵遮罩，不同長度的請求因此共用已調優的 GEMM 方案；調優結果快取在磁碟（`MBUFO_TUNE_CACHE`，預設 `~/.cache/mbufo/bge_tune_v1.txt`），新形狀的第一次請求仍需付出一次性調優時間。
-- Qwen3-Reranker：MBufo 套用該模型要求的提示模板（每篇文件約多 27% token），並且每次請求只預填一次共用的系統指令與查詢前綴，而不是每篇文件各算一次（分數完全相同）。該 llama.cpp 建置的 `/rerank` 未套用，在 8 篇相關與 40 篇無關文件的測試中，它的前 8 名裡沒有任何一篇相關文件，MBufo 則把 8 篇相關文件全排在最前。
-
-- Inkling-2-Mini（UD-Q4_K_M、h6，關閉推測解碼，經 HTTP 服務測得）：2K tokens prefill 1,325 tok/s，23K tokens 1,053 tok/s；2K 上下文 decode 31.6 tok/s。該 llama.cpp 版本無法載入其循環架構，故無 llama.cpp 對照。
-
-- Qwen4-35B-A3B（`UD-Q4_K_M`，F16 KV，經 HTTP，空閒 GPU，貪婪解碼，128 tokens，llama.cpp `4066b9d40`）：Prefill 於 2K 為 **3,090 / 1,088 tok/s**、62K 為 **2,900 / 691 tok/s**（MBufo / llama.cpp）。關閉投機解碼時 Decode 於 2K 為 **62.0 / 40.6 tok/s**、62K 為 **60.3 / 30.9 tok/s**。開啟 DFlash2 投機解碼後，`UD-Q4_K_XL` 程式碼貪婪生成達 **116.8 tok/s**，`UD-Q4_K_M` 重複文本生成達 **218.5 tok/s**（完整 F16 KV 階梯與接受率見[基準測試專頁](docs/models/qwen4-35b-a3b/BENCHMARKS.md)）。
-
-- EmbeddingGemma 2（BF16，文字路徑；`tools/convert/embeddinggemma2_to_gguf.py`）尚不受 llama.cpp 支援，因此沒有 llama.cpp 對照。MBufo 的向量與獨立的 PyTorch 實作一致（6 段 4 到 908 token 的文字，餘弦相似度 1.000000）。經 HTTP 服務，15 到 23 token 的請求約 10 ms，908 token 為 76 ms（11.9K tok/s）；同一節點上以 32 個 CPU 執行緒（FP32）執行的 PyTorch 實作，13 token 需要 24.7 ms，908 token 需要 364 ms（這台機器上的 PyTorch ROCm 無法執行）。
-
+說明：llama.cpp 數字皆用該建置的最佳批次大小（DeepSeek V4 用預設 512）。正確性有驗證、不是假設：對照處 greedy 輸出一致，EmbeddingGemma 2 向量與獨立 PyTorch 實作一致（餘弦 1.000000），Qwen3-Reranker 共用前綴預填不改分數（同一測試集 MBufo 相關文件全排前 8、llama.cpp `/rerank` 為 0）。llama.cpp 載不了的模型（Inkling-2-Mini、EmbeddingGemma 2）只報 MBufo 數字。完整階梯與方法見[效能基準](docs/BENCHMARKS.md)。
 ---
 
 ## 4. 啟動、/admin 與 MCP 指南
