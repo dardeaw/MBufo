@@ -55,7 +55,7 @@ constexpr std::uint32_t kRows = 16;               // queries per wave (one WMMA 
 constexpr std::uint32_t kKeys = 64;               // keys per K/V tile
 constexpr std::uint32_t kKeyBlocks = kKeys / 16;  // 4 key blocks per tile
 constexpr std::uint32_t kVtStride = kKeys + 8;    // V^T tile row stride (halves)
-constexpr std::uint32_t QB = 4;  // 16-query blocks per block: 4x the queries share every K/V tile load (Radiance-style wider query tile: fewer K/V re-reads at long context)
+constexpr std::uint32_t QB = 2;  // 16-query blocks per block (small-batch default; Launch widens to 4 for large n)
 
 template <std::uint32_t kHeadDim, std::uint32_t kHeadWaves, std::uint32_t kQBlocks>
 __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks) void FlashWmmaKernel(
@@ -251,14 +251,25 @@ static void Launch(const float* q, const __half* k, const __half* v, const float
                    std::uint32_t window, float scale, hipStream_t stream) {
   const std::uint32_t qpg = heads / kv_heads;
   // A block = kHeadWaves query heads of one KV group x kQBlocks consecutive 16-query blocks, all sharing one K/V tile.
+  // Wider query tiles (QB=4) amortize K/V tile loads at long context but
+  // shrink the grid for small batches; keep QB=2 there for occupancy.
+  const std::uint32_t qb = n_tokens >= 1024 ? 4u : QB;
   if (qpg % 4 == 0) {
-    const dim3 grid((n_tokens + kRows * QB - 1) / (kRows * QB), heads / 4);
-    hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 4, QB>), grid, dim3(32 * 4 * QB), 0, stream, q, k, v, sinks, out,
-                       start_pos, n_tokens, heads, kv_heads, window, scale);
+    const dim3 grid((n_tokens + kRows * qb - 1) / (kRows * qb), heads / 4);
+    if (qb == 4)
+      hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 4, 4>), grid, dim3(32 * 4 * 4), 0, stream, q, k, v, sinks, out,
+                         start_pos, n_tokens, heads, kv_heads, window, scale);
+    else
+      hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 4, QB>), grid, dim3(32 * 4 * QB), 0, stream, q, k, v, sinks, out,
+                         start_pos, n_tokens, heads, kv_heads, window, scale);
   } else {
-    const dim3 grid((n_tokens + kRows * QB - 1) / (kRows * QB), heads / 2);
-    hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 2, QB>), grid, dim3(32 * 2 * QB), 0, stream, q, k, v, sinks, out,
-                       start_pos, n_tokens, heads, kv_heads, window, scale);
+    const dim3 grid((n_tokens + kRows * qb - 1) / (kRows * qb), heads / 2);
+    if (qb == 4)
+      hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 2, 4>), grid, dim3(32 * 2 * 4), 0, stream, q, k, v, sinks, out,
+                         start_pos, n_tokens, heads, kv_heads, window, scale);
+    else
+      hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 2, QB>), grid, dim3(32 * 2 * QB), 0, stream, q, k, v, sinks, out,
+                         start_pos, n_tokens, heads, kv_heads, window, scale);
   }
 }
 
