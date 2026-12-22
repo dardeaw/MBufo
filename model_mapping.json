@@ -2163,6 +2163,500 @@
     "q8"
    ],
    "recommended_npu_quant": "q8"
+  },
+  {
+   "id": "qwen3.5-2b-npu",
+   "name": "Qwen3.5-2B (ViT + hybrid GDN LM, NPU)",
+   "task": "chat_vision",
+   "params": "2B hybrid",
+   "engine": "npu_vision_qwen35",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*qwen3.5-2b-npu*",
+     "*qwen3.5-2b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Qwen/Qwen3.5-2B",
+    "url": "https://huggingface.co/Qwen/Qwen3.5-2B",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16 (safetensors on disk)",
+     "q8_bfp16 (NPU load-time quant)"
+    ],
+    "routed_experts": [],
+    "recommended": "q8_bfp16"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_vision_service kQwen35 (hidden=2048, layers=24)",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified",
+    "note": "Vision tower BF16 on disk; LM quantized to kQ8Bfp16 (bfp16ebs8) at load. See src/cli/serve/npu_vision_service.cpp BuildSpecs()."
+   },
+   "http_routes": [
+    "POST /v1/vision"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "qwen3.5-2b",
+   "certified_quants": [
+    "q8_bfp16"
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8",
+   "speculative": []
+  },
+  {
+   "id": "qwen3.5-4b-npu",
+   "name": "Qwen3.5-4B (ViT + hybrid GDN LM, NPU)",
+   "task": "chat_vision",
+   "params": "4B hybrid",
+   "engine": "npu_vision_qwen35",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*qwen3.5-4b-npu*",
+     "*qwen3.5-4b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Qwen/Qwen3.5-4B",
+    "url": "https://huggingface.co/Qwen/Qwen3.5-4B",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16 (safetensors on disk)",
+     "q8_bfp16 (NPU load-time quant)"
+    ],
+    "routed_experts": [],
+    "recommended": "q8_bfp16"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_vision_service kQwen35 (hidden=2560, layers=32)",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified",
+    "note": "Vision tower BF16 on disk; LM quantized to kQ8Bfp16 (bfp16ebs8) at load. See src/cli/serve/npu_vision_service.cpp BuildSpecs()."
+   },
+   "http_routes": [
+    "POST /v1/vision"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "qwen3.5-4b",
+   "certified_quants": [
+    "q8_bfp16"
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8",
+   "speculative": []
+  },
+  {
+   "id": "qwen3.5-4b-opus-distilled-npu",
+   "name": "Qwen3.5-4B Opus-Distilled v2 (ViT + hybrid GDN LM, NPU)",
+   "task": "chat_vision",
+   "params": "4B hybrid",
+   "engine": "npu_vision_qwen35",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*qwen3.5-4b-opus-distilled-npu*",
+     "*qwen3.5-4b-distilled-lm*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Qwen/Qwen3.5-4B",
+    "url": "https://huggingface.co/Qwen/Qwen3.5-4B",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16 (safetensors on disk)",
+     "q8_bfp16 (NPU load-time quant)"
+    ],
+    "routed_experts": [],
+    "recommended": "q8_bfp16"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_vision_service kQwen35 (hidden=2560, layers=32); base Qwen/Qwen3.5-4B, vision tower unchanged, LM distilled v2",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified"
+   },
+   "http_routes": [
+    "POST /v1/vision"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "qwen3.5-4b-distilled-lm",
+   "certified_quants": [
+    "q8_bfp16"
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8",
+   "speculative": []
+  },
+  {
+   "id": "qwen3-vl-2b-npu",
+   "name": "Qwen3-VL-2B (ViT+DeepStack + Qwen3 NPU)",
+   "task": "chat_vision",
+   "params": "ViT + 2B LM",
+   "engine": "npu_vision_qwen3vl",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*qwen3-vl-2b-npu*",
+     "*qwen3-vl-2b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "Qwen/Qwen3-VL-2B-Instruct",
+    "url": "https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16 (safetensors on disk)",
+     "q8_bfp16 (NPU load-time quant)"
+    ],
+    "routed_experts": [],
+    "recommended": "q8_bfp16"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_vision_service kQwen3Vl (graph qwen3vl_2b, cfg.mode=kQ8Bfp16)",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified",
+    "note": "448px ViT + DeepStack + M-RoPE; LM kQ8Bfp16 at load. See src/cli/serve/npu_vision_service.cpp BuildSpecs()."
+   },
+   "http_routes": [
+    "POST /v1/vision"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "qwen3-vl-2b",
+   "certified_quants": [
+    "q8_bfp16"
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8",
+   "speculative": []
+  },
+  {
+   "id": "internvl2.5-1b-npu",
+   "name": "InternVL2.5-1B (InternViT + Qwen2.5 NPU)",
+   "task": "chat_vision",
+   "params": "0.3B ViT + 0.5B LM",
+   "engine": "npu_vision_internvl",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*internvl2.5-1b-npu*",
+     "*internvl2_5-1b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "OpenGVLab/InternVL2_5-1B",
+    "url": "https://huggingface.co/OpenGVLab/InternVL2_5-1B",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16 (safetensors on disk)",
+     "q8_bfp16 (NPU load-time quant)"
+    ],
+    "routed_experts": [],
+    "recommended": "q8_bfp16"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_vision_service kInternVl (graph internvl_1b, cfg.mode=kQ8Bfp16)",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified",
+    "note": "448px ViT + Qwen2.5-0.5B; LM kQ8Bfp16 at load (qkv_bias=true). See src/cli/serve/npu_vision_service.cpp BuildSpecs()."
+   },
+   "http_routes": [
+    "POST /v1/vision"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "internvl2_5-1b",
+   "certified_quants": [
+    "q8_bfp16"
+   ],
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8",
+   "speculative": []
+  },
+  {
+   "id": "got-ocr2-npu",
+   "name": "GOT-OCR2 (1024px SAM + Qwen2 NPU)",
+   "task": "ocr",
+   "params": "SAM ViT + 0.5B LM",
+   "engine": "npu_vision_gotocr",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*got-ocr2-npu*",
+     "*got-ocr2-hf*"
+    ]
+   },
+   "huggingface": {
+    "repo": "stepfun-ai/GOT-OCR2_0",
+    "url": "https://huggingface.co/stepfun-ai/GOT-OCR2_0",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16 (safetensors on disk)",
+     "q4_q4nx (NPU load-time quant)"
+    ],
+    "routed_experts": [],
+    "recommended": "q4_q4nx"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_vision_service kGotOcr (graph got_1024, cfg.mode=kQ4Q4nx)",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified",
+    "note": "1024px SAM ViTDet + Qwen2 decoder; LM kQ4Q4nx at load. See src/cli/serve/npu_vision_service.cpp BuildSpecs()."
+   },
+   "http_routes": [
+    "POST /v1/ocr"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "got-ocr2-hf",
+   "certified_quants": [
+    "q4_q4nx"
+   ],
+   "npu_quants": [
+    "q4"
+   ],
+   "recommended_npu_quant": "q4",
+   "speculative": []
+  },
+  {
+   "id": "ppocrv5-npu",
+   "name": "PP-OCRv5 (Det + Rec, NPU+CPU)",
+   "task": "ocr",
+   "params": "det + rec",
+   "engine": "npu_ppocr",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*ppocrv5-npu*",
+     "*ppocrv5_server_det*",
+     "*ppocrv5_server_rec*"
+    ]
+   },
+   "huggingface": {
+    "repo": "PaddlePaddle/PP-OCRv5_server_det",
+    "url": "https://huggingface.co/PaddlePaddle/PP-OCRv5_server_det",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "FP32 (Paddle graph on disk)",
+     "NPU graph attn >=600 tokens"
+    ],
+    "routed_experts": [],
+    "recommended": "FP32 + NPU graph"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_ppocr / npu_paddle_graph (host conv/matmul, NPU attn)",
+    "status": "runtime_verified",
+    "note": "Paddle graph runner; no Q8/Q4 weight quant (host FP32 conv/matmul). See src/cli/serve/npu_vision_service.cpp BuildSpecs() + src/core/compute/npu/engine/npu_ppocr.cpp."
+   },
+   "http_routes": [
+    "POST /v1/ocr"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "ppocrv5_server_det",
+   "certified_quants": [
+    "FP32"
+   ],
+   "npu_quants": [],
+   "speculative": []
+  },
+  {
+   "id": "siglip-base-npu",
+   "name": "SigLIP-Base-224 (NPU Image Embedding)",
+   "task": "embedding",
+   "params": "Vision tower (768-dim)",
+   "engine": "npu_siglip",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*siglip-base-npu*",
+     "*siglip_base_real*",
+     "*siglip-base*"
+    ]
+   },
+   "huggingface": {
+    "repo": "google/siglip-base-patch16-224",
+    "url": "https://huggingface.co/google/siglip-base-patch16-224",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "FP32/BF16 (safetensors on disk + Paddle graph)",
+     "NPU flash attn"
+    ],
+    "routed_experts": [],
+    "recommended": "NPU flash attn"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_paddle_graph SigLIP (graph siglip_base_real, 224px)",
+    "status": "runtime_verified",
+    "note": "768-dim output, /v1/embeddings. See src/cli/serve/npu_vision_service.cpp BuildSpecs()."
+   },
+   "http_routes": [
+    "POST /v1/embeddings"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "siglip-base",
+   "certified_quants": [
+    "FP32/BF16"
+   ],
+   "npu_quants": [],
+   "speculative": []
+  },
+  {
+   "id": "siglip-so400m-npu",
+   "name": "SigLIP-SO400M-384 (NPU Image Embedding)",
+   "task": "embedding",
+   "params": "Vision tower (1152-dim)",
+   "engine": "npu_siglip",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*siglip-so400m-npu*",
+     "*siglip_so400m_real*",
+     "*siglip-so400m*"
+    ]
+   },
+   "huggingface": {
+    "repo": "google/siglip-so400m-patch14-384",
+    "url": "https://huggingface.co/google/siglip-so400m-patch14-384",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "FP32/BF16 (safetensors on disk + Paddle graph)",
+     "NPU flash attn"
+    ],
+    "routed_experts": [],
+    "recommended": "NPU flash attn"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_paddle_graph SigLIP (graph siglip_so400m_real, 384px)",
+    "status": "runtime_verified",
+    "note": "1152-dim output, /v1/embeddings. See src/cli/serve/npu_vision_service.cpp BuildSpecs()."
+   },
+   "http_routes": [
+    "POST /v1/embeddings"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "siglip-so400m",
+   "certified_quants": [
+    "FP32/BF16"
+   ],
+   "npu_quants": [],
+   "speculative": []
+  },
+  {
+   "id": "moss-image-sft-npu",
+   "name": "MOSS-Image-SFT (XDNA2 NPU, in-process)",
+   "task": "image_generation",
+   "params": "42L DiT + Qwen3.5 TE",
+   "engine": "npu_quant_models",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*moss-image-sft-npu*",
+     "*moss-image-sft*"
+    ]
+   },
+   "huggingface": {
+    "repo": "OpenMOSS/MOSS-Image-SFT",
+    "url": "https://huggingface.co/OpenMOSS/MOSS-Image-SFT",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "BF16 (safetensors on disk)",
+     "q8_bfp16 (NPU load-time quant, default)",
+     "q4_q4nx (MBUFO_MOSS_QUANT=q4)"
+    ],
+    "routed_experts": [],
+    "recommended": "q8_bfp16"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_spec": {
+    "runtime": "npu_quant_models (MossNpuBackend)",
+    "kernel_dir_quant": "quant_gemm",
+    "status": "runtime_verified",
+    "note": "Default kQ8Bfp16; MBUFO_MOSS_QUANT=q4 switches TE+DiT to kQ4Q4nx. 42-layer DiT + Qwen3.5 TE + FLUX.2 VAE (32ch). See src/cli/serve/npu_image_backend.cpp MossNpuBackend::Create()."
+   },
+   "http_routes": [
+    "POST /v1/images/generations",
+    "POST /v1/images/jobs"
+   ],
+   "status": "runtime_verified",
+   "default_subdir": "moss-image-sft",
+   "certified_quants": [
+    "q8_bfp16",
+    "q4_q4nx"
+   ],
+   "npu_quants": [
+    "q8",
+    "q4"
+   ],
+   "recommended_npu_quant": "q8",
+   "speculative": []
   }
  ]
 }
