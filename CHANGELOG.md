@@ -10,6 +10,11 @@ Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
 
 ### Bug fixes
 
+- **Mistral 5 Nano MTP never engaged above temperature 0**: the runner
+  did not opt into constrained speculative decode, so the NVI gate routed
+  every non-greedy request to single-token decode despite the draft
+  backend supporting lossless sampled proposals. Prose/fibonacci at
+  temp 0.4 now run at 48.8 / 65.1 tok/s (was plain-speed 36.7 / 36.6).
 - **Glimmer speculative prefill stalled on long prompts** (64K spec-on did
   not finish within 600 s while plain took 137 s): prompt-snapshot captures
   on the request path copied the whole KV (+ prompt features) through

@@ -67,14 +67,16 @@ Server-side `completion_tokens_per_second`, MTP on:
 
 | Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | --- |
-| prose | 0.4 | 256 | 36.7 tok/s | none (draft disengaged at temp > 0, re-measured with MTP on) |
-| fibonacci | 0.4 | 256 | 36.6 tok/s | none |
-| json | 0 | 101 | 82.5 tok/s | 64 / 93 |
-| greedy code | 0 | 128 | 76.1 tok/s | 76 / 111 |
-| repetitive | 0 | 256 | 75.5 tok/s | 151 / 230 |
+| prose | 0.4 | 256 | 48.8 tok/s | 118 / 300 |
+| fibonacci | 0.4 | 256 | 65.1 tok/s | 161 / 251 |
+| json | 0 | 103 | 79.1 tok/s | 63 / 96 |
+| greedy code | 0 | 128 | 70.9 tok/s | 71 / 115 |
+| repetitive | 0 | 256 | 65.7 tok/s | 135 / 237 |
 
-Plain (no-MTP) decode is 38 tok/s; at temperature 0 the MTP sidecar roughly
-doubles it on structured and repetitive output.
+Plain (no-MTP) decode is 38 tok/s. With MTP on, sampled requests speculate
+too (the runner now opts into constrained speculative decode): prose and
+fibonacci at temp 0.4 run at 48.8 and 65.1 tok/s respectively, and the
+temp-0 rows roughly double the plain rate on structured output.
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 

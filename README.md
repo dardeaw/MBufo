@@ -86,13 +86,13 @@ All models measured 2026-12-22 through the HTTP server with speculative decoding
 
 | Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M |
 |---|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 77.0 | 36.7* | 13.2 | 43.2 | 31.9 |
-| Fibonacci generation (temp 0.4) | 121.3 | 36.6* | 13.2 | 53.8 | 31.9 |
-| JSON constraints (temp 0) | 80.5 | 82.5 | 52.5 | 57.4 | 34.2 |
-| Greedy code /128 (temp 0) | 133.0 | 76.1 | 60.6 | 68.2 | 31.1 |
-| Repetitive text /256 (temp 0) | 69.5 | 75.5 | 54.1 | 82.6 | 36.8 |
+| Prose generation (temp 0.4) | 77.0 | 48.8 | 13.2 | 43.2 | 31.9 |
+| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 13.2 | 53.8 | 31.9 |
+| JSON constraints (temp 0) | 80.5 | 79.1 | 52.5 | 57.4 | 34.2 |
+| Greedy code /128 (temp 0) | 133.0 | 70.9 | 60.6 | 68.2 | 31.1 |
+| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 54.1 | 82.6 | 36.8 |
 
-\* Mistral prose/fibonacci at temp 0.4 run at plain speed (draft disengages above temp 0). Glimmer prefill beyond 64K did not complete within the harness timeout on this pass (`—`); see its card. Inkling thinking is always on, so its decode rates include reasoning tokens.
+Glimmer prefill beyond 64K did not complete within the harness timeout on this pass (`—`); see its card. Inkling thinking is always on, so its decode rates include reasoning tokens.
 
 ### Recommended Configurations
 

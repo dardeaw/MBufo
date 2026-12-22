@@ -291,6 +291,16 @@ public:
     return steps;
   }
 
+  // The core SpeculativeVerifier threads the sampler through verification
+  // (the draft backend returns exact sampled probabilities for lossless
+  // rejection), so sampled and constrained requests may speculate. Without
+  // this the NVI gate in TextModelRunner::DecodeStep sends every
+  // non-greedy request down the single-token path and MTP never engages
+  // above temperature 0.
+  [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
+    return spec_ != nullptr;
+  }
+
   /// MTP decoding through the core speculative verifier: the step's first
   /// token is the verifier's current token; the MTP head drafts after it and
   /// one Verify runs them all. Greedy verification rows have the arithmetic of
