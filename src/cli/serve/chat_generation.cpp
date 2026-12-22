@@ -1455,6 +1455,46 @@ std::optional<std::size_t> SalvageMalformedXmlCall(
     ++cursor;
   }
   if (name.empty()) return std::nullopt;
+  {
+    const std::string normalized = NormalizeAtemToolName(name, tools);
+    const bool name_is_tool =
+        tools.empty() || normalized != name ||
+        std::ranges::any_of(tools, [&](const auto& tool) {
+          return tool.name == name;
+        });
+    if (!name_is_tool) {
+      // Bare-parameter envelope: the token just read is a parameter
+      // name and its raw value runs to the parameter closer.
+      const std::size_t ve = text.find(Syntax::kParamClose, cursor);
+      if (ve == std::string_view::npos) return std::nullopt;
+      std::vector<std::pair<std::string, std::string>> bare_params;
+      bare_params.emplace_back(
+          name, std::string(text.substr(cursor, ve - cursor)));
+      cursor = ve + Syntax::kParamClose.size();
+      skip_ws();
+      if (text.substr(cursor).starts_with(Syntax::kInvokeClose))
+        cursor += Syntax::kInvokeClose.size();
+      skip_ws();
+      if (text.substr(cursor).starts_with(Syntax::kCallsClose))
+        cursor += Syntax::kCallsClose.size();
+      std::string inferred;
+      for (const auto& tool : tools) {
+        const auto schema = TryParseJson(tool.parameters_json);
+        const auto* object =
+            schema ? ResolveToolSchema(*schema, *schema) : nullptr;
+        const auto* properties =
+            object ? object->find("properties") : nullptr;
+        if (properties == nullptr) continue;
+        if (!properties->contains(bare_params[0].first)) continue;
+        if (!inferred.empty()) return std::nullopt;
+        inferred = tool.name;
+      }
+      if (inferred.empty()) return std::nullopt;
+      call->name = inferred;
+      if (!ParseAtemArgs(bare_params, &call->arguments)) return std::nullopt;
+      return cursor;
+    }
+  }
   std::vector<std::pair<std::string, std::string>> params;
   for (;;) {
     skip_ws();
