@@ -192,6 +192,18 @@ if written in the model card.
 - Measure acceptance and the end-to-end gain on the real workload and record
   both. A draft that does not pay for itself ships off by default, with the
   result in `EXPERIMENTS.md`.
+- **Token-ledger invariant.** The session's synced-token ledger must mirror
+  KV rows `[0, length)` at every public boundary. A verify round performs KV
+  surgery past the anchor, so it runs under a ledger guard: invalidate at
+  entry, rebuild for exactly the forwarded tokens (anchor + accepted drafts)
+  at commit. Plain forwards append iff the ledger was synced; truncation
+  resizes the ledger with the length; snapshot/restore sets it from the
+  payload. Encapsulate the ledger (no public `clear()`; an RAII surgery token
+  that aborts in debug when scope exits uncommitted) so a forgotten rebuild
+  cannot ship silently. `Sync` extends from the longest valid KV prefix
+  (common prefix with the prompt), never resets solely because the rendered
+  continuation diverges from generated tokens — that reset turns every
+  multi-turn request into a full re-prefill despite a near-complete cache hit.
 
 ### 2.8 Serving runner and batching (`src/cli/serve/text_model_runner.hpp`, [MIXED_BATCH.md](MIXED_BATCH.md))
 
@@ -316,6 +328,7 @@ Smallest check that covers the change; model-level checks before performance.
 | Batching | batched/merged lanes equal solo, bit for bit |
 | Concurrent cold prefill | 4 clients with unique prompts, `max_tokens=1`, tok/s over all prompt tokens versus one at a time; greedy output equal to sequential; a tie or better is kept, a loss is not shipped. Never quote a prompt-cache hit as prefill speed |
 | Prompt cache / shared prefix | repeat and shared-head prompts report cached tokens, output byte-identical to a cold run, no `reservation_mismatch` in the log |
+| Tool-call grammar & dialect | greedy multi-turn tool test: structured `tool_calls` on every turn (never leaked call markup as content), speculative on/off agree on tool name + arguments; malformed-envelope corpus converts or stays prose per §5 below |
 | Serving | direct versus HTTP, concurrent independent requests, cancellation, multi-turn reuse, restart with disk cache |
 | Contracts | the registry accepts the model (attention, MoE, continuation validation), `tools/bench/moe_contract_check`, `tools/bench/attn_contract_check` |
 | Retrieval | a needle recall test at 32K / 128K and at the engine's maximum length for every KV mode the model offers |
@@ -324,6 +337,61 @@ Smallest check that covers the change; model-level checks before performance.
 A skip caused by a missing model or device is not a pass. "It returned 200" is
 not a pass. Record metric, threshold, date, binary revision and the exact
 command.
+
+### Tool-call grammar, dialect and parser verification
+
+Required for every engine that serves `tools`. The failure mode this guards
+against is silent: the request returns 200 with `finish=stop` and the tool
+call leaked as plain content, because the model emitted a malformed envelope
+variant and every layer downstream let it through as prose.
+
+Grammar (generation side, `JsonConstraint::WithTools`):
+
+- The tool grammar is a union of a prose arm and a call arm. The prose arm
+  must transition to the call arm on the envelope **prefix** (e.g.
+  `<atem:function_calls`, `<tool_call`, `<|tool_call`), and the call arm's
+  first symbol must consume the closing `>` (or the dialect equivalent).
+  Transitioning only on the full opener lets a deviating byte after the
+  prefix (pythonic `(`, a fused parameter name, a replacement character)
+  fail open back into prose, where the whole malformed block then generates
+  unconstrained. Verify per format (`kAtem`, `kGemma`, `kQwen`, `kDeepSeek`,
+  `kJson`, `kLlama`, `kMistral`, `kInkling`) that the marker is a prefix and
+  the call arm consumes its first required byte.
+- Speculative decoding under a constraint is only allowed when the verify
+  loop follows the sampler per row (selector/bridge sampling under the mask
+  where it closes, `Accept` on every accepted token) and the runner declares
+  `SupportsConstrainedSpeculative`. Otherwise the NVI gate must force the
+  single-token path. Test both: greedy speculative and plain must agree on
+  tool name and arguments.
+
+Dialect detection (`chat_dialect.cpp`, `chat_generation.cpp` dispatch):
+
+- Opener markers are prefixes, not full envelopes, so a malformed block
+  still routes to its parser instead of being treated as prose. Every
+  `markers.front()` comparison and `starts_with` dispatch check for the
+  dialect must use the same prefix constant; a full-opener comparison
+  silently disables the dialect.
+- Quoted markers stay prose: the quote tracker, not the marker list, owns
+  that decision.
+
+Parser (parse-back side):
+
+- Strict envelope scan first. On failure, a salvage scan may convert only
+  when it unambiguously names one known tool: pythonic kwargs inferred by
+  unique parameter-set match, malformed XML with a fused/missing invoke
+  tag, bare-parameter envelopes, and namespaced invoke names
+  (`namespace.tool` normalizing to the registered bare name). A salvage
+  that cannot name exactly one tool leaves the text untouched.
+- Record the variant corpus per dialect actually tested (date, binary
+  revision, prompt, raw model output, converted or rejected), e.g.:
+  pythonic kwargs, missing invoke opener, fused invoke name, bare
+  parameter name + raw value, replaced envelope character, namespaced
+  invoke name. New variants found in production traces join the corpus;
+  fix the grammar arm for the dialect when a variant recurs, do not only
+  extend the salvage.
+- Multi-turn is part of the test: format drift appears on later turns
+  (after tool results enter the history), not on the first call. A
+  single-turn tools smoke test is not evidence.
 
 ## 6. Launch checklist
 
@@ -338,6 +406,9 @@ build, registration, smoke on an isolated port, docs, known gaps) and add:
       `EXPERIMENTS.md`; missing cells are marked TODO.
 - [ ] Every accepted gap is listed in the card (unmeasured timings, unsupported
       modes, refused options).
+- [ ] Tool-call grammar/dialect verification (§5) recorded for the engine's
+      dialect: structured-call rate on the malformed-variant corpus,
+      speculative+tools behavior declared, multi-turn leak check clean.
 - [ ] No diagnostic hooks, dump env vars, probe tests or debug prints remain
       (grep the diff).
 - [ ] `tools/ci/check-format.py` and `tools/ci/check-docs.py` pass; third-party
