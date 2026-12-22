@@ -106,15 +106,19 @@ bool Qwen27BEngineSession::Sync(std::span<const std::int32_t> prompt,
     for (const std::int32_t token : prompt) {
       ids.push_back(static_cast<tokenization::TokenId>(token));
     }
-    // Strict extension of the committed ledger: append only the tail at
-    // the live frontier (the GenerateFromPrefix incremental-prefix shape).
-    // Anything else resets and refeeds the full prompt.
-    if (ids.size() > tokens_.size() &&
-        std::equal(ids.begin(), ids.begin() + tokens_.size(), tokens_.begin())) {
+    // Longest valid KV prefix of the committed ledger: forward only the
+    // tail past the divergence point (a retained ledger carries
+    // model-generated tokens whose rendered form in the next turn
+    // differs; resetting would refeed the whole prompt). A zero-length
+    // common prefix still resets below.
+    std::size_t common = 0;
+    const std::size_t lim = std::min(ids.size(), tokens_.size());
+    while (common < lim && ids[common] == tokens_[common]) ++common;
+    if (common > 0 && common < ids.size()) {
       const std::span<const tokenization::TokenId> tail(
-          ids.data() + tokens_.size(), ids.size() - tokens_.size());
+          ids.data() + common, ids.size() - common);
       (void)executor_->ForwardPromptBatch(
-          tail, static_cast<std::uint32_t>(tokens_.size()),
+          tail, static_cast<std::uint32_t>(common),
           /*compute_logits=*/true);
     } else {
       executor_->Reset();

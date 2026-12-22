@@ -1130,6 +1130,87 @@ std::size_t Model::ResidentBytes() const noexcept {
   return 0;  // weights stream from the mapped file; no resident copy.
 }
 
+// Token ledger mirroring the synced KV prefix: Sync forwards only the
+// delta when the ledger is valid and matches the prompt prefix (the
+// ledger may lag `length` after plain Evaluate appends; Sync tolerates
+// that via its length >= synced check). Speculative verify rounds
+// perform KV surgery past the anchor, so they run under a Surgery
+// guard: BeginSurgery invalidates the ledger, CommitAppend rebuilds
+// validity by appending exactly the forwarded tokens. An uncommitted
+// guard at scope exit is a programming error (abort in debug builds;
+// release logs and keeps the invalid state, which Sync treats as a
+// full resync -- slow but correct). There is deliberately no clear().
+struct SyncedLedger {
+  std::vector<std::int32_t> tokens;
+  bool valid{true};
+  [[nodiscard]] bool empty() const noexcept { return tokens.empty(); }
+  [[nodiscard]] std::size_t size() const noexcept { return tokens.size(); }
+  [[nodiscard]] bool Valid() const noexcept { return valid; }
+  [[nodiscard]] std::span<const std::int32_t> Tokens() const noexcept {
+    return tokens;
+  }
+  void Reset() noexcept {
+    tokens.clear();
+    valid = true;
+  }
+  void Invalidate() noexcept {
+    tokens.clear();
+    valid = false;
+  }
+  void Rebuild(std::span<const std::int32_t> forwarded) {
+    tokens.assign(forwarded.begin(), forwarded.end());
+    valid = true;
+  }
+  class Surgery {
+   public:
+    explicit Surgery(SyncedLedger& ledger)
+        : ledger_(&ledger), was_valid_(ledger.valid) {
+      ledger_->valid = false;
+    }
+    Surgery(const Surgery&) = delete;
+    Surgery& operator=(const Surgery&) = delete;
+    Surgery(Surgery&& other) noexcept
+        : ledger_(other.ledger_), was_valid_(other.was_valid_),
+          committed_(other.committed_) {
+      other.ledger_ = nullptr;
+    }
+    ~Surgery() {
+      if (!committed_ && ledger_ != nullptr) {
+#ifndef NDEBUG
+        std::fprintf(stderr,
+                     "[gemma4] FATAL synced ledger surgery exited "
+                     "without Commit\n");
+        std::abort();
+#else
+        std::fprintf(stderr,
+                     "[gemma4] synced ledger surgery exited without "
+                     "Commit (resync fallback)\n");
+#endif
+      }
+    }
+    // Append the tokens forwarded during the surgery to the retained
+    // prefix. Only meaningful when the ledger was valid at Begin; an
+    // already-invalid ledger stays invalid (next Sync resyncs).
+    void CommitAppend(std::span<const std::int32_t> forwarded) {
+      if (was_valid_) {
+        ledger_->tokens.insert(ledger_->tokens.end(), forwarded.begin(),
+                               forwarded.end());
+        ledger_->valid = true;
+      } else {
+        ledger_->tokens.clear();
+        ledger_->valid = false;
+      }
+      committed_ = true;
+    }
+
+   private:
+    SyncedLedger* ledger_;
+    bool was_valid_{false};
+    bool committed_{false};
+  };
+  [[nodiscard]] Surgery BeginSurgery() { return Surgery(*this); }
+};
+
 struct Session::Impl {
   DeviceBuffers buffers;
   // KV caches: one cache per KV-producing layer. F16 layers use kv_k/kv_v
@@ -1230,7 +1311,7 @@ struct Session::Impl {
                                             std::string* error_msg);
   // Tokens covered by the incremental Sync fast path (Sync establishes,
   // SpeculativeRound clears). Lets append-only growth forward only the delta.
-  std::vector<std::int32_t> synced_;
+  SyncedLedger synced_;
   // Caller-owned arena for the shared blocked Split-K decode kernel (§4.2:
   // no statics inside operators). Sized by AttentionBlockedSplitKScratchBytes.
   float* splitk_partials{nullptr};
@@ -1708,7 +1789,7 @@ std::size_t Session::SnapshotPayloadBytes() const noexcept {
       kv += static_cast<std::size_t>(impl.length) * impl.kv_stride[il] * sizeof(__half) * 2;
     }
   }
-  return sizeof(SnapshotHeader) + layers * sizeof(SnapshotLayer) + impl.synced_.size() * sizeof(std::int32_t) +
+  return sizeof(SnapshotHeader) + layers * sizeof(SnapshotLayer) + impl.synced_.Tokens().size() * sizeof(std::int32_t) +
          static_cast<std::size_t>(c.vocab_size) * sizeof(float) +
          static_cast<std::size_t>(c.hidden_size) * sizeof(float) + kv;
 }
@@ -1718,18 +1799,18 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   const std::size_t total = SnapshotPayloadBytes();
   if (total == 0) return SnapFail(error_msg, "gemma4 session has no snapshotable state (empty or mid speculative round)");
   if (destination.size() != total) return SnapFail(error_msg, "gemma4 snapshot destination has the wrong size");
-  if (impl.synced_.size() > impl.length) return SnapFail(error_msg, "gemma4 synced ledger is ahead of the KV length");
+  if (!impl.synced_.Valid() || impl.synced_.Tokens().size() > impl.length) return SnapFail(error_msg, "gemma4 synced ledger is ahead of the KV length");
   const auto& c = model_->weights_->config;
   const auto layers = SnapshotLayers(impl, c.num_layers);
   const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, impl.length, static_cast<std::uint32_t>(layers.size()),
-                              c.vocab_size, static_cast<std::uint32_t>(impl.synced_.size()), 0, 0};
+                              c.vocab_size, static_cast<std::uint32_t>(impl.synced_.Tokens().size()), 0, 0};
   std::uint8_t* out = destination.data();
   std::memcpy(out, &header, sizeof(header));
   out += sizeof(header);
   std::memcpy(out, layers.data(), layers.size() * sizeof(SnapshotLayer));
   out += layers.size() * sizeof(SnapshotLayer);
-  std::memcpy(out, impl.synced_.data(), impl.synced_.size() * sizeof(std::int32_t));
-  out += impl.synced_.size() * sizeof(std::int32_t);
+  std::memcpy(out, impl.synced_.Tokens().data(), impl.synced_.Tokens().size() * sizeof(std::int32_t));
+  out += impl.synced_.Tokens().size() * sizeof(std::int32_t);
   const std::uint32_t row = impl.last_chunk_n > 0 ? impl.last_chunk_n - 1 : 0;
   if (hipMemcpy(out, impl.logits + static_cast<std::size_t>(row) * c.vocab_size,
                 static_cast<std::size_t>(c.vocab_size) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
@@ -1789,7 +1870,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   in += static_cast<std::size_t>(c.hidden_size) * sizeof(float);
   // Invalidate first: a failed copy must not leave a session that looks valid at its old length.
   impl.length = 0;
-  impl.synced_.clear();
+  impl.synced_.Invalidate();
   impl.has_pending_cur = false;
   impl.norm_ready = -1;
   impl.mtp_blk_dirty = true;
@@ -1809,7 +1890,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
     return SnapFail(error_msg, "gemma4 restore hidden copy failed");
   impl.last_chunk_n = 1;
   impl.last_fwd_n = 1;
-  impl.synced_ = std::move(synced);
+  impl.synced_.Rebuild(synced);
   impl.length = h.length;
   return true;
 }
@@ -3145,12 +3226,12 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   impl_->has_pending_cur = false;
   // Incremental prefix: when the new prompt extends the previously synced
   // prefix, KV rows [0, synced) are intact (Evaluate only appends past them,
-  // SpeculativeRound clears the marker) and only the delta is forwarded.
+  // SpeculativeRound rebuilds the ledger at commit) and only the delta is forwarded.
   // Anything else falls back to a full resync from 0. This turns append-only
   // multi-turn growth from O(n^2) replays into O(n) prefix + delta.
   std::size_t start = 0;
-  const auto& prev = impl_->synced_;
-  if (!prev.empty() && prompt.size() >= prev.size() &&
+  const auto prev = impl_->synced_.Tokens();
+  if (!prev.empty() && impl_->synced_.Valid() && prompt.size() >= prev.size() &&
       impl_->length >= prev.size() &&
       std::equal(prev.begin(), prev.end(), prompt.begin())) {
     start = prev.size();
@@ -3172,7 +3253,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
                  error_msg))
       return false;
   }
-  impl_->synced_.assign(prompt.begin(), prompt.end());
+  impl_->synced_.Rebuild(prompt);
   (void)hipStreamSynchronize(0);
   return true;
 }
@@ -3257,9 +3338,9 @@ bool Session::DecodeBatchImpl(std::span<Session*> sessions,
       if (s == chunk) return fail("gemma4 chunk session is also a decode lane");
     if (chunk_prefix.size() > chunk->impl_->capacity)
       return fail("gemma4 chunk prompt exceeds KV capacity");
-    const auto& prev = chunk->impl_->synced_;
+    const auto prev = chunk->impl_->synced_.Tokens();
     std::size_t start = 0;
-    if (!prev.empty() && chunk_prefix.size() >= prev.size() &&
+    if (!prev.empty() && chunk->impl_->synced_.Valid() && chunk_prefix.size() >= prev.size() &&
         chunk->impl_->length >= prev.size() &&
         std::equal(prev.begin(), prev.end(), chunk_prefix.begin())) {
       start = prev.size();
@@ -3415,7 +3496,7 @@ bool Session::DecodeBatchImpl(std::span<Session*> sessions,
     ForwardFinish(*chunk, chunk_n, chunk_start, /*all_logits=*/false, stream);
   (void)hipStreamSynchronize(0);
   if (chunk != nullptr)
-    chunk->impl_->synced_.assign(chunk_prefix.begin(), chunk_prefix.end());
+    chunk->impl_->synced_.Rebuild(chunk_prefix);
   return true;
 }
 
@@ -3754,14 +3835,16 @@ bool Session::SpeculativeRound(std::int32_t last_token, std::uint32_t n_draft,
   if (n_draft > 7u) n_draft = 7u;
 
   const std::uint32_t old_length = impl_->length;
-  // The speculative verify below performs KV surgery past old_length; drop
-  // the incremental-Sync marker conservatively (next Sync fully resyncs).
-  impl_->synced_.clear();
+  // The speculative verify below performs KV surgery past old_length;
+  // the ledger is invalidated by the Surgery guard and rebuilt at commit.
+  auto surgery = impl_->synced_.BeginSurgery();
   const std::int32_t cur = ResolveDraftAnchor();
 
   if (n_draft == 0 || getenv("GEMMA4_MTP_NOVERIFY") != nullptr) {
     out->assign(1, cur);
     if (!Forward({&cur, 1}, old_length, error_msg)) return false;
+    const std::int32_t one[1] = {cur};
+    surgery.CommitAppend(std::span<const std::int32_t>(one, 1));
     return true;
   }
 
@@ -3831,6 +3914,7 @@ bool Session::SpeculativeRound(std::int32_t last_token, std::uint32_t n_draft,
   if (!CommitMtpRound(vtoks, vbest, accepted, old_length, out)) {
     return false;
   }
+  surgery.CommitAppend(*out);
   draft_backend.RecordRound(draft.size(), accepted);
   return true;
 }

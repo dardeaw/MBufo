@@ -293,6 +293,23 @@ int ds4_session_sync(ds4_session *session,
         return DS4_SESSION_SYNC_INTERRUPTED;
     }
 
+    if (session->checkpoint_valid) {
+      // Longest valid KV prefix: a retained checkpoint carries
+      // model-generated tokens whose rendered form in the next turn may
+      // diverge partway. Truncate to the common prefix and let the
+      // extension path below re-forward only the tail instead of
+      // resetting the whole session (full resync).
+      int common = 0;
+      const int lim = prompt->len < session->checkpoint.len
+                          ? prompt->len
+                          : session->checkpoint.len;
+      while (common < lim &&
+             prompt->v[common] == session->checkpoint.v[common])
+        ++common;
+      if (common > 0 && common < session->checkpoint.len &&
+          common < prompt->len)
+        session->checkpoint.len = common;
+    }
     if (session->checkpoint_valid && prompt->len >= session->checkpoint.len &&
         ds4_tokens_starts_with(prompt, &session->checkpoint)) {
       const int suffix = prompt->len - session->checkpoint.len;

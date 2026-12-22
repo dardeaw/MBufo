@@ -395,6 +395,23 @@ int ds41_session_sync(ds41_session* s, const ds41_tokens* prompt,
   /* 0 evaluates every decoder row (exact prefill). */
   const uint32_t replay_end =
       ds41_engine_exact_prefill(s->engine) ? 0 : (uint32_t)prompt_end;
+  if (s->valid && !s->tokens.empty()) {
+    /* Longest valid KV prefix: a retained ledger carries generated
+       tokens whose rendered form in the next turn may diverge partway.
+       Truncate ledger + decoder frontier to the common prefix so the
+       extension path below re-forwards only the tail instead of
+       resetting the whole session (full resync). */
+    size_t common = 0;
+    const size_t clim = std::min(s->tokens.size(), n);
+    while (common < clim && s->tokens[common] == prompt->v[common])
+      ++common;
+    if (common > 0 && common < s->tokens.size() && common < n) {
+      s->tokens.resize(common);
+      s->decoder_from =
+          std::min(s->decoder_from, replay_from((uint32_t)common));
+      s->lookup.Clear();
+    }
+  }
   /* The replay reads the decoder rows from replay_from(prompt_end) on. */
   const bool extends =
       s->valid && s->tokens.size() <= n &&
