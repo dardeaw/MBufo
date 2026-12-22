@@ -3,6 +3,20 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.3.3 (2026-12-22) - Q8_0/Q5_1 routed experts take the WMMA path
+
+Patch release since v1.3.2 (`a8db478`), confined to the Qwen4-Flash-Next executor routing gate. Deployed to production on `.55` (port 8741).
+
+### Bug fixes
+
+- **Q8_0 experts bypassed the WMMA routed GEMM**: `WmmaExperts` omitted `kQ8_0` (and `kQ5_1`) gate types, so Q8_0 models fell back to the MMQ grouped kernels with separate Swiglu/epilogue passes (~2150 tok/s prefill at 37K on `.55`). Both types are now admitted (the routed F16 kernel already implements them, and the gate-type mapping gains the missing arms): prefill 2265 -> 2858 tok/s with KV f16, on par with MXFP4_MOE (2868), and the MoE epilogue now defers into the fused HcCombineMoeF16 kernel.
+
+### Validation (.55, Qwen4-35B-A3B, KV f16)
+
+- PP 37.8K cold: Q8_0 2265 -> 2858 tok/s; MXFP4_MOE 2868 tok/s; UD-Q4_K_M (KV q8) 2781 tok/s.
+- TG (MTP speculative): Q8_0 ~90 tok/s post-fix.
+- rocprofv3 PP breakdown post-fix: RoutedF16GEMM 22.6%, WMMA causal attention 13.2%, DenseF16 GEMM ~21%, fused HcCombineMoeF16 8.2%.
+
 ## v1.3.2 (2026-12-22) - Cross-engine grammar prefix forcing, dialect salvage parsers
 
 Patch release since v1.3.1 (`95b3846`), confined to the shared chat grammar/dialect/parser layer. Deployed to production on `.55` (port 8741).
