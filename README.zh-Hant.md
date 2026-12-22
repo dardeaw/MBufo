@@ -28,7 +28,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 - **投機解碼**（[§2](#2-高併發架構)）：支援 MTP（Qwen、Mistral 5 Nano）、DFlash2（Qwen、Glimmer 1.5）與 DSpark。
 - **FlashAttention 與 Split-K 注意力**（[§3](#3-低精度計算與成本優化)）：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近。
 - **高效 KV 快取**（[§3](#3-低精度計算與成本優化)）：分塊 INT8 與 4-bit 緊湊佈局，顯著降低每個會話佔用的記憶體。
-- **低精度運算與量化格式**（[§3](#3-低精度計算與成本優化)）：支援 K 系列、IQ4、MXFP4、ROCmFP4 等降低記憶體頻寬與成本，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md#3-支援的量化格式)。
+- **低精度運算與量化格式**（[§3](#3-低精度計算與成本優化)）：支援 K 系列、IQ4、MXFP4、ROCmFP4 等降低記憶體頻寬與成本，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)。
 - **多模型 MCP Server**（[§4](#4-啟動admin-與-mcp-指南)）：單一端點統一整合 MCP 工具，涵蓋對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖等所有已載入模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
 - **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux（Strix Halo）與 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
 - **NPU 異構優化**：原生 XDNA2 fused decode layer、`d=64`/`d=128` FlashAttention、融合 QKV 與 AVX-512 BF16/VNNI `HostLmHead`（Q8/Q4）＋ `PoolFor` CPU 異構卸載；於 Qwen3.5-2B/4B 與 EmbeddingGemma 2 領先 `FLM v1.0.16`，Whisper-V3-Turbo warm 打平、cold 快 1.93x（[NPU 異構武功秘笈](docs/NPU_HETEROGENEOUS_PLAYBOOK.md)、[基準測試](docs/BENCHMARKS.md)）。

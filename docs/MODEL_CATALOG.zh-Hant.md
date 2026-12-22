@@ -76,38 +76,3 @@
 > 說明：`qwen3-asr-1.7b`、`qwen3-tts-12hz-1.7b`、`flux2-klein-4b`、`z-image-turbo`、`whisper-v3-turbo` 在 `model_mapping.json` 中均為 **NPU-only**（`supported_backends: ["npu"]`）；舊版 GPU sidecar 已移除。
 
 各模型專屬調優與實測資料夾：[docs/models/README.md](models/README.md) · [docs/BENCHMARKS.md](BENCHMARKS.md)。
-
----
-
-## 3. 支援的量化格式
-
-### GPU (HIP) GGUF 引擎
-
-| 引擎 | 稠密／注意力權重 | 路由專家 |
-| --- | --- | --- |
-| **Qwen 27B / Qwen3.5-3.6 MoE** | Q8_0、Q4_K、Q5_K、Q6_K、Q3_K、IQ4_NL、IQ4_XS、IQ3_S、ROCmFP4、ROCmFP4_FAST、BF16 / F32 | Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、Q2_K、Q4_K、Q5_K、Q6_K、IQ2_XXS、MXFP4、ROCmFP4、ROCmFP4_FAST |
-| **Qwen3.8 Flash-Next / Qwen4-35B-A3B** | 原生：Q8_0、Q6_K、ROCmFP4 / FAST、MXFP4、F16 / BF16 / F32（其他→Q8_0） | Q4_K、Q5_K、Q6_K、Q5_1、Q8_0、Q4_0、Q3_K、Q2_K、IQ4_XS（qwen4exp）、ROCmFP4_FAST、MXFP4 |
-| **Gemma 4（26B-A4B、E4B、E2B、12B）** | Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、F16 / BF16 / F32 | 同左（Q4_0 走快速 MoE 路徑） |
-| **GPT-OSS 20B / 120B** | Q8_0、Q5_0、Q4_K、F16 / BF16 / F32 | MXFP4（原生）、Q4_0、Q8_0、Q5_1 |
-| **Muse Glimmer、Llama-3.1** | Q4_0、Q8_0、Q4_K、Q5_K、Q6_K、F16 / BF16 / F32 | — |
-| **Mistral 5 Nano** | MXFP4_MOE、UD-Q4_K_XL（範數與混合權重為 Q8_0 / F16 / F32） | MXFP4、Q4_K |
-| **DeepSeek V4 / V4.1 Flash** | IQ2_XXS / Q2_K / Q8_0 混合（V4.1：UD-IQ2_XXS） | IQ2_XXS、Q2_K、Q4_K（V4.1：串流 IQ1_S） |
-| **Inkling-2-Mini** | 保留 Q8_0、Q4_K、Q5_K、Q6_K（其他→F16） | NVFP4→Q4_0；保留 Q4_0、Q8_0；K-quant→Q8_0 |
-| **Laguna 2.1（XS / S）** | Q4_K_M；BF16 載入時轉 F16 | Q6_K 專家 down 載入時轉 Q8_0 |
-
-### NPU（+ CPU 異構）引擎
-
-| 引擎家族 | NPU 權重格式 | CPU 異構層 | 備註 |
-| --- | --- | --- | --- |
-| **Qwen3.5-2B / 4B / Opus-distilled** | `kQ4Q4nx`（fused hybrid 5-BO） | `HostLmHead` Q8 VNNI（預設）／**Q4 `G=64` VNNI**（`MBUFO_NPU_Q4_HEAD=1`） | Q4 head 於 2B 與 4B 雙贏 FLM |
-| **Qwen3-VL-2B** | `kQ4Q4nx`（fused `qwen3_2b`） | `HostLmHead` Q8 VNNI | Q8 預設；50/50 exact smoke |
-| **InternVL2.5-1B / GOT-OCR2** | `kQ8Bfp16`（fallback；`qkv_bias`） | Host vision / SAM attn | 待補 fused `qkv_bias` geometry |
-| **Whisper-V3-Turbo** | `kQ8Bfp16` enc + `d=64` Flash + 融合 `QKV` | `HostQ8Mat` VNNI 4L dec + `Argmax(50258)` VNNI | Q4NX enc 實測中性（`852` vs `841 ms`） |
-| **Qwen3-ASR 1.7B / Qwen3-TTS 1.7B** | `kQ8Bfp16`（禁用 Q4：cos `0.968` / `0.981`） | ASR `HostLmHead` Q8；TTS `PoolFor` vocoder/cache | 無 FLM sidecar |
-| **D3-Decide** | 原生 NPU（`kQ8Bfp16`） | Group-wise g128 `HostLmHead` readout | 無 FLM sidecar |
-| **EmbeddingGemma 2** | 可選 `bf16` / `q8` / `q4` | `PoolFor` + `npu_host_bf16.hpp` | 唯一提供三種量化選擇的 NPU 編碼器 |
-| **bge-m3 / bge-reranker / Qwen3-Emb / Qwen3-Reranker** | `kQ8Bfp16`（GGUF 接受 `F32/F16/BF16/Q8_0`） | `PoolFor` + `npu_host_bf16.hpp` | `/admin` UI 鎖定為 Q8 |
-| **FLUX.2-klein-4B / Z-Image-Turbo** | `kQ8Bfp16` DiT/TE（禁用 Q4：cos `0.853` / `0.975`） | **CPU `PoolFor` VAE**（快 1.89x / 1.97x） | — |
-| **MOSS-Image-SFT** | `kQ8Bfp16` 預設（`MBUFO_MOSS_QUANT=q4` opt-in） | CPU VAE | — |
-
-格式註冊表（`core/quant/quant_traits.hpp`）：`F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST, ROCmFP3`。KV 快取：`f16`、`q8`、`k8v4`、`k4v8`、`q4`。

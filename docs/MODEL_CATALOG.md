@@ -76,38 +76,3 @@ All entries below run **natively in-process** (or via MBufo's own `serve <modali
 > Note: `qwen3-asr-1.7b`, `qwen3-tts-12hz-1.7b`, `flux2-klein-4b`, `z-image-turbo`, and `whisper-v3-turbo` are **NPU-only** (`supported_backends: ["npu"]`) in `model_mapping.json`; legacy GPU sidecars were removed.
 
 Per-model tuning and benchmark folders: [docs/models/README.md](models/README.md) · [docs/BENCHMARKS.md](BENCHMARKS.md).
-
----
-
-## 3. Supported Quantization Formats
-
-### GPU (HIP) GGUF Engines
-
-| Engine | Dense / attention weights | Routed experts |
-| --- | --- | --- |
-| **Qwen 27B / Qwen3.5-3.6 MoE** | Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, ROCmFP4, ROCmFP4_FAST, BF16 / F32 | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST |
-| **Qwen3.8 Flash-Next / Qwen4-35B-A3B** | Native: Q8_0, Q6_K, ROCmFP4 / FAST, MXFP4, F16 / BF16 / F32 (others→Q8_0) | Q4_K, Q5_K, Q6_K, Q5_1, Q8_0, Q4_0, Q3_K, Q2_K, IQ4_XS (qwen4exp), ROCmFP4_FAST, MXFP4 |
-| **Gemma 4 (26B-A4B, E4B, E2B, 12B)** | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16 / BF16 / F32 | same (Q4_0 fast MoE path) |
-| **GPT-OSS 20B / 120B** | Q8_0, Q5_0, Q4_K, F16 / BF16 / F32 | MXFP4 (native), Q4_0, Q8_0, Q5_1 |
-| **Muse Glimmer, Llama-3.1** | Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, F16 / BF16 / F32 | — |
-| **Mistral 5 Nano** | MXFP4_MOE, UD-Q4_K_XL (Q8_0 / F16 / F32 norms and mix weights) | MXFP4, Q4_K |
-| **DeepSeek V4 / V4.1 Flash** | Mixed IQ2_XXS / Q2_K / Q8_0 (V4.1: UD-IQ2_XXS) | IQ2_XXS, Q2_K, Q4_K (V4.1: streamed IQ1_S) |
-| **Inkling-2-Mini** | Q8_0, Q4_K, Q5_K, Q6_K kept (others→F16) | NVFP4→Q4_0; Q4_0, Q8_0 kept; K-quants→Q8_0 |
-| **Laguna 2.1 (XS / S)** | Q4_K_M; BF16→F16 at load | Q6_K expert-down→Q8_0 at load |
-
-### NPU (+ CPU Heterogeneous) Engines
-
-| Engine Family | NPU Weight Format | CPU Heterogeneous Tier | Notes |
-| --- | --- | --- | --- |
-| **Qwen3.5-2B / 4B / Opus-distilled** | `kQ4Q4nx` (fused hybrid 5-BO) | `HostLmHead` Q8 VNNI (default) / **Q4 `G=64` VNNI** (`MBUFO_NPU_Q4_HEAD=1`) | Q4 head beats FLM on both 2B and 4B |
-| **Qwen3-VL-2B** | `kQ4Q4nx` (fused `qwen3_2b`) | `HostLmHead` Q8 VNNI | Q8 default; 50/50 exact smoke |
-| **InternVL2.5-1B / GOT-OCR2** | `kQ8Bfp16` (fallback; `qkv_bias`) | Host vision / SAM attn | Pending fused `qkv_bias` geometry |
-| **Whisper-V3-Turbo** | `kQ8Bfp16` enc + `d=64` Flash + fused `QKV` | `HostQ8Mat` VNNI 4L dec + `Argmax(50258)` VNNI | Q4NX enc tested neutral (`852` vs `841 ms`) |
-| **Qwen3-ASR 1.7B / Qwen3-TTS 1.7B** | `kQ8Bfp16` (Q4 banned: cos `0.968` / `0.981`) | ASR `HostLmHead` Q8; TTS `PoolFor` vocoder/cache | Zero FLM sidecar |
-| **D3-Decide** | Native NPU (`kQ8Bfp16`) | Group-wise g128 `HostLmHead` readout | Zero FLM sidecar |
-| **EmbeddingGemma 2** | Selectable `bf16` / `q8` / `q4` | `PoolFor` + `npu_host_bf16.hpp` | Only NPU encoder with 3 user-selectable quants |
-| **bge-m3 / bge-reranker / Qwen3-Emb / Qwen3-Reranker** | `kQ8Bfp16` (GGUF accepts `F32/F16/BF16/Q8_0`) | `PoolFor` + `npu_host_bf16.hpp` | Locked to Q8 in `/admin` UI |
-| **FLUX.2-klein-4B / Z-Image-Turbo** | `kQ8Bfp16` DiT/TE (Q4 banned: cos `0.853` / `0.975`) | **CPU `PoolFor` VAE** (1.89x / 1.97x faster) | — |
-| **MOSS-Image-SFT** | `kQ8Bfp16` default (`MBUFO_MOSS_QUANT=q4` opt-in) | CPU VAE | — |
-
-Registry (`core/quant/quant_traits.hpp`): `F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ2_XXS, MXFP4, ROCmFP4, ROCmFP4_FAST, ROCmFP3`. KV cache: `f16`, `q8`, `k8v4`, `k4v8`, `q4`.
