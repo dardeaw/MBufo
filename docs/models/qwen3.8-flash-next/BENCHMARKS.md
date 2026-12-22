@@ -53,6 +53,12 @@ Server-side `completion_tokens_per_second`, MTP on:
 | greedy code | 0 | 128 | 68.2 tok/s | 96 / 134 |
 | repetitive | 0 | 10 | 82.6 tok/s | 8 / 8 |
 
+## Sampled decode follow-up, October 21
+
+Superseded by the 2026-12-22 card above. The October focused comparison
+(production `0c03748a` vs candidate `1d3b8c68`, identical outputs across
+276 matched measurements) remains available in git history.
+
 ## Verification suite
 
 Not re-run in this pass.
