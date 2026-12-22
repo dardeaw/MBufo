@@ -17,8 +17,7 @@ MBufo 的旗舰模型为 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 与 **Mistra
 | **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 2,040（2K）/ 2,012（32K）/ 2,079（128K）tok/s | 散文／斐波那契 37 tok/s（temp 0.4，草稿未启用），**JSON 78.5／代码 72.9／重复 67.3 tok/s（temp 0，MTP）**；常规解码 38 tok/s；8 路并发合计 115 tok/s | 预览版。混合批处理解码、分层预填充、Mistral 工具调用；该架构没有 llama.cpp 可对照。[模型卡](docs/models/mistral-5-nano/README.md)、[性能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
 
 Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 tok/s（预填充与 MTP 未测）。
-
-<img width="1429" alt="MBufo Multi-Model Router & Control Plane (/admin)" src="assets/mbufo-admin.png" />
+<img width="1276" height="830" alt="image" src="https://github.com/user-attachments/assets/ef64e236-27fc-438b-91aa-80b2a6fb5a0f" />
 
 **核心特点**
 
