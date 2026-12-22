@@ -183,6 +183,55 @@ Byte counts are for Flash-Next at 256K context; other architectures differ (e.g.
 ### Weight & Attention Compute
 
 Quantized weights (ROCmFP4 / ROCmFP4-FAST, MXFP4, Q4_K, W8A8) run through WMMA matrix cores with fused MoE / QKV / projection kernels, so prefill uses matrix hardware instead of scalar fallback. Attention uses a fused split-K decode reader and a direct int8 prefill reader over the blocked KV cache.
+## Benchmarks (gfx1151 Strix Halo)
+
+Benchmark overview and per-model cards: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+Conditions (re-measured for this release, through the HTTP server): cold KV (unique prompt per request), `think` disabled, F16 KV, one session (`-j 1`), context 262,144. Speculative engines: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP. Prefill is the server-reported prompt rate; decode is the median of three runs of a 128 to 256-token completion, so it moves with draft acceptance.
+
+### Prefill (tok/s, higher is better)
+
+| Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 |
+| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 |
+| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 |
+| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 |
+| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 |
+| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 |
+
+
+### Decode (tok/s; speculative enabled where the model has a draft: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP)
+
+| Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* |
+| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* |
+| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 |
+| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 |
+| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 |
+
+Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 262144`, re-measured 2026-12-22 on an idle machine): prefill flat at ~2.0K tok/s from 2K to 246K; decode via `v2fast_bench.py --phase decode` (256 tokens). *Prose/fibonacci at temp 0.4 run at plain speed — the draft disengages above temp 0 (37.0 tok/s); the temp-0 rows roughly double with MTP (plain decode: 38 tok/s).
+
+Note: Both `Qwen4-35B-A3B` `UD-Q4_K_M` (recommended) and `UD-Q4_K_XL` pass `tool_ladder.py` (`0..32K`) **18/18**.
+
+### Agentic Suite (agent_bench_v2 sandboxed tasks)
+
+_Not re-run for this release: this table comes from an earlier build._
+
+| Test Metric | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
+|---|---:|---:|---:|---:|
+| Tasks passed | **8/8** | 7/8 | 7/8 | 7/8 |
+| Critical faults | **0** | **0** | **0** | **0** |
+| Generation TPS range | 9.1–31.1 | 9.3–21.5 | 16.7–56.6 | 16.8–55.1 |
+
+### Recommended Configurations
+
+- **Qwen 3.8 27B**: **UD-Q4_K_XL** is the reference build; the two builds decode within about 15% of each other in the measurements above.
+- **Qwen 3.8 Flash-Next**: **ROCmFP4** decodes as fast as Q4_K_XL (prose 54.4, fibonacci 59.2 tok/s) and fits in ~94 GB (saving ~17 GB over Q4_K_XL).
+
+---
+
 ### Performance vs llama.cpp (gfx1151)
 
 Same weights, greedy decoding, no speculative decoding, ~2K-token prefill/decode on one Strix Halo node; MBufo through its HTTP server (blocked-Q8 KV), llama.cpp at its best config (F16 KV). Positive delta = MBufo faster.
@@ -244,55 +293,6 @@ Quick launch teaser (see [Setup & MCP Guide](docs/SETUP_AND_MCP.md) for all flag
 MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -i 0.0.0.0 -p 8741
 # Open http://localhost:8741/admin in your browser to load models & configure MCP
 ```
-
----
-
-## Benchmarks (gfx1151 Strix Halo)
-
-Benchmark overview and per-model cards: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-Conditions (re-measured for this release, through the HTTP server): cold KV (unique prompt per request), `think` disabled, F16 KV, one session (`-j 1`), context 262,144. Speculative engines: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP. Prefill is the server-reported prompt rate; decode is the median of three runs of a 128 to 256-token completion, so it moves with draft acceptance.
-
-### Prefill (tok/s, higher is better)
-
-| Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 |
-| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 |
-| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 |
-| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 |
-| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 |
-| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 |
-
-
-### Decode (tok/s; speculative enabled where the model has a draft: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP)
-
-| Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* |
-| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* |
-| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 |
-| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 |
-| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 |
-
-Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 262144`, re-measured 2026-12-22 on an idle machine): prefill flat at ~2.0K tok/s from 2K to 246K; decode via `v2fast_bench.py --phase decode` (256 tokens). *Prose/fibonacci at temp 0.4 run at plain speed — the draft disengages above temp 0 (37.0 tok/s); the temp-0 rows roughly double with MTP (plain decode: 38 tok/s).
-
-Note: Both `Qwen4-35B-A3B` `UD-Q4_K_M` (recommended) and `UD-Q4_K_XL` pass `tool_ladder.py` (`0..32K`) **18/18**.
-
-### Agentic Suite (agent_bench_v2 sandboxed tasks)
-
-_Not re-run for this release: this table comes from an earlier build._
-
-| Test Metric | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
-|---|---:|---:|---:|---:|
-| Tasks passed | **8/8** | 7/8 | 7/8 | 7/8 |
-| Critical faults | **0** | **0** | **0** | **0** |
-| Generation TPS range | 9.1–31.1 | 9.3–21.5 | 16.7–56.6 | 16.8–55.1 |
-
-### Recommended Configurations
-
-- **Qwen 3.8 27B**: **UD-Q4_K_XL** is the reference build; the two builds decode within about 15% of each other in the measurements above.
-- **Qwen 3.8 Flash-Next**: **ROCmFP4** decodes as fast as Q4_K_XL (prose 54.4, fibonacci 59.2 tok/s) and fits in ~94 GB (saving ~17 GB over Q4_K_XL).
 
 ---
 
