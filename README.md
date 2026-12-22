@@ -69,50 +69,36 @@ Models are split by execution backend (**GPU** and **NPU**) and category, ordere
 
 Benchmark overview and per-model cards: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-Conditions (re-measured for this release, through the HTTP server): cold KV (unique prompt per request), `think` disabled, F16 KV, one session (`-j 1`), context 262,144. Speculative engines: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP. Prefill is the server-reported prompt rate; decode is the median of three runs of a 128 to 256-token completion, so it moves with draft acceptance.
+All models measured 2026-12-22 through the HTTP server with speculative decoding on and F16 KV, one session, context 262,144 (`tools/bench/v2fast_bench.py`).
 
 ### Prefill (tok/s, higher is better)
 
-| Context Size | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 |
-| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 |
-| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 |
-| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 |
-| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 |
-| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 |
+| Context Size | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M |
+|---:|---:|---:|---:|---:|---:|
+| **2K** | 3000 | 2040 | 521 | 1416 | 1139 |
+| **8K** | 3082 | 1982 | 478 | 1651 | 1105 |
+| **32K** | 2969 | 2012 | 436 | 1620 | 889 |
+| **64K** | 2870 | 2147 | 407 | 1579 | 693 |
+| **128K** | 2730 | 2079 | — | 1523 | 504 |
+| **250K** | 2524 | 1957 | — | 1461 | 322 |
 
+### Decode (tok/s, speculative on)
 
-### Decode (tok/s; speculative enabled where the model has a draft: 27B and Qwen4-35B use DFlash2, Flash-Next uses MTP)
+| Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M |
+|---|---:|---:|---:|---:|---:|
+| Prose generation (temp 0.4) | 77.0 | 37.0* | 13.2 | 43.2 | 31.9 |
+| Fibonacci generation (temp 0.4) | 121.3 | 37.0* | 13.2 | 53.8 | 31.9 |
+| JSON constraints (temp 0) | 80.5 | 78.5 | 52.5 | 57.4 | 34.2 |
+| Greedy code /128 (temp 0) | 133.0 | 72.9 | 60.6 | 68.2 | 31.1 |
+| Repetitive text /256 (temp 0) | 69.5 | 67.3 | 54.1 | 82.6 | 36.8 |
 
-| Scenario | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* |
-| Fibonacci generation (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* |
-| JSON constraints (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 |
-| Greedy code /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 |
-| Repetitive text /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 |
-
-Mistral 5 Nano (MXFP4_MOE, MTP on, `-c 262144`, re-measured 2026-12-22 on an idle machine): prefill flat at ~2.0K tok/s from 2K to 246K; decode via `v2fast_bench.py --phase decode` (256 tokens). *Prose/fibonacci at temp 0.4 run at plain speed — the draft disengages above temp 0 (37.0 tok/s); the temp-0 rows roughly double with MTP (plain decode: 38 tok/s).
-
-Note: Both `Qwen4-35B-A3B` `UD-Q4_K_M` (recommended) and `UD-Q4_K_XL` pass `tool_ladder.py` (`0..32K`) **18/18**.
-
-### Agentic Suite (agent_bench_v2 sandboxed tasks)
-
-_Not re-run for this release: this table comes from an earlier build._
-
-| Test Metric | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
-|---|---:|---:|---:|---:|
-| Tasks passed | **8/8** | 7/8 | 7/8 | 7/8 |
-| Critical faults | **0** | **0** | **0** | **0** |
-| Generation TPS range | 9.1–31.1 | 9.3–21.5 | 16.7–56.6 | 16.8–55.1 |
+\* Mistral prose/fibonacci at temp 0.4 run at plain speed (draft disengages above temp 0). Glimmer prefill beyond 64K did not complete within the harness timeout on this pass (`—`); see its card. Inkling thinking is always on, so its decode rates include reasoning tokens.
 
 ### Recommended Configurations
 
-- **Qwen 3.8 27B**: **UD-Q4_K_XL** is the reference build; the two builds decode within about 15% of each other in the measurements above.
-- **Qwen 3.8 Flash-Next**: **ROCmFP4** decodes as fast as Q4_K_XL (prose 54.4, fibonacci 59.2 tok/s) and fits in ~94 GB (saving ~17 GB over Q4_K_XL).
-
-
+- **Mistral 5 Nano** (MXFP4_MOE + MTP): best aggregate throughput under concurrency (C1-C8: 64.8 → 117.6 tok/s; see its card).
+- **Qwen4-35B-A3B** (Q4_K_M + DFlash2): fastest single-stream prefill and decode in this table.
+- **Qwen3.8 Flash-Next** (ROCmFP4 + MTP): flat ~1.5-1.7K tok/s prefill out to 250K in a ~94 GB footprint.
 
 In high-concurrency serving, raw throughput is only half the equation. Usability under sustained load depends on two crucial metrics:
 

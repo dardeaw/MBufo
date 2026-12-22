@@ -29,6 +29,9 @@ Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
 - Mistral 5 Nano multi-stream section re-measured (MXFP4_MOE, MTP on,
   KV F16, C1-C8): aggregate 64.8 -> 117.6 tok/s (1.81x), essentially
   unchanged from the KV-q8 pass. Single-stream numbers unchanged.
+- README Benchmarks section replaced with the five-model tables
+  (Qwen4-35B, Mistral 5 Nano, Muse Glimmer 1.5, Qwen3.8 Flash-Next,
+  Inkling-2-Mini; speculative on, KV F16).
 
 ## v1.3.3 (2026-12-22) - Q8_0/Q5_1 routed experts take the WMMA path
 
