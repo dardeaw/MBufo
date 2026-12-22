@@ -102,23 +102,3 @@ The fairness probe (`serving_bench.py fairness`) was not run.
 this pass. The numeric suite does not apply: `mbufo bench` only supports the
 Qwen executor. The full `tools/bench/model-bench.py` harness was not run (it
 needs a reference server, and none exists for this architecture).
-
-## Single-stream matrix (the standard card from `docs/BENCHMARKS.md`)
-
-MXFP4_MOE, measured 2026-12-22 as above. "-" = not measured.
-
-| Prefill (tok/s) | 2K | 8K | 32K | 64K | 128K | 250K |
-|---|---:|---:|---:|---:|---:|---:|
-| MXFP4_MOE | 2040 | 1982 | 2012 | 2147 | 2079 | 1957 |
-| UD-Q4_K_XL | - | - | - | - | - | - |
-
-| Decode (tok/s) | Prose | Fibonacci | JSON | Greedy code /128 | Repetitive |
-|---|---:|---:|---:|---:|---:|
-| MXFP4_MOE, MTP | 37.0* | 37.0* | 78.5 | 72.9 | 67.3 |
-| MXFP4_MOE, plain | 38 | - | - | - | - |
-| UD-Q4_K_XL, plain | 38 | - | - | - | - |
-
-\* temp 0.4 (draft disengaged). Concurrency: C1 to C8 aggregate output
-65 to 115 tok/s (table above). Reference engine: none (llama.cpp has no
-`nemochonk` architecture), so correctness is greedy equality between AR and
-MTP plus the `verify_suite.py` ladder (9/9).
