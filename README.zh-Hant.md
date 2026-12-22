@@ -12,8 +12,8 @@ MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistra
 
 | 模型 | Prefill | Decode | 備註 |
 | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 [§2](#2-高併發架構)。 |
-| **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 [§2](#2-高併發架構)。 |
+| **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 [§2](#2-效能與高併發架構)。 |
+| **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 [§2](#2-效能與高併發架構)。 |
 | **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 2,040（2K）/ 2,012（32K）/ 2,079（128K）tok/s | 散文／費氏 37 tok/s（temp 0.4，草稿未啟用），**JSON 78.5／程式 72.9／重複 67.3 tok/s（temp 0，MTP）**；一般解碼 38 tok/s；8 路併發合計 115 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/mistral-5-nano/README.md)、[效能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
 
 Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 MTP 未測）。
@@ -23,9 +23,9 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 **核心特點**
 
 - **多模型單端口**（[§1](#1-支援模型)、[§4](#4-啟動admin-與-mcp-指南)）：45 筆 `model_mapping.json` 條目（`29` GPU、`21` NPU 可用，含重疊）並行服務，可於 `/admin` 動態熱載入與卸載。
-- **高併發**（[§2](#2-高併發架構)）：單台 Strix Halo 節點可同時服務 16 路以上併發、每路最長 256K 上下文，並採防飢餓公平調度（25 萬 token 預填批次下短請求 TTFT 仍在次秒級）。
-- **公平排程**（[§2](#2-高併發架構)）：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死。
-- **投機解碼**（[§2](#2-高併發架構)）：支援 MTP（Flash-Next、Qwen4、Mistral 5 Nano、Tiel-Coder、Gemma 4 26B）、DFlash2（27B、Glimmer）與 DSpark（DeepSeek V4 Flash、Inkling-2-Mini）；各模型草稿種類見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)的投機草稿欄。
+- **高併發**（[§2](#2-效能與高併發架構)）：單台 Strix Halo 節點可同時服務 16 路以上併發、每路最長 256K 上下文，並採防飢餓公平調度（25 萬 token 預填批次下短請求 TTFT 仍在次秒級）。
+- **公平排程**（[§2](#2-效能與高併發架構)）：預填與解碼統一混合批次，搭配防飢餓排程，高負載下不會有請求被餓死。
+- **投機解碼**（[§2](#2-效能與高併發架構)）：支援 MTP（Flash-Next、Qwen4、Mistral 5 Nano、Tiel-Coder、Gemma 4 26B）、DFlash2（27B、Glimmer）與 DSpark（DeepSeek V4 Flash、Inkling-2-Mini）；各模型草稿種類見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)的投機草稿欄。
 - **FlashAttention 與 Split-K 注意力**（[§3](#3-低精度計算與成本優化)）：WMMA FlashAttention 預填與 Split-K 解碼注意力，讓長上下文解碼從短提示到 256K 都維持在記憶體頻寬上限附近。
 - **高效 KV 快取**（[§3](#3-低精度計算與成本優化)）：分塊 INT8 與 4-bit 緊湊佈局，KV 記憶體約減半（256K 會話：F16 6.44 GB → Q8 3.42 GB → Q4 1.81 GB）。
 - **低精度運算與量化格式**（[§3](#3-低精度計算與成本優化)）：支援 K 系列、IQ4、MXFP4、ROCmFP4 等降低記憶體頻寬與成本，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)。
@@ -33,7 +33,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 - **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux（Strix Halo）與 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
 - **NPU 異構優化**：原生 XDNA2 fused decode layer、`d=64`/`d=128` FlashAttention、融合 QKV 與 AVX-512 BF16/VNNI `HostLmHead`（Q8/Q4）＋ `PoolFor` CPU 異構卸載；於 Qwen3.5-2B/4B 與 EmbeddingGemma 2 領先 `FLM v1.0.16`，Whisper-V3-Turbo warm 打平、cold 快 1.93x（[NPU 異構武功秘笈](docs/NPU_HETEROGENEOUS_PLAYBOOK.md)、[基準測試](docs/BENCHMARKS.md)）。
 
-**目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#4-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
+**目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-效能與高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#4-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
 
 ---
 
@@ -64,7 +64,56 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 ---
 
-## 2. 高併發架構
+## 2. 效能與高併發架構
+
+### 效能基準（gfx1151 Strix Halo）
+
+效能基準總覽與各模型實測：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+
+測試條件（本版本重新測量，經 HTTP 服務）：冷啟動 KV（每請求獨立 Prompt）、關閉思考模式、F16 KV、單會話 `-j 1`、上下文 262,144。27B 與 Qwen4-35B 採用 DFlash2 投機解碼，Flash-Next 採用 MTP 投機解碼。Prefill 為服務端回報的提示處理速率；Decode 為 128 至 256 token 生成三次的中位數，會隨草稿接受率波動。
+
+### Prefill 吞吐量（tok/s，越高越好）
+
+| Token 規模 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 |
+| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 |
+| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 |
+| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 |
+| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 |
+| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 |
+
+
+### Decode 速度（tok/s，開啟投機解碼）
+
+| 測試場景 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 散文生成 (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* |
+| 費氏數列生成 (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* |
+| JSON 結構生成 (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 |
+| 程式碼貪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 |
+| 重複文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 |
+
+Mistral 5 Nano（MXFP4_MOE、MTP 開啟、`-c 262144`，2026-12-22 空閒機重新測量）：預填在 2K–246K 平坦約 2.0K tok/s；解碼以 `v2fast_bench.py --phase decode`（256 token）量測。*散文／費氏在 temp 0.4 為一般速度（37.0 tok/s，草稿於 temp 0 以上未啟用）；temp 0 三列加 MTP 約翻倍（一般解碼：38 tok/s）。
+
+註：`Qwen4-35B-A3B` `UD-Q4_K_M`（推薦）與 `UD-Q4_K_XL`於 `tool_ladder.py`（`0..32K`）皆為 **18/18 PASS**。
+
+### Agentic 綜合評測（agent_bench_v2 沙箱工具組）
+
+_本版本未重新測量：此表來自早期版本。_
+
+| 評測項目 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
+|---|---:|---:|---:|---:|
+| 通過任務數 | **8/8** | 7/8 | 7/8 | 7/8 |
+| 嚴重失誤次數 | **0** | **0** | **0** | **0** |
+| 生成 TPS 範圍 | 9.1–31.1 | 9.3–21.5 | 16.7–56.6 | 16.8–55.1 |
+
+### 各模型推薦配置
+
+- **Qwen 3.8 27B**：推薦採用 **UD-Q4_K_XL** 作為參考版本；在上述測量中，兩種建置的解碼速度在上述測量中相差約 15% 以內。
+- **Qwen 3.8 Flash-Next**：推薦採用 **ROCmFP4**，解碼吞吐極高（散文 54 tok/s、費氏數列 59 tok/s），且僅需 ~94 GB 記憶體（對比 Q4_K_XL 節省約 17 GB）。
+
+
 
 在高併發服務場景中，吞吐量並非唯一指標。系統能否在滿載下保持高可用，關鍵取決於兩大核心要素：
 
@@ -88,21 +137,6 @@ MBufo 將 Prefill Chunk 與 Decode 步驟合併至同一個 `ForwardBatch` 與�
 
 在服務層將 Decode 步驟以預處理批次推進（`StepDecodeBatch` / `ExecutePreparedDecodeBatch`），底層注意力算子全面接入共用 Split-K 解碼讀取器（`blocked_splitk`）。在共用 Q8 下，Gemma 4 SWA 層解碼效能提升，27B 注意力層直接讀取開銷極低，且 F16 輸出維持全精度位元精確。
 
-### 單流速度：Flash-Next、Qwen4、27B 與 Mistral 5 Nano
-
-單節點 Strix Halo、一次一個請求、冷啟動 KV、F16 KV、開啟投機解碼（tok/s，本版本經 HTTP 服務測量）。完整表格見「效能基準」一節。
-
-| 模型 | Prefill 2K | Prefill 32K | Prefill 128K | Decode（散文） | Decode（重複文本） |
-|---|---|---|---|---|---|
-| Flash-Next ROCmFP4 | 1733 | 1679 | 1585 | 54.4 | 78.0 |
-| Flash-Next Q4_K_XL | 1719 | 1672 | 1587 | 52.1 | 81.7 |
-| 27B Q4_K_XL | 533 | 525 | 382 | 24.6 | 55.7 |
-| 27B FP4-FAST | 534 | 512 | 392 | 22.5 | 52.5 |
-| Qwen4-35B Q4_K_XL | 3051 | 2950 | 2735 | 87.1 | 69.1 |
-| Qwen4-35B Q4_K_M | 3074 | 2937 | 2732 | 81.0 | 218.5 |
-| Mistral 5 Nano MXFP4_MOE | 2040 | 2012 | 2079 | 37.0* | 67.3 |
-
-Mistral 5 Nano（MXFP4_MOE、MTP 開啟、`-c 140000`）：Prefill 為合成文字提示約 2K / 32K / 128K token（2,070 / 32,264 / 127,744），Decode 為 400 token greedy（長文提示 / 「banana x200」提示）。一般解碼在短提示下為 38 tok/s。
 
 ### 負載下三引擎對比（開啟用 MTP）
 
@@ -172,55 +206,6 @@ Key 與 Value 以分塊 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 ### 權重與注意力運算
 
 量化權重（ROCmFP4 / ROCmFP4-FAST、MXFP4、Q4_K、W8A8）走 WMMA 矩陣核心與融合的 MoE / QKV / 投影核心，讓 Prefill 用矩陣硬體而不是純量備援路徑。注意力使用融合的 Split-K 解碼讀取器，並直接讀取 blocked KV 快取做 int8 Prefill。
-## 效能基準（gfx1151 Strix Halo）
-
-效能基準總覽與各模型實測：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
-
-測試條件（本版本重新測量，經 HTTP 服務）：冷啟動 KV（每請求獨立 Prompt）、關閉思考模式、F16 KV、單會話 `-j 1`、上下文 262,144。27B 與 Qwen4-35B 採用 DFlash2 投機解碼，Flash-Next 採用 MTP 投機解碼。Prefill 為服務端回報的提示處理速率；Decode 為 128 至 256 token 生成三次的中位數，會隨草稿接受率波動。
-
-### Prefill 吞吐量（tok/s，越高越好）
-
-| Token 規模 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 |
-| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 |
-| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 |
-| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 |
-| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 |
-| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 |
-
-
-### Decode 速度（tok/s，開啟投機解碼）
-
-| 測試場景 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 散文生成 (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* |
-| 費氏數列生成 (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* |
-| JSON 結構生成 (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 |
-| 程式碼貪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 |
-| 重複文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 |
-
-Mistral 5 Nano（MXFP4_MOE、MTP 開啟、`-c 262144`，2026-12-22 空閒機重新測量）：預填在 2K–246K 平坦約 2.0K tok/s；解碼以 `v2fast_bench.py --phase decode`（256 token）量測。*散文／費氏在 temp 0.4 為一般速度（37.0 tok/s，草稿於 temp 0 以上未啟用）；temp 0 三列加 MTP 約翻倍（一般解碼：38 tok/s）。
-
-註：`Qwen4-35B-A3B` `UD-Q4_K_M`（推薦）與 `UD-Q4_K_XL`於 `tool_ladder.py`（`0..32K`）皆為 **18/18 PASS**。
-
-### Agentic 綜合評測（agent_bench_v2 沙箱工具組）
-
-_本版本未重新測量：此表來自早期版本。_
-
-| 評測項目 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
-|---|---:|---:|---:|---:|
-| 通過任務數 | **8/8** | 7/8 | 7/8 | 7/8 |
-| 嚴重失誤次數 | **0** | **0** | **0** | **0** |
-| 生成 TPS 範圍 | 9.1–31.1 | 9.3–21.5 | 16.7–56.6 | 16.8–55.1 |
-
-### 各模型推薦配置
-
-- **Qwen 3.8 27B**：推薦採用 **UD-Q4_K_XL** 作為參考版本；在上述測量中，兩種建置的解碼速度在上述測量中相差約 15% 以內。
-- **Qwen 3.8 Flash-Next**：推薦採用 **ROCmFP4**，解碼吞吐極高（散文 54 tok/s、費氏數列 59 tok/s），且僅需 ~94 GB 記憶體（對比 Q4_K_XL 節省約 17 GB）。
-
----
-
 ### 效能對比 llama.cpp（gfx1151 實測）
 
 相同權重、貪婪解碼、無投機解碼，約 2K token 預填／解碼，同一台 Strix Halo 節點；MBufo 經 HTTP 服務端（分塊 Q8 KV），llama.cpp 用最佳設定（F16 KV）。正值＝MBufo 較快。
