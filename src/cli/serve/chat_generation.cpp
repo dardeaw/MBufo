@@ -1242,6 +1242,27 @@ bool ParseAtemArgs(
 // envelope tag). A salvage converts only when it unambiguously names
 // one known tool (pythonic: inferred from the parameter set), so prose
 // that merely mentions the markup stays plain text.
+// Models also emit namespaced invoke names (`shell.shell`, from the
+// template's `namespace.function` example) for tools registered bare.
+std::string NormalizeAtemToolName(
+    std::string_view name, std::span<const tokenization::ChatTool> tools) {
+  if (tools.empty() ||
+      std::ranges::any_of(tools, [&](const auto& tool) {
+        return tool.name == name;
+      }))
+    return std::string(name);
+  for (const std::size_t dot :
+       {name.find('.'), name.rfind('.')}) {
+    if (dot == std::string_view::npos || dot + 1 >= name.size()) continue;
+    const std::string_view suffix = name.substr(dot + 1);
+    if (std::ranges::any_of(tools, [&](const auto& tool) {
+          return tool.name == suffix;
+        }))
+      return std::string(suffix);
+  }
+  return std::string(name);
+}
+
 std::optional<std::size_t> SalvagePythonicCall(
     std::string_view text, std::span<const tokenization::ChatTool> tools,
     ParsedToolCall* call) {
@@ -1379,8 +1400,31 @@ std::optional<std::size_t> SalvageMalformedXmlCall(
       ++cursor;
   };
   skip_ws();
+  if (cursor < text.size() && text[cursor] != '<') {
+    // A lost/replaced envelope close (replacement char for '>') sits
+    // between the prefix and the invoke opener.
+    const std::size_t lt = text.find('<', cursor);
+    if (lt != std::string_view::npos && lt - cursor <= 4) cursor = lt;
+  }
   std::string name;
-  if (text.substr(cursor).starts_with("name=")) {
+  if (text.substr(cursor).starts_with(Syntax::kInvokeOpen)) {
+    // Envelope close lost/replaced: `<atem:function_calls�<atem:invoke ...>`.
+    cursor += Syntax::kInvokeOpen.size();
+    skip_ws();
+    if (!text.substr(cursor).starts_with("name=")) return std::nullopt;
+    cursor += 5;
+    skip_ws();
+    if (cursor >= text.size() || text[cursor] != '"') return std::nullopt;
+    ++cursor;
+    const std::size_t begin = cursor;
+    while (cursor < text.size() && text[cursor] != '"') ++cursor;
+    if (cursor >= text.size() || cursor == begin) return std::nullopt;
+    name = std::string(text.substr(begin, cursor - begin));
+    ++cursor;
+    skip_ws();
+    if (cursor >= text.size() || text[cursor] != '>') return std::nullopt;
+    ++cursor;
+  } else if (text.substr(cursor).starts_with("name=")) {
     cursor += 5;
     if (cursor >= text.size() || text[cursor] != '"') return std::nullopt;
     ++cursor;
@@ -1448,6 +1492,7 @@ std::optional<std::size_t> SalvageMalformedXmlCall(
   skip_ws();
   if (text.substr(cursor).starts_with(Syntax::kCallsClose))
     cursor += Syntax::kCallsClose.size();
+  name = NormalizeAtemToolName(name, tools);
   const bool known =
       tools.empty() || std::ranges::any_of(tools, [&](const auto& tool) {
         return tool.name == name;
@@ -1506,7 +1551,7 @@ void ParseAtemCalls(
     cursor = marker_begin + scan.end;
     for (const auto& raw : scan.calls) {
       ParsedToolCall call;
-      call.name = raw.name;
+      call.name = NormalizeAtemToolName(raw.name, tools);
       const bool known =
           tools.empty() || std::ranges::any_of(tools, [&](const auto& tool) {
             return tool.name == call.name;
