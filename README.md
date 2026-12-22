@@ -180,19 +180,9 @@ Byte counts are for Flash-Next at 256K context; other architectures differ (e.g.
 - **`q8`** is the quality reference. 4-bit modes (`k8v4`, `k4v8`, `q4`, via `--kv-quant` or per-model `kv_cache_quant`) are offered for Flash-Next, Qwen4-35B-A3B and Qwen 27B only; other GGUF models take `q8` or `f16`, and Laguna/Inkling are `f16`-only. The 4-bit grids are process-global. See [docs/KV-V4.md](docs/KV-V4.md).
 - **K4 rotation** (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental): Hadamard-rotates 4-bit key blocks before quantization (adaptive: peak/RMS > 3.5 only). Measured quality impact is small (8 greedy 128-token prompts: mean common-prefix vs F16 adaptive 197 / full 194 / plain K4 200 chars), and prefill speed matches plain K4 on the scalar route (-3..+3%); the in-place WMMA inverse transform costs 20–28% prefill. Details in [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md).
 - **NPU** (`MBUFO_NPU_KV_CACHE_FORMAT`): same blocked layouts (default `f32`; opt-in `q8` / `k8v4` / `q4` with rotation). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models; on .102 Krackan `q4_rot` cuts snapshot size 5.36× and load latency 28% with identical output. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
-### Weight Precision Implementations
+### Weight & Attention Compute
 
-- **ROCmFP4 / ROCmFP4-FAST**: 4.25 bpw single-scale FAST down experts decode through fp16 WMMA matrix cores, enabling MoE prefill on matrix hardware rather than generic fallback kernels. On gfx1151, FAST models match or exceed baseline prefill with improved decode speed.
-- **MXFP4**: Native MXFP4 routed GEMM for GPT-OSS 20B / 120B with fused decode MoE / QKV / projection kernels; 120B supports zero-copy streaming uploads.
-- **Q4_K**: UD-Q4_K_XL serves as the reference build for 27B and Flash-Next; bge-m3 includes a dedicated Q4_K_M loader.
-- **W8A8**: Host-side 16-split varlen GEMM supporting Glimmer and Flash-Next prefill.
-
-### Attention Kernel Accelerations
-
-- **int8 WMMA Direct Prefill**: Single-session causal prefill reads blocked int8 KV directly without staging through F16 dequantization, delivering a **+30%** speedup (1085 → 1408 tok/s at 14K context).
-- **Split-K Flash-Decoding**: Fused GEMV, fused Norm / Residual / Epilogue kernels, and device-side argmax.
-- **Wide Prefill Coverage**: Applies fused projections and matrix core processing to all prefill batches exceeding vector width.
-
+Quantized weights (ROCmFP4 / ROCmFP4-FAST, MXFP4, Q4_K, W8A8) run through WMMA matrix cores with fused MoE / QKV / projection kernels, so prefill uses matrix hardware instead of scalar fallback. Attention uses a fused split-K decode reader and a direct int8 prefill reader over the blocked KV cache.
 ### Performance vs llama.cpp (gfx1151)
 
 Same weights, greedy decoding, no speculative decoding, ~2K-token prefill/decode on one Strix Halo node; MBufo through its HTTP server (blocked-Q8 KV), llama.cpp at its best config (F16 KV). Positive delta = MBufo faster.

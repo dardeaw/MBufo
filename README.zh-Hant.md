@@ -181,19 +181,9 @@ Key 與 Value 以分塊 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 - **K4 旋轉**（`MBUFO_KV_Q4_ROT=adaptive|1`，實驗性）：量化前對 4-bit Key 區塊做 Hadamard 旋轉（adaptive：僅峰值／RMS > 3.5）。實測品質影響很小（8 個 greedy 128-token 提示，與 F16 的平均共同前綴：adaptive 197／全旋轉 194／純 K4 200 字元），scalar 路徑 prefill 與純 K4 持平（-3..+3%）；in-place WMMA 反旋轉使 prefill 慢 20–28%。細節見 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)。
 - **NPU**（`MBUFO_NPU_KV_CACHE_FORMAT`）：共用同一 blocked 佈局（預設 `f32`；可選 `q8`／`k8v4`／`q4` 並開啟旋轉）。前綴快照（`.mnps`）在所有 NPU LLM/VLM 皆可壓縮；`.102` Krackan 實測 `q4_rot` 體積縮減 5.36×、載入耗時降 28% 且輸出不變。詳見 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
 
-### 權重精度架構
+### 權重與注意力運算
 
-- **ROCmFP4 / ROCmFP4-FAST**：4.25 bpw 單尺度 FAST 專家解碼藉由 fp16 WMMA 矩陣核心硬體直驅，使 MoE Prefill 充分享受矩陣核心加速。在 gfx1151 上，FAST 模型在長文本 Prefill 下表現亮眼，解碼更較傳統方式大幅提升。
-- **MXFP4**：支援 GPT-OSS 20B / 120B 原生 MXFP4 路由運算，Decode 端融合 MoE / QKV / 投影路徑，120B 支援零拷貝串流上傳。
-- **Q4_K**：UD-Q4_K_XL 為 27B 與 Flash-Next 的參考優化架構；bge-m3 提供 Q4_K_M 載入器。
-- **W8A8**：共用主機端 16-split varlen GEMM 核心，支援 Glimmer 與 Flash-Next Prefill。
-
-### 注意力運算核心優化
-
-- **int8 WMMA Direct Prefill**：單 Session Causal Prefill 直接讀取 Blocked int8 快取，跳過 F16 暫存反量化，14K Prefill 速度提升 **30%**（1085 → 1408 tok/s）。
-- **Split-K Flash-Decoding**：結合融合解碼 GEMV、融合 Norm / Residual / Epilogue 核心及裝置端 Argmax。
-- **Wide Prefill 全面覆蓋**：針對所有寬於 Vector Batch 的 Prefill 請求啟用融合投影與成對矩陣核心處理。
-
+量化權重（ROCmFP4 / ROCmFP4-FAST、MXFP4、Q4_K、W8A8）走 WMMA 矩陣核心與融合的 MoE / QKV / 投影核心，讓 Prefill 用矩陣硬體而不是純量備援路徑。注意力使用融合的 Split-K 解碼讀取器，並直接讀取 blocked KV 快取做 int8 Prefill。
 ### 效能對比 llama.cpp（gfx1151 實測）
 
 相同權重、貪婪解碼、無投機解碼，約 2K token 預填／解碼，同一台 Strix Halo 節點；MBufo 經 HTTP 服務端（分塊 Q8 KV），llama.cpp 用最佳設定（F16 KV）。正值＝MBufo 較快。
