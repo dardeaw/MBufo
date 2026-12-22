@@ -13,13 +13,13 @@ namespace {
 // unconstrained and models still write their native call syntax. Admit
 // every known opener here (moved verbatim).
 constexpr std::array<std::string_view, 7> kJsonOpeners{
-    tokenization::QwenToolSyntax::kCallOpen,
-    "<｜DSML｜tool_calls｜>",
-    models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpen,
-    "<DSML｜tool_calls｜>",
-    "<DSML｜tool_calls>",
-    "<tool_calls｜>",
-    "<tool_calls>",
+    "<tool_call",
+    "<｜DSML｜",
+    "<｜DSML｜",
+    "<DSML｜tool_calls｜",
+    "<DSML｜tool_calls",
+    "<tool_calls｜",
+    "<tool_calls",
 };
 
 // Mirrors openai_chat.cpp's former kToolClosers (moved verbatim).
@@ -52,7 +52,7 @@ const IChatDialect& JsonDialectInstance() noexcept {
 
 // Mirrors openai_chat.cpp's former LlamaToolSyntax::kCallOpen + kLlamaClosers.
 constexpr std::string_view kLlamaCallOpen = "{\"name\":";
-constexpr std::array<std::string_view, 1> kLlamaOpeners{kLlamaCallOpen};
+constexpr std::array<std::string_view, 1> kLlamaOpeners{"{\"name\""};
 constexpr std::array<std::string_view, 2> kLlamaDialectClosers{
     "<|eot_id|>",
     "</invoke>",
@@ -73,8 +73,7 @@ const IChatDialect& LlamaDialectInstance() noexcept {
 
 // Mirrors openai_chat.cpp's former qwen opener + kQwenClosers + native
 // function header envelope (ReasoningToolMarkers' qwen branch).
-constexpr std::array<std::string_view, 1> kQwenOpeners{
-    tokenization::QwenToolSyntax::kCallOpen};
+constexpr std::array<std::string_view, 1> kQwenOpeners{"<tool_call"};
 constexpr std::array<std::string_view, 4> kQwenDialectClosers{
     tokenization::QwenToolSyntax::kParameterClose,
     tokenization::QwenToolSyntax::kFunctionClose,
@@ -100,9 +99,8 @@ const IChatDialect& QwenDialectInstance() noexcept {
 // Mirrors openai_chat.cpp's former deepseek opener pair + envelope pair.
 // Closers are an empty set: DeepSeek content is everything outside its
 // native call block (no echo to strip).
-constexpr std::array<std::string_view, 2> kDeepSeekOpeners{
-    models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpenWithSeparator,
-    models::deepseek_v4_flash::DeepSeekToolSyntax::kCallsOpen};
+constexpr std::array<std::string_view, 1> kDeepSeekOpeners{
+    "<｜DSML｜"};
 constexpr std::array<std::string_view, 2> kDeepSeekReasoningEnvelope{
     models::deepseek_v4_flash::DeepSeekToolSyntax::kNativeCallOpenWithSeparator,
     models::deepseek_v4_flash::DeepSeekToolSyntax::kNativeCallOpen};
@@ -122,7 +120,7 @@ const IChatDialect& DeepSeekDialectInstance() noexcept {
 
 // Mirrors openai_chat.cpp's former GemmaToolSyntax::kCallOpen + kGemmaClosers.
 // No reasoning envelope (see ReasoningToolMarkers' Gemma comment).
-constexpr std::array<std::string_view, 1> kGemmaOpeners{"<|tool_call>"};
+constexpr std::array<std::string_view, 1> kGemmaOpeners{"<|tool_call"};
 constexpr std::array<std::string_view, 2> kGemmaDialectClosers{
     "<tool_call|>",
     "</invoke>",
@@ -163,7 +161,7 @@ const IChatDialect& AtemDialectInstance() noexcept {
   return kInstance;
 }
 
-constexpr std::array<std::string_view, 1> kMistralOpeners{"[TOOL_CALLS]"};
+constexpr std::array<std::string_view, 1> kMistralOpeners{"[TOOL_CALLS"};
 
 DialectMarkers MistralDialect::Markers() const noexcept {
   return {

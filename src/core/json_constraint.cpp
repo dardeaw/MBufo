@@ -2021,7 +2021,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   const std::string_view marker =
       inkling ? "<|message_model|>"
       : (gemma || atem) ? (gemma ? "<|tool_call" : "<atem:function_calls")
-            : deepseek ? "<｜DSML｜tool_calls>" : "<tool_call>";
+            : deepseek ? "<｜DSML｜tool_calls" : "<tool_call";
   const auto end = literal(format == ToolFormat::kJson ? "}</tool_call>"
                             : inkling ? "}<|end_message|>"
                             : (gemma || atem) ? (gemma ? "}<tool_call|>" : "</atem:function_calls>")
@@ -2149,8 +2149,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   // A deviating byte after the prefix (pythonic '(', fused parameter
   // name, replacement char) is masked out instead of falling back to
   // prose, so malformed envelopes cannot be generated under constraint.
+  const bool prefix_marker = gemma || atem || qwen || deepseek ||
+                             format == ToolFormat::kJson ||
+                             format == ToolFormat::kLlama;
   const std::uint32_t envelope_gt =
-      (gemma || atem) ? literal(">") : UINT32_MAX;
+      prefix_marker ? literal(">") : UINT32_MAX;
   if (inkling) {
     const auto msg_model = literal("<|message_model|>");
     const auto think_open = literal("<|content_thinking|>");
@@ -2190,7 +2193,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     }
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
-      grammar->rules_[calls].push_back({begin, found->second, end, after});
+      if (envelope_gt != UINT32_MAX)
+        grammar->rules_[calls].push_back(
+            {envelope_gt, begin, found->second, end, after});
+      else
+        grammar->rules_[calls].push_back({begin, found->second, end, after});
       if (format == ToolFormat::kQwen || format == ToolFormat::kDeepSeek) {
         const auto named = literal(name + (deepseek ? "\">\n" : ">\n"));
         grammar->rules_[grammar->reasoning_tool_root_].push_back(

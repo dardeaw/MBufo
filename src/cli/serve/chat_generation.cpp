@@ -55,6 +55,11 @@ struct MistralToolSyntax {
   static constexpr std::string_view kArgs = "[ARGS]";
 };
 
+constexpr std::string_view kQwenCallPrefix = "<tool_call";
+constexpr std::string_view kGemmaCallPrefix = "<|tool_call";
+constexpr std::string_view kMistralCallPrefix = "[TOOL_CALLS";
+constexpr std::string_view kLlamaCallPrefix = "{\"name\"";
+
 struct AtemToolSyntax {
   static constexpr std::string_view kCallsOpen = "<atem:function_calls>";
   // Prefix form used for dialect marker matching: malformed envelopes
@@ -109,7 +114,7 @@ ToolMarkerSet ToolMarkers(
 // permits the implicit reasoning boundary used by llama.cpp's native parsers.
 ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
   if (markers.size() == 1 &&
-      markers.front() == tokenization::QwenToolSyntax::kCallOpen)
+      markers.front() == kQwenCallPrefix)
     // (Phase 2: served by QwenDialect.)
     return QwenDialectInstance().Markers().reasoning_envelope;
   if (markers.size() == 2 &&
@@ -121,7 +126,7 @@ ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
   // (EOS) with the call written inside it still carries that call.
   if (markers.size() == 1 &&
       (markers.front() == AtemToolSyntax::kCallsPrefix ||
-       markers.front() == MistralToolSyntax::kCallsOpen))
+       markers.front() == kMistralCallPrefix))
     return markers;
   // Gemma never emits a reasoning envelope: no thought tags means no
   // implicit reasoning boundary to detect, constrained or not.
@@ -188,7 +193,7 @@ std::string_view AfterReasoningSeparator(std::string_view value,
   // Keep other dialects' existing line-break rule. Only the boundary after an
   // explicit </think> is framing; answer and argument interiors are untouched.
   const bool qwen = markers.size() == 1 &&
-                    markers.front() == tokenization::QwenToolSyntax::kCallOpen;
+                    markers.front() == kQwenCallPrefix;
   const auto first = value.find_first_not_of(qwen ? " \t\r\n\f\v" : "\r\n");
   return first == std::string_view::npos ? std::string_view{}
                                          : value.substr(first);
@@ -888,6 +893,12 @@ std::vector<tokenization::ChatMessage::ToolArgument> DeepSeekArguments(
   return converted;
 }
 
+std::string NormalizeAtemToolName(std::string_view name,
+                                  std::span<const tokenization::ChatTool> tools);
+bool ParseAtemArgs(
+    const std::vector<std::pair<std::string, std::string>>& params,
+    std::vector<tokenization::ChatMessage::ToolArgument>* arguments);
+
 void ParseDsmlCalls(
     std::string_view text, ToolMarkerSet markers,
     std::span<const tokenization::ChatTool> tools,
@@ -899,12 +910,88 @@ void ParseDsmlCalls(
   std::vector<std::string_view> dialect_markers;
   dialect_markers.reserve(markers.size());
   for (const auto marker : markers) {
-    if (marker != tokenization::QwenToolSyntax::kCallOpen)
+    if (marker != kQwenCallPrefix)
       dialect_markers.push_back(marker);
   }
   std::vector<models::deepseek_v4_flash::ScannedToolCall> scanned;
   models::deepseek_v4_flash::ScanDeepSeekToolCalls(text, dialect_markers,
                                                    &scanned, spans, partial);
+  if (scanned.empty() && !partial) {
+    // Lenient DSML: tags with whitespace after the pipe separators
+    // (`<｜DSML｜ invoke name="...">`) miss every strict variant.
+    const auto tag_at = [&](std::size_t invoke_pos) {
+      if (invoke_pos == std::string_view::npos || invoke_pos < 1) return false;
+      const std::size_t lt = text.rfind('<', invoke_pos);
+      return lt != std::string_view::npos && invoke_pos - lt <= 16;
+    };
+    const auto read_attr = [&](std::size_t from, std::string_view attr,
+                               std::string* value) {
+      const std::size_t p = text.find(attr, from);
+      if (p == std::string_view::npos) return std::string_view::npos;
+      std::size_t i = p + attr.size();
+      while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+      if (i >= text.size() || text[i] != '=') return std::string_view::npos;
+      ++i;
+      while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+      if (i >= text.size() || (text[i] != '"' && text[i] != '\'')) return std::string_view::npos;
+      const char q = text[i++];
+      const std::size_t begin = i;
+      while (i < text.size() && text[i] != q) ++i;
+      if (i >= text.size()) return std::string_view::npos;
+      *value = std::string(text.substr(begin, i - begin));
+      return i + 1;
+    };
+    std::size_t cursor = 0;
+    while ((cursor = text.find("invoke", cursor)) != std::string_view::npos) {
+      const std::size_t inv = cursor;
+      cursor += 6;
+      if (!tag_at(inv)) continue;
+      std::string raw_name;
+      std::size_t after_name = read_attr(inv + 6, "name", &raw_name);
+      if (after_name == std::string_view::npos || raw_name.empty()) continue;
+      const std::string name = NormalizeAtemToolName(raw_name, tools);
+      const bool known =
+          tools.empty() ||
+          std::ranges::any_of(tools, [&](const auto& tool) { return tool.name == name; });
+      if (!known) continue;
+      std::size_t cur = after_name;
+      std::vector<std::pair<std::string, std::string>> params;
+      bool closed = false;
+      while (cur < text.size()) {
+        const std::size_t p_at = text.find("parameter", cur);
+        const std::size_t c_at = text.find("invoke", cur);
+        if (c_at != std::string_view::npos && (p_at == std::string_view::npos || c_at < p_at)) {
+          const std::size_t gt = text.find('>', c_at);
+          cur = gt == std::string_view::npos ? text.size() : gt + 1;
+          closed = true;
+          break;
+        }
+        if (p_at == std::string_view::npos) break;
+        std::string pname;
+        std::size_t after_pname = read_attr(p_at + 9, "name", &pname);
+        if (after_pname == std::string_view::npos || pname.empty()) break;
+        const std::size_t gt = text.find('>', after_pname);
+        if (gt == std::string_view::npos) break;
+        const std::size_t v_begin = gt + 1;
+        const std::size_t v_end = text.find('<', v_begin);
+        if (v_end == std::string_view::npos) break;
+        params.emplace_back(pname, std::string(text.substr(v_begin, v_end - v_begin)));
+        const std::size_t close_gt = text.find('>', v_end);
+        if (close_gt == std::string_view::npos) break;
+        cur = close_gt + 1;
+      }
+      if (!closed || params.empty()) continue;
+      ParsedToolCall call;
+      call.name = name;
+      if (!ParseAtemArgs(params, &call.arguments)) continue;
+      call.id = RandomId("call_");
+      const std::size_t span_begin = text.rfind('<', inv);
+      calls->push_back(std::move(call));
+      if (spans)
+        spans->emplace_back(span_begin == std::string_view::npos ? inv : span_begin, cur);
+    }
+  }
+
   for (auto& invocation : scanned) {
     const auto accepted = DeepSeekAcceptedArgumentCount(tools, invocation.name,
                                                         invocation.arguments);
@@ -2163,6 +2250,256 @@ ParsedGeneration ParseHarmonyGeneration(
   return parsed;
 }
 
+// Lenient salvage scans for dialects whose strict parsers reject
+// malformed envelopes the model emits in practice (pythonic kwargs,
+// missing tags, namespaced names). A salvage converts only when it
+// names exactly one known tool, so prose stays prose.
+bool SalvageNameInRegion(std::string_view region, std::string* name,
+                         std::size_t* name_end) {
+  const auto ident_at = [&](std::size_t from, std::string* out,
+                            std::size_t* next) {
+    std::size_t i = from;
+    while (i < region.size() &&
+           (std::isalnum(static_cast<unsigned char>(region[i])) ||
+            region[i] == '_' || region[i] == '.' || region[i] == '-'))
+      ++i;
+    if (i == from) return false;
+    *out = std::string(region.substr(from, i - from));
+    *next = i;
+    return true;
+  };
+  const auto quoted_at = [&](std::size_t from, std::string* out,
+                             std::size_t* next) {
+    if (from >= region.size() || region[from] != '"') return false;
+    const std::size_t close = region.find('"', from + 1);
+    if (close == std::string_view::npos || close == from + 1) return false;
+    *out = std::string(region.substr(from + 1, close - from - 1));
+    *next = close + 1;
+    return true;
+  };
+  std::size_t at = 0;
+  if (const std::size_t p = region.find("<function="); p != std::string_view::npos) {
+    std::size_t i = p + 10;
+    while (i < region.size() && std::isspace(static_cast<unsigned char>(region[i]))) ++i;
+    if (ident_at(i, name, name_end)) return true;
+  }
+  if (const std::size_t p = region.find("\"name\""); p != std::string_view::npos) {
+    std::size_t i = p + 6;
+    while (i < region.size() && (region[i] == ' ' || region[i] == '\t' || region[i] == ':' || region[i] == '\r' || region[i] == '\n')) ++i;
+    if (quoted_at(i, name, name_end)) return true;
+  }
+  if (const std::size_t p = region.find("name="); p != std::string_view::npos) {
+    std::size_t i = p + 5;
+    while (i < region.size() && std::isspace(static_cast<unsigned char>(region[i]))) ++i;
+    if (quoted_at(i, name, name_end) || ident_at(i, name, name_end)) return true;
+  }
+  (void)at;
+  return false;
+}
+
+void SalvageQwenCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
+  constexpr std::string_view kClose = "</tool_call>";
+  std::size_t cursor = 0;
+  while ((cursor = text.find(kQwenCallPrefix, cursor)) != std::string_view::npos) {
+    const std::size_t marker_begin = cursor;
+    const std::size_t close_at = text.find(kClose, cursor);
+    const std::size_t region_end =
+        close_at == std::string_view::npos ? text.size() : close_at;
+    const std::string_view region =
+        text.substr(marker_begin, region_end - marker_begin);
+    const std::size_t consumed =
+        close_at == std::string_view::npos ? region_end : close_at + kClose.size();
+    std::string raw_name;
+    std::size_t name_end = 0;
+    bool have_name = SalvageNameInRegion(region, &raw_name, &name_end);
+    if (!have_name) {
+      std::size_t i = kQwenCallPrefix.size();
+      while (i < region.size() && std::isspace(static_cast<unsigned char>(region[i]))) ++i;
+      if (i < region.size() && region[i] != '<') {
+        const std::size_t lt = region.find('<', i);
+        if (lt != std::string_view::npos && lt - i <= 4) i = lt;
+      }
+      if (i < region.size() && region[i] == '>') ++i;
+      while (i < region.size() && std::isspace(static_cast<unsigned char>(region[i]))) ++i;
+      const std::size_t begin = i;
+      while (i < region.size() &&
+             (std::isalnum(static_cast<unsigned char>(region[i])) ||
+              region[i] == '_' || region[i] == '.' || region[i] == '-'))
+        ++i;
+      if (i > begin) {
+        raw_name = std::string(region.substr(begin, i - begin));
+        name_end = i;
+        have_name = true;
+      }
+    }
+    bool pushed = false;
+    if (have_name && !raw_name.empty()) {
+      const std::string name = NormalizeAtemToolName(raw_name, tools);
+      const bool known =
+          tools.empty() ||
+          std::ranges::any_of(tools, [&](const auto& tool) {
+            return tool.name == name;
+          });
+      if (known) {
+        std::vector<std::pair<std::string, std::string>> params;
+        bool ok = false;
+        if (const std::size_t obj = region.find('{', name_end);
+            obj != std::string_view::npos) {
+          const std::size_t len = MistralObjectEnd(region.substr(obj));
+          if (len != std::string_view::npos)
+            ok = SplitMistralObject(region.substr(obj, len), &params);
+        }
+        if (!ok) {
+          std::size_t i = name_end;
+          while (i < region.size()) {
+            while (i < region.size() &&
+                   (std::isspace(static_cast<unsigned char>(region[i])) ||
+                    region[i] == ','))
+              ++i;
+            const std::size_t nb = i;
+            while (i < region.size() &&
+                   (std::isalnum(static_cast<unsigned char>(region[i])) ||
+                    region[i] == '_'))
+              ++i;
+            if (i == nb) break;
+            std::string key(region.substr(nb, i - nb));
+            while (i < region.size() && std::isspace(static_cast<unsigned char>(region[i]))) ++i;
+            if (i >= region.size() || region[i] != '=') break;
+            ++i;
+            while (i < region.size() && std::isspace(static_cast<unsigned char>(region[i]))) ++i;
+            const std::size_t vb = i;
+            if (i < region.size() && region[i] == '"') {
+              ++i;
+              while (i < region.size() && region[i] != '"') {
+                if (region[i] == '\\' && i + 1 < region.size()) ++i;
+                ++i;
+              }
+              if (i < region.size()) ++i;
+            } else {
+              while (i < region.size() && region[i] != ',' && region[i] != '\n') ++i;
+            }
+            std::string_view val = region.substr(vb, i - vb);
+            while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) val.remove_suffix(1);
+            if (!val.empty()) params.emplace_back(std::move(key), std::string(val));
+          }
+          ok = !params.empty();
+        }
+        if (ok) {
+          ParsedToolCall call;
+          call.name = name;
+          if (ParseAtemArgs(params, &call.arguments)) {
+            call.id = RandomId("call_");
+            calls->push_back(std::move(call));
+            if (spans) spans->emplace_back(marker_begin, consumed);
+            pushed = true;
+          }
+        }
+      }
+    }
+    cursor = pushed ? consumed : marker_begin + kQwenCallPrefix.size();
+  }
+}
+
+void SalvageMistralCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
+  std::size_t cursor = 0;
+  while ((cursor = text.find(kMistralCallPrefix, cursor)) != std::string_view::npos) {
+    const std::size_t marker_begin = cursor;
+    std::size_t i = cursor + kMistralCallPrefix.size();
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+    if (i < text.size() && (text[i] == ']' || text[i] == '>')) ++i;
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+    const std::size_t nb = i;
+    while (i < text.size() &&
+           (std::isalnum(static_cast<unsigned char>(text[i])) ||
+            text[i] == '_' || text[i] == '.' || text[i] == '-'))
+      ++i;
+    bool pushed = false;
+    if (i > nb) {
+      const std::string raw_name(text.substr(nb, i - nb));
+      const std::string name = NormalizeAtemToolName(raw_name, tools);
+      const bool known =
+          tools.empty() ||
+          std::ranges::any_of(tools, [&](const auto& tool) {
+            return tool.name == name;
+          });
+      const std::size_t obj = text.find('{', i);
+      if (known && obj != std::string_view::npos) {
+        const std::size_t len = MistralObjectEnd(text.substr(obj));
+        if (len != std::string_view::npos) {
+          std::vector<std::pair<std::string, std::string>> params;
+          if (SplitMistralObject(text.substr(obj, len), &params)) {
+            ParsedToolCall call;
+            call.name = name;
+            if (ParseAtemArgs(params, &call.arguments)) {
+              call.id = RandomId("call_");
+              calls->push_back(std::move(call));
+              if (spans) spans->emplace_back(marker_begin, obj + len);
+              pushed = true;
+              cursor = obj + len;
+            }
+          }
+        }
+      }
+    }
+    if (!pushed) cursor = marker_begin + kMistralCallPrefix.size();
+  }
+}
+
+void SalvageLlamaCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
+  std::size_t cursor = 0;
+  while ((cursor = text.find(kLlamaCallPrefix, cursor)) !=
+         std::string_view::npos) {
+    const std::size_t marker_begin = cursor;
+    std::size_t obj_end = 0;
+    bool pushed = false;
+    if (LlamaJsonEnd(text.substr(marker_begin), &obj_end)) {
+      const std::string_view obj = text.substr(marker_begin, obj_end);
+      std::string raw_name;
+      std::size_t name_end = 0;
+      if (SalvageNameInRegion(obj, &raw_name, &name_end)) {
+        const std::string name = NormalizeAtemToolName(raw_name, tools);
+        const bool known =
+            tools.empty() ||
+            std::ranges::any_of(tools, [&](const auto& tool) {
+              return tool.name == name;
+            });
+        std::vector<std::pair<std::string, std::string>> outer;
+        if (known && SplitMistralObject(obj, &outer)) {
+          std::vector<std::pair<std::string, std::string>> params;
+          for (const auto& [key, value] : outer) {
+            if (key == "name") continue;
+            if ((key == "parameters" || key == "arguments") &&
+                !value.empty() && value.front() == '{') {
+              SplitMistralObject(value, &params);
+            } else {
+              params.emplace_back(key, value);
+            }
+          }
+          ParsedToolCall call;
+          call.name = name;
+          if (ParseAtemArgs(params, &call.arguments)) {
+            call.id = RandomId("call_");
+            calls->push_back(std::move(call));
+            if (spans) spans->emplace_back(marker_begin, marker_begin + obj_end);
+            pushed = true;
+          }
+        }
+      }
+    }
+    cursor = pushed ? marker_begin + obj_end
+                    : marker_begin + kLlamaCallPrefix.size();
+  }
+}
+
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -2276,25 +2613,34 @@ ParsedGeneration ParseGeneration(
     // The outer envelope selects the format, as in llama.cpp's model parsers.
     // Scanning both dialects would turn a literal call inside an argument into
     // an additional API invocation.
-    if (text_from_tools.starts_with(tokenization::QwenToolSyntax::kCallOpen))
+    if (text_from_tools.starts_with(kQwenCallPrefix)) {
       ParseQwenCalls(parsed.text, tools, &parsed.tool_calls, nullptr,
                      unfinished_reasoning_quote, partial);
+      if (parsed.tool_calls.empty() && !partial)
+        SalvageQwenCalls(parsed.text, tools, &parsed.tool_calls);
+    }
     else if (markers.size() == 1 &&
-             markers.front() == GemmaToolSyntax::kCallOpen &&
-             text_from_tools.starts_with(GemmaToolSyntax::kCallOpen))
+             markers.front() == kGemmaCallPrefix &&
+             text_from_tools.starts_with(kGemmaCallPrefix))
       ParseGemmaCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
     else if (markers.size() == 1 &&
              markers.front() == AtemToolSyntax::kCallsPrefix &&
              text_from_tools.starts_with(AtemToolSyntax::kCallsPrefix))
       ParseAtemCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
     else if (markers.size() == 1 &&
-             markers.front() == MistralToolSyntax::kCallsOpen &&
-             text_from_tools.starts_with(MistralToolSyntax::kCallsOpen))
+             markers.front() == kMistralCallPrefix &&
+             text_from_tools.starts_with(kMistralCallPrefix)) {
       ParseMistralCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
+      if (parsed.tool_calls.empty() && !partial)
+        SalvageMistralCalls(parsed.text, tools, &parsed.tool_calls);
+    }
     else if (markers.size() == 1 &&
-             markers.front() == LlamaToolSyntax::kCallOpen &&
-             text_from_tools.starts_with(LlamaToolSyntax::kCallOpen))
+             markers.front() == kLlamaCallPrefix &&
+             text_from_tools.starts_with(kLlamaCallPrefix)) {
       ParseLlamaCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
+      if (parsed.tool_calls.empty() && !partial)
+        SalvageLlamaCalls(parsed.text, tools, &parsed.tool_calls);
+    }
     else
       ParseDsmlCalls(
           text_from_tools, markers, tools, &parsed.tool_calls, &spans,
@@ -2434,28 +2780,40 @@ ParsedGeneration ParseStructuredGeneration(
     ParsedGeneration call;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
     const bool gemma =
-        markers.size() == 1 && markers.front() == GemmaToolSyntax::kCallOpen;
+        markers.size() == 1 && markers.front() == kGemmaCallPrefix;
     const bool atem =
         markers.size() == 1 && markers.front() == AtemToolSyntax::kCallsPrefix;
     const bool llama =
-        markers.size() == 1 && markers.front() == LlamaToolSyntax::kCallOpen;
+        markers.size() == 1 && markers.front() == kLlamaCallPrefix;
     const bool mistral = markers.size() == 1 &&
-                         markers.front() == MistralToolSyntax::kCallsOpen;
-    if (mistral)
+                         markers.front() == kMistralCallPrefix;
+    if (mistral) {
       ParseMistralCalls(content, tools, &call.tool_calls,
                         tool_only ? &spans : nullptr);
+      if (call.tool_calls.empty() && !partial)
+        SalvageMistralCalls(content, tools, &call.tool_calls,
+                            tool_only ? &spans : nullptr);
+    }
     else if (gemma)
       ParseGemmaCalls(content, tools, &call.tool_calls,
                       tool_only ? &spans : nullptr);
     else if (atem)
       ParseAtemCalls(content, tools, &call.tool_calls,
                      tool_only ? &spans : nullptr);
-    else if (llama)
+    else if (llama) {
       ParseLlamaCalls(content, tools, &call.tool_calls,
                       tool_only ? &spans : nullptr);
-    else
+      if (call.tool_calls.empty() && !partial)
+        SalvageLlamaCalls(content, tools, &call.tool_calls,
+                          tool_only ? &spans : nullptr);
+    }
+    else {
       ParseQwenCalls(content, tools, &call.tool_calls,
                      tool_only ? &spans : nullptr, false, partial);
+      if (call.tool_calls.empty() && !partial)
+        SalvageQwenCalls(content, tools, &call.tool_calls,
+                         tool_only ? &spans : nullptr);
+    }
     if (tool_only) {
       std::size_t cursor = 0;
       for (const auto& [begin, end] : spans) {
