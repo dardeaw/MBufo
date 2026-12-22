@@ -144,16 +144,6 @@ To prevent long prefills from degrading the responsiveness of short requests, MB
 | ITL | Stable / Unchanged |
 | Greedy output correctness | Bit-identical (verified by SHA checksums) |
 
-### High-Efficiency Speculative Decoding
-
-Coordinated through a unified Draft Registry across model families:
-
-- **Flash-Next MTP**: Maintains high acceptance rates of **88.7% / 91.6% / 89.5%** across batch widths 2 / 3 / 4 without degradation as batch size increases, outperforming baseline throughput (97 / 111 / 133 tok/s).
-- **27B DFlash2**: Fully compatible with Blocked-Q8 KV cache, writing directly to blocked sidecars with bit-exact continuity.
-- **Gemma 4 MTP**: Async-GPU drafting with single-forward verification delivers **74–86 tok/s** decode at long contexts (`d=3` yields 1.74–1.78 accepted tokens/round).
-- **Muse Glimmer DFlash**: Sustained end-to-end acceptance rate of **~89%**.
-- **Inkling-2-Mini DSpark**: native speculative decoding with the DSpark draft head.
-
 ### Prefix RAM Cache & Production Session Profiles
 
 - Reusable prompt prefixes are served directly from RAM cache (shared-prefix boundaries with customizable RAM limits).
@@ -175,7 +165,7 @@ MBufo delivers measured trade-offs between precision, speed, and memory. The CLI
 
 ### KV Cache: Blocked Q8 & 4-bit Compact Blocks
 
-MBufo abstracts Blocked-Q8 KV into modular codecs, allowing Key and Value axes to be configured independently as 8-bit (34 bytes / 32 elements) or 4-bit (18 bytes / 32 elements) blocks. The shared compute core integrates blocked writers, direct readers, WMMA prefill readers, and Split-K decode readers.
+Keys and values are stored as blocked 8-bit (34 B / 32 elements) or 4-bit (18 B / 32 elements) blocks, shared by the prefill and split-K decode readers.
 
 | Mode (`--kv-quant`) | Status | Bytes/Position | 256K Single Session | Description |
 | --- | --- | --- | --- | --- |
@@ -185,14 +175,11 @@ MBufo abstracts Blocked-Q8 KV into modular codecs, allowing Key and Value axes t
 | `k4v8` | Optional | 832 B | 2.62 GB | 4-bit keys, 8-bit values. |
 | `q4` (K4V4) | Optional | 576 B | 1.81 GB | 4-bit keys and values. |
 
-The byte counts are per position for the Flash-Next layout the table was measured on. Other architectures differ: Qwen4-35B-A3B keeps KV in only 10 of 40 layers (2 KV heads, head_dim 256).
+Byte counts are for Flash-Next at 256K context; other architectures differ (e.g. Qwen4-35B-A3B keeps KV in only 10 of 40 layers).
 
-- **`q8`**: the quality reference among the quantized modes; exact-continuity split-K attention.
-- **Availability**: per the model catalog, the 4-bit modes are offered for Flash-Next, Qwen4-35B-A3B and Qwen 27B; the other GGUF models take `q8` or `f16`, and Laguna and Inkling run `f16` only. The 4-bit grids are process-global, so they apply to every loaded model.
-- **4-bit modes**: selected with `--kv-quant` (or per model in `/admin/load` via `kv_cache_quant`); internally they set the process-global `MBUFO_KV_Q4` / `MBUFO_KV_V4` grids. See [docs/KV-V4.md](docs/KV-V4.md).
-- **K4 rotation (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental)**: with a 4-bit key grid, a sign-flipped 32-point Hadamard rotation is applied to key blocks before quantization (`adaptive` rotates only blocks with peak/RMS above 3.5; `1` rotates all) and inverted on read, inside the WMMA prefill kernel. Rotated blocks are flagged by a negated block scale, so the cache layout is unchanged. The rotation helpers live once in `blocked_kv_codec.hpp` and are shared with NPU. Prefill with rotation matches plain K4 (Qwen4-35B-A3B UD-Q4_K_M: 3032 / 2987 / 2773 / 2709 tok/s at 2K / 8K / 32K / 64K against 2970 / 2936 / 2754 / 2695 without it; [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)). A quality benefit on GPU has not been established: in a K-only CPU reference study (446 positions) rotation did not lower KL against unquantized keys, while next-token NLL favored full rotation within large error bars.
-- **NPU LLM / VLM support (`MBUFO_NPU_KV_CACHE_FORMAT`)**: NPU language/vision decoders reuse the same `blocked_kv_codec.hpp` layouts (`f32` default for exact cross-model parity; opt-in `q8` / `q8_rot` / `k8v4` / `k8v4_rot` / `q4` / `q4_rot` with adaptive Hadamard+sign rotation, peak/RMS > 3.5). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models (`Qwen3.5-2B/4B`, `LFM3-VL-2B`, etc.); non-fused CPU-attention models (e.g., `LFM3-VL-2B`) also run directly on the compressed cache via fused AVX-512 attention (pre-rotated Q + dual-accumulator V, zero per-token inverse FWHT), while fused `.xclbin` models skip duplicate runtime encoding and keep device KV BOs in sync. On `.102` Krackan (`LFM3-VL-2B`): `q4_rot` cuts total `.mnps` size **5.36×** and `full_prefix` latency **28%** (`60.7 s → 43.9 s`) with `IDENTICAL` output; `k8v4_rot` cuts size **4.07×** and latency **27%**. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
-
+- **`q8`** is the quality reference. 4-bit modes (`k8v4`, `k4v8`, `q4`, via `--kv-quant` or per-model `kv_cache_quant`) are offered for Flash-Next, Qwen4-35B-A3B and Qwen 27B only; other GGUF models take `q8` or `f16`, and Laguna/Inkling are `f16`-only. The 4-bit grids are process-global. See [docs/KV-V4.md](docs/KV-V4.md).
+- **K4 rotation** (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental): Hadamard-rotates 4-bit key blocks before quantization (adaptive: peak/RMS > 3.5 only). Prefill speed matches plain K4; a GPU quality benefit is not established. Details in [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md).
+- **NPU** (`MBUFO_NPU_KV_CACHE_FORMAT`): same blocked layouts (default `f32`; opt-in `q8` / `k8v4` / `q4` with rotation). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models; on .102 Krackan `q4_rot` cuts snapshot size 5.36× and load latency 28% with identical output. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
 ### Weight Precision Implementations
 
 - **ROCmFP4 / ROCmFP4-FAST**: 4.25 bpw single-scale FAST down experts decode through fp16 WMMA matrix cores, enabling MoE prefill on matrix hardware rather than generic fallback kernels. On gfx1151, FAST models match or exceed baseline prefill with improved decode speed.

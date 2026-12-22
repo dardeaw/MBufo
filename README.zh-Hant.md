@@ -144,16 +144,6 @@ MBufo 在多路負載下展現出最優異的線性擴展能力（總吞吐平�
 | ITL（Token 間延遲） | 穩定不增加 |
 | 貪婪輸出正確性 | 位元一致（SHA 比對通過） |
 
-### 高效投機解碼（Speculative Decoding）
-
-透過統一 Draft Registry 整合多種模型專屬的草稿架構：
-
-- **Flash-Next MTP**：併發寬度 2 / 3 / 4 下接受率維持在 **88.7% / 91.6% / 89.5%**，打破隨批次衰減的瓶頸，總吞吐達到 97 / 111 / 133 tok/s。
-- **27B DFlash2**：原生整合 Blocked-Q8 KV 快取，驗證流程直接寫入 Blocked Sidecar，保持精準一致。
-- **Gemma 4 MTP**：採用異步 GPU 草稿與單 Forward 驗證，長上下文解碼速度達 **74–86 tok/s**（`d=3` 深度下每輪平均接受 1.74–1.78 tokens）。
-- **Inkling-2-Mini DSpark**：原生推測解碼，搭配 DSpark 草稿頭。
-- **Muse Glimmer DFlash**：端到端投機接受率達 **~89%**。
-
 ### Prefix RAM 快取與生產級 Session 配置
 
 - 重複 Prefix 直接從記憶體快取讀取（共用邊界、可自訂 RAM 上限），避免重複計算。
@@ -175,7 +165,7 @@ MBufo 主張精度與效能之間的平衡需經嚴格量測。推薦基準配�
 
 ### KV 快取：Blocked Q8 與 4-bit 緊湊佈局
 
-底層將 Blocked Q8 KV 抽象為標準化編解碼器，支援 Key 與 Value 獨立選擇 4-bit（每 32 元素佔 18 位元組）或 8-bit（每 32 元素佔 34 位元組）精度。共用核心整合了 Blocked 寫入器、直讀器、WMMA Prefill 讀取器與 Split-K 解碼讀取器。
+Key 與 Value 以分塊 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素）儲存，Prefill 與 Split-K 解碼共用同一組讀取器。
 
 | 模式（`--kv-quant`） | 狀態 | 每位置位元組 | 256K 單 Session | 說明 |
 | --- | --- | --- | --- | --- |
@@ -185,13 +175,11 @@ MBufo 主張精度與效能之間的平衡需經嚴格量測。推薦基準配�
 | `k4v8` | 選用 | 832 B | 2.62 GB | 4-bit Key、8-bit Value。 |
 | `q4`（K4V4） | 選用 | 576 B | 1.81 GB | Key 與 Value 皆為 4-bit。 |
 
-位元組數為表格所測 Flash-Next 佈局下的每位置數值；其他架構不同，例如 Qwen4-35B-A3B 僅 40 層中的 10 層保有 KV（2 個 KV 頭、head_dim 256）。
+位元組數為 Flash-Next 在 256K 上下文下的數值；其他架構不同（如 Qwen4-35B-A3B 僅 40 層中的 10 層保留 KV）。
 
-- **`q8`**：量化模式中的品質參考；split-K 注意力保持精確連續性。
-- **適用範圍**：依模型目錄，4-bit 模式提供給 Flash-Next、Qwen4-35B-A3B 與 Qwen 27B；其他 GGUF 模型使用 `q8` 或 `f16`，Laguna 與 Inkling 僅支援 `f16`。4-bit 網格為行程全域設定，對所有已載入模型生效。
-- **4-bit 模式**：以 `--kv-quant` 選擇（或在 `/admin/load` 中以 `kv_cache_quant` 逐模型指定）；內部會設定行程全域的 `MBUFO_KV_Q4` / `MBUFO_KV_V4` 網格。詳見 [docs/KV-V4.md](docs/KV-V4.md)。
-- **K4 旋轉（`MBUFO_KV_Q4_ROT=adaptive|1`，實驗性）**：Key 為 4-bit 網格時，量化前先對 Key 區塊做帶符號翻轉的 32 點 Hadamard 旋轉（`adaptive` 僅旋轉峰值／RMS 高於 3.5 的區塊；`1` 全部旋轉），讀取時於 WMMA Prefill 核心內反旋轉。已旋轉的區塊以負的區塊縮放值標記，因此快取佈局不變，旋轉函式已抽至 `blocked_kv_codec.hpp` 與 NPU 共用。開啟旋轉後的 Prefill 與純 K4 持平（Qwen4-35B-A3B UD-Q4_K_M：2K / 8K / 32K / 64K 為 3032 / 2987 / 2773 / 2709 tok/s，未開啟為 2970 / 2936 / 2754 / 2695；見 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)）。GPU 品質增益尚未確立：在僅 K 的 CPU 參考研究（446 個位置）中，旋轉並未降低相對未量化 Key 的 KL，而下一 token NLL 在誤差範圍很大的情況下偏向全旋轉。
-- **NPU LLM／VLM 支援（`MBUFO_NPU_KV_CACHE_FORMAT`）**：NPU 語言／視覺解碼器共用同一份 `blocked_kv_codec.hpp` 佈局（預設 `f32` 保跨模型完全一致；選用 `q8`／`q8_rot`／`k8v4`／`k8v4_rot`／`q4`／`q4_rot`，支援峰值／RMS > 3.5 自適應 Hadamard＋符號旋轉）。前綴快照（`.mnps`）在所有 NPU LLM／VLM（`Qwen3.5-2B/4B`、`LFM3-VL-2B` 等）皆可壓縮；非融合 CPU 注意力模型（如 `LFM3-VL-2B`）更可直接以融合 AVX-512 核心讀取壓縮快取（Q 端預旋轉＋V 端雙累加器，零 per-token 逆 FWHT），融合 `.xclbin` 模型則跳過重複的 runtime 壓縮寫入以維持裝置 KV BO 同步。`.102` Krackan 實測（`LFM3-VL-2B`）：`q4_rot` 將 `.mnps` 體積縮減 **5.36×**、`full_prefix` 耗時降 **28%**（`60.7 s → 43.9 s`）且輸出 `IDENTICAL`；`k8v4_rot` 體積縮減 **4.07×**、耗時降 **27%**。詳見 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
+- **`q8`** 為品質參考。4-bit 模式（`k8v4`、`k4v8`、`q4`，以 `--kv-quant` 或逐模型 `kv_cache_quant` 選擇）僅提供 Flash-Next、Qwen4-35B-A3B 與 Qwen 27B；其他 GGUF 模型使用 `q8` 或 `f16`，Laguna/Inkling 僅 `f16`。4-bit 網格為行程全域。詳見 [docs/KV-V4.md](docs/KV-V4.md)。
+- **K4 旋轉**（`MBUFO_KV_Q4_ROT=adaptive|1`，實驗性）：量化前對 4-bit Key 區塊做 Hadamard 旋轉（adaptive：僅峰值／RMS > 3.5）。Prefill 速度與純 K4 持平；GPU 品質增益尚未確立。細節見 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)。
+- **NPU**（`MBUFO_NPU_KV_CACHE_FORMAT`）：共用同一 blocked 佈局（預設 `f32`；可選 `q8`／`k8v4`／`q4` 並開啟旋轉）。前綴快照（`.mnps`）在所有 NPU LLM/VLM 皆可壓縮；`.102` Krackan 實測 `q4_rot` 體積縮減 5.36×、載入耗時降 28% 且輸出不變。詳見 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
 
 ### 權重精度架構
 
