@@ -178,7 +178,7 @@ Key 与 Value 以分块 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 字节数为 Flash-Next 在 256K 上下文下的数值；其他架构不同（如 Qwen4-35B-A3B 仅 40 层中的 10 层保留 KV）。
 
 - **`q8`** 为品质参考。4-bit 模式（`k8v4`、`k4v8`、`q4`，以 `--kv-quant` 或逐模型 `kv_cache_quant` 选择）仅提供 Flash-Next、Qwen4-35B-A3B 与 Qwen 27B；其他 GGUF 模型使用 `q8` 或 `f16`，Laguna/Inkling 仅 `f16`。4-bit 网格为进程全局。详见 [docs/KV-V4.md](docs/KV-V4.md)。
-- **K4 旋转**（`MBUFO_KV_Q4_ROT=adaptive|1`，实验性）：量化前对 4-bit Key 块做 Hadamard 旋转（adaptive：仅峰值／RMS > 3.5）。Prefill 速度与纯 K4 持平；GPU 品质增益尚未确立。细节见 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)。
+- **K4 旋转**（`MBUFO_KV_Q4_ROT=adaptive|1`，实验性）：量化前对 4-bit Key 块做 Hadamard 旋转（adaptive：仅峰值／RMS > 3.5）。实测品质影响很小（8 个 greedy 128-token 提示，与 F16 的平均共同前缀：adaptive 197／全旋转 194／纯 K4 200 字符），scalar 路径 prefill 与纯 K4 持平（-3..+3%）；in-place WMMA 反旋转使 prefill 慢 20–28%。细节见 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)。
 - **NPU**（`MBUFO_NPU_KV_CACHE_FORMAT`）：共用同一 blocked 布局（默认 `f32`；可选 `q8`／`k8v4`／`q4` 并开启旋转）。前缀快照（`.mnps`）在所有 NPU LLM/VLM 皆可压缩；`.102` Krackan 实测 `q4_rot` 体积缩减 5.36×、加载耗时降 28% 且输出不变。详见 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
 
 ### 权重精度架构
