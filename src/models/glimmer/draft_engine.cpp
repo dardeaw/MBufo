@@ -868,10 +868,28 @@ bool DraftSession::FuseRows(std::span<const float> feats, std::uint32_t n,
     return false;
   }
   hipStream_t stream = 0;
-  (void)hipMemcpyAsync(impl.feat, feats.data(),
-                       static_cast<std::size_t>(n) * impl.feat_width *
-                           sizeof(float),
-                       hipMemcpyHostToDevice, stream);
+  {
+    // Stage through pinned memory: pageable-source async copies go through
+    // the driver's small staging buffer and dominated long priming passes.
+    thread_local void* pinned = nullptr;
+    thread_local std::size_t pinned_bytes = 0;
+    const std::size_t bytes = static_cast<std::size_t>(n) * impl.feat_width *
+                              sizeof(float);
+    if (bytes > pinned_bytes) {
+      if (pinned != nullptr)
+        (void)hipFreeHost(pinned);
+      pinned_bytes = bytes;
+      pinned = nullptr;
+      if (hipHostMalloc(&pinned, bytes) != hipSuccess) {
+        if (error_msg != nullptr)
+          *error_msg = "glimmer draft FuseRows staging alloc failed";
+        return false;
+      }
+    }
+    std::memcpy(pinned, feats.data(), bytes);
+    (void)hipMemcpyAsync(impl.feat, pinned, bytes, hipMemcpyHostToDevice,
+                         stream);
+  }
   (void)hipStreamSynchronize(stream);
   const auto& dw = *model_->weights_;
   // 27B DFlash2 convention: project the concatenated tapped features

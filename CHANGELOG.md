@@ -3,6 +3,33 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.3.4 (2026-12-23) - Glimmer speculative prefill stall fix; refreshed benchmark cards
+
+Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
+(port 8741) as `mbufo-v1.2.0-r18`.
+
+### Bug fixes
+
+- **Glimmer speculative prefill stalled on long prompts** (64K spec-on did
+  not finish within 600 s while plain took 137 s): prompt-snapshot captures
+  on the request path copied the whole KV (+ prompt features) through
+  pageable staging with a synchronous fence per chunk, at every prefill
+  step boundary. Snapshot/restore copies, DFlash tap captures, and draft
+  FuseRows uploads now stage through pinned slabs, and snapshot captures
+  with payloads over 256 MiB are skipped on the request path (final
+  prompt-cache retention for huge prompts is traded for bounded latency).
+  After the fix, 64K spec-on prefill completes in 143 s (450 tok/s).
+
+### Documentation
+
+- Rewrote the Qwen4-35B-A3B, Qwen3.8 Flash-Next, Muse-Glimmer-1.5 and
+  Inkling-2-Mini benchmark cards from fresh single-stream measurements
+  (`tools/bench/v2fast_bench.py --phase all`, KV F16, speculative on,
+  262144 context) in the Mistral card's format.
+- Mistral 5 Nano multi-stream section re-measured (MXFP4_MOE, MTP on,
+  KV F16, C1-C8): aggregate 64.8 -> 117.6 tok/s (1.81x), essentially
+  unchanged from the KV-q8 pass. Single-stream numbers unchanged.
+
 ## v1.3.3 (2026-12-22) - Q8_0/Q5_1 routed experts take the WMMA path
 
 Patch release since v1.3.2 (`a8db478`), confined to the Qwen4-Flash-Next executor routing gate. Deployed to production on `.55` (port 8741).

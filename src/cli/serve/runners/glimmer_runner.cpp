@@ -418,7 +418,7 @@ public:
   /// into the prompt feature matrix at their absolute positions; rows arrive in
   /// any layer / chunk order.
   void StoreTapRows(std::size_t slot, std::uint32_t start, std::uint32_t n,
-                    const std::vector<float>& rows) {
+                    std::span<const float> rows) {
     // Rows for a retained prefix that this state never captured (a live session reused across requests) cannot be
     // reconstructed: the draft stays unprimed and the request decodes plainly.
     if (feat_width_ != 0 && static_cast<std::size_t>(start) * feat_width_ > feats_.size())
@@ -842,17 +842,40 @@ public:
       }
       GlimmerSession::TapSink sink;
       sink.layers.assign(tap_ids.begin(), tap_ids.end());
-      std::vector<float> staging;
+      // Stage tap rows through pinned memory: a synchronous hipMemcpy into
+      // pageable staging goes through the driver's tiny staging buffer with
+      // a fence per chunk and dominated long-prompt prefill (measured:
+      // spec-on 64K prefill >>10x the spec-off time).
+      struct PinnedGuard {
+        void* p{nullptr};
+        std::size_t elems{0};
+        ~PinnedGuard() {
+          if (p != nullptr)
+            (void)hipFreeHost(p);
+        }
+      } pinned;
       sink.fn = [&](std::uint32_t layer, const float* d_rows, std::uint32_t n,
                     std::uint32_t start) {
         for (std::size_t slot = 0; slot < sink.layers.size(); ++slot) {
           if (sink.layers[slot] != layer)
             continue;
-          staging.resize(static_cast<std::size_t>(n) * glimmer.hidden());
-          if (hipMemcpy(staging.data(), d_rows, staging.size() * sizeof(float),
-                        hipMemcpyDeviceToHost) != hipSuccess)
+          const std::size_t elems =
+              static_cast<std::size_t>(n) * glimmer.hidden();
+          if (elems > pinned.elems) {
+            if (pinned.p != nullptr)
+              (void)hipFreeHost(pinned.p);
+            pinned.elems = elems;
+            pinned.p = nullptr;
+            if (hipHostMalloc(&pinned.p, elems * sizeof(float)) != hipSuccess)
+              throw std::runtime_error("Glimmer DFlash feature capture failed");
+          }
+          if (hipMemcpyAsync(pinned.p, d_rows, elems * sizeof(float),
+                             hipMemcpyDeviceToHost, 0) != hipSuccess ||
+              hipStreamSynchronize(0) != hipSuccess)
             throw std::runtime_error("Glimmer DFlash feature capture failed");
-          glimmer.StoreTapRows(slot, start, n, staging);
+          glimmer.StoreTapRows(
+              slot, start, n,
+              std::span<const float>(static_cast<const float*>(pinned.p), elems));
         }
       };
       if (!glimmer.session().Sync(prefix, &error, &sink)) {

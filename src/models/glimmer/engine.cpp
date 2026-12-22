@@ -2919,6 +2919,57 @@ bool SnapFail(std::string* error_msg, const char* what) {
   return false;
 }
 
+// Snapshot KV planes are multi-GB; a synchronous hipMemcpy to/from pageable
+// host memory goes through the driver's small staging buffer with a fence
+// per chunk and is orders of magnitude slower than DMA from pinned slabs.
+// Stage through one pinned slab instead (async copy + one sync per slab).
+struct PinnedSlab {
+  void* ptr{nullptr};
+  ~PinnedSlab() {
+    if (ptr != nullptr)
+      (void)hipFreeHost(ptr);
+  }
+  PinnedSlab() = default;
+  PinnedSlab(const PinnedSlab&) = delete;
+  PinnedSlab& operator=(const PinnedSlab&) = delete;
+};
+
+constexpr std::size_t kSnapSlabBytes = std::size_t{64} << 20;
+
+bool CopyDeviceToPageable(void* dst_pageable, const void* src_device,
+                          std::size_t bytes, void* pinned,
+                          std::size_t slab) {
+  auto* dst = static_cast<std::uint8_t*>(dst_pageable);
+  const auto* src = static_cast<const std::uint8_t*>(src_device);
+  for (std::size_t off = 0; off < bytes;) {
+    const std::size_t n = std::min(slab, bytes - off);
+    if (hipMemcpyAsync(pinned, src + off, n, hipMemcpyDeviceToHost, 0) !=
+        hipSuccess)
+      return false;
+    if (hipStreamSynchronize(0) != hipSuccess)
+      return false;
+    std::memcpy(dst + off, pinned, n);
+    off += n;
+  }
+  return true;
+}
+
+bool CopyPageableToDevice(void* dst_device, const void* src_pageable,
+                          std::size_t bytes, void* pinned,
+                          std::size_t slab) {
+  auto* dst = static_cast<std::uint8_t*>(dst_device);
+  const auto* src = static_cast<const std::uint8_t*>(src_pageable);
+  for (std::size_t off = 0; off < bytes;) {
+    const std::size_t n = std::min(slab, bytes - off);
+    std::memcpy(pinned, src + off, n);
+    if (hipMemcpyAsync(dst + off, pinned, n, hipMemcpyHostToDevice, 0) !=
+        hipSuccess)
+      return false;
+    off += n;
+  }
+  return hipStreamSynchronize(0) == hipSuccess;
+}
+
 }  // namespace
 
 std::size_t Session::SnapshotPayloadBytes() const noexcept {
@@ -2950,12 +3001,16 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   std::memcpy(out, impl.host_logits.data(), impl.host_logits.size() * sizeof(float));
   out += impl.host_logits.size() * sizeof(float);
   const std::size_t bytes = static_cast<std::size_t>(impl.length) * rb;
+  PinnedSlab pinned;
+  const std::size_t slab = std::min(bytes, kSnapSlabBytes);
+  if (slab == 0 || hipHostMalloc(&pinned.ptr, slab) != hipSuccess)
+    return SnapFail(error_msg, "glimmer snapshot staging alloc failed");
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const void* k = blocked ? static_cast<const void*>(impl.buffers.kv_bk[il]) : static_cast<const void*>(impl.buffers.kv_k[il]);
     const void* v = blocked ? static_cast<const void*>(impl.buffers.kv_bv[il]) : static_cast<const void*>(impl.buffers.kv_v[il]);
-    if (hipMemcpy(out, k, bytes, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "glimmer snapshot K copy failed");
+    if (!CopyDeviceToPageable(out, k, bytes, pinned.ptr, slab)) return SnapFail(error_msg, "glimmer snapshot K copy failed");
     out += bytes;
-    if (hipMemcpy(out, v, bytes, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "glimmer snapshot V copy failed");
+    if (!CopyDeviceToPageable(out, v, bytes, pinned.ptr, slab)) return SnapFail(error_msg, "glimmer snapshot V copy failed");
     out += bytes;
   }
   return true;
@@ -2989,12 +3044,16 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   // Invalidate first: a failed copy must not leave a session that looks valid at its old length.
   impl.length = 0;
   impl.synced_.Invalidate();
+  PinnedSlab pinned;
+  const std::size_t slab = std::min(bytes, kSnapSlabBytes);
+  if (slab == 0 || hipHostMalloc(&pinned.ptr, slab) != hipSuccess)
+    return SnapFail(error_msg, "glimmer restore staging alloc failed");
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     void* k = blocked ? static_cast<void*>(impl.buffers.kv_bk[il]) : static_cast<void*>(impl.buffers.kv_k[il]);
     void* v = blocked ? static_cast<void*>(impl.buffers.kv_bv[il]) : static_cast<void*>(impl.buffers.kv_v[il]);
-    if (hipMemcpy(k, in, bytes, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "glimmer restore K copy failed");
+    if (!CopyPageableToDevice(k, in, bytes, pinned.ptr, slab)) return SnapFail(error_msg, "glimmer restore K copy failed");
     in += bytes;
-    if (hipMemcpy(v, in, bytes, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "glimmer restore V copy failed");
+    if (!CopyPageableToDevice(v, in, bytes, pinned.ptr, slab)) return SnapFail(error_msg, "glimmer restore V copy failed");
     in += bytes;
   }
   // SampleGreedy reads the device logits; Logits() reads the host copy. Restore both.

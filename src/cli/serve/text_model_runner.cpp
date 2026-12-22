@@ -1146,6 +1146,14 @@ struct TextRunnerPool::Request::Impl {
       return;
     }
 
+    // Large-payload captures copy the whole KV (and, for Glimmer, the
+    // prompt features) on the request path and can stall long prefills
+    // for minutes; they only buy prompt-cache reuse for huge prompts.
+    if (snapshot_bytes > (std::size_t{256} << 20)) {
+      lease.SkipSnapshot(SnapshotEventReason::kByteCapacity, snapshot_bytes,
+                         snapshot_tokens.size());
+      return;
+    }
     retain_snapshot = false;
     try {
       retain_snapshot = lease.TryReserveSnapshot(
@@ -1311,6 +1319,15 @@ struct TextRunnerPool::Request::Impl {
       const auto identity = InputIdentity(position);
       bytes = lease.component() ? lease.CaptureBytes()
                                 : runner->SnapshotPayloadBytes(state);
+      // Intermediate boundary copies are synchronous O(payload) device->host
+      // copies on the request path (single execution slot). At large
+      // payloads they throttle prefill and, with the retained snapshots,
+      // can swap-thrash the host (measured: 64K-speculative prefill >>10x
+      // the plain time). Skip intermediate captures beyond a sane size;
+      // continuation/final captures still run.
+      if (purpose != SnapshotPurpose::kRetry &&
+          bytes > (std::size_t{256} << 20))
+        return;
       // Intermediate copies must not displace the frontier this request
       // branched from, including its stable image/reasoning fallback.
       // Copies other requests depend on compete like continuation

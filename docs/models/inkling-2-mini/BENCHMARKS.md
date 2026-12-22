@@ -1,78 +1,64 @@
 # Inkling-2-Mini benchmarks
 
-Scope: Strix Halo gfx1151, Q8 dense path. Throughput is the December 2026
-release; the parity table is from the 2026-11-24 build (`-c 4096 --sessions 1`).
-`MBUFO_INKLING_PARITY` off unless stated.
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-22
+with the standard harness (`tools/bench/v2fast_bench.py --phase all`) against
+`mbufo-v1.2.0-r17` (build `5dbb65eb`). Weights:
+`Inkling-2-Mini-h6-lbf16-UD-Q4_K_M` +
+`Inkling-2-Mini-DFlash2-Q4_K_M` sidecar (speculative decoding on),
+`--kv-quant f16`, `-c 262144`, `--sessions 1`.
 
-## Throughput
+Deviation from the standard conditions: Inkling thinking is always on —
+the server rejects `reasoning_effort: "off"` with `invalid_reasoning`
+(HTTP 400), so the harness copy used here omits the `reasoning_effort`
+field and decode rates include reasoning tokens. Prefill rates are
+unaffected (max_tokens=1 rungs).
 
-Scope: single instance, `UD-Q4_K_M` (h6), speculative decoding **off** (AR),
-through the MBufo HTTP server (tokenization and request overhead included),
-Strix Halo gfx1151, release v0.45.x (December 2026). These figures replace the
-November 24 build table, which predated the DSpark and loop-MoE work.
+## llama.cpp comparison
 
-| Test | Prompt | Mode | MBufo |
-| --- | --- | --- | ---: |
-| Prefill | 2K tokens | AR | 1,325 tok/s |
-| Prefill | 23K tokens | AR | 1,053 tok/s |
-| Decode | 2K context | AR | 31.6 tok/s |
+Not available: there is no llama.cpp reference for this architecture on
+this machine (the earlier card compared greedy output against a
+transformers CPU reference for parity only, not speed). This card records
+MBufo only.
 
-DSpark decode (`-d 5`) is a separate mode with its own numbers in
-[CHANGELOG v0.39.3](../../../CHANGELOG.md) (coding 60.52 tok/s at 63.4%
-draft acceptance, prose 35.67, 16K 50.62); those are not in the table above
-and the README no longer quotes them.
+## Correctness smoke
 
-Notes:
+All five decode scenarios completed with the token cap hit
+(`finish=length`); the JSON scenario produced a full 128-token completion.
+No reference-engine output comparison was re-run in this pass.
 
-- llama.cpp (local `llama-inkling` build) cannot load this file
-  (`check_tensor_dims: tensor 'blk.24.attn_q.weight' not found`; the file has
-  blk.0-23, the loader expects 24+), so there is no head-to-head race.
-  Revisit when a mutually loadable file exists.
-- Chunked prefill is verified past 2338 tokens (the earlier F16-staging
-  overrun fix: `x16` covers the loop-gate `2*hidden` GEMM input).
-## Parity (vs transformers CPU reference, `Say OK.` prompt, 18 tokens)
+## Single-stream cold prefill, 2K to 250K (`v2fast_bench.py`, `-c 262144`, `--sessions 1`)
 
-`MBUFO_INKLING_PARITY=1`, bar rel-mean < 5% on layer outputs.
+Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
+`prompt_tokens_per_second`, one request per rung:
 
-| Stage | rel-mean | Verdict |
-| --- | --- | --- |
-| L0-L3 | 0.003-0.017 | pass |
-| L4 | 0.054 | documented noise flip (single router flip, §Quality) |
-| L5 | 0.020 | pass (after delta-input + tap-order fixes) |
-| loop pass 1 (L6-17) | <= 0.055 | pass (L11 borderline, noise family) |
-| loop pass 2 | L06-11, L14-17 pass; L12 0.24, L13 0.07 | L12 boundary amplification, under review |
-| loop pass 3 | L06-10, L13-17 pass; L11 0.057, L12 0.21 | same family as pass 2 |
-| layers 18-22 | pass (L22 0.068 borderline) | - |
-| layer 23 + final | see Quality (reference `hs48` is stale in transformers) | engine matches true forward output to ~5% |
-| final argmax | id 200001, logit 27.28 vs 27.3 ref | pass |
+| Target | Actual tokens | Prefill | Wall |
+| --- | ---: | ---: | ---: |
+| 2048 | 1,735 | 1,139 tok/s | 1.6 s |
+| 4096 | 4,077 | 1,163 tok/s | 3.6 s |
+| 8192 | 8,080 | 1,105 tok/s | 7.4 s |
+| 16384 | 16,880 | 1,015 tok/s | 16.8 s |
+| 32768 | 31,880 | 889 tok/s | 36.1 s |
+| 65536 | 67,423 | 693 tok/s | 97.9 s |
+| 131072 | 127,429 | 504 tok/s | 254.0 s |
+| 250000 | 253,571 | 322 tok/s | 788.8 s |
 
-## TODO
+Prefill decays superlinearly past about 32K (1,163 tok/s at 4K down to
+322 tok/s at 250K); quote the per-rung numbers, not a single rate.
 
-- [ ] L4 / boundary-layer router flips: reduce sensitivity or document as noise floor.
-- [ ] Re-run PP/TG against llama once a mutually loadable file exists (re-check upstream support at each release freeze).
-- [ ] Long-context (8K+) prefill/decode throughput curve.
+## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
-## DFlash2 drafter (2026-12-16 port)
+Server-side `completion_tokens_per_second` (includes reasoning tokens),
+DFlash2 on:
 
-`--speculative dflash2 --dflash-model Inkling-2-Mini-DFlash2-Q4_K_M.gguf`
-(sha256 cdc7f89e..., upstream gufo-org/Inkling-2-Mini-DFlash2-GGUF).
-Same DraftBlock contract as DSpark; serve with
-`--speculative dflash2`. Measured locally (h6-lbf16-UD-Q4_K_M, serve, greedy, 128 tokens,
-2026-12-16 after the selector/staging fixes below):
+| Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
+| --- | ---: | ---: | ---: | --- |
+| prose | 0.4 | 256 | 31.9 tok/s | none (draft disengaged at temp > 0) |
+| fibonacci | 0.4 | 256 | 31.9 tok/s | none |
+| json | 0 | 128 | 34.2 tok/s | 33 / 84 |
+| greedy code | 0 | 128 | 31.1 tok/s | 6 / 42 |
+| repetitive | 0 | 256 | 36.8 tok/s | 80 / 157 |
 
-| Mode | Coding draft/acc | Coding tok/s | Prose draft/acc | Prose tok/s |
-| --- | --- | --- | --- | --- |
-| AR | — | 32.5 | — | 32.5 |
-| DSpark (Q8_0) | 157 / 67 (43%) | 36.3 | 160 / 66 (41%) | 36.0 |
-| DFlash2 (Q4_K_M) | 114 / 46 (40%) | 33.4 | 158 / 71 (45%) | 37.1 |
+## Verification suite
 
-DFlash2 is correct and competitive with DSpark (prose slightly
-ahead, coding slightly behind; within noise of one run each). The
-target verifies every token exactly, so draft numerics never affect
-output correctness. Three port bugs were found and fixed against a
-Python dequant reference (per-layer cos > 0.9999): a Q4_K scale
-unpack index error in the codebook gather, a double output_norm on
-the head rows, and a missing stream wait before the host-side
-feature staging copies (legacy-default-stream hipMemcpy does not
-synchronize with the non-blocking capture stream, so the drafter
-ctx was built from zeros). Prefill is unchanged (~1300 tok/s pp512).
+Not re-run in this pass. The DFlash2 drafter port (2026-12-16) remains
+the reference for draft correctness; see git history.

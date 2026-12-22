@@ -78,22 +78,25 @@ doubles it on structured and repetitive output.
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
-Server: `--sessions 8 -c 32768`, kv q8, MTP sidecar on. Homogeneous corpus,
+Re-measured 2026-12-22 against `mbufo-v1.2.0-r17` (build `5dbb65eb`).
+Server: `--sessions 8 -c 32768`, kv f16, MTP sidecar on. Homogeneous corpus,
 `canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
 repetitions per level:
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 3 | 65.4 | 80.2 | 12.6 / 13.4 ms | 1.92 / 2.02 s | 1,316 |
-| 2 | 6 | 83.8 | 55.0 | 18.9 / 20.0 ms | 3.02 / 3.11 s | 1,295 |
-| 4 | 12 | 90.4 | 31.1 | 33.3 / 34.6 ms | 5.54 / 5.72 s | 1,280 |
-| 6 | 18 | 108.0 | 25.4 | 40.1 / 40.9 ms | 7.09 / 7.18 s | 1,269 |
-| 8 | 24 | 115.0 | 20.8 | 48.9 / 49.5 ms | 8.88 / 8.95 s | 1,269 |
+| 1 | 3 | 64.8 | 78.0 | 13.0 / 13.0 ms | 1.98 / 1.98 s | 1,276 |
+| 2 | 6 | 83.0 | 56.1 | 18.7 / 20.7 ms | 2.98 / 3.09 s | 1,269 |
+| 4 | 12 | 92.3 | 32.2 | 32.0 / 33.3 ms | 5.39 / 5.55 s | 1,267 |
+| 6 | 18 | 108.3 | 25.5 | 40.0 / 40.5 ms | 7.08 / 7.14 s | 1,264 |
+| 8 | 24 | 117.6 | 21.5 | 47.4 / 48.1 ms | 8.69 / 8.76 s | 1,260 |
 
-Aggregate output scales 1.76x from C1 to C8. The draft is engaged at low
-concurrency (C1 232/342 drafted tokens accepted) and effectively off from C6
-(18/37, 11/12). TTFT is not reported by this harness version (columns `-`).
-The fairness probe (`serving_bench.py fairness`) was not run.
+Aggregate output scales 1.81x from C1 to C8, essentially unchanged from the
+kv-q8 pass above (115.0 tok/s at C8): KV f16 costs nothing measurable here.
+The draft is engaged at low concurrency (C1 229/329 drafted tokens
+accepted) and effectively off from C6 (23/36, then 8/12 at C8). TTFT is not
+reported by this harness version (columns `-`). The fairness probe
+(`serving_bench.py fairness`) was not run.
 
 ## Verification suite
 
