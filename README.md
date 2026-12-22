@@ -251,7 +251,7 @@ Embedding and reranking (one request through the HTTP server, lengths in tokens)
 | **bge-reranker-v2-m3** (FP16), 64 documents | 73.1 / 34.3 docs/s | **+113%** |
 | **Qwen3-Reranker-0.6B** (Q8_0), 64 documents | 41.1 / 28.1 docs/s | **+46%** |
 
-Notes: All llama.cpp numbers use that build's best batch size (DeepSeek V4 at its default 512). Correctness is verified, not assumed: outputs are greedy-identical where compared, EmbeddingGemma 2 vectors match an independent PyTorch run (cosine 1.000000), and Qwen3-Reranker scores are unchanged by the shared-prefix prefill (8/8 relevant docs ranked first vs 0/8 for llama.cpp `/rerank` on the same set). Models llama.cpp cannot load (Inkling-2-Mini, EmbeddingGemma 2) are reported MBufo-only. Full ladders and methods are in [Benchmarks](docs/BENCHMARKS.md).
+<sub>Notes: All llama.cpp numbers use that build's best batch size (DeepSeek V4 at its default 512). Correctness is verified, not assumed: outputs are greedy-identical where compared, EmbeddingGemma 2 vectors match an independent PyTorch run (cosine 1.000000), and Qwen3-Reranker scores are unchanged by the shared-prefix prefill (8/8 relevant docs ranked first vs 0/8 for llama.cpp `/rerank` on the same set). Models llama.cpp cannot load (Inkling-2-Mini, EmbeddingGemma 2) are reported MBufo-only. Full ladders and methods are in [Benchmarks](docs/BENCHMARKS.md).</sub>
 ---
 
 ## 4. Setup, /admin & MCP Guides

@@ -253,7 +253,7 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 | **bge-reranker-v2-m3**（FP16），64 篇文件 | 73.1 / 34.3 docs/s | **+113%** |
 | **Qwen3-Reranker-0.6B**（Q8_0），64 篇文件 | 41.1 / 28.1 docs/s | **+46%** |
 
-說明：llama.cpp 數字皆用該建置的最佳批次大小（DeepSeek V4 用預設 512）。正確性有驗證、不是假設：對照處 greedy 輸出一致，EmbeddingGemma 2 向量與獨立 PyTorch 實作一致（餘弦 1.000000），Qwen3-Reranker 共用前綴預填不改分數（同一測試集 MBufo 相關文件全排前 8、llama.cpp `/rerank` 為 0）。llama.cpp 載不了的模型（Inkling-2-Mini、EmbeddingGemma 2）只報 MBufo 數字。完整階梯與方法見[效能基準](docs/BENCHMARKS.md)。
+<sub>說明：llama.cpp 數字皆用該建置的最佳批次大小（DeepSeek V4 用預設 512）。正確性有驗證、不是假設：對照處 greedy 輸出一致，EmbeddingGemma 2 向量與獨立 PyTorch 實作一致（餘弦 1.000000），Qwen3-Reranker 共用前綴預填不改分數（同一測試集 MBufo 相關文件全排前 8、llama.cpp `/rerank` 為 0）。llama.cpp 載不了的模型（Inkling-2-Mini、EmbeddingGemma 2）只報 MBufo 數字。完整階梯與方法見[效能基準](docs/BENCHMARKS.md)。</sub>
 ---
 
 ## 4. 啟動、/admin 與 MCP 指南
