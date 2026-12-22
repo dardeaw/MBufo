@@ -144,7 +144,7 @@ const IChatDialect& GemmaDialectInstance() noexcept {
 // Mirrors openai_chat.cpp's former AtemToolSyntax::kCallsOpen + kAtemClosers.
 // No reasoning envelope.
 constexpr std::array<std::string_view, 1> kAtemOpeners{
-    "<atem:function_calls>"};
+    "<atem:function_calls"};
 constexpr std::array<std::string_view, 2> kAtemDialectClosers{
     "</atem:function_calls>",
     "</invoke>",

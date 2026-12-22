@@ -57,6 +57,10 @@ struct MistralToolSyntax {
 
 struct AtemToolSyntax {
   static constexpr std::string_view kCallsOpen = "<atem:function_calls>";
+  // Prefix form used for dialect marker matching: malformed envelopes
+  // (fused name, pythonic kwargs) still route to the atem parser, whose
+  // strict scan + salvage decides what is a real call.
+  static constexpr std::string_view kCallsPrefix = "<atem:function_calls";
   static constexpr std::string_view kInvokeOpen = "<atem:invoke";
   static constexpr std::string_view kInvokeClose = "</atem:invoke>";
   static constexpr std::string_view kParamOpen = "<atem:parameter";
@@ -116,7 +120,7 @@ ToolMarkerSet ReasoningToolMarkers(ToolMarkerSet markers) {
   // ATEM and Mistral headers are self-identifying: a reasoning block that ends
   // (EOS) with the call written inside it still carries that call.
   if (markers.size() == 1 &&
-      (markers.front() == AtemToolSyntax::kCallsOpen ||
+      (markers.front() == AtemToolSyntax::kCallsPrefix ||
        markers.front() == MistralToolSyntax::kCallsOpen))
     return markers;
   // Gemma never emits a reasoning envelope: no thought tags means no
@@ -1232,16 +1236,268 @@ bool ParseAtemArgs(
   return true;
 }
 
+// Salvage forms the strict envelope scanner rejects but models emit in
+// practice: pythonic kwargs `<atem:function_calls(name="v", ...)>` and
+// malformed XML (missing <atem:invoke> opener, name fused onto the
+// envelope tag). A salvage converts only when it unambiguously names
+// one known tool (pythonic: inferred from the parameter set), so prose
+// that merely mentions the markup stays plain text.
+std::optional<std::size_t> SalvagePythonicCall(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    ParsedToolCall* call) {
+  std::size_t cursor = AtemToolSyntax::kCallsPrefix.size();
+  const auto skip_ws = [&] {
+    while (cursor < text.size() &&
+           (text[cursor] == ' ' || text[cursor] == '\t' ||
+            text[cursor] == '\r' || text[cursor] == '\n'))
+      ++cursor;
+  };
+  skip_ws();
+  if (cursor >= text.size() || text[cursor] != '(') return std::nullopt;
+  ++cursor;
+  std::vector<std::pair<std::string, std::string>> params;
+  for (;;) {
+    skip_ws();
+    if (cursor < text.size() && text[cursor] == ')') {
+      ++cursor;
+      break;
+    }
+    const std::size_t name_begin = cursor;
+    while (cursor < text.size() &&
+           (std::isalnum(static_cast<unsigned char>(text[cursor])) ||
+            text[cursor] == '_'))
+      ++cursor;
+    if (cursor == name_begin) return std::nullopt;
+    const std::string name(text.substr(name_begin, cursor - name_begin));
+    skip_ws();
+    if (cursor >= text.size() || text[cursor] != '=') return std::nullopt;
+    ++cursor;
+    skip_ws();
+    if (cursor >= text.size()) return std::nullopt;
+    std::string raw;
+    if (text[cursor] == '"' || text[cursor] == '\'') {
+      const char quote = text[cursor];
+      const std::size_t tok_begin = cursor;
+      ++cursor;
+      bool closed = false;
+      while (cursor < text.size()) {
+        if (text[cursor] == '\\') {
+          cursor += 2;
+          continue;
+        }
+        if (text[cursor] == quote) {
+          ++cursor;
+          closed = true;
+          break;
+        }
+        ++cursor;
+      }
+      if (!closed) return std::nullopt;
+      if (quote == '"') {
+        raw = std::string(text.substr(tok_begin, cursor - tok_begin));
+      } else {
+        std::string decoded;
+        for (std::size_t i = tok_begin + 1; i + 1 < cursor; ++i) {
+          if (text[i] == '\\' && i + 1 < cursor - 1) {
+            const char n = text[i + 1];
+            if (n == 'n') {
+              decoded += '\n';
+              ++i;
+              continue;
+            }
+            if (n == 't') {
+              decoded += '\t';
+              ++i;
+              continue;
+            }
+            if (n == '\'' || n == '\\' || n == '"') {
+              decoded += n;
+              ++i;
+              continue;
+            }
+          }
+          decoded += text[i];
+        }
+        raw = json::Value(decoded).dump();
+      }
+    } else {
+      const std::size_t val_begin = cursor;
+      while (cursor < text.size() && text[cursor] != ',' &&
+             text[cursor] != ')')
+        ++cursor;
+      std::string_view lit = text.substr(val_begin, cursor - val_begin);
+      while (!lit.empty() &&
+             std::isspace(static_cast<unsigned char>(lit.back())))
+        lit.remove_suffix(1);
+      if (lit.empty()) return std::nullopt;
+      raw = std::string(lit);
+    }
+    params.emplace_back(name, std::move(raw));
+    skip_ws();
+    if (cursor < text.size() && text[cursor] == ',') {
+      ++cursor;
+      continue;
+    }
+    if (cursor < text.size() && text[cursor] == ')') {
+      ++cursor;
+      break;
+    }
+    return std::nullopt;
+  }
+  if (params.empty()) return std::nullopt;
+  std::string inferred;
+  for (const auto& tool : tools) {
+    const auto schema = TryParseJson(tool.parameters_json);
+    const auto* object = schema ? ResolveToolSchema(*schema, *schema) : nullptr;
+    const auto* properties = object ? object->find("properties") : nullptr;
+    if (properties == nullptr) continue;
+    bool covers = true;
+    for (const auto& param : params)
+      if (!properties->contains(param.first)) {
+        covers = false;
+        break;
+      }
+    if (!covers) continue;
+    if (!inferred.empty()) return std::nullopt;  // ambiguous inference
+    inferred = tool.name;
+  }
+  if (inferred.empty()) return std::nullopt;
+  call->name = inferred;
+  if (!ParseAtemArgs(params, &call->arguments)) return std::nullopt;
+  return cursor;
+}
+
+std::optional<std::size_t> SalvageMalformedXmlCall(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    ParsedToolCall* call) {
+  using Syntax = AtemToolSyntax;
+  std::size_t cursor = AtemToolSyntax::kCallsPrefix.size();
+  const auto skip_ws = [&] {
+    while (cursor < text.size() &&
+           (text[cursor] == ' ' || text[cursor] == '\t' ||
+            text[cursor] == '\r' || text[cursor] == '\n'))
+      ++cursor;
+  };
+  skip_ws();
+  std::string name;
+  if (text.substr(cursor).starts_with("name=")) {
+    cursor += 5;
+    if (cursor >= text.size() || text[cursor] != '"') return std::nullopt;
+    ++cursor;
+    const std::size_t begin = cursor;
+    while (cursor < text.size() && text[cursor] != '"') ++cursor;
+    if (cursor >= text.size() || cursor == begin) return std::nullopt;
+    name = std::string(text.substr(begin, cursor - begin));
+    ++cursor;
+    skip_ws();
+    if (cursor >= text.size() || text[cursor] != '>') return std::nullopt;
+    ++cursor;
+  } else {
+    const std::size_t begin = cursor;
+    while (cursor < text.size() &&
+           (std::isalnum(static_cast<unsigned char>(text[cursor])) ||
+            text[cursor] == '_' || text[cursor] == '.' ||
+            text[cursor] == '-' || text[cursor] == '/'))
+      ++cursor;
+    if (cursor == begin) return std::nullopt;
+    std::string_view raw = text.substr(begin, cursor - begin);
+    const std::size_t slash = raw.rfind('/');
+    name = std::string(slash == std::string_view::npos ? raw
+                                                      : raw.substr(slash + 1));
+    skip_ws();
+    if (cursor < text.size() && text[cursor] == '"') ++cursor;
+    skip_ws();
+    if (cursor >= text.size() || text[cursor] != '>') return std::nullopt;
+    ++cursor;
+  }
+  if (name.empty()) return std::nullopt;
+  std::vector<std::pair<std::string, std::string>> params;
+  for (;;) {
+    skip_ws();
+    if (text.substr(cursor).starts_with(Syntax::kInvokeClose)) {
+      cursor += Syntax::kInvokeClose.size();
+      break;
+    }
+    if (text.substr(cursor).starts_with(Syntax::kCallsClose)) break;
+    if (!text.substr(cursor).starts_with(Syntax::kParamOpen))
+      return std::nullopt;
+    cursor += Syntax::kParamOpen.size();
+    skip_ws();
+    if (!text.substr(cursor).starts_with("name=")) return std::nullopt;
+    cursor += 5;
+    skip_ws();
+    if (cursor >= text.size() || text[cursor] != '"') return std::nullopt;
+    ++cursor;
+    const std::size_t name_begin = cursor;
+    while (cursor < text.size() && text[cursor] != '"') ++cursor;
+    if (cursor >= text.size() || cursor == name_begin) return std::nullopt;
+    std::string param_name(text.substr(name_begin, cursor - name_begin));
+    ++cursor;
+    skip_ws();
+    if (cursor >= text.size() || text[cursor] != '>') return std::nullopt;
+    ++cursor;
+    const std::size_t value_begin = cursor;
+    const std::size_t value_end = text.find(Syntax::kParamClose, cursor);
+    if (value_end == std::string_view::npos) return std::nullopt;
+    params.emplace_back(
+        std::move(param_name),
+        std::string(text.substr(value_begin, value_end - value_begin)));
+    cursor = value_end + Syntax::kParamClose.size();
+  }
+  if (params.empty()) return std::nullopt;
+  skip_ws();
+  if (text.substr(cursor).starts_with(Syntax::kCallsClose))
+    cursor += Syntax::kCallsClose.size();
+  const bool known =
+      tools.empty() || std::ranges::any_of(tools, [&](const auto& tool) {
+        return tool.name == name;
+      });
+  if (!known) return std::nullopt;
+  call->name = name;
+  if (!ParseAtemArgs(params, &call->arguments)) return std::nullopt;
+  return cursor;
+}
+
+std::optional<std::size_t> TrySalvageAtemCall(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans,
+    std::size_t marker_begin) {
+  ParsedToolCall call;
+  auto consumed = SalvagePythonicCall(text, tools, &call);
+  if (!consumed) consumed = SalvageMalformedXmlCall(text, tools, &call);
+  if (!consumed) return std::nullopt;
+  call.id = RandomId("call_");
+  calls->push_back(std::move(call));
+  if (spans) spans->emplace_back(marker_begin, marker_begin + *consumed);
+  return consumed;
+}
+
 void ParseAtemCalls(
     std::string_view text, std::span<const tokenization::ChatTool> tools,
     std::vector<ParsedToolCall>* calls,
     std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr) {
   std::size_t cursor = 0;
-  while ((cursor = text.find(AtemToolSyntax::kCallsOpen, cursor)) !=
+  while ((cursor = text.find(AtemToolSyntax::kCallsPrefix, cursor)) !=
          std::string_view::npos) {
     const auto marker_begin = cursor;
-    const auto scan = ScanAtemToolCall(text.substr(marker_begin));
+    const auto rest = text.substr(marker_begin);
+    if (!rest.starts_with(AtemToolSyntax::kCallsOpen)) {
+      if (const auto salvaged =
+              TrySalvageAtemCall(rest, tools, calls, spans, marker_begin)) {
+        cursor = marker_begin + *salvaged;
+        continue;
+      }
+      cursor = marker_begin + AtemToolSyntax::kCallsPrefix.size();
+      continue;
+    }
+    const auto scan = ScanAtemToolCall(rest);
     if (!scan.matched) {
+      if (const auto salvaged =
+              TrySalvageAtemCall(rest, tools, calls, spans, marker_begin)) {
+        cursor = marker_begin + *salvaged;
+        continue;
+      }
       cursor = marker_begin + (scan.progress > 0
                                    ? scan.progress
                                    : AtemToolSyntax::kCallsOpen.size());
@@ -1943,8 +2199,8 @@ ParsedGeneration ParseGeneration(
              text_from_tools.starts_with(GemmaToolSyntax::kCallOpen))
       ParseGemmaCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
     else if (markers.size() == 1 &&
-             markers.front() == AtemToolSyntax::kCallsOpen &&
-             text_from_tools.starts_with(AtemToolSyntax::kCallsOpen))
+             markers.front() == AtemToolSyntax::kCallsPrefix &&
+             text_from_tools.starts_with(AtemToolSyntax::kCallsPrefix))
       ParseAtemCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
     else if (markers.size() == 1 &&
              markers.front() == MistralToolSyntax::kCallsOpen &&
@@ -2095,7 +2351,7 @@ ParsedGeneration ParseStructuredGeneration(
     const bool gemma =
         markers.size() == 1 && markers.front() == GemmaToolSyntax::kCallOpen;
     const bool atem =
-        markers.size() == 1 && markers.front() == AtemToolSyntax::kCallsOpen;
+        markers.size() == 1 && markers.front() == AtemToolSyntax::kCallsPrefix;
     const bool llama =
         markers.size() == 1 && markers.front() == LlamaToolSyntax::kCallOpen;
     const bool mistral = markers.size() == 1 &&
