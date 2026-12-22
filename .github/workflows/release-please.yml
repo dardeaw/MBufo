@@ -15,6 +15,10 @@ concurrency:
 
 jobs:
   release:
+    # Upstream (gufo-org/gufo) release automation: needs the RELEASE_APP_*
+    # secrets and publishes gufo/toolboxes tags. On forks it can only fail,
+    # so skip cleanly; fork releases use version.txt + CHANGELOG + tag.
+    if: github.repository == 'gufo-org/gufo'
     name: Create daily release
     runs-on: ubuntu-latest
     timeout-minutes: 35
