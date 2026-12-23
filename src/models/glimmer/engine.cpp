@@ -542,7 +542,7 @@ struct Session::Impl {
       }
       const std::size_t hidden_bytes = static_cast<std::size_t>(capacity) * hidden_dim * sizeof(float);
       if (arena_elems != 0 && arena_elems * sizeof(__half) <= (std::size_t{6} << 30) &&
-          hidden_bytes <= (std::size_t{2} << 30)) {
+          hidden_bytes <= (std::size_t{8} << 30)) {
         predq_arena = buffers.Alloc<__half>(arena_elems, error);
         hidden_all = buffers.Alloc<float>(static_cast<std::size_t>(capacity) * hidden_dim, error);
         if (predq_arena == nullptr || hidden_all == nullptr) predq_arena = nullptr, hidden_all = nullptr;

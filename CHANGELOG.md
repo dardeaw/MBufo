@@ -24,6 +24,9 @@ Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
   with payloads over 256 MiB are skipped on the request path (final
   prompt-cache retention for huge prompts is traded for bounded latency).
   After the fix, 64K spec-on prefill completes in 143 s (450 tok/s).
+  Layer-major prefill is also enabled at full context (hidden-stream gate
+  raised), and flash-attention prefill gained a split-KV path for long
+  contexts (adaptive query tiles retained).
 
 ### Documentation
 

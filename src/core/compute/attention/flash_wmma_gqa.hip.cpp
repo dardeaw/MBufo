@@ -22,6 +22,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 
@@ -57,11 +58,12 @@ constexpr std::uint32_t kKeyBlocks = kKeys / 16;  // 4 key blocks per tile
 constexpr std::uint32_t kVtStride = kKeys + 8;    // V^T tile row stride (halves)
 constexpr std::uint32_t QB = 2;  // 16-query blocks per block (small-batch default; Launch widens to 4 for large n)
 
-template <std::uint32_t kHeadDim, std::uint32_t kHeadWaves, std::uint32_t kQBlocks>
+template <std::uint32_t kHeadDim, std::uint32_t kHeadWaves, std::uint32_t kQBlocks, bool kSplit = false>
 __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks) void FlashWmmaKernel(
     const float* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     const float* __restrict__ sinks, float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
-    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t window, float scale) {
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t window, float scale,
+    float* __restrict__ partials, std::uint32_t tiles_per_split) {
   constexpr std::uint32_t kWaves = kHeadWaves * kQBlocks;  // waves: kHeadWaves heads x kQBlocks query blocks
   constexpr std::uint32_t kThreads = 32 * kWaves;
   constexpr std::uint32_t kKSteps = kHeadDim / 16;    // WMMA k-steps for QK^T
@@ -104,8 +106,9 @@ __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks) void FlashWmmaKernel(
   v8f o_acc[kDimTiles] = {};  // O^T[dim = 2i + half within tile][query = sub]
   // The sink is one extra softmax term (value zero): max starts at its raw logit, the denominator at 1 (held by
   // one lane of the pair; the two partial sums are added in the epilogue).
-  float m_run = sinks != nullptr ? sinks[head] : -INFINITY;
-  float l_run = (sinks != nullptr && half_id == 0) ? 1.0F : 0.0F;
+  const bool carries_sink = !kSplit || blockIdx.z == 0;
+  float m_run = (sinks != nullptr && carries_sink) ? sinks[head] : -INFINITY;
+  float l_run = (sinks != nullptr && carries_sink && half_id == 0) ? 1.0F : 0.0F;
 
   // Key range this block can see: keys <= its last query (causal), and with a window only from the first key
   // its first query still reaches.
@@ -116,8 +119,14 @@ __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks) void FlashWmmaKernel(
   const std::uint32_t key_lo = (window != 0 && first_q_pos + 1 > window) ? first_q_pos + 1 - window : 0;
   const std::uint32_t kb_begin = key_lo / kKeys;
   const std::uint32_t kb_end = (key_hi + kKeys - 1u) / kKeys;
+  std::uint32_t kb_lo = kb_begin, kb_hi = kb_end;
+  if (kSplit) {
+    kb_lo = kb_begin + blockIdx.z * tiles_per_split;
+    kb_hi = std::min(kb_end, kb_lo + tiles_per_split);
+    if (kb_lo > kb_hi) kb_lo = kb_hi;
+  }
 
-  for (std::uint32_t kb = kb_begin; kb < kb_end; ++kb) {
+  for (std::uint32_t kb = kb_lo; kb < kb_hi; ++kb) {
     const std::uint32_t key_start = kb * kKeys;
     __syncthreads();  // previous tile's K/V^T reads are done
     // Cooperative tile load. K: 16 B per thread per step, row-major. V: each thread owns 8 consecutive keys of one
@@ -234,7 +243,25 @@ __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks) void FlashWmmaKernel(
   }
 
   // Epilogue: add the partner lane's partial denominator, normalize, write O[query][head][dim].
+  // Split mode instead stores the unnormalized partial (O scaled to m_run,
+  // plus (m_run, l_tot)) for the merge kernel to combine across splits.
   const float l_tot = l_run + __shfl_xor(l_run, 16);
+  if (kSplit) {
+    if (row_live) {
+      float* prow = partials +
+                    (((static_cast<std::size_t>(blockIdx.z) * n_tokens + qrel) * heads + head) *
+                     (kHeadDim + 2u));
+#pragma unroll
+      for (std::uint32_t dt = 0; dt < kDimTiles; ++dt)
+#pragma unroll
+        for (std::uint32_t i = 0; i < 8; ++i) prow[dt * 16u + 2u * i + half_id] = o_acc[dt][i];
+      if (half_id == 0) {
+        prow[kHeadDim] = m_run;
+        prow[kHeadDim + 1u] = l_tot;
+      }
+    }
+    return;
+  }
   const float inv = l_tot > 0.0F ? 1.0F / l_tot : 0.0F;
   if (row_live) {
     float* orow = out + (static_cast<std::size_t>(qrel) * heads + head) * kHeadDim;
@@ -242,6 +269,41 @@ __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks) void FlashWmmaKernel(
     for (std::uint32_t dt = 0; dt < kDimTiles; ++dt)
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) orow[dt * 16u + 2u * i + half_id] = o_acc[dt][i] * inv;
+  }
+}
+
+template <std::uint32_t kHeadDim>
+__global__ __launch_bounds__(128) void FlashWmmaMergeKernel(const float* __restrict__ partials,
+                                                            float* __restrict__ out,
+                                                            std::uint32_t rows,
+                                                            std::uint32_t splits) {
+  const std::uint32_t row = blockIdx.x;
+  if (row >= rows) return;
+  constexpr std::uint32_t kStride = kHeadDim + 2u;
+  float mx = -INFINITY;
+  float w[16];
+  float denom = 0.0F;
+  for (std::uint32_t s = 0; s < splits; ++s) {
+    const float* pr = partials + (static_cast<std::size_t>(s) * rows + row) * kStride;
+    mx = fmaxf(mx, pr[kHeadDim]);
+  }
+#pragma unroll
+  for (std::uint32_t s = 0; s < splits; ++s) {
+    const float* pr = partials + (static_cast<std::size_t>(s) * rows + row) * kStride;
+    const float wi = isfinite(pr[kHeadDim]) ? __expf(pr[kHeadDim] - mx) : 0.0F;
+    w[s] = wi;
+    denom += wi * pr[kHeadDim + 1u];
+  }
+  const float inv = denom > 0.0F ? 1.0F / denom : 0.0F;
+  float* orow = out + static_cast<std::size_t>(row) * kHeadDim;
+  for (std::uint32_t d = threadIdx.x; d < kHeadDim; d += blockDim.x) {
+    float acc = 0.0F;
+#pragma unroll
+    for (std::uint32_t s = 0; s < splits; ++s) {
+      const float* pr = partials + (static_cast<std::size_t>(s) * rows + row) * kStride;
+      acc += w[s] * pr[d];
+    }
+    orow[d] = acc * inv;
   }
 }
 
@@ -254,22 +316,75 @@ static void Launch(const float* q, const __half* k, const __half* v, const float
   // Wider query tiles (QB=4) amortize K/V tile loads at long context but
   // shrink the grid for small batches; keep QB=2 there for occupancy.
   const std::uint32_t qb = n_tokens >= 1024 ? 4u : QB;
+  // Split-KV (Radiance-style): when the plain grid underfills the device at
+  // long context, split each block's key range across blocks and merge the
+  // partials. Only for large kv_len with a small block count; the plain
+  // kernel above stays the default everywhere else.
+  {
+    const std::uint32_t units =
+        ((n_tokens + kRows * qb - 1) / (kRows * qb)) * (qpg % 4 == 0 ? heads / 4 : heads / 2);
+    const std::uint32_t kv_len = start_pos + n_tokens;
+    const bool split_enabled =
+        std::getenv("MBUFO_FLASH_SPLITKV") == nullptr ||
+        std::getenv("MBUFO_FLASH_SPLITKV")[0] != '0';
+    std::uint32_t splits = 1;
+    if (split_enabled && kv_len >= 16384 && units < 320 && units > 0) {
+      splits = std::min(16u, (320u + units - 1) / units);
+      const std::size_t per_split =
+          static_cast<std::size_t>(n_tokens) * heads * (kHeadDim + 2u) * sizeof(float);
+      while (splits > 1 && per_split * splits > (std::size_t{256} << 20)) --splits;
+      const std::uint32_t max_by_tiles = std::max(1u, (kv_len / kKeys) / 4u);
+      if (splits > max_by_tiles) splits = max_by_tiles;
+    }
+    if (splits > 1) {
+      const std::size_t per_split =
+          static_cast<std::size_t>(n_tokens) * heads * (kHeadDim + 2u) * sizeof(float);
+      float* partials = nullptr;
+      if (hipMallocAsync(reinterpret_cast<void**>(&partials), per_split * splits,
+                         stream) == hipSuccess) {
+        const std::uint32_t tiles_total = (kv_len + kKeys - 1u) / kKeys;
+        const std::uint32_t tiles_per_split = (tiles_total + splits - 1u) / splits;
+        const dim3 grid((n_tokens + kRows * qb - 1) / (kRows * qb),
+                        qpg % 4 == 0 ? heads / 4 : heads / 2, splits);
+        if (qpg % 4 == 0) {
+          if (qb == 4)
+            hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 4, 4, true>), grid, dim3(32 * 4 * 4), 0, stream, q, k, v, sinks, out,
+                               start_pos, n_tokens, heads, kv_heads, window, scale, partials, tiles_per_split);
+          else
+            hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 4, QB, true>), grid, dim3(32 * 4 * QB), 0, stream, q, k, v, sinks, out,
+                               start_pos, n_tokens, heads, kv_heads, window, scale, partials, tiles_per_split);
+        } else {
+          if (qb == 4)
+            hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 2, 4, true>), grid, dim3(32 * 2 * 4), 0, stream, q, k, v, sinks, out,
+                               start_pos, n_tokens, heads, kv_heads, window, scale, partials, tiles_per_split);
+          else
+            hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 2, QB, true>), grid, dim3(32 * 2 * QB), 0, stream, q, k, v, sinks, out,
+                               start_pos, n_tokens, heads, kv_heads, window, scale, partials, tiles_per_split);
+        }
+        hipLaunchKernelGGL((FlashWmmaMergeKernel<kHeadDim>),
+                           dim3(n_tokens * heads), dim3(128), 0, stream,
+                           partials, out, n_tokens * heads, splits);
+        (void)hipFreeAsync(partials, stream);
+        return;
+      }
+    }
+  }
   if (qpg % 4 == 0) {
     const dim3 grid((n_tokens + kRows * qb - 1) / (kRows * qb), heads / 4);
     if (qb == 4)
       hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 4, 4>), grid, dim3(32 * 4 * 4), 0, stream, q, k, v, sinks, out,
-                         start_pos, n_tokens, heads, kv_heads, window, scale);
+                         start_pos, n_tokens, heads, kv_heads, window, scale, nullptr, 1u);
     else
       hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 4, QB>), grid, dim3(32 * 4 * QB), 0, stream, q, k, v, sinks, out,
-                         start_pos, n_tokens, heads, kv_heads, window, scale);
+                         start_pos, n_tokens, heads, kv_heads, window, scale, nullptr, 1u);
   } else {
     const dim3 grid((n_tokens + kRows * qb - 1) / (kRows * qb), heads / 2);
     if (qb == 4)
       hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 2, 4>), grid, dim3(32 * 2 * 4), 0, stream, q, k, v, sinks, out,
-                         start_pos, n_tokens, heads, kv_heads, window, scale);
+                         start_pos, n_tokens, heads, kv_heads, window, scale, nullptr, 1u);
     else
       hipLaunchKernelGGL((FlashWmmaKernel<kHeadDim, 2, QB>), grid, dim3(32 * 2 * QB), 0, stream, q, k, v, sinks, out,
-                         start_pos, n_tokens, heads, kv_heads, window, scale);
+                         start_pos, n_tokens, heads, kv_heads, window, scale, nullptr, 1u);
   }
 }
 
