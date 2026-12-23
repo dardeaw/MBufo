@@ -1,5 +1,6 @@
 #if !defined(_WIN32)
 #include <unistd.h>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #endif
 
 #include "src/cli/serve/inference_backend.hpp"
@@ -500,6 +501,12 @@ public:
       TextPrefillStep&) const override {
     RefuseMixedBatch("inkling has no merged multi-token decode");
   }
+  [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-inkling"};
+    return kKernel;
+  }
+
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kInkling;
   }

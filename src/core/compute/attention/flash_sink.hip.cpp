@@ -463,3 +463,27 @@ bool FlashSinkDecode(const float* q, const __half* k_cache,
 }  // namespace mbufo::core::compute::flash_sink
 
 #endif  // ENGINE_ENABLE_HIP
+
+namespace mbufo::core::compute::flash_sink {
+namespace {
+class FlashSinkDecodeKernel final : public IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(const FlashDecodeArgs& a) const override {
+    return FlashSinkDecode(a.q, static_cast<const __half*>(a.k_cache),
+                           static_cast<const __half*>(a.v_cache), a.sinks,
+                           a.out, a.n_tokens, a.start_pos, a.kv_len,
+                           a.heads, a.kv_heads, a.d, a.window, a.score_scale,
+                           static_cast<hipStream_t>(a.stream), a.partials,
+                           a.partials_bytes);
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "flash_sink_f16";
+  }
+};
+}  // namespace
+
+const IFlashDecodeKernel& FlashSinkDecodeKernelSingleton() {
+  static const FlashSinkDecodeKernel kInstance;
+  return kInstance;
+}
+}  // namespace mbufo::core::compute::flash_sink

@@ -1,4 +1,5 @@
 #include "src/cli/serve/text_generation_scheduler.hpp"
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 
 #include <unistd.h>
 
@@ -270,6 +271,12 @@ public:
   MBUFO_RUNNER_NO_MIXED_BATCH();
   explicit FakeRunner(std::shared_ptr<FakeControl> control)
       : control_(std::move(control)) {}
+
+  [[nodiscard]] const mbufo::core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const mbufo::core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-fake"};
+    return kKernel;
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {

@@ -1,4 +1,5 @@
 #include "src/cli/serve/continuation_disk_store.hpp"
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -169,6 +170,12 @@ public:
   explicit FakeRunner(std::string identity, std::string model_id = "fake-model")
       : identity_(identity.begin(), identity.end()),
         model_id_(std::move(model_id)) {}
+
+  [[nodiscard]] const mbufo::core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const mbufo::core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-fake"};
+    return kKernel;
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {

@@ -1,5 +1,6 @@
 #if !defined(_WIN32)
 #include <unistd.h>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #endif
 
 #include "src/cli/serve/inference_backend.hpp"
@@ -366,6 +367,12 @@ public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
+  [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-flash-next"};
+    return kKernel;
+  }
+
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
   }

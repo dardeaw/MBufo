@@ -1,5 +1,6 @@
 #if !defined(_WIN32)
 #include <unistd.h>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #endif
 
 #include "src/cli/serve/inference_backend.hpp"
@@ -298,6 +299,12 @@ public:
   // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch
   // below; no merged prefill+decode.
   MBUFO_RUNNER_NO_MIXED_BATCH();
+  [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-deepseek"};
+    return kKernel;
+  }
+
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kDeepSeek;
   }

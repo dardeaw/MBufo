@@ -1042,12 +1042,12 @@ void Session::ForwardLayer(Session& s, std::uint32_t il, std::uint32_t n,
             static_cast<const float*>(l.attn_sinks.device), impl.attn_out, n, start_pos, c.num_heads, c.num_kv_heads, d,
             window, score_scale, stream);
     if (!direct_done && !wmma_done && !(n == 1 && d == 64 && getenv("GPTOSS_NO_FLASH") == nullptr &&
-          core::compute::flash_sink::FlashSinkDecode(
+          core::compute::flash_sink::FlashSinkDecodeKernelSingleton().Decode({
               impl.qbuf, impl.buffers.kv_k[il], impl.buffers.kv_v[il],
               static_cast<const float*>(l.attn_sinks.device), impl.attn_out, n,
               start_pos, start_pos + n, c.num_heads, c.num_kv_heads, d, window,
               score_scale, stream, impl.flash_partials,
-              impl.flash_partials_bytes))) {
+              impl.flash_partials_bytes}))) {
       kernels::AttentionF16Sink(
           impl.qbuf, impl.buffers.kv_k[il], impl.buffers.kv_v[il],
           static_cast<const float*>(l.attn_sinks.device), impl.attn_out, n,
@@ -1074,12 +1074,12 @@ void Session::ForwardLayer(Session& s, std::uint32_t il, std::uint32_t n,
     }
     if (!flashed && d == 64 && getenv("GPTOSS_NO_FLASH") == nullptr) {
       if (n == 1) {
-        flashed = flash::FlashSinkDecode(
+        flashed = flash::FlashSinkDecodeKernelSingleton().Decode({
             impl.qbuf, impl.buffers.kv_k[il], impl.buffers.kv_v[il],
             static_cast<const float*>(l.attn_sinks.device), impl.attn_out, n,
             start_pos, start_pos + n, c.num_heads, c.num_kv_heads, d, window,
             score_scale, stream, impl.flash_partials,
-            impl.flash_partials_bytes);
+            impl.flash_partials_bytes});
       } else if (s.model_->blas_handle_ != nullptr &&
                  getenv("GPTOSS_NO_BLAS") == nullptr) {
         flashed = blas::FlashBlasPrefill(

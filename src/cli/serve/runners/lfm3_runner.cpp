@@ -1,4 +1,5 @@
 #include "src/cli/serve/inference_backend.hpp"
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
 
@@ -337,6 +338,12 @@ class Lfm3TextRunner final : public HipTextModelRunner,
 
   // Native calls use the <tool_call><function=name><parameter=k> envelope
   // (see Lfm3RenderToolCalls), i.e. the Qwen dialect's XML form.
+  [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-lfm3"};
+    return kKernel;
+  }
+
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
   }

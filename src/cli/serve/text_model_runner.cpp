@@ -1,5 +1,7 @@
 #include "src/cli/serve/text_model_runner.hpp"
 
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -342,6 +344,10 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
     }
   }
 
+  if (runner->FlashDecodeKernel().Name().empty()) {
+    throw std::invalid_argument(
+        "text runner flash decode kernel must have a name");
+  }
   auto resources = runner->ResourceClaim();
   const auto per_state_reservation = PerStateReservationBytes(resources);
   if (resources.state_capacity_bytes.has_value() &&

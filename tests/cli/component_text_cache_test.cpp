@@ -1,4 +1,5 @@
 #include "src/cli/serve/component_text_cache.hpp"
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -56,6 +57,12 @@ public:
   cache::Rows rows_per_chunk{4};
   mutable std::size_t through_calls{};
   bool UsesComponentCache() const override { return true; }
+  [[nodiscard]] const mbufo::core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const mbufo::core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-fake"};
+    return kKernel;
+  }
+
   TextRunnerDescriptor Descriptor() const override {
     return {.model_id = "component-fake",
             .state_abi = "component-fake-v1",

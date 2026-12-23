@@ -22,6 +22,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+#include <string_view>
+
 namespace mbufo::core::compute::flash_sink {
 
 /// Queries per prefill block.
@@ -53,17 +56,10 @@ bool FlashSinkPrefill(const float* q, const __half* k_cache,
                       std::uint32_t window, float score_scale,
                       hipStream_t stream);
 
-/// Split-K decode over F16 KV with the same math (d == 64 or 128; `sinks` may be
-/// null for models without attention sinks). partials is caller-owned
-/// device scratch of at least FlashSinkDecodeScratchBytes(n_tokens, heads).
-bool FlashSinkDecode(const float* q, const __half* k_cache,
-                     const __half* v_cache, const float* sinks, float* out,
-                     std::uint32_t n_tokens, std::uint32_t start_pos,
-                     std::uint32_t kv_len, std::uint32_t heads,
-                     std::uint32_t kv_heads, std::uint32_t d,
-                     std::uint32_t window, float score_scale,
-                     hipStream_t stream, float* partials,
-                     std::size_t partials_bytes);
+/// Split-K decode over F16 KV is reached through IFlashDecodeKernel
+/// (see flash_decode_kernel.hpp): engines call
+/// FlashSinkDecodeKernelSingleton().Decode({...}) instead of a free
+/// function, so the shared kernel contract cannot be silently bypassed.
 
 }  // namespace mbufo::core::compute::flash_sink
 

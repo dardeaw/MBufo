@@ -556,11 +556,11 @@ void Session::AttentionCore(Session& s, std::uint32_t il, std::uint32_t n,
         core::compute::flash_wmma_gqa::FlashWmmaPrefill(impl.qbuf, impl.buffers.kv_k[il], impl.buffers.kv_v[il], /*sinks=*/nullptr, impl.attn_out, n, start_pos, c.num_heads,
             c.num_kv_heads, d, /*window=*/0, score_scale, stream);
     if (!wmma_done && !(n == 1 && std::getenv("LLAMA_NO_FLASH_DECODE") == nullptr &&
-          core::compute::flash_sink::FlashSinkDecode(
+          core::compute::flash_sink::FlashSinkDecodeKernelSingleton().Decode({
               impl.qbuf, impl.buffers.kv_k[il], impl.buffers.kv_v[il],
               /*sinks=*/nullptr, impl.attn_out, n, start_pos, start_pos + n,
               c.num_heads, c.num_kv_heads, d, /*window=*/0, score_scale,
-              stream, impl.flash_partials, impl.flash_partials_bytes))) {
+              stream, impl.flash_partials, impl.flash_partials_bytes}))) {
       kernels::AttentionF16(impl.qbuf, impl.buffers.kv_k[il],
                             impl.buffers.kv_v[il], impl.attn_out, n, start_pos,
                             c.num_heads, c.num_kv_heads, d, stream,

@@ -2,6 +2,7 @@
 // engine sessions with serial one-token decode. No prefix snapshots, MTP,
 // vision or tool-call parsing yet (see docs/models/mistral-5-nano/README.md).
 #include <algorithm>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include <iostream>
 #include <array>
 #include <memory>
@@ -202,6 +203,12 @@ public:
   ~NemoRunner() override {
     if (argmax_dev_ != nullptr)
       (void)hipFree(argmax_dev_);
+  }
+
+  [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-nemochonk"};
+    return kKernel;
   }
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {

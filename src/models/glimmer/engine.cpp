@@ -1005,11 +1005,11 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
   // Single-token F16 decode: shared lane-per-key split-K kernel (the legacy and
   // mixed-batch routes below scan keys one at a time at n == 1).
   if (n == 1 && std::getenv("GLIMMER_NO_FLASH_DECODE") == nullptr &&
-      core::compute::flash_sink::FlashSinkDecode(
+      core::compute::flash_sink::FlashSinkDecodeKernelSingleton().Decode({
           impl.qbuf, impl.buffers.kv_k[il], impl.buffers.kv_v[il],
           /*sinks=*/nullptr, impl.attn_out, n, start_pos, start_pos + n,
           c.num_heads, c.num_kv_heads, d, window, score_scale, stream,
-          impl.flash_partials, impl.flash_partials_bytes)) {
+          impl.flash_partials, impl.flash_partials_bytes})) {
     return;
   }
   // F16 prefill: WMMA flash kernel straight on the F16 planes.

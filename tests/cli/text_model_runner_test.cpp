@@ -1,4 +1,5 @@
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 
 #include <unistd.h>
 
@@ -149,6 +150,12 @@ public:
         measured_bytes_(measured_bytes),
         state_capacity_bytes_(state_capacity_bytes),
         retained_snapshot_capacity_bytes_(retained_snapshot_capacity_bytes) {}
+
+  [[nodiscard]] const mbufo::core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const mbufo::core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-fake"};
+    return kKernel;
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {

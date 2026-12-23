@@ -1,5 +1,6 @@
 #if !defined(_WIN32)
 #include <unistd.h>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #endif
 
 #include "src/cli/serve/inference_backend.hpp"
@@ -583,6 +584,12 @@ public:
       TextPrefillStep&) const override {
     RefuseMixedBatch("gemma4 has no merged multi-token decode");
   }
+  [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-gemma4"};
+    return kKernel;
+  }
+
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kGemma;
   }

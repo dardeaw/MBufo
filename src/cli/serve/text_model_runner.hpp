@@ -2,6 +2,7 @@
 #define MBUFO_SERVER_TEXT_MODEL_RUNNER_HPP_
 
 #include <cstddef>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -444,6 +445,12 @@ public:
       const {
     return sampling::JsonConstraint::ToolFormat::kJson;
   }
+  /// Every runner MUST declare its F16 flash-decode kernel through the
+  /// shared interface (pure virtual: a new runner cannot compile until
+  /// it names its decode-attention kernel). Runners whose decode does
+  /// not ride the F16 flash path return a named legacy kernel.
+  [[nodiscard]] virtual const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const = 0;
   /// Reuse a compiled grammar bound to this runner's vocabulary.
   [[nodiscard]] std::shared_ptr<const sampling::TokenConstraint> BindConstraint(
       std::shared_ptr<const sampling::JsonConstraint> grammar) const;

@@ -1,5 +1,6 @@
 #if !defined(_WIN32)
 #include <unistd.h>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #endif
 
 #include "src/cli/serve/inference_backend.hpp"
@@ -1151,6 +1152,12 @@ public:
   // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch;
   // native merged advance + prefill chunk (non-DFlash); native merged DFlash
   // decode + prefill chunk (DecodeBatchWithPrefillChunk, lanes then chunk).
+  [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-qwen"};
+    return kKernel;
+  }
+
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
   }

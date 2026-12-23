@@ -744,10 +744,10 @@ bool Session::EnqueueForward(std::span<const std::int32_t> tokens,
 
     const std::uint32_t swa = lw.is_swa ? cfg.sliding_window : 0U;
     if (n == 1) {
-      if (!core::compute::flash_sink::FlashSinkDecode(
+      if (!core::compute::flash_sink::FlashSinkDecodeKernelSingleton().Decode({
               d_q_, kc, vc, /*sinks=*/nullptr, d_attn_out_, 1, start_pos,
               start_pos + 1, q_heads, cfg.num_kv_heads, cfg.head_dim, swa,
-              attn_scale, stream, d_attn_partials_, attn_partials_bytes_)) {
+              attn_scale, stream, d_attn_partials_, attn_partials_bytes_})) {
         kernels::F16AttentionDecode(d_q_, kc, vc, d_attn_out_, start_pos + 1,
                                     swa, q_heads, cfg.num_kv_heads,
                                     cfg.head_dim, attn_scale, stream);
