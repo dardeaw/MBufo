@@ -15,6 +15,10 @@ Per-model measurements, FLM / llama.cpp comparisons, and correctness checks live
 | Qwen4-35B-A3B | MBufo Dec 2026 (`MXFP4_MOE`, `UD-Q4_K_M/XL`) | `llama.cpp 4066b9d40` | AR/MTP + tool ladder 18/18 — [BENCHMARKS](models/qwen4-35b-a3b/BENCHMARKS.md) |
 | Inkling-2-Mini | MBufo Dec 2026 (`UD-Q4_K_M`, AR + DFlash2) | N/A (unsupported by llama.cpp) | Parity + DFlash2 — [BENCHMARKS](models/inkling-2-mini/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | MBufo (`Q4_0`, AR + MTP) | `llama.cpp` | Tool ladder 15/15 (0–24k) — [BENCHMARKS](models/gemma-4-26b/BENCHMARKS.md) |
+| Gemma 4 12B | MBufo Dec 2026 (`Q4_K_M`, 32K/1-session) | — | Load 16.8s, tool call PASS; 131K/2-session OOMs; vision unsupported in engine (mmproj on NAS, TODO) — [BENCHMARKS](models/gemma-4-12b/BENCHMARKS.md) |
+| GPT-OSS 20B | MBufo Dec 2026 (harmony) | — | Tool matrix PASS, CLI multiturn PASS; post-tool loop fixed (`21ae2271a`), one temp-0 degenerate shape open — [BENCHMARKS](models/gpt-oss-20b/BENCHMARKS.md) |
+| Laguna XS 2.1 | MBufo Dec 2026 | — | Tool matrix PASS — [BENCHMARKS](models/laguna-xs-2.1/BENCHMARKS.md) |
+| Llama 3.1 8B | MBufo Dec 2026 | — | Tool matrix PASS after bare-JSON grammar fix — [BENCHMARKS](models/llama-3.1-8b/BENCHMARKS.md) |
 | Qwen3.8 Flash-Next | Oct 2026 (pre-fork baseline, `UD-Q4_K_XL` + MTP) | `llama.cpp b11069 / 6fcaa16f` | [BENCHMARKS](models/qwen3.8-flash-next/BENCHMARKS.md) |
 | Qwen3.8 27B | Oct 2026 (pre-fork baseline, Q4/Q8 + DFlash2) | `llama.cpp b11069` | [BENCHMARKS](models/qwen3.8-27b/BENCHMARKS.md) |
 | DeepSeek V4 Flash | Sept 2026 (pre-fork baseline, `IQ2XXS` + DSpark) | `antirez/ds4 0aaea5a2` | [BENCHMARKS](models/deepseek-v4-flash/BENCHMARKS.md) |

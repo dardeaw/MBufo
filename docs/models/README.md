@@ -35,6 +35,10 @@ Model weights are downloaded separately and are not part of the runtime package.
 | Qwen4-35B-A3B | `qwen4exp` UD-Q4_K_XL / UD-Q4_K_M / MXFP4 GGUF + MTP; text/images | [Usage](qwen4-35b-a3b/README.md) | [BENCHMARKS](qwen4-35b-a3b/BENCHMARKS.md) |
 | Inkling-2-Mini | Loop-MoE GGUF; text/images | [Usage](inkling-2-mini/README.md) | [BENCHMARKS](inkling-2-mini/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | Q4_0 GGUF + MTP; text | — | [BENCHMARKS](gemma-4-26b/BENCHMARKS.md) |
+| Gemma 4 12B | Q4_K_M GGUF; text (vision tower not yet in engine) | — | [BENCHMARKS](gemma-4-12b/BENCHMARKS.md) |
+| GPT-OSS 20B | GGUF; text, harmony tool calls | — | [BENCHMARKS](gpt-oss-20b/BENCHMARKS.md) |
+| Laguna XS 2.1 | GGUF; text | — | [BENCHMARKS](laguna-xs-2.1/BENCHMARKS.md) |
+| Llama 3.1 8B | GGUF; text | — | [BENCHMARKS](llama-3.1-8b/BENCHMARKS.md) |
 | Qwen3.8 Flash-Next | Sharded Q4 GGUF + MTP; text/images | [Usage](qwen3.8-flash-next/README.md) | [BENCHMARKS](qwen3.8-flash-next/BENCHMARKS.md) |
 | Qwen3.8 27B | Q4/Q8 GGUF + DFlash2; text/images | [Usage](qwen3.8-27b/README.md) | [BENCHMARKS](qwen3.8-27b/BENCHMARKS.md) |
 | DeepSeek V4 / V4.1 Flash | Mixed IQ2/Q2/Q8 GGUF + DSpark; text | [Usage](deepseek-v4-flash/README.md) | [BENCHMARKS](deepseek-v4-flash/BENCHMARKS.md) |

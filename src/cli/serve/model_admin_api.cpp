@@ -550,13 +550,15 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
                          hay.find("qwen4") != std::string::npos;
   const bool is_inkling = hay.find("inkling") != std::string::npos;
 
-  if (has_mmproj || is_gemma4 || is_glimmer || is_qwen38 || is_inkling ||
-      hay.find("-vl") != std::string::npos ||
-      hay.find("vision") != std::string::npos) {
+  // Gemma4's engine is text-only today (the HTTP layer rejects --mmproj),
+  // so a stray mmproj file or the family name must not badge VISION.
+  if (!is_gemma4 && (has_mmproj || is_glimmer || is_qwen38 || is_inkling ||
+                     hay.find("-vl") != std::string::npos ||
+                     hay.find("vision") != std::string::npos)) {
     prof.has_vision = true;
     prof.badges.push_back("VISION");
   }
-  if (is_gemma4 || hay.find("audio") != std::string::npos ||
+  if (hay.find("audio") != std::string::npos ||
       hay.find("omni") != std::string::npos ||
       hay.find("asr") != std::string::npos ||
       hay.find("whisper") != std::string::npos) {
