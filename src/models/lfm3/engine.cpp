@@ -228,6 +228,46 @@ struct Session::Impl {
     const std::size_t i = c.intermediate_size;
     const std::size_t qd = c.num_heads * c.head_dim;
     const std::size_t kvd = c.num_kv_heads * c.head_dim;
+    {
+      // Session buffers scale with max_context and a fresh span runs as one
+      // activation span, so an oversized context otherwise fails midway
+      // through allocation with a cryptic HIP error. Estimate the total up
+      // front and fail with the feasible context instead.
+      std::size_t attn_layers = 0;
+      std::size_t conv_elems = 0;
+      for (const auto& l : w.layers) {
+        if (l.is_attention)
+          ++attn_layers;
+        else if (c.conv_kernel > 1)
+          conv_elems += static_cast<std::size_t>(c.conv_kernel - 1) * h;
+      }
+      const std::size_t per_token =
+          (5 * h + 2 * qd + 2 * kvd + c.num_heads + 3 * i) * sizeof(float) +
+          static_cast<std::size_t>(std::max({h, i, static_cast<std::size_t>(c.vocab_size)})) *
+              sizeof(__half) +
+          attn_layers * 2 * kvd * sizeof(__half) +
+          hip::QuantizedActivationBytes(1, std::max(h, i));
+      const std::size_t fixed = c.vocab_size * sizeof(float) + conv_elems * sizeof(float) +
+                                core::compute::gemm::NarrowQ80PrequantBytes(8, std::max(h, i)) +
+                                core::compute::gemm::kArgmaxParts * sizeof(core::compute::gemm::ArgmaxCandidate) +
+                                2 * sizeof(std::int32_t);
+      const std::size_t total = fixed + per_token * n;
+      std::size_t free_bytes = 0, dev_total = 0;
+      if (hipMemGetInfo(&free_bytes, &dev_total) == hipSuccess && per_token > 0) {
+        const std::size_t budget = free_bytes / 10 * 9;
+        if (total > budget) {
+          const std::size_t feasible =
+              budget > fixed ? (budget - fixed) / per_token : 0;
+          if (error_msg != nullptr)
+            *error_msg = "lfm3 session buffers for context " + std::to_string(n) +
+                         " need ~" + std::to_string(total >> 20) +
+                         " MiB (device free " + std::to_string(free_bytes >> 20) +
+                         " MiB); reduce --context to at most " +
+                         std::to_string(feasible) + " tokens";
+          return false;
+        }
+      }
+    }
     auto alloc = [&](float** p, std::size_t elems) {
       return Check(
           hipMalloc(reinterpret_cast<void**>(p), elems * sizeof(float)),

@@ -327,6 +327,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/attention/mixed_batch_attn.hip.cpp
     src/core/compute/attention/fused_fa_gqa128.hip.cpp
     src/core/compute/attention/flash_wmma_gqa.hip.cpp
+    src/core/compute/attention/flash_wmma_splitk.hip.cpp
     src/core/compute/attention/flash_wmma_large.hip.cpp
     src/core/compute/attention/flash_f16_dense.hip.cpp
     src/core/compute/attention/flash_sink.hip.cpp
@@ -340,6 +341,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/attention/mixed_batch_attn.hip.cpp
     src/core/compute/attention/fused_fa_gqa128.hip.cpp
     src/core/compute/attention/flash_wmma_gqa.hip.cpp
+    src/core/compute/attention/flash_wmma_splitk.hip.cpp
     src/core/compute/attention/flash_wmma_large.hip.cpp
     src/core/compute/attention/flash_f16_dense.hip.cpp
     src/core/compute/attention/flash_sink.hip.cpp
