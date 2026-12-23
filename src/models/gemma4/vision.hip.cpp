@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -83,78 +85,102 @@ __global__ void AddPosKernel(float* __restrict__ x, const float* __restrict__ po
   }
 }
 
-float CubicWeight(float t) {
-  // Catmull-Rom (a = -0.5), matching the usual bicubic resize kernel.
-  const float at = std::fabs(t);
-  if (at < 1.0F) return (((1.5F * at - 2.5F) * at) * at + 1.0F) * at;
-  if (at < 2.0F) return (((-0.5F * at + 2.5F) * at - 4.0F) * at + 2.0F);
-  return 0.0F;
+// Canvas sizing mirroring llama.cpp img_tool::calc_size_preserved_ratio
+// with the GEMMA4UV limits (min 40 / max 280 soft tokens, align = patch).
+struct CanvasLayout {
+  std::uint32_t canvas_w{0}, canvas_h{0};
+  std::uint32_t new_w{0}, new_h{0};
+  std::uint32_t off_x{0}, off_y{0};
+  std::uint32_t grid_w{0}, grid_h{0};
+};
+
+CanvasLayout LayoutForImage(std::uint32_t w, std::uint32_t h) {
+  constexpr std::uint32_t kAlign = kPatch;
+  constexpr double kMinPixels = static_cast<double>(40) * kPatch * kPatch;
+  constexpr double kMaxPixels = static_cast<double>(280) * kPatch * kPatch;
+  auto round_by = [](double x) {
+    return static_cast<std::uint32_t>(std::lround(x / kAlign)) * kAlign;
+  };
+  auto ceil_by = [](double x) {
+    return static_cast<std::uint32_t>(std::ceil(x / kAlign)) * kAlign;
+  };
+  auto floor_by = [](double x) {
+    return static_cast<std::uint32_t>(std::floor(x / kAlign)) * kAlign;
+  };
+  std::uint32_t w_bar = std::max(kAlign, round_by(w));
+  std::uint32_t h_bar = std::max(kAlign, round_by(h));
+  const double area = static_cast<double>(w) * h;
+  if (area > kMaxPixels) {
+    const double beta = std::sqrt(area / kMaxPixels);
+    h_bar = std::max(kAlign, floor_by(h / beta));
+    w_bar = std::max(kAlign, floor_by(w / beta));
+  } else if (area < kMinPixels) {
+    const double beta = std::sqrt(kMinPixels / area);
+    h_bar = ceil_by(h * beta);
+    w_bar = ceil_by(w * beta);
+  }
+  CanvasLayout lay;
+  lay.canvas_w = w_bar;
+  lay.canvas_h = h_bar;
+  const float scale = std::min(static_cast<float>(w_bar) / static_cast<float>(w),
+                               static_cast<float>(h_bar) / static_cast<float>(h));
+  lay.new_w = std::min(static_cast<std::uint32_t>(std::ceil(w * scale)), w_bar);
+  lay.new_h = std::min(static_cast<std::uint32_t>(std::ceil(h * scale)), h_bar);
+  lay.off_x = (w_bar - lay.new_w) / 2;
+  lay.off_y = (h_bar - lay.new_h) / 2;
+  lay.grid_w = w_bar / kPatch;
+  lay.grid_h = h_bar / kPatch;
+  return lay;
 }
 
-// Separable bicubic resize of RGB8 to (new_w x new_h), output normalized
-// to [0,1] floats in patches: [grid_h][grid_w][48][48][3] flattened as
-// (channel, ky, kx) per patch. src pixels are unpremultiplied RGB8.
-std::vector<float> ResizeToPatches(const core::Image& image, std::uint32_t gw,
-                                   std::uint32_t gh) {
+// Bilinear resize (llama.cpp resize_bilinear mapping: align-corners,
+// u8 truncation) into the fitted rect, black padding outside, then
+// patchify channel-major: [patch][c][ky][kx] = pixel/255.
+std::vector<float> ResizeToPatches(const core::Image& image,
+                                   const CanvasLayout& lay) {
   const std::uint32_t iw = image.width, ih = image.height;
-  const std::uint32_t ow = gw * kPatch, oh = gh * kPatch;
-  std::vector<float> out(static_cast<std::size_t>(gw) * gh * kPatchDim);
   const auto& px = image.pixels;
-  auto sample = [&](float fx, float fy, int c) -> float {
-    const int x0 = static_cast<int>(std::floor(fx));
-    const int y0 = static_cast<int>(std::floor(fy));
-    float acc = 0.0F;
-    for (int dy = -1; dy <= 2; ++dy) {
-      const int yy = std::clamp(y0 + dy, 0, static_cast<int>(ih) - 1);
-      const float wy = CubicWeight(fy - static_cast<float>(y0 + dy));
-      if (wy == 0.0F) continue;
-      for (int dx = -1; dx <= 2; ++dx) {
-        const int xx = std::clamp(x0 + dx, 0, static_cast<int>(iw) - 1);
-        const float wx = CubicWeight(fx - static_cast<float>(x0 + dx));
-        acc += wx * wy * static_cast<float>(px[(static_cast<std::size_t>(yy) * iw + xx) * 3 + c]);
-      }
-    }
-    return acc / 255.0F;
+  std::vector<float> out(static_cast<std::size_t>(lay.grid_w) * lay.grid_h *
+                         kPatchDim);
+  const float x_ratio = lay.new_w > 1
+                            ? static_cast<float>(iw - 1) / (lay.new_w - 1)
+                            : 0.0F;
+  const float y_ratio = lay.new_h > 1
+                            ? static_cast<float>(ih - 1) / (lay.new_h - 1)
+                            : 0.0F;
+  auto src_px = [&](std::uint32_t x, std::uint32_t y, int c) -> float {
+    const float fx = x * x_ratio;
+    const float fy = y * y_ratio;
+    const std::uint32_t x0 = std::min(static_cast<std::uint32_t>(fx), iw - 1);
+    const std::uint32_t y0 = std::min(static_cast<std::uint32_t>(fy), ih - 1);
+    const std::uint32_t x1 = std::min(x0 + 1, iw - 1);
+    const std::uint32_t y1 = std::min(y0 + 1, ih - 1);
+    const float xf = fx - static_cast<float>(x0);
+    const float yf = fy - static_cast<float>(y0);
+    auto P = [&](std::uint32_t X, std::uint32_t Y) -> float {
+      return static_cast<float>(px[(static_cast<std::size_t>(Y) * iw + X) * 3 + c]);
+    };
+    const float top = P(x0, y0) + (P(x1, y0) - P(x0, y0)) * xf;
+    const float bot = P(x0, y1) + (P(x1, y1) - P(x0, y1)) * xf;
+    const float v = top + (bot - top) * yf;
+    return static_cast<float>(static_cast<std::uint8_t>(v)) / 255.0F;
   };
-  const float sx = static_cast<float>(iw) / static_cast<float>(ow);
-  const float sy = static_cast<float>(ih) / static_cast<float>(oh);
-  for (std::uint32_t oy = 0; oy < oh; ++oy) {
-    const float fy = (static_cast<float>(oy) + 0.5F) * sy - 0.5F;
+  for (std::uint32_t oy = 0; oy < lay.canvas_h; ++oy) {
+    const bool in_y = oy >= lay.off_y && oy < lay.off_y + lay.new_h;
     const std::uint32_t gy = oy / kPatch, ky = oy % kPatch;
-    for (std::uint32_t ox = 0; ox < ow; ++ox) {
-      const float fx = (static_cast<float>(ox) + 0.5F) * sx - 0.5F;
+    for (std::uint32_t ox = 0; ox < lay.canvas_w; ++ox) {
+      const bool in_x = ox >= lay.off_x && ox < lay.off_x + lay.new_w;
+      if (!in_y || !in_x) continue;  // black padding (already zero)
       const std::uint32_t gx = ox / kPatch, kx = ox % kPatch;
-      const std::size_t patch = static_cast<std::size_t>(gy) * gw + gx;
-      float* dst = out.data() + patch * kPatchDim;
+      float* dst = out.data() +
+                   (static_cast<std::size_t>(gy) * lay.grid_w + gx) * kPatchDim;
       for (int c = 0; c < 3; ++c) {
         dst[static_cast<std::size_t>(c) * kPatch * kPatch + ky * kPatch + kx] =
-            sample(fx, fy, c);
+            src_px(ox - lay.off_x, oy - lay.off_y, c);
       }
     }
   }
   return out;
-}
-
-void GridForImage(std::uint32_t w, std::uint32_t h, std::uint32_t* gw,
-                  std::uint32_t* gh) {
-  const double area_px = static_cast<double>(w) * h;
-  const double min_px = static_cast<double>(kMinSoftTokens) * kPatch * kPatch;
-  const double max_px = static_cast<double>(kDefaultMaxTokens) * kPatch * kPatch;
-  const double target = std::clamp(area_px, min_px, max_px);
-  const double scale = std::sqrt(target / std::max(area_px, 1.0));
-  std::uint32_t gwi = std::max(1u, static_cast<std::uint32_t>(std::lround(w * scale / kPatch)));
-  std::uint32_t ghi = std::max(1u, static_cast<std::uint32_t>(std::lround(h * scale / kPatch)));
-  while (static_cast<std::uint64_t>(gwi) * ghi > kMaxSoftTokens) {
-    if (gwi >= ghi && gwi > 1) --gwi;
-    else if (ghi > 1) --ghi;
-    else break;
-  }
-  while (static_cast<std::uint64_t>(gwi) * ghi < kMinSoftTokens) {
-    if (w >= h) ++gwi;
-    else ++ghi;
-  }
-  *gw = gwi;
-  *gh = ghi;
 }
 
 std::uint16_t FloatToHalfBits(float f) {
@@ -315,11 +341,11 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
   EncodedVision out;
   std::lock_guard lock(impl_->mutex);
   auto& im = *impl_;
-  std::uint32_t gw = 0, gh = 0;
-  GridForImage(image.width, image.height, &gw, &gh);
+  const CanvasLayout lay = LayoutForImage(image.width, image.height);
+  const std::uint32_t gw = lay.grid_w, gh = lay.grid_h;
   const std::size_t n = static_cast<std::size_t>(gw) * gh;
   const std::uint32_t hidden = hidden_;
-  std::vector<float> patches = ResizeToPatches(image, gw, gh);
+  std::vector<float> patches = ResizeToPatches(image, lay);
 
   auto grow = [&](auto*& ptr, std::size_t& cap, std::size_t need) -> bool {
     if (cap >= need) return true;
@@ -342,6 +368,7 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
     if (error) *error = "gemma4 vision patch upload failed";
     return out;
   }
+
   const auto n32 = static_cast<std::uint32_t>(n);
   // LayerNorm1 over the flattened patch (6912), in place on im.patches.
   hipLaunchKernelGGL(LayerNormKernel, dim3(n32), dim3(256), 0, stream,
@@ -379,6 +406,7 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
     if (error) *error = "gemma4 vision embedding download failed";
     out.embeds.clear();
     return out;
+  }
   }
   out.grid_w = gw;
   out.grid_h = gh;

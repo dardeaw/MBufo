@@ -83,8 +83,8 @@ static bool NativeKQuantGemm(const TensorRef& w, const float* x, float* y, std::
                     std::uint32_t k, float softcap, hipStream_t stream) {
   const void* dev = w.device != nullptr ? w.device : w.data;
   if (w.type == core::GgmlType::kQ6_K) {
-    // No single-token Q6_K kernel; the WMMA multi kernel serves Q6_K
-    // (verified against host dequant for n=1 and n=8 at Gemma4 shapes).
+    // WMMA multi kernel serves Q6_K (verified against host dequant for
+    // n=1 and n=8 at Gemma4 shapes).
     constexpr std::uint32_t kGroup = static_cast<std::uint32_t>(
         core::compute::gemm::kQuantGemvMultiMaxTokens);
     for (std::uint32_t done = 0; done < n_tokens; done += kGroup) {
@@ -95,12 +95,20 @@ static bool NativeKQuantGemm(const TensorRef& w, const float* x, float* y, std::
               y + static_cast<std::size_t>(done) * m, cnt, m, k, stream))
         return false;
     }
+  } else if (n_tokens == 1) {
+    return core::compute::gemm::QuantGemvSingle(dev, static_cast<int>(w.type),
+                                                x, y, m, k, stream) &&
+           (softcap <= 0.0F || (kernels::SoftCap(y, softcap, m, stream), true));
   } else {
-    for (std::uint32_t t = 0; t < n_tokens; ++t) {
-      if (!core::compute::gemm::QuantGemvSingle(
+    // Multi-token verify: weights read once per group instead of per token.
+    constexpr std::uint32_t kGroup = static_cast<std::uint32_t>(
+        core::compute::gemm::kQuantGemvMultiMaxTokens);
+    for (std::uint32_t done = 0; done < n_tokens; done += kGroup) {
+      const std::uint32_t cnt = std::min(kGroup, n_tokens - done);
+      if (!core::compute::gemm::QuantGemvMulti(
               dev, static_cast<int>(w.type),
-              x + static_cast<std::size_t>(t) * k,
-              y + static_cast<std::size_t>(t) * m, m, k, stream))
+              x + static_cast<std::size_t>(done) * k,
+              y + static_cast<std::size_t>(done) * m, cnt, m, k, stream))
         return false;
     }
   }
@@ -3491,6 +3499,7 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
                              hidden * sizeof(float), hipMemcpyDeviceToDevice,
                              stream);
       }
+    }
     }
   }
 

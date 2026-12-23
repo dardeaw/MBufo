@@ -668,11 +668,23 @@ public:
     if (model_->HasVision()) {
       // The vocabulary has no separate soft-token id; expanded positions
       // repeat <|image|> and their embeddings are overridden in Forward.
-      const auto placeholder =
-          model_->tokenizer().FindSpecialToken("<|image|>");
-      if (!placeholder)
-        throw std::runtime_error("Gemma4 vocabulary has no <|image|>");
-      image_placeholder_id_ = static_cast<std::int32_t>(*placeholder);
+      // The begin/end markers may not be registered as special tokens in
+      // the GGUF, so fall back to a vocabulary scan by piece text.
+      auto find_token = [this](const char* name) -> std::int32_t {
+        if (const auto id = model_->tokenizer().FindSpecialToken(name))
+          return static_cast<std::int32_t>(*id);
+        for (std::uint32_t id = 0; id < model_->VocabSize(); ++id) {
+          if (model_->TokenText(static_cast<std::int32_t>(id)) == name)
+            return static_cast<std::int32_t>(id);
+        }
+        return -1;
+      };
+      image_placeholder_id_ = find_token("<|image|>");
+      image_begin_id_ = find_token("<|image>");
+      image_end_id_ = find_token("<image|>");
+      if (image_placeholder_id_ < 0 || image_begin_id_ < 0 || image_end_id_ < 0)
+        throw std::runtime_error(
+            "Gemma4 vocabulary has no <|image|> / <|image> / <image|>");
       image_soft_id_ = image_placeholder_id_;
     }
   }
@@ -851,10 +863,12 @@ public:
       if (image_index >= soft_counts.size())
         throw std::logic_error("Gemma4 image placeholders outnumber images");
       const std::size_t count = soft_counts[image_index++];
+      tokens.push_back(static_cast<TextRunnerToken>(image_begin_id_));
       for (std::size_t i = 0; i < count; ++i) {
         context->positions.push_back(static_cast<std::uint32_t>(tokens.size()));
         tokens.push_back(static_cast<TextRunnerToken>(image_soft_id_));
       }
+      tokens.push_back(static_cast<TextRunnerToken>(image_end_id_));
       cursor = at + kPlaceholder.size();
     }
     if (image_index != soft_counts.size())
@@ -1136,6 +1150,8 @@ private:
   std::uint32_t max_draft_tokens_;
   std::int32_t image_placeholder_id_{-1};
   std::int32_t image_soft_id_{-1};
+  std::int32_t image_begin_id_{-1};
+  std::int32_t image_end_id_{-1};
 };
 
 #endif  // ENGINE_ENABLE_HIP

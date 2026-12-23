@@ -550,11 +550,9 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
                          hay.find("qwen4") != std::string::npos;
   const bool is_inkling = hay.find("inkling") != std::string::npos;
 
-  // Gemma4's engine is text-only today (the HTTP layer rejects --mmproj),
-  // so a stray mmproj file or the family name must not badge VISION.
-  if (!is_gemma4 && (has_mmproj || is_glimmer || is_qwen38 || is_inkling ||
+  if (has_mmproj || is_glimmer || is_qwen38 || is_inkling ||
                      hay.find("-vl") != std::string::npos ||
-                     hay.find("vision") != std::string::npos)) {
+                     hay.find("vision") != std::string::npos) {
     prof.has_vision = true;
     prof.badges.push_back("VISION");
   }
@@ -1316,7 +1314,7 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     // the loader), and LFM3-VL. Prefer BF16 (matching mbufo.service).
     const bool arch_supports_mmproj = is_qwen38_flash_next || is_qwen38_27b ||
                                       is_qwen35_35b_or_ornith || is_inkling ||
-                                      is_qwen35_dense || is_lfm3_vl;
+                                      is_qwen35_dense || is_lfm3_vl || is_gemma4_26b || fam_lower == "gemma4";
     std::vector<std::pair<int, std::string>> mm_cands;
     if (arch_supports_mmproj) {
       for (const auto& cf : files) {
