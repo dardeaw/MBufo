@@ -70,6 +70,7 @@
 // session destroys its executor (GPU arenas release with it).
 
 #include <cstddef>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -84,6 +85,13 @@
 #if defined(ENGINE_ENABLE_HIP)
 
 namespace mbufo::models::qwen {
+
+/// Shared decode-attention kernel for this engine (blocked/split-K/
+/// direct-read ladder). Declared here so the runner's
+/// FlashDecodeKernel() override returns the exact object the decode
+/// loop executes.
+[[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+DecodeKernel();
 
 /// Load-time options for the 27B registry model. Zero/empty fields keep
 /// engine defaults (full native context, f16 KV); "q8" selects the shared

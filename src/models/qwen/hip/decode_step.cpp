@@ -1,6 +1,8 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <cstdlib>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
+#include "src/models/qwen/engine_adapter.hpp"
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
 #include "src/core/hip/hip_utils.hpp"
@@ -31,6 +33,94 @@ void EmitDecodeRouteTelemetry(const models::QwenModelWeights& weights,
         static_cast<std::uint32_t>(resolution.rejected));
   }
 }
+
+struct QwenDecodeAux {
+  float* q_data;
+  float* k_data;
+  float* v_data;
+  float* gate_data;
+  float* out_data;
+  float* splitk_data;
+  float* kv_cache;
+  std::uint16_t* kv_f16;
+  std::uint8_t* blocked_k;
+  std::uint8_t* blocked_v;
+  float* splitk_qtile;
+  const std::uint32_t* d_in_pos;
+  std::size_t total_k;
+  std::uint32_t attn_layer_idx;
+  std::uint32_t max_context;
+  std::size_t blocked_layer_bytes;
+  std::size_t sequence_length;
+  std::uint32_t heads;
+  std::uint32_t kv_heads;
+  std::uint32_t head_dim;
+  bool blocked_path;
+  bool blocked_splitk;
+  bool use_split_k_decode;
+  bool fused_qknorm_rope_kv;
+};
+
+class QwenFlashDecodeKernel final
+    : public ::mbufo::core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const ::mbufo::core::compute::flash_sink::FlashDecodeArgs& a) const override {
+    const auto* aux = static_cast<const QwenDecodeAux*>(a.aux);
+    auto* stream = static_cast<hipStream_t>(a.stream);
+      // Softmax Attention + Gating
+      if (aux->blocked_path) {
+        // Blocked direct-read (fused dequant, 1/sqrt(d) scale, no F16
+        // staging) plus the SiLU gate; single-split, so no merge pass.
+        // Split-K stays on the F16 path only.
+        const std::size_t blocked_layer_bytes = aux->blocked_layer_bytes;
+        ReadQwenBlockedAttention(
+            aux->q_data,
+            aux->blocked_k +
+                static_cast<std::size_t>(aux->attn_layer_idx) * blocked_layer_bytes,
+            aux->blocked_v +
+                static_cast<std::size_t>(aux->attn_layer_idx) * blocked_layer_bytes,
+            aux->gate_data, aux->out_data, 1, aux->d_in_pos,
+            aux->heads, aux->kv_heads,
+            aux->head_dim, stream,
+            aux->blocked_splitk ? static_cast<std::uint32_t>(aux->sequence_length) : 0U,
+            aux->blocked_splitk ? aux->splitk_qtile : nullptr,
+            aux->blocked_splitk ? 8 * detail::DecodeAttentionScratchElements(
+                                     aux->heads, aux->head_dim) *
+                                 sizeof(float)
+                           : 0);
+      } else if (aux->use_split_k_decode) {
+        LaunchAttention(
+            aux->q_data, aux->k_data,
+            aux->v_data, aux->gate_data,
+            aux->kv_cache, OffsetIfPresent(aux->kv_cache, aux->total_k),
+            aux->kv_f16,
+            OffsetIfPresent(
+                static_cast<std::uint16_t*>(aux->kv_f16), aux->total_k),
+            aux->out_data, aux->attn_layer_idx, a.start_pos, aux->max_context,
+            aux->heads, aux->kv_heads,
+            aux->head_dim, stream, aux->splitk_data,
+            aux->fused_qknorm_rope_kv);
+      } else {
+        LaunchAttention(
+            aux->q_data, aux->k_data,
+            aux->v_data, aux->gate_data,
+            aux->kv_cache, OffsetIfPresent(aux->kv_cache, aux->total_k),
+            aux->kv_f16,
+            OffsetIfPresent(
+                static_cast<std::uint16_t*>(aux->kv_f16), aux->total_k),
+            aux->out_data, aux->attn_layer_idx, aux->d_in_pos,
+            aux->max_context, aux->heads,
+            aux->kv_heads, aux->head_dim, stream,
+            aux->fused_qknorm_rope_kv);
+      }
+
+    return true;
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "qwen_blocked_splitk";
+  }
+};
 
 void ExecuteDecodeStep(QwenGpuArena& arena,
                        const models::QwenModelWeights& weights,
@@ -178,53 +268,26 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
             arena.stream);
       }
 
-      // Softmax Attention + Gating
-      if (policy.UsesBlockedAttentionKv()) {
-        // Blocked direct-read (fused dequant, 1/sqrt(d) scale, no F16
-        // staging) plus the SiLU gate; single-split, so no merge pass.
-        // Split-K stays on the F16 path only.
-        const std::size_t blocked_layer_bytes = arena.BlockedKvLayerBytes();
-        ReadQwenBlockedAttention(
-            attention_scratch.q.data(),
-            arena.d_attention_kv_blocked_k +
-                static_cast<std::size_t>(attn_layer_idx) * blocked_layer_bytes,
-            arena.d_attention_kv_blocked_v +
-                static_cast<std::size_t>(attn_layer_idx) * blocked_layer_bytes,
-            ssm_scratch.gate.data(), ssm_scratch.out.data(), 1, d_in_pos,
-            config.num_attention_heads, config.num_key_value_heads,
-            config.head_dim, arena.stream,
-            blocked_splitk ? static_cast<std::uint32_t>(sequence_length) : 0U,
-            blocked_splitk ? arena.d_split_k_qtile : nullptr,
-            blocked_splitk ? 8 * detail::DecodeAttentionScratchElements(
-                                     config.num_attention_heads, config.head_dim) *
-                                 sizeof(float)
-                           : 0);
-      } else if (use_split_k_decode) {
-        LaunchAttention(
+      {
+        const QwenDecodeAux aux{
             attention_scratch.q.data(), attention_scratch.k.data(),
             attention_scratch.v.data(), ssm_scratch.gate.data(),
-            arena.d_kv_cache, OffsetIfPresent(arena.d_kv_cache, total_k),
-            arena.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena.d_attention_kv_f16), total_k),
-            ssm_scratch.out.data(), attn_layer_idx, pos, arena.GetMaxContext(),
-            config.num_attention_heads, config.num_key_value_heads,
-            config.head_dim, arena.stream, attention_scratch.split_k.data(),
-            fused_qknorm_rope_kv);
-      } else {
-        LaunchAttention(
-            attention_scratch.q.data(), attention_scratch.k.data(),
-            attention_scratch.v.data(), ssm_scratch.gate.data(),
-            arena.d_kv_cache, OffsetIfPresent(arena.d_kv_cache, total_k),
-            arena.d_attention_kv_f16,
-            OffsetIfPresent(
-                static_cast<std::uint16_t*>(arena.d_attention_kv_f16), total_k),
-            ssm_scratch.out.data(), attn_layer_idx, d_in_pos,
-            arena.GetMaxContext(), config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim, arena.stream,
-            fused_qknorm_rope_kv);
+            ssm_scratch.out.data(), attention_scratch.split_k.data(),
+            arena.d_kv_cache,
+            static_cast<std::uint16_t*>(arena.d_attention_kv_f16),
+            arena.d_attention_kv_blocked_k, arena.d_attention_kv_blocked_v,
+            arena.d_split_k_qtile, d_in_pos, total_k, attn_layer_idx,
+            arena.GetMaxContext(), arena.BlockedKvLayerBytes(),
+            sequence_length, config.num_attention_heads,
+            config.num_key_value_heads, config.head_dim,
+            policy.UsesBlockedAttentionKv(), blocked_splitk,
+            use_split_k_decode, fused_qknorm_rope_kv};
+        (void)::mbufo::models::qwen::DecodeKernel().Decode(
+            {aux.q_data, aux.k_data, aux.v_data, nullptr, aux.out_data, 1, pos,
+             pos + 1, config.num_attention_heads, config.num_key_value_heads,
+             config.head_dim, 0, 1.0F, arena.stream, aux.splitk_data, 0,
+             &aux});
       }
-
       // Output projection, routed through the quant_gemm module (HIP
       // backend). Same kernel, same args, same arena slices (d_ssm_out in,
       // d_attn_out out); behavior-identical to the former inline `LaunchGEMV`.
@@ -326,4 +389,10 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
 }
 
 }  // namespace mbufo::hip
+
+const ::mbufo::core::compute::flash_sink::IFlashDecodeKernel&
+::mbufo::models::qwen::DecodeKernel() {
+  static const ::mbufo::hip::QwenFlashDecodeKernel kInstance;
+  return kInstance;
+}
 #endif  // defined(ENGINE_ENABLE_HIP)

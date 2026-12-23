@@ -1154,8 +1154,7 @@ public:
   // decode + prefill chunk (DecodeBatchWithPrefillChunk, lanes then chunk).
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
-    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-qwen"};
-    return kKernel;
+    return mbufo::models::qwen::DecodeKernel();
   }
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
