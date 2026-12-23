@@ -1244,7 +1244,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     // inference_backend.cpp. Note: Qwen3.8-27B (QwenGpuModel) supports DFlash2
     // only and rejects MTP.
     std::vector<std::string> supported_spec;
-    if (is_qwen38_flash_next || is_gemma4_26b || is_tiel_coder) {
+    if (is_qwen38_flash_next || is_gemma4_26b || is_tiel_coder ||
+        id_lower.find("gemma-4-12b") != std::string::npos) {
       supported_spec.push_back("mtp");
     } else if (is_qwen38_27b || is_glimmer) {
       supported_spec.push_back("dflash2");
@@ -1314,7 +1315,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     // the loader), and LFM3-VL. Prefer BF16 (matching mbufo.service).
     const bool arch_supports_mmproj = is_qwen38_flash_next || is_qwen38_27b ||
                                       is_qwen35_35b_or_ornith || is_inkling ||
-                                      is_qwen35_dense || is_lfm3_vl || is_gemma4_26b || fam_lower == "gemma4";
+                                      is_qwen35_dense || is_lfm3_vl || is_gemma4_26b ||
+                                      id_lower.find("gemma-4") != std::string::npos;
     std::vector<std::pair<int, std::string>> mm_cands;
     if (arch_supports_mmproj) {
       for (const auto& cf : files) {
