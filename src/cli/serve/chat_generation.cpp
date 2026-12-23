@@ -3240,18 +3240,20 @@ ParsedGeneration ParseStructuredGeneration(
       return special;
   }
   ParsedGeneration parsed;
-  if (initial == TextGenerationBackend::InitialOutputState::kAuto) {
+  const auto env = DialectForMarkers(markers).GetReasoningEnvelope();
+  if (initial == TextGenerationBackend::InitialOutputState::kAuto &&
+      !env.opener.empty()) {
     const auto leading = raw.find_first_not_of(" \t\r\n");
     if (leading != std::string_view::npos &&
-        raw.substr(leading).starts_with(kThinkStart)) {
+        raw.substr(leading).starts_with(env.opener)) {
       raw.remove_prefix(leading);
       initial = TextGenerationBackend::InitialOutputState::kReasoning;
     }
   }
-  if (initial == TextGenerationBackend::InitialOutputState::kReasoning) {
-    if (raw.starts_with("<think>"))
-      raw.remove_prefix(7);
-    const auto end = raw.find("</think>");
+  if (initial == TextGenerationBackend::InitialOutputState::kReasoning &&
+      !env.opener.empty()) {
+    if (raw.starts_with(env.opener)) raw.remove_prefix(env.opener.size());
+    const auto end = raw.find(env.closer);
     quotes.Reset(raw);
     const auto call =
         !tools.empty() && choice != ChatRequest::ToolChoice::kNone
@@ -3269,7 +3271,7 @@ ParsedGeneration ParseStructuredGeneration(
       parsed.reasoning_content = std::string(raw.substr(0, end));
       if (end == std::string_view::npos)
         return parsed;
-      raw.remove_prefix(end + 8);
+      raw.remove_prefix(end + env.closer.size());
       raw = AfterReasoningSeparator(raw, markers);
     }
   }
