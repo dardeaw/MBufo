@@ -4642,7 +4642,9 @@
           if (m.session_count > 1) badges.push(`<span class="badge">${m.session_count} Sessions</span>`);
           if (m.kv_cache_quant) badges.push(`<span class="badge">KV: ${escHtml(m.kv_cache_quant)}</span>`);
           if (m.speculative && m.speculative !== 'off') badges.push(`<span class="badge">${escHtml(m.speculative.toUpperCase())}</span>`);
-          if (m.vision_model_path) badges.push('<span class="badge">VISION</span>');
+          if (m.vision_model_path || m.has_vision) badges.push('<span class="badge">VISION</span>');
+          if (m.has_audio) badges.push('<span class="badge">AUDIO</span>');
+          if ((!m.speculative || m.speculative === 'off') && (m.capabilities || []).includes('MTP')) badges.push('<span class="badge" title="MTP draft companion found beside the model (not active in this load)">MTP</span>');
           if (m.enable_yarn) badges.push('<span class="badge">YARN</span>');
           if (m.enable_disk_cache) badges.push('<span class="badge">DISK CACHE</span>');
         }

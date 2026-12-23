@@ -1033,7 +1033,7 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> dst,
 bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
                                  std::string* error_msg) {
   const auto& c = model_->weights_->config;
-  if (payload.size() != SnapshotPayloadBytes()) {
+  if (payload.size() < sizeof(SnapHeader)) {
     if (error_msg != nullptr)
       *error_msg = "lfm3 snapshot size mismatch";
     return false;
@@ -1043,9 +1043,31 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
   std::memcpy(&h, p, sizeof(h));
   p += sizeof(h);
   if (h.layers != c.num_layers || h.hidden != c.hidden_size ||
-      h.kvdim != c.num_kv_heads * c.head_dim || h.length > impl_->cap_tokens) {
+      h.kvdim != c.num_kv_heads * c.head_dim || h.length > impl_->cap_tokens ||
+      h.conv_keep != (c.conv_kernel > 0 ? c.conv_kernel - 1 : 0)) {
     if (error_msg != nullptr)
       *error_msg = "lfm3 snapshot header mismatch";
+    return false;
+  }
+  // Expected size derives from the PAYLOAD header (history holds exactly
+  // h.length tokens, KV rows h.length), never from destination session
+  // state: SnapshotPayloadBytes() reads impl_->length/history, which after
+  // an unrelated longer run makes every restore fail the size check.
+  std::size_t expected = sizeof(SnapHeader) +
+                         static_cast<std::size_t>(h.length) * sizeof(std::int32_t);
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (c.LayerHasKv(il)) {
+      expected += 2ull * h.length * c.num_kv_heads * c.head_dim *
+                  sizeof(std::uint16_t);
+    }
+    if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {
+      expected += static_cast<std::size_t>(c.conv_kernel - 1) * c.hidden_size *
+                  sizeof(float);
+    }
+  }
+  if (payload.size() != expected) {
+    if (error_msg != nullptr)
+      *error_msg = "lfm3 snapshot size mismatch";
     return false;
   }
   impl_->history.assign(reinterpret_cast<const std::int32_t*>(p),

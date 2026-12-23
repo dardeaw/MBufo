@@ -9,7 +9,11 @@
 // kv_defaults.hpp: keyed by GGUF architecture, guarded by companion_defaults_test.
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +50,78 @@ namespace detail {
   }
   std::sort(out.begin(), out.end());
   return out;
+}
+
+/// Minimal GGUF header scan: does the file carry a tensor named `wanted`?
+/// Reads only the header region (metadata + tensor table). Returns true when
+/// the file cannot be parsed (legacy/unknown layout: assume compatible)
+/// so small fixtures and future formats keep working.
+[[nodiscard]] inline bool GgufHasTensor(const std::filesystem::path& path,
+                                        std::string_view wanted) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return true;
+  std::vector<char> buf(16ull << 20);
+  in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+  const std::size_t n = static_cast<std::size_t>(in.gcount());
+  std::size_t off = 0;
+  auto need = [&](std::size_t k) { return off + k <= n && n > 0; };
+  auto u32 = [&]() -> std::uint32_t {
+    std::uint32_t v = 0;
+    if (need(4)) std::memcpy(&v, buf.data() + off, 4);
+    off += 4;
+    return v;
+  };
+  auto u64 = [&]() -> std::uint64_t {
+    std::uint64_t v = 0;
+    if (need(8)) std::memcpy(&v, buf.data() + off, 8);
+    off += 8;
+    return v;
+  };
+  auto str = [&]() -> std::string_view {
+    const std::uint64_t len = u64();
+    if (len > n || off + len > n) { off = n; return {}; }
+    std::string_view v(buf.data() + off, static_cast<std::size_t>(len));
+    off += static_cast<std::size_t>(len);
+    return v;
+  };
+  if (n < 8 || std::memcmp(buf.data(), "GGUF", 4) != 0) return true;
+  off = 4;
+  (void)u32();  // version
+  const std::uint64_t ntensors = u64();
+  const std::uint64_t nkv = u64();
+  const auto elem_size = [](std::uint32_t t) -> std::size_t {
+    switch (t) {
+      case 0: case 1: case 7: return 1;
+      case 2: case 3: return 2;
+      case 4: case 5: case 6: return 4;
+      case 10: case 11: case 12: return 8;
+      default: return 0;
+    }
+  };
+  std::function<void(std::uint32_t)> skip_value =
+      [&](std::uint32_t t) {
+        if (t == 8) { (void)str(); return; }
+        if (t == 9) {
+          const std::uint32_t et = u32();
+          const std::uint64_t cnt = u64();
+          for (std::uint64_t i = 0; i < cnt && off < n; ++i) skip_value(et);
+          return;
+        }
+        off += elem_size(t);
+      };
+  for (std::uint64_t i = 0; i < nkv && off < n; ++i) {
+    (void)str();
+    skip_value(u32());
+  }
+  for (std::uint64_t i = 0; i < ntensors && off < n; ++i) {
+    const std::string_view name = str();
+    if (name == wanted) return true;
+    const std::uint32_t ndims = u32();
+    for (std::uint32_t d = 0; d < ndims; ++d) (void)u64();
+    (void)u32();
+    (void)u64();
+  }
+  return off >= n;  // ran out of buffer mid-table: assume compatible
 }
 
 /// Prefer the file whose name contains `preferred` (lowercase), else the first.
@@ -87,6 +163,24 @@ namespace detail {
     auto mm = detail::GgufWithPrefix(dir, "mmproj");
     if (mm.empty()) mm = detail::GgufWithPrefix(dir.parent_path(), "mmproj");
     out.vision_model_path = detail::Pick(mm, "bf16");
+  } else if (arch == "gemma4") {
+    // Gemma 4 (E2B/E4B/12B/26B): the mmproj projector beside the model serves
+    // vision AND audio (gemma4ua); the MTP draft ships in an MTP/ subdir
+    // (or beside the model as mtp-*.gguf).
+    auto mm = detail::GgufWithPrefix(dir, "mmproj");
+    // Only encoder-free projectors (gemma4uv: v.patch_norm.* tensors) load
+    // in this engine; encoder-style mmprojs (gemma4v SigLIP tower, e.g.
+    // 26B) must not be auto-attached or the whole model load fails.
+    mm.erase(std::remove_if(mm.begin(), mm.end(),
+                            [](const std::filesystem::path& f) {
+                              return !detail::GgufHasTensor(f, "v.patch_norm.1.weight");
+                            }),
+             mm.end());
+    out.vision_model_path = detail::Pick(mm, "bf16");
+    auto mtp = detail::GgufWithPrefix(dir / "MTP", "mtp-");
+    if (mtp.empty()) mtp = detail::GgufWithPrefix(dir, "mtp-");
+    out.draft_model_path = detail::Pick(mtp, "");
+    if (!out.draft_model_path.empty()) out.speculative = "mtp";
   }
   return out;
 }

@@ -304,6 +304,13 @@ std::unique_ptr<Gemma4Vision> Gemma4Vision::Load(
     std::string* error) {
   auto reader = core::GgufReader::OpenFile(mmproj_path, error);
   if (!reader) return nullptr;
+  if (reader->FindTensor("v.patch_norm.1.weight") == nullptr) {
+    if (error)
+      *error = "mmproj is an encoder-style projector (SigLIP tower, e.g. "
+               "Gemma4 26B gemma4v); only encoder-free gemma4uv projectors "
+               "are supported";
+    return nullptr;
+  }
   auto self = std::unique_ptr<Gemma4Vision>(new Gemma4Vision());
   self->hidden_ = hidden_size;
   self->impl_ = std::make_unique<Impl>();

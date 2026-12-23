@@ -100,6 +100,10 @@ struct GgufCatalogFacts {
   std::string rope_scaling_type;
   double rope_scaling_factor{0.0};
   std::uint64_t rope_scaling_original_context{0};
+  // clip (mmproj) facts: audio projector present (mm.a.*) and encoder-free
+  // projector (v.patch_norm.*) that the gemma4 engine can actually load.
+  bool mmproj_has_audio_encoder{false};
+  bool mmproj_encoder_free{false};
 };
 
 GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
@@ -155,6 +159,12 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
   }
   facts.npu_capable =
       (a == "embedding_gemma2" || a == "bert" || qwen3_encoder);
+  if (a == "clip") {
+    facts.mmproj_has_audio_encoder =
+        reader->FindTensor("mm.a.input_projection.weight") != nullptr;
+    facts.mmproj_encoder_free =
+        reader->FindTensor("v.patch_norm.1.weight") != nullptr;
+  }
   return facts;
 }
 
@@ -509,7 +519,8 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
                                                  std::string_view family,
                                                  std::string_view path,
                                                  bool has_mmproj,
-                                                 std::string_view spec_kind) {
+                                                 std::string_view spec_kind,
+                                                 bool mmproj_has_audio = false) {
   ModelCapabilityProfile prof;
   const std::string hay =
       ToLowerAscii(std::string(id_or_name) + " " + std::string(family) + " " +
@@ -556,7 +567,8 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
     prof.has_vision = true;
     prof.badges.push_back("VISION");
   }
-  if ((is_gemma4 && has_mmproj) || hay.find("audio") != std::string::npos ||
+  if ((is_gemma4 && has_mmproj && mmproj_has_audio) ||
+      hay.find("audio") != std::string::npos ||
       hay.find("omni") != std::string::npos ||
       hay.find("asr") != std::string::npos ||
       hay.find("whisper") != std::string::npos) {
@@ -734,14 +746,27 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
     row["supports_images"] = info.supports_images;
     row["speculative"] = info.speculative;
     {
-      const std::string spec_s =
+      std::string spec_s =
           (!info.config.speculative.empty() && info.config.speculative != "off")
               ? info.config.speculative
               : (info.speculative ? std::string("mtp") : std::string{});
+      if (spec_s.empty() && !info.path.empty()) {
+        // Capability (not active state): a companion draft sitting beside
+        // the model earns the speculative badge on the loaded card even
+        // when this load did not enable it. Active state stays in
+        // row["speculative"] from the registry info.
+        const auto comp = CompanionDefaultsFor(
+            ReadGgufCatalogFacts(info.path).architecture, info.path);
+        spec_s = comp.speculative;
+      }
+      const bool loaded_mm_audio =
+          !info.config.vision_model_path.empty() &&
+          ReadGgufCatalogFacts(info.config.vision_model_path)
+              .mmproj_has_audio_encoder;
       const auto prof = ClassifyModelCapabilities(
           info.id, "", info.path,
           info.supports_images || !info.config.vision_model_path.empty(),
-          spec_s);
+          spec_s, loaded_mm_audio);
       row["task"] = prof.task;
       row["has_vision"] = prof.has_vision;
       row["has_audio"] = prof.has_audio;
@@ -1319,8 +1344,15 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
                                       id_lower.find("gemma-4") != std::string::npos;
     std::vector<std::pair<int, std::string>> mm_cands;
     if (arch_supports_mmproj) {
+      const bool model_is_gemma4 =
+          id_lower.find("gemma-4") != std::string::npos;
       for (const auto& cf : files) {
         if (cf.role != GgufRole::kMmproj)
+          continue;
+        // The gemma4 engine loads only encoder-free (gemma4uv) projectors;
+        // encoder-style towers (26B gemma4v SigLIP) are not compatible.
+        if (model_is_gemma4 &&
+            !ReadGgufCatalogFacts(cf.path.string()).mmproj_encoder_free)
           continue;
         if (!family_matches(cf.family))
           continue;
@@ -1356,8 +1388,12 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["id"] = derived_id;
     item["id_suggestion"] = derived_id;
     item["name"] = f.path.filename().string();
+    const bool mm_has_audio =
+        !sug_mm.empty() &&
+        ReadGgufCatalogFacts(sug_mm).mmproj_has_audio_encoder;
     const auto prof = ClassifyModelCapabilities(derived_id, f.family, full_path,
-                                                supports_mmproj, sug_spec);
+                                                supports_mmproj, sug_spec,
+                                                mm_has_audio);
     const GgufCatalogFacts facts = ReadGgufCatalogFacts(full_path);
     item["task"] = prof.task;
     item["has_vision"] = prof.has_vision;

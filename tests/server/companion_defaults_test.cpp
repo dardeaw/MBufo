@@ -73,6 +73,22 @@ int main() {
   Expect(fs::path(d.vision_model_path).filename() == "mmproj-BF16.gguf",
          "nemochonk mmproj one level up, BF16 preferred");
 
+  // Gemma 4: mmproj beside the model, MTP draft in an MTP/ subdir.
+  Touch(root / "gemma" / "gemma-4-12b-it-Q4_K_M.gguf");
+  const fs::path gemma = root / "gemma" / "gemma-4-12b-it-Q4_K_M.gguf";
+  Expect(CompanionDefaultsFor("gemma4", gemma).speculative.empty(),
+         "gemma4 without an MTP file -> off");
+  Expect(CompanionDefaultsFor("gemma4", gemma).vision_model_path.empty(),
+         "gemma4 without an mmproj file -> no vision");
+  Touch(root / "gemma" / "mmproj-F16.gguf");
+  Touch(root / "gemma" / "MTP" / "mtp-gemma-4-12b-it.gguf");
+  d = CompanionDefaultsFor("gemma4", gemma);
+  Expect(d.speculative == "mtp", "gemma4 MTP/ subdir draft -> mtp");
+  Expect(fs::path(d.draft_model_path).filename() == "mtp-gemma-4-12b-it.gguf",
+         "gemma4 draft is the MTP file");
+  Expect(fs::path(d.vision_model_path).filename() == "mmproj-F16.gguf",
+         "gemma4 mmproj beside the model (vision+audio)");
+
   fs::remove_all(root);
   if (failures == 0) std::cout << "companion_defaults_test: ok\n";
   return failures == 0 ? 0 : 1;
