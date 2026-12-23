@@ -2234,12 +2234,21 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto asst = literal("<|start|>assistant");
     grammar->rules_[loop_head].push_back({asst, reply});
     const auto commentary_text = text_until_strict("<|end|>", loop_head);
-    const auto final_text = text_until_strict("<|return|>", after);
+    // Models close final messages with <|end|> in practice; the
+    // strict span must accept it as a terminator or generation spirals
+    // into separator repetition past the intended end.
+    // After <|end|> the turn is only complete once <|return|> follows:
+    // transitioning straight to the accept rule would leave the sampler
+    // in a completed state where every token is reachable again (the
+    // empty stack survives Advance), letting the model free-run into
+    // repetition loops of new-message cycles past its intended end.
+    const auto after_end_return = text_until_strict("<|return|>", after);
+    const auto final_text_end = text_until_strict("<|end|>", after_end_return);
     const auto commentary_msg = literal("<|channel|>commentary<|message|>");
     const auto final_msg = literal("<|channel|>final<|message|>");
     const auto tool_head = literal("<|channel|>commentary to=functions.");
     if (!required)
-      grammar->rules_[reply].push_back({final_msg, final_text});
+      grammar->rules_[reply].push_back({final_msg, final_text_end});
     grammar->rules_[reply].push_back({commentary_msg, commentary_text});
     grammar->rules_[reply].push_back({tool_head, calls});
     // Analysis span stays lenient (stop allowed mid-thought): a
@@ -2252,7 +2261,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     grammar->rules_.push_back({});
     grammar->rules_[first].push_back({analysis_open, analysis_text});
     if (!required)
-      grammar->rules_[first].push_back({final_msg, final_text});
+      grammar->rules_[first].push_back({final_msg, final_text_end});
     grammar->rules_[first].push_back({commentary_msg, commentary_text});
     grammar->rules_[first].push_back({tool_head, calls});
     prose = first;

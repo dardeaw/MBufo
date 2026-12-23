@@ -2337,7 +2337,15 @@ ParsedGeneration ParseHarmonyGeneration(
         }
       }
     } else if (header.starts_with("final")) {
-      parsed.text += std::string(Trim(body));
+      // The model occasionally echoes the constrain token into final
+      // text after tool-call history; it is framing, never content.
+      std::string cleaned(body);
+      for (std::string_view tok : {"<|constrain|>"}) {
+        std::size_t at = 0;
+        while ((at = cleaned.find(tok, at)) != std::string::npos)
+          cleaned.erase(at, tok.size());
+      }
+      parsed.text += std::string(Trim(cleaned));
     }
     cursor = body_end;
     for (std::string_view term : {kEnd, kCall, kRet}) {

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -244,19 +245,31 @@ std::string GptOssRenderPrompt(const ChatRequest& request) {
       continue;
     }
     if (message.role == tokenization::ChatRole::kAssistant) {
-      out += "<|start|>assistant";
+      // Render each channel as its own native harmony message, exactly
+      // as the model generated it: analysis ends <|end|>, tool calls end
+      // <|call|> (no trailing <|end|>), final answers end <|return|>.
+      // Concatenating channels into one assistant block (the previous
+      // form) corrupts multi-turn state and degenerates into repetition
+      // loops after the first tool result.
+      bool emitted = false;
       if (!message.thought.empty()) {
-        out += "<|channel|>analysis<|message|>" + message.thought;
+        out += "<|start|>assistant<|channel|>analysis<|message|>" +
+               message.thought + "<|end|>";
+        emitted = true;
       }
       for (const auto& call : message.tool_calls) {
-        out += "<|channel|>commentary to=functions." + call.name +
-               "<|constrain|>json<|message|>" + GptOssArgsJson(call.arguments) +
-               "<|call|>";
+        out += "<|start|>assistant<|channel|>commentary to=functions." +
+               call.name + "<|constrain|>json<|message|>" +
+               GptOssArgsJson(call.arguments) + "<|call|>";
+        emitted = true;
       }
       if (!message.content.empty()) {
-        out += "<|channel|>final<|message|>" + message.content;
+        out += "<|start|>assistant<|channel|>final<|message|>" +
+               message.content + "<|return|>";
+        emitted = true;
       }
-      out += "<|end|>";
+      if (!emitted)
+        out += "<|start|>assistant<|end|>";
       continue;
     }
     out += "<|start|>user<|message|>" + message.content + "<|end|>";
@@ -276,7 +289,11 @@ public:
   }
 
   void SetCancellationCheck(const CancellationCheck&) override {}
-  void Invalidate() noexcept override { position_ = 0; }
+  void Invalidate() noexcept override {
+    position_ = 0;
+    harmony_channel_ = 0;
+    harmony_after_channel_ = false;
+  }
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
       const noexcept override {
     return {};
@@ -286,9 +303,26 @@ public:
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
 
+  // Harmony channel tracking for generation: 0=none, 1=analysis,
+  // 2=final, 3=commentary. Updated per selected token in SelectNext.
+  [[nodiscard]] int harmony_channel() const noexcept {
+    return harmony_channel_;
+  }
+  void set_harmony_channel(int channel) noexcept {
+    harmony_channel_ = channel;
+  }
+  [[nodiscard]] bool harmony_after_channel() const noexcept {
+    return harmony_after_channel_;
+  }
+  void set_harmony_after_channel(bool after) noexcept {
+    harmony_after_channel_ = after;
+  }
+
 private:
   std::unique_ptr<GptOssSession> session_;
   std::size_t position_{0};
+  int harmony_channel_{0};
+  bool harmony_after_channel_{false};
 };
 
 class GptOssTextRunnerSnapshot final : public TextRunnerSnapshot {
@@ -513,6 +547,10 @@ public:
         turn_stops_.push_back(static_cast<std::int32_t>(*id));
       }
     }
+    if (const auto id = model_->tokenizer().FindSpecialToken("<|end|>"))
+      end_token_id_ = static_cast<std::int32_t>(*id);
+    if (const auto id = model_->tokenizer().FindSpecialToken("<|channel|>"))
+      channel_token_id_ = static_cast<std::int32_t>(*id);
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
@@ -654,6 +692,23 @@ public:
     // prompt is complete) on top of the retained rows, so the pieces never
     // depend on the scheduler's budget slicing and a restored snapshot is
     // continued instead of recomputed.
+    if (offset == 0) {
+      gptoss.set_harmony_channel(0);
+      gptoss.set_harmony_after_channel(false);
+    } else if (gptoss.session().Length() > 0) {
+      // Continuation from a restored snapshot is not bit-identical to a
+      // cold Sync for this engine: incremental forwards after a restore
+      // diverge from fresh prefill (KV rows differ from layer 2 onward
+      // despite identical restored prefix rows), observed as repetition
+      // loops after tool calls. Roll back to 0 and recompute the prompt
+      // until the divergence cause is isolated.
+      std::string rollback_error;
+      if (!gptoss.session().RollbackTo(0, &rollback_error))
+        throw std::runtime_error("GPT-OSS KV rollback failed: " +
+                                 rollback_error);
+      gptoss.set_harmony_channel(0);
+      gptoss.set_harmony_after_channel(false);
+    }
     const std::size_t computed_from =
         offset == 0 ? 0 : gptoss.session().Length();
     const std::size_t computed_to =
@@ -692,6 +747,43 @@ public:
           .piece = {},
           .logprobs = std::move(logprobs),
       };
+    }
+    // The model closes final messages with <|end|> in practice (not
+    // only <|return|>). Inside a final channel that token ends the
+    // turn; treating it as ordinary text lets generation free-run
+    // into new-message repetition loops past the intended end.
+    if (gptoss.stop_at_eos() && token == end_token_id_ &&
+        gptoss.harmony_channel() == 2) {
+      return {
+          .stop = true,
+          .token = static_cast<TextRunnerToken>(token),
+          .piece = {},
+          .logprobs = std::move(logprobs),
+      };
+    }
+    // A new channel opening inside the final channel means the model
+    // is spiraling into new-message repetition instead of ending the
+    // turn (final is the terminal channel). Stop there.
+    if (gptoss.stop_at_eos() && token == channel_token_id_ &&
+        gptoss.harmony_channel() == 2) {
+      return {
+          .stop = true,
+          .token = static_cast<TextRunnerToken>(token),
+          .piece = {},
+          .logprobs = std::move(logprobs),
+      };
+    }
+    if (token == channel_token_id_) {
+      gptoss.set_harmony_after_channel(true);
+    } else if (gptoss.harmony_after_channel()) {
+      const std::string piece = DecodeToken(token);
+      gptoss.set_harmony_channel(piece == "analysis"   ? 1
+                                 : piece == "final"    ? 2
+                                 : piece == "commentary" ? 3
+                                                         : 0);
+      gptoss.set_harmony_after_channel(false);
+    } else if (token == end_token_id_) {
+      gptoss.set_harmony_channel(0);
     }
     return {
         .stop = false,
@@ -765,6 +857,8 @@ public:
       throw std::invalid_argument(
           "GPT-OSS snapshot does not belong to this model");
     auto& restored = RequireGptOssState(state);
+    restored.set_harmony_channel(0);
+    restored.set_harmony_after_channel(false);
     std::string error;
     if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
       restored.set_position(0);
@@ -777,6 +871,8 @@ private:
   std::shared_ptr<GptOssModel> model_;
   std::uint32_t max_context_{0};
   std::vector<std::int32_t> turn_stops_;
+  std::int32_t end_token_id_{-1};
+  std::int32_t channel_token_id_{-1};
 };
 
 // ---------------------------------------------------------------------------

@@ -1595,6 +1595,18 @@ std::span<const float> Session::Logits() const noexcept {
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
 
+
+
+bool Session::RollbackTo(std::size_t length, std::string* error_msg) {
+  if (length > impl_->length) {
+    if (error_msg != nullptr)
+      *error_msg = "gptoss rollback target exceeds computed length";
+    return false;
+  }
+  impl_->length = static_cast<std::uint32_t>(length);
+  return true;
+}
+
 bool Session::Extend(std::span<const std::int32_t> prompt, std::size_t offset, std::string* error_msg) {
   if (offset == 0) return Sync(prompt, error_msg);
   if (prompt.size() > model_->options_.max_context) {

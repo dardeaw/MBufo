@@ -157,6 +157,12 @@ class Session final {
   [[nodiscard]] static std::size_t MixedChunkEnd(std::size_t offset);
   [[nodiscard]] std::span<const float> Logits() const noexcept;
   [[nodiscard]] std::uint32_t Length() const noexcept;
+  /// Drop computed rows after `length` (they are overwritten by the next
+  /// Forward). The pool restores a snapshot longer than the common
+  /// prefix with the next prompt; without rollback the stale rows of the
+  /// previous generation's divergent continuation stay live and corrupt
+  /// the reused prefix (observed as repetition loops after tool calls).
+  bool RollbackTo(std::size_t length, std::string* error_msg = nullptr);
   [[nodiscard]] std::int32_t SampleGreedy();
 
   /// Forwards prompt[offset, prompt.size()) on top of the retained prefix (`offset` must equal Length(), or be 0 for a
