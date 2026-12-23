@@ -10,6 +10,18 @@ Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
 
 ### Bug fixes
 
+- **Shared agent tool-call layer hardening**: unified parser dispatch
+  (`TryParseSpecialGeneration`/`SelectToolDialect`) across constrained and
+  unconstrained paths so a dialect cannot be wired into only one of them;
+  added the `kHarmony` grammar format with the native commentary-channel
+  instruction (the generic `<tool_call>` instruction made GPT-OSS stop
+  after analysis with no call when many tools were listed); harmony calls
+  naming undeclared tools are now rejected; tools-only requests on
+  runners without a constraint vocabulary (Laguna, LFM3) degrade to
+  parser-extracted native calls instead of failing with HTTP 400
+  (declared `response_format` stays strict); LFM3 declares its native
+  Qwen-style XML call format; Laguna renders prior assistant tool calls
+  into multi-turn history.
 - **GPT-OSS tool calls leaked as raw harmony markup**: the structured
   generation path never dispatched to the harmony parser, so commentary
   tool calls reached clients as plain text instead of structured

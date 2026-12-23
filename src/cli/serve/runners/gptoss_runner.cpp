@@ -146,17 +146,14 @@ std::string GptOssCurrentDate() {
   return out;
 }
 
-// Compact JSON tool listing for the developer message. The exact call schema
-// stays enforced by the kJson grammar; this block tells the model which
-// functions exist and what they take.
+// Compact JSON tool listing for the developer message. The call form is
+// the model's native harmony envelope (commentary channel addressed to
+// functions.<name>, JSON arguments only); telling the model to emit a
+// <tool_call> JSON envelope instead makes it stop after analysis without
+// emitting any call when many tools are listed.
 std::string GptOssToolDefs(std::span<const tokenization::ChatTool> tools) {
   std::string out =
-      "# Tools\n\nWhen you need a tool, output ONLY the call on its own "
-      "line, with arguments as a JSON object:\n"
-      "<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}"
-      "</tool_call>\n"
-      "Example: <tool_call>{\"name\": \"get_weather\", \"arguments\": "
-      "{\"location\": \"Paris\"}}</tool_call>\n"
+      "# Tools\n\nWhen you need a tool, send a message on the commentary channel addressed to that function (recipient functions.<tool_name>), constrained to JSON containing only the arguments object, and end the message with the call token. You must call the tool now; do not merely describe it.\n"
       "Available functions:\n";
   for (const auto& tool : tools) {
     out += "- " + tool.name + ": " + tool.description + "\n  Parameters: ";
@@ -497,7 +494,7 @@ public:
     RefuseMixedBatch("gptoss has no merged multi-token decode");
   }
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
-    return sampling::JsonConstraint::ToolFormat::kJson;
+    return sampling::JsonConstraint::ToolFormat::kHarmony;
   }
 
   GptOssTextRunner(std::shared_ptr<GptOssModel> model,

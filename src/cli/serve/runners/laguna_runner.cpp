@@ -117,6 +117,9 @@ std::string LagunaRenderPrompt(const ChatRequest& request) {
             "\n\n### Tools\n\n"
             "You may call functions to assist with the user query.\n"
             "All available function signatures are listed below:\n"
+            "To call a function, respond with "
+            "<tool_call>{\"name\": \"tool_name\", \"arguments\": "
+            "{...}}</tool_call> using only that function's arguments.\n"
             "<available_tools>\n";
         for (const auto& tool : tools) {
           if (!tool.definition_json.empty()) {
@@ -141,7 +144,24 @@ std::string LagunaRenderPrompt(const ChatRequest& request) {
       } else {
         out += "</think>";
       }
-      out += msg.content + "</assistant>\n";
+      out += msg.content;
+      for (const auto& call : msg.tool_calls) {
+        json::Value args = json::Value::object();
+        for (const auto& arg : call.arguments) {
+          if (arg.is_string) {
+            args[arg.name] = arg.value;
+          } else {
+            try {
+              args[arg.name] = json::parse(arg.value);
+            } catch (const std::exception&) {
+              args[arg.name] = arg.value;
+            }
+          }
+        }
+        out += "<tool_call>{\"name\":" + json::Value(call.name).dump() +
+               ",\"arguments\":" + args.dump() + "}</tool_call>";
+      }
+      out += "</assistant>\n";
     } else if (msg.role == tokenization::ChatRole::kTool) {
       out += "<tool_response>" + msg.content + "</tool_response>\n";
     }
@@ -389,12 +409,12 @@ public:
   }
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override {
-    // Structured output is not advertised for this runner: the scheduler
-    // eagerly calls PrepareConstraintVocabulary() at load time, and building
-    // the vocabulary decodes every token through Model::Decode (full
-    // tokenizer path), which stalls the load for tens of minutes. Returning
-    // null keeps the default "unsupported" contract.
-    return nullptr;
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        model_->VocabSize(), [this](std::uint32_t id) {
+          const auto& tokenizer = model_->tokenizer();
+          return sampling::ConstraintVocabulary::Piece{
+              tokenizer.DecodeTokenCopy(id), model_->IsStopToken(id)};
+        });
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return model_->VocabSize();

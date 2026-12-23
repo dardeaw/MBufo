@@ -50,6 +50,19 @@ const IChatDialect& JsonDialectInstance() noexcept {
   return kInstance;
 }
 
+DialectMarkers HarmonyDialect::Markers() const noexcept {
+  return {
+      .openers = kJsonOpeners,
+      .closers = kJsonClosers,
+      .reasoning_envelope = {},
+  };
+}
+
+const IChatDialect& HarmonyDialectInstance() noexcept {
+  static const HarmonyDialect kInstance;
+  return kInstance;
+}
+
 // Mirrors openai_chat.cpp's former LlamaToolSyntax::kCallOpen + kLlamaClosers.
 constexpr std::string_view kLlamaCallOpen = "{\"name\":";
 constexpr std::array<std::string_view, 1> kLlamaOpeners{"{\"name\""};

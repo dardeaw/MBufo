@@ -1781,7 +1781,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   // Gemma and ATEM constrain only the call envelope (see WithTools);
   // per-tool argument grammars are unused, so any valid grammar object
   // suffices.
-  if (format == ToolFormat::kInkling || format == ToolFormat::kMistral)
+  if (format == ToolFormat::kInkling || format == ToolFormat::kMistral ||
+      format == ToolFormat::kHarmony)
     format = ToolFormat::kJson;
   if (format == ToolFormat::kGemma || format == ToolFormat::kAtem) {
     auto object = Object();
@@ -1877,7 +1878,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
     ToolFormat format) {
   if (format == ToolFormat::kJson || format == ToolFormat::kInkling ||
       format == ToolFormat::kMistral || format == ToolFormat::kGemma ||
-      format == ToolFormat::kAtem)
+      format == ToolFormat::kAtem || format == ToolFormat::kHarmony)
     return Object();
   static const auto qwen = [] {
     const auto schema = json::Value::object();
@@ -2012,7 +2013,9 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   };
   // Mistral calls are free text the parser reads; a required call falls back
   // to the JSON envelope grammar.
-  if (format == ToolFormat::kMistral)
+  const bool harmony = format == ToolFormat::kHarmony && !answer;
+  if (format == ToolFormat::kMistral ||
+      (format == ToolFormat::kHarmony && !harmony))
     format = ToolFormat::kJson;
   const bool deepseek = format == ToolFormat::kDeepSeek;
   const bool gemma = format == ToolFormat::kGemma;
@@ -2020,9 +2023,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   const bool inkling = format == ToolFormat::kInkling;
   const std::string_view marker =
       inkling ? "<|message_model|>"
+      : harmony ? "<|channel|>commentary to=functions."
       : (gemma || atem) ? (gemma ? "<|tool_call" : "<atem:function_calls")
             : deepseek ? "<｜DSML｜tool_calls" : "<tool_call";
   const auto end = literal(format == ToolFormat::kJson ? "}</tool_call>"
+                            : harmony ? "<|call|>"
                             : inkling ? "}<|end_message|>"
                             : (gemma || atem) ? (gemma ? "}<tool_call|>" : "</atem:function_calls>")
                             : deepseek ? "</｜DSML｜invoke>"
@@ -2067,6 +2072,37 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   auto text = [&](std::uint32_t target) {
     return text_until(marker, target);
   };
+  // Strict variant: no empty alternative in any state, so the sampler
+  // cannot accept (stop) mid-span. The harmony channel grammar uses it
+  // to require a completed message before the turn may end.
+  auto text_until_strict = [&](std::string_view mark, std::uint32_t target) {
+    check_capacity(mark.size(), mark.size() * 256, 0);
+    const auto base = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.resize(base + mark.size());
+    for (std::size_t prefix = 0; prefix < mark.size(); ++prefix) {
+      std::vector<std::bitset<256>> transitions(mark.size() + 1);
+      for (unsigned byte = 0; byte < 256; ++byte) {
+        std::string candidate(mark.substr(0, prefix));
+        candidate += static_cast<char>(byte);
+        auto matched = std::min(candidate.size(), mark.size());
+        while (matched && !candidate.ends_with(mark.substr(0, matched)))
+          --matched;
+        transitions[matched].set(byte);
+      }
+      for (std::size_t matched = 0; matched <= mark.size(); ++matched) {
+        if (transitions[matched].none())
+          continue;
+        const auto terminal = kTerminal | grammar->classes_.size();
+        grammar->classes_.push_back(transitions[matched]);
+        grammar->rules_[base + prefix].push_back(
+            {static_cast<std::uint32_t>(terminal),
+             matched == mark.size()
+                 ? target
+                 : base + static_cast<std::uint32_t>(matched)});
+      }
+    }
+    return base;
+  };
   // The prose automaton transitions on the envelope PREFIX; the entry
   // wrapper then consumes the closing '>' before the invoke/call body.
   // A deviating byte after the prefix (pythonic '(', fused parameter
@@ -2098,7 +2134,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
                    : open_calls;
   if (prose_prefix)
     grammar->rules_.push_back({});
-  const auto prose =
+  auto prose =
       plain_answer && !inkling ? text(prose_open) : UINT32_MAX;
   if (prose_prefix) {
     check_capacity(0, marker.size() + 1, 0);
@@ -2132,7 +2168,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   // echoed framing used to leak into content (#383, #438).
   const bool qwen = format == ToolFormat::kQwen;
   const bool ends_output =
-      deepseek || qwen || gemma || atem || inkling || !plain_answer;
+      deepseek || qwen || gemma || atem || inkling || harmony || !plain_answer;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
                            : text(UINT32_MAX);
@@ -2181,6 +2217,44 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
       grammar->rules_[tail].push_back({calls});
     after = tail;
   }
+  if (harmony && plain_answer) {
+    // Harmony channel grammar: analysis -> reply, where a reply is a
+    // final message, a commentary pre-tool message, or a commentary
+    // tool call. Strict spans remove the empty alternative, so the turn
+    // cannot stop between channels (the observed empty-stop failure);
+    // the model must complete a message to end the turn. The first
+    // reply has no <|start|>assistant head (the prompt supplies it);
+    // later replies go through loop_head.
+    const auto loop_head = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({});
+    const auto reply = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({});
+    const auto asst = literal("<|start|>assistant");
+    grammar->rules_[loop_head].push_back({asst, reply});
+    const auto commentary_text = text_until_strict("<|end|>", loop_head);
+    const auto final_text = text_until_strict("<|return|>", after);
+    const auto commentary_msg = literal("<|channel|>commentary<|message|>");
+    const auto final_msg = literal("<|channel|>final<|message|>");
+    const auto tool_head = literal("<|channel|>commentary to=functions.");
+    if (!required)
+      grammar->rules_[reply].push_back({final_msg, final_text});
+    grammar->rules_[reply].push_back({commentary_msg, commentary_text});
+    grammar->rules_[reply].push_back({tool_head, calls});
+    // Analysis span stays lenient (stop allowed mid-thought): a
+    // strict span loops to the token cap when the model rambles in
+    // analysis. Once <|end|> is consumed, loop_head has no empty
+    // escape, so the reply channels below remain mandatory.
+    const auto analysis_text = text_until("<|end|>", loop_head);
+    const auto analysis_open = literal("<|channel|>analysis<|message|>");
+    const auto first = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({});
+    grammar->rules_[first].push_back({analysis_open, analysis_text});
+    if (!required)
+      grammar->rules_[first].push_back({final_msg, final_text});
+    grammar->rules_[first].push_back({commentary_msg, commentary_text});
+    grammar->rules_[first].push_back({tool_head, calls});
+    prose = first;
+  }
   std::map<const JsonConstraint*, std::uint32_t> imported;
   if (answer)
     imported.emplace(answer.get(), answer->root_);
@@ -2226,6 +2300,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto begin = literal(
         format == ToolFormat::kJson
             ? "{\"name\":" + json::Value(name).dump() + ",\"arguments\":"
+        : harmony ? name + " <|constrain|>json<|message|>"
         : inkling
             ? name + "<|content_invoke_tool_json|>{\"name\":" + json::Value(name).dump() + ",\"args\":"
         : (gemma || atem)
@@ -2293,6 +2368,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   if (inkling)
     alternatives.push_back({literal("<|message_model|>"), calls});
   else if (plain_answer && !required)
+    alternatives.push_back({prose});
+  else if (harmony)
     alternatives.push_back({prose});
   else if (format == ToolFormat::kJson)
     alternatives.push_back({literal(marker), open_calls});

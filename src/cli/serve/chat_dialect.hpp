@@ -14,13 +14,41 @@
 // Json -> Llama -> Qwen -> DeepSeek -> Gemma4 -> ATEM -> Inkling.
 // Each step replaces one `if (format == ...)` branch with a dialect call.
 
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "src/core/json_constraint.hpp"
 
+namespace mbufo::tokenization {
+struct ChatTool;
+}
+
 namespace mbufo::server {
+
+namespace chat_internal {
+struct ParsedGeneration;
+struct ParsedToolCall;
+}  // namespace chat_internal
+
+// Everything a dialect parser needs beyond the generation text itself.
+// The shared dispatch (grammar organization, validation, salvage policy)
+// lives in chat_generation.cpp; dialects only declare their native form.
+struct ToolCallParseContext {
+  std::span<const tokenization::ChatTool> tools;
+  bool partial{false};
+  bool unfinished_reasoning_quote{false};
+  bool marker_in_quote{false};
+  std::span<const std::string_view> markers;
+  // Text starting at the first tool marker (DSML-family entry point).
+  std::string_view text_from_marker;
+  // ParseGeneration only records spans for the DSML envelope; other
+  // dialects historically received a null span sink there.
+  bool record_spans{false};
+};
 
 // Canonical opener/closer tables for one dialect's tool-call framing.
 struct DialectMarkers {
@@ -49,6 +77,28 @@ class IChatDialect {
   // dialect. The default compares against Markers().openers; dialects with
   // envelope-qualified openers (Qwen native header, DeepSeek separator)
   // override. Pure function, unit-testable, no parser state.
+  // Parse native-form tool calls out of generation text. PURE VIRTUAL on
+  // purpose: a new dialect cannot compile until its parser (including any
+  // salvage) is implemented and reachable through the shared dispatch in
+  // ParseGeneration / ParseStructuredGeneration. The model only has to
+  // emit the call; framing, spans, salvage policy and validation are
+  // organized by the shared layer around this hook.
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans) const = 0;
+
+  // Whole-generation formats (channel/message-model envelopes) override
+  // this hook; the default declines so marker-selected dialects never
+  // take the special path.
+  [[nodiscard]] virtual bool ParseSpecialGeneration(
+      std::string_view /*raw*/,
+      std::span<const tokenization::ChatTool> /*tools*/,
+      bool /*recognize_tools*/, bool /*required*/, bool /*enforce_required*/,
+      chat_internal::ParsedGeneration* /*out*/) const {
+    return false;
+  }
+
   [[nodiscard]] virtual bool OpensToolCall(std::string_view text,
                                            std::size_t pos) const noexcept {
     const auto openers = Markers().openers;
@@ -73,6 +123,11 @@ class IChatDialect {
 // unconstrained grammar prefix).
 class JsonDialect final : public IChatDialect {
  public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
   [[nodiscard]] DialectMarkers Markers() const noexcept override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
       const noexcept override {
@@ -82,10 +137,41 @@ class JsonDialect final : public IChatDialect {
 
 [[nodiscard]] const IChatDialect& JsonDialectInstance() noexcept;
 
+// GPT-OSS harmony: tool calls are commentary-channel messages addressed
+// to functions.<name> with a JSON arguments body. The channel envelope is
+// parsed by ParseHarmonyGeneration (see TryParseSpecialGeneration); the
+// marker set mirrors the JSON fallback because the grammar leaves harmony
+// text unconstrained.
+class HarmonyDialect final : public IChatDialect {
+ public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
+  [[nodiscard]] bool ParseSpecialGeneration(
+      std::string_view raw,
+      std::span<const tokenization::ChatTool> tools, bool recognize_tools,
+      bool required, bool enforce_required,
+      chat_internal::ParsedGeneration* out) const override;
+  [[nodiscard]] DialectMarkers Markers() const noexcept override;
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
+      const noexcept override {
+    return sampling::JsonConstraint::ToolFormat::kHarmony;
+  }
+};
+
+[[nodiscard]] const IChatDialect& HarmonyDialectInstance() noexcept;
+
 // Llama-3.1 custom tool calls (canonical template): the model emits a
 // bare JSON object {"name": "fn", "parameters": {...}} per call.
 class LlamaDialect final : public IChatDialect {
  public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
   [[nodiscard]] DialectMarkers Markers() const noexcept override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
       const noexcept override {
@@ -99,6 +185,11 @@ class LlamaDialect final : public IChatDialect {
 // header envelope for the implicit reasoning boundary.
 class QwenDialect final : public IChatDialect {
  public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
   [[nodiscard]] DialectMarkers Markers() const noexcept override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
       const noexcept override {
@@ -113,6 +204,11 @@ class QwenDialect final : public IChatDialect {
 // two-element native header envelope.
 class DeepSeekDialect final : public IChatDialect {
  public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
   [[nodiscard]] DialectMarkers Markers() const noexcept override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
       const noexcept override {
@@ -126,6 +222,11 @@ class DeepSeekDialect final : public IChatDialect {
 // No reasoning envelope: no thought tags means no implicit boundary.
 class GemmaDialect final : public IChatDialect {
  public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
   [[nodiscard]] DialectMarkers Markers() const noexcept override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
       const noexcept override {
@@ -139,6 +240,11 @@ class GemmaDialect final : public IChatDialect {
 // No closers, no reasoning envelope.
 class MistralDialect final : public IChatDialect {
  public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
   [[nodiscard]] DialectMarkers Markers() const noexcept override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
       const noexcept override {
@@ -152,6 +258,11 @@ class MistralDialect final : public IChatDialect {
 // No reasoning envelope.
 class AtemDialect final : public IChatDialect {
  public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
   [[nodiscard]] DialectMarkers Markers() const noexcept override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
       const noexcept override {
@@ -165,6 +276,16 @@ class AtemDialect final : public IChatDialect {
 // (structure guard steers at message ends), no reasoning envelope.
 class InklingDialect final : public IChatDialect {
  public:
+  virtual void ParseCalls(
+      std::string_view text, const ToolCallParseContext& ctx,
+      std::vector<chat_internal::ParsedToolCall>* out,
+      std::vector<std::pair<std::size_t, std::size_t>>* spans)
+      const override;
+  [[nodiscard]] bool ParseSpecialGeneration(
+      std::string_view raw,
+      std::span<const tokenization::ChatTool> tools, bool recognize_tools,
+      bool required, bool enforce_required,
+      chat_internal::ParsedGeneration* out) const override;
   [[nodiscard]] DialectMarkers Markers() const noexcept override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat GrammarFormat()
       const noexcept override {

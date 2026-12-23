@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <iomanip>
@@ -86,6 +87,8 @@ ToolMarkerSet ToolMarkers(
   // leaves text before <tool_call> unconstrained, where models still write
   // their native call syntax; keep recognizing every opener there.
   // (Phase 2: served by JsonDialect.)
+  if (*format == Format::kHarmony)
+    return HarmonyDialectInstance().Markers().openers;
   if (!format || *format == Format::kJson)
     return JsonDialectInstance().Markers().openers;
   // Match the canonical opener selected by JsonConstraint::WithTools. Other
@@ -2273,7 +2276,11 @@ ParsedGeneration ParseHarmonyGeneration(
         if (name_end != std::string_view::npos)
           name_view = name_view.substr(0, name_end);
         const auto args_json = TryParseJson(Trim(body));
-        if (!name_view.empty() && args_json && args_json->is_object()) {
+        const bool declared =
+            std::ranges::any_of(tools, [&](const tokenization::ChatTool& tool) {
+              return std::string_view(tool.name) == name_view;
+            });
+        if (declared && args_json && args_json->is_object()) {
           ParsedToolCall call;
           call.id = RandomId("call_");
           call.name = std::string(name_view);
@@ -2597,6 +2604,188 @@ void SalvageLlamaCalls(
   }
 }
 
+}  // namespace chat_internal
+
+namespace mbufo::server {
+
+// ---------------------------------------------------------------------------
+// Dialect parser implementations. Each dialect declares only its native
+// call form; ParseCalls is pure virtual in IChatDialect, so a new dialect
+// cannot compile until its parser (+ salvage) exists here. Both
+// ParseGeneration (unconstrained recovery) and ParseStructuredGeneration
+// (grammar-constrained) dispatch through SelectToolDialect -> ParseCalls,
+// so wiring a format into one path wires it into both.
+// ---------------------------------------------------------------------------
+void JsonDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) const {
+  // JSON fallback: no native counterpart; models write native syntax
+  // under the unconstrained prose grammar. The Qwen-envelope parser
+  // (JSON and XML function forms) is the shared recovery reader.
+  chat_internal::ParseQwenCalls(text, ctx.tools, out, spans, ctx.unfinished_reasoning_quote,
+                 ctx.partial);
+  if (out->empty() && !ctx.partial)
+    chat_internal::SalvageQwenCalls(text, ctx.tools, out, spans);
+}
+
+void QwenDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) const {
+  chat_internal::ParseQwenCalls(text, ctx.tools, out, spans, ctx.unfinished_reasoning_quote,
+                 ctx.partial);
+  if (out->empty() && !ctx.partial)
+    chat_internal::SalvageQwenCalls(text, ctx.tools, out, spans);
+}
+
+void DeepSeekDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) const {
+  chat_internal::ParseDsmlCalls(ctx.text_from_marker.empty() ? text : ctx.text_from_marker,
+                 ctx.markers, ctx.tools, out, spans,
+                 ctx.partial && !ctx.unfinished_reasoning_quote &&
+                     !ctx.marker_in_quote);
+}
+
+void GemmaDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) const {
+  chat_internal::ParseGemmaCalls(text, ctx.tools, out, spans);
+}
+
+void AtemDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) const {
+  chat_internal::ParseAtemCalls(text, ctx.tools, out, spans);
+}
+
+void MistralDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) const {
+  chat_internal::ParseMistralCalls(text, ctx.tools, out, spans);
+  if (out->empty() && !ctx.partial)
+    chat_internal::SalvageMistralCalls(text, ctx.tools, out, spans);
+}
+
+void LlamaDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) const {
+  chat_internal::ParseLlamaCalls(text, ctx.tools, out, spans);
+  if (out->empty() && !ctx.partial)
+    chat_internal::SalvageLlamaCalls(text, ctx.tools, out, spans);
+}
+
+// Harmony/Inkling are whole-generation envelopes: ParseCalls exists to
+// satisfy the interface (and as a fallback if ever reached outside the
+// special path); the special hook below is the real entry point.
+void HarmonyDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* /*spans*/) const {
+  auto parsed = chat_internal::ParseHarmonyGeneration(
+      text, ctx.tools,
+      ctx.tools.empty() ? ChatRequest::ToolChoice::kNone
+                        : ChatRequest::ToolChoice::kAuto,
+      false);
+  out->insert(out->end(), std::make_move_iterator(parsed.tool_calls.begin()),
+              std::make_move_iterator(parsed.tool_calls.end()));
+}
+
+bool HarmonyDialect::ParseSpecialGeneration(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    bool recognize_tools, bool required, bool enforce_required,
+    chat_internal::ParsedGeneration* out) const {
+  *out = chat_internal::ParseHarmonyGeneration(
+      raw, tools,
+      recognize_tools
+          ? (required ? ChatRequest::ToolChoice::kRequired
+                      : ChatRequest::ToolChoice::kAuto)
+          : ChatRequest::ToolChoice::kNone,
+      enforce_required);
+  return true;
+}
+
+void InklingDialect::ParseCalls(
+    std::string_view text, const ToolCallParseContext& ctx,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* /*spans*/) const {
+  auto parsed = chat_internal::ParseInklingGeneration(
+      text, ctx.tools,
+      ctx.tools.empty() ? ChatRequest::ToolChoice::kNone
+                        : ChatRequest::ToolChoice::kAuto,
+      false);
+  out->insert(out->end(), std::make_move_iterator(parsed.tool_calls.begin()),
+              std::make_move_iterator(parsed.tool_calls.end()));
+}
+
+bool InklingDialect::ParseSpecialGeneration(
+    std::string_view raw, std::span<const tokenization::ChatTool> tools,
+    bool recognize_tools, bool required, bool enforce_required,
+    chat_internal::ParsedGeneration* out) const {
+  *out = chat_internal::ParseInklingGeneration(
+      raw, tools,
+      recognize_tools
+          ? (required ? ChatRequest::ToolChoice::kRequired
+                      : ChatRequest::ToolChoice::kAuto)
+          : ChatRequest::ToolChoice::kNone,
+      enforce_required);
+  return true;
+}
+
+}  // namespace mbufo::server
+
+namespace mbufo::server::chat_internal {
+
+// Marker-selected dialect for one call region. The DSML fallback differs
+// by path: unconstrained recovery parses the DSML envelope, while the
+// structured path already delegated non-Qwen envelopes to ParseGeneration
+// and reaches here only for the Qwen-envelope form.
+const IChatDialect& SelectToolDialect(ToolMarkerSet markers,
+                                      std::string_view text_from_tools,
+                                      bool structured) {
+  const auto single = markers.size() == 1 ? markers.front() : std::string_view{};
+  if (text_from_tools.starts_with(kQwenCallPrefix))
+    return QwenDialectInstance();
+  if (single == kGemmaCallPrefix &&
+      text_from_tools.starts_with(kGemmaCallPrefix))
+    return GemmaDialectInstance();
+  if (single == AtemToolSyntax::kCallsPrefix &&
+      text_from_tools.starts_with(AtemToolSyntax::kCallsPrefix))
+    return AtemDialectInstance();
+  if (single == kMistralCallPrefix &&
+      text_from_tools.starts_with(kMistralCallPrefix))
+    return MistralDialectInstance();
+  if (single == kLlamaCallPrefix &&
+      text_from_tools.starts_with(kLlamaCallPrefix))
+    return LlamaDialectInstance();
+  return structured ? QwenDialectInstance() : DeepSeekDialectInstance();
+}
+
+bool TryParseSpecialGeneration(std::string_view raw,
+                               std::span<const tokenization::ChatTool> tools,
+                               ChatRequest::ToolChoice choice,
+                               bool enforce_required, ToolMarkerSet markers,
+                               ParsedGeneration* out) {
+  const IChatDialect* dialect = nullptr;
+  if (markers.size() == 1 && markers.front() == "<|message_model|>")
+    dialect = &InklingDialectInstance();
+  else if (raw.find("<|channel|>") != std::string_view::npos)
+    dialect = &HarmonyDialectInstance();
+  if (dialect == nullptr)
+    return false;
+  const bool recognize_tools =
+      !tools.empty() && choice != ChatRequest::ToolChoice::kNone;
+  return dialect->ParseSpecialGeneration(
+      raw, tools, recognize_tools,
+      choice == ChatRequest::ToolChoice::kRequired, enforce_required, out);
+}
+
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -2604,11 +2793,11 @@ ParsedGeneration ParseGeneration(
     ChatRequest::ToolChoice choice, bool enforce_required,
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial) {
-  if (markers.size() == 1 && markers.front() == "<|message_model|>") {
-    return ParseInklingGeneration(raw, tools, choice, enforce_required);
-  }
-  if (raw.find("<|channel|>") != std::string_view::npos) {
-    return ParseHarmonyGeneration(raw, tools, choice, enforce_required);
+  {
+    ParsedGeneration special;
+    if (TryParseSpecialGeneration(raw, tools, choice, enforce_required, markers,
+                                  &special))
+      return special;
   }
   quotes.Reset(raw);
   ParsedGeneration parsed;
@@ -2710,38 +2899,20 @@ ParsedGeneration ParseGeneration(
     // The outer envelope selects the format, as in llama.cpp's model parsers.
     // Scanning both dialects would turn a literal call inside an argument into
     // an additional API invocation.
-    if (text_from_tools.starts_with(kQwenCallPrefix)) {
-      ParseQwenCalls(parsed.text, tools, &parsed.tool_calls, nullptr,
-                     unfinished_reasoning_quote, partial);
-      if (parsed.tool_calls.empty() && !partial)
-        SalvageQwenCalls(parsed.text, tools, &parsed.tool_calls);
+    {
+      ToolCallParseContext ctx;
+      ctx.tools = tools;
+      ctx.partial = partial;
+      ctx.unfinished_reasoning_quote = unfinished_reasoning_quote;
+      ctx.marker_in_quote = quotes.UnclosedAt(marker);
+      ctx.markers = markers;
+      ctx.text_from_marker = text_from_tools;
+      const IChatDialect& dialect =
+          SelectToolDialect(markers, text_from_tools, false);
+      ctx.record_spans = &dialect == &DeepSeekDialectInstance();
+      dialect.ParseCalls(parsed.text, ctx, &parsed.tool_calls,
+                         ctx.record_spans ? &spans : nullptr);
     }
-    else if (markers.size() == 1 &&
-             markers.front() == kGemmaCallPrefix &&
-             text_from_tools.starts_with(kGemmaCallPrefix))
-      ParseGemmaCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
-    else if (markers.size() == 1 &&
-             markers.front() == AtemToolSyntax::kCallsPrefix &&
-             text_from_tools.starts_with(AtemToolSyntax::kCallsPrefix))
-      ParseAtemCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
-    else if (markers.size() == 1 &&
-             markers.front() == kMistralCallPrefix &&
-             text_from_tools.starts_with(kMistralCallPrefix)) {
-      ParseMistralCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
-      if (parsed.tool_calls.empty() && !partial)
-        SalvageMistralCalls(parsed.text, tools, &parsed.tool_calls);
-    }
-    else if (markers.size() == 1 &&
-             markers.front() == kLlamaCallPrefix &&
-             text_from_tools.starts_with(kLlamaCallPrefix)) {
-      ParseLlamaCalls(parsed.text, tools, &parsed.tool_calls, nullptr);
-      if (parsed.tool_calls.empty() && !partial)
-        SalvageLlamaCalls(parsed.text, tools, &parsed.tool_calls);
-    }
-    else
-      ParseDsmlCalls(
-          text_from_tools, markers, tools, &parsed.tool_calls, &spans,
-          partial && !unfinished_reasoning_quote && !quotes.UnclosedAt(marker));
     std::erase_if(parsed.tool_calls, [&](const auto& call) {
       return std::ranges::none_of(
           tools, [&](const auto& tool) { return tool.name == call.name; });
@@ -2817,11 +2988,11 @@ ParsedGeneration ParseStructuredGeneration(
     ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial) {
-  if (markers.size() == 1 && markers.front() == "<|message_model|>") {
-    return ParseInklingGeneration(raw, tools, choice, enforce_required);
-  }
-  if (raw.find("<|channel|>") != std::string_view::npos) {
-    return ParseHarmonyGeneration(raw, tools, choice, enforce_required);
+  {
+    ParsedGeneration special;
+    if (TryParseSpecialGeneration(raw, tools, choice, enforce_required, markers,
+                                  &special))
+      return special;
   }
   ParsedGeneration parsed;
   if (initial == TextGenerationBackend::InitialOutputState::kAuto) {
@@ -2886,40 +3057,17 @@ ParsedGeneration ParseStructuredGeneration(
        ToolMarkerPrefix(content, markers))) {
     ParsedGeneration call;
     std::vector<std::pair<std::size_t, std::size_t>> spans;
-    const bool gemma =
-        markers.size() == 1 && markers.front() == kGemmaCallPrefix;
-    const bool atem =
-        markers.size() == 1 && markers.front() == AtemToolSyntax::kCallsPrefix;
-    const bool llama =
-        markers.size() == 1 && markers.front() == kLlamaCallPrefix;
-    const bool mistral = markers.size() == 1 &&
-                         markers.front() == kMistralCallPrefix;
-    if (mistral) {
-      ParseMistralCalls(content, tools, &call.tool_calls,
-                        tool_only ? &spans : nullptr);
-      if (call.tool_calls.empty() && !partial)
-        SalvageMistralCalls(content, tools, &call.tool_calls,
-                            tool_only ? &spans : nullptr);
-    }
-    else if (gemma)
-      ParseGemmaCalls(content, tools, &call.tool_calls,
+    const std::string_view dialect_text =
+        tool_only ? content.substr(marker) : content;
+    {
+      ToolCallParseContext ctx;
+      ctx.tools = tools;
+      ctx.partial = partial;
+      ctx.markers = markers;
+      ctx.text_from_marker = content;
+      SelectToolDialect(markers, dialect_text, true)
+          .ParseCalls(content, ctx, &call.tool_calls,
                       tool_only ? &spans : nullptr);
-    else if (atem)
-      ParseAtemCalls(content, tools, &call.tool_calls,
-                     tool_only ? &spans : nullptr);
-    else if (llama) {
-      ParseLlamaCalls(content, tools, &call.tool_calls,
-                      tool_only ? &spans : nullptr);
-      if (call.tool_calls.empty() && !partial)
-        SalvageLlamaCalls(content, tools, &call.tool_calls,
-                          tool_only ? &spans : nullptr);
-    }
-    else {
-      ParseQwenCalls(content, tools, &call.tool_calls,
-                     tool_only ? &spans : nullptr, false, partial);
-      if (call.tool_calls.empty() && !partial)
-        SalvageQwenCalls(content, tools, &call.tool_calls,
-                         tool_only ? &spans : nullptr);
     }
     if (tool_only) {
       std::size_t cursor = 0;

@@ -110,6 +110,10 @@ std::string Lfm3RenderPrompt(const ChatRequest& request) {
     }
     if (!system_prompt.empty()) system_prompt += "\n\n";
     system_prompt += "<tools>\n" + lines + "\n</tools>";
+    system_prompt +=
+        "\n\nTo call a tool, respond with "
+        "<tool_call>\n<function=tool_name>\n<parameter=argument_name>"
+        "value</parameter>\n</function>\n</tool_call>";
   }
 
   std::string out;
@@ -319,6 +323,22 @@ class Lfm3TextRunner final : public HipTextModelRunner,
 
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return model_->VocabSize();
+  }
+
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        model_->VocabSize(), [this](std::uint32_t id) {
+          const auto& tokenizer = model_->tokenizer();
+          return sampling::ConstraintVocabulary::Piece{
+              tokenizer.DecodeTokenCopy(id), model_->IsStopToken(id)};
+        });
+  }
+
+  // Native calls use the <tool_call><function=name><parameter=k> envelope
+  // (see Lfm3RenderToolCalls), i.e. the Qwen dialect's XML form.
+  sampling::JsonConstraint::ToolFormat ToolFormat() const override {
+    return sampling::JsonConstraint::ToolFormat::kQwen;
   }
 
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
