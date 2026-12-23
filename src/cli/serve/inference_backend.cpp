@@ -2668,7 +2668,9 @@ InferenceBackend::start_complete(
           .return_progress = return_progress,
       });
   return std::make_shared<Impl::ScheduledGenerationRequest>(
-      state, std::move(scheduled_request));
+      state, std::move(scheduled_request),
+      TextGenerationBackend::InitialOutputState::kContent,
+      state->scheduler->runner().ToolFormat());
 #else
   return TextGenerationBackend::start_complete(
       prompt, max_tokens, sampling_config, is_cancelled, stream_output,

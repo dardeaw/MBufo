@@ -1200,9 +1200,21 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     comp_initial,
                     [&](std::string_view piece, bool is_reasoning) {
                       if (is_reasoning) return true;  // dropped: legacy API
+                      // Raw prompts can make the model open further
+                      // reasoning envelopes mid-completion; the legacy
+                      // surface drops those markers too.
+                      std::string clean(piece);
+                      for (const std::string_view mark :
+                           {comp_env.opener, comp_env.closer}) {
+                        if (mark.empty()) continue;
+                        std::size_t at = 0;
+                        while ((at = clean.find(mark, at)) !=
+                               std::string::npos)
+                          clean.erase(at, mark.size());
+                      }
                       const json::Value* lp =
                           pending_lp ? &*pending_lp : nullptr;
-                      const bool ok = write_chunk(piece, {}, nullptr,
+                      const bool ok = write_chunk(clean, {}, nullptr,
                                                   nullptr, nullptr, lp);
                       pending_lp.reset();
                       return ok;
@@ -1316,9 +1328,20 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   {
     std::string completion_text = core::Utf8Decoder{}.Push(res.text, true);
     if (!comp_env.opener.empty()) {
-      auto parts = comp_dialect.SplitReasoning(completion_text,
-                                               comp_prompt_inside, {});
-      if (parts.found) completion_text = std::move(parts.content);
+      bool inside = comp_prompt_inside;
+      for (int iter = 0; iter < 8; ++iter) {
+        auto parts =
+            comp_dialect.SplitReasoning(completion_text, inside, {});
+        if (!parts.found) break;
+        completion_text = std::move(parts.content);
+        inside = false;
+      }
+      for (const std::string_view mark : {comp_env.opener, comp_env.closer}) {
+        if (mark.empty()) continue;
+        std::size_t at = 0;
+        while ((at = completion_text.find(mark, at)) != std::string::npos)
+          completion_text.erase(at, mark.size());
+      }
     }
     c["text"] = std::move(completion_text);
   }
