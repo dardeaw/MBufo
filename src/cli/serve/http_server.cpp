@@ -3073,13 +3073,39 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
         resp.status = 200;
         resp.reason = "OK";
         resp.headers.emplace_back("Content-Type", "text/event-stream");
+        struct NpuVisionReasoningSseSink final
+            : public TextGenerationBackend::ITokenSink {
+          NpuVisionReasoningSseSink(const HttpResponse::BodyWriter& w,
+                                    std::string m)
+              : writer(w), model(std::move(m)) {}
+          const HttpResponse::BodyWriter& writer;
+          std::string model;
+          bool OnPiece(const TokenPiece& piece) override {
+            json::Value chunk = json::Value::object();
+            chunk["id"] = "chatcmpl-npu-vision";
+            chunk["object"] = "chat.completion.chunk";
+            chunk["created"] = static_cast<std::uint64_t>(Now());
+            chunk["model"] = model;
+            json::Value delta = json::Value::object();
+            delta["reasoning_content"] = std::string(piece.text);
+            json::Value ch = json::Value::object();
+            ch["index"] = 0;
+            ch["delta"] = std::move(delta);
+            json::Value choices = json::Value::array();
+            choices.push_back(std::move(ch));
+            chunk["choices"] = std::move(choices);
+            return writer("data: " + chunk.dump() + "\n\n");
+          }
+        };
         resp.streaming_body =
             [req_model, img_bytes = std::move(img_bytes), prompt, max_tok,
              now_s](const HttpResponse::BodyWriter& writer) {
               NpuVisionSseSink sink(writer, req_model);
+              NpuVisionReasoningSseSink reasoning_sink(writer, req_model);
               NpuVisionRequestOptions opt;
               opt.max_tokens = max_tok;
               opt.token_sink = &sink;
+              opt.reasoning_sink = &reasoning_sink;
               std::string used2, reply2, rerr2;
               std::size_t pt2 = 0, ct2 = 0;
               const bool ok = GlobalNpuVisionService().RunVisionChatWithOptions(
@@ -3102,8 +3128,12 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
             };
         return resp;
       }
-      if (!GlobalNpuVisionService().RunVisionChat(req_model, img_bytes, prompt, max_tok,
-                                                  &used, &reply, &p_tok, &c_tok, &rerr)) {
+      std::string reasoning_text;
+      NpuVisionRequestOptions chat_opt;
+      chat_opt.max_tokens = max_tok;
+      chat_opt.reasoning_text = &reasoning_text;
+      if (!GlobalNpuVisionService().RunVisionChatWithOptions(req_model, img_bytes, prompt, chat_opt,
+                                                  &used, &reply, &p_tok, &c_tok, nullptr, &rerr)) {
         return Err(500, "Internal Server Error", rerr.c_str(), "server_error", "vision_failed");
       }
       json::Value out = json::Value::object();
@@ -3114,6 +3144,8 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       json::Value msg_obj = json::Value::object();
       msg_obj["role"] = "assistant";
       msg_obj["content"] = std::move(reply);
+      if (!reasoning_text.empty())
+        msg_obj["reasoning_content"] = std::move(reasoning_text);
       json::Value ch = json::Value::object();
       ch["index"] = 0;
       ch["message"] = std::move(msg_obj);

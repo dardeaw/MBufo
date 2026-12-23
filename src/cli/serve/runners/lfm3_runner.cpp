@@ -472,8 +472,10 @@ class Lfm3TextRunner final : public HipTextModelRunner,
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
-      const ChatRequest&) const override {
-    return TextGenerationBackend::InitialOutputState::kContent;
+      const ChatRequest& request) const override {
+    return Lfm3EnableThinking(request)
+               ? TextGenerationBackend::InitialOutputState::kReasoning
+               : TextGenerationBackend::InitialOutputState::kContent;
   }
 
   [[nodiscard]] std::string Decode(

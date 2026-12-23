@@ -305,6 +305,8 @@ constexpr ReasoningEnvelope kNoEnvelope{};
 constexpr ReasoningEnvelope kThinkEnvelope{"<think>", "</think>"};
 constexpr ReasoningEnvelope kGemmaThoughtEnvelope{"<|channel>thought",
                                                   "<channel|>"};
+constexpr ReasoningEnvelope kInklingEnvelope{"<|content_thinking|>",
+                                            "<|end_message|>"};
 
 }  // namespace
 
@@ -318,14 +320,14 @@ constexpr ReasoningEnvelope kGemmaThoughtEnvelope{"<|channel>thought",
     return SplitWithEnvelope(text, initial_inside, tool_markers, Env); \
   }
 
-MBUFO_DIALECT_REASONING(JsonDialect, kNoEnvelope)
+MBUFO_DIALECT_REASONING(JsonDialect, kThinkEnvelope)  // Laguna (its only kJson user) emits <think>
 MBUFO_DIALECT_REASONING(LlamaDialect, kNoEnvelope)
 MBUFO_DIALECT_REASONING(QwenDialect, kThinkEnvelope)
 MBUFO_DIALECT_REASONING(DeepSeekDialect, kThinkEnvelope)
 MBUFO_DIALECT_REASONING(GemmaDialect, kGemmaThoughtEnvelope)
-MBUFO_DIALECT_REASONING(MistralDialect, kNoEnvelope)
-MBUFO_DIALECT_REASONING(AtemDialect, kNoEnvelope)
-MBUFO_DIALECT_REASONING(InklingDialect, kNoEnvelope)
+MBUFO_DIALECT_REASONING(MistralDialect, kThinkEnvelope)  // NemoChonk budget tags are <think>
+MBUFO_DIALECT_REASONING(AtemDialect, kThinkEnvelope)  // Glimmer 1.5 translates output to <think>
+MBUFO_DIALECT_REASONING(InklingDialect, kInklingEnvelope)
 
 #undef MBUFO_DIALECT_REASONING
 

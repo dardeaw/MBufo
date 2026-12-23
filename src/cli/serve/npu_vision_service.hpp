@@ -31,6 +31,10 @@ struct NpuVisionRequestOptions {
   /// Optional streaming sink: receives each generated piece as it is
   /// produced (before the full reply is assembled).
   TextGenerationBackend::ITokenSink* token_sink{nullptr};
+  /// Optional reasoning streaming sink (dialect envelope split).
+  TextGenerationBackend::ITokenSink* reasoning_sink{nullptr};
+  /// Optional out-param for the extracted reasoning text (non-streaming).
+  std::string* reasoning_text{nullptr};
   /// Optional OpenAI-style response_format object (`json_object` / `json_schema`).
   json::Value response_format{};
   /// Enable NPU image-prefix / full-prefix snapshot cache (default: true).

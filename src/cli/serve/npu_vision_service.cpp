@@ -1,5 +1,8 @@
 #include "src/cli/serve/npu_vision_service.hpp"
 
+#include "src/cli/serve/chat_dialect.hpp"
+#include "src/cli/serve/chat_streaming.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1804,11 +1807,51 @@ CompileResponseFormatConstraint(LoadedInstance& inst,
 namespace {
 // Adapts the LM's token-id sink to the serve-layer piece sink: decodes
 // one token at a time and forwards complete UTF-8 prefixes.
+// Forced dialect per NPU model kind: every kind declares its reasoning
+// envelope handling here; unknown kinds fail loudly instead of leaking
+// raw think markup into content. Qwen3.5/Qwen3-VL/LFM3-VL emit <think>
+// blocks (their prompts open the envelope); the rest declare none.
+const IChatDialect& DialectForNpuKind(ModelSpec::Kind kind) {
+  switch (kind) {
+    case ModelSpec::Kind::kQwen35:
+    case ModelSpec::Kind::kQwen3Vl:
+    case ModelSpec::Kind::kLfm3Vl:
+      return QwenDialectInstance();
+    case ModelSpec::Kind::kGotOcr:
+    case ModelSpec::Kind::kInternVl:
+    case ModelSpec::Kind::kSiglip:
+    case ModelSpec::Kind::kPpOcr:
+      return LlamaDialectInstance();  // declared: no reasoning envelope
+  }
+  throw std::logic_error("unhandled NPU model kind in DialectForNpuKind");
+}
+
 struct TokenPieceAdapter final : public eng::INpuTokenSink {
   template <typename DecodeFn>
   TokenPieceAdapter(DecodeFn&& decode_one,
                     TextGenerationBackend::ITokenSink* sink)
       : decode_one_(std::forward<DecodeFn>(decode_one)), sink_(sink) {}
+  // Route pieces through the dialect reasoning filter when the model
+  // declares an envelope; reasoning pieces go to reasoning_sink_ (or are
+  // discarded), content pieces to sink_.
+  void InitReasoningFilter(const IChatDialect& dialect, bool initial_inside,
+                           TextGenerationBackend::ITokenSink* reasoning_sink) {
+    const auto env = dialect.GetReasoningEnvelope();
+    if (env.opener.empty() || sink_ == nullptr) return;
+    reasoning_sink_ = reasoning_sink;
+    filter_ = std::make_unique<chat_internal::StreamingTextFilter>(
+        initial_inside ? TextGenerationBackend::InitialOutputState::kReasoning
+                       : TextGenerationBackend::InitialOutputState::kAuto,
+        [this](std::string_view piece, bool is_reasoning) {
+          if (is_reasoning) {
+            if (reasoning_sink_ == nullptr) return true;
+            return reasoning_sink_->OnPiece(TokenPiece(piece, nullptr));
+          }
+          return sink_->OnPiece(TokenPiece(piece, nullptr));
+        },
+        false, false, false, {}, {}, {}, env.opener, env.closer);
+  }
+
   bool OnToken(std::uint32_t id) override {
     pending_ += decode_one_(id);
     std::size_t cut = pending_.size();
@@ -1827,10 +1870,19 @@ struct TokenPieceAdapter final : public eng::INpuTokenSink {
     if (cut == 0) return true;
     std::string emit = pending_.substr(0, cut);
     pending_.erase(0, cut);
+    if (filter_ != nullptr) return filter_->Push(emit);
     return sink_->OnPiece(
         TokenPiece(std::string_view(emit), nullptr));
   }
   bool Flush() {
+    if (filter_ != nullptr) {
+      if (!pending_.empty()) {
+        std::string tail = std::move(pending_);
+        pending_.clear();
+        if (!filter_->Push(tail)) return false;
+      }
+      return filter_->Finish(false);
+    }
     if (pending_.empty()) return true;
     std::string tail = std::move(pending_);
     pending_.clear();
@@ -1840,6 +1892,8 @@ struct TokenPieceAdapter final : public eng::INpuTokenSink {
   std::function<std::string(std::uint32_t)> decode_one_;
   TextGenerationBackend::ITokenSink* sink_;
   std::string pending_;
+  std::unique_ptr<chat_internal::StreamingTextFilter> filter_;
+  TextGenerationBackend::ITokenSink* reasoning_sink_{nullptr};
 };
 }  // namespace
 
@@ -1896,6 +1950,12 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
                  : "Describe the image and transcribe any visible text.")
           : std::string(prompt);
   const bool force_direct_json = sc.constraint != nullptr;
+  const IChatDialect& reasoning_dialect = DialectForNpuKind(inst.spec.kind);
+  const bool reasoning_initial_inside =
+      !force_direct_json &&
+      (inst.spec.kind == ModelSpec::Kind::kQwen35 ||
+       inst.spec.kind == ModelSpec::Kind::kQwen3Vl ||
+       inst.spec.kind == ModelSpec::Kind::kLfm3Vl);
 
   if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
     pre_ids = inst.tokenizer.Encode(
@@ -2159,7 +2219,12 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
         return inst.tokenizer.Decode(one);
       },
       options.token_sink);
-  if (options.token_sink != nullptr) gen_opt.token_sink = &token_adapter;
+  if (options.token_sink != nullptr) {
+    token_adapter.InitReasoningFilter(reasoning_dialect,
+                                      reasoning_initial_inside,
+                                      options.reasoning_sink);
+    gen_opt.token_sink = &token_adapter;
+  }
   if (!inst.vlm_lm->DecodeFromHidden(last_hidden, cap_new, gen_opt, &gen_ids,
                                      &npu_ms, error)) {
     return false;
@@ -2193,6 +2258,15 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   }
 
   *reply_text = inst.tokenizer.Decode(gen_ids);
+  {
+    auto parts = reasoning_dialect.SplitReasoning(*reply_text,
+                                                  reasoning_initial_inside, {});
+    if (parts.found) {
+      if (options.reasoning_text != nullptr)
+        *options.reasoning_text = std::move(parts.reasoning);
+      *reply_text = std::move(parts.content);
+    }
+  }
   if (prompt_tokens != nullptr) *prompt_tokens = T;
   if (completion_tokens != nullptr) *completion_tokens = gen_ids.size();
   if (telemetry != nullptr) *telemetry = std::move(tel);
