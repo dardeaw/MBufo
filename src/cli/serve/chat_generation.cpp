@@ -2847,11 +2847,58 @@ void DeepSeekDialect::ParseCalls(
     SalvageDsmlCalls(text, ctx.tools, out, spans);
 }
 
+// Bare `call:name{...}<tool_call|>` recovery: the E4B q4_0 checkpoint
+// omits the `<|tool_call>` opener. Re-wrap the span and reuse the strict
+// parser; only declared names convert.
+void SalvageGemmaCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) {
+  constexpr std::string_view kOpen = "<|tool_call>";
+  constexpr std::string_view kClose = "<tool_call|>";
+  std::size_t cursor = 0;
+  while (true) {
+    const std::size_t call_pos = text.find("call:", cursor);
+    if (call_pos == std::string_view::npos)
+      break;
+    const std::size_t name_begin = call_pos + 5;
+    const std::size_t brace = text.find('{', name_begin);
+    if (brace == std::string_view::npos)
+      break;
+    const std::string_view name = text.substr(name_begin, brace - name_begin);
+    const bool declared =
+        std::ranges::any_of(tools, [&](const tokenization::ChatTool& tool) {
+          return std::string_view(tool.name) == name;
+        });
+    const std::size_t close_pos = text.find(kClose, brace);
+    if (close_pos == std::string_view::npos)
+      break;
+    const std::size_t end = close_pos + kClose.size();
+    if (declared) {
+      const std::string synthetic =
+          std::string(kOpen) +
+          std::string(text.substr(call_pos, end - call_pos));
+      std::vector<std::pair<std::size_t, std::size_t>> tmp_spans;
+      const std::size_t before = out->size();
+      chat_internal::ParseGemmaCalls(synthetic, tools, out,
+                                     spans ? &tmp_spans : nullptr);
+      if (out->size() > before && spans) {
+        for (const auto& [begin, finish] : tmp_spans)
+          spans->emplace_back(begin - kOpen.size() + call_pos,
+                              finish - kOpen.size() + call_pos);
+      }
+    }
+    cursor = end;
+  }
+}
+
 void GemmaDialect::ParseCalls(
     std::string_view text, const ToolCallParseContext& ctx,
     std::vector<chat_internal::ParsedToolCall>* out,
     std::vector<std::pair<std::size_t, std::size_t>>* spans) const {
   chat_internal::ParseGemmaCalls(text, ctx.tools, out, spans);
+  if (out->empty() && !ctx.partial)
+    SalvageGemmaCalls(text, ctx.tools, out, spans);
 }
 
 void AtemDialect::ParseCalls(
@@ -2964,6 +3011,9 @@ const IChatDialect& SelectToolDialect(ToolMarkerSet markers,
     return LlamaDialectInstance();
   if (text_from_tools.find("<｜DSML｜") != std::string_view::npos)
     return DeepSeekDialectInstance();
+  if (single == kGemmaCallPrefix &&
+      text_from_tools.find("call:") != std::string_view::npos)
+    return GemmaDialectInstance();
   return structured ? QwenDialectInstance() : DeepSeekDialectInstance();
 }
 
@@ -3090,6 +3140,13 @@ ParsedGeneration ParseGeneration(
 
   quotes.Reset(parsed.text);
   std::size_t marker = EarliestMarker(parsed.text, markers, quotes);
+  if (marker == std::string_view::npos && markers.size() == 1 &&
+      markers.front() == kGemmaCallPrefix) {
+    const std::size_t bare = parsed.text.find("call:");
+    if (bare != std::string_view::npos &&
+        parsed.text.find("<tool_call|>", bare) != std::string_view::npos)
+      marker = bare;
+  }
   if (marker == std::string_view::npos && markers.size() == 2 &&
       markers.front() ==
           models::deepseek_v4_flash::DeepSeekToolSyntax::
@@ -3256,6 +3313,13 @@ ParsedGeneration ParseStructuredGeneration(
   constexpr std::string_view tool_start =
       tokenization::QwenToolSyntax::kCallOpen;
   auto marker = tool_only ? EarliestMarker(content, markers, quotes) : 0;
+  if (tool_only && marker == std::string_view::npos && markers.size() == 1 &&
+      markers.front() == kGemmaCallPrefix) {
+    const std::size_t bare = content.find("call:");
+    if (bare != std::string_view::npos &&
+        content.find("<tool_call|>", bare) != std::string_view::npos)
+      marker = bare;
+  }
   if (tool_only && marker == std::string_view::npos && markers.size() == 2 &&
       markers.front() ==
           models::deepseek_v4_flash::DeepSeekToolSyntax::
