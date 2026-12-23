@@ -2078,6 +2078,15 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
 
 bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg) {
   auto& impl = *impl_;
+  // Diagnostic: a sticky async error from an earlier kernel surfaces here as a
+  // failing copy. Report the pending error (and its layer) instead of a bare
+  // "copy failed" so the corrupting op can be bisected.
+  const hipError_t pre_err = hipGetLastError();
+  const auto copy_err = [&]() {
+    const hipError_t e = hipGetLastError();
+    return e == hipSuccess ? std::string("no pending error")
+                           : std::string(hipGetErrorString(e));
+  };
   const auto& c = model_->weights_->config;
   SnapshotHeader h{};
   if (payload.size() < sizeof(h)) return SnapFail(error_msg, "gemma4 snapshot payload is truncated");
@@ -2093,9 +2102,12 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
                          static_cast<std::size_t>(c.hidden_size) * sizeof(float);
   if (payload.size() < expected) return SnapFail(error_msg, "gemma4 snapshot payload is truncated");
   const std::uint8_t* in = payload.data() + sizeof(h);
+  std::vector<SnapshotLayer> payload_layers;
+  payload_layers.reserve(mine.size());
   for (std::size_t i = 0; i < mine.size(); ++i) {
     SnapshotLayer l{};
     std::memcpy(&l, in + i * sizeof(l), sizeof(l));
+    payload_layers.push_back(l);
     if (l.layer != mine[i].layer || l.blocked != mine[i].blocked || l.row_bytes_k != mine[i].row_bytes_k ||
         l.row_bytes_v != mine[i].row_bytes_v)
       return SnapFail(error_msg, "gemma4 snapshot KV layout does not match this model or KV format");
@@ -2126,15 +2138,27 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   ResetKvOrigins(impl);
   impl.emb_override_dev = nullptr;
   impl.emb_override_positions.clear();
-  for (const auto& l : mine) {
+  for (const auto& l : payload_layers) {
     std::uint8_t* k = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_k[l.layer]);
     std::uint8_t* v = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_v[l.layer]);
     const std::size_t rows = static_cast<std::size_t>(h.length - l.origin);
     const std::size_t kb = rows * l.row_bytes_k;
     const std::size_t vb = rows * l.row_bytes_v;
-    if (hipMemcpy(k, in, kb, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "gemma4 restore K copy failed");
+    if (hipMemcpy(k, in, kb, hipMemcpyHostToDevice) != hipSuccess) {
+      const std::string m = "gemma4 restore K copy failed layer=" +
+                            std::to_string(l.layer) +
+                            " rows=" + std::to_string(rows) +
+                            " kb=" + std::to_string(kb) +
+                            " pre=" + (pre_err == hipSuccess ? std::string("ok") : std::string(hipGetErrorString(pre_err))) +
+                            " now=" + copy_err();
+      return SnapFail(error_msg, m.c_str());
+    }
     in += kb;
-    if (hipMemcpy(v, in, vb, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "gemma4 restore V copy failed");
+    if (hipMemcpy(v, in, vb, hipMemcpyHostToDevice) != hipSuccess) {
+      const std::string m = "gemma4 restore V copy failed layer=" +
+                            std::to_string(l.layer) + " now=" + copy_err();
+      return SnapFail(error_msg, m.c_str());
+    }
     in += vb;
     impl.kv_origin[l.layer] = l.origin;
   }
