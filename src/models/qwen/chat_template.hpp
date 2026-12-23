@@ -66,6 +66,12 @@ struct ChatMessage {
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
   };
   std::vector<ImagePart> images;
+  struct AudioPart {
+    /// Insert an audio block before this byte of content.
+    std::size_t offset{0};
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+  };
+  std::vector<AudioPart> audios;
 
   struct ToolArgument {
     std::string name;

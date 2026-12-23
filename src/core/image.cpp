@@ -577,4 +577,8 @@ std::vector<std::uint8_t> ReadImageUrl(std::string_view url,
   return bytes;
 }
 
+std::vector<std::uint8_t> DecodeBase64Data(std::string_view input) {
+  return DecodeBase64(input);
+}
+
 }  // namespace mbufo::core

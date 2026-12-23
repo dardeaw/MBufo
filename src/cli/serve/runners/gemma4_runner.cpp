@@ -435,14 +435,27 @@ std::string Gemma4RenderPrompt(
       i = next - 1;
     } else {
       std::string body_text = message.content;
-      if (!message.images.empty()) {
+      if (!message.images.empty() || !message.audios.empty()) {
+        struct MediaMark {
+          std::size_t offset;
+          const char* placeholder;
+        };
+        std::vector<MediaMark> marks;
+        for (const auto& part : message.images)
+          marks.push_back({part.offset, "<|image|>"});
+        for (const auto& part : message.audios)
+          marks.push_back({part.offset, "<|audio|>"});
+        std::stable_sort(marks.begin(), marks.end(),
+                         [](const MediaMark& a, const MediaMark& b) {
+                           return a.offset < b.offset;
+                         });
         std::string merged;
         std::size_t cursor = 0;
-        for (const auto& part : message.images) {
-          std::size_t off = std::min(part.offset, body_text.size());
+        for (const auto& mark : marks) {
+          std::size_t off = std::min(mark.offset, body_text.size());
           if (off < cursor) off = cursor;
           merged += body_text.substr(cursor, off - cursor);
-          merged += "<|image|>";
+          merged += mark.placeholder;
           cursor = off;
         }
         merged += body_text.substr(cursor);
@@ -686,6 +699,11 @@ public:
         throw std::runtime_error(
             "Gemma4 vocabulary has no <|image|> / <|image> / <image|>");
       image_soft_id_ = image_placeholder_id_;
+      audio_begin_id_ = find_token("<|audio>");
+      audio_end_id_ = find_token("<audio|>");
+      if (audio_begin_id_ < 0 || audio_end_id_ < 0)
+        throw std::runtime_error(
+            "Gemma4 vocabulary has no <|audio> / <audio|>");
     }
   }
 
@@ -800,17 +818,17 @@ public:
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
-    bool any_image = false;
+    bool any_media = false;
     for (const auto& m : request.messages)
-      if (!m.images.empty()) any_image = true;
-    if (!any_image) {
+      if (!m.images.empty() || !m.audios.empty()) any_media = true;
+    if (!any_media) {
       auto tokens = RenderAndTokenize(request);
       if (!tokens) return std::nullopt;
       return TextPreparedPrompt{std::move(*tokens), {}};
     }
     if (!model_->HasVision())
       throw std::invalid_argument(
-          "image input requires the vision projector (--mmproj mmproj-*.gguf)");
+          "image/audio input requires the mmproj projector (--mmproj mmproj-*.gguf)");
     const auto tools =
         request.tool_choice == ChatRequest::ToolChoice::kNone
             ? std::span<const tokenization::ChatTool>{}
@@ -818,27 +836,52 @@ public:
     const std::string prompt = Gemma4RenderPrompt(
         request.messages, tools, model_->EmptyThoughtGenerationPrompt());
     if (prompt.empty()) return std::nullopt;
-    // Encode images in part order; the rendered prompt carries one
-    // <|image|> placeholder per part, which expands to soft tokens here.
-    auto context = std::make_shared<Gemma4ImageContext>();
-    std::vector<std::size_t> soft_counts;
+    // Encode media in rendered order (per message: images and audios
+    // merged by content offset, matching Gemma4RenderPrompt).
+    struct MediaItem {
+      bool audio;
+      models::gemma4::EncodedVision enc;
+    };
+    std::vector<MediaItem> media;
     for (const auto& m : request.messages) {
-      for (const auto& part : m.images) {
-        if (!part.bytes)
-          throw std::invalid_argument("image part has no data");
-        const core::Image image = core::DecodeImage(*part.bytes);
+      std::size_t ii = 0, ai = 0;
+      while (ii < m.images.size() || ai < m.audios.size()) {
+        const bool take_image =
+            ai >= m.audios.size() ||
+            (ii < m.images.size() && m.images[ii].offset <= m.audios[ai].offset);
         std::string error;
-        auto encoded = model_->EncodeVision(image, &error);
-        if (!error.empty() || encoded.Tokens() == 0)
-          throw std::runtime_error("Gemma4 vision encode failed: " + error);
-        soft_counts.push_back(encoded.Tokens());
-        context->embeds.insert(context->embeds.end(), encoded.embeds.begin(),
-                               encoded.embeds.end());
+        if (take_image) {
+          const auto& part = m.images[ii++];
+          if (!part.bytes)
+            throw std::invalid_argument("image part has no data");
+          const core::Image image = core::DecodeImage(*part.bytes);
+          auto enc = model_->EncodeVision(image, &error);
+          if (!error.empty() || enc.Tokens() == 0)
+            throw std::runtime_error("Gemma4 vision encode failed: " + error);
+          media.push_back({false, std::move(enc)});
+        } else {
+          const auto& part = m.audios[ai++];
+          if (!part.bytes)
+            throw std::invalid_argument("audio part has no data");
+          const std::vector<float> samples =
+              models::gemma4::DecodeWavToMono16k(*part.bytes, &error);
+          if (!error.empty() || samples.empty())
+            throw std::runtime_error("Gemma4 audio decode failed: " + error);
+          auto enc = model_->EncodeAudio(samples, &error);
+          if (!error.empty() || enc.Tokens() == 0)
+            throw std::runtime_error("Gemma4 audio encode failed: " + error);
+          media.push_back({true, std::move(enc)});
+        }
       }
     }
-    constexpr std::string_view kPlaceholder = "<|image|>";
+    auto context = std::make_shared<Gemma4ImageContext>();
+    for (const auto& item : media)
+      context->embeds.insert(context->embeds.end(), item.enc.embeds.begin(),
+                             item.enc.embeds.end());
+    constexpr std::string_view kImageMark = "<|image|>";
+    constexpr std::string_view kAudioMark = "<|audio|>";
     std::vector<TextRunnerToken> tokens;
-    std::size_t image_index = 0;
+    std::size_t media_index = 0;
     std::size_t cursor = 0;
     auto append_segment = [&](std::string_view seg, bool bos) {
       tokenization::TokenizerOptions options;
@@ -852,27 +895,36 @@ public:
     };
     bool first = true;
     while (true) {
-      const std::size_t at = prompt.find(kPlaceholder, cursor);
-      append_segment(
-          std::string_view(prompt).substr(cursor, at == std::string_view::npos
-                                                      ? std::string_view::npos
-                                                      : at - cursor),
-          first);
+      const std::size_t at_img = prompt.find(kImageMark, cursor);
+      const std::size_t at_aud = prompt.find(kAudioMark, cursor);
+      const bool found_img = at_img != std::string_view::npos;
+      const bool found_aud = at_aud != std::string_view::npos;
+      if (!found_img && !found_aud) {
+        append_segment(std::string_view(prompt).substr(cursor), first);
+        break;
+      }
+      const bool take_img = found_img && (!found_aud || at_img < at_aud);
+      const std::size_t at = take_img ? at_img : at_aud;
+      append_segment(std::string_view(prompt).substr(cursor, at - cursor),
+                     first);
       first = false;
-      if (at == std::string_view::npos) break;
-      if (image_index >= soft_counts.size())
-        throw std::logic_error("Gemma4 image placeholders outnumber images");
-      const std::size_t count = soft_counts[image_index++];
-      tokens.push_back(static_cast<TextRunnerToken>(image_begin_id_));
-      for (std::size_t i = 0; i < count; ++i) {
+      if (media_index >= media.size())
+        throw std::logic_error("Gemma4 media placeholders outnumber inputs");
+      const MediaItem& item = media[media_index++];
+      if (item.audio == take_img)
+        throw std::logic_error("Gemma4 media placeholder kind mismatch");
+      tokens.push_back(static_cast<TextRunnerToken>(
+          item.audio ? audio_begin_id_ : image_begin_id_));
+      for (std::size_t i = 0; i < item.enc.Tokens(); ++i) {
         context->positions.push_back(static_cast<std::uint32_t>(tokens.size()));
         tokens.push_back(static_cast<TextRunnerToken>(image_soft_id_));
       }
-      tokens.push_back(static_cast<TextRunnerToken>(image_end_id_));
-      cursor = at + kPlaceholder.size();
+      tokens.push_back(static_cast<TextRunnerToken>(
+          item.audio ? audio_end_id_ : image_end_id_));
+      cursor = at + (take_img ? kImageMark.size() : kAudioMark.size());
     }
-    if (image_index != soft_counts.size())
-      throw std::logic_error("Gemma4 image placeholders do not match images");
+    if (media_index != media.size())
+      throw std::logic_error("Gemma4 media placeholders do not match inputs");
     return TextPreparedPrompt{std::move(tokens), std::move(context)};
   }
 
@@ -1152,6 +1204,8 @@ private:
   std::int32_t image_soft_id_{-1};
   std::int32_t image_begin_id_{-1};
   std::int32_t image_end_id_{-1};
+  std::int32_t audio_begin_id_{-1};
+  std::int32_t audio_end_id_{-1};
 };
 
 #endif  // ENGINE_ENABLE_HIP

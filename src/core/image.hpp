@@ -22,6 +22,9 @@ struct Image {
   std::vector<std::uint8_t> pixels;
 };
 
+/// Strict base64 decode (used for audio data payloads).
+[[nodiscard]] std::vector<std::uint8_t> DecodeBase64Data(std::string_view input);
+
 /// PNG, JPEG and WebP. Decoding checks dimensions before allocating pixels.
 [[nodiscard]] Image DecodeImage(std::span<const std::uint8_t> bytes);
 [[nodiscard]] std::vector<std::uint8_t> ReadImageFile(

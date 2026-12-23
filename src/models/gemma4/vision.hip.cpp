@@ -209,6 +209,8 @@ struct Gemma4Vision::Impl {
   float* norm3_b{nullptr};
   float* pos{nullptr};       // [2][1120][hidden]
   __half* mm_proj{nullptr};  // [hidden][hidden]
+  __half* mm_a_proj{nullptr};  // [hidden][640] audio projection
+  float* ones640{nullptr};
   float* ones{nullptr};      // RMSNorm gamma = 1
   // Scratch (grown on demand, guarded by mutex).
   float* patches{nullptr};
@@ -234,6 +236,8 @@ struct Gemma4Vision::Impl {
     free_all(norm3_b);
     free_all(pos);
     free_all(mm_proj);
+    free_all(mm_a_proj);
+    free_all(ones640);
     free_all(ones);
     free_all(patches);
     free_all(buf);
@@ -316,6 +320,7 @@ std::unique_ptr<Gemma4Vision> Gemma4Vision::Load(
   std::size_t pos_count = 0;
   ok &= UploadTensor<float>(*reader, "v.position_embd.weight", hidden_size, im.pos, &pos_count, error);
   ok &= UploadTensor<__half>(*reader, "mm.input_projection.weight", hidden_size, im.mm_proj, nullptr, error);
+  ok &= UploadTensor<__half>(*reader, "mm.a.input_projection.weight", 640, im.mm_a_proj, nullptr, error);
   if (!ok) return nullptr;
   if (pos_count != static_cast<std::size_t>(hidden_size) * 2240) {
     if (error) *error = "mmproj position embedding has unexpected size";
@@ -324,6 +329,18 @@ std::unique_ptr<Gemma4Vision> Gemma4Vision::Load(
   if (hipMalloc(&im.ones, hidden_size * sizeof(float)) != hipSuccess) {
     if (error) *error = "mmproj ones alloc failed";
     return nullptr;
+  }
+  if (hipMalloc(&im.ones640, 640 * sizeof(float)) != hipSuccess) {
+    if (error) *error = "mmproj ones640 alloc failed";
+    return nullptr;
+  }
+  {
+    std::vector<float> ones640(640, 1.0F);
+    if (hipMemcpy(im.ones640, ones640.data(), 640 * sizeof(float),
+                  hipMemcpyHostToDevice) != hipSuccess) {
+      if (error) *error = "mmproj ones640 upload failed";
+      return nullptr;
+    }
   }
   std::vector<float> ones(hidden_size, 1.0F);
   if (hipMemcpy(im.ones, ones.data(), hidden_size * sizeof(float),
@@ -409,6 +426,169 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
   }
   out.grid_w = gw;
   out.grid_h = gh;
+  return out;
+}
+
+
+EncodedVision Gemma4Vision::EncodeAudio(const std::vector<float>& samples16k,
+                                        std::string* error) const {
+  EncodedVision out;
+  std::lock_guard lock(impl_->mutex);
+  auto& im = *impl_;
+  constexpr std::uint32_t kFrame = 640;
+  if (samples16k.empty()) {
+    if (error) *error = "gemma4 audio has no samples";
+    return out;
+  }
+  const std::size_t frames = (samples16k.size() + kFrame - 1) / kFrame;
+  const std::uint32_t hidden = hidden_;
+  std::vector<float> frames_buf(frames * kFrame, 0.0F);
+  std::copy(samples16k.begin(), samples16k.end(), frames_buf.begin());
+  auto grow = [&](auto*& ptr, std::size_t& cap, std::size_t need) -> bool {
+    if (cap >= need) return true;
+    if (ptr) (void)hipFree(ptr);
+    ptr = nullptr;
+    cap = 0;
+    if (hipMalloc(&ptr, need * sizeof(*ptr)) != hipSuccess) return false;
+    cap = need;
+    return true;
+  };
+  if (!grow(im.patches, im.patches_cap, frames * kFrame) ||
+      !grow(im.buf, im.buf_cap, frames * hidden) ||
+      !grow(im.buf16, im.buf16_cap, frames * std::max<std::uint32_t>(hidden, kFrame))) {
+    if (error) *error = "gemma4 audio scratch alloc failed";
+    return out;
+  }
+  hipStream_t stream = 0;
+  if (hipMemcpyAsync(im.patches, frames_buf.data(),
+                     frames * kFrame * sizeof(float), hipMemcpyHostToDevice,
+                     stream) != hipSuccess) {
+    if (error) *error = "gemma4 audio upload failed";
+    return out;
+  }
+  const auto n32 = static_cast<std::uint32_t>(frames);
+  kernels::RmsNorm(im.patches, im.ones640, im.patches, n32, kFrame, kRmsEps,
+                   stream);
+  kernels::F32ToF16(im.patches, im.buf16, frames * kFrame, stream);
+  if (kernels::F16GemmStatus(im.mm_a_proj, im.buf16, im.buf, n32, hidden,
+                             kFrame, stream) != HIPBLAS_STATUS_SUCCESS) {
+    if (error) *error = "gemma4 audio projection GEMM failed";
+    return out;
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    if (error) *error = "gemma4 audio encode sync failed";
+    return out;
+  }
+  out.embeds.resize(frames * hidden);
+  if (hipMemcpy(out.embeds.data(), im.buf, frames * hidden * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    if (error) *error = "gemma4 audio embedding download failed";
+    out.embeds.clear();
+    return out;
+  }
+  out.grid_w = static_cast<std::uint32_t>(frames);
+  out.grid_h = 1;
+  return out;
+}
+
+std::vector<float> DecodeWavToMono16k(std::span<const std::uint8_t> bytes,
+                                      std::string* error) {
+  auto rd16 = [&](std::size_t o) -> std::uint16_t {
+    return static_cast<std::uint16_t>(bytes[o] | (bytes[o + 1] << 8));
+  };
+  auto rd32 = [&](std::size_t o) -> std::uint32_t {
+    return static_cast<std::uint32_t>(bytes[o]) |
+           (static_cast<std::uint32_t>(bytes[o + 1]) << 8) |
+           (static_cast<std::uint32_t>(bytes[o + 2]) << 16) |
+           (static_cast<std::uint32_t>(bytes[o + 3]) << 24);
+  };
+  auto fail = [&](const char* msg) {
+    if (error) *error = msg;
+    return std::vector<float>{};
+  };
+  if (bytes.size() < 44 || std::memcmp(bytes.data(), "RIFF", 4) != 0 ||
+      std::memcmp(bytes.data() + 8, "WAVE", 4) != 0)
+    return fail("audio data is not a WAV file");
+  std::uint16_t format = 0, channels = 0;
+  std::uint32_t sample_rate = 0;
+  std::uint16_t bits = 0;
+  const std::uint8_t* data = nullptr;
+  std::size_t data_len = 0;
+  for (std::size_t o = 12; o + 8 <= bytes.size();) {
+    const std::uint32_t chunk_len = rd32(o + 4);
+    if (std::memcmp(bytes.data() + o, "fmt ", 4) == 0 && chunk_len >= 16 &&
+        o + 8 + 16 <= bytes.size()) {
+      format = rd16(o + 8);
+      channels = rd16(o + 10);
+      sample_rate = rd32(o + 12);
+      bits = rd16(o + 22);
+    } else if (std::memcmp(bytes.data() + o, "data", 4) == 0) {
+      data = bytes.data() + o + 8;
+      data_len = std::min<std::size_t>(chunk_len, bytes.size() - o - 8);
+      break;
+    }
+    o += 8 + chunk_len + (chunk_len & 1u);
+  }
+  if (data == nullptr || channels == 0 || sample_rate == 0)
+    return fail("audio WAV is missing fmt/data chunks");
+  const std::size_t frame_bytes =
+      static_cast<std::size_t>(channels) * (bits / 8);
+  if (frame_bytes == 0 || data_len < frame_bytes)
+    return fail("audio WAV has no samples");
+  const std::size_t n_frames = data_len / frame_bytes;
+  std::vector<float> mono;
+  mono.reserve(n_frames);
+  for (std::size_t i = 0; i < n_frames; ++i) {
+    double acc = 0.0;
+    for (std::uint16_t c = 0; c < channels; ++c) {
+      const std::uint8_t* p = data + i * frame_bytes + c * (bits / 8);
+      double v = 0.0;
+      if (format == 1) {
+        if (bits == 16) {
+          v = static_cast<double>(static_cast<std::int16_t>(
+                  static_cast<std::uint16_t>(p[0] | (p[1] << 8)))) / 32768.0;
+        } else if (bits == 24) {
+          std::int32_t s = static_cast<std::int32_t>(
+              p[0] | (p[1] << 8) | (p[2] << 16));
+          if (s & 0x800000) s -= 0x1000000;
+          v = static_cast<double>(s) / 8388608.0;
+        } else if (bits == 32) {
+          v = static_cast<double>(static_cast<std::int32_t>(rd32(0) * 0 +
+                      (static_cast<std::uint32_t>(p[0]) |
+                       (static_cast<std::uint32_t>(p[1]) << 8) |
+                       (static_cast<std::uint32_t>(p[2]) << 16) |
+                       (static_cast<std::uint32_t>(p[3]) << 24)))) /
+              2147483648.0;
+        } else if (bits == 8) {
+          v = (static_cast<double>(p[0]) - 128.0) / 128.0;
+        } else {
+          return fail("unsupported WAV bit depth");
+        }
+      } else if (format == 3 && bits == 32) {
+        float f;
+        const std::uint32_t u = static_cast<std::uint32_t>(p[0]) |
+                                (static_cast<std::uint32_t>(p[1]) << 8) |
+                                (static_cast<std::uint32_t>(p[2]) << 16) |
+                                (static_cast<std::uint32_t>(p[3]) << 24);
+        std::memcpy(&f, &u, sizeof f);
+        v = f;
+      } else {
+        return fail("unsupported WAV format (want PCM16/24/32 or float32)");
+      }
+      acc += v;
+    }
+    mono.push_back(static_cast<float>(acc / channels));
+  }
+  if (sample_rate == 16000) return mono;
+  std::vector<float> out;
+  out.reserve(mono.size() * 16000 / sample_rate + 1);
+  const double step = static_cast<double>(sample_rate) / 16000.0;
+  for (double pos = 0.0; pos + 1 < static_cast<double>(mono.size());
+       pos += step) {
+    const std::size_t i = static_cast<std::size_t>(pos);
+    const float frac = static_cast<float>(pos - static_cast<double>(i));
+    out.push_back(mono[i] * (1.0F - frac) + mono[i + 1] * frac);
+  }
   return out;
 }
 

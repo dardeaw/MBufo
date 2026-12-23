@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,11 @@ class Gemma4Vision {
   [[nodiscard]] EncodedVision Encode(const core::Image& image,
                                      std::string* error) const;
 
+  // Raw-waveform frames (640 samples @ 16 kHz per token, zero-padded),
+  // RMSNormed and projected with mm.a.input_projection (gemma4ua graph).
+  [[nodiscard]] EncodedVision EncodeAudio(
+      const std::vector<float>& samples16k, std::string* error) const;
+
   [[nodiscard]] std::uint32_t HiddenSize() const noexcept { return hidden_; }
 
  private:
@@ -46,6 +52,11 @@ class Gemma4Vision {
   std::unique_ptr<Impl> impl_;
   std::uint32_t hidden_{0};
 };
+
+// Decode a WAV byte stream (PCM16/24/32, float32, 8-bit; mono or stereo
+// mixdown) resampled linearly to 16 kHz mono float in [-1, 1].
+[[nodiscard]] std::vector<float> DecodeWavToMono16k(
+    std::span<const std::uint8_t> bytes, std::string* error);
 
 }  // namespace mbufo::models::gemma4
 

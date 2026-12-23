@@ -105,6 +105,18 @@ bool ParseOpenAiResponseMessage(const json::Value& item,
         value["image_url"]["url"] = *part.find("image_url");
         if (const auto* detail = part.find("detail"))
           value["image_url"]["detail"] = *detail;
+      } else if (type == "input_audio") {
+        const auto* data = part.find("data");
+        if (!data || !data->is_string()) {
+          *error = "input_audio requires a string 'data'";
+          return false;
+        }
+        value = json::Value::object();
+        value["type"] = "input_audio";
+        value["input_audio"] = json::Value::object();
+        value["input_audio"]["data"] = *data;
+        if (const auto* fmt = part.find("format"))
+          value["input_audio"]["format"] = *fmt;
       } else if (type == "input_text" || type == "output_text")
         value["type"] = "text";
       else if (type != "text") {

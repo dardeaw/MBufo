@@ -1166,6 +1166,15 @@ EncodedVision Model::EncodeVision(const core::Image& image,
   return vision_->Encode(image, error);
 }
 
+EncodedVision Model::EncodeAudio(const std::vector<float>& samples16k,
+                                 std::string* error) const {
+  if (!vision_) {
+    if (error != nullptr) *error = "Gemma4 vision projector not loaded";
+    return {};
+  }
+  return vision_->EncodeAudio(samples16k, error);
+}
+
 std::vector<std::int32_t> Model::Tokenize(std::string_view text) const {
   const auto ids = tokenizer_->Encode(text);
   return std::vector<std::int32_t>(ids.begin(), ids.end());

@@ -556,7 +556,7 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
     prof.has_vision = true;
     prof.badges.push_back("VISION");
   }
-  if (hay.find("audio") != std::string::npos ||
+  if ((is_gemma4 && has_mmproj) || hay.find("audio") != std::string::npos ||
       hay.find("omni") != std::string::npos ||
       hay.find("asr") != std::string::npos ||
       hay.find("whisper") != std::string::npos) {

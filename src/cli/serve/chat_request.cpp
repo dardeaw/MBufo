@@ -110,8 +110,42 @@ bool ParseContent(const json::Value* content,
       }
       continue;
     }
+    if (type == "input_audio" || type == "audio") {
+      const auto* audio = part.find(type == "input_audio" ? "input_audio"
+                                                           : "audio");
+      const auto* data =
+          audio != nullptr && audio->is_object() ? audio->find("data") : nullptr;
+      if ((message->role != tokenization::ChatRole::kUser &&
+           message->role != tokenization::ChatRole::kTool) ||
+          data == nullptr || !data->is_string()) {
+        *error =
+            "input_audio requires a user or tool message and a string 'data'";
+        return false;
+      }
+      try {
+        std::string_view payload = data->get_str();
+        constexpr std::string_view kDataPrefix = "data:audio/";
+        constexpr std::string_view kBase64Mark = ";base64,";
+        if (payload.starts_with(kDataPrefix)) {
+          const std::size_t mark = payload.find(kBase64Mark);
+          if (mark == std::string_view::npos)
+            throw std::invalid_argument("audio data URL must be base64-encoded");
+          payload = payload.substr(mark + kBase64Mark.size());
+        }
+        auto bytes = std::make_shared<const std::vector<std::uint8_t>>(
+            core::DecodeBase64Data(payload));
+        if (bytes->size() > budget.remaining_bytes)
+          throw std::invalid_argument("audio payload exceeds remaining budget");
+        budget.remaining_bytes -= bytes->size();
+        message->audios.push_back({output->size(), std::move(bytes)});
+      } catch (const std::exception& exception) {
+        *error = exception.what();
+        return false;
+      }
+      continue;
+    }
     if (type != "text" && type != "input_text") {
-      *error = "message content parts must use text or image_url";
+      *error = "message content parts must use text, image_url or input_audio";
       return false;
     }
     const json::Value* text = part.find("text");

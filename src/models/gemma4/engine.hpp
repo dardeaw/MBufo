@@ -88,6 +88,8 @@ public:
   [[nodiscard]] bool HasVision() const noexcept { return vision_ != nullptr; }
   [[nodiscard]] EncodedVision EncodeVision(const core::Image& image,
                                            std::string* error) const;
+  [[nodiscard]] EncodedVision EncodeAudio(const std::vector<float>& samples16k,
+                                          std::string* error) const;
 
 private:
   Model() = default;
