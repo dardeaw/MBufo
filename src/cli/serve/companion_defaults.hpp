@@ -168,14 +168,6 @@ namespace detail {
     // vision AND audio (gemma4ua); the MTP draft ships in an MTP/ subdir
     // (or beside the model as mtp-*.gguf).
     auto mm = detail::GgufWithPrefix(dir, "mmproj");
-    // Only encoder-free projectors (gemma4uv: v.patch_norm.* tensors) load
-    // in this engine; encoder-style mmprojs (gemma4v SigLIP tower, e.g.
-    // 26B) must not be auto-attached or the whole model load fails.
-    mm.erase(std::remove_if(mm.begin(), mm.end(),
-                            [](const std::filesystem::path& f) {
-                              return !detail::GgufHasTensor(f, "v.patch_norm.1.weight");
-                            }),
-             mm.end());
     out.vision_model_path = detail::Pick(mm, "bf16");
     auto mtp = detail::GgufWithPrefix(dir / "MTP", "mtp-");
     if (mtp.empty()) mtp = detail::GgufWithPrefix(dir, "mtp-");

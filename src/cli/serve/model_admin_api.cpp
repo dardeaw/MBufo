@@ -1344,15 +1344,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
                                       id_lower.find("gemma-4") != std::string::npos;
     std::vector<std::pair<int, std::string>> mm_cands;
     if (arch_supports_mmproj) {
-      const bool model_is_gemma4 =
-          id_lower.find("gemma-4") != std::string::npos;
       for (const auto& cf : files) {
         if (cf.role != GgufRole::kMmproj)
-          continue;
-        // The gemma4 engine loads only encoder-free (gemma4uv) projectors;
-        // encoder-style towers (26B gemma4v SigLIP) are not compatible.
-        if (model_is_gemma4 &&
-            !ReadGgufCatalogFacts(cf.path.string()).mmproj_encoder_free)
           continue;
         if (!family_matches(cf.family))
           continue;
