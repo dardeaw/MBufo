@@ -140,27 +140,39 @@ __global__ __launch_bounds__(128) void QuantGemvQ6KSingleKernel(
   for (std::uint32_t s = lane; s < nsub; s += 32u) {
     const std::uint32_t blk = s >> 4;
     const std::uint32_t e0 = (s & 15u) * 16u;  // first element in block
+    const std::uint32_t n = e0 >> 7, rem = e0 & 127u, l0 = rem & 31u, q = rem >> 5;
     const float4* xb = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(s) * 16u);
     const float xv[16] = {xb[0].x, xb[0].y, xb[0].z, xb[0].w, xb[1].x, xb[1].y,
                           xb[1].z, xb[1].w, xb[2].x, xb[2].y, xb[2].z, xb[2].w,
                           xb[3].x, xb[3].y, xb[3].z, xb[3].w};
+    const unsigned ql_shift = (q >= 2u) ? 4u : 0u;
+    const unsigned qh_shift = 2u * q;
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
       const std::uint8_t* b = rp[r] + static_cast<std::size_t>(blk) * 210u;
       const float d = __half2float(__builtin_bit_cast(
           __half, static_cast<std::uint16_t>(b[208] | (b[209] << 8))));
+      const float ds = d * static_cast<float>(static_cast<std::int8_t>(
+                               b[192u + n * 8u + (l0 >> 4) + 2u * q]));
+      // 16 consecutive ql bytes (one nibble each) and 16 qh bytes for this
+      // chunk; unpack four elements per word like the Q4_K kernel.
+      const uint4 qv = *reinterpret_cast<const uint4*>(b + n * 64u + l0 + (q & 1u) * 32u);
+      const uint4 hv = *reinterpret_cast<const uint4*>(b + 128u + n * 32u + l0);
+      const unsigned qw[4] = {qv.x, qv.y, qv.z, qv.w};
+      const unsigned hw[4] = {hv.x, hv.y, hv.z, hv.w};
+      float dot = 0.0F;
 #pragma unroll
-      for (int ei = 0; ei < 16; ++ei) {
-        const std::uint32_t e = e0 + ei;
-        const std::uint32_t n = e >> 7, rem = e & 127u, l = rem & 31u, q = rem >> 5;
-        const unsigned lo_byte = b[n * 64u + l + (q & 1u) * 32u];
-        const unsigned lo = (q >= 2u) ? (lo_byte >> 4) : (lo_byte & 0xFu);
-        const unsigned hb = (b[128u + n * 32u + l] >> (2u * q)) & 3u;
-        const int v = static_cast<int>((hb << 4) | lo) - 32;
-        const float sc = static_cast<float>(
-            static_cast<std::int8_t>(b[192u + n * 8u + (l >> 4) + 2u * q]));
-        sum[r] += d * sc * static_cast<float>(v) * xv[ei];
+      for (int wi = 0; wi < 4; ++wi) {
+        const unsigned lo4 = (qw[wi] >> ql_shift) & 0x0F0F0F0Fu;
+        const unsigned hb4 = (hw[wi] >> qh_shift) & 0x03030303u;
+#pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+          const int v = static_cast<int>(((hb4 >> (8 * bi)) & 3u) << 4 |
+                                         ((lo4 >> (8 * bi)) & 0xFu)) - 32;
+          dot += static_cast<float>(v) * xv[wi * 4 + bi];
+        }
       }
+      sum[r] += ds * dot;
     }
   }
 #pragma unroll
