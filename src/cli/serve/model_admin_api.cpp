@@ -504,6 +504,16 @@ GgufRole ClassifyGguf(const std::filesystem::path& p) {
       lower_name.find("-mtp-") != std::string::npos) {
     return GgufRole::kDraftMtp;
   }
+  if (lower_parent == "draft" || lower_parent == "drafts" ||
+      lower_name.find("draft") != std::string::npos) {
+    if (lower_name.find("dspark") != std::string::npos) {
+      return GgufRole::kDraftDSpark;
+    }
+    if (lower_name.find("mtp") != std::string::npos) {
+      return GgufRole::kDraftMtp;
+    }
+    return GgufRole::kDraftDFlash;
+  }
   if (lower_name.find("dflash") != std::string::npos) {
     return GgufRole::kDraftDFlash;
   }
@@ -1434,6 +1444,34 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["file_size_mib"] = f.size_bytes >> 20;
     item["estimated_resident_mib"] = est_bytes >> 20;
     item["shards"] = 1;
+    {
+      // Split-GGUF completeness: "-00001-of-NNNNN" promises N shards;
+      // an interrupted download leaves fewer on disk and every load
+      // attempt fails. Report it on the card instead of actionable=true.
+      const std::string fname = std::filesystem::path(full_path).filename().string();
+      const auto of_pos = fname.find("-00001-of-");
+      if (of_pos != std::string::npos) {
+        const auto num_pos = of_pos + std::string("-00001-of-").size();
+        const auto dot = fname.find('.', num_pos);
+        int expected = 0;
+        if (dot != std::string::npos) {
+          try {
+            expected = std::stoi(fname.substr(num_pos, dot - num_pos));
+          } catch (...) {
+            expected = 0;
+          }
+        }
+        const auto present = static_cast<int>(CollectGgufShards(full_path).size());
+        if (expected > 0) {
+          item["shards"] = expected;
+          item["shards_present"] = present;
+          const bool complete = present >= expected;
+          item["shards_complete"] = complete;
+          if (!complete)
+            item["actionable"] = false;
+        }
+      }
+    }
     item["loaded"] = is_loaded;
     item["loaded_id"] = loaded_id;
     item["is_default"] = is_default;

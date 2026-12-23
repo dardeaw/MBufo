@@ -1953,11 +1953,18 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
           : std::string(prompt);
   const bool force_direct_json = sc.constraint != nullptr;
   const IChatDialect& reasoning_dialect = DialectForNpuKind(inst.spec.kind);
+  // Qwen3.5 is trained to close a forced-open <think> and then answer in
+  // content. Qwen3-VL and LFM3-VL are not: with the prompt forcing
+  // "<think>\n" they write the whole answer inside the think block and
+  // emit EOS right after </think>, surfacing as an empty completion.
+  // Those kinds get the closed empty-think generation prompt (the same
+  // form force_direct_json uses) and answer directly in content; if the
+  // model opens a think block itself the kAuto filter still splits it.
+  const bool closed_think =
+      force_direct_json || inst.spec.kind == ModelSpec::Kind::kQwen3Vl ||
+      inst.spec.kind == ModelSpec::Kind::kLfm3Vl;
   const bool reasoning_initial_inside =
-      !force_direct_json &&
-      (inst.spec.kind == ModelSpec::Kind::kQwen35 ||
-       inst.spec.kind == ModelSpec::Kind::kQwen3Vl ||
-       inst.spec.kind == ModelSpec::Kind::kLfm3Vl);
+      !closed_think && inst.spec.kind == ModelSpec::Kind::kQwen35;
 
   if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
     pre_ids = inst.tokenizer.Encode(
@@ -1978,14 +1985,14 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
         "<|startoftext|><|im_start|>user\n<|vision_start|>");
     post_ids = inst.tokenizer.Encode(
         "<|vision_end|>" + pstr +
-        (force_direct_json
+        (closed_think
              ? "<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
              : "<|im_end|>\n<|im_start|>assistant\n<think>\n"));
   } else {
     pre_ids = inst.tokenizer.Encode("<|im_start|>user\n<|vision_start|>");
     post_ids = inst.tokenizer.Encode(
         "<|vision_end|>" + pstr +
-        (force_direct_json
+        (closed_think
              ? "<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
              : "<|im_end|>\n<|im_start|>assistant\n<think>\n"));
   }

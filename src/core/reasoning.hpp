@@ -274,6 +274,27 @@ inline bool ResolveEffectiveReasoning(const ReasoningCapability& cap,
 
   ReasoningEffort effort = reported_effort;
   bool mapped = false;
+  // An effort below the family's smallest native step (minimal on
+  // families whose steps start at low) means no measurable thinking:
+  // disable it outright where the family allows disabling, instead of
+  // collapsing up to brief-thinking. Small models reliably loop inside
+  // an unbounded brief-think block under greedy decoding (Qwen3.5-2B
+  // verified looping at 2048 tokens); the no-think render answers
+  // immediately. Families that cannot disable keep the collapse.
+  if (options->effort.has_value() && cap.can_select_effort && cap.can_disable &&
+      !cap.native_efforts.empty() &&
+      static_cast<std::uint8_t>(effort) <
+          static_cast<std::uint8_t>(cap.native_efforts.front())) {
+    options->enabled = false;
+    if (applied != nullptr) {
+      applied->enabled = false;
+      applied->effort = effort;
+      applied->effort_mapped = true;
+      applied->budget_clamped = false;
+      applied->budget_tokens = std::nullopt;
+    }
+    return true;
+  }
   if (options->effort.has_value() && cap.can_select_effort &&
       !cap.native_efforts.empty()) {
     ReasoningEffort best = cap.native_efforts.front();

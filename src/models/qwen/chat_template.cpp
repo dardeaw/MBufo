@@ -40,6 +40,14 @@ ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
       reasoning.preserve_thinking.value_or(options.preserve_thinking);
   switch (reasoning.effort.value_or(ReasoningEffort::kXHigh)) {
     case ReasoningEffort::kMinimal:
+      // Minimal means no measurable thinking: render the no-think form.
+      // The brief-thinking system instruction is not reliable on the
+      // small Qwen3.5 models, which loop inside <think> indefinitely
+      // under greedy decoding (verified at 2048 tokens; the direct
+      // answer with thinking disabled is immediate and correct).
+      options.enable_thinking = false;
+      options.reasoning_effort = QwenReasoningEffort::kLow;
+      break;
     case ReasoningEffort::kLow:
       options.reasoning_effort = QwenReasoningEffort::kLow;
       break;
@@ -52,6 +60,10 @@ ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
       options.reasoning_effort = QwenReasoningEffort::kXHigh;
       break;
   }
+  if (getenv("MBUFO_SNAPSHOT_DEBUG") != nullptr)
+    std::fprintf(stderr, "[snapdbg] qwen-resolve effort=%d enabled=%d -> enable_thinking=%d\n",
+                 (int)reasoning.effort.value_or(ReasoningEffort::kXHigh),
+                 (int)reasoning.enabled.value_or(true), (int)options.enable_thinking);
   return options;
 }
 

@@ -543,6 +543,27 @@ std::uint16_t ToBf16(float value) {
   const auto bits = std::bit_cast<std::uint32_t>(value);
   return static_cast<std::uint16_t>((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
 }
+// Manual F16 -> F32 decode (this TU has no host __half type visible).
+inline float F16ToFloat(std::uint16_t h) {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1fu;
+  const std::uint32_t frac = h & 0x3ffu;
+  std::uint32_t bits = sign;
+  if (exp == 0) {
+    if (frac == 0) return reinterpret_cast<const float&>(bits);
+    std::uint32_t e = 0;
+    std::uint32_t f = frac;
+    while ((f & 0x400u) == 0) { f <<= 1; ++e; }
+    f &= 0x3ffu;
+    bits |= ((113u - e) << 23) | (f << 13);
+  } else if (exp == 31) {
+    bits |= (255u << 23) | (frac << 13);
+  } else {
+    bits |= ((exp + 112u) << 23) | (frac << 13);
+  }
+  return reinterpret_cast<const float&>(bits);
+}
+
 }  // namespace
 
 struct Encoder::Impl {
@@ -645,9 +666,18 @@ struct Encoder::Impl {
                              std::initializer_list<std::uint64_t> shape,
                              core::GgmlType type) {
       const auto* tensor = reader->FindTensor(name);
+      // Weight tensors arrive as BF16 in most mmproj files but F16 in
+      // others (e.g. Qwen3.8-Flash-Next's mmproj-F16.gguf); Upload()
+      // widens F16 to BF16, and 2-byte element size is identical.
+      const bool type_ok = tensor != nullptr &&
+                           (tensor->type == type ||
+                            (type == core::GgmlType::kBF16 &&
+                             tensor->type == core::GgmlType::kF16) ||
+                            (name.rfind("v.patch_embd", 0) == 0 &&
+                             tensor->type == core::GgmlType::kF16));
       if (tensor == nullptr ||
           tensor->dimensions != std::vector<std::uint64_t>(shape) ||
-          tensor->type != type) {
+          !type_ok) {
         throw std::invalid_argument("invalid BF16 Qwen vision tensor: " + name);
       }
       const auto bytes =
@@ -732,13 +762,33 @@ struct Encoder::Impl {
           tensor.ElementCount() * (tensor.type == core::GgmlType::kF32 ? 4 : 2);
       Allocation buffer = Allocation::Weight(bytes);
       bytes_uploaded += bytes;
-      upload.Copy(buffer.data, tensor.data, bytes);
+      if (tensor.type == core::GgmlType::kF16) {
+        // Widen F16 -> BF16 host-side; the GEMMs read BF16.
+        const auto* halves = static_cast<const std::uint16_t*>(tensor.data);
+        std::vector<std::uint16_t> widened(tensor.ElementCount());
+        for (std::size_t i = 0; i < widened.size(); ++i)
+          widened[i] = ToBf16(F16ToFloat(halves[i]));
+        upload.Copy(buffer.data, widened.data(), bytes);
+      } else {
+        upload.Copy(buffer.data, tensor.data, bytes);
+      }
       weights.emplace(tensor.name, std::move(buffer));
     }
-    const auto* first = static_cast<const float*>(
-        reader->FindTensor("v.patch_embd.weight")->data);
-    const auto* second = static_cast<const float*>(
-        reader->FindTensor("v.patch_embd.weight.1")->data);
+    const auto patch_floats = [&](const char* tname) {
+      const auto* t = reader->FindTensor(tname);
+      if (t->type == core::GgmlType::kF16) {
+        const auto* halves = static_cast<const std::uint16_t*>(t->data);
+        std::vector<float> out(t->ElementCount());
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = F16ToFloat(halves[i]);
+        return out;
+      }
+      const auto* f = static_cast<const float*>(t->data);
+      return std::vector<float>(f, f + t->ElementCount());
+    };
+    const std::vector<float> first_v = patch_floats("v.patch_embd.weight");
+    const std::vector<float> second_v = patch_floats("v.patch_embd.weight.1");
+    const float* first = first_v.data();
+    const float* second = second_v.data();
     std::vector<std::uint16_t> patch(cfg.hidden * kPatchDim);
     for (unsigned h = 0; h < cfg.hidden; ++h) {
       for (unsigned c = 0; c < 3; ++c) {
