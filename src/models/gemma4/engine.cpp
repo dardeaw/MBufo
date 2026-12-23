@@ -3500,7 +3500,6 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
                              stream);
       }
     }
-    }
   }
 
   // Gemma 4 scales token embeddings by sqrt(hidden) (llama.cpp parity).

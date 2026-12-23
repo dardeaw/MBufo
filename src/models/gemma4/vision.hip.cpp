@@ -407,7 +407,6 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
     out.embeds.clear();
     return out;
   }
-  }
   out.grid_w = gw;
   out.grid_h = gh;
   return out;
