@@ -245,6 +245,234 @@ __global__ void AddInPlaceKernel(float* __restrict__ dst, const float* __restric
   }
 }
 
+// --- Conformer audio kernels (gemma4a, E2B/E4B) ---
+// Subsampling Conv2D: kernel 3x3, stride 2, pad 1. in [Cin][H][W],
+// weight [Cout][Cin][3][3] (gguf storage kx + 3*ky + 9*cin + 9*Cin*oc).
+__global__ void Conv2dS2Kernel(const float* __restrict__ in,
+                               const float* __restrict__ w,
+                               float* __restrict__ out, std::uint32_t cin,
+                               std::uint32_t cout, std::uint32_t h,
+                               std::uint32_t width, std::uint32_t hout,
+                               std::uint32_t wout) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                          threadIdx.x;
+  const std::size_t total =
+      static_cast<std::size_t>(cout) * hout * wout;
+  if (idx >= total) return;
+  const std::uint32_t ox = static_cast<std::uint32_t>(idx % wout);
+  const std::uint32_t oy = static_cast<std::uint32_t>((idx / wout) % hout);
+  const std::uint32_t oc = static_cast<std::uint32_t>(idx / (wout * hout));
+  float acc = 0.0F;
+  for (std::uint32_t c = 0; c < cin; ++c) {
+    for (std::uint32_t ky = 0; ky < 3; ++ky) {
+      const std::int32_t iy = static_cast<std::int32_t>(oy * 2 + ky) - 1;
+      if (iy < 0 || iy >= static_cast<std::int32_t>(h)) continue;
+      for (std::uint32_t kx = 0; kx < 3; ++kx) {
+        const std::int32_t ix = static_cast<std::int32_t>(ox * 2 + kx) - 1;
+        if (ix < 0 || ix >= static_cast<std::int32_t>(width)) continue;
+        // GGUF conv weight storage is [KW][KH][IC][OC] with KW over the
+        // frequency axis (ggml ne0 after the input transpose): element
+        // (ktime=kx, kfreq=ky) sits at ky + 3*kx within the 3x3 block.
+        acc += w[((static_cast<std::size_t>(oc) * cin + c) * 9) + ky + 3 * kx] *
+               in[(static_cast<std::size_t>(c) * h + iy) * width + ix];
+      }
+    }
+  }
+  out[idx] = acc;
+}
+
+// LayerNorm over channels per (freq,time) position + weight + ReLU.
+template <std::uint32_t C>
+__global__ void ChannelNormReluKernel(const float* __restrict__ in,
+                                      const float* __restrict__ w,
+                                      float* __restrict__ out,
+                                      std::uint32_t positions) {
+  __shared__ float sh[C];
+  const float v = in[static_cast<std::size_t>(threadIdx.x) *
+                         static_cast<std::size_t>(positions) +
+                     blockIdx.x];
+  sh[threadIdx.x] = v;
+  __syncthreads();
+  float mean = 0.0F, var = 0.0F;
+  for (std::uint32_t c = 0; c < C; ++c) mean += sh[c];
+  mean /= static_cast<float>(C);
+  for (std::uint32_t c = 0; c < C; ++c) {
+    const float d = sh[c] - mean;
+    var += d * d;
+  }
+  var /= static_cast<float>(C);
+  const float inv = rsqrtf(var + 1e-6F);
+  float y = (v - mean) * inv * w[threadIdx.x];
+  out[static_cast<std::size_t>(threadIdx.x) * positions + blockIdx.x] =
+      y > 0.0F ? y : 0.0F;
+}
+
+// [Cout][F][T] -> [T][F*Cout] with index f + Fdim*c (ggml permute+reshape).
+__global__ void FlattenConvKernel(const float* __restrict__ in,
+                                  float* __restrict__ out, std::uint32_t cout,
+                                  std::uint32_t fdim, std::uint32_t t) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                          threadIdx.x;
+  const std::size_t total = static_cast<std::size_t>(cout) * fdim * t;
+  if (idx >= total) return;
+  const std::uint32_t tt = static_cast<std::uint32_t>(idx % t);
+  const std::uint32_t rem = static_cast<std::uint32_t>(idx / t);
+  const std::uint32_t f = rem % fdim;
+  const std::uint32_t c = rem / fdim;
+  // ggml permute(1,2,0,3)+cont+reshape: j = c + cout*f (freq-major blocks).
+  out[static_cast<std::size_t>(tt) * (fdim * cout) + f * cout + c] = in[idx];
+}
+
+__global__ void SiluInPlaceKernel(float* __restrict__ x, std::size_t total) {
+  for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += gridDim.x * blockDim.x) {
+    x[i] = x[i] / (1.0F + expf(-x[i]));
+  }
+}
+
+// GLU: in [T][2*D] -> out [T][D] = first * sigmoid(second).
+__global__ void GluKernel(const float* __restrict__ in, float* __restrict__ out,
+                          std::size_t total, std::uint32_t d) {
+  for (std::size_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += gridDim.x * blockDim.x) {
+    const std::size_t t = idx / d;
+    const std::uint32_t c = static_cast<std::uint32_t>(idx % d);
+    const float g = in[t * 2 * d + d + c];
+    out[idx] = in[t * 2 * d + c] / (1.0F + expf(-g));
+  }
+}
+
+// Causal depthwise conv (kernel 5): out[t][c] = bias[c] +
+// sum_k w[k][c] * in[t-4+k][c] (zero outside), w layout [5][C] (k fastest).
+__global__ void DwConvKernel(const float* __restrict__ in,
+                             const float* __restrict__ w,
+                             const float* __restrict__ bias, float* __restrict__ out,
+                             std::uint32_t t_count, std::uint32_t dim) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                          threadIdx.x;
+  const std::size_t total = static_cast<std::size_t>(t_count) * dim;
+  if (idx >= total) return;
+  const std::uint32_t t = static_cast<std::uint32_t>(idx / dim);
+  const std::uint32_t c = static_cast<std::uint32_t>(idx % dim);
+  float acc = bias != nullptr ? bias[c] : 0.0F;
+#pragma unroll
+  for (std::uint32_t k = 0; k < 5; ++k) {
+    const std::int32_t src = static_cast<std::int32_t>(t) - 4 +
+                             static_cast<std::int32_t>(k);
+    if (src < 0) continue;
+    acc += w[k + 5u * c] * in[static_cast<std::size_t>(src) * dim + c];
+  }
+  out[idx] = acc;
+}
+
+// Gemma4a chunked local attention: block = (chunk, head), 12 warps (one per
+// query). Window S=24 keys (12 past + current chunk 12), RPE positions
+// p=12-dist, softcap 50, additive causal mask replicated from the host
+// mask generation (allowed iff 0<=gk<n_pos && gk<=gq && (gq-gk)<12).
+__global__ void ChunkAttnKernel(const float* __restrict__ Q,
+                                const float* __restrict__ K,
+                                const float* __restrict__ V,
+                                const float* __restrict__ RPE,
+                                const float* __restrict__ per_dim,
+                                const float* __restrict__ per_dim_k,
+                                float* __restrict__ Out, std::uint32_t n_pos,
+                                std::uint32_t heads, float q_scale,
+                                float k_scale) {
+  constexpr std::uint32_t kChunk = 12, kPast = 12, kWin = 24, kRpe = 13;
+  constexpr std::uint32_t kDim = 128;  // conformer head dim (1024/8)
+  __shared__ float wgt[kChunk * kWin];
+  const std::uint32_t chunk = blockIdx.x / heads;
+  const std::uint32_t head = blockIdx.x % heads;
+  const std::uint32_t warp = threadIdx.x / 32;
+  const std::uint32_t lane = threadIdx.x % 32;
+  const std::int32_t gq = static_cast<std::int32_t>(chunk * kChunk + warp);
+  float qv[4];
+#pragma unroll
+  for (std::uint32_t i = 0; i < 4; ++i) {
+    const std::uint32_t d = lane + 32u * i;
+    float v = 0.0F;
+    if (gq >= 0 && gq < static_cast<std::int32_t>(n_pos))
+      v = Q[static_cast<std::size_t>(gq) * 1024 + head * kDim + d];
+    v *= q_scale;
+    if (per_dim != nullptr) v *= per_dim[d];
+    qv[i] = v;
+  }
+  float partial[kWin];
+#pragma unroll
+  for (std::uint32_t kk = 0; kk < kWin; ++kk) {
+    const std::int32_t gk = static_cast<std::int32_t>(chunk * kChunk) -
+                            static_cast<std::int32_t>(kPast) +
+                            static_cast<std::int32_t>(kk);
+    float s = 0.0F;
+    if (gk >= 0 && gk < static_cast<std::int32_t>(n_pos)) {
+      const std::int32_t dist = gq - gk;
+      const std::int32_t p = static_cast<std::int32_t>(kPast) - dist;
+      const float* krow = K + static_cast<std::size_t>(gk) * 1024 + head * kDim;
+      const float* rrow = (p >= 0 && p < static_cast<std::int32_t>(kRpe))
+                              ? RPE + static_cast<std::size_t>(p) * 1024 +
+                                    head * kDim
+                              : nullptr;
+#pragma unroll
+      for (std::uint32_t i = 0; i < 4; ++i) {
+        const std::uint32_t d = lane + 32u * i;
+        float kv = krow[d] * k_scale;
+        if (per_dim_k != nullptr) kv *= per_dim_k[d];
+        s += qv[i] * kv;
+        if (rrow != nullptr) s += qv[i] * rrow[d];
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      s += __shfl_xor_sync(0xffffffffffffffffull, s, off);
+    partial[kk] = s;
+  }
+  if (lane == 0) {
+    float mx = -INFINITY;
+    float sc[kWin];
+#pragma unroll
+    for (std::uint32_t kk = 0; kk < kWin; ++kk) {
+      const std::int32_t gk = static_cast<std::int32_t>(chunk * kChunk) -
+                              static_cast<std::int32_t>(kPast) +
+                              static_cast<std::int32_t>(kk);
+      const std::int32_t dist = gq - gk;
+      const bool allowed = gk >= 0 &&
+                           gk < static_cast<std::int32_t>(n_pos) && gk <= gq &&
+                           dist < static_cast<std::int32_t>(kPast);
+      float v = 50.0F * tanhf(partial[kk] / 50.0F);
+      if (!allowed) v -= 1e9F;
+      sc[kk] = v;
+      mx = fmaxf(mx, v);
+    }
+    float sum = 0.0F;
+#pragma unroll
+    for (std::uint32_t kk = 0; kk < kWin; ++kk) {
+      sc[kk] = expf(sc[kk] - mx);
+      sum += sc[kk];
+    }
+    const float inv = 1.0F / sum;
+#pragma unroll
+    for (std::uint32_t kk = 0; kk < kWin; ++kk)
+      wgt[warp * kWin + kk] = sc[kk] * inv;
+  }
+  __syncthreads();
+  if (gq < 0 || gq >= static_cast<std::int32_t>(n_pos)) return;
+#pragma unroll
+  for (std::uint32_t i = 0; i < 4; ++i) {
+    const std::uint32_t d = lane + 32u * i;
+    float acc = 0.0F;
+#pragma unroll
+    for (std::uint32_t kk = 0; kk < kWin; ++kk) {
+      const std::int32_t gk = static_cast<std::int32_t>(chunk * kChunk) -
+                              static_cast<std::int32_t>(kPast) +
+                              static_cast<std::int32_t>(kk);
+      if (gk < 0 || gk >= static_cast<std::int32_t>(n_pos)) continue;
+      acc += wgt[warp * kWin + kk] *
+             V[static_cast<std::size_t>(gk) * 1024 + head * kDim + d];
+    }
+    Out[static_cast<std::size_t>(gq) * 1024 + head * kDim + d] = acc;
+  }
+}
+
 // Canvas sizing mirroring llama.cpp img_tool::calc_size_preserved_ratio
 // with the GEMMA4UV limits (min 40 / max 280 soft tokens, align = patch).
 struct CanvasLayout {
@@ -455,6 +683,32 @@ struct Gemma4Vision::Impl {
     ClampInfo cq, ck, cv, co, cgate, cup, cdown;
   };
   ClampInfo sig_mm_clamp;
+  // Conformer audio path (gemma4a, E2B/E4B): mel subsampling + 12 blocks.
+  bool audio_conformer{false};
+  std::uint32_t aud_dim{1024};
+  std::uint32_t aud_heads{8};
+  std::uint32_t aud_ff{4096};
+  std::uint32_t aud_out_dim{1536};
+  float* a_sscp_w0{nullptr};    // conv1d.0 [128][9] F32 (1 input channel)
+  float* a_sscp_norm0{nullptr};
+  float* a_sscp_w1{nullptr};    // conv1d.1 [32][128][9] F32
+  float* a_sscp_norm1{nullptr};
+  __half* a_inp_proj{nullptr};  // [1024][1024]
+  __half* a_out_proj{nullptr};  // [1536][1024]
+  float* a_out_bias{nullptr};
+  struct AudioLayer {
+    float *ff_norm{nullptr}, *ff_post{nullptr}, *ff_norm1{nullptr}, *ff_post1{nullptr};
+    float *attn_pre{nullptr}, *attn_post{nullptr}, *conv_pre{nullptr}, *conv_post{nullptr};
+    float *ln2{nullptr}, *per_dim_scale{nullptr}, *per_dim_k_scale{nullptr};
+    float* conv_dw{nullptr};
+    float* conv_dw_bias{nullptr};
+    __half *ff_up{nullptr}, *ff_down{nullptr}, *ff_up1{nullptr}, *ff_down1{nullptr};
+    __half *wq{nullptr}, *wk{nullptr}, *wv{nullptr}, *wo{nullptr}, *wk_rel{nullptr};
+    __half *conv_pw1{nullptr}, *conv_pw2{nullptr};
+    ClampInfo cff_up, cff_down, cff_up1, cff_down1, cq, ck, cv, co, ckrel, cpw1, cpw2;
+  };
+  std::vector<AudioLayer> a_layers;
+  ClampInfo a_inp_clamp, a_out_clamp, a_mm_clamp;
   std::vector<SigLayer> sig_layers;
   // SigLIP scratch (F32 unless noted).
   float *s_x{nullptr}, *s_tmp{nullptr}, *s_q{nullptr}, *s_k{nullptr}, *s_v{nullptr};
@@ -487,6 +741,17 @@ struct Gemma4Vision::Impl {
       free_all(l.wq); free_all(l.wk); free_all(l.wv); free_all(l.wo);
       free_all(l.wgate); free_all(l.wup); free_all(l.wdown);
     }
+    for (auto& l : a_layers) {
+      free_all(l.ff_norm); free_all(l.ff_post); free_all(l.ff_norm1); free_all(l.ff_post1);
+      free_all(l.attn_pre); free_all(l.attn_post); free_all(l.conv_pre); free_all(l.conv_post);
+      free_all(l.ln2); free_all(l.per_dim_scale); free_all(l.per_dim_k_scale);
+      free_all(l.conv_dw); free_all(l.conv_dw_bias);
+      free_all(l.ff_up); free_all(l.ff_down); free_all(l.ff_up1); free_all(l.ff_down1);
+      free_all(l.wq); free_all(l.wk); free_all(l.wv); free_all(l.wo); free_all(l.wk_rel);
+      free_all(l.conv_pw1); free_all(l.conv_pw2);
+    }
+    free_all(a_sscp_w0); free_all(a_sscp_norm0); free_all(a_sscp_w1); free_all(a_sscp_norm1);
+    free_all(a_inp_proj); free_all(a_out_proj); free_all(a_out_bias);
     free_all(sig_patch_w); free_all(sig_pos); free_all(sig_std_bias);
     free_all(sig_std_scale); free_all(sig_mm_proj);
     free_all(s_x); free_all(s_tmp); free_all(s_q); free_all(s_k); free_all(s_v);
@@ -580,6 +845,122 @@ bool UploadTensor(const core::GgufReader& reader, const char* name,
   out = dev;
   if (count) *count = elems;
   return true;
+}
+
+}  // namespace
+
+namespace {
+
+// Iterative radix-2 FFT, unnormalized forward transform (matches
+// llama.cpp mtmd-audio fft_impl<false,true> convention).
+void Fft512(const float* in, float* re, float* im) {
+  constexpr int N = 512;
+  static thread_local float wr[256], wi[256];
+  static thread_local bool ready = false;
+  if (!ready) {
+    for (int i = 0; i < N / 2; ++i) {
+      const float a = -2.0F * static_cast<float>(M_PI) * i / N;
+      wr[i] = std::cos(a);
+      wi[i] = std::sin(a);
+    }
+    ready = true;
+  }
+  // bit-reversed input order (9-bit index reversal for N=512)
+  for (int i = 0; i < N; ++i) {
+    int r = 0, x = i;
+    for (int b = 0; b < 9; ++b) { r = (r << 1) | (x & 1); x >>= 1; }
+    re[r] = in[i];
+    im[r] = 0.0F;
+  }
+  for (int len = 2; len <= N; len <<= 1) {
+    const int half = len / 2;
+    const int step = N / len;
+    for (int i = 0; i < N; i += len) {
+      for (int j = 0; j < half; ++j) {
+        const float c = wr[j * step], s = wi[j * step];
+        const int a = i + j, b = i + j + half;
+        const float xr = re[b] * c - im[b] * s;
+        const float xi = re[b] * s + im[b] * c;
+        re[b] = re[a] - xr;
+        im[b] = im[a] - xi;
+        re[a] += xr;
+        im[a] += xi;
+      }
+    }
+  }
+}
+
+// Log-mel spectrogram for one <=30s chunk, mirroring
+// mtmd_audio_preprocessor_gemma4a exactly: left pad 160 samples, frames of
+// 320-sample periodic Hann placed at the frame start of a 512 FFT buffer,
+// hop 160, HTK mel filterbank (128 bins, 0..8000 Hz, no area norm),
+// magnitude spectra, natural log with floor 0.001. Output is
+// [128][pt_frames] row-major (mel-major), llama frame count.
+std::vector<float> LogMelGemma4a(const float* samples, std::size_t n_samples,
+                                 std::size_t* n_frames_out) {
+  constexpr int kWindow = 320, kFft = 512, kHop = 160, kMel = 128;
+  constexpr float kRate = 16000.0F;
+  const int pad_left = kWindow / 2;
+  const int64_t pt_frames =
+      (static_cast<int64_t>(n_samples) + pad_left - (kWindow + 1)) / kHop + 1;
+  const int64_t n_padded_needed = (pt_frames - 1) * kHop + kFft;
+  const int64_t total_pad =
+      std::max<int64_t>(n_padded_needed - static_cast<int64_t>(n_samples),
+                        pad_left);
+  std::vector<float> padded(static_cast<std::size_t>(total_pad + n_samples), 0.0F);
+  std::copy(samples, samples + n_samples, padded.begin() + pad_left);
+  // HTK filterbank
+  static thread_local std::vector<float> filters;
+  if (filters.empty()) {
+    const double mel_hi = 2595.0 * std::log10(1.0 + 8000.0 / 700.0);
+    std::vector<double> hz(kMel + 2);
+    for (int i = 0; i < kMel + 2; ++i) {
+      const double m = mel_hi * i / (kMel + 1);
+      hz[i] = 700.0 * (std::pow(10.0, m / 2595.0) - 1.0);
+    }
+    filters.assign(static_cast<std::size_t>(kMel) * (kFft / 2 + 1), 0.0F);
+    const double step = kRate / kFft;
+    for (int m = 0; m < kMel; ++m) {
+      const double fl = hz[m], fc = hz[m + 1], fr = hz[m + 2];
+      for (int k = 0; k < kFft / 2 + 1; ++k) {
+        const double f = k * step;
+        double w = 0.0;
+        if (f >= fl && f <= fc)
+          w = (f - fl) / std::max(1e-30, fc - fl);
+        else if (f > fc && f <= fr)
+          w = (fr - f) / std::max(1e-30, fr - fc);
+        filters[static_cast<std::size_t>(m) * (kFft / 2 + 1) + k] =
+            static_cast<float>(w);
+      }
+    }
+  }
+  float hann[kFft];
+  for (int i = 0; i < kFft; ++i)
+    hann[i] = i < kWindow ? 0.5F - 0.5F * std::cos(2.0F * static_cast<float>(M_PI) * i / kWindow)
+                          : 0.0F;
+  const std::size_t T = static_cast<std::size_t>(std::max<int64_t>(pt_frames, 0));
+  std::vector<float> out(static_cast<std::size_t>(kMel) * T, 0.0F);
+  float frame[kFft], re[kFft], im[kFft];
+  for (std::size_t t = 0; t < T; ++t) {
+    const std::size_t offset = t * kHop;
+    for (int j = 0; j < kFft; ++j) {
+      const std::size_t idx = offset + j;
+      frame[j] = idx < padded.size() ? hann[j] * padded[idx] : 0.0F;
+    }
+    Fft512(frame, re, im);
+    float mag[kFft / 2 + 1];
+    for (int k = 0; k <= kFft / 2; ++k)
+      mag[k] = std::sqrt(re[k] * re[k] + im[k] * im[k]);
+    for (int m = 0; m < kMel; ++m) {
+      double sum = 0.0;
+      const float* row = &filters[static_cast<std::size_t>(m) * (kFft / 2 + 1)];
+      for (int k = 0; k <= kFft / 2; ++k) sum += row[k] * mag[k];
+      out[static_cast<std::size_t>(m) * T + t] =
+          static_cast<float>(std::log(std::max(sum, 0.001)));
+    }
+  }
+  *n_frames_out = T;
+  return out;
 }
 
 }  // namespace
@@ -718,6 +1099,103 @@ std::unique_ptr<Gemma4Vision> Gemma4Vision::Load(
       return nullptr;
     }
     if (!ok) return nullptr;
+    // Gemma4a conformer audio (E2B/E4B): coexists with the SigLIP tower.
+    if (reader->FindTensor("a.conv1d.0.weight") != nullptr) {
+      im.audio_conformer = true;
+      if (const auto* t = reader->FindTensor("a.input_projection.weight");
+          t != nullptr && t->dimensions.size() > 1)
+        im.aud_dim = static_cast<std::uint32_t>(t->dimensions[1]);
+      if (const auto* t = reader->FindTensor("a.pre_encode.out.weight");
+          t != nullptr && t->dimensions.size() > 1)
+        im.aud_out_dim = static_cast<std::uint32_t>(t->dimensions[1]);
+      if (const auto* t = reader->FindTensor("a.blk.0.ffn_up.weight");
+          t != nullptr && t->dimensions.size() > 1)
+        im.aud_ff = static_cast<std::uint32_t>(t->dimensions[1]);
+      if (const auto hc =
+              reader->GetMetadataUint32("clip.audio.attention.head_count"))
+        im.aud_heads = static_cast<std::uint32_t>(*hc);
+      const std::uint32_t AD = im.aud_dim, AFF = im.aud_ff, AOD = im.aud_out_dim;
+      const std::uint32_t HDa = AD / im.aud_heads;
+      ok &= UploadTensor<float>(*reader, "a.conv1d.0.weight", 0, im.a_sscp_w0,
+                                nullptr, error);
+      ok &= UploadTensor<float>(*reader, "a.conv1d.0.norm.weight", 128,
+                                im.a_sscp_norm0, nullptr, error);
+      ok &= UploadTensor<float>(*reader, "a.conv1d.1.weight", 0, im.a_sscp_w1,
+                                nullptr, error);
+      ok &= UploadTensor<float>(*reader, "a.conv1d.1.norm.weight", 32,
+                                im.a_sscp_norm1, nullptr, error);
+      ok &= UploadTensor<__half>(*reader, "a.input_projection.weight", AD,
+                                 im.a_inp_proj, nullptr, error);
+      im.a_inp_clamp = read_clamp("a.input_projection.weight");
+      ok &= UploadTensor<__half>(*reader, "a.pre_encode.out.weight", AD,
+                                 im.a_out_proj, nullptr, error);
+      im.a_out_clamp = read_clamp("a.pre_encode.out.weight");
+      if (reader->FindTensor("a.pre_encode.out.bias") != nullptr)
+        ok &= UploadTensor<float>(*reader, "a.pre_encode.out.bias", AOD,
+                                  im.a_out_bias, nullptr, error);
+      ok &= UploadTensor<__half>(*reader, "mm.a.input_projection.weight", AOD,
+                                 im.mm_a_proj, nullptr, error);
+      im.a_mm_clamp = read_clamp("mm.a.input_projection.weight");
+      for (std::uint32_t il = 0; ok; ++il) {
+        const std::string base = "a.blk." + std::to_string(il) + ".";
+        if (reader->FindTensor((base + "attn_q.weight").c_str()) == nullptr)
+          break;
+        Impl::AudioLayer layer;
+        auto F = [&](const char* suffix, std::uint32_t expect, float*& out) {
+          ok &= UploadTensor<float>(*reader, (base + suffix).c_str(), expect,
+                                    out, nullptr, error);
+        };
+        auto H = [&](const char* suffix, std::uint32_t expect, __half*& out) {
+          ok &= UploadTensor<__half>(*reader, (base + suffix).c_str(), expect,
+                                     out, nullptr, error);
+        };
+        F("ffn_norm.weight", AD, layer.ff_norm);
+        F("ffn_post_norm.weight", AD, layer.ff_post);
+        F("ffn_norm_1.weight", AD, layer.ff_norm1);
+        F("ffn_post_norm_1.weight", AD, layer.ff_post1);
+        F("attn_pre_norm.weight", AD, layer.attn_pre);
+        F("attn_post_norm.weight", AD, layer.attn_post);
+        F("conv_norm.weight", AD, layer.conv_pre);
+        F("norm_conv.weight", AD, layer.conv_post);
+        F("ln2.weight", AD, layer.ln2);
+        if (reader->FindTensor((base + "per_dim_scale.weight").c_str()) != nullptr)
+          F("per_dim_scale.weight", HDa, layer.per_dim_scale);
+        if (reader->FindTensor((base + "per_dim_k_scale.weight").c_str()) != nullptr)
+          F("per_dim_k_scale.weight", HDa, layer.per_dim_k_scale);
+        H("ffn_up.weight", AD, layer.ff_up);
+        H("ffn_down.weight", AFF, layer.ff_down);
+        H("ffn_up_1.weight", AD, layer.ff_up1);
+        H("ffn_down_1.weight", AFF, layer.ff_down1);
+        H("attn_q.weight", AD, layer.wq);
+        H("attn_k.weight", AD, layer.wk);
+        H("attn_v.weight", AD, layer.wv);
+        H("attn_out.weight", AD, layer.wo);
+        H("attn_k_rel.weight", AD, layer.wk_rel);
+        H("conv_pw1.weight", AD, layer.conv_pw1);
+        H("conv_pw2.weight", AD, layer.conv_pw2);
+        ok &= UploadTensor<float>(*reader, (base + "conv_dw.weight").c_str(), 0,
+                                  layer.conv_dw, nullptr, error);
+        if (reader->FindTensor((base + "conv_dw.bias").c_str()) != nullptr)
+          F("conv_dw.bias", AD, layer.conv_dw_bias);
+        layer.cff_up = read_clamp(base + "ffn_up.weight");
+        layer.cff_down = read_clamp(base + "ffn_down.weight");
+        layer.cff_up1 = read_clamp(base + "ffn_up_1.weight");
+        layer.cff_down1 = read_clamp(base + "ffn_down_1.weight");
+        layer.cq = read_clamp(base + "attn_q.weight");
+        layer.ck = read_clamp(base + "attn_k.weight");
+        layer.cv = read_clamp(base + "attn_v.weight");
+        layer.co = read_clamp(base + "attn_out.weight");
+        layer.ckrel = read_clamp(base + "attn_k_rel.weight");
+        layer.cpw1 = read_clamp(base + "conv_pw1.weight");
+        layer.cpw2 = read_clamp(base + "conv_pw2.weight");
+        im.a_layers.push_back(layer);
+      }
+      if (ok && im.a_layers.empty()) {
+        if (error) *error = "mmproj conformer audio has no layers";
+        return nullptr;
+      }
+      if (!ok) return nullptr;
+    }
     if (hipMalloc(&im.ones, hidden_size * sizeof(float)) != hipSuccess) {
       if (error) *error = "mmproj ones alloc failed";
       return nullptr;
@@ -1074,6 +1552,233 @@ EncodedVision Gemma4Vision::EncodeAudio(const std::vector<float>& samples16k,
   EncodedVision out;
   std::lock_guard lock(impl_->mutex);
   auto& im = *impl_;
+  if (im.audio_conformer) {
+    // Gemma4a conformer (E2B/E4B): per-30s-chunk log-mel -> subsampling
+    // convs -> 12 conformer blocks -> out/mm projections. Mirrors
+    // llama.cpp clip_graph_gemma4a + mtmd_audio_preprocessor_gemma4a.
+    const std::uint32_t AD = im.aud_dim, AFF = im.aud_ff, AOD = im.aud_out_dim;
+    const std::uint32_t HID = hidden_;
+    constexpr float kEps = 1e-6F;
+    struct DevBuf {
+      void* p{nullptr};
+      ~DevBuf() { if (p != nullptr) (void)hipFree(p); }
+      void* get(std::size_t bytes) {
+        if (p != nullptr) (void)hipFree(p);
+        p = nullptr;
+        if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+        return p;
+      }
+    };
+    hipStream_t stream = 0;
+    const auto fail = [&](const char* what) {
+      if (error) *error = what;
+      return EncodedVision{};
+    };
+    // Sinusoidal RPE positions [13][AD] (host) -> F16 device copy.
+    DevBuf b_pos;
+    __half* pos16 = nullptr;
+    {
+      std::vector<float> pos(13u * AD);
+      const float inc = std::log(10000.0F) /
+                        static_cast<float>(std::max<std::uint32_t>(AD / 2, 1) - 1);
+      for (std::uint32_t pi = 0; pi < 13; ++pi) {
+        const float position = static_cast<float>(12 - pi);
+        for (std::uint32_t i = 0; i < AD / 2; ++i) {
+          const float scaled = position * std::exp(-static_cast<float>(i) * inc);
+          pos[pi * AD + i] = std::sin(scaled);
+          pos[pi * AD + AD / 2 + i] = std::cos(scaled);
+        }
+      }
+      pos16 = static_cast<__half*>(b_pos.get(13u * AD * sizeof(__half)));
+      if (pos16 == nullptr) return fail("gemma4 audio RPE alloc failed");
+      std::vector<__half> posh(pos.size());
+      for (std::size_t i = 0; i < pos.size(); ++i) posh[i] = __float2half(pos[i]);
+      if (hipMemcpyAsync(pos16, posh.data(), posh.size() * sizeof(__half),
+                         hipMemcpyHostToDevice, stream) != hipSuccess)
+        return fail("gemma4 audio RPE upload failed");
+    }
+    const float q_scale =
+        (1.0F / std::sqrt(static_cast<float>(AD / im.aud_heads))) /
+        std::log(2.0F);
+    const float k_scale = std::log(1.0F + std::exp(1.0F)) / std::log(2.0F);
+    std::uint32_t total_tokens = 0;
+    constexpr std::size_t kChunkSamples = 30 * 16000;
+    for (std::size_t off = 0; off < samples16k.size(); off += kChunkSamples) {
+      const std::size_t clen =
+          std::min(kChunkSamples, samples16k.size() - off);
+      std::size_t T = 0;
+      std::vector<float> mel = LogMelGemma4a(samples16k.data() + off, clen, &T);
+      if (T == 0) continue;
+      const std::uint32_t T1 = static_cast<std::uint32_t>((T - 1) / 2 + 1);
+      const std::uint32_t T2 = (T1 - 1) / 2 + 1;
+      DevBuf b_in, b_c1, b_c2, b_flat, b_x, b_tmp, b_q, b_k, b_v, b_ff, b_pw;
+      DevBuf b_glu, b_dw, b_attn, b_rpe, b_tmp16, b_cmem, b_head;
+      float* s_x = static_cast<float*>(b_x.get(static_cast<std::size_t>(T2) * AD * sizeof(float)));
+      float* s_tmp = static_cast<float*>(b_tmp.get(static_cast<std::size_t>(T2) * std::max(AD, AFF) * sizeof(float)));
+      float* s_q = static_cast<float*>(b_q.get(static_cast<std::size_t>(T2) * AD * sizeof(float)));
+      float* s_k = static_cast<float*>(b_k.get(static_cast<std::size_t>(T2) * AD * sizeof(float)));
+      float* s_v = static_cast<float*>(b_v.get(static_cast<std::size_t>(T2) * AD * sizeof(float)));
+      float* s_ff = static_cast<float*>(b_ff.get(static_cast<std::size_t>(T2) * AFF * sizeof(float)));
+      float* s_pw = static_cast<float*>(b_pw.get(static_cast<std::size_t>(T2) * 2 * AD * sizeof(float)));
+      float* s_glu = static_cast<float*>(b_glu.get(static_cast<std::size_t>(T2) * AD * sizeof(float)));
+      float* s_dw = static_cast<float*>(b_dw.get(static_cast<std::size_t>(T2) * AD * sizeof(float)));
+      float* s_attn = static_cast<float*>(b_attn.get(static_cast<std::size_t>(T2) * AD * sizeof(float)));
+      float* s_rpe = static_cast<float*>(b_rpe.get(13u * AD * sizeof(float)));
+      __half* s_tmp16 = static_cast<__half*>(b_tmp16.get(static_cast<std::size_t>(T2) * AFF * sizeof(__half)));
+      float* s_cmem = static_cast<float*>(b_cmem.get(static_cast<std::size_t>(T2) * AFF * sizeof(float)));
+      float* s_head = static_cast<float*>(b_head.get(static_cast<std::size_t>(T2) * AOD * sizeof(float)));
+      float* s_in = static_cast<float*>(b_in.get(static_cast<std::size_t>(128) * T * sizeof(float)));
+      float* s_c1 = static_cast<float*>(b_c1.get(static_cast<std::size_t>(128) * 64 * T1 * sizeof(float)));
+      float* s_c2 = static_cast<float*>(b_c2.get(static_cast<std::size_t>(32) * 32 * T2 * sizeof(float)));
+      float* s_flat = static_cast<float*>(b_flat.get(static_cast<std::size_t>(T2) * AD * sizeof(float)));
+      if (s_x == nullptr || s_tmp == nullptr || s_q == nullptr || s_k == nullptr ||
+          s_v == nullptr || s_ff == nullptr || s_pw == nullptr || s_glu == nullptr ||
+          s_dw == nullptr || s_attn == nullptr || s_rpe == nullptr ||
+          s_tmp16 == nullptr || s_cmem == nullptr || s_head == nullptr ||
+          s_in == nullptr || s_c1 == nullptr || s_c2 == nullptr || s_flat == nullptr)
+        return fail("gemma4 audio scratch alloc failed");
+      const auto gemm_clamped = [&](const Impl::ClampInfo& ci, const __half* w,
+                                    const float* x_f32, float* y,
+                                    std::uint32_t n, std::uint32_t m,
+                                    std::uint32_t k) -> bool {
+        const float* src = x_f32;
+        if (ci.has_in) {
+          hipLaunchKernelGGL(CopyClampKernel, dim3(512), dim3(256), 0, stream,
+                             s_cmem, x_f32, static_cast<std::size_t>(n) * k,
+                             ci.in_min, ci.in_max);
+          src = s_cmem;
+        }
+        kernels::F32ToF16(src, s_tmp16, static_cast<std::size_t>(n) * k, stream);
+        if (kernels::F16GemmStatus(w, s_tmp16, y, n, m, k, stream) !=
+            HIPBLAS_STATUS_SUCCESS)
+          return false;
+        if (ci.has_out)
+          hipLaunchKernelGGL(ClampKernel, dim3(512), dim3(256), 0, stream, y,
+                             static_cast<std::size_t>(n) * m, ci.out_min,
+                             ci.out_max);
+        return true;
+      };
+      if (hipMemcpyAsync(s_in, mel.data(), mel.size() * sizeof(float),
+                         hipMemcpyHostToDevice, stream) != hipSuccess)
+        return fail("gemma4 audio mel upload failed");
+      {
+        const std::size_t total1 = static_cast<std::size_t>(128) * 64 * T1;
+        hipLaunchKernelGGL(Conv2dS2Kernel,
+                           dim3(static_cast<unsigned>((total1 + 255) / 256)),
+                           dim3(256), 0, stream, s_in, im.a_sscp_w0, s_c1, 1,
+                           128, 128, static_cast<std::uint32_t>(T), 64, T1);
+        hipLaunchKernelGGL((ChannelNormReluKernel<128>),
+                           dim3(64u * T1), dim3(128), 0, stream, s_c1,
+                           im.a_sscp_norm0, s_c1, 64u * T1);
+        const std::size_t total2 = static_cast<std::size_t>(32) * 32 * T2;
+        hipLaunchKernelGGL(Conv2dS2Kernel,
+                           dim3(static_cast<unsigned>((total2 + 255) / 256)),
+                           dim3(256), 0, stream, s_c1, im.a_sscp_w1, s_c2, 128,
+                           32, 64, T1, 32, T2);
+        hipLaunchKernelGGL((ChannelNormReluKernel<32>), dim3(32u * T2),
+                           dim3(32), 0, stream, s_c2, im.a_sscp_norm1, s_c2,
+                           32u * T2);
+        const std::size_t totalf = static_cast<std::size_t>(32) * 32 * T2;
+        hipLaunchKernelGGL(FlattenConvKernel,
+                           dim3(static_cast<unsigned>((totalf + 255) / 256)),
+                           dim3(256), 0, stream, s_c2, s_flat, 32, 32, T2);
+      }
+      if (!gemm_clamped(im.a_inp_clamp, im.a_inp_proj, s_flat, s_x, T2, AD, AD))
+        return fail("gemma4 audio input projection GEMM failed");
+      const auto ffn_half = [&](const float* norm_w, const __half* wup,
+                                const Impl::ClampInfo& cup, const __half* wdown,
+                                const Impl::ClampInfo& cdown,
+                                const float* post_w) -> bool {
+        kernels::RmsNorm(s_x, norm_w, s_tmp, T2, AD, kEps, stream);
+        if (!gemm_clamped(cup, wup, s_tmp, s_ff, T2, AFF, AD)) return false;
+        hipLaunchKernelGGL(SiluInPlaceKernel, dim3(512), dim3(256), 0, stream,
+                           s_ff, static_cast<std::size_t>(T2) * AFF);
+        if (!gemm_clamped(cdown, wdown, s_ff, s_tmp, T2, AD, AFF)) return false;
+        kernels::RmsNorm(s_tmp, post_w, s_tmp, T2, AD, kEps, stream);
+        kernels::ScaleInplace(s_tmp, 0.5F, static_cast<std::size_t>(T2) * AD,
+                              stream);
+        hipLaunchKernelGGL(AddInPlaceKernel, dim3(512), dim3(256), 0, stream,
+                           s_x, s_tmp, static_cast<std::size_t>(T2) * AD);
+        return true;
+      };
+      for (const auto& layer : im.a_layers) {
+        if (!ffn_half(layer.ff_norm, layer.ff_up, layer.cff_up, layer.ff_down,
+                      layer.cff_down, layer.ff_post))
+          return fail("gemma4 audio FFN1 failed");
+        // Chunked local attention with RPE.
+        kernels::RmsNorm(s_x, layer.attn_pre, s_tmp, T2, AD, kEps, stream);
+        if (!gemm_clamped(layer.cq, layer.wq, s_tmp, s_q, T2, AD, AD) ||
+            !gemm_clamped(layer.ck, layer.wk, s_tmp, s_k, T2, AD, AD) ||
+            !gemm_clamped(layer.cv, layer.wv, s_tmp, s_v, T2, AD, AD))
+          return fail("gemma4 audio QKV GEMM failed");
+        if (kernels::F16GemmStatus(layer.wk_rel, pos16, s_rpe, 13, AD, AD,
+                                   stream) != HIPBLAS_STATUS_SUCCESS)
+          return fail("gemma4 audio RPE GEMM failed");
+        {
+          const std::uint32_t chunks = (T2 + 11) / 12;
+          hipLaunchKernelGGL(ChunkAttnKernel,
+                             dim3(chunks * im.aud_heads), dim3(384), 0, stream,
+                             s_q, s_k, s_v, s_rpe, layer.per_dim_scale,
+                             layer.per_dim_k_scale, s_attn, T2, im.aud_heads,
+                             q_scale, k_scale);
+        }
+        if (!gemm_clamped(layer.co, layer.wo, s_attn, s_tmp, T2, AD, AD))
+          return fail("gemma4 audio attn out GEMM failed");
+        kernels::RmsNorm(s_tmp, layer.attn_post, s_tmp, T2, AD, kEps, stream);
+        hipLaunchKernelGGL(AddInPlaceKernel, dim3(512), dim3(256), 0, stream,
+                           s_x, s_tmp, static_cast<std::size_t>(T2) * AD);
+        // Light convolution module.
+        kernels::RmsNorm(s_x, layer.conv_pre, s_tmp, T2, AD, kEps, stream);
+        if (!gemm_clamped(layer.cpw1, layer.conv_pw1, s_tmp, s_pw, T2, 2 * AD,
+                          AD))
+          return fail("gemma4 audio conv pw1 GEMM failed");
+        hipLaunchKernelGGL(GluKernel, dim3(512), dim3(256), 0, stream, s_pw,
+                           s_glu, static_cast<std::size_t>(T2) * AD, AD);
+        hipLaunchKernelGGL(DwConvKernel,
+                           dim3(static_cast<unsigned>(
+                               (static_cast<std::size_t>(T2) * AD + 255) / 256)),
+                           dim3(256), 0, stream, s_glu, layer.conv_dw,
+                           layer.conv_dw_bias, s_dw, T2, AD);
+        kernels::RmsNorm(s_dw, layer.conv_post, s_dw, T2, AD, kEps, stream);
+        hipLaunchKernelGGL(SiluInPlaceKernel, dim3(512), dim3(256), 0, stream,
+                           s_dw, static_cast<std::size_t>(T2) * AD);
+        if (!gemm_clamped(layer.cpw2, layer.conv_pw2, s_dw, s_attn, T2, AD, AD))
+          return fail("gemma4 audio conv pw2 GEMM failed");
+        hipLaunchKernelGGL(AddInPlaceKernel, dim3(512), dim3(256), 0, stream,
+                           s_x, s_attn, static_cast<std::size_t>(T2) * AD);
+        if (!ffn_half(layer.ff_norm1, layer.ff_up1, layer.cff_up1,
+                      layer.ff_down1, layer.cff_down1, layer.ff_post1))
+          return fail("gemma4 audio FFN2 failed");
+        kernels::RmsNorm(s_x, layer.ln2, s_x, T2, AD, kEps, stream);
+      }
+      if (!gemm_clamped(im.a_out_clamp, im.a_out_proj, s_x, s_head, T2, AOD,
+                        AD))
+        return fail("gemma4 audio out projection GEMM failed");
+      if (im.a_out_bias != nullptr)
+        hipLaunchKernelGGL(BiasAddKernel, dim3(512), dim3(256), 0, stream,
+                           s_head, im.a_out_bias, AOD,
+                           static_cast<std::size_t>(T2) * AOD);
+      kernels::RmsNorm(s_head, im.ones, s_head, T2, AOD, kEps, stream);
+      if (!gemm_clamped(im.a_mm_clamp, im.mm_a_proj, s_head, s_tmp, T2, HID,
+                        AOD))
+        return fail("gemma4 audio mm projection GEMM failed");
+      if (hipStreamSynchronize(stream) != hipSuccess)
+        return fail("gemma4 audio encode sync failed");
+      const std::size_t before = out.embeds.size();
+      out.embeds.resize(before + static_cast<std::size_t>(T2) * HID);
+      if (hipMemcpy(out.embeds.data() + before, s_tmp,
+                    static_cast<std::size_t>(T2) * HID * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        if (error) *error = "gemma4 audio embedding download failed";
+        out.embeds.clear();
+        return out;
+      }
+      total_tokens += T2;
+    }
+    out.grid_w = total_tokens;
+    out.grid_h = 1;
+    return out;
+  }
   if (im.siglip) {
     if (error)
       *error = "this mmproj has no audio projector (vision-only gemma4v)";
