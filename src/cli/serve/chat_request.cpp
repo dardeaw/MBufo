@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <iomanip>
@@ -123,7 +124,8 @@ bool ParseContent(const json::Value* content,
         return false;
       }
       try {
-        std::string_view payload = data->get_str();
+        const std::string payload_str = data->get_str();
+        std::string_view payload = payload_str;
         constexpr std::string_view kDataPrefix = "data:audio/";
         constexpr std::string_view kBase64Mark = ";base64,";
         if (payload.starts_with(kDataPrefix)) {
