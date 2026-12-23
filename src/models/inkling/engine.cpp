@@ -1938,6 +1938,87 @@ bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
   return true;
 }
 
+namespace {
+struct InklingDecodeAux {
+  const float* rel;
+  const float* rel_bank;
+  std::uint32_t rel_extent;
+  int variant;  // 0=f16, 1=f16bypos, 2=q8, 3=q4, 4=q8bypos, 5=q4bypos
+  const void* kview;
+  const void* vview;
+};
+class InklingFlashDecodeKernel final
+    : public core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const core::compute::flash_sink::FlashDecodeArgs& a) const override {
+    const auto* aux = static_cast<const InklingDecodeAux*>(a.aux);
+    auto* stream = static_cast<hipStream_t>(a.stream);
+    const float* rel_bank = aux->rel_bank;
+    switch (aux->variant) {
+      case 0:
+        kernels::AttentionDecode(
+            a.q, static_cast<const __half*>(a.k_cache),
+            static_cast<const __half*>(a.v_cache), a.sinks, aux->rel,
+            rel_bank, a.out, a.start_pos, a.kv_len, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      case 1:
+        kernels::AttentionDecodeByPos(
+            a.q, static_cast<const __half*>(a.k_cache),
+            static_cast<const __half*>(a.v_cache), a.sinks, aux->rel,
+            rel_bank, a.out, a.start_pos_ptr, a.window, a.heads, a.kv_heads,
+            a.d, aux->rel_extent, a.score_scale, stream, a.partials);
+        break;
+      case 2:
+        kernels::AttentionDecodeQ8(
+            a.q, *static_cast<const kernels::BlockedKvQ8View*>(aux->kview),
+            *static_cast<const kernels::BlockedKvQ8View*>(aux->vview), a.sinks,
+            aux->rel, rel_bank, a.out, a.start_pos, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      case 3:
+        kernels::AttentionDecodeQ8(
+            a.q, *static_cast<const kernels::BlockedKvQ8View*>(aux->kview),
+            *static_cast<const kernels::BlockedKvQ4View*>(aux->vview), a.sinks,
+            aux->rel, rel_bank, a.out, a.start_pos, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      case 4:
+        kernels::AttentionDecodeQ8ByPos(
+            a.q, *static_cast<const kernels::BlockedKvQ8View*>(aux->kview),
+            *static_cast<const kernels::BlockedKvQ8View*>(aux->vview), a.sinks,
+            aux->rel, rel_bank, a.out, a.start_pos_ptr, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      case 5:
+        kernels::AttentionDecodeQ8ByPos(
+            a.q, *static_cast<const kernels::BlockedKvQ8View*>(aux->kview),
+            *static_cast<const kernels::BlockedKvQ4View*>(aux->vview), a.sinks,
+            aux->rel, rel_bank, a.out, a.start_pos_ptr, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      default:
+        return false;
+    }
+    return true;
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "inkling_f16_q8_splitk";
+  }
+};
+}  // namespace
+
+const core::compute::flash_sink::IFlashDecodeKernel& DecodeKernel() {
+  static const InklingFlashDecodeKernel kInstance;
+  return kInstance;
+}
+
 bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
                            std::uint32_t start_pos, const float* msg_q,
                            const float* msg_k, const float* msg_v,
@@ -2408,11 +2489,19 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         kernels::StoreKvQ8ByPos(d_k_, d_v_, kview, vview, d_pos_,
                                 cfg.num_kv_heads, cfg.head_dim, stream_,
                                 window);
-        kernels::AttentionDecodeQ8ByPos(
-            d_q_, kview, vview, d_sink_, d_rel_,
-            static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_,
-            d_pos_, window, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
-            cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
+        {
+          const InklingDecodeAux aux{
+              d_rel_, static_cast<const float*>(lw.attn_rel_bias.device),
+              cfg.rel_extent,
+              std::is_same_v<VCodec, ::mbufo::core::compute::blocked_kv::KvCodecQ4>
+                  ? 5
+                  : 4,
+              &kview, &vview};
+          (void)DecodeKernel().Decode(
+              {d_q_, nullptr, nullptr, d_sink_, d_attn_out_, 1, 0, 0,
+               lw.q_heads, cfg.num_kv_heads, cfg.head_dim, window, kAttnScale,
+               stream_, d_attn_splitk_, 0, &aux, 0, 0, d_pos_, 0});
+        }
       };
       if (kv_mode_ == KvMode::kK8V4) {
         run_blocked_by_pos(blocked_kv::KvCodecQ4{});
@@ -2424,12 +2513,17 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
           d_k_, d_v_, static_cast<__half*>(k_cache_[kv_plane]),
           static_cast<__half*>(v_cache_[kv_plane]), d_pos_, cfg.num_kv_heads,
           cfg.head_dim, stream_, window);
-      kernels::AttentionDecodeByPos(
-          d_q_, static_cast<const __half*>(k_cache_[kv_plane]),
-          static_cast<const __half*>(v_cache_[kv_plane]), d_sink_, d_rel_,
-          static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_,
-          d_pos_, window, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
-          cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
+      {
+        const InklingDecodeAux aux{
+            d_rel_, static_cast<const float*>(lw.attn_rel_bias.device),
+            cfg.rel_extent, 1, nullptr, nullptr};
+        (void)DecodeKernel().Decode(
+            {d_q_, static_cast<const __half*>(k_cache_[kv_plane]),
+             static_cast<const __half*>(v_cache_[kv_plane]), d_sink_,
+             d_attn_out_, 1, 0, 0, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
+             window, kAttnScale, stream_, d_attn_splitk_, 0, &aux, 0, 0,
+             d_pos_, 0});
+      }
     }
   } else if (kv_mode_ != KvMode::kF16) {
     const kernels::BlockedKvQ8View kview =
@@ -2548,11 +2642,19 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
             static_cast<std::uint8_t*>(v_cache_[kv_plane]),
             static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
     if (n == 1) {
-      kernels::AttentionDecodeQ8(
-          d_q_, kview, vview, d_sink_, d_rel_,
-          static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_,
-          start_pos, window, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
-          cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
+      {
+        const InklingDecodeAux aux{
+            d_rel_, static_cast<const float*>(lw.attn_rel_bias.device),
+            cfg.rel_extent,
+            std::is_same_v<VCodec, ::mbufo::core::compute::blocked_kv::KvCodecQ4>
+                ? 3
+                : 2,
+            &kview, &vview};
+        (void)DecodeKernel().Decode(
+            {d_q_, nullptr, nullptr, d_sink_, d_attn_out_, 1, start_pos,
+             start_pos + 1, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
+             window, kAttnScale, stream_, d_attn_splitk_, 0, &aux});
+      }
     } else {
       kernels::AttentionPrefillQ8(
           d_q_, kview, vview, d_sink_, d_rel_,
@@ -2572,12 +2674,17 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
                         cfg.num_kv_heads, cfg.head_dim, stream_, window);
   g_prof.res_qkv_ms += ProfTick(stream_, &prof_lt);
   if (n == 1) {
-    kernels::AttentionDecode(
-        d_q_, static_cast<const __half*>(k_cache_[kv_plane]),
-        static_cast<const __half*>(v_cache_[kv_plane]), d_sink_, d_rel_,
-        static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_,
-        start_pos, start_pos + n, window, lw.q_heads, cfg.num_kv_heads,
-        cfg.head_dim, cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
+    {
+      const InklingDecodeAux aux{d_rel_,
+                                 static_cast<const float*>(lw.attn_rel_bias.device),
+                                 cfg.rel_extent, 0, nullptr, nullptr};
+      (void)DecodeKernel().Decode(
+          {d_q_, static_cast<const __half*>(k_cache_[kv_plane]),
+           static_cast<const __half*>(v_cache_[kv_plane]), d_sink_,
+           d_attn_out_, 1, start_pos, start_pos + n, lw.q_heads,
+           cfg.num_kv_heads, cfg.head_dim, window, kAttnScale, stream_,
+           d_attn_splitk_, 0, &aux});
+    }
   } else {
     kernels::AttentionPrefill(
         d_q_, static_cast<const __half*>(k_cache_[kv_plane]),

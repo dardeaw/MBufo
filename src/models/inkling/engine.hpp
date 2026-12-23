@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_INKLING_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <memory>
@@ -23,6 +24,12 @@
 #include "src/models/qwen/tokenizer.hpp"
 
 namespace mbufo::models::inkling {
+
+/// Shared decode-attention kernel for this engine (F16/Q8 split-K
+/// decode variants). Declared here so the runner's FlashDecodeKernel()
+/// override returns the exact object the decode loop executes.
+[[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+DecodeKernel();
 
 struct ModelOptions {
   std::uint32_t max_context = 32768;
