@@ -1595,6 +1595,113 @@ struct Session::Impl {
   }
 };
 
+namespace {
+
+// Sliding-window KV compaction. SWA layers only ever attend the last
+// `sliding_window` positions, so their caches are allocated at window size
+// (plus margin and one chunk) instead of max_context: before a chunk write
+// that would overflow, the live tail moves down to slot 0 and the layer
+// origin advances. Stored K rows keep absolute RoPE; every other access
+// stays in absolute positions and rebases cache pointers by origin*row.
+// Rolling back before `origin` would lose compacted-away rows, so Sync and
+// DecodeBatch guard incremental reuse with a full resync instead.
+// Templated on the Impl type (Session::Impl is private; same trick as
+// SnapshotLayers below).
+constexpr std::uint32_t kSwaKeepMargin = 16;
+
+template <typename I>
+void CompactSwaKv(I& impl, const Config& c, std::uint32_t il,
+                  std::uint32_t start_pos, std::uint32_t n,
+                  hipStream_t stream) {
+  if (il >= impl.kv_origin.size() || !c.LayerIsSwa(il) ||
+      c.sliding_window == 0)
+    return;
+  const std::uint32_t slots = impl.kv_slots[il];
+  const std::uint32_t origin = impl.kv_origin[il];
+  if (slots == 0 || start_pos - origin + n <= slots) return;
+  const std::uint32_t keep_from =
+      start_pos > c.sliding_window + kSwaKeepMargin
+          ? start_pos - (c.sliding_window + kSwaKeepMargin)
+          : 0;
+  if (keep_from <= origin) return;
+  const std::uint32_t from_slot = keep_from - origin;
+  const std::uint32_t rows = start_pos - keep_from;
+  // Downward shift via a staging buffer (in-place D2D copies with overlap
+  // are not portable). Staging is a few MiB at most and reused across calls.
+  auto shift_down = [&](std::uint8_t* base, std::uint32_t row_bytes) {
+    const std::size_t bytes = static_cast<std::size_t>(rows) * row_bytes;
+    if (impl.kv_compact_stage == nullptr ||
+        impl.kv_compact_stage_cap < bytes) {
+      if (impl.kv_compact_stage != nullptr)
+        (void)hipFree(impl.kv_compact_stage);
+      impl.kv_compact_stage = nullptr;
+      impl.kv_compact_stage_cap = 0;
+      std::uint8_t* stage = nullptr;
+      if (hipMalloc(&stage, bytes) == hipSuccess) {
+        impl.kv_compact_stage = stage;
+        impl.kv_compact_stage_cap = bytes;
+      }
+    }
+    if (impl.kv_compact_stage != nullptr) {
+      (void)hipMemcpyAsync(impl.kv_compact_stage,
+                           base + static_cast<std::size_t>(from_slot) *
+                                      row_bytes,
+                           bytes, hipMemcpyDeviceToDevice, stream);
+      (void)hipMemcpyAsync(base, impl.kv_compact_stage, bytes,
+                           hipMemcpyDeviceToDevice, stream);
+      return;
+    }
+    // No staging available: ascending 1-row copies are exact for a downward
+    // shift (destination row r-from_slot is never a future source row).
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      (void)hipMemcpyAsync(base + static_cast<std::size_t>(r) * row_bytes,
+                           base + static_cast<std::size_t>(from_slot + r) *
+                                      row_bytes,
+                           row_bytes, hipMemcpyDeviceToDevice, stream);
+    }
+  };
+  if (impl.kv_bk[il] != nullptr) {
+    shift_down(impl.kv_bk[il], impl.kv_row_bytes_k[il]);
+    shift_down(impl.kv_bv[il], impl.kv_row_bytes_v[il]);
+  } else if (impl.kv_k[il] != nullptr) {
+    const std::uint32_t row_bytes = impl.kv_stride[il] * sizeof(__half);
+    shift_down(reinterpret_cast<std::uint8_t*>(impl.kv_k[il]), row_bytes);
+    shift_down(reinterpret_cast<std::uint8_t*>(impl.kv_v[il]), row_bytes);
+  } else {
+    return;
+  }
+  impl.kv_origin[il] = keep_from;
+  if (il == impl.mtp_blk_layer) {
+    impl.mtp_blk_dirty = true;
+    impl.mtp_blk_len = 0;
+  }
+}
+
+template <typename I>
+std::uint32_t KvOriginOf(const I& impl, std::uint32_t il) {
+  return il < impl.kv_origin.size() ? impl.kv_origin[il] : 0;
+}
+
+// Smallest origin over compacted SWA layers (0 when none compacted yet).
+template <typename I>
+std::uint32_t MinSwaOrigin(const I& impl, const Config& c) {
+  std::uint32_t m = 0;
+  bool any = false;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (!c.LayerIsSwa(il) || il >= impl.kv_origin.size()) continue;
+    if (!any || impl.kv_origin[il] < m) m = impl.kv_origin[il];
+    any = true;
+  }
+  return m;
+}
+
+template <typename I>
+void ResetKvOrigins(I& impl) {
+  std::fill(impl.kv_origin.begin(), impl.kv_origin.end(), 0u);
+}
+
+}  // namespace
+
 Session::Session(std::shared_ptr<Model> model)
     : model_(std::move(model)), impl_(std::make_unique<Impl>()) {}
 
@@ -1758,107 +1865,6 @@ void Session::SetRoundLogprobs(std::optional<std::uint32_t> count) {
 }
 
 namespace {
-
-namespace {
-
-// Sliding-window KV compaction. SWA layers only ever attend the last
-// `sliding_window` positions, so their caches are allocated at window size
-// (plus margin and one chunk) instead of max_context: before a chunk write
-// that would overflow, the live tail moves down to slot 0 and the layer
-// origin advances. Stored K rows keep absolute RoPE; every other access
-// stays in absolute positions and rebases cache pointers by origin*row.
-// Rolling back before `origin` would lose compacted-away rows, so Sync and
-// DecodeBatch guard incremental reuse with a full resync instead.
-constexpr std::uint32_t kSwaKeepMargin = 16;
-
-void CompactSwaKv(Session::Impl& impl, const Config& c, std::uint32_t il,
-                  std::uint32_t start_pos, std::uint32_t n,
-                  hipStream_t stream) {
-  if (il >= impl.kv_origin.size() || !c.LayerIsSwa(il) ||
-      c.sliding_window == 0)
-    return;
-  const std::uint32_t slots = impl.kv_slots[il];
-  const std::uint32_t origin = impl.kv_origin[il];
-  if (slots == 0 || start_pos - origin + n <= slots) return;
-  const std::uint32_t keep_from =
-      start_pos > c.sliding_window + kSwaKeepMargin
-          ? start_pos - (c.sliding_window + kSwaKeepMargin)
-          : 0;
-  if (keep_from <= origin) return;
-  const std::uint32_t from_slot = keep_from - origin;
-  const std::uint32_t rows = start_pos - keep_from;
-  // Downward shift via a staging buffer (in-place D2D copies with overlap
-  // are not portable). Staging is a few MiB at most and reused across calls.
-  auto shift_down = [&](std::uint8_t* base, std::uint32_t row_bytes) {
-    const std::size_t bytes = static_cast<std::size_t>(rows) * row_bytes;
-    if (impl.kv_compact_stage == nullptr ||
-        impl.kv_compact_stage_cap < bytes) {
-      if (impl.kv_compact_stage != nullptr)
-        (void)hipFree(impl.kv_compact_stage);
-      impl.kv_compact_stage = nullptr;
-      impl.kv_compact_stage_cap = 0;
-      std::uint8_t* stage = nullptr;
-      if (hipMalloc(&stage, bytes) == hipSuccess) {
-        impl.kv_compact_stage = stage;
-        impl.kv_compact_stage_cap = bytes;
-      }
-    }
-    if (impl.kv_compact_stage != nullptr) {
-      (void)hipMemcpyAsync(impl.kv_compact_stage,
-                           base + static_cast<std::size_t>(from_slot) *
-                                      row_bytes,
-                           bytes, hipMemcpyDeviceToDevice, stream);
-      (void)hipMemcpyAsync(base, impl.kv_compact_stage, bytes,
-                           hipMemcpyDeviceToDevice, stream);
-      return;
-    }
-    // No staging available: ascending 1-row copies are exact for a downward
-    // shift (destination row r-from_slot is never a future source row).
-    for (std::uint32_t r = 0; r < rows; ++r) {
-      (void)hipMemcpyAsync(base + static_cast<std::size_t>(r) * row_bytes,
-                           base + static_cast<std::size_t>(from_slot + r) *
-                                      row_bytes,
-                           row_bytes, hipMemcpyDeviceToDevice, stream);
-    }
-  };
-  if (impl.kv_bk[il] != nullptr) {
-    shift_down(impl.kv_bk[il], impl.kv_row_bytes_k[il]);
-    shift_down(impl.kv_bv[il], impl.kv_row_bytes_v[il]);
-  } else if (impl.kv_k[il] != nullptr) {
-    const std::uint32_t row_bytes = impl.kv_stride[il] * sizeof(__half);
-    shift_down(reinterpret_cast<std::uint8_t*>(impl.kv_k[il]), row_bytes);
-    shift_down(reinterpret_cast<std::uint8_t*>(impl.kv_v[il]), row_bytes);
-  } else {
-    return;
-  }
-  impl.kv_origin[il] = keep_from;
-  if (il == impl.mtp_blk_layer) {
-    impl.mtp_blk_dirty = true;
-    impl.mtp_blk_len = 0;
-  }
-}
-
-std::uint32_t KvOriginOf(const Session::Impl& impl, std::uint32_t il) {
-  return il < impl.kv_origin.size() ? impl.kv_origin[il] : 0;
-}
-
-// Smallest origin over compacted SWA layers (0 when none compacted yet).
-std::uint32_t MinSwaOrigin(const Session::Impl& impl, const Config& c) {
-  std::uint32_t m = 0;
-  bool any = false;
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (!c.LayerIsSwa(il) || il >= impl.kv_origin.size()) continue;
-    if (!any || impl.kv_origin[il] < m) m = impl.kv_origin[il];
-    any = true;
-  }
-  return m;
-}
-
-void ResetKvOrigins(Session::Impl& impl) {
-  std::fill(impl.kv_origin.begin(), impl.kv_origin.end(), 0u);
-}
-
-}  // namespace
 
 constexpr std::uint32_t kSnapshotMagic = 0x4E533447u;  // "G4SN"
 constexpr std::uint32_t kSnapshotVersion = 3;  // v3: SWA layers carry live rows only, per-layer origin in SnapshotLayer
