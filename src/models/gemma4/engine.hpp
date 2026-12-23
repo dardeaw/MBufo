@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_GEMMA4_ENGINE_HPP_
 
 #include <cstdint>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
 #include <memory>
 #include <span>
@@ -16,6 +17,13 @@
 #include "src/models/qwen/tokenizer.hpp"
 
 namespace mbufo::models::gemma4 {
+
+/// Shared decode-attention kernel for this engine (blocked Split-K
+/// ladder + F16 fallback). Declared here so the runner's
+/// FlashDecodeKernel() override returns the exact object the decode
+/// loop executes.
+[[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+DecodeKernel();
 
 struct ModelOptions {
   std::uint32_t max_context = 8192;

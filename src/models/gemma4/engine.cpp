@@ -2231,6 +2231,80 @@ void Session::SwaShiftedKV(Session& s, std::uint32_t kv_layer,
   }
 }
 
+namespace {
+struct Gemma4DecodeAux {
+  const std::uint32_t* sp;
+  std::uint32_t shifted;
+  bool shifted_window;
+  std::uint32_t route2;
+  bool blocked_ladder;
+  std::uint32_t kv_stride;
+  bool layer_is_swa;
+  std::uint32_t sliding_window;
+};
+class Gemma4FlashDecodeKernel final
+    : public core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const core::compute::flash_sink::FlashDecodeArgs& a) const override {
+    const auto* aux = static_cast<const Gemma4DecodeAux*>(a.aux);
+    const auto* k2 = static_cast<const std::uint8_t*>(a.k_cache);
+    const auto* v2 = static_cast<const std::uint8_t*>(a.v_cache);
+    auto* stream = static_cast<hipStream_t>(a.stream);
+    if (!aux->blocked_ladder) {
+      kernels::Attention(a.q, static_cast<const __half*>(a.k_cache),
+                         static_cast<const __half*>(a.v_cache), a.out, a.n_tokens, a.start_pos,
+                         a.heads, a.kv_heads, a.d, aux->kv_stride,
+                         aux->layer_is_swa ? aux->sliding_window : 0, stream);
+      return true;
+    }
+    const std::uint32_t base = aux->shifted_window ? aux->shifted : a.start_pos;
+    bool ran = false;
+    if (a.n_tokens <= 8 && a.key_block_bytes == 34 &&
+        a.value_block_bytes == 34 && a.d == 256 &&
+        getenv("GEMMA4_NO_ROWCHUNK_ATTN") == nullptr) {
+      ran = ::mbufo::core::compute::blocked_splitk::
+          AttentionBlockedSplitKRowChunk<
+              ::mbufo::core::compute::blocked_splitk::KvCodecQ8, 256>(
+          a.q, k2, v2, a.out, a.n_tokens, aux->sp, base + a.n_tokens, a.heads,
+          a.kv_heads, a.d, stream, 1.0F, a.key_block_bytes,
+          a.value_block_bytes, a.partials,
+          ::mbufo::core::compute::blocked_splitk::
+              AttentionBlockedSplitKScratchBytes(),
+          128);
+    }
+    if (!ran &&
+        aux->route2 ==
+            static_cast<std::uint32_t>(
+                ::mbufo::core::compute::attention_dispatcher::
+                    AttentionRoute::kBlockedSplitK) &&
+        getenv("GEMMA4_NO_BLOCKED_SPLITK") == nullptr) {
+      ran = ::mbufo::core::compute::blocked_splitk::AttentionBlockedSplitK<
+          ::mbufo::core::compute::blocked_splitk::KvCodecQ8, 256>(
+          a.q, k2, v2, a.out, a.n_tokens, aux->sp, base + a.n_tokens, a.heads,
+          a.kv_heads, a.d, stream, 1.0F, a.key_block_bytes,
+          a.value_block_bytes, a.partials,
+          ::mbufo::core::compute::blocked_splitk::
+              AttentionBlockedSplitKScratchBytes());
+    }
+    if (!ran) {
+      kernels::AttentionBlocked(a.q, k2, v2, a.out, a.n_tokens, aux->sp,
+                                a.heads, a.kv_heads, a.d, stream,
+                                a.key_block_bytes, a.value_block_bytes);
+    }
+    return true;
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "gemma4_blocked_splitk";
+  }
+};
+}  // namespace
+
+const core::compute::flash_sink::IFlashDecodeKernel& DecodeKernel() {
+  static const Gemma4FlashDecodeKernel kInstance;
+  return kInstance;
+}
+
 void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
                                 std::uint32_t n, std::uint32_t start_pos,
                                 hipStream_t stream) {
@@ -2312,47 +2386,34 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
             ((sp == s.impl_->d_pos_win) ? shifted : start_pos) + n;
         const attn_disp::AttentionRoute attn_route2 =
             attn_disp::RouteAttention(attn_in, attn_policy);
-        bool ran_blocked_splitk = false;
-        // Narrow decode / verify rows (n <= 8) over Q8 blocks: the core row-chunk Split-K (also serves short windows; a row's
-        // split depends only on its own length). GEMMA4_NO_ROWCHUNK_ATTN=1 keeps the length-sized Split-K / scalar read.
-        if (n <= 8 && k_block_bytes == 34 && v_block_bytes == 34 && head_dim == 256 &&
-            getenv("GEMMA4_NO_ROWCHUNK_ATTN") == nullptr) {
-          const std::uint32_t rc_base = (sp == s.impl_->d_pos_win) ? shifted : start_pos;
-          ran_blocked_splitk =
-              ::mbufo::core::compute::blocked_splitk::AttentionBlockedSplitKRowChunk<
-                  ::mbufo::core::compute::blocked_splitk::KvCodecQ8, 256>(
-                  s.impl_->qbuf, k2, v2, s.impl_->attn_out, n, sp, rc_base + n, c.num_heads, kv_heads, head_dim,
-                  stream, 1.0F, k_block_bytes, v_block_bytes, s.impl_->splitk_partials,
-                  ::mbufo::core::compute::blocked_splitk::AttentionBlockedSplitKScratchBytes(), 128);
-        }
         if (getenv("GEMMA4_DUMP_ROUTE") != nullptr && il < 8)
           std::fprintf(stderr, "[route] il=%u n=%u route2=%d blocked=%d\n", il, n,
                        (int)attn_route2, (int)use_blocked);
-        if (!ran_blocked_splitk && attn_route2 == attn_disp::AttentionRoute::kBlockedSplitK &&
-            getenv("GEMMA4_NO_BLOCKED_SPLITK") == nullptr) {
-          const std::uint32_t base =
-              (sp == s.impl_->d_pos_win) ? shifted : start_pos;
-          ran_blocked_splitk =
-              ::mbufo::core::compute::blocked_splitk::AttentionBlockedSplitK<
-                  ::mbufo::core::compute::blocked_splitk::KvCodecQ8, 256>(
-                  s.impl_->qbuf, k2, v2, s.impl_->attn_out, n, sp, base + n,
-                  c.num_heads, kv_heads, head_dim, stream, 1.0F,
-                  k_block_bytes, v_block_bytes, s.impl_->splitk_partials,
-                  ::mbufo::core::compute::blocked_splitk::
-                      AttentionBlockedSplitKScratchBytes());
-        }
-        if (!ran_blocked_splitk) {
-          kernels::AttentionBlocked(s.impl_->qbuf, k2, v2, s.impl_->attn_out, n,
-                                    sp, c.num_heads, kv_heads, head_dim,
-                                    stream, k_block_bytes, v_block_bytes);
+        {
+          const Gemma4DecodeAux aux{sp, shifted, sp == s.impl_->d_pos_win,
+                                    static_cast<std::uint32_t>(attn_route2), true,
+                                    s.impl_->kv_stride[kv_layer],
+                                    c.LayerIsSwa(il), c.sliding_window};
+          (void)DecodeKernel().Decode(
+              {s.impl_->qbuf, k2, v2, nullptr, s.impl_->attn_out, n, start_pos,
+               attn_in.kv_len, c.num_heads, kv_heads, head_dim, 0, 1.0F, stream,
+               s.impl_->splitk_partials,
+               ::mbufo::core::compute::blocked_splitk::
+                   AttentionBlockedSplitKScratchBytes(),
+               &aux, k_block_bytes, v_block_bytes, sp, 0});
         }
       }
     } else {
-      kernels::Attention(s.impl_->qbuf, s.impl_->kv_k[kv_layer],
-                         s.impl_->kv_v[kv_layer], s.impl_->attn_out, n, start_pos,
-                         c.num_heads, kv_heads, head_dim,
-                         s.impl_->kv_stride[kv_layer],
-                         c.LayerIsSwa(il) ? c.sliding_window : 0, stream);
+      {
+        const Gemma4DecodeAux aux{nullptr, 0, false, 0, false,
+                                  s.impl_->kv_stride[kv_layer],
+                                  c.LayerIsSwa(il), c.sliding_window};
+        (void)DecodeKernel().Decode(
+            {s.impl_->qbuf, s.impl_->kv_k[kv_layer], s.impl_->kv_v[kv_layer],
+             nullptr, s.impl_->attn_out, n, start_pos, start_pos + n,
+             c.num_heads, kv_heads, head_dim, 0, 1.0F, stream, nullptr, 0,
+             &aux});
+      }
       if (getenv("GEMMA4_DUMP_KVATTN") != nullptr && (il == 0 || il == 6) && n <= 4) {
         hipDeviceSynchronize();
         const std::size_t kw2 =

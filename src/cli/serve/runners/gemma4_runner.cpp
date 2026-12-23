@@ -586,8 +586,7 @@ public:
   }
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
-    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-gemma4"};
-    return kKernel;
+    return mbufo::models::gemma4::DecodeKernel();
   }
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
