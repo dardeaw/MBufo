@@ -1429,7 +1429,8 @@ template <std::uint32_t kQ>
 __global__ void __launch_bounds__(32 * kRcWaves) AttentionRowChunkF16Kernel(
     const float* __restrict__ q, const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     float* __restrict__ partial_ml, float* __restrict__ partial_acc, std::uint32_t query_pos, std::uint32_t kv_len,
-    std::uint32_t heads, std::uint32_t kv_stride, std::uint32_t splits) {
+    std::uint32_t heads, std::uint32_t kv_stride, std::uint32_t splits,
+    std::uint32_t head_off) {
   constexpr std::uint32_t kD = 512, kU = 8;
   const std::uint32_t kvh = blockIdx.x, t = blockIdx.y, s = blockIdx.z;
   const std::uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
@@ -1437,7 +1438,7 @@ __global__ void __launch_bounds__(32 * kRcWaves) AttentionRowChunkF16Kernel(
   const std::uint32_t n_kv = (pos_q + 1u < kv_len) ? (pos_q + 1u) : kv_len;
   const std::uint32_t chunk = RcChunkKeys(n_kv);
   const std::uint32_t k_beg = s * chunk;
-  const std::size_t h_base = static_cast<std::size_t>(t) * heads + kvh * kQ;
+  const std::size_t h_base = static_cast<std::size_t>(t) * heads + kvh * kQ + head_off;
   if (k_beg >= n_kv) {  // uniform over the block: this split is past the row's end
     if (tid < kQ) {
       partial_ml[((h_base + tid) * splits + s) * 2u] = -INFINITY;
@@ -2282,6 +2283,11 @@ void AttentionCross(const float* q, const __half* k_cache,
        (d == 512u && heads == 16u && kv_heads == 2u) ||
        // E-models (8 query heads): only the row-chunk kernel serves them (it is templated on the group size)
        (d == 512u && kv_heads != 0u && heads % kv_heads == 0u && (heads / kv_heads == 8u || heads / kv_heads == 4u) &&
+        window == 0u && getenv("GEMMA4_NO_ROWCHUNK_ATTN") == nullptr) ||
+       // 12B-class full layers: 16 query heads over 1 kv head (group 16). The
+       // row-chunk kernel is register/LDS-heavy per query head, so the launcher
+       // below serves it as two kQ=8 head-offset launches into the same partials.
+       (d == 512u && kv_heads != 0u && heads % kv_heads == 0u && heads / kv_heads == 16u &&
         window == 0u && getenv("GEMMA4_NO_ROWCHUNK_ATTN") == nullptr));
   if (splitk_shape) {
     const std::uint32_t pos_last = query_pos + n_tokens - 1u;
@@ -2301,7 +2307,7 @@ void AttentionCross(const float* q, const __half* k_cache,
     if (splits > 64u) splits = 64u;
 
     // Global layers (d == 512, window 0): row-chunk kernel (GEMMA4_NO_ROWCHUNK_ATTN=1 keeps the per-key kernels below).
-    const bool row_chunk = d == 512u && kv_heads != 0u && (heads / kv_heads == 8u || heads / kv_heads == 4u) &&
+    const bool row_chunk = d == 512u && kv_heads != 0u && (heads / kv_heads == 8u || heads / kv_heads == 4u || heads / kv_heads == 16u) &&
                            heads % kv_heads == 0u && window == 0u && getenv("GEMMA4_NO_ROWCHUNK_ATTN") == nullptr;
     static float* s_partial_ml = nullptr;
     static float* s_partial_acc = nullptr;
@@ -2328,14 +2334,24 @@ void AttentionCross(const float* q, const __half* k_cache,
         const std::uint32_t hi_t = (pos_t + 1u < kv_len) ? (pos_t + 1u) : kv_len;
         if (hi_t != 0u && RcSplits(hi_t) > rc_splits) rc_splits = RcSplits(hi_t);
       }
-      if (heads / kv_heads == 8u) {
+      const std::uint32_t grp = heads / kv_heads;
+      if (grp == 16u) {
+        // Two kQ=8 launches (heads 0..7, 8..15 of the single kv head) into the
+        // same per-head partials; the merge kernel is offset-agnostic.
         hipLaunchKernelGGL((AttentionRowChunkF16Kernel<8>), dim3(kv_heads, n_tokens, rc_splits), dim3(32 * kRcWaves), 0,
                            stream, q, k_cache, v_cache, s_partial_ml, s_partial_acc, query_pos, kv_len, heads, kv_stride,
-                           rc_splits);
+                           rc_splits, 0u);
+        hipLaunchKernelGGL((AttentionRowChunkF16Kernel<8>), dim3(kv_heads, n_tokens, rc_splits), dim3(32 * kRcWaves), 0,
+                           stream, q, k_cache, v_cache, s_partial_ml, s_partial_acc, query_pos, kv_len, heads, kv_stride,
+                           rc_splits, 8u);
+      } else if (grp == 8u) {
+        hipLaunchKernelGGL((AttentionRowChunkF16Kernel<8>), dim3(kv_heads, n_tokens, rc_splits), dim3(32 * kRcWaves), 0,
+                           stream, q, k_cache, v_cache, s_partial_ml, s_partial_acc, query_pos, kv_len, heads, kv_stride,
+                           rc_splits, 0u);
       } else {
         hipLaunchKernelGGL((AttentionRowChunkF16Kernel<4>), dim3(kv_heads, n_tokens, rc_splits), dim3(32 * kRcWaves), 0,
                            stream, q, k_cache, v_cache, s_partial_ml, s_partial_acc, query_pos, kv_len, heads, kv_stride,
-                           rc_splits);
+                           rc_splits, 0u);
       }
       hipLaunchKernelGGL(AttentionSplitKMergeKernel, dim3(heads, n_tokens), dim3(128), 0, stream, s_partial_ml,
                          s_partial_acc, out, heads, d, rc_splits);
