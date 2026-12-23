@@ -116,6 +116,74 @@ void LaunchSingle(const void* w, std::size_t row_bytes, const float* x, float* y
                      static_cast<std::uint32_t>(k));
 }
 
+// Q6_K single-token GEMV (same wave geometry as QuantGemvSingleKernel).
+// Block layout per Traits<Q6_K>::Element (210 B / 256 elems): ql[128] @0,
+// qh[64] @128, int8 scales[16] @192, fp16 d @208; value =
+// d * scale * (((qh-bits << 4) | ql-nibble) - 32). No min term.
+template <int kRows>
+__global__ __launch_bounds__(128) void QuantGemvQ6KSingleKernel(
+    const std::uint8_t* __restrict__ w, std::size_t row_bytes,
+    const float* __restrict__ x, float* __restrict__ y, std::uint32_t m,
+    std::uint32_t k) {
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t wave = threadIdx.x >> 5u;
+  const std::uint32_t row0 = (blockIdx.x * 4u + wave) * kRows;
+  if (row0 >= m) return;
+  const std::uint8_t* rp[kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r)
+    rp[r] = w + static_cast<std::size_t>(row0 + r < m ? row0 + r : row0) * row_bytes;
+  float sum[kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) sum[r] = 0.0F;
+  const std::uint32_t nsub = k / 16u;
+  for (std::uint32_t s = lane; s < nsub; s += 32u) {
+    const std::uint32_t blk = s >> 4;
+    const std::uint32_t e0 = (s & 15u) * 16u;  // first element in block
+    const float4* xb = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(s) * 16u);
+    const float xv[16] = {xb[0].x, xb[0].y, xb[0].z, xb[0].w, xb[1].x, xb[1].y,
+                          xb[1].z, xb[1].w, xb[2].x, xb[2].y, xb[2].z, xb[2].w,
+                          xb[3].x, xb[3].y, xb[3].z, xb[3].w};
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const std::uint8_t* b = rp[r] + static_cast<std::size_t>(blk) * 210u;
+      const float d = __half2float(__builtin_bit_cast(
+          __half, static_cast<std::uint16_t>(b[208] | (b[209] << 8))));
+#pragma unroll
+      for (int ei = 0; ei < 16; ++ei) {
+        const std::uint32_t e = e0 + ei;
+        const std::uint32_t n = e >> 7, rem = e & 127u, l = rem & 31u, q = rem >> 5;
+        const unsigned lo_byte = b[n * 64u + l + (q & 1u) * 32u];
+        const unsigned lo = (q >= 2u) ? (lo_byte >> 4) : (lo_byte & 0xFu);
+        const unsigned hb = (b[128u + n * 32u + l] >> (2u * q)) & 3u;
+        const int v = static_cast<int>((hb << 4) | lo) - 32;
+        const float sc = static_cast<float>(
+            static_cast<std::int8_t>(b[192u + n * 8u + (l >> 4) + 2u * q]));
+        sum[r] += d * sc * static_cast<float>(v) * xv[ei];
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    float v = sum[r];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
+    if (lane == 0 && row0 + r < m) y[row0 + r] = v;
+  }
+}
+
+template <int kRows>
+void LaunchSingleQ6K(const void* w, std::size_t row_bytes, const float* x,
+                     float* y, std::size_t m, std::size_t k,
+                     hipStream_t stream) {
+  const std::size_t waves = (m + kRows - 1) / kRows;
+  hipLaunchKernelGGL((QuantGemvQ6KSingleKernel<kRows>),
+                     dim3(static_cast<unsigned>((waves + 3) / 4)), dim3(128), 0,
+                     stream, static_cast<const std::uint8_t*>(w), row_bytes, x,
+                     y, static_cast<std::uint32_t>(m),
+                     static_cast<std::uint32_t>(k));
+}
+
 }  // namespace
 
 bool QuantGemvSingle(const void* w, int type, const float* x, float* y, std::size_t m, std::size_t k,
@@ -132,6 +200,9 @@ bool QuantGemvSingle(const void* w, int type, const float* x, float* y, std::siz
       launched = true;
     } else if constexpr (F::kId == q::FormatId::kQ5_K) {
       LaunchSingle<13, kRows>(w, F::RowBytes(k), x, y, m, k, stream);
+      launched = true;
+    } else if constexpr (F::kId == q::FormatId::kQ6_K) {
+      LaunchSingleQ6K<kRows>(w, F::RowBytes(k), x, y, m, k, stream);
       launched = true;
     }
   });
