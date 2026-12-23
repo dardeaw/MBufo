@@ -51,7 +51,7 @@ namespace mbufo::server {
 namespace {
 
 namespace fs = std::filesystem;
-namespace npu = mbufo::core::npu;
+namespace npuc = mbufo::core::npu;
 namespace eng = mbufo::core::npu::engine;
 using mbufo::models::qwen3_asr::tokenization::BpeTokenizer;
 using mbufo::models::qwen3_asr::tokenization::TokenId;
@@ -59,9 +59,9 @@ using mbufo::models::qwen3_asr::tokenization::TokenId;
 // LFM3-VL vision weights (full definition further below, before
 // RunVlmInference).
 struct Lfm3VisionWeights;
-bool LoadLfm3Vision(npu::NpuQuantGemmEngine* engine, const fs::path& model_dir,
+bool LoadLfm3Vision(npuc::NpuQuantGemmEngine* engine, const fs::path& model_dir,
                     Lfm3VisionWeights* w, std::string* error);
-bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
+bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
                    const mbufo::core::Image& img, std::vector<float>* features,
                    std::size_t* token_count, std::string* error);
 
@@ -677,8 +677,8 @@ struct NpuVisionService::Impl {
   bool hrx_ready{false};    ///< hrx_rt up (redone after device shutdown)
   eng::NpuOpLibrary op_lib;
   eng::HrxNpuRuntime hrx_rt;
-  npu::NpuPrefixCache prefix_cache{[] {
-    npu::NpuPrefixCacheOptions opts;
+  npuc::NpuPrefixCache prefix_cache{[] {
+    npuc::NpuPrefixCacheOptions opts;
     if (const char* d = std::getenv("MBUFO_NPU_CACHE_DIR"); d && d[0] != '\0') {
       opts.disk_dir = d;
     }
@@ -840,7 +840,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
             !fs::exists(bundle_dir / "model.safetensors", bec)) {
           // No prebuilt bundle: generate it from the HF checkpoint weights
           // (one-time, ~1.3 GB write) so admin download alone is sufficient.
-          if (!npu::GenerateQwen35Bundle(spec.primary_dir,
+          if (!npuc::GenerateQwen35Bundle(spec.primary_dir,
                                          spec.secondary_dir, error))
             return false;
         }
@@ -877,7 +877,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.embed_name = "language_model.model.embed_tokens.weight";
       cfg.head_name = "";
       cfg.vocab = 151860;
-      cfg.mode = npu::NpuQuantMode::kQ4Q4nx;
+      cfg.mode = npuc::NpuQuantMode::kQ4Q4nx;
       cfg.eos = {151645, 151643};
     } else if (spec.kind == ModelSpec::Kind::kInternVl) {
       cfg.core.layers_prefix = "language_model.model.layers";
@@ -896,7 +896,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.embed_name = "language_model.model.embed_tokens.weight";
       cfg.head_name = "language_model.lm_head.weight";
       cfg.vocab = 151674;
-      cfg.mode = npu::NpuQuantMode::kQ8Bfp16;
+      cfg.mode = npuc::NpuQuantMode::kQ8Bfp16;
       cfg.eos = {151645, 151643};
     } else if (spec.kind == ModelSpec::Kind::kQwen3Vl) {
       cfg.core.layers_prefix = "model.language_model.layers";
@@ -915,7 +915,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.embed_name = "model.language_model.embed_tokens.weight";
       cfg.head_name = "";
       cfg.vocab = 151936;
-      cfg.mode = npu::NpuQuantMode::kQ8Bfp16;
+      cfg.mode = npuc::NpuQuantMode::kQ8Bfp16;
       cfg.eos = {151645, 151643};
     } else if (spec.kind == ModelSpec::Kind::kQwen35) {
       const bool is2b = spec.hidden == 2048;
@@ -957,7 +957,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.vocab = 248320;
       // Q8 (bfp16ebs8) has a real M<=16 GEMV path (q8_gemv4_kv); Q4NX does
       // not (falls to the 64-row stock kernel, ~2.4 tok/s decode measured).
-      cfg.mode = npu::NpuQuantMode::kQ8Bfp16;
+      cfg.mode = npuc::NpuQuantMode::kQ8Bfp16;
       cfg.eos = {248044, 248046};
     } else if (spec.kind == ModelSpec::Kind::kLfm3Vl) {
       cfg.core.layers_prefix = "model.language_model.layers";
@@ -1006,7 +1006,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       cfg.embed_name = "model.language_model.embed_tokens.weight";
       cfg.head_name = "";
       cfg.vocab = 128000;
-      cfg.mode = npu::NpuQuantMode::kQ4Q4nx;
+      cfg.mode = npuc::NpuQuantMode::kQ4Q4nx;
       cfg.eos = {124900, 124894};
     }
     inst->eos = cfg.eos;
@@ -1106,7 +1106,7 @@ struct Lfm3VisionWeights {
     // at half the resident memory of FP32 storage (379 MB vs 758 MB total).
     std::vector<std::uint16_t> bf16;     // W[N,K] row-major, BF16 bits
     mutable std::vector<float> scratch;  // FP32 conversion buffer (host path)
-    npu::QuantWeightMatrix q4;           // packed (when use_q4nx)
+    npuc::QuantWeightMatrix q4;           // packed (when use_q4nx)
     std::size_t n{0}, k{0};
   };
   Lin patch_w;                    // [1024, 1536]
@@ -1125,7 +1125,7 @@ struct Lfm3VisionWeights {
   Lin proj1_w, proj2_w;
 };
 
-bool ReadW(const npu::NpuShardReader& r, const std::string& name,
+bool ReadW(const npuc::NpuShardReader& r, const std::string& name,
            std::size_t elems, std::vector<float>* out, std::string* error) {
   return r.ReadF32(name, elems, out, error);
 }
@@ -1135,8 +1135,8 @@ std::size_t Up256Vision(std::size_t v) {
 }
 
 // Read W[N,K] into a Lin (FP32 always kept; Q4NX packing on request).
-bool ReadLin(npu::NpuQuantGemmEngine* engine, bool use_q4nx,
-             const npu::NpuShardReader& r, const std::string& name,
+bool ReadLin(npuc::NpuQuantGemmEngine* engine, bool use_q4nx,
+             const npuc::NpuShardReader& r, const std::string& name,
              std::size_t n, std::size_t k, Lfm3VisionWeights::Lin* out,
              std::string* error) {
   out->n = n;
@@ -1160,17 +1160,17 @@ bool ReadLin(npu::NpuQuantGemmEngine* engine, bool use_q4nx,
       for (std::size_t i = 0; i < n; ++i)
         std::copy_n(fp32.data() + i * k, k, padded.data() + i * kp);
     }
-    if (!engine->PackMatrixNK(padded.data(), np, kp, npu::NpuQuantMode::kQ4Q4nx,
+    if (!engine->PackMatrixNK(padded.data(), np, kp, npuc::NpuQuantMode::kQ4Q4nx,
                               true, &out->q4, error))
       return false;
   }
   return true;
 }
 
-bool LoadLfm3Vision(npu::NpuQuantGemmEngine* engine, const fs::path& model_dir,
+bool LoadLfm3Vision(npuc::NpuQuantGemmEngine* engine, const fs::path& model_dir,
                     Lfm3VisionWeights* w, std::string* error) {
-  npu::NpuShardReader r;
-  if (!npu::NpuShardReader::OpenDir(model_dir.string(), &r, error))
+  npuc::NpuShardReader r;
+  if (!npuc::NpuShardReader::OpenDir(model_dir.string(), &r, error))
     return false;
   constexpr std::size_t VH = 1024, FFN = 2560, NH = 16, HD = 64, NKV = 8;
   constexpr std::size_t QD = NH * HD, KD = NKV * HD;
@@ -1253,7 +1253,7 @@ void RmsNormRows(const float* x, std::size_t rows, std::size_t dim,
 // Vision linear: x[M,K] @ W^T. Default host FP32 (correct under the tower's
 // cancellation-heavy activations); Q4NX only when the weights were packed
 // (use_q4nx) -- see the Lfm3VisionWeights note.
-bool LinearQ4(npu::NpuQuantGemmEngine* engine, const std::vector<float>& x,
+bool LinearQ4(npuc::NpuQuantGemmEngine* engine, const std::vector<float>& x,
               std::size_t M, std::size_t K, const Lfm3VisionWeights::Lin& lin,
               std::size_t N, const float* bias, std::vector<float>* y,
               std::string* error) {
@@ -1271,10 +1271,10 @@ bool LinearQ4(npu::NpuQuantGemmEngine* engine, const std::vector<float>& x,
       std::memcpy(&lin.scratch[i], &bits, sizeof(float));
     }
     y->resize(M * N);
-    return npu::NpuQuantGemmEngine::CpuGemmNK(x.data(), M, lin.scratch.data(),
+    return npuc::NpuQuantGemmEngine::CpuGemmNK(x.data(), M, lin.scratch.data(),
                                               N, K, bias, y->data(), nullptr);
   }
-  const npu::QuantWeightMatrix& w = lin.q4;
+  const npuc::QuantWeightMatrix& w = lin.q4;
   const std::size_t kp = Up256Vision(K);
   std::vector<float> xp;
   const float* xptr = x.data();
@@ -1343,7 +1343,7 @@ void Lfm3SmartResize(int height, int width, int factor, int* out_h,
 }
 
 // Dynamic-grid RGB image -> projector output [grid_h/2 * grid_w/2, 2048].
-bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
+bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
                    const mbufo::core::Image& img, std::vector<float>* features,
                    std::size_t* token_count, std::string* error) {
   constexpr std::size_t VH = 1024, OUT_DIM = 2048;
@@ -1470,7 +1470,7 @@ bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
       const float scale = 1.0F / std::sqrt(static_cast<float>(HD));
       // Bidirectional attention over all (row, head) pairs on the host pool;
       // each worker owns its scores scratch. FP32 accumulation throughout.
-      npu::PoolFor(
+      npuc::PoolFor(
           NTOK * NH,
           [&](std::size_t w0, std::size_t w1) {
             std::vector<float> scores(NTOK);
@@ -1658,39 +1658,39 @@ bool RunLfm3Vision(npu::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
   return true;
 }
 
-npu::SnapshotKvFormat ResolveSnapshotKvFormat() {
+npuc::SnapshotKvFormat ResolveSnapshotKvFormat() {
   const char* env = std::getenv("MBUFO_NPU_KV_CACHE_FORMAT");
-  if (env == nullptr || *env == '\0') return npu::SnapshotKvFormat::kF32;
+  if (env == nullptr || *env == '\0') return npuc::SnapshotKvFormat::kF32;
   if (std::strcmp(env, "q8") == 0 || std::strcmp(env, "q8_blocked") == 0) {
-    return npu::SnapshotKvFormat::kQ8Blocked;
+    return npuc::SnapshotKvFormat::kQ8Blocked;
   }
   if (std::strcmp(env, "q8_rot") == 0) {
-    return npu::SnapshotKvFormat::kQ8RotBlocked;
+    return npuc::SnapshotKvFormat::kQ8RotBlocked;
   }
   if (std::strcmp(env, "k8v4") == 0) {
-    return npu::SnapshotKvFormat::kK8V4Blocked;
+    return npuc::SnapshotKvFormat::kK8V4Blocked;
   }
   if (std::strcmp(env, "k8v4_rot") == 0) {
-    return npu::SnapshotKvFormat::kK8V4RotBlocked;
+    return npuc::SnapshotKvFormat::kK8V4RotBlocked;
   }
   if (std::strcmp(env, "q4") == 0 || std::strcmp(env, "q4_blocked") == 0) {
-    return npu::SnapshotKvFormat::kQ4Blocked;
+    return npuc::SnapshotKvFormat::kQ4Blocked;
   }
   if (std::strcmp(env, "q4_rot") == 0) {
-    return npu::SnapshotKvFormat::kQ4RotBlocked;
+    return npuc::SnapshotKvFormat::kQ4RotBlocked;
   }
-  return npu::SnapshotKvFormat::kF32;
+  return npuc::SnapshotKvFormat::kF32;
 }
 
 std::string MakeSnapshotCompatId(const LoadedInstance& inst,
-                                 npu::SnapshotKvFormat kv_fmt) {
+                                 npuc::SnapshotKvFormat kv_fmt) {
   const auto& dc = inst.vlm_lm->decoder_config();
   std::ostringstream oss;
   oss << inst.spec.id << "|m=" << static_cast<int>(inst.vlm_lm->quant_mode())
       << "|h=" << dc.hidden << "|l=" << dc.layers
       << "|kvh=" << dc.n_kv_heads << "|hd=" << dc.head_dim
       << "|lfm=" << (dc.lfm3 ? 1 : 0) << "|sw=" << dc.lfm_sliding_window
-      << "|kv=" << npu::SnapshotKvFormatName(kv_fmt)
+      << "|kv=" << npuc::SnapshotKvFormatName(kv_fmt)
       << "|v1";
   return oss.str();
 }
@@ -1849,7 +1849,9 @@ struct TokenPieceAdapter final : public eng::INpuTokenSink {
           }
           return sink_->OnPiece(TokenPiece(piece, nullptr));
         },
-        false, false, false, {}, {}, {}, env.opener, env.closer);
+        false, false, false, std::span<const std::string_view>{},
+        std::span<const std::string_view>{},
+        std::span<const tokenization::ChatTool>{}, env.opener, env.closer);
   }
 
   bool OnToken(std::uint32_t id) override {
@@ -1899,8 +1901,8 @@ struct TokenPieceAdapter final : public eng::INpuTokenSink {
 
 bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
                      eng::HrxNpuRuntime& rt,
-                     npu::NpuQuantGemmEngine* quant_engine,
-                     npu::NpuPrefixCache& prefix_cache,
+                     npuc::NpuQuantGemmEngine* quant_engine,
+                     npuc::NpuPrefixCache& prefix_cache,
                      std::span<const std::uint8_t> image_bytes,
                      std::string_view prompt,
                      const NpuVisionRequestOptions& options,
@@ -1917,7 +1919,7 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   (void)CapabilityForFamily(rfam);
 
   NpuVisionTelemetry tel;
-  tel.kv_format = npu::SnapshotKvFormatName(kv_fmt);
+  tel.kv_format = npuc::SnapshotKvFormatName(kv_fmt);
 
   // Validate / compile sampling + optional response_format JSON constraint
   // BEFORE encoding post_ids so reasoning-capable templates can close the
@@ -2000,12 +2002,12 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   const std::string pre_blob = EncodeTokenIdsBlob(pre_ids);
   const std::string post_blob = EncodeTokenIdsBlob(post_ids);
   const std::string img_key =
-      npu::NpuPrefixCache::MakeKey(compat_id, "img", image_sha, pre_blob);
-  const std::string full_key = npu::NpuPrefixCache::MakeKey(
+      npuc::NpuPrefixCache::MakeKey(compat_id, "img", image_sha, pre_blob);
+  const std::string full_key = npuc::NpuPrefixCache::MakeKey(
       compat_id, "full", image_sha, pre_blob + post_blob);
 
-  std::shared_ptr<const npu::Qwen3NpuSnapshot> full_snap;
-  std::shared_ptr<const npu::Qwen3NpuSnapshot> img_snap;
+  std::shared_ptr<const npuc::Qwen3NpuSnapshot> full_snap;
+  std::shared_ptr<const npuc::Qwen3NpuSnapshot> img_snap;
   const bool cache_allowed = options.use_cache &&
                              std::getenv("MBUFO_NPU_NO_PREFIX_CACHE") == nullptr;
   if (cache_allowed) {
