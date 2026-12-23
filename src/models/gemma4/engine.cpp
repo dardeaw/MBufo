@@ -82,11 +82,14 @@ const float* StageGemvInput(float*& stage, std::size_t& cap, const float* x,
 static bool NativeKQuantGemm(const TensorRef& w, const float* x, float* y, std::uint32_t n_tokens, std::uint32_t m,
                     std::uint32_t k, float softcap, hipStream_t stream) {
   const void* dev = w.device != nullptr ? w.device : w.data;
-  constexpr std::uint32_t kGroup = static_cast<std::uint32_t>(core::compute::gemm::kQuantGemvMultiMaxTokens);
-  for (std::uint32_t done = 0; done < n_tokens; done += kGroup) {
-    const std::uint32_t cnt = std::min(kGroup, n_tokens - done);
-    if (!core::compute::gemm::QuantGemvMulti(dev, static_cast<int>(w.type), x + static_cast<std::size_t>(done) * k,
-                                             y + static_cast<std::size_t>(done) * m, cnt, m, k, stream))
+  // Per-token QuantGemvSingle: the WMMA multi kernel is designed for
+  // 2..32-token verify batches and mishandles n=1 activation tiling;
+  // decode here is n=1-dominant (n<=8 covers speculative verify rounds).
+  for (std::uint32_t t = 0; t < n_tokens; ++t) {
+    if (!core::compute::gemm::QuantGemvSingle(dev, static_cast<int>(w.type),
+                                              x + static_cast<std::size_t>(t) * k,
+                                              y + static_cast<std::size_t>(t) * m,
+                                              m, k, stream))
       return false;
   }
   if (softcap > 0.0F) kernels::SoftCap(y, softcap, static_cast<std::size_t>(n_tokens) * m, stream);
