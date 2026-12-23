@@ -2,6 +2,7 @@
 
 #include <array>
 
+#include "src/cli/serve/chat_internal.hpp"
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
 #include "src/models/qwen/chat_template.hpp"
 
@@ -204,6 +205,196 @@ DialectMarkers InklingDialect::Markers() const noexcept {
 const IChatDialect& InklingDialectInstance() noexcept {
   static const InklingDialect kInstance;
   return kInstance;
+}
+
+
+namespace {
+
+std::string_view TrimLocal(std::string_view v) {
+  while (!v.empty() && (v.front() == ' ' || v.front() == '\t' ||
+                       v.front() == '\r' || v.front() == '\n'))
+    v.remove_prefix(1);
+  while (!v.empty() && (v.back() == ' ' || v.back() == '\t' ||
+                       v.back() == '\r' || v.back() == '\n'))
+    v.remove_suffix(1);
+  return v;
+}
+
+// Mirrors chat_generation's AfterReasoningSeparator rule: Qwen skips all
+// whitespace after the envelope, other dialects only line breaks.
+std::string_view SkipAfterEnvelope(std::string_view v, bool qwen) {
+  const auto first = v.find_first_not_of(qwen ? " \t\r\n\f\v" : "\r\n");
+  return first == std::string_view::npos ? std::string_view{} : v.substr(first);
+}
+
+std::size_t EarliestPlainMarker(std::string_view text,
+                                std::span<const std::string_view> markers) {
+  std::size_t best = std::string_view::npos;
+  for (const auto m : markers) {
+    if (m.empty()) continue;
+    const std::size_t pos = text.find(m);
+    if (pos != std::string_view::npos && pos < best) best = pos;
+  }
+  return best;
+}
+
+// Shared leading-envelope split behind every dialect's SplitReasoning.
+// Only the initial phase has reasoning markup semantics: a literal opener
+// inside ordinary content is never stripped.
+}  // namespace
+
+ReasoningParts IChatDialect::SplitWithEnvelope(
+    std::string_view text, bool initial_inside,
+    std::span<const std::string_view> tool_markers,
+    ReasoningEnvelope env) const {
+  ReasoningParts out;
+  if (env.opener.empty() || env.closer.empty()) return out;
+  std::string_view body = text;
+  std::size_t prefix_len = 0;
+  if (initial_inside) {
+    if (body.starts_with(env.opener)) body.remove_prefix(env.opener.size());
+    out.found = true;
+  } else {
+    const std::size_t leading = body.find_first_not_of(" \t\r\n");
+    if (leading == std::string_view::npos ||
+        !body.substr(leading).starts_with(env.opener))
+      return out;
+    prefix_len = leading;
+    body = body.substr(leading + env.opener.size());
+    out.found = true;
+  }
+  const std::size_t body_off = text.size() - body.size();
+  const std::size_t closer_pos = body.find(env.closer);
+  std::size_t marker_pos = std::string_view::npos;
+  if (!tool_markers.empty()) {
+    // Quote-aware, like the former hard-coded think split: a literal
+    // opener inside quoted reasoning text does not terminate the envelope.
+    QuoteTracker quotes;
+    quotes.Reset(body);
+    marker_pos = chat_internal::EarliestMarker(body, tool_markers, quotes);
+  }
+  if (marker_pos != std::string_view::npos &&
+      (closer_pos == std::string_view::npos || marker_pos < closer_pos)) {
+    out.tool_inside = true;
+    out.reasoning = std::string(TrimLocal(body.substr(0, marker_pos)));
+    out.content = std::string(text.substr(0, prefix_len)) +
+                  std::string(body.substr(marker_pos));
+    out.tool_context = std::string(body);
+    out.marker_offset = body_off + marker_pos;
+    return out;
+  }
+  if (closer_pos == std::string_view::npos) {
+    out.unterminated = true;
+    out.reasoning = std::string(TrimLocal(body));
+    out.content = std::string(text.substr(0, prefix_len));
+    return out;
+  }
+  out.reasoning = std::string(TrimLocal(body.substr(0, closer_pos)));
+  out.content = std::string(text.substr(0, prefix_len)) +
+                std::string(SkipAfterEnvelope(
+                    body.substr(closer_pos + env.closer.size()),
+                    GrammarFormat() ==
+                        sampling::JsonConstraint::ToolFormat::kQwen));
+  return out;
+}
+
+namespace {
+
+// Per-dialect envelope declarations. Empty opener = explicitly none.
+constexpr ReasoningEnvelope kNoEnvelope{};
+constexpr ReasoningEnvelope kThinkEnvelope{"<think>", "</think>"};
+constexpr ReasoningEnvelope kGemmaThoughtEnvelope{"<|channel>thought",
+                                                  "<channel|>"};
+
+}  // namespace
+
+#define MBUFO_DIALECT_REASONING(Class, Env)                                \
+  ReasoningEnvelope Class::GetReasoningEnvelope() const noexcept {            \
+    return Env;                                                            \
+  }                                                                        \
+  ReasoningParts Class::SplitReasoning(                                    \
+      std::string_view text, bool initial_inside,                          \
+      std::span<const std::string_view> tool_markers) const {              \
+    return SplitWithEnvelope(text, initial_inside, tool_markers, Env); \
+  }
+
+MBUFO_DIALECT_REASONING(JsonDialect, kNoEnvelope)
+MBUFO_DIALECT_REASONING(LlamaDialect, kNoEnvelope)
+MBUFO_DIALECT_REASONING(QwenDialect, kThinkEnvelope)
+MBUFO_DIALECT_REASONING(DeepSeekDialect, kThinkEnvelope)
+MBUFO_DIALECT_REASONING(GemmaDialect, kGemmaThoughtEnvelope)
+MBUFO_DIALECT_REASONING(MistralDialect, kNoEnvelope)
+MBUFO_DIALECT_REASONING(AtemDialect, kNoEnvelope)
+MBUFO_DIALECT_REASONING(InklingDialect, kNoEnvelope)
+
+#undef MBUFO_DIALECT_REASONING
+
+// Harmony: the analysis channel is normally consumed wholesale by
+// ParseHarmonyGeneration; this covers shared-splitter fallbacks.
+ReasoningEnvelope HarmonyDialect::GetReasoningEnvelope() const noexcept {
+  return {"<|channel|>analysis<|message|>", "<|end|>"};
+}
+
+ReasoningParts HarmonyDialect::SplitReasoning(
+    std::string_view text, bool initial_inside,
+    std::span<const std::string_view> tool_markers) const {
+  constexpr std::string_view kOpen = "<|channel|>analysis<|message|>";
+  constexpr std::string_view kClose = "<|end|>";
+  ReasoningParts out;
+  std::size_t body_off = 0;
+  std::size_t prefix_end = 0;
+  if (initial_inside) {
+    if (text.starts_with(kOpen)) body_off = kOpen.size();
+    out.found = true;
+  } else {
+    const std::size_t pos = text.find(kOpen);
+    if (pos == std::string_view::npos) return out;
+    const std::size_t start = text.rfind("<|start|>", pos);
+    prefix_end = start == std::string_view::npos ? pos : start;
+    body_off = pos + kOpen.size();
+    out.found = true;
+  }
+  const std::string_view body = text.substr(body_off);
+  const std::size_t closer_pos = body.find(kClose);
+  const std::size_t marker_pos = EarliestPlainMarker(body, tool_markers);
+  if (marker_pos != std::string_view::npos &&
+      (closer_pos == std::string_view::npos || marker_pos < closer_pos)) {
+    out.tool_inside = true;
+    out.reasoning = std::string(TrimLocal(body.substr(0, marker_pos)));
+    out.content = std::string(text.substr(0, prefix_end)) +
+                  std::string(body.substr(marker_pos));
+    out.tool_context = std::string(body);
+    out.marker_offset = body_off + marker_pos;
+    return out;
+  }
+  if (closer_pos == std::string_view::npos) {
+    out.unterminated = true;
+    out.reasoning = std::string(TrimLocal(body));
+    out.content = std::string(text.substr(0, prefix_end));
+    return out;
+  }
+  out.reasoning = std::string(TrimLocal(body.substr(0, closer_pos)));
+  out.content = std::string(text.substr(0, prefix_end)) +
+                std::string(body.substr(closer_pos + kClose.size()));
+  return out;
+}
+
+const IChatDialect& DialectForMarkers(
+    std::span<const std::string_view> markers) {
+  const std::string_view single =
+      markers.size() == 1 ? markers.front() : std::string_view{};
+  if (single == kGemmaOpeners.front()) return GemmaDialectInstance();
+  if (single == kQwenOpeners.front()) return QwenDialectInstance();
+  if (single == kAtemOpeners.front()) return AtemDialectInstance();
+  if (single == kMistralOpeners.front()) return MistralDialectInstance();
+  if (single == kInklingOpeners.front()) return InklingDialectInstance();
+  if (markers.size() == kDeepSeekOpeners.size() &&
+      markers.front() == kDeepSeekOpeners.front())
+    return DeepSeekDialectInstance();
+  // Ambiguous marker sets (JSON fallback grammar): the shared dispatch
+  // historically applied the <think> envelope there, and both native
+  // defaults (Qwen/DeepSeek) agree on it, so keep that behavior.
+  return QwenDialectInstance();
 }
 
 }  // namespace mbufo::server

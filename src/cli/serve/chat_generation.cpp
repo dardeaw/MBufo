@@ -3060,7 +3060,7 @@ ParsedGeneration ParseGeneration(
   quotes.Reset(raw);
   ParsedGeneration parsed;
   std::string_view content = raw;
-  std::string_view reasoning_call_context;
+  std::string reasoning_call_context;  // owning: may reference a temporary ReasoningParts
   bool unfinished_reasoning_quote = false;
   const bool recognize_tools =
       !tools.empty() && choice != ChatRequest::ToolChoice::kNone;
@@ -3071,73 +3071,41 @@ ParsedGeneration ParseGeneration(
                            : std::string_view::npos;
   };
 
+  const IChatDialect& dialect = DialectForMarkers(markers);
   if (initial_output_state ==
       TextGenerationBackend::InitialOutputState::kReasoning) {
-    if (content.starts_with(kThinkStart)) {
-      content.remove_prefix(kThinkStart.size());
-    }
-    std::size_t think_end = content.find(kThinkEnd);
-    if (tool_marker(content) < think_end)
-      think_end = std::string_view::npos;
-    if (think_end == std::string_view::npos) {
-      const auto marker = tool_marker(content);
-      parsed.reasoning_content = std::string(Trim(content.substr(0, marker)));
-      if (marker == std::string_view::npos) {
+    auto parts = dialect.SplitReasoning(
+        content, true, recognize_tools ? markers : ToolMarkerSet{});
+    if (parts.found) {
+      parsed.reasoning_content = std::move(parts.reasoning);
+      if (parts.tool_inside) {
+        reasoning_call_context = parts.tool_context;
+        quotes.Reset(content);
+        unfinished_reasoning_quote = quotes.UnclosedAt(parts.marker_offset);
+        parsed.text = std::move(parts.content);
+      } else if (parts.unterminated) {
         if (enforce_required && choice == ChatRequest::ToolChoice::kRequired)
           throw TextGenerationError(
               TextGenerationErrorCode::kToolChoiceUnsatisfied,
               "model did not produce a declared tool call");
         return parsed;
+      } else {
+        parsed.text = std::move(parts.content);
       }
-      reasoning_call_context = content;
-      unfinished_reasoning_quote = quotes.UnclosedAt(marker);
-      parsed.text = std::string(content.substr(marker));
     } else {
-      parsed.reasoning_content =
-          std::string(Trim(content.substr(0, think_end)));
-      content.remove_prefix(think_end + kThinkEnd.size());
-      parsed.text = std::string(AfterReasoningSeparator(content, markers));
+      parsed.text = std::string(content);
     }
   } else if (initial_output_state ==
              TextGenerationBackend::InitialOutputState::kAuto) {
-    // Only the initial phase has reasoning markup semantics. A literal tag
-    // inside an argument (or quoted ordinary text) must never be stripped.
-    const auto leading = content.find_first_not_of(" \t\r\n");
-    const std::size_t think_start =
-        leading != std::string_view::npos &&
-                content.substr(leading).starts_with(kThinkStart)
-            ? leading
-            : std::string_view::npos;
-    if (think_start != std::string_view::npos) {
-      const std::size_t think_content_start = think_start + kThinkStart.size();
-      std::size_t think_end = content.find(kThinkEnd, think_content_start);
-      const auto marker = tool_marker(content.substr(think_content_start));
-      if (marker != std::string_view::npos &&
-          think_content_start + marker < think_end)
-        think_end = std::string_view::npos;
-      if (think_end != std::string_view::npos) {
-        parsed.reasoning_content = std::string(Trim(content.substr(
-            think_content_start, think_end - think_content_start)));
-        std::string_view remaining =
-            content.substr(think_end + kThinkEnd.size());
-        remaining = AfterReasoningSeparator(remaining, markers);
-        if (think_start > 0) {
-          parsed.text = std::string(content.substr(0, think_start)) +
-                        std::string(remaining);
-        } else {
-          parsed.text = std::string(remaining);
-        }
-      } else {
-        const auto remaining = content.substr(think_content_start);
-        const auto marker = tool_marker(remaining);
-        parsed.reasoning_content =
-            std::string(Trim(remaining.substr(0, marker)));
-        parsed.text = std::string(content.substr(0, think_start));
-        if (marker != std::string_view::npos) {
-          reasoning_call_context = remaining;
-          unfinished_reasoning_quote = quotes.UnclosedAt(marker);
-          parsed.text += remaining.substr(marker);
-        }
+    auto parts = dialect.SplitReasoning(
+        content, false, recognize_tools ? markers : ToolMarkerSet{});
+    if (parts.found) {
+      parsed.reasoning_content = std::move(parts.reasoning);
+      parsed.text = std::move(parts.content);
+      if (parts.tool_inside) {
+        reasoning_call_context = parts.tool_context;
+        quotes.Reset(content);
+        unfinished_reasoning_quote = quotes.UnclosedAt(parts.marker_offset);
       }
     } else {
       parsed.text = std::string(content);

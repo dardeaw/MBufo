@@ -203,7 +203,9 @@ HttpResponse StreamingResponse(
                 request.chat.constrained_tools && !request.chat.response_format,
                 !request.chat.tools.empty() &&
                     request.chat.tool_choice != ChatRequest::ToolChoice::kNone,
-                markers, closers, request.chat.tools);
+                markers, closers, request.chat.tools,
+                DialectForMarkers(markers).GetReasoningEnvelope().opener,
+                DialectForMarkers(markers).GetReasoningEnvelope().closer);
             StreamingToolCalls tools([&](const ToolDelta& call) {
               // Completion without additional arguments needs no Chat delta.
               if (call.id.empty() && call.arguments.empty())

@@ -50,6 +50,24 @@ struct ToolCallParseContext {
   bool record_spans{false};
 };
 
+// Native reasoning envelope markers (empty opener = no envelope).
+struct ReasoningEnvelope {
+  std::string_view opener;
+  std::string_view closer;
+};
+
+// Result of IChatDialect::SplitReasoning.
+struct ReasoningParts {
+  bool found{false};
+  bool unterminated{false};   // envelope never closed (and no tool marker)
+  bool tool_inside{false};    // a tool marker ended the envelope early
+  std::string reasoning;      // trimmed envelope body
+  std::string content;        // text with the envelope removed
+  std::string tool_context;   // valid when tool_inside: envelope body from
+                              // its start (ParseCalls context source)
+  std::size_t marker_offset{std::string_view::npos};  // in the original text
+};
+
 // Canonical opener/closer tables for one dialect's tool-call framing.
 struct DialectMarkers {
   std::span<const std::string_view> openers;
@@ -91,6 +109,30 @@ class IChatDialect {
   // Whole-generation formats (channel/message-model envelopes) override
   // this hook; the default declines so marker-selected dialects never
   // take the special path.
+
+  // Native reasoning envelope (opener/closer) for this dialect.
+  [[nodiscard]] virtual ReasoningEnvelope GetReasoningEnvelope() const noexcept = 0;
+  // Split a leading native reasoning envelope out of generation text.
+  // PURE VIRTUAL on purpose: a new dialect cannot compile until it declares
+  // how its reasoning markup is recognized (or explicitly has none), so
+  // thought markup can never leak into content by omission. Dialects with
+  // an envelope delegate to the shared SplitReasoningEnvelope helper;
+  // envelope-less dialects return ReasoningParts{} (not found).
+  // initial_inside: generation begins inside the envelope (the prompt
+  // opened it); otherwise only a leading envelope is recognized.
+  virtual ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const = 0;
+
+ protected:
+  // Shared leading-envelope split behind every dialect's SplitReasoning.
+  [[nodiscard]] ReasoningParts SplitWithEnvelope(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers,
+      ReasoningEnvelope env) const;
+
+ public:
+
   [[nodiscard]] virtual bool ParseSpecialGeneration(
       std::string_view /*raw*/,
       std::span<const tokenization::ChatTool> /*tools*/,
@@ -118,6 +160,12 @@ class IChatDialect {
   // with full GPU verification.
 };
 
+// Resolve the dialect for a tool-marker set (shared dispatch for the
+// reasoning split and the streaming envelope). Unknown sets resolve to
+// the JSON fallback dialect (no reasoning envelope).
+[[nodiscard]] const IChatDialect& DialectForMarkers(
+    std::span<const std::string_view> markers);
+
 // JSON fallback dialect: no native counterpart in llama.cpp; admits every
 // known opener (models still write their native call syntax under an
 // unconstrained grammar prefix).
@@ -133,6 +181,10 @@ class JsonDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kJson;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& JsonDialectInstance() noexcept;
@@ -159,6 +211,10 @@ class HarmonyDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kHarmony;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& HarmonyDialectInstance() noexcept;
@@ -177,6 +233,10 @@ class LlamaDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kLlama;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& LlamaDialectInstance() noexcept;
@@ -195,6 +255,10 @@ class QwenDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kQwen;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& QwenDialectInstance() noexcept;
@@ -214,6 +278,10 @@ class DeepSeekDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kDeepSeek;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& DeepSeekDialectInstance() noexcept;
@@ -232,6 +300,10 @@ class GemmaDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kGemma;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& GemmaDialectInstance() noexcept;
@@ -250,6 +322,10 @@ class MistralDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kMistral;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& MistralDialectInstance() noexcept;
@@ -268,6 +344,10 @@ class AtemDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kAtem;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& AtemDialectInstance() noexcept;
@@ -291,6 +371,10 @@ class InklingDialect final : public IChatDialect {
       const noexcept override {
     return sampling::JsonConstraint::ToolFormat::kInkling;
   }
+  [[nodiscard]] ReasoningEnvelope GetReasoningEnvelope() const noexcept override;
+  ReasoningParts SplitReasoning(
+      std::string_view text, bool initial_inside,
+      std::span<const std::string_view> tool_markers) const override;
 };
 
 [[nodiscard]] const IChatDialect& InklingDialectInstance() noexcept;

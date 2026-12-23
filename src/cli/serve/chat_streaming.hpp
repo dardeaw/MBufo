@@ -2,6 +2,8 @@
 #define MBUFO_SERVER_CHAT_STREAMING_HPP_
 
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <span>
@@ -24,14 +26,17 @@ public:
       TextGenerationBackend::InitialOutputState initial_output_state,
       EmitCallback emit_piece, bool structured, bool tool_only,
       bool recognize_tools, ToolMarkerSet markers, ToolCloserSet closers,
-      std::span<const tokenization::ChatTool> tools)
+      std::span<const tokenization::ChatTool> tools,
+      std::string_view reasoning_open = "<think>",
+      std::string_view reasoning_close = "</think>")
       : emit_piece_(std::move(emit_piece)),
         raw_content_(structured || tool_only),
         tool_only_(tool_only),
         recognize_tools_(recognize_tools),
         markers_(markers),
         closers_(closers),
-        tools_(tools) {
+        tools_(tools), reasoning_open_(reasoning_open),
+        reasoning_close_(reasoning_close) {
     if (initial_output_state ==
         TextGenerationBackend::InitialOutputState::kReasoning) {
       state_ = State::kThinking;
@@ -69,18 +74,18 @@ public:
     if (reasoning_start_) {
       // A prompt-opened reasoning phase may still emit its opening tag.
       // Match the buffered parser without exposing a split opener as thought.
-      if (!final && kThinkStart.starts_with(pending_) &&
-          pending_.size() < kThinkStart.size())
+      if (!final && reasoning_open_.starts_with(pending_) &&
+          pending_.size() < reasoning_open_.size())
         return true;
-      if (pending_.starts_with(kThinkStart))
-        pending_.erase(0, kThinkStart.size());
+      if (pending_.starts_with(reasoning_open_))
+        pending_.erase(0, reasoning_open_.size());
       reasoning_start_ = false;
     }
     if (raw_content_ && state_ == State::kContent && !trim_reasoning_separator_)
       return StructuredContent();
 
     if (state_ == State::kInitial) {
-      constexpr std::string_view kThinkStart = "<think>";
+      const std::string_view kThinkStart = reasoning_open_;
       std::string_view view = pending_;
       while (!view.empty() &&
              std::isspace(static_cast<unsigned char>(view.front())) != 0) {
@@ -107,7 +112,7 @@ public:
     }
 
     if (state_ == State::kThinking) {
-      constexpr std::string_view kThinkEnd = "</think>";
+      const std::string_view kThinkEnd = reasoning_close_;
       const auto offset = pending_offset();
       const auto think_found = raw_.find(kThinkEnd, offset);
       const std::size_t end_pos = think_found == std::string::npos
@@ -546,6 +551,8 @@ private:
   QuoteTracker quotes_;
   ToolCloserSet closers_;
   std::span<const tokenization::ChatTool> tools_;
+  std::string reasoning_open_;
+  std::string reasoning_close_;
   std::size_t emitted_content_bytes_{0};
   std::size_t emitted_reasoning_bytes_{0};
   bool trim_reasoning_separator_{false};

@@ -154,7 +154,9 @@ HttpResponse CreateCompatibilityResponse(
         chat.constrained_tools && !chat.response_format,
         !chat.tools.empty() &&
             chat.tool_choice != ChatRequest::ToolChoice::kNone,
-        markers, closers, chat.tools);
+        markers, closers, chat.tools,
+        DialectForMarkers(markers).GetReasoningEnvelope().opener,
+        DialectForMarkers(markers).GetReasoningEnvelope().closer);
     StreamingToolCalls tools([&](const ToolDelta& call) {
       if (output.Tool(call))
         return true;
