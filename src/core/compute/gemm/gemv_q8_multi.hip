@@ -30,7 +30,10 @@ struct Q8Segs {
 #define Q8M_RPW 2
 #endif
 constexpr int kRowsPerWave = Q8M_RPW;
-constexpr int kWavesPerBlock = 4;
+#ifndef Q8M_WPB
+#define Q8M_WPB 4
+#endif
+constexpr int kWavesPerBlock = Q8M_WPB;
 constexpr std::uint32_t kRowsPerBlock = kRowsPerWave * kWavesPerBlock;
 
 // One lane = 2 ints (8 weight bytes) of a 144-byte Q4_K block; 16 lanes cover a block, a wave covers 2 blocks per step.
