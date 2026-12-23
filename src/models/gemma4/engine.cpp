@@ -2741,6 +2741,9 @@ void Session::ForwardLayerPost(Session& s, std::uint32_t il,
                          s.impl_->normed, n, hidden, c.rms_eps, stream);
       if (n <= 8 && l.ffn_gate.type == l.ffn_up.type &&
           l.ffn_gate.f16 == nullptr && l.ffn_up.f16 == nullptr &&
+          l.ffn_gate.type != core::GgmlType::kQ4_K &&
+          l.ffn_gate.type != core::GgmlType::kQ5_K &&
+          l.ffn_gate.type != core::GgmlType::kQ6_K &&
           getenv("GEMMA4_NO_FUSED_GEMV") == nullptr &&
           getenv("GEMMA4_NO_WAVE32_GEMV") == nullptr) {
         const void* g_dev =
@@ -2841,6 +2844,9 @@ void Session::ForwardLayerPost(Session& s, std::uint32_t il,
 
       if (n <= 8 && l.ffn_gate.type == l.ffn_up.type &&
           l.ffn_gate.f16 == nullptr && l.ffn_up.f16 == nullptr &&
+          l.ffn_gate.type != core::GgmlType::kQ4_K &&
+          l.ffn_gate.type != core::GgmlType::kQ5_K &&
+          l.ffn_gate.type != core::GgmlType::kQ6_K &&
           getenv("GEMMA4_NO_FUSED_GEMV") == nullptr &&
           getenv("GEMMA4_NO_WAVE32_GEMV") == nullptr) {
         const void* g_dev =
