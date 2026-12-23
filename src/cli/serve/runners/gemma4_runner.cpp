@@ -659,15 +659,14 @@ public:
         mtp_model_path_(std::move(mtp_model_path)),
         max_draft_tokens_(max_draft_tokens) {
     if (model_->HasVision()) {
+      // The vocabulary has no separate soft-token id; expanded positions
+      // repeat <|image|> and their embeddings are overridden in Forward.
       const auto placeholder =
           model_->tokenizer().FindSpecialToken("<|image|>");
-      const auto soft =
-          model_->tokenizer().FindSpecialToken("<image_soft_token>");
-      if (!placeholder || !soft)
-        throw std::runtime_error(
-            "Gemma4 vocabulary has no <|image|> / <image_soft_token>");
+      if (!placeholder)
+        throw std::runtime_error("Gemma4 vocabulary has no <|image|>");
       image_placeholder_id_ = static_cast<std::int32_t>(*placeholder);
-      image_soft_id_ = static_cast<std::int32_t>(*soft);
+      image_soft_id_ = image_placeholder_id_;
     }
   }
 
