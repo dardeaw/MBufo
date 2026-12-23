@@ -127,6 +127,21 @@ const FakeState& RequireFakeState(const TextRunnerState& state) {
   return *fake;
 }
 
+namespace {
+class FakeFlashDecodeKernel final
+    : public mbufo::core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const mbufo::core::compute::flash_sink::FlashDecodeArgs&)
+      const override {
+    return false;
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "fake";
+  }
+};
+}  // namespace
+
 class FakeRunner : public TextModelRunner {
 public:
   [[nodiscard]] const mbufo::core::engine::DeviceMemoryOwner* OwnedModel()
@@ -153,7 +168,7 @@ public:
 
   [[nodiscard]] const mbufo::core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
-    static const mbufo::core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-fake"};
+    static const FakeFlashDecodeKernel kKernel;
     return kKernel;
   }
 

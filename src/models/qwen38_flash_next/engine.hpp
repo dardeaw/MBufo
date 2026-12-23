@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_QWEN38_FLASH_NEXT_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <functional>
@@ -30,6 +31,12 @@ class GgufReader;
 }
 
 namespace mbufo::models::qwen38_flash_next {
+
+/// Shared decode-attention kernel for this engine (rocm Executor
+/// attention). Declared here so the runner's FlashDecodeKernel()
+/// override returns the exact object the decode loop executes.
+[[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+DecodeKernel();
 
 struct ModelWeights;
 struct MtpWeights;

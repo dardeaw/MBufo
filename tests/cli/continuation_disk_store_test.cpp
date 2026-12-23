@@ -154,6 +154,21 @@ const FakeSnapshot& RequireFakeSnapshot(const TextRunnerSnapshot& snapshot) {
   return *fake;
 }
 
+namespace {
+class FakeFlashDecodeKernel final
+    : public mbufo::core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const mbufo::core::compute::flash_sink::FlashDecodeArgs&)
+      const override {
+    return false;
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "fake";
+  }
+};
+}  // namespace
+
 class FakeRunner final : public TextModelRunner {
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
@@ -173,7 +188,7 @@ public:
 
   [[nodiscard]] const mbufo::core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
-    static const mbufo::core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-fake"};
+    static const FakeFlashDecodeKernel kKernel;
     return kKernel;
   }
 

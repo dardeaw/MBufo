@@ -369,8 +369,7 @@ public:
   }
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
-    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-flash-next"};
-    return kKernel;
+    return mbufo::models::qwen38_flash_next::DecodeKernel();
   }
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {

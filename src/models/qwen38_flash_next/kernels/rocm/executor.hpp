@@ -265,6 +265,10 @@ struct PrefillCheckpoint {
 /// sized once for `max_batch` tokens; longer prompts are fed in chunks.
 class Executor {
 public:
+
+  /// Kernel-interface entry: forwards to the private Attention() with
+  /// the aux parameter bundle (see FlashNextDecodeAux in executor.cpp).
+  bool DecodeAttentionForKernel(const void* aux) const;
   struct Options {
     std::uint32_t max_batch{1};
     /// Rows of logits (and hidden states) a Forward call may return.

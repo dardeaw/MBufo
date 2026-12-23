@@ -51,19 +51,6 @@ class IFlashDecodeKernel {
 /// FlashSinkDecode implementation in flash_sink.hip.cpp).
 [[nodiscard]] const IFlashDecodeKernel& FlashSinkDecodeKernelSingleton();
 
-/// Named no-op kernel for runners whose decode attention does not ride
-/// the F16 flash path (blocked/legacy routes stay in their engines).
-class LegacyFlashDecodeKernel final : public IFlashDecodeKernel {
- public:
-  explicit LegacyFlashDecodeKernel(std::string_view name) : name_(name) {}
-  [[nodiscard]] bool Decode(const FlashDecodeArgs&) const override {
-    return false;
-  }
-  [[nodiscard]] std::string_view Name() const override { return name_; }
-
- private:
-  std::string_view name_;
-};
 
 }  // namespace mbufo::core::compute::flash_sink
 

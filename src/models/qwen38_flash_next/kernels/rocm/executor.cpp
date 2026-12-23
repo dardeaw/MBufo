@@ -1,4 +1,6 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
+#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 
 #if !defined(_WIN32)
 #include <sys/mman.h>
@@ -3495,6 +3497,58 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
 }
 
+namespace {
+struct FlashNextDecodeAux {
+  const Executor* exec;
+  const DeviceLayer* l;
+  void* s;  // Session::AttentionState* (private type; cast in wrapper)
+  const float* x;
+  float* out;
+  std::uint32_t n_tokens;
+  const std::uint32_t* pos;
+  const std::uint32_t* first_block;
+  std::uint32_t start_pos;
+  std::uint32_t pool_grid;
+  std::uint32_t max_context;
+  bool sparse;
+  std::string* error_msg;
+  bool last_only;
+  bool projections_ready;
+  bool project_output;
+  std::uint32_t checkpoint_tokens;
+  void* session;  // Session* (private type; cast in wrapper)
+  bool defer_wmma;
+  bool is_verify;
+};
+class FlashNextFlashDecodeKernel final
+    : public ::mbufo::core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const ::mbufo::core::compute::flash_sink::FlashDecodeArgs& a) const override {
+    const auto* aux = static_cast<const FlashNextDecodeAux*>(a.aux);
+    return aux->exec->DecodeAttentionForKernel(aux);
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "flash_next_rocm_attention";
+  }
+};
+
+
+}  // namespace
+
+bool Executor::DecodeAttentionForKernel(const void* aux_ptr) const {
+  const auto* aux = static_cast<const FlashNextDecodeAux*>(aux_ptr);
+  return Attention(*aux->l, *static_cast<Session::AttentionState*>(aux->s),
+                   aux->x, aux->out, aux->n_tokens, aux->pos,
+                   aux->first_block, aux->start_pos, aux->pool_grid,
+                   aux->max_context, aux->sparse, aux->error_msg,
+                   aux->last_only, aux->projections_ready,
+                   aux->project_output, aux->checkpoint_tokens,
+                   *static_cast<Session*>(aux->session), aux->defer_wmma,
+                   aux->is_verify);
+}
+
+
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    std::uint32_t n_tokens, std::string* error_msg,
                    bool last_only) const {
@@ -3600,10 +3654,18 @@ bool Executor::WideChunkCore(const DeviceLayer& l, std::uint32_t il,
     return LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out,
                            n_tokens, false, error_msg, false, true);
   }
-  return Attention(l, session.attention_[il], s_.mixed, s_.block_out, n_tokens,
-                   &session.control_->position, &session.control_->blocks,
-                   session.position_, pool, session.max_context_, sparse,
-                   error_msg, false, false, true, 0, session, false, false);
+  {
+    const FlashNextDecodeAux aux{this, &l, &session.attention_[il], s_.mixed,
+                                 s_.block_out, n_tokens,
+                                 &session.control_->position,
+                                 &session.control_->blocks, session.position_,
+                                 pool, session.max_context_, sparse, error_msg,
+                                 false, false, true, 0, &session, false, false};
+    return ::mbufo::models::qwen38_flash_next::DecodeKernel().Decode(
+        {nullptr, nullptr, nullptr, nullptr, nullptr, n_tokens,
+         session.position_, session.position_ + n_tokens, 0, 0, 0, 0, 1.0F,
+         nullptr, nullptr, 0, &aux});
+  }
 }
 
 bool Executor::WideFfn(const DeviceLayer& l, std::uint32_t il,
@@ -4216,13 +4278,19 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            speculative, error_msg, false, true, capture)) {
         return false;
       }
-    } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
-                          &session.control_->position,
-                          &session.control_->blocks, start_pos, pool_grid,
-                          session.max_context_, sparse, error_msg,
-                          last_attention, false, true,
-                          checkpoint ? checkpoint->tokens : 0, session, false,
-                          speculative)) {
+    } else if (![&] {
+                 const FlashNextDecodeAux aux{
+                     this, &l, &session.attention_[il], s_.mixed, s_.block_out,
+                     n, &session.control_->position,
+                     &session.control_->blocks, start_pos, pool_grid,
+                     session.max_context_, sparse, error_msg, last_attention,
+                     false, true, checkpoint ? checkpoint->tokens : 0,
+                     &session, false, speculative};
+                 return ::mbufo::models::qwen38_flash_next::DecodeKernel()
+                     .Decode({nullptr, nullptr, nullptr, nullptr, nullptr, n,
+                              start_pos, start_pos + n, 0, 0, 0, 0, 1.0F,
+                              nullptr, nullptr, 0, &aux});
+               }()) {
       return false;
     }
 
@@ -5574,11 +5642,16 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
              !DenseBatch(l.attn_v, s_.mixed, s_.v, n, error_msg)) {
     return false;
   }
-  if (!Attention(l, attn, s_.mixed, s_.block_out, n,
-                 &session.control_->mtp_position, &session.control_->mtp_blocks,
-                 pos, pool_grid, session.max_context_,
-                 pos + n > c.indexer_top_k, error_msg, last_only, true,
-                 skipped == 0, 0, session, false, true)) {
+  const FlashNextDecodeAux fn_aux{this, &l, &attn, s_.mixed, s_.block_out, n,
+                                    &session.control_->mtp_position,
+                                    &session.control_->mtp_blocks, pos,
+                                    pool_grid, session.max_context_,
+                                    pos + n > c.indexer_top_k, error_msg,
+                                    last_only, true, skipped == 0, 0, &session,
+                                    false, true};
+  if (!::mbufo::models::qwen38_flash_next::DecodeKernel().Decode(
+          {nullptr, nullptr, nullptr, nullptr, nullptr, n, pos, pos + n, 0, 0,
+           0, 0, 1.0F, nullptr, nullptr, 0, &fn_aux})) {
     return false;
   }
   struct RestoreScratch {
@@ -5652,3 +5725,10 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
 }
 
 }  // namespace mbufo::models::qwen38_flash_next::rocm
+
+const ::mbufo::core::compute::flash_sink::IFlashDecodeKernel&
+::mbufo::models::qwen38_flash_next::DecodeKernel() {
+  static const ::mbufo::models::qwen38_flash_next::rocm::
+      FlashNextFlashDecodeKernel kInstance;
+  return kInstance;
+}
