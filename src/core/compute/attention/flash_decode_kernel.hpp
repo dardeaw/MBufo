@@ -30,6 +30,14 @@ struct FlashDecodeArgs {
   void* stream;  // hipStream_t
   float* partials;
   std::size_t partials_bytes;
+  /// Engine-specific context for non-F16 layouts (blocked KV views,
+  /// selection tables, executor state). Kernel implementations cast it
+  /// to their own aux struct; the shared layer never interprets it.
+  const void* aux{nullptr};
+  std::uint32_t key_block_bytes{0};
+  std::uint32_t value_block_bytes{0};
+  const std::uint32_t* start_pos_ptr{nullptr};
+  std::uint32_t chunk_base{0};
 };
 
 class IFlashDecodeKernel {

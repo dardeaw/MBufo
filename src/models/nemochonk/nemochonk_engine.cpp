@@ -1225,6 +1225,37 @@ void Engine::MqaStoreKv(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
   hipk::StoreF16Rows(st, sc.idxk, C::kIdxDim, m.idx, C::kIdxDim, p0, rows);
 }
 
+namespace {
+struct NemoDecodeAux {
+  int ldq;
+  const std::int32_t* sel;
+  const std::int32_t* count;
+  int sel_ld;
+  int ldo;
+};
+class NemoFlashDecodeKernel final
+    : public core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const core::compute::flash_sink::FlashDecodeArgs& a) const override {
+    const auto* aux = static_cast<const NemoDecodeAux*>(a.aux);
+    hipk::Attention(static_cast<hipStream_t>(a.stream), a.q, aux->ldq,
+                    static_cast<const __half*>(a.k_cache),
+                    static_cast<const __half*>(a.v_cache),
+                    static_cast<int>(a.start_pos),
+                    static_cast<int>(a.n_tokens), aux->sel, aux->count,
+                    aux->sel_ld, a.out, aux->ldo, a.partials);
+    return true;
+  }
+  [[nodiscard]] std::string_view Name() const override { return "nemo_mqa"; }
+};
+}  // namespace
+
+const core::compute::flash_sink::IFlashDecodeKernel& DecodeKernel() {
+  static const NemoFlashDecodeKernel kInstance;
+  return kInstance;
+}
+
 void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
                       int rows, std::size_t pos0, const float* xa) {
   using C = Config;
@@ -1294,9 +1325,13 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
                            sparse ? sc.count : nullptr, C::kIdxTopK, sc.o,
                            kAttentionPrecision, kLdQ);
   else
-    hipk::Attention(st, sc.proj, Fused::kMqaRows, m.k, m.v, p0, rows,
-                    sparse ? sc.sel : nullptr, sparse ? sc.count : nullptr,
-                    C::kIdxTopK, sc.o, kLdQ, sc.score);
+    {
+      const NemoDecodeAux aux{Fused::kMqaRows, sparse ? sc.sel : nullptr,
+                              sparse ? sc.count : nullptr, C::kIdxTopK, kLdQ};
+      (void)DecodeKernel().Decode(
+          {sc.proj, m.k, m.v, nullptr, sc.o, rows, p0, p0 + rows, 16, 1, 256,
+           0, 1.0F, st, sc.score, 0, &aux});
+    }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
 }
 
@@ -1366,11 +1401,16 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
                    row(sc.sel, r, C::kIdxTopK), sc.count + r, topk_scratch);
       }
     }
-    hipk::Attention(st, row(sc.proj, L.row0, Fused::kMqaRows), Fused::kMqaRows,
-                    m.k, m.v, p0, L.rows,
-                    sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
-                    sparse ? sc.count + L.row0 : nullptr, C::kIdxTopK,
-                    row(sc.o, L.row0, kLdQ), kLdQ, sc.score);
+    {
+      const NemoDecodeAux aux{Fused::kMqaRows,
+                              sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
+                              sparse ? sc.count + L.row0 : nullptr,
+                              C::kIdxTopK, kLdQ};
+      (void)DecodeKernel().Decode(
+          {row(sc.proj, L.row0, Fused::kMqaRows), m.k, m.v, nullptr,
+           row(sc.o, L.row0, kLdQ), L.rows, p0, p0 + L.rows, 16, 1, 256, 0,
+           1.0F, st, sc.score, 0, &aux});
+    }
   }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
 }

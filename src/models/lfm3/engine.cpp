@@ -502,6 +502,39 @@ void Session::SetImageFeatures(std::vector<float> features,
 // One forward pass over `n` tokens starting at absolute `start_pos`.
 // `ids` are device token ids (already uploaded by the caller) or nullptr
 // when hidden states were prefilled by image injection.
+namespace {
+class Lfm3FlashDecodeKernel final
+    : public core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const core::compute::flash_sink::FlashDecodeArgs& a) const override {
+    const bool flashed =
+        a.n_tokens >= 1 &&
+        core::compute::flash_wmma_gqa::FlashWmmaPrefill(
+            a.q, static_cast<const __half*>(a.k_cache),
+            static_cast<const __half*>(a.v_cache), a.sinks, a.out, a.n_tokens,
+            a.start_pos, a.heads, a.kv_heads, a.d, a.window, a.score_scale,
+            static_cast<hipStream_t>(a.stream));
+    if (!flashed) {
+      kernels::AttentionF16Window(
+          a.q, static_cast<const __half*>(a.k_cache),
+          static_cast<const __half*>(a.v_cache), a.out, a.n_tokens,
+          a.start_pos, a.heads, a.kv_heads, a.d, a.window, a.score_scale,
+          static_cast<hipStream_t>(a.stream));
+    }
+    return true;
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "lfm3_wmma_f16window";
+  }
+};
+}  // namespace
+
+const core::compute::flash_sink::IFlashDecodeKernel& DecodeKernel() {
+  static const Lfm3FlashDecodeKernel kInstance;
+  return kInstance;
+}
+
 bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
                           std::uint32_t start_pos, std::string* error_msg) {
   auto& impl = *impl_;
@@ -641,18 +674,10 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
       // F32 online softmax - different rounding than the scalar
       // path, standard flash tradeoff; validated by generation
       // determinism checks.
-      const bool flashed =
-          n >= 1 &&
-          core::compute::flash_wmma_gqa::FlashWmmaPrefill(
-              impl.qbuf, impl.kv_k[il], impl.kv_v[il], nullptr, impl.attn_out,
-              n, start_pos, c.num_heads, c.num_kv_heads, c.head_dim,
-              sliding ? c.sliding_window : 0u, score_scale, stream);
-      if (!flashed) {
-        kernels::AttentionF16Window(
-            impl.qbuf, impl.kv_k[il], impl.kv_v[il], impl.attn_out, n, start_pos,
-            c.num_heads, c.num_kv_heads, c.head_dim,
-            sliding ? c.sliding_window : 0u, score_scale, stream);
-      }
+      (void)DecodeKernel().Decode(
+          {impl.qbuf, impl.kv_k[il], impl.kv_v[il], nullptr, impl.attn_out, n,
+           start_pos, start_pos + n, c.num_heads, c.num_kv_heads, c.head_dim,
+           sliding ? c.sliding_window : 0u, score_scale, stream, nullptr, 0});
       if (!fused_qkv) {
         Gemm(l.attn_gate, opnorm, impl.gatebuf, n, c.num_heads, H, impl.x16,
              stream, impl.q8_act, impl.q8_act_capacity, impl.preq,

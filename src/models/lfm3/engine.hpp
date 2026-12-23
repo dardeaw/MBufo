@@ -16,7 +16,15 @@
 #include "src/models/lfm3/weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+
 namespace mbufo::models::lfm3 {
+
+/// Shared decode-attention kernel for this engine (WMMA flash w/ scalar
+/// window fallback). Declared here so the runner's FlashDecodeKernel()
+/// override returns the exact object the decode loop executes.
+[[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+DecodeKernel();
 
 struct ModelOptions {
   std::uint32_t max_context = 8192;

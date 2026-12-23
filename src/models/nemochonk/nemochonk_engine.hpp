@@ -4,6 +4,7 @@
 #pragma once
 
 #include <hip/hip_fp16.h>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include <hip/hip_runtime.h>
 
 #include <array>
@@ -37,6 +38,10 @@ class GgufReader;
 }
 
 namespace mbufo::models::nemochonk {
+
+/// Shared decode-attention kernel for this engine (MQA hipk::Attention).
+[[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+DecodeKernel();
 
 /// Device views of one block's weights.
 struct DeviceBlock {

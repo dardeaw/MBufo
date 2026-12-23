@@ -207,8 +207,7 @@ public:
 
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
-    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-nemochonk"};
-    return kKernel;
+    return mbufo::models::nemochonk::DecodeKernel();
   }
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {

@@ -340,8 +340,7 @@ class Lfm3TextRunner final : public HipTextModelRunner,
   // (see Lfm3RenderToolCalls), i.e. the Qwen dialect's XML form.
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
-    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-lfm3"};
-    return kKernel;
+    return mbufo::models::lfm3::DecodeKernel();
   }
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
