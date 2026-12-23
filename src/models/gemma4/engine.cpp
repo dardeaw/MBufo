@@ -100,8 +100,7 @@ void F32Gemm(const TensorRef& w, const float* x, float* y,
              float softcap, std::uint8_t* x_q8_slab, bool reuse_x,
              float*& gemv_stage, std::size_t& gemv_stage_cap,
              void* preq_scratch, std::size_t preq_bytes) {
-  if ((w.type == core::GgmlType::kQ4_K || w.type == core::GgmlType::kQ5_K ||
-       w.type == core::GgmlType::kQ6_K) &&
+  if ((w.type == core::GgmlType::kQ4_K || w.type == core::GgmlType::kQ5_K) &&
       n_tokens <= 8) {
     const float* xr = x;
     if (x == y) {
@@ -114,6 +113,13 @@ void F32Gemm(const TensorRef& w, const float* x, float* y,
     std::fprintf(stderr, "[gemma4] native K-quant projection refused (type=%d m=%u k=%u n=%u)\n",
                  static_cast<int>(w.type), m, k, n_tokens);
     std::abort();
+  }
+  if (w.type == core::GgmlType::kQ6_K && w.f16 == nullptr) {
+    if (!NativeKQuantGemm(w, x, y, n_tokens, m, k, softcap, stream)) {
+      std::fprintf(stderr, "[gemma4] Q6_K projection refused (m=%u k=%u n=%u)\n", m, k, n_tokens);
+      std::abort();
+    }
+    return;
   }
   if (n_tokens <= 8 && getenv("GEMMA4_NO_FUSED_GEMV") == nullptr) {
     const float* xr = x;
@@ -426,7 +432,7 @@ inline void QuantizeQ80Block(const float* x, std::uint8_t* out) {
     consider_proj(l.ffn_down);
   }
   if (!(packed_q6k_table && w.output.type == core::GgmlType::kQ6_K))
-    consider_proj(w.output);
+    consider(w.output);
   if (refs.empty())
     return true;
   // Dedupe aliased tensors (the LM head may share the embedding table):
