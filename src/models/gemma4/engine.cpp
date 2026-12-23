@@ -200,7 +200,7 @@ void F32Gemm(const TensorRef& w, const float* x, float* y,
         q8_src = slab;
       }
     }
-    if (x_q8_slab != nullptr && getenv("GEMMA4_PREFILL_W8A8") != nullptr) {
+    if (x_q8_slab != nullptr && getenv("GEMMA4_NO_PREFILL_W8A8") == nullptr) {
       if (!reuse_x) {
         core::compute::gemm::QuantizeQ8Tiled(x, x_q8_slab, n_tokens, k, stream);
       }
