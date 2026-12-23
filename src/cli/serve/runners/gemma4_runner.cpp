@@ -517,6 +517,13 @@ public:
     }
   }
 
+  // SetPromptContext runs before cache restoration, and restore clears
+  // the session override; re-apply it at prefill time.
+  void ReapplyEmbedOverride() {
+    if (image_ctx_ != nullptr && image_embeds_dev_ != nullptr)
+      session_->SetEmbedOverride(image_embeds_dev_, image_ctx_->positions);
+  }
+
   void ClearImages() {
     if (session_) session_->ClearEmbedOverride();
     if (image_embeds_dev_ != nullptr) {
@@ -917,6 +924,7 @@ public:
     if (next_position > max_context_) {
       throw std::runtime_error("Gemma4 prompt exceeds the served context");
     }
+    gemma.ReapplyEmbedOverride();
     const auto prefix = Gemma4EngineTokens(prompt.first(next_position));
     std::string error;
     if (!gemma.session().Sync(prefix, &error)) {
