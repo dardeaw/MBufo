@@ -609,17 +609,21 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
-  ~Impl() {
+  void Stop() {
+    if (stopped_.exchange(true, std::memory_order_acq_rel))
+      return;
     stall_monitor.request_stop();
-    if (stall_monitor.joinable()) {
+    if (stall_monitor.joinable() &&
+        stall_monitor.get_id() != std::this_thread::get_id())
       stall_monitor.join();
-    }
     admission_queue.Stop();
     worker.request_stop();
-    if (worker.joinable()) {
+    if (worker.joinable() &&
+        worker.get_id() != std::this_thread::get_id())
       worker.join();
-    }
   }
+
+  ~Impl() { Stop(); }
 
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
@@ -2875,6 +2879,7 @@ struct TextGenerationScheduler::Impl {
   std::atomic<bool> loop_working{false};
   std::jthread worker;
   std::jthread stall_monitor;
+  std::atomic<bool> stopped_{false};
 };
 
 TextGenerationScheduler::Request::Request() = default;
@@ -3036,6 +3041,8 @@ TextGenerationScheduler::TextGenerationScheduler(
                                    scheduler_policy)) {}
 
 TextGenerationScheduler::~TextGenerationScheduler() = default;
+
+void TextGenerationScheduler::Stop() { impl_->Stop(); }
 
 TextRunnerPool& TextGenerationScheduler::runner_pool() noexcept {
   return *impl_->runner_pool;

@@ -266,8 +266,11 @@ void InferenceBackend::ReleaseDeviceMemory() const {
     state = impl_->state;
   }
   if (state != nullptr && state->scheduler != nullptr) {
-    state->scheduler->runner()
-        .ReleaseAllDeviceMemory();
+    // Join the scheduler worker BEFORE freeing device buffers: a decode
+    // step still in flight on the worker thread faults the GPU when its
+    // allocations disappear (the eject-under-load SIGABRT).
+    state->scheduler->Stop();
+    state->scheduler->runner().ReleaseAllDeviceMemory();
   }
   {
     const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);

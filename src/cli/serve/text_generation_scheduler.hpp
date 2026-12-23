@@ -121,6 +121,12 @@ public:
                                    TextSchedulerPolicy scheduler_policy = {});
   ~TextGenerationScheduler();
 
+  /// Stop the worker and stall-monitor threads (idempotent). In-flight
+  /// requests are cancelled by the worker loop's exit path. Eject must
+  /// call this before releasing device memory: freeing buffers under a
+  /// running decode step faults the GPU (VMFaultHandler abort).
+  void Stop();
+
   TextGenerationScheduler(const TextGenerationScheduler&) = delete;
   TextGenerationScheduler& operator=(const TextGenerationScheduler&) = delete;
   TextGenerationScheduler(TextGenerationScheduler&&) = delete;
