@@ -42,7 +42,55 @@
 namespace mbufo::server {
 namespace {
 
+
+
 using namespace chat_internal;
+
+struct StreamingTokenSink final
+    : public TextGenerationBackend::ITokenSink {
+  StreamingTokenSink(StreamingTextFilter& f, StreamingToolCalls& t,
+                     const std::shared_ptr<TextGenerationBackend::
+                                                GenerationRequest>& g,
+                     std::function<bool()> b, const ChatRequest& c,
+                     TextGenerationBackend::InitialOutputState i,
+                     const ToolMarkerSet& m, const ToolCloserSet& cl,
+                     QuoteTracker& q,
+                     const DecodedLogprobs*& pending)
+      : filter(f),
+        tools(t),
+        generation(g),
+        begin(std::move(b)),
+        chat(c),
+        initial(i),
+        markers(m),
+        closers(cl),
+        quotes(q),
+        pending_piece_logprobs(pending) {}
+  bool OnPiece(const TokenPiece& piece_view) override {
+    pending_piece_logprobs = piece_view.logprobs;
+    const std::string_view piece = piece_view.text;
+    if (!begin() || !filter.Push(piece)) {
+      pending_piece_logprobs = nullptr;
+      return false;
+    }
+    pending_piece_logprobs = nullptr;
+    return !filter.in_tools() || markers.size() > 2 ||
+           tools.Update(StreamingGeneration(filter, chat, initial,
+                                            markers, closers, quotes,
+                                            false, true)
+                            .tool_calls);
+  }
+  StreamingTextFilter& filter;
+  StreamingToolCalls& tools;
+  const std::shared_ptr<TextGenerationBackend::GenerationRequest>& generation;
+  std::function<bool()> begin;
+  const ChatRequest& chat;
+  TextGenerationBackend::InitialOutputState initial;
+  const ToolMarkerSet& markers;
+  const ToolCloserSet& closers;
+  QuoteTracker& quotes;
+  const DecodedLogprobs*& pending_piece_logprobs;
+};
 
 template<typename Output>
 HttpResponse CreateCompatibilityResponse(
@@ -121,23 +169,11 @@ HttpResponse CreateCompatibilityResponse(
               return begin() && output.Progress(progress);
             };
       }
+      StreamingTokenSink token_sink(filter, tools, generation, begin, chat,
+                                    initial, markers, closers, quotes,
+                                    pending_piece_logprobs);
       const auto result =
-          writer ? generation->Wait(
-                       [&](const TokenPiece& piece_view) {
-                         pending_piece_logprobs = piece_view.logprobs;
-                         const std::string_view piece = piece_view.text;
-                         if (!begin() || !filter.Push(piece)) {
-                           pending_piece_logprobs = nullptr;
-                           return false;
-                         }
-                         pending_piece_logprobs = nullptr;
-                         return !filter.in_tools() || markers.size() > 2 ||
-                                tools.Update(StreamingGeneration(
-                                                 filter, chat, initial, markers,
-                                                 closers, quotes, false, true)
-                                                 .tool_calls);
-                       },
-                       on_progress, begin)
+          writer ? generation->Wait(&token_sink, on_progress, begin)
                  : generation->Wait();
       stream_log->details = GenerationLogDetails(result);
       RecordServerMetrics(result);
@@ -256,6 +292,8 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
         backend.start_chat(parsed.chat, parsed.max_tokens, parsed.sampling,
                            request.is_cancelled, parsed.stream);
     if (parsed.stream) {
+
+
       return StreamingResponse(parsed, backend, std::move(generation),
                                initial_output_state);
     }

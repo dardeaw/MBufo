@@ -1171,7 +1171,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     };
               }
               try {
-                const auto result = generation->Wait(
+                TextGenerationBackend::FunctionTokenSink token_sink(
                     [&](const TokenPiece& piece) {
                       const auto text = decoder.Push(piece.text, false);
                       if (want_logprobs && piece.logprobs) {
@@ -1186,8 +1186,9 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                       }
                       connected = write_chunk(text, {});
                       return connected;
-                    },
-                    on_progress,
+                    });
+                const auto result = generation->Wait(
+                    &token_sink, on_progress,
                     [&] {
                       // Admitted or long-queued: later failures are SSE.
                       started = true;
@@ -3038,34 +3039,72 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
         return Err(400, "Bad Request", lerr.c_str(), "invalid_request_error", "invalid_image");
       std::size_t p_tok = 0, c_tok = 0;
       const std::size_t max_tok = body.member_size("max_completion_tokens", body.member_size("max_tokens", 512));
-      if (!GlobalNpuVisionService().RunVisionChat(req_model, img_bytes, prompt, max_tok,
-                                                  &used, &reply, &p_tok, &c_tok, &rerr)) {
-        return Err(500, "Internal Server Error", rerr.c_str(), "server_error", "vision_failed");
-      }
       const bool stream = body.find("stream") != nullptr && body.find("stream")->is_bool() && body.find("stream")->as_bool();
       const auto now_s = static_cast<std::uint64_t>(Now());
       if (stream) {
-        json::Value chunk = json::Value::object();
-        chunk["id"] = "chatcmpl-npu-vision";
-        chunk["object"] = "chat.completion.chunk";
-        chunk["created"] = now_s;
-        chunk["model"] = used;
-        json::Value delta = json::Value::object();
-        delta["role"] = "assistant";
-        delta["content"] = reply;
-        json::Value ch = json::Value::object();
-        ch["index"] = 0;
-        ch["delta"] = std::move(delta);
-        ch["finish_reason"] = "stop";
-        json::Value choices = json::Value::array();
-        choices.push_back(std::move(ch));
-        chunk["choices"] = std::move(choices);
+        struct NpuVisionSseSink final : public TextGenerationBackend::ITokenSink {
+          NpuVisionSseSink(const HttpResponse::BodyWriter& w, std::string m)
+              : writer(w), model(std::move(m)) {}
+          const HttpResponse::BodyWriter& writer;
+          std::string model;
+          bool first{true};
+          bool OnPiece(const TokenPiece& piece) override {
+            json::Value chunk = json::Value::object();
+            chunk["id"] = "chatcmpl-npu-vision";
+            chunk["object"] = "chat.completion.chunk";
+            chunk["created"] = static_cast<std::uint64_t>(Now());
+            chunk["model"] = model;
+            json::Value delta = json::Value::object();
+            if (first) {
+              delta["role"] = "assistant";
+              first = false;
+            }
+            delta["content"] = std::string(piece.text);
+            json::Value ch = json::Value::object();
+            ch["index"] = 0;
+            ch["delta"] = std::move(delta);
+            json::Value choices = json::Value::array();
+            choices.push_back(std::move(ch));
+            chunk["choices"] = std::move(choices);
+            return writer("data: " + chunk.dump() + "\n\n");
+          }
+        };
         HttpResponse resp;
         resp.status = 200;
         resp.reason = "OK";
-        resp.body = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
         resp.headers.emplace_back("Content-Type", "text/event-stream");
+        resp.streaming_body =
+            [req_model, img_bytes = std::move(img_bytes), prompt, max_tok,
+             now_s](const HttpResponse::BodyWriter& writer) {
+              NpuVisionSseSink sink(writer, req_model);
+              NpuVisionRequestOptions opt;
+              opt.max_tokens = max_tok;
+              opt.token_sink = &sink;
+              std::string used2, reply2, rerr2;
+              std::size_t pt2 = 0, ct2 = 0;
+              const bool ok = GlobalNpuVisionService().RunVisionChatWithOptions(
+                  req_model, img_bytes, prompt, opt, &used2, &reply2, &pt2,
+                  &ct2, nullptr, &rerr2);
+              json::Value chunk = json::Value::object();
+              chunk["id"] = "chatcmpl-npu-vision";
+              chunk["object"] = "chat.completion.chunk";
+              chunk["created"] = now_s;
+              chunk["model"] = used2.empty() ? req_model : used2;
+              json::Value ch = json::Value::object();
+              ch["index"] = 0;
+              ch["delta"] = json::Value::object();
+              ch["finish_reason"] = ok ? "stop" : "error";
+              json::Value choices = json::Value::array();
+              choices.push_back(std::move(ch));
+              chunk["choices"] = std::move(choices);
+              (void)writer("data: " + chunk.dump() + "\n\n");
+              (void)writer("data: [DONE]\n\n");
+            };
         return resp;
+      }
+      if (!GlobalNpuVisionService().RunVisionChat(req_model, img_bytes, prompt, max_tok,
+                                                  &used, &reply, &p_tok, &c_tok, &rerr)) {
+        return Err(500, "Internal Server Error", rerr.c_str(), "server_error", "vision_failed");
       }
       json::Value out = json::Value::object();
       out["id"] = "chatcmpl-npu-vision";

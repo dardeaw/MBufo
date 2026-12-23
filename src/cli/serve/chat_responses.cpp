@@ -237,7 +237,7 @@ HttpResponse StreamingResponse(
             }
 
             try {
-              const auto result = generation->Wait(
+              TextGenerationBackend::FunctionTokenSink token_sink(
                   [&](const TokenPiece& piece_view) {
                     const std::string_view piece = piece_view.text;
                     if (!begin() || !filter.Push(piece))
@@ -260,8 +260,9 @@ HttpResponse StreamingResponse(
                                             initial_output_state, markers,
                                             closers, quotes, false, true)
                                             .tool_calls);
-                  },
-                  on_progress, begin);
+                  });
+              const auto result =
+                  generation->Wait(&token_sink, on_progress, begin);
               stream_log->details = GenerationLogDetails(result);
               RecordServerMetrics(result);
               if (!connected || result.cancelled) {

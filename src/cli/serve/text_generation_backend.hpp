@@ -189,7 +189,26 @@ struct DiskCacheDeleteResult {
 class TextGenerationBackend {
 public:
   using CancellationCheck = std::function<bool()>;
-  using TokenCallback = std::function<bool(const TokenPiece&)>;
+  /// Streaming token sink: every generation path (GPU scheduler, CPU
+  /// fallback, NPU vision) MUST deliver generated pieces through this
+  /// interface. Return false to stop generation (client disconnect).
+  class ITokenSink {
+   public:
+    virtual ~ITokenSink() = default;
+    virtual bool OnPiece(const TokenPiece& piece) = 0;
+  };
+  using TokenCallback = ITokenSink*;
+  /// Adapter for legacy lambda producers (tests, Responses API). The
+  /// scheduler/engine side only ever sees ITokenSink*.
+  class FunctionTokenSink final : public ITokenSink {
+   public:
+    explicit FunctionTokenSink(std::function<bool(const TokenPiece&)> fn)
+        : fn_(std::move(fn)) {}
+    bool OnPiece(const TokenPiece& piece) override { return fn_(piece); }
+
+   private:
+    std::function<bool(const TokenPiece&)> fn_;
+  };
 
   /// llama-server `prompt_progress`; `processed` includes cached tokens.
   struct PromptProgress {

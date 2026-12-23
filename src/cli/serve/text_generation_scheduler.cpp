@@ -3001,8 +3001,9 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
       deliver(on_progress, *progress);
     }
     if (has_piece && deliver_pieces && on_token) {
-      deliver(on_token, TokenPiece(piece.text,
-                                   piece.logprobs ? &*piece.logprobs : nullptr));
+      deliver([&](const TokenPiece& p) { return on_token->OnPiece(p); },
+              TokenPiece(piece.text,
+                         piece.logprobs ? &*piece.logprobs : nullptr));
     }
     if (terminal) {
       break;

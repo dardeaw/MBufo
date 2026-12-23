@@ -164,7 +164,7 @@ public:
       result.cache_checkpoint_tokens = 5;
     }
     for (const std::string& piece : pieces) {
-      if ((is_cancelled && is_cancelled()) || (on_token && !on_token(piece))) {
+      if ((is_cancelled && is_cancelled()) || (on_token && !on_token->OnPiece(piece))) {
         result.cancelled = true;
         result.finish_reason = FinishReason::kCancelled;
         return result;

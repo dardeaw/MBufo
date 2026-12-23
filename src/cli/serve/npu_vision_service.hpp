@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/cli/serve/text_generation_backend.hpp"
 #include "src/core/compute/npu/npu_prefix_cache.hpp"
 #include "src/core/json.hpp"
 #include "src/core/sampling.hpp"
@@ -27,6 +28,9 @@ struct NpuVisionCatalogEntry {
 struct NpuVisionRequestOptions {
   std::size_t max_tokens{512};
   mbufo::sampling::SamplingConfig sampling{};
+  /// Optional streaming sink: receives each generated piece as it is
+  /// produced (before the full reply is assembled).
+  TextGenerationBackend::ITokenSink* token_sink{nullptr};
   /// Optional OpenAI-style response_format object (`json_object` / `json_schema`).
   json::Value response_format{};
   /// Enable NPU image-prefix / full-prefix snapshot cache (default: true).

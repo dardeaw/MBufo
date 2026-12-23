@@ -1801,6 +1801,48 @@ CompileResponseFormatConstraint(LoadedInstance& inst,
   return tc;
 }
 
+namespace {
+// Adapts the LM's token-id sink to the serve-layer piece sink: decodes
+// one token at a time and forwards complete UTF-8 prefixes.
+struct TokenPieceAdapter final : public eng::INpuTokenSink {
+  template <typename DecodeFn>
+  TokenPieceAdapter(DecodeFn&& decode_one,
+                    TextGenerationBackend::ITokenSink* sink)
+      : decode_one_(std::forward<DecodeFn>(decode_one)), sink_(sink) {}
+  bool OnToken(std::uint32_t id) override {
+    pending_ += decode_one_(id);
+    std::size_t cut = pending_.size();
+    if (cut > 0) {
+      std::size_t i = cut;
+      while (i > 0 &&
+             (static_cast<unsigned char>(pending_[i - 1]) & 0xC0) == 0x80 &&
+             cut - i < 3)
+        --i;
+      if (i > 0) {
+        const auto lead = static_cast<unsigned char>(pending_[i - 1]);
+        const std::size_t need = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+        if (i - 1 + need > cut) cut = i - 1;
+      }
+    }
+    if (cut == 0) return true;
+    std::string emit = pending_.substr(0, cut);
+    pending_.erase(0, cut);
+    return sink_->OnPiece(
+        TextGenerationBackend::TokenPiece(std::string_view(emit), nullptr));
+  }
+  bool Flush() {
+    if (pending_.empty()) return true;
+    std::string tail = std::move(pending_);
+    pending_.clear();
+    return sink_->OnPiece(
+        TextGenerationBackend::TokenPiece(std::string_view(tail), nullptr));
+  }
+  std::function<std::string(std::uint32_t)> decode_one_;
+  TextGenerationBackend::ITokenSink* sink_;
+  std::string pending_;
+};
+}  // namespace
+
 bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
                      eng::HrxNpuRuntime& rt,
                      npu::NpuQuantGemmEngine* quant_engine,
@@ -2111,10 +2153,18 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
 
   std::vector<std::uint32_t> gen_ids;
   const auto td0 = Clock::now();
+  TokenPieceAdapter token_adapter(
+      [&inst](std::uint32_t id) {
+        const std::array<mbufo::sampling::TokenId, 1> one{id};
+        return inst.tokenizer.Decode(one);
+      },
+      options.token_sink);
+  if (options.token_sink != nullptr) gen_opt.token_sink = &token_adapter;
   if (!inst.vlm_lm->DecodeFromHidden(last_hidden, cap_new, gen_opt, &gen_ids,
                                      &npu_ms, error)) {
     return false;
   }
+  if (options.token_sink != nullptr) (void)token_adapter.Flush();
   tel.decode_ms =
       std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
   tel.npu_ms = npu_ms;

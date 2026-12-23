@@ -1598,7 +1598,7 @@ void TestSlowConsumerOutputIsBoundedAndReclaimed() {
   bool backpressure_reported = false;
   std::jthread consumer([&] {
     try {
-      (void)request.Wait([&](std::string_view) {
+      mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view) {
         std::unique_lock<std::mutex> lock(callback_mutex);
         callback_entered = true;
         control->ReleaseAdvance();
@@ -1606,6 +1606,7 @@ void TestSlowConsumerOutputIsBoundedAndReclaimed() {
         callback_condition.wait(lock, [&] { return release_callback; });
         return true;
       });
+      (void)request.Wait(&sink);
     } catch (const TextGenerationError& error) {
       backpressure_reported =
           error.code() == TextGenerationErrorCode::kOutputBackpressure;
@@ -1690,11 +1691,11 @@ void TestCompletedAbandonedStreamReleasesOutputBudget() {
     std::string output;
     TextGenerationScheduler::Result replacement;
     try {
-      replacement = scheduler->Submit({3}, 1, 0.0F, {}, true)
-                        .Wait([&](std::string_view piece) {
-                          output += piece;
-                          return true;
-                        });
+      mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view piece) {
+        output += piece;
+        return true;
+      });
+      replacement = scheduler->Submit({3}, 1, 0.0F, {}, true).Wait(&sink);
     } catch (const TextGenerationError& error) {
       Expect(false,
              std::string("replacement stream failed after abandonment: ") +
@@ -1721,10 +1722,11 @@ void TestCompletedStreamOutlivesScheduler() {
     }
     if (consume) {
       std::string output;
-      const auto result = request.Wait([&](std::string_view piece) {
+      mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view piece) {
         output += piece;
         return true;
       });
+      const auto result = request.Wait(&sink);
       Expect(result.tokens == ExpectedTokens(1, 1) && output == "100" &&
                  !result.cancelled,
              "completed output remains readable after scheduler destruction");
@@ -1744,15 +1746,17 @@ void TestMidGenerationAdmissionAndIsolatedTrajectories() {
   control->ReleaseAdvance();
 
   std::vector<std::string> pieces_a;
-  const auto result_a = request_a.Wait([&](std::string_view piece) {
+  mbufo::server::TextGenerationBackend::FunctionTokenSink sink_a([&](std::string_view piece) {
     pieces_a.emplace_back(piece);
     return true;
   });
+  const auto result_a = request_a.Wait(&sink_a);
   std::vector<std::string> pieces_b;
-  const auto result_b = request_b.Wait([&](std::string_view piece) {
+  mbufo::server::TextGenerationBackend::FunctionTokenSink sink_b([&](std::string_view piece) {
     pieces_b.emplace_back(piece);
     return true;
   });
+  const auto result_b = request_b.Wait(&sink_b);
 
   Expect(result_a.tokens == ExpectedTokens(1, 4),
          "request A follows its isolated greedy trajectory");
@@ -2059,11 +2063,12 @@ void TestDecodeCancellationAndStateReclamation() {
 
   auto cancelled = scheduler->Submit({5, 50}, 5, 0.0F, {}, true);
   std::size_t delivered_pieces = 0;
-  const auto cancelled_result = cancelled.Wait([&](std::string_view) {
+mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view) {
     ++delivered_pieces;
     control->ReleaseAdvance();
     return false;
   });
+  const auto cancelled_result = cancelled.Wait(&sink);
   Expect(cancelled_result.cancelled,
          "callback cancellation reaches the scheduler");
   Expect(delivered_pieces == 1,
@@ -2364,10 +2369,11 @@ void TestStopSequencesPreserveExecutedState() {
         metadata.stop_sequences = {"<STOP>"};
         std::string streamed;
         auto request = scheduler->Submit({1, 10}, 8, 0.0F, {}, true, metadata);
-        const auto result = request.Wait([&](std::string_view piece) {
+        mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view piece) {
           streamed += piece;
           return true;
         });
+        const auto result = request.Wait(&sink);
         Expect(
             result.finish_reason == Finish::kStopSequence && !result.cancelled,
             "stop sequence is a successful completion");
@@ -2417,12 +2423,13 @@ void TestStopPrefixFlushAndBatchIsolation() {
     metadata.stop_sequences = {"STXYZ"};
     for (const std::size_t limit : {4U, 8U}) {
       std::string streamed;
+      mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view piece) {
+        streamed += piece;
+        return true;
+      });
       const auto result =
           scheduler->Submit({4}, limit, 0.0F, {}, true, metadata)
-              .Wait([&](std::string_view piece) {
-                streamed += piece;
-                return true;
-              });
+              .Wait(&sink);
       Expect(result.text == "hello<STOP>tailST" && streamed == result.text &&
                  result.stop_sequence.empty() &&
                  result.finish_reason ==
@@ -2447,10 +2454,11 @@ void TestCancellationWithBufferedStopPrefix() {
     request.Cancel();
     control->ReleaseAdvance();
     std::string streamed;
-    const auto result = request.Wait([&](std::string_view piece) {
+    mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view piece) {
       streamed += piece;
       return true;
     });
+    const auto result = request.Wait(&sink);
     Expect(
         result.cancelled &&
             result.finish_reason ==
@@ -2478,11 +2486,12 @@ void TestFirstTokenPrecedesSnapshotAndPreservesBudget() {
     auto scheduler = MakeScheduler(control, 1);
     auto request = scheduler->Submit({1, 10}, 7, 0.0F, {}, true);
     std::counting_semaphore<16> first_token(0);
+    mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view) {
+      first_token.release();
+      return true;
+    });
     auto result = std::async(std::launch::async, [&] {
-      return request.Wait([&](std::string_view) {
-        first_token.release();
-        return true;
-      });
+      return request.Wait(&sink);
     });
     Expect(captured.try_acquire_for(kTestTimeout), "snapshot capture reached");
     const bool published = first_token.try_acquire_for(std::chrono::seconds(1));
@@ -2842,11 +2851,12 @@ void TestPromptProgressPrecedesStreamedTokens() {
     metadata.return_progress = report_progress;
     auto request =
         scheduler->Submit(std::move(prompt), 2, 0.0F, {}, stream, metadata);
-    (void)request.Wait(
-        [&](std::string_view) {
+    mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view) {
           ++tokens;
           return true;
-        },
+        });
+    (void)request.Wait(
+        &sink,
         [&](const TextGenerationBackend::PromptProgress& value) {
           Expect(tokens == 0, "prompt progress precedes generated tokens");
           Expect(
@@ -2891,12 +2901,13 @@ void TestStreamStartPrecedesPrefill() {
     std::binary_semaphore started(0);
     std::atomic<int> starts{0};
     std::atomic<int> tokens{0};
+    mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view) {
+      ++tokens;
+      return true;
+    });
     auto consume = std::async(std::launch::async, [&] {
       return request.Wait(
-          [&](std::string_view) {
-            ++tokens;
-            return true;
-          },
+          &sink,
           {},
           [&] {
             Expect(tokens == 0, "stream start precedes generated tokens");
@@ -3028,11 +3039,12 @@ void TestEmptyTokenIsPublished() {
   auto scheduler = MakeScheduler(control, 1);
   std::size_t events = 0;
   auto request = scheduler->Submit({1}, 1, 0.0F, {}, true);
-  const auto result = request.Wait([&](std::string_view piece) {
+mbufo::server::TextGenerationBackend::FunctionTokenSink sink([&](std::string_view piece) {
     Expect(piece.empty(), "empty token has no text bytes");
     ++events;
     return true;
   });
+  const auto result = request.Wait(&sink);
   Expect(result.tokens.size() == 1 && events == 1,
          "one empty decoded token still has one streaming event");
   Expect(result.max_buffered_output_bytes >= 1,

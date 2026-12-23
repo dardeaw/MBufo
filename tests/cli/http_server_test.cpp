@@ -245,7 +245,7 @@ public:
     }
     if (token && failure != 8) {
       std::this_thread::sleep_for(token_delay);
-      (void)token(result.text);
+      (void)token->OnPiece(mbufo::server::TokenPiece(result.text, nullptr));
     }
     if (failure == 6)
       throw std::runtime_error("context exceeded");

@@ -35,11 +35,22 @@ struct VlmLmStats {
   std::size_t prompt_tokens = 0, new_tokens = 0;
 };
 
+/// Per-token sink for streaming generation (id level, tokenizer-free).
+/// DecodeFromHidden invokes it for every generated token; returning
+/// false stops generation gracefully with the partial result kept.
+class INpuTokenSink {
+ public:
+  virtual ~INpuTokenSink() = default;
+  virtual bool OnToken(std::uint32_t token_id) = 0;
+};
+
 struct VlmGenerateOptions {
   /// Optional request-owned sampler (temperature / top_k / top_p / min_p /
   /// penalties / JsonConstraint / ReasoningBudget). When null or unmodified
   /// greedy, uses the fast LogitsTop1 Argmax() path.
   mbufo::sampling::SamplerState* sampler = nullptr;
+  /// Optional streaming sink; invoked once per generated token.
+  INpuTokenSink* token_sink = nullptr;
 };
 
 class VlmLanguageModel {
@@ -146,6 +157,8 @@ class VlmLanguageModel {
     for (std::size_t i = 0; i < max_new; ++i) {
       out->push_back(tok);
       if (opt.sampler != nullptr) opt.sampler->Accept(tok);
+      if (opt.token_sink != nullptr && !opt.token_sink->OnToken(tok))
+        break;
       if (std::find(cfg_.eos.begin(), cfg_.eos.end(), tok) != cfg_.eos.end() ||
           i + 1 == max_new) {
         break;
