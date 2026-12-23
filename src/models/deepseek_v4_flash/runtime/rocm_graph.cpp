@@ -14,6 +14,8 @@
 
 #include "../kernels/rocm/resident_api.h"
 #include "src/cli/serve/logging.hpp"
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+#include "src/models/deepseek_v4_flash/engine.hpp"
 #include "src/core/platform/fs.hpp"  // OpenMemory*Stream (fmemopen/tempfile)
 #include "dspark_internal.h"
 #include "dspark_policy.h"
@@ -2464,6 +2466,44 @@ static bool rocm_graph_encode_session_attention_core(
     return ok;
 }
 
+namespace {
+struct Ds4DecodeAux {
+  ds4_gpu_graph* g;
+  const ds4_model* model;
+  const ds4_layer_weights* layer;
+  uint32_t il;
+  const ds4_gpu_tensor* attn_norm;
+  const ds4_gpu_tensor* qr_norm;
+  ds4_gpu_tensor* q;
+  ds4_gpu_tensor* kv;
+  ds4_gpu_tensor* heads;
+  const ds4_gpu_tensor* precomp_kv;
+  const ds4_gpu_tensor* precomp_sc;
+};
+class Ds4FlashDecodeKernel final
+    : public ::mbufo::core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const ::mbufo::core::compute::flash_sink::FlashDecodeArgs& a) const override {
+    const auto* aux = static_cast<const Ds4DecodeAux*>(a.aux);
+    return rocm_graph_encode_session_attention_core(
+        aux->g, aux->model, aux->layer, aux->il, a.start_pos, aux->attn_norm,
+        aux->qr_norm, aux->q, aux->kv, aux->heads, aux->precomp_kv,
+        aux->precomp_sc);
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "deepseek_v4_graph_attention";
+  }
+};
+}  // namespace
+
+const ::mbufo::core::compute::flash_sink::IFlashDecodeKernel&
+::mbufo::models::deepseek_v4_flash::DecodeKernel() {
+  static const Ds4FlashDecodeKernel kInstance;
+  return kInstance;
+}
+
+
 static bool rocm_graph_encode_layer_attention_batch(
         ds4_gpu_graph  *g,
         const ds4_model        *model,
@@ -3892,19 +3932,15 @@ static bool rocm_graph_encode_sessions_attention_batch(
         ok = attn_norm && qr_norm && q && kv && heads &&
              (!use_compressor_batch || (comp_kv && comp_sc));
         if (ok) {
-            ok = rocm_graph_encode_session_attention_core(
-                items[row].graph,
-                model,
-                layer,
-                il,
-                items[row].position,
-                attn_norm,
-                qr_norm,
-                q,
-                kv,
-                heads,
-                comp_kv,
-                comp_sc);
+            {
+              const Ds4DecodeAux aux{items[row].graph, model, layer, il,
+                                     attn_norm, qr_norm, q, kv, heads, comp_kv,
+                                     comp_sc};
+              ok = ::mbufo::models::deepseek_v4_flash::DecodeKernel().Decode(
+                  {nullptr, nullptr, nullptr, nullptr, nullptr, 1,
+                   items[row].position, items[row].position + 1, 0, 0, 0, 0,
+                   1.0F, nullptr, nullptr, 0, &aux});
+            }
         }
         ds4_gpu_tensor_free(comp_sc);
         ds4_gpu_tensor_free(comp_kv);
