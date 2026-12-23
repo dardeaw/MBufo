@@ -473,8 +473,7 @@ public:
   MBUFO_RUNNER_NO_MIXED_BATCH();
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
-    static const core::compute::flash_sink::LegacyFlashDecodeKernel kKernel{"legacy-deepseek41"};
-    return kKernel;
+    return mbufo::models::deepseek41flash::DecodeKernel();
   }
 
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {

@@ -7,6 +7,8 @@
  * vendored mmvq (up to 8 tokens) and mmq kernels; everything else runs on
  * the kernels in kernels/rocm/ds41_v41.hip.cpp. */
 #include <hip/hip_runtime_api.h>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+#include "src/models/deepseek41flash/engine.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1518,6 +1520,28 @@ bool attention(ds41_decoder* d, uint32_t il, uint32_t n, const Joint* joint) {
   return linear(d, l->attn_output_b, d->oa, d->attn_out, n);
 }
 
+namespace {
+struct Ds41DecodeAux {
+  ds41_decoder* d;
+  std::uint32_t il;
+  const Joint* joint;
+};
+class Ds41FlashDecodeKernel final
+    : public ::mbufo::core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const ::mbufo::core::compute::flash_sink::FlashDecodeArgs& a) const override {
+    const auto* aux = static_cast<const Ds41DecodeAux*>(a.aux);
+    return attention(aux->d, aux->il, a.n_tokens, aux->joint);
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "deepseek41_attention";
+  }
+};
+}  // namespace
+
+
+
 /* Batched routed projections on the FP16 matrix cores (ds41_v41_routed_f16). */
 bool routed_f16_type(int type) {
   return type == (int)DS41_TENSOR_IQ1_S || type == (int)DS41_TENSOR_IQ1_M ||
@@ -2137,6 +2161,7 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n,
                                   post, comb, kHc, DS41_N_HC_SINKHORN_ITER,
                                   DS41_HC_EPS, n) == 0;
     };
+    const Ds41DecodeAux aux{d, il, joint};
     if (!(entered ||
           ds41_v41_hc_state_pass(nullptr, nullptr, 0, nullptr, nullptr, d->h,
                                  nullptr, d->pre[prev], f32(d, l->attn_norm),
@@ -2144,7 +2169,9 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n,
                                  kDim, eps, n) == 0) ||
         !sinkhorn(l->hc_attn_scale, l->hc_attn_base, d->pre[next], d->post,
                   d->comb) ||
-        !attention(d, il, n, joint) ||
+        !::mbufo::models::deepseek41flash::DecodeKernel().Decode(
+            {nullptr, nullptr, nullptr, nullptr, nullptr, n, 0, 0, 0, 0, 0, 0,
+             1.0F, nullptr, nullptr, 0, &aux}) ||
         ds41_v41_hc_state_pass(d->attn_out, nullptr, 0, d->post, d->comb, d->h,
                                d->h2, d->pre[next], f32(d, l->ffn_norm), d->xn,
                                f32(d, l->hc_ffn_fn), d->mixes, kHc, kDim, eps,
@@ -2168,12 +2195,16 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n,
   }
   /* Attention uses the pre-mix of the previous FFN (shifted mHC). When
    * `entered` is set, the previous layer's fused close already wrote d->xn. */
+  const Ds41DecodeAux aux{d, il, joint};
   if (!hc_mix(d, l->hc_attn_fn, l->hc_attn_scale, l->hc_attn_base, d->h,
               d->pre[next], d->post, d->comb, n) ||
       (!entered &&
        ds41_v41_hc_collapse_norm(d->h, d->pre[prev], f32(d, l->attn_norm),
                                  d->xn, kHc, kDim, eps, n)) ||
-      !attention(d, il, n, joint) || !join_mix(d, n) ||
+      !::mbufo::models::deepseek41flash::DecodeKernel().Decode(
+          {nullptr, nullptr, nullptr, nullptr, nullptr, n, 0, 0, 0, 0, 0, 0,
+           1.0F, nullptr, nullptr, 0, &aux}) ||
+      !join_mix(d, n) ||
       ds41_v41_hc_expand_collapse_norm(d->attn_out, d->h, d->post, d->comb,
                                        d->h2, d->pre[next], f32(d, l->ffn_norm),
                                        d->xn, kHc, kDim, eps, n))
@@ -2622,6 +2653,12 @@ uint32_t ds41_decoder_prefill_width(const ds41_decoder* d, uint64_t remaining) {
   return ds41_decoder_wide_bytes(d) && remaining >= threshold
              ? d->shared->wide.capacity
              : ds41_decoder_batch_capacity(d);
+}
+
+const ::mbufo::core::compute::flash_sink::IFlashDecodeKernel&
+::mbufo::models::deepseek41flash::DecodeKernel() {
+  static const Ds41FlashDecodeKernel kInstance;
+  return kInstance;
 }
 
 namespace {

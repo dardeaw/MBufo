@@ -2,6 +2,7 @@
 #define MBUFO_MODELS_DEEPSEEK41FLASH_ENGINE_HPP_
 
 #include <cstddef>
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include <cstdint>
 #include <functional>
 #include <gufo/ext/session_mode.hpp>
@@ -16,6 +17,12 @@
 #include "src/core/engine/device_memory_owner.hpp"
 
 namespace mbufo::models::deepseek41flash {
+
+/// Shared decode-attention kernel for this engine (v41 attention()).
+/// Declared here so the runner's FlashDecodeKernel() override returns
+/// the exact object the decode loop executes.
+[[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+DecodeKernel();
 
 struct ModelOptions {
   std::uint32_t max_context = 4096;
