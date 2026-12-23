@@ -1828,14 +1828,14 @@ struct TokenPieceAdapter final : public eng::INpuTokenSink {
     std::string emit = pending_.substr(0, cut);
     pending_.erase(0, cut);
     return sink_->OnPiece(
-        TextGenerationBackend::TokenPiece(std::string_view(emit), nullptr));
+        TokenPiece(std::string_view(emit), nullptr));
   }
   bool Flush() {
     if (pending_.empty()) return true;
     std::string tail = std::move(pending_);
     pending_.clear();
     return sink_->OnPiece(
-        TextGenerationBackend::TokenPiece(std::string_view(tail), nullptr));
+        TokenPiece(std::string_view(tail), nullptr));
   }
   std::function<std::string(std::uint32_t)> decode_one_;
   TextGenerationBackend::ITokenSink* sink_;
