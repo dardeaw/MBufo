@@ -413,16 +413,16 @@ inline void QuantizeQ80Block(const float* x, std::uint8_t* out) {
   const bool packed_q6k_table = !w.token_embd.empty() && w.token_embd.type == core::GgmlType::kQ6_K;
   if (!packed_q6k_table)
     consider(w.token_embd);
-  // Projections and the LM head in Q4_K/Q5_K/Q6_K decode natively
-  // (NativeKQuantGemm on the packed weights); an F16 mirror would only
-  // cost ~24 GiB of resident memory and a slower streamed copy per token.
-  // Other K-quants (Q3_K/Q8_K) keep the F16 mirror fallback. token_embd
-  // above keeps its mirror: EmbedScale has no K-quant gather kernel.
+  // Projections in Q4_K/Q5_K decode natively (QuantGemvSingle on the
+  // packed weights); an F16 mirror would only cost resident memory and a
+  // slower streamed copy per token. Q6_K projections/head keep the F16
+  // mirror for now (the packed Multi route is n>=2-shaped), as do the
+  // rarer Q3_K/Q8_K tensors. token_embd above keeps its mirror:
+  // EmbedScale has no K-quant gather kernel.
   auto consider_proj = [&](TensorRef& t) {
     if (!t.empty() && t.f16 == nullptr && IsKQuantForF16(t.type) &&
         t.type != core::GgmlType::kQ4_K &&
-        t.type != core::GgmlType::kQ5_K &&
-        t.type != core::GgmlType::kQ6_K)
+        t.type != core::GgmlType::kQ5_K)
       refs.push_back(&t);
   };
   for (auto& l : w.layers) {
