@@ -133,6 +133,10 @@ public:
   void SetEmbedOverride(const float* dev_embeds,
                         std::span<const std::uint32_t> positions);
   void ClearEmbedOverride();
+  // Drop all retained computation (length, ledger, KV origins, overrides)
+  // so the next Sync reprocesses from position 0. Used when the serving
+  // cache reuses this session for an unrelated prompt.
+  void Invalidate();
   /// One decode step for a batch of sessions on the same model: per layer,
   /// every session runs QKV projection + KV store, one unified mixed-batch
   /// attention launch (mbufo::core::compute::mixed_batch) covers the batch,
@@ -215,7 +219,8 @@ private:
   // Single-layer phases factored out of Forward so DecodeBatch can run them
   // batch-wide with one unified attention launch in the middle.
   /// Per-layer inputs of the E-models (no-op when the model has no per-layer embeddings).
-  static void BuildPle(Session& s, std::uint32_t n, hipStream_t stream);
+  static void BuildPle(Session& s, std::uint32_t n, hipStream_t stream,
+                         bool media_chunk = false);
   static void ForwardLayerPre(Session& s, std::uint32_t il, std::uint32_t n,
                               std::uint32_t start_pos, hipStream_t stream);
   static void ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,

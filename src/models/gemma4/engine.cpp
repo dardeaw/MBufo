@@ -1390,6 +1390,8 @@ struct Session::Impl {
   std::uint32_t logit_cap{32};
   float* logits{nullptr};      // [logit_cap][vocab]
   float* ple_in{nullptr};      // [chunk][layers * ple_dim] per-layer inputs (Gemma 4 E-models)
+  std::int32_t* ple_zero{nullptr};
+  std::size_t ple_zero_cap{0};
   float* ple_tmp{nullptr};     // [chunk][layers * ple_dim] scratch (token-embedding gather)
   std::uint32_t last_chunk_n{0};  // logit rows in the last chunk
   std::optional<std::uint32_t> round_logprobs;
@@ -1456,6 +1458,7 @@ struct Session::Impl {
     for (auto*& p : kv_v) free_all(p);
     for (auto*& p : kv_bk) free_all(p);
     for (auto*& p : kv_bv) free_all(p);
+    free_all(ple_zero);
     free_all(d_pos);
     free_all(d_pos_win);
     free_all(kv_compact_stage);
@@ -2285,14 +2288,36 @@ constexpr std::uint32_t kBlockedWmmaMinTokens = 32;
 /// Per-layer inputs of the E-models (llama.cpp gemma4.cpp build_inp_per_layer / project_per_layer_inputs). Needs the scaled input
 /// embedding in impl_->hidden and the chunk's token ids on the device (kernels::DeviceTokens()):
 ///   ple_in[t][l][:] = (rms_norm(W_proj . h[t] / sqrt(hidden))[l] * gain + token_table[t][l] * sqrt(ple_dim)) / sqrt(2)
-void Session::BuildPle(Session& s, std::uint32_t n, hipStream_t stream) {
+void Session::BuildPle(Session& s, std::uint32_t n, hipStream_t stream,
+                         bool media_chunk) {
   auto& w = *s.model_->weights_;
   const auto& c = w.config;
   if (c.ple_dim == 0 || n == 0) return;
   const std::uint32_t hidden = c.hidden_size;
   const std::uint32_t P = c.ple_dim;
   const std::uint32_t total = P * c.num_layers;
-  kernels::EmbedScaleDevice(w.per_layer_token_embd.device, w.per_layer_token_embd.type, kernels::DeviceTokens(),
+  const std::int32_t* gather_tokens = kernels::DeviceTokens();
+  if (media_chunk) {
+    // llama.cpp multimodal PLE path: every token in a media batch uses
+    // the padding token (id 0) per-layer row instead of token-id gathers
+    // (soft tokens have no meaningful ids). Matches build_inp_per_layer.
+    if (n > s.impl_->ple_zero_cap) {
+      if (s.impl_->ple_zero != nullptr) (void)hipFree(s.impl_->ple_zero);
+      s.impl_->ple_zero = nullptr;
+      s.impl_->ple_zero_cap = 0;
+      void* grown = nullptr;
+      if (hipMalloc(&grown, sizeof(std::int32_t) * n) == hipSuccess) {
+        s.impl_->ple_zero = static_cast<std::int32_t*>(grown);
+        s.impl_->ple_zero_cap = n;
+      }
+    }
+    if (s.impl_->ple_zero != nullptr && s.impl_->ple_zero_cap >= n) {
+      (void)hipMemsetAsync(s.impl_->ple_zero, 0,
+                           sizeof(std::int32_t) * n, stream);
+      gather_tokens = s.impl_->ple_zero;
+    }
+  }
+  kernels::EmbedScaleDevice(w.per_layer_token_embd.device, w.per_layer_token_embd.type, gather_tokens,
                             s.impl_->ple_tmp, n, total, std::sqrt(static_cast<float>(P)), stream);
   F32Gemm(w.per_layer_model_proj, s.impl_->hidden, s.impl_->ple_in, n, total, hidden, stream, s.impl_->w_slab,
           s.impl_->x_slab, 0.0F, s.impl_->x_q8_slab, false, s.impl_->gemv_stage, s.impl_->gemv_stage_cap,
@@ -3567,11 +3592,15 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
   kernels::EmbedScale(w.token_embd.device, w.token_embd.type,
                       host_tokens.data(), impl_->hidden, n, hidden,
                       std::sqrt(static_cast<float>(hidden)), stream);
-  BuildPle(*this, n, stream);
+  // Soft-token overrides land before BuildPle: E-model per-layer inputs
+  // project the (overridden) input embeddings, so PLE must read the image
+  // embeddings, not the placeholder token rows.
+  bool media_here = false;
   if (impl_->emb_override_dev != nullptr) {
     for (std::size_t i = 0; i < impl_->emb_override_positions.size(); ++i) {
       const std::uint32_t pos = impl_->emb_override_positions[i];
       if (pos >= start_pos && pos < start_pos + n) {
+        media_here = true;
         (void)hipMemcpyAsync(impl_->hidden + (pos - start_pos) * hidden,
                              impl_->emb_override_dev + i * hidden,
                              hidden * sizeof(float), hipMemcpyDeviceToDevice,
@@ -3580,6 +3609,7 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
     }
   }
 
+  BuildPle(*this, n, stream, media_here);
   // Gemma 4 scales token embeddings by sqrt(hidden) (llama.cpp parity).
   // NOTE: llama.cpp scales token embeddings by sqrt(n_embd); Gemma 4's
   // trained embedding table already carries that scale (llama.cpp's own
@@ -3691,12 +3721,16 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
     const std::size_t lim = std::min(prev.size(), prompt.size());
     while (common < lim && prev[common] == prompt[common]) ++common;
     if (common == prev.size() && prompt.size() >= prev.size() &&
-        prefix_intact(common)) {
+        impl_->length == prev.size() && prefix_intact(common)) {
       start = prev.size();
-    } else if (common > 0 && common < prompt.size() &&
-               prefix_intact(common)) {
-      start = common;
-      impl_->length = common;  // rows past common are overwritten below
+    } else if (common > 0 && prefix_intact(common) &&
+               (common < prompt.size() || impl_->length != common)) {
+      // Reforward from the divergence point. When the prompt ends exactly
+      // at the ledger but generated tokens advanced the state past it
+      // (length > prev), the cached logits belong to the generated tail,
+      // so replay the last prompt token to refresh them.
+      start = (common == prompt.size()) ? common - 1 : common;
+      impl_->length = start;  // rows past start are overwritten below
     } else {
       impl_->length = 0;
       ResetKvOrigins(*impl_);
@@ -3736,6 +3770,19 @@ void Session::SetEmbedOverride(const float* dev_embeds,
                                std::span<const std::uint32_t> positions) {
   impl_->emb_override_dev = dev_embeds;
   impl_->emb_override_positions.assign(positions.begin(), positions.end());
+}
+
+void Session::Invalidate() {
+  auto& impl = *impl_;
+  impl.length = 0;
+  impl.synced_.Invalidate();
+  impl.has_pending_cur = false;
+  impl.norm_ready = -1;
+  impl.mtp_blk_dirty = true;
+  impl.mtp_blk_len = 0;
+  ResetKvOrigins(impl);
+  impl.emb_override_dev = nullptr;
+  impl.emb_override_positions.clear();
 }
 
 void Session::ClearEmbedOverride() {
@@ -3780,6 +3827,9 @@ bool Session::DecodeBatchImpl(std::span<Session*> sessions,
                               std::span<const std::int32_t> chunk_prefix,
                               std::size_t chunk_offset,
                               std::string* error_msg) {
+  if (std::getenv("MBUFO_CACHE_DEBUG") != nullptr)
+    std::fprintf(stderr, "[prefilldbg] DecodeBatchImpl sessions=%zu chunk=%d\n",
+                 sessions.size(), chunk != nullptr ? 1 : 0);
   namespace mb = ::mbufo::core::compute::mixed_batch;
   const auto fail = [&](const std::string& m) {
     if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
@@ -3898,7 +3948,26 @@ bool Session::DecodeBatchImpl(std::span<Session*> sessions,
     kernels::EmbedScale(w.token_embd.device, w.token_embd.type,
                         chunk_tokens.data(), chunk->impl_->hidden, chunk_n,
                         hidden, std::sqrt(static_cast<float>(hidden)), stream);
-    BuildPle(*chunk, chunk_n, stream);
+    // Image/audio soft-token overrides land before BuildPle (same order
+    // as Forward): without this the chunked-prefill lane silently drops
+    // media embeddings and the model answers from placeholders alone.
+    bool chunk_media_here = false;
+    if (chunk->impl_->emb_override_dev != nullptr) {
+      for (std::size_t i = 0;
+           i < chunk->impl_->emb_override_positions.size(); ++i) {
+        const std::uint32_t pos = chunk->impl_->emb_override_positions[i];
+        if (pos >= chunk_start && pos < chunk_start + chunk_n) {
+          chunk_media_here = true;
+          (void)hipMemcpyAsync(
+              chunk->impl_->hidden +
+                  static_cast<std::size_t>(pos - chunk_start) * hidden,
+              chunk->impl_->emb_override_dev +
+                  static_cast<std::size_t>(i) * hidden,
+              hidden * sizeof(float), hipMemcpyDeviceToDevice, stream);
+        }
+      }
+    }
+    BuildPle(*chunk, chunk_n, stream, chunk_media_here);
   }
   mb::MixedBlk blks[mb::kMaxMixedBlks];
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {

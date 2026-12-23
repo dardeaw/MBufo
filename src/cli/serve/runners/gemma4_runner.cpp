@@ -6,6 +6,7 @@
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
+#include "src/core/crypto/sha256.hpp"
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -499,7 +500,7 @@ public:
   void SetCancellationCheck(const CancellationCheck&) override {}
   void Invalidate() noexcept override {
     position_ = 0;
-    if (session_) session_->ClearEmbedOverride();
+    if (session_) session_->Invalidate();
   }
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
       const noexcept override {
@@ -841,6 +842,7 @@ public:
     struct MediaItem {
       bool audio;
       models::gemma4::EncodedVision enc;
+      std::vector<std::uint8_t> identity;  // SHA-256 of the source bytes
     };
     std::vector<MediaItem> media;
     for (const auto& m : request.messages) {
@@ -858,7 +860,11 @@ public:
           auto enc = model_->EncodeVision(image, &error);
           if (!error.empty() || enc.Tokens() == 0)
             throw std::runtime_error("Gemma4 vision encode failed: " + error);
-          media.push_back({false, std::move(enc)});
+          crypto::Sha256Hasher hasher;
+          hasher.Update(*part.bytes);
+          const auto digest = hasher.Finish();
+          std::vector<std::uint8_t> identity(digest.begin(), digest.end());
+          media.push_back({false, std::move(enc), std::move(identity)});
         } else {
           const auto& part = m.audios[ai++];
           if (!part.bytes)
@@ -870,7 +876,11 @@ public:
           auto enc = model_->EncodeAudio(samples, &error);
           if (!error.empty() || enc.Tokens() == 0)
             throw std::runtime_error("Gemma4 audio encode failed: " + error);
-          media.push_back({true, std::move(enc)});
+          crypto::Sha256Hasher hasher;
+          hasher.Update(*part.bytes);
+          const auto digest = hasher.Finish();
+          std::vector<std::uint8_t> identity(digest.begin(), digest.end());
+          media.push_back({true, std::move(enc), std::move(identity)});
         }
       }
     }
@@ -894,6 +904,7 @@ public:
       }
     };
     bool first = true;
+    std::vector<std::uint8_t> running_identity;
     while (true) {
       const std::size_t at_img = prompt.find(kImageMark, cursor);
       const std::size_t at_aud = prompt.find(kAudioMark, cursor);
@@ -913,6 +924,15 @@ public:
       const MediaItem& item = media[media_index++];
       if (item.audio == take_img)
         throw std::logic_error("Gemma4 media placeholder kind mismatch");
+      // Cache identity: prefixes before this media span keep the running
+      // hash of previous media only, so text-only prefixes stay reusable
+      // while different media content never aliases (soft token ids are
+      // identical across images; without this the prompt cache serves the
+      // previous image's KV for a new image).
+      context->cache_prefixes.push_back(
+          {tokens.size(), running_identity});
+      running_identity.insert(running_identity.end(), item.identity.begin(),
+                              item.identity.end());
       tokens.push_back(static_cast<TextRunnerToken>(
           item.audio ? audio_begin_id_ : image_begin_id_));
       for (std::size_t i = 0; i < item.enc.Tokens(); ++i) {
@@ -925,6 +945,7 @@ public:
     }
     if (media_index != media.size())
       throw std::logic_error("Gemma4 media placeholders do not match inputs");
+    context->cache_identity = std::move(running_identity);
     return TextPreparedPrompt{std::move(tokens), std::move(context)};
   }
 
