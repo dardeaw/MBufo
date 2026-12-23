@@ -2275,6 +2275,7 @@ ParsedGeneration ParseHarmonyGeneration(
         const auto args_json = TryParseJson(Trim(body));
         if (!name_view.empty() && args_json && args_json->is_object()) {
           ParsedToolCall call;
+          call.id = RandomId("call_");
           call.name = std::string(name_view);
           for (const auto& [k, v] : args_json->members()) {
             tokenization::ChatMessage::ToolArgument arg;
@@ -2818,6 +2819,9 @@ ParsedGeneration ParseStructuredGeneration(
     bool partial) {
   if (markers.size() == 1 && markers.front() == "<|message_model|>") {
     return ParseInklingGeneration(raw, tools, choice, enforce_required);
+  }
+  if (raw.find("<|channel|>") != std::string_view::npos) {
+    return ParseHarmonyGeneration(raw, tools, choice, enforce_required);
   }
   ParsedGeneration parsed;
   if (initial == TextGenerationBackend::InitialOutputState::kAuto) {

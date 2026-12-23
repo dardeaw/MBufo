@@ -10,6 +10,10 @@ Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
 
 ### Bug fixes
 
+- **GPT-OSS tool calls leaked as raw harmony markup**: the structured
+  generation path never dispatched to the harmony parser, so commentary
+  tool calls reached clients as plain text instead of structured
+  `tool_calls`. Fixed (with generated call ids).
 - **Mistral 5 Nano MTP never engaged above temperature 0**: the runner
   did not opt into constrained speculative decode, so the NVI gate routed
   every non-greedy request to single-token decode despite the draft
