@@ -75,9 +75,11 @@ const float* StageGemvInput(float*& stage, std::size_t& cap, const float* x,
 }
 }  // namespace
 
-/// y[n][m] = x[n][k] @ W[m][k]^T for a Q6_K weight (the E-models' tied embedding / LM head, which has no GEMV decode kernel
-/// of its own): the multi-token WMMA kernel, groups of <= 32 tokens (each group reads the matrix once).
-static bool Q6KGemm(const TensorRef& w, const float* x, float* y, std::uint32_t n_tokens, std::uint32_t m,
+/// y[n][m] = x[n][k] @ W[m][k]^T for a K-quant weight (Q4_K/Q5_K/Q6_K): the
+/// multi-token WMMA kernel with in-register dequantization, groups of <= 32
+/// tokens (each group reads the matrix once). Native on the packed weights —
+/// no F16 mirror needed (llama.cpp parity: ~200 GB/s streamed).
+static bool NativeKQuantGemm(const TensorRef& w, const float* x, float* y, std::uint32_t n_tokens, std::uint32_t m,
                     std::uint32_t k, float softcap, hipStream_t stream) {
   const void* dev = w.device != nullptr ? w.device : w.data;
   constexpr std::uint32_t kGroup = static_cast<std::uint32_t>(core::compute::gemm::kQuantGemvMultiMaxTokens);
@@ -98,12 +100,20 @@ void F32Gemm(const TensorRef& w, const float* x, float* y,
              float softcap, std::uint8_t* x_q8_slab, bool reuse_x,
              float*& gemv_stage, std::size_t& gemv_stage_cap,
              void* preq_scratch, std::size_t preq_bytes) {
-  if (w.type == core::GgmlType::kQ6_K && w.f16 == nullptr) {
-    if (!Q6KGemm(w, x, y, n_tokens, m, k, softcap, stream)) {
-      std::fprintf(stderr, "[gemma4] Q6_K projection refused (m=%u k=%u n=%u)\n", m, k, n_tokens);
-      std::abort();
+  if ((w.type == core::GgmlType::kQ4_K || w.type == core::GgmlType::kQ5_K ||
+       w.type == core::GgmlType::kQ6_K) &&
+      n_tokens <= 8) {
+    const float* xr = x;
+    if (x == y) {
+      xr = StageGemvInput(gemv_stage, gemv_stage_cap, x,
+                          static_cast<std::size_t>(n_tokens) * k, stream);
     }
-    return;
+    if (NativeKQuantGemm(w, xr, y, n_tokens, m, k, softcap, stream)) {
+      return;
+    }
+    std::fprintf(stderr, "[gemma4] native K-quant projection refused (type=%d m=%u k=%u n=%u)\n",
+                 static_cast<int>(w.type), m, k, n_tokens);
+    std::abort();
   }
   if (n_tokens <= 8 && getenv("GEMMA4_NO_FUSED_GEMV") == nullptr) {
     const float* xr = x;
@@ -394,17 +404,29 @@ inline void QuantizeQ80Block(const float* x, std::uint8_t* out) {
   const bool packed_q6k_table = !w.token_embd.empty() && w.token_embd.type == core::GgmlType::kQ6_K;
   if (!packed_q6k_table)
     consider(w.token_embd);
+  // Projections and the LM head in Q4_K/Q5_K/Q6_K decode natively
+  // (NativeKQuantGemm on the packed weights); an F16 mirror would only
+  // cost ~24 GiB of resident memory and a slower streamed copy per token.
+  // Other K-quants (Q3_K/Q8_K) keep the F16 mirror fallback. token_embd
+  // above keeps its mirror: EmbedScale has no K-quant gather kernel.
+  auto consider_proj = [&](TensorRef& t) {
+    if (!t.empty() && t.f16 == nullptr && IsKQuantForF16(t.type) &&
+        t.type != core::GgmlType::kQ4_K &&
+        t.type != core::GgmlType::kQ5_K &&
+        t.type != core::GgmlType::kQ6_K)
+      refs.push_back(&t);
+  };
   for (auto& l : w.layers) {
-    consider(l.wq);
-    consider(l.wk);
-    consider(l.wv);
-    consider(l.wo);
-    consider(l.ffn_gate);
-    consider(l.ffn_up);
-    consider(l.ffn_down);
+    consider_proj(l.wq);
+    consider_proj(l.wk);
+    consider_proj(l.wv);
+    consider_proj(l.wo);
+    consider_proj(l.ffn_gate);
+    consider_proj(l.ffn_up);
+    consider_proj(l.ffn_down);
   }
   if (!(packed_q6k_table && w.output.type == core::GgmlType::kQ6_K))
-    consider(w.output);
+    consider_proj(w.output);
   if (refs.empty())
     return true;
   // Dedupe aliased tensors (the LM head may share the embedding table):
@@ -2213,11 +2235,17 @@ void Session::ForwardLayerPre(Session& s, std::uint32_t il,
                        s.impl_->normed, n, hidden, c.rms_eps, stream);
     }
 
+    auto native_kquant = [](core::GgmlType t) {
+      return t == core::GgmlType::kQ4_K || t == core::GgmlType::kQ5_K ||
+             t == core::GgmlType::kQ6_K;
+    };
     const bool use_fused_qkv_gemv =
         allow_fused_decode && n <= 8 &&
         getenv("GEMMA4_NO_FUSED_GEMV") == nullptr && l.has_kv && kv_heads > 0 &&
         l.wq.f16 == nullptr && l.wk.f16 == nullptr &&
-        (!l.has_v_proj || l.wv.f16 == nullptr);
+        (!l.has_v_proj || l.wv.f16 == nullptr) &&
+        !native_kquant(l.wq.type) && !native_kquant(l.wk.type) &&
+        (!l.has_v_proj || !native_kquant(l.wv.type));
     if (use_fused_qkv_gemv) {
       const void* q_dev = l.wq.device != nullptr ? l.wq.device : l.wq.data;
       const void* k_dev = l.wk.device != nullptr ? l.wk.device : l.wk.data;
