@@ -2179,7 +2179,49 @@ ParsedGeneration ParseInklingGeneration(
         parsed.reasoning_content += think;
       }
     } else if (body.starts_with(kTextOpen)) {
-      parsed.text += body.substr(kTextOpen.size());
+      const std::string_view inner = body.substr(kTextOpen.size());
+      // Models sometimes wrap the invoke form inside a text message
+      // (`<|content_text|>name<|content_invoke_tool_json|>{...}`).
+      // When the text body opens with exactly that shape for a declared
+      // tool, recover the call instead of leaking the markup as prose.
+      const auto json_tag = inner.find(kToolJsonOpen);
+      bool recovered = false;
+      if (allow_tools && json_tag != std::string_view::npos) {
+        const std::string_view head = Trim(inner.substr(0, json_tag));
+        const bool head_declared =
+            std::ranges::any_of(tools, [&](const tokenization::ChatTool& tool) {
+              return std::string_view(tool.name) == head;
+            });
+        if (head_declared) {
+          try {
+            const auto obj = json::parse(std::string(
+                Trim(inner.substr(json_tag + kToolJsonOpen.size()))));
+            const auto* name_val = obj.find("name");
+            const auto* args_val = obj.find("args");
+            if (name_val && name_val->is_string() &&
+                std::string_view(name_val->get_str()) == head) {
+              ParsedToolCall call;
+              call.id = RandomId("call_");
+              call.name = std::string(head);
+              if (args_val && args_val->is_object()) {
+                for (const auto& [k, v] : args_val->members()) {
+                  tokenization::ChatMessage::ToolArgument arg;
+                  arg.name = k;
+                  arg.is_string = v.is_string();
+                  arg.value = v.is_string() ? v.get_str() : v.dump();
+                  call.arguments.push_back(std::move(arg));
+                }
+              }
+              parsed.tool_calls.push_back(std::move(call));
+              parsed.hide_tool_markup = true;
+              recovered = true;
+            }
+          } catch (const std::exception&) {
+          }
+        }
+      }
+      if (!recovered)
+        parsed.text += inner;
     } else if (const auto json_tag = body.find(kToolJsonOpen);
                json_tag != std::string_view::npos && allow_tools) {
       const auto json_str = Trim(body.substr(json_tag + kToolJsonOpen.size()));
@@ -2639,6 +2681,160 @@ void QwenDialect::ParseCalls(
     chat_internal::SalvageQwenCalls(text, ctx.tools, out, spans);
 }
 
+// Tolerant DSML recovery: heavily quantized checkpoints emit spaced
+// variants (`<｜DSML｜ calls>`, `<｜DSML｜ invoke ...>`) that the strict
+// parser rejects and that otherwise leak into content as prose. Only
+// declared tool names convert, mirroring the other dialects' salvage.
+void SalvageDsmlCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<chat_internal::ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans) {
+  std::size_t cursor = 0;
+  while (true) {
+    const std::size_t inv = text.find("invoke", cursor);
+    if (inv == std::string_view::npos)
+      break;
+    const std::size_t name_key = text.find("name=\"", inv);
+    if (name_key == std::string_view::npos)
+      break;
+    const std::size_t name_begin = name_key + 6;
+    const std::size_t name_end = text.find('"', name_begin);
+    if (name_end == std::string_view::npos)
+      break;
+    const std::string_view name = text.substr(name_begin, name_end - name_begin);
+    const tokenization::ChatTool* tool_def = nullptr;
+    for (const auto& tool : tools) {
+      if (std::string_view(tool.name) == name) {
+        tool_def = &tool;
+        break;
+      }
+    }
+    const bool declared = tool_def != nullptr;
+    const std::size_t region_begin = text.find('>', name_end);
+    if (region_begin == std::string_view::npos)
+      break;
+    std::size_t region_end = text.find("invoke", region_begin + 1);
+    if (region_end == std::string_view::npos)
+      region_end = text.size();
+    if (declared) {
+      chat_internal::ParsedToolCall call;
+      bool complete = true;
+      std::size_t parsed_params = 0;
+      std::vector<std::pair<std::string, std::string>> seen_params;
+      json::Value schema_root;
+      bool have_schema = false;
+      if (!tool_def->parameters_json.empty()) {
+        try {
+          schema_root = json::parse(tool_def->parameters_json);
+          have_schema = schema_root.is_object();
+        } catch (...) {
+        }
+      }
+      call.id = chat_internal::RandomId("call_");
+      call.name = std::string(name);
+      std::size_t pcursor = region_begin + 1;
+      while (true) {
+        const std::size_t param = text.find("parameter", pcursor);
+        if (param == std::string_view::npos || param >= region_end)
+          break;
+        const std::size_t pkey = text.find("name=\"", param);
+        if (pkey == std::string_view::npos || pkey >= region_end)
+          break;
+        const std::size_t pbegin = pkey + 6;
+        const std::size_t pend = text.find('"', pbegin);
+        if (pend == std::string_view::npos || pend >= region_end)
+          break;
+        const std::string_view pname =
+            text.substr(pbegin, pend - pbegin);
+        const std::size_t ptag_end = text.find('>', pend);
+        if (ptag_end == std::string_view::npos || ptag_end >= region_end)
+          break;
+        const bool as_string =
+            text.substr(pend, ptag_end - pend).find("string=\"true\"") !=
+            std::string_view::npos;
+        // The value ends only at its parameter close tag; nested markup
+        // or a truncated prefix must not terminate it early.
+        std::size_t value_end = std::string_view::npos;
+        for (std::size_t probe = text.find('<', ptag_end + 1);
+             probe != std::string_view::npos && probe < region_end;
+             probe = text.find('<', probe + 1)) {
+          if (!text.substr(probe).starts_with("</"))
+            continue;
+          const std::size_t close_end = text.find('>', probe);
+          if (close_end == std::string_view::npos || close_end >= region_end)
+            break;
+          if (text.substr(probe, close_end - probe).find("parameter") !=
+              std::string_view::npos) {
+            value_end = probe;
+            break;
+          }
+        }
+        if (value_end == std::string_view::npos) {
+          complete = false;
+          break;
+        }
+        const std::string_view raw_value =
+            chat_internal::Trim(text.substr(ptag_end + 1, value_end - ptag_end - 1));
+        // Repeated parameters follow the strict parser's policy:
+        // identical raw values are dropped, any difference (including
+        // surrounding whitespace) rejects the whole call.
+        const std::string_view raw_untrimmed =
+            text.substr(ptag_end + 1, value_end - ptag_end - 1);
+        bool duplicate = false;
+        for (const auto& seen : seen_params) {
+          if (seen.first == pname) {
+            if (seen.second != raw_untrimmed)
+              complete = false;
+            duplicate = true;
+            break;
+          }
+        }
+        if (!complete)
+          break;
+        if (duplicate) {
+          pcursor = value_end;
+          continue;
+        }
+        seen_params.emplace_back(std::string(pname),
+                                 std::string(raw_untrimmed));
+        tokenization::ChatMessage::ToolArgument arg;
+        arg.name = std::string(pname);
+        const auto parsed_value =
+            as_string ? std::nullopt : chat_internal::TryParseJson(raw_value);
+        // The dialect's JSON claim is authoritative: a typed parameter
+        // that does not parse (or fails its declared schema) rejects
+        // the call, exactly as the strict parser decides.
+        if (!as_string) {
+          if (!parsed_value)
+            complete = false;
+          else if (have_schema) {
+            const auto* props = schema_root.find("properties");
+            const auto* prop = props ? props->find(std::string(pname)) : nullptr;
+            if (prop &&
+                !chat_internal::SchemaAccepts(schema_root, *prop,
+                                              *parsed_value))
+              complete = false;
+          }
+          if (!complete)
+            break;
+        }
+        arg.is_string = as_string || !parsed_value;
+        arg.value = arg.is_string ? std::string(raw_value)
+                                  : parsed_value->dump();
+        call.arguments.push_back(std::move(arg));
+        ++parsed_params;
+        pcursor = value_end;
+      }
+      if (complete && parsed_params > 0) {
+        if (spans)
+          spans->emplace_back(inv, region_end);
+        calls->push_back(std::move(call));
+      }
+    }
+    cursor = region_end;
+  }
+}
+
 void DeepSeekDialect::ParseCalls(
     std::string_view text, const ToolCallParseContext& ctx,
     std::vector<chat_internal::ParsedToolCall>* out,
@@ -2647,6 +2843,8 @@ void DeepSeekDialect::ParseCalls(
                  ctx.markers, ctx.tools, out, spans,
                  ctx.partial && !ctx.unfinished_reasoning_quote &&
                      !ctx.marker_in_quote);
+  if (out->empty() && !ctx.partial)
+    SalvageDsmlCalls(text, ctx.tools, out, spans);
 }
 
 void GemmaDialect::ParseCalls(
@@ -2764,6 +2962,8 @@ const IChatDialect& SelectToolDialect(ToolMarkerSet markers,
   if (single == kLlamaCallPrefix &&
       text_from_tools.starts_with(kLlamaCallPrefix))
     return LlamaDialectInstance();
+  if (text_from_tools.find("<｜DSML｜") != std::string_view::npos)
+    return DeepSeekDialectInstance();
   return structured ? QwenDialectInstance() : DeepSeekDialectInstance();
 }
 
@@ -2889,7 +3089,19 @@ ParsedGeneration ParseGeneration(
   }
 
   quotes.Reset(parsed.text);
-  const std::size_t marker = EarliestMarker(parsed.text, markers, quotes);
+  std::size_t marker = EarliestMarker(parsed.text, markers, quotes);
+  if (marker == std::string_view::npos && markers.size() == 2 &&
+      markers.front() ==
+          models::deepseek_v4_flash::DeepSeekToolSyntax::
+              kCallsOpenWithSeparator) {
+    // Spaced DSML variants from heavily quantized checkpoints carry no
+    // canonical opener; locate the block so DeepSeekDialect salvage can
+    // recover the declared call instead of leaking markup as prose.
+    const std::size_t dsml = parsed.text.find("<｜DSML｜");
+    if (dsml != std::string_view::npos &&
+        parsed.text.find("invoke", dsml) != std::string_view::npos)
+      marker = dsml;
+  }
   if (choice != ChatRequest::ToolChoice::kNone && !tools.empty() &&
       marker != std::string_view::npos) {
     if (partial && (unfinished_reasoning_quote || quotes.UnclosedAt(marker)))
@@ -3044,6 +3256,15 @@ ParsedGeneration ParseStructuredGeneration(
   constexpr std::string_view tool_start =
       tokenization::QwenToolSyntax::kCallOpen;
   auto marker = tool_only ? EarliestMarker(content, markers, quotes) : 0;
+  if (tool_only && marker == std::string_view::npos && markers.size() == 2 &&
+      markers.front() ==
+          models::deepseek_v4_flash::DeepSeekToolSyntax::
+              kCallsOpenWithSeparator) {
+    const std::size_t dsml = content.find("<｜DSML｜");
+    if (dsml != std::string_view::npos &&
+        content.find("invoke", dsml) != std::string_view::npos)
+      marker = dsml;
+  }
   if (tool_only && choice == ChatRequest::ToolChoice::kRequired &&
       marker == std::string_view::npos) {
     if (const auto held =

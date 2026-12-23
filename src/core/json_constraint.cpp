@@ -1782,7 +1782,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::ToolParameters(
   // per-tool argument grammars are unused, so any valid grammar object
   // suffices.
   if (format == ToolFormat::kInkling || format == ToolFormat::kMistral ||
-      format == ToolFormat::kHarmony)
+      format == ToolFormat::kHarmony || format == ToolFormat::kLlama)
     format = ToolFormat::kJson;
   if (format == ToolFormat::kGemma || format == ToolFormat::kAtem) {
     auto object = Object();
@@ -2024,9 +2024,11 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   const std::string_view marker =
       inkling ? "<|message_model|>"
       : harmony ? "<|channel|>commentary to=functions."
+      : format == ToolFormat::kLlama ? "{\"name\""
       : (gemma || atem) ? (gemma ? "<|tool_call" : "<atem:function_calls")
             : deepseek ? "<｜DSML｜tool_calls" : "<tool_call";
   const auto end = literal(format == ToolFormat::kJson ? "}</tool_call>"
+                            : format == ToolFormat::kLlama ? "}"
                             : harmony ? "<|call|>"
                             : inkling ? "}<|end_message|>"
                             : (gemma || atem) ? (gemma ? "}<tool_call|>" : "</atem:function_calls>")
@@ -2113,8 +2115,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   // body-only `calls` rule directly and must not expect the '>'.
   const bool prefix_marker = gemma || atem || deepseek ||
                              format == ToolFormat::kQwen ||
-                             format == ToolFormat::kJson ||
-                             format == ToolFormat::kLlama;
+                             format == ToolFormat::kJson;
   const std::uint32_t envelope_gt =
       prefix_marker ? literal(">") : UINT32_MAX;
   const std::uint32_t open_calls =
@@ -2168,7 +2169,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
   // echoed framing used to leak into content (#383, #438).
   const bool qwen = format == ToolFormat::kQwen;
   const bool ends_output =
-      deepseek || qwen || gemma || atem || inkling || harmony || !plain_answer;
+      deepseek || qwen || gemma || atem || inkling || harmony ||
+      format == ToolFormat::kLlama || !plain_answer;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
                            : text(UINT32_MAX);
@@ -2300,6 +2302,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto begin = literal(
         format == ToolFormat::kJson
             ? "{\"name\":" + json::Value(name).dump() + ",\"arguments\":"
+        : format == ToolFormat::kLlama
+            ? "{\"name\":" + json::Value(name).dump() + ",\"parameters\":"
         : harmony ? name + " <|constrain|>json<|message|>"
         : inkling
             ? name + "<|content_invoke_tool_json|>{\"name\":" + json::Value(name).dump() + ",\"args\":"

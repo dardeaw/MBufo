@@ -775,10 +775,12 @@ public:
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest&) const override {
-    // 1.5 output is translated to `<think>..</think>answer`; let the shared
-    // parser detect the reasoning envelope.
+    // 1.5 output is translated to `<think>..</think>answer`. Declare
+    // reasoning-first: the structured parser still accepts a direct
+    // ATEM marker via ReasoningToolMarkers, and the WithReasoning
+    // grammar wrap lets a required call follow the think block.
     if (model_->weights().config.recipient_chat)
-      return TextGenerationBackend::InitialOutputState::kAuto;
+      return TextGenerationBackend::InitialOutputState::kReasoning;
     return TextGenerationBackend::InitialOutputState::kContent;
   }
 
