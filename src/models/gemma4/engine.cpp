@@ -80,7 +80,8 @@ const float* StageGemvInput(float*& stage, std::size_t& cap, const float* x,
 /// tokens (each group reads the matrix once). Native on the packed weights —
 /// no F16 mirror needed (llama.cpp parity: ~200 GB/s streamed).
 static bool NativeKQuantGemm(const TensorRef& w, const float* x, float* y, std::uint32_t n_tokens, std::uint32_t m,
-                    std::uint32_t k, float softcap, hipStream_t stream) {
+                    std::uint32_t k, float softcap, hipStream_t stream,
+                    void* preq_scratch = nullptr, std::size_t preq_bytes = 0) {
   const void* dev = w.device != nullptr ? w.device : w.data;
   if (w.type == core::GgmlType::kQ6_K) {
     // WMMA multi kernel serves Q6_K (verified against host dequant for
@@ -96,6 +97,20 @@ static bool NativeKQuantGemm(const TensorRef& w, const float* x, float* y, std::
         return false;
     }
   } else if (n_tokens == 1) {
+    if (w.type == core::GgmlType::kQ4_K && preq_scratch != nullptr &&
+        preq_bytes >= core::compute::gemm::PreqQ81Bytes(1, k) &&
+        getenv("GEMMA4_NO_Q8GROUP_DECODE") == nullptr) {
+      const void* ws[1] = {dev};
+      float* ys[1] = {y};
+      const std::size_t rows[1] = {m};
+      if (core::compute::gemm::PrequantizeQ8_1(x, preq_scratch, 1, k, stream) == 0 &&
+          core::compute::gemm::QuantGemvQ8Group(
+              ws, ys, rows, 1, preq_scratch,
+              core::compute::gemm::PreqQ81RowPad(k) / 32, 1, k, stream)) {
+        if (softcap > 0.0F) kernels::SoftCap(y, softcap, m, stream);
+        return true;
+      }
+    }
     return core::compute::gemm::QuantGemvSingle(dev, static_cast<int>(w.type),
                                                 x, y, m, k, stream) &&
            (softcap <= 0.0F || (kernels::SoftCap(y, softcap, m, stream), true));
@@ -130,7 +145,8 @@ void F32Gemm(const TensorRef& w, const float* x, float* y,
       xr = StageGemvInput(gemv_stage, gemv_stage_cap, x,
                           static_cast<std::size_t>(n_tokens) * k, stream);
     }
-    if (NativeKQuantGemm(w, xr, y, n_tokens, m, k, softcap, stream)) {
+    if (NativeKQuantGemm(w, xr, y, n_tokens, m, k, softcap, stream,
+                         preq_scratch, preq_bytes)) {
       return;
     }
     std::fprintf(stderr, "[gemma4] native K-quant projection refused (type=%d m=%u k=%u n=%u)\n",
@@ -138,7 +154,8 @@ void F32Gemm(const TensorRef& w, const float* x, float* y,
     std::abort();
   }
   if (w.type == core::GgmlType::kQ6_K && w.f16 == nullptr && n_tokens <= 8) {
-    if (!NativeKQuantGemm(w, x, y, n_tokens, m, k, softcap, stream)) {
+    if (!NativeKQuantGemm(w, x, y, n_tokens, m, k, softcap, stream,
+                          preq_scratch, preq_bytes)) {
       std::fprintf(stderr, "[gemma4] Q6_K projection refused (m=%u k=%u n=%u)\n", m, k, n_tokens);
       std::abort();
     }

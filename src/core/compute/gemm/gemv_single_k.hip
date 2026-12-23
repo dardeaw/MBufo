@@ -18,7 +18,7 @@
 namespace mbufo::core::compute::gemm {
 namespace {
 
-constexpr int kRows = 2;  // rows per wave: measured best (224-230 GB/s); 4 and 8 rows spill the memory pipeline
+constexpr int kRows = 4;  // rows per wave: measured best (224-230 GB/s); 4 and 8 rows spill the memory pipeline
 
 template <int kType>
 struct KGeom;
