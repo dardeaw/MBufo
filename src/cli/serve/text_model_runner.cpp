@@ -1172,7 +1172,15 @@ struct TextRunnerPool::Request::Impl {
     // Large-payload captures copy the whole KV (and, for Glimmer, the
     // prompt features) on the request path and can stall long prefills
     // for minutes; they only buy prompt-cache reuse for huge prompts.
-    if (snapshot_bytes > (std::size_t{256} << 20)) {
+    // Scale the ceiling with the configured snapshot budget (31 GiB on
+    // this host -> ~1.9 GiB) instead of a fixed 256 MiB: a fixed cap
+    // silently disables prompt reuse for every large-system-prompt
+    // client (e.g. opencode turns at ~12k tokens / ~0.65 GiB), while
+    // the budget-scaled cap still refuses truly huge copies.
+    const std::size_t capture_cap =
+        std::max<std::size_t>(std::size_t{256} << 20,
+                              lease.snapshot_capacity_bytes() / 16);
+    if (snapshot_bytes > capture_cap) {
       lease.SkipSnapshot(SnapshotEventReason::kByteCapacity, snapshot_bytes,
                          snapshot_tokens.size());
       return;

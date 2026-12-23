@@ -2071,13 +2071,34 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
     const std::uint8_t* kbase = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_k[l.layer]);
     const std::uint8_t* vbase = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_v[l.layer]);
     const std::uint32_t rows = impl.length - l.origin;
-    const std::uint8_t* k = kbase + static_cast<std::size_t>(l.origin) * l.row_bytes_k;
-    const std::uint8_t* v = vbase + static_cast<std::size_t>(l.origin) * l.row_bytes_v;
+    // Live rows are compacted to slot 0 (slot = absolute_pos - origin);
+    // the payload stores exactly those rows, paired with l.origin so the
+    // restore can rebase. Copying from origin*row_bytes would read past
+    // the window-sized SWA allocation once compaction has run.
+    const std::uint8_t* k = kbase;
+    const std::uint8_t* v = vbase;
     const std::size_t kb = static_cast<std::size_t>(rows) * l.row_bytes_k;
     const std::size_t vb = static_cast<std::size_t>(rows) * l.row_bytes_v;
-    if (hipMemcpy(out, k, kb, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "gemma4 snapshot K copy failed");
+    if (hipMemcpy(out, k, kb, hipMemcpyDeviceToHost) != hipSuccess) {
+      const std::string m = "gemma4 snapshot K copy failed layer=" +
+                            std::to_string(l.layer) +
+                            " origin=" + std::to_string(l.origin) +
+                            " rows=" + std::to_string(rows) +
+                            " kb=" + std::to_string(kb) +
+                            " err=" + hipGetErrorString(hipGetLastError());
+      return SnapFail(error_msg, m.c_str());
+    }
     out += kb;
-    if (hipMemcpy(out, v, vb, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "gemma4 snapshot V copy failed");
+    if (hipMemcpy(out, v, vb, hipMemcpyDeviceToHost) != hipSuccess) {
+      const std::string m = "gemma4 snapshot V copy failed layer=" +
+                            std::to_string(l.layer) +
+                            " origin=" + std::to_string(l.origin) +
+                            " rows=" + std::to_string(rows) +
+                            " vb=" + std::to_string(vb) +
+                            " len=" + std::to_string(impl.length) +
+                            " err=" + hipGetErrorString(hipGetLastError());
+      return SnapFail(error_msg, m.c_str());
+    }
     out += vb;
   }
   return true;

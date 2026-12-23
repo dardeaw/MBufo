@@ -841,7 +841,8 @@ bool ContinuationCache::ReserveSnapshot(
     const auto fits = [&] {
       const std::size_t used =
           impl_->retained_snapshot_bytes + impl_->reserved_snapshot_bytes;
-      return snapshot_bytes != 0 && used <= impl_->snapshot_capacity_bytes &&
+      return snapshot_bytes != 0 &&
+             used <= impl_->snapshot_capacity_bytes &&
              snapshot_bytes <= impl_->snapshot_capacity_bytes - used;
     };
     if (!IsContinuation(purpose) &&

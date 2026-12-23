@@ -1662,6 +1662,9 @@ bool ComponentTextCache::Lease::HasSnapshotFor(
 bool ComponentTextCache::Lease::capturing() const noexcept {
   return impl_->capture;
 }
+std::size_t ComponentTextCache::Lease::snapshot_capacity_bytes() const noexcept {
+  return impl_->cache != nullptr ? impl_->cache->budget : 0;
+}
 bool ComponentTextCache::Lease::TryReserveSnapshot(
     std::size_t bytes, std::size_t boundary, bool preserve,
     SnapshotPurpose purpose, std::span<const ContinuationToken> tokens) {
@@ -2125,6 +2128,10 @@ FORWARD_RESULT(std::size_t, cached_tokens, const noexcept, (), ())
 FORWARD_RESULT(std::size_t, restored_snapshot_bytes, const noexcept, (), ())
 FORWARD_RESULT(double, restore_ms, const noexcept, (), ())
 FORWARD_RESULT(bool, restored_from_disk, const noexcept, (), ())
+std::size_t ServingCacheLease::snapshot_capacity_bytes() const noexcept {
+  return component_ ? component_->snapshot_capacity_bytes()
+                    : legacy_.snapshot_capacity_bytes();
+}
 bool ServingCacheLease::capturing() const noexcept {
   return component_ ? component_->capturing() : legacy_.capturing();
 }

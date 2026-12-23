@@ -86,61 +86,68 @@ __global__ void AddPosKernel(float* __restrict__ x, const float* __restrict__ po
 }
 
 // --- SigLIP encoder kernels (gemma4v projector, e.g. Gemma4 26B) ---
-// 2D NEOX RoPE over [tokens][heads][72]: dims 0..35 rotate by pos_x,
-// dims 36..71 by pos_y, theta=100, pairs (i, i+18) within each half.
+// 2D NEOX RoPE over [tokens][heads][HD]: first half rotates by pos_x,
+// second half by pos_y, theta=100, pairs (i, i+HD/4) within each half.
+template <std::uint32_t HD>
 __global__ void Rope2dKernel(float* __restrict__ x, const std::int32_t* __restrict__ pos_x,
                              const std::int32_t* __restrict__ pos_y,
                              std::uint32_t heads) {
-  __shared__ float sh[72];
+  constexpr std::uint32_t kHalf = HD / 2;
+  constexpr std::uint32_t kPair = HD / 4;
+  __shared__ float sh[HD];
   const std::uint32_t tok = blockIdx.x / heads;
   const std::uint32_t head = blockIdx.x % heads;
-  float* row = x + (static_cast<std::size_t>(tok) * heads + head) * 72u;
-  if (threadIdx.x < 72u) sh[threadIdx.x] = row[threadIdx.x];
+  float* row = x + (static_cast<std::size_t>(tok) * heads + head) * HD;
+  if (threadIdx.x < HD) sh[threadIdx.x] = row[threadIdx.x];
   __syncthreads();
   const std::uint32_t d = threadIdx.x;
-  if (d >= 72u) return;
-  const std::uint32_t half = d / 36u;
-  const std::uint32_t dd = d % 36u;
-  const std::uint32_t pair = dd % 18u;
+  if (d >= HD) return;
+  const std::uint32_t half = d / kHalf;
+  const std::uint32_t dd = d % kHalf;
+  const std::uint32_t pair = dd % kPair;
   const float ang = static_cast<float>(half == 0 ? pos_x[tok] : pos_y[tok]) *
-                    std::pow(100.0F, -2.0F * static_cast<float>(pair) / 36.0F);
+                    std::pow(100.0F, -2.0F * static_cast<float>(pair) /
+                                         static_cast<float>(kHalf));
   const float c = std::cos(ang), sn = std::sin(ang);
-  const float x0 = sh[half * 36u + pair];
-  const float x1 = sh[half * 36u + pair + 18u];
-  row[d] = (dd < 18u) ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
+  const float x0 = sh[half * kHalf + pair];
+  const float x1 = sh[half * kHalf + pair + kPair];
+  row[d] = (dd < kPair) ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
 }
 
-// [tokens][heads][72] F32 -> [heads][tokens][72] F16 (block per head*token).
+// [tokens][heads][HD] F32 -> [heads][tokens][HD] F16 (block per head*token).
+template <std::uint32_t HD>
 __global__ void TransposeToHeadsKernel(const float* __restrict__ src, __half* __restrict__ dst,
                                        std::uint32_t heads) {
   const std::uint32_t tok = blockIdx.x / heads;
   const std::uint32_t head = blockIdx.x % heads;
   const std::uint32_t d = threadIdx.x;
-  if (d >= 72u) return;
-  dst[(static_cast<std::size_t>(head) * gridDim.x / heads + tok) * 72u + d] =
-      __float2half(src[(static_cast<std::size_t>(tok) * heads + head) * 72u + d]);
+  if (d >= HD) return;
+  dst[(static_cast<std::size_t>(head) * gridDim.x / heads + tok) * HD + d] =
+      __float2half(src[(static_cast<std::size_t>(tok) * heads + head) * HD + d]);
 }
 
-// [tokens][heads][72] F32 -> [heads][72][tokens] F16 (V transposed for PV GEMM).
+// [tokens][heads][HD] F32 -> [heads][HD][tokens] F16 (V transposed for PV GEMM).
+template <std::uint32_t HD>
 __global__ void TransposeVKernel(const float* __restrict__ src, __half* __restrict__ dst,
                                  std::uint32_t heads, std::uint32_t tokens) {
   const std::uint32_t head = blockIdx.x / tokens;
   const std::uint32_t tok = blockIdx.x % tokens;
   const std::uint32_t d = threadIdx.x;
-  if (d >= 72u) return;
-  dst[(static_cast<std::size_t>(head) * 72u + d) * tokens + tok] =
-      __float2half(src[(static_cast<std::size_t>(tok) * heads + head) * 72u + d]);
+  if (d >= HD) return;
+  dst[(static_cast<std::size_t>(head) * HD + d) * tokens + tok] =
+      __float2half(src[(static_cast<std::size_t>(tok) * heads + head) * HD + d]);
 }
 
-// [heads][tokens][72] F32 -> [tokens][heads][dim] F32 (dim = heads*72).
+// [heads][tokens][HD] F32 -> [tokens][heads][HD] F32.
+template <std::uint32_t HD>
 __global__ void TransposeBackKernel(const float* __restrict__ src, float* __restrict__ dst,
                                     std::uint32_t heads) {
   const std::uint32_t tok = blockIdx.x / heads;
   const std::uint32_t head = blockIdx.x % heads;
   const std::uint32_t d = threadIdx.x;
-  if (d >= 72u) return;
-  dst[(static_cast<std::size_t>(tok) * heads + head) * 72u + d] =
-      src[(static_cast<std::size_t>(head) * (gridDim.x / heads) + tok) * 72u + d];
+  if (d >= HD) return;
+  dst[(static_cast<std::size_t>(tok) * heads + head) * HD + d] =
+      src[(static_cast<std::size_t>(head) * (gridDim.x / heads) + tok) * HD + d];
 }
 
 __global__ void SoftmaxRowsKernel(float* __restrict__ s, std::uint32_t cols) {
@@ -398,7 +405,8 @@ struct Gemma4Vision::Impl {
   float* norm2_b{nullptr};
   float* norm3_w{nullptr};
   float* norm3_b{nullptr};
-  float* pos{nullptr};       // [2][1120][hidden]
+  float* pos{nullptr};       // [2][pos_n][hidden] (1120 on 12B, varies)
+  std::uint32_t pos_n{1120};
   __half* mm_proj{nullptr};  // [hidden][hidden]
   __half* mm_a_proj{nullptr};  // [hidden][640] audio projection
   float* ones640{nullptr};
@@ -685,10 +693,11 @@ std::unique_ptr<Gemma4Vision> Gemma4Vision::Load(
   ok &= UploadTensor<__half>(*reader, "mm.input_projection.weight", hidden_size, im.mm_proj, nullptr, error);
   ok &= UploadTensor<__half>(*reader, "mm.a.input_projection.weight", 640, im.mm_a_proj, nullptr, error);
   if (!ok) return nullptr;
-  if (pos_count != static_cast<std::size_t>(hidden_size) * 2240) {
+  if (pos_count == 0 || pos_count % (2ull * hidden_size) != 0) {
     if (error) *error = "mmproj position embedding has unexpected size";
     return nullptr;
   }
+  im.pos_n = static_cast<std::uint32_t>(pos_count / (2ull * hidden_size));
   if (hipMalloc(&im.ones, hidden_size * sizeof(float)) != hipSuccess) {
     if (error) *error = "mmproj ones alloc failed";
     return nullptr;
@@ -829,16 +838,29 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
       kernels::RmsNorm(s_q, layer.q_norm, s_q, n32 * HDS, HD, im.sig_eps, stream);
       kernels::RmsNorm(s_k, layer.k_norm, s_k, n32 * HDS, HD, im.sig_eps, stream);
       kernels::RmsNorm(s_v, im.ones, s_v, n32 * HDS, HD, im.sig_eps, stream);
-      hipLaunchKernelGGL(Rope2dKernel, dim3(n32 * HDS), dim3(72), 0, stream,
-                         s_q, pos_x, pos_y, HDS);
-      hipLaunchKernelGGL(Rope2dKernel, dim3(n32 * HDS), dim3(72), 0, stream,
-                         s_k, pos_x, pos_y, HDS);
-      hipLaunchKernelGGL(TransposeToHeadsKernel, dim3(n32 * HDS), dim3(72), 0,
-                         stream, s_q, s_q16, HDS);
-      hipLaunchKernelGGL(TransposeToHeadsKernel, dim3(n32 * HDS), dim3(72), 0,
-                         stream, s_k, s_k16, HDS);
-      hipLaunchKernelGGL(TransposeVKernel, dim3(HDS * n32), dim3(72), 0, stream,
-                         s_v, s_vt, HDS, n32);
+      if (HD == 64u) {
+        hipLaunchKernelGGL((Rope2dKernel<64>), dim3(n32 * HDS), dim3(64), 0,
+                           stream, s_q, pos_x, pos_y, HDS);
+        hipLaunchKernelGGL((Rope2dKernel<64>), dim3(n32 * HDS), dim3(64), 0,
+                           stream, s_k, pos_x, pos_y, HDS);
+        hipLaunchKernelGGL((TransposeToHeadsKernel<64>), dim3(n32 * HDS),
+                           dim3(64), 0, stream, s_q, s_q16, HDS);
+        hipLaunchKernelGGL((TransposeToHeadsKernel<64>), dim3(n32 * HDS),
+                           dim3(64), 0, stream, s_k, s_k16, HDS);
+        hipLaunchKernelGGL((TransposeVKernel<64>), dim3(HDS * n32), dim3(64),
+                           0, stream, s_v, s_vt, HDS, n32);
+      } else {
+        hipLaunchKernelGGL((Rope2dKernel<72>), dim3(n32 * HDS), dim3(72), 0,
+                           stream, s_q, pos_x, pos_y, HDS);
+        hipLaunchKernelGGL((Rope2dKernel<72>), dim3(n32 * HDS), dim3(72), 0,
+                           stream, s_k, pos_x, pos_y, HDS);
+        hipLaunchKernelGGL((TransposeToHeadsKernel<72>), dim3(n32 * HDS),
+                           dim3(72), 0, stream, s_q, s_q16, HDS);
+        hipLaunchKernelGGL((TransposeToHeadsKernel<72>), dim3(n32 * HDS),
+                           dim3(72), 0, stream, s_k, s_k16, HDS);
+        hipLaunchKernelGGL((TransposeVKernel<72>), dim3(HDS * n32), dim3(72),
+                           0, stream, s_v, s_vt, HDS, n32);
+      }
       for (std::uint32_t h = 0; h < HDS; ++h) {
         if (kernels::F16GemmStatus(s_k16 + static_cast<std::size_t>(h) * np * HD,
                                    s_q16 + static_cast<std::size_t>(h) * np * HD,
@@ -854,8 +876,13 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
                 n32, stream) != HIPBLAS_STATUS_SUCCESS)
           return fail("gemma4 siglip PV GEMM failed");
       }
-      hipLaunchKernelGGL(TransposeBackKernel, dim3(n32 * HDS), dim3(72), 0,
-                         stream, s_attnh, s_o, HDS);
+      if (HD == 64u) {
+        hipLaunchKernelGGL((TransposeBackKernel<64>), dim3(n32 * HDS),
+                           dim3(64), 0, stream, s_attnh, s_o, HDS);
+      } else {
+        hipLaunchKernelGGL((TransposeBackKernel<72>), dim3(n32 * HDS),
+                           dim3(72), 0, stream, s_attnh, s_o, HDS);
+      }
       kernels::F32ToF16(s_o, s_tmp16, np * D, stream);
       if (kernels::F16GemmStatus(layer.wo, s_tmp16, s_tmp, n32, D, D, stream) !=
           HIPBLAS_STATUS_SUCCESS)
@@ -951,7 +978,7 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
   hipLaunchKernelGGL(LayerNormKernel, dim3(n32), dim3(256), 0, stream, im.buf,
                      im.norm2_w, im.norm2_b, im.buf, hidden, kLnEps);
   hipLaunchKernelGGL(AddPosKernel, dim3(n32), dim3(256), 0, stream, im.buf,
-                     im.pos, hidden, gw, 1120u);
+                     im.pos, hidden, gw, im.pos_n);
   hipLaunchKernelGGL(LayerNormKernel, dim3(n32), dim3(256), 0, stream, im.buf,
                      im.norm3_w, im.norm3_b, im.buf, hidden, kLnEps);
   // RMSNorm (pre-projection norm of the unified multimodal embedder).

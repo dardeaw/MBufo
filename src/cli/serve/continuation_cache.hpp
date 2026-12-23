@@ -154,6 +154,9 @@ public:
     }
     [[nodiscard]] double restore_ms() const noexcept { return restore_ms_; }
     [[nodiscard]] bool capturing() const noexcept { return capture_; }
+    [[nodiscard]] std::size_t snapshot_capacity_bytes() const noexcept {
+      return cache_ != nullptr ? cache_->snapshot_capacity_bytes() : 0;
+    }
     [[nodiscard]] bool restored_from_disk() const noexcept {
       return restored_from_disk_;
     }

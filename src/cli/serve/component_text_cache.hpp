@@ -91,6 +91,7 @@ public:
     [[nodiscard]] double restore_ms() const noexcept;
     [[nodiscard]] bool restored_from_disk() const noexcept;
     [[nodiscard]] bool capturing() const noexcept;
+    [[nodiscard]] std::size_t snapshot_capacity_bytes() const noexcept;
     [[nodiscard]] ContinuationLookup lookup() const noexcept;
     [[nodiscard]] bool HasSnapshotFor(std::span<const ContinuationToken>) const;
     [[nodiscard]] bool TryReserveSnapshot(std::size_t, std::size_t, bool,
@@ -177,6 +178,7 @@ public:
   [[nodiscard]] double restore_ms() const noexcept;
   [[nodiscard]] bool restored_from_disk() const noexcept;
   [[nodiscard]] bool capturing() const noexcept;
+  [[nodiscard]] std::size_t snapshot_capacity_bytes() const noexcept;
   [[nodiscard]] ContinuationLookup lookup() const noexcept;
   [[nodiscard]] bool HasSnapshotFor(std::span<const ContinuationToken>) const;
   void AdoptRestoredPrefix(std::size_t, std::size_t, double);
