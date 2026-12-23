@@ -1135,7 +1135,27 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
   model_owner->tokenizer_ = std::move(tokenizer);
+  if (!options.vision_model_path.empty()) {
+    auto vision = Gemma4Vision::Load(options.vision_model_path,
+                                     model_owner->weights_->config.hidden_size,
+                                     &load_error);
+    if (!vision) {
+      if (error_msg != nullptr)
+        *error_msg = "Failed to load Gemma4 vision projector: " + load_error;
+      return nullptr;
+    }
+    model_owner->vision_ = std::move(vision);
+  }
   return model_owner;
+}
+
+EncodedVision Model::EncodeVision(const core::Image& image,
+                                    std::string* error) const {
+  if (!vision_) {
+    if (error != nullptr) *error = "Gemma4 vision projector not loaded";
+    return {};
+  }
+  return vision_->Encode(image, error);
 }
 
 std::vector<std::int32_t> Model::Tokenize(std::string_view text) const {
@@ -1273,6 +1293,11 @@ struct Session::Impl {
   // Full-attention layers keep origin 0 and slots == max_context.
   std::vector<std::uint32_t> kv_origin;
   std::vector<std::uint32_t> kv_slots;
+  // Per-position embedding override (vision soft tokens), applied in
+  // Forward after the token embedding lookup. Device pointer owned by
+  // the caller (runner prompt context); cleared on restore/new prompt.
+  const float* emb_override_dev{nullptr};
+  std::vector<std::uint32_t> emb_override_positions;
   std::uint8_t* kv_compact_stage{nullptr};  // compaction staging (grow-on-demand)
   std::size_t kv_compact_stage_cap{0};
   std::uint32_t* d_pos{nullptr};         // device-side start_pos scalar
@@ -2065,6 +2090,8 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   impl.mtp_blk_dirty = true;
   impl.mtp_blk_len = 0;
   ResetKvOrigins(impl);
+  impl.emb_override_dev = nullptr;
+  impl.emb_override_positions.clear();
   for (const auto& l : mine) {
     std::uint8_t* k = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_k[l.layer]);
     std::uint8_t* v = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_v[l.layer]);
@@ -3455,6 +3482,17 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
                       host_tokens.data(), impl_->hidden, n, hidden,
                       std::sqrt(static_cast<float>(hidden)), stream);
   BuildPle(*this, n, stream);
+  if (impl_->emb_override_dev != nullptr) {
+    for (std::size_t i = 0; i < impl_->emb_override_positions.size(); ++i) {
+      const std::uint32_t pos = impl_->emb_override_positions[i];
+      if (pos >= start_pos && pos < start_pos + n) {
+        (void)hipMemcpyAsync(impl_->hidden + (pos - start_pos) * hidden,
+                             impl_->emb_override_dev + i * hidden,
+                             hidden * sizeof(float), hipMemcpyDeviceToDevice,
+                             stream);
+      }
+    }
+  }
 
   // Gemma 4 scales token embeddings by sqrt(hidden) (llama.cpp parity).
   // NOTE: llama.cpp scales token embeddings by sqrt(n_embd); Gemma 4's
@@ -3606,6 +3644,17 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
 
 bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
   return Forward({&token, 1}, impl_->length, error_msg);
+}
+
+void Session::SetEmbedOverride(const float* dev_embeds,
+                               std::span<const std::uint32_t> positions) {
+  impl_->emb_override_dev = dev_embeds;
+  impl_->emb_override_positions.assign(positions.begin(), positions.end());
+}
+
+void Session::ClearEmbedOverride() {
+  impl_->emb_override_dev = nullptr;
+  impl_->emb_override_positions.clear();
 }
 
 std::uint32_t Session::MaxChunkTokens() {

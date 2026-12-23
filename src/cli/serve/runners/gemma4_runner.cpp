@@ -434,7 +434,21 @@ std::string Gemma4RenderPrompt(
       }
       i = next - 1;
     } else {
-      out += Gemma4Trim(message.content + message.framing_suffix);
+      std::string body_text = message.content;
+      if (!message.images.empty()) {
+        std::string merged;
+        std::size_t cursor = 0;
+        for (const auto& part : message.images) {
+          std::size_t off = std::min(part.offset, body_text.size());
+          if (off < cursor) off = cursor;
+          merged += body_text.substr(cursor, off - cursor);
+          merged += "<|image|>";
+          cursor = off;
+        }
+        merged += body_text.substr(cursor);
+        body_text = std::move(merged);
+      }
+      out += Gemma4Trim(body_text + message.framing_suffix);
       out += "<turn|>\n";
     }
     previous_non_tool_role = role;
@@ -446,6 +460,11 @@ std::string Gemma4RenderPrompt(
     out += "<|channel>thought\n<channel|>";
   return out;
 }
+
+struct Gemma4ImageContext final : TextPromptContext {
+  std::vector<float> embeds;                 // [tokens][hidden], all images
+  std::vector<std::uint32_t> positions;      // absolute soft-token positions
+};
 
 class Gemma4TextRunnerState final : public TextRunnerState {
 public:
@@ -462,20 +481,58 @@ public:
     }
   }
 
+  ~Gemma4TextRunnerState() { ClearImages(); }
+
   void SetCancellationCheck(const CancellationCheck&) override {}
-  void Invalidate() noexcept override { position_ = 0; }
+  void Invalidate() noexcept override {
+    position_ = 0;
+    if (session_) session_->ClearEmbedOverride();
+  }
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
       const noexcept override {
     return {};
   }
 
   [[nodiscard]] Gemma4Session& session() const { return *session_; }
+
+  [[nodiscard]] bool HasImages() const { return image_ctx_ != nullptr; }
+
+  void SetImages(std::shared_ptr<const Gemma4ImageContext> ctx) {
+    ClearImages();
+    image_ctx_ = std::move(ctx);
+    if (image_ctx_ != nullptr && !image_ctx_->embeds.empty()) {
+      const std::size_t bytes = image_ctx_->embeds.size() * sizeof(float);
+      if (hipMalloc(&image_embeds_dev_, bytes) == hipSuccess &&
+          hipMemcpy(image_embeds_dev_, image_ctx_->embeds.data(), bytes,
+                    hipMemcpyHostToDevice) == hipSuccess) {
+        session_->SetEmbedOverride(image_embeds_dev_, image_ctx_->positions);
+      } else {
+        if (image_embeds_dev_ != nullptr) {
+          (void)hipFree(image_embeds_dev_);
+          image_embeds_dev_ = nullptr;
+        }
+        image_ctx_.reset();
+        throw std::runtime_error("Gemma4 vision embedding upload failed");
+      }
+    }
+  }
+
+  void ClearImages() {
+    if (session_) session_->ClearEmbedOverride();
+    if (image_embeds_dev_ != nullptr) {
+      (void)hipFree(image_embeds_dev_);
+      image_embeds_dev_ = nullptr;
+    }
+    image_ctx_.reset();
+  }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
 
 private:
   std::unique_ptr<Gemma4Session> session_;
   std::size_t position_{0};
+  std::shared_ptr<const Gemma4ImageContext> image_ctx_;
+  float* image_embeds_dev_{nullptr};
 };
 
 class Gemma4TextRunnerSnapshot final : public TextRunnerSnapshot {
@@ -536,6 +593,8 @@ public:
       std::size_t offset, std::size_t max_input_tokens,
       TextPrefillStep& chunk_step) const override {
     auto& chunk = RequireGemma4State(prefill_state);
+    if (chunk.HasImages())
+      throw MixedBatchRefused("gemma4 mixed batch refuses image prompts");
     if (use_mtp() || advances.empty() || offset != chunk.position() ||
         offset >= prompt.size() || max_input_tokens == 0)
       throw MixedBatchRefused("gemma4 mixed batch preconditions unmet");
@@ -598,7 +657,19 @@ public:
       : model_(std::move(model)),
         max_context_(max_context),
         mtp_model_path_(std::move(mtp_model_path)),
-        max_draft_tokens_(max_draft_tokens) {}
+        max_draft_tokens_(max_draft_tokens) {
+    if (model_->HasVision()) {
+      const auto placeholder =
+          model_->tokenizer().FindSpecialToken("<|image|>");
+      const auto soft =
+          model_->tokenizer().FindSpecialToken("<image_soft_token>");
+      if (!placeholder || !soft)
+        throw std::runtime_error(
+            "Gemma4 vocabulary has no <|image|> / <image_soft_token>");
+      image_placeholder_id_ = static_cast<std::int32_t>(*placeholder);
+      image_soft_id_ = static_cast<std::int32_t>(*soft);
+    }
+  }
 
   // MTP sidecar decoding is on when a draft model path and a positive draft
   // limit were both supplied (mirrors --speculative mtp --mtp-model).
@@ -707,6 +778,104 @@ public:
     if (prompt.empty())
       return std::nullopt;
     return Tokenize(prompt);
+  }
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    bool any_image = false;
+    for (const auto& m : request.messages)
+      if (!m.images.empty()) any_image = true;
+    if (!any_image) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens) return std::nullopt;
+      return TextPreparedPrompt{std::move(*tokens), {}};
+    }
+    if (!model_->HasVision())
+      throw std::invalid_argument(
+          "image input requires the vision projector (--mmproj mmproj-*.gguf)");
+    const auto tools =
+        request.tool_choice == ChatRequest::ToolChoice::kNone
+            ? std::span<const tokenization::ChatTool>{}
+            : std::span<const tokenization::ChatTool>{request.tools};
+    const std::string prompt = Gemma4RenderPrompt(
+        request.messages, tools, model_->EmptyThoughtGenerationPrompt());
+    if (prompt.empty()) return std::nullopt;
+    // Encode images in part order; the rendered prompt carries one
+    // <|image|> placeholder per part, which expands to soft tokens here.
+    auto context = std::make_shared<Gemma4ImageContext>();
+    std::vector<std::size_t> soft_counts;
+    for (const auto& m : request.messages) {
+      for (const auto& part : m.images) {
+        if (!part.bytes)
+          throw std::invalid_argument("image part has no data");
+        const core::Image image = core::DecodeImage(*part.bytes);
+        std::string error;
+        auto encoded = model_->EncodeVision(image, &error);
+        if (!error.empty() || encoded.Tokens() == 0)
+          throw std::runtime_error("Gemma4 vision encode failed: " + error);
+        soft_counts.push_back(encoded.Tokens());
+        context->embeds.insert(context->embeds.end(), encoded.embeds.begin(),
+                               encoded.embeds.end());
+      }
+    }
+    constexpr std::string_view kPlaceholder = "<|image|>";
+    std::vector<TextRunnerToken> tokens;
+    std::size_t image_index = 0;
+    std::size_t cursor = 0;
+    auto append_segment = [&](std::string_view seg, bool bos) {
+      tokenization::TokenizerOptions options;
+      options.add_bos = bos;
+      for (const std::int32_t id : model_->tokenizer().Encode(seg, options)) {
+        if (id < 0)
+          throw std::invalid_argument(
+              "Gemma4 tokenizer returned a token ID outside the engine range");
+        tokens.push_back(static_cast<TextRunnerToken>(id));
+      }
+    };
+    bool first = true;
+    while (true) {
+      const std::size_t at = prompt.find(kPlaceholder, cursor);
+      append_segment(
+          std::string_view(prompt).substr(cursor, at == std::string_view::npos
+                                                      ? std::string_view::npos
+                                                      : at - cursor),
+          first);
+      first = false;
+      if (at == std::string_view::npos) break;
+      if (image_index >= soft_counts.size())
+        throw std::logic_error("Gemma4 image placeholders outnumber images");
+      const std::size_t count = soft_counts[image_index++];
+      for (std::size_t i = 0; i < count; ++i) {
+        context->positions.push_back(static_cast<std::uint32_t>(tokens.size()));
+        tokens.push_back(static_cast<TextRunnerToken>(image_soft_id_));
+      }
+      cursor = at + kPlaceholder.size();
+    }
+    if (image_index != soft_counts.size())
+      throw std::logic_error("Gemma4 image placeholders do not match images");
+    return TextPreparedPrompt{std::move(tokens), std::move(context)};
+  }
+
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    const auto prompt = PreparePrompt(request);
+    if (!prompt) return std::nullopt;
+    return prompt->tokens.size();
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto& st = RequireGemma4State(state);
+    if (!context) {
+      st.ClearImages();
+      return;
+    }
+    const auto* image = dynamic_cast<const Gemma4ImageContext*>(context.get());
+    if (image == nullptr)
+      throw std::invalid_argument("invalid Gemma4 prompt context");
+    st.SetImages(std::shared_ptr<const Gemma4ImageContext>(
+        context, image));
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
@@ -958,6 +1127,8 @@ private:
   std::uint32_t max_context_;
   std::string mtp_model_path_;
   std::uint32_t max_draft_tokens_;
+  std::int32_t image_placeholder_id_{-1};
+  std::int32_t image_soft_id_{-1};
 };
 
 #endif  // ENGINE_ENABLE_HIP

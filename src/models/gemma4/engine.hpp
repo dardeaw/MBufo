@@ -1,4 +1,5 @@
 #ifndef MBUFO_MODELS_GEMMA4_ENGINE_HPP_
+#include "src/models/gemma4/vision.hpp"
 #define MBUFO_MODELS_GEMMA4_ENGINE_HPP_
 
 #include <cstdint>
@@ -31,6 +32,8 @@ struct ModelOptions {
   // KV cache format: "f16" (default, legacy path) or "q8" (shared blocked
   // INT8 layout on SWA d == 256 layers; full d == 512 layers stay F16).
   std::string kv_cache_quant = "f16";
+  // Optional unified-vision projector (mmproj-*.gguf). Empty = text-only.
+  std::string vision_model_path;
 };
 
 class Session;
@@ -82,6 +85,10 @@ public:
   /// model emit stray `<channel|>` markers and keep generating past its answer.
   [[nodiscard]] bool EmptyThoughtGenerationPrompt() const;
 
+  [[nodiscard]] bool HasVision() const noexcept { return vision_ != nullptr; }
+  [[nodiscard]] EncodedVision EncodeVision(const core::Image& image,
+                                           std::string* error) const;
+
 private:
   Model() = default;
 
@@ -98,6 +105,7 @@ private:
   // eject actually returns UMA residency; previously these were cleared
   // without freeing and leaked ~100GiB across load/eject cycles.
   mutable std::vector<void*> device_allocations_;
+  std::unique_ptr<Gemma4Vision> vision_;
 
   friend class Session;
 };
@@ -118,6 +126,11 @@ public:
   /// Appends one token and runs one forward step.
   [[nodiscard]] bool Evaluate(std::int32_t token,
                               std::string* error_msg = nullptr);
+  /// Replace token embeddings at absolute positions with rows of
+  /// dev_embeds (vision soft tokens) during subsequent forwards.
+  void SetEmbedOverride(const float* dev_embeds,
+                        std::span<const std::uint32_t> positions);
+  void ClearEmbedOverride();
   /// One decode step for a batch of sessions on the same model: per layer,
   /// every session runs QKV projection + KV store, one unified mixed-batch
   /// attention launch (mbufo::core::compute::mixed_batch) covers the batch,

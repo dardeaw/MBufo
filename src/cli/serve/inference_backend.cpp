@@ -624,10 +624,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
   if (reader->GetMetadataString("general.architecture") == "gemma4") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "Gemma4 HTTP models do not support --mmproj");
-      return false;
-    }
+
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
         speculative_config.backend != TextSpeculativeBackend::kMtp) {
       SetError(error,
@@ -655,6 +652,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
             .decode_concurrency = static_cast<std::uint32_t>(
                 std::clamp<std::size_t>(session_count, 1, 8)),
             .kv_cache_quant = kv_cache_quant,
+            .vision_model_path = vision_model_path,
         },
         &load_error);
     if (model == nullptr) {
@@ -2291,7 +2289,7 @@ bool InferenceBackend::load(
     new_state->sampling_defaults.model =
         sampling::TextModelPreset::kUnspecified;
     new_state->sampling_defaults.supplied = {};
-    new_state->supports_images = false;
+    new_state->supports_images = model->HasVision();
     const bool use_mtp =
         speculative_config.backend == TextSpeculativeBackend::kMtp;
     auto runner = MakeGemma4Runner(
