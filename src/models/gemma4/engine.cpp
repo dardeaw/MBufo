@@ -1224,6 +1224,13 @@ struct Session::Impl {
   std::vector<std::uint8_t*> kv_bv;      // blocked V (null on F16 layers)
   std::vector<std::uint32_t> kv_row_bytes_k;  // blocked key bytes per token row
   std::vector<std::uint32_t> kv_row_bytes_v;  // blocked value bytes per row
+  // SWA compaction state: kv_origin[il] is the absolute position in slot 0
+  // of a sliding-window layer's cache; kv_slots[il] its allocated rows.
+  // Full-attention layers keep origin 0 and slots == max_context.
+  std::vector<std::uint32_t> kv_origin;
+  std::vector<std::uint32_t> kv_slots;
+  std::uint8_t* kv_compact_stage{nullptr};  // compaction staging (grow-on-demand)
+  std::size_t kv_compact_stage_cap{0};
   std::uint32_t* d_pos{nullptr};         // device-side start_pos scalar
   std::uint32_t* d_pos_win{nullptr};     // device-side window-shifted pos
   std::uint32_t capacity{0};
@@ -1302,6 +1309,7 @@ struct Session::Impl {
   std::uint32_t mtp_blk_dim{0};    // F16 elements per token row
   std::uint32_t mtp_blk_layer{0};  // target SWA layer mirrored
   std::uint32_t mtp_blk_len{0};    // rows currently valid in the mirror
+  std::uint32_t mtp_blk_origin{0};  // kv_origin[mtp_blk_layer] at last Ensure
   bool mtp_blk_dirty{true};
 
   // Extends the blocked-KV mirror to `length` rows (full rebuild when the
@@ -1340,6 +1348,7 @@ struct Session::Impl {
     for (auto*& p : kv_bv) free_all(p);
     free_all(d_pos);
     free_all(d_pos_win);
+    free_all(kv_compact_stage);
     free_all(hidden);
     free_all(normed);
     free_all(normed_compact);
@@ -1609,6 +1618,8 @@ std::unique_ptr<Session> Model::CreateSession(std::string* error_msg) {
   impl.kv_bv.assign(w.config.num_layers, nullptr);
   impl.kv_row_bytes_k.assign(w.config.num_layers, 0);
   impl.kv_row_bytes_v.assign(w.config.num_layers, 0);
+  impl.kv_origin.assign(w.config.num_layers, 0);
+  impl.kv_slots.assign(w.config.num_layers, 0);
   for (std::uint32_t il = 0; il < w.config.num_layers; ++il) {
     if (!w.config.LayerHasKv(il))
       continue;
@@ -1620,6 +1631,17 @@ std::unique_ptr<Session> Model::CreateSession(std::string* error_msg) {
     const std::uint32_t kv_heads_il = w.config.KvHeads(il);
     const std::uint32_t dim = kv_heads_il * head_dim_il;
     impl.kv_stride[il] = dim;
+    // SWA caches hold only the live window (plus margin and one chunk);
+    // compaction keeps them resident (see CompactSwaKv). Full layers keep
+    // the whole context.
+    const bool swa_compact = w.config.LayerIsSwa(il) &&
+                             w.config.sliding_window > 0;
+    const std::uint32_t slots =
+        swa_compact
+            ? (w.config.sliding_window + kSwaKeepMargin +
+               Session::Impl::kMaxChunk)
+            : options_.max_context;
+    impl.kv_slots[il] = slots;
     // Shared blocked Q8 covers SWA layers only (d == 256, plain theta RoPE,
     // self-produced KV). Full layers (d == 512, proportional rope_freqs)
     // stay F16: the shared write kernel rejects d > 256 and the shared read
@@ -1651,9 +1673,9 @@ std::unique_ptr<Session> Model::CreateSession(std::string* error_msg) {
       impl.kv_row_bytes_k[il] = static_cast<std::uint32_t>(k_row_bytes);
       impl.kv_row_bytes_v[il] = static_cast<std::uint32_t>(v_row_bytes);
       const std::size_t k_bytes =
-          static_cast<std::size_t>(options_.max_context) * k_row_bytes;
+          static_cast<std::size_t>(slots) * k_row_bytes;
       const std::size_t v_bytes =
-          static_cast<std::size_t>(options_.max_context) * v_row_bytes;
+          static_cast<std::size_t>(slots) * v_row_bytes;
       std::uint8_t* kvk8 = nullptr;
       std::uint8_t* kvv8 = nullptr;
       if (hipMalloc(&kvk8, k_bytes) != hipSuccess ||
@@ -1677,7 +1699,7 @@ std::unique_ptr<Session> Model::CreateSession(std::string* error_msg) {
       }
       continue;
     }
-    const std::size_t kv_elems = static_cast<std::size_t>(options_.max_context) * dim;
+    const std::size_t kv_elems = static_cast<std::size_t>(slots) * dim;
     std::uint8_t* kvk8 = nullptr;
     std::uint8_t* kvv8 = nullptr;
     if (hipMalloc(&kvk8, kv_elems * sizeof(__half)) != hipSuccess ||
@@ -1737,16 +1759,117 @@ void Session::SetRoundLogprobs(std::optional<std::uint32_t> count) {
 
 namespace {
 
+namespace {
+
+// Sliding-window KV compaction. SWA layers only ever attend the last
+// `sliding_window` positions, so their caches are allocated at window size
+// (plus margin and one chunk) instead of max_context: before a chunk write
+// that would overflow, the live tail moves down to slot 0 and the layer
+// origin advances. Stored K rows keep absolute RoPE; every other access
+// stays in absolute positions and rebases cache pointers by origin*row.
+// Rolling back before `origin` would lose compacted-away rows, so Sync and
+// DecodeBatch guard incremental reuse with a full resync instead.
+constexpr std::uint32_t kSwaKeepMargin = 16;
+
+void CompactSwaKv(Session::Impl& impl, const Config& c, std::uint32_t il,
+                  std::uint32_t start_pos, std::uint32_t n,
+                  hipStream_t stream) {
+  if (il >= impl.kv_origin.size() || !c.LayerIsSwa(il) ||
+      c.sliding_window == 0)
+    return;
+  const std::uint32_t slots = impl.kv_slots[il];
+  const std::uint32_t origin = impl.kv_origin[il];
+  if (slots == 0 || start_pos - origin + n <= slots) return;
+  const std::uint32_t keep_from =
+      start_pos > c.sliding_window + kSwaKeepMargin
+          ? start_pos - (c.sliding_window + kSwaKeepMargin)
+          : 0;
+  if (keep_from <= origin) return;
+  const std::uint32_t from_slot = keep_from - origin;
+  const std::uint32_t rows = start_pos - keep_from;
+  // Downward shift via a staging buffer (in-place D2D copies with overlap
+  // are not portable). Staging is a few MiB at most and reused across calls.
+  auto shift_down = [&](std::uint8_t* base, std::uint32_t row_bytes) {
+    const std::size_t bytes = static_cast<std::size_t>(rows) * row_bytes;
+    if (impl.kv_compact_stage == nullptr ||
+        impl.kv_compact_stage_cap < bytes) {
+      if (impl.kv_compact_stage != nullptr)
+        (void)hipFree(impl.kv_compact_stage);
+      impl.kv_compact_stage = nullptr;
+      impl.kv_compact_stage_cap = 0;
+      std::uint8_t* stage = nullptr;
+      if (hipMalloc(&stage, bytes) == hipSuccess) {
+        impl.kv_compact_stage = stage;
+        impl.kv_compact_stage_cap = bytes;
+      }
+    }
+    if (impl.kv_compact_stage != nullptr) {
+      (void)hipMemcpyAsync(impl.kv_compact_stage,
+                           base + static_cast<std::size_t>(from_slot) *
+                                      row_bytes,
+                           bytes, hipMemcpyDeviceToDevice, stream);
+      (void)hipMemcpyAsync(base, impl.kv_compact_stage, bytes,
+                           hipMemcpyDeviceToDevice, stream);
+      return;
+    }
+    // No staging available: ascending 1-row copies are exact for a downward
+    // shift (destination row r-from_slot is never a future source row).
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      (void)hipMemcpyAsync(base + static_cast<std::size_t>(r) * row_bytes,
+                           base + static_cast<std::size_t>(from_slot + r) *
+                                      row_bytes,
+                           row_bytes, hipMemcpyDeviceToDevice, stream);
+    }
+  };
+  if (impl.kv_bk[il] != nullptr) {
+    shift_down(impl.kv_bk[il], impl.kv_row_bytes_k[il]);
+    shift_down(impl.kv_bv[il], impl.kv_row_bytes_v[il]);
+  } else if (impl.kv_k[il] != nullptr) {
+    const std::uint32_t row_bytes = impl.kv_stride[il] * sizeof(__half);
+    shift_down(reinterpret_cast<std::uint8_t*>(impl.kv_k[il]), row_bytes);
+    shift_down(reinterpret_cast<std::uint8_t*>(impl.kv_v[il]), row_bytes);
+  } else {
+    return;
+  }
+  impl.kv_origin[il] = keep_from;
+  if (il == impl.mtp_blk_layer) {
+    impl.mtp_blk_dirty = true;
+    impl.mtp_blk_len = 0;
+  }
+}
+
+std::uint32_t KvOriginOf(const Session::Impl& impl, std::uint32_t il) {
+  return il < impl.kv_origin.size() ? impl.kv_origin[il] : 0;
+}
+
+// Smallest origin over compacted SWA layers (0 when none compacted yet).
+std::uint32_t MinSwaOrigin(const Session::Impl& impl, const Config& c) {
+  std::uint32_t m = 0;
+  bool any = false;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (!c.LayerIsSwa(il) || il >= impl.kv_origin.size()) continue;
+    if (!any || impl.kv_origin[il] < m) m = impl.kv_origin[il];
+    any = true;
+  }
+  return m;
+}
+
+void ResetKvOrigins(Session::Impl& impl) {
+  std::fill(impl.kv_origin.begin(), impl.kv_origin.end(), 0u);
+}
+
+}  // namespace
+
 constexpr std::uint32_t kSnapshotMagic = 0x4E533447u;  // "G4SN"
-constexpr std::uint32_t kSnapshotVersion = 2;  // v2: + last final-norm hidden row (MTP draft input)
+constexpr std::uint32_t kSnapshotVersion = 3;  // v3: SWA layers carry live rows only, per-layer origin in SnapshotLayer
 struct SnapshotHeader {
   std::uint32_t magic, version, length, own_layers, vocab, synced, reserved0, reserved1;
 };
 static_assert(sizeof(SnapshotHeader) == 32);
 struct SnapshotLayer {
-  std::uint32_t layer, blocked, row_bytes_k, row_bytes_v;
+  std::uint32_t layer, blocked, row_bytes_k, row_bytes_v, origin;
 };
-static_assert(sizeof(SnapshotLayer) == 16);
+static_assert(sizeof(SnapshotLayer) == 20);
 
 bool SnapFail(std::string* error_msg, const char* what) {
   if (error_msg != nullptr) *error_msg = what;
@@ -1758,11 +1881,14 @@ template <typename I>
 std::vector<SnapshotLayer> SnapshotLayers(const I& impl, std::uint32_t num_layers) {
   std::vector<SnapshotLayer> out;
   for (std::uint32_t il = 0; il < num_layers; ++il) {
+    const std::uint32_t origin =
+        il < impl.kv_origin.size() ? impl.kv_origin[il] : 0;
     if (impl.kv_bk[il] != nullptr) {
-      out.push_back({il, 1, impl.kv_row_bytes_k[il], impl.kv_row_bytes_v[il]});
+      out.push_back(
+          {il, 1, impl.kv_row_bytes_k[il], impl.kv_row_bytes_v[il], origin});
     } else if (impl.kv_k[il] != nullptr) {
       const std::uint32_t rb = static_cast<std::uint32_t>(impl.kv_stride[il] * sizeof(__half));
-      out.push_back({il, 0, rb, rb});
+      out.push_back({il, 0, rb, rb, origin});
     }
   }
   return out;
@@ -1781,12 +1907,16 @@ std::size_t Session::SnapshotPayloadBytes() const noexcept {
   const auto& c = model_->weights_->config;
   std::size_t layers = 0, kv = 0;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    const std::uint32_t origin =
+        il < impl.kv_origin.size() ? impl.kv_origin[il] : 0;
+    const std::uint32_t rows =
+        impl.length > origin ? impl.length - origin : 0;
     if (impl.kv_bk[il] != nullptr) {
       ++layers;
-      kv += static_cast<std::size_t>(impl.length) * (impl.kv_row_bytes_k[il] + impl.kv_row_bytes_v[il]);
+      kv += static_cast<std::size_t>(rows) * (impl.kv_row_bytes_k[il] + impl.kv_row_bytes_v[il]);
     } else if (impl.kv_k[il] != nullptr) {
       ++layers;
-      kv += static_cast<std::size_t>(impl.length) * impl.kv_stride[il] * sizeof(__half) * 2;
+      kv += static_cast<std::size_t>(rows) * impl.kv_stride[il] * sizeof(__half) * 2;
     }
   }
   return sizeof(SnapshotHeader) + layers * sizeof(SnapshotLayer) + impl.synced_.Tokens().size() * sizeof(std::int32_t) +
@@ -1822,10 +1952,13 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
     return SnapFail(error_msg, "gemma4 snapshot hidden copy failed");
   out += static_cast<std::size_t>(c.hidden_size) * sizeof(float);
   for (const auto& l : layers) {
-    const std::uint8_t* k = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_k[l.layer]);
-    const std::uint8_t* v = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_v[l.layer]);
-    const std::size_t kb = static_cast<std::size_t>(impl.length) * l.row_bytes_k;
-    const std::size_t vb = static_cast<std::size_t>(impl.length) * l.row_bytes_v;
+    const std::uint8_t* kbase = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_k[l.layer]);
+    const std::uint8_t* vbase = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<const std::uint8_t*>(impl.kv_v[l.layer]);
+    const std::uint32_t rows = impl.length - l.origin;
+    const std::uint8_t* k = kbase + static_cast<std::size_t>(l.origin) * l.row_bytes_k;
+    const std::uint8_t* v = vbase + static_cast<std::size_t>(l.origin) * l.row_bytes_v;
+    const std::size_t kb = static_cast<std::size_t>(rows) * l.row_bytes_k;
+    const std::size_t vb = static_cast<std::size_t>(rows) * l.row_bytes_v;
     if (hipMemcpy(out, k, kb, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "gemma4 snapshot K copy failed");
     out += kb;
     if (hipMemcpy(out, v, vb, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "gemma4 snapshot V copy failed");
@@ -1857,7 +1990,13 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
     if (l.layer != mine[i].layer || l.blocked != mine[i].blocked || l.row_bytes_k != mine[i].row_bytes_k ||
         l.row_bytes_v != mine[i].row_bytes_v)
       return SnapFail(error_msg, "gemma4 snapshot KV layout does not match this model or KV format");
-    expected += static_cast<std::size_t>(h.length) * (l.row_bytes_k + l.row_bytes_v);
+    if (l.origin > h.length)
+      return SnapFail(error_msg, "gemma4 snapshot SWA origin is out of range");
+    const std::uint32_t slots =
+        l.layer < impl.kv_slots.size() ? impl.kv_slots[l.layer] : 0;
+    if (slots == 0 || h.length - l.origin > slots)
+      return SnapFail(error_msg, "gemma4 snapshot KV layout does not match this model or KV format");
+    expected += static_cast<std::size_t>(h.length - l.origin) * (l.row_bytes_k + l.row_bytes_v);
   }
   if (payload.size() != expected) return SnapFail(error_msg, "gemma4 snapshot payload has the wrong size");
   in += table_bytes;
@@ -1874,15 +2013,19 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   impl.has_pending_cur = false;
   impl.norm_ready = -1;
   impl.mtp_blk_dirty = true;
+  impl.mtp_blk_len = 0;
+  ResetKvOrigins(impl);
   for (const auto& l : mine) {
     std::uint8_t* k = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_k[l.layer]);
     std::uint8_t* v = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_v[l.layer]);
-    const std::size_t kb = static_cast<std::size_t>(h.length) * l.row_bytes_k;
-    const std::size_t vb = static_cast<std::size_t>(h.length) * l.row_bytes_v;
+    const std::size_t rows = static_cast<std::size_t>(h.length - l.origin);
+    const std::size_t kb = rows * l.row_bytes_k;
+    const std::size_t vb = rows * l.row_bytes_v;
     if (hipMemcpy(k, in, kb, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "gemma4 restore K copy failed");
     in += kb;
     if (hipMemcpy(v, in, vb, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "gemma4 restore V copy failed");
     in += vb;
+    impl.kv_origin[l.layer] = l.origin;
   }
   if (hipMemcpy(impl.logits, logits_in, static_cast<std::size_t>(h.vocab) * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
     return SnapFail(error_msg, "gemma4 restore logits copy failed");
@@ -2002,6 +2145,11 @@ void Session::BuildPle(Session& s, std::uint32_t n, hipStream_t stream) {
 void Session::ForwardLayerPre(Session& s, std::uint32_t il,
                                std::uint32_t n, std::uint32_t start_pos,
                                hipStream_t stream) {
+  {
+    const auto& cfg = s.model_->weights_->config;
+    if (cfg.KvProducingLayer(il) == il)
+      CompactSwaKv(*s.impl_, cfg, il, start_pos, n, stream);
+  }
   if (getenv("GEMMA4_DUMP_LAYERS") != nullptr) {
     hipDeviceSynchronize();
     char path[64];
@@ -2125,8 +2273,15 @@ void Session::ForwardLayerPre(Session& s, std::uint32_t il,
           static_cast<const float*>(l.attn_q_norm.device),
           write_kv ? static_cast<const float*>(l.attn_k_norm.device) : nullptr,
           write_kv ? static_cast<const float*>(l.attn_v_norm.device) : nullptr,
-          write_kv ? s.impl_->kv_k[kv_layer] : nullptr,
-          write_kv ? s.impl_->kv_v[kv_layer] : nullptr, n, c.num_heads, kv_heads,
+          write_kv ? s.impl_->kv_k[kv_layer] -
+                         static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                             s.impl_->kv_stride[kv_layer]
+                     : nullptr,
+          write_kv ? s.impl_->kv_v[kv_layer] -
+                         static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                             s.impl_->kv_stride[kv_layer]
+                     : nullptr,
+          n, c.num_heads, kv_heads,
           write_kv, l.has_v_proj, head_dim, rot_dim, start_pos, c.RopeTheta(il),
           rope_ff, c.rms_eps, stream);
     } else {
@@ -2187,15 +2342,27 @@ void Session::ForwardLayerPre(Session& s, std::uint32_t il,
           const std::uint32_t k_block_bytes = KvKey4Bit(s.model_->options_) ? 18 : 34;
           const std::uint32_t v_block_bytes = KvValue4Bit(s.model_->options_) ? 18 : 34;
           kernels::StoreBlockedKv(s.impl_->kbuf, s.impl_->vbuf,
-                                  s.impl_->kv_bk[kv_layer],
-                                  s.impl_->kv_bv[kv_layer], n, kv_heads, head_dim,
+                                  s.impl_->kv_bk[kv_layer] -
+                                      static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                                          s.impl_->kv_row_bytes_k[kv_layer],
+                                  s.impl_->kv_bv[kv_layer] -
+                                      static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                                          s.impl_->kv_row_bytes_v[kv_layer],
+                                  n, kv_heads, head_dim,
                                   s.impl_->d_pos, stream, k_block_bytes,
                                   v_block_bytes);
         } else {
-          kernels::StoreKv(s.impl_->kbuf, s.impl_->kv_k[kv_layer], n, kvdim,
-                           start_pos, stream);
-          kernels::StoreKv(s.impl_->vbuf, s.impl_->kv_v[kv_layer], n, kvdim,
-                           start_pos, stream);
+          const std::uint32_t w_origin = KvOriginOf(*s.impl_, kv_layer);
+          kernels::StoreKv(s.impl_->kbuf,
+                           s.impl_->kv_k[kv_layer] -
+                               static_cast<std::size_t>(w_origin) *
+                                   s.impl_->kv_stride[kv_layer],
+                           n, kvdim, start_pos, stream);
+          kernels::StoreKv(s.impl_->vbuf,
+                           s.impl_->kv_v[kv_layer] -
+                               static_cast<std::size_t>(w_origin) *
+                                   s.impl_->kv_stride[kv_layer],
+                           n, kvdim, start_pos, stream);
         }
       }
     }
@@ -2228,6 +2395,13 @@ void Session::SwaShiftedKV(Session& s, std::uint32_t kv_layer,
         sp = s.impl_->d_pos_win;
       }
     }
+  }
+  const std::uint32_t origin = KvOriginOf(*s.impl_, kv_layer);
+  if (origin > 0) {
+    k2 -= static_cast<std::size_t>(origin) *
+          s.impl_->kv_row_bytes_k[kv_layer];
+    v2 -= static_cast<std::size_t>(origin) *
+          s.impl_->kv_row_bytes_v[kv_layer];
   }
 }
 
@@ -2358,7 +2532,13 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
           attn_route == attn_disp::AttentionRoute::kBlockedWmma &&
           ::mbufo::core::compute::blocked_wmma::AttentionBlockedWmma<
               ::mbufo::core::compute::blocked_wmma::KvCodecQ8, 256>(
-              s.impl_->qbuf, s.impl_->kv_bk[kv_layer], s.impl_->kv_bv[kv_layer],
+              s.impl_->qbuf,
+              s.impl_->kv_bk[kv_layer] -
+                  static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                      s.impl_->kv_row_bytes_k[kv_layer],
+              s.impl_->kv_bv[kv_layer] -
+                  static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                      s.impl_->kv_row_bytes_v[kv_layer],
               s.impl_->attn_out, n, start_pos, c.num_heads, kv_heads, window,
               stream, 1.0F, k_block_bytes, v_block_bytes);
       // Wide-head prefill over the blocked Q8 sliding-window cache (E-models; any head count the 16-head WMMA kernel above
@@ -2367,7 +2547,14 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
           !ran_blocked_wmma && n > 8 && k_block_bytes == 34 && v_block_bytes == 34 &&
           getenv("GEMMA4_NO_LARGE_WMMA") == nullptr &&
           ::mbufo::core::compute::flash_wmma_large::FlashWmmaLargePrefillQ8(
-              s.impl_->qbuf, s.impl_->kv_bk[kv_layer], s.impl_->kv_bv[kv_layer], s.impl_->attn_out, n, start_pos,
+              s.impl_->qbuf,
+              s.impl_->kv_bk[kv_layer] -
+                  static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                      s.impl_->kv_row_bytes_k[kv_layer],
+              s.impl_->kv_bv[kv_layer] -
+                  static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                      s.impl_->kv_row_bytes_v[kv_layer],
+              s.impl_->attn_out, n, start_pos,
               c.num_heads, kv_heads, head_dim, window, 1.0F, stream);
       if (!ran_blocked_wmma && !ran_large_q8) {
         const std::uint8_t* k2 = nullptr;
@@ -2409,7 +2596,13 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
                                   s.impl_->kv_stride[kv_layer],
                                   c.LayerIsSwa(il), c.sliding_window};
         (void)DecodeKernel().Decode(
-            {s.impl_->qbuf, s.impl_->kv_k[kv_layer], s.impl_->kv_v[kv_layer],
+            {s.impl_->qbuf,
+             s.impl_->kv_k[kv_layer] -
+                 static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                     s.impl_->kv_stride[kv_layer],
+             s.impl_->kv_v[kv_layer] -
+                 static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                     s.impl_->kv_stride[kv_layer],
              nullptr, s.impl_->attn_out, n, start_pos, start_pos + n,
              c.num_heads, kv_heads, head_dim, 0, 1.0F, stream, nullptr, 0,
              &aux});
@@ -3293,27 +3486,45 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   std::size_t start = 0;
   const auto prev = impl_->synced_.Tokens();
   if (!prev.empty() && impl_->synced_.Valid() && impl_->length >= prev.size()) {
+    const auto& c = model_->weights_->config;
+    const std::uint32_t min_origin = MinSwaOrigin(*impl_, c);
+    const std::uint32_t win = c.sliding_window;
+    // SWA rows before origin were compacted away; incremental reuse at
+    // `at` needs the window behind it still resident. The keep margin
+    // covers the blocked kernels' 4-row alignment lookback.
+    auto prefix_intact = [&](std::size_t at) {
+      return min_origin == 0 ||
+             (at >= win &&
+              static_cast<std::uint32_t>(at) - win >=
+                  min_origin + kSwaKeepMargin);
+    };
     // Longest valid KV prefix: the ledger may diverge from the rendered
     // prompt partway (retained state carries generated tokens). Forward
     // only from the divergence point instead of a full resync.
     std::size_t common = 0;
     const std::size_t lim = std::min(prev.size(), prompt.size());
     while (common < lim && prev[common] == prompt[common]) ++common;
-    if (common == prev.size() && prompt.size() >= prev.size()) {
+    if (common == prev.size() && prompt.size() >= prev.size() &&
+        prefix_intact(common)) {
       start = prev.size();
-    } else if (common > 0 && common < prompt.size()) {
+    } else if (common > 0 && common < prompt.size() &&
+               prefix_intact(common)) {
       start = common;
       impl_->length = common;  // rows past common are overwritten below
     } else {
       impl_->length = 0;
+      ResetKvOrigins(*impl_);
       impl_->mtp_blk_dirty = true;
+      impl_->mtp_blk_len = 0;
     }
   } else {
     impl_->length = 0;
+    ResetKvOrigins(*impl_);
     // A full resync rewrites the KV caches from position 0; a blocked-KV
     // draft mirror covering them must be rebuilt (incremental prefixes keep
     // their rows, the mirror extends lazily at the next draft round).
     impl_->mtp_blk_dirty = true;
+    impl_->mtp_blk_len = 0;
   }
   std::size_t chunk = Session::Impl::kMaxChunk;
   if (const char* e = getenv("GEMMA4_CHUNK")) {
@@ -3412,9 +3623,15 @@ bool Session::DecodeBatchImpl(std::span<Session*> sessions,
     if (chunk_prefix.size() > chunk->impl_->capacity)
       return fail("gemma4 chunk prompt exceeds KV capacity");
     const auto prev = chunk->impl_->synced_.Tokens();
+    const std::uint32_t chunk_min_origin = MinSwaOrigin(*chunk->impl_, c);
+    const bool chunk_prefix_intact =
+        chunk_min_origin == 0 ||
+        (prev.size() >= c.sliding_window &&
+         prev.size() - c.sliding_window >=
+             chunk_min_origin + kSwaKeepMargin);
     std::size_t start = 0;
     if (!prev.empty() && chunk->impl_->synced_.Valid() && chunk_prefix.size() >= prev.size() &&
-        chunk->impl_->length >= prev.size() &&
+        chunk->impl_->length >= prev.size() && chunk_prefix_intact &&
         std::equal(prev.begin(), prev.end(), chunk_prefix.begin())) {
       start = prev.size();
     } else {
@@ -3470,7 +3687,9 @@ bool Session::DecodeBatchImpl(std::span<Session*> sessions,
   if (chunk != nullptr) {
     if (chunk_resync) {
       chunk->impl_->length = 0;
+      ResetKvOrigins(*chunk->impl_);
       chunk->impl_->mtp_blk_dirty = true;
+      chunk->impl_->mtp_blk_len = 0;
     }
     chunk->impl_->has_pending_cur = false;
     chunk->impl_->norm_ready = -1;
@@ -3515,8 +3734,12 @@ bool Session::DecodeBatchImpl(std::span<Session*> sessions,
       b.out_stride = 0;
       if (!use_blocked) {
         // Full d=512 layers stay F16; window handled inside the kernel.
-        b.k = s->impl_->kv_k[kv_layer];
-        b.v = s->impl_->kv_v[kv_layer];
+        b.k = s->impl_->kv_k[kv_layer] -
+              static_cast<std::size_t>(KvOriginOf(*s->impl_, kv_layer)) *
+                  s->impl_->kv_stride[kv_layer];
+        b.v = s->impl_->kv_v[kv_layer] -
+              static_cast<std::size_t>(KvOriginOf(*s->impl_, kv_layer)) *
+                  s->impl_->kv_stride[kv_layer];
         b.k_codec = mb::MixedKvCodec::kF16;
         b.v_codec = mb::MixedKvCodec::kF16;
         b.k_stride = s->impl_->kv_stride[kv_layer];
@@ -3598,29 +3821,34 @@ bool Session::Impl::EnsureMtpBlockedMirror(std::uint32_t swa_layer,
       *error_msg = "MTP draft mirror needs 34- or 18-byte blocked grids";
     return false;
   }
+  // The mirror holds the same compacted window as the source cache:
+  // mirror row r is absolute position origin+r.
+  const std::uint32_t origin = KvOriginOf(*this, swa_layer);
+  const std::uint32_t valid = length > origin ? length - origin : 0;
   std::uint32_t from = 0;
-  if (!mtp_blk_dirty && length >= mtp_blk_len) {
+  if (!mtp_blk_dirty && valid >= mtp_blk_len) {
     from = mtp_blk_len;
   }
-  if (from < length) {
+  if (from < valid) {
     const std::uint8_t* src_k =
         kv_bk[swa_layer] +
-        static_cast<std::size_t>(from) * kv_row_bytes_k[swa_layer];
+        static_cast<std::size_t>(origin + from) * kv_row_bytes_k[swa_layer];
     const std::uint8_t* src_v =
         kv_bv[swa_layer] +
-        static_cast<std::size_t>(from) * kv_row_bytes_v[swa_layer];
+        static_cast<std::size_t>(origin + from) * kv_row_bytes_v[swa_layer];
     namespace blocked_kv = ::mbufo::core::compute::blocked_kv;
     if (!blocked_kv::DequantizeKvRows(
             src_k, mtp_blk_k + static_cast<std::size_t>(from) * mtp_blk_dim,
             src_v, mtp_blk_v + static_cast<std::size_t>(from) * mtp_blk_dim,
-            length - from, mtp_blk_dim, kbb, vbb, blocked_kv::KvCodec::kQ8,
+            valid - from, mtp_blk_dim, kbb, vbb, blocked_kv::KvCodec::kQ8,
             /*stream=*/nullptr)) {
       if (error_msg != nullptr)
         *error_msg = "MTP draft mirror dequantization failed";
       return false;
     }
   }
-  mtp_blk_len = length;
+  mtp_blk_len = valid;
+  mtp_blk_origin = origin;
   mtp_blk_dirty = false;
   return true;
 }
@@ -3668,8 +3896,12 @@ bool Session::EnableMtp(const std::string& drafts_path, std::string* error_msg) 
         *error_msg = "MTP q8 blocked SWA layer has no KV stride";
       return false;
     }
-    const std::size_t rows =
-        static_cast<std::size_t>(model_->options_.max_context) * dim;
+    const std::uint32_t mirror_slots =
+        (static_cast<std::uint32_t>(swa_l) < impl_->kv_slots.size() &&
+         impl_->kv_slots[static_cast<std::uint32_t>(swa_l)] > 0)
+            ? impl_->kv_slots[static_cast<std::uint32_t>(swa_l)]
+            : model_->options_.max_context;
+    const std::size_t rows = static_cast<std::size_t>(mirror_slots) * dim;
     std::string alloc_error;
     impl_->mtp_blk_k = impl_->buffers.Alloc<__half>(rows, &alloc_error);
     impl_->mtp_blk_v = impl_->buffers.Alloc<__half>(rows, &alloc_error);
@@ -3774,6 +4006,14 @@ bool GemmaMtpDraftBackend::ProposeDrafts(std::int32_t cur, std::uint32_t n_draft
     swa_k = session.impl_->mtp_blk_k;
     swa_v = session.impl_->mtp_blk_v;
     swa_stride = session.impl_->mtp_blk_dim;
+  }
+  const std::uint32_t swa_origin =
+      session.impl_->kv_bk[swa_u] != nullptr
+          ? session.impl_->mtp_blk_origin
+          : KvOriginOf(*session.impl_, swa_u);
+  if (swa_origin > 0) {
+    swa_k -= static_cast<std::size_t>(swa_origin) * swa_stride;
+    swa_v -= static_cast<std::size_t>(swa_origin) * swa_stride;
   }
 
   if (times != nullptr) {
