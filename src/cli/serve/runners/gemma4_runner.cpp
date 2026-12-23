@@ -952,7 +952,12 @@ public:
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
       const ChatRequest&) const override {
-    return TextGenerationBackend::InitialOutputState::kContent;
+    // The prompt ends at the model turn open (plus a closed empty thought
+    // on 12B/26B when thinking is off), but the model may still emit its
+    // own <|channel>thought block first. kAuto lets the dialect filter
+    // strip that envelope in both buffered and streaming paths instead of
+    // leaking it into content (observed after tool results).
+    return TextGenerationBackend::InitialOutputState::kAuto;
   }
 
   [[nodiscard]] std::string Decode(

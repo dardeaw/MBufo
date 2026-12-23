@@ -220,6 +220,23 @@ __global__ void StdScaleKernel(float* __restrict__ x, const float* __restrict__ 
   }
 }
 
+__global__ void ClampKernel(float* __restrict__ x, std::size_t total, float lo,
+                            float hi) {
+  for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += gridDim.x * blockDim.x) {
+    x[i] = fminf(fmaxf(x[i], lo), hi);
+  }
+}
+
+__global__ void CopyClampKernel(float* __restrict__ dst,
+                                const float* __restrict__ src, std::size_t total,
+                                float lo, float hi) {
+  for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += gridDim.x * blockDim.x) {
+    dst[i] = fminf(fmaxf(src[i], lo), hi);
+  }
+}
+
 __global__ void AddInPlaceKernel(float* __restrict__ dst, const float* __restrict__ src,
                                  std::size_t total) {
   for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
@@ -423,12 +440,21 @@ struct Gemma4Vision::Impl {
   float* sig_std_bias{nullptr};
   float* sig_std_scale{nullptr};
   __half* sig_mm_proj{nullptr};   // [hidden][1152]
+  // Gemma4ClippableLinear ranges (llama.cpp clamp_info_map): present on
+  // E2B/E4B tower weights, absent (identity) on 26B.
+  struct ClampInfo {
+    bool has_in{false}, has_out{false};
+    float in_min{-3.4028235e38F}, in_max{3.4028235e38F};
+    float out_min{-3.4028235e38F}, out_max{3.4028235e38F};
+  };
   struct SigLayer {
     float *ln1{nullptr}, *ln2{nullptr}, *attn_post{nullptr}, *ffn_post{nullptr};
     float *q_norm{nullptr}, *k_norm{nullptr};
     __half *wq{nullptr}, *wk{nullptr}, *wv{nullptr}, *wo{nullptr};
     __half *wgate{nullptr}, *wup{nullptr}, *wdown{nullptr};
+    ClampInfo cq, ck, cv, co, cgate, cup, cdown;
   };
+  ClampInfo sig_mm_clamp;
   std::vector<SigLayer> sig_layers;
   // SigLIP scratch (F32 unless noted).
   float *s_x{nullptr}, *s_tmp{nullptr}, *s_q{nullptr}, *s_k{nullptr}, *s_v{nullptr};
@@ -619,6 +645,26 @@ std::unique_ptr<Gemma4Vision> Gemma4Vision::Load(
     }
     ok &= UploadTensor<__half>(*reader, "mm.input_projection.weight", D,
                                im.sig_mm_proj, nullptr, error);
+    const auto read_clamp = [&](const std::string& wname) {
+      Impl::ClampInfo ci;
+      auto scalar = [&](const char* suffix, float& out) {
+        std::string n = wname;
+        const std::size_t at = n.rfind(".weight");
+        if (at != std::string::npos) n = n.substr(0, at);
+        n += suffix;
+        const auto* t = reader->FindTensor(n.c_str());
+        if (t == nullptr || t->type != core::GgmlType::kF32 || t->data == nullptr)
+          return false;
+        std::memcpy(&out, t->data, sizeof(float));
+        return true;
+      };
+      ci.has_in = scalar(".input_min", ci.in_min) &&
+                  scalar(".input_max", ci.in_max);
+      ci.has_out = scalar(".output_min", ci.out_min) &&
+                   scalar(".output_max", ci.out_max);
+      return ci;
+    };
+    im.sig_mm_clamp = read_clamp("mm.input_projection.weight");
     if (reader->FindTensor("v.std_bias") != nullptr)
       ok &= UploadTensor<float>(*reader, "v.std_bias", D, im.sig_std_bias,
                                 nullptr, error);
@@ -658,6 +704,13 @@ std::unique_ptr<Gemma4Vision> Gemma4Vision::Load(
                                  layer.wup, nullptr, error);
       ok &= UploadTensor<__half>(*reader, (base + "ffn_down.weight").c_str(),
                                  FF, layer.wdown, nullptr, error);
+      layer.cq = read_clamp(base + "attn_q.weight");
+      layer.ck = read_clamp(base + "attn_k.weight");
+      layer.cv = read_clamp(base + "attn_v.weight");
+      layer.co = read_clamp(base + "attn_out.weight");
+      layer.cgate = read_clamp(base + "ffn_gate.weight");
+      layer.cup = read_clamp(base + "ffn_up.weight");
+      layer.cdown = read_clamp(base + "ffn_down.weight");
       im.sig_layers.push_back(layer);
     }
     if (ok && im.sig_layers.empty()) {
@@ -751,7 +804,7 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
         return p;
       }
     };
-    DevBuf b_patch, b_x, b_tmp, b_q, b_k, b_v, b_o, b_gate, b_up, b_pool;
+    DevBuf b_patch, b_x, b_tmp, b_q, b_k, b_v, b_o, b_gate, b_up, b_pool, b_clamp;
     DevBuf b_tmp16, b_q16, b_k16, b_vt, b_scores, b_scores16, b_attnh;
     DevBuf b_posx, b_posy, b_out;
     float* s_x = static_cast<float*>(b_x.get(np * D * sizeof(float)));
@@ -763,6 +816,7 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
     float* s_gate = static_cast<float*>(b_gate.get(np * FF * sizeof(float)));
     float* s_up = static_cast<float*>(b_up.get(np * FF * sizeof(float)));
     float* s_pool = static_cast<float*>(b_pool.get(ntok * std::max<std::uint32_t>(D, HID) * sizeof(float)));
+    float* s_clamp = static_cast<float*>(b_clamp.get(np * FF * sizeof(float)));
     __half* s_tmp16 = static_cast<__half*>(b_tmp16.get(np * std::max(D, FF) * sizeof(__half)));
     __half* s_q16 = static_cast<__half*>(b_q16.get(np * D * sizeof(__half)));
     __half* s_k16 = static_cast<__half*>(b_k16.get(np * D * sizeof(__half)));
@@ -778,7 +832,7 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
         s_pool == nullptr || s_tmp16 == nullptr || s_q16 == nullptr ||
         s_k16 == nullptr || s_vt == nullptr || s_scores == nullptr ||
         s_scores16 == nullptr || s_attnh == nullptr || pos_x == nullptr ||
-        pos_y == nullptr || s_out == nullptr) {
+        pos_y == nullptr || s_out == nullptr || s_clamp == nullptr) {
       if (error) *error = "gemma4 siglip scratch alloc failed";
       return out;
     }
@@ -825,15 +879,33 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
       if (error) *error = what;
       return out;
     };
+    // build_mm with Gemma4ClippableLinear ranges: clamp F32 input copy,
+    // GEMM, clamp F32 output. x_f32 is [n][k] row-major.
+    const auto gemm_clamped = [&](const Impl::ClampInfo& ci, const __half* w,
+                                  const float* x_f32, float* y, std::uint32_t n,
+                                  std::uint32_t m, std::uint32_t k) -> bool {
+      const float* src = x_f32;
+      if (ci.has_in) {
+        hipLaunchKernelGGL(CopyClampKernel, dim3(512), dim3(256), 0, stream,
+                           s_clamp, x_f32, static_cast<std::size_t>(n) * k,
+                           ci.in_min, ci.in_max);
+        src = s_clamp;
+      }
+      kernels::F32ToF16(src, s_tmp16, static_cast<std::size_t>(n) * k, stream);
+      if (kernels::F16GemmStatus(w, s_tmp16, y, n, m, k, stream) !=
+          HIPBLAS_STATUS_SUCCESS)
+        return false;
+      if (ci.has_out)
+        hipLaunchKernelGGL(ClampKernel, dim3(512), dim3(256), 0, stream, y,
+                           static_cast<std::size_t>(n) * m, ci.out_min,
+                           ci.out_max);
+      return true;
+    };
     for (const auto& layer : im.sig_layers) {
       kernels::RmsNorm(s_x, layer.ln1, s_tmp, n32, D, im.sig_eps, stream);
-      kernels::F32ToF16(s_tmp, s_tmp16, np * D, stream);
-      if (kernels::F16GemmStatus(layer.wq, s_tmp16, s_q, n32, D, D, stream) !=
-              HIPBLAS_STATUS_SUCCESS ||
-          kernels::F16GemmStatus(layer.wk, s_tmp16, s_k, n32, D, D, stream) !=
-              HIPBLAS_STATUS_SUCCESS ||
-          kernels::F16GemmStatus(layer.wv, s_tmp16, s_v, n32, D, D, stream) !=
-              HIPBLAS_STATUS_SUCCESS)
+      if (!gemm_clamped(layer.cq, layer.wq, s_tmp, s_q, n32, D, D) ||
+          !gemm_clamped(layer.ck, layer.wk, s_tmp, s_k, n32, D, D) ||
+          !gemm_clamped(layer.cv, layer.wv, s_tmp, s_v, n32, D, D))
         return fail("gemma4 siglip QKV GEMM failed");
       kernels::RmsNorm(s_q, layer.q_norm, s_q, n32 * HDS, HD, im.sig_eps, stream);
       kernels::RmsNorm(s_k, layer.k_norm, s_k, n32 * HDS, HD, im.sig_eps, stream);
@@ -883,25 +955,18 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
         hipLaunchKernelGGL((TransposeBackKernel<72>), dim3(n32 * HDS),
                            dim3(72), 0, stream, s_attnh, s_o, HDS);
       }
-      kernels::F32ToF16(s_o, s_tmp16, np * D, stream);
-      if (kernels::F16GemmStatus(layer.wo, s_tmp16, s_tmp, n32, D, D, stream) !=
-          HIPBLAS_STATUS_SUCCESS)
+      if (!gemm_clamped(layer.co, layer.wo, s_o, s_tmp, n32, D, D))
         return fail("gemma4 siglip attn out GEMM failed");
       kernels::RmsNorm(s_tmp, layer.attn_post, s_tmp, n32, D, im.sig_eps, stream);
       hipLaunchKernelGGL(AddInPlaceKernel, dim3(512), dim3(256), 0, stream,
                          s_x, s_tmp, np * D);
       kernels::RmsNorm(s_x, layer.ln2, s_tmp, n32, D, im.sig_eps, stream);
-      kernels::F32ToF16(s_tmp, s_tmp16, np * D, stream);
-      if (kernels::F16GemmStatus(layer.wgate, s_tmp16, s_gate, n32, FF, D,
-                                 stream) != HIPBLAS_STATUS_SUCCESS ||
-          kernels::F16GemmStatus(layer.wup, s_tmp16, s_up, n32, FF, D,
-                                 stream) != HIPBLAS_STATUS_SUCCESS)
+      if (!gemm_clamped(layer.cgate, layer.wgate, s_tmp, s_gate, n32, FF, D) ||
+          !gemm_clamped(layer.cup, layer.wup, s_tmp, s_up, n32, FF, D))
         return fail("gemma4 siglip FFN GEMM failed");
       hipLaunchKernelGGL(GeluQuickMulKernel, dim3(512), dim3(256), 0, stream,
                          s_gate, s_up, np * FF);
-      kernels::F32ToF16(s_gate, s_tmp16, np * FF, stream);
-      if (kernels::F16GemmStatus(layer.wdown, s_tmp16, s_tmp, n32, D, FF,
-                                 stream) != HIPBLAS_STATUS_SUCCESS)
+      if (!gemm_clamped(layer.cdown, layer.wdown, s_gate, s_tmp, n32, D, FF))
         return fail("gemma4 siglip down GEMM failed");
       kernels::RmsNorm(s_tmp, layer.ffn_post, s_tmp, n32, D, im.sig_eps, stream);
       hipLaunchKernelGGL(AddInPlaceKernel, dim3(512), dim3(256), 0, stream,
@@ -916,10 +981,8 @@ EncodedVision Gemma4Vision::Encode(const core::Image& image,
                          ntok * D);
     kernels::RmsNorm(s_pool, im.ones, s_pool,
                      static_cast<std::uint32_t>(ntok), D, im.sig_eps, stream);
-    kernels::F32ToF16(s_pool, s_tmp16, ntok * D, stream);
-    if (kernels::F16GemmStatus(im.sig_mm_proj, s_tmp16, s_out,
-                               static_cast<std::uint32_t>(ntok), HID, D,
-                               stream) != HIPBLAS_STATUS_SUCCESS)
+    if (!gemm_clamped(im.sig_mm_clamp, im.sig_mm_proj, s_pool, s_out,
+                      static_cast<std::uint32_t>(ntok), HID, D))
       return fail("gemma4 siglip projection GEMM failed");
     if (hipStreamSynchronize(stream) != hipSuccess)
       return fail("gemma4 siglip encode sync failed");

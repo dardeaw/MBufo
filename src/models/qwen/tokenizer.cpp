@@ -1112,16 +1112,35 @@ std::string QwenTokenizer::DecodeTokenCopy(TokenId token_id) const {
     return id_to_token_[token_id];
   }
   if (pre_tokenizer_ == PreTokenizer::kGemma4) {
-    // Raw sentencepiece entry: the leading U+2581 word marker becomes a
-    // space (detokenize contract), interior markers stay (they encode
-    // intra-word underscores), and the GPT-2 byte map does not apply.
+    // SentencePiece detokenize (llama.cpp llama_unescape_whitespace):
+    // EVERY U+2581 in the piece becomes a space. Replacing only the
+    // leading marker leaked literal ▁ characters whenever the model
+    // emitted multi-marker pieces (e.g. "▁▁Add" after a list number).
+    // Byte-fallback pieces <0xXX> decode to the raw byte (llama BYTE
+    // attr), not the literal angle-bracket text.
     const std::string& token = id_to_token_[token_id];
-    if (token.size() >= 3 && static_cast<unsigned char>(token[0]) == 0xE2 &&
-        static_cast<unsigned char>(token[1]) == 0x96 &&
-        static_cast<unsigned char>(token[2]) == 0x81) {
-      return std::string(" ") + token.substr(3);
+    if (token.size() == 6 && token.starts_with("<0x") && token.ends_with('>')) {
+      const int high = HexCharToInt(token[3]);
+      const int low = HexCharToInt(token[4]);
+      if (high >= 0 && low >= 0) {
+        return std::string(
+            1, static_cast<char>(static_cast<std::uint8_t>((high << 4) | low)));
+      }
     }
-    return token;
+    std::string out;
+    out.reserve(token.size());
+    for (std::size_t i = 0; i < token.size();) {
+      if (token.size() - i >= 3 &&
+          static_cast<unsigned char>(token[i]) == 0xE2 &&
+          static_cast<unsigned char>(token[i + 1]) == 0x96 &&
+          static_cast<unsigned char>(token[i + 2]) == 0x81) {
+        out.push_back(' ');
+        i += 3;
+      } else {
+        out.push_back(token[i++]);
+      }
+    }
+    return out;
   }
   const std::string& token = id_to_token_[token_id];
   if (token.size() == 6 && token.starts_with("<0x") && token.ends_with('>')) {
