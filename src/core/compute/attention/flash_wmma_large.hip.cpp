@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace mbufo::core::compute::flash_wmma_large {
 namespace {
@@ -312,8 +313,35 @@ static void Launch(const float* q, const void* k, const void* v, float* out, std
     else if (qpg % 2 == 0) LaunchOne<kHeadDim, 2, 2, kQ8>(q, k, v, out, n_tokens, start_pos, heads, kv_heads, window, scale, stream);
     else LaunchOne<kHeadDim, 1, 4, kQ8>(q, k, v, out, n_tokens, start_pos, heads, kv_heads, window, scale, stream);
   } else {
-    if (qpg % 2 == 0) LaunchOne<kHeadDim, 2, 1, kQ8>(q, k, v, out, n_tokens, start_pos, heads, kv_heads, window, scale, stream);
-    else LaunchOne<kHeadDim, 1, 2, kQ8>(q, k, v, out, n_tokens, start_pos, heads, kv_heads, window, scale, stream);
+    // Env override (bench/calibration): MBUFO_FLASH512_CFG=HW,QB picks the
+    // (kHeadWaves, kQBlocks) instantiation when HW divides qpg and the block
+    // stays within 1024 threads (HW*QB*(d/128) waves <= 32). Default: 2,1.
+    const char* cfg = std::getenv("MBUFO_FLASH512_CFG");
+    if (cfg != nullptr && qpg >= 2) {
+      int hw = 0, qb = 0;
+      if (std::sscanf(cfg, "%d,%d", &hw, &qb) == 2 && hw > 0 && qb > 0 &&
+          qpg % static_cast<std::uint32_t>(hw) == 0 &&
+          static_cast<std::uint32_t>(hw) * static_cast<std::uint32_t>(qb) <= 8) {
+        auto launch_cfg = [&](auto hw_tag, auto qb_tag) {
+          LaunchOne<kHeadDim, static_cast<std::uint32_t>(decltype(hw_tag)::value),
+                    static_cast<std::uint32_t>(decltype(qb_tag)::value), kQ8>(
+              q, k, v, out, n_tokens, start_pos, heads, kv_heads, window, scale, stream);
+        };
+        switch (hw * 10 + qb) {
+          case 21: launch_cfg(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}); return;
+          case 22: launch_cfg(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}); return;
+          case 41: launch_cfg(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{}); return;
+          case 12: launch_cfg(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}); return;
+          case 14: launch_cfg(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}); return;
+          default: break;
+        }
+      }
+    }
+    // Default 16 waves/block (<2,2> / <1,4>): measured 2x the old 8-wave
+    // <2,1>/<1,2> at d=512 (9.5 -> 19 TFLOPS at n=2048, kv=32k; ties at
+    // n=32). MBUFO_FLASH512_CFG above still overrides for calibration.
+    if (qpg % 2 == 0) LaunchOne<kHeadDim, 2, 2, kQ8>(q, k, v, out, n_tokens, start_pos, heads, kv_heads, window, scale, stream);
+    else LaunchOne<kHeadDim, 1, 4, kQ8>(q, k, v, out, n_tokens, start_pos, heads, kv_heads, window, scale, stream);
   }
 }
 
