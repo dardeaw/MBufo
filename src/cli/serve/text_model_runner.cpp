@@ -1163,6 +1163,8 @@ struct TextRunnerPool::Request::Impl {
       }
       snapshot_bytes = lease.component() ? lease.CaptureBytes()
                                          : runner->SnapshotPayloadBytes(*state);
+      if (getenv("MBUFO_SNAPSHOT_DEBUG") != nullptr)
+        std::fprintf(stderr, "[snapdbg] startprompt ok tokens=%zu bytes=%zu\n", snapshot_tokens.size(), snapshot_bytes);
     } catch (...) {
       lease.SkipSnapshot(SnapshotEventReason::kCaptureFailure, 0,
                          snapshot_tokens.size());
@@ -1343,6 +1345,9 @@ struct TextRunnerPool::Request::Impl {
           !capabilities.fork)
         return;
       const auto& state = dynamic_cast<const TextRunnerState&>(lease.state());
+      if (getenv("MBUFO_SNAPSHOT_DEBUG") != nullptr)
+        std::fprintf(stderr, "[snapdbg] boundary-check pos=%zu checkpoint=%zu overlap=%d\n",
+                     position, runner->CheckpointPosition(state), (int)overlap_snapshots);
       if (runner->CheckpointPosition(state) != position)
         return;
       const auto prefix =
@@ -1355,9 +1360,20 @@ struct TextRunnerPool::Request::Impl {
       // payloads they throttle prefill and, with the retained snapshots,
       // can swap-thrash the host (measured: 64K-speculative prefill >>10x
       // the plain time). Skip intermediate captures beyond a sane size;
-      // continuation/final captures still run.
-      if (purpose != SnapshotPurpose::kRetry &&
-          bytes > (std::size_t{256} << 20))
+      // continuation/final captures still run. The ceiling scales with the
+      // configured snapshot budget (31 GiB here -> ~2 GiB) for the same
+      // reason as StartPromptSnapshot: a fixed 256 MiB cap silently
+      // disables every intermediate checkpoint of large-KV models (a
+      // 12B Gemma4 q8 snapshot is already ~300 MiB at 2048 tokens), which
+      // in turn disables prompt reuse entirely whenever the full-prompt
+      // capture is grid-refused (4-bit KV) or otherwise unavailable.
+      const std::size_t boundary_cap =
+          std::max<std::size_t>(std::size_t{256} << 20,
+                                lease.snapshot_capacity_bytes() / 16);
+      if (getenv("MBUFO_SNAPSHOT_DEBUG") != nullptr)
+        std::fprintf(stderr, "[snapdbg] boundary-bytes pos=%zu bytes=%zu purpose=%d cap=%zu\n",
+                     position, bytes, (int)purpose, boundary_cap);
+      if (purpose != SnapshotPurpose::kRetry && bytes > boundary_cap)
         return;
       // Intermediate copies must not displace the frontier this request
       // branched from, including its stable image/reasoning fallback.
@@ -1369,6 +1385,9 @@ struct TextRunnerPool::Request::Impl {
       if (shared && disk_store && !disk_store->Touch(*runner, prefix, identity))
         persistence =
             disk_store->ReserveCapture(*runner, position, bytes, identity);
+      if (getenv("MBUFO_SNAPSHOT_DEBUG") != nullptr)
+        std::fprintf(stderr, "[snapdbg] boundary-enter pos=%zu bytes=%zu reserved=%d persist=%d hist=%d\n",
+                     position, bytes, (int)reserved, (int)(persistence!=nullptr), (int)history);
       if (!reserved && !persistence)
         return;
       std::shared_ptr<const TextRunnerSnapshot> snapshot =
@@ -1391,6 +1410,9 @@ struct TextRunnerPool::Request::Impl {
     } catch (...) {
       failed = true;
     }
+    if (getenv("MBUFO_SNAPSHOT_DEBUG") != nullptr)
+      std::fprintf(stderr, "[snapdbg] boundary pos=%zu bytes=%zu reserved=%d failed=%d hist=%d shared=%d overlap=%d\n",
+                   position, bytes, (int)reserved, (int)failed, (int)history, (int)shared, (int)overlap_snapshots);
     if (reserved)
       lease.SkipSnapshot(SnapshotEventReason::kCaptureFailure, bytes, position);
     const auto elapsed = std::chrono::duration<double, std::milli>(
@@ -1755,6 +1777,9 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       }
     }
   }
+  if (getenv("MBUFO_SNAPSHOT_DEBUG") != nullptr)
+    std::fprintf(stderr, "[snapdbg] checkpoints-at-prefill n=%zu front=%zu prefill=%zu snappos=%zu\n",
+                 impl_->checkpoints.size(), impl_->checkpoints.empty()?0:impl_->checkpoints.front(), impl_->prefill_offset, snapshot_position);
   if (!in_pass && impl_->prefill_offset < snapshot_position)
     max_input_tokens =
         std::min(max_input_tokens, snapshot_position - impl_->prefill_offset);

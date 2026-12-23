@@ -4096,12 +4096,16 @@ bool Session::Impl::EnsureMtpBlockedMirror(std::uint32_t swa_layer,
     from = mtp_blk_len;
   }
   if (from < valid) {
+    // Live blocked rows sit compacted at slot 0 (slot = absolute - origin);
+    // mirror row `from` therefore reads source slot `from`, not origin+from
+    // (the latter runs past the window-sized SWA allocation once compaction
+    // has advanced origin, faulting the GPU on long prompts).
     const std::uint8_t* src_k =
         kv_bk[swa_layer] +
-        static_cast<std::size_t>(origin + from) * kv_row_bytes_k[swa_layer];
+        static_cast<std::size_t>(from) * kv_row_bytes_k[swa_layer];
     const std::uint8_t* src_v =
         kv_bv[swa_layer] +
-        static_cast<std::size_t>(origin + from) * kv_row_bytes_v[swa_layer];
+        static_cast<std::size_t>(from) * kv_row_bytes_v[swa_layer];
     namespace blocked_kv = ::mbufo::core::compute::blocked_kv;
     if (!blocked_kv::DequantizeKvRows(
             src_k, mtp_blk_k + static_cast<std::size_t>(from) * mtp_blk_dim,
