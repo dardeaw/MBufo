@@ -46,6 +46,9 @@ using ssize_t = SSIZE_T;  // MSVC headers provide no POSIX ssize_t
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
 #include "src/cli/serve/npu_sidecar_routes.hpp"
 #include "src/cli/serve/openai_chat.hpp"
+#include "src/cli/serve/chat_dialect.hpp"
+#include "src/cli/serve/chat_internal.hpp"
+#include "src/cli/serve/chat_streaming.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
@@ -1106,6 +1109,27 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   const std::string id = "cmpl-" + RandomId();
   const long long created = Now();
   const std::string model = RequestedModel(body, b);
+  // Forced reasoning split for the legacy endpoint too: the dialect
+  // envelope comes from the runner's tool format, and a prompt that ends
+  // inside a reasoning block starts the filter in kReasoning. Reasoning
+  // text is dropped (legacy completions has no reasoning field); markup
+  // must never leak into `text`.
+  const auto comp_format = generation->ToolFormat();
+  const auto comp_markers = chat_internal::ToolMarkers(comp_format);
+  const IChatDialect& comp_dialect = DialectForMarkers(comp_markers);
+  const auto comp_env = comp_dialect.GetReasoningEnvelope();
+  bool comp_prompt_inside = false;
+  if (!comp_env.opener.empty()) {
+    const auto last_open = prompt.rfind(std::string(comp_env.opener));
+    const auto last_close = prompt.rfind(std::string(comp_env.closer));
+    comp_prompt_inside =
+        last_open != std::string::npos &&
+        (last_close == std::string::npos || last_open > last_close);
+  }
+  const auto comp_initial =
+      comp_prompt_inside
+          ? TextGenerationBackend::InitialOutputState::kReasoning
+          : TextGenerationBackend::InitialOutputState::kAuto;
   if (stream) {
     auto stream_log = std::make_shared<HttpResponse::StreamLog>();
     return {
@@ -1117,7 +1141,7 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     {"X-Accel-Buffering", "no"}},
         .streaming_body =
             [generation = std::move(generation), id, created, model,
-             include_usage, return_progress,
+             comp_env, comp_initial, include_usage, return_progress,
              want_logprobs = sampling_config.logprobs.has_value(),
              stream_log](const HttpResponse::BodyWriter& writer) {
               bool started = return_progress;
@@ -1171,21 +1195,43 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                     };
               }
               try {
+                std::optional<json::Value> pending_lp;
+                chat_internal::StreamingTextFilter comp_filter(
+                    comp_initial,
+                    [&](std::string_view piece, bool is_reasoning) {
+                      if (is_reasoning) return true;  // dropped: legacy API
+                      const json::Value* lp =
+                          pending_lp ? &*pending_lp : nullptr;
+                      const bool ok = write_chunk(piece, {}, nullptr,
+                                                  nullptr, nullptr, lp);
+                      pending_lp.reset();
+                      return ok;
+                    },
+                    false, false, false, {}, {}, {}, comp_env.opener,
+                    comp_env.closer);
                 TextGenerationBackend::FunctionTokenSink token_sink(
                     [&](const TokenPiece& piece) {
                       const auto text = decoder.Push(piece.text, false);
                       if (want_logprobs && piece.logprobs) {
                         DecodedLogprobs one = *piece.logprobs;
                         const std::span<const DecodedLogprobs> span(&one, 1);
-                        auto lp = CompletionLogprobs(span, streamed_offset);
+                        pending_lp =
+                            CompletionLogprobs(span, streamed_offset);
                         streamed_offset += UnicodeLength(
                             one.entries.at(0).token);
-                        connected = write_chunk(text, {}, nullptr, nullptr,
-                                                nullptr, &lp);
+                        if (comp_env.opener.empty()) {
+                          connected = write_chunk(text, {}, nullptr, nullptr,
+                                                  nullptr, &*pending_lp);
+                          pending_lp.reset();
+                          return connected;
+                        }
+                        return comp_filter.Push(text);
+                      }
+                      if (comp_env.opener.empty()) {
+                        connected = write_chunk(text, {});
                         return connected;
                       }
-                      connected = write_chunk(text, {});
-                      return connected;
+                      return comp_filter.Push(text);
                     });
                 const auto result = generation->Wait(
                     &token_sink, on_progress,
@@ -1199,7 +1245,13 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                 RecordServerMetrics(result);
                 if (!connected || result.cancelled)
                   return;
-                const auto trailing = decoder.Push({}, true);
+                std::string trailing = decoder.Push({}, true);
+                if (!comp_env.opener.empty()) {
+                  if (!trailing.empty() && !comp_filter.Push(trailing))
+                    return;
+                  if (!comp_filter.Finish(false)) return;
+                  trailing.clear();
+                }
                 const auto timings = GenerationTimings(result);
                 if (!write_chunk(
                         trailing,
@@ -1261,7 +1313,15 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   resp["model"] = model;
   json::Value choices = json::Value::array();
   json::Value c = json::Value::object();
-  c["text"] = core::Utf8Decoder{}.Push(res.text, true);
+  {
+    std::string completion_text = core::Utf8Decoder{}.Push(res.text, true);
+    if (!comp_env.opener.empty()) {
+      auto parts = comp_dialect.SplitReasoning(completion_text,
+                                               comp_prompt_inside, {});
+      if (parts.found) completion_text = std::move(parts.content);
+    }
+    c["text"] = std::move(completion_text);
+  }
   c["index"] = 0;
   c["logprobs"] = sampling_config.logprobs
                       ? CompletionLogprobs(res.logprobs)
