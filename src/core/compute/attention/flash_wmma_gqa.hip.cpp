@@ -56,6 +56,8 @@ bool FlashWmmaPrefill(const float* q, const __half* k_cache, const __half* v_cac
   {
     // Split-KV path for long contexts with a small plain grid (see
     // flash_wmma_splitk). Falls through to the plain kernel on refusal.
+    // Four query blocks per block (n >= 1024) already fill the GPU: there the
+    // partials and the merge only add work, most of all on windowed layers.
     const std::uint32_t qpg = heads / kv_heads;
     const std::uint32_t qb = n_tokens >= 1024 ? 4u : 2u;
     const std::uint32_t groups = qpg % 4 == 0 ? heads / 4 : heads / 2;
@@ -65,7 +67,7 @@ bool FlashWmmaPrefill(const float* q, const __half* k_cache, const __half* v_cac
     const char* env = std::getenv("MBUFO_FLASH_SPLITKV");
     const bool enabled = env == nullptr || env[0] != '0';
     std::uint32_t splits = 1;
-    if (enabled && kv_len >= 16384 && units > 0 && units < 320) {
+    if (enabled && qb == 2u && kv_len >= 16384 && units > 0 && units < 320) {
       splits = std::min(16u, (320u + units - 1) / units);
       const std::size_t per_split =
           static_cast<std::size_t>(n_tokens) * heads * (head_dim + 2u) * sizeof(float);
