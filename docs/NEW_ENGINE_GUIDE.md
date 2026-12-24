@@ -259,7 +259,10 @@ Features that are not interfaces (still need a row): MoE geometry and routed GEM
 | `IChatDialect` | `src/cli/serve/chat_dialect.hpp` | Chat template dialect per model family. |
 | `IPrefillLayerOp` | `src/core/compute/npu/npu_prefill_layer.hpp` | NPU prefill layer op. |
 | `IDecodeLayerOp` | `src/core/compute/npu/npu_decode_layer.hpp` | NPU decode layer op. |
-| `INpuServable` | `src/core/compute/npu/npu_servable.hpp` | NPU-served model. |
+| `INpuServable` | `src/core/compute/npu/npu_servable.hpp` | In-process NPU model. `Open`, `Warm` and `Close` are pure virtual and `Load` always warms up: a servable whose warm-up fails is closed again and never reports Ready. |
+| `WarmInstance` | `src/cli/serve/npu_vision_service.cpp` | Exhaustive switch over the vision/OCR model kinds: a new kind does not compile until it defines its warm-up, which runs before the model is listed as loaded. |
+| `DitPipeline` | `src/cli/serve/dit_pipeline.hpp` | Base of every DiT image engine. The whole flow (prompt cache, text-encoder memory, noise, steps, cancellation, scratch release, VAE, RGBA, timing) is `final`; an engine implements only the pure virtual model stages. Improvements to the flow belong here so that every engine gets them. |
+| `AsrPipeline` | `src/cli/serve/asr_pipeline.hpp` | Base of every in-process NPU speech recogniser: audio decoding, chunk loop, live text, cancellation and joining are shared, model stages are pure virtual. Qwen3-ASR variants derive from `QwenAsrPipeline` and add only their thinker. |
 | `ImageBackend::Warmup` | `src/cli/serve/image_backend.hpp` | Pure virtual. Prepares the weights of every stage; `ImageService` runs it at creation and `/ready` answers 503 until it returns. A load that only maps files is not a load. |
 | `WarmupRequestFor` | `src/cli/serve/npu_sidecar_proxy.cpp` | Exhaustive switch over `SidecarLaunchSpec::Kind`: a new kind does not compile until it defines its warm-up. `/admin` shows `PREPARING`, `READY` or `WARM-UP FAILED` from the result. |
 

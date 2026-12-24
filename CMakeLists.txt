@@ -703,8 +703,10 @@ endif()
 add_library(mbufo_http STATIC
   src/cli/serve/image_api.cpp
   src/cli/serve/image_backend.cpp
+  src/cli/serve/dit_pipeline.cpp
   src/cli/serve/npu_sidecar_proxy.cpp
   src/cli/serve/audio_asr_api.cpp
+  src/cli/serve/asr_pipeline.cpp
   src/cli/serve/asr_service.cpp
   src/cli/serve/audio_tts_api.cpp
   src/cli/serve/tts_service.cpp
@@ -757,7 +759,7 @@ if (WIN32)
   target_link_libraries(mbufo_http PRIVATE bcrypt)  # BCryptGenRandom (component cache nonce)
 endif()
 if(TARGET mbufo_npu)
-  target_sources(mbufo_http PRIVATE src/cli/serve/d3_service.cpp src/cli/serve/whisper_runner.cpp src/cli/serve/qwen_asr_npu_runner.cpp src/cli/serve/qwen_asr_npu_resident_runner.cpp src/cli/serve/qwen_tts_npu_runner.cpp src/cli/serve/npu_image_backend.cpp src/cli/serve/npu_vision_service.cpp)
+  target_sources(mbufo_http PRIVATE src/cli/serve/d3_service.cpp src/cli/serve/qwen_asr_pipeline.cpp src/cli/serve/whisper_runner.cpp src/cli/serve/qwen_asr_npu_runner.cpp src/cli/serve/qwen_asr_npu_resident_runner.cpp src/cli/serve/qwen_tts_npu_runner.cpp src/cli/serve/npu_image_backend.cpp src/cli/serve/npu_vision_service.cpp)
   target_compile_definitions(mbufo_http PUBLIC MBUFO_HAVE_D3_NPU=1)
 else()
   # NPU-off builds still call GlobalNpuVisionService() unguarded from
@@ -1363,6 +1365,20 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   target_link_libraries(image_warmup_test PRIVATE mbufo_http)
   add_test(NAME image_warmup_test COMMAND image_warmup_test)
   set_tests_properties(image_warmup_test PROPERTIES LABELS "cpu;server;http;npu" TIMEOUT 30)
+
+  add_executable(dit_pipeline_test
+    tests/cli/dit_pipeline_test.cpp
+    src/cli/serve/dit_pipeline.cpp)
+  target_link_libraries(dit_pipeline_test PRIVATE mbufo_core)
+  add_test(NAME dit_pipeline_test COMMAND dit_pipeline_test)
+  set_tests_properties(dit_pipeline_test PROPERTIES LABELS "cpu;server" TIMEOUT 30)
+
+  add_executable(asr_pipeline_test
+    tests/cli/asr_pipeline_test.cpp
+    src/cli/serve/asr_pipeline.cpp)
+  target_link_libraries(asr_pipeline_test PRIVATE mbufo_qwen3_asr)
+  add_test(NAME asr_pipeline_test COMMAND asr_pipeline_test)
+  set_tests_properties(asr_pipeline_test PROPERTIES LABELS "cpu;server;audio" TIMEOUT 30)
 
   add_executable(npu_sidecar_proxy_test
     tests/cli/npu_sidecar_proxy_test.cpp
