@@ -324,6 +324,9 @@
     "/v1/chat/completions",
     "/v1/messages"
    ],
+   "mmproj": {
+    "file": "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf"
+   },
    "status": "production",
    "default_subdir": "gemma-4-26b",
    "certified_quants": [
@@ -381,6 +384,10 @@
     "/v1/chat/completions",
     "/v1/messages"
    ],
+   "mmproj": {
+    "file": "mmproj-F16.gguf"
+   },
+   "audio": true,
    "status": "production",
    "default_subdir": "gemma-4-e4b",
    "certified_quants": [
@@ -438,6 +445,10 @@
     "/v1/chat/completions",
     "/v1/messages"
    ],
+   "mmproj": {
+    "file": "mmproj-F16.gguf"
+   },
+   "audio": true,
    "status": "production",
    "default_subdir": "gemma-4-e2b",
    "certified_quants": [
@@ -486,7 +497,9 @@
     "gpu_hip"
    ],
    "recommended_backend": "gpu_hip",
-   "speculative": [],
+   "speculative": [
+    "mtp"
+   ],
    "kv_cache": [
     "q8",
     "f16"
@@ -495,6 +508,10 @@
     "/v1/chat/completions",
     "/v1/messages"
    ],
+   "mmproj": {
+    "file": "mmproj-F16.gguf"
+   },
+   "audio": true,
    "status": "production",
    "default_subdir": "gemma-4-12b",
    "certified_quants": [
