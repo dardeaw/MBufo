@@ -163,9 +163,11 @@ bool SendChunk(net::Socket fd, std::string_view data,
 }
 
 bool IsPeerDisconnected(net::Socket fd) noexcept {
+  // Errors and hang-ups are always reported in revents. Asking for them in
+  // events makes WSAPoll fail, so no disconnect was ever seen on Windows.
   pollfd descriptor{
       .fd = fd,
-      .events = POLLIN | POLLERR | POLLHUP,
+      .events = POLLIN,
       .revents = 0,
   };
 #ifdef POLLRDHUP
