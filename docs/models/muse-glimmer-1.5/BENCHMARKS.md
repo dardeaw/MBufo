@@ -2,7 +2,8 @@
 
 AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-24
 with the standard harness (`tools/bench/v2fast_bench.py`) on
-commit `8991ae11`. Weights: `UD-Q4_K_XL` +
+commit `8991ae11`; prefill up to 32K and all decode rows on 2026-12-25 with the
+draft primed on the matrix cores. Weights: `UD-Q4_K_XL` +
 `draft/dflash-Q4_K_M` sidecar (DFlash2 on), `--kv-quant f16`,
 `-c 262144`, `--sessions 1`, thinking off where the model admits it.
 
@@ -30,11 +31,11 @@ Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
 
 | Target | Actual tokens | Prefill | Wall |
 | --- | ---: | ---: | ---: |
-| 2048 | 1,802 | 547 tok/s | 3.3 s |
-| 4096 | 3,854 | 558 tok/s | 7.0 s |
-| 8192 | 7,838 | 562 tok/s | 13.8 s |
-| 16384 | 17,214 | 556 tok/s | 30.8 s |
-| 32768 | 31,727 | 553 tok/s | 57.3 s |
+| 2048 | 1,727 | 550 tok/s (median of 3) | 3.2 s |
+| 4096 | 4,114 | 564 tok/s | 7.3 s |
+| 8192 | 7,825 | 565 tok/s | 13.7 s |
+| 16384 | 16,450 | 560 tok/s | 29.2 s |
+| 32768 | 25,315 | 551 tok/s (median of 5) | 45.9 s |
 | 65536 | 67,378 | 512 tok/s | 131.3 s |
 | 131072 | 123,342 | 459 tok/s | 268.4 s |
 | 250000 | 261,426 | 361 tok/s | 723.3 s |
@@ -58,17 +59,16 @@ it in both harnesses.
 
 ## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
-Server-side `completion_tokens_per_second`, DFlash2 on, measured after sampled
-requests started to speculate (before, both temp 0.4 rows ran plain at 12.5 and
-12.6 tok/s):
+Server-side `completion_tokens_per_second`, DFlash2 on, the model's official
+sampling (temp 1.0, top-p 0.95, top-k 64):
 
-| Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
-| --- | ---: | ---: | ---: | --- |
-| prose | 0.4 | 256 | 20.3 tok/s | 154 / 1,466 |
-| fibonacci | 0.4 | 256 | 47.6 tok/s | 214 / 600 |
-| json | 0 | 128 | 71.1 tok/s | 113 / 202 |
-| greedy code | 0 | 128 | 54.5 tok/s | 107 / 274 |
-| repetitive | 0 | 195 | 59.8 tok/s | 167 / 420 |
+| Scenario | Tokens | Decode | Draft accepted / proposed |
+| --- | ---: | ---: | --- |
+| prose | 256 | 18.6 tok/s | 131 / 1,803 |
+| fibonacci | 256 | 68.2 tok/s | 222 / 469 |
+| json | 66 | 54.6 tok/s | 56 / 165 |
+| code | 128 | 33.3 tok/s | 92 / 519 |
+| repetitive | 256 | 42.3 tok/s | 200 / 816 |
 
 ## Verification suite
 

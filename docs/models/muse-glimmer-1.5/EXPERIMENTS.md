@@ -14,3 +14,5 @@ Prefill and decode work on `UD-Q4_K_XL`, gfx1151. Speeds are in
 | 128x128 and 128x256 GEMM tiles, K-step 64, at least 2 blocks per compute unit, mid-step LDS stores | Rejected: no faster than the shared GEMM kernel. |
 | Activation narrowing fused into the GEMM's load, weight dequantization on a second stream | Rejected: no gain. |
 | hipBLASLt GEMM | Rejected: about 1%, not worth the dependency. |
+| Draft primed on the matrix cores: tiled F16 copies of the feature projection and each layer's K and V, 512 rows at a time | Retained: two alternating rounds on one machine, 523 to 534 tok/s at 2,003 tokens, 551 to 569 at 8,003, level at 24K; decode text and draft counts identical. Costs about 0.5 GB. |
+| Prompt features kept on the GPU and primed without per-chunk waits | Rejected: 515-544 against 516-551 tok/s at 2K. The GPU was idle for only 17 of 3,670 ms. |

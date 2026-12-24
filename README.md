@@ -69,15 +69,15 @@ Models are split by execution backend (**GPU** and **NPU**) and category, ordere
 
 Benchmark overview and per-model cards: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-All models measured 2026-12-22 through the HTTP server with speculative decoding on and F16 KV, one session, context 262,144 (`tools/bench/v2fast_bench.py`); Muse Glimmer 1.5 and Inkling-2-Mini re-measured 2026-12-24 on commit `8991ae11`.
+All models measured 2026-12-22 through the HTTP server with speculative decoding on and F16 KV, one session, context 262,144 (`tools/bench/v2fast_bench.py`); Inkling-2-Mini re-measured 2026-12-24 on commit `8991ae11`, Muse Glimmer 1.5 on 2026-12-25 (64K and up on 2026-12-24).
 
 ### Prefill (tok/s, higher is better)
 
 | Context Size | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M |
 |---:|---:|---:|---:|---:|---:|
-| **2K** | 3000 | 2040 | 547 | 1416 | 1974 |
-| **8K** | 3082 | 1982 | 562 | 1651 | 1759 |
-| **32K** | 2969 | 2012 | 553 | 1620 | 1702 |
+| **2K** | 3000 | 2040 | 550 | 1416 | 1974 |
+| **8K** | 3082 | 1982 | 565 | 1651 | 1759 |
+| **32K** | 2969 | 2012 | 551 | 1620 | 1702 |
 | **64K** | 2870 | 2147 | 512 | 1579 | 1547 |
 | **128K** | 2730 | 2079 | 459 | 1523 | 1288 |
 | **250K** | 2524 | 1957 | 361 | 1461 | 1001 |
@@ -86,13 +86,15 @@ All models measured 2026-12-22 through the HTTP server with speculative decoding
 
 | Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M |
 |---|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 77.0 | 48.8 | 20.3 | 43.2 | 33.8 |
-| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 47.6 | 53.8 | 33.8 |
-| JSON constraints (temp 0) | 80.5 | 79.1 | 71.1 | 57.4 | 36.6 |
-| Greedy code /128 (temp 0) | 133.0 | 70.9 | 54.5 | 68.2 | 33.2 |
-| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 59.8 | 82.6 | 36.9 |
+| Prose generation (temp 0.4) | 77.0 | 48.8 | 18.6 | 43.2 | 33.8 |
+| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 68.2 | 53.8 | 33.8 |
+| JSON constraints (temp 0) | 80.5 | 79.1 | 54.6 | 57.4 | 36.6 |
+| Greedy code /128 (temp 0) | 133.0 | 70.9 | 33.3 | 68.2 | 33.2 |
+| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 42.3 | 82.6 | 36.9 |
 
 Inkling thinking is always on, so its decode rates include reasoning tokens.
+Muse Glimmer decodes with its official sampling (temp 1.0) in every row, not the
+temperature in the first column.
 
 ### Recommended Configurations
 
