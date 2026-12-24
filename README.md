@@ -198,7 +198,7 @@ Same weights, greedy decoding, no speculative decoding, ~2K-token prefill/decode
 | --- | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2999 / 1064 | **+182%** | 61.0 / 41.0 | +49% |
 | **Qwen4-35B-A3B** (UD-Q4_K_M) | 3054 / 1088 | **+181%** | 61.1 / 40.6 | +51% |
-| **Muse Glimmer 1.5 30B** (UD-Q4_K_XL) | 516 / 398 | **+30%** | 27.8 / 29.4 | -4% |
+| **Muse Glimmer 1.5 30B** (UD-Q4_K_XL) | 575 / 398 | **+44%** | 11.6 / 13.2 | -12% |
 | **Laguna-S-2.1** (Q4_K_M) | 652 / 497 | **+31%** | 26.6 / 26.6 | 0% |
 | **Laguna-XS-2.1** (Q4_K_M) | 1586 / 930 | **+71%** | 60.4 / 61.8 | -2% |
 | **DeepSeek V4 Flash** (IQ2_XXS mix) | 432 / 63 | **+586%** | 15.8 / 14.2 | +12% |
