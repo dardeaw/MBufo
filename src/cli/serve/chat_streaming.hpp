@@ -207,7 +207,7 @@ public:
         pending_.erase(0, pending_.size() - content.size());
         trim_reasoning_separator_ = false;
       }
-      if (watch_envelope_ && !raw_content_) {
+      if (watch_envelope_) {
         // Mid-turn Gemma thought channels: swallow opener/closer control
         // tokens, route enclosed text to reasoning. Accept the alt
         // opener spelling "<|channel|>thought" as the same opener.
