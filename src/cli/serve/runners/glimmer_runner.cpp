@@ -436,12 +436,22 @@ public:
     }
   }
   /// Primes the draft with the captured features of the whole prompt; the draft
-  /// then follows the verified commits.
+  /// then follows the verified commits. A prompt prefilled in several steps
+  /// calls this after each one: rows the draft already holds are kept and only
+  /// the new ones are fused.
   [[nodiscard]] bool PrimeDraft(std::span<const TextRunnerToken> prompt) {
     prime_pending_ = false;
     prime_ids_.clear();
     if (draft_ == nullptr || feats_gap_ || feats_.size() != prompt.size() * feat_width_)
       return false;
+    std::size_t held = 0;
+    if (spec_primed_ && !spec_pending_ && !committed_.empty() &&
+        committed_.size() < prompt.size() &&
+        std::ranges::equal(committed_, prompt.first(committed_.size()),
+                           [](std::int32_t have, TextRunnerToken want) {
+                             return have == static_cast<std::int32_t>(want);
+                           }))
+      held = committed_.size();
     std::vector<tokenization::TokenId> ids;
     ids.reserve(prompt.size());
     committed_.clear();
@@ -456,6 +466,15 @@ public:
     ctx.hidden_size = static_cast<std::uint32_t>(feat_width_);
     ctx.first_token = ids.back();
     spec_pending_ = false;
+    if (held != 0) {
+      speculative::DraftTargetContext added = ctx;
+      added.prompt_tokens = ctx.prompt_tokens.subspan(held);
+      added.prompt_hidden_states =
+          ctx.prompt_hidden_states.subspan(held * feat_width_);
+      // Refused when the draft does not end exactly at `held`: prime it whole.
+      if (draft_->AppendTargetContext(added, static_cast<std::uint32_t>(held)))
+        return true;
+    }
     spec_primed_ = draft_->PrimeTargetContext(ctx);
     // The prompt features stay (host memory) so the prompt cache can snapshot them with the KV: a restored
     // prefix must be able to prime the draft again without recomputing the prompt.
@@ -847,6 +866,16 @@ public:
         // plain batched decode (taps off); re-arm them for this prompt.
         if (!glimmer.session().EnableDraftTaps(tap_ids, &error))
           throw std::runtime_error("Glimmer draft taps failed: " + error);
+        // Sync keeps the rows this session shares with its previous prompt,
+        // but their draft features are gone: the draft would stay unprimed
+        // for the whole request, and for every checkpoint taken from it.
+        // A short shared prefix (usually just BOS) is cheaper to recompute.
+        constexpr std::size_t kRecomputeShared = 256;
+        const auto synced = glimmer.session().SyncedTokens();
+        const auto shared =
+            std::ranges::mismatch(synced, prefix).in1 - synced.begin();
+        if (static_cast<std::size_t>(shared) <= kRecomputeShared)
+          glimmer.session().TruncateTo(0);
       }
       GlimmerSession::TapSink sink;
       sink.layers.assign(tap_ids.begin(), tap_ids.end());
