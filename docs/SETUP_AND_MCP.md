@@ -134,6 +134,8 @@ MBufo exposes its non-chat "organ" models (Image Generation, TTS, ASR, Vision, O
 
 ### 3.2 Running the MCP Server Process
 
+The server lives in [`tools/mbufo-mcp`](../tools/mbufo-mcp/README.md). Create its environment once: `python -m venv .venv`, then install `requirements.txt` with that interpreter (`.venv/bin/python`, or `.venv\Scripts\python.exe` on Windows).
+
 - **Streamable HTTP service (`:8742/mcp`, recommended for remote/local agents)**:
   ```sh
   /path/to/mbufo-mcp/.venv/bin/python /path/to/mbufo-mcp/run_server.py --http --host 0.0.0.0 --port 8742

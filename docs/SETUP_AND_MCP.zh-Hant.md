@@ -134,6 +134,8 @@ MBufo 透過 `mbufo-mcp` 將非大腦的「器官模型」（生圖、TTS、ASR�
 
 ### 3.2 啟動 MCP Server 行程
 
+Server 原始碼在 [`tools/mbufo-mcp`](../tools/mbufo-mcp/README.md)。首次使用先執行 `python -m venv .venv`，再用該環境的直譯器安裝 `requirements.txt`（Linux 為 `.venv/bin/python`，Windows 為 `.venv\Scripts\python.exe`）。
+
 - **Streamable HTTP 模式（`:8742/mcp`，推薦遠端與多用戶端共用）**：
   ```sh
   /path/to/mbufo-mcp/.venv/bin/python /path/to/mbufo-mcp/run_server.py --http --host 0.0.0.0 --port 8742

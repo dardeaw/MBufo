@@ -1,0 +1,210 @@
+{
+  "capabilities": {
+    "image_generation": [
+      {
+        "key": "size",
+        "label": "Resolution (Size)",
+        "kind": "enum",
+        "default": "1024x1024",
+        "help": "Default WIDTHxHEIGHT when caller omits size ('auto' = backend default 1024x1024)",
+        "enum": [
+          "auto",
+          "512x512",
+          "768x768",
+          "1024x1024",
+          "1024x768",
+          "768x1024"
+        ]
+      },
+      {
+        "key": "steps",
+        "label": "Steps",
+        "kind": "int",
+        "default": 9,
+        "help": "Fewer = faster; FLUX default 4, Z-Image default 9, GPU DiT default 40",
+        "min": 2,
+        "max": 100
+      },
+      {
+        "key": "guidance_scale",
+        "label": "Guidance Scale",
+        "kind": "float",
+        "default": 0.0,
+        "help": "FLUX default 1.0; Z-Image default 0.0 (ignored by distilled Z-Image)",
+        "min": 0.0,
+        "max": 30.0
+      },
+      {
+        "key": "negative_prompt",
+        "label": "Negative Prompt",
+        "kind": "str",
+        "default": "",
+        "help": "Comma-separated elements to avoid"
+      },
+      {
+        "key": "quality",
+        "label": "Quality",
+        "kind": "enum",
+        "default": "auto",
+        "help": "auto = card steps, high = 40 steps",
+        "enum": [
+          "auto",
+          "standard",
+          "high"
+        ]
+      },
+      {
+        "key": "seed",
+        "label": "Seed",
+        "kind": "int",
+        "default": -1,
+        "help": "-1 = random seed on backend; >= 0 = fixed reproducible seed",
+        "min": -1
+      }
+    ],
+    "tts": [
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "str",
+        "default": "english",
+        "help": ""
+      },
+      {
+        "key": "seed",
+        "label": "Seed",
+        "kind": "int",
+        "default": 42,
+        "help": "",
+        "min": 0
+      },
+      {
+        "key": "max_new_tokens",
+        "label": "Max New Tokens",
+        "kind": "int",
+        "default": 3000,
+        "help": "",
+        "min": 1,
+        "max": 8192
+      },
+      {
+        "key": "temperature",
+        "label": "Temperature",
+        "kind": "float",
+        "default": 0.9,
+        "help": "",
+        "min": 0.0,
+        "max": 2.0
+      },
+      {
+        "key": "top_p",
+        "label": "Top-P",
+        "kind": "float",
+        "default": 1.0,
+        "help": "",
+        "min": 0.0,
+        "max": 1.0
+      },
+      {
+        "key": "top_k",
+        "label": "Top-K",
+        "kind": "int",
+        "default": 50,
+        "help": "",
+        "min": 0
+      },
+      {
+        "key": "repetition_penalty",
+        "label": "Repetition Penalty",
+        "kind": "float",
+        "default": 1.05,
+        "help": "",
+        "min": 0.1,
+        "max": 10.0
+      },
+      {
+        "key": "greedy",
+        "label": "Greedy Decoding",
+        "kind": "bool",
+        "default": false,
+        "help": "Deterministic decoding (disables sampling)"
+      }
+    ],
+    "asr": [
+      {
+        "key": "language",
+        "label": "Language (blank = auto)",
+        "kind": "str",
+        "default": "",
+        "help": ""
+      },
+      {
+        "key": "response_format",
+        "label": "Response Format",
+        "kind": "enum",
+        "default": "json",
+        "help": "",
+        "enum": [
+          "json",
+          "text",
+          "verbose_json"
+        ]
+      },
+      {
+        "key": "max_tokens",
+        "label": "Max Tokens",
+        "kind": "int",
+        "default": 256,
+        "help": "",
+        "min": 1,
+        "max": 512
+      }
+    ],
+    "vision": [
+      {
+        "key": "max_tokens",
+        "label": "Max Tokens",
+        "kind": "int",
+        "default": 512,
+        "help": "Default max tokens when caller omits max_tokens",
+        "min": 1,
+        "max": 1536
+      }
+    ],
+    "ocr": [],
+    "decide": [],
+    "embedding": [],
+    "reranker": []
+  },
+  "card_default_rules": {
+    "image_generation": {
+      "rules": [
+        {
+          "match": "flux",
+          "defaults": {
+            "steps": 4,
+            "guidance_scale": 1.0
+          }
+        },
+        {
+          "match": "z-image",
+          "defaults": {
+            "steps": 9,
+            "guidance_scale": 0.0
+          }
+        },
+        {
+          "match": "moss-image",
+          "defaults": {
+            "steps": 12,
+            "guidance_scale": 3.0
+          }
+        }
+      ],
+      "fallback": {
+        "steps": 40,
+        "guidance_scale": 1.0
+      }
+    }
+  }
+}
