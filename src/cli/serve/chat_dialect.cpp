@@ -324,7 +324,57 @@ MBUFO_DIALECT_REASONING(JsonDialect, kThinkEnvelope)  // Laguna (its only kJson 
 MBUFO_DIALECT_REASONING(LlamaDialect, kNoEnvelope)
 MBUFO_DIALECT_REASONING(QwenDialect, kThinkEnvelope)
 MBUFO_DIALECT_REASONING(DeepSeekDialect, kThinkEnvelope)
-MBUFO_DIALECT_REASONING(GemmaDialect, kGemmaThoughtEnvelope)
+ReasoningEnvelope GemmaDialect::GetReasoningEnvelope() const noexcept {
+  return kGemmaThoughtEnvelope;
+}
+ReasoningParts GemmaDialect::SplitReasoning(
+    std::string_view text, bool initial_inside,
+    std::span<const std::string_view> tool_markers) const {
+  auto out = SplitWithEnvelope(text, initial_inside, tool_markers,
+                               kGemmaThoughtEnvelope);
+  // Subsequent thought pairs (and stray closers, and the alt opener
+  // spelling "<|channel|>thought") must never surface as prose: strip
+  // them from content and keep the enclosed text with the reasoning.
+  // Channel markers are control tokens; legitimate Gemma content never
+  // contains them.
+  std::string content =
+      (out.found || out.unterminated) ? out.content : std::string(text);
+  std::string extra;
+  constexpr std::string_view kAltOpen = "<|channel|>thought";
+  const auto& env = kGemmaThoughtEnvelope;
+  while (true) {
+    const std::size_t open_pos =
+        std::min(content.find(env.opener), content.find(kAltOpen));
+    const std::size_t close_pos = content.find(env.closer);
+    if (close_pos != std::string::npos &&
+        (open_pos == std::string::npos || close_pos < open_pos)) {
+      content.erase(close_pos, env.closer.size());
+      continue;
+    }
+    if (open_pos == std::string::npos) break;
+    const std::size_t oplen =
+        (std::string_view(content).substr(open_pos).starts_with(kAltOpen) &&
+         !std::string_view(content).substr(open_pos).starts_with(env.opener))
+            ? kAltOpen.size()
+            : env.opener.size();
+    const std::size_t end = content.find(env.closer, open_pos + oplen);
+    if (end == std::string::npos) {
+      extra += content.substr(open_pos + oplen);
+      content.erase(open_pos);
+      break;
+    }
+    extra += content.substr(open_pos + oplen, end - (open_pos + oplen));
+    content.erase(open_pos, end + env.closer.size() - open_pos);
+  }
+  out.content = content;
+  const std::string_view extra_trim = TrimLocal(extra);
+  if (!extra_trim.empty()) {
+    out.found = true;
+    if (!out.reasoning.empty()) out.reasoning += "\n";
+    out.reasoning += std::string(extra_trim);
+  }
+  return out;
+}
 MBUFO_DIALECT_REASONING(MistralDialect, kThinkEnvelope)  // NemoChonk budget tags are <think>
 MBUFO_DIALECT_REASONING(AtemDialect, kThinkEnvelope)  // Glimmer 1.5 translates output to <think>
 MBUFO_DIALECT_REASONING(InklingDialect, kInklingEnvelope)

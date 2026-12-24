@@ -45,6 +45,20 @@ public:
                TextGenerationBackend::InitialOutputState::kContent) {
       state_ = State::kContent;
     }
+    // Harmony (GPT-OSS) is the only dialect whose envelope opener carries
+    // <|message|>. Gemma's thought opener is <|channel>thought (no pipe
+    // before '>'), but a stream that happens to start with the token
+    // text "<|channel|>" must never latch the Harmony parser: it would
+    // hold the whole response waiting for a <|message|> that never
+    // comes, then dump raw control markup as content. Gate on dialect.
+    harmony_dialect_ =
+        reasoning_open_.find("<|message|>") != std::string_view::npos;
+    // Gemma channel envelopes can re-open mid-turn (after tool results
+    // in plain streams, or in degenerate open/close loops). Watch for
+    // them in kContent too (see Push) so control tokens never surface
+    // as prose.
+    watch_envelope_ = !harmony_dialect_ &&
+                      reasoning_open_.find("channel") != std::string_view::npos;
   }
 
   bool Push(std::string_view bytes, bool final = false) {
@@ -59,8 +73,24 @@ public:
     if (is_inkling_stream()) {
       return PushInkling(final);
     }
-    if (raw_.starts_with("<|channel|>"))
-      harmony_stream_ = true;
+    // Harmony latch by SHAPE, not dialect: GPT-OSS headers look like
+    // <|channel|>analysis<|message|>, while Gemma thought channels are
+    // <|channel>thought...<channel|> (alt spelling <|channel|>thought
+    // also occurs). DialectForMarkers cannot distinguish Harmony from
+    // Json (identical tool markers), so the <|message|> tag before any
+    // <channel|> closer is the only reliable signal. While a header may
+    // still be forming (short raw prefix, neither tag seen yet), hold
+    // the verdict instead of latching or leaking.
+    if (raw_.starts_with("<|channel|>")) {
+      const auto msg_pos = raw_.find("<|message|>");
+      const auto close_pos = raw_.find("<channel|>");
+      if (msg_pos != std::string::npos &&
+          (close_pos == std::string::npos || msg_pos < close_pos))
+        harmony_stream_ = true;
+      else if (!final && msg_pos == std::string::npos &&
+               close_pos == std::string::npos && raw_.size() < 64)
+        return true;
+    }
     if (harmony_stream_)
       return PushHarmony(final);
     // A bare "<" (or "<|ch...") may still turn into a Harmony channel opener:
@@ -177,6 +207,50 @@ public:
         pending_.erase(0, pending_.size() - content.size());
         trim_reasoning_separator_ = false;
       }
+      if (watch_envelope_ && !raw_content_) {
+        // Mid-turn Gemma thought channels: swallow opener/closer control
+        // tokens, route enclosed text to reasoning. Accept the alt
+        // opener spelling "<|channel|>thought" as the same opener.
+        constexpr std::string_view kAltOpen = "<|channel|>thought";
+        while (true) {
+          // A stray <|tool_response> control token (model hallucinating
+          // tool markup when no tools are declared) is dropped like a
+          // stray closer; it is never legitimate prose.
+          const std::size_t toolresp_pos = pending_.find("<|tool_response>");
+          if (toolresp_pos != std::string::npos) {
+            if (toolresp_pos > 0 &&
+                !Emit(pending_.substr(0, toolresp_pos), false))
+              return false;
+            pending_.erase(0, toolresp_pos + 17);  // strlen("<|tool_response>")
+            continue;
+          }
+          const std::size_t open_pos =
+              std::min(pending_.find(reasoning_open_), pending_.find(kAltOpen));
+          const std::size_t close_pos = pending_.find(reasoning_close_);
+          if (close_pos != std::string_view::npos &&
+              (open_pos == std::string_view::npos || close_pos < open_pos)) {
+            if (close_pos > 0 &&
+                !Emit(pending_.substr(0, close_pos), false))
+              return false;
+            pending_.erase(0, close_pos + reasoning_close_.size());
+            continue;
+          }
+          if (open_pos != std::string_view::npos) {
+            if (open_pos > 0 && !Emit(pending_.substr(0, open_pos), false))
+              return false;
+            const std::size_t oplen =
+                (pending_.substr(open_pos).starts_with(kAltOpen) &&
+                 !pending_.substr(open_pos).starts_with(reasoning_open_))
+                    ? kAltOpen.size()
+                    : reasoning_open_.size();
+            pending_.erase(0, open_pos + oplen);
+            state_ = State::kThinking;
+            reasoning_start_ = false;
+            return Push("", final);
+          }
+          break;
+        }
+      }
       if (raw_content_) {
         return StructuredContent();
       }
@@ -200,7 +274,7 @@ public:
         return true;
       }
 
-      const std::size_t held =
+      std::size_t held =
           recognize_tools_
               ? std::min(std::max(HeldMarkerPrefix(raw_, raw_.size(), markers_,
                                                    quotes_),
@@ -208,6 +282,25 @@ public:
                                               closers_, quotes_, tools_)),
                          pending_.size())
               : 0;
+      if (watch_envelope_) {
+        // Hold back a trailing partial opener/closer so a marker split
+        // across pieces is never emitted as content.
+        constexpr std::string_view kAltOpen = "<|channel|>thought";
+        for (const std::string_view pat :
+             {std::string_view(reasoning_open_), std::string_view(kAltOpen),
+              std::string_view(reasoning_close_),
+              std::string_view("<|tool_response>")}) {
+          for (std::size_t len =
+                   std::min(pending_.size(), pat.size() > 0 ? pat.size() - 1 : 0);
+               len > 0; --len) {
+            if (pat.starts_with(pending_.substr(pending_.size() - len))) {
+              held = std::max(held, len);
+              break;
+            }
+          }
+        }
+        held = std::min(held, pending_.size());
+      }
       const std::size_t ready = pending_.size() - held;
       if (ready > 0 && !Emit(pending_.substr(0, ready), false)) {
         return false;
@@ -277,6 +370,8 @@ public:
 
 private:
   bool harmony_stream_{false};
+  bool harmony_dialect_{false};
+  bool watch_envelope_{false};
   enum class HarmonyChan { kNone, kAnalysis, kCommentary, kFinal };
   HarmonyChan harmony_chan_{HarmonyChan::kNone};
   bool harmony_in_body_{false};
