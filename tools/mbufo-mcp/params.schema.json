@@ -21,7 +21,7 @@
         "label": "Steps",
         "kind": "int",
         "default": 9,
-        "help": "Fewer = faster; FLUX default 4, Z-Image default 5 (NPU) or 9 (GPU), MOSS default 12, GPU DiT default 40",
+        "help": "Fewer = faster; FLUX default 4, Z-Image default 5 (NPU) or 9 (GPU), MOSS default 9, GPU DiT default 40",
         "min": 2,
         "max": 100
       },
@@ -203,7 +203,7 @@
         {
           "match": "moss-image",
           "defaults": {
-            "steps": 12,
+            "steps": 9,
             "guidance_scale": 3.0
           }
         }

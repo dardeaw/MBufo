@@ -483,12 +483,13 @@ class MossNpuBackend final : public ImageBackend {
   }
 
   const char* name() const noexcept override { return "npu"; }
-  // Operator-chosen default: 12 steps. Ladder test at 512px (same
+  // Operator-chosen default: 9 steps. Ladder test at 512px (same
   // prompt/seed, 50..2 steps): 12 and 10 steps are visually lossless
   // vs the 50-step reference (sharpness stats within ~10%), 8 steps
   // is still acceptable with mild softening, <=6 degrades visibly.
+  // A second ladder (two prompts, 12..8 steps) found 9 on par with 12.
   // Upstream pipeline default is 50; callers can pass steps explicitly.
-  int default_steps() const noexcept override { return 12; }
+  int default_steps() const noexcept override { return 9; }
   int default_side() const noexcept override { return 512; }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {

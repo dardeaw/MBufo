@@ -37,6 +37,10 @@ The packed text encoder stays in memory between prompts only while the host
 has room for it and the DiT; otherwise each new prompt streams it from disk
 (about 32 s here).
 
+The default is 9 steps since 2026-12-25. With two prompts and one seed, 9 steps looked
+on par with 12 (small details such as sign colors differ); an earlier ladder found mild
+softening at 8 and visible degradation at 6 and below.
+
 ## Correctness
 
 FLM v1.0.16 comparison: **N/A**. See [QUALITY.md](QUALITY.md) for TE layerwise cosine (`≥ 0.9993` for L0–30, final `0.946`), DiT block cosine (`1.0` for blocks 0–40, `0.9994` for block 41), step-0 velocity cosine (`0.9994`), and visual 512×512 verification.

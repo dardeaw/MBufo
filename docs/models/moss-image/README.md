@@ -25,7 +25,7 @@ Generate synchronously (OpenAI Images format):
 curl --fail-with-body http://127.0.0.1:8080/v1/images/generations \
   -H 'Content-Type: application/json' \
   -d '{"model":"MOSS-Image-SFT","prompt":"a red fox in a snowy forest at dawn",
-       "size":"1024x1024","steps":12,"seed":42}' > response.json
+       "size":"1024x1024","steps":9,"seed":42}' > response.json
 jq -r '.data[0].b64_json' response.json | base64 --decode > output.png
 ```
 
@@ -45,7 +45,7 @@ curl --fail-with-body -X DELETE http://127.0.0.1:8080/v1/images/jobs/img_xxx
 | Setting | Behavior |
 | --- | --- |
 | `size` | Must be a multiple of 16 per side; default 512² (`--default-size` changes it). |
-| `steps` | Default 12 (the reference pipeline uses 50); range 2–100 via `steps`/`num_inference_steps`. |
+| `steps` | Default 9 (the reference pipeline uses 50); range 2–100 via `steps`/`num_inference_steps`. |
 | `seed` | Seeded replay within the same build/quant mode. |
 | `model` | Must match `--served-model-name` (family-name matching like the sync API). |
 

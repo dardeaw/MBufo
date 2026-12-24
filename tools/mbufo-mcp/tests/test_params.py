@@ -37,7 +37,7 @@ def test_resolve_defaults_and_overrides():
     assert eff_f["steps"] == 4 and eff_f["guidance_scale"] == 1.0 and eff_f["size"] == "auto"
 
     eff_m, _ = resolve_params("image_generation", None, model_id="moss-image-sft-npu")
-    assert eff_m["steps"] == 12 and eff_m["guidance_scale"] == 3.0
+    assert eff_m["steps"] == 9 and eff_m["guidance_scale"] == 3.0
 
     eff_g, _ = resolve_params("image_generation", None, model_id="qwen-image-2.1")
     assert eff_g["steps"] == 40 and eff_g["guidance_scale"] == 1.0
