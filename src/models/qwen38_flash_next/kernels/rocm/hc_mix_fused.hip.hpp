@@ -718,11 +718,10 @@ template<int kTokens, std::uint32_t kHidden, std::uint32_t kRank>
 inline void LaunchHcMixQ8Fused(const HcFusedMix& mix, HcFusedState* state,
                                std::uint32_t n_tokens, hipStream_t stream) {
   if (n_tokens == kTokens) {
-    // A block per down tile and mix unit, so every unit can load its
-    // weights early; the first blocks take the combine rows before units.
-    hipLaunchKernelGGL((HcMixQ8FusedKernel<kTokens, kHidden, kRank>),
-                       dim3(kRank / kFusedWaves + kHidden / 32), dim3(kThreads),
-                       0, stream, mix, state);
+    // One block per compute unit: the blocks take items from counters, and
+    // more of them only compete for the same SIMDs and caches.
+    hipLaunchKernelGGL((HcMixQ8FusedKernel<kTokens, kHidden, kRank>), dim3(40),
+                       dim3(kThreads), 0, stream, mix, state);
   } else if constexpr (kTokens < static_cast<int>(kFusedMaxTokens)) {
     LaunchHcMixQ8Fused<kTokens + 1, kHidden, kRank>(mix, state, n_tokens,
                                                     stream);

@@ -18,6 +18,12 @@ llama.cpp `4066b9d40`, F16 KV, median of 3, 128 greedy tokens) read:
 | ~32K | 2,981 | 851 | 61.6 | 34.8 |
 | ~62K | 2,900 | 691 | 60.3 | 30.9 |
 
+Re-measured 2026-12-25 at 2,033 prompt tokens (HTTP, blocked-Q8 KV, no drafts,
+two interleaved runs of three requests each): 3,067 tok/s prefill and 63.5 tok/s
+decode, against 3,038 and 62.8 before the 40-block hyper-connection kernel.
+`mbufo bench` `tg256`, three interleaved rounds: `UD-Q4_K_M` 67.3 -> 68.1,
+`Q8_0` 61.1 -> 61.8 tok/s.
+
 With the Q8_0 MTP sidecar the same protocol read MBufo 2,771-3,044 tok/s
 prefill and 81-157 tok/s decode against llama.cpp 631-1,025 tok/s and
 36-62 tok/s. Artifacts: `artifacts/pp-tg-{mbufo,llama}-{ar,mtp}.json`

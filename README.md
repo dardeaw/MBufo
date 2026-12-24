@@ -197,7 +197,7 @@ Same weights, greedy decoding, no speculative decoding unless a row says so, ~2K
 | Model (weights) | Prefill tok/s: MBufo / llama.cpp | Delta | Decode tok/s: MBufo / llama.cpp | Delta |
 | --- | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2999 / 1064 | **+182%** | 61.0 / 41.0 | +49% |
-| **Qwen4-35B-A3B** (UD-Q4_K_M) | 3054 / 1088 | **+181%** | 61.1 / 40.6 | +51% |
+| **Qwen4-35B-A3B** (UD-Q4_K_M) | 3067 / 1088 | **+182%** | 63.5 / 40.6 | +56% |
 | **Muse Glimmer 1.5 30B** (UD-Q4_K_XL, DFlash2 on both) | 534 / 398 | **+34%** | 34.7 / 29.4 | **+18%** |
 | **Laguna-S-2.1** (Q4_K_M) | 652 / 497 | **+31%** | 26.6 / 26.6 | 0% |
 | **Laguna-XS-2.1** (Q4_K_M) | 1586 / 930 | **+71%** | 60.4 / 61.8 | -2% |
