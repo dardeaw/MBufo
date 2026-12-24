@@ -15,8 +15,6 @@
 #include <cstdlib>
 #include <string>
 
-#include "src/core/compute/npu/npu_host_threads.hpp"
-
 namespace mbufo::core::npu {
 
 using SgemmFn = void (*)(int, int, int, int, int, int, float, const float*, int,
@@ -53,7 +51,7 @@ inline SgemmFn HostSgemmFn() {
       return SgemmFn{nullptr};
     using SetT = void (*)(int);
     if (auto st = reinterpret_cast<SetT>(DlSymLib(h, "openblas_set_num_threads")))
-      st(HostThreads());  // SMT siblings only add contention to a GEMM
+      st(16);  // all SMT threads: 8 made the image VAE 25% slower on 8C/16T
     return reinterpret_cast<SgemmFn>(DlSymLib(h, "cblas_sgemm"));
   }();
   return fn;

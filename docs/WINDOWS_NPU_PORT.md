@@ -228,8 +228,8 @@ a leak. HRX itself holds nothing at shutdown (a tracker on every owning BO showe
 host sgemm path and kept until the DLL unloads; OpenBLAS exports no way to free
 them. They are bounded (threads x 128 MiB), do not grow across cycles and are
 almost all paged out (the whole process has a ~50 MB working set 10 s after eject).
-Since 2026-12-24 OpenBLAS uses one thread per physical core (`HostThreads()`),
-which halves them on this machine. Ejecting a sidecar model (ASR/TTS/Whisper) is unaffected because it
+Lowering the thread count would shrink them but slows host sgemm (the FLUX.2 VAE
+took 9.1 s with 8 threads and 6.9 s with 16), so it was left alone. Ejecting a sidecar model (ASR/TTS/Whisper) is unaffected because it
 stops its process.
 
 Known limitation (2026-12-20): on the `windows-npu` build, GGUF loads through

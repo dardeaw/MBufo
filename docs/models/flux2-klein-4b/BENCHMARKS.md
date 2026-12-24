@@ -43,3 +43,17 @@ Speed on Linux has not been re-measured with these changes.
 | Windows 1T vs 8T output determinism (`seed=42`) | **Identical response size** (`resp_bytes = 541,139`) |
 | `.55` & Windows end-to-end PNG generation | PASS |
 | Faster DiT vs v1.4.0, two fixed-seed images | Same scene and text; not byte-identical (PSNR 28.4 / 31.8 dB, measured before pipelining was enabled) |
+
+## Text encoder in Q4 (tried 2026-12-24, not adopted)
+
+Windows 22 GB host, 512x512, 4 steps, seed 42. The Qwen3-4B text encoder stays Q8.
+
+| | Q8 (default) | Q4 |
+| --- | ---: | ---: |
+| Prompt encoding, weights already packed (one run) | 3.44 s | 3.39 s |
+| Peak working set | 10.5 GB | 8.5 GB |
+
+Q4 saves about 2 GB and no time. Two simple prompts looked equally good, but with a
+prompt asking for "a stack of two red books" Q8 drew two books and Q4 drew one
+(one seed). Z-Image-Turbo with a Q4 encoder kept next to its DiT failed on this
+host with `0xc01e0200` at a peak of 10.9 GB, so Q4 does not avoid repacking there.
