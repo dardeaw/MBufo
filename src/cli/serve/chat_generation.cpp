@@ -2111,6 +2111,101 @@ void ParseGemmaCalls(
   }
 }
 
+// Repair path for the deterministic garble Inkling produces at low
+// thinking effort: {"name"":"shell","":"df -h"}} instead of
+// {"name":"shell","args":{"command":"df -h"}}. The string literals
+// survive in order; recover the call by taking the function name from
+// the pre-marker head text (or the first literal matching a declared
+// tool) and assigning the remaining non-empty string values, in
+// order, to the tool's required parameters.
+bool TryRepairInklingInvoke(std::string_view head, std::string_view json_text,
+                            std::span<const tokenization::ChatTool> tools,
+                            ParsedToolCall* call) {
+  std::vector<std::string> strs;
+  for (std::size_t i = 0; i < json_text.size();) {
+    if (json_text[i] != '"') {
+      ++i;
+      continue;
+    }
+    ++i;
+    std::string cur;
+    bool esc = false;
+    for (; i < json_text.size(); ++i) {
+      const char c = json_text[i];
+      if (esc) {
+        cur += (c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c);
+        esc = false;
+        continue;
+      }
+      if (c == '\\') {
+        esc = true;
+        continue;
+      }
+      if (c == '"') {
+        ++i;
+        break;
+      }
+      cur += c;
+    }
+    strs.push_back(std::move(cur));
+  }
+  const auto find_tool = [&](std::string_view name) -> const tokenization::ChatTool* {
+    for (const auto& tool : tools) {
+      if (std::string_view(tool.name) == name) return &tool;
+    }
+    return nullptr;
+  };
+  std::string name = std::string(Trim(head));
+  std::size_t idx = 0;
+  const tokenization::ChatTool* tool = name.empty() ? nullptr : find_tool(name);
+  if (tool == nullptr) {
+    for (std::size_t i = 0; i < strs.size(); ++i) {
+      if (const auto* t = find_tool(strs[i])) {
+        name = strs[i];
+        tool = t;
+        idx = i + 1;
+        break;
+      }
+    }
+    if (tool == nullptr) return false;
+  }
+  if (idx < strs.size() && strs[idx] == "name") ++idx;
+  if (idx < strs.size() && strs[idx] == name) ++idx;
+  std::vector<std::string> values;
+  for (std::size_t i = idx; i < strs.size(); ++i) {
+    if (!strs[i].empty()) values.push_back(strs[i]);
+  }
+  std::vector<std::string> params;
+  try {
+    const auto schema = json::parse(tool->parameters_json);
+    if (const auto* req = schema.find("required"); req && req->is_array()) {
+      for (const auto& v : req->items()) {
+        if (v.is_string()) params.push_back(v.get_str());
+      }
+    }
+    if (params.empty()) {
+      if (const auto* props = schema.find("properties");
+          props && props->is_object()) {
+        for (const auto& [k, v] : props->members()) params.push_back(k);
+      }
+    }
+  } catch (const std::exception&) {
+    return false;
+  }
+  if (params.empty() || values.size() != params.size()) return false;
+  call->id = RandomId("call_");
+  call->name = name;
+  call->arguments.clear();
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    tokenization::ChatMessage::ToolArgument arg;
+    arg.name = params[i];
+    arg.is_string = true;
+    arg.value = values[i];
+    call->arguments.push_back(std::move(arg));
+  }
+  return true;
+}
+
 ParsedGeneration ParseInklingGeneration(
     std::string_view raw, std::span<const tokenization::ChatTool> tools,
     ChatRequest::ToolChoice choice, bool enforce_required) {
@@ -2220,6 +2315,16 @@ ParsedGeneration ParseInklingGeneration(
           } catch (const std::exception&) {
           }
         }
+        if (!recovered) {
+          ParsedToolCall repaired;
+          if (TryRepairInklingInvoke(
+                  head, inner.substr(json_tag + kToolJsonOpen.size()), tools,
+                  &repaired)) {
+            parsed.tool_calls.push_back(std::move(repaired));
+            parsed.hide_tool_markup = true;
+            recovered = true;
+          }
+        }
       }
       if (!recovered)
         parsed.text += inner;
@@ -2256,7 +2361,15 @@ ParsedGeneration ParseInklingGeneration(
           }
         } catch (const std::exception&) {
           // Incomplete or malformed JSON during streaming; wait for
-          // </end_message>.
+          // </end_message>. At segment end (msg_end set) a strict parse
+          // failure is final: try the garbled-shape repair before
+          // dropping the call.
+          ParsedToolCall repaired;
+          if (TryRepairInklingInvoke(Trim(body.substr(0, json_tag)), json_str,
+                                     tools, &repaired)) {
+            parsed.tool_calls.push_back(std::move(repaired));
+            parsed.hide_tool_markup = true;
+          }
         }
       }
     } else if (body.starts_with(kEndSampling)) {
@@ -2974,8 +3087,17 @@ void InklingDialect::ParseCalls(
       ctx.tools.empty() ? ChatRequest::ToolChoice::kNone
                         : ChatRequest::ToolChoice::kAuto,
       false);
+  const std::size_t before = out->size();
   out->insert(out->end(), std::make_move_iterator(parsed.tool_calls.begin()),
               std::make_move_iterator(parsed.tool_calls.end()));
+  // The model also emits Qwen-style <tool_call> XML when the prompt
+  // presents tools that way (and at effort 0 under the native
+  // rendering it may emit nothing parseable). Accept the XML form as
+  // a fallback so a produced call is never dropped.
+  if (out->size() == before &&
+      text.find("<tool_call>") != std::string_view::npos) {
+    QwenDialectInstance().ParseCalls(text, ctx, out, nullptr);
+  }
 }
 
 bool InklingDialect::ParseSpecialGeneration(
@@ -2989,6 +3111,15 @@ bool InklingDialect::ParseSpecialGeneration(
                       : ChatRequest::ToolChoice::kAuto)
           : ChatRequest::ToolChoice::kNone,
       enforce_required);
+  if (out->tool_calls.empty() &&
+      raw.find("<tool_call>") != std::string_view::npos) {
+    chat_internal::ParsedGeneration qwen;
+    if (QwenDialectInstance().ParseSpecialGeneration(
+            raw, tools, recognize_tools, required, enforce_required, &qwen) &&
+        !qwen.tool_calls.empty()) {
+      *out = std::move(qwen);
+    }
+  }
   return true;
 }
 

@@ -453,13 +453,14 @@ private:
   }
 
   bool PushInkling(bool final) {
-    static constexpr std::array<std::string_view, 6> kTags = {
+    static constexpr std::array<std::string_view, 7> kTags = {
         "<|message_model|>",
         "<|end_message|>",
         "<|content_model_end_sampling|>",
         "<|content_thinking|>",
         "<|content_text|>",
         "<|content_invoke_tool_json|>",
+        "<tool_call>",
     };
     while (!pending_.empty()) {
       std::size_t best_pos = std::string::npos;
@@ -479,7 +480,7 @@ private:
                   inkling_part_ == InklingPart::kThinking)) {
           return false;
         }
-        if (best_idx == 5) {
+        if (best_idx == 5 || best_idx == 6) {
           hidden_ = pending_.substr(best_pos);
           pending_.clear();
           tool_mode_ = true;
