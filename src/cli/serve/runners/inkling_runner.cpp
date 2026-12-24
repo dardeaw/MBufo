@@ -586,12 +586,20 @@ public:
   }
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
   BuildConstraintVocabulary() const override {
-    // Structured output is not advertised for this runner: the scheduler
-    // eagerly calls PrepareConstraintVocabulary() at load time, and building
-    // the vocabulary decodes every token through Model::Decode (full
-    // tokenizer path), which stalls the load for tens of minutes. Returning
-    // null keeps the default "unsupported" contract.
-    return nullptr;
+    // Use the tokenizer's per-token copy directly (Laguna pattern), not
+    // Model::Decode(span): the span API rebuilds a vector and re-enters
+    // the full decode path per token, which is what stalled eager
+    // vocabulary preparation at load time and got this disabled. Without
+    // a vocabulary BindConstraint throws and every tool request silently
+    // degrades to unconstrained generation, under which this model
+    // narrates intent instead of invoking.
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        model_->VocabSize(),
+        [this](std::uint32_t id) {
+          return sampling::ConstraintVocabulary::Piece{
+              model_->tokenizer().DecodeTokenCopy(id),
+              model_->IsStopToken(static_cast<std::int32_t>(id))};
+        });
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return model_->VocabSize();
