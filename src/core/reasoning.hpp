@@ -59,6 +59,9 @@ struct ReasoningCapability {
   /// enabled=false is rejected instead of silently ignored, because the
   /// template would otherwise run in a degenerate state.
   bool can_disable = true;
+  /// Any way of asking for no thinking (off, "none", a zero budget or a server
+  /// default off) runs at the lowest native effort instead of being refused.
+  bool off_means_lowest_effort = false;
   /// False when the family has no effort steps: the requested effort passes
   /// through untouched and the native template default applies when unset.
   bool can_select_effort = false;
@@ -86,6 +89,7 @@ enum class ReasoningFamily : std::uint8_t {
   kQwen,
   kDeepSeek,
   kFlashNext,
+  kQwen4,
   kGptOss,
   kInkling,
   kLaguna,
@@ -137,6 +141,12 @@ inline ReasoningCapability CapabilityForFamily(ReasoningFamily family) {
       cap.native_efforts = {ReasoningEffort::kLow, ReasoningEffort::kMedium,
                             ReasoningEffort::kXHigh};
       cap.default_effort = ReasoningEffort::kXHigh;
+      return cap;
+    case ReasoningFamily::kQwen4:
+      // Same steps as the Qwen family, but the model always thinks.
+      cap = CapabilityForFamily(ReasoningFamily::kFlashNext);
+      cap.can_disable = false;
+      cap.off_means_lowest_effort = true;
       return cap;
     case ReasoningFamily::kDeepSeek:
       cap.support = ThinkingSupport::kNative;
@@ -228,6 +238,17 @@ inline bool ResolveEffectiveReasoning(const ReasoningCapability& cap,
   if (!options->budget_tokens.has_value())
     options->budget_tokens = defaults.budget_tokens;
 
+  bool raised = false;
+  if (cap.off_means_lowest_effort && !cap.native_efforts.empty() &&
+      (!options->enabled.value_or(cap.default_enabled) ||
+       options->budget_tokens == std::size_t{0})) {
+    options->enabled = true;
+    options->effort = cap.native_efforts.front();
+    if (options->budget_tokens == std::size_t{0})
+      options->budget_tokens = std::nullopt;
+    raised = true;
+  }
+
   const bool enabled = options->enabled.value_or(cap.default_enabled);
   const ReasoningEffort reported_effort =
       options->effort.value_or(cap.default_effort);
@@ -273,7 +294,7 @@ inline bool ResolveEffectiveReasoning(const ReasoningCapability& cap,
   if (options->enabled.has_value()) options->enabled = true;
 
   ReasoningEffort effort = reported_effort;
-  bool mapped = false;
+  bool mapped = raised;
   // An effort below the family's smallest native step (minimal on
   // families whose steps start at low) means no measurable thinking:
   // disable it outright where the family allows disabling, instead of
@@ -306,7 +327,7 @@ inline bool ResolveEffectiveReasoning(const ReasoningCapability& cap,
         break;
       }
     }
-    mapped = (best != effort);
+    mapped = mapped || best != effort;
     effort = best;
     options->effort = effort;
   }

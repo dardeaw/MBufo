@@ -523,7 +523,9 @@ public:
   // reasoning at a tool call; Qwen4 uses compact "</think>".
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
-    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kFlashNext);
+    return mbufo::CapabilityForFamily(IsQwen4()
+                                          ? mbufo::ReasoningFamily::kQwen4
+                                          : mbufo::ReasoningFamily::kFlashNext);
   }
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {

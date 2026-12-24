@@ -111,6 +111,7 @@ Use `--temperature 0` or request `"temperature": 0` for greedy
 output; `bench` remains greedy by default. Audio and image generation retain
 their own settings.
 Use `--think off` or request `"reasoning_effort": "none"` to disable thinking.
+Qwen4-35B always thinks: both, and a zero reasoning budget, run it at `low`.
 DeepSeek maps `minimal`/`low` to `low`, `medium`/`high`/`xhigh` to `high`,
 and `max` to `max`.
 The [functional suite](../tests/functional/README.md) with
