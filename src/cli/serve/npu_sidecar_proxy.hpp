@@ -55,7 +55,7 @@ struct SidecarProxyConfig {
 struct SidecarStartOptions {
   std::string dtype{"bf16"};
   int steps{0};
-  std::string default_size{"1024x1024"};
+  std::string default_size;  // empty = the model default
   std::string cpu_offload{"none"};
 };
 
@@ -85,6 +85,7 @@ struct SidecarLaunchSpec {
   std::string flm_model;  // e.g. "llama3.2:1b" or model subdir for image sidecars
   std::string flm_flag;   // e.g. "d3:lite" / "whisper-v3:turbo"
   int default_steps{0};
+  std::string default_size{"1024x1024"};
   [[nodiscard]] bool is_image() const noexcept {
     return kind == Kind::kPyImageSidecar || kind == Kind::kNpuImage;
   }

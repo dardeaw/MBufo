@@ -26,6 +26,23 @@ The text encoder is released before denoising on this host, so every new prompt
 costs about 19 s. Over 1536 tokens, attention uses the 4608 kernel (about 96 ms
 per call instead of 22 ms). Speed on Linux has not been re-measured.
 
+## Default steps and size (2026-12-25)
+
+The NPU defaults are `512×512` and 5 steps, with the text encoder in Q4. Same Windows
+host, `seed=42`, prompt already encoded, two prompts (portrait with a sign, night market):
+
+| Steps | Total | Against 9 steps |
+| ---: | ---: | --- |
+| 7 | 55.0 / 56.4 s | Same quality |
+| 6 | 47.9 / 52.0 s | Same quality |
+| **5** | **41.2 / 41.9 s** | **Same quality, small background details differ** |
+| 4 | 34.4 / 33.6 s | Faint grid in fine texture |
+| 3 | 27.8 / 26.8 s | Visible grid |
+| 2 | 21.0 / 20.0 s | Clearly degraded |
+
+Peak working set was 10.0 GB at `512×512`. On hosts with enough memory the encoder
+stays loaded between prompts; here it alternates with the DiT.
+
 ## Correctness
 
 | Check | Result |

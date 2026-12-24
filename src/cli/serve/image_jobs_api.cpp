@@ -153,10 +153,11 @@ HttpResponse CreateJob(const HttpRequest& request, ImageJobService& service) {
   ImageJobRequest job_request;
   job_request.model = model_value->str();
   job_request.prompt = prompt_value->str();
-  const std::string size = body.member_str("size", "1024x1024");
-  if (!ParseSize(size, &job_request.width, &job_request.height)) {
+  const std::string size = body.member_str("size", "auto");
+  if (size != "auto" &&
+      !ParseSize(size, &job_request.width, &job_request.height)) {
     return Error(400, "Bad Request",
-                 "'size' must be WIDTHxHEIGHT with positive sides",
+                 "'size' must be auto or WIDTHxHEIGHT with positive sides",
                  "invalid_size");
   }
   if (const json::Value* value = body.find("seed")) {

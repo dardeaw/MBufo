@@ -32,12 +32,21 @@ public:
   ~ImageService();
   const std::string& model_id() const { return model_id_; }
   int default_steps() const { return default_steps_; }
+  int default_width() const { return default_width_; }
+  int default_height() const { return default_height_; }
+  /// Output size for requests that omit `size` or send "auto".
+  void SetDefaultSize(int width, int height) {
+    default_width_ = width;
+    default_height_ = height;
+  }
   const char* backend_name() const { return backend_ ? backend_->name() : "gpu"; }
   Result Generate(const Request& request, const CancellationCheck& cancelled);
 
 private:
   std::string model_id_;
   int default_steps_{40};
+  int default_width_{1024};
+  int default_height_{1024};
   std::shared_ptr<ImageBackend> backend_;
   Runner runner_;
   std::unique_ptr<models::qwen_image_21::Model> model_;

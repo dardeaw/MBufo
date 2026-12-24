@@ -2098,7 +2098,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       sc_opts.dtype = body.member_str("image_dtype", "bf16");
       sc_opts.steps =
           static_cast<int>(body.member_size("image_steps", sc0->default_steps));
-      sc_opts.default_size = body.member_str("image_size", "1024x1024");
+      sc_opts.default_size =
+          body.member_str("image_size", sc0->default_size.c_str());
       sc_opts.cpu_offload = body.member_str("image_cpu_offload", "none");
 
       const std::uint64_t t_load_start = NowSteadyMs();
@@ -2653,7 +2654,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
     sc_opts.dtype = body.member_str("image_dtype", "bf16");
     sc_opts.steps =
         static_cast<int>(body.member_size("image_steps", sc0->default_steps));
-    sc_opts.default_size = body.member_str("image_size", "1024x1024");
+    sc_opts.default_size =
+        body.member_str("image_size", sc0->default_size.c_str());
     sc_opts.cpu_offload = body.member_str("image_cpu_offload", "none");
 
     std::lock_guard serialize(load_mutex_);

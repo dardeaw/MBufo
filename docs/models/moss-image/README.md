@@ -44,7 +44,7 @@ curl --fail-with-body -X DELETE http://127.0.0.1:8080/v1/images/jobs/img_xxx
 
 | Setting | Behavior |
 | --- | --- |
-| `size` | Must be a multiple of 16 per side; default 1024². |
+| `size` | Must be a multiple of 16 per side; default 512² (`--default-size` changes it). |
 | `steps` | Default 12 (the reference pipeline uses 50); range 2–100 via `steps`/`num_inference_steps`. |
 | `seed` | Seeded replay within the same build/quant mode. |
 | `model` | Must match `--served-model-name` (family-name matching like the sync API). |

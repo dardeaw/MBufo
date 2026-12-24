@@ -27,14 +27,14 @@ def _raises(fn) -> None:
 
 
 def test_resolve_defaults_and_overrides():
-    # Per-card image defaults (Z-Image = 9, FLUX = 4, GPU DiT fallback = 40)
+    # Per-card image defaults (Z-Image on the NPU = 5, FLUX = 4, GPU DiT fallback = 40)
     eff_z, using = resolve_params("image_generation", None, model_id="z-image-turbo-npu")
     assert using is True
-    assert eff_z["steps"] == 9 and eff_z["size"] == "1024x1024" and eff_z["quality"] == "auto" and eff_z["seed"] == -1
+    assert eff_z["steps"] == 5 and eff_z["size"] == "auto" and eff_z["quality"] == "auto" and eff_z["seed"] == -1
     assert eff_z["guidance_scale"] == 0.0 and eff_z["negative_prompt"] == ""
 
     eff_f, _ = resolve_params("image_generation", None, model_id="flux2-klein-4b-npu")
-    assert eff_f["steps"] == 4 and eff_f["guidance_scale"] == 1.0 and eff_f["size"] == "1024x1024"
+    assert eff_f["steps"] == 4 and eff_f["guidance_scale"] == 1.0 and eff_f["size"] == "auto"
 
     eff_m, _ = resolve_params("image_generation", None, model_id="moss-image-sft-npu")
     assert eff_m["steps"] == 12 and eff_m["guidance_scale"] == 3.0
@@ -77,7 +77,7 @@ def test_schema_export_shape():
     caps = exported["capabilities"]
     assert set(caps) == {"image_generation", "tts", "asr", "vision", "ocr", "decide", "embedding", "reranker"}
     size = next(p for p in caps["image_generation"] if p["key"] == "size")
-    assert size["kind"] == "enum" and size["default"] == "1024x1024" and "512x512" in size["enum"]
+    assert size["kind"] == "enum" and size["default"] == "auto" and "512x512" in size["enum"]
     steps = next(p for p in caps["image_generation"] if p["key"] == "steps")
     assert steps["kind"] == "int" and steps["min"] == 2 and steps["max"] == 100
     quality = next(p for p in caps["image_generation"] if p["key"] == "quality")

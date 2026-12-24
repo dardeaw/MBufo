@@ -54,19 +54,21 @@ public:
     cached_ = false;
   }
   void DitPacked() { dit_packed_ = true; }
-
 private:
   static bool Fits(std::uint64_t mib) {
     const auto mem = platform::QueryHostMemory();
     return !mem.has_value() || mem->available_bytes >= (mib << 20U);
   }
-  /// Windows lets a device map at most half of the host memory; past that,
-  /// submissions fail. 1 GiB is left for staging and attention buffers.
+  /// Windows lets a device map at most half of the host memory. Past that a
+  /// submission fails and the NPU stays unusable until the process restarts,
+  /// so this has to be decided up front. 2.5 GiB is left for staging,
+  /// attention and VAE buffers: on a 22 GB host a 2300 MiB encoder next to
+  /// the 6800 MiB Z-Image DiT failed.
   bool BothFitDevice() const {
 #if defined(_WIN32)
     const auto mem = platform::QueryHostMemory();
     return !mem.has_value() ||
-           mem->total_bytes / 2U >= ((te_mib_ + dit_mib_ + 1024U) << 20U);
+           mem->total_bytes / 2U >= ((te_mib_ + dit_mib_ + 2560U) << 20U);
 #else
     return true;
 #endif
@@ -88,18 +90,21 @@ class ZImageNpuBackend final : public ImageBackend {
     {
       TeDecodeConfig tc;
       if (!b->te_.Open(d + "/text_encoder", b->engine_.get(),
-                       NpuQuantMode::kQ8Bfp16, tc, err))
+                       NpuQuantMode::kQ4Q4nx, tc, err))
         return nullptr;
     }
     if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
     if (!b->dit_.Open(d + "/transformer", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
-    b->retention_.SetSizes(4200, 6300);
+    b->retention_.SetSizes(2300, 6800);
     if (!b->vae_.Open(d + "/vae", b->engine_.get(), err)) return nullptr;
     return b;
   }
 
   const char* name() const noexcept override { return "npu"; }
-  int default_steps() const noexcept override { return 9; }
+  // Ladder test at 512px (two prompts, same seed, 9..2 steps): 5 steps match
+  // the 9-step reference, 4 shows a faint grid, 3 and below degrade visibly.
+  int default_steps() const noexcept override { return 5; }
+  int default_side() const noexcept override { return 512; }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {
     if (!req.images.empty()) throw std::invalid_argument("Z-Image-Turbo does not support image editing");
@@ -156,8 +161,9 @@ class ZImageNpuBackend final : public ImageBackend {
     dit::DitProfReset();
     for (int i = 0; i < steps; ++i) {
       if (cancelled && cancelled()) throw std::runtime_error("image request cancelled");
-      if (!dit_.FullStep(&z, Si, cap, ids.size(), sig[std::size_t(i)], sig[std::size_t(i)] - sig[std::size_t(i) + 1],
-                         2, 30, nullptr, &err))
+      if (!dit_.FullStep(&z, Si, cap, ids.size(), sig[std::size_t(i)],
+                         sig[std::size_t(i)] - sig[std::size_t(i) + 1], 2, 30,
+                         nullptr, &err))
         Fail("DiT step " + std::to_string(i), err);
     }
     res.metrics.denoise_ms = Ms(t0);
@@ -231,12 +237,12 @@ class FluxNpuBackend final : public ImageBackend {
     {
       TeDecodeConfig tc;
       if (!b->te_.Open(d + "/text_encoder", b->engine_.get(),
-                       NpuQuantMode::kQ8Bfp16, tc, err))
+                       NpuQuantMode::kQ4Q4nx, tc, err))
         return nullptr;
     }
     if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
     if (!b->dit_.Open(d + "/transformer", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
-    b->retention_.SetSizes(4200, 4300);
+    b->retention_.SetSizes(2300, 4300);
     if (!b->vae_.Open(d + "/vae", b->engine_.get(), err)) return nullptr;
     if (b->vae_.latent_channels() != 32) { if (err) *err = "FLUX.2 VAE must have 32 latent channels"; return nullptr; }
     NpuShardReader vr;
@@ -251,6 +257,7 @@ class FluxNpuBackend final : public ImageBackend {
 
   const char* name() const noexcept override { return "npu"; }
   int default_steps() const noexcept override { return 4; }
+  int default_side() const noexcept override { return 512; }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {
     if (!req.images.empty())
@@ -347,7 +354,8 @@ class FluxNpuBackend final : public ImageBackend {
     dit::DitProfReset();
     for (int i = 0; i < steps; ++i) {
       if (cancelled && cancelled()) throw std::runtime_error("image request cancelled");
-      if (!dit_.FullStep(&z, Si, txt, kTxt, sig[std::size_t(i)], sig[std::size_t(i)] - sig[std::size_t(i) + 1], 5, 20,
+      if (!dit_.FullStep(&z, Si, txt, kTxt, sig[std::size_t(i)],
+                         sig[std::size_t(i)] - sig[std::size_t(i) + 1], 5, 20,
                          nullptr, &err))
         Fail("DiT step " + std::to_string(i), err);
     }
@@ -481,6 +489,7 @@ class MossNpuBackend final : public ImageBackend {
   // is still acceptable with mild softening, <=6 degrades visibly.
   // Upstream pipeline default is 50; callers can pass steps explicitly.
   int default_steps() const noexcept override { return 12; }
+  int default_side() const noexcept override { return 512; }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {
     if (!req.images.empty())
@@ -559,7 +568,8 @@ class MossNpuBackend final : public ImageBackend {
                          const std::vector<std::uint32_t>& skip, std::vector<float>* vel) {
       // FullStep integrates in place; run on a copy to read the velocity.
       std::vector<float> tmp = z;
-      if (!dit_.FullStep(&tmp, Si, Ht, Wt, txt, st, t * 1000.0, dt, skip, nullptr, &err))
+      if (!dit_.FullStep(&tmp, Si, Ht, Wt, txt, st, t * 1000.0, dt, skip,
+                         nullptr, &err))
         Fail("DiT step", err);
       vel->assign(tmp.size(), 0.0F);
       for (std::size_t i = 0; i < tmp.size(); ++i)

@@ -166,9 +166,11 @@ The first two items only cost time on Windows, so a Linux-only test does not sho
    passes of a 1536 kernel. Set `NPU_FLASH_PROF=1` to see the padding per call.
 6. **Budget resident memory.** On a 22 GB Windows host, Z-Image failed with
    `0xc01e0200` while the text encoder stayed resident next to the DiT (about
-   11 GB) and works when it is released. That this is a limit of half the host
-   memory is an assumption that fits this one machine. `TeRetention`
-   (`npu_image_backend.cpp`) decides whether to keep the encoder; give it the
+   11 GB) and works when it is released, also with a Q4 encoder. That this is a
+   limit of half the host memory is an assumption that fits this one machine.
+   After such a failure every later request in the process failed too, so
+   retrying does not help. `TeRetention` (`npu_image_backend.cpp`) keeps the
+   encoder when both fit and otherwise alternates it with the DiT; give it the
    packed sizes of the new model.
 7. **Compute what is constant once.** Cache prompt embeddings and caption
    refinement across steps and requests.

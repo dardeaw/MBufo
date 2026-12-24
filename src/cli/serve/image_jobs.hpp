@@ -27,8 +27,8 @@ enum class ImageJobStatus {
 struct ImageJobRequest {
   std::string model;
   std::string prompt;
-  int width{1024};
-  int height{1024};
+  int width{0};  // 0 x 0 = the model default size
+  int height{0};
   int steps{0};  // 0 = backend default
   std::uint64_t seed{0};
   bool has_seed{false};

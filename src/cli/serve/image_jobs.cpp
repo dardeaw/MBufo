@@ -379,8 +379,11 @@ struct ImageJobService::Impl {
                      std::string* error) {
     ImageService::Request generation;
     generation.prompt = request.prompt;
-    generation.width = request.width;
-    generation.height = request.height;
+    const bool default_size = request.width == 0 && request.height == 0;
+    generation.width =
+        default_size ? image_service->default_width() : request.width;
+    generation.height =
+        default_size ? image_service->default_height() : request.height;
     generation.steps =
         request.steps > 0 ? request.steps : image_service->default_steps();
     generation.seed = request.seed;
@@ -569,9 +572,10 @@ ImageJobCreateOutcome ImageJobService::Create(const ImageJobRequest& request) {
             .error = initialization_error()};
   }
   if (request.model != model_id() || request.prompt.empty() ||
-      request.prompt.find('\0') != std::string::npos || request.width <= 0 ||
-      request.height <= 0 || request.width % 16 != 0 ||
-      request.height % 16 != 0 || request.steps < 0 || request.steps > 100) {
+      request.prompt.find('\0') != std::string::npos || request.width < 0 ||
+      request.height < 0 || (request.width == 0) != (request.height == 0) ||
+      request.width % 16 != 0 || request.height % 16 != 0 ||
+      request.steps < 0 || request.steps > 100) {
     return {.result = ImageJobResult::kInvalid,
             .job = std::nullopt,
             .error = "invalid image job request"};

@@ -740,7 +740,8 @@ SidecarStartOptions NormalizeSidecarOptions(const SidecarLaunchSpec& spec,
                                             SidecarStartOptions opts) {
   if (opts.dtype.empty()) opts.dtype = "bf16";
   if (opts.steps <= 0) opts.steps = spec.default_steps > 0 ? spec.default_steps : 4;
-  if (opts.default_size.empty()) opts.default_size = "1024x1024";
+  if (opts.default_size.empty())
+    opts.default_size = spec.default_size;
   if (opts.cpu_offload.empty()) opts.cpu_offload = "none";
   return opts;
 }
@@ -842,9 +843,21 @@ bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
           *error = "missing image model directory: " + model_dir.string();
         return false;
       }
-      *out = {SelfExePath(), "serve", "image", "-m", model_dir.string(),
-              "--backend", "npu", "--served-model-name", spec.id,
-              "--port", port};
+      *out = {SelfExePath(),
+              "serve",
+              "image",
+              "-m",
+              model_dir.string(),
+              "--backend",
+              "npu",
+              "--served-model-name",
+              spec.id,
+              "--steps-default",
+              std::to_string(opts.steps),
+              "--default-size",
+              opts.default_size,
+              "--port",
+              port};
       break;
     }
     case SidecarLaunchSpec::Kind::kNpuAsr:
@@ -936,43 +949,46 @@ bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
 
 const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
   static const std::vector<SidecarLaunchSpec> kSpecs = {
-      {"d3-lite-npu", "D3-Lite-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
-       "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 900,
+      {"d3-lite-npu", "D3-Lite-NPU2 (MBufo native)", "npu", "decide", "DECIDE",
+       8766, "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 900,
        SidecarLaunchSpec::Kind::kMbufoDecide, "d3-lite", ""},
-      {"d3-nano-npu", "D3-Nano-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
-       "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 1800,
+      {"d3-nano-npu", "D3-Nano-NPU2 (MBufo native)", "npu", "decide", "DECIDE",
+       8766, "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 1800,
        SidecarLaunchSpec::Kind::kMbufoDecide, "d3-nano", ""},
-      {"d3-mini-npu", "D3-Mini-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
-       "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 3200,
+      {"d3-mini-npu", "D3-Mini-NPU2 (MBufo native)", "npu", "decide", "DECIDE",
+       8766, "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 3200,
        SidecarLaunchSpec::Kind::kMbufoDecide, "d3-mini", ""},
-      {"d3-turbo-npu", "D3-Turbo-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
-       "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 6400,
-       SidecarLaunchSpec::Kind::kMbufoDecide, "d3-turbo", ""},
-      {"d3-ultra-npu", "D3-Ultra-NPU2 (MBufo native)", "npu", "decide", "DECIDE", 8766,
-       "http://127.0.0.1:8766", "/v1/models", "/v1/systemone", 12000,
-       SidecarLaunchSpec::Kind::kMbufoDecide, "d3-ultra", ""},
-      {"whisper-turbo-npu", "Whisper-V3-Turbo (XDNA2 NPU, in-process)", "npu", "asr", "AUDIO", 8764,
-       "http://127.0.0.1:8764", "/health", "/v1/audio/transcriptions", 2500,
-       SidecarLaunchSpec::Kind::kNpuWhisper, "", ""},
-      // In-process XDNA2 NPU variants (safetensors -> NPU-only; GPU sidecars removed).
-      {"qwen3-asr-1.7b-npu", "Qwen3-ASR-1.7B (XDNA2 NPU, in-process)", "npu", "asr", "AUDIO", 8787,
-       "http://127.0.0.1:8787", "/health", "/v1/audio/transcriptions", 5000,
-       SidecarLaunchSpec::Kind::kNpuAsr, "", ""},
-      {"qwen3-tts-1.7b-npu", "Qwen3-TTS-12Hz-1.7B-Base (XDNA2 NPU, in-process)", "npu", "tts", "AUDIO", 8785,
-       "http://127.0.0.1:8785", "/health", "/v1/audio/speech", 5000,
-       SidecarLaunchSpec::Kind::kNpuTts, "", ""},
+      {"d3-turbo-npu", "D3-Turbo-NPU2 (MBufo native)", "npu", "decide",
+       "DECIDE", 8766, "http://127.0.0.1:8766", "/v1/models", "/v1/systemone",
+       6400, SidecarLaunchSpec::Kind::kMbufoDecide, "d3-turbo", ""},
+      {"d3-ultra-npu", "D3-Ultra-NPU2 (MBufo native)", "npu", "decide",
+       "DECIDE", 8766, "http://127.0.0.1:8766", "/v1/models", "/v1/systemone",
+       12000, SidecarLaunchSpec::Kind::kMbufoDecide, "d3-ultra", ""},
+      {"whisper-turbo-npu", "Whisper-V3-Turbo (XDNA2 NPU, in-process)", "npu",
+       "asr", "AUDIO", 8764, "http://127.0.0.1:8764", "/health",
+       "/v1/audio/transcriptions", 2500, SidecarLaunchSpec::Kind::kNpuWhisper,
+       "", ""},
+      // In-process XDNA2 NPU variants (safetensors -> NPU-only; GPU sidecars
+      // removed).
+      {"qwen3-asr-1.7b-npu", "Qwen3-ASR-1.7B (XDNA2 NPU, in-process)", "npu",
+       "asr", "AUDIO", 8787, "http://127.0.0.1:8787", "/health",
+       "/v1/audio/transcriptions", 5000, SidecarLaunchSpec::Kind::kNpuAsr, "",
+       ""},
+      {"qwen3-tts-1.7b-npu", "Qwen3-TTS-12Hz-1.7B-Base (XDNA2 NPU, in-process)",
+       "npu", "tts", "AUDIO", 8785, "http://127.0.0.1:8785", "/health",
+       "/v1/audio/speech", 5000, SidecarLaunchSpec::Kind::kNpuTts, "", ""},
       {"flux2-klein-4b-npu", "FLUX.2-klein-4B (XDNA2 NPU, in-process)", "npu",
        "image_generation", "IMAGE", 8788, "http://127.0.0.1:8788", "/health",
-       "/v1/images/generations", 10500,
-       SidecarLaunchSpec::Kind::kNpuImage, "flux2-klein-4b", "", 4},
+       "/v1/images/generations", 8500, SidecarLaunchSpec::Kind::kNpuImage,
+       "flux2-klein-4b", "", 4, "512x512"},
       {"z-image-turbo-npu", "Z-Image-Turbo (XDNA2 NPU, in-process)", "npu",
        "image_generation", "IMAGE", 8789, "http://127.0.0.1:8789", "/health",
-       "/v1/images/generations", 16500,
-       SidecarLaunchSpec::Kind::kNpuImage, "z-image-turbo", "", 9},
+       "/v1/images/generations", 16500, SidecarLaunchSpec::Kind::kNpuImage,
+       "z-image-turbo", "", 5, "512x512"},
       {"moss-image-sft-npu", "MOSS-Image-SFT (XDNA2 NPU, in-process)", "npu",
        "image_generation", "IMAGE", 8790, "http://127.0.0.1:8790", "/health",
-       "/v1/images/generations", 12000,
-       SidecarLaunchSpec::Kind::kNpuImage, "moss-image-sft", "", 12},
+       "/v1/images/generations", 12000, SidecarLaunchSpec::Kind::kNpuImage,
+       "moss-image-sft", "", 12, "512x512"},
   };
   return kSpecs;
 }

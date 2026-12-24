@@ -86,11 +86,11 @@ class ParamDef:
 # decide / embedding / reranker / ocr intentionally have none (honest empty).
 
 IMAGE_PARAMS: tuple[ParamDef, ...] = (
-    ParamDef("size", "Resolution (Size)", "enum", default="1024x1024",
+    ParamDef("size", "Resolution (Size)", "enum", default="auto",
              enum=("auto", "512x512", "768x768", "1024x1024", "1024x768", "768x1024"),
-             help="Default WIDTHxHEIGHT when caller omits size ('auto' = backend default 1024x1024)"),
+             help="Default WIDTHxHEIGHT when caller omits size ('auto' = the engine's default for the loaded model)"),
     ParamDef("steps", "Steps", "int", default=9, lo=2, hi=100,
-             help="Fewer = faster; FLUX default 4, Z-Image default 9, GPU DiT default 40"),
+             help="Fewer = faster; FLUX default 4, Z-Image default 5 (NPU) or 9 (GPU), MOSS default 12, GPU DiT default 40"),
     ParamDef("guidance_scale", "Guidance Scale", "float", default=0.0, lo=0.0, hi=30.0,
              help="FLUX default 1.0; Z-Image default 0.0 (ignored by distilled Z-Image)"),
     ParamDef("negative_prompt", "Negative Prompt", "str", default="",
@@ -106,6 +106,7 @@ IMAGE_PARAMS: tuple[ParamDef, ...] = (
 # Admin UI and runtime resolve_params share the exact same defaults.
 IMAGE_CARD_DEFAULT_RULES: tuple[tuple[str, dict[str, Any]], ...] = (
     ("flux", {"steps": 4, "guidance_scale": 1.0}),
+    ("z-image-turbo-npu", {"steps": 5, "guidance_scale": 0.0}),
     ("z-image", {"steps": 9, "guidance_scale": 0.0}),
     ("moss-image", {"steps": 12, "guidance_scale": 3.0}),
 )

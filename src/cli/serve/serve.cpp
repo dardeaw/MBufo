@@ -618,6 +618,12 @@ void PrintServeHelp(std::string_view program_name,
     parser.AddOption("", "--steps-default", "N",
                      "Denoising steps for requests that omit 'steps' (2-100)",
                      "Model", &steps_default);
+    std::string default_size;
+    parser.AddOption(
+        "", "--default-size", "WxH",
+        "Output size for requests that omit 'size' (default: 512x512 "
+        "on the NPU, 1024x1024 on the GPU)",
+        "Model", &default_size);
     ServerOptionHelpTargets server_help;
     AddServerOptionsForHelp(parser, &server_help, false);
     parser.PrintHelp();
@@ -1082,6 +1088,12 @@ int RunServe(std::span<const char* const> args) {
     parser.AddOption("", "--steps-default", "N",
                      "Denoising steps for requests that omit 'steps' (2-100)",
                      "Model", &steps_default);
+    std::string default_size;
+    parser.AddOption(
+        "", "--default-size", "WxH",
+        "Output size for requests that omit 'size' (default: 512x512 "
+        "on the NPU, 1024x1024 on the GPU)",
+        "Model", &default_size);
     std::filesystem::path jobs_root = "image-jobs";
     parser.AddOption("", "--jobs-root", "DIR",
                      "Image job storage directory", "Storage", &jobs_root);
@@ -1103,6 +1115,20 @@ int RunServe(std::span<const char* const> args) {
     if (steps_default != 0 && (steps_default < 2 || steps_default > 100)) {
       std::cerr << "Error: --steps-default must be an integer from 2 to 100\n";
       return 2;
+    }
+    int default_width = 0;
+    int default_height = 0;
+    if (!default_size.empty()) {
+      char tail = 0;
+      if (std::sscanf(default_size.c_str(), "%dx%d%c", &default_width,
+                      &default_height, &tail) != 2 ||
+          default_width < 32 || default_height < 32 || default_width > 4096 ||
+          default_height > 4096 || default_width % 32 != 0 ||
+          default_height % 32 != 0) {
+        std::cerr << "Error: --default-size must be WIDTHxHEIGHT with sides "
+                     "that are multiples of 32, at most 4096\n";
+        return 2;
+      }
     }
     if (model.empty()) {
       std::cerr << "Error: --model <DIR> is required for image server\n";
@@ -1137,6 +1163,8 @@ int RunServe(std::span<const char* const> args) {
         images = std::make_shared<server::ImageService>(
             std::move(backend), name, static_cast<int>(steps_default));
       }
+      if (default_width > 0)
+        images->SetDefaultSize(default_width, default_height);
     } catch (const std::exception& error) {
       std::cerr << "Error loading Qwen-Image-2.1: " << error.what() << '\n';
       return 1;

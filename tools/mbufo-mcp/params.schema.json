@@ -5,8 +5,8 @@
         "key": "size",
         "label": "Resolution (Size)",
         "kind": "enum",
-        "default": "1024x1024",
-        "help": "Default WIDTHxHEIGHT when caller omits size ('auto' = backend default 1024x1024)",
+        "default": "auto",
+        "help": "Default WIDTHxHEIGHT when caller omits size ('auto' = the engine's default for the loaded model)",
         "enum": [
           "auto",
           "512x512",
@@ -21,7 +21,7 @@
         "label": "Steps",
         "kind": "int",
         "default": 9,
-        "help": "Fewer = faster; FLUX default 4, Z-Image default 9, GPU DiT default 40",
+        "help": "Fewer = faster; FLUX default 4, Z-Image default 5 (NPU) or 9 (GPU), MOSS default 12, GPU DiT default 40",
         "min": 2,
         "max": 100
       },
@@ -184,6 +184,13 @@
           "defaults": {
             "steps": 4,
             "guidance_scale": 1.0
+          }
+        },
+        {
+          "match": "z-image-turbo-npu",
+          "defaults": {
+            "steps": 5,
+            "guidance_scale": 0.0
           }
         },
         {

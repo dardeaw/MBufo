@@ -289,6 +289,7 @@ ImageService::ImageService(std::shared_ptr<ImageBackend> backend,
     throw std::invalid_argument("image backend must not be null");
   default_steps_ =
       steps_override > 0 ? steps_override : backend_->default_steps();
+  default_width_ = default_height_ = backend_->default_side();
   runner_ = [b = backend_](const Request& request, const CancellationCheck& cancelled) {
     return b->Generate(request, cancelled);
   };
@@ -374,10 +375,13 @@ HttpResponse HandleImageApiRequest(const HttpRequest& request,
     generation.images = std::move(parsed.images);
     const auto size = String(fields, "size", "auto");
     if (size == "auto") {
+      generation.width = service.default_width();
+      generation.height = service.default_height();
       if (!generation.images.empty()) {
         const auto& last = generation.images.back();
         const double ratio = static_cast<double>(last.width) / last.height;
-        const double w = std::sqrt(1024.0 * 1024 * ratio);
+        const double w = std::sqrt(static_cast<double>(generation.width) *
+                                   generation.height * ratio);
         generation.width = static_cast<int>(std::nearbyint(w / 32)) * 32;
         generation.height =
             static_cast<int>(std::nearbyint(w / ratio / 32)) * 32;
