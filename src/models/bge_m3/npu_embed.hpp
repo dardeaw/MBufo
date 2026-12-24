@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "src/core/compute/npu/npu_lane.hpp"
+#include "src/models/bge_m3/config.hpp"
 
 namespace mbufo::models::bge_m3::npu {
 
@@ -18,7 +19,7 @@ enum class EmbedNpuRoute : std::uint8_t { kNone = 0, kIron };
     const mbufo::npu::NpuLaneConfig& config, std::size_t seq_len,
     bool weights_resident = false, bool device_ready = false) noexcept {
   if (config.embedding && weights_resident && device_ready && seq_len > 0 &&
-      seq_len <= 2048u) {
+      seq_len <= kBgeM3HipMaxTokens) {
     return EmbedNpuRoute::kIron;
   }
   return EmbedNpuRoute::kNone;

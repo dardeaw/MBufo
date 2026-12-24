@@ -1,15 +1,3 @@
-#include "src/core/compute/npu/npu_admission.hpp"
-#include "src/core/compute/npu/npu_device.hpp"
-#include "src/core/compute/npu/npu_kernels.hpp"
-#include "src/core/compute/npu/npu_kernels_attn.hpp"
-#include "src/core/compute/npu/npu_pooling.hpp"
-#include "src/core/compute/npu/npu_safetensors_bridge.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
-#include "src/models/bge_m3/npu_embed.hpp"
-#include "src/models/bge_reranker/npu_score.hpp"
-#include "src/models/d3_decide/d3_config.hpp"
-#include "src/models/embeddinggemma2/npu_embed.hpp"
-
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -22,6 +10,19 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "src/core/compute/npu/npu_admission.hpp"
+#include "src/core/compute/npu/npu_device.hpp"
+#include "src/core/compute/npu/npu_host_q8_rows.hpp"
+#include "src/core/compute/npu/npu_kernels.hpp"
+#include "src/core/compute/npu/npu_kernels_attn.hpp"
+#include "src/core/compute/npu/npu_pooling.hpp"
+#include "src/core/compute/npu/npu_safetensors_bridge.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/models/bge_m3/npu_embed.hpp"
+#include "src/models/bge_reranker/npu_score.hpp"
+#include "src/models/d3_decide/d3_config.hpp"
+#include "src/models/embeddinggemma2/npu_embed.hpp"
 
 namespace {
 
@@ -225,6 +226,14 @@ void TestPoolingAndRouteSeams() {
          mbufo::models::bge_m3::npu::EmbedNpuRoute::kIron);
   assert(mbufo::models::embeddinggemma2::npu::DecideNpuEmbed(cfg, 128, true,
                                                             true) ==
+         mbufo::models::embeddinggemma2::npu::EmbedNpuRoute::kIron);
+  // The whole context window stays on the NPU.
+  assert(mbufo::models::bge_m3::npu::DecideNpuEmbed(cfg, 8192, true, true) ==
+         mbufo::models::bge_m3::npu::EmbedNpuRoute::kIron);
+  assert(mbufo::models::bge_m3::npu::DecideNpuEmbed(cfg, 8193, true, true) ==
+         mbufo::models::bge_m3::npu::EmbedNpuRoute::kNone);
+  assert(mbufo::models::embeddinggemma2::npu::DecideNpuEmbed(cfg, 8192, true,
+                                                             true) ==
          mbufo::models::embeddinggemma2::npu::EmbedNpuRoute::kIron);
 }
 
@@ -567,6 +576,34 @@ void TestNpuSchedulerPumpAndCoalesce() {
   }
 }
 
+// Host int8 rows against the float product, with K off the group size, one
+// large activation and more than one row.
+void TestHostQ8Rows() {
+  if (!HostQ8Rows::Supported())
+    return;
+  constexpr std::size_t kN = 37, kK = 200, kM = 3;
+  std::vector<float> w(kN * kK), x(kM * kK), y(kM * kN);
+  for (std::size_t i = 0; i < w.size(); ++i)
+    w[i] = std::sin(static_cast<float>(i) * 0.37F);
+  for (std::size_t i = 0; i < x.size(); ++i)
+    x[i] = std::cos(static_cast<float>(i) * 0.11F);
+  x[5] = 40.0F;
+  HostQ8Rows q;
+  q.Set(w.data(), kN, kK);
+  q.Multiply(x.data(), kM, y.data());
+  for (std::size_t m = 0; m < kM; ++m) {
+    for (std::size_t n = 0; n < kN; ++n) {
+      float want = 0.0F, bound = 0.0F;
+      for (std::size_t k = 0; k < kK; ++k) {
+        want += x[m * kK + k] * w[n * kK + k];
+        bound += std::fabs(x[m * kK + k]);
+      }
+      // Rounding moves a weight by at most half a step of 1/127.
+      assert(Near(y[m * kN + n], want, bound * 0.5F / 127.0F + 1e-3F));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +611,7 @@ int main() {
   TestAttentionGuardsAndRefs();
   TestPoolingAndRouteSeams();
   TestBfpAndSafetensorsBridge();
+  TestHostQ8Rows();
   TestDeviceLockAndHrxSeam();
   TestSharedAdmissionQueue();
   TestNpuSchedulerPumpAndCoalesce();

@@ -189,7 +189,19 @@ The first two items only cost time on Windows, so a Linux-only test does not sho
 12. **Do not keep a caller's error pointer.** Store errors in the object; the
     string passed to `Open()` may be gone when a later call fails.
 13. **Poll `cancelled` in every generation loop,** so a disconnected client does
-    not hold the NPU until the token limit.
+    not hold the NPU until the token limit. On Windows pass only `POLLIN` to
+    `WSAPoll`: with `POLLERR` or `POLLHUP` in `events` the call fails, and no
+    disconnect is ever seen.
+14. **Run one to four rows on the host in int8** (`HostQ8Rows`) when a layer has no
+    fused kernel. A dispatch per small matrix costs more than the multiply:
+    InternVL2.5 decode went from about 55 to 16 ms per token, with the same text.
+15. **Do not assume the compiler vectorizes a dot product.** Without `-ffast-math`
+    a float reduction stays scalar. Explicit AVX-512 made host attention 9 to 11
+    times faster at 600 tokens, within 1.2e-6 of the scalar result.
+16. **Never fall back to another device for a long input.** Handle the model's whole
+    window or return an error. Test past every length limit in the code.
+17. **Measure a CPU/NPU crossover on the machine that runs it.** A threshold taken
+    on one host made short embeddings 3 to 5 times slower on another.
 
 Set `NPU_DIT_PROF=1` for the time split per denoising run. Compare output with
 the previous build (cosine or fixed-seed image) before keeping a change.

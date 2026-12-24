@@ -13,7 +13,10 @@
 
 namespace mbufo::models::embeddinggemma2 {
 
-namespace { constexpr std::size_t kGraphFromTokens = 400; }
+namespace {
+constexpr std::size_t kGraphFromTokens = 400;
+constexpr std::size_t kQuantRuntimeTokens = 512;
+}  // namespace
 
 #ifdef MBUFO_ENABLE_NPU
 struct EngineModel::NpuState {
@@ -137,9 +140,10 @@ bool EngineModel::TryNpuEmbed(std::span<const std::uint32_t> ids,
   }
 #ifdef MBUFO_ENABLE_NPU
   const std::size_t max_ids =
-      (st->use_graph || st->quant_runtime)
+      (st->use_graph || st->dual)
           ? mbufo::core::npu::NpuGraphEmbGemma2::kMaxTokens
-          : mbufo::core::npu::NpuEmbGemma2Runtime::kFixedSeqLen;
+      : st->quant_runtime ? kQuantRuntimeTokens
+                          : mbufo::core::npu::NpuEmbGemma2Runtime::kFixedSeqLen;
   if (ids.size() > max_ids) {
     return false;
   }

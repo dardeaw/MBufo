@@ -73,8 +73,8 @@ private:
 class NpuGraphEmbGemma2 {
 public:
   /// Host attention has no fixed tile, so unlike the 128-row BF16 kernel chain
-  /// any length up to this bound runs.
-  static constexpr std::size_t kMaxTokens = 512;
+  /// the whole context window runs.
+  static constexpr std::size_t kMaxTokens = models::embeddinggemma2::kMaxTokens;
 
   /// `reader` (GGUF mmap) must outlive the runtime: weights are zero-copy
   /// views.

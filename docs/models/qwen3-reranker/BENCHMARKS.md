@@ -21,6 +21,11 @@ FLM v1.0.16 comparison: **N/A** (no matching FLM model).
 | F16 | 235.9 ms | `1.00 / 0.00 / 0.00` |
 | Q8_0 | **45.8 ms** | `0.9978 / 0.00075 / 0.0000085` |
 
+## Windows (Krackan XDNA2, 2026-12-25)
+
+Four documents, three short and one of about 550 tokens, over `/v1/reranking`, best of
+three: 3,058 ms before, **1,305 ms** now. The ranking is the same.
+
 ## Correctness
 
 | Check | Result |

@@ -1,11 +1,10 @@
-#include "src/core/compute/npu/npu_host_act.hpp"
-#include "src/core/pooling_norm.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 
 #include <algorithm>
-#include <cstdio>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -13,9 +12,12 @@
 
 #include "src/core/compute/gelu/gelu.hpp"
 #include "src/core/compute/layernorm/layernorm.hpp"
+#include "src/core/compute/npu/dit_host_ops.hpp"
+#include "src/core/compute/npu/npu_host_act.hpp"
 #include "src/core/compute/npu/npu_host_attention.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/pooling_norm.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 
 namespace mbufo::core::npu::graph {
@@ -47,10 +49,6 @@ float Bf16ToFloat(std::uint16_t b) {
   float f;
   std::memcpy(&f, &u, sizeof(f));
   return f;
-}
-
-inline float Silu(float x) {
-  return x / (1.0F + std::exp(-x));
 }
 
 inline float GeluTanh(float x) {
@@ -732,15 +730,24 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
       const auto& w = small_.at(op.w);
       const auto& b = small_.at(op.b);
       std::vector<float> out(in->rows * in->cols);
-      for (std::size_t r = 0; r < in->rows; ++r) {
-        if (!core::ln::LayerNorm(
-                std::span<const float>(in->v.data() + r * in->cols, in->cols),
-                std::span<const float>(w.data(), in->cols),
-                std::span<const float>(b.data(), in->cols), op.eps,
-                std::span<float>(out.data() + r * in->cols, in->cols))) {
-          Fail(error, "graph: LayerNorm failed");
-          return false;
-        }
+      std::atomic<bool> norm_ok{true};
+      PoolFor(
+          in->rows,
+          [&](std::size_t r0, std::size_t r1) {
+            for (std::size_t r = r0; r < r1; ++r) {
+              if (!core::ln::LayerNorm(
+                      std::span<const float>(in->v.data() + r * in->cols,
+                                             in->cols),
+                      std::span<const float>(w.data(), in->cols),
+                      std::span<const float>(b.data(), in->cols), op.eps,
+                      std::span<float>(out.data() + r * in->cols, in->cols)))
+                norm_ok = false;
+            }
+          },
+          16);
+      if (!norm_ok) {
+        Fail(error, "graph: LayerNorm failed");
+        return false;
       }
       set(op.out, std::move(out), in->rows, in->cols);
       break;
@@ -752,20 +759,25 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
       const float* w = op.w.empty() ? nullptr : small_.at(op.w).data();
       const float pre = op.scale;
       std::vector<float> out(in->rows * in->cols);
-      for (std::size_t r = 0; r < in->rows; ++r) {
-        const float* x = in->v.data() + r * in->cols;
-        double ss = 0.0;
-        for (std::size_t c = 0; c < in->cols; ++c) {
-          const double xv = double(x[c]) * pre;
-          ss += xv * xv;
-        }
-        const float inv = static_cast<float>(
-            1.0 / std::sqrt(ss / static_cast<double>(in->cols) + op.eps));
-        float* y = out.data() + r * in->cols;
-        for (std::size_t c = 0; c < in->cols; ++c) {
-          y[c] = x[c] * pre * inv * (w != nullptr ? w[c] : 1.0F);
-        }
-      }
+      PoolFor(
+          in->rows,
+          [&](std::size_t r0, std::size_t r1) {
+            for (std::size_t r = r0; r < r1; ++r) {
+              const float* x = in->v.data() + r * in->cols;
+              double ss = 0.0;
+              for (std::size_t c = 0; c < in->cols; ++c) {
+                const double xv = double(x[c]) * pre;
+                ss += xv * xv;
+              }
+              const float inv = static_cast<float>(
+                  1.0 / std::sqrt(ss / static_cast<double>(in->cols) + op.eps));
+              float* y = out.data() + r * in->cols;
+              for (std::size_t c = 0; c < in->cols; ++c) {
+                y[c] = x[c] * pre * inv * (w != nullptr ? w[c] : 1.0F);
+              }
+            }
+          },
+          16);
       set(op.out, std::move(out), in->rows, in->cols);
       break;
     }
@@ -881,24 +893,38 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
       const std::vector<float>& vdat = op.v_norm ? vnorm : v->v;
       if (op.rope_theta > 0.0F) {
         const std::size_t h2 = hd / 2;
-        std::vector<float> inv_freq(h2);
-        for (std::size_t i = 0; i < h2; ++i) {
-          inv_freq[i] = static_cast<float>(std::pow(
-              static_cast<double>(op.rope_theta),
-              -2.0 * static_cast<double>(i) / static_cast<double>(hd)));
+        // cos then sin per row; kept across layers and requests.
+        std::vector<float>& tab = rope_tables_[{op.rope_theta, hd}];
+        if (const std::size_t have = tab.size() / hd; have < n) {
+          tab.resize(n * hd);
+          PoolFor(
+              n - have,
+              [&](std::size_t r0, std::size_t r1) {
+                for (std::size_t r = have + r0; r < have + r1; ++r) {
+                  for (std::size_t i = 0; i < h2; ++i) {
+                    const float inv_freq = static_cast<float>(
+                        std::pow(static_cast<double>(op.rope_theta),
+                                 -2.0 * static_cast<double>(i) /
+                                     static_cast<double>(hd)));
+                    const double ang = static_cast<double>(r) * inv_freq;
+                    tab[r * hd + i] = static_cast<float>(std::cos(ang));
+                    tab[r * hd + h2 + i] = static_cast<float>(std::sin(ang));
+                  }
+                }
+              },
+              16);
         }
         auto rope = [&](std::vector<float>& x, std::size_t heads) {
           PoolFor(n, [&](std::size_t r0, std::size_t r1) {
             for (std::size_t r = r0; r < r1; ++r) {
-              for (std::size_t i = 0; i < h2; ++i) {
-                const double ang = static_cast<double>(r) * inv_freq[i];
-                const float cs = static_cast<float>(std::cos(ang));
-                const float sn = static_cast<float>(std::sin(ang));
-                for (std::size_t h = 0; h < heads; ++h) {
-                  float* p = x.data() + r * heads * hd + h * hd;
+              const float* cs = tab.data() + r * hd;
+              const float* sn = cs + h2;
+              for (std::size_t h = 0; h < heads; ++h) {
+                float* p = x.data() + r * heads * hd + h * hd;
+                for (std::size_t i = 0; i < h2; ++i) {
                   const float a = p[i], b = p[i + h2];
-                  p[i] = a * cs - b * sn;
-                  p[i + h2] = b * cs + a * sn;
+                  p[i] = a * cs[i] - b * sn[i];
+                  p[i + h2] = b * cs[i] + a * sn[i];
                 }
               }
             }
@@ -944,11 +970,13 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
         return false;
       }
       std::vector<float> out(g->v.size());
-      PoolFor(out.size(), [&](std::size_t b, std::size_t e) {
-        for (std::size_t i = b; i < e; ++i) {
-          out[i] = Silu(g->v[i]) * u->v[i];
-        }
-      }, 4096);
+      PoolFor(
+          out.size(),
+          [&](std::size_t b, std::size_t e) {
+            dit::SwigluRow(g->v.data() + b, u->v.data() + b, out.data() + b,
+                           e - b);
+          },
+          4096);
       set(op.out, std::move(out), g->rows, g->cols);
       break;
     }
@@ -976,9 +1004,13 @@ bool GraphExecutor::RunOp(const Op& op, std::span<const std::uint32_t> ids,
         return false;
       }
       std::vector<float> out(a->v.size());
-      for (std::size_t i = 0; i < out.size(); ++i) {
-        out[i] = (a->v[i] + b->v[i]) * op.scale;
-      }
+      PoolFor(
+          out.size(),
+          [&](std::size_t i0, std::size_t i1) {
+            for (std::size_t i = i0; i < i1; ++i)
+              out[i] = (a->v[i] + b->v[i]) * op.scale;
+          },
+          16384);
       set(op.out, std::move(out), a->rows, a->cols);
       break;
     }

@@ -14,11 +14,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "src/core/compute/npu/npu_device_gemm.hpp"
@@ -287,6 +289,8 @@ private:
   std::unordered_map<std::string, std::vector<float>>
       small_;  // norm scales etc.
   std::unordered_map<std::string, Buf> bufs_;
+  /// RoPE cos/sin rows by (theta, head_dim), grown to the longest input seen.
+  std::map<std::pair<float, std::size_t>, std::vector<float>> rope_tables_;
   // kNpuDevice only
   std::unique_ptr<NpuDeviceGemm> dev_;
   std::unordered_map<std::string, NpuDeviceBias> dev_bias_;

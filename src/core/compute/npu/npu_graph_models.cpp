@@ -1,7 +1,8 @@
-#include <cstdlib>
 #include "src/core/compute/npu/npu_graph_models.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <utility>
 
@@ -21,6 +22,32 @@ bool PrepareCpuTwin(graph::GraphExecutor* ex, graph::Graph g, const graph::Weigh
                     const std::shared_ptr<NpuQuantGemmEngine>& eng, graph::LinearBackend b, std::string* err) {
   CpuPackScope scope(true);
   return ex->Prepare(std::move(g), ws, eng, b, err);
+}
+/// Which side wins on short inputs depends on the machine, so time both once at
+/// load and free the twin when the NPU is at least as fast. An explicit
+/// MBUFO_EMB_CPU_MAX_TOKENS is kept as given.
+bool KeepFasterRoute(graph::GraphExecutor* npu, graph::GraphExecutor* cpu,
+                     std::size_t* cpu_max_tokens, std::string* err) {
+  if (*cpu_max_tokens == 0 ||
+      std::getenv("MBUFO_EMB_CPU_MAX_TOKENS") != nullptr)
+    return true;
+  const std::vector<std::uint32_t> ids(
+      std::max<std::size_t>(2, *cpu_max_tokens / 2), 5U);
+  double best[2] = {1e300, 1e300};
+  for (int round = 0; round < 3; ++round) {  // the first run uploads weights
+    for (int side = 0; side < 2; ++side) {
+      std::vector<float> out;
+      graph::RunStats st;
+      if (!(side == 0 ? npu : cpu)->Run(ids, &out, &st, err))
+        return false;
+      best[side] = std::min(best[side], st.total_ms);
+    }
+  }
+  if (best[0] <= best[1]) {
+    cpu->Release();
+    *cpu_max_tokens = 0;
+  }
+  return true;
 }
 }  // namespace
 namespace {
@@ -116,13 +143,13 @@ bool NpuGraphBgeRuntime::Init(const models::bge_m3::BgeM3F32Weights& w,
   if (cpu_max_tokens_ > 0 &&
       !PrepareCpuTwin(&exec_cpu_, graph::BuildBertClsGraph(gc), &store_, engine, backend, error))
     return false;
-  return true;
+  return KeepFasterRoute(&exec_, &exec_cpu_, &cpu_max_tokens_, error);
 }
 
 bool NpuGraphBgeRuntime::ForwardCls(std::span<const std::uint32_t> ids,
                                     std::vector<float>* cls_out,
                                     double* prefill_ms, std::string* error) {
-  if (ids.empty() || ids.size() > 2048) {
+  if (ids.empty() || ids.size() > models::bge_m3::kBgeM3HipMaxTokens) {
     return SetErr(error, "NpuGraphBgeRuntime: invalid input size");
   }
   auto& ex = (cpu_max_tokens_ > 0 && ids.size() <= cpu_max_tokens_ && exec_cpu_.prepared()) ? exec_cpu_ : exec_;
@@ -261,7 +288,7 @@ bool NpuGraphEmbGemma2::Init(const core::GgufReader& r,
   if (cpu_max_tokens_ > 0 &&
       !PrepareCpuTwin(&exec_cpu_, graph::BuildEmbGemma2Graph(gc), &store_, engine, backend, error))
     return false;
-  return true;
+  return KeepFasterRoute(&exec_, &exec_cpu_, &cpu_max_tokens_, error);
 }
 
 bool NpuGraphEmbGemma2::Forward(std::span<const std::uint32_t> ids,
@@ -401,6 +428,8 @@ std::unique_ptr<NpuQwen3Encoder> NpuQwen3Encoder::Load(
   m->cpu_max_tokens_ = (role == Role::kEmbedding && graph::UsesEngine(backend)) ? CpuRouteMax(kQwenCpuMaxTokens) : 0;
   if (m->cpu_max_tokens_ > 0 &&
       !PrepareCpuTwin(&m->exec_cpu_, g_twin, &m->store_, engine, backend, error))
+    return nullptr;
+  if (!KeepFasterRoute(&m->exec_, &m->exec_cpu_, &m->cpu_max_tokens_, error))
     return nullptr;
   return m;
 }

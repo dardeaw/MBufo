@@ -12,6 +12,11 @@ FLM v1.0.16 comparison: **N/A** (no matching FLM model).
 | --- | ---: | ---: | --- |
 | `bge-reranker-v2-m3` (NPU Q8) | 177.9 ms | **144.0 ms** | `/v1/reranking` (note: `/v1/rerank` returns `501`) |
 
+## Windows (Krackan XDNA2, 2026-12-25)
+
+Four documents, three short and one of about 550 tokens, over `/v1/reranking`, best of
+three: 1,732 ms before, **739 ms** now. The ranking is the same.
+
 ## Correctness
 
 | Check | Result |
