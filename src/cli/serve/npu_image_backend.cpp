@@ -365,10 +365,12 @@ class MossNpuBackend final : public ImageBackend {
   }
 
   const char* name() const noexcept override { return "npu"; }
-  // Operator-chosen default: 20 steps (upstream pipeline default is 50;
-  // with the threaded SiTU path 20 steps at 512px takes ~2.5 min vs
-  // ~7 min at 50. Callers can still pass steps=50 explicitly).
-  int default_steps() const noexcept override { return 20; }
+  // Operator-chosen default: 12 steps. Ladder test at 512px (same
+  // prompt/seed, 50..2 steps): 12 and 10 steps are visually lossless
+  // vs the 50-step reference (sharpness stats within ~10%), 8 steps
+  // is still acceptable with mild softening, <=6 degrades visibly.
+  // Upstream pipeline default is 50; callers can pass steps explicitly.
+  int default_steps() const noexcept override { return 12; }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {
     if (!req.images.empty())
