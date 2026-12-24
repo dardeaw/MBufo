@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -51,6 +52,8 @@ struct VlmGenerateOptions {
   mbufo::sampling::SamplerState* sampler = nullptr;
   /// Optional streaming sink; invoked once per generated token.
   INpuTokenSink* token_sink = nullptr;
+  /// Polled once per token; true stops and keeps the partial result.
+  std::function<bool()> is_cancelled{};
 };
 
 class VlmLanguageModel {
@@ -158,6 +161,8 @@ class VlmLanguageModel {
       out->push_back(tok);
       if (opt.sampler != nullptr) opt.sampler->Accept(tok);
       if (opt.token_sink != nullptr && !opt.token_sink->OnToken(tok))
+        break;
+      if (opt.is_cancelled && opt.is_cancelled())
         break;
       if (std::find(cfg_.eos.begin(), cfg_.eos.end(), tok) != cfg_.eos.end() ||
           i + 1 == max_new) {

@@ -658,6 +658,37 @@ void BuildQwen3VlMrope(std::size_t pre_text_len, int grid_hw,
 
 }  // namespace
 
+namespace {
+
+ReasoningFamily ReasoningFamilyForVisionKind(ModelSpec::Kind kind) noexcept {
+  switch (kind) {
+    case ModelSpec::Kind::kQwen35:
+    case ModelSpec::Kind::kQwen3Vl:
+      return ReasoningFamily::kQwen;
+    case ModelSpec::Kind::kLfm3Vl:
+      return ReasoningFamily::kLfm3;
+    default:
+      return ReasoningFamily::kUnknown;
+  }
+}
+
+/// The family contract, narrowed to what the vision checkpoints do.
+ReasoningCapability CapabilityForVisionKind(ModelSpec::Kind kind) {
+  ReasoningCapability cap =
+      CapabilityForFamily(ReasoningFamilyForVisionKind(kind));
+  // The vision prompts only open or close the think block; they carry no
+  // effort instruction.
+  cap.can_select_effort = false;
+  cap.native_efforts.clear();
+  // Qwen3-VL and LFM3-VL are not trained to leave a forced-open think block:
+  // they write the whole answer inside it. Thinking is opt-in for them.
+  if (kind == ModelSpec::Kind::kQwen3Vl || kind == ModelSpec::Kind::kLfm3Vl)
+    cap.default_enabled = false;
+  return cap;
+}
+
+}  // namespace
+
 struct LoadedInstance {
   ModelSpec spec;
   std::unique_ptr<eng::PpOcrEngine> ppocr;
@@ -672,7 +703,10 @@ struct LoadedInstance {
 };
 
 struct NpuVisionService::Impl {
-  mutable std::mutex mu;
+  mutable std::mutex mu;  ///< serializes load, unload and inference
+  /// Guards `loaded` alone, so that listing models and routing a request do
+  /// not wait for a running generation. Writers hold `mu` as well.
+  mutable std::mutex map_mu;
   bool infra_ready{false};  ///< op_lib filled (once per process)
   bool hrx_ready{false};    ///< hrx_rt up (redone after device shutdown)
   eng::NpuOpLibrary op_lib;
@@ -720,6 +754,14 @@ struct NpuVisionService::Impl {
     }
     return nullptr;
   }
+
+  /// The model a chat request without a name goes to: VLM first, then OCR.
+  LoadedInstance* FindChat(const std::string& requested) {
+    LoadedInstance* inst = FindLoaded(requested, "vision");
+    if (inst == nullptr && requested.empty())
+      inst = FindLoaded("", "ocr");
+    return inst;
+  }
 };
 
 NpuVisionService::~NpuVisionService() = default;
@@ -747,6 +789,7 @@ std::vector<NpuVisionCatalogEntry> NpuVisionService::DiscoverModels() const {
     e.path = sp.primary_dir;
     e.note = sp.note;
     e.resident_mib = sp.resident_mib;
+    e.reasoning = CapabilityForVisionKind(sp.kind);
     e.disk_mib =
         DirSizeMib(sp.primary_dir) + (sp.kind == ModelSpec::Kind::kSiglip
                                           ? 0
@@ -765,12 +808,12 @@ bool NpuVisionService::IsKnown(const std::string& id) const {
 }
 
 bool NpuVisionService::IsLoaded(const std::string& id) const {
-  std::lock_guard lock(impl()->mu);
+  std::lock_guard lock(impl()->map_mu);
   return impl()->loaded.contains(id);
 }
 
 std::vector<NpuVisionCatalogEntry> NpuVisionService::LoadedModels() const {
-  std::lock_guard lock(impl()->mu);
+  std::lock_guard lock(impl()->map_mu);
   std::vector<NpuVisionCatalogEntry> out;
   for (const auto& [id, inst] : impl()->loaded) {
     (void)id;
@@ -782,9 +825,18 @@ std::vector<NpuVisionCatalogEntry> NpuVisionService::LoadedModels() const {
     e.path = inst->spec.primary_dir;
     e.note = inst->spec.note;
     e.resident_mib = inst->spec.resident_mib;
+    e.reasoning = CapabilityForVisionKind(inst->spec.kind);
     out.push_back(std::move(e));
   }
   return out;
+}
+
+ReasoningCapability NpuVisionService::reasoning_capability(
+    const std::string& id) const {
+  std::lock_guard lock(impl()->map_mu);
+  const LoadedInstance* inst = impl()->FindChat(id);
+  return inst == nullptr ? ReasoningCapability{}
+                         : CapabilityForVisionKind(inst->spec.kind);
 }
 
 bool NpuVisionService::Load(const std::string& id, std::string* error) {
@@ -1017,6 +1069,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
     }
   }
 
+  std::lock_guard map_lock(impl()->map_mu);
   impl()->loaded[id] = std::move(inst);
   return true;
 }
@@ -1029,7 +1082,12 @@ bool NpuVisionService::Unload(const std::string& id, std::string* error) {
       *error = "model not loaded: " + id;
     return false;
   }
-  impl()->loaded.erase(it);
+  {
+    // Taken out under the lock, freed (slow) after it.
+    std::unique_lock map_lock(impl()->map_mu);
+    const auto node = impl()->loaded.extract(it);
+    map_lock.unlock();
+  }
 #if defined(_WIN32)
   // HRX keeps freed buffer memory in the device heap for reuse and never gives
   // it back while the device lives: an ejected 4B model left ~2.7 GB resident
@@ -1717,18 +1775,6 @@ std::size_t ImageTokenCountFor(const LoadedInstance& inst,
   return 196;
 }
 
-ReasoningFamily ReasoningFamilyForVisionKind(ModelSpec::Kind kind) noexcept {
-  switch (kind) {
-    case ModelSpec::Kind::kQwen35:
-    case ModelSpec::Kind::kQwen3Vl:
-      return ReasoningFamily::kQwen;
-    case ModelSpec::Kind::kLfm3Vl:
-      return ReasoningFamily::kLfm3;
-    default:
-      return ReasoningFamily::kUnknown;
-  }
-}
-
 std::shared_ptr<const mbufo::sampling::ConstraintVocabulary>
 GetOrBuildConstraintVocab(LoadedInstance& inst) {
   std::lock_guard<std::mutex> lk(inst.vocab_mu);
@@ -1915,8 +1961,8 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   inst.vlm_lm->SetRuntimeKvFormat(kv_fmt);
   const std::string compat_id = MakeSnapshotCompatId(inst, kv_fmt);
   const std::string image_sha = mbufo::crypto::Sha256Hex(image_bytes);
-  const ReasoningFamily rfam = ReasoningFamilyForVisionKind(inst.spec.kind);
-  (void)CapabilityForFamily(rfam);
+  const ReasoningCapability reasoning_cap =
+      CapabilityForVisionKind(inst.spec.kind);
 
   NpuVisionTelemetry tel;
   tel.kv_format = npuc::SnapshotKvFormatName(kv_fmt);
@@ -1953,18 +1999,13 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
           : std::string(prompt);
   const bool force_direct_json = sc.constraint != nullptr;
   const IChatDialect& reasoning_dialect = DialectForNpuKind(inst.spec.kind);
-  // Qwen3.5 is trained to close a forced-open <think> and then answer in
-  // content. Qwen3-VL and LFM3-VL are not: with the prompt forcing
-  // "<think>\n" they write the whole answer inside the think block and
-  // emit EOS right after </think>, surfacing as an empty completion.
-  // Those kinds get the closed empty-think generation prompt (the same
-  // form force_direct_json uses) and answer directly in content; if the
-  // model opens a think block itself the kAuto filter still splits it.
+  // Thinking off = the closed empty-think generation prompt; if the model
+  // opens a think block itself the kAuto filter still splits it.
   const bool closed_think =
-      force_direct_json || inst.spec.kind == ModelSpec::Kind::kQwen3Vl ||
-      inst.spec.kind == ModelSpec::Kind::kLfm3Vl;
+      force_direct_json ||
+      !options.reasoning.enabled.value_or(reasoning_cap.default_enabled);
   const bool reasoning_initial_inside =
-      !closed_think && inst.spec.kind == ModelSpec::Kind::kQwen35;
+      !closed_think && reasoning_cap.support == ThinkingSupport::kNative;
 
   if (inst.spec.kind == ModelSpec::Kind::kGotOcr) {
     pre_ids = inst.tokenizer.Encode(
@@ -2202,6 +2243,22 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
         std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
   }
 
+  if (reasoning_initial_inside && reasoning_cap.supports_budget &&
+      options.reasoning.budget_tokens) {
+    const auto env = reasoning_dialect.GetReasoningEnvelope();
+    const auto closer = inst.tokenizer.Encode(std::string(env.closer));
+    // Close the block the way the model writes it; a bare closer in the middle
+    // of a line makes it write its own closer again.
+    const auto forced =
+        inst.tokenizer.Encode("\n" + std::string(env.closer) + "\n\n");
+    if (closer.size() == 1) {
+      auto budget = std::make_shared<mbufo::sampling::ReasoningBudget>();
+      budget->tokens = *options.reasoning.budget_tokens;
+      budget->forced.assign(forced.begin(), forced.end());
+      budget->ends.assign(closer.begin(), closer.end());
+      sc.reasoning_budget = std::move(budget);
+    }
+  }
   std::vector<mbufo::sampling::TokenId> history;
   history.reserve(pre_ids.size() + post_ids.size());
   history.insert(history.end(), pre_ids.begin(), pre_ids.end());
@@ -2210,6 +2267,7 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
 
   eng::VlmGenerateOptions gen_opt;
   gen_opt.sampler = &sampler;
+  gen_opt.is_cancelled = options.is_cancelled;
 
   static const bool prof_on = std::getenv("MBUFO_VISION_PROF") != nullptr;
   if (prof_on) {
@@ -2278,6 +2336,9 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   }
   if (prompt_tokens != nullptr) *prompt_tokens = T;
   if (completion_tokens != nullptr) *completion_tokens = gen_ids.size();
+  tel.hit_token_limit =
+      !gen_ids.empty() && gen_ids.size() >= cap_new &&
+      std::ranges::find(inst.eos, gen_ids.back()) == inst.eos.end();
   if (telemetry != nullptr) *telemetry = std::move(tel);
   return true;
 }
@@ -2355,6 +2416,7 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
                      : std::string(prompt);
   NpuVisionRequestOptions ocr_opt;
   ocr_opt.max_tokens = 768;
+  ocr_opt.reasoning.enabled = false;  // the reply is the transcript itself
   if (!RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
                        impl()->hrx_rt.quant(), impl()->prefix_cache,
                        image_bytes, ocr_prompt, ocr_opt, &reply, &p_tok,
@@ -2392,10 +2454,7 @@ bool NpuVisionService::RunVisionChatWithOptions(
     std::size_t* completion_tokens, NpuVisionTelemetry* telemetry,
     std::string* error) {
   std::lock_guard lock(impl()->mu);
-  LoadedInstance* inst = impl()->FindLoaded(requested_model, "embedding");
-  if (inst == nullptr && requested_model.empty()) {
-    inst = impl()->FindLoaded("", "ocr");
-  }
+  LoadedInstance* inst = impl()->FindChat(requested_model);
   if (inst == nullptr) {
     if (error != nullptr) {
       *error = requested_model.empty()

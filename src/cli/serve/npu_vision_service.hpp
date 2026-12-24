@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -10,6 +11,7 @@
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/core/compute/npu/npu_prefix_cache.hpp"
 #include "src/core/json.hpp"
+#include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 
 namespace mbufo::server {
@@ -23,6 +25,8 @@ struct NpuVisionCatalogEntry {
   std::string note;
   std::size_t resident_mib{0};
   std::size_t disk_mib{0};
+  /// Thinking contract of the model family (CapabilityForFamily).
+  ReasoningCapability reasoning{};
 };
 
 struct NpuVisionRequestOptions {
@@ -35,6 +39,11 @@ struct NpuVisionRequestOptions {
   TextGenerationBackend::ITokenSink* reasoning_sink{nullptr};
   /// Optional out-param for the extracted reasoning text (non-streaming).
   std::string* reasoning_text{nullptr};
+  /// Thinking controls, already resolved against reasoning_capability() with
+  /// ResolveEffectiveReasoning. Unset = the capability default.
+  ReasoningOptions reasoning{};
+  /// Polled once per generated token; true stops the generation.
+  std::function<bool()> is_cancelled{};
   /// Optional OpenAI-style response_format object (`json_object` / `json_schema`).
   json::Value response_format{};
   /// Enable NPU image-prefix / full-prefix snapshot cache (default: true).
@@ -51,6 +60,8 @@ struct NpuVisionTelemetry {
   double decode_ms{0.0};
   double npu_ms{0.0};
   double cache_restore_ms{0.0};
+  /// The reply stopped at the token limit instead of an end token.
+  bool hit_token_limit{false};
 };
 
 class NpuVisionService {
@@ -67,6 +78,10 @@ public:
   [[nodiscard]] bool IsKnown(const std::string& id) const;
   [[nodiscard]] bool IsLoaded(const std::string& id) const;
   [[nodiscard]] std::vector<NpuVisionCatalogEntry> LoadedModels() const;
+
+  /// Thinking contract of a loaded chat model ("" = the default one).
+  [[nodiscard]] ReasoningCapability reasoning_capability(
+      const std::string& id) const;
 
   [[nodiscard]] bool Load(const std::string& id, std::string* error);
   [[nodiscard]] bool Unload(const std::string& id, std::string* error);

@@ -60,6 +60,11 @@ bool NpuVisionService::RunOcr(const std::string&,
   return Fail(error);
 }
 
+ReasoningCapability NpuVisionService::reasoning_capability(
+    const std::string&) const {
+  return {};
+}
+
 bool NpuVisionService::RunVisionChat(const std::string&,
                                       std::span<const std::uint8_t>,
                                       std::string_view, std::size_t,

@@ -915,10 +915,37 @@ HttpResponse ListModels(TextGenerationBackend* backend,
     m["created"] = Now();
     m["owned_by"] = "mbufo-npu-vision";
     m["capability"] = v.task;
+    m["reasoning"] = ReasoningCapabilityJson(v.reasoning);
+    m["reasoning_options"] = ReasoningOptionsJson(v.reasoning);
     data.push_back(std::move(m));
   }
   resp["data"] = std::move(data);
   return Ok(resp);
+}
+
+/// Sampling, response_format and thinking controls shared by the NPU vision
+/// endpoints, resolved against the model's reasoning capability.
+std::optional<HttpResponse> ParseNpuVisionControls(
+    const json::Value& body, const std::string& model,
+    const ReasoningOptions& defaults, NpuVisionRequestOptions* options,
+    ReasoningApplied* applied) {
+  if (const auto error = ParseSamplingConfig(body, sampling::SamplingConfig{},
+                                             &options->sampling))
+    return Err(400, "Bad Request", error->message.c_str(),
+               "invalid_request_error", error->code.c_str());
+  if (const auto* rf = body.find("response_format"); rf && rf->is_object())
+    options->response_format = *rf;
+  if (auto bad = chat_internal::ParseReasoningBudget(body, &options->reasoning))
+    return bad;
+  std::string error;
+  if (!chat_internal::ParseReasoningOptions(body, &options->reasoning,
+                                            &error) ||
+      !ResolveEffectiveReasoning(
+          GlobalNpuVisionService().reasoning_capability(model),
+          &options->reasoning, defaults, applied, &error))
+    return Err(400, "Bad Request", error.c_str(), "invalid_request_error",
+               "invalid_reasoning");
+  return std::nullopt;
 }
 
 /// Extracts the requested model name for routing: the JSON body `model` field
@@ -1017,6 +1044,8 @@ HttpResponse RegistryModels(const ModelRegistry& registry,
     m["created"] = Now();
     m["owned_by"] = "mbufo-npu-vision";
     m["capability"] = v.task;
+    m["reasoning"] = ReasoningCapabilityJson(v.reasoning);
+    m["reasoning_options"] = ReasoningOptionsJson(v.reasoning);
     data.push_back(std::move(m));
   }
   resp["data"] = std::move(data);
@@ -2986,28 +3015,15 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     vopt.max_tokens = body.member_size("max_tokens", 512);
     if (const auto* cv = body.find("cache"); cv && cv->is_bool())
       vopt.use_cache = cv->as_bool(true);
-    if (const auto* v = body.find("temperature"); v && v->is_number())
-      vopt.sampling.temperature = static_cast<float>(v->as_double());
-    if (const auto* v = body.find("top_k"); v && v->is_number())
-      vopt.sampling.top_k = static_cast<std::int32_t>(v->as_double());
-    if (const auto* v = body.find("top_p"); v && v->is_number())
-      vopt.sampling.top_p = static_cast<float>(v->as_double());
-    if (const auto* v = body.find("min_p"); v && v->is_number())
-      vopt.sampling.min_p = static_cast<float>(v->as_double());
-    if (const auto* v = body.find("min_keep"); v && v->is_number())
-      vopt.sampling.min_keep = static_cast<std::size_t>(v->as_size());
-    if (const auto* v = body.find("seed"); v && v->is_number())
-      vopt.sampling.seed = static_cast<std::int64_t>(v->as_double());
-    if (const auto* v = body.find("repeat_penalty"); v && v->is_number())
-      vopt.sampling.repeat_penalty = static_cast<float>(v->as_double());
-    if (const auto* v = body.find("repeat_last_n"); v && v->is_number())
-      vopt.sampling.repeat_last_n = static_cast<std::size_t>(v->as_size());
-    if (const auto* v = body.find("frequency_penalty"); v && v->is_number())
-      vopt.sampling.frequency_penalty = static_cast<float>(v->as_double());
-    if (const auto* v = body.find("presence_penalty"); v && v->is_number())
-      vopt.sampling.presence_penalty = static_cast<float>(v->as_double());
-    if (const auto* rf = body.find("response_format"); rf && rf->is_object())
-      vopt.response_format = *rf;
+    std::string reasoning_text;
+    vopt.reasoning_text = &reasoning_text;
+    vopt.is_cancelled = req.is_cancelled;
+    ReasoningApplied reasoning_applied;
+    // This endpoint returns an answer about an image; thinking is opt-in.
+    if (auto bad = ParseNpuVisionControls(body, body.member_str("model"),
+                                          ReasoningOptions{.enabled = false},
+                                          &vopt, &reasoning_applied))
+      return *bad;
     NpuVisionTelemetry tel;
     if (!GlobalNpuVisionService().RunVisionChatWithOptions(
             body.member_str("model"), img_bytes, body.member_str("prompt"),
@@ -3017,6 +3033,12 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     json::Value out = json::Value::object();
     out["model"] = used;
     out["text"] = std::move(reply);
+    if (!reasoning_text.empty())
+      out["reasoning_content"] = std::move(reasoning_text);
+    out["finish_reason"] = tel.hit_token_limit ? "length" : "stop";
+    json::Value metadata = json::Value::object();
+    metadata["reasoning_applied"] = ReasoningAppliedJson(reasoning_applied);
+    out["metadata"] = std::move(metadata);
     json::Value usage = json::Value::object();
     usage["prompt_tokens"] = static_cast<std::uint64_t>(p_tok);
     usage["completion_tokens"] = static_cast<std::uint64_t>(c_tok);
@@ -3126,6 +3148,13 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       const std::size_t max_tok = body.member_size("max_completion_tokens", body.member_size("max_tokens", 512));
       const bool stream = body.find("stream") != nullptr && body.find("stream")->is_bool() && body.find("stream")->as_bool();
       const auto now_s = static_cast<std::uint64_t>(Now());
+      NpuVisionRequestOptions chat_opt;
+      chat_opt.max_tokens = max_tok;
+      chat_opt.is_cancelled = req.is_cancelled;
+      ReasoningApplied reasoning_applied;
+      if (auto bad = ParseNpuVisionControls(body, req_model, ReasoningOptions{},
+                                            &chat_opt, &reasoning_applied))
+        return *bad;
       if (stream) {
         struct NpuVisionSseSink final : public TextGenerationBackend::ITokenSink {
           NpuVisionSseSink(const HttpResponse::BodyWriter& w, std::string m)
@@ -3182,43 +3211,45 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
             return writer("data: " + chunk.dump() + "\n\n");
           }
         };
-        resp.streaming_body =
-            [req_model, img_bytes = std::move(img_bytes), prompt, max_tok,
-             now_s](const HttpResponse::BodyWriter& writer) {
-              NpuVisionSseSink sink(writer, req_model);
-              NpuVisionReasoningSseSink reasoning_sink(writer, req_model);
-              NpuVisionRequestOptions opt;
-              opt.max_tokens = max_tok;
-              opt.token_sink = &sink;
-              opt.reasoning_sink = &reasoning_sink;
-              std::string used2, reply2, rerr2;
-              std::size_t pt2 = 0, ct2 = 0;
-              const bool ok = GlobalNpuVisionService().RunVisionChatWithOptions(
-                  req_model, img_bytes, prompt, opt, &used2, &reply2, &pt2,
-                  &ct2, nullptr, &rerr2);
-              json::Value chunk = json::Value::object();
-              chunk["id"] = "chatcmpl-npu-vision";
-              chunk["object"] = "chat.completion.chunk";
-              chunk["created"] = now_s;
-              chunk["model"] = used2.empty() ? req_model : used2;
-              json::Value ch = json::Value::object();
-              ch["index"] = 0;
-              ch["delta"] = json::Value::object();
-              ch["finish_reason"] = ok ? "stop" : "error";
-              json::Value choices = json::Value::array();
-              choices.push_back(std::move(ch));
-              chunk["choices"] = std::move(choices);
-              (void)writer("data: " + chunk.dump() + "\n\n");
-              (void)writer("data: [DONE]\n\n");
-            };
+        resp.streaming_body = [req_model, img_bytes = std::move(img_bytes),
+                               prompt, chat_opt,
+                               now_s](const HttpResponse::BodyWriter& writer) {
+          NpuVisionSseSink sink(writer, req_model);
+          NpuVisionReasoningSseSink reasoning_sink(writer, req_model);
+          NpuVisionRequestOptions opt = chat_opt;
+          opt.token_sink = &sink;
+          opt.reasoning_sink = &reasoning_sink;
+          std::string used2, reply2, rerr2;
+          std::size_t pt2 = 0, ct2 = 0;
+          NpuVisionTelemetry tel2;
+          const bool ok = GlobalNpuVisionService().RunVisionChatWithOptions(
+              req_model, img_bytes, prompt, opt, &used2, &reply2, &pt2, &ct2,
+              &tel2, &rerr2);
+          json::Value chunk = json::Value::object();
+          chunk["id"] = "chatcmpl-npu-vision";
+          chunk["object"] = "chat.completion.chunk";
+          chunk["created"] = now_s;
+          chunk["model"] = used2.empty() ? req_model : used2;
+          json::Value ch = json::Value::object();
+          ch["index"] = 0;
+          ch["delta"] = json::Value::object();
+          ch["finish_reason"] = !ok                    ? "error"
+                                : tel2.hit_token_limit ? "length"
+                                                       : "stop";
+          json::Value choices = json::Value::array();
+          choices.push_back(std::move(ch));
+          chunk["choices"] = std::move(choices);
+          (void)writer("data: " + chunk.dump() + "\n\n");
+          (void)writer("data: [DONE]\n\n");
+        };
         return resp;
       }
       std::string reasoning_text;
-      NpuVisionRequestOptions chat_opt;
-      chat_opt.max_tokens = max_tok;
       chat_opt.reasoning_text = &reasoning_text;
-      if (!GlobalNpuVisionService().RunVisionChatWithOptions(req_model, img_bytes, prompt, chat_opt,
-                                                  &used, &reply, &p_tok, &c_tok, nullptr, &rerr)) {
+      NpuVisionTelemetry tel;
+      if (!GlobalNpuVisionService().RunVisionChatWithOptions(
+              req_model, img_bytes, prompt, chat_opt, &used, &reply, &p_tok,
+              &c_tok, &tel, &rerr)) {
         return Err(500, "Internal Server Error", rerr.c_str(), "server_error", "vision_failed");
       }
       json::Value out = json::Value::object();
@@ -3234,10 +3265,13 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       json::Value ch = json::Value::object();
       ch["index"] = 0;
       ch["message"] = std::move(msg_obj);
-      ch["finish_reason"] = "stop";
+      ch["finish_reason"] = tel.hit_token_limit ? "length" : "stop";
       json::Value choices = json::Value::array();
       choices.push_back(std::move(ch));
       out["choices"] = std::move(choices);
+      json::Value metadata = json::Value::object();
+      metadata["reasoning_applied"] = ReasoningAppliedJson(reasoning_applied);
+      out["metadata"] = std::move(metadata);
       json::Value usage = json::Value::object();
       usage["prompt_tokens"] = static_cast<std::uint64_t>(p_tok);
       usage["completion_tokens"] = static_cast<std::uint64_t>(c_tok);

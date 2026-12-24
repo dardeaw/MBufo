@@ -378,6 +378,12 @@ Use `--think off` or `chat_template_kwargs.enable_thinking=false` for direct
 answers. DeepSeek defaults to thinking with `high` effort. Quality comparisons
 must use the same reasoning mode and effort.
 
+NPU vision models on `/v1/chat/completions` take the same request controls:
+`enable_thinking`, the reasoning budget and the sampling fields. Reasoning is
+returned as `reasoning_content`, and `finish_reason` is `length` when the token
+limit cuts the answer. Qwen3-VL and LFM3-VL think only on request. `/v1/vision`
+and `/v1/ocr` answer directly; `/v1/vision` can enable thinking per request.
+
 `--reasoning-budget N` caps reasoning at N tokens on Chat, Responses and
 Messages requests, as in llama.cpp: `-1` (the default) is unlimited and `0`
 ends reasoning at once. Chat and Responses override it per request with

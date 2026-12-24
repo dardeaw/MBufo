@@ -144,6 +144,8 @@ void CollapseConsecutiveRepeatedHistory(
 std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                                          TextGenerationBackend& backend,
                                          ParsedChatRequest* output);
+bool ParseReasoningOptions(const json::Value& body, ReasoningOptions* options,
+                           std::string* error);
 std::optional<HttpResponse> ParseReasoningBudget(const json::Value& body,
                                                  ReasoningOptions* options);
 
