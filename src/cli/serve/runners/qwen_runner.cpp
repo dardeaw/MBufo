@@ -1640,6 +1640,12 @@ public:
     return SelectNext(state, sampler);
   }
 
+  // The verifier draws every token through a copy of the request's own sampler
+  // (temperature, penalties, grammar, reasoning budget), and a DFlash session
+  // has no single-token step to fall back to.
+  [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
+    return dflash_model_ != nullptr;
+  }
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
