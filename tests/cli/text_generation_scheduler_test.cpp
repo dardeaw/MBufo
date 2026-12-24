@@ -208,6 +208,7 @@ struct FakeControl {
   bool incremental_text_is_exact{false};
   bool multi_token_decode{false};
   bool batched_multi_token_decode{false};
+  bool prefill_poll{false};
   std::size_t actual_batch_width{4};
   bool prefix_reuse{true};
   bool preview_first_token{false};
@@ -312,6 +313,7 @@ public:
                     control_->batched_multi_token_decode,
                 .batched_multi_token_decode_max_width = 4,
                 .prefix_reuse = control_->prefix_reuse,
+                .prefill_poll = control_->prefill_poll,
             },
         .persistence = std::nullopt,
     };
@@ -402,7 +404,7 @@ public:
       throw std::logic_error("invalid scheduler fake prefill");
     }
     fake.label = prompt.front();
-    const std::size_t consumed = std::min(
+    std::size_t consumed = std::min(
         {max_input_tokens, prompt.size() - offset, control_->prefill_capacity});
 
     {
@@ -426,6 +428,8 @@ public:
       }
     }
 
+    if (state.prefill_poll() && state.prefill_poll()(0.5))
+      consumed = std::min<std::size_t>(consumed, 4);
     fake.position += consumed;
     const bool ready = fake.position == prompt.size();
     if (ready) {
@@ -1301,6 +1305,28 @@ void TestArrivalDoesNotWaitForAnotherLongChunk() {
     Expect(EventIndex(events, EventKind::kAdvance, 2) < second_long,
            "a ready short request does not wait to batch with a distant peer");
   }
+}
+
+void TestArrivalEndsALongPolledStepEarly() {
+  auto control = std::make_shared<FakeControl>();
+  control->prefill_poll = true;
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 2, {.decode_active_tokens = 2});
+  const std::vector<TextRunnerToken> prompt{1,  10, 11, 12, 13, 14,
+                                            15, 16, 17, 18, 19, 20};
+  auto long_request = scheduler->Submit(prompt, 2, 0.0F);
+  control->WaitForPrefill(1);
+  auto short_request = scheduler->Submit({2}, 1, 0.0F);
+  control->ReleasePrefill();
+  Expect(short_request.Wait().tokens == ExpectedTokens(2, 1) &&
+             long_request.Wait().tokens == ExpectedTokens(1, 2),
+         "an early finish preserves both trajectories");
+  const auto events = control->Events();
+  Expect(events.front().count == prompt.size(),
+         "a lone polled prompt is granted whole");
+  Expect(EventIndex(events, EventKind::kPrefill, 2) <
+             EventIndex(events, EventKind::kPrefill, 1, 1),
+         "the arrival is served before the rest of the long prompt");
 }
 
 void TestLongPrefillsKeepWideFairTurns() {
@@ -3134,6 +3160,7 @@ int main() {
   TestBatchDeviceLossFailsSuccessfulPeers();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestArrivalDoesNotWaitForAnotherLongChunk();
+  TestArrivalEndsALongPolledStepEarly();
   TestLongPrefillsKeepWideFairTurns();
   TestShortArrivalBehindWaitingPrefill();
   for (const bool multi_token : {false, true}) {

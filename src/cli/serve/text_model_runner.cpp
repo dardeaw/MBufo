@@ -1309,12 +1309,29 @@ struct TextRunnerPool::Request::Impl {
     boundary_capture = false;
   }
 
+  struct BoundaryCapture {
+    std::size_t position{0};
+    bool history{false};
+    bool shared{false};
+    SnapshotPurpose purpose{SnapshotPurpose::kHistory};
+  };
+
   void CaptureBoundarySnapshot(
       std::size_t position, bool history, bool shared,
       SnapshotPurpose purpose = SnapshotPurpose::kHistory) noexcept {
+    CaptureBoundarySnapshots({{position, history, shared, purpose}});
+  }
+
+  void CaptureBoundarySnapshots(
+      std::vector<BoundaryCapture> captures) noexcept {
+    const auto capture_all = [this](const std::vector<BoundaryCapture>& list) {
+      for (const auto& capture : list)
+        CaptureBoundarySnapshotNow(capture.position, capture.history,
+                                   capture.shared, capture.purpose);
+    };
     if (!overlap_snapshots) {
       // A single execution slot has no peer work to overlap with the copy.
-      CaptureBoundarySnapshotNow(position, history, shared, purpose);
+      capture_all(captures);
       return;
     }
     // The scheduler already parks leases with a pending snapshot. Reuse that
@@ -1322,8 +1339,8 @@ struct TextRunnerPool::Request::Impl {
     // Direct callers and cancellation join before touching this lease again.
     try {
       snapshot_future = std::async(
-          std::launch::async, [this, position, history, shared, purpose] {
-            CaptureBoundarySnapshotNow(position, history, shared, purpose);
+          std::launch::async, [capture_all, captures = std::move(captures)] {
+            capture_all(captures);
             return std::unique_ptr<TextRunnerSnapshot>{};
           });
       boundary_capture = true;
@@ -1348,13 +1365,16 @@ struct TextRunnerPool::Request::Impl {
       if (getenv("MBUFO_SNAPSHOT_DEBUG") != nullptr)
         std::fprintf(stderr, "[snapdbg] boundary-check pos=%zu checkpoint=%zu overlap=%d\n",
                      position, runner->CheckpointPosition(state), (int)overlap_snapshots);
-      if (runner->CheckpointPosition(state) != position)
+      const auto frontier = runner->CheckpointPosition(state);
+      const bool behind = capabilities.prefill_marks && position < frontier;
+      if (frontier != position && !behind)
         return;
       const auto prefix =
           std::span<const TextRunnerToken>(prompt).first(position);
       const auto identity = InputIdentity(position);
-      bytes = lease.component() ? lease.CaptureBytes()
-                                : runner->SnapshotPayloadBytes(state);
+      bytes = behind              ? runner->SnapshotBytesAt(state, position)
+              : lease.component() ? lease.CaptureBytes()
+                                  : runner->SnapshotPayloadBytes(state);
       // Intermediate boundary copies are synchronous O(payload) device->host
       // copies on the request path (single execution slot). At large
       // payloads they throttle prefill and, with the retained snapshots,
@@ -1391,9 +1411,10 @@ struct TextRunnerPool::Request::Impl {
       if (!reserved && !persistence)
         return;
       std::shared_ptr<const TextRunnerSnapshot> snapshot =
-          lease.component() ? lease.Capture()
-          : persistence     ? runner->SnapshotForPersistence(state)
-                            : runner->Snapshot(state);
+          behind              ? runner->SnapshotAt(state, position)
+          : lease.component() ? lease.Capture()
+          : persistence       ? runner->SnapshotForPersistence(state)
+                              : runner->Snapshot(state);
       failed = !snapshot;
       if (snapshot && reserved) {
         snapshot_metrics.snapshot_bytes += lease.PublishSnapshot(
@@ -1713,6 +1734,16 @@ void TextRunnerPool::Request::SetPrefillYield(std::size_t groups,
       .SetPrefillYield(groups, std::move(yield));
 }
 
+void TextRunnerPool::Request::SetPrefillPoll(
+    TextRunnerState::PrefillPoll poll) {
+  if (!*this)
+    throw std::logic_error("text runner request is empty");
+  if (!impl_->runner->Descriptor().capabilities.prefill_poll)
+    poll = {};
+  dynamic_cast<TextRunnerState&>(impl_->lease.state())
+      .SetPrefillPoll(std::move(poll));
+}
+
 TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   if (!*this) {
     throw std::logic_error("text runner request is empty");
@@ -1750,7 +1781,10 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   while (!impl_->checkpoints.empty() &&
          impl_->checkpoints.front() <= impl_->prefill_offset)
     impl_->checkpoints.erase(impl_->checkpoints.begin());
-  if (!impl_->checkpoints.empty())
+  const auto capabilities = impl_->runner->Descriptor().capabilities;
+  // Marked checkpoints are cut from the finished step instead of ending it.
+  const bool marks = capabilities.prefill_marks && !impl_->lease.component();
+  if (!marks && !impl_->checkpoints.empty())
     max_input_tokens = std::min(
         max_input_tokens, impl_->checkpoints.front() - impl_->prefill_offset);
 
@@ -1759,7 +1793,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   if (!impl_->disk_store && !impl_->prompt_snapshot_attempted &&
       impl_->prefill_offset < snapshot_position &&
       snapshot_position < impl_->prompt.size() &&
-      impl_->runner->Descriptor().capabilities.in_pass_checkpoint) {
+      capabilities.in_pass_checkpoint) {
     auto bytes = impl_->runner->PrefillCheckpointBytes(
         state, impl_->prompt, impl_->prefill_offset, max_input_tokens,
         snapshot_position);
@@ -1793,7 +1827,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   auto frontier = !in_pass && impl_->prefill_offset < snapshot_position
                       ? snapshot_position
                       : impl_->prompt.size();
-  if (!impl_->checkpoints.empty())
+  if (!marks && !impl_->checkpoints.empty())
     frontier = std::min(frontier, impl_->checkpoints.front());
   if (!impl_->boundaries.empty())
     frontier = std::min(frontier, impl_->boundaries.front());
@@ -1807,7 +1841,6 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
           : std::function<std::unique_ptr<TextRunnerSnapshot>()>{};
   // A runner must either roll back an interrupted step or finish it before
   // cancellation can retain the completed conversation frontier.
-  const auto capabilities = impl_->runner->Descriptor().capabilities;
   const bool finish_step = capabilities.partial_prefill_retention &&
                            !capabilities.prefill_rollback && impl_->cancelled;
   struct Rearm {
@@ -1839,8 +1872,19 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     ~ClearLookahead() {
       state.SetPrefillLookahead({});
       state.SetPrefillPromptEnd(0);
+      state.SetPrefillMarks({});
     }
   } clear_lookahead{state};
+  if (marks) {
+    const auto step_end =
+        std::min(frontier,
+                 impl_->prefill_offset + std::min(remaining, max_input_tokens));
+    std::vector<std::size_t> inside;
+    for (const auto point : impl_->checkpoints)
+      if (point > impl_->prefill_offset && point < step_end)
+        inside.push_back(point);
+    state.SetPrefillMarks(std::move(inside));
+  }
   state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl_->prompt)
                                 .subspan(frontier, lookahead_end - frontier));
   state.SetPrefillPromptEnd(impl_->prompt.size());
@@ -1873,7 +1917,13 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   impl_->decode_ready = reached_frontier;
   step.decode_ready = reached_frontier;
   impl_->state_reusable = true;
-  if (in_pass) {
+  if (in_pass && !captured && impl_->prefill_offset <= snapshot_position) {
+    // The step ended early, short of the boundary: capture it on a later one.
+    impl_->lease.SkipSnapshot(SnapshotEventReason::kReservationMismatch, 0,
+                              snapshot_position);
+    impl_->retain_snapshot = false;
+    impl_->prompt_snapshot_attempted = false;
+  } else if (in_pass) {
     impl_->snapshot_metrics.snapshot_ms += step.checkpoint_ms;
     if (!captured || impl_->prefill_offset <= snapshot_position ||
         captured->PayloadBytes() != impl_->snapshot_bytes) {
@@ -1888,6 +1938,21 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   }
   if (!reached_frontier && impl_->prefill_offset == snapshot_position)
     impl_->CapturePromptSnapshot(false);
+  const auto shared_with_peers = [&](std::size_t position) {
+    return std::ranges::find(impl_->shared_checkpoints, position) !=
+           impl_->shared_checkpoints.end();
+  };
+  const auto history_purpose = [&](std::size_t position) {
+    return shared_with_peers(position) ? SnapshotPurpose::kBranchPoint
+                                       : SnapshotPurpose::kHistory;
+  };
+  std::vector<Impl::BoundaryCapture> captures;
+  while (marks && !impl_->checkpoints.empty() &&
+         impl_->checkpoints.front() < impl_->prefill_offset) {
+    const auto position = impl_->checkpoints.front();
+    impl_->checkpoints.erase(impl_->checkpoints.begin());
+    captures.push_back({position, true, false, history_purpose(position)});
+  }
   const bool history = !impl_->checkpoints.empty() &&
                        impl_->checkpoints.front() == impl_->prefill_offset;
   const bool shared = !impl_->boundaries.empty() &&
@@ -1898,15 +1963,12 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
     impl_->boundaries.erase(impl_->boundaries.begin());
   // A prompt/fallback capture also persists this boundary. Do not start a
   // second worker over the same state or replace its pending result.
-  const bool shared_with_peers =
-      history &&
-      std::ranges::find(impl_->shared_checkpoints, impl_->prefill_offset) !=
-          impl_->shared_checkpoints.end();
   if ((history || shared) && impl_->prefill_offset != snapshot_position)
-    impl_->CaptureBoundarySnapshot(impl_->prefill_offset, history, shared,
-                                   shared_with_peers
-                                       ? SnapshotPurpose::kBranchPoint
-                                       : SnapshotPurpose::kHistory);
+    captures.push_back({impl_->prefill_offset, history, shared,
+                        history ? history_purpose(impl_->prefill_offset)
+                                : SnapshotPurpose::kHistory});
+  if (!captures.empty())
+    impl_->CaptureBoundarySnapshots(std::move(captures));
   return step;
 }
 // Merged plain-advance + prefill-chunk step (P3). Mirrors Request::Prefill

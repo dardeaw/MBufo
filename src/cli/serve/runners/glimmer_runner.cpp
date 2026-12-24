@@ -293,6 +293,15 @@ struct GlimmerImageContext final : TextPromptContext {
   std::vector<Span> spans;
 };
 
+/// Draft features (the target's tapped layer outputs) of consecutive prompt
+/// rows [first, first + rows).
+struct GlimmerFeatureRows {
+  std::size_t first{0};
+  std::size_t rows{0};
+  std::vector<float> values;
+  [[nodiscard]] std::size_t end() const noexcept { return first + rows; }
+};
+
 class GlimmerTextRunnerState final : public TextRunnerState {
 public:
   using SharedDraft = models::glimmer::GlimmerDflashDraftBackend::SharedDraft;
@@ -407,84 +416,160 @@ public:
     spec_primed_ = false;
     spec_pending_ = false;
     committed_.clear();
-    feats_.clear();
-    feats_gap_ = false;
+    feats_ = {};
+    mark_feats_.clear();
     prime_pending_ = false;
     prime_ids_.clear();
     if (draft_ != nullptr)
       draft_->Reset();
   }
 
-  /// Stores the rows of one tapped layer's output (host copy of [n][hidden])
-  /// into the prompt feature matrix at their absolute positions; rows arrive in
-  /// any layer / chunk order.
-  void StoreTapRows(std::size_t slot, std::uint32_t start, std::uint32_t n,
-                    std::span<const float> rows) {
-    // Rows for a retained prefix that this state never captured (a live session reused across requests) cannot be
-    // reconstructed: the draft stays unprimed and the request decodes plainly.
-    if (feat_width_ != 0 && static_cast<std::size_t>(start) * feat_width_ > feats_.size())
-      feats_gap_ = true;
-    const std::size_t need =
-        (static_cast<std::size_t>(start) + n) * feat_width_;
-    if (feats_.size() < need)
-      feats_.resize(need, 0.0F);
-    for (std::uint32_t i = 0; i < n; ++i) {
-      std::copy_n(rows.data() + static_cast<std::size_t>(i) * hidden_, hidden_,
-                  feats_.data() +
-                      (static_cast<std::size_t>(start) + i) * feat_width_ +
-                      slot * hidden_);
-    }
+  // Draft features of the prompt. The draft attends inside a sliding window, so
+  // only the rows just before a position where it may start matter: the end of
+  // the step and each checkpoint inside it.
+
+  /// First row the draft needs to start at `position`.
+  [[nodiscard]] std::size_t FeatureStart(std::size_t position) const noexcept {
+    const std::size_t rows = draft_->ContextRows();
+    return position > rows ? position - rows : 0;
   }
-  /// Primes the draft with the captured features of the whole prompt; the draft
-  /// then follows the verified commits. A prompt prefilled in several steps
-  /// calls this after each one: rows the draft already holds are kept and only
-  /// the new ones are fused.
+  /// Opens a prefill step over rows [offset, end) with checkpoints at `marks`.
+  void BeginFeatures(std::size_t offset, std::size_t end,
+                     std::span<const std::size_t> marks) {
+    const auto window = [&](std::size_t position) {
+      GlimmerFeatureRows out;
+      out.first = FeatureStart(position);
+      if (out.first < offset)  // the rows before this step come from the
+                               // previous one, as far back as it has them
+        out.first =
+            feats_.end() == offset ? std::max(out.first, feats_.first) : offset;
+      out.rows = position - out.first;
+      out.values.resize(out.rows * feat_width_);
+      if (out.first < offset)
+        std::copy_n(
+            feats_.values.data() + (out.first - feats_.first) * feat_width_,
+            (offset - out.first) * feat_width_, out.values.data());
+      return out;
+    };
+    mark_feats_.clear();
+    for (const std::size_t mark : marks)
+      mark_feats_.push_back(window(mark));
+    feats_ = window(end);
+    step_first_ = end;
+  }
+  /// Rows of [start, start + n) that some window keeps.
+  [[nodiscard]] std::pair<std::size_t, std::size_t> WantedFeatures(
+      std::size_t start, std::size_t n) const {
+    std::size_t lo = start + n, hi = start;
+    const auto add = [&](const GlimmerFeatureRows& w) {
+      if (std::max(w.first, start) >= std::min(w.end(), start + n))
+        return;
+      lo = std::min(lo, std::max(w.first, start));
+      hi = std::max(hi, std::min(w.end(), start + n));
+    };
+    add(feats_);
+    for (const auto& w : mark_feats_)
+      add(w);
+    return {lo, hi};
+  }
+  /// Rows this step really computes start at `start` (a live prefix may be
+  /// skipped).
+  void NoteFeatureStart(std::size_t start) noexcept {
+    step_first_ = std::min(step_first_, start);
+  }
+  /// Stores rows [start, start + n) of one tapped layer ([n][hidden]); layers
+  /// and chunks arrive in any order.
+  void StoreTapRows(std::size_t slot, std::size_t start, std::size_t n,
+                    const float* rows) {
+    const auto store = [&](GlimmerFeatureRows& w) {
+      for (std::size_t row = std::max(w.first, start);
+           row < std::min(w.end(), start + n); ++row)
+        std::copy_n(
+            rows + (row - start) * hidden_, hidden_,
+            w.values.data() + (row - w.first) * feat_width_ + slot * hidden_);
+    };
+    store(feats_);
+    for (auto& w : mark_feats_)
+      store(w);
+  }
+  /// Closes the step at `end` (short of the planned end when it finished
+  /// early).
+  void EndFeatures(std::size_t offset, std::size_t end) {
+    const auto close = [&](GlimmerFeatureRows& w) {
+      if (w.first >= offset &&
+          w.first <
+              step_first_) {  // rows a live prefix skipped were never captured
+        const std::size_t skip = std::min(step_first_, w.end()) - w.first;
+        w.values.erase(
+            w.values.begin(),
+            w.values.begin() + static_cast<std::ptrdiff_t>(skip * feat_width_));
+        w.first += skip;
+        w.rows -= skip;
+      }
+      if (w.first >= end) {
+        w = GlimmerFeatureRows{.first = end};
+      } else if (w.end() > end) {
+        w.rows = end - w.first;
+        w.values.resize(w.rows * feat_width_);
+      }
+    };
+    close(feats_);
+    for (auto& w : mark_feats_)
+      close(w);
+  }
+  /// The feature rows a draft can start from at `position`, or null when some
+  /// were never captured.
+  [[nodiscard]] const GlimmerFeatureRows* FeaturesAt(
+      std::size_t position) const {
+    if (draft_ == nullptr)
+      return nullptr;
+    const auto complete = [&](const GlimmerFeatureRows& w) {
+      return w.rows != 0 && w.end() == position &&
+             w.first <= FeatureStart(position);
+    };
+    if (complete(feats_))
+      return &feats_;
+    for (const auto& w : mark_feats_)
+      if (complete(w))
+        return &w;
+    return nullptr;
+  }
+  /// Whether a step from `offset` will capture all the rows
+  /// FeaturesAt(position) needs.
+  [[nodiscard]] bool WillHaveFeatures(std::size_t offset,
+                                      std::size_t position) const {
+    if (draft_ == nullptr)
+      return false;
+    const std::size_t first = FeatureStart(position);
+    return first >= offset || (feats_.end() == offset && feats_.first <= first);
+  }
+  [[nodiscard]] std::size_t FeatureElements(std::size_t position) const {
+    return (position - FeatureStart(position)) * feat_width_;
+  }
+
+  /// Primes the draft at the end of the prompt from the captured feature rows;
+  /// the draft then follows the verified commits.
   [[nodiscard]] bool PrimeDraft(std::span<const TextRunnerToken> prompt) {
     prime_pending_ = false;
     prime_ids_.clear();
-    if (draft_ == nullptr || feats_gap_ || feats_.size() != prompt.size() * feat_width_)
+    const GlimmerFeatureRows* feats = FeaturesAt(prompt.size());
+    if (feats == nullptr)
       return false;
-    std::size_t held = 0;
-    if (spec_primed_ && !spec_pending_ && !committed_.empty() &&
-        committed_.size() < prompt.size() &&
-        std::ranges::equal(committed_, prompt.first(committed_.size()),
-                           [](std::int32_t have, TextRunnerToken want) {
-                             return have == static_cast<std::int32_t>(want);
-                           }))
-      held = committed_.size();
-    std::vector<tokenization::TokenId> ids;
-    ids.reserve(prompt.size());
     committed_.clear();
     committed_.reserve(prompt.size() + 1024);
-    for (const auto token : prompt) {
-      ids.push_back(static_cast<tokenization::TokenId>(token));
+    for (const auto token : prompt)
       committed_.push_back(static_cast<std::int32_t>(token));
-    }
-    speculative::DraftTargetContext ctx;
-    ctx.prompt_tokens = ids;
-    ctx.prompt_hidden_states = feats_;
-    ctx.hidden_size = static_cast<std::uint32_t>(feat_width_);
-    ctx.first_token = ids.back();
     spec_pending_ = false;
-    if (held != 0) {
-      speculative::DraftTargetContext added = ctx;
-      added.prompt_tokens = ctx.prompt_tokens.subspan(held);
-      added.prompt_hidden_states =
-          ctx.prompt_hidden_states.subspan(held * feat_width_);
-      // Refused when the draft does not end exactly at `held`: prime it whole.
-      if (draft_->AppendTargetContext(added, static_cast<std::uint32_t>(held)))
-        return true;
-    }
-    spec_primed_ = draft_->PrimeTargetContext(ctx);
-    // The prompt features stay (host memory) so the prompt cache can snapshot them with the KV: a restored
-    // prefix must be able to prime the draft again without recomputing the prompt.
+    // The rows stay (host memory) so the prompt cache can snapshot them with
+    // the KV: a restored prefix must be able to prime the draft again without
+    // recomputing the prompt.
+    spec_primed_ = draft_->PrimeWindow(
+        feats->values, static_cast<std::uint32_t>(feats->first));
     return spec_primed_;
   }
-  /// Prompt features kept for prompt-cache snapshots: [rows][feat_width].
-  [[nodiscard]] const std::vector<float>& prompt_feats() const noexcept { return feats_; }
-  void SetPromptFeats(std::vector<float> feats) {
+  void SetPromptFeats(GlimmerFeatureRows feats) {
     feats_ = std::move(feats);
-    feats_gap_ = false;
+    mark_feats_.clear();
   }
   /// A restored snapshot whose prompt is already complete never reaches
   /// Prefill, so the draft would stay unprimed for the whole request.
@@ -520,10 +605,12 @@ private:
   std::size_t feat_width_{0};
   std::unique_ptr<models::glimmer::GlimmerDflashDraftBackend> draft_;
   std::vector<std::int32_t> committed_;
-  std::vector<float> feats_;
+  GlimmerFeatureRows feats_;  ///< rows before the prefill frontier
+  std::vector<GlimmerFeatureRows>
+      mark_feats_;             ///< rows before each checkpoint of the last step
+  std::size_t step_first_{0};  ///< first row the open step captured
   bool spec_primed_{false};
   bool spec_pending_{false};
-  bool feats_gap_{false};
   bool prime_pending_{false};
   std::vector<std::int32_t> prime_ids_;
 };
@@ -556,7 +643,8 @@ public:
     return (snapshot == nullptr ? 0 : snapshot->SizeBytes()) + feats.size() * sizeof(std::uint16_t);
   }
 
-  /// DFlash target features of the snapshot's prompt rows (bfloat16), empty without a draft.
+  /// DFlash target features (bfloat16) of the last prompt rows before
+  /// `position` that a draft needs to start there; empty without a draft.
   std::vector<std::uint16_t> feats;
 
   std::shared_ptr<GlimmerModel> model;
@@ -848,14 +936,15 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("Glimmer prefill has no remaining input");
     }
-    const std::size_t consumed =
-        std::min(max_input_tokens, prompt.size() - offset);
-    const std::size_t next_position = offset + consumed;
+    std::size_t next_position =
+        offset + std::min(max_input_tokens, prompt.size() - offset);
     if (next_position > max_context_) {
       throw std::runtime_error("Glimmer prompt exceeds the served context");
     }
     const auto prefix = GlimmerEngineTokens(prompt.first(next_position));
     std::string error;
+    GlimmerSession::SyncControl control{.marks = state.prefill_marks(),
+                                        .poll = state.prefill_poll()};
     if (glimmer.speculative_enabled()) {
       // DFlash: capture the tapped-layer features of every prompt row during
       // the prefill; the draft is primed with them once the prompt is complete.
@@ -877,6 +966,7 @@ public:
         if (static_cast<std::size_t>(shared) <= kRecomputeShared)
           glimmer.session().TruncateTo(0);
       }
+      glimmer.BeginFeatures(offset, next_position, state.prefill_marks());
       GlimmerSession::TapSink sink;
       sink.layers.assign(tap_ids.begin(), tap_ids.end());
       // Stage tap rows through pinned memory: a synchronous hipMemcpy into
@@ -893,11 +983,14 @@ public:
       } pinned;
       sink.fn = [&](std::uint32_t layer, const float* d_rows, std::uint32_t n,
                     std::uint32_t start) {
+        glimmer.NoteFeatureStart(start);
+        const auto [lo, hi] = glimmer.WantedFeatures(start, n);
+        if (lo >= hi)
+          return;
         for (std::size_t slot = 0; slot < sink.layers.size(); ++slot) {
           if (sink.layers[slot] != layer)
             continue;
-          const std::size_t elems =
-              static_cast<std::size_t>(n) * glimmer.hidden();
+          const std::size_t elems = (hi - lo) * glimmer.hidden();
           if (elems > pinned.elems) {
             if (pinned.p != nullptr)
               (void)hipFreeHost(pinned.p);
@@ -906,35 +999,38 @@ public:
             if (hipHostMalloc(&pinned.p, elems * sizeof(float)) != hipSuccess)
               throw std::runtime_error("Glimmer DFlash feature capture failed");
           }
-          if (hipMemcpyAsync(pinned.p, d_rows, elems * sizeof(float),
-                             hipMemcpyDeviceToHost, 0) != hipSuccess ||
+          if (hipMemcpyAsync(pinned.p, d_rows + (lo - start) * glimmer.hidden(),
+                             elems * sizeof(float), hipMemcpyDeviceToHost,
+                             0) != hipSuccess ||
               hipStreamSynchronize(0) != hipSuccess)
             throw std::runtime_error("Glimmer DFlash feature capture failed");
-          glimmer.StoreTapRows(
-              slot, start, n,
-              std::span<const float>(static_cast<const float*>(pinned.p), elems));
+          glimmer.StoreTapRows(slot, lo, hi - lo,
+                               static_cast<const float*>(pinned.p));
         }
       };
-      if (!glimmer.session().Sync(prefix, &error, &sink)) {
+      if (!glimmer.session().Sync(prefix, &error, &sink, &control)) {
         glimmer.set_position(0);
         glimmer.ResetSpeculative();
         throw std::runtime_error("Glimmer prefill failed: " + error);
       }
+      next_position = control.synced;
+      glimmer.EndFeatures(offset, next_position);
       if (next_position == prompt.size() &&
           !glimmer.PrimeDraft(prompt.first(next_position))) {
         // Priming refused (e.g. context too long for the draft): decode stays
         // plain autoregressive.
         glimmer.ResetSpeculative();
       }
-    } else if (!glimmer.session().Sync(prefix, &error)) {
+    } else if (!glimmer.session().Sync(prefix, &error, nullptr, &control)) {
       glimmer.set_position(0);
       throw std::runtime_error("Glimmer prefill failed: " + error);
     }
+    next_position = control.synced;
     glimmer.set_position(next_position);
     if (next_position == prompt.size())
       glimmer.recipients().Reset();
     return {
-        .consumed_tokens = consumed,
+        .consumed_tokens = next_position - offset,
         .decode_ready = next_position == prompt.size(),
     };
   }
@@ -1739,12 +1835,68 @@ public:
     descriptor.capabilities.snapshot = true;
     descriptor.capabilities.fork = true;
     descriptor.capabilities.prefix_reuse = true;
+    descriptor.capabilities.prefill_marks = true;
+    descriptor.capabilities.prefill_poll = true;
+    descriptor.capabilities.in_pass_checkpoint = true;
     return descriptor;
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override {
     return CaptureSnapshot(state);
+  }
+
+  // Checkpoints inside a prefill step are cut from the finished state: KV rows
+  // and draft features below a position never change afterwards, and Sync keeps
+  // the logits of the marked positions.
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> SnapshotAt(
+      const TextRunnerState& state, std::size_t position) const override {
+    return Capture(RequireGlimmerState(state), position);
+  }
+  [[nodiscard]] std::size_t SnapshotBytesAt(
+      const TextRunnerState& state, std::size_t position) const override {
+    const auto& glimmer = RequireGlimmerState(state);
+    const std::size_t bytes = glimmer.session().SnapshotPayloadBytes(
+        static_cast<std::uint32_t>(position));
+    if (bytes == 0)
+      throw std::runtime_error("Glimmer snapshot position was not marked");
+    return bytes + FeatureBytes(glimmer, position);
+  }
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t position) const override {
+    if (position <= offset || position >= prompt.size() ||
+        position - offset >= max_input_tokens)
+      return std::nullopt;
+    const auto& glimmer = RequireGlimmerState(state);
+    const std::size_t feats = glimmer.speculative_enabled() &&
+                                      glimmer.WillHaveFeatures(offset, position)
+                                  ? glimmer.FeatureElements(position)
+                                  : 0;
+    return glimmer.session().SnapshotBytesFor(position) +
+           feats * sizeof(std::uint16_t);
+  }
+  [[nodiscard]] TextPrefillStep PrefillThrough(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens, std::size_t position,
+      std::unique_ptr<TextRunnerSnapshot>* captured,
+      const std::function<std::unique_ptr<TextRunnerSnapshot>()>& = {})
+      const override {
+    std::vector<std::size_t> marks(state.prefill_marks().begin(),
+                                   state.prefill_marks().end());
+    if (!std::ranges::binary_search(marks, position))
+      marks.insert(std::ranges::upper_bound(marks, position), position);
+    state.SetPrefillMarks(std::move(marks));
+    auto step = Prefill(state, prompt, offset, max_input_tokens);
+    if (offset + step.consumed_tokens > position) {
+      const auto started = std::chrono::steady_clock::now();
+      *captured = SnapshotAt(state, position);
+      step.checkpoint_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+    }
+    return step;
   }
 
   // ISnapshotCapable: native snapshot/fork contract (OOP Task 2).
@@ -1754,7 +1906,7 @@ public:
     const std::size_t bytes = glimmer.session().SnapshotPayloadBytes();
     if (bytes == 0)
       throw std::runtime_error("Glimmer snapshot has no snapshotable state");
-    return bytes + (glimmer.speculative_enabled() ? glimmer.prompt_feats().size() * sizeof(std::uint16_t) : 0);
+    return bytes + FeatureBytes(glimmer, glimmer.position());
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> CaptureSnapshot(
@@ -1763,19 +1915,7 @@ public:
     if (glimmer.position() != glimmer.session().Length())
       throw std::logic_error(
           "Glimmer snapshot position does not match the computed KV length");
-    std::string error;
-    auto snapshot = glimmer.session().SaveSnapshot(&error);
-    if (snapshot == nullptr)
-      throw std::runtime_error("Glimmer snapshot failed: " + error);
-    std::vector<std::uint16_t> feats;
-    if (glimmer.speculative_enabled()) {
-      const auto& rows = glimmer.prompt_feats();
-      feats.reserve(rows.size());
-      for (const float v : rows)
-        feats.push_back(FloatToBf16(v));
-    }
-    return std::make_unique<GlimmerTextRunnerSnapshot>(
-        model_, std::move(snapshot), glimmer.session().Length(), std::move(feats));
+    return Capture(glimmer, glimmer.position());
   }
 
   void RestoreOrFork(TextRunnerState& state,
@@ -1806,18 +1946,39 @@ public:
       const auto tap_ids = restored.draft().TargetHiddenLayerIds();
       if (!restored.session().EnableDraftTaps(tap_ids, &error))
         throw std::runtime_error("Glimmer draft taps failed: " + error);
-      std::vector<float> feats;
-      if (typed->feats.size() == typed->position * restored.feat_width()) {
-        feats.reserve(typed->feats.size());
-        for (const std::uint16_t h : typed->feats)
-          feats.push_back(Bf16ToFloat(h));
-      }
-      const bool feats_matched = !feats.empty();
-      const auto synced = restored.session().SyncedTokens();
+      const std::size_t rows = typed->feats.size() / restored.feat_width();
+      GlimmerFeatureRows feats{.first = typed->position - rows, .rows = rows};
+      feats.values.resize(typed->feats.size());
+      for (std::size_t i = 0; i < typed->feats.size(); ++i)
+        feats.values[i] = Bf16ToFloat(typed->feats[i]);
       restored.SetPromptFeats(std::move(feats));
-      if (feats_matched && synced.size() == typed->position)
+      const auto synced = restored.session().SyncedTokens();
+      if (rows != 0 && synced.size() == typed->position)
         restored.SetPrimePending({synced.begin(), synced.end()});
     }
+  }
+
+private:
+  [[nodiscard]] static std::size_t FeatureBytes(
+      const GlimmerTextRunnerState& glimmer, std::size_t position) {
+    const auto* rows = glimmer.FeaturesAt(position);
+    return rows == nullptr ? 0 : rows->values.size() * sizeof(std::uint16_t);
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Capture(
+      const GlimmerTextRunnerState& glimmer, std::size_t position) const {
+    std::string error;
+    auto snapshot = glimmer.session().SaveSnapshot(
+        &error, static_cast<std::uint32_t>(position));
+    if (snapshot == nullptr)
+      throw std::runtime_error("Glimmer snapshot failed: " + error);
+    std::vector<std::uint16_t> feats;
+    if (const auto* rows = glimmer.FeaturesAt(position)) {
+      feats.resize(rows->values.size());
+      for (std::size_t i = 0; i < feats.size(); ++i)
+        feats[i] = FloatToBf16(rows->values[i]);
+    }
+    return std::make_unique<GlimmerTextRunnerSnapshot>(
+        model_, std::move(snapshot), position, std::move(feats));
   }
 };
 

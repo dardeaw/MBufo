@@ -1,10 +1,23 @@
 // Glimmer session snapshot round trip (needs weights + GPU; explicit-only).
-// Usage: glimmer_snapshot_roundtrip_test MODEL.gguf [kv=f16|q8] [prompt_tokens=1600]
-//  T1 restore at a prefill-grid boundary (1024) then Sync == cold Sync(full prompt), logits bytes + greedy decode
-//  T2 restore at a non-grid boundary (1000): continuation pieces differ from the cold grid, so only argmax must agree
-//  T3 the snapshot is immutable: mutating the source session afterwards does not change a later restore
-//  T4 payload API: size agrees with SnapshotPayloadBytes, truncated/oversized payloads are rejected, empty session has none
-//  T5 restoring into a session that already holds a longer state replaces it completely
+// Usage: glimmer_snapshot_roundtrip_test MODEL.gguf [kv=f16|q8]
+//        [prompt_tokens=1600]
+//  T1 restore at a prefill-grid boundary (1024) then Sync == cold Sync(full
+//     prompt), logits bytes + greedy decode
+//  T2 restore at a non-grid boundary (1000): continuation pieces differ from
+//  the
+//     cold grid, so only argmax must agree
+//  T3 the snapshot is immutable: mutating the source session afterwards does
+//  not
+//     change a later restore
+//  T4 payload API: size agrees with SnapshotPayloadBytes, truncated/oversized
+//     payloads are rejected, empty session has none
+//  T5 restoring into a session that already holds a longer state replaces it
+//     completely
+//  T6 a checkpoint cut at a mark inside a pass == the state synced exactly to
+//     it; a pass finished early continues to the same result (use
+//     prompt_tokens > 2048 to cover several chunks). Marks are multiples of 4:
+//     the last row of other prompt lengths rounds differently from the same row
+//     inside a longer prompt.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -158,6 +171,50 @@ int main(int argc, char** argv) {
     auto dst = Prefix(*model, prompt, static_cast<std::size_t>(N));
     Check(snap && dst->RestoreSnapshot(*snap, &err) && dst->Length() == 1024, "T5 restore over a longer state shortens it");
     Check(dst->Sync(prompt, &err) && Same(Snap(*dst), ref_logits), "T5 continuation == cold (bitwise)");
+  }
+
+  // ---- T6: marks and early finish ----
+  {
+    const std::vector<std::size_t> marks{
+        700, 1024, static_cast<std::size_t>(N - 100) & ~std::size_t{3}};
+    g::Session::SyncControl control{.marks = marks};
+    auto src = model->CreateSession(&err);
+    Check(src && src->Sync(prompt, &err, nullptr, &control) &&
+              control.synced == prompt.size(),
+          "T6 Sync with marks");
+    Check(Same(Snap(*src), ref_logits),
+          "T6 marks do not change the final logits (bitwise)");
+    for (const std::size_t mark : marks) {
+      auto cut = src->SaveSnapshot(&err, static_cast<std::uint32_t>(mark));
+      auto exact = Prefix(*model, prompt, mark)->SaveSnapshot(&err);
+      Check(cut && exact && cut->length() == mark &&
+                cut->SizeBytes() == exact->SizeBytes(),
+            "T6 cut at " + std::to_string(mark));
+      auto a = model->CreateSession(&err), b = model->CreateSession(&err);
+      if (!cut || !exact || !a->RestoreSnapshot(*cut, &err) ||
+          !b->RestoreSnapshot(*exact, &err))
+        return 1;
+      Check(Same(Snap(*a), Snap(*b)),
+            "T6 logits at the mark == exact prefix (bitwise)");
+      std::vector<std::uint8_t> pa(a->SnapshotPayloadBytes()),
+          pb(b->SnapshotPayloadBytes());
+      Check(
+          a->WriteSnapshot(pa, &err) && b->WriteSnapshot(pb, &err) && pa == pb,
+          "T6 state at the mark == exact prefix (bitwise)");
+    }
+    Check(src->SnapshotPayloadBytes(900) == 0,
+          "T6 an unmarked position has no snapshot");
+
+    g::Session::SyncControl stop{.marks = {},
+                                 .poll = [](double) { return true; }};
+    auto part = model->CreateSession(&err);
+    const bool stopped = part && part->Sync(prompt, &err, nullptr, &stop);
+    Check(stopped && stop.synced == part->Length() &&
+              (N > 2048 ? stop.synced >= 1024 && stop.synced < prompt.size()
+                        : stop.synced == prompt.size()),
+          "T6 early finish keeps " + std::to_string(stop.synced) + " tokens");
+    Check(part->Sync(prompt, &err) && Same(Snap(*part), ref_logits),
+          "T6 continuation after it == cold (bitwise)");
   }
 
   std::printf("%s (%d failure(s))\n", failures == 0 ? "ALL PASS" : "FAILED", failures);

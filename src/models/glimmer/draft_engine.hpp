@@ -89,6 +89,8 @@ class DraftModel final : public std::enable_shared_from_this<DraftModel> {
   [[nodiscard]] bool IsDflash2() const noexcept;
   /// Trained block width (anchor + masks); a DFlash2 proposal drafts at most BlockSize() - 1 tokens.
   [[nodiscard]] std::uint32_t BlockSize() const noexcept;
+  /// Attention window of every draft layer (0 = none).
+  [[nodiscard]] std::uint32_t SlidingWindow() const noexcept;
   [[nodiscard]] const std::vector<std::uint32_t>& TargetLayerIds() const noexcept {
     return target_layer_ids_;
   }

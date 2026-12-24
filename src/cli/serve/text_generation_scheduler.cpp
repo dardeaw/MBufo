@@ -359,7 +359,8 @@ void PublishAdmission(const std::shared_ptr<ScheduledRequest>& request) {
 }
 
 /// Replaces unread progress, so a slow consumer holds at most one update.
-void PublishPromptProgress(const std::shared_ptr<ScheduledRequest>& request) {
+void PublishPromptProgress(const std::shared_ptr<ScheduledRequest>& request,
+                           std::size_t in_flight = 0) {
   if (!request->publish_prompt_progress) {
     return;
   }
@@ -373,7 +374,8 @@ void PublishPromptProgress(const std::shared_ptr<ScheduledRequest>& request) {
   const TextGenerationBackend::PromptProgress progress{
       .total = total,
       .cache = cache,
-      .processed = std::min(cache + request->result.prefill_tokens, total),
+      .processed =
+          std::min(cache + request->result.prefill_tokens + in_flight, total),
       .time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                      now - *request->prefill_start)
                      .count(),
@@ -1426,7 +1428,8 @@ struct TextGenerationScheduler::Impl {
       const std::shared_ptr<ScheduledRequest>& request, bool decoder_runnable,
       bool peer_waiting = false,
       std::deque<std::shared_ptr<ScheduledRequest>>* decoding = nullptr,
-      std::deque<std::shared_ptr<ScheduledRequest>>* capturing = nullptr) {
+      std::deque<std::shared_ptr<ScheduledRequest>>* capturing = nullptr,
+      bool alone = false) {
     try {
       if (CompleteIfStopped(request)) {
         return;
@@ -1442,23 +1445,30 @@ struct TextGenerationScheduler::Impl {
       // take a bigger step (small passes starve MoE GEMMs: 4 concurrent ~1K prompts ran 18% below a single
       // stream on Mistral 5 Nano at 512-row steps).
       const std::size_t peer_budget = std::max(prefill_policy.decode_active_tokens, PeerPrefillTokens());
+      // A pass that can end early on request needs no bound while nobody else
+      // is resident: it stops within one chunk when a request arrives.
+      const bool polled =
+          alone && !bounded_prefill && incremental_prefill_supported &&
+          runner_pool->runner().Descriptor().capabilities.prefill_poll;
       const std::size_t budget =
-          bounded_prefill ? (decoder_runnable
-                                 ? prefill_policy.decode_active_tokens
-                                 : peer_budget)
-                          // A lone prefill on a multi-session server still goes in bounded steps: a
-                          // single call over a 12K-25K prompt blocked admission and cancellation for
-                          // the whole prefill, so a request arriving meanwhile queued for seconds
-                          // (measured on Glimmer: a 10-token request waited 11.5 s behind a 6K prompt).
-                          // Slow-prefill models only (measured < 1000 tok/s): a fast model's
-                          // single pass ends sooner than the wait is felt, and splitting it costs
-                          // 3-9% on Mistral 5 Nano. The first step (rate unknown) is bounded too,
-                          // which is how the rate gets learned.
-                          : (incremental_prefill_supported && runner_pool->capacity() > 1 &&
-                             solo_prefill_tps < 1000.0)
-                                ? std::clamp(static_cast<std::size_t>(solo_prefill_tps * 3.0),
-                                             peer_budget, std::size_t{16384})
-                                : request->runner_request.prompt_tokens();
+          polled ? request->runner_request.prompt_tokens()
+          : bounded_prefill
+              ? (decoder_runnable ? prefill_policy.decode_active_tokens
+                                  : peer_budget)
+          // A lone prefill on a multi-session server still goes in bounded
+          // steps: a single call over a 12K-25K prompt blocked admission and
+          // cancellation for the whole prefill, so a request arriving meanwhile
+          // queued for seconds (measured on Glimmer: a 10-token request
+          // waited 11.5 s behind a 6K prompt). Slow-prefill models only
+          // (measured < 1000 tok/s): a fast model's single pass ends sooner
+          // than the wait is felt, and splitting it costs 3-9% on Mistral 5
+          // Nano. The first step (rate unknown) is bounded too, which is how
+          // the rate gets learned.
+          : (incremental_prefill_supported && runner_pool->capacity() > 1 &&
+             solo_prefill_tps < 1000.0)
+              ? std::clamp(static_cast<std::size_t>(solo_prefill_tps * 3.0),
+                           peer_budget, std::size_t{16384})
+              : request->runner_request.prompt_tokens();
       if ((decoder_runnable || runner_pool->capacity() > 1) &&
           !incremental_prefill_supported) {
         request->result.prefill_fallback_reason =
@@ -1478,16 +1488,39 @@ struct TextGenerationScheduler::Impl {
         });
       }
       const auto start = Clock::now();
+      if (polled) {
+        const std::size_t pending = request->runner_request.prompt_tokens() -
+                                    request->runner_request.prefill_position();
+        request->runner_request.SetPrefillPoll(
+            [this, request, pending, published = start](double done) mutable {
+              progress.fetch_add(1, std::memory_order_relaxed);
+              if (const auto now = Clock::now();
+                  now - published >= std::chrono::seconds(1)) {
+                published = now;
+                PublishPromptProgress(request,
+                                      static_cast<std::size_t>(
+                                          done * static_cast<double>(pending)));
+              }
+              return (runner_pool->capacity() > 1 &&
+                      admission_queue.queued() != 0) ||
+                     admission_queue.stopping() || DeadlineExceeded(request) ||
+                     CancellationRequested(request);
+            });
+      }
       TextPrefillStep step;
       try {
         step = request->runner_request.Prefill(budget);
       } catch (...) {
         if (layered)
           request->runner_request.SetPrefillYield(1, {});
+        if (polled)
+          request->runner_request.SetPrefillPoll({});
         throw;
       }
       if (layered)
         request->runner_request.SetPrefillYield(1, {});
+      if (polled)
+        request->runner_request.SetPrefillPoll({});
       const double step_ms =
           std::chrono::duration<double, std::milli>(Clock::now() - start)
               .count();
@@ -2826,7 +2859,8 @@ struct TextGenerationScheduler::Impl {
                        peer->runner_request.prefill_position() <=
                    prefill_policy.decode_active_tokens;
           });
-      StepPrefill(request, false, !capturing.empty() || short_peer_waiting);
+      StepPrefill(request, false, !capturing.empty() || short_peer_waiting,
+                  nullptr, nullptr, prefilling.empty() && waiting.empty());
       if (!IsTerminal(request)) {
         if (request->runner_request.SnapshotPending()) {
           capturing.push_back(std::move(request));

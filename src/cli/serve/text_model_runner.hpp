@@ -163,6 +163,14 @@ struct TextRunnerCapabilities {
   /// PrefillChunks may run a chunk that ends at a capture frontier (prompt snapshot / checkpoint) short of the
   /// prompt end: the captures run after the step. Verified per engine against sequential output.
   bool prefill_chunks_at_frontier{false};
+  /// Prefill honors the state's prefill marks: SnapshotAt can cut the
+  /// continuation state of each mark after the step, so cache checkpoints do
+  /// not split the pass.
+  bool prefill_marks{false};
+  /// Prefill honors the state's prefill poll: a long step ends within about one
+  /// chunk's time when asked, so a lone prompt may run in one step without
+  /// holding up admission or cancellation.
+  bool prefill_poll{false};
 };
 
 /// Model-owned compatibility identity for restart-safe snapshots.
@@ -346,6 +354,25 @@ public:
       prefill_yield_();
   }
 
+  /// Checkpoint positions inside the coming step (ascending). Honored under the
+  /// prefill_marks capability.
+  void SetPrefillMarks(std::vector<std::size_t> marks) noexcept {
+    prefill_marks_ = std::move(marks);
+  }
+  [[nodiscard]] std::span<const std::size_t> prefill_marks() const noexcept {
+    return prefill_marks_;
+  }
+  /// Called during a prefill step with the fraction done; true asks the step to
+  /// consume less than granted and return soon. Honored under the prefill_poll
+  /// capability.
+  using PrefillPoll = std::function<bool(double)>;
+  void SetPrefillPoll(PrefillPoll poll) noexcept {
+    prefill_poll_ = std::move(poll);
+  }
+  [[nodiscard]] const PrefillPoll& prefill_poll() const noexcept {
+    return prefill_poll_;
+  }
+
   /// Actual request-owned allocations when the provider can measure them.
   [[nodiscard]] virtual TextRunnerMeasuredResources MeasuredResources()
       const noexcept {
@@ -358,6 +385,8 @@ private:
   std::size_t prefill_prompt_end_{};
   std::size_t prefill_yield_groups_{1};
   std::function<void()> prefill_yield_;
+  std::vector<std::size_t> prefill_marks_;
+  PrefillPoll prefill_poll_;
 };
 
 /// Immutable model-owned continuation payload.
@@ -630,6 +659,16 @@ public:
       const TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
       std::size_t, std::size_t) const {
     return std::nullopt;
+  }
+  /// Snapshot of the state as it was after `position` tokens, a mark of the
+  /// last prefill step (prefill_marks capability), and its payload size.
+  [[nodiscard]] virtual std::unique_ptr<TextRunnerSnapshot> SnapshotAt(
+      const TextRunnerState&, std::size_t) const {
+    throw std::logic_error("runner does not support prefill marks");
+  }
+  [[nodiscard]] virtual std::size_t SnapshotBytesAt(const TextRunnerState&,
+                                                    std::size_t) const {
+    throw std::logic_error("runner does not support prefill marks");
   }
   /// Component runners invoke the consumer synchronously while the coherent
   /// boundary is readable. It must drain captures before execution resumes.
@@ -937,6 +976,9 @@ public:
     /// pass unsplit. Effective only when the runner advertises layered
     /// prefill; the callback must not touch this request's state.
     void SetPrefillYield(std::size_t groups, std::function<void()> yield);
+    /// Installs the coming Prefill call's poll
+    /// (TextRunnerState::SetPrefillPoll).
+    void SetPrefillPoll(TextRunnerState::PrefillPoll poll);
     [[nodiscard]] TextPrefillStep Prefill(std::size_t max_input_tokens);
     /// Merged plain-advance + prefill-chunk step (P3): coworkers are prepared
     /// decode requests whose pending selections ride the same batch. Returns

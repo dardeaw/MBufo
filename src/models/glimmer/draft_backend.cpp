@@ -11,13 +11,12 @@
 
 #include <algorithm>
 #include <cstdint>
-
-#include "src/core/speculative/draft_registry.hpp"
-
 #include <cstdio>
 #include <cstdlib>
-#include "src/models/glimmer/engine.hpp"
+#include <limits>
 
+#include "src/core/speculative/draft_registry.hpp"
+#include "src/models/glimmer/engine.hpp"
 
 namespace mbufo::models::glimmer {
 
@@ -118,29 +117,42 @@ std::unique_ptr<GlimmerDflashDraftBackend> GlimmerDflashDraftBackend::Create(
   return CreateFromShared(std::move(shared), max_draft_tokens, error_msg);
 }
 
+std::size_t GlimmerDflashDraftBackend::ContextRows() const noexcept {
+  const std::size_t window = draft_model_->SlidingWindow();
+  // The visible range is aligned down to 4 rows and a block may rewind behind
+  // the frontier by its own length.
+  return window == 0 ? std::numeric_limits<std::size_t>::max()
+                     : window + 2 * (kMaxDraftTokens + 1);
+}
+
 bool GlimmerDflashDraftBackend::PrimeTargetContext(
     const speculative::DraftTargetContext& context) {
-  Reset();
   if (context.prompt_tokens.empty() || context.hidden_size != feat_width_ ||
       context.prompt_hidden_states.size() !=
           context.prompt_tokens.size() * feat_width_) {
+    Reset();
     return false;
   }
-  const auto rows = static_cast<std::uint32_t>(context.prompt_tokens.size());
-  if (rows > draft_model_->MaxContext()) {
+  return PrimeWindow(context.prompt_hidden_states, 0);
+}
+
+bool GlimmerDflashDraftBackend::PrimeWindow(std::span<const float> features,
+                                            std::uint32_t first) {
+  Reset();
+  if (features.empty() || features.size() % feat_width_ != 0)
     return false;
-  }
+  const auto rows = static_cast<std::uint32_t>(features.size() / feat_width_);
+  if (rows > draft_model_->MaxContext() ||
+      first > draft_model_->MaxContext() - rows)
+    return false;
   std::string error;
-  if (!draft_session_->PrimeRows(context.prompt_hidden_states, rows, 0,
-                                 &error)) {
+  if (!draft_session_->PrimeRows(features, rows, first, &error))
     return false;
-  }
   // Carry the last primed row: the next block overwrites position rows-1
   // with the anchor, and the commit restores it from this saved copy
   // (reference: the verify batch re-injects the anchor position with true
   // target features).
-  tail_feats_.assign(context.prompt_hidden_states.end() - feat_width_,
-                     context.prompt_hidden_states.end());
+  tail_feats_.assign(features.end() - feat_width_, features.end());
   has_tail_ = true;
   primed_ = true;
   return true;

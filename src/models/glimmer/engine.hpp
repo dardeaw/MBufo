@@ -170,6 +170,19 @@ class Session final {
   [[nodiscard]] static bool PrefillBatch(std::span<const ChunkItem> chunks, std::string* error_msg = nullptr,
                                          bool* refused = nullptr);
 
+  /// Optional controls of one Sync call.
+  struct SyncControl {
+    /// Ascending prefix lengths (inside the forwarded range) whose continuation
+    /// state SaveSnapshot can cut after the call, so a cache checkpoint does
+    /// not have to end a prefill pass.
+    std::span<const std::size_t> marks;
+    /// Polled between device passes with the fraction done; true asks for an
+    /// early finish. The call then keeps only the leading chunks it can still
+    /// complete within about one chunk's time, never less than one.
+    std::function<bool(double)> poll;
+    /// Out: prompt tokens synced (all of them unless finished early).
+    std::size_t synced{0};
+  };
   /// Reprocesses the prompt in 512-token chunks. Append-only growth
   /// (the new prompt extends the previously synced prefix) forwards only
   /// the delta; anything else falls back to a full resync from 0.
@@ -177,7 +190,8 @@ class Session final {
   /// for draft priming).
   [[nodiscard]] bool Sync(std::span<const std::int32_t> prompt,
                           std::string* error_msg = nullptr,
-                          TapSink* tap = nullptr);
+                          TapSink* tap = nullptr,
+                          SyncControl* control = nullptr);
   /// Rows that replace the token embeddings of [first, first + count) (image
   /// features, [count][hidden] F32 on the device, valid until replaced). `key`
   /// identifies the content: a different key forgets the synced prefix so
@@ -277,14 +291,24 @@ class Session final {
   void TruncateTo(std::uint32_t n) noexcept;
   [[nodiscard]] std::int32_t SampleGreedy();
 
-  /// Snapshot of the computed state: header + synced-token ledger + last logits + KV rows [0, Length()) of every layer
-  /// (F16 planes or blocked Q8 rows, copied as stored). Returns 0 bytes when nothing is computed or when the length no
-  /// longer equals the synced prompt (tokens were Evaluate()d past it). The DFlash draft keeps its own state outside
-  /// this session, so a runner with a draft must not snapshot.
-  [[nodiscard]] std::size_t SnapshotPayloadBytes() const noexcept;
-  [[nodiscard]] bool WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg = nullptr) const;
+  /// Snapshot of the computed state: header + synced-token ledger + last logits
+  /// + KV rows [0, Length()) of every layer (F16 planes or blocked Q8 rows,
+  /// copied as stored). Returns 0 bytes when nothing is computed or when the
+  /// length no longer equals the synced prompt (tokens were Evaluate()d past
+  /// it). The DFlash draft keeps its own state outside this session, so a
+  /// runner with a draft must not snapshot. `length` (0 = Length()) cuts the
+  /// state at an earlier position; its last logits exist only for the marks of
+  /// the Sync that computed it.
+  [[nodiscard]] std::size_t SnapshotPayloadBytes(
+      std::uint32_t length = 0) const noexcept;
+  /// Payload size of any `length`-token state of this model and KV format.
+  [[nodiscard]] std::size_t SnapshotBytesFor(std::size_t length) const noexcept;
+  [[nodiscard]] bool WriteSnapshot(std::span<std::uint8_t> destination,
+                                   std::string* error_msg = nullptr,
+                                   std::uint32_t length = 0) const;
   [[nodiscard]] bool RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg = nullptr);
-  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(std::string* error_msg = nullptr) const;
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(
+      std::string* error_msg = nullptr, std::uint32_t length = 0) const;
   [[nodiscard]] bool RestoreSnapshot(const SessionSnapshot& snapshot, std::string* error_msg = nullptr);
 
  private:

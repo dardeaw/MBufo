@@ -476,6 +476,18 @@ struct Session::Impl {
   std::uint32_t capacity{0};
   std::uint32_t length{0};
   std::vector<float> host_logits;
+  /// Logits after the prefix lengths marked by the last Sync (cache checkpoints
+  /// inside a pass).
+  std::vector<std::pair<std::uint32_t, std::vector<float>>> marks;
+  [[nodiscard]] const std::vector<float>* LogitsAt(
+      std::uint32_t at) const noexcept {
+    if (at == length)
+      return &host_logits;
+    for (const auto& mark : marks)
+      if (mark.first == at)
+        return &mark.second;
+    return nullptr;
+  }
   std::optional<std::uint32_t> round_logprobs;
   std::vector<sampling::TokenLogprobs> last_round_logprobs;
   /// Previously synced prompt tokens: append-only growth forwards only the
@@ -2792,8 +2804,11 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
   return true;
 }
 
-bool Session::Sync(std::span<const std::int32_t> prompt,
-                   std::string* error_msg, TapSink* tap) {
+bool Session::Sync(std::span<const std::int32_t> prompt, std::string* error_msg,
+                   TapSink* tap, SyncControl* control) {
+  if (control != nullptr)
+    control->synced = prompt.size();
+  impl_->marks.clear();
   if (prompt.size() > impl_->capacity) {
     if (error_msg != nullptr)
       *error_msg = "prompt exceeds glimmer KV capacity";
@@ -2829,9 +2844,29 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   } else {
     impl_->length = 0;
   }
-  // Even split into ceil(n / kMaxChunk) chunks: a short tail chunk would pay a whole-model weight dequantize for a
-  // handful of tokens (and fall under the tiled GEMM's 256-token floor). Per-token results do not depend on how
-  // the prompt is chunked.
+  // Even split into ceil(n / kMaxChunk) chunks: a short tail chunk would pay a
+  // whole-model weight dequantize for a handful of tokens (and fall under the
+  // tiled GEMM's 256-token floor). Per-token results do not depend on how the
+  // prompt is chunked. Logits of the marked prefixes inside rows [off, off +
+  // len) of `rows`, the residual stream after the last layer.
+  const auto record_marks = [&](float* rows, std::size_t off, std::size_t len) {
+    if (control == nullptr)
+      return;
+    auto& impl = *impl_;
+    const std::size_t hidden = model_->weights_->config.hidden_size;
+    for (const std::size_t mark : control->marks) {
+      if (mark <= off || mark > off + len || mark == prompt.size())
+        continue;
+      float* const saved =
+          std::exchange(impl.hidden, rows + (mark - 1 - off) * hidden);
+      ForwardFinish(*this, 1, static_cast<std::uint32_t>(mark - 1), 0,
+                    /*all_logits=*/false);
+      (void)hipStreamSynchronize(0);
+      impl.hidden = saved;
+      impl.marks.emplace_back(static_cast<std::uint32_t>(mark),
+                              impl.host_logits);
+    }
+  };
   const std::size_t total_tokens = prompt.size() - start;
   const std::size_t n_chunks = (total_tokens + kMaxChunk - 1) / kMaxChunk;
   if (total_tokens >= kMinSegmentRows && impl_->predq_arena != nullptr &&
@@ -2860,9 +2895,12 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
     };
     Span last{};
     std::size_t last_segment = start;
+    const std::size_t layers = w.config.num_layers;
+    bool finish_early = false;
+    double done_rows = 0.0;  // rows x layers finished
     for (std::size_t segments =
              (total_tokens + kSegmentRows - 1) / kSegmentRows;
-         seg_start < prompt.size();
+         seg_start < prompt.size() && !finish_early;
          seg_start = last.off + last.len, --segments) {
       const std::size_t seg_end =
           seg_start +
@@ -2875,7 +2913,6 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
         chunks.push_back({off, len});
         off += len;
       }
-      last = chunks.back();
       last_segment = seg_start;
       for (const Span& c : chunks) {
         std::vector<std::int32_t> host_tokens(prompt.begin() + c.off,
@@ -2907,7 +2944,21 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
                                                    static_cast<int>(t->type),
                                                    t->rows, t->cols, stream);
         }
-        for (const Span& c : chunks) {
+        for (std::size_t at = 0; at < chunks.size(); ++at) {
+          const Span c = chunks[at];
+          if (control != nullptr && control->poll && !finish_early) {
+            (void)hipStreamSynchronize(stream);
+            if (control->poll(done_rows / (static_cast<double>(total_tokens) *
+                                           static_cast<double>(layers)))) {
+              // Work already spent on later chunks is lost, so keep as many as
+              // fit the time one chunk takes.
+              finish_early = true;
+              chunks.resize(std::clamp<std::size_t>(layers / (layers - il), 1,
+                                                    chunks.size()));
+              if (at >= chunks.size())
+                break;
+            }
+          }
           const std::uint32_t n = static_cast<std::uint32_t>(c.len);
           impl.hidden = slice(c);
           set_pos(c.off);
@@ -2918,8 +2969,11 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
                            /*try_unified=*/UnifiedBatchEnabled());
           ForwardLayerPost(*this, il, n, static_cast<std::uint32_t>(c.off),
                            stream, tap);
+          done_rows += static_cast<double>(n);
         }
       }
+      last = chunks.back();
+      record_marks(impl.hidden_all, seg_start, last.off + last.len - seg_start);
     }
     impl.predq.count = 0;
     seg_start = last_segment;
@@ -2928,6 +2982,10 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
     ForwardFinish(*this, static_cast<std::uint32_t>(last.len), static_cast<std::uint32_t>(last.off), stream,
                   /*all_logits=*/false);
     impl.hidden = saved_hidden;
+    const std::size_t synced = last.off + last.len;
+    if (control != nullptr)
+      control->synced = synced;
+    prompt = prompt.first(synced);
   } else {
     std::size_t chunks_left = n_chunks;
     for (std::size_t off = start; off < prompt.size(); --chunks_left) {
@@ -2935,6 +2993,14 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
       if (!Forward(prompt.subspan(off, len), static_cast<std::uint32_t>(off),
                    error_msg, /*all_logits=*/false, tap))
         return false;
+      if (control != nullptr && !control->marks.empty()) {
+        record_marks(impl_->hidden, off, len);
+        // The marks reuse the logits and the length of this chunk's own
+        // frontier: put them back.
+        if (!impl_->marks.empty() && off + len == prompt.size())
+          ForwardFinish(*this, static_cast<std::uint32_t>(len),
+                        static_cast<std::uint32_t>(off), 0);
+      }
       off += len;
     }
   }
@@ -3059,35 +3125,56 @@ bool CopyPageableToDevice(void* dst_device, const void* src_pageable,
 
 }  // namespace
 
-std::size_t Session::SnapshotPayloadBytes() const noexcept {
-  const auto& impl = *impl_;
-  if (impl.length == 0 || impl.host_logits.empty() || !impl.synced_.ValidFor(impl.length)) return 0;
+std::size_t Session::SnapshotBytesFor(std::size_t length) const noexcept {
   const auto& c = model_->weights_->config;
   const bool blocked = model_->options_.kv_cache_quant == "q8";
-  return sizeof(SnapshotHeader) + impl.synced_.Tokens().size() * sizeof(std::int32_t) +
-         impl.host_logits.size() * sizeof(float) +
-         static_cast<std::size_t>(c.num_layers) * 2 * impl.length * SnapKvRowBytes(c, blocked);
+  return sizeof(SnapshotHeader) + length * sizeof(std::int32_t) +
+         impl_->host_logits.size() * sizeof(float) +
+         static_cast<std::size_t>(c.num_layers) * 2 * length *
+             SnapKvRowBytes(c, blocked);
 }
 
-bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
+std::size_t Session::SnapshotPayloadBytes(std::uint32_t length) const noexcept {
   const auto& impl = *impl_;
-  const std::size_t total = SnapshotPayloadBytes();
+  if (impl.length == 0 || impl.host_logits.empty() ||
+      !impl.synced_.ValidFor(impl.length))
+    return 0;
+  if (length == 0)
+    length = impl.length;
+  return length <= impl.length && impl.LogitsAt(length) != nullptr
+             ? SnapshotBytesFor(length)
+             : 0;
+}
+
+bool Session::WriteSnapshot(std::span<std::uint8_t> destination,
+                            std::string* error_msg,
+                            std::uint32_t length) const {
+  const auto& impl = *impl_;
+  const std::size_t total = SnapshotPayloadBytes(length);
   if (total == 0) return SnapFail(error_msg, "glimmer session has no snapshotable state");
   if (destination.size() != total) return SnapFail(error_msg, "glimmer snapshot destination has the wrong size");
+  if (length == 0)
+    length = impl.length;
+  const std::vector<float>& logits = *impl.LogitsAt(length);
   const auto& c = model_->weights_->config;
   const bool blocked = model_->options_.kv_cache_quant == "q8";
   const std::uint32_t rb = SnapKvRowBytes(c, blocked);
-  const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, impl.length, blocked ? 1u : 0u, c.num_layers, rb,
-                              static_cast<std::uint32_t>(impl.host_logits.size()),
-                              static_cast<std::uint32_t>(impl.synced_.Tokens().size())};
+  const SnapshotHeader header{kSnapshotMagic,
+                              kSnapshotVersion,
+                              length,
+                              blocked ? 1u : 0u,
+                              c.num_layers,
+                              rb,
+                              static_cast<std::uint32_t>(logits.size()),
+                              length};
   std::uint8_t* out = destination.data();
   std::memcpy(out, &header, sizeof(header));
   out += sizeof(header);
-  std::memcpy(out, impl.synced_.Tokens().data(), impl.synced_.Tokens().size() * sizeof(std::int32_t));
-  out += impl.synced_.Tokens().size() * sizeof(std::int32_t);
-  std::memcpy(out, impl.host_logits.data(), impl.host_logits.size() * sizeof(float));
-  out += impl.host_logits.size() * sizeof(float);
-  const std::size_t bytes = static_cast<std::size_t>(impl.length) * rb;
+  std::memcpy(out, impl.synced_.Tokens().data(), length * sizeof(std::int32_t));
+  out += length * sizeof(std::int32_t);
+  std::memcpy(out, logits.data(), logits.size() * sizeof(float));
+  out += logits.size() * sizeof(float);
+  const std::size_t bytes = static_cast<std::size_t>(length) * rb;
   PinnedSlab pinned;
   const std::size_t slab = std::min(bytes, kSnapSlabBytes);
   if (slab == 0 || hipHostMalloc(&pinned.ptr, slab) != hipSuccess)
@@ -3152,16 +3239,18 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   return true;
 }
 
-std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(std::string* error_msg) const {
-  const std::size_t total = SnapshotPayloadBytes();
+std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
+    std::string* error_msg, std::uint32_t length) const {
+  const std::size_t total = SnapshotPayloadBytes(length);
   if (total == 0) {
     (void)SnapFail(error_msg, "glimmer session has no snapshotable state");
     return nullptr;
   }
   std::unique_ptr<SessionSnapshot> snapshot(new SessionSnapshot());
   snapshot->payload_.resize(total);
-  if (!WriteSnapshot(snapshot->payload_, error_msg)) return nullptr;
-  snapshot->length_ = impl_->length;
+  if (!WriteSnapshot(snapshot->payload_, error_msg, length))
+    return nullptr;
+  snapshot->length_ = length != 0 ? length : impl_->length;
   return snapshot;
 }
 

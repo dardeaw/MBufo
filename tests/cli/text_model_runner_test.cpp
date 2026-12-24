@@ -646,6 +646,64 @@ public:
   }
 };
 
+void TestMarkedCheckpointsDoNotSplitThePass() {
+  class MarksRunner final : public SnapshotRunner {
+  public:
+    using SnapshotRunner::SnapshotRunner;
+    TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = SnapshotRunner::Descriptor();
+      descriptor.max_context = 32768;
+      descriptor.capabilities.prefill_marks = true;
+      return descriptor;
+    }
+    TextPrefillStep Prefill(TextRunnerState& state,
+                            std::span<const TextRunnerToken> prompt,
+                            std::size_t offset,
+                            std::size_t budget) const override {
+      marks.assign(state.prefill_marks().begin(), state.prefill_marks().end());
+      return SnapshotRunner::Prefill(state, prompt, offset,
+                                     std::min(budget, step_limit));
+    }
+    std::unique_ptr<TextRunnerSnapshot> SnapshotAt(
+        const TextRunnerState&, std::size_t position) const override {
+      Expect(std::ranges::find(marks, position) != marks.end(),
+             "only marked positions are cut from a finished step");
+      return std::make_unique<FakeSnapshot>(position, 0, std::nullopt);
+    }
+    std::size_t SnapshotBytesAt(const TextRunnerState&,
+                                std::size_t) const override {
+      return sizeof(FakeSnapshot);
+    }
+    mutable std::vector<std::size_t> marks;
+    std::size_t step_limit{32768};
+  };
+  for (const std::size_t limit : {std::size_t{32768}, std::size_t{5000}}) {
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<MarksRunner>(stats, 64, 256, 4096);
+    runner->step_limit = limit;  // 5000: the runner finishes a step early
+    TextRunnerPool pool(runner, 1);
+    std::vector<TextRunnerToken> prompt(10000, 1);
+    auto original = pool.Acquire(prompt);
+    while (!original.prefill_complete())
+      (void)original.Prefill(32768);
+    original.Commit();
+    Expect(stats->prefill_spans == (limit > 10000
+                                        ? std::vector<std::size_t>{10000}
+                                        : std::vector<std::size_t>{5000, 5000}),
+           "checkpoints inside a step do not end it");
+    prompt[9000] = 2;
+    auto late = pool.Acquire(prompt);
+    Expect(late.cached_prompt_tokens() == 8192,
+           "a late edit resumes from a checkpoint cut inside the pass");
+    late.Invalidate();
+    prompt[4500] = 3;
+    auto early = pool.Acquire(prompt);
+    Expect(early.cached_prompt_tokens() == 4096,
+           "every checkpoint inside the pass is retained");
+    early.Invalidate();
+  }
+}
+
 void TestInPassStableCheckpoint() {
   auto stats = std::make_shared<FakeStats>();
   TextRunnerPool pool(std::make_shared<InPassRunner>(stats), 1);
@@ -2595,6 +2653,7 @@ int main() {
   // The cache warning assertion in this binary matches the plain "[WARN]
   // [cache]" text captured from a redirected sink; a TTY stderr tints it.
   ::setenv("NO_COLOR", "1", 1);
+  TestMarkedCheckpointsDoNotSplitThePass();
   TestInPassStableCheckpoint();
   TestInPassFailureRetainsOnlyCompletedCheckpoints();
   TestNewImageGetsAStableCheckpoint();

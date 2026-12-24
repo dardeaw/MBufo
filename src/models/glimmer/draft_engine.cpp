@@ -241,6 +241,10 @@ std::uint32_t DraftModel::HiddenSize() const noexcept {
   return weights_ != nullptr ? weights_->config.hidden_size : 0;
 }
 
+std::uint32_t DraftModel::SlidingWindow() const noexcept {
+  return weights_->config.sliding_window;
+}
+
 bool DraftModel::IsDflash2() const noexcept {
   return weights_ != nullptr && weights_->config.dflash2();
 }

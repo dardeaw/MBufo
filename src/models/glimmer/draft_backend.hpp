@@ -100,6 +100,16 @@ class GlimmerDflashDraftBackend final : public speculative::IDraftBackend {
   [[nodiscard]] bool PrimeTargetContext(
       const speculative::DraftTargetContext& context) override;
 
+  /// Primes with the fused features of rows [first, first + rows) only. Every
+  /// draft layer attends inside the sliding window, so the last ContextRows()
+  /// rows before the frontier (or all of a shorter prefix) give the same
+  /// proposals as the whole prefix.
+  [[nodiscard]] bool PrimeWindow(std::span<const float> features,
+                                 std::uint32_t first);
+  /// Trailing target rows a primed draft can still read; SIZE_MAX when the
+  /// draft has no window.
+  [[nodiscard]] std::size_t ContextRows() const noexcept;
+
   [[nodiscard]] bool AppendTargetContext(
       const speculative::DraftTargetContext& context,
       std::uint32_t position) override;
