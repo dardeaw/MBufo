@@ -342,8 +342,22 @@ bool MossDitNpu::Block(std::vector<float>* x, std::size_t Si, std::size_t St,
   bool attn_done = false;
   if (engine_ != nullptr && S >= 1024) {
     std::string flash_error;
+    const auto t_flash = std::chrono::steady_clock::now();
     attn_done = engine_->FlashAttention(q.data(), k.data(), v.data(), S,
                                         cfg_.heads, ctx.data(), &flash_error);
+    if (attn_done) {
+      Prof().flash_ms += ProfMs(t_flash);
+      ++Prof().flash_calls;
+    } else if (std::getenv("NPU_DIT_PROF") != nullptr) {
+      static thread_local bool reported = false;
+      if (!reported) {
+        reported = true;
+        std::fprintf(stderr,
+                     "[moss-attn] flash failed S=%zu heads=%zu err=%s sup=%d\n",
+                     S, cfg_.heads, flash_error.c_str(),
+                     int(engine_->FlashAttentionSupports(S, cfg_.heads)));
+      }
+    }
   }
   if (!attn_done) {
     HostAttentionParams hp;
@@ -352,7 +366,9 @@ bool MossDitNpu::Block(std::vector<float>* x, std::size_t Si, std::size_t St,
     hp.kv_heads = cfg_.heads;
     hp.head_dim = cfg_.head_dim;
     hp.scale = 1.0F / std::sqrt((float)cfg_.head_dim);
+    const auto t_host = std::chrono::steady_clock::now();
     HostAttention(q.data(), k.data(), v.data(), hp, ctx.data());
+    Prof().host_attn_ms += ProfMs(t_host);
   }
   std::vector<float> o;
   if (!lin_.Run(p + "proj.o.weight", "", ctx, S, D, D, &o, npu_ms, error)) {
@@ -367,19 +383,37 @@ bool MossDitNpu::Block(std::vector<float>* x, std::size_t Si, std::size_t St,
                 npu_ms, error)) {
     return false;
   }
-  for (std::size_t r = 0; r < S; ++r) {
-    float* row = ug.data() + r * 2 * cfg_.ffn;
-    for (std::size_t c = 0; c < cfg_.ffn; ++c) {
-      row[c] = Situ(row[c], row[cfg_.ffn + c]);
-    }
+  // SiTU + compaction are pure per-row host work (3 transcendentals per
+  // element); run them on the shared PoolFor pool like the text embedder
+  // and the other DiT backends do. Serial, this loop alone was roughly
+  // half of every block's wall time (S*ffn tanh/exp evaluations).
+  {
+    const auto t_swiglu = std::chrono::steady_clock::now();
+    PoolFor(
+        S,
+        [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            float* row = ug.data() + r * 2 * cfg_.ffn;
+            for (std::size_t c = 0; c < cfg_.ffn; ++c) {
+              row[c] = Situ(row[c], row[cfg_.ffn + c]);
+            }
+          }
+        },
+        16);
+    Prof().h_swiglu_ms += ProfMs(t_swiglu);
   }
   // Compact the hidden halves to the front (resize would keep row pairs).
   {
     std::vector<float> compact(S * cfg_.ffn);
-    for (std::size_t r = 0; r < S; ++r) {
-      std::copy_n(ug.data() + r * 2 * cfg_.ffn, cfg_.ffn,
-                  compact.data() + r * cfg_.ffn);
-    }
+    PoolFor(
+        S,
+        [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            std::copy_n(ug.data() + r * 2 * cfg_.ffn, cfg_.ffn,
+                        compact.data() + r * cfg_.ffn);
+          }
+        },
+        16);
     ug = std::move(compact);
   }
   std::vector<float> down;

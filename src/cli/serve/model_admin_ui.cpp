@@ -1739,7 +1739,17 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const res = await rawFetch(input, opts);
         const url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
         if (res.status === 401 && url.startsWith('/admin') && !url.startsWith('/admin/auth/')) {
-          handleWebAuthRequired('Authentication required or session expired. Enter Web UI password to continue.');
+          let code = '';
+          try {
+            const j = await res.clone().json();
+            code = (j && j.error && j.error.code) || '';
+          } catch (_) {}
+          // hf_auth_required = HF token missing/invalid for a gated repo;
+          // the download flow surfaces that itself. Everything else
+          // (web_auth_required, invalid_api_key, unparseable) locks.
+          if (code !== 'hf_auth_required') {
+            handleWebAuthRequired('Authentication required or session expired. Enter Web UI password to continue.');
+          }
         }
         return res;
       };
@@ -1935,12 +1945,16 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       qsel.disabled = true;
       qsel.innerHTML = '<option value="">⏳ loading certified bundles…</option>';
       const bundles = [];
+      let sawHfAuth = false;
       for (const repo of repos) {
         let data;
         try {
           const res = await fetch('/admin/hf/files?repo=' + encodeURIComponent(repo), { cache: 'no-store' });
           data = await res.json();
-          if (!res.ok) continue;
+          if (!res.ok) {
+            if (data && data.error && data.error.code === 'hf_auth_required') sawHfAuth = true;
+            continue;
+          }
         } catch (_) { continue; }
         const files = data.files || [];
         let mains = files.filter(f => f.support === 'certified');
@@ -1957,7 +1971,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       window._dlBundles = bundles;
       if (!bundles.length) {
         qsel.innerHTML = '<option value="">No certified quant in registered repos</option>';
-        info.textContent = 'No certified bundle found: this series has no certified quant in its registered repos yet.';
+        info.textContent = sawHfAuth
+          ? 'HuggingFace authentication required: this series lives in a gated/private repo. Set a valid HF_TOKEN on the server (or pass X-HF-Token) and try again.'
+          : 'No certified bundle found: this series has no certified quant in its registered repos yet.';
         info.style.display = 'block';
         return;
       }

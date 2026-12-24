@@ -436,6 +436,7 @@ class MossNpuBackend final : public ImageBackend {
         (*vel)[i] = (z[i] - tmp[i]) / dt;
     };
     t0 = Clock::now();
+    dit::DitProfReset();
     const float guidance = 3.0F;
     const std::vector<std::uint32_t> uncond_skip = {22};
     for (int i = 0; i < steps; ++i) {
@@ -452,6 +453,8 @@ class MossNpuBackend final : public ImageBackend {
       }
     }
     res.metrics.denoise_ms = Ms(t0);
+    if (std::getenv("NPU_DIT_PROF") != nullptr)
+      dit::DitProfPrint("moss-denoise");
     dump("zfinal", z);
     // --- BN denorm + 2x2 unpack -> VAE decode ([32, 2Ht, 2Wt])
     t0 = Clock::now();
