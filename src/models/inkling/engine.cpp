@@ -55,7 +55,7 @@ inline void AnonFree(void* pointer, std::size_t bytes) noexcept {
 }
 #endif
 
-constexpr std::uint32_t kChunk = 512;  // mirrors Session::kChunk (< sliding_window 1024)
+constexpr std::uint32_t kChunk = 2048;              // mirrors Session::kChunk
 constexpr float kAttnScale = 0.08838834764831845F;  // 1/sqrt(128)
 constexpr float kResAttnScale = 0.02083333333333333F;  // 1/sqrt(2304), documented choice
 constexpr float kQkClip = 22.627416610717773F;
@@ -1270,16 +1270,6 @@ Session::~Session() {
 }
 
 bool Session::Init(std::string* error_msg) {
-  // SWA/KV build contract (OOP Task 4): the prefill chunk must be strictly
-  // smaller than the sliding window, or attention silently corrupts at the
-  // chunk boundary. Fails load fast instead of miscomputing.
-  if (const std::string violation =
-          ::mbufo::core::engine::ValidateChunkAgainstWindow(
-              kChunk, model_->weights_->config.sliding_window);
-      !violation.empty()) {
-    if (error_msg != nullptr) *error_msg = "inkling: " + violation;
-    return false;
-  }
   if (!Check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking),
              error_msg, "stream create")) {
     return false;
@@ -1347,11 +1337,11 @@ bool Session::Init(std::string* error_msg) {
     }
     kv_mode_ = !blocked ? KvMode::kF16
                         : (v4 ? KvMode::kK8V4 : KvMode::kQ8);
-    if (kv_mode_ != KvMode::kF16 &&
-        (cfg.num_q_heads != cfg.num_kv_heads * 3U || cfg.head_dim != 128U)) {
+    if (cfg.num_q_heads != cfg.num_kv_heads * 3U || cfg.head_dim != 128U ||
+        cfg.sliding_window % 64U != 0U) {
       if (error_msg != nullptr) {
         *error_msg =
-            "inkling: blocked KV needs qpg==3, head_dim==128 geometry";
+            "inkling: attention needs qpg==3, head_dim==128, window%64==0";
       }
       return false;
     }
@@ -1388,9 +1378,18 @@ bool Session::Init(std::string* error_msg) {
     return true;
   };
 
-  if (!alloc(&d_tokens_, kChunk, "d_tokens") ||
-      !alloc(&d_pos_, 1, "d_pos") ||
+  // Per-slot expert rows are F16 on wide batches; the F32 paths fill at most n
+  // rows (or 8 * kTopK slots), so half the slots cover both.
+  if (!alloc(&d_tokens_, kChunk, "d_tokens") || !alloc(&d_pos_, 1, "d_pos") ||
       !alloc(&d_store_pos_, 1, "d_store_pos") ||
+      !alloc(&d_linear_k_,
+             (static_cast<std::size_t>(cfg.sliding_window) + kChunk) *
+                 kv_row_stride_k_,
+             "d_linear_k") ||
+      !alloc(&d_linear_v_,
+             (static_cast<std::size_t>(cfg.sliding_window) + kChunk) *
+                 kv_row_stride_v_,
+             "d_linear_v") ||
       !alloc(&d_hidden_, kChunk * h, "d_hidden") ||
       !alloc(&d_normed_, kChunk * h, "d_normed") ||
       !alloc(&d_fuse_a_, kChunk * h, "d_fuse_a") ||
@@ -1403,7 +1402,8 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_sink_, kChunk * cfg.num_q_heads, "d_sink") ||
       !alloc(&d_gate_, kChunk * q_dim, "d_gate") ||
       !alloc(&d_attn_out_, kChunk * q_dim, "d_attn_out") ||
-      !alloc(&d_attn_splitk_, 32ULL * cfg.num_q_heads * 32ULL * 130ULL, "d_attn_splitk") ||
+      !alloc(&d_attn_splitk_, 32ULL * cfg.num_q_heads * 32ULL * 130ULL,
+             "d_attn_splitk") ||
       !alloc(&d_proj_out_, kChunk * h, "d_proj_out") ||
       !alloc(&d_conv_delta_, kChunk * 32, "d_conv_delta") ||
       !alloc(&d_tau_, kChunk, "d_tau") ||
@@ -1412,10 +1412,10 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_exp_weights_, slots, "d_exp_weights") ||
       !alloc(&d_x16_, kChunk * x16_cols, "d_x16") ||
       !alloc(&d_expert_in16_, kChunk * h, "d_expert_in16") ||
-      !alloc(&d_expert_gu_, slots * fused, "d_expert_gu") ||
-      !alloc(&d_expert_act_, slots * ff, "d_expert_act") ||
+      !alloc(&d_expert_gu_, slots * fused / 2, "d_expert_gu") ||
+      !alloc(&d_expert_act_, slots * ff / 2, "d_expert_act") ||
       !alloc(&d_expert_act16_, slots * ff, "d_expert_act16") ||
-      !alloc(&d_expert_down_, slots * h, "d_expert_down") ||
+      !alloc(&d_expert_down_, slots * h / 2, "d_expert_down") ||
       !alloc(&d_moe_out_, kChunk * h, "d_moe_out") ||
       !alloc(&d_moe_counts_, cfg.expert_count, "d_moe_counts") ||
       !alloc(&d_moe_pad_bounds_, cfg.expert_count + 1, "d_moe_pad_bounds") ||
@@ -1438,10 +1438,10 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_kvmsg_, kChunk * h, "d_kvmsg") ||
       !alloc(&d_msgv_, kChunk * h, "d_msgv") ||
       !alloc(&d_msgm_, kChunk * h, "d_msgm") ||
-      !alloc(&d_prevbank_,
-             kChunk * static_cast<std::size_t>(kMaxSnaps) * h, "d_prevbank") ||
-      !alloc(&d_snaps_,
-             kChunk * static_cast<std::size_t>(kMaxSnaps) * h, "d_snaps") ||
+      !alloc(&d_prevbank_, kChunk * static_cast<std::size_t>(kMaxSnaps) * h,
+             "d_prevbank") ||
+      !alloc(&d_snaps_, kChunk * static_cast<std::size_t>(kMaxSnaps) * h,
+             "d_snaps") ||
       !alloc(&d_h5_, kChunk * h, "d_h5") ||
       !alloc(&d_hsave_, kChunk * h, "d_hsave") ||
       !alloc(&d_logits_, vocab_rows_, "d_logits") ||
@@ -1672,11 +1672,25 @@ bool Session::FuseHidden(const float* h, const float* msg,
     (void)error_msg;
     return true;
   }
-  kernels::PairNormConcat(h, msg, d_pair_, n, static_cast<std::uint32_t>(hs),
-                          cfg.rms_norm_eps, stream_);
-  InklingGemm(lt.down, d_pair_, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_,
-              preq_bytes_, d_g64_, n, rank,
-              static_cast<std::uint32_t>(hs) * 2, stream_);
+  const bool wide = n > core::compute::gemm::kQuantGemvMultiMaxTokens &&
+                    lt.down.type == core::GgmlType::kF16;
+  kernels::PairNormConcat(h, msg, d_pair_, wide ? d_x16_ : nullptr, n,
+                          static_cast<std::uint32_t>(hs), cfg.rms_norm_eps,
+                          stream_);
+  if (wide) {
+    if (core::compute::gemm::QuantGemmPrefill(
+            lt.down.device, static_cast<int>(lt.down.type), d_x16_, d_g64_, n,
+            rank, hs * 2, d_wdq_, wdq_elems_ * 2,
+            stream_) != ::mbufo::core::quant::Status::kOk) {
+      if (error_msg != nullptr)
+        *error_msg = "inkling: loop down projection";
+      return false;
+    }
+  } else {
+    InklingGemm(lt.down, d_pair_, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_,
+                preq_bytes_, d_g64_, n, rank,
+                static_cast<std::uint32_t>(hs) * 2, stream_);
+  }
   if (lt.forget.type == core::GgmlType::kF16 &&
       lt.gain.type == core::GgmlType::kF16 &&
       ((n <= 8U && rank <= 64U) || (n > 8U && rank == 64U))) {
@@ -1699,9 +1713,33 @@ bool Session::FuseHidden(const float* h, const float* msg,
   return true;
 }
 
+// True when every projection of the layer has an F16-activation GEMM and no
+// diagnostic needs the F32 rows.
+bool UsesF16Stream(const LayerWeights& lw, bool is_global, std::uint32_t n) {
+  namespace gemm = core::compute::gemm;
+  if (n <= gemm::kQuantGemvMultiMaxTokens || InklingDebugEnabled() ||
+      ParityEnabled()) {
+    return false;
+  }
+  const auto routed = [](const TensorRef& w) {
+    return w.type == core::GgmlType::kQ8_0 || w.type == core::GgmlType::kQ4_0;
+  };
+  const auto dense = [](const TensorRef& w) {
+    return w.device != nullptr &&
+           gemm::DequantRowBytes(static_cast<int>(w.type), w.cols) != 0;
+  };
+  return routed(lw.ffn_gate_up_exps) && routed(lw.ffn_down_exps) &&
+         dense(lw.wq) && dense(lw.wk) && dense(lw.wv) && dense(lw.wo) &&
+         dense(lw.attn_gate) && dense(lw.attn_rel) &&
+         dense(lw.attn_sink_proj) && dense(lw.ffn_gate_inp) &&
+         (!is_global ||
+          (dense(lw.attn_k_conv_proj) && dense(lw.attn_v_conv_proj)));
+}
+
 bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
-                             float* moe_out, std::uint32_t n,
-                             std::uint32_t layer, std::string* error_msg) {
+                         const __half* ffn_in16, float* moe_out,
+                         std::uint32_t n, std::uint32_t layer,
+                         std::string* error_msg) {
   namespace gemm = core::compute::gemm;
   const auto& cfg = model_->weights_->config;
   const std::size_t h = cfg.hidden_size;
@@ -1711,10 +1749,20 @@ bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
   const std::size_t slots = static_cast<std::size_t>(n) * kTopK;
 
   auto prof_t = std::chrono::steady_clock::now();
-  InklingGemm(lw.ffn_gate_inp, ffn_in, d_x16_, d_wdq_, wdq_elems_ * 2,
-              d_preq_, preq_bytes_, d_router_logits_, n,
-              static_cast<std::uint32_t>(experts),
-              static_cast<std::uint32_t>(h), stream_);
+  if (ffn_in16 == nullptr) {
+    InklingGemm(lw.ffn_gate_inp, ffn_in, d_x16_, d_wdq_, wdq_elems_ * 2,
+                d_preq_, preq_bytes_, d_router_logits_, n,
+                static_cast<std::uint32_t>(experts),
+                static_cast<std::uint32_t>(h), stream_);
+  } else if (gemm::QuantGemmPrefill(lw.ffn_gate_inp.device,
+                                    static_cast<int>(lw.ffn_gate_inp.type),
+                                    ffn_in16, d_router_logits_, n, experts, h,
+                                    d_wdq_, wdq_elems_ * 2, stream_) !=
+             ::mbufo::core::quant::Status::kOk) {
+    if (error_msg != nullptr)
+      *error_msg = "inkling: router projection";
+    return false;
+  }
     kernels::SigmoidRouterTop8(
         d_router_logits_, static_cast<const float*>(lw.exp_probs_b.device),
         d_exp_ids_, d_exp_weights_, n, static_cast<std::uint32_t>(experts),
@@ -1788,7 +1836,8 @@ bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
                         d_moe_cursors_, d_moe_rows_token_, d_moe_rows_slot_,
                         n, kTopK, static_cast<std::uint32_t>(experts), stream_);
     const std::uint32_t tile_rows =
-        (slots >= static_cast<std::size_t>(32) * experts)
+        slots >= static_cast<std::size_t>(64) * experts ? 128U
+        : (slots >= static_cast<std::size_t>(32) * experts)
             ? 64U
             : ((slots >= static_cast<std::size_t>(16) * experts) ? 48U : 16U);
     kernels::BuildRoutedTiles(d_moe_counts_,
@@ -1797,14 +1846,16 @@ bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
     const std::uint32_t max_tiles = static_cast<std::uint32_t>(
         std::min<std::size_t>(moe_tile_cap_, (slots + tile_rows - 1) / tile_rows + experts));
     if (max_tiles > 0 && max_tiles <= moe_tile_cap_ &&
-        gemm::ConvertF32ToF16(ffn_in, d_expert_in16_,
-                               static_cast<std::size_t>(n) * h, stream_) &&
-        gemm::RoutedF16Gemm(
-            lw.ffn_gate_up_exps.device, gu_wt,
-            d_expert_in16_, d_moe_tiles_, max_tiles, tile_rows,
-            d_moe_pad_bounds_, d_moe_rows_token_, d_moe_rows_slot_, nullptr,
-            nullptr, reinterpret_cast<__half*>(d_expert_gu_), fused, h,
-            stream_, d_moe_n_tiles_)) {
+        (ffn_in16 != nullptr ||
+         gemm::ConvertF32ToF16(ffn_in, d_expert_in16_,
+                               static_cast<std::size_t>(n) * h, stream_)) &&
+        gemm::RoutedF16Gemm(lw.ffn_gate_up_exps.device, gu_wt,
+                            ffn_in16 != nullptr ? ffn_in16 : d_expert_in16_,
+                            d_moe_tiles_, max_tiles, tile_rows,
+                            d_moe_pad_bounds_, d_moe_rows_token_,
+                            d_moe_rows_slot_, nullptr, nullptr,
+                            reinterpret_cast<__half*>(d_expert_gu_), fused, h,
+                            stream_, d_moe_n_tiles_)) {
       kernels::SituFuseHalfToF16(reinterpret_cast<const __half*>(d_expert_gu_),
                                  d_expert_act16_,
                                  static_cast<std::uint32_t>(slots),
@@ -1824,6 +1875,11 @@ bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
     }
   }
 
+  if (ffn_in16 != nullptr) {
+    if (error_msg != nullptr)
+      *error_msg = "inkling: routed expert launch";
+    return false;
+  }
   std::vector<std::int32_t> host_ids(slots);
   std::vector<float> host_w(slots);
   if (!Check(hipMemcpyAsync(host_ids.data(), d_exp_ids_,
@@ -2037,6 +2093,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   const bool is_loop =
       (layer >= cfg.loop_core_start && layer < cfg.loop_core_end);
   const std::uint32_t window = is_global ? 0 : cfg.sliding_window;
+  // Wide batches keep every GEMM input in F16 from the norm that produces it.
+  const bool wide = UsesF16Stream(lw, is_global, n);
 
   // Reference boundary/bank rule (SlidingDecoderLayer / FullDecoderLayer /
   // loop variants, TextModel bank pushes): block_residual = hidden (layer
@@ -2108,6 +2166,30 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   float* pfx_pm = save_sconv_prefixes_ ? (static_cast<float*>(sconv_bk_pm_[layer]) + sconv_slot_ * h * 3) : nullptr;
 
   float* hn = d_normed_;
+  const auto norm = [&](const float* x, const TensorRef& gamma, float* out) {
+    const auto* g = static_cast<const float*>(gamma.device);
+    if (wide)
+      kernels::RmsNormGamma(x, g, reinterpret_cast<__half*>(out), n,
+                            static_cast<std::uint32_t>(h), cfg.rms_norm_eps,
+                            stream_);
+    else
+      kernels::RmsNormGamma(x, g, out, n, static_cast<std::uint32_t>(h),
+                            cfg.rms_norm_eps, stream_);
+  };
+  // y = w * in, `in` being a stream written by `norm`.
+  bool projected = true;
+  const auto project = [&](const TensorRef& w, const float* in, float* y,
+                           std::uint32_t m) {
+    if (wide)
+      projected &=
+          core::compute::gemm::QuantGemmPrefill(
+              w.device, static_cast<int>(w.type),
+              reinterpret_cast<const __half*>(in), y, n, m, h, d_wdq_,
+              wdq_elems_ * 2, stream_) == ::mbufo::core::quant::Status::kOk;
+    else
+      InklingGemm(w, in, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
+                  y, n, m, static_cast<std::uint32_t>(h), stream_);
+  };
   float* q_in = nullptr;
   float* k = nullptr;
   float* v = nullptr;
@@ -2140,43 +2222,23 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         }
         v_in = d_fuse_c_;
       }
-      kernels::RmsNormGamma(attn_in,
-                            static_cast<const float*>(lw.attn_norm.device),
-                            d_fuse_a_, n, static_cast<std::uint32_t>(h),
-                            cfg.rms_norm_eps, stream_);
-      kernels::RmsNormGamma(k_in,
-                            static_cast<const float*>(lw.attn_norm.device),
-                            d_fuse_b_, n, static_cast<std::uint32_t>(h),
-                            cfg.rms_norm_eps, stream_);
-      kernels::RmsNormGamma(v_in,
-                            static_cast<const float*>(lw.attn_norm.device),
-                            d_fuse_c_, n, static_cast<std::uint32_t>(h),
-                            cfg.rms_norm_eps, stream_);
+      norm(attn_in, lw.attn_norm, d_fuse_a_);
+      norm(k_in, lw.attn_norm, d_fuse_b_);
+      norm(v_in, lw.attn_norm, d_fuse_c_);
       q_in = d_fuse_a_;
       k = d_fuse_b_;
       v = d_fuse_c_;
     } else {
-      kernels::RmsNormGamma(attn_base,
-                            static_cast<const float*>(lw.attn_norm.device),
-                            hn, n, static_cast<std::uint32_t>(h),
-                            cfg.rms_norm_eps, stream_);
+      norm(attn_base, lw.attn_norm, hn);
       q_in = hn;
       k = hn;
       v = hn;
     }
   } else {
-    kernels::RmsNormGamma(attn_base,
-                          static_cast<const float*>(lw.attn_q_inp_norm.device),
-                          d_fuse_a_, n, static_cast<std::uint32_t>(h),
-                          cfg.rms_norm_eps, stream_);
-    kernels::RmsNormGamma(split_qkv_mix ? d_proj_out_ : attn_base,
-                          static_cast<const float*>(lw.attn_k_inp_norm.device),
-                          d_fuse_b_, n, static_cast<std::uint32_t>(h),
-                          cfg.rms_norm_eps, stream_);
-    kernels::RmsNormGamma(split_qkv_mix ? d_moe_out_ : attn_base,
-                          static_cast<const float*>(lw.attn_v_inp_norm.device),
-                          d_fuse_c_, n, static_cast<std::uint32_t>(h),
-                          cfg.rms_norm_eps, stream_);
+    norm(attn_base, lw.attn_q_inp_norm, d_fuse_a_);
+    norm(split_qkv_mix ? d_proj_out_ : attn_base, lw.attn_k_inp_norm,
+         d_fuse_b_);
+    norm(split_qkv_mix ? d_moe_out_ : attn_base, lw.attn_v_inp_norm, d_fuse_c_);
     q_in = d_fuse_a_;
     k = d_fuse_b_;
     v = d_fuse_c_;
@@ -2203,18 +2265,9 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
           return false;
         }
       }
-      kernels::RmsNormGamma(d_fuse_a_,
-                            static_cast<const float*>(lw.attn_q_inp_norm.device),
-                            d_fuse_a_, n, static_cast<std::uint32_t>(h),
-                            cfg.rms_norm_eps, stream_);
-      kernels::RmsNormGamma(d_fuse_b_,
-                            static_cast<const float*>(lw.attn_k_inp_norm.device),
-                            d_fuse_b_, n, static_cast<std::uint32_t>(h),
-                            cfg.rms_norm_eps, stream_);
-      kernels::RmsNormGamma(d_fuse_c_,
-                            static_cast<const float*>(lw.attn_v_inp_norm.device),
-                            d_fuse_c_, n, static_cast<std::uint32_t>(h),
-                            cfg.rms_norm_eps, stream_);
+      norm(d_fuse_a_, lw.attn_q_inp_norm, d_fuse_a_);
+      norm(d_fuse_b_, lw.attn_k_inp_norm, d_fuse_b_);
+      norm(d_fuse_c_, lw.attn_v_inp_norm, d_fuse_c_);
     }
     // Reference (Inkling2KeyValueProjection): dynamic taps are projected
     // from the post-norm K/V streams (same tensors feeding wk/wv below).
@@ -2234,9 +2287,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         }
         return false;
       }
-      InklingGemm(lw.attn_k_conv_proj, k, d_x16_, d_wdq_, wdq_elems_ * 2,
-                  d_preq_, preq_bytes_, d_conv_delta_, n, 32,
-                  static_cast<std::uint32_t>(h), stream_);
+      project(lw.attn_k_conv_proj, k, d_conv_delta_, 32);
       DbgDump(layer, "delta-k", d_conv_delta_, n, 32, stream_);
     }
   }
@@ -2250,6 +2301,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   bool qin_prequantized = false;
   bool qin_f16_ready = false; qin_prequantized = false;
   auto inkling_gemm_qin = [&](const TensorRef& w, float* y, std::uint32_t m) {
+    if (wide)
+      return project(w, q_in, y, m);
     if (n >= 1 && n <= 8 &&
         preq_bytes_ >= core::compute::gemm::NarrowQ80PrequantBytes(n, h)) {
       if (!qin_prequantized && w.type == core::GgmlType::kQ8_0 &&
@@ -2326,10 +2379,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         inkling_gemm_qin(lw.wk, d_k_, kv_dim);
         inkling_gemm_qin(lw.wv, d_v_, kv_dim);
       } else {
-        InklingGemm(lw.wk, k, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
-                    d_k_, n, kv_dim, static_cast<std::uint32_t>(h), stream_);
-        InklingGemm(lw.wv, v, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
-                    d_v_, n, kv_dim, static_cast<std::uint32_t>(h), stream_);
+        project(lw.wk, k, d_k_, kv_dim);
+        project(lw.wv, v, d_v_, kv_dim);
         qin_f16_ready = false; qin_prequantized = false;
       }
     }
@@ -2346,10 +2397,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     // precomputed d_conv_delta_ (k) above; v taps are projected here from
     // the post-norm V stream (reference KeyValueProjection input).
     inkling_gemm_qin(lw.wq, d_q_, q_dim);
-    InklingGemm(lw.wk, k, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
-                d_k_, n, kv_dim, static_cast<std::uint32_t>(h), stream_);
-    InklingGemm(lw.wv, v, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
-                d_v_, n, kv_dim, static_cast<std::uint32_t>(h), stream_);
+    project(lw.wk, k, d_k_, kv_dim);
+    project(lw.wv, v, d_v_, kv_dim);
     qin_f16_ready = false; qin_prequantized = false;
   DbgDump(layer, "klin", d_k_, n, kv_dim, stream_);
   DbgDump(layer, "vlin", d_v_, n, kv_dim, stream_);
@@ -2362,10 +2411,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         static_cast<const float*>(lw.attn_k_conv.device), d_conv_delta_, d_k_,
         n, kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_, reinterpret_cast<float*>(d_x16_),
         pfx_k, pfx_stride_kv);
-    InklingGemm(lw.attn_v_conv_proj,
-                v,
-                d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
-                d_conv_delta_, n, 32, static_cast<std::uint32_t>(h), stream_);
+    project(lw.attn_v_conv_proj, v, d_conv_delta_, 32);
     qin_f16_ready = false; qin_prequantized = false;
     DbgDump(layer, "delta-v", d_conv_delta_, n, 32, stream_);
     kernels::DynamicSconvForward(
@@ -2472,6 +2518,48 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   if (layer == 0) ParityDump("dbg-L0-sink", d_sink_, n, lw.q_heads, stream_);
   DbgDump(layer, "sink", d_sink_, n, lw.q_heads, stream_);
 
+  // Wide windowed chunks attend over linear rows (last window + chunk) and
+  // commit the newest window back to the ring afterwards.
+  const bool linear = window != 0U && n > kernels::kMaxRingBatch;
+  const std::uint32_t held = linear ? std::min(start_pos, window) : 0U;
+  const std::uint32_t kv_start = linear ? held : start_pos;
+  const std::uint32_t kv_ring = linear ? 0U : window;
+  void* const kv_k = linear ? d_linear_k_ : k_cache_[kv_plane];
+  void* const kv_v = linear ? d_linear_v_ : v_cache_[kv_plane];
+  // Copies rows [pos, pos + rows) between the ring and linear row `at`.
+  const auto kv_move = [&](std::uint32_t pos, std::uint32_t at,
+                           std::uint32_t rows, bool to_ring) -> bool {
+    const std::uint32_t slot = pos % window;
+    const std::uint32_t first = std::min(rows, window - slot);
+    for (int side = 0; side < 2; ++side) {
+      auto* ring = static_cast<std::uint8_t*>(side == 0 ? k_cache_[kv_plane]
+                                                        : v_cache_[kv_plane]);
+      std::uint8_t* flat = side == 0 ? d_linear_k_ : d_linear_v_;
+      const std::size_t stride =
+          side == 0 ? kv_row_stride_k_ : kv_row_stride_v_;
+      for (int part = 0; part < 2; ++part) {
+        const std::uint32_t count = part == 0 ? first : rows - first;
+        if (count == 0U)
+          continue;
+        std::uint8_t* r = ring + (part == 0 ? slot * stride : 0U);
+        std::uint8_t* f = flat + (at + (part == 0 ? 0U : first)) * stride;
+        if (!Check(
+                hipMemcpyAsync(to_ring ? r : f, to_ring ? f : r, count * stride,
+                               hipMemcpyDeviceToDevice, stream_),
+                error_msg, "window kv copy")) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  const auto kv_commit = [&]() -> bool {
+    const std::uint32_t rows = std::min(n, window);
+    return kv_move(start_pos + n - rows, held + n - rows, rows, true);
+  };
+  if (held != 0U && !kv_move(start_pos - held, 0U, held, false))
+    return false;
+
   if (capture_by_pos_) {
     if (kv_mode_ != KvMode::kF16) {
       const kernels::BlockedKvQ8View kview =
@@ -2528,7 +2616,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   } else if (kv_mode_ != KvMode::kF16) {
     const kernels::BlockedKvQ8View kview =
         blocked_kv::MakeBlockedKvView<blocked_kv::KvCodecQ8>(
-            static_cast<std::uint8_t*>(k_cache_[kv_plane]),
+            static_cast<std::uint8_t*>(kv_k),
             static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
     // Shared blocked-Q8 store: QuantizeKvRows writes dense [pos, pos+n)
     // rows, so a ring-straddling chunk goes out as up to two segment
@@ -2538,11 +2626,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       const std::uint32_t kv_dim_u32 = static_cast<std::uint32_t>(kv_dim);
       const std::uint32_t hd = cfg.head_dim;
       auto store_q8 = [&](const float* src, void* dst) -> bool {
-        if (window == 0U) {
-          if (!Check(hipMemcpyAsync(d_store_pos_, &start_pos,
-                                    sizeof(std::uint32_t),
-                                    hipMemcpyHostToDevice, stream_),
-                     error_msg, "q8 store pos")) {
+        if (kv_ring == 0U) {
+          if (!Check(
+                  hipMemcpyAsync(d_store_pos_, &kv_start, sizeof(std::uint32_t),
+                                 hipMemcpyHostToDevice, stream_),
+                  error_msg, "q8 store pos")) {
             return false;
           }
           blocked_kv::QuantizeKvRows(
@@ -2551,9 +2639,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
               d_store_pos_, stream_);
           return true;
         }
-        const std::uint32_t slot0 = start_pos % window;
-        const std::uint32_t first =
-            std::min<std::uint32_t>(n, window - slot0);
+        const std::uint32_t slot0 = kv_start % kv_ring;
+        const std::uint32_t first = std::min<std::uint32_t>(n, kv_ring - slot0);
         if (!Check(hipMemcpyAsync(d_store_pos_, &slot0, sizeof(std::uint32_t),
                                   hipMemcpyHostToDevice, stream_),
                    error_msg, "q8 store slot")) {
@@ -2583,11 +2670,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       // K8V4 value side: same ring-straddle split, but rows are 18B
       // packed-nibble blocks (shared QuantizeKvRows packs them).
       auto store_v4 = [&](const float* src, void* dst) -> bool {
-        if (window == 0U) {
-          if (!Check(hipMemcpyAsync(d_store_pos_, &start_pos,
-                                    sizeof(std::uint32_t),
-                                    hipMemcpyHostToDevice, stream_),
-                     error_msg, "v4 store pos")) {
+        if (kv_ring == 0U) {
+          if (!Check(
+                  hipMemcpyAsync(d_store_pos_, &kv_start, sizeof(std::uint32_t),
+                                 hipMemcpyHostToDevice, stream_),
+                  error_msg, "v4 store pos")) {
             return false;
           }
           blocked_kv::QuantizeKvRows(
@@ -2597,9 +2684,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
               blocked_kv::KvCodecQ4::kBlockBytes, d_store_pos_, stream_);
           return true;
         }
-        const std::uint32_t slot0 = start_pos % window;
-        const std::uint32_t first =
-            std::min<std::uint32_t>(n, window - slot0);
+        const std::uint32_t slot0 = kv_start % kv_ring;
+        const std::uint32_t first = std::min<std::uint32_t>(n, kv_ring - slot0);
         if (!Check(hipMemcpyAsync(d_store_pos_, &slot0, sizeof(std::uint32_t),
                                   hipMemcpyHostToDevice, stream_),
                    error_msg, "v4 store slot")) {
@@ -2627,10 +2713,12 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         }
         return true;
       };
-      if (!store_q8(d_k_, k_cache_[kv_plane])) return false;
+      if (!store_q8(d_k_, kv_k))
+        return false;
       if (kv_mode_ == KvMode::kK8V4) {
-        if (!store_v4(d_v_, v_cache_[kv_plane])) return false;
-      } else if (!store_q8(d_v_, v_cache_[kv_plane])) {
+        if (!store_v4(d_v_, kv_v))
+          return false;
+      } else if (!store_q8(d_v_, kv_v)) {
         return false;
       }
     }
@@ -2639,7 +2727,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     using VCodec = decltype(vtag);
     const blocked_kv::BlockedKvView<VCodec> vview =
         blocked_kv::MakeBlockedKvView<VCodec>(
-            static_cast<std::uint8_t*>(v_cache_[kv_plane]),
+            static_cast<std::uint8_t*>(kv_v),
             static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
     if (n == 1) {
       {
@@ -2659,7 +2747,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       kernels::AttentionPrefillQ8(
           d_q_, kview, vview, d_sink_, d_rel_,
           static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_, n,
-          start_pos, window, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
+          kv_start, window, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
           cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
     }
   };
@@ -2669,31 +2757,35 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     run_blocked_attn(blocked_kv::KvCodecQ8{});
   }
   } else {
-    kernels::StoreKvF16(d_k_, d_v_, static_cast<__half*>(k_cache_[kv_plane]),
-                        static_cast<__half*>(v_cache_[kv_plane]), n, start_pos,
-                        cfg.num_kv_heads, cfg.head_dim, stream_, window);
-  g_prof.res_qkv_ms += ProfTick(stream_, &prof_lt);
-  if (n == 1) {
-    {
-      const InklingDecodeAux aux{d_rel_,
-                                 static_cast<const float*>(lw.attn_rel_bias.device),
-                                 cfg.rel_extent, 0, nullptr, nullptr};
-      (void)DecodeKernel().Decode(
-          {d_q_, static_cast<const __half*>(k_cache_[kv_plane]),
-           static_cast<const __half*>(v_cache_[kv_plane]), d_sink_,
-           d_attn_out_, 1, start_pos, start_pos + n, lw.q_heads,
-           cfg.num_kv_heads, cfg.head_dim, window, kAttnScale, stream_,
-           d_attn_splitk_, 0, &aux});
+    kernels::StoreKvF16(d_k_, d_v_, static_cast<__half*>(kv_k),
+                        static_cast<__half*>(kv_v), n, kv_start,
+                        cfg.num_kv_heads, cfg.head_dim, stream_, kv_ring);
+    g_prof.res_qkv_ms += ProfTick(stream_, &prof_lt);
+    if (n == 1) {
+      {
+        const InklingDecodeAux aux{
+            d_rel_,         static_cast<const float*>(lw.attn_rel_bias.device),
+            cfg.rel_extent, 0,
+            nullptr,        nullptr};
+        (void)DecodeKernel().Decode({d_q_, static_cast<const __half*>(kv_k),
+                                     static_cast<const __half*>(kv_v), d_sink_,
+                                     d_attn_out_, 1, start_pos, start_pos + n,
+                                     lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
+                                     window, kAttnScale, stream_,
+                                     d_attn_splitk_, 0, &aux});
+      }
+    } else {
+      kernels::AttentionPrefill(
+          d_q_, static_cast<const __half*>(kv_k),
+          static_cast<const __half*>(kv_v), d_sink_, d_rel_,
+          static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_, n,
+          kv_start, kv_start + n, window, lw.q_heads, cfg.num_kv_heads,
+          cfg.head_dim, cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
     }
-  } else {
-    kernels::AttentionPrefill(
-        d_q_, static_cast<const __half*>(k_cache_[kv_plane]),
-        static_cast<const __half*>(v_cache_[kv_plane]), d_sink_, d_rel_,
-        static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_, n,
-        start_pos, start_pos + n, window, lw.q_heads, cfg.num_kv_heads,
-        cfg.head_dim, cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
   }
-  }
+
+  if (linear && !kv_commit())
+    return false;
 
   if (layer == 0) ParityDump("dbg-L0-attn", d_attn_out_, n, q_dim, stream_);
   DbgDump(layer, "attn", d_attn_out_, n, q_dim, stream_);
@@ -2703,11 +2795,22 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     CheckFinite(nm, d_attn_out_, static_cast<std::size_t>(n) * q_dim, stream_); }
   if (layer == 0) ParityDump("dbg-L0-gate", d_gate_, n, q_dim, stream_);
   DbgDump(layer, "gate", d_gate_, n, q_dim, stream_);
-  kernels::SigmoidGateMul(d_attn_out_, d_gate_, n, lw.q_heads, cfg.head_dim,
-                          stream_);
-  InklingGemm(lw.wo, d_attn_out_, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_,
-              preq_bytes_, d_proj_out_, n, static_cast<std::uint32_t>(h),
-              q_dim, stream_);
+  kernels::SigmoidGateMul(d_attn_out_, d_gate_, wide ? d_x16_ : nullptr, n,
+                          lw.q_heads, cfg.head_dim, stream_);
+  if (wide)
+    projected &= core::compute::gemm::QuantGemmPrefill(
+                     lw.wo.device, static_cast<int>(lw.wo.type), d_x16_,
+                     d_proj_out_, n, h, q_dim, d_wdq_, wdq_elems_ * 2,
+                     stream_) == ::mbufo::core::quant::Status::kOk;
+  else
+    InklingGemm(lw.wo, d_attn_out_, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_,
+                preq_bytes_, d_proj_out_, n, static_cast<std::uint32_t>(h),
+                q_dim, stream_);
+  if (!projected) {
+    if (error_msg != nullptr)
+      *error_msg = "inkling: attention projection";
+    return false;
+  }
   if (layer == 0) ParityDump("dbg-L0-wo", d_proj_out_, n, static_cast<std::uint32_t>(h), stream_);
   DbgDump(layer, "wo", d_proj_out_, n, static_cast<std::uint32_t>(h), stream_);
   kernels::StaticSconvForward(d_proj_out_, sconv_pa,
@@ -2765,14 +2868,15 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     ffn_in = d_fuse_b_;
   }
 
-  kernels::RmsNormGamma(ffn_in,
-                        static_cast<const float*>(lw.ffn_norm.device), d_normed_,
-                        n, static_cast<std::uint32_t>(h), cfg.rms_norm_eps,
-                        stream_);
+  norm(ffn_in, lw.ffn_norm, d_normed_);
   if (layer == 0) ParityDump("dbg-L0-moeln", d_normed_, n, h, stream_);
   DbgDump(layer, "moeln", d_normed_, n, h, stream_);
   g_prof.post_attn_ms += ProfTick(stream_, &prof_lt);
-  if (!ForwardMoe(lw, d_normed_, d_moe_out_, n, layer, error_msg)) return false;
+  if (!ForwardMoe(lw, d_normed_,
+                  wide ? reinterpret_cast<const __half*>(d_normed_) : nullptr,
+                  d_moe_out_, n, layer, error_msg)) {
+    return false;
+  }
   (void)ProfTick(stream_, &prof_lt);
   { char nm[64]; snprintf(nm, sizeof(nm), "L%u-moe-out", layer);
     CheckFinite(nm, d_moe_out_, static_cast<std::size_t>(n) * h, stream_); }

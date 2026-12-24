@@ -879,15 +879,23 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
 
 namespace {
 
+constexpr std::size_t kConvertRun = 8;  // consecutive elements per thread
 __global__ void ConvertF32ToF16Kernel(const float* __restrict__ in,
                                       __half* __restrict__ out,
                                       std::size_t n) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) *
-                              static_cast<std::size_t>(blockDim.x) +
-                          threadIdx.x;
-  if (idx < n) {
-    out[idx] = __float2half(in[idx]);
+  const std::size_t first =
+      (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) *
+      kConvertRun;
+  if (first + kConvertRun <= n) {
+    __half v[kConvertRun];
+#pragma unroll
+    for (std::size_t j = 0; j < kConvertRun; ++j)
+      v[j] = __float2half(in[first + j]);
+    __builtin_memcpy(out + first, v, sizeof(v));
+    return;
   }
+  for (std::size_t i = first; i < n; ++i)
+    out[i] = __float2half(in[i]);
 }
 
 }  // namespace
@@ -901,8 +909,8 @@ bool ConvertF32ToF16(const float* in, __half* out, std::size_t n,
     return false;
   }
   constexpr unsigned kBlockSize = 256;
-  const unsigned grid =
-      static_cast<unsigned>((n + kBlockSize - 1) / kBlockSize);
+  const unsigned grid = static_cast<unsigned>(
+      (n + kBlockSize * kConvertRun - 1) / (kBlockSize * kConvertRun));
   hipLaunchKernelGGL(ConvertF32ToF16Kernel, dim3(grid), dim3(kBlockSize), 0,
                      stream, in, out, n);
   return true;

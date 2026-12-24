@@ -43,37 +43,56 @@ __device__ float BlockHiddenSum(float v) {
   return s_sum[0];
 }
 
-__global__ void RmsNormGammaKernel(const float* x, const float* w, float* out,
-                                   std::uint32_t hidden, float eps) {
-  const std::uint32_t tok = blockIdx.x;
-  const float* row = x + static_cast<std::size_t>(tok) * hidden;
-  float* dst = out + static_cast<std::size_t>(tok) * hidden;
-  float sum = 0.0F;
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-    const float v = row[i];
-    sum += v * v;
-  }
-  const float inv =
-      rsqrtf(BlockHiddenSum(sum) / static_cast<float>(hidden) + eps);
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-    dst[i] = row[i] * inv * w[i];
-  }
+__device__ __forceinline__ float WaveSum(float v) {
+  for (int off = 16; off > 0; off /= 2)
+    v += __shfl_xor(v, off);
+  return v;
 }
 
-__global__ void RmsNormNoGammaKernel(const float* x, float* out,
-                                     std::uint32_t hidden, float eps) {
-  const std::uint32_t tok = blockIdx.x;
-  const float* row = x + static_cast<std::size_t>(tok) * hidden;
-  float* dst = out + static_cast<std::size_t>(tok) * hidden;
+__device__ __forceinline__ float Dot4(const float4& a, const float4& b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+__device__ __forceinline__ void StoreQuad(float* row, std::uint32_t i,
+                                          const float4& v) {
+  reinterpret_cast<float4*>(row)[i] = v;
+}
+__device__ __forceinline__ void StoreQuad(__half* row, std::uint32_t i,
+                                          const float4& v) {
+  reinterpret_cast<uint2*>(row)[i] =
+      make_uint2(__builtin_bit_cast(unsigned, __floats2half2_rn(v.x, v.y)),
+                 __builtin_bit_cast(unsigned, __floats2half2_rn(v.z, v.w)));
+}
+
+// A 256-thread block holds one hidden row in registers, three quads per thread
+// at most, so every row kernel reads its inputs once.
+constexpr std::uint32_t kRowQuads = 3;
+constexpr std::uint32_t kMaxRowHidden = kRowQuads * 256U * 4U;
+
+template<typename Out>
+__global__ void RmsNormGammaKernel(const float* x, const float* w, Out* out,
+                                   std::uint32_t hidden, float eps) {
+  const std::size_t base = static_cast<std::size_t>(blockIdx.x) * hidden;
+  const float4* row = reinterpret_cast<const float4*>(x + base);
+  float4 v[kRowQuads];
   float sum = 0.0F;
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-    const float v = row[i];
-    sum += v * v;
+#pragma unroll
+  for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+    const std::uint32_t i = threadIdx.x + j * 256U;
+    v[j] = i < hidden / 4U ? row[i] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    sum += Dot4(v[j], v[j]);
   }
   const float inv =
       rsqrtf(BlockHiddenSum(sum) / static_cast<float>(hidden) + eps);
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-    dst[i] = row[i] * inv;
+#pragma unroll
+  for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+    const std::uint32_t i = threadIdx.x + j * 256U;
+    if (i >= hidden / 4U)
+      continue;
+    const float4 g = reinterpret_cast<const float4*>(w)[i];
+    StoreQuad(out + base, i,
+              make_float4(v[j].x * inv * g.x, v[j].y * inv * g.y,
+                          v[j].z * inv * g.z, v[j].w * inv * g.w));
   }
 }
 
@@ -392,48 +411,47 @@ __global__ void DynamicSconvKernel(const float* x, float* state,
   state[i * 3 + 2] = s2;
 }
 
-__global__ void QScaleClipKernel(float* x, const float* scale,
-                                 std::uint32_t n_heads,
-                                 std::uint32_t head_dim, float clip) {
-  const std::uint32_t tok = blockIdx.x;
-  const std::uint32_t head = blockIdx.y;
-  float* row =
-      x + (static_cast<std::size_t>(tok) * n_heads + head) * head_dim;
-  const float* sc = scale + static_cast<std::size_t>(head) * head_dim;
-  for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-    row[d] *= sc[d];
+// Head rows [128], one wave per row, eight consecutive rows per block: blocks
+// follow memory order, so wide batches stay sequential.
+constexpr std::uint32_t kHeadRow = 128;
+constexpr std::uint32_t kHeadRowsPerBlock = 8;
+
+// x *= scale (nullable, [n_heads][128]), then clip the row norm to `clip`.
+__global__ void ScaleClipRowsKernel(float* x, const float* scale,
+                                    std::uint32_t rows, std::uint32_t n_heads,
+                                    float clip) {
+  const std::uint32_t row = blockIdx.x * kHeadRowsPerBlock + threadIdx.x / 32U;
+  if (row >= rows)
+    return;
+  const std::uint32_t lane = threadIdx.x % 32U;
+  float4* at =
+      reinterpret_cast<float4*>(x + static_cast<std::size_t>(row) * kHeadRow) +
+      lane;
+  float4 v = *at;
+  if (scale != nullptr) {
+    const float4 s = reinterpret_cast<const float4*>(
+        scale + static_cast<std::size_t>(row % n_heads) * kHeadRow)[lane];
+    v = make_float4(v.x * s.x, v.y * s.y, v.z * s.z, v.w * s.w);
   }
-  __syncthreads();
-  float sum = 0.0F;
-  for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-    sum += row[d] * row[d];
-  }
-  const float total = BlockHiddenSum(sum);
-  if (total > clip * clip) {
-    const float f = clip / sqrtf(total);
-    for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-      row[d] *= f;
-    }
-  }
+  const float total = WaveSum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+  const float f = total > clip * clip ? clip / sqrtf(total) : 1.0F;
+  if (scale == nullptr && f == 1.0F)
+    return;
+  *at = make_float4(v.x * f, v.y * f, v.z * f, v.w * f);
 }
 
-__global__ void L2ClipKernel(float* x, std::uint32_t n_heads,
-                             std::uint32_t head_dim, float clip) {
-  const std::uint32_t tok = blockIdx.x;
-  const std::uint32_t head = blockIdx.y;
-  float* row =
-      x + (static_cast<std::size_t>(tok) * n_heads + head) * head_dim;
-  float sum = 0.0F;
-  for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-    sum += row[d] * row[d];
-  }
-  const float total = BlockHiddenSum(sum);
-  if (total > clip * clip) {
-    const float f = clip / sqrtf(total);
-    for (std::uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-      row[d] *= f;
-    }
-  }
+__global__ void RmsNormRowsKernel(const float* x, float* out,
+                                  std::uint32_t rows, float eps) {
+  const std::uint32_t row = blockIdx.x * kHeadRowsPerBlock + threadIdx.x / 32U;
+  if (row >= rows)
+    return;
+  const std::uint32_t lane = threadIdx.x % 32U;
+  const std::size_t base = static_cast<std::size_t>(row) * kHeadRow;
+  const float4 v = reinterpret_cast<const float4*>(x + base)[lane];
+  const float inv = rsqrtf(
+      WaveSum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) / kHeadRow + eps);
+  reinterpret_cast<float4*>(out + base)[lane] =
+      make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
 }
 
 // rel layout per token: [n_heads x 16]; clip layout: [n_heads x 16]
@@ -1403,18 +1421,22 @@ __global__ void InklingAttnKernel(
   (void)n_tokens;
 }
 
-__global__ void SigmoidGateMulKernel(float* attn_out, const float* gate,
-                                     std::uint32_t n_heads,
-                                     std::uint32_t head_dim) {
-  const std::uint32_t tok = blockIdx.x;
-  const std::uint32_t head = blockIdx.y;
-  const std::uint32_t d = threadIdx.x;
-  if (d >= head_dim) return;
-  // Elementwise gate (matches GatedOutputProjection: attn * sigmoid(gate)
-  // over the full q_dim, not one scalar per head).
-  const std::size_t idx =
-      (static_cast<std::size_t>(tok) * n_heads + head) * head_dim + d;
-  attn_out[idx] *= SigmoidF(gate[idx]);
+// out = attn_out * sigmoid(gate) elementwise over the full q_dim, in memory
+// order; out may alias attn_out.
+template<typename Out>
+__global__ void SigmoidGateMulKernel(const float* attn_out, const float* gate,
+                                     Out* out, std::uint32_t quads) {
+  const std::uint32_t first = blockIdx.x * 1024U;
+  for (std::uint32_t j = 0; j < 4U; ++j) {
+    const std::uint32_t i = first + j * 256U + threadIdx.x;
+    if (i >= quads)
+      return;
+    const float4 v = reinterpret_cast<const float4*>(attn_out)[i];
+    const float4 g = reinterpret_cast<const float4*>(gate)[i];
+    StoreQuad(out, i,
+              make_float4(v.x * SigmoidF(g.x), v.y * SigmoidF(g.y),
+                          v.z * SigmoidF(g.z), v.w * SigmoidF(g.w)));
+  }
 }
 
 __global__ void SigmoidRouterTop8Kernel(const float* logits, const float* bias,
@@ -1517,8 +1539,8 @@ __global__ void MoeEpilogueHalfKernel(const __half* __restrict__ expert_out,
                                       const float* __restrict__ weights,
                                       float* __restrict__ out, std::uint32_t k,
                                       std::uint32_t dim) {
-  const std::uint32_t tok = blockIdx.x;
-  const std::uint32_t c = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t tok = blockIdx.y;
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= dim) return;
   const std::size_t base_slot = static_cast<std::size_t>(tok) * k;
   float sum = 0.0F;
@@ -1584,6 +1606,130 @@ __global__ void ScatterAddWeightedKernel(const float* x, const float* weights,
     // Fixed slot order per expert loop on the host keeps this deterministic.
     dst_row[i] += w * src_row[i];
   }
+}
+
+// Bank attention with one query per output. The bank row and the extra state
+// stay in registers, so norms, dots and the mix share a single read. `push`
+// also appends the extra state to the bank.
+constexpr std::uint32_t kMaxResStates = 5;
+template<std::uint32_t kStates, std::uint32_t kOuts>
+__global__ void __launch_bounds__(256)
+    ResAttnMixKernel(float* bank, std::uint32_t n_bank,
+                     std::uint32_t bank_stride, const float* extra, bool push,
+                     const float* query, float* out0, float* out1, float* out2,
+                     std::uint32_t hidden, float scale, float eps) {
+  constexpr std::uint32_t kSums = kStates * (1U + kOuts);
+  __shared__ float s_part[8][kSums];
+  const std::size_t tok = blockIdx.x;
+  const std::uint32_t quads = hidden / 4U;
+  float* tok_bank = bank + tok * bank_stride;
+  float4 v[kStates][kRowQuads];
+#pragma unroll
+  for (std::uint32_t s = 0; s < kStates; ++s) {
+    const float4* st = reinterpret_cast<const float4*>(
+        s < n_bank ? tok_bank + static_cast<std::size_t>(s) * hidden
+                   : extra + tok * hidden);
+#pragma unroll
+    for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+      const std::uint32_t i = threadIdx.x + j * 256U;
+      v[s][j] = i < quads ? st[i] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    }
+  }
+  float part[kSums] = {};
+#pragma unroll
+  for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+    const std::uint32_t i = threadIdx.x + j * 256U;
+    if (i >= quads)
+      continue;
+    if (push)
+      StoreQuad(tok_bank + static_cast<std::size_t>(n_bank) * hidden, i,
+                v[kStates - 1U][j]);
+    float4 q[kOuts];
+#pragma unroll
+    for (std::uint32_t o = 0; o < kOuts; ++o)
+      q[o] = reinterpret_cast<const float4*>(
+          query + static_cast<std::size_t>(o) * hidden)[i];
+#pragma unroll
+    for (std::uint32_t s = 0; s < kStates; ++s) {
+      part[s] += Dot4(v[s][j], v[s][j]);
+#pragma unroll
+      for (std::uint32_t o = 0; o < kOuts; ++o)
+        part[kStates * (1U + o) + s] += Dot4(q[o], v[s][j]);
+    }
+  }
+#pragma unroll
+  for (std::uint32_t e = 0; e < kSums; ++e) {
+    part[e] = WaveSum(part[e]);
+    if (threadIdx.x % 32U == 0U)
+      s_part[threadIdx.x / 32U][e] = part[e];
+  }
+  __syncthreads();
+#pragma unroll
+  for (std::uint32_t e = 0; e < kSums; ++e) {
+    part[e] = 0.0F;
+#pragma unroll
+    for (std::uint32_t k = 0; k < 8U; ++k)
+      part[e] += s_part[k][e];
+  }
+  float* const outs[3] = {out0, out1, out2};
+#pragma unroll
+  for (std::uint32_t o = 0; o < kOuts; ++o) {
+    float w[kStates];
+    float inv[kStates];
+    float top = -1e30F;
+#pragma unroll
+    for (std::uint32_t s = 0; s < kStates; ++s) {
+      inv[s] = rsqrtf(part[s] / static_cast<float>(hidden) + eps);
+      w[s] = part[kStates * (1U + o) + s] * inv[s] * scale;
+      top = fmaxf(top, w[s]);
+    }
+    float sum = 0.0F;
+#pragma unroll
+    for (std::uint32_t s = 0; s < kStates; ++s) {
+      w[s] = expf(w[s] - top);
+      sum += w[s];
+    }
+#pragma unroll
+    for (std::uint32_t s = 0; s < kStates; ++s)
+      w[s] *= inv[s] / sum;
+#pragma unroll
+    for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+      const std::uint32_t i = threadIdx.x + j * 256U;
+      if (i >= quads)
+        continue;
+      float4 acc = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+#pragma unroll
+      for (std::uint32_t s = 0; s < kStates; ++s) {
+        acc.x += w[s] * v[s][j].x;
+        acc.y += w[s] * v[s][j].y;
+        acc.z += w[s] * v[s][j].z;
+        acc.w += w[s] * v[s][j].w;
+      }
+      StoreQuad(outs[o] + tok * hidden, i, acc);
+    }
+  }
+}
+
+template<std::uint32_t kStates>
+void LaunchResAttnMix(std::uint32_t n_states, std::uint32_t n_tokens,
+                      float* bank, std::uint32_t n_bank, std::uint32_t stride,
+                      const float* extra, bool push, const float* query,
+                      float* out0, float* out1, float* out2,
+                      std::uint32_t hidden, float scale, hipStream_t stream) {
+  if constexpr (kStates < kMaxResStates) {
+    if (n_states != kStates)
+      return LaunchResAttnMix<kStates + 1U>(n_states, n_tokens, bank, n_bank,
+                                            stride, extra, push, query, out0,
+                                            out1, out2, hidden, scale, stream);
+  }
+  if (out1 != nullptr)
+    hipLaunchKernelGGL((ResAttnMixKernel<kStates, 3U>), dim3(n_tokens),
+                       dim3(256), 0, stream, bank, n_bank, stride, extra, push,
+                       query, out0, out1, out2, hidden, scale, 1e-6F);
+  else
+    hipLaunchKernelGGL((ResAttnMixKernel<kStates, 1U>), dim3(n_tokens),
+                       dim3(256), 0, stream, bank, n_bank, stride, extra, push,
+                       query, out0, nullptr, nullptr, hidden, scale, 1e-6F);
 }
 
 // Multi-query attention over a small state bank (message / residual paths).
@@ -1705,8 +1851,8 @@ __global__ void __launch_bounds__(256) FuseGateProjApplyWmmaPrefillKernel(
   __shared__ __half s_fw[64][72];
   __shared__ __half s_gw[64][72];
 
-  const std::uint32_t tok_base = blockIdx.x * 32U;
-  const std::uint32_t h_base = blockIdx.y * 64U;
+  const std::uint32_t tok_base = blockIdx.y * 32U;
+  const std::uint32_t h_base = blockIdx.x * 64U;
   const std::uint32_t tid = threadIdx.x;
 
   // Load g64[32][64] -> s_g (32 * 64 = 2048 elems; 256 threads * 8 = 2048)
@@ -2024,26 +2170,34 @@ __global__ void __launch_bounds__(256) FusedPairNormDownKernel(
   }
 }
 
+template<typename Out>
 __global__ void PairNormConcatKernel(const float* h, const float* msg,
-                                     float* pair, std::uint32_t hidden,
+                                     Out* pair, std::uint32_t hidden,
                                      float eps) {
-  const std::uint32_t tok = blockIdx.x;
-  const float* hr = h + static_cast<std::size_t>(tok) * hidden;
-  const float* mr = msg + static_cast<std::size_t>(tok) * hidden;
-  float* dst = pair + static_cast<std::size_t>(tok) * hidden * 2;
-  float sh = 0.0F;
-  float sm = 0.0F;
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-    sh += hr[i] * hr[i];
-    sm += mr[i] * mr[i];
-  }
-  const float ih =
-      rsqrtf(BlockHiddenSum(sh) / static_cast<float>(hidden) + eps);
-  const float im =
-      rsqrtf(BlockHiddenSum(sm) / static_cast<float>(hidden) + eps);
-  for (std::uint32_t i = threadIdx.x; i < hidden; i += blockDim.x) {
-    dst[i] = hr[i] * ih;
-    dst[hidden + i] = mr[i] * im;
+  const std::size_t base = static_cast<std::size_t>(blockIdx.x) * hidden;
+  const float4* src[2] = {reinterpret_cast<const float4*>(h + base),
+                          reinterpret_cast<const float4*>(msg + base)};
+#pragma unroll
+  for (std::uint32_t side = 0; side < 2U; ++side) {
+    float4 v[kRowQuads];
+    float sum = 0.0F;
+#pragma unroll
+    for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+      const std::uint32_t i = threadIdx.x + j * 256U;
+      v[j] =
+          i < hidden / 4U ? src[side][i] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      sum += Dot4(v[j], v[j]);
+    }
+    const float inv =
+        rsqrtf(BlockHiddenSum(sum) / static_cast<float>(hidden) + eps);
+#pragma unroll
+    for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+      const std::uint32_t i = threadIdx.x + j * 256U;
+      if (i < hidden / 4U)
+        StoreQuad(pair + 2U * base + side * hidden, i,
+                  make_float4(v[j].x * inv, v[j].y * inv, v[j].z * inv,
+                              v[j].w * inv));
+    }
   }
 }
 
@@ -2093,15 +2247,30 @@ void RmsNormGamma(const float* x, const float* weight, float* out,
                   std::uint32_t n_tokens, std::uint32_t hidden, float eps,
                   hipStream_t stream) {
   if (n_tokens == 0 || x == nullptr || out == nullptr) return;
-  hipLaunchKernelGGL(RmsNormGammaKernel, dim3(n_tokens), dim3(256), 0, stream,
-                     x, weight, out, hidden, eps);
+  if (hidden % 4U != 0U || hidden > kMaxRowHidden)
+    return;
+  hipLaunchKernelGGL((RmsNormGammaKernel<float>), dim3(n_tokens), dim3(256), 0,
+                     stream, x, weight, out, hidden, eps);
+}
+
+void RmsNormGamma(const float* x, const float* weight, __half* out,
+                  std::uint32_t n_tokens, std::uint32_t hidden, float eps,
+                  hipStream_t stream) {
+  if (n_tokens == 0 || x == nullptr || out == nullptr)
+    return;
+  if (hidden % 4U != 0U || hidden > kMaxRowHidden)
+    return;
+  hipLaunchKernelGGL((RmsNormGammaKernel<__half>), dim3(n_tokens), dim3(256), 0,
+                     stream, x, weight, out, hidden, eps);
 }
 
 void RmsNormNoGamma(const float* x, float* out, std::uint32_t n_tokens,
                     std::uint32_t hidden, float eps, hipStream_t stream) {
   if (n_tokens == 0 || x == nullptr || out == nullptr) return;
-  hipLaunchKernelGGL(RmsNormNoGammaKernel, dim3(n_tokens), dim3(256), 0, stream,
-                     x, out, hidden, eps);
+  if (hidden != kHeadRow)
+    return;
+  hipLaunchKernelGGL(RmsNormRowsKernel, dim3((n_tokens + 7U) / 8U), dim3(256),
+                     0, stream, x, out, n_tokens, eps);
 }
 
 void AddResidual(float* a, const float* b, std::size_t count,
@@ -2196,15 +2365,21 @@ void QScaleClip(float* x, const float* scale, std::uint32_t n_tokens,
                 std::uint32_t n_heads, std::uint32_t head_dim, float clip,
                 hipStream_t stream) {
   if (n_tokens == 0 || x == nullptr || scale == nullptr) return;
-  hipLaunchKernelGGL(QScaleClipKernel, dim3(n_tokens, n_heads), dim3(128), 0,
-                     stream, x, scale, n_heads, head_dim, clip);
+  if (head_dim != kHeadRow)
+    return;
+  const std::uint32_t rows = n_tokens * n_heads;
+  hipLaunchKernelGGL(ScaleClipRowsKernel, dim3((rows + 7U) / 8U), dim3(256), 0,
+                     stream, x, scale, rows, n_heads, clip);
 }
 
 void L2Clip(float* x, std::uint32_t n_tokens, std::uint32_t n_heads,
             std::uint32_t head_dim, float clip, hipStream_t stream) {
   if (n_tokens == 0 || x == nullptr) return;
-  hipLaunchKernelGGL(L2ClipKernel, dim3(n_tokens, n_heads), dim3(128), 0,
-                     stream, x, n_heads, head_dim, clip);
+  if (head_dim != kHeadRow)
+    return;
+  const std::uint32_t rows = n_tokens * n_heads;
+  hipLaunchKernelGGL(ScaleClipRowsKernel, dim3((rows + 7U) / 8U), dim3(256), 0,
+                     stream, x, nullptr, rows, n_heads, clip);
 }
 
 
@@ -2377,32 +2552,26 @@ void AttentionPrefill(const float* q, const __half* k_cache,
                        n_splits);
     return;
   }
-  if (fwmma::FlashWmmaPrefillBias(
-          {q, sinks, rel, rel_bank, out, n_tokens, start_pos, n_heads,
-           n_kv_heads, head_dim, window, rel_extent, scale, stream},
-          k_cache, v_cache)) {
-    return;
-  }
-  if (head_dim == 128U) {
-    hipLaunchKernelGGL(InklingAttnWave32Kernel, dim3(n_tokens, n_heads),
-                       dim3(256), 0, stream, q, k_cache, v_cache, sinks, rel,
-                       rel_bank, out, start_pos, 0, window, n_heads, n_kv_heads,
-                       rel_extent, scale);
-    return;
-  }
-  hipLaunchKernelGGL(InklingAttnKernel, dim3(n_tokens, n_heads),
-                     dim3(head_dim), 0, stream, q, k_cache, v_cache, sinks,
-                     rel, rel_bank, out, start_pos, n_tokens, 0, window,
-                     n_heads, n_kv_heads, head_dim, rel_extent, scale);
+  // Session::Init admits only the geometry this launcher supports.
+  (void)fwmma::FlashWmmaPrefillBias(
+      {q, sinks, rel, rel_bank, out, n_tokens, start_pos, n_heads, n_kv_heads,
+       head_dim, window, n_tokens > kMaxRingBatch ? 0U : window, rel_extent,
+       scale, stream},
+      k_cache, v_cache);
 }
 
-void SigmoidGateMul(float* attn_out, const float* gate, std::uint32_t n_tokens,
-                    std::uint32_t n_heads, std::uint32_t head_dim,
-                    hipStream_t stream) {
+void SigmoidGateMul(float* attn_out, const float* gate, __half* out16,
+                    std::uint32_t n_tokens, std::uint32_t n_heads,
+                    std::uint32_t head_dim, hipStream_t stream) {
   if (n_tokens == 0 || attn_out == nullptr || gate == nullptr) return;
-  hipLaunchKernelGGL(SigmoidGateMulKernel, dim3(n_tokens, n_heads),
-                     dim3(head_dim), 0, stream, attn_out, gate, n_heads,
-                     head_dim);
+  const std::uint32_t quads = n_tokens * n_heads * head_dim / 4U;
+  const dim3 grid((quads + 1023U) / 1024U);
+  if (out16 != nullptr)
+    hipLaunchKernelGGL((SigmoidGateMulKernel<__half>), grid, dim3(256), 0,
+                       stream, attn_out, gate, out16, quads);
+  else
+    hipLaunchKernelGGL((SigmoidGateMulKernel<float>), grid, dim3(256), 0,
+                       stream, attn_out, gate, attn_out, quads);
 }
 
 void ScaleRows(float* x, const float* scale, std::uint32_t n_tokens,
@@ -2450,9 +2619,8 @@ void MoeEpilogueHalf(const __half* expert_out, const float* weights,
                      float* out, std::uint32_t n_tokens, std::uint32_t k,
                      std::uint32_t dim, hipStream_t stream) {
   if (n_tokens == 0 || dim == 0 || k == 0) return;
-  hipLaunchKernelGGL(MoeEpilogueHalfKernel,
-                     dim3(n_tokens, (dim + 255U) / 256U), dim3(256), 0, stream,
-                     expert_out, weights, out, k, dim);
+  hipLaunchKernelGGL(MoeEpilogueHalfKernel, dim3((dim + 255U) / 256U, n_tokens),
+                     dim3(256), 0, stream, expert_out, weights, out, k, dim);
 }
 
 void SituFuseHalfToF16(const __half* gateup, __half* act16, std::uint32_t rows,
@@ -2525,6 +2693,16 @@ void MultiQueryResAttnDirect(const float* bank, std::uint32_t n_bank,
     return;
   }
   if (n_states > 16 || n_queries > 24) return;
+  const bool one = n_queries == 1 && out1 == nullptr;
+  const bool three = n_queries == 3 && out1 != nullptr && out2 != nullptr;
+  if ((one || three) && n_states <= kMaxResStates && hidden % 4U == 0U &&
+      hidden <= kMaxRowHidden) {
+    LaunchResAttnMix<1U>(n_states, n_tokens, const_cast<float*>(bank), n_bank,
+                         bank_stride, extra_state, push_extra_to_bank, queries,
+                         out0, three ? out1 : nullptr, out2, hidden, scale,
+                         stream);
+    return;
+  }
   hipLaunchKernelGGL(
       MultiQueryResAttnDirectKernel, dim3(n_tokens), dim3(256), 0, stream,
       const_cast<float*>(bank), n_bank, bank_stride, extra_state,
@@ -2549,9 +2727,9 @@ void FuseGateProjApply(const float* h, const float* msg, const float* g64,
   if (n_tokens == 0 || hidden == 0 || rank == 0 || rank > 64U) return;
   if (rank == 64U && n_tokens > 8U) {
     hipLaunchKernelGGL(FuseGateProjApplyWmmaPrefillKernel,
-                       dim3((n_tokens + 31U) / 32U, (hidden + 63U) / 64U),
-                       dim3(256), 0, stream, h, msg, g64, forget_w, gain_w,
-                       out, n_tokens, hidden);
+                       dim3((hidden + 63U) / 64U, (n_tokens + 31U) / 32U),
+                       dim3(256), 0, stream, h, msg, g64, forget_w, gain_w, out,
+                       n_tokens, hidden);
     return;
   }
   if (rank == 64U) {
@@ -2584,13 +2762,18 @@ void FusedPairNormDown(const float* h, const float* msg, const __half* down_w,
 }
 
 void PairNormConcat(const float* h, const float* msg, float* pair,
-                    std::uint32_t n_tokens, std::uint32_t hidden, float eps,
-                    hipStream_t stream) {
-  if (n_tokens == 0 || h == nullptr || msg == nullptr || pair == nullptr) {
+                    __half* pair16, std::uint32_t n_tokens,
+                    std::uint32_t hidden, float eps, hipStream_t stream) {
+  if (n_tokens == 0 || h == nullptr || msg == nullptr)
     return;
-  }
-  hipLaunchKernelGGL(PairNormConcatKernel, dim3(n_tokens), dim3(256), 0, stream,
-                     h, msg, pair, hidden, eps);
+  if (hidden % 4U != 0U || hidden > kMaxRowHidden)
+    return;
+  if (pair16 != nullptr)
+    hipLaunchKernelGGL((PairNormConcatKernel<__half>), dim3(n_tokens),
+                       dim3(256), 0, stream, h, msg, pair16, hidden, eps);
+  else
+    hipLaunchKernelGGL((PairNormConcatKernel<float>), dim3(n_tokens), dim3(256),
+                       0, stream, h, msg, pair, hidden, eps);
 }
 
 void BuildRoutedTiles(const std::uint32_t* counts, std::uint32_t n_experts,
@@ -3427,14 +3610,11 @@ static void AttentionPrefillQ8Impl(
   // Speculative-verify batches stay on split-K; everything wider rides the
   // shared WMMA prefill (scratch-free).
   if (n_tokens > 8U || splitk_scratch == nullptr) {
-    if (!fwmma::FlashWmmaPrefillBias(
-            {q, sinks, rel, rel_bank, out, n_tokens, start_pos, n_heads,
-             n_kv_heads, head_dim, window, rel_extent, scale, stream},
-            k_cache, v_cache)) {
-      AttentionWave32Q8(q, k_cache, v_cache, sinks, rel, rel_bank, out,
-                        start_pos, window, n_tokens, n_heads, n_kv_heads,
-                        rel_extent, scale, stream);
-    }
+    (void)fwmma::FlashWmmaPrefillBias(
+        {q, sinks, rel, rel_bank, out, n_tokens, start_pos, n_heads, n_kv_heads,
+         head_dim, window, n_tokens > kMaxRingBatch ? 0U : window, rel_extent,
+         scale, stream},
+        k_cache, v_cache);
     return;
   }
   const std::uint32_t n_splits = (window > 0U && window <= 2048U) ? 8U : 32U;

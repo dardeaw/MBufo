@@ -523,18 +523,15 @@ __launch_bounds__(256) __global__
             std::uint32_t, __floats2half2_rn(d * 0.0625F, 0.0f));
         uint4 q;
         __builtin_memcpy(&q, blk + 2, 16);
-        std::uint8_t qs[16];
-        __builtin_memcpy(qs, &q, 16);
-        std::int8_t c0[16], c1[16];
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-          c0[j] = static_cast<std::int8_t>(
-              (static_cast<int>(qs[j] & 0xF) - 8) * 16);
-          c1[j] = static_cast<std::int8_t>(
-              (static_cast<int>(qs[j] >> 4) - 8) * 16);
-        }
-        __builtin_memcpy(&f_codes[u], c0, 16);
-        __builtin_memcpy(&f_codes_hi[u], c1, 16);
+        // (n - 8) * 16 as a signed byte is n << 4 with the top bit flipped.
+        constexpr std::uint32_t kHigh = 0xF0F0F0F0U;
+        constexpr std::uint32_t kFlip = 0x80808080U;
+        f_codes[u] = make_uint4(
+            ((q.x << 4) & kHigh) ^ kFlip, ((q.y << 4) & kHigh) ^ kFlip,
+            ((q.z << 4) & kHigh) ^ kFlip, ((q.w << 4) & kHigh) ^ kFlip);
+        f_codes_hi[u] =
+            make_uint4((q.x & kHigh) ^ kFlip, (q.y & kHigh) ^ kFlip,
+                       (q.z & kHigh) ^ kFlip, (q.w & kHigh) ^ kFlip);
       } else if constexpr (kFast) {
         // block_rocmfp4_fast is 17 bytes: 16 packed 4-bit codes then one
         // UE4M3 scale. Expand the codes to codebook bytes (low nibbles are
@@ -1218,6 +1215,10 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
       return LaunchRoutedF16<64>(w, type, x, tiles, n_tiles, pad_bounds,
                                  rows_in, rows_out, swiglu_gate, out, out_half,
                                  m, k, stream, d_n_tiles);
+    case 128:
+      return LaunchRoutedF16<128>(w, type, x, tiles, n_tiles, pad_bounds,
+                                  rows_in, rows_out, swiglu_gate, out, out_half,
+                                  m, k, stream, d_n_tiles);
     default:
       return false;
   }

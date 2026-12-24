@@ -64,6 +64,7 @@ std::vector<std::uint8_t> Quantize(std::vector<float>& rows) {
 
 struct Case {
   std::uint32_t n, start, window;
+  bool linear = false;  // windowed, but KV rows stored without wrapping
 };
 
 bool Check(const Case& c, int mode) {
@@ -75,7 +76,8 @@ bool Check(const Case& c, int mode) {
       x = normal(rng);
     return v;
   };
-  const std::uint32_t rows = c.window != 0 ? c.window : c.start + c.n;
+  const std::uint32_t ring = c.linear ? 0 : c.window;
+  const std::uint32_t rows = ring != 0 ? ring : c.start + c.n;
   const std::vector<float> q = random(std::size_t{c.n} * kHeads * kDim),
                            sinks = random(std::size_t{c.n} * kHeads),
                            rel = random(std::size_t{c.n} * kHeads * kRank),
@@ -88,9 +90,9 @@ bool Check(const Case& c, int mode) {
   float* d_rel = Upload(rel);
   float* d_bank = Upload(bank);
   float* d_out = Upload(std::vector<float>(q.size(), -7.0F));
-  const fw::BiasPrefillInput in{d_q,      d_sinks, d_rel,  d_bank,   d_out,
-                                c.n,      c.start, kHeads, kKvHeads, kDim,
-                                c.window, kExtent, kScale, nullptr};
+  const fw::BiasPrefillInput in{d_q,      d_sinks, d_rel,   d_bank,   d_out,
+                                c.n,      c.start, kHeads,  kKvHeads, kDim,
+                                c.window, ring,    kExtent, kScale,   nullptr};
   void *d_k = nullptr, *d_v = nullptr;
   bool launched = false;
   if (mode == 0) {
@@ -149,8 +151,7 @@ bool Check(const Case& c, int mode) {
       double top = sinks[std::size_t{t} * kHeads + h];
       for (std::uint32_t p = lo; p <= qp; ++p) {
         const float* kr =
-            &k[(std::size_t{c.window != 0 ? p % c.window : p} * kKvHeads +
-                h / 3) *
+            &k[(std::size_t{ring != 0 ? p % ring : p} * kKvHeads + h / 3) *
                kDim];
         double s = 0.0;
         for (std::uint32_t e = 0; e < kDim; ++e)
@@ -168,8 +169,7 @@ bool Check(const Case& c, int mode) {
         const double w = std::exp(score[p - lo] - top);
         sum += w;
         const float* vr =
-            &v[(std::size_t{c.window != 0 ? p % c.window : p} * kKvHeads +
-                h / 3) *
+            &v[(std::size_t{ring != 0 ? p % ring : p} * kKvHeads + h / 3) *
                kDim];
         for (std::uint32_t e = 0; e < kDim; ++e)
           acc[e] += w * vr[e];
@@ -183,8 +183,9 @@ bool Check(const Case& c, int mode) {
     }
   const double rel_rms = std::sqrt(err / ref);
   const bool ok = rel_rms < 1e-3;  // also false for NaN
-  std::printf("%s n=%u start=%u window=%u mode=%d rel_rms=%.2e\n",
-              ok ? "ok  " : "FAIL", c.n, c.start, c.window, mode, rel_rms);
+  std::printf("%s n=%u start=%u window=%u%s mode=%d rel_rms=%.2e\n",
+              ok ? "ok  " : "FAIL", c.n, c.start, c.window,
+              c.linear ? " linear" : "", mode, rel_rms);
   return ok;
 }
 
@@ -197,7 +198,8 @@ int main() {
   for (const Case c :
        {Case{1, 0, 0}, Case{17, 0, 0}, Case{33, 63, 0}, Case{100, 255, 0},
         Case{130, 700, 0}, Case{64, 1024, 0}, Case{33, 200, 512},
-        Case{100, 900, 512}, Case{130, 1500, 256}})
+        Case{100, 900, 512}, Case{130, 1500, 256}, Case{700, 0, 256, true},
+        Case{700, 256, 256, true}, Case{300, 101, 256, true}})
     for (int mode = 0; mode < 3; ++mode)
       ok = Check(c, mode) && ok;
   fw::BiasPrefillInput bad{};

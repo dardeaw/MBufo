@@ -305,8 +305,8 @@ class Session final {
   // situ activation + weighted scatter-add. Reads ffn_in [n, hidden], writes
   // moe_out [n, hidden].
   [[nodiscard]] bool ForwardMoe(const LayerWeights& lw, const float* ffn_in,
-                                float* moe_out, std::uint32_t n,
-                                std::uint32_t layer,
+                                const __half* ffn_in16, float* moe_out,
+                                std::uint32_t n, std::uint32_t layer,
                                 std::string* error_msg);
   // Gated stream fusion into `out` (loop layers, passes 2/3).
   [[nodiscard]] bool FuseHidden(const float* h, const float* msg,
@@ -318,7 +318,7 @@ class Session final {
   std::shared_ptr<Model> model_;
   hipStream_t stream_{nullptr};
 
-  static constexpr std::uint32_t kChunk = 512;
+  static constexpr std::uint32_t kChunk = 2048;
   static constexpr std::uint32_t kMaxSnaps = 12;
   static constexpr std::uint32_t kTopK = 8;
 
@@ -432,6 +432,11 @@ private:
   KvMode kv_mode_ = KvMode::kF16;
   std::uint32_t kv_row_stride_k_ = 0;  // per-token K row bytes
   std::uint32_t kv_row_stride_v_ = 0;  // per-token V row bytes
+  // Prefill staging for windowed layers: the last window of rows followed by
+  // the new chunk, so a chunk may exceed the ring without evicting its own
+  // keys.
+  std::uint8_t* d_linear_k_{nullptr};
+  std::uint8_t* d_linear_v_{nullptr};
   std::uint32_t* d_store_pos_{nullptr};  // blocked store slot scalar (non-graph)
   // Logits / sampling.
   float* d_logits_{nullptr};

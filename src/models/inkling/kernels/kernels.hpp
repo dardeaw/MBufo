@@ -27,6 +27,10 @@ using BlockedKvQ4View = ::mbufo::core::compute::blocked_kv::BlockedKvView<
 void RmsNormGamma(const float* x, const float* weight, float* out,
                   std::uint32_t n_tokens, std::uint32_t hidden, float eps,
                   hipStream_t stream);
+/// F16 output for wide batches, whose only readers are GEMMs.
+void RmsNormGamma(const float* x, const float* weight, __half* out,
+                  std::uint32_t n_tokens, std::uint32_t hidden, float eps,
+                  hipStream_t stream);
 // RMSNorm without gamma (value stream, gate inputs, message keys).
 void RmsNormNoGamma(const float* x, float* out, std::uint32_t n_tokens,
                     std::uint32_t hidden, float eps, hipStream_t stream);
@@ -87,6 +91,9 @@ void AttentionDecode(const float* q, const __half* k_cache,
                      std::uint32_t n_kv_heads, std::uint32_t head_dim,
                      std::uint32_t rel_extent, float scale,
                      hipStream_t stream, float* splitk_scratch = nullptr);
+// Prefill batches wider than this read linear KV rows [0, start_pos + n);
+// narrower ones read the window ring in place.
+inline constexpr std::uint32_t kMaxRingBatch = 8;
 void AttentionPrefill(const float* q, const __half* k_cache,
                       const __half* v_cache, const float* sinks,
                       const float* rel, const float* rel_bank, float* out,
@@ -98,9 +105,10 @@ void AttentionPrefill(const float* q, const __half* k_cache,
                       float* splitk_scratch = nullptr);
 
 // out *= sigmoid(gate[t, h]) broadcast over the head dim.
-void SigmoidGateMul(float* attn_out, const float* gate, std::uint32_t n_tokens,
-                    std::uint32_t n_heads, std::uint32_t head_dim,
-                    hipStream_t stream);
+// Writes to `out16` instead when it is set.
+void SigmoidGateMul(float* attn_out, const float* gate, __half* out16,
+                    std::uint32_t n_tokens, std::uint32_t n_heads,
+                    std::uint32_t head_dim, hipStream_t stream);
 
 // Row-wise scaling: x[t, :] *= scale[t].
 void ScaleRows(float* x, const float* scale, std::uint32_t n_tokens,
@@ -199,9 +207,10 @@ void FusedPairNormDown(const float* h, const float* msg, const __half* down_w,
                        float* out, std::uint32_t n_tokens, std::uint32_t hs,
                        std::uint32_t rank, float eps, hipStream_t stream);
 
+// Writes to `pair16` instead when it is set.
 void PairNormConcat(const float* h, const float* msg, float* pair,
-                    std::uint32_t n_tokens, std::uint32_t hidden, float eps,
-                    hipStream_t stream);
+                    __half* pair16, std::uint32_t n_tokens,
+                    std::uint32_t hidden, float eps, hipStream_t stream);
 
 void BuildRoutedTiles(const std::uint32_t* counts, std::uint32_t n_experts,
                       std::uint32_t tile_rows, std::int32_t* tiles,

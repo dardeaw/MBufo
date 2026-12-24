@@ -24,8 +24,8 @@ struct BiasPrefillInput {
   std::uint32_t heads;
   std::uint32_t kv_heads;
   std::uint32_t head_dim;
-  std::uint32_t window;  ///< 0 = dense causal; otherwise also the ring size in
-                         ///< rows (multiple of 64)
+  std::uint32_t window;  ///< visible keys per query; 0 = dense causal
+  std::uint32_t ring;    ///< KV rows wrap at this multiple of 64; 0 = linear
   std::uint32_t rel_extent;
   float score_scale;
   hipStream_t stream;
@@ -35,7 +35,7 @@ struct BiasPrefillInput {
 [[nodiscard]] constexpr bool IsFlashWmmaBiasSupported(
     const BiasPrefillInput& in) noexcept {
   return in.head_dim == 128 && in.kv_heads != 0 &&
-         in.heads == in.kv_heads * 3 && in.window % 64 == 0;
+         in.heads == in.kv_heads * 3 && in.ring % 64 == 0;
 }
 
 /// Each returns false with nothing launched on an unsupported shape.

@@ -113,7 +113,7 @@ bool FlashWmmaPrefillBias(const BiasPrefillInput& in, const __half* k,
   if (k == nullptr || v == nullptr)
     return false;
   const std::size_t head = in.head_dim;
-  return Run(in, F16RingKv{{k, v, head * in.kv_heads, head}, in.window});
+  return Run(in, F16RingKv{{k, v, head * in.kv_heads, head}, in.ring});
 }
 
 bool FlashWmmaPrefillBias(
@@ -122,7 +122,7 @@ bool FlashWmmaPrefillBias(
     const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ8>& v) {
   if (k.data == nullptr || v.data == nullptr)
     return false;
-  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ8>{k, v, in.window});
+  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ8>{k, v, in.ring});
 }
 
 bool FlashWmmaPrefillBias(
@@ -131,7 +131,7 @@ bool FlashWmmaPrefillBias(
     const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& v) {
   if (k.data == nullptr || v.data == nullptr)
     return false;
-  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ4>{k, v, in.window});
+  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ4>{k, v, in.ring});
 }
 
 }  // namespace mbufo::core::compute::flash_wmma_gqa
