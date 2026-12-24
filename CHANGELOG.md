@@ -3,6 +3,33 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.4.1 (2026-12-24) - Inkling tool-call restoration; Gemma4 thought-channel hardening
+
+Patch release since v1.4.0.
+
+### Bug fixes
+
+- **Inkling tool calling restored**: the constraint vocabulary
+  builder returned null, so every tool request silently degraded
+  to unconstrained generation - the model narrated intent instead
+  of invoking, garbled its invoke JSON at minimal reasoning
+  effort, and `tool_choice:"required"` requests failed. The
+  vocabulary is now built from the tokenizer per-token copy
+  (Laguna pattern, ~23 ms at load); the native invoke grammar
+  binds again at every effort level, buffered and streamed.
+- **Streamed Inkling tool calls aborted mid-response**: the
+  invoke garble-repair also ran on partial streaming parses,
+  completing a bogus call from key literals that final
+  validation then rejected. Repair is now gated on segment end;
+  streams complete with a single valid tool call.
+- **Gemma4 thought channels stripped on every content path**:
+  thought-channel markers re-opened after the first reply leaked
+  into content, reasoning and tool arguments; one shared channel
+  normalizer now covers the buffered, streamed and dialect paths.
+- **Windows HIP build fixes**: no `M_PI` dependency in the Gemma4
+  vision encoder, and explicit `uint32` casts for flash-decode
+  arguments so clang-cl accepts the NemoChonk kernels.
+
 ## v1.4.0 (2026-12-24) - Gemma4 vision/audio completion; prompt-cache, thinking-leak and image-TE hardening
 
 Minor release since v1.3.4.
