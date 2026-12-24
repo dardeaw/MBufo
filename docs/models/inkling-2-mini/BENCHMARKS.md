@@ -70,6 +70,19 @@ DFlash2 on:
 | greedy code | 0 | 128 | 33.2 tok/s | 8 / 43 |
 | repetitive | 0 | 256 | 36.9 tok/s | 67 / 142 |
 
+The rows above predate sampled drafting. Since 2026-12-25 sampled requests
+draft too, and the draft policy uses the measured step costs (F16 KV,
+`-c 32768`, 256 tokens, mean of 4 seeds):
+
+| Prompt | Temp | Before | After |
+| --- | ---: | ---: | ---: |
+| short story | 0 | 34.7 | 35.2 |
+| short story | 0.4 | 33.8 | 33.9 |
+| fibonacci | 0 | 41.7 | 43.2 |
+| fibonacci | 0.4 | 33.8 | 41.7 |
+| LRU cache | 0 | 35.9 | 37.5 |
+| LRU cache | 0.4 | 33.8 | 33.9 |
+
 ## Verification suite
 
 Not re-run in this pass. The DFlash2 drafter port (2026-12-16) remains

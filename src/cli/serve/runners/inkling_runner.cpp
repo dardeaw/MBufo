@@ -914,6 +914,11 @@ public:
     }
     st.set_position(st.position() + 1);
   }
+  // Sampled requests speculate losslessly (SpeculativeRoundSampled); the step
+  // falls back to one token wherever a constraint or forced token applies.
+  [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
+    return use_dspark();
+  }
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {

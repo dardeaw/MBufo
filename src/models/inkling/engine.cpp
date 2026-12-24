@@ -3731,11 +3731,11 @@ bool Session::ForwardWithAllLogits(std::span<const std::int32_t> tokens,
 namespace {
 struct DraftPolicy {
   bool adaptive{true};
-  double plain_ms{34.0};  // plain decode step incl. DSpark context capture
-  double base_ms{43.5};   // fixed cost of a speculative round (draft + verify)
-  double per_tok_ms{5.5}; // incremental cost per drafted token
+  double plain_ms{29.4};   // plain decode step incl. DSpark context capture
+  double base_ms{41.6};    // fixed cost of a speculative round (draft + verify)
+  double per_tok_ms{5.0};  // incremental cost per drafted token
   double decay{0.92};
-  std::uint32_t probe_every{12};
+  std::uint32_t probe_every{64};
 };
 const DraftPolicy& GetDraftPolicy() {
   static const DraftPolicy policy = [] {
@@ -3749,7 +3749,8 @@ const DraftPolicy& GetDraftPolicy() {
     d.base_ms = num("MBUFO_DSPARK_BASE_MS", d.base_ms);
     d.per_tok_ms = num("MBUFO_DSPARK_TOK_MS", d.per_tok_ms);
     d.decay = num("MBUFO_DSPARK_DECAY", d.decay);
-    d.probe_every = static_cast<std::uint32_t>(num("MBUFO_DSPARK_PROBE", 12));
+    d.probe_every =
+        static_cast<std::uint32_t>(num("MBUFO_DSPARK_PROBE", d.probe_every));
     return d;
   }();
   return policy;

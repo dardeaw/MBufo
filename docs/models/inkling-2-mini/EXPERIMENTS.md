@@ -13,6 +13,7 @@ were taken. Everything else is recorded here so it is not re-litigated.
 | #1420: far-tile fast path (skip mask, bias gather and idle rescale on tiles older than the bias extent) | Taken through the shared WMMA prefill (`flash_wmma_bias.hip.cpp`), which replaced this model's own F16 and blocked-KV prefill kernels. The loop over far tiles is compiled separately from the near one. | The bias gather in the tile loop, not the branch, was the cost: it pushed the kernel into VGPR spills on every tile. With it out of the far loop, one full-context layer at 250K keys and 512 queries went from 297 to 68 ms (F16 KV). |
 | - | 2,048-token prefill chunks over a linear window, with the residual stream in F16 | Fewer weight reads per token; the linear window also stops a wide chunk from overwriting ring rows that it still has to read. |
 | - | Short convolutions add straight into the residual, and only the live bank slots are frozen between loop passes | Removes elementwise passes that were memory-bandwidth bound. |
+| - | Sampled requests draft as well; draft policy costs re-measured (plain step 29.4 ms, round 41.6 ms + 5.0 ms per draft) and the probe interval raised from 12 to 64 steps | Drafting never ran above temperature 0. Fibonacci at 0.4 went from 33.8 to 41.7 tok/s. With the old 12-step probe, prose lost 1-2% to drafts that were rejected; at 64 it is level. |
 
 ## Measured, not taken
 
