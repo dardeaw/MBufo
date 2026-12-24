@@ -19,13 +19,14 @@
 //              equivalent at temp 0).
 // The backend drives prime/append/propose through these primitives plus
 // the shared blocked-Q8 draft KV; no F16 mirror is kept.
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
-
-#include <hip/hip_runtime.h>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/models/glimmer/draft_model.hpp"
@@ -110,6 +111,10 @@ class DraftModel final : public std::enable_shared_from_this<DraftModel> {
   TargetHead target_head_;
   TargetEmbed target_embed_;
   std::vector<void*> device_allocations_;
+  /// Tiled F16 copies of the weights prompt priming reads: the feature
+  /// projection, then K and V of each layer. Null entries keep the packed
+  /// route.
+  std::vector<const __half*> prime_weights_;
   std::vector<std::uint32_t> target_layer_ids_;
 
   friend class DraftSession;

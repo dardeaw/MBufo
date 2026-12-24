@@ -16,14 +16,20 @@
 #include "src/core/compute/attention/blocked_kv.hpp"
 #include "src/core/compute/attention/blocked_splitk.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/compute/gemm/predequant.hpp"
 #include "src/models/glimmer/draft_model.hpp"
 #include "src/models/glimmer/kernels/kernels.hpp"
 
 namespace mbufo::models::glimmer::draft {
 namespace {
 
-/// Draft prefill chunk width (priming loops in these blocks).
+/// Widest block the draft transformer runs.
 constexpr std::uint32_t kDraftChunk = 128;
+/// Rows of prompt features encoded at once.
+constexpr std::uint32_t kPrimeChunk = 512;
+/// Fewer rows (committed tokens) keep the packed weights: a GEMM tile holds
+/// 128.
+constexpr std::uint32_t kPrimeMatrixRows = 64;
 constexpr std::uint32_t kMaxScoreRows = 32;
 
 // One F32 projection over the shared SmallGemm core (no activation
@@ -57,6 +63,16 @@ void DraftGemm(const DraftTensorRef& w, const float* x, float* y,
   core::compute::gemm::fn_compat::SmallGemm(w.device, w.type, x, y, n_tokens, m, k, stream);
 }
 
+/// One priming projection. `x16` holds `x` as F16 when `tiled` is used.
+void PrimeGemm(const DraftTensorRef& w, const __half* tiled, const float* x,
+               const __half* x16, float* y, std::uint32_t n, std::uint32_t m,
+               std::uint32_t k, hipStream_t stream) {
+  if (tiled != nullptr && n >= kPrimeMatrixRows &&
+      core::compute::gemm::TiledF16Gemm(tiled, x16, y, n, m, k, stream))
+    return;
+  DraftGemm(w, x, y, n, m, k, stream);
+}
+
 struct DraftSessionBuffers {
   std::vector<void*> allocations;
   // Blocked-Q8 KV caches, indexed by draft layer.
@@ -88,7 +104,7 @@ struct DraftSessionBuffers {
 struct DraftSession::Impl {
   DraftSessionBuffers buffers;
   float* feat{nullptr};  ///< [chunk][5h] uploaded target features (device)
-  float* enc_normed{nullptr};  ///< [chunk][5h] encoder-norm staging
+  __half* prime_x16{nullptr};  ///< [chunk][5h] F16 input of a priming GEMM
   float* fused{nullptr};  ///< [chunk][h] fused rows (device staging)
   float* hidden{nullptr};
   float* normed{nullptr};
@@ -135,14 +151,15 @@ struct DraftSession::Impl {
     const std::uint32_t qdim = c.num_heads * c.head_dim;
     const std::uint32_t kvdim = c.num_kv_heads * c.head_dim;
     const std::size_t chunk = kDraftChunk;
-    feat = buffers.Alloc<float>(chunk * feat_width, error);
-    enc_normed = buffers.Alloc<float>(chunk * feat_width, error);
-    fused = buffers.Alloc<float>(chunk * hidden_dim, error);
+    const std::size_t prime = kPrimeChunk;
+    feat = buffers.Alloc<float>(prime * feat_width, error);
+    prime_x16 = buffers.Alloc<__half>(prime * feat_width, error);
+    fused = buffers.Alloc<float>(prime * hidden_dim, error);
     hidden = buffers.Alloc<float>(chunk * hidden_dim, error);
     normed = buffers.Alloc<float>(chunk * hidden_dim, error);
     qbuf = buffers.Alloc<float>(chunk * qdim, error);
-    kbuf = buffers.Alloc<float>(chunk * kvdim, error);
-    vbuf = buffers.Alloc<float>(chunk * kvdim, error);
+    kbuf = buffers.Alloc<float>(prime * kvdim, error);
+    vbuf = buffers.Alloc<float>(prime * kvdim, error);
     attn_out = buffers.Alloc<float>(chunk * qdim, error);
     gate_out = buffers.Alloc<float>(chunk * c.intermediate_size, error);
     up_out = buffers.Alloc<float>(chunk * c.intermediate_size, error);
@@ -177,14 +194,15 @@ struct DraftSession::Impl {
     gate_buf = buffers.Alloc<float>(kMaxScoreRows * rank, error);
     lattice = buffers.Alloc<float>(kMaxScoreRows * (top_k + top_k * top_k), error);
     host_lattice.assign(kMaxScoreRows * (top_k + top_k * top_k), 0.0f);
-    return dyn != nullptr && conv_buf != nullptr && topk_ids != nullptr && topk_vals != nullptr && topk_tmp_ids != nullptr && topk_tmp_vals != nullptr &&
-           gate_buf != nullptr && lattice != nullptr && feat != nullptr && enc_normed != nullptr &&
-           fused != nullptr && hidden != nullptr &&
-           normed != nullptr && qbuf != nullptr && kbuf != nullptr &&
-           vbuf != nullptr && attn_out != nullptr && gate_out != nullptr &&
-           up_out != nullptr && ffn_out != nullptr && logits != nullptr && score_logits != nullptr &&
-           score_out != nullptr &&
-           d_pos != nullptr && d_pos_win != nullptr &&
+    return dyn != nullptr && conv_buf != nullptr && topk_ids != nullptr &&
+           topk_vals != nullptr && topk_tmp_ids != nullptr &&
+           topk_tmp_vals != nullptr && gate_buf != nullptr &&
+           lattice != nullptr && feat != nullptr && prime_x16 != nullptr &&
+           fused != nullptr && hidden != nullptr && normed != nullptr &&
+           qbuf != nullptr && kbuf != nullptr && vbuf != nullptr &&
+           attn_out != nullptr && gate_out != nullptr && up_out != nullptr &&
+           ffn_out != nullptr && logits != nullptr && score_logits != nullptr &&
+           score_out != nullptr && d_pos != nullptr && d_pos_win != nullptr &&
            d_pos_full != nullptr && d_tok != nullptr &&
            splitk_partials != nullptr && argmax_scratch != nullptr &&
            argmax_out != nullptr && preq != nullptr;
@@ -233,6 +251,33 @@ std::shared_ptr<DraftModel> DraftModel::Load(
   model_owner->weights_ =
       std::make_unique<DraftModelWeights>(std::move(*weights));
   model_owner->device_allocations_ = std::move(owned);
+  // Priming runs every prompt's window through these weights, so they stay
+  // dequantized for the matrix cores.
+  const auto& bound = *model_owner->weights_;
+  const std::size_t hidden = bound.config.hidden_size;
+  const auto tile = [&](const DraftTensorRef& w, std::size_t rows,
+                        std::size_t cols) {
+    namespace gemm = core::compute::gemm;
+    void* tiled = nullptr;
+    if (gemm::PreDequantEligible(rows, cols) &&
+        hipMalloc(&tiled, rows * cols * sizeof(__half)) == hipSuccess) {
+      model_owner->device_allocations_.push_back(tiled);
+      if (!gemm::DequantRowsF16Tiled(w.device, static_cast<int>(w.type),
+                                     static_cast<__half*>(tiled), rows, cols,
+                                     0))
+        tiled = nullptr;
+    }
+    model_owner->prime_weights_.push_back(static_cast<const __half*>(tiled));
+  };
+  tile(bound.fc, hidden, bound.config.target_layer_ids.size() * hidden);
+  const std::size_t kvdim =
+      static_cast<std::size_t>(bound.config.num_kv_heads) *
+      bound.config.head_dim;
+  for (const auto& layer : bound.layers) {
+    tile(layer.wk, kvdim, hidden);
+    tile(layer.wv, kvdim, hidden);
+  }
+  (void)hipStreamSynchronize(0);
   model_owner->target_layer_ids_ = model_owner->weights_->config.target_layer_ids;
   return model_owner;
 }
@@ -866,9 +911,9 @@ bool DraftSession::FuseRows(std::span<const float> feats, std::uint32_t n,
       *error_msg = "glimmer draft FuseRows needs n fused feature rows";
     return false;
   }
-  if (n == 0 || n > kDraftChunk) {
+  if (n == 0 || n > kPrimeChunk) {
     if (error_msg != nullptr)
-      *error_msg = "glimmer draft FuseRows needs 1..128 rows";
+      *error_msg = "glimmer draft FuseRows needs 1..512 rows";
     return false;
   }
   hipStream_t stream = 0;
@@ -898,8 +943,11 @@ bool DraftSession::FuseRows(std::span<const float> feats, std::uint32_t n,
   const auto& dw = *model_->weights_;
   // 27B DFlash2 convention: project the concatenated tapped features
   // first, then normalize the fused row (enc norm is [hidden]-wide).
-  DraftGemm(dw.fc, impl.feat, impl.fused, n, hidden, impl.feat_width,
-            stream);
+  if (n >= kPrimeMatrixRows)
+    kernels::F32ToF16(impl.feat, impl.prime_x16,
+                      static_cast<std::size_t>(n) * impl.feat_width, stream);
+  PrimeGemm(dw.fc, model_->prime_weights_[0], impl.feat, impl.prime_x16,
+            impl.fused, n, hidden, impl.feat_width, stream);
   if (std::getenv("GLIMMER_ZERO_PREFIX") != nullptr) {
     (void)hipMemset(impl.fused, 0,
                     static_cast<std::size_t>(n) * hidden * sizeof(float));
@@ -929,9 +977,9 @@ bool DraftSession::FuseRows(std::span<const float> feats, std::uint32_t n,
 // with no norm and no RoPE). No queries, no attention, no FFN.
 bool DraftSession::InjectFused(std::uint32_t n, std::uint32_t start_pos,
                                std::string* error_msg) {
-  if (n == 0 || n > kDraftChunk) {
+  if (n == 0 || n > kPrimeChunk) {
     if (error_msg != nullptr)
-      *error_msg = "glimmer draft InjectFused needs 1..128 rows";
+      *error_msg = "glimmer draft InjectFused needs 1..512 rows";
     return false;
   }
   auto& w = *model_->weights_;
@@ -952,9 +1000,14 @@ bool DraftSession::InjectFused(std::uint32_t n, std::uint32_t start_pos,
                  pos_back);
   }
   namespace blocked = core::compute::blocked_kv;
+  if (n >= kPrimeMatrixRows)
+    kernels::F32ToF16(impl.fused, impl.prime_x16,
+                      static_cast<std::size_t>(n) * hidden, stream);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const auto& l = w.layers[il];
-    DraftGemm(l.wk, impl.fused, impl.kbuf, n, kvdim, hidden, stream);
+    const __half* const* tiled = &model_->prime_weights_[1 + 2 * il];
+    PrimeGemm(l.wk, tiled[0], impl.fused, impl.prime_x16, impl.kbuf, n, kvdim,
+              hidden, stream);
     if (std::getenv("GLIMMER_DRAFT_DUMP") != nullptr && il == 0) {
       (void)hipStreamSynchronize(stream);
       std::vector<float> hk(static_cast<std::size_t>(n) * kvdim);
@@ -975,7 +1028,8 @@ bool DraftSession::InjectFused(std::uint32_t n, std::uint32_t start_pos,
                    "[draft] inject pre-norm K meanabs=%.4f V meanabs=%.4f\n",
                    meanabs(hk), meanabs(hv));
     }
-    DraftGemm(l.wv, impl.fused, impl.vbuf, n, kvdim, hidden, stream);
+    PrimeGemm(l.wv, tiled[1], impl.fused, impl.prime_x16, impl.vbuf, n, kvdim,
+              hidden, stream);
     kernels::RmsNorm(impl.kbuf,
                      static_cast<const float*>(l.attn_k_norm.device),
                      impl.kbuf, n * c.num_kv_heads, d, c.rms_eps, stream);
@@ -1086,8 +1140,7 @@ bool DraftSession::PrimeRows(std::span<const float> feats, std::uint32_t n,
   }
   auto& impl = *impl_;
   for (std::uint32_t off = 0; off < n;) {
-    const std::uint32_t len =
-        std::min(kDraftChunk, n - off);
+    const std::uint32_t len = std::min(kPrimeChunk, n - off);
     if (!FuseRows(feats.subspan(static_cast<std::size_t>(off) *
                                     impl.feat_width,
                                 static_cast<std::size_t>(len) *
