@@ -1336,7 +1336,7 @@
             <div>
               <label class="field-label">Default Image Size</label>
               <select id="lm-img-size" style="width:100%;">
-                <option value="512x512">512x512 (Fast)</option>
+                <option value="512x512">512x512 (Fast, NPU default)</option>
                 <option value="768x768">768x768 (Balanced)</option>
                 <option value="1024x1024" selected>1024x1024 (Full Quality)</option>
                 <option value="1024x768">1024x768 (Landscape)</option>
@@ -1470,6 +1470,19 @@
       </div>
       <div id="routes-list" style="display:flex;flex-direction:column;gap:8px;"></div>
       <div style="font-size:12px;color:var(--muted);">Send the model id shown above in the request's <code>model</code> field. If an API key is configured, add <code>Authorization: Bearer &lt;key&gt;</code>. Edit the Base URL if clients reach this server by another host name or IP.</div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="params-modal">
+    <div class="modal" style="max-width:860px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+        <div>
+          <h3 style="font-size:16px;" id="params-title">Params</h3>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px;">Defaults for MCP tool calls, shared with Settings → MCP Server. Applied on the next call; direct API requests are not affected.</div>
+        </div>
+        <button class="btn-sm" onclick="closeParamsModal()">✕</button>
+      </div>
+      <div class="mcp-params-panel" id="params-panel"></div>
     </div>
   </div>
 
@@ -2548,6 +2561,9 @@
           return `<span class="${cls}">Slot #${s.index}: ${s.busy ? 'BUSY' : 'IDLE'}${tok}</span>`;
         }).join('');
 
+        const paramTarget = mcpParamTargetOf(m);
+        const paramCount = paramTarget ? Object.keys(getConfiguredCardParams(paramTarget.cap, m.id) || {}).length : 0;
+
         card.innerHTML = `
           <div class="model-id"><span class="dev-dot"></span><span>${m.id}</span></div>
           <div class="tag-row">${stateTags.join('')}</div>
@@ -2557,6 +2573,7 @@
             <button class="btn-sm ${isPinned ? 'is-on' : ''}" onclick="toggleLoadedAutoLoad(decodeURIComponent('${encodeURIComponent(m.id)}'), ${isPinned ? 'false' : 'true'})" title="${isPinned ? 'Remove from startup auto-load list' : 'Add to startup auto-load list'}">${isPinned ? '📌 Unpin' : '📌 Auto-Load'}</button>
             <button class="btn-sm" onclick="openRoutesModal(decodeURIComponent('${encodeURIComponent(m.id)}'), ${m.sidecar ? 'true' : 'false'})" title="List the API routes of this model, with copyable URLs">🔗 Routes</button>
             <button class="btn-sm" onclick="openReloadModal(decodeURIComponent('${encodeURIComponent(m.id)}'))" title="Reconfigure parameters & reload this model">⚙ Configure</button>
+            ${paramTarget ? `<button class="btn-sm ${paramCount ? 'is-on' : ''}" onclick="openParamsModal(decodeURIComponent('${encodeURIComponent(m.id)}'))" title="Default parameters for MCP tool calls to this model (same settings as Settings → MCP Server)">⚙ Params${paramCount ? ` (${paramCount})` : ''}</button>` : ''}
             ${m.sidecar
               ? `<button class="btn-sm btn-danger" onclick="ejectModel(decodeURIComponent('${encodeURIComponent(m.id)}'), false)">⏏ Eject</button>`
               : `${(!m.is_default && m.task !== 'embedding' && m.task !== 'reranker') ? `<button class="btn-sm" onclick="setPrimaryModel(decodeURIComponent('${encodeURIComponent(m.id)}'))">★ Set Primary</button>` : ''}
@@ -3967,6 +3984,127 @@
       return (card && typeof card === 'object') ? card : null;
     }
 
+    // Shared per-model parameter form: the MCP Server tab and the Params dialog
+    // on loaded model cards both render and save through these functions.
+    function renderMcpParamsPanel(panelEl, { key, cap, modelId, candidates, onTarget }) {
+      const schemaDefs = getSchemaForCap(cap);
+      const curCfg = modelId ? getConfiguredCardParams(cap, modelId) : null;
+      const cardDefaults = getMcpCardDefaults(cap, modelId);
+      const cfgSig = JSON.stringify(curCfg || {});
+      const defSig = JSON.stringify(cardDefaults || {});
+      const candSig = candidates.map(c => c.id).join(',');
+      const renderKey = `${key}|${cap}|${modelId}|${cfgSig}|${defSig}|${candSig}`;
+      if (panelEl.dataset.renderedKey !== renderKey) {
+        panelEl.dataset.renderedKey = renderKey;
+        const customKeys = curCfg ? Object.keys(curCfg).length : 0;
+        panelEl.innerHTML = `
+          <div class="mcp-params-head">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span style="color:var(--muted);font-weight:600;">Card defaults (${escHtml(cap)}):</span>
+              <select class="mcp-param-card-select" style="font-family:var(--mono);font-size:12px;padding:2px 6px;border-radius:5px;border:1px solid var(--border);background:var(--inset);color:var(--text);">
+                ${candidates.map(c => `<option value="${escHtml(c.id)}"${c.id === modelId ? ' selected' : ''}>${escHtml(c.id)}${c.loaded ? ' (Loaded)' : ''}</option>`).join('')}
+              </select>
+              <span class="badge ${customKeys > 0 ? 'badge-primary' : ''}">${customKeys > 0 ? `Custom (${customKeys})` : 'Layer-3 Defaults'}</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              ${schemaDefs.length > 0 ? `<button type="button" class="btn-sm btn-primary mcp-param-save">💾 Save Params</button>` : ''}
+              ${schemaDefs.length > 0 ? `<button type="button" class="btn-sm mcp-param-reset" title="Reset all fields for this card to backend defaults">↺ Reset to Defaults</button>` : ''}
+            </div>
+          </div>
+          ${schemaDefs.length === 0
+            ? `<div style="font-size:12px;color:var(--muted);">No tunable layer-2 parameters for <code>${escHtml(cap)}</code> (${escHtml(modelId)}).</div>`
+            : `<div class="mcp-params-grid">
+                ${schemaDefs.map(p => {
+                  const effDefault = (p.key in cardDefaults) ? cardDefaults[p.key] : p.default;
+                  const hasOverride = !!(curCfg && (p.key in curCfg));
+                  const displayVal = hasOverride ? curCfg[p.key] : effDefault;
+                  const labelHtml = escHtml(p.label || p.key);
+                  const helpAttr = p.help ? ` title="${escHtml(p.help)}"` : '';
+                  let ctrl = '';
+                  if (p.kind === 'bool') {
+                    const checked = displayVal ? ' checked' : '';
+                    ctrl = `<label class="checkbox-row" style="margin:0;padding:4px 6px;border:1px solid var(--border);border-radius:5px;background:var(--inset);"><input type="checkbox" data-param-key="${escHtml(p.key)}"${checked} /> <span style="font-size:12px;">${effDefault ? 'Default: On' : 'Default: Off'}</span></label>`;
+                  } else if (p.kind === 'enum') {
+                    const opts = p.enum || [];
+                    const needEmpty = (effDefault === null || effDefault === undefined || effDefault === '');
+                    const emptyOpt = needEmpty ? `<option value="">(Backend default)</option>` : '';
+                    ctrl = `<select data-param-key="${escHtml(p.key)}">${emptyOpt}${opts.map(o => `<option value="${escHtml(o)}"${String(displayVal) === String(o) ? ' selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
+                  } else if (p.kind === 'int' || p.kind === 'float') {
+                    const ph = (effDefault !== null && effDefault !== undefined) ? String(effDefault) : 'backend default';
+                    const minAttr = p.min !== undefined ? ` min="${p.min}"` : '';
+                    const maxAttr = p.max !== undefined ? ` max="${p.max}"` : '';
+                    const stepAttr = p.kind === 'int' ? ' step="1"' : ' step="any"';
+                    const curV = (displayVal !== null && displayVal !== undefined) ? String(displayVal) : '';
+                    ctrl = `<input type="number"${stepAttr}${minAttr}${maxAttr} data-param-key="${escHtml(p.key)}" value="${escHtml(curV)}" placeholder="${escHtml(ph)}" />`;
+                  } else {
+                    const ph = (effDefault !== null && effDefault !== undefined && effDefault !== '') ? String(effDefault) : 'blank = default';
+                    const curV = (displayVal !== null && displayVal !== undefined) ? String(displayVal) : '';
+                    ctrl = `<input type="text" data-param-key="${escHtml(p.key)}" value="${escHtml(curV)}" placeholder="${escHtml(ph)}" />`;
+                  }
+                  return `<div class="mcp-param-field"${helpAttr}><label>${labelHtml}<span style="font-weight:400;font-family:var(--mono);color:var(--muted);">${escHtml(p.key)}</span></label>${ctrl}${p.help ? `<div class="mcp-param-help">${escHtml(p.help)}</div>` : ''}</div>`;
+                }).join('')}
+              </div>`
+          }
+        `;
+        const cardSel = panelEl.querySelector('.mcp-param-card-select');
+        if (cardSel) {
+          cardSel.onchange = () => {
+            delete panelEl.dataset.renderedKey;
+            onTarget(cardSel.value);
+          };
+        }
+        const saveBtn = panelEl.querySelector('.mcp-param-save');
+        if (saveBtn) {
+          saveBtn.onclick = () => saveMcpCardParams(key, cap, modelId, panelEl);
+        }
+        const resetBtn = panelEl.querySelector('.mcp-param-reset');
+        if (resetBtn) {
+          resetBtn.onclick = () => resetMcpCardParams(key, cap, modelId, panelEl);
+        }
+      }
+    }
+
+    function refreshMcpParamViews() {
+      if (document.getElementById('settings-modal').classList.contains('open')) renderMcpTab();
+      renderParamsModal();
+      renderLoadedModels();
+    }
+
+    /** Parameter target of a loaded model, or null when it has nothing to tune. */
+    function mcpParamTargetOf(m) {
+      const org = MCP_ORGANS.find(o => o.match(m));
+      if (!org) return null;
+      const cap = resolveOrganMcpCap(org.key, { id: m.id, raw: m }, []);
+      return getSchemaForCap(cap).length ? { key: org.key, cap } : null;
+    }
+
+    let paramsModalId = null;
+    async function openParamsModal(id) {
+      paramsModalId = id;
+      await Promise.all([fetchMcpSchema(), loadSettingsSummary()]);
+      if (paramsModalId !== id) return;
+      delete document.getElementById('params-panel').dataset.renderedKey;
+      renderParamsModal();
+      document.getElementById('params-modal').classList.add('open');
+    }
+
+    function renderParamsModal() {
+      if (!paramsModalId) return;
+      const m = (stateModels.models || []).find(x => x.id === paramsModalId);
+      const target = m && mcpParamTargetOf(m);
+      if (!target) { closeParamsModal(); return; }
+      document.getElementById('params-title').textContent = `Params · ${m.id}`;
+      renderMcpParamsPanel(document.getElementById('params-panel'), {
+        key: target.key, cap: target.cap, modelId: m.id,
+        candidates: [{ id: m.id, loaded: true }], onTarget: () => {}
+      });
+    }
+
+    function closeParamsModal() {
+      paramsModalId = null;
+      document.getElementById('params-modal').classList.remove('open');
+    }
+
     async function saveMcpCardParams(orgKey, cap, modelId, panelEl) {
       const defs = getSchemaForCap(cap);
       if (!modelId || !defs.length || !panelEl) return;
@@ -4040,7 +4178,7 @@
         }
         stateSettings = Object.assign({}, stateSettings || {}, data);
         delete panelEl.dataset.renderedKey;
-        renderMcpTab();
+        refreshMcpParamViews();
         showToast(`Saved MCP params for ${modelId}`);
       } catch (e) {
         showToast('Save error: ' + e.message, true);
@@ -4064,7 +4202,7 @@
         }
         stateSettings = Object.assign({}, stateSettings || {}, data);
         delete panelEl.dataset.renderedKey;
-        renderMcpTab();
+        refreshMcpParamViews();
         showToast(`Reset MCP params for ${modelId} to defaults`);
       } catch (e) {
         showToast('Reset error: ' + e.message, true);
@@ -4481,81 +4619,10 @@
             panelEl.style.display = 'none';
           } else {
             panelEl.style.display = 'flex';
-            const curCfg = paramModelId ? getConfiguredCardParams(mcpCap, paramModelId) : null;
-            const cardDefaults = getMcpCardDefaults(mcpCap, paramModelId);
-            const cfgSig = JSON.stringify(curCfg || {});
-            const defSig = JSON.stringify(cardDefaults || {});
-            const candSig = candidates.map(c => c.id).join(',');
-            const renderKey = `${org.key}|${mcpCap}|${paramModelId}|${cfgSig}|${defSig}|${candSig}`;
-            if (panelEl.dataset.renderedKey !== renderKey) {
-              panelEl.dataset.renderedKey = renderKey;
-              const customKeys = curCfg ? Object.keys(curCfg).length : 0;
-              panelEl.innerHTML = `
-                <div class="mcp-params-head">
-                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                    <span style="color:var(--muted);font-weight:600;">Card defaults (${escHtml(mcpCap)}):</span>
-                    <select class="mcp-param-card-select" style="font-family:var(--mono);font-size:12px;padding:2px 6px;border-radius:5px;border:1px solid var(--border);background:var(--inset);color:var(--text);">
-                      ${candidates.map(c => `<option value="${escHtml(c.id)}"${c.id === paramModelId ? ' selected' : ''}>${escHtml(c.id)}${c.loaded ? ' (Loaded)' : ''}</option>`).join('')}
-                    </select>
-                    <span class="badge ${customKeys > 0 ? 'badge-primary' : ''}">${customKeys > 0 ? `Custom (${customKeys})` : 'Layer-3 Defaults'}</span>
-                  </div>
-                  <div style="display:flex;gap:6px;">
-                    ${schemaDefs.length > 0 ? `<button type="button" class="btn-sm btn-primary mcp-param-save">💾 Save Params</button>` : ''}
-                    ${schemaDefs.length > 0 ? `<button type="button" class="btn-sm mcp-param-reset" title="Reset all fields for this card to backend defaults">↺ Reset to Defaults</button>` : ''}
-                  </div>
-                </div>
-                ${schemaDefs.length === 0
-                  ? `<div style="font-size:12px;color:var(--muted);">No tunable layer-2 parameters for <code>${escHtml(mcpCap)}</code> (${escHtml(paramModelId)}).</div>`
-                  : `<div class="mcp-params-grid">
-                      ${schemaDefs.map(p => {
-                        const effDefault = (p.key in cardDefaults) ? cardDefaults[p.key] : p.default;
-                        const hasOverride = !!(curCfg && (p.key in curCfg));
-                        const displayVal = hasOverride ? curCfg[p.key] : effDefault;
-                        const labelHtml = escHtml(p.label || p.key);
-                        const helpAttr = p.help ? ` title="${escHtml(p.help)}"` : '';
-                        let ctrl = '';
-                        if (p.kind === 'bool') {
-                          const checked = displayVal ? ' checked' : '';
-                          ctrl = `<label class="checkbox-row" style="margin:0;padding:4px 6px;border:1px solid var(--border);border-radius:5px;background:var(--inset);"><input type="checkbox" data-param-key="${escHtml(p.key)}"${checked} /> <span style="font-size:12px;">${effDefault ? 'Default: On' : 'Default: Off'}</span></label>`;
-                        } else if (p.kind === 'enum') {
-                          const opts = p.enum || [];
-                          const needEmpty = (effDefault === null || effDefault === undefined || effDefault === '');
-                          const emptyOpt = needEmpty ? `<option value="">(Backend default)</option>` : '';
-                          ctrl = `<select data-param-key="${escHtml(p.key)}">${emptyOpt}${opts.map(o => `<option value="${escHtml(o)}"${String(displayVal) === String(o) ? ' selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
-                        } else if (p.kind === 'int' || p.kind === 'float') {
-                          const ph = (effDefault !== null && effDefault !== undefined) ? String(effDefault) : 'backend default';
-                          const minAttr = p.min !== undefined ? ` min="${p.min}"` : '';
-                          const maxAttr = p.max !== undefined ? ` max="${p.max}"` : '';
-                          const stepAttr = p.kind === 'int' ? ' step="1"' : ' step="any"';
-                          const curV = (displayVal !== null && displayVal !== undefined) ? String(displayVal) : '';
-                          ctrl = `<input type="number"${stepAttr}${minAttr}${maxAttr} data-param-key="${escHtml(p.key)}" value="${escHtml(curV)}" placeholder="${escHtml(ph)}" />`;
-                        } else {
-                          const ph = (effDefault !== null && effDefault !== undefined && effDefault !== '') ? String(effDefault) : 'blank = default';
-                          const curV = (displayVal !== null && displayVal !== undefined) ? String(displayVal) : '';
-                          ctrl = `<input type="text" data-param-key="${escHtml(p.key)}" value="${escHtml(curV)}" placeholder="${escHtml(ph)}" />`;
-                        }
-                        return `<div class="mcp-param-field"${helpAttr}><label>${labelHtml}<span style="font-weight:400;font-family:var(--mono);color:var(--muted);">${escHtml(p.key)}</span></label>${ctrl}${p.help ? `<div class="mcp-param-help">${escHtml(p.help)}</div>` : ''}</div>`;
-                      }).join('')}
-                    </div>`
-                }
-              `;
-              const cardSel = panelEl.querySelector('.mcp-param-card-select');
-              if (cardSel) {
-                cardSel.onchange = () => {
-                  window._mcpParamTarget[org.key] = cardSel.value;
-                  delete panelEl.dataset.renderedKey;
-                  renderMcpTab();
-                };
-              }
-              const saveBtn = panelEl.querySelector('.mcp-param-save');
-              if (saveBtn) {
-                saveBtn.onclick = () => saveMcpCardParams(org.key, mcpCap, paramModelId, panelEl);
-              }
-              const resetBtn = panelEl.querySelector('.mcp-param-reset');
-              if (resetBtn) {
-                resetBtn.onclick = () => resetMcpCardParams(org.key, mcpCap, paramModelId, panelEl);
-              }
-            }
+            renderMcpParamsPanel(panelEl, {
+              key: org.key, cap: mcpCap, modelId: paramModelId, candidates,
+              onTarget: id => { window._mcpParamTarget[org.key] = id; renderMcpTab(); }
+            });
           }
         }
       });
@@ -5062,6 +5129,7 @@
     function startDashboardBoot() {
       document.body.classList.remove('auth-pending');
       refreshAll();
+      Promise.all([fetchMcpSchema(), loadSettingsSummary()]).then(() => renderLoadedModels());
       if (statusPollTimer) clearInterval(statusPollTimer);
       statusPollTimer = setInterval(fetchStatus, 3000);
     }
