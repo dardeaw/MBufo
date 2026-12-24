@@ -40,6 +40,19 @@ inline std::uint32_t MaxChunkTokens() {
   return v;
 }
 #define kMaxChunk MaxChunkTokens()
+/// Prompt rows that share one dequantization of every layer. Longer prompts
+/// repeat it per segment (under 1% of the segment's time), which bounds the
+/// residual-stream buffer.
+constexpr std::size_t kSegmentRows = 16384;
+/// Below this the projections read packed weights directly, so there is no
+/// dequantization to share.
+constexpr std::size_t kMinSegmentRows = 256;
+/// First of `left` near-equal parts of `rows`, rounded up to the GEMM's
+/// 128-token tile and capped at `cap`.
+std::size_t TiledPart(std::size_t rows, std::size_t left, std::size_t cap) {
+  const std::size_t part = (rows + left - 1) / left;
+  return std::min({rows, cap, (part + 127) / 128 * 128});
+}
 /// Batched-verify row cap: [anchor + drafts] rows scored in one forward.
 constexpr std::uint32_t kMaxVerify = 32;
 
@@ -430,7 +443,8 @@ struct Session::Impl {
   float* hidden{nullptr};
   PreDequant predq;                 ///< current layer's tiled F16 weights (layer-major prefill)
   __half* predq_arena{nullptr};     ///< one layer's worth of tiled F16 weights
-  float* hidden_all{nullptr};       ///< residual stream of the whole prompt ([capacity][hidden])
+  float* hidden_all{nullptr};       ///< residual stream of one prefill segment
+                                    ///< ([kSegmentRows][hidden])
   float* normed{nullptr};
   float* qbuf{nullptr};
   float* kbuf{nullptr};
@@ -540,11 +554,11 @@ struct Session::Impl {
           if (eligible(t)) sum += static_cast<std::size_t>(t->rows) * t->cols;
         arena_elems = std::max(arena_elems, sum);
       }
-      const std::size_t hidden_bytes = static_cast<std::size_t>(capacity) * hidden_dim * sizeof(float);
-      if (arena_elems != 0 && arena_elems * sizeof(__half) <= (std::size_t{6} << 30) &&
-          hidden_bytes <= (std::size_t{8} << 30)) {
+      const std::size_t segment = std::min<std::size_t>(capacity, kSegmentRows);
+      if (arena_elems != 0 &&
+          arena_elems * sizeof(__half) <= (std::size_t{6} << 30)) {
         predq_arena = buffers.Alloc<__half>(arena_elems, error);
-        hidden_all = buffers.Alloc<float>(static_cast<std::size_t>(capacity) * hidden_dim, error);
+        hidden_all = buffers.Alloc<float>(segment * hidden_dim, error);
         if (predq_arena == nullptr || hidden_all == nullptr) predq_arena = nullptr, hidden_all = nullptr;
       }
     }
@@ -812,30 +826,36 @@ void Session::ForwardLayerPre(Session& s, std::uint32_t il, std::uint32_t n,
   const bool use_blocked = s.model_->options_.kv_cache_quant == "q8";
 
   float* hidden_buf = impl.hidden;
-  // Pre-attention norm.
-  kernels::RmsNorm(hidden_buf,
-                   static_cast<const float*>(l.attn_norm.device),
-                   impl.normed, n, hidden, c.rms_eps, stream);
-  GlimmerGemm(l.wq, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.qbuf, n, qdim,
-              hidden, stream, &impl.x16_state, /*reuse_x16=*/false);
+  // Pre-attention norm. Wide batches only read the F16 copy, which stays in x16
+  // through the output gate's projection.
+  const bool f16_in =
+      ReadsOnlyF16Input(l.wq.type, n) && ReadsOnlyF16Input(l.wk.type, n) &&
+      ReadsOnlyF16Input(l.wv.type, n) && ReadsOnlyF16Input(l.gate.type, n) &&
+      kernels::ResidualNorm(nullptr, nullptr, hidden_buf,
+                            static_cast<const float*>(l.attn_norm.device),
+                            impl.x16, n, hidden, 0.0F, c.rms_eps, stream);
+  if (f16_in) {
+    impl.x16_state = X16State{impl.normed, n, hidden};
+  } else {
+    kernels::RmsNorm(hidden_buf, static_cast<const float*>(l.attn_norm.device),
+                     impl.normed, n, hidden, c.rms_eps, stream);
+  }
+  GlimmerGemm(l.wq, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch,
+              impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.qbuf,
+              n, qdim, hidden, stream, &impl.x16_state, /*reuse_x16=*/f16_in);
   GlimmerGemm(l.wk, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.kbuf, n, kvdim,
               hidden, stream, &impl.x16_state, /*reuse_x16=*/true);
   GlimmerGemm(l.wv, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.vbuf, n, kvdim,
               hidden, stream, &impl.x16_state, /*reuse_x16=*/true);
-  // QK-norm (per-head RMS over d; absorbs the qk_scale_factor).
-  kernels::RmsNorm(impl.qbuf,
-                   static_cast<const float*>(l.attn_q_norm.device),
-                   impl.qbuf, n * c.num_heads, d, c.rms_eps, stream);
-  kernels::RmsNorm(impl.kbuf,
-                   static_cast<const float*>(l.attn_k_norm.device),
-                   impl.kbuf, n * c.num_kv_heads, d, c.rms_eps, stream);
-  // RoPE on SWA layers only (dense layers skip it, per the reference).
-  if (swa) {
-    kernels::Rope(impl.qbuf, n, c.num_heads, d, start_pos, c.rope_theta_swa,
-                  stream);
-    kernels::Rope(impl.kbuf, n, c.num_kv_heads, d, start_pos,
-                  c.rope_theta_swa, stream);
-  }
+  // QK-norm (per-head RMS over d; absorbs the qk_scale_factor), then RoPE on
+  // SWA layers only (dense layers skip it, per the reference).
+  const float theta = swa ? c.rope_theta_swa : 0.0F;
+  kernels::HeadNormRope(impl.qbuf,
+                        static_cast<const float*>(l.attn_q_norm.device), n,
+                        c.num_heads, start_pos, c.rms_eps, theta, stream);
+  kernels::HeadNormRope(impl.kbuf,
+                        static_cast<const float*>(l.attn_k_norm.device), n,
+                        c.num_kv_heads, start_pos, c.rms_eps, theta, stream);
   if (use_blocked) {
     // Post-RoPE rows quantize straight into the shared blocked layout
     // (per-32-block f16 scale, 34 bytes per head-block for Q8), exactly
@@ -1116,36 +1136,67 @@ void Session::ForwardLayerPost(Session& s, std::uint32_t il, std::uint32_t n,
   // o_proj, post-attention norm (eps 1e-8), residual add.
   GlimmerGemm(l.wo, impl.attn_out, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.ffn_out, n, hidden,
               qdim, stream, &impl.x16_state, /*reuse_x16=*/ReadsOnlyF16Input(l.wo.type, n) && qdim % 4 == 0);
-  kernels::RmsNormAdd(impl.ffn_out,
-                      static_cast<const float*>(l.attn_post_norm.device),
-                      hidden_buf, n, hidden, c.post_norm_eps, stream);
+  const bool ffn_f16 =
+      ReadsOnlyF16Input(l.ffn_gate.type, n) &&
+      ReadsOnlyF16Input(l.ffn_up.type, n) &&
+      kernels::ResidualNorm(
+          impl.ffn_out, static_cast<const float*>(l.attn_post_norm.device),
+          hidden_buf, static_cast<const float*>(l.ffn_norm.device), impl.x16, n,
+          hidden, c.post_norm_eps, c.rms_eps, stream);
+  if (ffn_f16) {
+    impl.x16_state = X16State{impl.normed, n, hidden};
+  } else {
+    kernels::RmsNormAdd(impl.ffn_out,
+                        static_cast<const float*>(l.attn_post_norm.device),
+                        hidden_buf, n, hidden, c.post_norm_eps, stream);
+    kernels::RmsNorm(hidden_buf, static_cast<const float*>(l.ffn_norm.device),
+                     impl.normed, n, hidden, c.rms_eps, stream);
+  }
 
-  // FFN block (SwiGLU).
-  kernels::RmsNorm(hidden_buf,
-                   static_cast<const float*>(l.ffn_norm.device),
-                   impl.normed, n, hidden, c.rms_eps, stream);
-  {
+  // FFN block (SwiGLU). With both weights predequantized the activation is
+  // formed inside the GEMM, straight into the down projection's F16 input
+  // (staged in up_out: x16 is the GEMM's own input).
+  __half* down_x16 = impl.x16;
+  const bool down_reads_f16 =
+      ReadsOnlyF16Input(l.ffn_down.type, n) && c.intermediate_size % 4 == 0;
+  const auto dev = [](const TensorRef& t) {
+    return t.device != nullptr ? t.device : t.data;
+  };
+  const bool fused_ffn =
+      ffn_f16 && down_reads_f16 && impl.predq.count != 0 &&
+      core::compute::gemm::TiledF16SwiGlu(
+          impl.predq.Find(dev(l.ffn_gate)), impl.predq.Find(dev(l.ffn_up)),
+          impl.x16, reinterpret_cast<__half*>(impl.up_out), n,
+          c.intermediate_size, hidden, stream);
+  if (fused_ffn) {
+    down_x16 = reinterpret_cast<__half*>(impl.up_out);
+    impl.x16_state = X16State{impl.gate_out, n, c.intermediate_size};
+  } else {
     const TensorRef* ws[2] = {&l.ffn_gate, &l.ffn_up};
     float* ys[2] = {impl.gate_out, impl.up_out};
     if (!TryQ8Group(ws, ys, 2, impl.normed, n, hidden, impl.preq_scratch, impl.preq_bytes, stream)) {
-      GlimmerGemm(l.ffn_gate, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.gate_out, n,
-                  c.intermediate_size, hidden, stream, &impl.x16_state, /*reuse_x16=*/false);
+      GlimmerGemm(l.ffn_gate, impl.normed, impl.x16, impl.q8tiled,
+                  impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes,
+                  &impl.predq, impl.gate_out, n, c.intermediate_size, hidden,
+                  stream, &impl.x16_state, /*reuse_x16=*/ffn_f16);
       GlimmerGemm(l.ffn_up, impl.normed, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.up_out, n,
                   c.intermediate_size, hidden, stream, &impl.x16_state, /*reuse_x16=*/true);
     }
+    if (down_reads_f16) {
+      kernels::SiluMulToF16(impl.gate_out, impl.up_out, impl.x16,
+                            static_cast<std::size_t>(n) * c.intermediate_size,
+                            stream);
+      impl.x16_state = X16State{impl.gate_out, n, c.intermediate_size};
+    } else {
+      kernels::SiluMul(impl.gate_out, impl.up_out, impl.gate_out,
+                       static_cast<std::size_t>(n) * c.intermediate_size,
+                       stream);
+    }
   }
-  const bool down_f16 = ReadsOnlyF16Input(l.ffn_down.type, n) && c.intermediate_size % 4 == 0;
-  if (down_f16) {
-    kernels::SiluMulToF16(impl.gate_out, impl.up_out, impl.x16, static_cast<std::size_t>(n) * c.intermediate_size,
-                          stream);
-    impl.x16_state = X16State{impl.gate_out, n, c.intermediate_size};
-  } else {
-    kernels::SiluMul(impl.gate_out, impl.up_out, impl.gate_out,
-                     static_cast<std::size_t>(n) * c.intermediate_size,
-                     stream);
-  }
-  GlimmerGemm(l.ffn_down, impl.gate_out, impl.x16, impl.q8tiled, impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes, &impl.predq, impl.ffn_out, n,
-            hidden, c.intermediate_size, stream, &impl.x16_state, /*reuse_x16=*/down_f16);
+  GlimmerGemm(l.ffn_down, impl.gate_out, down_x16, impl.q8tiled,
+              impl.preq_scratch, impl.preq_bytes, impl.wdq, impl.wdq_bytes,
+              &impl.predq, impl.ffn_out, n, hidden, c.intermediate_size, stream,
+              &impl.x16_state, /*reuse_x16=*/down_reads_f16);
   if (getenv("GLIMMER_DUMP_QKV") != nullptr && n <= 32 && il < 2) {
     (void)hipStreamSynchronize(stream);
     auto dump3 = [&](const float* dev, std::size_t cnt, const char* name) {
@@ -1167,9 +1218,14 @@ void Session::ForwardLayerPost(Session& s, std::uint32_t il, std::uint32_t n,
     dump3(impl.normed, static_cast<std::size_t>(n) * hidden, "ffn_in");
   }
   // Post-FFN norm (eps 1e-8) + residual add.
-  kernels::RmsNormAdd(impl.ffn_out,
-                      static_cast<const float*>(l.ffn_post_norm.device),
-                      hidden_buf, n, hidden, c.post_norm_eps, stream);
+  if (!ReadsOnlyF16Input(l.ffn_down.type, n) ||
+      !kernels::ResidualNorm(impl.ffn_out,
+                             static_cast<const float*>(l.ffn_post_norm.device),
+                             hidden_buf, nullptr, nullptr, n, hidden,
+                             c.post_norm_eps, 0.0F, stream))
+    kernels::RmsNormAdd(impl.ffn_out,
+                        static_cast<const float*>(l.ffn_post_norm.device),
+                        hidden_buf, n, hidden, c.post_norm_eps, stream);
   // Draft feature taps: refresh the staged last row for tapped layers and
   // fire the one-shot sink (prompt priming / verify capture). Both see the
   // finished residual stream of this layer.
@@ -2778,64 +2834,95 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   // the prompt is chunked.
   const std::size_t total_tokens = prompt.size() - start;
   const std::size_t n_chunks = (total_tokens + kMaxChunk - 1) / kMaxChunk;
-  if (n_chunks >= 2 && impl_->predq_arena != nullptr && impl_->hidden_all != nullptr &&
-      prompt.size() <= impl_->capacity && std::getenv("GLIMMER_NO_LAYER_MAJOR") == nullptr) {
-    // Layer-major prefill: every layer's weights are dequantized once and all chunks run through the layer before
-    // the next one starts (chunk-major re-dequantized the whole model for every chunk). The residual stream of the
-    // whole prompt lives in hidden_all; the layer code sees one chunk's slice through impl.hidden.
+  if (total_tokens >= kMinSegmentRows && impl_->predq_arena != nullptr &&
+      impl_->hidden_all != nullptr &&
+      std::getenv("GLIMMER_NO_LAYER_MAJOR") == nullptr) {
+    // Layer-major prefill: every layer's weights are dequantized once and all
+    // chunks of a segment run through the layer before the next one starts
+    // (chunk-major re-dequantized the whole model for every chunk). The
+    // segment's residual stream lives in hidden_all; the layer code sees one
+    // chunk's slice through impl.hidden.
     auto& impl = *impl_;
     const auto& w = *model_->weights_;
     const std::uint32_t hidden = w.config.hidden_size;
     hipStream_t stream = 0;
     struct Span { std::size_t off, len; };
-    std::vector<Span> chunks;
-    for (std::size_t off = start, left = n_chunks; off < prompt.size(); --left) {
-      const std::size_t len = (prompt.size() - off + left - 1) / left;
-      chunks.push_back({off, len});
-      off += len;
-    }
     float* const saved_hidden = impl.hidden;
-    const auto slice = [&](const Span& c) { return impl.hidden_all + (c.off - start) * hidden; };
+    std::size_t seg_start = start;
+    const auto slice = [&](const Span& c) {
+      return impl.hidden_all + (c.off - seg_start) * hidden;
+    };
     const auto set_pos = [&](std::size_t off) {
       if (model_->options_.kv_cache_quant == "q8") {
         const std::uint32_t sp = static_cast<std::uint32_t>(off);
         (void)hipMemcpyAsync(impl.d_pos, &sp, sizeof(sp), hipMemcpyHostToDevice, stream);
       }
     };
-    for (const Span& c : chunks) {
-      std::vector<std::int32_t> host_tokens(prompt.begin() + c.off, prompt.begin() + c.off + c.len);
-      (void)hipMemcpy(impl.d_tokens, host_tokens.data(), host_tokens.size() * sizeof(std::int32_t),
-                      hipMemcpyHostToDevice);
-      const std::uint32_t n = static_cast<std::uint32_t>(c.len);
-      kernels::Embed(w.token_embd.device, w.token_embd.type, impl.d_tokens, slice(c), n, hidden, stream);
-      if (!impl.input_rows.empty())
-        ApplyInputRows(impl.input_rows, slice(c), c.off, n, hidden, stream);
-      kernels::RmsNormPlain(slice(c), slice(c), n, hidden, w.config.rms_eps, stream);
-    }
-    for (std::uint32_t il = 0; il < w.config.num_layers; ++il) {
-      const auto& l = w.layers[il];
-      impl.predq.count = 0;
-      __half* cursor = impl.predq_arena;
-      for (const TensorRef* t : {&l.wq, &l.wk, &l.wv, &l.gate, &l.wo, &l.ffn_gate, &l.ffn_up, &l.ffn_down}) {
-        if (t->empty() || t->type == core::GgmlType::kQ8_0 || t->type == core::GgmlType::kF16 ||
-            t->rows % core::compute::gemm::kTiledRows != 0 || t->cols % 32 != 0)
-          continue;
-        const void* dev = t->device != nullptr ? t->device : t->data;
-        (void)core::compute::gemm::PreDequantAdd(impl.predq, cursor, dev, static_cast<int>(t->type), t->rows, t->cols,
-                                                 stream);
+    Span last{};
+    std::size_t last_segment = start;
+    for (std::size_t segments =
+             (total_tokens + kSegmentRows - 1) / kSegmentRows;
+         seg_start < prompt.size();
+         seg_start = last.off + last.len, --segments) {
+      const std::size_t seg_end =
+          seg_start +
+          TiledPart(prompt.size() - seg_start, segments, kSegmentRows);
+      std::vector<Span> chunks;
+      for (std::size_t off = seg_start,
+                       left = (seg_end - seg_start + kMaxChunk - 1) / kMaxChunk;
+           off < seg_end; --left) {
+        const std::size_t len = TiledPart(seg_end - off, left, kMaxChunk);
+        chunks.push_back({off, len});
+        off += len;
       }
+      last = chunks.back();
+      last_segment = seg_start;
       for (const Span& c : chunks) {
+        std::vector<std::int32_t> host_tokens(prompt.begin() + c.off,
+                                              prompt.begin() + c.off + c.len);
+        (void)hipMemcpy(impl.d_tokens, host_tokens.data(),
+                        host_tokens.size() * sizeof(std::int32_t),
+                        hipMemcpyHostToDevice);
         const std::uint32_t n = static_cast<std::uint32_t>(c.len);
-        impl.hidden = slice(c);
-        set_pos(c.off);
-        ForwardLayerPre(*this, il, n, static_cast<std::uint32_t>(c.off), stream);
-        ForwardLayerAttn(*this, il, n, static_cast<std::uint32_t>(c.off), stream,
-                         /*try_unified=*/UnifiedBatchEnabled());
-        ForwardLayerPost(*this, il, n, static_cast<std::uint32_t>(c.off), stream, tap);
+        kernels::Embed(w.token_embd.device, w.token_embd.type, impl.d_tokens,
+                       slice(c), n, hidden, stream);
+        if (!impl.input_rows.empty())
+          ApplyInputRows(impl.input_rows, slice(c), c.off, n, hidden, stream);
+        kernels::RmsNormPlain(slice(c), slice(c), n, hidden, w.config.rms_eps,
+                              stream);
+      }
+      for (std::uint32_t il = 0; il < w.config.num_layers; ++il) {
+        const auto& l = w.layers[il];
+        impl.predq.count = 0;
+        __half* cursor = impl.predq_arena;
+        for (const TensorRef* t : {&l.wq, &l.wk, &l.wv, &l.gate, &l.wo,
+                                   &l.ffn_gate, &l.ffn_up, &l.ffn_down}) {
+          if (t->empty() || t->type == core::GgmlType::kQ8_0 ||
+              t->type == core::GgmlType::kF16 ||
+              t->rows % core::compute::gemm::kTiledRows != 0 ||
+              t->cols % 32 != 0)
+            continue;
+          const void* dev = t->device != nullptr ? t->device : t->data;
+          (void)core::compute::gemm::PreDequantAdd(impl.predq, cursor, dev,
+                                                   static_cast<int>(t->type),
+                                                   t->rows, t->cols, stream);
+        }
+        for (const Span& c : chunks) {
+          const std::uint32_t n = static_cast<std::uint32_t>(c.len);
+          impl.hidden = slice(c);
+          set_pos(c.off);
+          ForwardLayerPre(*this, il, n, static_cast<std::uint32_t>(c.off),
+                          stream);
+          ForwardLayerAttn(*this, il, n, static_cast<std::uint32_t>(c.off),
+                           stream,
+                           /*try_unified=*/UnifiedBatchEnabled());
+          ForwardLayerPost(*this, il, n, static_cast<std::uint32_t>(c.off),
+                           stream, tap);
+        }
       }
     }
     impl.predq.count = 0;
-    const Span& last = chunks.back();
+    seg_start = last_segment;
     impl.hidden = slice(last);
     set_pos(last.off);
     ForwardFinish(*this, static_cast<std::uint32_t>(last.len), static_cast<std::uint32_t>(last.off), stream,

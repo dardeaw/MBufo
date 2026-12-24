@@ -409,6 +409,12 @@ bool DequantRowsF16Tiled(const void* w, int type, __half* out, std::size_t rows,
 /// WMMA 16x16x16, single K-ordered F32 accumulation chain. Returns false (nothing launched) on unsupported shapes.
 bool TiledF16Gemm(const __half* w_tiled, const __half* x, float* y, std::size_t batch, std::size_t m, std::size_t k,
                   hipStream_t stream);
+/// Y[t][r] = silu(sum_k X[t][k] * G[r][k]) * sum_k X[t][k] * U[r][k] rounded to
+/// F16: both SwiGLU projections and the activation in one pass (same arithmetic
+/// as two TiledF16Gemm calls and an elementwise product). y must not alias x.
+bool TiledF16SwiGlu(const __half* gate_tiled, const __half* up_tiled,
+                    const __half* x, __half* y, std::size_t batch,
+                    std::size_t m, std::size_t k, hipStream_t stream);
 /// Routed-expert compaction sizing and launchers (16-row padded buckets).
 std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts);
 void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,

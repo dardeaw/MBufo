@@ -65,6 +65,107 @@ __global__ void RmsNormAddKernel(const float* __restrict__ x,
   }
 }
 
+// Wide-batch norms: a row stays in registers (two values per step), so it is
+// read once however many norms use it.
+//   kAdd:  residual += rms(x) * post_gamma
+//   kNorm: out16 = F16(rms(residual) * pre_gamma), the next projection's input
+constexpr std::uint32_t kRowStep = 512;
+constexpr std::uint32_t kRowMaxSteps = 16;
+
+__device__ __forceinline__ float RowInvRms(const float2* v, std::uint32_t steps,
+                                           std::uint32_t dim, float eps,
+                                           float* red) {
+  float sum = 0.0f;
+  for (std::uint32_t j = 0; j < steps; ++j)
+    sum += v[j].x * v[j].x + v[j].y * v[j].y;
+  for (int s = 16; s > 0; s >>= 1)
+    sum += __shfl_down_sync(0xffffffffull, sum, s);
+  if ((threadIdx.x & 31u) == 0)
+    red[threadIdx.x >> 5] = sum;
+  __syncthreads();
+  float total = 0.0f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w)
+    total += red[w];
+  return rsqrtf(total / static_cast<float>(dim) + eps);
+}
+
+template<bool kAdd, bool kNorm>
+__global__ void ResidualNormKernel(const float* __restrict__ x,
+                                   const float* __restrict__ post_gamma,
+                                   float* __restrict__ residual,
+                                   const float* __restrict__ pre_gamma,
+                                   __half* __restrict__ out16,
+                                   std::uint32_t dim, float post_eps,
+                                   float pre_eps) {
+  __shared__ float red[2][8];
+  const std::size_t base =
+      static_cast<std::size_t>(blockIdx.x) * dim + threadIdx.x * 2u;
+  const std::uint32_t steps = dim / kRowStep;
+  float2 v[kRowMaxSteps];
+  if constexpr (kAdd) {
+    for (std::uint32_t j = 0; j < steps; ++j)
+      v[j] = *reinterpret_cast<const float2*>(x + base + j * kRowStep);
+    const float inv = RowInvRms(v, steps, dim, post_eps, red[0]);
+    for (std::uint32_t j = 0; j < steps; ++j) {
+      const float2 g = *reinterpret_cast<const float2*>(
+          post_gamma + threadIdx.x * 2u + j * kRowStep);
+      float2* r = reinterpret_cast<float2*>(residual + base + j * kRowStep);
+      const float2 old = *r;
+      v[j] =
+          make_float2(old.x + v[j].x * inv * g.x, old.y + v[j].y * inv * g.y);
+      *r = v[j];
+    }
+  } else {
+    for (std::uint32_t j = 0; j < steps; ++j)
+      v[j] = *reinterpret_cast<const float2*>(residual + base + j * kRowStep);
+  }
+  if constexpr (kNorm) {
+    const float inv = RowInvRms(v, steps, dim, pre_eps, red[1]);
+    for (std::uint32_t j = 0; j < steps; ++j) {
+      const float2 g = *reinterpret_cast<const float2*>(
+          pre_gamma + threadIdx.x * 2u + j * kRowStep);
+      *reinterpret_cast<__half2*>(out16 + base + j * kRowStep) =
+          __floats2half2_rn(v[j].x * inv * g.x, v[j].y * inv * g.y);
+    }
+  }
+}
+
+// RMS norm of one 128-wide head per wave and, when theta != 0, the RopeKernel
+// rotation of the result.
+__global__ void HeadNormRopeKernel(float* __restrict__ x,
+                                   const float* __restrict__ gamma,
+                                   std::uint32_t rows, std::uint32_t heads,
+                                   std::uint32_t start_pos, float eps,
+                                   float theta) {
+  const std::uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+  const std::uint32_t lane = threadIdx.x & 31u;
+  if (row >= rows)
+    return;
+  float4* p =
+      reinterpret_cast<float4*>(x + static_cast<std::size_t>(row) * 128u) +
+      lane;
+  float4 v = *p;
+  float sum = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+  for (int s = 16; s > 0; s >>= 1)
+    sum += __shfl_down_sync(0xffffffffull, sum, s);
+  const float inv = rsqrtf(__shfl_sync(0xffffffffull, sum, 0) / 128.0f + eps);
+  const float4 g = reinterpret_cast<const float4*>(gamma)[lane];
+  v = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z,
+                  v.w * inv * g.w);
+  if (theta != 0.0f) {
+    const float pos = static_cast<float>(start_pos + row / heads);
+    const float a0 =
+        pos * (1.0f / powf(theta, static_cast<float>(4u * lane) / 128.0f));
+    const float a1 =
+        pos * (1.0f / powf(theta, static_cast<float>(4u * lane + 2u) / 128.0f));
+    const float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+    v = make_float4(v.x * c0 - v.y * s0, v.x * s0 + v.y * c0,
+                    v.z * c1 - v.w * s1, v.z * s1 + v.w * c1);
+  }
+  *p = v;
+}
+
 // Consecutive-pair rotation (GGML_ROPE_TYPE_NORMAL): pair (2i, 2i+1)
 // rotates by pos * theta^(-2i/head_dim). muse-glimmer maps to
 // LLAMA_ROPE_TYPE_NORM (not NeoX), so the halves must NOT be paired as
@@ -391,6 +492,35 @@ void RmsNormAdd(const float* x, const float* gamma, float* residual,
     return;
   hipLaunchKernelGGL(RmsNormAddKernel, dim3(n_tokens), dim3(256), 0, stream,
                      x, gamma, residual, dim, eps);
+}
+
+bool ResidualNorm(const float* x, const float* post_gamma, float* residual,
+                  const float* pre_gamma, __half* out16, std::uint32_t n_tokens,
+                  std::uint32_t dim, float post_eps, float pre_eps,
+                  hipStream_t stream) {
+  if (n_tokens == 0 || dim % kRowStep != 0 || dim > kRowStep * kRowMaxSteps)
+    return false;
+  const auto launch = [&](auto kernel) {
+    hipLaunchKernelGGL(kernel, dim3(n_tokens), dim3(256), 0, stream, x,
+                       post_gamma, residual, pre_gamma, out16, dim, post_eps,
+                       pre_eps);
+    return true;
+  };
+  if (x == nullptr)
+    return launch(&ResidualNormKernel<false, true>);
+  if (out16 == nullptr)
+    return launch(&ResidualNormKernel<true, false>);
+  return launch(&ResidualNormKernel<true, true>);
+}
+
+void HeadNormRope(float* x, const float* gamma, std::uint32_t n_tokens,
+                  std::uint32_t heads, std::uint32_t start_pos, float eps,
+                  float theta, hipStream_t stream) {
+  if (n_tokens == 0)
+    return;
+  const std::uint32_t rows = n_tokens * heads;
+  hipLaunchKernelGGL(HeadNormRopeKernel, dim3((rows + 7u) / 8u), dim3(256), 0,
+                     stream, x, gamma, rows, heads, start_pos, eps, theta);
 }
 
 void ResidualAdd(const float* x, float* residual, std::size_t count,

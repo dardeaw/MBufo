@@ -36,6 +36,22 @@ void RmsNormAdd(const float* x, const float* gamma, float* residual,
                 std::uint32_t n_tokens, std::uint32_t dim, float eps,
                 hipStream_t stream);
 
+/// Prefill norms with one read per row. With `x`, residual += rms(x) *
+/// post_gamma first (RmsNormAdd); with `out16`, out16 = F16(rms(residual) *
+/// pre_gamma), the next projection's input. Either may be null, not both.
+/// Returns false, launching nothing, unless dim is a multiple of 512 up to
+/// 8192.
+bool ResidualNorm(const float* x, const float* post_gamma, float* residual,
+                  const float* pre_gamma, __half* out16, std::uint32_t n_tokens,
+                  std::uint32_t dim, float post_eps, float pre_eps,
+                  hipStream_t stream);
+
+/// In-place per-head RMSNorm of [n_tokens][heads][128] rows followed by Rope
+/// (theta 0 = no rotation).
+void HeadNormRope(float* x, const float* gamma, std::uint32_t n_tokens,
+                  std::uint32_t heads, std::uint32_t start_pos, float eps,
+                  float theta, hipStream_t stream);
+
 /// Plain residual add (llama has no post-attention/post-FFN norms):
 /// residual[i] += x[i] over `count` elements.
 void ResidualAdd(const float* x, float* residual, std::size_t count,
