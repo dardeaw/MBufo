@@ -2782,12 +2782,19 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
       return DeviceLost();
     const auto active_backend =
         registry_ != nullptr ? registry_->Default() : backend_;
-    const bool ready = (active_backend != nullptr && active_backend->ready()) ||
-                       (video_jobs_ != nullptr && video_jobs_->ready()) ||
-                       (audio_jobs_ != nullptr && audio_jobs_->ready()) ||
-                       (tts_ != nullptr && tts_->ready()) ||
-                       (asr_ != nullptr && asr_->ready()) || images_ != nullptr;
+    const bool ready =
+        (active_backend != nullptr && active_backend->ready()) ||
+        (video_jobs_ != nullptr && video_jobs_->ready()) ||
+        (audio_jobs_ != nullptr && audio_jobs_->ready()) ||
+        (tts_ != nullptr && tts_->ready()) ||
+        (asr_ != nullptr && asr_->ready()) ||
+        (images_ != nullptr &&
+         images_->warmup_state() == ImageService::WarmupState::kReady);
     if (!ready) {
+      if (images_ != nullptr &&
+          images_->warmup_state() == ImageService::WarmupState::kFailed)
+        return Err(503, "Service Unavailable", images_->warmup_error().c_str(),
+                   "server_error", "warmup_failed");
       return Err(503, "Service Unavailable", "model service is not ready",
                  "server_error", "not_ready");
     }

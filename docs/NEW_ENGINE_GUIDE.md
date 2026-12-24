@@ -260,6 +260,8 @@ Features that are not interfaces (still need a row): MoE geometry and routed GEM
 | `IPrefillLayerOp` | `src/core/compute/npu/npu_prefill_layer.hpp` | NPU prefill layer op. |
 | `IDecodeLayerOp` | `src/core/compute/npu/npu_decode_layer.hpp` | NPU decode layer op. |
 | `INpuServable` | `src/core/compute/npu/npu_servable.hpp` | NPU-served model. |
+| `ImageBackend::Warmup` | `src/cli/serve/image_backend.hpp` | Pure virtual. Prepares the weights of every stage; `ImageService` runs it at creation and `/ready` answers 503 until it returns. A load that only maps files is not a load. |
+| `WarmupRequestFor` | `src/cli/serve/npu_sidecar_proxy.cpp` | Exhaustive switch over `SidecarLaunchSpec::Kind`: a new kind does not compile until it defines its warm-up. `/admin` shows `PREPARING`, `READY` or `WARM-UP FAILED` from the result. |
 
 New foundation features must be added to this section in the same change that introduces them, so the next engine author sees them.
 

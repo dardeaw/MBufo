@@ -111,8 +111,12 @@ struct SidecarLaunchSpec {
 /// `model` form field of a multipart body (empty when absent).
 [[nodiscard]] std::string MultipartModelField(std::string_view body);
 
-/// Dummy request used to warm a sidecar. `path` empty = nothing to send.
+/// How a sidecar gets warm. Every SidecarLaunchSpec::Kind has one; there is no
+/// "nothing to do" (WarmupRequestFor is an exhaustive switch).
 struct SidecarWarmupRequest {
+  /// The sidecar warms itself: poll GET `path` until it reports ready.
+  /// Otherwise POST `body` to `path` once.
+  bool wait_ready{false};
   std::string path;
   std::string content_type;
   std::string body;
@@ -134,7 +138,7 @@ class SidecarManager {
     SidecarStartOptions options;
     // Warmup (M1 servable contract): `warm` is true once one dummy request
     // completed. A sidecar is "ready" for dispatch when running && warm, or
-    // running && warmup_skipped (no warmup defined / adopted external).
+    // running && warmup_skipped (adopted external).
     bool warm{false};
     bool warmup_skipped{false};
     double warmup_ms{0.0};
@@ -150,15 +154,18 @@ class SidecarManager {
   // Specs sharing one port (the five d3 tiers on 8766) are mutually
   // exclusive: starting one stops whichever sibling currently owns the
   // port, so the table never holds two live claimants for one listener.
+  // Also blocks for Warmup() unless `warmup` is false (the caller then runs
+  // it).
   [[nodiscard]] bool Start(const std::string& id, std::string* error,
                            long timeout_ms = 180000,
-                           const SidecarStartOptions& options = {});
+                           const SidecarStartOptions& options = {},
+                           bool warmup = true);
   // SIGTERM, then SIGKILL after a grace period. Refuses untracked
   // externals (no pid) with an explanatory error.
   [[nodiscard]] bool Stop(const std::string& id, std::string* error);
   // Send one dummy inference to a running sidecar so its first real request
   // does not pay the cold-start cost. Safe to call repeatedly. Returns true
-  // when the warmup request succeeded (or none is defined for this sidecar).
+  // when the sidecar is warm.
   [[nodiscard]] bool Warmup(const std::string& id, std::string* error);
   [[nodiscard]] bool IsRunning(const std::string& id);
   [[nodiscard]] std::vector<Status> ListRunning();

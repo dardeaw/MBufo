@@ -33,6 +33,7 @@
 #include <windows.h>
 #endif
 
+#include "src/cli/serve/audio_stream.hpp"
 #include "src/cli/serve/http_server.hpp"
 #include "src/core/compute/npu/npu_lane.hpp"
 #include "src/core/json.hpp"
@@ -365,34 +366,43 @@ bool PostBlocking(const std::string& base_url, const std::string& path,
   }
 }
 
-bool ProbeUrl(const std::string& base_url, const std::string& path,
-              long timeout_ms) {
+/// GET; returns the HTTP status, or 0 when there was no answer.
+long GetUrl(const std::string& base_url, const std::string& path,
+            long timeout_ms, std::string* body) {
   try {
     if (!base_url.starts_with("http://") &&
         !base_url.starts_with("https://")) {
-      return false;
+      return 0;
     }
     EnsureCurlGlobalInit();
     const CurlPtr curl(curl_easy_init());
-    if (!curl) return false;
+    if (!curl)
+      return 0;
     std::string url = base_url;
     while (!url.empty() && url.back() == '/') url.pop_back();
     url += path;
-    std::string sink;
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_PROXY, "");
     curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 500L);
     curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, WriteBodyCallback);
-    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &sink);
-    if (curl_easy_perform(curl.get()) != CURLE_OK) return false;
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, body);
+    if (curl_easy_perform(curl.get()) != CURLE_OK)
+      return 0;
     long code = 0;
     curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &code);
-    return code >= 200 && code < 500;
+    return code;
   } catch (...) {
-    return false;
+    return 0;
   }
+}
+
+bool ProbeUrl(const std::string& base_url, const std::string& path,
+              long timeout_ms) {
+  std::string body;
+  const long code = GetUrl(base_url, path, timeout_ms, &body);
+  return code >= 200 && code < 500;
 }
 
 bool PidAlive(long pid) {
@@ -993,30 +1003,60 @@ const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
   return kSpecs;
 }
 
+// No default and no fallback: a new Kind does not compile until it says how it
+// warms up.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+#endif
 SidecarWarmupRequest WarmupRequestFor(const SidecarLaunchSpec& spec) {
+  using Kind = SidecarLaunchSpec::Kind;
   SidecarWarmupRequest r;
-  if (spec.task == "decide") {
-    r.path = spec.endpoint;
-    r.content_type = "application/json";
-    r.body =
-        R"({"questions":{"q_priority":{"type":"choice","criteria":{"urgent":"needs immediate action","not urgent":"can wait"}}},"state":"warmup"})";
-  } else if (spec.task == "asr") {
-    const std::string boundary = "----mbufoWarmup7MA4YWxkTrZu0gW";
-    r.path = spec.endpoint;
-    r.content_type = "multipart/form-data; boundary=" + boundary;
-    r.body += "--" + boundary +
-              "\r\nContent-Disposition: form-data; name=\"file\"; "
-              "filename=\"warmup.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
-    r.body += SilentWav16kMono(0.5);
-    r.body += "\r\n--" + boundary +
-              "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" +
-              spec.id + "\r\n--" + boundary + "--\r\n";
+  r.path = spec.endpoint;
+  r.content_type = "application/json";
+  switch (spec.kind) {
+    case Kind::kMbufoDecide:
+      r.body =
+          R"({"questions":{"q_priority":{"type":"choice","criteria":{"urgent":"needs immediate action","not urgent":"can wait"}}},"state":"warmup"})";
+      break;
+    case Kind::kGufoAsr:
+    case Kind::kNpuAsr:
+    case Kind::kNpuWhisper: {
+      const std::string boundary = "----mbufoWarmup7MA4YWxkTrZu0gW";
+      r.content_type = "multipart/form-data; boundary=" + boundary;
+      r.body = "--" + boundary +
+               "\r\nContent-Disposition: form-data; name=\"file\"; "
+               "filename=\"warmup.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
+      r.body += SilentWav16kMono(0.5);
+      r.body += "\r\n--" + boundary +
+                "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" +
+                spec.id + "\r\n--" + boundary + "--\r\n";
+      break;
+    }
+    case Kind::kGufoTts:
+    case Kind::kNpuTts:
+      // The Base model clones a voice, so send a silent one; a few tokens
+      // reach the speaker and speech encoders, both decoders and the vocoder.
+      r.body = R"({"model":")" + std::string(spec.id) +
+               R"(","input":"Hi.","reference_text":"Hi.","max_new_tokens":4,)" +
+               R"("reference_audio":")" +
+               EncodeAudioBase64(SilentWav16kMono(1.0)) + "\"}";
+      break;
+    case Kind::kPyImageSidecar:
+      r.body = R"({"model":")" + std::string(spec.id) +
+               R"(","prompt":"warmup","size":"256x256","steps":2,"seed":1})";
+      break;
+    case Kind::kNpuImage:
+      r.wait_ready = true;  // ImageService runs ImageBackend::Warmup itself
+      r.path = "/ready";
+      r.content_type.clear();
+      break;
   }
-  // tts: the Base model needs a reference voice for every request, so there is no
-  // request that can warm it without one; skipped (first real request warms it).
-  // image_generation: a dummy diffusion run costs seconds of GPU; skipped.
   return r;
 }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace {
 std::string LowerAscii(std::string_view v) {
@@ -1175,7 +1215,8 @@ std::string SidecarLaunchDisplay(const SidecarLaunchSpec& spec) {
 }
 
 SidecarManager& GlobalSidecarManager() {
-  static SidecarManager mgr;
+  // Never destroyed: a startup warm-up thread may still use it at exit.
+  static SidecarManager& mgr = *new SidecarManager;
   return mgr;
 }
 
@@ -1230,6 +1271,32 @@ std::vector<SidecarManager::Status> SidecarManager::ListRunning() {
   return out;
 }
 
+namespace {
+/// Polls a sidecar that warms itself until it is ready, fails or exits.
+bool WaitReady(const std::string& base_url, const std::string& path, long pid,
+               long timeout_ms, std::string* error) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::string body;
+    const long code = GetUrl(base_url, path, 5000, &body);
+    if (code >= 200 && code < 300)
+      return true;
+    if (body.find("warmup_failed") != std::string::npos) {
+      *error = body.substr(0, 300);
+      return false;
+    }
+    if (!PidAlive(pid)) {
+      *error = "sidecar exited while preparing its weights";
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+  *error = "timed out while preparing weights";
+  return false;
+}
+}  // namespace
+
 bool SidecarManager::Warmup(const std::string& id, std::string* error) {
   const SidecarLaunchSpec* spec = FindSidecarSpec(id);
   if (spec == nullptr) {
@@ -1248,14 +1315,13 @@ bool SidecarManager::Warmup(const std::string& id, std::string* error) {
     it->second.warmup_error = e;
   };
   const SidecarWarmupRequest req = WarmupRequestFor(*spec);
-  if (req.path.empty()) {
-    record(false, true, 0.0, "");
-    return true;
-  }
   const auto t0 = std::chrono::steady_clock::now();
   std::string err;
-  const bool ok = PostBlocking(spec->base_url, req.path, req.content_type,
-                               req.body, 120000, &err);
+  const bool ok =
+      req.wait_ready
+          ? WaitReady(spec->base_url, req.path, GetStatus(id).pid, 900000, &err)
+          : PostBlocking(spec->base_url, req.path, req.content_type, req.body,
+                         spec->is_image() ? 900000 : 120000, &err);
   const double ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
@@ -1266,7 +1332,8 @@ bool SidecarManager::Warmup(const std::string& id, std::string* error) {
 }
 
 bool SidecarManager::Start(const std::string& id, std::string* error,
-                           long timeout_ms, const SidecarStartOptions& options) {
+                           long timeout_ms, const SidecarStartOptions& options,
+                           bool warmup) {
   const SidecarLaunchSpec* spec = FindSidecarSpec(id);
   if (spec == nullptr) {
     if (error != nullptr) *error = "unknown sidecar id: " + id;
@@ -1312,10 +1379,18 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
         needles = {"serve", "d3", "--port", std::to_string(spec->port)};
         break;
       case SidecarLaunchSpec::Kind::kGufoTts:
+      case SidecarLaunchSpec::Kind::kNpuTts:
         needles = {"serve", "tts", "--port", std::to_string(spec->port)};
         break;
       case SidecarLaunchSpec::Kind::kGufoAsr:
+      case SidecarLaunchSpec::Kind::kNpuAsr:
         needles = {"serve", "asr", "--port", std::to_string(spec->port)};
+        break;
+      case SidecarLaunchSpec::Kind::kNpuWhisper:
+        needles = {"serve", "whisper", "--port", std::to_string(spec->port)};
+        break;
+      case SidecarLaunchSpec::Kind::kNpuImage:
+        needles = {"serve", "image", "--port", std::to_string(spec->port)};
         break;
       case SidecarLaunchSpec::Kind::kPyImageSidecar:
         needles = {"mbufo_image_sidecar.py", "--port",
@@ -1334,10 +1409,17 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
                  spec->flm_model + "); eject it first";
       return false;
     }
-    std::lock_guard<std::mutex> lock(mu_);
-    table_[id] = Entry{pid, true, spec->base_url,
-                       NormalizeSidecarOptions(*spec, options)};
-    table_[id].warmup_skipped = true;  // adopted: do not poke someone else's
+    // Adopted: do not send requests to someone else's process, but one that
+    // reports its own state is still only ready when it says so.
+    const bool self_warming = WarmupRequestFor(*spec).wait_ready;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      table_[id] = Entry{pid, true, spec->base_url,
+                         NormalizeSidecarOptions(*spec, options)};
+      table_[id].warmup_skipped = !self_warming;
+    }
+    if (self_warming && warmup)
+      (void)Warmup(id, nullptr);
     return true;
   }
   const auto norm_opts = NormalizeSidecarOptions(*spec, options);
@@ -1579,8 +1661,10 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
   }
   // Best-effort: a failed warmup leaves the sidecar running with
   // warm=false + warmup_error so the admin UI can surface it.
-  std::string warm_err;
-  (void)Warmup(id, &warm_err);
+  if (warmup) {
+    std::string warm_err;
+    (void)Warmup(id, &warm_err);
+  }
   return true;
 }
 

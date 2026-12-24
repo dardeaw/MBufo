@@ -2546,7 +2546,9 @@
         card.className = 'model-card ' + (be === 'NPU' ? 'is-npu' : 'is-gpu') + (m.is_default ? ' is-default' : '');
 
         const stateTags = [renderBackendBadge(m)];
-        if (m.ready && !m.sidecar) stateTags.push(`<span class="badge badge-green">READY</span>`);
+        if (m.ready) stateTags.push(`<span class="badge badge-green">READY</span>`);
+        else if (m.warmup_error) stateTags.push(`<span class="badge badge-red" title="${escHtml(m.warmup_error)}">⚠ WARM-UP FAILED</span>`);
+        else if (m.sidecar) stateTags.push(`<span class="badge badge-amber" title="Weights are being packed for the NPU"><span class="mcp-spinner"></span>PREPARING</span>`);
         if (m.is_default) stateTags.push(`<span class="badge badge-primary">★ PRIMARY DEFAULT</span>`);
         else if (m.lru_rank > 0 && !m.sidecar) stateTags.push(`<span class="badge">LRU #${m.lru_rank}</span>`);
         if (isPinned) stateTags.push(`<span class="badge" title="Loads automatically on server boot or restart">📌 AUTO-LOAD</span>`);
@@ -3742,6 +3744,10 @@
           return false;
         } else {
           const ev = (data.evicted && data.evicted.length) ? ` (Evicted: ${data.evicted.join(', ')})` : '';
+          if (data.warmup_error) {
+            showToast(`"${payload.id}" started, but preparing its weights failed: ${data.warmup_error}`, true);
+            return true;
+          }
           showToast(`Loaded "${payload.id}" in ${(data.load_ms / 1000).toFixed(1)}s!${ev}`);
           return true;
         }

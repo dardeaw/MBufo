@@ -1355,6 +1355,15 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   add_test(NAME http_server_test COMMAND http_server_test)
   set_tests_properties(http_server_test PROPERTIES LABELS "cpu;server;http" TIMEOUT 30)
 
+  add_executable(image_warmup_test
+    tests/cli/image_warmup_test.cpp
+    src/cli/serve/model_admin_api.cpp
+    src/cli/serve/model_admin_ui.cpp
+    src/cli/serve/model_registry.cpp)
+  target_link_libraries(image_warmup_test PRIVATE mbufo_http)
+  add_test(NAME image_warmup_test COMMAND image_warmup_test)
+  set_tests_properties(image_warmup_test PROPERTIES LABELS "cpu;server;http;npu" TIMEOUT 30)
+
   add_executable(npu_sidecar_proxy_test
     tests/cli/npu_sidecar_proxy_test.cpp
     src/cli/serve/model_admin_api.cpp

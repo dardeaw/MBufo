@@ -258,26 +258,15 @@ std::string String(const json::Value& fields, const char* name,
 
 }  // namespace
 
-ImageService::ImageService(const std::filesystem::path& root,
-                           std::string model_id, Runner runner,
+ImageService::ImageService(std::string model_id, Runner runner,
                            int steps_override)
     : model_id_(std::move(model_id)), runner_(std::move(runner)) {
   if (steps_override > 0)
     default_steps_ = steps_override;
   if (model_id_.empty())
     throw std::invalid_argument("image model ID must not be empty");
-  if (!runner_) {
-#if defined(ENGINE_ENABLE_HIP)
-    model_ = std::make_unique<image::Model>(root);
-    runner_ = [this](const Request& request,
-                     const CancellationCheck& cancelled) {
-      return model_->Generate(request, cancelled);
-    };
-#else
-    (void)root;
-    throw std::runtime_error("Qwen-Image requires the HIP build");
-#endif
-  }
+  if (!runner_)
+    throw std::invalid_argument("image runner must not be empty");
 }
 
 ImageService::ImageService(std::shared_ptr<ImageBackend> backend,
@@ -293,9 +282,34 @@ ImageService::ImageService(std::shared_ptr<ImageBackend> backend,
   runner_ = [b = backend_](const Request& request, const CancellationCheck& cancelled) {
     return b->Generate(request, cancelled);
   };
+  warmup_state_ = WarmupState::kRunning;
+  warmup_ = std::thread([this] {
+    const auto start = std::chrono::steady_clock::now();
+    try {
+      const std::lock_guard<std::timed_mutex> lock(gate_);
+      backend_->Warmup([this] { return stopping_.load(); });
+    } catch (const std::exception& error) {
+      if (stopping_)
+        return;
+      warmup_error_ = error.what();
+      warmup_state_ = WarmupState::kFailed;
+      Logger::Warn("image", "event=warmup_failed model=" + model_id_ +
+                                " error=" + warmup_error_);
+      return;
+    }
+    warmup_state_ = WarmupState::kReady;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    Logger::Info("image", "event=warmup_completed model=" + model_id_ +
+                              " elapsed_ms=" + std::to_string(elapsed.count()));
+  });
 }
 
-ImageService::~ImageService() = default;
+ImageService::~ImageService() {
+  stopping_ = true;
+  if (warmup_.joinable())
+    warmup_.join();
+}
 
 ImageService::Result ImageService::Generate(
     const Request& request, const CancellationCheck& cancelled) {

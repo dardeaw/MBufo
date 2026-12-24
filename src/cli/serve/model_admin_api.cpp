@@ -2119,6 +2119,12 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
                         "sidecar_start_failed");
       }
       const auto st = GlobalSidecarManager().GetStatus(request.id);
+      if (!st.running) {
+        return AdminErr(409, "Conflict",
+                        "'" + request.id +
+                            "' stopped while loading (cancelled or crashed)",
+                        "load_cancelled");
+      }
       json::Value resp = json::Value::object();
       resp["id"] = request.id;
       resp["path"] = sc0->base_url;
@@ -2318,6 +2324,19 @@ HttpResponse ModelAdminService::HandleLoadCancel(const HttpRequest& req) {
       token = loading_cancel_;
       loading_cancel_requested_ = true;
     }
+  }
+  // A sidecar has no cooperative token: stopping its process ends the load.
+  if (token == nullptr && FindSidecarSpec(loading_id) != nullptr &&
+      (want_id.empty() || want_id == loading_id) &&
+      GlobalSidecarManager().IsRunning(loading_id)) {
+    std::string stop_err;
+    const bool stopped = GlobalSidecarManager().Stop(loading_id, &stop_err);
+    Logger::Warn("admin", "event=load_cancel_requested id=" + loading_id);
+    json::Value resp = json::Value::object();
+    resp["cancelled"] = stopped;
+    resp["loading_id"] = loading_id;
+    resp["note"] = stopped ? "model process stopped" : stop_err;
+    return AdminOk(std::move(resp));
   }
   if (token == nullptr) {
     json::Value resp = json::Value::object();

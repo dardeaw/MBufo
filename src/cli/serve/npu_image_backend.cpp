@@ -105,6 +105,9 @@ class ZImageNpuBackend final : public ImageBackend {
   // the 9-step reference, 4 shows a faint grid, 3 and below degrade visibly.
   int default_steps() const noexcept override { return 5; }
   int default_side() const noexcept override { return 512; }
+  void Warmup(const CancellationCheck& cancelled) override {
+    (void)Generate(WarmupRequest(), cancelled);
+  }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {
     if (!req.images.empty()) throw std::invalid_argument("Z-Image-Turbo does not support image editing");
@@ -258,6 +261,9 @@ class FluxNpuBackend final : public ImageBackend {
   const char* name() const noexcept override { return "npu"; }
   int default_steps() const noexcept override { return 4; }
   int default_side() const noexcept override { return 512; }
+  void Warmup(const CancellationCheck& cancelled) override {
+    (void)Generate(WarmupRequest(), cancelled);
+  }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {
     if (!req.images.empty())
@@ -491,6 +497,9 @@ class MossNpuBackend final : public ImageBackend {
   // Upstream pipeline default is 50; callers can pass steps explicitly.
   int default_steps() const noexcept override { return 9; }
   int default_side() const noexcept override { return 512; }
+  void Warmup(const CancellationCheck& cancelled) override {
+    (void)Generate(WarmupRequest(), cancelled);
+  }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {
     if (!req.images.empty())

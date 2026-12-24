@@ -1146,30 +1146,22 @@ int RunServe(std::span<const char* const> args) {
       return 2;
     }
     try {
-      if (backend_kind == server::ImageBackendKind::kGpu &&
-          family == server::ImageFamily::kQwenImage) {
-        images = std::make_shared<server::ImageService>(
-            model, name, server::ImageService::Runner{},
-            static_cast<int>(steps_default));
-      } else {
-        std::string backend_error;
-        std::shared_ptr<server::ImageBackend> backend =
-            server::MakeImageBackend(backend_kind, family, model,
-                                     &backend_error);
-        if (!backend) {
-          std::cerr << "Error loading image backend: " << backend_error << '\n';
-          return 1;
-        }
-        images = std::make_shared<server::ImageService>(
-            std::move(backend), name, static_cast<int>(steps_default));
+      std::string backend_error;
+      std::shared_ptr<server::ImageBackend> backend =
+          server::MakeImageBackend(backend_kind, family, model, &backend_error);
+      if (!backend) {
+        std::cerr << "Error loading image backend: " << backend_error << '\n';
+        return 1;
       }
+      images = std::make_shared<server::ImageService>(
+          std::move(backend), name, static_cast<int>(steps_default));
       if (default_width > 0)
         images->SetDefaultSize(default_width, default_height);
     } catch (const std::exception& error) {
       std::cerr << "Error loading Qwen-Image-2.1: " << error.what() << '\n';
       return 1;
     }
-    load_log.Complete("model=" + name + " weights=mapped upload=on_demand");
+    load_log.Complete("model=" + name + " weights=mapped warmup=running");
     image_jobs = std::make_shared<server::ImageJobService>(
         server::ImageJobServiceOptions{
             .storage_root = jobs_root,
@@ -2476,6 +2468,7 @@ int RunServe(std::span<const char* const> args) {
         server::npu_wire::RefreshNpuReady(npu_reg_llm.get());
         admin->SetNpuRegistry(std::move(npu_reg_llm));
       }
+      std::vector<std::string> cold_sidecars;
       for (const auto& extra : extra_startup_models) {
         if (extra.sidecar || server::FindSidecarSpec(extra.id) != nullptr) {
           std::string sc_err;
@@ -2485,7 +2478,8 @@ int RunServe(std::span<const char* const> args) {
           sc_opts.default_size = extra.image_size;
           sc_opts.cpu_offload = extra.image_cpu_offload;
           if (server::GlobalSidecarManager().Start(extra.id, &sc_err, 120000,
-                                                   sc_opts)) {
+                                                   sc_opts, false)) {
+            cold_sidecars.push_back(extra.id);
             server::Logger::Info("config",
                                  "event=startup_sidecar_loaded id=" + extra.id);
           } else {
@@ -2546,6 +2540,17 @@ int RunServe(std::span<const char* const> args) {
                             " error=" + ex_err);
         }
       }
+      // Packing weights takes minutes; do not hold back the port for it.
+      if (!cold_sidecars.empty())
+        std::thread([ids = std::move(cold_sidecars)] {
+          for (const auto& id : ids) {
+            std::string warm_err;
+            if (!server::GlobalSidecarManager().Warmup(id, &warm_err))
+              server::Logger::Warn(
+                  "config", "event=startup_sidecar_warmup_failed id=" + id +
+                                " error=" + warm_err);
+          }
+        }).detach();
       server::Logger::Info("server",
                            "event=multi_model primary=" + primary +
                                " admin=/admin/models,/admin/load,/admin/eject");

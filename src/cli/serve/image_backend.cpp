@@ -20,6 +20,9 @@ class GpuQwenImageBackend final : public ImageBackend {
   const char* name() const noexcept override { return "gpu"; }
   int default_steps() const noexcept override { return 40; }
   Result Generate(const Request& r, const CancellationCheck& c) override { return model_.Generate(r, c); }
+  void Warmup(const CancellationCheck& cancelled) override {
+    (void)Generate(WarmupRequest(), cancelled);
+  }
 
  private:
   models::qwen_image_21::Model model_;

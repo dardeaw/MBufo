@@ -345,11 +345,11 @@ bool CaptureWarmup(const std::string& id, std::string* captured, bool* warmed) {
 }
 
 void TestSidecarWarmup() {
-  // Payload shapes per kind; image sidecars send nothing.
+  // Every kind warms up: with one request, or by reporting its own state.
   for (const auto& s : KnownSidecars()) {
     const auto r = WarmupRequestFor(s);
-    if (s.task == "image_generation") {
-      assert(r.path.empty());
+    if (r.wait_ready) {
+      assert(s.is_image() && r.path == "/ready" && r.body.empty());
     } else {
       assert(r.path == s.endpoint);
       assert(!r.body.empty());
@@ -358,6 +358,8 @@ void TestSidecarWarmup() {
       assert(r.content_type.starts_with("multipart/form-data; boundary="));
       assert(r.body.find("RIFF") != std::string::npos);
     }
+    if (s.task == "tts")
+      assert(r.body.find("reference_audio") != std::string::npos);
     if (s.task == "decide") assert(r.body.find("questions") != std::string::npos);
   }
   // Wire check: the request really reaches the sidecar port.

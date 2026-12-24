@@ -37,6 +37,22 @@ public:
   /// std::runtime_error otherwise.
   virtual Result Generate(const Request& request,
                           const CancellationCheck& cancelled) = 0;
+  /// Makes the model ready to serve: reads, converts and uploads the weights of
+  /// every stage, so the first real request costs the same as later ones.
+  /// ImageService runs it once when it is created and reports ready only after
+  /// it returns. Deliberately pure: a new backend has to say how it warms up.
+  /// Throws std::runtime_error on failure.
+  virtual void Warmup(const CancellationCheck& cancelled) = 0;
+
+protected:
+  /// Smallest useful image. Generating it touches all weights.
+  [[nodiscard]] static Request WarmupRequest() {
+    Request request;
+    request.prompt = "warmup";
+    request.width = request.height = 256;
+    request.steps = 2;
+    return request;
+  }
 };
 
 /// "gpu" / "npu" (case-insensitive); empty defaults to gpu (callers auto-detect

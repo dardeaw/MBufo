@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
   }
   int calls = 0;
   mbufo::server::ImageService service(
-      {}, "image-test", [&](const Request& request, const CancellationCheck&) {
+      "image-test", [&](const Request& request, const CancellationCheck&) {
         ++calls;
         assert(request.prompt == "a red cube");
         assert(request.width == 256 && request.height == 256);
