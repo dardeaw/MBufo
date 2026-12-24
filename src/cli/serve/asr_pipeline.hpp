@@ -37,9 +37,14 @@ public:
                                 const CancellationCheck& cancelled,
                                 Result* result, std::string* error);
 
-  /// Adapts an opened engine to AsrServiceOptions::runner.
+  /// Runs every stage once on a second of silence, so the first real request
+  /// finds all kernels, buffers and weights ready.
+  [[nodiscard]] bool Warmup(std::string* error);
+
+  /// Adapts an opened engine to AsrServiceOptions::runner. The engine is
+  /// warmed up first; an engine that cannot warm up yields no runner.
   [[nodiscard]] static AsrServiceOptions::Runner AsRunner(
-      std::shared_ptr<AsrPipeline> engine);
+      std::shared_ptr<AsrPipeline> engine, std::string* error);
 
 protected:
   using Chunk = models::qwen3_asr::AudioChunk;

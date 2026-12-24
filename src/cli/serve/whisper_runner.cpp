@@ -190,7 +190,7 @@ AsrServiceOptions::Runner MakeWhisperNpuRunner(const std::string& ggml_path,
   auto engine = std::make_shared<WhisperNpu>();
   if (!engine->Open(ggml_path, error))
     return {};
-  return AsrPipeline::AsRunner(std::move(engine));
+  return AsrPipeline::AsRunner(std::move(engine), error);
 }
 
 }  // namespace mbufo::server

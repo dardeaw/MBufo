@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -117,6 +118,17 @@ int main() {
   assert(result.invalid_audio);
   request.wav = {};
   assert(!engine.Transcribe(request, {}, &result, &error));
+
+  // A runner exists only for an engine whose every stage ran once.
+  auto warm = std::make_shared<FakeEngine>();
+  assert(AsrPipeline::AsRunner(warm, &error));
+  assert(warm->log.starts_with("begin encode decode "));
+  for (const char* stage : {"begin", "encode", "decode"}) {
+    auto broken = std::make_shared<FakeEngine>();
+    broken->fail_at = stage;
+    assert(!AsrPipeline::AsRunner(broken, &error));
+    assert(error == "warm-up failed: " + std::string(stage) + " failed");
+  }
   std::cout << "ASR_PIPELINE_TESTS_PASS\n";
   return 0;
 }

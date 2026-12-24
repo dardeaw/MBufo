@@ -27,12 +27,28 @@ double AsrPipeline::Ms(Clock::time_point start) {
 }
 
 AsrServiceOptions::Runner AsrPipeline::AsRunner(
-    std::shared_ptr<AsrPipeline> engine) {
+    std::shared_ptr<AsrPipeline> engine, std::string* error) {
+  if (!engine->Warmup(error))
+    return {};
   return [engine = std::move(engine)](const Request& request,
                                       const CancellationCheck& cancelled,
-                                      Result* result, std::string* error) {
-    return engine->Transcribe(request, cancelled, result, error);
+                                      Result* result, std::string* message) {
+    return engine->Transcribe(request, cancelled, result, message);
   };
+}
+
+bool AsrPipeline::Warmup(std::string* error) {
+  const std::vector<float> silence(q::kAudioSampleRate, 0.0F);
+  Request request;
+  request.pcm16k = silence;
+  request.max_new_tokens = 4;
+  Result result;
+  std::string message;
+  if (Transcribe(request, {}, &result, &message))
+    return true;
+  if (error != nullptr)
+    *error = "warm-up failed: " + message;
+  return false;
 }
 
 bool AsrPipeline::Transcribe(const Request& request,

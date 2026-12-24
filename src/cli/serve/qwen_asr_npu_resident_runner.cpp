@@ -74,7 +74,7 @@ AsrServiceOptions::Runner MakeQwenAsrNpuResidentRunner(const std::string& root,
   auto engine = std::make_shared<QwenAsrResident>();
   if (!engine->Open(root, error))
     return {};
-  return AsrPipeline::AsRunner(std::move(engine));
+  return AsrPipeline::AsRunner(std::move(engine), error);
 }
 
 }  // namespace mbufo::server

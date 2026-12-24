@@ -709,6 +709,7 @@ add_library(mbufo_http STATIC
   src/cli/serve/asr_pipeline.cpp
   src/cli/serve/asr_service.cpp
   src/cli/serve/audio_tts_api.cpp
+  src/cli/serve/tts_pipeline.cpp
   src/cli/serve/tts_service.cpp
   src/cli/serve/yue2_service.cpp
   src/cli/serve/audio_jobs.cpp
@@ -1379,6 +1380,12 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   target_link_libraries(asr_pipeline_test PRIVATE mbufo_qwen3_asr)
   add_test(NAME asr_pipeline_test COMMAND asr_pipeline_test)
   set_tests_properties(asr_pipeline_test PROPERTIES LABELS "cpu;server;audio" TIMEOUT 30)
+  add_executable(tts_pipeline_test
+    tests/cli/tts_pipeline_test.cpp
+    src/cli/serve/tts_pipeline.cpp)
+  target_link_libraries(tts_pipeline_test PRIVATE mbufo_qwen3_tts)
+  add_test(NAME tts_pipeline_test COMMAND tts_pipeline_test)
+  set_tests_properties(tts_pipeline_test PROPERTIES LABELS "cpu;server;audio" TIMEOUT 30)
 
   add_executable(npu_sidecar_proxy_test
     tests/cli/npu_sidecar_proxy_test.cpp
