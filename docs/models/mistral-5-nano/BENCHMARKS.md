@@ -78,6 +78,25 @@ too (the runner now opts into constrained speculative decode): prose and
 fibonacci at temp 0.4 run at 48.8 and 65.1 tok/s respectively, and the
 temp-0 rows roughly double the plain rate on structured output.
 
+### Draft gate at a low temperature (2026-12-25)
+
+The gate that ends a draft block reads the MTP head's own probability instead
+of the temperature-sharpened one. F16 KV, `-c 32768`, 256 tokens, harmonic mean
+over 8 seeds (temperature 0.4) or 4 seeds (1.0):
+
+| Prompt | Temp | Before | After | Drafts proposed before / after |
+| --- | ---: | ---: | ---: | ---: |
+| short story | 0.4 | 47.6 | 49.8 | 2,512 / 1,817 |
+| fibonacci | 0.4 | 63.9 | 65.7 | 2,013 / 1,756 |
+| LRU cache | 0.4 | 56.6 | 56.6 | 2,275 / 1,860 |
+| short story | 1.0 | 48.3 | 48.5 | 892 / 892 |
+| fibonacci | 1.0 | 63.6 | 64.1 | 868 / 868 |
+| LRU cache | 1.0 | 56.2 | 56.6 | 907 / 907 |
+
+Prefill dispatch variants (one or two blocks per WGP everywhere, half or double
+the persistent MoE grid) were no faster: 1,915-2,111 against 2,044-2,135 tok/s
+at 2K-16K tokens, with identical output.
+
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
 Re-measured 2026-12-22 against `mbufo-v1.2.0-r17` (build `5dbb65eb`).

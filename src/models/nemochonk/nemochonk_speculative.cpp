@@ -531,7 +531,15 @@ speculative::DraftProposal NemoChonkMtpDraftBackend::Run(
         chosen = i;
       }
       token = static_cast<std::int32_t>(top[chosen]);
-      prob = static_cast<float>(weights[chosen] / total);
+      // The gate reads the head's own probability, as in greedy drafting: a
+      // low temperature sharpens the proposal, not the chance that the
+      // verifier agrees with it.
+      double plain = 0.0;
+      for (std::size_t i = 0; i < k; ++i)
+        if (std::isfinite(topv[i]))
+          plain += std::exp(static_cast<double>(topv[i] - best));
+      prob = static_cast<float>(
+          std::exp(static_cast<double>(topv[chosen] - best)) / plain);
       for (std::size_t i = 0; i < k; ++i) {
         proposal.candidate_ids.push_back(
             static_cast<tokenization::TokenId>(top[i]));
