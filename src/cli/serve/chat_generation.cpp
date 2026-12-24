@@ -23,6 +23,7 @@
 
 #include "src/cli/serve/chat_dialect.hpp"
 #include "src/cli/serve/chat_internal.hpp"
+#include "src/cli/serve/gemma_channels.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/quote_tracker.hpp"
@@ -3025,6 +3026,46 @@ const IChatDialect& SelectToolDialect(ToolMarkerSet markers,
   return structured ? QwenDialectInstance() : DeepSeekDialectInstance();
 }
 
+GemmaChannelNormalizer::Start GemmaStart(
+    TextGenerationBackend::InitialOutputState initial) {
+  using Initial = TextGenerationBackend::InitialOutputState;
+  using Start = GemmaChannelNormalizer::Start;
+  return initial == Initial::kReasoning ? Start::kThought
+         : initial == Initial::kContent ? Start::kContent
+                                        : Start::kAuto;
+}
+
+namespace {
+
+bool IsGemma(ToolMarkerSet markers) {
+  return markers.size() == 1 && markers.front() == kGemmaCallPrefix;
+}
+
+// Empty when the text carries no re-opened Gemma channel. Streams arrive here
+// already normalized by StreamingTextFilter.
+std::optional<GemmaChannelNormalizer::Output> NormalizeGemma(
+    std::string_view raw, TextGenerationBackend::InitialOutputState initial,
+    ToolMarkerSet markers) {
+  if (!IsGemma(markers))
+    return std::nullopt;
+  GemmaChannelNormalizer normalizer(GemmaStart(initial));
+  auto output = normalizer.Push(raw, true);
+  if (output.text == raw)
+    return std::nullopt;
+  return output;
+}
+
+void AppendReasoning(std::string_view thought, ParsedGeneration* parsed) {
+  thought = Trim(thought);
+  if (thought.empty())
+    return;
+  if (!parsed->reasoning_content.empty())
+    parsed->reasoning_content += "\n";
+  parsed->reasoning_content += thought;
+}
+
+}  // namespace
+
 bool TryParseSpecialGeneration(std::string_view raw,
                                std::span<const tokenization::ChatTool> tools,
                                ChatRequest::ToolChoice choice,
@@ -3033,7 +3074,8 @@ bool TryParseSpecialGeneration(std::string_view raw,
   const IChatDialect* dialect = nullptr;
   if (markers.size() == 1 && markers.front() == "<|message_model|>")
     dialect = &InklingDialectInstance();
-  else if (raw.find("<|channel|>") != std::string_view::npos)
+  else if (!IsGemma(markers) &&
+           raw.find("<|channel|>") != std::string_view::npos)
     dialect = &HarmonyDialectInstance();
   if (dialect == nullptr)
     return false;
@@ -3051,6 +3093,13 @@ ParsedGeneration ParseGeneration(
     ChatRequest::ToolChoice choice, bool enforce_required,
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial) {
+  if (auto normalized = NormalizeGemma(raw, initial_output_state, markers)) {
+    auto parsed = ParseGeneration(normalized->text, initial_output_state, tools,
+                                  choice, enforce_required, markers, closers,
+                                  quotes, partial);
+    AppendReasoning(normalized->thought, &parsed);
+    return parsed;
+  }
   {
     ParsedGeneration special;
     if (TryParseSpecialGeneration(raw, tools, choice, enforce_required, markers,
@@ -3233,6 +3282,13 @@ ParsedGeneration ParseStructuredGeneration(
     ChatRequest::ToolChoice choice, bool enforce_required, bool tool_only,
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial) {
+  if (auto normalized = NormalizeGemma(raw, initial, markers)) {
+    auto parsed = ParseStructuredGeneration(
+        normalized->text, initial, tools, choice, enforce_required, tool_only,
+        markers, closers, quotes, partial);
+    AppendReasoning(normalized->thought, &parsed);
+    return parsed;
+  }
   {
     ParsedGeneration special;
     if (TryParseSpecialGeneration(raw, tools, choice, enforce_required, markers,

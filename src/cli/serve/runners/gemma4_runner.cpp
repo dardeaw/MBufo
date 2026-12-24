@@ -34,6 +34,7 @@
 #include <utility>
 
 #include "src/cli/serve/component_text_cache.hpp"
+#include "src/cli/serve/gemma_channels.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/npu_warmup.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
@@ -548,9 +549,13 @@ public:
   }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
+  [[nodiscard]] GemmaEmptyThoughtGuard& thought_guard() noexcept {
+    return thought_guard_;
+  }
 
 private:
   std::unique_ptr<Gemma4Session> session_;
+  GemmaEmptyThoughtGuard thought_guard_;
   std::size_t position_{0};
   std::shared_ptr<const Gemma4ImageContext> image_ctx_;
   float* image_embeds_dev_{nullptr};
@@ -650,6 +655,7 @@ public:
         advance_failures[i] = nullptr;
       auto& lane = RequireGemma4State(advances[i].state.get());
       lane.set_position(lane.position() + 1);
+      lane.thought_guard().Observe(model_->TokenText(tokens[i]));
     }
     chunk.set_position(next_position);
     chunk_step = {.consumed_tokens = consumed,
@@ -679,6 +685,8 @@ public:
         max_context_(max_context),
         mtp_model_path_(std::move(mtp_model_path)),
         max_draft_tokens_(max_draft_tokens) {
+    if (const auto id = model_->tokenizer().FindSpecialToken("<|channel>"))
+      channel_open_id_ = static_cast<std::int32_t>(*id);
     if (model_->HasVision()) {
       // The vocabulary has no separate soft-token id; expanded positions
       // repeat <|image|> and their embeddings are overridden in Forward.
@@ -1017,6 +1025,7 @@ public:
       throw std::runtime_error("Gemma4 prompt exceeds the served context");
     }
     gemma.ReapplyEmbedOverride();
+    gemma.thought_guard().Reset();
     const auto prefix = Gemma4EngineTokens(prompt.first(next_position));
     std::string error;
     if (!gemma.session().Sync(prefix, &error)) {
@@ -1050,6 +1059,10 @@ public:
                   hipMemcpyDeviceToHost) != hipSuccess) {
       throw std::runtime_error("Gemma4 logit download failed");
     }
+    if (gemma.thought_guard().WithholdOpener() && channel_open_id_ >= 0 &&
+        static_cast<std::size_t>(channel_open_id_) < host_logits.size())
+      host_logits[static_cast<std::size_t>(channel_open_id_)] =
+          -std::numeric_limits<float>::infinity();
     const auto token = static_cast<std::int32_t>(sampler.Sample(host_logits));
     auto logprobs = sampling::CollectLogprobs(host_logits, static_cast<sampling::TokenId>(token), sampler.config().logprobs);
     if (gemma.stop_at_eos() && model_->IsStopToken(token)) {
@@ -1079,6 +1092,8 @@ public:
       throw std::runtime_error("Gemma4 decode failed: " + error);
     }
     gemma.set_position(gemma.position() + 1);
+    gemma.thought_guard().Observe(
+        model_->TokenText(static_cast<std::int32_t>(token)));
   }
 
   // Serial speculative path: one engine SpeculativeRound per scheduler step.
@@ -1094,7 +1109,8 @@ public:
     if (!use_mtp() || sampler.ForcedToken().has_value() ||
         !sampler.config().can_use_unmodified_argmax() ||
         sampler.config().constraint != nullptr ||
-        sampler.NeedsConstraintMask()) {
+        sampler.NeedsConstraintMask() ||
+        RequireGemma4State(state).thought_guard().WithholdOpener()) {
       return DecodeSingleStep(state, sampler);
     }
     if (max_tokens == 0) {
@@ -1143,6 +1159,7 @@ public:
           .piece = model_->TokenText(tok),
           .logprobs = std::move(logprobs),
       });
+      gemma.thought_guard().Observe(step.selections.back().piece);
     }
     gemma.set_position(gemma.position() +
                        (stop ? step.selections.size() : block.size()));
@@ -1219,6 +1236,7 @@ public:
       throw std::runtime_error("Gemma4 snapshot restore failed: " + error);
     }
     restored.set_position(typed->position);
+    restored.thought_guard().Reset();
   }
 
 private:
@@ -1226,6 +1244,7 @@ private:
   std::uint32_t max_context_;
   std::string mtp_model_path_;
   std::uint32_t max_draft_tokens_;
+  std::int32_t channel_open_id_{-1};
   std::int32_t image_placeholder_id_{-1};
   std::int32_t image_soft_id_{-1};
   std::int32_t image_begin_id_{-1};

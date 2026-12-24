@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "src/cli/serve/chat_internal.hpp"
+#include "src/cli/serve/gemma_channels.hpp"
 #include "src/core/utf8.hpp"
 
 namespace mbufo::server::chat_internal {
@@ -53,16 +54,26 @@ public:
     // comes, then dump raw control markup as content. Gate on dialect.
     harmony_dialect_ =
         reasoning_open_.find("<|message|>") != std::string_view::npos;
-    // Gemma channel envelopes can re-open mid-turn (after tool results
-    // in plain streams, or in degenerate open/close loops). Watch for
-    // them in kContent too (see Push) so control tokens never surface
-    // as prose.
-    watch_envelope_ = !harmony_dialect_ &&
-                      reasoning_open_.find("channel") != std::string_view::npos;
+    // Gemma channels can re-open mid-turn (before a call, after tool results,
+    // or in degenerate open/close loops). They are removed before any state
+    // below sees the text, so every content path is covered.
+    if (!harmony_dialect_ &&
+        reasoning_open_.find("channel") != std::string_view::npos)
+      gemma_.emplace(GemmaStart(initial_output_state));
   }
 
   bool Push(std::string_view bytes, bool final = false) {
-    const auto piece = decoder_.Push(bytes, final);
+    std::string piece(decoder_.Push(bytes, final));
+    if (gemma_) {
+      auto normalized = gemma_->Push(piece, final);
+      return PushText(normalized.text, final) &&
+             (normalized.thought.empty() ||
+              emit_piece_(normalized.thought, true));
+    }
+    return PushText(piece, final);
+  }
+
+  bool PushText(std::string_view piece, bool final) {
     raw_.append(piece);
     quotes_.Append(piece);
     if (tool_mode_) {
@@ -207,50 +218,6 @@ public:
         pending_.erase(0, pending_.size() - content.size());
         trim_reasoning_separator_ = false;
       }
-      if (watch_envelope_) {
-        // Mid-turn Gemma thought channels: swallow opener/closer control
-        // tokens, route enclosed text to reasoning. Accept the alt
-        // opener spelling "<|channel|>thought" as the same opener.
-        constexpr std::string_view kAltOpen = "<|channel|>thought";
-        while (true) {
-          // A stray <|tool_response> control token (model hallucinating
-          // tool markup when no tools are declared) is dropped like a
-          // stray closer; it is never legitimate prose.
-          const std::size_t toolresp_pos = pending_.find("<|tool_response>");
-          if (toolresp_pos != std::string::npos) {
-            if (toolresp_pos > 0 &&
-                !Emit(pending_.substr(0, toolresp_pos), false))
-              return false;
-            pending_.erase(0, toolresp_pos + 17);  // strlen("<|tool_response>")
-            continue;
-          }
-          const std::size_t open_pos =
-              std::min(pending_.find(reasoning_open_), pending_.find(kAltOpen));
-          const std::size_t close_pos = pending_.find(reasoning_close_);
-          if (close_pos != std::string_view::npos &&
-              (open_pos == std::string_view::npos || close_pos < open_pos)) {
-            if (close_pos > 0 &&
-                !Emit(pending_.substr(0, close_pos), false))
-              return false;
-            pending_.erase(0, close_pos + reasoning_close_.size());
-            continue;
-          }
-          if (open_pos != std::string_view::npos) {
-            if (open_pos > 0 && !Emit(pending_.substr(0, open_pos), false))
-              return false;
-            const std::size_t oplen =
-                (pending_.substr(open_pos).starts_with(kAltOpen) &&
-                 !pending_.substr(open_pos).starts_with(reasoning_open_))
-                    ? kAltOpen.size()
-                    : reasoning_open_.size();
-            pending_.erase(0, open_pos + oplen);
-            state_ = State::kThinking;
-            reasoning_start_ = false;
-            return Push("", final);
-          }
-          break;
-        }
-      }
       if (raw_content_) {
         return StructuredContent();
       }
@@ -282,25 +249,6 @@ public:
                                               closers_, quotes_, tools_)),
                          pending_.size())
               : 0;
-      if (watch_envelope_) {
-        // Hold back a trailing partial opener/closer so a marker split
-        // across pieces is never emitted as content.
-        constexpr std::string_view kAltOpen = "<|channel|>thought";
-        for (const std::string_view pat :
-             {std::string_view(reasoning_open_), std::string_view(kAltOpen),
-              std::string_view(reasoning_close_),
-              std::string_view("<|tool_response>")}) {
-          for (std::size_t len =
-                   std::min(pending_.size(), pat.size() > 0 ? pat.size() - 1 : 0);
-               len > 0; --len) {
-            if (pat.starts_with(pending_.substr(pending_.size() - len))) {
-              held = std::max(held, len);
-              break;
-            }
-          }
-        }
-        held = std::min(held, pending_.size());
-      }
       const std::size_t ready = pending_.size() - held;
       if (ready > 0 && !Emit(pending_.substr(0, ready), false)) {
         return false;
@@ -314,6 +262,13 @@ public:
 
   bool Finish(bool hide_tool_markup, std::string_view content = {},
               std::string_view reasoning = {}) {
+    // Callers that never push a final piece may leave a held marker prefix.
+    if (gemma_) {
+      const auto rest = gemma_->Push({}, true);
+      if ((!rest.text.empty() && !PushText(rest.text, true)) ||
+          (!rest.thought.empty() && !emit_piece_(rest.thought, true)))
+        return false;
+    }
     if (is_inkling_stream() || harmony_stream_) {
       pending_.clear();
       return true;
@@ -371,7 +326,7 @@ public:
 private:
   bool harmony_stream_{false};
   bool harmony_dialect_{false};
-  bool watch_envelope_{false};
+  std::optional<GemmaChannelNormalizer> gemma_;
   enum class HarmonyChan { kNone, kAnalysis, kCommentary, kFinal };
   HarmonyChan harmony_chan_{HarmonyChan::kNone};
   bool harmony_in_body_{false};
@@ -574,7 +529,7 @@ private:
     // before headings instead of blank lines). Render them back to the
     // whitespace they were sampled in place of. Byte accounting stays
     // in raw-piece bytes so Finish() tail slicing remains aligned.
-    if (watch_envelope_ &&
+    if (gemma_ &&
         (piece.find(std::string_view("\xC4\x8A", 2)) !=
              std::string_view::npos ||
          piece.find(std::string_view("\xC4\xA0", 2)) !=
