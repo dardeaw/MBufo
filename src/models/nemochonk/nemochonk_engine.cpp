@@ -1329,7 +1329,9 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
       const NemoDecodeAux aux{Fused::kMqaRows, sparse ? sc.sel : nullptr,
                               sparse ? sc.count : nullptr, C::kIdxTopK, kLdQ};
       (void)DecodeKernel().Decode(
-          {sc.proj, m.k, m.v, nullptr, sc.o, rows, p0, p0 + rows, 16, 1, 256,
+          {sc.proj, m.k, m.v, nullptr, sc.o,
+           static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(p0),
+           static_cast<std::uint32_t>(p0 + rows), 16, 1, 256,
            0, 1.0F, st, sc.score, 0, &aux});
     }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
@@ -1408,7 +1410,9 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
                               C::kIdxTopK, kLdQ};
       (void)DecodeKernel().Decode(
           {row(sc.proj, L.row0, Fused::kMqaRows), m.k, m.v, nullptr,
-           row(sc.o, L.row0, kLdQ), L.rows, p0, p0 + L.rows, 16, 1, 256, 0,
+           row(sc.o, L.row0, kLdQ), static_cast<std::uint32_t>(L.rows),
+           static_cast<std::uint32_t>(p0),
+           static_cast<std::uint32_t>(p0 + L.rows), 16, 1, 256, 0,
            1.0F, st, sc.score, 0, &aux});
     }
   }
