@@ -5,8 +5,7 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 
 ## v1.4.0 (2026-12-24) - Gemma4 vision/audio completion; prompt-cache, thinking-leak and image-TE hardening
 
-Minor release since v1.3.4. Deployed to production on `.55`
-(port 8741) as `mbufo-v1.2.0-r113`.
+Minor release since v1.3.4.
 
 ### New features
 
@@ -85,7 +84,7 @@ Minor release since v1.3.4. Deployed to production on `.55`
   12.5 tok/s plain and 55-60 tok/s structured with DFlash2.
   Model card, card README and root README tables updated.
 
-### Validation (.55)
+### Validation
 
 - Full model-card harness (55 catalog entries: GPU
   chat/embed/rerank, NPU vision, sidecars) with per-model eject +
@@ -94,7 +93,7 @@ Minor release since v1.3.4. Deployed to production on `.55`
   through bash) for the configured gufo-provider models.
 - DeepSeek-V4.1-Flash IQ1_M/IQ1_S/IQ2_XXS shards completed from
   the NAS archive and size-verified; all three refuse to load on
-  this 122 GiB host (409 insufficient_memory; IQ1_S is ~1.9 GiB
+  the validation host (409 insufficient_memory; IQ1_S is ~1.9 GiB
   short of the estimator threshold) and are recorded as such.
 
 ## v1.3.4 (2026-12-23) - Glimmer speculative prefill stall fix; refreshed benchmark cards
