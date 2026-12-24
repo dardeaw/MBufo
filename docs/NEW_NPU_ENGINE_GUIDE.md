@@ -225,6 +225,8 @@ exact command.
 
 ### Launch checklist
 
+- [ ] [NPU engine checklist](WINDOWS_NPU_PORT.md#npu-engine-checklist-for-new-models)
+      read, and the same seeded request sent twice gives the same output.
 - [ ] Section 3 table filled in for every row (`native` + proof, or
       `not supported: <reason>`).
 - [ ] CPU+NPU split declared and cross-checked against

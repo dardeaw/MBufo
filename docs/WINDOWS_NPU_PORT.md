@@ -134,10 +134,14 @@ vision 383 s against 55 s and 157 s earlier the same day), so it is not tied to
 uptime alone; the long TTS/vision requests are the ones that stretch. Whether it
 is thermal or power state, or contention with another NPU client, is still open.
 
+> Update 2026-12-24: the fused decode kernels are now installed on the Windows
+> test machine and used by Qwen3-TTS. Statements in this file that Windows has no
+> `fused_layer/` xclbins describe the state before that.
+
 ## NPU engine checklist for new models
 
-Learned while speeding up MOSS-Image, FLUX.2-klein and Z-Image-Turbo. The first
-two items only cost time on Windows, so a Linux-only test does not show them.
+Learned while speeding up MOSS-Image, FLUX.2-klein, Z-Image-Turbo and Qwen3-TTS.
+The first two items only cost time on Windows, so a Linux-only test does not show them.
 
 1. **Count buffer objects, not slices.** Windows accepts at most 6 buffer objects
    per submission. Separate allocations for each activation and result slice split
@@ -171,6 +175,21 @@ two items only cost time on Windows, so a Linux-only test does not show them.
 8. **Test more than one shape.** Include a long prompt and a non-square size: both
    were broken in Z-Image (captions over 32 tokens overran a buffer, and position
    ids assumed a fixed grid width).
+9. **Clear cache rows the kernel can still read.** The fused decode kernel masks
+   attention scores past the current position but still multiplies the value rows
+   in the same 16-row block. Large values left there by the previous request share
+   its block exponent and cost precision. `FusedDecodeLayerOp` clears stale rows
+   on every sync and rewind; a new kernel with a device-side cache must do the
+   same. This made the second Qwen3-TTS request run on without an end token.
+10. **Send the same request twice.** Same seed, same output. A one-request test
+    does not show state carried over between requests.
+11. **Size and flush only what is used.** Give a cache `max_seq` rows plus block
+    padding, not a fixed 128 MB per layer (Qwen3-TTS has 33 layers), and flush
+    only the rows written.
+12. **Do not keep a caller's error pointer.** Store errors in the object; the
+    string passed to `Open()` may be gone when a later call fails.
+13. **Poll `cancelled` in every generation loop,** so a disconnected client does
+    not hold the NPU until the token limit.
 
 Set `NPU_DIT_PROF=1` for the time split per denoising run. Compare output with
 the previous build (cosine or fixed-seed image) before keeping a change.
@@ -209,8 +228,8 @@ a leak. HRX itself holds nothing at shutdown (a tracker on every owning BO showe
 host sgemm path and kept until the DLL unloads; OpenBLAS exports no way to free
 them. They are bounded (threads x 128 MiB), do not grow across cycles and are
 almost all paged out (the whole process has a ~50 MB working set 10 s after eject).
-Lowering the thread count would shrink them but slows host sgemm, so it was
-left alone. Ejecting a sidecar model (ASR/TTS/Whisper) is unaffected because it
+Since 2026-12-24 OpenBLAS uses one thread per physical core (`HostThreads()`),
+which halves them on this machine. Ejecting a sidecar model (ASR/TTS/Whisper) is unaffected because it
 stops its process.
 
 Known limitation (2026-12-20): on the `windows-npu` build, GGUF loads through

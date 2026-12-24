@@ -13,12 +13,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <limits>
 #include <random>
 #include <span>
 #include <string>
-#include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 #include "src/core/compute/npu/qwen3_predictor_decode.hpp"
@@ -147,16 +148,14 @@ class TtsNpuFrameLoop {
   /// Autoregressive codec frames. prompt/trailing/tts_pad come from the
   /// existing HIP prompt builders. Returns frames emitted (EOS may stop
   /// early; eos_hit reports it).
-  [[nodiscard]] bool Generate(std::span<const float> prompt_embeddings,
-                              std::size_t prompt_tokens,
-                              std::span<const float> trailing_text,
-                              std::size_t trailing_rows,
-                              std::span<const float> tts_pad,
-                              std::size_t max_frames, TtsSampling sampling,
-                              std::vector<std::uint32_t>* codes,
-                              std::size_t* frames_out, bool* eos_hit,
-                              double* npu_ms = nullptr,
-                              std::string* error = nullptr) {
+  [[nodiscard]] bool Generate(
+      std::span<const float> prompt_embeddings, std::size_t prompt_tokens,
+      std::span<const float> trailing_text, std::size_t trailing_rows,
+      std::span<const float> tts_pad, std::size_t max_frames,
+      TtsSampling sampling, std::vector<std::uint32_t>* codes,
+      std::size_t* frames_out, bool* eos_hit, double* npu_ms = nullptr,
+      std::string* error = nullptr,
+      const std::function<bool()>& cancelled = {}) {
     if (talker_ == nullptr || predictor_ == nullptr || codes == nullptr ||
         prompt_tokens == 0 || tts_pad.size() < talker_->config().hidden) {
       if (error != nullptr) *error = "bad TTS frame loop input";
@@ -179,6 +178,11 @@ class TtsNpuFrameLoop {
     std::size_t frames = 0;
     bool eos = false;
     for (std::size_t step = 0; step < max_frames; ++step) {
+      if (cancelled && cancelled()) {
+        if (error != nullptr)
+          *error = "cancelled";
+        return false;
+      }
       std::vector<float> logits;
       if (!talker_->CodecLogits(hidden, &logits, npu_ms, error)) return false;
       const std::uint32_t first = SelectFirstCodeNpu(

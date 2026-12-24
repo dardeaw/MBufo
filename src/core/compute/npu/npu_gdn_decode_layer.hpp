@@ -421,6 +421,9 @@ class FusedGdnDecodeLayerOp final : public IDecodeLayerOp {
   [[nodiscard]] bool SyncKvFromHost(const kv::GqaKvCache& /*kv*/,
                                     std::size_t /*filled*/,
                                     std::string* /*error*/) override {
+    // A new prefill may end exactly where the last sequence stopped, so the
+    // position check in Step() cannot tell that the state changed.
+    InvalidateDeviceState();
     return true;
   }
 

@@ -89,6 +89,8 @@ one, on Linux too, read the
   blocks and steps.
 - Check which attention kernel length a new head count or token count gets.
 - Do not keep the text encoder and the DiT resident without checking memory.
+- Clear stale rows of a device-side KV cache; the kernel still reads the rest of
+  the current 16-row block. Test by sending the same seeded request twice.
 
 ## Development
 

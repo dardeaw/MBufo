@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "src/core/compute/npu/npu_whisper_decoder.hpp"
+
 namespace mbufo::core::npu {
 
 namespace {
@@ -65,18 +67,11 @@ bool PredictorNpuDecoder::ProjectInput(std::span<const float> rows_2048,
     if (error != nullptr) *error = "bad predictor projection input";
     return false;
   }
-  out_1024->assign(n * cfg_.hidden, 0.0F);
+  out_1024->resize(n * cfg_.hidden);
   for (std::size_t r = 0; r < n; ++r) {
-    const float* x = rows_2048.data() + r * cfg_.talker_hidden;
-    float* y = out_1024->data() + r * cfg_.hidden;
-    for (std::size_t o = 0; o < cfg_.hidden; ++o) {
-      const float* w = proj_w_.data() + o * cfg_.talker_hidden;
-      double acc = proj_b_[o];
-      for (std::size_t i = 0; i < cfg_.talker_hidden; ++i) {
-        acc += static_cast<double>(w[i]) * static_cast<double>(x[i]);
-      }
-      y[o] = static_cast<float>(acc);
-    }
+    MatVec(proj_w_.data(), cfg_.hidden, cfg_.talker_hidden,
+           rows_2048.data() + r * cfg_.talker_hidden, proj_b_.data(),
+           out_1024->data() + r * cfg_.hidden);
   }
   return true;
 }

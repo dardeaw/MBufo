@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <string>
 
+#include "src/core/compute/npu/npu_host_threads.hpp"
+
 namespace mbufo::core::npu {
 
 using SgemmFn = void (*)(int, int, int, int, int, int, float, const float*, int,
@@ -51,7 +53,7 @@ inline SgemmFn HostSgemmFn() {
       return SgemmFn{nullptr};
     using SetT = void (*)(int);
     if (auto st = reinterpret_cast<SetT>(DlSymLib(h, "openblas_set_num_threads")))
-      st(16);
+      st(HostThreads());  // SMT siblings only add contention to a GEMM
     return reinterpret_cast<SgemmFn>(DlSymLib(h, "cblas_sgemm"));
   }();
   return fn;

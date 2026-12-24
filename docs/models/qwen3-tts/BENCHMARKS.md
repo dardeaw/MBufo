@@ -25,6 +25,23 @@ First Linux NPU baseline: `qwen3-tts-1.7b-base`, **128 codec frames** (`10.67 s`
 | `vocoder` (warm) | 4,508 ms | **2,750 ms** (**1.64x**) |
 | Total (warm) | 47.27 s | **45.30 s** |
 
+### Fused decode kernels installed (2026-12-24)
+
+Same voice-clone request sent twice to a fresh server, seed 42, 64 codec frames
+(5.12 s of audio). One run each.
+
+| | v1.4.0 | Now |
+| --- | ---: | ---: |
+| First request | about 22.5 s | 22.4 s |
+| Second request | did not finish before the client timeout | **12.0 s** |
+| Vocoder, first / second request | about 3.1 s / not reached | 2.5 s / **1.6 s** |
+| Private memory | about 15.6 GB | **11.8 GB** |
+
+The second request failed because values left in the decode cache by the first one
+reduced the precision of the next. Both requests now return byte-identical audio,
+and Whisper transcribes it as the input text. The vocoder no longer synthesizes the
+reference audio; the remaining samples match the full decode to within 2e-7.
+
 ## Correctness
 
 | Check | Result |

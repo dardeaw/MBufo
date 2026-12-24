@@ -211,11 +211,18 @@ class NpuD3 {
   /// dir: HF checkpoint dir (model-*.safetensors, readout.safetensors, config.json).
   bool Open(const std::string& dir, NpuQuantGemmEngine* eng, NpuQuantMode mode,
             std::string* err) {
-    eng_ = eng; err_ = err; mode_ = mode;
+    eng_ = eng;
+    mode_ = mode;
+    err_ = &own_err_;  // `err` may not outlive Open()
     cpu_ = std::getenv("MBUFO_NPU_CPU_BASELINE") != nullptr;
     if (!NpuShardReader::OpenDir(dir, &rd_, err)) return false;
-    return Load(dir);
+    if (Load(dir))
+      return true;
+    if (err != nullptr)
+      *err = own_err_;
+    return false;
   }
+  const std::string& error() const { return own_err_; }
 
   /// tokens -> hidden [L, H] after the final norm (non-causal full attention).
   bool Forward(const std::vector<std::uint32_t>& ids, std::vector<float>* hidden,
@@ -687,6 +694,7 @@ class NpuD3 {
 
   NpuQuantGemmEngine* eng_{nullptr};
   std::string* err_{nullptr};
+  std::string own_err_;
   NpuQuantMode mode_{NpuQuantMode::kQ8Bfp16};
   bool cpu_{false};
   NpuShardReader rd_;

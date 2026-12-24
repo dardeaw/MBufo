@@ -17,7 +17,7 @@ Warm `jfk.wav` (11 s English clip, 26 output tokens), `build/linux-npu` (`2e3d41
 
 ## Windows (Krackan XDNA2, `:8741` `windows-hip` build, 2026-12-19–20)
 
-Warm `jfk.wav` (11 s, 26 output tokens), no `fused_layer/*.xclbin` synced yet:
+Warm `jfk.wav` (11 s, 26 output tokens), no `fused_layer/*.xclbin` synced yet. (On 2026-12-24 another short clip took 1.57 s with v1.4.0 and 1.41 s now: second request, one run each, same text.)
 
 | Run | Total (warm) | LM head (26 tok) | Notes |
 | --- | ---: | ---: | --- |

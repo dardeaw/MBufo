@@ -27,15 +27,16 @@
 #include <vector>
 
 #include "src/core/compute/kv_cache/gqa_kv_cache.hpp"
-#include "src/core/compute/npu/assets/fused_layer/qwen3_2b_txn_gen.hpp"
-#include "src/core/compute/npu/assets/fused_layer/qwen35_2b_txn_gen.hpp"
-#include "src/core/compute/npu/assets/fused_layer/qwen35_4b_txn_gen.hpp"
-#include "src/core/compute/npu/assets/fused_layer/qwen3_pred_txn_gen.hpp"
-#include "src/core/compute/npu/assets/fused_layer/qwen35_2b_hybrid_txn_gen.hpp"
-#include "src/core/compute/npu/assets/fused_layer/qwen35_4b_hybrid_txn_gen.hpp"
 #include "src/core/compute/npu/assets/fused_layer/qwen35_2b_gdn_txn_gen.hpp"
+#include "src/core/compute/npu/assets/fused_layer/qwen35_2b_hybrid_txn_gen.hpp"
+#include "src/core/compute/npu/assets/fused_layer/qwen35_2b_txn_gen.hpp"
 #include "src/core/compute/npu/assets/fused_layer/qwen35_4b_gdn_txn_gen.hpp"
+#include "src/core/compute/npu/assets/fused_layer/qwen35_4b_hybrid_txn_gen.hpp"
+#include "src/core/compute/npu/assets/fused_layer/qwen35_4b_txn_gen.hpp"
+#include "src/core/compute/npu/assets/fused_layer/qwen3_2b_txn_gen.hpp"
+#include "src/core/compute/npu/assets/fused_layer/qwen3_pred_txn_gen.hpp"
 #include "src/core/compute/npu/npu_device_hrx.hpp"
+#include "src/core/compute/npu/npu_host_bf16.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 
@@ -366,12 +367,12 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
     };
     const std::size_t proj_bytes = q4_bytes(DQ_PROJ + 2 * DK, D) + q4_bytes(D, DQ) +
                                    q4_bytes(2 * I, D) + q4_bytes(D, I);
-    // design.py declares kv = 2*dk*MAX_CONTEXT(32768) elems; shim BD offsets
-    // are absolute in the BO, so allocate the design span (K/V halves still
-    // split at max_seq*DK below).
+    // The V half starts at max_seq rows and the kernel reads whole 16-row
+    // blocks, so the last V read ends at max_seq + ceil16(max_seq) rows. The
+    // 32768-row span in design.py is only a declared type: allocating it cost
+    // 128 MB per layer.
     const std::size_t kv_bytes =
-        std::max<std::size_t>(2u * spec_.max_seq * DK, 2u * DK * 32768u) *
-        sizeof(std::uint16_t);
+        (spec_.max_seq + CeilBlock(spec_.max_seq)) * DK * sizeof(std::uint16_t);
 
     x_bo_ = sess->AllocBo(D * sizeof(std::uint16_t), error);
     proj_bo_ = sess->AllocBo(proj_bytes, error);
@@ -473,19 +474,15 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
   [[nodiscard]] bool SyncKvFromHost(const kv::GqaKvCache& kv,
                                     std::size_t filled,
                                     std::string* /*error*/) override {
-    if (!prepared_ || filled == 0) return true;
+    if (!prepared_)
+      return true;
     const std::size_t DK = spec_.n_kv_heads * spec_.head_dim;
     auto* dst = kv_bo_->map<std::uint16_t*>();
-    const std::size_t v_off = spec_.max_seq * DK;
-    for (std::size_t t = 0; t < filled; ++t) {
-      const float* k_row = kv.K(spec_.layer_idx) + t * DK;
-      const float* v_row = kv.V(spec_.layer_idx) + t * DK;
-      for (std::size_t d = 0; d < DK; ++d) {
-        dst[t * DK + d] = fused_detail::F32ToBf16Rne(k_row[d]);
-        dst[v_off + t * DK + d] = fused_detail::F32ToBf16Rne(v_row[d]);
-      }
-    }
-    kv_bo_->flush();
+    PackBf16Row(kv.K(spec_.layer_idx), dst, filled * DK);
+    PackBf16Row(kv.V(spec_.layer_idx), dst + spec_.max_seq * DK, filled * DK);
+    FlushRows(0, filled);
+    ClearRows(filled, used_rows_);
+    used_rows_ = filled;
     return true;
   }
 
@@ -521,6 +518,10 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
       }
       rope_rms_bo_->flush();
     }
+
+    // A caller that rewinds must not leave later rows of the old text behind.
+    ClearRows(ctx.pos, used_rows_);
+    used_rows_ = ctx.pos + 1;
 
     HrxSession* sess = engine_->session();
     const std::string step_key = kernel_name_ + "_pos" + std::to_string(ctx.pos) +
@@ -584,9 +585,41 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
 #endif
   }
 
+  /// The attention kernel consumes the KV cache in blocks of 16 rows.
+  [[nodiscard]] static constexpr std::size_t CeilBlock(std::size_t rows) {
+    return (rows + 15u) / 16u * 16u;
+  }
+
+  /// Publish rows [begin, end) of both halves instead of the whole buffer.
+  void FlushRows(std::size_t begin, std::size_t end) {
+    if (begin >= end)
+      return;
+    const std::size_t row =
+        spec_.n_kv_heads * spec_.head_dim * sizeof(std::uint16_t);
+    hrx::bo(*kv_bo_, (end - begin) * row, begin * row).flush();
+    hrx::bo(*kv_bo_, (end - begin) * row, (spec_.max_seq + begin) * row)
+        .flush();
+  }
+
+  /// Zero rows left by an earlier sequence. The kernel masks the scores of rows
+  /// past the current position but still multiplies their V rows in the same
+  /// 16-row block, where large stale values cost precision: results then
+  /// depended on the previous request.
+  void ClearRows(std::size_t begin, std::size_t end) {
+    if (begin >= end)
+      return;
+    const std::size_t DK = spec_.n_kv_heads * spec_.head_dim;
+    auto* dst = kv_bo_->map<std::uint16_t*>();
+    std::fill_n(dst + begin * DK, (end - begin) * DK, std::uint16_t{0});
+    std::fill_n(dst + (spec_.max_seq + begin) * DK, (end - begin) * DK,
+                std::uint16_t{0});
+    FlushRows(begin, end);
+  }
+
   DecodeLayerSpec spec_;
   NpuQuantGemmEngine* engine_ = nullptr;
   const NpuShardReader* reader_ = nullptr;
+  std::size_t used_rows_ = 0;  // rows of kv_bo_ that may hold data
   std::string kernel_name_ = "fused_full_attn";
   std::string xclbin_path_;
   std::unique_ptr<hrx::ext::bo> x_bo_, proj_bo_, rms_bo_, rope_rms_bo_, kv_bo_;

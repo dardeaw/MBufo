@@ -35,15 +35,21 @@ public:
 
   bool Open(const std::string& dir, NpuQuantGemmEngine* eng, std::string* err) {
     eng_ = eng;
-    err_ = err;
+    err_ = &own_err_;  // `err` may not outlive Open()
     cpu_ = CpuPackRequested();
     if (!NpuShardReader::OpenDir(dir, &rd_, err)) return false;
-    return Load();
+    if (Load())
+      return true;
+    if (err != nullptr)
+      *err = own_err_;
+    return false;
   }
+  const std::string& error() const { return own_err_; }
 
-  /// codes: [frames, 16] -> samples (frames * 1920), clamped to [-1, 1].
+  /// codes: [frames, 16] -> samples ((frames - skip) * 1920), clamped to
+  /// [-1, 1]. The first `skip` frames are context whose audio is not returned.
   bool Decode(const std::vector<std::uint32_t>& codes, std::size_t F,
-              std::vector<float>* wav) {
+              std::vector<float>* wav, std::size_t skip = 0) {
     prof = Prof{};
     const auto t_all = Clock::now();
     auto t = Clock::now();
@@ -73,8 +79,14 @@ public:
     if (!Transformer(&x, F)) return false;
     std::vector<float> y;
     if (!Linear(tout_, x, F, &y)) return false;
+    // Everything below is a causal convolution reaching back under 11 frames,
+    // so context audio needs no synthesis beyond that warm-up.
+    constexpr std::size_t kConvContext = 16;
+    skip = std::min(skip, F);
+    const std::size_t warm = std::min(skip, kConvContext);
+    y.erase(y.begin(), y.begin() + std::ptrdiff_t((skip - warm) * 1024));
     // --- upsample x2 x2 with ConvNeXt
-    std::size_t T = F;
+    std::size_t T = F - (skip - warm);
     for (auto& st : up_) {
       std::vector<float> u;
       if (!ConvT(st.up, y, T, &u)) return false;
@@ -124,8 +136,10 @@ public:
     Snake(act_out_, d, T, 96, &a);
     std::vector<float> o;
     if (!Conv(out_conv_, a, T, &o)) return false;
-    wav->resize(T);
-    for (std::size_t i = 0; i < T; ++i) (*wav)[i] = std::min(1.0F, std::max(-1.0F, o[i]));
+    const std::size_t drop = std::min(T, warm * 1920);
+    wav->resize(T - drop);
+    for (std::size_t i = drop; i < T; ++i)
+      (*wav)[i - drop] = std::min(1.0F, std::max(-1.0F, o[i]));
     prof.total_ms = Ms(t_all);
     return true;
   }
@@ -571,6 +585,7 @@ private:
   bool cpu_{false};
   NpuQuantGemmEngine* eng_{nullptr};
   std::string* err_{nullptr};
+  std::string own_err_;
   NpuShardReader rd_;
   std::vector<float> cb_sem_, use_sem_, norm_w_;
   std::vector<std::vector<float>> cb_aco_, use_aco_;

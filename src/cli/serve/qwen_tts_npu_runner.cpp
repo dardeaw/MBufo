@@ -263,21 +263,24 @@ TtsServiceOptions::Runner MakeQwenTtsNpuRunner(const std::string& dir, std::stri
       std::memset(core::npu::qwen3_detail::g_prof2, 0, sizeof(core::npu::qwen3_detail::g_prof2));
       std::memset(core::npu::qwen3_detail::g_prof, 0, sizeof(core::npu::qwen3_detail::g_prof));
     }
-    if (!st->loop.Generate(prompt.embeddings, prompt.tokens, prompt.trailing_text, prompt.trailing_text.size() / 2048,
-                           prompt.tts_pad, req.max_new_tokens, sm, &codes, &frames, &eos, nullptr, &e))
+    if (!st->loop.Generate(prompt.embeddings, prompt.tokens,
+                           prompt.trailing_text,
+                           prompt.trailing_text.size() / 2048, prompt.tts_pad,
+                           req.max_new_tokens, sm, &codes, &frames, &eos,
+                           nullptr, &e, cancelled))
       return fail(e);
     if (cancelled && cancelled()) return fail("cancelled");
     const auto tp1 = std::chrono::steady_clock::now();
     std::vector<float> wav;
     if (icl) {
-      // decode reference + generated codes together, then drop the reference audio
+      // the reference codes are context for the generated ones; their audio is
+      // not needed
       std::vector<std::uint32_t> all(ref_codes);
       all.insert(all.end(), codes.begin(), codes.end());
-      if (!st->voc.Decode(all, ref_frames + frames, &wav)) return fail("vocoder failed");
-      const std::size_t drop = std::min(wav.size(), ref_frames * 1920);
-      wav.erase(wav.begin(), wav.begin() + std::ptrdiff_t(drop));
+      if (!st->voc.Decode(all, ref_frames + frames, &wav, ref_frames))
+        return fail("vocoder: " + st->voc.error());
     } else if (!st->voc.Decode(codes, frames, &wav)) {
-      return fail("vocoder failed");
+      return fail("vocoder: " + st->voc.error());
     }
     if (tts_prof) {
       using namespace core::npu::qwen3_detail;

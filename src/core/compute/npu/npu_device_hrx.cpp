@@ -217,24 +217,36 @@ bool HrxSession::LoadIronKernelWords(const std::string& name,
       *error = "LoadIronKernel: empty name";
     return false;
   }
-  // The overlay xclbin is shared by ~70 kernels and every macro stream: read each file once.
-  static std::unordered_map<std::string, std::vector<std::uint8_t>> xclbin_cache;
+  // The overlay xclbin is shared by ~70 kernels and every macro stream: read
+  // each file once. Hashing it per load dominated decode, which loads one
+  // stream per position.
+  struct CachedXclbin {
+    std::vector<std::uint8_t> bytes;
+#if defined(MBUFO_HRX_DIGEST_API)
+    hrx::xclbin_digest digest;
+#endif
+  };
+  static std::unordered_map<std::string, CachedXclbin> xclbin_cache;
   auto cached = xclbin_cache.find(xclbin_path);
   if (cached == xclbin_cache.end()) {
     std::vector<std::uint8_t> bytes;
     if (!ReadBinaryBytes(xclbin_path, &bytes, error))
       return false;
-    cached = xclbin_cache.emplace(xclbin_path, std::move(bytes)).first;
+    CachedXclbin entry;
+    entry.bytes = std::move(bytes);
+#if defined(MBUFO_HRX_DIGEST_API)
+    entry.digest = hrx::compute_xclbin_digest(entry.bytes);
+#endif
+    cached = xclbin_cache.emplace(xclbin_path, std::move(entry)).first;
   }
-  const std::vector<std::uint8_t>& xclbin_bytes = cached->second;
+  const std::vector<std::uint8_t>& xclbin_bytes = cached->second.bytes;
 
   try {
     std::uint32_t ord = 0;
 #if defined(MBUFO_HRX_DIGEST_API)
     // Windows SDK hrx_cpp (5-arg, digest) — see docs/WINDOWS_NPU_PORT.md.
     hrx_executable_t exe = hrx::build_executable(
-        xclbin_bytes, hrx::compute_xclbin_digest(xclbin_bytes), words.data(),
-        words.size(), &ord);
+        xclbin_bytes, cached->second.digest, words.data(), words.size(), &ord);
 #else
     hrx_executable_t exe =
         hrx::build_executable(xclbin_bytes, words.data(), words.size(), &ord);

@@ -21,14 +21,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <cstring>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "src/core/compute/npu/npu_conv2d.hpp"
+#include "src/core/compute/npu/npu_host_act.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
@@ -186,6 +187,21 @@ private:
   static float Bf16(float v) { return Bf16BitsToFloat(FloatToBf16Rne(v)); }
   static float Gelu(float x) {
     return 0.5F * x * (1.0F + std::erf(x * 0.70710678118654752440F));
+  }
+
+  /// GELU of a whole feature map; the reference path keeps the scalar form.
+  void Activate(std::vector<float>* x) const {
+    PoolFor(
+        x->size(),
+        [&](std::size_t b, std::size_t e) {
+          if (!cfg_.reference) {
+            GeluErf(x->data() + b, x->data() + b, e - b);
+            return;
+          }
+          for (std::size_t i = b; i < e; ++i)
+            (*x)[i] = Gelu((*x)[i]);
+        },
+        16384);
   }
 
   [[nodiscard]] bool OpenShards(std::string* error) {
@@ -418,30 +434,21 @@ private:
                                 c1.data(), &st->npu_ms, error, 4096, 2)) {
         return false;
       }
-      PoolFor(c1.size(), [&](std::size_t b, std::size_t e) {
-        for (std::size_t i = b; i < e; ++i)
-          c1[i] = Gelu(c1[i]);
-      });
+      Activate(&c1);
       if (cfg_.reference) {
         HostConv(1, c1.data(), 64, 50, kCh, c2.data());
       } else if (!RunConv2dNhwc(engine_.get(), conv_[1], c1.data(), 64, 50,
                                 c2.data(), &st->npu_ms, error, 4096, 2)) {
         return false;
       }
-      PoolFor(c2.size(), [&](std::size_t b, std::size_t e) {
-        for (std::size_t i = b; i < e; ++i)
-          c2[i] = Gelu(c2[i]);
-      });
+      Activate(&c2);
       if (cfg_.reference) {
         HostConv(2, c2.data(), 32, 25, kCh, c3.data());
       } else if (!RunConv2dNhwc(engine_.get(), conv_[2], c2.data(), 32, 25,
                                 c3.data(), &st->npu_ms, error, 4096, 2)) {
         return false;
       }
-      PoolFor(c3.size(), [&](std::size_t b, std::size_t e) {
-        for (std::size_t i = b; i < e; ++i)
-          c3[i] = Gelu(c3[i]);
-      });
+      Activate(&c3);
       // c3 is NHWC [freq(16)][time(13)][channel]; row t = channel-major
       // flatten (channel * 16 + freq).
       float* dst = flat.data() + c * kTime * kFlat;
