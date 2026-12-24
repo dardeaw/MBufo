@@ -2,6 +2,11 @@
 // The one synthesis flow of every in-process TTS engine:
 //
 //   reference voice (cached) -> prompt -> codec frames -> waveform
+//                                         `-- run side by side --'
+//
+// The waveform is decoded on its own thread while the text model is still
+// producing frames, so an engine that puts the two on different devices gets
+// both at once, and a streaming caller hears the start early.
 //
 // Synthesize() is not virtual. An engine supplies only what depends on its
 // model through the pure virtual stages below, so locking, the voice cache,
@@ -9,6 +14,7 @@
 // everywhere.
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -62,8 +68,11 @@ protected:
   struct Timings {
     double prompt_ms{0};
     double generate_ms{0};
-    double vocoder_ms{0};
+    double vocoder_ms{0};  ///< time spent decoding, mostly beside `generate`
+    double tail_ms{0};     ///< decoding left after the last frame
   };
+  /// Takes the codes of one new frame; false = stop generating.
+  using EmitFrame = std::function<bool(std::span<const std::uint32_t>)>;
 
   // --- Stages every engine must implement. A failing stage returns false and
   // sets `error`. All run under the engine lock.
@@ -81,11 +90,16 @@ protected:
                             std::string* error) = 0;
   virtual bool BuildPrompt(const Request& request, const Voice& voice,
                            std::string* error) = 0;
+  /// Passes every frame to `emit` as soon as it is known.
   virtual bool GenerateCodes(const Request& request,
-                             const CancellationCheck& cancelled, Codes* codes,
-                             std::string* error) = 0;
-  /// Waveform of `codes` without its first `skip` frames, which are context.
-  virtual bool DecodeAudio(const Codes& codes, std::size_t skip,
+                             const CancellationCheck& cancelled,
+                             const EmitFrame& emit, std::string* error) = 0;
+  /// Waveform of the next piece of the utterance without the first `skip`
+  /// frames, which are context. `first` starts a new utterance; only then can
+  /// `skip` be other than zero. Called from another thread while
+  /// GenerateCodes() runs, never twice at once: the two stages must not share
+  /// mutable state.
+  virtual bool DecodeAudio(const Codes& codes, std::size_t skip, bool first,
                            std::vector<float>* wave, std::string* error) = 0;
 
   // --- Optional profiling hook after a finished request.
@@ -102,6 +116,7 @@ private:
     Speech speech;
   };
   static constexpr std::size_t kMaxCachedVoices = 8;
+  class Vocoder;
 
   bool Run(const Request& request, const CancellationCheck& cancelled,
            Result* result, std::string* error);

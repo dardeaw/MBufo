@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -82,13 +83,18 @@ class PredictorNpuDecoder {
                               double* npu_ms = nullptr,
                               std::string* error = nullptr);
 
+  /// Chooses a code from the logits of one group.
+  using PickCode = std::function<std::uint32_t(std::span<const float>)>;
+
   /// Full 16-group frame expansion. Optional head-1 logit trace for gating.
+  /// Without `pick` every group takes its most likely code.
   [[nodiscard]] bool PredictFrame(std::span<const float> talker_hidden,
                                   std::uint32_t first_code,
                                   std::vector<std::uint32_t>* codes,
                                   std::vector<float>* head1_logits = nullptr,
                                   double* npu_ms = nullptr,
-                                  std::string* error = nullptr);
+                                  std::string* error = nullptr,
+                                  const PickCode& pick = {});
 
   /// Same result as PredictFrame (greedy) via Jacobi parallel decoding: all 15
   /// group codes are guessed, verified in ONE batched causal pass (M<=16 costs the

@@ -55,6 +55,7 @@ struct Qwen3NpuDecoderConfig {
   std::size_t max_seq = 512;
   /// Keep every packed weight resident across calls (decode loops: talker,
   /// predictor). Off = read + pack per call (one-shot prefill users).
+  bool fused_decode{true};  ///< use the fused NPU decode layers when compiled
   bool cache_weights = false;
   /// LogitsTop1 fallback tier: use the shared RowQ8 CPU head when no device
   /// lm_head kernel exists. On by default (validated lossless-argmax for
@@ -1625,6 +1626,43 @@ private:
     return ok;
   }
 
+  /// Norm weights of one layer, read once: a token step touches them all.
+  struct LayerNorms {
+    std::vector<float> in, post, q, k, post_op, post_ffn;
+  };
+  [[nodiscard]] bool ReadLayerNorms(const std::string& layer, bool conv,
+                                    bool linear, LayerNorms* out,
+                                    std::string* error) {
+    LayerNorms n;
+    const auto read = [&](const char* name, std::size_t size,
+                          std::vector<float>* w) {
+      return reader_.ReadF32(layer + name, size, w, error);
+    };
+    const std::size_t H = cfg_.hidden;
+    if (cfg_.lfm3) {
+      if (!read(".operator_norm.weight", H, &n.in) ||
+          !read(".ffn_norm.weight", H, &n.post) ||
+          !read(".post_operator_norm.weight", H, &n.post_op) ||
+          !read(".post_ffn_norm.weight", H, &n.post_ffn))
+        return false;
+    } else if (!read(".input_layernorm.weight", H, &n.in) ||
+               !read(".post_attention_layernorm.weight", H, &n.post)) {
+      return false;
+    }
+    // LFM3 conv layers and Gated DeltaNet layers have no q/k norms.
+    if ((cfg_.lfm3 ? !conv : cfg_.qk_norm && !linear) &&
+        (!read(".self_attn.q_norm.weight", cfg_.head_dim, &n.q) ||
+         !read(".self_attn.k_norm.weight", cfg_.head_dim, &n.k)))
+      return false;
+    if (cfg_.rms_zero_centered) {
+      for (std::vector<float>* w : {&n.in, &n.post, &n.q, &n.k})
+        for (float& v : *w)
+          v += 1.0F;
+    }
+    *out = std::move(n);
+    return true;
+  }
+
   [[nodiscard]] bool RunLayersImpl(
       std::vector<float>* h, std::size_t T, std::size_t pos_base,
       bool append_kv, double* npu_ms, std::string* error,
@@ -1691,11 +1729,7 @@ private:
 
     std::vector<float> x(T * H);
     std::vector<float> q_all(T * qd), k_all(T * kd), v_all(T * kd);
-    std::vector<float> qn_w, kn_w, in_w, post_w, post_op_w, post_ffn_w;
-    const std::string in_norm_name =
-        cfg_.lfm3 ? ".operator_norm.weight" : ".input_layernorm.weight";
-    const std::string post_norm_name =
-        cfg_.lfm3 ? ".ffn_norm.weight" : ".post_attention_layernorm.weight";
+    layer_norms_.resize(cfg_.layers);
     const std::string gate_name =
         cfg_.lfm3 ? ".feed_forward.w1.weight" : ".mlp.gate_proj.weight";
     const std::string up_name =
@@ -1785,42 +1819,16 @@ private:
                                  cfg_.layer_types[li] == "conv";
       const bool layer_is_sliding = cfg_.lfm3 && !cfg_.layer_types.empty() &&
                                     cfg_.layer_types[li] == "sliding_attention";
-      if (cfg_.lfm3) {
-        // Conv layers have no q/k norm weights; attention layers use the
-        // same q_norm/k_norm names as Qwen.
-        if (!reader_.ReadF32(p + in_norm_name, H, &in_w, error) ||
-            !reader_.ReadF32(p + post_norm_name, H, &post_w, error) ||
-            !reader_.ReadF32(p + ".post_operator_norm.weight", H, &post_op_w,
-                             error) ||
-            !reader_.ReadF32(p + ".post_ffn_norm.weight", H, &post_ffn_w,
-                             error) ||
-            (!layer_is_conv && (!reader_.ReadF32(p + ".self_attn.q_norm.weight",
-                                                 hd, &qn_w, error) ||
-                                !reader_.ReadF32(p + ".self_attn.k_norm.weight",
-                                                 hd, &kn_w, error)))) {
-          return false;
-        }
-      } else if (!reader_.ReadF32(p + in_norm_name, H, &in_w, error) ||
-                 !reader_.ReadF32(p + post_norm_name, H, &post_w, error) ||
-                 (cfg_.qk_norm && !layer_is_linear &&
-                  (!reader_.ReadF32(p + ".self_attn.q_norm.weight", hd, &qn_w,
-                                    error) ||
-                   !reader_.ReadF32(p + ".self_attn.k_norm.weight", hd, &kn_w,
-                                    error)))) {
+      LayerNorms& norms = layer_norms_[li];
+      if (norms.in.empty() &&
+          !ReadLayerNorms(p, layer_is_conv, layer_is_linear, &norms, error))
         return false;
-      }
-      if (cfg_.rms_zero_centered) {
-        for (float& v : in_w)
-          v += 1.0F;
-        for (float& v : post_w)
-          v += 1.0F;
-      }
-      if (cfg_.rms_zero_centered) {
-        for (float& v : qn_w)
-          v += 1.0F;
-        for (float& v : kn_w)
-          v += 1.0F;
-      }
+      const std::vector<float>& in_w = norms.in;
+      const std::vector<float>& post_w = norms.post;
+      const std::vector<float>& qn_w = norms.q;
+      const std::vector<float>& kn_w = norms.k;
+      const std::vector<float>& post_op_w = norms.post_op;
+      const std::vector<float>& post_ffn_w = norms.post_ffn;
       const float* qn_p = cfg_.qk_norm ? qn_w.data() : nullptr;
       const float* kn_p = cfg_.qk_norm ? kn_w.data() : nullptr;
       qwen3_detail::g_prof[3] += qwen3_detail::NowMs() - tr0;
@@ -2740,6 +2748,7 @@ private:
   std::unordered_map<std::string, RowQ8Head> rowq8_cache_;
   std::unordered_map<std::string, HostLmHeadQ4> rowq4_cache_;
   std::vector<float> final_norm_w_;
+  std::vector<LayerNorms> layer_norms_;
   std::unordered_map<std::string, std::unique_ptr<NpuLmHeadOp>> lm_head_cache_;
   std::size_t pos_ = 0;
   qwen3_detail::RopeTab rope_;
@@ -2754,7 +2763,8 @@ private:
     decode_layers_.clear();
     decode_layers_.reserve(cfg_.layers);
     const char* no_fused_env = std::getenv("MBUFO_NPU_NO_FUSED");
-    const bool no_fused = (no_fused_env != nullptr && no_fused_env[0] == '1');
+    const bool no_fused = !cfg_.fused_decode ||
+                          (no_fused_env != nullptr && no_fused_env[0] == '1');
     // Bisect switches (temporary diagnostics, remove after fused numerics pass):
     // MBUFO_NPU_NO_FUSED_GDN=1 forces linear_attention layers to fallback;
     // MBUFO_NPU_NO_FUSED_ATTN=1 forces full_attention layers to fallback.

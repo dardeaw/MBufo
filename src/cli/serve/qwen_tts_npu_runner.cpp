@@ -53,10 +53,12 @@ protected:
   bool BuildPrompt(const Request& request, const Voice& voice,
                    std::string* error) override;
   bool GenerateCodes(const Request& request, const CancellationCheck& cancelled,
-                     Codes* codes, std::string* error) override;
-  bool DecodeAudio(const Codes& codes, std::size_t skip,
+                     const EmitFrame& emit, std::string* error) override;
+  bool DecodeAudio(const Codes& codes, std::size_t skip, bool first,
                    std::vector<float>* wave, std::string* error) override {
-    if (vocoder_.Decode(codes.ids, codes.frames, wave, skip))
+    if (first)
+      speech_ = {};
+    if (vocoder_.Decode(codes.ids, codes.frames, wave, skip, &speech_))
       return true;
     *error = "vocoder: " + vocoder_.error();
     return false;
@@ -91,6 +93,7 @@ private:
   std::vector<std::uint32_t> text_ids_;
   std::uint32_t language_id_{0};
   q::PromptOutput prompt_;
+  NpuTtsVocoder::Stream speech_;
 };
 
 bool QwenTtsNpu::Open(const std::string& dir, std::string* error) {
@@ -125,17 +128,16 @@ bool QwenTtsNpu::Open(const std::string& dir, std::string* error) {
   if (!pack("talker.text_projection.linear_fc1", &fc1_, &bias1_) ||
       !pack("talker.text_projection.linear_fc2", &fc2_, &bias2_))
     return false;
-  // Heterogeneous placement. Measured: the 28-layer talker + 5-layer predictor
-  // decode and the vocoder are 22% / 45% faster on the CPU (M=1 GEMVs are
-  // dispatch-bound on the NPU); the speaker encoder, speech encoder and the
-  // text projection stay on the NPU. MBUFO_TTS_ALL_NPU=1 puts everything on
-  // the NPU again.
+  // Heterogeneous placement. The NPU takes the large matrices: the prompt and
+  // the reference encoders. Frame by frame both decoders use the Q8 host rows,
+  // which need memory bandwidth more than arithmetic. The vocoder is faster on
+  // the CPU and runs beside them.
+  if (!talker_.Open(dir, engine_.get(), NpuQuantMode::kQ8Bfp16, {}, error) ||
+      !predictor_.Open(dir, engine_.get(), NpuQuantMode::kQ8Bfp16, {}, error))
+    return false;
+  loop_.Bind(&talker_, &predictor_);
   {
-    const CpuPackScope host(std::getenv("MBUFO_TTS_ALL_NPU") == nullptr);
-    if (!talker_.Open(dir, engine_.get(), NpuQuantMode::kQ8Bfp16, {}, error) ||
-        !predictor_.Open(dir, engine_.get(), NpuQuantMode::kQ8Bfp16, {}, error))
-      return false;
-    loop_.Bind(&talker_, &predictor_);
+    const CpuPackScope host;
     if (!vocoder_.Open(dir + "/speech_tokenizer", engine_.get(), error))
       return false;
   }
@@ -286,8 +288,8 @@ bool QwenTtsNpu::BuildPrompt(const Request& request, const Voice& voice,
 }
 
 bool QwenTtsNpu::GenerateCodes(const Request& request,
-                               const CancellationCheck& cancelled, Codes* codes,
-                               std::string* error) {
+                               const CancellationCheck& cancelled,
+                               const EmitFrame& emit, std::string* error) {
   TtsSampling sampling;
   sampling.sample = request.sampling.sample;
   sampling.seed = request.sampling.seed;
@@ -295,16 +297,22 @@ bool QwenTtsNpu::GenerateCodes(const Request& request,
   sampling.temperature = request.sampling.temperature;
   sampling.top_p = request.sampling.top_p;
   sampling.repetition_penalty = request.sampling.repetition_penalty;
+  sampling.predictor_sample = request.sampling.predictor_sample;
+  sampling.predictor_top_k = request.sampling.predictor_top_k;
+  sampling.predictor_temperature = request.sampling.predictor_temperature;
+  sampling.predictor_top_p = request.sampling.predictor_top_p;
   if (profile_) {
     std::memset(qwen3_detail::g_prof2, 0, sizeof(qwen3_detail::g_prof2));
     std::memset(qwen3_detail::g_prof, 0, sizeof(qwen3_detail::g_prof));
   }
+  std::vector<std::uint32_t> codes;
+  std::size_t frames = 0;
   bool eos = false;
   return loop_.Generate(prompt_.embeddings, prompt_.tokens,
                         prompt_.trailing_text,
                         prompt_.trailing_text.size() / kHidden, prompt_.tts_pad,
-                        request.max_new_tokens, sampling, &codes->ids,
-                        &codes->frames, &eos, nullptr, error, cancelled);
+                        request.max_new_tokens, sampling, &codes, &frames, &eos,
+                        nullptr, error, cancelled, emit);
 }
 
 void QwenTtsNpu::Report(const Result& result, const Timings& timings) const {
@@ -313,9 +321,9 @@ void QwenTtsNpu::Report(const Result& result, const Timings& timings) const {
   using namespace qwen3_detail;
   std::fprintf(stderr,
                "[tts-prof] frames %zu | prompt+spk %.0f ms | generate %.0f ms "
-               "| vocoder %.0f ms\n",
+               "| vocoder %.0f ms, %.0f ms of it after the last frame\n",
                result.codes.size() / kGroups, timings.prompt_ms,
-               timings.generate_ms, timings.vocoder_ms);
+               timings.generate_ms, timings.vocoder_ms, timings.tail_ms);
   static constexpr std::array kNames{
       "reads+resid", "in-norm",       "qkv-gemm",        "qknorm+rope",
       "attention",   "o-gemm+kvcopy", "resid+post-norm", "gateup-gemm",

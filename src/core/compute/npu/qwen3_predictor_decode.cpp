@@ -24,6 +24,9 @@ Qwen3NpuDecoderConfig ToGeneric(const PredictorDecodeConfig& c) {
   g.rope_theta = c.rope_theta;
   g.max_seq = c.max_seq;
   g.cache_weights = true;  // decode loops reuse every weight each step
+  // Five small layers, fifteen steps a frame: a step costs less on the CPU,
+  // which reads the weights at full memory bandwidth, than its dispatches.
+  g.fused_decode = false;
   return g;
 }
 }  // namespace
@@ -136,8 +139,10 @@ bool PredictorNpuDecoder::PredictFrame(std::span<const float> talker_hidden,
                                        std::uint32_t first_code,
                                        std::vector<std::uint32_t>* codes,
                                        std::vector<float>* head1_logits,
-                                       double* npu_ms, std::string* error) {
-  if (head1_logits == nullptr && std::getenv("NPU_PRED_JACOBI") != nullptr)
+                                       double* npu_ms, std::string* error,
+                                       const PickCode& pick) {
+  if (head1_logits == nullptr && !pick &&
+      std::getenv("NPU_PRED_JACOBI") != nullptr)
     return PredictFrameJacobi(talker_hidden, first_code, codes, npu_ms, error);
   if (codes == nullptr || talker_hidden.size() < cfg_.talker_hidden ||
       first_code >= cfg_.group0_vocab) {
@@ -162,7 +167,17 @@ bool PredictorNpuDecoder::PredictFrame(std::span<const float> talker_hidden,
   codes->reserve(cfg_.num_heads + 1);
   codes->push_back(first_code);
   std::uint32_t code = 0;
-  if (!HeadTop1(0, hidden, &code, npu_ms, error)) return false;
+  std::vector<float> logits;
+  const auto choose = [&](std::size_t head) {
+    if (!pick)
+      return HeadTop1(head, hidden, &code, npu_ms, error);
+    if (!HeadLogits(head, hidden, &logits, npu_ms, error))
+      return false;
+    code = pick(logits);
+    return true;
+  };
+  if (!choose(0))
+    return false;
   codes->push_back(code);
   for (std::size_t h = 1; h < heads_.size(); ++h) {
     const float* emb =
@@ -175,7 +190,8 @@ bool PredictorNpuDecoder::PredictFrame(std::span<const float> talker_hidden,
     if (h == 1 && head1_logits != nullptr) {
       if (!HeadLogits(1, hidden, head1_logits, npu_ms, error)) return false;
     }
-    if (!HeadTop1(h, hidden, &code, npu_ms, error)) return false;
+    if (!choose(h))
+      return false;
     codes->push_back(code);
   }
   return true;

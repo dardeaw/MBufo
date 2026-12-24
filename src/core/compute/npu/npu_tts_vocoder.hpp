@@ -1,10 +1,12 @@
 #pragma once
-// Qwen3-TTS 12 Hz speech-tokenizer decoder ("vocoder": codes -> 24 kHz audio) on
-// the NPU quantized-GEMM engine. Linears, causal convs (im2col) and transposed
-// convs (GEMM into [T, cout*k], then overlap-add) run as engine GEMMs; Snake,
-// depthwise conv, RMS/LayerNorm, rope, sliding-window attention and residuals are
-// multithreaded host code. Mirrors src/models/qwen3_tts/hip/speech_decoder_*.
-// Offline (whole sequence) decode only.
+// Qwen3-TTS 12 Hz speech-tokenizer decoder ("vocoder": codes -> 24 kHz audio)
+// on the NPU quantized-GEMM engine. Linears, causal convs (im2col) and
+// transposed convs (GEMM into [T, cout*k], then overlap-add) run as engine
+// GEMMs; Snake, depthwise conv, RMS/LayerNorm, rope, sliding-window attention
+// and residuals are multithreaded host code. Mirrors
+// src/models/qwen3_tts/hip/speech_decoder_*. Speech can be decoded in one go or
+// piece by piece: a Stream keeps what the causal layers remember, so no frame
+// is computed twice.
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -46,10 +49,23 @@ public:
   }
   const std::string& error() const { return own_err_; }
 
+  /// What the layers carry from one piece of speech to the next.
+  struct Stream {
+    std::deque<std::vector<float>> rows;  // per layer, in call order
+    std::size_t next{0};
+    std::size_t frames{0};  // decoded so far
+  };
+
+  /// The next piece of one utterance; a new Stream starts one.
   /// codes: [frames, 16] -> samples ((frames - skip) * 1920), clamped to
-  /// [-1, 1]. The first `skip` frames are context whose audio is not returned.
+  /// [-1, 1]. The first `skip` frames of the first piece are context whose
+  /// audio is not returned.
   bool Decode(const std::vector<std::uint32_t>& codes, std::size_t F,
-              std::vector<float>* wav, std::size_t skip = 0) {
+              std::vector<float>* wav, std::size_t skip = 0,
+              Stream* stream = nullptr) {
+    Stream whole;
+    st_ = stream != nullptr ? stream : &whole;
+    st_->next = 0;
     prof = Prof{};
     const auto t_all = Clock::now();
     auto t = Clock::now();
@@ -81,7 +97,7 @@ public:
     if (!Linear(tout_, x, F, &y)) return false;
     // Everything below is a causal convolution reaching back under 11 frames,
     // so context audio needs no synthesis beyond that warm-up.
-    constexpr std::size_t kConvContext = 16;
+    constexpr std::size_t kConvContext = 11;
     skip = std::min(skip, F);
     const std::size_t warm = std::min(skip, kConvContext);
     y.erase(y.begin(), y.begin() + std::ptrdiff_t((skip - warm) * 1024));
@@ -140,6 +156,7 @@ public:
     wav->resize(T - drop);
     for (std::size_t i = drop; i < T; ++i)
       (*wav)[i - drop] = std::min(1.0F, std::max(-1.0F, o[i]));
+    st_->frames += F;
     prof.total_ms = Ms(t_all);
     return true;
   }
@@ -323,6 +340,26 @@ private:
            LoadConv("decoder.decoder.6.conv", 96, 1, 7, 1, &out_conv_);
   }
 
+  // ---- streaming state
+  /// The slot of the calling layer; layers run in the same order every time.
+  std::vector<float>& Memory(std::size_t size) {
+    if (st_->next == st_->rows.size())
+      st_->rows.emplace_back(size, 0.0F);
+    return st_->rows[st_->next++];
+  }
+  /// Moves the last rows of memory + x into memory.
+  static void Remember(std::vector<float>* memory, const float* x,
+                       std::size_t size) {
+    const std::size_t n = memory->size();
+    if (size >= n) {
+      std::copy_n(x + (size - n), n, memory->begin());
+      return;
+    }
+    std::copy(memory->begin() + std::ptrdiff_t(size), memory->end(),
+              memory->begin());
+    std::copy_n(x, size, memory->end() - std::ptrdiff_t(size));
+  }
+
   // ---- GEMM wrappers
   bool RunG(const G& g, const float* A, std::size_t m, float* C) {
     if (cpu_) {
@@ -368,6 +405,7 @@ private:
     const std::size_t tile = 8192;
     std::vector<float> a, c;
     const std::size_t pad = (cv.k - 1) * cv.dil;
+    std::vector<float>& before = Memory(pad * cv.cin);
     for (std::size_t t1 = 0; t1 < T; t1 += tile) {
       const std::size_t m = std::min(tile, T - t1);
       const float* A;
@@ -380,8 +418,10 @@ private:
             for (std::size_t tap = 0; tap < cv.k; ++tap) {
               const std::ptrdiff_t s =
                   std::ptrdiff_t(t1 + i) - std::ptrdiff_t(pad) + std::ptrdiff_t(tap * cv.dil);
-              if (s < 0) continue;
-              std::memcpy(&a[i * g.kp + tap * cv.cin], &x[std::size_t(s) * cv.cin],
+              const float* src =
+                  s < 0 ? &before[std::size_t(s + std::ptrdiff_t(pad)) * cv.cin]
+                        : &x[std::size_t(s) * cv.cin];
+              std::memcpy(&a[i * g.kp + tap * cv.cin], src,
                           cv.cin * sizeof(float));
             }
         }, 16);
@@ -398,6 +438,7 @@ private:
         }, 64);
       }
     }
+    Remember(&before, x.data(), T * cv.cin);
     prof.conv_ms += Ms(t0);
     if (std::getenv("VOC_PROF")) std::fprintf(stderr, "[conv] cin %zu cout %zu k %zu T %zu kp %zu np %zu: %.1f ms\n", cv.cin, cv.cout, cv.k, T, g.kp, g.np, Ms(t0));
     return true;
@@ -406,8 +447,11 @@ private:
              std::vector<float>* y) {
     const auto t0 = Clock::now();
     const G& g = cv.g;
-    const std::size_t To = T * cv.stride, N = g.n;
-    y->assign(To * cv.cout, 0.0F);
+    const std::size_t To = T * cv.stride;
+    // The taps past the end belong to the next piece.
+    std::vector<float>& over = Memory((cv.k - cv.stride) * cv.cout);
+    y->assign(To * cv.cout + over.size(), 0.0F);
+    std::copy(over.begin(), over.end(), y->begin());
     std::vector<float> a, c;
     const std::size_t tile = 4096;
     for (std::size_t t1 = 0; t1 < T; t1 += tile) {
@@ -421,20 +465,24 @@ private:
       }
       c.resize(m * g.np);
       if (!RunG(g, A, m, c.data())) return false;
-      // overlap-add: input step t -> output steps t*stride + tap
-      PoolFor(m, [&](std::size_t b, std::size_t e) {
-        for (std::size_t i = b; i < e; ++i) {
-          const float* row = &c[i * g.np];
-          for (std::size_t tap = 0; tap < cv.k; ++tap) {
-            const std::size_t ot = (t1 + i) * cv.stride + tap;
-            if (ot >= To) break;
-            float* o = &(*y)[ot * cv.cout];
-            for (std::size_t co = 0; co < cv.cout; ++co) o[co] += row[co * cv.k + tap];
-          }
-        }
-      }, 8);
+      // overlap-add: input step t -> output steps t*stride + tap. Split over
+      // output channels: neighbouring steps write the same rows.
+      PoolFor(
+          cv.cout,
+          [&](std::size_t b, std::size_t e) {
+            for (std::size_t i = 0; i < m; ++i) {
+              const float* row = &c[i * g.np];
+              for (std::size_t tap = 0; tap < cv.k; ++tap) {
+                float* o = &(*y)[((t1 + i) * cv.stride + tap) * cv.cout];
+                for (std::size_t co = b; co < e; ++co)
+                  o[co] += row[co * cv.k + tap];
+              }
+            }
+          },
+          16);
     }
-    (void)N;
+    std::copy(y->end() - std::ptrdiff_t(over.size()), y->end(), over.begin());
+    y->resize(To * cv.cout);
     PoolFor(To, [&](std::size_t b, std::size_t e) {
       for (std::size_t r = b; r < e; ++r)
         for (std::size_t co = 0; co < cv.cout; ++co) (*y)[r * cv.cout + co] += cv.bias[co];
@@ -502,8 +550,15 @@ private:
   void Depthwise(const Stage& st, const std::vector<float>& x, std::size_t T,
                  std::vector<float>* y) {
     if (st.dwT.empty()) st.dwT = DwConvWeightsTapMajor(st.dw.data(), 1024, 7);
-    DepthwiseConv1d(x.data(), T, 1024, 1024, st.dwT.data(), st.dwb.data(),
-                    DwConv1dSpec{7, 1, true, false}, y->data(), 1024, nullptr, 32);
+    constexpr std::size_t kPad = 6;
+    std::vector<float>& before = Memory(kPad * 1024);
+    std::vector<float> in(before), out((kPad + T) * 1024);
+    in.insert(in.end(), x.begin(), x.end());
+    DepthwiseConv1d(in.data(), kPad + T, 1024, 1024, st.dwT.data(),
+                    st.dwb.data(), DwConv1dSpec{7, 1, true, false}, out.data(),
+                    1024, nullptr, 32);
+    y->assign(out.begin() + std::ptrdiff_t(kPad * 1024), out.end());
+    Remember(&before, x.data(), T * 1024);
   }
   bool Transformer(std::vector<float>* x, std::size_t F) {
     std::vector<float> nrm, q, k, v, att(F * 1024), o, gt, up, act(F * 1024);
@@ -514,28 +569,53 @@ private:
       if (!Linear(L.q, nrm, F, &q) || !Linear(L.k, nrm, F, &k) || !Linear(L.v, nrm, F, &v))
         return false;
       t0 = Clock::now();
-      Rope(&q, &k, F);
-      PoolFor(F * 16, [&](std::size_t b, std::size_t e) {
-        float sc[72];
-        for (std::size_t it = b; it < e; ++it) {
-          const std::size_t t = it / 16, h = it % 16;
-          const std::size_t first = t + 1 > 72 ? t + 1 - 72 : 0;
-          float mx = -1e30F;
-          for (std::size_t s = first; s <= t; ++s) {
-            float d = 0;
-            for (std::size_t i = 0; i < 64; ++i) d += q[t * 1024 + h * 64 + i] * k[s * 1024 + h * 64 + i];
-            sc[s - first] = d * 0.125F;
-            mx = std::max(mx, sc[s - first]);
-          }
-          float sum = 0;
-          for (std::size_t s = first; s <= t; ++s) { sc[s - first] = std::exp(sc[s - first] - mx); sum += sc[s - first]; }
-          for (std::size_t i = 0; i < 64; ++i) {
-            float r = 0;
-            for (std::size_t s = first; s <= t; ++s) r += sc[s - first] * v[s * 1024 + h * 64 + i];
-            att[t * 1024 + h * 64 + i] = r / sum;
-          }
-        }
-      }, 8);
+      Rope(&q, &k, F, st_->frames);
+      // Keys and values of the earlier frames in the window come first.
+      const std::size_t had = std::min(st_->frames, kWindow - 1);
+      std::vector<float>& old_k = Memory((kWindow - 1) * 1024);
+      std::vector<float>& old_v = Memory((kWindow - 1) * 1024);
+      const auto tail = [&](const std::vector<float>& m) {
+        return m.end() - std::ptrdiff_t(had * 1024);
+      };
+      std::vector<float> ks(tail(old_k), old_k.cend()),
+          vs(tail(old_v), old_v.cend());
+      ks.insert(ks.end(), k.begin(), k.end());
+      vs.insert(vs.end(), v.begin(), v.end());
+      Remember(&old_k, k.data(), F * 1024);
+      Remember(&old_v, v.data(), F * 1024);
+      {
+        PoolFor(
+            F * 16,
+            [&](std::size_t b, std::size_t e) {
+              float sc[kWindow];
+              for (std::size_t it = b; it < e; ++it) {
+                const std::size_t t = it / 16, h = it % 16;
+                const std::size_t last = had + t;
+                const std::size_t first =
+                    last + 1 > kWindow ? last + 1 - kWindow : 0;
+                float mx = -1e30F;
+                for (std::size_t s = first; s <= last; ++s) {
+                  float d = 0;
+                  for (std::size_t i = 0; i < 64; ++i)
+                    d += q[t * 1024 + h * 64 + i] * ks[s * 1024 + h * 64 + i];
+                  sc[s - first] = d * 0.125F;
+                  mx = std::max(mx, sc[s - first]);
+                }
+                float sum = 0;
+                for (std::size_t s = first; s <= last; ++s) {
+                  sc[s - first] = std::exp(sc[s - first] - mx);
+                  sum += sc[s - first];
+                }
+                for (std::size_t i = 0; i < 64; ++i) {
+                  float r = 0;
+                  for (std::size_t s = first; s <= last; ++s)
+                    r += sc[s - first] * vs[s * 1024 + h * 64 + i];
+                  att[t * 1024 + h * 64 + i] = r / sum;
+                }
+              }
+            },
+            8);
+      }
       prof.attn_ms += Ms(t0);
       if (!Linear(L.o, att, F, &o)) return false;
       t0 = Clock::now();
@@ -558,14 +638,15 @@ private:
     *x = std::move(n2);
     return true;
   }
-  static void Rope(std::vector<float>* q, std::vector<float>* k, std::size_t F) {
+  static void Rope(std::vector<float>* q, std::vector<float>* k, std::size_t F,
+                   std::size_t pos) {
     float inv_freq[32];
     for (std::size_t p = 0; p < 32; ++p)
       inv_freq[p] = std::pow(10000.0F, -2.0F * float(p) / 64.0F);
     PoolFor(F, [&](std::size_t b, std::size_t e) {
       for (std::size_t t = b; t < e; ++t) {
         for (std::size_t p = 0; p < 32; ++p) {
-          const float ang = float(t) * inv_freq[p];
+          const float ang = float(pos + t) * inv_freq[p];
           const float sn = std::sin(ang), cs = std::cos(ang);
           const std::size_t row_base = t * 1024 + p;
           for (std::size_t h = 0; h < 16; ++h) {
@@ -582,6 +663,8 @@ private:
     }, 8);
   }
 
+  static constexpr std::size_t kWindow = 72;
+  Stream* st_{nullptr};  // of the current call
   bool cpu_{false};
   NpuQuantGemmEngine* eng_{nullptr};
   std::string* err_{nullptr};

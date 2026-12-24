@@ -21,6 +21,10 @@ Qwen3NpuDecoderConfig ToGeneric(const TalkerDecodeConfig& c) {
   g.rope_theta = c.rope_theta;
   g.max_seq = c.max_seq;
   g.cache_weights = true;  // decode loops reuse every weight each step
+  // The fused layers are about 35 times less exact here than the Q8 host rows
+  // (hidden 1-cos 1.7e-2 against 5e-4). The error feeds back into the next
+  // frame until the talker loses the text and never reaches the end token.
+  g.fused_decode = false;
   return g;
 }
 }  // namespace

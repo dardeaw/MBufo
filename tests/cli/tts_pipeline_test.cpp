@@ -2,10 +2,12 @@
 #undef NDEBUG
 #include "src/cli/serve/tts_pipeline.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -46,18 +48,39 @@ protected:
     assert(voice.speaker.size() == 1);
     return Stage(voice.speech != nullptr ? "prompt+speech" : "prompt", error);
   }
-  bool GenerateCodes(const Request&, const CancellationCheck&, Codes* codes,
-                     std::string* error) override {
-    *codes = {.ids = {1, 2, 3, 4}, .frames = 2};
-    return Stage("generate", error);
+  bool GenerateCodes(const Request&, const CancellationCheck&,
+                     const EmitFrame& emit, std::string* error) override {
+    if (!Stage("generate", error))
+      return false;
+    for (std::uint32_t f = 0; f < frames; ++f) {
+      const std::uint32_t frame[2] = {2 * f + 1, 2 * f + 2};
+      if (!emit(frame))
+        return false;
+    }
+    return true;
   }
-  bool DecodeAudio(const Codes& codes, std::size_t skip,
+  bool DecodeAudio(const Codes& codes, std::size_t skip, bool first,
                    std::vector<float>* wave, std::string* error) override {
     assert(codes.ids.size() == codes.frames * 2);
+    assert(first ? skip < codes.frames : skip == 0);
+    assert(first || codes.ids[0] == next_code);
+    next_code = codes.ids[codes.ids.size() - 2] + 2;
+    ++chunks;
     for (std::size_t f = skip; f < codes.frames; ++f)
       wave->push_back(static_cast<float>(codes.ids[f * 2]));
-    return Stage("decode", error);
+    if (fail_at == "decode") {
+      *error = "decode failed";
+      return false;
+    }
+    return true;
   }
+
+public:
+  std::uint32_t frames{2};
+  std::atomic<int> chunks{0};
+
+private:
+  std::uint32_t next_code{0};
 };
 
 TtsPipeline::Request MakeRequest(float level) {
@@ -82,7 +105,7 @@ int main() {
   // The audio of the reference codes is left out; the codes are not reported.
   auto request = MakeRequest(0.5F);
   assert(run(request));
-  assert(engine.log == "begin speaker speech prompt+speech generate decode ");
+  assert(engine.log == "begin speaker speech prompt+speech generate ");
   assert((result.samples == std::vector<float>{1, 3}));
   assert((result.codes == std::vector<std::int32_t>{1, 2, 3, 4}));
   assert(result.sample_rate == 8000 && result.code_groups == 2);
@@ -90,14 +113,14 @@ int main() {
 
   // A known voice skips the encoders; each encoding is made when first needed.
   assert(run(request));
-  assert(engine.log == "begin prompt+speech generate decode ");
+  assert(engine.log == "begin prompt+speech generate ");
   request = MakeRequest(0.25F);
   request.speaker_embedding_only = true;
   assert(run(request));
-  assert(engine.log == "begin speaker prompt generate decode ");
+  assert(engine.log == "begin speaker prompt generate ");
   request.speaker_embedding_only = false;
   assert(run(request));
-  assert(engine.log == "begin speech prompt+speech generate decode ");
+  assert(engine.log == "begin speech prompt+speech generate ");
   for (int i = 1; i <= 8; ++i)  // eight newer voices push the first one out
     assert(run(MakeRequest(static_cast<float>(i))));
   assert(run(MakeRequest(0.5F)));
@@ -121,6 +144,26 @@ int main() {
     assert(error == "cancelled");
   }
 
+  // Long speech is decoded in pieces, in order and without a gap, and handed
+  // out on the caller's thread.
+  engine.frames = 100;
+  assert(run(request) && result.samples.size() == 100);
+  for (std::size_t f = 0; f < 100; ++f)
+    assert(result.samples[f] == static_cast<float>(2 * f + 1));
+  heard.clear();
+  const auto caller = std::this_thread::get_id();
+  request.on_audio = [&](std::span<const float> wave) {
+    assert(std::this_thread::get_id() == caller);
+    heard.insert(heard.end(), wave.begin(), wave.end());
+    return true;
+  };
+  assert(run(request) && heard.size() == 100 && heard.back() == 199);
+  request.on_audio = {};
+  engine.fail_at = "decode";
+  assert(!run(request) && error == "decode failed");
+  engine.fail_at.clear();
+  engine.frames = 2;
+
   // A failing stage ends the request with its message and caches nothing.
   float level = 100;
   for (const char* stage :
@@ -143,7 +186,7 @@ int main() {
   // A runner exists only for an engine whose every stage ran once.
   auto warm = std::make_shared<FakeEngine>();
   assert(TtsPipeline::AsRunner(warm, &error));
-  assert(warm->log == "begin speaker speech prompt+speech generate decode ");
+  assert(warm->log == "begin speaker speech prompt+speech generate ");
   auto broken = std::make_shared<FakeEngine>();
   broken->fail_at = "decode";
   assert(!TtsPipeline::AsRunner(broken, &error));

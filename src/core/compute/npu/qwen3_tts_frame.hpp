@@ -35,6 +35,12 @@ struct TtsSampling {
   float temperature{0.9F};
   float top_p{1.0F};
   float repetition_penalty{1.05F};
+  // The code predictor samples on its own terms (generation_config.json:
+  // subtalker_*).
+  bool predictor_sample{true};
+  std::size_t predictor_top_k{50};
+  float predictor_temperature{0.9F};
+  float predictor_top_p{1.0F};
   std::uint32_t eos_id{2150};  // TalkerConfig::codec_eos_token_id
 };
 
@@ -154,8 +160,9 @@ class TtsNpuFrameLoop {
       std::span<const float> tts_pad, std::size_t max_frames,
       TtsSampling sampling, std::vector<std::uint32_t>* codes,
       std::size_t* frames_out, bool* eos_hit, double* npu_ms = nullptr,
-      std::string* error = nullptr,
-      const std::function<bool()>& cancelled = {}) {
+      std::string* error = nullptr, const std::function<bool()>& cancelled = {},
+      const std::function<bool(std::span<const std::uint32_t>)>& on_frame =
+          {}) {
     if (talker_ == nullptr || predictor_ == nullptr || codes == nullptr ||
         prompt_tokens == 0 || tts_pad.size() < talker_->config().hidden) {
       if (error != nullptr) *error = "bad TTS frame loop input";
@@ -165,6 +172,19 @@ class TtsNpuFrameLoop {
     const std::size_t groups = talker_->config().num_code_groups;
     std::mt19937 rng(sampling.seed);
     std::mt19937* rng_ptr = sampling.sample ? &rng : nullptr;
+
+    PredictorNpuDecoder::PickCode pick;
+    std::vector<TtsTokenScore> group_scores;
+    if (sampling.predictor_sample) {
+      pick = [&](std::span<const float> logits) {
+        group_scores.clear();
+        for (std::size_t i = 0; i < logits.size(); ++i)
+          group_scores.push_back({static_cast<std::uint32_t>(i), logits[i]});
+        return SampleCodecNpu(group_scores, sampling.predictor_top_k,
+                              sampling.predictor_top_p,
+                              sampling.predictor_temperature, &rng);
+      };
+    }
 
     std::vector<float> hidden;
     if (!talker_->Prefill(prompt_embeddings, prompt_tokens, &hidden, npu_ms,
@@ -197,12 +217,17 @@ class TtsNpuFrameLoop {
       // The code predictor takes the talker's post-final-norm hidden state.
       std::vector<float> normed_hidden;
       talker_->NormHidden(hidden, &normed_hidden);
-      if (!predictor_->PredictFrame(normed_hidden, first, &frame, nullptr, npu_ms,
-                                    error)) {
+      if (!predictor_->PredictFrame(normed_hidden, first, &frame, nullptr,
+                                    npu_ms, error, pick)) {
         return false;
       }
       codes->insert(codes->end(), frame.begin(), frame.end());
       ++frames;
+      if (on_frame && !on_frame(frame)) {
+        if (error != nullptr)
+          error->clear();  // the receiver knows why
+        return false;
+      }
       if (step + 1 == max_frames) break;
       std::span<const float> text_emb =
           (step < trailing_rows &&

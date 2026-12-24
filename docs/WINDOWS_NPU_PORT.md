@@ -37,7 +37,7 @@ Consequences:
   (`gpu_hip` / `npu` / `npu_sidecar`), not from legacy backend env vars.
   `MBUFO_ASR_BACKEND`, `MBUFO_TTS_BACKEND`, and `MBUFO_IMAGE_BACKEND` have been
   removed; dev/diagnostic flags (`MBUFO_NPU_NO_FUSED`, `MBUFO_NPU_CPU_BASELINE`,
-  `MBUFO_TTS_ALL_NPU`, `MBUFO_TTS_ALL_HOST`, `MBUFO_HOST_THREADS`,
+  `MBUFO_TTS_ALL_HOST`, `MBUFO_HOST_THREADS`,
   `MBUFO_ASR_FP32_HEAD`, `MBUFO_ASR_OLD_HEAD`) and path vars
   (`MBUFO_*_MODELS_DIR`, `MBUFO_VISION_GRAPHS_DIR`) remain.
 - GPU+NPU heterogeneous serving (encoder on GPU + decoder on NPU, GPU
