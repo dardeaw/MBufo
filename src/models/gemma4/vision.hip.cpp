@@ -859,7 +859,7 @@ void Fft512(const float* in, float* re, float* im) {
   static thread_local bool ready = false;
   if (!ready) {
     for (int i = 0; i < N / 2; ++i) {
-      const float a = -2.0F * static_cast<float>(M_PI) * i / N;
+      const float a = -2.0F * static_cast<float>(3.14159265358979323846) * i / N;
       wr[i] = std::cos(a);
       wi[i] = std::sin(a);
     }
@@ -936,7 +936,7 @@ std::vector<float> LogMelGemma4a(const float* samples, std::size_t n_samples,
   }
   float hann[kFft];
   for (int i = 0; i < kFft; ++i)
-    hann[i] = i < kWindow ? 0.5F - 0.5F * std::cos(2.0F * static_cast<float>(M_PI) * i / kWindow)
+    hann[i] = i < kWindow ? 0.5F - 0.5F * std::cos(2.0F * static_cast<float>(3.14159265358979323846) * i / kWindow)
                           : 0.0F;
   const std::size_t T = static_cast<std::size_t>(std::max<int64_t>(pt_frames, 0));
   std::vector<float> out(static_cast<std::size_t>(kMel) * T, 0.0F);
