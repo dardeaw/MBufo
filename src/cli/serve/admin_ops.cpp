@@ -1544,6 +1544,7 @@ std::string ReadMcpSchemaJsonText(const fs::path& cfg_path) {
     candidates.push_back(cfg_path.parent_path() / "params.schema.json");
   }
   const fs::path repo_dir = ResolveRepoDir();
+  candidates.push_back(repo_dir / "tools/mbufo-mcp/params.schema.json");
   candidates.push_back(repo_dir / "../mbufo-mcp/params.schema.json");
   candidates.push_back(repo_dir / "params.schema.json");
   candidates.push_back(fs::current_path() / "../mbufo-mcp/params.schema.json");
