@@ -11,7 +11,7 @@ Per-model measurements, FLM / llama.cpp comparisons, and correctness checks live
 | Model | Baseline / Date | Reference | Status / Details |
 | --- | --- | --- | --- |
 | Mistral 5 Nano (95B-A7B Preview) | MBufo Dec 2026 (`MXFP4_MOE`, `UD-Q4_K_XL`, AR + MTP) | N/A (llama.cpp has no `nemochonk` architecture) | `verify_suite.py` ladder 9/9; prefill 1,957-2,147 tok/s flat from 2K to 246K (v2fast_bench, 2026-12-22), MTP decode 67-78 tok/s (temp-0 scenarios), multi-stream C8 115 tok/s aggregate; UD-Q4_K_XL cells pending — [BENCHMARKS](models/mistral-5-nano/BENCHMARKS.md) |
-| Muse Glimmer 1.5 (30B dense) | MBufo Dec 2026 (`UD-Q4_K_XL`, AR + DFlash2) | `llama.cpp 3f4c934` (HIP) | Parity vs llama.cpp greedy; prefill 460-470 vs 439 tok/s (2K); DFlash2 decode 29.5-65.5 tok/s (plain 12.8), 4 clients 51.7 tok/s vs llama.cpp 47; ladder 9/9 (plain) / 6/6 (DFlash2) — [BENCHMARKS](models/muse-glimmer-1.5/BENCHMARKS.md) |
+| Muse Glimmer 1.5 (30B dense) | MBufo Dec 2026 (`UD-Q4_K_XL`, AR + DFlash2) | `llama.cpp 3f4c934` (HIP) | Parity vs llama.cpp greedy (2026-12-21 pass); 2026-12-24 re-measure: prefill 498 tok/s @2K decaying to 314 @250K, DFlash2 decode 55-60 tok/s structured (plain 12.5); ladder 9/9 (plain) / 6/6 (DFlash2) — [BENCHMARKS](models/muse-glimmer-1.5/BENCHMARKS.md) |
 | Qwen4-35B-A3B | MBufo Dec 2026 (`MXFP4_MOE`, `UD-Q4_K_M/XL`) | `llama.cpp 4066b9d40` | AR/MTP + tool ladder 18/18 — [BENCHMARKS](models/qwen4-35b-a3b/BENCHMARKS.md) |
 | Inkling-2-Mini | MBufo Dec 2026 (`UD-Q4_K_M`, AR + DFlash2) | N/A (unsupported by llama.cpp) | Parity + DFlash2 — [BENCHMARKS](models/inkling-2-mini/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | MBufo (`Q4_0`, AR + MTP) | `llama.cpp` | Tool ladder 15/15 (0–24k) — [BENCHMARKS](models/gemma-4-26b/BENCHMARKS.md) |

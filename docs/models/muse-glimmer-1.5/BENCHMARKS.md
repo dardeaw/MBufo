@@ -1,8 +1,8 @@
 # Muse-Glimmer-1.5-30B benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-22
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-24
 with the standard harness (`tools/bench/v2fast_bench.py`) against
-the v1.3.4 build (see changelog). Weights: `UD-Q4_K_XL` +
+the v1.3.5 build (see changelog). Weights: `UD-Q4_K_XL` +
 `draft/dflash-Q4_K_M` sidecar (DFlash2 on), `--kv-quant f16`,
 `-c 262144`, `--sessions 1`, thinking off where the model admits it.
 
@@ -31,16 +31,16 @@ Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
 
 | Target | Actual tokens | Prefill | Wall |
 | --- | ---: | ---: | ---: |
-| 2048 | 1,703 | 517 tok/s | 3.4 s |
-| 4096 | 3,937 | 473 tok/s | 8.3 s |
-| 8192 | 8,033 | 471 tok/s | 16.8 s |
-| 16384 | 16,471 | 455 tok/s | 35.9 s |
-| 32768 | 32,640 | 437 tok/s | 74.3 s |
-| 65536 | 64,388 | 406 tok/s | 158.2 s |
-| 131072 | 132,960 | 357 tok/s | 372.2 s |
-| 250000 | 246,128 | 306 tok/s | 805.3 s |
+| 2048 | 1,827 | 498 tok/s | 3.8 s |
+| 4096 | 3,843 | 446 tok/s | 8.8 s |
+| 8192 | 8,059 | 463 tok/s | 17.4 s |
+| 16384 | 15,508 | 443 tok/s | 35.2 s |
+| 32768 | 33,603 | 420 tok/s | 79.7 s |
+| 65536 | 63,477 | 424 tok/s | 149.5 s |
+| 131072 | 132,961 | 371 tok/s | 358.2 s |
+| 250000 | 253,697 | 314 tok/s | 807.5 s |
 
-Prefill decays gently (517 -> 306 tok/s from 2K to 250K) on this pass.
+Prefill decays gently (498 -> 314 tok/s from 2K to 250K) on this pass.
 Note: speculative prefill at 64K initially stalled for over 10 minutes
 (vs 137 s plain) because prompt-snapshot captures copy the whole KV +
 prompt features through pageable staging on the request path; that is
@@ -54,11 +54,11 @@ Server-side `completion_tokens_per_second`, DFlash2 on:
 
 | Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | --- |
-| prose | 0.4 | 256 | 13.2 tok/s | none (draft disengaged at temp > 0) |
-| fibonacci | 0.4 | 230 | 13.2 tok/s | none |
-| json | 0 | 107 | 48.8 tok/s | 91 / 300 |
-| greedy code | 0 | 128 | 59.9 tok/s | 108 / 281 |
-| repetitive | 0 | 256 | 55.2 tok/s | 213 / 627 |
+| prose | 0.4 | 256 | 12.5 tok/s | none (draft disengaged at temp > 0) |
+| fibonacci | 0.4 | 256 | 12.5 tok/s | none |
+| json | 0 | 86 | 57.7 tok/s | 79 / 195 |
+| greedy code | 0 | 128 | 59.9 tok/s | 108 / 259 |
+| repetitive | 0 | 256 | 55.4 tok/s | 213 / 618 |
 
 ## Verification suite
 
