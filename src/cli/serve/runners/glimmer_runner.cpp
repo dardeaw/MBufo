@@ -488,8 +488,9 @@ public:
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = shared_draft_ != nullptr,
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0,
+                .batched_multi_token_decode = shared_draft_ != nullptr,
+                .batched_multi_token_decode_max_width =
+                    shared_draft_ != nullptr ? 8 : 0,
                 .prefix_reuse = false,
                 .mixed_prefill_decode = shared_draft_ == nullptr,
             },
@@ -778,6 +779,17 @@ public:
       result.draft_accepted_tokens = static_cast<std::size_t>(
           glimmer.draft().accepted() - accepted_before);
     }
+    return CommitSpecRound(glimmer, out, std::move(first_logprobs),
+                           std::move(result));
+  }
+
+  // Publishes one speculative round's committed tokens (accepted drafts +
+  // bonus) as selections and keeps the pending-anchor bookkeeping; shared by
+  // the single-lane step and the joint batched step.
+  [[nodiscard]] TextDecodeStep CommitSpecRound(
+      GlimmerTextRunnerState& glimmer, const std::vector<std::int32_t>& out,
+      std::optional<sampling::TokenLogprobs> first_logprobs,
+      TextDecodeStep result) const {
     const auto& session_logprobs = glimmer.session().LastRoundLogprobs();
     const std::vector<sampling::TokenLogprobs> round_logprobs =
         first_logprobs ? std::vector<sampling::TokenLogprobs>{*first_logprobs}
@@ -810,10 +822,118 @@ public:
     return result;
   }
 
+  // Speculative decode for several sessions: every lane proposes with its
+  // own draft, then ALL lanes' [anchor, drafts...] rows verify through ONE
+  // joint weight pass and each lane commits its own accepted prefix. Lanes
+  // that cannot speculate (sampling, constraints, the first token after the
+  // prompt) take the ordinary single-lane step.
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeSpeculativeBatch(
+      std::span<const TextRunnerDecode> decodes) const {
+    std::vector<TextDecodeStep> steps(decodes.size());
+    struct Lane {
+      std::size_t index;
+      GlimmerTextRunnerState* glimmer;
+      std::unique_ptr<GlimmerSession::SpecRound> round;
+      std::uint64_t drafted_before;
+      std::uint64_t accepted_before;
+    };
+    std::vector<Lane> lanes;
+    const std::size_t width = decodes.size();
+    const std::uint32_t per_lane_draft = static_cast<std::uint32_t>(
+        std::min<std::size_t>(max_draft_tokens_, 32 / width - 1));
+    const auto fail_lane = [&](std::size_t index, std::exception_ptr failure) {
+      TextDecodeStep failed;
+      failed.failure = std::move(failure);
+      steps[index] = std::move(failed);
+    };
+    for (std::size_t index = 0; index < decodes.size(); ++index) {
+      try {
+        auto& glimmer = RequireGlimmerState(decodes[index].state.get());
+        auto& sampler = decodes[index].sampler.get();
+        const bool speculate =
+            glimmer.speculative_enabled() && glimmer.speculative_primed() &&
+            glimmer.speculative_pending() && per_lane_draft > 0 &&
+            glimmer.position() < max_context_ && decodes[index].max_tokens > 0 &&
+            sampler.config().can_use_unmodified_argmax() &&
+            !sampler.ForcedToken().has_value() &&
+            sampler.config().constraint == nullptr &&
+            !sampler.NeedsConstraintMask();
+        if (!speculate) {
+          steps[index] = DecodeStep(decodes[index].state.get(),
+                                    decodes[index].max_tokens, sampler);
+          continue;
+        }
+        glimmer.session().SetRoundLogprobs(sampler.config().logprobs);
+        Lane lane{index, &glimmer,
+                  std::make_unique<GlimmerSession::SpecRound>(),
+                  glimmer.draft().drafted(), glimmer.draft().accepted()};
+        std::string error;
+        if (!glimmer.session().SpecBegin(
+                glimmer.draft(), glimmer.committed(), per_lane_draft,
+                static_cast<std::uint32_t>(
+                    std::min<std::size_t>(decodes[index].max_tokens, 32)),
+                lane.round.get(), &error))
+          throw std::runtime_error("Glimmer speculative decode failed: " +
+                                   error);
+        lanes.push_back(std::move(lane));
+      } catch (...) {
+        fail_lane(index, std::current_exception());
+      }
+    }
+    std::vector<Lane*> verify;
+    for (auto& lane : lanes)
+      if (!lane.round->done)
+        verify.push_back(&lane);
+    bool joint = false;
+    if (verify.size() >= 2) {
+      std::vector<GlimmerSession::BatchItem> items;
+      std::vector<GlimmerSession::TapSink*> taps;
+      std::vector<std::vector<std::int32_t>*> vbest;
+      for (auto* lane : verify) {
+        items.push_back({&lane->glimmer->session(),
+                         std::span<const std::int32_t>(lane->round->vtoks)});
+        taps.push_back(&lane->round->sink);
+        vbest.push_back(&lane->round->vbest);
+      }
+      joint = GlimmerSession::VerifyJoint(items, taps, vbest);
+    }
+    for (auto& lane : lanes) {
+      try {
+        std::string error;
+        auto& round = *lane.round;
+        auto& glimmer = *lane.glimmer;
+        if (!round.done) {
+          if (!joint && !glimmer.session().Verify(round.vtoks, round.length,
+                                                  round.vbest, &error,
+                                                  &round.sink))
+            throw std::runtime_error("Glimmer speculative verify failed: " +
+                                     error);
+          if (!glimmer.session().SpecFinish(round, &error))
+            throw std::runtime_error("Glimmer speculative decode failed: " +
+                                     error);
+        }
+        TextDecodeStep result;
+        result.draft_rounds = round.k > 0 ? 1 : 0;
+        result.draft_tokens = static_cast<std::size_t>(
+            glimmer.draft().drafted() - lane.drafted_before);
+        result.draft_accepted_tokens = static_cast<std::size_t>(
+            glimmer.draft().accepted() - lane.accepted_before);
+        steps[lane.index] = CommitSpecRound(glimmer, round.out, std::nullopt,
+                                            std::move(result));
+      } catch (...) {
+        fail_lane(lane.index, std::current_exception());
+      }
+    }
+    return steps;
+  }
+
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2 || shared_draft_ != nullptr) {
+    if (decodes.size() < 2) {
       return SerialDecodeBatch(decodes);
+    }
+    if (shared_draft_ != nullptr) {
+      return DecodeSpeculativeBatch(decodes);
     }
     std::vector<std::int32_t> pending;
     pending.reserve(decodes.size());

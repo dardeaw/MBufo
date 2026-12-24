@@ -1191,6 +1191,21 @@ bool Session::StepBatchExact(std::span<BatchItem> items,
 }
 
 bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
+  return JointForward(items, nullptr);
+}
+
+bool Session::VerifyJoint(std::span<BatchItem> items, std::span<TapSink* const> taps,
+                          std::span<std::vector<std::int32_t>* const> vbest) {
+  if (taps.size() != items.size() || vbest.size() != items.size())
+    return false;
+  const JointVerify verify{taps, vbest};
+  return JointForward(items, &verify);
+}
+
+// Joint forward over several sessions. Decode mode (verify == nullptr): one token per session, each session's logits on its
+// row, length += 1. Verify mode: 1..32 rows per session (total <= kMaxVerify) through the same single weight pass; per-row
+// argmax and tap rows are handed back and the sessions' lengths stay put (the speculative round commits them).
+bool Session::JointForward(std::span<BatchItem> items, const JointVerify* verify) {
   namespace mb = core::compute::mixed_batch;
   namespace blocked = core::compute::blocked_kv;
   const auto count = static_cast<std::uint32_t>(items.size());
@@ -1200,16 +1215,24 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
       (items[0].session != nullptr) ? items[0].session->model_.get() : nullptr;
   if (model == nullptr)
     return false;
+  std::vector<std::uint32_t> rows_of(count), off_of(count);
+  std::uint32_t total = 0;
   for (std::size_t i = 0; i < items.size(); ++i) {
     Session* s = items[i].session;
-    if (s == nullptr || s->model_.get() != model || items[i].tokens.size() != 1 ||
-        !s->impl_->tap_layers_.empty() ||
-        s->impl_->length + 1 > s->impl_->capacity)
+    const auto rows = static_cast<std::uint32_t>(items[i].tokens.size());
+    if (s == nullptr || s->model_.get() != model || rows == 0 ||
+        (verify == nullptr && (rows != 1 || !s->impl_->tap_layers_.empty())) ||
+        s->impl_->length + rows > s->impl_->capacity)
       return false;
     for (std::size_t j = 0; j < i; ++j)
       if (items[j].session == s)
         return false;
+    rows_of[i] = rows;
+    off_of[i] = total;
+    total += rows;
   }
+  if (total > kMaxVerify)
+    return false;
   std::string scratch_error;
   if (!model->EnsureMixedScratch(mb::MixedBatchScratchBytes(items.size()),
                                  &scratch_error))
@@ -1226,13 +1249,13 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
   const auto gemm = [&](const auto& weight, const float* in, float* out,
                         std::uint32_t n_out, std::uint32_t n_in) {
     GlimmerGemm(weight, in, i0.x16, i0.q8tiled, i0.preq_scratch, i0.preq_bytes,
-                i0.wdq, i0.wdq_bytes, &i0.predq, out, count, n_out, n_in,
+                i0.wdq, i0.wdq_bytes, &i0.predq, out, total, n_out, n_in,
                 stream);
   };
   for (std::size_t i = 0; i < items.size(); ++i) {
     auto& impl = *items[i].session->impl_;
-    const std::int32_t token = items[i].tokens[0];
-    (void)hipMemcpyAsync(impl.d_tokens, &token, sizeof(token),
+    (void)hipMemcpyAsync(impl.d_tokens, items[i].tokens.data(),
+                         rows_of[i] * sizeof(std::int32_t),
                          hipMemcpyHostToDevice, stream);
     if (use_blocked) {
       const std::uint32_t pos = impl.length;
@@ -1240,9 +1263,32 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
                            stream);
     }
     kernels::Embed(w.token_embd.device, w.token_embd.type, impl.d_tokens,
-                   i0.hidden + i * hidden, 1, hidden, stream);
+                   i0.hidden + static_cast<std::size_t>(off_of[i]) * hidden,
+                   rows_of[i], hidden, stream);
   }
-  kernels::RmsNormPlain(i0.hidden, i0.hidden, count, hidden, c.rms_eps, stream);
+  kernels::RmsNormPlain(i0.hidden, i0.hidden, total, hidden, c.rms_eps, stream);
+  // Verify-mode tap fan-out: the layer's joint residual rows split back to each session's own sink.
+  TapSink joint_tap;
+  if (verify != nullptr) {
+    for (std::size_t i = 0; i < items.size(); ++i)
+      if (verify->taps[i] != nullptr) {
+        joint_tap.layers = verify->taps[i]->layers;
+        break;
+      }
+    joint_tap.fn = [&](std::uint32_t il, const float* d_rows, std::uint32_t, std::uint32_t) {
+      for (std::size_t i = 0; i < items.size(); ++i) {
+        TapSink* sink = verify->taps[i];
+        if (sink == nullptr || !sink->fn)
+          continue;
+        for (const std::uint32_t layer : sink->layers)
+          if (layer == il) {
+            sink->fn(il, d_rows + static_cast<std::size_t>(off_of[i]) * hidden,
+                     rows_of[i], items[i].session->impl_->length);
+            break;
+          }
+      }
+    };
+  }
   mb::MixedBlk blks[mb::kMaxMixedBlks];
   const float score_scale = 1.0F / std::sqrt(static_cast<float>(d));
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
@@ -1250,48 +1296,49 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
     const bool swa = c.LayerIsSwa(il);
     const std::uint32_t window = swa ? c.sliding_window : 0;
     kernels::RmsNorm(i0.hidden, static_cast<const float*>(l.attn_norm.device),
-                     i0.normed, count, hidden, c.rms_eps, stream);
+                     i0.normed, total, hidden, c.rms_eps, stream);
     gemm(l.wq, i0.normed, i0.qbuf, qdim, hidden);
     gemm(l.wk, i0.normed, i0.kbuf, kvdim, hidden);
     gemm(l.wv, i0.normed, i0.vbuf, kvdim, hidden);
     kernels::RmsNorm(i0.qbuf, static_cast<const float*>(l.attn_q_norm.device),
-                     i0.qbuf, count * c.num_heads, d, c.rms_eps, stream);
+                     i0.qbuf, total * c.num_heads, d, c.rms_eps, stream);
     kernels::RmsNorm(i0.kbuf, static_cast<const float*>(l.attn_k_norm.device),
-                     i0.kbuf, count * c.num_kv_heads, d, c.rms_eps, stream);
+                     i0.kbuf, total * c.num_kv_heads, d, c.rms_eps, stream);
     for (std::size_t i = 0; i < items.size(); ++i) {
       auto& impl = *items[i].session->impl_;
-      float* qrow = i0.qbuf + i * qdim;
-      float* krow = i0.kbuf + i * kvdim;
-      float* vrow = i0.vbuf + i * kvdim;
+      const std::uint32_t rows = rows_of[i];
+      float* qrow = i0.qbuf + static_cast<std::size_t>(off_of[i]) * qdim;
+      float* krow = i0.kbuf + static_cast<std::size_t>(off_of[i]) * kvdim;
+      float* vrow = i0.vbuf + static_cast<std::size_t>(off_of[i]) * kvdim;
       if (swa) {
-        kernels::Rope(qrow, 1, c.num_heads, d, impl.length, c.rope_theta_swa,
+        kernels::Rope(qrow, rows, c.num_heads, d, impl.length, c.rope_theta_swa,
                       stream);
-        kernels::Rope(krow, 1, c.num_kv_heads, d, impl.length,
+        kernels::Rope(krow, rows, c.num_kv_heads, d, impl.length,
                       c.rope_theta_swa, stream);
       }
       if (use_blocked) {
         (void)blocked::QuantizeKvRows(krow, kvdim, d, impl.buffers.kv_bk[il],
-                                      kvdim, c.num_kv_heads, d, 1,
+                                      kvdim, c.num_kv_heads, d, rows,
                                       blocked::KvCodec::kQ8, 127.0F, 34,
                                       impl.d_pos, stream);
         (void)blocked::QuantizeKvRows(vrow, kvdim, d, impl.buffers.kv_bv[il],
-                                      kvdim, c.num_kv_heads, d, 1,
+                                      kvdim, c.num_kv_heads, d, rows,
                                       blocked::KvCodec::kQ8, 127.0F, 34,
                                       impl.d_pos, stream);
       } else {
-        kernels::StoreKvF16(krow, impl.buffers.kv_k[il], 1, kvdim, impl.length,
-                            stream);
-        kernels::StoreKvF16(vrow, impl.buffers.kv_v[il], 1, kvdim, impl.length,
-                            stream);
+        kernels::StoreKvF16(krow, impl.buffers.kv_k[il], rows, kvdim,
+                            impl.length, stream);
+        kernels::StoreKvF16(vrow, impl.buffers.kv_v[il], rows, kvdim,
+                            impl.length, stream);
       }
     }
     for (std::size_t i = 0; i < items.size(); ++i) {
       Session* s = items[i].session;
       auto& impl = *s->impl_;
       mb::MixedBlk& b = blks[i];
-      b.q = i0.qbuf + i * qdim;
+      b.q = i0.qbuf + static_cast<std::size_t>(off_of[i]) * qdim;
       b.gate = nullptr;
-      b.out = i0.attn_out + i * qdim;
+      b.out = i0.attn_out + static_cast<std::size_t>(off_of[i]) * qdim;
       b.head_dim = d;
       b.heads = c.num_heads;
       b.kv_heads = c.num_kv_heads;
@@ -1311,9 +1358,9 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
         b.k_codec = mb::MixedKvCodec::kF16;
         b.v_codec = mb::MixedKvCodec::kF16;
         b.window = window;
-        b.kv_len = impl.length + 1;
+        b.kv_len = impl.length + rows_of[i];
         b.q_pos_base = impl.length;
-        b.n_rows = 1;
+        b.n_rows = rows_of[i];
       } else {
         const std::uint8_t* k2 = nullptr;
         const std::uint8_t* v2 = nullptr;
@@ -1326,37 +1373,58 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
         b.k_codec = mb::MixedKvCodec::kQ8;
         b.v_codec = mb::MixedKvCodec::kQ8;
         b.window = 0;
-        b.kv_len = rebased + 1;
+        b.kv_len = rebased + rows_of[i];
         b.q_pos_base = rebased;
-        b.n_rows = 1;
+        b.n_rows = rows_of[i];
       }
     }
     if (!mb::LaunchMixedBatchAttention(blks, items.size(), model->mixed_scratch_,
                                        model->mixed_scratch_bytes_, stream)) {
       // The unified launcher refused: each session's own attention core runs
-      // on its row (the K/V are already stored).
+      // on its rows (the K/V are already stored).
       for (std::size_t i = 0; i < items.size(); ++i) {
         auto& impl = *items[i].session->impl_;
-        (void)hipMemcpyAsync(impl.qbuf, i0.qbuf + i * qdim,
-                             qdim * sizeof(float), hipMemcpyDeviceToDevice,
-                             stream);
-        ForwardLayerAttn(*items[i].session, il, 1, impl.length, stream,
+        (void)hipMemcpyAsync(impl.qbuf, i0.qbuf + static_cast<std::size_t>(off_of[i]) * qdim,
+                             static_cast<std::size_t>(rows_of[i]) * qdim * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream);
+        ForwardLayerAttn(*items[i].session, il, rows_of[i], impl.length, stream,
                          /*try_unified=*/false);
-        (void)hipMemcpyAsync(i0.attn_out + i * qdim, impl.attn_out,
-                             qdim * sizeof(float), hipMemcpyDeviceToDevice,
-                             stream);
+        (void)hipMemcpyAsync(i0.attn_out + static_cast<std::size_t>(off_of[i]) * qdim, impl.attn_out,
+                             static_cast<std::size_t>(rows_of[i]) * qdim * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream);
       }
     }
-    ForwardLayerPost(*items[0].session, il, count, i0.length, stream, nullptr);
+    ForwardLayerPost(*items[0].session, il, total, i0.length, stream,
+                     verify != nullptr ? &joint_tap : nullptr);
   }
   kernels::RmsNorm(i0.hidden, static_cast<const float*>(w.output_norm.device),
-                   i0.normed, count, hidden, c.rms_eps, stream);
+                   i0.normed, total, hidden, c.rms_eps, stream);
   float* rows_out = i0.verify_logits;
   gemm(w.output, i0.normed, rows_out, c.vocab_size, hidden);
-  const std::size_t total = static_cast<std::size_t>(count) * c.vocab_size;
+  const std::size_t all = static_cast<std::size_t>(total) * c.vocab_size;
   if (c.logit_scale != 1.0F)
-    kernels::ScaleInplace(rows_out, c.logit_scale, total, stream);
-  kernels::SoftCap(rows_out, c.final_logit_softcapping, total, stream);
+    kernels::ScaleInplace(rows_out, c.logit_scale, all, stream);
+  kernels::SoftCap(rows_out, c.final_logit_softcapping, all, stream);
+  if (verify != nullptr) {
+    core::compute::gemm::Argmax(i0.verify_logits, i0.argmax_scratch, i0.verify_out, total, c.vocab_size, 0);
+    std::vector<std::int32_t> best(total, -1);
+    (void)hipMemcpy(best.data(), i0.verify_out, total * sizeof(std::int32_t), hipMemcpyDeviceToHost);
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& impl = *items[i].session->impl_;
+      verify->vbest[i]->assign(best.begin() + off_of[i], best.begin() + off_of[i] + rows_of[i]);
+      const float* first_row = rows_out + static_cast<std::size_t>(off_of[i]) * c.vocab_size;
+      if (i != 0)
+        (void)hipMemcpyAsync(impl.verify_logits, first_row,
+                             static_cast<std::size_t>(rows_of[i]) * c.vocab_size * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream);
+      (void)hipMemcpyAsync(impl.logits, first_row + static_cast<std::size_t>(rows_of[i] - 1) * c.vocab_size,
+                           static_cast<std::size_t>(c.vocab_size) * sizeof(float), hipMemcpyDeviceToDevice, stream);
+      (void)hipMemcpyAsync(impl.host_logits.data(), impl.logits, impl.host_logits.size() * sizeof(float),
+                           hipMemcpyDeviceToHost, stream);
+    }
+    (void)hipStreamSynchronize(stream);
+    return true;
+  }
   for (std::size_t i = 0; i < items.size(); ++i) {
     auto& impl = *items[i].session->impl_;
     (void)hipMemcpyAsync(impl.logits, rows_out + i * c.vocab_size,
@@ -1829,34 +1897,46 @@ bool Session::SpeculativeRound(speculative::IDraftBackend& draft,
 bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
                               std::uint32_t n_draft, std::vector<std::int32_t>* out, std::string* error_msg,
                               std::uint32_t max_emit) {
+  if (out == nullptr) {
+    if (error_msg != nullptr && error_msg->empty()) *error_msg = "glimmer SpeculativeStep needs an output";
+    return false;
+  }
+  SpecRound round;
+  if (!SpecBegin(draft, committed, n_draft, max_emit, &round, error_msg)) return false;
+  if (!round.done) {
+    if (!Verify(round.vtoks, round.length, round.vbest, error_msg, &round.sink)) return false;
+    if (!SpecFinish(round, error_msg)) return false;
+  }
+  *out = std::move(round.out);
+  return true;
+}
+
+bool Session::SpecBegin(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
+                        std::uint32_t n_draft, std::uint32_t max_emit, SpecRound* round, std::string* error_msg) {
   const auto fail = [&](const std::string& m) {
     if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
     return false;
   };
-  if (out == nullptr) return fail("glimmer SpeculativeStep needs an output");
+  if (round == nullptr) return fail("glimmer SpecBegin needs a round");
+  *round = SpecRound{};
   if (committed.empty() || impl_->length == 0) return fail("speculative step needs a prompt and a pending anchor");
   if (committed.size() != static_cast<std::size_t>(impl_->length) + 1)
     return fail("speculative prefix desync (needs Length() + 1: forwarded tokens plus the pending anchor)");
   auto* dflash = dynamic_cast<GlimmerDflashDraftBackend*>(&draft);
   if (dflash == nullptr) return fail("glimmer SpeculativeStep needs the glimmer-dflash backend");
   const auto tap_span = dflash->TargetHiddenLayerIds();
-  const std::vector<std::uint32_t> taps(tap_span.begin(), tap_span.end());
+  round->taps.assign(tap_span.begin(), tap_span.end());
+  const auto& taps = round->taps;
   if (taps.empty() || impl_->tap_layers_ != taps) return fail("draft tap mismatch (call EnableDraftTaps first)");
-  const std::uint32_t hidden = model_->weights_->config.hidden_size;
-  const std::uint32_t feat_width = static_cast<std::uint32_t>(taps.size()) * hidden;
+  round->draft = &draft;
+  round->hidden = model_->weights_->config.hidden_size;
+  round->feat_width = static_cast<std::uint32_t>(taps.size()) * round->hidden;
   const std::uint32_t L = impl_->length;  // forwarded tokens; the pending anchor sits at position L
-  const std::int32_t pending = committed.back();
+  round->length = L;
+  round->pending = committed.back();
+  const std::int32_t pending = round->pending;
+  const std::uint32_t feat_width = round->feat_width;
   if (L + 1 > impl_->capacity) return fail("glimmer context exhausted");
-  const auto append_to_draft = [&](std::span<const std::int32_t> toks, std::span<const float> feats,
-                                   std::uint32_t position) {
-    std::vector<tokenization::TokenId> ids(toks.begin(), toks.end());
-    speculative::DraftTargetContext ctx;
-    ctx.prompt_tokens = ids;
-    ctx.prompt_hidden_states = feats;
-    ctx.hidden_size = feat_width;
-    ctx.first_token = ids[0];
-    return dflash->AppendTargetContext(ctx, position);
-  };
   // Plain step: forward the anchor, emit the target's next token (the new pending anchor), keep the draft in lockstep.
   const auto plain_step = [&](std::string* err) -> bool {
     impl_->last_round_logprobs.clear();
@@ -1864,15 +1944,22 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
     if (dflash->primed()) {
       std::vector<float> anchor_feats(feat_width);
       if (!CopyTappedRow(anchor_feats, err)) return false;
-      if (!append_to_draft({&pending, 1}, anchor_feats, L)) return fail("glimmer draft append failed");
+      std::vector<tokenization::TokenId> ids{static_cast<tokenization::TokenId>(pending)};
+      speculative::DraftTargetContext ctx;
+      ctx.prompt_tokens = ids;
+      ctx.prompt_hidden_states = anchor_feats;
+      ctx.hidden_size = feat_width;
+      ctx.first_token = ids[0];
+      if (!dflash->AppendTargetContext(ctx, L)) return fail("glimmer draft append failed");
       std::vector<tokenization::TokenId> none;
       dflash->AcceptFeedback(none, static_cast<tokenization::TokenId>(pending));
     }
-    out->assign(1, SampleGreedy());
+    round->out.assign(1, SampleGreedy());
+    round->done = true;
     if (impl_->round_logprobs) {
       if (hipStreamSynchronize(0) != hipSuccess) return false;
       if (auto v = sampling::CollectLogprobs(
-              impl_->host_logits, out->front(), impl_->round_logprobs))
+              impl_->host_logits, round->out.front(), impl_->round_logprobs))
         impl_->last_round_logprobs.push_back(std::move(*v));
     }
     return true;
@@ -1884,37 +1971,47 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   advisory.reserve(committed.size());
   for (const std::int32_t t : committed) advisory.push_back(static_cast<tokenization::TokenId>(t));
   impl_->synced_.clear();  // the verify below performs KV surgery past L
-  const bool prof = std::getenv("GLIMMER_SPEC_PROF") != nullptr;
-  const auto tp0 = std::chrono::steady_clock::now();
   auto proposal = dflash->ProposeFromPending(advisory, k);
-  const auto tp1 = std::chrono::steady_clock::now();
   if (proposal.tokens.empty()) return plain_step(error_msg);
   k = std::min(static_cast<std::uint32_t>(proposal.tokens.size()), kMaxVerify - 1);
+  round->k = k;
+  round->proposal.assign(proposal.tokens.begin(), proposal.tokens.begin() + k);
   // Verify [anchor, d_1..d_k]; a one-shot tap captures every verify row of every tapped layer (host [taps][k+1][hidden]).
-  const std::uint32_t rows = k + 1;
-  std::vector<std::vector<float>> tap_rows(taps.size());
-  TapSink sink;
-  sink.layers = taps;
-  sink.fn = [&](std::uint32_t il, const float* d_rows, std::uint32_t n, std::uint32_t start) {
+  round->tap_rows.assign(taps.size(), {});
+  round->sink.layers = taps;
+  round->sink.fn = [r = round](std::uint32_t il, const float* d_rows, std::uint32_t n, std::uint32_t start) {
     (void)start;
-    for (std::size_t s = 0; s < taps.size(); ++s) {
-      if (taps[s] == il) {
-        tap_rows[s].assign(static_cast<std::size_t>(n) * hidden, 0.0F);
-        (void)hipMemcpy(tap_rows[s].data(), d_rows, static_cast<std::size_t>(n) * hidden * sizeof(float),
+    for (std::size_t s = 0; s < r->taps.size(); ++s) {
+      if (r->taps[s] == il) {
+        r->tap_rows[s].assign(static_cast<std::size_t>(n) * r->hidden, 0.0F);
+        (void)hipMemcpy(r->tap_rows[s].data(), d_rows, static_cast<std::size_t>(n) * r->hidden * sizeof(float),
                         hipMemcpyDeviceToHost);
       }
     }
   };
-  std::vector<std::int32_t> vtoks;
-  vtoks.reserve(rows);
-  vtoks.push_back(pending);
-  for (std::uint32_t i = 0; i < k; ++i) vtoks.push_back(static_cast<std::int32_t>(proposal.tokens[i]));
-  std::vector<std::int32_t> vbest;
-  if (!Verify(vtoks, L, vbest, error_msg, &sink)) return false;
-  const auto tp2 = std::chrono::steady_clock::now();
+  round->vtoks.reserve(k + 1);
+  round->vtoks.push_back(pending);
+  for (std::uint32_t i = 0; i < k; ++i) round->vtoks.push_back(round->proposal[i]);
+  return true;
+}
+
+bool Session::SpecFinish(SpecRound& round, std::string* error_msg) {
+  const auto fail = [&](const std::string& m) {
+    if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
+    return false;
+  };
+  auto* dflash = dynamic_cast<GlimmerDflashDraftBackend*>(round.draft);
+  if (dflash == nullptr) return fail("glimmer SpecFinish needs the glimmer-dflash backend");
+  const std::uint32_t k = round.k;
+  const std::uint32_t L = round.length;
+  const std::uint32_t hidden = round.hidden;
+  const std::uint32_t feat_width = round.feat_width;
+  const auto& taps = round.taps;
+  const auto& vbest = round.vbest;
+  if (vbest.size() != static_cast<std::size_t>(k) + 1) return fail("glimmer speculative verify rows missing");
   // Row j of the verify batch predicts position L + j + 1: draft d_{j+1} is accepted while it equals row j's argmax.
   std::uint32_t accepted = 0;
-  while (accepted < k && static_cast<std::int32_t>(proposal.tokens[accepted]) == vbest[accepted]) ++accepted;
+  while (accepted < k && round.proposal[accepted] == vbest[accepted]) ++accepted;
   const std::int32_t bonus = vbest[accepted];
   impl_->last_round_logprobs.clear();
   if (impl_->round_logprobs) {
@@ -1928,7 +2025,7 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
         const std::span<const float> row(
             rows.data() + static_cast<std::size_t>(i) * vocab, vocab);
         if (auto v = sampling::CollectLogprobs(
-                row, proposal.tokens[i], impl_->round_logprobs))
+                row, round.proposal[i], impl_->round_logprobs))
           impl_->last_round_logprobs.push_back(std::move(*v));
       }
       const std::span<const float> brow(
@@ -1938,9 +2035,9 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
         impl_->last_round_logprobs.push_back(std::move(*v));
     }
   }
-  out->clear();
-  for (std::uint32_t i = 0; i < accepted; ++i) out->push_back(static_cast<std::int32_t>(proposal.tokens[i]));
-  out->push_back(bonus);
+  round.out.clear();
+  for (std::uint32_t i = 0; i < accepted; ++i) round.out.push_back(round.proposal[i]);
+  round.out.push_back(bonus);
   // Target commit: the KV rows of the anchor and the accepted drafts are valid; the bonus stays pending. Point the logits
   // at the bonus row so the session is consistent for a plain continuation.
   impl_->length = L + accepted + 1;
@@ -1954,26 +2051,25 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
     (void)hipStreamSynchronize(0);
   }
   // Draft commit: the anchor and the accepted drafts with their true verify-row features, starting at the block start L.
-  std::vector<std::int32_t> commit_toks;
+  std::vector<tokenization::TokenId> commit_toks;
   commit_toks.reserve(accepted + 1);
-  commit_toks.push_back(pending);
-  for (std::uint32_t i = 0; i < accepted; ++i) commit_toks.push_back(static_cast<std::int32_t>(proposal.tokens[i]));
+  commit_toks.push_back(static_cast<tokenization::TokenId>(round.pending));
+  for (std::uint32_t i = 0; i < accepted; ++i) commit_toks.push_back(static_cast<tokenization::TokenId>(round.proposal[i]));
   std::vector<float> commit_feats;
   commit_feats.reserve(static_cast<std::size_t>(accepted + 1) * feat_width);
   for (std::uint32_t j = 0; j <= accepted; ++j)
     for (std::size_t s = 0; s < taps.size(); ++s) {
-      const float* row = tap_rows[s].data() + static_cast<std::size_t>(j) * hidden;
+      const float* row = round.tap_rows[s].data() + static_cast<std::size_t>(j) * hidden;
       commit_feats.insert(commit_feats.end(), row, row + hidden);
     }
-  if (!append_to_draft(commit_toks, commit_feats, L)) return fail("glimmer draft append failed");
-  std::vector<tokenization::TokenId> matched(proposal.tokens.begin(), proposal.tokens.begin() + accepted);
+  speculative::DraftTargetContext ctx;
+  ctx.prompt_tokens = commit_toks;
+  ctx.prompt_hidden_states = commit_feats;
+  ctx.hidden_size = feat_width;
+  ctx.first_token = commit_toks[0];
+  if (!dflash->AppendTargetContext(ctx, L)) return fail("glimmer draft append failed");
+  std::vector<tokenization::TokenId> matched(round.proposal.begin(), round.proposal.begin() + accepted);
   dflash->AcceptFeedback(matched, static_cast<tokenization::TokenId>(bonus));
-  if (prof) {
-    const auto tp3 = std::chrono::steady_clock::now();
-    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    std::fprintf(stderr, "[spec] k=%u accepted=%u propose=%.1f ms verify=%.1f ms commit=%.1f ms\n", k, accepted,
-                 ms(tp0, tp1), ms(tp1, tp2), ms(tp2, tp3));
-  }
   return true;
 }
 

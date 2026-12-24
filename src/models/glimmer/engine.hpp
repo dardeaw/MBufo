@@ -215,6 +215,36 @@ class Session final {
   [[nodiscard]] bool SpeculativeStep(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
                                      std::uint32_t n_draft, std::vector<std::int32_t>* out,
                                      std::string* error_msg = nullptr, std::uint32_t max_emit = 32);
+  /// One speculative round split into phases so several sessions can verify in ONE weight pass: SpecBegin (propose; a
+  /// plain-step fallback finishes the round right there, `done`), a verify (Verify, or VerifyJoint across sessions) that fills
+  /// `vbest`, then SpecFinish (accept, commit target and draft). SpeculativeStep is exactly Begin + Verify + Finish.
+  /// The round must stay at a stable address between Begin and Finish (its tap sink points into it).
+  struct SpecRound {
+    speculative::IDraftBackend* draft{nullptr};
+    std::vector<std::uint32_t> taps;
+    std::uint32_t hidden{0};
+    std::uint32_t feat_width{0};
+    std::uint32_t length{0};  ///< forwarded tokens L; the pending anchor sits at position L
+    std::uint32_t k{0};
+    std::int32_t pending{0};
+    bool done{false};  ///< the plain step already produced `out`
+    std::vector<std::int32_t> proposal;
+    std::vector<std::int32_t> vtoks;
+    std::vector<std::int32_t> vbest;
+    std::vector<std::vector<float>> tap_rows;
+    TapSink sink;
+    std::vector<std::int32_t> out;
+  };
+  [[nodiscard]] bool SpecBegin(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
+                               std::uint32_t n_draft, std::uint32_t max_emit, SpecRound* round,
+                               std::string* error_msg = nullptr);
+  [[nodiscard]] bool SpecFinish(SpecRound& round, std::string* error_msg = nullptr);
+  /// Verifies several sessions' [anchor, drafts...] rows (total <= 32) through one joint pass: QKV, FFN and the output head
+  /// GEMMs read the weights once for all rows; RoPE, KV writes and attention stay per session. `taps[i]` receives session
+  /// i's rows of the tapped layers, `vbest[i]` its per-row argmax. Returns false (nothing applied) when the joint pass
+  /// does not apply; callers then Verify each session alone.
+  [[nodiscard]] static bool VerifyJoint(std::span<BatchItem> items, std::span<TapSink* const> taps,
+                                        std::span<std::vector<std::int32_t>* const> vbest);
   /// Enables tapped-layer last-row staging for draft feature capture
   /// (allocates [layers][hidden] device staging; every forward refreshes
   /// the tapped rows). `layers` are zero-based tapped layer outputs and
@@ -254,6 +284,11 @@ class Session final {
   /// weights are read once); RoPE, the KV write and attention stay
   /// per-session. False with nothing mutated when the batch is not eligible.
   [[nodiscard]] static bool DecodeBatchJoint(std::span<BatchItem> items);
+  struct JointVerify {
+    std::span<TapSink* const> taps;
+    std::span<std::vector<std::int32_t>* const> vbest;
+  };
+  [[nodiscard]] static bool JointForward(std::span<BatchItem> items, const JointVerify* verify);
   [[nodiscard]] static bool DecodeBatchImpl(std::span<BatchItem> items,
                                             bool exact,
                                             std::string* error_msg);
