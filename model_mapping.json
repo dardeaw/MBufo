@@ -2642,11 +2642,11 @@
    "quant_formats": {
     "dense_attention": [
      "BF16 (safetensors on disk)",
-     "q8_bfp16 (NPU load-time quant, default)",
-     "q4_q4nx (MBUFO_MOSS_QUANT=q4)"
+     "q4_q4nx (NPU load-time quant, default)",
+     "q8_bfp16 (MBUFO_MOSS_QUANT=q8)"
     ],
     "routed_experts": [],
-    "recommended": "q8_bfp16"
+    "recommended": "q4_q4nx"
    },
    "supported_backends": [
     "npu"
@@ -2656,7 +2656,7 @@
     "runtime": "npu_quant_models (MossNpuBackend)",
     "kernel_dir_quant": "quant_gemm",
     "status": "runtime_verified",
-    "note": "Default kQ8Bfp16; MBUFO_MOSS_QUANT=q4 switches TE+DiT to kQ4Q4nx. 42-layer DiT + Qwen3.5 TE + FLUX.2 VAE (32ch). See src/cli/serve/npu_image_backend.cpp MossNpuBackend::Create()."
+    "note": "Default kQ4Q4nx; MBUFO_MOSS_QUANT=q8 switches TE+DiT to kQ8Bfp16. 42-layer DiT + Qwen3.5 TE + FLUX.2 VAE (32ch). See src/cli/serve/npu_image_backend.cpp MossNpuBackend::Create()."
    },
    "http_routes": [
     "POST /v1/images/generations",
@@ -2672,7 +2672,7 @@
     "q8",
     "q4"
    ],
-   "recommended_npu_quant": "q8",
+   "recommended_npu_quant": "q4",
    "speculative": []
   }
  ]

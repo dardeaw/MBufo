@@ -6,8 +6,8 @@ states), a 2-block text projection, a 42-layer joint diffusion transformer
 (dim 3072, latent 128, 4-axis RoPE) with CFG 3.0 and the reference
 negative-branch layer-22 skip, and the FLUX.2-shaped
 `AutoencoderKLFlux2` VAE. No Python/sidecar is involved: every GEMM runs
-on the NPU quant engine (`kQ8Bfp16` default, `kQ4Q4nx` via
-`MBUFO_MOSS_QUANT=q4`), host FP32 norms/activations/softmax/RoPE.
+on the NPU quant engine (`kQ4Q4nx` default, `kQ8Bfp16` via
+`MBUFO_MOSS_QUANT=q8`), host FP32 norms/activations/softmax/RoPE.
 
 Downloads are about 27 GB (`text_encoder/` ~16 GB, `transformer/` ~9.5 GB,
 `vae/` ~0.25 GB):
@@ -25,11 +25,11 @@ Generate synchronously (OpenAI Images format):
 curl --fail-with-body http://127.0.0.1:8080/v1/images/generations \
   -H 'Content-Type: application/json' \
   -d '{"model":"MOSS-Image-SFT","prompt":"a red fox in a snowy forest at dawn",
-       "size":"1024x1024","steps":50,"seed":42}' > response.json
+       "size":"1024x1024","steps":12,"seed":42}' > response.json
 jq -r '.data[0].b64_json' response.json | base64 --decode > output.png
 ```
 
-Or queue a job and poll (recommended for 1024²/50 steps):
+Or queue a job and poll (recommended for 1024²):
 
 ```sh
 curl --fail-with-body http://127.0.0.1:8080/v1/images/jobs \
@@ -45,7 +45,7 @@ curl --fail-with-body -X DELETE http://127.0.0.1:8080/v1/images/jobs/img_xxx
 | Setting | Behavior |
 | --- | --- |
 | `size` | Must be a multiple of 16 per side; default 1024². |
-| `steps` | Default 50 (reference default); range 2–100 via `steps`/`num_inference_steps`. |
+| `steps` | Default 12 (the reference pipeline uses 50); range 2–100 via `steps`/`num_inference_steps`. |
 | `seed` | Seeded replay within the same build/quant mode. |
 | `model` | Must match `--served-model-name` (family-name matching like the sync API). |
 

@@ -10,13 +10,14 @@
 #include <random>
 #include <stdexcept>
 
+#include "src/core/compute/npu/flux_dit_npu.hpp"
+#include "src/core/compute/npu/moss_dit_npu.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 #include "src/core/compute/npu/npu_vae_decoder.hpp"
 #include "src/core/compute/npu/qwen3_te_decode.hpp"
-#include "src/core/compute/npu/flux_dit_npu.hpp"
-#include "src/core/compute/npu/moss_dit_npu.hpp"
 #include "src/core/compute/npu/zimage_dit_npu.hpp"
+#include "src/core/platform/os_info.hpp"
 #include "src/models/qwen3_asr/tokenizer.hpp"
 
 namespace mbufo::server {
@@ -328,9 +329,9 @@ class MossNpuBackend final : public ImageBackend {
     if (b->engine_ == nullptr) return nullptr;
     const std::string d = dir.string();
     const char* mode_env = std::getenv("MBUFO_MOSS_QUANT");
-    b->mode_ = (mode_env != nullptr && std::string(mode_env) == "q4")
-                   ? NpuQuantMode::kQ4Q4nx
-                   : NpuQuantMode::kQ8Bfp16;
+    b->mode_ = (mode_env != nullptr && std::string(mode_env) == "q8")
+                   ? NpuQuantMode::kQ8Bfp16
+                   : NpuQuantMode::kQ4Q4nx;
     if (!models::qwen3_asr::Tokenizer::Load(dir / "tokenizer", &b->tok_, err)) return nullptr;
     TeDecodeConfig tc;
     tc.layers_prefix = "language_model.layers";
@@ -361,7 +362,6 @@ class MossNpuBackend final : public ImageBackend {
     tc.rotary_factor = 0.25F;
     tc.attn_output_gate = true;
     tc.rms_zero_centered = true;
-    tc.cache_weights = true;
     if (!b->te_.Open(d + "/text_encoder", b->engine_.get(), b->mode_, tc, err)) return nullptr;
     if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
     if (!b->dit_.Open(d + "/transformer", b->engine_.get(), b->mode_, {}, err)) return nullptr;
@@ -414,10 +414,43 @@ class MossNpuBackend final : public ImageBackend {
       if (!te_.Encode(erows, ids.size(), cond, nullptr, &err)) Fail("text encoder", err);
       return ids.size();
     };
-    std::vector<float> cond;
-    const std::size_t n_cond = encode(req.prompt, &cond);
-    std::vector<float> neg_cond;
-    const std::size_t n_neg = encode("", &neg_cond);
+    // The 8B text encoder is larger than the DiT and idle while denoising.
+    // Hold its packed weights while encoding if they fit, and keep them for
+    // the next prompt only if that leaves the DiT and the host enough memory.
+    constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
+    const bool q4 = mode_ == NpuQuantMode::kQ4Q4nx;
+    const std::uint64_t te_bytes = (q4 ? 5U : 9U) * kGiB;
+    const std::uint64_t dit_bytes = dit_packed_ ? 0U : (q4 ? 3U : 5U) * kGiB;
+    const auto fits = [](std::uint64_t bytes) {
+      const auto mem = platform::QueryHostMemory();
+      return !mem.has_value() || mem->available_bytes >= bytes;
+    };
+    const bool encodes =
+        neg_cond_.empty() || cond_.empty() || cond_prompt_ != req.prompt;
+    if (encodes && !te_cached_) {
+      te_cached_ = fits(te_bytes + 2U * kGiB);
+      te_.SetCacheWeights(te_cached_);
+    }
+    // The negative branch always encodes the empty prompt, and repeated
+    // prompts (seed / size sweeps) reuse the last encoding.
+    if (neg_cond_.empty()) {
+      std::vector<float> c;
+      n_neg_ = encode("", &c);
+      neg_cond_ = std::move(c);
+    }
+    if (cond_.empty() || cond_prompt_ != req.prompt) {
+      std::vector<float> c;
+      const std::size_t n = encode(req.prompt, &c);
+      cond_ = std::move(c);
+      cond_prompt_ = req.prompt;
+      n_cond_ = n;
+    }
+    if (te_cached_ && !fits(dit_bytes + 4U * kGiB)) {
+      te_.SetCacheWeights(false);
+      te_cached_ = false;
+    }
+    const std::vector<float>&cond = cond_, &neg_cond = neg_cond_;
+    const std::size_t n_cond = n_cond_, n_neg = n_neg_;
     dump("cond", cond);
     const std::size_t Ht = std::size_t(req.height) / 16, Wt = std::size_t(req.width) / 16, Si = Ht * Wt;
     std::vector<float> txt_pos, txt_neg;
@@ -463,8 +496,19 @@ class MossNpuBackend final : public ImageBackend {
       const float dt = float(sig[std::size_t(i)] - sig[std::size_t(i) + 1]);
       // timestep fed to the DiT is sigma*1000 (scheduler timesteps), below.
       std::vector<float> vpos, vneg;
-      step_once(txt_pos, n_cond, t, dt, {}, &vpos);
-      step_once(txt_neg, n_neg, t, dt, uncond_skip, &vneg);
+      // The branches are independent. Alternating their order keeps the
+      // attention kernel, patched per sequence length, across step borders.
+      const auto pos = [&] { step_once(txt_pos, n_cond, t, dt, {}, &vpos); };
+      const auto neg = [&] {
+        step_once(txt_neg, n_neg, t, dt, uncond_skip, &vneg);
+      };
+      if (i % 2 == 0) {
+        pos();
+        neg();
+      } else {
+        neg();
+        pos();
+      }
       for (std::size_t k = 0; k < z.size(); ++k) {
         const float v = vneg[k] + guidance * (vpos[k] - vneg[k]);
         z[k] -= dt * v;
@@ -473,6 +517,8 @@ class MossNpuBackend final : public ImageBackend {
     res.metrics.denoise_ms = Ms(t0);
     if (std::getenv("NPU_DIT_PROF") != nullptr)
       dit::DitProfPrint("moss-denoise");
+    dit_.ReleaseScratch();
+    dit_packed_ = true;
     dump("zfinal", z);
     // --- BN denorm + 2x2 unpack -> VAE decode ([32, 2Ht, 2Wt])
     t0 = Clock::now();
@@ -536,6 +582,10 @@ class MossNpuBackend final : public ImageBackend {
   TeNpuDecoder te_;
   NpuShardReader te_rd_;
   dit::MossDitNpu dit_;
+  bool te_cached_ = false, dit_packed_ = false;
+  std::string cond_prompt_;
+  std::vector<float> cond_, neg_cond_;
+  std::size_t n_cond_ = 0, n_neg_ = 0;
   NpuVaeDecoder vae_;
   std::vector<float> bn_mean_, bn_std_;
   std::mutex mu_;

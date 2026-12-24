@@ -71,7 +71,7 @@
 | **SigLIP-SO400M-384** | Vision tower (1152-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 已驗證（每 100 張 `9.4 s` / `80.9 s`） |
 | **FLUX.2-klein-4B** | 4B DiT + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | 生圖 | ✅ **`23.59 s`** warm（CPU VAE 比 NPU 快 **1.89x**） |
 | **Z-Image-Turbo** | Single-Stream DiT 30L + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | 生圖 | ✅ **`34.99 s`** warm（CPU VAE 比 NPU 快 **1.97x**） |
-| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant, default), q4_q4nx (MBUFO_MOSS_QUANT=q4) | 生圖 | ✅ 已驗證（`1024²` 50s `2,845.6 s`，cos ≥ `0.9993`） |
+| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant, default), q8_bfp16 (MBUFO_MOSS_QUANT=q8) | 生圖 | ✅ 已驗證（`1024²` 50s `2,845.6 s`，cos ≥ `0.9993`） |
 
 > 說明：`qwen3-asr-1.7b`、`qwen3-tts-12hz-1.7b`、`flux2-klein-4b`、`z-image-turbo`、`whisper-v3-turbo` 在 `model_mapping.json` 中均為 **NPU-only**（`supported_backends: ["npu"]`）；舊版 GPU sidecar 已移除。
 

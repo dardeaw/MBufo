@@ -17,8 +17,10 @@ Known gaps:
   style gate used for FLUX/Z-Image has not been ported for MOSS). The
   layerwise checks above cover TE, TextProjection and all 42 DiT blocks
   at step 0; multi-step drift is bounded by the per-step velocity match.
-- Q4 quality is spot-checked visually only (512×512, 12 steps); no
-  numeric Q4 parity number yet.
+- Q4 (the default) is compared with Q8 visually only, on an animal scene and
+  a portrait with lettering (512×512, 12 steps, same seed): composition
+  differs, sharpness and detail are comparable. No numeric Q4 parity number
+  yet.
 - The tokenizer directory needs two derived files (`vocab.json`,
   `merges.txt`, `added_tokens_decoder` in `tokenizer_config.json`)
   exported from `tokenizer.json` because the shipped checkpoint omits

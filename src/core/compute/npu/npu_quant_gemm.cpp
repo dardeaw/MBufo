@@ -736,23 +736,27 @@ bool NpuQuantGemmEngine::EnsureStockBuffers(std::size_t dim, const bool* need,
   return true;
 }
 
+bool NpuQuantGemmEngine::AllocSliced(std::size_t bytes, std::size_t count,
+                                     std::unique_ptr<hrx::bo>* out,
+                                     std::string* error) {
+  auto arena = session_->AllocBo(bytes * count, error);
+  if (!arena)
+    return false;
+  for (std::size_t i = 0; i < count; ++i)
+    out[i] = std::make_unique<hrx::bo>(*arena, bytes, i * bytes);
+  io_arenas_.push_back(std::move(arena));
+  return true;
+}
+
 bool NpuQuantGemmEngine::EnsureWideBuffers(WideKernel& wk, std::string* error) {
   if (wk.has_bufs)
     return true;
   const std::size_t n_a = wk.dim == 1024u ? kMaxK1024Slices : kMaxK256Slices;
   const std::size_t n_c = wk.dim == 1024u ? kBatch1024 : kBatch256;
-  for (std::size_t i = 0; i < n_a; ++i) {
-    wk.a_bo[i] =
-        session_->AllocBo(wk.rows * wk.dim * sizeof(std::uint16_t), error);
-    if (!wk.a_bo[i])
-      return false;
-  }
-  for (std::size_t i = 0; i < n_c; ++i) {
-    wk.c_bo[i] =
-        session_->AllocBo(wk.rows * wk.dim * sizeof(std::uint16_t), error);
-    if (!wk.c_bo[i])
-      return false;
-  }
+  const std::size_t bytes = wk.rows * wk.dim * sizeof(std::uint16_t);
+  if (!AllocSliced(bytes, n_a, wk.a_bo.data(), error) ||
+      !AllocSliced(bytes, n_c, wk.c_bo.data(), error))
+    return false;
   wk.has_bufs = true;
   return true;
 }
@@ -1575,12 +1579,11 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   auto run_phase = [&](std::size_t dim, std::size_t rows,
                        const std::vector<const QuantWeightBlock*>& blks,
                        const char* kernel, const bool* need,
-                       std::size_t n_slices,
-                       std::unique_ptr<hrx::ext::bo>* a_bo0,
-                       std::unique_ptr<hrx::ext::bo>* a_bo1, std::size_t batch,
+                       std::size_t n_slices, std::unique_ptr<hrx::bo>* a_bo0,
+                       std::unique_ptr<hrx::bo>* a_bo1, std::size_t batch,
                        std::unique_ptr<hrx::ext::bo>* b_stage,
-                       std::unique_ptr<hrx::ext::bo>* c_bo0,
-                       std::unique_ptr<hrx::ext::bo>* c_bo1) -> bool {
+                       std::unique_ptr<hrx::bo>* c_bo0,
+                       std::unique_ptr<hrx::bo>* c_bo1) -> bool {
     if (blks.empty())
       return true;
     // First-use allocation. The stock A sets and both B stage sets are
@@ -1637,15 +1640,14 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         }
       }
     }
-    std::unique_ptr<hrx::ext::bo>* const a_set[2] = {
-        a_bo0, pipelined ? a_bo1 : a_bo0};
-    std::unique_ptr<hrx::ext::bo>* const c_set[2] = {
-        c_bo0, pipelined ? c_bo1 : c_bo0};
-
+    std::unique_ptr<hrx::bo>* const a_set[2] = {a_bo0,
+                                                pipelined ? a_bo1 : a_bo0};
+    std::unique_ptr<hrx::bo>* const c_set[2] = {c_bo0,
+                                                pipelined ? c_bo1 : c_bo0};
 
     auto prep = [&](const Unit& u) {
       const std::size_t m_valid = std::min<std::size_t>(rows, M - u.m0);
-      std::unique_ptr<hrx::ext::bo>* a_bo = a_set[u.chunk & 1u];
+      std::unique_ptr<hrx::bo>* a_bo = a_set[u.chunk & 1u];
       for (std::size_t ks = 0; ks < n_slices; ++ks) {
         if (!need[ks])
           continue;
@@ -1675,8 +1677,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     // Records (or, serially, runs) one unit's chain.
     auto submit = [&](std::size_t ui) -> bool {
       const Unit& u = units[ui];
-      std::unique_ptr<hrx::ext::bo>* a_bo = a_set[u.chunk & 1u];
-      std::unique_ptr<hrx::ext::bo>* c_bo = c_set[ui & 1u];
+      std::unique_ptr<hrx::bo>* a_bo = a_set[u.chunk & 1u];
+      std::unique_ptr<hrx::bo>* c_bo = c_set[ui & 1u];
       std::vector<std::pair<std::string, std::vector<const hrx::bo*>>> steps;
       steps.reserve(u.b_cnt);
       const bool x4 = std::strcmp(kernel, "q8_gemv4_1024x1024") == 0;
@@ -1755,7 +1757,7 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     // split is over rows: each thread owns whole rows of C.
     auto accumulate = [&](std::size_t ui) {
       const Unit& u = units[ui];
-      std::unique_ptr<hrx::ext::bo>* c_bo = c_set[ui & 1u];
+      std::unique_ptr<hrx::bo>* c_bo = c_set[ui & 1u];
       const std::size_t m_valid = std::min<std::size_t>(rows, M - u.m0);
       std::array<const std::uint16_t*, 48> c_src{};
       std::array<std::size_t, 48> n_valid{};

@@ -55,6 +55,12 @@ public:
                           const TeDecodeConfig& config = {},
                           std::string* error = nullptr);
 
+  /// Keeps packed weights across encodes, or frees them.
+  void SetCacheWeights(bool on) {
+    cfg_.cache_weights = on;
+    dec_.SetCacheWeights(on);
+  }
+
   /// Full-sequence encode: [T, hidden] final-normed conditioning rows.
   [[nodiscard]] bool Encode(std::span<const float> prompt_hidden, std::size_t T,
                             std::vector<float>* all_hidden,

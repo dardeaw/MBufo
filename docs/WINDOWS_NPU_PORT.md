@@ -714,7 +714,7 @@ explicit `-c <context>` (and `-j 1`) so per-session state fits
 | **Decision** | `d3-decide` (`d3-lite-npu` / `d3-nano-npu` / `d3-mini-npu`) | `npu_host_threads.hpp` (`PoolFor` 已在 `npu_d3.hpp` 啟用) | 待重測（對標 FLM） | 主幹 GEMM / Attention wide xclbin 加速 | 小形狀/短序列 `M=1` 評估 CPU Q8/Q4 vs NPU 延遲 |
 | **DiT + VAE** | `flux2-klein-4b` | `npu_vae_decoder` (`gn_cache_` + memcpy + `PoolFor`)、`npu_host_norm` 單次串流、`dit_npu_common` | **本機已驗** `512×512` 4-step warm **`61.17 s`**（`prompt 20.61` / `denoise 34.58` / `vae 5.98 s`） | TE prefill attn、DiT joint attn、**重測 `MBUFO_VAE_NPU=1`**（Conv GEMM） | GroupNorm/SiLU/Upsample/AdaLN/RoPE/Residual 留 CPU |
 | **DiT + VAE** | `z-image-turbo` | 同 `flux2-klein-4b` + `zimage_dit_npu.cpp` `PoolFor` | 待 `.55` 或拉取驗證 | 30L DiT wide GEMM、joint attn、重測 `MBUFO_VAE_NPU=1` | 同上 |
-| **DiT + VAE** | `moss-image-sft-npu` | 同 `flux2-klein-4b` + `moss_dit_npu.cpp` `PoolFor` | 需 >27 GiB RAM（`.55` 專用） | DiT wide GEMM、attn、重測 `MBUFO_VAE_NPU=1` | 同上 |
+| **DiT + VAE** | `moss-image-sft-npu` | 同 `flux2-klein-4b` + `moss_dit_npu.cpp` `PoolFor` | Q4 峰值約 12 GiB；22 GB RAM 的本機可跑，記憶體不足時編碼器自動改為串流 | DiT wide GEMM、attn、重測 `MBUFO_VAE_NPU=1` | 同上 |
 
 *(註：`qwen3.8-flash-next`、`qwen4-35b-a3b`、`qwen3.8-27b`、`gemma-4-*`、`qwen3.5-35b-a3b`、`qwen3.6-35b-a3b`、`gpt-oss-*`、`llama-3.1-8b`、`deepseek-v4-flash` 等 GGUF chat 模型與 `qwen-image-2.1` / `minimax-h3` 走 GPU HIP，不列入本 NPU/CPU 異構表。)*
 

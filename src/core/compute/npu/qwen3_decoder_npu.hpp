@@ -770,6 +770,14 @@ public:
     return blocked_kv_.active() ? blocked_kv_.format() : SnapshotKvFormat::kF32;
   }
 
+  /// Switches packed-weight retention for prefill-only use. Turning it off
+  /// frees the retained matrices; later prefills stream them again.
+  void SetCacheWeights(bool on) {
+    cfg_.cache_weights = on;
+    if (!on)
+      wcache_.clear();
+  }
+
   /// Prefill `T` hidden rows [T, hidden]; fills KV cache, sets pos=T,
   /// returns final-layer hidden of the last row.
   [[nodiscard]] bool Prefill(std::span<const float> hidden_rows, std::size_t T,

@@ -402,7 +402,7 @@ std::size_t ReadProcMemKiB(const char* file_path, std::string_view key) {
 /// True resident set of one pid from /proc/<pid>/status, 0 when the
 /// process is gone or unreadable. Sidecar rows segment the memory
 /// bar on this instead of their static peak-RSS spec estimate
-/// (moss-image-sft-npu claims 27.3 GiB but idles at ~1.4 GiB RSS;
+/// (an image sidecar claims its peak but idles at ~1.4 GiB RSS;
 /// the overstatement drove the System & KV residual negative and
 /// the segment vanished).
 std::size_t ProcessRssBytes(std::int32_t pid) {

@@ -282,6 +282,13 @@ private:
   bool ready_{false};
   NpuGemmStats stats_;
 
+  /// Allocations behind the sliced staging buffers; outlives the slices.
+  std::vector<std::unique_ptr<hrx::ext::bo>> io_arenas_;
+  /// Fills out[0..count) with equal slices of one allocation. A submission may
+  /// reference only a few buffer objects on Windows, and slices count as one.
+  bool AllocSliced(std::size_t bytes, std::size_t count,
+                   std::unique_ptr<hrx::bo>* out, std::string* error);
+
   /// Optional wide Q8 kernel: `rows` rows per dispatch instead of 64.
   struct WideKernel {
     const char* name;
@@ -292,11 +299,11 @@ private:
     bool lazy = false;       ///< buffers are allocated on first use (rarely-needed kernels)
     bool loaded{false};
     bool has_bufs{false};
-    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK256Slices> a_bo;
-    std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> c_bo;
+    std::array<std::unique_ptr<hrx::bo>, kMaxK256Slices> a_bo;
+    std::array<std::unique_ptr<hrx::bo>, kBatch256> c_bo;
     // Second buffer set for the pipelined Gemm, allocated on first use.
-    std::array<std::unique_ptr<hrx::ext::bo>, kMaxK256Slices> a_bo2;
-    std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> c_bo2;
+    std::array<std::unique_ptr<hrx::bo>, kMaxK256Slices> a_bo2;
+    std::array<std::unique_ptr<hrx::bo>, kBatch256> c_bo2;
   };
   // The 16-row "gemv" kernel (e33_gemv_q8.py) gives every core its own B tiles instead of broadcasting them, so a
   // block streams a quarter of the bytes per core: it is the kernel for M <= 16 (decode).
@@ -333,18 +340,18 @@ private:
   std::unique_ptr<NpuFlashAttention> flash_d64_;
   QuantWeightMatrix evict_w_;  ///< 256x256 weight for the eviction dispatch
 
-  std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo_1024_;
-  std::array<std::unique_ptr<hrx::ext::bo>, kMaxK256Slices> a_bo_256_;
+  std::array<std::unique_ptr<hrx::bo>, kMaxK1024Slices> a_bo_1024_;
+  std::array<std::unique_ptr<hrx::bo>, kMaxK256Slices> a_bo_256_;
 
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> b_q8_stage_1024_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> b_q4_stage_1024_;
-  std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo_1024_;
-  std::array<std::unique_ptr<hrx::ext::bo>, kMaxK1024Slices> a_bo2_1024_;
-  std::array<std::unique_ptr<hrx::ext::bo>, kBatch1024> c_bo2_1024_;
+  std::array<std::unique_ptr<hrx::bo>, kBatch1024> c_bo_1024_;
+  std::array<std::unique_ptr<hrx::bo>, kMaxK1024Slices> a_bo2_1024_;
+  std::array<std::unique_ptr<hrx::bo>, kBatch1024> c_bo2_1024_;
 
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> b_q8_stage_256_;
   std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> b_q4_stage_256_;
-  std::array<std::unique_ptr<hrx::ext::bo>, kBatch256> c_bo_256_;
+  std::array<std::unique_ptr<hrx::bo>, kBatch256> c_bo_256_;
 };
 
 }  // namespace mbufo::core::npu

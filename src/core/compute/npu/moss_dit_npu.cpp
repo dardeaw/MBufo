@@ -10,6 +10,7 @@
 #include <cstdlib>
 
 #include "src/core/compute/npu/npu_host_adaln.hpp"
+#include "src/core/compute/npu/npu_host_math.hpp"
 
 namespace mbufo::core::npu::dit {
 namespace {
@@ -20,8 +21,108 @@ inline float Situ(float hidden, float gate) {
   return g * (25.0F * std::tanh(hidden / 25.0F));
 }
 
-// NOTE: no SituRows helper: applying Situ in place then resize() would
-// keep whole [hidden|gate] row pairs instead of compacting hidden halves.
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+// tanh(x): odd polynomial near zero (no cancellation), exp form elsewhere.
+__attribute__((target("avx512f"))) inline __m512 Tanh512(__m512 x) {
+  const __m512 one = _mm512_set1_ps(1.0F);
+  const __m512 ax = _mm512_min_ps(_mm512_abs_ps(x), _mm512_set1_ps(20.0F));
+  const __m512 e = Exp512(_mm512_mul_ps(ax, _mm512_set1_ps(-2.0F)));
+  const __m512 big =
+      _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+  const __m512 x2 = _mm512_mul_ps(ax, ax);
+  __m512 poly = _mm512_set1_ps(-17.0F / 315.0F);
+  poly = _mm512_fmadd_ps(poly, x2, _mm512_set1_ps(2.0F / 15.0F));
+  poly = _mm512_fmadd_ps(poly, x2, _mm512_set1_ps(-1.0F / 3.0F));
+  const __m512 small = _mm512_fmadd_ps(_mm512_mul_ps(poly, x2), ax, ax);
+  const __mmask16 near_zero =
+      _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.2F), _CMP_LT_OQ);
+  const __m512 r = _mm512_mask_blend_ps(near_zero, big, small);
+  const __mmask16 neg = _mm512_cmp_ps_mask(x, _mm512_setzero_ps(), _CMP_LT_OQ);
+  return _mm512_mask_sub_ps(r, neg, _mm512_setzero_ps(), r);
+}
+
+__attribute__((target("avx512f"))) inline std::size_t SituRowAvx512(
+    const float* hidden, const float* gate, float* out, std::size_t n) {
+  const __m512 one = _mm512_set1_ps(1.0F);
+  std::size_t c = 0;
+  for (; c + 16 <= n; c += 16) {
+    const __m512 h = _mm512_loadu_ps(hidden + c);
+    const __m512 g = _mm512_loadu_ps(gate + c);
+    // sigmoid(g) = 1 / (1 + exp(-g)); -g is capped so exp stays finite.
+    const __m512 e = Exp512(_mm512_min_ps(_mm512_sub_ps(_mm512_setzero_ps(), g),
+                                          _mm512_set1_ps(87.0F)));
+    const __m512 gv = _mm512_div_ps(
+        _mm512_mul_ps(_mm512_set1_ps(4.0F),
+                      Tanh512(_mm512_mul_ps(g, _mm512_set1_ps(0.25F)))),
+        _mm512_add_ps(one, e));
+    const __m512 hv =
+        _mm512_mul_ps(_mm512_set1_ps(25.0F),
+                      Tanh512(_mm512_mul_ps(h, _mm512_set1_ps(0.04F))));
+    _mm512_storeu_ps(out + c, _mm512_mul_ps(gv, hv));
+  }
+  return c;
+}
+
+// x *= weight * rsqrt(mean(x^2) + eps); the sum stays in double.
+__attribute__((target("avx512f"))) inline void RmsScaleAvx512(
+    const float* x, const float* w, std::size_t n, float eps, float* y) {
+  __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+  for (std::size_t c = 0; c < n; c += 16) {
+    const __m512d a = _mm512_cvtps_pd(_mm256_loadu_ps(x + c));
+    const __m512d b = _mm512_cvtps_pd(_mm256_loadu_ps(x + c + 8));
+    s0 = _mm512_fmadd_pd(a, a, s0);
+    s1 = _mm512_fmadd_pd(b, b, s1);
+  }
+  const double ss = _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
+  const __m512 inv = _mm512_set1_ps(
+      static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(n) + eps)));
+  for (std::size_t c = 0; c < n; c += 16) {
+    _mm512_storeu_ps(y + c,
+                     _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + c), inv),
+                                   _mm512_loadu_ps(w + c)));
+  }
+}
+#endif
+
+inline bool HasAvx512() {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool on = __builtin_cpu_supports("avx512f");
+  return on;
+#else
+  return false;
+#endif
+}
+
+// out[c] = Situ(hidden[c], gate[c]); out may alias hidden.
+inline void SituRow(const float* hidden, const float* gate, float* out,
+                    std::size_t n) {
+  std::size_t c = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  if (HasAvx512())
+    c = SituRowAvx512(hidden, gate, out, n);
+#endif
+  for (; c < n; ++c)
+    out[c] = Situ(hidden[c], gate[c]);
+}
+
+// RMSNorm with affine weight over [rows, cols].
+void MossRmsNorm(const float* x, const float* w, std::size_t rows,
+                 std::size_t cols, float eps, std::vector<float>* out) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  if (HasAvx512() && cols % 16u == 0) {
+    out->resize(rows * cols);
+    PoolFor(
+        rows,
+        [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r)
+            RmsScaleAvx512(x + r * cols, w, cols, eps, out->data() + r * cols);
+        },
+        16);
+    return;
+  }
+#endif
+  RmsNormRows(x, w, rows, cols, eps, out);
+}
 
 // Per-head-dim RMSNorm (q_norm/k_norm): weight [head_dim] broadcast per head.
 void HeadRmsNorm(std::vector<float>* qkv, std::size_t rows, std::size_t dim,
@@ -34,6 +135,12 @@ void HeadRmsNorm(std::vector<float>* qkv, std::size_t rows, std::size_t dim,
           float* base = qkv->data() + r * dim;
           for (std::size_t h = 0; h < heads; ++h) {
             float* row = base + h * head_dim;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+            if (HasAvx512() && head_dim % 16u == 0) {
+              RmsScaleAvx512(row, weight, head_dim, eps, row);
+              continue;
+            }
+#endif
             double ss = 0.0;
             for (std::size_t c = 0; c < head_dim; ++c) {
               ss += static_cast<double>(row[c]) * static_cast<double>(row[c]);
@@ -225,7 +332,7 @@ bool MossDitNpu::EncodeContext(std::span<const float> cond, std::size_t tokens,
       return false;
     }
     std::vector<float> normed;
-    RmsNormRows(txt->data(), n1_w.data(), tokens, D, cfg_.eps, &normed);
+    MossRmsNorm(txt->data(), n1_w.data(), tokens, D, cfg_.eps, &normed);
     std::vector<float> q, k, v;
     if (!lin_.Run(p + "qkv.weight", p + "qkv.bias", normed, tokens, 3 * D, D,
                   &q, npu_ms, error)) {
@@ -267,7 +374,7 @@ bool MossDitNpu::EncodeContext(std::span<const float> cond, std::size_t tokens,
       (*txt)[i] += proj[i];
     }
     std::vector<float> y;
-    RmsNormRows(txt->data(), n2_w.data(), tokens, D, cfg_.eps, &y);
+    MossRmsNorm(txt->data(), n2_w.data(), tokens, D, cfg_.eps, &y);
     std::vector<float> up, gate;
     if (!lin_.Run(p + "ffn_up.weight", p + "ffn_up.bias", y, tokens, cfg_.ffn,
                   D, &up, npu_ms, error) ||
@@ -279,10 +386,8 @@ bool MossDitNpu::EncodeContext(std::span<const float> cond, std::size_t tokens,
         tokens,
         [&](std::size_t r0, std::size_t r1) {
           for (std::size_t r = r0; r < r1; ++r) {
-            for (std::size_t c = 0; c < cfg_.ffn; ++c) {
-              up[r * cfg_.ffn + c] =
-                  Situ(up[r * cfg_.ffn + c], gate[r * cfg_.ffn + c]);
-            }
+            SituRow(up.data() + r * cfg_.ffn, gate.data() + r * cfg_.ffn,
+                    up.data() + r * cfg_.ffn, cfg_.ffn);
           }
         },
         16);
@@ -314,18 +419,24 @@ bool MossDitNpu::Block(std::vector<float>* x, std::size_t Si, std::size_t St,
   const float* scale_f = mod + 4 * D;
   const float* gate_f = mod + 5 * D;
 
-  std::vector<float> n1_w, n2_w, qn_w, kn_w;
-  if (!reader_.ReadF32(p + "norm1.weight", D, &n1_w, error) ||
-      !reader_.ReadF32(p + "norm2.weight", D, &n2_w, error) ||
-      !reader_.ReadF32(p + "q_norm.weight", cfg_.head_dim, &qn_w, error) ||
-      !reader_.ReadF32(p + "k_norm.weight", cfg_.head_dim, &kn_w, error)) {
+  if (norms_.size() != cfg_.layers)
+    norms_.resize(cfg_.layers);
+  BlockNorms& bn = norms_[bi];
+  if (bn.k.empty() &&
+      (!reader_.ReadF32(p + "norm1.weight", D, &bn.n1, error) ||
+       !reader_.ReadF32(p + "norm2.weight", D, &bn.n2, error) ||
+       !reader_.ReadF32(p + "q_norm.weight", cfg_.head_dim, &bn.q, error) ||
+       !reader_.ReadF32(p + "k_norm.weight", cfg_.head_dim, &bn.k, error))) {
     return false;
   }
+  const std::vector<float>&n1_w = bn.n1, &n2_w = bn.n2, &qn_w = bn.q,
+        &kn_w = bn.k;
 
-  std::vector<float> y;
-  RmsNormRows(x->data(), n1_w.data(), S, D, cfg_.eps, &y);
+  std::vector<float>&y = scratch_.y, &q = scratch_.q, &k = scratch_.k,
+  &v = scratch_.v, &ctx = scratch_.ctx, &o = scratch_.o, &ug = scratch_.ug,
+  &act = scratch_.act, &down = scratch_.down;
+  MossRmsNorm(x->data(), n1_w.data(), S, D, cfg_.eps, &y);
   Modulate(&y, S, D, scale_a, shift_a);
-  std::vector<float> q, k, v;
   if (!lin_.Run(p + "proj.q.weight", "", y, S, D, D, &q, npu_ms, error) ||
       !lin_.Run(p + "proj.k.weight", "", y, S, D, D, &k, npu_ms, error) ||
       !lin_.Run(p + "proj.v.weight", "", y, S, D, D, &v, npu_ms, error)) {
@@ -338,7 +449,7 @@ bool MossDitNpu::Block(std::vector<float>* x, std::size_t Si, std::size_t St,
   RotateHalfApply(&k, S, D, cfg_.heads, cfg_.head_dim, rope_sin.data(),
                   rope_cos.data());
 
-  std::vector<float> ctx(S * D);
+  ctx.resize(S * D);
   bool attn_done = false;
   if (engine_ != nullptr && S >= 1024) {
     std::string flash_error;
@@ -370,54 +481,33 @@ bool MossDitNpu::Block(std::vector<float>* x, std::size_t Si, std::size_t St,
     HostAttention(q.data(), k.data(), v.data(), hp, ctx.data());
     Prof().host_attn_ms += ProfMs(t_host);
   }
-  std::vector<float> o;
   if (!lin_.Run(p + "proj.o.weight", "", ctx, S, D, D, &o, npu_ms, error)) {
     return false;
   }
   GatedAdd(x, o, S, D, gate_a);
 
-  RmsNormRows(x->data(), n2_w.data(), S, D, cfg_.eps, &y);
+  MossRmsNorm(x->data(), n2_w.data(), S, D, cfg_.eps, &y);
   Modulate(&y, S, D, scale_f, shift_f);
-  std::vector<float> ug;
   if (!lin_.Run(p + "proj.ffn_up_gate.weight", "", y, S, 2 * cfg_.ffn, D, &ug,
                 npu_ms, error)) {
     return false;
   }
-  // SiTU + compaction are pure per-row host work (3 transcendentals per
-  // element); run them on the shared PoolFor pool like the text embedder
-  // and the other DiT backends do. Serial, this loop alone was roughly
-  // half of every block's wall time (S*ffn tanh/exp evaluations).
+  // SiTU and the compaction of the hidden halves in one pass over the rows.
   {
     const auto t_swiglu = std::chrono::steady_clock::now();
+    act.resize(S * cfg_.ffn);
     PoolFor(
         S,
         [&](std::size_t r0, std::size_t r1) {
           for (std::size_t r = r0; r < r1; ++r) {
-            float* row = ug.data() + r * 2 * cfg_.ffn;
-            for (std::size_t c = 0; c < cfg_.ffn; ++c) {
-              row[c] = Situ(row[c], row[cfg_.ffn + c]);
-            }
+            const float* row = ug.data() + r * 2 * cfg_.ffn;
+            SituRow(row, row + cfg_.ffn, act.data() + r * cfg_.ffn, cfg_.ffn);
           }
         },
         16);
     Prof().h_swiglu_ms += ProfMs(t_swiglu);
   }
-  // Compact the hidden halves to the front (resize would keep row pairs).
-  {
-    std::vector<float> compact(S * cfg_.ffn);
-    PoolFor(
-        S,
-        [&](std::size_t r0, std::size_t r1) {
-          for (std::size_t r = r0; r < r1; ++r) {
-            std::copy_n(ug.data() + r * 2 * cfg_.ffn, cfg_.ffn,
-                        compact.data() + r * cfg_.ffn);
-          }
-        },
-        16);
-    ug = std::move(compact);
-  }
-  std::vector<float> down;
-  if (!lin_.Run(p + "proj.ffn_down.weight", "", ug, S, D, cfg_.ffn, &down,
+  if (!lin_.Run(p + "proj.ffn_down.weight", "", act, S, D, cfg_.ffn, &down,
                 npu_ms, error)) {
     return false;
   }
@@ -434,7 +524,7 @@ bool MossDitNpu::VelocityHead(std::span<const float> img, std::size_t Si,
     return false;
   }
   std::vector<float> y;
-  RmsNormRows(img.data(), w.data(), Si, cfg_.d, cfg_.eps, &y);
+  MossRmsNorm(img.data(), w.data(), Si, cfg_.d, cfg_.eps, &y);
   if (head_mod.size() >= 2 * cfg_.d) {
     const float* shift = head_mod.data();
     const float* scale = head_mod.data() + cfg_.d;
@@ -450,13 +540,16 @@ bool MossDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
                           double timestep, float dt,
                           const std::vector<std::uint32_t>& skip,
                           double* npu_ms, std::string* error) {
-  std::vector<float> temb;
-  if (!TimestepEmbed(timestep, &temb, npu_ms, error)) {
-    return false;
-  }
-  std::vector<float> mod, head_mod;
-  if (!Modulations(temb, &mod, &head_mod, npu_ms, error)) {
-    return false;
+  // Both guidance branches of a step share the timestep.
+  if (mod_.empty() || mod_timestep_ != timestep) {
+    std::vector<float> temb;
+    mod_.clear();
+    if (!TimestepEmbed(timestep, &temb, npu_ms, error) ||
+        !Modulations(temb, &mod_, &head_mod_, npu_ms, error)) {
+      mod_.clear();
+      return false;
+    }
+    mod_timestep_ = timestep;
   }
   std::vector<float> img;
   if (!XEmbed(*z, Si, &img, npu_ms, error)) {
@@ -466,8 +559,21 @@ bool MossDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
   std::copy(img.begin(), img.end(), x.begin());
   std::copy(txt.begin(), txt.end(), x.begin() + Si * cfg_.d);
 
-  std::vector<float> rope_cos, rope_sin;
-  BuildRopeTables(Si, St, grid_h, grid_w, &rope_cos, &rope_sin);
+  // One table set per guidance branch, reused across the denoising steps.
+  RopeTables* rope = nullptr;
+  for (RopeTables& r : rope_) {
+    if (r.Si == Si && r.St == St && r.grid_h == grid_h && r.grid_w == grid_w)
+      rope = &r;
+  }
+  if (rope == nullptr) {
+    rope = &rope_[rope_next_];
+    rope_next_ = (rope_next_ + 1u) % rope_.size();
+    BuildRopeTables(Si, St, grid_h, grid_w, &rope->cos, &rope->sin);
+    rope->Si = Si;
+    rope->St = St;
+    rope->grid_h = grid_h;
+    rope->grid_w = grid_w;
+  }
   for (std::size_t bi = 0; bi < cfg_.layers; ++bi) {
     bool skipped = false;
     for (const std::uint32_t s : skip) {
@@ -477,13 +583,14 @@ bool MossDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
     if (skipped) {
       continue;
     }
-    if (!Block(&x, Si, St, bi, mod.data(), rope_cos, rope_sin, npu_ms, error)) {
+    if (!Block(&x, Si, St, bi, mod_.data(), rope->cos, rope->sin, npu_ms,
+               error)) {
       return false;
     }
   }
   std::span<const float> img_rows(x.data(), Si * cfg_.d);
   std::vector<float> v;
-  if (!VelocityHead(img_rows, Si, head_mod, &v, npu_ms, error)) {
+  if (!VelocityHead(img_rows, Si, head_mod_, &v, npu_ms, error)) {
     return false;
   }
   if (v.size() != Si * cfg_.latent_channels) {

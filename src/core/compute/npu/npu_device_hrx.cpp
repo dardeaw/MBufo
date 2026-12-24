@@ -88,10 +88,16 @@ HrxSession::HrxSession(hrx::device dev, int index)
 
 namespace {
 
+// The submission's BO table lists buffer objects; slices of one allocation
+// (weight arenas, sliced staging buffers) share an entry.
+bool SameBo(const hrx_buffer_ref_t& a, const hrx_buffer_ref_t& b) {
+  return a.buffer == b.buffer;
+}
+
 bool BoSeenContains(const std::vector<hrx_buffer_ref_t>& seen,
                     const hrx_buffer_ref_t& b) {
   for (const auto& s : seen)
-    if (s.buffer == b.buffer && s.offset == b.offset && s.length == b.length)
+    if (SameBo(s, b))
       return true;
   return false;
 }
@@ -304,8 +310,7 @@ bool HrxSession::BoCapWouldExceed(
       continue;
     bool dup = false;
     for (std::size_t j = 0; j < i; ++j)
-      if (binds[j].buffer == b.buffer && binds[j].offset == b.offset &&
-          binds[j].length == b.length) {
+      if (SameBo(binds[j], b)) {
         dup = true;
         break;
       }
@@ -726,8 +731,7 @@ bool HrxSession::RunKernelChain(
             continue;
           bool dup = false;
           for (std::size_t j = 0; j < i; ++j)
-            if (binds[j].buffer == b.buffer && binds[j].offset == b.offset &&
-                binds[j].length == b.length) {
+            if (SameBo(binds[j], b)) {
               dup = true;
               break;
             }

@@ -9,6 +9,8 @@
 // Convention: weights are [N, K] row-major f32 (streamed per projection);
 // biases optional; all norms/activations/softmax stay host-FP32.
 
+#include <immintrin.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -213,6 +215,52 @@ inline void MatMulRefHost(const float* A, std::size_t M, const float* W_nk,
       c_row[n] = static_cast<float>(acc);
     }
   }
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+__attribute__((target("avx512f"))) inline float DotAvx512(const float* a,
+                                                          const float* b,
+                                                          std::size_t n) {
+  __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+  std::size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    s0 = _mm512_fmadd_pd(_mm512_cvtps_pd(_mm256_loadu_ps(a + k)),
+                         _mm512_cvtps_pd(_mm256_loadu_ps(b + k)), s0);
+    s1 = _mm512_fmadd_pd(_mm512_cvtps_pd(_mm256_loadu_ps(a + k + 8)),
+                         _mm512_cvtps_pd(_mm256_loadu_ps(b + k + 8)), s1);
+  }
+  double acc = _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
+  for (; k < n; ++k)
+    acc += static_cast<double>(a[k]) * static_cast<double>(b[k]);
+  return static_cast<float>(acc);
+}
+#endif
+
+/// MatMulRefHost on the host pool with double accumulation: the serving path
+/// of the projections too narrow for the NPU tiles (embedders, output heads).
+inline void MatMulHost(const float* A, std::size_t M, const float* W_nk,
+                       std::size_t N, std::size_t K, const float* bias,
+                       std::vector<float>* C) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  if (__builtin_cpu_supports("avx512f")) {
+    C->resize(M * N);
+    PoolFor(
+        M,
+        [&](std::size_t m0, std::size_t m1) {
+          for (std::size_t m = m0; m < m1; ++m) {
+            const float* a_row = A + m * K;
+            float* c_row = C->data() + m * N;
+            for (std::size_t n = 0; n < N; ++n) {
+              const float d = DotAvx512(a_row, W_nk + n * K, K);
+              c_row[n] = bias != nullptr ? d + bias[n] : d;
+            }
+          }
+        },
+        4);
+    return;
+  }
+#endif
+  MatMulRefHost(A, M, W_nk, N, K, bias, C);
 }
 
 inline float CosineSimHost(std::span<const float> a, std::span<const float> b) {
@@ -522,6 +570,26 @@ private:
                              npu_ms, error);
       }
     }
+    // Narrow projections (embedders, output heads) are small and run on the
+    // host every step: keep their fp32 weights.
+    static const bool ref_host = std::getenv("NPU_HOST_GEMM") != nullptr;
+    if (!ref_host && (N % 256u != 0u || K % 256u != 0u) &&
+        N * K <= (std::size_t{4} << 20U)) {
+      auto it = host_cache_.find(weight_name);
+      if (it == host_cache_.end()) {
+        HostEntry e;
+        if (!reader_->ReadF32(weight_name, N * K, &e.w, error))
+          return false;
+        if (!bias_name.empty() &&
+            !reader_->ReadF32(bias_name, N, &e.bias, error))
+          return false;
+        it = host_cache_.emplace(weight_name, std::move(e)).first;
+      }
+      const HostEntry& e = it->second;
+      MatMulHost(x.data(), M, e.w.data(), N, K,
+                 e.bias.empty() ? nullptr : e.bias.data(), y);
+      return true;
+    }
     std::vector<float> w, b;
     if (!reader_->ReadF32(weight_name, N * K, &w, error))
       return false;
@@ -541,7 +609,7 @@ private:
     // embedders/heads) fall back to host FP32, exactly as the parity shell
     // does for x_embedder/proj_out.
     if (N % 256u != 0u || K % 256u != 0u) {
-      MatMulRefHost(x.data(), M, w.data(), N, K, bp, y);
+      MatMulHost(x.data(), M, w.data(), N, K, bp, y);
       return true;
     }
     QuantWeightMatrix qm;
@@ -561,6 +629,10 @@ private:
     QuantWeightMatrix qm;
     std::vector<float> bias;
   };
+  struct HostEntry {
+    std::vector<float> w, bias;
+  };
+  std::map<std::string, HostEntry> host_cache_;
   NpuShardReader* reader_ = nullptr;
   NpuQuantGemmEngine* engine_ = nullptr;
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;

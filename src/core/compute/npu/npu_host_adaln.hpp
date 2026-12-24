@@ -13,7 +13,7 @@
 
 namespace mbufo::core::npu {
 
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 __attribute__((target("avx512f"))) inline void AdaLnRowAvx(float* row, const float* scale, const float* shift,
                                                            std::size_t n) {
   const __m512 one = _mm512_set1_ps(1.0F);
@@ -32,7 +32,7 @@ inline void AdaLnModulate(float* x, std::size_t T, std::size_t D, const float* s
     for (std::size_t t = t0; t < t1; ++t) {
       float* row = x + t * D;
       std::size_t c = 0;
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
       if (__builtin_cpu_supports("avx512f")) {
         c = D / 16 * 16;
         AdaLnRowAvx(row, scale, shift, c);

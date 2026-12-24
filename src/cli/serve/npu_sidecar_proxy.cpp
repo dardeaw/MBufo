@@ -971,7 +971,7 @@ const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
        SidecarLaunchSpec::Kind::kNpuImage, "z-image-turbo", "", 9},
       {"moss-image-sft-npu", "MOSS-Image-SFT (XDNA2 NPU, in-process)", "npu",
        "image_generation", "IMAGE", 8790, "http://127.0.0.1:8790", "/health",
-       "/v1/images/generations", 28000,
+       "/v1/images/generations", 12000,
        SidecarLaunchSpec::Kind::kNpuImage, "moss-image-sft", "", 12},
   };
   return kSpecs;

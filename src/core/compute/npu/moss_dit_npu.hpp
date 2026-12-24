@@ -15,6 +15,7 @@
 // activations and softmax stay host FP32. Token layout: img tokens
 // row-major (py*W+px), txt tokens after them.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -103,6 +104,9 @@ public:
                               double* npu_ms = nullptr,
                               std::string* error = nullptr);
 
+  /// Returns the block work buffers to the host once denoising ends.
+  void ReleaseScratch() { scratch_ = {}; }
+
   [[nodiscard]] const MossDitConfig& config() const noexcept { return cfg_; }
 
 private:
@@ -111,6 +115,24 @@ private:
   NpuQuantGemmEngine* engine_ = nullptr;
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
   DitNpuLinear lin_;
+
+  struct BlockNorms {
+    std::vector<float> n1, n2, q, k;
+  };
+  struct RopeTables {
+    std::size_t Si{0}, St{0}, grid_h{0}, grid_w{0};
+    std::vector<float> cos, sin;
+  };
+  std::vector<BlockNorms> norms_;
+  std::array<RopeTables, 2> rope_;
+  std::size_t rope_next_ = 0;
+  double mod_timestep_ = 0.0;
+  std::vector<float> mod_, head_mod_;
+  /// Block-sized work buffers, reused so blocks do not fault in fresh pages.
+  struct Scratch {
+    std::vector<float> y, q, k, v, ctx, o, ug, act, down;
+  };
+  Scratch scratch_;
 };
 
 }  // namespace mbufo::core::npu::dit
