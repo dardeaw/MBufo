@@ -92,7 +92,7 @@ Minor release since v1.3.4.
   probes where claimed; opencode CLI tool ladder (disk/CPU queries
   through bash) for the configured gufo-provider models.
 - DeepSeek-V4.1-Flash IQ1_M/IQ1_S/IQ2_XXS shards completed from
-  the NAS archive and size-verified; all three refuse to load on
+  a local archive and size-verified; all three refuse to load on
   the validation host (409 insufficient_memory; IQ1_S is ~1.9 GiB
   short of the estimator threshold) and are recorded as such.
 
