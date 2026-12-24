@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/gemma_channels.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
@@ -630,6 +631,132 @@ void TestToolCallsAreStructured() {
   Expect(backend.last_request.tool_choice ==
              mbufo::server::ChatRequest::ToolChoice::kRequired,
          "Required tool choice reaches the model backend");
+}
+
+// Gemma re-opens thought channels after the answer has started: before a call,
+// between paragraphs, or endlessly. None of it may reach content, on either
+// transport and however the pieces are split. Requests with tools take the
+// constrained path, which used to skip the filter (opencode always sends them).
+void TestGemmaReopenedThoughtChannels() {
+  const std::string empty = "<|channel>thought\n<channel|>";
+  const std::string call =
+      "<|tool_call>call:shell{command:<|\"|>df -h<|\"|>}<tool_call|>";
+  std::string loop;
+  for (int i = 0; i < 40; ++i)
+    loop += empty;
+  struct Case {
+    std::string raw, content, reasoning, arguments;
+  };
+  const std::vector<Case> cases{
+      {"Checking now.\n\n" + empty + call, "Checking now.", "",
+       R"({"command":"df -h"})"},
+      {empty + "One. " + empty + "Two.", "One. Two.", "", ""},
+      {loop, "", "", ""},
+      {loop + "Done.", "Done.", "", ""},
+      {"One. <|channel>thought\nhidden<channel|>Two.", "One. Two.", "hidden",
+       ""},
+      {"One. <|channel|>thought\nhidden<channel|>Two.", "One. Two.", "hidden",
+       ""},
+      {"One.<channel|> Two.", "One. Two.", "", ""},
+      {"One. <|channel>thought\nnever closed", "One.", "never closed", ""},
+      {"One. <|channel>thou", "One.", "", ""},
+      {"a < b and <|chan is text", "a < b and <|chan is text", "", ""},
+      // A quoted argument is data, markers included.
+      {"<|tool_call>call:shell{command:<|\"|>echo <channel|> "
+       "<|channel>thought<|\"|>}<tool_call|>",
+       "", "", R"({"command":"echo <channel|> <|channel>thought"})"},
+  };
+  for (const bool tools : {true, false}) {
+    for (const bool stream : {true, false}) {
+      for (const std::size_t width : {std::size_t{1}, std::size_t{7},
+                                      std::size_t{100000}}) {
+        for (const auto& test : cases) {
+          if (!tools && !test.arguments.empty())
+            continue;
+          FakeBackend backend;
+          backend.tool_format =
+              mbufo::sampling::JsonConstraint::ToolFormat::kGemma;
+          backend.initial_output_state_override =
+              FakeBackend::InitialOutputState::kAuto;
+          for (std::size_t at = 0; at < test.raw.size(); at += width)
+            backend.pieces.push_back(test.raw.substr(at, width));
+          const std::string where = " [tools=" + std::to_string(tools) +
+                                    " stream=" + std::to_string(stream) +
+                                    " width=" + std::to_string(width) + "] " +
+                                    test.raw.substr(0, 80);
+          const std::string tool_field =
+              R"("tools":[{"type":"function","function":{"name":"shell",
+              "parameters":{"type":"object","properties":{"command":
+              {"type":"string"}},"required":["command"]}}}],)";
+          const auto response = mbufo::server::HandleOpenAiChat(
+              Request(R"({"model":"test-model","messages":[{"role":"user",
+              "content":"disk"}],)" +
+                      (tools ? tool_field : std::string()) + "\"stream\":" +
+                      (stream ? "true}" : "false}")),
+              backend);
+          Expect(response.status == 200, "Gemma request is accepted" + where);
+          std::string content, reasoning;
+          std::vector<mbufo::json::Value> calls;
+          const auto collect = [&](const mbufo::json::Value& message) {
+            content += message.member_str("content");
+            reasoning += message.member_str("reasoning_content");
+            if (const auto* deltas = message.find("tool_calls"))
+              AppendToolDeltas(calls, *deltas, stream);
+          };
+          if (stream) {
+            std::string body;
+            response.streaming_body([&](std::string_view bytes) {
+              body += bytes;
+              return true;
+            });
+            for (std::size_t at = 0;
+                 (at = body.find("data: {", at)) != std::string::npos;) {
+              const auto end = body.find("\n\n", at);
+              const auto chunk =
+                  mbufo::json::parse(body.substr(at + 6, end - at - 6));
+              at = end;
+              if (const auto* choices = chunk.find("choices"))
+                for (const auto& choice : choices->items())
+                  if (const auto* delta = choice.find("delta"))
+                    collect(*delta);
+            }
+          } else {
+            const auto body = mbufo::json::parse(response.body);
+            for (const auto& choice : body.find("choices")->items())
+              collect(*choice.find("message"));
+          }
+          Expect(Trimmed(content) == test.content,
+                 "Gemma content carries no channel: '" + content + "'" + where);
+          Expect(Trimmed(reasoning) == test.reasoning,
+                 "Gemma thought is reasoning: '" + reasoning + "'" + where);
+          Expect(calls.size() == (test.arguments.empty() ? 0U : 1U),
+                 "Gemma call count" + where);
+          if (!calls.empty())
+            Expect(calls[0].find("function")->member_str("arguments") ==
+                       test.arguments,
+                   "Gemma arguments are preserved" + where);
+        }
+      }
+    }
+  }
+}
+
+void TestGemmaEmptyThoughtGuard() {
+  mbufo::server::GemmaEmptyThoughtGuard guard;
+  const auto empty = [&] {
+    for (const auto* piece : {"<|channel>", "thought", "\n", "<channel|>"})
+      guard.Observe(piece);
+  };
+  empty();
+  Expect(!guard.WithholdOpener(), "One empty thought is tolerated");
+  empty();
+  Expect(guard.WithholdOpener(), "A second empty thought in a row is a loop");
+  guard.Observe("Hello");
+  Expect(!guard.WithholdOpener(), "Output ends the loop");
+  empty();
+  for (const auto* piece : {"<|channel>", "thought", "\n", "plan", "<channel|>"})
+    guard.Observe(piece);
+  Expect(!guard.WithholdOpener(), "A used thought is not a loop");
 }
 
 void TestToolParameterCompatibility() {
@@ -6917,6 +7044,8 @@ void TestEffortCollapseEchoedInResponse() {
 }
 
 int main() {
+  TestGemmaEmptyThoughtGuard();
+  TestGemmaReopenedThoughtChannels();
   TestReasoningCapabilityResolve();
   TestSoftDefaultOffYieldsToAlwaysOn();
   TestInklingOffFailsBeforeGeneration();

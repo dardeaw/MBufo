@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/cli/serve/chat_dialect.hpp"
+#include "src/cli/serve/gemma_channels.hpp"
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/openai_chat.hpp"
 #include "src/cli/serve/quote_tracker.hpp"
@@ -153,6 +154,10 @@ ParsedGeneration ParseGeneration(
     ChatRequest::ToolChoice choice, bool enforce_required,
     ToolMarkerSet markers, ToolCloserSet closers, QuoteTracker& quotes,
     bool partial = false);
+/// Where the Gemma channel normalizer starts for a response phase.
+GemmaChannelNormalizer::Start GemmaStart(
+    TextGenerationBackend::InitialOutputState initial);
+
 ParsedGeneration ParseStructuredGeneration(
     std::string_view raw, TextGenerationBackend::InitialOutputState initial,
     std::span<const tokenization::ChatTool> tools,
