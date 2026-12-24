@@ -2315,7 +2315,11 @@ ParsedGeneration ParseInklingGeneration(
           } catch (const std::exception&) {
           }
         }
-        if (!recovered) {
+        if (!recovered && msg_end != std::string_view::npos) {
+          // Repair only at segment end: during streaming a partial
+          // invoke JSON would be mis-repaired from its key literals
+          // (e.g. "args" taken as the first argument value) and emitted
+          // as a bogus complete call that final validation rejects.
           ParsedToolCall repaired;
           if (TryRepairInklingInvoke(
                   head, inner.substr(json_tag + kToolJsonOpen.size()), tools,
@@ -2363,9 +2367,15 @@ ParsedGeneration ParseInklingGeneration(
           // Incomplete or malformed JSON during streaming; wait for
           // </end_message>. At segment end (msg_end set) a strict parse
           // failure is final: try the garbled-shape repair before
-          // dropping the call.
+          // dropping the call. The msg_end gate is load-bearing: this
+          // catch also runs for every partial parse while streaming,
+          // where repairing a prefix like {"name":"shell","args"
+          // assigns the "args" key literal as the first argument value
+          // and emits a complete-but-wrong call, which then fails
+          // StreamingToolCalls::Finish prefix validation.
           ParsedToolCall repaired;
-          if (TryRepairInklingInvoke(Trim(body.substr(0, json_tag)), json_str,
+          if (msg_end != std::string_view::npos &&
+              TryRepairInklingInvoke(Trim(body.substr(0, json_tag)), json_str,
                                      tools, &repaired)) {
             parsed.tool_calls.push_back(std::move(repaired));
             parsed.hide_tool_markup = true;
