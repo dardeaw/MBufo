@@ -2120,10 +2120,10 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       }
       const auto st = GlobalSidecarManager().GetStatus(request.id);
       if (!st.running) {
-        return AdminErr(409, "Conflict",
-                        "'" + request.id +
-                            "' stopped while loading (cancelled or crashed)",
-                        "load_cancelled");
+        return AdminErr(
+            409, "Conflict",
+            "'" + request.id + "' stopped while loading (cancelled or crashed)",
+            "load_cancelled");
       }
       json::Value resp = json::Value::object();
       resp["id"] = request.id;
