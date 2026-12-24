@@ -274,6 +274,18 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                        ? rocm::KvFormat::kQ8
                    : options.kv_cache_quant == "fp8" ? rocm::KvFormat::kFp8
                                                      : rocm::KvFormat::kF16;
+  // The 4-bit grids arrive as process-wide switches. Read them once: loading
+  // another model must not change the row layout of one already serving.
+  if (exec.kv_format == rocm::KvFormat::kQ8) {
+    const auto enabled = [](const char* name) {
+      const char* value = std::getenv(name);
+      return value != nullptr && *value != '\0' && *value != '0';
+    };
+    m->kv_key_4bit_ = enabled("MBUFO_KV_Q4");
+    m->kv_value_4bit_ = enabled("MBUFO_KV_V4");
+  }
+  exec.kv_key_4bit = m->kv_key_4bit_;
+  exec.kv_value_4bit = m->kv_value_4bit_;
   exec.max_context = options.max_context;
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
@@ -362,16 +374,6 @@ float Model::MtpConfidenceGate() noexcept {
   return gate;
 }
 
-bool Model::KvKey4Bit() const noexcept {
-  const char* value = std::getenv("MBUFO_KV_Q4");
-  return options_.kv_cache_quant == "q8" && value != nullptr &&
-         *value != '\0' && *value != '0';
-}
-bool Model::KvValue4Bit() const noexcept {
-  const char* value = std::getenv("MBUFO_KV_V4");
-  return options_.kv_cache_quant == "q8" && value != nullptr &&
-         *value != '\0' && *value != '0';
-}
 MtpCostProfile Model::MtpProfile() const noexcept {
   return MtpCostProfileFor(weights_->config.hidden_size);
 }

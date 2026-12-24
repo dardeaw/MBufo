@@ -50,6 +50,14 @@ tr '\0' '\n' < /proc/$PID/environ | grep MBUFO_KV_V4
 
 It only takes effect with `--kv-quant q8`. `f16` has no blocked layout to pack, so it ignores the flag.
 
+## Values are never rotated
+
+Flash-Next and Qwen4-35B used to apply the 4-bit key
+rotation (`MBUFO_KV_Q4_ROT`) to outlier value blocks. The matrix-core prefill
+reader undid it for keys only, so those values were read wrong: Qwen4-35B
+called plain short questions garbled, and Flash-Next called a Chinese one
+nonsensical. Values are now stored without rotation and both answer normally.
+
 ## What was measured
 
 Against plain `q8`, same binary, same 33-token prompt:

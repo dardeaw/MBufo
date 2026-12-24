@@ -228,26 +228,19 @@ public:
 
 /// Block scale numerator for value rows. Values are far less sensitive than
 /// keys, so int8 keys with a narrower value grid is the one lever left for a
-/// smaller cache. `MBUFO_KV_V4` packs values on a 4-bit grid (range 7); it is a
-/// study hook, off unless set, and only meaningful for the int8 codec.
-[[nodiscard]] bool KvValueIs4Bit(KvFormat format) {
-  if (format != KvFormat::kQ8)
-    return false;
-  const char* v4 = std::getenv("MBUFO_KV_V4");
-  return v4 != nullptr && *v4 != '\0' && *v4 != '0';
+/// smaller cache. The 4-bit grid (range 7) exists only for the int8 codec.
+[[nodiscard]] bool KvValueIs4Bit(const Executor::Options& options) {
+  return options.kv_format == KvFormat::kQ8 && options.kv_value_4bit;
 }
 
-/// Block scale numerator for key rows. `MBUFO_KV_Q4` drops keys onto the same
-/// 4-bit grid values use, which is the K4V4 question; off unless set.
-[[nodiscard]] bool KvKeyIs4Bit(KvFormat format) {
-  if (format != KvFormat::kQ8)
-    return false;
-  const char* q4 = std::getenv("MBUFO_KV_Q4");
-  return q4 != nullptr && *q4 != '\0' && *q4 != '0';
+/// Whether keys use the same 4-bit grid.
+[[nodiscard]] bool KvKeyIs4Bit(const Executor::Options& options) {
+  return options.kv_format == KvFormat::kQ8 && options.kv_key_4bit;
 }
 
-[[nodiscard]] float KvKeyRange(KvFormat format) {
-  return KvKeyIs4Bit(format) ? 7.0F : KvCodecRange(KvCodecOf(format));
+[[nodiscard]] float KvKeyRange(const Executor::Options& options) {
+  return KvKeyIs4Bit(options) ? 7.0F
+                              : KvCodecRange(KvCodecOf(options.kv_format));
 }
 
 /// Hadamard+sign rotation of K blocks before 4-bit quantization
@@ -256,18 +249,8 @@ public:
 /// Only meaningful together with MBUFO_KV_Q4.
 /// Rotated blocks carry a negated scale; readers that cannot honor the
 /// flag (in-place WMMA) are gated off in Attention() below.
-/// Value-side twin of KvKeyRotateMode: rotation only applies on the
-/// 4-bit value grid (18-byte blocks); 8-bit values stay unrotated.
-[[nodiscard]] int KvValueRotateMode(KvFormat format) {
-  if (!KvValueIs4Bit(format))
-    return 0;
-  const char* e = std::getenv("MBUFO_KV_Q4_ROT");
-  return mbufo::core::compute::blocked_kv::KvKeyRotateModeFor(e == nullptr ? ""
-                                                                           : e);
-}
-
-[[nodiscard]] int KvKeyRotateMode(KvFormat format) {
-  if (!KvKeyIs4Bit(format))
+[[nodiscard]] int KvKeyRotateMode(const Executor::Options& options) {
+  if (!KvKeyIs4Bit(options))
     return 0;
   const char* e = std::getenv("MBUFO_KV_Q4_ROT");
   const int mode = mbufo::core::compute::blocked_kv::KvKeyRotateModeFor(
@@ -282,18 +265,20 @@ public:
 
 /// Bytes of one 32-element key block: 18 when the 4-bit key grid is on
 /// (16 packed nibble bytes + f16 scale), else the 34-byte 8-bit block.
-[[nodiscard]] std::uint32_t KvKeyBlockBytes(KvFormat format) {
-  return KvKeyIs4Bit(format) ? kKvKey4BitBlockBytes : kKvKeyBlockBytes;
+[[nodiscard]] std::uint32_t KvKeyBlockBytes(const Executor::Options& options) {
+  return KvKeyIs4Bit(options) ? kKvKey4BitBlockBytes : kKvKeyBlockBytes;
 }
 
-[[nodiscard]] float KvValueRange(KvFormat format) {
-  return KvValueIs4Bit(format) ? 7.0F : KvCodecRange(KvCodecOf(format));
+[[nodiscard]] float KvValueRange(const Executor::Options& options) {
+  return KvValueIs4Bit(options) ? 7.0F
+                                : KvCodecRange(KvCodecOf(options.kv_format));
 }
 
 /// Bytes of one 32-element value block: 18 when the 4-bit value grid is on
 /// (16 packed nibble bytes + f16 scale), else the 34-byte 8-bit block.
-[[nodiscard]] std::uint32_t KvValueBlockBytes(KvFormat format) {
-  return KvValueIs4Bit(format) ? kKvValue4BitBlockBytes : kKvKeyBlockBytes;
+[[nodiscard]] std::uint32_t KvValueBlockBytes(
+    const Executor::Options& options) {
+  return KvValueIs4Bit(options) ? kKvValue4BitBlockBytes : kKvKeyBlockBytes;
 }
 
 /// Blocked-cache WMMA attention mode (MBUFO_KV_I8):
@@ -1461,9 +1446,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
         // Blocked rows; the element codec's scale lives inside each block.
         // Keys are 34 bytes per 32 elements; values may pack 4-bit codes (18).
         const std::size_t kv_key_row =
-            KvBlockedRowBytes(kv_row, KvKeyBlockBytes(options_.kv_format));
+            KvBlockedRowBytes(kv_row, KvKeyBlockBytes(options_));
         const std::size_t kv_value_row =
-            KvBlockedRowBytes(kv_row, KvValueBlockBytes(s->kv_format_));
+            KvBlockedRowBytes(kv_row, KvValueBlockBytes(options_));
         at.k_cache_kv = Alloc<std::uint8_t>(
             a, static_cast<std::size_t>(max_context) * kv_key_row, error_msg,
             &s->allocated_bytes_);
@@ -1516,9 +1501,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
     if (KvBlocked(s->kv_format_)) {
       // Blocked rows; the element codec's scale lives inside each block.
       const std::size_t mtp_kv_key_row =
-          KvBlockedRowBytes(kv_row, KvKeyBlockBytes(options_.kv_format));
+          KvBlockedRowBytes(kv_row, KvKeyBlockBytes(options_));
       const std::size_t mtp_kv_value_row =
-          KvBlockedRowBytes(kv_row, KvValueBlockBytes(s->kv_format_));
+          KvBlockedRowBytes(kv_row, KvValueBlockBytes(options_));
       s->mtp_.k_cache_kv = Alloc<std::uint8_t>(
           a, static_cast<std::size_t>(max_context) * mtp_kv_key_row, error_msg,
           &s->allocated_bytes_);
@@ -1704,10 +1689,10 @@ std::size_t Executor::SessionBytes(
       KvBlocked(options_.kv_format) ? 1 : sizeof(__half);
   // Blocked rows: 32 elements + fp16 scale. Keys use 34-byte blocks; values
   // use 18-byte blocks when the 4-bit value grid is active.
-  const std::size_t kv_key_row = KvBlockedRowBytes(
-      c.AttentionKvDim(), KvKeyBlockBytes(options_.kv_format));
-  const std::size_t kv_value_row = KvBlockedRowBytes(
-      c.AttentionKvDim(), KvValueBlockBytes(options_.kv_format));
+  const std::size_t kv_key_row =
+      KvBlockedRowBytes(c.AttentionKvDim(), KvKeyBlockBytes(options_));
+  const std::size_t kv_value_row =
+      KvBlockedRowBytes(c.AttentionKvDim(), KvValueBlockBytes(options_));
   const std::size_t kv =
       KvBlocked(options_.kv_format)
           ? std::size_t{max_context} * (kv_key_row + kv_value_row)
@@ -2868,9 +2853,9 @@ bool Executor::EnsureKvStaging(Session& session, Session::AttentionState& s,
                                std::string* error) const {
   const std::size_t row_bytes = std::size_t(kv_row) * sizeof(__half);
   const std::size_t kv_key_row =
-      KvBlockedRowBytes(kv_row, KvKeyBlockBytes(options_.kv_format));
+      KvBlockedRowBytes(kv_row, KvKeyBlockBytes(options_));
   const std::size_t kv_value_row =
-      KvBlockedRowBytes(kv_row, KvValueBlockBytes(options_.kv_format));
+      KvBlockedRowBytes(kv_row, KvValueBlockBytes(options_));
   // Persistent per-layer staging: each attention layer has its own buffer
   // and validity counter, enabling true incremental dequantization across
   // chunks.
@@ -2918,9 +2903,8 @@ bool Executor::EnsureKvStaging(Session& session, Session::AttentionState& s,
                                 s.kv_stage_k_ + std::size_t{base} * kv_row,
                                 s.v_cache_kv + std::size_t{base} * kv_value_row,
                                 s.kv_stage_v_ + std::size_t{base} * kv_row,
-                                need - base, kv_row,
-                                KvKeyBlockBytes(options_.kv_format),
-                                KvValueBlockBytes(options_.kv_format),
+                                need - base, kv_row, KvKeyBlockBytes(options_),
+                                KvValueBlockBytes(options_),
                                 rocm::KvCodecOf(options_.kv_format), stream_)) {
       return false;
     }
@@ -2973,10 +2957,9 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     const bool q8_fused_ok = options_.kv_format != rocm::KvFormat::kQ8;
     const bool fused_projection =
         options_.kv_format != rocm::KvFormat::kFp8 &&
-        !KvValueIs4Bit(options_.kv_format) &&
-        !KvKeyIs4Bit(options_.kv_format) && !projections_ready && q8_fused_ok &&
-        WidePrefill(n_tokens) && n_tokens <= options_.max_batch &&
-        DenseF16Route(l.attn_qkv, n_tokens) &&
+        !KvValueIs4Bit(options_) && !KvKeyIs4Bit(options_) &&
+        !projections_ready && q8_fused_ok && WidePrefill(n_tokens) &&
+        n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == (2 * c.num_heads + 4) * 256 &&
         l.attn_qkv.cols == c.hidden_size &&
         (c.num_heads == 24 || c.num_heads == 16) && c.num_kv_heads == 2 &&
@@ -3009,14 +2992,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         prepared = PrepareAttentionKv(
             s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
             s_.q, s_.attn_gate, s.k_cache_kv, s.v_cache_kv,
-            rocm::KvCodecOf(options_.kv_format), KvKeyRange(options_.kv_format),
-            KvValueRange(options_.kv_format),
-            KvKeyBlockBytes(options_.kv_format),
-            KvValueBlockBytes(options_.kv_format), n_tokens, c.num_heads,
-            c.num_kv_heads, c.head_dim, c.rotary_dim, pos, c.rope_theta,
-            c.rms_eps, stream_, s.rope, prefill_phase,
-            KvKeyRotateMode(options_.kv_format),
-            KvValueRotateMode(options_.kv_format));
+            rocm::KvCodecOf(options_.kv_format), KvKeyRange(options_),
+            KvValueRange(options_), KvKeyBlockBytes(options_),
+            KvValueBlockBytes(options_), n_tokens, c.num_heads, c.num_kv_heads,
+            c.head_dim, c.rotary_dim, pos, c.rope_theta, c.rms_eps, stream_,
+            s.rope, prefill_phase, KvKeyRotateMode(options_));
       } else {
         prepared = PrepareAttention(
             s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
@@ -3051,17 +3031,15 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     Rope(s_.k, n_tokens, c.num_kv_heads, c.head_dim, c.rotary_dim, pos,
          c.rope_theta, stream_, s.rope, yarn_);
     if (KvBlocked(options_.kv_format)) {
-      QuantizeKvRows(
-          s_.k, kv_row, c.head_dim, s.k_cache_kv, kv_row, c.num_kv_heads,
-          c.head_dim, n_tokens, rocm::KvCodecOf(options_.kv_format),
-          KvKeyRange(options_.kv_format), KvKeyBlockBytes(options_.kv_format),
-          pos, stream_, KvKeyRotateMode(options_.kv_format));
-      QuantizeKvRows(s_.v, kv_row, c.head_dim, s.v_cache_kv, kv_row,
+      QuantizeKvRows(s_.k, kv_row, c.head_dim, s.k_cache_kv, kv_row,
                      c.num_kv_heads, c.head_dim, n_tokens,
-                     rocm::KvCodecOf(options_.kv_format),
-                     KvValueRange(options_.kv_format),
-                     KvValueBlockBytes(options_.kv_format), pos, stream_,
-                     KvValueRotateMode(options_.kv_format));
+                     rocm::KvCodecOf(options_.kv_format), KvKeyRange(options_),
+                     KvKeyBlockBytes(options_), pos, stream_,
+                     KvKeyRotateMode(options_));
+      QuantizeKvRows(
+          s_.v, kv_row, c.head_dim, s.v_cache_kv, kv_row, c.num_kv_heads,
+          c.head_dim, n_tokens, rocm::KvCodecOf(options_.kv_format),
+          KvValueRange(options_), KvValueBlockBytes(options_), pos, stream_);
     } else {
       StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
       StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
@@ -3077,10 +3055,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         const std::size_t elems = std::size_t{kv_row};
         std::size_t k_row = 0, v_row = 0;
         if (KvBlocked(options_.kv_format)) {
-          k_row =
-              KvBlockedRowBytes(kv_row, KvKeyBlockBytes(options_.kv_format));
-          v_row =
-              KvBlockedRowBytes(kv_row, KvValueBlockBytes(options_.kv_format));
+          k_row = KvBlockedRowBytes(kv_row, KvKeyBlockBytes(options_));
+          v_row = KvBlockedRowBytes(kv_row, KvValueBlockBytes(options_));
         } else {
           k_row = elems * sizeof(__half);
           v_row = k_row;
@@ -3202,18 +3178,15 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     attn_in.heads = c.num_heads;
     attn_in.kv_heads = c.num_kv_heads;
     if (options_.kv_format == KvFormat::kQ8) {
-      attn_in.k_codec = KvKeyIs4Bit(options_.kv_format)
-                            ? attn_disp::DispatchCodec::kQ4
-                            : attn_disp::DispatchCodec::kQ8;
-      attn_in.v_codec = KvValueIs4Bit(options_.kv_format)
-                            ? attn_disp::DispatchCodec::kQ4
-                            : attn_disp::DispatchCodec::kQ8;
+      attn_in.k_codec = KvKeyIs4Bit(options_) ? attn_disp::DispatchCodec::kQ4
+                                              : attn_disp::DispatchCodec::kQ8;
+      attn_in.v_codec = KvValueIs4Bit(options_) ? attn_disp::DispatchCodec::kQ4
+                                                : attn_disp::DispatchCodec::kQ8;
     } else if (options_.kv_format == KvFormat::kFp8) {
       attn_in.k_codec = attn_disp::DispatchCodec::kFp8;
       attn_in.v_codec = attn_disp::DispatchCodec::kFp8;
     }
-    attn_in.kv_rotated = KvKeyRotateMode(options_.kv_format) != 0 ||
-                         KvValueRotateMode(options_.kv_format) != 0;
+    attn_in.kv_rotated = KvKeyRotateMode(options_) != 0;
     attn_in.window = 0;  // dense here (sparse excluded above)
     const attn_disp::AttentionRoute attn_route = attn_disp::RouteAttention(
         attn_in, attn_disp::AttentionDispatchPolicy::WithEnvDefaults());
@@ -3253,10 +3226,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
           return false;
         const bool i8_kv = KvBlocked(options_.kv_format) &&
                            options_.kv_format == KvFormat::kQ8 && UseWmmaI8();
-        const std::uint32_t kbb =
-            i8_kv ? KvKeyBlockBytes(options_.kv_format) : 0;
-        const std::uint32_t vbb =
-            i8_kv ? KvValueBlockBytes(options_.kv_format) : 0;
+        const std::uint32_t kbb = i8_kv ? KvKeyBlockBytes(options_) : 0;
+        const std::uint32_t vbb = i8_kv ? KvValueBlockBytes(options_) : 0;
         const __half* kk = nullptr;
         const __half* vv = nullptr;
         if (i8_kv) {
@@ -3287,9 +3258,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                    mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
                    pos0 + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
                    c.compress_ratio, stream_, last, kbb, vbb,
-                   i8_kv ? (KvKeyRotateMode(options_.kv_format) != 0
-                                ? 2U
-                                : WmmaI8Mode())
+                   i8_kv ? (KvKeyRotateMode(options_) != 0 ? 2U : WmmaI8Mode())
                          : 0U)) &&
               (dense_rows == 0 || (last && dense_rows != rows) ||
                WmmaCausalAttention(
@@ -3297,9 +3266,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                    mask_words_, s_.ctx + at(0), dense_rows, pos0, c.num_heads,
                    c.num_kv_heads, c.head_dim, c.compress_ratio, stream_, last,
                    kbb, vbb,
-                   i8_kv ? (KvKeyRotateMode(options_.kv_format) != 0
-                                ? 2U
-                                : WmmaI8Mode())
+                   i8_kv ? (KvKeyRotateMode(options_) != 0 ? 2U : WmmaI8Mode())
                          : 0U));
         }
         return ok;
@@ -3383,8 +3350,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   attn_in.heads = c.num_heads;
   attn_in.kv_heads = c.num_kv_heads;
   if (KvBlocked(options_.kv_format)) {
-    const bool k4 = KvKeyIs4Bit(options_.kv_format);
-    const bool v4 = KvValueIs4Bit(options_.kv_format);
+    const bool k4 = KvKeyIs4Bit(options_);
+    const bool v4 = KvValueIs4Bit(options_);
     attn_in.k_codec =
         k4 ? attn_disp::DispatchCodec::kQ4 : attn_disp::DispatchCodec::kQ8;
     attn_in.v_codec =
@@ -3392,8 +3359,7 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     if (options_.kv_format == rocm::KvFormat::kFp8)
       attn_in.k_codec = attn_in.v_codec = attn_disp::DispatchCodec::kFp8;
   }
-  attn_in.kv_rotated = KvKeyRotateMode(options_.kv_format) != 0 ||
-                       KvValueRotateMode(options_.kv_format) != 0;
+  attn_in.kv_rotated = KvKeyRotateMode(options_) != 0;
   attn_in.window = 0;
   attn_in.is_verify = is_verify;
   const attn_disp::AttentionRoute attn_route =
@@ -3428,8 +3394,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
       rocm::AttentionKv(s_.q, s.k_cache_kv, s.v_cache_kv, mask, mask_words_,
                         s_.ctx, split ? s_.attn_partials : nullptr, use_splits,
                         n_tokens, pos, c.num_heads, c.num_kv_heads, c.head_dim,
-                        c.compress_ratio, KvKeyBlockBytes(options_.kv_format),
-                        KvValueBlockBytes(options_.kv_format),
+                        c.compress_ratio, KvKeyBlockBytes(options_),
+                        KvValueBlockBytes(options_),
                         rocm::KvCodecOf(options_.kv_format), stream_);
     }
   } else {
@@ -4586,7 +4552,8 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
 
 template<typename Visit>
 std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
-                                     const Session* session, Visit&& visit) {
+                                     const Session* session,
+                                     Visit&& visit) const {
   std::uint64_t offset = sizeof(SnapshotHeader);
   const auto region = [&](void* device, std::uint64_t bytes, const char* what,
                           std::uint64_t row_bytes = 0, bool draft = false,
@@ -4627,13 +4594,11 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
   // bytes when the stored format carries the 4-bit value grid.
   const std::uint64_t kv_row_bytes =
       h.kv_elem_bytes == 1
-          ? (std::uint64_t{h.kv_row} + 31) / 32 *
-                KvKeyBlockBytes(static_cast<KvFormat>(h.kv_format))
+          ? (std::uint64_t{h.kv_row} + 31) / 32 * KvKeyBlockBytes(options_)
           : std::uint64_t{h.kv_row} * kv_elem;
   const std::uint64_t kv_value_row_bytes =
       h.kv_elem_bytes == 1
-          ? (std::uint64_t{h.kv_row} + 31) / 32 *
-                KvValueBlockBytes(static_cast<KvFormat>(h.kv_format))
+          ? (std::uint64_t{h.kv_row} + 31) / 32 * KvValueBlockBytes(options_)
           : std::uint64_t{h.kv_row} * kv_elem;
   const std::uint64_t kv_bytes = std::uint64_t{h.position} * kv_row_bytes;
   const std::uint64_t kv_value_bytes =
@@ -4706,13 +4671,11 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
       return 0;
     const std::uint64_t mtp_row_bytes =
         h.kv_elem_bytes == 1
-            ? (std::uint64_t{h.kv_row} + 31) / 32 *
-                  KvKeyBlockBytes(static_cast<KvFormat>(h.kv_format))
+            ? (std::uint64_t{h.kv_row} + 31) / 32 * KvKeyBlockBytes(options_)
             : std::uint64_t{h.kv_row} * kv_elem;
     const std::uint64_t mtp_value_row_bytes =
         h.kv_elem_bytes == 1
-            ? (std::uint64_t{h.kv_row} + 31) / 32 *
-                  KvValueBlockBytes(static_cast<KvFormat>(h.kv_format))
+            ? (std::uint64_t{h.kv_row} + 31) / 32 * KvValueBlockBytes(options_)
             : std::uint64_t{h.kv_row} * kv_elem;
     const std::uint64_t mtp_kv_bytes =
         std::uint64_t{h.mtp_position} * mtp_row_bytes;
@@ -5602,12 +5565,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
       if (!PrepareAttentionKv(
               s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr, nullptr,
               attn.k_cache_kv, attn.v_cache_kv,
-              rocm::KvCodecOf(options_.kv_format),
-              KvKeyRange(options_.kv_format), KvValueRange(options_.kv_format),
-              KvKeyBlockBytes(options_.kv_format),
-              KvValueBlockBytes(options_.kv_format), n, 0, c.num_kv_heads,
-              c.head_dim, c.rotary_dim, &session.control_->mtp_position,
-              c.rope_theta, c.rms_eps, stream_, attn.rope)) {
+              rocm::KvCodecOf(options_.kv_format), KvKeyRange(options_),
+              KvValueRange(options_), KvKeyBlockBytes(options_),
+              KvValueBlockBytes(options_), n, 0, c.num_kv_heads, c.head_dim,
+              c.rotary_dim, &session.control_->mtp_position, c.rope_theta,
+              c.rms_eps, stream_, attn.rope)) {
         AssignError(error_msg, "MTP cache projection failed");
         return false;
       }

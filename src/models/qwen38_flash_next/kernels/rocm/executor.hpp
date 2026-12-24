@@ -280,6 +280,9 @@ public:
     /// KV cache element format: kF16 keeps the plain half rows, kQ8 and kFp8
     /// share the blocked layout. See rocm::KvFormat.
     KvFormat kv_format{KvFormat::kF16};
+    /// Packed 4-bit key and value grids of kQ8, fixed when the model loads.
+    bool kv_key_4bit{false};
+    bool kv_value_4bit{false};
     /// Largest session context. Zero selects the native context; values
     /// above it require YaRN (Config::MaxContextLength()).
     std::uint32_t max_context{0};
@@ -519,8 +522,8 @@ private:
   /// (device pointer or null when sizing, payload offset, bytes, name).
   /// Returns the payload size, or 0 once a visit failed.
   template<typename Visit>
-  static std::uint64_t WalkSnapshot(const SnapshotHeader& h,
-                                    const Session* session, Visit&& visit);
+  std::uint64_t WalkSnapshot(const SnapshotHeader& h, const Session* session,
+                             Visit&& visit) const;
 
   /// An activation batch quantized once for the decode GEMVs; `data` is
   /// null when the batch is wide enough for the tiled path.

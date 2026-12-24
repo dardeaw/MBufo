@@ -37,7 +37,7 @@ Load-time conversions: `IQ4_XS` tensors become `Q4_0`; fused tensors
 
 ```sh
 mbufo serve llm --model <models-dir>/qwen4-35b-a3b/MXFP4_MOE/Qwen4-35B-A3B-MXFP4_MOE.gguf \
-  --kv-quant q8 -c 262144 --sessions 2 --think off
+  --kv-quant q8 -c 262144 --sessions 2
 ```
 
 Speculative decoding is **opt-in per launch**: add `--speculative mtp
@@ -56,6 +56,10 @@ Qwen4 uses the compact `<think></think>` framing (not the Qwen3.8 form).
 Thinking effort follows the Qwen family contract `{low, medium, xhigh}`
 (default `xhigh`); `high` collapses to `medium`, reported in
 `X-Mbufo-Reasoning-Applied`.
+
+The server never runs this model without thinking. `--think off`,
+`enable_thinking: false`, `reasoning_effort: none` or `minimal` and a zero
+reasoning budget all run at `low`.
 
 ## Status
 

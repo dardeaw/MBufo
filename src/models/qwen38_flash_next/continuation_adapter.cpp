@@ -253,6 +253,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(model_->PrefillCapacity());
   put(model_->DecodeConcurrency());
   put(KvQuantId(model_->KvCacheQuant()));  // F16/Q8/FP8 must not mix.
+  if (model_->KvValue4Bit())
+    put(1);  // Earlier 4-bit values may hold rotated blocks.
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
 }

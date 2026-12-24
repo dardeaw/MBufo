@@ -121,10 +121,9 @@ public:
   [[nodiscard]] bool KvCacheBlocked() const noexcept {
     return options_.kv_cache_quant != "f16";
   }
-  /// Packed 4-bit key grid (MBUFO_KV_Q4); only the blocked Q8 codec has it.
-  [[nodiscard]] bool KvKey4Bit() const noexcept;
-  /// Packed 4-bit value grid (MBUFO_KV_V4); only the blocked Q8 codec has it.
-  [[nodiscard]] bool KvValue4Bit() const noexcept;
+  /// Packed 4-bit key and value grids of this model's blocked Q8 cache.
+  [[nodiscard]] bool KvKey4Bit() const noexcept { return kv_key_4bit_; }
+  [[nodiscard]] bool KvValue4Bit() const noexcept { return kv_value_4bit_; }
   /// Raw KV precision selector ("f16" / "q8"). Part of cache identity,
   /// so snapshots must never be mixed across formats.
   [[nodiscard]] const std::string& KvCacheQuant() const noexcept {
@@ -149,6 +148,8 @@ public:
 private:
   Model() = default;
 
+  bool kv_key_4bit_{false};
+  bool kv_value_4bit_{false};
   ModelOptions options_;
   std::shared_ptr<core::GgufReader> reader_;
   std::shared_ptr<core::GgufReader> mtp_reader_;

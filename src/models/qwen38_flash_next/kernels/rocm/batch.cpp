@@ -79,27 +79,13 @@ bool UseWmmaI8() {
   }();
   return on;
 }
-[[nodiscard]] std::uint32_t MixedKvKeyBytes() {
-  const char* q4 = std::getenv("MBUFO_KV_Q4");
-  const bool is_q4 = q4 != nullptr && *q4 != '\0' && *q4 != '0';
-  return is_q4 ? kKvKey4BitBlockBytes : kKvKeyBlockBytes;
+[[nodiscard]] std::uint32_t MixedKvBytes(bool is_4bit) {
+  return is_4bit ? kKvValue4BitBlockBytes : kKvKeyBlockBytes;
 }
-[[nodiscard]] std::uint32_t MixedKvValueBytes() {
-  const char* v4 = std::getenv("MBUFO_KV_V4");
-  const bool is_v4 = v4 != nullptr && *v4 != '\0' && *v4 != '0';
-  return is_v4 ? kKvValue4BitBlockBytes : kKvKeyBlockBytes;
-}
-[[nodiscard]] float MixedKvKeyRange(KvFormat format) {
+[[nodiscard]] float MixedKvRange(KvFormat format, bool is_4bit) {
   if (format == KvFormat::kFp8)
     return 448.0F;
-  const char* q4 = std::getenv("MBUFO_KV_Q4");
-  return (q4 != nullptr && *q4 != '\0' && *q4 != '0') ? 7.0F : 127.0F;
-}
-[[nodiscard]] float MixedKvValueRange(KvFormat format) {
-  if (format == KvFormat::kFp8)
-    return 448.0F;
-  const char* v4 = std::getenv("MBUFO_KV_V4");
-  return (v4 != nullptr && *v4 != '\0' && *v4 != '0') ? 7.0F : 127.0F;
+  return is_4bit ? 7.0F : 127.0F;
 }
 }  // namespace
 
@@ -411,12 +397,13 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                       nullptr, l.attn_k_norm.f32(), nullptr, nullptr,
                       session.mtp_.k_cache_kv, session.mtp_.v_cache_kv,
                       KvCodecOf(options_.kv_format),
-                      MixedKvKeyRange(options_.kv_format),
-                      MixedKvValueRange(options_.kv_format), MixedKvKeyBytes(),
-                      MixedKvValueBytes(), n, 0, c.num_kv_heads, c.head_dim,
-                      c.rotary_dim, &session.control_->mtp_position,
-                      c.rope_theta, c.rms_eps, stream_,
-                      session.vision_input_.rope())
+                      MixedKvRange(options_.kv_format, options_.kv_key_4bit),
+                      MixedKvRange(options_.kv_format, options_.kv_value_4bit),
+                      MixedKvBytes(options_.kv_key_4bit),
+                      MixedKvBytes(options_.kv_value_4bit), n, 0,
+                      c.num_kv_heads, c.head_dim, c.rotary_dim,
+                      &session.control_->mtp_position, c.rope_theta, c.rms_eps,
+                      stream_, session.vision_input_.rope())
                 : PrepareAttention(
                       base.qg + std::size_t{offsets[i]} * kv.rows, kv.rows,
                       nullptr, l.attn_k_norm.f32(), nullptr, nullptr,
@@ -1334,8 +1321,8 @@ bool Executor::ForwardBatch(std::span<const BatchItem> items,
             const char* e = std::getenv("MBUFO_KV_Q4_ROT");
             return e == nullptr ? std::string_view{} : std::string_view{e};
           }()) == 0;
-      const std::uint32_t i8_kbb = MixedKvKeyBytes();
-      const std::uint32_t i8_vbb = MixedKvValueBytes();
+      const std::uint32_t i8_kbb = MixedKvBytes(options_.kv_key_4bit);
+      const std::uint32_t i8_vbb = MixedKvBytes(options_.kv_value_4bit);
       for (std::size_t i = 0; i < items.size(); ++i) {
         if (wide && i == chunk_index)
           continue;
