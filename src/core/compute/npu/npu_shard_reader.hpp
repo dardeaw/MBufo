@@ -14,16 +14,19 @@
 // switches npu_quant_models.cpp over to this header and deletes the copy.
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/compute/npu/npu_safetensors_bridge.hpp"
 
@@ -110,34 +113,16 @@ class NpuShardReader {
       }
       return false;
     }
-    std::vector<std::uint8_t> raw;
-    if (!shard->ReadChunk(*entry, 0, entry->ByteSize(), raw, error)) {
+    if (entry->dtype != "F32" && entry->dtype != "BF16" &&
+        entry->dtype != "F16") {
+      if (error != nullptr) {
+        *error =
+            "unsupported dtype " + entry->dtype + " in " + std::string(name);
+      }
       return false;
     }
     out->resize(expected_elems);
-    if (entry->dtype == "F32") {
-      std::memcpy(out->data(), raw.data(), expected_elems * sizeof(float));
-      return true;
-    }
-    if (entry->dtype == "BF16") {
-      const auto* u16 = reinterpret_cast<const std::uint16_t*>(raw.data());
-      for (std::size_t i = 0; i < expected_elems; ++i) {
-        (*out)[i] = Bf16BitsToFloat(u16[i]);
-      }
-      return true;
-    }
-    if (entry->dtype == "F16") {
-      const auto* u16 = reinterpret_cast<const std::uint16_t*>(raw.data());
-      for (std::size_t i = 0; i < expected_elems; ++i) {
-        (*out)[i] = NpuFp16BitsToFloat(u16[i]);
-      }
-      return true;
-    }
-    if (error != nullptr) {
-      *error =
-          "unsupported dtype " + entry->dtype + " in " + std::string(name);
-    }
-    return false;
+    return ReadRange(*shard, *entry, 0, expected_elems, out->data(), error);
   }
 
   /// Reads a subset of rows `ids` from a 2D embedding table `[vocab, dim]`
@@ -188,32 +173,56 @@ class NpuShardReader {
       if (error != nullptr) *error = "missing tensor: " + std::string(name);
       return false;
     }
-    const std::size_t elem_bytes = (entry->dtype == "F32") ? 4u : 2u;
-    const std::uint64_t off =
-        static_cast<std::uint64_t>(row0) * cols * elem_bytes;
     const std::size_t count = num_rows * cols;
-    std::vector<std::uint8_t> raw;
-    if (!shard->ReadChunk(*entry, off, count * elem_bytes, raw, error)) {
-      return false;
-    }
     out->resize(count);
-    if (entry->dtype == "F32") {
-      std::memcpy(out->data(), raw.data(), count * sizeof(float));
-    } else if (entry->dtype == "BF16") {
-      const auto* u16 = reinterpret_cast<const std::uint16_t*>(raw.data());
-      for (std::size_t i = 0; i < count; ++i) {
-        (*out)[i] = Bf16BitsToFloat(u16[i]);
-      }
-    } else {
-      const auto* u16 = reinterpret_cast<const std::uint16_t*>(raw.data());
-      for (std::size_t i = 0; i < count; ++i) {
-        (*out)[i] = NpuFp16BitsToFloat(u16[i]);
-      }
-    }
-    return true;
+    return ReadRange(*shard, *entry, row0 * cols, count, out->data(), error);
   }
 
  private:
+   /// Elements [first, first + count) of a tensor as F32. Threads read and
+   /// convert their own pieces: one sequential read and conversion was most of
+   /// the first-use cost of a model.
+   [[nodiscard]] static bool ReadRange(const SafetensorsIndex& shard,
+                                       const SafetensorEntry& entry,
+                                       std::size_t first, std::size_t count,
+                                       float* out, std::string* error) {
+     const bool f32 = entry.dtype == "F32", bf16 = entry.dtype == "BF16";
+     std::atomic<bool> ok{true};
+     std::mutex error_mu;
+     PoolFor(
+         count,
+         [&](std::size_t b, std::size_t e) {
+           std::string message;
+           std::vector<std::uint16_t> raw;
+           constexpr std::size_t kPiece = std::size_t{1} << 19U;
+           for (std::size_t i = b; i < e && ok; i += kPiece) {
+             const std::size_t n = std::min(kPiece, e - i);
+             void* dst = out + i;
+             if (!f32) {
+               raw.resize(n);
+               dst = raw.data();
+             }
+             const std::size_t width = f32 ? 4U : 2U;
+             if (!shard.ReadInto(entry, std::uint64_t{first + i} * width,
+                                 n * width, dst, &message)) {
+               const std::lock_guard<std::mutex> lock(error_mu);
+               if (ok.exchange(false) && error != nullptr)
+                 *error = message;
+               return;
+             }
+             if (bf16) {
+               for (std::size_t j = 0; j < n; ++j)
+                 out[i + j] = Bf16BitsToFloat(raw[j]);
+             } else if (!f32) {
+               for (std::size_t j = 0; j < n; ++j)
+                 out[i + j] = NpuFp16BitsToFloat(raw[j]);
+             }
+           }
+         },
+         std::size_t{1} << 19U);
+     return ok;
+   }
+
   std::vector<SafetensorsIndex> shards_;
 };
 

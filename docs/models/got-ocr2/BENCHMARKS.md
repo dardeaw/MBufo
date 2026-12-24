@@ -10,6 +10,18 @@ Execution path: **XDNA2 NPU** Q8 decoder + host SAM attention (bias unsupported 
 | Linux (`.55`) | Decode | 27–31 ms / tok | NPU Q8 (`qkv_bias=true`, not fused yet) |
 | Windows (`:8741`) | `/v1/ocr` chart (`build_got_bundle.py`) | ~32 s | `1aaca157` |
 
+## Windows (Krackan XDNA2, 2026-12-25)
+
+Chart question on `/v1/chat/completions`, greedy, one run each. Layers without a
+fused kernel now decode on the host in int8 instead of one NPU dispatch per matrix.
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Repeated image, 15 tokens | about 1.0 s | **0.24 s** |
+
+The text is unchanged. A first request with a new image takes about 11 s, mostly the
+host vision encoder (7.4 s).
+
 ## Correctness
 
 | Check | Result |

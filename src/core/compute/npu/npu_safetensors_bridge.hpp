@@ -162,6 +162,14 @@ class SafetensorsIndex {
                                std::uint64_t rel_offset, std::size_t byte_count,
                                std::vector<std::uint8_t>& out,
                                std::string* error = nullptr) const {
+    out.resize(byte_count);
+    return ReadInto(entry, rel_offset, byte_count, out.data(), error);
+  }
+
+  /// ReadChunk into caller memory. Safe to call from several threads.
+  [[nodiscard]] bool ReadInto(const SafetensorEntry& entry,
+                              std::uint64_t rel_offset, std::size_t byte_count,
+                              void* out, std::string* error = nullptr) const {
     const std::uint64_t total = entry.ByteSize();
     if (rel_offset > total || byte_count > total - rel_offset) {
       if (error != nullptr) {
@@ -177,9 +185,8 @@ class SafetensorsIndex {
     const std::uint64_t abs_off =
         data_base_offset_ + entry.data_begin + rel_offset;
     ifs.seekg(static_cast<std::streamoff>(abs_off), std::ios::beg);
-    out.resize(byte_count);
     if (byte_count > 0) {
-      ifs.read(reinterpret_cast<char*>(out.data()),
+      ifs.read(static_cast<char*>(out),
                static_cast<std::streamsize>(byte_count));
       if (static_cast<std::size_t>(ifs.gcount()) != byte_count) {
         if (error != nullptr) {

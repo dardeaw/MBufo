@@ -16,9 +16,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <span>
@@ -27,16 +27,17 @@
 #include <vector>
 
 #include "src/core/compute/kv_cache/gqa_kv_cache.hpp"
-#include "src/core/compute/npu/npu_host_math.hpp"
-#include "src/core/compute/npu/npu_host_threads.hpp"
-#include "src/core/compute/npu/npu_row_q8_head.hpp"
-#include "src/core/compute/npu/npu_quant_gemm.hpp"
-#include "src/core/compute/npu/npu_decode_layer.hpp"
-#include "src/core/compute/npu/npu_lm_head.hpp"
-#include "src/core/compute/npu/npu_snapshot.hpp"
 #include "src/core/compute/npu/npu_blocked_kv_attn.hpp"
-#include "src/core/engine/continuation_contract.hpp"
+#include "src/core/compute/npu/npu_decode_layer.hpp"
+#include "src/core/compute/npu/npu_host_math.hpp"
+#include "src/core/compute/npu/npu_host_q8_rows.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/compute/npu/npu_lm_head.hpp"
+#include "src/core/compute/npu/npu_quant_gemm.hpp"
+#include "src/core/compute/npu/npu_row_q8_head.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
+#include "src/core/compute/npu/npu_snapshot.hpp"
+#include "src/core/engine/continuation_contract.hpp"
 
 namespace mbufo::core::npu {
 
@@ -774,8 +775,10 @@ public:
   /// frees the retained matrices; later prefills stream them again.
   void SetCacheWeights(bool on) {
     cfg_.cache_weights = on;
-    if (!on)
+    if (!on) {
       wcache_.clear();
+      host_rows_.clear();
+    }
   }
 
   /// Prefill `T` hidden rows [T, hidden]; fills KV cache, sets pos=T,
@@ -1359,6 +1362,17 @@ private:
       double t0;
       ~LinTimer() { qwen3_detail::g_prof[1] += qwen3_detail::NowMs() - t0; }
     } lin_timer{tl0};
+    if (UseHostRows(M)) {
+      std::vector<float> up(M * F);
+      gate_out->resize(M * F);
+      if (!HostLinear(gate_w, x.data(), M, F, K, gate_out->data(), npu_ms,
+                      error) ||
+          !HostLinear(up_w, x.data(), M, F, K, up.data(), npu_ms, error))
+        return false;
+      for (std::size_t i = 0; i < M * F; ++i)
+        (*gate_out)[i] = qwen3_detail::SiluLocal((*gate_out)[i]) * up[i];
+      return true;
+    }
     const std::size_t Nsum = 2u * F;
     const std::string key = gate_w + "+fused2";
     auto it = wcache_.find(key);
@@ -1418,6 +1432,15 @@ private:
       double t0;
       ~LinTimer() { qwen3_detail::g_prof[1] += qwen3_detail::NowMs() - t0; }
     } lin_timer{tl0};
+    if (UseHostRows(M)) {
+      for (std::size_t i = 0; i < names.size(); ++i) {
+        outs[i]->resize(M * Ns[i]);
+        if (!HostLinear(names[i], x.data(), M, Ns[i], K, outs[i]->data(),
+                        npu_ms, error))
+          return false;
+      }
+      return true;
+    }
     std::size_t Nsum = 0;
     for (auto n : Ns)
       Nsum += n;
@@ -1476,6 +1499,11 @@ private:
       double t0;
       ~LinTimer() { qwen3_detail::g_prof[1] += qwen3_detail::NowMs() - t0; }
     } lin_timer{tl0};
+    if (UseHostRows(M)) {
+      y->resize(M * N);
+      return HostLinear(weight_name, x.data(), M, N, K, y->data(), npu_ms,
+                        error);
+    }
     QuantWeightMatrix local;
     const QuantWeightMatrix* qm = &local;
     if (cfg_.cache_weights) {
@@ -1505,6 +1533,33 @@ private:
     }
     y->resize(M * N);
     return GemmPadded(x.data(), M, *qm, N, K, y->data(), npu_ms, error);
+  }
+
+  /// Token decode and very short prefills: a dispatch per small matrix costs
+  /// more than the host multiply. Layers with a fused kernel do not get here.
+  [[nodiscard]] bool UseHostRows(std::size_t M) const {
+    return M <= HostQ8Rows::kHostRows && cfg_.cache_weights && !host_ &&
+           (mode_ == NpuQuantMode::kQ8Bfp16 ||
+            mode_ == NpuQuantMode::kQ4Q4nx) &&
+           HostQ8Rows::Supported();
+  }
+
+  [[nodiscard]] bool HostLinear(const std::string& name, const float* x,
+                                std::size_t M, std::size_t N, std::size_t K,
+                                float* y, double* ms, std::string* error) {
+    const double t0 = qwen3_detail::NowMs();
+    auto it = host_rows_.find(name);
+    if (it == host_rows_.end()) {
+      std::vector<float> w;
+      if (!reader_.ReadF32(name, N * K, &w, error))
+        return false;
+      it = host_rows_.try_emplace(name).first;
+      it->second.Set(w.data(), N, K);
+    }
+    it->second.Multiply(x, M, y);
+    if (ms != nullptr)
+      *ms += qwen3_detail::NowMs() - t0;
+    return true;
   }
 
   static std::size_t Up256(std::size_t v) { return (v + 255u) / 256u * 256u; }
@@ -2681,6 +2736,7 @@ private:
   kv::GqaKvCache kv_;
   blocked_attn::BlockedKvCache blocked_kv_;
   std::unordered_map<std::string, std::unique_ptr<QuantWeightMatrix>> wcache_;
+  std::unordered_map<std::string, HostQ8Rows> host_rows_;
   std::unordered_map<std::string, RowQ8Head> rowq8_cache_;
   std::unordered_map<std::string, HostLmHeadQ4> rowq4_cache_;
   std::vector<float> final_norm_w_;

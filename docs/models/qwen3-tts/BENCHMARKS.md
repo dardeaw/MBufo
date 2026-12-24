@@ -39,7 +39,9 @@ Same voice-clone request sent twice to a fresh server, seed 42, 64 codec frames
 
 The second request failed because values left in the decode cache by the first one
 reduced the precision of the next. Both requests now return byte-identical audio,
-and Whisper transcribes it as the input text. The vocoder no longer synthesizes the
+and Whisper transcribes it as the input text. Running the predictor's short prefills
+(up to 4 rows) on the host in int8 then took the two requests to 15.2 s and **9.5 s**
+with the same audio bytes. The vocoder no longer synthesizes the
 reference audio; the remaining samples match the full decode to within 2e-7.
 
 ## Correctness

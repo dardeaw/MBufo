@@ -15,6 +15,19 @@ Dual-path model: **NPU** (`lfm3-vl-2b-npu`, safetensors LM on NPU Q4NX + host FP
 | `LFM3-VL-2B-BF16.gguf` (F16 device) | 3,526 | 36.0 |
 | **`LFM3-VL-2B-Q8_0.gguf`** | **4,808–5,159** | **82.8–85.5** |
 
+## Windows (Krackan XDNA2, 2026-12-25)
+
+Chart question on `/v1/chat/completions`, greedy, one run each. Layers without a
+fused kernel now decode on the host in int8 instead of one NPU dispatch per matrix.
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Decode | about 218 ms/token | **44 ms/token** |
+
+The host uses int8 weights made from the FP32 file instead of Q4, so the wording can
+differ; the chart values (28, 83, 15) are the same. A first request with a new image
+takes 14.7 s, mostly NPU prefill (8.7 s).
+
 ## Correctness
 
 | Check | Result |
