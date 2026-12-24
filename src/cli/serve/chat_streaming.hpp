@@ -568,8 +568,39 @@ private:
   }
 
   bool Emit(std::string_view piece, bool reasoning) {
-    if (!emit_piece_(piece, reasoning))
+    // Gemma sometimes samples the Unicode byte-map chars U+010A (Ċ)
+    // and U+0120 (Ġ) where the byte pieces for '\n' / ' ' belong
+    // (long-context degradation: outputs arrive with literal ĊĊ
+    // before headings instead of blank lines). Render them back to the
+    // whitespace they were sampled in place of. Byte accounting stays
+    // in raw-piece bytes so Finish() tail slicing remains aligned.
+    if (watch_envelope_ &&
+        (piece.find(std::string_view("\xC4\x8A", 2)) !=
+             std::string_view::npos ||
+         piece.find(std::string_view("\xC4\xA0", 2)) !=
+             std::string_view::npos)) {
+      std::string clean;
+      clean.reserve(piece.size());
+      for (std::size_t i = 0; i < piece.size();) {
+        const auto b0 = static_cast<unsigned char>(piece[i]);
+        const auto b1 = i + 1 < piece.size()
+                            ? static_cast<unsigned char>(piece[i + 1])
+                            : 0;
+        if (b0 == 0xC4 && b1 == 0x8A) {
+          clean += '\n';
+          i += 2;
+        } else if (b0 == 0xC4 && b1 == 0xA0) {
+          clean += ' ';
+          i += 2;
+        } else {
+          clean += piece[i++];
+        }
+      }
+      if (!emit_piece_(clean, reasoning))
+        return false;
+    } else if (!emit_piece_(piece, reasoning)) {
       return false;
+    }
     if (reasoning)
       emitted_reasoning_bytes_ += piece.size();
     return true;

@@ -367,6 +367,30 @@ ReasoningParts GemmaDialect::SplitReasoning(
     content.erase(open_pos, end + env.closer.size() - open_pos);
   }
   out.content = content;
+  // Same byte-map repair as the streaming filter: Gemma occasionally
+  // samples U+010A/U+0120 pieces where '\n'/' ' byte pieces belong.
+  const auto fix_byte_map_chars = [](std::string& text) {
+    std::string clean;
+    clean.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+      const auto b0 = static_cast<unsigned char>(text[i]);
+      const auto b1 = i + 1 < text.size()
+                          ? static_cast<unsigned char>(text[i + 1])
+                          : 0;
+      if (b0 == 0xC4 && b1 == 0x8A) {
+        clean += '\n';
+        i += 2;
+      } else if (b0 == 0xC4 && b1 == 0xA0) {
+        clean += ' ';
+        i += 2;
+      } else {
+        clean += text[i++];
+      }
+    }
+    text = std::move(clean);
+  };
+  fix_byte_map_chars(out.content);
+  fix_byte_map_chars(out.reasoning);
   const std::string_view extra_trim = TrimLocal(extra);
   if (!extra_trim.empty()) {
     out.found = true;
