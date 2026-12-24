@@ -46,14 +46,16 @@ Env (optional): `MBUFO_BASE_URL` (default `http://127.0.0.1:8741`), `MBUFO_API_K
 `server_config.json` stores `mcp` settings editable via **Settings > 🧩 MCP Server** in `/admin`:
 
 ```json
-"mcp": {
-  "enabled": true,
-  "auth_header": "",
-  "timeout_sec": 660,
-  "http_port": 8742,
-  "organs": {
-    "image_generation": {
-      "flux2-klein-4b-npu": { "steps": 4, "guidance_scale": 2.5 }
+{
+  "mcp": {
+    "enabled": true,
+    "auth_header": "",
+    "timeout_sec": 660,
+    "http_port": 8742,
+    "organs": {
+      "image_generation": {
+        "flux2-klein-4b-npu": { "steps": 4, "guidance_scale": 2.5 }
+      }
     }
   }
 }
