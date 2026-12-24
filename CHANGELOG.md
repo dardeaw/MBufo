@@ -3,6 +3,100 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.4.0 (2026-12-24) - Gemma4 vision/audio completion; prompt-cache, thinking-leak and image-TE hardening
+
+Minor release since v1.3.4. Deployed to production on `.55`
+(port 8741) as `mbufo-v1.2.0-r113`.
+
+### New features
+
+- **Gemma4 multimodal completion**: encoder-free vision projector
+  with soft-token splice, the 26B SigLIP2 tower path (gemma4v), and
+  native audio (gemma4ua raw-waveform frames; the gemma4a conformer
+  tower for E2B/E4B with mel frontend, subsampling convs, chunked
+  attention/RPE and light-conv modules). Path-only loads auto-attach
+  the supported mmproj/MTP companions; catalog badges derive from
+  the mmproj actually present (26B correctly claims no AUDIO).
+- **Forced reasoning-envelope interface** for every dialect and NPU
+  vision kind: unknown kinds fail loudly instead of leaking raw
+  think markup into content.
+
+### Bug fixes
+
+- **Gemma4 session reuse served stale prefixes** after decode
+  (empty replies): the zero-delta Sync shortcut now requires the
+  state frontier to equal the ledger length, and runner
+  invalidation resets the engine session so a previous image's KV
+  cannot survive under identical soft-token ids.
+- **Prompt cache actually engages for large prompts**: capture cap
+  scaled to snapshot budget/16, WriteSnapshot copies compacted SWA
+  rows from slot 0, restore rebases from payload origins, and the
+  intermediate-checkpoint cap scales the same way (a 12K-token
+  opencode prompt repeats at 0.3s vs 14.4s; q8 reuse via the
+  2048-grid checkpoint).
+- **MTP blocked-mirror fault on long q8 prompts**: the mirror
+  dequantized from `origin+from` instead of compacted slot `from`,
+  reading past the window-sized SWA allocation (GPU fault).
+- **Thinking leaks, again**: structured generation honors the
+  dialect envelope; legacy `/v1/completions` routes through the
+  dialect split; the streaming filter no longer latches the
+  Harmony parser on Gemma `<|channel|>` emissions (shape-based
+  latch) and watches mid-content thought channels (repeated
+  open/close loops and stray closers are swallowed, never prose);
+  buffered Gemma splitting strips subsequent envelope pairs.
+  SentencePiece detokenization replaces every U+2581 marker and
+  decodes `<0xXX>` byte pieces.
+- **Admin UI**: an HF `401 hf_auth_required` (gated repo without a
+  server token) no longer pops the Web UI unlock overlay; the
+  download modal now explains how to download manually into the
+  model directory.
+- **Catalog honesty**: files under `draft/` directories classify
+  as drafts regardless of name; split-GGUF cards report expected/
+  present shard counts and `actionable=false` when shards are
+  missing instead of advertising an unloadable model.
+- **`reasoning_effort: minimal`** on families whose native steps
+  start at low now disables thinking instead of collapsing to
+  brief-thinking (small Qwen3.5 models looped inside it forever).
+- **NPU vision**: Qwen3-VL-2B / LFM3-VL-2B use the closed
+  empty-think generation prompt (they previously answered inside
+  a forced-open think block and produced empty completions).
+
+### Performance
+
+- **Image text encoders cache packed weights across requests**
+  (TeDecodeConfig.cache_weights plumbed through; enabled on all
+  three NPU image backends): warm `prompt_ms` drops roughly
+  17s -> 0.4-1.2s per image.
+- **MOSS**: SiTU activation and hidden-compaction threaded
+  (256px 2-step 39.0s -> 23.4s); default steps lowered 50 -> 12
+  after a quality ladder sweep (12 steps visually lossless vs the
+  50-step reference at 512px; explicit `steps` still overrides).
+- **Gemma4 decode/prefill**: Q6_K routed through the single-token
+  GEMV kernel, 16-wave blocks for d512 flash-WMMA prefill
+  (pp32k 672 -> 813 tok/s), row-chunk split-K decode for d512
+  group-16 full layers (tg-after-32K ~0.5 -> 20.7 tok/s class),
+  W8A8 prefill on by default.
+
+### Documentation
+
+- **Glimmer benchmarks refreshed** with the standard harness
+  (`tools/bench/v2fast_bench.py`, 2026-12-24): prefill 498 tok/s
+  @2K decaying to 314 @250K (completing through 250K), decode
+  12.5 tok/s plain and 55-60 tok/s structured with DFlash2.
+  Model card, card README and root README tables updated.
+
+### Validation (.55)
+
+- Full model-card harness (55 catalog entries: GPU
+  chat/embed/rerank, NPU vision, sidecars) with per-model eject +
+  RAM-return checks, prompt-cache repeat checks, vision/audio
+  probes where claimed; opencode CLI tool ladder (disk/CPU queries
+  through bash) for the configured gufo-provider models.
+- DeepSeek-V4.1-Flash IQ1_M/IQ1_S/IQ2_XXS shards completed from
+  the NAS archive and size-verified; all three refuse to load on
+  this 122 GiB host (409 insufficient_memory; IQ1_S is ~1.9 GiB
+  short of the estimator threshold) and are recorded as such.
+
 ## v1.3.4 (2026-12-23) - Glimmer speculative prefill stall fix; refreshed benchmark cards
 
 Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
