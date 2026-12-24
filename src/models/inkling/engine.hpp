@@ -407,7 +407,7 @@ private:
   float* d_kvmsg_{nullptr};  // [chunk, h] loop message: key stream
   float* d_msgv_{nullptr};   // [chunk, h] loop message: value stream
   float* d_msgm_{nullptr};   // [chunk, h] loop message: mlp stream
-  float* d_prevbank_{nullptr};  // [chunk, maxsnaps, h] frozen prev-pass bank
+  float* d_prevbank_{nullptr};  // [chunk, 2, h] frozen prev-pass bank
   float* d_snaps_{nullptr};  // [chunk, maxsnaps, h] token-major snapshot bank
   float* d_h5_{nullptr};     // [chunk, h] layer-5 exit (loop reset point)
   float* d_hsave_{nullptr};  // [chunk, h] pass snapshot (prev-pass hidden)

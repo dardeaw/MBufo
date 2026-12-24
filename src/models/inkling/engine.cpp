@@ -1438,7 +1438,7 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_kvmsg_, kChunk * h, "d_kvmsg") ||
       !alloc(&d_msgv_, kChunk * h, "d_msgv") ||
       !alloc(&d_msgm_, kChunk * h, "d_msgm") ||
-      !alloc(&d_prevbank_, kChunk * static_cast<std::size_t>(kMaxSnaps) * h,
+      !alloc(&d_prevbank_, kChunk * static_cast<std::size_t>(2) * h,
              "d_prevbank") ||
       !alloc(&d_snaps_, kChunk * static_cast<std::size_t>(kMaxSnaps) * h,
              "d_snaps") ||
@@ -2338,6 +2338,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     }
   };
   bool multi_gate_rel_done = false;
+  // Wide batches project K and V into the idle GEMM input scratch, so the
+  // short convolutions run out of place.
+  float* const k_raw = wide ? reinterpret_cast<float*>(d_x16_) : d_k_;
+  float* const v_raw =
+      wide ? k_raw + static_cast<std::size_t>(n) * kv_dim : d_v_;
   if (!is_global) {
     if (n >= 1 && n <= 8 && q_in == k && q_in == v &&
         preq_bytes_ >= core::compute::gemm::NarrowQ80PrequantBytes(n, h) &&
@@ -2376,29 +2381,29 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     } else if (!multi_gate_rel_done) {
       inkling_gemm_qin(lw.wq, d_q_, q_dim);
       if (q_in == k && q_in == v) {
-        inkling_gemm_qin(lw.wk, d_k_, kv_dim);
-        inkling_gemm_qin(lw.wv, d_v_, kv_dim);
+        inkling_gemm_qin(lw.wk, k_raw, kv_dim);
+        inkling_gemm_qin(lw.wv, v_raw, kv_dim);
       } else {
-        project(lw.wk, k, d_k_, kv_dim);
-        project(lw.wv, v, d_v_, kv_dim);
+        project(lw.wk, k, k_raw, kv_dim);
+        project(lw.wv, v, v_raw, kv_dim);
         qin_f16_ready = false; qin_prequantized = false;
       }
     }
-    kernels::StaticSconvForward(d_k_, sconv_k,
-                                static_cast<const float*>(lw.attn_k_conv.device),
-                                d_k_, n, kv_dim, kInvSqrt5, stream_, reinterpret_cast<float*>(d_x16_),
-                                pfx_k, pfx_stride_kv);
-    kernels::StaticSconvForward(d_v_, sconv_v,
-                                static_cast<const float*>(lw.attn_v_conv.device),
-                                d_v_, n, kv_dim, kInvSqrt5, stream_, reinterpret_cast<float*>(d_x16_),
-                                pfx_v, pfx_stride_kv);
+    kernels::StaticSconvForward(
+        k_raw, sconv_k, static_cast<const float*>(lw.attn_k_conv.device), d_k_,
+        n, kv_dim, kInvSqrt5, stream_, reinterpret_cast<float*>(d_x16_), pfx_k,
+        pfx_stride_kv);
+    kernels::StaticSconvForward(
+        v_raw, sconv_v, static_cast<const float*>(lw.attn_v_conv.device), d_v_,
+        n, kv_dim, kInvSqrt5, stream_, reinterpret_cast<float*>(d_x16_), pfx_v,
+        pfx_stride_kv);
   } else {
     // SWA/global layers only (blk.5/11/17/23): dynamic taps use the
     // precomputed d_conv_delta_ (k) above; v taps are projected here from
     // the post-norm V stream (reference KeyValueProjection input).
     inkling_gemm_qin(lw.wq, d_q_, q_dim);
-    project(lw.wk, k, d_k_, kv_dim);
-    project(lw.wv, v, d_v_, kv_dim);
+    project(lw.wk, k, k_raw, kv_dim);
+    project(lw.wv, v, v_raw, kv_dim);
     qin_f16_ready = false; qin_prequantized = false;
   DbgDump(layer, "klin", d_k_, n, kv_dim, stream_);
   DbgDump(layer, "vlin", d_v_, n, kv_dim, stream_);
@@ -2406,19 +2411,18 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   DbgDumpFull(layer, "vlin", d_v_, n, kv_dim, stream_);
   DbgDumpFullM(layer, "m-klin", d_k_, n, kv_dim, stream_);
   DbgDumpFullM(layer, "m-vlin", d_v_, n, kv_dim, stream_);
-    kernels::DynamicSconvForward(
-        d_k_, sconv_k,
-        static_cast<const float*>(lw.attn_k_conv.device), d_conv_delta_, d_k_,
-        n, kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_, reinterpret_cast<float*>(d_x16_),
-        pfx_k, pfx_stride_kv);
-    project(lw.attn_v_conv_proj, v, d_conv_delta_, 32);
-    qin_f16_ready = false; qin_prequantized = false;
-    DbgDump(layer, "delta-v", d_conv_delta_, n, 32, stream_);
-    kernels::DynamicSconvForward(
-        d_v_, sconv_v,
-        static_cast<const float*>(lw.attn_v_conv.device), d_conv_delta_, d_v_,
-        n, kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_, reinterpret_cast<float*>(d_x16_),
-        pfx_v, pfx_stride_kv);
+  kernels::DynamicSconvForward(
+      k_raw, sconv_k, static_cast<const float*>(lw.attn_k_conv.device),
+      d_conv_delta_, d_k_, n, kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_,
+      reinterpret_cast<float*>(d_x16_), pfx_k, pfx_stride_kv);
+  project(lw.attn_v_conv_proj, v, d_conv_delta_, 32);
+  qin_f16_ready = false;
+  qin_prequantized = false;
+  DbgDump(layer, "delta-v", d_conv_delta_, n, 32, stream_);
+  kernels::DynamicSconvForward(
+      v_raw, sconv_v, static_cast<const float*>(lw.attn_v_conv.device),
+      d_conv_delta_, d_v_, n, kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_,
+      reinterpret_cast<float*>(d_x16_), pfx_v, pfx_stride_kv);
   }
 
   if (layer == 0) {
@@ -2813,24 +2817,35 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   }
   if (layer == 0) ParityDump("dbg-L0-wo", d_proj_out_, n, static_cast<std::uint32_t>(h), stream_);
   DbgDump(layer, "wo", d_proj_out_, n, static_cast<std::uint32_t>(h), stream_);
-  kernels::StaticSconvForward(d_proj_out_, sconv_pa,
-                              static_cast<const float*>(lw.attn_post_conv.device),
-                              d_proj_out_, n, static_cast<std::uint32_t>(h),
-                              kInvSqrt5, stream_, reinterpret_cast<float*>(d_x16_),
-                              pfx_pa, pfx_stride_h);
-  DbgDumpFullM(layer, "m-postattn", d_proj_out_, n, static_cast<std::uint32_t>(h), stream_);
-  if (is_boundary) {
-    // Block-boundary residual: attention branch only, no skip of the layer
-    // input (the input already went to the snapshot bank above).
-    if (!Check(hipMemcpyAsync(hidden, d_proj_out_,
-                              static_cast<std::size_t>(n) * h * sizeof(float),
-                              hipMemcpyDeviceToDevice, stream_),
-               error_msg, "boundary residual copy")) {
-      return false;
-    }
+  if (wide) {
+    // The post-conv writes the residual stream directly; a block boundary
+    // replaces the layer input (already in the snapshot bank).
+    kernels::StaticSconvForward(
+        d_proj_out_, sconv_pa,
+        static_cast<const float*>(lw.attn_post_conv.device), hidden, n,
+        static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr, pfx_pa,
+        pfx_stride_h, !is_boundary);
   } else {
-    kernels::AddResidual(hidden, d_proj_out_,
-                         static_cast<std::size_t>(n) * h, stream_);
+    kernels::StaticSconvForward(
+        d_proj_out_, sconv_pa,
+        static_cast<const float*>(lw.attn_post_conv.device), d_proj_out_, n,
+        static_cast<std::uint32_t>(h), kInvSqrt5, stream_,
+        reinterpret_cast<float*>(d_x16_), pfx_pa, pfx_stride_h);
+    DbgDumpFullM(layer, "m-postattn", d_proj_out_, n,
+                 static_cast<std::uint32_t>(h), stream_);
+    if (is_boundary) {
+      // Block-boundary residual: attention branch only, no skip of the layer
+      // input (the input already went to the snapshot bank above).
+      if (!Check(hipMemcpyAsync(hidden, d_proj_out_,
+                                static_cast<std::size_t>(n) * h * sizeof(float),
+                                hipMemcpyDeviceToDevice, stream_),
+                 error_msg, "boundary residual copy")) {
+        return false;
+      }
+    } else {
+      kernels::AddResidual(hidden, d_proj_out_, static_cast<std::size_t>(n) * h,
+                           stream_);
+    }
   }
   { char nm1[64], nm2[64];
     snprintf(nm1, sizeof(nm1), "L%u-attn-proj", layer);
@@ -2883,15 +2898,23 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   if (layer == 0) ParityDump("parity-L0-moe-raw", d_moe_out_, n, h, stream_);
   DbgDump(layer, "moe-raw", d_moe_out_, n, h, stream_);
   DbgDumpFullM(layer, "m-moeraw", d_moe_out_, n, h, stream_);
-  kernels::StaticSconvForward(d_moe_out_, sconv_pm,
-                              static_cast<const float*>(lw.ffn_post_conv.device),
-                              d_moe_out_, n, static_cast<std::uint32_t>(h),
-                              kInvSqrt5, stream_, reinterpret_cast<float*>(d_x16_),
-                              pfx_pm, pfx_stride_h);
-  DbgDump(layer, "postmoe", d_moe_out_, n, h, stream_);
-  DbgDumpFullM(layer, "m-postmoe", d_moe_out_, n, h, stream_);
-  kernels::AddResidual(hidden, d_moe_out_,
-                       static_cast<std::size_t>(n) * h, stream_);
+  if (wide) {
+    kernels::StaticSconvForward(
+        d_moe_out_, sconv_pm,
+        static_cast<const float*>(lw.ffn_post_conv.device), hidden, n,
+        static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr, pfx_pm,
+        pfx_stride_h, true);
+  } else {
+    kernels::StaticSconvForward(
+        d_moe_out_, sconv_pm,
+        static_cast<const float*>(lw.ffn_post_conv.device), d_moe_out_, n,
+        static_cast<std::uint32_t>(h), kInvSqrt5, stream_,
+        reinterpret_cast<float*>(d_x16_), pfx_pm, pfx_stride_h);
+    DbgDump(layer, "postmoe", d_moe_out_, n, h, stream_);
+    DbgDumpFullM(layer, "m-postmoe", d_moe_out_, n, h, stream_);
+    kernels::AddResidual(hidden, d_moe_out_, static_cast<std::size_t>(n) * h,
+                         stream_);
+  }
   if (layer == 0) ParityDump("parity-L0-after-moe", hidden, n, h, stream_);
   DbgDump(layer, "after-moe", hidden, n, h, stream_);
   DbgDumpFullM(layer, "m-afmoe", hidden, n, h, stream_);
@@ -3065,13 +3088,10 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                       snap_stride, 3, stream_);
     // Freeze the message bank: the layer loop below rebuilds slots 1..2
     // progressively, so per-layer messages must read from this copy.
-    if (!Check(hipMemcpyAsync(d_prevbank_, d_snaps_,
-                              static_cast<std::size_t>(n) * snap_stride *
-                                  sizeof(float),
-                              hipMemcpyDeviceToDevice, stream_),
-               error_msg, "snapshot prev-pass bank")) {
-      return false;
-    }
+    for (std::uint32_t slot = 0; slot < 2U; ++slot)
+      kernels::SnapSlice(d_snaps_, snap_stride, 2U + slot,
+                         d_prevbank_ + static_cast<std::size_t>(slot) * h, n,
+                         static_cast<std::uint32_t>(h), stream_);
     // Rewind the bank to the pre-loop prefix ([embed]); layer 6/12
     // pushes rebuild slots 1..2 progressively, overwriting the prev pass.
     snap_count = 1;
@@ -3081,11 +3101,10 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
       const float* qptr_m = qptr_q + h;
       const float* qptr_k = kv_qbase + static_cast<std::size_t>(2) * li * h;
       const float* qptr_v = qptr_k + h;
-      const float* msg_states = d_prevbank_ + static_cast<std::size_t>(2) * h;
       kernels::MultiQueryResAttn4(
-          msg_states, 2, snap_stride, qptr_q, qptr_k, qptr_v, qptr_m, d_msg_,
-          d_kvmsg_, d_msgv_, d_msgm_, n, static_cast<std::uint32_t>(h),
-          kResAttnScale, stream_);
+          d_prevbank_, 2, static_cast<std::uint32_t>(2 * h), qptr_q, qptr_k,
+          qptr_v, qptr_m, d_msg_, d_kvmsg_, d_msgv_, d_msgm_, n,
+          static_cast<std::uint32_t>(h), kResAttnScale, stream_);
       { char qnm[64];
         snprintf(qnm, sizeof(qnm), "parity-pass%d-L%02u-msgq", pass, l);
         ParityDump(qnm, d_msg_, n, h, stream_);

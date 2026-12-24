@@ -161,7 +161,7 @@ __global__ void StaticSconvParKernel(const float* __restrict__ src,
                                      const float* __restrict__ taps,
                                      float* __restrict__ out,
                                      std::uint32_t n_tokens, std::uint32_t dim,
-                                     float norm) {
+                                     float norm, bool accumulate) {
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   const std::uint32_t t = blockIdx.y;
   if (i >= dim || t >= n_tokens) return;
@@ -174,7 +174,8 @@ __global__ void StaticSconvParKernel(const float* __restrict__ src,
   const float x2 = (t >= 2U) ? src[static_cast<std::size_t>(t - 2U) * dim + i] : state[i * 3 + (1U - t)];
   const float x3 = (t >= 3U) ? src[static_cast<std::size_t>(t - 3U) * dim + i] : state[i * 3 + (2U - t)];
   const float conv = t0 * cur + t1 * x1 + t2 * x2 + t3 * x3;
-  out[static_cast<std::size_t>(t) * dim + i] = (conv + cur) * norm;
+  const std::size_t at = static_cast<std::size_t>(t) * dim + i;
+  out[at] = (conv + cur) * norm + (accumulate ? out[at] : 0.0F);
 }
 
 __global__ void DynamicSconv1TokKernel(const float* __restrict__ x,
@@ -2238,6 +2239,17 @@ __global__ void SnapPushKernel(const float* h, float* bank,
   }
 }
 
+// Packs `slots` consecutive bank rows per token into a dense bank.
+__global__ void SnapSliceKernel(const float* bank, std::uint32_t stride,
+                                std::uint32_t slot, float* dst,
+                                std::uint32_t width) {
+  const std::size_t tok = blockIdx.x;
+  const float4* src = reinterpret_cast<const float4*>(
+      bank + tok * stride + static_cast<std::size_t>(slot) * width);
+  for (std::uint32_t i = threadIdx.x; i < width / 4U; i += blockDim.x)
+    reinterpret_cast<float4*>(dst + 2U * tok * width)[i] = src[i];
+}
+
 }  // namespace
 
 
@@ -2284,7 +2296,8 @@ void AddResidual(float* a, const float* b, std::size_t count,
 void StaticSconvForward(const float* x, float* state, const float* taps,
                         float* out, std::uint32_t n_tokens, std::uint32_t dim,
                         float norm, hipStream_t stream, float* scratch,
-                        float* pfx_out, std::size_t pfx_stride) {
+                        float* pfx_out, std::size_t pfx_stride,
+                        bool accumulate) {
   if (n_tokens == 0 || x == nullptr || out == nullptr) return;
   const std::uint32_t blocks = (dim + 255) / 256;
   if (n_tokens <= 8U) {
@@ -2302,7 +2315,8 @@ void StaticSconvForward(const float* x, float* state, const float* taps,
   }
   if (src != out) {
     hipLaunchKernelGGL(StaticSconvParKernel, dim3(blocks, n_tokens), dim3(256),
-                       0, stream, src, state, taps, out, n_tokens, dim, norm);
+                       0, stream, src, state, taps, out, n_tokens, dim, norm,
+                       accumulate);
     if (pfx_out != nullptr) {
       hipLaunchKernelGGL(SaveSconvPrefixesKernel, dim3(blocks, n_tokens),
                          dim3(256), 0, stream, src, state, pfx_out, pfx_stride,
@@ -2589,6 +2603,15 @@ void SnapPush(const float* h, float* bank, std::uint32_t n_tokens,
   if (n_tokens == 0 || h == nullptr || bank == nullptr) return;
   hipLaunchKernelGGL(SnapPushKernel, dim3(n_tokens), dim3(256), 0, stream, h,
                      bank, hidden, stride, slot);
+}
+
+void SnapSlice(const float* bank, std::uint32_t stride, std::uint32_t slot,
+               float* dst, std::uint32_t n_tokens, std::uint32_t hidden,
+               hipStream_t stream) {
+  if (n_tokens == 0 || hidden % 4U != 0U)
+    return;
+  hipLaunchKernelGGL(SnapSliceKernel, dim3(n_tokens), dim3(256), 0, stream,
+                     bank, stride, slot, dst, hidden);
 }
 
 void StoreKvF16(const float* k_in, const float* v_in, __half* k_cache,

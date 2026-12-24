@@ -44,8 +44,9 @@ void AddResidual(float* a, const float* b, std::size_t count,
 // updated in place; taps are [4 x dim] row-major (tap, dim).
 void StaticSconvForward(const float* x, float* state, const float* taps,
                         float* out, std::uint32_t n_tokens, std::uint32_t dim,
-                        float norm, hipStream_t stream, float* scratch = nullptr,
-                        float* pfx_out = nullptr, std::size_t pfx_stride = 0);
+                        float norm, hipStream_t stream,
+                        float* scratch = nullptr, float* pfx_out = nullptr,
+                        std::size_t pfx_stride = 0, bool accumulate = false);
 // Dynamic taps (global K/V): tap_eff[head, t] = taps[t][dim] + delta[head, t]
 // with delta [n_tokens x n_heads x 4]; out = (dynconv(x) + x) * norm with
 // norm = 1/3 (1/sqrt(9)). `state` layout matches the static form.
@@ -118,6 +119,10 @@ void ScaleRows(float* x, const float* scale, std::uint32_t n_tokens,
 void SnapPush(const float* h, float* bank, std::uint32_t n_tokens,
               std::uint32_t hidden, std::uint32_t stride, std::uint32_t slot,
               hipStream_t stream);
+// dst[t] = bank[t][slot], dst being a two-slot bank [n_tokens, 2, hidden].
+void SnapSlice(const float* bank, std::uint32_t stride, std::uint32_t slot,
+               float* dst, std::uint32_t n_tokens, std::uint32_t hidden,
+               hipStream_t stream);
 
 void StoreKvF16(const float* k_in, const float* v_in, __half* k_cache,
                 __half* v_cache, std::uint32_t n_tokens,
