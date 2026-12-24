@@ -60,6 +60,12 @@ private:
     std::vector<std::uint32_t> patch;
   };
 
+  /// One dispatch over heads [first, first + slots) of the caller's rows;
+  /// slots past the last head run on zeros.
+  bool RunHeads(const Bundle& bundle, std::size_t slots, std::size_t pad,
+                const float* q, const float* k, const float* v, std::size_t n,
+                std::size_t heads, std::size_t first, float* ctx,
+                std::string* error, std::size_t src_row_stride);
   bool EnsureKernel(const Bundle& b, std::size_t n, std::string* error);
   bool EnsureBuffers(std::size_t bytes, std::string* error);
 

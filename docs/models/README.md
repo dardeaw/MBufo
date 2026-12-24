@@ -24,7 +24,7 @@ Model weights are downloaded separately and are not part of the runtime package.
 | Qwen3-Reranker 0.6B | F16 / Q8_0 `qwen3` GGUF; `/v1/reranking` | [Usage](qwen3-reranker/README.md) | [BENCHMARKS](qwen3-reranker/BENCHMARKS.md) |
 | PP-OCRv5 | Paddle det + rec safetensors; image to text | [Status](ppocrv5/README.md) | [BENCHMARKS](ppocrv5/BENCHMARKS.md) |
 | SigLIP (`base` / `so400m`) | HF safetensors; image embeddings | [Status](siglip/README.md) | [BENCHMARKS](siglip/BENCHMARKS.md) |
-| FLUX.2-klein-4B | Diffusers safetensors; text to image (CPU VAE) | — | [BENCHMARKS](flux2-klein-4b/BENCHMARKS.md) |
+| FLUX.2-klein-4B (recommended for images) | Diffusers safetensors; text to image (CPU VAE) | — | [BENCHMARKS](flux2-klein-4b/BENCHMARKS.md) |
 | Z-Image-Turbo | Diffusers safetensors; text to image (CPU VAE) | — | [BENCHMARKS](z-image-turbo/BENCHMARKS.md) |
 | MOSS-Image-SFT | BF16 safetensors; text to image | [Usage](moss-image/README.md) | [BENCHMARKS](moss-image/BENCHMARKS.md) |
 

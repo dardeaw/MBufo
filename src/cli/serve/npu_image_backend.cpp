@@ -31,6 +31,50 @@ double Ms(Clock::time_point t) { return std::chrono::duration<double, std::milli
   throw std::runtime_error(what + (err.empty() ? "" : ": " + err));
 }
 
+// Decides whether the packed text encoder stays in memory. It idles while the
+// DiT denoises, so it is held during encoding if it fits and kept for the next
+// prompt only when that leaves the DiT and the host enough memory.
+class TeRetention {
+public:
+  /// Packed sizes in MiB.
+  void SetSizes(std::uint64_t te_mib, std::uint64_t dit_mib) {
+    te_mib_ = te_mib;
+    dit_mib_ = dit_mib;
+  }
+  void BeforeEncode(TeNpuDecoder* te) {
+    if (!cached_)
+      cached_ = Fits(te_mib_ + 1024U) && (!dit_packed_ || BothFitDevice());
+    te->SetCacheWeights(cached_);
+  }
+  void AfterEncode(TeNpuDecoder* te) {
+    if (!cached_ ||
+        (BothFitDevice() && Fits((dit_packed_ ? 0U : dit_mib_) + 2048U)))
+      return;
+    te->SetCacheWeights(false);
+    cached_ = false;
+  }
+  void DitPacked() { dit_packed_ = true; }
+
+private:
+  static bool Fits(std::uint64_t mib) {
+    const auto mem = platform::QueryHostMemory();
+    return !mem.has_value() || mem->available_bytes >= (mib << 20U);
+  }
+  /// Windows lets a device map at most half of the host memory; past that,
+  /// submissions fail. 1 GiB is left for staging and attention buffers.
+  bool BothFitDevice() const {
+#if defined(_WIN32)
+    const auto mem = platform::QueryHostMemory();
+    return !mem.has_value() ||
+           mem->total_bytes / 2U >= ((te_mib_ + dit_mib_ + 1024U) << 20U);
+#else
+    return true;
+#endif
+  }
+  std::uint64_t te_mib_ = 0, dit_mib_ = 0;
+  bool cached_ = false, dit_packed_ = false;
+};
+
 // Z-Image-Turbo: Qwen3-4B text encoder (hidden_states[-2], tap after layer 34) -> S3-DiT (2 refiners + 30 layers,
 // flow-matching Euler, shift 3.0, no CFG) -> AutoencoderKL decoder. Mirrors diffusers' ZImagePipeline.
 class ZImageNpuBackend final : public ImageBackend {
@@ -43,13 +87,13 @@ class ZImageNpuBackend final : public ImageBackend {
     if (!qwen3_asr_tok::Load(dir / "tokenizer", &b->tok_, err)) return nullptr;
     {
       TeDecodeConfig tc;
-      tc.cache_weights = true;
       if (!b->te_.Open(d + "/text_encoder", b->engine_.get(),
                        NpuQuantMode::kQ8Bfp16, tc, err))
         return nullptr;
     }
     if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
     if (!b->dit_.Open(d + "/transformer", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
+    b->retention_.SetSizes(4200, 6300);
     if (!b->vae_.Open(d + "/vae", b->engine_.get(), err)) return nullptr;
     return b;
   }
@@ -71,14 +115,27 @@ class ZImageNpuBackend final : public ImageBackend {
     std::vector<std::uint32_t> ids = tok_.Encode(text);
     if (ids.size() > 512) ids.resize(512);
     if (ids.empty()) throw std::invalid_argument("empty prompt");
-    std::vector<float> erows;
-    if (!te_rd_.GatherRowsF32("model.embed_tokens.weight", ids, 2560, &erows, &err)) Fail("embedding gather", err);
-    const std::vector<std::size_t> tap34 = {34};
-    std::vector<std::vector<float>> taps;
-    std::vector<float> te_final;
-    if (!te_.EncodeTaps(erows, ids.size(), tap34, &taps, &te_final, nullptr, &err)) Fail("text encoder", err);
-    std::vector<float> cap;
-    if (!dit_.CapEmbed(taps[0], ids.size(), &cap, nullptr, &err)) Fail("caption embed", err);
+    if (cap_.empty() || cap_ids_ != ids) {  // seed / size sweeps reuse it
+      std::vector<float> erows;
+      if (!te_rd_.GatherRowsF32("model.embed_tokens.weight", ids, 2560, &erows,
+                                &err))
+        Fail("embedding gather", err);
+      const std::vector<std::size_t> tap34 = {34};
+      std::vector<std::vector<float>> taps;
+      std::vector<float> te_final;
+      retention_.BeforeEncode(&te_);
+      if (!te_.EncodeTaps(erows, ids.size(), tap34, &taps, &te_final, nullptr,
+                          &err))
+        Fail("text encoder", err);
+      cap_.clear();
+      std::vector<float> cap;
+      if (!dit_.CapEmbed(taps[0], ids.size(), &cap, nullptr, &err))
+        Fail("caption embed", err);
+      cap_ = std::move(cap);
+      cap_ids_ = ids;
+    }
+    retention_.AfterEncode(&te_);
+    const std::vector<float>& cap = cap_;
     res.metrics.prompt_ms = Ms(t0);
     if (cancelled && cancelled()) throw std::runtime_error("image request cancelled");
     // --- latents (patchified [Si, 64]; token (ht, wt), feature (ph, pw, c))
@@ -94,7 +151,9 @@ class ZImageNpuBackend final : public ImageBackend {
       const float s = steps == 1 ? 1.0F : 1.0F - float(i) * (1.0F - 1.0F / float(steps)) / float(steps - 1);
       sig[std::size_t(i)] = 3.0F * s / (1.0F + 2.0F * s);
     }
+    dit_.SetGridWidth(Wt);
     t0 = Clock::now();
+    dit::DitProfReset();
     for (int i = 0; i < steps; ++i) {
       if (cancelled && cancelled()) throw std::runtime_error("image request cancelled");
       if (!dit_.FullStep(&z, Si, cap, ids.size(), sig[std::size_t(i)], sig[std::size_t(i)] - sig[std::size_t(i) + 1],
@@ -102,6 +161,10 @@ class ZImageNpuBackend final : public ImageBackend {
         Fail("DiT step " + std::to_string(i), err);
     }
     res.metrics.denoise_ms = Ms(t0);
+    if (std::getenv("NPU_DIT_PROF") != nullptr)
+      dit::DitProfPrint("z-image-denoise");
+    dit_.ReleaseScratch();
+    retention_.DitPacked();
     // --- unpatchify, un-scale, VAE decode
     t0 = Clock::now();
     const std::size_t Hl = Ht * 2, Wl = Wt * 2;
@@ -145,6 +208,9 @@ class ZImageNpuBackend final : public ImageBackend {
   TeNpuDecoder te_;
   NpuShardReader te_rd_;
   dit::ZImageDitNpu dit_;
+  TeRetention retention_;
+  std::vector<std::uint32_t> cap_ids_;
+  std::vector<float> cap_;
   NpuVaeDecoder vae_;
   std::mutex mu_;
 };
@@ -164,13 +230,13 @@ class FluxNpuBackend final : public ImageBackend {
     if (!models::qwen3_asr::Tokenizer::Load(dir / "tokenizer", &b->tok_, err)) return nullptr;
     {
       TeDecodeConfig tc;
-      tc.cache_weights = true;
       if (!b->te_.Open(d + "/text_encoder", b->engine_.get(),
                        NpuQuantMode::kQ8Bfp16, tc, err))
         return nullptr;
     }
     if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
     if (!b->dit_.Open(d + "/transformer", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
+    b->retention_.SetSizes(4200, 4300);
     if (!b->vae_.Open(d + "/vae", b->engine_.get(), err)) return nullptr;
     if (b->vae_.latent_channels() != 32) { if (err) *err = "FLUX.2 VAE must have 32 latent channels"; return nullptr; }
     NpuShardReader vr;
@@ -212,24 +278,43 @@ class FluxNpuBackend final : public ImageBackend {
     ids.resize(kTxt, 151643U);
     std::vector<std::uint8_t> keep(kTxt, 0);
     std::fill(keep.begin(), keep.begin() + std::ptrdiff_t(n_real), std::uint8_t{1});
-    std::vector<float> erows;
-    if (!te_rd_.GatherRowsF32("model.embed_tokens.weight", ids, 2560, &erows, &err)) Fail("embedding gather", err);
-    const std::vector<std::size_t> taps_idx = {kTap0, kTap0 + 9, kTap0 + 18};
-    std::vector<std::vector<float>> taps;
-    std::vector<float> te_final;
-    if (!te_.EncodeTaps(erows, kTxt, taps_idx, &taps, &te_final, nullptr, &err, &keep)) Fail("text encoder", err);
-    std::vector<float> cond(kTxt * 7680);
-    for (std::size_t t = 0; t < kTxt; ++t)
-      for (std::size_t k = 0; k < 3; ++k)
-        std::copy(taps[k].begin() + std::ptrdiff_t(t * 2560), taps[k].begin() + std::ptrdiff_t((t + 1) * 2560),
-                  cond.begin() + std::ptrdiff_t(t * 7680 + k * 2560));
-    dump("cond", cond);
-    if (dbg != nullptr) {  // debug: substitute a reference conditioning tensor (diffusers prompt_embeds)
-      std::ifstream ci(std::string(dbg) + "/cond_override.f32", std::ios::binary);
-      if (ci.good()) ci.read(reinterpret_cast<char*>(cond.data()), std::streamsize(cond.size() * sizeof(float)));
+    if (txt_.empty() || txt_ids_ != ids ||
+        dbg != nullptr) {  // seed / size sweeps reuse it
+      std::vector<float> erows;
+      if (!te_rd_.GatherRowsF32("model.embed_tokens.weight", ids, 2560, &erows,
+                                &err))
+        Fail("embedding gather", err);
+      const std::vector<std::size_t> taps_idx = {kTap0, kTap0 + 9, kTap0 + 18};
+      std::vector<std::vector<float>> taps;
+      std::vector<float> te_final;
+      retention_.BeforeEncode(&te_);
+      if (!te_.EncodeTaps(erows, kTxt, taps_idx, &taps, &te_final, nullptr,
+                          &err, &keep))
+        Fail("text encoder", err);
+      std::vector<float> cond(kTxt * 7680);
+      for (std::size_t t = 0; t < kTxt; ++t)
+        for (std::size_t k = 0; k < 3; ++k)
+          std::copy(taps[k].begin() + std::ptrdiff_t(t * 2560),
+                    taps[k].begin() + std::ptrdiff_t((t + 1) * 2560),
+                    cond.begin() + std::ptrdiff_t(t * 7680 + k * 2560));
+      dump("cond", cond);
+      if (dbg != nullptr) {  // debug: substitute a reference conditioning
+                             // tensor (diffusers prompt_embeds)
+        std::ifstream ci(std::string(dbg) + "/cond_override.f32",
+                         std::ios::binary);
+        if (ci.good())
+          ci.read(reinterpret_cast<char*>(cond.data()),
+                  std::streamsize(cond.size() * sizeof(float)));
+      }
+      txt_.clear();
+      std::vector<float> embedded;
+      if (!dit_.EncodeContext(cond, kTxt, &embedded, nullptr, &err))
+        Fail("context embed", err);
+      txt_ = std::move(embedded);
+      txt_ids_ = ids;
     }
-    std::vector<float> txt;
-    if (!dit_.EncodeContext(cond, kTxt, &txt, nullptr, &err)) Fail("context embed", err);
+    retention_.AfterEncode(&te_);
+    const std::vector<float>& txt = txt_;
     res.metrics.prompt_ms = Ms(t0);
     if (cancelled && cancelled()) throw std::runtime_error("image request cancelled");
     // --- latents: packed [Si,128], token = h*Wt+w, feature = patchified channel
@@ -259,6 +344,7 @@ class FluxNpuBackend final : public ImageBackend {
     dump("sigmas", sig);
     dit_.SetGridWidth(Wt);
     t0 = Clock::now();
+    dit::DitProfReset();
     for (int i = 0; i < steps; ++i) {
       if (cancelled && cancelled()) throw std::runtime_error("image request cancelled");
       if (!dit_.FullStep(&z, Si, txt, kTxt, sig[std::size_t(i)], sig[std::size_t(i)] - sig[std::size_t(i) + 1], 5, 20,
@@ -266,6 +352,10 @@ class FluxNpuBackend final : public ImageBackend {
         Fail("DiT step " + std::to_string(i), err);
     }
     res.metrics.denoise_ms = Ms(t0);
+    if (std::getenv("NPU_DIT_PROF") != nullptr)
+      dit::DitProfPrint("flux-denoise");
+    dit_.ReleaseScratch();
+    retention_.DitPacked();
     dump("zfinal", z);
     // --- BN de-normalise, unpatchify (c = c'*4 + ph*2 + pw), VAE decode
     t0 = Clock::now();
@@ -312,6 +402,9 @@ class FluxNpuBackend final : public ImageBackend {
   TeNpuDecoder te_;
   NpuShardReader te_rd_;
   dit::FluxDitNpu dit_;
+  TeRetention retention_;
+  std::vector<std::uint32_t> txt_ids_;
+  std::vector<float> txt_;
   NpuVaeDecoder vae_;
   std::vector<float> bn_mean_, bn_std_;
   std::mutex mu_;
@@ -332,6 +425,10 @@ class MossNpuBackend final : public ImageBackend {
     b->mode_ = (mode_env != nullptr && std::string(mode_env) == "q8")
                    ? NpuQuantMode::kQ8Bfp16
                    : NpuQuantMode::kQ4Q4nx;
+    if (b->mode_ == NpuQuantMode::kQ4Q4nx)
+      b->retention_.SetSizes(4600, 3000);
+    else
+      b->retention_.SetSizes(8300, 5400);
     if (!models::qwen3_asr::Tokenizer::Load(dir / "tokenizer", &b->tok_, err)) return nullptr;
     TeDecodeConfig tc;
     tc.layers_prefix = "language_model.layers";
@@ -414,23 +511,8 @@ class MossNpuBackend final : public ImageBackend {
       if (!te_.Encode(erows, ids.size(), cond, nullptr, &err)) Fail("text encoder", err);
       return ids.size();
     };
-    // The 8B text encoder is larger than the DiT and idle while denoising.
-    // Hold its packed weights while encoding if they fit, and keep them for
-    // the next prompt only if that leaves the DiT and the host enough memory.
-    constexpr std::uint64_t kGiB = std::uint64_t{1} << 30U;
-    const bool q4 = mode_ == NpuQuantMode::kQ4Q4nx;
-    const std::uint64_t te_bytes = (q4 ? 5U : 9U) * kGiB;
-    const std::uint64_t dit_bytes = dit_packed_ ? 0U : (q4 ? 3U : 5U) * kGiB;
-    const auto fits = [](std::uint64_t bytes) {
-      const auto mem = platform::QueryHostMemory();
-      return !mem.has_value() || mem->available_bytes >= bytes;
-    };
-    const bool encodes =
-        neg_cond_.empty() || cond_.empty() || cond_prompt_ != req.prompt;
-    if (encodes && !te_cached_) {
-      te_cached_ = fits(te_bytes + 2U * kGiB);
-      te_.SetCacheWeights(te_cached_);
-    }
+    if (neg_cond_.empty() || cond_.empty() || cond_prompt_ != req.prompt)
+      retention_.BeforeEncode(&te_);
     // The negative branch always encodes the empty prompt, and repeated
     // prompts (seed / size sweeps) reuse the last encoding.
     if (neg_cond_.empty()) {
@@ -445,10 +527,7 @@ class MossNpuBackend final : public ImageBackend {
       cond_prompt_ = req.prompt;
       n_cond_ = n;
     }
-    if (te_cached_ && !fits(dit_bytes + 4U * kGiB)) {
-      te_.SetCacheWeights(false);
-      te_cached_ = false;
-    }
+    retention_.AfterEncode(&te_);
     const std::vector<float>&cond = cond_, &neg_cond = neg_cond_;
     const std::size_t n_cond = n_cond_, n_neg = n_neg_;
     dump("cond", cond);
@@ -518,7 +597,7 @@ class MossNpuBackend final : public ImageBackend {
     if (std::getenv("NPU_DIT_PROF") != nullptr)
       dit::DitProfPrint("moss-denoise");
     dit_.ReleaseScratch();
-    dit_packed_ = true;
+    retention_.DitPacked();
     dump("zfinal", z);
     // --- BN denorm + 2x2 unpack -> VAE decode ([32, 2Ht, 2Wt])
     t0 = Clock::now();
@@ -582,7 +661,7 @@ class MossNpuBackend final : public ImageBackend {
   TeNpuDecoder te_;
   NpuShardReader te_rd_;
   dit::MossDitNpu dit_;
-  bool te_cached_ = false, dit_packed_ = false;
+  TeRetention retention_;
   std::string cond_prompt_;
   std::vector<float> cond_, neg_cond_;
   std::size_t n_cond_ = 0, n_neg_ = 0;

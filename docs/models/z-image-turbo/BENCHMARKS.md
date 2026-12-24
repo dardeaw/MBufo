@@ -13,7 +13,18 @@ Execution path: **XDNA2 NPU** DiT + text encoder with **CPU `PoolFor` VAE** (`da
 
 ## Windows (Krackan XDNA2)
 
-End-to-end smoke PASS; detailed timing not re-measured after `da1902f4`.
+22 GB RAM, `seed=42`, `9` steps, 2026-12-24:
+
+| Build | Output | Request | Prompt | Denoise | VAE | Total |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| v1.4.0 | `512×512` | First | — | — | — | Failed at step 0 (`0xc01e0200`) |
+| Current | `512×512` | First, incl. weight packing | 19.0 s | 104.8 s | 6.9 s | 130.9 s |
+| Current | `512×512` | Second, new prompt | 19.6 s | 58.8 s | 6.4 s | **85.1 s** |
+| Current | `768×512` | First, 40+ word prompt | 19.1 s | 147.6 s | 9.4 s | 176.3 s |
+
+The text encoder is released before denoising on this host, so every new prompt
+costs about 19 s. Over 1536 tokens, attention uses the 4608 kernel (about 96 ms
+per call instead of 22 ms). Speed on Linux has not been re-measured.
 
 ## Correctness
 
@@ -21,3 +32,4 @@ End-to-end smoke PASS; detailed timing not re-measured after `da1902f4`.
 | --- | --- |
 | `.55` `512×512`, 4 steps, `seed=42` PNG generation | PASS |
 | Windows HTTP smoke | PASS |
+| Captions over 32 tokens and non-square output | Fixed 2026-12-24; earlier builds overran a buffer and used wrong position ids |

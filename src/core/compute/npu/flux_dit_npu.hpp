@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/dit_host_ops.hpp"
 #include "src/core/compute/npu/dit_npu_common.hpp"
 
 namespace mbufo::core::npu::dit {
@@ -69,7 +70,8 @@ public:
 
   /// 4-axis RoPE tables for joint [txt; img]: txt rows (0,0,0,l),
   /// img rows (0,h,w,0) in token order py*8+px.
-  /// Patch-grid width for the img rope ids (0 = infer a square grid). Needed for non-square images.
+  /// Patch-grid width for the img rope ids (0 = infer a square grid). Needed
+  /// for non-square images.
   void SetGridWidth(std::size_t w) { grid_w_ = w; }
   void BuildRopeTables(std::size_t St, std::size_t Si,
                        std::vector<float>* cos_t,
@@ -120,6 +122,9 @@ public:
                        error);
   }
 
+  /// Returns the block work buffers to the host once denoising ends.
+  void ReleaseScratch() { scratch_ = {}; }
+
   [[nodiscard]] const FluxDitConfig& config() const noexcept { return cfg_; }
 
 private:
@@ -140,6 +145,12 @@ private:
   NpuQuantGemmEngine* engine_ = nullptr;
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
   DitNpuLinear lin_;
+  SmallWeights small_;
+  /// Block-sized work buffers, reused so blocks do not fault in fresh pages.
+  struct Scratch {
+    std::vector<float> in, q, k, v, ctx, wide, act, out;
+  };
+  Scratch scratch_;
 };
 
 }  // namespace mbufo::core::npu::dit

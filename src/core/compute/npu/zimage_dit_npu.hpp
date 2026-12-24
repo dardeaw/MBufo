@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/npu/dit_host_ops.hpp"
 #include "src/core/compute/npu/dit_npu_common.hpp"
 
 namespace mbufo::core::npu::dit {
@@ -28,7 +29,7 @@ struct ZImageDitConfig {
   std::size_t ffn = 10240;
   std::size_t n_refiner = 2;
   std::size_t n_main = 30;
-  std::size_t cap_pad = 32;  // SEQ_MULTI_OF padding for cap tokens
+  std::size_t cap_pad = 32;  // cap tokens pad to a multiple of SEQ_MULTI_OF
   float eps = 1.0e-5F;
   float rope_theta = 256.0F;
   float final_eps = 1.0e-6F;
@@ -72,8 +73,11 @@ public:
                             std::vector<float>* img, double* npu_ms = nullptr,
                             std::string* error = nullptr);
 
-  /// 3-axis rope tables for joint [img; cap]: img (t=33,h,w), real cap
-  /// rows (t=1..St,h=0,w=0), PAD cap rows [0,0,0] (pipeline _pad_with_ids).
+  /// Patch-grid width for the img rope ids (0 = infer a square grid).
+  void SetGridWidth(std::size_t w) { grid_w_ = w; }
+
+  /// 3-axis rope tables for joint [img; cap]: img (t=cap_tokens+1,h,w), real
+  /// cap rows (t=1..St,h=0,w=0), PAD cap rows [0,0,0] (pipeline _pad_with_ids).
   void BuildRopeTables(std::size_t cap_tokens, std::size_t cap_real,
                        std::size_t Si, std::vector<float>* cos_t,
                        std::vector<float>* sin_t) const;
@@ -93,6 +97,9 @@ public:
                               std::size_t n_main, double* npu_ms = nullptr,
                               std::string* error = nullptr);
 
+  /// Returns the block work buffers to the host once denoising ends.
+  void ReleaseScratch() { scratch_ = {}; }
+
   [[nodiscard]] const ZImageDitConfig& config() const noexcept { return cfg_; }
 
 private:
@@ -101,6 +108,15 @@ private:
   NpuQuantGemmEngine* engine_ = nullptr;
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
   DitNpuLinear lin_;
+  SmallWeights small_;
+  /// Block-sized work buffers, reused so blocks do not fault in fresh pages.
+  struct Scratch {
+    std::vector<float> x, q, k, v, ctx, o, on, w1, w3;
+  };
+  Scratch scratch_;
+  std::size_t grid_w_ = 0;
+  /// The caption refiner takes no timestep: its output is reused by every step.
+  std::vector<float> cap_in_, cap_refined_;
 };
 
 }  // namespace mbufo::core::npu::dit

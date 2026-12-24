@@ -59,7 +59,7 @@ Models are split by execution backend (**GPU** and **NPU**) and category, ordere
 | **Audio (ASR / TTS)** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
 | **Decision** | D3-Decide (lite / nano / mini / turbo / ultra) |
 | **Embedding & Reranking** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 · SigLIP (base / so400m) |
-| **Image Generation** | MOSS-Image-SFT · FLUX.2-klein-4B · Z-Image-Turbo |
+| **Image Generation** | **FLUX.2-klein-4B** (recommended) · Z-Image-Turbo · MOSS-Image-SFT |
 
 ---
 

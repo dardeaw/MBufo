@@ -5,12 +5,13 @@
 // linears with [shift,scale,gate]x2 split, 4-axis adjacent-pair RoPE, raw
 // gates, single-block plain-SiLU MLP, AdaLayerNormContinuous norm_out.
 
-#include "src/core/compute/npu/npu_host_adaln.hpp"
 #include "src/core/compute/npu/flux_dit_npu.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+
+#include "src/core/compute/npu/npu_host_adaln.hpp"
 
 namespace mbufo::core::npu::dit {
 
@@ -90,8 +91,10 @@ void FluxDitNpu::BuildRopeTables(std::size_t St, std::size_t Si,
   // 64 for 1024x1024); anything else keeps the historical width of 8.
   std::size_t gw = 8;
   for (std::size_t s = 1; s * s <= Si; ++s)
-    if (s * s == Si) gw = s;
-  if (grid_w_ != 0) gw = grid_w_;
+    if (s * s == Si)
+      gw = s;
+  if (grid_w_ != 0)
+    gw = grid_w_;
   for (std::size_t t = 0; t < Si; ++t) {
     const std::size_t h = t / gw;
     const std::size_t w = t % gw;
@@ -113,13 +116,15 @@ bool FluxDitNpu::DoubleBlock(std::vector<float>* img, std::vector<float>* txt,
   const std::size_t D = cfg_.d;
   const std::size_t S = St + Si;
   const std::string p = "transformer_blocks." + std::to_string(bi) + ".";
-  std::vector<float> nq_w, nk_w, naq_w, nak_w;
-  if (!reader_.ReadF32(p + "attn.norm_q.weight", cfg_.head_dim, &nq_w, error) ||
-      !reader_.ReadF32(p + "attn.norm_k.weight", cfg_.head_dim, &nk_w, error) ||
-      !reader_.ReadF32(p + "attn.norm_added_q.weight", cfg_.head_dim, &naq_w,
-                       error) ||
-      !reader_.ReadF32(p + "attn.norm_added_k.weight", cfg_.head_dim, &nak_w,
-                       error)) {
+  const std::size_t hd = cfg_.head_dim;
+  const float* nq_w = small_.Get(reader_, p + "attn.norm_q.weight", hd, error);
+  const float* nk_w = small_.Get(reader_, p + "attn.norm_k.weight", hd, error);
+  const float* naq_w =
+      small_.Get(reader_, p + "attn.norm_added_q.weight", hd, error);
+  const float* nak_w =
+      small_.Get(reader_, p + "attn.norm_added_k.weight", hd, error);
+  if (nq_w == nullptr || nk_w == nullptr || naq_w == nullptr ||
+      nak_w == nullptr) {
     return false;
   }
   // mod split: [shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp]
@@ -136,109 +141,88 @@ bool FluxDitNpu::DoubleBlock(std::vector<float>* img, std::vector<float>* txt,
   const float* tfsc = mod_txt.data() + 4u * D;
   const float* tfgate = mod_txt.data() + 5u * D;
 
-  std::vector<float> in_img, in_txt;
-  LayerNormRows(img->data(), Si, D, cfg_.eps, &in_img);
-  LayerNormRows(txt->data(), St, D, cfg_.eps, &in_txt);
-  AdaLnModulate(in_img.data(), Si, D, isc, ish);
-  AdaLnModulate(in_txt.data(), St, D, tsc, tsh);
-
-  std::vector<float> qi, ki, vi, qt, kt, vt;
-  if (!lin_.Run(p + "attn.to_q.weight", "", in_img, Si, D, D, &qi, npu_ms,
-                error) ||
-      !lin_.Run(p + "attn.to_k.weight", "", in_img, Si, D, D, &ki, npu_ms,
-                error) ||
-      !lin_.Run(p + "attn.to_v.weight", "", in_img, Si, D, D, &vi, npu_ms,
-                error) ||
-      !lin_.Run(p + "attn.add_q_proj.weight", "", in_txt, St, D, D, &qt, npu_ms,
-                error) ||
-      !lin_.Run(p + "attn.add_k_proj.weight", "", in_txt, St, D, D, &kt, npu_ms,
-                error) ||
-      !lin_.Run(p + "attn.add_v_proj.weight", "", in_txt, St, D, D, &vt, npu_ms,
-                error)) {
-    return false;
-  }
+  Scratch& s = scratch_;
   // Joint [txt; img] attention.
-  std::vector<float> q(S * D), k(S * D), v(S * D);
-  std::copy(qt.begin(), qt.end(), q.begin());
-  std::copy(qi.begin(), qi.end(), q.begin() + St * D);
-  std::copy(kt.begin(), kt.end(), k.begin());
-  std::copy(ki.begin(), ki.end(), k.begin() + St * D);
-  std::copy(vt.begin(), vt.end(), v.begin());
-  std::copy(vi.begin(), vi.end(), v.begin() + St * D);
-  std::vector<float> qn(S * D, 0.0F), kn(S * D, 0.0F);
-  for (std::size_t t = 0; t < St; ++t) {
-    std::copy(naq_w.begin(), naq_w.end(), qn.begin() + t * D);
-    std::copy(nak_w.begin(), nak_w.end(), kn.begin() + t * D);
-    for (std::size_t h = 1; h < cfg_.heads; ++h) {
-      std::copy(naq_w.begin(), naq_w.end(),
-                qn.begin() + t * D + h * cfg_.head_dim);
-      std::copy(nak_w.begin(), nak_w.end(),
-                kn.begin() + t * D + h * cfg_.head_dim);
-    }
-  }
-  for (std::size_t t = 0; t < Si; ++t) {
-    for (std::size_t h = 0; h < cfg_.heads; ++h) {
-      std::copy(nq_w.begin(), nq_w.end(),
-                qn.begin() + (St + t) * D + h * cfg_.head_dim);
-      std::copy(nk_w.begin(), nk_w.end(),
-                kn.begin() + (St + t) * D + h * cfg_.head_dim);
-    }
-  }
-  std::vector<float> ctx;
-  JointAttnTables(q, k, v, qn, kn, S, S, cfg_.heads, cfg_.heads, cfg_.head_dim,
-                  rope_cos, rope_sin, rope_cos, rope_sin, cfg_.eps, &ctx, engine_);
-  std::vector<float> oi, ot;
-  std::vector<float> ctx_t(ctx.begin(), ctx.begin() + St * D);
-  std::vector<float> ctx_i(ctx.begin() + St * D, ctx.end());
-  if (!lin_.Run(p + "attn.to_out.0.weight", "", ctx_i, Si, D, D, &oi, npu_ms,
-                error) ||
-      !lin_.Run(p + "attn.to_add_out.weight", "", ctx_t, St, D, D, &ot, npu_ms,
-                error)) {
+  s.q.resize(S * D);
+  s.k.resize(S * D);
+  s.v.resize(S * D);
+  const auto project = [&](const char* name, const std::vector<float>& in,
+                           std::size_t rows, std::size_t off,
+                           std::vector<float>* dst) {
+    if (!lin_.Run(p + name, "", in, rows, D, D, &s.out, npu_ms, error))
+      return false;
+    CopyRows(s.out.data(), D, dst->data() + off * D, D, rows, D);
+    return true;
+  };
+  LayerNormRows(img->data(), Si, D, cfg_.eps, &s.in);
+  AdaLnModulate(s.in.data(), Si, D, isc, ish);
+  if (!project("attn.to_q.weight", s.in, Si, St, &s.q) ||
+      !project("attn.to_k.weight", s.in, Si, St, &s.k) ||
+      !project("attn.to_v.weight", s.in, Si, St, &s.v)) {
     return false;
   }
-  GatedResidualAdd(img->data(), oi.data(), Si, D, imgate, false);
-  GatedResidualAdd(txt->data(), ot.data(), St, D, tgate, false);
+  LayerNormRows(txt->data(), St, D, cfg_.eps, &s.in);
+  AdaLnModulate(s.in.data(), St, D, tsc, tsh);
+  if (!project("attn.add_q_proj.weight", s.in, St, 0, &s.q) ||
+      !project("attn.add_k_proj.weight", s.in, St, 0, &s.k) ||
+      !project("attn.add_v_proj.weight", s.in, St, 0, &s.v)) {
+    return false;
+  }
+  const auto t_pre = std::chrono::steady_clock::now();
+  const float* cs = rope_cos.data();
+  const float* sn = rope_sin.data();
+  HeadNormRope(s.q.data(), St, cfg_.heads, hd, naq_w, cs, sn, cfg_.eps);
+  HeadNormRope(s.k.data(), St, cfg_.heads, hd, nak_w, cs, sn, cfg_.eps);
+  HeadNormRope(s.q.data() + St * D, Si, cfg_.heads, hd, nq_w, cs + St * hd,
+               sn + St * hd, cfg_.eps);
+  HeadNormRope(s.k.data() + St * D, Si, cfg_.heads, hd, nk_w, cs + St * hd,
+               sn + St * hd, cfg_.eps);
+  Prof().attn_pre_ms += ProfMs(t_pre);
+  SquareAttention(s.q.data(), s.k.data(), s.v.data(), S, cfg_.heads, hd, &s.ctx,
+                  engine_);
+  const std::span<const float> ctx(s.ctx);
+  if (!lin_.Run(p + "attn.to_out.0.weight", "", ctx.subspan(St * D, Si * D), Si,
+                D, D, &s.out, npu_ms, error)) {
+    return false;
+  }
+  GatedResidualAdd(img->data(), s.out.data(), Si, D, imgate, false);
+  if (!lin_.Run(p + "attn.to_add_out.weight", "", ctx.first(St * D), St, D, D,
+                &s.out, npu_ms, error)) {
+    return false;
+  }
+  GatedResidualAdd(txt->data(), s.out.data(), St, D, tgate, false);
 
-  // Image FFN (SwiGLU).
-  std::vector<float> ffi;
-  LayerNormRows(img->data(), Si, D, cfg_.eps, &ffi);
-  AdaLnModulate(ffi.data(), Si, D, fsc, fsh);
-  std::vector<float> ffi_in, ffi_act(Si * 3 * D), ffi_out;
-  if (!lin_.Run(p + "ff.linear_in.weight", "", ffi, Si, 6 * D, D, &ffi_in,
-                npu_ms, error)) {
-    return false;
-  }
-  for (std::size_t t = 0; t < Si; ++t)
-    for (std::size_t c = 0; c < 3 * D; ++c)
-      ffi_act[t * 3 * D + c] =
-          (ffi_in[t * 6 * D + c] / (1.0F + std::exp(-ffi_in[t * 6 * D + c]))) *
-          ffi_in[t * 6 * D + 3 * D + c];
-  if (!lin_.Run(p + "ff.linear_out.weight", "", ffi_act, Si, D, 3 * D, &ffi_out,
-                npu_ms, error)) {
-    return false;
-  }
-  GatedResidualAdd(img->data(), ffi_out.data(), Si, D, fgate, false);
-
-  // Text FFN (ff_context).
-  std::vector<float> fft;
-  LayerNormRows(txt->data(), St, D, cfg_.eps, &fft);
-  AdaLnModulate(fft.data(), St, D, tfsc, tfsh);
-  std::vector<float> fft_in, fft_act(St * 3 * D), fft_out;
-  if (!lin_.Run(p + "ff_context.linear_in.weight", "", fft, St, 6 * D, D,
-                &fft_in, npu_ms, error)) {
-    return false;
-  }
-  for (std::size_t t = 0; t < St; ++t)
-    for (std::size_t c = 0; c < 3 * D; ++c)
-      fft_act[t * 3 * D + c] =
-          (fft_in[t * 6 * D + c] / (1.0F + std::exp(-fft_in[t * 6 * D + c]))) *
-          fft_in[t * 6 * D + 3 * D + c];
-  if (!lin_.Run(p + "ff_context.linear_out.weight", "", fft_act, St, D, 3 * D,
-                &fft_out, npu_ms, error)) {
-    return false;
-  }
-  GatedResidualAdd(txt->data(), fft_out.data(), St, D, tfgate, false);
-  return true;
+  // SwiGLU FFN of one stream.
+  const auto feed_forward = [&](const char* name, std::vector<float>* x,
+                                std::size_t rows, const float* scale,
+                                const float* shift, const float* gate) {
+    LayerNormRows(x->data(), rows, D, cfg_.eps, &s.in);
+    AdaLnModulate(s.in.data(), rows, D, scale, shift);
+    if (!lin_.Run(p + name + ".linear_in.weight", "", s.in, rows, 6 * D, D,
+                  &s.wide, npu_ms, error)) {
+      return false;
+    }
+    const auto t_act = std::chrono::steady_clock::now();
+    s.act.resize(rows * 3 * D);
+    PoolFor(
+        rows,
+        [&](std::size_t r0, std::size_t r1) {
+          for (std::size_t r = r0; r < r1; ++r) {
+            const float* row = s.wide.data() + r * 6 * D;
+            SwigluRow(row, row + 3 * D, s.act.data() + r * 3 * D, 3 * D);
+          }
+        },
+        16);
+    Prof().h_swiglu_ms += ProfMs(t_act);
+    if (!lin_.Run(p + name + ".linear_out.weight", "", s.act, rows, D, 3 * D,
+                  &s.out, npu_ms, error)) {
+      return false;
+    }
+    GatedResidualAdd(x->data(), s.out.data(), rows, D, gate, false);
+    return true;
+  };
+  return feed_forward("ff", img, Si, fsc, fsh, fgate) &&
+         feed_forward("ff_context", txt, St, tfsc, tfsh, tfgate);
 }
 
 bool FluxDitNpu::SingleBlock(std::vector<float>* joint, std::size_t Sj,
@@ -249,60 +233,55 @@ bool FluxDitNpu::SingleBlock(std::vector<float>* joint, std::size_t Sj,
   const std::size_t D = cfg_.d;
   const std::string p =
       "single_transformer_blocks." + std::to_string(bi) + ".attn.";
-  std::vector<float> nq_w, nk_w;
-  if (!reader_.ReadF32(p + "norm_q.weight", cfg_.head_dim, &nq_w, error) ||
-      !reader_.ReadF32(p + "norm_k.weight", cfg_.head_dim, &nk_w, error)) {
+  const std::size_t hd = cfg_.head_dim;
+  const float* nq_w = small_.Get(reader_, p + "norm_q.weight", hd, error);
+  const float* nk_w = small_.Get(reader_, p + "norm_k.weight", hd, error);
+  if (nq_w == nullptr || nk_w == nullptr)
     return false;
-  }
   const float* shift = mod_sgl.data();
   const float* scale = mod_sgl.data() + D;
   const float* gate = mod_sgl.data() + 2u * D;
-  std::vector<float> s_in;
-  LayerNormRows(joint->data(), Sj, D, cfg_.eps, &s_in);
-  AdaLnModulate(s_in.data(), Sj, D, scale, shift);
-  std::vector<float> qkv_mlp;
-  if (!lin_.Run(p + "to_qkv_mlp_proj.weight", "", s_in, Sj, 9 * D, D, &qkv_mlp,
+  Scratch& s = scratch_;
+  LayerNormRows(joint->data(), Sj, D, cfg_.eps, &s.in);
+  AdaLnModulate(s.in.data(), Sj, D, scale, shift);
+  if (!lin_.Run(p + "to_qkv_mlp_proj.weight", "", s.in, Sj, 9 * D, D, &s.wide,
                 npu_ms, error)) {
     return false;
   }
-  std::vector<float> q(Sj * D), k(Sj * D), v(Sj * D);
-  for (std::size_t t = 0; t < Sj; ++t) {
-    const float* r = qkv_mlp.data() + t * 9 * D;
-    std::copy(r, r + D, q.data() + t * D);
-    std::copy(r + D, r + 2 * D, k.data() + t * D);
-    std::copy(r + 2 * D, r + 3 * D, v.data() + t * D);
-  }
-  // qk-norm weights broadcast per head.
-  std::vector<float> qn(Sj * D), kn(Sj * D);
-  for (std::size_t t = 0; t < Sj; ++t) {
-    for (std::size_t h = 0; h < cfg_.heads; ++h) {
-      std::copy(nq_w.begin(), nq_w.end(),
-                qn.begin() + t * D + h * cfg_.head_dim);
-      std::copy(nk_w.begin(), nk_w.end(),
-                kn.begin() + t * D + h * cfg_.head_dim);
-    }
-  }
-  std::vector<float> ctx;
-  JointAttnTables(q, k, v, qn, kn, Sj, Sj, cfg_.heads, cfg_.heads,
-                  cfg_.head_dim, rope_cos, rope_sin, rope_cos, rope_sin,
-                  cfg_.eps, &ctx, engine_);
+  const auto t_pre = std::chrono::steady_clock::now();
+  s.q.resize(Sj * D);
+  s.k.resize(Sj * D);
+  s.v.resize(Sj * D);
+  CopyRows(s.wide.data(), 9 * D, s.q.data(), D, Sj, D);
+  CopyRows(s.wide.data() + D, 9 * D, s.k.data(), D, Sj, D);
+  CopyRows(s.wide.data() + 2 * D, 9 * D, s.v.data(), D, Sj, D);
+  HeadNormRope(s.q.data(), Sj, cfg_.heads, hd, nq_w, rope_cos.data(),
+               rope_sin.data(), cfg_.eps);
+  HeadNormRope(s.k.data(), Sj, cfg_.heads, hd, nk_w, rope_cos.data(),
+               rope_sin.data(), cfg_.eps);
+  Prof().attn_pre_ms += ProfMs(t_pre);
+  SquareAttention(s.q.data(), s.k.data(), s.v.data(), Sj, cfg_.heads, hd,
+                  &s.ctx, engine_);
   // MLP: SwiGLU over the fused halves (gate=r[9216:18432], up=r[18432:27648]).
-  std::vector<float> cat(Sj * 4 * D);
-  for (std::size_t t = 0; t < Sj; ++t) {
-    const float* r = qkv_mlp.data() + t * 9 * D;
-    std::copy(ctx.data() + t * D, ctx.data() + (t + 1) * D,
-              cat.data() + t * 4 * D);
-    for (std::size_t c = 0; c < 3 * D; ++c) {
-      const float g = r[3 * D + c];
-      cat[t * 4 * D + D + c] = (g / (1.0F + std::exp(-g))) * r[6 * D + c];
-    }
-  }
-  std::vector<float> sout;
-  if (!lin_.Run(p + "to_out.weight", "", cat, Sj, D, 4 * D, &sout, npu_ms,
+  const auto t_act = std::chrono::steady_clock::now();
+  s.act.resize(Sj * 4 * D);
+  PoolFor(
+      Sj,
+      [&](std::size_t t0, std::size_t t1) {
+        for (std::size_t t = t0; t < t1; ++t) {
+          const float* r = s.wide.data() + t * 9 * D;
+          float* dst = s.act.data() + t * 4 * D;
+          std::copy(s.ctx.data() + t * D, s.ctx.data() + (t + 1) * D, dst);
+          SwigluRow(r + 3 * D, r + 6 * D, dst + D, 3 * D);
+        }
+      },
+      16);
+  Prof().h_swiglu_ms += ProfMs(t_act);
+  if (!lin_.Run(p + "to_out.weight", "", s.act, Sj, D, 4 * D, &s.out, npu_ms,
                 error)) {
     return false;
   }
-  GatedResidualAdd(joint->data(), sout.data(), Sj, D, gate, false);
+  GatedResidualAdd(joint->data(), s.out.data(), Sj, D, gate, false);
   return true;
 }
 

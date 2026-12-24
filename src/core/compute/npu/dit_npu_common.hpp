@@ -377,6 +377,39 @@ inline void RopeAttn(const std::vector<float>& q_in,
   }
 }
 
+/// Full softmax attention over [S, heads * hd] rows that are already normed and
+/// rotated: the NPU flash kernel when a bundle covers the length and it is long
+/// enough to pay for the transfers, otherwise the blocked host code.
+inline void SquareAttention(const float* q, const float* k, const float* v,
+                            std::size_t S, std::size_t heads, std::size_t hd,
+                            std::vector<float>* ctx,
+                            NpuQuantGemmEngine* engine) {
+  constexpr std::size_t kFlashMinTokens = 1024;
+  ctx->resize(S * heads * hd);
+  std::string flash_error;
+  static const bool host_only = std::getenv("NPU_DIT_HOST_ATTN") != nullptr;
+  const auto prof_flash = std::chrono::steady_clock::now();
+  if (!host_only && engine != nullptr && hd == 128 && S >= kFlashMinTokens &&
+      engine->FlashAttention(q, k, v, S, heads, ctx->data(), &flash_error)) {
+    Prof().flash_ms += ProfMs(prof_flash);
+    ++Prof().flash_calls;
+    return;
+  }
+  const auto prof_host = std::chrono::steady_clock::now();
+  if (std::getenv("NPU_DIT_PROF") != nullptr)
+    std::fprintf(stderr, "[host-attn] n=%zu heads=%zu err=%s sup=%d\n", S,
+                 heads, flash_error.c_str(),
+                 engine ? int(engine->FlashAttentionSupports(S, heads)) : -1);
+  HostAttentionParams hp;
+  hp.n = S;
+  hp.heads = heads;
+  hp.kv_heads = heads;
+  hp.head_dim = hd;
+  hp.scale = 1.0F / std::sqrt(static_cast<float>(hd));
+  HostAttention(q, k, v, hp, ctx->data());
+  Prof().host_attn_ms += ProfMs(prof_host);
+}
+
 /// Joint attention with precomputed adjacent-pair RoPE tables and per-head
 /// QK RMS-norm (weights per head dim). q [Sq,qd], k/v [Sk,kd]; rope tables
 /// cover q rows (cos_q/sin_q) and k rows (cos_k/sin_k) separately. Full
@@ -430,34 +463,10 @@ inline void JointAttnTables(
   }, 16);
   RopeApplyTables(&q, Sq, qd, cos_q, sin_q, head_dim);
   RopeApplyTables(&k, Sk, kd, cos_k, sin_k, head_dim);
-  // Square multi-head attention (every DiT here): the NPU flash kernel when a
-  // bundle covers the length and it is long enough to pay for the transfers,
-  // otherwise the blocked host code.
   Prof().attn_pre_ms += ProfMs(prof_t0);
   if (Sq == Sk && n_kv_heads == n_heads) {
-    constexpr std::size_t kFlashMinTokens = 1024;
-    ctx_out->resize(Sq * qd);
-    std::string flash_error;
-    static const bool host_only = std::getenv("NPU_DIT_HOST_ATTN") != nullptr;
-    const auto prof_flash = std::chrono::steady_clock::now();
-    if (!host_only && engine != nullptr && head_dim == 128 &&
-        Sq >= kFlashMinTokens &&
-        engine->FlashAttention(q.data(), k.data(), v_in.data(), Sq, n_heads,
-                               ctx_out->data(), &flash_error)) {
-      Prof().flash_ms += ProfMs(prof_flash);
-      ++Prof().flash_calls;
-      return;
-    }
-    const auto prof_host = std::chrono::steady_clock::now();
-    if (std::getenv("NPU_DIT_PROF") != nullptr) std::fprintf(stderr, "[host-attn] n=%zu heads=%zu err=%s sup=%d\n", Sq, n_heads, flash_error.c_str(), engine ? int(engine->FlashAttentionSupports(Sq, n_heads)) : -1);
-    HostAttentionParams hp;
-    hp.n = Sq;
-    hp.heads = n_heads;
-    hp.kv_heads = n_kv_heads;
-    hp.head_dim = head_dim;
-    hp.scale = 1.0F / std::sqrt(static_cast<float>(head_dim));
-    HostAttention(q.data(), k.data(), v_in.data(), hp, ctx_out->data());
-    Prof().host_attn_ms += ProfMs(prof_host);
+    SquareAttention(q.data(), k.data(), v_in.data(), Sq, n_heads, head_dim,
+                    ctx_out, engine);
     return;
   }
   ctx_out->assign(Sq * qd, 0.0F);

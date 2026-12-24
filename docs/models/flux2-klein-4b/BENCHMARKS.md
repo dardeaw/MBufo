@@ -20,9 +20,26 @@ Execution path: **XDNA2 NPU** DiT + text encoder with **CPU `PoolFor` VAE** (`da
 | 1T (no OpenMP) | 86.00 s | 67.09 s | 7.57 / 7.24 s | — |
 | **8T `PoolFor` (`da1902f4`)** | **73.13 s** | **61.17 s** | **6.52 / 5.98 s** | `prompt 20.61 s` / `denoise 34.58 s` / `vae 5.98 s` |
 
+## Windows, faster DiT (Krackan XDNA2, 22 GB RAM, 2026-12-24)
+
+`512×512`, `4` steps, `seed=42`, one server, two different prompts in a row:
+
+| Build | Request | Prompt | Denoise | Total |
+| --- | --- | ---: | ---: | ---: |
+| v1.4.0 | First, incl. weight packing | 29.3 s | 76.7 s | 116.3 s |
+| v1.4.0 | Second, new prompt | 4.8 s | 48.7 s | 62.2 s |
+| **Current** | First, incl. weight packing | 21.8 s | 36.8 s | **66.5 s** |
+| **Current** | Second, new prompt | 2.8 s | 17.5 s | **27.0 s** |
+
+Peak private memory is 12.3 GB. The gain comes from submitting GEMM chains
+together, pipelined overlap, threaded AVX-512 host work and reused buffers; see
+the [checklist](../../WINDOWS_NPU_PORT.md#npu-engine-checklist-for-new-models).
+Speed on Linux has not been re-measured with these changes.
+
 ## Correctness
 
 | Check | Result |
 | --- | --- |
 | Windows 1T vs 8T output determinism (`seed=42`) | **Identical response size** (`resp_bytes = 541,139`) |
 | `.55` & Windows end-to-end PNG generation | PASS |
+| Faster DiT vs v1.4.0, two fixed-seed images | Same scene and text; not byte-identical (PSNR 28.4 / 31.8 dB, measured before pipelining was enabled) |

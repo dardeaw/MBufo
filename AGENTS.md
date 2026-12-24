@@ -77,6 +77,19 @@ Use `tools/bench/build.sh` for standalone HIP experiments,
 `tools/prof/isa_mix.py` for instruction analysis. Production paths must retain
 quality; successful optimizations become the default, without extra switches.
 
+NPU engines also run on Windows, on smaller machines. Before adding or changing
+one, on Linux too, read the
+[NPU engine checklist](docs/WINDOWS_NPU_PORT.md#npu-engine-checklist-for-new-models):
+
+- Slice staging buffers from one allocation (`AllocSliced`). Windows accepts at
+  most 6 buffer objects per submission, and slices of one object count once.
+- Guard AVX-512 code with `defined(__GNUC__) || defined(__clang__)`; Windows
+  clang does not define `__GNUC__`, so the scalar fallback runs silently.
+- Vectorize and thread element-wise host work, and reuse scratch buffers across
+  blocks and steps.
+- Check which attention kernel length a new head count or token count gets.
+- Do not keep the text encoder and the DiT resident without checking memory.
+
 ## Development
 
 - Keep model code, tests, tools and numerical contracts with their model.

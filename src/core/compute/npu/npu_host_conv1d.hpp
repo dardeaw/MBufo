@@ -26,7 +26,7 @@ struct DwConv1dSpec {
 /// out[o][c] = act(bias[c] + sum_j wT[j][c] * x[s_j][c]), s_j = o*stride + j - pad_left; taps outside [0, T)
 /// (or before seq_start[o] when given: packed sequences) count as zero. Output length ceil(T/stride).
 /// bias may be null. ld_in / ld_out are the row strides in floats (>= C).
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 __attribute__((target("avx512f"))) inline void DwConv1dRowAvx(float* out, const float* const* rows,
                                                                const float* wT, const float* bias,
                                                                std::size_t C, std::size_t K, bool silu) {
@@ -47,7 +47,7 @@ __attribute__((target("avx512f"))) inline void DwConv1dRowAvx(float* out, const 
 inline void DwConv1dRow(float* out, const float* const* rows, const float* wT, const float* bias,
                         std::size_t C, std::size_t K, bool silu) {
   std::size_t c0 = 0;
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool avx512 = __builtin_cpu_supports("avx512f");
   if (avx512) {
     DwConv1dRowAvx(out, rows, wT, bias, C, K, silu);

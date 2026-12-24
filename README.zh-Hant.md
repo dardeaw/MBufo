@@ -60,7 +60,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 | **語音（ASR / TTS）** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
 | **決策** | D3-Decide (lite / nano / mini / turbo / ultra) |
 | **向量嵌入與重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 · SigLIP (base / so400m) |
-| **生圖** | MOSS-Image-SFT · FLUX.2-klein-4B · Z-Image-Turbo |
+| **生圖** | **FLUX.2-klein-4B**（主打推薦） · Z-Image-Turbo · MOSS-Image-SFT |
 
 ---
 

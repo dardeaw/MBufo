@@ -38,7 +38,7 @@ inline void D3ParFor(std::size_t n, F&& fn, std::size_t min_chunk = 1) {
 #else
 #define D3_CLONES
 #endif
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <immintrin.h>
 __attribute__((target("avx512f"))) static float D3DotAvx512(const float* a, const float* b, std::size_t n) {
   __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps(), s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
@@ -56,7 +56,7 @@ __attribute__((target("avx512f"))) static float D3DotAvx512(const float* a, cons
 }
 #endif
 static inline float D3Dot(const float* a, const float* b, std::size_t n) {
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool avx512 = __builtin_cpu_supports("avx512f");
   if (avx512) return D3DotAvx512(a, b, n);
 #endif
@@ -66,7 +66,7 @@ static inline float D3Dot(const float* a, const float* b, std::size_t n) {
 }
 /// C[n x N] (+)= A[n x K] * B[K x N], row-major with leading dimensions (acc: add to C, else overwrite).
 /// AVX-512 register-tiled path (4 rows x 64 columns) when N % 64 == 0.
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 __attribute__((target("avx512f"))) static void D3GemmAvx512(float* C, std::size_t ldc, const float* A, std::size_t lda,
                                                             const float* B, std::size_t ldb, std::size_t n, std::size_t K,
                                                             std::size_t N, bool acc) {
@@ -104,7 +104,7 @@ __attribute__((target("avx512f"))) static void D3GemmAvx512(float* C, std::size_
 #endif
 static void D3Gemm(float* C, std::size_t ldc, const float* A, std::size_t lda, const float* B, std::size_t ldb,
                    std::size_t n, std::size_t K, std::size_t N, bool acc) {
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool avx512 = __builtin_cpu_supports("avx512f");
   if (avx512 && N % 64 == 0) { D3GemmAvx512(C, ldc, A, lda, B, ldb, n, K, N, acc); return; }
 #endif

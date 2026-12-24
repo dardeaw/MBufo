@@ -30,8 +30,8 @@ the synchronous API serializes on the backend mutex). Do not report the
 | Build | Quant | Request | Prompt (s) | Denoising (s) | VAE (s) | Total (s) | Peak private memory |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | v1.4.0 | Q4 | First | — | — | — | Stopped at 260 s, host memory exhausted | — |
-| Current | Q4 | First, incl. weight packing | 43.9 | 159.1 | 4.4 | 207.7 | 11.6 GB |
-| Current | Q4 | Second, new prompt | 1.3 | 137.5 | 4.0 | 143.0 | 11.4 GB |
+| Current | Q4 | First, incl. weight packing | 36.4 | 142.1 | 4.6 | 183.3 | 11.6 GB |
+| Current | Q4 | Second, new prompt | 1.1 | 120.6 | 4.3 | 126.1 | 11.2 GB |
 
 The packed text encoder stays in memory between prompts only while the host
 has room for it and the DiT; otherwise each new prompt streams it from disk

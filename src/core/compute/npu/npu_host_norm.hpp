@@ -16,12 +16,48 @@
 
 namespace mbufo::core::npu {
 
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+/// Adds one row's per-group sums and sums of squares; cg is a multiple of 4.
+__attribute__((target("avx512f,fma"))) inline void GroupSumsRowAvx(
+    const float* row, std::size_t groups, std::size_t cg, double* s,
+    double* s2) {
+  for (std::size_t g = 0; g < groups; ++g, row += cg) {
+    __m256d a = _mm256_setzero_pd(), b = _mm256_setzero_pd();
+    for (std::size_t k = 0; k < cg; k += 4) {
+      const __m256d v = _mm256_cvtps_pd(_mm_loadu_ps(row + k));
+      a = _mm256_add_pd(a, v);
+      b = _mm256_fmadd_pd(v, v, b);
+    }
+    s[g] += _mm512_reduce_add_pd(_mm512_zextpd256_pd512(a));
+    s2[g] += _mm512_reduce_add_pd(_mm512_zextpd256_pd512(b));
+  }
+}
+
+/// row = SiLU(row * sc + sh) over the leading n (a multiple of 16) channels.
+__attribute__((target("avx512f"))) inline void ScaleSiluRowAvx(float* row,
+                                                               const float* sc,
+                                                               const float* sh,
+                                                               std::size_t n) {
+  const __m512 one = _mm512_set1_ps(1.0F);
+  for (std::size_t c = 0; c < n; c += 16) {
+    const __m512 v = _mm512_add_ps(
+        _mm512_mul_ps(_mm512_loadu_ps(row + c), _mm512_loadu_ps(sc + c)),
+        _mm512_loadu_ps(sh + c));
+    const __m512 e = Exp512(_mm512_sub_ps(_mm512_setzero_ps(), v));
+    _mm512_storeu_ps(row + c, _mm512_div_ps(v, _mm512_add_ps(one, e)));
+  }
+}
+#endif
+
 /// In place: x[i*c+ch] = (x - mean_g) * rsqrt(var_g + eps) * gamma[ch] + beta[ch], then SiLU
 /// when `silu`. c must be a multiple of groups.
 inline void GroupNormChannelsLast(float* x, std::size_t positions, std::size_t c,
                                   std::size_t groups, const float* gamma,
                                   const float* beta, double eps, bool silu) {
   const std::size_t cg = c / groups;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool avx512 = __builtin_cpu_supports("avx512f");
+#endif
   std::vector<float> sc(c), sh(c);
   std::vector<double> gs(groups, 0.0), gs2(groups, 0.0);
   std::mutex red_mu;
@@ -31,6 +67,12 @@ inline void GroupNormChannelsLast(float* x, std::size_t positions, std::size_t c
     std::vector<double> ls(groups, 0.0), ls2(groups, 0.0);
     for (std::size_t i = p0; i < p1; ++i) {
       const float* row = x + i * c;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+      if (avx512 && cg % 4 == 0) {
+        GroupSumsRowAvx(row, groups, cg, ls.data(), ls2.data());
+        continue;
+      }
+#endif
       for (std::size_t gi = 0; gi < groups; ++gi) {
         const std::size_t ch0 = gi * cg;
         double s = 0.0, s2 = 0.0;
@@ -61,7 +103,14 @@ inline void GroupNormChannelsLast(float* x, std::size_t positions, std::size_t c
   PoolFor(positions, [&](std::size_t p0, std::size_t p1) {
     for (std::size_t i = p0; i < p1; ++i) {
       float* row = x + i * c;
-      for (std::size_t ch = 0; ch < c; ++ch) {
+      std::size_t ch0 = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+      if (avx512 && silu) {
+        ch0 = c / 16 * 16;
+        ScaleSiluRowAvx(row, sc.data(), sh.data(), ch0);
+      }
+#endif
+      for (std::size_t ch = ch0; ch < c; ++ch) {
         const float v = row[ch] * sc[ch] + sh[ch];
         row[ch] = silu ? v / (1.0F + std::exp(-v)) : v;
       }
@@ -76,7 +125,7 @@ namespace mbufo::core::npu {
 /// width d: o = w[j] * (o * rsqrt(mean(o^2) + eps)) * silu(z). o is updated in place; token t's o row
 /// starts at o + t*ldo, z row at z + t*ldz (z can be a column slice of a wider projection). Sum of
 /// squares in double; AVX-512 for the scale-and-gate pass (scalar tail / fallback).
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 __attribute__((target("avx512f"))) inline void GatedRmsRowAvx(float* o, const float* z, const float* w,
                                                                std::size_t d, float inv) {
   const __m512 vi = _mm512_set1_ps(inv);
@@ -93,7 +142,7 @@ __attribute__((target("avx512f"))) inline void GatedRmsRowAvx(float* o, const fl
 inline void GatedRmsNorm(float* o, std::size_t ldo, const float* z, std::size_t ldz, std::size_t tokens,
                          std::size_t heads, std::size_t d, const float* w, float eps) {
   PoolFor(tokens, [&](std::size_t b, std::size_t e) {
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
     static const bool avx512 = __builtin_cpu_supports("avx512f");
 #endif
     for (std::size_t t = b; t < e; ++t)
@@ -104,7 +153,7 @@ inline void GatedRmsNorm(float* o, std::size_t ldo, const float* z, std::size_t 
         for (std::size_t j = 0; j < d; ++j) ss += double(oo[j]) * oo[j];
         const float inv = 1.0F / std::sqrt(float(ss / d) + eps);
         std::size_t j0 = 0;
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
         if (avx512) {
           GatedRmsRowAvx(oo, zz, w, d, inv);
           j0 = d / 16 * 16;

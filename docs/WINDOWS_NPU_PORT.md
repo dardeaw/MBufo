@@ -53,7 +53,7 @@ Windows findings (2026-12-18, Krackan dev machine, windows-npu build):
 - **Qwen3-TTS NPU (`--backend npu`)**: fixed by the same prefill branch fix; Base ICL synthesis completes cleanly (`HTTP 200`, `41718.2 ms`, `161324` bytes WAV).
 - **Qwen3.5-4B Vision NPU (`qwen3.5-4b-npu`)**: fixed three Windows/VLM issues:
   1. `npu_vision_service.cpp` now shares `hrx_rt.quant()` instead of opening a second `HrxSession`.
-  2. `npu_quant_gemm.cpp` disables `ovl.xclbin` auto-overlay and pipelined overlap on `_WIN32` (plus `runlist` fallback in `HrxSession::FlushPending`), eliminating Windows MCDM `0xc01e0200`.
+  2. `npu_quant_gemm.cpp` disables `ovl.xclbin` auto-overlay on `_WIN32` (pipelined overlap was disabled too, until sliced staging buffers replaced it) (plus `runlist` fallback in `HrxSession::FlushPending`), eliminating Windows MCDM `0xc01e0200`.
   3. `qwen3_decoder_npu.hpp` disables the broken `GdnHeadChunk64Avx512` path (`GdnHeadStep128Avx512` active), fixing VLM garble.
   Chart smoke (`chart.png`) passes accurately (`A: 28`, `B: 83`, `C: 15`, `214` tokens).
 
@@ -113,14 +113,14 @@ Causes found in the code and kernel directory:
   every layer runs `FallbackDecodeLayerOp` with one synchronous dispatch per GEMM.
 - The 12-binding `q8_gemv4_kv` kernels cannot load under the 6-entry BO-table cap,
   so decode uses the 3-binding `q8_gemv` fallback.
-- `ovl.xclbin` auto-overlay and pipelined overlap are disabled on `_WIN32` (the
-  `0xc01e0200` workaround), which removes the overlap the Linux path relies on.
+- `ovl.xclbin` auto-overlay is disabled on `_WIN32` (the `0xc01e0200`
+  workaround). Pipelined overlap was disabled as well; it is enabled again since
+  its second buffer set is sliced from one allocation (see the checklist below).
 
 Next steps for Windows speed, in order: copy the compiled `fused_layer/*.xclbin`
 set (5-BO full-attention, 4/5-BO GDN and hybrid, LM-head) from the Linux build host
 into the Windows kernel directory and load them through `hrx.dll` (their BO count
-is within the 6-entry cap); then re-test whether pipelined overlap can be re-enabled
-once a dispatch is a whole layer instead of a single GEMM.
+is within the 6-entry cap).
 
 Open observation (not yet explained): an earlier :8741 process ran every NPU
 modality about 1.5-2x slower than the same exe run standalone (Whisper 5.9 vs
@@ -133,6 +133,47 @@ smoke on a just-built exe: Whisper 3.8 s and ASR 7.8 s normal, but TTS 85 s and
 vision 383 s against 55 s and 157 s earlier the same day), so it is not tied to
 uptime alone; the long TTS/vision requests are the ones that stretch. Whether it
 is thermal or power state, or contention with another NPU client, is still open.
+
+## NPU engine checklist for new models
+
+Learned while speeding up MOSS-Image, FLUX.2-klein and Z-Image-Turbo. The first
+two items only cost time on Windows, so a Linux-only test does not show them.
+
+1. **Count buffer objects, not slices.** Windows accepts at most 6 buffer objects
+   per submission. Separate allocations for each activation and result slice split
+   a GEMM chain into many submissions. Take them from one allocation with
+   `AllocSliced` (`npu_quant_gemm.cpp`). Q4 GEMM at M=1046: 12.28 to 9.09 ms and
+   62.63 to 48.93 ms, same output. The second buffer set for pipelined overlap is
+   sliced the same way, which saves about another 15% at M=1536.
+2. **Write AVX-512 guards for clang too.** Use
+   `(defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)`. Windows
+   clang does not define `__GNUC__`, so a `__GNUC__`-only guard compiles the
+   scalar loop without a warning. `target_clones` stays Linux-only.
+3. **Vectorize and thread element-wise host work.** A scalar `std::exp` over
+   `tokens x hidden` is slow enough to show up in the profile. Reuse `Exp512` (`npu_host_math.hpp`),
+   `SwigluRow` and `HeadNormRope` (`dit_host_ops.hpp`) and `GroupNormChannelsLast`
+   (`npu_host_norm.hpp`), and run rows through `PoolFor`.
+4. **Reuse scratch buffers.** Allocating and zeroing them in every block costs page
+   faults. Keep them in the engine and free them with `ReleaseScratch()` after the
+   last step.
+5. **Check the attention kernel length.** Time follows `heads x padded length^2`.
+   `NpuFlashAttention` runs several passes of a shorter kernel when that is cheaper:
+   30 heads at 1056 tokens took about 103 ms padded to 4608 and take 20 ms in two
+   passes of a 1536 kernel. Set `NPU_FLASH_PROF=1` to see the padding per call.
+6. **Budget resident memory.** On a 22 GB Windows host, Z-Image failed with
+   `0xc01e0200` while the text encoder stayed resident next to the DiT (about
+   11 GB) and works when it is released. That this is a limit of half the host
+   memory is an assumption that fits this one machine. `TeRetention`
+   (`npu_image_backend.cpp`) decides whether to keep the encoder; give it the
+   packed sizes of the new model.
+7. **Compute what is constant once.** Cache prompt embeddings and caption
+   refinement across steps and requests.
+8. **Test more than one shape.** Include a long prompt and a non-square size: both
+   were broken in Z-Image (captions over 32 tokens overran a buffer, and position
+   ids assumed a fixed grid width).
+
+Set `NPU_DIT_PROF=1` for the time split per denoising run. Compare output with
+the previous build (cosine or fixed-seed image) before keeping a change.
 
 ## Memory after ejecting an in-process NPU model (fixed 2026-12-19, Windows)
 

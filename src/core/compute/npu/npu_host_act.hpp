@@ -16,7 +16,7 @@ inline float GeluTanhScalar(float x) {
   return 0.5F * x * (1.0F + std::tanh(u));
 }
 
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 /// tanh via exp: 1 - 2 / (exp(2u) + 1), inputs clamped to +-15 (tanh is +-1 to float precision there).
 __attribute__((target("avx512f"))) inline __m512 Tanh512(__m512 u) {
   u = _mm512_min_ps(_mm512_max_ps(u, _mm512_set1_ps(-15.0F)), _mm512_set1_ps(15.0F));
@@ -73,7 +73,7 @@ __attribute__((target("avx512f"))) inline void SnakeRowAvx(const float* p, const
 /// out[i] = gelu(gate[i]) * up[i]; tanh approximation (Gemma) or exact erf. out may alias gate or up.
 inline void GeGlu(const float* gate, const float* up, float* out, std::size_t n, bool exact = false) {
   std::size_t i = 0;
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool avx512 = __builtin_cpu_supports("avx512f");
   if (avx512) {
     if (exact) {
@@ -96,7 +96,7 @@ inline void GeGlu(const float* gate, const float* up, float* out, std::size_t n,
 /// ib = 1 / (exp(beta) + 1e-9) (precomputed per channel). One row; callers parallelise over rows.
 inline void SnakeRow(const float* p, const float* ea, const float* ib, float* o, std::size_t C) {
   std::size_t c = 0;
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool avx512 = __builtin_cpu_supports("avx512f");
   if (avx512) {
     SnakeRowAvx(p, ea, ib, o, C / 16 * 16);

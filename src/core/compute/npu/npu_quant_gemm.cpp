@@ -1613,11 +1613,7 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     // weights, so nothing is staged while a dispatch runs): while the device
     // works on unit u the host converts the activations of the next chunk and
     // accumulates the result of unit u-1.
-#if defined(_WIN32)
-    bool pipelined = false;
-#else
     bool pipelined = a_bo1 != nullptr && c_bo1 != nullptr;
-#endif
     for (const QuantWeightBlock* b : blks)
       if (b->device() == nullptr) {
         pipelined = false;
@@ -1626,19 +1622,10 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     pipelined = pipelined && units.size() > 1;
     if (pipelined) {  // second buffer set, allocated on first use
       const std::size_t sz = rows * dim * sizeof(std::uint16_t);
-      for (std::size_t ks = 0; ks < n_slices && pipelined; ++ks) {
-        if (need[ks] && !a_bo1[ks]) {
-          a_bo1[ks] = session_->AllocBo(sz, nullptr);
-          pipelined = a_bo1[ks] != nullptr;
-        }
-      }
-      const std::size_t nc = std::min<std::size_t>(batch, blks.size());
-      for (std::size_t i = 0; i < nc && pipelined; ++i) {
-        if (!c_bo1[i]) {
-          c_bo1[i] = session_->AllocBo(sz, nullptr);
-          pipelined = c_bo1[i] != nullptr;
-        }
-      }
+      if (!a_bo1[0])
+        pipelined = AllocSliced(sz, n_slices, a_bo1, nullptr);
+      if (pipelined && !c_bo1[0])
+        pipelined = AllocSliced(sz, batch, c_bo1, nullptr);
     }
     std::unique_ptr<hrx::bo>* const a_set[2] = {a_bo0,
                                                 pipelined ? a_bo1 : a_bo0};

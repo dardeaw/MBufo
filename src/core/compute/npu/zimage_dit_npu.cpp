@@ -9,13 +9,13 @@
 // Unchanged: RMSNorms, mod chunk(4) layout, tanh gates, SwiGLU FFN,
 // no-mod refiner branch, t_scale=1000, [x, cap] order.
 
-#include "src/core/compute/npu/npu_host_adaln.hpp"
 #include "src/core/compute/npu/zimage_dit_npu.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 
+#include "src/core/compute/npu/npu_host_adaln.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 
 namespace mbufo::core::npu::dit {
@@ -98,8 +98,8 @@ bool ZImageDitNpu::XEmbed(std::span<const float> z, std::size_t patches,
 void ZImageDitNpu::BuildRopeTables(std::size_t cap_tokens, std::size_t cap_real,
                                    std::size_t Si, std::vector<float>* cos_t,
                                    std::vector<float>* sin_t) const {
-  // Joint order [img; cap]: img rows (t=33,h,w), real cap rows (t=1..St),
-  // pad cap rows [0,0,0] (pipeline _pad_with_ids parity).
+  // Joint order [img; cap]: img rows (t=cap_tokens+1,h,w), real cap rows
+  // (t=1..St), pad cap rows [0,0,0] (pipeline _pad_with_ids parity).
   const std::size_t S = Si + cap_tokens;
   std::vector<std::int32_t> ids(S * 4u, 0);
   // Row-major patch grid: a square grid of side sqrt(Si) (8 for the 8x8 gate,
@@ -108,9 +108,11 @@ void ZImageDitNpu::BuildRopeTables(std::size_t cap_tokens, std::size_t cap_real,
   for (std::size_t s = 1; s * s <= Si; ++s)
     if (s * s == Si)
       gw = s;
+  if (grid_w_ != 0)
+    gw = grid_w_;
   for (std::size_t t = 0; t < Si; ++t) {
     std::int32_t* row = ids.data() + t * 4u;
-    row[0] = 33;
+    row[0] = static_cast<std::int32_t>(cap_tokens + 1u);
     row[1] = static_cast<std::int32_t>(t / gw);
     row[2] = static_cast<std::int32_t>(t % gw);
   }
@@ -130,94 +132,86 @@ bool ZImageDitNpu::Block(const std::string& prefix, std::vector<float>* h,
                          std::string* error) {
   const std::size_t D = cfg_.d;
   const std::size_t F = cfg_.ffn;
-  std::vector<float> an1_w, an2_w, fn1_w, fn2_w, nq_w, nk_w;
-  if (!reader_.ReadF32(prefix + ".attention_norm1.weight", D, &an1_w, error) ||
-      !reader_.ReadF32(prefix + ".attention_norm2.weight", D, &an2_w, error) ||
-      !reader_.ReadF32(prefix + ".ffn_norm1.weight", D, &fn1_w, error) ||
-      !reader_.ReadF32(prefix + ".ffn_norm2.weight", D, &fn2_w, error) ||
-      !reader_.ReadF32(prefix + ".attention.norm_q.weight", cfg_.head_dim,
-                       &nq_w, error) ||
-      !reader_.ReadF32(prefix + ".attention.norm_k.weight", cfg_.head_dim,
-                       &nk_w, error)) {
+  const float* an1_w =
+      small_.Get(reader_, prefix + ".attention_norm1.weight", D, error);
+  const float* an2_w =
+      small_.Get(reader_, prefix + ".attention_norm2.weight", D, error);
+  const float* fn1_w =
+      small_.Get(reader_, prefix + ".ffn_norm1.weight", D, error);
+  const float* fn2_w =
+      small_.Get(reader_, prefix + ".ffn_norm2.weight", D, error);
+  const float* nq_w = small_.Get(reader_, prefix + ".attention.norm_q.weight",
+                                 cfg_.head_dim, error);
+  const float* nk_w = small_.Get(reader_, prefix + ".attention.norm_k.weight",
+                                 cfg_.head_dim, error);
+  if (an1_w == nullptr || an2_w == nullptr || fn1_w == nullptr ||
+      fn2_w == nullptr || nq_w == nullptr || nk_w == nullptr) {
     return false;
   }
-  // scratch (static: ParFor lambdas run on other threads) kept across calls: a same-size resize is a no-op, so the big per-call
-  // allocations (page faults) and zero fills disappear
-  static std::vector<float> x;
-  { const auto _t=std::chrono::steady_clock::now();
-  RmsNormRows(h->data(), an1_w.data(), seq, D, cfg_.eps, &x);
-  dit::Prof().h_norm_ms += dit::ProfMs(_t); }
-{ const auto _t=std::chrono::steady_clock::now();
-  if (mod != nullptr) AdaLnModulate(x.data(), seq, D, mod, nullptr);
-
-  dit::Prof().h_mod_ms += dit::ProfMs(_t); }  static std::vector<float> q, k, v;
-  if (!lin_.Run(prefix + ".attention.to_q.weight", "", x, seq, D, D, &q, npu_ms,
-                error) ||
-      !lin_.Run(prefix + ".attention.to_k.weight", "", x, seq, D, D, &k, npu_ms,
-                error) ||
-      !lin_.Run(prefix + ".attention.to_v.weight", "", x, seq, D, D, &v, npu_ms,
-                error)) {
-    return false;
-  }
-static std::vector<float> qn, kn;
-qn.resize(seq * D);
-kn.resize(seq * D);
-{ const auto _t=std::chrono::steady_clock::now();
-  
-  PoolFor(seq, [&](std::size_t t0, std::size_t t1) {
-    for (std::size_t t = t0; t < t1; ++t) {
-      for (std::size_t hh = 0; hh < cfg_.heads; ++hh) {
-        std::copy(nq_w.begin(), nq_w.end(),
-                  qn.begin() + t * D + hh * cfg_.head_dim);
-        std::copy(nk_w.begin(), nk_w.end(),
-                  kn.begin() + t * D + hh * cfg_.head_dim);
-      }
-    }
-  }, 16);
-  dit::Prof().h_qkcopy_ms += dit::ProfMs(_t); }
-  static std::vector<float> ctx, o, on;
-  JointAttnTables(q, k, v, qn, kn, seq, seq, cfg_.heads, cfg_.heads,
-                  cfg_.head_dim, rope_cos, rope_sin, rope_cos, rope_sin,
-                  cfg_.eps, &ctx, engine_);
-  if (!lin_.Run(prefix + ".attention.to_out.0.weight", "", ctx, seq, D, D, &o,
-                npu_ms, error)) {
-    return false;
-  }
-  { const auto _t=std::chrono::steady_clock::now();
-  RmsNormRows(o.data(), an2_w.data(), seq, D, cfg_.eps, &on);
-  dit::Prof().h_norm_ms += dit::ProfMs(_t); }
-{ const auto _t=std::chrono::steady_clock::now();
-  GatedResidualAdd(h->data(), on.data(), seq, D, mod != nullptr ? mod + D : nullptr, true);
-  dit::Prof().h_gate_ms += dit::ProfMs(_t); }
-
-  { const auto _t=std::chrono::steady_clock::now();
-  RmsNormRows(h->data(), fn1_w.data(), seq, D, cfg_.eps, &x);
-  dit::Prof().h_norm_ms += dit::ProfMs(_t); }
-  if (mod != nullptr) AdaLnModulate(x.data(), seq, D, mod + 2 * D, nullptr);
-  static std::vector<float> w1, w3;
-  if (!lin_.Run(prefix + ".feed_forward.w1.weight", "", x, seq, F, D, &w1,
+  Scratch& s = scratch_;
+  const auto norm = [&](const float* in, const float* w,
+                        std::vector<float>* out) {
+    const auto t0 = std::chrono::steady_clock::now();
+    RmsNormRows(in, w, seq, D, cfg_.eps, out);
+    Prof().h_norm_ms += ProfMs(t0);
+  };
+  const auto add = [&](const std::vector<float>& y, const float* gate) {
+    const auto t0 = std::chrono::steady_clock::now();
+    GatedResidualAdd(h->data(), y.data(), seq, D, gate, true);
+    Prof().h_gate_ms += ProfMs(t0);
+  };
+  norm(h->data(), an1_w, &s.x);
+  if (mod != nullptr)
+    AdaLnModulate(s.x.data(), seq, D, mod, nullptr);
+  if (!lin_.Run(prefix + ".attention.to_q.weight", "", s.x, seq, D, D, &s.q,
                 npu_ms, error) ||
-      !lin_.Run(prefix + ".feed_forward.w3.weight", "", x, seq, F, D, &w3,
+      !lin_.Run(prefix + ".attention.to_k.weight", "", s.x, seq, D, D, &s.k,
+                npu_ms, error) ||
+      !lin_.Run(prefix + ".attention.to_v.weight", "", s.x, seq, D, D, &s.v,
                 npu_ms, error)) {
     return false;
   }
-{ const auto _t=std::chrono::steady_clock::now();
-  PoolFor(seq * F, [&](std::size_t b, std::size_t e) {
-    for (std::size_t i = b; i < e; ++i)
-      w1[i] = (w1[i] / (1.0F + std::exp(-w1[i]))) * w3[i];
-  }, 8192);
-  dit::Prof().h_swiglu_ms += dit::ProfMs(_t); }
-  static std::vector<float> w2, fn;
-  if (!lin_.Run(prefix + ".feed_forward.w2.weight", "", w1, seq, D, F, &w2,
+  const auto t_pre = std::chrono::steady_clock::now();
+  HeadNormRope(s.q.data(), seq, cfg_.heads, cfg_.head_dim, nq_w,
+               rope_cos.data(), rope_sin.data(), cfg_.eps);
+  HeadNormRope(s.k.data(), seq, cfg_.heads, cfg_.head_dim, nk_w,
+               rope_cos.data(), rope_sin.data(), cfg_.eps);
+  Prof().attn_pre_ms += ProfMs(t_pre);
+  SquareAttention(s.q.data(), s.k.data(), s.v.data(), seq, cfg_.heads,
+                  cfg_.head_dim, &s.ctx, engine_);
+  if (!lin_.Run(prefix + ".attention.to_out.0.weight", "", s.ctx, seq, D, D,
+                &s.o, npu_ms, error)) {
+    return false;
+  }
+  norm(s.o.data(), an2_w, &s.on);
+  add(s.on, mod != nullptr ? mod + D : nullptr);
+
+  norm(h->data(), fn1_w, &s.x);
+  if (mod != nullptr)
+    AdaLnModulate(s.x.data(), seq, D, mod + 2 * D, nullptr);
+  if (!lin_.Run(prefix + ".feed_forward.w1.weight", "", s.x, seq, F, D, &s.w1,
+                npu_ms, error) ||
+      !lin_.Run(prefix + ".feed_forward.w3.weight", "", s.x, seq, F, D, &s.w3,
                 npu_ms, error)) {
     return false;
   }
-  { const auto _t=std::chrono::steady_clock::now();
-  RmsNormRows(w2.data(), fn2_w.data(), seq, D, cfg_.eps, &fn);
-  dit::Prof().h_norm_ms += dit::ProfMs(_t); }
-{ const auto _t=std::chrono::steady_clock::now();
-  GatedResidualAdd(h->data(), fn.data(), seq, D, mod != nullptr ? mod + 3 * D : nullptr, true);
-  dit::Prof().h_gate_ms += dit::ProfMs(_t); }
+  const auto t_act = std::chrono::steady_clock::now();
+  PoolFor(
+      seq,
+      [&](std::size_t r0, std::size_t r1) {
+        for (std::size_t r = r0; r < r1; ++r) {
+          float* g = s.w1.data() + r * F;
+          SwigluRow(g, s.w3.data() + r * F, g, F);
+        }
+      },
+      16);
+  Prof().h_swiglu_ms += ProfMs(t_act);
+  if (!lin_.Run(prefix + ".feed_forward.w2.weight", "", s.w1, seq, D, F, &s.o,
+                npu_ms, error)) {
+    return false;
+  }
+  norm(s.o.data(), fn2_w, &s.on);
+  add(s.on, mod != nullptr ? mod + 3 * D : nullptr);
   return true;
 }
 
@@ -252,7 +246,11 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
   if (!reader_.ReadF32("cap_pad_token", D, &pad_tok, error))
     return false;
   std::vector<float> cap32;
-  PadCap(cap, St, D, cfg_.cap_pad, pad_tok, &cap32);
+  // Padded to the next multiple of cap_pad, as the pipeline batches captions.
+  const std::size_t Sc =
+      std::max<std::size_t>(1, (St + cfg_.cap_pad - 1) / cfg_.cap_pad) *
+      cfg_.cap_pad;
+  PadCap(cap, St, D, Sc, pad_tok, &cap32);
   if (const char* dp = std::getenv("NPU_DUMP_MID")) {
     const std::string pre = dp;
     std::ofstream ofs(pre + "_cap32.f32", std::ios::binary);
@@ -262,14 +260,20 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
     }
   }
   std::vector<float> rope_cos, rope_sin;
-  BuildRopeTables(cfg_.cap_pad, St, Si, &rope_cos, &rope_sin);
+  BuildRopeTables(Sc, St, Si, &rope_cos, &rope_sin);
   // Refiner rope = cap rows of the joint tables.
   const std::size_t img_rows = Si * 128;
   std::vector<float> cap_cos(rope_cos.begin() + img_rows, rope_cos.end());
   std::vector<float> cap_sin(rope_sin.begin() + img_rows, rope_sin.end());
-  if (!RefineContext(&cap32, cfg_.cap_pad, n_ref, cap_cos, cap_sin, npu_ms,
-                     error)) {
-    return false;
+  // The caption refiner sees no timestep, so one pass serves every step.
+  if (cap_refined_.empty() || cap_in_ != cap32) {
+    cap_in_ = cap32;
+    cap_refined_.clear();
+    if (!RefineContext(&cap32, Sc, n_ref, cap_cos, cap_sin, npu_ms, error))
+      return false;
+    cap_refined_ = cap32;
+  } else {
+    cap32 = cap_refined_;
   }
 
   for (std::size_t bi = 0; bi < n_ref; ++bi) {
@@ -291,7 +295,7 @@ bool ZImageDitNpu::FullStep(std::vector<float>* z, std::size_t Si,
     DumpRows("noise", bi, img, Si, D);
   }
 
-  const std::size_t Sall = Si + cfg_.cap_pad;
+  const std::size_t Sall = Si + Sc;
   std::vector<float> all(Sall * D);
   std::copy(img.begin(), img.end(), all.begin());
   std::copy(cap32.begin(), cap32.end(), all.begin() + Si * D);

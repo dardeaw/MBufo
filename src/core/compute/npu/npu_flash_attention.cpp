@@ -150,17 +150,49 @@ bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
                             std::string* error, std::size_t src_row_stride) {
   // Smallest bundle of this head count that holds n rows (a longer bundle runs
   // a shorter n through the patched length, as for 4128 -> 4608).
-  const auto it = bundles_.lower_bound({heads, PaddedLength(n)});
-  const std::size_t pad = it != bundles_.end() ? it->first.second : 0;
+  auto it = bundles_.lower_bound({heads, PaddedLength(n)});
+  const std::size_t pad_exact = it != bundles_.end() ? it->first.second : 0;
   if (session_ == nullptr || it == bundles_.end() || it->first.first != heads) {
     if (error != nullptr)
       *error = "flash attention: no kernel for this shape";
     return false;
   }
-  const std::size_t elems = heads * pad * head_dim_;
+  // A kernel's time follows heads * pad^2. When the only bundle of this head
+  // count is much longer than n, several passes of a shorter bundle with
+  // another head count cost less; heads are independent of each other.
+  const auto cost = [&](std::size_t bundle_heads, std::size_t pad) {
+    return (heads + bundle_heads - 1) / bundle_heads * bundle_heads * pad * pad;
+  };
+  std::size_t best = cost(heads, pad_exact);
+  for (auto b = bundles_.begin(); b != bundles_.end(); ++b) {
+    if (b->first.second < PaddedLength(n))
+      continue;
+    const std::size_t c = cost(b->first.first, b->first.second);
+    if (c < best) {
+      best = c;
+      it = b;
+    }
+  }
+  for (std::size_t h = 0; h < heads; h += it->first.first) {
+    if (!RunHeads(it->second, it->first.first, it->first.second, q, k, v, n,
+                  heads, h, ctx, error, src_row_stride)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool NpuFlashAttention::RunHeads(const Bundle& bundle, std::size_t slots,
+                                 std::size_t pad, const float* q,
+                                 const float* k, const float* v, std::size_t n,
+                                 std::size_t heads, std::size_t first,
+                                 float* ctx, std::string* error,
+                                 std::size_t src_row_stride) {
+  const std::size_t active = std::min(slots, heads - first);
+  const std::size_t elems = slots * pad * head_dim_;
   if (!EnsureBuffers(elems * sizeof(std::uint16_t), error))
     return false;
-  if (!EnsureKernel(it->second, n, error))
+  if (!EnsureKernel(bundle, n, error))
     return false;
 
   const auto fp0 = std::chrono::steady_clock::now();
@@ -169,23 +201,37 @@ bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
   auto* dq = q_->map<std::uint16_t*>();
   auto* dk = k_->map<std::uint16_t*>();
   auto* dv = v_->map<std::uint16_t*>();
-  PoolFor(heads, [&](std::size_t h0, std::size_t h1) {
-    for (std::size_t h = h0; h < h1; ++h) {
-      const std::size_t off_d = h * pad * head_dim_;
-      const std::size_t off_s = h * head_dim_;
-      for (std::size_t t = 0; t < n; ++t) {
-        PackBf16Row(q + t * srow + off_s, dq + off_d + t * head_dim_, head_dim_);
-        PackBf16Row(k + t * srow + off_s, dk + off_d + t * head_dim_, head_dim_);
-        PackBf16Row(v + t * srow + off_s, dv + off_d + t * head_dim_, head_dim_);
-      }
-      const std::size_t zbytes = (pad - n) * head_dim_ * sizeof(std::uint16_t);
-      if (zbytes > 0) {
-        std::memset(dq + off_d + n * head_dim_, 0, zbytes);
-        std::memset(dk + off_d + n * head_dim_, 0, zbytes);
-        std::memset(dv + off_d + n * head_dim_, 0, zbytes);
-      }
-    }
-  }, 1);
+  PoolFor(
+      slots,
+      [&](std::size_t h0, std::size_t h1) {
+        for (std::size_t h = h0; h < h1; ++h) {
+          const std::size_t off_d = h * pad * head_dim_;
+          const std::size_t off_s = (first + h) * head_dim_;
+          if (h >= active) {  // unused head slot
+            const std::size_t bytes = pad * head_dim_ * sizeof(std::uint16_t);
+            std::memset(dq + off_d, 0, bytes);
+            std::memset(dk + off_d, 0, bytes);
+            std::memset(dv + off_d, 0, bytes);
+            continue;
+          }
+          for (std::size_t t = 0; t < n; ++t) {
+            PackBf16Row(q + t * srow + off_s, dq + off_d + t * head_dim_,
+                        head_dim_);
+            PackBf16Row(k + t * srow + off_s, dk + off_d + t * head_dim_,
+                        head_dim_);
+            PackBf16Row(v + t * srow + off_s, dv + off_d + t * head_dim_,
+                        head_dim_);
+          }
+          const std::size_t zbytes =
+              (pad - n) * head_dim_ * sizeof(std::uint16_t);
+          if (zbytes > 0) {
+            std::memset(dq + off_d + n * head_dim_, 0, zbytes);
+            std::memset(dk + off_d + n * head_dim_, 0, zbytes);
+            std::memset(dv + off_d + n * head_dim_, 0, zbytes);
+          }
+        }
+      },
+      1);
   q_->flush();
   k_->flush();
   v_->flush();
@@ -198,14 +244,18 @@ bool NpuFlashAttention::Run(const float* q, const float* k, const float* v,
   const auto fp2 = std::chrono::steady_clock::now();
   o_->invalidate();
   const auto* src = o_->map<const std::uint16_t*>();
-  PoolFor(heads, [&](std::size_t h0, std::size_t h1) {
-    for (std::size_t h = h0; h < h1; ++h) {
-      const std::uint16_t* sp = src + h * pad * head_dim_;
-      for (std::size_t t = 0; t < n; ++t) {
-        UnpackBf16Row(sp + t * head_dim_, ctx + t * row + h * head_dim_, head_dim_);
-      }
-    }
-  }, 1);
+  PoolFor(
+      active,
+      [&](std::size_t h0, std::size_t h1) {
+        for (std::size_t h = h0; h < h1; ++h) {
+          const std::uint16_t* sp = src + h * pad * head_dim_;
+          for (std::size_t t = 0; t < n; ++t) {
+            UnpackBf16Row(sp + t * head_dim_,
+                          ctx + t * row + (first + h) * head_dim_, head_dim_);
+          }
+        }
+      },
+      1);
   if (std::getenv("NPU_FLASH_PROF") != nullptr) {
     const auto fp3 = std::chrono::steady_clock::now();
     auto d = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
