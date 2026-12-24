@@ -82,27 +82,29 @@ int main() {
     CHECK(f.closes == 1);
     CHECK(err.find("kernel timeout") != std::string::npos);
   }
-  {  // best-effort warmup failure -> Ready but warmed=false, error kept
+  {  // a failed rewarm keeps the model Ready and reports the error
     Fake f;
+    std::string err;
+    CHECK(f.Load({}, &err));
     f.warm_ok = false;
-    NpuLoadArgs a;
-    a.warmup_policy = NpuWarmupPolicy::kBestEffort;
-    std::string err;
-    CHECK(f.Load(a, &err));
-    CHECK(f.Ready());
-    CHECK(!f.Status().warmed);
-    CHECK(!f.Status().last_error.empty());
-    f.warm_ok = true;  // later rewarm recovers
-    CHECK(f.Rewarm(&err));
-    CHECK(f.Status().warmed && f.Ready());
+    CHECK(!f.Rewarm(&err));
+    CHECK(f.Ready() && !f.Status().last_error.empty());
   }
-  {  // warmup disabled = legacy load-only
-    Fake f;
-    NpuLoadArgs a;
-    a.warmup = false;
-    std::string err;
-    CHECK(f.Load(a, &err));
-    CHECK(f.Ready() && f.warms == 0 && !f.Status().warmed);
+  {  // none of the three hooks can be left out
+    const auto open = [](const NpuLoadArgs&, std::string*) { return true; };
+    const auto warm = [](std::string*) { return true; };
+    const auto close = [] {};
+    const auto rejected = [](auto make) {
+      try {
+        make();
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+      return false;
+    };
+    CHECK(rejected([&] { NpuFnServable s("x", nullptr, warm, close); }));
+    CHECK(rejected([&] { NpuFnServable s("x", open, nullptr, close); }));
+    CHECK(rejected([&] { NpuFnServable s("x", open, warm, nullptr); }));
   }
   {  // retry after failure works; Unload resets
     Fake f;

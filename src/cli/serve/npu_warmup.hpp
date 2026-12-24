@@ -46,10 +46,9 @@ inline NpuWarmupOutcome RunNpuWarmup(
 /// Load an in-process NPU model through the shared INpuServable lifecycle.
 /// `open` runs the model's existing weight load; `warm` is its dummy inference
 /// . `close` releases the model's NPU weights and is mandatory: eject calls it
-/// (INpuServable::Unload) before the owning backend is destroyed. Warmup is
-/// best-effort: a failed warmup leaves the model Ready with warmed=false. Open
-/// failure returns false and fills `error`. On success the servable is
-/// published to the global registry.
+/// (INpuServable::Unload) before the owning backend is destroyed. A failed
+/// open or warmup releases the model, returns false and fills `error`. On
+/// success the servable is published to the global registry.
 inline bool LoadNpuServable(const std::string& id,
                             std::function<bool(std::string*)> open,
                             std::function<bool(std::string*)> warm,
@@ -59,8 +58,6 @@ inline bool LoadNpuServable(const std::string& id,
       id, [open](const npu::NpuLoadArgs&, std::string* e) { return open(e); },
       std::move(warm), std::move(close));
   npu::NpuLoadArgs args;
-  args.warmup = true;
-  args.warmup_policy = npu::NpuWarmupPolicy::kBestEffort;
   if (!s->Load(args, error))
     return false;
   s->DetachLoadHooks();  // hooks capture the caller's locals by reference

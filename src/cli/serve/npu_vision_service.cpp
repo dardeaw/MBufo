@@ -1,8 +1,5 @@
 #include "src/cli/serve/npu_vision_service.hpp"
 
-#include "src/cli/serve/chat_dialect.hpp"
-#include "src/cli/serve/chat_streaming.hpp"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -21,6 +18,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include "src/cli/serve/chat_dialect.hpp"
+#include "src/cli/serve/chat_streaming.hpp"
+#include "src/cli/serve/logging.hpp"
 
 #ifdef __linux__
 #include <malloc.h>
@@ -764,6 +765,11 @@ struct NpuVisionService::Impl {
   }
 };
 
+/// One small request through every stage of the model (defined below).
+bool WarmInstance(LoadedInstance& inst, eng::NpuOpLibrary& lib,
+                  eng::HrxNpuRuntime& rt, npuc::NpuPrefixCache& prefix_cache,
+                  std::string* error);
+
 NpuVisionService::~NpuVisionService() = default;
 
 NpuVisionService::Impl* NpuVisionService::impl() const {
@@ -1068,6 +1074,22 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
       return false;
     }
   }
+
+  // Published only when warm, so a listed model answers at full speed.
+  const auto warm_start = std::chrono::steady_clock::now();
+  std::string warm_error;
+  if (!WarmInstance(*inst, impl()->op_lib, impl()->hrx_rt, impl()->prefix_cache,
+                    &warm_error)) {
+    if (error != nullptr)
+      *error = "warmup: " + (warm_error.empty() ? "failed" : warm_error);
+    return false;
+  }
+  Logger::Info(
+      "loader",
+      "event=npu_vision_warm model=" + id + " ms=" +
+          std::to_string(std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - warm_start)
+                             .count()));
 
   std::lock_guard map_lock(impl()->map_mu);
   impl()->loaded[id] = std::move(inst);
@@ -2345,6 +2367,111 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
 
 }  // namespace
 
+namespace {
+bool EmbedImage(const LoadedInstance& inst, eng::NpuOpLibrary& lib,
+                eng::HrxNpuRuntime& rt,
+                std::span<const std::uint8_t> image_bytes,
+                std::vector<float>* embedding, std::string* error) {
+  mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
+  const int S = inst.spec.image_size;
+  eng::PaddleRunOptions run_opt;
+  run_opt.runtime = &rt;
+  run_opt.npu_attention_min_tokens = 600;
+  eng::PaddleGraphRunner runner(inst.vision_graph, &lib, run_opt);
+
+  eng::PaddleTensor x_in;
+  x_in.shape = {1, 3, S, S};
+  x_in.data =
+      ResizeNormalizeChw(img, S, S, {0.5F, 0.5F, 0.5F}, {0.5F, 0.5F, 0.5F});
+  std::vector<eng::PaddleTensor> outs;
+  if (!runner.Run(x_in, &outs, error))
+    return false;
+  if (outs.empty() || outs[0].data.empty()) {
+    if (error != nullptr)
+      *error = "siglip returned empty output";
+    return false;
+  }
+  *embedding = std::move(outs[0].data);
+  double norm_sq = 0.0;
+  for (float v : *embedding)
+    norm_sq += static_cast<double>(v) * v;
+  const float inv =
+      norm_sq > 0.0 ? static_cast<float>(1.0 / std::sqrt(norm_sq)) : 1.0F;
+  for (float& v : *embedding)
+    v *= inv;
+  return true;
+}
+
+// 192x64 PNG reading "Hello": the OCR recognizer only runs on detected text.
+constexpr std::uint8_t kWarmupPng[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x40,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x64, 0x17, 0x45, 0x72, 0x00, 0x00, 0x00,
+    0xa5, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0xed, 0xd4, 0x31, 0x0e, 0x82,
+    0x40, 0x10, 0x85, 0xe1, 0x7f, 0x90, 0x82, 0x0e, 0x4a, 0x3a, 0x36, 0xde,
+    0xc2, 0x9b, 0x59, 0xc9, 0x86, 0x13, 0x78, 0x24, 0x3a, 0x6f, 0x61, 0xb6,
+    0xb0, 0xa0, 0x73, 0xb5, 0xc2, 0x84, 0x30, 0x16, 0x36, 0x90, 0x5d, 0x13,
+    0x29, 0x31, 0x4c, 0xfb, 0x65, 0xf2, 0xe6, 0x6d, 0xb1, 0xa2, 0xc4, 0x27,
+    0x61, 0x83, 0xd5, 0xc3, 0x8d, 0x27, 0x60, 0xcc, 0x8a, 0x7a, 0x34, 0xc0,
+    0x6b, 0x76, 0x70, 0x0a, 0x80, 0xd6, 0x23, 0x74, 0x5d, 0xb8, 0x31, 0xd2,
+    0x82, 0x1b, 0x42, 0x18, 0x4e, 0x0e, 0x2e, 0xd7, 0x59, 0x88, 0xaa, 0x43,
+    0xbc, 0xe6, 0x55, 0x95, 0x7b, 0x9d, 0xcc, 0x67, 0x43, 0xb0, 0x50, 0x64,
+    0xbf, 0x9e, 0xbb, 0x53, 0x7f, 0x17, 0x8b, 0x82, 0x5d, 0xd2, 0xbc, 0x07,
+    0x13, 0x01, 0xd1, 0x1e, 0xdc, 0x92, 0xb7, 0x2a, 0x00, 0x89, 0x85, 0x2b,
+    0xe7, 0x6f, 0xe1, 0x16, 0x7c, 0x1f, 0x42, 0x56, 0x17, 0x70, 0x7c, 0x84,
+    0x90, 0x36, 0xc0, 0x61, 0x1f, 0x42, 0x82, 0x01, 0x93, 0x46, 0x7a, 0xd8,
+    0x16, 0xca, 0x72, 0x0a, 0xb2, 0x7d, 0x32, 0xff, 0x0a, 0x6f, 0xae, 0xa3,
+    0x36, 0xab, 0x22, 0x0c, 0x22, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+}  // namespace
+
+// No default case: a new kind does not compile until it defines its warmup.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+#endif
+bool WarmInstance(LoadedInstance& inst, eng::NpuOpLibrary& lib,
+                  eng::HrxNpuRuntime& rt, npuc::NpuPrefixCache& prefix_cache,
+                  std::string* error) {
+  try {
+    switch (inst.spec.kind) {
+      case ModelSpec::Kind::kPpOcr: {
+        eng::PpOcrEngine::PageResult page;
+        return inst.ppocr->RecognizePage(mbufo::core::DecodeImage(kWarmupPng),
+                                         &page, error);
+      }
+      case ModelSpec::Kind::kSiglip: {
+        std::vector<float> embedding;
+        return EmbedImage(inst, lib, rt, kWarmupPng, &embedding, error);
+      }
+      case ModelSpec::Kind::kGotOcr:
+      case ModelSpec::Kind::kInternVl:
+      case ModelSpec::Kind::kQwen3Vl:
+      case ModelSpec::Kind::kQwen35:
+      case ModelSpec::Kind::kLfm3Vl: {
+        NpuVisionRequestOptions options;
+        options.max_tokens = 2;
+        options.sampling.temperature = 0.0F;
+        options.reasoning.enabled = false;
+        options.use_cache = false;
+        std::string reply;
+        std::size_t prompt_tokens = 0, completion_tokens = 0;
+        return RunVlmInference(inst, lib, rt, rt.quant(), prefix_cache,
+                               kWarmupPng, "OCR: ", options, &reply,
+                               &prompt_tokens, &completion_tokens, nullptr,
+                               error);
+      }
+    }
+  } catch (const std::exception& e) {
+    if (error != nullptr)
+      *error = e.what();
+  }
+  return false;
+}
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
 bool NpuVisionService::RunOcr(const std::string& requested_model,
                               std::span<const std::uint8_t> image_bytes,
                               std::string_view prompt, std::string* used_model,
@@ -2534,34 +2661,8 @@ bool NpuVisionService::RunVisionEmbed(const std::string& requested_model,
   }
   *used_model = inst->spec.id;
 
-  mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
-  const int S = inst->spec.image_size;
-  eng::PaddleRunOptions run_opt;
-  run_opt.runtime = &impl()->hrx_rt;
-  run_opt.npu_attention_min_tokens = 600;
-  eng::PaddleGraphRunner runner(inst->vision_graph, &impl()->op_lib, run_opt);
-
-  eng::PaddleTensor x_in;
-  x_in.shape = {1, 3, S, S};
-  x_in.data =
-      ResizeNormalizeChw(img, S, S, {0.5F, 0.5F, 0.5F}, {0.5F, 0.5F, 0.5F});
-  std::vector<eng::PaddleTensor> outs;
-  if (!runner.Run(x_in, &outs, error))
-    return false;
-  if (outs.empty() || outs[0].data.empty()) {
-    if (error != nullptr)
-      *error = "siglip returned empty output";
-    return false;
-  }
-  *embedding = std::move(outs[0].data);
-  double norm_sq = 0.0;
-  for (float v : *embedding)
-    norm_sq += static_cast<double>(v) * v;
-  const float inv =
-      norm_sq > 0.0 ? static_cast<float>(1.0 / std::sqrt(norm_sq)) : 1.0F;
-  for (float& v : *embedding)
-    v *= inv;
-  return true;
+  return EmbedImage(*inst, impl()->op_lib, impl()->hrx_rt, image_bytes,
+                    embedding, error);
 }
 
 }  // namespace mbufo::server

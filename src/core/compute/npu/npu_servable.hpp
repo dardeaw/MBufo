@@ -116,29 +116,22 @@ private:
   NpuServableStatus status_;
 };
 
-/// What to do when Warmup fails after a successful Load.
-enum class NpuWarmupPolicy : std::uint8_t {
-  kRequired,   ///< Warmup failure => kFailed (model never reports Ready).
-  kBestEffort  ///< Warmup failure => still Ready, `warmed=false`, error kept.
-};
-
 struct NpuLoadArgs {
   std::string artifact;  ///< weights dir / model path / sidecar spec id
   std::string quant;     ///< "q8" | "q4" | "" (model default)
-  NpuWarmupPolicy warmup_policy{NpuWarmupPolicy::kRequired};
-  bool warmup{true};  ///< false = Load only (legacy behaviour)
 };
 
 /// The single contract. Implementations only fill in Open/Warm/Close; the
 /// lifecycle (timing, state transitions, error capture) lives in the base so
-/// every servable behaves identically.
+/// every servable behaves identically. The warmup cannot be skipped: a servable
+/// whose Warm fails is closed again and never reports Ready.
 class INpuServable {
 public:
   virtual ~INpuServable() = default;
 
   [[nodiscard]] virtual std::string_view id() const noexcept = 0;
 
-  /// Load + (optional) warmup under one state machine. Idempotent: calling it
+  /// Load + warmup under one state machine. Idempotent: calling it
   /// on an already-Ready servable is a no-op success.
   [[nodiscard]] bool Load(const NpuLoadArgs& args, std::string* error) {
     if (tracker_.ready())
@@ -158,23 +151,16 @@ public:
     }
     const auto t1 = Clock::now();
     tracker_.SetLoadMs(ms(t0, t1));
-    if (args.warmup) {
-      tracker_.Set(NpuServableState::kWarming);
-      err.clear();
-      if (!Warm(&err)) {
-        const std::string msg = err.empty() ? "warmup failed" : err;
-        if (args.warmup_policy == NpuWarmupPolicy::kRequired) {
-          Close();
-          tracker_.Fail("warmup: " + msg);
-          if (error != nullptr)
-            *error = tracker_.Snapshot().last_error;
-          return false;
-        }
-        tracker_.SoftWarmMiss("warmup: " + msg);
-      } else {
-        tracker_.SetWarmed(ms(t1, Clock::now()));
-      }
+    tracker_.Set(NpuServableState::kWarming);
+    err.clear();
+    if (!Warm(&err)) {
+      Close();
+      tracker_.Fail("warmup: " + (err.empty() ? "failed" : err));
+      if (error != nullptr)
+        *error = tracker_.Snapshot().last_error;
+      return false;
     }
+    tracker_.SetWarmed(ms(t1, Clock::now()));
     tracker_.Set(NpuServableState::kReady);
     return true;
   }
@@ -247,10 +233,11 @@ public:
         open_(std::move(open)),
         warm_(std::move(warm)),
         close_(std::move(close)) {
-    // Eject is mandatory: a servable that cannot release its weights is a bug.
-    if (!close_) {
+    // All three are mandatory: a servable that cannot load, warm up or release
+    // its weights is a bug.
+    if (!open_ || !warm_ || !close_) {
       throw std::invalid_argument("NpuFnServable '" + id_ +
-                                  "' requires a Close implementation");
+                                  "' requires Open, Warm and Close");
     }
   }
 
@@ -267,7 +254,12 @@ public:
 
 protected:
   bool Open(const NpuLoadArgs& a, std::string* e) override {
-    return open_ ? open_(a, e) : true;
+    if (hooks_detached_) {
+      if (e != nullptr)
+        *e = "load hook is no longer available";
+      return false;
+    }
+    return open_(a, e);
   }
   bool Warm(std::string* e) override {
     if (hooks_detached_) {
@@ -275,7 +267,7 @@ protected:
         *e = "warmup hook is no longer available";
       return false;
     }
-    return warm_ ? warm_(e) : true;
+    return warm_(e);
   }
   void Close() override {
     if (close_)

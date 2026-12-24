@@ -75,8 +75,6 @@ public:
     npu::NpuLoadArgs args;
     args.artifact = artifact;
     args.quant = quant;
-    args.warmup = true;
-    args.warmup_policy = npu::NpuWarmupPolicy::kBestEffort;
     if (!s->Load(args, error)) {
       if (servables_.empty())
         engine_.reset();
@@ -257,7 +255,9 @@ private:
       return zimg_->CapEmbed(te, 1, &cap, nullptr, e) &&
              zimg_->FullStep(&z, 64, cap, 1, 0.5F, 0.1F, 1, 1, nullptr, e);
     }
-    return true;
+    if (e != nullptr)
+      *e = "no warmup is defined for " + id;
+    return false;
   }
 
   mutable std::mutex mutex_;
