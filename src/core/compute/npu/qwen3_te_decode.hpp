@@ -40,6 +40,10 @@ struct TeDecodeConfig {
   float rotary_factor = 1.0F;
   bool attn_output_gate = false;
   bool rms_zero_centered = false;
+  // Keep packed weights resident across Encode calls (image backends
+  // re-encode on every request; without this each Encode re-reads and
+  // re-packs every layer weight ~8s per encode on the MOSS TE).
+  bool cache_weights = false;
 };
 
 class TeNpuDecoder {

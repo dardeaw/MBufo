@@ -40,7 +40,13 @@ class ZImageNpuBackend final : public ImageBackend {
     if (b->engine_ == nullptr) return nullptr;
     const std::string d = dir.string();
     if (!qwen3_asr_tok::Load(dir / "tokenizer", &b->tok_, err)) return nullptr;
-    if (!b->te_.Open(d + "/text_encoder", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
+    {
+      TeDecodeConfig tc;
+      tc.cache_weights = true;
+      if (!b->te_.Open(d + "/text_encoder", b->engine_.get(),
+                       NpuQuantMode::kQ8Bfp16, tc, err))
+        return nullptr;
+    }
     if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
     if (!b->dit_.Open(d + "/transformer", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
     if (!b->vae_.Open(d + "/vae", b->engine_.get(), err)) return nullptr;
@@ -155,7 +161,13 @@ class FluxNpuBackend final : public ImageBackend {
     if (b->engine_ == nullptr) return nullptr;
     const std::string d = dir.string();
     if (!models::qwen3_asr::Tokenizer::Load(dir / "tokenizer", &b->tok_, err)) return nullptr;
-    if (!b->te_.Open(d + "/text_encoder", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
+    {
+      TeDecodeConfig tc;
+      tc.cache_weights = true;
+      if (!b->te_.Open(d + "/text_encoder", b->engine_.get(),
+                       NpuQuantMode::kQ8Bfp16, tc, err))
+        return nullptr;
+    }
     if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
     if (!b->dit_.Open(d + "/transformer", b->engine_.get(), NpuQuantMode::kQ8Bfp16, {}, err)) return nullptr;
     if (!b->vae_.Open(d + "/vae", b->engine_.get(), err)) return nullptr;
@@ -349,6 +361,7 @@ class MossNpuBackend final : public ImageBackend {
     tc.rotary_factor = 0.25F;
     tc.attn_output_gate = true;
     tc.rms_zero_centered = true;
+    tc.cache_weights = true;
     if (!b->te_.Open(d + "/text_encoder", b->engine_.get(), b->mode_, tc, err)) return nullptr;
     if (!NpuShardReader::OpenDir(d + "/text_encoder", &b->te_rd_, err)) return nullptr;
     if (!b->dit_.Open(d + "/transformer", b->engine_.get(), b->mode_, {}, err)) return nullptr;

@@ -27,6 +27,7 @@ Qwen3NpuDecoderConfig ToGeneric(const TeDecodeConfig& c) {
   g.rotary_factor = c.rotary_factor;
   g.attn_output_gate = c.attn_output_gate;
   g.rms_zero_centered = c.rms_zero_centered;
+  g.cache_weights = c.cache_weights;
   return g;
 }
 }  // namespace
