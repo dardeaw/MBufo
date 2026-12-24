@@ -19,10 +19,9 @@ Prefill on synthetic cold prompts was 460-470 tok/s against llama.cpp's
 ## Correctness smoke
 
 All five decode scenarios below completed in a single stream; at temp 0
-the DFlash2 draft engages on structured/repetitive output (json/code/
-repeat), while prose/fibonacci at temp 0.4 run plain (draft disengaged,
-13.1 tok/s, matching the plain-decode rate measured previously at
-12.8 tok/s). No reference-engine output comparison was re-run in this pass.
+and at temp 0.4 the DFlash2 draft engages. With one seed, drafts on and off
+gave the same text for 6 of 10 prompt/temperature pairs; the others split
+after 250 characters or more, where the batched verify rounds differently. No reference-engine output comparison was re-run in this pass.
 
 ## Single-stream cold prefill, 2K to 32K (`v2fast_bench.py`, `-c 262144`, `--sessions 1`)
 
@@ -59,15 +58,17 @@ it in both harnesses.
 
 ## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
-Server-side `completion_tokens_per_second`, DFlash2 on:
+Server-side `completion_tokens_per_second`, DFlash2 on, measured after sampled
+requests started to speculate (before, both temp 0.4 rows ran plain at 12.5 and
+12.6 tok/s):
 
 | Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | --- |
-| prose | 0.4 | 256 | 12.5 tok/s | none (draft disengaged at temp > 0) |
-| fibonacci | 0.4 | 256 | 12.6 tok/s | none |
-| json | 0 | 84 | 63.8 tok/s | 78 / 180 |
-| greedy code | 0 | 128 | 61.1 tok/s | 108 / 253 |
-| repetitive | 0 | 228 | 50.0 tok/s | 187 / 630 |
+| prose | 0.4 | 256 | 20.3 tok/s | 154 / 1,466 |
+| fibonacci | 0.4 | 256 | 47.6 tok/s | 214 / 600 |
+| json | 0 | 128 | 71.1 tok/s | 113 / 202 |
+| greedy code | 0 | 128 | 54.5 tok/s | 107 / 274 |
+| repetitive | 0 | 195 | 59.8 tok/s | 167 / 420 |
 
 ## Verification suite
 

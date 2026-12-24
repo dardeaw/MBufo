@@ -236,17 +236,23 @@ class Session final {
                                      std::uint32_t n_draft,
                                      std::vector<std::int32_t>* out,
                                      std::string* error_msg = nullptr);
-  /// One temperature-0 speculative step in the llama.cpp draft-dflash flow ("pending anchor"): `committed` is every
-  /// committed token and its LAST element is the pending anchor, committed but not yet forwarded
-  /// (committed.size() == Length() + 1). The draft proposes up to n_draft tokens after the anchor, the target verifies
-  /// [anchor, drafts...] in ONE batched forward (<= 32 rows), greedy prefix-accept commits the matching drafts and the
-  /// target's own next token (the bonus) becomes the new pending anchor: no separate bonus forward. `out` receives the
-  /// newly committed tokens [accepted drafts..., bonus]; the driver appends them to `committed`. Afterwards Length() covers
-  /// the anchor and the accepted drafts and Logits() are the distribution whose argmax is the bonus. Requires
+  /// One temperature-0 speculative step in the llama.cpp draft-dflash flow
+  /// ("pending anchor"): `committed` is every committed token and its LAST
+  /// element is the pending anchor, committed but not yet forwarded
+  /// (committed.size() == Length() + 1). The draft proposes up to n_draft
+  /// tokens after the anchor, the target verifies [anchor, drafts...] in ONE
+  /// batched forward (<= 32 rows), greedy prefix-accept commits the matching
+  /// drafts and the target's own next token (the bonus) becomes the new pending
+  /// anchor: no separate bonus forward. `out` receives the newly committed
+  /// tokens [accepted drafts..., bonus]; the driver appends them to
+  /// `committed`. Afterwards Length() covers the anchor and the accepted drafts
+  /// and Logits() are the distribution whose argmax is the bonus. Requires
   /// EnableDraftTaps with the backend's tap layers and a primed draft.
-  /// Decides what the target "says" at each verify row when the plain device argmax is not the whole story (a
-  /// sampler grammar that restricts some positions). Choose() gets the row's device logits and the device argmax;
-  /// Accept() is told every draft token that was accepted so the selector's own state can follow.
+  /// Decides what the target "says" at each verify row when the plain device
+  /// argmax is not the whole story (sampling, penalties, a grammar that
+  /// restricts some positions). Choose() gets the row's device logits and the
+  /// device argmax; Accept() is told every draft token that was accepted so the
+  /// selector's own state can follow.
   struct SpecSelector {
     virtual ~SpecSelector() = default;
     virtual std::int32_t Choose(std::uint32_t row, std::int32_t device_argmax, const float* device_row_logits) = 0;
@@ -264,6 +270,8 @@ class Session final {
     std::uint32_t n_draft{0};
     std::uint32_t max_emit{32};
     std::vector<std::int32_t>* out{nullptr};  ///< receives [accepted drafts..., bonus]
+    SpecSelector* selector{
+        nullptr};  ///< as SpeculativeStep; null takes the argmax
   };
   /// SpeculativeStep for 2..N sessions at once: every lane drafts on its own, then ALL lanes' verify rows
   /// ([anchor, drafts...]) run in ONE layer-synchronous target pass (each weight is read once), then every lane

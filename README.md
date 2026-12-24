@@ -86,11 +86,11 @@ All models measured 2026-12-22 through the HTTP server with speculative decoding
 
 | Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M |
 |---|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 77.0 | 48.8 | 12.5 | 43.2 | 33.8 |
-| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 12.6 | 53.8 | 33.8 |
-| JSON constraints (temp 0) | 80.5 | 79.1 | 63.8 | 57.4 | 36.6 |
-| Greedy code /128 (temp 0) | 133.0 | 70.9 | 61.1 | 68.2 | 33.2 |
-| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 50.0 | 82.6 | 36.9 |
+| Prose generation (temp 0.4) | 77.0 | 48.8 | 20.3 | 43.2 | 33.8 |
+| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 47.6 | 53.8 | 33.8 |
+| JSON constraints (temp 0) | 80.5 | 79.1 | 71.1 | 57.4 | 36.6 |
+| Greedy code /128 (temp 0) | 133.0 | 70.9 | 54.5 | 68.2 | 33.2 |
+| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 59.8 | 82.6 | 36.9 |
 
 Inkling thinking is always on, so its decode rates include reasoning tokens.
 

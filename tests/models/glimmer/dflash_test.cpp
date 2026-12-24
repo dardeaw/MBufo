@@ -4,7 +4,12 @@
 // during Sync (prompt-first priming) and per round the commit (accepted +
 // bonus rows) is appended back to the draft.
 // Usage: glimmer_dflash_test TARGET.gguf DRAFT.gguf [N_DRAFT=4] [N_STEPS=24]
-// DFLASH_V2=1 drives Session::SpeculativeStep (pending-anchor flow, no separate bonus forward) instead of SpeculativeRound.
+// DFLASH_TEMP=t (with DFLASH_V2=1, DFLASH_SEED=n) samples at temperature t. The
+// speculative text is then replayed one token at a time with the same random
+// draws; batched and single-row kernels round differently, so a draw that falls
+// on a boundary may differ, but only at a few positions.
+// DFLASH_V2=1 drives Session::SpeculativeStep (pending-anchor flow, no separate
+// bonus forward) instead of SpeculativeRound.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "src/core/sampling.hpp"
 #include "src/core/speculative/draft_registry.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
@@ -25,6 +31,24 @@ int Fail(const std::string& m) {
   std::fprintf(stderr, "dflash_test FAIL: %s\n", m.c_str());
   return 1;
 }
+
+// The request sampler of a sampled run, as the server's runner drives it.
+struct SeededSelector final : g::Session::SpecSelector {
+  SeededSelector(mbufo::sampling::SamplerState& s, std::size_t n)
+      : sampler(s), row(n) {}
+  std::int32_t Choose(std::uint32_t, std::int32_t,
+                      const float* logits) override {
+    if (hipMemcpy(row.data(), logits, row.size() * sizeof(float),
+                  hipMemcpyDeviceToHost) != hipSuccess)
+      std::abort();
+    return static_cast<std::int32_t>(sampler.Sample(row));
+  }
+  void Accept(std::int32_t token) override {
+    sampler.Accept(static_cast<mbufo::sampling::TokenId>(token));
+  }
+  mbufo::sampling::SamplerState& sampler;
+  std::vector<float> row;
+};
 
 }  // namespace
 
@@ -44,6 +68,15 @@ int main(int argc, char** argv) {
   if (kSteps <= 0 || kSteps > 256)
     return Fail("N_STEPS must be 1..256");
   int rc = 0;
+  mbufo::sampling::SamplingConfig sampling;
+  sampling.seed = 7;
+  if (const char* seed = std::getenv("DFLASH_SEED"))
+    sampling.seed = std::atoi(seed);
+  if (const char* t = std::getenv("DFLASH_TEMP"))
+    sampling.temperature = std::strtof(t, nullptr);
+  const bool sampled = sampling.temperature > 0.0F;
+  if (sampled && std::getenv("DFLASH_V2") == nullptr)
+    return Fail("DFLASH_TEMP needs DFLASH_V2=1");
 
   std::string error;
   g::ModelOptions options;
@@ -89,8 +122,11 @@ int main(int argc, char** argv) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
             .count();
     t0 = std::chrono::steady_clock::now();
+    mbufo::sampling::SamplerState sampler(sampling);
     for (int i = 0; i < kSteps; ++i) {
-      const std::int32_t t = s->SampleGreedy();
+      const std::int32_t t =
+          sampled ? static_cast<std::int32_t>(sampler.Sample(s->Logits()))
+                  : s->SampleGreedy();
       base_seq.push_back(t);
       if (!s->Evaluate(t, &error))
         return Fail("eval: " + error);
@@ -223,14 +259,19 @@ int main(int argc, char** argv) {
     const bool v2 = std::getenv("DFLASH_V2") != nullptr;
     std::vector<std::int32_t> context(prompt.begin(), prompt.end());
     t0 = std::chrono::steady_clock::now();
+    mbufo::sampling::SamplerState sampler(sampling);
+    SeededSelector selector(sampler, s->Logits().size());
     if (v2) {  // the first generated token is the pending anchor (committed, not yet forwarded)
-      const std::int32_t first = s->SampleGreedy();
+      const std::int32_t first =
+          sampled ? static_cast<std::int32_t>(sampler.Sample(s->Logits()))
+                  : s->SampleGreedy();
       context.push_back(first);
       spec_seq.push_back(first);
     }
     while (spec_seq.size() < static_cast<std::size_t>(kSteps)) {
       std::vector<std::int32_t> out;
-      if (v2 ? !s->SpeculativeStep(*backend, context, n_draft, &out, &error)
+      if (v2 ? !s->SpeculativeStep(*backend, context, n_draft, &out, &error, 32,
+                                   sampled ? &selector : nullptr)
              : !s->SpeculativeRound(*backend, context, n_draft, &out, &error))
         return Fail("round: " + error);
       ++rounds;
@@ -258,7 +299,23 @@ int main(int argc, char** argv) {
       return Fail("context/session length desync");
   }
 
-  const bool same = (base_seq == spec_seq);
+  bool same = base_seq == spec_seq;
+  if (sampled) {
+    auto s = model->CreateSession(&error);
+    if (!s || !s->Sync(prompt, &error))
+      return Fail("replay: " + error);
+    mbufo::sampling::SamplerState sampler(sampling);
+    int moved = 0;
+    for (const std::int32_t t : spec_seq) {
+      moved +=
+          static_cast<std::int32_t>(sampler.Sample(s->Logits())) != t ? 1 : 0;
+      if (!s->Evaluate(t, &error))
+        return Fail("replay: " + error);
+    }
+    std::fprintf(stderr, "replay: %d of %zu draws differ\n", moved,
+                 spec_seq.size());
+    same = moved * 20 <= static_cast<int>(spec_seq.size());
+  }
   std::fprintf(stderr, "baseline ids:");
   for (const auto t : base_seq)
     std::fprintf(stderr, " %d", (int)t);

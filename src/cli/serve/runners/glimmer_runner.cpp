@@ -1080,37 +1080,52 @@ public:
   // then every pending token advances in one DecodeBatch; a launch refusal
   // falls back to the serial base path. (The scheduler only routes here when
   // the batched multi-token capability is advertised.)
-  // DFlash speculative decode (greedy requests only): each step commits the
+  // DFlash speculative decode: each step commits the
   // accepted drafts plus the target's own next token. The last committed token
   // stays "pending" (committed but not yet forwarded) and anchors the next
   // round, so the verify batch [pending, drafts...] is the only target forward
-  // per round. Any other request (sampling, penalties, grammar) decodes plainly
-  // through the base step.
-  // The step itself falls back to one token whenever it cannot speculate (sampling, penalties, a closed grammar
-  // mask, ...), so the NVI gate may hand it constrained requests too.
+  // per round. Sampled requests speculate too (SamplerSelector).
+  // The step itself falls back to one token where a closed grammar mask or a
+  // forced token leaves nothing to draft, so the NVI gate may hand it
+  // constrained requests too.
   [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
     return shared_draft_ != nullptr;
   }
 
-  // Follows a copy of the request sampler through a speculative round: where its grammar restricts the next token
-  // the verify row is sampled on the host under the mask, elsewhere the device argmax stands.
-  class ConstraintSelector final : public GlimmerSession::SpecSelector {
-   public:
-    ConstraintSelector(const sampling::SamplerState& sampler, std::size_t vocab)
-        : working_(sampler), vocab_(vocab) {}
+  // Runs a copy of the request sampler through a speculative round. Every
+  // verify row that is not a plain argmax (temperature, penalties, a
+  // restricting grammar or a forced reasoning end) is drawn on the host exactly
+  // as the single-token path would draw it, and a draft is accepted while it
+  // equals that draw. The output distribution is therefore the target's own at
+  // any temperature.
+  class SamplerSelector final : public GlimmerSession::SpecSelector {
+  public:
+    SamplerSelector(const sampling::SamplerState& sampler, std::size_t vocab)
+        : working_(sampler),
+          plain_(!sampler.config().uses_random_sampling() &&
+                 !sampler.config().penalties_enabled()),
+          vocab_(vocab) {}
     std::int32_t Choose(std::uint32_t, std::int32_t device_argmax, const float* device_row_logits) override {
-      if (!working_.NeedsConstraintMask())
+      if (plain_ && !working_.NeedsConstraintMask())
         return device_argmax;
-      std::vector<float> host(vocab_);
-      if (hipMemcpy(host.data(), device_row_logits, vocab_ * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
-        throw std::runtime_error("Glimmer constrained verify row download failed");
-      return static_cast<std::int32_t>(working_.Sample(host));
+      host_.resize(vocab_);
+      if (hipMemcpy(host_.data(), device_row_logits, vocab_ * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess)
+        throw std::runtime_error("Glimmer verify row download failed");
+      return static_cast<std::int32_t>(working_.Sample(host_));
     }
     void Accept(std::int32_t token) override { working_.Accept(static_cast<sampling::TokenId>(token)); }
+    // The random draws of the round belong to the request; its history advances
+    // when the pool accepts the tokens.
+    void Publish(sampling::SamplerState& sampler) const {
+      sampler.CopyDrawStateFrom(working_);
+    }
 
    private:
     sampling::SamplerState working_;
+    bool plain_;
     std::size_t vocab_;
+    std::vector<float> host_;
   };
 
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
@@ -1123,17 +1138,14 @@ public:
     auto& glimmer = RequireGlimmerState(state);
     if (glimmer.prime_pending())
       (void)glimmer.TryPrimeFromRestore();
-    // Plain greedy, or greedy under a lazy tool grammar (requests that carry `tools`): the grammar admits the
-    // whole vocabulary until a call starts, so rounds run speculatively while the mask is open and the selector
-    // below applies the mask at any verify row where it closes. Inside a call (mask restrictive) the step is the
+    // A lazy tool grammar (requests that carry `tools`) admits the whole
+    // vocabulary until a call starts, so rounds run speculatively while the
+    // mask is open and the selector below applies the mask at any verify row
+    // where it closes. Inside a call (mask restrictive) the step is the
     // ordinary single-token one.
-    const auto& cfg = sampler.config();
-    const bool greedy_constrained = cfg.constraint != nullptr && cfg.temperature == 0.0F &&
-                                    !cfg.penalties_enabled() && !cfg.reasoning_budget && !cfg.logprobs.has_value();
     const bool speculate = shared_draft_ != nullptr &&
                            glimmer.speculative_enabled() &&
                            glimmer.speculative_primed() &&
-                           (cfg.can_use_unmodified_argmax() || greedy_constrained) &&
                            !sampler.ForcedToken().has_value() &&
                            !sampler.NeedsConstraintMask();
     if (!speculate) {
@@ -1168,15 +1180,15 @@ public:
       std::string error;
       const std::uint64_t drafted_before = glimmer.draft().drafted();
       const std::uint64_t accepted_before = glimmer.draft().accepted();
-      ConstraintSelector selector(sampler, glimmer.session().Logits().size());
+      SamplerSelector selector(sampler, glimmer.session().Logits().size());
       if (!glimmer.session().SpeculativeStep(
               glimmer.draft(), glimmer.committed(), max_draft_tokens_, &out,
               &error,
-              static_cast<std::uint32_t>(
-                  std::min<std::size_t>(max_tokens, 32)),
-              greedy_constrained ? &selector : nullptr)) {
+              static_cast<std::uint32_t>(std::min<std::size_t>(max_tokens, 32)),
+              &selector)) {
         throw std::runtime_error("Glimmer speculative decode failed: " + error);
       }
+      selector.Publish(sampler);
       result.draft_rounds = 1;
       result.draft_tokens =
           static_cast<std::size_t>(glimmer.draft().drafted() - drafted_before);
@@ -1234,10 +1246,12 @@ public:
     return result;
   }
 
-  // Joint speculative decode for 2+ resident requests: every lane drafts on its own draft session and ALL lanes' verify
-  // rows run in one target pass (each weight read once). Lanes that have not taken their first token yet do so here (a
-  // sample of the prompt logits, no forward). Returns false, with nothing mutated, when any lane cannot speculate
-  // (sampling, penalties, grammar, logprobs, context end) so the caller falls back to plain batched decode.
+  // Joint speculative decode for 2+ resident requests: every lane drafts on its
+  // own draft session and ALL lanes' verify rows run in one target pass (each
+  // weight read once). Lanes that have not taken their first token yet do so
+  // here (a sample of the prompt logits, no forward). Returns false, with
+  // nothing mutated, when any lane cannot speculate (grammar, logprobs, forced
+  // token, context end) so the caller falls back to plain batched decode.
   [[nodiscard]] bool TrySpeculativeBatch(std::span<const TextRunnerDecode> decodes,
                                          std::vector<TextDecodeStep>& steps) const {
     const std::size_t n = decodes.size();
@@ -1247,28 +1261,36 @@ public:
       auto& sampler = decodes[i].sampler.get();
       if (glimmer.prime_pending())
         (void)glimmer.TryPrimeFromRestore();
-      if (decodes[i].max_tokens == 0 || !glimmer.speculative_enabled() || !glimmer.speculative_primed() ||
-          !sampler.config().can_use_unmodified_argmax() || sampler.ForcedToken().has_value() ||
-          sampler.config().constraint != nullptr || sampler.NeedsConstraintMask() ||
-          sampler.config().logprobs.has_value() || glimmer.position() >= max_context_)
+      if (decodes[i].max_tokens == 0 || !glimmer.speculative_enabled() ||
+          !glimmer.speculative_primed() || sampler.ForcedToken().has_value() ||
+          sampler.config().constraint != nullptr ||
+          sampler.NeedsConstraintMask() ||
+          sampler.config().logprobs.has_value() ||
+          glimmer.position() >= max_context_)
         return false;
     }
     std::vector<GlimmerSession::SpecBatchItem> items;
     std::vector<std::size_t> lane_of;
     std::vector<std::vector<std::int32_t>> outs(n);
     std::vector<std::uint64_t> drafted_before(n, 0), accepted_before(n, 0);
+    std::vector<SamplerSelector> selectors;
+    selectors.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
       auto& glimmer = RequireGlimmerState(decodes[i].state.get());
       if (!glimmer.speculative_pending()) continue;
       drafted_before[i] = glimmer.draft().drafted();
       accepted_before[i] = glimmer.draft().accepted();
+      auto& selector = selectors.emplace_back(
+          decodes[i].sampler.get(), glimmer.session().Logits().size());
       items.push_back(GlimmerSession::SpecBatchItem{
           .session = &glimmer.session(),
           .draft = &glimmer.draft(),
           .committed = glimmer.committed(),
           .n_draft = static_cast<std::uint32_t>(max_draft_tokens_),
-          .max_emit = static_cast<std::uint32_t>(std::min<std::size_t>(decodes[i].max_tokens, 32)),
-          .out = &outs[i]});
+          .max_emit = static_cast<std::uint32_t>(
+              std::min<std::size_t>(decodes[i].max_tokens, 32)),
+          .out = &outs[i],
+          .selector = &selector});
       lane_of.push_back(i);
     }
     if (items.size() >= 2) {
@@ -1279,10 +1301,13 @@ public:
       const std::size_t i = lane_of[0];
       auto& glimmer = RequireGlimmerState(decodes[i].state.get());
       std::string error;
-      if (!glimmer.session().SpeculativeStep(glimmer.draft(), glimmer.committed(), max_draft_tokens_, &outs[i], &error,
-                                            items[0].max_emit))
+      if (!glimmer.session().SpeculativeStep(
+              glimmer.draft(), glimmer.committed(), max_draft_tokens_, &outs[i],
+              &error, items[0].max_emit, &selectors[0]))
         throw std::runtime_error("Glimmer speculative decode failed: " + error);
     }
+    for (std::size_t k = 0; k < lane_of.size(); ++k)
+      selectors[k].Publish(decodes[lane_of[k]].sampler.get());
     steps.assign(n, TextDecodeStep{});
     for (std::size_t i = 0; i < n; ++i) {
       auto& glimmer = RequireGlimmerState(decodes[i].state.get());

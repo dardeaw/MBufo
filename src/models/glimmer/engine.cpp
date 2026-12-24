@@ -2264,6 +2264,34 @@ bool Session::SpeculativeRound(speculative::IDraftBackend& draft,
   return true;
 }
 
+namespace {
+
+struct AcceptedDrafts {
+  std::uint32_t accepted;
+  std::int32_t bonus;  ///< the target's token after the accepted drafts
+};
+
+/// Accepts drafts while each equals what the target says at its verify row: the
+/// argmax, or the selector's choice.
+AcceptedDrafts AcceptDrafts(std::span<const tokenization::TokenId> drafts,
+                            std::span<const std::int32_t> best,
+                            const float* row_logits, std::size_t vocab,
+                            Session::SpecSelector* selector) {
+  for (std::uint32_t row = 0;; ++row) {
+    const std::int32_t choice =
+        selector != nullptr
+            ? selector->Choose(row, best[row], row_logits + row * vocab)
+            : best[row];
+    if (row == drafts.size() ||
+        static_cast<std::int32_t>(drafts[row]) != choice)
+      return {row, choice};
+    if (selector != nullptr)
+      selector->Accept(choice);
+  }
+}
+
+}  // namespace
+
 bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
                               std::uint32_t n_draft, std::vector<std::int32_t>* out, std::string* error_msg,
                               std::uint32_t max_emit, SpecSelector* selector) {
@@ -2308,7 +2336,10 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
       std::vector<tokenization::TokenId> none;
       dflash->AcceptFeedback(none, static_cast<tokenization::TokenId>(pending));
     }
-    out->assign(1, SampleGreedy());
+    const std::int32_t best = SampleGreedy();
+    out->assign(1, selector != nullptr
+                       ? selector->Choose(0, best, impl_->logits)
+                       : best);
     if (impl_->round_logprobs) {
       if (hipStreamSynchronize(0) != hipSuccess) return false;
       if (auto v = sampling::CollectLogprobs(
@@ -2353,25 +2384,9 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   if (!Verify(vtoks, L, vbest, error_msg, &sink)) return false;
   const auto tp2 = std::chrono::steady_clock::now();
   // Row j of the verify batch predicts position L + j + 1: draft d_{j+1} is accepted while it equals row j's argmax.
-  std::uint32_t accepted = 0;
-  std::int32_t bonus = 0;
-  if (selector == nullptr) {
-    while (accepted < k && static_cast<std::int32_t>(proposal.tokens[accepted]) == vbest[accepted]) ++accepted;
-    bonus = vbest[accepted];
-  } else {
-    const std::size_t sel_vocab = impl_->host_logits.size();
-    for (;;) {
-      const std::int32_t choice =
-          selector->Choose(accepted, vbest[accepted], impl_->verify_logits + static_cast<std::size_t>(accepted) * sel_vocab);
-      if (accepted < k && static_cast<std::int32_t>(proposal.tokens[accepted]) == choice) {
-        selector->Accept(choice);
-        ++accepted;
-        continue;
-      }
-      bonus = choice;
-      break;
-    }
-  }
+  const auto [accepted, bonus] =
+      AcceptDrafts(std::span(proposal.tokens).first(k), vbest,
+                   impl_->verify_logits, impl_->host_logits.size(), selector);
   impl_->last_round_logprobs.clear();
   if (impl_->round_logprobs) {
     const std::size_t vocab = impl_->host_logits.size();
@@ -2759,9 +2774,10 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     auto& it = items[i];
     auto& ln = lanes[i];
     auto& impl = *it.session->impl_;
-    std::uint32_t accepted = 0;
-    while (accepted < ln.k && static_cast<std::int32_t>(ln.proposal.tokens[accepted]) == vbest[i][accepted]) ++accepted;
-    const std::int32_t bonus = vbest[i][accepted];
+    const auto [accepted, bonus] = AcceptDrafts(
+        std::span(ln.proposal.tokens).first(ln.k), vbest[i],
+        i0.verify_logits + static_cast<std::size_t>(row_offset[i]) * vocab,
+        vocab, it.selector);
     impl.last_round_logprobs.clear();
     it.out->clear();
     for (std::uint32_t t = 0; t < accepted; ++t) it.out->push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
