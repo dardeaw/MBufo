@@ -190,6 +190,9 @@ cost.
 
 Each model chooses its prefill chunk. `--prefill-chunk` limits prompt work
 between active decode rounds without changing a lone request's kernel policy.
+A runner that declares `prefill_poll` (Muse Glimmer) takes a lone prompt in one
+step and ends that step within about one chunk's time when another request
+arrives or the client disconnects.
 
 Qwen image requests reuse decoded and resized RGB pixels using a fast lookup
 hash and exact encoded-byte comparison under the preprocessing version. Each

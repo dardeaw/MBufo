@@ -200,7 +200,9 @@ gain was about 1 s of 9 s, which is why short prefixes do not wait.
 The unit of retention is a **checkpoint**, not a conversation. A single request
 can retain up to four intermediate checkpoints in addition to its branching
 fallback and complete prompt. Prefill stops at those positions and captures the
-whole model state before advancing. Positions lie on a 2,048-token grid spread
+whole model state before advancing, unless the runner declares `prefill_marks`
+(Muse Glimmer): its earlier state can be cut from the finished pass, so the pass
+does not stop and the checkpoints are captured after it. Positions lie on a 2,048-token grid spread
 across the prompt; the final grid point is within 2,048 tokens of its end.
 Warm continuations skip grid positions less than 2,048 tokens beyond the reused
 frontier, and every request skips grid positions within 128 tokens of its end:

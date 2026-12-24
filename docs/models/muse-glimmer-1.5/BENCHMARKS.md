@@ -1,8 +1,8 @@
 # Muse-Glimmer-1.5-30B benchmarks
 
 AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-24
-with the standard harness (`tools/bench/v2fast_bench.py`) against
-the v1.3.5 build (see changelog). Weights: `UD-Q4_K_XL` +
+with the standard harness (`tools/bench/v2fast_bench.py`) on
+commit `8991ae11`. Weights: `UD-Q4_K_XL` +
 `draft/dflash-Q4_K_M` sidecar (DFlash2 on), `--kv-quant f16`,
 `-c 262144`, `--sessions 1`, thinking off where the model admits it.
 
@@ -31,22 +31,31 @@ Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
 
 | Target | Actual tokens | Prefill | Wall |
 | --- | ---: | ---: | ---: |
-| 2048 | 1,827 | 498 tok/s | 3.8 s |
-| 4096 | 3,843 | 446 tok/s | 8.8 s |
-| 8192 | 8,059 | 463 tok/s | 17.4 s |
-| 16384 | 15,508 | 443 tok/s | 35.2 s |
-| 32768 | 33,603 | 420 tok/s | 79.7 s |
-| 65536 | 63,477 | 424 tok/s | 149.5 s |
-| 131072 | 132,961 | 371 tok/s | 358.2 s |
-| 250000 | 253,697 | 314 tok/s | 807.5 s |
+| 2048 | 1,802 | 547 tok/s | 3.3 s |
+| 4096 | 3,854 | 558 tok/s | 7.0 s |
+| 8192 | 7,838 | 562 tok/s | 13.8 s |
+| 16384 | 17,214 | 556 tok/s | 30.8 s |
+| 32768 | 31,727 | 553 tok/s | 57.3 s |
+| 65536 | 67,378 | 512 tok/s | 131.3 s |
+| 131072 | 123,342 | 459 tok/s | 268.4 s |
+| 250000 | 261,426 | 361 tok/s | 723.3 s |
 
-Prefill decays gently (498 -> 314 tok/s from 2K to 250K) on this pass.
-Note: speculative prefill at 64K initially stalled for over 10 minutes
-(vs 137 s plain) because prompt-snapshot captures copy the whole KV +
-prompt features through pageable staging on the request path; that is
-fixed in this build (pinned staging + payload gates, see the v1.3.4
-changelog). A mid-pass 128K rung on the unfixed build exceeded the
-1500 s client timeout for the same reason.
+The v1.3.5 card read 498 tok/s at 2K, 420 at 32K, 371 at 128K and 314 at 250K.
+
+With `--kv-quant q8 --sessions 2`, one word-list prompt per length and 256
+generated tokens, against `e1b27a0d` (which ran these decodes without drafts):
+
+| Prompt tokens | Prefill before / after | Decode before / after |
+| ---: | ---: | ---: |
+| 2,092 | 444 / 540 tok/s | 12.1 / 40.1 tok/s |
+| 8,092 | 479 / 558 tok/s | 11.8 / 16.9 tok/s |
+| 32,092 | 345 / 556 tok/s | 11.2 / 14.1 tok/s |
+| 127,192 | 269 / 459 tok/s | 9.0 / 10.3 tok/s |
+| 247,192 | did not finish / 374 tok/s | - / 7.2 tok/s |
+
+`e1b27a0d` stopped making progress on the longest prompt (GPU idle, host threads
+spinning) in both attempts; the cause was not found. The measured build completed
+it in both harnesses.
 
 ## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
@@ -55,10 +64,10 @@ Server-side `completion_tokens_per_second`, DFlash2 on:
 | Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | --- |
 | prose | 0.4 | 256 | 12.5 tok/s | none (draft disengaged at temp > 0) |
-| fibonacci | 0.4 | 256 | 12.5 tok/s | none |
-| json | 0 | 86 | 57.7 tok/s | 79 / 195 |
-| greedy code | 0 | 128 | 59.9 tok/s | 108 / 259 |
-| repetitive | 0 | 256 | 55.4 tok/s | 213 / 618 |
+| fibonacci | 0.4 | 256 | 12.6 tok/s | none |
+| json | 0 | 84 | 63.8 tok/s | 78 / 180 |
+| greedy code | 0 | 128 | 61.1 tok/s | 108 / 253 |
+| repetitive | 0 | 228 | 50.0 tok/s | 187 / 630 |
 
 ## Verification suite
 

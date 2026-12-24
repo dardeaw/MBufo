@@ -1,8 +1,8 @@
 # Inkling-2-Mini benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-22
-with the standard harness (`tools/bench/v2fast_bench.py --phase all`) against
-`mbufo-v1.2.0-r17` (build `5dbb65eb`). Weights:
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-24
+with the standard harness (`tools/bench/v2fast_bench.py --phase all`) on
+commit `8991ae11`. Weights:
 `Inkling-2-Mini-h6-lbf16-UD-Q4_K_M` +
 `Inkling-2-Mini-DFlash2-Q4_K_M` sidecar (speculative decoding on),
 `--kv-quant f16`, `-c 262144`, `--sessions 1`.
@@ -33,17 +33,29 @@ Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
 
 | Target | Actual tokens | Prefill | Wall |
 | --- | ---: | ---: | ---: |
-| 2048 | 1,735 | 1,139 tok/s | 1.6 s |
-| 4096 | 4,077 | 1,163 tok/s | 3.6 s |
-| 8192 | 8,080 | 1,105 tok/s | 7.4 s |
-| 16384 | 16,880 | 1,015 tok/s | 16.8 s |
-| 32768 | 31,880 | 889 tok/s | 36.1 s |
-| 65536 | 67,423 | 693 tok/s | 97.9 s |
-| 131072 | 127,429 | 504 tok/s | 254.0 s |
-| 250000 | 253,571 | 322 tok/s | 788.8 s |
+| 2048 | 1,759 | 1,974 tok/s | 1.0 s |
+| 4096 | 3,962 | 1,889 tok/s | 2.2 s |
+| 8192 | 8,647 | 1,759 tok/s | 5.0 s |
+| 16384 | 15,935 | 1,780 tok/s | 9.1 s |
+| 32768 | 32,762 | 1,702 tok/s | 19.5 s |
+| 65536 | 65,564 | 1,547 tok/s | 42.4 s |
+| 131072 | 132,944 | 1,288 tok/s | 103.3 s |
+| 250000 | 246,543 | 1,001 tok/s | 246.5 s |
 
-Prefill decays superlinearly past about 32K (1,163 tok/s at 4K down to
-322 tok/s at 250K); quote the per-rung numbers, not a single rate.
+The 2026-12-22 card (v1.2.0) read 1,139 tok/s at 2K, 504 at 128K and 322 at
+250K. Quote the per-rung numbers, not a single rate.
+
+With `--kv-quant q8 --sessions 2`, one word-list prompt per length and 256
+generated tokens, against `e1b27a0d`:
+
+| Prompt tokens | Prefill before / after | Decode before / after |
+| ---: | ---: | ---: |
+| 2,350 | 1,263 / 1,925 tok/s | 32.3 / 34.1 tok/s |
+| 9,527 | 1,179 / 1,950 tok/s | 31.0 / 32.9 tok/s |
+| 38,276 | 891 / 1,737 tok/s | 27.1 / 28.7 tok/s |
+| 152,093 | 430 / 1,149 tok/s | 18.6 / 19.2 tok/s |
+
+Both builds returned the number hidden in the text at every length.
 
 ## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
@@ -52,11 +64,11 @@ DFlash2 on:
 
 | Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | --- |
-| prose | 0.4 | 256 | 31.9 tok/s | none (draft disengaged at temp > 0) |
-| fibonacci | 0.4 | 256 | 31.9 tok/s | none |
-| json | 0 | 128 | 34.2 tok/s | 33 / 84 |
-| greedy code | 0 | 128 | 31.1 tok/s | 6 / 42 |
-| repetitive | 0 | 256 | 36.8 tok/s | 80 / 157 |
+| prose | 0.4 | 256 | 33.8 tok/s | none (draft disengaged at temp > 0) |
+| fibonacci | 0.4 | 256 | 33.8 tok/s | none |
+| json | 0 | 128 | 36.6 tok/s | 40 / 92 |
+| greedy code | 0 | 128 | 33.2 tok/s | 8 / 43 |
+| repetitive | 0 | 256 | 36.9 tok/s | 67 / 142 |
 
 ## Verification suite
 
