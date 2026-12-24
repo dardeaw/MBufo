@@ -1971,8 +1971,11 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       window._dlBundles = bundles;
       if (!bundles.length) {
         qsel.innerHTML = '<option value="">No certified quant in registered repos</option>';
+        const sub = (window._dlCard && window._dlCard.default_subdir) || '';
+        const root = window._dlModelsDir || '';
+        const dest = sub ? (root ? root.replace(/\/?$/, '/') + sub + '/' : sub + '/') : (root || 'the server model directory');
         info.textContent = sawHfAuth
-          ? 'HuggingFace authentication required: this series lives in a gated/private repo. Set a valid HF_TOKEN on the server (or pass X-HF-Token) and try again.'
+          ? 'HuggingFace authentication required (gated/private repo, no HF_TOKEN on the server): please download the files yourself (browser / HF account) and place them in ' + dest + ' — then load the model from there.'
           : 'No certified bundle found: this series has no certified quant in its registered repos yet.';
         info.style.display = 'block';
         return;
@@ -2059,6 +2062,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       }
       const diskEl = document.getElementById('dl-disk-info');
       if (diskEl) diskEl.textContent = `Models dir: ${data.models_dir || '?'} · free ${fmtBytes(data.disk_free_bytes)} / ${fmtBytes(data.disk_total_bytes)}`;
+      if (data.models_dir) window._dlModelsDir = data.models_dir;
       const jobs = data.jobs || [];
       if (!jobs.length) {
         box.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:12px;">No download jobs yet.</div>';
