@@ -10,6 +10,8 @@ experts with top-8, expert width 512, hyper-connection streams with low rank
 decode, WMMA expert GEMMs, KV quantization, MTP and DFlash2 speculative decoding. Model
 code lives in [`src/models/qwen38_flash_next`](../../../src/models/qwen38_flash_next).
 
+**Official sampling defaults:** temperature 1.0, top-p 0.95, top-k 20 with thinking; temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5 without. Requests that leave sampling out get the official temperature.
+
 ## Model acquisition
 
 | Artifact | Pinned identity |

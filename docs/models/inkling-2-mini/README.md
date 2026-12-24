@@ -9,6 +9,8 @@ decoding. Model code lives in
 [`src/models/inkling`](../../../src/models/inkling).
 Text chat works end to end; long prompts are supported via chunked prefill.
 
+**Official sampling defaults:** temperature 1.0, no top-p / top-k / min-p filter. Requests that leave sampling out get these values.
+
 ## Model acquisition
 
 | Artifact | Pinned identity |

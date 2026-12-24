@@ -16,6 +16,9 @@ enum class TextModelPreset {
   kDeepSeekV4Flash,
   kGemma4,
   kGptOss,
+  kGlimmer,
+  kInkling,
+  kMistralNano,
 };
 
 // Presence is independent of value: an explicit zero must override a preset.
@@ -74,6 +77,24 @@ inline SamplingConfig ResolveTextSampling(TextModelPreset model,
     result.top_k = 64;
     result.min_p = 0.0F;
     result.repeat_penalty = 1.0F;
+  } else if (model == TextModelPreset::kGlimmer) {
+    // Official: temperature 1.0, top_p 0.95, top_k 64.
+    result.temperature = 1.0F;
+    result.top_p = 0.95F;
+    result.top_k = 64;
+    result.min_p = 0.0F;
+  } else if (model == TextModelPreset::kInkling) {
+    // Official: temperature 1.0, no filters.
+    result.temperature = 1.0F;
+    result.top_p = 1.0F;
+    result.top_k = 0;
+    result.min_p = 0.0F;
+  } else if (model == TextModelPreset::kMistralNano) {
+    // Official: temperature 1.0, top_p 1.0, min_p 0.005.
+    result.temperature = 1.0F;
+    result.top_p = 1.0F;
+    result.top_k = 0;
+    result.min_p = 0.005F;
   } else if (model == TextModelPreset::kGptOss) {
     result.temperature = 1.0F;
     result.top_p = 1.0F;

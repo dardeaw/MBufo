@@ -31,20 +31,24 @@ BASE = ("In distributed systems, consistency models trade latency for guarantees
         "to attribute cost correctly, because prompt processing is compute bound "
         "and token generation is memory bandwidth bound. ")
 
+# Temperature None: the request leaves sampling to the server, which applies the
+# model's official defaults.
 SCENARIOS = [
-    ("prose", 0.4, "Write a short story about a robot learning to paint.", 256),
-    ("fib", 0.4, "Write a Python function to compute the nth Fibonacci number.", 256),
-    ("json", 0.0, "Output ONLY a JSON object with keys name, age, city, hobbies describing a person.", 128),
-    ("code", 0.0, "Write a Python function to merge two sorted lists into one sorted list.", 128),
-    ("repeat", 0.0, "Repeat the following sentence verbatim over and over: the quick brown fox jumps over the lazy dog.", 256),
+    ("prose", None, "Write a short story about a robot learning to paint.", 256),
+    ("fib", None, "Write a Python function to compute the nth Fibonacci number.", 256),
+    ("json", None, "Output ONLY a JSON object with keys name, age, city, hobbies describing a person.", 128),
+    ("code", None, "Write a Python function to merge two sorted lists into one sorted list.", 128),
+    ("repeat", None, "Repeat the following sentence verbatim over and over: the quick brown fox jumps over the lazy dog.", 256),
 ]
 
 
 def post(url, model, prompt, max_tokens, temperature):
     body = {"model": model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens, "temperature": temperature,
+            "max_tokens": max_tokens,
             "reasoning_effort": "off", "stream": False}
+    if temperature is not None:
+        body["temperature"] = temperature
     data = json.dumps(body).encode()
     req = urllib.request.Request(url, data=data,
                                  headers={"Content-Type": "application/json"})
@@ -107,7 +111,18 @@ def run_ladder(url, model, out_path, sizes, ctx):
             time.sleep(3)
 
 
+def default_temperature(url, model):
+    """The served model's default temperature with thinking off."""
+    try:
+        with urllib.request.urlopen(url.split("/v1/")[0] + "/props", timeout=30) as r:
+            return json.load(r)["default_generation_settings"]["params"]["temperature"]
+    except Exception:
+        return "server default"
+
+
 def run_decode(url, model, out_path):
+    print("sampling: server defaults (temperature %s when thinking follows the "
+          "server setting)" % default_temperature(url, model), flush=True)
     with open(out_path, "w") as f:
         for name, temp, prompt_base, mx in SCENARIOS:
             nonce = uuid.uuid4().hex[:12]
@@ -118,7 +133,7 @@ def run_decode(url, model, out_path):
                 u = usage_of(obj)
                 ct = u.get("completion_tokens", -1)
                 ch = (((obj.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-                rec = {"t": t_start, "scen": name, "temp": temp,
+                rec = {"t": t_start, "scen": name, "temp": "default" if temp is None else temp,
                        "prompt_tokens": u.get("prompt_tokens"),
                        "gen": ct, "decode_tps": u.get("completion_tokens_per_second"),
                        "wall_s": round(wall, 1),
@@ -127,7 +142,7 @@ def run_decode(url, model, out_path):
                        "finish": ((obj.get("choices") or [{}])[0].get("finish_reason")),
                        "preview": ch[:60]}
                 print("DECODE %s temp=%s gen=%s decode_tps=%s wall=%.1fs draft=%s finish=%s" % (
-                    name, temp, ct,
+                    name, "default" if temp is None else temp, ct,
                     rec["decode_tps"] and round(rec["decode_tps"], 2),
                     wall, rec["draft"], rec["finish"]), flush=True)
             except Exception as e:

@@ -100,9 +100,12 @@ setting independently, including when changing thinking mode.
 | --- | --- | --- | --- | --- |
 | DeepSeek V4 Flash 0731 (agentic) | 1.0 | 0.95 | 0 | 0 |
 | Qwen3.8 27B / Flash-Next, thinking | 1.0 | 0.95 | 20 | 0 |
+| Muse Glimmer 1.5 | 1.0 | 0.95 | 64 | 0 |
+| Inkling-2-Mini | 1.0 | 1.0 | 0 | 0 |
+| Mistral 5 Nano (min-p 0.005) | 1.0 | 1.0 | 0 | 0 |
 | Qwen3.8 27B / Flash-Next, thinking off | 0.7 | 0.8 | 20 | 1.5 |
 
-Min-p and frequency penalty default to zero; repetition penalty is 1.0.
+Unless noted, min-p and frequency penalty default to zero; repetition penalty is 1.0.
 AR and DFlash2/MTP/DSpark use the same target defaults.
 Use `--temperature 0` or request `"temperature": 0` for greedy
 output; `bench` remains greedy by default. Audio and image generation retain
@@ -117,6 +120,8 @@ The [functional suite](../tests/functional/README.md) with
 Sources: [Qwen27B](https://huggingface.co/Qwen/Qwen3.8-27B#best-practices),
 [Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next#best-practices),
 [DeepSeek 0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731/blob/7872f01b1d1fe23eabc4c98b48bffcef5a386062/README.md),
+[Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+(Glimmer and Inkling: the `general.sampling.*` values in their GGUFs),
 [DeepSeek thinking defaults](https://api-docs.deepseek.com/guides/thinking_mode).
 DeepSeek's 0.95 top-p is its agentic recommendation; neutral penalties and
 disabled unspecified filters are MBufo defaults. Agent harnesses should

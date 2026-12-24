@@ -1077,7 +1077,8 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       if (runner == nullptr)
         return false;
       auto new_state = std::make_shared<Impl::State>();
-      new_state->sampling_defaults.model = sampling::TextModelPreset::kUnspecified;
+      new_state->sampling_defaults.model =
+          sampling::TextModelPreset::kMistralNano;
       new_state->sampling_defaults.supplied = {};
       new_state->supports_images = !vision_model_path.empty();
       new_state->model_id = runner->Descriptor().model_id;
@@ -1914,8 +1915,7 @@ bool InferenceBackend::load(
   }
   try {
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model =
-        sampling::TextModelPreset::kUnspecified;
+    new_state->sampling_defaults.model = sampling::TextModelPreset::kGlimmer;
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = !vision_model_path.empty();
     const bool plain_session = shared_draft == nullptr;
@@ -2037,7 +2037,7 @@ bool InferenceBackend::load(
   }
   try {
     auto new_state = std::make_shared<Impl::State>();
-    new_state->sampling_defaults.model = sampling::TextModelPreset::kUnspecified;
+    new_state->sampling_defaults.model = sampling::TextModelPreset::kInkling;
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = model->HasVision();
     const bool want_dspark =

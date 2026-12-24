@@ -5,6 +5,8 @@ Dense 52-layer decoder (hidden 6656, 32 heads / 2 KV heads, head_dim 128), slidi
 `glimmer` engine (`src/models/glimmer/`); 1.5 differs from 1.0 in the chat format, the SWA pattern
 encoding, the IQ-family quants of the `UD-Q2_K_XL` file, and the DFlash2 companion draft.
 
+**Official sampling defaults:** temperature 1.0, top-p 0.95, top-k 64. Requests that leave sampling out get these values.
+
 ## Support matrix
 
 | Item | Status |

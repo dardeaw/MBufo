@@ -83,6 +83,27 @@ void TestGptOss() {
   ExpectNear(result.repeat_penalty, 1.0F, "gptoss repeat");
 }
 
+void TestOfficialCards() {
+  const struct {
+    TextModelPreset preset;
+    float top_p;
+    std::size_t top_k;
+    float min_p;
+  } cards[] = {{TextModelPreset::kGlimmer, 0.95F, 64, 0.0F},
+               {TextModelPreset::kInkling, 1.0F, 0, 0.0F},
+               {TextModelPreset::kMistralNano, 1.0F, 0, 0.005F}};
+  for (const auto& card : cards)
+    for (const bool thinking : {false, true}) {
+      const auto result = ResolveTextSampling(card.preset, thinking, {}, {});
+      ExpectNear(result.temperature, 1.0F, "card temp");
+      ExpectNear(result.top_p, card.top_p, "card top_p");
+      Expect(static_cast<std::size_t>(result.top_k) == card.top_k,
+             "card top_k");
+      ExpectNear(result.min_p, card.min_p, "card min_p");
+      ExpectNear(result.repeat_penalty, 1.0F, "card repeat");
+    }
+}
+
 void TestDeepSeekSharedBranch() {
   // DeepSeek uses the shared (non-Gemma/GPT-OSS) branch: temp 1.0, top_p .95,
   // but no Qwen-specific top_k/repeat_penalty forcing.
@@ -139,6 +160,7 @@ int main() {
   TestQwenThinkingUnspecified();
   TestGemma4();
   TestGptOss();
+  TestOfficialCards();
   TestDeepSeekSharedBranch();
   TestUnspecifiedPassthrough();
   TestClientOverridesWin();

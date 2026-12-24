@@ -7,6 +7,8 @@ Original unquantized-model and GGUF-conversion parity remain unqualified.
 
 [Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md) · [Experiments](EXPERIMENTS.md)
 
+**Official sampling defaults:** temperature 1.0, top-p 0.95, top-k 20 with thinking; temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5 without. Requests that leave sampling out get the official temperature.
+
 ## Load and run
 
 ```sh

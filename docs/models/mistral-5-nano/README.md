@@ -16,6 +16,8 @@ GPU engine (HIP, `gfx1151`) for Mistral 5 Nano GGUFs (GGUF architecture
 mbufo serve llm -m NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 16384 -j 4
 ```
 
+**Official sampling defaults:** temperature 1.0, top-p 1.0, min-p 0.005. Requests that leave sampling out get these values.
+
 ## Serving
 
 - **Mixed-batch scheduling**: `SupportedPlans` offers serial and batched widths
