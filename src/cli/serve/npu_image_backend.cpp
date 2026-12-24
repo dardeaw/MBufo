@@ -365,7 +365,10 @@ class MossNpuBackend final : public ImageBackend {
   }
 
   const char* name() const noexcept override { return "npu"; }
-  int default_steps() const noexcept override { return 50; }
+  // Operator-chosen default: 20 steps (upstream pipeline default is 50;
+  // with the threaded SiTU path 20 steps at 512px takes ~2.5 min vs
+  // ~7 min at 50. Callers can still pass steps=50 explicitly).
+  int default_steps() const noexcept override { return 20; }
 
   Result Generate(const Request& req, const CancellationCheck& cancelled) override {
     if (!req.images.empty())
