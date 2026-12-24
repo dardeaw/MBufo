@@ -327,6 +327,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/attention/mixed_batch_attn.hip.cpp
     src/core/compute/attention/fused_fa_gqa128.hip.cpp
     src/core/compute/attention/flash_wmma_gqa.hip.cpp
+    src/core/compute/attention/flash_wmma_bias.hip.cpp
     src/core/compute/attention/flash_wmma_splitk.hip.cpp
     src/core/compute/attention/flash_wmma_large.hip.cpp
     src/core/compute/attention/flash_f16_dense.hip.cpp
@@ -341,6 +342,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/attention/mixed_batch_attn.hip.cpp
     src/core/compute/attention/fused_fa_gqa128.hip.cpp
     src/core/compute/attention/flash_wmma_gqa.hip.cpp
+    src/core/compute/attention/flash_wmma_bias.hip.cpp
     src/core/compute/attention/flash_wmma_splitk.hip.cpp
     src/core/compute/attention/flash_wmma_large.hip.cpp
     src/core/compute/attention/flash_f16_dense.hip.cpp
@@ -1025,6 +1027,13 @@ if (BUILD_TESTING)
   target_link_libraries(json_test PRIVATE mbufo_core)
   add_test(NAME json_test COMMAND json_test)
   set_tests_properties(json_test PROPERTIES LABELS "cpu;json")
+
+  if (ENGINE_ENABLE_HIP)
+    add_executable(flash_wmma_bias_test EXCLUDE_FROM_ALL tests/core/flash_wmma_bias_test.cpp)
+    target_link_libraries(flash_wmma_bias_test PRIVATE mbufo_core_blocked_kv)
+    add_test(NAME core.flash_wmma_bias COMMAND flash_wmma_bias_test)
+    set_tests_properties(core.flash_wmma_bias PROPERTIES LABELS "hip;gpu;gfx1151")
+  endif()
 
   add_executable(pooling_norm_test tests/core/pooling_norm_test.cpp)
   target_link_libraries(pooling_norm_test PRIVATE mbufo_core)
