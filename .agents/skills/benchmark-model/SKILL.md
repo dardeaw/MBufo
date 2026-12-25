@@ -321,7 +321,7 @@ place loading immediately before memory in the rendered card:
    sweep; mark its cells `N/A` and explain the missing support.
 3. **Multiple users, autoregressive**, followed by **4. Multiple users,
    speculative**. Use the **same pp2048 prompts as single-user d0**,
-   tg128 and `C = 1,2,4,6,8`; context capacity 4096 per user is sufficient.
+   tg128 and `C = 1,2,4,8`; context capacity 4096 per user is sufficient.
    `multi-ar` uses `prompt_tokens: 2048`, `workload: prose`, `modes: ["ar"]`.
    `multi-<spec>` inherits `prompt_tokens: 2048` and speculative-only `modes`;
    its mixed/repetitive workloads use `workload: prose` / `repetition` and
@@ -402,7 +402,7 @@ compared against the official reference transcript.
    input duration, lower is better), audio seconds per wall second; MBufo-only
    rows for audio-encoder time and text prefill+generation from `usage.mbufo`.
    Columns: `Metric | MBufo | audio.cpp | Gain`.
-3. **Concurrent HTTP.** C = 1,2,4,6,8, same recording: per-request latency
+3. **Concurrent HTTP.** C = 1,2,4,8, same recording: per-request latency
    median / p95 and aggregate audio seconds per wall second, both servers.
 4. **Long-form.** One recording over ten minutes: wall time, RTF, transcript
    diff between the two implementations and against the reference.
@@ -426,7 +426,7 @@ are `N/A`.
    is measured on the streaming endpoint of each server when it has one.
 3. **Transports** (MBufo only). PCM HTTP, SSE, WebSocket first-audio and
    complete times; byte-identical PCM across transports.
-4. **Concurrency.** C = 1,2,4,6,8 completion times on both servers;
+4. **Concurrency.** C = 1,2,4,8 completion times on both servers;
    execution is serialized, report the queue effect honestly.
 5. **Profile** (MBufo only). Dispatches, GPU work, GPU busy, projection share
    per variant from `tools/prof/prof.py --stages qwen-tts`.

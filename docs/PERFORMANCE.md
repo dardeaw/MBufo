@@ -188,7 +188,7 @@ tools/serving/mbufo-serving-bench.py \
   --base-url http://127.0.0.1:8080 \
   --suite docs/models/qwen3.8-27b/artifacts/speculative-corpus.json \
   --corpus-layout distinct \
-  --concurrency 1,2,4,6,8 \
+  --concurrency 1,2,4,8 \
   --max-tokens 128 \
   --output artifacts/serving/speculative-distinct.json
 

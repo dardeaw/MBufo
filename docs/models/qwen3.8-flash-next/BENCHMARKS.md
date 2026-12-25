@@ -33,3 +33,16 @@ Server-side `completion_tokens_per_second`, MTP on:
 | json | 0 | 46 | 57.4 tok/s | 29 / 41 |
 | greedy code | 0 | 128 | 68.2 tok/s | 96 / 134 |
 | repetitive | 0 | 10 | 82.6 tok/s | 8 / 8 |
+
+## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
+
+Server: `--sessions 8 -c 32768`, kv f16, MTP sidecar on. Homogeneous corpus,
+`canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
+repetitions per level:
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 3 | 44.4 | 53.5 | 18.9 / 20.4 ms | 2.82 / 3.01 s | 1,048 |
+| 2 | 6 | 52.7 | 32.7 | 30.9 / 32.2 ms | 4.76 / 4.94 s | 1,040 |
+| 4 | 12 | 64.3 | 21.2 | 53.1 / 55.8 ms | 7.81 / 8.20 s | 1,031 |
+| 8 | 24 | 74.0 | 13.3 | 88.2 / 99.6 ms | 13.35 / 14.01 s | 1,035 |

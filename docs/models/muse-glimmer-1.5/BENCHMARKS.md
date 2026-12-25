@@ -51,6 +51,19 @@ sampling (temp 1.0, top-p 0.95, top-k 64):
 | code | 128 | 33.3 tok/s | 92 / 519 |
 | repetitive | 256 | 42.3 tok/s | 200 / 816 |
 
+## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
+
+Server: `--sessions 8 -c 32768`, kv f16, DFlash2 sidecar on. Homogeneous corpus,
+`canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
+repetitions per level:
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 3 | 24.0 | 29.7 | 34.0 / 34.1 ms | 5.25 / 5.58 s | 420 |
+| 2 | 6 | 19.3 | 11.8 | 85.6 / 90.1 ms | 13.07 / 13.68 s | 349 |
+| 4 | 12 | 26.4 | 8.9 | 126.6 / 133.4 ms | 18.85 / 19.99 s | 345 |
+| 8 | 24 | 33.5 | 6.5 | 190.1 / 202.1 ms | 29.58 / 30.65 s | 345 |
+
 ## Against llama.cpp, both engines at their defaults
 
 UD-Q4_K_XL, DFlash2 on both sides, greedy, 384 generated tokens, one session. MBufo:

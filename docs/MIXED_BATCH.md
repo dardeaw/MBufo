@@ -50,7 +50,7 @@ fallback can be found with `grep MBUFO_RUNNER_ src/cli/serve/inference_backend.c
 | GPT-OSS | serial (no multi-token decode) | native (`Session::EvaluateBatch`, one layer-synchronous pass, every lane on its own single-token decode core) | **yes, plain advances** (`AdvanceBatchWithPrefillChunk` via `Session::EvaluateBatchWithChunk`: lanes and one prefill block share one layer pass, bit-identical to Sync + Evaluate; the chunk stays inside one 256-row Sync block so it may consume fewer tokens than budgeted, and recomputes the rows of that block already prefilled); `DecodeBatchWithPrefillChunk` refuses explicitly |
 | Laguna 2.1 | serial (no multi-token decode) | native (`Session::AdvanceBatchWithChunk`, one in-order stream, per-lane decode core) | **yes** plain advances (`AdvanceBatchWithPrefillChunk`; `DecodeBatchWithPrefillChunk` refuses) |
 | Llama (Q8_0 weights) | serial | native (packed lanes, up to 8 per pass) | **yes** (`AdvanceBatchWithPrefillChunk`; `DecodeBatchWithPrefillChunk` refuses, no multi-token decode) |
-| Inkling | serial | native without a DSpark draft (`Session::AdvanceBatchWithChunk`, one in-order stream, each lane relaunches its own captured decode graph) | **yes** plain advances without a DSpark draft (`AdvanceBatchWithPrefillChunk`; `DecodeBatchWithPrefillChunk` refuses); DSpark runners keep the serial fallbacks and advertise `mixed_prefill_decode = false` |
+| Inkling | native, with or without a draft (`Session::AdvanceBatchWithChunk`: up to 8 lanes share one forward pass; two or more lanes decode plainly, a lane alone drafts) | native (same pass) | **yes**, with or without a draft (`AdvanceBatchWithPrefillChunk`, `DecodeBatchWithPrefillChunk`: lanes and chunk are rows of one pass) |
 
 Adding a model: derive from `HipTextModelRunner` and declare all four; the
 compiler rejects a runner that leaves one out.
@@ -67,7 +67,8 @@ compiler rejects a runner that leaves one out.
 - **Laguna**: all lanes run on one stream, because the decode kernels share device scratch.
 - **Llama**: Q8_0 lanes share one weight read. Other weight formats advance serially. Prefill pieces follow a
   512-row grid that depends only on the prompt.
-- **Inkling**: each lane relaunches its own captured decode graph on one stream. DSpark sessions use the serial path.
+- **Inkling**: all rows share the weight reads; attention, KV and convolution state run per session. Every session
+  keeps its draft context current, so drafting resumes when it decodes alone.
 - **DeepSeek V4 Flash**: no merged step; decode and prefill rows run through different graphs.
 
 `MBUFO_MIXED_TRACE=1` prints one line per merged step.

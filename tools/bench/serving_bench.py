@@ -8,7 +8,7 @@ Two modes:
               shared engine in tools/mbufo/serving_bench.py. All engine
               flags pass through after the mode, e.g.:
                 serving_bench.py throughput --base-url http://127.0.0.1:8741 \\
-                    --model <served-model-name> --concurrency 1,2,4,6,8 ...
+                    --model <served-model-name> --concurrency 1,2,4,8 ...
 
   fairness    Scheduling-fairness probe (README S1 anti-starvation):
               short-request TTFT and resident-decoder ITL (median/max)

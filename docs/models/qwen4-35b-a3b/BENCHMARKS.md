@@ -53,3 +53,16 @@ Server-side `completion_tokens_per_second`, DFlash2 on:
 | json | 0 | 50 | 80.5 tok/s | 19 / 25 |
 | greedy code | 0 | 128 | 133.0 tok/s | 83 / 89 |
 | repetitive | 0 | 54 | 69.5 tok/s | 15 / 18 |
+
+## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
+
+Server: `--sessions 8 -c 32768`, kv f16, DFlash2 sidecar on. Homogeneous corpus,
+`canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
+repetitions per level:
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 3 | 65.0 | 73.4 | 13.7 / 14.2 ms | 1.96 / 2.02 s | 2,080 |
+| 2 | 6 | 70.5 | 40.2 | 25.3 / 25.3 ms | 3.64 / 3.68 s | 2,040 |
+| 4 | 12 | 102.4 | 31.4 | 34.7 / 35.9 ms | 4.98 / 5.05 s | 2,024 |
+| 8 | 24 | 133.8 | 22.4 | 51.4 / 55.4 ms | 7.56 / 7.66 s | 2,031 |
