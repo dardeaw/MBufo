@@ -1,9 +1,11 @@
 #ifndef MBUFO_MODELS_INKLING_ENGINE_HPP_
 #define MBUFO_MODELS_INKLING_ENGINE_HPP_
 
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <chrono>
 #include <cstddef>
-#include "src/core/compute/attention/flash_decode_kernel.hpp"
-#include "src/core/engine/device_memory_owner.hpp"
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -12,9 +14,8 @@
 #include <string_view>
 #include <vector>
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+#include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/image.hpp"
 #include "src/core/sampling.hpp"
@@ -209,13 +210,10 @@ class Session final {
                              std::string* error_msg = nullptr);
   [[nodiscard]] std::span<const float> Logits() const noexcept;
   [[nodiscard]] std::uint32_t Length() const noexcept;
-  /// Advance several decode lanes by one token each (== Evaluate per lane) and
-  /// optionally Sync `chunk` to `prefix` (== chunk->Sync(prefix)), all on ONE
-  /// in-order stream (the chunk's, else the first lane's) with one host sync.
-  /// The decode graphs and the chunk forward are the unchanged single-session
-  /// ones, so every result is bit-identical to the separate calls; nothing runs
-  /// concurrently because core kernels use process-wide single-stream scratch.
-  /// `*refused` is set when a precondition failed before any state moved.
+  /// Advance several decode lanes by one token each and optionally extend
+  /// `chunk` to `prefix`. All rows share one forward pass, so every weight is
+  /// read once; attention, KV and conv state stay per session. `*refused` is
+  /// set when a precondition failed before any state moved.
   [[nodiscard]] static bool AdvanceBatchWithChunk(
       std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
       Session* chunk, std::span<const std::int32_t> prefix,
@@ -290,6 +288,28 @@ class Session final {
   [[nodiscard]] bool RestoreSconvPrefix(std::uint32_t prefix_idx,
                                         std::string* error_msg);
   bool save_sconv_prefixes_{false};
+  // Rows [row, row + n) of a forward pass, belonging to one session and
+  // starting at its position `pos`.
+  struct Segment {
+    Session* session;
+    std::uint32_t row;
+    std::uint32_t n;
+    std::uint32_t pos;
+  };
+  static constexpr std::uint32_t kMaxSegments = 17;  // 16 lanes + one chunk
+  std::vector<Segment> segs_;
+  bool joint_{false};  // segs_ covers several sessions; this one leads
+  [[nodiscard]] static bool AdvanceJoint(
+      std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
+      Session* chunk, std::span<const std::int32_t> chunk_tokens,
+      std::string* error_msg);
+  [[nodiscard]] bool JointLogits(std::string* error_msg);
+  [[nodiscard]] bool FinishJoint(std::string* error_msg);
+  // Stores one segment's K/V rows and attends over its session's cache.
+  [[nodiscard]] bool AttendSegment(
+      const Segment& seg, const LayerWeights& lw, std::uint32_t kv_plane,
+      std::uint32_t window, std::chrono::steady_clock::time_point& prof_lt,
+      std::string* error_msg);
   // Single physical layer on [n, hidden] hidden (in/out same buffer OK).
   // msg_q/k/v/m are per-token [n, hidden] loop messages for this layer
   // (nullptr on pass 1 / non-loop layers); snap_bank/snap_count track

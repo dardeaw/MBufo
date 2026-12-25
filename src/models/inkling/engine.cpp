@@ -1445,6 +1445,9 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_h5_, kChunk * h, "d_h5") ||
       !alloc(&d_hsave_, kChunk * h, "d_hsave") ||
       !alloc(&d_logits_, vocab_rows_, "d_logits") ||
+      !alloc(&d_all_logits_,
+             static_cast<std::size_t>(kMaxSegments) * vocab_rows_,
+             "d_all_logits") ||
       !alloc(&d_argmax_, 1, "d_argmax")) {
     return false;
   }
@@ -1589,10 +1592,6 @@ bool Session::Init(std::string* error_msg) {
         !alloc_arena(d_dspark_h23_, h_bytes, "d_dspark_h23") ||
         !alloc_arena(d_dspark_h41_, h_bytes, "d_dspark_h41") ||
         !alloc_arena(d_dspark_h48_, h_bytes, "d_dspark_h48") ||
-        !alloc_arena(d_all_logits_,
-                     static_cast<std::size_t>(DsparkModel::kBlockSize) *
-                         vocab_rows_ * sizeof(float),
-                     "d_all_logits") ||
         !alloc_arena(d_all_argmax_,
                      DsparkModel::kBlockSize * sizeof(std::int32_t),
                      "d_all_argmax")) {
@@ -2075,6 +2074,337 @@ const core::compute::flash_sink::IFlashDecodeKernel& DecodeKernel() {
   return kInstance;
 }
 
+bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
+                            std::uint32_t kv_plane, std::uint32_t window,
+                            std::chrono::steady_clock::time_point& prof_lt,
+                            std::string* error_msg) {
+  const auto& cfg = model_->weights_->config;
+  const std::uint32_t kv_dim = cfg.num_kv_heads * cfg.head_dim;
+  const std::size_t q_dim = static_cast<std::size_t>(lw.q_heads) * cfg.head_dim;
+  Session& s = *seg.session;
+  const std::uint32_t n = seg.n;
+  const std::uint32_t start_pos = seg.pos;
+  const std::size_t row = seg.row;
+  float* const q = d_q_ + row * q_dim;
+  float* const k = d_k_ + row * kv_dim;
+  float* const v = d_v_ + row * kv_dim;
+  float* const sink = d_sink_ + row * lw.q_heads;
+  float* const rel = d_rel_ + row * lw.q_heads * cfg.rel_dim;
+  float* const out = d_attn_out_ + row * q_dim;
+  // Wide windowed chunks attend over linear rows (last window + chunk) and
+  // commit the newest window back to the ring afterwards.
+  const bool linear = window != 0U && n > kernels::kMaxRingBatch;
+  const std::uint32_t held = linear ? std::min(start_pos, window) : 0U;
+  const std::uint32_t kv_start = linear ? held : start_pos;
+  const std::uint32_t kv_ring = linear ? 0U : window;
+  void* const kv_k = linear ? d_linear_k_ : s.k_cache_[kv_plane];
+  void* const kv_v = linear ? d_linear_v_ : s.v_cache_[kv_plane];
+  // Copies rows [pos, pos + rows) between the ring and linear row `at`.
+  const auto kv_move = [&](std::uint32_t pos, std::uint32_t at,
+                           std::uint32_t rows, bool to_ring) -> bool {
+    const std::uint32_t slot = pos % window;
+    const std::uint32_t first = std::min(rows, window - slot);
+    for (int side = 0; side < 2; ++side) {
+      auto* ring = static_cast<std::uint8_t*>(side == 0 ? s.k_cache_[kv_plane]
+                                                        : s.v_cache_[kv_plane]);
+      std::uint8_t* flat = side == 0 ? d_linear_k_ : d_linear_v_;
+      const std::size_t stride =
+          side == 0 ? kv_row_stride_k_ : kv_row_stride_v_;
+      for (int part = 0; part < 2; ++part) {
+        const std::uint32_t count = part == 0 ? first : rows - first;
+        if (count == 0U)
+          continue;
+        std::uint8_t* r = ring + (part == 0 ? slot * stride : 0U);
+        std::uint8_t* f = flat + (at + (part == 0 ? 0U : first)) * stride;
+        if (!Check(
+                hipMemcpyAsync(to_ring ? r : f, to_ring ? f : r, count * stride,
+                               hipMemcpyDeviceToDevice, stream_),
+                error_msg, "window kv copy")) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  const auto kv_commit = [&]() -> bool {
+    const std::uint32_t rows = std::min(n, window);
+    return kv_move(start_pos + n - rows, held + n - rows, rows, true);
+  };
+  if (held != 0U && !kv_move(start_pos - held, 0U, held, false))
+    return false;
+
+  if (capture_by_pos_) {
+    if (kv_mode_ != KvMode::kF16) {
+      const kernels::BlockedKvQ8View kview =
+          blocked_kv::MakeBlockedKvView<blocked_kv::KvCodecQ8>(
+              static_cast<std::uint8_t*>(s.k_cache_[kv_plane]),
+              static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
+      // Value side is Q8 (34B) or K8V4 (18B); the launcher overload follows
+      // the view type, so one body serves both layouts.
+      auto run_blocked_by_pos = [&](auto vtag) {
+        using VCodec = decltype(vtag);
+        const blocked_kv::BlockedKvView<VCodec> vview =
+            blocked_kv::MakeBlockedKvView<VCodec>(
+                static_cast<std::uint8_t*>(s.v_cache_[kv_plane]),
+                static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
+        kernels::StoreKvQ8ByPos(k, v, kview, vview, d_pos_, cfg.num_kv_heads,
+                                cfg.head_dim, stream_, window);
+        {
+          const InklingDecodeAux aux{
+              rel,
+              static_cast<const float*>(lw.attn_rel_bias.device),
+              cfg.rel_extent,
+              std::is_same_v<VCodec,
+                             ::mbufo::core::compute::blocked_kv::KvCodecQ4>
+                  ? 5
+                  : 4,
+              &kview,
+              &vview};
+          (void)DecodeKernel().Decode({q,
+                                       nullptr,
+                                       nullptr,
+                                       sink,
+                                       out,
+                                       1,
+                                       0,
+                                       0,
+                                       lw.q_heads,
+                                       cfg.num_kv_heads,
+                                       cfg.head_dim,
+                                       window,
+                                       kAttnScale,
+                                       stream_,
+                                       d_attn_splitk_,
+                                       0,
+                                       &aux,
+                                       0,
+                                       0,
+                                       d_pos_,
+                                       0});
+        }
+      };
+      if (kv_mode_ == KvMode::kK8V4) {
+        run_blocked_by_pos(blocked_kv::KvCodecQ4{});
+      } else {
+        run_blocked_by_pos(blocked_kv::KvCodecQ8{});
+      }
+    } else {
+      kernels::StoreKvF16ByPos(k, v, static_cast<__half*>(s.k_cache_[kv_plane]),
+                               static_cast<__half*>(s.v_cache_[kv_plane]),
+                               d_pos_, cfg.num_kv_heads, cfg.head_dim, stream_,
+                               window);
+      {
+        const InklingDecodeAux aux{
+            rel,
+            static_cast<const float*>(lw.attn_rel_bias.device),
+            cfg.rel_extent,
+            1,
+            nullptr,
+            nullptr};
+        (void)DecodeKernel().Decode(
+            {q,
+             static_cast<const __half*>(s.k_cache_[kv_plane]),
+             static_cast<const __half*>(s.v_cache_[kv_plane]),
+             sink,
+             out,
+             1,
+             0,
+             0,
+             lw.q_heads,
+             cfg.num_kv_heads,
+             cfg.head_dim,
+             window,
+             kAttnScale,
+             stream_,
+             d_attn_splitk_,
+             0,
+             &aux,
+             0,
+             0,
+             d_pos_,
+             0});
+      }
+    }
+  } else if (kv_mode_ != KvMode::kF16) {
+    const kernels::BlockedKvQ8View kview =
+        blocked_kv::MakeBlockedKvView<blocked_kv::KvCodecQ8>(
+            static_cast<std::uint8_t*>(kv_k),
+            static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
+    // Shared blocked-Q8 store: QuantizeKvRows writes dense [pos, pos+n)
+    // rows, so a ring-straddling chunk goes out as up to two segment
+    // launches against slot scalars in d_store_pos_.
+    {
+      namespace blocked_kv = ::mbufo::core::compute::blocked_kv;
+      const std::uint32_t kv_dim_u32 = static_cast<std::uint32_t>(kv_dim);
+      const std::uint32_t hd = cfg.head_dim;
+      auto store_q8 = [&](const float* src, void* dst) -> bool {
+        if (kv_ring == 0U) {
+          if (!Check(
+                  hipMemcpyAsync(d_store_pos_, &kv_start, sizeof(std::uint32_t),
+                                 hipMemcpyHostToDevice, stream_),
+                  error_msg, "q8 store pos")) {
+            return false;
+          }
+          blocked_kv::QuantizeKvRows(
+              src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
+              cfg.num_kv_heads, hd, n, blocked_kv::KvCodec::kQ8,
+              blocked_kv::KvCodecQ8::kRange, blocked_kv::KvCodecQ8::kBlockBytes,
+              d_store_pos_, stream_);
+          return true;
+        }
+        const std::uint32_t slot0 = kv_start % kv_ring;
+        const std::uint32_t first = std::min<std::uint32_t>(n, kv_ring - slot0);
+        if (!Check(hipMemcpyAsync(d_store_pos_, &slot0, sizeof(std::uint32_t),
+                                  hipMemcpyHostToDevice, stream_),
+                   error_msg, "q8 store slot")) {
+          return false;
+        }
+        blocked_kv::QuantizeKvRows(
+            src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
+            cfg.num_kv_heads, hd, first, blocked_kv::KvCodec::kQ8,
+            blocked_kv::KvCodecQ8::kRange, blocked_kv::KvCodecQ8::kBlockBytes,
+            d_store_pos_, stream_);
+        const std::uint32_t rest = n - first;
+        if (rest > 0U) {
+          const std::uint32_t zero = 0U;
+          if (!Check(hipMemcpyAsync(d_store_pos_, &zero, sizeof(std::uint32_t),
+                                    hipMemcpyHostToDevice, stream_),
+                     error_msg, "q8 store slot wrap")) {
+            return false;
+          }
+          blocked_kv::QuantizeKvRows(
+              src + static_cast<std::size_t>(first) * kv_dim, kv_dim_u32, hd,
+              static_cast<std::uint8_t*>(dst), kv_dim_u32, cfg.num_kv_heads, hd,
+              rest, blocked_kv::KvCodec::kQ8, blocked_kv::KvCodecQ8::kRange,
+              blocked_kv::KvCodecQ8::kBlockBytes, d_store_pos_, stream_);
+        }
+        return true;
+      };
+      // K8V4 value side: same ring-straddle split, but rows are 18B
+      // packed-nibble blocks (shared QuantizeKvRows packs them).
+      auto store_v4 = [&](const float* src, void* dst) -> bool {
+        if (kv_ring == 0U) {
+          if (!Check(
+                  hipMemcpyAsync(d_store_pos_, &kv_start, sizeof(std::uint32_t),
+                                 hipMemcpyHostToDevice, stream_),
+                  error_msg, "v4 store pos")) {
+            return false;
+          }
+          blocked_kv::QuantizeKvRows(
+              src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
+              cfg.num_kv_heads, hd, n, blocked_kv::KvCodec::kQ8,
+              blocked_kv::KvCodecQ4::kRange, blocked_kv::KvCodecQ4::kBlockBytes,
+              d_store_pos_, stream_);
+          return true;
+        }
+        const std::uint32_t slot0 = kv_start % kv_ring;
+        const std::uint32_t first = std::min<std::uint32_t>(n, kv_ring - slot0);
+        if (!Check(hipMemcpyAsync(d_store_pos_, &slot0, sizeof(std::uint32_t),
+                                  hipMemcpyHostToDevice, stream_),
+                   error_msg, "v4 store slot")) {
+          return false;
+        }
+        blocked_kv::QuantizeKvRows(
+            src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
+            cfg.num_kv_heads, hd, first, blocked_kv::KvCodec::kQ8,
+            blocked_kv::KvCodecQ4::kRange, blocked_kv::KvCodecQ4::kBlockBytes,
+            d_store_pos_, stream_);
+        const std::uint32_t rest = n - first;
+        if (rest > 0U) {
+          const std::uint32_t zero = 0U;
+          if (!Check(hipMemcpyAsync(d_store_pos_, &zero, sizeof(std::uint32_t),
+                                    hipMemcpyHostToDevice, stream_),
+                     error_msg, "v4 store slot wrap")) {
+            return false;
+          }
+          blocked_kv::QuantizeKvRows(
+              src + static_cast<std::size_t>(first) * kv_dim, kv_dim_u32, hd,
+              static_cast<std::uint8_t*>(dst), kv_dim_u32, cfg.num_kv_heads, hd,
+              rest, blocked_kv::KvCodec::kQ8, blocked_kv::KvCodecQ4::kRange,
+              blocked_kv::KvCodecQ4::kBlockBytes, d_store_pos_, stream_);
+        }
+        return true;
+      };
+      if (!store_q8(k, kv_k))
+        return false;
+      if (kv_mode_ == KvMode::kK8V4) {
+        if (!store_v4(v, kv_v))
+          return false;
+      } else if (!store_q8(v, kv_v)) {
+        return false;
+      }
+    }
+    g_prof.res_qkv_ms += ProfTick(stream_, &prof_lt);
+    auto run_blocked_attn = [&](auto vtag) {
+      using VCodec = decltype(vtag);
+      const blocked_kv::BlockedKvView<VCodec> vview =
+          blocked_kv::MakeBlockedKvView<VCodec>(
+              static_cast<std::uint8_t*>(kv_v),
+              static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
+      if (n == 1) {
+        {
+          const InklingDecodeAux aux{
+              rel,
+              static_cast<const float*>(lw.attn_rel_bias.device),
+              cfg.rel_extent,
+              std::is_same_v<VCodec,
+                             ::mbufo::core::compute::blocked_kv::KvCodecQ4>
+                  ? 3
+                  : 2,
+              &kview,
+              &vview};
+          (void)DecodeKernel().Decode(
+              {q, nullptr, nullptr, sink, out, 1, start_pos, start_pos + 1,
+               lw.q_heads, cfg.num_kv_heads, cfg.head_dim, window, kAttnScale,
+               stream_, d_attn_splitk_, 0, &aux});
+        }
+      } else {
+        kernels::AttentionPrefillQ8(
+            q, kview, vview, sink, rel,
+            static_cast<const float*>(lw.attn_rel_bias.device), out, n,
+            kv_start, window, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
+            cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
+      }
+    };
+    if (kv_mode_ == KvMode::kK8V4) {
+      run_blocked_attn(blocked_kv::KvCodecQ4{});
+    } else {
+      run_blocked_attn(blocked_kv::KvCodecQ8{});
+    }
+  } else {
+    kernels::StoreKvF16(k, v, static_cast<__half*>(kv_k),
+                        static_cast<__half*>(kv_v), n, kv_start,
+                        cfg.num_kv_heads, cfg.head_dim, stream_, kv_ring);
+    g_prof.res_qkv_ms += ProfTick(stream_, &prof_lt);
+    if (n == 1) {
+      {
+        const InklingDecodeAux aux{
+            rel,
+            static_cast<const float*>(lw.attn_rel_bias.device),
+            cfg.rel_extent,
+            0,
+            nullptr,
+            nullptr};
+        (void)DecodeKernel().Decode(
+            {q, static_cast<const __half*>(kv_k),
+             static_cast<const __half*>(kv_v), sink, out, 1, start_pos,
+             start_pos + n, lw.q_heads, cfg.num_kv_heads, cfg.head_dim, window,
+             kAttnScale, stream_, d_attn_splitk_, 0, &aux});
+      }
+    } else {
+      kernels::AttentionPrefill(
+          q, static_cast<const __half*>(kv_k), static_cast<const __half*>(kv_v),
+          sink, rel, static_cast<const float*>(lw.attn_rel_bias.device), out, n,
+          kv_start, kv_start + n, window, lw.q_heads, cfg.num_kv_heads,
+          cfg.head_dim, cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
+    }
+  }
+
+  if (linear && !kv_commit())
+    return false;
+  return true;
+}
+
 bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
                            std::uint32_t start_pos, const float* msg_q,
                            const float* msg_k, const float* msg_v,
@@ -2148,14 +2478,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   } else {
     DbgDump(layer, "mix", attn_base, n, h, stream_);
   }
-  float* sconv_k =
-      static_cast<float*>(sconv_k_[layer]) + sconv_slot_ * kv_dim * 3;
-  float* sconv_v =
-      static_cast<float*>(sconv_v_[layer]) + sconv_slot_ * kv_dim * 3;
-  float* sconv_pa =
-      static_cast<float*>(sconv_pa_[layer]) + sconv_slot_ * h * 3;
-  float* sconv_pm =
-      static_cast<float*>(sconv_pm_[layer]) + sconv_slot_ * h * 3;
+  // Rolling conv state of one segment's session for this layer and pass.
+  const auto conv_state = [&](const std::vector<void*>& states,
+                              std::size_t dim) {
+    return static_cast<float*>(states[layer]) + sconv_slot_ * dim * 3;
+  };
   const bool is_loop_l = (layer >= cfg.loop_core_start && layer < cfg.loop_core_end);
   const std::size_t pfx_slots = is_loop_l ? 3 : 1;
   const std::size_t pfx_stride_kv = pfx_slots * kv_dim * 3;
@@ -2200,6 +2527,50 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     else
       InklingGemm(w, in, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
                   y, n, m, static_cast<std::uint32_t>(h), stream_);
+  };
+  // Short convolutions roll along one stream, so each segment runs its own.
+  const auto static_conv = [&](const float* x, const TensorRef& taps,
+                               std::vector<void*> Session::* states, float* y,
+                               std::uint32_t dim, float* pfx,
+                               std::size_t pfx_stride) {
+    for (const Segment& seg : segs_) {
+      const std::size_t at = static_cast<std::size_t>(seg.row) * dim;
+      kernels::StaticSconvForward(
+          x + at, conv_state(seg.session->*states, dim),
+          static_cast<const float*>(taps.device), y + at, seg.n, dim, kInvSqrt5,
+          stream_, reinterpret_cast<float*>(d_x16_), pfx, pfx_stride);
+    }
+  };
+  const auto dynamic_conv = [&](const float* x, const TensorRef& taps,
+                                std::vector<void*> Session::* states, float* y,
+                                float* pfx) {
+    for (const Segment& seg : segs_) {
+      const std::size_t at = static_cast<std::size_t>(seg.row) * kv_dim;
+      kernels::DynamicSconvForward(
+          x + at, conv_state(seg.session->*states, kv_dim),
+          static_cast<const float*>(taps.device),
+          d_conv_delta_ + static_cast<std::size_t>(seg.row) * 32, y + at, seg.n,
+          kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_,
+          reinterpret_cast<float*>(d_x16_), pfx, pfx_stride_kv);
+    }
+  };
+  // Post convolution of a wide batch into the residual stream. The kernel for
+  // up to 8 rows cannot accumulate, so short segments add in a second step.
+  const auto residual_conv = [&](float* x, const TensorRef& taps,
+                                 std::vector<void*> Session::* states,
+                                 float* pfx, bool accumulate) {
+    for (const Segment& seg : segs_) {
+      const std::size_t at = static_cast<std::size_t>(seg.row) * h;
+      const std::size_t count = static_cast<std::size_t>(seg.n) * h;
+      const bool split = accumulate && seg.n <= 8U;
+      kernels::StaticSconvForward(
+          x + at, conv_state(seg.session->*states, h),
+          static_cast<const float*>(taps.device), split ? x + at : hidden + at,
+          seg.n, static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr,
+          pfx, pfx_stride_h, accumulate && !split);
+      if (split)
+        kernels::AddResidual(hidden + at, x + at, count, stream_);
+    }
   };
   float* q_in = nullptr;
   float* k = nullptr;
@@ -2359,7 +2730,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         lw.wv.type == core::GgmlType::kQ8_0 &&
         lw.attn_gate.type == core::GgmlType::kQ8_0 &&
         lw.attn_rel.type == core::GgmlType::kQ8_0 &&
-        core::compute::gemm::PrequantizeQ8_1(q_in, d_preq_, n, h, stream_) == 0) {
+        core::compute::gemm::PrequantizeQ8_1(q_in, d_preq_, n, h, stream_) ==
+            0) {
       const core::compute::gemm::NarrowQ80Target targets[5] = {
           {dev_ptr(lw.wq), d_q_, q_dim},
           {dev_ptr(lw.wk), d_k_, kv_dim},
@@ -2380,10 +2752,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         lw.wq.type == core::GgmlType::kQ8_0 &&
         lw.wk.type == core::GgmlType::kQ8_0 &&
         lw.wv.type == core::GgmlType::kQ8_0 &&
-        core::compute::gemm::PrequantizeQ8_1(q_in, d_preq_, n, h, stream_) == 0 &&
+        core::compute::gemm::PrequantizeQ8_1(q_in, d_preq_, n, h, stream_) ==
+            0 &&
         core::compute::gemm::LaunchNarrowQ80QkvDecode(
-            dev_ptr(lw.wq), dev_ptr(lw.wk), dev_ptr(lw.wv), d_preq_, d_q_,
-            d_k_, d_v_, h, q_dim, kv_dim, n,
+            dev_ptr(lw.wq), dev_ptr(lw.wk), dev_ptr(lw.wv), d_preq_, d_q_, d_k_,
+            d_v_, h, q_dim, kv_dim, n,
             core::compute::gemm::NarrowQ80PrequantStrideBlocks(h), stream_)) {
       qin_prequantized = true;
     } else if (!multi_gate_rel_done) {
@@ -2394,17 +2767,14 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       } else {
         project(lw.wk, k, k_raw, kv_dim);
         project(lw.wv, v, v_raw, kv_dim);
-        qin_f16_ready = false; qin_prequantized = false;
+        qin_f16_ready = false;
+        qin_prequantized = false;
       }
     }
-    kernels::StaticSconvForward(
-        k_raw, sconv_k, static_cast<const float*>(lw.attn_k_conv.device), d_k_,
-        n, kv_dim, kInvSqrt5, stream_, reinterpret_cast<float*>(d_x16_), pfx_k,
-        pfx_stride_kv);
-    kernels::StaticSconvForward(
-        v_raw, sconv_v, static_cast<const float*>(lw.attn_v_conv.device), d_v_,
-        n, kv_dim, kInvSqrt5, stream_, reinterpret_cast<float*>(d_x16_), pfx_v,
-        pfx_stride_kv);
+    static_conv(k_raw, lw.attn_k_conv, &Session::sconv_k_, d_k_, kv_dim, pfx_k,
+                pfx_stride_kv);
+    static_conv(v_raw, lw.attn_v_conv, &Session::sconv_v_, d_v_, kv_dim, pfx_v,
+                pfx_stride_kv);
   } else {
     // SWA/global layers only (blk.5/11/17/23): dynamic taps use the
     // precomputed d_conv_delta_ (k) above; v taps are projected here from
@@ -2412,25 +2782,20 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     inkling_gemm_qin(lw.wq, d_q_, q_dim);
     project(lw.wk, k, k_raw, kv_dim);
     project(lw.wv, v, v_raw, kv_dim);
-    qin_f16_ready = false; qin_prequantized = false;
-  DbgDump(layer, "klin", d_k_, n, kv_dim, stream_);
-  DbgDump(layer, "vlin", d_v_, n, kv_dim, stream_);
-  DbgDumpFull(layer, "klin", d_k_, n, kv_dim, stream_);
-  DbgDumpFull(layer, "vlin", d_v_, n, kv_dim, stream_);
-  DbgDumpFullM(layer, "m-klin", d_k_, n, kv_dim, stream_);
-  DbgDumpFullM(layer, "m-vlin", d_v_, n, kv_dim, stream_);
-  kernels::DynamicSconvForward(
-      k_raw, sconv_k, static_cast<const float*>(lw.attn_k_conv.device),
-      d_conv_delta_, d_k_, n, kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_,
-      reinterpret_cast<float*>(d_x16_), pfx_k, pfx_stride_kv);
-  project(lw.attn_v_conv_proj, v, d_conv_delta_, 32);
-  qin_f16_ready = false;
-  qin_prequantized = false;
-  DbgDump(layer, "delta-v", d_conv_delta_, n, 32, stream_);
-  kernels::DynamicSconvForward(
-      v_raw, sconv_v, static_cast<const float*>(lw.attn_v_conv.device),
-      d_conv_delta_, d_v_, n, kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_,
-      reinterpret_cast<float*>(d_x16_), pfx_v, pfx_stride_kv);
+    qin_f16_ready = false;
+    qin_prequantized = false;
+    DbgDump(layer, "klin", d_k_, n, kv_dim, stream_);
+    DbgDump(layer, "vlin", d_v_, n, kv_dim, stream_);
+    DbgDumpFull(layer, "klin", d_k_, n, kv_dim, stream_);
+    DbgDumpFull(layer, "vlin", d_v_, n, kv_dim, stream_);
+    DbgDumpFullM(layer, "m-klin", d_k_, n, kv_dim, stream_);
+    DbgDumpFullM(layer, "m-vlin", d_v_, n, kv_dim, stream_);
+    dynamic_conv(k_raw, lw.attn_k_conv, &Session::sconv_k_, d_k_, pfx_k);
+    project(lw.attn_v_conv_proj, v, d_conv_delta_, 32);
+    qin_f16_ready = false;
+    qin_prequantized = false;
+    DbgDump(layer, "delta-v", d_conv_delta_, n, 32, stream_);
+    dynamic_conv(v_raw, lw.attn_v_conv, &Session::sconv_v_, d_v_, pfx_v);
   }
 
   if (layer == 0) {
@@ -2443,10 +2808,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   DbgDumpFull(layer, "vpre", d_v_, n, kv_dim, stream_);
   DbgDumpFullM(layer, "m-kpre", d_k_, n, kv_dim, stream_);
   DbgDumpFullM(layer, "m-vpre", d_v_, n, kv_dim, stream_);
-  kernels::QScaleClip(d_q_, static_cast<const float*>(lw.attn_q_clip.device),
-                       n, lw.q_heads, cfg.head_dim, kQkClip, stream_);
+  kernels::QScaleClip(d_q_, static_cast<const float*>(lw.attn_q_clip.device), n,
+                      lw.q_heads, cfg.head_dim, kQkClip, stream_);
   kernels::L2Clip(d_k_, n, cfg.num_kv_heads, cfg.head_dim, kQkClip, stream_);
-  kernels::RmsNormNoGamma(d_v_, d_v_, n * cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps, stream_);
+  kernels::RmsNormNoGamma(d_v_, d_v_, n * cfg.num_kv_heads, cfg.head_dim,
+                          cfg.rms_norm_eps, stream_);
   if (layer == 0) {
     ParityDump("dbg-L0-q", d_q_, n, q_dim, stream_);
     ParityDump("dbg-L0-k", d_k_, n, kv_dim, stream_);
@@ -2457,15 +2823,15 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   DbgDump(layer, "v", d_v_, n, kv_dim, stream_);
 
   // StaticSconvForward/DynamicSconvForward above used d_x16_ as scratch.
-  qin_f16_ready = false; qin_prequantized = false;
+  qin_f16_ready = false;
+  qin_prequantized = false;
   bool gate_done = multi_gate_rel_done;
   bool sink_done = false;
   if (!gate_done && n == 1 && lw.attn_rel.type == core::GgmlType::kQ8_0 &&
       lw.attn_sink_proj.type == core::GgmlType::kQ8_0 &&
       lw.attn_gate.type == core::GgmlType::kQ8_0) {
-    if (!qin_prequantized &&
-        core::compute::gemm::PrequantizeQ8_1(q_in, d_preq_, n, h, stream_) ==
-            0) {
+    if (!qin_prequantized && core::compute::gemm::PrequantizeQ8_1(
+                                 q_in, d_preq_, n, h, stream_) == 0) {
       qin_prequantized = true;
     }
     if (qin_prequantized &&
@@ -2482,8 +2848,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       preq_bytes_ >= core::compute::gemm::NarrowQ80PrequantBytes(n, h) &&
       lw.attn_rel.type == core::GgmlType::kQ8_0 &&
       lw.attn_gate.type == core::GgmlType::kQ8_0) {
-    if (!qin_prequantized &&
-        core::compute::gemm::PrequantizeQ8_1(q_in, d_preq_, n, h, stream_) == 0) {
+    if (!qin_prequantized && core::compute::gemm::PrequantizeQ8_1(
+                                 q_in, d_preq_, n, h, stream_) == 0) {
       qin_prequantized = true;
     }
     const core::compute::gemm::NarrowQ80Target targets[2] = {
@@ -2513,12 +2879,16 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     kernels::FillLogScaleTauByPos(d_tau_, d_pos_, cfg.log_scale_floor,
                                   cfg.log_scale_alpha, is_global, stream_);
   } else {
-    kernels::FillLogScaleTau(d_tau_, n, start_pos, cfg.log_scale_floor,
-                             cfg.log_scale_alpha, is_global, stream_);
+    for (const Segment& seg : segs_)
+      kernels::FillLogScaleTau(d_tau_ + seg.row, seg.n, seg.pos,
+                               cfg.log_scale_floor, cfg.log_scale_alpha,
+                               is_global, stream_);
   }
-  kernels::RelClipTau(d_rel_, static_cast<const float*>(lw.attn_rel_clip.device),
+  kernels::RelClipTau(d_rel_,
+                      static_cast<const float*>(lw.attn_rel_clip.device),
                       d_tau_, n, lw.q_heads, kRelClip, stream_);
-  if (layer == 0) ParityDump("dbg-L0-rel", d_rel_, n, lw.q_heads * cfg.rel_dim, stream_);
+  if (layer == 0)
+    ParityDump("dbg-L0-rel", d_rel_, n, lw.q_heads * cfg.rel_dim, stream_);
   DbgDump(layer, "rel", d_rel_, n, lw.q_heads * cfg.rel_dim, stream_);
   if (is_global) {
     // LogScale on Q (transformers v1 applies tau to query and position bias;
@@ -2526,278 +2896,16 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     kernels::ScaleRows(d_q_, d_tau_, n, q_dim, stream_);
   }
 
-  if (!sink_done) inkling_gemm_qin(lw.attn_sink_proj, d_sink_, lw.q_heads);
-  if (layer == 0) ParityDump("dbg-L0-sink", d_sink_, n, lw.q_heads, stream_);
+  if (!sink_done)
+    inkling_gemm_qin(lw.attn_sink_proj, d_sink_, lw.q_heads);
+  if (layer == 0)
+    ParityDump("dbg-L0-sink", d_sink_, n, lw.q_heads, stream_);
   DbgDump(layer, "sink", d_sink_, n, lw.q_heads, stream_);
 
-  // Wide windowed chunks attend over linear rows (last window + chunk) and
-  // commit the newest window back to the ring afterwards.
-  const bool linear = window != 0U && n > kernels::kMaxRingBatch;
-  const std::uint32_t held = linear ? std::min(start_pos, window) : 0U;
-  const std::uint32_t kv_start = linear ? held : start_pos;
-  const std::uint32_t kv_ring = linear ? 0U : window;
-  void* const kv_k = linear ? d_linear_k_ : k_cache_[kv_plane];
-  void* const kv_v = linear ? d_linear_v_ : v_cache_[kv_plane];
-  // Copies rows [pos, pos + rows) between the ring and linear row `at`.
-  const auto kv_move = [&](std::uint32_t pos, std::uint32_t at,
-                           std::uint32_t rows, bool to_ring) -> bool {
-    const std::uint32_t slot = pos % window;
-    const std::uint32_t first = std::min(rows, window - slot);
-    for (int side = 0; side < 2; ++side) {
-      auto* ring = static_cast<std::uint8_t*>(side == 0 ? k_cache_[kv_plane]
-                                                        : v_cache_[kv_plane]);
-      std::uint8_t* flat = side == 0 ? d_linear_k_ : d_linear_v_;
-      const std::size_t stride =
-          side == 0 ? kv_row_stride_k_ : kv_row_stride_v_;
-      for (int part = 0; part < 2; ++part) {
-        const std::uint32_t count = part == 0 ? first : rows - first;
-        if (count == 0U)
-          continue;
-        std::uint8_t* r = ring + (part == 0 ? slot * stride : 0U);
-        std::uint8_t* f = flat + (at + (part == 0 ? 0U : first)) * stride;
-        if (!Check(
-                hipMemcpyAsync(to_ring ? r : f, to_ring ? f : r, count * stride,
-                               hipMemcpyDeviceToDevice, stream_),
-                error_msg, "window kv copy")) {
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-  const auto kv_commit = [&]() -> bool {
-    const std::uint32_t rows = std::min(n, window);
-    return kv_move(start_pos + n - rows, held + n - rows, rows, true);
-  };
-  if (held != 0U && !kv_move(start_pos - held, 0U, held, false))
-    return false;
-
-  if (capture_by_pos_) {
-    if (kv_mode_ != KvMode::kF16) {
-      const kernels::BlockedKvQ8View kview =
-          blocked_kv::MakeBlockedKvView<blocked_kv::KvCodecQ8>(
-              static_cast<std::uint8_t*>(k_cache_[kv_plane]),
-              static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
-      // Value side is Q8 (34B) or K8V4 (18B); the launcher overload follows
-      // the view type, so one body serves both layouts.
-      auto run_blocked_by_pos = [&](auto vtag) {
-        using VCodec = decltype(vtag);
-        const blocked_kv::BlockedKvView<VCodec> vview =
-            blocked_kv::MakeBlockedKvView<VCodec>(
-                static_cast<std::uint8_t*>(v_cache_[kv_plane]),
-                static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
-        kernels::StoreKvQ8ByPos(d_k_, d_v_, kview, vview, d_pos_,
-                                cfg.num_kv_heads, cfg.head_dim, stream_,
-                                window);
-        {
-          const InklingDecodeAux aux{
-              d_rel_, static_cast<const float*>(lw.attn_rel_bias.device),
-              cfg.rel_extent,
-              std::is_same_v<VCodec, ::mbufo::core::compute::blocked_kv::KvCodecQ4>
-                  ? 5
-                  : 4,
-              &kview, &vview};
-          (void)DecodeKernel().Decode(
-              {d_q_, nullptr, nullptr, d_sink_, d_attn_out_, 1, 0, 0,
-               lw.q_heads, cfg.num_kv_heads, cfg.head_dim, window, kAttnScale,
-               stream_, d_attn_splitk_, 0, &aux, 0, 0, d_pos_, 0});
-        }
-      };
-      if (kv_mode_ == KvMode::kK8V4) {
-        run_blocked_by_pos(blocked_kv::KvCodecQ4{});
-      } else {
-        run_blocked_by_pos(blocked_kv::KvCodecQ8{});
-      }
-    } else {
-      kernels::StoreKvF16ByPos(
-          d_k_, d_v_, static_cast<__half*>(k_cache_[kv_plane]),
-          static_cast<__half*>(v_cache_[kv_plane]), d_pos_, cfg.num_kv_heads,
-          cfg.head_dim, stream_, window);
-      {
-        const InklingDecodeAux aux{
-            d_rel_, static_cast<const float*>(lw.attn_rel_bias.device),
-            cfg.rel_extent, 1, nullptr, nullptr};
-        (void)DecodeKernel().Decode(
-            {d_q_, static_cast<const __half*>(k_cache_[kv_plane]),
-             static_cast<const __half*>(v_cache_[kv_plane]), d_sink_,
-             d_attn_out_, 1, 0, 0, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
-             window, kAttnScale, stream_, d_attn_splitk_, 0, &aux, 0, 0,
-             d_pos_, 0});
-      }
-    }
-  } else if (kv_mode_ != KvMode::kF16) {
-    const kernels::BlockedKvQ8View kview =
-        blocked_kv::MakeBlockedKvView<blocked_kv::KvCodecQ8>(
-            static_cast<std::uint8_t*>(kv_k),
-            static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
-    // Shared blocked-Q8 store: QuantizeKvRows writes dense [pos, pos+n)
-    // rows, so a ring-straddling chunk goes out as up to two segment
-    // launches against slot scalars in d_store_pos_.
-    {
-      namespace blocked_kv = ::mbufo::core::compute::blocked_kv;
-      const std::uint32_t kv_dim_u32 = static_cast<std::uint32_t>(kv_dim);
-      const std::uint32_t hd = cfg.head_dim;
-      auto store_q8 = [&](const float* src, void* dst) -> bool {
-        if (kv_ring == 0U) {
-          if (!Check(
-                  hipMemcpyAsync(d_store_pos_, &kv_start, sizeof(std::uint32_t),
-                                 hipMemcpyHostToDevice, stream_),
-                  error_msg, "q8 store pos")) {
-            return false;
-          }
-          blocked_kv::QuantizeKvRows(
-              src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
-              cfg.num_kv_heads, hd, n, blocked_kv::KvCodec::kQ8, blocked_kv::KvCodecQ8::kRange, blocked_kv::KvCodecQ8::kBlockBytes,
-              d_store_pos_, stream_);
-          return true;
-        }
-        const std::uint32_t slot0 = kv_start % kv_ring;
-        const std::uint32_t first = std::min<std::uint32_t>(n, kv_ring - slot0);
-        if (!Check(hipMemcpyAsync(d_store_pos_, &slot0, sizeof(std::uint32_t),
-                                  hipMemcpyHostToDevice, stream_),
-                   error_msg, "q8 store slot")) {
-          return false;
-        }
-        blocked_kv::QuantizeKvRows(src, kv_dim_u32, hd,
-                                   static_cast<std::uint8_t*>(dst), kv_dim_u32,
-                                   cfg.num_kv_heads, hd, first,
-                                   blocked_kv::KvCodec::kQ8, blocked_kv::KvCodecQ8::kRange, blocked_kv::KvCodecQ8::kBlockBytes,
-                                   d_store_pos_, stream_);
-        const std::uint32_t rest = n - first;
-        if (rest > 0U) {
-          const std::uint32_t zero = 0U;
-          if (!Check(hipMemcpyAsync(d_store_pos_, &zero, sizeof(std::uint32_t),
-                                    hipMemcpyHostToDevice, stream_),
-                     error_msg, "q8 store slot wrap")) {
-            return false;
-          }
-          blocked_kv::QuantizeKvRows(
-              src + static_cast<std::size_t>(first) * kv_dim, kv_dim_u32, hd,
-              static_cast<std::uint8_t*>(dst), kv_dim_u32, cfg.num_kv_heads,
-              hd, rest, blocked_kv::KvCodec::kQ8, blocked_kv::KvCodecQ8::kRange, blocked_kv::KvCodecQ8::kBlockBytes, d_store_pos_,
-              stream_);
-        }
-        return true;
-      };
-      // K8V4 value side: same ring-straddle split, but rows are 18B
-      // packed-nibble blocks (shared QuantizeKvRows packs them).
-      auto store_v4 = [&](const float* src, void* dst) -> bool {
-        if (kv_ring == 0U) {
-          if (!Check(
-                  hipMemcpyAsync(d_store_pos_, &kv_start, sizeof(std::uint32_t),
-                                 hipMemcpyHostToDevice, stream_),
-                  error_msg, "v4 store pos")) {
-            return false;
-          }
-          blocked_kv::QuantizeKvRows(
-              src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
-              cfg.num_kv_heads, hd, n, blocked_kv::KvCodec::kQ8,
-              blocked_kv::KvCodecQ4::kRange,
-              blocked_kv::KvCodecQ4::kBlockBytes, d_store_pos_, stream_);
-          return true;
-        }
-        const std::uint32_t slot0 = kv_start % kv_ring;
-        const std::uint32_t first = std::min<std::uint32_t>(n, kv_ring - slot0);
-        if (!Check(hipMemcpyAsync(d_store_pos_, &slot0, sizeof(std::uint32_t),
-                                  hipMemcpyHostToDevice, stream_),
-                   error_msg, "v4 store slot")) {
-          return false;
-        }
-        blocked_kv::QuantizeKvRows(
-            src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
-            cfg.num_kv_heads, hd, first, blocked_kv::KvCodec::kQ8,
-            blocked_kv::KvCodecQ4::kRange,
-            blocked_kv::KvCodecQ4::kBlockBytes, d_store_pos_, stream_);
-        const std::uint32_t rest = n - first;
-        if (rest > 0U) {
-          const std::uint32_t zero = 0U;
-          if (!Check(hipMemcpyAsync(d_store_pos_, &zero, sizeof(std::uint32_t),
-                                    hipMemcpyHostToDevice, stream_),
-                     error_msg, "v4 store slot wrap")) {
-            return false;
-          }
-          blocked_kv::QuantizeKvRows(
-              src + static_cast<std::size_t>(first) * kv_dim, kv_dim_u32, hd,
-              static_cast<std::uint8_t*>(dst), kv_dim_u32, cfg.num_kv_heads,
-              hd, rest, blocked_kv::KvCodec::kQ8,
-              blocked_kv::KvCodecQ4::kRange,
-              blocked_kv::KvCodecQ4::kBlockBytes, d_store_pos_, stream_);
-        }
-        return true;
-      };
-      if (!store_q8(d_k_, kv_k))
-        return false;
-      if (kv_mode_ == KvMode::kK8V4) {
-        if (!store_v4(d_v_, kv_v))
-          return false;
-      } else if (!store_q8(d_v_, kv_v)) {
-        return false;
-      }
-    }
-  g_prof.res_qkv_ms += ProfTick(stream_, &prof_lt);
-  auto run_blocked_attn = [&](auto vtag) {
-    using VCodec = decltype(vtag);
-    const blocked_kv::BlockedKvView<VCodec> vview =
-        blocked_kv::MakeBlockedKvView<VCodec>(
-            static_cast<std::uint8_t*>(kv_v),
-            static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
-    if (n == 1) {
-      {
-        const InklingDecodeAux aux{
-            d_rel_, static_cast<const float*>(lw.attn_rel_bias.device),
-            cfg.rel_extent,
-            std::is_same_v<VCodec, ::mbufo::core::compute::blocked_kv::KvCodecQ4>
-                ? 3
-                : 2,
-            &kview, &vview};
-        (void)DecodeKernel().Decode(
-            {d_q_, nullptr, nullptr, d_sink_, d_attn_out_, 1, start_pos,
-             start_pos + 1, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
-             window, kAttnScale, stream_, d_attn_splitk_, 0, &aux});
-      }
-    } else {
-      kernels::AttentionPrefillQ8(
-          d_q_, kview, vview, d_sink_, d_rel_,
-          static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_, n,
-          kv_start, window, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
-          cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
-    }
-  };
-  if (kv_mode_ == KvMode::kK8V4) {
-    run_blocked_attn(blocked_kv::KvCodecQ4{});
-  } else {
-    run_blocked_attn(blocked_kv::KvCodecQ8{});
+  for (const Segment& seg : segs_) {
+    if (!AttendSegment(seg, lw, kv_plane, window, prof_lt, error_msg))
+      return false;
   }
-  } else {
-    kernels::StoreKvF16(d_k_, d_v_, static_cast<__half*>(kv_k),
-                        static_cast<__half*>(kv_v), n, kv_start,
-                        cfg.num_kv_heads, cfg.head_dim, stream_, kv_ring);
-    g_prof.res_qkv_ms += ProfTick(stream_, &prof_lt);
-    if (n == 1) {
-      {
-        const InklingDecodeAux aux{
-            d_rel_,         static_cast<const float*>(lw.attn_rel_bias.device),
-            cfg.rel_extent, 0,
-            nullptr,        nullptr};
-        (void)DecodeKernel().Decode({d_q_, static_cast<const __half*>(kv_k),
-                                     static_cast<const __half*>(kv_v), d_sink_,
-                                     d_attn_out_, 1, start_pos, start_pos + n,
-                                     lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
-                                     window, kAttnScale, stream_,
-                                     d_attn_splitk_, 0, &aux});
-      }
-    } else {
-      kernels::AttentionPrefill(
-          d_q_, static_cast<const __half*>(kv_k),
-          static_cast<const __half*>(kv_v), d_sink_, d_rel_,
-          static_cast<const float*>(lw.attn_rel_bias.device), d_attn_out_, n,
-          kv_start, kv_start + n, window, lw.q_heads, cfg.num_kv_heads,
-          cfg.head_dim, cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
-    }
-  }
-
-  if (linear && !kv_commit())
-    return false;
 
   if (layer == 0) ParityDump("dbg-L0-attn", d_attn_out_, n, q_dim, stream_);
   DbgDump(layer, "attn", d_attn_out_, n, q_dim, stream_);
@@ -2828,17 +2936,12 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   if (wide) {
     // The post-conv writes the residual stream directly; a block boundary
     // replaces the layer input (already in the snapshot bank).
-    kernels::StaticSconvForward(
-        d_proj_out_, sconv_pa,
-        static_cast<const float*>(lw.attn_post_conv.device), hidden, n,
-        static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr, pfx_pa,
-        pfx_stride_h, !is_boundary);
+    residual_conv(d_proj_out_, lw.attn_post_conv, &Session::sconv_pa_, pfx_pa,
+                  !is_boundary);
   } else {
-    kernels::StaticSconvForward(
-        d_proj_out_, sconv_pa,
-        static_cast<const float*>(lw.attn_post_conv.device), d_proj_out_, n,
-        static_cast<std::uint32_t>(h), kInvSqrt5, stream_,
-        reinterpret_cast<float*>(d_x16_), pfx_pa, pfx_stride_h);
+    static_conv(d_proj_out_, lw.attn_post_conv, &Session::sconv_pa_,
+                d_proj_out_, static_cast<std::uint32_t>(h), pfx_pa,
+                pfx_stride_h);
     DbgDumpFullM(layer, "m-postattn", d_proj_out_, n,
                  static_cast<std::uint32_t>(h), stream_);
     if (is_boundary) {
@@ -2907,17 +3010,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   DbgDump(layer, "moe-raw", d_moe_out_, n, h, stream_);
   DbgDumpFullM(layer, "m-moeraw", d_moe_out_, n, h, stream_);
   if (wide) {
-    kernels::StaticSconvForward(
-        d_moe_out_, sconv_pm,
-        static_cast<const float*>(lw.ffn_post_conv.device), hidden, n,
-        static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr, pfx_pm,
-        pfx_stride_h, true);
+    residual_conv(d_moe_out_, lw.ffn_post_conv, &Session::sconv_pm_, pfx_pm,
+                  true);
   } else {
-    kernels::StaticSconvForward(
-        d_moe_out_, sconv_pm,
-        static_cast<const float*>(lw.ffn_post_conv.device), d_moe_out_, n,
-        static_cast<std::uint32_t>(h), kInvSqrt5, stream_,
-        reinterpret_cast<float*>(d_x16_), pfx_pm, pfx_stride_h);
+    static_conv(d_moe_out_, lw.ffn_post_conv, &Session::sconv_pm_, d_moe_out_,
+                static_cast<std::uint32_t>(h), pfx_pm, pfx_stride_h);
     DbgDump(layer, "postmoe", d_moe_out_, n, h, stream_);
     DbgDumpFullM(layer, "m-postmoe", d_moe_out_, n, h, stream_);
     kernels::AddResidual(hidden, d_moe_out_, static_cast<std::size_t>(n) * h,
@@ -2939,6 +3036,8 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
   const std::size_t h = cfg.hidden_size;
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   if (n == 0) return true;
+  if (!joint_)
+    segs_.assign(1, Segment{this, 0, n, start_pos});
   if (InklingDebugEnabled()) {
     fprintf(stderr, "[inkling-dbg] tokens: n=%u vocab=%u h=%zu type=%d rows=%llu cols=%llu",
             n, cfg.vocab_size, h, static_cast<int>(w.token_embd.type),
@@ -2960,8 +3059,8 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
     return false;
   }
   const bool can_graph =
-      (n == 1 && !all_logits && !InklingDebugEnabled() && !ParityEnabled() &&
-       !ProfileEnabled());
+      (n == 1 && !joint_ && !all_logits && !InklingDebugEnabled() &&
+       !ParityEnabled() && !ProfileEnabled());
   auto prof_lmt = std::chrono::steady_clock::now();
   auto run_forward_body = [&]() -> bool {
   if (!core::compute::gemm::EmbedGather(
@@ -2974,18 +3073,22 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                         static_cast<const float*>(w.token_embd_norm.device),
                         d_hidden_, n, static_cast<std::uint32_t>(h),
                         cfg.rms_norm_eps, stream_);
-  if (!image_injections_.empty()) {
-    const std::uint32_t chunk_end = start_pos + n;
+  for (const Segment& seg : segs_) {
+    if (seg.session != this)
+      continue;
+    const std::uint32_t seg_end = seg.pos + seg.n;
     for (const auto& img : image_injections_) {
       const std::uint32_t img_len =
           static_cast<std::uint32_t>(img.embeds.size() / h);
       const std::uint32_t img_end = img.offset + img_len;
-      const std::uint32_t ov_start = std::max(start_pos, img.offset);
-      const std::uint32_t ov_end = std::min(chunk_end, img_end);
+      const std::uint32_t ov_start = std::max(seg.pos, img.offset);
+      const std::uint32_t ov_end = std::min(seg_end, img_end);
       if (ov_start < ov_end) {
         const std::uint32_t cnt = ov_end - ov_start;
         if (!Check(hipMemcpyAsync(
-                       d_hidden_ + static_cast<std::size_t>(ov_start - start_pos) * h,
+                       d_hidden_ + static_cast<std::size_t>(seg.row + ov_start -
+                                                            seg.pos) *
+                                       h,
                        img.embeds.data() +
                            static_cast<std::size_t>(ov_start - img.offset) * h,
                        static_cast<std::size_t>(cnt) * h * sizeof(float),
@@ -3197,6 +3300,8 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                         static_cast<const float*>(w.output_norm.device),
                         d_hidden_, n, static_cast<std::uint32_t>(h),
                         cfg.rms_norm_eps, stream_);
+  if (joint_)
+    return JointLogits(error_msg);
   if (all_logits && d_all_logits_ != nullptr &&
       n <= DsparkModel::kBlockSize) {
     InklingGemm(w.output, d_hidden_, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_,
@@ -3264,6 +3369,8 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
   } else {
     if (!run_forward_body()) return false;
   }
+  if (joint_)
+    return FinishJoint(error_msg);
 
   if (dspark_ != nullptr) {
     const std::array<const float*, DsparkModel::kNumTargetLayers> th = {
@@ -3565,6 +3672,108 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
                  static_cast<std::uint32_t>(history_.size() - 1), error_msg);
 }
 
+bool Session::JointLogits(std::string* error_msg) {
+  const auto& cfg = model_->weights_->config;
+  const auto& w = *model_->weights_;
+  const std::size_t h = cfg.hidden_size;
+  const auto count = static_cast<std::uint32_t>(segs_.size());
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const std::size_t last = segs_[i].row + segs_[i].n - 1U;
+    if (!Check(hipMemcpyAsync(d_normed_ + static_cast<std::size_t>(i) * h,
+                              d_hidden_ + last * h, h * sizeof(float),
+                              hipMemcpyDeviceToDevice, stream_),
+               error_msg, "gather last rows")) {
+      return false;
+    }
+  }
+  // The narrow GEMM covers up to 8 rows.
+  for (std::uint32_t at = 0; at < count; at += 8U) {
+    InklingGemm(w.output, d_normed_ + static_cast<std::size_t>(at) * h, d_x16_,
+                d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
+                d_all_logits_ + static_cast<std::size_t>(at) * vocab_rows_,
+                std::min(8U, count - at), vocab_rows_,
+                static_cast<std::uint32_t>(h), stream_);
+  }
+  core::compute::gemm::SoftCap(d_all_logits_, cfg.final_logit_softcap,
+                               static_cast<std::size_t>(count) * vocab_rows_,
+                               stream_);
+  return true;
+}
+
+bool Session::FinishJoint(std::string* error_msg) {
+  const std::size_t h = model_->weights_->config.hidden_size;
+  const std::size_t bytes =
+      static_cast<std::size_t>(vocab_rows_) * sizeof(float);
+  WaitStream(stream_);
+  for (std::size_t i = 0; i < segs_.size(); ++i) {
+    Session& s = *segs_[i].session;
+    const float* row = d_all_logits_ + i * vocab_rows_;
+    if (!Check(hipMemcpyAsync(s.d_logits_, row, bytes, hipMemcpyDeviceToDevice,
+                              stream_),
+               error_msg, "joint logits") ||
+        !Check(hipMemcpyAsync(s.host_logits_.data(), row, bytes,
+                              hipMemcpyDeviceToHost, stream_),
+               error_msg, "joint host logits")) {
+      return false;
+    }
+  }
+  if (!Check(hipStreamSynchronize(stream_), error_msg, "sync joint forward"))
+    return false;
+  // Every session keeps its draft context current, so drafting resumes as soon
+  // as it decodes alone again. One stream at a time: core kernels share
+  // process-wide scratch.
+  for (const Segment& seg : segs_) {
+    Session& s = *seg.session;
+    if (s.dspark_ == nullptr)
+      continue;
+    const std::size_t at = static_cast<std::size_t>(seg.row) * h;
+    const std::array<const float*, DsparkModel::kNumTargetLayers> th = {
+        d_dspark_h5_ + at, d_dspark_h23_ + at, d_dspark_h41_ + at,
+        d_hidden_ + at};
+    if (!s.dspark_->CaptureContext(th, seg.pos, seg.n, error_msg) ||
+        !Check(hipStreamSynchronize(s.stream_), error_msg,
+               "sync joint draft context")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool Session::AdvanceJoint(std::span<Session* const> lanes,
+                           std::span<const std::int32_t> tokens, Session* chunk,
+                           std::span<const std::int32_t> chunk_tokens,
+                           std::string* error_msg) {
+  Session& lead = chunk != nullptr ? *chunk : *lanes.front();
+  // Frontier copies and conv rollbacks may still be queued on a lane's stream.
+  for (Session* lane : lanes) {
+    if (!Check(hipStreamSynchronize(lane->stream_), error_msg, "sync lane"))
+      return false;
+  }
+  std::vector<std::int32_t> rows(tokens.begin(), tokens.end());
+  lead.segs_.clear();
+  for (std::uint32_t i = 0; i < lanes.size(); ++i)
+    lead.segs_.push_back({lanes[i], i, 1U, lanes[i]->Length()});
+  if (chunk != nullptr) {
+    if (chunk->history_.empty())
+      chunk->ResetStreamState();
+    lead.segs_.push_back({chunk, static_cast<std::uint32_t>(lanes.size()),
+                          static_cast<std::uint32_t>(chunk_tokens.size()),
+                          chunk->Length()});
+    rows.insert(rows.end(), chunk_tokens.begin(), chunk_tokens.end());
+  }
+  lead.joint_ = true;
+  const bool ok = lead.ForwardChunk(rows, 0, error_msg);
+  lead.joint_ = false;
+  if (!ok)
+    return false;
+  for (std::size_t i = 0; i < lanes.size(); ++i)
+    lanes[i]->history_.push_back(tokens[i]);
+  if (chunk != nullptr)
+    chunk->history_.insert(chunk->history_.end(), chunk_tokens.begin(),
+                           chunk_tokens.end());
+  return true;
+}
+
 bool Session::AdvanceBatchWithChunk(
     std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
     Session* chunk, std::span<const std::int32_t> prefix,
@@ -3577,8 +3786,10 @@ bool Session::AdvanceBatchWithChunk(
   if (refused != nullptr) *refused = false;
   if (lanes.size() != tokens.size()) return refuse("lane/token count mismatch");
   if (lanes.empty() && chunk == nullptr) return refuse("nothing to run");
+  if (lanes.size() >= kMaxSegments)
+    return refuse("too many lanes");
   if (InklingDebugEnabled() || ParityEnabled() || ProfileEnabled()) {
-    return refuse("debug/parity/profile mode runs the eager path");
+    return refuse("debug/parity/profile mode runs one session at a time");
   }
   for (std::size_t i = 0; i < lanes.size(); ++i) {
     Session* lane = lanes[i];
@@ -3586,7 +3797,6 @@ bool Session::AdvanceBatchWithChunk(
     for (std::size_t j = 0; j < i; ++j) {
       if (lanes[j] == lane) return refuse("duplicate lane");
     }
-    if (lane->dspark_ != nullptr) return refuse("speculative session");
     if (lane->history_.empty()) return refuse("lane has no prefix");
     if (lane->history_.size() + 1 > lane->model_->MaxContext()) {
       return refuse("lane context full");
@@ -3595,51 +3805,31 @@ bool Session::AdvanceBatchWithChunk(
   if (chunk != nullptr) {
     if (prefix.empty()) return refuse("empty chunk prefix");
     if (prefix.size() > chunk->model_->MaxContext()) return refuse("chunk exceeds context");
-  }
-  // Lanes without a captured decode graph take their (capturing) first
-  // Evaluate now, alone, before anything is enqueued on the shared stream.
-  std::vector<bool> warmed(lanes.size(), false);
-  for (std::size_t i = 0; i < lanes.size(); ++i) {
-    if (lanes[i]->decode_graph_exec_ == nullptr) {
-      warmed[i] = true;
-      if (!lanes[i]->Evaluate(tokens[i], error_msg)) return false;
+    // A chunk that extends its session's history joins the lanes' pass. Images
+    // and rewinds go through Sync.
+    const std::size_t held = chunk->history_.size();
+    if (!lanes.empty() && chunk->image_injections_.empty() &&
+        !chunk->images_in_history_ && prefix.size() > held &&
+        prefix.size() - held + lanes.size() <= kChunk &&
+        std::equal(chunk->history_.begin(), chunk->history_.end(),
+                   prefix.begin())) {
+      chunk->frontier_active_ = false;
+      chunk->rewound_ = false;
+      return AdvanceJoint(lanes, tokens, chunk, prefix.subspan(held),
+                          error_msg);
     }
   }
-  hipStream_t stream = chunk != nullptr ? chunk->stream_
-                                        : (lanes.empty() ? nullptr : lanes[0]->stream_);
-  std::vector<std::uint32_t> positions(lanes.size());
-  for (std::size_t i = 0; i < lanes.size(); ++i) {
-    Session* lane = lanes[i];
-    if (warmed[i]) continue;  // advanced above
-    lane->history_.push_back(tokens[i]);
-    positions[i] = static_cast<std::uint32_t>(lane->history_.size() - 1);
-    lane->sconv_slot_ = 0;
-    if (!Check(hipMemcpyAsync(lane->d_tokens_, &tokens[i], sizeof(std::int32_t),
-                              hipMemcpyHostToDevice, stream),
-               error_msg, "batch copy token") ||
-        !Check(hipMemcpyAsync(lane->d_pos_, &positions[i], sizeof(std::uint32_t),
-                              hipMemcpyHostToDevice, stream),
-               error_msg, "batch copy pos") ||
-        !Check(hipGraphLaunch(lane->decode_graph_exec_, stream), error_msg,
-               "batch launch decode graph") ||
-        !Check(hipMemcpyAsync(lane->host_logits_.data(), lane->d_logits_,
-                              static_cast<std::size_t>(lane->vocab_rows_) * sizeof(float),
-                              hipMemcpyDeviceToHost, stream),
-               error_msg, "batch copy logits")) {
-      (void)hipStreamSynchronize(stream);
+  // Up to 8 rows take the narrow kernels.
+  for (std::size_t at = 0; at < lanes.size(); at += 8) {
+    const std::size_t count = std::min<std::size_t>(8, lanes.size() - at);
+    const bool ok = count == 1 ? lanes[at]->Evaluate(tokens[at], error_msg)
+                               : AdvanceJoint(lanes.subspan(at, count),
+                                              tokens.subspan(at, count),
+                                              nullptr, {}, error_msg);
+    if (!ok)
       return false;
-    }
   }
-  bool ok = true;
-  if (chunk != nullptr) {
-    // Unchanged Sync: it restarts at position 0 when the prompt is not the
-    // retained history, exactly as the unmixed Prefill does.
-    ok = chunk->Sync(prefix, error_msg);
-  }
-  if (stream != nullptr && !Check(hipStreamSynchronize(stream), error_msg, "batch sync")) {
-    ok = false;
-  }
-  return ok;
+  return chunk == nullptr || chunk->Sync(prefix, error_msg);
 }
 
 std::span<const float> Session::Logits() const noexcept {

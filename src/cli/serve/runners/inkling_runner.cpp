@@ -378,21 +378,28 @@ public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): DecodeBatch is serial; AdvanceBatch
-  // and the merged plain-advance + prefill chunk are native when the runner has
-  // no DSpark draft. Native means one in-order engine pass on one stream with
-  // one host sync: every lane relaunches its own captured decode graph
-  // (unchanged arithmetic) and the chunk runs its unchanged Sync (which still
-  // restarts at position 0 on a non-extension prompt, exactly like the unmixed
-  // Prefill). No weight sharing and no concurrency (core scratch is
-  // process-wide, single-stream). With a DSpark draft the session captures
-  // draft context per forward, so those runners keep the serial fallbacks.
-  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
+  // Batch contract (see TextModelRunner): several requests share one forward
+  // pass, with or without another request's prefill chunk. A request that
+  // decodes alone drafts; two or more decode plainly, since a shared pass
+  // yields more than drafting each stream in turn.
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const override {
+    if (decodes.size() < 2 || decodes.size() > kMaxBatchLanes)
+      return SerialDecodeBatch(decodes);
+    std::vector<TextRunnerAdvance> advances;
+    std::vector<std::exception_ptr> failures(decodes.size());
+    auto steps = SelectBatch(decodes, failures, advances);
+    if (!advances.empty())
+      AdvanceBatch(advances);
+    SettleBatch(steps, failures, advances.size());
+    return steps;
+  }
+
   static constexpr std::size_t kMaxBatchLanes = 16;
 
   void AdvanceBatch(
       std::span<const TextRunnerAdvance> advances) const override {
-    if (use_dspark() || advances.size() < 2 || advances.size() > kMaxBatchLanes)
+    if (advances.size() < 2 || advances.size() > kMaxBatchLanes)
       return SerialAdvanceBatch(advances);
     std::vector<InklingSession*> lanes;
     std::vector<std::int32_t> tokens;
@@ -433,7 +440,7 @@ public:
       std::size_t offset, std::size_t max_input_tokens,
       TextPrefillStep& chunk_step) const override {
     auto& chunk = dynamic_cast<InklingTextRunnerState&>(prefill_state);
-    if (use_dspark() || advances.empty() || advances.size() > kMaxBatchLanes ||
+    if (advances.empty() || advances.size() > kMaxBatchLanes ||
         offset != chunk.position() || offset >= prompt.size() ||
         max_input_tokens == 0)
       throw MixedBatchRefused("inkling mixed batch preconditions unmet");
@@ -494,12 +501,39 @@ public:
     return true;
   }
 
-  // No multi-token merged verify pass for Inkling: explicit refusal.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&,
-      std::span<const TextRunnerToken>, std::size_t, std::size_t,
-      TextPrefillStep&) const override {
-    RefuseMixedBatch("inkling has no merged multi-token decode");
+      std::span<const TextRunnerDecode> decodes, TextRunnerState& prefill_state,
+      std::span<const TextRunnerToken> prompt, std::size_t offset,
+      std::size_t max_input_tokens,
+      TextPrefillStep& chunk_step) const override {
+    auto& chunk = dynamic_cast<InklingTextRunnerState&>(prefill_state);
+    if (decodes.empty() || decodes.size() > kMaxBatchLanes ||
+        offset != chunk.position() || offset >= prompt.size() ||
+        max_input_tokens == 0 ||
+        offset + std::min(max_input_tokens, prompt.size() - offset) >
+            max_context_)
+      throw MixedBatchRefused("inkling mixed batch preconditions unmet");
+    std::vector<TextRunnerAdvance> advances;
+    std::vector<std::exception_ptr> failures(decodes.size());
+    auto steps = SelectBatch(decodes, failures, advances);
+    bool merged = false;
+    if (!advances.empty()) {
+      std::vector<std::exception_ptr> merged_failures(advances.size());
+      try {
+        merged = AdvanceBatchWithPrefillChunk(advances, merged_failures,
+                                              prefill_state, prompt, offset,
+                                              max_input_tokens, chunk_step);
+        if (!merged)
+          std::rethrow_exception(merged_failures.front());
+      } catch (const MixedBatchRefused&) {
+        // The tokens are drawn already: finish them without the chunk.
+        SerialAdvanceBatch(advances);
+      }
+    }
+    if (!merged)
+      chunk_step = Prefill(prefill_state, prompt, offset, max_input_tokens);
+    SettleBatch(steps, failures, advances.size() + (merged ? 1 : 0));
+    return steps;
   }
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
@@ -550,10 +584,11 @@ public:
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = use_dspark(),
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0,
+                .batched_multi_token_decode = use_dspark(),
+                .batched_multi_token_decode_max_width =
+                    use_dspark() ? kMaxBatchLanes : 0,
                 .prefix_reuse = true,
-                .mixed_prefill_decode = !use_dspark(),
+                .mixed_prefill_decode = true,
             },
         .persistence = std::nullopt,
     };
@@ -576,11 +611,9 @@ public:
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
     std::vector<TextExecutionPlan> plans{
         {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
-    if (!use_dspark()) {
-      for (std::size_t width = 2; width <= 8; ++width) {
-        plans.push_back(
-            {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
-      }
+    for (std::size_t width = 2; width <= 8; ++width) {
+      plans.push_back(
+          {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
     }
     return plans;
   }
@@ -1050,6 +1083,47 @@ public:
   }
 
 private:
+  // Draws the next token of every lane and lists the lanes that go on.
+  [[nodiscard]] std::vector<TextDecodeStep> SelectBatch(
+      std::span<const TextRunnerDecode> decodes,
+      std::span<std::exception_ptr> failures,
+      std::vector<TextRunnerAdvance>& advances) const {
+    std::vector<TextDecodeStep> steps(decodes.size());
+    advances.reserve(decodes.size());
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      try {
+        auto selection =
+            SelectNext(decodes[i].state.get(), decodes[i].sampler.get());
+        if (selection.stop) {
+          steps[i].stop = true;
+          steps[i].terminal_logprobs = std::move(selection.logprobs);
+          continue;
+        }
+        advances.push_back({.state = decodes[i].state,
+                            .token = selection.token,
+                            .failure = &failures[i]});
+        steps[i].selections.push_back(std::move(selection));
+      } catch (...) {
+        failures[i] = std::current_exception();
+      }
+    }
+    return steps;
+  }
+  static void SettleBatch(std::span<TextDecodeStep> steps,
+                          std::span<const std::exception_ptr> failures,
+                          std::size_t width) {
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      if (failures[i]) {
+        steps[i] = {};
+        steps[i].failure = failures[i];
+      } else {
+        steps[i].execution_plan = {
+            .kind = width > 1 ? TextExecutionPlanKind::kBatched
+                              : TextExecutionPlanKind::kSerial,
+            .physical_width = std::max<std::size_t>(width, 1)};
+      }
+    }
+  }
   std::int32_t tok_end_message_{-1};
   std::int32_t tok_message_model_{-1};
   std::int32_t tok_content_text_{-1};
