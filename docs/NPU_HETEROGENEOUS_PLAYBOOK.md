@@ -30,6 +30,10 @@
 - **跨請求合批**：`NpuBatchJob`／`NpuTextBatchModel::Submit`，等待中的請求併成一批；送出工作時不可握鎖，否則請求永遠碰不到面。
 - **試過、不採用**：兩批交錯（一批用 NPU 時另一批算 CPU 注意力）。bge-m3 與 Qwen3-Embedding 的吞吐量只有 0.91–1.08 倍，兩邊搶的是同一條記憶體頻寬。
 
+- **試過、不採用**：矩陣不滿 256 列的零頭交給 CPU（直接讀 NPU 的 Q8 權重，和 NPU 同步算）。1056 列快 5%，1088 列反而慢 10–15%：NPU 滿載時 CPU 同樣的工作會慢一倍以上。
+- **試過、不採用**：DiT 的 Q、K、V 合併成一次矩陣乘法。圖片逐位元相同，但整體只快約 3%，而且每個使用者都要重轉權重快取。
+- **DiT 的現況（Z-Image 512×512）**：約 75% 時間是 NPU 矩陣，15% 是 NPU 注意力。256 列的核心每塊約 79 µs，其中約 67 µs 是純運算；換算記憶體流量約 17 GB/s，瓶頸是 NPU 算力，不是帶寬。
+
 ### 招式 2：`HostLmHeadQ4`（`G=64`, BF16 scale, AVX-512 VNNI `dpbusd`）
 - **位置**：`src/core/compute/npu/npu_host_lm_head.hpp`（以 `MBUFO_NPU_Q4_HEAD=1` 啟用）
 - **原理**：將每組 64 權重打包成 32 bytes（低 nibble = `w[0..31]+8`，高 nibble = `w[32..63]+8`），以 `_mm256_srli_epi16` + `_mm512_inserti64x4` 一拍展開為 64 個 u8，搭配 int8 啟動值直接跑 `_mm512_dpbusd_epi32`，以 `xsum8[g] * scale[g]` 消除 zero-point。
