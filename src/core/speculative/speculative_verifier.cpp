@@ -1522,6 +1522,39 @@ std::vector<tokenization::TokenId> SpeculativeVerifier::Generate(
   return output_tokens;
 }
 
+void SpeculativeVerifier::BeginPrompt(std::uint32_t position) {
+  if (position == 0) {
+    Reset();
+    target_executor_->Reset();
+  }
+  const bool capture =
+      draft_backend_ != nullptr && draft_backend_->RequiresTargetHiddenStates();
+  target_executor_->SetPromptHiddenCapture(
+      capture, capture ? draft_backend_->TargetHiddenLayerIds()
+                       : std::span<const std::uint32_t>{});
+}
+
+void SpeculativeVerifier::FinishPrompt(
+    std::span<const tokenization::TokenId> tokens, std::uint32_t position,
+    tokenization::TokenId next) {
+  if (draft_backend_ == nullptr ||
+      !draft_backend_->RequiresTargetHiddenStates())
+    return;
+  const auto hidden = target_executor_->GetPromptHiddenStates();
+  if (hidden.empty() || hidden.size() % tokens.size() != 0)
+    throw std::runtime_error(
+        "target executor did not capture complete prompt hidden states");
+  const DraftTargetContext context{
+      .prompt_tokens = tokens,
+      .prompt_hidden_states = hidden,
+      .hidden_size = hidden.size() / tokens.size(),
+      .first_token = next,
+  };
+  if (position == 0 ? !draft_backend_->PrimeTargetContext(context)
+                    : !draft_backend_->AppendTargetContext(context, position))
+    throw std::runtime_error("draft backend failed to read the target prompt");
+}
+
 tokenization::TokenId SpeculativeVerifier::ExtendPrompt(
     std::span<const tokenization::TokenId> tokens, std::uint32_t position,
     bool compute_logits) {
@@ -1529,25 +1562,10 @@ tokenization::TokenId SpeculativeVerifier::ExtendPrompt(
     throw std::invalid_argument(
         "prompt extension needs a nonempty retained prefix");
   }
-  const bool capture =
-      draft_backend_ != nullptr && draft_backend_->RequiresTargetHiddenStates();
-  target_executor_->SetPromptHiddenCapture(
-      capture, capture ? draft_backend_->TargetHiddenLayerIds()
-                       : std::span<const std::uint32_t>{});
+  BeginPrompt(position);
   const auto next =
       target_executor_->ForwardPromptSuffix(tokens, position, compute_logits);
-  if (capture) {
-    const auto hidden = target_executor_->GetPromptHiddenStates();
-    if (hidden.empty() || hidden.size() % tokens.size() != 0 ||
-        !draft_backend_->AppendTargetContext(
-            {.prompt_tokens = tokens,
-             .prompt_hidden_states = hidden,
-             .hidden_size = hidden.size() / tokens.size(),
-             .first_token = next},
-            position)) {
-      throw std::runtime_error("draft failed to append target prompt features");
-    }
-  }
+  FinishPrompt(tokens, position, next);
   return next;
 }
 
@@ -1556,34 +1574,10 @@ tokenization::TokenId SpeculativeVerifier::Prime(
   if (prompt_tokens.empty()) {
     throw std::invalid_argument("speculative prompt must not be empty");
   }
-  Reset();
-  target_executor_->Reset();
-
-  const bool capture_hidden =
-      draft_backend_ != nullptr && draft_backend_->RequiresTargetHiddenStates();
-  const auto target_layer_ids = capture_hidden
-                                    ? draft_backend_->TargetHiddenLayerIds()
-                                    : std::span<const std::uint32_t>{};
-  target_executor_->SetPromptHiddenCapture(capture_hidden, target_layer_ids);
-  const tokenization::TokenId first_token =
+  BeginPrompt(0);
+  const auto first_token =
       target_executor_->ForwardPromptSuffix(prompt_tokens, 0, compute_logits);
-  if (capture_hidden) {
-    const auto prompt_hidden = target_executor_->GetPromptHiddenStates();
-    if (prompt_hidden.empty() ||
-        (prompt_hidden.size() % prompt_tokens.size()) != 0) {
-      throw std::runtime_error(
-          "target executor did not capture complete prompt hidden states");
-    }
-    const DraftTargetContext context{
-        .prompt_tokens = prompt_tokens,
-        .prompt_hidden_states = prompt_hidden,
-        .hidden_size = prompt_hidden.size() / prompt_tokens.size(),
-        .first_token = first_token,
-    };
-    if (!draft_backend_->PrimeTargetContext(context)) {
-      throw std::runtime_error("draft backend failed to prime target context");
-    }
-  }
+  FinishPrompt(prompt_tokens, 0, first_token);
   return first_token;
 }
 

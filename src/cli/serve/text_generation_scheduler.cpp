@@ -2386,9 +2386,11 @@ struct TextGenerationScheduler::Impl {
     return true;
   }
 
-  // Several prefilling requests (no decoder resident) advance one chunk each in ONE backend pass; the rows are
-  // concatenated so every weight is read once instead of once per request. Returns false (nothing consumed) when the
-  // runner refuses or fewer than two requests can join: the caller then runs the ordinary single-prefill step.
+  // Several prefilling requests (no decoder has emitted yet) advance one chunk
+  // each in ONE backend pass; the rows are concatenated so every weight is read
+  // once instead of once per request. Returns false (nothing consumed) when the
+  // runner refuses or fewer than two requests can join: the caller then runs
+  // the ordinary single-prefill step.
   bool TryStepMultiPrefill(
       std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
@@ -2796,8 +2798,12 @@ struct TextGenerationScheduler::Impl {
       }
       if (!prefilling.empty() && !decoding.empty() &&
           (!due_decoder || assemble_initial_batch)) {
-        if (!assemble_initial_batch &&
-            TryStepMixedBatch(prefilling, decoding, capturing)) {
+        if (assemble_initial_batch
+                ? runner_pool->runner()
+                          .Descriptor()
+                          .capabilities.shared_prefill_chunks &&
+                      TryStepMultiPrefill(prefilling, decoding, capturing)
+                : TryStepMixedBatch(prefilling, decoding, capturing)) {
           continue;
         }
         auto chosen = PickPrefill(prefilling);

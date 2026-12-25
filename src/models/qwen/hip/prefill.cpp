@@ -60,6 +60,18 @@ void QwenGpuExecutor::PrefillLayerCheckpoint(std::uint32_t layer) {
   HIP_CHECK(status);
 }
 
+void QwenGpuExecutor::PreparePromptCapture(std::size_t rows) {
+  if (!capture_prompt_hidden_)
+    return;
+  h_prompt_hidden_.Clear();
+  const std::size_t captured_layers =
+      std::max<std::size_t>(arena_.GetTargetLayerCapture().size(), 1U);
+  const std::size_t row = captured_layers * weights_.config.hidden_size;
+  // Pinned up to one prompt batch (the serve path's largest call); a longer
+  // prompt from a non-serve caller captures into pageable memory instead.
+  h_prompt_hidden_.Reserve(rows * row, std::size_t{GetMaxPromptBatch()} * row);
+}
+
 tokenization::TokenId QwenGpuExecutor::ForwardPromptBatch(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t start_pos, bool compute_logits) {
@@ -70,16 +82,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptBatch(
   }
   replaying_ssm_state_ = false;
   arena_.DisableSsmReplayCapture();
-  if (capture_prompt_hidden_) {
-    h_prompt_hidden_.Clear();
-    const std::size_t captured_layers =
-        std::max<std::size_t>(arena_.GetTargetLayerCapture().size(), 1U);
-    const std::size_t row = captured_layers * weights_.config.hidden_size;
-    // Pinned up to one prompt batch (the serve path's largest call); a longer
-    // prompt from a non-serve caller captures into pageable memory instead.
-    h_prompt_hidden_.Reserve(prompt_tokens.size() * row,
-                             std::size_t{GetMaxPromptBatch()} * row);
-  }
+  PreparePromptCapture(prompt_tokens.size());
 
   const std::size_t end_pos =
       static_cast<std::size_t>(start_pos) + prompt_tokens.size();

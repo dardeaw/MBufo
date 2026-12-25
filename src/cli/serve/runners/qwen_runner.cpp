@@ -534,17 +534,30 @@ public:
     if (verifier_ == nullptr) {
       throw std::logic_error("Qwen state has no speculative verifier");
     }
-    frontier_ = verifier_->Prime(prompt, decode_ready);
-    frontier_logits_.clear();
-    if (decode_ready) {
-      const auto logits = verifier_->CopyLastTargetLogits();
-      frontier_logits_.assign(logits.begin(), logits.end());
+    AcceptPrimed(prompt, verifier_->Prime(prompt, decode_ready), decode_ready);
+  }
+
+  /// Prepares this session's chunk for a prompt pass shared with others.
+  void BeginSharedPrefill() {
+    if (verifier_ != nullptr)
+      verifier_->BeginPrompt(static_cast<std::uint32_t>(position_));
+  }
+
+  /// Takes over the shared pass's result for `tokens` at the current position.
+  void FinishSharedPrefill(std::span<const TextRunnerToken> tokens,
+                           TextRunnerToken next, bool decode_ready) {
+    if (verifier_ == nullptr) {
+      set_position(position_ + tokens.size());
+      if (decode_ready)
+        set_frontier(next);
+      return;
     }
-    sequence_.assign(prompt.begin(), prompt.end());
-    position_ = prompt.size();
-    frontier_published_ = false;
-    resume_tokens_.clear();
-    rollback_position_.reset();
+    verifier_->FinishPrompt(tokens, static_cast<std::uint32_t>(position_),
+                            next);
+    if (position_ == 0)
+      AcceptPrimed(tokens, next, decode_ready);
+    else
+      AcceptExtended(tokens, next, decode_ready);
   }
 
   void PreparePrefixReuse(std::span<const TextRunnerToken> prefix) {
@@ -604,8 +617,25 @@ public:
       throw std::logic_error(
           "Qwen speculative sequence does not match retained position");
     }
-    frontier_ = verifier_->ExtendPrompt(
-        suffix, static_cast<std::uint32_t>(position_), decode_ready);
+    AcceptExtended(
+        suffix,
+        verifier_->ExtendPrompt(suffix, static_cast<std::uint32_t>(position_),
+                                decode_ready),
+        decode_ready);
+  }
+
+  void AcceptPrimed(std::span<const TextRunnerToken> prompt,
+                    TextRunnerToken next, bool decode_ready) {
+    sequence_.clear();
+    position_ = 0;
+    AcceptExtended(prompt, next, decode_ready);
+    resume_tokens_.clear();
+    rollback_position_.reset();
+  }
+
+  void AcceptExtended(std::span<const TextRunnerToken> suffix,
+                      TextRunnerToken next, bool decode_ready) {
+    frontier_ = next;
     sequence_.insert(sequence_.end(), suffix.begin(), suffix.end());
     position_ += suffix.size();
     frontier_logits_.clear();
@@ -1285,6 +1315,7 @@ public:
                 .mixed_prefill_decode = true,
                 .layered_prefill = true,
                 .prefill_chunks_at_frontier = true,
+                .shared_prefill_chunks = true,
             },
         .persistence = persistence_,
     };
@@ -1516,18 +1547,12 @@ public:
     }
   }
 
-  // Concurrently admitted prompts: lanes with a full-size chunk join one layer-synchronous pass
-  // (QwenGpuExecutor::ForwardPromptBatchMulti: shared batch envelope, unified attention). Small chunks
-  // (< kMergeMinRows) stay on the serial path, where the merged pass measured slower (4 x ~250 tokens:
-  // 1392-1428 merged vs 1548-1618 serial tok/s); at ~1000 rows it ties (2349-2451 vs 2356-2418).
-  // F16 KV only (blocked-Q8 refuses). Keeps the interface wired so a future cross-session GEMM stack
-  // lifts every engine together.
+  // Concurrently admitted prompts join one pass over their concatenated rows
+  // (QwenGpuExecutor::ForwardPromptBatchMulti), so every weight is read once;
+  // with DFlash each session's draft then reads its own captured states.
   [[nodiscard]] bool PrefillChunks(
       std::span<TextRunnerPrefillLane> lanes) const override {
-    constexpr std::size_t kMergeMinRows = 512;
     constexpr std::size_t kMaxLanes = 8;
-    if (dflash_model_ != nullptr)
-      throw MixedBatchRefused("Qwen DFlash sessions do not merge");
     struct Pick {
       std::size_t lane;
       std::size_t consumed;
@@ -1539,16 +1564,15 @@ public:
     for (std::size_t i = 0; i < lanes.size() && picks.size() < kMaxLanes; ++i) {
       auto& lane = lanes[i];
       auto& qwen = RequireQwenState(lane.state.get());
-      if (qwen.speculative() || qwen.HasResumeTokens() ||
-          lane.offset != qwen.position() || lane.offset >= lane.prompt.size() ||
-          lane.max_input_tokens == 0)
+      if (qwen.HasResumeTokens() || lane.offset != qwen.position() ||
+          lane.offset >= lane.prompt.size() || lane.max_input_tokens == 0)
         continue;
       if (cap == 0)
         cap = qwen.executor().GetMaxPromptBatch();
       const std::size_t consumed = std::min<std::size_t>(
           {lane.max_input_tokens, lane.prompt.size() - lane.offset,
            qwen.executor().GetMaxPromptBatch()});
-      if (consumed < kMergeMinRows || rows + consumed > cap)
+      if (rows + consumed > cap)
         continue;
       rows += consumed;
       picks.push_back({i, consumed, lane.offset + consumed == lane.prompt.size()});
@@ -1569,7 +1593,14 @@ public:
     }
     std::vector<TextRunnerToken> frontiers;
     try {
+      for (const auto& pick : picks)
+        RequireQwenState(lanes[pick.lane].state.get()).BeginSharedPrefill();
       frontiers = hip::QwenGpuExecutor::ForwardPromptBatchMulti(items);
+    } catch (const hip::QwenPrefillCancelled&) {
+      // One request stopped; the others go on without it.
+      for (auto& scope : scopes)
+        scope->Rollback();
+      throw MixedBatchRefused("Qwen multi-prefill: a request was cancelled");
     } catch (const std::logic_error& error) {
       for (auto& scope : scopes)
         scope->Rollback();
@@ -1585,9 +1616,9 @@ public:
     for (std::size_t k = 0; k < picks.size(); ++k) {
       auto& lane = lanes[picks[k].lane];
       auto& qwen = RequireQwenState(lane.state.get());
-      qwen.set_position(lane.offset + picks[k].consumed);
-      if (picks[k].last)
-        qwen.set_frontier(frontiers[k]);
+      qwen.FinishSharedPrefill(
+          lane.prompt.subspan(lane.offset, picks[k].consumed), frontiers[k],
+          picks[k].last);
       lane.step = {.consumed_tokens = picks[k].consumed,
                    .decode_ready = picks[k].last};
       lane.ran = true;

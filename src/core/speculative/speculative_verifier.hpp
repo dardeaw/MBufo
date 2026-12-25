@@ -292,6 +292,11 @@ public:
   [[nodiscard]] tokenization::TokenId ExtendPrompt(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
       bool compute_logits = true);
+  /// The two halves of Prime (position 0) and ExtendPrompt around the target
+  /// pass, for a caller that runs several sessions' prompts in one pass.
+  void BeginPrompt(std::uint32_t position);
+  void FinishPrompt(std::span<const tokenization::TokenId> tokens,
+                    std::uint32_t position, tokenization::TokenId next);
 
   /// Commits one externally supplied continuation token through the target
   /// model and updates draft-provider state with the matching target features.

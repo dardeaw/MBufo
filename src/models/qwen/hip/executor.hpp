@@ -687,13 +687,10 @@ public:
   [[nodiscard]] static std::vector<tokenization::TokenId> ForwardTokenBatch(
       std::span<const QwenGpuBatchItem> items);
 
-  /// Runs independent sessions' prompt chunks layer-synchronously: every
-  /// session projects and appends KV with its own arena, one unified
-  /// mixed-batch attention launch
-  /// (mbufo::core::compute::mixed_batch::LaunchMixedBatchAttention) covers
-  /// the batch's attention rows per layer, then every session runs its own
-  /// output projection and FFN. Refuses blocked-Q8 and non-F16 KV policies
-  /// (mirroring ForwardTokenBatch) and batches wider than the decode cap.
+  /// Runs two to eight independent sessions' prompt chunks as one pass over
+  /// their concatenated rows, so every weight is read once. Each session
+  /// keeps its own KV cache, recurrent state, captures and logits. The rows
+  /// together must fit GetMaxPromptBatch.
   [[nodiscard]] static std::vector<tokenization::TokenId> ForwardPromptBatchMulti(
       std::span<const QwenPromptBatchItem> items);
 
@@ -860,39 +857,25 @@ private:
   [[nodiscard]] tokenization::TokenId ForwardPromptChunk(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t start_pos, bool compute_logits);
-  // Per-session layer phases shared by ForwardPromptChunk (single) and
-  // ForwardPromptBatchMulti (cross-session, unified attention in the
-  // middle). Called on the session itself so `arena_` and friends are the
-  // session's own.
-  struct PrefillChunkCtx {
-    std::size_t batch_size{0};
+  // One session's rows inside a prompt pass; `row` is its first row in the
+  // concatenated batch.
+  struct PromptLane {
+    QwenGpuExecutor* executor{nullptr};
     std::uint32_t start_pos{0};
-    bool half_prefill{false};
-    bool norm_feeds_q8_only{false};
-    bool ffn_feeds_q8_only{false};
-    bool fuse_qknorm_rope_kv{false};
-    std::size_t output_first_row{0};
-    std::size_t output_rows{0};
-    std::size_t prompt_capture_offset{0};
-    std::size_t target_layer_count{0};
-    std::span<float> ws_gate;
-    std::span<float> ws_up;
-    float* decode_hidden{nullptr};
+    std::size_t row{0};
+    std::size_t rows{0};
+    bool compute_logits{true};
+    std::size_t capture_offset{0};
+    QwenRecurrentStateIo recurrent{};
+    tokenization::TokenId next{0};
   };
-  void PrefillGemmWeight(const models::QwenTensorRef& w,
-                         const void* bf16_input, const float* fp32_input,
-                         float* output, std::size_t batch, std::size_t m,
-                         std::size_t k, const void* q8_act, bool half_prefill);
-  void PrefillLayerNorm(const PrefillChunkCtx& ctx, std::uint32_t l);
-  void PrefillAttentionPre(const PrefillChunkCtx& ctx, std::uint32_t l);
-  // run_legacy=false skips the legacy attention dispatch (the unified
-  // launch already wrote d_ssm_out); the quantize + output projection run
-  // in both modes.
-  void PrefillAttentionPost(const PrefillChunkCtx& ctx, std::uint32_t l,
-                            bool run_legacy);
-  void PrefillSsmLayer(const PrefillChunkCtx& ctx, std::uint32_t l,
-                       QwenRecurrentStateIo recurrent_state);
-  void PrefillFfnTail(const PrefillChunkCtx& ctx, std::uint32_t l);
+  static constexpr std::size_t kMaxPromptLanes = 8;
+  /// Runs `lanes`' concatenated prompt rows through this session's arena and
+  /// stream; KV, recurrence, captures and logits stay with each lane.
+  void ForwardPromptRows(std::span<const tokenization::TokenId> prompt_tokens,
+                         std::span<PromptLane> lanes);
+  /// Clears the prompt-hidden capture and reserves it for `rows`.
+  void PreparePromptCapture(std::size_t rows);
   [[nodiscard]] std::vector<tokenization::TokenId>
   ForwardDecodeEquivalentVerificationChunk(
       std::span<const tokenization::TokenId> candidate_tokens,

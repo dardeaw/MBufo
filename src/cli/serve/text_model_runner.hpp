@@ -163,6 +163,9 @@ struct TextRunnerCapabilities {
   /// PrefillChunks may run a chunk that ends at a capture frontier (prompt snapshot / checkpoint) short of the
   /// prompt end: the captures run after the step. Verified per engine against sequential output.
   bool prefill_chunks_at_frontier{false};
+  /// PrefillChunks reads each weight once for all its lanes, so prompts that
+  /// wait while the first batch forms are cheaper together than in turn.
+  bool shared_prefill_chunks{false};
   /// Prefill honors the state's prefill marks: SnapshotAt can cut the
   /// continuation state of each mark after the step, so cache checkpoints do
   /// not split the pass.
