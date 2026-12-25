@@ -2,8 +2,6 @@
 
 面向 Linux 与 Windows 的 AMD Ryzen AI／XDNA2 APU（**Strix Halo**、**Gorgon Halo**、**Strix Point**、**Kraken Point / Krackan**）高并发多模态推理引擎，支持 GPU、NPU 与 CPU 异构后端并兼顾公平调度。
 
-最初源自 [gufo](https://github.com/gufo-org/gufo)，之后已大幅重写。
-
 > [English Version](README.md) · [繁體中文版](README.zh-Hant.md)
 
 ## 主打模型
