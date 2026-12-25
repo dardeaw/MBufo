@@ -7,8 +7,10 @@ from typing import Any
 from ..context import CallContext
 from ..errors import InvalidArgs
 from ..media import read_input_file
+from ..registry import ModelRegistry
 from ..validate import opt_enum, opt_int, opt_str, reject_unknown, req_str
 from ._base import ToolSpec, text_result
+from .params import resolve_params
 
 TOOL = ToolSpec(
     name="mbufo_transcribe",
@@ -17,7 +19,8 @@ TOOL = ToolSpec(
         "Transcribe a local WAV audio file when the user gives you a "
         "recording path or asks you to listen. You cannot hear audio "
         "directly; never invent transcript content you did not receive. "
-        "Only WAV files are accepted."
+        "Only WAV files are accepted. To speak in the voice of a recording, "
+        "do not start here: call mbufo_speak with reference_audio_path."
     ),
     input_schema={
         "type": "object",
@@ -30,6 +33,25 @@ TOOL = ToolSpec(
         "additionalProperties": False,
     },
 )
+
+
+async def transcribe_reference(ctx: CallContext, audio_path: str) -> str:
+    """Transcript of a reference voice, or "" when no ASR model is loaded."""
+    if not ctx.index.ready("asr"):
+        return ""
+    model, _ = ModelRegistry(ctx.backend).resolve(
+        ctx.index, "asr", settings=ctx.settings)
+    params, _ = resolve_params(
+        "asr", ctx.settings.mcp.organ_params("asr", model.model_id),
+        model_id=model.model_id)
+    form = {"model": model.model_id, "response_format": "json"}
+    if params.get("language"):
+        form["language"] = str(params["language"])
+    data = read_input_file(audio_path, label="reference_audio_path")
+    result = await ctx.backend.transcriptions(
+        [("file", (Path(audio_path).name, data, "audio/wav"))], form)
+    text = result.get("text") if isinstance(result, dict) else result
+    return str(text or "").strip()
 
 
 async def handle(ctx: CallContext) -> Any:

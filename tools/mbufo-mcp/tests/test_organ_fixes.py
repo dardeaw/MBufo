@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import math
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -24,9 +25,15 @@ class FakeBackend:
         self.payload = payload
         self.speech_error = speech_error
         self.speech_bodies = []
+        self.asr_calls = 0
 
     async def embeddings(self, body, timeout=120.0):
         return self.payload
+
+    async def transcriptions(self, files, data, timeout=180.0):
+        self.asr_calls += 1
+        assert data["model"] == "asr-x" and files[0][1][1] == b"RIFFref", (files, data)
+        return {"text": " my words "}
 
     async def speech(self, body, timeout=300.0):
         self.speech_bodies.append(dict(body))
@@ -99,6 +106,38 @@ async def run() -> None:
     except BackendError as exc:
         assert exc.status == 500, exc.status
         print("speak passthrough ok")
+
+    # --- speak: one call clones a voice, with or without a transcript ---
+    with tempfile.TemporaryDirectory() as tmp:
+        ref = Path(tmp) / "me.wav"
+        ref.write_bytes(b"RIFFref")
+
+        async def clone(asr, **extra):
+            be = FakeBackend()
+            c = make_ctx(be, "tts", "qwen3-tts-1.7b")
+            c.settings = ServerSettings(mcp=McpSettings(enabled=True), tmp_root=Path(tmp) / "out")
+            if asr:
+                c.index.by_capability["asr"] = [LoadedModel(capability="asr", model_id="asr-x")]
+            c.args = {"input": "hello", "reference_audio_path": str(ref), **extra}
+            return await speak_mod.handle(c), be
+
+        res, be = await clone(True)
+        body = be.speech_bodies[0]
+        assert be.asr_calls == 1 and body["reference_text"] == "my words", body
+        assert body["voice"] == "voice-clone" and "voice_clone_mode" not in body, body
+        assert res.structured_content["referenceText"] == "my words"
+        res, be = await clone(True, reference_text="given")
+        assert be.asr_calls == 0 and be.speech_bodies[0]["reference_text"] == "given"
+        res, be = await clone(False)
+        body = be.speech_bodies[0]
+        assert body["voice_clone_mode"] == "speaker_embedding_only" and "reference_text" not in body
+        assert "timbre only" in res.content[0].text
+        try:
+            await clone(False, voice_clone_mode="icl")
+            raise AssertionError("expected InvalidArgs")
+        except InvalidArgs:
+            pass
+        print("speak clone ok")
     print("test_organ_fixes PASS")
 
 
