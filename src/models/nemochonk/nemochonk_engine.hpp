@@ -241,6 +241,22 @@ public:
   /// tok/s, depth 3 ungated 51.8 / -, gated 0.5 54.3 / 51.6, 0.7 55.6 /
   /// 52.8, 0.85 55.4 / 52.2.
   static constexpr int kDraftDepth = 3;
+  /// Joint drafting: a session drafts on while its drafts are all accepted
+  /// with at least this probability.
+  static constexpr float kJointDraftFloor = 0.5f;
+  /// The same for a sampled draft of one of `lanes` sessions, which is always
+  /// verified (NemoChonkMtpDraftBackend::ProposeBatch).
+  static constexpr float JointSampledGate(std::size_t lanes) {
+    return lanes <= 2 ? 0.5f : lanes <= 4 ? 0.6f : 0.8f;
+  }
+  /// Measured milliseconds of a joint verification of `rows` rows. A row
+  /// costs its experts; every 8, then 16 rows the other weights again.
+  static constexpr float JointVerifyMs(std::size_t rows) {
+    const auto r = static_cast<float>(rows);
+    return rows <= 8    ? 22.0f + 2.6f * r
+           : rows <= 16 ? 30.0f + 2.7f * r
+                        : 52.0f + 2.4f * r;
+  }
   /// Most drafts a long context match proposes (NemoChonkMtpDraftBackend).
   static constexpr int kLookupDepth = kMaxVerifyRows - 1;
   static constexpr float kDraftGate = 0.7f;
@@ -339,7 +355,7 @@ public:
                    std::span<const std::int32_t> tokens);
   /// Most sessions one VerifyBatch runs, and most rows of any batch.
   static constexpr int kMaxVerifyBatch = 8;
-  static constexpr int kMaxBatchRows = 16;
+  static constexpr int kMaxBatchRows = 32;
   /// Verify of several sessions in one pass: session l runs `tokens[l]`
   /// (1..kMaxVerifyRows), its rows after those of the sessions before it;
   /// the logits of every row go to `logits_out` [rows][vocab] in that order.
@@ -407,6 +423,22 @@ public:
   /// (synchronizes).
   void MtpDraftTop(Session& s, std::int32_t token, int step, int k,
                    std::int32_t* ids, float* logits);
+  /// One session of a joint draft step: `token` as MtpDraft's; `top` asks for
+  /// MtpDraftTop's `k` candidates (ids, logits), else MtpDraftGreedy's pick.
+  /// `row` carries the session's MTP hidden from step to step.
+  struct DraftLane {
+    Session* s;
+    std::int32_t token;
+    bool top;
+    int row{0};
+    DraftPick pick{};
+    std::array<std::int32_t, kMaxDraftTop> ids{};
+    std::array<float, kMaxDraftTop> logits{};
+  };
+  /// MtpDraft of step `step` for every lane (distinct sessions, at most
+  /// kMaxVerifyBatch) in one pass of the MTP head, with each lane's results
+  /// on the host (synchronizes once). Lanes may leave between steps.
+  void MtpDraftLanes(std::span<DraftLane* const> lanes, int step, int k);
 
 private:
   struct Scratch;
@@ -435,8 +467,9 @@ private:
   /// them after; with `with_q`, the queries too).
   void MqaStoreKv(const DeviceBlock& b, Session::Mqa& kv, Scratch& sc, int rows,
                   std::size_t pos0, const float* xa, bool with_q);
-  /// The mixer of block `il` for a DecodeBatch (sc.batch): the projections
-  /// for every row at once, each row's cache work on its own session.
+  /// The mixer of block `il` (-1: the MTP head) for a DecodeBatch (sc.batch):
+  /// the projections for every row at once, each row's cache work on its own
+  /// session.
   void BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows);
   /// Rows [row0, row0 + rows) of a batched pass: one session's tokens from
   /// pos0. `snap`: the lane's verification snapshots (Verify's layout).
@@ -478,7 +511,8 @@ private:
               bool xf_f16, const float* xs);
   /// MTP head over `rows` rows from MTP row `mpos0`: tokens (device), trunk
   /// or MTP hidden `h` [rows][3072]. The last row's normed MTP hidden goes
-  /// to `hidden_out` when non-null.
+  /// to `hidden_out` when non-null. With sc.lanes, row r is lane r's one row
+  /// and every row's hidden goes to `hidden_out` [rows][3072].
   void MtpRows(Session& s, Scratch& sc, const std::int32_t* tokens,
                const float* h, int rows, std::size_t mpos0, float* hidden_out,
                bool kv_only = false);
@@ -534,13 +568,15 @@ private:
   void Down(Scratch& sc, const DeviceBlock& b, const hipk::Q8Matrix& w,
             int rows);
   float* sl_scores_{};        // [kVocab]
-  std::int32_t* sl_ids_{};    // [kShortlist]
-  float* sl_logits_{};        // [kShortlist]
+  std::int32_t* sl_ids_{};    // [kMaxVerifyBatch][kShortlist]
+  float* sl_logits_{};        // [kMaxVerifyBatch][kShortlist]
   float* mtp_hidden_{};       // [kMaxVerifyRows][3072]
   std::int32_t* pick_ids_{};  // [kMaxVerifyRows] device argmax results
   float* pick_prob_{};        // [kMaxVerifyRows]
-  std::int32_t* top_ids_{};   // [kMaxDraftTop] device MtpDraftTop results
-  float* top_vals_{};         // [kMaxDraftTop]
+  std::int32_t* top_ids_{};   // [kMaxVerifyBatch][kMaxDraftTop] MtpDraftTop
+  float* top_vals_{};         // [kMaxVerifyBatch][kMaxDraftTop]
+  float* joint_in_{};         // [kMaxVerifyBatch][3072]: MtpDraftLanes
+  float* joint_out_{};        // [kMaxVerifyBatch][3072]
   float* batch_logits_{};     // [kMaxBatchRows][vocab]
   float* batch_snap_{};       // lanes 1.. of VerifyBatch (lane 0: snap_)
   float* lane_h_{};           // [kMaxVerifyRows][3072]: a lane's xh_all

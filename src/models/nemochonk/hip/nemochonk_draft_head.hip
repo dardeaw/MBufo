@@ -153,13 +153,18 @@ __global__ __launch_bounds__(kChunkThreads) void ChunkTopKernel(
 
 /// Persistent fused SignScores + ChunkTop (chunk size 2048, k 3072).
 /// Builds the 48 KiB sign LUT once per block and keeps scores in registers.
+/// Grid (chunks, inputs, parts): the inputs of one part of the rows run
+/// together, so that they read its bits from the cache.
 __global__ __launch_bounds__(kSignThreads, 1) void SignScoresChunkTopKernel(
     const std::uint32_t* __restrict__ bits, const float* __restrict__ scale,
-    int n, const float* __restrict__ x, int k, std::int32_t* __restrict__ ids) {
+    int n, const float* __restrict__ x, int ldx, int k,
+    std::int32_t* __restrict__ ids, int ld_ids) {
   __shared__ float lut[kSignGroups * 16];
   __shared__ float s_v[kSignThreads / kWave];
   __shared__ int s_i[kSignThreads / kWave];
   __shared__ int s_pick;
+  x += static_cast<std::size_t>(blockIdx.y) * ldx;
+  ids += static_cast<std::size_t>(blockIdx.y) * ld_ids;
   for (int e = threadIdx.x; e < kSignGroups * 16; e += kSignThreads) {
     const int g = e / 16, v = e % 16;
     const float* xp = x + 4 * g;
@@ -173,7 +178,8 @@ __global__ __launch_bounds__(kSignThreads, 1) void SignScoresChunkTopKernel(
   const int tid = threadIdx.x;
   const int lane = tid % kWave, wave = tid / kWave;
   const int num_chunks = (n + 2 * kSignThreads - 1) / (2 * kSignThreads);
-  for (int chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
+  for (int chunk = blockIdx.z * gridDim.x + blockIdx.x; chunk < num_chunks;
+       chunk += gridDim.x * gridDim.z) {
     const int base = chunk * (2 * kSignThreads);
     const int r0 = base + tid;
     const int r1 = base + kSignThreads + tid;
@@ -249,15 +255,18 @@ __global__ __launch_bounds__(kSignThreads, 1) void SignScoresChunkTopKernel(
   }
 }
 
-/// One wave per gathered row.
+/// One wave per gathered row; grid (rows, inputs).
 __global__ __launch_bounds__(256) void GatherGemvQ8Kernel(
     const std::int8_t* __restrict__ qs, const __half* __restrict__ d, int k,
     int ldq, const std::int32_t* __restrict__ rows, int m,
-    const float* __restrict__ x, float* __restrict__ y) {
+    const float* __restrict__ x, int ldx, float* __restrict__ y) {
   const int lane = threadIdx.x % kWave;
   const int j = blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
   if (j >= m)
     return;
+  rows += static_cast<std::size_t>(blockIdx.y) * m;
+  x += static_cast<std::size_t>(blockIdx.y) * ldx;
+  y += static_cast<std::size_t>(blockIdx.y) * m;
   const int row = rows[j];
   const int blocks = k / 32;
   float acc = 0.0f;
@@ -293,13 +302,16 @@ __global__ __launch_bounds__(256) void GatherGemvQ8Kernel(
 
 constexpr int kPickThreads = 1024;
 
-/// One block: the argmax (lowest index on ties) and its softmax probability.
+/// One block per input: the argmax (lowest index on ties) and its softmax
+/// probability.
 __global__ __launch_bounds__(kPickThreads) void ShortlistPickKernel(
     const float* __restrict__ logits, const std::int32_t* __restrict__ ids,
     int m, std::int32_t* __restrict__ token, float* __restrict__ prob) {
   __shared__ float s_v[kPickThreads / kWave];
   __shared__ int s_i[kPickThreads / kWave];
   __shared__ float s_sum[kPickThreads / kWave];
+  logits += static_cast<std::size_t>(blockIdx.x) * m;
+  ids += static_cast<std::size_t>(blockIdx.x) * m;
   const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
   float bv = -INFINITY;
   int bi = 0x7fffffff;
@@ -342,8 +354,8 @@ __global__ __launch_bounds__(kPickThreads) void ShortlistPickKernel(
     float total = 0.0f;
     for (int w = 0; w < kPickThreads / kWave; ++w)
       total += s_sum[w];
-    *token = bi < m ? ids[bi] : -1;
-    *prob = 1.0f / total;
+    token[blockIdx.x] = bi < m ? ids[bi] : -1;
+    prob[blockIdx.x] = 1.0f / total;
   }
 }
 
@@ -384,26 +396,30 @@ void ChunkTop(hipStream_t s, const float* score, int n, int k,
 }
 
 void SignScoresChunkTop(hipStream_t s, const SignMatrix& w, const float* x,
-                        int k, std::int32_t* ids) {
-  if (w.k != 3072 || w.n <= 0 || k <= 0)
+                        int ldx, int inputs, int k, std::int32_t* ids) {
+  if (w.k != 3072 || w.n <= 0 || k <= 0 || inputs <= 0)
     return;
   const unsigned chunks = Blocks(w.n, 2 * kSignThreads);
-  const unsigned grid = chunks < 40u ? chunks : 40u;
-  SignScoresChunkTopKernel<<<grid, kSignThreads, 0, s>>>(w.bits, w.scale, w.n,
-                                                         x, k, ids);
+  constexpr unsigned kPart = 20;  // chunks (16 MB of bits) in the cache
+  const dim3 grid = inputs == 1
+                        ? dim3(chunks < 40u ? chunks : 40u)
+                        : dim3(kPart, inputs, Blocks(chunks, kPart));
+  SignScoresChunkTopKernel<<<grid, kSignThreads, 0, s>>>(
+      w.bits, w.scale, w.n, x, ldx, k, ids, static_cast<int>(chunks) * k);
 }
 
 void GatherGemvQ8(hipStream_t s, const Q8Matrix& w, const std::int32_t* rows,
-                  int m, const float* x, float* y) {
-  if (m > 0)
-    GatherGemvQ8Kernel<<<Blocks(m, 256 / kWave), 256, 0, s>>>(
-        w.qs, w.d, w.k, w.ldq, rows, m, x, y);
+                  int m, const float* x, int ldx, int inputs, float* y) {
+  if (m > 0 && inputs > 0)
+    GatherGemvQ8Kernel<<<dim3(Blocks(m, 256 / kWave), inputs), 256, 0, s>>>(
+        w.qs, w.d, w.k, w.ldq, rows, m, x, ldx, y);
 }
 
 void ShortlistPick(hipStream_t s, const float* logits,
-                   const std::int32_t* ids, int m, std::int32_t* token,
-                   float* prob) {
-  ShortlistPickKernel<<<1, kPickThreads, 0, s>>>(logits, ids, m, token, prob);
+                   const std::int32_t* ids, int m, int inputs,
+                   std::int32_t* token, float* prob) {
+  ShortlistPickKernel<<<inputs, kPickThreads, 0, s>>>(logits, ids, m, token,
+                                                      prob);
 }
 
 void MapIds(hipStream_t s, const std::int32_t* table, std::int32_t* idx,

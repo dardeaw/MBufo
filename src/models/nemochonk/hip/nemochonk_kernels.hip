@@ -76,10 +76,9 @@ __device__ inline float Fp4(std::uint32_t nib) {
 
 constexpr int kGemvWaves = 8;
 constexpr int kGemvRowsPerWave = 2;
-/// Tokens per block: 4, or 8 when more rows would make a second token
-/// block re-read the weights. Each (row, token) result is computed the same
-/// way at either width.
-constexpr int kGemvTokensWide = 8;
+/// Most tokens per block: every token block reads the weights again. Each
+/// (row, token) result is computed the same way at every width.
+constexpr int kGemvTokensWide = 8, kGemvTokensMax = 16;
 
 /// One wave computes kGemvRowsPerWave rows for up to kGemvTokens tokens.
 /// Lane l reads 16 consecutive values of each 512-value stripe; per stripe
@@ -101,12 +100,16 @@ __global__ __launch_bounds__(kWaves* kWave) void GemvQ8Kernel(
   for (int off0 = 0; off0 < k; off0 += 512) {
     const int off = off0 + lane * 16;
     if constexpr (kTokens >= 3) {
-      if (wave < kTokens && (kExact || wave < nt) && off < k) {
-        const float4* xp = reinterpret_cast<const float4*>(
-            x + static_cast<std::size_t>(t0 + wave) * ldx + off);
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-          sx[wave][i][lane] = xp[i];
+      for (int tw = 0; tw < kTokens; tw += kWaves) {
+        const int tt = tw + wave;
+        if (tt < nt && off < k) {
+          const float4* xp = reinterpret_cast<const float4*>(
+              x + static_cast<std::size_t>(t0 + tt) * ldx + off);
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            sx[tt][i][lane] = xp[i];
+        }
       }
       __syncthreads();
     }
@@ -3693,7 +3696,7 @@ __global__ __launch_bounds__(1024) void TopRowKernel(
 /// kArgParts blocks per row: block b takes the row's b-th stretch and
 /// stores its best (value, index, sum of exp(x - value)); the row's last
 /// block to finish combines the parts in order. Ties go to the lowest index.
-constexpr int kArgParts = 64, kArgMaxRows = 16;
+constexpr int kArgParts = 64, kArgMaxRows = 32;
 __device__ float g_arg_value[kArgMaxRows][kArgParts];
 __device__ int g_arg_index[kArgMaxRows][kArgParts];
 __device__ float g_arg_sum[kArgMaxRows][kArgParts];
@@ -3893,11 +3896,18 @@ void GemvQ8(hipStream_t s, const Q8Matrix& w, const float* x, int ldx, float* y,
     case 7:
       run.template operator()<7, 2, 8, true>();
       break;
+    case 8:
+      run.template operator()<8, 2, 8, true>();
+      break;
     default:
-      if (rows % 8 == 0)
-        run.template operator()<8, 2, 8, true>();
-      else
-        run.template operator()<8, 2, 8, false>();
+      if (rows <= kGemvTokensMax) {
+        run.template operator()<kGemvTokensMax, 2, 8, false>();
+        break;
+      }
+      for (int r = 0; r < rows; r += kGemvTokensMax)
+        GemvQ8(s, w, x + static_cast<std::size_t>(r) * ldx, ldx,
+               y + static_cast<std::size_t>(r) * ldy, ldy,
+               rows - r < kGemvTokensMax ? rows - r : kGemvTokensMax, ep);
       break;
   }
 }
@@ -3944,7 +3954,10 @@ void GemvDense(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
       run.template operator()<4, true>();
       break;
     default:
-      run.template operator()<kGemvTokensWide, false>();
+      if (rows <= kGemvTokensWide)
+        run.template operator()<kGemvTokensWide, false>();
+      else
+        run.template operator()<kGemvTokensMax, false>();
       break;
   }
 }

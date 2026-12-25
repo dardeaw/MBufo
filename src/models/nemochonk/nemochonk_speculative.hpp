@@ -172,12 +172,34 @@ public:
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
     return true;
   }
+  /// Proposals of several sessions, every draft step one pass of the MTP
+  /// head. Of the drafts, those most likely to be accepted are kept, as many
+  /// as give the most expected tokens per second of the joint verification.
+  [[nodiscard]] std::vector<speculative::DraftProposal> ProposeBatch(
+      std::span<const speculative::DraftProposalRequest> requests) override;
 
 private:
   [[nodiscard]] speculative::DraftProposal Run(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state);
+  /// Starts `proposal`: a context lookup hit fills it. Returns the MTP
+  /// drafts to make (0: none, or the lookup's).
+  [[nodiscard]] int Begin(std::span<const tokenization::TokenId> prompt_tokens,
+                          std::uint32_t current_pos, std::uint32_t max_tokens,
+                          bool sampled,
+                          speculative::DraftProposal& proposal) const;
+  /// The kSampledCandidates best (id, logit) pairs are usable.
+  [[nodiscard]] bool ValidCandidates(const std::int32_t* top,
+                                     const float* logits) const;
+  /// Candidate `index`'s probability at temperature 1.
+  [[nodiscard]] static float PlainProbability(const float* logits,
+                                              std::size_t index);
+  /// Draws a draft from the candidates into `proposal`; returns its plain
+  /// probability.
+  static float SampleDraft(const std::int32_t* top, const float* logits,
+                           float temperature, std::uint64_t* rng_state,
+                           speculative::DraftProposal& proposal);
 
   NemoChonkVerifyShared* shared_;
   NemoChonkSlot* slot_;

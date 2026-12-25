@@ -259,10 +259,9 @@ public:
     for (std::size_t g0 = 0; g0 < spec.size(); g0 += group_width) {
       const auto group =
           std::span(spec).subspan(g0, std::min(group_width, spec.size() - g0));
-      const auto lane_rows = static_cast<std::uint32_t>(
-          group.size() <= 4
-              ? static_cast<std::size_t>(nc::Engine::kMaxBatchRows) / group.size()
-              : 1);
+      const auto lane_rows = static_cast<std::uint32_t>(std::min(
+          static_cast<std::size_t>(nc::Engine::kMaxVerifyRows),
+          static_cast<std::size_t>(nc::Engine::kMaxBatchRows) / group.size()));
       std::vector<speculative::SpeculativeVerifier::StepRequest> requests;
       for (const std::size_t i : group) {
         auto& st = Require(decodes[i].state.get());

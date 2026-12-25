@@ -40,18 +40,21 @@ void ChunkTop(hipStream_t s, const float* score, int n, int k,
               std::int32_t* ids);
 
 /// Fused SignScores + ChunkTop (k 3072): keeps scores in registers and
-/// builds the 48 KiB sign LUT once per persistent block.
+/// builds the 48 KiB sign LUT once per persistent block. For each of
+/// `inputs` rows of x (stride ldx); ids[input][ChunkCount(n) * k].
 void SignScoresChunkTop(hipStream_t s, const SignMatrix& w, const float* x,
-                        int k, std::int32_t* ids);
+                        int ldx, int inputs, int k, std::int32_t* ids);
 
-/// y[j] = row rows[j] of the Q8 matrix dotted with x, for j < m.
+/// y[i][j] = row rows[i][j] of the Q8 matrix dotted with x[i] (stride ldx),
+/// for j < m and i < inputs.
 void GatherGemvQ8(hipStream_t s, const Q8Matrix& w, const std::int32_t* rows,
-                  int m, const float* x, float* y);
+                  int m, const float* x, int ldx, int inputs, float* y);
 
-/// The largest of logits[0..m) (lowest index on ties): ids of it to
-/// `token`, and its softmax probability over the m values to `prob`.
+/// The largest of logits[i][0..m) (lowest index on ties) for i < inputs: ids
+/// of it to token[i], and its softmax probability over the m values to
+/// prob[i].
 void ShortlistPick(hipStream_t s, const float* logits, const std::int32_t* ids,
-                   int m, std::int32_t* token, float* prob);
+                   int m, int inputs, std::int32_t* token, float* prob);
 
 /// idx[i] = table[idx[i]] for i < k.
 void MapIds(hipStream_t s, const std::int32_t* table, std::int32_t* idx, int k);
