@@ -26,6 +26,9 @@ __device__ __forceinline__ float SigmoidF(float x) {
 __device__ float BlockHiddenSum(float v) {
   for (int off = 16; off > 0; off /= 2) v += __shfl_down(v, off);
   __shared__ float s_sum[8];
+  // The result needs its own slot: a following call writes s_sum before its
+  // first barrier, while slower warps may still be reading this result.
+  __shared__ float s_total;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   if (lane == 0) s_sum[warp] = v;
@@ -38,9 +41,10 @@ __device__ float BlockHiddenSum(float v) {
   // Broadcast the warp-0 total to every thread: only warp 0 computes it
   // above, so returning `total` directly leaves warps 1+ with 0 (which made
   // every RMS/clip norm past lane 31 read rsqrt(0 + eps)).
-  if (threadIdx.x == 0) s_sum[0] = total;
+  if (threadIdx.x == 0)
+    s_total = total;
   __syncthreads();
-  return s_sum[0];
+  return s_total;
 }
 
 __device__ __forceinline__ float WaveSum(float v) {

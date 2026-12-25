@@ -2176,6 +2176,17 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       kernels::RmsNormGamma(x, g, out, n, static_cast<std::uint32_t>(h),
                             cfg.rms_norm_eps, stream_);
   };
+  // Norms a fused stream. F16 rows are half as wide as the F32 rows they come
+  // from, so writing them in place would overwrite rows other blocks still
+  // read; wide batches use the pair scratch, idle once the gates are applied.
+  const auto norm_fused = [&](const float* x, const TensorRef& gamma,
+                              float* flat, std::size_t slot) -> float* {
+    float* out = wide ? reinterpret_cast<float*>(
+                            reinterpret_cast<__half*>(d_pair_) + slot * n * h)
+                      : flat;
+    norm(x, gamma, out);
+    return out;
+  };
   // y = w * in, `in` being a stream written by `norm`.
   bool projected = true;
   const auto project = [&](const TensorRef& w, const float* in, float* y,
@@ -2222,12 +2233,9 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         }
         v_in = d_fuse_c_;
       }
-      norm(attn_in, lw.attn_norm, d_fuse_a_);
-      norm(k_in, lw.attn_norm, d_fuse_b_);
-      norm(v_in, lw.attn_norm, d_fuse_c_);
-      q_in = d_fuse_a_;
-      k = d_fuse_b_;
-      v = d_fuse_c_;
+      q_in = norm_fused(attn_in, lw.attn_norm, d_fuse_a_, 0);
+      k = norm_fused(k_in, lw.attn_norm, d_fuse_b_, 1);
+      v = norm_fused(v_in, lw.attn_norm, d_fuse_c_, 2);
     } else {
       norm(attn_base, lw.attn_norm, hn);
       q_in = hn;
@@ -2265,9 +2273,9 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
           return false;
         }
       }
-      norm(d_fuse_a_, lw.attn_q_inp_norm, d_fuse_a_);
-      norm(d_fuse_b_, lw.attn_k_inp_norm, d_fuse_b_);
-      norm(d_fuse_c_, lw.attn_v_inp_norm, d_fuse_c_);
+      q_in = norm_fused(d_fuse_a_, lw.attn_q_inp_norm, d_fuse_a_, 0);
+      k = norm_fused(d_fuse_b_, lw.attn_k_inp_norm, d_fuse_b_, 1);
+      v = norm_fused(d_fuse_c_, lw.attn_v_inp_norm, d_fuse_c_, 2);
     }
     // Reference (Inkling2KeyValueProjection): dynamic taps are projected
     // from the post-norm K/V streams (same tensors feeding wk/wv below).
