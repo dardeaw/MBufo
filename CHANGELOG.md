@@ -41,7 +41,8 @@ Minor release since v1.4.1. Figures are Strix Halo unless a line says otherwise.
   D3 decisions are 1.5 to 2.6 times faster.
 - **Image generation**: VAE decode on the NPU, long matrix rows on all 32
   cores; at the new defaults FLUX.2-klein takes about 11.6 s and Z-Image
-  about 20 s.
+  about 20 s. On Krackan FLUX.2-klein went from 27.0 to 13.9 s and
+  Z-Image from 41 to 22.5 s.
 - **GPU models**: faster prefill for Inkling, Muse Glimmer and Qwen, and
   drafts for sampled requests on Glimmer, Inkling and Mistral 5 Nano.
 

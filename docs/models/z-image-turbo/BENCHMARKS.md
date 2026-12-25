@@ -5,20 +5,20 @@ Defaults: 512×512, 5 steps, text encoder in Q4. FLM does not support this model
 | Platform | One image |
 | --- | ---: |
 | Strix Halo | **19.8–20.2 s** |
-| Windows (Krackan, 22 GB RAM) | 41.2–41.9 s |
+| Windows (Krackan, 22 GB RAM) | **22.5–24.7 s** |
 
 Loading takes 22.0 s on Strix Halo. Peak memory is 10.0 GB.
 
 ## Steps
 
-| Steps | Windows (Krackan) | Quality |
-| ---: | ---: | --- |
-| 9 | — | Reference |
-| 7 | 55.0–56.4 s | Same |
-| 6 | 47.9–52.0 s | Same |
-| **5** | **41.2–41.9 s** | Same, small background details differ |
-| 4 | 33.6–34.4 s | Faint grid in fine texture |
-| 3 | 26.8–27.8 s | Visible grid |
+| Steps | Quality |
+| ---: | --- |
+| 9 | Reference |
+| 7 | Same |
+| 6 | Same |
+| **5** | Same, small background details differ |
+| 4 | Faint grid in fine texture |
+| 3 | Visible grid |
 
 ## Correctness
 
