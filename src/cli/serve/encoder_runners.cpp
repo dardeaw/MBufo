@@ -19,6 +19,7 @@
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
 #ifdef MBUFO_ENABLE_NPU
+#include "src/cli/serve/runners/runner_common.hpp"
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
 #endif
@@ -54,7 +55,6 @@ class Gemma2EmbeddingRunner final : public EmbeddingRunner {
       if (ids.back().size() > models::embeddinggemma2::kMaxTokens)
         return Refuse(error, "EmbeddingGemma 2 input exceeds the context window");
     }
-    const std::lock_guard<std::mutex> lock(mutex_);
     auto batch = model_->EmbedBatch(ids, error);
     if (!batch.has_value()) return std::nullopt;
     std::vector<EmbeddingResult> results(batch->size());
@@ -67,7 +67,6 @@ class Gemma2EmbeddingRunner final : public EmbeddingRunner {
   }
 
  private:
-  std::mutex mutex_;
   std::unique_ptr<models::embeddinggemma2::EngineModel> model_;
 };
 
@@ -96,14 +95,15 @@ class BgeM3EmbeddingRunner final : public EmbeddingRunner {
                       "bge-m3 tokenize failed or input exceeds context window");
       ids.push_back(std::move(*encoded));
     }
-    const std::lock_guard<std::mutex> lock(mutex_);
     if (on_npu_)
       return NpuBatch(ids, error);
+    const std::lock_guard<std::mutex> lock(mutex_);
     return Batched(ids, error);
   }
 
  private:
   models::bge_m3::EngineSession& Session() {
+    const std::lock_guard<std::mutex> lock(mutex_);
     if (session_ == nullptr) {
       session_ = std::make_unique<models::bge_m3::EngineSession>(model_.get());
       if (configure_) configure_(*session_);
@@ -445,10 +445,14 @@ class BgeRerankRunner final : public RerankRunner {
   std::optional<RerankResult> RerankBatch(const std::string& query,
                                           const std::vector<std::string>& documents,
                                           std::string* error) override {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    if (session_ == nullptr) {
-      session_ = std::make_unique<models::bge_reranker::EngineSession>(model_.get());
-      if (configure_) configure_(*session_);
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      if (session_ == nullptr) {
+        session_ =
+            std::make_unique<models::bge_reranker::EngineSession>(model_.get());
+        if (configure_)
+          configure_(*session_);
+      }
     }
     double total_ms = 0.0;
     std::size_t prompt_tokens = 0;
@@ -514,7 +518,6 @@ class NpuQwenEmbeddingRunner final : public EmbeddingRunner {
   std::string_view Kind() const noexcept override { return "npu-qwen-embedding"; }
   std::optional<std::vector<EmbeddingResult>> EmbedBatch(
       const std::vector<std::string>& texts, std::string* error) override {
-    const std::lock_guard<std::mutex> lock(mutex_);
     std::vector<core::npu::NpuTextEncoder::Ids> ids(texts.size());
     std::size_t total = 0;
     for (std::size_t i = 0; i < texts.size(); ++i) {
@@ -524,7 +527,8 @@ class NpuQwenEmbeddingRunner final : public EmbeddingRunner {
     }
     std::vector<std::vector<float>> rows;
     double ms = 0.0;
-    if (!enc_->ForwardBatch(ids, &rows, &ms, error))
+    if (!enc_->Submit(GlobalNpuScheduler(), core::npu::NpuWorkLane::kEmbedding,
+                      ids, &rows, &ms, error))
       return std::nullopt;
     std::vector<EmbeddingResult> results(texts.size());
     for (std::size_t i = 0; i < texts.size(); ++i) {
@@ -537,7 +541,6 @@ class NpuQwenEmbeddingRunner final : public EmbeddingRunner {
   }
 
  private:
-  std::mutex mutex_;
   mutable std::unique_ptr<core::npu::NpuQwen3Encoder> enc_;
 };
 
@@ -551,16 +554,15 @@ class NpuQwenRerankRunner final : public RerankRunner {
   std::optional<RerankResult> RerankBatch(const std::string& query,
                                           const std::vector<std::string>& documents,
                                           std::string* error) override {
-    const std::lock_guard<std::mutex> lock(mutex_);
     RerankResult result;
     if (!enc_->Score(query, documents, "", &result.scores,
-                     &result.prompt_tokens, &result.prefill_ms, error))
+                     &result.prompt_tokens, &result.prefill_ms, error,
+                     &GlobalNpuScheduler()))
       return std::nullopt;
     return result;
   }
 
  private:
-  std::mutex mutex_;
   mutable std::unique_ptr<core::npu::NpuQwen3Encoder> enc_;
 };
 #endif

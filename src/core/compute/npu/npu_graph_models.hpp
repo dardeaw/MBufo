@@ -89,12 +89,14 @@ public:
   [[nodiscard]] bool EncodeText(std::string_view text, Ids* ids,
                                 std::string* error) const;
   /// P(yes) that each document answers `query` (softmax over the yes/no logits
-  /// at the last token of the Qwen3-Reranker prompt).
+  /// at the last token of the Qwen3-Reranker prompt). Through `scheduler` when
+  /// given.
   [[nodiscard]] bool Score(std::string_view query,
                            std::span<const std::string> documents,
                            std::string_view instruction,
                            std::vector<float>* scores, std::size_t* tokens,
-                           double* ms, std::string* error);
+                           double* ms, std::string* error,
+                           NpuScheduler* scheduler = nullptr);
   /// The Qwen3-Reranker prompt for (query, document) as token ids.
   [[nodiscard]] Ids RenderPairIds(std::string_view query,
                                   std::string_view document,

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -374,6 +375,39 @@ void TestSharedAdmissionQueue() {
   assert(r_lost.ticket == 0 && r_lost.reject == AdmissionRejectReason::kDeviceLost);
 }
 
+// Succeeds; with a lock given, checks that the batch runs with the device held.
+class CountingJob final : public NpuBatchJob {
+public:
+  CountingJob(const void* group, std::size_t rows,
+              NpuDeviceLock* device = nullptr,
+              std::atomic<int>* batches = nullptr)
+      : group_(group), rows_(rows), device_(device), batches_(batches) {}
+  [[nodiscard]] const void* Group() const noexcept override { return group_; }
+  [[nodiscard]] std::size_t Rows() const noexcept override { return rows_; }
+  void RunBatch(std::span<NpuBatchJob* const> jobs) override {
+    if (device_ != nullptr) {
+      // From another thread: re-locking a timed_mutex on its owner is UB.
+      std::thread probe([this] {
+        NpuDeviceLock::Hold hold(device_, std::chrono::milliseconds{0});
+        assert(!hold.holds());
+      });
+      probe.join();
+    }
+    if (batches_ != nullptr)
+      batches_->fetch_add(1);
+    for (NpuBatchJob* job : jobs) {
+      assert(job->Group() == group_);
+      job->result.ok = true;
+    }
+  }
+
+private:
+  const void* group_;
+  std::size_t rows_;
+  NpuDeviceLock* device_;
+  std::atomic<int>* batches_;
+};
+
 void TestNpuSchedulerPumpAndCoalesce() {
   using mbufo::core::AdmissionRejectReason;
 
@@ -382,7 +416,7 @@ void TestNpuSchedulerPumpAndCoalesce() {
     NpuScheduler disabled_sched(mbufo::npu::NpuLaneConfig{});
     const auto res = disabled_sched.Submit(
         NpuWorkDesc{.lane = NpuWorkLane::kEmbedding, .seq_len = 8},
-        []() { return NpuWorkResult{.ok = true}; });
+        std::make_shared<CountingJob>(nullptr, 1));
     assert(!res.ok && res.ticket_id == 0 && res.error == "npu-disabled");
     assert(disabled_sched.pending() == 0);
   }
@@ -400,85 +434,62 @@ void TestNpuSchedulerPumpAndCoalesce() {
         .request_timeout = std::chrono::milliseconds{0},
     };
     NpuSchedulerOptions opts{
-        .max_coalesce_batch = 4,
+        .max_batch_jobs = 4,
+        .max_batch_rows = 192,
         .lock_acquire_timeout = std::chrono::milliseconds{5},
         .idle_poll_interval = std::chrono::milliseconds{5},
     };
-    std::atomic<int> coalesce_calls{0};
-    NpuScheduler sched(
-        cfg, policy, &dev_lock, opts,
-        [&](std::vector<NpuBatchEntry>& entries) {
-          // Pump must own NpuDeviceLock while running the coalesced batch
-          // (checked from a helper thread to avoid recursive timed_mutex UB).
-          std::thread probe([&] {
-            NpuDeviceLock::Hold h(&dev_lock, std::chrono::milliseconds{0});
-            assert(!h.holds());
-          });
-          probe.join();
-          coalesce_calls.fetch_add(1);
-          for (std::size_t i = 0; i < entries.size(); ++i) {
-            entries[i].result.ok = true;
-            entries[i].result.error =
-                "coalesced:" + std::to_string(entries.size()) + ":" +
-                entries[i].desc.client;
-          }
-        });
+    std::atomic<int> batches{0};
+    NpuScheduler sched(cfg, policy, &dev_lock, opts);
+    const int model = 0, other_model = 0;
+    const auto job = [&](const void* group, std::size_t rows) {
+      return std::make_shared<CountingJob>(group, rows, &dev_lock, &batches);
+    };
 
     // External holder blocks admission until released.
     NpuDeviceLock::Hold ext_hold(&dev_lock, std::chrono::milliseconds{50});
     assert(ext_hold.holds());
 
-    auto e1 = sched.SubmitAsync(
-        NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
-                    .seq_len = 64,
-                    .client = "emb_client",
-                    .coalesce_key = "emb-64"},
-        []() { return NpuWorkResult{.ok = true}; });
-    auto e2 = sched.SubmitAsync(
-        NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
-                    .seq_len = 64,
-                    .client = "emb_client",
-                    .coalesce_key = "emb-64"},
-        []() { return NpuWorkResult{.ok = true}; });
-    auto e3 = sched.SubmitAsync(
-        NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
-                    .seq_len = 64,
-                    .client = "emb_client",
-                    .coalesce_key = "emb-64"},
-        []() { return NpuWorkResult{.ok = true}; });
+    auto e1 = sched.SubmitAsync(NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
+                                            .seq_len = 64,
+                                            .client = "emb_client"},
+                                job(&model, 64));
+    auto e2 = sched.SubmitAsync(NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
+                                            .seq_len = 64,
+                                            .client = "emb_client"},
+                                job(&model, 64));
+    auto e3 = sched.SubmitAsync(NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
+                                            .seq_len = 64,
+                                            .client = "emb_client"},
+                                job(&model, 64));
     // Per-client cap check while blocked on device lock.
-    auto e_over = sched.Submit(
-        NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
-                    .seq_len = 64,
-                    .client = "emb_client",
-                    .coalesce_key = "emb-64"},
-        []() { return NpuWorkResult{.ok = true}; });
+    auto e_over = sched.Submit(NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
+                                           .seq_len = 64,
+                                           .client = "emb_client"},
+                               job(&model, 64));
     assert(!e_over.ok &&
            e_over.reject_reason == AdmissionRejectReason::kClientQueueFull);
 
     // Enqueue 1 cancel + 1 short timeout -> hits max_pending=5.
-    auto h_cancel = sched.SubmitAsync(
-        NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
-                    .seq_len = 64,
-                    .client = "cancel_client",
-                    .coalesce_key = "emb-64"},
-        []() { return NpuWorkResult{.ok = true}; });
-    auto h_timeout = sched.SubmitAsync(
-        NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
-                    .seq_len = 64,
-                    .client = "timeout_client",
-                    .coalesce_key = "emb-64",
-                    .timeout = std::chrono::milliseconds{15}},
-        []() { return NpuWorkResult{.ok = true}; });
+    auto h_cancel =
+        sched.SubmitAsync(NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
+                                      .seq_len = 64,
+                                      .client = "cancel_client"},
+                          job(&model, 64));
+    auto h_timeout =
+        sched.SubmitAsync(NpuWorkDesc{.lane = NpuWorkLane::kEmbedding,
+                                      .seq_len = 64,
+                                      .client = "timeout_client",
+                                      .timeout = std::chrono::milliseconds{15}},
+                          job(&model, 64));
     assert(e1.valid() && e2.valid() && e3.valid() && h_cancel.valid() &&
            h_timeout.valid());
 
     // Queue full (5 items pending).
-    auto q_full = sched.Submit(
-        NpuWorkDesc{.lane = NpuWorkLane::kReranker,
-                    .seq_len = 16,
-                    .client = "full_client"},
-        []() { return NpuWorkResult{.ok = true}; });
+    auto q_full = sched.Submit(NpuWorkDesc{.lane = NpuWorkLane::kReranker,
+                                           .seq_len = 16,
+                                           .client = "full_client"},
+                               job(&model, 64));
     assert(!q_full.ok && q_full.reject_reason == AdmissionRejectReason::kQueueFull);
 
     // Pump should not admit while external lock is held.
@@ -491,12 +502,10 @@ void TestNpuSchedulerPumpAndCoalesce() {
     assert(!r_timeout.ok && r_timeout.reject_reason == AdmissionRejectReason::kTimeout);
 
     // Different lane must NOT coalesce with kEmbedding items.
-    auto rr = sched.SubmitAsync(
-        NpuWorkDesc{.lane = NpuWorkLane::kReranker,
-                    .seq_len = 16,
-                    .client = "rerank_client",
-                    .coalesce_key = "rerank-16"},
-        []() { return NpuWorkResult{.ok = true, .error = "single-rerank"}; });
+    auto rr = sched.SubmitAsync(NpuWorkDesc{.lane = NpuWorkLane::kReranker,
+                                            .seq_len = 16,
+                                            .client = "rerank_client"},
+                                job(&other_model, 16));
     assert(rr.valid());
 
     // Release external device lock: pump admits 3-item coalesced batch + 1 rerank.
@@ -508,9 +517,8 @@ void TestNpuSchedulerPumpAndCoalesce() {
     assert(re1.ok && re2.ok && re3.ok);
     assert(re1.coalesced_batch_size == 3 && re2.coalesced_batch_size == 3 &&
            re3.coalesced_batch_size == 3);
-    assert(coalesce_calls.load() == 1);
-    assert(r_rr.ok && r_rr.coalesced_batch_size == 1 &&
-           r_rr.error == "single-rerank");
+    assert(batches.load() == 2);
+    assert(r_rr.ok && r_rr.coalesced_batch_size == 1);
     assert(sched.pending() == 0);
   }
 
@@ -523,15 +531,15 @@ void TestNpuSchedulerPumpAndCoalesce() {
     NpuScheduler sched(dec_cfg, {}, &dev_lock);
     auto h = sched.SubmitAsync(
         NpuWorkDesc{.lane = NpuWorkLane::kDecide, .seq_len = 1},
-        []() { return NpuWorkResult{.ok = true}; });
+        std::make_shared<CountingJob>(nullptr, 1));
     assert(h.valid());
     sched.SetDeviceLost();
     assert(sched.device_lost());
     const auto res_wait = h.Wait();
     assert(!res_wait.ok && res_wait.reject_reason == AdmissionRejectReason::kDeviceLost);
-    const auto res_after = sched.Submit(
-        NpuWorkDesc{.lane = NpuWorkLane::kDecide, .seq_len = 1},
-        []() { return NpuWorkResult{.ok = true}; });
+    const auto res_after =
+        sched.Submit(NpuWorkDesc{.lane = NpuWorkLane::kDecide, .seq_len = 1},
+                     std::make_shared<CountingJob>(nullptr, 1));
     assert(!res_after.ok &&
            res_after.reject_reason == AdmissionRejectReason::kDeviceLost);
   }

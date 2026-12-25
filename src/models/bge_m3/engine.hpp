@@ -34,6 +34,7 @@
 
 namespace mbufo::core::npu {
 class NpuScheduler;
+enum class NpuWorkLane : std::uint8_t;
 }
 
 namespace mbufo::models::bge_m3 {
@@ -156,7 +157,8 @@ class EngineModel final : public core::engine::DeviceMemoryOwner {
   [[nodiscard]] bool RunNpuCls(
       std::span<const std::vector<std::uint32_t>> texts,
       std::vector<std::vector<float>>* cls_out, double* prefill_ms,
-      std::string* error_msg) const;
+      std::string* error_msg, core::npu::NpuScheduler* scheduler = nullptr,
+      core::npu::NpuWorkLane lane = {}) const;
 
 private:
   EngineModel();

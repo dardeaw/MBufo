@@ -120,26 +120,12 @@ std::optional<std::vector<std::vector<float>>> EngineSession::NpuCls(
       *error_msg = message;
     return std::optional<std::vector<std::vector<float>>>{};
   };
-  std::size_t total = 0;
-  for (const auto& p : pairs)
-    total += p.size();
   std::vector<std::vector<float>> cls;
   std::string run_err;
-  const auto sched_res = mbufo::core::npu::RunLaneSync(
-      *npu_scheduler_,
-      mbufo::core::npu::NpuWorkDesc{
-          .lane = mbufo::core::npu::NpuWorkLane::kReranker,
-          .seq_len = total,
-          .client = "bge-reranker",
-          .coalesce_key = "bge-reranker"},
-      [&]() {
-        mbufo::core::npu::NpuWorkResult wr;
-        wr.ok = model_->Encoder().RunNpuCls(pairs, &cls, prefill_ms, &run_err);
-        wr.error = wr.ok ? "ok" : run_err;
-        return wr;
-      });
-  if (!sched_res.ok)
-    return refuse("bge-reranker NPU: " + sched_res.error);
+  if (!model_->Encoder().RunNpuCls(pairs, &cls, prefill_ms, &run_err,
+                                   npu_scheduler_,
+                                   core::npu::NpuWorkLane::kReranker))
+    return refuse("bge-reranker NPU: " + run_err);
   for (const auto& row : cls)
     if (row.size() != model_->Head().hidden_size)
       return refuse("bge-reranker NPU: CLS hidden size mismatch");
@@ -274,6 +260,7 @@ std::optional<std::vector<float>> EngineSession::ScoreBatch(
     if (prompt_tokens != nullptr) *prompt_tokens = tokens;
     return scores;
   }
+  const std::lock_guard<std::mutex> lock(scratch_mu_);
   const auto& encoder = model_->Encoder();
   const std::size_t hidden = model_->Head().hidden_size;
 #ifdef ENGINE_ENABLE_HIP

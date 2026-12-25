@@ -43,7 +43,8 @@ namespace mbufo::models::bge_reranker {
 class EngineModel;
 
 /// One rerank session: caller-owned scratch, synchronous single-sequence
-/// Score. Sessions are not thread-safe; models are freely shared.
+/// Score. ScoreBatch may be called from several threads, which lets the NPU
+/// scheduler batch their requests; nothing else here is thread-safe.
 class EngineSession {
 public:
   explicit EngineSession(const EngineModel* model);
@@ -109,6 +110,7 @@ private:
 
   const EngineModel* model_;
   bge_m3::BgeM3Scratch scratch_;
+  std::mutex scratch_mu_;  ///< off the NPU one batch runs at a time
   mbufo::npu::NpuLaneConfig npu_config_{};
   mbufo::core::npu::NpuScheduler* npu_scheduler_{nullptr};
 };

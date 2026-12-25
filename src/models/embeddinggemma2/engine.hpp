@@ -83,8 +83,8 @@ class EngineModel final : public core::engine::DeviceMemoryOwner {
 
   /// One device forward over many sequences (concatenated rows, per-sequence
   /// attention and pooling); results are in input order. Groups that exceed the
-  /// envelope (kMaxTokens rows, 64 sequences) are split internally. Not
-  /// thread-safe; the caller serializes.
+  /// envelope (kMaxTokens rows, 64 sequences) are split internally. May be
+  /// called from several threads, which lets the NPU scheduler batch them.
   [[nodiscard]] std::optional<std::vector<EmbedResult>> EmbedBatch(
       std::span<const std::vector<std::uint32_t>> batch,
       std::string* error_msg = nullptr);
@@ -126,6 +126,7 @@ class EngineModel final : public core::engine::DeviceMemoryOwner {
    mbufo::npu::NpuLaneConfig npu_config_{};
    mbufo::core::npu::NpuScheduler* npu_scheduler_{nullptr};
    mutable std::mutex npu_mu_;
+   std::mutex gpu_mu_;  ///< the GPU runs one batch at a time
    mutable bool npu_weights_resident_{false};
    struct NpuState;
    mutable std::shared_ptr<NpuState> npu_;

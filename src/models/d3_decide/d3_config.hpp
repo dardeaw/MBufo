@@ -24,8 +24,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -113,10 +116,25 @@ enum class DecideNpuRoute : std::uint8_t { kNone = 0, kIron };
   return DecideNpuRoute::kNone;
 }
 
+using DecideWork = std::function<mbufo::core::npu::NpuWorkResult()>;
+
+/// One decision request; decisions are not batched yet, so it runs alone.
+class DecideJob final : public mbufo::core::npu::NpuBatchJob {
+public:
+  explicit DecideJob(DecideWork work) : work_(std::move(work)) {}
+  [[nodiscard]] const void* Group() const noexcept override { return nullptr; }
+  [[nodiscard]] std::size_t Rows() const noexcept override { return 1; }
+  void RunBatch(std::span<mbufo::core::npu::NpuBatchJob* const>) override {
+    result = work_();
+  }
+
+private:
+  DecideWork work_;
+};
+
 [[nodiscard]] inline mbufo::core::npu::NpuWorkResult RunDecideSync(
     mbufo::core::npu::NpuScheduler& scheduler, const DecideRequest& req,
-    bool weights_resident = false,
-    mbufo::core::npu::NpuWork custom_work = {}) {
+    bool weights_resident = false, DecideWork custom_work = {}) {
   if (req.questions.empty()) {
     return mbufo::core::npu::NpuWorkResult{
         .ok = false, .error = "d3-decide empty questions"};
@@ -135,20 +153,17 @@ enum class DecideNpuRoute : std::uint8_t { kNone = 0, kIron };
           .error = "d3-decide NPU IRON runtime bridge not bound yet"};
     };
   }
-  return mbufo::core::npu::RunLaneSync(
-      scheduler,
+  return scheduler.Submit(
       mbufo::core::npu::NpuWorkDesc{
           .lane = mbufo::core::npu::NpuWorkLane::kDecide,
           .seq_len = req.questions.size(),
-          .client = "d3-decide",
-          .coalesce_key = "d3-decide"},
-      std::move(custom_work));
+          .client = "d3-decide"},
+      std::make_shared<DecideJob>(std::move(custom_work)));
 }
 
 [[nodiscard]] inline mbufo::core::npu::NpuWorkResult RunDecideSync(
     mbufo::core::npu::NpuScheduler* scheduler, const DecideRequest& req,
-    bool weights_resident = false,
-    mbufo::core::npu::NpuWork custom_work = {}) {
+    bool weights_resident = false, DecideWork custom_work = {}) {
   if (scheduler == nullptr) {
     return mbufo::core::npu::NpuWorkResult{
         .ok = false, .error = "npu-disabled-or-unready"};

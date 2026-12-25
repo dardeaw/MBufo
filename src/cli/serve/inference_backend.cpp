@@ -25,6 +25,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -37,6 +38,7 @@
 #include "src/cli/serve/npu_warmup.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/engine/moe_contract.hpp"  // HIP-free; used unguarded below.
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
@@ -46,7 +48,6 @@
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/vision/image_cache.hpp"
-#include "src/core/engine/moe_contract.hpp"  // HIP-free; used unguarded below.
 
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/core/hip/committed_backing.hpp"
@@ -203,12 +204,14 @@ struct InferenceBackend::Impl {
   // (EmbeddingGemma 2, bge-m3, bge-reranker) installs its runner at load with
   // a null key; Qwen embedding / reranking runners are built lazily on the
   // shared Qwen weights and keyed by the model identity, so a reload retires
-  // the stale one. encoder_mutex guards the pointers; each runner serializes
-  // its own device use.
+  // the stale one. encoder_mutex guards the pointers only: a request copies the
+  // pointer and holds encoder_use shared while it runs, so that requests reach
+  // the NPU scheduler together; eject takes encoder_use exclusively.
   mutable std::mutex encoder_mutex;
-  std::unique_ptr<EmbeddingRunner> embedder;
+  mutable std::shared_mutex encoder_use;
+  std::shared_ptr<EmbeddingRunner> embedder;
   const void* embedder_key{nullptr};
-  std::unique_ptr<RerankRunner> reranker;
+  std::shared_ptr<RerankRunner> reranker;
   const void* reranker_key{nullptr};
   std::string device_target{"gpu"};
 #endif
@@ -274,6 +277,7 @@ void InferenceBackend::ReleaseDeviceMemory() const {
   }
   {
     const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
+    const std::unique_lock<std::shared_mutex> idle(impl_->encoder_use);
     if (impl_->embedder != nullptr) impl_->embedder->ReleaseAllDeviceMemory();
     if (impl_->reranker != nullptr) impl_->reranker->ReleaseAllDeviceMemory();
   }
@@ -2810,7 +2814,7 @@ std::optional<RerankResult> InferenceBackend::Rerank(
   if (current == nullptr) return refuse("no model is loaded");
   if (query.empty()) return refuse("rerank query must not be empty");
   if (documents.empty()) return refuse("rerank documents must not be empty");
-  const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
+  std::unique_lock<std::mutex> lock(impl_->encoder_mutex);
   // A dedicated reranker (bge-reranker) was installed at load with a null key.
   // Otherwise the Qwen yes/no head shares the loaded Qwen weights and is
   // (re)built whenever the model identity changes.
@@ -2843,7 +2847,10 @@ std::optional<RerankResult> InferenceBackend::Rerank(
       impl_->reranker_key = key;
     }
   }
-  return impl_->reranker->RerankBatch(query, documents, error);
+  const auto runner = impl_->reranker;
+  const std::shared_lock<std::shared_mutex> in_use(impl_->encoder_use);
+  lock.unlock();
+  return runner->RerankBatch(query, documents, error);
 #else
   (void)query;
   (void)documents;
@@ -2866,7 +2873,7 @@ std::optional<std::vector<EmbeddingResult>> InferenceBackend::EmbedBatch(
   const auto current = impl_->Snapshot();
   if (current == nullptr) return refuse("no model is loaded");
   if (texts.empty()) return refuse("embedding input must not be empty");
-  const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
+  std::unique_lock<std::mutex> lock(impl_->encoder_mutex);
   if (impl_->embedder == nullptr || impl_->embedder_key != nullptr) {
     if (current->scheduler == nullptr) {
       impl_->embedder.reset();
@@ -2913,7 +2920,10 @@ std::optional<std::vector<EmbeddingResult>> InferenceBackend::EmbedBatch(
       impl_->embedder_key = key;
     }
   }
-  return impl_->embedder->EmbedBatch(texts, error);
+  const auto runner = impl_->embedder;
+  const std::shared_lock<std::shared_mutex> in_use(impl_->encoder_use);
+  lock.unlock();
+  return runner->EmbedBatch(texts, error);
 #else
   (void)texts;
   if (error != nullptr) *error = "embeddings require the HIP backend";

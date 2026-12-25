@@ -1,21 +1,24 @@
 #pragma once
 // The one flow of every text encoder on the NPU (embedding and reranking).
 //
-// NpuTextEncoder owns the forward: it stacks the texts of a request into
-// batches, runs a start that texts share only once, and sends short inputs to
-// the host when the host is faster. A model says what its graph, limits and
-// crossover are and has no forward of its own, so it cannot opt out of any of
-// this and gains from every later speed-up here.
+// NpuTextEncoder owns the forward: it stacks the texts of a request, and of the
+// requests that wait at the same time (Submit), into batches, runs a start that
+// texts share only once, and sends short inputs to the host when the host is
+// faster. A model says what its graph, limits and crossover are and has no
+// forward of its own, so it cannot opt out of any of this and gains from every
+// later speed-up here.
 //
 // Compiled only when MBUFO_ENABLE_NPU=ON.
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "src/core/compute/npu/npu_op_graph.hpp"
+#include "src/core/compute/npu/npu_scheduler.hpp"
 
 namespace mbufo::core::npu {
 
@@ -29,6 +32,14 @@ public:
 
   /// Longest text the model accepts.
   [[nodiscard]] virtual std::size_t MaxTokens() const noexcept = 0;
+
+  /// ForwardBatch through the scheduler, together with other waiting requests
+  /// for this model. The way to serve; `ms` is this request's share of the
+  /// batch. Not from the scheduler's own thread.
+  [[nodiscard]] bool Submit(NpuScheduler& scheduler, NpuWorkLane lane,
+                            std::span<const Ids> texts,
+                            std::vector<std::vector<float>>* rows, double* ms,
+                            std::string* error, std::size_t keep = 0);
 
   /// One output row (pooled vector or logits) per text, in input order. All or
   /// nothing: false carries a reason in `error`. `keep` tokens at the start of
@@ -77,11 +88,13 @@ protected:
   graph::WeightStore store_;
 
 private:
+  class Job;
   [[nodiscard]] bool KeepFasterRoute(std::string* error);
 
   graph::GraphExecutor npu_, host_;
   std::size_t cpu_max_tokens_{0};
   bool causal_{false};
+  std::mutex run_mu_;
   Ids last_prefix_;
   graph::RunStats stats_;
 };

@@ -350,7 +350,8 @@ bool NpuQwen3Encoder::Score(std::string_view query,
                             std::span<const std::string> documents,
                             std::string_view instruction,
                             std::vector<float>* scores, std::size_t* tokens,
-                            double* ms, std::string* error) {
+                            double* ms, std::string* error,
+                            NpuScheduler* scheduler) {
   if (role_ != Role::kReranker)
     return SetErr(error, "NpuQwen3Encoder: not a reranker");
   std::vector<Ids> pairs;
@@ -371,7 +372,9 @@ bool NpuQwen3Encoder::Score(std::string_view query,
       ++keep;
   }
   std::vector<std::vector<float>> logits;
-  if (!ForwardBatch(pairs, &logits, ms, error, keep))
+  if (scheduler != nullptr ? !Submit(*scheduler, NpuWorkLane::kReranker, pairs,
+                                     &logits, ms, error, keep)
+                           : !ForwardBatch(pairs, &logits, ms, error, keep))
     return false;
   scores->clear();
   for (const std::vector<float>& l : logits) {  // probe order = {no, yes}

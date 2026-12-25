@@ -650,6 +650,7 @@ std::optional<std::vector<EmbedResult>> EngineModel::EmbedBatch(
   }
   std::optional<std::vector<EmbedResult>> on_npu;
   if (NpuEmbedBatch(batch, &on_npu, error_msg)) return on_npu;
+  const std::lock_guard<std::mutex> lock(gpu_mu_);
   std::vector<EmbedResult> results(batch.size());
   if (hip_ == nullptr) {
     auto state = std::make_unique<HipState>();

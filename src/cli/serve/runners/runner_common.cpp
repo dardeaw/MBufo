@@ -184,8 +184,11 @@ mbufo::npu::NpuLaneConfig NpuLaneConfigForDevice(const std::string& device) {
   return cfg;
 }
 mbufo::core::npu::NpuScheduler& GlobalNpuScheduler() {
+  // One queue for all callers; the HTTP layer already bounds how many there
+  // are.
   static mbufo::core::npu::NpuScheduler scheduler(
-      NpuLaneConfigForDevice("npu"));
+      NpuLaneConfigForDevice("npu"),
+      {.max_pending = 256, .max_pending_per_client = 256});
   return scheduler;
 }
 #else

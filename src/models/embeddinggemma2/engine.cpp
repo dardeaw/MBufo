@@ -17,10 +17,40 @@ namespace mbufo::models::embeddinggemma2 {
 #ifdef MBUFO_ENABLE_NPU
 struct EngineModel::NpuState {
   // Every text encoder's shared flow (npu_text_encoder.hpp), Q8.
-  mbufo::core::npu::NpuGraphEmbGemma2 encoder;
+  core::npu::NpuGraphEmbGemma2 encoder;
   // Set only when the user asks for Q4 weights, which the graph does not have.
-  std::unique_ptr<mbufo::core::npu::NpuEmbGemma2Runtime> q4;
+  std::unique_ptr<core::npu::NpuEmbGemma2Runtime> q4;
 };
+
+namespace {
+// The Q4 runtime has no batched forward: its texts run one after the other.
+class Q4Job final : public core::npu::NpuBatchJob {
+public:
+  Q4Job(core::npu::NpuEmbGemma2Runtime* runtime,
+        std::span<const std::vector<std::uint32_t>> texts)
+      : runtime_(runtime), texts_(texts) {}
+  [[nodiscard]] const void* Group() const noexcept override { return nullptr; }
+  [[nodiscard]] std::size_t Rows() const noexcept override { return 0; }
+  void RunBatch(std::span<core::npu::NpuBatchJob* const>) override {
+    result.ok = true;
+    for (const auto& ids : texts_) {
+      double one_ms = 0.0;
+      if (!runtime_->Forward(ids, &rows.emplace_back(), &one_ms,
+                             &result.error)) {
+        result.ok = false;
+        return;
+      }
+      ms += one_ms;
+    }
+  }
+  std::vector<std::vector<float>> rows;
+  double ms{0.0};
+
+private:
+  core::npu::NpuEmbGemma2Runtime* runtime_;
+  std::span<const std::vector<std::uint32_t>> texts_;
+};
+}  // namespace
 #else
 struct EngineModel::NpuState {};
 #endif
@@ -32,14 +62,12 @@ bool EngineModel::LoadNpuWeights(std::string* error_msg) {
   bool ok = false;
   if (quant != nullptr &&
       (std::string(quant) == "q4" || std::string(quant) == "Q4")) {
-    state->q4 = std::make_unique<mbufo::core::npu::NpuEmbGemma2Runtime>();
+    state->q4 = std::make_unique<core::npu::NpuEmbGemma2Runtime>();
     ok = state->q4->InitQuant(*reader_, config_,
-                              mbufo::core::npu::NpuQuantMode::kQ4Q4nx, "",
-                              error_msg);
+                              core::npu::NpuQuantMode::kQ4Q4nx, "", error_msg);
   } else {
-    ok = state->encoder.Init(*reader_, config_,
-                             mbufo::core::npu::graph::LinearBackend::kNpuQ8,
-                             error_msg);
+    ok = state->encoder.Init(
+        *reader_, config_, core::npu::graph::LinearBackend::kNpuQ8, error_msg);
   }
   std::lock_guard<std::mutex> lock(npu_mu_);
   if (!ok) {
@@ -102,33 +130,22 @@ bool EngineModel::NpuEmbedBatch(
   std::vector<std::vector<float>> rows;
   double ms = 0.0;
   std::string run_err;
-  const auto sched_res = mbufo::core::npu::RunLaneSync(
-      *npu_scheduler_,
-      mbufo::core::npu::NpuWorkDesc{
-          .lane = mbufo::core::npu::NpuWorkLane::kEmbedding,
-          .seq_len = total,
-          .client = "embeddinggemma2",
-          .coalesce_key = "embeddinggemma2"},
-      [&]() {
-        mbufo::core::npu::NpuWorkResult wr;
-        if (st->q4 == nullptr) {
-          wr.ok = st->encoder.ForwardBatch(texts, &rows, &ms, &run_err);
-        } else {
-          wr.ok = true;
-          for (const auto& ids : texts) {
-            double one_ms = 0.0;
-            wr.ok = wr.ok && st->q4->Forward(ids, &rows.emplace_back(), &one_ms,
-                                             &run_err);
-            ms += one_ms;
-          }
-        }
-        wr.error = wr.ok ? "ok" : run_err;
-        return wr;
-      });
-  if (!sched_res.ok) {
-    if (error_msg != nullptr) {
-      *error_msg = "embeddinggemma2 NPU: " + sched_res.error;
-    }
+  const auto job = [&] {
+    if (st->q4 == nullptr)
+      return st->encoder.Submit(*npu_scheduler_,
+                                core::npu::NpuWorkLane::kEmbedding, texts,
+                                &rows, &ms, &run_err);
+    const auto q4 = std::make_shared<Q4Job>(st->q4.get(), texts);
+    const auto done = npu_scheduler_->Submit(
+        {.lane = core::npu::NpuWorkLane::kEmbedding, .seq_len = total}, q4);
+    rows = std::move(q4->rows);
+    ms = q4->ms;
+    run_err = done.error;
+    return done.ok;
+  };
+  if (!job()) {
+    if (error_msg != nullptr)
+      *error_msg = "embeddinggemma2 NPU: " + run_err;
     *out = std::nullopt;
     return true;
   }

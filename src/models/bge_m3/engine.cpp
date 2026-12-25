@@ -68,7 +68,9 @@ void EngineModel::UnloadNpuWeights() const {
 
 bool EngineModel::RunNpuCls(std::span<const std::vector<std::uint32_t>> texts,
                             std::vector<std::vector<float>>* cls_out,
-                            double* prefill_ms, std::string* error_msg) const {
+                            double* prefill_ms, std::string* error_msg,
+                            core::npu::NpuScheduler* scheduler,
+                            core::npu::NpuWorkLane lane) const {
 #ifdef MBUFO_ENABLE_NPU
   std::shared_ptr<NpuState> state;
   {
@@ -81,12 +83,17 @@ bool EngineModel::RunNpuCls(std::span<const std::vector<std::uint32_t>> texts,
       *error_msg = "bge-m3 NPU weights not loaded";
     return false;
   }
-  return state->graph_runtime.ForwardBatch(texts, cls_out, prefill_ms,
-                                           error_msg);
+  return scheduler != nullptr
+             ? state->graph_runtime.Submit(*scheduler, lane, texts, cls_out,
+                                           prefill_ms, error_msg)
+             : state->graph_runtime.ForwardBatch(texts, cls_out, prefill_ms,
+                                                 error_msg);
 #else
   (void)texts;
   (void)cls_out;
   (void)prefill_ms;
+  (void)scheduler;
+  (void)lane;
   if (error_msg != nullptr) {
     *error_msg = "bge-m3 NPU runtime disabled (MBUFO_ENABLE_NPU=OFF)";
   }
@@ -155,21 +162,9 @@ EngineSession::SyncNpuBatch(std::span<const std::vector<std::uint32_t>> texts,
   std::vector<std::vector<float>> cls;
   double prefill_ms = 0.0;
   std::string run_err;
-  const auto sched_res = mbufo::core::npu::RunLaneSync(
-      *npu_scheduler_,
-      mbufo::core::npu::NpuWorkDesc{
-          .lane = mbufo::core::npu::NpuWorkLane::kEmbedding,
-          .seq_len = total,
-          .client = "bge-m3",
-          .coalesce_key = "bge-m3"},
-      [&]() {
-        mbufo::core::npu::NpuWorkResult wr;
-        wr.ok = model_->RunNpuCls(texts, &cls, &prefill_ms, &run_err);
-        wr.error = wr.ok ? "ok" : run_err;
-        return wr;
-      });
-  if (!sched_res.ok)
-    return refuse("bge-m3 NPU: " + sched_res.error);
+  if (!model_->RunNpuCls(texts, &cls, &prefill_ms, &run_err, npu_scheduler_,
+                         core::npu::NpuWorkLane::kEmbedding))
+    return refuse("bge-m3 NPU: " + run_err);
   std::vector<SyncResult> results(texts.size());
   for (std::size_t i = 0; i < texts.size(); ++i) {
     results[i].values = std::move(cls[i]);

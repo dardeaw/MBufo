@@ -2649,6 +2649,19 @@ void HttpServer::run(bool handle_signals) {
     (void)net::SetBlocking(client_fd);
 
     reap_workers();
+    // A client that reconnects as soon as it has its answer can be faster than
+    // the worker that sent it; requests answered as one batch all do so at
+    // once.
+    for (int wait = 0; wait < 20 && !stopped_.load(std::memory_order_acquire);
+         ++wait) {
+      {
+        const std::lock_guard<std::mutex> lock(workers_mutex_);
+        if (workers_.size() < options_.max_connections)
+          break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{2});
+      reap_workers();
+    }
     auto worker = std::make_unique<ConnectionWorker>();
     ConnectionWorker* const worker_ptr = worker.get();
     bool overloaded = false;

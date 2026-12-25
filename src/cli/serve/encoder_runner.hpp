@@ -2,8 +2,10 @@
 // TextModelRunner. A model kind that serves /v1/embeddings or /v1/reranking
 // implements one of these. The batch entry point is the only one and is pure
 // virtual: there is no per-text call and no ready-made loop to fall back on.
-// NPU models get their batching from core::npu::NpuTextEncoder. The serve layer
-// passes a single text or a single query is a batch of one.
+// Both calls may come from several threads at once, so that
+// core::npu::NpuScheduler can put waiting requests into one batch; a runner
+// that cannot do that locks inside. The owner waits for running calls before
+// ReleaseAllDeviceMemory.
 #ifndef MBUFO_CLI_SERVE_ENCODER_RUNNER_HPP_
 #define MBUFO_CLI_SERVE_ENCODER_RUNNER_HPP_
 
