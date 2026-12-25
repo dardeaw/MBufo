@@ -1,6 +1,6 @@
 # MBufo
 
-專為 AMD Strix Halo（`gfx1151`）打造的高併發推論引擎，面向生產環境，在公平排程下同時服務多種模型與多種量化格式，並以 FlashAttention、Split-K 解碼注意力和高效的 KV 快取壓縮節省記憶體。
+面向 Linux 與 Windows 的 AMD Ryzen AI／XDNA2 APU（`gfx1150`/`gfx1151`/`gfx1152`/`gfx1153`）高併發多模態推論引擎，支援 GPU、NPU 與 CPU 異構後端，在公平排程下同時服務多種模型與量化格式，並以 FlashAttention、Split-K 解碼注意力和高效的 KV 快取壓縮節省記憶體。
 
 最初源自 [gufo](https://github.com/gufo-org/gufo)，之後已大幅重寫。
 
@@ -31,7 +31,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 - **低精度運算與量化格式**（[§3](#3-低精度計算與成本優化)）：支援 K 系列、IQ4、MXFP4、ROCmFP4 等降低記憶體頻寬與成本，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)。
 - **多模型 MCP Server**（[§4](#4-啟動admin-與-mcp-指南)）：單一端點統一整合 MCP 工具，涵蓋對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖等所有已載入模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
 - **AMD APU 與 NPU 家族覆蓋**：支援 Strix Halo（gfx1151）、Gorgon Halo（Ryzen AI Max+ 400 系列）、Strix Point（gfx1150，Ryzen AI 9 HX）與 Kraken Point / Krackan（gfx1152，Ryzen AI 7 350）及 XDNA2 NPU。
-- **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux（Strix Halo）與 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
+- **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux 與 Windows（含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
 - **NPU 異構優化**：大矩陣交給 XDNA2 NPU，吃帶寬的工作留在 CPU。與 `FLM v1.0.16` 都用預設值相比：Qwen3.5-4B 輸出 1.34 倍、4 個客戶端 2.6 倍，Qwen3.5-2B 1.8 倍與 3.1 倍，D3-Decide 1.4 倍，embedding 8 倍，Whisper-V3-Turbo 首次請求 2 倍、暖機後相當（[基準測試](docs/BENCHMARKS.md)）。
 
 **目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-效能與高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#4-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
@@ -290,7 +290,7 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 
 ## 從原始碼建置
 
-目標環境為 Linux x86-64 上的 AMD Strix Halo（`gfx1151`）。編譯流程與上游標準完全一致：
+主要目標環境為 Linux x86-64 上的 AMD `gfx1150`/`gfx1151`/`gfx1152`/`gfx1153`（Strix Halo `gfx1151` 已實機驗證）；Windows NPU 建置見 [docs/WINDOWS_NPU_PORT.md](docs/WINDOWS_NPU_PORT.md)。編譯流程與上游標準完全一致：
 
 ```sh
 cmake --preset release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
