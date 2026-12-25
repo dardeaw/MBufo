@@ -1,5 +1,29 @@
 # KV Cache
 
+## Contents
+
+- [What "KV cache" means here](#what-kv-cache-means-here)
+- [Why it exists](#why-it-exists)
+- [The shape of the system](#the-shape-of-the-system)
+- [Finding reuse](#finding-reuse)
+  - [Worked example](#worked-example)
+- [Concurrent requests sharing a prefix](#concurrent-requests-sharing-a-prefix)
+- [What gets retained](#what-gets-retained)
+  - [Learned divergence points](#learned-divergence-points)
+- [Invariants](#invariants)
+- [Limits](#limits)
+  - [Component-cache budgets](#component-cache-budgets)
+- [The disk tier](#the-disk-tier)
+- [What invalidates reuse](#what-invalidates-reuse)
+- [Observing it](#observing-it)
+- [Verifying changes](#verifying-changes)
+- [Blocked (quantized) attention cache](#blocked-quantized-attention-cache)
+  - [Narrow value precision (`k8v4`)](#narrow-value-precision-k8v4)
+  - [Auditing the blocked cache offline](#auditing-the-blocked-cache-offline)
+- [Known gaps](#known-gaps)
+
+---
+
 ## What "KV cache" means here
 
 Two different things share the name. Keeping them apart avoids most of the
