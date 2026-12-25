@@ -1601,7 +1601,23 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                               const QuantWeightMatrix& W, float* C,
                               const float* bias, double* npu_ms_accum,
                               std::string* error) {
-  return RunGemm(A, nullptr, M, W, C, bias, npu_ms_accum, error);
+  const Output out{C, W.N, bias};
+  return RunGemm(A, nullptr, M, W, {&out, 1}, npu_ms_accum, error);
+}
+
+bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
+                              const QuantWeightMatrix& W,
+                              std::span<const Output> outs,
+                              double* npu_ms_accum, std::string* error) {
+  std::size_t n = 0;
+  for (const Output& o : outs)
+    n += o.c != nullptr ? o.n : 0;
+  if (W.cpu_w_nk != nullptr || n != W.N) {
+    if (error != nullptr)
+      *error = "Gemm: outputs do not match the packed matrix";
+    return false;
+  }
+  return RunGemm(A, nullptr, M, W, outs, npu_ms_accum, error);
 }
 
 bool NpuQuantGemmEngine::Gemm(const FillRow& fill, std::size_t M,
@@ -1612,13 +1628,16 @@ bool NpuQuantGemmEngine::Gemm(const FillRow& fill, std::size_t M,
       *error = "Gemm: the matrix was packed for the host";
     return false;
   }
-  return RunGemm(nullptr, &fill, M, W, C, bias, nullptr, error);
+  const Output out{C, W.N, bias};
+  return RunGemm(nullptr, &fill, M, W, {&out, 1}, nullptr, error);
 }
 
 bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
                                  std::size_t M, const QuantWeightMatrix& W,
-                                 float* C, const float* bias,
+                                 std::span<const Output> outs,
                                  double* npu_ms_accum, std::string* error) {
+  float* const C = outs.empty() ? nullptr : outs[0].c;
+  const float* const bias = outs.empty() ? nullptr : outs[0].bias;
   if (!ready_ || session_ == nullptr) {
     if (error != nullptr)
       *error = "NpuQuantGemmEngine not initialized";
@@ -1684,21 +1703,14 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
                2.0 * double(M) * double(K) * double(N)};
   npu_ms_accum = &npu_local;  // the run lambdas add here; folded into the
                               // caller's value below
-  auto init_rows = [&](std::size_t r0, std::size_t r1) {
-    for (std::size_t r = r0; r < r1; ++r) {
-      float* c_row = C + r * N;
-      if (bias != nullptr) {
-        std::memcpy(c_row, bias, N * sizeof(float));
-      } else {
-        std::memset(c_row, 0, N * sizeof(float));
-      }
-    }
-  };
-  if (M >= 32) PoolFor(M, init_rows, 16);
-  else init_rows(0, M);
-
-  if (gemv_kv_ && fill == nullptr && M <= 16 &&
+  if (gemv_kv_ && fill == nullptr && outs.size() == 1 && M <= 16 &&
       W.mode == NpuQuantMode::kQ8Bfp16) {
+    for (std::size_t r = 0; r < M; ++r) {
+      if (bias != nullptr)
+        std::memcpy(C + r * N, bias, N * sizeof(float));
+      else
+        std::memset(C + r * N, 0, N * sizeof(float));
+    }
     const int r = GemvKv(A, M, W, C, npu_ms_accum, error);
     if (r < 0)
       return false;
@@ -1915,17 +1927,22 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
       return session_->RunKernelChain(steps, error);
     };
 
-    // Accumulates a finished unit into C. Blocks that share an output column
-    // range (different K slices) add into the same elements, so the parallel
-    // split is over rows: each thread owns whole rows of C.
+    // Accumulates a finished unit into the outputs. Blocks that share an output
+    // column range (different K slices) add into the same elements, so the
+    // parallel split is over rows: each thread owns whole rows. The first K
+    // slice of a column range, which always comes first, writes instead of
+    // adding, so the outputs need no clearing pass.
     auto accumulate = [&](std::size_t ui) {
       const Unit& u = units[ui];
       std::unique_ptr<hrx::bo>* c_bo = c_set[ui & 1u];
       const std::size_t m_valid = std::min<std::size_t>(rows, M - u.m0);
       std::array<const std::uint16_t*, 48> c_src{};
       std::array<std::size_t, 48> n0{}, n_valid{};
+      std::array<bool, 48> first{};
       for (std::size_t i = 0; i < u.b_cnt; ++i) {
         n0[i] = spans != nullptr ? (*spans)[u.b0 + i].n0 : blks[u.b0 + i]->n0;
+        first[i] = (spans != nullptr ? (*spans)[u.b0 + i].k0
+                                     : blks[u.b0 + i]->k0) == 0;
         // Output columns at or beyond the logical N are padding: dropped.
         n_valid[i] = n0[i] < N ? std::min(dim, N - n0[i]) : 0;
         c_bo[i]->invalidate();
@@ -1934,8 +1951,24 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
       auto accum_rows = [&](std::size_t r0, std::size_t r1) {
         for (std::size_t r = r0; r < r1; ++r) {
           for (std::size_t i = 0; i < u.b_cnt; ++i) {
-            AccumBf16Row(c_src[i] + r * dim, C + (u.m0 + r) * N + n0[i],
-                         n_valid[i]);
+            const std::uint16_t* src = c_src[i] + r * dim;
+            const std::size_t end = n0[i] + n_valid[i];
+            std::size_t o0 = 0;  // first column of this output
+            for (const Output& o : outs) {
+              const std::size_t b = std::max(n0[i], o0);
+              const std::size_t e = std::min(end, o0 + o.n);
+              if (b < e) {
+                float* dst = o.c + (u.m0 + r) * o.n + (b - o0);
+                if (first[i])
+                  UnpackBf16AddBiasRow(
+                      src + (b - n0[i]),
+                      o.bias != nullptr ? o.bias + (b - o0) : nullptr, dst,
+                      e - b);
+                else
+                  AccumBf16Row(src + (b - n0[i]), dst, e - b);
+              }
+              o0 += o.n;
+            }
           }
         }
       };

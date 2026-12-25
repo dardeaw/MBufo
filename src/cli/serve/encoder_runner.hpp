@@ -1,10 +1,9 @@
 // Encoder-side runner interfaces: the embedding and reranking counterparts of
 // TextModelRunner. A model kind that serves /v1/embeddings or /v1/reranking
-// implements one of these; the batch entry point is pure virtual so a new
-// encoder cannot compile until it has chosen between a native batched forward
-// and an explicit serial fallback (SerialEmbedBatch). Rerankers are small models
-// whose concurrency only needs to be fair, so they carry no native/serial label. The serve layer only ever
-// calls the batch form; a single text or a single query is a batch of one.
+// implements one of these. The batch entry point is the only one and is pure
+// virtual: there is no per-text call and no ready-made loop to fall back on.
+// NPU models get their batching from core::npu::NpuTextEncoder. The serve layer
+// passes a single text or a single query is a batch of one.
 #ifndef MBUFO_CLI_SERVE_ENCODER_RUNNER_HPP_
 #define MBUFO_CLI_SERVE_ENCODER_RUNNER_HPP_
 
@@ -54,21 +53,10 @@ class EmbeddingRunner {
     }
   }
   [[nodiscard]] virtual std::string_view Kind() const noexcept = 0;
-  /// True when one call fuses the texts into shared device work; false when
-  /// the runner declared SerialEmbedBatch.
-  [[nodiscard]] virtual bool NativeBatch() const noexcept = 0;
   /// One L2-normalized vector per text, in input order. All-or-nothing:
   /// nullopt always carries a human-readable reason in `error`.
   [[nodiscard]] virtual std::optional<std::vector<EmbeddingResult>> EmbedBatch(
       const std::vector<std::string>& texts, std::string* error) = 0;
-
- protected:
-  /// Explicit fallback for runners with no batched forward.
-  [[nodiscard]] static std::optional<std::vector<EmbeddingResult>>
-  SerialEmbedBatch(
-      const std::vector<std::string>& texts, std::string* error,
-      const std::function<std::optional<EmbeddingResult>(const std::string&,
-                                                         std::string*)>& one);
 };
 
 class RerankRunner {
@@ -96,16 +84,13 @@ using TokenizeFn = std::function<std::vector<std::uint32_t>(const std::string&)>
 [[nodiscard]] std::unique_ptr<EmbeddingRunner> MakeEmbeddingGemma2Runner(
     std::unique_ptr<models::embeddinggemma2::EngineModel> model);
 
-/// bge-m3: padded multi-sequence encoder forward on the device. With
-/// `serial_only` (NPU lane, which is per-sequence) it declares the serial
-/// fallback. `configure` runs on the lazily created session.
+/// bge-m3: one batched forward over all texts, padded on the GPU or stacked on
+/// the NPU (`on_npu`). `configure` runs on the lazily created session.
 [[nodiscard]] std::unique_ptr<EmbeddingRunner> MakeBgeM3EmbeddingRunner(
-    std::unique_ptr<models::bge_m3::EngineModel> model, bool serial_only,
+    std::unique_ptr<models::bge_m3::EngineModel> model, bool on_npu,
     std::function<void(models::bge_m3::EngineSession&)> configure);
 
-/// Qwen3-Embedding on the shared Qwen weights: one prefill per text with
-/// hidden capture (no cross-session hidden batching yet, so it declares the
-/// serial fallback).
+/// Qwen3-Embedding on the shared Qwen weights (GPU).
 [[nodiscard]] std::unique_ptr<EmbeddingRunner> MakeQwenEmbeddingRunner(
     std::shared_ptr<const hip::QwenGpuModel> model,
     hip::QwenExecutionPolicy policy, std::uint32_t embed_context,
@@ -119,8 +104,7 @@ using TokenizeFn = std::function<std::vector<std::uint32_t>(const std::string&)>
     std::shared_ptr<const hip::QwenGpuModel> model,
     hip::QwenExecutionPolicy policy, std::string* error);
 #ifdef MBUFO_ENABLE_NPU
-/// Qwen3-Embedding / Qwen3-Reranker on the NPU op-graph executor (one pair at a
-/// time on the NPU, so both declare the serial fallback).
+/// Qwen3-Embedding / Qwen3-Reranker on the NPU.
 [[nodiscard]] std::unique_ptr<EmbeddingRunner> MakeNpuQwenEmbeddingRunner(
     std::unique_ptr<mbufo::core::npu::NpuQwen3Encoder> encoder);
 [[nodiscard]] std::unique_ptr<RerankRunner> MakeNpuQwenRerankRunner(

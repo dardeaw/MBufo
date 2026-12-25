@@ -89,10 +89,8 @@ class EngineModel final : public core::engine::DeviceMemoryOwner {
       std::span<const std::vector<std::uint32_t>> batch,
       std::string* error_msg = nullptr);
 
-  /// Loads exported NPU2 IRON kernels and uploads 24-layer weights into resident
-  /// HRX buffers (returns false when MBUFO_ENABLE_NPU=OFF).
-  [[nodiscard]] bool LoadNpuWeights(const std::string& kernel_dir = "",
-                                    std::string* error_msg = nullptr);
+  /// Packs the weights for the NPU (false when MBUFO_ENABLE_NPU=OFF).
+  [[nodiscard]] bool LoadNpuWeights(std::string* error_msg = nullptr);
   /// Eject: release the NPU weights (waits for an in-flight NPU run).
   void UnloadNpuWeights() const;
   /// Eject contract: release device/NPU residency (forwards to Unload).
@@ -117,24 +115,24 @@ class EngineModel final : public core::engine::DeviceMemoryOwner {
   }
 
  private:
-  /// Runs the NPU admission + execution gate when Decided == kIron.
-  /// Returns true if the NPU lane handled (or explicitly refused) the call.
-  [[nodiscard]] bool TryNpuEmbed(std::span<const std::uint32_t> ids,
-                                 std::optional<EmbedResult>* out,
-                                 std::string* error_msg);
+   /// Runs all texts as one NPU batch when the lane is on and takes them.
+   /// False = not taken, use the GPU; true with an empty `out` = it failed.
+   [[nodiscard]] bool NpuEmbedBatch(
+       std::span<const std::vector<std::uint32_t>> texts,
+       std::optional<std::vector<EmbedResult>>* out, std::string* error_msg);
 
-  EngineModel();
-  std::unique_ptr<core::GgufReader> reader_;
-  mbufo::npu::NpuLaneConfig npu_config_{};
-  mbufo::core::npu::NpuScheduler* npu_scheduler_{nullptr};
-  mutable std::mutex npu_mu_;
-  mutable bool npu_weights_resident_{false};
-  struct NpuState;
-  mutable std::shared_ptr<NpuState> npu_;
-  std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
-  Config config_;
-  struct HipState;
-  std::unique_ptr<HipState> hip_;
+   EngineModel();
+   std::unique_ptr<core::GgufReader> reader_;
+   mbufo::npu::NpuLaneConfig npu_config_{};
+   mbufo::core::npu::NpuScheduler* npu_scheduler_{nullptr};
+   mutable std::mutex npu_mu_;
+   mutable bool npu_weights_resident_{false};
+   struct NpuState;
+   mutable std::shared_ptr<NpuState> npu_;
+   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
+   Config config_;
+   struct HipState;
+   std::unique_ptr<HipState> hip_;
 };
 
 }  // namespace mbufo::models::embeddinggemma2

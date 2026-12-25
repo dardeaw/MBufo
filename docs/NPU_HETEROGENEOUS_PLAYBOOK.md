@@ -22,6 +22,11 @@
 - **已接入**：`npu_flash_attention.cpp`、`npu_quant_gemm.cpp`、`npu_bge_runtime.cpp`、`npu_embgemma2_runtime.cpp`、`npu_device_gemm.cpp`。
 - **實測收益**：Whisper `FlashAttention` `pack 37.7 → 9.6 ms`（**3.93x**）、`unpack 19.0 → 6.5 ms`（**2.92x**）；`qwen3.5-4b` PP `619 → 597 ms`、`2b` `251 → 244 ms`。
 
+### 招式 1.5：文字編碼器共用批次流程（`NpuTextEncoder`）
+- **位置**：`npu_text_encoder.hpp/.cpp`；五個 embedding／reranker 都繼承它，模型只填圖與參數。
+- **原理**：派工有固定成本。整個請求疊成一批（上限 1,024 列）、共同前綴只算一次、讀同一份輸入的 Linear 併成一次派工（`Gemm(..., outs)`）；CPU 端注意力用打包過的 key（`npu_host_attention.cpp`）。
+- **實測收益（Krackan，10 篇短文）**：Qwen3-Reranker `1,273 → 196 ms`、bge-reranker `521 → 155 ms`、bge-m3 `351 → 133 ms`、Qwen3-Embedding `527 → 175 ms`、EmbeddingGemma 2 `624 → 246 ms`。
+
 ### 招式 2：`HostLmHeadQ4`（`G=64`, BF16 scale, AVX-512 VNNI `dpbusd`）
 - **位置**：`src/core/compute/npu/npu_host_lm_head.hpp`（以 `MBUFO_NPU_Q4_HEAD=1` 啟用）
 - **原理**：將每組 64 權重打包成 32 bytes（低 nibble = `w[0..31]+8`，高 nibble = `w[32..63]+8`），以 `_mm256_srli_epi16` + `_mm512_inserti64x4` 一拍展開為 64 個 u8，搭配 int8 啟動值直接跑 `_mm512_dpbusd_epi32`，以 `xsum8[g] * scale[g]` 消除 zero-point。

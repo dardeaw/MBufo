@@ -291,10 +291,25 @@ public:
                           const QuantWeightMatrix& W, float* C,
                           const float* bias, std::string* error);
 
+  /// Columns of a product that go to a buffer of their own.
+  struct Output {
+    float* c{nullptr};  ///< [M, n]
+    std::size_t n{0};
+    const float* bias{nullptr};
+  };
+  /// `Gemm` for several matrices that read the same activations (Q, K and V of
+  /// one layer), packed as one: the activations are converted and uploaded
+  /// once. The widths of `outs` add up to W.N. Needs a matrix packed for the
+  /// NPU.
+  [[nodiscard]] bool Gemm(const float* A, std::size_t M,
+                          const QuantWeightMatrix& W,
+                          std::span<const Output> outs, double* npu_ms_accum,
+                          std::string* error);
+
 private:
   [[nodiscard]] bool RunGemm(const float* A, const FillRow* fill, std::size_t M,
-                             const QuantWeightMatrix& W, float* C,
-                             const float* bias, double* npu_ms_accum,
+                             const QuantWeightMatrix& W,
+                             std::span<const Output> outs, double* npu_ms_accum,
                              std::string* error);
   bool MaterializeBlocks(QuantWeightMatrix* out, bool make_bo_resident,
                          std::string* error);

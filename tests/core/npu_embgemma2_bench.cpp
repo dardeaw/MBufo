@@ -31,7 +31,10 @@ int main(int argc, char** argv) {
   if (mode == "engine") {
     mbufo::npu::NpuLaneConfig lc; lc.embedding = true;
     NpuScheduler sched(lc);
-    if (!model->LoadNpuWeights("", &err)) { std::printf("load npu: %s\n", err.c_str()); return 1; }
+    if (!model->LoadNpuWeights(&err)) {
+      std::printf("load npu: %s\n", err.c_str());
+      return 1;
+    }
     model->SetNpuLaneConfig(lc); model->SetNpuScheduler(&sched);
     const std::string b = "Paris is the capital and most populous city of France, situated on the Seine river. ";
     for (int reps : {1, 2, 4, 8, 16, 32}) {

@@ -8,8 +8,17 @@
 // attention maps head h to kv head h / (heads / kv_heads).
 
 #include <cstddef>
+#include <span>
 
 namespace mbufo::core::npu {
+
+/// Rows [begin, end) of a batch that form one text. Its keys are the first
+/// `prefix` rows of HostAttentionParams::prefix_k / prefix_v, then its own.
+struct HostAttentionSegment {
+  std::size_t begin{0};
+  std::size_t end{0};
+  std::size_t prefix{0};
+};
 
 struct HostAttentionParams {
   std::size_t n{0};
@@ -19,6 +28,11 @@ struct HostAttentionParams {
   float scale{1.0F};      ///< score multiplier (1/sqrt(head_dim) usually)
   bool causal{false};     ///< key j visible to query i only for j <= i
   std::size_t window{0};  ///< > 0: only keys with |i - j| <= window
+  /// Texts that must not see each other; empty = the n rows are one text.
+  std::span<const HostAttentionSegment> segments{};
+  /// Keys and values of rows computed earlier, same layout as K and V.
+  const float* prefix_k{nullptr};
+  const float* prefix_v{nullptr};
 };
 
 /// Computes ctx = softmax(scale * Q K^T + mask) V. `ctx` is fully written.

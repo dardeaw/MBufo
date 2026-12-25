@@ -29,6 +29,32 @@ NPU wins (5.6 to 4.6 GB of private memory). Longer inputs gain from vectorized h
 
 Inputs up to the model's 8,192-token window now stay on the NPU; the limit was 2,048.
 
+## Windows, one batch per request (Krackan XDNA2, 2026-12-25)
+
+All texts of a request run as one NPU batch, matrices that read the same input are
+one dispatch, and host attention works on packed keys. Compared with the version
+before this change.
+
+Through `/v1/embeddings` (HTTP and tokenizer included), best of five:
+
+| Request | Before | Now |
+| --- | ---: | ---: |
+| 10 texts | 351 ms | **133 ms** |
+| 1 text of about 400 words | 327 ms | **265 ms** |
+
+One text, called directly on the runtime, best of four:
+
+| Tokens | Before | Now |
+| ---: | ---: | ---: |
+| 61 | 53 ms | **48 ms** |
+| 130 | 100 ms | **68 ms** |
+| 256 | 191 ms | **100 ms** |
+| 512 | 422 ms | **234 ms** |
+| 1,024 | 1,243 ms | **612 ms** |
+
+A single text of about 25 tokens gains nothing: 46-59 ms over HTTP, 41 ms measured before.
+Cosine against FP32 on 16 real sentences: 0.9993 or better, alone and batched.
+
 ## Correctness
 
 | Check | Result |

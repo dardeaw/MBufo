@@ -85,6 +85,12 @@ class EngineSession {
   [[nodiscard]] std::optional<SyncResult> Sync(
       std::span<const std::uint32_t> ids, bool use_hip,
       std::string* error_msg = nullptr);
+  /// The same for several texts in one NPU batch, in input order.
+  [[nodiscard]] std::optional<std::vector<SyncResult>> SyncNpuBatch(
+      std::span<const std::vector<std::uint32_t>> texts,
+      std::string* error_msg = nullptr);
+  /// True when the NPU lane is on and accepts inputs of this length.
+  [[nodiscard]] bool NpuTakes(std::size_t tokens) const;
 
   void SetNpuLaneConfig(mbufo::npu::NpuLaneConfig config) noexcept {
     npu_config_ = std::move(config);
@@ -146,11 +152,13 @@ class EngineModel final : public core::engine::DeviceMemoryOwner {
   [[nodiscard]] bool npu_weights_resident() const noexcept {
     return npu_weights_resident_;
   }
-  [[nodiscard]] bool RunNpuCls(std::span<const std::uint32_t> ids,
-                               std::vector<float>* cls_out, double* prefill_ms,
-                               std::string* error_msg) const;
+  /// CLS row (not normalized) of every text, all in one NPU batch.
+  [[nodiscard]] bool RunNpuCls(
+      std::span<const std::vector<std::uint32_t>> texts,
+      std::vector<std::vector<float>>* cls_out, double* prefill_ms,
+      std::string* error_msg) const;
 
- private:
+private:
   EngineModel();
   std::unique_ptr<core::GgufReader> reader_;
   BgeM3Weights weights_;

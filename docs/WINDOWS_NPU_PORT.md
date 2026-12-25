@@ -799,7 +799,7 @@ explicit `-c <context>` (and `-j 1`) so per-session state fits
 ### Phase 5 異構洗牌結論（實測翻轉舊假設）
 
 1. **LM Head 還給 CPU Q8 `HostLmHead`（AVX-512 VNNI `vpdpbusd`）**：`qwen3.5-2b-npu` 實測 **`35.85 tok/s`**（原 `NpuLmHeadOp` `29.71 tok/s`，**+6.1 tok/s**，零 `.xclbin` 切換），並消除 `qwen3.5-4b-npu` 第 2 請求 `ERT_CMD_CHAIN ert state 1` 錯誤（`MBUFO_NPU_USE_DEV_LM_HEAD=1` 保留作 A/B）。
-2. **DiT VAE 確定留 CPU**：即使在 `.55` Strix Halo，`FLUX.2-klein-4B`（CPU `2,508.6 ms` vs NPU `4,745.1 ms`，**1.89x**）與 `Z-Image-Turbo`（CPU `2,472.8 ms` vs NPU `4,859.7 ms`，**1.97x**）均為 CPU 勝出。
+2. **DiT VAE 已改到 NPU**：`WindowConv2d`（一列算多個像素），本機 `512×512` `5.70 → 2.10 s`。先前在 `.55` 量到 CPU 快 1.9x 的是舊的一列一像素做法，新做法尚未在 `.55` 重測。
 3. **Prefill Host Norm / Residual / Pack / `npu_quant_gemm` 統一改 `PoolFor` + `RmsNormRowAvx512`**：消除 `HostPool` 與 `libgomp` 競爭；`in-norm 20–33 → 2–3 ms`、`resid+post-norm 30–42 → 3–5 ms`。
 4. **留 NPU**：所有 `M > 1` Prefill / Encoder GEMM（Qwen3.5、VL、ASR、Whisper、BGE、EmbGemma2、Reranker）與已 Fuse 的 `M=1` Decode Layer。
 5. **留 GPU (HIP)**：大型 GGUF Chat LLM（新 GPU 引擎軌道）。

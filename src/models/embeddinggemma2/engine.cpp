@@ -8,83 +8,38 @@
 #include "src/core/compute/npu/npu_graph_models.hpp"
 #endif
 
+#include <algorithm>
 #include <cstdlib>
 #include <utility>
 
 namespace mbufo::models::embeddinggemma2 {
 
-namespace {
-constexpr std::size_t kGraphFromTokens = 400;
-constexpr std::size_t kQuantRuntimeTokens = 512;
-}  // namespace
-
 #ifdef MBUFO_ENABLE_NPU
 struct EngineModel::NpuState {
-  // Declarative op-graph executor on the shared Q8 engine is the default
-  // (see EmbGemma2UseGraph); the dedicated NpuEmbGemma2Runtime is the fallback.
-  bool use_graph{false};
-  bool dual{false};  // default: BOTH NPU runtimes resident, picked by length (all on the NPU)
-  bool quant_runtime{false};  // dedicated runtime in Q8/Q4: any length 1..512
-  mbufo::core::npu::NpuEmbGemma2Runtime runtime;
-  mbufo::core::npu::NpuGraphEmbGemma2 graph_runtime;
+  // Every text encoder's shared flow (npu_text_encoder.hpp), Q8.
+  mbufo::core::npu::NpuGraphEmbGemma2 encoder;
+  // Set only when the user asks for Q4 weights, which the graph does not have.
+  std::unique_ptr<mbufo::core::npu::NpuEmbGemma2Runtime> q4;
 };
 #else
 struct EngineModel::NpuState {};
 #endif
 
-bool EngineModel::LoadNpuWeights(const std::string& kernel_dir,
-                                 std::string* error_msg) {
+bool EngineModel::LoadNpuWeights(std::string* error_msg) {
 #ifdef MBUFO_ENABLE_NPU
-  std::string dir = kernel_dir;
-  if (dir.empty()) {
-    if (const char* env = std::getenv("MBUFO_NPU_EMBGEMMA2_KERNELS");
-        env != nullptr && env[0] != '\0') {
-      dir = env;
-    } else {
-      dir = "/mnt/nvme-data/mbufo-models/npu-kernels/embgemma2_s128";
-    }
-  }
   auto state = std::make_shared<NpuState>();
-  std::string qdir = "/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm";
-  if (const char* qkenv = std::getenv("MBUFO_NPU_QUANT_KERNELS");
-      qkenv != nullptr && qkenv[0] != '\0') {
-    qdir = qkenv;
-  }
-  const char* qenv = std::getenv("MBUFO_NPU_QUANT");
-  // Default = the dedicated Q8 runtime (fused GEMMs, pooled host loops: ~1.4x faster than the
-  // op graph at every length, all GEMMs on the NPU). MBUFO_EMBGEMMA2_GRAPH=1 selects the graph.
-  const bool want_graph = std::getenv("MBUFO_EMBGEMMA2_GRAPH") != nullptr &&
-                          mbufo::core::npu::EmbGemma2UseGraph();
-  const bool default_q8 = (qenv == nullptr || qenv[0] == '\0') && !want_graph;
-  state->use_graph = want_graph;
+  const char* quant = std::getenv("MBUFO_NPU_QUANT");
   bool ok = false;
-  if (default_q8) {
-    ok = state->runtime.InitQuant(*reader_, config_,
-                                  mbufo::core::npu::NpuQuantMode::kQ8Bfp16, qdir, error_msg);
-    state->quant_runtime = ok;
-    if (ok) {  // long inputs run faster on the op graph (>= kGraphFrom tokens): keep it too
-      state->dual = state->graph_runtime.Init(
-          *reader_, config_, mbufo::core::npu::graph::LinearBackend::kNpuQ8, error_msg);
-      if (!state->dual && error_msg != nullptr) error_msg->clear();
-    }
-  } else if (state->use_graph) {
-    ok = state->graph_runtime.Init(
-        *reader_, config_, mbufo::core::npu::graph::LinearBackend::kNpuQ8,
-        error_msg);
-  } else if (qenv != nullptr &&
-             (std::string(qenv) == "q8" || std::string(qenv) == "Q8")) {
-    ok = state->runtime.InitQuant(*reader_, config_,
-                                  mbufo::core::npu::NpuQuantMode::kQ8Bfp16,
-                                  qdir, error_msg);
-    state->quant_runtime = ok;
-  } else if (qenv != nullptr &&
-             (std::string(qenv) == "q4" || std::string(qenv) == "Q4")) {
-    ok = state->runtime.InitQuant(*reader_, config_,
-                                  mbufo::core::npu::NpuQuantMode::kQ4Q4nx,
-                                  qdir, error_msg);
-    state->quant_runtime = ok;
+  if (quant != nullptr &&
+      (std::string(quant) == "q4" || std::string(quant) == "Q4")) {
+    state->q4 = std::make_unique<mbufo::core::npu::NpuEmbGemma2Runtime>();
+    ok = state->q4->InitQuant(*reader_, config_,
+                              mbufo::core::npu::NpuQuantMode::kQ4Q4nx, "",
+                              error_msg);
   } else {
-    ok = state->runtime.Init(*reader_, config_, dir, error_msg);
+    ok = state->encoder.Init(*reader_, config_,
+                             mbufo::core::npu::graph::LinearBackend::kNpuQ8,
+                             error_msg);
   }
   std::lock_guard<std::mutex> lock(npu_mu_);
   if (!ok) {
@@ -96,7 +51,6 @@ bool EngineModel::LoadNpuWeights(const std::string& kernel_dir,
   npu_weights_resident_ = true;
   return true;
 #else
-  (void)kernel_dir;
   if (error_msg != nullptr) {
     *error_msg = "embeddinggemma2 NPU runtime disabled (MBUFO_ENABLE_NPU=OFF)";
   }
@@ -114,72 +68,77 @@ void EngineModel::UnloadNpuWeights() const {
     state = std::move(npu_);
     npu_weights_resident_ = false;
   }
-  if (state != nullptr && state->use_graph) {
-    state->graph_runtime.Release();  // waits for an in-flight run
-  }
-  // The dedicated runtime (q4) frees its BOs when the last reference drops.
+  if (state != nullptr)
+    state->encoder.Release();  // waits for a run
+  // The Q4 runtime frees its BOs when the last reference drops.
 #endif
 }
 
-bool EngineModel::TryNpuEmbed(std::span<const std::uint32_t> ids,
-                              std::optional<EmbedResult>* out,
-                              std::string* error_msg) {
+bool EngineModel::NpuEmbedBatch(
+    std::span<const std::vector<std::uint32_t>> texts,
+    std::optional<std::vector<EmbedResult>>* out, std::string* error_msg) {
   std::shared_ptr<NpuState> st;
-  bool resident = false;
   {
     std::lock_guard<std::mutex> lock(npu_mu_);
-    resident = npu_weights_resident_;
-    st = npu_;
+    if (npu_weights_resident_)
+      st = npu_;
   }
-  const bool npu_ready =
+  const bool device_ready =
       npu_scheduler_ != nullptr && !npu_scheduler_->device_lost();
-  if (npu::DecideNpuEmbed(npu_config_, ids.size(), resident, npu_ready) !=
-          npu::EmbedNpuRoute::kIron ||
-      npu_scheduler_ == nullptr || !resident || st == nullptr) {
+  std::size_t total = 0;
+  std::size_t longest = 0;
+  for (const auto& ids : texts) {
+    total += ids.size();
+    longest = std::max(longest, ids.size());
+  }
+  if (npu::DecideNpuEmbed(npu_config_, longest, st != nullptr, device_ready) !=
+      npu::EmbedNpuRoute::kIron) {
     return false;
   }
 #ifdef MBUFO_ENABLE_NPU
-  const std::size_t max_ids =
-      (st->use_graph || st->dual)
-          ? mbufo::core::npu::NpuGraphEmbGemma2::kMaxTokens
-      : st->quant_runtime ? kQuantRuntimeTokens
-                          : mbufo::core::npu::NpuEmbGemma2Runtime::kFixedSeqLen;
-  if (ids.size() > max_ids) {
+  constexpr std::size_t kQ4MaxTokens = 512;
+  if (st->q4 != nullptr && longest > kQ4MaxTokens)
     return false;
-  }
-  std::vector<float> values;
-  double prefill_ms = 0.0;
+  std::vector<std::vector<float>> rows;
+  double ms = 0.0;
   std::string run_err;
-  // Both runtimes are NPU Q8; the dedicated one wins up to ~300 tokens, the graph above ~400.
-  const bool use_graph_now =
-      st->use_graph || (st->dual && ids.size() >= kGraphFromTokens);
   const auto sched_res = mbufo::core::npu::RunLaneSync(
       *npu_scheduler_,
       mbufo::core::npu::NpuWorkDesc{
           .lane = mbufo::core::npu::NpuWorkLane::kEmbedding,
-          .seq_len = ids.size(),
+          .seq_len = total,
           .client = "embeddinggemma2",
-          .coalesce_key = "embgemma2-s128"},
+          .coalesce_key = "embeddinggemma2"},
       [&]() {
         mbufo::core::npu::NpuWorkResult wr;
-        wr.ok =
-            use_graph_now
-                ? st->graph_runtime.Forward(ids, &values, &prefill_ms, &run_err)
-                : st->runtime.Forward(ids, &values, &prefill_ms, &run_err);
+        if (st->q4 == nullptr) {
+          wr.ok = st->encoder.ForwardBatch(texts, &rows, &ms, &run_err);
+        } else {
+          wr.ok = true;
+          for (const auto& ids : texts) {
+            double one_ms = 0.0;
+            wr.ok = wr.ok && st->q4->Forward(ids, &rows.emplace_back(), &one_ms,
+                                             &run_err);
+            ms += one_ms;
+          }
+        }
         wr.error = wr.ok ? "ok" : run_err;
         return wr;
       });
   if (!sched_res.ok) {
     if (error_msg != nullptr) {
-      *error_msg = "embeddinggemma2 NPU Embed: " + sched_res.error;
+      *error_msg = "embeddinggemma2 NPU: " + sched_res.error;
     }
     *out = std::nullopt;
     return true;
   }
-  EmbedResult res;
-  res.values = std::move(values);
-  res.prefill_ms = prefill_ms;
-  *out = std::move(res);
+  std::vector<EmbedResult> results(texts.size());
+  for (std::size_t i = 0; i < texts.size(); ++i) {
+    results[i].values = std::move(rows[i]);
+    results[i].prefill_ms =
+        ms * static_cast<double>(texts[i].size()) / static_cast<double>(total);
+  }
+  *out = std::move(results);
   return true;
 #else
   (void)out;
@@ -192,17 +151,25 @@ bool EngineModel::TryNpuEmbed(std::span<const std::uint32_t> ids,
 struct EngineModel::HipState {};
 EngineModel::EngineModel() = default;
 EngineModel::~EngineModel() = default;
-std::optional<EmbedResult> EngineModel::Embed(
-    std::span<const std::uint32_t> ids, std::string* error_msg) {
-  std::optional<EmbedResult> npu_out;
-  if (TryNpuEmbed(ids, &npu_out, error_msg)) {
-    return npu_out;
-  }
+std::optional<std::vector<EmbedResult>> EngineModel::EmbedBatch(
+    std::span<const std::vector<std::uint32_t>> batch, std::string* error_msg) {
+  std::optional<std::vector<EmbedResult>> results;
+  if (NpuEmbedBatch(batch, &results, error_msg))
+    return results;
   if (error_msg != nullptr)
     *error_msg = "EmbeddingGemma 2 requires the HIP backend";
   return std::nullopt;
 }
 #endif
+
+std::optional<EmbedResult> EngineModel::Embed(
+    std::span<const std::uint32_t> ids, std::string* error_msg) {
+  const std::vector<std::uint32_t> one(ids.begin(), ids.end());
+  auto batch = EmbedBatch({&one, 1}, error_msg);
+  if (!batch.has_value())
+    return std::nullopt;
+  return std::move(batch->front());
+}
 
 std::unique_ptr<EngineModel> EngineModel::Create(const std::string& model_path,
                                                  std::string* error_msg) {

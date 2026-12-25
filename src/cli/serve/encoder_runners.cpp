@@ -25,20 +25,6 @@
 
 namespace mbufo::server {
 
-std::optional<std::vector<EmbeddingResult>> EmbeddingRunner::SerialEmbedBatch(
-    const std::vector<std::string>& texts, std::string* error,
-    const std::function<std::optional<EmbeddingResult>(const std::string&,
-                                                       std::string*)>& one) {
-  std::vector<EmbeddingResult> results;
-  results.reserve(texts.size());
-  for (const auto& text : texts) {
-    auto result = one(text, error);
-    if (!result.has_value()) return std::nullopt;
-    results.push_back(std::move(*result));
-  }
-  return results;
-}
-
 #if defined(ENGINE_ENABLE_HIP)
 namespace {
 
@@ -56,7 +42,6 @@ class Gemma2EmbeddingRunner final : public EmbeddingRunner {
       std::unique_ptr<models::embeddinggemma2::EngineModel> model)
       : model_(std::move(model)) {}
   std::string_view Kind() const noexcept override { return "embeddinggemma2"; }
-  bool NativeBatch() const noexcept override { return true; }
 
   std::optional<std::vector<EmbeddingResult>> EmbedBatch(
       const std::vector<std::string>& texts, std::string* error) override {
@@ -92,13 +77,12 @@ class BgeM3EmbeddingRunner final : public EmbeddingRunner {
   const core::engine::DeviceMemoryOwner* OwnedModel() const override { return model_.get(); }
   void ReleaseAllDeviceMemory() const override { session_.reset(); EmbeddingRunner::ReleaseAllDeviceMemory(); }
   BgeM3EmbeddingRunner(
-      std::unique_ptr<models::bge_m3::EngineModel> model, bool serial_only,
+      std::unique_ptr<models::bge_m3::EngineModel> model, bool on_npu,
       std::function<void(models::bge_m3::EngineSession&)> configure)
       : model_(std::move(model)),
-        serial_only_(serial_only),
+        on_npu_(on_npu),
         configure_(std::move(configure)) {}
   std::string_view Kind() const noexcept override { return "bge-m3"; }
-  bool NativeBatch() const noexcept override { return !serial_only_; }
 
   std::optional<std::vector<EmbeddingResult>> EmbedBatch(
       const std::vector<std::string>& texts, std::string* error) override {
@@ -113,7 +97,8 @@ class BgeM3EmbeddingRunner final : public EmbeddingRunner {
       ids.push_back(std::move(*encoded));
     }
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (serial_only_) return SerialSync(ids, error);
+    if (on_npu_)
+      return NpuBatch(ids, error);
     return Batched(ids, error);
   }
 
@@ -126,19 +111,16 @@ class BgeM3EmbeddingRunner final : public EmbeddingRunner {
     return *session_;
   }
 
-  // NPU lane (per-sequence) and any batch the device path refuses.
-  std::optional<std::vector<EmbeddingResult>> SerialSync(
+  std::optional<std::vector<EmbeddingResult>> NpuBatch(
       const std::vector<std::vector<std::uint32_t>>& ids, std::string* error) {
-    std::vector<EmbeddingResult> results;
-    results.reserve(ids.size());
-    for (const auto& one : ids) {
-      auto sync = Session().Sync(one, true, error);
-      if (!sync.has_value()) return std::nullopt;
-      EmbeddingResult result;
-      result.values = std::move(sync->values);
-      result.prompt_tokens = one.size();
-      result.prefill_ms = sync->prefill_ms;
-      results.push_back(std::move(result));
+    auto sync = Session().SyncNpuBatch(ids, error);
+    if (!sync.has_value())
+      return std::nullopt;
+    std::vector<EmbeddingResult> results(ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      results[i].values = std::move((*sync)[i].values);
+      results[i].prompt_tokens = ids[i].size();
+      results[i].prefill_ms = (*sync)[i].prefill_ms;
     }
     return results;
   }
@@ -199,7 +181,7 @@ class BgeM3EmbeddingRunner final : public EmbeddingRunner {
   std::mutex mutex_;
   std::unique_ptr<models::bge_m3::EngineModel> model_;
   mutable std::unique_ptr<models::bge_m3::EngineSession> session_;
-  bool serial_only_;
+  bool on_npu_;
   std::function<void(models::bge_m3::EngineSession&)> configure_;
 };
 
@@ -218,8 +200,8 @@ class QwenEmbeddingRunner final : public EmbeddingRunner {
         tokenize_(std::move(tokenize)) {}
   std::string_view Kind() const noexcept override { return "qwen-embedding"; }
   // Fused only where ForwardPromptSegments serves the model (dense head_dim
-  // 128 Qwen, F16 KV); otherwise the explicit serial fallback below.
-  bool NativeBatch() const noexcept override {
+  // 128 Qwen, F16 KV); otherwise the one after the other.
+  bool FusesTexts() const noexcept {
     return hip::QwenGpuExecutor::SupportsPromptSegments(model_->GetConfig(),
                                                         policy_);
   }
@@ -227,11 +209,15 @@ class QwenEmbeddingRunner final : public EmbeddingRunner {
   std::optional<std::vector<EmbeddingResult>> EmbedBatch(
       const std::vector<std::string>& texts, std::string* error) override {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (texts.size() < 2 || !NativeBatch()) {
-      return SerialEmbedBatch(
-          texts, error, [this](const std::string& text, std::string* err) {
-            return EmbedOne(text, err);
-          });
+    if (texts.size() < 2 || !FusesTexts()) {
+      std::vector<EmbeddingResult> results;
+      for (const auto& text : texts) {
+        auto one = EmbedOne(text, error);
+        if (!one.has_value())
+          return std::nullopt;
+        results.push_back(std::move(*one));
+      }
+      return results;
     }
     std::vector<std::vector<std::uint32_t>> all_ids;
     all_ids.reserve(texts.size());
@@ -526,24 +512,28 @@ class NpuQwenEmbeddingRunner final : public EmbeddingRunner {
   explicit NpuQwenEmbeddingRunner(std::unique_ptr<core::npu::NpuQwen3Encoder> enc)
       : enc_(std::move(enc)) {}
   std::string_view Kind() const noexcept override { return "npu-qwen-embedding"; }
-  bool NativeBatch() const noexcept override { return false; }
   std::optional<std::vector<EmbeddingResult>> EmbedBatch(
       const std::vector<std::string>& texts, std::string* error) override {
     const std::lock_guard<std::mutex> lock(mutex_);
-    return SerialEmbedBatch(
-        texts, error,
-        [this](const std::string& text, std::string* err)
-            -> std::optional<EmbeddingResult> {
-          std::vector<float> values;
-          std::size_t toks = 0;
-          double ms = 0.0;
-          if (!enc_->Embed(text, &values, &toks, &ms, err)) return std::nullopt;
-          EmbeddingResult result;
-          result.values = std::move(values);
-          result.prompt_tokens = toks;
-          result.prefill_ms = ms;
-          return result;
-        });
+    std::vector<core::npu::NpuTextEncoder::Ids> ids(texts.size());
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+      if (!enc_->EncodeText(texts[i], &ids[i], error))
+        return std::nullopt;
+      total += ids[i].size();
+    }
+    std::vector<std::vector<float>> rows;
+    double ms = 0.0;
+    if (!enc_->ForwardBatch(ids, &rows, &ms, error))
+      return std::nullopt;
+    std::vector<EmbeddingResult> results(texts.size());
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+      results[i].values = std::move(rows[i]);
+      results[i].prompt_tokens = ids[i].size();
+      results[i].prefill_ms =
+          ms * static_cast<double>(ids[i].size()) / static_cast<double>(total);
+    }
+    return results;
   }
 
  private:
@@ -563,17 +553,9 @@ class NpuQwenRerankRunner final : public RerankRunner {
                                           std::string* error) override {
     const std::lock_guard<std::mutex> lock(mutex_);
     RerankResult result;
-    result.scores.reserve(documents.size());
-    for (const auto& doc : documents) {
-      float score = 0.0F;
-      std::size_t toks = 0;
-      double ms = 0.0;
-      if (!enc_->ScorePair(query, doc, "", &score, &toks, &ms, error))
-        return std::nullopt;
-      result.scores.push_back(score);
-      result.prompt_tokens += toks;
-      result.prefill_ms += ms;
-    }
+    if (!enc_->Score(query, documents, "", &result.scores,
+                     &result.prompt_tokens, &result.prefill_ms, error))
+      return std::nullopt;
     return result;
   }
 
@@ -591,9 +573,9 @@ std::unique_ptr<EmbeddingRunner> MakeEmbeddingGemma2Runner(
 }
 
 std::unique_ptr<EmbeddingRunner> MakeBgeM3EmbeddingRunner(
-    std::unique_ptr<models::bge_m3::EngineModel> model, bool serial_only,
+    std::unique_ptr<models::bge_m3::EngineModel> model, bool on_npu,
     std::function<void(models::bge_m3::EngineSession&)> configure) {
-  return std::make_unique<BgeM3EmbeddingRunner>(std::move(model), serial_only,
+  return std::make_unique<BgeM3EmbeddingRunner>(std::move(model), on_npu,
                                                 std::move(configure));
 }
 

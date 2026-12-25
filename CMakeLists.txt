@@ -665,6 +665,7 @@ int main() {
     src/core/compute/npu/npu_embgemma2_runtime.cpp
     src/core/compute/npu/npu_bge_runtime.cpp
     src/core/compute/npu/npu_op_graph.cpp
+    src/core/compute/npu/npu_text_encoder.cpp
     src/core/compute/npu/npu_host_attention.cpp
     src/core/compute/npu/npu_flash_attention.cpp
     src/core/compute/npu/npu_device_flash.cpp

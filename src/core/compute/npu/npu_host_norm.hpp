@@ -49,6 +49,50 @@ __attribute__((target("avx512f"))) inline void ScaleSiluRowAvx(float* row,
 }
 #endif
 
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+__attribute__((target("avx512f,fma"))) inline double SquareSumAvx(
+    const float* x, std::size_t n, double pre) {
+  const __m512d p = _mm512_set1_pd(pre);
+  __m512d a = _mm512_setzero_pd(), b = a;
+  for (std::size_t i = 0; i < n; i += 16) {
+    const __m512d u = _mm512_mul_pd(_mm512_cvtps_pd(_mm256_loadu_ps(x + i)), p);
+    const __m512d v =
+        _mm512_mul_pd(_mm512_cvtps_pd(_mm256_loadu_ps(x + i + 8)), p);
+    a = _mm512_fmadd_pd(u, u, a);
+    b = _mm512_fmadd_pd(v, v, b);
+  }
+  return _mm512_reduce_add_pd(_mm512_add_pd(a, b));
+}
+#endif
+
+/// y = x * pre / sqrt(mean((x * pre)^2) + eps) * w, sum in double. w may be
+/// null (all ones); y may be x.
+inline void RmsNormRow(const float* x, const float* w, std::size_t n,
+                       double eps, float pre, float* y) {
+  double ss = 0.0;
+  std::size_t i0 = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool avx512 = __builtin_cpu_supports("avx512f");
+  if (avx512) {
+    i0 = n / 16 * 16;
+    ss = SquareSumAvx(x, i0, pre);
+  }
+#endif
+  for (std::size_t i = i0; i < n; ++i) {
+    const double v = double(x[i]) * pre;
+    ss += v * v;
+  }
+  const float inv =
+      static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(n) + eps));
+  if (w == nullptr) {
+    for (std::size_t i = 0; i < n; ++i)
+      y[i] = x[i] * pre * inv;
+  } else {
+    for (std::size_t i = 0; i < n; ++i)
+      y[i] = x[i] * pre * inv * w[i];
+  }
+}
+
 /// In place: x[i*c+ch] = (x - mean_g) * rsqrt(var_g + eps) * gamma[ch] + beta[ch], then SiLU
 /// when `silu`. c must be a multiple of groups.
 inline void GroupNormChannelsLast(float* x, std::size_t positions, std::size_t c,

@@ -112,6 +112,40 @@ std::optional<std::vector<std::uint32_t>> EngineSession::EncodePair(
   return ids;
 }
 
+std::optional<std::vector<std::vector<float>>> EngineSession::NpuCls(
+    std::span<const std::vector<std::uint32_t>> pairs, double* prefill_ms,
+    std::string* error_msg) {
+  auto refuse = [&](const std::string& message) {
+    if (error_msg != nullptr)
+      *error_msg = message;
+    return std::optional<std::vector<std::vector<float>>>{};
+  };
+  std::size_t total = 0;
+  for (const auto& p : pairs)
+    total += p.size();
+  std::vector<std::vector<float>> cls;
+  std::string run_err;
+  const auto sched_res = mbufo::core::npu::RunLaneSync(
+      *npu_scheduler_,
+      mbufo::core::npu::NpuWorkDesc{
+          .lane = mbufo::core::npu::NpuWorkLane::kReranker,
+          .seq_len = total,
+          .client = "bge-reranker",
+          .coalesce_key = "bge-reranker"},
+      [&]() {
+        mbufo::core::npu::NpuWorkResult wr;
+        wr.ok = model_->Encoder().RunNpuCls(pairs, &cls, prefill_ms, &run_err);
+        wr.error = wr.ok ? "ok" : run_err;
+        return wr;
+      });
+  if (!sched_res.ok)
+    return refuse("bge-reranker NPU: " + sched_res.error);
+  for (const auto& row : cls)
+    if (row.size() != model_->Head().hidden_size)
+      return refuse("bge-reranker NPU: CLS hidden size mismatch");
+  return cls;
+}
+
 std::optional<EngineSession::ScoreResult> EngineSession::Score(
     std::span<const std::uint32_t> ids, bool use_hip, std::string* error_msg) {
   auto refuse = [&](const std::string& message) {
@@ -132,29 +166,12 @@ std::optional<EngineSession::ScoreResult> EngineSession::Score(
                           model_->npu_weights_resident(), npu_ready) ==
           npu::ScoreNpuRoute::kIron &&
       npu_scheduler_ != nullptr) {
-    std::vector<float> cls;
+    const std::vector<std::uint32_t> one(ids.begin(), ids.end());
     double prefill_ms = 0.0;
-    std::string run_err;
-    const auto sched_res = mbufo::core::npu::RunLaneSync(
-        *npu_scheduler_,
-        mbufo::core::npu::NpuWorkDesc{
-            .lane = mbufo::core::npu::NpuWorkLane::kReranker,
-            .seq_len = ids.size(),
-            .client = "bge-reranker",
-            .coalesce_key = "bge-reranker"},
-        [&]() {
-          mbufo::core::npu::NpuWorkResult wr;
-          wr.ok = model_->Encoder().RunNpuCls(ids, &cls, &prefill_ms, &run_err);
-          wr.error = wr.ok ? "ok" : run_err;
-          return wr;
-        });
-    if (!sched_res.ok) {
-      return refuse("bge-reranker NPU Score: " + sched_res.error);
-    }
-    if (cls.size() != model_->Head().hidden_size) {
-      return refuse("bge-reranker NPU Score: CLS hidden size mismatch");
-    }
-    return ScoreClsRow(cls, model_->Head(), prefill_ms);
+    const auto cls = NpuCls({&one, 1}, &prefill_ms, error_msg);
+    if (!cls.has_value())
+      return std::nullopt;
+    return ScoreClsRow(cls->front(), model_->Head(), prefill_ms);
   }
   const auto& encoder = model_->Encoder();
   const std::size_t hidden = model_->Head().hidden_size;
@@ -248,12 +265,11 @@ std::optional<std::vector<float>> EngineSession::ScoreBatch(
     std::vector<float> scores;
     scores.reserve(batch.size());
     double total_ms = 0.0;
-    for (const auto& ids : batch) {
-      auto r = Score(ids, false, error_msg);
-      if (!r.has_value()) return std::nullopt;
-      scores.push_back(r->score);
-      total_ms += r->prefill_ms;
-    }
+    const auto cls = NpuCls(batch, &total_ms, error_msg);
+    if (!cls.has_value())
+      return std::nullopt;
+    for (const auto& row : *cls)
+      scores.push_back(ScoreClsRow(row, model_->Head(), 0.0).score);
     if (total_prefill_ms != nullptr) *total_prefill_ms = total_ms;
     if (prompt_tokens != nullptr) *prompt_tokens = tokens;
     return scores;

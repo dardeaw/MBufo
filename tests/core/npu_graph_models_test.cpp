@@ -68,6 +68,68 @@ double Cosine(const std::vector<float>& a, const std::vector<float>& b) {
   return dot / (std::sqrt(na) * std::sqrt(nb));
 }
 
+bool OneCls(mbufo::models::bge_m3::EngineModel& model,
+            const std::vector<std::uint32_t>& ids, std::vector<float>* cls,
+            double* ms, std::string* err) {
+  std::vector<std::vector<float>> rows;
+  if (!model.RunNpuCls({&ids, 1}, &rows, ms, err))
+    return false;
+  *cls = std::move(rows.front());
+  return true;
+}
+
+bool EmbedText(NpuQwen3Encoder& enc, const std::string& text,
+               std::vector<float>* out, std::size_t* tokens, double* ms,
+               std::string* err) {
+  NpuQwen3Encoder::Ids ids;
+  if (!enc.EncodeText(text, &ids, err))
+    return false;
+  *tokens = ids.size();
+  return enc.Forward(ids, out, ms, err);
+}
+
+bool ScoreOne(NpuQwen3Encoder& enc, const std::string& query,
+              const std::string& doc, float* score, std::size_t* tokens,
+              double* ms, std::string* err) {
+  std::vector<float> scores;
+  if (!enc.Score(query, {&doc, 1}, "", &scores, tokens, ms, err))
+    return false;
+  *score = scores.front();
+  return true;
+}
+
+// Texts of one batch, alone and behind a common start, must give what the
+// exact host graph gives for each text on its own.
+bool BatchMatches(mbufo::core::npu::NpuTextEncoder& npu,
+                  mbufo::core::npu::NpuTextEncoder& host,
+                  std::vector<std::vector<std::uint32_t>> texts, double gate,
+                  std::string* err) {
+  const std::vector<std::uint32_t> start = texts[2];
+  for (const bool shared : {false, true}) {
+    if (shared)
+      for (auto& t : texts)
+        t.insert(t.begin(), start.begin(), start.end());
+    std::vector<std::vector<float>> rows;
+    double ms = 0;
+    if (!npu.ForwardBatch(texts, &rows, &ms, err))
+      return false;
+    double worst = 1;
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+      std::vector<float> ref;
+      if (!host.Forward(texts[i], &ref, nullptr, err))
+        return false;
+      worst = std::min(worst, Cosine(rows[i], ref));
+    }
+    std::printf("batch of %zu%s: %.1f ms, WORST cos(npu,host)=%.5f\n",
+                texts.size(), shared ? " with a common start" : "", ms, worst);
+    if (worst < gate) {
+      *err = "batch differs from single texts";
+      return false;
+    }
+  }
+  return true;
+}
+
 void WriteVecs(const std::string& path,
                const std::map<std::string, std::vector<float>>& m) {
   std::ofstream f(path);
@@ -138,7 +200,7 @@ int Bge(bool ref_mode, const std::string& gguf, const std::string& file,
       for (std::size_t i = 0; i < ids.size(); ++i) {
         std::vector<float> cls;
         double ms = 0;
-        if (!model->RunNpuCls(ids[i], &cls, &ms, &err)) {
+        if (!OneCls(*model, ids[i], &cls, &ms, &err)) {
           std::cerr << "existing NPU run failed: " << err << "\n";
           return 2;
         }
@@ -172,7 +234,7 @@ int Bge(bool ref_mode, const std::string& gguf, const std::string& file,
     for (std::size_t i = 0; i < ids.size(); ++i) {
       std::vector<float> cls;
       double ms = 0;
-      if (!rt.ForwardCls(ids[i], &cls, &ms, &err)) {
+      if (!rt.Forward(ids[i], &cls, &ms, &err)) {
         std::cerr << "graph run failed: " << err << "\n";
         return 2;
       }
@@ -242,7 +304,7 @@ int BgeCheck(const std::string& gguf) {
     for (std::size_t i = 0; i < ids.size(); ++i) {
       std::vector<float> cls;
       double ms = 0;
-      if (!model->RunNpuCls(ids[i], &cls, &ms, &err)) {
+      if (!OneCls(*model, ids[i], &cls, &ms, &err)) {
         std::cerr << "npu run failed: " << err << "\n";
         return 2;
       }
@@ -257,7 +319,8 @@ int BgeCheck(const std::string& gguf) {
   std::printf("WORST cos(npu,cpu)=%.5f\n", worst);
   model->UnloadNpuWeights();
   std::string after;
-  if (model->RunNpuCls(ids[0], nullptr, nullptr, &after)) {
+  std::vector<float> gone;
+  if (OneCls(*model, ids[0], &gone, nullptr, &after)) {
     std::cerr << "FAIL: RunNpuCls succeeded after UnloadNpuWeights\n";
     return 1;
   }
@@ -302,7 +365,7 @@ int BgeDevice(const std::string& gguf, bool device_only) {
       for (std::size_t i = 0; i < ids.size(); ++i) {
         std::vector<float> c;
         double ms = 0;
-        if (!rt.ForwardCls(ids[i], &c, &ms, &err)) {
+        if (!rt.Forward(ids[i], &c, &ms, &err)) {
           std::cerr << "run failed: " << err << "\n";
           return false;
         }
@@ -371,7 +434,7 @@ int BgeEngine(const std::string& gguf) {
     for (const auto& i : ids) {
       std::vector<float> c;
       double ms = 0;
-      if (!rt.ForwardCls(i, &c, &ms, &err)) {
+      if (!rt.Forward(i, &c, &ms, &err)) {
         std::cerr << "ref run failed: " << err << "\n";
         return 2;
       }
@@ -487,7 +550,7 @@ int QwenEmbNoHost(const std::string& gguf) {
       std::vector<float> n;
       std::size_t toks = 0;
       double ms = 0;
-      if (!npu->Embed(kTexts[i], &n, &toks, &ms, &err)) {
+      if (!EmbedText(*npu, kTexts[i], &n, &toks, &ms, &err)) {
         std::cerr << "npu embed failed: " << err << "\n";
         return 2;
       }
@@ -532,14 +595,14 @@ int QwenEmb(const std::string& gguf, const std::string& out_path,
       std::vector<float> h, n;
       std::size_t toks = 0;
       double hms = 0, nms = 0;
-      if (!host->Embed(kTexts[i], &h, &toks, &hms, &err)) {
+      if (!EmbedText(*host, kTexts[i], &h, &toks, &hms, &err)) {
         std::cerr << "host embed failed: " << err << "\n";
         return 2;
       }
       out["host" + std::to_string(i)] = h;
       if (!npu)
         continue;
-      if (!npu->Embed(kTexts[i], &n, &toks, &nms, &err)) {
+      if (!EmbedText(*npu, kTexts[i], &n, &toks, &nms, &err)) {
         std::cerr << "npu embed failed: " << err << "\n";
         return 2;
       }
@@ -561,6 +624,16 @@ int QwenEmb(const std::string& gguf, const std::string& out_path,
   if (npu && worst < 0.998) {
     std::cerr << "FAIL: worst cos " << worst << " < 0.998\n";
     return 1;
+  }
+  if (npu) {
+    std::vector<std::vector<std::uint32_t>> ids(kTexts.size());
+    for (std::size_t i = 0; i < ids.size(); ++i)
+      if (!npu->EncodeText(kTexts[i], &ids[i], &err))
+        return 2;
+    if (!BatchMatches(*npu, *host, std::move(ids), 0.998, &err)) {
+      std::cerr << "FAIL: " << err << "\n";
+      return 1;
+    }
   }
   if (!out_path.empty())
     WriteVecs(out_path, out);
@@ -679,7 +752,7 @@ int QwenEmbEngine(const std::string& gguf) {
       if (!ids.empty() && ids.back() != eos)
         ids.push_back(eos);
       std::vector<float> ref, got;
-      if (!host->EmbedIds(ids, &ref, nullptr, &err)) {
+      if (!host->Forward(ids, &ref, nullptr, &err)) {
         std::cerr << "host embed failed: " << err << "\n";
         return 2;
       }
@@ -766,7 +839,7 @@ int QwenRerankEngine(const std::string& gguf) {
       float hs = 0;
       std::vector<float> row;
       const auto t0 = std::chrono::steady_clock::now();
-      if (!host->ScoreIds(ids, &hs, nullptr, nullptr, nullptr, &err) ||
+      if (!ScoreOne(*host, q, d, &hs, nullptr, nullptr, &err) ||
           !engine.Encode(ids, &row, &err)) {
         std::cerr << "score failed: " << err << "\n";
         return 2;
@@ -995,7 +1068,7 @@ int QwenRerank(const std::string& gguf, bool host_only) {
         float hs = 0, ns = 0;
         std::size_t toks = 0;
         double hms = 0, nms = 0;
-        if (!host->ScorePair(q, d, "", &hs, &toks, &hms, &err)) {
+        if (!ScoreOne(*host, q, d, &hs, &toks, &hms, &err)) {
           std::cerr << "host rerank failed: " << err << "\n";
           return 2;
         }
@@ -1004,7 +1077,7 @@ int QwenRerank(const std::string& gguf, bool host_only) {
             std::printf("host score=%.5f tokens=%zu\n", hs, toks);
           continue;
         }
-        if (!npu->ScorePair(q, d, "", &ns, &toks, &nms, &err)) {
+        if (!ScoreOne(*npu, q, d, &ns, &toks, &nms, &err)) {
           std::cerr << "npu rerank failed: " << err << "\n";
           return 2;
         }
@@ -1016,6 +1089,24 @@ int QwenRerank(const std::string& gguf, bool host_only) {
             "host=%.5f | %.40s\n",
             toks, nms, hms, ns, hs, d.c_str());
       }
+    }
+  }
+  // The documents of one query as a single batch behind the shared prompt.
+  for (const auto& [q, docs] : kRerank) {
+    if (!npu)
+      break;
+    std::vector<float> scores;
+    double ms = 0;
+    if (!npu->Score(q, docs, "", &scores, nullptr, &ms, &err)) {
+      std::cerr << "npu batch rerank failed: " << err << "\n";
+      return 2;
+    }
+    std::printf("batch of %zu: %.1f ms\n", docs.size(), ms);
+    for (std::size_t i = 0; i < docs.size(); ++i) {
+      float hs = 0;
+      if (!ScoreOne(*host, q, docs[i], &hs, nullptr, nullptr, &err))
+        return 2;
+      worst = std::max(worst, std::fabs(double(hs) - scores[i]));
     }
   }
   if (npu)
@@ -1070,7 +1161,7 @@ int GemmaEmb(const std::string& gguf, bool host_only) {
   for (int rep = 0; rep < 2; ++rep) {
     for (std::size_t i = 0; i < texts.size(); ++i) {
       const auto ids = model->Encode(texts[i]);
-      if (ids.size() > mbufo::core::npu::NpuGraphEmbGemma2::kMaxTokens)
+      if (ids.size() > host->MaxTokens())
         continue;
       const auto ref = model->Embed(ids, &err);
       if (!ref) {
@@ -1109,6 +1200,13 @@ int GemmaEmb(const std::string& gguf, bool host_only) {
     return 1;
   }
   if (npu) {
+    std::vector<std::vector<std::uint32_t>> ids;
+    for (const auto& t : kTexts)
+      ids.push_back(model->Encode(t));
+    if (!BatchMatches(*npu, *host, std::move(ids), 0.993, &err)) {
+      std::cerr << "FAIL: " << err << "\n";
+      return 1;
+    }
     std::printf("WORST cos(npu graph,cpu)=%.5f\n", worst_npu);
     if (worst_npu < 0.993) {
       std::cerr << "FAIL: npu graph cos " << worst_npu << " < 0.993\n";
@@ -1260,7 +1358,12 @@ int TeEngine(const std::string& dir, std::size_t layers,
 // Stage 66: NPU vs host-fp32 (router twin) latency per input length for the three embedding models.
 // usage: emb-route bge|qwen|gemma <gguf>   (median of 5 runs, ms; "ids" are synthetic in-vocab tokens)
 int EmbRoute(const std::string& kind, const std::string& gguf) {
-  ::setenv("MBUFO_EMB_CPU_MAX_TOKENS", "1000000", 1);  // build the CPU twin; the bench picks the side itself
+  // Build the CPU twin; the bench picks the side itself.
+#if defined(_WIN32)
+  (void)_putenv_s("MBUFO_EMB_CPU_MAX_TOKENS", "1000000");
+#else
+  ::setenv("MBUFO_EMB_CPU_MAX_TOKENS", "1000000", 1);
+#endif
   std::string err;
   std::function<void(std::size_t)> set_max;
   std::function<bool(const std::vector<std::uint32_t>&, double*)> run;
@@ -1280,7 +1383,7 @@ int EmbRoute(const std::string& kind, const std::string& gguf) {
     set_max = [&](std::size_t n) { bge.set_cpu_max_tokens(n); };
     run = [&](const std::vector<std::uint32_t>& ids, double* ms) {
       std::vector<float> o;
-      return bge.ForwardCls(ids, &o, ms, &err);
+      return bge.Forward(ids, &o, ms, &err);
     };
   } else if (kind == "gemma") {
     gemma_model = mbufo::models::embeddinggemma2::EngineModel::Create(gguf, &err);
@@ -1301,7 +1404,7 @@ int EmbRoute(const std::string& kind, const std::string& gguf) {
     set_max = [&](std::size_t n) { qwen->set_cpu_max_tokens(n); };
     run = [&](const std::vector<std::uint32_t>& ids, double* ms) {
       std::vector<float> o;
-      return qwen->EmbedIds(ids, &o, ms, &err);
+      return qwen->Forward(ids, &o, ms, &err);
     };
   }
   std::printf("%s cpu_twin_default_max=%s\n", kind.c_str(), std::getenv("MBUFO_EMB_CPU_MAX_TOKENS"));

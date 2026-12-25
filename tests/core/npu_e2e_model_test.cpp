@@ -266,7 +266,7 @@ void TestEmbeddingGemma2NpuE2E() {
   std::string err;
   auto model = mbufo::models::embeddinggemma2::EngineModel::Create(path, &err);
   assert(model != nullptr);
-  assert(model->LoadNpuWeights("", &err));
+  assert(model->LoadNpuWeights(&err));
   assert(model->npu_weights_resident());
 
   mbufo::npu::NpuLaneConfig cfg;

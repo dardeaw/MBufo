@@ -26,6 +26,20 @@ FLM v1.0.16 comparison: **N/A** (no matching FLM model).
 Four documents, three short and one of about 550 tokens, over `/v1/reranking`, best of
 three: 3,058 ms before, **1,305 ms** now. The ranking is the same.
 
+## Windows, one batch per request (Krackan XDNA2, 2026-12-25)
+
+All documents of a request run as one NPU batch, and the prompt start they
+share is computed once.
+Through `/v1/reranking` (HTTP and tokenizer included), short documents, best of five:
+
+| Documents | Before | Now |
+| ---: | ---: | ---: |
+| 1 | 133 ms | **73 ms** |
+| 2 | 276 ms | **72 ms** |
+| 10 | 1,273 ms | **196 ms** |
+
+Largest score difference to FP32: 0.0007, alone and batched.
+
 ## Correctness
 
 | Check | Result |

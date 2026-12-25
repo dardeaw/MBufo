@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "src/core/compute/npu/npu_device_gemm.hpp"
+#include "src/core/compute/npu/npu_host_attention.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 
 namespace mbufo::core::npu::graph {
@@ -80,9 +81,9 @@ enum class OpKind : std::uint8_t {
   kSwiGlu,     ///< out = silu(in) * in2
   kGeGlu,      ///< out = gelu_tanh(in) * in2
   kResidual,   ///< out = (in + in2) * scale
-  kPool,       ///< out[1, cols] = cls | mean | last row of in
+  kPool,       ///< out[texts, cols] = cls | mean | last row of each text
   kL2Norm,     ///< out = in / ||in||  (per row)
-  kRowDot,  ///< out[1, k] = dot(in[last row], W.row(ids[j]))  (lm-head probe)
+  kRowDot,     ///< out[rows, k] = dot(in[row], W.row(ids[j]))  (lm-head probe)
 };
 
 enum class PoolMode : std::uint8_t { kCls, kMean, kLast };
@@ -236,6 +237,16 @@ public:
                          std::vector<float>* out, RunStats* stats,
                          std::string* error);
 
+  /// Runs several texts at once: their rows are stacked, so every Linear is one
+  /// larger GEMM, while positions, attention and pooling stay per text. The
+  /// output has one row per text. `prefix` (causal graphs only) is the start
+  /// that all texts have in common and `texts` hold what follows it: it runs
+  /// once, and its keys and values stay for the next call.
+  [[nodiscard]] bool RunBatch(
+      std::span<const std::span<const std::uint32_t>> texts,
+      std::span<const std::uint32_t> prefix, std::vector<float>* out,
+      RunStats* stats, std::string* error);
+
   /// Like Run, for graphs that start from a dense activation instead of token
   /// ids (ASR audio tower): `x` ([rows, cols] row-major) is bound to the buffer
   /// `input_name` before the ops run. The graph must not contain kEmbed/kRowDot.
@@ -258,6 +269,12 @@ public:
   [[nodiscard]] const Graph& graph() const noexcept { return graph_; }
 
 private:
+  /// Rows of one text in the current run and the position of its first row.
+  using Segment = HostAttentionSegment;
+  /// Keys and values of the last shared prefix at one attention op.
+  struct PrefixKv {
+    std::vector<float> k, v;
+  };
   struct Buf {
     std::vector<float> v;
     std::size_t rows{0};
@@ -269,8 +286,18 @@ private:
     NpuDeviceMatrix m;
     std::uint64_t gen{0};
   };
-  bool RunOp(const Op& op, std::span<const std::uint32_t> ids, RunStats* stats,
-             std::string* error);
+  bool RunOps(std::span<const std::uint32_t> ids, std::vector<float>* out,
+              RunStats* stats, std::string* error);
+  bool RunOp(std::size_t index, std::span<const std::uint32_t> ids,
+             RunStats* stats, std::string* error);
+  /// Joins Linears that follow each other on the same input into one matrix.
+  void PlanFusion();
+  bool PackFused(std::size_t first, std::string* error);
+  /// True when an op after `index` reads what buffer `name` holds now.
+  bool ReadLater(std::size_t index, const std::string& name) const;
+  /// Storage for an op's output, reused between runs (a new allocation of this
+  /// size is mostly page faults).
+  std::vector<float> Take(std::size_t n);
   Buf* Get(const std::string& name) {
     const auto it = bufs_.find(name);
     return it == bufs_.end() ? nullptr : &it->second;
@@ -289,6 +316,13 @@ private:
   std::unordered_map<std::string, std::vector<float>>
       small_;  // norm scales etc.
   std::unordered_map<std::string, Buf> bufs_;
+  std::vector<std::vector<float>> spare_;
+  std::vector<std::size_t> fused_;  // per op: Linears run by it, 0 = done
+  std::vector<Segment> segs_;       // the run's texts; the prefix comes first
+  std::size_t skip_texts_{0};       // leading segments without an output row
+  std::vector<std::uint32_t> prefix_ids_;        // what prefix_kv_ holds
+  std::vector<PrefixKv> prefix_kv_;              // per op; attention only
+  std::size_t prefix_have_{0}, prefix_rows_{0};  // cached / in this run
   /// RoPE cos/sin rows by (theta, head_dim), grown to the longest input seen.
   std::map<std::pair<float, std::size_t>, std::vector<float>> rope_tables_;
   // kNpuDevice only

@@ -11,46 +11,6 @@
 namespace mbufo::core::npu {
 
 namespace {
-// Stage 66 router helpers. Default crossovers (tokens) are measured in docs/NPU_ALL_NPU_HANDOFF.md Stage 66.
-constexpr std::size_t kBgeCpuMaxTokens = 12, kQwenCpuMaxTokens = 24, kGemmCpuMaxTokens = 128;
-std::size_t CpuRouteMax(std::size_t dflt) {
-  if (const char* e = std::getenv("MBUFO_EMB_CPU_MAX_TOKENS"); e != nullptr && e[0] != '\0')
-    return static_cast<std::size_t>(std::strtoul(e, nullptr, 10));
-  return dflt;
-}
-bool PrepareCpuTwin(graph::GraphExecutor* ex, graph::Graph g, const graph::WeightStore* ws,
-                    const std::shared_ptr<NpuQuantGemmEngine>& eng, graph::LinearBackend b, std::string* err) {
-  CpuPackScope scope(true);
-  return ex->Prepare(std::move(g), ws, eng, b, err);
-}
-/// Which side wins on short inputs depends on the machine, so time both once at
-/// load and free the twin when the NPU is at least as fast. An explicit
-/// MBUFO_EMB_CPU_MAX_TOKENS is kept as given.
-bool KeepFasterRoute(graph::GraphExecutor* npu, graph::GraphExecutor* cpu,
-                     std::size_t* cpu_max_tokens, std::string* err) {
-  if (*cpu_max_tokens == 0 ||
-      std::getenv("MBUFO_EMB_CPU_MAX_TOKENS") != nullptr)
-    return true;
-  const std::vector<std::uint32_t> ids(
-      std::max<std::size_t>(2, *cpu_max_tokens / 2), 5U);
-  double best[2] = {1e300, 1e300};
-  for (int round = 0; round < 3; ++round) {  // the first run uploads weights
-    for (int side = 0; side < 2; ++side) {
-      std::vector<float> out;
-      graph::RunStats st;
-      if (!(side == 0 ? npu : cpu)->Run(ids, &out, &st, err))
-        return false;
-      best[side] = std::min(best[side], st.total_ms);
-    }
-  }
-  if (best[0] <= best[1]) {
-    cpu->Release();
-    *cpu_max_tokens = 0;
-  }
-  return true;
-}
-}  // namespace
-namespace {
 
 using graph::Tensor;
 
@@ -69,7 +29,6 @@ constexpr std::string_view kAssistantFrameOpen =
 constexpr std::string_view kDefaultInstruction =
     "Given a web search query, retrieve relevant passages that answer the "
     "query";
-constexpr std::size_t kMaxTokens = 4096;
 
 std::string LayerName(std::size_t i, const char* s) {
   return "L" + std::to_string(i) + "." + s;
@@ -125,39 +84,13 @@ bool NpuGraphBgeRuntime::Init(const models::bge_m3::BgeM3F32Weights& w,
     put("out_ln.w", l.out_norm_w, 1, H);
     put("out_ln.b", l.out_norm_b, 1, H);
   }
-  graph::BertGraphConfig gc;
+  graph::BertGraphConfig& gc = cfg_;
   gc.layers = cfg.num_layers;
   gc.hidden = H;
   gc.heads = cfg.num_attention_heads;
   gc.inter = F;
   gc.eps = cfg.layer_norm_eps;
-  std::shared_ptr<NpuQuantGemmEngine> engine;
-  if (graph::UsesEngine(backend)) {
-    engine = graph::SharedQuantEngine(error);
-    if (engine == nullptr)
-      return false;
-  }
-  if (!exec_.Prepare(graph::BuildBertClsGraph(gc), &store_, engine, backend, error))
-    return false;
-  cpu_max_tokens_ = graph::UsesEngine(backend) ? CpuRouteMax(kBgeCpuMaxTokens) : 0;
-  if (cpu_max_tokens_ > 0 &&
-      !PrepareCpuTwin(&exec_cpu_, graph::BuildBertClsGraph(gc), &store_, engine, backend, error))
-    return false;
-  return KeepFasterRoute(&exec_, &exec_cpu_, &cpu_max_tokens_, error);
-}
-
-bool NpuGraphBgeRuntime::ForwardCls(std::span<const std::uint32_t> ids,
-                                    std::vector<float>* cls_out,
-                                    double* prefill_ms, std::string* error) {
-  if (ids.empty() || ids.size() > models::bge_m3::kBgeM3HipMaxTokens) {
-    return SetErr(error, "NpuGraphBgeRuntime: invalid input size");
-  }
-  auto& ex = (cpu_max_tokens_ > 0 && ids.size() <= cpu_max_tokens_ && exec_cpu_.prepared()) ? exec_cpu_ : exec_;
-  if (!ex.Run(ids, cls_out, &stats_, error))
-    return false;
-  if (prefill_ms != nullptr)
-    *prefill_ms = stats_.total_ms;
-  return true;
+  return Prepare(backend, error);
 }
 
 // ------------------------------------------------------------ EmbGemma 2 --
@@ -215,7 +148,8 @@ bool NpuGraphEmbGemma2::Init(const core::GgufReader& r,
             1)) {
     return false;
   }
-  graph::EmbGemma2GraphConfig gc;
+  graph::EmbGemma2GraphConfig& gc = cfg_;
+  gc = {};
   gc.layers = cfg.layers;
   gc.hidden = H;
   gc.ffn = F;
@@ -272,38 +206,7 @@ bool NpuGraphEmbGemma2::Init(const core::GgufReader& r,
     }
     gc.layer_scalar.push_back(*static_cast<const float*>(sc->data));
   }
-  std::shared_ptr<NpuQuantGemmEngine> engine;
-  if (graph::UsesEngine(backend)) {
-    engine = graph::SharedQuantEngine(error);
-    if (engine == nullptr)
-      return false;
-  }
-  // ~1 GB of Q8 weights across 24 layers exhausts the NPU BO pool when kept
-  // resident (hrx_buffer_allocate failed); stream blocks like the dedicated
-  // runtime does.
-  exec_.set_resident_weights(false);
-  if (!exec_.Prepare(graph::BuildEmbGemma2Graph(gc), &store_, engine, backend, error))
-    return false;
-  cpu_max_tokens_ = graph::UsesEngine(backend) ? CpuRouteMax(kGemmCpuMaxTokens) : 0;
-  if (cpu_max_tokens_ > 0 &&
-      !PrepareCpuTwin(&exec_cpu_, graph::BuildEmbGemma2Graph(gc), &store_, engine, backend, error))
-    return false;
-  return KeepFasterRoute(&exec_, &exec_cpu_, &cpu_max_tokens_, error);
-}
-
-bool NpuGraphEmbGemma2::Forward(std::span<const std::uint32_t> ids,
-                                std::vector<float>* out, double* ms,
-                                std::string* error) {
-  if (ids.empty() || ids.size() > kMaxTokens) {
-    return SetErr(error, "NpuGraphEmbGemma2: input must be 1.." +
-                             std::to_string(kMaxTokens) + " tokens");
-  }
-  auto& ex = (cpu_max_tokens_ > 0 && ids.size() <= cpu_max_tokens_ && exec_cpu_.prepared()) ? exec_cpu_ : exec_;
-  if (!ex.Run(ids, out, &stats_, error))
-    return false;
-  if (ms != nullptr)
-    *ms = stats_.total_ms;
-  return true;
+  return Prepare(backend, error);
 }
 
 // ------------------------------------------------------------------ Qwen3 --
@@ -401,10 +304,7 @@ std::unique_ptr<NpuQwen3Encoder> NpuQwen3Encoder::Load(
     SetErr(error, "tokenizer load failed: " + e);
     return nullptr;
   }
-  graph::Graph g;
-  if (role == Role::kEmbedding) {
-    g = graph::BuildQwen3EmbeddingGraph(c);
-  } else {
+  if (role == Role::kReranker) {
     const auto yes = m->tokenizer_->Encode("yes");
     const auto no = m->tokenizer_->Encode("no");
     if (yes.size() != 1 || no.size() != 1) {
@@ -413,87 +313,20 @@ std::unique_ptr<NpuQwen3Encoder> NpuQwen3Encoder::Load(
     }
     m->yes_id_ = yes.front();
     m->no_id_ = no.front();
-    g = graph::BuildQwen3RerankGraph(c, {m->no_id_, m->yes_id_});
   }
-  std::shared_ptr<NpuQuantGemmEngine> engine;
-  if (graph::UsesEngine(backend)) {
-    engine = graph::SharedQuantEngine(error);
-    if (engine == nullptr)
-      return nullptr;
-  }
-  const graph::Graph g_twin = g;
-  if (!m->exec_.Prepare(std::move(g), &m->store_, engine, backend, error)) {
-    return nullptr;
-  }
-  m->cpu_max_tokens_ = (role == Role::kEmbedding && graph::UsesEngine(backend)) ? CpuRouteMax(kQwenCpuMaxTokens) : 0;
-  if (m->cpu_max_tokens_ > 0 &&
-      !PrepareCpuTwin(&m->exec_cpu_, g_twin, &m->store_, engine, backend, error))
-    return nullptr;
-  if (!KeepFasterRoute(&m->exec_, &m->exec_cpu_, &m->cpu_max_tokens_, error))
-    return nullptr;
-  return m;
+  return m->Prepare(backend, error) ? std::move(m) : nullptr;
 }
 
-bool NpuQwen3Encoder::EmbedIds(std::span<const std::uint32_t> ids,
-                               std::vector<float>* out, double* ms,
-                               std::string* error) {
-  if (role_ != Role::kEmbedding) {
-    return SetErr(error, "NpuQwen3Encoder: not an embedding model");
-  }
-  if (ids.empty() || ids.size() > kMaxTokens) {
-    return SetErr(error, "NpuQwen3Encoder: input must be 1.." +
-                             std::to_string(kMaxTokens) + " tokens");
-  }
-  auto& ex = (cpu_max_tokens_ > 0 && ids.size() <= cpu_max_tokens_ && exec_cpu_.prepared()) ? exec_cpu_ : exec_;
-  if (!ex.Run(ids, out, &stats_, error))
-    return false;
-  if (ms != nullptr)
-    *ms = stats_.total_ms;
-  return true;
-}
-
-bool NpuQwen3Encoder::Embed(std::string_view text, std::vector<float>* out,
-                            std::size_t* tokens, double* ms,
-                            std::string* error) {
-  auto ids = tokenizer_->Encode(text);
-  if (ids.empty())
+bool NpuQwen3Encoder::EncodeText(std::string_view text, Ids* ids,
+                                 std::string* error) const {
+  *ids = tokenizer_->Encode(text);
+  if (ids->empty())
     return SetErr(error, "input tokenizes to zero tokens");
   const auto eos = tokenizer_->GetEosTokenId();
-  if (eos == tokenization::kInvalidTokenId) {
+  if (eos == tokenization::kInvalidTokenId)
     return SetErr(error, "model has no EOS token");
-  }
-  if (ids.back() != eos)
-    ids.push_back(eos);
-  if (tokens != nullptr)
-    *tokens = ids.size();
-  return EmbedIds(ids, out, ms, error);
-}
-
-bool NpuQwen3Encoder::ScoreIds(std::span<const std::uint32_t> ids, float* score,
-                               float* logit_yes, float* logit_no, double* ms,
-                               std::string* error) {
-  if (role_ != Role::kReranker) {
-    return SetErr(error, "NpuQwen3Encoder: not a reranker");
-  }
-  if (ids.empty() || ids.size() > kMaxTokens) {
-    return SetErr(error, "NpuQwen3Encoder: pair must be 1.." +
-                             std::to_string(kMaxTokens) + " tokens");
-  }
-  std::vector<float> lg;
-  if (!exec_.Run(ids, &lg, &stats_, error))
-    return false;
-  // probe order = {no, yes}
-  const float s = core::rerank::YesNoScore(lg[1], lg[0]);
-  if (!std::isfinite(s))
-    return SetErr(error, "non-finite yes/no readout");
-  if (score != nullptr)
-    *score = s;
-  if (logit_no != nullptr)
-    *logit_no = lg[0];
-  if (logit_yes != nullptr)
-    *logit_yes = lg[1];
-  if (ms != nullptr)
-    *ms = stats_.total_ms;
+  if (ids->back() != eos)
+    ids->push_back(eos);
   return true;
 }
 
@@ -513,18 +346,42 @@ std::vector<std::uint32_t> NpuQwen3Encoder::RenderPairIds(
   return tokenizer_->Encode(prompt);
 }
 
-bool NpuQwen3Encoder::ScorePair(std::string_view query,
-                                std::string_view document,
-                                std::string_view instruction, float* score,
-                                std::size_t* tokens, double* ms,
-                                std::string* error) {
-  if (query.empty() || document.empty()) {
-    return SetErr(error, "rerank pair needs a non-empty query and document");
+bool NpuQwen3Encoder::Score(std::string_view query,
+                            std::span<const std::string> documents,
+                            std::string_view instruction,
+                            std::vector<float>* scores, std::size_t* tokens,
+                            double* ms, std::string* error) {
+  if (role_ != Role::kReranker)
+    return SetErr(error, "NpuQwen3Encoder: not a reranker");
+  std::vector<Ids> pairs;
+  std::size_t total = 0;
+  for (const std::string& document : documents) {
+    if (query.empty() || document.empty())
+      return SetErr(error, "rerank pair needs a non-empty query and document");
+    pairs.push_back(RenderPairIds(query, document, instruction));
+    total += pairs.back().size();
   }
-  const auto ids = RenderPairIds(query, document, instruction);
+  // Everything up to the document stays the same for this query, and the
+  // template in front of it for every query.
+  std::size_t keep = 0;
+  if (!pairs.empty()) {
+    const Ids bare = RenderPairIds(query, "", instruction);
+    while (keep < std::min(bare.size(), pairs[0].size()) &&
+           bare[keep] == pairs[0][keep])
+      ++keep;
+  }
+  std::vector<std::vector<float>> logits;
+  if (!ForwardBatch(pairs, &logits, ms, error, keep))
+    return false;
+  scores->clear();
+  for (const std::vector<float>& l : logits) {  // probe order = {no, yes}
+    scores->push_back(core::rerank::YesNoScore(l[1], l[0]));
+    if (!std::isfinite(scores->back()))
+      return SetErr(error, "non-finite yes/no readout");
+  }
   if (tokens != nullptr)
-    *tokens = ids.size();
-  return ScoreIds(ids, score, nullptr, nullptr, ms, error);
+    *tokens = total;
+  return true;
 }
 
 }  // namespace mbufo::core::npu

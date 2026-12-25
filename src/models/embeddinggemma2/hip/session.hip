@@ -648,18 +648,10 @@ std::optional<std::vector<EmbedResult>> EngineModel::EmbedBatch(
       return refuse("embeddinggemma2: " + std::to_string(ids.size()) +
                     " tokens exceeds the " + std::to_string(kMaxTokens) + " window");
   }
+  std::optional<std::vector<EmbedResult>> on_npu;
+  if (NpuEmbedBatch(batch, &on_npu, error_msg)) return on_npu;
   std::vector<EmbedResult> results(batch.size());
-  std::vector<std::size_t> pending;
-  for (std::size_t i = 0; i < batch.size(); ++i) {
-    std::optional<EmbedResult> npu_out;
-    if (TryNpuEmbed(batch[i], &npu_out, error_msg)) {
-      if (!npu_out.has_value()) return std::nullopt;
-      results[i] = std::move(*npu_out);
-    } else {
-      pending.push_back(i);
-    }
-  }
-  if (!pending.empty() && hip_ == nullptr) {
+  if (hip_ == nullptr) {
     auto state = std::make_unique<HipState>();
     std::string error;
     if (!state->Init(*reader_, config_, &error))
@@ -667,12 +659,12 @@ std::optional<std::vector<EmbedResult>> EngineModel::EmbedBatch(
     hip_ = std::move(state);
   }
   // Greedy groups in input order bounded by the device envelope.
-  for (std::size_t at = 0; at < pending.size();) {
+  for (std::size_t at = 0; at < batch.size();) {
     std::vector<std::uint32_t> tokens, lens;
     std::size_t end = at;
-    while (end < pending.size() && lens.size() < kMaxSeqs &&
-           tokens.size() + batch[pending[end]].size() <= kMaxTokens) {
-      const auto& ids = batch[pending[end]];
+    while (end < batch.size() && lens.size() < kMaxSeqs &&
+           tokens.size() + batch[end].size() <= kMaxTokens) {
+      const auto& ids = batch[end];
       tokens.insert(tokens.end(), ids.begin(), ids.end());
       lens.push_back(static_cast<std::uint32_t>(ids.size()));
       ++end;
@@ -691,7 +683,7 @@ std::optional<std::vector<EmbedResult>> EngineModel::EmbedBatch(
       norm = std::sqrt(norm);
       if (!(norm > 0.0)) return refuse("embeddinggemma2: zero-norm embedding");
       for (float& v : values) v = static_cast<float>(v / norm);
-      EmbedResult& r = results[pending[at + k]];
+      EmbedResult& r = results[at + k];
       r.values = std::move(values);
       r.prefill_ms = group_ms * static_cast<double>(lens[k]) /
                      static_cast<double>(tokens.size());
@@ -699,14 +691,6 @@ std::optional<std::vector<EmbedResult>> EngineModel::EmbedBatch(
     at = end;
   }
   return results;
-}
-
-std::optional<EmbedResult> EngineModel::Embed(std::span<const std::uint32_t> ids,
-                                              std::string* error_msg) {
-  const std::vector<std::uint32_t> one(ids.begin(), ids.end());
-  auto batch = EmbedBatch(std::span<const std::vector<std::uint32_t>>(&one, 1), error_msg);
-  if (!batch.has_value()) return std::nullopt;
-  return std::move(batch->front());
 }
 
 }  // namespace mbufo::models::embeddinggemma2

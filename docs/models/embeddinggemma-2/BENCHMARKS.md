@@ -16,7 +16,7 @@ On Strix Halo GPU (`BF16` GGUF, text path): ~10 ms for 15–23 tokens, 76 ms for
 
 ## Windows (Krackan XDNA2, 2026-12-25)
 
-Op-graph runtime, which the server uses from 400 tokens. Random token ids, best of
+Op-graph runtime. Random token ids, best of
 repeated runs, called directly on the runtime.
 
 | Tokens | Before | Now |
@@ -27,6 +27,35 @@ repeated runs, called directly on the runtime.
 Inputs over 512 tokens were sent to the GPU even when the model was loaded with
 `device: npu`. On a machine without the rocBLAS library files this ended the server
 process. The NPU now takes the model's whole 8,192-token window.
+
+## Windows, one batch per request (Krackan XDNA2, 2026-12-25)
+
+All texts of a request run as one NPU batch, matrices that read the same input are
+one dispatch, and host attention works on packed keys. Compared with the version
+before this change.
+
+Through `/v1/embeddings` (HTTP and tokenizer included), best of five:
+
+| Request | Before | Now |
+| --- | ---: | ---: |
+| 1 text | 65 ms | **39 ms** |
+| 10 texts | 624 ms | **246 ms** |
+| 1 text of about 400 words | 425 ms | **329 ms** |
+
+One text, called directly on the runtime, best of four:
+
+| Tokens | Before | Now |
+| ---: | ---: | ---: |
+| 8 | 61 ms | **12 ms** |
+| 61 | 82 ms | **71 ms** |
+| 130 | 117 ms | **117 ms** |
+| 256 | 155 ms | **146 ms** |
+| 512 | 339 ms | **318 ms** |
+| 1,024 | 1,224 ms | **701 ms** |
+
+Every length now runs on the shared op graph. Up to 512 tokens, Before is the dedicated
+runtime, which is only used when Q4 weights are requested. Cosine against FP32: 0.9993 or
+better on 16 real sentences, alone and batched.
 
 ## Correctness
 

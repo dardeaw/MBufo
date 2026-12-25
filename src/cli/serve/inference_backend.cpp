@@ -730,16 +730,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         },
         [&](std::string* e) {
           if (qwen_is_embed) {
+            NpuEnc::Ids ids;
             std::vector<float> v;
-            double ms = 0.0;
-            std::size_t toks = 0;
-            return enc->Embed("npu warmup", &v, &toks, &ms, e);
+            return enc->EncodeText("npu warmup", &ids, e) &&
+                   enc->Forward(ids, &v, nullptr, e);
           }
-          float score = 0.0F;
-          double ms = 0.0;
-          std::size_t toks = 0;
-          return enc->ScorePair("warmup query", "warmup document", "", &score,
-                                &toks, &ms, e);
+          const std::vector<std::string> docs{"warmup document",
+                                              "another document"};
+          std::vector<float> scores;
+          return enc->Score("warmup query", docs, "", &scores, nullptr, nullptr,
+                            e);
         },
         [qwen_slot]() {
           if (*qwen_slot != nullptr)
@@ -752,8 +752,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     }
     Logger::Info("loader", "event=npu_loaded model=" + qwen_id +
                                " runtime=NpuOpGraph quant=q8");
-    const std::uint32_t qwen_cap =
-        static_cast<std::uint32_t>(enc->max_tokens());
+    const std::uint32_t qwen_cap = static_cast<std::uint32_t>(enc->MaxTokens());
     if (max_context == 0 || max_context > qwen_cap)
       max_context = qwen_cap;
     {
@@ -818,29 +817,24 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       const bool eg_ok = LoadNpuServable(
           "embeddinggemma-2",
           [&](std::string* e) {
-            if (!eg_model->LoadNpuWeights("", e))
+            if (!eg_model->LoadNpuWeights(e))
               return false;
             eg_model->SetNpuScheduler(&GlobalNpuScheduler());
             eg_model->SetNpuLaneConfig(NpuLaneConfigForDevice("npu"));
             return true;
           },
           [&](std::string* e) {
-            const std::vector<std::uint32_t> ids{2, 4, 5, 6, 7, 8, 9, 10};
-            return eg_model->Embed(ids, e).has_value();
+            const std::vector<std::vector<std::uint32_t>> texts{
+                {2, 4, 5, 6, 7, 8, 9, 10}, std::vector<std::uint32_t>(140, 6)};
+            return eg_model->EmbedBatch(texts, e).has_value();
           },
           [m = eg_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
       if (!eg_ok) {
         SetError(error, "EmbeddingGemma 2 NPU weight load failed: " + npu_err);
         return false;
       }
-      const bool eg_graph = mbufo::core::npu::EmbGemma2UseGraph();
-      Logger::Info("loader",
-                   "event=npu_loaded model=embeddinggemma-2 runtime=" +
-                       std::string(eg_graph ? "NpuOpGraph quant=q8"
-                                            : "NpuEmbGemma2Runtime quant=" +
-                                                  (npu_quant.empty()
-                                                       ? std::string("default")
-                                                       : npu_quant)));
+      Logger::Info("loader", "event=npu_loaded model=embeddinggemma-2 quant=" +
+                                 std::string(npu_quant == "q4" ? "q4" : "q8"));
 #else
       SetError(error,
                "NPU backend is disabled in this build (rebuild with "
@@ -902,15 +896,10 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
             "bge-m3",
             [&](std::string* e) { return bge_model->LoadNpuWeights("", e); },
             [&](std::string* e) {
-              std::vector<std::uint32_t> ids{0, 6, 4, 5, 2};
-              std::vector<float> cls;
-              double ms = 0.0;
-              if (!bge_model->RunNpuCls(ids, &cls, &ms, e))
-                return false;
-              ids.assign(70, 6);  // spans two 64-row chunks
-              ids.front() = 0;
-              ids.back() = 2;
-              return bge_model->RunNpuCls(ids, &cls, &ms, e);
+              std::vector<std::vector<std::uint32_t>> texts{
+                  {0, 6, 4, 5, 2}, std::vector<std::uint32_t>(70, 6)};
+              std::vector<std::vector<float>> cls;
+              return bge_model->RunNpuCls(texts, &cls, nullptr, e);
             },
             [m = bge_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
         if (!bge_ok) {
@@ -958,7 +947,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
 #endif
         const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
         impl_->embedder = MakeBgeM3EmbeddingRunner(
-            std::move(bge_model), /*serial_only=*/target_dev == "npu",
+            std::move(bge_model), /*on_npu=*/target_dev == "npu",
             std::move(configure));
         impl_->embedder_key = nullptr;
         impl_->reranker.reset();
@@ -984,10 +973,10 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
           "bge-reranker",
           [&](std::string* e) { return rerank_model->LoadNpuWeights("", e); },
           [&](std::string* e) {
-            std::vector<std::uint32_t> ids{0, 6, 4, 2, 2, 5, 7, 2};
-            std::vector<float> cls;
-            double ms = 0.0;
-            return rerank_model->Encoder().RunNpuCls(ids, &cls, &ms, e);
+            const std::vector<std::vector<std::uint32_t>> pairs{
+                {0, 6, 4, 2, 5, 7, 2}, {0, 6, 4, 2, 8, 9, 10, 2}};
+            std::vector<std::vector<float>> cls;
+            return rerank_model->Encoder().RunNpuCls(pairs, &cls, nullptr, e);
           },
           [m = rerank_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
       if (!rr_ok) {

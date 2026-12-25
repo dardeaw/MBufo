@@ -34,7 +34,7 @@ curl -s localhost:8080/v1/reranking -d '{
 ```
 
 Quantized reranker artifacts are also accepted by the NPU lane
-(`NpuQwen3Encoder`, one pair at a time); F32/F16/BF16/Q8_0 are the
+(`NpuQwen3Encoder`, all documents in one batch); F32/F16/BF16/Q8_0 are the
 supported formats there.
 
 ## Verification (2026-12-15, gfx1151)

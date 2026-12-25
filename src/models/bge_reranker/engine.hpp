@@ -102,6 +102,11 @@ public:
   }
 
 private:
+  /// CLS row of every pair, all in one NPU batch.
+  [[nodiscard]] std::optional<std::vector<std::vector<float>>> NpuCls(
+      std::span<const std::vector<std::uint32_t>> pairs, double* prefill_ms,
+      std::string* error_msg);
+
   const EngineModel* model_;
   bge_m3::BgeM3Scratch scratch_;
   mbufo::npu::NpuLaneConfig npu_config_{};
