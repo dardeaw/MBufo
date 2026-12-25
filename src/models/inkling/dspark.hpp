@@ -110,7 +110,58 @@ public:
                                      std::string* error_msg);
 
 private:
+  friend class DsparkBatch;
   DsparkSession() = default;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+/// DFlash2 drafting and context capture for several sessions in one pass, so
+/// the drafter's weights are read once per round. One instance per model.
+class DsparkBatch {
+public:
+  static constexpr std::uint32_t kMaxLanes = 8;
+  static constexpr std::uint32_t kMaxRows = kMaxLanes * DsparkModel::kBlockSize;
+
+  struct Capture {
+    DsparkSession* session{nullptr};
+    std::uint32_t row{0};  // first row in the target features
+    std::uint32_t n{0};
+    std::uint32_t pos{0};
+  };
+  struct Draft {
+    DsparkSession* session{nullptr};
+    std::int32_t anchor_token{0};
+    std::uint32_t anchor_pos{0};
+    std::array<std::int32_t, DsparkModel::kMaxDraft> tokens{};
+    /// The selector's probability of each token among its candidates.
+    std::array<float, DsparkModel::kMaxDraft> confidence{};
+  };
+
+  ~DsparkBatch();
+  DsparkBatch(const DsparkBatch&) = delete;
+  DsparkBatch& operator=(const DsparkBatch&) = delete;
+
+  /// Null for a DSpark drafter or when device memory is short.
+  [[nodiscard]] static std::unique_ptr<DsparkBatch> Create(
+      const DsparkModel& model, std::uint32_t vocab_rows,
+      std::uint32_t usable_vocab, std::string* error_msg);
+
+  /// Stores the target features of every lane; at most kMaxRows rows.
+  [[nodiscard]] bool CaptureContext(
+      const std::array<const float*, DsparkModel::kNumTargetLayers>& target_h,
+      std::span<const Capture> lanes, hipStream_t stream,
+      std::string* error_msg);
+
+  /// Proposes a full block (kMaxDraft tokens) for every lane.
+  [[nodiscard]] bool DraftBlocks(std::span<Draft> lanes,
+                                 const TensorRef& target_token_embd,
+                                 const TensorRef& target_output,
+                                 const TensorRef& target_token_embd_norm,
+                                 hipStream_t stream, std::string* error_msg);
+
+private:
+  DsparkBatch() = default;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

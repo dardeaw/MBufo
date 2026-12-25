@@ -379,13 +379,26 @@ public:
     return model_.get();
   }
   // Batch contract (see TextModelRunner): several requests share one forward
-  // pass, with or without another request's prefill chunk. A request that
-  // decodes alone drafts; two or more decode plainly, since a shared pass
-  // yields more than drafting each stream in turn.
+  // pass, with or without another request's prefill chunk. With a drafter,
+  // every lane drafts and one pass verifies all proposals; lanes riding with a
+  // prefill chunk advance by one token.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
     if (decodes.size() < 2 || decodes.size() > kMaxBatchLanes)
       return SerialDecodeBatch(decodes);
+    if (use_dspark()) {
+      std::vector<TextDecodeStep> steps;
+      steps.reserve(decodes.size());
+      for (std::size_t at = 0; at < decodes.size();
+           at += InklingSession::kMaxJointRounds) {
+        const auto group = decodes.subspan(
+            at, std::min(InklingSession::kMaxJointRounds, decodes.size() - at));
+        auto part = group.size() == 1 ? SerialDecodeBatch(group)
+                                      : SpeculativeBatch(group);
+        std::ranges::move(part, std::back_inserter(steps));
+      }
+      return steps;
+    }
     std::vector<TextRunnerAdvance> advances;
     std::vector<std::exception_ptr> failures(decodes.size());
     auto steps = SelectBatch(decodes, failures, advances);
@@ -566,6 +579,7 @@ public:
     tok_content_text_ = special("<|content_text|>");
     tok_thinking_ = special("<|content_thinking|>");
     tok_invoke_ = special("<|content_invoke_tool_json|>");
+    guard_boundary_ = {tok_end_message_, tok_message_model_};
     const char* guard_env = std::getenv("MBUFO_INKLING_GUARD");
     structure_guard_ = (guard_env == nullptr || guard_env[0] != '0') &&
                        tok_end_message_ >= 0 && tok_message_model_ >= 0 &&
@@ -956,39 +970,38 @@ public:
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    // The sampled round draws every verify row through the request sampler, so
-    // tool grammars and reasoning budgets hold inside a round; the greedy
-    // round compares device argmaxes and only serves requests without them.
-    const bool constrained = sampler.config().constraint != nullptr;
-    const bool greedy = sampler.config().can_use_unmodified_argmax() &&
-                        !constrained &&
-                        sampler.config().reasoning_budget == nullptr;
-    if (!use_dspark() || max_tokens <= 1 || sampler.ForcedToken().has_value()) {
-      return DecodeSingleStep(state, sampler);
-    }
     auto& st = dynamic_cast<InklingTextRunnerState&>(state);
-    EnsureGeneration(st);
+    const auto plan = PlanRound(st, max_tokens, sampler);
+    if (!plan.draft)
+      return DecodeSingleStep(state, sampler);
     if (st.position() >= max_context_)
       return {.stop = true};
-    if (GuardAction(st, sampler) != Guard::kNone) {
-      return DecodeSingleStep(state, sampler);
-    }
-    // Rounds stop committing after a message end so the guard can steer it.
-    const bool guarded = structure_guard_ && st.stop_at_eos() &&
-                         sampler.config().constraint == nullptr;
-    // A round also stops after the assistant header, so the token drawn right
-    // after it goes through the guard's restriction.
-    const std::int32_t guard_boundary[2] = {tok_end_message_,
-                                            tok_message_model_};
-    const std::span<const std::int32_t> boundary =
-        guarded       ? std::span<const std::int32_t>(guard_boundary, 2)
-        : constrained ? std::span<const std::int32_t>(turn_stops_)
-                      : std::span<const std::int32_t>{};
+    const bool greedy = plan.greedy;
+    const auto boundary = plan.boundary;
     const std::uint32_t n_draft = static_cast<std::uint32_t>(
         std::min<std::size_t>(max_draft_tokens_, max_tokens - 1));
     std::vector<std::int32_t> block;
     std::string error;
     bool round_ok = false;
+    {
+      InklingSession::JointRound round;
+      round.session = &st.session();
+      round.max_draft = n_draft;
+      round.boundary = boundary;
+      st.session().SetGreedyLogprobs(sampler.config().logprobs);
+      std::optional<sampling::SamplerState> working;
+      if (!greedy)
+        round.sampler = &working.emplace(sampler);
+      bool refused = false;
+      if (InklingSession::SpeculativeRoundBatch(std::span(&round, 1), &error,
+                                                &refused)) {
+        if (working)
+          sampler.CopyDrawStateFrom(*working);
+        return FinishRound(st, round.out);
+      }
+      if (!refused)
+        throw std::runtime_error("Inkling speculative decode failed: " + error);
+    }
     if (greedy) {
       st.session().SetGreedyLogprobs(sampler.config().logprobs);
       round_ok =
@@ -1004,35 +1017,7 @@ public:
     if (!round_ok || block.empty()) {
       throw std::runtime_error("Inkling speculative decode failed: " + error);
     }
-    TextDecodeStep step;
-    const std::uint32_t drafted = st.session().LastDraftCount();
-    step.draft_rounds = drafted > 0 ? 1 : 0;
-    step.draft_tokens = drafted;
-    step.draft_accepted_tokens = block.size() - 1;
-    bool stop = false;
-    step.selections.reserve(block.size());
-    const auto& round_logprobs = st.session().LastRoundLogprobs();
-    std::size_t lp_index = 0;
-    for (const std::int32_t tok : block) {
-      auto logprobs = lp_index < round_logprobs.size()
-                            ? std::optional(round_logprobs[lp_index])
-                            : std::nullopt;
-      ++lp_index;
-      if (st.stop_at_eos() && IsTurnStopToken(tok)) {
-        step.terminal_logprobs = std::move(logprobs);
-        stop = true;
-        break;
-      }
-      step.selections.push_back(TextDecodeSelection{
-          .stop = false,
-          .token = static_cast<TextRunnerToken>(tok),
-          .piece = model_->Decode(std::span<const std::int32_t>(&tok, 1)),
-          .logprobs = std::move(logprobs),
-      });
-    }
-    st.set_position(st.position() + step.selections.size());
-    step.stop = stop;
-    return step;
+    return FinishRound(st, block);
   }
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -1083,6 +1068,149 @@ public:
   }
 
 private:
+  struct RoundPlan {
+    bool draft{false};
+    bool greedy{false};
+    std::span<const std::int32_t> boundary;
+  };
+  // Whether a request may draft now, and the tokens its round must stop at.
+  // The sampled round draws every verify row through the request sampler, so
+  // tool grammars and reasoning budgets hold inside a round; the greedy round
+  // compares device argmaxes and only serves requests without them.
+  [[nodiscard]] RoundPlan PlanRound(
+      InklingTextRunnerState& st, std::size_t max_tokens,
+      const sampling::SamplerState& sampler) const {
+    if (!use_dspark() || max_tokens <= 1 || sampler.ForcedToken().has_value())
+      return {};
+    EnsureGeneration(st);
+    if (st.position() < max_context_ &&
+        GuardAction(st, sampler) != Guard::kNone)
+      return {};
+    const bool constrained = sampler.config().constraint != nullptr;
+    // Rounds stop after a message end so the guard can steer it, and after the
+    // assistant header so the next token goes through the guard's restriction.
+    const bool guarded = structure_guard_ && st.stop_at_eos() && !constrained;
+    return {
+        .draft = true,
+        .greedy = sampler.config().can_use_unmodified_argmax() &&
+                  !constrained && sampler.config().reasoning_budget == nullptr,
+        .boundary = guarded ? std::span<const std::int32_t>(guard_boundary_)
+                    : constrained ? std::span<const std::int32_t>(turn_stops_)
+                                  : std::span<const std::int32_t>{}};
+  }
+  // Turns the tokens a round committed into the request's step.
+  [[nodiscard]] TextDecodeStep FinishRound(
+      InklingTextRunnerState& st, std::span<const std::int32_t> block) const {
+    TextDecodeStep step;
+    const std::uint32_t drafted = st.session().LastDraftCount();
+    step.draft_rounds = drafted > 0 ? 1 : 0;
+    step.draft_tokens = drafted;
+    step.draft_accepted_tokens = block.size() - 1;
+    bool stop = false;
+    step.selections.reserve(block.size());
+    const auto& round_logprobs = st.session().LastRoundLogprobs();
+    std::size_t lp_index = 0;
+    for (const std::int32_t tok : block) {
+      auto logprobs = lp_index < round_logprobs.size()
+                          ? std::optional(round_logprobs[lp_index])
+                          : std::nullopt;
+      ++lp_index;
+      if (st.stop_at_eos() && IsTurnStopToken(tok)) {
+        step.terminal_logprobs = std::move(logprobs);
+        stop = true;
+        break;
+      }
+      step.selections.push_back(TextDecodeSelection{
+          .stop = false,
+          .token = static_cast<TextRunnerToken>(tok),
+          .piece = model_->Decode(std::span<const std::int32_t>(&tok, 1)),
+          .logprobs = std::move(logprobs),
+      });
+    }
+    st.set_position(st.position() + step.selections.size());
+    step.stop = stop;
+    return step;
+  }
+  // One drafted token block per request, all verified in one pass. Requests
+  // that may not draft now join it with their next token alone.
+  [[nodiscard]] std::vector<TextDecodeStep> SpeculativeBatch(
+      std::span<const TextRunnerDecode> decodes) const {
+    const std::size_t n = decodes.size();
+    std::vector<TextDecodeStep> steps(n);
+    std::vector<std::exception_ptr> failures(n);
+    std::vector<InklingSession::JointRound> rounds;
+    std::vector<std::size_t> lane_of;
+    std::vector<std::optional<sampling::SamplerState>> working(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      try {
+        auto& st =
+            dynamic_cast<InklingTextRunnerState&>(decodes[i].state.get());
+        auto& sampler = decodes[i].sampler.get();
+        const auto plan = PlanRound(st, decodes[i].max_tokens, sampler);
+        if (plan.draft && st.position() >= max_context_) {
+          steps[i].stop = true;
+          continue;
+        }
+        InklingSession::JointRound round;
+        round.session = &st.session();
+        if (plan.draft) {
+          round.max_draft = static_cast<std::uint32_t>(std::min<std::size_t>(
+              max_draft_tokens_, decodes[i].max_tokens - 1));
+          round.boundary = plan.boundary;
+          st.session().SetGreedyLogprobs(sampler.config().logprobs);
+          if (!plan.greedy)
+            round.sampler = &working[i].emplace(sampler);
+        } else {
+          auto selection = SelectNext(st, sampler);
+          if (selection.stop) {
+            steps[i].stop = true;
+            steps[i].terminal_logprobs = std::move(selection.logprobs);
+            continue;
+          }
+          round.token = static_cast<std::int32_t>(selection.token);
+          steps[i].selections.push_back(std::move(selection));
+        }
+        rounds.push_back(std::move(round));
+        lane_of.push_back(i);
+      } catch (...) {
+        failures[i] = std::current_exception();
+      }
+    }
+    std::string error;
+    bool refused = false;
+    const bool ok = rounds.size() > 1 && InklingSession::SpeculativeRoundBatch(
+                                             rounds, &error, &refused);
+    for (std::size_t r = 0; r < rounds.size(); ++r) {
+      const std::size_t i = lane_of[r];
+      auto& st = dynamic_cast<InklingTextRunnerState&>(decodes[i].state.get());
+      auto& sampler = decodes[i].sampler.get();
+      const bool drafts = rounds[r].max_draft != 0;
+      try {
+        if (ok) {
+          if (!drafts) {
+            st.set_position(st.position() + 1);
+            continue;
+          }
+          if (working[i])
+            sampler.CopyDrawStateFrom(*working[i]);
+          steps[i] = FinishRound(st, rounds[r].out);
+        } else if (rounds.size() == 1 || refused) {
+          // Nothing moved: a lane finishes its step alone.
+          if (drafts)
+            steps[i] =
+                DecodeSpeculativeImpl(st, decodes[i].max_tokens, sampler);
+          else
+            Advance(st, static_cast<TextRunnerToken>(rounds[r].token));
+        } else {
+          throw std::runtime_error("Inkling joint round failed: " + error);
+        }
+      } catch (...) {
+        failures[i] = std::current_exception();
+      }
+    }
+    SettleBatch(steps, failures, ok ? rounds.size() : 1);
+    return steps;
+  }
   // Draws the next token of every lane and lists the lanes that go on.
   [[nodiscard]] std::vector<TextDecodeStep> SelectBatch(
       std::span<const TextRunnerDecode> decodes,
@@ -1129,6 +1257,7 @@ private:
   std::int32_t tok_content_text_{-1};
   std::int32_t tok_thinking_{-1};
   std::int32_t tok_invoke_{-1};
+  std::array<std::int32_t, 2> guard_boundary_{-1, -1};
   bool structure_guard_{false};
   [[nodiscard]] bool use_dspark() const noexcept {
     return !dspark_model_path_.empty() && max_draft_tokens_ > 0 &&

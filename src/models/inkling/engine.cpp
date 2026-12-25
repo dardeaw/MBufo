@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -2487,10 +2489,16 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   const std::size_t pfx_slots = is_loop_l ? 3 : 1;
   const std::size_t pfx_stride_kv = pfx_slots * kv_dim * 3;
   const std::size_t pfx_stride_h = pfx_slots * h * 3;
-  float* pfx_k = save_sconv_prefixes_ ? (static_cast<float*>(sconv_bk_k_[layer]) + sconv_slot_ * kv_dim * 3) : nullptr;
-  float* pfx_v = save_sconv_prefixes_ ? (static_cast<float*>(sconv_bk_v_[layer]) + sconv_slot_ * kv_dim * 3) : nullptr;
-  float* pfx_pa = save_sconv_prefixes_ ? (static_cast<float*>(sconv_bk_pa_[layer]) + sconv_slot_ * h * 3) : nullptr;
-  float* pfx_pm = save_sconv_prefixes_ ? (static_cast<float*>(sconv_bk_pm_[layer]) + sconv_slot_ * h * 3) : nullptr;
+  // Where a verify segment saves its conv state after every row, so that a
+  // rejected tail can be rolled back.
+  const auto conv_backup = [&](const Segment& seg,
+                               std::vector<void*> Session::* states,
+                               std::size_t dim) -> float* {
+    if (!save_sconv_prefixes_ || seg.n > DsparkModel::kBlockSize)
+      return nullptr;
+    return static_cast<float*>((seg.session->*states)[layer]) +
+           sconv_slot_ * dim * 3;
+  };
 
   float* hn = d_normed_;
   const auto norm = [&](const float* x, const TensorRef& gamma, float* out) {
@@ -2531,19 +2539,20 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   // Short convolutions roll along one stream, so each segment runs its own.
   const auto static_conv = [&](const float* x, const TensorRef& taps,
                                std::vector<void*> Session::* states, float* y,
-                               std::uint32_t dim, float* pfx,
-                               std::size_t pfx_stride) {
+                               std::uint32_t dim,
+                               std::vector<void*> Session::* backup) {
     for (const Segment& seg : segs_) {
       const std::size_t at = static_cast<std::size_t>(seg.row) * dim;
       kernels::StaticSconvForward(
           x + at, conv_state(seg.session->*states, dim),
           static_cast<const float*>(taps.device), y + at, seg.n, dim, kInvSqrt5,
-          stream_, reinterpret_cast<float*>(d_x16_), pfx, pfx_stride);
+          stream_, reinterpret_cast<float*>(d_x16_),
+          conv_backup(seg, backup, dim), pfx_slots * dim * 3);
     }
   };
   const auto dynamic_conv = [&](const float* x, const TensorRef& taps,
                                 std::vector<void*> Session::* states, float* y,
-                                float* pfx) {
+                                std::vector<void*> Session::* backup) {
     for (const Segment& seg : segs_) {
       const std::size_t at = static_cast<std::size_t>(seg.row) * kv_dim;
       kernels::DynamicSconvForward(
@@ -2551,14 +2560,16 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
           static_cast<const float*>(taps.device),
           d_conv_delta_ + static_cast<std::size_t>(seg.row) * 32, y + at, seg.n,
           kv_dim, cfg.num_kv_heads, kInvSqrt9, stream_,
-          reinterpret_cast<float*>(d_x16_), pfx, pfx_stride_kv);
+          reinterpret_cast<float*>(d_x16_), conv_backup(seg, backup, kv_dim),
+          pfx_stride_kv);
     }
   };
   // Post convolution of a wide batch into the residual stream. The kernel for
   // up to 8 rows cannot accumulate, so short segments add in a second step.
   const auto residual_conv = [&](float* x, const TensorRef& taps,
                                  std::vector<void*> Session::* states,
-                                 float* pfx, bool accumulate) {
+                                 std::vector<void*> Session::* backup,
+                                 bool accumulate) {
     for (const Segment& seg : segs_) {
       const std::size_t at = static_cast<std::size_t>(seg.row) * h;
       const std::size_t count = static_cast<std::size_t>(seg.n) * h;
@@ -2567,7 +2578,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
           x + at, conv_state(seg.session->*states, h),
           static_cast<const float*>(taps.device), split ? x + at : hidden + at,
           seg.n, static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr,
-          pfx, pfx_stride_h, accumulate && !split);
+          conv_backup(seg, backup, h), pfx_stride_h, accumulate && !split);
       if (split)
         kernels::AddResidual(hidden + at, x + at, count, stream_);
     }
@@ -2771,10 +2782,10 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         qin_prequantized = false;
       }
     }
-    static_conv(k_raw, lw.attn_k_conv, &Session::sconv_k_, d_k_, kv_dim, pfx_k,
-                pfx_stride_kv);
-    static_conv(v_raw, lw.attn_v_conv, &Session::sconv_v_, d_v_, kv_dim, pfx_v,
-                pfx_stride_kv);
+    static_conv(k_raw, lw.attn_k_conv, &Session::sconv_k_, d_k_, kv_dim,
+                &Session::sconv_bk_k_);
+    static_conv(v_raw, lw.attn_v_conv, &Session::sconv_v_, d_v_, kv_dim,
+                &Session::sconv_bk_v_);
   } else {
     // SWA/global layers only (blk.5/11/17/23): dynamic taps use the
     // precomputed d_conv_delta_ (k) above; v taps are projected here from
@@ -2790,12 +2801,14 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     DbgDumpFull(layer, "vlin", d_v_, n, kv_dim, stream_);
     DbgDumpFullM(layer, "m-klin", d_k_, n, kv_dim, stream_);
     DbgDumpFullM(layer, "m-vlin", d_v_, n, kv_dim, stream_);
-    dynamic_conv(k_raw, lw.attn_k_conv, &Session::sconv_k_, d_k_, pfx_k);
+    dynamic_conv(k_raw, lw.attn_k_conv, &Session::sconv_k_, d_k_,
+                 &Session::sconv_bk_k_);
     project(lw.attn_v_conv_proj, v, d_conv_delta_, 32);
     qin_f16_ready = false;
     qin_prequantized = false;
     DbgDump(layer, "delta-v", d_conv_delta_, n, 32, stream_);
-    dynamic_conv(v_raw, lw.attn_v_conv, &Session::sconv_v_, d_v_, pfx_v);
+    dynamic_conv(v_raw, lw.attn_v_conv, &Session::sconv_v_, d_v_,
+                 &Session::sconv_bk_v_);
   }
 
   if (layer == 0) {
@@ -2936,12 +2949,12 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   if (wide) {
     // The post-conv writes the residual stream directly; a block boundary
     // replaces the layer input (already in the snapshot bank).
-    residual_conv(d_proj_out_, lw.attn_post_conv, &Session::sconv_pa_, pfx_pa,
-                  !is_boundary);
+    residual_conv(d_proj_out_, lw.attn_post_conv, &Session::sconv_pa_,
+                  &Session::sconv_bk_pa_, !is_boundary);
   } else {
     static_conv(d_proj_out_, lw.attn_post_conv, &Session::sconv_pa_,
-                d_proj_out_, static_cast<std::uint32_t>(h), pfx_pa,
-                pfx_stride_h);
+                d_proj_out_, static_cast<std::uint32_t>(h),
+                &Session::sconv_bk_pa_);
     DbgDumpFullM(layer, "m-postattn", d_proj_out_, n,
                  static_cast<std::uint32_t>(h), stream_);
     if (is_boundary) {
@@ -3010,11 +3023,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   DbgDump(layer, "moe-raw", d_moe_out_, n, h, stream_);
   DbgDumpFullM(layer, "m-moeraw", d_moe_out_, n, h, stream_);
   if (wide) {
-    residual_conv(d_moe_out_, lw.ffn_post_conv, &Session::sconv_pm_, pfx_pm,
-                  true);
+    residual_conv(d_moe_out_, lw.ffn_post_conv, &Session::sconv_pm_,
+                  &Session::sconv_bk_pm_, true);
   } else {
     static_conv(d_moe_out_, lw.ffn_post_conv, &Session::sconv_pm_, d_moe_out_,
-                static_cast<std::uint32_t>(h), pfx_pm, pfx_stride_h);
+                static_cast<std::uint32_t>(h), &Session::sconv_bk_pm_);
     DbgDump(layer, "postmoe", d_moe_out_, n, h, stream_);
     DbgDumpFullM(layer, "m-postmoe", d_moe_out_, n, h, stream_);
     kernels::AddResidual(hidden, d_moe_out_, static_cast<std::size_t>(n) * h,
@@ -3310,6 +3323,8 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
     core::compute::gemm::SoftCap(
         d_all_logits_, cfg.final_logit_softcap,
         static_cast<std::size_t>(n) * vocab_rows_, stream_);
+    if (!MaskPadding(d_all_logits_, n, error_msg))
+      return false;
     if (!Check(hipMemcpyAsync(
                    d_logits_,
                    d_all_logits_ +
@@ -3327,6 +3342,8 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                 static_cast<std::uint32_t>(h), stream_);
     core::compute::gemm::SoftCap(d_logits_, cfg.final_logit_softcap,
                                  vocab_rows_, stream_);
+    if (!MaskPadding(d_logits_, 1, error_msg))
+      return false;
   }
   CheckFinite("final-logits-precopy", d_logits_, vocab_rows_, stream_);
   return true;
@@ -3672,10 +3689,37 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
                  static_cast<std::uint32_t>(history_.size() - 1), error_msg);
 }
 
+bool Session::MaskPadding(float* logits, std::size_t rows,
+                          std::string* error_msg) {
+  const std::size_t usable = model_->weights_->config.vocab_unpadded;
+  if (usable >= vocab_rows_)
+    return true;
+  const int lowest =
+      std::bit_cast<int>(-std::numeric_limits<float>::infinity());
+  for (std::size_t r = 0; r < rows; ++r) {
+    if (!Check(hipMemsetD32Async(logits + r * vocab_rows_ + usable, lowest,
+                                 vocab_rows_ - usable, stream_),
+               error_msg, "mask vocabulary padding"))
+      return false;
+  }
+  return true;
+}
+
 bool Session::JointLogits(std::string* error_msg) {
   const auto& cfg = model_->weights_->config;
   const auto& w = *model_->weights_;
   const std::size_t h = cfg.hidden_size;
+  if (joint_all_logits_) {
+    const std::uint32_t rows = segs_.back().row + segs_.back().n;
+    float* logits = model_->joint_.logits;
+    InklingGemm(w.output, d_hidden_, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_,
+                preq_bytes_, logits, rows, vocab_rows_,
+                static_cast<std::uint32_t>(h), stream_);
+    core::compute::gemm::SoftCap(logits, cfg.final_logit_softcap,
+                                 static_cast<std::size_t>(rows) * vocab_rows_,
+                                 stream_);
+    return MaskPadding(logits, rows, error_msg);
+  }
   const auto count = static_cast<std::uint32_t>(segs_.size());
   for (std::uint32_t i = 0; i < count; ++i) {
     const std::size_t last = segs_[i].row + segs_[i].n - 1U;
@@ -3697,13 +3741,15 @@ bool Session::JointLogits(std::string* error_msg) {
   core::compute::gemm::SoftCap(d_all_logits_, cfg.final_logit_softcap,
                                static_cast<std::size_t>(count) * vocab_rows_,
                                stream_);
-  return true;
+  return MaskPadding(d_all_logits_, count, error_msg);
 }
 
 bool Session::FinishJoint(std::string* error_msg) {
   const std::size_t h = model_->weights_->config.hidden_size;
   const std::size_t bytes =
       static_cast<std::size_t>(vocab_rows_) * sizeof(float);
+  if (joint_all_logits_)
+    return true;  // SpeculativeRoundBatch settles every lane
   WaitStream(stream_);
   for (std::size_t i = 0; i < segs_.size(); ++i) {
     Session& s = *segs_[i].session;
@@ -4028,6 +4074,11 @@ bool Session::SpeculativeRound(std::uint32_t n_draft,
 
   const std::int32_t t0 = SampleGreedy();
   last_round_logprobs_.clear();
+  // The verify pass replaces the host logits t0 was drawn from.
+  if (greedy_logprobs_) {
+    if (auto v = sampling::CollectLogprobs(host_logits_, t0, greedy_logprobs_))
+      last_round_logprobs_.push_back(std::move(*v));
+  }
 
   if (n_draft == 0 || model_->IsStopToken(t0)) {
     if (!Evaluate(t0, error_msg)) return false;
@@ -4120,9 +4171,6 @@ bool Session::SpeculativeRound(std::uint32_t n_draft,
   history_.insert(history_.end(), out_tokens->begin(), out_tokens->end());
   const auto want_lp = greedy_logprobs_.has_value();
   if (want_lp) {
-    last_round_logprobs_.clear();
-    if (auto v = sampling::CollectLogprobs(host_logits_, t0, greedy_logprobs_))
-      last_round_logprobs_.push_back(std::move(*v));
     for (std::uint32_t i = 0; i < accepted; ++i) {
       const std::span<const float> row(
           host_all_logits_.data() + static_cast<std::size_t>(i) * vocab_rows_,
@@ -4162,77 +4210,378 @@ bool Session::SpeculativeRound(std::uint32_t n_draft,
   return true;
 }
 
-bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
-                                      sampling::SamplerState& sampler,
-                                      std::vector<std::int32_t>* out_tokens,
-                                      std::string* error_msg,
-                                      std::span<const std::int32_t> boundary) {
-  if (!dspark_) {
-    if (error_msg != nullptr) {
-      *error_msg = "inkling SpeculativeRoundSampled called without DSpark model";
-    }
-    return false;
-  }
-  const std::uint32_t anchor_pos = static_cast<std::uint32_t>(history_.size());
-  if (anchor_pos >= model_->MaxContext()) {
-    if (error_msg != nullptr) *error_msg = "inkling SpeculativeRound: context full";
-    return false;
-  }
-  const std::uint32_t max_avail = model_->MaxContext() - anchor_pos - 1;
-  n_draft = ChooseDraftLen(
-      std::min({n_draft, DsparkModel::kMaxDraft, max_avail}));
-  last_draft_n_ = n_draft;
-
-  last_round_logprobs_.clear();
-  const auto t0_logits = Logits();
-  const std::int32_t t0 = static_cast<std::int32_t>(sampler.Sample(t0_logits));
-  if (sampler.config().logprobs)
-    if (auto v = sampling::CollectLogprobs(t0_logits, t0,
-                                           sampler.config().logprobs))
-      last_round_logprobs_.push_back(std::move(*v));
-  sampler.Accept(static_cast<sampling::TokenId>(t0));
-  if (n_draft == 0 || model_->IsStopToken(t0) ||
-      std::find(boundary.begin(), boundary.end(), t0) != boundary.end()) {
-    last_draft_n_ = 0;
-    if (!Evaluate(t0, error_msg)) return false;
-    out_tokens->assign(1, t0);
+bool Model::EnsureJointScratch(std::uint32_t vocab_rows,
+                               std::string* error_msg) {
+  if (joint_.logits != nullptr)
     return true;
+  constexpr std::size_t kRows = DsparkBatch::kMaxRows;
+  const auto alloc = [&](auto*& ptr, std::size_t bytes) {
+    void* dev = nullptr;
+    if (!Check(hipMalloc(&dev, bytes), error_msg, "joint round scratch"))
+      return false;
+    device_allocations_.push_back(dev);
+    ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(dev);
+    return true;
+  };
+  std::string batch_error;
+  joint_.drafter = DsparkBatch::Create(
+      *dspark_, vocab_rows,
+      std::min(vocab_rows, weights_->config.vocab_unpadded), &batch_error);
+  return alloc(joint_.argmax, kRows * sizeof(std::int32_t)) &&
+         alloc(joint_.argmax_scratch,
+               kRows * core::compute::gemm::kArgmaxParts *
+                   sizeof(core::compute::gemm::ArgmaxCandidate)) &&
+         alloc(joint_.logits, kRows * vocab_rows * sizeof(float));
+}
+
+namespace {
+// Measured costs of a joint round in milliseconds. Passes beyond 8 rows take
+// the wide kernels: a step up, then almost flat.
+double JointPassMs(std::size_t rows) {
+  const auto r = static_cast<double>(rows);
+  return rows <= 8 ? 24.0 + 5.8 * r : 76.0 + 1.4 * r;
+}
+double JointDraftMs(std::size_t lanes) {
+  return lanes == 0 ? 0.0 : 5.0 + 1.75 * static_cast<double>(lanes);
+}
+// Acceptance measured against the selector's confidence.
+double ExpectedAccept(float confidence) {
+  const double c = confidence;
+  if (c >= 0.99)
+    return 0.92;
+  if (c >= 0.9)
+    return 0.79;
+  return c < 0.2 ? 0.1 : 0.2 + 0.4 * c;
+}
+}  // namespace
+
+void Session::PlanJointDrafts(std::span<const DraftChain> chains,
+                              std::span<const std::uint32_t> limits,
+                              std::size_t drafted,
+                              std::span<std::uint32_t> drafts) {
+  const std::size_t n = chains.size();
+  std::ranges::fill(drafts, 0U);
+  std::array<std::uint32_t, kMaxJointRounds> length{};
+  std::size_t rows = n;
+  std::size_t drafting = 0;
+  double tokens = static_cast<double>(n);
+  double best = tokens / (JointPassMs(rows) + JointDraftMs(drafted));
+  // Rows go to the lane most likely to use the next one; every prefix of that
+  // order is a candidate plan.
+  for (;;) {
+    std::size_t pick = n;
+    double gain = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (length[i] < limits[i] && chains[i][length[i]] > gain) {
+        pick = i;
+        gain = chains[i][length[i]];
+      }
+    }
+    if (pick == n)
+      break;
+    drafting += length[pick]++ == 0 ? 1U : 0U;
+    ++rows;
+    tokens += gain;
+    const double rate =
+        tokens /
+        (JointPassMs(rows) + JointDraftMs(drafted != 0 ? drafted : drafting));
+    if (rate > best) {
+      best = rate;
+      std::copy_n(length.begin(), n, drafts.begin());
+    }
+  }
+}
+
+bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
+                                    std::string* error_msg, bool* refused) {
+  const auto refuse = [&](const char* why) {
+    *refused = true;
+    if (error_msg != nullptr)
+      *error_msg = std::string("inkling joint round refused: ") + why;
+    return false;
+  };
+  *refused = false;
+  const std::size_t n = rounds.size();
+  if (n == 0 || n > kMaxJointRounds)
+    return refuse("lane count");
+  if (InklingDebugEnabled() || ParityEnabled() || ProfileEnabled())
+    return refuse("debug/parity/profile mode runs one session at a time");
+  for (std::size_t i = 0; i < n; ++i) {
+    const Session* s = rounds[i].session;
+    if (s == nullptr || s->dspark_ == nullptr || s->history_.empty())
+      return refuse("lane has no prefix or drafter");
+    if (s->history_.size() >= s->model_->MaxContext())
+      return refuse("lane context full");
+    for (std::size_t j = 0; j < i; ++j) {
+      if (rounds[j].session == s)
+        return refuse("duplicate lane");
+    }
+  }
+  Session& lead = *rounds.front().session;
+  Model& model = *lead.model_;
+  const std::size_t vocab = lead.vocab_rows_;
+  if (!model.EnsureJointScratch(lead.vocab_rows_, error_msg))
+    return refuse("scratch allocation");
+  if (n == 1 && model.joint_.drafter == nullptr)
+    return refuse("lone lane without draft confidence");
+  // Frontier copies and conv rollbacks may still be queued on a lane's stream.
+  for (const JointRound& r : rounds) {
+    if (!Check(hipStreamSynchronize(r.session->stream_), error_msg,
+               "sync lane"))
+      return false;
   }
 
-  std::vector<std::int32_t> drafts;
-  const auto& w = *model_->weights_;
-  if (!dspark_->DraftBlock(t0, anchor_pos, n_draft, w.token_embd, w.output,
-                           &drafts, error_msg, &w.token_embd_norm)) {
-    return false;
+  std::array<std::uint32_t, kMaxJointRounds> limits{};
+  for (std::size_t i = 0; i < n; ++i) {
+    JointRound& r = rounds[i];
+    Session& s = *r.session;
+    s.last_round_logprobs_.clear();
+    r.out.clear();
+    if (r.max_draft != 0) {
+      const auto logits = s.Logits();
+      const auto want = r.sampler != nullptr ? r.sampler->config().logprobs
+                                             : s.greedy_logprobs_;
+      r.token = r.sampler != nullptr
+                    ? static_cast<std::int32_t>(r.sampler->Sample(logits))
+                    : static_cast<std::int32_t>(
+                          std::max_element(logits.begin(), logits.end()) -
+                          logits.begin());
+      if (want) {
+        if (auto v = sampling::CollectLogprobs(logits, r.token, want))
+          s.last_round_logprobs_.push_back(std::move(*v));
+      }
+      if (r.sampler != nullptr)
+        r.sampler->Accept(static_cast<sampling::TokenId>(r.token));
+      if (!model.IsStopToken(r.token) &&
+          std::ranges::find(r.boundary, r.token) == r.boundary.end()) {
+        limits[i] = std::min({r.max_draft, DsparkModel::kMaxDraft,
+                              model.MaxContext() - s.Length() - 1U});
+      }
+    }
   }
-  std::vector<std::int32_t> verify_tokens;
-  verify_tokens.reserve(1 + n_draft);
-  verify_tokens.push_back(t0);
-  verify_tokens.insert(verify_tokens.end(), drafts.begin(), drafts.end());
+  // Lanes whose recent proposals would have paid for themselves draft; the
+  // others look again from time to time.
+  std::array<std::uint32_t, kMaxJointRounds> lengths{};
+  std::array<DraftChain, kMaxJointRounds> chains{};
+  for (std::size_t i = 0; i < n; ++i)
+    chains[i] = rounds[i].session->joint_chain_;
+  PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n), 0,
+                  std::span(lengths).first(n));
+  for (std::size_t i = 0; i < n; ++i) {
+    Session& s = *rounds[i].session;
+    auto& streak = s.dspark_plain_streak_;
+    if (lengths[i] == 0 && limits[i] != 0 && ++streak >= s.joint_probe_every_)
+      lengths[i] = limits[i];
+    if (lengths[i] != 0)
+      streak = 0;
+  }
 
-  std::vector<std::int32_t> unused_argmax;
-  if (!ForwardWithAllLogits(verify_tokens, anchor_pos, &unused_argmax,
-                            error_msg)) {
-    return false;
+  std::array<DsparkBatch::Draft, kMaxJointRounds> drafts{};
+  std::array<std::size_t, kMaxJointRounds> draft_of{};
+  std::size_t drafting = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (lengths[i] == 0)
+      continue;
+    draft_of[i] = drafting;
+    drafts[drafting].session = rounds[i].session->dspark_.get();
+    drafts[drafting].anchor_token = rounds[i].token;
+    drafts[drafting].anchor_pos = rounds[i].session->Length();
+    ++drafting;
   }
-  const std::size_t rows = verify_tokens.size();
-  host_all_logits_.resize(rows * vocab_rows_);
-  if (!Check(hipMemcpyAsync(host_all_logits_.data(), d_all_logits_,
-                            rows * static_cast<std::size_t>(vocab_rows_) *
-                                sizeof(float),
-                            hipMemcpyDeviceToHost, stream_),
-             error_msg, "copy all logits") ||
-      !Check(hipStreamSynchronize(stream_), error_msg, "sync all logits")) {
-    return false;
+  const ModelWeights& w = *model.weights_;
+  if (drafting != 0 && model.joint_.drafter != nullptr) {
+    if (!model.joint_.drafter->DraftBlocks(
+            std::span(drafts).first(drafting), w.token_embd, w.output,
+            w.token_embd_norm, lead.stream_, error_msg))
+      return false;
+  } else {
+    for (std::size_t i = 0; i < n; ++i) {
+      if (lengths[i] == 0)
+        continue;
+      auto& draft = drafts[draft_of[i]];
+      std::vector<std::int32_t> tokens;
+      if (!draft.session->DraftBlock(draft.anchor_token, draft.anchor_pos,
+                                     lengths[i], w.token_embd, w.output,
+                                     &tokens, error_msg, &w.token_embd_norm))
+        return false;
+      std::copy_n(tokens.begin(), lengths[i], draft.tokens.begin());
+    }
   }
+  if (drafting != 0 && model.joint_.drafter != nullptr) {
+    // Only proposals worth a row are verified.
+    for (std::size_t i = 0; i < n; ++i) {
+      if (lengths[i] == 0) {
+        limits[i] = 0;
+        continue;
+      }
+      double chain = 1.0;
+      auto& average = rounds[i].session->joint_chain_;
+      for (std::size_t k = 0; k < chains[i].size(); ++k) {
+        chain *= ExpectedAccept(drafts[draft_of[i]].confidence[k]);
+        chains[i][k] = chain;
+        average[k] = 0.7 * average[k] + 0.3 * chain;
+      }
+    }
+    PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n),
+                    drafting, std::span(lengths).first(n));
+    for (std::size_t i = 0; i < n; ++i) {
+      if (limits[i] == 0)
+        continue;
+      auto& every = rounds[i].session->joint_probe_every_;
+      every = lengths[i] != 0 ? kMinProbe : std::min(every * 2U, kMaxProbe);
+    }
+  }
+  for (std::size_t i = 0; i < n; ++i)
+    rounds[i].session->last_draft_n_ = lengths[i];
+  const bool verifying =
+      std::ranges::any_of(lengths, [](std::uint32_t k) { return k != 0; });
 
+  std::vector<std::int32_t> tokens;
+  lead.segs_.clear();
+  for (std::size_t i = 0; i < n; ++i) {
+    lead.segs_.push_back({rounds[i].session,
+                          static_cast<std::uint32_t>(tokens.size()),
+                          1U + lengths[i], rounds[i].session->Length()});
+    tokens.push_back(rounds[i].token);
+    if (lengths[i] != 0) {
+      const auto& t = drafts[draft_of[i]].tokens;
+      tokens.insert(tokens.end(), t.begin(), t.begin() + lengths[i]);
+    }
+  }
+  const auto rows = static_cast<std::uint32_t>(tokens.size());
+  lead.joint_ = true;
+  lead.joint_all_logits_ = true;
+  lead.save_sconv_prefixes_ = verifying;
+  const bool ok = lead.ForwardChunk(tokens, 0, error_msg);
+  lead.joint_ = false;
+  lead.joint_all_logits_ = false;
+  lead.save_sconv_prefixes_ = false;
+  if (!ok)
+    return false;
+
+  const auto& joint = model.joint_;
+  const hipStream_t stream = lead.stream_;
+  std::array<std::int32_t, DsparkBatch::kMaxRows> argmax{};
+  if (verifying) {
+    core::compute::gemm::Argmax(
+        joint.logits,
+        static_cast<core::compute::gemm::ArgmaxCandidate*>(
+            joint.argmax_scratch),
+        joint.argmax, rows, lead.vocab_rows_, stream);
+  }
+  WaitStream(stream);
+  if (verifying && !Check(hipMemcpyAsync(argmax.data(), joint.argmax,
+                                         rows * sizeof(std::int32_t),
+                                         hipMemcpyDeviceToHost, stream),
+                          error_msg, "copy joint argmax"))
+    return false;
+  for (std::size_t i = 0; i < n; ++i) {
+    // Sampled lanes and logprobs read the full rows on the host.
+    Session& s = *rounds[i].session;
+    if (lengths[i] == 0 ||
+        (rounds[i].sampler == nullptr && !s.greedy_logprobs_.has_value()))
+      continue;
+    s.host_all_logits_.resize((1U + lengths[i]) * vocab);
+    if (!Check(hipMemcpyAsync(s.host_all_logits_.data(),
+                              joint.logits + lead.segs_[i].row * vocab,
+                              s.host_all_logits_.size() * sizeof(float),
+                              hipMemcpyDeviceToHost, stream),
+               error_msg, "copy joint rows"))
+      return false;
+  }
+  if (!Check(hipStreamSynchronize(stream), error_msg, "sync joint verify"))
+    return false;
+
+  for (std::size_t i = 0; i < n; ++i) {
+    JointRound& r = rounds[i];
+    Session& s = *r.session;
+    const Segment& seg = lead.segs_[i];
+    std::uint32_t accepted = 0;
+    if (lengths[i] != 0) {
+      const std::span<const std::int32_t> proposed(
+          drafts[draft_of[i]].tokens.data(), lengths[i]);
+      if (r.sampler != nullptr) {
+        accepted = s.VerifySampled(s.host_all_logits_.data(), r.token, proposed,
+                                   *r.sampler, r.boundary);
+      } else {
+        while (accepted < lengths[i] &&
+               argmax[seg.row + accepted] == proposed[accepted])
+          ++accepted;
+        s.UpdateDraftStats(lengths[i], accepted);
+        for (std::uint32_t k = 0; k < accepted; ++k) {
+          if (std::ranges::find(r.boundary, proposed[k]) != r.boundary.end())
+            accepted = k + 1U;
+        }
+        if (s.greedy_logprobs_) {
+          for (std::uint32_t k = 0; k < accepted; ++k) {
+            if (auto v = sampling::CollectLogprobs(
+                    std::span<const float>(
+                        s.host_all_logits_.data() + k * vocab, vocab),
+                    proposed[k], s.greedy_logprobs_))
+              s.last_round_logprobs_.push_back(std::move(*v));
+          }
+        }
+      }
+      r.out.assign(proposed.begin(), proposed.begin() + accepted);
+    }
+    r.out.insert(r.out.begin(), r.token);
+    s.history_.insert(s.history_.end(), r.out.begin(), r.out.end());
+    if (accepted < lengths[i] && !s.RestoreSconvPrefix(accepted, error_msg))
+      return false;
+    const float* row = joint.logits + (seg.row + accepted) * vocab;
+    if (!Check(hipMemcpyAsync(s.d_logits_, row, vocab * sizeof(float),
+                              hipMemcpyDeviceToDevice, stream),
+               error_msg, "joint logits") ||
+        !Check(hipMemcpyAsync(s.host_logits_.data(), row, vocab * sizeof(float),
+                              hipMemcpyDeviceToHost, stream),
+               error_msg, "joint host logits"))
+      return false;
+  }
+  // Every lane keeps its draft context current, drafting or not.
+  const std::array<const float*, DsparkModel::kNumTargetLayers> features = {
+      lead.d_dspark_h5_, lead.d_dspark_h23_, lead.d_dspark_h41_,
+      lead.d_hidden_};
+  if (joint.drafter != nullptr) {
+    std::array<DsparkBatch::Capture, kMaxJointRounds> captures{};
+    for (std::size_t i = 0; i < n; ++i) {
+      const Segment& seg = lead.segs_[i];
+      captures[i] = {seg.session->dspark_.get(), seg.row,
+                     static_cast<std::uint32_t>(rounds[i].out.size()), seg.pos};
+    }
+    if (!joint.drafter->CaptureContext(features, std::span(captures).first(n),
+                                       stream, error_msg))
+      return false;
+  } else {
+    if (!Check(hipStreamSynchronize(stream), error_msg, "sync joint features"))
+      return false;
+    for (const Segment& seg : lead.segs_) {
+      auto lane = features;
+      for (const float*& f : lane)
+        f += static_cast<std::size_t>(seg.row) * w.config.hidden_size;
+      if (!seg.session->dspark_->CaptureContext(lane, seg.pos, seg.n,
+                                                error_msg))
+        return false;
+    }
+  }
+  for (const JointRound& r : rounds) {
+    if (!Check(hipStreamSynchronize(r.session->stream_), error_msg,
+               "sync settled lane"))
+      return false;
+  }
+  return true;
+}
+
+std::uint32_t Session::VerifySampled(const float* rows, std::int32_t t0,
+                                     std::span<const std::int32_t> drafts,
+                                     sampling::SamplerState& sampler,
+                                     std::span<const std::int32_t> boundary) {
+  const auto n_draft = static_cast<std::uint32_t>(drafts.size());
   std::uint32_t accepted = 0;
   bool ended = false;
   std::optional<std::int32_t> replacement;
   while (accepted < n_draft) {
     const std::span<const float> row(
-        host_all_logits_.data() + static_cast<std::size_t>(accepted) * vocab_rows_,
-        vocab_rows_);
+        rows + static_cast<std::size_t>(accepted) * vocab_rows_, vocab_rows_);
     const auto dist = sampler.Distribution(row);
     const auto d = static_cast<sampling::TokenId>(drafts[accepted]);
     if (sampler.Uniform() < dist.probability(d)) {
@@ -4286,6 +4635,80 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
     }
     if (cut) replacement.reset();
   }
+  if (replacement.has_value())
+    sampler.DeferSample(static_cast<sampling::TokenId>(*replacement));
+  return accepted;
+}
+
+bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
+                                      sampling::SamplerState& sampler,
+                                      std::vector<std::int32_t>* out_tokens,
+                                      std::string* error_msg,
+                                      std::span<const std::int32_t> boundary) {
+  if (!dspark_) {
+    if (error_msg != nullptr) {
+      *error_msg =
+          "inkling SpeculativeRoundSampled called without DSpark model";
+    }
+    return false;
+  }
+  const std::uint32_t anchor_pos = static_cast<std::uint32_t>(history_.size());
+  if (anchor_pos >= model_->MaxContext()) {
+    if (error_msg != nullptr)
+      *error_msg = "inkling SpeculativeRound: context full";
+    return false;
+  }
+  const std::uint32_t max_avail = model_->MaxContext() - anchor_pos - 1;
+  n_draft =
+      ChooseDraftLen(std::min({n_draft, DsparkModel::kMaxDraft, max_avail}));
+  last_draft_n_ = n_draft;
+
+  last_round_logprobs_.clear();
+  const auto t0_logits = Logits();
+  const std::int32_t t0 = static_cast<std::int32_t>(sampler.Sample(t0_logits));
+  if (sampler.config().logprobs)
+    if (auto v =
+            sampling::CollectLogprobs(t0_logits, t0, sampler.config().logprobs))
+      last_round_logprobs_.push_back(std::move(*v));
+  sampler.Accept(static_cast<sampling::TokenId>(t0));
+  if (n_draft == 0 || model_->IsStopToken(t0) ||
+      std::find(boundary.begin(), boundary.end(), t0) != boundary.end()) {
+    last_draft_n_ = 0;
+    if (!Evaluate(t0, error_msg))
+      return false;
+    out_tokens->assign(1, t0);
+    return true;
+  }
+
+  std::vector<std::int32_t> drafts;
+  const auto& w = *model_->weights_;
+  if (!dspark_->DraftBlock(t0, anchor_pos, n_draft, w.token_embd, w.output,
+                           &drafts, error_msg, &w.token_embd_norm)) {
+    return false;
+  }
+  std::vector<std::int32_t> verify_tokens;
+  verify_tokens.reserve(1 + n_draft);
+  verify_tokens.push_back(t0);
+  verify_tokens.insert(verify_tokens.end(), drafts.begin(), drafts.end());
+
+  std::vector<std::int32_t> unused_argmax;
+  if (!ForwardWithAllLogits(verify_tokens, anchor_pos, &unused_argmax,
+                            error_msg)) {
+    return false;
+  }
+  const std::size_t rows = verify_tokens.size();
+  host_all_logits_.resize(rows * vocab_rows_);
+  if (!Check(hipMemcpyAsync(
+                 host_all_logits_.data(), d_all_logits_,
+                 rows * static_cast<std::size_t>(vocab_rows_) * sizeof(float),
+                 hipMemcpyDeviceToHost, stream_),
+             error_msg, "copy all logits") ||
+      !Check(hipStreamSynchronize(stream_), error_msg, "sync all logits")) {
+    return false;
+  }
+
+  const std::uint32_t accepted =
+      VerifySampled(host_all_logits_.data(), t0, drafts, sampler, boundary);
   out_tokens->clear();
   out_tokens->reserve(1 + accepted);
   out_tokens->push_back(t0);
@@ -4293,9 +4716,6 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
     out_tokens->push_back(drafts[i]);
   }
   history_.insert(history_.end(), out_tokens->begin(), out_tokens->end());
-  if (replacement.has_value()) {
-    sampler.DeferSample(static_cast<sampling::TokenId>(*replacement));
-  }
   if (accepted == n_draft) return true;
   if (!RestoreSconvPrefix(accepted, error_msg)) return false;
   // The frontier logits are those after the last committed token (row

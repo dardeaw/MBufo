@@ -1129,6 +1129,39 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(const DsparkModel& model,
 }
 
 namespace {
+// Decodes one 256-column Q4_K row of a selector codebook.
+constexpr std::size_t kSelectorRowBytes = 144;
+void SelectorRowF32(const std::uint8_t* blk, float* dst) {
+  __half d, dmin;
+  std::memcpy(&d, blk, 2);
+  std::memcpy(&dmin, blk + 2, 2);
+  const float df = __half2float(d), mf = __half2float(dmin);
+  const std::uint8_t* scp = blk + 4;
+  const std::uint8_t* qs = blk + 16;
+  std::uint8_t sc8[8], mn8[8];
+  for (std::uint32_t j = 0; j < 4U; ++j) {
+    sc8[j] = scp[j] & 63U;
+    mn8[j] = scp[j + 4U] & 63U;
+  }
+  for (std::uint32_t j = 4U; j < 8U; ++j) {
+    sc8[j] = static_cast<std::uint8_t>((scp[j + 4U] & 0x0FU) |
+                                       ((scp[j - 4U] >> 6U) << 4U));
+    mn8[j] = static_cast<std::uint8_t>((scp[j + 4U] >> 4U) |
+                                       ((scp[j] >> 6U) << 4U));
+  }
+  for (std::uint32_t k = 0; k < 4U; ++k) {
+    const float d1 = df * static_cast<float>(sc8[2U * k]);
+    const float m1 = mf * static_cast<float>(mn8[2U * k]);
+    const float d2 = df * static_cast<float>(sc8[2U * k + 1U]);
+    const float m2 = mf * static_cast<float>(mn8[2U * k + 1U]);
+    for (std::uint32_t e = 0; e < 32U; ++e) {
+      const std::uint8_t byte = qs[k * 32U + e];
+      dst[k * 64U + e] = static_cast<float>(byte & 0x0FU) * d1 - m1;
+      dst[k * 64U + 32U + e] = static_cast<float>(byte >> 4U) * d2 - m2;
+    }
+  }
+}
+
 template<typename MatT>
 void DsparkGemm(const MatT& w, const float* x, __half* x16, __half* wdq,
                 std::size_t wdq_bytes, void* preq, std::size_t preq_bytes,
@@ -1549,48 +1582,19 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
       {
         const auto* gp = static_cast<const std::uint8_t*>(mi.sel_pred.ptr);
         const auto* gs = static_cast<const std::uint8_t*>(mi.sel_succ.ptr);
-        auto row_f32 = [](const std::uint8_t* base, std::int32_t tok,
-                          std::uint32_t rank, float* dst) {
-          // One Q4_K block per 256 elements; rank == 256 here.
-          const std::uint8_t* blk = base + static_cast<std::size_t>(tok) * 144U;
-          __half d, dmin;
-          std::memcpy(&d, blk, 2);
-          std::memcpy(&dmin, blk + 2, 2);
-          const float df = __half2float(d), mf = __half2float(dmin);
-          const std::uint8_t* scp = blk + 4;
-          const std::uint8_t* qs = blk + 16;
-          std::uint8_t sc8[8], mn8[8];
-          for (std::uint32_t j = 0; j < 4U; ++j) {
-            sc8[j] = scp[j] & 63U;
-            mn8[j] = scp[j + 4U] & 63U;
-          }
-          for (std::uint32_t j = 4U; j < 8U; ++j) {
-            sc8[j] = static_cast<std::uint8_t>((scp[j + 4U] & 0x0FU) |
-                                               ((scp[j - 4U] >> 6U) << 4U));
-            mn8[j] = static_cast<std::uint8_t>((scp[j + 4U] >> 4U) |
-                                               ((scp[j] >> 6U) << 4U));
-          }
-          for (std::uint32_t k = 0; k < 4U; ++k) {
-            const float d1 = df * static_cast<float>(sc8[2U * k]);
-            const float m1 = mf * static_cast<float>(mn8[2U * k]);
-            const float d2v = df * static_cast<float>(sc8[2U * k + 1U]);
-            const float m2 = mf * static_cast<float>(mn8[2U * k + 1U]);
-            for (std::uint32_t e = 0; e < 32U; ++e) {
-              const std::uint8_t byte = qs[k * 32U + e];
-              dst[k * 64U + e] = static_cast<float>(byte & 0x0FU) * d1 - m1;
-              dst[k * 64U + 32U + e] =
-                  static_cast<float>(byte >> 4U) * d2v - m2;
-            }
-          }
-          (void)rank;
+        const auto row_f32 = [](const std::uint8_t* base, std::int32_t tok,
+                                float* dst) {
+          SelectorRowF32(base + static_cast<std::size_t>(tok) *
+                                    kSelectorRowBytes,
+                         dst);
         };
         for (std::uint32_t i = 0; i < n_draft * 16U; ++i) {
-          row_f32(gs, h_ids[i], 256U,
+          row_f32(gs, h_ids[i],
                   &im0.h_succ[static_cast<std::size_t>(i) * 256U]);
-          row_f32(gp, h_ids[i], 256U,
+          row_f32(gp, h_ids[i],
                   &im0.h_pred[static_cast<std::size_t>(i) * 256U]);
         }
-        row_f32(gp, anchor_token, 256U, im0.h_panc.data());
+        row_f32(gp, anchor_token, im0.h_panc.data());
       }
       if (hipMemcpyAsync(im0.d2_succ, im0.h_succ.data(),
                          im0.h_succ.size() * sizeof(float),
@@ -1930,6 +1934,453 @@ bool DsparkSession::RestoreSnapshot(const Snapshot& snap,
   if (snap.pos > 0 && !CheckHip(hipStreamSynchronize(im.stream), error_msg,
                                 "dspark restore sync")) {
     return false;
+  }
+  return true;
+}
+
+namespace {
+// Matrix product for up to DsparkBatch::kMaxRows rows.
+template<typename MatT>
+[[nodiscard]] bool BatchGemm(const MatT& w, const float* x, __half* x16,
+                             __half* wdq, std::size_t wdq_bytes, float* y,
+                             std::uint32_t n, std::uint32_t m, std::uint32_t k,
+                             hipStream_t stream) {
+  namespace gemm = core::compute::gemm;
+  // Tiles of the row-parallel product stay cheaper than the prefill path.
+  std::uint32_t done = 0;
+  while (done < n) {
+    const std::uint32_t rows = std::min<std::uint32_t>(
+        n - done, static_cast<std::uint32_t>(gemm::kQuantGemvMultiMaxTokens));
+    if (!gemm::QuantGemvMulti(
+            w.ptr, static_cast<int>(w.type),
+            x + static_cast<std::size_t>(done) * k,
+            y + static_cast<std::size_t>(done) * m, rows, m, k, stream))
+      break;
+    done += rows;
+  }
+  if (done == n)
+    return true;
+  gemm::ConvertF32ToF16(x, x16, static_cast<std::size_t>(n) * k, stream);
+  return gemm::QuantGemmPrefill(w.ptr, static_cast<int>(w.type), x16, y, n, m,
+                                k, wdq, wdq_bytes,
+                                stream) == ::mbufo::core::quant::Status::kOk;
+}
+
+// The 16 largest values of a row in descending order, lower index first among
+// equals. Blocks that cannot beat the current floor are skipped.
+void Top16(const float* row, std::uint32_t n, float* vals, std::int32_t* ids) {
+  constexpr std::uint32_t kTop = 16U;
+  constexpr std::uint32_t kBlock = 64U;
+  std::uint32_t held = 0;
+  for (std::uint32_t at = 0; at < n; at += kBlock) {
+    const std::uint32_t end = std::min(n, at + kBlock);
+    if (held == kTop) {
+      float peak = row[at];
+      for (std::uint32_t i = at + 1U; i < end; ++i)
+        peak = row[i] > peak ? row[i] : peak;
+      if (!(peak > vals[kTop - 1U]))
+        continue;
+    }
+    for (std::uint32_t i = at; i < end; ++i) {
+      const float v = row[i];
+      if (held == kTop && !(v > vals[kTop - 1U]))
+        continue;
+      std::uint32_t slot = held < kTop ? held++ : kTop - 1U;
+      for (; slot > 0U && vals[slot - 1U] < v; --slot) {
+        vals[slot] = vals[slot - 1U];
+        ids[slot] = ids[slot - 1U];
+      }
+      vals[slot] = v;
+      ids[slot] = static_cast<std::int32_t>(i);
+    }
+  }
+}
+}  // namespace
+
+struct DsparkBatch::Impl {
+  static constexpr std::uint32_t kBlock = DsparkModel::kBlockSize;
+  static constexpr std::uint32_t kDraft = DsparkModel::kMaxDraft;
+  static constexpr std::uint32_t kRank = 256;
+  static constexpr std::uint32_t kTop = 16;
+
+  // Selector inputs and results of one lane, staged as one block.
+  struct Select {
+    float vals[kDraft * kTop];
+    std::int32_t ids[kDraft * kTop];
+    float succ[kDraft * kTop * kRank];
+    float pred[kDraft * kTop * kRank];
+    float anchor[kRank];
+  };
+
+  const DsparkModel* model{nullptr};
+  std::uint32_t vocab{0};
+  std::uint32_t usable_vocab{0};  // rows past it are padding
+  std::vector<void*> allocs;
+  float *x{nullptr}, *h{nullptr}, *q{nullptr}, *k{nullptr}, *v{nullptr},
+      *o{nullptr}, *y{nullptr}, *g{nullptr}, *u{nullptr}, *coef{nullptr},
+      *hid{nullptr}, *feats{nullptr}, *conf{nullptr}, *logits{nullptr};
+  __half *x16{nullptr}, *wdq{nullptr}, *k_self{nullptr}, *v_self{nullptr};
+  std::size_t wdq_bytes{0};
+  std::int32_t *tok{nullptr}, *pos{nullptr}, *out{nullptr};
+  Select* select{nullptr};
+  float* host_logits{nullptr};
+  Select* host_select{nullptr};
+
+  ~Impl() {
+    for (void* p : allocs)
+      (void)hipFree(p);
+    if (host_logits != nullptr)
+      (void)hipHostFree(host_logits);
+    if (host_select != nullptr)
+      (void)hipHostFree(host_select);
+  }
+};
+
+DsparkBatch::~DsparkBatch() = default;
+
+std::unique_ptr<DsparkBatch> DsparkBatch::Create(const DsparkModel& model,
+                                                 std::uint32_t vocab_rows,
+                                                 std::uint32_t usable_vocab,
+                                                 std::string* error_msg) {
+  if (model.kind() != DsparkModel::Kind::kDflash2 ||
+      model.impl().sel_pred.type != core::GgmlType::kQ4_K ||
+      model.impl().sel_succ.type != core::GgmlType::kQ4_K) {
+    return nullptr;
+  }
+  auto batch = std::unique_ptr<DsparkBatch>(new DsparkBatch());
+  batch->impl_ = std::make_unique<Impl>();
+  Impl& im = *batch->impl_;
+  im.model = &model;
+  im.vocab = vocab_rows;
+  im.usable_vocab = usable_vocab;
+  const auto& mi = model.impl();
+  const std::size_t hidden = mi.hidden;
+  const std::size_t q_dim = mi.q_heads * mi.head_dim;
+  const std::size_t kv_dim = mi.kv_heads * mi.head_dim;
+  const auto alloc = [&](auto*& ptr, std::size_t count) {
+    void* dev = nullptr;
+    if (!CheckHip(hipMalloc(&dev, count * sizeof(*ptr)), error_msg,
+                  "batch scratch"))
+      return false;
+    im.allocs.push_back(dev);
+    ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(dev);
+    return true;
+  };
+  im.wdq_bytes = std::max<std::size_t>(mi.ff, 4U * hidden) * hidden * 2U;
+  const std::size_t x16_cols =
+      std::max({static_cast<std::size_t>(mi.ff), q_dim, 4U * hidden});
+  if (!alloc(im.x, kMaxRows * hidden) || !alloc(im.h, kMaxRows * hidden) ||
+      !alloc(im.q, kMaxRows * q_dim) || !alloc(im.k, kMaxRows * kv_dim) ||
+      !alloc(im.v, kMaxRows * kv_dim) || !alloc(im.o, kMaxRows * q_dim) ||
+      !alloc(im.y, kMaxRows * hidden) ||
+      !alloc(im.g, kMaxRows * static_cast<std::size_t>(mi.ff)) ||
+      !alloc(im.u, kMaxRows * static_cast<std::size_t>(mi.ff)) ||
+      !alloc(im.coef, kMaxRows * std::size_t{576}) ||
+      !alloc(im.hid, kMaxRows * std::size_t{Impl::kRank}) ||
+      !alloc(im.feats, kMaxRows * 4U * hidden) ||
+      !alloc(im.conf, std::size_t{kMaxRows}) ||
+      !alloc(im.logits, kMaxRows * static_cast<std::size_t>(vocab_rows)) ||
+      !alloc(im.x16, kMaxRows * x16_cols) ||
+      !alloc(im.wdq, im.wdq_bytes / sizeof(__half)) ||
+      !alloc(im.k_self, kMaxRows * kv_dim) ||
+      !alloc(im.v_self, kMaxRows * kv_dim) ||
+      !alloc(im.tok, std::size_t{kMaxRows}) ||
+      !alloc(im.pos, std::size_t{kMaxLanes}) ||
+      !alloc(im.out, std::size_t{kMaxRows}) ||
+      !alloc(im.select, std::size_t{kMaxLanes}) ||
+      !CheckHip(
+          hipHostMalloc(&im.host_logits,
+                        kMaxRows * static_cast<std::size_t>(vocab_rows) *
+                            sizeof(float),
+                        0),
+          error_msg, "batch host logits") ||
+      !CheckHip(
+          hipHostMalloc(&im.host_select, kMaxLanes * sizeof(Impl::Select), 0),
+          error_msg, "batch host selector")) {
+    return nullptr;
+  }
+  return batch;
+}
+
+bool DsparkBatch::CaptureContext(
+    const std::array<const float*, DsparkModel::kNumTargetLayers>& target_h,
+    std::span<const Capture> lanes, hipStream_t stream,
+    std::string* error_msg) {
+  Impl& im = *impl_;
+  const auto& mi = im.model->impl();
+  const std::size_t hidden = mi.hidden;
+  const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
+  std::uint32_t rows = 0;
+  const std::size_t row_bytes = hidden * sizeof(float);
+  for (const Capture& lane : lanes) {
+    if (rows + lane.n > kMaxRows) {
+      if (error_msg != nullptr)
+        *error_msg = "inkling-dspark: too many context rows";
+      return false;
+    }
+    for (std::size_t l = 0; l < DsparkModel::kNumTargetLayers; ++l) {
+      if (!CheckHip(
+              hipMemcpy2DAsync(im.feats + (rows * 4U + l) * hidden,
+                               4U * row_bytes, target_h[l] + lane.row * hidden,
+                               row_bytes, row_bytes, lane.n,
+                               hipMemcpyDeviceToDevice, stream),
+              error_msg, "gather target features")) {
+        return false;
+      }
+    }
+    rows += lane.n;
+  }
+  if (rows == 0)
+    return true;
+  bool ok = BatchGemm(mi.fc, im.feats, im.x16, im.wdq, im.wdq_bytes, im.h, rows,
+                      mi.hidden, 4U * mi.hidden, stream);
+  kernels::RmsNormGamma(im.h, mi.enc_norm, im.h, rows, mi.hidden, mi.rms_eps,
+                        stream);
+  for (std::uint32_t l = 0; l < 5U; ++l) {
+    const auto& ly = mi.d2_layers[l];
+    ok = ok &&
+         BatchGemm(ly.attn_k, im.h, im.x16, im.wdq, im.wdq_bytes, im.k, rows,
+                   kv_dim, mi.hidden, stream) &&
+         BatchGemm(ly.attn_v, im.h, im.x16, im.wdq, im.wdq_bytes, im.v, rows,
+                   kv_dim, mi.hidden, stream);
+    std::size_t row = 0;
+    for (const Capture& lane : lanes) {
+      auto& s = *lane.session->impl_;
+      hipLaunchKernelGGL(StoreCtxKvF16Kernel, dim3(lane.n, mi.kv_heads),
+                         dim3(mi.head_dim >> 1), 0, stream, im.k + row * kv_dim,
+                         im.v + row * kv_dim, ly.attn_k_norm, nullptr,
+                         s.k_ctx_cache[l], s.v_ctx_cache[l], lane.pos,
+                         mi.kv_heads, mi.head_dim, mi.rms_eps, mi.rope_theta);
+      row += lane.n;
+    }
+  }
+  if (!ok) {
+    if (error_msg != nullptr)
+      *error_msg = "inkling-dspark: context projection";
+    return false;
+  }
+  for (const Capture& lane : lanes) {
+    auto& s = *lane.session->impl_;
+    if (lane.pos > s.ctx_valid || lane.pos < s.ctx_first)
+      s.ctx_first = lane.pos;
+    s.ctx_valid = lane.pos + lane.n;
+  }
+  return CheckHip(hipGetLastError(), error_msg, "capture context");
+}
+
+bool DsparkBatch::DraftBlocks(std::span<Draft> lanes,
+                              const TensorRef& target_token_embd,
+                              const TensorRef& target_output,
+                              const TensorRef& target_token_embd_norm,
+                              hipStream_t stream, std::string* error_msg) {
+  Impl& im = *impl_;
+  const auto& mi = im.model->impl();
+  const auto fail = [&](const char* what) {
+    if (error_msg != nullptr)
+      *error_msg = std::string("inkling-dspark: ") + what;
+    return false;
+  };
+  constexpr std::uint32_t kBlock = Impl::kBlock;
+  constexpr std::uint32_t kDraft = Impl::kDraft;
+  constexpr std::uint32_t kTop = Impl::kTop;
+  constexpr std::uint32_t kRank = Impl::kRank;
+  const auto count = static_cast<std::uint32_t>(lanes.size());
+  if (count == 0 || count > kMaxLanes)
+    return fail("invalid draft lane count");
+  const std::uint32_t rows = count * kBlock;
+  const std::uint32_t hidden = mi.hidden;
+  const std::uint32_t q_dim = mi.q_heads * mi.head_dim;
+  const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
+  const auto device = [](const TensorRef& t) {
+    return t.device != nullptr ? t.device : t.data;
+  };
+
+  std::array<std::int32_t, kMaxRows> tokens;
+  std::array<std::int32_t, kMaxLanes> positions{};
+  tokens.fill(mi.mask_id);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    tokens[i * kBlock] = lanes[i].anchor_token;
+    positions[i] = static_cast<std::int32_t>(lanes[i].anchor_pos);
+  }
+  if (!CheckHip(
+          hipMemcpyAsync(im.tok, tokens.data(), rows * sizeof(std::int32_t),
+                         hipMemcpyHostToDevice, stream),
+          error_msg, "copy block tokens") ||
+      !CheckHip(hipMemcpyAsync(im.pos, positions.data(),
+                               count * sizeof(std::int32_t),
+                               hipMemcpyHostToDevice, stream),
+                error_msg, "copy block positions")) {
+    return false;
+  }
+  if (!core::compute::gemm::EmbedGather(
+          device(target_token_embd), static_cast<int>(target_token_embd.type),
+          im.tok, im.x, rows, hidden, stream))
+    return fail("block embedding");
+  kernels::RmsNormGamma(
+      im.x, static_cast<const float*>(device(target_token_embd_norm)), im.x,
+      rows, hidden, mi.rms_eps, stream);
+
+  bool ok = true;
+  const auto project = [&](const auto& w, const float* in, float* out,
+                           std::uint32_t m, std::uint32_t k) {
+    ok = ok && BatchGemm(w, in, im.x16, im.wdq, im.wdq_bytes, out, rows, m, k,
+                         stream);
+  };
+  const auto blocks = [](std::size_t total) {
+    return dim3(static_cast<unsigned>((total + 255U) / 256U));
+  };
+  const auto conv = [&](const float* base) {
+    hipLaunchKernelGGL(DflashDynConvKernel,
+                       blocks(static_cast<std::size_t>(rows) * hidden),
+                       dim3(256), 0, stream, im.h, im.coef, base, 0, im.y, rows,
+                       hidden);
+  };
+  const float attn_scale = 1.0F / std::sqrt(static_cast<float>(mi.head_dim));
+  kernels::RmsNormGamma(im.x, mi.d2_layers[0].attn_norm, im.h, rows, hidden,
+                        mi.rms_eps, stream);
+  for (std::uint32_t l = 0; l < 5U; ++l) {
+    const auto& ly = mi.d2_layers[l];
+    project(ly.attn_conv_proj, im.h, im.coef, 576U, hidden);
+    conv(ly.attn_conv_base);
+    project(ly.attn_q, im.y, im.q, q_dim, hidden);
+    project(ly.attn_k, im.y, im.k, kv_dim, hidden);
+    project(ly.attn_v, im.y, im.v, kv_dim, hidden);
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const std::size_t row = static_cast<std::size_t>(i) * kBlock;
+      hipLaunchKernelGGL(DflashQkNormRopeKernel,
+                         dim3(kBlock, mi.q_heads + mi.kv_heads), dim3(64), 0,
+                         stream, im.q + row * q_dim, im.k + row * kv_dim,
+                         ly.attn_q_norm, ly.attn_k_norm, im.pos + i,
+                         mi.rope_theta, mi.rms_eps, mi.q_heads, mi.kv_heads);
+    }
+    hipLaunchKernelGGL(DflashSelfStoreKernel,
+                       blocks(static_cast<std::size_t>(rows) * kv_dim),
+                       dim3(256), 0, stream, im.k, im.v, im.k_self, im.v_self,
+                       static_cast<std::size_t>(rows) * kv_dim);
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const std::size_t row = static_cast<std::size_t>(i) * kBlock;
+      const auto& s = *lanes[i].session->impl_;
+      hipLaunchKernelGGL(DsparkBlockAttnKernel, dim3(kBlock, mi.q_heads),
+                         dim3(32), 0, stream, im.q + row * q_dim,
+                         s.k_ctx_cache[l], s.v_ctx_cache[l],
+                         im.k_self + row * kv_dim, im.v_self + row * kv_dim,
+                         im.o + row * q_dim, lanes[i].anchor_pos, kBlock,
+                         mi.window, mi.q_heads, mi.kv_heads, attn_scale);
+    }
+    project(ly.attn_output, im.o, im.y, hidden, q_dim);
+    hipLaunchKernelGGL(DflashConvAddNormKernel, dim3(rows), dim3(768), 0,
+                       stream, im.y, im.coef, ly.attn_conv_base, im.x,
+                       ly.ffn_norm, im.h, mi.rms_eps, hidden);
+    project(ly.ffn_conv_proj, im.h, im.coef, 576U, hidden);
+    conv(ly.ffn_conv_base);
+    project(ly.ffn_gate, im.y, im.g, mi.ff, hidden);
+    project(ly.ffn_up, im.y, im.u, mi.ff, hidden);
+    hipLaunchKernelGGL(SwiGluMulKernel,
+                       blocks(static_cast<std::size_t>(rows) * mi.ff),
+                       dim3(256), 0, stream, im.g, im.u, im.g,
+                       static_cast<std::size_t>(rows) * mi.ff);
+    project(ly.ffn_down, im.g, im.y, hidden, mi.ff);
+    hipLaunchKernelGGL(
+        DflashConvAddNormKernel, dim3(rows), dim3(768), 0, stream, im.y,
+        im.coef, ly.ffn_conv_base, im.x,
+        l == 4U ? mi.output_norm : mi.d2_layers[l + 1U].attn_norm, im.h,
+        mi.rms_eps, hidden);
+  }
+  // Rows 1..7 of every block are proposals; the head runs on those only.
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (!CheckHip(
+            hipMemcpyAsync(im.y + static_cast<std::size_t>(i) * kDraft * hidden,
+                           im.h + (static_cast<std::size_t>(i) * kBlock + 1U) *
+                                      hidden,
+                           static_cast<std::size_t>(kDraft) * hidden *
+                               sizeof(float),
+                           hipMemcpyDeviceToDevice, stream),
+            error_msg, "gather draft rows"))
+      return false;
+  }
+  const std::uint32_t drafts = count * kDraft;
+  struct {
+    const void* ptr;
+    core::GgmlType type;
+  } const head{device(target_output), target_output.type};
+  ok = ok &&
+       BatchGemm(head, im.y, im.x16, im.wdq, im.wdq_bytes, im.logits, drafts,
+                 im.vocab, hidden, stream) &&
+       BatchGemm(mi.sel_hidden, im.y, im.x16, im.wdq, im.wdq_bytes, im.hid,
+                 drafts, kRank, hidden, stream);
+  if (!ok)
+    return fail("block projection");
+  core::compute::gemm::SoftCap(im.logits, mi.softcap,
+                               static_cast<std::size_t>(drafts) * im.vocab,
+                               stream);
+  if (!CheckHip(hipMemcpyAsync(
+                    im.host_logits, im.logits,
+                    static_cast<std::size_t>(drafts) * im.vocab * sizeof(float),
+                    hipMemcpyDeviceToHost, stream),
+                error_msg, "copy draft logits"))
+    return false;
+  WaitStream(stream);
+  if (!CheckHip(hipStreamSynchronize(stream), error_msg, "sync draft logits"))
+    return false;
+
+  const auto* succ = static_cast<const std::uint8_t*>(
+      mi.reader->FindTensor("selector_successor.weight")->data);
+  const auto* pred = static_cast<const std::uint8_t*>(
+      mi.reader->FindTensor("selector_predecessor.weight")->data);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    Impl::Select& sel = im.host_select[i];
+    for (std::uint32_t r = 0; r < kDraft; ++r) {
+      Top16(im.host_logits +
+                (static_cast<std::size_t>(i) * kDraft + r) * im.vocab,
+            im.usable_vocab, sel.vals + r * kTop, sel.ids + r * kTop);
+    }
+    for (std::uint32_t c = 0; c < kDraft * kTop; ++c) {
+      const std::size_t row =
+          static_cast<std::size_t>(sel.ids[c]) * kSelectorRowBytes;
+      SelectorRowF32(succ + row, sel.succ + static_cast<std::size_t>(c) * kRank);
+      SelectorRowF32(pred + row, sel.pred + static_cast<std::size_t>(c) * kRank);
+    }
+    SelectorRowF32(pred + static_cast<std::size_t>(lanes[i].anchor_token) *
+                              kSelectorRowBytes,
+                   sel.anchor);
+  }
+  if (!CheckHip(hipMemcpyAsync(im.select, im.host_select,
+                               count * sizeof(Impl::Select),
+                               hipMemcpyHostToDevice, stream),
+                error_msg, "copy selector rows"))
+    return false;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    Impl::Select& sel = im.select[i];
+    DflashSelectSeq seq{};
+    seq.vals = sel.vals;
+    seq.ids = sel.ids;
+    seq.hid = im.hid + static_cast<std::size_t>(i) * kDraft * kRank;
+    seq.sf = sel.succ;
+    seq.pf = sel.pred;
+    seq.pa = sel.anchor;
+    seq.tokens = im.out + static_cast<std::size_t>(i) * kDraft;
+    seq.conf = im.conf + static_cast<std::size_t>(i) * kDraft;
+    seq.n = static_cast<int>(kDraft);
+    hipLaunchKernelGGL(DflashSelectKernel, dim3(1), dim3(256), 0, stream,
+                       mi.softcap, seq);
+  }
+  std::array<std::int32_t, kMaxRows> chosen{};
+  std::array<float, kMaxRows> confidence{};
+  WaitStream(stream);
+  if (!CheckHip(hipMemcpyAsync(chosen.data(), im.out,
+                               drafts * sizeof(std::int32_t),
+                               hipMemcpyDeviceToHost, stream),
+                error_msg, "copy drafts") ||
+      !CheckHip(hipMemcpyAsync(confidence.data(), im.conf,
+                               drafts * sizeof(float), hipMemcpyDeviceToHost,
+                               stream),
+                error_msg, "copy draft confidence") ||
+      !CheckHip(hipStreamSynchronize(stream), error_msg, "sync drafts"))
+    return false;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    std::copy_n(chosen.begin() + i * kDraft, kDraft, lanes[i].tokens.begin());
+    std::copy_n(confidence.begin() + i * kDraft, kDraft,
+                lanes[i].confidence.begin());
   }
   return true;
 }

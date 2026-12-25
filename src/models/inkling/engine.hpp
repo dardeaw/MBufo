@@ -145,6 +145,17 @@ class Model final : public std::enable_shared_from_this<Model>,
   mutable std::vector<RegisteredRegion> registered_regions_;
   std::unique_ptr<VisionEncoder> vision_;
   std::unique_ptr<DsparkModel> dspark_;
+  // Shared by every session's joint speculative rounds; allocated by the
+  // first one.
+  struct JointScratch {
+    std::unique_ptr<DsparkBatch> drafter;  // null: lanes draft one at a time
+    float* logits{nullptr};                // [DsparkBatch::kMaxRows, vocab]
+    std::int32_t* argmax{nullptr};
+    void* argmax_scratch{nullptr};
+  };
+  JointScratch joint_;
+  [[nodiscard]] bool EnsureJointScratch(std::uint32_t vocab_rows,
+                                        std::string* error_msg);
   mutable std::vector<void*> device_allocations_;
 
   friend class Session;
@@ -218,6 +229,28 @@ class Session final {
       std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
       Session* chunk, std::span<const std::int32_t> prefix,
       std::string* error_msg, bool* refused);
+  /// One lane of a joint speculative round.
+  struct JointRound {
+    Session* session{nullptr};
+    /// Proposals allowed this round. 0 advances the lane by `token` alone.
+    std::uint32_t max_draft{0};
+    std::int32_t token{0};
+    /// Draws every row of a drafting lane; null takes the argmax.
+    sampling::SamplerState* sampler{nullptr};
+    std::span<const std::int32_t> boundary;
+    /// Committed tokens.
+    std::vector<std::int32_t> out;
+  };
+  // Probability that a lane's first k + 1 proposals are all accepted.
+  using DraftChain = std::array<double, DsparkModel::kMaxDraft>;
+  static constexpr std::size_t kMaxJointRounds = DsparkBatch::kMaxLanes;
+  /// Runs one round for up to kMaxJointRounds sessions: every lane drafts in
+  /// one pass, and one target pass verifies the proposals worth a row. A lone
+  /// session needs a drafter that reports confidence. `*refused` is set when a
+  /// precondition failed before any state moved.
+  [[nodiscard]] static bool SpeculativeRoundBatch(std::span<JointRound> rounds,
+                                                  std::string* error_msg,
+                                                  bool* refused);
   [[nodiscard]] std::int32_t SampleGreedy();
   /// `boundary` lists tokens after which a round must not commit further
   /// tokens (the caller steers generation at them, e.g. message ends): the
@@ -299,6 +332,7 @@ class Session final {
   static constexpr std::uint32_t kMaxSegments = 17;  // 16 lanes + one chunk
   std::vector<Segment> segs_;
   bool joint_{false};  // segs_ covers several sessions; this one leads
+  bool joint_all_logits_{false};  // logits of every row, not the last ones
   [[nodiscard]] static bool AdvanceJoint(
       std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
       Session* chunk, std::span<const std::int32_t> chunk_tokens,
@@ -352,6 +386,15 @@ class Session final {
   double dspark_acc_sum_{kDraftPriorAccepted};
   double dspark_rej_sum_{kDraftPriorRejected};
   std::uint32_t dspark_plain_streak_{0};
+  // Running average of the chains seen in joint rounds; starts optimistic.
+  static constexpr DraftChain kInitialChain{0.7,  0.5,  0.35, 0.25,
+                                            0.17, 0.12, 0.08};
+  DraftChain joint_chain_{kInitialChain};
+  // Rounds without a draft before proposals are looked at again; doubles while
+  // none is worth a row.
+  static constexpr std::uint32_t kMinProbe = 4;
+  static constexpr std::uint32_t kMaxProbe = 32;
+  std::uint32_t joint_probe_every_{kMinProbe};
   std::uint32_t last_draft_n_{0};
   std::vector<sampling::TokenLogprobs> last_round_logprobs_;
   std::optional<std::uint32_t> greedy_logprobs_;
@@ -361,6 +404,8 @@ public:
     dspark_acc_sum_ = kDraftPriorAccepted;
     dspark_rej_sum_ = kDraftPriorRejected;
     dspark_plain_streak_ = 0;
+    joint_chain_ = kInitialChain;
+    joint_probe_every_ = kMinProbe;
   }
   void SetGreedyLogprobs(std::optional<std::uint32_t> count) {
     greedy_logprobs_ = count;
@@ -368,6 +413,22 @@ public:
 private:
   [[nodiscard]] std::uint32_t ChooseDraftLen(std::uint32_t max_n);
   void UpdateDraftStats(std::uint32_t n_draft, std::uint32_t accepted);
+  // Verify lengths with the most expected tokens per unit of time. `limits`
+  // holds each lane's cap. `drafted` lanes already paid for their proposals;
+  // 0 charges each chosen lane for drafting.
+  static void PlanJointDrafts(std::span<const DraftChain> chains,
+                              std::span<const std::uint32_t> limits,
+                              std::size_t drafted,
+                              std::span<std::uint32_t> drafts);
+  // Drops the padding rows at the end of the vocabulary from `rows` rows.
+  [[nodiscard]] bool MaskPadding(float* logits, std::size_t rows,
+                                 std::string* error_msg);
+  // Accepts a prefix of `drafts` against the verify rows (host logits, one
+  // vocabulary per row) and returns its length. Updates the acceptance history
+  // and the round's logprobs.
+  [[nodiscard]] std::uint32_t VerifySampled(
+      const float* rows, std::int32_t t0, std::span<const std::int32_t> drafts,
+      sampling::SamplerState& sampler, std::span<const std::int32_t> boundary);
   std::vector<std::int32_t> history_;
   // Frontier checkpoint (see MarkFrontier).
   std::uint32_t frontier_len_{0};
