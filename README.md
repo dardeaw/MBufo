@@ -93,7 +93,6 @@ Measured through the HTTP server with speculative decoding on and F16 KV, one se
 | Greedy code /128 (temp 0) | 133.0 | 70.9 | 33.3 | 68.2 | 33.2 | 52.6 |
 | Repetitive text /256 (temp 0) | 69.5 | 65.7 | 42.3 | 82.6 | 36.9 | 54.2 |
 
-Inkling thinking is always on, so its decode rates include reasoning tokens.
 Muse Glimmer and Qwen3.8 27B (DFlash2) decode with their
 official sampling (temp 1.0) in every row, not the temperature in the first column.
 
@@ -209,12 +208,10 @@ Keys and values are stored as blocked 8-bit (34 B / 32 elements) or 4-bit (18 B 
 | `k4v8` | Optional | 832 B | 2.62 GB | 0.0147 | 92.6% | 4-bit keys, 8-bit values. |
 | `q4` (K4V4) | Optional | 576 B | 1.81 GB | 0.0223 | 91.8% | 4-bit keys and values. |
 
-KL and top-token agreement are for Flash-Next ROCmFP4 decoding the same tokens as the `f16` run (961 steps over an English document, C++ code and a Chinese document, ~4K-token prompts); two `f16` runs are identical. Lower KL is better. `k8v4` and `k4v8` cost the same memory and are close: the order changes with the text and the statistic.
 
 Byte counts are for Flash-Next at 256K context; other architectures differ (e.g. Qwen4-35B-A3B keeps KV in only 10 of 40 layers).
 
-- **Which models take which mode**: Flash-Next, Qwen4-35B-A3B and Gemma 4 take every mode. Inkling-2-Mini takes `f16`, `q8` and `k8v4`; its keys never go below 8-bit, so `k4v8` runs as `q8` and `q4` as `k8v4`. Qwen 27B, Muse Glimmer and the other GGUF models run a 4-bit request as `q8`. Laguna and DeepSeek V4 are `f16`-only. Select a mode with `--kv-quant` or per model with `kv_cache_quant`. See [docs/KV-V4.md](docs/KV-V4.md).
-- **K4 rotation** (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental): Hadamard-rotates 4-bit key blocks before quantization (adaptive: peak/RMS > 3.5 only). Measured quality impact is small (8 greedy 128-token prompts: mean common-prefix vs F16 adaptive 197 / full 194 / plain K4 200 chars), and prefill speed matches plain K4 on the scalar route (-3..+3%); the in-place WMMA inverse transform costs 20–28% prefill.
+- **Model support**: select a mode with `--kv-quant` (or `kv_cache_quant` per model); unsupported 4-bit modes fall back cleanly to `q8` or `f16`. See [docs/KV-V4.md](docs/KV-V4.md).
 - **NPU** (`MBUFO_NPU_KV_CACHE_FORMAT`): same blocked layouts (default `f32`; opt-in `q8` / `k8v4` / `q4` with rotation). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models; on Krackan `q4_rot` cuts snapshot size 5.36× and load latency 28% with identical output. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
 ### Weight & Attention Compute
 
