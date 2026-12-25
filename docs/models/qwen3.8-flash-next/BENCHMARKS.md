@@ -36,13 +36,13 @@ Server-side `completion_tokens_per_second`, MTP on:
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
-Server: `--sessions 8 -c 32768`, kv f16, MTP sidecar on. Homogeneous corpus,
-`canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
-repetitions per level:
+Server: `--sessions 8 -c 32768`, kv f16, MTP sidecar on. The tool's
+default prompt (repeat code, then write an article), 256 output tokens, temp 0,
+1 warm-up and 2 repetitions per level:
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 3 | 44.4 | 53.5 | 18.9 / 20.4 ms | 2.82 / 3.01 s | 1,048 |
-| 2 | 6 | 52.7 | 32.7 | 30.9 / 32.2 ms | 4.76 / 4.94 s | 1,040 |
-| 4 | 12 | 64.3 | 21.2 | 53.1 / 55.8 ms | 7.81 / 8.20 s | 1,031 |
-| 8 | 24 | 74.0 | 13.3 | 88.2 / 99.6 ms | 13.35 / 14.01 s | 1,035 |
+| 1 | 2 | 62.7 | 68.2 | 14.8 / 15.1 ms | 4.08 / 4.18 s | 684 |
+| 2 | 4 | 81.7 | 46.1 | 21.9 / 22.2 ms | 6.22 / 6.29 s | 686 |
+| 4 | 8 | 98.9 | 28.8 | 36.5 / 38.1 ms | 10.26 / 10.43 s | 682 |
+| 8 | 16 | 115.0 | 17.5 | 62.3 / 65.4 ms | 17.44 / 17.79 s | 687 |

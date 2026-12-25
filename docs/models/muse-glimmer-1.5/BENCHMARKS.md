@@ -53,16 +53,16 @@ sampling (temp 1.0, top-p 0.95, top-k 64):
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
-Server: `--sessions 8 -c 32768`, kv f16, DFlash2 sidecar on. Homogeneous corpus,
-`canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
-repetitions per level:
+Server: `--sessions 8 -c 32768`, kv f16, DFlash2 sidecar on. The tool's
+default prompt (repeat code, then write an article), 256 output tokens, temp 0,
+1 warm-up and 2 repetitions per level:
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 3 | 29.4 | 40.2 | 25.2 / 27.5 ms | 4.45 / 4.52 s | 422 |
-| 2 | 6 | 35.4 | 27.6 | 36.9 / 41.5 ms | 6.94 / 7.58 s | 347 |
-| 4 | 12 | 41.8 | 18.0 | 70.3 / 79.5 ms | 11.74 / 12.90 s | 340 |
-| 8 | 24 | 45.3 | 11.6 | 119.0 / 132.7 ms | 20.37 / 22.66 s | 346 |
+| 1 | 2 | 47.5 | 55.7 | 18.1 / 18.1 ms | 5.39 / 5.40 s | 241 |
+| 2 | 4 | 64.7 | 44.0 | 23.0 / 25.0 ms | 7.44 / 7.97 s | 243 |
+| 4 | 8 | 69.4 | 25.4 | 44.3 / 50.0 ms | 13.25 / 15.69 s | 238 |
+| 8 | 16 | 74.5 | 15.4 | 77.5 / 96.3 ms | 23.19 / 27.57 s | 240 |
 
 ## Against llama.cpp, both engines at their defaults
 

@@ -75,13 +75,13 @@ With `-c 32768`, 256 tokens, mean of 4 seeds:
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
-Server: `--sessions 8 -c 32768`, kv f16, DFlash2 sidecar on. Homogeneous corpus,
-`canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
-repetitions per level:
+Server: `--sessions 8 -c 32768`, kv f16, DFlash2 sidecar on. The tool's
+default prompt (repeat code, then write an article), 256 output tokens, temp 0,
+1 warm-up and 2 repetitions per level:
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 3 | 30.7 | 33.7 | 30.1 / 30.2 ms | 4.15 / 4.21 s | 1,321 |
-| 2 | 6 | 41.4 | 23.4 | 43.4 / 44.2 ms | 6.18 / 6.28 s | 1,318 |
-| 4 | 12 | 56.8 | 16.7 | 61.0 / 61.1 ms | 9.12 / 9.17 s | 1,314 |
-| 8 | 24 | 72.7 | 11.2 | 90.3 / 93.5 ms | 14.18 / 14.58 s | 1,315 |
+| 1 | 2 | 38.8 | 40.9 | 24.6 / 25.2 ms | 6.60 / 6.75 s | 757 |
+| 2 | 4 | 46.1 | 27.5 | 36.9 / 41.9 ms | 10.04 / 11.33 s | 766 |
+| 4 | 8 | 64.5 | 17.8 | 56.8 / 57.5 ms | 15.75 / 15.93 s | 759 |
+| 8 | 16 | 85.9 | 12.9 | 78.0 / 83.4 ms | 22.42 / 23.79 s | 761 |

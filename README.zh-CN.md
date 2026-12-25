@@ -12,7 +12,7 @@ MBufo 的旗舰模型为 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 与 **Mistra
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支持 MTP/DFlash2 投机解码 | 单流表见 [§2](#2-效能與高并发架构)。 |
 | **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重复文本 78（MTP） | 单流表见 [§2](#2-效能與高并发架构)。 |
-| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 2,040（2K）/ 2,012（32K）/ 2,079（128K）tok/s | 散文／斐波那契 37 tok/s（temp 0.4，草稿未启用），**JSON 78.5／代码 72.9／重复 67.3 tok/s（temp 0，MTP）**；常规解码 38 tok/s；8 路并发合计 118 tok/s | 预览版。混合批处理解码、分层预填充、Mistral 工具调用；该架构没有 llama.cpp 可对照。[模型卡](docs/models/mistral-5-nano/README.md)、[性能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
+| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 2,040（2K）/ 2,012（32K）/ 2,079（128K）tok/s | 散文／斐波那契 37 tok/s（temp 0.4，草稿未启用），**JSON 78.5／代码 72.9／重复 67.3 tok/s（temp 0，MTP）**；常规解码 38 tok/s；8 路并发合计 143 tok/s | 预览版。混合批处理解码、分层预填充、Mistral 工具调用；该架构没有 llama.cpp 可对照。[模型卡](docs/models/mistral-5-nano/README.md)、[性能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
 
 Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 tok/s（预填充与 MTP 未测）。
 <img width="1276" height="830" alt="image" src="https://github.com/user-attachments/assets/ef64e236-27fc-438b-91aa-80b2a6fb5a0f" />
@@ -98,12 +98,12 @@ Mistral 5 Nano（MXFP4_MOE、MTP 开启、`-c 262144`）：预填充在 2K–246
 
 | 同时请求数 | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
 |---:|---:|---:|---:|---:|---:|---:|
-| **1** | 87.3 | 64.8 | 29.4 | 44.4 | 30.7 | 21.2 |
-| **2** | 96.1 | 83.0 | 35.4 | 52.7 | 41.4 | 29.6 |
-| **4** | 120.7 | 92.3 | 41.8 | 64.3 | 56.8 | 34.8 |
-| **8** | 135.6 | 117.6 | 45.3 | 74.0 | 72.7 | 45.7 |
+| **1** | 131.4 | 59.4 | 47.5 | 62.7 | 38.8 | 33.5 |
+| **2** | 129.5 | 100.0 | 64.7 | 81.7 | 46.1 | 44.9 |
+| **4** | 166.0 | 100.0 | 69.4 | 98.9 | 64.5 | 52.0 |
+| **8** | 191.2 | 143.1 | 74.5 | 115.0 | 85.9 | 66.7 |
 
-所有请求合计的输出速度，每个回复 128 token（`tools/bench/serving_bench.py throughput`）。
+所有请求合计的输出速度，每个回复 256 token，题目为先抄写代码再写文章（`tools/bench/serving_bench.py throughput`）。
 
 ### Agentic 综合评测（agent_bench_v2 沙箱工具组）
 

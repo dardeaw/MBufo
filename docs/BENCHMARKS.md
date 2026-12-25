@@ -23,13 +23,13 @@ Latest results only. Details of each model are in its card,
 
 | Model | Weights and mode | Prefill (tok/s) | Decode (tok/s) | Reference | Correctness | Details |
 | --- | --- | --- | --- | --- | --- | --- |
-| Mistral 5 Nano (95B-A7B Preview) | `MXFP4_MOE`, MTP | 2,040 @2K, 1,957 @250K | 49–79; 8 clients 118 in total | Not supported by llama.cpp | Pass | [Card](models/mistral-5-nano/BENCHMARKS.md) |
-| Muse Glimmer 1.5 (30B dense) | `UD-Q4_K_XL`, DFlash2 | 550 @2K, 361 @250K | 19–68; 8 clients 45 in total | llama.cpp `3f4c934` | Pass | [Card](models/muse-glimmer-1.5/BENCHMARKS.md) |
-| Qwen4-35B-A3B | `UD-Q4_K_M`, DFlash2 | 3,000 @2K, 2,524 @250K | 70–133; 8 clients 136 in total | llama.cpp `4066b9d40` | Pass | [Card](models/qwen4-35b-a3b/BENCHMARKS.md) |
+| Mistral 5 Nano (95B-A7B Preview) | `MXFP4_MOE`, MTP | 2,040 @2K, 1,957 @250K | 49–79; 8 clients 143 in total | Not supported by llama.cpp | Pass | [Card](models/mistral-5-nano/BENCHMARKS.md) |
+| Muse Glimmer 1.5 (30B dense) | `UD-Q4_K_XL`, DFlash2 | 550 @2K, 361 @250K | 19–68; 8 clients 74 in total | llama.cpp `3f4c934` | Pass | [Card](models/muse-glimmer-1.5/BENCHMARKS.md) |
+| Qwen4-35B-A3B | `UD-Q4_K_M`, DFlash2 | 3,000 @2K, 2,524 @250K | 70–133; 8 clients 191 in total | llama.cpp `4066b9d40` | Pass | [Card](models/qwen4-35b-a3b/BENCHMARKS.md) |
 | Swift Qwen4-35B-A3B | `Q4_K_XL`, MTP | 2,803 @2K, 2,274 @250K | 77–96 | — | Pass | [Card](models/swift-qwen4-35b-a3b/BENCHMARKS.md) |
-| Inkling-2-Mini | `UD-Q4_K_M`, DFlash2 | 1,974 @2K, 1,001 @250K | 33–37; 8 clients 73 in total | Not supported by llama.cpp | Pass | [Card](models/inkling-2-mini/BENCHMARKS.md) |
-| Qwen3.8 Flash-Next | ROCmFP4, MTP | 1,416 @2K, 1,461 @250K | 43–83; 8 clients 74 in total | — | Pass | [Card](models/qwen3.8-flash-next/BENCHMARKS.md) |
-| Qwen3.8 27B | `UD-Q4_K_XL`, DFlash2 | 564 @2K, 391 @128K | 22–54; 8 clients 46 in total | llama.cpp `b11069` | Pass | [Card](models/qwen3.8-27b/BENCHMARKS.md) |
+| Inkling-2-Mini | `UD-Q4_K_M`, DFlash2 | 1,974 @2K, 1,001 @250K | 33–37; 8 clients 86 in total | Not supported by llama.cpp | Pass | [Card](models/inkling-2-mini/BENCHMARKS.md) |
+| Qwen3.8 Flash-Next | ROCmFP4, MTP | 1,416 @2K, 1,461 @250K | 43–83; 8 clients 115 in total | — | Pass | [Card](models/qwen3.8-flash-next/BENCHMARKS.md) |
+| Qwen3.8 27B | `UD-Q4_K_XL`, DFlash2 | 564 @2K, 391 @128K | 22–54; 8 clients 67 in total | llama.cpp `b11069` | Pass | [Card](models/qwen3.8-27b/BENCHMARKS.md) |
 | DeepSeek V4 Flash | `IQ2XXS` | 485 @2K, 280 @128K | 16.3 plain, 18–27 with DSpark | antirez/ds4 `0aaea5a2` | Pass | [Card](models/deepseek-v4-flash/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | `Q4_0`, MTP | — | — | llama.cpp | Pass | [Card](models/gemma-4-26b/BENCHMARKS.md) |
 | Gemma 4 12B | `Q4_K_M` | — | — | — | Pass (text only, 32K context) | [Card](models/gemma-4-12b/BENCHMARKS.md) |
@@ -141,7 +141,7 @@ Two standard harnesses produce the numbers in this document. Quote them, not fix
       --model <served-model-name> --out bench-out --phase all
   ```
 - **`tools/bench/serving_bench.py` — multi-stream throughput + fairness/ITL.** Two modes:
-  - `throughput`: concurrency sweep (aggregate tok/s + per-request TTFT/ITL distributions) via `tools/mbufo/serving_bench.py`.
+  - `throughput`: concurrency sweep (aggregate tok/s + per-request TTFT/ITL distributions) via `tools/mbufo/serving_bench.py`. Every request sends `MIXED_PROMPT` from the script (repeat code, then write an article) unless a prompt or suite is given.
   - `fairness`: S1 anti-starvation probe — short-request TTFT and resident-decoder inter-token latency (ITL median/max) while a long prefill runs; reports degradation ratios.
   ```bash
   python3 tools/bench/serving_bench.py throughput --base-url http://127.0.0.1:8741 --model <served-model-name> ...

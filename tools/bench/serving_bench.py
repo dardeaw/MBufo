@@ -9,6 +9,8 @@ Two modes:
               flags pass through after the mode, e.g.:
                 serving_bench.py throughput --base-url http://127.0.0.1:8741 \\
                     --model <served-model-name> --concurrency 1,2,4,8 ...
+              Every request sends MIXED_PROMPT below (half code copying,
+              half prose) unless --prompt, --prompt-file or --suite is given.
 
   fairness    Scheduling-fairness probe (README S1 anti-starvation):
               short-request TTFT and resident-decoder ITL (median/max)
@@ -32,9 +34,35 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
+# The copied function fills about half of a 128-token reply, the article the rest.
+MIXED_PROMPT = """First repeat this code exactly, with no comments and no code fence:
+
+def order_total(prices, tax_rate, discount):
+    total = 0
+    for price in prices:
+        total = total + price
+    total = total - discount
+    total = total * (1 + tax_rate)
+    return round(total, 2)
+
+def order_summary(names, prices, tax_rate, discount):
+    lines = []
+    for name, price in zip(names, prices):
+        lines.append(f"{name}: {price:.2f}")
+    total = order_total(prices, tax_rate, discount)
+    lines.append(f"Total: {total:.2f}")
+    return lines
+
+Then write a long article, in plain paragraphs, explaining how rainbows form."""
+
+
 def run_throughput(argv: list[str]) -> int:
     from mbufo.serving_bench import main as engine_main
 
+    custom = ("--prompt", "--prompt-file", "--suite")
+    if not any(arg.split("=", 1)[0] in custom for arg in argv):
+        argv = ["--prompt", MIXED_PROMPT, "--prompt-repeat", "1",
+                "--workload-id", "mixed-copy-prose-v1", *argv]
     return engine_main(argv)
 
 
