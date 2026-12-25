@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -58,6 +59,7 @@ protected:
                    std::vector<float>* wave, std::string* error) override {
     if (first)
       speech_ = {};
+    const HostYieldScope yield(&generating_);
     if (vocoder_.Decode(codes.ids, codes.frames, wave, skip, &speech_))
       return true;
     *error = "vocoder: " + vocoder_.error();
@@ -94,6 +96,7 @@ private:
   std::uint32_t language_id_{0};
   q::PromptOutput prompt_;
   NpuTtsVocoder::Stream speech_;
+  std::atomic<bool> generating_{false};
 };
 
 bool QwenTtsNpu::Open(const std::string& dir, std::string* error) {
@@ -130,17 +133,15 @@ bool QwenTtsNpu::Open(const std::string& dir, std::string* error) {
     return false;
   // Heterogeneous placement. The NPU takes the large matrices: the prompt and
   // the reference encoders. Frame by frame both decoders use the Q8 host rows,
-  // which need memory bandwidth more than arithmetic. The vocoder is faster on
-  // the CPU and runs beside them.
+  // which need memory bandwidth more than arithmetic. The vocoder beside them
+  // sends its wide convolutions to the NPU and stays on one thread meanwhile.
   if (!talker_.Open(dir, engine_.get(), NpuQuantMode::kQ8Bfp16, {}, error) ||
       !predictor_.Open(dir, engine_.get(), NpuQuantMode::kQ8Bfp16, {}, error))
     return false;
   loop_.Bind(&talker_, &predictor_);
-  {
-    const CpuPackScope host;
-    if (!vocoder_.Open(dir + "/speech_tokenizer", engine_.get(), error))
-      return false;
-  }
+  if (!vocoder_.Open(dir + "/speech_tokenizer", engine_.get(), error,
+                     /*hybrid=*/true))
+    return false;
   const auto& codec = config_.speech_tokenizer;
   NpuTtsSpeechEncoder::Params params;
   params.heads = codec.encoder_num_attention_heads;
@@ -308,6 +309,11 @@ bool QwenTtsNpu::GenerateCodes(const Request& request,
   std::vector<std::uint32_t> codes;
   std::size_t frames = 0;
   bool eos = false;
+  struct Busy {
+    std::atomic<bool>* flag;
+    ~Busy() { *flag = false; }
+  } const busy{&generating_};
+  generating_ = true;
   return loop_.Generate(prompt_.embeddings, prompt_.tokens,
                         prompt_.trailing_text,
                         prompt_.trailing_text.size() / kHidden, prompt_.tts_pad,

@@ -44,6 +44,31 @@ and Whisper transcribes it as the input text. Running the predictor's short pref
 with the same audio bytes. The vocoder no longer synthesizes the
 reference audio; the remaining samples match the full decode to within 2e-7.
 
+### Faster than real time (2026-12-25)
+
+Ryzen AI (Krackan, `gfx1152`), warm voice clone with a cached reference voice.
+RTF is request time over audio length; lower is better. Ranges cover the runner alone and requests through the server.
+
+| Sentence | Audio | Request | RTF |
+| --- | ---: | ---: | ---: |
+| English, two sentences | 10.24 s | 8.5 s | **0.83** |
+| English, one sentence, 8 runs | 3.5-4.7 s | 3.2-4.2 s | **0.85-0.93** |
+| Chinese, six characters | 1.92 s | 2.0-2.1 s | 1.02-1.09 |
+
+The same one-sentence request had an RTF of 1.34 before. A new reference voice adds
+about 1.6 s once. Very short sentences stay near 1: the prompt and the last piece of
+audio take about 0.6 s whatever the length.
+
+- The vocoder's wide convolutions run on the NPU with several output steps per matrix
+  row; the rest of it stays on one CPU thread while codes are generated. Its waveform
+  matches the fp32 CPU decode to 38 dB SNR.
+- Host threads wait 50 us before they sleep: starting a parallel region costs 1.7 us
+  instead of 10.3 us, about 540 times per frame.
+- The code predictor's input projection is int8 and sampling orders only the top k.
+
+`qwen3-asr` transcribes nine of nine syntheses (eight seeds and
+one greedy) as the input text.
+
 ## Correctness
 
 | Check | Result |

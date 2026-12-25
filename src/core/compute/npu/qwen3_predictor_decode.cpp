@@ -47,6 +47,10 @@ bool PredictorNpuDecoder::Open(const std::string& model_dir,
                      error)) {
     return false;
   }
+  if (HostQ8Rows::Supported()) {
+    proj_rows_.Set(proj_w_.data(), cfg_.hidden, cfg_.talker_hidden);
+    proj_w_ = {};
+  }
   group_embeds_.assign(cfg_.num_heads, {});
   heads_.assign(cfg_.num_heads, {});
   for (std::size_t g = 0; g < cfg_.num_heads; ++g) {
@@ -71,6 +75,15 @@ bool PredictorNpuDecoder::ProjectInput(std::span<const float> rows_2048,
     return false;
   }
   out_1024->resize(n * cfg_.hidden);
+  if (proj_w_.empty()) {
+    for (std::size_t r = 0; r < n; r += HostQ8Rows::kHostRows)
+      proj_rows_.Multiply(rows_2048.data() + r * cfg_.talker_hidden,
+                          std::min(HostQ8Rows::kHostRows, n - r),
+                          out_1024->data() + r * cfg_.hidden);
+    for (std::size_t i = 0; i < n * cfg_.hidden; ++i)
+      (*out_1024)[i] += proj_b_[i % cfg_.hidden];
+    return true;
+  }
   for (std::size_t r = 0; r < n; ++r) {
     MatVec(proj_w_.data(), cfg_.hidden, cfg_.talker_hidden,
            rows_2048.data() + r * cfg_.talker_hidden, proj_b_.data(),

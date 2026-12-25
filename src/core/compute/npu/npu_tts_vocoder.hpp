@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "src/core/compute/npu/npu_host_act.hpp"
+#include "src/core/compute/npu/npu_host_bf16.hpp"
 #include "src/core/compute/npu/npu_host_conv1d.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
@@ -36,10 +37,13 @@ public:
         total_ms{0};
   } prof;
 
-  bool Open(const std::string& dir, NpuQuantGemmEngine* eng, std::string* err) {
+  /// `hybrid`: the wide convolutions on the NPU, everything else in fp32 on
+  /// the host. Otherwise every matrix goes to the NPU.
+  bool Open(const std::string& dir, NpuQuantGemmEngine* eng, std::string* err,
+            bool hybrid = false) {
     eng_ = eng;
     err_ = &own_err_;  // `err` may not outlive Open()
-    cpu_ = CpuPackRequested();
+    hybrid_ = hybrid;
     if (!NpuShardReader::OpenDir(dir, &rd_, err)) return false;
     if (Load())
       return true;
@@ -167,18 +171,22 @@ private:
     return std::chrono::duration<double, std::milli>(Clock::now() - a).count();
   }
 
+  /// One matrix [n, k]: packed for the NPU, or fp32 on the host.
   struct G {
     QuantWeightMatrix qm;
-    std::size_t n{0}, k{0}, np{0}, kp{0};
-    std::vector<float> bias;  // size np (zeros when absent)
-    std::vector<float> w_cpu;  // exact [n, k] fp32 (CPU baseline only)
+    std::size_t n{0}, k{0};
+    std::vector<float> bias;  // n values (zeros when absent)
+    std::vector<float> host;  // empty: on the NPU
   };
   struct Conv1 {
     G g;
     std::size_t cin{0}, cout{0}, k{0}, dil{1};
+    /// On the NPU one matrix row can produce `group` output steps from the
+    /// unbroken input they span; 0 = one step from its gathered taps.
+    std::size_t group{0};
   };
   struct ConvTr {
-    G g;  // rows n = co*k + tap, K = cin
+    G g;  // rows n = tap*cout + co, K = cin
     std::vector<float> bias;
     std::size_t cin{0}, cout{0}, k{0}, stride{1};
   };
@@ -200,45 +208,82 @@ private:
     return rd_.ReadF32(n, c, o, err_);
   }
   bool PackG(const std::vector<float>& w, std::size_t N, std::size_t K,
-             const std::vector<float>* bias, G* g) {
-    g->n = N; g->k = K;
-    if (cpu_) {  // exact-size fp32 GEMM on the host, no tile padding
-      g->np = N; g->kp = K; g->w_cpu = w;
-      g->bias.assign(N, 0.0F);
-      if (bias != nullptr) std::copy(bias->begin(), bias->end(), g->bias.begin());
+             const std::vector<float>* bias, bool on_npu, G* g) {
+    g->n = N;
+    g->k = K;
+    g->bias.assign(N, 0.0F);
+    if (bias != nullptr)
+      std::copy(bias->begin(), bias->end(), g->bias.begin());
+    if (!on_npu || CpuPackRequested()) {
+      g->host = w;
       return true;
     }
-    g->np = (N + 255) / 256 * 256;
-    g->kp = (K + 255) / 256 * 256;
-    std::vector<float> wp(g->np * g->kp, 0.0F);
+    const std::size_t np = (N + 255) / 256 * 256, kp = (K + 255) / 256 * 256;
+    std::vector<float> wp(np * kp, 0.0F);
     for (std::size_t r = 0; r < N; ++r)
-      std::memcpy(&wp[r * g->kp], &w[r * K], K * sizeof(float));
-    graph::RoundBfp16Ebs8NK(wp.data(), g->np, g->kp);
-    g->bias.assign(g->np, 0.0F);
-    if (bias != nullptr) std::copy(bias->begin(), bias->end(), g->bias.begin());
-    return eng_->PackMatrixNK(wp.data(), g->np, g->kp, NpuQuantMode::kQ8Bfp16, true,
-                              &g->qm, err_, true);
+      std::memcpy(&wp[r * kp], &w[r * K], K * sizeof(float));
+    graph::RoundBfp16Ebs8NK(wp.data(), np, kp);
+    if (!eng_->PackMatrixNK(wp.data(), np, kp, NpuQuantMode::kQ8Bfp16, true,
+                            &g->qm, err_, true))
+      return false;
+    // The engine pads activations and drops the padded outputs itself.
+    g->qm.N = N;
+    g->qm.K = K;
+    return true;
   }
   bool LoadLin(const std::string& p, std::size_t N, std::size_t K, bool bias, G* g) {
     std::vector<float> w, b;
     if (!Rd(p + ".weight", N * K, &w)) return false;
     if (bias && !Rd(p + ".bias", N, &b)) return false;
-    return PackG(w, N, K, bias ? &b : nullptr, g);
+    return PackG(w, N, K, bias ? &b : nullptr, !hybrid_, g);
   }
-  bool LoadConv(const std::string& p, std::size_t cin, std::size_t cout, std::size_t k,
-                std::size_t dil, Conv1* c) {
+  /// The kernels work in 1024 x 1024 blocks whatever a matrix fills of them, so
+  /// narrow convolutions take several output steps per row. Picks the number
+  /// with the least NPU time per step.
+  static std::size_t StepsPerRow(const Conv1& c) {
+    // us per dispatch of 1..4 blocks in K (npu_quant_gemm.cpp)
+    static constexpr double kUs[5] = {0, 111, 182, 259, 316};
+    const auto cost = [](std::size_t k, std::size_t n) {
+      const std::size_t blocks = (k + 1023) / 1024;
+      return (double(blocks / 4) * kUs[4] + kUs[blocks % 4]) *
+             double((n + 1023) / 1024);
+    };
+    double best = cost(c.k * c.cin, c.cout);
+    std::size_t group = 0;
+    for (std::size_t g = 1; g * c.cout <= 1024; ++g) {
+      const double us =
+          cost(((c.k - 1) * c.dil + g) * c.cin, g * c.cout) / double(g);
+      if (us < best) {
+        best = us;
+        group = g;
+      }
+    }
+    return group;
+  }
+  bool LoadConv(const std::string& p, std::size_t cin, std::size_t cout,
+                std::size_t k, std::size_t dil, bool wide, Conv1* c) {
     std::vector<float> w, b;
-    if (!Rd(p + ".weight", cout * cin * k, &w) || !Rd(p + ".bias", cout, &b)) return false;
-    std::vector<float> nk(cout * k * cin);
-    for (std::size_t co = 0; co < cout; ++co)
-      for (std::size_t ci = 0; ci < cin; ++ci)
-        for (std::size_t t = 0; t < k; ++t)
-          nk[co * k * cin + t * cin + ci] = w[(co * cin + ci) * k + t];
+    if (!Rd(p + ".weight", cout * cin * k, &w) || !Rd(p + ".bias", cout, &b))
+      return false;
     c->cin = cin; c->cout = cout; c->k = k; c->dil = dil;
-    return PackG(nk, cout, k * cin, &b, &c->g);
+    const bool on_npu = (wide || !hybrid_) && !CpuPackRequested();
+    c->group = on_npu ? StepsPerRow(*c) : 0;
+    const std::size_t steps = std::max<std::size_t>(1, c->group);
+    const std::size_t apart = c->group > 0 ? dil : 1;  // rows between taps
+    const std::size_t K = ((k - 1) * apart + steps) * cin;
+    std::vector<float> nk(steps * cout * K, 0.0F), bias(steps * cout);
+    for (std::size_t g = 0; g < steps; ++g) {
+      std::copy(b.begin(), b.end(), bias.begin() + std::ptrdiff_t(g * cout));
+      for (std::size_t co = 0; co < cout; ++co)
+        for (std::size_t t = 0; t < k; ++t)
+          for (std::size_t ci = 0; ci < cin; ++ci)
+            nk[(g * cout + co) * K + (g + t * apart) * cin + ci] =
+                w[(co * cin + ci) * k + t];
+    }
+    return PackG(nk, steps * cout, K, &bias, on_npu, &c->g);
   }
-  bool LoadConvT(const std::string& p, std::size_t cin, std::size_t cout, std::size_t k,
-                 std::size_t stride, ConvTr* c) {
+  bool LoadConvT(const std::string& p, std::size_t cin, std::size_t cout,
+                 std::size_t k, std::size_t stride, bool wide, ConvTr* c) {
     std::vector<float> w;
     if (!Rd(p + ".weight", cin * cout * k, &w) || !Rd(p + ".bias", cout, &c->bias))
       return false;
@@ -246,9 +291,9 @@ private:
     for (std::size_t ci = 0; ci < cin; ++ci)
       for (std::size_t co = 0; co < cout; ++co)
         for (std::size_t t = 0; t < k; ++t)
-          nk[(co * k + t) * cin + ci] = w[(ci * cout + co) * k + t];
+          nk[(t * cout + co) * cin + ci] = w[(ci * cout + co) * k + t];
     c->cin = cin; c->cout = cout; c->k = k; c->stride = stride;
-    return PackG(nk, cout * k, cin, nullptr, &c->g);
+    return PackG(nk, cout * k, cin, nullptr, wide || !hybrid_, &c->g);
   }
   bool LoadSnake(const std::string& a, const std::string& b, std::size_t c, Snk* s) {
     std::vector<float> al, be;
@@ -278,7 +323,8 @@ private:
     if (!LoadLin(q + "rvq_first.output_proj", 512, 256, false, &proj_sem_) ||
         !LoadLin(q + "rvq_rest.output_proj", 512, 256, false, &proj_aco_))
       return false;
-    if (!LoadConv("decoder.pre_conv.conv", 512, 1024, 3, 1, &pre_conv_)) return false;
+    if (!LoadConv("decoder.pre_conv.conv", 512, 1024, 3, 1, false, &pre_conv_))
+      return false;
     const std::string t = "decoder.pre_transformer.";
     if (!LoadLin(t + "input_proj", 512, 1024, true, &tin_) ||
         !LoadLin(t + "output_proj", 1024, 512, true, &tout_) ||
@@ -305,16 +351,18 @@ private:
     for (std::size_t i = 0; i < 2; ++i) {
       const std::string p = "decoder.upsample." + std::to_string(i) + ".";
       Stage& s = up_[i];
-      if (!LoadConvT(p + "0.conv", 1024, 1024, 2, 2, &s.up) ||
+      if (!LoadConvT(p + "0.conv", 1024, 1024, 2, 2, false, &s.up) ||
           !Rd(p + "1.dwconv.conv.weight", 1024 * 7, &s.dw) ||
           !Rd(p + "1.dwconv.conv.bias", 1024, &s.dwb) ||
-          !Rd(p + "1.norm.weight", 1024, &s.nw) || !Rd(p + "1.norm.bias", 1024, &s.nb) ||
+          !Rd(p + "1.norm.weight", 1024, &s.nw) ||
+          !Rd(p + "1.norm.bias", 1024, &s.nb) ||
           !Rd(p + "1.gamma", 1024, &s.gamma) ||
           !LoadLin(p + "1.pwconv1", 4096, 1024, true, &s.pw1) ||
           !LoadLin(p + "1.pwconv2", 1024, 4096, true, &s.pw2))
         return false;
     }
-    if (!LoadConv("decoder.decoder.0.conv", 1024, 1536, 7, 1, &dec_in_)) return false;
+    if (!LoadConv("decoder.decoder.0.conv", 1024, 1536, 7, 1, false, &dec_in_))
+      return false;
     const std::size_t rates[4] = {8, 5, 4, 3};
     const std::size_t dils[3] = {1, 3, 9};
     std::size_t cin = 1536;
@@ -324,20 +372,23 @@ private:
       const std::string p = "decoder.decoder." + std::to_string(b + 1) + ".block.";
       Blk& B = blocks_[b];
       if (!LoadSnake(p + "0.alpha", p + "0.beta", cin, &B.act) ||
-          !LoadConvT(p + "1.conv", cin, cout, rates[b] * 2, rates[b], &B.up))
+          !LoadConvT(p + "1.conv", cin, cout, rates[b] * 2, rates[b], true,
+                     &B.up))
         return false;
       for (std::size_t u = 0; u < 3; ++u) {
         const std::string r = p + std::to_string(u + 2) + ".";
         if (!LoadSnake(r + "act1.alpha", r + "act1.beta", cout, &B.res[u].a1) ||
-            !LoadConv(r + "conv1.conv", cout, cout, 7, dils[u], &B.res[u].c1) ||
+            !LoadConv(r + "conv1.conv", cout, cout, 7, dils[u], true,
+                      &B.res[u].c1) ||
             !LoadSnake(r + "act2.alpha", r + "act2.beta", cout, &B.res[u].a2) ||
-            !LoadConv(r + "conv2.conv", cout, cout, 1, 1, &B.res[u].c2))
+            !LoadConv(r + "conv2.conv", cout, cout, 1, 1, true, &B.res[u].c2))
           return false;
       }
       cin = cout;
     }
-    return LoadSnake("decoder.decoder.5.alpha", "decoder.decoder.5.beta", 96, &act_out_) &&
-           LoadConv("decoder.decoder.6.conv", 96, 1, 7, 1, &out_conv_);
+    return LoadSnake("decoder.decoder.5.alpha", "decoder.decoder.5.beta", 96,
+                     &act_out_) &&
+           LoadConv("decoder.decoder.6.conv", 96, 1, 7, 1, false, &out_conv_);
   }
 
   // ---- streaming state
@@ -362,86 +413,94 @@ private:
 
   // ---- GEMM wrappers
   bool RunG(const G& g, const float* A, std::size_t m, float* C) {
-    if (cpu_) {
-      const SgemmFn sg = HostSgemmFn();
-      if (sg == nullptr) { *err_ = "no OpenBLAS"; return false; }
-      sg(101, 111, 112, int(m), int(g.n), int(g.k), 1.0F, A, int(g.k), g.w_cpu.data(),
-         int(g.k), 0.0F, C, int(g.n));
-      PoolFor(m, [&](std::size_t b, std::size_t e) {
-        for (std::size_t r = b; r < e; ++r)
-          for (std::size_t c = 0; c < g.n; ++c) C[r * g.n + c] += g.bias[c];
-      }, 256);
+    if (g.host.empty())
+      return eng_->Gemm(A, m, g.qm, C, g.bias.data(), nullptr, err_);
+    if (NpuQuantGemmEngine::CpuGemmNK(A, m, g.host.data(), g.n, g.k,
+                                      g.bias.data(), C))
       return true;
-    }
-    return eng_->Gemm(A, m, g.qm, C, g.bias.data(), nullptr, err_);
+    *err_ = "no OpenBLAS";
+    return false;
   }
-  bool Linear(const G& g, const std::vector<float>& x, std::size_t m, std::vector<float>* y) {
+  bool Linear(const G& g, const std::vector<float>& x, std::size_t m,
+              std::vector<float>* y) {
     const auto t0 = Clock::now();
     y->resize(m * g.n);
-    std::vector<float> a, c;
-    const float* A = x.data();
-    if (g.kp != g.k) {
-      a.assign(m * g.kp, 0.0F);
-      for (std::size_t r = 0; r < m; ++r)
-        std::memcpy(&a[r * g.kp], &x[r * g.k], g.k * sizeof(float));
-      A = a.data();
-    }
-    if (g.np == g.n) {
-      if (!RunG(g, A, m, y->data())) return false;
-    } else {
-      c.resize(m * g.np);
-      if (!RunG(g, A, m, c.data())) return false;
-      for (std::size_t r = 0; r < m; ++r)
-        std::memcpy(&(*y)[r * g.n], &c[r * g.np], g.n * sizeof(float));
-    }
+    const bool ok = RunG(g, x.data(), m, y->data());
     prof.lin_ms += Ms(t0);
-    return true;
+    return ok;
+  }
+  /// The input of a convolution preceded by what the layer remembers. Each
+  /// output step reads `k` rows of it, `dil` rows apart.
+  template<class T>
+  static void CopyWindow(const T* rows, const Conv1& cv, std::size_t step,
+                         std::size_t k0, std::size_t n, T* dst) {
+    while (n > 0) {
+      const std::size_t tap = k0 / cv.cin, offset = k0 % cv.cin;
+      const std::size_t part = std::min(n, cv.cin - offset);
+      std::memcpy(dst, rows + (step + tap * cv.dil) * cv.cin + offset,
+                  part * sizeof(T));
+      dst += part;
+      k0 += part;
+      n -= part;
+    }
   }
   bool Conv(const Conv1& cv, const std::vector<float>& x, std::size_t T,
             std::vector<float>* y) {
     const auto t0 = Clock::now();
     const G& g = cv.g;
     y->resize(T * cv.cout);
-    const std::size_t tile = 8192;
-    std::vector<float> a, c;
-    const std::size_t pad = (cv.k - 1) * cv.dil;
-    std::vector<float>& before = Memory(pad * cv.cin);
-    for (std::size_t t1 = 0; t1 < T; t1 += tile) {
-      const std::size_t m = std::min(tile, T - t1);
-      const float* A;
-      if (cv.k == 1 && g.kp == cv.cin) {
-        A = &x[t1 * cv.cin];
-      } else {
-        a.assign(m * g.kp, 0.0F);
-        PoolFor(m, [&](std::size_t b, std::size_t e) {
-          for (std::size_t i = b; i < e; ++i)
-            for (std::size_t tap = 0; tap < cv.k; ++tap) {
-              const std::ptrdiff_t s =
-                  std::ptrdiff_t(t1 + i) - std::ptrdiff_t(pad) + std::ptrdiff_t(tap * cv.dil);
-              const float* src =
-                  s < 0 ? &before[std::size_t(s + std::ptrdiff_t(pad)) * cv.cin]
-                        : &x[std::size_t(s) * cv.cin];
-              std::memcpy(&a[i * g.kp + tap * cv.cin], src,
-                          cv.cin * sizeof(float));
-            }
-        }, 16);
-        A = a.data();
-      }
-      if (g.np == cv.cout) {
-        if (!RunG(g, A, m, &(*y)[t1 * cv.cout])) return false;
-      } else {
-        c.resize(m * g.np);
-        if (!RunG(g, A, m, c.data())) return false;
-        PoolFor(m, [&](std::size_t b, std::size_t e) {
-          for (std::size_t i = b; i < e; ++i)
-            std::memcpy(&(*y)[(t1 + i) * cv.cout], &c[i * g.np], cv.cout * sizeof(float));
-        }, 64);
+    const std::size_t pad = (cv.k - 1) * cv.dil * cv.cin;
+    std::vector<float>& before = Memory(pad);
+    bool ok = true;
+    if (g.host.empty()) {
+      const std::size_t steps = std::max<std::size_t>(1, cv.group);
+      const std::size_t m = (T + steps - 1) / steps;
+      // Converted once: the windows overlap. The last row may reach past the
+      // end, into zeros and outputs that are dropped.
+      std::vector<std::uint16_t> rows(pad + m * steps * cv.cin);
+      PackBf16Row(before.data(), rows.data(), pad);
+      PoolFor(
+          T,
+          [&](std::size_t b, std::size_t e) {
+            PackBf16Row(&x[b * cv.cin], &rows[pad + b * cv.cin],
+                        (e - b) * cv.cin);
+          },
+          256);
+      y->resize(m * steps * cv.cout);
+      ok = eng_->Gemm(
+          [&](std::size_t row, std::size_t k0, std::size_t n,
+              std::uint16_t* dst) {
+            if (cv.group == 0)
+              CopyWindow(rows.data(), cv, row, k0, n, dst);
+            else
+              std::memcpy(dst, &rows[row * steps * cv.cin + k0],
+                          n * sizeof(std::uint16_t));
+          },
+          m, g.qm, y->data(), g.bias.data(), err_);
+      y->resize(T * cv.cout);
+    } else if (cv.k == 1) {
+      ok = RunG(g, x.data(), T, y->data());
+    } else {
+      std::vector<float> rows(before), a;
+      rows.insert(rows.end(), x.begin(),
+                  x.begin() + std::ptrdiff_t(T * cv.cin));
+      constexpr std::size_t kTile = 8192;
+      for (std::size_t t1 = 0; ok && t1 < T; t1 += kTile) {
+        const std::size_t m = std::min(kTile, T - t1);
+        a.resize(m * g.k);
+        PoolFor(
+            m,
+            [&](std::size_t b, std::size_t e) {
+              for (std::size_t i = b; i < e; ++i)
+                CopyWindow(rows.data(), cv, t1 + i, 0, g.k, &a[i * g.k]);
+            },
+            16);
+        ok = RunG(g, a.data(), m, &(*y)[t1 * cv.cout]);
       }
     }
     Remember(&before, x.data(), T * cv.cin);
     prof.conv_ms += Ms(t0);
-    if (std::getenv("VOC_PROF")) std::fprintf(stderr, "[conv] cin %zu cout %zu k %zu T %zu kp %zu np %zu: %.1f ms\n", cv.cin, cv.cout, cv.k, T, g.kp, g.np, Ms(t0));
-    return true;
+    return ok;
   }
   bool ConvT(const ConvTr& cv, const std::vector<float>& x, std::size_t T,
              std::vector<float>* y) {
@@ -452,30 +511,24 @@ private:
     std::vector<float>& over = Memory((cv.k - cv.stride) * cv.cout);
     y->assign(To * cv.cout + over.size(), 0.0F);
     std::copy(over.begin(), over.end(), y->begin());
-    std::vector<float> a, c;
-    const std::size_t tile = 4096;
-    for (std::size_t t1 = 0; t1 < T; t1 += tile) {
-      const std::size_t m = std::min(tile, T - t1);
-      const float* A = &x[t1 * cv.cin];
-      if (g.kp != cv.cin) {
-        a.assign(m * g.kp, 0.0F);
-        for (std::size_t r = 0; r < m; ++r)
-          std::memcpy(&a[r * g.kp], &x[(t1 + r) * cv.cin], cv.cin * sizeof(float));
-        A = a.data();
-      }
-      c.resize(m * g.np);
-      if (!RunG(g, A, m, c.data())) return false;
+    std::vector<float> c;
+    constexpr std::size_t kTile = 4096;
+    for (std::size_t t1 = 0; t1 < T; t1 += kTile) {
+      const std::size_t m = std::min(kTile, T - t1);
+      c.resize(m * g.n);
+      if (!RunG(g, &x[t1 * cv.cin], m, c.data()))
+        return false;
       // overlap-add: input step t -> output steps t*stride + tap. Split over
       // output channels: neighbouring steps write the same rows.
       PoolFor(
           cv.cout,
           [&](std::size_t b, std::size_t e) {
             for (std::size_t i = 0; i < m; ++i) {
-              const float* row = &c[i * g.np];
               for (std::size_t tap = 0; tap < cv.k; ++tap) {
+                const float* row = &c[i * g.n + tap * cv.cout];
                 float* o = &(*y)[((t1 + i) * cv.stride + tap) * cv.cout];
                 for (std::size_t co = b; co < e; ++co)
-                  o[co] += row[co * cv.k + tap];
+                  o[co] += row[co];
               }
             }
           },
@@ -665,7 +718,7 @@ private:
 
   static constexpr std::size_t kWindow = 72;
   Stream* st_{nullptr};  // of the current call
-  bool cpu_{false};
+  bool hybrid_{false};
   NpuQuantGemmEngine* eng_{nullptr};
   std::string* err_{nullptr};
   std::string own_err_;

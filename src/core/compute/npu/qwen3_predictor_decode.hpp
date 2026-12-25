@@ -126,7 +126,8 @@ class PredictorNpuDecoder {
  private:
   Qwen3NpuDecoder dec_;
   PredictorDecodeConfig cfg_;
-  std::vector<float> proj_w_;  // [1024, 2048]
+  std::vector<float> proj_w_;  // [1024, 2048]; empty when proj_rows_ is used
+  HostQ8Rows proj_rows_;       // the same as int8, read sixteen times a frame
   std::vector<float> proj_b_;  // [1024]
   std::vector<float> group0_embed_;  // [3072, 2048]
   std::vector<std::vector<float>> group_embeds_;  // 15 x [2048, 2048]

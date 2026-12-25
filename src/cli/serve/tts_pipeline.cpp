@@ -81,7 +81,7 @@ public:
   [[nodiscard]] double decode_ms() const { return decode_ms_; }
 
 private:
-  static constexpr std::size_t kChunk = 16;
+  static constexpr std::size_t kChunk = 8;
 
   void Stop(bool abandon) {
     const std::lock_guard<std::mutex> lock(mutex_);

@@ -96,15 +96,17 @@ struct CpuSkinnyGemmRow {
 void CpuSkinnyGemm(
     const float* A, std::size_t M, const float* W, std::size_t N, std::size_t K,
     const float* bias, float* C) {
-  const unsigned nt = std::getenv("MBUFO_CPU_THREADS") != nullptr
-                          ? static_cast<unsigned>(
-                                std::atoi(std::getenv("MBUFO_CPU_THREADS")))
-                          : 16;
-  // ParallelForTasks, not OpenMP: clang-cl misaligns the __m512 stack slots
-  // of OpenMP-outlined regions inside target-attributed functions (vmovaps
-  // #GP on Windows), which crashed every host-conv call in the MSVC build.
-  ::mbufo::quant::ParallelForTasks(
-      N, CpuSkinnyGemmRow{A, W, bias, C, M, N, K}, nt);
+  // A pool, not OpenMP: clang-cl misaligns the __m512 stack slots of
+  // OpenMP-outlined regions inside target-attributed functions (vmovaps #GP on
+  // Windows), which crashed every host-conv call in the MSVC build.
+  const CpuSkinnyGemmRow row{A, W, bias, C, M, N, K};
+  ::mbufo::core::npu::PoolFor(
+      N,
+      [&](std::size_t b, std::size_t e) {
+        for (std::size_t n = b; n < e; ++n)
+          row(n);
+      },
+      8);
 }
 }  // namespace
 
@@ -1599,12 +1601,31 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
                               const QuantWeightMatrix& W, float* C,
                               const float* bias, double* npu_ms_accum,
                               std::string* error) {
+  return RunGemm(A, nullptr, M, W, C, bias, npu_ms_accum, error);
+}
+
+bool NpuQuantGemmEngine::Gemm(const FillRow& fill, std::size_t M,
+                              const QuantWeightMatrix& W, float* C,
+                              const float* bias, std::string* error) {
+  if (W.cpu_w_nk != nullptr) {
+    if (error != nullptr)
+      *error = "Gemm: the matrix was packed for the host";
+    return false;
+  }
+  return RunGemm(nullptr, &fill, M, W, C, bias, nullptr, error);
+}
+
+bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
+                                 std::size_t M, const QuantWeightMatrix& W,
+                                 float* C, const float* bias,
+                                 double* npu_ms_accum, std::string* error) {
   if (!ready_ || session_ == nullptr) {
     if (error != nullptr)
       *error = "NpuQuantGemmEngine not initialized";
     return false;
   }
-  if (M == 0 || W.K == 0 || W.N == 0 || A == nullptr || C == nullptr) {
+  if (M == 0 || W.K == 0 || W.N == 0 || (A == nullptr && fill == nullptr) ||
+      C == nullptr) {
     if (error != nullptr)
       *error = "NpuQuantGemmEngine::Gemm invalid dimensions";
     return false;
@@ -1638,6 +1659,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   }
   const std::size_t K = W.K;
   const std::size_t N = W.N;
+  // A vocoder or decoder may work beside the thread that generates.
+  const std::lock_guard<std::mutex> one_at_a_time(run_mu_);
   const auto stat_t0 = std::chrono::steady_clock::now();
   double npu_local = 0.0;
   double* const npu_acc = npu_ms_accum;  // caller's accumulator, if any
@@ -1674,7 +1697,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   if (M >= 32) PoolFor(M, init_rows, 16);
   else init_rows(0, M);
 
-  if (gemv_kv_ && M <= 16 && W.mode == NpuQuantMode::kQ8Bfp16) {
+  if (gemv_kv_ && fill == nullptr && M <= 16 &&
+      W.mode == NpuQuantMode::kQ8Bfp16) {
     const int r = GemvKv(A, M, W, C, npu_ms_accum, error);
     if (r < 0)
       return false;
@@ -1792,7 +1816,10 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         auto pack_rows = [&](std::size_t r0, std::size_t r1) {
           for (std::size_t r = r0; r < r1; ++r) {
             std::uint16_t* row = a_dst + r * width;
-            PackBf16Row(A + (u.m0 + r) * K + k0, row, k_valid);
+            if (fill != nullptr)
+              (*fill)(u.m0 + r, k0, k_valid, row);
+            else
+              PackBf16Row(A + (u.m0 + r) * K + k0, row, k_valid);
             if (k_valid < width)
               std::memset(row + k_valid, 0,
                           (width - k_valid) * sizeof(std::uint16_t));

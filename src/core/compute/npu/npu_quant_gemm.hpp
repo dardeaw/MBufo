@@ -281,7 +281,21 @@ public:
                           double* npu_ms_accum = nullptr,
                           std::string* error = nullptr);
 
+  /// Writes elements [k0, k0 + n) of activation row `row` as BF16.
+  using FillRow = std::function<void(std::size_t row, std::size_t k0,
+                                     std::size_t n, std::uint16_t* dst)>;
+  /// `Gemm` for activations the caller can write straight into the device
+  /// buffer, such as the overlapping windows of a convolution. Needs a matrix
+  /// packed for the NPU.
+  [[nodiscard]] bool Gemm(const FillRow& fill, std::size_t M,
+                          const QuantWeightMatrix& W, float* C,
+                          const float* bias, std::string* error);
+
 private:
+  [[nodiscard]] bool RunGemm(const float* A, const FillRow* fill, std::size_t M,
+                             const QuantWeightMatrix& W, float* C,
+                             const float* bias, double* npu_ms_accum,
+                             std::string* error);
   bool MaterializeBlocks(QuantWeightMatrix* out, bool make_bo_resident,
                          std::string* error);
   /// Stage 63: K-extended Q8 GEMV (M <= 16). Returns 1 = done, 0 = not applicable (caller uses the regular path),
@@ -291,6 +305,7 @@ private:
   bool BuildGemvChunks(const QuantWeightMatrix& W, std::string* error);
   bool gemv_kv_ = false;      ///< q8_gemv4_kv xclbin + its 12 instruction streams (K 1/2/4 x 1..4 blocks) loaded
   std::size_t gv_smax_ = 4;   ///< largest K chunk in 1024-blocks (MBUFO_NPU_GEMV_KMAX=1|2|4)
+  std::mutex run_mu_;  ///< one NPU Gemm at a time: the A/C buffers are shared
   std::mutex gv_mu_;
   bool gv_adapt_ = true;  ///< pick the K split per matrix from a cost model (MBUFO_NPU_NO_GEMV_ADAPT=1: greedy)
   bool gv_trace_on_ = false;  ///< MBUFO_NPU_GEMV_TRACE=1: per (K, N, plan) call count and ms, printed at exit

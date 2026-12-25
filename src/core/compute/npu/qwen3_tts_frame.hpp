@@ -69,10 +69,22 @@ struct TtsTokenScore {
                             })
         ->token;
   }
-  std::sort(candidates.begin(), candidates.end(),
-            [](const TtsTokenScore& a, const TtsTokenScore& b) {
-              return a.score > b.score;
-            });
+  const auto better = [](const TtsTokenScore& a, const TtsTokenScore& b) {
+    return a.score > b.score;
+  };
+  if (top_k > 0 && top_k < candidates.size()) {
+    // Only what top-k keeps needs an order.
+    const auto kth =
+        candidates.begin() + static_cast<std::ptrdiff_t>(top_k - 1);
+    std::nth_element(candidates.begin(), kth, candidates.end(), better);
+    const float cutoff = kth->score;
+    candidates.erase(std::partition(kth + 1, candidates.end(),
+                                    [&](const TtsTokenScore& c) {
+                                      return c.score == cutoff;
+                                    }),
+                     candidates.end());
+  }
+  std::sort(candidates.begin(), candidates.end(), better);
   std::size_t keep = candidates.size();
   if (top_k > 0 && top_k < keep) {
     // Keep boundary ties with the kth score.

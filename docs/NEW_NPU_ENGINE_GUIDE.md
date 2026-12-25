@@ -99,6 +99,9 @@ explicit gaps so future engine work can systematically close parity gaps.
      BOs).
    - Large vocab LM head (`vocab >= 50k`) -> **CPU** (`HostLmHead` Q8 default,
      `HostLmHeadQ4` opt-in fast mode).
+   - Convolutions with many output steps -> **NPU**, several steps per matrix
+     row (`NpuTtsVocoder::StepsPerRow`): the kernels work in 1024 x 1024
+     blocks, so one step per row leaves narrow ones almost empty.
    - `im2col` / VAE decode convs and small decoders (e.g., Whisper 4L) ->
      **CPU** (`PoolFor` + `HostQ8Mat`).
    - Norm / residual / RoPE / GELU / BF16 pack -> **CPU** (`PoolFor` +
@@ -155,6 +158,8 @@ state for **each row below** either `native` (with test/benchmark evidence) or
 | `npu_host_bf16.hpp` | `src/core/compute/npu/npu_host_bf16.hpp` | Shared AVX-512 BF16 pack / unpack / accumulate with tail-only memset. Reuse here — never hand-roll scalar BF16 loops. |
 | `npu_host_lm_head.hpp` | `src/core/compute/npu/npu_host_lm_head.hpp` | Shared CPU LM head & small-matrix helpers: `HostLmHead` (Q8, `Argmax(x, limit)`), `HostLmHeadQ4` (Q4 `G=64` VNNI, `MBUFO_NPU_Q4_HEAD=1`), `HostQ8Mat` (small CPU decoders). |
 | `npu_host_threads.hpp` | `src/core/compute/npu/npu_host_threads.hpp` | `PoolFor` parallel loop dispatcher. Always use instead of `#pragma omp`. |
+| `HostYieldScope` | `src/core/compute/npu/npu_host_threads.hpp` | For a thread that works beside token decode (the TTS vocoder): while its flag is true, that thread's `PoolFor` regions run on it alone, so the pool and the memory bandwidth stay with the decoder. Put its large matrices on the NPU. |
+| `NpuQuantGemmEngine::Gemm(FillRow, ...)` | `src/core/compute/npu/npu_quant_gemm.{hpp,cpp}` | Activations written straight into the device buffer as BF16. For convolutions: convert the input once, then copy the overlapping windows. NPU Gemm calls from two threads are serialised. |
 | `npu_host_{norm,act,conv1d,conv2d,adaln,math,attention}.hpp` | `src/core/compute/npu/` | Shared host norms (incl. fused `ResidLayerNorm`), activations, convolutions, AdaLN, math, and reference attention. |
 | `npu_snapshot.hpp` | `src/core/compute/npu/npu_snapshot.hpp` | HIP-free `Qwen3NpuSnapshot` (`MNPS` v1 + SHA-256) and `SnapshotKvFormat` (`kF32` exact default; `kQ8Blocked`, `kQ8RotBlocked`, `kK8V4Blocked`, `kK8V4RotBlocked`, `kQ4Blocked`, `kQ4RotBlocked` reusing `src/core/compute/attention/blocked_kv_codec.hpp` with adaptive `mode=2` rotation & negated f16 scale flag; `PoolFor` parallel pack/unpack). Recurrent (`gdn_state`, `gdn_conv`) and `lfm_conv_state` stay FP32. |
 | `npu_blocked_kv_attn.hpp` | `src/core/compute/npu/npu_blocked_kv_attn.hpp` | HIP-free `BlockedKvCache` (zero-copy snapshot import/export) and fused AVX-512 attention (`DecodeHeadBlocked`, `PrefillAppendAttnBlocked`, `DecodeHeadWindowF32`, `PrefillAppendAttnF32`). Pre-rotates Q once per head (`(1/32) * KvForwardRotate32(q)`) and uses dual V accumulators so `KvInverseRotate32` runs once per 32-element output block (zero per-token FWHT). |
