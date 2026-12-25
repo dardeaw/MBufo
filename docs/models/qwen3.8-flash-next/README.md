@@ -35,14 +35,15 @@ fall outside this vocabulary.
 Single-session sampling, including the default thinking-on and thinking-off
 presets, can use this smaller head with the existing acceptance/length
 controller and AR backoff. Greedy requests without penalties or constraints
-can use it in C1 and jointly planned batches. Greedy penalties/constraints and
-unplanned C>1 requests retain the full head.
+can use it at every client count. Greedy penalties/constraints retain the full
+head.
 
-The existing length controller and AR backoff apply to every request. The
-target always verifies with its full vocabulary, including
+A request decoding alone uses the length controller and AR backoff. Concurrent
+requests draft together: each drafts as far as its head is confident, and the
+drafts most likely to be accepted are verified in one pass, as many as pay for
+their rows. Seeded sampled requests keep the length controller. The target always verifies with its full vocabulary, including
 exact sampled acceptance and residual correction. Sampled text can differ
-across builds when proposals change. All-greedy C>1 batches retain their shared
-planner and may use measured cycle costs. Each request keeps private caches,
+across builds when proposals change. Each request keeps private caches,
 rollback and RNG; snapshots preserve the learned acceptance history.
 See [MTP qualification](QUALITY.md).
 
@@ -74,12 +75,8 @@ the copied tokens being accepted disables that shorter gate, including after
 a full match. Copies stop at EOS when the request enables it.
 The index is private to the session and rebuilt after reset or snapshot
 restore. Snapshots retain the request boundary and copy-resume cursor.
-Lookup cycles and their following catch-up are excluded from the
-batch planner's neural cost measurements. The planner measures short neural
-chains before probing longer ones after copying. In all-greedy batches mixing
-copies with new text, copied suffixes are bounded to half the verifier or the
-planner's chosen width, whichever is larger, to limit pauses for other requests.
-All-copy batches retain full width; sampled proposal streams are unchanged.
+Concurrent requests rank copied tokens together with neural drafts when
+choosing what to verify.
 Timings report
 `lookup_n` / `lookup_n_accepted`.
 

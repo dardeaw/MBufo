@@ -38,11 +38,11 @@ Server-side `completion_tokens_per_second`, MTP on:
 
 Server: `--sessions 8 -c 32768`, kv f16, MTP sidecar on. The tool's
 default prompt (repeat code, then write an article), 256 output tokens, temp 0,
-1 warm-up and 2 repetitions per level:
+1 warm-up:
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | 64.6 | 70.3 | 14.3 / 14.7 ms | 3.96 / 4.05 s | 703 |
-| 2 | 4 | 82.3 | 46.3 | 21.7 / 22.2 ms | 6.18 / 6.29 s | 695 |
-| 4 | 8 | 98.8 | 28.6 | 37.1 / 38.0 ms | 10.34 / 10.38 s | 688 |
-| 8 | 16 | 113.6 | 17.0 | 63.2 / 66.7 ms | 17.72 / 18.20 s | 691 |
+| 1 | 2 | 64.0 | 69.5 | 14.4 / 14.4 ms | 4.00 / 4.00 s | 702 |
+| 2 | 4 | 83.3 | 47.0 | 21.5 / 21.8 ms | 6.13 / 6.21 s | 677 |
+| 4 | 20 | 99.5 | 29.2 | 35.9 / 37.8 ms | 10.14 / 10.34 s | 673 |
+| 8 | 40 | 112.5 | 17.1 | 62.8 / 67.4 ms | 17.78 / 18.33 s | 685 |

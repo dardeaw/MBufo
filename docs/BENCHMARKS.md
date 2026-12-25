@@ -24,12 +24,12 @@ Latest results only. Details of each model are in its card,
 | Model | Weights and mode | Prefill (tok/s) | Decode (tok/s) | Reference | Correctness | Details |
 | --- | --- | --- | --- | --- | --- | --- |
 | Mistral 5 Nano (95B-A7B Preview) | `MXFP4_MOE`, MTP | 2,040 @2K, 1,957 @250K | 49–79; 8 clients 152 in total | Not supported by llama.cpp | Pass | [Card](models/mistral-5-nano/BENCHMARKS.md) |
-| Muse Glimmer 1.5 (30B dense) | `UD-Q4_K_XL`, DFlash2 | 550 @2K, 361 @250K | 19–68; 8 clients 72 in total | llama.cpp `3f4c934` | Pass | [Card](models/muse-glimmer-1.5/BENCHMARKS.md) |
-| Qwen4-35B-A3B | `UD-Q4_K_M`, DFlash2 | 3,000 @2K, 2,524 @250K | 70–133; 8 clients 197 in total | llama.cpp `4066b9d40` | Pass | [Card](models/qwen4-35b-a3b/BENCHMARKS.md) |
+| Muse Glimmer 1.5 (30B dense) | `UD-Q4_K_XL`, DFlash2 | 550 @2K, 361 @250K | 19–68; 8 clients 91 in total | llama.cpp `3f4c934` | Pass | [Card](models/muse-glimmer-1.5/BENCHMARKS.md) |
+| Qwen4-35B-A3B | `UD-Q4_K_M`, DFlash2 | 3,000 @2K, 2,524 @250K | 70–133; 8 clients 192 in total | llama.cpp `4066b9d40` | Pass | [Card](models/qwen4-35b-a3b/BENCHMARKS.md) |
 | Swift Qwen4-35B-A3B | `Q4_K_XL`, MTP | 2,803 @2K, 2,274 @250K | 77–96 | — | Pass | [Card](models/swift-qwen4-35b-a3b/BENCHMARKS.md) |
 | Inkling-2-Mini | `UD-Q4_K_M`, DFlash2 | 1,974 @2K, 1,001 @250K | 33–37; 8 clients 81 in total | Not supported by llama.cpp | Pass | [Card](models/inkling-2-mini/BENCHMARKS.md) |
-| Qwen3.8 Flash-Next | ROCmFP4, MTP | 1,416 @2K, 1,461 @250K | 43–83; 8 clients 114 in total | — | Pass | [Card](models/qwen3.8-flash-next/BENCHMARKS.md) |
-| Qwen3.8 27B | `UD-Q4_K_XL`, DFlash2 | 564 @2K, 391 @128K | 22–54; 8 clients 67 in total | llama.cpp `b11069` | Pass | [Card](models/qwen3.8-27b/BENCHMARKS.md) |
+| Qwen3.8 Flash-Next | ROCmFP4, MTP | 1,416 @2K, 1,461 @250K | 43–83; 8 clients 112 in total | — | Pass | [Card](models/qwen3.8-flash-next/BENCHMARKS.md) |
+| Qwen3.8 27B | `UD-Q4_K_XL`, DFlash2 | 564 @2K, 391 @128K | 22–54; 8 clients 79 in total | llama.cpp `b11069` | Pass | [Card](models/qwen3.8-27b/BENCHMARKS.md) |
 | DeepSeek V4 Flash | `IQ2XXS` | 485 @2K, 280 @128K | 16.3 plain, 18–27 with DSpark | antirez/ds4 `0aaea5a2` | Pass | [Card](models/deepseek-v4-flash/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | `Q4_0`, MTP | — | — | llama.cpp | Pass | [Card](models/gemma-4-26b/BENCHMARKS.md) |
 | Gemma 4 12B | `Q4_K_M` | — | — | — | Pass (text only, 32K context) | [Card](models/gemma-4-12b/BENCHMARKS.md) |

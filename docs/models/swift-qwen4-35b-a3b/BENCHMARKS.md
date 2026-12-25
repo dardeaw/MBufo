@@ -31,6 +31,18 @@ Official sampling (temperature 1.0), thinking at `low`:
 
 `Q8_0` decodes at 54-81 tok/s.
 
+## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
+
+`Q4_K_XL`, `--sessions 8 -c 32768`, kv f16, MTP on. The tool's default prompt
+(repeat code, then write an article), 256 output tokens, temp 0, 1 warm-up:
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 3 | 110.4 | 119.7 | 8.4 / 8.6 ms | 2.31 / 2.37 s | 1,352 |
+| 2 | 6 | 123.8 | 72.7 | 13.8 / 16.0 ms | 3.87 / 4.42 s | 1,351 |
+| 4 | 12 | 167.0 | 48.3 | 21.6 / 22.9 ms | 6.01 / 6.23 s | 1,336 |
+| 8 | 24 | 182.1 | 29.6 | 36.5 / 42.4 ms | 10.20 / 11.33 s | 1,315 |
+
 ## Answer length against the base model
 
 Ten everyday questions, two seeds each, both at `xhigh` effort and temperature

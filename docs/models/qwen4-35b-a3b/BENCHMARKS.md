@@ -58,11 +58,11 @@ Server-side `completion_tokens_per_second`, DFlash2 on:
 
 Server: `--sessions 8 -c 32768`, kv f16, DFlash2 sidecar on. The tool's
 default prompt (repeat code, then write an article), 256 output tokens, temp 0,
-1 warm-up and 2 repetitions per level:
+1 warm-up:
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | 125.4 | 136.7 | 7.3 / 7.4 ms | 2.04 / 2.06 s | 1,411 |
-| 2 | 4 | 138.3 | 77.4 | 13.0 / 13.2 ms | 3.65 / 3.73 s | 1,384 |
-| 4 | 8 | 171.3 | 49.3 | 21.2 / 22.2 ms | 5.88 / 6.05 s | 1,358 |
-| 8 | 16 | 197.1 | 29.2 | 36.5 / 38.8 ms | 10.26 / 10.39 s | 1,369 |
+| 1 | 2 | 123.1 | 134.4 | 7.5 / 7.8 ms | 2.08 / 2.15 s | 1,393 |
+| 2 | 4 | 138.7 | 79.3 | 12.7 / 13.3 ms | 3.59 / 3.74 s | 1,341 |
+| 4 | 20 | 167.4 | 51.6 | 20.5 / 22.4 ms | 5.66 / 6.20 s | 1,356 |
+| 8 | 40 | 191.9 | 30.9 | 34.2 / 39.2 ms | 9.78 / 10.53 s | 1,356 |
