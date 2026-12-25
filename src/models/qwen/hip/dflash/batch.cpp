@@ -271,7 +271,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
   const auto& config = coordinator.model_->GetConfig();
   const auto& draft = coordinator.model_->GetDFlashConfig();
   const auto& weights = coordinator.model_->GetWeights();
-  std::array<std::size_t, 9> offsets{};
+  std::array<std::size_t, 17> offsets{};
   std::array<std::uint32_t, 16> counts{};
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
@@ -307,7 +307,7 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
           request.temperature > 0.0F ? draft.selector_top_k : 0;
       proposal.tokens = request.executor->ForwardBlock(
           request.anchor, request.position, request.draft_count,
-          request.temperature, request.uniforms, nullptr,
+          request.temperature, request.uniforms, request.confidences,
           request.temperature > 0.0F ? &proposal.candidate_ids : nullptr,
           request.temperature > 0.0F ? &proposal.candidate_probabilities
                                      : nullptr,
@@ -514,6 +514,13 @@ QwenDFlashGpuExecutor::ForwardBlockBatch(
                              scratch.tokens + offsets[index] + 1U,
                              counts[index] * sizeof(tokenization::TokenId),
                              hipMemcpyDeviceToHost, stream));
+    if (request.confidences != nullptr) {
+      request.confidences->resize(counts[index]);
+      HIP_CHECK(hipMemcpyAsync(request.confidences->data(),
+                               scratch.confidences + offsets[index] - index,
+                               counts[index] * sizeof(float),
+                               hipMemcpyDeviceToHost, stream));
+    }
     if (request.temperature > 0.0F) {
       proposal.candidates_per_token = draft.selector_top_k;
       const auto count = counts[index] * draft.selector_top_k;

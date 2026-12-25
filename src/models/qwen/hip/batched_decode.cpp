@@ -98,6 +98,15 @@ constexpr int kVerifyRoleBase = 32;
                                  : ((decode_mask >> role) & 1U) != 0;
 }
 
+// Verification wider than eight rows: the shared kernel reads the weights once
+// per 32 rows, the exact one once per eight.
+[[nodiscard]] bool UseWideProjection(core::GgmlType type, std::size_t rows,
+                                     int role) {
+  constexpr std::size_t kMinRows = 9;
+  return role >= kVerifyRoleBase && rows >= kMinRows &&
+         detail::IsNativeWmmaQuant(type);
+}
+
 void LaunchProjection(const models::QwenTensorRef& weight, const float* input,
                       float* output, std::size_t batch_size,
                       std::size_t output_size, std::size_t input_size,
@@ -126,6 +135,12 @@ void LaunchProjection(const models::QwenTensorRef& weight, const float* input,
           scratch.decode.preq_q81.size_bytes(), stream)) {
     return;
   }
+  if (UseWideProjection(weight.type, batch_size, role) &&
+      core::compute::gemm::GemvDecode(
+          weight.data, static_cast<int>(weight.type), input, output, batch_size,
+          output_size, input_size, nullptr, 0,
+          stream) == core::quant::Status::kOk)
+    return;
   if (SupportsExactSharedProjection(weight.type)) {
     LaunchBatchedQuantGEMMFp32(weight.type, weight.data, input, output,
                                batch_size, output_size, input_size, stream);
@@ -167,7 +182,8 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
     const std::size_t packed_elements = 2 * batch_size * intermediate_size;
     if (gate.available_bytes >= 2 * matrix_bytes &&
         static_cast<const std::byte*>(gate.data) + matrix_bytes == up.data) {
-      if (TryLaunchPackedQuantSwiGLUFp32(
+      if (!UseWideProjection(gate.type, batch_size, role) &&
+          TryLaunchPackedQuantSwiGLUFp32(
               gate.type, gate.data, scratch.decode.normed.data(),
               scratch.ffn.activation.data(), batch_size, intermediate_size,
               hidden_size, stream))

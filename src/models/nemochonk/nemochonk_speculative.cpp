@@ -4,11 +4,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include "src/core/hip/device_error.hpp"
 #include <stdexcept>
 #include <string>
 #include <utility>
 
+#include "src/core/hip/device_error.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include "src/models/nemochonk/text/nemochonk_tokenizer.hpp"
 
 namespace mbufo::models::nemochonk {
@@ -440,35 +441,6 @@ std::vector<tokenization::TokenId> LookupDrafts(
 /// Chance that a context lookup's next token is accepted.
 constexpr float kLookupAccept = 0.95F;
 
-/// How many of each session's drafts to verify. reach[i][d]: the chance that
-/// drafts 0..d of session i are all accepted (never rising with d); `fixed`
-/// further drafts are verified in any case.
-std::vector<std::size_t> PlanDrafts(
-    const std::vector<std::vector<float>>& reach, std::size_t fixed) {
-  std::vector<std::pair<float, std::size_t>> order;
-  for (std::size_t i = 0; i < reach.size(); ++i)
-    for (const float p : reach[i])
-      order.emplace_back(p, i);
-  std::ranges::stable_sort(order, std::ranges::greater{},
-                           &std::pair<float, std::size_t>::first);
-  const std::size_t base = reach.size() + fixed;
-  float tokens = static_cast<float>(base);
-  float best = tokens / Engine::JointVerifyMs(base);
-  std::size_t count = 0;
-  for (std::size_t n = 1; n <= order.size(); ++n) {
-    tokens += order[n - 1].first;
-    const float rate = tokens / Engine::JointVerifyMs(base + n);
-    if (rate > best) {
-      best = rate;
-      count = n;
-    }
-  }
-  std::vector<std::size_t> keep(reach.size(), 0);
-  for (std::size_t n = 0; n < count; ++n)
-    ++keep[order[n].second];
-  return keep;
-}
-
 }  // namespace
 
 int NemoChonkMtpDraftBackend::Begin(
@@ -685,7 +657,8 @@ std::vector<speculative::DraftProposal> NemoChonkMtpDraftBackend::ProposeBatch(
              draft.reach < (lane.top ? sampled_gate : Engine::kJointDraftFloor);
     });
   }
-  const auto keep = PlanDrafts(reach, fixed);
+  const auto keep = speculative::PlanDrafts(reach, fixed, Engine::kMaxBatchRows,
+                                            &Engine::JointVerifyMs);
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (reach[i].empty())
       continue;

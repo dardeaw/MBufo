@@ -6,23 +6,24 @@
 // launcher first (single block for Forward, one block per session for
 // DecodeBatch) and falls back to the legacy cores on refusal, so F16
 // semantics never change. Sync is incremental on append-only growth.
-#include <cstdlib>
-#include "src/core/compute/attention/flash_sink.hpp"
-#include "src/core/compute/attention/flash_wmma_gqa.hpp"
-#include "src/core/compute/gemm/predequant.hpp"
 #include "src/models/glimmer/engine.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "src/core/compute/attention/attention_dispatcher.hpp"
 #include "src/core/compute/attention/blocked_kv.hpp"
 #include "src/core/compute/attention/blocked_splitk.hpp"
+#include "src/core/compute/attention/flash_sink.hpp"
+#include "src/core/compute/attention/flash_wmma_gqa.hpp"
 #include "src/core/compute/attention/mixed_batch_attn.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/compute/gemm/predequant.hpp"
 #include "src/core/speculative/draft_backend.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/kernels/kernels.hpp"
 
@@ -2306,36 +2307,6 @@ constexpr float VerifyMs(std::size_t rows) {
   return rows <= 1 ? 77.0F : rows <= 4 ? 83.0F : rows <= 16 ? 96.0F : 143.0F;
 }
 
-/// How many of each lane's drafts to verify: those most likely to be accepted,
-/// as many as give the most expected tokens per second. reach[i][d] is the
-/// chance that drafts 0..d of lane i are all accepted (never rising with d).
-std::vector<std::uint32_t> PlanDrafts(
-    std::span<const std::span<const float>> reach) {
-  std::vector<std::pair<float, std::size_t>> order;
-  for (std::size_t i = 0; i < reach.size(); ++i)
-    for (const float p : reach[i])
-      order.emplace_back(p, i);
-  std::ranges::stable_sort(order, std::ranges::greater{},
-                           &std::pair<float, std::size_t>::first);
-  const std::size_t lanes = reach.size();
-  order.resize(std::min<std::size_t>(order.size(), kMaxVerify - lanes));
-  float tokens = static_cast<float>(lanes);
-  float best = tokens / VerifyMs(lanes);
-  std::size_t count = 0;
-  for (std::size_t n = 1; n <= order.size(); ++n) {
-    tokens += order[n - 1].first;
-    const float rate = tokens / VerifyMs(lanes + n);
-    if (rate > best) {
-      best = rate;
-      count = n;
-    }
-  }
-  std::vector<std::uint32_t> keep(lanes, 0);
-  for (std::size_t n = 0; n < count; ++n)
-    ++keep[order[n].second];
-  return keep;
-}
-
 }  // namespace
 
 bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const std::int32_t> committed,
@@ -2798,17 +2769,17 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
                          .max_tokens = std::min(ln.limit, width)});
   if (!GlimmerDflashDraftBackend::ProposePending(proposals))
     return fail("glimmer draft failed");
-  std::vector<std::span<const float>> reach(count);
+  std::vector<std::vector<float>> reach(count);
   for (std::uint32_t i = 0; i < count; ++i)
-    reach[i] = proposals[i].reach;
-  const auto keep = PlanDrafts(reach);
+    reach[i] = std::move(proposals[i].reach);
+  const auto keep = speculative::PlanDrafts(reach, 0, kMaxVerify, &VerifyMs);
   std::vector<SyncedLedger::Surgery> surgeries;
   surgeries.reserve(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     auto& it = items[i];
     auto& ln = lanes[i];
     surgeries.emplace_back(it.session->impl_->synced_);
-    ln.k = keep[i];
+    ln.k = static_cast<std::uint32_t>(keep[i]);
     ln.dflash->KeepProposed(ln.k);
     ln.drafts = std::move(proposals[i].tokens);
     ln.vtoks.reserve(ln.k + 1);

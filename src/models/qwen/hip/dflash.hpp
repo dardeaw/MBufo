@@ -51,6 +51,8 @@ struct QwenDFlashBlockRequest {
   std::span<const float> uniforms;
   DFlashTrace trace;
   const sampling::SamplerState* sampler{nullptr};
+  /// Out, greedy joint blocks: each draft's probability among its candidates.
+  std::vector<float>* confidences{nullptr};
 };
 
 class QwenDFlashGpuSnapshot final {
@@ -381,6 +383,8 @@ private:
       std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
       std::uint64_t* rng_state,
       const sampling::SamplerState* sampler = nullptr);
+  /// Verifies only the first `count` drafts of a pending proposal.
+  void KeepDrafts(speculative::DraftProposal& proposal, std::size_t count);
   [[nodiscard]] std::optional<speculative::DraftProposal> TryLookup(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
       std::uint32_t limit, bool sampled);

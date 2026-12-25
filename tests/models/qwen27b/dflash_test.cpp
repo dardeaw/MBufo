@@ -21,6 +21,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
@@ -45,9 +46,8 @@ void TestLengthController() {
          "fixed blocks obey only the configured and remaining budgets");
   Expect(fixed.Choose(7, 131072) == 7,
          "context cost does not change the fixed comparison policy");
-  for (const auto users : {2U, 3U, 4U, 5U, 6U, 7U, 8U})
-    Expect(fixed.Choose(3, 131072, users) == 3,
-           "batched verification cannot change a fixed block");
+  Expect(fixed.JointWidth(7, 3) == 7 && fixed.JointWidth(2, 3) == 2,
+         "joint drafting cannot change a fixed block");
   for (const bool q8_target : {false, true}) {
     DFlashLengthController adaptive(DFlashDraftPolicy::kAdaptive, 7, q8_target);
     for (int round = 0; round < 32; ++round)
@@ -59,13 +59,11 @@ void TestLengthController() {
     }
     Expect(adaptive.Choose(7) == 7,
            "censored full acceptance probes upward instead of getting stuck");
-    for (const auto position : {2048U, 32768U, 65536U, 131072U, 262144U}) {
+    for (const auto position : {2048U, 32768U, 65536U, 131072U, 262144U})
       Expect(adaptive.Choose(7, position) == 7,
              "sustained full acceptance probes the wider profitable block");
-      for (const auto users : {2U, 3U, 4U, 5U, 6U, 7U, 8U})
-        Expect(adaptive.Choose(7, position, users) == 7,
-               "batched full acceptance retains the full block at every depth");
-    }
+    Expect(adaptive.JointWidth(7, 3) == 3 && adaptive.JointWidth(2, 3) == 2,
+           "joint blocks obey the shared width and the budget");
     const auto saved = adaptive.State();
     const auto saved_full_width = adaptive.LastFullWidth();
     adaptive.Reset();
@@ -95,12 +93,6 @@ void TestLengthController() {
   }
   DFlashLengthController shallow(DFlashDraftPolicy::kAdaptive, 7);
   const auto learned = shallow.State();
-  Expect(
-      shallow.Choose(7, 2048) > 3 && shallow.Choose(7, 2048, 2) == 3 &&
-          shallow.Choose(7, 2048, 3) == 3 && shallow.Choose(7, 2048, 4) == 3 &&
-          shallow.Choose(7, 2048, 5) == 1 && shallow.Choose(7, 2048, 6) == 1 &&
-          shallow.Choose(7, 2048, 7) == 1 && shallow.Choose(7, 2048, 8) == 1,
-      "batched costs avoid the projection cliffs above eight/sixteen rows");
   Expect(shallow.Choose(7, 32768) < shallow.Choose(7, 2048),
          "long-context attention cost reduces speculative overwork");
   for (const auto position : {0U, 2048U, 32768U, 65536U, 131072U}) {
@@ -110,11 +102,6 @@ void TestLengthController() {
       const auto expected = shallow.Choose(budget, position);
       Expect(replay.Choose(budget, position) == expected && expected <= budget,
              "restored history and position reproduce bounded decisions");
-      for (const auto users : {2U, 3U, 4U, 5U, 6U, 7U, 8U})
-        Expect(replay.Choose(budget, position, users) ==
-                       shallow.Choose(budget, position, users) &&
-                   replay.Choose(budget, position, users) <= budget,
-               "batched decisions preserve restored history and budgets");
       Expect(shallow.State() == learned,
              "cost evaluation does not mutate acceptance history");
     }
@@ -122,103 +109,16 @@ void TestLengthController() {
   DFlashLengthController q8(DFlashDraftPolicy::kAdaptive, 7, true);
   Expect(q8.Choose(7, 131072) == q8.Choose(7, 2048),
          "Q4 context calibration leaves the Q8 policy unchanged");
-  for (const auto users : {2U, 6U, 8U})
-    Expect(q8.Choose(7, 131072, users) == q8.Choose(7, 131072),
-           "C4 Q8 calibration leaves other Q8 cohorts unchanged");
-  Expect(q8.Choose(7, 2048, 4) == 3 &&
-             q8.Choose(7, 131072, 4) < q8.Choose(7, 2048, 4),
-         "Q8 C4 accounts for separate verification launches and attention");
-  for (const auto position : {0U, 32768U, 131072U}) {
-    DFlashLengthController replay(DFlashDraftPolicy::kAdaptive, 7, true);
-    replay.Restore(q8.State());
-    for (const auto budget : {0U, 1U, 3U, 7U})
-      Expect(replay.Choose(budget, position, 4) ==
-                     q8.Choose(budget, position, 4) &&
-                 replay.Choose(budget, position, 4) <= budget,
-             "Q8 C4 replay preserves history and remaining budgets");
-  }
-  for (const std::size_t users : {2U, 3U, 4U, 5U, 6U, 7U, 8U}) {
-    std::array<DFlashLengthController, 8> cohort{q8, q8, q8, q8,
-                                                 q8, q8, q8, q8};
-    std::array<const DFlashLengthController*, 8> controllers{};
-    for (std::size_t index = 0; index < users; ++index)
-      controllers[index] = &cohort[index];
-    std::array<std::uint32_t, 8> budgets{7, 7, 7, 7, 7, 7, 7, 7};
-    const std::array<std::uint32_t, 8> positions{2048, 2048, 2048, 2048,
-                                                 2048, 2048, 2048, 2048};
-    const auto choose_cohort = [&] {
-      return DFlashLengthController::ChooseGreedyBatch(
-          std::span(controllers).first(users), std::span(budgets).first(users),
-          std::span(positions).first(users));
-    };
-    const auto initial = choose_cohort();
-    Expect(initial == (users == 2                 ? 7U
-                       : users == 5 || users == 6 ? 1U
-                                                  : 3U),
-           "Q8 cohort chooses an efficient target tile");
-    // Start the probe check below saturation, including C2 where a fresh
-    // history already makes a full block profitable.
-    if (users == 2)
-      for (auto& controller : cohort)
-        controller.Restore(1.0F);
-    const auto probe_width = users <= 4 ? 3U : 1U;
-    Expect(choose_cohort() != 7, "probe fixture starts with a short block");
-    cohort[0].Observe(probe_width, probe_width);
-    Expect(choose_cohort() != 7, "one full block cannot force a cohort probe");
-    for (std::size_t index = 1; index < users; ++index)
-      cohort[index].Observe(probe_width, probe_width);
-    const auto saved_mean = cohort[0].State();
-    const auto saved_width = cohort[0].LastFullWidth();
-    cohort[0].Reset();
-    cohort[0].Restore(saved_mean, saved_width);
-    Expect(choose_cohort() == 7,
-           "restoration retains the shared full-block probe");
-    budgets[1] = 2;
-    Expect(choose_cohort() == 2, "a shared block obeys every remaining budget");
-    budgets[1] = 0;
-    Expect(!choose_cohort(), "an exhausted row falls back to private choices");
-    budgets[1] = 7;
-    DFlashLengthController q8_fixed(DFlashDraftPolicy::kFixed, 7, true);
-    controllers[1] = &q8_fixed;
-    Expect(!choose_cohort(), "a fixed request keeps its own requested width");
-    controllers[1] = &shallow;
-    Expect(!choose_cohort(), "Q4 does not use the Q8 cost model");
-    controllers[1] = &cohort[1];
-    cohort[0].Observe(0, 7);
-    Expect(choose_cohort() != 7,
-           "a rejected probe resumes cost-based selection");
-    for (auto& controller : cohort)
-      controller.Reset();
-    Expect(choose_cohort() == initial,
-           "new requests cannot inherit a cohort probe");
-    if (users % 2 != 0) {
-      cohort[0].Observe(3, 3);
-      Expect(choose_cohort() != 7,
-             "one fully accepted history cannot carry neutral peers");
-      cohort[1].Observe(3, 3);
-      Expect(choose_cohort() != 7,
-             "isolated short successes do not justify a growing-cohort probe");
-      cohort[0].Observe(3, 3);
-      cohort[1].Observe(3, 3);
-      Expect(choose_cohort() == 7,
-             "growing cohorts retain an established full-acceptance probe");
-      cohort[2].Observe(0, 7);
-      Expect(choose_cohort() != 7,
-             "a rejecting peer prevents the growing-cohort probe");
-      for (auto& controller : cohort)
-        controller.Reset();
-    }
-    if (users >= 5) {
-      for (auto& controller : cohort)
-        controller.Observe(0, 3);
-      Expect(choose_cohort() == 1,
-             "wide Q8 cohorts avoid overwork when acceptance falls");
-      for (auto& controller : cohort)
-        controller.Observe(1, 1);
-      Expect(choose_cohort() == 7,
-             "wide Q8 cohorts can probe from a fully accepted short tile");
-    }
-  }
+  // Joint verification takes the likeliest drafts that pay for their rows.
+  const auto cost = [](std::size_t rows) { return rows <= 4 ? 10.0F : 20.0F; };
+  const std::vector<std::vector<float>> reach{{0.9F, 0.8F, 0.1F}, {0.3F}};
+  using Kept = std::vector<std::size_t>;
+  Expect(mbufo::speculative::PlanDrafts(reach, 0, 32, cost) == Kept{2, 0},
+         "a plan stays inside a cheap tile");
+  Expect(mbufo::speculative::PlanDrafts(reach, 0, 3, cost) == Kept{1, 0},
+         "a plan obeys the row limit");
+  Expect(mbufo::speculative::PlanDrafts(reach, 2, 4, cost) == Kept{0, 0},
+         "fixed drafts use the rows first");
 
   // Enumerate every outcome of a censored geometric run. At the true mean,
   // expected feedback must have zero drift regardless of the chosen width.

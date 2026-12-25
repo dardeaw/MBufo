@@ -15,9 +15,10 @@
 #include <vector>
 
 #include "src/core/sampling.hpp"
+#include "src/core/speculative/draft_plan.hpp"
+#include "src/core/speculative/draft_registry.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
-#include "src/core/speculative/draft_registry.hpp"
 
 namespace mbufo::hip {
 namespace {
@@ -315,6 +316,16 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeForRequest(
                      request.temperature, request.rng_state, request.sampler);
 }
 
+namespace {
+
+/// Chance that a context lookup's next token is accepted.
+constexpr float kLookupAccept = 0.95F;
+/// A sampled session drafts on in a joint verification while the chance that
+/// its drafts are all accepted is at least this.
+constexpr float kSampledGate = 0.5F;
+
+}  // namespace
+
 std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
     std::span<const speculative::DraftProposalRequest> requests) {
   if (requests.size() < 2 || requests.size() > 16)
@@ -363,53 +374,42 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
   std::vector<speculative::DraftProposal> proposals(requests.size());
   std::array<
       std::array<float, speculative::DFlashLengthController::kMaxDraftTokens>,
-      8>
+      16>
       uniforms{};
   std::vector<QwenDFlashBlockRequest> blocks;
   std::vector<std::size_t> indices;
   blocks.reserve(requests.size());
   indices.reserve(requests.size());
-  // Sampled and mixed cohorts retain private block choices and RNG replay.
-  const auto greedy_batch_size =
-      std::ranges::all_of(
-          requests,
-          [](const auto& request) { return request.temperature == 0.0F; })
-          ? requests.size()
-          : 1U;
-  std::array<const speculative::DFlashLengthController*, 8> controllers{};
-  std::array<std::uint32_t, 8> budgets{}, positions{};
-  for (std::size_t index = 0; index < requests.size(); ++index) {
-    const auto& request = requests[index];
-    const auto& backend = *backends[index];
-    const auto budget =
-        request.position < backend.config_.max_context
-            ? backend.config_.max_context - request.position - 1U
-            : 0U;
-    controllers[index] = &backend.controller_;
-    budgets[index] = std::min(request.max_tokens, budget);
-    positions[index] = request.position;
-  }
-  const auto shared_count =
-      greedy_batch_size > 1
-          ? speculative::DFlashLengthController::ChooseGreedyBatch(
-                std::span(controllers).first(requests.size()),
-                std::span(budgets).first(requests.size()),
-                std::span(positions).first(requests.size()))
-          : std::nullopt;
+  // Drafting costs by the row: the sessions share 32 rows. A sampled session
+  // keeps its private block choice.
+  const auto shared_width = std::max<std::uint32_t>(
+      2, 32U / static_cast<std::uint32_t>(requests.size()) - 1U);
+  std::vector<std::vector<float>> reach(requests.size());
+  std::vector<std::vector<float>> confidences(requests.size());
+  std::size_t fixed = 0;
+  float positions = 0.0F;
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     auto& backend = *backends[index];
     proposals[index].start_pos = request.position;
+    positions += static_cast<float>(request.position);
+    const auto budget =
+        request.position < backend.config_.max_context
+            ? std::min(request.max_tokens,
+                       backend.config_.max_context - request.position - 1U)
+            : 0U;
     const auto count =
-        shared_count ? *shared_count
-                     : backend.controller_.Choose(
-                           budgets[index], request.position, greedy_batch_size);
+        request.temperature > 0.0F
+            ? backend.controller_.Choose(budget, request.position)
+            : backend.controller_.JointWidth(budget, shared_width);
     if (count == 0)
       continue;
-    if (auto copied =
-            backend.TryLookup(request.tokens, request.position, budgets[index],
-                              request.temperature > 0.0F)) {
+    if (auto copied = backend.TryLookup(request.tokens, request.position,
+                                        budget, request.temperature > 0.0F)) {
       proposals[index] = std::move(*copied);
+      float p = 1.0F;
+      for (std::size_t row = 0; row < proposals[index].tokens.size(); ++row)
+        reach[index].push_back(p *= kLookupAccept);
       continue;
     }
     backend.proposed_tokens_.clear();
@@ -419,26 +419,71 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
             static_cast<float>(sampling::Uniform(request.rng_state));
     }
     indices.push_back(index);
-    blocks.push_back({backend.executor_.get(),
-                      request.tokens.back(),
-                      request.position,
-                      count,
-                      request.temperature,
-                      std::span(uniforms[index]).first(count),
-                      {},
-                      request.sampler});
+    blocks.push_back(
+        {backend.executor_.get(),
+         request.tokens.back(),
+         request.position,
+         count,
+         request.temperature,
+         std::span(uniforms[index]).first(count),
+         {},
+         request.sampler,
+         request.temperature > 0.0F ? nullptr : &confidences[index]});
   }
-  if (blocks.empty())
-    return proposals;
-  auto generated = QwenDFlashGpuExecutor::ForwardBlockBatch(blocks);
+  std::vector<speculative::DraftProposal> generated;
+  if (!blocks.empty())
+    generated = QwenDFlashGpuExecutor::ForwardBlockBatch(blocks);
   for (std::size_t block = 0; block < generated.size(); ++block) {
     const auto index = indices[block];
     auto& backend = *backends[index];
     backend.proposed_tokens_ = generated[block].tokens;
     backend.proposal_active_ = !backend.proposed_tokens_.empty();
     proposals[index] = std::move(generated[block]);
+    auto& proposal = proposals[index];
+    float p = 1.0F;
+    for (const float confidence : confidences[index])
+      reach[index].push_back(p *= confidence);
+    if (requests[index].temperature == 0.0F)
+      continue;
+    // A drawn token must not decide whether it is verified: only its row's
+    // distribution, with the tokens before it, does.
+    const auto width = proposal.candidates_per_token;
+    std::size_t kept = 0;
+    for (; kept < proposal.tokens.size(); ++kept) {
+      const auto row = std::span(proposal.candidate_probabilities)
+                           .subspan(kept * width, width);
+      p *= *std::ranges::max_element(row);
+      if (p < kSampledGate)
+        break;
+    }
+    backend.KeepDrafts(proposal, kept);
+    fixed += kept;
+  }
+  // The most likely drafts, as many as pay for their verification.
+  const bool q8_target = backends[0]->controller_.Q8Target();
+  const float context = positions / static_cast<float>(requests.size());
+  const auto keep =
+      speculative::PlanDrafts(reach, fixed, 64, [&](std::size_t rows) {
+        return speculative::DFlashLengthController::VerifyMs(rows, q8_target,
+                                                             context);
+      });
+  for (std::size_t index = 0; index < requests.size(); ++index) {
+    auto& backend = *backends[index];
+    if (!reach[index].empty() && backend.controller_.Adaptive())
+      backend.KeepDrafts(proposals[index], keep[index]);
   }
   return proposals;
+}
+
+void QwenDFlashGpuDraftBackend::KeepDrafts(speculative::DraftProposal& proposal,
+                                           std::size_t count) {
+  const auto candidates = count * proposal.candidates_per_token;
+  proposal.tokens.resize(count);
+  proposal.candidate_ids.resize(candidates);
+  proposal.candidate_probabilities.resize(candidates);
+  proposed_tokens_.resize(count);
+  proposal_active_ = count != 0;
+  lookup_proposal_ &= proposal_active_;
 }
 
 std::optional<speculative::DraftProposal> QwenDFlashGpuDraftBackend::TryLookup(
