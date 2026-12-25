@@ -222,12 +222,10 @@ Key 與 Value 以分塊 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 | `k4v8` | 選用 | 832 B | 2.62 GB | 0.0147 | 92.6% | 4-bit Key、8-bit Value。 |
 | `q4`（K4V4） | 選用 | 576 B | 1.81 GB | 0.0223 | 91.8% | Key 與 Value 皆為 4-bit。 |
 
-KL 與首選 token 相同率以 Flash-Next ROCmFP4 量測：沿用 `f16` 那次的 token 逐步解碼，共 961 步（英文文件、C++ 程式碼、中文文件，提示約 4K token）；`f16` 重跑兩次完全相同。KL 越低越好。`k8v4` 與 `k4v8` 容量相同、結果接近，先後會隨文本與統計方式改變。
 
 位元組數為 Flash-Next 在 256K 上下文下的數值；其他架構不同（如 Qwen4-35B-A3B 僅 40 層中的 10 層保留 KV）。
 
-- **各模型支援的模式**：Flash-Next、Qwen4-35B-A3B 與 Gemma 4 支援全部模式。Inkling-2-Mini 支援 `f16`、`q8`、`k8v4`；其 Key 不低於 8-bit，所以 `k4v8` 會以 `q8` 執行、`q4` 會以 `k8v4` 執行。Qwen 27B、Muse Glimmer 與其他 GGUF 模型收到 4-bit 設定時以 `q8` 執行。Laguna 與 DeepSeek V4 僅 `f16`。以 `--kv-quant` 或逐模型 `kv_cache_quant` 選擇。詳見 [docs/KV-V4.md](docs/KV-V4.md)。
-- **K4 旋轉**（`MBUFO_KV_Q4_ROT=adaptive|1`，實驗性）：量化前對 4-bit Key 區塊做 Hadamard 旋轉（adaptive：僅峰值／RMS > 3.5）。實測品質影響很小（8 個 greedy 128-token 提示，與 F16 的平均共同前綴：adaptive 197／全旋轉 194／純 K4 200 字元），scalar 路徑 prefill 與純 K4 持平（-3..+3%）；in-place WMMA 反旋轉使 prefill 慢 20–28%。
+- **模型支援**：以 `--kv-quant`（或個別模型的 `kv_cache_quant`）選擇模式；不支援 4-bit 的模型會自動回退到 `q8` 或 `f16`。詳見 [docs/KV-V4.md](docs/KV-V4.md)。
 - **NPU**（`MBUFO_NPU_KV_CACHE_FORMAT`）：共用同一 blocked 佈局（預設 `f32`；可選 `q8`／`k8v4`／`q4` 並開啟旋轉）。前綴快照（`.mnps`）在所有 NPU LLM/VLM 皆可壓縮；Krackan 實測 `q4_rot` 體積縮減 5.36×、載入耗時降 28% 且輸出不變。詳見 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
 
 ### 權重與注意力運算
