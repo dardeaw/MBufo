@@ -14,6 +14,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -1342,22 +1343,6 @@ private:
                                      std::vector<float>* gate_out,
                                      bool fast_host, double* npu_ms,
                                      std::string* error) {
-    if (!cfg_.cache_weights) {
-      std::vector<float> up;
-      if (!LinearNpu(gate_w, x, M, F, K, gate_out, npu_ms, error) ||
-          !LinearNpu(up_w, x, M, F, K, &up, npu_ms, error)) {
-        return false;
-      }
-      if (fast_host) {
-        PoolFor(M * F, [&](std::size_t i0, std::size_t i1) {
-          qwen3_detail::SiluMulAvx512(gate_out->data() + i0, up.data() + i0, i1 - i0);
-        }, 16384);
-      } else {
-        for (std::size_t i = 0; i < M * F; ++i)
-          (*gate_out)[i] = qwen3_detail::SiluLocal((*gate_out)[i]) * up[i];
-      }
-      return true;
-    }
     const double tl0 = qwen3_detail::NowMs();
     struct LinTimer {
       double t0;
@@ -1375,23 +1360,15 @@ private:
       return true;
     }
     const std::size_t Nsum = 2u * F;
-    const std::string key = gate_w + "+fused2";
-    auto it = wcache_.find(key);
-    if (it == wcache_.end()) {
-      std::vector<float> all(Nsum * K), w;
-      if (!reader_.ReadF32(gate_w, F * K, &w, error)) return false;
-      std::copy(w.begin(), w.end(), all.begin());
-      if (!reader_.ReadF32(up_w, F * K, &w, error)) return false;
-      std::copy(w.begin(), w.end(), all.begin() + F * K);
-      auto m = std::make_unique<QuantWeightMatrix>();
-      const auto padded = PadNK(all.data(), Nsum, K);
-      if (!PackNK(padded.data(), Up256(Nsum), Up256(K), ModeFor(gate_w), true,
-                  m.get(), error))
-        return false;
-      it = wcache_.emplace(key, std::move(m)).first;
-    }
+    const std::array<std::string, 2> names{gate_w, up_w};
+    const std::array<std::size_t, 2> rows{F, F};
+    QuantWeightMatrix local;
+    const QuantWeightMatrix* qm =
+        PackedRows(gate_w + "+fused2", names, rows, K, false, &local, error);
+    if (qm == nullptr)
+      return false;
     std::vector<float> y(M * Nsum);
-    if (!GemmPadded(x.data(), M, *it->second, Nsum, K, y.data(), npu_ms, error))
+    if (!GemmPadded(x.data(), M, *qm, Nsum, K, y.data(), npu_ms, error))
       return false;
     gate_out->resize(M * F);
     PoolFor(
@@ -1422,12 +1399,6 @@ private:
                                  std::size_t K,
                                  const std::vector<std::vector<float>*>& outs,
                                  double* npu_ms, std::string* error) {
-    if (!cfg_.cache_weights) {
-      for (std::size_t i = 0; i < names.size(); ++i)
-        if (!LinearNpu(names[i], x, M, Ns[i], K, outs[i], npu_ms, error))
-          return false;
-      return true;
-    }
     const double tl0 = qwen3_detail::NowMs();
     struct LinTimer {
       double t0;
@@ -1445,26 +1416,14 @@ private:
     std::size_t Nsum = 0;
     for (auto n : Ns)
       Nsum += n;
-    const std::string key = names[0] + "+fused" + std::to_string(names.size());
-    auto it = wcache_.find(key);
-    if (it == wcache_.end()) {
-      std::vector<float> all(Nsum * K), w;
-      std::size_t row = 0;
-      for (std::size_t i = 0; i < names.size(); ++i) {
-        if (!reader_.ReadF32(names[i], Ns[i] * K, &w, error))
-          return false;
-        std::copy(w.begin(), w.end(), all.begin() + row * K);
-        row += Ns[i];
-      }
-      auto m = std::make_unique<QuantWeightMatrix>();
-      const auto padded = PadNK(all.data(), Nsum, K);
-      if (!PackNK(padded.data(), Up256(Nsum), Up256(K), ModeFor(names[0]), true,
-                  m.get(), error))
-        return false;
-      it = wcache_.emplace(key, std::move(m)).first;
-    }
+    QuantWeightMatrix local;
+    const QuantWeightMatrix* qm =
+        PackedRows(names[0] + "+fused" + std::to_string(names.size()), names,
+                   Ns, K, false, &local, error);
+    if (qm == nullptr)
+      return false;
     std::vector<float> y(M * Nsum);
-    if (!GemmPadded(x.data(), M, *it->second, Nsum, K, y.data(), npu_ms, error))
+    if (!GemmPadded(x.data(), M, *qm, Nsum, K, y.data(), npu_ms, error))
       return false;
     std::vector<std::size_t> cols(names.size());
     std::size_t col = 0;
@@ -1506,32 +1465,11 @@ private:
                         error);
     }
     QuantWeightMatrix local;
-    const QuantWeightMatrix* qm = &local;
-    if (cfg_.cache_weights) {
-      auto it = wcache_.find(weight_name);
-      if (it == wcache_.end()) {
-        std::vector<float> w;
-        auto m = std::make_unique<QuantWeightMatrix>();
-        if (!reader_.ReadF32(weight_name, N * K, &w, error))
-          return false;
-        const auto padded = PadNK(w.data(), N, K);
-        if (!PackNK(padded.data(), Up256(N), Up256(K), ModeFor(weight_name),
-                    true, m.get(), error,
-                    std::getenv("NPU_DEC_FORCE1024") != nullptr))
-          return false;
-        it = wcache_.emplace(weight_name, std::move(m)).first;
-      }
-      qm = it->second.get();
-    } else {
-      std::vector<float> w;
-      if (!reader_.ReadF32(weight_name, N * K, &w, error))
-        return false;
-      const auto padded = PadNK(w.data(), N, K);
-      if (!PackNK(padded.data(), Up256(N), Up256(K), ModeFor(weight_name),
-                  false, &local, error)) {
-        return false;
-      }
-    }
+    const QuantWeightMatrix* qm =
+        PackedRows(weight_name, std::span(&weight_name, 1), std::span(&N, 1), K,
+                   std::getenv("NPU_DEC_FORCE1024") != nullptr, &local, error);
+    if (qm == nullptr)
+      return false;
     y->resize(M * N);
     return GemmPadded(x.data(), M, *qm, N, K, y->data(), npu_ms, error);
   }
@@ -2737,6 +2675,54 @@ private:
   bool PackNK(A&&... a) {
     CpuPackScope scope(host_);
     return engine_->PackMatrixNK(std::forward<A>(a)...);
+  }
+  /// The packed matrix `key`: kept in memory with `cache_weights`, else read
+  /// into `local` for this call. Both have the same block layout, so results do
+  /// not depend on how much memory is free.
+  const QuantWeightMatrix* PackedRows(const std::string& key,
+                                      std::span<const std::string> names,
+                                      std::span<const std::size_t> Ns,
+                                      std::size_t K, bool force_1024,
+                                      QuantWeightMatrix* local,
+                                      std::string* error) {
+    if (!cfg_.cache_weights)
+      return PackRows(names, Ns, K, force_1024, local, error) ? local : nullptr;
+    auto it = wcache_.find(key);
+    if (it == wcache_.end()) {
+      auto m = std::make_unique<QuantWeightMatrix>();
+      if (!PackRows(names, Ns, K, force_1024, m.get(), error))
+        return nullptr;
+      it = wcache_.emplace(key, std::move(m)).first;
+    }
+    return it->second.get();
+  }
+
+  /// Device-resident matrix of the tensors `names` (Ns[i] rows each) below each
+  /// other, zero-padded to the packer's 256 grid; kept packed on disk.
+  bool PackRows(std::span<const std::string> names,
+                std::span<const std::size_t> Ns, std::size_t K, bool force_1024,
+                QuantWeightMatrix* m, std::string* error) {
+    CpuPackScope scope(host_);
+    std::size_t rows = 0;
+    for (const std::size_t n : Ns)
+      rows += n;
+    const NpuQuantMode mode = ModeFor(names[0]);
+    const auto produce = [&](std::vector<float>* padded) {
+      std::vector<float> all(rows * K), w;
+      std::size_t row = 0;
+      for (std::size_t i = 0; i < names.size(); ++i) {
+        if (!reader_.ReadF32(names[i], Ns[i] * K, &w, error))
+          return false;
+        std::copy(w.begin(), w.end(), all.begin() + row * K);
+        row += Ns[i];
+      }
+      *padded = PadNK(all.data(), rows, K);
+      return true;
+    };
+    const auto key =
+        reader_.PackKey(names, mode == NpuQuantMode::kQ8Bfp16 ? "q8" : "q4");
+    return engine_->PackCachedNK(key, produce, Up256(rows), Up256(K), mode, m,
+                                 error, force_1024);
   }
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
   Qwen3NpuDecoderConfig cfg_;

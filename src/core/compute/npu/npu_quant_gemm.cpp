@@ -209,7 +209,7 @@ std::string LongKName(bool q8, std::size_t span) {
 
 void BuildBlockSchedule(std::size_t K, std::size_t N, NpuQuantMode mode,
                         std::vector<QuantWeightBlock>* blocks,
-                        std::size_t* total_bytes) {
+                        std::size_t* total_bytes, bool host_bytes = true) {
   blocks->clear();
   *total_bytes = 0;
   const std::size_t k1024 = (K / 1024u) * 1024u;
@@ -225,7 +225,8 @@ void BuildBlockSchedule(std::size_t K, std::size_t N, NpuQuantMode mode,
       blk.k0 = k0;
       blk.n0 = n0;
       blk.block_dim = 1024u;
-      blk.host_bytes.resize(b1024_bytes);
+      if (host_bytes)
+        blk.host_bytes.resize(b1024_bytes);
       *total_bytes += b1024_bytes;
       blocks->push_back(std::move(blk));
     }
@@ -235,7 +236,8 @@ void BuildBlockSchedule(std::size_t K, std::size_t N, NpuQuantMode mode,
         blk.k0 = k0 + ks;
         blk.n0 = n0;
         blk.block_dim = 256u;
-        blk.host_bytes.resize(b256_bytes);
+        if (host_bytes)
+          blk.host_bytes.resize(b256_bytes);
         *total_bytes += b256_bytes;
         blocks->push_back(std::move(blk));
       }
@@ -247,7 +249,8 @@ void BuildBlockSchedule(std::size_t K, std::size_t N, NpuQuantMode mode,
       blk.k0 = k0;
       blk.n0 = n0;
       blk.block_dim = 256u;
-      blk.host_bytes.resize(b256_bytes);
+      if (host_bytes)
+        blk.host_bytes.resize(b256_bytes);
       *total_bytes += b256_bytes;
       blocks->push_back(std::move(blk));
     }
@@ -818,6 +821,98 @@ bool NpuQuantGemmEngine::MaterializeBlocks(QuantWeightMatrix* out,
   return true;
 }
 
+std::vector<QuantWeightBlock*> NpuQuantGemmEngine::PlaceBlocks(
+    QuantWeightMatrix* w) const {
+  const bool q8 = w->mode == NpuQuantMode::kQ8Bfp16;
+  const bool spans = long_k_ready_[q8 ? 0 : 1];
+  std::vector<QuantWeightBlock*> placed;
+  placed.reserve(w->blocks.size());
+  for (auto& blk : w->blocks)
+    placed.push_back(&blk);
+  if (spans)  // the 1024 blocks of one N column next to each other in K
+    std::stable_sort(placed.begin(), placed.end(),
+                     [](const QuantWeightBlock* a, const QuantWeightBlock* b) {
+                       if (a->block_dim != b->block_dim)
+                         return a->block_dim > b->block_dim;
+                       return a->n0 != b->n0 ? a->n0 < b->n0 : a->k0 < b->k0;
+                     });
+  const std::size_t bytes_1024 = q8 ? kQ8Block1024Bytes : kQ4Block1024Bytes;
+  const std::size_t bytes_256 = q8 ? kQ8Block256Bytes : kQ4Block256Bytes;
+  std::size_t off = 0;
+  for (QuantWeightBlock* blk : placed) {
+    const std::size_t bytes = blk->block_dim == 1024u ? bytes_1024 : bytes_256;
+    blk->view = std::make_unique<hrx::bo>(*w->arena, bytes, off);
+    off += bytes;
+  }
+  w->k_spans.clear();
+  for (std::size_t i = 0; spans && i < placed.size();) {
+    const QuantWeightBlock& b0 = *placed[i];
+    if (b0.block_dim != 1024u)
+      break;
+    std::size_t s = 1;
+    while (s < kLongKMax && i + s < placed.size() &&
+           placed[i + s]->block_dim == 1024u && placed[i + s]->n0 == b0.n0 &&
+           placed[i + s]->k0 == b0.k0 + s * 1024u)
+      ++s;
+    w->k_spans.push_back({b0.k0, b0.n0, s,
+                          std::make_unique<hrx::bo>(*w->arena, s * bytes_1024,
+                                                    b0.view->bind_offset_)});
+    i += s;
+  }
+  return placed;
+}
+
+bool NpuQuantGemmEngine::PackCachedNK(
+    const PackedWeightKey& key,
+    const std::function<bool(std::vector<float>*)>& produce, std::size_t N,
+    std::size_t K, NpuQuantMode mode, QuantWeightMatrix* out,
+    std::string* error, bool force_1024_blocks) {
+  // The overlay keeps composite copies in the arena, a host matrix has none.
+  const bool on_disk = ready_ && !overlay_ && !CpuPackOn() &&
+                       !key.file.empty() && N != 0 && K != 0 &&
+                       N % 256u == 0u && K % 256u == 0u;
+  std::array<std::uint64_t, 7> shape{};
+  if (on_disk) {
+    QuantWeightMatrix m;
+    m.mode = mode;
+    m.K = K;
+    m.N = N;
+    ChoosePaddedDims(K, N, &m.Kp, &m.Np);
+    if (force_1024_blocks) {
+      m.Kp = RoundUp1024(K);
+      m.Np = RoundUp1024(N);
+    }
+    const std::size_t q = mode == NpuQuantMode::kQ8Bfp16 ? 0 : 1;
+    shape = {N, K, m.Np, m.Kp, q, long_k_ready_[q] ? 1u : 0u, kLongKMax};
+    BuildBlockSchedule(m.Kp, m.Np, mode, &m.blocks, &m.total_packed_bytes,
+                       /*host_bytes=*/false);
+    std::error_code ec;
+    if (std::filesystem::exists(key.file, ec)) {
+      m.arena = session_->AllocBo(m.total_packed_bytes, error, /*zero=*/false);
+      if (!m.arena)
+        return false;
+      if (ReadPackedWeight(
+              key, shape,
+              {m.arena->map<std::uint8_t*>(), m.total_packed_bytes})) {
+        PlaceBlocks(&m);
+        m.arena->flush();
+        *out = std::move(m);
+        return true;
+      }
+    }
+  }
+  std::vector<float> w;
+  if (!produce(&w))
+    return false;
+  if (!PackMatrixNK(w.data(), N, K, mode, true, out, error, force_1024_blocks))
+    return false;
+  if (on_disk && out->arena)
+    WritePackedWeight(
+        key, shape,
+        {out->arena->map<const std::uint8_t*>(), out->total_packed_bytes});
+  return true;
+}
+
 bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
                                       std::string* error) {
   if (!ready_ || session_ == nullptr) {
@@ -893,44 +988,12 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
   auto* base = w->arena->map<std::uint8_t*>();
   std::size_t off = 0;
   if (!composite_only) {
-    std::vector<QuantWeightBlock*> placed;
-    placed.reserve(w->blocks.size());
-    for (auto& blk : w->blocks)
-      placed.push_back(&blk);
-    const bool spans = long_k_ready_[w->mode == NpuQuantMode::kQ8Bfp16 ? 0 : 1];
-    if (spans)  // the 1024 blocks of one N column next to each other in K
-      std::stable_sort(
-          placed.begin(), placed.end(),
-          [](const QuantWeightBlock* a, const QuantWeightBlock* b) {
-            if (a->block_dim != b->block_dim)
-              return a->block_dim > b->block_dim;
-            return a->n0 != b->n0 ? a->n0 < b->n0 : a->k0 < b->k0;
-          });
-    for (QuantWeightBlock* blk : placed) {
-      blk->view =
-          std::make_unique<hrx::bo>(*w->arena, blk->host_bytes.size(), off);
-      off += blk->host_bytes.size();
-    }
+    const std::vector<QuantWeightBlock*> placed = PlaceBlocks(w);
     ::mbufo::quant::ParallelForTasks(placed.size(), [&](std::size_t i) {
       std::memcpy(base + placed[i]->view->bind_offset_,
                   placed[i]->host_bytes.data(), placed[i]->host_bytes.size());
     });
-    w->k_spans.clear();
-    for (std::size_t i = 0; spans && i < placed.size();) {
-      const QuantWeightBlock& b0 = *placed[i];
-      if (b0.block_dim != 1024u)
-        break;
-      std::size_t s = 1;
-      while (s < kLongKMax && i + s < placed.size() &&
-             placed[i + s]->block_dim == 1024u && placed[i + s]->n0 == b0.n0 &&
-             placed[i + s]->k0 == b0.k0 + s * 1024u)
-        ++s;
-      w->k_spans.push_back(
-          {b0.k0, b0.n0, s,
-           std::make_unique<hrx::bo>(*w->arena, s * b0.host_bytes.size(),
-                                     b0.view->bind_offset_)});
-      i += s;
-    }
+    off += total;
   }
   w->long_k.clear();
   w->long_k_s = 0;

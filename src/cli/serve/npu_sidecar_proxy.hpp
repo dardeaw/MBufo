@@ -167,6 +167,12 @@ class SidecarManager {
   // does not pay the cold-start cost. Safe to call repeatedly. Returns true
   // when the sidecar is warm.
   [[nodiscard]] bool Warmup(const std::string& id, std::string* error);
+  // Runs the NPU sidecar whose model lives in `model_dir` once (start, warm-up,
+  // stop), so its converted weights are on disk before the first real load.
+  // Skipped while another sidecar runs or memory is short. A Start() of the
+  // same id meanwhile keeps it running. Returns a line for the log, empty when
+  // no NPU sidecar uses the directory.
+  [[nodiscard]] std::string PrepareModel(const std::string& model_dir);
   [[nodiscard]] bool IsRunning(const std::string& id);
   [[nodiscard]] std::vector<Status> ListRunning();
   [[nodiscard]] Status GetStatus(const std::string& id);
@@ -181,6 +187,7 @@ class SidecarManager {
     bool warmup_skipped{false};
     double warmup_ms{0.0};
     std::string warmup_error;
+    bool preparing{false};  // PrepareModel() stops it unless someone wants it
   };
   std::mutex mu_;
   std::unordered_map<std::string, Entry> table_;

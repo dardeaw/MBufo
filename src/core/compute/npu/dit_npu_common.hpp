@@ -558,16 +558,21 @@ private:
       const bool was_miss = it == cache_.end();
       if (it == cache_.end() &&
           cache_bytes_ + N * K + N * K / 16 <= cache_budget) {
-        std::vector<float> w0;
-        if (!reader_->ReadF32(weight_name, N * K, &w0, error))
-          return false;
         auto e = std::make_unique<CacheEntry>();
         if (!bias_name.empty() && !reader_->ReadF32(bias_name, N, &e->bias, error))
           return false;
-        if (mode_ == NpuQuantMode::kQ8Bfp16 &&
-            std::getenv("NPU_DIT_FLOOR") == nullptr)
-          graph::RoundBfp16Ebs8NK(w0.data(), N, K);
-        if (!engine_->PackMatrixNK(w0.data(), N, K, mode_, true, &e->qm, error))
+        const bool q8 = mode_ == NpuQuantMode::kQ8Bfp16;
+        const bool round = q8 && std::getenv("NPU_DIT_FLOOR") == nullptr;
+        const auto produce = [&](std::vector<float>* w) {
+          if (!reader_->ReadF32(weight_name, N * K, w, error))
+            return false;
+          if (round)
+            graph::RoundBfp16Ebs8NK(w->data(), N, K);
+          return true;
+        };
+        const auto key = reader_->PackKey(std::span(&weight_name, 1),
+                                          round ? "q8r" : (q8 ? "q8" : "q4"));
+        if (!engine_->PackCachedNK(key, produce, N, K, mode_, &e->qm, error))
           return false;
         cache_bytes_ += N * K + N * K / 16;
         it = cache_.emplace(weight_name, std::move(e)).first;

@@ -37,6 +37,7 @@
 #include "src/cli/serve/http_server.hpp"
 #include "src/core/compute/npu/npu_lane.hpp"
 #include "src/core/json.hpp"
+#include "src/core/platform/os_info.hpp"
 
 namespace mbufo::server {
 namespace {
@@ -989,15 +990,15 @@ const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
        "/v1/audio/speech", 5000, SidecarLaunchSpec::Kind::kNpuTts, "", ""},
       {"flux2-klein-4b-npu", "FLUX.2-klein-4B (XDNA2 NPU, in-process)", "npu",
        "image_generation", "IMAGE", 8788, "http://127.0.0.1:8788", "/health",
-       "/v1/images/generations", 8500, SidecarLaunchSpec::Kind::kNpuImage,
+       "/v1/images/generations", 8600, SidecarLaunchSpec::Kind::kNpuImage,
        "flux2-klein-4b", "", 4, "512x512"},
       {"z-image-turbo-npu", "Z-Image-Turbo (XDNA2 NPU, in-process)", "npu",
        "image_generation", "IMAGE", 8789, "http://127.0.0.1:8789", "/health",
-       "/v1/images/generations", 16500, SidecarLaunchSpec::Kind::kNpuImage,
+       "/v1/images/generations", 10200, SidecarLaunchSpec::Kind::kNpuImage,
        "z-image-turbo", "", 5, "512x512"},
       {"moss-image-sft-npu", "MOSS-Image-SFT (XDNA2 NPU, in-process)", "npu",
        "image_generation", "IMAGE", 8790, "http://127.0.0.1:8790", "/health",
-       "/v1/images/generations", 12000, SidecarLaunchSpec::Kind::kNpuImage,
+       "/v1/images/generations", 9800, SidecarLaunchSpec::Kind::kNpuImage,
        "moss-image-sft", "", 9, "512x512"},
   };
   return kSpecs;
@@ -1214,6 +1215,57 @@ std::string SidecarLaunchDisplay(const SidecarLaunchSpec& spec) {
   return out;
 }
 
+std::string SidecarManager::PrepareModel(const std::string& model_dir) {
+  namespace fs = std::filesystem;
+  const SidecarLaunchSpec* spec = nullptr;
+  for (const auto& candidate : KnownSidecars()) {
+    std::vector<std::string> args;
+    if (candidate.backend != "npu" || !SidecarModelAvailable(candidate) ||
+        !BuildArgv(candidate, &args, nullptr))
+      continue;
+    const bool uses =
+        std::any_of(args.begin(), args.end(), [&](const std::string& arg) {
+          std::error_code ec;
+          return fs::is_directory(arg, ec) &&
+                 fs::equivalent(arg, model_dir, ec) && !ec;
+        });
+    if (uses) {
+      spec = &candidate;
+      break;
+    }
+  }
+  if (spec == nullptr)
+    return {};
+  const std::string skipped = spec->id + ": weights convert on first load (";
+  if (!ListRunning().empty())
+    return skipped + "another model is running)";
+  const auto memory = platform::QueryHostMemory();
+  if (memory.has_value() &&
+      memory->available_bytes >> 20U < spec->estimated_resident_mib + 2048U)
+    return skipped + "not enough free memory now)";
+  std::string error;
+  if (!Start(spec->id, &error, 180000, {}, /*warmup=*/false))
+    return skipped + error + ")";
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = table_.find(spec->id);
+    if (it == table_.end() || it->second.external)
+      return spec->id + ": already running";
+    it->second.preparing = true;
+  }
+  const bool warm = Warmup(spec->id, &error);
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = table_.find(spec->id);
+    if (it != table_.end() && !it->second.preparing)
+      return spec->id + ": loaded meanwhile, kept running";
+  }
+  std::string stop_error;
+  if (!Stop(spec->id, &stop_error) && error.empty())
+    error = stop_error;
+  return warm ? spec->id + ": weights converted" : skipped + error + ")";
+}
+
 SidecarManager& GlobalSidecarManager() {
   // Never destroyed: a startup warm-up thread may still use it at exit.
   static SidecarManager& mgr = *new SidecarManager;
@@ -1344,6 +1396,7 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
     auto it = table_.find(id);
     if (it != table_.end() && it->second.pid > 0 &&
         PidAlive(it->second.pid)) {
+      it->second.preparing = false;
       return true;  // idempotent: already ours
     }
     if (it != table_.end()) table_.erase(it);

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/compute/npu/npu_packed_weights.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/compute/npu/npu_safetensors_bridge.hpp"
 
@@ -94,6 +95,45 @@ class NpuShardReader {
       }
     }
     return false;
+  }
+
+  /// Disk name and identity of a matrix packed from these tensors (rows of the
+  /// second below those of the first, ...). `prep` names what else happens to
+  /// the values before packing. The copies live next to the shards, so they
+  /// disappear with the model.
+  [[nodiscard]] PackedWeightKey PackKey(std::span<const std::string> names,
+                                        std::string_view prep) const {
+    PackedWeightKey key;
+    for (const std::string& name : names) {
+      const SafetensorsIndex* shard = nullptr;
+      const SafetensorEntry* entry = nullptr;
+      if (!FindEntry(name, &shard, &entry))
+        return {};
+      std::error_code ec;
+      const std::filesystem::path path(shard->path());
+      const auto bytes = std::filesystem::file_size(path, ec);
+      const auto time = std::filesystem::last_write_time(path, ec);
+      if (ec)
+        return {};
+      key.identity += path.filename().string() + "|" + std::to_string(bytes) +
+                      "|" + std::to_string(time.time_since_epoch().count()) +
+                      "|" + name + "|" + entry->dtype + "|" +
+                      std::to_string(entry->data_begin) + "|" +
+                      std::to_string(entry->data_end) + "\n";
+      if (key.file.empty()) {
+        std::string leaf = name;
+        for (char& c : leaf)
+          if (std::string_view("/\\:*?\"<>|").find(c) != std::string_view::npos)
+            c = '_';
+        if (names.size() > 1)
+          leaf += "+" + std::to_string(names.size() - 1);
+        key.file = (path.parent_path() / ".mbufo-npu" /
+                    (leaf + "." + std::string(prep) + ".npuw"))
+                       .string();
+      }
+    }
+    key.identity += prep;
+    return key;
   }
 
   [[nodiscard]] bool ReadF32(std::string_view name, std::size_t expected_elems,

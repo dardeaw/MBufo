@@ -23,9 +23,9 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <cstdio>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "mbufo_build_version.hpp"
+#include "src/cli/serve/npu_sidecar_proxy.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
 #include "src/core/platform/fs.hpp"
@@ -169,8 +170,9 @@ std::string ReadTailLines(const fs::path& p, std::size_t max_lines = 30) {
   std::istringstream iss(raw);
   std::string line;
   while (std::getline(iss, line)) {
-    // Strip trailing CR from progress bars cleanly; keep last line segment
-    // after \r
+    // A Windows line end, then progress bars: keep the segment after the last \r.
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
     const auto cr = line.rfind('\r');
     if (cr != std::string::npos) {
       line = line.substr(cr + 1);
@@ -1173,6 +1175,13 @@ void DownloadWorkerMain(std::shared_ptr<DownloadWorkerState> state,
     logline("[done] " + rel);
   }
   logline("[complete] " + std::to_string(todo.size()) + " file(s)");
+  // The slow first conversion of an NPU model belongs to the download, not to
+  // the first load.
+  logline("[prepare] converting weights for the NPU where needed");
+  if (const std::string line =
+          GlobalSidecarManager().PrepareModel(target_dir.string());
+      !line.empty())
+    logline("[prepare] " + line);
   finish(false, 0, "");
 }
 

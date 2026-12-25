@@ -653,6 +653,7 @@ int main() {
   endif()
   target_link_libraries(mbufo_core PUBLIC mbufo_npu)
   target_sources(mbufo_core PRIVATE
+    src/core/compute/npu/npu_packed_weights.cpp
     src/core/compute/npu/npu_quant_gemm.cpp
     src/core/compute/npu/npu_thinker_decode.cpp
     src/core/compute/npu/qwen3_talker_decode.cpp

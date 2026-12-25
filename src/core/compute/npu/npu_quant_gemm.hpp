@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "src/core/compute/npu/npu_device_hrx.hpp"
+#include "src/core/compute/npu/npu_packed_weights.hpp"
 
 namespace mbufo::core::npu {
 
@@ -214,6 +216,15 @@ public:
   [[nodiscard]] bool UploadBlocks(QuantWeightMatrix* w, std::string* error);
   static void DropBlocks(QuantWeightMatrix* w) noexcept;
 
+  /// `PackMatrixNK` for a device-resident matrix, with a copy of the packed
+  /// bytes on disk: later loads read them straight into the device buffer.
+  /// `produce` delivers the N x K floats and runs only without a valid copy.
+  bool PackCachedNK(const PackedWeightKey& key,
+                    const std::function<bool(std::vector<float>*)>& produce,
+                    std::size_t N, std::size_t K, NpuQuantMode mode,
+                    QuantWeightMatrix* out, std::string* error,
+                    bool force_1024_blocks = false);
+
   /// Quantize and pack row-major `W_kn[K, N]` (`C = A[M, K] @ W_kn[K, N]`).
   /// Requires `K % 256 == 0 && N % 256 == 0`.
   /// When `make_bo_resident == true`, allocates persistent HRX BOs per block.
@@ -341,6 +352,9 @@ private:
   std::array<std::array<std::unique_ptr<hrx::bo>, kMaxK1024Slices>, 2> lk_a_;
   std::array<std::array<std::unique_ptr<hrx::bo>, kBatch1024>, 2> lk_c_;
   bool EnsureLongKBuffers(std::string* error);
+  /// Views of the blocks (and K spans) in the arena, from offset 0; returns
+  /// the blocks in memory order.
+  std::vector<QuantWeightBlock*> PlaceBlocks(QuantWeightMatrix* w) const;
   /// Allocates the stock-path A/B/C buffers for one phase on first use:
   /// A slices flagged in `need`, B stage/C slots up to `batch`. Counts
   /// only; run_phase owns the sizes. False leaves the engine usable on
