@@ -103,10 +103,8 @@ Measured capacity and timings are recorded in [card 14 Results](../../cache-rede
 The C=8 probe is a short-history row; eight long histories remain excluded.
 The draft HTTP integration, functional results, numerical checks and matched
 RAM observations are recorded in [card 19 Results](../../cache-redesign/cards/19-switch-over.md#results-flash-next-draft-integration-october-10-2026).
-That early Flash-Next branch does not establish the final all-model switch-over.
 
-
-Serving now borrows completed device append chunks with pinned native byte
+Serving borrows completed device append chunks with pinned native byte
 views and assigned, precommitted spill backing. Host tokens, private state and
 partial tails remain copies. Native row views stay fixed until their mutation
 or release guard drains every reader; RAM restore retains pins through all load

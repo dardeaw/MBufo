@@ -47,33 +47,33 @@ Routing is strictly **artifact-driven** (`gpu_hip` / `npu` / `npu_sidecar`); see
 
 ## 2. ⚡ NPU (+ CPU Heterogeneous, XDNA2)
 
-All entries below run **natively in-process** (or via MBufo's own `serve <modality>` child process — **FLM sidecars for Whisper and D3 have been removed**). Default host LM-head quantization uses shared `HostLmHead` (`npu_host_lm_head.hpp`, AVX-512 VNNI); `MBUFO_NPU_Q4_HEAD=1` enables `G=64` Q4 VNNI for Qwen3.5.
+All entries below run **natively in-process** (or via MBufo's own `serve <modality>` child process). Default host LM-head quantization uses shared `HostLmHead` (`npu_host_lm_head.hpp`, AVX-512 VNNI); `MBUFO_NPU_Q4_HEAD=1` enables `G=64` Q4 VNNI for Qwen3.5.
 
-| Model | Params | Supported Quantization | Model Type | Status |
+| Model | Params | Supported Quantization | Model Type | Strix Halo |
 | --- | --- | --- | --- | --- |
-| **Qwen3.5-2B** | 2B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ **TG 36.1 tok/s, 1.28x FLM v1.0.16**; 4 clients 2.9x |
-| **Qwen3.5-4B** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ TG 15.6–16.2 tok/s (FLM v1.0.16 `17.2`); 4 clients 1.23x; Win 6-BO verified |
-| **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ **TG 17.42 tok/s** (PP `595 ms`, chart PASS) |
-| **Qwen3-VL-2B** | ViT + 2B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ **TG 31.17 tok/s**, no garble (`50/50` smoke) |
-| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ Validated (`39/50` exact, count `15/15`) |
-| **LFM3-VL-2B** | ViT + 2B LM | FP32 (host vision tower), q4_q4nx (LM) | Chat / Vision (VLM) | ✅ **Fixed** (`all_fused` `defer_win` + `attn_min_k` guard); chart PASS |
-| **GOT-OCR2** | SAM ViT + 0.5B LM | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant) | OCR | ✅ Validated (CER `8.98%` vs ref `9.10%`) |
-| **PP-OCRv5** | det + rec | FP32 (Paddle graph on disk), NPU graph attn >=600 tokens | OCR | ✅ Validated (rec CER `1.63%`, ~`2.7 s`/page) |
-| **Whisper-V3-Turbo** | 0.8B | Q5_0 | ASR (speech-to-text) | ✅ **First request 2x faster / warm level with FLM v1.0.16** (`1,117 ms`) |
-| **Qwen3-ASR 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | ASR (speech-to-text) | ✅ **`1,176 ms`** warm (`head 76 ms`, RSS `−891 MiB`) |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | TTS (text-to-speech) | ✅ **`15.47 s`** warm 128f (RTF `1.45x`, `prompt+spk 9 ms`) |
-| **D3-Decide (`lite` / `nano` / `mini` / `turbo` / `ultra`)** | 0.8B / 2B / 4B | Q8, Q4 | Decide (fast router) | ✅ **`66–74 ms`** vs FLM `102 ms` |
-| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | BF16, q8_bfp16, q4_q4nx | Embedding / Reranking | ✅ **`21 ms`** vs FLM `embed-gemma:300m` `168 ms` |
-| **bge-m3** | 0.6B XLM-R | Q4_K_M, F16, BF16, Q8_0 | Embedding / Reranking | ✅ **`59.9 ms`** warm (`dim=1024`) |
-| **Qwen3-Embedding 0.6B** | 0.6B | Q8_0, Q4_K_M, F16 | Embedding / Reranking | ✅ **`77.0 ms`** warm (`dim=1024`) |
-| **bge-reranker-v2-m3** | Cross-Encoder | Q4_K_M, F16, BF16 | Embedding / Reranking | ✅ **`144.0 ms`** warm (3 docs) |
-| **Qwen3-Reranker 0.6B** | Cross-Encoder (0.6B) | Q8_0, Q4_K_M, F16 | Embedding / Reranking | ✅ **`271.3 ms`** warm (3 docs) |
-| **SigLIP-Base-224** | Vision tower (768-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | Embedding / Reranking | ✅ Validated (`9.4 s` / `80.9 s` per 100 images) |
-| **SigLIP-SO400M-384** | Vision tower (1152-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | Embedding / Reranking | ✅ Validated (`9.4 s` / `80.9 s` per 100 images) |
-| **FLUX.2-klein-4B** | 4B DiT + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | Image generation | ✅ **`23.59 s`** warm (CPU VAE **1.89x** faster than NPU) |
-| **Z-Image-Turbo** | Single-Stream DiT 30L + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | Image generation | ✅ **`34.99 s`** warm (CPU VAE **1.97x** faster than NPU) |
-| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant, default), q8_bfp16 (MBUFO_MOSS_QUANT=q8) | Image generation | ✅ Validated (`512²`, 9 steps `52.5 s`, cos ≥ `0.9993`) |
+| **Qwen3.5-2B** | 2B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ 51.3 tok/s |
+| **Qwen3.5-4B** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ 23.1 tok/s |
+| **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ 23.4 tok/s |
+| **Qwen3-VL-2B** | ViT + 2B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ 51.5 tok/s |
+| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ 161 tok/s |
+| **LFM3-VL-2B** | ViT + 2B LM | FP32 (host vision tower), q4_q4nx (LM) | Chat / Vision (VLM) | ✅ 56.5 tok/s |
+| **GOT-OCR2** | SAM ViT + 0.5B LM | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant) | OCR | ✅ 155 tok/s, CER 8.98% |
+| **PP-OCRv5** | det + rec | FP32 (Paddle graph on disk), NPU graph attn >=600 tokens | OCR | ✅ 2.7 s per page |
+| **Whisper-V3-Turbo** | 0.8B | Q5_0 | ASR (speech-to-text) | ✅ 1.12 s |
+| **Qwen3-ASR 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | ASR (speech-to-text) | ✅ 0.87 s for 11 s of speech |
+| **Qwen3-TTS 12Hz 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | TTS (text-to-speech) | ✅ RTF 0.45 |
+| **D3-Decide (`lite` / `nano` / `mini` / `turbo` / `ultra`)** | 0.8B / 2B / 4B | Q8, Q4 | Decide (fast router) | ✅ 66–74 ms |
+| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | BF16, q8_bfp16, q4_q4nx | Embedding / Reranking | ✅ 21 ms |
+| **bge-m3** | 0.6B XLM-R | Q4_K_M, F16, BF16, Q8_0 | Embedding / Reranking | ✅ 36 ms, 3 texts |
+| **Qwen3-Embedding 0.6B** | 0.6B | Q8_0, Q4_K_M, F16 | Embedding / Reranking | ✅ 48 ms, 3 texts |
+| **bge-reranker-v2-m3** | Cross-Encoder | Q4_K_M, F16, BF16 | Embedding / Reranking | ✅ 51 ms, 3 documents |
+| **Qwen3-Reranker 0.6B** | Cross-Encoder (0.6B) | Q8_0, Q4_K_M, F16 | Embedding / Reranking | ✅ 54 ms, 3 documents |
+| **SigLIP-Base-224** | Vision tower (768-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | Embedding / Reranking | ✅ 9.4 s per 100 images |
+| **SigLIP-SO400M-384** | Vision tower (1152-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | Embedding / Reranking | ✅ 80.9 s per 100 images |
+| **FLUX.2-klein-4B** | 4B DiT + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | Image generation | ✅ 11.2–12.0 s |
+| **Z-Image-Turbo** | Single-Stream DiT 30L + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | Image generation | ✅ 19.8–20.2 s |
+| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant, default), q8_bfp16 (MBUFO_MOSS_QUANT=q8) | Image generation | ✅ 52.3 s |
 
-> Note: `qwen3-asr-1.7b`, `qwen3-tts-12hz-1.7b`, `flux2-klein-4b`, `z-image-turbo`, and `whisper-v3-turbo` are **NPU-only** (`supported_backends: ["npu"]`) in `model_mapping.json`; legacy GPU sidecars were removed.
+> Note: `qwen3-asr-1.7b`, `qwen3-tts-12hz-1.7b`, `flux2-klein-4b`, `z-image-turbo`, and `whisper-v3-turbo` are **NPU-only** (`supported_backends: ["npu"]`) in `model_mapping.json`.
 
 Per-model tuning and benchmark folders: [docs/models/README.md](models/README.md) · [docs/BENCHMARKS.md](BENCHMARKS.md).

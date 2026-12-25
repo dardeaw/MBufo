@@ -7,7 +7,7 @@ metadata:
 
 # Optimize gfx1151 kernels
 
-Read the affected model's `docs/models/<model>/{BENCHMARKS,QUALITY,EXPERIMENTS}.md`
+Read the affected model's `docs/models/<model>/{BENCHMARKS,QUALITY}.md`
 and its launch code. Establish the timed scope and arithmetic contract before
 changing dispatch. Follow the user's machine, time, and Git instructions.
 
@@ -34,8 +34,8 @@ changing dispatch. Follow the user's machine, time, and Git instructions.
    noise. A microbenchmark gain must survive the full inference path.
 6. Keep the winning implementation as default. Delete rejected/dead routes;
    do not add environment switches or duplicate tests to preserve experiments.
-   Record one concise retained/rejected row in `EXPERIMENTS.md`, current speeds
-   in `BENCHMARKS.md`, and actual quality evidence in `QUALITY.md`.
+   Record current speeds in `BENCHMARKS.md` and actual quality evidence in
+   `QUALITY.md`; the change itself goes to `CHANGELOG.md`.
 
 ## Techniques that worked here
 

@@ -31,7 +31,7 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 - **Multi-model MCP Server** ([§4](#4-setup-admin--mcp-guides)): unified MCP integration exposing loaded chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-generation models from one endpoint ([Setup & MCP Guide](docs/SETUP_AND_MCP.md)).
 - **AMD APU & NPU family coverage**: supports Strix Halo (gfx1151), Gorgon Halo (Ryzen AI Max+ 400 series), Strix Point (gfx1150, Ryzen AI 9 HX), and Kraken Point / Krackan (gfx1152, Ryzen AI 7 350) with XDNA2 NPU support.
 - **Dual-OS support (Linux & Windows)**: runs natively on Linux (Strix Halo) and Windows (Krackan / Strix Halo, with `mbufo-tray` system-tray launcher), sharing the same `/admin` console, OpenAI-compatible API, and XDNA2 NPU kernels ([Windows NPU Port](docs/WINDOWS_NPU_PORT.md)).
-- **NPU + CPU heterogeneous optimization**: native XDNA2 fused decode layers, `d=64`/`d=128` FlashAttention, fused QKV, and AVX-512 BF16/VNNI `HostLmHead` (Q8/Q4) + `PoolFor` CPU offloading — against `FLM v1.0.16` at defaults: Qwen3.5-2B 1.28x output and 2.9x with four clients, D3-Decide 1.4x, embeddings 8x, Whisper-V3-Turbo level when warm and 2x on the first request; Qwen3.5-4B output is 6–9% behind ([Benchmarks](docs/BENCHMARKS.md)).
+- **NPU + CPU heterogeneous optimization**: large matrices run on the XDNA2 NPU, bandwidth-bound work on the CPU. Against `FLM v1.0.16`, both at defaults: Qwen3.5-4B 1.34x output and 2.6x with four clients, Qwen3.5-2B 1.8x and 3.1x, D3-Decide 1.4x, embeddings 8x, Whisper-V3-Turbo 2x on the first request and level when warm ([Benchmarks](docs/BENCHMARKS.md)).
 
 **Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#4-setup-admin--mcp-guides) · [Benchmarks](#2-performance--high-concurrency-architecture) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
 
@@ -70,7 +70,7 @@ Models are split by execution backend (**GPU** and **NPU**) and category, ordere
 
 Benchmark overview and per-model cards: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-All models measured 2026-12-22 through the HTTP server with speculative decoding on and F16 KV, one session, context 262,144 (`tools/bench/v2fast_bench.py`); Inkling-2-Mini re-measured 2026-12-24 on commit `8991ae11`, Muse Glimmer 1.5 on 2026-12-25 (64K and up on 2026-12-24).
+Measured through the HTTP server with speculative decoding on and F16 KV, one session, context 262,144 (`tools/bench/v2fast_bench.py`).
 
 ### Prefill (tok/s, higher is better)
 
@@ -94,12 +94,12 @@ All models measured 2026-12-22 through the HTTP server with speculative decoding
 | Repetitive text /256 (temp 0) | 69.5 | 65.7 | 42.3 | 82.6 | 36.9 | 54.2 |
 
 Inkling thinking is always on, so its decode rates include reasoning tokens.
-Muse Glimmer and Qwen3.8 27B (measured 2026-12-25 with DFlash2) decode with their
+Muse Glimmer and Qwen3.8 27B (DFlash2) decode with their
 official sampling (temp 1.0) in every row, not the temperature in the first column.
 
 ### Recommended Configurations
 
-- **Mistral 5 Nano** (MXFP4_MOE + MTP): best aggregate throughput under concurrency (C1-C8: 64.8 → 117.6 tok/s; see its card).
+- **Mistral 5 Nano** (MXFP4_MOE + MTP): best aggregate throughput under concurrency (118 tok/s with eight clients; see its card).
 - **Qwen4-35B-A3B** (Q4_K_M + DFlash2): fastest single-stream prefill and decode in this table.
 - **Qwen3.8 Flash-Next** (ROCmFP4 + MTP): flat ~1.5-1.7K tok/s prefill out to 250K in a ~94 GB footprint.
 
@@ -114,8 +114,8 @@ While upstream bounds prefill chunks (`--prefill-chunk`) and prioritizes active 
 
 MBufo merges the prefill chunk and decode rows into a single `ForwardBatch` and a shared attention kernel. Every cycle that advances a prefill chunk simultaneously outputs all due decode tokens:
 
-- **2.1x lower token gap**: Streaming token intervals in a 5-row batch drop from 121 ms (two weight passes) to **57 ms** (single pass).
-- **Reduced tail latency**: Under 16-way sustained serving, mean elapsed time decreases from 17.0 s to **15.3 s**, with noticeably smoother latency curves.
+- **Short token gap**: **57 ms** between streamed tokens in a 5-row batch, 2.1x shorter than with two weight passes.
+- **Stable under load**: 15.3 s mean elapsed time under 16-way sustained serving.
 - **Sustained utilization**: Reaches 99% GPU utilization under 16 concurrent streams with 100% bit-exact outputs and zero errors.
 - **Expanded batch envelope**: Scales up to 32 sessions and 1024 rows.
 
@@ -148,35 +148,35 @@ To prevent long prefills from degrading the responsiveness of short requests, MB
 
 | Metric (gfx1151, FP4 + f16 + MTP + 4 sessions) | Result |
 | --- | --- |
-| Fairness-A degradation ratio | **160 → 0.7** |
-| Fairness-B degradation ratio | **856 → 105** |
-| Short-request TTFT | **3.4 s → 0.1 s** |
-| ITL | Stable / Unchanged |
+| Fairness-A degradation ratio | **0.7** |
+| Fairness-B degradation ratio | **105** |
+| Short-request TTFT | **0.1 s** |
+| ITL | Stable |
 | Greedy output correctness | Bit-identical (verified by SHA checksums) |
 
 ### NPU Batching
 
 Every dispatch to the NPU has a fixed cost, so embedding, reranking and decision requests that wait at the same time run as one batch. Large matrices go to the NPU while attention stays on the CPU. An idle NPU starts a lone request immediately, without waiting for company.
 
-| 16 clients (gfx1152 Krackan, requests/s) | One at a time | Batched |
-|---|---:|---:|
-| Qwen3-Embedding 0.6B | 16.8 | **58.9** |
-| bge-m3 | 22.1 | **79.0** |
-| EmbeddingGemma 2 | 29.8 | **57.8** |
-| Qwen3-Reranker 0.6B | 11.5 | **19.7** |
-| bge-reranker-v2-m3 | 16.9 | **35.2** |
-| D3-Decide lite | 5.8 | **17.1** |
+| 16 clients (Krackan) | Requests/s |
+|---|---:|
+| Qwen3-Embedding 0.6B | **58.9** |
+| bge-m3 | **79.0** |
+| EmbeddingGemma 2 | **57.8** |
+| Qwen3-Reranker 0.6B | **19.7** |
+| bge-reranker-v2-m3 | **35.2** |
+| D3-Decide lite | **17.1** |
 
 Rerankers score three documents per request.
 
 Vision-language models batch while they write: up to four replies advance together for one pass over the weights. Requests take turns in arrival order, so a long reply does not hold up a new one.
 
-| 4 clients, 200-token replies about an image (gfx1152 Krackan, total tok/s) | One at a time | Batched |
-|---|---:|---:|
-| InternVL2.5-1B | 93 | **203** |
-| LFM3-VL-2B | 28 | **74** |
-| Qwen3-VL-2B | 30 | **63** |
-| Qwen3.5-2B | 29 | **61** |
+| 4 clients, 200-token replies about an image (Krackan) | Total tok/s |
+|---|---:|
+| InternVL2.5-1B | **203** |
+| LFM3-VL-2B | **74** |
+| Qwen3-VL-2B | **63** |
+| Qwen3.5-2B | **61** |
 
 ### Prefix RAM Cache & Production Session Profiles
 
@@ -214,14 +214,14 @@ KL and top-token agreement are for Flash-Next ROCmFP4 decoding the same tokens a
 Byte counts are for Flash-Next at 256K context; other architectures differ (e.g. Qwen4-35B-A3B keeps KV in only 10 of 40 layers).
 
 - **Which models take which mode**: Flash-Next, Qwen4-35B-A3B and Gemma 4 take every mode. Inkling-2-Mini takes `f16`, `q8` and `k8v4`; its keys never go below 8-bit, so `k4v8` runs as `q8` and `q4` as `k8v4`. Qwen 27B, Muse Glimmer and the other GGUF models run a 4-bit request as `q8`. Laguna and DeepSeek V4 are `f16`-only. Select a mode with `--kv-quant` or per model with `kv_cache_quant`. See [docs/KV-V4.md](docs/KV-V4.md).
-- **K4 rotation** (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental): Hadamard-rotates 4-bit key blocks before quantization (adaptive: peak/RMS > 3.5 only). Measured quality impact is small (8 greedy 128-token prompts: mean common-prefix vs F16 adaptive 197 / full 194 / plain K4 200 chars), and prefill speed matches plain K4 on the scalar route (-3..+3%); the in-place WMMA inverse transform costs 20–28% prefill. Details in [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md).
+- **K4 rotation** (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental): Hadamard-rotates 4-bit key blocks before quantization (adaptive: peak/RMS > 3.5 only). Measured quality impact is small (8 greedy 128-token prompts: mean common-prefix vs F16 adaptive 197 / full 194 / plain K4 200 chars), and prefill speed matches plain K4 on the scalar route (-3..+3%); the in-place WMMA inverse transform costs 20–28% prefill.
 - **NPU** (`MBUFO_NPU_KV_CACHE_FORMAT`): same blocked layouts (default `f32`; opt-in `q8` / `k8v4` / `q4` with rotation). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models; on Krackan `q4_rot` cuts snapshot size 5.36× and load latency 28% with identical output. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
 ### Weight & Attention Compute
 
 Quantized weights (ROCmFP4 / ROCmFP4-FAST, MXFP4, Q4_K, W8A8) run through WMMA matrix cores with fused MoE / QKV / projection kernels, so prefill uses matrix hardware instead of scalar fallback. Attention uses a fused split-K decode reader and a direct int8 prefill reader over the blocked KV cache.
 ### Performance vs llama.cpp (gfx1151)
 
-Same weights, greedy decoding, no speculative decoding unless a row says so, ~2K-token prefill/decode on one Strix Halo node; MBufo through its HTTP server (blocked-Q8 KV), llama.cpp at its best config (F16 KV). Positive delta = MBufo faster. The Qwen3.8 27B and Muse Glimmer rows with DFlash2 on both sides (2026-12-25) run each engine at its own defaults, with no tuning of draft length or batch size; decode is the total over an essay, a code and a JSON request and depends on how predictable the text is.
+Same weights, greedy decoding, no speculative decoding unless a row says so, ~2K-token prefill/decode on one Strix Halo node; MBufo through its HTTP server (blocked-Q8 KV), llama.cpp at its best config (F16 KV). Positive delta = MBufo faster. The Qwen3.8 27B and Muse Glimmer rows with DFlash2 on both sides run each engine at its own defaults, with no tuning of draft length or batch size; decode is the total over an essay, a code and a JSON request and depends on how predictable the text is.
 
 | Model (weights) | Prefill tok/s: MBufo / llama.cpp | Delta | Decode tok/s: MBufo / llama.cpp | Delta |
 | --- | --- | --- | --- | --- |

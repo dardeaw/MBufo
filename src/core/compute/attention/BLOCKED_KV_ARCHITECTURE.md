@@ -107,7 +107,7 @@ call-site changes.
 Consequences that are intentional, not accidental:
 
 * Concrete entry points take `const BlockedKvView<Codec>&`, so raw pointers
-  and ad-hoc `(ptr, row_stride)` tuples no longer compile.
+  and ad-hoc `(ptr, row_stride)` tuples do not compile.
 * The codec is part of the parameter type. Q8 and K8V4 call the *same* source
   line and the compiler picks the instantiation. There is no runtime branch
   on the codec inside a kernel.
@@ -150,8 +150,7 @@ are templated on the codec and read scales through `blocked_kv::LoadScaleF16`.
 They take `key_block_bytes` / `value_block_bytes` so one instantiation serves
 Q8 (34/34) and K8V4 (34/18).
 
-These files previously carried their own `CodecTraits` and their own scale
-loaders; both were deleted. If you find a `KvCodecQ8` struct or a hand-rolled
+If you find a `KvCodecQ8` struct or a hand-rolled
 half conversion inside a kernel file, it is dead code or a regression.
 
 ## 6. L3 — model adapters

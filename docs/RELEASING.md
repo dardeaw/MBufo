@@ -126,7 +126,7 @@ class genuinely lacks them.
       derivation in the model card.
 - [ ] For generated bundles (graph exports, packed shards, sidecar
       artifacts): record the exact generation command/script in the model
-      card or `EXPERIMENTS.md`, including the input checkpoint revision.
+      card, including the input checkpoint revision.
 
 ### 2. Build
 
@@ -171,14 +171,12 @@ All of these, on an isolated port with the production service untouched:
 - [ ] Production untouched: `8741/health` OK before and after; no leaked
       test servers (all test PIDs terminated).
 
-Record the smoke results (metric, threshold, date, binary revision) in
-the model card's verification section.
+Record the smoke results (metric, threshold) in the model card's verification section.
 
 ### 5. Docs and cleanup
 
 - [ ] `docs/models/<model>/README.md` — card (acquisition, modes, usage).
-- [ ] `BENCHMARKS.md` / `QUALITY.md` where measurements exist, with scope
-      and date; mark missing cells as TODO explicitly.
+- [ ] `BENCHMARKS.md` / `QUALITY.md` where measurements exist; mark missing cells as TODO explicitly.
 - [ ] Remove all diagnostics before committing: no `*_DUMP` env hooks, no
       probe tests, no debug prints (grep the diff for them); delete test
       servers, temp outputs, and probe binaries before the final check.
@@ -209,10 +207,9 @@ notes:
   --served-model-name MOSS-Image-SFT`. A non-NPU build fails fast with
   "this build has no NPU support".
 - Registration: sidecar card `moss-image-sft-npu` (port 8790, task
-  `image_generation`, 50 default steps) in `npu_sidecar_proxy.cpp`.
+  `image_generation`) in `npu_sidecar_proxy.cpp`.
   Auto-start via a `startup_models` entry (mirror `z-image-turbo-npu`)
   is operator-owned and deliberately not applied.
-- Known gaps at launch: 512×512/50-step warm timing not recorded
-  (1024²/50 = 2845.6 s is); no PSNR/cos E2E parity gate vs the python
+- Known gaps: no PSNR/cos E2E parity gate vs the python
   pipeline yet (layerwise parity is the gate); Q4 parity is visual only;
   image editing unsupported on this backend.

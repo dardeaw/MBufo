@@ -4,7 +4,7 @@ Status: end-to-end validated through `npu_vlm_run`.
 
 - Weights: `got-ocr2-hf`. Vision: SAM ViTDet encoder at 1024 px (window 14 with padding, global attention at layers 2/5/8/11, decomposed relative position) plus conv projector.
 - Language: Qwen2 (hidden 1024, 16 heads and 16 KV heads, 24 layers, tied embeddings, vocab 151860) on the NPU Q8 decoder.
-- Placement: SAM attention runs on the host because the NPU flash kernel has no bias input; this dominates vision time (about 5.9 s per page). Decode is 27 to 31 ms per token.
+- Placement: SAM attention runs on the CPU because the NPU attention kernel has no bias input; the matrices run on the NPU.
 
 ## Measured (10 pages, every 6th of the 60-page set, up to 600 tokens)
 

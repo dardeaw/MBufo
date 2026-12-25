@@ -6,7 +6,7 @@ exists and what is missing:
 | Check | Result | Scope |
 | --- | --- | --- |
 | `tools/bench/tool_ladder.py`, 0 to 32K tokens | 18/18 for `UD-Q4_K_XL` and `UD-Q4_K_M` | MBufo HTTP, tool-call fidelity at growing context |
-| Chat template | compact `<think></think>` framing (commit `afc5e098`) | reasoning on/off rendering |
+| Chat template | compact `<think></think>` framing | reasoning on/off rendering |
 | Logit/KL parity against an independent implementation | **not measured** | needs upstream llama.cpp with `qwen4exp` (now available) or the HF reference |
 | MTP vs AR output agreement (greedy) | **not measured** | greedy speculation should reproduce AR |
 | Vision (`mmproj-BF16`) parity | **not measured** | |

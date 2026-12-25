@@ -14,7 +14,7 @@ AMD Strix Halo `gfx1151`, 128 GiB unified memory. Text-only card for the
 | Weights | `gemma-4-12b-it-Q4_K_M.gguf` (7,121,861,440 bytes) |
 | Invocation | `POST /admin/load` with `max_context=32768, session_count=1` |
 
-## Measured (2026-12-23, prod port 8741, build `d5d7c1767`)
+## Measured
 
 | Check | Result |
 | --- | --- |

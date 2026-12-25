@@ -3,15 +3,14 @@
 AMD Strix Halo `gfx1151`, 128 GiB unified memory. This card documents the
 **Gemma 4 26B-A4B** engine as a *complement* to MBufo's primary target,
 [Qwen3.8 Flash-Next](../qwen3.8-flash-next/BENCHMARKS.md). Flash-Next remains
-the flagship; Gemma 4 is the second model family MBufo now runs on a dedicated
+the flagship; Gemma 4 is the second model family MBufo runs on a dedicated
 gfx1151 engine (Q4_0 weights, MoE + hybrid sliding-window/full attention, MTP
 draft head).
 
 MBufo's value proposition is **high-concurrency mixed-batch multi-model
 inference**: one HTTP port, many models, fair service under load. The numbers
 below establish that the Gemma 4 engine is production-correct (tool-calling
-recall through 24k context) and that its MTP speculative path is now a net
-win, not the earlier regression.
+recall through 24k context).
 
 ## Hardware & build
 
@@ -82,10 +81,7 @@ committed per speculative round.
 
 ### Findings
 
-1. **MTP is now usable.** The earlier Gemma 4 MTP path was a net *negative*
-   (8–10 tok/s, slower than baseline). After the async-GPU draft rewrite and
-   the single-forward verify path, decode reaches **74.2–86.2 tok/s** — a
-   genuine speedup in every regime.
+1. **MTP decode reaches 74.2–86.2 tok/s**, faster in every regime.
 2. **Best draft length is `d=3`.** It gives the highest net throughput and
    **+50% decode speedup at long KV** (p2k/p8k), committing 1.74–1.78 tokens
    per round. `d=4` reaches the highest raw acceptance (up to 1.98) but pays a

@@ -29,7 +29,7 @@ video/audio velocity value: **3,580,416 video + 13,248 audio FP32 values**.
 This is one forward with six conditioning rows and zero initial latents,
 not a full video or an independent full-resolution teacher comparison.
 Full-size attention samples have FP64-relative L2 **0.002379**.
-[Evidence, September 21, 2026](artifacts/full-resolution-kernels.json).
+[Evidence](artifacts/full-resolution-kernels.json).
 
 **Remaining limits:** a separate 7,136-row real-weight block has relative
 maximum error **0.010417**, above the frozen small-block 0.01 ceiling;

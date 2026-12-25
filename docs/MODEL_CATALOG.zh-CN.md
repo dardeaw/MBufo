@@ -47,33 +47,33 @@
 
 ## 2. ⚡ NPU（+ CPU 异构，XDNA2）
 
-下方所有条目均为 **原生 in-process** 执行（或通过 MBufo 自家 `serve <modality>` 子进程——**Whisper 与 D3 的 FLM sidecar 已全部移除**）。主机端 LM Head 默认使用共用 `HostLmHead`（`npu_host_lm_head.hpp`, AVX-512 VNNI）；`MBUFO_NPU_Q4_HEAD=1` 可为 Qwen3.5 启用 `G=64` Q4 VNNI。
+下方所有条目均为 **原生 in-process** 执行（或通过 MBufo 自家 `serve <modality>` 子进程）。主机端 LM Head 默认使用共用 `HostLmHead`（`npu_host_lm_head.hpp`, AVX-512 VNNI）；`MBUFO_NPU_Q4_HEAD=1` 可为 Qwen3.5 启用 `G=64` Q4 VNNI。
 
-| 模型 | 参数量 | 支持量化 | 模型种类 | 状态 |
+| 模型 | 参数量 | 支持量化 | 模型种类 | Strix Halo |
 | --- | --- | --- | --- | --- |
-| **Qwen3.5-2B** | 2B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **PP +11.0% / TG +40.1% 赢 FLM v1.0.16**（`39.73 tok/s`） |
-| **Qwen3.5-4B** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 17.39 tok/s（赢 FLM `17.24`）**；Win 6-BO 已验证 |
-| **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 17.42 tok/s**（PP `595 ms`，chart PASS） |
-| **Qwen3-VL-2B** | ViT + 2B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ **TG 31.17 tok/s**，无乱码（`50/50` smoke） |
-| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ 已验证（`39/50` exact，count `15/15`） |
-| **LFM3-VL-2B** | ViT + 2B LM | FP32 (host vision tower), q4_q4nx (LM) | 对话／视觉 VLM | ✅ **已修复**（`all_fused` `defer_win` + `attn_min_k` guard）；chart PASS |
-| **GOT-OCR2** | SAM ViT + 0.5B LM | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant) | OCR | ✅ 已验证（CER `8.98%` vs ref `9.10%`） |
-| **PP-OCRv5** | det + rec | FP32 (Paddle graph on disk), NPU graph attn >=600 tokens | OCR | ✅ 已验证（rec CER `1.63%`，约 `2.7 s`/页） |
-| **Whisper-V3-Turbo** | 0.8B | Q5_0 | ASR（语音转文字） | ✅ **Cold 快 1.93x / warm 打平 FLM v1.0.16**（`1,128 ms`） |
-| **Qwen3-ASR 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | ASR（语音转文字） | ✅ **`1,176 ms`** warm（`head 76 ms`，RSS `−891 MiB`） |
-| **Qwen3-TTS 12Hz 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | TTS（文字转语音） | ✅ **`15.47 s`** warm 128f（RTF `1.45x`，`prompt+spk 9 ms`） |
-| **D3-Decide (`lite` / `nano` / `mini` / `turbo` / `ultra`)** | 0.8B / 2B / 4B | Q8, Q4 | 决策（快速路由） |  |
-| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | BF16, q8_bfp16, q4_q4nx | 向量／重排 | ✅ **`75.7 ms`** vs FLM **`170.7 ms`（快 2.25x）** |
-| **bge-m3** | 0.6B XLM-R | Q4_K_M, F16, BF16, Q8_0 | 向量／重排 | ✅ **`59.9 ms`** warm（`dim=1024`） |
-| **Qwen3-Embedding 0.6B** | 0.6B | Q8_0, Q4_K_M, F16 | 向量／重排 | ✅ **`77.0 ms`** warm（`dim=1024`） |
-| **bge-reranker-v2-m3** | Cross-Encoder | Q4_K_M, F16, BF16 | 向量／重排 | ✅ **`144.0 ms`** warm（3 docs） |
-| **Qwen3-Reranker 0.6B** | Cross-Encoder (0.6B) | Q8_0, Q4_K_M, F16 | 向量／重排 | ✅ **`271.3 ms`** warm（3 docs） |
-| **SigLIP-Base-224** | Vision tower (768-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 已验证（每 100 张 `9.4 s` / `80.9 s`） |
-| **SigLIP-SO400M-384** | Vision tower (1152-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 已验证（每 100 张 `9.4 s` / `80.9 s`） |
-| **FLUX.2-klein-4B** | 4B DiT + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | 生图 | ✅ **`23.59 s`** warm（CPU VAE 比 NPU 快 **1.89x**） |
-| **Z-Image-Turbo** | Single-Stream DiT 30L + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | 生图 | ✅ **`34.99 s`** warm（CPU VAE 比 NPU 快 **1.97x**） |
-| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant, default), q8_bfp16 (MBUFO_MOSS_QUANT=q8) | 生图 | ✅ 已验证（`512²`, 9 steps `52.5 s`，cos ≥ `0.9993`） |
+| **Qwen3.5-2B** | 2B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ 51.3 tok/s |
+| **Qwen3.5-4B** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ 23.1 tok/s |
+| **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ 23.4 tok/s |
+| **Qwen3-VL-2B** | ViT + 2B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ 51.5 tok/s |
+| **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | 对话／视觉 VLM | ✅ 161 tok/s |
+| **LFM3-VL-2B** | ViT + 2B LM | FP32 (host vision tower), q4_q4nx (LM) | 对话／视觉 VLM | ✅ 56.5 tok/s |
+| **GOT-OCR2** | SAM ViT + 0.5B LM | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant) | OCR | ✅ 155 tok/s, CER 8.98% |
+| **PP-OCRv5** | det + rec | FP32 (Paddle graph on disk), NPU graph attn >=600 tokens | OCR | ✅ 每页 2.7 s |
+| **Whisper-V3-Turbo** | 0.8B | Q5_0 | ASR（语音转文字） | ✅ 1.12 s |
+| **Qwen3-ASR 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | ASR（语音转文字） | ✅ 11 秒语音 0.87 s |
+| **Qwen3-TTS 12Hz 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | TTS（文字转语音） | ✅ RTF 0.45 |
+| **D3-Decide (`lite` / `nano` / `mini` / `turbo` / `ultra`)** | 0.8B / 2B / 4B | Q8, Q4 | 决策（快速路由） | ✅ 66–74 ms |
+| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | BF16, q8_bfp16, q4_q4nx | 向量／重排 | ✅ 21 ms |
+| **bge-m3** | 0.6B XLM-R | Q4_K_M, F16, BF16, Q8_0 | 向量／重排 | ✅ 3 段文字 36 ms |
+| **Qwen3-Embedding 0.6B** | 0.6B | Q8_0, Q4_K_M, F16 | 向量／重排 | ✅ 3 段文字 48 ms |
+| **bge-reranker-v2-m3** | Cross-Encoder | Q4_K_M, F16, BF16 | 向量／重排 | ✅ 3 篇文档 51 ms |
+| **Qwen3-Reranker 0.6B** | Cross-Encoder (0.6B) | Q8_0, Q4_K_M, F16 | 向量／重排 | ✅ 3 篇文档 54 ms |
+| **SigLIP-Base-224** | Vision tower (768-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 100 张 9.4 s |
+| **SigLIP-SO400M-384** | Vision tower (1152-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | 向量／重排 | ✅ 100 张 80.9 s |
+| **FLUX.2-klein-4B** | 4B DiT + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | 生图 | ✅ 11.2–12.0 s |
+| **Z-Image-Turbo** | Single-Stream DiT 30L + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | 生图 | ✅ 19.8–20.2 s |
+| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant, default), q8_bfp16 (MBUFO_MOSS_QUANT=q8) | 生图 | ✅ 52.3 s |
 
-> 说明：`qwen3-asr-1.7b`、`qwen3-tts-12hz-1.7b`、`flux2-klein-4b`、`z-image-turbo`、`whisper-v3-turbo` 在 `model_mapping.json` 中均为 **NPU-only**（`supported_backends: ["npu"]`）；旧版 GPU sidecar 已移除。
+> 说明：`qwen3-asr-1.7b`、`qwen3-tts-12hz-1.7b`、`flux2-klein-4b`、`z-image-turbo`、`whisper-v3-turbo` 在 `model_mapping.json` 中均为 **NPU-only**（`supported_backends: ["npu"]`）。
 
 各模型专属调优与实测目录：[docs/models/README.md](models/README.md) · [docs/BENCHMARKS.md](BENCHMARKS.md)。

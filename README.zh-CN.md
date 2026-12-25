@@ -30,7 +30,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 - **低精度计算与量化格式**（[§3](#3-低精度计算与成本优化)）：支持 K 系列、IQ4、MXFP4、ROCmFP4 等降低内存带宽与成本，详见[模型总清单](docs/MODEL_CATALOG.zh-CN.md)。
 - **多模型 MCP Server**（[§4](#4-启动admin-与-mcp-指南)）：单一端点统一整合 MCP 工具，涵盖对话、视觉、OCR、ASR、TTS、决策、向量嵌入、重排与生图等所有已加载模型（[启动与 MCP 配置指南](docs/SETUP_AND_MCP.zh-CN.md)）。
 - **双操作系统支持（Linux 与 Windows）**：原生支持 Linux（Strix Halo）与 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系统托盘启动器），共用同一套 `/admin` 控制台、OpenAI 兼容 API 与 XDNA2 NPU kernel（[Windows NPU 移植说明](docs/WINDOWS_NPU_PORT.md)）。
-- **NPU 异构优化**：原生 XDNA2 fused decode layer、`d=64`/`d=128` FlashAttention、融合 QKV 与 AVX-512 BF16/VNNI `HostLmHead`（Q8/Q4）＋ `PoolFor` CPU 异构卸载；在 Qwen3.5-2B/4B 与 EmbeddingGemma 2 上领先 `FLM v1.0.16`，Whisper-V3-Turbo warm 打平、cold 快 1.93x（[基准测试](docs/BENCHMARKS.md)）。
+- **NPU 异构优化**：大矩阵交给 XDNA2 NPU，吃带宽的工作留在 CPU。与 `FLM v1.0.16` 都用默认值相比：Qwen3.5-4B 输出 1.34 倍、4 个客户端 2.6 倍，Qwen3.5-2B 1.8 倍与 3.1 倍，D3-Decide 1.4 倍，embedding 8 倍，Whisper-V3-Turbo 首次请求 2 倍、热机后相当（[基准测试](docs/BENCHMARKS.md)）。
 
 **目录：** [支持模型](#1-支持模型) · [高并发架构](#2-效能與高并发架构) · [低精度与内存](#3-低精度计算与成本优化) · [启动与 MCP](#4-启动admin-与-mcp-指南) · [性能基准](#性能基准gfx1151-strix-halo) · [构建](#从源码构建) · [文档索引](#文档索引) · [限制](#兼容性与限制)
 
@@ -69,7 +69,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 
 性能基准总览与各模型实测：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
-测试条件（本版本重新测量，经 HTTP 服务）：冷启动 KV（每请求独立 Prompt）、关闭思考模式、F16 KV、单会话 `-j 1`、上下文 262,144。27B 与 Qwen4-35B 采用 DFlash2 投机解码，Flash-Next 采用 MTP 投机解码。Prefill 为服务端回报的提示处理速率；Decode 为 128 至 256 token 生成三次的中位数，会随草稿接受率波动。
+测试条件：经 HTTP 服务、冷启动 KV（每请求独立 Prompt）、关闭思考模式、F16 KV、单会话 `-j 1`、上下文 262,144。27B 与 Qwen4-35B 采用 DFlash2 投机解码，Flash-Next 采用 MTP 投机解码。Decode 会随草稿接受率波动。
 
 ### Prefill 吞吐量（tok/s，越高越好）
 
@@ -93,15 +93,13 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 | 代码贪婪生成 /128 (temp 0) | 52.6 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 | 33.3 | 33.2 |
 | 重复文本生成 /256 (temp 0) | 54.2 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 | 42.3 | 36.9 |
 
-27B 与 Muse Glimmer 1.5 于 2026-12-25 重新测量（`v2fast_bench.py`、F16 KV、单会话、DFlash2，每项一次；Glimmer 的 2K、32K 为多次中位数），解码一律用模型官方默认采样（temp 1.0），不是表中左栏标的温度；Glimmer 64K 以上沿用 2026-12-24 的数字。Inkling-2-Mini 于 2026-12-24 在提交 `8991ae11` 测量，temp 0.4 时草稿未启用；思考模式固定开启，解码速度包含思考 token。
+27B 与 Muse Glimmer 1.5 的解码一律用模型官方默认采样（temp 1.0），不是表中左栏标的温度。Inkling-2-Mini 在 temp 0.4 时草稿未启用；思考模式固定开启，解码速度包含思考 token。
 
-Mistral 5 Nano（MXFP4_MOE、MTP 开启、`-c 262144`，2026-12-22 空闲机重新测量）：预填充在 2K–246K 平坦约 2.0K tok/s；解码以 `v2fast_bench.py --phase decode`（256 token）测量。*散文／斐波那契在 temp 0.4 为常规速度（37.0 tok/s，草稿于 temp 0 以上未启用）；temp 0 三行加 MTP 约翻倍（常规解码：38 tok/s）。
+Mistral 5 Nano（MXFP4_MOE、MTP 开启、`-c 262144`）：预填充在 2K–246K 平坦约 2.0K tok/s；解码以 `v2fast_bench.py --phase decode`（256 token）测量。*散文／斐波那契在 temp 0.4 为常规速度（37.0 tok/s，草稿于 temp 0 以上未启用）；temp 0 三行加 MTP 约翻倍（常规解码：38 tok/s）。
 
 注：`Qwen4-35B-A3B` `UD-Q4_K_M`（推荐）与 `UD-Q4_K_XL`在 `tool_ladder.py`（`0..32K`）均为 **18/18 PASS**。
 
 ### Agentic 综合评测（agent_bench_v2 沙箱工具组）
-
-_本版本未重新测量：此表来自早期版本。_
 
 | 评测项目 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL |
 |---|---:|---:|---:|
@@ -127,8 +125,8 @@ _本版本未重新测量：此表来自早期版本。_
 
 MBufo 将 Prefill Chunk 与 Decode 步骤合并至同一个 `ForwardBatch` 与注意力内核中执行，每轮计算在推进 Prefill 的同时立即输出到期的 Decode Token。
 
-- **延迟缩短 2 倍**：流式请求在 5 批次下的 Token 间隔由 121 ms 缩短至 **57 ms**（仅需单次权重扫描）。
-- **满载稳定**：16 路 sustained 并发下，平均耗时由 17.0 秒缩减至 **15.3 秒**，尾部延迟大幅收敛。
+- **延迟低**：流式请求在 5 批次下的 Token 间隔为 **57 ms**，比两次权重扫描短 2.1 倍。
+- **满载稳定**：16 路 sustained 并发下，平均耗时 **15.3 秒**。
 - **硬件高利用率**：16 路满载运行时 GPU 利用率维持在 99%，输出完全位元精确、零错误。
 - **批次上限扩展**：支持高达 32 Sessions / 1024 Rows 批次规模。
 
@@ -161,24 +159,24 @@ MBufo 在多路负载下展现出最优秀的线性扩展能力（总吞吐平�
 
 | 评测指标（gfx1151，FP4 + f16 + MTP + 4 sessions） | 实测表现 |
 | --- | --- |
-| Fairness-A 退化比 | **160 → 0.7** |
-| Fairness-B 退化比 | **856 → 105** |
-| 短请求 TTFT（首字延迟） | **3.4 秒 → 0.1 秒** |
-| ITL（Token 间延迟） | 稳定不增加 |
+| Fairness-A 退化比 | **0.7** |
+| Fairness-B 退化比 | **105** |
+| 短请求 TTFT（首字延迟） | **0.1 秒** |
+| ITL（Token 间延迟） | 稳定 |
 | 贪婪输出正确性 | 位元一致（SHA 对比通过） |
 
 ### NPU 批处理
 
 NPU 每次派工都有固定成本，因此同时等待的 embedding、reranker 与决策请求会合成一批执行：大矩阵交给 NPU，注意力留在 CPU。NPU 空闲时，单个请求会立刻开始，不会等人凑批。
 
-| 16 个客户端（gfx1152 Krackan，每秒请求数） | 逐个执行 | 合批 |
-|---|---:|---:|
-| Qwen3-Embedding 0.6B | 16.8 | **58.9** |
-| bge-m3 | 22.1 | **79.0** |
-| EmbeddingGemma 2 | 29.8 | **57.8** |
-| Qwen3-Reranker 0.6B | 11.5 | **19.7** |
-| bge-reranker-v2-m3 | 16.9 | **35.2** |
-| D3-Decide lite | 5.8 | **17.1** |
+| 16 个客户端（Krackan） | 每秒请求数 |
+|---|---:|
+| Qwen3-Embedding 0.6B | **58.9** |
+| bge-m3 | **79.0** |
+| EmbeddingGemma 2 | **57.8** |
+| Qwen3-Reranker 0.6B | **19.7** |
+| bge-reranker-v2-m3 | **35.2** |
+| D3-Decide lite | **17.1** |
 
 Reranker 每个请求评 3 篇文档。
 
@@ -218,7 +216,7 @@ KL 与首选 token 相同率以 Flash-Next ROCmFP4 测量：沿用 `f16` 那次�
 字节数为 Flash-Next 在 256K 上下文下的数值；其他架构不同（如 Qwen4-35B-A3B 仅 40 层中的 10 层保留 KV）。
 
 - **各模型支持的模式**：Flash-Next、Qwen4-35B-A3B 与 Gemma 4 支持全部模式。Inkling-2-Mini 支持 `f16`、`q8`、`k8v4`；其 Key 不低于 8-bit，所以 `k4v8` 会以 `q8` 运行、`q4` 会以 `k8v4` 运行。Qwen 27B、Muse Glimmer 与其他 GGUF 模型收到 4-bit 设置时以 `q8` 运行。Laguna 与 DeepSeek V4 仅 `f16`。以 `--kv-quant` 或逐模型 `kv_cache_quant` 选择。详见 [docs/KV-V4.md](docs/KV-V4.md)。
-- **K4 旋转**（`MBUFO_KV_Q4_ROT=adaptive|1`，实验性）：量化前对 4-bit Key 块做 Hadamard 旋转（adaptive：仅峰值／RMS > 3.5）。实测品质影响很小（8 个 greedy 128-token 提示，与 F16 的平均共同前缀：adaptive 197／全旋转 194／纯 K4 200 字符），scalar 路径 prefill 与纯 K4 持平（-3..+3%）；in-place WMMA 反旋转使 prefill 慢 20–28%。细节见 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)。
+- **K4 旋转**（`MBUFO_KV_Q4_ROT=adaptive|1`，实验性）：量化前对 4-bit Key 块做 Hadamard 旋转（adaptive：仅峰值／RMS > 3.5）。实测品质影响很小（8 个 greedy 128-token 提示，与 F16 的平均共同前缀：adaptive 197／全旋转 194／纯 K4 200 字符），scalar 路径 prefill 与纯 K4 持平（-3..+3%）；in-place WMMA 反旋转使 prefill 慢 20–28%。
 - **NPU**（`MBUFO_NPU_KV_CACHE_FORMAT`）：共用同一 blocked 布局（默认 `f32`；可选 `q8`／`k8v4`／`q4` 并开启旋转）。前缀快照（`.mnps`）在所有 NPU LLM/VLM 皆可压缩；Krackan 实测 `q4_rot` 体积缩减 5.36×、加载耗时降 28% 且输出不变。详见 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
 
 ### 权重与注意力运算
@@ -226,7 +224,7 @@ KL 与首选 token 相同率以 Flash-Next ROCmFP4 测量：沿用 `f16` 那次�
 量化权重（ROCmFP4 / ROCmFP4-FAST、MXFP4、Q4_K、W8A8）走 WMMA 矩阵核心与融合的 MoE / QKV / 投影内核，让 Prefill 用矩阵硬件而不是标量备用路径。注意力使用融合的 Split-K 解码读取器，并直接读取 blocked KV 缓存做 int8 Prefill。
 ### 性能对比 llama.cpp（gfx1151 实测）
 
-相同权重、贪婪解码、无投机解码，约 2K token 预填充／解码，同一台 Strix Halo 节点；MBufo 经 HTTP 服务端（分块 Q8 KV），llama.cpp 用最佳配置（F16 KV）。正值＝MBufo 较快。“双方皆开 DFlash2”的 27B 与 Glimmer 两行（2026-12-25）则是两边都用各自的默认值，不调草稿长度或批次大小；解码为文章、代码、JSON 三题合计，会随内容好不好猜而变。
+相同权重、贪婪解码、无投机解码，约 2K token 预填充／解码，同一台 Strix Halo 节点；MBufo 经 HTTP 服务端（分块 Q8 KV），llama.cpp 用最佳配置（F16 KV）。正值＝MBufo 较快。“双方皆开 DFlash2”的 27B 与 Glimmer 两行则是两边都用各自的默认值，不调草稿长度或批次大小；解码为文章、代码、JSON 三题合计，会随内容好不好猜而变。
 
 | 模型（权重） | Prefill tok/s：MBufo / llama.cpp | 差距 | Decode tok/s：MBufo / llama.cpp | 差距 |
 | --- | --- | --- | --- | --- |

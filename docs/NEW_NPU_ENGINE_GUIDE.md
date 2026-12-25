@@ -256,31 +256,19 @@ exact command.
 
 ## 7. Known hardware and driver guardrails
 
-- **Strix Halo `amdxdna` Runtime PM wedge risk**: On Strix Halo (`7.1.4`,
-  `amdxdna 0.8.0`), PCI device `0000:c8:00.1` (`0x1022:0x17f0`) defaults to
-  `power/control=auto` (`autosuspend_delay_ms=5000`). Previous wedge root cause
-  in `journalctl -b -1` was `amdxdna_pm_resume` -> `aie2_hw_start: Allocate async
-  events failed, ret -12` -> `Oops: aie2_hwctx_resume_cb`. Never try to kill
-  `D`-state tasks or mask `/dev/accel/accel0` in production; persistent udev
-  rule `/etc/udev/rules.d/99-amdxdna-no-runtime-pm.rules` locks
-  `ATTR{power/control}="on"` (installed on Strix Halo).
+- **Strix Halo `amdxdna` runtime power management**: resuming the NPU after
+  autosuspend can hang the driver. Keep `power/control` at `on` with the udev rule
+  `/etc/udev/rules.d/99-amdxdna-no-runtime-pm.rules`.
 - **Strix Halo hardware watchdog**: `/etc/systemd/system.conf.d/watchdog.conf` must
   use **`RuntimeWatchdogSec=60s`** / **`RebootWatchdogSec=10min`** (not
   `USec`, which systemd ignores), paired with
   `/etc/sysctl.d/99-mbufo-watchdog.conf` (`kernel.panic=10`,
   `softlockup_panic=1`, `hardlockup_panic=1`, `hung_task_panic=1`).
-- **`gdn_1d` (`MBUFO_NPU_GDN_1DISP`)**: Keep **OFF**. After rebuilding on Strix Halo
-  with `wait=True` (`sync 400→404` 2B / `576→580` 4B), `gdn_1d` passes all 18
-  GDN layers (`L0..L22`) when paired with `MBUFO_NPU_NO_HYBRID=1`, proving the
-  `0x1aa` / `0x2ca` deadlock is inside `qwen35_{2b,4b}_hybrid_attn`
-  (`col=7, row=0, reg=0x1d22c`) on `gdn_1d.xclbin -> hybrid.xclbin` switch.
-  However, disabling `hybrid.xclbin` loses zero-switch pipelining (`2B` warm
-  `12.67` vs `8.10 s`; `4B` `17.15` vs `12.30 s`), so 2-dispatch
-  `hybrid.xclbin` remains the production default until `gdn_1d` is merged into
-  `hybrid.xclbin`.
-- **`MBUFO_NPU_Q4_HEAD=1` policy**: Keep `Q8` as default (higher logit cosine);
-  expose `MBUFO_NPU_Q4_HEAD=1` as opt-in fast mode (beats `FLM v1.0.16` on
-  `qwen3.5-2b-npu` `39.73` vs `28.36` and `qwen3.5-4b-npu` `17.39` vs `17.24`).
+- **`gdn_1d` (`MBUFO_NPU_GDN_1DISP`)**: keep it off. Switching between
+  `gdn_1d.xclbin` and `hybrid.xclbin` deadlocks; the two-dispatch
+  `hybrid.xclbin` is the default.
+- **`MBUFO_NPU_Q4_HEAD=1`**: optional faster head. Q8 is the default because its
+  logits are more accurate.
 - **Q4 accuracy bans (do not enable without new validation)**:
   - `qwen3-asr-1.7b` (cos `0.968`)
   - `qwen3-tts-12hz-1.7b` (cos `0.981`)
@@ -290,62 +278,9 @@ exact command.
   `defer_win` to `all_fused` and guards `fast_host && !append_kv` with
   `attn_min_k == 0` so `lfm3-vl-2b-npu`, `InternVL2.5`, and `GOT-OCR2` stay
   corruption-free.
-- **Prefix cache / snapshot KV format & Krackan verification (`2026-12-21`)**:
-  - `MBUFO_NPU_KV_CACHE_FORMAT` defaults to **`f32`** (100% `IDENTICAL`
-    cold-vs-hit parity across `qwen3.5-2b-npu`, `qwen3.5-4b-npu` GDN hybrid,
-    and `lfm3-vl-2b-npu` sliding-window + short-conv).
-  - Opt-in **`MBUFO_NPU_KV_CACHE_FORMAT=q8`** (or `q8_blocked`) reuses
-    `blocked_kv::KvCodecQ8` (`cos_k=0.999986`, `cos_v=0.999986`, **`3.76×`**
-    smaller KV; `.mnps` on disk: `2B` `~31.4–32.0 MiB`, `4B` `~82.2–83.7 MiB`,
-    `LFM3` `~6.3–6.8 MiB`). Exact on `2B`; minor 1-word phrasing drift inside
-    greedy `<think>` on `4B` (char `326`) and `LFM3` (char `344`) with identical
-    extracted values.
-  - Verified Krackan timings (`chart.png`, `q8_blocked` run):
-    - `qwen3.5-2b-npu`: cold(nc) `20,282 ms` -> `full_prefix` hit `5,828 ms`
-      (`vis=0, rst=4.4, pf=0`) -> `image_prefix` hit `3,984 ms` (vs Q2 cold
-      `10,391 ms`, **2.6× faster**); `json_schema` `1,469 ms` exact
-      `{"A": 28, "B": 83, "C": 15}`; seeded sampling deterministic
-      (`1,750 / 1,781 ms`); disk cache hit across restart `6,375 ms`
-      (`vis=0, rst=4.0, pf=0`).
-    - `qwen3.5-4b-npu`: cold(nc) `47,735 ms` -> `full_prefix` hit `12,094 ms`
-      (`vis=0, rst=11.0, pf=0`) -> `image_prefix` hit `8,500 ms`
-      (`vis=0, rst=8.3, pf=1,032`).
-    - `lfm3-vl-2b-npu`: cold(nc) `66,812 ms` -> `full_prefix` hit `55,515 ms`
-      (`vis=0, rst=1.8, pf=0`) -> `image_prefix` hit `1,547 ms`
-      (`vis=0, rst=1.7, pf=440`, clean UTF-8).
-  - **Tokenizer vs LM-head vocab trap**: Qwen3.5 `tokenizer.json` reports
-    `248,077` tokens while LM head logits are padded to `248,320`; always pad
-    `ConstraintVocabulary` to `vlm_lm->vocab()` with empty/non-stop pieces.
-- **Adaptive Hadamard+sign rotated KV & fused AVX-512 attention (Krackan, `2026-12-21`)**:
-  - `KvRotSign` (`0xA5A5F0F3u`), `KvFwht32`, `KvForwardRotate32`,
-    `KvInverseRotate32`, and `KvMaybeRotateBlock` (`mode=2`: `peak/RMS > 3.5`)
-    now live once in `src/core/compute/attention/blocked_kv_codec.hpp` and are
-    shared by GPU `blocked_kv.hip.cpp` and NPU `npu_snapshot.hpp` /
-    `npu_blocked_kv_attn.hpp`.
-  - Unit test outlier cosine (`peak/RMS >> 3.5`): `q8_blocked` `0.999927` ->
-    `q8_rot` **`0.999994`** (12× less error); `k8v4` V `0.983365` -> `k8v4_rot`
-    **`0.997966`** (8.2× less error, `4.92×` KV ratio); `q4_blocked` `0.984610`
-    -> `q4_rot` **`0.998118`** (`7.11×` KV ratio).
-  - AVX-512 microbench (`d=128`, `npu_prefix_cache_test`):
-    - `seq=4096`: `f32` `119.9 us/head` | `k8v4_rot` **`62.6 us` (`1.91×`)** |
-      `q4_rot` **`77.2 us` (`1.55×`)**.
-    - `seq=16384`: `f32` `903.4 us/head` | `q8_blocked` **`450.8 us` (`2.00×`)**
-      | `q8_rot` `605.7 us` (`1.49×`) | `k8v4_rot` `672.0 us` (`1.34×`) |
-      `q4_rot` `711.0 us` (`1.27×`).
-  - End-to-end Krackan (`chart.png`, after zero-copy `PrefillAppendAttnF32` /
-    direct `kv_` commit / fused `DecodeHeadBlocked`):
-    - `qwen3.5-2b-npu`: `f32` `c1=12,686 / h1=4,713 / h2=2,796 ms`
-      (`137.18 MiB`, `IDENTICAL`) | `q8_rot` `93.05 MiB` `IDENTICAL` |
-      `k8v4_rot` `89.29 MiB` `IDENTICAL` | `q4_rot` `h1=4,602 / h2=2,771 ms`
-      (`85.54 MiB`, `DIFF@310` trailing period).
-    - `qwen3.5-4b-npu`: `f32` `c1=24,191 / h1=10,545 / h2=7,087 ms`
-      (`361.28 MiB`, `IDENTICAL`) | `q8_rot` `243.60 MiB` (`DIFF@111`) |
-      `k8v4_rot` `233.58 MiB` (`DIFF@111`) | `q4_rot`
-      `h1=9,467 / h2=5,996 ms` (`223.57 MiB`, `IDENTICAL`).
-    - `lfm3-vl-2b-npu` (non-fused CPU attention + sliding-window):
-      `f32` `c1=62,917 / h1=60,676 / h2=26,325 ms` (`63.77 MiB`, `IDENTICAL`) |
-      `q8_rot` `19.44 MiB` (`3.28×`, **`IDENTICAL`** — rotation fixed unrotated
-      `q8_blocked` `DIFF@344`) | `k8v4_rot` `h1=44,515 / h2=19,448 ms`
-      (`15.66 MiB`, `4.07×`, **`IDENTICAL`**) | `q4_rot`
-      **`c1=46,491 / h1=43,852 / h2=21,979 ms`** (`11.89 MiB`, **`5.36×`**,
-      **`IDENTICAL`**).
+- **Prefix cache and snapshot KV format**: `MBUFO_NPU_KV_CACHE_FORMAT` is `f32` by default; `q8`,
+  `k8v4` and `q4` are optional and share `blocked_kv_codec.hpp` with the GPU. Snapshots of
+  `lfm3-vl-2b-npu` are 63.8 MiB in `f32`, 19.4 MiB in `q8`, 15.7 MiB in `k8v4` and 11.9 MiB in `q4`,
+  with the same output.
+- **Tokenizer and LM-head vocabulary**: Qwen3.5 `tokenizer.json` has `248,077` tokens while the
+  logits have `248,320`; pad `ConstraintVocabulary` to `vlm_lm->vocab()` with empty, non-stop pieces.

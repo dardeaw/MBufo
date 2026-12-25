@@ -190,8 +190,7 @@ if written in the model card.
   stay correct. Declare `RequiresTargetHiddenStates` and the exact
   `TargetHiddenLayerIds` the head consumes.
 - Measure acceptance and the end-to-end gain on the real workload and record
-  both. A draft that does not pay for itself ships off by default, with the
-  result in `EXPERIMENTS.md`.
+  both. A draft that does not pay for itself ships off by default.
 
 ### 2.8 Serving runner and batching (`src/cli/serve/text_model_runner.hpp`, [MIXED_BATCH.md](MIXED_BATCH.md))
 
@@ -286,7 +285,7 @@ src/models/<model>/
   draft_*.{hpp,cpp}     # optional speculative head(s)
   reference.{hpp,cpp}   # CPU reference for oracles
 tests/models/<model>/   # labelled tests
-docs/models/<model>/    # README, BENCHMARKS, QUALITY, EXPERIMENTS
+docs/models/<model>/    # README, BENCHMARKS, QUALITY
 ```
 
 ## 4. Serve registration touch points
@@ -344,8 +343,7 @@ build, registration, smoke on an isolated port, docs, known gaps) and add:
 - [ ] Section 2 answers written in the model card (attention groups, MoE
       geometry, formats, continuation, speculation, KV modes, batching).
 - [ ] Registry validation passes at load (no contract problems).
-- [ ] `docs/models/<model>/` has `README.md`, `BENCHMARKS.md`, `QUALITY.md`,
-      `EXPERIMENTS.md`; missing cells are marked TODO.
+- [ ] `docs/models/<model>/` has `README.md`, `BENCHMARKS.md`, `QUALITY.md`; missing cells are marked TODO.
 - [ ] Every accepted gap is listed in the card (unmeasured timings, unsupported
       modes, refused options).
 - [ ] No diagnostic hooks, dump env vars, probe tests or debug prints remain

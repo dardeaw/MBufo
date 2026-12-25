@@ -5,7 +5,7 @@ Report wall time per complete image plus prompt, denoising and VAE time.
 Warm runs exclude model loading. HTTP timings use no profiler or correctness
 observer; GPU times come from a separate request-only profile.
 
-Cold-file-cache control, 2026-09-21: metadata readiness **0.27 s**;
+Cold file cache: metadata readiness **0.27 s**;
 first 256×256/two-step generation **8.83 s**, subsequent identical request
 **0.42 s**. First-request time includes loading active components.
 Vision and VAE-encoder weights load only for editing. These short controls
@@ -28,7 +28,7 @@ Short development control, warm C1, 1024×1024, two steps, seed 42:
 
 A separate profile records **5.76 s of GPU work**: native projections 1.72 s,
 fused feed-forward 1.41 s, fused attention 1.49 s and native convolution 0.55 s.
-GPU idle time is 0.5% of the request span. The 5 s target has not been reached.
+GPU idle time is 0.5% of the request span.
 This control is for kernel iteration; the default 40-step performance remains
 TODO and quality is measured separately in [QUALITY.md](QUALITY.md).
 

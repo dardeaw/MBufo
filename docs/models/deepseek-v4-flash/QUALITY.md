@@ -7,7 +7,7 @@ weights and DSpark sidecar are [pinned](artifacts/model-identities.json).
 | Check | Retained result |
 | --- | --- |
 | DSpark greedy replay | 736/736 token choices match AR; maximum full-logit error 0, through C8 / 16K |
-| HTTP AR/DSpark, C1/2/4/6/8 | All 63 tg128 responses match fresh AR; mixed/repetitive prompts, September 24 |
+| HTTP AR/DSpark, C1/2/4/6/8 | All 63 tg128 responses match fresh AR; mixed/repetitive prompts |
 | Sparse-indexer boundary | DSpark C1 and AR C2: 0/128 token differences, bit-identical full logits |
 | Reproducibility | 1280/1280 choices and 20 full-logit vectors repeat exactly |
 | Sampling / sessions | p/q acceptance, residual correction, seeded replay, EOS/cancellation, three-turn continuation and disk restore pass |
@@ -38,7 +38,7 @@ replay. Keep full-logit captures outside Git; do not relax quality gates.
 
 ## Benchmark method
 
-September 24, 2026; same target/sidecar, greedy, thinking off, pp2048/tg128,
+Same target/sidecar, greedy, thinking off, pp2048/tg128,
 one warmed sample per point. Depth is cached prefix length. C1/2/4/6/8 prefill
 all sessions from a C1 prompt checkpoint before timed decoding, preserving
 prefill arithmetic; rates sum individual decode rates. Loading uses cold files,

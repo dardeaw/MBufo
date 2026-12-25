@@ -1,7 +1,5 @@
 # OpenAI-Compatible Server
 
-Status: implemented subset, 2026-09-25
-
 ## Purpose
 
 The server exposes a focused OpenAI-compatible API while keeping inference,
@@ -1413,12 +1411,6 @@ force one token-limit stop, recall the fact, update it and recall the update.
 Compare greedy AR/speculative token traces and repeat each sampled mode with the
 same seed. Mix EOS and token-limit stops rather than testing only fixed-length
 generation. This is a session/replay check, not a capability or distribution test.
-
-2026-09-19: six-turn greedy AR/speculative traces matched for DS4/DSpark,
-Flash-Next/MTP and Qwen27B Q4/Q8 with the Q4 DFlash2 draft. Speculative runs
-repeated exactly at temperature 0.6, seed 7, with a 32-token turn limit.
-Two simultaneous Qwen27B Q4/DFlash2 HTTP conversations also retained independent
-facts through six turns, with streaming and memory-cache reuse.
 
 DSpark's short boundary check is available without the complete serving suite:
 

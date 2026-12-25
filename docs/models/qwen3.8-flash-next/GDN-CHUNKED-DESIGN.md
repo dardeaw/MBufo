@@ -1,9 +1,7 @@
 # GDN chunked kernel design (draft)
 
 Status: draft, not implemented, not validated. The quality gate needs a GPU
-session; everything below that can be settled without one has been settled in
-[the feasibility study](EXPERIMENTS.md#gdn-chunked-feasibility-october-31-2026)
-and [the precision yardstick](EXPERIMENTS.md#float16-gdn-against-an-accepted-yardstick-october-31-2026).
+session.
 
 ## Target
 

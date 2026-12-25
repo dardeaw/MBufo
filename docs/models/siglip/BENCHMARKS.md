@@ -1,19 +1,8 @@
 # SigLIP benchmarks (NPU + CPU)
 
-Execution path: `PaddleGraphRunner` vision tower (NPU flash attention for long sequences; `head_dim 72` padded to `128`). FLM v1.0.16 comparison: **N/A**.
+100 images, Strix Halo. FLM does not support this model.
 
-## Measured Performance (100 images, `npu_vision_v1`, from [README](README.md))
-
-| Model | Host runner (100 images) | NPU attention (100 images) | Speedup |
-| --- | ---: | ---: | ---: |
-| `siglip-base` | 9.8 s | **9.4 s** | 1.04x |
-| `siglip-so400m` | 132.5 s | **80.9 s** | **1.64x** |
-
-## Correctness (100 English image/caption pairs)
-
-| Model | torch i2t / t2i | Host runner | NPU attention |
-| --- | --- | --- | --- |
-| `siglip-base` | `0.99 / 1.00` | Identical (cos **1.000000**) | Identical recall (min cos **0.99982**) |
-| `siglip-so400m` | `0.99 / 0.99` | Identical (cos **1.000000**) | Identical recall (min cos **0.99975**) |
-
-- Windows `siglip-base` smoke PASS (`34f65530`, bundle generator in `tools/`).
+| Model | Time | Recall image to text / text to image | Cosine against FP32 |
+| --- | ---: | --- | ---: |
+| `siglip-base` | 9.4 s | 0.99 / 1.00, same as PyTorch | 0.99982 or better |
+| `siglip-so400m` | 80.9 s | 0.99 / 0.99, same as PyTorch | 0.99975 or better |

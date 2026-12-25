@@ -42,8 +42,7 @@ mbufo serve llm --model <models-dir>/qwen4-35b-a3b/MXFP4_MOE/Qwen4-35B-A3B-MXFP4
 
 Speculative decoding is **opt-in per launch**: add `--speculative mtp
 --mtp-model <sidecar>` or `--speculative dflash2 --dflash-model <sidecar>`;
-without it the model decodes autoregressively (AR). From
-v0.45.4 requests with Qwen's default sampling (presence penalty, temperature)
+without it the model decodes autoregressively (AR). Requests with Qwen's default sampling (presence penalty, temperature)
 speculate too. [BENCHMARKS.md](BENCHMARKS.md) labels every table AR or MTP and
 names the KV type.
 

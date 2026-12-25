@@ -29,7 +29,6 @@ complete trajectories are not a broad typography/composition/perceptual corpus.
 BF16 reduction order prevents bit-identical images across runtimes. Edit seeds
 bind reference pixels to avoid reusing the noise that generated a source image;
 cross-runtime comparisons must share actual noise, not just a numeric seed.
-Latest full-resolution edit qualification: October 2, 2026.
 
 ## Reproduce
 

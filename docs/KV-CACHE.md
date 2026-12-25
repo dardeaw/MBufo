@@ -441,7 +441,7 @@ Qwen27B and Flash-Next use the same options with these meanings:
 | --- | --- |
 | `--cache-ram-bytes` | The automatic and explicit sizing above, as a cap. Pinned 64 KiB pages for up to about 89% of it are committed as captures need them, in equal steps of about 1 GiB, and stay committed; the rest is reserved for cache metadata, which grows with use. The pages hold checkpoint state, KV rows, partial tails and idle-session spill. There is no separate spill budget. |
 | `--cache-disk-bytes` | Counts referenced, temporary and orphaned files. A lower budget at startup removes temporaries and orphans, then the oldest checkpoints by creation order: use history does not survive a restart. |
-| `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size stream through it. Its size did not change restore or write speed (#562), and a larger value only took pinned RAM and device heap. Earlier advice to raise staging no longer applies. |
+| `--cache-disk-staging-bytes` | Ignored, with an `event=option_ignored` warning. Disk transfers use an internal 1 MiB pinned buffer; checkpoints of any size stream through it. |
 | `--cache-disk DIR` | Owned by one Qwen27B or Flash-Next server. A second one fails at startup, before committing its RAM budget, with an ownership error naming the directory. Other models do not take this lock. Startup removes earlier-release `*.kvc` and `.tmp-*` files from the directory, including those of another model's server sharing it. |
 
 The 128-record limit stays internal. The following measured sizes and timings
@@ -483,8 +483,7 @@ free pages **(measured)**. Captures run on the scheduler thread, so concurrent
 requests pause for that long too; an 8 GiB budget fills in eight steps. When the
 kernel must first reclaim page cache, such as the model files read at load, a
 step takes longer: a 157K-token turn that retained 4.8 GB right after a restart
-spent about 3.5 s growing in 256 MiB steps. The eager pool paid the same reclaim at startup; at a
-17 GiB budget model load took 29–39 s against 16 s now **(measured)**. Segments
+spent about 3.5 s growing in 256 MiB steps. Segments
 cannot be joined, so a payload stays within one, and each edge strands space
 that a ~140 MB private state cannot use; equal segments of about 1 GiB keep that
 small. A step is skipped while the host would keep less than 4 GiB available
@@ -492,8 +491,7 @@ small. A step is skipped while the host would keep less than 4 GiB available
 what it has committed, evicting as at a full budget, and tries again a second
 later. Until the cache fills, the host keeps the remaining memory, including the
 page cache that holds recent disk checkpoints, so a restore soon after a
-restart reads them from memory. A cache that has filled keeps its footprint, as
-the old cache did; the advice above on explicit budgets for co-resident servers
+restart reads them from memory. A cache that has filled keeps its footprint; the advice above on explicit budgets for co-resident servers
 still applies.
 
 ## The disk tier

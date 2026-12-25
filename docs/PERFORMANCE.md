@@ -1,7 +1,5 @@
 # Strix Halo Performance Engineering
 
-Status: stable guidance, 2026-08-19.
-
 This document defines the measurement and promotion rules for performance
 work. Current model numbers belong in `docs/models/<model>/BENCHMARKS.md`; issue
 comments and local artifacts hold detailed experiment history.

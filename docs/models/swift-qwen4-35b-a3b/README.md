@@ -39,7 +39,7 @@ requests to turn thinking off run at `low`.
 
 ## Status
 
-Checked on 2026-12-25 with MTP and `q8` KV:
+Checked with MTP and `q8` KV:
 
 | Check | `Q4_K_XL` | `Q8_0` |
 | --- | --- | --- |

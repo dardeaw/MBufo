@@ -1,7 +1,7 @@
 # Qwen3-ASR quality
 
 **The 15.05-second English fixture reproduces all 49/49 official greedy token
-IDs and the transcript.** Qualified September 21, 2026, with the original
+IDs and the transcript.** Qualified with the original
 1.7B BF16 checkpoint, official text eager / audio SDPA attention.
 
 | Check | Result |

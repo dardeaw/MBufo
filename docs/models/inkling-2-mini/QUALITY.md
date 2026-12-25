@@ -46,7 +46,7 @@ gates, MoE, router ids/weights/logits, post-convs).
 
 ## KV cache modes
 
-`f16`, `q8` and `k8v4` were checked on 2026-12-25 with prompts of 138, 255, 480,
+`f16`, `q8` and `k8v4` were checked with prompts of 138, 255, 480,
 938, 2,082, 4,103, 8,008 and 25,139 tokens, greedy, without speculative
 decoding. Every mode repeats its own output exactly across server restarts
 (three for `f16`, two each for `q8` and `k8v4`).

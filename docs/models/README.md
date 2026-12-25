@@ -52,9 +52,8 @@ Model weights are downloaded separately and are not part of the runtime package.
 Each model folder may contain:
 
 - `README.md`: model card, acquisition, usage and modes.
-- `BENCHMARKS.md`: retained measurements, FLM / llama.cpp comparisons, correctness summary, scope/date and TODO cells.
+- `BENCHMARKS.md`: latest measurements, FLM / llama.cpp comparisons and correctness.
 - `QUALITY.md`: measured quality, reference/scope, replay guarantees and unresolved gaps.
-- `EXPERIMENTS.md`: short retained/rejected decisions.
 - `artifacts/`: machine-readable results/calibration, when present.
 
 See [benchmark methodology](../BENCHMARKS.md#3-methodology).

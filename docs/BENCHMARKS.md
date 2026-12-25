@@ -1,6 +1,6 @@
 # MBufo Benchmarks
 
-Latest results only. How each model was measured, older runs and correctness details are in its card,
+Latest results only. Details of each model are in its card,
 `docs/models/<model>/BENCHMARKS.md`.
 
 ## 1. GPU (HIP, `gfx1151` Strix Halo)
@@ -39,20 +39,20 @@ MBufo into 200.
 
 | Model | Metric | MBufo | FLM v1.0.16 | vs FLM | Correctness | Details |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| Qwen3.5-2B | First token | **0.55 s** | 1.04 s | **1.9x** | Pass | [Card](models/qwen3.5-4b/BENCHMARKS.md) |
-| | Output | **36.1 tok/s** | 28.1 tok/s | **1.28x** | | |
-| | 4 clients, total | **67 tok/s** | 22.8 tok/s | **2.9x** | | |
-| Qwen3.5-4B | First token | **1.04 s** | 1.24 s | **1.2x** | Pass | [Card](models/qwen3.5-4b/BENCHMARKS.md) |
-| | Output | 15.6–16.2 tok/s | **17.2 tok/s** | 0.91–0.94x | | |
-| | 4 clients, total | **19.2 tok/s** | 15.6 tok/s | **1.23x** | | |
-| Qwen3-VL-2B | First token | 0.63 s | N/A | — | Pass | [Card](models/qwen3-vl-2b/BENCHMARKS.md) |
-| | Output | 35.8 tok/s | N/A | — | | |
-| LFM3-VL-2B | First token | 1.02 s | N/A | — | Pass | [Card](models/lfm3-vl-2b/BENCHMARKS.md) |
-| | Output | 59.5 tok/s | N/A | — | | |
-| InternVL2.5-1B | First token | 0.52 s | N/A | — | Pass | [Card](models/internvl2.5-1b/BENCHMARKS.md) |
+| Qwen3.5-4B | First token | **0.86 s** | 1.26 s | **1.5x** | Pass | [Card](models/qwen3.5-4b/BENCHMARKS.md) |
+| | Output | **23.1 tok/s** | 17.2 tok/s | **1.34x** | | |
+| | 4 clients, total | **39.5 tok/s** | 15.3 tok/s | **2.6x** | | |
+| Qwen3.5-2B | First token | **0.51 s** | 1.06 s | **2.1x** | Pass | [Card](models/qwen3.5-4b/BENCHMARKS.md) |
+| | Output | **51.3 tok/s** | 28.0 tok/s | **1.8x** | | |
+| | 4 clients, total | **72 tok/s** | 23 tok/s | **3.1x** | | |
+| Qwen3-VL-2B | First token | 0.53 s | N/A | — | Pass | [Card](models/qwen3-vl-2b/BENCHMARKS.md) |
+| | Output | 51.5 tok/s | N/A | — | | |
+| LFM3-VL-2B | First token | 1.06 s | N/A | — | Pass | [Card](models/lfm3-vl-2b/BENCHMARKS.md) |
+| | Output | 56.5 tok/s | N/A | — | | |
+| InternVL2.5-1B | First token | 0.45 s | N/A | — | Pass | [Card](models/internvl2.5-1b/BENCHMARKS.md) |
 | | Output | 161 tok/s | N/A | — | | |
-| GOT-OCR2 | First token | 0.77 s | N/A | — | Pass | [Card](models/got-ocr2/BENCHMARKS.md) |
-| | Output | 154 tok/s | N/A | — | | |
+| GOT-OCR2 | First token | 0.79 s | N/A | — | Pass | [Card](models/got-ocr2/BENCHMARKS.md) |
+| | Output | 155 tok/s | N/A | — | | |
 
 ### Audio (ASR / TTS)
 
@@ -60,8 +60,8 @@ MBufo into 200.
 | --- | --- | ---: | ---: | ---: | --- | --- |
 | Whisper-V3-Turbo | First request | **1,117 ms** | 2,294 ms | **2.05x** | Pass | [Card](models/whisper-v3-turbo/BENCHMARKS.md) |
 | | Warm | **1,114–1,123 ms** | 1,169 ms | 1.04x | | |
-| Qwen3-ASR 1.7B | 11 s of speech | 1,176 ms | N/A | — | Pass | [Card](models/qwen3-asr/BENCHMARKS.md) |
-| Qwen3-TTS 12Hz 1.7B | 4.1 s of speech | 2.0 s (RTF 0.48) | N/A | — | Pass | [Card](models/qwen3-tts/BENCHMARKS.md) |
+| Qwen3-ASR 1.7B | 11 s of speech | 870 ms | N/A | — | Pass | [Card](models/qwen3-asr/BENCHMARKS.md) |
+| Qwen3-TTS 12Hz 1.7B | 5.9 s of speech | 2.7 s (RTF 0.45) | N/A | — | Pass | [Card](models/qwen3-tts/BENCHMARKS.md) |
 
 ### Decision, Embedding, Reranker & Vision Encoders
 
@@ -89,9 +89,9 @@ One image at each model's default size and steps, model already loaded.
 
 | Model | Size | Steps | MBufo | FLM v1.0.16 | Correctness | Details |
 | --- | --- | ---: | ---: | --- | --- | --- |
-| FLUX.2-klein-4B | 512×512 | 4 | 11.5 s | N/A | Pass | [Card](models/flux2-klein-4b/BENCHMARKS.md) |
-| Z-Image-Turbo | 512×512 | 5 | 20.0 s | N/A | Pass | [Card](models/z-image-turbo/BENCHMARKS.md) |
-| MOSS-Image-SFT | 512×512 | 9 | 52.5 s | N/A | Pass | [Card](models/moss-image/BENCHMARKS.md) |
+| FLUX.2-klein-4B | 512×512 | 4 | 11.2–12.0 s | N/A | Pass | [Card](models/flux2-klein-4b/BENCHMARKS.md) |
+| Z-Image-Turbo | 512×512 | 5 | 19.8–20.2 s | N/A | Pass | [Card](models/z-image-turbo/BENCHMARKS.md) |
+| MOSS-Image-SFT | 512×512 | 9 | 52.3 s | N/A | Pass | [Card](models/moss-image/BENCHMARKS.md) |
 
 ---
 ## 3. Methodology

@@ -3,11 +3,10 @@
 Nix release on gfx1151. Current qualified end-to-end timing matrix is **TODO**;
 component traces and extrapolations are not complete-generation measurements.
 
-2026-09-21 loading control: metadata-only HTTP readiness **0.17 s**.
+Loading: metadata-only HTTP readiness **0.17 s**.
 The first four real prompt-encoder layers over six tokens take **1.48 s**,
 including **0.83 s** summed batch loading and **0.21 s** GPU execution;
 loading overlaps compute. Peak retained device memory is **1.88 GiB**.
-Output is byte-identical to the previous loader. No full video was generated.
 
 | Preset | Single request wall | Peak resident memory | Delivery quality |
 | --- | ---: | ---: | --- |
@@ -20,7 +19,7 @@ Output is byte-identical to the previous loader. No full video was generated.
 One worker executes jobs, with one queued job. There is no parallel C>1 model
 execution; throughput/queue latency measurements are **TODO**.
 
-## Native DiT components — 2026-09-21
+## Native DiT components
 
 gfx1151, ROCm 7.2.3, BF16 inputs/output, 56 heads of width 128. Kernel
 measurements use the production compiler flags; real-weight block controls

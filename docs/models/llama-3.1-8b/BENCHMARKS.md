@@ -8,7 +8,7 @@ on the shared Llama engine path.
 | Check | Result |
 | --- | --- |
 | Greedy equivalence (sha256) | `ef35dd2da9888bae` |
-| Tool matrix T1 auto / T2 forced / T3 multiturn / T4 stream | PASS after bare-JSON tool grammar fix (model emits bare JSON calls; grammar `ends_output` wired) |
+| Tool matrix T1 auto / T2 forced / T3 multiturn / T4 stream | PASS |
 | Decode attention | `IFlashDecodeKernel` FlashSink singleton |
 
 ## TODO

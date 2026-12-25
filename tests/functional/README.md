@@ -91,7 +91,7 @@ nix develop -c python3 tests/functional/generation_quality.py \
 The reports contain `code` and `code-think` entries from `chat_result`, including
 text and finish reason. This executes the reviewed generated Python on the
 development host. The requests and measurement scope are recorded in the
-[Qwen27B quality notes](../../docs/models/qwen3.8-27b/QUALITY.md#october-21-coding-and-prose-follow-up).
+[Qwen27B quality notes](../../docs/models/qwen3.8-27b/QUALITY.md).
 
 `prompt_lookup_workflows.py` checks extraction, generated URI tests and edits
 after a long source archive against an already running Flash-Next MTP server:

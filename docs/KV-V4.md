@@ -49,11 +49,8 @@ another model with a different mode does not change it.
 
 ## Values are never rotated
 
-Flash-Next and Qwen4-35B used to apply the 4-bit key
-rotation (`MBUFO_KV_Q4_ROT`) to outlier value blocks. The matrix-core prefill
-reader undid it for keys only, so those values were read wrong: Qwen4-35B
-called plain short questions garbled, and Flash-Next called a Chinese one
-nonsensical. Values are now stored without rotation and both answer normally.
+The 4-bit key rotation (`MBUFO_KV_Q4_ROT`) applies to keys only. The matrix-core
+prefill reader undoes it for keys, so rotated values would be read wrong.
 
 ## What was measured
 

@@ -4,25 +4,14 @@ AMD Strix Halo `gfx1151`, 128 GB unified memory. MBufo versus llama.cpp
 `b11069`, using the same Q4_K_XL / Q8_K_XL targets and Q4_K_M DFlash2 draft.
 MBufo uses its adaptive controller. HTTP, greedy, thinking off.
 
-All MBufo rows were refreshed October 19, 2026 on `11813e51` (wave64
-verification attention, rebased on main `23fd87dc`). DFlash2 completions match
-the earlier October 19 rows at every depth; decode gains grow with depth.
-AR pp, multi-user rates and memory match matched main controls; their changes
-from September predate this revision. All llama.cpp measurements are unchanged.
-
-The [component-cache refresh](artifacts/component-cache-review.json) has separate
-per-request short-history controls and remains under qualification. These
-throughput tables retain their dates and do not qualify the new cache wiring.
-
 Positive gain favors MBufo.
 [Quality and measurement details](QUALITY.md) · [Model identities](artifacts/model-identities.json)
 
-## December 25 standard harness
+## Standard harness
 
 `tools/bench/v2fast_bench.py` through the HTTP server: DFlash2 `Q4_K_M` draft,
 `--kv-quant f16`, `-c 262144`, one session, cold prompts, thinking off in the
-request, server default sampling (temp 1.0, top-p 0.95, top-k 20). One request
-per cell, except that FP4-FAST at 2K is the median of nine.
+request, server default sampling (temp 1.0, top-p 0.95, top-k 20).
 
 | Prompt target | UD-Q4_K_XL prefill | Q4_0 ROCmFP4-FAST prefill |
 | ---: | ---: | ---: |
@@ -39,96 +28,6 @@ per cell, except that FP4-FAST at 2K is the median of nine.
 | json | 42.0 tok/s | 44 / 65 | 38.8 tok/s | 45 / 65 |
 | code | 52.6 tok/s | 104 / 112 | 47.4 tok/s | 104 / 115 |
 | repetitive | 54.2 tok/s | 90 / 95 | 49.5 tok/s | 90 / 95 |
-
-FP4-FAST measures the same at 2K before this revision (417 against 424 tok/s at
-1,852 tokens), so the older 534 tok/s README figure is stale, not a regression.
-
-## October 21 focused prefill and sampling comparison
-
-Main `0c03748a` versus `perf/qwen27b-dflash2-speed`, with the same production
-CMake release preset, Nix toolchain (GCC 15.3 / ROCm 7.2.3), weights and
-HTTP benchmark. Q4 target / Q4 DFlash2 draft, C1, pp2048/tg128, greedy,
-thinking off; one warmed sample per cell. Context capacity is 133760.
-This is a two-depth comparison; the October 19 sweep and llama.cpp data below
-retain their original date.
-
-| Mode / workload | Cached depth | Main pp (tok/s) | Candidate pp (tok/s) | Main tg (tok/s) | Candidate tg (tok/s) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| AR | 0 | 634.59 | 635.34 | 12.37 | 12.37 |
-| AR | 32,768 | 452.62 | 460.92 | 11.13 | 11.13 |
-| DFlash2 mixed | 0 | 585.54 | 582.53 | 26.98 | 26.91 |
-| DFlash2 mixed | 32,768 | 413.72 | 422.05 | 21.75 | 21.74 |
-| DFlash2 repetitive | 0 | 584.43 | 576.56 | 64.96 | 76.51 |
-| DFlash2 repetitive | 32,768 | 442.15 | 450.42 | 24.02 | 53.93 |
-
-Every completion hash and prompt/cache count matches main. Prompt lookup
-skips neural drafting for verified copies: repetitive generation improves
-17.8% at d0 and 124.5% at 32K. Mixed generation stays within 0.3%; prefill
-changes range from −1.3% to +2.0%. AR retains the first-stage measurements;
-the later changes affect speculative proposals and four-token verification.
-Mixed rows retain the pre-boundary-fix measurements: those requests have no
-lookup copies. Repetitive rows use the final build.
-The bounded sampling selector separately takes 84–86 µs versus 125–128 µs
-for the full vocabulary sort; these greedy rows do not measure that gain.
-
-Default-sampled public workflow substitutes use the same frozen 8K archive.
-Extraction produces the same 720 tokens at 68.90 → 68.95 tok/s. Generated URI
-tests pass against correct code and three injected bugs at 59.48 → 62.59
-tok/s (465 → 449 output tokens). A file-edit tool call produces identical
-187-token contents at 55.83 → 59.84 tok/s; both builds omit the required final
-newline, so that strict fixture fails and its later agent steps are unqualified.
-These observations are not a complete agent benchmark.
-
-A separate matched default-sampled copying fixture improves 70.40 → 77.15
-tok/s. Two/four concurrent copies improve approximately 50.4 → 54.9 and
-27.5 → 30.0 tok/s per request, with identical outputs and cache work.
-
-The older repetitive 32K row below is a different history and completion:
-32,733 cached / 2,023 prefilled tokens and 109/114 accepted drafts, versus
-32,767 / 2,055 and 84/182 on current main. The candidate accepts 108/120
-proposals on that same current history. The older 51.20 tok/s therefore
-is not a matched control for current main's 24.02 tok/s.
-Functional timing limitations are recorded in [QUALITY.md](QUALITY.md#october-21-prefill-and-sampling-review).
-
-## October 21 sampled coding and prose follow-up
-
-The five-token IQ4_XS verification change is measured against the previous
-branch commit `77c82ecb`, with the same Q4 target/draft, release toolchain,
-HTTP requests, seed 31 and default sampling. Thinking is off for these two
-requests; each follows a one-token warm request and completes before its
-1,536-token output limit. These are fresh code/prose generation, not literal
-copying workloads.
-
-| Request | Output tokens | Previous branch tg (tok/s) | Candidate tg (tok/s) |
-| --- | ---: | ---: | ---: |
-| Implement interval merging and its tests | 720 | 54.07 | 54.12 |
-| Explain throughput and latency | 347 | 24.67 | 24.84 |
-
-Outputs, draft counts and cache work are identical. Coding remains effectively
-flat; prose improves about 0.7%. A focused coding replay measures
-54.09 → 54.16 tok/s. Its earlier maximum-token-pause flag remains inconclusive;
-see [quality](QUALITY.md#october-21-coding-and-prose-follow-up).
-The request-bounded diagnostic profiles account for roughly 97% of wall time
-in kernels. Faster cold-weight five-token FFN projections therefore translate
-to a small complete-model gain, not their isolated 7–14% improvement.
-
-Against original main `0c03748a`, the complete branch measures code generation
-at 54.91 → 54.11 tok/s (817 → 720 output tokens) and prose at
-21.99 → 24.81 tok/s (348 → 347 tokens). Those sampled completions differ;
-they are workload observations, not the identical-output kernel comparison
-above. A finished thinking/code request matches main exactly at 3,377 tokens,
-47.46 → 47.53 tok/s. The interval and retry implementations pass independent
-behavior checks.
-
-The final standard pp2048/tg128 mixed controls retain main's complete output,
-prompt/cache and draft counts. No full sweep was repeated:
-
-| Cached depth | Main pp (tok/s) | Candidate pp (tok/s) | Main tg (tok/s) | Candidate tg (tok/s) |
-| ---: | ---: | ---: | ---: | ---: |
-| 0 | 585.54 | 579.34 | 26.98 | 27.01 |
-| 32,768 | 413.72 | 420.90 | 21.75 | 21.83 |
-
-The October 19 sweep and all llama.cpp rows remain unchanged.
 
 ## Single user, autoregressive
 
@@ -169,8 +68,7 @@ Approximately pp2048 / tg128; depth is the cached prefix in tokens.
 ## Single user, DFlash2
 
 pp is the highest measured rate per engine and depth across mixed/repetitive
-text. Output-consistency controls and their dated scope are recorded in
-the [quality details](QUALITY.md#meaning-of-exact).
+text. See the [quality details](QUALITY.md#meaning-of-exact).
 
 <!-- bench:single-dflash2-q4 -->
 | Qwen27B Q4 DFlash2<br>Depth (tokens) | MBufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | MBufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | MBufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
@@ -281,10 +179,9 @@ C1, context capacity 262144, DFlash2. Cold target/draft files to HTTP readiness.
 
 ## Memory occupation
 
-C1, context capacity 262144, AR. Peak memory reported by HIP. Main `23fd87dc`
-gives the same peaks. MBufo now loads the vision projector by default, and HIP
-counts retained RAM prompt snapshots: with `--cache-ram-bytes 1073741824`, Q4
-peaks at 39.14 GiB in both rows.
+C1, context capacity 262144, AR. Peak memory reported by HIP, with the vision
+projector and retained prompt snapshots. With `--cache-ram-bytes 1073741824`, Q4
+peaks at 39.14 GiB.
 
 <!-- bench:memory-q4 -->
 | Qwen27B Q4 AR<br>Workload | MBufo GiB | llama.cpp GiB | Gain |
@@ -306,11 +203,11 @@ peaks at 39.14 GiB in both rows.
 
 ![Memory occupation](artifacts/charts/memory-q8.svg)
 
-## Both engines at their defaults (2026-12-25)
+## Both engines at their defaults
 
 UD-Q4_K_XL, DFlash2 on both sides, greedy, 384 generated tokens, one session. MBufo:
 blocked-Q8 KV and its default draft length. llama.cpp `4066b9d40` (HIP): F16 KV,
-default batch size and draft length. Nothing was tuned.
+default batch size and draft length.
 
 | | MBufo | llama.cpp | Delta |
 | --- | ---: | ---: | ---: |

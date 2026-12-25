@@ -4,7 +4,7 @@ Native BF16 safetensors speech recognition on gfx1151. The 1.7B checkpoint is
 supported; 0.6B, forced alignment and audio GGUFs are unsupported. Python runs
 only offline reference checks. Generation is deterministic greedy decoding.
 
-[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md) · [Experiments](EXPERIMENTS.md)
+[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md)
 
 ```sh
 nix develop -c hf download Qwen/Qwen3-ASR-1.7B \

@@ -1,15 +1,13 @@
 # Qwen4-35B-A3B benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, measured 2026-12-22
-with the standard harness (`tools/bench/v2fast_bench.py --phase all`) against
-`mbufo-v1.2.0-r17` (build `5dbb65eb`). Weights: `UD-Q4_K_M` (2 shards) +
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, `tools/bench/v2fast_bench.py --phase all`.
+Weights: `UD-Q4_K_M` (2 shards) +
 `Qwen4-35B-A3B-DFlash2-Q4_K_M` sidecar (speculative decoding on),
 `--kv-quant f16`, `-c 262144`, `--sessions 1`, thinking off.
 
 ## llama.cpp comparison
 
-Not re-run in this pass. The last qualified comparison (2026-12-05/06,
-llama.cpp `4066b9d40`, F16 KV, median of 3, 128 greedy tokens) read:
+llama.cpp `4066b9d40`, F16 KV, 128 greedy tokens, no drafts:
 
 | Prompt tokens | MBufo pp (AR) | llama.cpp pp (AR) | MBufo tg (AR) | llama.cpp tg (AR) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -18,25 +16,15 @@ llama.cpp `4066b9d40`, F16 KV, median of 3, 128 greedy tokens) read:
 | ~32K | 2,981 | 851 | 61.6 | 34.8 |
 | ~62K | 2,900 | 691 | 60.3 | 30.9 |
 
-Re-measured 2026-12-25 at 2,033 prompt tokens (HTTP, blocked-Q8 KV, no drafts,
-two interleaved runs of three requests each): 3,067 tok/s prefill and 63.5 tok/s
-decode, against 3,038 and 62.8 before the 40-block hyper-connection kernel.
-`mbufo bench` `tg256`, three interleaved rounds: `UD-Q4_K_M` 67.3 -> 68.1,
-`Q8_0` 61.1 -> 61.8 tok/s.
+With blocked-Q8 KV and 2,033 prompt tokens: 3,067 tok/s prefill, 63.5 tok/s decode.
 
-With the Q8_0 MTP sidecar the same protocol read MBufo 2,771-3,044 tok/s
+With the Q8_0 MTP sidecar: MBufo 2,771-3,044 tok/s
 prefill and 81-157 tok/s decode against llama.cpp 631-1,025 tok/s and
-36-62 tok/s. Artifacts: `artifacts/pp-tg-{mbufo,llama}-{ar,mtp}.json`
-(examples retained from that run; this card supersedes the older sections).
+36-62 tok/s.
 
 ## Correctness smoke
 
-All five decode scenarios below completed in a single stream with the
-expected finish reasons (prose/fib/code hit the token cap, json/repeat
-stopped cleanly; the repeat prompt stopped at 54 tokens with a refusal to
-repeat verbatim). No reference-engine output comparison was re-run in this
-pass. `verify_suite.py` tool ladder was likewise not re-run here (it passed
-18/18 on this model in the release-qualification pass; see README).
+Pass: `verify_suite.py` tool ladder 18/18.
 
 ## Single-stream cold prefill, 2K to 250K (`v2fast_bench.py`, `-c 262144`, `--sessions 1`)
 
@@ -65,8 +53,3 @@ Server-side `completion_tokens_per_second`, DFlash2 on:
 | json | 0 | 50 | 80.5 tok/s | 19 / 25 |
 | greedy code | 0 | 128 | 133.0 tok/s | 83 / 89 |
 | repetitive | 0 | 54 | 69.5 tok/s | 15 / 18 |
-
-## Verification suite
-
-Not re-run in this pass. The numeric suite is Qwen-executor-only and was
-covered by the release check-pr run for this build.

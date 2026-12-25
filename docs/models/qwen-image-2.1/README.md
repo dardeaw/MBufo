@@ -52,9 +52,8 @@ jq -r '.data[0].b64_json' response.json | base64 --decode > output.png
 | `background` | `auto`, `transparent`, or `opaque` (composite over white). |
 
 Edit noise combines `seed` with the resized reference pixels. The same edit
-replays exactly, including after restarting the server, while editing an image
-with its generation seed no longer reuses its original noise. Seeded edits
-therefore differ from older MBufo releases; generation seeds are unchanged.
+replays exactly, including after restarting the server, and editing an image
+with its generation seed does not reuse its original noise.
 
 The official repository recommends 2048²; MBufo follows the pinned Diffusers
 1024² default. Set `size` explicitly for larger output. Output is PNG/base64;
@@ -76,5 +75,4 @@ For larger uploads, raise `--max-request-bytes` and the proxy's body limit.
 `/health`, `/ready` and `/v1/models` are available. Nix `mkMBufoServe` supports
 `modality = "image"` with `model` and `servedModelName`.
 
-[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md) ·
-[Experiments](EXPERIMENTS.md)
+[Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md)

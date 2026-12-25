@@ -480,9 +480,9 @@ explicit approval and `--allow-full-generation`.
 ## Finish
 
 Render the tables, check that every MBufo/reference pair used the same
-workload identity, and keep only concise interpretation notes beside them. Put dates, method,
+workload identity, and keep only concise interpretation notes beside them. Put the method,
 server flags, artifact provenance and reproduction commands in `QUALITY.md`.
 Remove statements the new numbers contradict. Explain any remaining `TODO`
-measurements and `N/A` comparisons separately. Update `EXPERIMENTS.md` only when a measurement changes a
-retained decision. Summarize per table: MBufo, reference, best and worst gain,
+measurements and `N/A` comparisons separately. Replace old
+numbers; history belongs in `CHANGELOG.md`. Summarize per table: MBufo, reference, best and worst gain,
 and every cell where completion hashes or transcripts did not match.

@@ -92,6 +92,17 @@ one, on Linux too, read the
 - Clear stale rows of a device-side KV cache; the kernel still reads the rest of
   the current 16-row block. Test by sending the same seeded request twice.
 
+## Documentation
+
+- Markdown files describe the current state only: the latest numbers and how to use the
+  feature. No old figures, before/after comparisons, measurement dates, version or commit
+  history, abandoned experiments or implementation stories.
+- History goes to `CHANGELOG.md` and nowhere else.
+- When a number changes, replace it; do not add a second table or a dated section.
+- No personal information in any file: no names, accounts, e-mail addresses, host names,
+  private IP addresses, passwords or home-directory paths. Use placeholders such as
+  `<models-dir>` and `127.0.0.1`. Scan the diff before every push.
+
 ## Development
 
 - Keep model code, tests, tools and numerical contracts with their model.

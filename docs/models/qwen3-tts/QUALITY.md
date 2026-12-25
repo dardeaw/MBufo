@@ -3,7 +3,6 @@
 **All three 1.7B variants reproduce seeded WAVs; streamed and buffered PCM
 match exactly on the retained checks.** Upstream comparisons use the original
 BF16 checkpoints and pinned [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS/tree/022e286b98fbec7e1e916cb940cdf532cd9f488e).
-Latest state/loader qualification: September 21, 2026.
 
 | Check | Result |
 | --- | --- |

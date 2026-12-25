@@ -1,4 +1,4 @@
-# Layering rules and file-size policy (post v0.47.0 refactor)
+# Layering rules and file-size policy
 
 ## Layering (dependencies point down only)
 
@@ -50,5 +50,4 @@ size alone):
   preserve anonymous-namespace linkage; splitting further requires
   external-linkage kernels and a symbol audit first.
 
-Existing large files are split opportunistically when touched
-(`inference_backend.cpp` 10024 → per-family runner TUs in v0.47.x).
+Existing large files are split opportunistically when touched.
