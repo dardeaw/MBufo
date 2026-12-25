@@ -3,6 +3,36 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.6.1 (2026-12-26) - Faster drafting for concurrent requests; two conversation mix-up fixes
+
+Patch release since v1.6.0. Figures are Strix Halo.
+
+### Bug fixes
+
+- Qwen: a conversation that shares cached history with another one no longer
+  changes the other's history when it writes over it.
+- Qwen3.8 Flash-Next and Qwen4: a conversation that takes over another's
+  session no longer sees leftovers of the old one.
+
+### Performance
+
+Concurrent requests draft together, and only the drafts most likely to be
+accepted are verified. A single request is as fast as before. Total output with
+the benchmark prompt, v1.6.0 to v1.6.1:
+
+| Model | 2 clients | 4 clients | 8 clients |
+| --- | ---: | ---: | ---: |
+| Muse Glimmer 1.5 | 61.7 to 65.3 tok/s | 63.2 to 84.8 tok/s | 71.8 to 91.1 tok/s |
+| Qwen3.8 27B | 46.9 to 45.1 tok/s | 56.1 to 62.6 tok/s | 67.0 to 79.0 tok/s |
+| Mistral 5 Nano | 89.0 to 102.2 tok/s | 99.6 to 121.8 tok/s | 143.3 to 152.1 tok/s |
+- **Qwen4-35B-A3B, Swift and Qwen3.8 Flash-Next**: requests with a temperature
+  gain about 10% with eight clients.
+
+### Documentation
+
+- Concurrent throughput for Swift Qwen4-35B-A3B, and refreshed numbers for the
+  other models.
+
 ## v1.6.0 (2026-12-25) - Drafts for concurrent requests; MCP on by default
 
 Minor release since v1.5.0. Figures are Strix Halo.
