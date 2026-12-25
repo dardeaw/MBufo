@@ -427,6 +427,30 @@ class FusedGdnDecodeLayerOp final : public IDecodeLayerOp {
     return true;
   }
 
+  /// The one-dispatch kernel keeps conv and recurrent state on the device.
+  [[nodiscard]] bool SyncToHost(kv::GqaKvCache* /*kv*/, std::size_t begin,
+                                std::size_t end, float* gdn_state,
+                                float* gdn_conv_state,
+                                std::string* /*error*/) override {
+    if (!prepared_ || !use_1disp_ || begin >= end)
+      return true;
+    gdn_state_bo_->invalidate();
+    const auto* src = gdn_state_bo_->map<const std::uint16_t*>();
+    for (std::size_t c = 0; c < qkv_dim_; ++c)
+      for (std::size_t t = 0; t < 3u; ++t)
+        gdn_conv_state[c * 3u + t] = fused_detail::Bf16ToF32(
+            src[(c / 1024u * 7u + 4u + t) * 1024u + c % 1024u]);
+    for (std::size_t h = 0; h < spec_.gdn_nvh; ++h) {
+      const std::uint16_t* from = src + off_S_1d_ + h * 4u * 128u * 32u;
+      float* to = gdn_state + h * 128u * 128u;
+      for (std::size_t j = 0; j < 128u; ++j)
+        for (std::size_t i = 0; i < 128u; ++i)
+          to[j * 128u + i] = fused_detail::Bf16ToF32(
+              from[j / 32u * 128u * 32u + i * 32u + j % 32u]);
+    }
+    return true;
+  }
+
   /// Forces the next 1-dispatch step (if enabled) to re-upload host GDN
   /// conv/recurrent state after a snapshot restore or sequence reset.
   void InvalidateDeviceState() noexcept {

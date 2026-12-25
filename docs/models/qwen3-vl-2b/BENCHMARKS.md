@@ -22,3 +22,27 @@ Graph bundle self-generated via `tools/build_qwen3vl_bundle.py` (merged-order po
 | `.55` `chart_00.png` (Phase 5, 2026-12-20) | **No garble** — correctly reads `各組得分: 戊 28, 乙 83, 甲 10, 丙 75` |
 | Windows bundle smoke (`build_qwen3vl_bundle.py`) | PASS — chart read correctly |
 | 50-item smoke set (32 new tokens, greedy vs transformers FP32, see [README](README.md)) | **50/50** identical token streams; counting **15/15**, multiple choice **12/15**; text-only LM **8/8** & **24/24** |
+
+## Vision graph on shared cores, batched generation (Krackan XDNA2, 2026-12-25)
+
+New 640 x 480 image on `/v1/chat/completions`; four images, slowest and fastest.
+
+| | Before | After |
+| --- | ---: | ---: |
+| First token | 5.3 s | **0.95–1.02 s** |
+| Vision tower | 4.8 s | **0.42 s** |
+
+### Several clients at once
+
+Every client asks about its own invoice image and gets up to 200 tokens, greedy.
+Total output rate, prefill included. Before, replies were written one at a time.
+
+| Clients | Total tok/s |
+| ---: | ---: |
+| 1 | 30.4 |
+| 2 | 33.5 |
+| 4 | 62.9 |
+| 8 | 65.5 |
+
+Batched replies use the int8 weights of the host instead of the fused NPU layers.
+Their wording can differ; the text read from the images was the same.

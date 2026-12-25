@@ -12,14 +12,18 @@
 #include <thread>
 #include <vector>
 
+#include "src/core/compute/kv_cache/gqa_kv_cache.hpp"
 #include "src/core/compute/npu/npu_admission.hpp"
 #include "src/core/compute/npu/npu_device.hpp"
+#include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_lm_head.hpp"
 #include "src/core/compute/npu/npu_host_q8_rows.hpp"
 #include "src/core/compute/npu/npu_kernels.hpp"
 #include "src/core/compute/npu/npu_kernels_attn.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/compute/npu/npu_safetensors_bridge.hpp"
 #include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/fair_mutex.hpp"
 #include "src/models/bge_m3/npu_embed.hpp"
 #include "src/models/bge_reranker/npu_score.hpp"
 #include "src/models/d3_decide/d3_config.hpp"
@@ -612,6 +616,122 @@ void TestHostQ8Rows() {
   }
 }
 
+// Rows of a batch must come out exactly as they do alone: replies that are
+// generated together may not depend on each other.
+void TestRowsAreIndependent() {
+  constexpr std::size_t kN = 700, kK = 192, kM = 4;
+  std::vector<float> w(kN * kK), x(kM * kK);
+  for (std::size_t i = 0; i < w.size(); ++i)
+    w[i] = std::sin(static_cast<float>(i) * 0.37F);
+  for (std::size_t i = 0; i < x.size(); ++i)
+    x[i] = std::cos(static_cast<float>(i) * 0.11F);
+  if (HostQ8Rows::Supported()) {
+    HostQ8Rows q;
+    q.Set(w.data(), kN, kK);
+    for (std::size_t rows = 1; rows <= kM; ++rows) {
+      std::vector<float> all(rows * kN), one(kN);
+      q.Multiply(x.data(), rows, all.data());
+      for (std::size_t m = 0; m < rows; ++m) {
+        q.Multiply(x.data() + m * kK, 1, one.data());
+        assert(std::equal(one.begin(), one.end(), all.data() + m * kN));
+      }
+    }
+  }
+  for (const std::size_t group : {std::size_t{0}, std::size_t{64}}) {
+    HostLmHead head;
+    assert(head.Build(w.data(), kN, kK, group));
+    std::vector<std::uint32_t> top(kM);
+    head.ArgmaxRows(x.data(), kM, top.data());
+    for (std::size_t m = 0; m < kM; ++m)
+      assert(top[m] == head.Argmax(x.data() + m * kK));
+  }
+}
+
+void TestKvCacheReserve() {
+  mbufo::core::kv::GqaKvCache kv({2, 1, 4, 0});
+  for (std::size_t pos = 0; pos < 300; ++pos) {
+    kv.Reserve(pos + 1, 300);
+    for (std::size_t l = 0; l < 2; ++l)
+      kv.KMut(l)[pos * 4] = kv.VMut(l)[pos * 4 + 3] =
+          static_cast<float>(1000 * l + pos);
+    kv.SetFilled(pos + 1);
+  }
+  assert(kv.config().max_seq == 300);
+  for (std::size_t l = 0; l < 2; ++l)
+    for (std::size_t pos = 0; pos < 300; ++pos)
+      assert(kv.K(l)[pos * 4] == static_cast<float>(1000 * l + pos) &&
+             kv.V(l)[pos * 4 + 3] == static_cast<float>(1000 * l + pos));
+}
+
+// Windows of a grid with relative positions, and a head width that is no
+// multiple of a vector, against the definition.
+void TestHostAttentionGridBias() {
+  constexpr std::size_t kRows = 3, kCols = 5, kWindows = 2, kH = 2, kD = 24;
+  constexpr std::size_t kL = kRows * kCols, kT = kL * kWindows, kC = kH * kD;
+  const auto wave = [](std::size_t n, float step) {
+    std::vector<float> v(n);
+    for (std::size_t i = 0; i < n; ++i)
+      v[i] = std::sin(static_cast<float>(i) * step);
+    return v;
+  };
+  const auto q = wave(kT * kC, 0.71F), k = wave(kT * kC, 0.37F),
+             v = wave(kT * kC, 0.13F), row = wave(kT * kH * kRows, 0.9F),
+             col = wave(kT * kH * kCols, 0.6F);
+  const HostAttentionSegment windows[] = {{0, kL, 0}, {kL, kT, 0}};
+  const HostAttentionGridBias grid{row.data(), col.data(), kRows, kCols};
+  HostAttentionParams p;
+  p.n = kT;
+  p.heads = p.kv_heads = kH;
+  p.head_dim = kD;
+  p.scale = 0.2F;
+  p.segments = windows;
+  p.grid = &grid;
+  std::vector<float> got(kT * kC);
+  HostAttention(q.data(), k.data(), v.data(), p, got.data());
+  for (std::size_t i = 0; i < kT; ++i)
+    for (std::size_t h = 0; h < kH; ++h) {
+      const std::size_t first = i / kL * kL, at = i * kH + h;
+      std::vector<double> score(kL);
+      double sum = 0.0;
+      for (std::size_t j = 0; j < kL; ++j) {
+        double dot = 0.0;
+        for (std::size_t d = 0; d < kD; ++d)
+          dot +=
+              double(q[i * kC + h * kD + d]) * k[(first + j) * kC + h * kD + d];
+        score[j] = std::exp(dot * p.scale + row[at * kRows + j / kCols] +
+                            col[at * kCols + j % kCols]);
+        sum += score[j];
+      }
+      for (std::size_t d = 0; d < kD; ++d) {
+        double want = 0.0;
+        for (std::size_t j = 0; j < kL; ++j)
+          want += score[j] / sum * v[(first + j) * kC + h * kD + d];
+        assert(Near(got[i * kC + h * kD + d], static_cast<float>(want), 1e-4F));
+      }
+    }
+}
+
+// The owner that asks again goes behind the one that was waiting.
+void TestFairMutex() {
+  mbufo::core::FairMutex mu;
+  std::vector<int> order;
+  mu.lock();
+  assert(!mu.Contended());
+  std::thread other([&] {
+    mu.lock();
+    order.push_back(2);
+    mu.unlock();
+  });
+  while (!mu.Contended())
+    std::this_thread::yield();
+  order.push_back(1);
+  mu.LetOthers();
+  order.push_back(3);
+  mu.unlock();
+  other.join();
+  assert((order == std::vector<int>{1, 2, 3}));
+}
+
 }  // namespace
 
 int main() {
@@ -620,6 +740,10 @@ int main() {
   TestPoolingAndRouteSeams();
   TestBfpAndSafetensorsBridge();
   TestHostQ8Rows();
+  TestRowsAreIndependent();
+  TestKvCacheReserve();
+  TestHostAttentionGridBias();
+  TestFairMutex();
   TestDeviceLockAndHrxSeam();
   TestSharedAdmissionQueue();
   TestNpuSchedulerPumpAndCoalesce();

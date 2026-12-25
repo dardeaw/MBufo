@@ -36,7 +36,6 @@ int main(int argc, char** argv) {
     if (const char* v = std::getenv("NPU_CONV_PIXELS")) opt.npu_conv_max_pixels = std::strtoull(v, nullptr, 10);
     if (const char* v = std::getenv("NPU_CONV_MACS")) opt.npu_conv_min_macs = std::strtoull(v, nullptr, 10);
     if (const char* v = std::getenv("NPU_MM_MACS")) opt.npu_matmul_min_macs = std::strtoull(v, nullptr, 10);
-    if (const char* v = std::getenv("NPU_ATTN_TOKENS")) opt.npu_attention_min_tokens = std::strtoull(v, nullptr, 10);
   }
   PaddleGraphRunner runner(graph, &lib, opt);
   PaddleTensor in;

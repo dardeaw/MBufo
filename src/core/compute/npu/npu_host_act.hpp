@@ -38,6 +38,22 @@ __attribute__((target("avx512f"))) inline void GeGluTanhAvx(const float* g, cons
   }
 }
 
+/// Tanh-form GELU over n16 floats, a multiple of 16; out may alias x.
+__attribute__((target("avx512f"))) inline void GeluTanhAvx(const float* in,
+                                                           float* out,
+                                                           std::size_t n16) {
+  const __m512 k0 = _mm512_set1_ps(0.7978845608028654F),
+               k1 = _mm512_set1_ps(0.044715F), half = _mm512_set1_ps(0.5F),
+               one = _mm512_set1_ps(1.0F);
+  for (std::size_t i = 0; i < n16; i += 16) {
+    const __m512 x = _mm512_loadu_ps(in + i);
+    const __m512 x3 = _mm512_mul_ps(_mm512_mul_ps(x, x), x);
+    const __m512 t = Tanh512(_mm512_mul_ps(k0, _mm512_fmadd_ps(k1, x3, x)));
+    _mm512_storeu_ps(
+        out + i, _mm512_mul_ps(_mm512_mul_ps(half, x), _mm512_add_ps(one, t)));
+  }
+}
+
 /// sin(x)^2 for |x| up to a few thousand: Cody-Waite reduction by pi/2, Cephes sinf/cosf polynomials; the
 /// quadrant only decides between sin(r)^2 and cos(r)^2.
 __attribute__((target("avx512f"))) inline __m512 SinSq512(__m512 x) {
@@ -70,7 +86,27 @@ __attribute__((target("avx512f"))) inline void SnakeRowAvx(const float* p, const
 }
 #endif
 
-/// out[i] = gelu(gate[i]) * up[i]; tanh approximation (Gemma) or exact erf. out may alias gate or up.
+/// out[i] = gelu(gate[i]) * up[i]; tanh approximation (Gemma) or exact erf. out
+/// may alias gate or up. GELU on n floats, tanh form or exact erf; out may
+/// alias in.
+inline void Gelu(const float* in, float* out, std::size_t n, bool tanh_form) {
+  std::size_t i = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool avx512 = __builtin_cpu_supports("avx512f");
+  if (avx512) {
+    i = n / 16 * 16;
+    if (tanh_form)
+      GeluTanhAvx(in, out, i);
+    else
+      GeluErf(in, out, i);
+  }
+#endif
+  for (; i < n; ++i)
+    out[i] = tanh_form
+                 ? GeluTanhScalar(in[i])
+                 : 0.5F * in[i] * (1.0F + std::erf(in[i] * 0.70710678118F));
+}
+
 inline void GeGlu(const float* gate, const float* up, float* out, std::size_t n, bool exact = false) {
   std::size_t i = 0;
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)

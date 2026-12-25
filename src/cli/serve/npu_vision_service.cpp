@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -27,19 +28,24 @@
 #include <malloc.h>
 #endif
 
+#include "src/core/compute/npu/dit_host_ops.hpp"
 #include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
 #include "src/core/compute/npu/engine/npu_paddle_graph.hpp"
-#include "src/core/compute/npu/npu_vision_bundle_gen.hpp"
 #include "src/core/compute/npu/engine/npu_ppocr.hpp"
 #include "src/core/compute/npu/engine/npu_vlm_lm.hpp"
-#include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 #include "src/core/compute/npu/npu_device_hrx.hpp"
+#include "src/core/compute/npu/npu_host_act.hpp"
+#include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_norm.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
-#include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_prefix_cache.hpp"
+#include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_servable.hpp"
+#include "src/core/compute/npu/npu_vision_bundle_gen.hpp"
+#include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/fair_mutex.hpp"
 #include "src/core/image.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
@@ -693,8 +699,11 @@ ReasoningCapability CapabilityForVisionKind(ModelSpec::Kind kind) {
 struct LoadedInstance {
   ModelSpec spec;
   std::unique_ptr<eng::PpOcrEngine> ppocr;
-  std::shared_ptr<const eng::PaddleGraph> vision_graph;
+  std::unique_ptr<eng::PaddleGraphRunner> vision;  ///< null for LFM3 and PP-OCR
   std::unique_ptr<eng::VlmLanguageModel> vlm_lm;
+  std::vector<eng::VlmGeneration*> replies;  ///< being generated
+  std::size_t users{0};  ///< requests that hold this model across slices
+  bool closing{false};
   UnifiedBpe tokenizer;
   std::vector<std::uint32_t> eos;
   std::mutex vocab_mu;
@@ -703,8 +712,40 @@ struct LoadedInstance {
   std::shared_ptr<void> lfm3_vision;
 };
 
+namespace {
+/// The runner stays with the model: it owns the packed weights.
+bool OpenVisionTower(const std::string& dir, const eng::NpuOpLibrary& lib,
+                     eng::HrxNpuRuntime& rt, LoadedInstance* inst,
+                     std::string* error) {
+  auto graph = eng::PaddleGraph::Load(dir, error);
+  if (!graph)
+    return false;
+  eng::PaddleRunOptions opt;
+  opt.runtime = &rt;
+  opt.npu_matmul_min_macs = std::size_t{1} << 25;
+  inst->vision =
+      std::make_unique<eng::PaddleGraphRunner>(std::move(graph), &lib, opt);
+  return true;
+}
+}  // namespace
+
+/// Keeps a model from being unloaded while a request that uses it lets others
+/// have the NPU.
+class ModelUse {
+public:
+  explicit ModelUse(LoadedInstance& inst) : inst_(inst) { ++inst_.users; }
+  ~ModelUse() { --inst_.users; }
+  ModelUse(const ModelUse&) = delete;
+  ModelUse& operator=(const ModelUse&) = delete;
+
+private:
+  LoadedInstance& inst_;
+};
+
 struct NpuVisionService::Impl {
-  mutable std::mutex mu;  ///< serializes load, unload and inference
+  /// Serializes load, unload and inference. Replies are generated in slices,
+  /// so that other requests get in between.
+  mutable core::FairMutex mu;
   /// Guards `loaded` alone, so that listing models and routing a request do
   /// not wait for a running generation. Writers hold `mu` as well.
   mutable std::mutex map_mu;
@@ -744,12 +785,13 @@ struct NpuVisionService::Impl {
                              std::string_view wanted_task_or_empty) {
     if (!requested.empty()) {
       auto it = loaded.find(requested);
-      return it == loaded.end() ? nullptr : it->second.get();
+      return it == loaded.end() || it->second->closing ? nullptr
+                                                       : it->second.get();
     }
     for (auto& [id, inst] : loaded) {
       (void)id;
-      if (wanted_task_or_empty.empty() ||
-          inst->spec.task == wanted_task_or_empty) {
+      if (!inst->closing && (wanted_task_or_empty.empty() ||
+                             inst->spec.task == wanted_task_or_empty)) {
         return inst.get();
       }
     }
@@ -766,7 +808,7 @@ struct NpuVisionService::Impl {
 };
 
 /// One small request through every stage of the model (defined below).
-bool WarmInstance(LoadedInstance& inst, eng::NpuOpLibrary& lib,
+bool WarmInstance(LoadedInstance& inst, core::FairMutex& mu,
                   eng::HrxNpuRuntime& rt, npuc::NpuPrefixCache& prefix_cache,
                   std::string* error);
 
@@ -878,16 +920,14 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
   if (spec.kind == ModelSpec::Kind::kPpOcr) {
     eng::PpOcrOptions opt;
     opt.det_run.runtime = &impl()->hrx_rt;
-    opt.det_run.npu_attention_min_tokens = 600;
     opt.rec_run.runtime = &impl()->hrx_rt;
-    opt.rec_run.npu_attention_min_tokens = 600;
     inst->ppocr = eng::PpOcrEngine::Load(spec.primary_dir, spec.secondary_dir,
                                          &impl()->op_lib, opt, error);
     if (!inst->ppocr)
       return false;
   } else if (spec.kind == ModelSpec::Kind::kSiglip) {
-    inst->vision_graph = eng::PaddleGraph::Load(spec.primary_dir, error);
-    if (!inst->vision_graph)
+    if (!OpenVisionTower(spec.primary_dir, impl()->op_lib, impl()->hrx_rt,
+                         inst.get(), error))
       return false;
   } else {
     if (spec.kind != ModelSpec::Kind::kLfm3Vl) {
@@ -903,8 +943,8 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
             return false;
         }
       }
-      inst->vision_graph = eng::PaddleGraph::Load(spec.secondary_dir, error);
-      if (!inst->vision_graph)
+      if (!OpenVisionTower(spec.secondary_dir, impl()->op_lib, impl()->hrx_rt,
+                           inst.get(), error))
         return false;
     }
     if (spec.kind == ModelSpec::Kind::kLfm3Vl) {
@@ -1078,7 +1118,7 @@ bool NpuVisionService::Load(const std::string& id, std::string* error) {
   // Published only when warm, so a listed model answers at full speed.
   const auto warm_start = std::chrono::steady_clock::now();
   std::string warm_error;
-  if (!WarmInstance(*inst, impl()->op_lib, impl()->hrx_rt, impl()->prefix_cache,
+  if (!WarmInstance(*inst, impl()->mu, impl()->hrx_rt, impl()->prefix_cache,
                     &warm_error)) {
     if (error != nullptr)
       *error = "warmup: " + (warm_error.empty() ? "failed" : warm_error);
@@ -1103,6 +1143,16 @@ bool NpuVisionService::Unload(const std::string& id, std::string* error) {
     if (error != nullptr)
       *error = "model not loaded: " + id;
     return false;
+  }
+  {
+    std::lock_guard map_lock(impl()->map_mu);
+    it->second->closing = true;  // no new requests; the current ones finish
+  }
+  while (it->second->users > 0) {
+    impl()->mu.LetOthers();
+    it = impl()->loaded.find(id);
+    if (it == impl()->loaded.end())
+      return true;  // somebody else unloaded it meanwhile
   }
   {
     // Taken out under the lock, freed (slow) after it.
@@ -1185,7 +1235,6 @@ struct Lfm3VisionWeights {
     // converting to FP32 on use is exact, so host GEMMs keep full precision
     // at half the resident memory of FP32 storage (379 MB vs 758 MB total).
     std::vector<std::uint16_t> bf16;     // W[N,K] row-major, BF16 bits
-    mutable std::vector<float> scratch;  // FP32 conversion buffer (host path)
     npuc::QuantWeightMatrix q4;           // packed (when use_q4nx)
     std::size_t n{0}, k{0};
   };
@@ -1195,7 +1244,7 @@ struct Lfm3VisionWeights {
     bool is_attention{false};
     std::vector<float> op_norm_w, ffn_norm_w;
     Lin conv_in_w, conv_out_w;     // [3072,1024], [1024,1024]
-    std::vector<float> spatial_w;  // [1024,1,3,3]
+    std::vector<float> spatial_w;  // [3 * 3, 1024]
     Lin q_w, k_w, v_w, o_w;
     std::vector<float> qn_w, kn_w;
     Lin w1, w3, w2;
@@ -1299,6 +1348,10 @@ bool LoadLfm3Vision(npuc::NpuQuantGemmEngine* engine, const fs::path& model_dir,
           !ReadW(r, p + "conv.spatial_conv.weight", VH * 9, &L.spatial_w,
                  error))
         return false;
+      const std::vector<float> by_channel = L.spatial_w;
+      for (std::size_t c = 0; c < VH; ++c)
+        for (std::size_t tap = 0; tap < 9; ++tap)
+          L.spatial_w[tap * VH + c] = by_channel[c * 9 + tap];
     }
   }
   const std::string pr = "model.multi_modal_projector.";
@@ -1317,17 +1370,13 @@ bool LoadLfm3Vision(npuc::NpuQuantGemmEngine* engine, const fs::path& model_dir,
 
 void RmsNormRows(const float* x, std::size_t rows, std::size_t dim,
                  const float* wgt, float eps, float* out) {
-  for (std::size_t r = 0; r < rows; ++r) {
-    const float* row = x + r * dim;
-    float* dst = out + r * dim;
-    double ss = 0.0;
-    for (std::size_t i = 0; i < dim; ++i)
-      ss += static_cast<double>(row[i]) * row[i];
-    const float inv = static_cast<float>(
-        1.0 / std::sqrt(ss / static_cast<double>(dim) + eps));
-    for (std::size_t i = 0; i < dim; ++i)
-      dst[i] = row[i] * inv * wgt[i];
-  }
+  npuc::PoolFor(
+      rows,
+      [&](std::size_t b, std::size_t e) {
+        for (std::size_t r = b; r < e; ++r)
+          npuc::RmsNormRow(x + r * dim, wgt, dim, eps, 1.0F, out + r * dim);
+      },
+      8);
 }
 
 // Vision linear: x[M,K] @ W^T. Default host FP32 (correct under the tower's
@@ -1344,15 +1393,21 @@ bool LinearQ4(npuc::NpuQuantGemmEngine* engine, const std::vector<float>& x,
   }
   const bool use_q4nx = lin.q4.blocks.size() > 0;
   if (!use_q4nx) {
-    if (lin.scratch.size() != lin.bf16.size())
-      lin.scratch.resize(lin.bf16.size());
-    for (std::size_t i = 0; i < lin.bf16.size(); ++i) {
-      const std::uint32_t bits = static_cast<std::uint32_t>(lin.bf16[i]) << 16U;
-      std::memcpy(&lin.scratch[i], &bits, sizeof(float));
-    }
+    // One expansion buffer for the whole tower; inference is serialised.
+    static std::vector<float> wide;
+    if (wide.size() < lin.bf16.size())
+      wide.resize(lin.bf16.size());
+    npuc::PoolFor(
+        lin.bf16.size(),
+        [&](std::size_t b, std::size_t e) {
+          for (std::size_t i = b; i < e; ++i)
+            wide[i] = std::bit_cast<float>(
+                static_cast<std::uint32_t>(lin.bf16[i]) << 16U);
+        },
+        65536);
     y->resize(M * N);
-    return npuc::NpuQuantGemmEngine::CpuGemmNK(x.data(), M, lin.scratch.data(),
-                                              N, K, bias, y->data(), nullptr);
+    return npuc::NpuQuantGemmEngine::CpuGemmNK(x.data(), M, wide.data(), N, K,
+                                               bias, y->data(), nullptr);
   }
   const npuc::QuantWeightMatrix& w = lin.q4;
   const std::size_t kp = Up256Vision(K);
@@ -1377,10 +1432,6 @@ bool LinearQ4(npuc::NpuQuantGemmEngine* engine, const std::vector<float>& x,
   for (std::size_t r = 0; r < M; ++r)
     std::copy_n(yp.data() + r * np, N, y->data() + r * N);
   return true;
-}
-
-float SiluHost(float v) {
-  return v / (1.0F + std::exp(-v));
 }
 
 // Official smart_resize (factor = patch*merge = 32), Python round-half-even.
@@ -1509,12 +1560,20 @@ bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
 
   std::vector<float> x, op_out, normed;
   std::vector<float> q, k, v, ctx;
+  const auto add_to = [](std::vector<float>& to, const std::vector<float>& y) {
+    npuc::PoolFor(
+        to.size(),
+        [&](std::size_t b, std::size_t e) {
+          for (std::size_t i = b; i < e; ++i)
+            to[i] += y[i];
+        },
+        16384);
+  };
   for (const auto& L : w.layers) {
-    x.assign(NTOK * VH, 0.0F);
+    x.resize(NTOK * VH);
     RmsNormRows(h.data(), NTOK, VH, L.op_norm_w.data(), kEps, x.data());
     if (L.is_attention) {
       constexpr std::size_t NH = 16, NKV = 8, QD = NH * HD, KD = NKV * HD;
-      constexpr std::size_t GROUP = NH / NKV;
       if (!LinearQ4(engine, x, NTOK, VH, L.q_w, QD, nullptr, &q, error) ||
           !LinearQ4(engine, x, NTOK, VH, L.k_w, KD, nullptr, &k, error) ||
           !LinearQ4(engine, x, NTOK, VH, L.v_w, KD, nullptr, &v, error)) {
@@ -1522,71 +1581,36 @@ bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
           *error = "lfm3 vision attention projection failed";
         return false;
       }
-      auto rms_head = [&](float* t, std::size_t nvec, const float* wgt) {
-        for (std::size_t row = 0; row < NTOK; ++row)
-          for (std::size_t hh = 0; hh < nvec; ++hh)
-            RmsNormRows(t + (row * nvec + hh) * HD, 1, HD, wgt, kEps,
-                        t + (row * nvec + hh) * HD);
-      };
-      rms_head(q.data(), NH, L.qn_w.data());
-      rms_head(k.data(), NKV, L.kn_w.data());
-      // Axial RoPE (rotate-half over the whole head_dim).
-      for (std::size_t row = 0; row < NTOK; ++row) {
-        const float* cs = rcos.data() + row * HD;
-        const float* sn = rsin.data() + row * HD;
-        for (float* base : {q.data() + row * QD, k.data() + row * KD}) {
-          const std::size_t nvec = base == q.data() + row * QD ? NH : NKV;
-          for (std::size_t hh = 0; hh < nvec; ++hh) {
-            float* vec = base + hh * HD;
-            for (std::size_t i = 0; i < HALF; ++i) {
-              const float x0 = vec[i], x1 = vec[HALF + i];
-              vec[i] = x0 * cs[i] - x1 * sn[i];
-              vec[HALF + i] = x1 * cs[i] + x0 * sn[i];
-            }
-          }
-        }
-      }
-      ctx.assign(NTOK * QD, 0.0F);
-      const float scale = 1.0F / std::sqrt(static_cast<float>(HD));
-      // Bidirectional attention over all (row, head) pairs on the host pool;
-      // each worker owns its scores scratch. FP32 accumulation throughout.
+      // Per-head norm, then axial RoPE (rotate-half over the whole head_dim).
       npuc::PoolFor(
-          NTOK * NH,
-          [&](std::size_t w0, std::size_t w1) {
-            std::vector<float> scores(NTOK);
-            for (std::size_t wi = w0; wi < w1; ++wi) {
-              const std::size_t row = wi / NH, hh = wi % NH;
-              const std::size_t kvh = hh / GROUP;
-              const float* __restrict__ qq = q.data() + row * QD + hh * HD;
-              float mx = -1e30F;
-              for (std::size_t j = 0; j < NTOK; ++j) {
-                const float* __restrict__ kk = k.data() + j * KD + kvh * HD;
-                float dot = 0.0F;
-#pragma omp simd reduction(+ : dot)
-                for (std::size_t c = 0; c < HD; ++c)
-                  dot += qq[c] * kk[c];
-                scores[j] = dot * scale;
-                mx = std::max(mx, scores[j]);
-              }
-              double sum = 0.0;
-              for (std::size_t j = 0; j < NTOK; ++j) {
-                scores[j] = std::exp(scores[j] - mx);
-                sum += scores[j];
-              }
-              const float inv = sum > 0 ? static_cast<float>(1.0 / sum) : 0.0F;
-              float* __restrict__ dst = ctx.data() + row * QD + hh * HD;
-              for (std::size_t c = 0; c < HD; ++c)
-                dst[c] = 0.0F;
-              for (std::size_t j = 0; j < NTOK; ++j) {
-                const float p = scores[j] * inv;
-                const float* __restrict__ vv = v.data() + j * KD + kvh * HD;
-#pragma omp simd
-                for (std::size_t c = 0; c < HD; ++c)
-                  dst[c] += p * vv[c];
-              }
+          NTOK,
+          [&](std::size_t b, std::size_t e) {
+            for (std::size_t row = b; row < e; ++row) {
+              const float* cs = rcos.data() + row * HD;
+              const float* sn = rsin.data() + row * HD;
+              const auto turn = [&](float* vec, const float* wgt) {
+                npuc::RmsNormRow(vec, wgt, HD, kEps, 1.0F, vec);
+                for (std::size_t i = 0; i < HALF; ++i) {
+                  const float x0 = vec[i], x1 = vec[HALF + i];
+                  vec[i] = x0 * cs[i] - x1 * sn[i];
+                  vec[HALF + i] = x1 * cs[i] + x0 * sn[i];
+                }
+              };
+              for (std::size_t hh = 0; hh < NH; ++hh)
+                turn(q.data() + row * QD + hh * HD, L.qn_w.data());
+              for (std::size_t hh = 0; hh < NKV; ++hh)
+                turn(k.data() + row * KD + hh * HD, L.kn_w.data());
             }
           },
-          8);
+          16);
+      ctx.resize(NTOK * QD);
+      npuc::HostAttentionParams ap;
+      ap.n = NTOK;
+      ap.heads = NH;
+      ap.kv_heads = NKV;
+      ap.head_dim = HD;
+      ap.scale = 1.0F / std::sqrt(static_cast<float>(HD));
+      npuc::HostAttention(q.data(), k.data(), v.data(), ap, ctx.data());
       if (!LinearQ4(engine, ctx, NTOK, QD, L.o_w, VH, nullptr, &op_out,
                     error)) {
         if (error)
@@ -1594,7 +1618,7 @@ bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
         return false;
       }
     } else {
-      // Gated depthwise 3x3 conv on the raster grid (merge-block -> raster).
+      // Gated depthwise 3x3 conv on the patch grid.
       std::vector<float> bcx;
       if (!LinearQ4(engine, x, NTOK, VH, L.conv_in_w, 3 * VH, nullptr, &bcx,
                     error)) {
@@ -1602,60 +1626,47 @@ bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
           *error = "lfm3 vision conv in_proj failed";
         return false;
       }
-      std::vector<float> gated(NTOK * VH);
-      for (std::size_t i = 0; i < NTOK; ++i)
-        for (std::size_t c = 0; c < VH; ++c)
-          gated[i * VH + c] =
-              bcx[i * 3 * VH + c] * bcx[i * 3 * VH + 2 * VH + c];
-      std::vector<float> raster(NTOK * VH);
-      {
-        std::size_t idx = 0;
-        for (int by = 0; by < MBH; ++by)
-          for (int bx = 0; bx < MBW; ++bx)
-            for (int my = 0; my < 2; ++my)
-              for (int mx = 0; mx < 2; ++mx) {
-                const int gy = by * 2 + my, gx = bx * 2 + mx;
-                std::copy_n(gated.data() + idx * VH, VH,
-                            raster.data() +
-                                (static_cast<std::size_t>(gy) * GW + gx) * VH);
-                ++idx;
-              }
-      }
-      std::vector<float> convd(NTOK * VH, 0.0F);
-      for (int gy = 0; gy < GH; ++gy)
-        for (int gx = 0; gx < GW; ++gx)
-          for (int dy = -1; dy <= 1; ++dy)
-            for (int dx = -1; dx <= 1; ++dx) {
-              const int yy = gy + dy, xx = gx + dx;
-              if (yy < 0 || xx < 0 || yy >= GH || xx >= GW)
-                continue;
-              const float* src =
-                  raster.data() + (static_cast<std::size_t>(yy) * GW + xx) * VH;
-              float* dst =
-                  convd.data() + (static_cast<std::size_t>(gy) * GW + gx) * VH;
-              const std::size_t tap =
-                  static_cast<std::size_t>((dy + 1) * 3 + (dx + 1));
+      std::vector<float> gated(NTOK * VH), gated2(NTOK * VH);
+      npuc::PoolFor(
+          NTOK,
+          [&](std::size_t b, std::size_t e) {
+            for (std::size_t i = b; i < e; ++i) {
+              const float* in = bcx.data() + i * 3 * VH;
               for (std::size_t c = 0; c < VH; ++c)
-                dst[c] += src[c] * L.spatial_w[c * 9 + tap];
+                gated[i * VH + c] = in[c] * in[2 * VH + c];
             }
-      std::vector<float> merged(NTOK * VH);
-      {
-        std::size_t idx = 0;
-        for (int by = 0; by < MBH; ++by)
-          for (int bx = 0; bx < MBW; ++bx)
-            for (int my = 0; my < 2; ++my)
-              for (int mx = 0; mx < 2; ++mx) {
-                const int gy = by * 2 + my, gx = bx * 2 + mx;
-                std::copy_n(convd.data() +
-                                (static_cast<std::size_t>(gy) * GW + gx) * VH,
-                            VH, merged.data() + idx * VH);
-                ++idx;
+          },
+          16);
+      // Token of a grid position: 2x2 blocks in raster order.
+      const auto token_at = [&](int gy, int gx) {
+        return static_cast<std::size_t>((gy / 2 * MBW + gx / 2) * 4 +
+                                        gy % 2 * 2 + gx % 2);
+      };
+      npuc::PoolFor(
+          NTOK,
+          [&](std::size_t b, std::size_t e) {
+            for (std::size_t at = b; at < e; ++at) {
+              const int gy = static_cast<int>(at) / GW;
+              const int gx = static_cast<int>(at) % GW;
+              const std::size_t token = token_at(gy, gx);
+              float* dst = gated2.data() + token * VH;
+              std::fill_n(dst, VH, 0.0F);
+              for (int tap = 0; tap < 9; ++tap) {
+                const int yy = gy + tap / 3 - 1, xx = gx + tap % 3 - 1;
+                if (yy < 0 || xx < 0 || yy >= GH || xx >= GW)
+                  continue;
+                const float* src = gated.data() + token_at(yy, xx) * VH;
+                const float* wgt =
+                    L.spatial_w.data() + static_cast<std::size_t>(tap) * VH;
+                for (std::size_t c = 0; c < VH; ++c)
+                  dst[c] += src[c] * wgt[c];
               }
-      }
-      std::vector<float> gated2(NTOK * VH);
-      for (std::size_t i = 0; i < NTOK; ++i)
-        for (std::size_t c = 0; c < VH; ++c)
-          gated2[i * VH + c] = bcx[i * 3 * VH + VH + c] * merged[i * VH + c];
+              const float* gate = bcx.data() + (token * 3 + 1) * VH;
+              for (std::size_t c = 0; c < VH; ++c)
+                dst[c] *= gate[c];
+            }
+          },
+          16);
       if (!LinearQ4(engine, gated2, NTOK, VH, L.conv_out_w, VH, nullptr,
                     &op_out, error)) {
         if (error)
@@ -1663,11 +1674,10 @@ bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
         return false;
       }
     }
-    for (std::size_t i = 0; i < NTOK * VH; ++i)
-      h[i] += op_out[i];
+    add_to(h, op_out);
     // FFN sandwich-free: ffn_norm -> MLP -> residual (vision layers have no
     // post norms).
-    normed.assign(NTOK * VH, 0.0F);
+    normed.resize(NTOK * VH);
     RmsNormRows(h.data(), NTOK, VH, L.ffn_norm_w.data(), kEps, normed.data());
     std::vector<float> w1o, w3o;
     if (!LinearQ4(engine, normed, NTOK, VH, L.w1, 2560, nullptr, &w1o, error) ||
@@ -1676,16 +1686,21 @@ bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
         *error = "lfm3 vision MLP proj failed";
       return false;
     }
-    for (std::size_t i = 0; i < w1o.size(); ++i)
-      w1o[i] = SiluHost(w1o[i]) * w3o[i];
+    npuc::PoolFor(
+        NTOK,
+        [&](std::size_t b, std::size_t e) {
+          for (std::size_t i = b; i < e; ++i)
+            npuc::dit::SwigluRow(&w1o[i * 2560], &w3o[i * 2560], &w1o[i * 2560],
+                                 2560);
+        },
+        8);
     std::vector<float> ffn;
     if (!LinearQ4(engine, w1o, NTOK, 2560, L.w2, VH, nullptr, &ffn, error)) {
       if (error)
         *error = "lfm3 vision MLP down failed";
       return false;
     }
-    for (std::size_t i = 0; i < NTOK * VH; ++i)
-      h[i] += ffn[i];
+    add_to(h, ffn);
   }
 
   // Projector: LayerNorm per vision token, merge 2x2 (block-major already),
@@ -1717,10 +1732,12 @@ bool RunLfm3Vision(npuc::NpuQuantGemmEngine* engine, const Lfm3VisionWeights& w,
       *error = "lfm3 projector linear1 failed";
     return false;
   }
-  for (std::size_t i = 0; i < hid.size(); ++i) {
-    const float v = hid[i];
-    hid[i] = 0.5F * v * (1.0F + std::erf(v / std::sqrt(2.0F)));  // exact GELU
-  }
+  npuc::PoolFor(
+      hid.size(),
+      [&](std::size_t b, std::size_t e) {
+        npuc::Gelu(&hid[b], &hid[b], e - b, false);
+      },
+      16384);
   if (!LinearQ4(engine, hid, NFEAT, 4096, w.proj2_w, OUT_DIM, w.proj2_b.data(),
                 features, error)) {
     if (error)
@@ -1967,8 +1984,30 @@ struct TokenPieceAdapter final : public eng::INpuTokenSink {
 };
 }  // namespace
 
-bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
-                     eng::HrxNpuRuntime& rt,
+/// Writes the reply together with those of other requests to this model. `mu`
+/// is held on entry and exit; whoever holds it advances all replies.
+void GenerateShared(LoadedInstance& inst, std::span<const float> last_hidden,
+                    eng::VlmGeneration* g, core::FairMutex& mu) {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kSlice = std::chrono::milliseconds(250);
+  inst.vlm_lm->Start(last_hidden, g);
+  if (g->done)
+    return;
+  inst.replies.push_back(g);
+  auto slice = Clock::now();
+  while (!g->done) {
+    inst.vlm_lm->Step(inst.replies);
+    std::erase_if(inst.replies, [](const auto* r) { return r->done; });
+    if (!g->done && Clock::now() - slice >= kSlice) {
+      if (mu.Contended())
+        mu.LetOthers();
+      slice = Clock::now();
+    }
+  }
+}
+
+/// `mu` serializes the NPU and is held by the caller.
+bool RunVlmInference(LoadedInstance& inst, core::FairMutex& mu,
                      npuc::NpuQuantGemmEngine* quant_engine,
                      npuc::NpuPrefixCache& prefix_cache,
                      std::span<const std::uint8_t> image_bytes,
@@ -1980,6 +2019,11 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   using Clock = std::chrono::steady_clock;
   const bool is_lfm3 = inst.spec.kind == ModelSpec::Kind::kLfm3Vl;
   const auto kv_fmt = ResolveSnapshotKvFormat();
+  // Each reply keeps its own KV cache; more of them would not be any faster.
+  while (inst.replies.size() >= npuc::Qwen3NpuDecoder::kBatchRows)
+    mu.LetOthers();
+  if (!inst.vlm_lm->BeginText(error))
+    return false;
   inst.vlm_lm->SetRuntimeKvFormat(kv_fmt);
   const std::string compat_id = MakeSnapshotCompatId(inst, kv_fmt);
   const std::string image_sha = mbufo::crypto::Sha256Hex(image_bytes);
@@ -2155,14 +2199,6 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
     // (cache full_key).
     const auto tv0 = Clock::now();
     mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
-    eng::PaddleRunOptions run_opt;
-    run_opt.runtime = &rt;
-    run_opt.npu_attention_min_tokens = 600;
-    std::unique_ptr<eng::PaddleGraphRunner> vis_runner;
-    if (!is_lfm3) {
-      vis_runner = std::make_unique<eng::PaddleGraphRunner>(inst.vision_graph,
-                                                            &lib, run_opt);
-    }
     std::vector<eng::PaddleTensor> vis_out;
     eng::PaddleTensor x_in;
     if (is_lfm3) {
@@ -2197,7 +2233,8 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
                                     {0.5F, 0.5F, 0.5F});
       x_in.data = MakeQwen3VlPatches(chw);
     }
-    if (!is_lfm3 && !vis_runner->Run(x_in, &vis_out, error)) return false;
+    if (!is_lfm3 && !inst.vision->Run(x_in, &vis_out, error))
+      return false;
     if (vis_out.empty()) {
       if (error != nullptr) *error = "vision graph returned no outputs";
       return false;
@@ -2287,7 +2324,9 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
   history.insert(history.end(), post_ids.begin(), post_ids.end());
   mbufo::sampling::SamplerState sampler(sc, history);
 
-  eng::VlmGenerateOptions gen_opt;
+  eng::VlmGeneration reply;
+  reply.max_new = cap_new;
+  eng::VlmGenerateOptions& gen_opt = reply.opt;
   gen_opt.sampler = &sampler;
   gen_opt.is_cancelled = options.is_cancelled;
 
@@ -2300,7 +2339,6 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
     if (quant_engine != nullptr) quant_engine->ResetStats();
   }
 
-  std::vector<std::uint32_t> gen_ids;
   const auto td0 = Clock::now();
   TokenPieceAdapter token_adapter(
       [&inst](std::uint32_t id) {
@@ -2314,10 +2352,14 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
                                       options.reasoning_sink);
     gen_opt.token_sink = &token_adapter;
   }
-  if (!inst.vlm_lm->DecodeFromHidden(last_hidden, cap_new, gen_opt, &gen_ids,
-                                     &npu_ms, error)) {
+  GenerateShared(inst, last_hidden, &reply, mu);
+  if (!reply.error.empty()) {
+    if (error != nullptr)
+      *error = reply.error;
     return false;
   }
+  const std::vector<std::uint32_t>& gen_ids = reply.out;
+  npu_ms += reply.npu_ms;
   if (options.token_sink != nullptr) (void)token_adapter.Flush();
   tel.decode_ms =
       std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
@@ -2368,23 +2410,17 @@ bool RunVlmInference(LoadedInstance& inst, eng::NpuOpLibrary& lib,
 }  // namespace
 
 namespace {
-bool EmbedImage(const LoadedInstance& inst, eng::NpuOpLibrary& lib,
-                eng::HrxNpuRuntime& rt,
+bool EmbedImage(const LoadedInstance& inst,
                 std::span<const std::uint8_t> image_bytes,
                 std::vector<float>* embedding, std::string* error) {
   mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
   const int S = inst.spec.image_size;
-  eng::PaddleRunOptions run_opt;
-  run_opt.runtime = &rt;
-  run_opt.npu_attention_min_tokens = 600;
-  eng::PaddleGraphRunner runner(inst.vision_graph, &lib, run_opt);
-
   eng::PaddleTensor x_in;
   x_in.shape = {1, 3, S, S};
   x_in.data =
       ResizeNormalizeChw(img, S, S, {0.5F, 0.5F, 0.5F}, {0.5F, 0.5F, 0.5F});
   std::vector<eng::PaddleTensor> outs;
-  if (!runner.Run(x_in, &outs, error))
+  if (!inst.vision->Run(x_in, &outs, error))
     return false;
   if (outs.empty() || outs[0].data.empty()) {
     if (error != nullptr)
@@ -2430,7 +2466,7 @@ constexpr std::uint8_t kWarmupPng[] = {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic error "-Wswitch"
 #endif
-bool WarmInstance(LoadedInstance& inst, eng::NpuOpLibrary& lib,
+bool WarmInstance(LoadedInstance& inst, core::FairMutex& mu,
                   eng::HrxNpuRuntime& rt, npuc::NpuPrefixCache& prefix_cache,
                   std::string* error) {
   try {
@@ -2442,7 +2478,7 @@ bool WarmInstance(LoadedInstance& inst, eng::NpuOpLibrary& lib,
       }
       case ModelSpec::Kind::kSiglip: {
         std::vector<float> embedding;
-        return EmbedImage(inst, lib, rt, kWarmupPng, &embedding, error);
+        return EmbedImage(inst, kWarmupPng, &embedding, error);
       }
       case ModelSpec::Kind::kGotOcr:
       case ModelSpec::Kind::kInternVl:
@@ -2456,10 +2492,9 @@ bool WarmInstance(LoadedInstance& inst, eng::NpuOpLibrary& lib,
         options.use_cache = false;
         std::string reply;
         std::size_t prompt_tokens = 0, completion_tokens = 0;
-        return RunVlmInference(inst, lib, rt, rt.quant(), prefix_cache,
-                               kWarmupPng, "OCR: ", options, &reply,
-                               &prompt_tokens, &completion_tokens, nullptr,
-                               error);
+        return RunVlmInference(inst, mu, rt.quant(), prefix_cache, kWarmupPng,
+                               "OCR: ", options, &reply, &prompt_tokens,
+                               &completion_tokens, nullptr, error);
       }
     }
   } catch (const std::exception& e) {
@@ -2492,6 +2527,7 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
     return false;
   }
   *used_model = inst->spec.id;
+  const ModelUse use(*inst);
 
   if (inst->spec.kind == ModelSpec::Kind::kPpOcr) {
     mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
@@ -2544,10 +2580,9 @@ bool NpuVisionService::RunOcr(const std::string& requested_model,
   NpuVisionRequestOptions ocr_opt;
   ocr_opt.max_tokens = 768;
   ocr_opt.reasoning.enabled = false;  // the reply is the transcript itself
-  if (!RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
-                       impl()->hrx_rt.quant(), impl()->prefix_cache,
-                       image_bytes, ocr_prompt, ocr_opt, &reply, &p_tok,
-                       &c_tok, nullptr, error)) {
+  if (!RunVlmInference(*inst, impl()->mu, impl()->hrx_rt.quant(),
+                       impl()->prefix_cache, image_bytes, ocr_prompt, ocr_opt,
+                       &reply, &p_tok, &c_tok, nullptr, error)) {
     return false;
   }
   json::Value out = json::Value::object();
@@ -2591,6 +2626,7 @@ bool NpuVisionService::RunVisionChatWithOptions(
     return false;
   }
   *used_model = inst->spec.id;
+  const ModelUse use(*inst);
 
   if (inst->spec.kind == ModelSpec::Kind::kPpOcr) {
     mbufo::core::Image img = mbufo::core::DecodeImage(image_bytes);
@@ -2619,10 +2655,10 @@ bool NpuVisionService::RunVisionChatWithOptions(
     return false;
   }
 
-  return RunVlmInference(*inst, impl()->op_lib, impl()->hrx_rt,
-                         impl()->hrx_rt.quant(), impl()->prefix_cache,
-                         image_bytes, prompt, options, reply_text,
-                         prompt_tokens, completion_tokens, telemetry, error);
+  return RunVlmInference(*inst, impl()->mu, impl()->hrx_rt.quant(),
+                         impl()->prefix_cache, image_bytes, prompt, options,
+                         reply_text, prompt_tokens, completion_tokens,
+                         telemetry, error);
 }
 
 void NpuVisionService::SetPrefixCacheDiskDir(const std::string& dir,
@@ -2660,9 +2696,9 @@ bool NpuVisionService::RunVisionEmbed(const std::string& requested_model,
     return false;
   }
   *used_model = inst->spec.id;
+  const ModelUse use(*inst);
 
-  return EmbedImage(*inst, impl()->op_lib, impl()->hrx_rt, image_bytes,
-                    embedding, error);
+  return EmbedImage(*inst, image_bytes, embedding, error);
 }
 
 }  // namespace mbufo::server

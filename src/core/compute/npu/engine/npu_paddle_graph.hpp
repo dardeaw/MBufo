@@ -10,14 +10,18 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "src/core/compute/npu/engine/npu_op.hpp"
 #include "src/core/compute/npu/engine/npu_op_library.hpp"
+#include "src/core/compute/npu/npu_quant_gemm.hpp"
+#include "src/core/compute/npu/npu_shard_reader.hpp"
 #include "src/core/json.hpp"
 
 namespace mbufo::core::npu::engine {
@@ -43,15 +47,26 @@ struct PaddleNode {
 
 struct PaddleParam {
   std::vector<std::int64_t> shape;
-  std::vector<float> data;
 };
 
-/// The immutable model: nodes in execution order and the fp32 parameters.
+/// The immutable model: nodes in execution order and the shapes of the fp32
+/// parameters, whose values stay on disk until a runner asks for them.
 class PaddleGraph {
 public:
   [[nodiscard]] static std::shared_ptr<const PaddleGraph> Load(const std::string& dir, std::string* error);
   std::vector<PaddleNode> nodes;
   std::map<std::string, PaddleParam> params;
+  [[nodiscard]] bool Read(const std::string& name, std::vector<float>* out,
+                          std::string* error) const;
+  /// Disk name of a matrix packed from these parameters
+  /// (NpuShardReader::PackKey).
+  [[nodiscard]] PackedWeightKey PackKey(std::span<const std::string> names,
+                                        std::string_view prep) const {
+    return reader_.PackKey(names, prep);
+  }
+
+private:
+  NpuShardReader reader_;
 };
 
 /// A logical tensor: row-major, NCHW for 4-D.
@@ -65,10 +80,12 @@ struct PaddleRunOptions {
   std::size_t npu_conv_max_pixels{0};     ///< dense conv layers with at most this many output pixels go to the NPU (0 = none)
   std::size_t npu_conv_min_macs{1u << 22};///< ... and at least this many multiply-adds per output pixel * pixels
   std::size_t npu_matmul_min_macs{0};     ///< weight matmuls (M*K*N multiply-adds) at least this big run on the NPU (0 = host)
-  std::size_t npu_attention_min_tokens{0};///< sdpa nodes with at least this many tokens use the device flash kernel (0 = host)
   bool profile{false};
 };
 
+/// Keeps the packed weights and working buffers between runs: one runner per
+/// loaded model, not per request. Large weight matrices go to the NPU,
+/// attention and everything element-wise stays on the CPU.
 class PaddleGraphRunner final : public IWeightSource, public ITensorStore {
 public:
   PaddleGraphRunner(std::shared_ptr<const PaddleGraph> graph, const NpuOpLibrary* lib, PaddleRunOptions opt = {});
@@ -97,6 +114,41 @@ private:
     OpSpec spec;
   };
 
+  /// Weight products that read the same activations, run as one matrix. `parts`
+  /// are its output columns in order, each already with the bias that an `add`
+  /// node would have applied.
+  struct Linear {
+    struct Part {
+      std::string out;
+      std::size_t n{0};
+      std::vector<float> bias;
+    };
+    std::vector<std::string> weights;  ///< [K, N_i] each
+    std::vector<std::pair<std::string, std::size_t>>
+        biases;  ///< name (may be empty) and N_i per weight
+    std::vector<Part> parts;
+    std::size_t K{0}, N{0};
+    int slice_axis{-1};        ///< axis of the slices folded into `parts`
+    QuantWeightMatrix packed;  ///< NPU copy, made on first use
+    std::vector<float> host;   ///< [N, K] for products too small for the NPU
+    bool ready{false};
+  };
+  void PlanLinears();
+  bool RunLinear(Linear& l, const PaddleRef& in, std::string* error);
+  bool ReadLinear(const Linear& l, std::size_t Np, std::size_t Kp,
+                  std::vector<float>* nk, std::string* error) const;
+
+  /// A buffer of n floats with undefined content, reused from an earlier node
+  /// where possible.
+  std::vector<float> Take(std::size_t n);
+  void Recycle(std::vector<float>&& v);
+  /// Input i of node `index` is a variable that nothing reads afterwards.
+  bool Dies(std::size_t index, std::size_t i) const;
+  /// The values of input i to overwrite: its own buffer if it dies here, else a
+  /// copy target.
+  std::vector<float> TakeOver(std::size_t index, std::size_t i, Val* v);
+  const Val* Param(const std::string& name, std::string* error) const;
+
   bool Exec(std::size_t index, std::string* error);
   Val* Var(const PaddleRef& r, std::string* error);
   Val* NewVar(const std::string& name);
@@ -110,9 +162,10 @@ private:
   const NpuOpLibrary* lib_;
   PaddleRunOptions opt_;
   std::unordered_map<std::string, Val> vals_;
-  std::unordered_map<std::string, Val> param_vals_;
-  std::unordered_map<std::string, std::vector<float>> transposed_;  ///< matmul weights as [N, K]
-  std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> synth_;  ///< "<param>#nk" -> (N, K) in transposed_
+  mutable std::unordered_map<std::string, Val> param_vals_;
+  std::map<std::size_t, Linear> linears_;  ///< by the index of their first node
+  std::vector<char> folded_;               ///< nodes a Linear already covers
+  std::vector<std::vector<float>> spare_;
   std::map<std::tuple<std::size_t, std::size_t, std::size_t, int>, Prepared> cache_;
   std::unordered_map<std::string, std::size_t> last_use_;
   std::map<std::string, double> profile_ms_;

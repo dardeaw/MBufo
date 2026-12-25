@@ -118,71 +118,69 @@ struct HostLmHead {
 
   // Greedy argmax over all rows.
   [[nodiscard]] std::uint32_t Argmax(const float* x, std::size_t limit = 0) const {
-    if (!ready || x == nullptr) return 0;
+    std::uint32_t best = 0;
+    ArgmaxRows(x, 1, &best, limit);
+    return best;
+  }
+
+  // The same for `rows` hidden rows [rows, hidden], reading the table once.
+  void ArgmaxRows(const float* x, std::size_t rows, std::uint32_t* out,
+                  std::size_t limit = 0) const {
+    std::fill_n(out, rows, 0U);
+    if (!ready || x == nullptr)
+      return;
     const std::size_t V = (limit > 0 && limit < vocab) ? limit : vocab;
+    std::vector<std::uint8_t> xu;
 #if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
     if (ngroups == 1 && hidden >= 64 && row_sum.size() == vocab && HasAvx512Vnni()) {
-      float amax = 0.0F;
-      for (std::size_t d = 0; d < hidden; ++d) {
-        const float a = std::fabs(x[d]);
-        if (a > amax) amax = a;
-      }
-      if (amax > 0.0F) {
-        const float x_inv = 127.0F / amax;
-        std::vector<std::uint8_t> xu(hidden);
+      xu.resize(rows * hidden);
+      for (std::size_t m = 0; m < rows; ++m) {
+        const float* xm = x + m * hidden;
+        float amax = 0.0F;
+        for (std::size_t d = 0; d < hidden; ++d)
+          amax = std::max(amax, std::fabs(xm[d]));
+        const float x_inv = amax > 0.0F ? 127.0F / amax : 0.0F;
         for (std::size_t d = 0; d < hidden; ++d) {
-          const int v = std::clamp(static_cast<int>(std::lrintf(x[d] * x_inv)), -127, 127);
-          xu[d] = static_cast<std::uint8_t>(v + 128);
+          const int v = std::clamp(static_cast<int>(std::lrintf(xm[d] * x_inv)),
+                                   -127, 127);
+          xu[m * hidden + d] = static_cast<std::uint8_t>(v + 128);
         }
-        std::mutex mu;
-        float best_val = -INFINITY;
-        std::uint32_t best_idx = 0;
-        PoolFor(V,
-                [&](std::size_t r0, std::size_t r1) {
-                  float lb = -INFINITY;
-                  std::uint32_t li = 0;
-                  for (std::size_t r = r0; r < r1; ++r) {
-                    const std::int32_t dot = DotVnniAvx512(
-                        xu.data(), data.data() + r * hidden, 128 * row_sum[r], hidden);
-                    const float val = static_cast<float>(dot) * scale[r];
-                    if (val > lb) {
-                      lb = val;
-                      li = std::uint32_t(r);
-                    }
-                  }
-                  std::lock_guard<std::mutex> lk(mu);
-                  if (lb > best_val || (lb == best_val && li < best_idx)) {
-                    best_val = lb;
-                    best_idx = li;
-                  }
-                },
-                512);
-        return best_idx;
       }
     }
 #endif
     std::mutex mu;
-    float best_val = -INFINITY;
-    std::uint32_t best_idx = 0;
-    PoolFor(V,
-            [&](std::size_t r0, std::size_t r1) {
-              float lb = -INFINITY;
-              std::uint32_t li = 0;
-              for (std::size_t r = r0; r < r1; ++r) {
-                const float val = DotRow(x, r);
-                if (val > lb) {
-                  lb = val;
-                  li = std::uint32_t(r);
-                }
+    std::vector<float> best(rows, -INFINITY);
+    PoolFor(
+        V,
+        [&](std::size_t r0, std::size_t r1) {
+          std::vector<float> lb(rows, -INFINITY);
+          std::vector<std::uint32_t> li(rows, 0U);
+          for (std::size_t r = r0; r < r1; ++r) {
+            for (std::size_t m = 0; m < rows; ++m) {
+              float val = 0.0F;
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+              if (!xu.empty())
+                val = static_cast<float>(DotVnniAvx512(
+                          xu.data() + m * hidden, data.data() + r * hidden,
+                          128 * row_sum[r], hidden)) *
+                      scale[r];
+              else
+#endif
+                val = DotRow(x + m * hidden, r);
+              if (val > lb[m]) {
+                lb[m] = val;
+                li[m] = std::uint32_t(r);
               }
-              std::lock_guard<std::mutex> lk(mu);
-              if (lb > best_val || (lb == best_val && li < best_idx)) {
-                best_val = lb;
-                best_idx = li;
-              }
-            },
-            512);
-    return best_idx;
+            }
+          }
+          std::lock_guard<std::mutex> lk(mu);
+          for (std::size_t m = 0; m < rows; ++m)
+            if (lb[m] > best[m] || (lb[m] == best[m] && li[m] < out[m])) {
+              best[m] = lb[m];
+              out[m] = li[m];
+            }
+        },
+        512);
   }
 
   // Full logits row (sampling callers). out must hold `vocab` floats.

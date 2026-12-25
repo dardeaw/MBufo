@@ -34,6 +34,16 @@
 - **試過、不採用**：DiT 的 Q、K、V 合併成一次矩陣乘法。圖片逐位元相同，但整體只快約 3%，而且每個使用者都要重轉權重快取。
 - **DiT 的現況（Z-Image 512×512）**：約 75% 時間是 NPU 矩陣，15% 是 NPU 注意力。256 列的核心每塊約 79 µs，其中約 67 µs 是純運算；換算記憶體流量約 17 GB/s，瓶頸是 NPU 算力，不是帶寬。
 
+### 招式 1.6：視覺塔共用圖執行器（`PaddleGraphRunner`）
+- **位置**：`engine/npu_paddle_graph.hpp/.cpp`；InternVL、Qwen3-VL、Qwen3.5、GOT-OCR2、SigLIP 都走這裡。
+- **原理**：執行器常駐、權重留在磁碟；讀同一份輸入的 Linear（Q、K、V 與偏置）併成一個 Q8 矩陣並存成快取；注意力一律用 `HostAttention`（含 SAM 的格狀位置偏置）。
+- **實測收益（Krackan，單張圖）**：InternVL `2,007 → 552 ms`、Qwen3-VL `1,942 → 416 ms`、Qwen3.5 `1,547 → 373 ms`、GOT-OCR2 `6,884 → 1,213 ms`、SigLIP-base `125 → 32 ms`、so400m `2,229 → 632 ms`。
+
+### 招式 1.7：生成合批（`DecodeStepBatch` + `VlmLanguageModel::Step`）
+- **原理**：單 token 的矩陣受記憶體頻寬限制。CPU 讀一趟 int8 權重可同時算 4 列，時間約為一列的 1.2 倍；8 列就變成運算受限，不比 2×4 快，所以上限是 4。
+- **融合核心的模型也合批**：NPU 融合層一次只能算一列。兩人以上時改走 CPU int8，2 人約打平，4 人合計快一倍；只剩一人時自動換回融合層。CPU 多一份 int8 權重（約 1.5 GB），記憶體不足就改用 NPU 矩陣。
+- **數值**：沒有融合層的模型，合批與單獨執行逐字相同；有融合層的模型，合批用 int8 而不是 bfp16，措辭可能不同，讀出的文字相同。
+
 ### 招式 2：`HostLmHeadQ4`（`G=64`, BF16 scale, AVX-512 VNNI `dpbusd`）
 - **位置**：`src/core/compute/npu/npu_host_lm_head.hpp`（以 `MBUFO_NPU_Q4_HEAD=1` 啟用）
 - **原理**：將每組 64 權重打包成 32 bytes（低 nibble = `w[0..31]+8`，高 nibble = `w[32..63]+8`），以 `_mm256_srli_epi16` + `_mm512_inserti64x4` 一拍展開為 64 個 u8，搭配 int8 啟動值直接跑 `_mm512_dpbusd_epi32`，以 `xsum8[g] * scale[g]` 消除 zero-point。

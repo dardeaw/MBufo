@@ -107,6 +107,13 @@ class IDecodeLayerOp {
                                             std::size_t filled,
                                             std::string* error) = 0;
 
+  /// The reverse, for a sequence that leaves the device: rows [begin, end) and
+  /// recurrent state that only the device has seen (no-op for fallback ops).
+  [[nodiscard]] virtual bool SyncToHost(kv::GqaKvCache* kv, std::size_t begin,
+                                        std::size_t end, float* gdn_state,
+                                        float* gdn_conv_state,
+                                        std::string* error) = 0;
+
   /// Executes one decode step in-place on `hidden_io` ([hidden]).
   [[nodiscard]] virtual bool Step(std::span<float> hidden_io,
                                     const DecodeStepContext& ctx,
@@ -137,6 +144,10 @@ class FallbackDecodeLayerOp final : public IDecodeLayerOp {
   }
   [[nodiscard]] bool Prepare(std::string* /*error*/) override {
     return static_cast<bool>(fn_);
+  }
+  [[nodiscard]] bool SyncToHost(kv::GqaKvCache*, std::size_t, std::size_t,
+                                float*, float*, std::string*) override {
+    return true;
   }
   [[nodiscard]] bool SyncKvFromHost(const kv::GqaKvCache& /*kv*/,
                                     std::size_t /*filled*/,
@@ -468,6 +479,26 @@ class FusedDecodeLayerOp final : public IDecodeLayerOp {
     proj_bo_->flush();
 
     prepared_ = true;
+    return true;
+  }
+
+  [[nodiscard]] bool SyncToHost(kv::GqaKvCache* kv, std::size_t begin,
+                                std::size_t end, float* /*gdn_state*/,
+                                float* /*gdn_conv_state*/,
+                                std::string* /*error*/) override {
+    if (!prepared_ || begin >= end)
+      return true;
+    const std::size_t DK = spec_.n_kv_heads * spec_.head_dim;
+    const std::size_t row = DK * sizeof(std::uint16_t);
+    const auto* src = kv_bo_->map<const std::uint16_t*>();
+    float* const half[] = {kv->KMut(spec_.layer_idx),
+                           kv->VMut(spec_.layer_idx)};
+    for (std::size_t h = 0; h < 2; ++h) {
+      const std::size_t first = h * spec_.max_seq + begin;
+      hrx::bo(*kv_bo_, (end - begin) * row, first * row).invalidate();
+      for (std::size_t i = 0; i < (end - begin) * DK; ++i)
+        half[h][begin * DK + i] = fused_detail::Bf16ToF32(src[first * DK + i]);
+    }
     return true;
   }
 

@@ -7,8 +7,10 @@
 // Host-FP32 resident; NPU GEMM streams weights, K/V never leave host RAM.
 // Peak estimate (ASR, seq=512): 28*512*1024*4B*2 ~= 117 MiB. Well under budget.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace mbufo::core::kv {
@@ -29,6 +31,25 @@ class GqaKvCache {
     k_.assign(cfg.layers * cfg.max_seq * kv_dim, 0.0F);
     v_.assign(cfg.layers * cfg.max_seq * kv_dim, 0.0F);
     filled_ = 0;
+  }
+  /// Room for `rows` positions, keeping the filled ones; grows by half again up
+  /// to `limit` so that a decode loop does not copy every step.
+  void Reserve(std::size_t rows, std::size_t limit) {
+    const std::size_t old = cfg_.max_seq;
+    if (rows <= old)
+      return;
+    const std::size_t want = std::max(rows, std::min(limit, old + old / 2));
+    const std::size_t cap =
+        std::max(rows, std::min(limit, (want + 63) / 64 * 64));
+    const std::size_t kv_dim = cfg_.kv_heads * cfg_.head_dim;
+    for (std::vector<float>* t : {&k_, &v_}) {
+      std::vector<float> bigger(cfg_.layers * cap * kv_dim);
+      for (std::size_t l = 0; l < cfg_.layers; ++l)
+        std::copy_n(t->data() + l * old * kv_dim, filled_ * kv_dim,
+                    bigger.data() + l * cap * kv_dim);
+      *t = std::move(bigger);
+    }
+    cfg_.max_seq = cap;
   }
   /// Forget all positions (keeps the allocation); a new prefill starts at 0.
   void Clear() noexcept { filled_ = 0; }

@@ -1046,7 +1046,9 @@ if (BUILD_TESTING)
   add_test(NAME pooling_norm_test COMMAND pooling_norm_test)
   set_tests_properties(pooling_norm_test PROPERTIES LABELS "cpu;core;embedding")
 
-  add_executable(npu_core_test tests/core/npu_core_test.cpp)
+  # The attention core is only part of mbufo_core with MBUFO_ENABLE_NPU.
+  add_executable(npu_core_test tests/core/npu_core_test.cpp
+    src/core/compute/npu/npu_host_attention.cpp)
   target_link_libraries(npu_core_test PRIVATE mbufo_core)
   add_test(NAME npu_core_test COMMAND npu_core_test)
   set_tests_properties(npu_core_test PROPERTIES LABELS "cpu;core;npu")

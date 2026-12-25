@@ -26,3 +26,26 @@ The answer is unchanged. A first request with a new image takes 9.0 s.
 | Counting | **15/15** (matches reference) |
 | Multiple choice | **13/15** (matches reference) |
 | Windows smoke | PASS |
+
+## Vision graph on shared cores, batched generation (Krackan XDNA2, 2026-12-25)
+
+New 640 x 480 image on `/v1/chat/completions`; four images, slowest and fastest.
+
+| | Before | After |
+| --- | ---: | ---: |
+| First token | 4.6 s | **0.98–1.04 s** |
+| Vision tower | 4.1 s | **0.55 s** |
+
+### Several clients at once
+
+Every client asks about its own invoice image and gets up to 200 tokens, greedy.
+Total output rate, prefill included. Before, replies were written one at a time.
+
+| Clients | Total tok/s |
+| ---: | ---: |
+| 1 | 92.9 |
+| 2 | 132.3 |
+| 4 | 202.9 |
+| 8 | 203.3 |
+
+Batched replies are identical to those written alone.

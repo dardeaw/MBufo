@@ -168,6 +168,15 @@ Every dispatch to the NPU has a fixed cost, so embedding, reranking and decision
 
 Rerankers score three documents per request.
 
+Vision-language models batch while they write: up to four replies advance together for one pass over the weights. Requests take turns in arrival order, so a long reply does not hold up a new one.
+
+| 4 clients, 200-token replies about an image (gfx1152 Krackan, total tok/s) | One at a time | Batched |
+|---|---:|---:|
+| InternVL2.5-1B | 93 | **203** |
+| LFM3-VL-2B | 28 | **74** |
+| Qwen3-VL-2B | 30 | **63** |
+| Qwen3.5-2B | 29 | **61** |
+
 ### Prefix RAM Cache & Production Session Profiles
 
 - Reusable prompt prefixes are served directly from RAM cache (shared-prefix boundaries with customizable RAM limits).

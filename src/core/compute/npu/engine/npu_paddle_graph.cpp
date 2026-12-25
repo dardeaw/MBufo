@@ -8,7 +8,11 @@
 #include <numeric>
 #include <sstream>
 
+#include "src/core/compute/npu/engine/npu_builtin_ops.hpp"
+#include "src/core/compute/npu/npu_host_act.hpp"
+#include "src/core/compute/npu/npu_host_attention.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
+#include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_safetensors_bridge.hpp"
 
@@ -91,15 +95,21 @@ std::shared_ptr<const PaddleGraph> PaddleGraph::Load(const std::string& dir, std
   if (!idx) return nullptr;
   for (const auto& e : idx->entries()) {
     if (e.dtype != "F32") { Fail(error, "parameter " + e.name + " is not F32"); return nullptr; }
-    std::vector<std::uint8_t> raw;
-    if (!idx->ReadChunk(e, 0, static_cast<std::size_t>(e.ByteSize()), raw, error)) return nullptr;
     PaddleParam p;
     for (const auto d : e.shape) p.shape.push_back(static_cast<std::int64_t>(d));
-    p.data.resize(raw.size() / sizeof(float));
-    std::memcpy(p.data.data(), raw.data(), raw.size());
     g->params.emplace(e.name, std::move(p));
   }
+  if (!NpuShardReader::OpenDir(dir, &g->reader_, error))
+    return nullptr;
   return g;
+}
+
+bool PaddleGraph::Read(const std::string& name, std::vector<float>* out,
+                       std::string* error) const {
+  const auto it = params.find(name);
+  if (it == params.end())
+    return Fail(error, "missing parameter " + name);
+  return reader_.ReadF32(name, Numel(it->second.shape), out, error);
 }
 
 PaddleGraphRunner::PaddleGraphRunner(std::shared_ptr<const PaddleGraph> graph, const NpuOpLibrary* lib, PaddleRunOptions opt)
@@ -118,24 +128,312 @@ PaddleGraphRunner::PaddleGraphRunner(std::shared_ptr<const PaddleGraph> graph, c
       for (const auto& r : nd.in)
         if (r.kind == PaddleRef::Kind::kVar) combine_members_[nd.out[0]].push_back(r.name);
   }
+  PlanLinears();
+}
+
+void PaddleGraphRunner::PlanLinears() {
+  const auto& nodes = graph_->nodes;
+  folded_.assign(nodes.size(), 0);
+  std::unordered_map<std::string, std::vector<std::size_t>> readers;
+  for (std::size_t i = 0; i < nodes.size(); ++i)
+    for (const auto& r : nodes[i].in)
+      if (r.kind == PaddleRef::Kind::kVar)
+        readers[r.name].push_back(i);
+  const auto shape_of =
+      [&](const PaddleRef& r) -> const std::vector<std::int64_t>* {
+    const auto it = r.kind == PaddleRef::Kind::kParam
+                        ? graph_->params.find(r.name)
+                        : graph_->params.end();
+    return it == graph_->params.end() ? nullptr : &it->second.shape;
+  };
+  const auto is_linear = [&](std::size_t i) {
+    const PaddleNode& n = nodes[i];
+    if (folded_[i] || n.op != "matmul" || n.in.size() < 2 ||
+        n.in[0].kind == PaddleRef::Kind::kConst || n.out.empty())
+      return false;
+    const auto* s = shape_of(n.in[1]);
+    return s != nullptr && s->size() == 2 && !n.AttrBool("transpose_x") &&
+           !n.AttrBool("transpose_y");
+  };
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (!is_linear(i))
+      continue;
+    Linear l;
+    l.K = static_cast<std::size_t>((*shape_of(nodes[i].in[1]))[0]);
+    const bool variable = nodes[i].in[0].kind == PaddleRef::Kind::kVar;
+    for (const std::size_t j : variable ? readers[nodes[i].in[0].name]
+                                        : std::vector<std::size_t>{i}) {
+      if (j < i || !is_linear(j) || nodes[j].in[0].name != nodes[i].in[0].name)
+        continue;
+      const auto& shape = *shape_of(nodes[j].in[1]);
+      if (static_cast<std::size_t>(shape[0]) != l.K)
+        continue;
+      const std::size_t N = static_cast<std::size_t>(shape[1]);
+      folded_[j] = 1;
+      l.weights.push_back(nodes[j].in[1].name);
+      std::string out = nodes[j].out[0], bias;
+      const auto next = readers.find(out);
+      if (next != readers.end() && next->second.size() == 1 &&
+          nodes[next->second[0]].op == "add") {
+        const PaddleNode& a = nodes[next->second[0]];
+        const PaddleRef& other =
+            a.in[0].kind == PaddleRef::Kind::kVar && a.in[0].name == out
+                ? a.in[1]
+                : a.in[0];
+        const auto* bs = shape_of(other);
+        if (bs != nullptr && bs->size() == 1 && Numel(*bs) == N) {
+          bias = other.name;
+          folded_[next->second[0]] = 1;
+          out = a.out[0];
+        }
+      }
+      l.biases.emplace_back(bias, N);
+      // slices of the last axis that cut the result into neighbouring pieces:
+      // Q, K and V
+      std::vector<std::pair<std::size_t, std::size_t>>
+          cuts;  // (first column, node)
+      std::size_t covered = 0;
+      int axis = -1;
+      bool pieces = readers.count(out) != 0;
+      if (pieces)
+        for (const std::size_t r : readers[out]) {
+          const PaddleNode& sl = nodes[r];
+          const auto axes = sl.AttrList("axes");
+          pieces = pieces && sl.op == "slice" && sl.in.size() == 3 &&
+                   axes.size() == 1 && axes[0] > 0 &&
+                   sl.AttrList("decrease_axis").empty() &&
+                   (axis < 0 || axis == static_cast<int>(axes[0])) &&
+                   sl.in[1].num.size() == 1 && sl.in[2].num.size() == 1 &&
+                   sl.in[1].num[0] >= 0 && sl.in[2].num[0] > sl.in[1].num[0];
+          if (!pieces)
+            break;
+          axis = static_cast<int>(axes[0]);
+          cuts.emplace_back(static_cast<std::size_t>(sl.in[1].num[0]), r);
+        }
+      std::vector<Linear::Part> parts;
+      std::sort(cuts.begin(), cuts.end());
+      for (const auto& [first, r] : cuts) {
+        if (!pieces || first != covered) {
+          pieces = false;
+          break;
+        }
+        const std::size_t end = static_cast<std::size_t>(
+            std::min(nodes[r].in[2].num[0], double(N)));
+        parts.push_back({nodes[r].out[0], end - first, {}});
+        covered = end;
+      }
+      if (pieces && covered == N &&
+          (l.slice_axis < 0 || l.slice_axis == axis)) {
+        l.slice_axis = axis;
+        for (const auto& c : cuts)
+          folded_[c.second] = 1;
+        for (auto& p : parts)
+          l.parts.push_back(std::move(p));
+      } else {
+        l.parts.push_back({out, N, {}});
+      }
+      l.N += N;
+    }
+    linears_.emplace(i, std::move(l));
+  }
+}
+
+bool PaddleGraphRunner::ReadLinear(const Linear& l, std::size_t Np,
+                                   std::size_t Kp, std::vector<float>* nk,
+                                   std::string* error) const {
+  nk->assign(Np * Kp, 0.0F);
+  std::vector<float> kn;
+  std::size_t n0 = 0;
+  for (std::size_t w = 0; w < l.weights.size(); ++w) {
+    const std::size_t N = l.biases[w].second;
+    if (!graph_->Read(l.weights[w], &kn, error))
+      return false;
+    PoolFor(
+        N,
+        [&](std::size_t b, std::size_t e) {
+          for (std::size_t k = 0; k < l.K; ++k)
+            for (std::size_t n = b; n < e; ++n)
+              (*nk)[(n0 + n) * Kp + k] = kn[k * N + n];
+        },
+        16);
+    n0 += N;
+  }
+  return true;
+}
+
+bool PaddleGraphRunner::RunLinear(Linear& l, const PaddleRef& in,
+                                  std::string* error) {
+  Val* x = Var(in, error);
+  if (x == nullptr)
+    return false;
+  ToLogical(x);
+  if (x->shape.empty() || static_cast<std::size_t>(x->shape.back()) != l.K)
+    return Fail(error, "matmul: K mismatch");
+  if (l.slice_axis >= 0 &&
+      static_cast<std::size_t>(l.slice_axis) + 1 != x->shape.size())
+    return Fail(error, "matmul: sliced along another axis");
+  if (!l.ready) {
+    std::vector<float> bias, one;
+    bool any = false;
+    for (const auto& [name, n] : l.biases) {
+      one.assign(n, 0.0F);
+      if (!name.empty() && !graph_->Read(name, &one, error))
+        return false;
+      any = any || !name.empty();
+      bias.insert(bias.end(), one.begin(), one.end());
+    }
+    std::size_t at = 0;
+    for (auto& p : l.parts) {
+      if (any)
+        p.bias.assign(bias.begin() + static_cast<std::ptrdiff_t>(at),
+                      bias.begin() + static_cast<std::ptrdiff_t>(at + p.n));
+      at += p.n;
+    }
+    l.ready = true;
+  }
+  const std::size_t M = x->t.host.size() / l.K;
+  std::vector<NpuQuantGemmEngine::Output> outs;
+  for (const auto& p : l.parts) {
+    Val& y = vals_[p.out];
+    y.shape = x->shape;
+    y.shape.back() = static_cast<std::int64_t>(p.n);
+    y.t.host = Take(M * p.n);
+    Fix2d(&y);
+    outs.push_back(
+        {y.t.host.data(), p.n, p.bias.empty() ? nullptr : p.bias.data()});
+  }
+  auto* rt = dynamic_cast<HrxNpuRuntime*>(opt_.runtime);
+  if (rt != nullptr && opt_.npu_matmul_min_macs > 0 &&
+      M * l.K * l.N >= opt_.npu_matmul_min_macs && !CpuPackRequested()) {
+    prof_tag_ = "/npu";
+    // the packer takes multiples of 256; the padding is zero and its columns
+    // are dropped
+    const std::size_t Kp = (l.K + 255) / 256 * 256,
+                      Np = (l.N + 255) / 256 * 256;
+    if (l.packed.blocks.empty()) {
+      const auto produce = [&](std::vector<float>* nk) {
+        if (!ReadLinear(l, Np, Kp, nk, error))
+          return false;
+        graph::RoundBfp16Ebs8NK(nk->data(), Np, Kp);
+        return true;
+      };
+      if (!rt->quant()->PackCachedNK(graph_->PackKey(l.weights, "q8t"), produce,
+                                     Np, Kp, NpuQuantMode::kQ8Bfp16, &l.packed,
+                                     error))
+        return false;
+    }
+    const float* a = x->t.host.data();
+    std::vector<float> wide, rest;
+    if (Kp != l.K) {
+      wide = Take(M * Kp);
+      PoolFor(
+          M,
+          [&](std::size_t b, std::size_t e) {
+            for (std::size_t r = b; r < e; ++r) {
+              std::copy_n(a + r * l.K, l.K, &wide[r * Kp]);
+              std::fill_n(&wide[r * Kp + l.K], Kp - l.K, 0.0F);
+            }
+          },
+          32);
+      a = wide.data();
+    }
+    if (Np != l.N) {
+      rest = Take(M * (Np - l.N));
+      outs.push_back({rest.data(), Np - l.N, nullptr});
+    }
+    const bool ok = rt->quant()->Gemm(a, M, l.packed, outs, nullptr, error);
+    Recycle(std::move(wide));
+    Recycle(std::move(rest));
+    return ok;
+  }
+  if (l.host.empty() && !ReadLinear(l, l.N, l.K, &l.host, error))
+    return false;
+  const std::vector<float> zero(l.N, 0.0F);
+  std::vector<float> y = Take(M * l.N);
+  if (!NpuQuantGemmEngine::CpuGemmNK(x->t.host.data(), M, l.host.data(), l.N,
+                                     l.K, zero.data(), y.data(), nullptr))
+    return Fail(error, "host GEMM unavailable (libopenblaso.so.0)");
+  PoolFor(
+      M,
+      [&](std::size_t b, std::size_t e) {
+        for (std::size_t r = b; r < e; ++r) {
+          const float* src = &y[r * l.N];
+          for (const auto& o : outs) {
+            for (std::size_t c = 0; c < o.n; ++c)
+              o.c[r * o.n + c] =
+                  src[c] + (o.bias != nullptr ? o.bias[c] : 0.0F);
+            src += o.n;
+          }
+        }
+      },
+      16);
+  Recycle(std::move(y));
+  return true;
+}
+
+std::vector<float> PaddleGraphRunner::Take(std::size_t n) {
+  auto best = spare_.end();
+  for (auto it = spare_.begin(); it != spare_.end(); ++it)
+    if (it->capacity() >= n &&
+        (best == spare_.end() || it->capacity() < best->capacity()))
+      best = it;
+  std::vector<float> v;
+  if (best != spare_.end()) {
+    v = std::move(*best);
+    spare_.erase(best);
+  }
+  v.resize(n);
+  return v;
+}
+
+void PaddleGraphRunner::Recycle(std::vector<float>&& v) {
+  constexpr std::size_t kKeep = 16;
+  if (v.capacity() < 4096)
+    return;
+  if (spare_.size() == kKeep)
+    spare_.erase(spare_.begin());
+  spare_.push_back(std::move(v));
+}
+
+bool PaddleGraphRunner::Dies(std::size_t index, std::size_t i) const {
+  const PaddleRef& r = graph_->nodes[index].in[i];
+  if (r.kind != PaddleRef::Kind::kVar)
+    return false;
+  const auto it = last_use_.find(r.name);
+  return it != last_use_.end() && it->second == index;
+}
+
+std::vector<float> PaddleGraphRunner::TakeOver(std::size_t index, std::size_t i,
+                                               Val* v) {
+  if (Dies(index, i))
+    return std::move(v->t.host);
+  std::vector<float> y = Take(v->t.host.size());
+  std::memcpy(y.data(), v->t.host.data(), y.size() * sizeof(float));
+  return y;
 }
 
 bool PaddleGraphRunner::Find(std::string_view name, WeightView* out) const {
-  const auto sy = synth_.find(std::string(name));
-  if (sy != synth_.end()) {
-    const auto& v = transposed_.at(std::string(name));
-    out->data = v.data();
-    out->rows = sy->second.first;
-    out->cols = sy->second.second;
-    return true;
-  }
-  const auto it = graph_->params.find(std::string(name));
-  if (it == graph_->params.end()) return false;
-  const auto& p = it->second;
-  out->data = p.data.data();
-  out->rows = p.shape.empty() ? 1 : static_cast<std::size_t>(p.shape[0]);
-  out->cols = out->rows == 0 ? 0 : p.data.size() / out->rows;
+  const Val* v = Param(std::string(name), nullptr);
+  if (v == nullptr)
+    return false;
+  out->data = v->t.host.data();
+  out->rows = v->shape.empty() ? 1 : static_cast<std::size_t>(v->shape[0]);
+  out->cols = out->rows == 0 ? 0 : v->t.host.size() / out->rows;
   return true;
+}
+
+const PaddleGraphRunner::Val* PaddleGraphRunner::Param(
+    const std::string& name, std::string* error) const {
+  auto it = param_vals_.find(name);
+  if (it == param_vals_.end()) {
+    Val v;
+    if (!graph_->Read(name, &v.t.host, error))
+      return nullptr;
+    v.shape = graph_->params.at(name).shape;
+    Fix2d(&v);
+    it = param_vals_.emplace(name, std::move(v)).first;
+  }
+  return &it->second;
 }
 
 NpuTensor* PaddleGraphRunner::Get(const std::string& name) {
@@ -196,17 +494,7 @@ PaddleGraphRunner::Val* PaddleGraphRunner::Var(const PaddleRef& r, std::string* 
     return &it->second;
   }
   if (r.kind == PaddleRef::Kind::kParam) {
-    auto it = param_vals_.find(r.name);
-    if (it == param_vals_.end()) {
-      const auto p = graph_->params.find(r.name);
-      if (p == graph_->params.end()) { Fail(error, "missing parameter " + r.name); return nullptr; }
-      Val v;
-      v.shape = p->second.shape;
-      v.t.host = p->second.data;
-      Fix2d(&v);
-      it = param_vals_.emplace(r.name, std::move(v)).first;
-    }
-    return &it->second;
+    return const_cast<Val*>(Param(r.name, error));
   }
   // a constant: a number (shape []) or a list (an integer vector)
   Val& v = vals_["#const" + std::to_string(reinterpret_cast<std::uintptr_t>(&r))];
@@ -256,29 +544,72 @@ std::vector<std::int64_t> PaddleGraphRunner::ResolveShape(const std::vector<std:
 
 namespace {
 
-/// Row-major permutation of an N-d tensor.
-std::vector<float> Permute(const std::vector<float>& x, const std::vector<std::int64_t>& shape, const std::vector<int>& perm,
-                           std::vector<std::int64_t>* out_shape) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+__attribute__((target("avx512f"))) void VecMatAvx512(
+    const float* v, const float* m, std::size_t D, std::size_t S, float* out) {
+  for (std::size_t j = 0; j < S; j += 16) {
+    const __mmask16 k =
+        S - j >= 16 ? __mmask16(0xFFFF) : __mmask16((1U << (S - j)) - 1U);
+    __m512 acc = _mm512_setzero_ps();
+    for (std::size_t d = 0; d < D; ++d)
+      acc = _mm512_fmadd_ps(_mm512_set1_ps(v[d]),
+                            _mm512_maskz_loadu_ps(k, m + d * S + j), acc);
+    _mm512_mask_storeu_ps(out + j, k, acc);
+  }
+}
+#endif
+/// out[S] = v[D] @ m[D, S]
+void VecMat(const float* v, const float* m, std::size_t D, std::size_t S,
+            float* out) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool avx512 = __builtin_cpu_supports("avx512f");
+  if (avx512) {
+    VecMatAvx512(v, m, D, S, out);
+    return;
+  }
+#endif
+  std::fill_n(out, S, 0.0F);
+  for (std::size_t d = 0; d < D; ++d)
+    for (std::size_t j = 0; j < S; ++j)
+      out[j] += v[d] * m[d * S + j];
+}
+
+/// Row-major permutation of an N-d tensor into y, which holds as many values.
+void Permute(const std::vector<float>& x,
+             const std::vector<std::int64_t>& shape,
+             const std::vector<int>& perm, std::vector<std::int64_t>* out_shape,
+             std::vector<float>* y) {
   const std::size_t nd = shape.size();
   out_shape->assign(nd, 0);
   for (std::size_t i = 0; i < nd; ++i) (*out_shape)[i] = shape[static_cast<std::size_t>(perm[i])];
   std::vector<std::size_t> in_stride(nd, 1), out_stride(nd, 1);
   for (std::size_t i = nd; i-- > 1;) in_stride[i - 1] = in_stride[i] * static_cast<std::size_t>(shape[i]);
   for (std::size_t i = nd; i-- > 1;) out_stride[i - 1] = out_stride[i] * static_cast<std::size_t>((*out_shape)[i]);
-  std::vector<float> y(x.size());
-  const std::size_t n = x.size();
-  PoolFor(n, [&](std::size_t b, std::size_t e) {
-    for (std::size_t o = b; o < e; ++o) {
-      std::size_t rem = o, src = 0;
-      for (std::size_t i = 0; i < nd; ++i) {
-        const std::size_t idx = rem / out_stride[i];
-        rem %= out_stride[i];
-        src += idx * in_stride[static_cast<std::size_t>(perm[i])];
-      }
-      y[o] = x[src];
-    }
-  }, 4096);
-  return y;
+  const std::size_t inner =
+      nd == 0 ? 1 : static_cast<std::size_t>((*out_shape)[nd - 1]);
+  const std::size_t step =
+      nd == 0 ? 1 : in_stride[static_cast<std::size_t>(perm[nd - 1])];
+  if (inner == 0)
+    return;
+  PoolFor(
+      x.size() / inner,
+      [&](std::size_t b, std::size_t e) {
+        for (std::size_t o = b; o < e; ++o) {
+          std::size_t rem = o * inner, src = 0;
+          for (std::size_t i = 0; i + 1 < nd; ++i) {
+            src += rem / out_stride[i] *
+                   in_stride[static_cast<std::size_t>(perm[i])];
+            rem %= out_stride[i];
+          }
+          float* dst = y->data() + o * inner;
+          if (step == 1)
+            std::memcpy(dst, &x[src], inner * sizeof(float));
+          else
+            for (std::size_t c = 0; c < inner; ++c)
+              dst[c] = x[src + c * step];
+        }
+      },
+      16);
 }
 
 }  // namespace
@@ -291,11 +622,23 @@ bool PaddleGraphRunner::Run(const PaddleTensor& input, std::vector<PaddleTensor>
     const auto t0 = std::chrono::steady_clock::now();
     prof_tag_.clear();
     std::string e;
-    if (!Exec(i, &e)) return Fail(error, "node " + std::to_string(i) + " (" + graph_->nodes[i].op + "): " + e);
+    const auto linear = linears_.find(i);
+    const bool ok = linear != linears_.end()
+                        ? RunLinear(linear->second, graph_->nodes[i].in[0], &e)
+                        : folded_[i] || Exec(i, &e);
+    if (!ok)
+      return Fail(error, "node " + std::to_string(i) + " (" +
+                             graph_->nodes[i].op + "): " + e);
     if (opt_.profile)
       profile_ms_[graph_->nodes[i].op + prof_tag_] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (const auto& r : graph_->nodes[i].in)
-      if (r.kind == PaddleRef::Kind::kVar && last_use_[r.name] == i) vals_.erase(r.name);
+      if (r.kind == PaddleRef::Kind::kVar && last_use_[r.name] == i) {
+        const auto it = vals_.find(r.name);
+        if (it == vals_.end())
+          continue;
+        Recycle(std::move(it->second.t.host));
+        vals_.erase(it);
+      }
   }
   for (auto it = vals_.begin(); it != vals_.end();)
     it = (it->first.rfind("#const", 0) == 0 || it->first.rfind("#param:", 0) == 0) ? vals_.erase(it) : std::next(it);
@@ -320,7 +663,8 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     Val* x = in(0);
     if (x == nullptr) return false;
     ToLogical(x);
-    fetched_.push_back({x->shape, x->t.host});
+    fetched_.push_back(
+        {x->shape, Dies(index, 0) ? std::move(x->t.host) : x->t.host});
     return true;
   }
   if (op == "conv2d" || op == "depthwise_conv2d") {
@@ -567,26 +911,34 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     Val* b = in(1);
     if (a == nullptr || b == nullptr) return false;
     if (a->shape == b->shape && a->nhwc == b->nhwc && !a->ints) {
-      OpSpec s{OpKind::kResidual, "add" + std::to_string(index), {n.in[0].name, n.in[1].name}, {out0}, {}, {}};
-      if (n.in[0].kind != PaddleRef::Kind::kVar || n.in[1].kind != PaddleRef::Kind::kVar) {
-        // a parameter operand has no variable name: fall through to the broadcast path
-      } else {
-        const auto shape = a->shape;
-        const bool nhwc = a->nhwc;
-        if (!CallOp(index, std::move(s), Device::kHost, 0, 0, e)) return false;
-        Val* y = &vals_[out0];
-        y->shape = shape;
-        y->nhwc = nhwc;
-        Fix2d(y);
-        return true;
-      }
+      const bool swap = !Dies(index, 0) && Dies(index, 1);
+      Val* into = swap ? b : a;
+      const float* other = (swap ? a : b)->t.host.data();
+      const auto shape = a->shape;
+      const bool nhwc = a->nhwc;
+      const bool twice = a == b;
+      std::vector<float> y = TakeOver(index, swap ? 1 : 0, into);
+      PoolFor(
+          y.size(),
+          [&](std::size_t lo, std::size_t hi) {
+            const float* o = twice ? y.data() : other;
+            for (std::size_t i = lo; i < hi; ++i)
+              y[i] += o[i];
+          },
+          16384);
+      Val* v = NewVar(out0);
+      v->shape = shape;
+      v->nhwc = nhwc;
+      v->t.host = std::move(y);
+      Fix2d(v);
+      return true;
     }
     // broadcast: the smaller operand is per-channel ([1,C,1,1] / [C]) or per-last-dim
     const bool a_big = a->t.host.size() >= b->t.host.size();
     Val* big = a_big ? a : b;
     Val* small = a_big ? b : a;
     const std::size_t sn = small->t.host.size();
-    std::vector<float> y(big->t.host.size());
+    std::vector<float> y = Take(big->t.host.size());
     if (big->nhwc) {
       if (sn != static_cast<std::size_t>(big->shape[1])) return Fail(e, "add: cannot broadcast onto an NHWC tensor");
       const std::size_t C = sn;
@@ -624,18 +976,18 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     Val* x = in(0);
     if (x == nullptr) return false;
     const bool tanh_form = n.AttrBool("approximate");
-    std::vector<float> y(x->t.host.size());
-    const float* xp = x->t.host.data();
-    PoolFor(y.size(), [&](std::size_t b, std::size_t en) {
-      for (std::size_t i = b; i < en; ++i) {
-        const float v = xp[i];
-        y[i] = tanh_form ? 0.5F * v * (1.0F + std::tanh(0.7978845608028654F * (v + 0.044715F * v * v * v)))
-                         : 0.5F * v * (1.0F + std::erf(v * 0.7071067811865476F));
-      }
-    }, 4096);
+    const auto shape = x->shape;
+    const bool nhwc = x->nhwc;
+    std::vector<float> y = TakeOver(index, 0, x);
+    PoolFor(
+        y.size(),
+        [&](std::size_t b, std::size_t en) {
+          Gelu(&y[b], &y[b], en - b, tanh_form);
+        },
+        8192);
     Val* v = NewVar(out0);
-    v->shape = x->shape;
-    v->nhwc = x->nhwc;
+    v->shape = shape;
+    v->nhwc = nhwc;
     v->t.host = std::move(y);
     Fix2d(v);
     return true;
@@ -651,9 +1003,18 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     const std::size_t sn = small->t.host.size();
     if (big->t.host.size() % sn != 0 || (sn != big->t.host.size() && static_cast<std::size_t>(big->shape.back()) != sn))
       return Fail(e, "multiply: unsupported broadcast");
-    std::vector<float> y(big->t.host.size());
-    for (std::size_t i = 0; i < y.size(); ++i) y[i] = big->t.host[i] * small->t.host[i % sn];
     const auto shape = big->shape;
+    const std::vector<float> same = a == b ? a->t.host : std::vector<float>();
+    const float* f = a == b ? same.data() : small->t.host.data();
+    std::vector<float> y = TakeOver(index, big == a ? 0 : 1, big);
+    PoolFor(
+        sn == 0 ? 0 : y.size() / sn,
+        [&](std::size_t lo, std::size_t hi) {
+          for (std::size_t r = lo; r < hi; ++r)
+            for (std::size_t c = 0; c < sn; ++c)
+              y[r * sn + c] *= f[c];
+        },
+        std::max<std::size_t>(1, 16384 / std::max<std::size_t>(1, sn)));
     Val* v = NewVar(out0);
     v->shape = shape;
     v->t.host = std::move(y);
@@ -667,50 +1028,26 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     if (q == nullptr || k == nullptr || v == nullptr) return false;
     ToLogical(q); ToLogical(k); ToLogical(v);
     const std::size_t T = q->t.host.size() / static_cast<std::size_t>(q->shape.back());
-    OpSpec s{OpKind::kAttention, "sdpa" + std::to_string(index), {n.in[0].name, n.in[1].name, n.in[2].name}, {out0}, {},
-             {{"heads", n.AttrNum("heads")}, {"kv_heads", n.AttrNum("kv_heads", n.AttrNum("heads"))}, {"head_dim", n.AttrNum("head_dim")}, {"causal", n.AttrBool("causal") ? 1.0 : 0.0}}};
+    HostAttentionParams p;
+    p.n = T;
+    p.heads = static_cast<std::size_t>(n.AttrNum("heads"));
+    p.kv_heads =
+        static_cast<std::size_t>(n.AttrNum("kv_heads", n.AttrNum("heads")));
+    p.head_dim = static_cast<std::size_t>(n.AttrNum("head_dim"));
+    p.causal = n.AttrBool("causal");
+    if (p.heads == 0 || p.kv_heads == 0 || p.head_dim == 0 ||
+        q->t.host.size() != T * p.heads * p.head_dim ||
+        k->t.host.size() != T * p.kv_heads * p.head_dim ||
+        v->t.host.size() != k->t.host.size())
+      return Fail(e, "sdpa: shape mismatch");
+    p.scale = 1.0F / std::sqrt(static_cast<float>(p.head_dim));
+    std::vector<float> ctx = Take(q->t.host.size());
+    HostAttention(q->t.host.data(), k->t.host.data(), v->t.host.data(), p,
+                  ctx.data());
     const auto shape = q->shape;
-    const std::size_t Hh = static_cast<std::size_t>(n.AttrNum("heads")), Dh = static_cast<std::size_t>(n.AttrNum("head_dim"));
-    Device dev = Device::kHost;
-    // head size 72 (SigLIP so400m) runs on the d128 kernel: zero-pad every head to 128, pre-scale q by sqrt(128/72)
-    const bool pad72 = Dh == 72 && n.in.size() == 3 && !n.AttrBool("causal");
-    if (opt_.runtime != nullptr && opt_.npu_attention_min_tokens > 0 && T >= opt_.npu_attention_min_tokens && lib_->Has(OpKind::kAttention, Device::kNpu)) {
-      OpSpec probe = s;
-      if (pad72) probe.attrs["head_dim"] = 128.0;
-      if (lib_->Create(probe, Device::kNpu) != nullptr) dev = Device::kNpu;
-    }
-    if (dev == Device::kNpu) {
-      prof_tag_ = "/npu";
-      if (pad72) {
-        s.attrs["head_dim"] = 128.0;
-        const float qs = std::sqrt(128.0F / 72.0F);
-        auto pad = [&](Val* t, float scale) {
-          std::vector<float> p(T * Hh * 128, 0.0F);
-          for (std::size_t r = 0; r < T; ++r)
-            for (std::size_t h = 0; h < Hh; ++h)
-              for (std::size_t d = 0; d < 72; ++d) p[(r * Hh + h) * 128 + d] = t->t.host[(r * Hh + h) * 72 + d] * scale;
-          t->t.host = std::move(p);
-          t->t.cols = Hh * 128;
-        };
-        pad(q, qs); pad(k, 1.0F); pad(v, 1.0F);
-      }
-      for (Val* t : {q, k, v})
-        if (!opt_.runtime->ToDevice(&t->t, e)) return false;
-    }
-    if (!CallOp(index, std::move(s), dev, T, pad72 ? 1 : 0, e)) return false;
-    if (dev == Device::kNpu) {
-      if (!opt_.runtime->ToHost(&vals_[out0].t, e)) return false;
-      if (pad72) {
-        NpuTensor& o = vals_[out0].t;
-        std::vector<float> un(T * Hh * 72);
-        for (std::size_t r = 0; r < T; ++r)
-          for (std::size_t h = 0; h < Hh; ++h)
-            for (std::size_t d = 0; d < 72; ++d) un[(r * Hh + h) * 72 + d] = o.host[(r * Hh + h) * 128 + d];
-        o.host = std::move(un);
-        o.cols = Hh * 72;
-      }
-    }    Val* y = &vals_[out0];
+    Val* y = NewVar(out0);
     y->shape = shape;
+    y->t.host = std::move(ctx);
     Fix2d(y);
     return true;
   }
@@ -723,7 +1060,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     const std::size_t Hh = static_cast<std::size_t>(n.AttrNum("heads")), D = static_cast<std::size_t>(n.AttrNum("head_dim"));
     const std::size_t N = x->t.host.size() / (Hh * D);
     if (cs->t.host.size() != N * D || sn->t.host.size() != N * D) return Fail(e, "rope: cos/sin table is not [N, head_dim]");
-    std::vector<float> y(x->t.host.size());
+    std::vector<float> y = Take(x->t.host.size());
     const float* xp = x->t.host.data();
     PoolFor(N, [&](std::size_t b, std::size_t en) {
       for (std::size_t t = b; t < en; ++t)
@@ -732,10 +1069,11 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
           float* yr = y.data() + (t * Hh + h) * D;
           const float* c = cs->t.host.data() + t * D;
           const float* s = sn->t.host.data() + t * D;
-          for (std::size_t d = 0; d < D; ++d) {
-            const float rot = d < D / 2 ? -xr[d + D / 2] : xr[d - D / 2];
-            yr[d] = xr[d] * c[d] + rot * s[d];
-          }
+          const std::size_t half = D / 2;
+          for (std::size_t d = 0; d < half; ++d)
+            yr[d] = xr[d] * c[d] - xr[d + half] * s[d];
+          for (std::size_t d = half; d < D; ++d)
+            yr[d] = xr[d] * c[d] + xr[d - half] * s[d];
         }
     }, 8);
     const auto shape = x->shape;
@@ -753,7 +1091,8 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     if (pe.size() != x->shape.size()) return Fail(e, "pad: pad_end needs one entry per dim");
     std::vector<std::int64_t> shape = x->shape;
     for (std::size_t i = 0; i < shape.size(); ++i) shape[i] += static_cast<std::int64_t>(pe[i]);
-    std::vector<float> y(Numel(shape), 0.0F);
+    std::vector<float> y = Take(Numel(shape));
+    std::fill(y.begin(), y.end(), 0.0F);
     const std::size_t nd = shape.size();
     std::vector<std::size_t> in_idx(nd, 0);
     std::vector<std::size_t> ostr(nd, 1);
@@ -787,83 +1126,61 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     const std::size_t C = static_cast<std::size_t>(qkv->shape[3]) / 3, D = C / heads, N = Hh * Ww;
     const float scale = static_cast<float>(n.AttrNum("scale", 1.0 / std::sqrt(static_cast<double>(D))));
     if (rh->t.host.size() != Hh * Hh * D || rw->t.host.size() != Ww * Ww * D) return Fail(e, "sam_attn: relative position tables do not match the window");
-    std::vector<float> y(B * N * C);
-    const float* src = qkv->t.host.data();
-    auto head_task = [&](std::size_t b, std::size_t h, bool blas) {
-      std::vector<float> q(N * D), k(N * D), vt(D * N), sc(N * N), relh(N * Hh), relw(N * Ww);
-      for (std::size_t i = 0; i < N; ++i) {
-        const float* row = src + (b * N + i) * 3 * C;
-        for (std::size_t d = 0; d < D; ++d) {
-          q[i * D + d] = row[h * D + d];
-          k[i * D + d] = row[C + h * D + d];
-          vt[d * N + i] = row[2 * C + h * D + d];
-        }
-      }
-      for (std::size_t i = 0; i < N; ++i) {
-        const std::size_t ih = i / Ww, iw = i % Ww;
-        for (std::size_t kh = 0; kh < Hh; ++kh) {
-          double a = 0;
-          for (std::size_t d = 0; d < D; ++d) a += double(q[i * D + d]) * rh->t.host[(ih * Hh + kh) * D + d];
-          relh[i * Hh + kh] = static_cast<float>(a);
-        }
-        for (std::size_t kw = 0; kw < Ww; ++kw) {
-          double a = 0;
-          for (std::size_t d = 0; d < D; ++d) a += double(q[i * D + d]) * rw->t.host[(iw * Ww + kw) * D + d];
-          relw[i * Ww + kw] = static_cast<float>(a);
-        }
-      }
-      std::vector<float> qs(q);
-      for (auto& v : qs) v *= scale;
-      if (blas) {
-        const std::vector<float> zero(N, 0.0F);
-        (void)NpuQuantGemmEngine::CpuGemmNK(qs.data(), N, k.data(), N, D, zero.data(), sc.data(), nullptr);
-      } else {
-        for (std::size_t i = 0; i < N; ++i)
-          for (std::size_t j = 0; j < N; ++j) {
-            float a = 0;
-            for (std::size_t d = 0; d < D; ++d) a += qs[i * D + d] * k[j * D + d];
-            sc[i * N + j] = a;
-          }
-      }
-      for (std::size_t i = 0; i < N; ++i) {
-        float* row = sc.data() + i * N;
-        float m = -1e30F;
-        for (std::size_t kh = 0; kh < Hh; ++kh)
-          for (std::size_t kw = 0; kw < Ww; ++kw) {
-            row[kh * Ww + kw] += relh[i * Hh + kh] + relw[i * Ww + kw];
-            m = std::max(m, row[kh * Ww + kw]);
-          }
-        double sum = 0;
-        for (std::size_t j = 0; j < N; ++j) { row[j] = std::exp(row[j] - m); sum += row[j]; }
-        const float inv = static_cast<float>(1.0 / sum);
-        for (std::size_t j = 0; j < N; ++j) row[j] *= inv;
-      }
-      std::vector<float> o(N * D);
-      if (blas) {
-        const std::vector<float> zero(D, 0.0F);
-        (void)NpuQuantGemmEngine::CpuGemmNK(sc.data(), N, vt.data(), D, N, zero.data(), o.data(), nullptr);
-      } else {
-        for (std::size_t i = 0; i < N; ++i)
-          for (std::size_t d = 0; d < D; ++d) {
-            float a = 0;
-            for (std::size_t j = 0; j < N; ++j) a += sc[i * N + j] * vt[d * N + j];
-            o[i * D + d] = a;
-          }
-      }
-      for (std::size_t i = 0; i < N; ++i) std::memcpy(&y[(b * N + i) * C + h * D], &o[i * D], D * sizeof(float));
+    // Every window is a text of its own; the relative positions become a bias
+    // on the grid of the window.
+    std::vector<float> q = Take(B * N * C), k = Take(B * N * C),
+                       v = Take(B * N * C);
+    std::vector<float> row = Take(B * N * heads * Hh),
+                       col = Take(B * N * heads * Ww);
+    // tables as [i][d][j], so that one query component scales a run of keys
+    const auto turned = [&](const std::vector<float>& t, std::size_t S) {
+      std::vector<float> r(t.size());
+      for (std::size_t i = 0; i < S; ++i)
+        for (std::size_t j = 0; j < S; ++j)
+          for (std::size_t d = 0; d < D; ++d)
+            r[(i * D + d) * S + j] = t[(i * S + j) * D + d];
+      return r;
     };
-    if (N >= 512) {
-      for (std::size_t b = 0; b < B; ++b)
-        for (std::size_t h = 0; h < heads; ++h) head_task(b, h, true);
-    } else {
-      PoolFor(B * heads, [&](std::size_t lo, std::size_t hi) {
-        for (std::size_t t = lo; t < hi; ++t) head_task(t / heads, t % heads, false);
-      }, 1);
-    }
-    Val* v = NewVar(out0);
-    v->shape = {static_cast<std::int64_t>(B), static_cast<std::int64_t>(Hh), static_cast<std::int64_t>(Ww), static_cast<std::int64_t>(C)};
-    v->t.host = std::move(y);
-    Fix2d(v);
+    const std::vector<float> th = turned(rh->t.host, Hh),
+                             tw = turned(rw->t.host, Ww);
+    const float* src = qkv->t.host.data();
+    PoolFor(
+        B * N,
+        [&](std::size_t b, std::size_t en) {
+          for (std::size_t t = b; t < en; ++t) {
+            std::copy_n(src + t * 3 * C, C, &q[t * C]);
+            std::copy_n(src + t * 3 * C + C, C, &k[t * C]);
+            std::copy_n(src + t * 3 * C + 2 * C, C, &v[t * C]);
+            const std::size_t ih = t % N / Ww, iw = t % N % Ww;
+            for (std::size_t h = 0; h < heads; ++h) {
+              VecMat(&q[t * C + h * D], &th[ih * D * Hh], D, Hh,
+                     &row[(t * heads + h) * Hh]);
+              VecMat(&q[t * C + h * D], &tw[iw * D * Ww], D, Ww,
+                     &col[(t * heads + h) * Ww]);
+            }
+          }
+        },
+        16);
+    std::vector<HostAttentionSegment> windows;
+    for (std::size_t b = 0; b < B; ++b)
+      windows.push_back({b * N, (b + 1) * N, 0});
+    const HostAttentionGridBias grid{row.data(), col.data(), Hh, Ww};
+    HostAttentionParams p;
+    p.n = B * N;
+    p.heads = p.kv_heads = heads;
+    p.head_dim = D;
+    p.scale = scale;
+    p.segments = windows;
+    p.grid = &grid;
+    std::vector<float> y = Take(B * N * C);
+    HostAttention(q.data(), k.data(), v.data(), p, y.data());
+    for (std::vector<float>* t : {&q, &k, &v, &row, &col})
+      Recycle(std::move(*t));
+    Val* out = NewVar(out0);
+    out->shape = {static_cast<std::int64_t>(B), static_cast<std::int64_t>(Hh),
+                  static_cast<std::int64_t>(Ww), static_cast<std::int64_t>(C)};
+    out->t.host = std::move(y);
+    Fix2d(out);
     return true;
   }
   if (op == "shape64") {
@@ -897,11 +1214,19 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     std::size_t outer = 1, inner = 1;
     for (std::size_t i = 0; i < ax; ++i) outer *= static_cast<std::size_t>(x->shape[i]);
     for (std::size_t i = ax + 1; i < x->shape.size(); ++i) inner *= static_cast<std::size_t>(x->shape[i]);
-    std::vector<float> y;
-    y.reserve(outer * static_cast<std::size_t>(hi - lo) * inner);
-    for (std::size_t o = 0; o < outer; ++o)
-      y.insert(y.end(), x->t.host.begin() + (o * static_cast<std::size_t>(len) + static_cast<std::size_t>(lo)) * inner,
-               x->t.host.begin() + (o * static_cast<std::size_t>(len) + static_cast<std::size_t>(hi)) * inner);
+    const std::size_t width = static_cast<std::size_t>(hi - lo) * inner;
+    std::vector<float> y = Take(outer * width);
+    PoolFor(
+        outer,
+        [&](std::size_t from, std::size_t to) {
+          for (std::size_t o = from; o < to; ++o)
+            std::memcpy(&y[o * width],
+                        &x->t.host[(o * static_cast<std::size_t>(len) +
+                                    static_cast<std::size_t>(lo)) *
+                                   inner],
+                        width * sizeof(float));
+        },
+        std::max<std::size_t>(1, 16384 / std::max<std::size_t>(1, width)));
     auto shape = x->shape;
     shape[ax] = hi - lo;
     if (!dec.empty() && shape[ax] == 1) shape.erase(shape.begin() + static_cast<std::ptrdiff_t>(ax));
@@ -937,7 +1262,7 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
       }
     }
     if (Numel(shape) != x->t.host.size()) return Fail(e, op + ": element count mismatch");
-    std::vector<float> data = x->t.host;
+    std::vector<float> data = TakeOver(index, 0, x);
     Val* v = NewVar(out0);
     v->shape = shape;
     v->t.host = std::move(data);
@@ -952,7 +1277,8 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     for (const double p : n.AttrList("perm")) perm.push_back(static_cast<int>(p));
     if (perm.size() != x->shape.size()) return Fail(e, "transpose: perm rank mismatch");
     std::vector<std::int64_t> shape;
-    std::vector<float> y = Permute(x->t.host, x->shape, perm, &shape);
+    std::vector<float> y = Take(x->t.host.size());
+    Permute(x->t.host, x->shape, perm, &shape, &y);
     Val* v = NewVar(out0);
     v->shape = shape;
     v->t.host = std::move(y);
@@ -967,6 +1293,8 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     OpSpec s{OpKind::kLayerNorm, "ln" + std::to_string(index), {n.in[0].name}, {out0}, {n.in[1].name, n.in[2].name}, {{"eps", n.AttrNum("epsilon", 1e-5)}}};
     const auto shape = x->shape;
     const bool was_nhwc = x->nhwc;
+    if (out0 != n.in[0].name)
+      NewVar(out0)->t.host = Take(x->t.host.size());
     if (!CallOp(index, std::move(s), Device::kHost, 0, 0, e)) return false;
     Val* y = &vals_[out0];
     y->shape = shape;
@@ -1009,46 +1337,6 @@ bool PaddleGraphRunner::Exec(std::size_t index, std::string* e) {
     const bool tx = n.AttrBool("transpose_x"), ty = n.AttrBool("transpose_y");
     if (tx) return Fail(e, "matmul: transpose_x is not implemented");
     const std::size_t K = static_cast<std::size_t>(a->shape.back());
-    if (n.in[1].kind == PaddleRef::Kind::kParam && b->shape.size() == 2 && !ty) {
-      // x [.., K] @ W [K, N] (+ no bias here: Paddle emits a separate add): a host fp32 GEMM
-      const std::size_t N = static_cast<std::size_t>(b->shape[1]);
-      if (static_cast<std::size_t>(b->shape[0]) != K) return Fail(e, "matmul: K mismatch");
-      const std::string nk_name = n.in[1].name + "#nk";
-      auto it = transposed_.find(nk_name);
-      if (it == transposed_.end()) {
-        std::vector<float> nk(N * K);
-        for (std::size_t k = 0; k < K; ++k)
-          for (std::size_t c = 0; c < N; ++c) nk[c * K + k] = b->t.host[k * N + c];
-        it = transposed_.emplace(nk_name, std::move(nk)).first;
-        synth_[nk_name] = {N, K};
-      }
-      const std::size_t M = a->t.host.size() / K;
-      if (n.in[0].kind == PaddleRef::Kind::kVar && opt_.runtime != nullptr && opt_.npu_matmul_min_macs > 0 && M * K * N >= opt_.npu_matmul_min_macs &&
-          lib_->Has(OpKind::kConv, Device::kNpu)) {
-        // a 1x1 convolution over M pixels: the NPU conv op pads K and N to its 256 tile, so any size works
-        OpSpec s{OpKind::kConv, "mm" + std::to_string(index), {n.in[0].name}, {out0}, {nk_name},
-                 {{"h", double(M)}, {"w", 1.0}, {"cin", double(K)}, {"cout", double(N)}, {"kh", 1.0}, {"kw", 1.0}, {"pad_h", 0.0}, {"pad_w", 0.0}}};
-        auto shape = a->shape;
-        shape.back() = static_cast<std::int64_t>(N);
-        prof_tag_ = "/npu";
-        if (!CallOp(index, std::move(s), Device::kNpu, M, 1, e)) return false;
-        Val* y = &vals_[out0];
-        y->shape = shape;
-        Fix2d(y);
-        return true;
-      }
-      const std::vector<float> zero(N, 0.0F);
-      std::vector<float> y(M * N);
-      if (!NpuQuantGemmEngine::CpuGemmNK(a->t.host.data(), M, it->second.data(), N, K, zero.data(), y.data(), nullptr))
-        return Fail(e, "host GEMM unavailable (libopenblaso.so.0)");
-      auto shape = a->shape;
-      shape.back() = static_cast<std::int64_t>(N);
-      Val* v = NewVar(out0);
-      v->shape = shape;
-      v->t.host = std::move(y);
-      Fix2d(v);
-      return true;
-    }
     // batched activation x activation: [.., M, K] @ [.., K, N] (or [.., N, K] with transpose_y)
     const std::size_t nd = a->shape.size();
     if (nd < 2 || b->shape.size() != nd) return Fail(e, "matmul: rank mismatch");

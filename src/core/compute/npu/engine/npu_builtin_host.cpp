@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -143,16 +144,27 @@ public:
     if (weights_.size() < 2)
       return Fail(e, "layer_norm needs scale and shift");
     const float eps = static_cast<float>(s.Attr("eps", 1e-5));
-    std::vector<float> out(in->rows * in->cols);
-    for (std::size_t r = 0; r < in->rows; ++r) {
-      if (!core::ln::LayerNorm(
-              std::span<const float>(in->host.data() + r * in->cols, in->cols),
-              std::span<const float>(weights_[0].data, in->cols),
-              std::span<const float>(weights_[1].data, in->cols), eps,
-              std::span<float>(out.data() + r * in->cols, in->cols)))
-        return Fail(e, "layer norm failed");
-    }
     NpuTensor* o = ctx.tensors->Put(s.out[0]);
+    std::vector<float> out;
+    if (o != in)
+      out = std::move(o->host);  // storage the caller may have provided
+    out.resize(in->rows * in->cols);
+    std::atomic<bool> ok{true};
+    PoolFor(
+        in->rows,
+        [&](std::size_t b, std::size_t end) {
+          for (std::size_t r = b; r < end; ++r)
+            if (!core::ln::LayerNorm(
+                    std::span<const float>(in->host.data() + r * in->cols,
+                                           in->cols),
+                    std::span<const float>(weights_[0].data, in->cols),
+                    std::span<const float>(weights_[1].data, in->cols), eps,
+                    std::span<float>(out.data() + r * in->cols, in->cols)))
+              ok = false;
+        },
+        8);
+    if (!ok)
+      return Fail(e, "layer norm failed");
     const std::size_t rows = in->rows, cols = in->cols;
     o->rows = rows;
     o->cols = cols;

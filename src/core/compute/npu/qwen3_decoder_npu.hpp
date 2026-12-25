@@ -39,6 +39,7 @@
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 #include "src/core/compute/npu/npu_snapshot.hpp"
 #include "src/core/engine/continuation_contract.hpp"
+#include "src/core/platform/os_info.hpp"
 
 namespace mbufo::core::npu {
 
@@ -703,8 +704,27 @@ __attribute__((target("avx512f"))) inline void SiluMulAvx512(float* gate,
 #include "src/core/compute/npu/npu_gdn_decode_layer.hpp"
 namespace mbufo::core::npu {
 
-class Qwen3NpuDecoder {
+/// Everything the decoder remembers about one text. The decoder holds one of
+/// these; others wait outside it (Detach / Attach) or advance together in
+/// DecodeStepBatch.
+struct Qwen3NpuDecoderState {
+  kv::GqaKvCache kv_;
+  blocked_attn::BlockedKvCache blocked_kv_;
+  std::size_t pos_ = 0;
+  // M-RoPE tables of this text, indexed by cache position.
+  std::vector<float> ext_cs_, ext_sn_;
+  std::size_t ext_rows_ = 0;
+  // Gated DeltaNet recurrent state (hybrid layers only), reset on prefill.
+  std::vector<float> gdn_state_, gdn_conv_;
+  // LFM3 short-conv rolling state [layers, kernel-1, hidden], reset on prefill.
+  std::vector<float> lfm_conv_state_;
+};
+
+class Qwen3NpuDecoder : private Qwen3NpuDecoderState {
 public:
+  /// Texts one DecodeStepBatch takes: they share each pass over the weights.
+  static constexpr std::size_t kBatchRows = HostQ8Rows::kHostRows;
+
   Qwen3NpuDecoder() = default;
 
   [[nodiscard]] bool Open(const std::string& model_dir,
@@ -722,8 +742,8 @@ public:
     host_ = CpuPackRequested();
     mode_ = mode;
     cfg_ = config;
-    kv_ = kv::GqaKvCache(kv::GqaKvConfig{cfg_.layers, cfg_.n_kv_heads,
-                                         cfg_.head_dim, cfg_.max_seq});
+    static_cast<Qwen3NpuDecoderState&>(*this) = EmptyState();
+    synced_pos_ = 0;
     if (!reader_.ReadF32(cfg_.norm_key, cfg_.hidden, &final_norm_w_, error)) {
       return false;
     }
@@ -813,7 +833,7 @@ public:
         if (!op->SyncKvFromHost(kv_, kv_.filled(), error)) return false;
       }
     }
-    pos_ = T;
+    synced_pos_ = pos_ = T;
     last_hidden->assign(h.end() - cfg_.hidden, h.end());
     return true;
   }
@@ -846,7 +866,7 @@ public:
         if (!op->SyncKvFromHost(kv_, kv_.filled(), error)) return false;
       }
     }
-    pos_ += T_new;
+    synced_pos_ = pos_ += T_new;
     last_hidden->assign(h.end() - cfg_.hidden, h.end());
     return true;
   }
@@ -902,6 +922,7 @@ public:
       return false;
     }
     kv_.Clear();
+    kv_.Reserve(snap.pos, cfg_.max_seq);
     const bool zero_copy_blocked =
         blocked_kv_.active() && blocked_kv_.format() == snap.kv_format &&
         FusedLayerCount() == 0u && blocked_kv_.ImportFromSnapshot(snap);
@@ -922,7 +943,7 @@ public:
     gdn_state_ = snap.gdn_state;
     gdn_conv_ = snap.gdn_conv;
     lfm_conv_state_ = snap.lfm_conv_state;
-    pos_ = snap.pos;
+    synced_pos_ = pos_ = snap.pos;
     for (auto& op : decode_layers_) {
       if (!op) continue;
       if (op->kind() == DecodeLayerKind::kFusedFullAttn) {
@@ -1047,6 +1068,71 @@ public:
     return true;
   }
 
+  /// Takes the current text out of the decoder, device copies included, and
+  /// leaves it empty.
+  [[nodiscard]] bool Detach(Qwen3NpuDecoderState* out, std::string* error) {
+    if (pos_ > synced_pos_) {
+      const std::size_t gdn = gdn_state_.size() / cfg_.layers;
+      const std::size_t conv = gdn_conv_.size() / cfg_.layers;
+      for (std::size_t li = 0; li < decode_layers_.size(); ++li)
+        if (decode_layers_[li] &&
+            !decode_layers_[li]->SyncToHost(
+                &kv_, synced_pos_, pos_, gdn_state_.data() + li * gdn,
+                gdn_conv_.data() + li * conv, error))
+          return false;
+    }
+    *out = std::move(static_cast<Qwen3NpuDecoderState&>(*this));
+    static_cast<Qwen3NpuDecoderState&>(*this) = EmptyState();
+    synced_pos_ = 0;
+    return true;
+  }
+
+  /// Continues a text taken out earlier; the decoder's own is dropped.
+  [[nodiscard]] bool Attach(Qwen3NpuDecoderState&& in, std::string* error) {
+    static_cast<Qwen3NpuDecoderState&>(*this) = std::move(in);
+    synced_pos_ = pos_;
+    for (auto& op : decode_layers_)
+      if (op && !op->SyncKvFromHost(kv_, kv_.filled(), error))
+        return false;
+    return true;
+  }
+
+  /// One token for each of up to kBatchRows detached texts. `rows` holds their
+  /// input embeddings [texts, hidden] and receives the final-layer rows. A
+  /// text's result does not depend on the others.
+  [[nodiscard]] bool DecodeStepBatch(
+      std::span<Qwen3NpuDecoderState* const> texts, std::vector<float>* rows,
+      double* npu_ms, std::string* error) {
+    if (texts.empty() || texts.size() > kBatchRows ||
+        rows->size() != texts.size() * cfg_.hidden) {
+      if (error != nullptr)
+        *error = "bad decode batch";
+      return false;
+    }
+    for (const auto* t : texts)
+      if (t->pos_ >= cfg_.max_seq) {
+        if (error != nullptr)
+          *error = "decode exceeds max_seq";
+        return false;
+      }
+    // Models with fused single-token layers have no int8 host copy yet. It
+    // makes a batch about twice as fast as the NPU matrices, if it fits.
+    if (FusedLayerCount() > 0 && host_rows_.empty()) {
+      const std::size_t per_layer =
+          cfg_.hidden * (2 * cfg_.n_heads * cfg_.head_dim +
+                         2 * cfg_.n_kv_heads * cfg_.head_dim + 3 * cfg_.inter);
+      host_batch_ = platform::AvailableMemoryBytes() >
+                    cfg_.layers * per_layer + (std::uint64_t{2} << 30);
+    }
+    batch_ = texts;
+    const bool ok = RunLayers(rows, texts.size(), 0, false, npu_ms, error);
+    batch_ = {};
+    if (ok)
+      for (auto* t : texts)
+        ++t->pos_;
+    return ok;
+  }
+
   /// Final-norm of one hidden row.
   void NormLastHidden(std::span<const float> hidden,
                       std::vector<float>* normed) const {
@@ -1092,6 +1178,35 @@ public:
                        npu_ms, error)) {
       return false;
     }
+    return true;
+  }
+
+  /// Greedy top-1 of several hidden rows [rows, hidden] in one pass over the
+  /// host int8 head where that is the head in use.
+  [[nodiscard]] bool LogitsTop1Rows(std::span<const float> hidden,
+                                    std::size_t rows,
+                                    std::span<const float> head_table,
+                                    std::size_t vocab, std::uint32_t* top1,
+                                    double* npu_ms, std::string* error) {
+    const std::size_t H = cfg_.hidden;
+    // The first row builds the head, and picks the tier.
+    if (!LogitsTop1(hidden.first(H), head_table, vocab, top1, npu_ms, error))
+      return false;
+    if (rows == 1)
+      return true;
+    const auto it = rowq8_cache_.find(HeadKey("rowq8@", head_table, vocab));
+    if (it == rowq8_cache_.end()) {
+      for (std::size_t r = 1; r < rows; ++r)
+        if (!LogitsTop1(hidden.subspan(r * H, H), head_table, vocab, top1 + r,
+                        npu_ms, error))
+          return false;
+      return true;
+    }
+    std::vector<float> normed(rows * H);
+    for (std::size_t r = 0; r < rows; ++r)
+      qwen3_detail::RmsNormRow(hidden.data() + r * H, final_norm_w_.data(), H,
+                               cfg_.rms_eps, normed.data() + r * H);
+    it->second.ArgmaxRows(normed.data(), rows, top1);
     return true;
   }
 
@@ -1165,10 +1280,7 @@ public:
       }
     }
     if (cfg_.cache_weights && (q8_head_ok || q8_head_forced)) {
-      const std::string key =
-          "rowq8@" +
-          std::to_string(reinterpret_cast<std::uintptr_t>(head_table.data())) +
-          ":" + std::to_string(vocab);
+      const std::string key = HeadKey("rowq8@", head_table, vocab);
       auto it = rowq8_cache_.find(key);
       if (it == rowq8_cache_.end()) {
         RowQ8Head q8;
@@ -1235,10 +1347,7 @@ public:
       }
     }
     if (cfg_.cache_weights && (q8_head_ok || q8_head_forced)) {
-      const std::string key =
-          "rowq8@" +
-          std::to_string(reinterpret_cast<std::uintptr_t>(head_table.data())) +
-          ":" + std::to_string(vocab);
+      const std::string key = HeadKey("rowq8@", head_table, vocab);
       auto it = rowq8_cache_.find(key);
       if (it == rowq8_cache_.end()) {
         RowQ8Head q8;
@@ -1293,6 +1402,23 @@ public:
   [[nodiscard]] std::size_t hidden_size() const noexcept { return cfg_.hidden; }
 
 private:
+  static std::string HeadKey(const char* kind, std::span<const float> table,
+                             std::size_t vocab) {
+    return kind +
+           std::to_string(reinterpret_cast<std::uintptr_t>(table.data())) +
+           ":" + std::to_string(vocab);
+  }
+  [[nodiscard]] Qwen3NpuDecoderState EmptyState() const {
+    Qwen3NpuDecoderState s;
+    s.kv_ = kv::GqaKvCache(
+        kv::GqaKvConfig{cfg_.layers, cfg_.n_kv_heads, cfg_.head_dim, 0});
+    return s;
+  }
+  /// The text that row t of a decode step belongs to.
+  Qwen3NpuDecoderState& TextOf(std::size_t t) {
+    return batch_.empty() ? *this : *batch_[t];
+  }
+
   /// Stage 60: opt-in per-matrix precision.
   /// MBUFO_THINKER_Q4=qkv,o,gate,down,head (or all) packs those matrices as Q4
   /// when the decoder's base mode is Q8; MBUFO_THINKER_Q4_KEEP=n keeps the
@@ -1478,6 +1604,7 @@ private:
   /// more than the host multiply. Layers with a fused kernel do not get here.
   [[nodiscard]] bool UseHostRows(std::size_t M) const {
     return M <= HostQ8Rows::kHostRows && cfg_.cache_weights && !host_ &&
+           (batch_.empty() || host_batch_) &&
            (mode_ == NpuQuantMode::kQ8Bfp16 ||
             mode_ == NpuQuantMode::kQ4Q4nx) &&
            HostQ8Rows::Supported();
@@ -1567,6 +1694,8 @@ private:
   /// Norm weights of one layer, read once: a token step touches them all.
   struct LayerNorms {
     std::vector<float> in, post, q, k, post_op, post_ffn;
+    std::vector<float> conv;                    // LFM3 short conv
+    std::vector<float> q_bias, k_bias, v_bias;  // with qkv_bias
   };
   [[nodiscard]] bool ReadLayerNorms(const std::string& layer, bool conv,
                                     bool linear, LayerNorms* out,
@@ -1591,6 +1720,15 @@ private:
     if ((cfg_.lfm3 ? !conv : cfg_.qk_norm && !linear) &&
         (!read(".self_attn.q_norm.weight", cfg_.head_dim, &n.q) ||
          !read(".self_attn.k_norm.weight", cfg_.head_dim, &n.k)))
+      return false;
+    if (conv && !read(".conv.conv.weight", H * cfg_.lfm_conv_kernel, &n.conv))
+      return false;
+    const std::size_t kd = cfg_.n_kv_heads * cfg_.head_dim;
+    if (cfg_.qkv_bias && !conv && !linear &&
+        (!read(".self_attn.q_proj.bias", cfg_.n_heads * cfg_.head_dim,
+               &n.q_bias) ||
+         !read(".self_attn.k_proj.bias", kd, &n.k_bias) ||
+         !read(".self_attn.v_proj.bias", kd, &n.v_bias)))
       return false;
     if (cfg_.rms_zero_centered) {
       for (std::vector<float>* w : {&n.in, &n.post, &n.q, &n.k})
@@ -1633,8 +1771,25 @@ private:
         std::getenv("MBUFO_THINKER_HOST_SCALAR") != nullptr;
     const bool fast_host =
         !host_scalar && hd % 64u == 0 && __builtin_cpu_supports("avx512f");
-    const bool ext_rope =
-        !cfg_.lfm3 && ext_rows_ >= pos_base + T && !ext_cs_.empty();
+    // Rows are consecutive positions of one text, or one position of each text
+    // of a batch.
+    const auto pos_of = [&](std::size_t t) {
+      return batch_.empty() ? pos_base + t : batch_[t]->pos_;
+    };
+    std::size_t pos_end = pos_base + T;
+    bool ext_rope = !cfg_.lfm3, any_ext = false;
+    for (std::size_t t = 0; t < T; ++t) {
+      const auto& text = TextOf(t);
+      pos_end = std::max(pos_end, pos_of(t) + 1);
+      ext_rope =
+          ext_rope && text.ext_rows_ > pos_of(t) && !text.ext_cs_.empty();
+      any_ext = any_ext || text.ext_rows_ != 0;
+    }
+    if (batch_.empty())
+      kv_.Reserve(pos_end, cfg_.max_seq);
+    else
+      for (auto* text : batch_)
+        text->kv_.Reserve(text->pos_ + 1, cfg_.max_seq);
     const std::size_t sliding_rot_dim =
         !cfg_.lfm3 || cfg_.lfm_sliding_rotary_factor >= 1.0F
             ? hd
@@ -1648,20 +1803,20 @@ private:
                   "sliding_attention") != cfg_.layer_types.end();
     if ((fast_host || !decode_layers_.empty()) && !ext_rope) {
       if (cfg_.lfm3) {
-        rope_.EnsureLfm3(hd, cfg_.rope_theta, pos_base + T, rot_dim);
+        rope_.EnsureLfm3(hd, cfg_.rope_theta, pos_end, rot_dim);
         if (use_sliding_rope)
-          sliding_rope_.EnsureLfm3(hd, cfg_.lfm_sliding_rope_theta,
-                                   pos_base + T, sliding_rot_dim);
+          sliding_rope_.EnsureLfm3(hd, cfg_.lfm_sliding_rope_theta, pos_end,
+                                   sliding_rot_dim);
       } else {
-        rope_.Ensure(hd, cfg_.rope_theta, pos_base + T, rot_dim);
+        rope_.Ensure(hd, cfg_.rope_theta, pos_end, rot_dim);
       }
     }
     const float* rope_cs = ext_rope ? ext_cs_.data() : rope_.cs.data();
     const float* rope_sn = ext_rope ? ext_sn_.data() : rope_.sn.data();
-    if (ext_rows_ != 0 && !ext_rope && !cfg_.lfm3) {
+    if (any_ext && !ext_rope && !cfg_.lfm3) {
       if (error != nullptr)
         *error = "external rope table does not cover positions up to " +
-                 std::to_string(pos_base + T);
+                 std::to_string(pos_end);
       return false;
     }
 
@@ -1675,12 +1830,29 @@ private:
     const std::string down_name =
         cfg_.lfm3 ? ".feed_forward.w2.weight" : ".mlp.down_proj.weight";
     std::vector<float> attn_out, gate, up, down, tmp;
+    const auto gate_by_up = [&] {
+      if (fast_host) {
+        PoolFor(
+            T * F,
+            [&](std::size_t i0, std::size_t i1) {
+              qwen3_detail::SiluMulAvx512(gate.data() + i0, up.data() + i0,
+                                          i1 - i0);
+            },
+            16384);
+      } else
+        for (std::size_t i = 0; i < T * F; ++i) {
+          gate[i] = qwen3_detail::SiluLocal(gate[i]) * up[i];
+        }
+    };
     std::vector<float> kh_slice, vh_slice;
     // Per-layer rope'd K/V retained for cache commit after the layer loop.
     std::vector<std::vector<float>> pre_k(cfg_.layers), pre_v(cfg_.layers);
     if (cfg_.lfm3 && cfg_.lfm_conv_kernel > 1) {
       const std::size_t needed = cfg_.layers * (cfg_.lfm_conv_kernel - 1) * H;
-      if (lfm_conv_state_.size() != needed) {
+      if (!batch_.empty()) {
+        for (auto* text : batch_)
+          text->lfm_conv_state_.resize(needed, 0.0F);
+      } else if (lfm_conv_state_.size() != needed) {
         lfm_conv_state_.assign(needed, 0.0F);
       } else if (pos_base == 0) {
         std::fill(lfm_conv_state_.begin(), lfm_conv_state_.end(), 0.0F);
@@ -1697,7 +1869,7 @@ private:
           if (pf) { std::fwrite(h->data(), sizeof(float), H, pf); std::fclose(pf); }
         }
       }
-      if (!append_kv && T == 1 && tap_layers == nullptr &&
+      if (!append_kv && batch_.empty() && tap_layers == nullptr &&
           li < decode_layers_.size() && decode_layers_[li] &&
           decode_layers_[li]->kind() != DecodeLayerKind::kFallback) {
         DecodeStepContext ctx;
@@ -1790,20 +1962,20 @@ private:
       const bool is_conv_layer = layer_is_conv;
       if (is_conv_layer) {
         const std::size_t kk = cfg_.lfm_conv_kernel;
-        if (kk < 2 || lfm_conv_state_.size() != cfg_.layers * (kk - 1) * H) {
+        if (kk < 2) {
           if (error != nullptr)
             *error = "invalid LFM3 conv state";
           return false;
         }
-        std::vector<float> bcx, conv_w;
+        const std::vector<float>& conv_w = norms.conv;
+        std::vector<float> bcx;
         if (!LinearNpu(p + ".conv.in_proj.weight", x, T, 3 * H, H, &bcx, npu_ms,
-                       error) ||
-            !reader_.ReadF32(p + ".conv.conv.weight", H * kk, &conv_w, error)) {
+                       error)) {
           return false;
         }
-        float* state = lfm_conv_state_.data() + li * (kk - 1) * H;
         std::vector<float> gated(T * H), conv_out(T * H);
         for (std::size_t t = 0; t < T; ++t) {
+          float* state = TextOf(t).lfm_conv_state_.data() + li * (kk - 1) * H;
           const float* brow = bcx.data() + t * 3 * H;
           const float* crow = brow + H;
           const float* xrow = brow + 2 * H;
@@ -1839,8 +2011,7 @@ private:
           return false;
         }
         lap(7);
-        for (std::size_t i = 0; i < T * F; ++i)
-          gate[i] = qwen3_detail::SiluLocal(gate[i]) * up[i];
+        gate_by_up();
         if (!LinearNpu(p + down_name, gate, T, H, F, &down, npu_ms, error))
           return false;
         lap(8);
@@ -1902,17 +2073,20 @@ private:
         const std::vector<float>& gdn_norm_w = gc_it->second.gdn_norm_w;
         // NOTE: the gated output norm (Qwen3_5RMSNormGated) multiplies by
         // the raw weight; only Qwen3_5RMSNorm sites are zero-centered.
-        if (gdn_state_.size() != cfg_.layers * nvh * vd_g * kd_g) {
-          gdn_state_.assign(cfg_.layers * nvh * vd_g * kd_g, 0.0F);
-          gdn_conv_.assign(cfg_.layers * qkv_dim * (cfg_.gdn_conv_kernel - 1),
-                           0.0F);
+        for (std::size_t t = 0; t < (batch_.empty() ? 1 : T); ++t) {
+          auto& text = TextOf(t);
+          if (text.gdn_state_.size() != cfg_.layers * nvh * vd_g * kd_g) {
+            text.gdn_state_.assign(cfg_.layers * nvh * vd_g * kd_g, 0.0F);
+            text.gdn_conv_.assign(
+                cfg_.layers * qkv_dim * (cfg_.gdn_conv_kernel - 1), 0.0F);
+          }
         }
-        float* state = gdn_state_.data() + li * nvh * vd_g * kd_g;
-        float* conv_state =
-            gdn_conv_.data() + li * qkv_dim * (cfg_.gdn_conv_kernel - 1);
+        float* state = TextOf(0).gdn_state_.data() + li * nvh * vd_g * kd_g;
+        float* conv_state = TextOf(0).gdn_conv_.data() +
+                            li * qkv_dim * (cfg_.gdn_conv_kernel - 1);
         std::vector<float> qkv_conv(qkv_all.size());
         const std::size_t kk = cfg_.gdn_conv_kernel;
-        if (T > 1) {
+        if (T > 1 && batch_.empty()) {
           PoolFor(
               qkv_dim,
               [&](std::size_t c0, std::size_t c1) {
@@ -1943,16 +2117,29 @@ private:
               },
               256);
         } else {
-          for (std::size_t c = 0; c < qkv_dim; ++c) {
-            float* cs = conv_state + c * (kk - 1);
-            const float x_c = qkv_all[c];
-            float dot = x_c * conv_w[c * kk + kk - 1];
-            for (std::size_t j = 0; j + 1 < kk; ++j) {
-              dot += cs[j] * conv_w[c * kk + j];
+          for (std::size_t t = 0; t < T; ++t) {
+            const float* in = qkv_all.data() + t * qkv_dim;
+            float* out = qkv_conv.data() + t * qkv_dim;
+            float* rolling =
+                TextOf(t).gdn_conv_.data() + li * qkv_dim * (kk - 1);
+#if defined(__x86_64__) || defined(_M_X64)
+            if (kk == 4u && __builtin_cpu_supports("avx512f")) {
+              qwen3_detail::CausalConv1dK4ChunkAvx512(
+                  in, out, conv_w.data(), rolling, 1, qkv_dim, 0, qkv_dim);
+              continue;
             }
-            qkv_conv[c] = qwen3_detail::SiluLocal(dot);
-            for (std::size_t j = 0; j + 1 < kk; ++j) {
-              cs[j] = (j + 2 < kk) ? cs[j + 1] : x_c;
+#endif
+            for (std::size_t c = 0; c < qkv_dim; ++c) {
+              float* cs = rolling + c * (kk - 1);
+              const float x_c = in[c];
+              float dot = x_c * conv_w[c * kk + kk - 1];
+              for (std::size_t j = 0; j + 1 < kk; ++j) {
+                dot += cs[j] * conv_w[c * kk + j];
+              }
+              out[c] = qwen3_detail::SiluLocal(dot);
+              for (std::size_t j = 0; j + 1 < kk; ++j) {
+                cs[j] = (j + 2 < kk) ? cs[j + 1] : x_c;
+              }
             }
           }
         }
@@ -2004,8 +2191,8 @@ private:
         }
         bool gdn_npu_done = false;
         static const bool use_gdn_pp = std::getenv("MBUFO_NPU_NO_GDN_PP") == nullptr;
-        if (use_gdn_pp && pos() == 0u && T >= 32u && T <= 512u &&
-            kd_g == 128u && vd_g == 128u && (nvh % 8u) == 0u &&
+        if (use_gdn_pp && batch_.empty() && pos() == 0u && T >= 32u &&
+            T <= 512u && kd_g == 128u && vd_g == 128u && (nvh % 8u) == 0u &&
             engine_ != nullptr && engine_->session() != nullptr) {
           HrxSession* sess = engine_->session();
           const std::string kname = "qwen3_gdn_rec_bf16_pp";
@@ -2110,7 +2297,13 @@ private:
             }
           }
         }
-        if (!gdn_npu_done) {
+        for (std::size_t t = 0; !batch_.empty() && t < T; ++t)
+          qwen3_detail::GdnRecurrent(
+              qkv_conv.data() + t * qkv_dim, 1, a_all.data() + t * nvh,
+              beta_all.data() + t * nvh, a_log.data(), dt_bias.data(),
+              TextOf(t).gdn_state_.data() + li * nvh * vd_g * kd_g, nkh, nvh,
+              kd_g, vd_g, gdn_out.data() + t * gate_dim);
+        if (!gdn_npu_done && batch_.empty()) {
           qwen3_detail::GdnRecurrent(
               qkv_conv.data(), T, a_all.data(), beta_all.data(), a_log.data(),
               dt_bias.data(), state, nkh, nvh, kd_g, vd_g, gdn_out.data());
@@ -2246,11 +2439,8 @@ private:
         return false;
       }
       if (cfg_.qkv_bias) {
-        std::vector<float> bq, bk, bv;
-        if (!reader_.ReadF32(p + ".self_attn.q_proj.bias", qd, &bq, error) ||
-            !reader_.ReadF32(p + ".self_attn.k_proj.bias", kd, &bk, error) ||
-            !reader_.ReadF32(p + ".self_attn.v_proj.bias", kd, &bv, error))
-          return false;
+        const std::vector<float>&bq = norms.q_bias, &bk = norms.k_bias,
+              &bv = norms.v_bias;
         for (std::size_t t = 0; t < T; ++t) {
           for (std::size_t i = 0; i < qd; ++i)
             q_all[t * qd + i] += bq[i];
@@ -2278,8 +2468,13 @@ private:
             T,
             [&](std::size_t t0, std::size_t t1) {
               for (std::size_t t = t0; t < t1; ++t) {
-                const float* cs = layer_rope_cs + (pos_base + t) * half;
-                const float* sn = layer_rope_sn + (pos_base + t) * half;
+                const auto& text = TextOf(t);
+                const float* cs =
+                    (ext_rope ? text.ext_cs_.data() : layer_rope_cs) +
+                    pos_of(t) * half;
+                const float* sn =
+                    (ext_rope ? text.ext_sn_.data() : layer_rope_sn) +
+                    pos_of(t) * half;
                 qwen3_detail::QkNormRopeTab(q_all.data() + t * qd, qn_p, nh, hd,
                                             cs, sn, cfg_.rms_eps,
                                             layer_rot_half);
@@ -2292,10 +2487,10 @@ private:
       } else
         for (std::size_t t = 0; t < T; ++t) {
           qwen3_detail::QkNormRope(q_all.data() + t * qd, qn_p, nh, hd,
-                                   pos_base + t, layer_rope_theta, cfg_.rms_eps,
+                                   pos_of(t), layer_rope_theta, cfg_.rms_eps,
                                    layer_rot_dim, cfg_.lfm3);
           qwen3_detail::QkNormRope(k_all.data() + t * kd, kn_p, nkv, hd,
-                                   pos_base + t, layer_rope_theta, cfg_.rms_eps,
+                                   pos_of(t), layer_rope_theta, cfg_.rms_eps,
                                    layer_rot_dim, cfg_.lfm3);
         }
       lap(3);
@@ -2338,52 +2533,6 @@ private:
               }
             },
             1);
-      } else if (fast_host && !append_kv && attn_min_k == 0) {
-        // Decode: one query per head straight over the KV cache (fused
-        // blocked-KV path with pre-rotated Q + dual-acc V when active).
-        const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
-        if (blocked_kv_.active() && (hd % 32u) == 0u) {
-          const auto fmt = blocked_kv_.format();
-          const std::uint8_t* Kb = blocked_kv_.KLayer(li);
-          const std::uint8_t* Vb = blocked_kv_.VLayer(li);
-          const std::size_t krb = blocked_kv_.k_row_bytes();
-          const std::size_t vrb = blocked_kv_.v_row_bytes();
-          const std::size_t khb = blocked_kv_.k_head_bytes();
-          const std::size_t vhb = blocked_kv_.v_head_bytes();
-          const std::size_t filled = blocked_kv_.filled();
-          PoolFor(
-              nh,
-              [&](std::size_t h0, std::size_t h1) {
-                std::vector<float> sc(filled + 1u);
-                for (std::size_t hh = h0; hh < h1; ++hh) {
-                  const std::size_t kvh = hh / group;
-                  blocked_attn::DecodeHeadBlocked(
-                      fmt, q_all.data() + hh * hd, Kb, krb, kvh * khb, Vb, vrb,
-                      kvh * vhb, 0u, filled, k_all.data() + kvh * hd,
-                      v_all.data() + kvh * hd, hd, scale, sc.data(),
-                      attn_out.data() + hh * hd);
-                }
-              },
-              4);
-        } else {
-          const float* Kc = kv_.K(li);
-          const float* Vc = kv_.V(li);
-          const std::size_t filled = kv_.filled();
-          PoolFor(
-              nh,
-              [&](std::size_t h0, std::size_t h1) {
-                std::vector<float> sc(filled + 1);
-                for (std::size_t hh = h0; hh < h1; ++hh) {
-                  const std::size_t kvh = hh / group;
-                  qwen3_detail::DecodeHead(
-                      q_all.data() + hh * hd, Kc + kvh * hd, Vc + kvh * hd,
-                      filled, kd, k_all.data() + kvh * hd,
-                      v_all.data() + kvh * hd, hd, scale, sc.data(),
-                      attn_out.data() + hh * hd);
-                }
-              },
-              4);
-        }
       } else if (append_kv) {
         // Prefill (including incremental append when pos_base > 0):
         // zero-copy strided AVX-512 causal attention over cached
@@ -2454,55 +2603,51 @@ private:
               4);
         }
       } else {
-        // Decode (including LFM3 sliding-window): parallel zero-copy over
-        // blocked-KV (when active) or strided FP32 KV cache.
+        // Decode: one query per head and text straight over that text's cache
+        // (blocked KV with pre-rotated Q when active), LFM3 sliding window
+        // included.
         const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
-        if (blocked_kv_.active() && (hd % 32u) == 0u) {
-          const auto fmt = blocked_kv_.format();
-          const std::uint8_t* Kb = blocked_kv_.KLayer(li);
-          const std::uint8_t* Vb = blocked_kv_.VLayer(li);
-          const std::size_t krb = blocked_kv_.k_row_bytes();
-          const std::size_t vrb = blocked_kv_.v_row_bytes();
-          const std::size_t khb = blocked_kv_.k_head_bytes();
-          const std::size_t vhb = blocked_kv_.v_head_bytes();
-          const std::size_t filled = blocked_kv_.filled();
-          const std::size_t cache_begin =
-              layer_is_sliding && filled > attn_min_k ? filled - attn_min_k : 0;
-          PoolFor(
-              nh,
-              [&](std::size_t h0, std::size_t h1) {
-                std::vector<float> sc(filled - cache_begin + 1u);
-                for (std::size_t hh = h0; hh < h1; ++hh) {
-                  const std::size_t kvh = hh / group;
+        PoolFor(
+            T * nh,
+            [&](std::size_t w0, std::size_t w1) {
+              std::vector<float> sc;
+              for (std::size_t wi = w0; wi < w1; ++wi) {
+                const std::size_t t = wi / nh, hh = wi % nh;
+                const std::size_t kvh = hh / group;
+                const Qwen3NpuDecoderState& text = TextOf(t);
+                const float* q = q_all.data() + t * qd + hh * hd;
+                const float* k_new = k_all.data() + t * kd + kvh * hd;
+                const float* v_new = v_all.data() + t * kd + kvh * hd;
+                float* out = attn_out.data() + t * qd + hh * hd;
+                const auto& blocked = text.blocked_kv_;
+                const bool use_blocked = blocked.active() && (hd % 32u) == 0u;
+                const std::size_t filled =
+                    use_blocked ? blocked.filled() : text.kv_.filled();
+                const std::size_t begin =
+                    layer_is_sliding && filled > attn_min_k
+                        ? filled - attn_min_k
+                        : 0;
+                sc.resize(filled - begin + 1u);
+                if (use_blocked) {
                   blocked_attn::DecodeHeadBlocked(
-                      fmt, q_all.data() + hh * hd, Kb, krb, kvh * khb, Vb, vrb,
-                      kvh * vhb, cache_begin, filled, k_all.data() + kvh * hd,
-                      v_all.data() + kvh * hd, hd, scale, sc.data(),
-                      attn_out.data() + hh * hd);
-                }
-              },
-              4);
-        } else {
-          const float* Kc = kv_.K(li);
-          const float* Vc = kv_.V(li);
-          const std::size_t filled = kv_.filled();
-          const std::size_t cache_begin =
-              layer_is_sliding && filled > attn_min_k ? filled - attn_min_k : 0;
-          PoolFor(
-              nh,
-              [&](std::size_t h0, std::size_t h1) {
-                std::vector<float> sc(filled - cache_begin + 1u);
-                for (std::size_t hh = h0; hh < h1; ++hh) {
-                  const std::size_t kvh = hh / group;
+                      blocked.format(), q, blocked.KLayer(li),
+                      blocked.k_row_bytes(), kvh * blocked.k_head_bytes(),
+                      blocked.VLayer(li), blocked.v_row_bytes(),
+                      kvh * blocked.v_head_bytes(), begin, filled, k_new, v_new,
+                      hd, scale, sc.data(), out);
+                } else if (fast_host && attn_min_k == 0) {
+                  qwen3_detail::DecodeHead(
+                      q, text.kv_.K(li) + kvh * hd, text.kv_.V(li) + kvh * hd,
+                      filled, kd, k_new, v_new, hd, scale, sc.data(), out);
+                } else {
                   blocked_attn::DecodeHeadWindowF32(
-                      q_all.data() + hh * hd, Kc + kvh * hd, Vc + kvh * hd,
-                      cache_begin, filled, kd, k_all.data() + kvh * hd,
-                      v_all.data() + kvh * hd, hd, scale, sc.data(),
-                      attn_out.data() + hh * hd);
+                      q, text.kv_.K(li) + kvh * hd, text.kv_.V(li) + kvh * hd,
+                      begin, filled, kd, k_new, v_new, hd, scale, sc.data(),
+                      out);
                 }
-              },
-              4);
-        }
+              }
+            },
+            4);
       }
       lap(4);
       pre_k[li] = k_all;
@@ -2569,18 +2714,7 @@ private:
         return false;
       }
       lap(7);
-      if (fast_host) {
-        PoolFor(
-            T * F,
-            [&](std::size_t i0, std::size_t i1) {
-              qwen3_detail::SiluMulAvx512(gate.data() + i0, up.data() + i0,
-                                          i1 - i0);
-            },
-            16384);
-      } else
-        for (std::size_t i = 0; i < T * F; ++i) {
-          gate[i] = qwen3_detail::SiluLocal(gate[i]) * up[i];
-        }
+      gate_by_up();
       lap(8);
       if (!LinearNpu(p + down_name, gate, T, H, F, &down, npu_ms, error)) {
         return false;
@@ -2630,40 +2764,51 @@ private:
     // Direct per-layer KV commit (eliminates row-by-row kl/vl scratch copies
     // across all layers). When blocked_kv_ is active (non-fused blocked-KV
     // decode mode), write packed rows at the same boundary.
-    const std::size_t n_new = append_kv ? T : 1;
-    const std::size_t prev_filled = kv_.filled();
-    const std::size_t commit_n =
-        prev_filled < cfg_.max_seq
-            ? std::min(n_new, cfg_.max_seq - prev_filled)
-            : 0u;
-    if (commit_n > 0u) {
-      const bool write_f32_kv = !blocked_kv_.active() || FusedLayerCount() > 0u;
-      for (std::size_t li = 0; li < cfg_.layers; ++li) {
-        const bool has_rows = pre_k[li].size() >= commit_n * kd &&
-                              pre_v[li].size() >= commit_n * kd;
-        if (write_f32_kv) {
-          float* kdst = kv_.KMut(li) + prev_filled * kd;
-          float* vdst = kv_.VMut(li) + prev_filled * kd;
-          if (has_rows) {
-            std::memcpy(kdst, pre_k[li].data(), commit_n * kd * sizeof(float));
-            std::memcpy(vdst, pre_v[li].data(), commit_n * kd * sizeof(float));
-          } else {
-            std::memset(kdst, 0, commit_n * kd * sizeof(float));
-            std::memset(vdst, 0, commit_n * kd * sizeof(float));
+    const auto commit = [&](Qwen3NpuDecoderState& text, std::size_t row,
+                            std::size_t n_new) {
+      const std::size_t prev_filled = text.kv_.filled();
+      const std::size_t commit_n =
+          prev_filled < cfg_.max_seq
+              ? std::min(n_new, cfg_.max_seq - prev_filled)
+              : 0u;
+      if (commit_n > 0u) {
+        const bool write_f32_kv =
+            !text.blocked_kv_.active() || FusedLayerCount() > 0u;
+        for (std::size_t li = 0; li < cfg_.layers; ++li) {
+          const bool has_rows = pre_k[li].size() >= (row + commit_n) * kd &&
+                                pre_v[li].size() >= (row + commit_n) * kd;
+          if (write_f32_kv) {
+            float* kdst = text.kv_.KMut(li) + prev_filled * kd;
+            float* vdst = text.kv_.VMut(li) + prev_filled * kd;
+            if (has_rows) {
+              std::memcpy(kdst, pre_k[li].data() + row * kd,
+                          commit_n * kd * sizeof(float));
+              std::memcpy(vdst, pre_v[li].data() + row * kd,
+                          commit_n * kd * sizeof(float));
+            } else {
+              std::memset(kdst, 0, commit_n * kd * sizeof(float));
+              std::memset(vdst, 0, commit_n * kd * sizeof(float));
+            }
+          }
+          if (text.blocked_kv_.active()) {
+            if (has_rows) {
+              text.blocked_kv_.WriteRows(li, prev_filled,
+                                         pre_k[li].data() + row * kd,
+                                         pre_v[li].data() + row * kd, commit_n);
+            }
           }
         }
-        if (blocked_kv_.active()) {
-          if (has_rows) {
-            blocked_kv_.WriteRows(li, prev_filled, pre_k[li].data(),
-                                  pre_v[li].data(), commit_n);
-          }
+        text.kv_.SetFilled(prev_filled + commit_n);
+        if (text.blocked_kv_.active()) {
+          text.blocked_kv_.SetFilled(prev_filled + commit_n);
         }
       }
-      kv_.SetFilled(prev_filled + commit_n);
-      if (blocked_kv_.active()) {
-        blocked_kv_.SetFilled(prev_filled + commit_n);
-      }
-    }
+    };
+    if (batch_.empty())
+      commit(*this, 0, append_kv ? T : 1);
+    else
+      for (std::size_t t = 0; t < T; ++t)
+        commit(*batch_[t], t, 1);
     lap(10);
     return true;
   }
@@ -2727,8 +2872,9 @@ private:
   NpuQuantMode mode_ = NpuQuantMode::kQ8Bfp16;
   Qwen3NpuDecoderConfig cfg_;
   NpuShardReader reader_;
-  kv::GqaKvCache kv_;
-  blocked_attn::BlockedKvCache blocked_kv_;
+  std::span<Qwen3NpuDecoderState* const> batch_;  // during DecodeStepBatch
+  bool host_batch_ = true;
+  std::size_t synced_pos_ = 0;  // positions whose fused-layer rows the host has
   std::unordered_map<std::string, std::unique_ptr<QuantWeightMatrix>> wcache_;
   std::unordered_map<std::string, HostQ8Rows> host_rows_;
   std::unordered_map<std::string, RowQ8Head> rowq8_cache_;
@@ -2736,15 +2882,8 @@ private:
   std::vector<float> final_norm_w_;
   std::vector<LayerNorms> layer_norms_;
   std::unordered_map<std::string, std::unique_ptr<NpuLmHeadOp>> lm_head_cache_;
-  std::size_t pos_ = 0;
   qwen3_detail::RopeTab rope_;
-  std::vector<float> ext_cs_, ext_sn_;
-  std::size_t ext_rows_ = 0;
   std::unordered_map<std::size_t, std::vector<float>> inject_;
-  // Gated DeltaNet recurrent state (hybrid layers only), reset on prefill.
-  std::vector<float> gdn_state_;
-  // LFM3 short-conv rolling state [layers, kernel-1, hidden], reset on prefill.
-  std::vector<float> lfm_conv_state_;
   [[nodiscard]] bool InitDecodeLayers(std::string* error) {
     decode_layers_.clear();
     decode_layers_.reserve(cfg_.layers);
@@ -2839,7 +2978,6 @@ private:
     std::vector<float> conv_w, a_log, dt_bias, gdn_norm_w;
   };
   std::unordered_map<std::size_t, GdnConstEntry> gdn_const_cache_;
-  std::vector<float> gdn_conv_;
   std::vector<std::unique_ptr<IDecodeLayerOp>> decode_layers_;
   std::unique_ptr<hrx::bo> shared_x_bo_;
   std::unique_ptr<hrx::bo> gdn_pp_in_bo_, gdn_pp_out_bo_;

@@ -11,8 +11,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
@@ -54,6 +56,22 @@ struct VlmGenerateOptions {
   INpuTokenSink* token_sink = nullptr;
   /// Polled once per token; true stops and keeps the partial result.
   std::function<bool()> is_cancelled{};
+};
+
+/// One reply being written. Its decoder state is inside the decoder while it
+/// is the only one, and here while several advance together.
+struct VlmGeneration {
+  VlmGenerateOptions opt;
+  std::size_t max_new = 0;
+  std::vector<std::uint32_t> out;
+  double npu_ms = 0;
+  bool done = false;
+  std::string error;  ///< why it ended early; empty if it did not
+
+private:
+  friend class VlmLanguageModel;
+  Qwen3NpuDecoderState state;
+  std::uint32_t tok = 0;
 };
 
 class VlmLanguageModel {
@@ -150,33 +168,78 @@ class VlmLanguageModel {
                                       const VlmGenerateOptions& opt,
                                       std::vector<std::uint32_t>* out,
                                       double* npu_ms, std::string* error) {
+    VlmGeneration g;
+    g.opt = opt;
+    g.max_new = max_new;
+    Start(last_hidden, &g);
+    VlmGeneration* one[] = {&g};
+    while (!g.done)
+      Step(one);
+    *out = std::move(g.out);
+    if (npu_ms != nullptr)
+      *npu_ms += g.npu_ms;
+    if (error != nullptr)
+      *error = g.error;
+    return g.error.empty();
+  }
+
+  /// Must precede the prefill or restore of a new text: puts aside the reply
+  /// that is using the decoder.
+  [[nodiscard]] bool BeginText(std::string* error) {
+    if (resident_ == nullptr)
+      return true;
+    VlmGeneration* g = std::exchange(resident_, nullptr);
+    return dec_.Detach(&g->state, error);
+  }
+
+  /// First token of the text just prefilled. Until `g` is done it belongs in
+  /// every Step(), and must stay where it is.
+  void Start(std::span<const float> last_hidden, VlmGeneration* g) {
     const std::size_t H = cfg_.core.hidden;
-    std::vector<float> hidden(last_hidden.begin(),
-                              last_hidden.begin() + std::min(H, last_hidden.size()));
-    out->clear();
-    if (max_new == 0) return true;
-    std::uint32_t tok = 0;
-    if (!SelectToken(hidden, opt.sampler, &tok, npu_ms, error)) return false;
-    for (std::size_t i = 0; i < max_new; ++i) {
-      out->push_back(tok);
-      if (opt.sampler != nullptr) opt.sampler->Accept(tok);
-      if (opt.token_sink != nullptr && !opt.token_sink->OnToken(tok))
-        break;
-      if (opt.is_cancelled && opt.is_cancelled())
-        break;
-      if (std::find(cfg_.eos.begin(), cfg_.eos.end(), tok) != cfg_.eos.end() ||
-          i + 1 == max_new) {
-        break;
+    g->done = g->max_new == 0;
+    if (g->done)
+      return;
+    resident_ = g;
+    const std::vector<float> hidden(
+        last_hidden.begin(),
+        last_hidden.begin() + std::min(H, last_hidden.size()));
+    VlmGeneration* one[] = {g};
+    Select(one, hidden);
+  }
+
+  /// One token for every reply, up to Qwen3NpuDecoder::kBatchRows of them per
+  /// pass over the weights.
+  void Step(std::span<VlmGeneration* const> all) {
+    const std::size_t H = cfg_.core.hidden;
+    std::vector<VlmGeneration*> todo;
+    for (VlmGeneration* g : all)
+      if (!g->done)
+        todo.push_back(g);
+    for (std::size_t first = 0; first < todo.size();
+         first += Qwen3NpuDecoder::kBatchRows) {
+      const auto group = std::span(todo).subspan(
+          first, std::min(Qwen3NpuDecoder::kBatchRows, todo.size() - first));
+      std::vector<float> rows(group.size() * H);
+      for (std::size_t i = 0; i < group.size(); ++i)
+        std::copy_n(embed_.data() + static_cast<std::size_t>(group[i]->tok) * H,
+                    H, rows.data() + i * H);
+      double ms = 0;
+      std::string error;
+      bool ok = false;
+      try {
+        ok = Advance(group, todo.size() == 1, &rows, &ms, &error);
+      } catch (const std::exception& e) {
+        error = e.what();
       }
-      if (!dec_.DecodeStep(
-              std::span<const float>(
-                  embed_.data() + static_cast<std::size_t>(tok) * H, H),
-              &hidden, npu_ms, error)) {
-        return false;
+      if (!ok) {
+        for (VlmGeneration* g : group)
+          Finish(g, error.empty() ? "decode failed" : error);
+        continue;
       }
-      if (!SelectToken(hidden, opt.sampler, &tok, npu_ms, error)) return false;
+      for (VlmGeneration* g : group)
+        g->npu_ms += ms / static_cast<double>(group.size());
+      Select(group, rows);
     }
-    return true;
   }
 
   [[nodiscard]] std::shared_ptr<Qwen3NpuSnapshot> CaptureSnapshot(
@@ -206,58 +269,117 @@ class VlmLanguageModel {
   }
 
  private:
-  [[nodiscard]] bool SelectToken(const std::vector<float>& hidden,
-                                 mbufo::sampling::SamplerState* sampler,
-                                 std::uint32_t* tok, double* npu_ms,
-                                 std::string* error) {
-    if (sampler != nullptr) {
-      if (auto forced = sampler->ForcedToken()) {
-        *tok = *forced;
-        return true;
-      }
-      const bool unmodified_greedy =
-          sampler->config().can_use_unmodified_argmax();
-      if (unmodified_greedy) {
-        const std::uint32_t cand = Top1(hidden);
-        if (sampler->CanSelectArgmax(cand, false)) {
-          *tok = cand;
-          return true;
-        }
-      }
-      const std::size_t H = cfg_.core.hidden, V = cfg_.vocab;
-      const float* w = head_.empty() ? embed_.data() : head_.data();
-      std::vector<float> logits;
-      if (!dec_.ComputeLogits(hidden, std::span<const float>(w, V * H), V,
-                              &logits, npu_ms, error)) {
-        return false;
-      }
-      *tok = sampler->Sample(logits);
-      return true;
-    }
-    *tok = Top1(hidden);
-    return true;
-  }
+   /// Next hidden row of every reply in `group`, in place.
+   [[nodiscard]] bool Advance(std::span<VlmGeneration* const> group, bool alone,
+                              std::vector<float>* rows, double* ms,
+                              std::string* error) {
+     if (alone) {
+       VlmGeneration* g = group[0];
+       if (resident_ != g) {
+         if (!BeginText(error) || !dec_.Attach(std::move(g->state), error))
+           return false;
+         resident_ = g;
+       }
+       std::vector<float> next;
+       if (!dec_.DecodeStep(*rows, &next, ms, error))
+         return false;
+       *rows = std::move(next);
+       return true;
+     }
+     if (!BeginText(error))
+       return false;
+     std::vector<Qwen3NpuDecoderState*> states;
+     for (VlmGeneration* g : group)
+       states.push_back(&g->state);
+     return dec_.DecodeStepBatch(states, rows, ms, error);
+   }
 
-  /// Final norm + LM head greedy top-1. Uses the decoder's tiered LM-head cache
-  /// (HostLmHeadQ4 / RowQ8Head / NpuLmHeadOp / FP32 fallback).
-  [[nodiscard]] std::uint32_t Top1(const std::vector<float>& hidden) {
-    const std::size_t H = cfg_.core.hidden, V = cfg_.vocab;
-    const float* w = head_.empty() ? embed_.data() : head_.data();
-    std::uint32_t top = 0;
-    if (dec_.LogitsTop1(hidden, std::span<const float>(w, V * H), V, &top,
-                         nullptr, nullptr)) {
-      return top;
-    }
-    std::vector<float> normed, scores(V);
-    dec_.NormLastHidden(hidden, &normed);
-    const std::vector<float> zero(V, 0.0F);
-    (void)NpuQuantGemmEngine::CpuGemmNK(normed.data(), 1, w, V, H, zero.data(), scores.data(), nullptr);
-    return static_cast<std::uint32_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
-  }
+   void Finish(VlmGeneration* g, std::string error) {
+     g->done = true;
+     g->error = std::move(error);
+     g->state = Qwen3NpuDecoderState();
+     if (resident_ == g)
+       resident_ = nullptr;
+   }
 
-  VlmLmConfig cfg_;
-  Qwen3NpuDecoder dec_;
-  std::vector<float> embed_, head_;
+   /// Chooses the next token of each reply from its hidden row, hands it out
+   /// and ends the replies that are complete. Greedy ones share the head's
+   /// pass.
+   void Select(std::span<VlmGeneration* const> group,
+               const std::vector<float>& hidden) {
+     const std::size_t H = cfg_.core.hidden, V = cfg_.vocab;
+     const std::span<const float> table(
+         head_.empty() ? embed_.data() : head_.data(), V * H);
+     std::vector<std::optional<std::uint32_t>> forced(group.size());
+     std::vector<std::size_t> greedy;
+     std::vector<float> rows;
+     for (std::size_t i = 0; i < group.size(); ++i) {
+       auto* sampler = group[i]->opt.sampler;
+       if (sampler != nullptr)
+         forced[i] = sampler->ForcedToken();
+       if (forced[i] || (sampler != nullptr &&
+                         !sampler->config().can_use_unmodified_argmax()))
+         continue;
+       greedy.push_back(i);
+       rows.insert(rows.end(),
+                   hidden.begin() + static_cast<std::ptrdiff_t>(i * H),
+                   hidden.begin() + static_cast<std::ptrdiff_t>((i + 1) * H));
+     }
+     std::vector<std::uint32_t> top(greedy.size());
+     std::string error;
+     const bool ranked =
+         greedy.empty() || dec_.LogitsTop1Rows(rows, greedy.size(), table, V,
+                                               top.data(), nullptr, &error);
+     for (std::size_t i = 0, n = 0; i < group.size(); ++i) {
+       VlmGeneration* g = group[i];
+       const bool has_top = n < greedy.size() && greedy[n] == i;
+       const std::uint32_t cand = has_top ? top[n++] : 0;
+       if (has_top && !ranked) {
+         Finish(g, error.empty() ? "output head failed" : error);
+         continue;
+       }
+       try {
+         if (forced[i]) {
+           g->tok = *forced[i];
+         } else if (has_top && (g->opt.sampler == nullptr ||
+                                g->opt.sampler->CanSelectArgmax(cand, false))) {
+           g->tok = cand;
+         } else {
+           std::vector<float> logits;
+           std::string why;
+           if (!dec_.ComputeLogits(std::span(hidden).subspan(i * H, H), table,
+                                   V, &logits, &g->npu_ms, &why)) {
+             Finish(g, why.empty() ? "output head failed" : why);
+             continue;
+           }
+           g->tok = g->opt.sampler->Sample(logits);
+         }
+         if (!Emit(g))
+           Finish(g, {});
+       } catch (const std::exception& e) {
+         Finish(g, e.what());
+       }
+     }
+   }
+
+   /// False when the reply is complete with this token.
+   bool Emit(VlmGeneration* g) {
+     g->out.push_back(g->tok);
+     if (g->opt.sampler != nullptr)
+       g->opt.sampler->Accept(g->tok);
+     if (g->opt.token_sink != nullptr && !g->opt.token_sink->OnToken(g->tok))
+       return false;
+     if (g->opt.is_cancelled && g->opt.is_cancelled())
+       return false;
+     return std::find(cfg_.eos.begin(), cfg_.eos.end(), g->tok) ==
+                cfg_.eos.end() &&
+            g->out.size() < g->max_new;
+   }
+
+   VlmGeneration* resident_ = nullptr;  ///< the reply whose state is in dec_
+   VlmLmConfig cfg_;
+   Qwen3NpuDecoder dec_;
+   std::vector<float> embed_, head_;
 };
 
 }  // namespace mbufo::core::npu::engine

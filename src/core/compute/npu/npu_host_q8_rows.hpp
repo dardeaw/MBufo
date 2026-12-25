@@ -96,28 +96,50 @@ private:
                                                 std::size_t rows, std::size_t b,
                                                 std::size_t e, float* y) const {
     for (std::size_t n = b; n < e; ++n) {
-      const std::int8_t* w = w_.data() + n * groups_ * kGroup;
-      const float* s = scale_.data() + n * groups_;
-      for (std::size_t m = 0; m < rows; ++m) {
-        const float* xm = x + m * stride;
-        __m512 sum = _mm512_setzero_ps();
-        for (std::size_t g = 0; g < groups_; ++g) {
-          const std::int8_t* wg = w + g * kGroup;
-          const float* xg = xm + g * kGroup;
-          const auto part = [&](std::size_t o) __attribute__((target("avx512f"),
-                                                              always_inline)) {
-            return _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(wg + o))));
-          };
-          __m512 a = _mm512_mul_ps(part(0), _mm512_loadu_ps(xg));
-          __m512 c = _mm512_mul_ps(part(16), _mm512_loadu_ps(xg + 16));
-          a = _mm512_fmadd_ps(part(32), _mm512_loadu_ps(xg + 32), a);
-          c = _mm512_fmadd_ps(part(48), _mm512_loadu_ps(xg + 48), c);
-          sum = _mm512_fmadd_ps(_mm512_add_ps(a, c), _mm512_set1_ps(s[g]), sum);
-        }
-        y[m * n_ + n] = _mm512_reduce_add_ps(sum);
+      std::size_t m = 0;
+      for (; m + 4 <= rows; m += 4)
+        Dot<4>(x + m * stride, stride, n, y + m * n_);
+      for (; m + 2 <= rows; m += 2)
+        Dot<2>(x + m * stride, stride, n, y + m * n_);
+      if (m < rows)
+        Dot<1>(x + m * stride, stride, n, y + m * n_);
+    }
+  }
+
+  /// Weight row n against R activation rows: the weights are read and widened
+  /// once. A row's result does not depend on R.
+  template<int R>
+  __attribute__((target("avx512f"), always_inline)) void Dot(const float* x,
+                                                             std::size_t stride,
+                                                             std::size_t n,
+                                                             float* y) const {
+    const std::int8_t* w = w_.data() + n * groups_ * kGroup;
+    const float* s = scale_.data() + n * groups_;
+    __m512 sum[R];
+    for (__m512& v : sum)
+      v = _mm512_setzero_ps();
+    for (std::size_t g = 0; g < groups_; ++g) {
+      const __m512i bytes = _mm512_loadu_si512(w + g * kGroup);
+      const __m512 w0 = _mm512_cvtepi32_ps(
+          _mm512_cvtepi8_epi32(_mm512_castsi512_si128(bytes)));
+      const __m512 w1 = _mm512_cvtepi32_ps(
+          _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(bytes, 1)));
+      const __m512 w2 = _mm512_cvtepi32_ps(
+          _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(bytes, 2)));
+      const __m512 w3 = _mm512_cvtepi32_ps(
+          _mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(bytes, 3)));
+      const __m512 scale = _mm512_set1_ps(s[g]);
+      for (int m = 0; m < R; ++m) {
+        const float* xg = x + static_cast<std::size_t>(m) * stride + g * kGroup;
+        __m512 a = _mm512_mul_ps(w0, _mm512_loadu_ps(xg));
+        __m512 c = _mm512_mul_ps(w1, _mm512_loadu_ps(xg + 16));
+        a = _mm512_fmadd_ps(w2, _mm512_loadu_ps(xg + 32), a);
+        c = _mm512_fmadd_ps(w3, _mm512_loadu_ps(xg + 48), c);
+        sum[m] = _mm512_fmadd_ps(_mm512_add_ps(a, c), scale, sum[m]);
       }
     }
+    for (int m = 0; m < R; ++m)
+      y[static_cast<std::size_t>(m) * n_ + n] = _mm512_reduce_add_ps(sum[m]);
   }
 #endif
 

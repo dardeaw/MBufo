@@ -116,6 +116,23 @@ __attribute__((target("avx512f"))) void ScaleRow(float* s, std::size_t n,
     s[j] *= f;
 }
 
+__attribute__((target("avx512f"))) void AddGridBias(
+    float* s, const HostAttentionGridBias& g, std::size_t at) {
+  const float* row = g.row + at * g.rows;
+  const float* col = g.col + at * g.cols;
+  for (std::size_t r = 0; r < g.rows; ++r, s += g.cols) {
+    const __m512 base = _mm512_set1_ps(row[r]);
+    for (std::size_t c = 0; c < g.cols; c += 16) {
+      const std::size_t left = g.cols - c;
+      const __mmask16 m =
+          left >= 16 ? __mmask16(0xFFFF) : __mmask16((1U << left) - 1U);
+      const __m512 v = _mm512_maskz_loadu_ps(m, s + c);
+      const __m512 b = _mm512_maskz_loadu_ps(m, col + c);
+      _mm512_mask_storeu_ps(s + c, m, _mm512_add_ps(v, _mm512_add_ps(base, b)));
+    }
+  }
+}
+
 /// Transposes 16 rows of 16 floats: out[d][j] = rows[j][d], out rows are
 /// kPanel floats apart.
 __attribute__((target("avx512f"))) void Transpose16(const float* const* rows,
@@ -168,8 +185,19 @@ void PackKeys(const KeyRows& k, std::size_t p0, std::size_t p1, std::size_t m,
         const std::size_t j = p * kPanel + half * 16 + i;
         rows[i] = j < m ? k.Row(j) : zero;
       }
-      for (std::size_t d = 0; d < hd; d += 16)
+      std::size_t d = 0;
+      for (; d + 16 <= hd; d += 16)
         Transpose16(rows, d, out + (p * hd + d) * kPanel + half * 16);
+      if (d < hd) {
+        float in[16][16] = {}, turned[16 * kPanel];
+        const float* at[16];
+        for (std::size_t i = 0; i < 16; ++i)
+          at[i] = std::copy(rows[i] + d, rows[i] + hd, in[i]) - (hd - d);
+        Transpose16(at, 0, turned);
+        for (std::size_t i = 0; d + i < hd; ++i)
+          std::copy_n(turned + i * kPanel, 16,
+                      out + (p * hd + d + i) * kPanel + half * 16);
+      }
     }
 }
 
@@ -287,6 +315,8 @@ void AttendAvx512(const float* q, const float* k, const float* v,
             for (std::size_t b = 0; b < R; ++b) {
               const auto [l, u] = Visible(p, i0 + g + b, m);
               float* s = sc + b * stride;
+              if (p.grid != nullptr)
+                AddGridBias(s, *p.grid, (r0 + g + b) * H + h);
               ScaleRow(s + l, u - l, 1.0F / SoftmaxExpRow(s + l, u - l));
               std::fill(s + lo, s + l, 0.0F);
               std::fill(s + u, s + lim, 0.0F);
@@ -333,6 +363,12 @@ void AttendScalar(const float* q, const float* k, const float* v,
                   for (std::size_t d = 0; d < hd; ++d)
                     dot += qi[d] * kj[d];
                   s[j] = dot * p.scale;
+                  if (p.grid != nullptr) {
+                    const HostAttentionGridBias& g = *p.grid;
+                    const std::size_t at = (seg.begin + r) * H + h;
+                    s[j] += g.row[at * g.rows + j / g.cols] +
+                            g.col[at * g.cols + j % g.cols];
+                  }
                   mx = std::max(mx, s[j]);
                 }
                 double sum = 0.0;
@@ -360,7 +396,7 @@ void HostAttention(const float* q, const float* k, const float* v,
       p.segments.empty() ? std::span(&all, 1) : p.segments;
 #ifdef MBUFO_HOST_ATTN_AVX512
   static const bool avx512 = __builtin_cpu_supports("avx512f");
-  if (avx512 && p.head_dim % 16 == 0) {
+  if (avx512) {
     AttendAvx512(q, k, v, p, segs, ctx);
     return;
   }

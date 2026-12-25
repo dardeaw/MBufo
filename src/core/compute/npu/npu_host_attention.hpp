@@ -20,6 +20,16 @@ struct HostAttentionSegment {
   std::size_t prefix{0};
 };
 
+/// Bias of a key's place on a grid of `cols` columns (SAM's decomposed relative
+/// positions), added to the scaled score: row[i, h, j / cols] +
+/// col[i, h, j % cols] for query i, head h and key j of its text.
+struct HostAttentionGridBias {
+  const float* row{nullptr};  ///< [n, heads, rows]
+  const float* col{nullptr};  ///< [n, heads, cols]
+  std::size_t rows{0};
+  std::size_t cols{0};
+};
+
 struct HostAttentionParams {
   std::size_t n{0};
   std::size_t heads{0};
@@ -33,6 +43,8 @@ struct HostAttentionParams {
   /// Keys and values of rows computed earlier, same layout as K and V.
   const float* prefix_k{nullptr};
   const float* prefix_v{nullptr};
+  /// Every text must then hold grid->rows * grid->cols keys.
+  const HostAttentionGridBias* grid{nullptr};
 };
 
 /// Computes ctx = softmax(scale * Q K^T + mask) V. `ctx` is fully written.

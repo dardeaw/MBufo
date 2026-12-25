@@ -29,3 +29,28 @@ host vision encoder (7.4 s).
 | Vision graph vs transformers | Cosine **1.0000000** (max diff `3.9e-5`) |
 | 10-page set (up to 600 tokens) | **8/10** identical token streams; CER **8.98%** vs transformers FP32 **9.10%** |
 | Windows `/v1/ocr` chart smoke | PASS (`B83 / A28 / C15`) |
+
+## Vision graph on shared cores, batched generation (Krackan XDNA2, 2026-12-25)
+
+New 640 x 480 image on `/v1/chat/completions`; four images, slowest and fastest.
+
+| | Before | After |
+| --- | ---: | ---: |
+| First token | 7.9 s | **1.57–1.73 s** |
+| Vision tower | 7.3 s | **1.2 s** |
+
+### Several clients at once
+
+Every client asks about its own invoice image and gets up to 200 tokens, greedy.
+Total output rate, prefill included. Before, replies were written one at a time.
+
+| Clients | Total tok/s |
+| ---: | ---: |
+| 1 | 76.7 |
+| 2 | 80.0 |
+| 4 | 85.4 |
+| 8 | 88.6 |
+
+These pages have 25 tokens only, so the image dominates.
+
+Batched replies are identical to those written alone.
