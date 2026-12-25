@@ -2801,7 +2801,9 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
         (audio_jobs_ != nullptr && audio_jobs_->ready()) ||
         (tts_ != nullptr && tts_->ready()) ||
         (asr_ != nullptr && asr_->ready()) ||
+#ifdef MBUFO_HAVE_D3_NPU
         (d3_ != nullptr && d3_->ready()) ||
+#endif
         (images_ != nullptr &&
          images_->warmup_state() == ImageService::WarmupState::kReady);
     if (!ready) {
