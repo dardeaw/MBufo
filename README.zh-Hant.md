@@ -12,7 +12,7 @@ MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistra
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 [§2](#2-效能與高併發架構)。 |
 | **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 [§2](#2-效能與高併發架構)。 |
-| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 2,040（2K）/ 2,012（32K）/ 2,079（128K）tok/s | 散文／費氏 37 tok/s（temp 0.4，草稿未啟用），**JSON 78.5／程式 72.9／重複 67.3 tok/s（temp 0，MTP）**；一般解碼 38 tok/s；8 路併發合計 115 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/mistral-5-nano/README.md)、[效能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
+| **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 2,040（2K）/ 2,012（32K）/ 2,079（128K）tok/s | 散文／費氏 37 tok/s（temp 0.4，草稿未啟用），**JSON 78.5／程式 72.9／重複 67.3 tok/s（temp 0，MTP）**；一般解碼 38 tok/s；8 路併發合計 118 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/mistral-5-nano/README.md)、[效能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
 
 Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 tok/s（預填與 MTP 未測）。
 
@@ -94,6 +94,17 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 Mistral 5 Nano（MXFP4_MOE、MTP 開啟、`-c 262144`）：預填在 2K–246K 平坦約 2.0K tok/s；解碼以 `v2fast_bench.py --phase decode`（256 token）量測。*散文／費氏在 temp 0.4 為一般速度（37.0 tok/s，草稿於 temp 0 以上未啟用）；temp 0 三列加 MTP 約翻倍（一般解碼：38 tok/s）。
 
 註：`Qwen4-35B-A3B` `UD-Q4_K_M`（推薦）與 `UD-Q4_K_XL`於 `tool_ladder.py`（`0..32K`）皆為 **18/18 PASS**。
+
+### 併發總吞吐（tok/s，草稿開啟）
+
+| 同時請求數 | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
+|---:|---:|---:|---:|---:|---:|---:|
+| **1** | 87.3 | 64.8 | 29.4 | 44.4 | 30.7 | 21.2 |
+| **2** | 96.1 | 83.0 | 35.4 | 52.7 | 41.4 | 29.6 |
+| **4** | 120.7 | 92.3 | 41.8 | 64.3 | 56.8 | 34.8 |
+| **8** | 135.6 | 117.6 | 45.3 | 74.0 | 72.7 | 45.7 |
+
+所有請求合計的輸出速度，每個回覆 128 token（`tools/bench/serving_bench.py throughput`）。
 
 ### Agentic 綜合評測（agent_bench_v2 沙箱工具組）
 
