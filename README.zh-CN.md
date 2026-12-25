@@ -224,7 +224,7 @@ Key 与 Value 以分块 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 量化权重（ROCmFP4 / ROCmFP4-FAST、MXFP4、Q4_K、W8A8）走 WMMA 矩阵核心与融合的 MoE / QKV / 投影内核，让 Prefill 用矩阵硬件而不是标量备用路径。注意力使用融合的 Split-K 解码读取器，并直接读取 blocked KV 缓存做 int8 Prefill。
 ### 性能对比 llama.cpp（gfx1151 实测）
 
-相同权重、贪婪解码、无投机解码，约 2K token 预填充／解码，同一台 Strix Halo 节点；MBufo 经 HTTP 服务端（分块 Q8 KV），llama.cpp 用最佳配置（F16 KV）。正值＝MBufo 较快。“双方皆开 DFlash2”的 27B 与 Glimmer 两行则是两边都用各自的默认值，不调草稿长度或批次大小；解码为文章、代码、JSON 三题合计，会随内容好不好猜而变。
+相同权重、约 2K token 预填／解码，同一台 Strix Halo 节点（MBufo Q8 KV 对比 llama.cpp F16 KV）；正值＝MBufo 较快。DFlash2 列采用各引擎默认值。
 
 | 模型（权重） | Prefill tok/s：MBufo / llama.cpp | 差距 | Decode tok/s：MBufo / llama.cpp | 差距 |
 | --- | --- | --- | --- | --- |
