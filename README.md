@@ -219,7 +219,7 @@ Byte counts are for Flash-Next at 256K context; other architectures differ (e.g.
 Quantized weights (ROCmFP4 / ROCmFP4-FAST, MXFP4, Q4_K, W8A8) run through WMMA matrix cores with fused MoE / QKV / projection kernels, so prefill uses matrix hardware instead of scalar fallback. Attention uses a fused split-K decode reader and a direct int8 prefill reader over the blocked KV cache.
 ### Performance vs llama.cpp (gfx1151)
 
-Same weights, greedy decoding, no speculative decoding unless a row says so, ~2K-token prefill/decode on one Strix Halo node; MBufo through its HTTP server (blocked-Q8 KV), llama.cpp at its best config (F16 KV). Positive delta = MBufo faster. The Qwen3.8 27B and Muse Glimmer rows with DFlash2 on both sides run each engine at its own defaults, with no tuning of draft length or batch size; decode is the total over an essay, a code and a JSON request and depends on how predictable the text is.
+Same weights, ~2K-token prefill/decode on one Strix Halo node (MBufo Q8 KV vs llama.cpp F16 KV); positive delta = MBufo faster. DFlash2 rows use each engine's defaults.
 
 | Model (weights) | Prefill tok/s: MBufo / llama.cpp | Delta | Decode tok/s: MBufo / llama.cpp | Delta |
 | --- | --- | --- | --- | --- |
