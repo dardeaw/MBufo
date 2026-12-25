@@ -30,6 +30,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 - **高效 KV 快取**（[§3](#3-低精度計算與成本優化)）：分塊 INT8 與 4-bit 緊湊佈局，KV 記憶體約減半（256K 會話：F16 6.44 GB → Q8 3.42 GB → Q4 1.81 GB）。
 - **低精度運算與量化格式**（[§3](#3-低精度計算與成本優化)）：支援 K 系列、IQ4、MXFP4、ROCmFP4 等降低記憶體頻寬與成本，詳見[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)。
 - **多模型 MCP Server**（[§4](#4-啟動admin-與-mcp-指南)）：單一端點統一整合 MCP 工具，涵蓋對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖等所有已載入模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
+- **AMD APU 與 NPU 家族覆蓋**：支援 Strix Halo（gfx1151）、Gorgon Halo（Ryzen AI Max+ 400 系列）、Strix Point（gfx1150，Ryzen AI 9 HX）與 Kraken Point / Krackan（gfx1152，Ryzen AI 7 350）及 XDNA2 NPU。
 - **雙作業系統支援（Linux 與 Windows）**：原生支援 Linux（Strix Halo）與 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系統匣啟動器），共用同一套 `/admin` 控制台、OpenAI 相容 API 與 XDNA2 NPU kernel（[Windows NPU 移植說明](docs/WINDOWS_NPU_PORT.md)）。
 - **NPU 異構優化**：原生 XDNA2 fused decode layer、`d=64`/`d=128` FlashAttention、融合 QKV 與 AVX-512 BF16/VNNI `HostLmHead`（Q8/Q4）＋ `PoolFor` CPU 異構卸載；與 `FLM v1.0.16` 都用預設值相比：Qwen3.5-2B 輸出 1.28 倍、4 個客戶端 2.9 倍，D3-Decide 1.4 倍，embedding 8 倍，Whisper-V3-Turbo 暖機後相當、首次請求快 2 倍；Qwen3.5-4B 輸出慢 6–9%（[基準測試](docs/BENCHMARKS.md)）。
 
