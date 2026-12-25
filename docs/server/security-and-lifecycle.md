@@ -37,7 +37,7 @@ apply to the submitted history, including base64 images.
 The HTTP transport bounds connection count and request-body size. The scheduler
 bounds admission and output buffering and propagates client cancellation to
 model runners. An in-flight GPU operation may finish before its request retires.
-See [CLI.md](CLI.md) for supported configuration flags.
+See [CLI.md](../CLI.md) for supported configuration flags.
 
 Admission groups text requests by the socket peer's IP address across chat and
 compatibility endpoints. Caller-provided identity headers do not affect quotas;

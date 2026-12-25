@@ -33,7 +33,7 @@ have matching precision. Use the Q4_K_M DFlash2 draft with either target.
 Greedy speculation must match AR. Sampled modes preserve the target policy,
 but AR and speculation need not share the same-seed sequence. See the
 [quality contract](QUALITY.md). Thinking/template controls and HTTP
-sampling defaults are described in [the server guide](../../SERVER.md#reasoning-controls).
+sampling defaults are described in [the server guide](../../server/architecture.md#reasoning-controls).
 
 ## Images
 

@@ -37,7 +37,7 @@ curl -sS http://127.0.0.1:8080/v1/audio/speech \
 ```
 
 `GET /v1/audio/voices` lists usable voices. Base also accepts per-request
-`reference_audio` and `reference_text`; see [the audio API](../../SERVER.md#other-model-services)
+`reference_audio` and `reference_text`; see [the audio API](../../server/endpoints.md#other-model-services)
 for formats, limits and language/sampling controls. Use `--context` to set token capacity and `--served-model-name` to select
 the public model ID. ASR runs separately with `mbufo serve asr`; llama-swap
 can expose both processes under one API URL.

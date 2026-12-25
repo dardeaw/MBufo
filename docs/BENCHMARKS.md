@@ -6,10 +6,10 @@ Latest results only. Details of each model are in its card,
 ## Contents
 
 - [1. GPU (HIP, `gfx1151` Strix Halo)](#1-gpu-hip-gfx1151-strix-halo)
-- [2. NPU (+ CPU Heterogeneous, XDNA2)](#2-npu-cpu-heterogeneous-xdna2)
-  - [VLM / Multimodal](#vlm-multimodal)
-  - [Audio (ASR / TTS)](#audio-asr-tts)
-  - [Decision, Embedding, Reranker & Vision Encoders](#decision-embedding-reranker-vision-encoders)
+- [2. NPU (+ CPU Heterogeneous, XDNA2)](#2-npu--cpu-heterogeneous-xdna2)
+  - [VLM / Multimodal](#vlm--multimodal)
+  - [Audio (ASR / TTS)](#audio-asr--tts)
+  - [Decision, Embedding, Reranker & Vision Encoders](#decision-embedding-reranker--vision-encoders)
   - [Image Generation](#image-generation)
 - [3. Methodology](#3-methodology)
   - [Reporting rules](#reporting-rules)

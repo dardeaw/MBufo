@@ -122,7 +122,7 @@ position (23.5% less KV). Keys keep the 34-byte INT8 block.
 
 `k8v4` is the CLI default; `q8` is the reference-quality setting. Measured drift
 from `f16` for every mode, and which models take which mode, are in
-[KV-V4.md](KV-V4.md).
+[KV-V4.md](../KV-V4.md).
 
 ### Auditing the blocked cache offline
 

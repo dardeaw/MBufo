@@ -84,7 +84,7 @@ Timings report
 `lookup_n` / `lookup_n_accepted`.
 
 The official template defaults to thinking on, `xhigh` effort and preserving
-prior reasoning. Use the [reasoning controls](../../SERVER.md#reasoning-controls)
+prior reasoning. Use the [reasoning controls](../../server/architecture.md#reasoning-controls)
 for explicit effort/thinking overrides. Native context is 262144. A larger
 context needs static YaRN and `--enable-yarn`: `mbufo serve llm` refuses to
 start with `--context` above 262144 without it, and `mbufo bench` refuses a

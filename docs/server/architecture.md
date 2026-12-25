@@ -56,8 +56,8 @@ either load the runtime directly or connect to a running server. `video`
 executes the direct MiniMax H3 route used by the asynchronous video worker.
 `transcribe` executes the native Qwen3-ASR-1.7B route used by the synchronous
 audio transcription endpoint.
-Their detailed contracts are defined in [Command-Line Interface](CLI.md) and
-[MiniMax H3 upstream contract](models/minimax-h3/QUALITY.md).
+Their detailed contracts are defined in [Command-Line Interface](../CLI.md) and
+[MiniMax H3 upstream contract](../models/minimax-h3/QUALITY.md).
 
 ### HIP execution
 
@@ -66,7 +66,7 @@ weights and tokenizer. Each request leases a preallocated `QwenGpuExecutor`
 with independent KV, recurrent, graph, activation, and logit state.
 `--sessions N` controls the bounded execution session pool, not the number of
 remembered conversations. Checkpoints have separate entry and memory limits;
-see [KV cache](KV-CACHE.md#limits). The scheduler batches ready
+see [KV cache](../KV-CACHE.md#limits). The scheduler batches ready
 requests when the model runner supports their execution mode.
 
 Text serving defaults match llama.cpp for context and generation length:
@@ -114,7 +114,7 @@ Use `--think off` or request `"reasoning_effort": "none"` to disable thinking.
 Qwen4-35B always thinks: both, and a zero reasoning budget, run it at `low`.
 DeepSeek maps `minimal`/`low` to `low`, `medium`/`high`/`xhigh` to `high`,
 and `max` to `max`.
-The [functional suite](../tests/functional/README.md) with
+The [functional suite](../../tests/functional/README.md) with
 `--suite sampling-defaults --sampling-preset qwen38` (or
 `deepseek4`) compares omitted and explicit settings, including C2 replay.
 
@@ -127,7 +127,7 @@ Sources: [Qwen27B](https://huggingface.co/Qwen/Qwen3.8-27B#best-practices),
 DeepSeek's 0.95 top-p is its agentic recommendation; neutral penalties and
 disabled unspecified filters are MBufo defaults. Agent harnesses should
 normally omit sampling fields entirely and let these presets apply; see
-[Configuring Agent Clients](AGENT_CLIENTS.md) for client recipes
+[Configuring Agent Clients](../AGENT_CLIENTS.md) for client recipes
 (OpenCode, DSH, generic OpenAI-compatible agents), thinking controls,
 and loop-safe history guidance.
 
@@ -173,7 +173,7 @@ probabilistic proposals with exact p/q acceptance and residual correction.
 That route preserves the target distribution with its own seeded trace.
 Request decoding leaves EOS and later speculative tokens out of the reusable
 checkpoint. Fixed-length benchmarks may continue through EOS.
-See the [DS4 benchmark and quality contract](models/deepseek-v4-flash/BENCHMARKS.md).
+See the [DS4 benchmark and quality contract](../models/deepseek-v4-flash/BENCHMARKS.md).
 
 Qwen3.8-Flash-Next uses the same scheduler, with independent recurrent, KV,
 indexer, sampling and MTP state per session. Prefix snapshots retain complete
@@ -181,7 +181,7 @@ state; `--cache-disk` adds restart-safe reuse. MTP draft length adapts within th
 configured ceiling. Sampled MTP proposals use p/q acceptance and residual
 correction; greedy verification follows target argmax. Draft and verification
 work can batch across ready requests. See the
-[Flash-Next benchmark and quality contract](models/qwen3.8-flash-next/BENCHMARKS.md).
+[Flash-Next benchmark and quality contract](../models/qwen3.8-flash-next/BENCHMARKS.md).
 The native context is read from the GGUF (Flash-Next 262144, Qwen4-35B-A3B
 1048576). `--context` above it requires `--enable-yarn`, which enables static
 YaRN with factor context / native; the server refuses to start without the
@@ -191,7 +191,7 @@ the
 [opt-in proposal](https://github.com/gufo-org/gufo/pull/350#issuecomment-6323982386),
 the
 [accuracy check](https://github.com/gufo-org/gufo/pull/350#issuecomment-6234093998)
-and [Qwen3.8 Flash-Next](models/qwen3.8-flash-next/README.md) for the memory
+and [Qwen3.8 Flash-Next](../models/qwen3.8-flash-next/README.md) for the memory
 cost.
 
 Each model chooses its prefill chunk. `--prefill-chunk` limits prompt work
@@ -247,7 +247,7 @@ ring KV, pending target features and draft controller state. Completed prefill
 steps can be retained after cancellation. MTP is unsupported on Qwen27B.
 
 Prompt reuse is enabled by default; how the cache finds, retains and
-evicts that state is described in [the KV cache](KV-CACHE.md).
+evicts that state is described in [the KV cache](../KV-CACHE.md).
 `cache_prompt: false` on
 `/v1/chat/completions`, `/v1/responses`, `/v1/completions` or `/completion`
 bypasses memory and disk lookup for that request; the result can still
@@ -461,7 +461,7 @@ Pass the supported GGUF or safetensors directory through `--model`, with the
 matching projector or speculative sidecar where needed. Loaders validate
 tensor inventory, dimensions, quantization and tokenizer metadata. Model
 artifacts supply weights and metadata; executable kernels and templates are
-compiled into MBufo. See [model cards](models/README.md) for concrete paths
+compiled into MBufo. See [model cards](../models/README.md) for concrete paths
 and supported modes.
 
 ## Process and State Ownership
@@ -474,7 +474,7 @@ cache snapshots. HTTP handlers do not implement model kernels.
 ## Internal Request Model
 
 Text endpoints use `ChatRequest` and `SamplingConfig` at the
-[backend boundary](../src/cli/serve/text_generation_backend.hpp).
+[backend boundary](../../src/cli/serve/text_generation_backend.hpp).
 Chat messages retain roles, reasoning, tool calls and image content until the
 model's tokenizer and template turn them into model input. The scheduler owns
 request limits, cancellation, cache accounting and completion state.

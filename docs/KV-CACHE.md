@@ -31,7 +31,7 @@ and only when its tokens are an exact prefix of the new prompt.
 
 Qwen3.8-27B (AR and DFlash2) and Qwen3.8-Flash-Next serve through the
 component cache of the [cache redesign](cache-redesign/RFC.md). Its backing
-and disk options are described under [component-cache budgets](#component-cache-budgets).
+and disk options are described under [component-cache budgets](kv-cache/architecture.md#component-cache-budgets).
 Qwen27B retains target KV, convolution and recurrent state, image identity,
 sampled frontier and pending output tokens. DFlash2 adds private ring KV with
 its own injected frontier, pending target features and draft controller state.

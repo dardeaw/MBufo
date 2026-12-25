@@ -138,7 +138,7 @@ seed. Speed depends on acceptance and verification cost.
   model reads it, the raw generated text and the reply sent back, as JSON
   Lines. In practice: turn it on to see why a client received broken output,
   then delete the file, because it holds whole conversations. See
-  [content trace](SERVER.md#content-trace).
+  [content trace](server/operations.md#content-trace).
 
 **Hardware**
 
@@ -211,7 +211,7 @@ These apply to every modality, before or after the subcommand:
   message bodies and the API key are never logged at any level; only the
   separate, opt-in `trace` file records content. Debug admission lines do name
   the client by the peer IP address of its connection. See
-  [server logs](SERVER.md#troubleshooting-logs).
+  [server logs](server/operations.md#troubleshooting-logs).
 
 ## Commands
 

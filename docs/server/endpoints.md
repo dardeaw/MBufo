@@ -31,7 +31,7 @@
 | `DELETE` | `/v1/videos/{id}` | MiniMax H3 video serving is configured |
 
 Use `mbufo serve image --model SNAPSHOT_DIR` for
-[Qwen-Image-2.1](models/qwen-image-2.1/README.md). Generation accepts JSON;
+[Qwen-Image-2.1](../models/qwen-image-2.1/README.md). Generation accepts JSON;
 editing accepts multipart PNG/JPEG references. Both return base64 PNG data
 and work through llama-swap's image routes.
 
@@ -119,7 +119,7 @@ PCM. `speed` supports `1.0` only; input is capped at 16384 UTF-8 bytes and
 `max_new_tokens` at 8192 (default 3000). Output is 24 kHz mono 16-bit PCM.
 
 `GET /v1/audio/speech/stream` upgrades to the vLLM-Omni incremental-text
-WebSocket protocol. [TTS streaming examples](models/qwen3-tts/README.md#sampling-and-streaming)
+WebSocket protocol. [TTS streaming examples](../models/qwen3-tts/README.md#sampling-and-streaming)
 cover per-session configuration, audio events and optional sentence/clause
 segmentation. Output streaming does not change model prompt construction.
 HTTP/1.1 streams use chunked transfer encoding; failed generation omits the
@@ -141,7 +141,7 @@ OpenAI transcript delta/done events. Long uploads are split within model
 capacity; `max_tokens` applies per chunk. Timestamp requests are rejected.
 
 `GET /v1/realtime?intent=transcription` upgrades to OpenAI's manual-commit
-transcription WebSocket interface. [ASR streaming examples](models/qwen3-asr/README.md#streaming)
+transcription WebSocket interface. [ASR streaming examples](../models/qwen3-asr/README.md#streaming)
 describe PCM format, append/commit/clear, event IDs and limits. WebSockets use
 the same bearer authentication and connection limits as HTTP. Messages are
 bounded to 4 MiB, queued input to 8 MiB/128 messages, and unconsumed output to
@@ -151,7 +151,7 @@ no per-server streaming flag or extra model is required.
 The MiniMax H3 subset follows the asynchronous OpenAI-style video resource
 shape and is versioned independently as `mbufo.video-api.v1`. Its supported
 fields, frozen presets, queue behavior, and deliberate conditioning
-omissions are documented in the [H3 upstream contract](models/minimax-h3/QUALITY.md).
+omissions are documented in the [H3 upstream contract](../models/minimax-h3/QUALITY.md).
 Create requests accept both `application/json` and OpenAI-client-compatible
 `multipart/form-data`; duplicate form fields, malformed boundaries, unsupported
 media types, and reference-image parts fail explicitly.
