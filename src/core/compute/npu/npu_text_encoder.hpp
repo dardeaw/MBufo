@@ -18,37 +18,20 @@
 #include <vector>
 
 #include "src/core/compute/npu/npu_op_graph.hpp"
-#include "src/core/compute/npu/npu_scheduler.hpp"
+#include "src/core/compute/npu/npu_text_batch.hpp"
 
 namespace mbufo::core::npu {
 
-class NpuTextEncoder {
+class NpuTextEncoder : public NpuTextBatchModel {
 public:
-  using Ids = std::vector<std::uint32_t>;
-
-  virtual ~NpuTextEncoder() = default;
-  NpuTextEncoder(const NpuTextEncoder&) = delete;
-  NpuTextEncoder& operator=(const NpuTextEncoder&) = delete;
 
   /// Longest text the model accepts.
   [[nodiscard]] virtual std::size_t MaxTokens() const noexcept = 0;
 
-  /// ForwardBatch through the scheduler, together with other waiting requests
-  /// for this model. The way to serve; `ms` is this request's share of the
-  /// batch. Not from the scheduler's own thread.
-  [[nodiscard]] bool Submit(NpuScheduler& scheduler, NpuWorkLane lane,
-                            std::span<const Ids> texts,
-                            std::vector<std::vector<float>>* rows, double* ms,
-                            std::string* error, std::size_t keep = 0);
-
-  /// One output row (pooled vector or logits) per text, in input order. All or
-  /// nothing: false carries a reason in `error`. `keep` tokens at the start of
-  /// every text are worth remembering for the next call, for example a prompt
-  /// template; causal models only.
   [[nodiscard]] bool ForwardBatch(std::span<const Ids> texts,
                                   std::vector<std::vector<float>>* rows,
                                   double* ms, std::string* error,
-                                  std::size_t keep = 0);
+                                  std::size_t keep = 0) final;
   /// A batch of one.
   [[nodiscard]] bool Forward(std::span<const std::uint32_t> ids,
                              std::vector<float>* row, double* ms,
@@ -88,7 +71,6 @@ protected:
   graph::WeightStore store_;
 
 private:
-  class Job;
   [[nodiscard]] bool KeepFasterRoute(std::string* error);
 
   graph::GraphExecutor npu_, host_;

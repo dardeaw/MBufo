@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/cli/serve/runners/runner_common.hpp"
 #include "src/core/compute/npu/npu_d3.hpp"
 #include "src/models/qwen3_asr/bpe.hpp"
 
@@ -104,7 +105,6 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
   }
   json::Value answers = json::Value::object();
   std::size_t prompt_tokens = 0;
-  std::lock_guard<std::mutex> lk(mu_);
   struct Pending {
     std::string qid, type;
     std::vector<std::string> keys;
@@ -181,20 +181,21 @@ bool D3Service::Decide(const json::Value& body, json::Value* out, std::string* m
     pend.push_back({qid, type, keys, texts, type == "score"});
     seqs.emplace_back(ids.begin(), ids.end());
   }
-  // ONE batched NPU pass for every question of the request.
-  std::vector<float> hidden;
-  if (!impl_->model.ForwardBatch(seqs, &hidden)) {
-    *message = "NPU forward failed";
+  // One NPU batch for every question, together with other waiting requests.
+  std::vector<std::vector<float>> hidden;
+  std::string err;
+  if (!impl_->model.Submit(GlobalNpuScheduler(),
+                           mbufo::core::npu::NpuWorkLane::kDecide, seqs,
+                           &hidden, nullptr, &err)) {
+    *message = "NPU forward failed: " + err;
     return false;
   }
-  std::size_t row_end = 0;
   for (std::size_t qi = 0; qi < pend.size(); ++qi) {
     const std::string& qid = pend[qi].qid;
     const std::string& type = pend[qi].type;
     const std::vector<std::string>& keys = pend[qi].keys;
-    row_end += seqs[qi].size();
     std::vector<float> logits, probs;
-    impl_->model.Readout(&hidden[(row_end - 1) * impl_->model.hidden_size()], &logits, &probs);
+    impl_->model.Readout(hidden[qi].data(), &logits, &probs);
     // softmax restricted to the first n codes
     const std::size_t n = keys.size();
     float mx = -1e30F;

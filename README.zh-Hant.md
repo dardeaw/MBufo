@@ -170,7 +170,7 @@ MBufo 在多路負載下展現出最優異的線性擴展能力（總吞吐平�
 
 ### NPU 批次
 
-NPU 每次派工都有固定成本，因此同時等待的 embedding 與 reranker 請求會合成一批執行：大矩陣交給 NPU，注意力留在 CPU。NPU 閒置時，單一請求會立刻開始，不會等人湊批。
+NPU 每次派工都有固定成本，因此同時等待的 embedding、reranker 與決策請求會合成一批執行：大矩陣交給 NPU，注意力留在 CPU。NPU 閒置時，單一請求會立刻開始，不會等人湊批。
 
 | 16 個客戶端（gfx1152 Krackan，每秒請求數） | 逐一執行 | 合批 |
 |---|---:|---:|
@@ -179,6 +179,7 @@ NPU 每次派工都有固定成本，因此同時等待的 embedding 與 reranke
 | EmbeddingGemma 2 | 29.8 | **57.8** |
 | Qwen3-Reranker 0.6B | 11.5 | **19.7** |
 | bge-reranker-v2-m3 | 16.9 | **35.2** |
+| D3-Decide lite | 5.8 | **17.1** |
 
 Reranker 每個請求評 3 篇文件。
 

@@ -155,7 +155,7 @@ To prevent long prefills from degrading the responsiveness of short requests, MB
 
 ### NPU Batching
 
-Every dispatch to the NPU has a fixed cost, so embedding and reranking requests that wait at the same time run as one batch. Large matrices go to the NPU while attention stays on the CPU. An idle NPU starts a lone request immediately, without waiting for company.
+Every dispatch to the NPU has a fixed cost, so embedding, reranking and decision requests that wait at the same time run as one batch. Large matrices go to the NPU while attention stays on the CPU. An idle NPU starts a lone request immediately, without waiting for company.
 
 | 16 clients (gfx1152 Krackan, requests/s) | One at a time | Batched |
 |---|---:|---:|
@@ -164,6 +164,7 @@ Every dispatch to the NPU has a fixed cost, so embedding and reranking requests 
 | EmbeddingGemma 2 | 29.8 | **57.8** |
 | Qwen3-Reranker 0.6B | 11.5 | **19.7** |
 | bge-reranker-v2-m3 | 16.9 | **35.2** |
+| D3-Decide lite | 5.8 | **17.1** |
 
 Rerankers score three documents per request.
 
