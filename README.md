@@ -29,7 +29,7 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 - **Multi-model MCP Server**: expose chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-gen models from one endpoint ([Setup & MCP](docs/SETUP_AND_MCP.md)).
 - **Cross-chip & dual-OS**: native Linux and Windows (`mbufo-tray`) support across Strix Halo, Gorgon Halo, Strix Point, and Kraken Point / Krackan with NPU + CPU heterogeneous execution ([Benchmarks](docs/BENCHMARKS.md)).
 
-**Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#4-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
+**Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#5-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
 
 ---
 
@@ -213,7 +213,9 @@ Byte counts are for Flash-Next at 256K context; other architectures differ (e.g.
 ### Weight & Attention Compute
 
 Quantized weights (ROCmFP4 / ROCmFP4-FAST, MXFP4, Q4_K, W8A8) run through WMMA matrix cores with fused MoE / QKV / projection kernels, so prefill uses matrix hardware instead of scalar fallback. Attention uses a fused split-K decode reader and a direct int8 prefill reader over the blocked KV cache.
-### Performance vs llama.cpp (gfx1151)
+## 4. Performance vs Other Engines
+
+### GPU Performance vs llama.cpp (gfx1151)
 
 Same weights, ~2K-token prefill/decode on one Strix Halo node (MBufo Q8 KV vs llama.cpp F16 KV); positive delta = MBufo faster. DFlash2 rows use each engine's defaults.
 
@@ -246,9 +248,24 @@ Embedding and reranking (one request through the HTTP server, lengths in tokens)
 | **Qwen3-Reranker-0.6B** (Q8_0), 64 documents | 41.1 / 28.1 docs/s | **+46%** |
 
 <sub>Notes: All llama.cpp numbers use that build's best batch size (DeepSeek V4 at its default 512). Correctness is verified, not assumed: outputs are greedy-identical where compared, EmbeddingGemma 2 vectors match an independent PyTorch run (cosine 1.000000), and Qwen3-Reranker scores are unchanged by the shared-prefix prefill (8/8 relevant docs ranked first vs 0/8 for llama.cpp `/rerank` on the same set). Models llama.cpp cannot load (Inkling-2-Mini, EmbeddingGemma 2) are reported MBufo-only. Full ladders and methods are in [Benchmarks](docs/BENCHMARKS.md).</sub>
+
+### NPU Performance vs FLM v1.0.16
+
+Same Strix Halo machine, both servers at their defaults over HTTP. Values show MBufo vs FLM v1.0.16; higher multiplier = MBufo faster.
+
+| Model | Metric | MBufo / FLM v1.0.16 | vs FLM |
+| --- | --- | ---: | ---: |
+| **Qwen3.5-4B** | First token / Output / 4 clients | 0.86 s / 23.1 tok/s / 39.5 tok/s vs 1.26 s / 17.2 tok/s / 15.3 tok/s | **1.5× / 1.34× / 2.6×** |
+| **Qwen3.5-2B** | First token / Output / 4 clients | 0.51 s / 51.3 tok/s / 72 tok/s vs 1.06 s / 28.0 tok/s / 23 tok/s | **2.1× / 1.8× / 3.1×** |
+| **Whisper-V3-Turbo** | First request / Warm | 1,117 ms / 1,114–1,123 ms vs 2,294 ms / 1,169 ms | **2.05× / 1.04×** |
+| **D3-Decide** (`d3-lite`) | 1 decision / 16 clients | 66–74 ms / 26 req/s vs 102 ms / 10 req/s | **1.4–1.5× / 2.6×** |
+| **EmbeddingGemma 2** | 1 text / 10 texts / 16 clients | 21 ms / 161 ms / 69–75 req/s vs 168 ms / 1,729 ms / 6 req/s | **8× / 10.7× / 12×** |
+
+<sub>With 16 clients FLM refused 24 of 64 D3-Decide requests. Full NPU table (including models FLM does not support) is in [Benchmarks](docs/BENCHMARKS.md).</sub>
+
 ---
 
-## 4. Setup, /admin & MCP Guides
+## 5. Setup, /admin & MCP Guides
 
 Detailed model specifications, `/admin` workflows, MCP Server setup, and Agent client configuration live in dedicated guides (English, 繁體中文, and 简体中文):
 
