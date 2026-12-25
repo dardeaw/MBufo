@@ -400,9 +400,8 @@ static int moe_vector_projection(int weight_type, const void* W,
             n_experts);
     return -1;
   }
-  const int max_gated_rows = type == GGML_TYPE_Q4_K
-                                 ? MMVQ_MAX_ROUTED_BATCH
-                                 : MMVQ_MAX_BATCH_SIZE;
+  const int max_gated_rows =
+      mmvq_moe_joins_batch(type) ? MMVQ_MAX_ROUTED_BATCH : MMVQ_MAX_BATCH_SIZE;
   if (gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
                 (type != GGML_TYPE_Q4_0 && type != GGML_TYPE_Q4_K &&
                  type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q8_0 &&
@@ -791,10 +790,9 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
                                            const void* X_q8, float* out_f32,
                                            int M, int N, int K,
                                            hipStream_t stream) {
-  const bool wide_matrix = K == 2560 && M >= 8192 && N <= 48;
+  const bool wide_matrix = (K == 2560 || K == 2048) && M >= 8192 && N <= 48;
   const bool grouped_matrix =
-      N > 48 && N % 32 == 0 &&
-      ((K == 2560 && M >= 1024) || (K == 320 && M == 10240));
+      N > 48 && N % 32 == 0 && mmvq_q8_matrix_shape(K, M);
   if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || K <= 0 || K % 32 != 0 ||
       (N > 32 && !wide_matrix && !grouped_matrix &&
        (M != 320 || K != 10240 || N % 8 != 0)) ||

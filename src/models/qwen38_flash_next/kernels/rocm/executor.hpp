@@ -304,7 +304,7 @@ public:
     }
   };
   static constexpr std::uint32_t kDflashPrefillRows = 2048;
-  static constexpr std::uint32_t kDflashWideRows = 64;
+  static constexpr std::uint32_t kDflashWideRows = 1024;
   [[nodiscard]] bool dflash2() const noexcept {
     return options_.dflash2_layers[0] != 0;
   }

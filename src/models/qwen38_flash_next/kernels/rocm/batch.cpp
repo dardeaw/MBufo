@@ -812,13 +812,17 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
     return project(0, full) && (full == rows || project(full, rows - full));
   }
   // Three matrix tiles help 33–48 rows; four tiles cost more than two
-  // 32-row launches. Small outputs with long K sweeps stay at eight.
+  // 32-row launches. The 8192-wide mixer projection reads its rows once for
+  // up to 32 inputs too; other small outputs with long K sweeps stay at eight.
+  const bool hidden = w.cols == 2560 || w.cols == 2048;
+  const bool matrix = ((hidden || w.cols == 4096) && w.rows >= 1024) ||
+                      (w.cols == 320 && w.rows == 10240) ||
+                      (w.cols == 256 && w.rows == 8192);
   const auto chunk =
-      ((w.cols == 2560 && w.rows >= 1024) || (w.cols == 320 && w.rows == 10240))
-          ? (w.cols == 2560 && w.rows >= 8192 && rows > 32 && rows <= 48 ? 48U
-                                                                         : 32U)
-          : kDecodeRows;
-  if (chunk == 32 && rows >= 64) {
+      matrix ? (hidden && w.rows >= 8192 && rows > 32 && rows <= 48 ? 48U : 32U)
+      : w.cols == 8192 ? 32U
+                       : kDecodeRows;
+  if (matrix && chunk == 32 && rows >= 64) {
     const auto full = rows / 32 * 32;
     return project(0, full) && (full == rows || project(full, rows - full));
   }
@@ -934,10 +938,14 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return true;
   }
   // Small batches keep the single-decode-matched kernels bit-exactly:
-  // Q4_K vector fast path (vec cap 64, used to 32) and the tiled MoeExperts
-  // loop. Above 32 rows Q4_K batches use 64-row vec tiles (exact).
-  if (rows <= 32 && l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
-      l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
+  // joint vector fast path (vec cap 64, used to 32) and the tiled MoeExperts
+  // loop. Above 32 rows they use 64-row vec tiles (exact).
+  const auto expert_type = l.ffn_gate_exps.type;
+  const bool joint_experts = l.ffn_up_exps.type == expert_type &&
+                             (expert_type == core::GgmlType::kQ4_K ||
+                              expert_type == core::GgmlType::kQ5_K ||
+                              expert_type == core::GgmlType::kQ8_0);
+  if (rows <= 32 && joint_experts) {
     // Share expert weights across request boundaries while retaining the
     // scalar Q8 activation quantization and dot-product reduction.
     if (qfn_mmq_moe_gated_vec(static_cast<int>(l.ffn_gate_exps.type),
@@ -956,9 +964,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
         stream_);
     return true;
   }
-  if (rows > 32 && l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
-      l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
-    // Big Q4_K batches: 64-row tiles through the proven vec fast path
+  if (rows > 32 && joint_experts) {
+    // Big batches: 64-row tiles through the proven vec fast path
     // (MMVQ cap). Per-row independent, so tiling is exact; the WMMA route
     // stays out until its batch numerics are characterized.
     for (std::uint32_t r = 0; r < rows; r += 64) {

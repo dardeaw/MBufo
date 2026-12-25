@@ -54,18 +54,17 @@ struct Dflash2PolicyTable {
   std::array<double, 14> greedy_prior;
   std::array<double, 14> sampled_prior;
   bool long_run_rate = false;
+  /// Batches past eight rows: a step, then their own per-row slope (0: the
+  /// batch slope holds at any width).
+  double wide_step = 0;
+  double wide_slope = 0;
 };
 
 inline const Dflash2PolicyTable& Dflash2PolicyForConfig(const Config& c) noexcept {
-  static constexpr double kFromFlashNext = 17.52 / 31.6;
   static constexpr Dflash2PolicyTable kQwen4Policy{
       .one = {0.0, 17.52, 20.46, 23.37, 26.10, 28.74, 31.19, 34.11, 37.99},
-      .base = {0.0, 31.6 * kFromFlashNext, 46.8 * kFromFlashNext,
-               53.4 * kFromFlashNext, 65.0 * kFromFlashNext,
-               76.7 * kFromFlashNext, 85.6 * kFromFlashNext,
-               94.5 * kFromFlashNext, 95.5 * kFromFlashNext},
-      .slope = {4.8 * kFromFlashNext, 4.5 * kFromFlashNext,
-                4.15 * kFromFlashNext},
+      .base = {0.0, 17.52, 24.6, 27.5, 30.5, 33.7, 36.9, 40.2, 43.4},
+      .slope = {2.55, 2.55, 2.55},
       .draft = 1.80,
       .draft_per_session = 0.49,
       .greedy_prior = {0.05, 0.08, 0.08, 0.21, 0.26, 0.35, 0.46, 0.55, 0.66,
@@ -73,6 +72,8 @@ inline const Dflash2PolicyTable& Dflash2PolicyForConfig(const Config& c) noexcep
       .sampled_prior = {0.03, 0.03, 0.03, 0.08, 0.18, 0.27, 0.30, 0.34, 0.34,
                         0.34, 0.45, 0.55, 0.65, 0.79},
       .long_run_rate = true,
+      .wide_step = 2.0,
+      .wide_slope = 3.05,
   };
   static constexpr Dflash2PolicyTable kFlashNextPolicy{
       .one = {0.0, 31.6, 37.0, 41.7, 45.9, 50.0, 53.5, 58.3, 63.0},
@@ -153,7 +154,10 @@ public:
     } else {
       // sessions x one row, then the per-row slope of a batch
       const double slope = t_->slope[sessions <= 3 ? 0 : sessions == 4 ? 1 : 2];
-      ms = t_->base[sessions] + slope * (rows - sessions);
+      const int narrow = t_->wide_slope > 0 ? std::min(rows, 8) : rows;
+      ms = t_->base[sessions] + slope * (narrow - sessions);
+      if (rows > narrow)
+        ms += t_->wide_step + t_->wide_slope * (rows - narrow);
     }
     const double k = std::min<double>(context, 262144) / 4096.0;
     ms += k * (0.1 * sessions + 0.02 * (rows - sessions));

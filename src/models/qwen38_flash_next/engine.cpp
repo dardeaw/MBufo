@@ -1248,36 +1248,8 @@ void Session::D2Append(PendingDecode& pending, const Dflash2::Request& rq,
   pending.speculative = pending.chain.size() > 1;
 }
 
-/// Verify rows a DFlash2 cycle may spend per session. DFlash2 drafts from the
-/// hidden features of the verify pass, and those are only faithful for one
-/// session on the C1-exact routes: verified with other sessions (one packed
-/// group, or split into groups) its acceptance falls with the occupancy (code,
-/// six drafts: 47 % at C1, 32 % at C2, 17 % at C4), while every extra row also
-/// restreams the experts. Measured on Qwen4-35B-A3B Q4_K_M, a cohort of two or
-/// more sessions never beat plain decoding by more than 5 % and lost up to
-/// 30 % (C4 prose 94 against 128 tok/s), so a cohort decodes plainly and
-/// skips the drafter: C2..C8 then match plain decoding (C8 prose 163).
-/// MBUFO_D2_ROW_BUDGET=N shares N rows per cohort instead (0 = no limit).
-std::uint32_t Dflash2RowBudget(std::size_t occupancy) {
-  static const long total = [] {
-    const char* e = std::getenv("MBUFO_D2_ROW_BUDGET");
-    return e != nullptr && e[0] != '\0' ? std::strtol(e, nullptr, 10) : -1L;
-  }();
-  if (occupancy <= 1 || total == 0)
-    return 64;
-  if (total < 0)
-    return 1;
-  return std::max<std::uint32_t>(
-      1, static_cast<std::uint32_t>(total) /
-             static_cast<std::uint32_t>(occupancy));
-}
-
 void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
                              std::vector<PendingDecode>& pending) {
-  const std::uint32_t row_budget = Dflash2RowBudget(requests.size());
-  for (auto& p : pending)
-    if (p.d2)
-      p.width = std::min<std::size_t>(p.width, row_budget);
   std::array<Dflash2::Request, Dflash2::kMaxSessions> rq{};
   std::array<std::size_t, Dflash2::kMaxSessions> who{};
   int n = 0;
@@ -1366,8 +1338,6 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
   if (Dflash2ForcedWidth() >= 0)
     for (int g = 0; g < n; ++g)
       widths[g] = std::min(Dflash2ForcedWidth(), static_cast<int>(rq[g].n));
-  for (int g = 0; g < n; ++g)
-    widths[g] = std::min(widths[g], static_cast<int>(row_budget) - 1);
   for (int g = 0; g < n; ++g)
     requests[who[g]].session->D2Append(pending[who[g]], rq[g], widths[g],
                                        requests[who[g]].stop_at_eos);
@@ -1622,6 +1592,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
     stats_.cycles += 1;
     stats_.widths[0] += 1;
     draft_length_.ObserveArToken();
+    D2Commit(false, base, 1, pending.batch_offset);
     hidden_base_ = base;
     tokens_.push_back(anchor);
     sampler.Accept(static_cast<sampling::TokenId>(anchor));
@@ -2286,18 +2257,6 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
     return v > 0 ? static_cast<std::uint32_t>(v) : 64U;
   }();
-  // DFlash2 drafts from the verify pass's hidden features, which are only
-  // faithful on the C1-exact (<= 8 rows) GEMM routes: with wider groups its
-  // acceptance falls with the occupancy (code, six drafts: 47 % at C1, 32 % at
-  // C2, 17 % at C4; 41 % at C2 and 45 % at C4 with groups of at most 8 rows).
-  // MTP does not mind, so only DFlash2 cohorts default to the exact grouping.
-  static const bool cap_from_env = std::getenv("MBUFO_VERIFY_BATCH_ROWS");
-  const std::uint32_t verify_cap =
-      !cap_from_env && std::ranges::any_of(pending, [](const auto& p) {
-        return p.d2 && !p.chain.empty();
-      })
-          ? 8U
-          : kVerifyBatchMaxRows;
   std::vector<std::pair<std::size_t, std::size_t>> groups;
   if (with_chunk) {
     // One pass: every verify chain plus the chunk, which rides last so the
@@ -2312,7 +2271,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       for (std::size_t i = 0; i < items.size(); ++i) {
         const auto n = static_cast<std::uint32_t>(
             items[i].batch.tokens.size());
-        if (i > begin && rows + n > verify_cap) {
+        if (i > begin && rows + n > kVerifyBatchMaxRows) {
           groups.emplace_back(begin, i);
           begin = i;
           rows = 0;
@@ -2350,10 +2309,11 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     }
     std::uint32_t offset = 0;
     for (std::size_t i = begin; i < end; ++i) {
-      const auto& p = pending[items[i].request];
+      auto& p = pending[items[i].request];
       const auto& r = requests[items[i].request];
       auto& session = *r.session;
       const auto row_offset = offset;
+      p.batch_offset = row_offset;
       offset += static_cast<std::uint32_t>(p.chain.size());
       launched[items[i].request] = true;
       if (!r.outcome->error.empty())
@@ -2390,6 +2350,8 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         } else if (exec.SelectBatchLogits(logit_row, 1,
                                           chunk_session->logits_.data(),
                                           &chunk_outcome->error)) {
+          chunk_session->D2Commit(false, chunk_session->tokens_.size(),
+                                  static_cast<std::uint32_t>(n), offset);
           chunk_session->hidden_base_ = static_cast<std::uint32_t>(
               chunk_session->tokens_.size() + n -
               std::min<std::size_t>(n, exec.max_speculative()));

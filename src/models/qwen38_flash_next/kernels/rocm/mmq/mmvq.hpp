@@ -16,6 +16,19 @@ struct MoeBatchGroup {
   uint32_t slots[MMVQ_MAX_BATCH_SIZE];
 };
 
+// Q8_0 projections whose integer matrix kernel reads each weight once for up
+// to 48 inputs: the hidden-width and hyper-connection matrices.
+constexpr bool mmvq_q8_matrix_shape(int k, int rows) {
+  return ((k == 2560 || k == 2048 || k == 4096) && rows >= 1024) ||
+         (k == 320 && rows == 10240) || (k == 256 && rows == 8192);
+}
+
+// Formats whose gated expert projection joins more than eight inputs.
+constexpr bool mmvq_moe_joins_batch(ggml_type type) {
+  return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+         type == GGML_TYPE_Q8_0;
+}
+
 // Tuned routed-vector batch limits for gfx1151.
 constexpr __host__ __device__ int mmvq_moe_max_batch(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? 4 : 8;
@@ -49,7 +62,7 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                            hipStream_t stream);
 
 void mul_mat_vec_moe_batch_wave64(const void* gate, const void* up,
-                                 const block_q8_1* input, const int32_t* groups,
-                                 float* output, int k, int rows,
-                                 int experts_used, int input_stride,
-                                 hipStream_t stream);
+                                  ggml_type type, const block_q8_1* input,
+                                  const int32_t* groups, float* output, int k,
+                                  int rows, int experts_used, int input_stride,
+                                  hipStream_t stream);
