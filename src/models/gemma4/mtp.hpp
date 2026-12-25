@@ -1,8 +1,10 @@
 #ifndef MBUFO_MODELS_GEMMA4_MTP_HPP_
 #define MBUFO_MODELS_GEMMA4_MTP_HPP_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "src/core/gguf_reader.hpp"
@@ -32,21 +34,42 @@ public:
   [[nodiscard]] int SwaLayer() const noexcept;
   [[nodiscard]] int FullLayer() const noexcept;
 
-  [[nodiscard]] bool SetTargetNorm(const float* raw_hidden, const float* norm_w,
-                                   float eps);
-  [[nodiscard]] const float* TargetNorm() const;
+  /// Sessions one StepBatch drafts for.
+  static constexpr std::size_t kMaxLanes = 8;
 
-  /// Asynchronous GPU draft step on stream 0. Writes post_projection(`d_norm`)
-  /// to `feedback_hidden` and greedy argmax token ID to device `d_out_token`.
-  bool Step(const float* tgt_emb, const float* tgt_hidden, const void* swa_k,
-            const void* swa_v, std::uint32_t swa_stride,
-            std::uint32_t swa_kv_heads, const void* full_k, const void* full_v,
-            std::uint32_t full_stride, std::uint32_t full_kv_heads,
-            std::uint32_t kv_len, std::uint32_t rope_pos,
-            std::uint32_t sliding_window, float rope_theta_swa,
-            float rope_theta_full, const float* rope_freqs_full,
-            float* feedback_hidden, std::int32_t* d_out_token,
-            std::string* error_msg);
+  /// What the drafted-for sessions share: the target's token table and the
+  /// geometry of the two KV caches the head attends.
+  struct Target {
+    const void* embed{nullptr};
+    core::GgmlType embed_type{};
+    float embed_scale{1.0F};
+    std::uint32_t swa_stride{0};
+    std::uint32_t swa_kv_heads{0};
+    std::uint32_t full_stride{0};
+    std::uint32_t full_kv_heads{0};
+    std::uint32_t sliding_window{0};
+    float rope_theta_swa{0.0F};
+    float rope_theta_full{0.0F};
+    const float* rope_freqs_full{nullptr};
+  };
+
+  /// One session's draft chain. `token` and `hidden` are the step's input and
+  /// become the next step's: the drafted token and its feedback hidden.
+  struct Lane {
+    std::int32_t token{0};
+    const float* hidden{nullptr};
+    const void* swa_k{nullptr};
+    const void* swa_v{nullptr};
+    const void* full_k{nullptr};
+    const void* full_v{nullptr};
+    std::uint32_t position{0};  ///< KV rows, and the query's position
+    float probability{0.0F};    ///< the head's own, of the drafted token
+  };
+
+  /// Drafts one token for each lane, reading the head's weights once.
+  [[nodiscard]] bool StepBatch(const Target& target,
+                               std::span<Lane* const> lanes,
+                               std::string* error_msg);
 
 private:
   MtpDrafter();

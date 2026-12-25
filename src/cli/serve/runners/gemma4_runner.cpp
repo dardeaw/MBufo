@@ -499,7 +499,10 @@ public:
   ~Gemma4TextRunnerState() { ClearImages(); }
 
   void SetCancellationCheck(const CancellationCheck&) override {}
+  std::optional<TextDecodeSelection> pending;  ///< selected, not yet run
+
   void Invalidate() noexcept override {
+    pending.reset();
     position_ = 0;
     if (session_) session_->Invalidate();
   }
@@ -602,11 +605,98 @@ public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): serial DecodeBatch/AdvanceBatch;
-  // native merged plain-advance + prefill chunk (one layer pass carries the
-  // decode lanes and the chunk); MTP multi-token decode refuses the merge.
-  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
-  MBUFO_RUNNER_SERIAL_ADVANCE_BATCH();
+  // Batch contract (see TextModelRunner): native DecodeBatch with MTP and
+  // native AdvanceBatch; native merged plain-advance + prefill chunk (one
+  // layer pass carries the decode lanes and the chunk); MTP multi-token decode
+  // refuses the merge.
+  // Every session's token and drafts run in one pass over the weights.
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const override {
+    if (!use_mtp())
+      return SerialDecodeBatch(decodes);
+    std::vector<TextDecodeStep> steps(decodes.size());
+    std::vector<sampling::SamplerState> working;
+    working.reserve(decodes.size());
+    std::vector<std::size_t> ready;
+    std::vector<Gemma4Session::JointLane> lanes;
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      working.emplace_back(decodes[i].sampler.get());
+      try {
+        auto lane = Anchor(RequireGemma4State(decodes[i].state.get()),
+                           decodes[i].max_tokens, working[i], steps[i]);
+        if (!lane)
+          continue;
+        ready.push_back(i);
+        lanes.push_back(std::move(*lane));
+      } catch (...) {
+        steps[i].failure = std::current_exception();
+      }
+    }
+    for (std::size_t first = 0; first < lanes.size();) {
+      // Leaves every session room for a draft.
+      const std::size_t width = std::min<std::size_t>(
+          lanes[first].session->JointRows() / 2, lanes.size() - first);
+      const auto group = std::span(lanes).subspan(first, width);
+      const auto ids = std::span(ready).subspan(first, width);
+      try {
+        std::string error;
+        if (!Gemma4Session::DraftBatch(group, &error) ||
+            !Gemma4Session::VerifyBatch(group, &error))
+          throw std::runtime_error("Gemma4 decode failed: " + error);
+        for (std::size_t k = 0; k < width; ++k)
+          Settle(group, k, RequireGemma4State(decodes[ids[k]].state.get()),
+                 working[ids[k]], steps[ids[k]]);
+        if (!Gemma4Session::CommitBatch(group))
+          throw std::runtime_error("Gemma4 decode commit failed");
+      } catch (...) {
+        for (const std::size_t i : ids) {
+          decodes[i].state.get().Invalidate();
+          steps[i].failure = std::current_exception();
+        }
+      }
+      first += width;
+    }
+    for (std::size_t i = 0; i < decodes.size(); ++i)
+      decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
+    return steps;
+  }
+
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    std::size_t first = 0;
+    while (advances.size() - first > 1) {
+      std::vector<Gemma4Session::JointLane> lanes;
+      const std::size_t width = std::min<std::size_t>(
+          RequireGemma4State(advances[first].state.get()).session().JointRows(),
+          advances.size() - first);
+      const auto group = advances.subspan(first, width);
+      for (const auto& a : group)
+        lanes.push_back(
+            {.session = &RequireGemma4State(a.state.get()).session(),
+             .token = static_cast<std::int32_t>(a.token)});
+      std::string error;
+      if (Gemma4Session::VerifyBatch(lanes, &error) &&
+          Gemma4Session::CommitBatch(lanes)) {
+        for (const auto& a : group) {
+          auto& st = RequireGemma4State(a.state.get());
+          st.set_position(st.position() + 1);
+          st.thought_guard().Observe(
+              model_->TokenText(static_cast<std::int32_t>(a.token)));
+        }
+      } else {
+        const auto failure = std::make_exception_ptr(
+            std::runtime_error("Gemma4 decode failed: " + error));
+        for (const auto& a : group) {
+          a.state.get().Invalidate();
+          if (a.failure == nullptr)
+            std::rethrow_exception(failure);
+          *a.failure = failure;
+        }
+      }
+      first += width;
+    }
+    SerialAdvanceBatch(advances.subspan(first));
+  }
 
   // Merged plain-advance + prefill chunk. Output equals Prefill (Sync) of the
   // chunk followed by the serial Advance of every lane. Any engine refusal
@@ -684,7 +774,9 @@ public:
       : model_(std::move(model)),
         max_context_(max_context),
         mtp_model_path_(std::move(mtp_model_path)),
-        max_draft_tokens_(max_draft_tokens) {
+        // The serve default (5) means unspecified.
+        max_draft_tokens_(max_draft_tokens == 5 ? Gemma4Session::kMaxLaneDrafts
+                                                : max_draft_tokens) {
     if (const auto id = model_->tokenizer().FindSpecialToken("<|channel>"))
       channel_open_id_ = static_cast<std::int32_t>(*id);
     if (model_->HasVision()) {
@@ -735,8 +827,8 @@ public:
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = use_mtp(),
-                .batched_multi_token_decode = false,
-                .batched_multi_token_decode_max_width = 0,
+                .batched_multi_token_decode = use_mtp(),
+                .batched_multi_token_decode_max_width = use_mtp() ? 16U : 0U,
                 .prefix_reuse = true,
                 .mixed_prefill_decode = !use_mtp(),
             },
@@ -1024,6 +1116,7 @@ public:
     if (next_position > max_context_) {
       throw std::runtime_error("Gemma4 prompt exceeds the served context");
     }
+    gemma.pending.reset();
     gemma.ReapplyEmbedOverride();
     gemma.thought_guard().Reset();
     const auto prefix = Gemma4EngineTokens(prompt.first(next_position));
@@ -1042,6 +1135,11 @@ public:
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& gemma = RequireGemma4State(state);
+    if (gemma.pending) {
+      auto selection = std::move(*gemma.pending);
+      gemma.pending.reset();
+      return selection;
+    }
     if (gemma.position() >= max_context_)
       return {.stop = true, .piece = {}};
     const auto logits = gemma.session().Logits();
@@ -1059,26 +1157,7 @@ public:
                   hipMemcpyDeviceToHost) != hipSuccess) {
       throw std::runtime_error("Gemma4 logit download failed");
     }
-    if (gemma.thought_guard().WithholdOpener() && channel_open_id_ >= 0 &&
-        static_cast<std::size_t>(channel_open_id_) < host_logits.size())
-      host_logits[static_cast<std::size_t>(channel_open_id_)] =
-          -std::numeric_limits<float>::infinity();
-    const auto token = static_cast<std::int32_t>(sampler.Sample(host_logits));
-    auto logprobs = sampling::CollectLogprobs(host_logits, static_cast<sampling::TokenId>(token), sampler.config().logprobs);
-    if (gemma.stop_at_eos() && model_->IsStopToken(token)) {
-      return {
-          .stop = true,
-          .token = static_cast<TextRunnerToken>(token),
-          .piece = {},
-          .logprobs = std::move(logprobs),
-      };
-    }
-    return {
-        .stop = false,
-        .token = static_cast<TextRunnerToken>(token),
-        .piece = model_->TokenText(token),
-        .logprobs = std::move(logprobs),
-    };
+    return SelectRow(gemma, sampler, host_logits);
   }
 
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
@@ -1096,80 +1175,30 @@ public:
         model_->TokenText(static_cast<std::int32_t>(token)));
   }
 
-  // Serial speculative path: one engine SpeculativeRound per scheduler step.
-  // Served only for pure-greedy requests (temperature 0, no penalties,
-  // constraints, forced tokens or reasoning budgets — the sampler would
-  // otherwise disagree with the engine-side argmax verify). Anything else
-  // falls back to the single-token base path. The pool Accepts published
-  // selections into the sampler itself, so this override advances only the
-  // engine and the state position.
+  // Verification samples every row through the request's own sampler, so any
+  // request may draft.
+  [[nodiscard]] bool SupportsConstrainedSpeculative() const noexcept override {
+    return use_mtp();
+  }
+
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    if (!use_mtp() || sampler.ForcedToken().has_value() ||
-        !sampler.config().can_use_unmodified_argmax() ||
-        sampler.config().constraint != nullptr ||
-        sampler.NeedsConstraintMask() ||
-        RequireGemma4State(state).thought_guard().WithholdOpener()) {
+    if (!use_mtp())
       return DecodeSingleStep(state, sampler);
-    }
-    if (max_tokens == 0) {
-      throw std::invalid_argument(
-          "text runner decode step budget must be at least one token");
-    }
-    auto& gemma = RequireGemma4State(state);
-    if (gemma.position() >= max_context_) {
-      return {.stop = true};
-    }
-    // Block size never exceeds the scheduler budget (the first selection
-    // replays the already-published preview token).
-    const std::uint32_t n_draft = static_cast<std::uint32_t>(
-        std::min<std::size_t>(max_draft_tokens_, max_tokens - 1));
-    std::vector<std::int32_t> block;
-    std::string error;
-    gemma.session().SetRoundLogprobs(sampler.config().logprobs);
-    if (!gemma.session().SpeculativeRound(0, n_draft, &block, &error) ||
-        block.empty()) {
-      throw std::runtime_error("Gemma4 speculative decode failed: " + error);
-    }
-    TextDecodeStep step;
-    step.draft_rounds = 1;
-    step.draft_tokens = n_draft;
-    step.draft_accepted_tokens = block.size() - 1;
-    bool stop = false;
-    step.selections.reserve(block.size());
-    const auto& round_logprobs = gemma.session().LastRoundLogprobs();
-    std::size_t lp_index = 0;
-    for (const std::int32_t tok : block) {
-      auto logprobs = lp_index < round_logprobs.size()
-                            ? std::optional(round_logprobs[lp_index])
-                            : std::nullopt;
-      ++lp_index;
-      // A stop token ends the sequence without being published, matching the
-      // single-token path (the engine has still consumed it, so the state
-      // position advances past it below).
-      if (gemma.stop_at_eos() && model_->IsStopToken(tok)) {
-        step.terminal_logprobs = std::move(logprobs);
-        stop = true;
-        break;
-      }
-      step.selections.push_back(TextDecodeSelection{
-          .stop = false,
-          .token = static_cast<TextRunnerToken>(tok),
-          .piece = model_->TokenText(tok),
-          .logprobs = std::move(logprobs),
-      });
-      gemma.thought_guard().Observe(step.selections.back().piece);
-    }
-    gemma.set_position(gemma.position() +
-                       (stop ? step.selections.size() : block.size()));
-    step.stop = stop;
+    const TextRunnerDecode decode{state, max_tokens, sampler};
+    auto step = std::move(DecodeBatch({&decode, 1}).front());
+    if (step.failure)
+      std::rethrow_exception(step.failure);
     return step;
   }
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
-    return SelectNext(state, sampler);
+    auto selection = SelectNext(state, sampler);
+    if (!selection.stop)
+      RequireGemma4State(state).pending = selection;
+    return selection;
   }
 
   [[nodiscard]] std::size_t CheckpointPosition(
@@ -1230,6 +1259,7 @@ public:
       throw std::invalid_argument(
           "Gemma4 snapshot does not belong to this model");
     auto& restored = RequireGemma4State(state);
+    restored.pending.reset();
     std::string error;
     if (!restored.session().RestoreSnapshot(*typed->snapshot, &error)) {
       restored.set_position(0);
@@ -1240,6 +1270,103 @@ public:
   }
 
 private:
+  [[nodiscard]] TextDecodeSelection Selection(
+      const Gemma4TextRunnerState& gemma, std::int32_t token,
+      std::optional<sampling::TokenLogprobs> logprobs) const {
+    const bool stop = gemma.stop_at_eos() && model_->IsStopToken(token);
+    return {.stop = stop,
+            .token = static_cast<TextRunnerToken>(token),
+            .piece = stop ? std::string{} : model_->TokenText(token),
+            .logprobs = std::move(logprobs)};
+  }
+
+  /// Selects the request's token from one row of logits.
+  [[nodiscard]] TextDecodeSelection SelectRow(Gemma4TextRunnerState& gemma,
+                                              sampling::SamplerState& sampler,
+                                              std::span<float> logits) const {
+    if (gemma.thought_guard().WithholdOpener() && channel_open_id_ >= 0 &&
+        static_cast<std::size_t>(channel_open_id_) < logits.size())
+      logits[static_cast<std::size_t>(channel_open_id_)] =
+          -std::numeric_limits<float>::infinity();
+    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    return Selection(
+        gemma, token,
+        sampling::CollectLogprobs(logits, static_cast<sampling::TokenId>(token),
+                                  sampler.config().logprobs));
+  }
+
+  /// Publishes the step's first token and returns its lane of the joint pass,
+  /// or nothing at a stop.
+  [[nodiscard]] std::optional<Gemma4Session::JointLane> Anchor(
+      Gemma4TextRunnerState& gemma, std::size_t max_tokens,
+      sampling::SamplerState& working, TextDecodeStep& step) const {
+    if (max_tokens == 0)
+      throw std::invalid_argument(
+          "text runner decode step budget must be at least one token");
+    auto anchor = SelectNext(gemma, working);
+    if (anchor.stop) {
+      step.stop = true;
+      step.terminal_logprobs = std::move(anchor.logprobs);
+      return std::nullopt;
+    }
+    working.Accept(anchor.token);
+    gemma.thought_guard().Observe(anchor.piece);
+    Gemma4Session::JointLane lane{
+        .session = &gemma.session(),
+        .token = static_cast<std::int32_t>(anchor.token),
+        .max_drafts = static_cast<std::uint32_t>(
+            std::min<std::size_t>({max_draft_tokens_, max_tokens - 1,
+                                   max_context_ - gemma.position() - 1}))};
+    step.selections.push_back(std::move(anchor));
+    return lane;
+  }
+
+  /// Follows the target through a verified lane: every token is the request's
+  /// own choice from the target's logits, and a draft is accepted when it is
+  /// that choice. The first other choice becomes the next step's token.
+  void Settle(std::span<Gemma4Session::JointLane> lanes, std::size_t index,
+              Gemma4TextRunnerState& gemma, sampling::SamplerState& working,
+              TextDecodeStep& step) const {
+    auto& lane = lanes[index];
+    thread_local std::vector<float> row;
+    for (;;) {
+      if (gemma.position() + 1 + lane.accepted >= max_context_)
+        break;
+      const auto& config = working.config();
+      TextDecodeSelection next;
+      if (config.can_use_unmodified_argmax() && !config.logprobs &&
+          config.constraint == nullptr && config.reasoning_budget == nullptr &&
+          !working.ForcedToken() && !working.NeedsConstraintMask() &&
+          !gemma.thought_guard().WithholdOpener()) {
+        next = Selection(gemma, lane.best[lane.accepted], std::nullopt);
+      } else {
+        row.resize(model_->VocabSize());
+        if (!Gemma4Session::JointLogits(lanes, index, lane.accepted, row))
+          throw std::runtime_error("Gemma4 logit download failed");
+        next = SelectRow(gemma, working, row);
+      }
+      if (next.stop) {
+        step.stop = true;
+        step.terminal_logprobs = std::move(next.logprobs);
+        break;
+      }
+      if (lane.accepted == lane.drafts.size() ||
+          next.token !=
+              static_cast<TextRunnerToken>(lane.drafts[lane.accepted])) {
+        gemma.pending = std::move(next);
+        break;
+      }
+      ++lane.accepted;
+      working.Accept(next.token);
+      gemma.thought_guard().Observe(next.piece);
+      step.selections.push_back(std::move(next));
+    }
+    gemma.set_position(gemma.position() + 1 + lane.accepted);
+    step.draft_rounds = lane.drafts.empty() ? 0 : 1;
+    step.draft_tokens = lane.drafts.size();
+    step.draft_accepted_tokens = lane.accepted;
+  }
+
   std::shared_ptr<Gemma4Model> model_;
   std::uint32_t max_context_;
   std::string mtp_model_path_;

@@ -1,27 +1,28 @@
-#include <thread>
-#include <chrono>
-#include <algorithm>
 #include "src/models/gemma4/engine.hpp"
-#include "src/models/gemma4/mtp.hpp"
-#include "src/models/gemma4/draft_backend.hpp"
 
-#include <cmath>
-#include <cstring>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
 #include <limits>
+#include <thread>
 #include <unordered_set>
 
-#include "src/models/gemma4/kernels/kernels.hpp"
-#include "src/core/compute/attention/blocked_kv.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
-#include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/compute/attention/attention_dispatcher.hpp"
-#include "src/core/compute/attention/blocked_wmma.hpp"
+#include "src/core/compute/attention/blocked_kv.hpp"
 #include "src/core/compute/attention/blocked_splitk.hpp"
+#include "src/core/compute/attention/blocked_wmma.hpp"
 #include "src/core/compute/attention/flash_wmma_large.hpp"
 #include "src/core/compute/attention/mixed_batch_attn.hpp"
-
+#include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/speculative/draft_plan.hpp"
+#include "src/models/gemma4/draft_backend.hpp"
+#include "src/models/gemma4/kernels/kernels.hpp"
+#include "src/models/gemma4/mtp.hpp"
 #include "src/models/gemma4/weights.hpp"
 
 namespace mbufo::models::gemma4 {
@@ -145,8 +146,11 @@ void F32Gemm(const TensorRef& w, const float* x, float* y,
              float softcap, std::uint8_t* x_q8_slab, bool reuse_x,
              float*& gemv_stage, std::size_t& gemv_stage_cap,
              void* preq_scratch, std::size_t preq_bytes) {
+  // One pass over a packed K-quant weight serves this many rows.
+  constexpr std::uint32_t kPackedRows =
+      static_cast<std::uint32_t>(core::compute::gemm::kQuantGemvMultiMaxTokens);
   if ((w.type == core::GgmlType::kQ4_K || w.type == core::GgmlType::kQ5_K) &&
-      n_tokens <= 8) {
+      n_tokens <= kPackedRows) {
     const float* xr = x;
     if (x == y) {
       xr = StageGemvInput(gemv_stage, gemv_stage_cap, x,
@@ -160,7 +164,8 @@ void F32Gemm(const TensorRef& w, const float* x, float* y,
                  static_cast<int>(w.type), m, k, n_tokens);
     std::abort();
   }
-  if (w.type == core::GgmlType::kQ6_K && w.f16 == nullptr && n_tokens <= 8) {
+  if (w.type == core::GgmlType::kQ6_K && w.f16 == nullptr &&
+      n_tokens <= kPackedRows) {
     if (!NativeKQuantGemm(w, x, y, n_tokens, m, k, softcap, stream,
                           preq_scratch, preq_bytes)) {
       std::fprintf(stderr, "[gemma4] Q6_K projection refused (m=%u k=%u n=%u)\n", m, k, n_tokens);
@@ -1398,10 +1403,7 @@ struct Session::Impl {
   std::vector<sampling::TokenLogprobs> last_round_logprobs;
   std::uint32_t last_fwd_n{1};    // tokens in the last forward
   // MTP (Gemma 4 Assistant) speculative draft head, optional.
-  std::unique_ptr<MtpDrafter> mtp;
-  float* d_tgt_emb{nullptr};    // [hidden] target embedding of the last token
-  float* d_draft_fb{nullptr};   // [hidden] draft feedback hidden
-  int32_t* d_draft_tok{nullptr};
+  std::shared_ptr<MtpDrafter> mtp;
   float* logits_prev{nullptr};   // [vocab] pre-verification row
   core::compute::gemm::ArgmaxCandidate* d_argmax_scratch{nullptr};
   std::int32_t* d_argmax_out{nullptr};
@@ -1499,9 +1501,6 @@ struct Session::Impl {
     free_all(logits);
     free_all(ple_in);
     free_all(ple_tmp);
-    free_all(d_tgt_emb);
-    free_all(d_draft_fb);
-    free_all(d_draft_tok);
     free_all(logits_prev);
     free_all(d_argmax_scratch);
     free_all(d_argmax_out);
@@ -1674,13 +1673,10 @@ struct Session::Impl {
     // staged projection row; F32Gemm only uses it, never grows it.
     preq_bytes = core::compute::gemm::NarrowQ80PrequantScratchBytes(gemv_kw);
     preq_scratch = buffers.Alloc<std::uint8_t>(preq_bytes, error);
-    d_tgt_emb = buffers.Alloc<float>(hidden, error);
-    d_draft_fb = buffers.Alloc<float>(hidden, error);
-    d_draft_tok = buffers.Alloc<std::int32_t>(16, error);
     logits_prev = buffers.Alloc<float>(w.config.vocab_size, error);
-    d_argmax_scratch =
-        buffers.Alloc<core::compute::gemm::ArgmaxCandidate>(16 * core::compute::gemm::kArgmaxParts, error);
-    d_argmax_out = buffers.Alloc<std::int32_t>(16, error);
+    d_argmax_scratch = buffers.Alloc<core::compute::gemm::ArgmaxCandidate>(
+        logit_cap * core::compute::gemm::kArgmaxParts, error);
+    d_argmax_out = buffers.Alloc<std::int32_t>(logit_cap, error);
     d_pending_h = buffers.Alloc<float>(hidden, error);
     // §4.2 arena for the shared blocked Split-K kernel (no statics).
     splitk_partials = buffers.Alloc<float>(
@@ -2330,14 +2326,15 @@ void Session::BuildPle(Session& s, std::uint32_t n, hipStream_t stream,
                      1.0F / std::sqrt(2.0F), stream);
 }
 
-void Session::ForwardLayerPre(Session& s, std::uint32_t il,
-                               std::uint32_t n, std::uint32_t start_pos,
-                               hipStream_t stream) {
-  {
-    const auto& cfg = s.model_->weights_->config;
-    if (cfg.KvProducingLayer(il) == il)
-      CompactSwaKv(*s.impl_, cfg, il, start_pos, n, stream);
-  }
+void Session::ForwardLayerPre(Session& s, std::uint32_t il, std::uint32_t n,
+                              std::uint32_t start_pos, hipStream_t stream) {
+  ProjectQkv(s, il, n, stream);
+  StoreQkv(s, il, n, start_pos, s.impl_->qbuf, s.impl_->kbuf, s.impl_->vbuf,
+           stream);
+}
+
+void Session::ProjectQkv(Session& s, std::uint32_t il, std::uint32_t n,
+                         hipStream_t stream) {
   if (getenv("GEMMA4_DUMP_LAYERS") != nullptr) {
     hipDeviceSynchronize();
     char path[64];
@@ -2375,13 +2372,6 @@ void Session::ForwardLayerPre(Session& s, std::uint32_t il,
     const std::uint32_t kv_heads = c.KvHeads(kv_layer);
     const std::uint32_t qdim = c.num_heads * head_dim;
     const std::uint32_t kvdim = kv_heads * head_dim;
-    // Shared blocked Q8 covers SWA layers only (d == 256, plain theta RoPE,
-    // self-produced KV). Full layers (d == 512, proportional rope) stay F16;
-    // see the allocation fallback above.
-    const bool use_blocked =
-        s.model_->options_.kv_cache_quant == "q8" && l.has_kv && kv_heads > 0 &&
-        head_dim == 256 && kv_layer == il;
-
     // Attention block.
     const bool debug_embed = getenv("GEMMA4_DEBUG_EMBED") != nullptr;
     const bool allow_fused_decode =
@@ -2453,113 +2443,132 @@ void Session::ForwardLayerPre(Session& s, std::uint32_t il,
                    hsum(s.impl_->kbuf, static_cast<std::size_t>(kvdim)),
                    hsum(s.impl_->vbuf, static_cast<std::size_t>(kvdim)));
     }
+}
 
-    const std::uint32_t rot_dim = c.RotaryDim(il);
-    const float* rope_ff =
-        (!c.LayerIsSwa(il) && !l.rope_freqs.empty())
-            ? static_cast<const float*>(l.rope_freqs.device)
-            : nullptr;
-    if (!use_blocked && allow_fused_decode && head_dim <= 512 &&
-        rot_dim <= head_dim) {
-      const bool write_kv = (l.has_kv && kv_heads > 0);
-      kernels::PrepAttnQkv(
-          s.impl_->qbuf, s.impl_->kbuf, s.impl_->vbuf,
-          static_cast<const float*>(l.attn_q_norm.device),
-          write_kv ? static_cast<const float*>(l.attn_k_norm.device) : nullptr,
-          write_kv ? static_cast<const float*>(l.attn_v_norm.device) : nullptr,
-          write_kv ? s.impl_->kv_k[kv_layer] -
-                         static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
-                             s.impl_->kv_stride[kv_layer]
-                     : nullptr,
-          write_kv ? s.impl_->kv_v[kv_layer] -
-                         static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
-                             s.impl_->kv_stride[kv_layer]
-                     : nullptr,
-          n, c.num_heads, kv_heads,
-          write_kv, l.has_v_proj, head_dim, rot_dim, start_pos, c.RopeTheta(il),
-          rope_ff, c.rms_eps, stream);
+/// Norms and rotates `n` projected rows (q, k, v) of layer `il` and stores
+/// their keys and values in the session's cache at `start_pos`.
+void Session::StoreQkv(Session& s, std::uint32_t il, std::uint32_t n,
+                       std::uint32_t start_pos, float* q, float* k, float* v,
+                       hipStream_t stream) {
+  const auto& c = s.model_->weights_->config;
+  if (c.KvProducingLayer(il) == il)
+    CompactSwaKv(*s.impl_, c, il, start_pos, n, stream);
+  const auto& l = s.model_->weights_->layers[il];
+  const std::uint32_t kv_layer = c.KvProducingLayer(il);
+  const std::uint32_t head_dim = c.HeadDim(il);
+  const std::uint32_t kv_heads = c.KvHeads(kv_layer);
+  const std::uint32_t kvdim = kv_heads * head_dim;
+  // Shared blocked Q8 covers SWA layers only (d == 256, plain theta RoPE,
+  // self-produced KV). Full layers (d == 512, proportional rope) stay F16;
+  // see the allocation fallback above.
+  const bool use_blocked = s.model_->options_.kv_cache_quant == "q8" &&
+                           l.has_kv && kv_heads > 0 && head_dim == 256 &&
+                           kv_layer == il;
+  const bool debug_embed = getenv("GEMMA4_DEBUG_EMBED") != nullptr;
+  const bool allow_fused_decode =
+      !debug_embed && getenv("GEMMA4_NO_FUSED_DECODE") == nullptr;
+  const std::uint32_t rot_dim = c.RotaryDim(il);
+  const float* rope_ff = (!c.LayerIsSwa(il) && !l.rope_freqs.empty())
+                             ? static_cast<const float*>(l.rope_freqs.device)
+                             : nullptr;
+  if (!use_blocked && allow_fused_decode && head_dim <= 512 &&
+      rot_dim <= head_dim) {
+    const bool write_kv = (l.has_kv && kv_heads > 0);
+    kernels::PrepAttnQkv(
+        q, k, v, static_cast<const float*>(l.attn_q_norm.device),
+        write_kv ? static_cast<const float*>(l.attn_k_norm.device) : nullptr,
+        write_kv ? static_cast<const float*>(l.attn_v_norm.device) : nullptr,
+        write_kv
+            ? s.impl_->kv_k[kv_layer] -
+                  static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                      s.impl_->kv_stride[kv_layer]
+            : nullptr,
+        write_kv
+            ? s.impl_->kv_v[kv_layer] -
+                  static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                      s.impl_->kv_stride[kv_layer]
+            : nullptr,
+        n, c.num_heads, kv_heads, write_kv, l.has_v_proj, head_dim, rot_dim,
+        start_pos, c.RopeTheta(il), rope_ff, c.rms_eps, stream);
+  } else {
+    // QK norm (per-head gamma over head_dim).
+    kernels::RmsNorm(q, static_cast<const float*>(l.attn_q_norm.device), q,
+                     n * c.num_heads, head_dim, c.rms_eps, stream);
+    if (rope_ff != nullptr) {
+      if (debug_embed) {
+        std::vector<float> ff(256);
+        (void)hipMemcpy(ff.data(), l.rope_freqs.device, 256 * sizeof(float),
+                        hipMemcpyDeviceToHost);
+        std::fprintf(stderr,
+                     "[gemma4] L%u ff[0]=%f ff[63]=%f ff[64]=%f ff[127]=%f "
+                     "ff[128]=%f ff[255]=%f theta=%f pos=%u\n",
+                     il, ff[0], ff[63], ff[64], ff[127], ff[128], ff[255],
+                     c.RopeTheta(il), start_pos);
+      }
+      kernels::RopeFrequenciesMulti(q, n, c.num_heads, head_dim, rot_dim,
+                                    start_pos, c.RopeTheta(il), rope_ff,
+                                    stream);
     } else {
-      // QK norm (per-head gamma over head_dim).
-      kernels::RmsNorm(s.impl_->qbuf,
-                       static_cast<const float*>(l.attn_q_norm.device),
-                       s.impl_->qbuf, n * c.num_heads, head_dim, c.rms_eps,
-                       stream);
+      kernels::Rope(q, n, c.num_heads, head_dim, rot_dim, start_pos,
+                    c.RopeTheta(il), stream);
+    }
+
+    if (l.has_kv && kv_heads > 0) {
+      kernels::RmsNorm(k, static_cast<const float*>(l.attn_k_norm.device), k,
+                       n * kv_heads, head_dim, c.rms_eps, stream);
+      // No v_proj on this layer (llama: Vcur=Kcur pre-rope). Capture BEFORE k
+      // rope.
+      if (!l.has_v_proj) {
+        (void)hipMemcpyAsync(
+            v, k, static_cast<std::size_t>(n) * kvdim * sizeof(float),
+            hipMemcpyDeviceToDevice, stream);
+      }
       if (rope_ff != nullptr) {
-        if (debug_embed) {
-          std::vector<float> ff(256);
-          (void)hipMemcpy(ff.data(), l.rope_freqs.device, 256 * sizeof(float),
-                          hipMemcpyDeviceToHost);
-          std::fprintf(stderr,
-                       "[gemma4] L%u ff[0]=%f ff[63]=%f ff[64]=%f ff[127]=%f "
-                       "ff[128]=%f ff[255]=%f theta=%f pos=%u\n",
-                       il, ff[0], ff[63], ff[64], ff[127], ff[128], ff[255],
-                       c.RopeTheta(il), start_pos);
-        }
-        kernels::RopeFrequenciesMulti(s.impl_->qbuf, n, c.num_heads, head_dim,
-                                      rot_dim, start_pos, c.RopeTheta(il),
-                                      rope_ff, stream);
+        kernels::RopeFrequenciesMulti(k, n, kv_heads, head_dim, rot_dim,
+                                      start_pos, c.RopeTheta(il), rope_ff,
+                                      stream);
       } else {
-        kernels::Rope(s.impl_->qbuf, n, c.num_heads, head_dim, rot_dim, start_pos,
+        kernels::Rope(k, n, kv_heads, head_dim, rot_dim, start_pos,
                       c.RopeTheta(il), stream);
       }
-
-      if (l.has_kv && kv_heads > 0) {
-        kernels::RmsNorm(s.impl_->kbuf,
-                         static_cast<const float*>(l.attn_k_norm.device),
-                         s.impl_->kbuf, n * kv_heads, head_dim, c.rms_eps, stream);
-        // No v_proj on this layer (llama: Vcur=Kcur pre-rope). Capture BEFORE k rope.
-        if (!l.has_v_proj) {
-          (void)hipMemcpyAsync(s.impl_->vbuf, s.impl_->kbuf,
-                               static_cast<std::size_t>(n) * kvdim *
-                                   sizeof(float),
-                               hipMemcpyDeviceToDevice, stream);
-        }
-        if (rope_ff != nullptr) {
-          kernels::RopeFrequenciesMulti(s.impl_->kbuf, n, kv_heads, head_dim,
-                                        rot_dim, start_pos, c.RopeTheta(il),
-                                        rope_ff, stream);
-        } else {
-          kernels::Rope(s.impl_->kbuf, n, kv_heads, head_dim, rot_dim, start_pos,
-                        c.RopeTheta(il), stream);
-        }
-        // V RMSNorm (Gemma 4 normalizes values too).
-        kernels::RmsNorm(s.impl_->vbuf,
-                         static_cast<const float*>(l.attn_v_norm.device),
-                         s.impl_->vbuf, n * kv_heads, head_dim, c.rms_eps,
-                         stream);
-        // Store KV at positions [pos, pos+n).
-        if (use_blocked) {
-          // The fused writer is disabled for blocked layers, so this is the
-          // only writer: the final (post-norm, post-RoPE) rows quantize
-          // straight into the shared blocked layout (per-32-block scale).
-          // Keys and values may use different grids (MBUFO_KV_Q4/V4).
-          const std::uint32_t k_block_bytes = KvKey4Bit(s.model_->options_) ? 18 : 34;
-          const std::uint32_t v_block_bytes = KvValue4Bit(s.model_->options_) ? 18 : 34;
-          kernels::StoreBlockedKv(s.impl_->kbuf, s.impl_->vbuf,
-                                  s.impl_->kv_bk[kv_layer] -
-                                      static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
-                                          s.impl_->kv_row_bytes_k[kv_layer],
-                                  s.impl_->kv_bv[kv_layer] -
-                                      static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
-                                          s.impl_->kv_row_bytes_v[kv_layer],
-                                  n, kv_heads, head_dim,
-                                  s.impl_->d_pos, stream, k_block_bytes,
-                                  v_block_bytes);
-        } else {
-          const std::uint32_t w_origin = KvOriginOf(*s.impl_, kv_layer);
-          kernels::StoreKv(s.impl_->kbuf,
-                           s.impl_->kv_k[kv_layer] -
-                               static_cast<std::size_t>(w_origin) *
-                                   s.impl_->kv_stride[kv_layer],
-                           n, kvdim, start_pos, stream);
-          kernels::StoreKv(s.impl_->vbuf,
-                           s.impl_->kv_v[kv_layer] -
-                               static_cast<std::size_t>(w_origin) *
-                                   s.impl_->kv_stride[kv_layer],
-                           n, kvdim, start_pos, stream);
-        }
+      // V RMSNorm (Gemma 4 normalizes values too).
+      kernels::RmsNorm(v, static_cast<const float*>(l.attn_v_norm.device), v,
+                       n * kv_heads, head_dim, c.rms_eps, stream);
+      // Store KV at positions [pos, pos+n).
+      if (use_blocked) {
+        // The fused writer is disabled for blocked layers, so this is the
+        // only writer: the final (post-norm, post-RoPE) rows quantize
+        // straight into the shared blocked layout (per-32-block scale).
+        // Keys and values may use different grids (MBUFO_KV_Q4/V4).
+        const std::uint32_t k_block_bytes =
+            KvKey4Bit(s.model_->options_) ? 18 : 34;
+        const std::uint32_t v_block_bytes =
+            KvValue4Bit(s.model_->options_) ? 18 : 34;
+        kernels::StoreBlockedKv(
+            k, v,
+            s.impl_->kv_bk[kv_layer] -
+                static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                    s.impl_->kv_row_bytes_k[kv_layer],
+            s.impl_->kv_bv[kv_layer] -
+                static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
+                    s.impl_->kv_row_bytes_v[kv_layer],
+            n, kv_heads, head_dim, s.impl_->d_pos, stream, k_block_bytes,
+            v_block_bytes);
+      } else {
+        const std::uint32_t w_origin = KvOriginOf(*s.impl_, kv_layer);
+        kernels::StoreKv(
+            k,
+            s.impl_->kv_k[kv_layer] - static_cast<std::size_t>(w_origin) *
+                                          s.impl_->kv_stride[kv_layer],
+            n, kvdim, start_pos, stream);
+        kernels::StoreKv(
+            v,
+            s.impl_->kv_v[kv_layer] - static_cast<std::size_t>(w_origin) *
+                                          s.impl_->kv_stride[kv_layer],
+            n, kvdim, start_pos, stream);
       }
     }
+  }
 }
 
 void Session::SwaShiftedKV(Session& s, std::uint32_t kv_layer,
@@ -2673,9 +2682,14 @@ const core::compute::flash_sink::IFlashDecodeKernel& DecodeKernel() {
   return kInstance;
 }
 
-void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
-                                std::uint32_t n, std::uint32_t start_pos,
-                                hipStream_t stream) {
+void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
+                               std::uint32_t start_pos, hipStream_t stream) {
+  AttendRows(s, il, n, start_pos, s.impl_->qbuf, s.impl_->attn_out, stream);
+}
+
+void Session::AttendRows(Session& s, std::uint32_t il, std::uint32_t n,
+                         std::uint32_t start_pos, const float* q, float* out,
+                         hipStream_t stream) {
   auto& w = *s.model_->weights_;
   const auto& c = w.config;
   const auto& l = w.layers[il];
@@ -2726,30 +2740,30 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
           attn_route == attn_disp::AttentionRoute::kBlockedWmma &&
           ::mbufo::core::compute::blocked_wmma::AttentionBlockedWmma<
               ::mbufo::core::compute::blocked_wmma::KvCodecQ8, 256>(
-              s.impl_->qbuf,
+              q,
               s.impl_->kv_bk[kv_layer] -
                   static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
                       s.impl_->kv_row_bytes_k[kv_layer],
               s.impl_->kv_bv[kv_layer] -
                   static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
                       s.impl_->kv_row_bytes_v[kv_layer],
-              s.impl_->attn_out, n, start_pos, c.num_heads, kv_heads, window,
-              stream, 1.0F, k_block_bytes, v_block_bytes);
+              out, n, start_pos, c.num_heads, kv_heads, window, stream, 1.0F,
+              k_block_bytes, v_block_bytes);
       // Wide-head prefill over the blocked Q8 sliding-window cache (E-models; any head count the 16-head WMMA kernel above
       // does not serve): the core large-head flash kernel, exact window, no pointer shift. GEMMA4_NO_LARGE_WMMA=1 keeps the scalar read.
       const bool ran_large_q8 =
-          !ran_blocked_wmma && n > 8 && k_block_bytes == 34 && v_block_bytes == 34 &&
-          getenv("GEMMA4_NO_LARGE_WMMA") == nullptr &&
+          !ran_blocked_wmma && n > 8 && k_block_bytes == 34 &&
+          v_block_bytes == 34 && getenv("GEMMA4_NO_LARGE_WMMA") == nullptr &&
           ::mbufo::core::compute::flash_wmma_large::FlashWmmaLargePrefillQ8(
-              s.impl_->qbuf,
+              q,
               s.impl_->kv_bk[kv_layer] -
                   static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
                       s.impl_->kv_row_bytes_k[kv_layer],
               s.impl_->kv_bv[kv_layer] -
                   static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
                       s.impl_->kv_row_bytes_v[kv_layer],
-              s.impl_->attn_out, n, start_pos,
-              c.num_heads, kv_heads, head_dim, window, 1.0F, stream);
+              out, n, start_pos, c.num_heads, kv_heads, head_dim, window, 1.0F,
+              stream);
       if (!ran_blocked_wmma && !ran_large_q8) {
         const std::uint8_t* k2 = nullptr;
         const std::uint8_t* v2 = nullptr;
@@ -2775,13 +2789,28 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
                                     static_cast<std::uint32_t>(attn_route2), true,
                                     s.impl_->kv_stride[kv_layer],
                                     c.LayerIsSwa(il), c.sliding_window};
-          (void)DecodeKernel().Decode(
-              {s.impl_->qbuf, k2, v2, nullptr, s.impl_->attn_out, n, start_pos,
-               attn_in.kv_len, c.num_heads, kv_heads, head_dim, 0, 1.0F, stream,
-               s.impl_->splitk_partials,
-               ::mbufo::core::compute::blocked_splitk::
-                   AttentionBlockedSplitKScratchBytes(),
-               &aux, k_block_bytes, v_block_bytes, sp, 0});
+          (void)DecodeKernel().Decode({q,
+                                       k2,
+                                       v2,
+                                       nullptr,
+                                       out,
+                                       n,
+                                       start_pos,
+                                       attn_in.kv_len,
+                                       c.num_heads,
+                                       kv_heads,
+                                       head_dim,
+                                       0,
+                                       1.0F,
+                                       stream,
+                                       s.impl_->splitk_partials,
+                                       ::mbufo::core::compute::blocked_splitk::
+                                           AttentionBlockedSplitKScratchBytes(),
+                                       &aux,
+                                       k_block_bytes,
+                                       v_block_bytes,
+                                       sp,
+                                       0});
         }
       }
     } else {
@@ -2790,16 +2819,15 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il,
                                   s.impl_->kv_stride[kv_layer],
                                   c.LayerIsSwa(il), c.sliding_window};
         (void)DecodeKernel().Decode(
-            {s.impl_->qbuf,
+            {q,
              s.impl_->kv_k[kv_layer] -
                  static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
                      s.impl_->kv_stride[kv_layer],
              s.impl_->kv_v[kv_layer] -
                  static_cast<std::size_t>(KvOriginOf(*s.impl_, kv_layer)) *
                      s.impl_->kv_stride[kv_layer],
-             nullptr, s.impl_->attn_out, n, start_pos, start_pos + n,
-             c.num_heads, kv_heads, head_dim, 0, 1.0F, stream, nullptr, 0,
-             &aux});
+             nullptr, out, n, start_pos, start_pos + n, c.num_heads, kv_heads,
+             head_dim, 0, 1.0F, stream, nullptr, 0, &aux});
       }
       if (getenv("GEMMA4_DUMP_KVATTN") != nullptr && (il == 0 || il == 6) && n <= 4) {
         hipDeviceSynchronize();
@@ -4132,9 +4160,16 @@ bool Session::EnableMtp(const std::string& drafts_path, std::string* error_msg) 
       *error_msg = "kv cache quant must be f16 or q8";
     return false;
   }
-  auto drafter = MtpDrafter::Load(drafts_path, w.config.hidden_size, error_msg);
-  if (drafter == nullptr)
-    return false;
+  // One head serves every session of the model.
+  auto drafter =
+      model_->mtp_path_ == drafts_path ? model_->mtp_.lock() : nullptr;
+  if (drafter == nullptr) {
+    drafter = MtpDrafter::Load(drafts_path, w.config.hidden_size, error_msg);
+    if (drafter == nullptr)
+      return false;
+    model_->mtp_ = drafter;
+    model_->mtp_path_ = drafts_path;
+  }
   if (drafter->VocabSize() != w.config.vocab_size) {
     if (error_msg != nullptr)
       *error_msg = "MTP vocab (" + std::to_string(drafter->VocabSize()) +
@@ -4210,119 +4245,289 @@ std::int32_t Session::ResolveDraftAnchor() const {
   return cur;
 }
 
-bool GemmaMtpDraftBackend::ProposeDrafts(std::int32_t cur, std::uint32_t n_draft,
-                                         std::uint32_t old_length,
-                                         std::vector<std::int32_t>* draft,
-                                         std::string* error_msg,
-                                         MtpRoundTimes* times) {
-  Session& session = *session_;
-  if (session.impl_->mtp == nullptr || draft == nullptr) {
-    return false;
-  }
-  if (n_draft > 7u) n_draft = 7u;
-  const auto& w = session.model_->weights();
+bool Session::DraftSource(std::uint32_t length, MtpDrafter::Target* target,
+                          MtpDrafter::Lane* lane, std::string* error_msg) {
+  const auto& w = *model_->weights_;
   const auto& c = w.config;
-  const std::uint32_t hidden = c.hidden_size;
-  hipStream_t stream = 0;
-
-  // Cross-attention sources: full-length KV of the last sliding layer and of
-  // the last full-attention layer (llama.cpp gemma4-assistant.cpp parity).
-  // Cross-attention sources: full-length KV of the last sliding layer and of
-  // the last full-attention layer (llama.cpp gemma4-assistant.cpp parity).
-  // A blocked SWA layer (q8, either grid) is served from the F16 draft
-  // mirror; F16 layers are read directly, as before.
+  auto& impl = *impl_;
+  // The head attends the caches of the last sliding layer and of the last
+  // full-attention layer (llama.cpp gemma4-assistant.cpp parity). A blocked
+  // sliding layer is served from its F16 mirror.
   int swa_l = -1;
   int full_l = -1;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (!c.LayerHasKv(il))
+    if (!c.LayerHasKv(il) ||
+        (impl.kv_k[il] == nullptr && impl.kv_bk[il] == nullptr))
       continue;
-    const bool has_kv = session.impl_->kv_k[il] != nullptr ||
-                        session.impl_->kv_bk[il] != nullptr;
-    if (!has_kv)
-      continue;
-    if (c.LayerIsSwa(il)) {
-      // Prefer a blocked producer (the mirror source) over an F16 follower.
-      if (swa_l < 0 || session.impl_->kv_bk[il] != nullptr)
-        swa_l = static_cast<int>(il);
-    } else {
-      full_l = static_cast<int>(il);
-    }
+    (c.LayerIsSwa(il) ? swa_l : full_l) = static_cast<int>(il);
   }
   if (swa_l < 0 || full_l < 0) {
     if (error_msg != nullptr)
       *error_msg = "speculative KV layers missing";
     return false;
   }
-
-  const float emb_scale = std::sqrt(static_cast<float>(hidden));
-  const float* full_rope_freqs =
-      !w.layers[static_cast<std::uint32_t>(full_l)].rope_freqs.empty()
-          ? static_cast<const float*>(
-                w.layers[static_cast<std::uint32_t>(full_l)].rope_freqs.device)
-          : nullptr;
-  const std::uint32_t swa_kvh = c.KvHeads(static_cast<std::uint32_t>(swa_l));
-  const std::uint32_t full_kvh = c.KvHeads(static_cast<std::uint32_t>(full_l));
-
-  // Blocked SWA KV is unreadable to the F16 draft cross-attention: draft
-  // from the F16 mirror, refreshed incrementally as rows append.
-  const std::uint32_t swa_u = static_cast<std::uint32_t>(swa_l);
-  const std::uint32_t full_u = static_cast<std::uint32_t>(full_l);
-  const __half* swa_k = session.impl_->kv_k[swa_u];
-  const __half* swa_v = session.impl_->kv_v[swa_u];
-  std::uint32_t swa_stride = session.impl_->kv_stride[swa_u];
-  if (session.impl_->kv_bk[swa_u] != nullptr) {
-    if (!session.impl_->EnsureMtpBlockedMirror(swa_u, old_length, error_msg))
+  const auto swa = static_cast<std::uint32_t>(swa_l);
+  const auto full = static_cast<std::uint32_t>(full_l);
+  const __half* swa_k = impl.kv_k[swa];
+  const __half* swa_v = impl.kv_v[swa];
+  std::uint32_t swa_stride = impl.kv_stride[swa];
+  std::uint32_t swa_origin = KvOriginOf(impl, swa);
+  if (impl.kv_bk[swa] != nullptr) {
+    if (!impl.EnsureMtpBlockedMirror(swa, length, error_msg))
       return false;
-    swa_k = session.impl_->mtp_blk_k;
-    swa_v = session.impl_->mtp_blk_v;
-    swa_stride = session.impl_->mtp_blk_dim;
+    swa_k = impl.mtp_blk_k;
+    swa_v = impl.mtp_blk_v;
+    swa_stride = impl.mtp_blk_dim;
+    swa_origin = impl.mtp_blk_origin;
   }
-  const std::uint32_t swa_origin =
-      session.impl_->kv_bk[swa_u] != nullptr
-          ? session.impl_->mtp_blk_origin
-          : KvOriginOf(*session.impl_, swa_u);
-  if (swa_origin > 0) {
-    swa_k -= static_cast<std::size_t>(swa_origin) * swa_stride;
-    swa_v -= static_cast<std::size_t>(swa_origin) * swa_stride;
-  }
-
-  if (times != nullptr) {
-    times->t_start = std::chrono::steady_clock::now();
-  }
-
-  // Draft n_draft tokens asynchronously at kv_len = old_length, rope_pos = old_length.
-  for (std::uint32_t i = 0; i < n_draft; ++i) {
-    if (i == 0u) {
-      kernels::EmbedScale(w.token_embd.device, w.token_embd.type, &cur,
-                          session.impl_->d_tgt_emb, 1u, hidden, emb_scale,
-                          stream);
-    } else {
-      kernels::EmbedScaleDevice(w.token_embd.device, w.token_embd.type,
-                                session.impl_->d_draft_tok + (i - 1u),
-                                session.impl_->d_tgt_emb,
-                                1u, hidden, emb_scale, stream);
-    }
-    const float* feed_hidden =
-        (i == 0u) ? session.impl_->d_pending_h : session.impl_->d_draft_fb;
-    float* next_fb = (i + 1u < n_draft) ? session.impl_->d_draft_fb : nullptr;
-    if (!session.impl_->mtp->Step(
-            session.impl_->d_tgt_emb, feed_hidden, swa_k, swa_v, swa_stride,
-            swa_kvh, session.impl_->kv_k[full_u], session.impl_->kv_v[full_u],
-            session.impl_->kv_stride[full_u], full_kvh, old_length, old_length,
-            c.sliding_window, c.rope_theta_swa, c.rope_theta_full,
-            full_rope_freqs, next_fb, session.impl_->d_draft_tok + i,
-            error_msg)) {
-      return false;
-    }
-  }
-
-  draft->assign(n_draft, 0);
-  (void)hipMemcpy(draft->data(), session.impl_->d_draft_tok,
-                  n_draft * sizeof(std::int32_t), hipMemcpyDeviceToHost);
-  if (times != nullptr) {
-    times->t_after_draft = std::chrono::steady_clock::now();
-  }
+  const auto& freqs = w.layers[full].rope_freqs;
+  *target = {
+      .embed = w.token_embd.device,
+      .embed_type = w.token_embd.type,
+      .embed_scale = std::sqrt(static_cast<float>(c.hidden_size)),
+      .swa_stride = swa_stride,
+      .swa_kv_heads = c.KvHeads(swa),
+      .full_stride = impl.kv_stride[full],
+      .full_kv_heads = c.KvHeads(full),
+      .sliding_window = c.sliding_window,
+      .rope_theta_swa = c.rope_theta_swa,
+      .rope_theta_full = c.rope_theta_full,
+      .rope_freqs_full =
+          freqs.empty() ? nullptr : static_cast<const float*>(freqs.device),
+  };
+  lane->swa_k = swa_k - static_cast<std::size_t>(swa_origin) * swa_stride;
+  lane->swa_v = swa_v - static_cast<std::size_t>(swa_origin) * swa_stride;
+  lane->full_k = impl.kv_k[full];
+  lane->full_v = impl.kv_v[full];
+  lane->position = length;
   return true;
+}
+
+bool GemmaMtpDraftBackend::ProposeDrafts(std::int32_t cur,
+                                         std::uint32_t n_draft,
+                                         std::uint32_t old_length,
+                                         std::vector<std::int32_t>* draft,
+                                         std::string* error_msg,
+                                         MtpRoundTimes* times) {
+  Session& session = *session_;
+  if (session.impl_->mtp == nullptr || draft == nullptr)
+    return false;
+  MtpDrafter::Target target;
+  MtpDrafter::Lane lane;
+  if (!session.DraftSource(old_length, &target, &lane, error_msg))
+    return false;
+  if (times != nullptr)
+    times->t_start = std::chrono::steady_clock::now();
+  lane.token = cur;
+  lane.hidden = session.impl_->d_pending_h;
+  MtpDrafter::Lane* lanes[] = {&lane};
+  draft->clear();
+  for (std::uint32_t i = 0; i < std::min(n_draft, 7u); ++i) {
+    if (!session.impl_->mtp->StepBatch(target, lanes, error_msg))
+      return false;
+    draft->push_back(lane.token);
+  }
+  if (times != nullptr)
+    times->t_after_draft = std::chrono::steady_clock::now();
+  return true;
+}
+
+namespace {
+/// A draft is made while the chance that it and those before it are all
+/// accepted is at least this.
+constexpr float kDraftFloor = 0.25F;
+}  // namespace
+
+std::uint32_t Session::JointRows() const {
+  const auto& w = *model_->weights_;
+  const auto type = w.layers.front().wq.type;
+  const bool packed = type == core::GgmlType::kQ4_K ||
+                      type == core::GgmlType::kQ5_K ||
+                      type == core::GgmlType::kQ6_K;
+  return packed && w.config.num_experts == 0
+             ? static_cast<std::uint32_t>(
+                   core::compute::gemm::kQuantGemvMultiMaxTokens)
+             : 8U;
+}
+
+bool Session::DraftBatch(std::span<JointLane> lanes, std::string* error_msg) {
+  if (lanes.empty())
+    return true;
+  struct Chain {
+    std::size_t lane;
+    float reach;  // chance that every draft so far is accepted
+    MtpDrafter::Lane head;
+  };
+  std::vector<Chain> chains;
+  chains.reserve(lanes.size());
+  std::vector<std::vector<float>> reach(lanes.size());
+  const std::uint32_t rows = lanes.front().session->JointRows();
+  // Drafts far past a session's share of the rows are rarely verified.
+  const std::uint32_t depth = std::min(
+      kMaxLaneDrafts, rows / static_cast<std::uint32_t>(lanes.size()) + 1U);
+  MtpDrafter::Target target;
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    auto& lane = lanes[i];
+    auto& impl = *lane.session->impl_;
+    lane.drafts.clear();
+    lane.max_drafts =
+        std::min({lane.max_drafts, depth, impl.capacity - impl.length - 1});
+    if (lane.max_drafts == 0 || impl.mtp == nullptr)
+      continue;
+    Chain chain{i, 1.0F, {}};
+    if (!lane.session->DraftSource(impl.length, &target, &chain.head,
+                                   error_msg))
+      return false;
+    chain.head.token = lane.token;
+    chain.head.hidden =
+        impl.normed + static_cast<std::size_t>(impl.last_fwd_n - 1U) *
+                          lane.session->model_->weights_->config.hidden_size;
+    chains.push_back(chain);
+  }
+  // Past kMaxLanes sessions the rest verify their token alone.
+  if (chains.size() > MtpDrafter::kMaxLanes)
+    chains.resize(MtpDrafter::kMaxLanes);
+  while (!chains.empty()) {
+    std::vector<MtpDrafter::Lane*> heads;
+    for (auto& chain : chains)
+      heads.push_back(&chain.head);
+    auto& mtp = *lanes[chains.front().lane].session->impl_->mtp;
+    if (!mtp.StepBatch(target, heads, error_msg))
+      return false;
+    std::erase_if(chains, [&](Chain& chain) {
+      chain.reach *= chain.head.probability;
+      if (chain.reach < kDraftFloor)
+        return true;
+      auto& lane = lanes[chain.lane];
+      lane.drafts.push_back(chain.head.token);
+      reach[chain.lane].push_back(chain.reach);
+      return lane.drafts.size() >= lane.max_drafts;
+    });
+  }
+  // Relative cost of a pass: mostly the read of the weights, which its rows
+  // share.
+  const float row_cost = rows > 8U ? 0.015F : 0.1F;
+  const auto keep = speculative::PlanDrafts(reach, 0, rows, [&](std::size_t n) {
+    return 1.0F + row_cost * static_cast<float>(n);
+  });
+  for (std::size_t i = 0; i < lanes.size(); ++i)
+    lanes[i].drafts.resize(keep[i]);
+  return true;
+}
+
+bool Session::VerifyBatch(std::span<JointLane> lanes, std::string* error_msg) {
+  const auto fail = [&](const char* why) {
+    if (error_msg != nullptr)
+      *error_msg = why;
+    return false;
+  };
+  if (lanes.empty())
+    return true;
+  Session& lead = *lanes.front().session;
+  auto& scratch = *lead.impl_;
+  const auto& w = *lead.model_->weights_;
+  const auto& c = w.config;
+  const std::uint32_t hidden = c.hidden_size;
+  const bool q8 = lead.model_->options_.kv_cache_quant == "q8";
+  hipStream_t stream = 0;
+  std::vector<std::int32_t> tokens;
+  for (auto& lane : lanes) {
+    auto& impl = *lane.session->impl_;
+    lane.row = static_cast<std::uint32_t>(tokens.size());
+    tokens.push_back(lane.token);
+    tokens.insert(tokens.end(), lane.drafts.begin(), lane.drafts.end());
+    if (lane.session->model_ != lead.model_)
+      return fail("gemma4 joint pass mixes models");
+    if (impl.length + lane.Rows() > impl.capacity)
+      return fail("gemma4 joint pass exceeds KV capacity");
+  }
+  const auto n = static_cast<std::uint32_t>(tokens.size());
+  if (n > lead.JointRows() || n > scratch.logit_cap)
+    return fail("gemma4 joint pass has too many rows");
+  for (auto& lane : lanes) {
+    auto& impl = *lane.session->impl_;
+    impl.has_pending_cur = false;
+    impl.norm_ready = -1;
+    if (q8)
+      (void)hipMemcpyAsync(impl.d_pos, &impl.length, sizeof(impl.length),
+                           hipMemcpyHostToDevice, stream);
+  }
+  kernels::EmbedScale(w.token_embd.device, w.token_embd.type, tokens.data(),
+                      scratch.hidden, n, hidden,
+                      std::sqrt(static_cast<float>(hidden)), stream);
+  BuildPle(lead, n, stream);
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    ProjectQkv(lead, il, n, stream);
+    const std::size_t qdim =
+        static_cast<std::size_t>(c.num_heads) * c.HeadDim(il);
+    const std::size_t kvdim =
+        static_cast<std::size_t>(c.KvHeads(c.KvProducingLayer(il))) *
+        c.HeadDim(il);
+    for (auto& lane : lanes) {
+      const std::uint32_t at = lane.session->impl_->length;
+      float* q = scratch.qbuf + lane.row * qdim;
+      StoreQkv(*lane.session, il, lane.Rows(), at, q,
+               scratch.kbuf + lane.row * kvdim, scratch.vbuf + lane.row * kvdim,
+               stream);
+      AttendRows(*lane.session, il, lane.Rows(), at, q,
+                 scratch.attn_out + lane.row * qdim, stream);
+    }
+    ForwardLayerPost(lead, il, n, 0, stream);
+  }
+  const std::uint32_t lead_length = scratch.length;
+  ForwardFinish(lead, n, 0, /*all_logits=*/true, stream);
+  scratch.length = lead_length;
+  core::compute::gemm::Argmax(scratch.logits, scratch.d_argmax_scratch,
+                              scratch.d_argmax_out, n, c.vocab_size, stream);
+  std::vector<std::int32_t> best(n);
+  if (hipMemcpy(best.data(), scratch.d_argmax_out, n * sizeof(std::int32_t),
+                hipMemcpyDeviceToHost) != hipSuccess)
+    return fail("gemma4 joint pass failed");
+  for (auto& lane : lanes)
+    lane.best.assign(best.begin() + lane.row,
+                     best.begin() + lane.row + lane.Rows());
+  return true;
+}
+
+bool Session::JointLogits(std::span<const JointLane> lanes, std::size_t lane,
+                          std::size_t draft, std::span<float> out) {
+  const auto& lead = *lanes.front().session;
+  const std::size_t vocab = lead.model_->weights_->config.vocab_size;
+  return out.size() == vocab &&
+         hipMemcpy(out.data(),
+                   lead.impl_->logits + (lanes[lane].row + draft) * vocab,
+                   vocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
+}
+
+bool Session::CommitBatch(std::span<const JointLane> lanes) {
+  const auto& scratch = *lanes.front().session->impl_;
+  const auto& c = lanes.front().session->model_->weights_->config;
+  hipStream_t stream = 0;
+  bool ok = true;
+  // The lead's own rows come first, so its row 0 is free to overwrite.
+  for (const auto& lane : lanes) {
+    auto& impl = *lane.session->impl_;
+    const std::size_t row = lane.row + lane.accepted;
+    if (&impl != &scratch || row != 0) {
+      ok &= hipMemcpyAsync(impl.logits, scratch.logits + row * c.vocab_size,
+                           c.vocab_size * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream) == hipSuccess;
+      ok &= hipMemcpyAsync(impl.normed, scratch.normed + row * c.hidden_size,
+                           c.hidden_size * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream) == hipSuccess;
+    }
+    impl.last_chunk_n = 1;
+    impl.last_fwd_n = 1;
+    // A ledger that lags the computed length still names a valid prefix.
+    if (impl.synced_.size() == impl.length) {
+      std::vector<std::int32_t> ran{lane.token};
+      ran.insert(ran.end(), lane.drafts.begin(),
+                 lane.drafts.begin() + lane.accepted);
+      impl.synced_.BeginSurgery().CommitAppend(ran);
+    }
+    impl.length += 1U + lane.accepted;
+  }
+  return ok;
 }
 
 bool GemmaTargetVerify::Verify(std::int32_t cur,

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,7 +11,6 @@
 #include <vector>
 
 #include "src/models/gemma4/kernels/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -20,8 +20,6 @@ namespace mbufo::models::gemma4 {
 namespace {
 
 #if defined(ENGINE_ENABLE_HIP)
-
-namespace q38 = ::mbufo::models::qwen38_flash_next::rocm;
 
 constexpr std::uint32_t kHidden = 1024;
 constexpr std::uint32_t kFf = 8192;
@@ -39,6 +37,59 @@ __global__ void ConcatTwoKernel(const float* __restrict__ a,
   } else if (idx < 2u * dim) {
     out[idx] = b[idx - dim];
   }
+}
+
+/// The best logit of one part of a row, and the part's sum of
+/// exp(logit - best).
+struct DraftTop {
+  float value;
+  std::int32_t index;
+  float sum;
+};
+constexpr std::uint32_t kTopParts = 64;
+constexpr std::uint32_t kTopThreads = 256;
+
+__global__ void DraftTopKernel(const float* __restrict__ logits,
+                               DraftTop* __restrict__ out,
+                               std::uint32_t vocab) {
+  __shared__ float value[kTopThreads];
+  __shared__ std::int32_t index[kTopThreads];
+  const std::uint32_t t = threadIdx.x;
+  const float* row = logits + static_cast<std::size_t>(blockIdx.y) * vocab;
+  const std::uint32_t first = blockIdx.x * kTopThreads + t;
+  float best = -INFINITY;
+  std::int32_t at = INT32_MAX;
+  for (std::uint32_t i = first; i < vocab; i += kTopParts * kTopThreads)
+    if (row[i] > best) {
+      best = row[i];
+      at = static_cast<std::int32_t>(i);
+    }
+  value[t] = best;
+  index[t] = at;
+  for (std::uint32_t half = kTopThreads / 2; half > 0; half /= 2) {
+    __syncthreads();
+    if (t < half &&
+        (value[t + half] > value[t] ||
+         (value[t + half] == value[t] && index[t + half] < index[t]))) {
+      value[t] = value[t + half];
+      index[t] = index[t + half];
+    }
+  }
+  __syncthreads();
+  best = value[0];
+  at = index[0];
+  float sum = 0.0F;
+  for (std::uint32_t i = first; i < vocab; i += kTopParts * kTopThreads)
+    sum += expf(row[i] - best);
+  __syncthreads();
+  value[t] = sum;
+  for (std::uint32_t half = kTopThreads / 2; half > 0; half /= 2) {
+    __syncthreads();
+    if (t < half)
+      value[t] += value[t + half];
+  }
+  if (t == 0)
+    out[blockIdx.y * kTopParts + blockIdx.x] = {best, at, value[0]};
 }
 
 struct MatRef {
@@ -80,7 +131,7 @@ struct MtpDrafter::Impl {
 
   std::vector<void*> allocs;
 
-  // scratch (device)
+  // scratch (device), one row per lane
   float* d_pre_in{nullptr};   // [2*backbone] F32
   float* d_h{nullptr};        // [hidden]
   float* d_norm{nullptr};     // [hidden]
@@ -89,13 +140,14 @@ struct MtpDrafter::Impl {
   float* d_proj{nullptr};     // [hidden]
   float* d_ffn{nullptr};      // [2*ff]
   float* d_logits{nullptr};   // [vocab] F32
-  float* d_tgt_hn{nullptr};   // [backbone] post-final-norm target hidden
-  q38::ArgmaxCandidate* d_argmax_scratch{nullptr};
+  float* d_emb{nullptr};      // [backbone] target embeddings
+  float* d_feedback{nullptr};  // [backbone] hidden for the next step
+  DraftTop* d_top{nullptr};    // [kTopParts]
 
   void Alloc(std::uint32_t backbone_hidden) {
     const auto up = [&](auto*& p, std::size_t bytes) {
       void* raw = nullptr;
-      if (hipMalloc(&raw, bytes) != hipSuccess) {
+      if (hipMalloc(&raw, kMaxLanes * bytes) != hipSuccess) {
         throw std::runtime_error("MTP allocation failed");
       }
       allocs.push_back(raw);
@@ -109,8 +161,9 @@ struct MtpDrafter::Impl {
     up(d_proj, kHidden * sizeof(float));
     up(d_ffn, 2ull * kFf * sizeof(float));
     up(d_logits, static_cast<std::size_t>(vocab) * sizeof(float));
-    up(d_tgt_hn, backbone_hidden * sizeof(float));
-    up(d_argmax_scratch, q38::kArgmaxParts * sizeof(q38::ArgmaxCandidate));
+    up(d_emb, backbone_hidden * sizeof(float));
+    up(d_feedback, backbone_hidden * sizeof(float));
+    up(d_top, kTopParts * sizeof(DraftTop));
   }
 #endif
 };
@@ -284,151 +337,124 @@ std::uint32_t MtpDrafter::BackboneHidden() const noexcept {
 int MtpDrafter::SwaLayer() const noexcept { return impl_->swa_layer; }
 int MtpDrafter::FullLayer() const noexcept { return impl_->full_layer; }
 
-bool MtpDrafter::SetTargetNorm(const float* raw_hidden, const float* norm_w,
-                               float eps) {
+bool MtpDrafter::StepBatch(const Target& target, std::span<Lane* const> lanes,
+                           std::string* error_msg) {
 #if defined(ENGINE_ENABLE_HIP)
+  const auto fail = [&](const char* why) {
+    if (error_msg != nullptr)
+      *error_msg = why;
+    return false;
+  };
   auto& im = *impl_;
-  kernels::RmsNorm(raw_hidden, norm_w, im.d_tgt_hn, 1, im.backbone, eps, 0);
+  hipStream_t s = 0;
+  const std::uint32_t bb = im.backbone;
+  const float eps = im.rms_eps;
+  const auto n = static_cast<std::uint32_t>(lanes.size());
+  if (n == 0 || n > kMaxLanes)
+    return fail("MTP draft batch width");
+  std::int32_t tokens[kMaxLanes];
+  for (std::uint32_t i = 0; i < n; ++i) {
+    const Lane& lane = *lanes[i];
+    if (lane.hidden == nullptr || lane.swa_k == nullptr ||
+        lane.swa_v == nullptr || lane.full_k == nullptr ||
+        lane.full_v == nullptr)
+      return fail("MTP cross-attention KV missing");
+    tokens[i] = lane.token;
+  }
+
+  // pre_projection(concat(target embedding, hidden)) -> d_h
+  kernels::EmbedScale(target.embed, target.embed_type, tokens, im.d_emb, n, bb,
+                      target.embed_scale, s);
+  for (std::uint32_t i = 0; i < n; ++i)
+    hipLaunchKernelGGL(
+        ConcatTwoKernel, dim3((2u * bb + 255u) / 256u), dim3(256), 0, s,
+        im.d_emb + static_cast<std::size_t>(i) * bb, lanes[i]->hidden,
+        im.d_pre_in + static_cast<std::size_t>(i) * 2u * bb, bb);
+  kernels::GemvBatched(im.pre.dev, im.pre.type, im.pre.row_bytes, 2ull * bb,
+                       im.d_pre_in, im.d_h, n, kHidden, 0.0F, s);
+
+  for (std::uint32_t il = 0; il < kLayers; ++il) {
+    const auto& L = im.layer[il];
+    const bool swa = L.hd == kHeadDimSwa;
+    const std::uint32_t width = kHeads * L.hd;
+    kernels::RmsNorm(im.d_h, L.attn_norm, im.d_norm, n, kHidden, eps, s);
+    kernels::GemvBatched(L.wq.dev, L.wq.type, L.wq.row_bytes, kHidden,
+                         im.d_norm, im.d_q, n, width, 0.0F, s);
+    for (std::uint32_t i = 0; i < n; ++i) {
+      const Lane& lane = *lanes[i];
+      float* q = im.d_q + static_cast<std::size_t>(i) * width;
+      kernels::PrepAttnQkv(q, nullptr, nullptr, L.wq_norm, nullptr, nullptr,
+                           nullptr, nullptr, 1u, kHeads, 0u, false, false, L.hd,
+                           L.hd, lane.position,
+                           swa ? target.rope_theta_swa : target.rope_theta_full,
+                           swa ? nullptr : target.rope_freqs_full, eps, s);
+      kernels::AttentionCross(
+          q, static_cast<const __half*>(swa ? lane.swa_k : lane.full_k),
+          static_cast<const __half*>(swa ? lane.swa_v : lane.full_v),
+          im.d_attn + static_cast<std::size_t>(i) * width, 1u, lane.position,
+          lane.position, kHeads,
+          swa ? target.swa_kv_heads : target.full_kv_heads, L.hd,
+          swa ? target.swa_stride : target.full_stride,
+          swa ? target.sliding_window : 0u, s);
+    }
+    kernels::GemvBatched(L.wo.dev, L.wo.type, L.wo.row_bytes, width, im.d_attn,
+                         im.d_proj, n, kHidden, 0.0F, s);
+    kernels::RmsNormAdd(im.d_proj, L.post_attn_norm, im.d_h, n, kHidden, eps,
+                        1.0F, s);
+    kernels::RmsNorm(im.d_h, L.ffn_norm, im.d_norm, n, kHidden, eps, s);
+    if (L.w_gate.type == L.w_up.type) {
+      kernels::GemvGateUpSwiglu(L.w_gate.dev, L.w_up.dev, L.w_gate.type,
+                                L.w_gate.row_bytes, kHidden, im.d_norm,
+                                im.d_ffn, n, kFf, s);
+    } else {
+      float* up = im.d_ffn + static_cast<std::size_t>(n) * kFf;
+      kernels::GemvBatched(L.w_gate.dev, L.w_gate.type, L.w_gate.row_bytes,
+                           kHidden, im.d_norm, im.d_ffn, n, kFf, 0.0F, s);
+      kernels::GemvBatched(L.w_up.dev, L.w_up.type, L.w_up.row_bytes, kHidden,
+                           im.d_norm, up, n, kFf, 0.0F, s);
+      kernels::GeluTanhSwiglu(im.d_ffn, up, static_cast<std::size_t>(n) * kFf,
+                              s);
+    }
+    kernels::GemvBatched(L.w_down.dev, L.w_down.type, L.w_down.row_bytes, kFf,
+                         im.d_ffn, im.d_proj, n, kHidden, 0.0F, s);
+    kernels::RmsNormAdd(im.d_proj, L.post_ffw_norm, im.d_h, n, kHidden, eps,
+                        L.lscale_val, s);
+  }
+
+  // output_norm feeds both the tied LM head and the feedback projection.
+  kernels::RmsNorm(im.d_h, im.out_norm, im.d_norm, n, kHidden, eps, s);
+  kernels::GemvQkv(im.post.dev, im.post.type, im.post.row_bytes, bb,
+                   im.tok_embd.dev, im.tok_embd.type, im.tok_embd.row_bytes,
+                   nullptr, 0, 0, im.vocab, kHidden, im.d_norm, im.d_feedback,
+                   im.d_logits, nullptr, n, s);
+  hipLaunchKernelGGL(DraftTopKernel, dim3(kTopParts, n), dim3(kTopThreads), 0,
+                     s, im.d_logits, im.d_top, im.vocab);
+  DraftTop top[kMaxLanes * kTopParts];
+  if (hipMemcpy(top, im.d_top, n * kTopParts * sizeof(DraftTop),
+                hipMemcpyDeviceToHost) != hipSuccess)
+    return fail("MTP draft download failed");
+  for (std::uint32_t i = 0; i < n; ++i) {
+    const DraftTop* parts = top + static_cast<std::size_t>(i) * kTopParts;
+    DraftTop best = parts[0];
+    for (std::uint32_t k = 1; k < kTopParts; ++k)
+      if (parts[k].value > best.value)
+        best = parts[k];
+    float sum = 0.0F;
+    for (std::uint32_t k = 0; k < kTopParts; ++k)
+      sum += parts[k].sum * std::exp(parts[k].value - best.value);
+    if (best.index < 0 || static_cast<std::uint32_t>(best.index) >= im.vocab ||
+        !(sum > 0.0F))
+      return fail("MTP draft logits are not finite");
+    lanes[i]->token = best.index;
+    lanes[i]->probability = 1.0F / sum;
+    lanes[i]->hidden = im.d_feedback + static_cast<std::size_t>(i) * bb;
+  }
   return true;
 #else
-  (void)raw_hidden;
-  (void)norm_w;
-  (void)eps;
-  return false;
-#endif
-}
-
-const float* MtpDrafter::TargetNorm() const {
-#if defined(ENGINE_ENABLE_HIP)
-  return impl_->d_tgt_hn;
-#else
-  return nullptr;
-#endif
-}
-
-bool MtpDrafter::Step(const float* tgt_emb, const float* tgt_hidden,
-                      const void* swa_k, const void* swa_v,
-                      std::uint32_t swa_stride, std::uint32_t swa_kv_heads,
-                      const void* full_k, const void* full_v,
-                      std::uint32_t full_stride, std::uint32_t full_kv_heads,
-                      std::uint32_t kv_len, std::uint32_t rope_pos,
-                      std::uint32_t sliding_window, float rope_theta_swa,
-                      float rope_theta_full, const float* rope_freqs_full,
-                      float* feedback_hidden, std::int32_t* d_out_token,
-                      std::string* error_msg) {
-#if defined(ENGINE_ENABLE_HIP)
-  try {
-    auto& im = *impl_;
-    hipStream_t s = 0;
-    const std::uint32_t bb = im.backbone;
-    const float eps = im.rms_eps;
-
-    // pre_projection(concat(tgt_emb, tgt_hidden)) -> im.d_h
-    hipLaunchKernelGGL(ConcatTwoKernel, dim3((2u * bb + 255u) / 256u),
-                       dim3(256), 0, s, tgt_emb, tgt_hidden, im.d_pre_in, bb);
-    kernels::GemvBatched(im.pre.dev, im.pre.type, im.pre.row_bytes, 2ull * bb,
-                         im.d_pre_in, im.d_h, 1u, kHidden, 0.0F, s);
-
-    const bool bypass_attn = std::getenv("GEMMA4_MTP_NOATTN") != nullptr;
-    const bool bypass_ffn = std::getenv("GEMMA4_MTP_NOFFN") != nullptr;
-    for (std::uint32_t il = 0; il < kLayers; ++il) {
-      const auto& L = im.layer[il];
-      const bool is_swa = (L.hd == kHeadDimSwa);
-      const __half* k = static_cast<const __half*>(is_swa ? swa_k : full_k);
-      const __half* v = static_cast<const __half*>(is_swa ? swa_v : full_v);
-      const std::uint32_t stride = is_swa ? swa_stride : full_stride;
-      const std::uint32_t kvh = is_swa ? swa_kv_heads : full_kv_heads;
-      if (k == nullptr || v == nullptr || kvh == 0) {
-        throw std::runtime_error("MTP cross-attention KV missing");
-      }
-
-      kernels::RmsNorm(im.d_h, L.attn_norm, im.d_norm, 1u, kHidden, eps, s);
-      kernels::GemvBatched(L.wq.dev, L.wq.type, L.wq.row_bytes, kHidden,
-                           im.d_norm, im.d_q, 1u, kHeads * L.hd, 0.0F, s);
-      kernels::PrepAttnQkv(im.d_q, nullptr, nullptr, L.wq_norm, nullptr,
-                           nullptr, nullptr, nullptr, 1u, kHeads, 0u, false,
-                           false, L.hd, L.hd, rope_pos,
-                           is_swa ? rope_theta_swa : rope_theta_full,
-                           (!is_swa ? rope_freqs_full : nullptr), eps, s);
-
-      if (bypass_attn) {
-        (void)hipMemsetAsync(
-            im.d_attn, 0, static_cast<std::size_t>(kHeads) * L.hd * sizeof(float),
-            s);
-      } else {
-        kernels::AttentionCross(im.d_q, k, v, im.d_attn, 1u, rope_pos, kv_len,
-                                kHeads, kvh, L.hd, stride,
-                                is_swa ? sliding_window : 0u, s);
-      }
-
-      kernels::GemvBatched(L.wo.dev, L.wo.type, L.wo.row_bytes, kHeads * L.hd,
-                           im.d_attn, im.d_proj, 1u, kHidden, 0.0F, s);
-      kernels::RmsNormAdd(im.d_proj, L.post_attn_norm, im.d_h, 1u, kHidden, eps,
-                          1.0F, s);
-
-      if (!bypass_ffn) {
-        kernels::RmsNorm(im.d_h, L.ffn_norm, im.d_norm, 1u, kHidden, eps, s);
-        if (L.w_gate.type == L.w_up.type &&
-            std::getenv("GEMMA4_NO_WAVE32_GEMV") == nullptr) {
-          kernels::GemvGateUpSwiglu(L.w_gate.dev, L.w_up.dev, L.w_gate.type,
-                                    L.w_gate.row_bytes, kHidden, im.d_norm,
-                                    im.d_ffn, 1u, kFf, s);
-        } else {
-          kernels::GemvBatched(L.w_gate.dev, L.w_gate.type, L.w_gate.row_bytes,
-                               kHidden, im.d_norm, im.d_ffn, 1u, kFf, 0.0F, s);
-          kernels::GemvBatched(L.w_up.dev, L.w_up.type, L.w_up.row_bytes,
-                               kHidden, im.d_norm, im.d_ffn + kFf, 1u, kFf,
-                               0.0F, s);
-          kernels::GeluTanhSwiglu(im.d_ffn, im.d_ffn + kFf, kFf, s);
-        }
-        kernels::GemvBatched(L.w_down.dev, L.w_down.type, L.w_down.row_bytes,
-                             kFf, im.d_ffn, im.d_proj, 1u, kHidden, 0.0F, s);
-        kernels::RmsNormAdd(im.d_proj, L.post_ffw_norm, im.d_h, 1u, kHidden,
-                            eps, L.lscale_val, s);
-      } else if (L.lscale_val != 1.0F) {
-        kernels::LayerScale(im.d_h, L.lscale_val, kHidden, s);
-      }
-    }
-
-    // CRITICAL (gemma4-assistant.cpp parity): output_norm runs BEFORE both
-    // output (tied LM head) AND nextn_proj_post (feedback_hidden)!
-    kernels::RmsNorm(im.d_h, im.out_norm, im.d_norm, 1u, kHidden, eps, s);
-    if (feedback_hidden != nullptr) {
-      kernels::GemvQkv(im.post.dev, im.post.type, im.post.row_bytes, bb,
-                       im.tok_embd.dev, im.tok_embd.type, im.tok_embd.row_bytes,
-                       nullptr, 0, 0, im.vocab, kHidden, im.d_norm,
-                       feedback_hidden, im.d_logits, nullptr, 1u, s);
-    } else {
-      kernels::GemvBatched(im.tok_embd.dev, im.tok_embd.type,
-                           im.tok_embd.row_bytes, kHidden, im.d_norm,
-                           im.d_logits, 1u, im.vocab, 0.0F, s);
-    }
-    q38::Argmax(im.d_logits, im.d_argmax_scratch, d_out_token, 1u, im.vocab, s);
-    return true;
-  } catch (const std::exception& e) {
-    if (error_msg != nullptr) *error_msg = e.what();
-    return false;
-  }
-#else
-  (void)tgt_emb;
-  (void)tgt_hidden;
-  (void)swa_k;
-  (void)swa_v;
-  (void)swa_stride;
-  (void)swa_kv_heads;
-  (void)full_k;
-  (void)full_v;
-  (void)full_stride;
-  (void)full_kv_heads;
-  (void)kv_len;
-  (void)rope_pos;
-  (void)sliding_window;
-  (void)rope_theta_swa;
-  (void)rope_theta_full;
-  (void)rope_freqs_full;
-  (void)feedback_hidden;
-  (void)d_out_token;
-  if (error_msg != nullptr) *error_msg = "MTP requires the HIP build";
+  (void)target;
+  (void)lanes;
+  if (error_msg != nullptr)
+    *error_msg = "MTP requires the HIP build";
   return false;
 #endif
 }

@@ -2,18 +2,19 @@
 #include "src/models/gemma4/vision.hpp"
 #define MBUFO_MODELS_GEMMA4_ENGINE_HPP_
 
+#include <hip/hip_runtime.h>
+
 #include <cstdint>
-#include "src/core/compute/attention/flash_decode_kernel.hpp"
-#include "src/core/engine/device_memory_owner.hpp"
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
-#include <hip/hip_runtime.h>
-
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+#include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
+#include "src/models/gemma4/mtp.hpp"
 #include "src/models/gemma4/weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
@@ -107,6 +108,9 @@ private:
   // eject actually returns UMA residency; previously these were cleared
   // without freeing and leaked ~100GiB across load/eject cycles.
   mutable std::vector<void*> device_allocations_;
+  // The MTP head its sessions share, and the file it came from.
+  std::weak_ptr<MtpDrafter> mtp_;
+  std::string mtp_path_;
   std::unique_ptr<Gemma4Vision> vision_;
 
   friend class Session;
@@ -180,6 +184,40 @@ public:
                                       std::uint32_t n_draft,
                                       std::vector<std::int32_t>* out,
                                       std::string* error_msg = nullptr);
+  /// One session of a joint pass: its next token and the drafts after it.
+  struct JointLane {
+    Session* session{nullptr};
+    std::int32_t token{0};
+    std::uint32_t max_drafts{0};
+    std::vector<std::int32_t> drafts;  ///< DraftBatch
+    std::vector<std::int32_t> best;    ///< VerifyBatch: argmax after each row
+    std::uint32_t row{0};              ///< first of its rows in the pass
+    std::uint32_t accepted{0};         ///< caller, before CommitBatch
+
+    [[nodiscard]] std::uint32_t Rows() const noexcept {
+      return 1U + static_cast<std::uint32_t>(drafts.size());
+    }
+  };
+  /// Most drafts of one session in a joint pass.
+  static constexpr std::uint32_t kMaxLaneDrafts = 7;
+  /// Rows (tokens and drafts of all sessions) one joint pass takes.
+  [[nodiscard]] std::uint32_t JointRows() const;
+  /// Drafts for every lane with max_drafts > 0, all lanes in each step of the
+  /// MTP head, and keeps the drafts worth verifying: those most likely to be
+  /// accepted, by the head's own probabilities.
+  [[nodiscard]] static bool DraftBatch(std::span<JointLane> lanes,
+                                       std::string* error_msg = nullptr);
+  /// Runs every lane's token and drafts in one pass that reads each weight
+  /// once. The sessions stay where they were until CommitBatch; a failure
+  /// leaves them invalid.
+  [[nodiscard]] static bool VerifyBatch(std::span<JointLane> lanes,
+                                        std::string* error_msg = nullptr);
+  /// The logits after `draft` accepted drafts of a verified lane.
+  [[nodiscard]] static bool JointLogits(std::span<const JointLane> lanes,
+                                        std::size_t lane, std::size_t draft,
+                                        std::span<float> out);
+  /// Keeps each lane's token and `accepted` drafts, as if evaluated alone.
+  [[nodiscard]] static bool CommitBatch(std::span<const JointLane> lanes);
   /// Resolves the anchor token for an MTP round (pending correction or a
   /// fresh greedy sample) and snapshots its target hidden state, mirroring
   /// the preamble of SpeculativeRound. Used by the unified draft backend.
@@ -223,6 +261,19 @@ private:
                          bool media_chunk = false);
   static void ForwardLayerPre(Session& s, std::uint32_t il, std::uint32_t n,
                               std::uint32_t start_pos, hipStream_t stream);
+  static void ProjectQkv(Session& s, std::uint32_t il, std::uint32_t n,
+                         hipStream_t stream);
+  static void StoreQkv(Session& s, std::uint32_t il, std::uint32_t n,
+                       std::uint32_t start_pos, float* q, float* k, float* v,
+                       hipStream_t stream);
+  static void AttendRows(Session& s, std::uint32_t il, std::uint32_t n,
+                         std::uint32_t start_pos, const float* q, float* out,
+                         hipStream_t stream);
+  /// The KV caches the MTP head reads for a session of `length` tokens.
+  [[nodiscard]] bool DraftSource(std::uint32_t length,
+                                 MtpDrafter::Target* target,
+                                 MtpDrafter::Lane* lane,
+                                 std::string* error_msg);
   static void ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
                                std::uint32_t start_pos, hipStream_t stream);
   static void ForwardLayerPost(Session& s, std::uint32_t il, std::uint32_t n,

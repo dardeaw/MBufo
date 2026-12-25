@@ -32,7 +32,7 @@ Latest results only. Details of each model are in its card,
 | Qwen3.8 27B | `UD-Q4_K_XL`, DFlash2 | 564 @2K, 391 @128K | 22–54; 8 clients 79 in total | llama.cpp `b11069` | Pass | [Card](models/qwen3.8-27b/BENCHMARKS.md) |
 | DeepSeek V4 Flash | `IQ2XXS` | 485 @2K, 280 @128K | 16.3 plain, 18–27 with DSpark | antirez/ds4 `0aaea5a2` | Pass | [Card](models/deepseek-v4-flash/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | `Q4_0`, MTP | — | — | llama.cpp | Pass | [Card](models/gemma-4-26b/BENCHMARKS.md) |
-| Gemma 4 12B | `Q4_K_M` | — | — | — | Pass (text only, 32K context) | [Card](models/gemma-4-12b/BENCHMARKS.md) |
+| Gemma 4 12B | `Q4_K_M`, MTP | — | — | — | Pass | [Card](models/gemma-4-12b/BENCHMARKS.md) |
 | GPT-OSS 20B | — | — | — | — | Tools pass; one greedy case still loops | [Card](models/gpt-oss-20b/BENCHMARKS.md) |
 | Laguna XS 2.1 | — | — | — | — | Pass | [Card](models/laguna-xs-2.1/BENCHMARKS.md) |
 | Llama 3.1 8B | — | — | — | — | Pass | [Card](models/llama-3.1-8b/BENCHMARKS.md) |

@@ -10,7 +10,7 @@
 // under "gemma4-mtp" as a session-bound backend (see draft_registry.hpp).
 //
 // Lifecycle mapping onto IDraftBackend:
-//   Propose(...)          -> ProposeDrafts(): runs the MTP Step chain and
+//   Propose(...)          -> ProposeDrafts(): runs the MTP draft chain and
 //                            returns greedy draft tokens (temperature-0 path;
 //                            sampled proposals are unsupported, matching the
 //                            engine which only speculates greedily).
@@ -24,7 +24,7 @@
 //                            No target KV is ever discarded.
 //   Snapshots             -> unsupported (Gemma4 sessions expose no
 //                            continuation snapshots); base throws.
-//   RequiresTargetHiddenStates() == true: every Step consumes the target
+//   RequiresTargetHiddenStates() == true: every draft step consumes the target
 //                            hidden state of the preceding token.
 //
 // Draft KV policy: the adapter operates on the session's existing KV
@@ -110,9 +110,8 @@ class GemmaMtpDraftBackend final : public speculative::IDraftBackend {
   void Reset() noexcept override;
 
   /// Native-shape greedy propose used by Session::SpeculativeRound: drafts
-  /// up to n_draft tokens after `cur` at KV position `old_length`. Moved
-  /// verbatim from the draft loop of SpeculativeRound (same
-  /// MtpDrafter::Step sequence). `times` feeds the GEMMA4_MTP_TIMING print.
+  /// up to n_draft tokens after `cur` at KV position `old_length`. `times`
+  /// feeds the GEMMA4_MTP_TIMING print.
   [[nodiscard]] bool ProposeDrafts(std::int32_t cur, std::uint32_t n_draft,
                                    std::uint32_t old_length,
                                    std::vector<std::int32_t>* draft,

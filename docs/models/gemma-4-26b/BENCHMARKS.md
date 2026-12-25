@@ -59,70 +59,39 @@ cache ~10.7 GiB of unified RAM, 46 GiB+ still free, zero OOM), but a single
 226k-token prompt spends long wall-clock time in the 5 full-attention layers.
 Correctness holds; it is a latency, not a capability, limit.
 
-## 2. MTP speculative decoding — throughput & acceptance
+## 2. Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
-Measured across short-prompt (Essay), long-KV (p2k) and very-long-KV (p8k)
-regimes. Greedy, temp 0. "Accepted/round" is the mean number of draft tokens
-committed per speculative round.
+`--sessions 8 -c 32768`, kv f16, MTP on. The tool's default prompt
+(repeat code, then write an article), 256 output tokens, temp 0, 1 warm-up:
 
-| Scenario | Prompt tokens | Draft config | Prefill tok/s | Decode tok/s | Speedup | Accepted/round | Rounds |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Essay | 119 | Baseline (no MTP) | 1,074.2 | **62.2** | baseline | — | — |
-| Essay | 119 | **MTP d=3** | 1,114.3 | **74.2** | **+19.3%** | 1.15 | 60 |
-| Essay | 119 | **MTP d=4** | 1,108.1 | **74.3** | **+19.5%** | 1.46 | 52 |
-| Essay | 119 | MTP d=5 | 1,090.2 | 68.5 | +10.1% | 1.67 | 49 |
-| p2k | 2,252 | Baseline (no MTP) | 2,617.9 | **56.9** | baseline | — | — |
-| p2k | 2,252 | **MTP d=3** | 2,634.0 | **86.2** | **+51.5%** 🚀 | 1.78 | 46 |
-| p2k | 2,252 | MTP d=4 | 2,637.1 | 78.2 | +37.4% | 1.98 | 44 |
-| p2k | 2,252 | MTP d=5 | 2,619.3 | 69.8 | +22.7% | 2.05 | 43 |
-| p8k | 8,076 | Baseline (no MTP) | 2,444.1 | **50.2** | baseline | — | — |
-| p8k | 8,076 | **MTP d=3** | 2,397.4 | **75.7** | **+50.8%** 🚀 | 1.74 | 47 |
-| p8k | 8,076 | MTP d=4 | 2,464.9 | 67.4 | +34.3% | 1.79 | 34 |
-
-### Findings
-
-1. **MTP decode reaches 74.2–86.2 tok/s**, faster in every regime.
-2. **Best draft length is `d=3`.** It gives the highest net throughput and
-   **+50% decode speedup at long KV** (p2k/p8k), committing 1.74–1.78 tokens
-   per round. `d=4` reaches the highest raw acceptance (up to 1.98) but pays a
-   slightly larger verify cost, so its net gain is a touch lower.
-3. **Long KV is where MTP pays.** Short prompts (Essay) see +19%; long prompts
-   (p2k/p8k) see +50%, because a longer committed prefix amortizes the fixed
-   per-round overhead better.
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s | Draft accepted / proposed |
+| --- | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| 1 | 2 | 90.6 | 96.4 | 10.5 / 11.1 ms | 2.83 / 2.97 s | 1,835 | 393 / 677 |
+| 2 | 4 | 121.0 | 66.5 | 15.3 / 16.3 ms | 4.20 / 4.45 s | 1,841 | 708 / 937 |
+| 4 | 8 | 132.4 | 36.8 | 27.6 / 28.0 ms | 7.63 / 7.74 s | 1,829 | 1,000 / 1,146 |
+| 8 | 16 | 134.6 | 18.8 | 54.2 / 57.2 ms | 14.85 / 15.34 s | 1,819 | 1,980 / 2,222 |
 
 ## 3. Prefill / decode vs llama.cpp (reference)
 
 Same Q4_0 weights, same paris/p8k prompts, greedy. MBufo's dedicated engine
-beats llama.cpp on prefill and is competitive on decode before MTP; with MTP
-`d=3` at long KV it overtakes.
+beats llama.cpp on prefill.
 
 | Metric | llama.cpp (reference) | MBufo (this build) | Delta |
 | --- | ---: | ---: | ---: |
 | Prefill p8k (tok/s) | 1323.13 | 2444.1 | **+85%** |
 | Decode baseline (tok/s) | 60.92 | 50.2 | −18% (pre-MTP) |
-| Decode MTP d=3 p8k (tok/s) | — | 75.7 | beats reference |
 
 ## Reproduction
 
 ```sh
-# Tool-calling ladder (0–16k, 15 cases)
+# Tool-calling ladder (0-16k, 15 cases)
 python3 tools/bench/tool_ladder.py --port 8798 --model g4
 
-# MTP throughput matrix (essay / p2k / p8k × d=3/4/5)
-mbufo serve llm --multi-model \
-  -m gemma-4-26B-A4B-it-Q4_0.gguf \
-  --served-model-name g4 --context 262144 -j 4
-# then drive /v1/chat/completions with the essay/p2k/p8k prompts, temp 0,
-# toggling the MTP draft depth via the engine's draft-tokens setting.
+# Multi-stream throughput
+mbufo serve llm --model gemma-4-26B-A4B-it-Q4_0.gguf \
+  --speculative mtp --mtp-model mtp-gemma-4-26B-A4B-it.gguf \
+  --served-model-name g4 --sessions 8 -c 32768 --kv-quant f16 -p 8798
+python3 tools/bench/serving_bench.py throughput \
+  --base-url http://127.0.0.1:8798 --model g4 --concurrency 1,2,4,8 \
+  --max-tokens 256 --temperature 0
 ```
-
-## Caveats
-
-- These are single-stream correctness/throughput screens; they isolate the
-  Gemma 4 engine and its MTP path. Concurrency (the mixed-batch multi-model
-  headline) is measured on the Flash-Next card and is the next qualification
-  step for Gemma 4.
-- The 32k–64k ladder inflation is a tokenizer artifact of the filler, not a
-  model limit; MBufo serves to 262k without OOM.
-- Gemma 4 is a *supplement*. Flash-Next remains the primary model family and
-  the reference for MBufo's concurrency claims.

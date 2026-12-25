@@ -1,41 +1,22 @@
 # Gemma 4 12B benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory. Text-only card for the
-**Gemma 4 12B** GGUF on the dedicated Gemma4 engine (same engine family as
-[Gemma 4 26B-A4B](../gemma-4-26b/BENCHMARKS.md)).
+AMD Strix Halo `gfx1151`, 128 GiB unified memory. `gemma-4-12b-it-Q4_K_M.gguf`
+with the MTP draft head `mtp-gemma-4-12b-it.gguf`.
 
-## Hardware & build
+## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
-| Item | Value |
-| --- | --- |
-| Device | AMD Ryzen AI MAX+ 395 / Radeon 8060S (`gfx1151`) |
-| Memory | 128 GiB unified |
-| Engine | MBufo dedicated Gemma4 engine (HIP) |
-| Weights | `gemma-4-12b-it-Q4_K_M.gguf` (7,121,861,440 bytes) |
-| Invocation | `POST /admin/load` with `max_context=32768, session_count=1` |
+`--sessions 8 -c 32768`, kv f16, MTP on. The tool's default prompt
+(repeat code, then write an article), 256 output tokens, temp 0, 1 warm-up:
 
-## Measured
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s | Draft accepted / proposed |
+| --- | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| 1 | 2 | 68.9 | 76.7 | 13.1 / 13.4 ms | 3.71 / 3.77 s | 764 | 396 / 590 |
+| 2 | 4 | 105.4 | 63.1 | 16.2 / 16.2 ms | 4.86 / 4.88 s | 758 | 791 / 1,214 |
+| 4 | 8 | 136.1 | 43.4 | 23.5 / 24.2 ms | 7.47 / 7.70 s | 739 | 1,573 / 2,462 |
+| 8 | 16 | 162.8 | 27.2 | 40.9 / 41.9 ms | 12.51 / 12.62 s | 733 | 2,851 / 3,724 |
 
-| Check | Result |
-| --- | --- |
-| Load (32K ctx, 1 session) | PASS, 16,833 ms, estimated resident 7,728 MiB |
-| Tool call (forced, get_weather Paris) | PASS — `finish_reason=tool_calls`, arguments `{"city":"Paris"}` |
-| Load (131072 ctx, 2 sessions) | **OOM**: full-length KV/staging allocation exhausts unified RAM; process killed and auto-restarted by systemd. Use 32K/1-session for this model. |
-| Vision (image_url request) | **Unsupported in engine**: HTTP layer rejects `--mmproj` for `gemma4` (`inference_backend.cpp`: "Gemma4 HTTP models do not support --mmproj"); returns 400 `model does not support image input`. |
+## Load
 
-## Vision status / TODO
-
-Gemma 4 12B is natively multimodal upstream, and `mmproj-F16.gguf`
-(175,115,840 bytes, unsloth/gemma-4-12B-it-GGUF) has been fetched and stored
-next to the weights
-(`<models>/gemma-4-12b/`). The MBufo Gemma4 engine has no
-vision tower path yet (text artifact must not carry `v.`/`mm.` tensors,
-`src/models/gemma4/weights.cpp`), so image input stays rejected until the
-engine grows a projector/encoder path. The admin catalog must not badge
-VISION for Gemma4 until then.
-
-## TODO
-
-- [ ] Prefill/decode tok/s ladder at 32K (pp/tg) vs llama.cpp.
-- [ ] Tool ladder 0–24k (same suite as 26B card).
-- [ ] Engine vision support (mmproj loader + encoder) — currently text-only.
+| Context | Sessions | Load time | Estimated resident |
+| ---: | ---: | ---: | ---: |
+| 32,768 | 1 | 16.8 s | 7,728 MiB |
