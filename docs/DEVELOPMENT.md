@@ -76,7 +76,7 @@ tree), `deepseek-gpu` and `qwen-gpu-kernel-oracle`. Definitions live in
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `ENGINE_ENABLE_HIP` | `ON` | Build the gfx1151 HIP backend; only `gfx1151` is accepted |
+| `ENGINE_ENABLE_HIP` | `ON` | Build the HIP backend (`gfx1150`/`gfx1151`/`gfx1152`/`gfx1153` accepted) |
 | `BUILD_TESTING` | `OFF` | Build correctness tests |
 | `MBUFO_BUILD_TOOLS` | `OFF` | Build kernel benchmarks and tuning executables |
 | `MBUFO_ENABLE_WARNINGS` | `ON` | Compiler warnings |
