@@ -1,6 +1,6 @@
 # MBufo
 
-专为 AMD Strix Halo（`gfx1151`）打造的高并发推理引擎，面向生产环境，在公平调度下同时服务多种模型与多种量化格式，并以 FlashAttention、Split-K 解码注意力和高效的 KV 缓存压缩节省内存。
+面向 Linux 与 Windows 的 AMD Ryzen AI／XDNA2 APU（`gfx1150`/`gfx1151`/`gfx1152`/`gfx1153`）高并发多模态推理引擎，支持 GPU、NPU 与 CPU 异构后端，在公平调度下同时服务多种模型与量化格式，并以 FlashAttention、Split-K 解码注意力和高效的 KV 缓存压缩节省内存。
 
 最初源自 [gufo](https://github.com/gufo-org/gufo)，之后已大幅重写。
 
@@ -29,7 +29,8 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 - **高效 KV 缓存**（[§3](#3-低精度计算与成本优化)）：分块 INT8 与 4-bit 紧凑布局，KV 内存约减半（256K 会话：F16 6.44 GB → Q8 3.42 GB → Q4 1.81 GB）。
 - **低精度计算与量化格式**（[§3](#3-低精度计算与成本优化)）：支持 K 系列、IQ4、MXFP4、ROCmFP4 等降低内存带宽与成本，详见[模型总清单](docs/MODEL_CATALOG.zh-CN.md)。
 - **多模型 MCP Server**（[§4](#4-启动admin-与-mcp-指南)）：单一端点统一整合 MCP 工具，涵盖对话、视觉、OCR、ASR、TTS、决策、向量嵌入、重排与生图等所有已加载模型（[启动与 MCP 配置指南](docs/SETUP_AND_MCP.zh-CN.md)）。
-- **双操作系统支持（Linux 与 Windows）**：原生支持 Linux（Strix Halo）与 Windows（Krackan / Strix Halo，含 `mbufo-tray` 系统托盘启动器），共用同一套 `/admin` 控制台、OpenAI 兼容 API 与 XDNA2 NPU kernel（[Windows NPU 移植说明](docs/WINDOWS_NPU_PORT.md)）。
+- **AMD APU 与 NPU 家族覆盖**：涵盖 Strix Halo（`gfx1151`，已实机验证）、Kraken Point / Krackan（`gfx1152`，已实机验证）、Strix Point（`gfx1150`）与 Gorgon Halo（Ryzen AI Max+ 400 系列）及 XDNA2 NPU。
+- **双操作系统支持（Linux 与 Windows）**：原生支持 Linux 与 Windows（含 `mbufo-tray` 系统托盘启动器），共用同一套 `/admin` 控制台、OpenAI 兼容 API 与 XDNA2 NPU kernel（[Windows NPU 移植说明](docs/WINDOWS_NPU_PORT.md)）。
 - **NPU 异构优化**：大矩阵交给 XDNA2 NPU，吃带宽的工作留在 CPU。与 `FLM v1.0.16` 都用默认值相比：Qwen3.5-4B 输出 1.34 倍、4 个客户端 2.6 倍，Qwen3.5-2B 1.8 倍与 3.1 倍，D3-Decide 1.4 倍，embedding 8 倍，Whisper-V3-Turbo 首次请求 2 倍、热机后相当（[基准测试](docs/BENCHMARKS.md)）。
 
 **目录：** [支持模型](#1-支持模型) · [高并发架构](#2-效能與高并发架构) · [低精度与内存](#3-低精度计算与成本优化) · [启动与 MCP](#4-启动admin-与-mcp-指南) · [性能基准](#性能基准gfx1151-strix-halo) · [构建](#从源码构建) · [文档索引](#文档索引) · [限制](#兼容性与限制)
