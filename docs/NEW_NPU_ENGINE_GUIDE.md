@@ -99,11 +99,11 @@ explicit gaps so future engine work can systematically close parity gaps.
      BOs).
    - Large vocab LM head (`vocab >= 50k`) -> **CPU** (`HostLmHead` Q8 default,
      `HostLmHeadQ4` opt-in fast mode).
-   - Convolutions with many output steps -> **NPU**, several steps per matrix
-     row (`NpuTtsVocoder::StepsPerRow`): the kernels work in 1024 x 1024
-     blocks, so one step per row leaves narrow ones almost empty.
-   - `im2col` / VAE decode convs and small decoders (e.g., Whisper 4L) ->
-     **CPU** (`PoolFor` + `HostQ8Mat`).
+   - Convolutions with many output steps or pixels -> **NPU**, several per
+     matrix row (`NpuTtsVocoder::StepsPerRow`, `WindowConv2d` for images): the
+     kernels work in 1024 x 1024 blocks, so one per row leaves narrow ones
+     almost empty.
+   - Small decoders (e.g., Whisper 4L) -> **CPU** (`PoolFor` + `HostQ8Mat`).
    - Norm / residual / RoPE / GELU / BF16 pack -> **CPU** (`PoolFor` +
      `npu_host_bf16.hpp`).
 3. **Export or reuse `.xclbin` kernels** (section 4). Always match native

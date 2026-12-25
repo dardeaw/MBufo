@@ -1,6 +1,7 @@
-# Z-Image-Turbo benchmarks (NPU + CPU VAE)
+# Z-Image-Turbo benchmarks (NPU)
 
-Execution path: **XDNA2 NPU** DiT + text encoder with **CPU `PoolFor` VAE** (`da1902f4`). FLM v1.0.16 comparison: **N/A**.
+Execution path: **XDNA2 NPU** DiT, text encoder and VAE convolutions; the VAE's
+norms and attention run on the CPU. FLM v1.0.16 comparison: **N/A**.
 
 ## `.55` Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
 
@@ -25,6 +26,20 @@ Execution path: **XDNA2 NPU** DiT + text encoder with **CPU `PoolFor` VAE** (`da
 The text encoder is released before denoising on this host, so every new prompt
 costs about 19 s. Over 1536 tokens, attention uses the 4608 kernel (about 96 ms
 per call instead of 22 ms). Speed on Linux has not been re-measured.
+
+## VAE on the NPU (Krackan XDNA2, 2026-12-25)
+
+Each matrix row now computes a patch of output pixels, so the 1024 x 1024
+kernels run full. Decode time of the VAE alone:
+
+| Output | Host fp32 | **NPU (default)** |
+| --- | ---: | ---: |
+| `256×384` | 2.23 s | **0.84 s** |
+
+Images match the host decode at 51.3 dB (`512×512`) and 51.8 dB (`256×384`) PSNR.
+The first decode after loading also packs the weights (about 0.6 s); the server's
+warm-up does that. The `.55` table above compares the former one-pixel-per-row
+NPU path; the new one has not been measured on Linux.
 
 ## Default steps and size (2026-12-25)
 

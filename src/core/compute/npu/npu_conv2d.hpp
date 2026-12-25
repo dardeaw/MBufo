@@ -16,19 +16,18 @@
 // threads (ParFor).
 
 #include <algorithm>
-#include <cstdlib>
+#include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "src/core/compute/npu/npu_host_bf16.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_op_graph.hpp"
-#include <chrono>
-#include <map>
-#include <string>
-
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 
 namespace mbufo::core::npu {
@@ -105,6 +104,136 @@ struct Conv2dWeights {
                                      std::size_t cout, std::size_t k, Conv2dWeights* out, std::string* err,
                                      bool cpu_only = false, std::size_t group = 1) {
   return PackConv2dRect(eng, w, bias, cin, cout, k, k, out, err, cpu_only, group);
+}
+
+/// Stride-1, "same"-padded convolution whose matrix rows each produce a
+/// `gy` x `gx` patch of output pixels from the one input window they share.
+/// One pixel per row leaves most of a 1024 x 1024 NPU block empty; a patch
+/// fills it, so the same dispatch does several pixels.
+struct WindowConv2d {
+  QuantWeightMatrix qm;
+  std::size_t cin{0}, cout{0}, k{0}, gy{1}, gx{1};
+  std::vector<float> bias;  // gy * gx * cout values
+};
+
+/// w: [cout, cin, k, k] row-major, k odd; bias: [cout]. Chooses the patch.
+[[nodiscard]] inline bool PackWindowConv2d(NpuQuantGemmEngine* eng,
+                                           const float* w, const float* bias,
+                                           std::size_t cin, std::size_t cout,
+                                           std::size_t k, WindowConv2d* c,
+                                           std::string* err) {
+  // us per dispatch of 1..4 blocks in K (npu_quant_gemm.cpp)
+  static constexpr double kUs[5] = {0, 111, 182, 259, 316};
+  c->cin = cin;
+  c->cout = cout;
+  c->k = k;
+  double best = 1e30;
+  for (std::size_t gy = 1; gy <= 8; gy *= 2) {
+    for (std::size_t gx = 1; gx <= 16; gx *= 2) {
+      const std::size_t n = gy * gx * cout;
+      const std::size_t in = (gy + k - 1) * (gx + k - 1) * cin;
+      if ((gy * gx > 1 && n > 1024) ||
+          in > 1024 * NpuQuantGemmEngine::kMaxK1024Slices)
+        continue;
+      const std::size_t blocks = (in + 1023) / 1024;
+      const double us = (double(blocks / 4) * kUs[4] + kUs[blocks % 4]) *
+                        double((n + 1023) / 1024) / double(gy * gx);
+      if (us < best * 0.999) {
+        best = us;
+        c->gy = gy;
+        c->gx = gx;
+      }
+    }
+  }
+  const std::size_t gy = c->gy, gx = c->gx, ww = gx + k - 1;
+  const std::size_t K = (gy + k - 1) * ww * cin, N = gy * gx * cout;
+  const std::size_t kp = (K + 255) / 256 * 256, np = (N + 255) / 256 * 256;
+  std::vector<float> m(np * kp, 0.0F);
+  c->bias.resize(N);
+  PoolFor(
+      N,
+      [&](std::size_t b, std::size_t e) {
+        for (std::size_t n = b; n < e; ++n) {
+          const std::size_t co = n % cout, py = n / cout / gx,
+                            px = n / cout % gx;
+          c->bias[n] = bias[co];
+          for (std::size_t ky = 0; ky < k; ++ky)
+            for (std::size_t kx = 0; kx < k; ++kx)
+              for (std::size_t ci = 0; ci < cin; ++ci)
+                m[n * kp + ((py + ky) * ww + px + kx) * cin + ci] =
+                    w[((co * cin + ci) * k + ky) * k + kx];
+        }
+      },
+      16);
+  graph::RoundBfp16Ebs8NK(m.data(), np, kp);
+  if (!eng->PackMatrixNK(m.data(), np, kp, NpuQuantMode::kQ8Bfp16, true, &c->qm,
+                         err, true))
+    return false;
+  // The engine pads activations and drops the padded outputs itself.
+  c->qm.K = K;
+  c->qm.N = N;
+  return true;
+}
+
+/// x: [H * W, cin] -> y: [H * W, cout] (NHWC).
+[[nodiscard]] inline bool RunWindowConv2dNhwc(NpuQuantGemmEngine* eng,
+                                              const WindowConv2d& c,
+                                              const float* x, std::size_t H,
+                                              std::size_t W, float* y,
+                                              std::string* err) {
+  const std::size_t gy = c.gy, gx = c.gx, cin = c.cin, cout = c.cout;
+  const std::size_t pad = c.k / 2, N = gy * gx * cout;
+  const std::size_t rh = (H + gy - 1) / gy, rw = (W + gx - 1) / gx;
+  const std::size_t wide = rw * gx + 2 * pad;  // padded input width
+  const std::size_t span = (gx + c.k - 1) * cin;
+  // Patch rows per Gemm: bounds the BF16 input and fp32 output copies.
+  const std::size_t slab = std::max<std::size_t>(1, 8192 / rw);
+  std::vector<std::uint16_t> in;
+  std::vector<float> out;
+  for (std::size_t s0 = 0; s0 < rh; s0 += slab) {
+    const std::size_t sn = std::min(slab, rh - s0), top = s0 * gy;
+    const std::size_t lines = sn * gy + 2 * pad;
+    in.resize(lines * wide * cin);
+    PoolFor(
+        lines,
+        [&](std::size_t b, std::size_t e) {
+          for (std::size_t l = b; l < e; ++l) {
+            std::uint16_t* d = &in[l * wide * cin];
+            std::fill(d, d + wide * cin, std::uint16_t{0});
+            const std::size_t r = top + l;  // image row + pad
+            if (r >= pad && r - pad < H)
+              PackBf16Row(x + (r - pad) * W * cin, d + pad * cin, W * cin);
+          }
+        },
+        4);
+    out.resize(sn * rw * N);
+    const auto fill = [&](std::size_t row, std::size_t k0, std::size_t n,
+                          std::uint16_t* d) {
+      const std::size_t first = (row / rw * gy * wide + row % rw * gx) * cin;
+      while (n > 0) {
+        const std::size_t line = k0 / span, at = k0 % span;
+        const std::size_t len = std::min(n, span - at);
+        std::memcpy(d, &in[first + line * wide * cin + at],
+                    len * sizeof(std::uint16_t));
+        d += len;
+        k0 += len;
+        n -= len;
+      }
+    };
+    if (!eng->Gemm(fill, sn * rw, c.qm, out.data(), c.bias.data(), err))
+      return false;
+    PoolFor(
+        std::min(sn * gy, H - top),
+        [&](std::size_t b, std::size_t e) {
+          for (std::size_t l = b; l < e; ++l)
+            for (std::size_t rx = 0; rx < rw; ++rx)
+              std::memcpy(y + ((top + l) * W + rx * gx) * cout,
+                          &out[(l / gy * rw + rx) * N + l % gy * gx * cout],
+                          std::min(gx, W - rx * gx) * cout * sizeof(float));
+        },
+        4);
+  }
+  return true;
 }
 
 /// Output geometry of a convolution: per-axis stride and explicit zero padding (top/left/bottom/right).

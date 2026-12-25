@@ -1,6 +1,7 @@
-# FLUX.2-klein-4B benchmarks (NPU + CPU VAE)
+# FLUX.2-klein-4B benchmarks (NPU)
 
-Execution path: **XDNA2 NPU** DiT + text encoder with **CPU `PoolFor` VAE** (`da1902f4`). FLM v1.0.16 comparison: **N/A**.
+Execution path: **XDNA2 NPU** DiT, text encoder and VAE convolutions; the VAE's
+norms and attention run on the CPU. FLM v1.0.16 comparison: **N/A**.
 
 ## `.55` Strix Halo (Linux, XDNA2, Phase 5, 2026-12-20)
 
@@ -35,6 +36,21 @@ Peak private memory is 12.3 GB. The gain comes from submitting GEMM chains
 together, pipelined overlap, threaded AVX-512 host work and reused buffers; see
 the [checklist](../../WINDOWS_NPU_PORT.md#npu-engine-checklist-for-new-models).
 Speed on Linux has not been re-measured with these changes.
+
+## VAE on the NPU (Krackan XDNA2, 2026-12-25)
+
+Each matrix row now computes a patch of output pixels, so the 1024 x 1024
+kernels run full. Decode time of the VAE alone:
+
+| Output | Host fp32 | **NPU (default)** |
+| --- | ---: | ---: |
+| `512×512` | 5.70 s | **2.10 s** |
+| `1024×1024` | — | 8.66 s |
+
+Images match the host decode at 53.5 dB (`512×512`) and 52.3 dB (`256×384`) PSNR.
+The first decode after loading also packs the weights (about 0.6 s); the server's
+warm-up does that. The `.55` table above compares the former one-pixel-per-row
+NPU path; the new one has not been measured on Linux.
 
 ## Correctness
 

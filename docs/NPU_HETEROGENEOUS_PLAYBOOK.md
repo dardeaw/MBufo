@@ -9,7 +9,7 @@
 | `M > 1` Prefill / Encoder GEMM | **NPU** | 算力密集（Qwen3.5、VL、ASR、Whisper、BGE、EmbGemma2、Reranker） |
 | 已有 `fused_layer/*.xclbin` 的 `M=1` Decode | **NPU** | 整層 fuse 單一/少次 dispatch（Qwen3.5-2B/4B、Qwen3-VL-2B） |
 | **大詞表 LM Head (`vocab >= 50k`)** | **CPU (`HostLmHead` Q8 / Q4 VNNI)** | `.55` `qwen3.5-2b-npu` CPU Q8 **`35.85`** 贏 `NpuLmHeadOp` `29.71` (`+6.1 tok/s`)、Q4 **`39.73 tok/s`**；並消除 `4B` req-2 `ERT_CMD_CHAIN` 失敗 |
-| **DiT VAE Decode (`im2col` Conv)** | **CPU (`PoolFor` 單次串流 GroupNorm)** | `.55` 實測雙勝：`FLUX.2-klein-4B` **1.89x**（`2.51` vs `4.75 s`）、`Z-Image-Turbo` **1.97x**（`2.47` vs `4.86 s`） |
+| **DiT VAE Decode 卷積** | **NPU（`WindowConv2d`，一列算多個像素）；GroupNorm／注意力留 CPU** | Krackan 實測 `512×512`：`5.70 s` → **`2.10 s`**。`.55` 先前量的是舊的一列一像素做法（CPU 快 1.9x），新做法尚未在 `.55` 重測 |
 | **小形狀 CPU Decoder (e.g. Whisper 4L)** | **CPU (`HostQ8Mat` VNNI)** | 頻寬減半 + `dpbusd`，decode `105 → 80–85 ms` |
 | **Norm / Residual / RoPE / GELU / BF16 pack** | **CPU (`PoolFor` + AVX-512)** | `npu_host_bf16.hpp` + `RmsNormRowAvx512`；消除 `HostPool` vs `libgomp` 競爭 |
 | **大型 GGUF Chat LLM** | **GPU (HIP)** | 獨立 GPU 引擎軌道 |

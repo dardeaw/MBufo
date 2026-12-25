@@ -1,9 +1,10 @@
 #pragma once
-// AutoencoderKL decoder (Z-Image / FLUX.2 VAE: latent 16, blocks 128/256/512/512,
-// 2 layers per block, 32-group norms) with every convolution and Linear on the
-// NPU (im2col GEMM, npu_conv2d.hpp). Activations are NHWC ([H*W, C]) all the
-// way; GroupNorm, SiLU, the nearest-neighbour upsample, the residual adds and
-// the mid-block softmax attention are multithreaded host steps for now.
+// AutoencoderKL decoder (Z-Image / FLUX.2 VAE: latent 16, blocks
+// 128/256/512/512, 2 layers per block, 32-group norms) with every convolution
+// and Linear on the NPU (WindowConv2d, npu_conv2d.hpp). Activations are NHWC
+// ([H*W, C]) all the way; GroupNorm, SiLU, the nearest-neighbour upsample, the
+// residual adds and the mid-block softmax attention are multithreaded host
+// steps for now.
 
 #include <algorithm>
 #include <algorithm>
@@ -165,8 +166,8 @@ private:
     return rd_.ReadF32(name, n, out, err_);
   }
 
-  Conv2dWeights* Weights(const std::string& name, std::size_t cin,
-                         std::size_t cout, std::size_t k) {
+  const WindowConv2d* Weights(const std::string& name, std::size_t cin,
+                              std::size_t cout, std::size_t k) {
     auto it = cache_.find(name);
     if (it != cache_.end())
       return it->second.get();
@@ -174,8 +175,9 @@ private:
     if (!Load(name + ".weight", cout * cin * k * k, &w) ||
         !Load(name + ".bias", cout, &b))
       return nullptr;
-    auto cw = std::make_unique<Conv2dWeights>();
-    if (!PackConv2d(eng_, w.data(), b.data(), cin, cout, k, cw.get(), err_, !npu_gemm_))
+    auto cw = std::make_unique<WindowConv2d>();
+    if (!PackWindowConv2d(eng_, w.data(), b.data(), cin, cout, k, cw.get(),
+                          err_))
       return nullptr;
     return cache_.emplace(name, std::move(cw)).first->second.get();
   }
@@ -183,13 +185,16 @@ private:
   bool Conv(const std::string& name, std::size_t cin, std::size_t cout,
             std::size_t k, const std::vector<float>& x, std::size_t h,
             std::size_t w, std::vector<float>* y) {
-    Conv2dWeights* cw = Weights(name, cin, cout, k);
+    const WindowConv2d* cw = Weights(name, cin, cout, k);
     if (cw == nullptr)
       return false;
     const auto t0 = std::chrono::steady_clock::now();
+    const double npu0 = eng_->stats().npu_ms;
     y->resize(cout * h * w);
     const bool ok =
-        RunConv2dNhwc(eng_, *cw, x.data(), h, w, y->data(), npu_ms_, err_);
+        RunWindowConv2dNhwc(eng_, *cw, x.data(), h, w, y->data(), err_);
+    if (npu_ms_ != nullptr)
+      *npu_ms_ += eng_->stats().npu_ms - npu0;
     prof.conv_ms += Ms(t0);
     return ok;
   }
@@ -246,11 +251,7 @@ private:
     std::vector<float> q, k, v;
     auto proj = [&](const std::string& nm, const std::vector<float>& in,
                     std::vector<float>* out) -> bool {
-      Conv2dWeights* cw = Weights(nm, c, c, 1);  // Linear [c,c] = 1x1 conv
-      if (cw == nullptr)
-        return false;
-      out->resize(hw * c);
-      return RunConv2dNhwc(eng_, *cw, in.data(), h, w, out->data(), npu_ms_, err_);
+      return Conv(nm, c, c, 1, in, h, w, out);  // Linear [c,c] = 1x1 conv
     };
     if (!proj(p + ".to_q", n, &q) || !proj(p + ".to_k", n, &k) ||
         !proj(p + ".to_v", n, &v))
@@ -310,11 +311,7 @@ private:
     }, 8);
     prof.att_ms += Ms(ta);
     std::vector<float> y;
-    Conv2dWeights* cw = Weights(p + ".to_out.0", c, c, 1);
-    if (cw == nullptr)
-      return false;
-    y.resize(hw * c);
-    if (!RunConv2dNhwc(eng_, *cw, o.data(), h, w, y.data(), npu_ms_, err_))
+    if (!proj(p + ".to_out.0", o, &y))
       return false;
     PoolFor(x->size(), [&](std::size_t b, std::size_t e) {
       for (std::size_t i = b; i < e; ++i)
@@ -325,9 +322,7 @@ private:
 
   NpuQuantGemmEngine* eng_{nullptr};
   NpuShardReader rd_;
-  // Default: fp32 host GEMM (faster than the NPU for the VAE, Stage 52). MBUFO_VAE_NPU=1 selects the NPU GEMM.
-  bool npu_gemm_{std::getenv("MBUFO_VAE_NPU") != nullptr};
-  std::map<std::string, std::unique_ptr<Conv2dWeights>> cache_;
+  std::map<std::string, std::unique_ptr<WindowConv2d>> cache_;
   std::map<std::string, std::pair<std::vector<float>, std::vector<float>>> gn_cache_;
   double* npu_ms_{nullptr};
   std::string* err_{nullptr};

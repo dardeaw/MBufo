@@ -104,6 +104,65 @@ static int StemTest(NpuQuantGemmEngine* eng) {
   return failures;
 }
 
+// Window convolution against the reference: every patch shape, sizes that do
+// not divide by it, 1x1 kernels, and an image cut into several slabs.
+static int WindowTest(NpuQuantGemmEngine* eng) {
+  struct S {
+    std::size_t cin, cout, k, H, W;
+  };
+  std::mt19937 rng(5);
+  std::normal_distribution<float> nd(0.F, 1.F);
+  int failures = 0;
+  for (const S c :
+       {S{16, 512, 3, 17, 15}, S{512, 512, 3, 9, 10}, S{256, 128, 3, 21, 13},
+        S{128, 128, 3, 33, 31}, S{128, 3, 3, 35, 37}, S{512, 256, 1, 12, 11},
+        S{8, 4, 3, 130, 1100}}) {
+    std::vector<float> w3(c.cout * c.cin * 9, 0.0F), w, b(c.cout),
+        x(c.cin * c.H * c.W);
+    const float ws = 1.0F / std::sqrt(float(c.cin * c.k * c.k));
+    for (std::size_t i = 0; i < c.cout * c.cin; ++i)
+      for (std::size_t t = 0; t < 9; ++t)
+        if (c.k == 3 || t == 4) {
+          w3[i * 9 + t] = nd(rng) * ws;
+          w.push_back(w3[i * 9 + t]);
+        }
+    for (auto& v : b)
+      v = nd(rng) * 0.1F;
+    for (auto& v : x)
+      v = nd(rng);
+    const std::size_t HW = c.H * c.W;
+    std::vector<float> xn(HW * c.cin), yn(HW * c.cout), ref;
+    for (std::size_t p = 0; p < HW; ++p)
+      for (std::size_t ci = 0; ci < c.cin; ++ci)
+        xn[p * c.cin + ci] = x[ci * HW + p];
+    WindowConv2d wc;
+    std::string err;
+    if (!PackWindowConv2d(eng, w.data(), b.data(), c.cin, c.cout, c.k, &wc,
+                          &err) ||
+        !RunWindowConv2dNhwc(eng, wc, xn.data(), c.H, c.W, yn.data(), &err)) {
+      std::fprintf(stderr, "window: %s\n", err.c_str());
+      return 1;
+    }
+    RefConv(x, w3, b, c.cin, c.cout, c.H, c.W, &ref);
+    double dd = 0, rr = 0, worst = 0;
+    for (std::size_t co = 0; co < c.cout; ++co)
+      for (std::size_t p = 0; p < HW; ++p) {
+        const double r = ref[co * HW + p], d = yn[p * c.cout + co] - r;
+        dd += d * d;
+        rr += r * r;
+        worst = std::max(worst, std::abs(d));
+      }
+    const double snr = 10.0 * std::log10(rr / (dd + 1e-30));
+    std::printf(
+        "[window] k%zu %zux%zu %zu->%zu patch %zux%zu snr %.1f dB "
+        "worst %.3f\n",
+        c.k, c.H, c.W, c.cin, c.cout, wc.gy, wc.gx, snr, worst);
+    if (snr < 35.0 || worst > 0.25)
+      ++failures;
+  }
+  return failures;
+}
+
 int main() {
   {
     NpuQuantGemmEngine se;
@@ -114,6 +173,10 @@ int main() {
     }
     if (StemTest(&se) != 0) {
       std::printf("NPU_CONV2D_FAIL (stem)\n");
+      return 1;
+    }
+    if (WindowTest(&se) != 0) {
+      std::printf("NPU_CONV2D_FAIL (window)\n");
       return 1;
     }
   }
