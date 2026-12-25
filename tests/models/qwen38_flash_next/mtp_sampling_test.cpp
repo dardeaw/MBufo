@@ -267,74 +267,21 @@ void CheckCalibratedCosts() {
   }
 }
 
-void CheckBatchProfitability() {
-  qfn::MtpLengthController a(7), b(7);
-  for (unsigned i = 0; i < 12; ++i) {
-    a.Observe(7, 7);
-    b.Observe(7, 7);
+void CheckBatchCosts() {
+  for (const auto profile :
+       {qfn::MtpCostProfile::kFlashNext, qfn::MtpCostProfile::kQwen4}) {
+    for (const std::size_t lanes : {2U, 4U, 8U}) {
+      for (std::size_t rows = lanes; rows < 64; ++rows)
+        Require(qfn::MtpVerifyMs(rows + 1, lanes, 0, profile) >
+                    qfn::MtpVerifyMs(rows, lanes, 0, profile),
+                "a wider joint verification is not dearer");
+      const float price = qfn::MtpPrice(lanes, 0, profile).row;
+      Require(price > 0.0F && price < 1.0F,
+              "no draft can pay for its verification row");
+    }
+    Require(qfn::MtpPrice(8, 0, profile).row > qfn::MtpPrice(2, 0, profile).row,
+            "a busier batch does not ask for more certain drafts");
   }
-  qfn::MtpBatchController policy;
-  std::array<qfn::MtpBatchController::Row, 2> rows{{{&a, 7}, {&b, 7}}};
-  Require(policy.Choose(rows, 0) > 0,
-          "transient occupancy paid an unnecessary plain control");
-  for (unsigned i = 0; i < 2; ++i)
-    policy.Observe(2, 0, policy.Choose(rows, 0), 100.0F);
-  Require(policy.Choose(rows, 0) == 0,
-          "stable occupancy omitted its plain control");
-  // Perfect proposals are unprofitable when measured cycle cost is too high.
-  for (unsigned w = 0; w <= 7; ++w)
-    for (unsigned repeat = 0; repeat < 3; ++repeat)
-      policy.Observe(2, 0, w, w == 0 ? 50.0F : 1000.0F);
-  Require(policy.Choose(rows, 0) == 0,
-          "perfect acceptance overrode measured unprofitable execution");
-  policy.Observe(2, 0, 0, 1000.0F);  // Previous speculative catch-up debt.
-  policy.Observe(2, 0, 0, 50.0F);
-  Require(policy.Choose(rows, 0) == 0,
-          "catch-up debt inflated the measured plain baseline");
-  // Context and occupancy samples must not contaminate each other.
-  Require(policy.Choose(rows, 32768) > 0,
-          "deep batch inherited unprofitable shallow timings");
-  for (unsigned i = 0; i < 32; ++i)
-    policy.Observe(2, 0, 3, 60.0F);
-  Require(policy.Choose(rows, 0) == 3,
-          "batch did not select the profitable measured width");
-  policy.Observe(2, 0, 7, 500.0F);
-  policy.Observe(2, 0, 3, 2000.0F);
-  Require(policy.Choose(rows, 0) == 3,
-          "a width transition charged the preceding chain to the new width");
-  policy.SkipCycle();  // A copy replaced the neural draft work.
-  policy.Observe(2, 0, 3, 100000.0F);
-  Require(policy.Choose(rows, 0) == 3,
-          "lookup catch-up contaminated the neural width estimate");
-  // Copies can leave the physical batch with an AR cost but no measured
-  // neural widths. Repeatedly widening probes never measures a steady cost:
-  // Observe correctly discards every transition's preceding catch-up work.
-  qfn::MtpBatchController after_copy;
-  for (unsigned i = 0; i < 3; ++i)
-    after_copy.Observe(2, 0, 0, 50.0F);
-  for (unsigned i = 0; i < 3; ++i) {
-    Require(after_copy.Choose(rows, 0) == 1,
-            "unmeasured batch widened before qualifying its cheapest draft");
-    after_copy.Observe(2, 0, 1, 1000.0F);
-  }
-  Require(after_copy.Choose(rows, 0) > 1,
-          "qualifying one draft permanently capped speculative width");
-  qfn::MtpLengthController rising_a(7), rising_b(7);
-  rising_a.Observe(4, 4);
-  rising_b.Observe(4, 4);
-  const std::array<qfn::MtpBatchController::Row, 2> rising{
-      {{&rising_a, 7}, {&rising_b, 7}}};
-  qfn::MtpBatchController measured;
-  for (unsigned i = 0; i < 3; ++i)
-    measured.Observe(2, 0, 0, 50.0F);
-  for (unsigned i = 0; i < 3; ++i)
-    measured.Observe(2, 0, 1, 10.0F);
-  Require(measured.Choose(rising, 0) == 1,
-          "acceptance probe ignored a cheaper measured batch width");
-  rows[1].budget = 1;
-  Require(policy.Choose(rows, 0) <= 1, "batch exceeded one member's budget");
-  policy.Observe(2, 0, 0, std::numeric_limits<float>::quiet_NaN());
-  Require(policy.Choose(rows, 0) <= 1, "invalid timing corrupted policy");
 }
 
 void CheckSampledOutputFrequencies() {
@@ -445,7 +392,7 @@ int main() {
     CheckOccupancyOverride();
     CheckPolicyConcurrency();
     CheckCalibratedCosts();
-    CheckBatchProfitability();
+    CheckBatchCosts();
     CheckCompactProposals();
     CheckSampledOutputFrequencies();
     CheckPointMassFrequencies();

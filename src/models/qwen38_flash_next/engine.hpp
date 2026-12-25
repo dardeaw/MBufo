@@ -163,7 +163,6 @@ private:
   mutable std::unique_ptr<rocm::DeviceModel> device_;
   mutable std::unique_ptr<rocm::Executor> executor_;
   mutable std::shared_ptr<qwen::vision::Encoder> vision_;
-  MtpBatchController batch_policy_;
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};
   /// Special tokens at the start of every session's draft table.
@@ -374,11 +373,6 @@ private:
   template<class Request>
   static bool RunIsolatedBatch(std::span<const Request> requests,
                                std::string* error_msg);
-  /// Mixed prefill/decode step; see MixedBatchImpl in engine.cpp.
-  static bool MixedBatchImpl(std::span<const DecodeRequest> requests,
-                             Session* chunk_session,
-                             std::span<const std::int32_t> chunk,
-                             std::string* error_msg);
   static bool DecodeBatchImpl(std::span<const DecodeRequest> requests,
                               std::string* error_msg,
                               Session* chunk_session = nullptr,
@@ -427,6 +421,10 @@ private:
   Dflash2Costs d2_costs_{Dflash2PolicyForConfig(model_->config())};
   Dflash2Calibration d2_cal_{Dflash2PolicyForConfig(model_->config()), false};
   Dflash2Calibration d2_cal_sampled_{Dflash2PolicyForConfig(model_->config()), true};
+  Dflash2Calibration mtp_cal_{MtpDraftPrior(model_->config())};
+  Dflash2Calibration mtp_cal_sampled_{MtpDraftPrior(model_->config())};
+  /// Running mean of what a first draft was worth beyond its row's price.
+  float mtp_worth_{0.3F};
   Dflash2Rate d2_rate_{d2_costs_};
   Dflash2Rate d2_rate_sampled_{d2_costs_};
   [[nodiscard]] bool D2Enabled() const noexcept { return d2_.memory != nullptr; }

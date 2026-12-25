@@ -1,19 +1,20 @@
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen38_flash_next/draft_backend.hpp"
 
 #include <algorithm>
-#include <numeric>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <type_traits>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
+#include "src/models/qwen38_flash_next/draft_backend.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
@@ -1040,7 +1041,24 @@ struct Session::PendingDecode {
   std::uint32_t d2_drafts{0};
   std::array<float, Dflash2::kMaxDraft> d2_top{};
   std::uint32_t batch_offset{0};
+  /// Drafts together with other requests (MTP): the drafts' top candidate
+  /// probabilities, and the chance that each draft and all before it are
+  /// accepted (copied tokens included).
+  bool joint{false};
+  std::vector<float> tops;
+  std::vector<float> reach;
 };
+
+namespace {
+/// The chance that the target accepts a copied token.
+constexpr float kCopyAccept = 0.97F;
+
+template<typename Pending>
+void AppendReach(Pending& pending, float accept) {
+  pending.reach.push_back(
+      (pending.reach.empty() ? 1.0F : pending.reach.back()) * accept);
+}
+}  // namespace
 
 void Session::AppendDraft(PendingDecode& pending) {
   if (pending.sampled) {
@@ -1274,33 +1292,11 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
   }
   if (n == 0)
     return;
-  std::array<int, Dflash2::kMaxSessions> order{};
-  std::iota(order.begin(), order.begin() + n, 0);
-  const int shared = static_cast<int>(
-      std::stable_partition(order.begin(), order.begin() + n,
-                            [&](int g) { return !rq[g].sampled; }) -
-      order.begin());
-  {
-    const auto unsorted = rq;
-    const auto unsorted_who = who;
-    for (int g = 0; g < n; ++g) {
-      rq[g] = unsorted[order[g]];
-      who[g] = unsorted_who[order[g]];
-    }
-  }
   auto& model = *requests.front().session->model_;
-  static const bool serial_propose = std::getenv("MBUFO_D2_SERIAL_PROPOSE") != nullptr;
-  if (shared != 0 && serial_propose) {
-    for (int g = 0; g < shared; ++g)
-      model.dflash_->Propose(model.executor_->stream(), std::span(&rq[g], 1));
-  } else if (shared != 0) {
-    model.dflash_->Propose(model.executor_->stream(),
-                           std::span(rq).first(shared));
-  }
-  for (int g = shared; g < n; ++g)
-    model.dflash_->Propose(model.executor_->stream(), std::span(&rq[g], 1));
+  model.dflash_->Propose(model.executor_->stream(), std::span(rq).first(n));
   for (int g = 0; g < n; ++g)
     ConstrainDflash2Drafts(rq[g], *requests[who[g]].sampler);
+  const int others = fixed_sessions;  // copying or not drafting
   std::array<int, Dflash2::kMaxSessions> widths{}, greedy{};
   int joint = 0;
   for (int g = 0; g < n; ++g) {
@@ -1310,9 +1306,14 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
       continue;
     }
     const auto& own = *requests[who[g]].session;
-    widths[g] = ChooseDflash2SessionWidth(rq[g].top.data(), rq[g].n,
-                                          own.d2_cal_sampled_, own.d2_costs_,
-                                          own.d2_rate_sampled_, p.base, false);
+    // A seeded request replays the widths it would choose alone.
+    widths[g] = requests[who[g]].sampler->config().seed >= 0
+                    ? ChooseDflash2SessionWidth(
+                          rq[g].top.data(), rq[g].n, own.d2_cal_sampled_,
+                          own.d2_costs_, own.d2_rate_sampled_, p.base, false)
+                    : ChooseDflash2SampledBatchWidth(
+                          rq[g].top.data(), rq[g].n, own.d2_cal_sampled_,
+                          own.d2_costs_, p.base, n + others);
     fixed_rows += 1 + widths[g];
     ++fixed_sessions;
   }
@@ -1758,6 +1759,13 @@ bool Session::FinishDecode(const DecodeRequest& request,
                     keep - 1 - mtp_accepted, pending.lookup_from_shadow);
   }
   const bool mtp_all = mtp_accepted == mtp_drafts;
+  if (pending.joint && pending.grammar_forced == 0) {
+    auto& cal = sampled ? mtp_cal_sampled_ : mtp_cal_;
+    const auto seen = std::min<std::size_t>(
+        pending.tops.size(), mtp_accepted + (mtp_all || result->stop ? 0 : 1));
+    for (std::size_t j = 0; j < seen; ++j)
+      cal.Observe(pending.tops[j], j < mtp_accepted);
+  }
   const std::uint32_t observed = mtp_all ? keep - 1 : mtp_accepted;
   // A target stop ends the request; it does not classify the remaining
   // proposals as failed predictions.
@@ -1798,8 +1806,6 @@ bool Session::DecodeStep(std::size_t max_tokens,
     valid_ = true;
     return true;
   }
-  if (pending.lookup != 0)
-    model_->batch_policy_.SkipCycle();
   float* logits = !pending.speculative       ? logits_.data()
                   : pending.gpu_verification ? nullptr
                                              : verify_logits_.data();
@@ -2101,41 +2107,51 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     return r.outcome->completed;
   }
   auto& exec = *requests.front().session->model_->executor_;
-  std::optional<std::uint32_t> batch_drafts;
-  std::uint32_t batch_context = 0;
-  auto& policy = requests.front().session->model_->batch_policy_;
-  if (std::ranges::all_of(
-          requests, [](const auto& r) { return r.session->MtpEnabled(); }) &&
-      std::ranges::none_of(requests, [](const auto& request) {
-        return request.sampler->config().uses_random_sampling();
-      })) {
-    std::array<MtpBatchController::Row, 16> rows{};
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      const auto& r = requests[i];
-      const auto cap = std::min<std::size_t>(
-          r.max_tokens, r.session->ContextSize() - r.session->Position());
-      rows[i] = {&r.session->draft_length_,
-                 static_cast<std::uint32_t>(
-                     std::min<std::size_t>(cap, exec.max_speculative())) -
-                     (cap != 0)};
-      batch_context = std::max(batch_context, r.session->Position());
-    }
-    policy.SetProfile(requests.front().session->model_->MtpProfile());
-    batch_drafts =
-        policy.Choose(std::span(rows).first(requests.size()), batch_context);
-  }
+  // MTP requests draft together, each as deep as its own head is confident;
+  // a joint plan then picks the drafts worth verifying. A seeded sampled
+  // request keeps its own length rule, so it replays.
+  const auto profile = requests.front().session->model_->MtpProfile();
+  const auto joins = [](const DecodeRequest& r) {
+    const auto& config = r.sampler->config();
+    return r.session->MtpEnabled() && MtpForcedWidth() < 0 &&
+           (!config.uses_random_sampling() || config.seed < 0);
+  };
+  std::uint32_t context = 0;
+  for (const auto& r : requests)
+    context = std::max(context, r.session->Position());
+  const auto price = MtpPrice(requests.size(), context, profile);
   const auto cycle_start = std::chrono::steady_clock::now();
   std::vector<PendingDecode> pending(requests.size());
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const auto& r = requests[i];
     try {
       if (!r.session->PrepareDecode(
-              r, &pending[i], &r.outcome->error, true, batch_drafts,
+              r, &pending[i], &r.outcome->error, true,
+              joins(r) ? std::optional(kMaxMtpDraftTokens) : std::nullopt,
               static_cast<std::uint32_t>(requests.size())))
         pending[i] = {};
+      auto& p = pending[i];
+      p.joint = joins(r) && p.speculative;
+      for (std::size_t d = 1; p.joint && d < p.chain.size(); ++d)
+        AppendReach(p, d <= p.grammar_forced ? 1.0F : kCopyAccept);
     } catch (const std::exception& exception) {
       r.outcome->error = exception.what();
       pending[i] = {};
+    }
+  }
+  // Skip the draft head while it has not been earning its time; the estimate
+  // drifts back up, so it is tried again.
+  float worth = 0.0F;
+  for (std::size_t i = 0; i < requests.size(); ++i)
+    if (pending[i].joint && pending[i].chain.size() < pending[i].width)
+      worth += requests[i].session->mtp_worth_;
+  if (worth < price.round) {
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto& p = pending[i];
+      if (!p.joint || p.chain.size() >= p.width)
+        continue;
+      p.width = p.chain.size();
+      requests[i].session->mtp_worth_ += 0.02F;
     }
   }
   std::vector<AdvanceRequest> catchup;
@@ -2165,10 +2181,11 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       auto& p = pending[i];
       if (!requests[i].session->session_->Cancelled() && p.speculative &&
           p.chain.size() < p.width) {
-        heads.push_back({requests[i].session->session_.get(),
-                         {.token = p.sampled ? nullptr : &p.draft,
-                          .candidates = p.sampled ? &p.candidates : nullptr,
-                          .draft_subset = p.draft_subset}});
+        heads.push_back(
+            {requests[i].session->session_.get(),
+             {.token = p.sampled ? nullptr : &p.draft,
+              .candidates = p.sampled || p.joint ? &p.candidates : nullptr,
+              .draft_subset = p.draft_subset}});
       }
     }
     if (heads.empty())
@@ -2180,15 +2197,36 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       if (requests[i].session->session_->Cancelled() || !p.speculative ||
           p.chain.size() >= p.width)
         continue;
-      AppendDraft(p);
       auto& session = *requests[i].session;
+      if (p.joint) {
+        // The head's top probability is known before a sampled draft is
+        // drawn, so stopping on it leaves the output distribution exact.
+        const float top = DraftConfidence(p.candidates);
+        const auto& cal =
+            p.sampled ? session.mtp_cal_sampled_ : session.mtp_cal_;
+        const auto accept = static_cast<float>(cal.Estimate(top));
+        const float reach = p.reach.empty() ? 1.0F : p.reach.back();
+        if (p.reach.empty())
+          session.mtp_worth_ +=
+              0.25F * (std::max(accept - price.row, 0.0F) - session.mtp_worth_);
+        if (reach * accept < (p.sampled ? 1.0F : 0.8F) * price.row) {
+          p.width = p.chain.size();
+          continue;
+        }
+        p.tops.push_back(top);
+        AppendReach(p, accept);
+      }
+      AppendDraft(p);
       if (requests[i].stop_at_eos &&
           session.model_->IsStopToken(p.chain.back())) {
         p.width = p.chain.size();
         continue;
       }
-      if (session.AppendLookup(p, requests[i].stop_at_eos))
+      if (session.AppendLookup(p, requests[i].stop_at_eos)) {
+        while (p.joint && p.reach.size() + 1 < p.chain.size())
+          AppendReach(p, kCopyAccept);
         continue;
+      }
       if (const float gate = Model::MtpConfidenceGate(); gate > 0.0F) {
         const float confidence =
             p.sampled
@@ -2203,28 +2241,81 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         bodies.push_back({requests[i].session->session_.get(),
                           std::span<const std::int32_t>(&p.draft, 1), -1});
     }
+    // Another round of the head serves every request at once: run it when the
+    // drafts it can add are together worth its time.
+    float gain = 0.0F;
+    bool required = false;
+    for (const auto& p : pending) {
+      if (!p.speculative || p.chain.size() >= p.width)
+        continue;
+      required = required || !p.joint;
+      if (p.joint && !p.reach.empty())
+        gain += std::max(0.93F * p.reach.back() - price.row, 0.0F);
+    }
+    if (!required && gain < price.round) {
+      for (auto& p : pending)
+        if (p.joint)
+          p.width = p.chain.size();
+      break;
+    }
     if (!bodies.empty() && !exec.MtpForwardBatch(bodies, error_msg))
       return false;
   }
-  // In an all-greedy cohort, full copies can widen verification far beyond
-  // the neural planner's chosen shape and delay peers producing new text.
-  // Keep full width when every active row copies. In a mixed cohort, bound
-  // copies to half the verifier, or the already planned width if larger.
-  // Only copied suffixes are trimmed; sampled proposal/RNG streams are fixed.
-  const bool mixed_lookup =
-      batch_drafts && std::ranges::any_of(pending, [](const auto& p) {
-        return !p.chain.empty() && p.lookup == 0;
-      });
-  if (mixed_lookup) {
-    for (auto& p : pending) {
-      if (p.lookup == 0)
+  // Verify-batch grouping: a cohort carrying speculative verify chains is
+  // split into ForwardBatch groups of at most this many packed rows. Above 8
+  // rows the batched GEMM routes use different numerics from single Forward,
+  // so greedy outputs can differ from C1 at near-ties; they are not less
+  // accurate. Splitting at 8 restreams the experts once per group, and the
+  // draft-length controller learns short drafts. Measured C4 (q8, MTP,
+  // 16 requests): cap 8 -> 2.52 tokens per verify round, 88.5 tok/s;
+  // cap 64 -> 3.17 tokens per round, 96.5 tok/s, 20% fewer rounds.
+  // MBUFO_VERIFY_BATCH_ROWS=8 restores the C1-exact grouping.
+  static const std::uint32_t kVerifyBatchMaxRows = [] {
+    const char* e = std::getenv("MBUFO_VERIFY_BATCH_ROWS");
+    const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
+    return v > 0 ? static_cast<std::uint32_t>(v) : 64U;
+  }();
+  // Verify the drafts most likely to be accepted, as many as pay for their
+  // rows. Sampled drafts stay: dropping one after its draw would favour likely
+  // tokens.
+  {
+    std::vector<std::vector<float>> reach;
+    std::vector<std::size_t> planned;
+    std::size_t fixed = 0, lanes = 0;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto& p = pending[i];
+      if (p.chain.empty())
         continue;
-      const auto cap =
-          std::max<std::size_t>(1 + *batch_drafts, (p.lookup_cap + 1) / 2);
-      if (p.chain.size() > cap) {
-        p.lookup -= static_cast<std::uint32_t>(p.chain.size() - cap);
-        p.chain.resize(cap);
-        p.width = cap;
+      ++lanes;
+      if (p.joint && !p.sampled) {
+        planned.push_back(i);
+        reach.push_back(p.reach);
+      } else {
+        fixed += p.chain.size();
+      }
+    }
+    const auto keep = speculative::PlanDrafts(
+        reach, fixed, kVerifyBatchMaxRows, [&](std::size_t rows) {
+          return MtpVerifyMs(rows, lanes, context, profile);
+        });
+    for (std::size_t j = 0; j < planned.size(); ++j) {
+      auto& p = pending[planned[j]];
+      const auto cut = p.chain.size() - 1 - keep[j];
+      p.lookup -= std::min(p.lookup, static_cast<std::uint32_t>(cut));
+      p.grammar_forced =
+          std::min(p.grammar_forced, static_cast<std::uint32_t>(keep[j]));
+      p.chain.resize(1 + keep[j]);
+      p.tops.resize(std::min(p.tops.size(), keep[j]));
+    }
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto& p = pending[i];
+      if (!p.joint)
+        continue;
+      p.width = p.chain.size();
+      if (p.width == 1) {
+        // Nothing worth verifying: an ordinary decode step.
+        p.speculative = false;
+        exec.MtpRewind(*requests[i].session->session_, p.base);
       }
     }
   }
@@ -2243,20 +2334,6 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       any_speculative = any_speculative || pending[i].speculative;
     }
   }
-  // Verify-batch grouping: a cohort carrying speculative verify chains is
-  // split into ForwardBatch groups of at most this many packed rows. Above 8
-  // rows the batched GEMM routes use different numerics from single Forward,
-  // so greedy outputs can differ from C1 at near-ties; they are not less
-  // accurate. Splitting at 8 restreams the experts once per group, and the
-  // draft-length controller learns short drafts. Measured C4 (q8, MTP,
-  // 16 requests): cap 8 -> 2.52 tokens per verify round, 88.5 tok/s;
-  // cap 64 -> 3.17 tokens per round, 96.5 tok/s, 20% fewer rounds.
-  // MBUFO_VERIFY_BATCH_ROWS=8 restores the C1-exact grouping.
-  static const std::uint32_t kVerifyBatchMaxRows = [] {
-    const char* e = std::getenv("MBUFO_VERIFY_BATCH_ROWS");
-    const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
-    return v > 0 ? static_cast<std::uint32_t>(v) : 64U;
-  }();
   std::vector<std::pair<std::size_t, std::size_t>> groups;
   if (with_chunk) {
     // One pass: every verify chain plus the chunk, which rides last so the
@@ -2378,204 +2455,6 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       r.outcome->completed = true;
       continue;
     }
-  }
-  const bool used_lookup = std::ranges::any_of(
-      pending, [](const auto& p) { return p.lookup != 0 || p.grammar_forced != 0; });
-  if (used_lookup || with_chunk)
-    policy.SkipCycle();
-  // A riding chunk's cost is not a decode cost: never train the controller.
-  if (!used_lookup && !with_chunk && batch_drafts &&
-      items.size() == requests.size() &&
-      std::ranges::all_of(requests,
-                          [](const auto& r) { return r.outcome->completed; })) {
-    const auto ms = std::chrono::duration<float, std::milli>(
-                        std::chrono::steady_clock::now() - cycle_start)
-                        .count();
-    policy.Observe(requests.size(), batch_context, *batch_drafts, ms);
-  }
-  return true;
-}
-
-/// Mixed prefill/decode step: decode requests run their ordinary MTP
-/// dance while one prefill chunk rides the same ForwardBatch as a final
-/// non-sampled item (no logits selection, no sampler, no drafts for it).
-/// The scheduler guarantees the chunk holds no snapshot boundary or
-/// checkpoint; anything else falls back to legacy Prefill. The chunk
-/// session must be distinct from every decode session.
-bool Session::MixedBatchImpl(std::span<const DecodeRequest> requests,
-                             Session* chunk_session,
-                             std::span<const std::int32_t> chunk,
-                             std::string* error_msg) {
-  auto fail = [&](const char* what) {
-    if (error_msg != nullptr)
-      *error_msg = what;
-    return false;
-  };
-  if (requests.empty() || chunk_session == nullptr || chunk.empty())
-    return fail("mixed batch needs decode requests and a chunk");
-  auto* model = requests.front().session->model_.get();
-  auto& exec = *model->executor_;
-  for (const auto& r : requests) {
-    if (r.session == chunk_session || r.session->model_.get() != model)
-      return fail("mixed batch sessions must be distinct and share a model");
-  }
-  if (chunk_session->model_.get() != model)
-    return fail("mixed batch sessions must be distinct and share a model");
-  std::optional<std::uint32_t> batch_drafts;
-  std::uint32_t batch_context = 0;
-  auto& policy = model->batch_policy_;
-  if (std::ranges::all_of(
-          requests, [](const auto& r) { return r.session->MtpEnabled(); }) &&
-      std::ranges::none_of(requests, [](const auto& request) {
-        return request.sampler->config().uses_random_sampling();
-      })) {
-    std::array<MtpBatchController::Row, 16> rows{};
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      const auto& r = requests[i];
-      const auto cap = std::min<std::size_t>(
-          r.max_tokens, r.session->ContextSize() - r.session->Position());
-      rows[i] = {&r.session->draft_length_,
-                 static_cast<std::uint32_t>(
-                     std::min<std::size_t>(cap, exec.max_speculative())) -
-                     (cap != 0)};
-      batch_context = std::max(batch_context, r.session->Position());
-    }
-    policy.SetProfile(requests.front().session->model_->MtpProfile());
-    batch_drafts =
-        policy.Choose(std::span(rows).first(requests.size()), batch_context);
-  }
-  const auto cycle_start = std::chrono::steady_clock::now();
-  std::vector<PendingDecode> pending(requests.size());
-  for (std::size_t i = 0; i < requests.size(); ++i) {
-    const auto& r = requests[i];
-    try {
-      if (!r.session->PrepareDecode(r, &pending[i], &r.outcome->error, true,
-                                    batch_drafts))
-        pending[i] = {};
-    } catch (const std::exception& exception) {
-      r.outcome->error = exception.what();
-      pending[i] = {};
-    }
-  }
-  std::vector<AdvanceRequest> catchup;
-  for (std::size_t i = 0; i < requests.size(); ++i) {
-    if (!pending[i].chain.empty())
-      catchup.push_back({requests[i].session, pending[i].chain.front()});
-  }
-  if (!DraftCatchUpBatch(catchup, error_msg))
-    return false;
-  // Each round shares predictor projections across ready sessions.
-  // Attention state, proposal distributions and RNG streams stay private.
-  for (;;) {
-    std::vector<rocm::Executor::MtpHeadItem> heads;
-    std::vector<rocm::Executor::MtpBatchItem> bodies;
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      auto& p = pending[i];
-      if (!requests[i].session->session_->Cancelled() && p.speculative &&
-          p.chain.size() < p.width) {
-        heads.push_back({requests[i].session->session_.get(),
-                         {.token = p.sampled ? nullptr : &p.draft,
-                          .candidates = p.sampled ? &p.candidates : nullptr,
-                          .draft_subset = p.draft_subset}});
-      }
-    }
-    if (heads.empty())
-      break;
-    if (!exec.MtpHeads(heads, error_msg))
-      return false;
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      auto& p = pending[i];
-      if (requests[i].session->session_->Cancelled() || !p.speculative ||
-          p.chain.size() >= p.width)
-        continue;
-      AppendDraft(p);
-      if (const float gate = Model::MtpConfidenceGate(); gate > 0.0F) {
-        const float confidence =
-            p.sampled
-                ? (p.proposals.empty() ? 1.0F : p.proposals.back().probability)
-                : DraftConfidence(p.candidates);
-        if (confidence < gate) {
-          p.width = p.chain.size();
-          continue;
-        }
-      }
-      if (p.chain.size() < p.width)
-        bodies.push_back({requests[i].session->session_.get(),
-                          std::span<const std::int32_t>(&p.draft, 1), -1});
-    }
-    if (!bodies.empty() && !exec.MtpForwardBatch(bodies, error_msg))
-      return false;
-  }
-  std::vector<rocm::Executor::BatchItem> items;
-  for (std::size_t i = 0; i < requests.size(); ++i) {
-    const auto& r = requests[i];
-    if (!r.session->session_->Cancelled() && !pending[i].chain.empty()) {
-      items.push_back({r.session->session_.get(), pending[i].chain,
-                       pending[i].speculative});
-    }
-  }
-  // The chunk rides last: decode row offsets below are unaffected, and its
-  // rows get no logits selection or sampling.
-  if (!chunk_session->session_->Cancelled() && !chunk.empty()) {
-    items.push_back(
-        {chunk_session->session_.get(), chunk, /*speculative=*/false});
-  }
-  if (!requests.empty() && requests.front().session->D2Enabled())
-    exec.ClearDflashFeatures(false);
-  if (!items.empty() && !exec.ForwardBatch(items, error_msg))
-    return false;
-  std::uint32_t offset = 0;
-  for (std::size_t i = 0; i < requests.size(); ++i) {
-    auto& p = pending[i];
-    const auto& r = requests[i];
-    auto& session = *r.session;
-    const bool included =
-        std::any_of(items.begin(), items.end(), [&](const auto& item) {
-          return item.session == session.session_.get();
-        });
-    const auto row_offset = offset;
-    p.batch_offset = row_offset;
-    if (included)
-      offset += static_cast<std::uint32_t>(p.chain.size());
-    if (!r.outcome->error.empty())
-      continue;
-    if (session.session_->Cancelled()) {
-      r.outcome->error = "generation cancelled";
-      continue;
-    }
-    if (p.chain.empty()) {
-      r.outcome->completed = true;
-      continue;
-    }
-    float* logits = !p.speculative       ? session.logits_.data()
-                    : p.gpu_verification ? nullptr
-                                         : session.verify_logits_.data();
-    try {
-      r.outcome->completed =
-          exec.SelectBatchLogits(row_offset,
-                                 static_cast<std::uint32_t>(p.chain.size()),
-                                 logits, &r.outcome->error) &&
-          session.FinishDecode(r, p, &r.outcome->error);
-    } catch (const std::exception& exception) {
-      r.outcome->error = exception.what();
-    }
-  }
-  // Chunk post: mirror the prefill frontier bookkeeping (no checkpoint or
-  // capture inside a mixed chunk by scheduler contract).
-  if (!chunk_session->session_->Cancelled() && !chunk.empty()) {
-    chunk_session->hidden_base_ = static_cast<std::uint32_t>(
-        chunk_session->tokens_.size() + chunk.size() -
-        std::min<std::size_t>(chunk.size(), exec.max_speculative()));
-    chunk_session->tokens_.insert(chunk_session->tokens_.end(), chunk.begin(),
-                                  chunk.end());
-  }
-  if (batch_drafts && items.size() == requests.size() + 1 &&
-      std::ranges::all_of(requests,
-                          [](const auto& r) { return r.outcome->completed; })) {
-    const auto ms = std::chrono::duration<float, std::milli>(
-                        std::chrono::steady_clock::now() - cycle_start)
-                        .count();
-    policy.Observe(requests.size(), batch_context, *batch_drafts, ms);
   }
   return true;
 }

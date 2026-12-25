@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -113,6 +114,44 @@ enum class MtpCostProfile : std::uint8_t { kFlashNext, kQwen4 };
     }
   }
   return costs;
+}
+
+/// Measured milliseconds of one joint verification of `rows` rows from
+/// `lanes` requests at `context` tokens; the projections step every eight
+/// rows.
+[[nodiscard]] inline float MtpVerifyMs(std::size_t rows, std::size_t lanes,
+                                       std::uint32_t context,
+                                       MtpCostProfile profile) noexcept {
+  const auto r = static_cast<float>(rows);
+  const float narrow = std::min(r, 8.0F);
+  const float tiles = std::ceil((r - narrow) / 8.0F);
+  if (profile == MtpCostProfile::kQwen4)
+    return 19.0F + 2.7F * narrow + 2.5F * (r - narrow) +
+           (rows > 8 ? 1.0F + 5.0F * tiles : 0.0F);
+  const auto l = static_cast<float>(lanes);
+  const float depth = static_cast<float>(context) / 32768.0F;
+  return 26.0F + 5.0F * narrow + 4.4F * (r - narrow) + 5.0F * tiles +
+         depth * (4.0F * l + 0.9F * std::max(r - l, 0.0F));
+}
+
+/// What drafting is worth in a batch of `lanes` requests that each get about
+/// two rows verified: the chance of acceptance at which one more draft pays
+/// for its verification row, and the expected tokens one more round of the
+/// draft head must bring.
+struct MtpDraftPrice {
+  float row;
+  float round;
+};
+[[nodiscard]] inline MtpDraftPrice MtpPrice(std::size_t lanes,
+                                            std::uint32_t context,
+                                            MtpCostProfile profile) noexcept {
+  const float base = MtpVerifyMs(2 * lanes, lanes, context, profile);
+  const float more = MtpVerifyMs(2 * lanes + 8, lanes, context, profile);
+  const auto l = static_cast<float>(lanes);
+  const float rate = 1.7F * l / base;
+  const float round =
+      profile == MtpCostProfile::kQwen4 ? 1.3F + 0.05F * l : 2.8F + 0.2F * l;
+  return {rate * (more - base) / 8.0F, rate * round};
 }
 
 }  // namespace mbufo::models::qwen38_flash_next

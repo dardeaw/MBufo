@@ -173,6 +173,38 @@ private:
   const Dflash2PolicyTable* t_;
 };
 
+/// P(accepted) of an MTP draft from its top candidate's probability among the
+/// head's candidates, measured for greedy requests drafting together.
+[[nodiscard]] inline const std::array<double, Dflash2Calibration::kBins>&
+MtpDraftPrior(const Config& c) noexcept {
+  static constexpr std::array<double, Dflash2Calibration::kBins> kQwen4{
+      0.05, 0.14, 0.29, 0.45, 0.55, 0.56, 0.61,
+      0.70, 0.80, 0.86, 0.92, 0.95, 0.97, 0.99};
+  static constexpr std::array<double, Dflash2Calibration::kBins> kFlashNext{
+      0.05, 0.05, 0.15, 0.15, 0.33, 0.55, 0.64,
+      0.61, 0.66, 0.75, 0.82, 0.88, 0.93, 0.98};
+  return c.hidden_size == 2048 ? kQwen4 : kFlashNext;
+}
+
+/// The number of a sampled request's drafts to verify in a batch of `sessions`
+/// requests: up to the first whose chance to survive does not pay for its row
+/// at the batch's rate.
+[[nodiscard]] inline int ChooseDflash2SampledBatchWidth(
+    const float* p, int n, const Dflash2Calibration& cal,
+    const Dflash2Costs& costs, std::uint32_t context, int sessions) {
+  const int rows = 2 * sessions;
+  const double base = costs.Verify(rows, context, sessions);
+  const double price = 1.7 * sessions / (costs.Draft(sessions) + base) *
+                       (costs.Verify(rows + 8, context, sessions) - base) / 8;
+  double survive = 1;
+  for (int w = 0; w < n; ++w) {
+    survive *= cal.Estimate(p[w]);
+    if (survive < price)
+      return w;
+  }
+  return n;
+}
+
 /// The number of drafts (0 .. n) to verify after drafting n, given each
 /// position's top-candidate probability: argmax over W of E[emitted] / cost,
 /// with E = 1 + the survival of each prefix and cost = the drafting already
