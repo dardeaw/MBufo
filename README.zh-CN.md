@@ -1,6 +1,6 @@
 # MBufo
 
-面向 Linux 与 Windows 的 AMD Ryzen AI／XDNA2 APU（`gfx1150`/`gfx1151`/`gfx1152`/`gfx1153`）高并发多模态推理引擎，支持 GPU、NPU 与 CPU 异构后端，在公平调度下同时服务多种模型与量化格式，并以 FlashAttention、Split-K 解码注意力和高效的 KV 缓存压缩节省内存。
+面向 Linux 与 Windows 的 AMD Ryzen AI／XDNA2 APU（**Strix Halo**、**Gorgon Halo**、**Strix Point**、**Kraken Point / Krackan**）高并发多模态推理引擎，支持 GPU、NPU 与 CPU 异构后端并兼顾公平调度。
 
 最初源自 [gufo](https://github.com/gufo-org/gufo)，之后已大幅重写。
 
@@ -21,17 +21,13 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 
 **核心特点**
 
-- **多模型单端口**（[§1](#1-支持模型)、[§4](#4-启动admin-与-mcp-指南)）：45 笔 `model_mapping.json` 条目（`29` GPU、`21` NPU 可用，含重叠）并行服务，可于 `/admin` 动态热加载与卸载。
-- **高并发**（[§2](#2-效能與高并发架构)）：单台 Strix Halo 节点可同时服务 16 路以上并发、每路最长 256K 上下文，并采用防饥饿公平调度（25 万 token 预填充批次下短请求 TTFT 仍在亚秒级）。
-- **公平调度**（[§2](#2-效能與高并发架构)）：预填充与解码统一混合批处理，配合防饥饿调度，高负载下不会有请求被饿死。
-- **投机解码**（[§2](#2-效能與高并发架构)）：支持 MTP（Flash-Next、Qwen4、Mistral 5 Nano、Tiel-Coder、Gemma 4 26B）、DFlash2（27B、Glimmer）与 DSpark（DeepSeek V4 Flash、Inkling-2-Mini）；各模型草稿种类见[模型总清单](docs/MODEL_CATALOG.zh-CN.md)的投机草稿栏。
-- **FlashAttention 与 Split-K 注意力**（[§3](#3-低精度计算与成本优化)）：WMMA FlashAttention 预填充与 Split-K 解码注意力，让长上下文解码从短提示到 256K 都保持在内存带宽上限附近。
-- **高效 KV 缓存**（[§3](#3-低精度计算与成本优化)）：分块 INT8 与 4-bit 紧凑布局，KV 内存约减半（256K 会话：F16 6.44 GB → Q8 3.42 GB → Q4 1.81 GB）。
-- **低精度计算与量化格式**（[§3](#3-低精度计算与成本优化)）：支持 K 系列、IQ4、MXFP4、ROCmFP4 等降低内存带宽与成本，详见[模型总清单](docs/MODEL_CATALOG.zh-CN.md)。
-- **多模型 MCP Server**（[§4](#4-启动admin-与-mcp-指南)）：单一端点统一整合 MCP 工具，涵盖对话、视觉、OCR、ASR、TTS、决策、向量嵌入、重排与生图等所有已加载模型（[启动与 MCP 配置指南](docs/SETUP_AND_MCP.zh-CN.md)）。
-- **AMD APU 与 NPU 家族覆盖**：涵盖 Strix Halo（`gfx1151`，已实机验证）、Kraken Point / Krackan（`gfx1152`，已实机验证）、Strix Point（`gfx1150`）与 Gorgon Halo（Ryzen AI Max+ 400 系列）及 XDNA2 NPU。
-- **双操作系统支持（Linux 与 Windows）**：原生支持 Linux 与 Windows（含 `mbufo-tray` 系统托盘启动器），共用同一套 `/admin` 控制台、OpenAI 兼容 API 与 XDNA2 NPU kernel（[Windows NPU 移植说明](docs/WINDOWS_NPU_PORT.md)）。
-- **NPU 异构优化**：大矩阵交给 XDNA2 NPU，吃带宽的工作留在 CPU。与 `FLM v1.0.16` 都用默认值相比：Qwen3.5-4B 输出 1.34 倍、4 个客户端 2.6 倍，Qwen3.5-2B 1.8 倍与 3.1 倍，D3-Decide 1.4 倍，embedding 8 倍，Whisper-V3-Turbo 首次请求 2 倍、热机后相当（[基准测试](docs/BENCHMARKS.md)）。
+- **多模型单端口**：GPU 与 NPU 模型并行服务，可在 `/admin` 动态热加载与卸载（[模型总清单](docs/MODEL_CATALOG.zh-CN.md)）。
+- **高并发与公平调度**：支持 16 路以上并发、每路最长 256K 上下文，采用混合批次与防饥饿调度。
+- **投机解码**：支持 MTP、DFlash2 与 DSpark 草稿加速单流与多流解码。
+- **高效注意力与 KV 缓存**：WMMA FlashAttention、Split-K 解码与分块 Q8/Q4 KV 压缩，内存约缩减至一半（Q8）或四分之一（Q4）。
+- **低精度量化**：支持 K 系列、IQ4、MXFP4 与 ROCmFP4，横跨 GPU 与 NPU 后端。
+- **多模型 MCP Server**：单一端点开放对话、视觉、OCR、ASR、TTS、决策、向量嵌入、重排与生图模型（[启动与 MCP 配置指南](docs/SETUP_AND_MCP.zh-CN.md)）。
+- **跨芯片与双平台**：原生支持 Linux 与 Windows（`mbufo-tray`），涵盖 Strix Halo、Gorgon Halo、Strix Point 与 Kraken Point / Krackan 及 NPU + CPU 异构计算（[基准测试](docs/BENCHMARKS.md)）。
 
 **目录：** [支持模型](#1-支持模型) · [高并发架构](#2-效能與高并发架构) · [低精度与内存](#3-低精度计算与成本优化) · [启动与 MCP](#4-启动admin-与-mcp-指南) · [性能基准](#性能基准gfx1151-strix-halo) · [构建](#从源码构建) · [文档索引](#文档索引) · [限制](#兼容性与限制)
 
