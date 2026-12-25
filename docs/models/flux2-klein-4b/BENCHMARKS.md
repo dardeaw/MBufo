@@ -72,3 +72,7 @@ Windows 22 GB host, 512x512, 4 steps, seed 42. Q4 is the default because it need
 Q4 saves about 2 GB and no time. Two simple prompts looked equally good, but with a
 prompt asking for "a stack of two red books" Q8 drew two books and Q4 drew one
 (one seed).
+
+## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+
+`512×512`, default steps, one request over HTTP: **11.5 s** (23.59 s on 2026-12-20).

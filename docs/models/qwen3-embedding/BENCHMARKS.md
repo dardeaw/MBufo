@@ -59,3 +59,7 @@ Cosine against FP32: 0.9992 or better, alone, batched, and batched behind a comm
 | Cosine against the same graph in FP32 (6 lengths, 10-330 tokens) | 0.9991-0.9997 (0.9994-0.9996 before the change) |
 | `.55` NPU Q8 smoke | PASS (valid 1024-d embedding vector) |
 | Windows HTTP smoke (`qwen3-embedding-0.6b` Q8_0 GGUF) | PASS |
+
+## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+
+3 short texts per request: **48 ms**.

@@ -49,3 +49,15 @@ Total output rate, prefill included. Before, replies were written one at a time.
 | 8 | 203.3 |
 
 Batched replies are identical to those written alone.
+
+## Vision and batching on Linux (`.55` Strix Halo, 2026-12-25)
+
+Four new 640 x 480 images, greedy, 60 tokens at most.
+
+| | |
+| --- | ---: |
+| First token | 0.52 s |
+| Output | 160.6 tok/s |
+| 4 clients at once, last reply done | 2.8 s |
+
+The invoice number was read correctly in all eight replies.

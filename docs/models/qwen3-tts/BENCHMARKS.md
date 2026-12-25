@@ -81,3 +81,8 @@ one greedy) as the input text.
 | Q8 vs FP32 head (Windows, `greedy:true`) | Diverges (`105,600` vs `111,360` frames); per-row Q8 default, `MBUFO_TTS_FP32_HEAD=1` opt-out |
 | Group-wise g128 head evaluation | Rejected for TTS (real-hidden MAE worse, sampled diverged across 2 runs); stays per-row Q8 |
 | Pre-fork GPU BF16 reference (2026-09-21) | Talker prompt cos 1.0, Base speaker cos 0.999997; see [QUALITY.md](QUALITY.md) |
+
+## Shared speech pipeline on Linux (`.55` Strix Halo, 2026-12-25)
+
+Voice clone from `jfk.wav`, 51 codec frames, over HTTP: 3.1 s for the first request,
+then **2.0 s for 4.1 s of speech** (RTF 0.48). Whisper transcribes it word for word.

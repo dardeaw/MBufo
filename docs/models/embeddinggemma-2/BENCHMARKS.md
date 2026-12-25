@@ -65,3 +65,16 @@ better on 16 real sentences, alone and batched.
 | `.55` NPU Q8 smoke (`dim=768`) | PASS (valid 768-d embedding vector) |
 | Windows HTTP smoke | PASS |
 | PyTorch FP32 reference (GPU GGUF path, 6 texts 4–908 tok) | Cosine **1.000000** |
+
+## Against FLM v1.0.16 (`.55` Strix Halo, 2026-12-25)
+
+FLM offers `embed-gemma:300m`, not EmbeddingGemma 2, so this compares servers rather
+than the same weights. `/v1/embeddings`, median of six, every text new.
+
+| | MBufo | FLM |
+| --- | ---: | ---: |
+| One text, 25–34 tokens | **21 ms** | 168 ms |
+| One text, about 225 tokens | **91–92 ms** | 222 ms |
+| 10 texts | **159–164 ms** | 1,729 ms |
+| 16 clients, finished requests/s | **69–75** | 6 |
+| Refused of 64 | **0** | 24 |

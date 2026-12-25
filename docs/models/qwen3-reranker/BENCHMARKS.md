@@ -47,3 +47,7 @@ Largest score difference to FP32: 0.0007, alone and batched.
 | `.55` NPU `/v1/reranking` smoke (3 docs) | PASS |
 | Windows NPU `/v1/reranking` smoke (`pooling_type=4` fix) | PASS |
 | GPU batch-path ranking after unified-attention fixes (2026-12-15) | PASS — Paris `0.9973` vs Berlin `0.00087`, bit-stable |
+
+## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+
+3 documents: **54 ms** (Q8 and F16); 271 ms on 2026-12-20.

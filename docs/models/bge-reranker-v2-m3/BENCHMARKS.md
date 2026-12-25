@@ -36,3 +36,7 @@ The ranking is the same.
 | --- | --- |
 | `.55` `/v1/reranking` smoke (3 docs) | PASS |
 | Windows `/v1/reranking` smoke (`pooling_type=4` classification fix, `34f65530`) | PASS |
+
+## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+
+3 documents: **51 ms** (Q8), 40 ms (Q4); 144 ms on 2026-12-20.

@@ -65,3 +65,7 @@ stays loaded between prompts; here it alternates with the DiT.
 | `.55` `512×512`, 4 steps, `seed=42` PNG generation | PASS |
 | Windows HTTP smoke | PASS |
 | Captions over 32 tokens and non-square output | Fixed 2026-12-24; earlier builds overran a buffer and used wrong position ids |
+
+## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+
+`512×512`, default steps, one request over HTTP: **20.0 s** (34.99 s with 4 steps on 2026-12-20).

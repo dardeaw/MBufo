@@ -51,19 +51,19 @@ All entries below run **natively in-process** (or via MBufo's own `serve <modali
 
 | Model | Params | Supported Quantization | Model Type | Status |
 | --- | --- | --- | --- | --- |
-| **Qwen3.5-2B** | 2B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ **PP +11.0% / TG +40.1% vs FLM v1.0.16** (`39.73 tok/s`) |
-| **Qwen3.5-4B** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ **TG 17.39 tok/s (beats FLM `17.24`)**; Win 6-BO verified |
+| **Qwen3.5-2B** | 2B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ **TG 36.1 tok/s, 1.28x FLM v1.0.16**; 4 clients 2.9x |
+| **Qwen3.5-4B** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ TG 15.6–16.2 tok/s (FLM v1.0.16 `17.2`); 4 clients 1.23x; Win 6-BO verified |
 | **Qwen3.5-4B Opus-Distilled v2** | 4B hybrid | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ **TG 17.42 tok/s** (PP `595 ms`, chart PASS) |
 | **Qwen3-VL-2B** | ViT + 2B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ **TG 31.17 tok/s**, no garble (`50/50` smoke) |
 | **InternVL2.5-1B** | 0.3B ViT + 0.5B LM | BF16 (safetensors on disk), q8_bfp16 (NPU load-time quant) | Chat / Vision (VLM) | ✅ Validated (`39/50` exact, count `15/15`) |
 | **LFM3-VL-2B** | ViT + 2B LM | FP32 (host vision tower), q4_q4nx (LM) | Chat / Vision (VLM) | ✅ **Fixed** (`all_fused` `defer_win` + `attn_min_k` guard); chart PASS |
 | **GOT-OCR2** | SAM ViT + 0.5B LM | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant) | OCR | ✅ Validated (CER `8.98%` vs ref `9.10%`) |
 | **PP-OCRv5** | det + rec | FP32 (Paddle graph on disk), NPU graph attn >=600 tokens | OCR | ✅ Validated (rec CER `1.63%`, ~`2.7 s`/page) |
-| **Whisper-V3-Turbo** | 0.8B | Q5_0 | ASR (speech-to-text) | ✅ **Cold 1.93x faster / warm tied vs FLM v1.0.16** (`1,128 ms`) |
+| **Whisper-V3-Turbo** | 0.8B | Q5_0 | ASR (speech-to-text) | ✅ **First request 2x faster / warm level with FLM v1.0.16** (`1,117 ms`) |
 | **Qwen3-ASR 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | ASR (speech-to-text) | ✅ **`1,176 ms`** warm (`head 76 ms`, RSS `−891 MiB`) |
 | **Qwen3-TTS 12Hz 1.7B** | 1.7B | BF16, q8_bfp16, q4_q4nx | TTS (text-to-speech) | ✅ **`15.47 s`** warm 128f (RTF `1.45x`, `prompt+spk 9 ms`) |
-| **D3-Decide (`lite` / `nano` / `mini` / `turbo` / `ultra`)** | 0.8B / 2B / 4B | Q8, Q4 | Decide (fast router) | ✅ **`100.2 ms`** vs FLM `98.9 ms` (`prob diff 0.00026`) |
-| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | BF16, q8_bfp16, q4_q4nx | Embedding / Reranking | ✅ **`75.7 ms`** vs FLM **`170.7 ms` (2.25x faster)** |
+| **D3-Decide (`lite` / `nano` / `mini` / `turbo` / `ultra`)** | 0.8B / 2B / 4B | Q8, Q4 | Decide (fast router) | ✅ **`66–74 ms`** vs FLM `102 ms` |
+| **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | BF16, q8_bfp16, q4_q4nx | Embedding / Reranking | ✅ **`21 ms`** vs FLM `embed-gemma:300m` `168 ms` |
 | **bge-m3** | 0.6B XLM-R | Q4_K_M, F16, BF16, Q8_0 | Embedding / Reranking | ✅ **`59.9 ms`** warm (`dim=1024`) |
 | **Qwen3-Embedding 0.6B** | 0.6B | Q8_0, Q4_K_M, F16 | Embedding / Reranking | ✅ **`77.0 ms`** warm (`dim=1024`) |
 | **bge-reranker-v2-m3** | Cross-Encoder | Q4_K_M, F16, BF16 | Embedding / Reranking | ✅ **`144.0 ms`** warm (3 docs) |

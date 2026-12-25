@@ -46,3 +46,15 @@ Total output rate, prefill included. Before, replies were written one at a time.
 
 Batched replies use the int8 weights of the host instead of the fused NPU layers.
 Their wording can differ; the text read from the images was the same.
+
+## Vision and batching on Linux (`.55` Strix Halo, 2026-12-25)
+
+Four new 640 x 480 images, greedy, 60 tokens at most.
+
+| | |
+| --- | ---: |
+| First token | 0.63 s |
+| Output | 35.8 tok/s |
+| 4 clients at once, last reply done | 4.6 s |
+
+The invoice number was read correctly in all eight replies.

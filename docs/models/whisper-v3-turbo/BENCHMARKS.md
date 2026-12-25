@@ -45,3 +45,12 @@ Warm `jfk.wav` (11 s clip):
 | `.55` `jfk.wav` (all stages: Q8, Q4, `d64`, fused `QKV`, `Q8Mat`, VNNI `Argmax(50258)`) | Exact verbatim match: `"And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country."` |
 | `.55` vs `FLM v1.0.16` transcript | Identical |
 | Windows `jfk.wav` (1T vs 8T) | Exact verbatim match; zero `flm.exe` process |
+
+## Against FLM v1.0.16 (`.55` Strix Halo, 2026-12-25)
+
+`jfk.wav`, over HTTP, median of five after the first request.
+
+| | MBufo | FLM |
+| --- | ---: | ---: |
+| First request | **1,117 ms** | 2,294 ms |
+| Later requests | **1,114–1,123 ms** | 1,169 ms |

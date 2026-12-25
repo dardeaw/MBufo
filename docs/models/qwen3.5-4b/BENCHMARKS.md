@@ -82,3 +82,20 @@ Qwen3.5-4B Q4_K_M, --kv-quant f16, 4 sessions, cold unique prompts, max_tokens=1
 | ~900-1300 tokens each | 2203-2348 | 2310-2440 |
 | ~250 tokens each (serial path) | - | 1615-1681 |
 Greedy output of 4 distinct ~700-token prompts run concurrently equals one by one (4/4). PrefillMany now also lets runners without in-pass checkpoints join when a chunk ends at a capture frontier (captures run after the step as in Prefill).
+
+## Against FLM v1.0.16 at defaults (`.55` Strix Halo, 2026-12-25)
+
+Same requests to both servers, in the order MBufo, FLM, MBufo; temperature 1.0,
+top-p 0.95, top-k 20. Median of three; every request has a new 640 x 480 image.
+
+| | MBufo 2B | FLM 2B | MBufo 4B | FLM 4B |
+| --- | ---: | ---: | ---: | ---: |
+| First token, image and question | **0.54–0.55 s** | 1.04 s | **1.03–1.05 s** | 1.24 s |
+| First token, image and 40 more tokens | **0.63–0.64 s** | 1.06 s | 1.27–1.29 s | 1.27 s |
+| First token, image and 340 more tokens | **0.89–0.90 s** | 1.31 s | 1.98–2.00 s | **1.57 s** |
+| Output, tok/s | **36.1** | 28.1 | 15.6–16.2 | **17.2** |
+| 4 clients, total tok/s | **67–68** | 22.8 | **19.2–19.3** | 15.6 |
+
+The 4B is behind FLM for one client: its output is 6–9% slower and long text takes
+longer to read. With this sampling FLM 2B did not return the right invoice number for
+any of the three images; MBufo read all of them.

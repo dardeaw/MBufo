@@ -47,3 +47,14 @@ Requests that wait at the same time run as one NPU batch (`/v1/systemone`, reque
 | New host path in FP32 vs the previous one | Same probabilities to 4 decimals (8 prompts, 103–887 tokens) |
 | Q8 on the NPU vs FP32, 64 questions | Same answer 63/64 before and now; mean probability error 0.0056 before, 0.0070 now; largest 0.033 before, 0.029 now |
 | Group-wise g128 readout delta | Δ `0.002` verified PASS |
+
+## Against FLM v1.0.16 (`.55` Strix Halo, 2026-12-25)
+
+`d3-lite`, one `choice` question, 127 tokens, `/v1/systemone`, median of eight.
+
+| | MBufo | FLM |
+| --- | ---: | ---: |
+| Latency | **66–74 ms** | 102 ms |
+| `P(yes)` | 0.992–0.996 | 0.994 |
+| 16 clients, finished requests/s | **26** | 10 |
+| Refused of 64 | **0** | 24 |

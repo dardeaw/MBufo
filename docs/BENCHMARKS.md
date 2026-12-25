@@ -38,36 +38,41 @@ Per-model measurements, FLM / llama.cpp comparisons, and correctness checks live
 
 Primary Strix Halo `.55` measurements are from Phase 1–5 + shared-helper sweep (2026-12-20, `build/linux-npu` with `npu_host_bf16.hpp`, `HostQ8Mat`, `HostLmHead` Q8/Q4 VNNI, `FlashAttentionD64`, `PoolFor`), compared same-machine / same-session against **`FLM v1.0.16`** where supported. See also [WINDOWS_NPU_PORT.md](WINDOWS_NPU_PORT.md) and [MODEL_CATALOG.md](MODEL_CATALOG.md).
 
+The FLM columns are from 2026-12-25: both servers at their defaults, the same requests over HTTP on one machine, in
+the order MBufo, FLM, MBufo. Sampling is Qwen's recommendation for both (temperature 1.0, top-p 0.95, top-k 20). First
+token includes the vision tower. FLM turns a 640 × 480 image into 300 tokens, MBufo into 200. FLM refuses requests
+beyond its queue with HTTP 503; its rates count finished requests only.
+
 ### VLM / Multimodal
 
 | Model | MBufo (`.55` warm) | FLM v1.0.16 | Correctness | Details |
 | --- | --- | --- | --- | --- |
-| Qwen3.5-2B (`qwen3.5-2b-npu`) | PP **1,048.6 tok/s** (`473 ms`, `pt=496`; `245 ms` `pt=218`) / TG **39.73 tok/s** (Q4 head) / **36.32** (Q8) | PP 944.7 / TG 28.36 (**+11.0% / +40.1%**) | Chart PASS (`甲10/乙83/丙75/戊28`); Win 6-BO `9.69 s` | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
-| Qwen3.5-4B (`qwen3.5-4b-npu`) | PP **415.1 tok/s** (`1,195 ms`, `pt=496`; `609 ms` `pt=218`) / TG **17.39 tok/s** (`MBUFO_NPU_Q4_HEAD=1`) / **16.49** (Q8 default) | PP 686.6 / TG 17.24 (**TG BEATS FLM**) | Chart PASS (Q8 & Q4; minor phrasing diff); `gdn_1d_design.py` `MM2S wait=True` fixed (OFF until `.55` re-export); Win 6-BO `21.14 s` warm / `57.3 s` cold smoke | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
+| Qwen3.5-2B (`qwen3.5-2b-npu`) | New image: first token **0.55 s** / TG **36.1 tok/s**; 4 clients **67 tok/s** in total | 1.04 s / 28.1 tok/s; 4 clients 23 tok/s (**1.9x / 1.28x / 2.9x**) | Invoice numbers read 3/3; chart PASS (`甲10/乙83/丙75/戊28`) | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
+| Qwen3.5-4B (`qwen3.5-4b-npu`) | New image: first token **1.04 s** / TG 15.6–16.2 tok/s; 4 clients **19 tok/s** in total | 1.24 s / **17.2 tok/s**; 4 clients 15.6 tok/s (first token 1.2x faster, **TG 6–9% slower**, 4 clients 1.23x) | Invoice numbers read 3/3; chart PASS | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
 | Qwen3.5-4B Opus-distilled | PP `595 ms` (`pt=218`) / TG **17.42 tok/s** (Q4 head) | N/A | Chart PASS (`戊/甲/丙`) | [BENCHMARKS](models/qwen3.5-4b/BENCHMARKS.md) |
-| Qwen3-VL-2B (`qwen3-vl-2b-npu`) | PP **1,059.8 tok/s** (`468 ms`) / TG **31.17 tok/s**; Krackan 2026-12-25: first token 1.0 s, 4 clients 63 tok/s | N/A | No garble (`戊28/乙83/甲10/丙75`); 50/50 smoke | [BENCHMARKS](models/qwen3-vl-2b/BENCHMARKS.md) |
-| LFM3-VL-2B (`lfm3-vl-2b-npu`) | Host vision ~3.5 s / Q4NX `13.0 s` (`279+96` tok); Krackan 2026-12-25: first token 1.8 s, 4 clients 74 tok/s | N/A | ✅ **Fixed** (`defer_win` → `all_fused` + `attn_min_k` guard); reads `A: 28, B: 83, C: 15` | [BENCHMARKS](models/lfm3-vl-2b/BENCHMARKS.md) |
-| InternVL2.5-1B | Validated (unfused `qkv_bias`; Phase 5 timing pending); Krackan 2026-12-25: first token 1.0 s, TG 95 tok/s, 4 clients 203 tok/s | N/A | 39/50 exact, count 15/15, MC 13/15 | [BENCHMARKS](models/internvl2.5-1b/BENCHMARKS.md) |
-| GOT-OCR2 | Vision ~5.9 s / page, decode 27–31 ms/tok; Krackan 2026-12-25: first token 1.6 s, TG 83 tok/s | N/A | 8/10 exact, CER 8.98% (ref 9.10%) | [BENCHMARKS](models/got-ocr2/BENCHMARKS.md) |
+| Qwen3-VL-2B (`qwen3-vl-2b-npu`) | PP **1,059.8 tok/s** (`468 ms`) / TG **31.17 tok/s**; Krackan 2026-12-25: first token 1.0 s, 4 clients 63 tok/s; `.55` 2026-12-25: first token 0.63 s, TG 35.8 tok/s | N/A | No garble (`戊28/乙83/甲10/丙75`); 50/50 smoke | [BENCHMARKS](models/qwen3-vl-2b/BENCHMARKS.md) |
+| LFM3-VL-2B (`lfm3-vl-2b-npu`) | Host vision ~3.5 s / Q4NX `13.0 s` (`279+96` tok); Krackan 2026-12-25: first token 1.8 s, 4 clients 74 tok/s; `.55` 2026-12-25: first token 1.0 s, TG 59.5 tok/s | N/A | ✅ **Fixed** (`defer_win` → `all_fused` + `attn_min_k` guard); reads `A: 28, B: 83, C: 15` | [BENCHMARKS](models/lfm3-vl-2b/BENCHMARKS.md) |
+| InternVL2.5-1B | Validated (unfused `qkv_bias`; Phase 5 timing pending); Krackan 2026-12-25: first token 1.0 s, TG 95 tok/s, 4 clients 203 tok/s; `.55` 2026-12-25: first token 0.52 s, TG 161 tok/s | N/A | 39/50 exact, count 15/15, MC 13/15 | [BENCHMARKS](models/internvl2.5-1b/BENCHMARKS.md) |
+| GOT-OCR2 | Vision ~5.9 s / page, decode 27–31 ms/tok; Krackan 2026-12-25: first token 1.6 s, TG 83 tok/s; `.55` 2026-12-25: first token 0.77 s, TG 154 tok/s | N/A | 8/10 exact, CER 8.98% (ref 9.10%) | [BENCHMARKS](models/got-ocr2/BENCHMARKS.md) |
 
 ### Audio (ASR / TTS)
 
 | Model | MBufo (`.55` warm) | FLM v1.0.16 | Correctness | Details |
 | --- | --- | --- | --- | --- |
 | Qwen3-ASR 1.7B | **1,176 ms** (`jfk.wav`; `head 76 ms`, RSS −891 MiB) | N/A | Verbatim JFK match | [BENCHMARKS](models/qwen3-asr/BENCHMARKS.md) |
-| Whisper-V3-Turbo | **1,128 ms** warm / **1,141 ms** cold (`d64`+QKV+Q8 dec) | 1,119–1,131 ms warm / 2,207 ms cold (**1.93x cold, tie warm**) | Verbatim JFK match; Win direct **`2,498 ms`** (`smoke.ps1` `3,719 ms`); native (no `flm`) | [BENCHMARKS](models/whisper-v3-turbo/BENCHMARKS.md) |
-| Qwen3-TTS 12Hz 1.7B (Base) | **15.47 s** (128f, cold 18.41 s, **RTF 1.45x**) | N/A | HTTP 200 WAV; sampled Q8=FP32 byte-identical | [BENCHMARKS](models/qwen3-tts/BENCHMARKS.md) |
+| Whisper-V3-Turbo | **1,114–1,123 ms** warm / **1,117 ms** first request | 1,169 ms warm / 2,294 ms first (**1.04x / 2.05x**) | Same transcript; Win direct `2,498 ms`; native (no `flm`) | [BENCHMARKS](models/whisper-v3-turbo/BENCHMARKS.md) |
+| Qwen3-TTS 12Hz 1.7B (Base) | **2.0 s for 4.1 s of speech** (**RTF 0.48**, 2026-12-25; 1.45 before) | N/A | Transcribed back word for word | [BENCHMARKS](models/qwen3-tts/BENCHMARKS.md) |
 
 ### Decision, Embedding, Reranker & Vision Encoders
 
 | Model | MBufo (`.55` warm) | FLM v1.0.16 | Correctness | Details |
 | --- | --- | --- | --- | --- |
-| D3-Decide (`d3-lite`) | **100.2 ms** (`119 tok`) | 98.9 ms (tie, `1.3 ms`) | Prob diff `0.00026`; Windows `maxpdiff ≤ 0.069` | [BENCHMARKS](models/d3-decide/BENCHMARKS.md) |
-| EmbeddingGemma 2 | **75.7 ms** (`dim=768`) | 170.7 ms (**2.25x faster**) | Smoke PASS; PyTorch ref cos 1.000000 | [BENCHMARKS](models/embeddinggemma-2/BENCHMARKS.md) |
-| BGE-M3 | **59.9 ms** (`dim=1024`) | N/A | Smoke PASS (`.55` & Windows) | [BENCHMARKS](models/bge-m3/BENCHMARKS.md) |
-| Qwen3-Embedding 0.6B | **77.0 ms** (`dim=1024`) | N/A | Smoke PASS (`.55` & Windows) | [BENCHMARKS](models/qwen3-embedding/BENCHMARKS.md) |
-| BGE-Reranker-v2-M3 | **144.0 ms** (3 docs, `/v1/reranking`) | N/A | Smoke PASS (`pooling_type=4` fix) | [BENCHMARKS](models/bge-reranker-v2-m3/BENCHMARKS.md) |
-| Qwen3-Reranker 0.6B | **271.3 ms** (3 docs, `/v1/reranking`) | N/A | Smoke PASS; GPU ranking verified | [BENCHMARKS](models/qwen3-reranker/BENCHMARKS.md) |
+| D3-Decide (`d3-lite`) | **66–74 ms** (`127 tok`); 16 clients **26 req/s** | 102 ms (**1.4–1.5x**); 16 clients 10 req/s, 24 of 64 requests refused | `P(yes)` 0.992–0.996 vs 0.994; Windows `maxpdiff ≤ 0.069` | [BENCHMARKS](models/d3-decide/BENCHMARKS.md) |
+| EmbeddingGemma 2 | One text **21 ms**, 10 texts **161 ms**; 16 clients **69–75 req/s** | `embed-gemma:300m`: 168 ms, 1,729 ms (**8x / 10.7x**); 16 clients 6 req/s, 24 of 64 requests refused | PyTorch ref cos 1.000000 | [BENCHMARKS](models/embeddinggemma-2/BENCHMARKS.md) |
+| BGE-M3 | **36 ms** (3 texts, `dim=1024`, 2026-12-25) | N/A | Smoke PASS (`.55` & Windows) | [BENCHMARKS](models/bge-m3/BENCHMARKS.md) |
+| Qwen3-Embedding 0.6B | **48 ms** (3 texts, `dim=1024`, 2026-12-25) | N/A | Smoke PASS (`.55` & Windows) | [BENCHMARKS](models/qwen3-embedding/BENCHMARKS.md) |
+| BGE-Reranker-v2-M3 | **51 ms** (3 docs, `/v1/reranking`, 2026-12-25; 144 ms before) | N/A | Right document first (0.9998) | [BENCHMARKS](models/bge-reranker-v2-m3/BENCHMARKS.md) |
+| Qwen3-Reranker 0.6B | **54 ms** (3 docs, `/v1/reranking`, 2026-12-25; 271 ms before) | N/A | Right document first (0.997) | [BENCHMARKS](models/qwen3-reranker/BENCHMARKS.md) |
 | PP-OCRv5 | ~2.7 s / page (host-dominated) | N/A | Cos 1.0; rec CER 1.63% (ref 1.49%) | [BENCHMARKS](models/ppocrv5/BENCHMARKS.md) |
 | SigLIP (`base` / `so400m`) | 9.4 s / 80.9 s (100 images, NPU attn) | N/A | Recall identical, min cos ≥ 0.99975 | [BENCHMARKS](models/siglip/BENCHMARKS.md) |
 
@@ -75,8 +80,8 @@ Primary Strix Halo `.55` measurements are from Phase 1–5 + shared-helper sweep
 
 | Model | MBufo (`.55` warm, 512×512 4s) | FLM v1.0.16 | Correctness | Details |
 | --- | --- | --- | --- | --- |
-| FLUX.2-klein-4B | **23.59 s** (CPU VAE **2.51 s** vs NPU 4.75 s, **1.89x**) | N/A | PNG PASS; Windows 1T vs 8T byte-identical | [BENCHMARKS](models/flux2-klein-4b/BENCHMARKS.md) |
-| Z-Image-Turbo | **34.99 s** (CPU VAE **2.47 s** vs NPU 4.86 s, **1.97x**) | N/A | PNG PASS (`.55` & Windows) | [BENCHMARKS](models/z-image-turbo/BENCHMARKS.md) |
+| FLUX.2-klein-4B | **11.5 s** (2026-12-25; 23.59 s before) | N/A | PNG PASS (`.55` & Windows) | [BENCHMARKS](models/flux2-klein-4b/BENCHMARKS.md) |
+| Z-Image-Turbo | **20.0 s** (default steps, 2026-12-25) | N/A | PNG PASS (`.55` & Windows) | [BENCHMARKS](models/z-image-turbo/BENCHMARKS.md) |
 | MOSS-Image-SFT | 2,845.6 s (1024×1024, 50s Q8) | N/A | TE L0–30 cos ≥ 0.9993; DiT step-0 cos 0.9994 | [BENCHMARKS](models/moss-image/BENCHMARKS.md) |
 
 ### Phase 5 Heterogeneous Split Summary (`.55`)

@@ -63,3 +63,7 @@ Cosine against FP32 on 16 real sentences: 0.9993 or better, alone and batched.
 | Cosine against the same graph in FP32 (6 lengths, 10-330 tokens) | 0.9993-0.9997, same as before the change |
 | `.55` NPU Q8 smoke | PASS (valid 1024-d normalized embedding) |
 | Windows HTTP smoke (`bge-m3` Q8_0 GGUF) | PASS |
+
+## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+
+3 short texts per request: **36 ms** (Q8), 37 ms (Q4).
