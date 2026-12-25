@@ -2284,7 +2284,7 @@ struct AcceptedDrafts {
 
 /// Accepts drafts while each equals what the target says at its verify row: the
 /// argmax, or the selector's choice.
-AcceptedDrafts AcceptDrafts(std::span<const tokenization::TokenId> drafts,
+AcceptedDrafts AcceptDrafts(std::span<const std::int32_t> drafts,
                             std::span<const std::int32_t> best,
                             const float* row_logits, std::size_t vocab,
                             Session::SpecSelector* selector) {
@@ -2293,12 +2293,47 @@ AcceptedDrafts AcceptDrafts(std::span<const tokenization::TokenId> drafts,
         selector != nullptr
             ? selector->Choose(row, best[row], row_logits + row * vocab)
             : best[row];
-    if (row == drafts.size() ||
-        static_cast<std::int32_t>(drafts[row]) != choice)
+    if (row == drafts.size() || drafts[row] != choice)
       return {row, choice};
     if (selector != nullptr)
       selector->Accept(choice);
   }
+}
+
+/// Measured milliseconds of a verification: the matrix kernels run tiles of
+/// 4, 16 and 32 rows.
+constexpr float VerifyMs(std::size_t rows) {
+  return rows <= 1 ? 77.0F : rows <= 4 ? 83.0F : rows <= 16 ? 96.0F : 143.0F;
+}
+
+/// How many of each lane's drafts to verify: those most likely to be accepted,
+/// as many as give the most expected tokens per second. reach[i][d] is the
+/// chance that drafts 0..d of lane i are all accepted (never rising with d).
+std::vector<std::uint32_t> PlanDrafts(
+    std::span<const std::span<const float>> reach) {
+  std::vector<std::pair<float, std::size_t>> order;
+  for (std::size_t i = 0; i < reach.size(); ++i)
+    for (const float p : reach[i])
+      order.emplace_back(p, i);
+  std::ranges::stable_sort(order, std::ranges::greater{},
+                           &std::pair<float, std::size_t>::first);
+  const std::size_t lanes = reach.size();
+  order.resize(std::min<std::size_t>(order.size(), kMaxVerify - lanes));
+  float tokens = static_cast<float>(lanes);
+  float best = tokens / VerifyMs(lanes);
+  std::size_t count = 0;
+  for (std::size_t n = 1; n <= order.size(); ++n) {
+    tokens += order[n - 1].first;
+    const float rate = tokens / VerifyMs(lanes + n);
+    if (rate > best) {
+      best = rate;
+      count = n;
+    }
+  }
+  std::vector<std::uint32_t> keep(lanes, 0);
+  for (std::size_t n = 0; n < count; ++n)
+    ++keep[order[n].second];
+  return keep;
 }
 
 }  // namespace
@@ -2362,16 +2397,16 @@ bool Session::SpeculativeStep(speculative::IDraftBackend& draft, std::span<const
   // max_emit bounds the tokens this step may commit (accepted drafts + bonus), so a caller with a token budget never loses any.
   std::uint32_t k = std::min({n_draft, kMaxVerify - 1, impl_->capacity - L - 1, max_emit > 0 ? max_emit - 1 : 0u});
   if (k == 0 || !dflash->primed()) return plain_step(error_msg);
-  std::vector<tokenization::TokenId> advisory;
-  advisory.reserve(committed.size());
-  for (const std::int32_t t : committed) advisory.push_back(static_cast<tokenization::TokenId>(t));
   // (ledger invalidated by the Surgery guard above; rebuilt at commit)
   const bool prof = std::getenv("GLIMMER_SPEC_PROF") != nullptr;
   const auto tp0 = std::chrono::steady_clock::now();
-  auto proposal = dflash->ProposeFromPending(advisory, k);
+  GlimmerDflashDraftBackend::PendingProposal proposal{
+      .backend = dflash, .anchor = pending, .position = L, .max_tokens = k};
+  if (!GlimmerDflashDraftBackend::ProposePending({&proposal, 1}) ||
+      proposal.tokens.empty())
+    return plain_step(error_msg);
   const auto tp1 = std::chrono::steady_clock::now();
-  if (proposal.tokens.empty()) return plain_step(error_msg);
-  k = std::min(static_cast<std::uint32_t>(proposal.tokens.size()), kMaxVerify - 1);
+  k = static_cast<std::uint32_t>(proposal.tokens.size());
   // Verify [anchor, d_1..d_k]; a one-shot tap captures every verify row of every tapped layer (host [taps][k+1][hidden]).
   const std::uint32_t rows = k + 1;
   std::vector<std::vector<float>> tap_rows(taps.size());
@@ -2712,67 +2747,12 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     std::int32_t pending{0};
     std::uint32_t limit{0};
     std::uint32_t k{0};
-    speculative::DraftProposal proposal;
+    std::vector<std::int32_t> drafts;
     std::vector<std::vector<float>> tap_rows;
     TapSink sink;
     std::vector<std::int32_t> vtoks;
   };
   std::vector<Lane> lanes(count);
-  // Picks the drafts that maximise expected tokens per round time. A joint
-  // pass costs the same up to a 16-row tile and about half more for a second
-  // one, so rows inside a tile go to the lanes most likely to use them; each
-  // drafting lane adds its own draft pass.
-  const auto PlanDraftLengths = [](std::vector<Lane>& all) {
-    constexpr double kDraftCost = 0.13;
-    const auto pass_cost = [](std::size_t rows) {
-      return rows <= 4 ? 0.82 : rows <= 16 ? 1.0 : 1.45;
-    };
-    const std::size_t n = all.size();
-    std::vector<double> accept(n);
-    std::vector<std::size_t> order(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      accept[i] = all[i].dflash->AcceptRate();
-      order[i] = i;
-      all[i].k = 0;
-    }
-    std::stable_sort(
-        order.begin(), order.end(),
-        [&](std::size_t a, std::size_t b) { return accept[a] > accept[b]; });
-    double best_rate = static_cast<double>(n) / pass_cost(n);
-    for (const std::size_t cap : {std::size_t{16}, std::size_t{kMaxVerify}}) {
-      for (std::size_t drafting = 1; drafting <= n; ++drafting) {
-        std::vector<std::uint32_t> k(n, 0);
-        std::vector<double> chain(n, 1.0);
-        std::size_t rows = n;
-        double tokens = static_cast<double>(n);
-        while (rows < cap) {
-          std::size_t pick = n;
-          double gain = 0.0;
-          for (std::size_t o = 0; o < drafting; ++o) {
-            const std::size_t i = order[o];
-            if (k[i] < all[i].limit && chain[i] * accept[i] > gain) {
-              pick = i;
-              gain = chain[i] * accept[i];
-            }
-          }
-          if (pick == n)
-            break;
-          chain[pick] = gain;
-          tokens += gain;
-          ++k[pick];
-          ++rows;
-        }
-        const double rate =
-            tokens /
-            (pass_cost(rows) + kDraftCost * static_cast<double>(drafting));
-        if (rate > best_rate) {
-          best_rate = rate;
-          for (std::size_t i = 0; i < n; ++i)
-            all[i].k = k[i];
-        }
-      }
-    }
-  };
   for (std::uint32_t i = 0; i < count; ++i) {
     auto& it = items[i];
     auto& ln = lanes[i];
@@ -2791,42 +2771,50 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     ln.L = impl.length;
     ln.pending = it.committed.back();
     if (ln.L + 1 > impl.capacity) return fail("glimmer context exhausted");
-    ln.limit =
-        std::min({it.n_draft, kMaxVerify - count, impl.capacity - ln.L - 1,
-                  it.max_emit > 0 ? it.max_emit - 1 : 0u});
+    ln.limit = std::min(
+        {it.n_draft, draft::DraftSession::kMaxBlockRows / count - 1,
+         impl.capacity - ln.L - 1, it.max_emit > 0 ? it.max_emit - 1 : 0u});
     for (std::uint32_t j = 0; j < i; ++j)
       if (items[j].session == it.session) return fail("glimmer SpeculativeStepBatch session repeated");
   }
-  PlanDraftLengths(lanes);
   const bool prof = std::getenv("GLIMMER_SPEC_PROF") != nullptr;
   const auto tp0 = std::chrono::steady_clock::now();
-  // Draft every lane (each keeps its own draft session), then verify all rows jointly.
+  // Draft for every lane in one pass, then verify the drafts worth their time
+  // jointly.
   const bool dbg = std::getenv("GLIMMER_VB_SYNC") != nullptr;
   const auto stage = [&](const char* what, std::uint32_t lane) {
     if (!dbg) return;
     const hipError_t st = hipDeviceSynchronize();
     std::fprintf(stderr, "[sb] %s lane=%u -> %s\n", what, lane, hipGetErrorString(st));
   };
+  std::vector<GlimmerDflashDraftBackend::PendingProposal> proposals;
+  proposals.reserve(count);
+  // Drafting costs by the row, so the lanes share one 32-row pass.
+  const std::uint32_t width = std::max(1U, 32U / count - 1U);
+  for (const Lane& ln : lanes)
+    proposals.push_back({.backend = ln.dflash,
+                         .anchor = ln.pending,
+                         .position = ln.L,
+                         .max_tokens = std::min(ln.limit, width)});
+  if (!GlimmerDflashDraftBackend::ProposePending(proposals))
+    return fail("glimmer draft failed");
+  std::vector<std::span<const float>> reach(count);
+  for (std::uint32_t i = 0; i < count; ++i)
+    reach[i] = proposals[i].reach;
+  const auto keep = PlanDrafts(reach);
   std::vector<SyncedLedger::Surgery> surgeries;
   surgeries.reserve(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     auto& it = items[i];
     auto& ln = lanes[i];
     surgeries.emplace_back(it.session->impl_->synced_);
-    if (ln.k > 0) {
-      std::vector<tokenization::TokenId> advisory;
-      advisory.reserve(it.committed.size());
-      for (const std::int32_t t : it.committed) advisory.push_back(static_cast<tokenization::TokenId>(t));
-      ln.proposal = ln.dflash->ProposeFromPending(advisory, ln.k);
-    } else {
-      ln.dflash->SkipRound();
-    }
-    stage("propose", i);
-    ln.k =
-        std::min(static_cast<std::uint32_t>(ln.proposal.tokens.size()), ln.k);
+    ln.k = keep[i];
+    ln.dflash->KeepProposed(ln.k);
+    ln.drafts = std::move(proposals[i].tokens);
     ln.vtoks.reserve(ln.k + 1);
     ln.vtoks.push_back(ln.pending);
-    for (std::uint32_t t = 0; t < ln.k; ++t) ln.vtoks.push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
+    ln.vtoks.insert(ln.vtoks.end(), ln.drafts.begin(),
+                    ln.drafts.begin() + ln.k);
     ln.tap_rows.assign(ln.taps.size(), {});
     ln.sink.layers = ln.taps;
     Lane* lp = &ln;
@@ -2857,20 +2845,20 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     auto& ln = lanes[i];
     auto& impl = *it.session->impl_;
     const auto [accepted, bonus] = AcceptDrafts(
-        std::span(ln.proposal.tokens).first(ln.k), vbest[i],
+        std::span(ln.drafts).first(ln.k), vbest[i],
         i0.verify_logits + static_cast<std::size_t>(row_offset[i]) * vocab,
         vocab, it.selector);
     impl.last_round_logprobs.clear();
     it.out->clear();
-    for (std::uint32_t t = 0; t < accepted; ++t) it.out->push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
+    for (std::uint32_t t = 0; t < accepted; ++t)
+      it.out->push_back(static_cast<std::int32_t>(ln.drafts[t]));
     it.out->push_back(bonus);
     impl.length = ln.L + accepted + 1;
     {
       std::vector<std::int32_t> accepted_ids;
       accepted_ids.reserve(accepted);
       for (std::uint32_t t = 0; t < accepted; ++t)
-        accepted_ids.push_back(
-            static_cast<std::int32_t>(ln.proposal.tokens[t]));
+        accepted_ids.push_back(static_cast<std::int32_t>(ln.drafts[t]));
       surgeries[i].Commit(it.committed, accepted_ids);
     }
     (void)hipMemcpyAsync(impl.logits, i0.verify_logits + static_cast<std::size_t>(row_offset[i] + accepted) * vocab,
@@ -2880,7 +2868,8 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     std::vector<std::int32_t> commit_toks;
     commit_toks.reserve(accepted + 1);
     commit_toks.push_back(ln.pending);
-    for (std::uint32_t t = 0; t < accepted; ++t) commit_toks.push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
+    for (std::uint32_t t = 0; t < accepted; ++t)
+      commit_toks.push_back(static_cast<std::int32_t>(ln.drafts[t]));
     std::vector<float> commit_feats;
     commit_feats.reserve(static_cast<std::size_t>(accepted + 1) * ln.feat_width);
     for (std::uint32_t j = 0; j <= accepted; ++j)
@@ -2895,7 +2884,8 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     ctx.hidden_size = ln.feat_width;
     ctx.first_token = ids[0];
     if (!ln.dflash->AppendTargetContext(ctx, ln.L)) return fail("glimmer draft append failed");
-    std::vector<tokenization::TokenId> matched(ln.proposal.tokens.begin(), ln.proposal.tokens.begin() + accepted);
+    std::vector<tokenization::TokenId> matched(ln.drafts.begin(),
+                                               ln.drafts.begin() + accepted);
     ln.dflash->AcceptFeedback(matched, static_cast<tokenization::TokenId>(bonus));
     stage("commit", i);
   }

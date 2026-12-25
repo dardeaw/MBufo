@@ -134,31 +134,29 @@ class DraftSession final {
   [[nodiscard]] bool PrimeRows(std::span<const float> feats, std::uint32_t n,
                                std::uint32_t start_pos,
                                std::string* error_msg = nullptr);
-  /// Embeds one block of token ids (e.g. [id_last, mask*k]) with the
-  /// target embedding (raw gather, no embd norm) into the hidden staging.
-  [[nodiscard]] bool EmbedBlock(std::span<const std::int32_t> toks,
-                                std::string* error_msg = nullptr);
-  /// Forwards the staged block rows (from EmbedBlock) through the draft
-  /// transformer with FULL visibility over [0, start_pos+n) (non-causal
-  /// block diffusion; each query sees the whole prefix plus the block).
-  [[nodiscard]] bool ForwardBlock(std::uint32_t n, std::uint32_t start_pos,
-                                  std::string* error_msg = nullptr);
-  /// Scores staged hidden row i through the target head (for sampling).
-  [[nodiscard]] bool ScoreRow(std::uint32_t i, std::string* error_msg = nullptr);
-  /// Scores staged hidden rows [first, first + count) through the target head in ONE multi-row GEMM and returns the greedy
-  /// token of each row (count <= 32). The weights of the (large) output head are read once instead of once per row.
-  [[nodiscard]] bool ScoreRows(std::uint32_t first, std::uint32_t count, std::vector<std::int32_t>* tokens,
-                               std::string* error_msg = nullptr);
-  /// DFlash2: scores block rows [1, count] (after ForwardBlock) through the target head, builds the selector lattice
-  /// over each row's top-k candidates and walks it greedily from `anchor`: tokens[i] is the draft for block row i + 1.
-  [[nodiscard]] bool ScoreLattice(std::int32_t anchor, std::uint32_t count, std::vector<std::int32_t>* tokens,
-                                  std::string* error_msg = nullptr);
+  /// One session's block [anchor, <mask> * count] of a joint proposal.
+  struct BlockLane {
+    DraftSession* session{nullptr};
+    std::int32_t anchor{0};
+    std::uint32_t start_pos{0};        ///< Length(), or Length() - 1 (overlap)
+    std::uint32_t count{0};            ///< 1..32 drafts
+    std::vector<std::int32_t> tokens;  ///< out: the drafts
+    /// Out: each draft's probability among its row's candidates (DFlash2).
+    std::vector<float> probabilities;
+    std::uint32_t row{0};  ///< first row of the block in the joint pass
+  };
+  /// Most block rows (anchors included) of one joint proposal.
+  static constexpr std::uint32_t kMaxBlockRows = 128;
+  /// Decodes the lanes' blocks in one pass of the draft transformer, with full
+  /// visibility over each lane's prefix and block, and scores them with the
+  /// target head. Lengths advance by the blocks; Rewind drops them.
+  [[nodiscard]] static bool ProposeBlocks(std::span<BlockLane> lanes,
+                                          std::string* error_msg = nullptr);
   /// Moves the length marker back (used by the backend to roll back
   /// unaccepted proposals). KV rows beyond the marker stay valid and are
   /// overwritten by later forwards.
   [[nodiscard]] bool Rewind(std::uint32_t new_length,
                             std::string* error_msg = nullptr);
-  [[nodiscard]] std::int32_t SampleGreedy();
   [[nodiscard]] std::uint32_t Length() const noexcept;
 
  private:
@@ -170,9 +168,16 @@ class DraftSession final {
   [[nodiscard]] bool InjectFused(std::uint32_t n, std::uint32_t start_pos,
                                  std::string* error_msg = nullptr);
 
-  static void ForwardBlockLayer(DraftSession& s, std::uint32_t il,
-                                std::uint32_t n, std::uint32_t start_pos,
-                                hipStream_t stream);
+  static void ForwardBlockLayer(std::span<BlockLane> lanes, std::uint32_t il,
+                                std::uint32_t n, hipStream_t stream);
+  /// DFlash1: the target head's argmax of block rows [first, first + count).
+  [[nodiscard]] bool ScoreRows(std::uint32_t first, std::uint32_t count,
+                               std::vector<std::int32_t>* tokens,
+                               std::string* error_msg = nullptr);
+  /// DFlash2: builds each lane's selector lattice over the top-k candidates of
+  /// its rows and walks it greedily from the anchor.
+  [[nodiscard]] static bool ScoreLattices(std::span<BlockLane> lanes,
+                                          std::string* error_msg);
 
   std::shared_ptr<DraftModel> model_;
   struct Impl;

@@ -122,13 +122,25 @@ class GlimmerDflashDraftBackend final : public speculative::IDraftBackend {
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens) override;
 
-  /// Pending-anchor proposal (llama.cpp draft-dflash flow): `committed` holds every committed token and its LAST element is
-  /// the pending anchor, whose target row has not been forwarded yet; the draft holds committed fused features for
-  /// positions [0, committed.size() - 1). The block [anchor, mask * k] is decoded appended at Length(). After the target
-  /// verified [anchor, drafts...], AppendTargetContext(rows for the anchor and the accepted drafts, position = block start)
-  /// rewinds the block and commits those rows. Empty when not primed / out of room / desynchronized.
-  [[nodiscard]] speculative::DraftProposal ProposeFromPending(
-      std::span<const tokenization::TokenId> committed, std::uint32_t max_tokens);
+  /// One session's part of a joint pending-anchor proposal.
+  struct PendingProposal {
+    GlimmerDflashDraftBackend* backend{nullptr};
+    std::int32_t anchor{0};       ///< last committed token, not forwarded yet
+    std::uint32_t position{0};    ///< its position
+    std::uint32_t max_tokens{0};  ///< 0: this session does not draft
+    std::vector<std::int32_t> tokens;  ///< out: drafts, empty when none
+    /// Out: chance that the target accepts drafts 0..i, from the draft's own
+    /// probabilities.
+    std::vector<float> reach;
+  };
+  /// Drafts for several sessions of one draft model in one pass (llama.cpp
+  /// draft-dflash flow): each block [anchor, mask * k] is decoded at Length(),
+  /// the anchor's position. After the target verified [anchor, drafts...],
+  /// AppendTargetContext rewinds the block and commits the true rows. False on
+  /// a device error.
+  [[nodiscard]] static bool ProposePending(std::span<PendingProposal> requests);
+  /// Only the first `count` drafts of the last proposal are verified.
+  void KeepProposed(std::uint32_t count) noexcept;
 
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
     return false;
@@ -147,9 +159,6 @@ class GlimmerDflashDraftBackend final : public speculative::IDraftBackend {
   [[nodiscard]] double AcceptRate() const noexcept {
     return recent_hits_ / (recent_hits_ + recent_misses_);
   }
-  /// A round that did not draft: drifts the rate back to the prior, so a lane
-  /// that stopped drafting tries again later.
-  void SkipRound() noexcept;
 
 private:
   GlimmerDflashDraftBackend(std::shared_ptr<draft::DraftModel> draft_model,

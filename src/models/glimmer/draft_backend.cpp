@@ -222,16 +222,6 @@ bool GlimmerDflashDraftBackend::AppendTargetContext(
   return true;
 }
 
-namespace {
-
-// DFlash1 drafts greedy argmax rows; DFlash2 walks the selector lattice from the anchor token.
-bool ScoreProposal(draft::DraftSession& session, const draft::DraftModel& model, std::int32_t anchor, std::uint32_t k,
-                   std::vector<std::int32_t>* tokens, std::string* error) {
-  return model.IsDflash2() ? session.ScoreLattice(anchor, k, tokens, error) : session.ScoreRows(1, k, tokens, error);
-}
-
-}  // namespace
-
 speculative::DraftProposal GlimmerDflashDraftBackend::Propose(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t current_pos, std::uint32_t max_tokens) {
@@ -261,76 +251,69 @@ speculative::DraftProposal GlimmerDflashDraftBackend::Propose(
     return out;
   const std::uint32_t base = session.Length();
   const std::uint32_t block_pos = base - 1;
-  std::int32_t anchor =
-      static_cast<std::int32_t>(prompt_tokens.back());
-  if (std::getenv("GLIMMER_ZERO_ANCHOR") != nullptr)
-    anchor = static_cast<std::int32_t>(draft_model_->MaskTokenId());
-  const std::int32_t mask =
-      static_cast<std::int32_t>(draft_model_->MaskTokenId());
-  std::vector<std::int32_t> block;
-  block.reserve(k + 1);
-  block.push_back(anchor);
-  for (std::uint32_t i = 0; i < k; ++i)
-    block.push_back(mask);
-  std::string error;
-  if (!session.EmbedBlock(block, &error) ||
-      !session.ForwardBlock(k + 1, block_pos, &error)) {
+  draft::DraftSession::BlockLane lane{
+      .session = &session,
+      .anchor = static_cast<std::int32_t>(prompt_tokens.back()),
+      .start_pos = block_pos,
+      .count = k};
+  if (!draft::DraftSession::ProposeBlocks({&lane, 1})) {
     (void)session.Rewind(base, nullptr);
     return speculative::DraftProposal{};
   }
-  // Greedy argmax per mask position (reference top_k=10/p_min=0 at temp 0), all rows in one head GEMM.
-  std::vector<std::int32_t> greedy;
-  if (!ScoreProposal(session, *draft_model_, anchor, k, &greedy, &error)) {
-    (void)session.Rewind(base, nullptr);
-    return speculative::DraftProposal{};
-  }
-  for (const std::int32_t tok : greedy) out.tokens.push_back(static_cast<tokenization::TokenId>(tok));
+  out.tokens.assign(lane.tokens.begin(), lane.tokens.end());
   propose_pos_ = block_pos;
   proposed_ = k;
   proposal_active_ = true;
-  if (std::getenv("GLIMMER_DRAFT_DUMP") != nullptr) {
-    std::fprintf(stderr, "[draft] round pos=%u anchor=%d drafts=",
-                 current_pos, anchor);
-    for (const auto t : out.tokens)
-      std::fprintf(stderr, " %d", static_cast<int>(t));
-    std::fprintf(stderr, "\n");
-  }
   return out;
 }
 
-speculative::DraftProposal GlimmerDflashDraftBackend::ProposeFromPending(
-    std::span<const tokenization::TokenId> committed, std::uint32_t max_tokens) {
-  speculative::DraftProposal out;
-  out.start_pos = static_cast<std::uint32_t>(committed.size());
-  out.from_lookup = false;
-  if (!primed_ || max_tokens == 0 || committed.empty()) return out;
-  auto& session = *draft_session_;
-  const std::uint32_t base = session.Length();
-  if (base + 1 != committed.size()) return out;  // the draft must hold features for every committed token but the anchor
-  std::uint32_t k = std::min(max_tokens, max_draft_tokens_);
-  if (base + k + 1 > draft_model_->MaxContext())
-    k = base + 1 < draft_model_->MaxContext() ? draft_model_->MaxContext() - base - 1 : 0;
-  if (k == 0) return out;
-  const std::int32_t mask = static_cast<std::int32_t>(draft_model_->MaskTokenId());
-  std::vector<std::int32_t> block;
-  block.reserve(k + 1);
-  block.push_back(static_cast<std::int32_t>(committed.back()));
-  for (std::uint32_t i = 0; i < k; ++i) block.push_back(mask);
-  std::string error;
-  if (!session.EmbedBlock(block, &error) || !session.ForwardBlock(k + 1, base, &error)) {
-    (void)session.Rewind(base, nullptr);
-    return speculative::DraftProposal{};
+bool GlimmerDflashDraftBackend::ProposePending(
+    std::span<PendingProposal> requests) {
+  std::vector<draft::DraftSession::BlockLane> lanes;
+  std::vector<PendingProposal*> owners;
+  for (PendingProposal& request : requests) {
+    auto& self = *request.backend;
+    request.tokens.clear();
+    request.reach.clear();
+    // The draft holds features for every committed token but the anchor.
+    const std::uint32_t base = self.draft_session_->Length();
+    const std::uint32_t room = self.draft_model_->MaxContext();
+    const std::uint32_t k =
+        std::min({request.max_tokens, self.max_draft_tokens_,
+                  base + 1 < room ? room - base - 1 : 0});
+    if (!self.primed_ || k == 0 || base != request.position)
+      continue;
+    lanes.push_back({.session = self.draft_session_.get(),
+                     .anchor = request.anchor,
+                     .start_pos = base,
+                     .count = k});
+    owners.push_back(&request);
   }
-  std::vector<std::int32_t> greedy;
-  if (!ScoreProposal(session, *draft_model_, static_cast<std::int32_t>(committed.back()), k, &greedy, &error)) {
-    (void)session.Rewind(base, nullptr);
-    return speculative::DraftProposal{};
+  if (lanes.empty())
+    return true;
+  if (!draft::DraftSession::ProposeBlocks(lanes)) {
+    for (const auto& lane : lanes)
+      (void)lane.session->Rewind(lane.start_pos, nullptr);
+    return false;
   }
-  for (const std::int32_t tok : greedy) out.tokens.push_back(static_cast<tokenization::TokenId>(tok));
-  propose_pos_ = base;
-  proposed_ = k;
-  proposal_active_ = true;
-  return out;
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    auto& self = *owners[i]->backend;
+    auto& lane = lanes[i];
+    lane.probabilities.resize(lane.tokens.size(),
+                              static_cast<float>(self.AcceptRate()));
+    float reach = 1.0F;
+    for (const float p : lane.probabilities)
+      owners[i]->reach.push_back(reach *= p);
+    owners[i]->tokens = std::move(lane.tokens);
+    self.propose_pos_ = lane.start_pos;
+    self.proposed_ = lane.count;
+    self.proposal_active_ = true;
+  }
+  return true;
+}
+
+void GlimmerDflashDraftBackend::KeepProposed(std::uint32_t count) noexcept {
+  proposed_ = std::min(proposed_, count);
 }
 
 void GlimmerDflashDraftBackend::AcceptFeedback(
@@ -347,12 +330,6 @@ void GlimmerDflashDraftBackend::AcceptFeedback(
   recent_hits_ = recent_hits_ * kKeep + static_cast<double>(hits);
   recent_misses_ = recent_misses_ * kKeep + (hits < proposed_ ? 1.0 : 0.0);
   proposal_active_ = false;
-}
-
-void GlimmerDflashDraftBackend::SkipRound() noexcept {
-  constexpr double kDrift = 0.03;
-  recent_hits_ += (kPriorHits - recent_hits_) * kDrift;
-  recent_misses_ += (kPriorMisses - recent_misses_) * kDrift;
 }
 
 void GlimmerDflashDraftBackend::Reset() noexcept {
