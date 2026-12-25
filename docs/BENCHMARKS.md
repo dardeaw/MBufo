@@ -3,6 +3,22 @@
 Latest results only. Details of each model are in its card,
 `docs/models/<model>/BENCHMARKS.md`.
 
+## Contents
+
+- [1. GPU (HIP, `gfx1151` Strix Halo)](#1-gpu-hip-gfx1151-strix-halo)
+- [2. NPU (+ CPU Heterogeneous, XDNA2)](#2-npu-cpu-heterogeneous-xdna2)
+  - [VLM / Multimodal](#vlm-multimodal)
+  - [Audio (ASR / TTS)](#audio-asr-tts)
+  - [Decision, Embedding, Reranker & Vision Encoders](#decision-embedding-reranker-vision-encoders)
+  - [Image Generation](#image-generation)
+- [3. Methodology](#3-methodology)
+  - [Reporting rules](#reporting-rules)
+  - [Measurement tools](#measurement-tools)
+  - [DeepSeek V4 Flash note](#deepseek-v4-flash-note)
+- [Standard benchmark scripts](#standard-benchmark-scripts)
+
+---
+
 ## 1. GPU (HIP, `gfx1151` Strix Halo)
 
 | Model | Weights and mode | Prefill (tok/s) | Decode (tok/s) | Reference | Correctness | Details |
@@ -97,7 +113,8 @@ One image at each model's default size and steps, model already loaded.
 ## 3. Methodology
 
 ### Reporting rules
-- **A model is listed here only with its own card**: every new model adds a row to the table of its backend section (newest first) and a `docs/models/<model>/BENCHMARKS.md` that records the engine and quant, the reference engine and build (or why none exists), correctness against that reference (greedy text parity, `tools/bench/verify_suite.py` results), and the single-stream table (prefill at 2K / 8K / 32K / 64K / 128K, decode for prose, Fibonacci, JSON, greedy code and repetitive text) plus the 4-client aggregate. Cells that were not measured are written as "—" and named as pending in the card.
+- **A model is listed here only with its own card**: every new model adds a row to the table of its backend section (newest first) and a `docs/models/<model>/BENCHMARKS.md` that records the engine and quant, the reference engine and build (or why none exists), correctness against that reference (greedy text parity, `tools/bench/verify_suite.py` results), and the single-stream table (prefill at 2K / 8K / 32K / 64K / 128K, decode for prose, Fibonacci, JSON, greedy code and repetitive text) plus the 4-client aggregate.
+Cells that were not measured are written as "—" and named as pending in the card.
 - **Always separate execution path, mode, and cache state**: NPU fused vs fallback, AR vs speculative (MTP/DFlash2/DSpark), cold vs warm, and CPU thread count (`MBUFO_HOST_THREADS`).
 - **Compare same machine, same session**: NPU models compare against **`FLM v1.0.16`**; GPU GGUF models compare against **`llama.cpp`** (or `antirez/ds4` for DeepSeek).
 - **Correctness is mandatory alongside speed**: record transcript match (ASR/Whisper), chart read / token parity (VLM/OCR), probability delta (D3), cosine similarity / PSNR (embeddings/image), and valid playable WAV/PNG output. A numerical mismatch or device error is never a passing result.
