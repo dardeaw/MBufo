@@ -216,6 +216,7 @@ Key 与 Value 以分块 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 字节数为 Flash-Next 在 256K 上下文下的数值；其他架构不同（如 Qwen4-35B-A3B 仅 40 层中的 10 层保留 KV）。
 
 - **模型支持**：使用 `--kv-quant`（或单个模型的 `kv_cache_quant`）选择模式；不支持 4-bit 的模型会自动回退到 `q8` 或 `f16`。详见 [docs/KV-V4.md](docs/KV-V4.md)。
+- **自适应旋转**（`MBUFO_KV_Q4_ROT=adaptive`，实验性）：仅对含明显离群值的 4-bit Key 块在量化前做旋转，降低失真且不拖慢普通块。
 - **NPU**（`MBUFO_NPU_KV_CACHE_FORMAT`）：共用同一 blocked 布局（默认 `f32`；可选 `q8`／`k8v4`／`q4` 并开启旋转）。前缀快照（`.mnps`）在所有 NPU LLM/VLM 皆可压缩；Krackan 实测 `q4_rot` 体积缩减 5.36×、加载耗时降 28% 且输出不变。详见 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
 
 ### 权重与注意力运算
