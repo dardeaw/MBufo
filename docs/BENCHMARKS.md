@@ -141,7 +141,7 @@ Two standard harnesses produce the numbers in this document. Quote them, not fix
       --model <served-model-name> --out bench-out --phase all
   ```
 - **`tools/bench/serving_bench.py` — multi-stream throughput + fairness/ITL.** Two modes:
-  - `throughput`: concurrency sweep (aggregate tok/s + per-request TTFT/ITL distributions) via `tools/mbufo/serving_bench.py`. Every request sends `MIXED_PROMPT` from the script (repeat code, then write an article) unless a prompt or suite is given. Every request sends `MIXED_PROMPT` from the script (repeat code, then write an article) unless a prompt or suite is given.
+  - `throughput`: concurrency sweep (aggregate tok/s + per-request TTFT/ITL distributions) via `tools/mbufo/serving_bench.py`. Every request sends `MIXED_PROMPT` from the script (repeat code, then write an article) unless a prompt or suite is given.
   - `fairness`: S1 anti-starvation probe — short-request TTFT and resident-decoder inter-token latency (ITL median/max) while a long prefill runs; reports degradation ratios.
   ```bash
   python3 tools/bench/serving_bench.py throughput --base-url http://127.0.0.1:8741 --model <served-model-name> ...
