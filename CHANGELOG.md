@@ -3,6 +3,70 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.5.0 (2026-12-25) - Faster NPU models ahead of FLM; request batching on the NPU; one text-encoder engine
+
+Minor release since v1.4.1. Figures are Strix Halo unless a line says otherwise.
+
+### New features
+
+- **NPU batching**: embedding, reranking and decision requests that wait
+  at the same time run as one batch, and vision-language models write up
+  to four replies together.
+- **mbufo-mcp server** in the repository, with Windows support, voice
+  cloning in one `mbufo_speak` call and model parameters opened from the
+  loaded model cards.
+- **Mandatory warm-up interface** for every in-process NPU model: weights
+  are prepared at load, and the packed weights are kept on disk after a
+  download.
+- **Image defaults**: 512x512 with Q4 text encoders, 5 steps for
+  Z-Image and 9 for MOSS-Image.
+- **Official sampling defaults** for Glimmer, Inkling and Mistral 5 Nano.
+- **Swift Qwen4-35B-A3B** model card and catalog entry; Qwen4-35B keeps
+  thinking at low effort or above.
+
+### Performance
+
+- **Qwen3.5-4B**: output 16 -> 23.1 tok/s, first token 1.04 -> 0.86 s,
+  four clients 19 -> 39.5 tok/s in total; ahead of FLM v1.0.16 in every
+  measured case.
+- **Qwen3.5-2B**: output 36 -> 51 tok/s; **Qwen3-VL-2B** 36 -> 51.5 tok/s.
+- **Decode on the CPU in int8** on machines with more than 16 threads,
+  which also take a share of each prompt; smaller machines decode on the
+  NPU.
+- **Speech**: Qwen3-ASR 1.18 -> 0.87 s for 11 s of speech; Qwen3-TTS RTF
+  1.45 -> 0.45, and faster than real time on Krackan.
+- **Vision towers** run on the shared matrix and attention cores, up to 11
+  times faster on Krackan.
+- **Embedding, reranking and D3-Decide** run on a shared encoder flow;
+  D3 decisions are 1.5 to 2.6 times faster.
+- **Image generation**: VAE decode on the NPU, long matrix rows on all 32
+  cores; at the new defaults FLUX.2-klein takes about 11.6 s and Z-Image
+  about 20 s.
+- **GPU models**: faster prefill for Inkling, Muse Glimmer and Qwen, and
+  drafts for sampled requests on Glimmer, Inkling and Mistral 5 Nano.
+
+### Bug fixes
+
+- 4-bit KV values are stored without rotation, and each model keeps the
+  KV layout chosen at its load.
+- Repeated TTS requests finish; stale rows of the NPU decode cache are
+  cleared. Speech stays on the text.
+- Wide Inkling prefill no longer overwrites loop-layer inputs.
+- Sampled and constrained Qwen requests use DFlash2 again.
+- NPU vision honours the request's thinking controls and reports
+  truncation and token usage.
+- Client disconnects are detected on Windows, and the server opts out of
+  Windows background power throttling.
+
+### Internal
+
+- The image text encoder runs on the shared Qwen decoder; the separate
+  engine is gone and images are byte-identical.
+- DiT image, ASR and TTS engines share one pipeline each.
+- Documentation holds current numbers and usage only. The experiment logs
+  and old baselines were removed; commit `2213363a` still has them.
+- Personal paths were removed from sources, tools and documents.
+
 ## v1.4.1 (2026-12-24) - Inkling tool-call restoration; Gemma4 thought-channel hardening
 
 Patch release since v1.4.0.
