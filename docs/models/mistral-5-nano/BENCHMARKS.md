@@ -60,10 +60,10 @@ default prompt (repeat code, then write an article), 256 output tokens, temp 0,
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | 70.8 | 76.3 | 13.2 / 13.3 ms | 3.62 / 3.66 s | 802 |
-| 2 | 4 | 89.0 | 52.7 | 19.3 / 20.7 ms | 5.42 / 5.77 s | 802 |
-| 4 | 8 | 99.6 | 29.9 | 34.8 / 36.4 ms | 9.88 / 10.28 s | 801 |
-| 8 | 16 | 143.3 | 21.1 | 47.9 / 48.3 ms | 14.24 / 14.33 s | 800 |
+| 1 | 2 | 68.6 | 73.7 | 13.7 / 13.8 ms | 3.73 / 3.76 s | 804 |
+| 2 | 4 | 102.2 | 58.2 | 17.7 / 18.6 ms | 4.94 / 5.13 s | 802 |
+| 4 | 8 | 121.8 | 39.9 | 25.5 / 29.1 ms | 7.53 / 8.44 s | 795 |
+| 8 | 16 | 152.1 | 23.9 | 42.3 / 46.4 ms | 12.82 / 13.87 s | 799 |
 
 ## Verification suite
 

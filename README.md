@@ -12,7 +12,7 @@ MBufo's flagship models are **Qwen4-35B-A3B**, **Qwen3.8 Flash-Next** and **Mist
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s (2K) / 2,735 (128K) | 87 tok/s prose, MTP/DFlash2 speculative | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
 | **Qwen3.8 Flash-Next** (125B-A6B) ROCmFP4 | 1,733 tok/s (2K) / 1,585 (128K) | 54 tok/s prose, 78 repetitive (MTP) | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
-| **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 2,040 (2K) / 2,012 (32K) / 2,079 (128K) tok/s | **78.5 JSON / 72.9 code / 67.3 repetitive (temp 0, MTP)**; plain 38 tok/s; 8 clients: 143 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
+| **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 2,040 (2K) / 2,012 (32K) / 2,079 (128K) tok/s | **78.5 JSON / 72.9 code / 67.3 repetitive (temp 0, MTP)**; plain 38 tok/s; 8 clients: 152 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
 
 Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the same 38 tok/s plain (prefill and MTP not measured).
 <img width="1276" height="830" alt="image" src="https://github.com/user-attachments/assets/ef64e236-27fc-438b-91aa-80b2a6fb5a0f" />
@@ -94,17 +94,17 @@ official sampling (temp 1.0) in every row, not the temperature in the first colu
 
 | Clients | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
 |---:|---:|---:|---:|---:|---:|---:|
-| **1** | 125.4 | 70.8 | 46.2 | 64.6 | 34.6 | 34.9 |
-| **2** | 138.3 | 89.0 | 61.7 | 82.3 | 46.6 | 46.9 |
-| **4** | 171.3 | 99.6 | 63.2 | 98.8 | 61.5 | 56.1 |
-| **8** | 197.1 | 143.3 | 71.8 | 113.6 | 81.0 | 67.0 |
+| **1** | 125.4 | 68.6 | 46.2 | 64.6 | 34.6 | 34.9 |
+| **2** | 138.3 | 102.2 | 61.7 | 82.3 | 46.6 | 46.9 |
+| **4** | 171.3 | 121.8 | 63.2 | 98.8 | 61.5 | 56.1 |
+| **8** | 197.1 | 152.1 | 71.8 | 113.6 | 81.0 | 67.0 |
 
 Total output of all clients together, 256 tokens per reply, prompt: copy code, then write an article (`tools/bench/serving_bench.py throughput`).
 
 ### Recommended Configurations
 
 - **Qwen4-35B-A3B** (Q4_K_M + DFlash2): fastest single-stream prefill and decode, and the highest total throughput at every client count (197 tok/s with eight clients).
-- **Mistral 5 Nano** (MXFP4_MOE + MTP): 143 tok/s in total with eight clients.
+- **Mistral 5 Nano** (MXFP4_MOE + MTP): 152 tok/s in total with eight clients.
 - **Qwen3.8 Flash-Next** (ROCmFP4 + MTP): flat ~1.5-1.7K tok/s prefill out to 250K in a ~94 GB footprint.
 
 In high-concurrency serving, raw throughput is only half the equation. Usability under sustained load depends on two crucial metrics:
