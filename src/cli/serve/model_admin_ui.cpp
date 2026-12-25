@@ -1191,7 +1191,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     <div class="card mem-card-sticky">
       <div class="card-header" style="margin-bottom:8px;">
         <div class="card-title">
-          <span>Unified Memory & VRAM Gate (Strix Halo UMA / HIP)</span>
+          <span>Unified Memory & VRAM Gate</span>
           <span id="mem-rss-badge" class="badge">mbufo RSS: -- GiB</span>
         </div>
         <div id="mem-numbers" style="font-family:var(--mono);font-size:12px;color:var(--muted);">
