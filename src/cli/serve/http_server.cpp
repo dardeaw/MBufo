@@ -2801,6 +2801,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
         (audio_jobs_ != nullptr && audio_jobs_->ready()) ||
         (tts_ != nullptr && tts_->ready()) ||
         (asr_ != nullptr && asr_->ready()) ||
+        (d3_ != nullptr && d3_->ready()) ||
         (images_ != nullptr &&
          images_->warmup_state() == ImageService::WarmupState::kReady);
     if (!ready) {
@@ -3231,8 +3232,16 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
             return writer("data: " + chunk.dump() + "\n\n");
           }
         };
+        const json::Value* stream_options = body.find("stream_options");
+        const json::Value* usage_option =
+            stream_options != nullptr && stream_options->is_object()
+                ? stream_options->find("include_usage")
+                : nullptr;
+        const bool include_usage = usage_option != nullptr &&
+                                   usage_option->is_bool() &&
+                                   usage_option->as_bool();
         resp.streaming_body = [req_model, img_bytes = std::move(img_bytes),
-                               prompt, chat_opt,
+                               prompt, chat_opt, include_usage,
                                now_s](const HttpResponse::BodyWriter& writer) {
           NpuVisionSseSink sink(writer, req_model);
           NpuVisionReasoningSseSink reasoning_sink(writer, req_model);
@@ -3260,6 +3269,15 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
           choices.push_back(std::move(ch));
           chunk["choices"] = std::move(choices);
           (void)writer("data: " + chunk.dump() + "\n\n");
+          if (include_usage && ok) {
+            json::Value usage = json::Value::object();
+            usage["prompt_tokens"] = static_cast<std::uint64_t>(pt2);
+            usage["completion_tokens"] = static_cast<std::uint64_t>(ct2);
+            usage["total_tokens"] = static_cast<std::uint64_t>(pt2 + ct2);
+            chunk["choices"] = json::Value::array();
+            chunk["usage"] = std::move(usage);
+            (void)writer("data: " + chunk.dump() + "\n\n");
+          }
           (void)writer("data: [DONE]\n\n");
         };
         return resp;
