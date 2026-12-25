@@ -251,7 +251,7 @@ build/release/src/models/qwen38_flash_next/qwen38_flash_next_continuation_probe 
 
 Raw logs, commands, JSON request measurements and failed/inconclusive runs are
 retained outside the repository under `/tmp/mbufo-card14-*` and copied to
-`/home/mixer/mbufo-qualification/cache-card14-2026-10-10/`, excluding generated
+`<qualification>/cache-card14-2026-10-10/`, excluding generated
 disk-cache payloads. Benchmark `source`
 metadata identifies the harness checkout, so binary hashes and the clean main
 workspace/source patch are recorded separately. No standalone measurement JSON

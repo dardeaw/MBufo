@@ -73,24 +73,24 @@ All models measured 2026-12-22 through the HTTP server with speculative decoding
 
 ### Prefill (tok/s, higher is better)
 
-| Context Size | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL | Qwen3.8 27B FP4-FAST |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 3000 | 2040 | 550 | 1416 | 1974 | 564 | 438 |
-| **8K** | 3082 | 1982 | 565 | 1651 | 1759 | 582 | 542 |
-| **32K** | 2969 | 2012 | 551 | 1620 | 1702 | 529 | 530 |
-| **64K** | 2870 | 2147 | 512 | 1579 | 1547 | 476 | 476 |
-| **128K** | 2730 | 2079 | 459 | 1523 | 1288 | 391 | 383 |
-| **250K** | 2524 | 1957 | 361 | 1461 | 1001 | — | — |
+| Context Size | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
+|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 3000 | 2040 | 550 | 1416 | 1974 | 564 |
+| **8K** | 3082 | 1982 | 565 | 1651 | 1759 | 582 |
+| **32K** | 2969 | 2012 | 551 | 1620 | 1702 | 529 |
+| **64K** | 2870 | 2147 | 512 | 1579 | 1547 | 476 |
+| **128K** | 2730 | 2079 | 459 | 1523 | 1288 | 391 |
+| **250K** | 2524 | 1957 | 361 | 1461 | 1001 | — |
 
 ### Decode (tok/s, speculative on)
 
-| Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL | Qwen3.8 27B FP4-FAST |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 77.0 | 48.8 | 18.6 | 43.2 | 33.8 | 21.5 | 20.7 |
-| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 68.2 | 53.8 | 33.8 | 50.6 | 44.8 |
-| JSON constraints (temp 0) | 80.5 | 79.1 | 54.6 | 57.4 | 36.6 | 42.0 | 38.8 |
-| Greedy code /128 (temp 0) | 133.0 | 70.9 | 33.3 | 68.2 | 33.2 | 52.6 | 47.4 |
-| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 42.3 | 82.6 | 36.9 | 54.2 | 49.5 |
+| Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
+|---|---:|---:|---:|---:|---:|---:|
+| Prose generation (temp 0.4) | 77.0 | 48.8 | 18.6 | 43.2 | 33.8 | 21.5 |
+| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 68.2 | 53.8 | 33.8 | 50.6 |
+| JSON constraints (temp 0) | 80.5 | 79.1 | 54.6 | 57.4 | 36.6 | 42.0 |
+| Greedy code /128 (temp 0) | 133.0 | 70.9 | 33.3 | 68.2 | 33.2 | 52.6 |
+| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 42.3 | 82.6 | 36.9 | 54.2 |
 
 Inkling thinking is always on, so its decode rates include reasoning tokens.
 Muse Glimmer and Qwen3.8 27B (measured 2026-12-25 with DFlash2) decode with their
@@ -214,7 +214,7 @@ Byte counts are for Flash-Next at 256K context; other architectures differ (e.g.
 
 - **Which models take which mode**: Flash-Next, Qwen4-35B-A3B and Gemma 4 take every mode. Inkling-2-Mini takes `f16`, `q8` and `k8v4`; its keys never go below 8-bit, so `k4v8` runs as `q8` and `q4` as `k8v4`. Qwen 27B, Muse Glimmer and the other GGUF models run a 4-bit request as `q8`. Laguna and DeepSeek V4 are `f16`-only. Select a mode with `--kv-quant` or per model with `kv_cache_quant`. See [docs/KV-V4.md](docs/KV-V4.md).
 - **K4 rotation** (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental): Hadamard-rotates 4-bit key blocks before quantization (adaptive: peak/RMS > 3.5 only). Measured quality impact is small (8 greedy 128-token prompts: mean common-prefix vs F16 adaptive 197 / full 194 / plain K4 200 chars), and prefill speed matches plain K4 on the scalar route (-3..+3%); the in-place WMMA inverse transform costs 20–28% prefill. Details in [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md).
-- **NPU** (`MBUFO_NPU_KV_CACHE_FORMAT`): same blocked layouts (default `f32`; opt-in `q8` / `k8v4` / `q4` with rotation). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models; on .102 Krackan `q4_rot` cuts snapshot size 5.36× and load latency 28% with identical output. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
+- **NPU** (`MBUFO_NPU_KV_CACHE_FORMAT`): same blocked layouts (default `f32`; opt-in `q8` / `k8v4` / `q4` with rotation). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models; on Krackan `q4_rot` cuts snapshot size 5.36× and load latency 28% with identical output. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
 ### Weight & Attention Compute
 
 Quantized weights (ROCmFP4 / ROCmFP4-FAST, MXFP4, Q4_K, W8A8) run through WMMA matrix cores with fused MoE / QKV / projection kernels, so prefill uses matrix hardware instead of scalar fallback. Attention uses a fused split-K decode reader and a direct int8 prefill reader over the blocked KV cache.

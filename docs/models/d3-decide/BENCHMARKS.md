@@ -2,7 +2,7 @@
 
 Native in-process **XDNA2 NPU + CPU heterogeneous** (`mbufo serve d3` / `/v1/systemone`, decoupled from FLM sidecar `kMbufoDecide` in `34f65530`; group-wise g128 `HostLmHead` enabled on D3 readout).
 
-## `.55` Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
+## Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
 
 `d3-lite`, `119` prompt tokens, spam `choice` question (same machine, same session vs **`FLM v1.0.16`** `flm serve --decision d3:lite`):
 
@@ -42,13 +42,13 @@ Requests that wait at the same time run as one NPU batch (`/v1/systemone`, reque
 
 | Check | Result |
 | --- | --- |
-| `.55` `d3-lite` vs FLM v1.0.16 `d3:lite` | Prob diff **`0.00026`** (virtually identical) |
+| Strix Halo `d3-lite` vs FLM v1.0.16 `d3:lite` | Prob diff **`0.00026`** (virtually identical) |
 | Windows FLM probability battery (`choice` / `noul` / `score`) | PASS — all match, **`maxpdiff ≤ 0.069`** |
 | New host path in FP32 vs the previous one | Same probabilities to 4 decimals (8 prompts, 103–887 tokens) |
 | Q8 on the NPU vs FP32, 64 questions | Same answer 63/64 before and now; mean probability error 0.0056 before, 0.0070 now; largest 0.033 before, 0.029 now |
 | Group-wise g128 readout delta | Δ `0.002` verified PASS |
 
-## Against FLM v1.0.16 (`.55` Strix Halo, 2026-12-25)
+## Against FLM v1.0.16 (Strix Halo, 2026-12-25)
 
 `d3-lite`, one `choice` question, 127 tokens, `/v1/systemone`, median of eight.
 

@@ -6,10 +6,11 @@ warm runs exclude model loading (first request includes weight packing).
 
 | Mode | Output | Steps | Quant | Wall time | Notes |
 | --- | --- | ---: | --- | ---: | --- |
+| **Generation, defaults** | 512×512 | 9 | Q4 | **52.5 s** (warm) | three new prompts: 52.5, 52.4, 52.4 s; model load and warm-up 21.5 s |
 | Generation | 512×512 | 12 | Q8 | 140 s (first, incl. pack) | fox-at-dawn smoke |
 | Generation | 512×512 | 12 | Q8 | 205 s (first after rebuild) | jobs API run |
 | Generation | 512×512 | 12 | Q4 | 213 s (first) | `MBUFO_MOSS_QUANT=q4` |
-| Generation | 1024×1024 | 50 | Q8 | 2845.6 s (warm) | reference default; prompt 18.3 s, denoise 2819.1 s, VAE 8.1 s |
+| Generation | 1024×1024 | 50 | Q8 | 2845.6 s (warm) | steps of the reference pipeline, not the MBufo default; prompt 18.3 s, denoise 2819.1 s, VAE 8.1 s |
 
 The 42-block DiT at 1024² is 4096 image tokens + text, two forwards per
 step (CFG). Denoising dominates; use the jobs API for these runs.

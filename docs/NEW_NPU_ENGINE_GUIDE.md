@@ -79,7 +79,7 @@ explicit gaps so future engine work can systematically close parity gaps.
 | Quantization traits | `core/quant/quant_traits.hpp`, `QUANT_FORMATS.md` | `NpuQuantMode` (`kBf16`, `kQ8Bfp16`, `kQ4Q4nx` in `npu_quant_gemm.hpp`), plus host `HostLmHead` (Q8) / `HostLmHeadQ4` (Q4 `G=64` VNNI) / `HostQ8Mat` | **Partial**: Formats are verified per model; Q4 is banned on accuracy-sensitive paths (ASR cos `0.968`, TTS cos `0.981`, FLUX cos `0.853`, Z-Image cos `0.975`). |
 | KV cache layout | `f16` / `q8` / `k8v4` / `k4v8` / `q4` (`kv_defaults.hpp`), blocked Q8, adaptive Hadamard+sign rotation (`KvMaybeRotateBlock`) | Host `kv::GqaKvCache` synced via `SyncKvFromHost()` into fused decode layer device KV BO (bounded by `max_seq`); **canonical shared `blocked_kv_codec.hpp`** (`KvCodecQ8`, `KvCodecQ4`, `KvForwardRotate32`, `KvInverseRotate32`, `KvMaybeRotateBlock` `mode=2` `peak/RMS > 3.5`) powers `q8_blocked` / `q8_rot` / `k8v4` / `k8v4_rot` / `q4_blocked` / `q4_rot` snapshots **and** runtime fused AVX-512 CPU attention (`npu_blocked_kv_attn.hpp`: pre-rotated Q + dual-acc V, zero per-token inverse FWHT) on non-fused / sliding-window layers | **Aligned (codec + CPU runtime)**; `f32` default for 100% exact parity, `q8_rot`/`k8v4_rot`/`q4_rot` opt-in via `MBUFO_NPU_KV_CACHE_FORMAT`. In-kernel `.xclbin` `q4`/`k8v4` device KV BO remains future `.xclbin` geometry work. |
 | Continuation / snapshots | `continuation_contract.hpp`, `SnapshotCapable`, `ISnapshotCapable`, `cache::Adapter`, persistent disk cache | `Qwen3NpuSnapshot` (`npu_snapshot.hpp`, `MNPS` v1 + SHA-256), `NpuPrefixCache` (`npu_prefix_cache.{hpp,cpp}`, `cache::ResourceLedger` LRU + atomic `.mnps` disk persistence wired to `--cache-disk` / `MBUFO_NPU_CACHE_DIR`), `CaptureSnapshot` / `RestoreSnapshot` / `PrefillAppend` / `Continuation()` on `Qwen3NpuDecoder` & `VlmLanguageModel`, 2-tier cache (`image_prefix`, `full_prefix`) in `NpuVisionService` | **Aligned (VLM / multimodal LLM)**: Verified 100% `IDENTICAL` cold-vs-hit parity across `qwen3.5-2b-npu`, `qwen3.5-4b-npu`, and `lfm3-vl-2b-npu` (`f32` default), plus disk cache hit across server restart. ASR/TTS/DiT still use modality-specific caches. |
-| Sampling / JSON / reasoning | `src/core/sampling.hpp`, `src/core/json_constraint.hpp`, `src/core/reasoning.hpp` | `HostLmHeadQ4::Logits()`, `Qwen3NpuDecoder::ComputeLogits()`, `VlmLanguageModel::GenerateWithOptions()` / `DecodeFromHidden()`, `NpuVisionService`, and `/v1/vision` HTTP handler reuse shared `SamplerState`, `ConstraintVocabulary` (padded to `vlm_lm->vocab()`), and `reasoning.hpp` (`<think>\n</think>\n` opener for JSON-constrained Qwen3.5/LFM3), keeping greedy `Argmax()` fast-path intact | **Aligned (VLM / multimodal LLM)**: Deterministic seeded sampling and strict `json_schema` verified live on `.102`. |
+| Sampling / JSON / reasoning | `src/core/sampling.hpp`, `src/core/json_constraint.hpp`, `src/core/reasoning.hpp` | `HostLmHeadQ4::Logits()`, `Qwen3NpuDecoder::ComputeLogits()`, `VlmLanguageModel::GenerateWithOptions()` / `DecodeFromHidden()`, `NpuVisionService`, and `/v1/vision` HTTP handler reuse shared `SamplerState`, `ConstraintVocabulary` (padded to `vlm_lm->vocab()`), and `reasoning.hpp` (`<think>\n</think>\n` opener for JSON-constrained Qwen3.5/LFM3), keeping greedy `Argmax()` fast-path intact | **Aligned (VLM / multimodal LLM)**: Deterministic seeded sampling and strict `json_schema` verified live on Krackan. |
 | Speculative decoding | `IDraftBackend`, `IDraftBackendSnapshot`, `ISpeculativeTargetExecutor`, `DraftBackendRegistry` | None yet | **Gap**: Candidate future work once target decode stability & bandwidth headroom are profiled. |
 | Serving runner & batching | `HipTextModelRunner`, `TextRunnerCapabilities`, `DecodeBatch`, `PrefillChunks`, mixed prefill+decode | `NpuVisionService`, `QAsrNpuRunner`, `QTtsNpuRunner`, `mbufo serve whisper\|d3`, serialized via `NpuAdmissionQueue` / `NpuScheduler` (`npu_admission.hpp`, `npu_lane.hpp`, `npu_scheduler.hpp`) | **Intentional divergence**: XDNA2 executes serialized 1-at-a-time per device (`NpuDeviceLock` + admission queue). Embedding and reranking requests that wait together run as one batch (`NpuBatchJob`); generation has no cross-request batching yet. |
 | Device execution & chaining | HIP streams, graph capture, async queues | `HrxSession` (`npu_device_hrx.hpp`): `LoadIronKernel`, `RunKernelSync`, `RunKernelChain`, `SetDeferred` / `FlushPending` | **Hardware-bound**: Must stay `<= 6` BO bindings per submission for Windows HRX MCDM. |
@@ -114,7 +114,7 @@ explicit gaps so future engine work can systematically close parity gaps.
 5. **Wire `/admin` and serve** (section 5) using artifact-driven single-source
    truth — zero UI guessing.
 6. **Verify** correctness and same-session `FLM v1.0.16` performance on both
-   Linux `.55` and Windows (section 6).
+   Linux (Strix Halo) and Windows (section 6).
 7. **Document and launch**: Update catalog, benchmarks, and model card; keep
    `docs/NPU_HETEROGENEOUS_PLAYBOOK.md` updated if a reusable optimization or
    hardware trap is discovered.
@@ -172,7 +172,7 @@ change that introduces them.
 ## 4. `.xclbin` export and kernel cache hygiene
 
 - **Clean IRON build caches before every geometry compile**: stale artifacts in
-  `build/aie2p`, `/home/dardeaw/build/aie2p`, `build/Qwen3_FusedDecode_*`, or
+  `build/aie2p`, `~/build/aie2p`, `build/Qwen3_FusedDecode_*`, or
   `build/Qwen3_Gdn_*` can silently link wrong shapes or instructions. Delete
   them before exporting and verify output timestamps and file sizes.
 - **Native `head_dim` exports**: Export matching kernel dimensions (e.g.,
@@ -187,7 +187,7 @@ change that introduces them.
     `C:/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm` (overridable via
     `MBUFO_NPU_KERNELS_DIR`, which should be persisted as a User env var on
     Windows).
-  - After validating a new `.xclbin` on `.55`, sync `fused_layer/*.xclbin` and
+  - After validating a new `.xclbin` on Strix Halo, sync `fused_layer/*.xclbin` and
     new attention/GEMM bundles to Windows and re-verify 6-BO compatibility.
 - **Check `Q4NX` vs `Q8` before exporting**: On compute-bound block GEMMs (such
   as Whisper encoder `M=1500`), `Q4NX` gives no speedup over `Q8` while hurting
@@ -224,9 +224,9 @@ by the developer.
 | Whole model correctness | Verbatim transcript (ASR/Whisper), exact chart/OCR strings (VLM/OCR), prob delta (D3), or image similarity (DiT) |
 | `defer_win` / sliding window | Verify `all_fused` models chain safely and non-fused / sliding-window models (`lfm3-vl-2b-npu`, `InternVL`, `GOT-OCR2`) emit clean UTF-8 across multi-turn / multi-request runs |
 | Same-session `FLM v1.0.16` benchmark | Record PP + TG (LLM/VLM) or cold + warm latency (ASR/Whisper/D3/DiT) against `FLM v1.0.16` in the same session, release build, per-request timings |
-| Dual-OS smoke | Linux `.55` isolated port **and** Windows `windows-hip` build + `tools/windows/smoke.ps1` + 6-BO check (e.g., `MBUFO_NPU_REQUIRE_FUSED=1` for fused LLM) |
+| Dual-OS smoke | Linux (Strix Halo) isolated port **and** Windows `windows-hip` build + `tools/windows/smoke.ps1` + 6-BO check (e.g., `MBUFO_NPU_REQUIRE_FUSED=1` for fused LLM) |
 | `/admin` artifact truth | Card badge, modal lock/hidden controls, API rejects bad `device` / `npu_quant`, reload/restart overrides stale config |
-| Kernel & driver health | `.55` `dmesg` / `journalctl -k` free of `amdxdna` Oops, `IO_PAGE_FAULT`, or `D`-state tasks |
+| Kernel & driver health | Strix Halo `dmesg` / `journalctl -k` free of `amdxdna` Oops, `IO_PAGE_FAULT`, or `D`-state tasks |
 
 A skip caused by a missing model or device is not a pass. "It returned 200" is
 not a pass. Record metric, threshold, date, binary revision, OS/hardware, and
@@ -256,20 +256,20 @@ exact command.
 
 ## 7. Known hardware and driver guardrails
 
-- **`.55` `amdxdna` Runtime PM wedge risk**: On `.55` (`7.1.4-200.nobara.fc44.x86_64`,
+- **Strix Halo `amdxdna` Runtime PM wedge risk**: On Strix Halo (`7.1.4`,
   `amdxdna 0.8.0`), PCI device `0000:c8:00.1` (`0x1022:0x17f0`) defaults to
   `power/control=auto` (`autosuspend_delay_ms=5000`). Previous wedge root cause
   in `journalctl -b -1` was `amdxdna_pm_resume` -> `aie2_hw_start: Allocate async
   events failed, ret -12` -> `Oops: aie2_hwctx_resume_cb`. Never try to kill
   `D`-state tasks or mask `/dev/accel/accel0` in production; persistent udev
   rule `/etc/udev/rules.d/99-amdxdna-no-runtime-pm.rules` locks
-  `ATTR{power/control}="on"` (installed on `.55`).
-- **`.55` hardware watchdog**: `/etc/systemd/system.conf.d/watchdog.conf` must
+  `ATTR{power/control}="on"` (installed on Strix Halo).
+- **Strix Halo hardware watchdog**: `/etc/systemd/system.conf.d/watchdog.conf` must
   use **`RuntimeWatchdogSec=60s`** / **`RebootWatchdogSec=10min`** (not
   `USec`, which systemd ignores), paired with
   `/etc/sysctl.d/99-mbufo-watchdog.conf` (`kernel.panic=10`,
   `softlockup_panic=1`, `hardlockup_panic=1`, `hung_task_panic=1`).
-- **`gdn_1d` (`MBUFO_NPU_GDN_1DISP`)**: Keep **OFF**. After rebuilding on `.55`
+- **`gdn_1d` (`MBUFO_NPU_GDN_1DISP`)**: Keep **OFF**. After rebuilding on Strix Halo
   with `wait=True` (`sync 400→404` 2B / `576→580` 4B), `gdn_1d` passes all 18
   GDN layers (`L0..L22`) when paired with `MBUFO_NPU_NO_HYBRID=1`, proving the
   `0x1aa` / `0x2ca` deadlock is inside `qwen35_{2b,4b}_hybrid_attn`
@@ -290,7 +290,7 @@ exact command.
   `defer_win` to `all_fused` and guards `fast_host && !append_kv` with
   `attn_min_k == 0` so `lfm3-vl-2b-npu`, `InternVL2.5`, and `GOT-OCR2` stay
   corruption-free.
-- **Prefix cache / snapshot KV format & `.102` verification (`2026-12-21`)**:
+- **Prefix cache / snapshot KV format & Krackan verification (`2026-12-21`)**:
   - `MBUFO_NPU_KV_CACHE_FORMAT` defaults to **`f32`** (100% `IDENTICAL`
     cold-vs-hit parity across `qwen3.5-2b-npu`, `qwen3.5-4b-npu` GDN hybrid,
     and `lfm3-vl-2b-npu` sliding-window + short-conv).
@@ -300,7 +300,7 @@ exact command.
     `LFM3` `~6.3–6.8 MiB`). Exact on `2B`; minor 1-word phrasing drift inside
     greedy `<think>` on `4B` (char `326`) and `LFM3` (char `344`) with identical
     extracted values.
-  - Verified `.102` Krackan timings (`chart.png`, `q8_blocked` run):
+  - Verified Krackan timings (`chart.png`, `q8_blocked` run):
     - `qwen3.5-2b-npu`: cold(nc) `20,282 ms` -> `full_prefix` hit `5,828 ms`
       (`vis=0, rst=4.4, pf=0`) -> `image_prefix` hit `3,984 ms` (vs Q2 cold
       `10,391 ms`, **2.6× faster**); `json_schema` `1,469 ms` exact
@@ -316,7 +316,7 @@ exact command.
   - **Tokenizer vs LM-head vocab trap**: Qwen3.5 `tokenizer.json` reports
     `248,077` tokens while LM head logits are padded to `248,320`; always pad
     `ConstraintVocabulary` to `vlm_lm->vocab()` with empty/non-stop pieces.
-- **Adaptive Hadamard+sign rotated KV & fused AVX-512 attention (`.102`, `2026-12-21`)**:
+- **Adaptive Hadamard+sign rotated KV & fused AVX-512 attention (Krackan, `2026-12-21`)**:
   - `KvRotSign` (`0xA5A5F0F3u`), `KvFwht32`, `KvForwardRotate32`,
     `KvInverseRotate32`, and `KvMaybeRotateBlock` (`mode=2`: `peak/RMS > 3.5`)
     now live once in `src/core/compute/attention/blocked_kv_codec.hpp` and are
@@ -332,7 +332,7 @@ exact command.
     - `seq=16384`: `f32` `903.4 us/head` | `q8_blocked` **`450.8 us` (`2.00×`)**
       | `q8_rot` `605.7 us` (`1.49×`) | `k8v4_rot` `672.0 us` (`1.34×`) |
       `q4_rot` `711.0 us` (`1.27×`).
-  - End-to-end `.102` (`chart.png`, after zero-copy `PrefillAppendAttnF32` /
+  - End-to-end Krackan (`chart.png`, after zero-copy `PrefillAppendAttnF32` /
     direct `kv_` commit / fused `DecodeHeadBlocked`):
     - `qwen3.5-2b-npu`: `f32` `c1=12,686 / h1=4,713 / h2=2,796 ms`
       (`137.18 MiB`, `IDENTICAL`) | `q8_rot` `93.05 MiB` `IDENTICAL` |

@@ -72,7 +72,7 @@ All entries below run **natively in-process** (or via MBufo's own `serve <modali
 | **SigLIP-SO400M-384** | Vision tower (1152-dim) | FP32/BF16 (safetensors on disk + Paddle graph), NPU flash attn | Embedding / Reranking | ✅ Validated (`9.4 s` / `80.9 s` per 100 images) |
 | **FLUX.2-klein-4B** | 4B DiT + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | Image generation | ✅ **`23.59 s`** warm (CPU VAE **1.89x** faster than NPU) |
 | **Z-Image-Turbo** | Single-Stream DiT 30L + Qwen3-4B TE | BF16, q8_bfp16, q4_q4nx | Image generation | ✅ **`34.99 s`** warm (CPU VAE **1.97x** faster than NPU) |
-| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant, default), q8_bfp16 (MBUFO_MOSS_QUANT=q8) | Image generation | ✅ Validated (`1024²` 50s `2,845.6 s`, cos ≥ `0.9993`) |
+| **MOSS-Image-SFT** | 42L DiT + Qwen3.5 TE | BF16 (safetensors on disk), q4_q4nx (NPU load-time quant, default), q8_bfp16 (MBUFO_MOSS_QUANT=q8) | Image generation | ✅ Validated (`512²`, 9 steps `52.5 s`, cos ≥ `0.9993`) |
 
 > Note: `qwen3-asr-1.7b`, `qwen3-tts-12hz-1.7b`, `flux2-klein-4b`, `z-image-turbo`, and `whisper-v3-turbo` are **NPU-only** (`supported_backends: ["npu"]`) in `model_mapping.json`; legacy GPU sidecars were removed.
 

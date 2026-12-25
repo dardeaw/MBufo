@@ -1,6 +1,6 @@
 # Qwen3.8 Flash-Next benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-22
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, measured 2026-12-22
 with the standard harness (`tools/bench/v2fast_bench.py --phase all`) against
 `mbufo-v1.2.0-r17` (build `5dbb65eb`). Weights:
 `Qwen3.8-Flash-Next-ROCmFP4-FAST-v2q8k` +

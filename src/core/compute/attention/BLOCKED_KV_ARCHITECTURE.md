@@ -255,7 +255,7 @@ reports 0 violations for new code; 63 pre-existing sites are grandfathered.
 |---|---|
 | `tools/bench/kv_codec_check/kv_test_host.cpp` (g++, C++17) | half round-trip vs FP64 oracle over 65536 values, Q8/nibble/Fp8 known-answer vectors, view stride checks |
 | `tools/bench/kv_codec_check/kv_test_dev.cpp` (hipcc) | 34/34 and 34/18 row round-trips on device, `AttentionKv` / `AttentionBlockedSplitK` vs FP32 reference |
-| parity harness on .55 (`*_parity_run.sh` + `cmp_*.py`) | F16 baseline byte-identical, Q8 and K8V4 vs F16 per-layer relative error, final-hidden, argmax |
+| parity harness on Strix Halo (`*_parity_run.sh` + `cmp_*.py`) | F16 baseline byte-identical, Q8 and K8V4 vs F16 per-layer relative error, final-hidden, argmax |
 | long-context smoke | ring wrap past `sliding_window` must not crash or drift |
 
 ## 10. Known rough edges

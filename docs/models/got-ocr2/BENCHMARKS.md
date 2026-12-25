@@ -6,8 +6,8 @@ Execution path: **XDNA2 NPU** Q8 decoder + host SAM attention (bias unsupported 
 
 | Platform | Stage | Result | Notes |
 | --- | --- | --- | --- |
-| Linux (`.55`) | Vision (SAM ViTDet, 1024 px) | ~5.9 s / page | Host attention |
-| Linux (`.55`) | Decode | 27–31 ms / tok | NPU Q8 (`qkv_bias=true`, not fused yet) |
+| Linux (Strix Halo) | Vision (SAM ViTDet, 1024 px) | ~5.9 s / page | Host attention |
+| Linux (Strix Halo) | Decode | 27–31 ms / tok | NPU Q8 (`qkv_bias=true`, not fused yet) |
 | Windows (`:8741`) | `/v1/ocr` chart (`build_got_bundle.py`) | ~32 s | `1aaca157` |
 
 ## Windows (Krackan XDNA2, 2026-12-25)
@@ -55,7 +55,7 @@ These pages have 25 tokens only, so the image dominates.
 
 Batched replies are identical to those written alone.
 
-## Vision and batching on Linux (`.55` Strix Halo, 2026-12-25)
+## Vision and batching on Linux (Strix Halo, 2026-12-25)
 
 Four new 640 x 480 images, greedy, 60 tokens at most.
 

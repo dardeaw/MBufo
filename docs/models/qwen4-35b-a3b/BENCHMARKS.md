@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-22
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, measured 2026-12-22
 with the standard harness (`tools/bench/v2fast_bench.py --phase all`) against
 `mbufo-v1.2.0-r17` (build `5dbb65eb`). Weights: `UD-Q4_K_M` (2 shards) +
 `Qwen4-35B-A3B-DFlash2-Q4_K_M` sidecar (speculative decoding on),

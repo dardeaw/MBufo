@@ -288,7 +288,7 @@ and Q8 FP32 at 32K. Every restored component byte and sixteen continued
 full-logit/token checks match. The user stopped the Q8 FP32 100K probe and
 skipped further long-capacity probes for both KV precisions. That case has no
 qualification result. Matched-main timing flags remain open. All original aborts and diagnostics remain retained in
-`/home/mixer/mbufo-qualification/qwen27b-component-2026-10-13`.
+`<qualification>/qwen27b-component-2026-10-13`.
 
 ## Reproduce
 

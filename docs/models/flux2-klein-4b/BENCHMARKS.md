@@ -3,7 +3,7 @@
 Execution path: **XDNA2 NPU** DiT, text encoder and VAE convolutions; the VAE's
 norms and attention run on the CPU. FLM v1.0.16 comparison: **N/A**.
 
-## `.55` Strix Halo (Linux, XDNA2, Phase 5, 2026-12-20)
+## Strix Halo (Linux, XDNA2, Phase 5, 2026-12-20)
 
 `512×512`, `4` steps, `seed=42` — **CPU VAE vs NPU VAE A/B**:
 
@@ -49,7 +49,7 @@ kernels run full. Decode time of the VAE alone:
 
 Images match the host decode at 53.5 dB (`512×512`) and 52.3 dB (`256×384`) PSNR.
 The first decode after loading also packs the weights (about 0.6 s); the server's
-warm-up does that. The `.55` table above compares the former one-pixel-per-row
+warm-up does that. The Strix Halo table above compares the former one-pixel-per-row
 NPU path; the new one has not been measured on Linux.
 
 ## Correctness
@@ -57,7 +57,7 @@ NPU path; the new one has not been measured on Linux.
 | Check | Result |
 | --- | --- |
 | Windows 1T vs 8T output determinism (`seed=42`) | **Identical response size** (`resp_bytes = 541,139`) |
-| `.55` & Windows end-to-end PNG generation | PASS |
+| Linux & Windows end-to-end PNG generation | PASS |
 | Faster DiT vs v1.4.0, two fixed-seed images | Same scene and text; not byte-identical (PSNR 28.4 / 31.8 dB, measured before pipelining was enabled) |
 
 ## Text encoder in Q4 (default since 2026-12-25)
@@ -73,6 +73,6 @@ Q4 saves about 2 GB and no time. Two simple prompts looked equally good, but wit
 prompt asking for "a stack of two red books" Q8 drew two books and Q4 drew one
 (one seed).
 
-## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+## Linux re-measured (Strix Halo, 2026-12-25)
 
 `512×512`, default steps, one request over HTTP: **11.5 s** (23.59 s on 2026-12-20).

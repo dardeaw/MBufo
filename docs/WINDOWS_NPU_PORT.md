@@ -61,18 +61,18 @@ Windows findings (2026-12-18, Krackan dev machine, windows-npu build):
 
 Everything below was measured on the Krackan dev machine (Ryzen AI 7 350,
 XDNA2) through the production server on :8741 (`windows-hip` build). The Strix
-Halo box (.55) was offline during this work and is expected back on
+Halo box was offline during this work and is expected back on
 2026-12-20; the table separates what Windows closed from what waits for it.
 
 | Area | State | Next owner / action |
 |---|---|---|
 | Correctness, all modalities | Done. `tools/windows/smoke.ps1` passes against :8741 (health, llm, whisper, asr, tts, vision). | - |
-| NPU memory after eject | Fixed on Windows (see "Memory after ejecting"). Linux behavior with a device restart is unverified. | .55: run the load/request/eject cycle once on Linux |
-| Speed of Whisper, ASR, TTS, vision | Not a bug. Every GEMM is one synchronous NPU dispatch because the Windows kernel directory has no `fused_layer/` xclbins. | .55: copy the compiled `fused_layer/*.xclbin` set; Windows then loads them through `hrx.dll` |
-| TTS reference speed | No baseline: FLM v1.0.16 has no TTS model and Linux was never measured for the same request. | .55: time the same voice-clone request on Linux |
+| NPU memory after eject | Fixed on Windows (see "Memory after ejecting"). Linux behavior with a device restart is unverified. | Strix Halo: run the load/request/eject cycle once on Linux |
+| Speed of Whisper, ASR, TTS, vision | Not a bug. Every GEMM is one synchronous NPU dispatch because the Windows kernel directory has no `fused_layer/` xclbins. | Strix Halo: copy the compiled `fused_layer/*.xclbin` set; Windows then loads them through `hrx.dll` |
+| TTS reference speed | No baseline: FLM v1.0.16 has no TTS model and Linux was never measured for the same request. | Strix Halo: time the same voice-clone request on Linux |
 | Autostart | Statically verified (HKCU Run `MBufoTray` points at an existing exe, the user environment variables are persisted, and a server started with only the registry environment serves the full catalog). A real reboot has not been done yet. | Reboot once, then run the smoke test |
-| Vision graph generator | `build_qwen35_graph.py` exists only in `/tmp` on the Linux host. | .55: copy it into `tools/` |
-| Merge risk | `033196ce` (13 CPU-opt files) and `0bc9e7e9`/`b9f5bee4` (serve routing) are pushed to `origin/main` and do not touch `.55`'s uncommitted kernel files. Older additive edits (`ShutdownHrxDevice`, `SharedQuantEngineIdle`) touched `npu_device_hrx.*` and `npu_op_graph.*`. | .55: `git pull` cleanly; resolve only trivial context conflict in `npu_device_hrx.*` if any |
+| Vision graph generator | `build_qwen35_graph.py` exists only in `/tmp` on the Linux host. | Strix Halo: copy it into `tools/` |
+| Merge risk | `033196ce` (13 CPU-opt files) and `0bc9e7e9`/`b9f5bee4` (serve routing) are pushed to `origin/main` and do not touch Strix Halo's uncommitted kernel files. Older additive edits (`ShutdownHrxDevice`, `SharedQuantEngineIdle`) touched `npu_device_hrx.*` and `npu_op_graph.*`. | Strix Halo: `git pull` cleanly; resolve only trivial context conflict in `npu_device_hrx.*` if any |
 
 ## Windows performance findings (2026-12-19, `windows-hip` build serving :8741)
 
@@ -436,7 +436,7 @@ The NPU vision models need two things under the vision roots:
 On the dev machine both variables are user environment variables
 (`C:\mt\mbufo-models` and `C:\mt\vision-graphs\graph_ref`). Bundles are
 platform-independent artifacts, so copy them from the Linux build host
-(`/home/dardeaw/testsets/graph_ref/<name>`) instead of regenerating them on
+(`~/testsets/graph_ref/<name>`) instead of regenerating them on
 Windows. The generator is not in this repository: it was a one-off script
 (`build_qwen35_graph.py`, run against the stock checkpoint; the 2B bundle
 `qwen35_2b` is identical except for the merger output width 2048) that only
@@ -533,7 +533,7 @@ per-file forks.
 2. **Build skeleton**: CMake gate accepts Windows x86-64; WIN32 defines;
    `fs_windows.cpp`/`pages_windows.cpp`; NPU block links `hrx.lib` (no
    rpath; `hrx.dll` staged beside executables); digest feature-detect.
-   Linux build untouched and re-verified on .55 after each step.
+   Linux build untouched and re-verified on Strix Halo after each step.
    **Done (2026-12-16):** `MBUFO_PLATFORM_ONLY` builds `mbufo_platform` +
    `tests/platform/platform_smoke.cpp`; 17/17 checks pass on Windows
    (MinGW g++ bring-up toolchain; MSVC Build Tools install to be retried
@@ -748,16 +748,16 @@ explicit `-c <context>` (and `-j 1`) so per-session state fits
 | **Qwen3-TTS NPU** | `prompt+spk` cold / warm | `5,457 / 41 ms` | **`2,161 / 41 ms`** | **2.53x** (warm 快取) |
 | **Qwen3-TTS NPU** | `vocoder` warm | `4,508 ms` | **`2,750 ms`** | **1.64x** |
 
-### 待 `.55` 回歸後接手處理（本輪為避免衝突未修改）
+### 待 Strix Halo 回歸後接手處理（本輪為避免衝突未修改）
 - `src/core/compute/npu/qwen3_decoder_npu.hpp:1764` 存在 `if (false && fast_host && append_kv)`，啟用後預期可再大幅縮短 ASR/TTS/VLM prefill attention（目前 ASR `482 ms` / TTS `428 ms`）。
 - Qwen3-TTS `generate` 剩餘 `~39s` 主要位於 `src/core/compute/npu/npu_quant_gemm.cpp` 的 CPU FP32 `sgemm`，可朝 Q8/Q4 CPU GEMV 或 NPU fused layer 推進。
-- 將 `.55` 已編譯的 `fused_layer/*.xclbin`（full-attention、GDN、hybrid、LM-head）同步到 Windows kernel 目錄，並將 GDN ↔ FullAttn 切換瓶頸收斂。
+- 將 Strix Halo 已編譯的 `fused_layer/*.xclbin`（full-attention、GDN、hybrid、LM-head）同步到 Windows kernel 目錄，並將 GDN ↔ FullAttn 切換瓶頸收斂。
 - 補量並優化**全品類**待辦模型（不可漏掉 **DiT/VAE、Reranker、Embedding、Decision/D3、OCR/Vision Encoder**，見下表）。
 
 ### 全模型 CPU ↔ NPU 異構優化總表與待辦清單（2026-12-19 盤點自 `model_mapping.json` + `npu_vision_service.cpp` + `npu_sidecar_proxy.cpp`）
 
 > **更新提醒**：下表反映 **2026-12-19**（`033196ce` + `da1902f4`，未同步最新 `fused_layer/*.xclbin` 前）的狀態。
-> **待 `.55` 回歸並完成所有待辦 xclbin / kernel 優化後，必須逐項重測並更新此表。**
+> **待 Strix Halo 回歸並完成所有待辦 xclbin / kernel 優化後，必須逐項重測並更新此表。**
 
 **核心切分原則**：
 - **要「還給 NPU」的 CPU 工作**（算力密集、`M > 1` 或已 Fuse 成單一 dispatch）：
@@ -772,41 +772,41 @@ explicit `-c <context>` (and `-j 1`) so per-session state fits
 
 | 類別 | 模型 ID（含 `*-npu` 變體） | 已完成 CPU 優化 (`033196ce` / `da1902f4`) | 現況實測 | 待測：要**還給 NPU** | 待辦：留/丟 **CPU (8T+量化)** |
 |---|---|---|---|---|---|
-| **VLM / LLM** | `qwen3-vl-2b-npu` | `HostThreads()` 8T、`HostAttention`、`PoolFor` | `.55` fused `25.5 tok/s`；Windows 無 xclbin | 同步 fused xclbin、修 garble (M-RoPE/DeepStack)、開 `qwen3_decoder_npu.hpp:1764` | 獨立 Norm/RoPE/控制邏輯 |
-| **VLM / LLM** | `qwen3.5-2b-npu` / `qwen3.5-4b-npu` / `qwen3.5-4b-opus-distilled-npu` | 同上（`PoolFor` + `npu_op_graph.cpp`） | `.55` 2B `19.8 tok/s`、4B `11.6 tok/s`；Windows 4B `1.5 tok/s` | GDN+FullAttn 合併 `.xclbin` 消切換、GDN PP、同步 xclbin | 非 fused 過渡期改 Q8/Q4；host GDN 若無 1-disp |
-| **VLM / OCR** | `internvl2.5-1b-npu` / `got-ocr2-npu` | `npu_op_graph.cpp` 6 處 OMP→`PoolFor` | 待 `.55` 重測 | Fused decode 補 `qkv_bias=true` 支援 | Vision patch 後處理、Norm/RoPE |
-| **VLM** | `lfm3-vl-2b-npu` | `npu_op_graph.cpp` + `HostAttention` | 待 `.55` 重測 | Wide prefill GEMM / 後續評估 fused | 結構差異大（sandwich norm+conv+SWA+gate），decode 先走 CPU Q8/Q4 |
+| **VLM / LLM** | `qwen3-vl-2b-npu` | `HostThreads()` 8T、`HostAttention`、`PoolFor` | Strix Halo fused `25.5 tok/s`；Windows 無 xclbin | 同步 fused xclbin、修 garble (M-RoPE/DeepStack)、開 `qwen3_decoder_npu.hpp:1764` | 獨立 Norm/RoPE/控制邏輯 |
+| **VLM / LLM** | `qwen3.5-2b-npu` / `qwen3.5-4b-npu` / `qwen3.5-4b-opus-distilled-npu` | 同上（`PoolFor` + `npu_op_graph.cpp`） | Strix Halo 2B `19.8 tok/s`、4B `11.6 tok/s`；Windows 4B `1.5 tok/s` | GDN+FullAttn 合併 `.xclbin` 消切換、GDN PP、同步 xclbin | 非 fused 過渡期改 Q8/Q4；host GDN 若無 1-disp |
+| **VLM / OCR** | `internvl2.5-1b-npu` / `got-ocr2-npu` | `npu_op_graph.cpp` 6 處 OMP→`PoolFor` | 待 Strix Halo 重測 | Fused decode 補 `qkv_bias=true` 支援 | Vision patch 後處理、Norm/RoPE |
+| **VLM** | `lfm3-vl-2b-npu` | `npu_op_graph.cpp` + `HostAttention` | 待 Strix Halo 重測 | Wide prefill GEMM / 後續評估 fused | 結構差異大（sandwich norm+conv+SWA+gate），decode 先走 CPU Q8/Q4 |
 | **ASR** | `qwen3-asr-1.7b` | **Q8 `head` (11.24x)**、`npu_asr_encoder` `PoolFor`、`npu_op_graph` | warm **`6.58 s`**（原 `11.09 s`；`head 222 ms`） | Thinker Fused xclbin、`prefill attn` (`482 ms` 開 `line 1764`) | Mel、Q8 `head`（除非有 device argmax） |
 | **ASR** | `whisper-v3-turbo` | `npu_whisper_encoder` + `npu_flash_attention` OMP 修復 | warm **`3.56 s`**（原 `4.52 s`；`att_call 422 ms`） | Encoder GEMM/FlashAttn 對齊 FLM (`1.66 s`) | Decoder（26 tok 僅 `0.34 s`）與 LN/GELU/prep 留 CPU（A/B 後再決定） |
 | **TTS** | `qwen3-tts-12hz-1.7b` | 音訊快取（warm `41 ms`）、`vocoder` + `speaker`/`speech` encoder `PoolFor` + RoPE 外提 | cold **`52.8 s`** / warm **`45.3 s`**；`vocoder 2.75 s` | Talker 28L 接 fused xclbin（與 `Qwen3-VL-2B` 同幾何）、Vocoder 大 Conv 重測 NPU | Predictor 5L 改 CPU Q8/Q4（目前 `npu_quant_gemm` FP32 `~39 s`）、Snake/DW/RoPE/快取留 CPU |
-| **Embedding** | `bge-m3` | `npu_bge_runtime.cpp` OMP→`PoolFor` + `npu_device_gemm.cpp` | 待重測 | Wide GEMM / FlashAttn xclbin（比對 `.55` lemonade） | Tokenize、pooling、L2 norm 留 CPU |
+| **Embedding** | `bge-m3` | `npu_bge_runtime.cpp` OMP→`PoolFor` + `npu_device_gemm.cpp` | 待重測 | Wide GEMM / FlashAttn xclbin（比對 Strix Halo lemonade） | Tokenize、pooling、L2 norm 留 CPU |
 | **Embedding** | `embeddinggemma-2` (`bf16`/`q8`/`q4`) | `npu_embgemma2_runtime.cpp` OMP→`PoolFor` | 待重測 | Wide GEMM + 三種量化精度對齊 NPU vs FLM | PLE / small ops / pooling 留 CPU |
 | **Embedding** | `qwen3-embedding-0.6b` | `HostThreads()` 8T + `npu_op_graph.cpp` | 待重測 | Prefill wide GEMM 加速、對比 FLM | 小模型/短句 latency-bound 評估是否直接走 CPU Q8 |
-| **Reranker** | `bge-reranker-v2-m3` | `npu_bge_runtime.cpp` / `npu_op_graph.cpp` OMP→`PoolFor` | 待重測 | Batch cross-encoder wide GEMM（比對 `.55` lemonade） | Softmax / score 排序留 CPU |
+| **Reranker** | `bge-reranker-v2-m3` | `npu_bge_runtime.cpp` / `npu_op_graph.cpp` OMP→`PoolFor` | 待重測 | Batch cross-encoder wide GEMM（比對 Strix Halo lemonade） | Softmax / score 排序留 CPU |
 | **Reranker** | `qwen3-reranker-0.6b` | `HostThreads()` 8T + `npu_op_graph.cpp` | 待重測 | Prefill wide GEMM 加速、對比 FLM | 短 pair score head / 控制邏輯留 CPU |
 | **Vision / OCR** | `siglip-base-npu` / `siglip-so400m-npu` / `ppocrv5-npu` | `npu_op_graph.cpp` / `npu_device_gemm.cpp` / `npu_host_conv2d.hpp` | 待重測 | ViT/Conv wide GEMM 與 FlashAttn | 影像 resize/preprocess、CTC/box 解碼留 CPU |
 | **Decision** | `d3-decide` (`d3-lite-npu` / `d3-nano-npu` / `d3-mini-npu`) | `npu_host_threads.hpp` (`PoolFor` 已在 `npu_d3.hpp` 啟用) | 待重測（對標 FLM） | 主幹 GEMM / Attention wide xclbin 加速 | 小形狀/短序列 `M=1` 評估 CPU Q8/Q4 vs NPU 延遲 |
 | **DiT + VAE** | `flux2-klein-4b` | `npu_vae_decoder` (`gn_cache_` + memcpy + `PoolFor`)、`npu_host_norm` 單次串流、`dit_npu_common` | **本機已驗** `512×512` 4-step warm **`61.17 s`**（`prompt 20.61` / `denoise 34.58` / `vae 5.98 s`） | TE prefill attn、DiT joint attn | GroupNorm/SiLU/Upsample/AdaLN/RoPE/Residual 留 CPU |
-| **DiT + VAE** | `z-image-turbo` | 同 `flux2-klein-4b` + `zimage_dit_npu.cpp` `PoolFor` | 待 `.55` 或拉取驗證 | 30L DiT wide GEMM、joint attn | 同上 |
+| **DiT + VAE** | `z-image-turbo` | 同 `flux2-klein-4b` + `zimage_dit_npu.cpp` `PoolFor` | 待 Strix Halo 或拉取驗證 | 30L DiT wide GEMM、joint attn | 同上 |
 | **DiT + VAE** | `moss-image-sft-npu` | 同 `flux2-klein-4b` + `moss_dit_npu.cpp` `PoolFor` | Q4 峰值約 12 GiB；22 GB RAM 的本機可跑，記憶體不足時編碼器自動改為串流 | DiT wide GEMM、attn | 同上 |
 
 *(註：`qwen3.8-flash-next`、`qwen4-35b-a3b`、`qwen3.8-27b`、`gemma-4-*`、`qwen3.5-35b-a3b`、`qwen3.6-35b-a3b`、`gpt-oss-*`、`llama-3.1-8b`、`deepseek-v4-flash` 等 GGUF chat 模型與 `qwen-image-2.1` / `minimax-h3` 走 GPU HIP，不列入本 NPU/CPU 異構表。)*
 
-## .55 Linux Phase 1–5 實測與異構洗牌定案 (2026-12-20)
+## Strix Halo Linux Phase 1–5 實測與異構洗牌定案 (2026-12-20)
 
-> 對應 `.55`（`192.168.68.55`，Strix Halo Zen 5，`/home/dardeaw/DSHProject/gufo-work`）`HEAD 2e3d41b7c` + 本機 kernel work + Phase 1/3/VNNI 編輯（已編譯 `build/linux-npu`，**未 commit / 未 push / 未部署生產 `/home/dardeaw/mbufo-prod/`**）。完整細節見 `.55` `docs/NPU_FUSED_LAYER_HANDOFF.md` Section 10 與 `%TEMP%\opencode\windows-npu-progress.md`。
+> 對應 Strix Halo（Zen 5）`HEAD 2e3d41b7c` + 本機 kernel work + Phase 1/3/VNNI 編輯（已編譯 `build/linux-npu`，**未 commit / 未 push / 未部署生產 正式目錄**）。完整細節見 Strix Halo `docs/NPU_FUSED_LAYER_HANDOFF.md` Section 10 與 `%TEMP%\opencode\windows-npu-progress.md`。
 
 ### Phase 5 異構洗牌結論（實測翻轉舊假設）
 
 1. **LM Head 還給 CPU Q8 `HostLmHead`（AVX-512 VNNI `vpdpbusd`）**：`qwen3.5-2b-npu` 實測 **`35.85 tok/s`**（原 `NpuLmHeadOp` `29.71 tok/s`，**+6.1 tok/s**，零 `.xclbin` 切換），並消除 `qwen3.5-4b-npu` 第 2 請求 `ERT_CMD_CHAIN ert state 1` 錯誤（`MBUFO_NPU_USE_DEV_LM_HEAD=1` 保留作 A/B）。
-2. **DiT VAE 已改到 NPU**：`WindowConv2d`（一列算多個像素），本機 `512×512` `5.70 → 2.10 s`。先前在 `.55` 量到 CPU 快 1.9x 的是舊的一列一像素做法，新做法尚未在 `.55` 重測。
+2. **DiT VAE 已改到 NPU**：`WindowConv2d`（一列算多個像素），本機 `512×512` `5.70 → 2.10 s`。先前在 Strix Halo 量到 CPU 快 1.9x 的是舊的一列一像素做法，新做法尚未在 Strix Halo 重測。
 3. **Prefill Host Norm / Residual / Pack / `npu_quant_gemm` 統一改 `PoolFor` + `RmsNormRowAvx512`**：消除 `HostPool` 與 `libgomp` 競爭；`in-norm 20–33 → 2–3 ms`、`resid+post-norm 30–42 → 3–5 ms`。
 4. **留 NPU**：所有 `M > 1` Prefill / Encoder GEMM（Qwen3.5、VL、ASR、Whisper、BGE、EmbGemma2、Reranker）與已 Fuse 的 `M=1` Decode Layer。
 5. **留 GPU (HIP)**：大型 GGUF Chat LLM（新 GPU 引擎軌道）。
 
-### `.55` 實測總表（vs `FLM v1.0.16` 同機基準）
+### Strix Halo 實測總表（vs `FLM v1.0.16` 同機基準）
 
-| 模型 | `.55` MBufo 實測（warm） | `FLM v1.0.16` 基準 | 關鍵結論 |
+| 模型 | Strix Halo MBufo 實測（warm） | `FLM v1.0.16` 基準 | 關鍵結論 |
 |---|---|---|---|
 | `qwen3.5-2b-npu` (`pt=496`) | PP **`473 ms` (`1,048.6 tok/s`)**｜TG wall **`36.35`** / true **`35.85 tok/s`** (`27.89 ms/tok`) | PP `944.7 tok/s`｜TG `28.36 tok/s` | **PP +11.0%、TG +28.2%** |
 | `qwen3.5-4b-npu` (`pt=496`) | PP **`1,195 ms` (`415.1 tok/s`)**｜TG wall **`16.24`** / true **`16.12 tok/s`** (`62.02 ms/tok`) | PP `686.6 tok/s`｜TG `17.24 tok/s` | 零 `ERT_CMD_CHAIN`；TG 差 **`4.0 ms/tok`** |
@@ -824,6 +824,6 @@ explicit `-c <context>` (and `-j 1`) so per-session state fits
 ### 後續非阻斷待辦
 
 - 4B `HostLmHead` Q4 選項：Zen 5 microbench（`248,320 × 2,560`, 16T）已測得 Q4 AVX-512 **`3.16 ms`**（`318 MB/tok`）vs Q8 VNNI **`5.43 ms`** / `fp32cvt_4acc` `6.09 ms`，可望將 4B TG 壓到打平/超越 FLM `17.24 tok/s`。
-- 4B `gdn_1d` (`1-dispatch`) 安全測試：須先於 `.55` 裝設 watchdog drop-in（現 `RuntimeWatchdogUSec=0`）。
-- 將 `.55` `fused_layer/*.xclbin` 同步至 Windows kernel 目錄並驗證 6-BO 相容。
-- 決定是否將 `.55` 未提交編輯（9 檔：`npu_host_lm_head.hpp`、`npu_whisper_decoder.hpp`、`qwen3_decoder_npu.hpp`、`npu_lm_head.hpp`、`npu_quant_gemm.cpp`、`npu_conv2d.hpp`、`npu_paddle_graph.cpp`、`npu_builtin_host.cpp` 與既有 `CMakeLists.txt` 等）commit / push / 部署生產。
+- 4B `gdn_1d` (`1-dispatch`) 安全測試：須先於 Strix Halo 裝設 watchdog drop-in（現 `RuntimeWatchdogUSec=0`）。
+- 將 Strix Halo `fused_layer/*.xclbin` 同步至 Windows kernel 目錄並驗證 6-BO 相容。
+- 決定是否將 Strix Halo 未提交編輯（9 檔：`npu_host_lm_head.hpp`、`npu_whisper_decoder.hpp`、`qwen3_decoder_npu.hpp`、`npu_lm_head.hpp`、`npu_quant_gemm.cpp`、`npu_conv2d.hpp`、`npu_paddle_graph.cpp`、`npu_builtin_host.cpp` 與既有 `CMakeLists.txt` 等）commit / push / 部署生產。

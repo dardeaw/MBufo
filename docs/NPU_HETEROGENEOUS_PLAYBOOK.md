@@ -1,6 +1,6 @@
 # NPU 異構優化武功秘笈（XDNA2 + Zen 5 / Krackan Playbook）
 
-> 適用於 AMD Strix Halo（`.55`, Linux Zen 5 + XDNA2 8-col）與 Krackan（Windows + XDNA2）。所有招式皆已在 MBufo 實戰驗證並抽成共用標頭，未來新增模型或移植新硬體請優先照本指南處理。新增／移植 NPU 引擎與對標 GPU 契約清單請見 [NEW_NPU_ENGINE_GUIDE.md](NEW_NPU_ENGINE_GUIDE.md)。
+> 適用於 AMD Strix Halo（Linux Zen 5 + XDNA2 8-col）與 Krackan（Windows + XDNA2）。所有招式皆已在 MBufo 實戰驗證並抽成共用標頭，未來新增模型或移植新硬體請優先照本指南處理。新增／移植 NPU 引擎與對標 GPU 契約清單請見 [NEW_NPU_ENGINE_GUIDE.md](NEW_NPU_ENGINE_GUIDE.md)。
 
 ## 1. Phase 5 異構切分黃金法則（實測定案）
 
@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | `M > 1` Prefill / Encoder GEMM | **NPU** | 算力密集（Qwen3.5、VL、ASR、Whisper、BGE、EmbGemma2、Reranker） |
 | 已有 `fused_layer/*.xclbin` 的 `M=1` Decode | **NPU** | 整層 fuse 單一/少次 dispatch（Qwen3.5-2B/4B、Qwen3-VL-2B） |
-| **大詞表 LM Head (`vocab >= 50k`)** | **CPU (`HostLmHead` Q8 / Q4 VNNI)** | `.55` `qwen3.5-2b-npu` CPU Q8 **`35.85`** 贏 `NpuLmHeadOp` `29.71` (`+6.1 tok/s`)、Q4 **`39.73 tok/s`**；並消除 `4B` req-2 `ERT_CMD_CHAIN` 失敗 |
-| **DiT VAE Decode 卷積** | **NPU（`WindowConv2d`，一列算多個像素）；GroupNorm／注意力留 CPU** | Krackan 實測 `512×512`：`5.70 s` → **`2.10 s`**。`.55` 先前量的是舊的一列一像素做法（CPU 快 1.9x），新做法尚未在 `.55` 重測 |
+| **大詞表 LM Head (`vocab >= 50k`)** | **CPU (`HostLmHead` Q8 / Q4 VNNI)** | Strix Halo `qwen3.5-2b-npu` CPU Q8 **`35.85`** 贏 `NpuLmHeadOp` `29.71` (`+6.1 tok/s`)、Q4 **`39.73 tok/s`**；並消除 `4B` req-2 `ERT_CMD_CHAIN` 失敗 |
+| **DiT VAE Decode 卷積** | **NPU（`WindowConv2d`，一列算多個像素）；GroupNorm／注意力留 CPU** | Krackan 實測 `512×512`：`5.70 s` → **`2.10 s`**。Strix Halo 先前量的是舊的一列一像素做法（CPU 快 1.9x），新做法尚未在 Strix Halo 重測 |
 | **小形狀 CPU Decoder (e.g. Whisper 4L)** | **CPU (`HostQ8Mat` VNNI)** | 頻寬減半 + `dpbusd`，decode `105 → 80–85 ms` |
 | **Norm / Residual / RoPE / GELU / BF16 pack** | **CPU (`PoolFor` + AVX-512)** | `npu_host_bf16.hpp` + `RmsNormRowAvx512`；消除 `HostPool` vs `libgomp` 競爭 |
 | **大型 GGUF Chat LLM** | **GPU (HIP)** | 獨立 GPU 引擎軌道 |
@@ -71,22 +71,22 @@
 
 ### 招式 6：融合 `ResidLayerNorm`（float）+ 全域統一 `PoolFor`
 - 禁止在同一條管線混用 `#pragma omp`（`libgomp`）與 `PoolFor`（`HostPool`），否則會產生嚴重 spin-wait 競爭；Windows `windows-hip` 更因無 OpenMP 會靜默退化成 **1T**！
-- **實測收益**：Windows Whisper `4,519 → 3,560 ms`、Qwen3-ASR `11,092 → 6,575 ms`；`.55` Qwen3.5 `in-norm 20–33 → 2–3 ms`、`resid+post-norm 30–42 → 3–5 ms`。
+- **實測收益**：Windows Whisper `4,519 → 3,560 ms`、Qwen3-ASR `11,092 → 6,575 ms`；Strix Halo Qwen3.5 `in-norm 20–33 → 2–3 ms`、`resid+post-norm 30–42 → 3–5 ms`。
 
 ### 招式 7：Windows `fused_layer/*.xclbin` 6-BO 同步
 - **關鍵修正**：`npu_decode_layer.hpp` / `npu_lm_head.hpp` 預設路徑統一為 `C:/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm`（與 `npu_quant_gemm.cpp` 一致），並持久化 User 環境變數 `MBUFO_NPU_KERNELS_DIR`。
 - **實測收益**（`MBUFO_NPU_REQUIRE_FUSED=1`，64 檔 `9.45 MiB`）：Windows Krackan `qwen3.5-2b-npu` **`9.69 s`**（req1 decode **`18.5 tok/s`**，原 200 tok `90.4 s`）、`qwen3.5-4b-npu` **`21.14 s`**（原 `~91–97 s`）。
 
-### 招式 8：`.55` 硬體 Watchdog 持久化正確寫法
+### 招式 8：Strix Halo 硬體 Watchdog 持久化正確寫法
 - `/etc/systemd/system.conf.d/watchdog.conf` 必須寫 **`RuntimeWatchdogSec=60s`** / **`RebootWatchdogSec=10min`**（**不是** `USec`！`USec` 只是 `systemctl show` 顯示名稱，寫進去會被 systemd 直接忽略！）。
 - 搭配 `/etc/sysctl.d/99-mbufo-watchdog.conf`：`kernel.panic=10`、`softlockup_panic=1`、`hardlockup_panic=1`、`hung_task_panic=1`。
 - 執行 `sudo systemctl daemon-reexec` 後用 `systemctl show --property=RuntimeWatchdogUSec` 確認為 `1min`、`journalctl` 顯示 `SP5100 TCO timer`。
 
 ### 招式 9：踩雷警示（不要重踩！）
-1. **IRON kernel cache 污染**：編譯每個 geometry 前必清 `rm -rf build/aie2p /home/dardeaw/build/aie2p build/Qwen3_FusedDecode_* build/Qwen3_Gdn_*`。
+1. **IRON kernel cache 污染**：編譯每個 geometry 前必清 `rm -rf build/aie2p ~/build/aie2p build/Qwen3_FusedDecode_* build/Qwen3_Gdn_*`。
 2. **Q4NX 在 compute-bound `M=1500` block GEMM 不會變快**：Whisper encoder 實測 `MBUFO_WHISPER_ENC_Q4=1`（`852 ms`）與 Q8（`841 ms`）同速。
 3. **`MBUFO_NPU_Q4_HEAD=1` 維持 opt-in 快模式（Q8 預設）**：Windows 256-token 實測 Q8 vs FP32、Q4 vs FP32、Q4 vs Q8 皆在用詞同義處出現分歧（token-for-token greedy parity = `False`），但 2B/4B 圖表讀值皆 100% PASS（2B `22.1 s` vs Q8 `23.6 s`、4B `53.1 s` vs Q8 `55.4 s`）。決策：預設保留 Q8（logit cosine 較高），要贏 FLM v1.0.16 速度開 `MBUFO_NPU_Q4_HEAD=1`。
-4. **`gdn_1d` (`1-dispatch`) 真因已查明，維持關閉**：`.55` 補上 `wait=True` 重編後（`2b` `txn_append_sync 400→404`, `4b` `576→580`），`MBUFO_1D_DBG=1` 證實 **`L0..L22` 全部 `gdn_1d` 層皆通過**；先前死鎖其實在 **`L3` `qwen35_{2b,4b}_hybrid_attn`**（`TXN OP ID 0x1aa` / `0x2ca` 輪詢 `col=7, row=0, reg=0x1d22c` SHIM DMA MM2S ch1，由 `gdn_1d.xclbin` 切回 `hybrid.xclbin` 觸發）。加 `MBUFO_NPU_NO_HYBRID=1` 後 `2B/4B` 皆 100% PASS，但因失去 `hybrid.xclbin` 零切換優勢，實測反而較慢（`2B` warm `12.67` vs `8.10 s`、慢 56%；`4B` `17.15` vs `12.30 s`、慢 39%）。結論：**維持 `hybrid.xclbin` 2-dispatch 預設，關閉 `MBUFO_NPU_GDN_1DISP`**；未來若要讓 `1DISP` 勝出，需將 `gdn_1d` 合進 `hybrid.xclbin`。
+4. **`gdn_1d` (`1-dispatch`) 真因已查明，維持關閉**：Strix Halo 補上 `wait=True` 重編後（`2b` `txn_append_sync 400→404`, `4b` `576→580`），`MBUFO_1D_DBG=1` 證實 **`L0..L22` 全部 `gdn_1d` 層皆通過**；先前死鎖其實在 **`L3` `qwen35_{2b,4b}_hybrid_attn`**（`TXN OP ID 0x1aa` / `0x2ca` 輪詢 `col=7, row=0, reg=0x1d22c` SHIM DMA MM2S ch1，由 `gdn_1d.xclbin` 切回 `hybrid.xclbin` 觸發）。加 `MBUFO_NPU_NO_HYBRID=1` 後 `2B/4B` 皆 100% PASS，但因失去 `hybrid.xclbin` 零切換優勢，實測反而較慢（`2B` warm `12.67` vs `8.10 s`、慢 56%；`4B` `17.15` vs `12.30 s`、慢 39%）。結論：**維持 `hybrid.xclbin` 2-dispatch 預設，關閉 `MBUFO_NPU_GDN_1DISP`**；未來若要讓 `1DISP` 勝出，需將 `gdn_1d` 合進 `hybrid.xclbin`。
 5. **非 fused 模型不可開 `defer_win`（已修）**：`qwen3_decoder_npu.hpp` 已將 `defer_win` 收斂為 `all_fused`（修正 LFM3/InternVL/GOT-OCR2 讀到過期 BO 的非 UTF-8 亂碼），並補上 `attn_min_k == 0` 保護 LFM3 sliding-window 解碼。
-6. **`amdxdna` PM resume Oops 風險**：`.55` 長時間頻繁 load/eject 後曾出現 `aie2_hwctx_resume_cb` Oops（`-12 ENOMEM`），避免在未重開機的情況下強行接手已卡死的 NPU 行程；且重開機前務必確認背景 `rsync`/任務已結束。
+6. **`amdxdna` PM resume Oops 風險**：Strix Halo 長時間頻繁 load/eject 後曾出現 `aie2_hwctx_resume_cb` Oops（`-12 ENOMEM`），避免在未重開機的情況下強行接手已卡死的 NPU 行程；且重開機前務必確認背景 `rsync`/任務已結束。
 7. **單一 port 測試腳本防殘留**：背景 `env ... mbufo &` 用 `kill -9 $!` 可能殺不到子行程；ABBA 測速一律用獨立 port + `pkill -9 -f <port>`。

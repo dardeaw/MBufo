@@ -4,7 +4,7 @@ Execution path: **XDNA2 NPU** (Q8, `/v1/reranking`; GPU HIP path also available 
 
 FLM v1.0.16 comparison: **N/A** (no matching FLM model).
 
-## `.55` Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
+## Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
 
 3 documents via `/v1/reranking`:
 
@@ -34,9 +34,9 @@ The ranking is the same.
 
 | Check | Result |
 | --- | --- |
-| `.55` `/v1/reranking` smoke (3 docs) | PASS |
+| Strix Halo `/v1/reranking` smoke (3 docs) | PASS |
 | Windows `/v1/reranking` smoke (`pooling_type=4` classification fix, `34f65530`) | PASS |
 
-## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+## Linux re-measured (Strix Halo, 2026-12-25)
 
 3 documents: **51 ms** (Q8), 40 ms (Q4); 144 ms on 2026-12-20.

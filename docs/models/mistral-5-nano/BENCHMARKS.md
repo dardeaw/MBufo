@@ -1,6 +1,6 @@
 # Mistral 5 Nano (95B-A7B Preview) benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-22
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, measured 2026-12-22
 with the standard harnesses (`tools/bench/v2fast_bench.py` for single-stream,
 `tools/bench/serving_bench.py throughput` for multi-stream) against
 `mbufo-v1.2.0-r7`. Weights: `MXFP4_MOE` (2 shards) + Q8_0 MTP sidecar

@@ -5,7 +5,7 @@ Execution path: **XDNA2 NPU** Q8 decoder (`qkv_bias=true`, not yet in `FusedDeco
 ## Status
 
 - End-to-end validated through `npu_vlm_run` and Windows HTTP smoke (`34f65530`).
-- Not yet re-measured on `.55` after Phase 1–5 `PoolFor` updates (pending `qkv_bias` fused kernel geometry).
+- Not yet re-measured on Strix Halo after Phase 1–5 `PoolFor` updates (pending `qkv_bias` fused kernel geometry).
 
 ## Windows (Krackan XDNA2, 2026-12-25)
 
@@ -50,7 +50,7 @@ Total output rate, prefill included. Before, replies were written one at a time.
 
 Batched replies are identical to those written alone.
 
-## Vision and batching on Linux (`.55` Strix Halo, 2026-12-25)
+## Vision and batching on Linux (Strix Halo, 2026-12-25)
 
 Four new 640 x 480 images, greedy, 60 tokens at most.
 

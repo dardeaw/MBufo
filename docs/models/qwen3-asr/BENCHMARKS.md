@@ -2,7 +2,7 @@
 
 Active execution path is **XDNA2 NPU + CPU heterogeneous** (`mbufo serve asr` / `/v1/audio/transcriptions`, Q8 `HostLmHead` enabled by default). Historical pre-fork GPU BF16 Nix measurements (2026-09-21, `985.67 ms` on 15.05 s audio) are superseded and remain in Git history; see [QUALITY.md](QUALITY.md) for the independent PyTorch oracle checks.
 
-## `.55` Strix Halo (Linux, XDNA2, Phase 1–5, 2026-12-20)
+## Strix Halo (Linux, XDNA2, Phase 1–5, 2026-12-20)
 
 Warm `jfk.wav` (11 s English clip, 26 output tokens), `build/linux-npu` (`2e3d41b7c` + Phase 1/3/VNNI patches):
 
@@ -29,7 +29,7 @@ Warm `jfk.wav` (11 s, 26 output tokens), no `fused_layer/*.xclbin` synced yet. (
 
 | Check | Result |
 | --- | --- |
-| `.55` `jfk.wav` transcript (Q8 vs FP32 head) | Exact verbatim match |
+| Strix Halo `jfk.wav` transcript (Q8 vs FP32 head) | Exact verbatim match |
 | Windows `jfk.wav` transcript (Q8 / FP32 / OLD) | Exact verbatim match |
 | Windows encoder NPU vs host-ref | Cosine **0.99969**; mel/embed/prompt IDs verified byte-exact vs Python |
 | Pre-fork GPU BF16 reference (2026-09-21) | 49/49 greedy token IDs vs official PyTorch; see [QUALITY.md](QUALITY.md) |

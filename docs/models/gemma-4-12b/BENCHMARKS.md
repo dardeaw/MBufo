@@ -27,8 +27,8 @@ AMD Strix Halo `gfx1151`, 128 GiB unified memory. Text-only card for the
 
 Gemma 4 12B is natively multimodal upstream, and `mmproj-F16.gguf`
 (175,115,840 bytes, unsloth/gemma-4-12B-it-GGUF) has been fetched and stored
-next to the weights locally and on NAS
-(`/mnt/dardeaw-disk/AI_Model/gemma-4-12b/`). The MBufo Gemma4 engine has no
+next to the weights
+(`<models>/gemma-4-12b/`). The MBufo Gemma4 engine has no
 vision tower path yet (text artifact must not carry `v.`/`mm.` tensors,
 `src/models/gemma4/weights.cpp`), so image input stays rejected until the
 engine grows a projector/encoder path. The admin catalog must not badge

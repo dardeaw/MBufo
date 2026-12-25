@@ -2,7 +2,7 @@
 
 Primary vision/multimodal serving path is **XDNA2 NPU + CPU heterogeneous** (`/v1/vision`, fused `FusedDecodeLayerOp` + `FusedGdnDecodeLayerOp` + CPU `HostLmHead` AVX-512 VNNI — `Q8` default, `Q4` `G=64` via `MBUFO_NPU_Q4_HEAD=1`).
 
-## `.55` Strix Halo (Linux, XDNA2, 2026-12-20 Late Update)
+## Strix Halo (Linux, XDNA2, 2026-12-20 Late Update)
 
 ### Decode: `HostLmHeadQ4` (`MBUFO_NPU_Q4_HEAD=1`) vs `Q8` vs `FLM v1.0.16`
 
@@ -23,10 +23,10 @@ Clean unique-port A/B (`chart_00.png`, `prompt=235`, `completion=256`, `[vision-
 | `qwen3.5-2b-npu` | **244 ms** (down from 251 ms; linear `214→203 ms`) | **473 ms (1,048.6 tok/s)** | 944.7 tok/s (**+11.0%**) |
 | `qwen3.5-4b-npu` | **597 ms** (down from 619 ms; linear `523→508 ms`) | **1,195 ms (415.1 tok/s)** | 686.6 tok/s |
 
-### Additional `.55` Results
+### Additional Strix Halo Results
 - **`HostLmHeadQ4` Zen 5 microbench** (`248,320 × 2,560`, 16T): `G=64` (bf16 scales) **`2.61 ms` (`129.4 GB/s`, `cos=0.994041`)**, per-row `2.36 ms` (`135.1 GB/s`, `cos=0.987123`), vs Q8 VNNI `5.43 ms` / `fp32cvt_4acc` `6.09 ms`.
 - **LM Head reshuffle (Phase 5)**: CPU Q8 VNNI beat `NpuLmHeadOp` (`35.85` vs `29.71 tok/s` on 2B) and eliminated `4B` req-2 `ERT_CMD_CHAIN` crash; CPU Q4 VNNI pushed 4B past FLM `17.24 tok/s`.
-- **`4B` / `2B gdn_1d` (`1-dispatch`) root cause fixed in design**: Both `qwen3.5-2b-npu` and `qwen3.5-4b-npu` reproduced the exact hang at `L2` (`ert state 8`, `fence=4`) on Windows even with `MBUFO_NPU_NO_DEFER_SYNC=1` (and `.55` timed out at `45 s` under watchdog protection). Inspecting `qwen35_2b_gdn_1d_txn_gen.hpp` revealed zero `MM2S` `txn_append_sync` tokens for `col=4`/`col=5` because `ih.fill`, `cwh.fill`, and `sih[pr].fill` in `gdn_1d_design.py` omitted `wait=True`. Added `wait=True` to all 4 `MM2S` fills in `gdn_1d_design.py`; **`MBUFO_NPU_GDN_1DISP` stays OFF** until `.55` re-exports `qwen35_{2b,4b}_gdn_1d.xclbin` after reboot.
+- **`4B` / `2B gdn_1d` (`1-dispatch`) root cause fixed in design**: Both `qwen3.5-2b-npu` and `qwen3.5-4b-npu` reproduced the exact hang at `L2` (`ert state 8`, `fence=4`) on Windows even with `MBUFO_NPU_NO_DEFER_SYNC=1` (and Strix Halo timed out at `45 s` under watchdog protection). Inspecting `qwen35_2b_gdn_1d_txn_gen.hpp` revealed zero `MM2S` `txn_append_sync` tokens for `col=4`/`col=5` because `ih.fill`, `cwh.fill`, and `sih[pr].fill` in `gdn_1d_design.py` omitted `wait=True`. Added `wait=True` to all 4 `MM2S` fills in `gdn_1d_design.py`; **`MBUFO_NPU_GDN_1DISP` stays OFF** until Strix Halo re-exports `qwen35_{2b,4b}_gdn_1d.xclbin` after reboot.
 - **`MBUFO_NPU_Q4_HEAD=1` greedy parity decision (Windows Krackan, `chart.png`, 256 tok)**:
   - `qwen3.5-2b-npu`: FP32 `44,580 ms` / Q8 `23,591 ms` / Q4 **`22,067 ms`** (**1.07x vs Q8, 2.02x vs FP32**) — all PASS (`A: 28, C: 15, B: 83`).
   - `qwen3.5-4b-npu`: Q8 `55,402 ms` / Q4 **`53,066 ms`** (**1.04x vs Q8**) — all PASS (`A: 28, B: 83, C: 15`).
@@ -42,7 +42,7 @@ After syncing **64 files (`9.45 MiB`)** of `fused_layer/*.xclbin` to `C:\mnt\nvm
 | **`qwen3.5-2b-npu`** | 200 tok in `90.4 s` | **`216+128` tok in `9.69 s`** (req 1 decode `63 tok / 3,403 ms` = **`18.5 tok/s`**) | **~9–10x** | PASS (`A: 28, C: 15, B: 83`) |
 | **`qwen3.5-4b-npu`** | `7.8 s` PP + `0.65–0.70 s/tok` (~`91–97 s` for 128 tok) | **`216+128` tok in `21.14 s`** | **~4.5x total** | PASS (`A: 28, C: 15`) |
 
-## GPU (HIP) GGUF Path Reference (`.55`, 2026-12-16)
+## GPU (HIP) GGUF Path Reference (Strix Halo, 2026-12-16)
 
 From `docs/baselines/post-v0.49.0/perf-2026-12-16.md` (`Qwen3.5-4B-Q4_K_M.gguf`, greedy):
 
@@ -55,12 +55,12 @@ From `docs/baselines/post-v0.49.0/perf-2026-12-16.md` (`Qwen3.5-4B-Q4_K_M.gguf`,
 
 | Check | Result |
 | --- | --- |
-| `.55` `chart_00.png` (`4B`/`2B`, Q8 & Q4 head) | PASS — reads title「各組得分」and labels/values (`戊 28, 甲 10, 乙 83, 丙 75`) |
+| Strix Halo `chart_00.png` (`4B`/`2B`, Q8 & Q4 head) | PASS — reads title「各組得分」and labels/values (`戊 28, 甲 10, 乙 83, 丙 75`) |
 | Windows `fused_layer` 6-BO `chart.png` (`2B` & `4B`) | PASS (`A: 28, C: 15, B: 83`) with `MBUFO_NPU_REQUIRE_FUSED=1` |
 | `qwen3.5-4b-opus-distilled-npu` chart smoke | PASS (reads 28/83/10/75 in reasoning trace); token parity vs GPU GGUF not gated |
 | Harness cosine (fused vs fallback, DSH baseline) | Prefill **1.0000**; attn-only step0 `0.9970` → step3 `0.9863`; full fused step0 `0.9856` → final `0.9051` (Q4NX vs Q8+BF16 drift) |
 | Q4NX numpy sim vs device | Cosine **0.99994** |
-| `qwen3.5-4b-npu` multi-request stability (`.55`) | PASS — zero `ERT_CMD_CHAIN` crash with CPU `HostLmHead` (Q8 or Q4) |
+| `qwen3.5-4b-npu` multi-request stability (Strix Halo) | PASS — zero `ERT_CMD_CHAIN` crash with CPU `HostLmHead` (Q8 or Q4) |
 
 ## Concurrent cold prefill (multi-prompt prefill), 2026-12-21
 
@@ -83,7 +83,7 @@ Qwen3.5-4B Q4_K_M, --kv-quant f16, 4 sessions, cold unique prompts, max_tokens=1
 | ~250 tokens each (serial path) | - | 1615-1681 |
 Greedy output of 4 distinct ~700-token prompts run concurrently equals one by one (4/4). PrefillMany now also lets runners without in-pass checkpoints join when a chunk ends at a capture frontier (captures run after the step as in Prefill).
 
-## Against FLM v1.0.16 at defaults (`.55` Strix Halo, 2026-12-25)
+## Against FLM v1.0.16 at defaults (Strix Halo, 2026-12-25)
 
 Same requests to both servers, in the order MBufo, FLM, MBufo; temperature 1.0,
 top-p 0.95, top-k 20. Median of three; every request has a new 640 x 480 image.

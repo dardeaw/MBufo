@@ -2,7 +2,7 @@
 
 Native in-process **XDNA2 NPU + CPU heterogeneous** (`mbufo serve whisper`, decoupled from FLM sidecar in `34f65530`; zero `flm` process).
 
-Optimizations applied (2026-12-20, `.55` Strix Halo):
+Optimizations applied (2026-12-20, Strix Halo):
 1. Native **`d=64, h=20, p=1536`** bidirectional FlashAttention (`flash_d64_h20_p1536`, exported via `FLASH_D=64 e16_flash_mha_export.py`; fixed `e16` filename bug) — eliminates `d=64 → d=128` padding.
 2. **AVX-512 BF16** (`_mm512_cvtne2ps_pbh`) + single `PoolFor` wave in `npu_flash_attention.cpp` (`pack 37.7 → 9.6 ms`, `unpack 19.0 → 6.5 ms`).
 3. **AVX-512 BF16** `prep` / `accumulate` + tail-only `memset` in `npu_quant_gemm.cpp`.
@@ -10,7 +10,7 @@ Optimizations applied (2026-12-20, `.55` Strix Halo):
 5. Fused `ResidLayerNorm` (float) + `PoolFor` in `WhisperDecoder::SetEncoder()`.
 6. **`Q8Mat` AVX-512 VNNI `dpbusd`** in CPU decoder layers (`MBUFO_WHISPER_DEC_BF16=1` opt-out) + **`HostLmHead::Argmax(h, 50258)` VNNI** (`decode 105 → 80–85 ms`).
 
-## `.55` Strix Halo (Linux, XDNA2, 2026-12-20 Same-Session vs `FLM v1.0.16`)
+## Strix Halo (Linux, XDNA2, 2026-12-20 Same-Session vs `FLM v1.0.16`)
 
 `jfk.wav` (11 s English clip, 26 output tokens):
 
@@ -42,11 +42,11 @@ Warm `jfk.wav` (11 s clip):
 
 | Check | Result |
 | --- | --- |
-| `.55` `jfk.wav` (all stages: Q8, Q4, `d64`, fused `QKV`, `Q8Mat`, VNNI `Argmax(50258)`) | Exact verbatim match: `"And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country."` |
-| `.55` vs `FLM v1.0.16` transcript | Identical |
+| Strix Halo `jfk.wav` (all stages: Q8, Q4, `d64`, fused `QKV`, `Q8Mat`, VNNI `Argmax(50258)`) | Exact verbatim match: `"And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country."` |
+| Strix Halo vs `FLM v1.0.16` transcript | Identical |
 | Windows `jfk.wav` (1T vs 8T) | Exact verbatim match; zero `flm.exe` process |
 
-## Against FLM v1.0.16 (`.55` Strix Halo, 2026-12-25)
+## Against FLM v1.0.16 (Strix Halo, 2026-12-25)
 
 `jfk.wav`, over HTTP, median of five after the first request.
 

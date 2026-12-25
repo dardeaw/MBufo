@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-24
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, measured 2026-12-24
 with the standard harness (`tools/bench/v2fast_bench.py`) on
 commit `8991ae11`; prefill up to 32K and all decode rows on 2026-12-25 with the
 draft primed on the matrix cores. Weights: `UD-Q4_K_XL` +

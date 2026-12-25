@@ -3,7 +3,7 @@
 Execution path: **XDNA2 NPU** DiT, text encoder and VAE convolutions; the VAE's
 norms and attention run on the CPU. FLM v1.0.16 comparison: **N/A**.
 
-## `.55` Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
+## Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
 
 `512×512`, `4` steps, `seed=42` — **CPU VAE vs NPU VAE A/B**:
 
@@ -38,7 +38,7 @@ kernels run full. Decode time of the VAE alone:
 
 Images match the host decode at 51.3 dB (`512×512`) and 51.8 dB (`256×384`) PSNR.
 The first decode after loading also packs the weights (about 0.6 s); the server's
-warm-up does that. The `.55` table above compares the former one-pixel-per-row
+warm-up does that. The Strix Halo table above compares the former one-pixel-per-row
 NPU path; the new one has not been measured on Linux.
 
 ## Default steps and size (2026-12-25)
@@ -62,10 +62,10 @@ stays loaded between prompts; here it alternates with the DiT.
 
 | Check | Result |
 | --- | --- |
-| `.55` `512×512`, 4 steps, `seed=42` PNG generation | PASS |
+| Strix Halo `512×512`, 4 steps, `seed=42` PNG generation | PASS |
 | Windows HTTP smoke | PASS |
 | Captions over 32 tokens and non-square output | Fixed 2026-12-24; earlier builds overran a buffer and used wrong position ids |
 
-## Linux re-measured (`.55` Strix Halo, 2026-12-25)
+## Linux re-measured (Strix Halo, 2026-12-25)
 
 `512×512`, default steps, one request over HTTP: **20.0 s** (34.99 s with 4 steps on 2026-12-20).

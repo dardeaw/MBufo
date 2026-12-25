@@ -125,7 +125,7 @@ Minor release since v1.3.4.
 
 ## v1.3.4 (2026-12-23) - Glimmer speculative prefill stall fix; refreshed benchmark cards
 
-Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
+Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on Strix Halo
 (port 8741) as `mbufo-v1.2.0-r18`.
 
 ### Bug fixes
@@ -179,13 +179,13 @@ Patch release since v1.3.3 (`5dbb65eb`). Deployed to production on `.55`
 
 ## v1.3.3 (2026-12-22) - Q8_0/Q5_1 routed experts take the WMMA path
 
-Patch release since v1.3.2 (`a8db478`), confined to the Qwen4-Flash-Next executor routing gate. Deployed to production on `.55` (port 8741).
+Patch release since v1.3.2 (`a8db478`), confined to the Qwen4-Flash-Next executor routing gate. Deployed to production.
 
 ### Bug fixes
 
-- **Q8_0 experts bypassed the WMMA routed GEMM**: `WmmaExperts` omitted `kQ8_0` (and `kQ5_1`) gate types, so Q8_0 models fell back to the MMQ grouped kernels with separate Swiglu/epilogue passes (~2150 tok/s prefill at 37K on `.55`). Both types are now admitted (the routed F16 kernel already implements them, and the gate-type mapping gains the missing arms): prefill 2265 -> 2858 tok/s with KV f16, on par with MXFP4_MOE (2868), and the MoE epilogue now defers into the fused HcCombineMoeF16 kernel.
+- **Q8_0 experts bypassed the WMMA routed GEMM**: `WmmaExperts` omitted `kQ8_0` (and `kQ5_1`) gate types, so Q8_0 models fell back to the MMQ grouped kernels with separate Swiglu/epilogue passes (~2150 tok/s prefill at 37K on Strix Halo). Both types are now admitted (the routed F16 kernel already implements them, and the gate-type mapping gains the missing arms): prefill 2265 -> 2858 tok/s with KV f16, on par with MXFP4_MOE (2868), and the MoE epilogue now defers into the fused HcCombineMoeF16 kernel.
 
-### Validation (.55, Qwen4-35B-A3B, KV f16)
+### Validation (Strix Halo, Qwen4-35B-A3B, KV f16)
 
 - PP 37.8K cold: Q8_0 2265 -> 2858 tok/s; MXFP4_MOE 2868 tok/s; UD-Q4_K_M (KV q8) 2781 tok/s.
 - TG (MTP speculative): Q8_0 ~90 tok/s post-fix.
@@ -195,7 +195,7 @@ Patch release since v1.3.2 (`a8db478`), confined to the Qwen4-Flash-Next executo
 
 ## v1.3.2 (2026-12-22) - Cross-engine grammar prefix forcing, dialect salvage parsers
 
-Patch release since v1.3.1 (`95b3846`), confined to the shared chat grammar/dialect/parser layer. Deployed to production on `.55` (port 8741).
+Patch release since v1.3.1 (`95b3846`), confined to the shared chat grammar/dialect/parser layer. Deployed to production.
 
 ### Bug fixes
 
@@ -207,7 +207,7 @@ Patch release since v1.3.1 (`95b3846`), confined to the shared chat grammar/dial
 
 ## v1.3.1 (2026-12-22) - Glimmer prompt-cache corruption fix, tools speculative decoding, slow-prefill slicing
 
-Patch release with one commit since v1.3.0 (`8e82fb494`), confined to the Muse Glimmer 1.5 runner/engine and the shared generation scheduler. Deployed to production as `mbufo-v1.2.0-r8` on `.55` (port 8741).
+Patch release with one commit since v1.3.0 (`8e82fb494`), confined to the Muse Glimmer 1.5 runner/engine and the shared generation scheduler. Deployed to production as `mbufo-v1.2.0-r8`.
 
 ### Bug fixes
 
@@ -221,11 +221,11 @@ Patch release with one commit since v1.3.0 (`8e82fb494`), confined to the Muse G
 
 ### New features
 
-- **Glimmer speculative decoding for greedy `tools` requests** (`8e82fb494`): rounds run while the lazy tool grammar admits the full vocabulary, with a sampler-following selector applying the mask at any verify row where it closes; a restrictive position ends speculation for the rest of the request. Measured on `.55` (Glimmer Q4, tools, greedy): **12.7 -> 19.5-25.0 tok/s**, with identical tool name/arguments (plain-text continuations may diverge at near-tie tokens due to verify-batch numerics, as with any batched decode).
+- **Glimmer speculative decoding for greedy `tools` requests** (`8e82fb494`): rounds run while the lazy tool grammar admits the full vocabulary, with a sampler-following selector applying the mask at any verify row where it closes; a restrictive position ends speculation for the rest of the request. Measured on Strix Halo (Glimmer Q4, tools, greedy): **12.7 -> 19.5-25.0 tok/s**, with identical tool name/arguments (plain-text continuations may diverge at near-tie tokens due to verify-batch numerics, as with any batched decode).
 - **Draft priming from prompt-cache snapshots** (`8e82fb494`): snapshots now carry the prompt tap features (bf16) alongside KV, so a restored prefix primes the DFlash draft again instead of decoding plainly; a full-hit restore primes lazily at first decode (`Session::SyncedTokens`). Cache-hit requests now speculate at the cold rate (identical draft counts; ~44 tok/s vs ~13 tok/s plain on the reference prompt). Snapshots whose features do not cover the retained rows leave the draft unprimed rather than priming on gaps.
 - **Slow-prefill slicing for lone requests** (`8e82fb494`, scheduler): models measured below 1000 tok/s prefill now step in ~3 s slices on multi-session servers so admission/cancellation is not blocked behind a single 12K-25K pass (a 10-token request once waited 11.5 s behind a Glimmer 6K prompt). Fast models are unaffected after the first bounded step learns the rate: Mistral 5 Nano prefill re-measured 2024 / 2121 / 2136 tok/s at 2K / 16K / 64K (vs 2040 / 2114 / 2147 in v1.3.0).
 
-### Validation (.55, Glimmer Q4)
+### Validation (Strix Halo, Glimmer Q4)
 
 - Cold/warm x speculative on/off outputs identical; 4-concurrent and sequential cache-hit outputs match r7 (one section differs only by a batch-vs-serial greedy tie-break; both variants are r7 outputs).
 - `tools/bench/verify_suite.py` (speculative on): OVERALL PASS -- semantic 3/3, tools-noop 3/3, tool ladder 12/12.
@@ -264,12 +264,12 @@ Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bring
 - **Shared `sampling` + `json_constraint` + `reasoning.hpp` on `/v1/vision`** (`482b12ad`): wired through `HostLmHeadQ4::Logits()`, `Qwen3NpuDecoder::ComputeLogits()`, `VlmLanguageModel::GenerateWithOptions()`, and `NpuVisionService` while preserving the greedy `Argmax()` fast path. Pads `ConstraintVocabulary` to `vlm_lm->vocab()` (Qwen3.5 tokenizer `248,077` vs LM head `248,320`) and emits `<think>\n</think>\n` opener for JSON-constrained reasoning requests.
 - **Shared adaptive Hadamard+sign KV rotation (`blocked_kv_codec.hpp`)** (`7f82475b`): extracted `KvRotSign` (`0xA5A5F0F3u`), `KvFwht32`, `KvForwardRotate32`, `KvInverseRotate32`, and `KvMaybeRotateBlock` (`mode=2`: `peak/RMS > 3.5`, negated f16 scale flag, zero extra metadata) from `blocked_kv.hip.cpp` so GPU and NPU share one canonical definition.
 - **NPU blocked KV formats & fused AVX-512 attention** (`7f82475b`, `ac97114f`): `npu_snapshot.hpp` supports `f32` (default for exact parity), `q8_blocked`, `q8_rot`, `k8v4`, `k8v4_rot`, `q4_blocked`, and `q4_rot` via `MBUFO_NPU_KV_CACHE_FORMAT`, with `PoolFor` parallel pack/unpack and separate K/V `row_bytes` for `K8V4`. New `npu_blocked_kv_attn.hpp` provides zero-copy `BlockedKvCache` and fused AVX-512 attention (`DecodeHeadBlocked`, `PrefillAppendAttnBlocked`, `DecodeHeadWindowF32`, `PrefillAppendAttnF32`) using pre-rotated Q (`(1/32) * KvForwardRotate32(q)`) and dual V accumulators (zero per-token inverse FWHT). Fused `.xclbin` layers skip redundant runtime `blocked_kv_` writes while retaining compressed `.mnps` snapshots.
-- **NPU engine guide & `gdn_1d` hardware diagnostics** (`25c9b030`, `5d2ddb9a`, `fe4ef1c9`): added `docs/NEW_NPU_ENGINE_GUIDE.md` with GPU<->NPU parity map; fixed duplicate `inline` and `extern "C"` tail in `gdn_1d_op.py`; documented `.55` persistent udev rule `99-amdxdna-no-runtime-pm.rules` and why `MBUFO_NPU_GDN_1DISP` stays OFF (deadlock is inside `hybrid_attn` on `gdn_1d -> hybrid.xclbin` switch).
+- **NPU engine guide & `gdn_1d` hardware diagnostics** (`25c9b030`, `5d2ddb9a`, `fe4ef1c9`): added `docs/NEW_NPU_ENGINE_GUIDE.md` with GPU<->NPU parity map; fixed duplicate `inline` and `extern "C"` tail in `gdn_1d_op.py`; documented Strix Halo persistent udev rule `99-amdxdna-no-runtime-pm.rules` and why `MBUFO_NPU_GDN_1DISP` stays OFF (deadlock is inside `hybrid_attn` on `gdn_1d -> hybrid.xclbin` switch).
 - **Unit tests** (`482b12ad`, `7f82475b`): added `tests/core/npu_prefix_cache_test.cpp` covering Q8/K8V4/Q4 + adaptive rotation cosine, `DecodeHeadBlocked` / `PrefillAppendAttnBlocked` parity (`< 1e-4`), zero-copy import/export, `MNPS` integrity/compat rejection, `ResourceLedger` LRU + disk restart persistence, `ContinuationContract`, deterministic seeded sampling, and `JsonConstraint` masking.
 
 ### Performance
 
-#### Strix Halo (`gfx1151`, `.55`, greedy)
+#### Strix Halo (`gfx1151`, greedy)
 - **Muse Glimmer 1.5 prefill: `460 -> ~525-535 tok/s`** (`64a4fd42`, 3.7K & 9K prompts; target 550 not reached):
   - `DequantRowsF16Tiled` Q4_K kernel decodes scale/min once per 8-element chunk (`157 -> 215 GB/s`, bit-identical).
   - Reuses F16 activation copy across K/V, attention gate, and FFN up.
@@ -287,7 +287,7 @@ Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bring
   - Llama 4 short cold prompts: `890-990 -> 1077-1120 tok/s` (`1337-1567` with `LLAMA_PREFILL_CHUNK=2048`).
   - LFM3 continuation prefill (3044 tokens): **`8.2 s -> 0.51 s`** (bit-identical).
 
-#### Krackan Point (Windows `.102`, NPU prefix cache & fused AVX-512 KV)
+#### Krackan Point (Windows, NPU prefix cache & fused AVX-512 KV)
 - **Prefix cache + zero-copy `PrefillAppendAttnF32` / direct `kv_` commit** (`chart.png`):
   - `qwen3.5-2b-npu` (`f32`): cold `20,282 ms` -> `full_prefix` **`4,713 ms`** (prior `5,828 ms`, **-19%**, overall **4.3x**), `image_prefix` **`2,796 ms`** (prior `3,984 ms`, **-30%**), `IDENTICAL`; `json_schema` `1,469 ms` exact `{"A": 28, "B": 83, "C": 15}`; disk hit across restart `6,375 ms`.
   - `qwen3.5-4b-npu` (`f32`): cold `47,735 ms` -> `full_prefix` **`10,545 ms`** (prior `12,094 ms`, **-13%**, overall **4.5x**), `image_prefix` **`7,087 ms`** (prior `8,500 ms`, **-17%**), `IDENTICAL`.
@@ -319,7 +319,7 @@ Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bring
 - **`docs/NEW_ENGINE_GUIDE.md`**: rules for adding an engine on the mbufo foundation.
 - Catalog: `nemochonk-nano-95b-a7b` registered in `model_mapping.json` and the three model catalogs; Glimmer entry lists the new quants.
 
-### Performance (Strix Halo gfx1151, `.55`, greedy)
+### Performance (Strix Halo gfx1151, greedy)
 - **Mistral 5 Nano MXFP4_MOE**: prefill **1,600-2,100 tok/s** (512-8K prompts); decode 38 tok/s plain, **62-100 tok/s with MTP** (acceptance 56-87%); 4 concurrent clients **97 tok/s** aggregate (2.5x).
 - **Glimmer 30B Q4_K_XL**: prefill **460-470 tok/s** (llama.cpp HIP: 439 at 2K, 388 at 8K); decode 12.8 tok/s plain (llama.cpp 14.1); with the `dflash-Q4_K_M` draft **30-66 tok/s** (median 50) on three prompts.
 - **Glimmer joint decode pass** (`Session::DecodeBatchJoint`): batched sessions now share one weight read for QKV, FFN and the output head; 4 clients 13.1 -> 35.5 tok/s (llama.cpp 47.9).
@@ -337,7 +337,7 @@ Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bring
 - Glimmer with DFlash2: speculation applies to a lone stream; with two or more active requests the lanes fall back to plain joint batched decode (4 clients: 35.5 tok/s aggregate, up from 8 tok/s before the fix). Plain batched decode is still below llama.cpp (47.9 tok/s at 4 clients).
 - Glimmer greedy output with DFlash2 diverges from plain decoding at near-tied logits in 2 of 3 prompts (batched verification numerics); not bit-identical.
 - No split-K or flash-attention changes were made in this release: Glimmer already uses the shared WMMA flash prefill and Split-K decode readers, and Mistral 5 Nano keeps its own attention kernels.
-- `mbufo.service` on `.55` still sets `LD_LIBRARY_PATH=/opt/rocm/lib`; the NPU node there is wedged and needs a driver reset.
+- `mbufo.service` on Strix Halo still sets `LD_LIBRARY_PATH=/opt/rocm/lib`; the NPU node there is wedged and needs a driver reset.
 
 ## v1.1.0 (2026-12-17) - LFM3 speed pass, admin download worker, memory-bar truth fixes
 
@@ -358,7 +358,7 @@ Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bring
 - Sampling: kQwen38 non-thinking defaults restored to presence_penalty 1.5 with temp 0.7 / top_p 0.95 (llama.cpp stability); harness loop guard removed, replaced by the serve-level adaptive guard.
 
 ### Verification
-- Linux (.55, Strix Halo gfx1151): reload E2E (load 32K -> chat -> reload 256K -> chat, process alive, context applied), memory-bar payloads against live `/proc` truth, catalog mmproj auto-selection for LFM3/Qwen3.5-4B, HF card links resolve.
+- Linux (Strix Halo gfx1151): reload E2E (load 32K -> chat -> reload 256K -> chat, process alive, context applied), memory-bar payloads against live `/proc` truth, catalog mmproj auto-selection for LFM3/Qwen3.5-4B, HF card links resolve.
 - Windows (Kraken Point): per the merged v0.50.0/v0.51.0 lines and tray PR #10.
 
 
@@ -378,7 +378,7 @@ Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bring
 - DS41: whole-prefix VMM grant fixes the gfx1151 driver rejection of lone-segment `hipMemSetAccess`; interval/total log units were ms/token, not reads/token (labels corrected).
 
 ### Verification
-- Linux (.55, Strix Halo gfx1151) and Windows (Kraken Point): generation smokes pass (F16 coherent under bench, prompt and serve); see docs/baselines for detailed measurements.
+- Linux (Strix Halo gfx1151) and Windows (Kraken Point): generation smokes pass (F16 coherent under bench, prompt and serve); see docs/baselines for detailed measurements.
 - Windows (Kraken Point): per v0.50.0/v0.51.0 notes.
 
 
@@ -398,7 +398,7 @@ Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bring
 
 ### Verification
 - Windows (Kraken Point): `windows-hip` full build links; LLM prompt/bench/serve correct; OCR/vision/embedding smokes above pass; MinGW `windows-npu` regression build green.
-- Linux (.55, Strix Halo): same model measures pp128 6919 tok/s / tg 212 tok/s for comparison.
+- Linux (Strix Halo): same model measures pp128 6919 tok/s / tg 212 tok/s for comparison.
 
 ## v0.50.0 (2026-12-16) - Windows NPU support: one tree for Linux + Windows
 
@@ -412,7 +412,7 @@ Major release covering **57 commits** since the `v1.2.0` tag (`362f8074`), bring
 
 ### Verification
 - Windows (Kraken Point): full tree builds and links (MinGW + vcpkg), platform smoke 17/17, Whisper end-to-end transcription correct, kernel bundles bit-exact on the add kernel probe.
-- Linux (.55, Strix Halo): HIP-off full build green, `gguf_reader_test` / `gguf_identity_test` / `platform_publish_test` / `platform_prefault_test` pass, HIP `mbufo_llm_cli` compile green.
+- Linux (Strix Halo): HIP-off full build green, `gguf_reader_test` / `gguf_identity_test` / `platform_publish_test` / `platform_prefault_test` pass, HIP `mbufo_llm_cli` compile green.
 
 ## v0.49.0 (2026-12-16) - DS41 component cache, YuE2 + image job APIs, MOSS-Image NPU
 

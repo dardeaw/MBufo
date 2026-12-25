@@ -2,7 +2,7 @@
 
 Execution path: **XDNA2 NPU** (`dim=768`; supports `npu_bf16` / `npu_q8` / `npu_q4` on the NPU card, plus GGUF GPU HIP path).
 
-## `.55` Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
+## Strix Halo (Linux, XDNA2, Phase 4–5, 2026-12-20)
 
 Same machine, same session vs **`FLM v1.0.16`** (`embed-gemma:300m`):
 
@@ -62,11 +62,11 @@ better on 16 real sentences, alone and batched.
 | Check | Result |
 | --- | --- |
 | Op graph against FP32 (6 lengths, 10-330 tokens) | Cosine 0.9996-0.9999, same as before the change |
-| `.55` NPU Q8 smoke (`dim=768`) | PASS (valid 768-d embedding vector) |
+| Strix Halo NPU Q8 smoke (`dim=768`) | PASS (valid 768-d embedding vector) |
 | Windows HTTP smoke | PASS |
 | PyTorch FP32 reference (GPU GGUF path, 6 texts 4–908 tok) | Cosine **1.000000** |
 
-## Against FLM v1.0.16 (`.55` Strix Halo, 2026-12-25)
+## Against FLM v1.0.16 (Strix Halo, 2026-12-25)
 
 FLM offers `embed-gemma:300m`, not EmbeddingGemma 2, so this compares servers rather
 than the same weights. `/v1/embeddings`, median of six, every text new.

@@ -147,7 +147,7 @@ while an execution lease is active.
 | Bridge, long Pi replay and standard speed benchmark | Pending; matched standard RAM table measured, with an unresolved RAM regression |
 
 Raw logs, production binaries, source patches and hashes are retained outside
-Git at `/home/mixer/mbufo-qualification/pr543-followup`. The initial measured
+Git at `<qualification>/pr543-followup`. The initial measured
 candidate was `candidate-r3-mbufo`, SHA-256
 `b2b271a70620e91e5d95e78fea8563f78c4f76b9b59796dfcbb0e68991b86eec`.
 The core run uses C2, context 32768, 8 GiB cache RAM, 8 GiB disk and 1 GiB
@@ -360,7 +360,7 @@ with the same CRC-64/ECMA and streaming seed semantics. An independent bitwise
 oracle covers alignments, lengths, seeds and split updates; all six focused
 CPU disk/cache targets and all 57 hosted PR checks pass. Focused AR and MTP
 HTTP cache histories also pass. Source and evidence:
-`/home/mixer/mbufo-qualification/pr543-followup/cache-crc-review.json`.
+`<qualification>/pr543-followup/cache-crc-review.json`.
 
 AR disk restore observations improve from 238–526 ms on R11 to 65–164 ms
 on R12, versus 89–180 ms on main. All 479 observations are retained: 476
@@ -427,7 +427,7 @@ binary, complete patch, successful focused CPU checks, failed timing comparison
 and raw memory samples remain retained. It was never pushed. The remaining R13
 allocator work is separate and unpushed. Source manifests, hashes, commands,
 memory observations and individual queue gates in
-`/home/mixer/mbufo-qualification/pr543-followup/cache-ram-review.json` make the
+`<qualification>/pr543-followup/cache-ram-review.json` make the
 experiment reviewable without presenting it as the current PR.
 
 Borrowed-row capture and idle spill still need serving integration and real
@@ -488,7 +488,7 @@ complete card 19 or make the PR ready to merge.
 
 Commands, immutable binaries, patches, source/harness hashes and raw results,
 including the initial expanded test's context-configuration failure, are retained
-at `/home/mixer/mbufo-qualification/pr543-borrowed-2026-10-11`.
+at `<qualification>/pr543-borrowed-2026-10-11`.
 
 
 The frozen `36cacfb6` serving candidate passes RAM `cache-growth` (54
@@ -755,7 +755,7 @@ remaining queue and concurrency TTFT flags; the inconclusive depth-0 prefill
 benchmark; reassignment latency;
 the standard speed benchmark; a lower physical RAM footprint. Evidence,
 commands and binaries are retained at
-`/home/mixer/mbufo-qualification/pr543-claude-2026-10-11`. The gap-clearing
+`<qualification>/pr543-claude-2026-10-11`. The gap-clearing
 candidate binary SHA-256 is
 `6c1cc173fe0c1c193a444c5021151081b49de3bb760fd70bbbf756c8e0262409`.
 
@@ -782,7 +782,7 @@ pass. The initial load-only client used an incorrect served model name and
 received HTTP 404; those attempts are retained separately and excluded from
 generation evidence.
 
-Evidence: `/home/mixer/mbufo-qualification/pr543-review-2026-10-11`,
+Evidence: `<qualification>/pr543-review-2026-10-11`,
 `base-load-c6.log`, `diagnose-load-c6.log`, `load-generation.json`,
 `*-generation.log`, `check-pr-budget.log`.
 Production binary SHA-256:
@@ -824,7 +824,7 @@ a lower effective RAM budget. The successful repeat does not establish that
 the lower-budget stall is fixed. Crash recovery and transfer latency remain
 follow-up work.
 
-Evidence: `/home/mixer/mbufo-qualification/pr543-review-2026-10-11`,
+Evidence: `<qualification>/pr543-review-2026-10-11`,
 `deep-oversized-mtp-final/report.json`, `deep-oversized-mtp/report.json`,
 `deep-cpu-tail-final.log`, `deep-focused-final.log`, `deep-pr-contract.log`,
 `deep-format-final.log`. Candidate production binary SHA-256:
@@ -857,7 +857,7 @@ as unqualified. The earlier SIGKILL test reached the correct published-only
 restore, but a competing GPU-test build OOM-killed its final cold control;
 the kernel evidence is retained and an isolated rerun is required.
 
-Evidence: `/home/mixer/mbufo-qualification/pr543-review-2026-10-11`,
+Evidence: `<qualification>/pr543-review-2026-10-11`,
 `group-deep-seed-timing`, `group-deep-timing`, `deep-crash-mtp`,
 `deep-crash-build-oom.log`, `group-cpu4.log`, `group-pr-contract.log`,
 `group-format-final.log`, `group-harness.log`, `group-adapter-gpu.log`.
@@ -888,7 +888,7 @@ fails the strict timing gate. These runs omit cold controls and establish a
 matched timing observation, not full lifecycle correctness. No inference
 benchmark or numerical-quality claim changes.
 
-Evidence: `/home/mixer/mbufo-qualification/pr543-review-2026-10-11`,
+Evidence: `<qualification>/pr543-review-2026-10-11`,
 `fold-deep-seed-timing`, `prefetch-deep-seed-timing`, `main-deep-seed-timing`,
 `fold-cpu.log`, `fold-pr-contract.log`, `fold-format-final.log`.
 Production binary SHA-256:
@@ -911,14 +911,14 @@ AR/MTP growth, depth, shared-prefix, rotation, concurrency and edit replays are
 running separately. This rank correction does not establish that grid admission
 starvation or constrained-RAM pressure is fixed.
 
-Evidence: `/home/mixer/mbufo-qualification/pr543-review-2026-10-11`,
+Evidence: `<qualification>/pr543-review-2026-10-11`,
 `rank-red.log`, `rank-pr.log`, `rank-format-final.log`, `rank-functional-summary.json`.
 
 
 ### Review follow-up: open and closed cache issue audit (October 11)
 
 The issue audit (`review-543-issues.md` and `issue-audit-classification.json`
-in `/home/mixer/mbufo-qualification/pr543-review-2026-10-11`) records 106 cache
+in `<qualification>/pr543-review-2026-10-11`) records 106 cache
 search matches and
 160 unique issues after expanding to checkpoint, prefill and continuation
 (139 closed, 21 open). Fifty directly related assessments name the evidence and
@@ -947,7 +947,7 @@ prefill 1199/1656/1199; cold outputs match. MTP proposes 1506 drafts, accepting
 871. The constrained 2 GiB pressure replay and affected matched timings remain
 open; this is an edit-reuse correctness result, not a latency qualification.
 
-Evidence: `/home/mixer/mbufo-qualification/pr543-review-2026-10-11`,
+Evidence: `<qualification>/pr543-review-2026-10-11`,
 `grid-functional-summary.json`, `grid-core-{off,mtp}`, `grid-protection-red.log`,
 `grid-protection-green.log`, `grid-pr-final.log`, `grid-format-after-control.log`.
 Production binary SHA-256:

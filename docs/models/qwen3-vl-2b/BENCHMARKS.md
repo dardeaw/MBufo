@@ -1,10 +1,10 @@
 # Qwen3-VL-2B benchmarks (NPU)
 
-Execution path: **XDNA2 NPU + CPU heterogeneous** (`/v1/vision`, 28/28 `FusedDecodeLayerOp` on `.55`, `qwen3_2b` geometry, default CPU Q8 `HostLmHead` after Phase 5).
+Execution path: **XDNA2 NPU + CPU heterogeneous** (`/v1/vision`, 28/28 `FusedDecodeLayerOp` on Strix Halo, `qwen3_2b` geometry, default CPU Q8 `HostLmHead` after Phase 5).
 
 FLM v1.0.16 comparison: **N/A** (not benchmarked / no matching FLM build tested).
 
-## `.55` Strix Halo (Linux, XDNA2, Phase 1–5, 2026-12-20)
+## Strix Halo (Linux, XDNA2, Phase 1–5, 2026-12-20)
 
 | Stage / Run | PP (`pt=496`) | TG (wall / true decode) | Notes |
 | --- | ---: | ---: | --- |
@@ -19,7 +19,7 @@ Graph bundle self-generated via `tools/build_qwen3vl_bundle.py` (merged-order po
 
 | Check | Result |
 | --- | --- |
-| `.55` `chart_00.png` (Phase 5, 2026-12-20) | **No garble** — correctly reads `各組得分: 戊 28, 乙 83, 甲 10, 丙 75` |
+| Strix Halo `chart_00.png` (Phase 5, 2026-12-20) | **No garble** — correctly reads `各組得分: 戊 28, 乙 83, 甲 10, 丙 75` |
 | Windows bundle smoke (`build_qwen3vl_bundle.py`) | PASS — chart read correctly |
 | 50-item smoke set (32 new tokens, greedy vs transformers FP32, see [README](README.md)) | **50/50** identical token streams; counting **15/15**, multiple choice **12/15**; text-only LM **8/8** & **24/24** |
 
@@ -47,7 +47,7 @@ Total output rate, prefill included. Before, replies were written one at a time.
 Batched replies use the int8 weights of the host instead of the fused NPU layers.
 Their wording can differ; the text read from the images was the same.
 
-## Vision and batching on Linux (`.55` Strix Halo, 2026-12-25)
+## Vision and batching on Linux (Strix Halo, 2026-12-25)
 
 Four new 640 x 480 images, greedy, 60 tokens at most.
 

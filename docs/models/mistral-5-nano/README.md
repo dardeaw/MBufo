@@ -59,7 +59,7 @@ family.
 
 ## Environment note
 
-On `.55` the wedged `amdxdna` NPU node makes HSA initialisation hang
+On Strix Halo the wedged `amdxdna` NPU node makes HSA initialisation hang
 (`D` state in `amdxdna_drm_open`). Test servers were started in a private
 mount namespace with `/dev/accel/accel0` masked. This is a host problem, not
 an engine one; it needs an NPU driver reset or reboot.

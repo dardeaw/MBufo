@@ -4,7 +4,7 @@ Active execution path is **XDNA2 NPU + CPU heterogeneous** (`mbufo serve tts` / 
 
 FLM v1.0.16 does **not** ship a TTS model, so there is no FLM comparison baseline.
 
-## `.55` Strix Halo (Linux, XDNA2, Phase 1–5, 2026-12-20)
+## Strix Halo (Linux, XDNA2, Phase 1–5, 2026-12-20)
 
 First Linux NPU baseline: `qwen3-tts-1.7b-base`, **128 codec frames** (`10.67 s` audio), `build/linux-npu`:
 
@@ -75,14 +75,14 @@ one greedy) as the input text.
 
 | Check | Result |
 | --- | --- |
-| `.55` Base ICL synthesis | HTTP 200, valid 128-frame (10.67 s) WAV |
+| Strix Halo Base ICL synthesis | HTTP 200, valid 128-frame (10.67 s) WAV |
 | Windows Base ICL synthesis | HTTP 200, playable WAV (`215,084 B` warm; smoke `161,324 B`) |
 | Q8 vs FP32 head (Windows, sampled `seed=42`, `greedy:false`) | **Byte-identical WAV** (`hash 55fa1bd9`, `88,320` frames) |
 | Q8 vs FP32 head (Windows, `greedy:true`) | Diverges (`105,600` vs `111,360` frames); per-row Q8 default, `MBUFO_TTS_FP32_HEAD=1` opt-out |
 | Group-wise g128 head evaluation | Rejected for TTS (real-hidden MAE worse, sampled diverged across 2 runs); stays per-row Q8 |
 | Pre-fork GPU BF16 reference (2026-09-21) | Talker prompt cos 1.0, Base speaker cos 0.999997; see [QUALITY.md](QUALITY.md) |
 
-## Shared speech pipeline on Linux (`.55` Strix Halo, 2026-12-25)
+## Shared speech pipeline on Linux (Strix Halo, 2026-12-25)
 
 Voice clone from `jfk.wav`, 51 codec frames, over HTTP: 3.1 s for the first request,
 then **2.0 s for 4.1 s of speech** (RTF 0.48). Whisper transcribes it word for word.

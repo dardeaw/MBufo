@@ -1,6 +1,6 @@
 # Inkling-2-Mini benchmarks
 
-AMD Strix Halo `gfx1151`, 128 GiB unified memory, `.55`, measured 2026-12-24
+AMD Strix Halo `gfx1151`, 128 GiB unified memory, measured 2026-12-24
 with the standard harness (`tools/bench/v2fast_bench.py --phase all`) on
 commit `8991ae11`. Weights:
 `Inkling-2-Mini-h6-lbf16-UD-Q4_K_M` +

@@ -53,7 +53,7 @@ small-prefill changes. They use the same Nix toolchain; builds and inference
 never overlap. All observations,
 including failed prototypes and harness-only failures, remain in
 `/tmp/mbufo-flash-decode-20261021` on the test host and
-`/Users/fbozzo/projects/flash-decode-20261021` on the editing host. The benchmark
+`<workspace>/flash-decode-20261021` on the editing host. The benchmark
 artifact's source field identifies its harness tree; the retained binary
 paths and hashes identify each measured implementation. No llama.cpp values
 or reference accuracy claims are changed.
@@ -161,7 +161,7 @@ three copies but repeatedly added 7–9 ms to some decode phases; it was removed
 
 Production binaries, hashes, commands, all reports, failed experiments and
 interrupted attempts remain in
-`/home/mixer/mbufo-qualification/issue678-2026-10-20` (`provenance.json`,
+`<qualification>/issue678-2026-10-20` (`provenance.json`,
 `retained-*-qualified.json`, `retained-speed-summary.json`). The benchmark's
 source field identifies the harness tree; provenance maps the measured binaries
 to their actual source revisions. A stopped Q4 DFlash2 benchmark has no completed
