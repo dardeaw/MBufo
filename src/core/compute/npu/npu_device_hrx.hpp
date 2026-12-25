@@ -85,9 +85,11 @@ public:
   void ClearIronKernels();
   [[nodiscard]] bool HasIronKernel(const std::string& name) const;
 
-  /// Allocate a persistent-mapped zeroed HRX BO of `bytes` size.
+  /// Allocate a persistent-mapped zeroed HRX BO of `bytes` size. `zero` false
+  /// leaves the contents undefined: for callers that write all of it.
   [[nodiscard]] std::unique_ptr<hrx::ext::bo> AllocBo(std::size_t bytes,
-                                                      std::string* error);
+                                                      std::string* error,
+                                                      bool zero = true);
 
   /// Dispatch one loaded IRON kernel synchronously with ordered BO bindings.
   bool RunKernelSync(const std::string& name,

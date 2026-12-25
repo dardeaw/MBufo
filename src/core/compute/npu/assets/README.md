@@ -19,3 +19,24 @@ Silicon-verified IRON builders for AMD Ryzen AI MAX+ 395 (`RyzenAI-npu5`, AIE2p,
 ~/venv-npu/bin/python src/core/compute/npu/assets/e07_attn.py --chain24
 ```
 Note: Requires `src/core/compute/npu/patches/aie_linalg_aie2p_conv_even.patch` applied in `~/venv-npu` so non-emulated `bf16` outputs use `conv_even` rounding instead of floor rounding.
+
+## 32-core long-K GEMM (`e40_gemm_c8_longk_export.py`)
+
+`C[256, 1024] = A[256, S * 1024] @ B[S * 1024, 1024]` for `S = 1..4`, Q8 and Q4 weights. One xclbin per weight format;
+the K tile count is a run-time parameter. The script only compiles, it does not open the NPU.
+
+```bash
+~/venv-npu/bin/python e40_gemm_c8_longk_export.py <kernel dir>/quant_gemm
+~/venv-npu/bin/python e16_flash_mha_export.py <kernel dir>/flash_mha 24:1024 30:1024 30:1536   # attention of small images
+```
+
+Krackan (XDNA2, Windows), `Gemm` including host conversion, random Q8 data:
+
+| M x N x K | 16-core `m256` | long-K | 1 - cos to fp32 |
+| --- | --- | --- | --- |
+| 1536 x 3072 x 3072 | 10.6 ms | 6.5 ms | 3.4e-5 -> 2.4e-5 |
+| 1536 x 9216 x 3072 | 37.1 ms | 17.2 ms | 3.7e-5 -> 2.6e-5 |
+| 1536 x 3072 x 9216 | 36.3 ms | 16.5 ms | 3.7e-5 -> 2.5e-5 |
+
+`gemm_longk/gemm_f32.cc` keeps the sum in float32. The SDK step rounds it to BF16 after every 64 K values, which gave
+6.6e-5 at `S = 4`.

@@ -202,6 +202,11 @@ void GatherTileKN(std::size_t k_off, std::size_t n_off, std::size_t K,
   }
 }
 
+/// Session name of the long-K kernel for `span` K blocks.
+std::string LongKName(bool q8, std::size_t span) {
+  return std::string(q8 ? "q8_lk" : "q4_lk") + std::to_string(span);
+}
+
 void BuildBlockSchedule(std::size_t K, std::size_t N, NpuQuantMode mode,
                         std::vector<QuantWeightBlock>* blocks,
                         std::size_t* total_bytes) {
@@ -676,6 +681,21 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
       }
     }
   }
+  // 32-core long-K kernels: all span lengths share one xclbin. The overlay has
+  // its own long-K path.
+  for (std::size_t q4 = 0; q4 < 2 && !overlay_; ++q4) {
+    const std::string base =
+        dir + (q4 != 0 ? "/q4" : "/q8") + "_c8_1024x1024_m256";
+    bool ok = std::filesystem::exists(base + ".xclbin");
+    std::string load_err;
+    for (std::size_t span = 1; span <= kLongKMax && ok; ++span) {
+      const std::string ins = base + "_k" + std::to_string(span) + ".insts.bin";
+      ok = std::filesystem::exists(ins) &&
+           session_->LoadIronKernel(LongKName(q4 == 0, span), base + ".xclbin",
+                                    ins, &load_err);
+    }
+    long_k_ready_[q4] = ok;
+  }
   // Stock A/B/C staging buffers are allocated on first use (upstream
   // #1800 shape): Gemm's run_phase only touches the slices marked in
   // `need` and the first b_cnt stage slots, so eager allocation of every
@@ -758,6 +778,26 @@ bool NpuQuantGemmEngine::EnsureWideBuffers(WideKernel& wk, std::string* error) {
       !AllocSliced(bytes, n_c, wk.c_bo.data(), error))
     return false;
   wk.has_bufs = true;
+  return true;
+}
+
+bool NpuQuantGemmEngine::EnsureLongKBuffers(std::string* error) {
+  const std::size_t bytes = kLongKRows * 1024u * sizeof(std::uint16_t);
+  for (std::size_t set = 0; set < 2; ++set) {
+    if (!lk_a_[set][0]) {
+      auto arena = session_->AllocBo(bytes * kMaxK1024Slices, error);
+      if (!arena)
+        return false;
+      for (std::size_t ks = 0; ks < kMaxK1024Slices; ++ks)
+        lk_a_[set][ks] = std::make_unique<hrx::bo>(
+            *arena, bytes * std::min(kLongKMax, kMaxK1024Slices - ks),
+            ks * bytes);
+      io_arenas_.push_back(std::move(arena));
+    }
+    if (!lk_c_[set][0] &&
+        !AllocSliced(bytes, kBatch1024, lk_c_[set].data(), error))
+      return false;
+  }
   return true;
 }
 
@@ -846,17 +886,50 @@ bool NpuQuantGemmEngine::UploadBlocks(QuantWeightMatrix* w,
   const bool composite_only =
       lk_s != 0 && std::getenv("MBUFO_NPU_LONGK_ONLY") != nullptr;
   w->arena = session_->AllocBo(
-      (composite_only ? 0 : total) + lk_bytes * lk_count + kc_bytes, error);
+      (composite_only ? 0 : total) + lk_bytes * lk_count + kc_bytes, error,
+      /*zero=*/false);
   if (!w->arena)
     return false;
   auto* base = w->arena->map<std::uint8_t*>();
   std::size_t off = 0;
   if (!composite_only) {
-    for (auto& blk : w->blocks) {
-      std::memcpy(base + off, blk.host_bytes.data(), blk.host_bytes.size());
-      blk.view =
-          std::make_unique<hrx::bo>(*w->arena, blk.host_bytes.size(), off);
-      off += blk.host_bytes.size();
+    std::vector<QuantWeightBlock*> placed;
+    placed.reserve(w->blocks.size());
+    for (auto& blk : w->blocks)
+      placed.push_back(&blk);
+    const bool spans = long_k_ready_[w->mode == NpuQuantMode::kQ8Bfp16 ? 0 : 1];
+    if (spans)  // the 1024 blocks of one N column next to each other in K
+      std::stable_sort(
+          placed.begin(), placed.end(),
+          [](const QuantWeightBlock* a, const QuantWeightBlock* b) {
+            if (a->block_dim != b->block_dim)
+              return a->block_dim > b->block_dim;
+            return a->n0 != b->n0 ? a->n0 < b->n0 : a->k0 < b->k0;
+          });
+    for (QuantWeightBlock* blk : placed) {
+      blk->view =
+          std::make_unique<hrx::bo>(*w->arena, blk->host_bytes.size(), off);
+      off += blk->host_bytes.size();
+    }
+    ::mbufo::quant::ParallelForTasks(placed.size(), [&](std::size_t i) {
+      std::memcpy(base + placed[i]->view->bind_offset_,
+                  placed[i]->host_bytes.data(), placed[i]->host_bytes.size());
+    });
+    w->k_spans.clear();
+    for (std::size_t i = 0; spans && i < placed.size();) {
+      const QuantWeightBlock& b0 = *placed[i];
+      if (b0.block_dim != 1024u)
+        break;
+      std::size_t s = 1;
+      while (s < kLongKMax && i + s < placed.size() &&
+             placed[i + s]->block_dim == 1024u && placed[i + s]->n0 == b0.n0 &&
+             placed[i + s]->k0 == b0.k0 + s * 1024u)
+        ++s;
+      w->k_spans.push_back(
+          {b0.k0, b0.n0, s,
+           std::make_unique<hrx::bo>(*w->arena, s * b0.host_bytes.size(),
+                                     b0.view->bind_offset_)});
+      i += s;
     }
   }
   w->long_k.clear();
@@ -933,6 +1006,7 @@ void NpuQuantGemmEngine::DropBlocks(QuantWeightMatrix* w) noexcept {
     blk.bo.reset();
   }
   w->k_chunks.clear();
+  w->k_spans.clear();
   w->long_k.clear();
   w->long_k_s = 0;
   w->ResetGemvChunks();
@@ -1576,15 +1650,20 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   // One kernel family at a time: switching between the 1024 and 256 xclbins
   // reconfigures the hardware context (~2 ms), so all 64-row chunks of a
   // family are dispatched back to back instead of alternating per chunk.
+  // `spans` (long-K kernels) replaces the blocks: a dispatch then covers
+  // spans[i].s slices, and `a_span` gives the slices that share one A buffer.
   auto run_phase = [&](std::size_t dim, std::size_t rows,
                        const std::vector<const QuantWeightBlock*>& blks,
-                       const char* kernel, const bool* need,
-                       std::size_t n_slices, std::unique_ptr<hrx::bo>* a_bo0,
+                       const std::vector<QuantWeightMatrix::KSpan>* spans,
+                       const std::size_t* a_span, const char* kernel,
+                       const bool* need, std::size_t n_slices,
+                       std::unique_ptr<hrx::bo>* a_bo0,
                        std::unique_ptr<hrx::bo>* a_bo1, std::size_t batch,
                        std::unique_ptr<hrx::ext::bo>* b_stage,
                        std::unique_ptr<hrx::bo>* c_bo0,
                        std::unique_ptr<hrx::bo>* c_bo1) -> bool {
-    if (blks.empty())
+    const std::size_t n_jobs = spans != nullptr ? spans->size() : blks.size();
+    if (n_jobs == 0)
       return true;
     // First-use allocation. The stock A sets and both B stage sets are
     // null until touched: stock A slices are flagged in `need`, and the
@@ -1592,7 +1671,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     // EnsureStockBuffers covers A slices plus B slots up to `batch`;
     // submit() lazily fills any B slot beyond that (wide batches can
     // exceed the stock batch cap on their first unit).
-    if (!EnsureStockBuffers(dim, need, n_slices, batch, q8, error))
+    if (spans == nullptr &&
+        !EnsureStockBuffers(dim, need, n_slices, batch, q8, error))
       return false;
 
     struct Unit {
@@ -1603,8 +1683,8 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
     {
       std::size_t chunk = 0;
       for (std::size_t m0 = 0; m0 < M; m0 += rows, ++chunk) {
-        for (std::size_t b0 = 0; b0 < blks.size(); b0 += batch) {
-          units.push_back({m0, b0, std::min<std::size_t>(batch, blks.size() - b0),
+        for (std::size_t b0 = 0; b0 < n_jobs; b0 += batch) {
+          units.push_back({m0, b0, std::min<std::size_t>(batch, n_jobs - b0),
                            chunk, b0 == 0});
         }
       }
@@ -1639,20 +1719,20 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         if (!need[ks])
           continue;
         const std::size_t k0 = ks * dim;
+        const std::size_t width = a_span != nullptr ? a_span[ks] * dim : dim;
         // Columns at or beyond the logical K are padding: zero activations.
-        const std::size_t k_valid = k0 < K ? std::min(dim, K - k0) : 0;
+        const std::size_t k_valid = k0 < K ? std::min(width, K - k0) : 0;
         auto* a_dst = a_bo[ks]->map<std::uint16_t*>();
-        if (m_valid < rows || k_valid < dim) {
-          if (k_valid < dim) {
-            std::memset(a_dst, 0, rows * dim * sizeof(std::uint16_t));
-          } else {
-            std::memset(a_dst + m_valid * dim, 0,
-                        (rows - m_valid) * dim * sizeof(std::uint16_t));
-          }
-        }
+        if (m_valid < rows)
+          std::memset(a_dst + m_valid * width, 0,
+                      (rows - m_valid) * width * sizeof(std::uint16_t));
         auto pack_rows = [&](std::size_t r0, std::size_t r1) {
           for (std::size_t r = r0; r < r1; ++r) {
-            PackBf16Row(A + (u.m0 + r) * K + k0, a_dst + r * dim, k_valid);
+            std::uint16_t* row = a_dst + r * width;
+            PackBf16Row(A + (u.m0 + r) * K + k0, row, k_valid);
+            if (k_valid < width)
+              std::memset(row + k_valid, 0,
+                          (width - k_valid) * sizeof(std::uint16_t));
           }
         };
         if (m_valid >= 16) PoolFor(m_valid, pack_rows, 8);
@@ -1694,7 +1774,13 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
         g_b.clear();
         g_c.clear();
       };
-      for (std::size_t i = 0; i < u.b_cnt; ++i) {
+      for (std::size_t i = 0; spans != nullptr && i < u.b_cnt; ++i) {
+        const auto& sp = (*spans)[u.b0 + i];
+        steps.push_back(
+            {LongKName(q8, sp.s),
+             {a_bo[sp.k0 / dim].get(), sp.view.get(), c_bo[i].get()}});
+      }
+      for (std::size_t i = 0; spans == nullptr && i < u.b_cnt; ++i) {
         const QuantWeightBlock* blk = blks[u.b0 + i];
         const hrx::bo* b_ptr = nullptr;
         if (blk->device() != nullptr) {
@@ -1747,19 +1833,18 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
       std::unique_ptr<hrx::bo>* c_bo = c_set[ui & 1u];
       const std::size_t m_valid = std::min<std::size_t>(rows, M - u.m0);
       std::array<const std::uint16_t*, 48> c_src{};
-      std::array<std::size_t, 48> n_valid{};
+      std::array<std::size_t, 48> n0{}, n_valid{};
       for (std::size_t i = 0; i < u.b_cnt; ++i) {
-        const QuantWeightBlock* blk = blks[u.b0 + i];
+        n0[i] = spans != nullptr ? (*spans)[u.b0 + i].n0 : blks[u.b0 + i]->n0;
         // Output columns at or beyond the logical N are padding: dropped.
-        n_valid[i] = std::min(dim, N - blk->n0);
+        n_valid[i] = n0[i] < N ? std::min(dim, N - n0[i]) : 0;
         c_bo[i]->invalidate();
         c_src[i] = c_bo[i]->map<const std::uint16_t*>();
       }
       auto accum_rows = [&](std::size_t r0, std::size_t r1) {
         for (std::size_t r = r0; r < r1; ++r) {
           for (std::size_t i = 0; i < u.b_cnt; ++i) {
-            AccumBf16Row(c_src[i] + r * dim,
-                         C + (u.m0 + r) * N + blks[u.b0 + i]->n0,
+            AccumBf16Row(c_src[i] + r * dim, C + (u.m0 + r) * N + n0[i],
                          n_valid[i]);
           }
         }
@@ -1852,16 +1937,41 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   // kernel 72 (1024 blocks) / 5.8 (Q8 256 tail) / 7.5 (Q4 256 tail); the wide entries in wide_ carry their own.
   WideKernel* wide = blks_1024.empty() ? nullptr : pick(1024u, 72.0);
   static const bool wide_trace = std::getenv("MBUFO_NPU_WIDE_TRACE") != nullptr;
-  if (wide != nullptr && !EnsureWideBuffers(*wide, error))
+  bool long_k =
+      !blks_1024.empty() && long_k_ready_[q8 ? 0 : 1] && !W.k_spans.empty();
+  bool lk_need[kMaxK1024Slices]{};
+  std::size_t lk_span[kMaxK1024Slices]{};
+  if (long_k) {
+    // us per chained dispatch of 1..4 K blocks and 256 rows (Krackan)
+    static constexpr double kCost[2][kLongKMax + 1] = {{0, 111, 182, 259, 316},
+                                                       {0, 114, 173, 242, 294}};
+    double cost = 0;
+    for (const auto& sp : W.k_spans) {
+      cost += kCost[q8 ? 0 : 1][sp.s];
+      lk_need[sp.k0 / 1024u] = true;
+      lk_span[sp.k0 / 1024u] = sp.s;
+    }
+    const double block_us =
+        wide != nullptr ? ((M + wide->rows - 1u) / wide->rows) * wide->cost_us
+                        : ((M + 63u) / 64u) * 72.0;
+    long_k = ((M + kLongKRows - 1u) / kLongKRows) * cost <
+             static_cast<double>(blks_1024.size()) * block_us;
+  }
+  if (long_k ? !EnsureLongKBuffers(error)
+             : wide != nullptr && !EnsureWideBuffers(*wide, error))
     return false;
   const bool ok_1024 =
-      wide != nullptr
-          ? run_phase(1024u, wide->rows, blks_1024, wide->name, need_1024,
-                      kMaxK1024Slices, wide->a_bo.data(), wide->a_bo2.data(),
-                      kBatch1024,
+      long_k ? run_phase(1024u, kLongKRows, blks_1024, &W.k_spans, lk_span, "",
+                         lk_need, kMaxK1024Slices, lk_a_[0].data(),
+                         lk_a_[1].data(), kBatch1024, nullptr, lk_c_[0].data(),
+                         lk_c_[1].data())
+      : wide != nullptr
+          ? run_phase(1024u, wide->rows, blks_1024, nullptr, nullptr,
+                      wide->name, need_1024, kMaxK1024Slices, wide->a_bo.data(),
+                      wide->a_bo2.data(), kBatch1024,
                       q8 ? b_q8_stage_1024_.data() : b_q4_stage_1024_.data(),
                       wide->c_bo.data(), wide->c_bo2.data())
-          : run_phase(1024u, kQuantGemmM, blks_1024,
+          : run_phase(1024u, kQuantGemmM, blks_1024, nullptr, nullptr,
                       q8 ? "q8_1024x1024" : "q4_1024x1024", need_1024,
                       kMaxK1024Slices, a_bo_1024_.data(), a_bo2_1024_.data(),
                       kBatch1024,
@@ -1873,19 +1983,25 @@ bool NpuQuantGemmEngine::Gemm(const float* A, std::size_t M,
   if (wide256 != nullptr && !EnsureWideBuffers(*wide256, error))
     return false;
   if (wide_trace)
-    std::fprintf(stderr, "[wide] M=%zu K=%zu N=%zu q8=%d blks1024=%zu blks256=%zu -> %s / %s\n", M, W.K, W.N, int(q8),
-                 blks_1024.size(), blks_256.size(), wide ? wide->name : "stock64", wide256 ? wide256->name : "stock64");
+    std::fprintf(
+        stderr,
+        "[wide] M=%zu K=%zu N=%zu q8=%d blks1024=%zu blks256=%zu -> %s / %s\n",
+        M, W.K, W.N, int(q8), blks_1024.size(), blks_256.size(),
+        long_k ? "long-K"
+        : wide ? wide->name
+               : "stock64",
+        wide256 ? wide256->name : "stock64");
   if (wide256 != nullptr)
-    return run_phase(256u, wide256->rows, blks_256, wide256->name, need_256,
-                     kMaxK256Slices, wide256->a_bo.data(), wide256->a_bo2.data(),
-                     kBatch256,
+    return run_phase(256u, wide256->rows, blks_256, nullptr, nullptr,
+                     wide256->name, need_256, kMaxK256Slices,
+                     wide256->a_bo.data(), wide256->a_bo2.data(), kBatch256,
                      q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(),
                      wide256->c_bo.data(), wide256->c_bo2.data());
-  return run_phase(
-      256u, kQuantGemmM, blks_256, q8 ? "q8_256x256" : "q4_256x256", need_256,
-      kMaxK256Slices, a_bo_256_.data(), nullptr, kBatch256,
-      q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(), c_bo_256_.data(),
-      nullptr);
+  return run_phase(256u, kQuantGemmM, blks_256, nullptr, nullptr,
+                   q8 ? "q8_256x256" : "q4_256x256", need_256, kMaxK256Slices,
+                   a_bo_256_.data(), nullptr, kBatch256,
+                   q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(),
+                   c_bo_256_.data(), nullptr);
 }
 
 }  // namespace mbufo::core::npu

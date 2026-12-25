@@ -288,7 +288,8 @@ bool HrxSession::HasIronKernel(const std::string& name) const {
 }
 
 std::unique_ptr<hrx::ext::bo> HrxSession::AllocBo(std::size_t bytes,
-                                                  std::string* error) {
+                                                  std::string* error,
+                                                  bool zero) {
   if (bytes == 0) {
     if (error != nullptr)
       *error = "AllocBo: zero byte allocation requested";
@@ -297,8 +298,10 @@ std::unique_ptr<hrx::ext::bo> HrxSession::AllocBo(std::size_t bytes,
   try {
     auto bo = std::make_unique<hrx::ext::bo>(device_, bytes);
     allocated_bytes_ += bytes;
-    std::memset(bo->map<void*>(), 0, bytes);
-    bo->flush();
+    if (zero) {
+      std::memset(bo->map<void*>(), 0, bytes);
+      bo->flush();
+    }
     return bo;
   } catch (const std::exception& e) {
     if (error != nullptr) {

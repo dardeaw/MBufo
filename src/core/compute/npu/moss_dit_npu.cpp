@@ -451,7 +451,7 @@ bool MossDitNpu::Block(std::vector<float>* x, std::size_t Si, std::size_t St,
 
   ctx.resize(S * D);
   bool attn_done = false;
-  if (engine_ != nullptr && S >= 1024) {
+  if (engine_ != nullptr && S >= kFlashMinTokens) {
     std::string flash_error;
     const auto t_flash = std::chrono::steady_clock::now();
     attn_done = engine_->FlashAttention(q.data(), k.data(), v.data(), S,

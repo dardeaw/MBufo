@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -30,6 +31,7 @@
 
 #include "src/core/compute/npu/npu_pooling.hpp"
 #include "src/core/json.hpp"
+#include "src/core/platform/mapped_file.hpp"
 
 namespace mbufo::core::npu {
 
@@ -99,6 +101,14 @@ class SafetensorsIndex {
 
     SafetensorsIndex idx;
     idx.path_ = path;
+    idx.file_ = std::make_shared<File>();
+    idx.file_->handle = platform::ReopenCachedRandomReadFile(
+        platform::ReadOnlyMappedFile::Open(path, error).PlatformHandle());
+    if (!platform::FileValid(idx.file_->handle)) {
+      if (error != nullptr)
+        *error = "cannot open safetensors: " + path;
+      return std::nullopt;
+    }
     idx.data_base_offset_ = 8ull + header_len;
     for (const auto& [key, val] : root.members()) {
       if (key == "__metadata__") continue;
@@ -177,32 +187,39 @@ class SafetensorsIndex {
       }
       return false;
     }
-    std::ifstream ifs(path_, std::ios::binary);
-    if (!ifs) {
-      if (error != nullptr) *error = "cannot reopen safetensors: " + path_;
-      return false;
-    }
-    const std::uint64_t abs_off =
-        data_base_offset_ + entry.data_begin + rel_offset;
-    ifs.seekg(static_cast<std::streamoff>(abs_off), std::ios::beg);
-    if (byte_count > 0) {
-      ifs.read(static_cast<char*>(out),
-               static_cast<std::streamsize>(byte_count));
-      if (static_cast<std::size_t>(ifs.gcount()) != byte_count) {
-        if (error != nullptr) {
+    std::uint64_t offset = data_base_offset_ + entry.data_begin + rel_offset;
+    auto* dst = static_cast<std::uint8_t*>(out);
+    while (byte_count > 0) {
+      const std::size_t n =
+          platform::ReadFileAt(file_->handle, dst, byte_count, offset);
+      if (n == 0) {
+        if (error != nullptr)
           *error = "short read on tensor chunk: " + entry.name;
-        }
         return false;
       }
+      offset += n;
+      dst += n;
+      byte_count -= n;
     }
     return true;
   }
 
  private:
-  std::string path_;
-  std::uint64_t data_base_offset_{0};
-  std::vector<SafetensorEntry> entries_;
-  std::unordered_map<std::string, std::size_t> by_name_;
+   /// One handle for all threads: opening the file again for every piece cost
+   /// more than half of the disk's speed.
+   struct File {
+     platform::PlatformFile handle{platform::kInvalidFile};
+     File() = default;
+     File(const File&) = delete;
+     File& operator=(const File&) = delete;
+     ~File() { platform::CloseFile(handle); }
+   };
+
+   std::shared_ptr<File> file_;
+   std::string path_;
+   std::uint64_t data_base_offset_{0};
+   std::vector<SafetensorEntry> entries_;
+   std::unordered_map<std::string, std::size_t> by_name_;
 };
 
 /// Encodes `fp32` values (`size % 8 == 0`) into AIE2p `v8bfp16ebs8`:

@@ -377,6 +377,11 @@ inline void RopeAttn(const std::vector<float>& q_in,
   }
 }
 
+/// Shortest sequence the NPU attention takes. At 640 tokens and 24 heads the
+/// NPU needs 7 ms and the host 33 ms (Krackan); 512 is the kernels' length
+/// unit.
+inline constexpr std::size_t kFlashMinTokens = 512;
+
 /// Full softmax attention over [S, heads * hd] rows that are already normed and
 /// rotated: the NPU flash kernel when a bundle covers the length and it is long
 /// enough to pay for the transfers, otherwise the blocked host code.
@@ -384,7 +389,6 @@ inline void SquareAttention(const float* q, const float* k, const float* v,
                             std::size_t S, std::size_t heads, std::size_t hd,
                             std::vector<float>* ctx,
                             NpuQuantGemmEngine* engine) {
-  constexpr std::size_t kFlashMinTokens = 1024;
   ctx->resize(S * heads * hd);
   std::string flash_error;
   static const bool host_only = std::getenv("NPU_DIT_HOST_ATTN") != nullptr;

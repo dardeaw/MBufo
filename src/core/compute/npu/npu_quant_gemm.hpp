@@ -122,6 +122,14 @@ struct QuantWeightMatrix {
     std::vector<std::unique_ptr<hrx::bo>> regions;
   };
   std::vector<KChunk> k_chunks;
+  /// 1..4 blocks of one N column that follow each other in K, as one view of
+  /// the arena: the 32-core long-K kernel ({q8,q4}_c8_1024x1024_m256) runs
+  /// them in one dispatch from the plain block layout, without a second copy.
+  struct KSpan {
+    std::size_t k0{0}, n0{0}, s{0};
+    std::unique_ptr<hrx::bo> view;
+  };
+  std::vector<KSpan> k_spans;
   /// Stage 63 (built lazily on the first M <= 16 Gemm, see NpuQuantGemmEngine::BuildGemvChunks): the matrix as greedy
   /// K chunks of 4 / 2 / 1 K blocks for the K-extended Q8 GEMV (q8_gemv4_kv_*). A chunk of s >= 2 blocks keeps one
   /// composite region per N block ([column][n tile][K block][k tile], a copy in `gv_arena`); s == 1 reuses the plain
@@ -323,6 +331,16 @@ private:
        {"q4_256x256_m128", 128, 9.2, 256, false, true},
        {"q4_256x256_m256", 256, 12.0, 256, false, true}}};
   bool EnsureWideBuffers(WideKernel& wk, std::string* error);
+  /// 32-core long-K kernel (e40_gemm_c8_longk_export.py): 256 rows and 1..4 K
+  /// blocks per dispatch, the K sum happens in the cores. One hardware image
+  /// per weight format. [0] = Q8, [1] = Q4.
+  static constexpr std::size_t kLongKRows = 256;
+  static constexpr std::size_t kLongKMax = 4;
+  std::array<bool, 2> long_k_ready_{};
+  /// Activations: slot ks views the slices ks..ks+3. Two sets, on first use.
+  std::array<std::array<std::unique_ptr<hrx::bo>, kMaxK1024Slices>, 2> lk_a_;
+  std::array<std::array<std::unique_ptr<hrx::bo>, kBatch1024>, 2> lk_c_;
+  bool EnsureLongKBuffers(std::string* error);
   /// Allocates the stock-path A/B/C buffers for one phase on first use:
   /// A slices flagged in `need`, B stage/C slots up to `batch`. Counts
   /// only; run_phase owns the sizes. False leaves the engine usable on
