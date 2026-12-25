@@ -326,13 +326,22 @@ class Session final {
   std::vector<float> host_all_logits_;
   // Adaptive draft length (see ChooseDraftLen): decayed accepted-token and
   // rejection counts give the per-position acceptance MLE p = A / (A + R).
-  double dspark_acc_sum_{2.0};
-  double dspark_rej_sum_{2.0};
+  // The prior is high enough that a reply starts by drafting.
+  static constexpr double kDraftPriorAccepted = 3.0;
+  static constexpr double kDraftPriorRejected = 1.0;
+  double dspark_acc_sum_{kDraftPriorAccepted};
+  double dspark_rej_sum_{kDraftPriorRejected};
   std::uint32_t dspark_plain_streak_{0};
   std::uint32_t last_draft_n_{0};
   std::vector<sampling::TokenLogprobs> last_round_logprobs_;
   std::optional<std::uint32_t> greedy_logprobs_;
 public:
+  /// Forgets the acceptance history; called when a new reply starts.
+  void ResetDraftStats() noexcept {
+    dspark_acc_sum_ = kDraftPriorAccepted;
+    dspark_rej_sum_ = kDraftPriorRejected;
+    dspark_plain_streak_ = 0;
+  }
   void SetGreedyLogprobs(std::optional<std::uint32_t> count) {
     greedy_logprobs_ = count;
   }

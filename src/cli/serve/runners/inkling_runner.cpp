@@ -794,6 +794,7 @@ public:
   static void EnsureGeneration(InklingTextRunnerState& st) {
     if (!st.generation_started()) {
       st.start_generation(st.session().Length());
+      st.session().ResetDraftStats();
       st.set_position(st.session().Length());
     }
   }
@@ -922,11 +923,14 @@ public:
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    const bool greedy = sampler.config().can_use_unmodified_argmax();
-    if (!use_dspark() || max_tokens <= 1 || sampler.ForcedToken().has_value() ||
-        sampler.config().constraint != nullptr ||
-        sampler.config().reasoning_budget != nullptr ||
-        sampler.NeedsConstraintMask()) {
+    // The sampled round draws every verify row through the request sampler, so
+    // tool grammars and reasoning budgets hold inside a round; the greedy
+    // round compares device argmaxes and only serves requests without them.
+    const bool constrained = sampler.config().constraint != nullptr;
+    const bool greedy = sampler.config().can_use_unmodified_argmax() &&
+                        !constrained &&
+                        sampler.config().reasoning_budget == nullptr;
+    if (!use_dspark() || max_tokens <= 1 || sampler.ForcedToken().has_value()) {
       return DecodeSingleStep(state, sampler);
     }
     auto& st = dynamic_cast<InklingTextRunnerState&>(state);
@@ -944,8 +948,9 @@ public:
     const std::int32_t guard_boundary[2] = {tok_end_message_,
                                             tok_message_model_};
     const std::span<const std::int32_t> boundary =
-        guarded ? std::span<const std::int32_t>(guard_boundary, 2)
-                : std::span<const std::int32_t>{};
+        guarded       ? std::span<const std::int32_t>(guard_boundary, 2)
+        : constrained ? std::span<const std::int32_t>(turn_stops_)
+                      : std::span<const std::int32_t>{};
     const std::uint32_t n_draft = static_cast<std::uint32_t>(
         std::min<std::size_t>(max_draft_tokens_, max_tokens - 1));
     std::vector<std::int32_t> block;

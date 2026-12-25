@@ -4001,7 +4001,9 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
                                            sampler.config().logprobs))
       last_round_logprobs_.push_back(std::move(*v));
   sampler.Accept(static_cast<sampling::TokenId>(t0));
-  if (n_draft == 0 || model_->IsStopToken(t0)) {
+  if (n_draft == 0 || model_->IsStopToken(t0) ||
+      std::find(boundary.begin(), boundary.end(), t0) != boundary.end()) {
+    last_draft_n_ = 0;
     if (!Evaluate(t0, error_msg)) return false;
     out_tokens->assign(1, t0);
     return true;
@@ -4035,6 +4037,7 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
   }
 
   std::uint32_t accepted = 0;
+  bool ended = false;
   std::optional<std::int32_t> replacement;
   while (accepted < n_draft) {
     const std::span<const float> row(
@@ -4048,6 +4051,14 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
           last_round_logprobs_.push_back(std::move(*v));
       sampler.Accept(d);
       ++accepted;
+      // Nothing may be drawn past the end of a turn (a finished grammar allows
+      // no token) or past a token the caller steers.
+      if (model_->IsStopToken(drafts[accepted - 1]) ||
+          std::find(boundary.begin(), boundary.end(), drafts[accepted - 1]) !=
+              boundary.end()) {
+        ended = true;
+        break;
+      }
       continue;
     }
     // One-hot proposal: the residual is the target distribution without d.
@@ -4063,7 +4074,7 @@ bool Session::SpeculativeRoundSampled(std::uint32_t n_draft,
     break;
   }
 
-  UpdateDraftStats(n_draft, accepted);
+  UpdateDraftStats(ended ? accepted : n_draft, accepted);
   if (!boundary.empty()) {
     // Cut the committed block right after the first boundary token; the
     // residual draw belongs to a position the caller steers, so drop it.
