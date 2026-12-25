@@ -30,7 +30,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 - **多模型 MCP Server**：單一端點開放對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖模型（[啟動與 MCP 設定指南](docs/SETUP_AND_MCP.zh-Hant.md)）。
 - **跨晶片與雙平台**：原生支援 Linux 與 Windows（`mbufo-tray`），涵蓋 Strix Halo、Gorgon Halo、Strix Point 與 Kraken Point / Krackan 及 NPU + CPU 異構運算（[基準測試](docs/BENCHMARKS.md)）。
 
-**目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-效能與高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#4-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
+**目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-效能與高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#5-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
 
 ---
 
@@ -228,7 +228,9 @@ Key 與 Value 以分塊 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 ### 權重與注意力運算
 
 量化權重（ROCmFP4 / ROCmFP4-FAST、MXFP4、Q4_K、W8A8）走 WMMA 矩陣核心與融合的 MoE / QKV / 投影核心，讓 Prefill 用矩陣硬體而不是純量備援路徑。注意力使用融合的 Split-K 解碼讀取器，並直接讀取 blocked KV 快取做 int8 Prefill。
-### 效能對比 llama.cpp（gfx1151 實測）
+## 4. 效能對比主流引擎
+
+### GPU 效能對比 llama.cpp（gfx1151 實測）
 
 相同權重、約 2K token 預填／解碼，同一台 Strix Halo 節點（MBufo Q8 KV 對比 llama.cpp F16 KV）；正值＝MBufo 較快。DFlash2 列採各引擎預設值。
 
@@ -262,9 +264,24 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 | **Qwen3-Reranker-0.6B**（Q8_0），64 篇文件 | 41.1 / 28.1 docs/s | **+46%** |
 
 <sub>說明：llama.cpp 數字皆用該建置的最佳批次大小（DeepSeek V4 用預設 512）。正確性有驗證、不是假設：對照處 greedy 輸出一致，EmbeddingGemma 2 向量與獨立 PyTorch 實作一致（餘弦 1.000000），Qwen3-Reranker 共用前綴預填不改分數（同一測試集 MBufo 相關文件全排前 8、llama.cpp `/rerank` 為 0）。llama.cpp 載不了的模型（Inkling-2-Mini、EmbeddingGemma 2）只報 MBufo 數字。完整階梯與方法見[效能基準](docs/BENCHMARKS.md)。</sub>
+
+### NPU 效能對比 FLM v1.0.16
+
+同一台 Strix Halo 節點，雙方皆採預設值經 HTTP 實測。數值為 MBufo 對比 FLM v1.0.16；倍率越高＝MBufo 越快。
+
+| 模型 | 指標 | MBufo / FLM v1.0.16 | vs FLM |
+| --- | --- | ---: | ---: |
+| **Qwen3.5-4B** | 首 token / 輸出 / 4 客戶端 | 0.86 s / 23.1 tok/s / 39.5 tok/s vs 1.26 s / 17.2 tok/s / 15.3 tok/s | **1.5× / 1.34× / 2.6×** |
+| **Qwen3.5-2B** | 首 token / 輸出 / 4 客戶端 | 0.51 s / 51.3 tok/s / 72 tok/s vs 1.06 s / 28.0 tok/s / 23 tok/s | **2.1× / 1.8× / 3.1×** |
+| **Whisper-V3-Turbo** | 首次請求 / 暖機 | 1,117 ms / 1,114–1,123 ms vs 2,294 ms / 1,169 ms | **2.05× / 1.04×** |
+| **D3-Decide** (`d3-lite`) | 單次決策 / 16 客戶端 | 66–74 ms / 26 req/s vs 102 ms / 10 req/s | **1.4–1.5× / 2.6×** |
+| **EmbeddingGemma 2** | 單筆 / 10 筆 / 16 客戶端 | 21 ms / 161 ms / 69–75 req/s vs 168 ms / 1,729 ms / 6 req/s | **8× / 10.7× / 12×** |
+
+<sub>16 客戶端下 FLM 拒絕了 64 筆 D3-Decide 請求中的 24 筆。完整 NPU 表（含 FLM 未支援模型）見 [基準測試](docs/BENCHMARKS.md)。</sub>
+
 ---
 
-## 4. 啟動、/admin 與 MCP 指南
+## 5. 啟動、/admin 與 MCP 指南
 
 完整模型規格與量化格式、`/admin` 操作、MCP Server 接線與 Agent 用戶端設定請見下方專章：
 
