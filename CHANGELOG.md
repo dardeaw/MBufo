@@ -3,12 +3,42 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
-## Unreleased
+## v1.6.0 (2026-12-25) - Drafts for concurrent requests; MCP on by default
+
+Minor release since v1.5.0. Figures are Strix Halo.
+
+### New features
 
 - **MCP is on by default** in new installations; a saved setting is kept.
 - **MCP lists every tool while it is on**: a model loaded after the client
   started, such as opencode, is usable without a restart. Calling a tool
   without a loaded model returns a hint.
+
+### Performance
+
+- **Inkling-2-Mini**: concurrent requests share one forward pass and draft
+  together; only proposals the draft model is confident in are verified.
+  Repeating code goes from 34.5 to 55.3 tok/s for one client and from 90 to
+  165 tok/s in total for eight.
+- **Muse Glimmer 1.5**: faster joint speculative decoding for concurrent
+  requests.
+- **Qwen3.8 27B**: prompts that arrive together are prefilled in one pass.
+- **Qwen3.8 Flash-Next**: drafts at every client count and shares wide
+  verification passes.
+
+### Bug fixes
+
+- Inkling no longer picks unused vocabulary entries, which dropped words from
+  replies and could derail the rest of the answer.
+- Inkling uses its draft model for requests with tools or a reasoning budget.
+- Glimmer requests that stop in the middle of a shared round no longer fail
+  with HTTP 500.
+- The admin page shows the same memory card title on every machine.
+
+### Documentation
+
+- Concurrent throughput at 1, 2, 4 and 8 clients for six models, measured
+  with one prompt that is built into `tools/bench/serving_bench.py`.
 
 ## v1.5.0 (2026-12-25) - Faster NPU models ahead of FLM; request batching on the NPU; one text-encoder engine
 
