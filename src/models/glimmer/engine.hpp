@@ -348,6 +348,9 @@ class Session final {
 
   static void ForwardLayerPre(Session& s, std::uint32_t il, std::uint32_t n,
                               std::uint32_t start_pos, hipStream_t stream);
+  static bool AttentionF16Fast(Session& s, std::uint32_t il, const float* q,
+                               float* out, std::uint32_t n,
+                               std::uint32_t start_pos, hipStream_t stream);
   static void ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
                                std::uint32_t start_pos, hipStream_t stream,
                                bool try_unified);

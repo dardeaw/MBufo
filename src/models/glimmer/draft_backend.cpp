@@ -340,14 +340,27 @@ void GlimmerDflashDraftBackend::AcceptFeedback(
   if (!proposal_active_)
     return;
   drafted_ += proposed_;
-  accepted_ += std::min(accepted.size(), static_cast<std::size_t>(proposed_));
+  const std::size_t hits =
+      std::min(accepted.size(), static_cast<std::size_t>(proposed_));
+  accepted_ += hits;
+  constexpr double kKeep = 0.85;
+  recent_hits_ = recent_hits_ * kKeep + static_cast<double>(hits);
+  recent_misses_ = recent_misses_ * kKeep + (hits < proposed_ ? 1.0 : 0.0);
   proposal_active_ = false;
+}
+
+void GlimmerDflashDraftBackend::SkipRound() noexcept {
+  constexpr double kDrift = 0.03;
+  recent_hits_ += (kPriorHits - recent_hits_) * kDrift;
+  recent_misses_ += (kPriorMisses - recent_misses_) * kDrift;
 }
 
 void GlimmerDflashDraftBackend::Reset() noexcept {
   (void)draft_session_->Rewind(0, nullptr);
   drafted_ = 0;
   accepted_ = 0;
+  recent_hits_ = kPriorHits;
+  recent_misses_ = kPriorMisses;
   proposal_active_ = false;
   primed_ = false;
   tail_feats_.clear();

@@ -914,6 +914,32 @@ void Session::SwaShiftedKV(Session& s, std::uint32_t il, std::uint32_t window,
   }
 }
 
+// F16 planes: the lane-per-key split-K kernel for one row, the WMMA flash
+// kernel for more. False when neither takes the shape.
+bool Session::AttentionF16Fast(Session& s, std::uint32_t il, const float* q,
+                               float* out, std::uint32_t n,
+                               std::uint32_t start_pos, hipStream_t stream) {
+  const auto& c = s.model_->weights_->config;
+  auto& impl = *s.impl_;
+  const std::uint32_t d = c.head_dim;
+  const std::uint32_t window = c.LayerIsSwa(il) ? c.sliding_window : 0;
+  const float score_scale = 1.0F / std::sqrt(static_cast<float>(d));
+  if (n == 1)
+    return std::getenv("GLIMMER_NO_FLASH_DECODE") == nullptr &&
+           core::compute::flash_sink::FlashSinkDecodeKernelSingleton().Decode(
+               {q, impl.buffers.kv_k[il], impl.buffers.kv_v[il],
+                /*sinks=*/nullptr, out, n, start_pos, start_pos + n,
+                c.num_heads, c.num_kv_heads, d, window, score_scale, stream,
+                impl.flash_partials, impl.flash_partials_bytes});
+  return std::getenv("GLIMMER_NO_WMMA_PREFILL") == nullptr &&
+         core::compute::flash_wmma_gqa::IsFlashWmmaSupported(
+             c.num_heads, c.num_kv_heads, d) &&
+         core::compute::flash_wmma_gqa::FlashWmmaPrefill(
+             q, impl.buffers.kv_k[il], impl.buffers.kv_v[il],
+             /*sinks=*/nullptr, out, n, start_pos, c.num_heads, c.num_kv_heads,
+             d, window, score_scale, stream);
+}
+
 void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
                                std::uint32_t start_pos, hipStream_t stream,
                                bool try_unified) {
@@ -1034,23 +1060,8 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
   // legacy route; the multi-query blocking kernel below is that route's
   // accelerator (same online-softmax math, F16 semantics unchanged).
   // `false` = unsupported shape (tiny/decode/non-d128) -> legacy runs.
-  // Single-token F16 decode: shared lane-per-key split-K kernel (the legacy and
-  // mixed-batch routes below scan keys one at a time at n == 1).
-  if (n == 1 && std::getenv("GLIMMER_NO_FLASH_DECODE") == nullptr &&
-      core::compute::flash_sink::FlashSinkDecodeKernelSingleton().Decode({
-          impl.qbuf, impl.buffers.kv_k[il], impl.buffers.kv_v[il],
-          /*sinks=*/nullptr, impl.attn_out, n, start_pos, start_pos + n,
-          c.num_heads, c.num_kv_heads, d, window, score_scale, stream,
-          impl.flash_partials, impl.flash_partials_bytes})) {
+  if (AttentionF16Fast(s, il, impl.qbuf, impl.attn_out, n, start_pos, stream))
     return;
-  }
-  // F16 prefill: WMMA flash kernel straight on the F16 planes.
-  if (n >= 16 && std::getenv("GLIMMER_NO_WMMA_PREFILL") == nullptr &&
-      core::compute::flash_wmma_gqa::IsFlashWmmaSupported(c.num_heads, c.num_kv_heads, d) &&
-      core::compute::flash_wmma_gqa::FlashWmmaPrefill(impl.qbuf, impl.buffers.kv_k[il], impl.buffers.kv_v[il], /*sinks=*/nullptr, impl.attn_out, n, start_pos, c.num_heads,
-          c.num_kv_heads, d, window, score_scale, stream)) {
-    return;
-  }
   bool attn_mqb_ran = false;
   {
     namespace attn_disp = core::compute::attention_dispatcher;
@@ -2619,7 +2630,14 @@ bool Session::VerifyBatch(std::span<VerifyItem> items, std::vector<std::vector<s
       }
     }
     vchk("kvstore", il);
-    const bool unified_ok = mb::LaunchMixedBatchAttention(blks, count, model->mixed_scratch_, model->mixed_scratch_bytes_, stream);
+    bool attn_ok = !use_blocked;
+    for (std::uint32_t i = 0; attn_ok && i < count; ++i)
+      attn_ok = AttentionF16Fast(*items[i].session, il, blks[i].q, blks[i].out,
+                                 blks[i].n_rows,
+                                 items[i].session->impl_->length, stream);
+    const bool unified_ok = attn_ok || mb::LaunchMixedBatchAttention(
+                                           blks, count, model->mixed_scratch_,
+                                           model->mixed_scratch_bytes_, stream);
     if (vdbg && il < 2) std::fprintf(stderr, "[vb] L%u unified=%d\n", il, unified_ok ? 1 : 0);
     vchk("attn-unified", il);
     if (!unified_ok) {
@@ -2692,6 +2710,7 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     std::uint32_t feat_width{0};
     std::uint32_t L{0};
     std::int32_t pending{0};
+    std::uint32_t limit{0};
     std::uint32_t k{0};
     speculative::DraftProposal proposal;
     std::vector<std::vector<float>> tap_rows;
@@ -2699,8 +2718,61 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     std::vector<std::int32_t> vtoks;
   };
   std::vector<Lane> lanes(count);
-  const std::uint32_t budget = kMaxVerify / count;
-  if (budget < 1) return fail("glimmer SpeculativeStepBatch has too many lanes");
+  // Picks the drafts that maximise expected tokens per round time. A joint
+  // pass costs the same up to a 16-row tile and about half more for a second
+  // one, so rows inside a tile go to the lanes most likely to use them; each
+  // drafting lane adds its own draft pass.
+  const auto PlanDraftLengths = [](std::vector<Lane>& all) {
+    constexpr double kDraftCost = 0.13;
+    const auto pass_cost = [](std::size_t rows) {
+      return rows <= 4 ? 0.82 : rows <= 16 ? 1.0 : 1.45;
+    };
+    const std::size_t n = all.size();
+    std::vector<double> accept(n);
+    std::vector<std::size_t> order(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      accept[i] = all[i].dflash->AcceptRate();
+      order[i] = i;
+      all[i].k = 0;
+    }
+    std::stable_sort(
+        order.begin(), order.end(),
+        [&](std::size_t a, std::size_t b) { return accept[a] > accept[b]; });
+    double best_rate = static_cast<double>(n) / pass_cost(n);
+    for (const std::size_t cap : {std::size_t{16}, std::size_t{kMaxVerify}}) {
+      for (std::size_t drafting = 1; drafting <= n; ++drafting) {
+        std::vector<std::uint32_t> k(n, 0);
+        std::vector<double> chain(n, 1.0);
+        std::size_t rows = n;
+        double tokens = static_cast<double>(n);
+        while (rows < cap) {
+          std::size_t pick = n;
+          double gain = 0.0;
+          for (std::size_t o = 0; o < drafting; ++o) {
+            const std::size_t i = order[o];
+            if (k[i] < all[i].limit && chain[i] * accept[i] > gain) {
+              pick = i;
+              gain = chain[i] * accept[i];
+            }
+          }
+          if (pick == n)
+            break;
+          chain[pick] = gain;
+          tokens += gain;
+          ++k[pick];
+          ++rows;
+        }
+        const double rate =
+            tokens /
+            (pass_cost(rows) + kDraftCost * static_cast<double>(drafting));
+        if (rate > best_rate) {
+          best_rate = rate;
+          for (std::size_t i = 0; i < n; ++i)
+            all[i].k = k[i];
+        }
+      }
+    }
+  };
   for (std::uint32_t i = 0; i < count; ++i) {
     auto& it = items[i];
     auto& ln = lanes[i];
@@ -2719,10 +2791,15 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     ln.L = impl.length;
     ln.pending = it.committed.back();
     if (ln.L + 1 > impl.capacity) return fail("glimmer context exhausted");
-    ln.k = std::min({it.n_draft, budget - 1, impl.capacity - ln.L - 1, it.max_emit > 0 ? it.max_emit - 1 : 0u});
+    ln.limit =
+        std::min({it.n_draft, kMaxVerify - count, impl.capacity - ln.L - 1,
+                  it.max_emit > 0 ? it.max_emit - 1 : 0u});
     for (std::uint32_t j = 0; j < i; ++j)
       if (items[j].session == it.session) return fail("glimmer SpeculativeStepBatch session repeated");
   }
+  PlanDraftLengths(lanes);
+  const bool prof = std::getenv("GLIMMER_SPEC_PROF") != nullptr;
+  const auto tp0 = std::chrono::steady_clock::now();
   // Draft every lane (each keeps its own draft session), then verify all rows jointly.
   const bool dbg = std::getenv("GLIMMER_VB_SYNC") != nullptr;
   const auto stage = [&](const char* what, std::uint32_t lane) {
@@ -2741,9 +2818,12 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
       advisory.reserve(it.committed.size());
       for (const std::int32_t t : it.committed) advisory.push_back(static_cast<tokenization::TokenId>(t));
       ln.proposal = ln.dflash->ProposeFromPending(advisory, ln.k);
+    } else {
+      ln.dflash->SkipRound();
     }
     stage("propose", i);
-    ln.k = std::min(static_cast<std::uint32_t>(ln.proposal.tokens.size()), budget - 1);
+    ln.k =
+        std::min(static_cast<std::uint32_t>(ln.proposal.tokens.size()), ln.k);
     ln.vtoks.reserve(ln.k + 1);
     ln.vtoks.push_back(ln.pending);
     for (std::uint32_t t = 0; t < ln.k; ++t) ln.vtoks.push_back(static_cast<std::int32_t>(ln.proposal.tokens[t]));
@@ -2765,8 +2845,10 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
   std::vector<std::vector<std::int32_t>> vbest;
   std::vector<std::uint32_t> row_offset;
   stage("pre-verify", 99);
+  const auto tp1 = std::chrono::steady_clock::now();
   if (!VerifyBatch(vitems, vbest, row_offset, error_msg)) return false;
   stage("verify", 99);
+  const auto tp2 = std::chrono::steady_clock::now();
   auto& i0 = *items[0].session->impl_;
   const std::size_t vocab = i0.host_logits.size();
   hipStream_t stream = 0;
@@ -2816,6 +2898,21 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
     std::vector<tokenization::TokenId> matched(ln.proposal.tokens.begin(), ln.proposal.tokens.begin() + accepted);
     ln.dflash->AcceptFeedback(matched, static_cast<tokenization::TokenId>(bonus));
     stage("commit", i);
+  }
+  if (prof) {
+    const auto ms = [](auto a, auto b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    std::size_t rows = 0, emitted = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      rows += lanes[i].vtoks.size();
+      emitted += items[i].out->size();
+    }
+    std::fprintf(stderr,
+                 "[spec-batch] lanes=%u rows=%zu tokens=%zu propose=%.1f ms "
+                 "verify=%.1f ms commit=%.1f ms\n",
+                 count, rows, emitted, ms(tp0, tp1), ms(tp1, tp2),
+                 ms(tp2, std::chrono::steady_clock::now()));
   }
   return true;
 }

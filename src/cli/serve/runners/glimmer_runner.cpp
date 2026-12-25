@@ -1223,27 +1223,29 @@ public:
                               .piece = DecodeToken(glimmer, token),
                               .logprobs = std::move(logprobs)});
     }
-    if (result.stop) {
-      // The round may have run past the stop token: drop everything beyond what was published so the retained
-      // session (prompt cache) covers exactly the visible history.
-      glimmer.committed().resize(committed_before + result.selections.size());
-      auto& session = glimmer.session();
-      session.TruncateTo(static_cast<std::uint32_t>(glimmer.committed().size()));
-      glimmer.set_speculative_pending(!glimmer.committed().empty() &&
-                                      session.Length() + 1 == glimmer.committed().size());
-    } else {
-      glimmer.set_speculative_pending(true);
-    }
-    if (glimmer.speculative_pending() && result.stop) {
-      // The request ends with this round: forward the last published token so the retained session covers exactly
-      // the history (prompt cache reuse of the whole conversation) instead of leaving it one token short.
-      std::string error;
-      if (!glimmer.session().Evaluate(glimmer.committed().back(), &error))
-        throw std::runtime_error("Glimmer decode failed: " + error);
-      glimmer.set_speculative_pending(false);
-    }
-    glimmer.set_position(glimmer.committed().size());
+    FinishRound(glimmer, result.stop,
+                committed_before + result.selections.size());
     return result;
+  }
+
+  // Settles a lane after a speculative round. A round may run past the stop
+  // token: everything beyond the `visible` tokens is dropped, and the last
+  // published token is forwarded, so the retained session covers exactly the
+  // visible history.
+  static void FinishRound(GlimmerTextRunnerState& glimmer, bool stop,
+                          std::size_t visible) {
+    auto& committed = glimmer.committed();
+    glimmer.set_speculative_pending(!stop);
+    if (stop) {
+      committed.resize(visible);
+      auto& session = glimmer.session();
+      session.TruncateTo(static_cast<std::uint32_t>(visible));
+      std::string error;
+      if (visible != 0 && session.Length() + 1 == visible &&
+          !session.Evaluate(committed.back(), &error))
+        throw std::runtime_error("Glimmer decode failed: " + error);
+    }
+    glimmer.set_position(committed.size());
   }
 
   // Joint speculative decode for 2+ resident requests: every lane drafts on its
@@ -1314,6 +1316,7 @@ public:
       auto& sampler = decodes[i].sampler.get();
       auto& result = steps[i];
       std::vector<std::int32_t>& out = outs[i];
+      const std::size_t committed_before = glimmer.committed().size();
       if (std::find(lane_of.begin(), lane_of.end(), i) != lane_of.end()) {
         result.draft_rounds = 1;
         result.draft_tokens = static_cast<std::size_t>(glimmer.draft().drafted() - drafted_before[i]);
@@ -1334,8 +1337,12 @@ public:
                                                        .piece = DecodeToken(glimmer, token),
                                                        .logprobs = std::nullopt});
       }
-      glimmer.set_speculative_pending(true);
-      glimmer.set_position(glimmer.committed().size());
+      try {
+        FinishRound(glimmer, result.stop,
+                    committed_before + result.selections.size());
+      } catch (...) {
+        result.failure = std::current_exception();
+      }
     }
     return true;
   }

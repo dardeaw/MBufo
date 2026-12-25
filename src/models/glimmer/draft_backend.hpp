@@ -143,8 +143,15 @@ class GlimmerDflashDraftBackend final : public speculative::IDraftBackend {
   [[nodiscard]] std::uint64_t drafted() const noexcept { return drafted_; }
   [[nodiscard]] std::uint64_t accepted() const noexcept { return accepted_; }
   [[nodiscard]] bool primed() const noexcept { return primed_; }
+  /// Recent chance that the target accepts the next drafted token.
+  [[nodiscard]] double AcceptRate() const noexcept {
+    return recent_hits_ / (recent_hits_ + recent_misses_);
+  }
+  /// A round that did not draft: drifts the rate back to the prior, so a lane
+  /// that stopped drafting tries again later.
+  void SkipRound() noexcept;
 
- private:
+private:
   GlimmerDflashDraftBackend(std::shared_ptr<draft::DraftModel> draft_model,
                             std::unique_ptr<draft::DraftSession> session,
                             std::vector<std::uint32_t> tap_layers,
@@ -167,6 +174,10 @@ class GlimmerDflashDraftBackend final : public speculative::IDraftBackend {
   bool primed_{false};
   std::uint64_t drafted_{0};
   std::uint64_t accepted_{0};
+  static constexpr double kPriorHits = 3.0;
+  static constexpr double kPriorMisses = 1.0;
+  double recent_hits_{kPriorHits};
+  double recent_misses_{kPriorMisses};
   // Last committed fused-feature row (host, [n_taps * hidden]): the block
   // anchor overwrites it and the next commit restores it, mirroring the
   // reference verify re-injection of the anchor position.
