@@ -1,6 +1,6 @@
 # MBufo
 
-A high-concurrency inference engine for AMD Strix Halo (`gfx1151`), built for fair production serving across multiple models and quantization formats, with FlashAttention, Split-K decode attention and efficient KV-cache compression.
+A high-concurrency, multimodal inference engine for AMD Ryzen AI / XDNA2 APUs (`gfx1150`/`gfx1151`/`gfx1152`/`gfx1153`) on Linux and Windows, built for fair production serving across GPU, NPU, and CPU backends with FlashAttention, Split-K decode attention, and efficient KV-cache compression.
 
 Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily rewritten.
 
@@ -30,10 +30,10 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 - **Low-precision compute & quantization** ([§3](#3-low-precision-compute--memory-optimization)): K-quants, IQ4, MXFP4, ROCmFP4 and more reduce memory traffic and cost; see [Model Catalog](docs/MODEL_CATALOG.md).
 - **Multi-model MCP Server** ([§4](#4-setup-admin--mcp-guides)): unified MCP integration exposing loaded chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-generation models from one endpoint ([Setup & MCP Guide](docs/SETUP_AND_MCP.md)).
 - **AMD APU & NPU family coverage**: supports Strix Halo (gfx1151), Gorgon Halo (Ryzen AI Max+ 400 series), Strix Point (gfx1150, Ryzen AI 9 HX), and Kraken Point / Krackan (gfx1152, Ryzen AI 7 350) with XDNA2 NPU support.
-- **Dual-OS support (Linux & Windows)**: runs natively on Linux (Strix Halo) and Windows (Krackan / Strix Halo, with `mbufo-tray` system-tray launcher), sharing the same `/admin` console, OpenAI-compatible API, and XDNA2 NPU kernels ([Windows NPU Port](docs/WINDOWS_NPU_PORT.md)).
+- **Dual-OS support (Linux & Windows)**: runs natively on Linux and Windows (with `mbufo-tray` system-tray launcher), sharing the same `/admin` console, OpenAI-compatible API, and XDNA2 NPU kernels ([Windows NPU Port](docs/WINDOWS_NPU_PORT.md)).
 - **NPU + CPU heterogeneous optimization**: large matrices run on the XDNA2 NPU, bandwidth-bound work on the CPU. Against `FLM v1.0.16`, both at defaults: Qwen3.5-4B 1.34x output and 2.6x with four clients, Qwen3.5-2B 1.8x and 3.1x, D3-Decide 1.4x, embeddings 8x, Whisper-V3-Turbo 2x on the first request and level when warm ([Benchmarks](docs/BENCHMARKS.md)).
 
-**Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#4-setup-admin--mcp-guides) · [Benchmarks](#2-performance--high-concurrency-architecture) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
+**Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#4-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
 
 ---
 
@@ -275,7 +275,7 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 
 ## Build from Source
 
-Target environment: Linux x86-64 on AMD Strix Halo (`gfx1151`). Build commands are standard:
+Primary target: Linux x86-64 on AMD `gfx1150`/`gfx1151`/`gfx1152`/`gfx1153` (production-verified on Strix Halo `gfx1151`); Windows NPU builds are also supported via [docs/WINDOWS_NPU_PORT.md](docs/WINDOWS_NPU_PORT.md). Build commands are standard:
 
 ```sh
 cmake --preset release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
