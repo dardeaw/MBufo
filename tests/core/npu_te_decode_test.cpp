@@ -15,7 +15,7 @@
 
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
-#include "src/core/compute/npu/qwen3_te_decode.hpp"
+#include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 
 namespace {
 
@@ -34,7 +34,8 @@ void TestTe(mbufo::core::npu::NpuQuantGemmEngine& engine,
             mbufo::core::npu::NpuQuantMode mode) {
   using mbufo::core::npu::NpuQuantModeName;
   using mbufo::core::npu::NpuShardReader;
-  using mbufo::core::npu::TeNpuDecoder;
+  using mbufo::core::npu::Qwen3NpuDecoder;
+  using mbufo::core::npu::Qwen3TextEncoderConfig;
   const std::string model_dir =
       "/mnt/nvme-data/mbufo-models/flux2-klein-4b/text_encoder";
   constexpr std::size_t kHidden = 2560;
@@ -47,8 +48,8 @@ void TestTe(mbufo::core::npu::NpuQuantGemmEngine& engine,
   assert(reader.GatherRowsF32("model.embed_tokens.weight", ids, kHidden,
                               &rows, &err));
 
-  TeNpuDecoder dec_a;
-  assert(dec_a.Open(model_dir, &engine, mode, {}, &err));
+  Qwen3NpuDecoder dec_a;
+  assert(dec_a.Open(model_dir, &engine, mode, Qwen3TextEncoderConfig(), &err));
   double ms_a = 0.0;
   std::vector<float> h4;
   assert(dec_a.Prefill(rows, 4, &h4, &ms_a, &err));
@@ -56,8 +57,8 @@ void TestTe(mbufo::core::npu::NpuQuantGemmEngine& engine,
   std::vector<float> h5_inc;
   assert(dec_a.DecodeStep(row5, &h5_inc, &ms_a, &err));
 
-  TeNpuDecoder dec_b;
-  assert(dec_b.Open(model_dir, &engine, mode, {}, &err));
+  Qwen3NpuDecoder dec_b;
+  assert(dec_b.Open(model_dir, &engine, mode, Qwen3TextEncoderConfig(), &err));
   double ms_b = 0.0;
   std::vector<float> h5_full;
   assert(dec_b.Prefill(rows, 5, &h5_full, &ms_b, &err));
@@ -71,9 +72,9 @@ void TestTe(mbufo::core::npu::NpuQuantGemmEngine& engine,
   assert(cos >= min_cos);
 
   // Encode path: full sequence, deterministic, finite, nonzero.
-  TeNpuDecoder enc1, enc2;
-  assert(enc1.Open(model_dir, &engine, mode, {}, &err));
-  assert(enc2.Open(model_dir, &engine, mode, {}, &err));
+  Qwen3NpuDecoder enc1, enc2;
+  assert(enc1.Open(model_dir, &engine, mode, Qwen3TextEncoderConfig(), &err));
+  assert(enc2.Open(model_dir, &engine, mode, Qwen3TextEncoderConfig(), &err));
   std::vector<float> seq1, seq2;
   assert(enc1.Encode(rows, 5, &seq1, &ms_b, &err));
   assert(enc2.Encode(rows, 5, &seq2, nullptr, &err));

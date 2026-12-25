@@ -1632,6 +1632,16 @@ bool NpuQuantGemmEngine::Gemm(const FillRow& fill, std::size_t M,
   return RunGemm(nullptr, &fill, M, W, {&out, 1}, nullptr, error);
 }
 
+double NpuQuantGemmEngine::BlockMicros(std::size_t M, NpuQuantMode mode) const {
+  double best = static_cast<double>((M + 63u) / 64u) * 72.0;
+  for (const auto& wk : wide_)
+    if (wk.loaded && wk.dim == 1024u &&
+        wk.q8 == (mode == NpuQuantMode::kQ8Bfp16))
+      best = std::min(
+          best, static_cast<double>((M + wk.rows - 1u) / wk.rows) * wk.cost_us);
+  return best;
+}
+
 bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
                                  std::size_t M, const QuantWeightMatrix& W,
                                  std::span<const Output> outs,

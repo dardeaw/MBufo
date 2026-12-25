@@ -4,17 +4,19 @@
 // 六路目標：embedding / reranker / decide / ASR / TTS / image。
 // 策略：
 //   - embedding + reranker：in-process，`src/core/compute` dispatcher 多一條
-//     kNpu route（仿 gemm_dispatcher.hpp DecidePrefillRoute），EngineSession::Sync
-//     之前查一次。NPU kernel（IRON 自建）還沒好之前一律回 kNone = 走現有 HIP。
+//     kNpu route（仿 gemm_dispatcher.hpp
+//     DecidePrefillRoute），EngineSession::Sync 之前查一次。NPU kernel（IRON
+//     自建）還沒好之前一律回 kNone = 走現有 HIP。
 //   - decide / ASR / TTS：sidecar + router upstream（flm / gufo serve tts/asr
 //     獨立進程），見 npu_sidecar_routes.hpp。D3 decide 模型見
 //     src/models/d3_decide/。
 //   - ASR / TTS / image in-process servable（本分支
 //     npu/unified-servable）：ThinkerNpuDecoder / TalkerNpuDecoder +
-//     PredictorNpuDecoder + TtsNpuFrameLoop / TeNpuDecoder / FluxDitNpu /
+//     PredictorNpuDecoder + TtsNpuFrameLoop / Qwen3NpuDecoder / FluxDitNpu /
 //     ZImageDitNpu，全部 NPU-GEMM + host 數值。router seam 見
-//     models/{qwen3_asr,qwen3_tts}/npu/router.hpp 與 models/image_npu/router.hpp。
-//     預設全關，按需 on-demand 載入，絕不進 boot autoload。
+//     models/{qwen3_asr,qwen3_tts}/npu/router.hpp 與
+//     models/image_npu/router.hpp。 預設全關，按需 on-demand 載入，絕不進 boot
+//     autoload。
 //
 // 一小時後測試步驟見 docs/NPU_LANES.md。
 

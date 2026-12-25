@@ -22,7 +22,7 @@
 #include "src/core/compute/npu/flux_dit_npu.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
-#include "src/core/compute/npu/qwen3_te_decode.hpp"
+#include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 
 namespace {
 
@@ -266,12 +266,13 @@ std::vector<float> RunFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
                            std::size_t n_single,
                            std::vector<std::vector<float>>* taps_out) {
   using mbufo::core::npu::NpuShardReader;
-  using mbufo::core::npu::TeNpuDecoder;
+  using mbufo::core::npu::Qwen3NpuDecoder;
   std::string err;
   // TE taps (shell tap layers 0/18/final).
-  TeNpuDecoder te;
+  Qwen3NpuDecoder te;
   assert(te.Open("/mnt/nvme-data/mbufo-models/flux2-klein-4b/text_encoder",
-                 &engine, mode, {}, &err));
+                 &engine, mode, mbufo::core::npu::Qwen3TextEncoderConfig(),
+                 &err));
   NpuShardReader tr;
   assert(NpuShardReader::OpenDir(
       "/mnt/nvme-data/mbufo-models/flux2-klein-4b/text_encoder", &tr, &err));
@@ -291,8 +292,8 @@ std::vector<float> RunFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
     for (std::size_t i = 0; i < n_real && i < ids.size(); ++i) key_keep[i] = 1;
     key_keep_ptr = &key_keep;
   }
-  assert(te.EncodeTaps(erows, ids.size(), tap_layers_v, &taps, &final_raw, ms,
-                       &err, key_keep_ptr));
+  assert(te.PrefillFullTaps(erows, ids.size(), tap_layers_v, &taps, &final_raw,
+                            ms, &err, key_keep_ptr));
   assert(taps.size() == tap_layers.size());
   // cond7680 = [tap(9), tap(18), tap(27)] == pipeline hs[10,19,28].
   assert(taps.size() == 3);

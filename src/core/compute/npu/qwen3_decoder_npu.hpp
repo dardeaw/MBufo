@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -59,6 +61,9 @@ struct Qwen3NpuDecoderConfig {
   /// predictor). Off = read + pack per call (one-shot prefill users).
   bool fused_decode{true};  ///< use the fused NPU decode layers when compiled
   bool cache_weights = false;
+  /// Off for a text encoder: it only reads prompts, so it needs neither decode
+  /// layers nor the int8 host copy.
+  bool decodes = true;
   /// LogitsTop1 fallback tier: use the shared RowQ8 CPU head when no device
   /// lm_head kernel exists. On by default (validated lossless-argmax for
   /// ASR/VLM; TTS measured greedy codec-token flips vs FP32 but keeps the
@@ -96,6 +101,22 @@ struct Qwen3NpuDecoderConfig {
   float lfm_sliding_rope_theta = 10000.0F;
   float lfm_sliding_rotary_factor = 1.0F;
 };
+
+/// The Qwen3-4B text encoder of FLUX.2-klein and Z-Image-Turbo (the same
+/// weights in both).
+[[nodiscard]] inline Qwen3NpuDecoderConfig Qwen3TextEncoderConfig() {
+  Qwen3NpuDecoderConfig c;
+  c.layers_prefix = "model.layers";
+  c.norm_key = "model.norm.weight";
+  c.layers = 36;
+  c.hidden = 2560;
+  c.inter = 9728;
+  c.n_heads = 32;
+  c.n_kv_heads = 8;
+  c.head_dim = 128;
+  c.decodes = false;
+  return c;
+}
 
 namespace qwen3_detail {
 
@@ -364,10 +385,9 @@ inline void GdnRecurrent(const float* qkv_conv, const std::size_t T,
   const std::size_t q_dim = num_k_heads * key_dim;
   const std::size_t v_dim = num_v_heads * val_dim;
   const std::size_t stride = 2 * q_dim + v_dim;
-  // Head-outer restructure: heads have independent states, so iterating
-  // heads outermost (t innermost per head) is mathematically identical to
-  // the t-outer original and enables the single-thread path for T==1 decode
-  // (OpenMP fork/join per layer was ~14.6 ms/tok waste at T=1).
+  // Heads have independent states, so iterating heads outermost is
+  // mathematically identical to the t-outer original. One token is worth
+  // splitting too: its states are megabytes per layer.
   RunGdnHeadLoop(num_v_heads, [&](std::size_t h) {
     const std::size_t kh = h * num_k_heads / num_v_heads;
     float* s_mat = state + h * val_dim * key_dim;
@@ -426,7 +446,7 @@ inline void GdnRecurrent(const float* qkv_conv, const std::size_t T,
         o_h[j] = o;
       }
     }
-  }, T > 1);
+  });
 }
 
 // Per-head QK-norm then RoPE at absolute position `pos`, in place over
@@ -993,6 +1013,23 @@ public:
     return true;
   }
 
+  /// PrefillFull with the final norm applied to every row.
+  [[nodiscard]] bool Encode(std::span<const float> hidden_rows, std::size_t T,
+                            std::vector<float>* normed_rows,
+                            double* npu_ms = nullptr,
+                            std::string* error = nullptr) {
+    std::vector<float> raw, row;
+    if (!PrefillFull(hidden_rows, T, &raw, npu_ms, error))
+      return false;
+    const std::size_t H = cfg_.hidden;
+    normed_rows->resize(T * H);
+    for (std::size_t t = 0; t < T; ++t) {
+      NormLastHidden({raw.data() + t * H, H}, &row);
+      std::copy(row.begin(), row.end(), normed_rows->data() + t * H);
+    }
+    return true;
+  }
+
   /// Prefill variant with intermediate layer snapshots (TE tap capture:
   /// snapshots are raw post-layer hidden rows, no final norm).
   [[nodiscard]] bool PrefillFullTaps(
@@ -1117,13 +1154,8 @@ public:
       }
     // Models with fused single-token layers have no int8 host copy yet. It
     // makes a batch about twice as fast as the NPU matrices, if it fits.
-    if (FusedLayerCount() > 0 && host_rows_.empty()) {
-      const std::size_t per_layer =
-          cfg_.hidden * (2 * cfg_.n_heads * cfg_.head_dim +
-                         2 * cfg_.n_kv_heads * cfg_.head_dim + 3 * cfg_.inter);
-      host_batch_ = platform::AvailableMemoryBytes() >
-                    cfg_.layers * per_layer + (std::uint64_t{2} << 30);
-    }
+    if (FusedLayerCount() > 0 && host_rows_.empty())
+      host_batch_ = HostCopyFits();
     batch_ = texts;
     const bool ok = RunLayers(rows, texts.size(), 0, false, npu_ms, error);
     batch_ = {};
@@ -1494,7 +1526,8 @@ private:
     if (qm == nullptr)
       return false;
     std::vector<float> y(M * Nsum);
-    if (!GemmPadded(x.data(), M, *qm, Nsum, K, y.data(), npu_ms, error))
+    if (!GemmShared(names, rows, x.data(), M, *qm, Nsum, K, y.data(), npu_ms,
+                    error))
       return false;
     gate_out->resize(M * F);
     PoolFor(
@@ -1549,7 +1582,8 @@ private:
     if (qm == nullptr)
       return false;
     std::vector<float> y(M * Nsum);
-    if (!GemmPadded(x.data(), M, *qm, Nsum, K, y.data(), npu_ms, error))
+    if (!GemmShared(names, Ns, x.data(), M, *qm, Nsum, K, y.data(), npu_ms,
+                    error))
       return false;
     std::vector<std::size_t> cols(names.size());
     std::size_t col = 0;
@@ -1597,7 +1631,8 @@ private:
     if (qm == nullptr)
       return false;
     y->resize(M * N);
-    return GemmPadded(x.data(), M, *qm, N, K, y->data(), npu_ms, error);
+    return GemmShared(std::span(&weight_name, 1), std::span(&N, 1), x.data(), M,
+                      *qm, N, K, y->data(), npu_ms, error);
   }
 
   /// Token decode and very short prefills: a dispatch per small matrix costs
@@ -1614,18 +1649,128 @@ private:
                                 std::size_t M, std::size_t N, std::size_t K,
                                 float* y, double* ms, std::string* error) {
     const double t0 = qwen3_detail::NowMs();
+    const HostQ8Rows* w = HostRowsOf(name, N, K, error);
+    if (w == nullptr)
+      return false;
+    w->Multiply(x, M, y);
+    if (ms != nullptr)
+      *ms += qwen3_detail::NowMs() - t0;
+    return true;
+  }
+
+  /// The int8 host copy of a tensor, made on first use.
+  [[nodiscard]] const HostQ8Rows* HostRowsOf(const std::string& name,
+                                             std::size_t N, std::size_t K,
+                                             std::string* error) {
     auto it = host_rows_.find(name);
     if (it == host_rows_.end()) {
       std::vector<float> w;
       if (!reader_.ReadF32(name, N * K, &w, error))
-        return false;
+        return nullptr;
       it = host_rows_.try_emplace(name).first;
       it->second.Set(w.data(), N, K);
     }
-    it->second.Multiply(x, M, y);
-    if (ms != nullptr)
-      *ms += qwen3_detail::NowMs() - t0;
-    return true;
+    return &it->second;
+  }
+
+  /// How many of the last rows of a prompt the host takes. An NPU kernel works
+  /// on 64, 128 or 256 rows whether they are filled or not, so the host
+  /// multiplies the rows that would start another chunk while the NPU does the
+  /// rest. Worked out from fixed costs, so that a prompt gives the same result
+  /// every time.
+  [[nodiscard]] std::size_t HostTail(std::size_t M) const {
+    if (!ManyCores() || !HostQ8Rows::FastManyRows() || !HostCopyInUse())
+      return 0;
+    // One row times a 1024 x 1024 block, on 16 cores.
+    constexpr double kHostRowMicros = 0.65;
+    std::size_t best_rows = 0;
+    // Changing over has a price of its own: ask for a tenth.
+    double best = engine_->BlockMicros(M, mode_) * 0.9;
+    for (std::size_t npu = 0; npu < M; npu += 64) {
+      const double us =
+          std::max(npu != 0 ? engine_->BlockMicros(npu, mode_) : 0.0,
+                   kHostRowMicros * static_cast<double>(M - npu));
+      if (us < best || (us == best && best_rows != 0)) {
+        best = us;
+        best_rows = M - npu;
+      }
+    }
+    return best_rows;
+  }
+
+  /// Memory for an int8 host copy of every layer.
+  [[nodiscard]] bool HostCopyFits() const {
+    const std::uint64_t per_layer =
+        cfg_.hidden * (2 * cfg_.n_heads * cfg_.head_dim +
+                       2 * cfg_.n_kv_heads * cfg_.head_dim + 3 * cfg_.inter);
+    // Not AvailableMemoryBytes(): on Linux that leaves out the file cache,
+    // which a model load has just filled.
+    const auto memory = platform::QueryHostMemory();
+    return memory && memory->available_bytes >
+                         cfg_.layers * per_layer + (std::uint64_t{2} << 30);
+  }
+
+  /// More than 8 cores. Counted in threads, two for each Zen core;
+  /// HostThreads() stops at 16 and cannot tell.
+  [[nodiscard]] static bool ManyCores() {
+    return std::thread::hardware_concurrency() > 16;
+  }
+
+  /// One token reads every weight once, so the side that reads faster should do
+  /// it. The NPU is the same in all of these machines (its fused layers read
+  /// 60 to 66 GB/s). 16 cores read about 100 GB/s, 8 cores about 50.
+  [[nodiscard]] bool HostDecodeIsFaster() const {
+    return ManyCores() && cfg_.decodes && cfg_.cache_weights && !host_ &&
+           mode_ == NpuQuantMode::kQ8Bfp16 && HostQ8Rows::Supported() &&
+           HostCopyFits();
+  }
+
+  /// Whether the int8 host copy exists anyway, for the decode.
+  [[nodiscard]] bool HostCopyInUse() const {
+    return cfg_.decodes && cfg_.cache_weights && !host_ &&
+           mode_ == NpuQuantMode::kQ8Bfp16 && FusedLayerCount() == 0 &&
+           HostQ8Rows::Supported();
+  }
+
+  /// y[M, N] = x * w for the tensors names[i] (Ns[i] rows each) below each
+  /// other, which are packed in qm.
+  [[nodiscard]] bool GemmShared(std::span<const std::string> names,
+                                std::span<const std::size_t> Ns, const float* x,
+                                std::size_t M, const QuantWeightMatrix& qm,
+                                std::size_t N, std::size_t K, float* y,
+                                double* npu_ms, std::string* error) {
+    const std::size_t tail = HostTail(M);
+    if (tail == 0)
+      return GemmPadded(x, M, qm, N, K, y, npu_ms, error);
+    std::vector<const HostQ8Rows*> parts;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      parts.push_back(HostRowsOf(names[i], Ns[i], K, error));
+      if (parts.back() == nullptr)
+        return false;
+    }
+    const std::size_t head = M - tail;
+    const auto host_rows = [&] {
+      std::size_t col = 0;
+      for (std::size_t i = 0; i < parts.size(); ++i) {
+        parts[i]->Multiply(x + head * K, tail, y + head * N + col, N);
+        col += Ns[i];
+      }
+    };
+    if (head == 0) {
+      host_rows();
+      return true;
+    }
+    // The pool takes one job at a time: while it works on the host's rows,
+    // this thread converts for the NPU by itself instead of waiting.
+    std::atomic<bool> busy{true};
+    std::thread host([&] {
+      host_rows();
+      busy.store(false, std::memory_order_relaxed);
+    });
+    const HostYieldScope alone(&busy);
+    const bool ok = GemmPadded(x, head, qm, N, K, y, npu_ms, error);
+    host.join();
+    return ok;
   }
 
   static std::size_t Up256(std::size_t v) { return (v + 255u) / 256u * 256u; }
@@ -2053,6 +2198,7 @@ private:
                          error)) {
           return false;
         }
+        lap(2);
         auto gc_it = gdn_const_cache_.find(li);
         if (gc_it == gdn_const_cache_.end()) {
           GdnConstEntry ent;
@@ -2175,6 +2321,7 @@ private:
             }
           }
         }
+        lap(3);
         std::vector<float> gdn_out(T * gate_dim);
         { // TEMP probe: fallback incoming state L0 before recurrent (T==1)
           static const bool probeS2 = std::getenv("MBUFO_FUSED_PROBE") != nullptr;
@@ -2350,6 +2497,7 @@ private:
             }
           }
         }
+        lap(4);
         if (!LinearNpu(p + ".linear_attn.out_proj.weight", gdn_out, T, H,
                        gate_dim, &tmp, npu_ms, error)) {
           return false;
@@ -2888,8 +3036,9 @@ private:
     decode_layers_.clear();
     decode_layers_.reserve(cfg_.layers);
     const char* no_fused_env = std::getenv("MBUFO_NPU_NO_FUSED");
-    const bool no_fused = !cfg_.fused_decode ||
-                          (no_fused_env != nullptr && no_fused_env[0] == '1');
+    const bool no_fused = !cfg_.fused_decode || !cfg_.decodes ||
+                          (no_fused_env != nullptr ? no_fused_env[0] == '1'
+                                                   : HostDecodeIsFaster());
     // Bisect switches (temporary diagnostics, remove after fused numerics pass):
     // MBUFO_NPU_NO_FUSED_GDN=1 forces linear_attention layers to fallback;
     // MBUFO_NPU_NO_FUSED_ATTN=1 forces full_attention layers to fallback.

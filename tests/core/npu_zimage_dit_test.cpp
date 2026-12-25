@@ -23,7 +23,7 @@
 #include "src/core/compute/npu/dit_npu_common.hpp"
 #include "src/core/compute/npu/npu_quant_gemm.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
-#include "src/core/compute/npu/qwen3_te_decode.hpp"
+#include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 #include "src/core/compute/npu/zimage_dit_npu.hpp"
 
 namespace {
@@ -161,11 +161,12 @@ std::vector<float> RunFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
                            std::span<const float> sigmas, std::size_t n_ref,
                            std::size_t n_main, std::vector<float>* tap34_out) {
   using mbufo::core::npu::NpuShardReader;
-  using mbufo::core::npu::TeNpuDecoder;
+  using mbufo::core::npu::Qwen3NpuDecoder;
   std::string err;
-  TeNpuDecoder te;
+  Qwen3NpuDecoder te;
   assert(te.Open("/mnt/nvme-data/mbufo-models/z-image-turbo/text_encoder",
-                 &engine, mode, {}, &err));
+                 &engine, mode, mbufo::core::npu::Qwen3TextEncoderConfig(),
+                 &err));
   NpuShardReader tr;
   assert(NpuShardReader::OpenDir(
       "/mnt/nvme-data/mbufo-models/z-image-turbo/text_encoder", &tr, &err));
@@ -176,7 +177,8 @@ std::vector<float> RunFull(mbufo::core::npu::NpuQuantGemmEngine& engine,
   const std::vector<std::size_t> tap34 = {34};
   std::vector<std::vector<float>> taps;
   std::vector<float> te_final;
-  assert(te.EncodeTaps(erows, ids.size(), tap34, &taps, &te_final, ms, &err));
+  assert(
+      te.PrefillFullTaps(erows, ids.size(), tap34, &taps, &te_final, ms, &err));
   assert(taps.size() == 1);
   if (tap34_out != nullptr)
     *tap34_out = taps[0];

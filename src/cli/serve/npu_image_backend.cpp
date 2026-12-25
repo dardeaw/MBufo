@@ -12,7 +12,7 @@
 #include "src/core/compute/npu/npu_op_graph.hpp"
 #include "src/core/compute/npu/npu_shard_reader.hpp"
 #include "src/core/compute/npu/npu_vae_decoder.hpp"
-#include "src/core/compute/npu/qwen3_te_decode.hpp"
+#include "src/core/compute/npu/qwen3_decoder_npu.hpp"
 #include "src/core/compute/npu/zimage_dit_npu.hpp"
 #include "src/models/qwen3_asr/tokenizer.hpp"
 
@@ -30,7 +30,7 @@ public:
 
 protected:
   bool OpenShared(const std::filesystem::path& dir, NpuQuantMode te_mode,
-                  const TeDecodeConfig& te_config, std::string* err) {
+                  const Qwen3NpuDecoderConfig& te_config, std::string* err) {
     engine_ = graph::SharedQuantEngine(err);
     const std::string d = dir.string();
     return engine_ != nullptr &&
@@ -79,7 +79,7 @@ protected:
 
   std::shared_ptr<NpuQuantGemmEngine> engine_;
   models::qwen3_asr::Tokenizer tok_;
-  TeNpuDecoder te_;
+  Qwen3NpuDecoder te_;
   NpuShardReader te_rd_;
   NpuVaeDecoder vae_;
 };
@@ -130,7 +130,8 @@ private:
 class ZImageNpuBackend final : public NpuDitBackend {
 public:
   bool Open(const std::filesystem::path& dir, std::string* err) {
-    return OpenShared(dir, NpuQuantMode::kQ4Q4nx, {}, err) &&
+    return OpenShared(dir, NpuQuantMode::kQ4Q4nx, Qwen3TextEncoderConfig(),
+                      err) &&
            dit_.Open(dir.string() + "/transformer", engine_.get(),
                      NpuQuantMode::kQ8Bfp16, {}, err);
   }
@@ -154,8 +155,8 @@ protected:
     std::vector<std::vector<float>> taps;
     std::vector<float> te_final, cap;
     std::string err;
-    if (!te_.EncodeTaps(rows, ids.size(), tap34, &taps, &te_final, nullptr,
-                        &err))
+    if (!te_.PrefillFullTaps(rows, ids.size(), tap34, &taps, &te_final, nullptr,
+                             &err))
       Fail("text encoder", err);
     if (!dit_.CapEmbed(taps[0], ids.size(), &cap, nullptr, &err))
       Fail("caption embed", err);
@@ -218,7 +219,8 @@ class FluxNpuBackend final : public NpuDitBackend {
 public:
   bool Open(const std::filesystem::path& dir, std::string* err) {
     const std::string d = dir.string();
-    return OpenShared(dir, NpuQuantMode::kQ4Q4nx, {}, err) &&
+    return OpenShared(dir, NpuQuantMode::kQ4Q4nx, Qwen3TextEncoderConfig(),
+                      err) &&
            dit_.Open(d + "/transformer", engine_.get(), NpuQuantMode::kQ8Bfp16,
                      {}, err) &&
            latents_.Open(d + "/vae", vae_, err);
@@ -248,8 +250,8 @@ protected:
     std::vector<std::vector<float>> taps;
     std::vector<float> te_final;
     std::string err;
-    if (!te_.EncodeTaps(rows, kTxt, taps_idx, &taps, &te_final, nullptr, &err,
-                        &keep))
+    if (!te_.PrefillFullTaps(rows, kTxt, taps_idx, &taps, &te_final, nullptr,
+                             &err, &keep))
       Fail("text encoder", err);
     std::vector<float> cond(kTxt * 7680);
     for (std::size_t t = 0; t < kTxt; ++t)
@@ -329,10 +331,10 @@ public:
     mode_ = (mode_env != nullptr && std::string(mode_env) == "q8")
                 ? NpuQuantMode::kQ8Bfp16
                 : NpuQuantMode::kQ4Q4nx;
-    TeDecodeConfig tc;
+    Qwen3NpuDecoderConfig tc;
+    tc.decodes = false;
     tc.layers_prefix = "language_model.layers";
     tc.norm_key = "language_model.norm.weight";
-    tc.embed_key = "language_model.embed_tokens.weight";
     tc.layers = 32;
     tc.hidden = 4096;
     tc.inter = 12288;

@@ -194,6 +194,8 @@ public:
       std::string* error = nullptr);
 
   [[nodiscard]] bool ready() const noexcept { return ready_; }
+  /// Estimated time for M rows times one 1024 x 1024 weight block.
+  [[nodiscard]] double BlockMicros(std::size_t M, NpuQuantMode mode) const;
   [[nodiscard]] const std::string& kernel_dir() const noexcept {
     return kernel_dir_;
   }

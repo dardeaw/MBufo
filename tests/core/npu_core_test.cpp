@@ -593,8 +593,9 @@ void TestNpuSchedulerPumpAndCoalesce() {
 void TestHostQ8Rows() {
   if (!HostQ8Rows::Supported())
     return;
-  constexpr std::size_t kN = 37, kK = 200, kM = 3;
-  std::vector<float> w(kN * kK), x(kM * kK), y(kM * kN);
+  // 15 rows go through the bf16 path, its first 7 through the one for few rows.
+  constexpr std::size_t kN = 137, kK = 200, kM = 15, kStride = kN + 5;
+  std::vector<float> w(kN * kK), x(kM * kK), y(kM * kStride, -7.0F);
   for (std::size_t i = 0; i < w.size(); ++i)
     w[i] = std::sin(static_cast<float>(i) * 0.37F);
   for (std::size_t i = 0; i < x.size(); ++i)
@@ -602,16 +603,24 @@ void TestHostQ8Rows() {
   x[5] = 40.0F;
   HostQ8Rows q;
   q.Set(w.data(), kN, kK);
-  q.Multiply(x.data(), kM, y.data());
+  q.Multiply(x.data(), kM, y.data(), kStride);
+  std::vector<float> few(7 * kN);
+  q.Multiply(x.data(), 7, few.data());
   for (std::size_t m = 0; m < kM; ++m) {
+    for (std::size_t n = kN; n < kStride; ++n)
+      assert(y[m * kStride + n] == -7.0F);
     for (std::size_t n = 0; n < kN; ++n) {
       float want = 0.0F, bound = 0.0F;
       for (std::size_t k = 0; k < kK; ++k) {
         want += x[m * kK + k] * w[n * kK + k];
         bound += std::fabs(x[m * kK + k]);
       }
-      // Rounding moves a weight by at most half a step of 1/127.
-      assert(Near(y[m * kN + n], want, bound * 0.5F / 127.0F + 1e-3F));
+      // Rounding moves a weight by at most half a step of 1/127, and bf16
+      // moves both factors by at most 1/256.
+      const float half_step = bound * 0.5F / 127.0F + 1e-3F;
+      assert(Near(y[m * kStride + n], want, half_step + bound / 128.0F));
+      if (m < 7)
+        assert(Near(few[m * kN + n], want, half_step));
     }
   }
 }
