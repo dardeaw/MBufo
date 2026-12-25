@@ -1,5 +1,33 @@
 # OpenAI-Compatible Server
 
+## Contents
+
+- [Purpose](#purpose)
+- [Implementation](#implementation)
+- [Single Executable and Model Configuration](#single-executable-and-model-configuration)
+  - [HIP execution](#hip-execution)
+  - [Hardware compute queues](#hardware-compute-queues)
+  - [Reasoning controls](#reasoning-controls)
+- [Process and State Ownership](#process-and-state-ownership)
+- [Endpoint Set](#endpoint-set)
+  - [Text endpoints](#text-endpoints)
+  - [Other model services](#other-model-services)
+- [Internal Request Model](#internal-request-model)
+- [Responses API Subset](#responses-api-subset)
+- [Chat Completions Adapter](#chat-completions-adapter)
+  - [Prompt progress](#prompt-progress)
+  - [Structured output](#structured-output)
+- [Model Discovery](#model-discovery)
+- [Errors](#errors)
+- [Authentication and Exposure](#authentication-and-exposure)
+- [Lifecycle and limits](#lifecycle-and-limits)
+- [Metrics](#metrics)
+- [Troubleshooting logs](#troubleshooting-logs)
+  - [Content trace](#content-trace)
+- [Focused checks](#focused-checks)
+
+---
+
 ## Purpose
 
 The server exposes a focused OpenAI-compatible API while keeping inference,
