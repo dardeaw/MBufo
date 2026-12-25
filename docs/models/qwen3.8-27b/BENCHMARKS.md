@@ -28,3 +28,16 @@ request, server default sampling (temp 1.0, top-p 0.95, top-k 20).
 | json | 42.0 tok/s | 44 / 65 | 38.8 tok/s | 45 / 65 |
 | code | 52.6 tok/s | 104 / 112 | 47.4 tok/s | 104 / 115 |
 | repetitive | 54.2 tok/s | 90 / 95 | 49.5 tok/s | 90 / 95 |
+
+## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
+
+Server: `--sessions 8 -c 32768`, kv f16, DFlash2 sidecar on. Homogeneous corpus,
+`canonical-serving-v1`, 128 output tokens, temp 0, 1 warm-up and 3
+repetitions per level:
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 3 | 21.2 | 27.0 | 37.4 / 38.5 ms | 6.02 / 6.15 s | 342 |
+| 2 | 6 | 29.6 | 21.7 | 48.4 / 49.9 ms | 8.51 / 8.73 s | 366 |
+| 4 | 12 | 34.8 | 13.4 | 79.0 / 85.9 ms | 14.45 / 15.61 s | 379 |
+| 8 | 24 | 45.7 | 8.7 | 116.9 / 126.1 ms | 21.60 / 24.00 s | 528 |
