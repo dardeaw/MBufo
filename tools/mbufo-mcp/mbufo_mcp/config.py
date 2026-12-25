@@ -74,7 +74,7 @@ def default_tmp_root() -> Path:
 class McpSettings:
     """Resolved MCP settings (admin switch + per-capability selection + HTTP config)."""
 
-    enabled: bool = False
+    enabled: bool = True
     video_enabled: bool = False
     auth_header: str = ""
     timeout_sec: int = 660
@@ -149,7 +149,7 @@ def _parse_mcp_block(raw: object) -> McpSettings:
     raw_port = raw.get("http_port")
     http_port = int(raw_port) if isinstance(raw_port, (int, float)) and 1025 <= int(raw_port) <= 65535 else 8742
     return McpSettings(
-        enabled=raw.get("enabled") is True,
+        enabled=raw.get("enabled", True) is True,
         video_enabled=raw.get("video_enabled") is True,
         auth_header=auth_header,
         timeout_sec=timeout_sec,
@@ -167,8 +167,10 @@ def load_settings(config_path: Path | None = None) -> ServerSettings:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and "mcp" in data:
             mcp = _parse_mcp_block(data.get("mcp"))
+    except FileNotFoundError:
+        pass  # nothing configured yet: defaults apply
     except (OSError, ValueError):
-        mcp = McpSettings()
+        mcp = McpSettings(enabled=False)  # the admin switch cannot be read
 
     base_url = os.environ.get("MBUFO_BASE_URL", "").strip() or "http://127.0.0.1:8741"
     tmp_env = os.environ.get("MBUFO_MCP_TMPDIR", "").strip()

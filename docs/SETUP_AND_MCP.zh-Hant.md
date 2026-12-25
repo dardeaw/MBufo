@@ -119,7 +119,7 @@ MBufo 透過 `mbufo-mcp` 將非大腦的「器官模型」（生圖、TTS、ASR�
 ### 3.1 在 `/admin` 開啟與調整設定
 
 1. 開啟 `http://<host>:8741/admin` → 點右上 **⚙ Settings** → 切換至 **🧩 MCP Server** 分頁。
-2. 勾選 **Enable MCP Server**（預設關閉；狀態持久化在 `server_config.json` 的 `mcp.enabled`）。
+2. **Enable MCP Server** 預設開啟（狀態持久化在 `server_config.json` 的 `mcp.enabled`）。
 3. 設定頂端 **Streamable HTTP** 連線列：
    - **MCP Server URL**（唯讀）：顯示 `http://<host>:8742/mcp`（可點 **📋 Copy** 複製）。
    - **Auth Header**（選填）：例如 `Authorization: Bearer <token>` 或純 `<token>`，留空代表區網內免驗證。

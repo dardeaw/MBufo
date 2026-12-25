@@ -3,6 +3,13 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## Unreleased
+
+- **MCP is on by default** in new installations; a saved setting is kept.
+- **MCP lists every tool while it is on**: a model loaded after the client
+  started, such as opencode, is usable without a restart. Calling a tool
+  without a loaded model returns a hint.
+
 ## v1.5.0 (2026-12-25) - Faster NPU models ahead of FLM; request batching on the NPU; one text-encoder engine
 
 Minor release since v1.4.1. Figures are Strix Halo unless a line says otherwise.

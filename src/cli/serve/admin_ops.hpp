@@ -55,7 +55,7 @@ struct ServerConfig {
   bool api_auth_share_web_password{false};
   std::string api_key_salt;
   std::string api_key_hash;
-  bool mcp_enabled{false};
+  bool mcp_enabled{true};
   bool mcp_video_enabled{false};
   std::string mcp_auth_header;
   int mcp_timeout_sec{660};

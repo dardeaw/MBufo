@@ -119,7 +119,7 @@ MBufo exposes its non-chat "organ" models (Image Generation, TTS, ASR, Vision, O
 ### 3.1 Enable & Configure in `/admin`
 
 1. Open `http://<host>:8741/admin` → **⚙ Settings** → **🧩 MCP Server**.
-2. Toggle **Enable MCP Server** (persisted as `mcp.enabled` in `server_config.json`; default is `false`).
+2. **Enable MCP Server** is on by default (persisted as `mcp.enabled` in `server_config.json`).
 3. Configure the top **Streamable HTTP** bar:
    - **MCP Server URL** (read-only): `http://<host>:8742/mcp` (click **📋 Copy**).
    - **Auth Header** (optional): e.g. `Authorization: Bearer <token>` or bare `<token>`. Leave blank for open LAN access.

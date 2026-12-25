@@ -2,8 +2,9 @@
 
 Responsibilities:
   - on_list_tools: fresh lookup every call (spec 3.2). Lists status always;
-    an organ is listed only when enabled AND a model of its capability is
-    loaded. Video additionally requires both enable gates.
+    every organ is listed while MCP is enabled, loaded or not, because
+    clients such as opencode keep the list they read at start. Calling one
+    without a loaded model returns a hint. Video needs both enable gates.
   - on_call_tool: re-resolves loaded state, checks the admin switch,
     picks the model internally, dispatches to the organ handler, and
     converts ToolError into is_error results (never protocol errors for
@@ -17,7 +18,7 @@ import hmac
 import logging
 from typing import Any
 
-from mcp.server import Server
+from mcp.server import NotificationOptions, Server
 from mcp.types import (
     CallToolRequestParams,
     CallToolResult,
@@ -32,9 +33,17 @@ from .config import load_settings
 from .context import CallContext
 from .errors import ToolError
 from .organs._base import ToolSpec, error_result
-from .registry import ModelRegistry
+from .registry import LoadedIndex, ModelRegistry
 
 log = logging.getLogger("mbufo_mcp.server")
+
+
+class _OrganServer(Server):
+    """Advertises tools.listChanged; clients ignore the notification without it."""
+
+    def create_initialization_options(self, notification_options: Any = None, *args: Any, **kwargs: Any) -> Any:
+        return super().create_initialization_options(
+            notification_options or NotificationOptions(tools_changed=True), *args, **kwargs)
 
 
 class MbufoMcpServer:
@@ -46,9 +55,8 @@ class MbufoMcpServer:
         self._wrap()
 
     def _visible_tools(self, settings: Any, backend: Any, index: Any) -> list[Tool]:
-        """Tools a client should see right now: status always; an organ
-        only when enabled AND a model of its capability is loaded (video
-        additionally requires its own enable gates)."""
+        """Tools a client should see: status always, every organ while MCP
+        is enabled (video additionally requires its own enable gates)."""
         tools: list[Tool] = [self._to_wire(organs.status.TOOL)]
         if settings.mcp.enabled:
             for name, module in self._organs.items():
@@ -59,8 +67,7 @@ class MbufoMcpServer:
                     if module.enabled(_probe_ctx(settings, backend, index)):
                         tools.append(self._to_wire(spec))
                     continue
-                if spec.capability is not None and index.ready(spec.capability):
-                    tools.append(self._to_wire(spec))
+                tools.append(self._to_wire(spec))
         return tools
 
     async def _maybe_notify_list_changed(self, ctx: Any, tools: list[Tool]) -> None:
@@ -86,10 +93,9 @@ class MbufoMcpServer:
         registry = ModelRegistry(backend)
         try:
             index = await registry.fetch(settings=settings)
-        except Exception as exc:  # backend down: only status can be listed
+        except Exception as exc:  # backend not up yet: the list is the same
             log.warning("tools/list backend fetch failed: %s", exc)
-            status_tool = self._to_wire(organs.status.TOOL)
-            return ListToolsResult(tools=[status_tool])
+            index = LoadedIndex()
 
         tools = self._visible_tools(settings, backend, index)
         await self._maybe_notify_list_changed(ctx, tools)
@@ -157,7 +163,7 @@ class MbufoMcpServer:
 
     # -- SDK wiring --------------------------------------------------------
     def _wrap(self) -> None:
-        self.sdk = Server(
+        self.sdk = _OrganServer(
             "mbufo-mcp",
             version="0.1.0",
             instructions=(

@@ -36,7 +36,8 @@ class FakeBackend:
 
 def test_parse_block_defaults():
     s = _parse_mcp_block(None)
-    assert s.enabled is False and s.selected == {}
+    assert s.enabled is True and s.selected == {}
+    assert _parse_mcp_block({"enabled": False}).enabled is False
     s = _parse_mcp_block({"enabled": True, "selected": {"asr": "whisper-turbo-npu"}})
     assert s.enabled is True
     assert s.selected_for("asr") == "whisper-turbo-npu"
