@@ -300,6 +300,9 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
       hooks->BeforeWrite(items[i].position, items[i].position + 1);
   for (std::size_t i = 0; i < items.size(); ++i)
     writes[i].Arm(items[i].executor->continuation_hooks_);
+  for (const auto& item : items)
+    item.executor->arena_.PrepareKvWrite(item.position, item.position + 1);
+  coordinator->arena_.SettleKvRows();
   for (const auto& item : items) {
     auto& executor = *item.executor;
     if (executor.replaying_ssm_state_) {
@@ -653,6 +656,11 @@ QwenGpuExecutor::ForwardVerificationBatch(
                                                  items[i].tokens.size()));
   for (std::size_t i = 0; i < items.size(); ++i)
     writes[i].Arm(items[i].executor->continuation_hooks_);
+  for (const auto& item : items)
+    item.executor->arena_.PrepareKvWrite(
+        item.position,
+        item.position + static_cast<std::uint32_t>(item.tokens.size()));
+  arena_.SettleKvRows();
   for (const auto& item : items) {
     auto& executor = *item.executor;
     if (&executor != &coordinator)

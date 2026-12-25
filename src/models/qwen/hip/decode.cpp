@@ -17,6 +17,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardToken(
   }
   arena_.EnsureKvRows(pos + 1);
   models::qwen::ContinuationWrite write(continuation_hooks_, pos, pos + 1);
+  arena_.PrepareKvWrite(pos, pos + 1);
+  arena_.SettleKvRows();
 
   if (replaying_ssm_state_ && !compute_logits) {
     if (arena_.CanReplaySsmPosition(pos)) {

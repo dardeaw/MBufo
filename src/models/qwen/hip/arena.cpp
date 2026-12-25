@@ -381,6 +381,18 @@ void QwenGpuArena::EnsureKvRows(std::uint32_t end) {
   kv_region_->MapAhead(std::size_t{end} + kAheadRows);
 }
 
+void QwenGpuArena::PrepareKvWrite(std::uint32_t first, std::uint32_t end) {
+  std::string error;
+  if (kv_region_ && !kv_region_->PrepareWrite(first, end, first, &error))
+    throw std::runtime_error("Qwen cannot prepare K/V rows: " + error);
+}
+
+void QwenGpuArena::SettleKvRows() {
+  std::string error;
+  if (kv_region_ && !kv_region_->SettleRemaps(&error))
+    throw std::runtime_error("Qwen cannot settle K/V pages: " + error);
+}
+
 QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
     const core::ModelConfig& config, std::uint32_t max_context,
     QwenExecutionPolicy policy) {
@@ -643,6 +655,8 @@ void QwenGpuArena::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   }
 
   Reset();
+  PrepareKvWrite(0, snapshot.valid_context_);
+  SettleKvRows();
   const std::size_t kv_f32_bytes = CheckedMultiply(
       CheckedMultiply(snapshot.kv_elements_per_plane_, 2), sizeof(float));
   if (kv_f32_bytes != 0) {
@@ -716,6 +730,8 @@ void QwenGpuArena::RestoreCompactSnapshot(
   }
 
   Reset();
+  PrepareKvWrite(0, layout.valid_context);
+  SettleKvRows();
   if (layout.live_kv_bytes_per_plane != 0) {
     const std::size_t kv_element_bytes =
         policy_.UsesFp16AttentionKv() ? sizeof(std::uint16_t) : sizeof(float);

@@ -175,7 +175,9 @@ void QwenGpuExecutor::ForwardPromptRows(
     const auto end = lane.start_pos + static_cast<std::uint32_t>(lane.rows);
     lane.executor->arena_.EnsureKvRows(end);
     writes[i].Begin(lane.executor->continuation_hooks_, lane.start_pos, end);
+    lane.executor->arena_.PrepareKvWrite(lane.start_pos, end);
   }
+  arena_.SettleKvRows();
   auto scratch = arena_.GetScratchView(batch_size);
   // Blocked-Q8 sidecar (q8 policy only): device copy of the chunk base
   // position for the blocked write kernel. Prefill is eager, so one H2D

@@ -554,6 +554,13 @@ public:
   /// pool's thread. Every writer calls it first, cache restores included.
   /// Throws std::bad_alloc when no memory is left.
   void EnsureKvRows(std::uint32_t end);
+  /// Makes rows [first, end) private to this session before they are written:
+  /// the RAM cache and other sessions may share their pages. Follows
+  /// EnsureKvRows() and the continuation hooks, between launches. The rows
+  /// may be written only after SettleKvRows(), which serves every session
+  /// prepared before it.
+  void PrepareKvWrite(std::uint32_t first, std::uint32_t end);
+  void SettleKvRows();
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const core::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
