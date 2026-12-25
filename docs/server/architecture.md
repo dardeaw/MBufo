@@ -66,7 +66,7 @@ weights and tokenizer. Each request leases a preallocated `QwenGpuExecutor`
 with independent KV, recurrent, graph, activation, and logit state.
 `--sessions N` controls the bounded execution session pool, not the number of
 remembered conversations. Checkpoints have separate entry and memory limits;
-see [KV cache](../KV-CACHE.md#limits). The scheduler batches ready
+see [KV cache](../kv-cache/architecture.md#limits). The scheduler batches ready
 requests when the model runner supports their execution mode.
 
 Text serving defaults match llama.cpp for context and generation length:
