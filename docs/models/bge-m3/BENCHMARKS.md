@@ -52,7 +52,8 @@ One text, called directly on the runtime, best of four:
 | 512 | 422 ms | **234 ms** |
 | 1,024 | 1,243 ms | **612 ms** |
 
-A single text of about 25 tokens gains nothing: 46-59 ms over HTTP, 41 ms measured before.
+A single text of about 20 tokens gains little: old and new builds run in turn, three times each, took 93-97 and 84-94 ms
+for two such texts.
 Cosine against FP32 on 16 real sentences: 0.9993 or better, alone and batched.
 
 ## Correctness
