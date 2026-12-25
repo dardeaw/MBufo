@@ -43,7 +43,7 @@ int main() {
   constexpr std::size_t D = 3840;
   const std::string dir =
       "/mnt/nvme-data/mbufo-models/z-image-turbo/transformer";
-  const std::string pre = "/home/dardeaw/q_ab/";
+  const std::string pre = "artifacts/npu-refs/";
   mbufo::core::npu::NpuQuantGemmEngine engine;
   std::string err;
   assert(

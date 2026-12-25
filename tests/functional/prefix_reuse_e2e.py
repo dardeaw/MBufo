@@ -8,7 +8,7 @@ Phase 2 (server 2, empty cache): B cold                  -> reference output for
 """
 import json, os, re, subprocess, sys, time, urllib.request
 
-BIN = "/home/dardeaw/git/mbufo-contract/build/contract/mbufo"
+BIN = os.path.expanduser("~/git/mbufo-contract/build/contract/mbufo")
 PORT = int(os.environ.get("E2E_PORT", "18741"))
 model, tag, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
 base = f"http://127.0.0.1:{PORT}"
@@ -23,7 +23,7 @@ def start():
     need = os.path.getsize(model) / 2**30 + 8
     if avail_gb() < need:
         sys.exit(f"[{tag}] SKIP: only {avail_gb():.1f} GiB available, need {need:.1f}")
-    log = open(f"/home/dardeaw/e2e_{tag}.log", "ab")
+    log = open(os.path.expanduser(f"~/e2e_{tag}.log"), "ab")
     p = subprocess.Popen([BIN, "serve", "llm", "-m", model, "-c", "8192", "-j", "2", "-i", "127.0.0.1", "-p", str(PORT),
                           "--cache-ram-bytes", str(2 << 30), "--think", "off"] + extra, env=env, stdout=log, stderr=log)
     for _ in range(300):

@@ -1848,8 +1848,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
     // the kernel has no bandwidth left to win. Do not spend time on it. The
     // only lever left is reading fewer bytes (Q4 head or a shortlist), which
     // is lossy and was removed upstream (f6d3bbb7). Q8-head prefetch, grouped
-    // vocabulary rows and a planar head are recorded as rejected in
-    // docs/models/qwen3.8-flash-next/EXPERIMENTS.md (planar: +0.8% for
+    // vocabulary rows and a planar head were rejected (planar: +0.8% for
     // +644 MiB).
     //
     // Model-local exclusions first: the HC 320x10240 down projection and

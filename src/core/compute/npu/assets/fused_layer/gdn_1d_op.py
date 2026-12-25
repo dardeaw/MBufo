@@ -59,7 +59,7 @@ def main():
     ap.add_argument("--geometry", choices=["2b", "4b"], required=True)
     ap.add_argument("--export", type=str, default="/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm/fused_layer")
     args = ap.parse_args()
-    shutil.rmtree("/home/dardeaw/build/aie2p", ignore_errors=True)
+    shutil.rmtree(__import__("os").path.expanduser("~/build/aie2p"), ignore_errors=True)
     p = GEOMS[args.geometry]
     stem = f"qwen35_{args.geometry}_gdn_1d"
     aie_utils.set_current_device(NPU2())

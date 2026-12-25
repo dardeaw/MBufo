@@ -43,7 +43,7 @@ int main() {
   constexpr std::size_t Si = 64, St = 22, D = 3072, Sj = 86;
   const std::string dir =
       "/mnt/nvme-data/mbufo-models/flux2-klein-4b/transformer";
-  const std::string pre = "/home/dardeaw/q_ab/r_";
+  const std::string pre = "artifacts/npu-refs/r_";
   mbufo::core::npu::NpuQuantGemmEngine engine;
   std::string err;
   assert(
@@ -59,7 +59,7 @@ int main() {
   {
     std::vector<float> my_cos, my_sin;
     dit.BuildRopeTables(St, Si, &my_cos, &my_sin);
-    const std::string bp = "/home/dardeaw/q_ab/b0_";
+    const std::string bp = "artifacts/npu-refs/b0_";
     const std::vector<float> ref_cos = Load(bp + "cos.f32", Sj * 128);
     const std::vector<float> ref_sin = Load(bp + "sin.f32", Sj * 128);
     std::printf("[rope] cos=%.6f sin=%.6f\n", Cosine(my_cos, ref_cos),

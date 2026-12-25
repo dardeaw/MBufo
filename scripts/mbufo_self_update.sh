@@ -11,8 +11,8 @@ MAPPING_CACHE="${5:?missing MAPPING_CACHE}"
 # (e.g. gufo-final2 was removed during worktree cleanup). Fall back
 # to the main checkout instead of failing later with a confusing error.
 if [ ! -e "${REPO_DIR}/.git" ]; then
-  echo "[self-update] WARNING: ${REPO_DIR} is not a git checkout; falling back to /home/dardeaw/git/gufo"
-  REPO_DIR="/home/dardeaw/git/gufo"
+  echo "[self-update] WARNING: ${REPO_DIR} is not a git checkout; falling back to ${HOME}/git/gufo"
+  REPO_DIR="${HOME}/git/gufo"
 fi
 
 mkdir -p "$(dirname "$STATUS_FILE")" "$(dirname "$LOG_FILE")" "$(dirname "$MAPPING_CACHE")"
@@ -116,7 +116,7 @@ DEPLOY_VER="$(tr -d ' \t\r\n' < "$REPO_DIR/version.txt")"
 DEPLOY_SHORT="${TARGET_SHA:0:8}"
 DEPLOY_EXE="$(readlink -f "/proc/${SERVER_PID}/exe" 2>/dev/null || true)"
 if [ -z "$DEPLOY_EXE" ] || [ ! -f "$DEPLOY_EXE" ]; then
-  DEPLOY_EXE="/home/dardeaw/mbufo-prod/mbufo"
+  DEPLOY_EXE="${HOME}/mbufo-prod/mbufo"
 fi
 DEPLOY_DIR="$(dirname "$DEPLOY_EXE")"
 DEPLOY_NAME="mbufo-v${DEPLOY_VER}-${DEPLOY_SHORT}"
@@ -133,7 +133,7 @@ fi
 
 HEALTH_PORT=$(python3 - <<'PY' 2>/dev/null || echo 8741
 import json, os
-cfg = os.environ.get("MBUFO_CONFIG_FILE", "/home/dardeaw/.config/mbufo/server_config.json")
+cfg = os.environ.get("MBUFO_CONFIG_FILE", os.path.expanduser("~/.config/mbufo/server_config.json"))
 try:
     with open(cfg, "r", encoding="utf-8") as f:
         p = int(json.load(f).get("port", 8741))

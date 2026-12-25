@@ -106,11 +106,11 @@ def main():
     ap.add_argument("--export", type=str,
                     default="/mnt/nvme-data/mbufo-models/npu-kernels/quant_gemm/fused_layer")
     ap.add_argument("--rm-cache", action="store_true", default=True,
-                    help="rm /home/dardeaw/build/aie2p before compile (IRON cache pollution guard)")
+                    help="rm ~/build/aie2p before compile (IRON cache pollution guard)")
     args = ap.parse_args()
 
     if args.rm_cache:
-        shutil.rmtree("/home/dardeaw/build/aie2p", ignore_errors=True)
+        shutil.rmtree(__import__("os").path.expanduser("~/build/aie2p"), ignore_errors=True)
 
     p = GEOMS[args.geometry]
     stem = f"qwen35_{args.geometry}_hybrid"

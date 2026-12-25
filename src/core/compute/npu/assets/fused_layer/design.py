@@ -134,8 +134,8 @@ RTP_ADDRESSES = {
 
 def qwen3_layer_kernels(g: Qwen3DecodeGeometry) -> dict[str, ExternalFunction]:
     kdir = pathlib.Path(__file__).resolve().parent / "kernels"
-    site_kdir = pathlib.Path("/home/dardeaw/venv-npu/lib/python3.12/site-packages/aie_kernels")
-    rt_aie2p = "/home/dardeaw/venv-npu/lib/python3.12/site-packages/fastflow_sdk_compiler/aie_runtime_lib/AIE2P"
+    site_kdir = pathlib.Path.home().joinpath("venv-npu/lib/python3.12/site-packages/aie_kernels")
+    rt_aie2p = __import__("os").path.expanduser("~/venv-npu/lib/python3.12/site-packages/fastflow_sdk_compiler/aie_runtime_lib/AIE2P")
     inc = [str(kdir), str(site_kdir), str(site_kdir / "common"), str(site_kdir / "activation"), rt_aie2p] + list(_include_dirs())
     base_flags = g.flags() + list(_portable_flags())
 

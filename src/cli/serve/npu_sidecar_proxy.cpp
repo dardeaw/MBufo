@@ -636,8 +636,7 @@ std::string ResolveFlmBinary() {
       if (::access(cand.c_str(), X_OK) == 0) return cand;
     }
   }
-  for (const char* fixed : {"/home/dardeaw/venv-npu/bin/flm",
-                            "/usr/local/bin/flm", "/opt/bin/flm"}) {
+  for (const char* fixed : {"/usr/local/bin/flm", "/opt/bin/flm"}) {
     if (::access(fixed, X_OK) == 0) return fixed;
   }
   return "flm";  // last resort: let execvp report the error into the log
@@ -701,9 +700,6 @@ std::string ResolveRepoDir() {
     return e;
   }
   std::error_code ec;
-  if (std::filesystem::exists("/home/dardeaw/git/gufo-final2", ec)) {
-    return "/home/dardeaw/git/gufo-final2";
-  }
   return std::filesystem::current_path(ec).string();
 }
 

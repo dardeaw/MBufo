@@ -1,10 +1,11 @@
-#include "src/core/compute/npu/npu_device.hpp"
-#include "src/core/compute/npu/npu_device_hrx.hpp"
-
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
+
+#include "src/core/compute/npu/npu_device.hpp"
+#include "src/core/compute/npu/npu_device_hrx.hpp"
 
 int main() {
   using namespace mbufo::core::npu;
@@ -20,7 +21,8 @@ int main() {
   assert(sess->device_info() == "amdxdna");
 
   const std::string xclbin_path =
-      "/home/dardeaw/venv-npu/lib/python3.12/site-packages/"
+      std::string(std::getenv("HOME") ? std::getenv("HOME") : "") +
+      "/venv-npu/lib/python3.12/site-packages/"
       "fastflow_sdk_fastflowlm/share/flm/xclbins/Embedding-Gemma-300M-NPU2/"
       "mm.xclbin";
   if (std::filesystem::exists(xclbin_path)) {

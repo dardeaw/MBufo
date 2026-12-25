@@ -104,10 +104,8 @@ std::string HomeDir() {
 #if defined(_WIN32)
   if (const char* h = std::getenv("USERPROFILE"); h != nullptr && *h != '\0')
     return h;
-  return "C:/Users/dardeaw";
-#else
-  return "/home/dardeaw";
 #endif
+  return ".";
 }
 
 std::string VisionRoot() {
@@ -2332,6 +2330,10 @@ bool RunVlmInference(LoadedInstance& inst, core::FairMutex& mu,
 
   static const bool prof_on = std::getenv("MBUFO_VISION_PROF") != nullptr;
   if (prof_on) {
+    std::fprintf(stderr, "[vision-prof] prompt laps:");
+    for (int k = 0; k < 12; ++k)
+      std::fprintf(stderr, " %.0f", core::npu::qwen3_detail::g_prof2[1][k]);
+    std::fprintf(stderr, "\n");
     std::memset(core::npu::qwen3_detail::g_prof2, 0,
                 sizeof(core::npu::qwen3_detail::g_prof2));
     std::memset(core::npu::qwen3_detail::g_prof, 0,

@@ -3,7 +3,7 @@
 // encoder through ExternalAudioEncoderFactory) with the same text decoder.
 //
 //   QWEN3_ASR_MODEL_ROOT (default /mnt/nvme-data/mbufo-models/qwen3-asr-1.7b)
-//   QWEN3_ASR_TEST_WAV   (default /home/dardeaw/asr_test_en.wav; any speech wav,
+//   QWEN3_ASR_TEST_WAV   (default artifacts/asr_test_en.wav; any speech wav,
 //                         e.g. `flite -t "text" -o x.wav`)
 // Skips (77) when the model or the WAV is missing.
 #include <chrono>
@@ -42,7 +42,7 @@ int main() {
   const std::string root =
       mr != nullptr ? mr : "/mnt/nvme-data/mbufo-models/qwen3-asr-1.7b";
   const char* wp = std::getenv("QWEN3_ASR_TEST_WAV");
-  const std::string wav_path = wp != nullptr ? wp : "/home/dardeaw/asr_test_en.wav";
+  const std::string wav_path = wp != nullptr ? wp : "artifacts/asr_test_en.wav";
   if (!std::filesystem::is_regular_file(root + "/config.json") ||
       !std::filesystem::is_regular_file(wav_path)) {
     std::cerr << "SKIP: model or WAV unavailable\n";

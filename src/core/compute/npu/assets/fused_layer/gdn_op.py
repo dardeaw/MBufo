@@ -76,7 +76,7 @@ def main():
     ap.add_argument("--rm-cache", action="store_true", default=True)
     args = ap.parse_args()
     if args.rm_cache:
-        shutil.rmtree("/home/dardeaw/build/aie2p", ignore_errors=True)
+        shutil.rmtree(__import__("os").path.expanduser("~/build/aie2p"), ignore_errors=True)
     p = GEOMS[args.geometry]
     stem = f"qwen35_{args.geometry}_gdn_p{args.phase}"
     aie_utils.set_current_device(NPU2())

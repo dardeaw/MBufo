@@ -3047,11 +3047,9 @@ __device__ __forceinline__ int2 FastTable16(std::uint32_t q4) {
 // At 4096 tokens the kernels are bound by WMMA and activation gathers, not by
 // the weight stream. At 2048 the gap to ~200 GB/s is at most ~20% of a ~35%
 // share, i.e. 3-4% of pp2048, inside the 2-5% run-to-run noise. The obvious
-// levers are already recorded as rejected in
-// docs/models/qwen3.8-flash-next/EXPERIMENTS.md ("Routed GEMM bounding",
-// "Prefill tiling and bandwidth limits"): register double buffers, per-expert
+// levers were tried and rejected: register double buffers, per-expert
 // tile dispatch order, non-temporal loads, LDS fragment prefetch, 128-token
-// down tiles. Read those before trying another.
+// down tiles.
 template<WeightType kType, int BM, int BN, int BK, bool kPair = false>
 __launch_bounds__(256) __global__
     void RoutedF16GEMMKernel(const void* __restrict__ w,

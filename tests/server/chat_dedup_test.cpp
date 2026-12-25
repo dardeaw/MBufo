@@ -2,7 +2,7 @@
 // Locks the current collapse semantics: period-1 (same unit back to back)
 // and period-2 (A B alternating) runs are collapsed with a note; system /
 // developer units and units carrying images are never collapsed. Changing
-// these expectations is a baseline change (see docs/baselines/).
+// these expectations is a baseline change.
 
 #include <cstdlib>
 #include <iostream>

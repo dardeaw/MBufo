@@ -1,6 +1,6 @@
 """Stage 62 probe: generates e38_nb{1,2,8,16}.py (e34 with NB blocks per dispatch; NB 8/16 fail on the 16-BD shim limit)."""
 import re,sys
-d="/home/dardeaw/git/gufo/src/core/compute/npu/assets/"
+d=__import__("os").path.expanduser("~/git/gufo/src/core/compute/npu/assets/")
 src=open(d+"e34_gemv4_q8.py").read()
 for nb in (1,2,8,16):
     s=src

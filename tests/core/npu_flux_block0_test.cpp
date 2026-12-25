@@ -44,7 +44,7 @@ int main() {
   using mbufo::core::npu::dit::FluxDitNpu;
   const std::string dir =
       "/mnt/nvme-data/mbufo-models/flux2-klein-4b/transformer";
-  const std::string pre = "/home/dardeaw/q_ab/b0_";
+  const std::string pre = "artifacts/npu-refs/b0_";
   constexpr std::size_t Si = 64, St = 22, D = 3072;
   mbufo::core::npu::NpuQuantGemmEngine engine;
   std::string err;
@@ -67,10 +67,10 @@ int main() {
               Cosine(txt, txt_ref));
   std::fflush(stdout);
   {
-    std::ofstream oi("/home/dardeaw/q_ab/b0_img_npu.f32", std::ios::binary);
+    std::ofstream oi("artifacts/npu-refs/b0_img_npu.f32", std::ios::binary);
     oi.write(reinterpret_cast<const char*>(img.data()),
              static_cast<std::streamsize>(img.size() * sizeof(float)));
-    std::ofstream ot("/home/dardeaw/q_ab/b0_txt_npu.f32", std::ios::binary);
+    std::ofstream ot("artifacts/npu-refs/b0_txt_npu.f32", std::ios::binary);
     ot.write(reinterpret_cast<const char*>(txt.data()),
              static_cast<std::streamsize>(txt.size() * sizeof(float)));
   }

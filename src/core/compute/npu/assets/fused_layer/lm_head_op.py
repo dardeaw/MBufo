@@ -36,7 +36,7 @@ class Qwen3LMHead(MLIROperator):
 
     def _kernel(self):
         kdir = pathlib.Path(__file__).resolve().parent / "kernels"
-        site_kdir = pathlib.Path("/home/dardeaw/venv-npu/lib/python3.12/site-packages/aie_kernels")
+        site_kdir = pathlib.Path.home().joinpath("venv-npu/lib/python3.12/site-packages/aie_kernels")
         inc = [str(kdir), str(site_kdir), str(site_kdir / "common")] + list(_include_dirs())
         flags = [
             f"-DQ4NX_M_TILE={M_TILE}",

@@ -132,7 +132,7 @@ class Qwen3GdnRecPp(MLIROperator):
         ]
 
 if __name__ == "__main__":
-    shutil.rmtree("/home/dardeaw/build/aie2p", ignore_errors=True)
+    shutil.rmtree(__import__("os").path.expanduser("~/build/aie2p"), ignore_errors=True)
     aie_utils.set_current_device(NPU2())
     op = Qwen3GdnRecPp()
     op.compile()

@@ -19,7 +19,7 @@ def _pi(self):
 MHA.__post_init__ = _pi
 MHAx = MHA
 H, S, d, pipes = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[4]) if len(sys.argv) > 4 else 64, int(sys.argv[3])
-ctx = AIEContext(build_dir=__import__("pathlib").Path("/home/dardeaw/mha_build"))
+ctx = AIEContext(build_dir=__import__("pathlib").Path.home().joinpath("mha_build"))
 op = MHAx(num_heads=H, seq_len=S, d=d, num_KV_heads=0, num_of_pipelines=pipes, context=ctx)
 op.compile()
 fn = op.get_callable()

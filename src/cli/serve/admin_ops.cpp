@@ -215,8 +215,11 @@ fs::path ResolveRepoDir() {
       e != nullptr && *e != '\0') {
     return fs::path(e);
   }
-  if (fs::exists("/home/dardeaw/git/gufo")) {
-    return fs::path("/home/dardeaw/git/gufo");
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && *home != '\0') {
+    const fs::path p = fs::path(home) / "git" / "gufo";
+    if (fs::exists(p))
+      return p;
   }
   return fs::current_path();
 }
@@ -1559,7 +1562,6 @@ std::string ReadMcpSchemaJsonText(const fs::path& cfg_path) {
   candidates.push_back(fs::current_path() / "../mbufo-mcp/params.schema.json");
   candidates.push_back(fs::current_path() / "params.schema.json");
   candidates.push_back(ResolveCacheRoot() / "params.schema.json");
-  candidates.emplace_back("/home/dardeaw/DSHProject/mbufo-mcp/params.schema.json");
 
   for (const auto& cand : candidates) {
     if (cand.empty())

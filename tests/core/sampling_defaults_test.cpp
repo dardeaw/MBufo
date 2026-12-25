@@ -1,6 +1,6 @@
 // Golden test for frozen sampling defaults (baseline change guard).
-// Any edit to these expected values is a baseline change: it requires a
-// new docs/baselines/<tag> and a re-run of the affected matrix rows.
+// Any edit to these expected values is a baseline change: it requires
+// a re-run of the affected matrix rows.
 // CPU-only: ResolveTextSampling is a pure function, no model needed.
 
 #include <cmath>
