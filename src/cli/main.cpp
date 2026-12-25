@@ -16,6 +16,16 @@
 #include "src/cli/transcribe/transcribe.hpp"
 #include "src/cli/video/video.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #ifndef MBUFO_RELEASE_VERSION
 #define MBUFO_RELEASE_VERSION "development"
 #endif
@@ -196,7 +206,22 @@ static void ImportLegacyEnvironment() {
   }
 }
 
+// Windows runs a process without a visible window (the tray's server and the
+// model processes it starts) at reduced clocks. Inference opts out: speech
+// synthesis took twice as long under it.
+static void DisablePowerThrottling() {
+#if defined(_WIN32)
+  PROCESS_POWER_THROTTLING_STATE state{};
+  state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+  state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+  state.StateMask = 0;
+  (void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                              &state, sizeof(state));
+#endif
+}
+
 int main(int argc, char* argv[]) {
+  DisablePowerThrottling();
   ImportLegacyEnvironment();
   const std::span<const char* const> args(argv, static_cast<std::size_t>(argc));
   return run(args);

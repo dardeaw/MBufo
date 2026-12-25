@@ -64,6 +64,8 @@ audio take about 0.6 s whatever the length.
   matches the fp32 CPU decode to 38 dB SNR.
 - Host threads wait 50 us before they sleep: starting a parallel region costs 1.7 us
   instead of 10.3 us, about 540 times per frame.
+- The process opts out of Windows background power throttling. A server started from
+  the tray has no window and ran at half speed (7.8 s instead of 3.3 s).
 - The code predictor's input projection is int8 and sampling orders only the top k.
 
 `qwen3-asr` transcribes nine of nine syntheses (eight seeds and
