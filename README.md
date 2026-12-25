@@ -212,6 +212,7 @@ Keys and values are stored as blocked 8-bit (34 B / 32 elements) or 4-bit (18 B 
 Byte counts are for Flash-Next at 256K context; other architectures differ (e.g. Qwen4-35B-A3B keeps KV in only 10 of 40 layers).
 
 - **Model support**: select a mode with `--kv-quant` (or `kv_cache_quant` per model); unsupported 4-bit modes fall back cleanly to `q8` or `f16`. See [docs/KV-V4.md](docs/KV-V4.md).
+- **Adaptive rotation** (`MBUFO_KV_Q4_ROT=adaptive`, experimental): rotates only outlier-heavy 4-bit key blocks before quantization to reduce precision loss without slowing normal blocks.
 - **NPU** (`MBUFO_NPU_KV_CACHE_FORMAT`): same blocked layouts (default `f32`; opt-in `q8` / `k8v4` / `q4` with rotation). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models; on Krackan `q4_rot` cuts snapshot size 5.36× and load latency 28% with identical output. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
 ### Weight & Attention Compute
 
