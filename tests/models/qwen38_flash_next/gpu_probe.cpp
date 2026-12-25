@@ -3,6 +3,8 @@
 //
 // gpu_probe --model FIRST_SHARD.gguf --prompt TEXT [--reference]
 //           [--batch T] [--context N] [--yarn-factor F] [--dump logits.bin]
+// KV layout: --kv-q8 [--kv-key-4bit] [--kv-value-4bit] or --kv-fp8
+//            (default: F16)
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
@@ -625,6 +627,8 @@ int main(int argc, char** argv) {
   std::string decode_text;
   std::string decode_ids_path;
   bool decode = false;
+  bool kv_key_4bit = false;
+  bool kv_value_4bit = false;
   bool mtp_audit = false;
   bool mixed_audit = false;
   std::optional<q::rocm::KvFormat> kv_format;
@@ -649,6 +653,10 @@ int main(int argc, char** argv) {
       mtp_audit = true;
     } else if (arg == "--mixed-audit") {
       mixed_audit = true;
+    } else if (arg == "--kv-key-4bit") {
+      kv_key_4bit = true;
+    } else if (arg == "--kv-value-4bit") {
+      kv_value_4bit = true;
     } else if (arg == "--kv-q8") {
       kv_format = q::rocm::KvFormat::kQ8;
     } else if (arg == "--kv-fp8") {
@@ -758,6 +766,10 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "--depth and --sampled-head require --cost-audit\n");
     return 2;
   }
+  if ((kv_key_4bit || kv_value_4bit) && kv_format != q::rocm::KvFormat::kQ8) {
+    std::fprintf(stderr, "4-bit keys and values require --kv-q8\n");
+    return 2;
+  }
   std::string error;
   auto reader = mbufo::core::GgufReader::OpenFile(model_path, &error);
   if (!reader) {
@@ -841,6 +853,8 @@ int main(int argc, char** argv) {
     options.max_speculative = 8;
   if (kv_format)
     options.kv_format = *kv_format;
+  options.kv_key_4bit = kv_key_4bit;
+  options.kv_value_4bit = kv_value_4bit;
 
   if (cost_audit) {
     options.max_batch = 2048;
