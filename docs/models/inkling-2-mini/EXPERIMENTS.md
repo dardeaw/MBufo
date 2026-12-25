@@ -24,6 +24,7 @@ were taken. Everything else is recorded here so it is not re-litigated.
 | #1401 vision encoder 2–2.5× (926-line rewrite) | Not taken: full rewrite, way over budget. Fork's `vision.hip` (525 lines) would need the same treatment; revisit only if vision latency becomes the measured bottleneck. |
 | #1415 4,096-token lone prefill passes, #1589 256-token tiles + fused controllers, #1431 MALL/DLC expert reads, #1452 controller coalesce/576 threads | Not taken: each is entangled with upstream's engine/scratch/cache architecture (state layout, cache adapter, scratch arena). Prefill here runs 2,048-token chunks; 3,072 and 4,096 were slower (1,766 and 1,778 against 1,790 tok/s at 12K). |
 | Q8_0 weights dequantized once per pass for the shared F16 GEMM | Not taken: 2,037 / 2,020 tok/s with it, 2,078 / 2,047 without (pp12288, two runs each). |
+| - Loop-layer norms written in place as F16 over their F32 input (saves one buffer) | Rejected: blocks overwrite rows that others still read, so the output changes between runs. With the separate buffer prefill stays within 3% (2,012 / 2,082 / 1,954 to 1,962 / 2,015 / 1,906 tok/s at 2K / 8K / 26K, one run each) and decode at 36 tok/s. |
 
 ## Numerics traps learned from upstream (adopted as rules)
 

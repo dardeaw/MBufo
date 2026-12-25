@@ -206,17 +206,19 @@ MBufo 主張精度與效能之間的平衡需經嚴格量測。推薦基準配�
 
 Key 與 Value 以分塊 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素）儲存，Prefill 與 Split-K 解碼共用同一組讀取器。
 
-| 模式（`--kv-quant`） | 狀態 | 每位置位元組 | 256K 單 Session | 說明 |
-| --- | --- | --- | --- | --- |
-| `f16` | 基準 | 2048 B | 6.44 GB | 無 KV 量化的參考快取。 |
-| `q8` | 品質參考 | 1088 B | 3.42 GB | Blocked 8-bit Key 與 Value。 |
-| `k8v4` | **CLI 預設** | 832 B | 2.62 GB | 8-bit Key、4-bit Value；同容量下 decode KL/argmax 最佳（docs/KV-V4.md）。 |
-| `k4v8` | 選用 | 832 B | 2.62 GB | 4-bit Key、8-bit Value。 |
-| `q4`（K4V4） | 選用 | 576 B | 1.81 GB | Key 與 Value 皆為 4-bit。 |
+| 模式（`--kv-quant`） | 狀態 | 每位置位元組 | 256K 單 Session | 對 `f16` 平均 KL | 首選 token 相同 | 說明 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `f16` | 基準 | 2048 B | 6.44 GB | 0 | 100% | 無 KV 量化的參考快取。 |
+| `q8` | 品質參考 | 1088 B | 3.42 GB | 0.0072 | 95.4% | Blocked 8-bit Key 與 Value。 |
+| `k8v4` | **CLI 預設** | 832 B | 2.62 GB | 0.0180 | 92.1% | 8-bit Key、4-bit Value。 |
+| `k4v8` | 選用 | 832 B | 2.62 GB | 0.0147 | 92.6% | 4-bit Key、8-bit Value。 |
+| `q4`（K4V4） | 選用 | 576 B | 1.81 GB | 0.0223 | 91.8% | Key 與 Value 皆為 4-bit。 |
+
+KL 與首選 token 相同率以 Flash-Next ROCmFP4 量測：沿用 `f16` 那次的 token 逐步解碼，共 961 步（英文文件、C++ 程式碼、中文文件，提示約 4K token）；`f16` 重跑兩次完全相同。KL 越低越好。`k8v4` 與 `k4v8` 容量相同、結果接近，先後會隨文本與統計方式改變。
 
 位元組數為 Flash-Next 在 256K 上下文下的數值；其他架構不同（如 Qwen4-35B-A3B 僅 40 層中的 10 層保留 KV）。
 
-- **`q8`** 為品質參考。4-bit 模式（`k8v4`、`k4v8`、`q4`，以 `--kv-quant` 或逐模型 `kv_cache_quant` 選擇）僅提供 Flash-Next、Qwen4-35B-A3B 與 Qwen 27B；其他 GGUF 模型使用 `q8` 或 `f16`，Laguna/Inkling 僅 `f16`。4-bit 網格為行程全域。詳見 [docs/KV-V4.md](docs/KV-V4.md)。
+- **各模型支援的模式**：Flash-Next、Qwen4-35B-A3B 與 Gemma 4 支援全部模式。Inkling-2-Mini 支援 `f16`、`q8`、`k8v4`；其 Key 不低於 8-bit，所以 `k4v8` 會以 `q8` 執行、`q4` 會以 `k8v4` 執行。Qwen 27B、Muse Glimmer 與其他 GGUF 模型收到 4-bit 設定時以 `q8` 執行。Laguna 與 DeepSeek V4 僅 `f16`。以 `--kv-quant` 或逐模型 `kv_cache_quant` 選擇。詳見 [docs/KV-V4.md](docs/KV-V4.md)。
 - **K4 旋轉**（`MBUFO_KV_Q4_ROT=adaptive|1`，實驗性）：量化前對 4-bit Key 區塊做 Hadamard 旋轉（adaptive：僅峰值／RMS > 3.5）。實測品質影響很小（8 個 greedy 128-token 提示，與 F16 的平均共同前綴：adaptive 197／全旋轉 194／純 K4 200 字元），scalar 路徑 prefill 與純 K4 持平（-3..+3%）；in-place WMMA 反旋轉使 prefill 慢 20–28%。細節見 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)。
 - **NPU**（`MBUFO_NPU_KV_CACHE_FORMAT`）：共用同一 blocked 佈局（預設 `f32`；可選 `q8`／`k8v4`／`q4` 並開啟旋轉）。前綴快照（`.mnps`）在所有 NPU LLM/VLM 皆可壓縮；`.102` Krackan 實測 `q4_rot` 體積縮減 5.36×、載入耗時降 28% 且輸出不變。詳見 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
 
@@ -225,13 +227,14 @@ Key 與 Value 以分塊 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 量化權重（ROCmFP4 / ROCmFP4-FAST、MXFP4、Q4_K、W8A8）走 WMMA 矩陣核心與融合的 MoE / QKV / 投影核心，讓 Prefill 用矩陣硬體而不是純量備援路徑。注意力使用融合的 Split-K 解碼讀取器，並直接讀取 blocked KV 快取做 int8 Prefill。
 ### 效能對比 llama.cpp（gfx1151 實測）
 
-相同權重、貪婪解碼、無投機解碼，約 2K token 預填／解碼，同一台 Strix Halo 節點；MBufo 經 HTTP 服務端（分塊 Q8 KV），llama.cpp 用最佳設定（F16 KV）。正值＝MBufo 較快。
+相同權重、貪婪解碼、無投機解碼，約 2K token 預填／解碼，同一台 Strix Halo 節點；MBufo 經 HTTP 服務端（分塊 Q8 KV），llama.cpp 用最佳設定（F16 KV）。正值＝MBufo 較快。「雙方皆開 DFlash2」的 27B 與 Glimmer 兩列（2026-12-25）則是兩邊都用各自的預設值，不調草稿長度或批次大小；解碼為文章、程式碼、JSON 三題合計，會隨內容好不好猜而變。
 
 | 模型（權重） | Prefill tok/s：MBufo / llama.cpp | 差距 | Decode tok/s：MBufo / llama.cpp | 差距 |
 | --- | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2999 / 1064 | **+182%** | 61.0 / 41.0 | +49% |
 | **Qwen4-35B-A3B** (UD-Q4_K_M) | 3067 / 1088 | **+182%** | 63.5 / 40.6 | +56% |
-| **Muse Glimmer 1.5 30B**（UD-Q4_K_XL，雙方皆開 DFlash2） | 534 / 398 | **+34%** | 34.7 / 29.4 | **+18%** |
+| **Muse Glimmer 1.5 30B**（UD-Q4_K_XL，雙方皆開 DFlash2） | 540 / 392 | **+38%** | 40.4 / 29.5 | **+37%** |
+| **Qwen3.8 27B**（UD-Q4_K_XL，雙方皆開 DFlash2） | 536 / 362 | **+48%** | 34.5 / 29.1 | **+19%** |
 | **Muse Glimmer 1.5 30B**（UD-Q4_K_XL，DFlash2，thinking 開）| 520 / 423 | **+23%** | 148 / 139 | +6% |
 | **Laguna-S-2.1**（Q4_K_M） | 652 / 497 | **+31%** | 26.6 / 26.6 | 0% |
 | **Laguna-XS-2.1**（Q4_K_M） | 1586 / 930 | **+71%** | 60.4 / 61.8 | -2% |

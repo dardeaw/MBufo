@@ -36,6 +36,34 @@ gates, MoE, router ids/weights/logits, post-convs).
    the loop-gate down GEMM needs `2*hidden`. Any prompt over ~128 tokens
    crashed the server (GPU page fault). Fixed by sizing to `2*hidden`.
 
+7. **Loop-layer inputs overwritten during wide prefill** (`engine.cpp`): the
+   norms after the loop gates wrote F16 rows over the F32 rows they were still
+   reading, so K or V in layers 6-8 changed from run to run once a prompt was
+   wide enough. The same greedy prompt could answer differently after a
+   restart, on `f16` too. The norms now write to a separate buffer. The shared
+   block sum had a second race (its result reused the slot of the next sum),
+   fixed at the same time.
+
+## KV cache modes
+
+`f16`, `q8` and `k8v4` were checked on 2026-12-25 with prompts of 138, 255, 480,
+938, 2,082, 4,103, 8,008 and 25,139 tokens, greedy, without speculative
+decoding. Every mode repeats its own output exactly across server restarts
+(three for `f16`, two each for `q8` and `k8v4`).
+
+Looking up one record in a list, eight questions per length:
+
+| Mode | 2K | 8K | 25K | Total |
+| --- | ---: | ---: | ---: | ---: |
+| `f16` | 6/8 | 7/8 | 6/8 | 19/24 |
+| `q8` | 6/8 | 6/8 | 4/8 | 16/24 |
+| `k8v4` | 7/8 | 6/8 | 4/8 | 17/24 |
+
+The quantized modes missed two more questions than `f16` at 25K. With 24
+questions this is an indication, not a measured accuracy loss; use `f16` when
+long lookups matter most. Keys never go below 8-bit: `k4v8` runs as `q8` and
+`q4` as `k8v4`.
+
 ## Known gaps (accepted, documented)
 
 - **L4 single router flip** (50 vs 63, margin 0.002 in selection score):

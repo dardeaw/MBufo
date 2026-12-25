@@ -73,28 +73,28 @@ All models measured 2026-12-22 through the HTTP server with speculative decoding
 
 ### Prefill (tok/s, higher is better)
 
-| Context Size | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M |
-|---:|---:|---:|---:|---:|---:|
-| **2K** | 3000 | 2040 | 550 | 1416 | 1974 |
-| **8K** | 3082 | 1982 | 565 | 1651 | 1759 |
-| **32K** | 2969 | 2012 | 551 | 1620 | 1702 |
-| **64K** | 2870 | 2147 | 512 | 1579 | 1547 |
-| **128K** | 2730 | 2079 | 459 | 1523 | 1288 |
-| **250K** | 2524 | 1957 | 361 | 1461 | 1001 |
+| Context Size | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL | Qwen3.8 27B FP4-FAST |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 3000 | 2040 | 550 | 1416 | 1974 | 564 | 438 |
+| **8K** | 3082 | 1982 | 565 | 1651 | 1759 | 582 | 542 |
+| **32K** | 2969 | 2012 | 551 | 1620 | 1702 | 529 | 530 |
+| **64K** | 2870 | 2147 | 512 | 1579 | 1547 | 476 | 476 |
+| **128K** | 2730 | 2079 | 459 | 1523 | 1288 | 391 | 383 |
+| **250K** | 2524 | 1957 | 361 | 1461 | 1001 | — | — |
 
 ### Decode (tok/s, speculative on)
 
-| Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M |
-|---|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 77.0 | 48.8 | 18.6 | 43.2 | 33.8 |
-| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 68.2 | 53.8 | 33.8 |
-| JSON constraints (temp 0) | 80.5 | 79.1 | 54.6 | 57.4 | 36.6 |
-| Greedy code /128 (temp 0) | 133.0 | 70.9 | 33.3 | 68.2 | 33.2 |
-| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 42.3 | 82.6 | 36.9 |
+| Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL | Qwen3.8 27B FP4-FAST |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Prose generation (temp 0.4) | 77.0 | 48.8 | 18.6 | 43.2 | 33.8 | 21.5 | 20.7 |
+| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 68.2 | 53.8 | 33.8 | 50.6 | 44.8 |
+| JSON constraints (temp 0) | 80.5 | 79.1 | 54.6 | 57.4 | 36.6 | 42.0 | 38.8 |
+| Greedy code /128 (temp 0) | 133.0 | 70.9 | 33.3 | 68.2 | 33.2 | 52.6 | 47.4 |
+| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 42.3 | 82.6 | 36.9 | 54.2 | 49.5 |
 
 Inkling thinking is always on, so its decode rates include reasoning tokens.
-Muse Glimmer decodes with its official sampling (temp 1.0) in every row, not the
-temperature in the first column.
+Muse Glimmer and Qwen3.8 27B (measured 2026-12-25 with DFlash2) decode with their
+official sampling (temp 1.0) in every row, not the temperature in the first column.
 
 ### Recommended Configurations
 
@@ -191,17 +191,19 @@ MBufo delivers measured trade-offs between precision, speed, and memory. The CLI
 
 Keys and values are stored as blocked 8-bit (34 B / 32 elements) or 4-bit (18 B / 32 elements) blocks, shared by the prefill and split-K decode readers.
 
-| Mode (`--kv-quant`) | Status | Bytes/Position | 256K Single Session | Description |
-| --- | --- | --- | --- | --- |
-| `f16` | Baseline | 2048 B | 6.44 GB | Unquantized reference KV cache. |
-| `q8` | Reference quality | 1088 B | 3.42 GB | Blocked 8-bit keys and values. |
-| `k8v4` | **CLI default** | 832 B | 2.62 GB | 8-bit keys, 4-bit values; best decode KL/argmax at this size (docs/KV-V4.md). |
-| `k4v8` | Optional | 832 B | 2.62 GB | 4-bit keys, 8-bit values. |
-| `q4` (K4V4) | Optional | 576 B | 1.81 GB | 4-bit keys and values. |
+| Mode (`--kv-quant`) | Status | Bytes/Position | 256K Single Session | Mean KL vs `f16` | Same top token | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `f16` | Baseline | 2048 B | 6.44 GB | 0 | 100% | Unquantized reference KV cache. |
+| `q8` | Reference quality | 1088 B | 3.42 GB | 0.0072 | 95.4% | Blocked 8-bit keys and values. |
+| `k8v4` | **CLI default** | 832 B | 2.62 GB | 0.0180 | 92.1% | 8-bit keys, 4-bit values. |
+| `k4v8` | Optional | 832 B | 2.62 GB | 0.0147 | 92.6% | 4-bit keys, 8-bit values. |
+| `q4` (K4V4) | Optional | 576 B | 1.81 GB | 0.0223 | 91.8% | 4-bit keys and values. |
+
+KL and top-token agreement are for Flash-Next ROCmFP4 decoding the same tokens as the `f16` run (961 steps over an English document, C++ code and a Chinese document, ~4K-token prompts); two `f16` runs are identical. Lower KL is better. `k8v4` and `k4v8` cost the same memory and are close: the order changes with the text and the statistic.
 
 Byte counts are for Flash-Next at 256K context; other architectures differ (e.g. Qwen4-35B-A3B keeps KV in only 10 of 40 layers).
 
-- **`q8`** is the quality reference. 4-bit modes (`k8v4`, `k4v8`, `q4`, via `--kv-quant` or per-model `kv_cache_quant`) are offered for Flash-Next, Qwen4-35B-A3B and Qwen 27B only; other GGUF models take `q8` or `f16`, and Laguna/Inkling are `f16`-only. The 4-bit grids are process-global. See [docs/KV-V4.md](docs/KV-V4.md).
+- **Which models take which mode**: Flash-Next, Qwen4-35B-A3B and Gemma 4 take every mode. Inkling-2-Mini takes `f16`, `q8` and `k8v4`; its keys never go below 8-bit, so `k4v8` runs as `q8` and `q4` as `k8v4`. Qwen 27B, Muse Glimmer and the other GGUF models run a 4-bit request as `q8`. Laguna and DeepSeek V4 are `f16`-only. Select a mode with `--kv-quant` or per model with `kv_cache_quant`. See [docs/KV-V4.md](docs/KV-V4.md).
 - **K4 rotation** (`MBUFO_KV_Q4_ROT=adaptive|1`, experimental): Hadamard-rotates 4-bit key blocks before quantization (adaptive: peak/RMS > 3.5 only). Measured quality impact is small (8 greedy 128-token prompts: mean common-prefix vs F16 adaptive 197 / full 194 / plain K4 200 chars), and prefill speed matches plain K4 on the scalar route (-3..+3%); the in-place WMMA inverse transform costs 20–28% prefill. Details in [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md).
 - **NPU** (`MBUFO_NPU_KV_CACHE_FORMAT`): same blocked layouts (default `f32`; opt-in `q8` / `k8v4` / `q4` with rotation). Prefix snapshots (`.mnps`) compress on all NPU LLM/VLM models; on .102 Krackan `q4_rot` cuts snapshot size 5.36× and load latency 28% with identical output. See [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md).
 ### Weight & Attention Compute
@@ -209,13 +211,14 @@ Byte counts are for Flash-Next at 256K context; other architectures differ (e.g.
 Quantized weights (ROCmFP4 / ROCmFP4-FAST, MXFP4, Q4_K, W8A8) run through WMMA matrix cores with fused MoE / QKV / projection kernels, so prefill uses matrix hardware instead of scalar fallback. Attention uses a fused split-K decode reader and a direct int8 prefill reader over the blocked KV cache.
 ### Performance vs llama.cpp (gfx1151)
 
-Same weights, greedy decoding, no speculative decoding unless a row says so, ~2K-token prefill/decode on one Strix Halo node; MBufo through its HTTP server (blocked-Q8 KV), llama.cpp at its best config (F16 KV). Positive delta = MBufo faster.
+Same weights, greedy decoding, no speculative decoding unless a row says so, ~2K-token prefill/decode on one Strix Halo node; MBufo through its HTTP server (blocked-Q8 KV), llama.cpp at its best config (F16 KV). Positive delta = MBufo faster. The Qwen3.8 27B and Muse Glimmer rows with DFlash2 on both sides (2026-12-25) run each engine at its own defaults, with no tuning of draft length or batch size; decode is the total over an essay, a code and a JSON request and depends on how predictable the text is.
 
 | Model (weights) | Prefill tok/s: MBufo / llama.cpp | Delta | Decode tok/s: MBufo / llama.cpp | Delta |
 | --- | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2999 / 1064 | **+182%** | 61.0 / 41.0 | +49% |
 | **Qwen4-35B-A3B** (UD-Q4_K_M) | 3067 / 1088 | **+182%** | 63.5 / 40.6 | +56% |
-| **Muse Glimmer 1.5 30B** (UD-Q4_K_XL, DFlash2 on both) | 534 / 398 | **+34%** | 34.7 / 29.4 | **+18%** |
+| **Muse Glimmer 1.5 30B** (UD-Q4_K_XL, DFlash2 on both) | 540 / 392 | **+38%** | 40.4 / 29.5 | **+37%** |
+| **Qwen3.8 27B** (UD-Q4_K_XL, DFlash2 on both) | 536 / 362 | **+48%** | 34.5 / 29.1 | **+19%** |
 | **Laguna-S-2.1** (Q4_K_M) | 652 / 497 | **+31%** | 26.6 / 26.6 | 0% |
 | **Laguna-XS-2.1** (Q4_K_M) | 1586 / 930 | **+71%** | 60.4 / 61.8 | -2% |
 | **DeepSeek V4 Flash** (IQ2_XXS mix) | 432 / 63 | **+586%** | 15.8 / 14.2 | +12% |

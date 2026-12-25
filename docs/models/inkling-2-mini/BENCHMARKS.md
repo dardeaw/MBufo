@@ -57,6 +57,21 @@ generated tokens, against `e1b27a0d`:
 
 Both builds returned the number hidden in the text at every length.
 
+## KV cache modes
+
+Measured 2026-12-25 without speculative decoding, greedy, word-list prompts.
+Speeds are the medians of three requests:
+
+| Mode | Prefill 2K / 8K / 26K | Decode |
+| --- | ---: | ---: |
+| `f16` | 1,962 / 2,015 / 1,906 tok/s | 36 tok/s |
+| `q8` | 1,912 / 1,962 / 1,833 tok/s | 36 tok/s |
+| `k8v4` | 1,906 / 1,939 / 1,834 tok/s | 36 tok/s |
+
+The `q8` and `k8v4` rows, and the 2K to 250K table above, predate the
+loop-layer prefill fix described in [Quality](QUALITY.md). On `f16` speed before
+and after the fix is within 3% (2,012 / 2,082 / 1,954 before it, one run each).
+
 ## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
 Server-side `completion_tokens_per_second` (includes reasoning tokens),

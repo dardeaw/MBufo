@@ -305,3 +305,17 @@ peaks at 39.14 GiB in both rows.
 <!-- /bench -->
 
 ![Memory occupation](artifacts/charts/memory-q8.svg)
+
+## Both engines at their defaults (2026-12-25)
+
+UD-Q4_K_XL, DFlash2 on both sides, greedy, 384 generated tokens, one session. MBufo:
+blocked-Q8 KV and its default draft length. llama.cpp `4066b9d40` (HIP): F16 KV,
+default batch size and draft length. Nothing was tuned.
+
+| | MBufo | llama.cpp | Delta |
+| --- | ---: | ---: | ---: |
+| Prefill, ~2K tokens | 536 tok/s | 362 tok/s | +48% |
+| Decode, three requests together | 34.5 tok/s | 29.1 tok/s | +19% |
+
+The requests are an essay, a Python class and a JSON array, each after about 2K
+tokens of background text.

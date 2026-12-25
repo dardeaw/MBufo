@@ -73,25 +73,27 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 
 ### Prefill 吞吐量（tok/s，越高越好）
 
-| Token 规模 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 533 | 534 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 |
-| **8K** | 551 | 515 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 |
-| **32K** | 525 | 512 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 |
-| **64K** | 467 | 479 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 |
-| **128K** | 382 | 392 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 |
-| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 |
+| Token 规模 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 564 | 438 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 | 550 | 1974 |
+| **8K** | 582 | 542 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 | 565 | 1759 |
+| **32K** | 529 | 530 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 | 551 | 1702 |
+| **64K** | 476 | 476 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 | 512 | 1547 |
+| **128K** | 391 | 383 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 | 459 | 1288 |
+| **250K** | — | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 | 361 | 1001 |
 
 
 ### Decode 速度（tok/s，开启投机解码）
 
-| 测试场景 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 散文生成 (temp 0.4) | 24.6 | 22.5 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* |
-| 斐波那契生成 (temp 0.4) | 41.5 | 41.9 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* |
-| JSON 结构生成 (temp 0) | 43.8 | 44.3 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 |
-| 代码贪婪生成 /128 (temp 0) | 44.2 | 37.9 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 |
-| 重复文本生成 /256 (temp 0) | 55.7 | 52.5 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 |
+| 测试场景 | 27B Q4_K_XL | 27B FP4-FAST | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 散文生成 (temp 0.4) | 21.5 | 20.7 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* | 18.6 | 33.8 |
+| 斐波那契生成 (temp 0.4) | 50.6 | 44.8 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* | 68.2 | 33.8 |
+| JSON 结构生成 (temp 0) | 42.0 | 38.8 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 | 54.6 | 36.6 |
+| 代码贪婪生成 /128 (temp 0) | 52.6 | 47.4 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 | 33.3 | 33.2 |
+| 重复文本生成 /256 (temp 0) | 54.2 | 49.5 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 | 42.3 | 36.9 |
+
+两个 27B 与 Muse Glimmer 1.5 于 2026-12-25 重新测量（`v2fast_bench.py`、F16 KV、单会话、DFlash2，每项一次；27B FP4-FAST 的 2K 与 Glimmer 的 2K、32K 为多次中位数），解码一律用模型官方默认采样（temp 1.0），不是表中左栏标的温度；Glimmer 64K 以上沿用 2026-12-24 的数字。Inkling-2-Mini 于 2026-12-24 在提交 `8991ae11` 测量，temp 0.4 时草稿未启用；思考模式固定开启，解码速度包含思考 token。
 
 Mistral 5 Nano（MXFP4_MOE、MTP 开启、`-c 262144`，2026-12-22 空闲机重新测量）：预填充在 2K–246K 平坦约 2.0K tok/s；解码以 `v2fast_bench.py --phase decode`（256 token）测量。*散文／斐波那契在 temp 0.4 为常规速度（37.0 tok/s，草稿于 temp 0 以上未启用）；temp 0 三行加 MTP 约翻倍（常规解码：38 tok/s）。
 
@@ -203,17 +205,19 @@ MBufo 主张精度与性能之间的平衡需经严格量测。推荐基准配�
 
 Key 与 Value 以分块 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素）存储，Prefill 与 Split-K 解码共用同一组读取器。
 
-| 模式（`--kv-quant`） | 状态 | 每位置字节 | 256K 单 Session | 说明 |
-| --- | --- | --- | --- | --- |
-| `f16` | 基准 | 2048 B | 6.44 GB | 无 KV 量化的参考缓存。 |
-| `q8` | 品质参考 | 1088 B | 3.42 GB | Blocked 8-bit Key 与 Value。 |
-| `k8v4` | **CLI 默认** | 832 B | 2.62 GB | 8-bit Key、4-bit Value；同容量下 decode KL/argmax 最佳（docs/KV-V4.md）。 |
-| `k4v8` | 选用 | 832 B | 2.62 GB | 4-bit Key、8-bit Value。 |
-| `q4`（K4V4） | 选用 | 576 B | 1.81 GB | Key 与 Value 皆为 4-bit。 |
+| 模式（`--kv-quant`） | 状态 | 每位置字节 | 256K 单 Session | 对 `f16` 平均 KL | 首选 token 相同 | 说明 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `f16` | 基准 | 2048 B | 6.44 GB | 0 | 100% | 无 KV 量化的参考缓存。 |
+| `q8` | 品质参考 | 1088 B | 3.42 GB | 0.0072 | 95.4% | Blocked 8-bit Key 与 Value。 |
+| `k8v4` | **CLI 默认** | 832 B | 2.62 GB | 0.0180 | 92.1% | 8-bit Key、4-bit Value。 |
+| `k4v8` | 选用 | 832 B | 2.62 GB | 0.0147 | 92.6% | 4-bit Key、8-bit Value。 |
+| `q4`（K4V4） | 选用 | 576 B | 1.81 GB | 0.0223 | 91.8% | Key 与 Value 皆为 4-bit。 |
+
+KL 与首选 token 相同率以 Flash-Next ROCmFP4 测量：沿用 `f16` 那次的 token 逐步解码，共 961 步（英文文档、C++ 代码、中文文档，提示约 4K token）；`f16` 重跑两次完全相同。KL 越低越好。`k8v4` 与 `k4v8` 容量相同、结果接近，先后会随文本与统计方式改变。
 
 字节数为 Flash-Next 在 256K 上下文下的数值；其他架构不同（如 Qwen4-35B-A3B 仅 40 层中的 10 层保留 KV）。
 
-- **`q8`** 为品质参考。4-bit 模式（`k8v4`、`k4v8`、`q4`，以 `--kv-quant` 或逐模型 `kv_cache_quant` 选择）仅提供 Flash-Next、Qwen4-35B-A3B 与 Qwen 27B；其他 GGUF 模型使用 `q8` 或 `f16`，Laguna/Inkling 仅 `f16`。4-bit 网格为进程全局。详见 [docs/KV-V4.md](docs/KV-V4.md)。
+- **各模型支持的模式**：Flash-Next、Qwen4-35B-A3B 与 Gemma 4 支持全部模式。Inkling-2-Mini 支持 `f16`、`q8`、`k8v4`；其 Key 不低于 8-bit，所以 `k4v8` 会以 `q8` 运行、`q4` 会以 `k8v4` 运行。Qwen 27B、Muse Glimmer 与其他 GGUF 模型收到 4-bit 设置时以 `q8` 运行。Laguna 与 DeepSeek V4 仅 `f16`。以 `--kv-quant` 或逐模型 `kv_cache_quant` 选择。详见 [docs/KV-V4.md](docs/KV-V4.md)。
 - **K4 旋转**（`MBUFO_KV_Q4_ROT=adaptive|1`，实验性）：量化前对 4-bit Key 块做 Hadamard 旋转（adaptive：仅峰值／RMS > 3.5）。实测品质影响很小（8 个 greedy 128-token 提示，与 F16 的平均共同前缀：adaptive 197／全旋转 194／纯 K4 200 字符），scalar 路径 prefill 与纯 K4 持平（-3..+3%）；in-place WMMA 反旋转使 prefill 慢 20–28%。细节见 [EXPERIMENTS.md](docs/models/qwen4-35b-a3b/EXPERIMENTS.md)。
 - **NPU**（`MBUFO_NPU_KV_CACHE_FORMAT`）：共用同一 blocked 布局（默认 `f32`；可选 `q8`／`k8v4`／`q4` 并开启旋转）。前缀快照（`.mnps`）在所有 NPU LLM/VLM 皆可压缩；`.102` Krackan 实测 `q4_rot` 体积缩减 5.36×、加载耗时降 28% 且输出不变。详见 [docs/NEW_NPU_ENGINE_GUIDE.md](docs/NEW_NPU_ENGINE_GUIDE.md)。
 
@@ -222,13 +226,14 @@ Key 与 Value 以分块 8-bit（34 B／32 元素）或 4-bit（18 B／32 元素�
 量化权重（ROCmFP4 / ROCmFP4-FAST、MXFP4、Q4_K、W8A8）走 WMMA 矩阵核心与融合的 MoE / QKV / 投影内核，让 Prefill 用矩阵硬件而不是标量备用路径。注意力使用融合的 Split-K 解码读取器，并直接读取 blocked KV 缓存做 int8 Prefill。
 ### 性能对比 llama.cpp（gfx1151 实测）
 
-相同权重、贪婪解码、无投机解码，约 2K token 预填充／解码，同一台 Strix Halo 节点；MBufo 经 HTTP 服务端（分块 Q8 KV），llama.cpp 用最佳配置（F16 KV）。正值＝MBufo 较快。
+相同权重、贪婪解码、无投机解码，约 2K token 预填充／解码，同一台 Strix Halo 节点；MBufo 经 HTTP 服务端（分块 Q8 KV），llama.cpp 用最佳配置（F16 KV）。正值＝MBufo 较快。“双方皆开 DFlash2”的 27B 与 Glimmer 两行（2026-12-25）则是两边都用各自的默认值，不调草稿长度或批次大小；解码为文章、代码、JSON 三题合计，会随内容好不好猜而变。
 
 | 模型（权重） | Prefill tok/s：MBufo / llama.cpp | 差距 | Decode tok/s：MBufo / llama.cpp | 差距 |
 | --- | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** (UD-Q4_K_XL) | 2999 / 1064 | **+182%** | 61.0 / 41.0 | +49% |
 | **Qwen4-35B-A3B** (UD-Q4_K_M) | 3067 / 1088 | **+182%** | 63.5 / 40.6 | +56% |
-| **Muse Glimmer 1.5 30B**（UD-Q4_K_XL，双方皆开 DFlash2） | 534 / 398 | **+34%** | 34.7 / 29.4 | **+18%** |
+| **Muse Glimmer 1.5 30B**（UD-Q4_K_XL，双方皆开 DFlash2） | 540 / 392 | **+38%** | 40.4 / 29.5 | **+37%** |
+| **Qwen3.8 27B**（UD-Q4_K_XL，双方皆开 DFlash2） | 536 / 362 | **+48%** | 34.5 / 29.1 | **+19%** |
 | **Muse Glimmer 1.5 30B**（UD-Q4_K_XL，DFlash2，thinking 開）| 520 / 423 | **+23%** | 148 / 139 | +6% |
 | **Laguna-S-2.1**（Q4_K_M） | 652 / 497 | **+31%** | 26.6 / 26.6 | 0% |
 | **Laguna-XS-2.1**（Q4_K_M） | 1586 / 930 | **+71%** | 60.4 / 61.8 | -2% |

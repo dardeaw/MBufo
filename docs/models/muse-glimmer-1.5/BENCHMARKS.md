@@ -77,3 +77,23 @@ Not re-run in this pass. Previously (2026-12-21):
 passed plain (ladder 9/9 at 0 / 2048 / 8192 tokens) and with DFlash2
 (6/6 at 0 / 2048). The numeric suite does not apply (Glimmer is not the
 Qwen executor).
+
+## Both engines at their defaults (2026-12-25)
+
+UD-Q4_K_XL, DFlash2 on both sides, greedy, 384 generated tokens, one session. MBufo:
+blocked-Q8 KV and its default draft length. llama.cpp `4066b9d40` (HIP): F16 KV,
+default batch size and draft length. Nothing was tuned.
+
+| | MBufo | llama.cpp | Delta |
+| --- | ---: | ---: | ---: |
+| Prefill, ~2K tokens | 540 tok/s | 392 tok/s | +38% |
+| Decode, essay | 25.6 tok/s | 26.6 tok/s | -4% |
+| Decode, Python class | 39.5 tok/s | 28.0 tok/s | +41% |
+| Decode, JSON array | 102.4 tok/s | 35.4 tok/s | +189% |
+| Decode, three requests together | 40.4 tok/s | 29.5 tok/s | +37% |
+
+Prefill uses prompts with about 2K tokens of background text. Decode uses the
+same requests without that text: with it, llama.cpp copied the text into its
+thinking, which is unusually easy to draft, and the engines were no longer
+generating comparable output. Outputs still differ between the engines, so read
+the decode rows as typical speed, not as an identical-token comparison.

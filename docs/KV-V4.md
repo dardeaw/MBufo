@@ -1,7 +1,7 @@
-# 4-bit value cache (`MBUFO_KV_V4`)
+# 4-bit KV cache (`--kv-quant k8v4`, `k4v8`, `q4`)
 
-Status: **usable, opt-in.** Not the default. Values are stored on a signed
-4-bit grid while keys stay 8-bit.
+`k8v4` (8-bit keys, 4-bit values) is the CLI default. `q8` is the
+reference-quality setting.
 
 ## Why split the two
 
@@ -16,7 +16,9 @@ the value route the one place where precision can be spent.
 | | key block | value block | K + V per position |
 | --- | --- | --- | --- |
 | `q8` | 34 B | 34 B | 1088 B |
-| `q8` + `MBUFO_KV_V4=1` | 34 B | **18 B** | **832 B** (−23.5%) |
+| `k8v4` | 34 B | **18 B** | **832 B** (−23.5%) |
+| `k4v8` | **18 B** | 34 B | **832 B** (−23.5%) |
+| `q4` | **18 B** | **18 B** | **576 B** (−47.1%) |
 
 The value block is 16 bytes of packed nibbles plus the same `f16` block scale,
 which moves from offset 32 to offset 16. Element `2b` is the low nibble and
@@ -27,28 +29,23 @@ unchanged.
 At 262144 context over the 12 full-attention layers that is 3.42 GB → 2.62 GB
 of KV per session, about 800 MB saved per session.
 
-## Enabling it
+## Selecting a mode
 
-The engine reads the variable at session construction, so it must be in the
-service environment, not the shell that talks to the API.
-
-```bash
-sudo install -D -m644 /dev/stdin /etc/systemd/system/mbufo.service.d/kv-v4.conf <<'EOF'
-[Service]
-Environment=MBUFO_KV_V4=1
-EOF
-sudo systemctl daemon-reload
-sudo systemctl restart mbufo
-```
-
-Verify it reached the process, not just the unit:
+Pass `--kv-quant` to the server, or set `kv_cache_quant` for one model:
 
 ```bash
-PID=$(systemctl show -p MainPID --value mbufo)
-tr '\0' '\n' < /proc/$PID/environ | grep MBUFO_KV_V4
+mbufo serve llm --model <model.gguf> --kv-quant k8v4
 ```
 
-It only takes effect with `--kv-quant q8`. `f16` has no blocked layout to pack, so it ignores the flag.
+| Model | Modes |
+| --- | --- |
+| Flash-Next, Qwen4-35B-A3B, Gemma 4 | all |
+| Inkling-2-Mini | `f16`, `q8`, `k8v4`; `k4v8` runs as `q8` and `q4` as `k8v4`, because its keys stay at 8-bit or above |
+| Qwen 27B, Muse Glimmer, other GGUF models | `f16`, `q8`; a 4-bit mode runs as `q8` |
+| Laguna, DeepSeek V4 | `f16` |
+
+Flash-Next and Qwen4-35B-A3B fix their layout when the model loads, so loading
+another model with a different mode does not change it.
 
 ## Values are never rotated
 
@@ -60,89 +57,51 @@ nonsensical. Values are now stored without rotation and both answer normally.
 
 ## What was measured
 
-Against plain `q8`, same binary, same 33-token prompt:
+Qwen3.8-Flash-Next ROCmFP4. Three texts (an English document, C++ code and a
+Chinese document), a prompt of about 4K tokens each, then every mode decodes the
+same tokens as the `f16` run: 961 steps in total. Two `f16` runs are identical.
 
-| implementation | mean KL | max KL | argmax agreement |
+| mode | mean KL vs `f16` | median | p99 | max | same top token | KV bytes/pos |
+| --- | --- | --- | --- | --- | --- | --- |
+| `q8` | 0.0072 | 0.0023 | 0.059 | 0.184 | 95.4% | 1088 |
+| `k8v4` | 0.0180 | 0.0065 | 0.130 | 0.768 | 92.1% | 832 |
+| `k4v8` | 0.0147 | 0.0050 | 0.138 | 0.274 | 92.6% | 832 |
+| `q4` | 0.0223 | 0.0076 | 0.179 | 0.483 | 91.8% | 576 |
+
+Mean KL per text:
+
+| mode | English | C++ | Chinese |
 | --- | --- | --- | --- |
-| 4-bit values, unpacked (study hook) | 0.02742 | 0.0755 | 32/33 |
-| 4-bit values, 18-byte packing | 0.02742 | 0.0755 | 32/33 |
+| `q8` | 0.0150 | 0.0030 | 0.0063 |
+| `k8v4` | 0.0318 | 0.0098 | 0.0172 |
+| `k4v8` | 0.0306 | 0.0057 | 0.0133 |
+| `q4` | 0.0409 | 0.0115 | 0.0209 |
 
-The two rows are the check that matters: packing must be *exact*, not close. A
-nibble-order, sign-extension or scale-offset mistake would separate them.
-
-Against the `f16` reference, `q8` alone sits at mean KL 0.0212 with 32/33
-argmax agreement, so this mode buys 23.5% of the KV cache for roughly a third
-more distribution drift. Greeting-style behaviour batteries (8 seeds) did not
-separate the two configurations; that is a weak instrument, so treat real
-long-running sessions as the remaining test.
-
-## Turning it off
-
-```bash
-sudo rm /etc/systemd/system/mbufo.service.d/kv-v4.conf
-sudo systemctl daemon-reload
-sudo systemctl restart mbufo
-```
+`k8v4` and `k4v8` use the same memory and are close; `k4v8` has the lower mean
+here. KL measures drift from `f16`, not task accuracy. Do not judge a mode from
+a short prefill probe: a 33-token prompt could not separate `q4` from `k8v4`.
 
 ## Reproducing the numbers
 
 ```bash
 PROBE=build/gpu-test/tests/models/qwen38_flash_next/qwen38_flash_next_gpu_probe
-MODEL=/path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
-PROBE_ARGS="--model $MODEL --kv-q8 --prompt-file prompt.txt"
+ARGS="--model <flash-next.gguf> --prompt-file prompt.txt"
 
-$PROBE       $PROBE_ARGS --dump q8.bin
-MBUFO_KV_V4=1 $PROBE $PROBE_ARGS --dump q8v4.bin
+$PROBE $ARGS --dump f16.bin
+$PROBE $ARGS --kv-q8 --dump q8.bin
+$PROBE $ARGS --kv-q8 --kv-value-4bit --dump k8v4.bin
+$PROBE $ARGS --kv-q8 --kv-key-4bit --dump k4v8.bin
+$PROBE $ARGS --kv-q8 --kv-key-4bit --kv-value-4bit --dump q4.bin
 ```
 
-Both dumps are `rows * 248320` float32 logits. Compare with mean KL over the
-softmax rows plus top-1 agreement. The probe needs the whole device, so stop
-any served instance first.
+Dumps are `rows * 248320` float32 logits. The probe needs the whole
+device, so stop any served instance first.
 
-## Scope
+## 4-bit keys
 
-`MBUFO_KV_V4` is a precision knob, not a correctness switch: there is no repair
-path behind it, and no fallback if the value grid is too coarse for a given
-prompt. It is documented so it can be measured, not so it can be switched on
-blindly.
-
-## 4-bit keys (`MBUFO_KV_Q4`)
-
-Keys use the same 18-byte block as values once `MBUFO_KV_Q4` is set: 16 packed
+4-bit keys use the same 18-byte block as 4-bit values: 16 packed
 nibble bytes (element `2b` in the low nibble, `2b+1` in the high) followed by
 an f16 scale at offset 16. One lane owns a whole 32-element block, so both
 nibbles of a payload byte are written by the same lane and no read-modify-write
 window exists. Keys are range 7 (4-bit signed) in this mode instead of range
 127.
-
-The switch only applies to `--kv-quant q8`. With it unset the engine is
-byte-identical to a build without the key path (verified by comparing logit
-dumps: identical md5). Because keys and values now select their precision
-independently, four configurations are reachable: K8V8, K4V8, K8V4, K4V4.
-
-### Measured cost
-
-`qwen3.8-flash-next`, three 400-token contexts, 64 sampled prefill rows and 98
-matched-token decode steps per context, mean over the three contexts:
-
-| config | prefill KL | decode KL | decode max KL | decode argmax | KV bytes/pos |
-|---|---|---|---|---|---|
-| K8V8 | - | - | - | - | 1088 |
-| K4V8 | 0.01770 | 0.02139 | 0.258 | 90.5 % | 832 |
-| K8V4 | 0.01970 | 0.02093 | 0.120 | 93.2 % | 832 |
-| K4V4 | 0.02701 | 0.03351 | 0.411 | 89.8 % | 576 |
-
-Two observations worth keeping:
-
-* K4V8 and K8V4 occupy the same memory (832 bytes per position). Moving
-  precision from one axis to the other buys nothing; only K4V4 reduces the
-  footprint.
-* On a 33-token prompt K4V4 measured the same mean KL as K8V4 (0.0274). That
-  coincidence is a cancellation artifact of a tiny sample: the per-position
-  errors of the two axes are nearly uncorrelated, some positions improve when
-  both are quantised, and the average hides it. At 400 tokens, and in the
-  decode phase, K4V4 is clearly worse (+60 % KL, 3.4x tail). Do not gate KV
-  precision on short prefill probes.
-
-Keys and values do not add in quadrature at these bit widths; the decode table
-is the one to trust.
