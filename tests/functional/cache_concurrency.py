@@ -203,4 +203,22 @@ def check_cache_concurrency(client, model, checks, chat_result, concurrency,
     for result in followers:
         answer(result, "DELTA")
 
+    # Sessions given to other conversations must answer from their own prompt,
+    # and the replaced conversations from their retained rows. A copy task
+    # fails when any row still holds another conversation.
+    def copy_task(number):
+        lines = "\n".join(f"item_{number}_{index} = {number * 100 + index * 7}"
+                          for index in range(24))
+        return lines, [{"role": "user", "content":
+                        f"Copy these lines exactly, with no comments:\n{lines}"}]
+
+    for turn, first in enumerate((1, 1 + width, 1 + 2 * width, 1)):
+        tasks = [copy_task(first + index) for index in range(width)]
+        bodies = [{**body_for(messages), "max_completion_tokens": 900}
+                  for _, messages in tasks]
+        for index, (result, (lines, _)) in enumerate(
+                zip(together(f"replaced_{turn}", bodies), tasks)):
+            if lines not in result["text"]:
+                failures.append(f"replaced_{turn}_{index}: the reply is not its own prompt's lines")
+
     assert not failures, "\n".join(failures)

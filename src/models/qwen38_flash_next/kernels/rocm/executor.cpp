@@ -2944,6 +2944,9 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          std::uint32_t checkpoint_tokens, Session& session,
                          bool defer_wmma, bool is_verify) const {
   const Config& c = config();
+  // Rows from start_pos on are rewritten below, whatever moved the frontier
+  // back (a new conversation, a rewind): staging may not serve the old ones.
+  s.kv_stage_valid_ = std::min(s.kv_stage_valid_, start_pos);
   const std::uint32_t kv_row = c.AttentionKvDim();
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);

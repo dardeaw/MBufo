@@ -732,7 +732,12 @@ class FunctionalRunnerTest(unittest.TestCase):
                 if not cold:
                     previous[key] = total
             code = re.search(r"code (\w+)\.$", messages[-1]["content"])
-            return {"text": code[1] if code else "Z", "reasoning": "", "tools": [], "finish": "stop",
+            text = code[1] if code else "Z"
+            if system.startswith("Copy these lines"):
+                text = system.split("\n", 1)[1]
+                if regress == "stale" and "item_5_" in system:
+                    text = text.replace("item_5_", "item_1_")
+            return {"text": text, "reasoning": "", "tools": [], "finish": "stop",
                     "usage": {"prompt_tokens": total, "cached_tokens": cached,
                               "completion_tokens": 2,
                               "mbufo": {"prefill_tokens": total - cached,
@@ -777,6 +782,10 @@ class FunctionalRunnerTest(unittest.TestCase):
     def test_cache_concurrency_rejects_waiting_without_a_shared_prefix(self):
         with self.assertRaisesRegex(AssertionError, "waited without a shared prefix"):
             self.run_cache_concurrency(regress="wait")
+
+    def test_cache_concurrency_rejects_another_conversations_rows(self):
+        with self.assertRaisesRegex(AssertionError, "not its own prompt"):
+            self.run_cache_concurrency(regress="stale")
 
     def run_cache_shared_prefix(self, regress=False):
         import re
