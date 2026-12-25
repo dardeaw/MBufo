@@ -1,6 +1,6 @@
 # MBufo
 
-A high-concurrency, multimodal inference engine for AMD Ryzen AI / XDNA2 APUs (`gfx1150`/`gfx1151`/`gfx1152`/`gfx1153`) on Linux and Windows, built for fair production serving across GPU, NPU, and CPU backends with FlashAttention, Split-K decode attention, and efficient KV-cache compression.
+A high-concurrency, multimodal inference engine for AMD Ryzen AI / XDNA2 APUs (**Strix Halo**, **Gorgon Halo**, **Strix Point**, **Kraken Point / Krackan**) on Linux and Windows, built for fair production serving across GPU, NPU, and CPU backends.
 
 Originally derived from [gufo](https://github.com/gufo-org/gufo), since heavily rewritten.
 
@@ -21,17 +21,13 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 
 **Key features**
 
-- **Multiple models, one port** ([§1](#1-supported-models), [§4](#4-setup-admin--mcp-guides)): 45 `model_mapping.json` entries (`29` GPU, `21` NPU-capable, overlapping) served side by side, hot-swapped from `/admin`.
-- **High concurrency** ([§2](#2-performance--high-concurrency-architecture)): a single Strix Halo node serves 16+ concurrent streams with up to 256K tokens of context each, with anti-starvation fairness (short-request TTFT stays sub-second under a 250K-token prefill batch).
-- **Fair scheduling** ([§2](#2-performance--high-concurrency-architecture)): prefill and decode share one mixed batch under anti-starvation scheduling, so no request is starved under load.
-- **Speculative decoding** ([§2](#2-performance--high-concurrency-architecture)): MTP (Flash-Next, Qwen4, Mistral 5 Nano, Tiel-Coder, Gemma 4 26B), DFlash2 (27B, Glimmer) and DSpark (DeepSeek V4 Flash, Inkling-2-Mini) drafting; see the Speculative Draft column in [Model Catalog](docs/MODEL_CATALOG.md).
-- **FlashAttention and Split-K attention** ([§3](#3-low-precision-compute--memory-optimization)): WMMA flash-attention prefill and Split-K decode attention keep long-context decode bandwidth-bound, from short prompts to 256K.
-- **Efficient KV cache** ([§3](#3-low-precision-compute--memory-optimization)): blocked INT8 and compact 4-bit layouts that roughly halve KV memory (256K session: 6.44 GB F16 → 3.42 GB Q8 → 1.81 GB Q4).
-- **Low-precision compute & quantization** ([§3](#3-low-precision-compute--memory-optimization)): K-quants, IQ4, MXFP4, ROCmFP4 and more reduce memory traffic and cost; see [Model Catalog](docs/MODEL_CATALOG.md).
-- **Multi-model MCP Server** ([§4](#4-setup-admin--mcp-guides)): unified MCP integration exposing loaded chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-generation models from one endpoint ([Setup & MCP Guide](docs/SETUP_AND_MCP.md)).
-- **AMD APU & NPU family coverage**: supports Strix Halo (gfx1151), Gorgon Halo (Ryzen AI Max+ 400 series), Strix Point (gfx1150, Ryzen AI 9 HX), and Kraken Point / Krackan (gfx1152, Ryzen AI 7 350) with XDNA2 NPU support.
-- **Dual-OS support (Linux & Windows)**: runs natively on Linux and Windows (with `mbufo-tray` system-tray launcher), sharing the same `/admin` console, OpenAI-compatible API, and XDNA2 NPU kernels ([Windows NPU Port](docs/WINDOWS_NPU_PORT.md)).
-- **NPU + CPU heterogeneous optimization**: large matrices run on the XDNA2 NPU, bandwidth-bound work on the CPU. Against `FLM v1.0.16`, both at defaults: Qwen3.5-4B 1.34x output and 2.6x with four clients, Qwen3.5-2B 1.8x and 3.1x, D3-Decide 1.4x, embeddings 8x, Whisper-V3-Turbo 2x on the first request and level when warm ([Benchmarks](docs/BENCHMARKS.md)).
+- **Multiple models, one port**: serve GPU and NPU models side by side with hot-swap from `/admin` ([Model Catalog](docs/MODEL_CATALOG.md)).
+- **High concurrency & fair scheduling**: 16+ concurrent streams up to 256K context using mixed-batch, anti-starvation scheduling.
+- **Speculative decoding**: MTP, DFlash2, and DSpark drafting for faster single- and multi-stream decode.
+- **Efficient attention & KV cache**: WMMA FlashAttention, Split-K decode, and blocked Q8/Q4 KV compression that cuts memory to roughly half (Q8) or a quarter (Q4).
+- **Low-precision quantization**: K-quants, IQ4, MXFP4, and ROCmFP4 across GPU and NPU backends.
+- **Multi-model MCP Server**: expose chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-gen models from one endpoint ([Setup & MCP](docs/SETUP_AND_MCP.md)).
+- **Cross-chip & dual-OS**: native Linux and Windows (`mbufo-tray`) support across Strix Halo, Gorgon Halo, Strix Point, and Kraken Point / Krackan with NPU + CPU heterogeneous execution ([Benchmarks](docs/BENCHMARKS.md)).
 
 **Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#4-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
 
