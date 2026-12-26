@@ -33,7 +33,7 @@ Place all four files side-by-side inside `hy4-flash/`. Keep the Engram shard
   - 11 `deepseek_sparse_attention` layers (MLA `kv_lora_rank = 512`,
     `q_lora_rank = 1024`, `compressed_indexer`, `index_topk = 2048`).
   - 31 `sliding_attention` layers (`window = 512`, 64 heads, learnable sinks).
-- **Engram N-gram Memory:** layers `[2, 12, 22, 32]`, max n-gram 3,
+- **Engram N-gram Memory:** layers `[1, 11, 21, 31]` (0-indexed; `hy_v4_flash.ple.layers`), max n-gram 3,
   8 heads/n-gram, 768 dim/n-gram, hash lookup streamed from disk.
 - **Identity Hyper-Connections (`iHC`):** `hc_mult = 4`, `hc_magnitude = 2.0`,
   `hc_eps = 1e-6`.
@@ -82,17 +82,29 @@ Place all four files side-by-side inside `hy4-flash/`. Keep the Engram shard
 | `:opensource` Dialect | Validated (`dialect.hpp`) | `reasoning_effort` strictly `no_think`/`high`; `preserved_thinking` follows `tools` |
 | `MaskPadding` | Wired | Drops `[vocab_unpadded, vocab_size)` to `-inf` |
 
+## Foundation Feature & Interface Map (§2.10)
+
+| Feature | Status | Proof / Reason |
+| --- | --- | --- |
+| `EngineModel` / `DeviceMemoryOwner` | native | `ServingModel` (`src/models/hy4_flash/engine_adapter.hpp`) |
+| `HipTextModelRunner` | native | `Hy4FlashTextRunner` (`src/cli/serve/runners/hy4_flash_runner.cpp`) |
+| `ContractDeclarations()` / `AttentionDeclaration()` | native | `contract_audit.py --check` (`14/14` engines) |
+| `kArchLoaders[]` + `ResolveArchKv` + `PublishLoadedTextRunner` | native | `{"hy_v4_flash", false, false, &LoadHy4FlashArch}` |
+| Attention & Split-K | model-private / `SplitKOrigin::kNone` | Hybrid 11 sparse MLA + pooled indexer + 31 SWA rings (`window = 512`, `sink = true`) |
+| KV Modes | `f16` (native) | Negative `--kv-quant q8` rejected before weight load; see [QUALITY.md](QUALITY.md) |
+| MoE Contract | model-private | 41 LatentMoE layers (`512` experts, `top-16 + 1 shared`, `5.5933 GB/tok`) |
+| `ReasoningCapability` & `ReasoningBudgetTags()` | native | `ReasoningFamily::kHy4Flash` (`no_think` / `high`), `<think:opensource>` / `</think:opensource>` |
+| `BatchedDecodeOps()` | native | DFly2-B6 `DraftBatch` + `DecodeBatch` (`conf=0` default cap `2`; `45.70 tok/s` wall / `47.20` decode at C4) |
+| `BatchedAdvanceOps()` | native | `Session::DecodeBatch` multi-session single-step advance |
+| `MixedBatchOps()` / `JointPrefillOps()` / `CooperativePrefillOps()` | not supported (serving) | Returned as `nullptr` matching `Descriptor().capabilities`; runtime helper exists in `batch.hpp` |
+| `ContinuationDeclaration` (snapshot / prefix reuse / component cache) | not supported (serving) | Explicitly declared `No(reason)` until `continuation_adapter` is attached to `Hy4FlashTextRunner` |
+| Vision (`mmproj-Hy4-flash-bf16.gguf`) | not supported (serving) | Encoder & prompt builder ported; runner HTTP image routing queued |
+
 ## Status
 
-HIP runtime, quantized MMQ tier, EXL3 loader, Engram reader, DFly2/DFly2.1
-drafter, vision encoder, `:opensource` chat template/tool scanner, and
-`continuation_adapter` are ported in `src/models/hy4_flash` and build cleanly
-with `check-kv-codec` at 0 violations and zero `src/cli/` layering violations.
-Live inference and C1–C4 DFly2-B6 draft-mode benchmarks are verified on AMD
-Strix Halo (`gfx1151`); see [BENCHMARKS.md](BENCHMARKS.md).
-
-Remaining serving integration: `hy4_flash_runner` (`HipTextModelRunner` with
-`ContractDeclarations()`, `AttentionDeclaration()`, `ReasoningBudgetTags()` for
-`<think:opensource>` / `</think:opensource>`, and has-a `*Ops()` interfaces),
-`kArchLoaders[]` entry, `attention_golden.json`, `contract_audit.py`
-registration, `QUALITY.md`, and `verify_live_gate.py`.
+Production serving bring-up is complete and verified on AMD Strix Halo
+(`gfx1151`). Static CI guards pass (`check-kv-codec` 0 violations,
+`contract_audit.py --check` 14/14 green), negative `--kv-quant q8` rejection
+is verified, `/health`, `/v1/models`, and `/v1/chat/completions` return `200`,
+and DFly2-B6 C1–C4 draft-mode benchmarks are recorded in
+[BENCHMARKS.md](BENCHMARKS.md) and [QUALITY.md](QUALITY.md).

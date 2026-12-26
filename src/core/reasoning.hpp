@@ -97,6 +97,7 @@ enum class ReasoningFamily : std::uint8_t {
   kGlimmer,
   kGemma4,
   kLfm3,
+  kHy4Flash,
 };
 
 inline std::optional<ReasoningEffort> TryParseReasoningEffort(
@@ -194,6 +195,15 @@ inline ReasoningCapability CapabilityForFamily(ReasoningFamily family) {
       // enforced by the runner's think tags.
       cap.support = ThinkingSupport::kNative;
       cap.supports_budget = true;
+      return cap;
+    case ReasoningFamily::kHy4Flash:
+      // Hy4-Flash template strictly accepts no_think or high.
+      cap.support = ThinkingSupport::kNative;
+      cap.can_disable = true;
+      cap.can_select_effort = true;
+      cap.supports_budget = true;
+      cap.native_efforts = {ReasoningEffort::kHigh};
+      cap.default_effort = ReasoningEffort::kHigh;
       return cap;
     case ReasoningFamily::kLlama:
     case ReasoningFamily::kUnknown:

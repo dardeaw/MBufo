@@ -790,6 +790,7 @@ add_executable(mbufo
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/qwen_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/deepseek_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/deepseek41_runner.cpp>
+  $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/hy4_flash_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/flash_next_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/gptoss_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/laguna_runner.cpp>
@@ -822,6 +823,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/qwen_runner.cpp
     src/cli/serve/runners/deepseek_runner.cpp
     src/cli/serve/runners/deepseek41_runner.cpp
+    src/cli/serve/runners/hy4_flash_runner.cpp
     src/cli/serve/runners/flash_next_runner.cpp
     src/cli/serve/runners/gptoss_runner.cpp
     src/cli/serve/runners/laguna_runner.cpp

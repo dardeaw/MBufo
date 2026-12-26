@@ -38,6 +38,7 @@ add_library(mbufo_hy4_flash STATIC
   chat_template.cpp
   continuation_adapter.cpp
   engine.cpp
+  engine_adapter.cpp
   exl3/pack.cpp
   exl3/reference.cpp
   image_cache.cpp
