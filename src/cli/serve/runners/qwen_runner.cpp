@@ -1577,84 +1577,121 @@ public:
     }
   }
 
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return &mixed_batch_;
+  }
+  [[nodiscard]] const JointPrefillCapable* JointPrefillOps()
+      const noexcept override {
+    return &joint_prefill_;
+  }
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return (dflash_model_ != nullptr && MaximumDecodeBatchWidth() > 1)
+               ? &batched_decode_
+               : nullptr;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return dflash_model_ == nullptr ? &batched_advance_ : nullptr;
+  }
+  [[nodiscard]] const CooperativePrefillCapable* CooperativePrefillOps()
+      const noexcept override {
+    return &cooperative_prefill_;
+  }
+
+  struct CooperativePrefillImpl final : public CooperativePrefillCapable {
+    [[nodiscard]] bool SupportsYield() const noexcept override { return true; }
+    [[nodiscard]] bool SupportsRollback() const noexcept override {
+      return true;
+    }
+  };
+
   // Concurrently admitted prompts join one pass over their concatenated rows
   // (QwenGpuExecutor::ForwardPromptBatchMulti), so every weight is read once;
   // with DFlash each session's draft then reads its own captured states.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    constexpr std::size_t kMaxLanes = 8;
-    struct Pick {
-      std::size_t lane;
-      std::size_t consumed;
-      bool last;
-    };
-    std::vector<Pick> picks;
-    std::size_t rows = 0;
-    std::size_t cap = 0;
-    for (std::size_t i = 0; i < lanes.size() && picks.size() < kMaxLanes; ++i) {
-      auto& lane = lanes[i];
-      auto& qwen = RequireQwenState(lane.state.get());
-      if (qwen.HasResumeTokens() || lane.offset != qwen.position() ||
-          lane.offset >= lane.prompt.size() || lane.max_input_tokens == 0)
-        continue;
-      if (cap == 0)
-        cap = qwen.executor().GetMaxPromptBatch();
-      const std::size_t consumed = std::min<std::size_t>(
-          {lane.max_input_tokens, lane.prompt.size() - lane.offset,
-           qwen.executor().GetMaxPromptBatch()});
-      if (rows + consumed > cap)
-        continue;
-      rows += consumed;
-      picks.push_back({i, consumed, lane.offset + consumed == lane.prompt.size()});
+  struct JointPrefillImpl final : public JointPrefillCapable {
+    const QwenTextRunner* owner;
+    explicit JointPrefillImpl(const QwenTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus PrefillChunks(
+        std::span<TextRunnerPrefillLane> lanes) const override {
+      constexpr std::size_t kMaxLanes = 8;
+      struct Pick {
+        std::size_t lane;
+        std::size_t consumed;
+        bool last;
+      };
+      std::vector<Pick> picks;
+      std::size_t rows = 0;
+      std::size_t cap = 0;
+      for (std::size_t i = 0; i < lanes.size() && picks.size() < kMaxLanes;
+           ++i) {
+        auto& lane = lanes[i];
+        auto& qwen = RequireQwenState(lane.state.get());
+        if (qwen.HasResumeTokens() || lane.offset != qwen.position() ||
+            lane.offset >= lane.prompt.size() || lane.max_input_tokens == 0)
+          continue;
+        if (cap == 0)
+          cap = qwen.executor().GetMaxPromptBatch();
+        const std::size_t consumed = std::min<std::size_t>(
+            {lane.max_input_tokens, lane.prompt.size() - lane.offset,
+             qwen.executor().GetMaxPromptBatch()});
+        if (rows + consumed > cap)
+          continue;
+        rows += consumed;
+        picks.push_back(
+            {i, consumed, lane.offset + consumed == lane.prompt.size()});
+      }
+      if (picks.size() < 2)
+        return BatchExecStatus::kRefused;
+      std::vector<hip::QwenPromptBatchItem> items;
+      items.reserve(picks.size());
+      std::vector<std::unique_ptr<QwenTextRunnerState::PrefillScope>> scopes;
+      scopes.reserve(picks.size());
+      for (const auto& pick : picks) {
+        auto& lane = lanes[pick.lane];
+        auto& qwen = RequireQwenState(lane.state.get());
+        scopes.push_back(
+            std::make_unique<QwenTextRunnerState::PrefillScope>(qwen));
+        items.push_back({&qwen.executor(),
+                         lane.prompt.subspan(lane.offset, pick.consumed),
+                         static_cast<std::uint32_t>(lane.offset), pick.last});
+      }
+      std::vector<TextRunnerToken> frontiers;
+      try {
+        for (const auto& pick : picks)
+          RequireQwenState(lanes[pick.lane].state.get()).BeginSharedPrefill();
+        frontiers = hip::QwenGpuExecutor::ForwardPromptBatchMulti(items);
+      } catch (const hip::QwenPrefillCancelled&) {
+        // One request stopped; the others go on without it.
+        for (auto& scope : scopes)
+          scope->Rollback();
+        return BatchExecStatus::kRefused;
+      } catch (const std::logic_error&) {
+        for (auto& scope : scopes)
+          scope->Rollback();
+        return BatchExecStatus::kRefused;
+      } catch (...) {
+        for (auto& scope : scopes)
+          scope->Rollback();
+        throw;
+      }
+      if (std::getenv("MBUFO_MIXED_TRACE") != nullptr)
+        std::cerr << "[qwen-multiprefill] lanes=" << picks.size()
+                  << " rows=" << rows << '\n';
+      for (std::size_t k = 0; k < picks.size(); ++k) {
+        auto& lane = lanes[picks[k].lane];
+        auto& qwen = RequireQwenState(lane.state.get());
+        qwen.FinishSharedPrefill(
+            lane.prompt.subspan(lane.offset, picks[k].consumed), frontiers[k],
+            picks[k].last);
+        lane.step = {.consumed_tokens = picks[k].consumed,
+                     .decode_ready = picks[k].last};
+        lane.ran = true;
+      }
+      return BatchExecStatus::kExecuted;
     }
-    if (picks.size() < 2)
-      throw MixedBatchRefused("Qwen multi-prefill has fewer than two eligible lanes");
-    std::vector<hip::QwenPromptBatchItem> items;
-    items.reserve(picks.size());
-    std::vector<std::unique_ptr<QwenTextRunnerState::PrefillScope>> scopes;
-    scopes.reserve(picks.size());
-    for (const auto& pick : picks) {
-      auto& lane = lanes[pick.lane];
-      auto& qwen = RequireQwenState(lane.state.get());
-      scopes.push_back(std::make_unique<QwenTextRunnerState::PrefillScope>(qwen));
-      items.push_back({&qwen.executor(),
-                       lane.prompt.subspan(lane.offset, pick.consumed),
-                       static_cast<std::uint32_t>(lane.offset), pick.last});
-    }
-    std::vector<TextRunnerToken> frontiers;
-    try {
-      for (const auto& pick : picks)
-        RequireQwenState(lanes[pick.lane].state.get()).BeginSharedPrefill();
-      frontiers = hip::QwenGpuExecutor::ForwardPromptBatchMulti(items);
-    } catch (const hip::QwenPrefillCancelled&) {
-      // One request stopped; the others go on without it.
-      for (auto& scope : scopes)
-        scope->Rollback();
-      throw MixedBatchRefused("Qwen multi-prefill: a request was cancelled");
-    } catch (const std::logic_error& error) {
-      for (auto& scope : scopes)
-        scope->Rollback();
-      throw MixedBatchRefused(std::string("Qwen multi-prefill refused: ") +
-                              error.what());
-    } catch (...) {
-      for (auto& scope : scopes)
-        scope->Rollback();
-      throw;
-    }
-    if (std::getenv("MBUFO_MIXED_TRACE") != nullptr)
-      std::cerr << "[qwen-multiprefill] lanes=" << picks.size() << " rows=" << rows << '\n';
-    for (std::size_t k = 0; k < picks.size(); ++k) {
-      auto& lane = lanes[picks[k].lane];
-      auto& qwen = RequireQwenState(lane.state.get());
-      qwen.FinishSharedPrefill(
-          lane.prompt.subspan(lane.offset, picks[k].consumed), frontiers[k],
-          picks[k].last);
-      lane.step = {.consumed_tokens = picks[k].consumed,
-                   .decode_ready = picks[k].last};
-      lane.ran = true;
-    }
-    return true;
-  }
+  };
 
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -1717,14 +1754,21 @@ public:
     return qwen.DecodeSpeculative(max_tokens, sampler);
   }
 
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (dflash_model_ == nullptr || decodes.size() < 2 ||
-        decodes.size() > MaximumDecodeBatchWidth()) {
-      return SerialDecodeBatch(decodes);
+  struct BatchedDecodeImpl final : public BatchedDecodeCapable {
+    const QwenTextRunner* owner;
+    explicit BatchedDecodeImpl(const QwenTextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override {
+      return owner->MaximumDecodeBatchWidth();
     }
-    return DecodeSpeculativeLanes(decodes);
-  }
+    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+        std::span<const TextRunnerDecode> decodes) const override {
+      if (owner->dflash_model_ == nullptr || decodes.size() < 2 ||
+          decodes.size() > owner->MaximumDecodeBatchWidth()) {
+        return SerialDecodeBatch(*owner, decodes);
+      }
+      return owner->DecodeSpeculativeLanes(decodes);
+    }
+  };
 
   // One DFlash speculative step for every lane (two or more): per-lane draft
   // and accept logic, one shared verify pass (VerifyBatch). Used unchanged by
@@ -1763,48 +1807,55 @@ public:
     return steps;
   }
 
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    if (dflash_model_ != nullptr) {
-      throw std::logic_error(
-          "Qwen DFlash sessions do not support batch advance");
-    }
-    if (advances.size() < 2 || advances.size() > 8) {
-      throw std::invalid_argument(
-          "Qwen batched decode requires two to eight sessions");
-    }
-    // Blocked-Q8 KV (the production default) has no batched decode kernel:
-    // ForwardTokenBatch refuses it, so each session runs its own decode core.
-    if (execution_policy_.UsesBlockedAttentionKv())
-      return SerialAdvanceBatch(advances);
-
-    std::vector<hip::QwenGpuBatchItem> items;
-    std::vector<QwenTextRunnerState*> states;
-    items.reserve(advances.size());
-    states.reserve(advances.size());
-    for (const auto& advance : advances) {
-      auto& qwen = RequireQwenState(advance.state.get());
-      if (!qwen.frontier().has_value()) {
-        throw std::logic_error("Qwen batched state has no retained frontier");
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const QwenTextRunner* owner;
+    explicit BatchedAdvanceImpl(const QwenTextRunner* o) : owner(o) {}
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      if (owner->dflash_model_ != nullptr) {
+        throw std::logic_error(
+            "Qwen DFlash sessions do not support batch advance");
       }
-      states.push_back(&qwen);
-      items.push_back({
-          .executor = &qwen.executor(),
-          .token_id = advance.token,
-          .position = static_cast<std::uint32_t>(qwen.position()),
-      });
-    }
+      if (advances.size() < 2 || advances.size() > 8) {
+        throw std::invalid_argument(
+            "Qwen batched decode requires two to eight sessions");
+      }
+      // Blocked-Q8 KV (the production default) has no batched decode kernel:
+      // ForwardTokenBatch refuses it, so each session runs its own decode
+      // core.
+      if (owner->execution_policy_.UsesBlockedAttentionKv()) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
+      }
 
-    const auto frontiers = hip::QwenGpuExecutor::ForwardTokenBatch(items);
-    if (frontiers.size() != states.size()) {
-      throw std::runtime_error(
-          "Qwen batched decode returned an invalid frontier count");
+      std::vector<hip::QwenGpuBatchItem> items;
+      std::vector<QwenTextRunnerState*> states;
+      items.reserve(advances.size());
+      states.reserve(advances.size());
+      for (const auto& advance : advances) {
+        auto& qwen = RequireQwenState(advance.state.get());
+        if (!qwen.frontier().has_value()) {
+          throw std::logic_error("Qwen batched state has no retained frontier");
+        }
+        states.push_back(&qwen);
+        items.push_back({
+            .executor = &qwen.executor(),
+            .token_id = advance.token,
+            .position = static_cast<std::uint32_t>(qwen.position()),
+        });
+      }
+
+      const auto frontiers = hip::QwenGpuExecutor::ForwardTokenBatch(items);
+      if (frontiers.size() != states.size()) {
+        throw std::runtime_error(
+            "Qwen batched decode returned an invalid frontier count");
+      }
+      for (std::size_t index = 0; index < states.size(); ++index) {
+        states[index]->set_position(states[index]->position() + 1);
+        states[index]->set_frontier(frontiers[index]);
+      }
     }
-    for (std::size_t index = 0; index < states.size(); ++index) {
-      states[index]->set_position(states[index]->position() + 1);
-      states[index]->set_frontier(frontiers[index]);
-    }
-  }
+  };
 
   // Merged plain-advance + prefill chunk. Every lane runs exactly the code its
   // unmerged advance runs (AdvanceLanes: ForwardTokenBatch on the decode
@@ -1816,180 +1867,192 @@ public:
   // back (an experiment that submitted the lane pass from a helper thread while
   // the chunk ran changed neither bits nor speed). DFlash sessions refuse here
   // and use DecodeBatchWithPrefillChunk.
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    static const bool trace = std::getenv("MBUFO_MIXED_TRACE") != nullptr;
-    if (dflash_model_ != nullptr)
-      throw MixedBatchRefused("Qwen DFlash sessions do not merge");
-    auto& chunk = RequireQwenState(prefill_state);
-    if (advances.empty() || advances.size() > 8 ||
-        advance_failures.size() < advances.size() || max_input_tokens == 0 ||
-        offset != chunk.position() || offset >= prompt.size() ||
-        chunk.speculative())
-      throw MixedBatchRefused("Qwen mixed batch preconditions unmet");
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      auto& lane = RequireQwenState(advances[i].state.get());
-      if (&lane == &chunk || lane.speculative() ||
-          !lane.frontier().has_value() || lane.position() >= max_context_ ||
-          advances[i].token > std::numeric_limits<std::uint32_t>::max())
-        throw MixedBatchRefused("Qwen mixed batch lane unusable");
-      for (std::size_t j = 0; j < i; ++j)
-        if (&RequireQwenState(advances[j].state.get()) == &lane)
-          throw MixedBatchRefused("Qwen mixed batch lane repeated");
-    }
-    for (std::size_t i = 0; i < advances.size(); ++i)
-      advance_failures[i] = nullptr;
-
-    TextPrefillStep step;
-    std::exception_ptr chunk_failure;
-    const auto run_chunk = [&] {
-      try {
-        step = Prefill(prefill_state, prompt, offset, max_input_tokens);
-      } catch (...) {
-        chunk_failure = std::current_exception();
+  struct MixedBatchImpl final : public MixedBatchCapable {
+    const QwenTextRunner* owner;
+    explicit MixedBatchImpl(const QwenTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      static const bool trace = std::getenv("MBUFO_MIXED_TRACE") != nullptr;
+      if (owner->dflash_model_ != nullptr)
+        return BatchExecStatus::kRefused;
+      auto& chunk = RequireQwenState(prefill_state);
+      if (advances.empty() || advances.size() > 8 ||
+          advance_failures.size() < advances.size() || max_input_tokens == 0 ||
+          offset != chunk.position() || offset >= prompt.size() ||
+          chunk.speculative())
+        return BatchExecStatus::kRefused;
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        auto& lane = RequireQwenState(advances[i].state.get());
+        if (&lane == &chunk || lane.speculative() ||
+            !lane.frontier().has_value() ||
+            lane.position() >= owner->max_context_ ||
+            advances[i].token > std::numeric_limits<std::uint32_t>::max())
+          return BatchExecStatus::kRefused;
+        for (std::size_t j = 0; j < i; ++j)
+          if (&RequireQwenState(advances[j].state.get()) == &lane)
+            return BatchExecStatus::kRefused;
       }
-    };
-    AdvanceLanes(advances, advance_failures);
-    // A failed shared lane pass leaves every lane failed; the chunk is not run.
-    if (advances.size() >= 2 && advance_failures[0])
-      return false;
-    run_chunk();
-    if (chunk_failure) {
-      if (trace) {
+      for (std::size_t i = 0; i < advances.size(); ++i)
+        advance_failures[i] = nullptr;
+
+      TextPrefillStep step;
+      std::exception_ptr chunk_failure;
+      const auto run_chunk = [&] {
         try {
-          std::rethrow_exception(chunk_failure);
-        } catch (const std::exception& error) {
-          std::cerr << "[qwen-mixed] chunk failed: " << error.what() << '\n';
+          step = owner->Prefill(prefill_state, prompt, offset, max_input_tokens);
         } catch (...) {
+          chunk_failure = std::current_exception();
         }
+      };
+      owner->AdvanceLanes(advances, advance_failures);
+      // A failed shared lane pass leaves every lane failed; the chunk is not
+      // run.
+      if (advances.size() >= 2 && advance_failures[0])
+        return BatchExecStatus::kError;
+      run_chunk();
+      if (chunk_failure) {
+        if (trace) {
+          try {
+            std::rethrow_exception(chunk_failure);
+          } catch (const std::exception& error) {
+            std::cerr << "[qwen-mixed] chunk failed: " << error.what() << '\n';
+          } catch (...) {
+          }
+        }
+        // Lanes already advanced; only the chunk request is reported failed.
+        return BatchExecStatus::kError;
       }
-      // Lanes already advanced; only the chunk request is reported failed.
-      return false;
+      if (trace)
+        std::cerr << "[qwen-mixed] lanes=" << advances.size()
+                  << " chunk=" << step.consumed_tokens << " offset=" << offset
+                  << '\n';
+      if (step.interrupted || step.consumed_tokens == 0)
+        return BatchExecStatus::kError;
+      chunk_step = step;
+      return BatchExecStatus::kExecuted;
     }
-    if (trace)
-      std::cerr << "[qwen-mixed] lanes=" << advances.size()
-                << " chunk=" << step.consumed_tokens << " offset=" << offset
-                << '\n';
-    if (step.interrupted || step.consumed_tokens == 0)
-      return false;
-    chunk_step = step;
-    return true;
-  }
 
-  // Merged DFlash decode + prefill chunk. Every lane runs its DFlash step
-  // (draft, one shared verify pass, per-lane accept and KV rollback) through
-  // the same DecodeSpeculativeLanes the unmerged DecodeBatch runs, and the
-  // chunk runs the unchanged Prefill (blocked-Q8, F16, vision, resume tokens
-  // and cancellation aware), so each half is arithmetically what its unmerged
-  // run is. Refuses (MixedBatchRefused, nothing mutated) for anything but
-  // DFlash lanes plus a DFlash prefilling session.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode> decodes, TextRunnerState& prefill_state,
-      std::span<const TextRunnerToken> prompt, std::size_t offset,
-      std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    static const bool trace = std::getenv("MBUFO_MIXED_TRACE") != nullptr;
-    if (dflash_model_ == nullptr)
-      throw MixedBatchRefused("Qwen merged multi-token decode needs DFlash");
-    auto& chunk = RequireQwenState(prefill_state);
-    if (decodes.empty() || decodes.size() > MaximumDecodeBatchWidth() ||
-        max_input_tokens == 0 || offset != chunk.position() ||
-        offset >= prompt.size() || !chunk.speculative())
-      throw MixedBatchRefused("Qwen merged DFlash preconditions unmet");
-    for (std::size_t i = 0; i < decodes.size(); ++i) {
-      auto& lane = RequireQwenState(decodes[i].state.get());
-      if (&lane == &chunk || !lane.speculative() ||
-          !lane.frontier().has_value() || decodes[i].max_tokens == 0)
-        throw MixedBatchRefused("Qwen merged DFlash lane unusable");
-      for (std::size_t j = 0; j < i; ++j)
-        if (&RequireQwenState(decodes[j].state.get()) == &lane)
-          throw MixedBatchRefused("Qwen merged DFlash lane repeated");
-    }
-    std::vector<TextDecodeStep> steps;
-    std::exception_ptr lane_failure;
-    using TraceClock = std::chrono::steady_clock;
-    double lanes_ms = 0.0, chunk_ms = 0.0;
-    const auto elapsed_ms = [](TraceClock::time_point from) {
-      return std::chrono::duration<double, std::milli>(TraceClock::now() - from)
-          .count();
-    };
-    const auto run_lanes = [&] {
-      const auto began = TraceClock::now();
-      struct Stamp {
-        double& out;
-        TraceClock::time_point from;
-        ~Stamp() {
-          out = std::chrono::duration<double, std::milli>(TraceClock::now() -
-                                                          from)
-                    .count();
-        }
-      } stamp{lanes_ms, began};
-      try {
-        if (decodes.size() == 1) {
-          steps.emplace_back(RequireQwenState(decodes[0].state.get())
-                                 .DecodeSpeculative(decodes[0].max_tokens,
-                                                    decodes[0].sampler.get()));
-        } else {
-          steps = DecodeSpeculativeLanes(decodes);
-        }
-      } catch (...) {
-        lane_failure = std::current_exception();
+    // Merged DFlash decode + prefill chunk. Every lane runs its DFlash step
+    // (draft, one shared verify pass, per-lane accept and KV rollback) through
+    // the same DecodeSpeculativeLanes the unmerged DecodeBatch runs, and the
+    // chunk runs the unchanged Prefill (blocked-Q8, F16, vision, resume tokens
+    // and cancellation aware), so each half is arithmetically what its unmerged
+    // run is. Refuses (nothing mutated) for anything but DFlash lanes plus a
+    // DFlash prefilling session.
+    [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode> decodes,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step,
+        std::vector<TextDecodeStep>* decode_steps_out) const override {
+      static const bool trace = std::getenv("MBUFO_MIXED_TRACE") != nullptr;
+      if (owner->dflash_model_ == nullptr)
+        return BatchExecStatus::kRefused;
+      auto& chunk = RequireQwenState(prefill_state);
+      if (decodes.empty() || decodes.size() > owner->MaximumDecodeBatchWidth() ||
+          max_input_tokens == 0 || offset != chunk.position() ||
+          offset >= prompt.size() || !chunk.speculative())
+        return BatchExecStatus::kRefused;
+      for (std::size_t i = 0; i < decodes.size(); ++i) {
+        auto& lane = RequireQwenState(decodes[i].state.get());
+        if (&lane == &chunk || !lane.speculative() ||
+            !lane.frontier().has_value() || decodes[i].max_tokens == 0)
+          return BatchExecStatus::kRefused;
+        for (std::size_t j = 0; j < i; ++j)
+          if (&RequireQwenState(decodes[j].state.get()) == &lane)
+            return BatchExecStatus::kRefused;
       }
-    };
-    TextPrefillStep step;
-    std::exception_ptr chunk_failure;
-    const auto run_chunk = [&] {
-      const auto began = TraceClock::now();
-      try {
-        step = Prefill(prefill_state, prompt, offset, max_input_tokens);
-      } catch (...) {
-        chunk_failure = std::current_exception();
+      std::vector<TextDecodeStep> steps;
+      std::exception_ptr lane_failure;
+      using TraceClock = std::chrono::steady_clock;
+      double lanes_ms = 0.0, chunk_ms = 0.0;
+      const auto elapsed_ms = [](TraceClock::time_point from) {
+        return std::chrono::duration<double, std::milli>(TraceClock::now() -
+                                                        from)
+            .count();
+      };
+      const auto run_lanes = [&] {
+        const auto began = TraceClock::now();
+        struct Stamp {
+          double& out;
+          TraceClock::time_point from;
+          ~Stamp() {
+            out = std::chrono::duration<double, std::milli>(TraceClock::now() -
+                                                            from)
+                      .count();
+          }
+        } stamp{lanes_ms, began};
+        try {
+          if (decodes.size() == 1) {
+            steps.emplace_back(
+                RequireQwenState(decodes[0].state.get())
+                    .DecodeSpeculative(decodes[0].max_tokens,
+                                       decodes[0].sampler.get()));
+          } else {
+            steps = owner->DecodeSpeculativeLanes(decodes);
+          }
+        } catch (...) {
+          lane_failure = std::current_exception();
+        }
+      };
+      TextPrefillStep step;
+      std::exception_ptr chunk_failure;
+      const auto run_chunk = [&] {
+        const auto began = TraceClock::now();
+        try {
+          step =
+              owner->Prefill(prefill_state, prompt, offset, max_input_tokens);
+        } catch (...) {
+          chunk_failure = std::current_exception();
+        }
+        chunk_ms = elapsed_ms(began);
+      };
+      const auto step_began = TraceClock::now();
+      // Lanes then chunk, back to back. Running the lane step on a helper
+      // thread next to the chunk (own executors, arenas and streams) measured no
+      // gain on gfx1151 even with the lane streams at the highest HIP priority;
+      // see docs/MIXED_BATCH.md.
+      run_lanes();
+      run_chunk();
+      if (lane_failure) {
+        // A failed shared pass poisons every lane of it; the chunk is
+        // independent.
+        steps.assign(decodes.size(), {});
+        for (auto& lane : steps)
+          lane.failure = lane_failure;
       }
-      chunk_ms = elapsed_ms(began);
-    };
-    const auto step_began = TraceClock::now();
-    // Lanes then chunk, back to back. Running the lane step on a helper thread
-    // next to the chunk (own executors, arenas and streams) measured no gain on
-    // gfx1151 even with the lane streams at the highest HIP priority; see
-    // docs/MIXED_BATCH.md.
-    run_lanes();
-    run_chunk();
-    if (lane_failure) {
-      // A failed shared pass poisons every lane of it; the chunk is
-      // independent.
-      steps.assign(decodes.size(), {});
       for (auto& lane : steps)
-        lane.failure = lane_failure;
-    }
-    for (auto& lane : steps)
-      if (!lane.failure && lane.execution_plan.physical_width == 0)
-        lane.execution_plan.physical_width = 1;
-    if (chunk_failure) {
-      if (trace) {
-        try {
-          std::rethrow_exception(chunk_failure);
-        } catch (const std::exception& error) {
-          std::cerr << "[qwen-mixed] chunk failed: " << error.what() << '\n';
-        } catch (...) {
+        if (!lane.failure && lane.execution_plan.physical_width == 0)
+          lane.execution_plan.physical_width = 1;
+      if (chunk_failure) {
+        if (trace) {
+          try {
+            std::rethrow_exception(chunk_failure);
+          } catch (const std::exception& error) {
+            std::cerr << "[qwen-mixed] chunk failed: " << error.what() << '\n';
+          } catch (...) {
+          }
         }
+        // Lanes already advanced; only the chunk request is reported failed.
+        chunk_step = {
+            .consumed_tokens = 0, .decode_ready = false, .interrupted = true};
+        *decode_steps_out = std::move(steps);
+        return BatchExecStatus::kExecuted;
       }
-      // Lanes already advanced; only the chunk request is reported failed.
-      chunk_step = {
-          .consumed_tokens = 0, .decode_ready = false, .interrupted = true};
-      return steps;
+      if (trace)
+        std::cerr << "[qwen-mixed] dflash lanes=" << decodes.size()
+                  << " chunk=" << step.consumed_tokens << " offset=" << offset
+                  << " lanes_ms=" << lanes_ms << " chunk_ms=" << chunk_ms
+                  << " step_ms=" << elapsed_ms(step_began) << '\n';
+      chunk_step = step;
+      *decode_steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
-    if (trace)
-      std::cerr << "[qwen-mixed] dflash lanes=" << decodes.size()
-                << " chunk=" << step.consumed_tokens << " offset=" << offset
-                << " lanes_ms=" << lanes_ms << " chunk_ms=" << chunk_ms
-                << " step_ms=" << elapsed_ms(step_began) << '\n';
-    chunk_step = step;
-    return steps;
-  }
+  };
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireQwenState(state).position();
@@ -2054,6 +2117,11 @@ private:
   hip::QwenExecutionPolicy execution_policy_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
   cache::Identity component_identity_;
+  MixedBatchImpl mixed_batch_{this};
+  JointPrefillImpl joint_prefill_{this};
+  BatchedDecodeImpl batched_decode_{this};
+  BatchedAdvanceImpl batched_advance_{this};
+  CooperativePrefillImpl cooperative_prefill_;
 };
 
 std::vector<TextRunnerToken> DeepSeekRunnerTokens(std::span<const int> tokens) {

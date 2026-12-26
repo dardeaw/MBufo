@@ -157,15 +157,19 @@ private:
   }
 
 public:
-  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
-  MBUFO_RUNNER_NO_MIXED_BATCH();
   FakeRunner(std::shared_ptr<FakeStats> stats, std::size_t measured_bytes = 64,
              std::size_t state_capacity_bytes = 256,
              std::size_t retained_snapshot_capacity_bytes = 256)
       : stats_(std::move(stats)),
         measured_bytes_(measured_bytes),
         state_capacity_bytes_(state_capacity_bytes),
-        retained_snapshot_capacity_bytes_(retained_snapshot_capacity_bytes) {}
+        retained_snapshot_capacity_bytes_(retained_snapshot_capacity_bytes),
+        batched_advance_(this) {}
+
+  [[nodiscard]] const mbufo::server::BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
+  }
 
   [[nodiscard]] const mbufo::core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
@@ -308,18 +312,23 @@ public:
       throw std::runtime_error("injected failure after state mutation");
   }
 
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    std::vector<TextRunnerToken> tokens;
-    tokens.reserve(advances.size());
-    for (const auto& advance : advances) {
-      tokens.push_back(advance.token);
+  struct BatchedAdvanceImpl final : public mbufo::server::BatchedAdvanceCapable {
+    const FakeRunner* owner;
+    explicit BatchedAdvanceImpl(const FakeRunner* o) : owner(o) {}
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      std::vector<TextRunnerToken> tokens;
+      tokens.reserve(advances.size());
+      for (const auto& advance : advances) {
+        tokens.push_back(advance.token);
+      }
+      owner->stats_->advanced_batches.push_back(std::move(tokens));
+      for (const auto& advance : advances) {
+        owner->Advance(advance.state.get(), advance.token);
+      }
     }
-    stats_->advanced_batches.push_back(std::move(tokens));
-    for (const auto& advance : advances) {
-      Advance(advance.state.get(), advance.token);
-    }
-  }
+  };
+  BatchedAdvanceImpl batched_advance_;
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
@@ -582,7 +591,13 @@ public:
 class InterruptedPrefillRunner final : public SnapshotRunner {
 public:
   InterruptedPrefillRunner(std::shared_ptr<FakeStats> stats, bool& cancelled)
-      : SnapshotRunner(std::move(stats), 64, 256, 1), cancelled_(cancelled) {}
+      : SnapshotRunner(std::move(stats), 64, 256, 1),
+        cancelled_(cancelled),
+        cooperative_(this) {}
+  [[nodiscard]] const mbufo::server::CooperativePrefillCapable*
+  CooperativePrefillOps() const noexcept override {
+    return &cooperative_;
+  }
   TextRunnerDescriptor Descriptor() const override {
     auto descriptor = SnapshotRunner::Descriptor();
     descriptor.capabilities.partial_prefill_retention = true;
@@ -606,7 +621,16 @@ public:
   mutable bool armed{};
 
 private:
+  struct CooperativeImpl final
+      : public mbufo::server::CooperativePrefillCapable {
+    const InterruptedPrefillRunner* owner;
+    explicit CooperativeImpl(const InterruptedPrefillRunner* o) : owner(o) {}
+    [[nodiscard]] bool SupportsRollback() const noexcept override {
+      return owner->supports_rollback;
+    }
+  };
   bool& cancelled_;
+  CooperativeImpl cooperative_;
 };
 
 class InPassRunner final : public SnapshotRunner {
@@ -650,7 +674,20 @@ public:
 void TestMarkedCheckpointsDoNotSplitThePass() {
   class MarksRunner final : public SnapshotRunner {
   public:
-    using SnapshotRunner::SnapshotRunner;
+    MarksRunner(std::shared_ptr<FakeStats> stats, std::size_t measured_bytes = 64,
+                std::size_t state_capacity_bytes = 256,
+                std::size_t retained_snapshot_capacity_bytes = 256)
+        : SnapshotRunner(std::move(stats), measured_bytes, state_capacity_bytes,
+                         retained_snapshot_capacity_bytes) {}
+    [[nodiscard]] const mbufo::server::CooperativePrefillCapable*
+    CooperativePrefillOps() const noexcept override {
+      static const struct : mbufo::server::CooperativePrefillCapable {
+        [[nodiscard]] bool SupportsMarks() const noexcept override {
+          return true;
+        }
+      } kCoop;
+      return &kCoop;
+    }
     TextRunnerDescriptor Descriptor() const override {
       auto descriptor = SnapshotRunner::Descriptor();
       descriptor.max_context = 32768;
@@ -2844,6 +2881,184 @@ void TestContractValidationGateAcceptsValidAndRejectsBroken() {
     auto runner = std::make_shared<ContractRunner>(stats, std::move(d), mismatch);
     Expect(!ValidateRunnerContracts(*runner).ok(),
            "AttentionDeclaration().kv_support mismatch is rejected");
+  }
+
+  // A3 B has-a interface / A-capability bidirectional enforcement tests.
+  {
+    class LyingCapRunner final : public SnapshotRunner {
+    public:
+      LyingCapRunner(std::shared_ptr<FakeStats> stats,
+                     RunnerContractDeclarations decl, bool mixed,
+                     bool batched_dec, bool shared_prefill, bool poll_flag,
+                     bool attach_coop)
+          : SnapshotRunner(std::move(stats)),
+            decl_(std::move(decl)),
+            mixed_(mixed),
+            batched_dec_(batched_dec),
+            shared_prefill_(shared_prefill),
+            poll_flag_(poll_flag),
+            attach_coop_(attach_coop) {}
+      TextRunnerDescriptor Descriptor() const override {
+        auto d = SnapshotRunner::Descriptor();
+        d.capabilities.prefix_reuse = true;
+        d.capabilities.mixed_prefill_decode = mixed_;
+        d.capabilities.batched_multi_token_decode = batched_dec_;
+        d.capabilities.shared_prefill_chunks = shared_prefill_;
+        d.capabilities.prefill_poll = poll_flag_;
+        return d;
+      }
+      [[nodiscard]] std::optional<AttentionDecl> AttentionDeclaration()
+          const override {
+        return AttentionDecl{*decl_.attention_geometry,
+                             *decl_.attention_kernels, *decl_.kv_support};
+      }
+      [[nodiscard]] std::optional<RunnerContractDeclarations>
+      ContractDeclarations() const override {
+        return decl_;
+      }
+      [[nodiscard]] const mbufo::server::CooperativePrefillCapable*
+      CooperativePrefillOps() const noexcept override {
+        static const struct : mbufo::server::CooperativePrefillCapable {
+          [[nodiscard]] bool SupportsPoll() const noexcept override {
+            return false;
+          }
+        } kCoopFalse;
+        return attach_coop_ ? &kCoopFalse : nullptr;
+      }
+
+    private:
+      RunnerContractDeclarations decl_;
+      bool mixed_;
+      bool batched_dec_;
+      bool shared_prefill_;
+      bool poll_flag_;
+      bool attach_coop_;
+    };
+
+    auto reject_lie = [&](bool mixed, bool bdec, bool sprefill, bool poll_flag,
+                          bool attach_coop, std::string_view label) {
+      auto stats = std::make_shared<FakeStats>();
+      auto r = std::make_shared<LyingCapRunner>(
+          stats, valid_decl(), mixed, bdec, sprefill, poll_flag, attach_coop);
+      Expect(!ValidateRunnerContracts(*r).ok(), label);
+      bool threw = false;
+      try {
+        TextRunnerPool pool(r, 1);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      Expect(threw, label);
+    };
+    reject_lie(true, false, false, false, false,
+               "mixed_prefill_decode without MixedBatchOps is rejected");
+    reject_lie(false, true, false, false, false,
+               "batched_multi_token_decode without BatchedDecodeOps is rejected");
+    reject_lie(false, false, true, false, false,
+               "shared_prefill_chunks without JointPrefillOps is rejected");
+    reject_lie(false, false, false, true, false,
+               "prefill_poll without CooperativePrefillOps is rejected");
+    reject_lie(false, false, false, true, true,
+               "CooperativePrefillOps disagreeing with prefill_poll is rejected");
+  }
+
+  // A3 BatchExecStatus::kRefused clean non-throwing fallback test.
+  {
+    class RefusingBatchRunner final : public SnapshotRunner {
+    public:
+      RefusingBatchRunner(std::shared_ptr<FakeStats> stats,
+                          RunnerContractDeclarations decl)
+          : SnapshotRunner(std::move(stats)),
+            decl_(std::move(decl)),
+            mixed_(this),
+            joint_() {}
+      TextRunnerDescriptor Descriptor() const override {
+        auto d = SnapshotRunner::Descriptor();
+        d.capabilities.prefix_reuse = true;
+        d.capabilities.incremental_prefill = true;
+        d.capabilities.mixed_prefill_decode = true;
+        d.capabilities.shared_prefill_chunks = true;
+        return d;
+      }
+      [[nodiscard]] std::optional<AttentionDecl> AttentionDeclaration()
+          const override {
+        return AttentionDecl{*decl_.attention_geometry,
+                             *decl_.attention_kernels, *decl_.kv_support};
+      }
+      [[nodiscard]] std::optional<RunnerContractDeclarations>
+      ContractDeclarations() const override {
+        return decl_;
+      }
+      [[nodiscard]] const mbufo::server::MixedBatchCapable* MixedBatchOps()
+          const noexcept override {
+        return &mixed_;
+      }
+      [[nodiscard]] const mbufo::server::JointPrefillCapable* JointPrefillOps()
+          const noexcept override {
+        return &joint_;
+      }
+
+      mutable std::size_t mixed_calls{0};
+      mutable std::size_t joint_calls{0};
+
+    private:
+      struct MixedImpl final : public mbufo::server::MixedBatchCapable {
+        const RefusingBatchRunner* owner;
+        explicit MixedImpl(const RefusingBatchRunner* o) : owner(o) {}
+        [[nodiscard]] mbufo::server::BatchExecStatus
+        AdvanceBatchWithPrefillChunk(std::span<const TextRunnerAdvance>,
+                                     std::span<std::exception_ptr>,
+                                     TextRunnerState&,
+                                     std::span<const TextRunnerToken>,
+                                     std::size_t, std::size_t,
+                                     TextPrefillStep&) const override {
+          ++owner->mixed_calls;
+          return mbufo::server::BatchExecStatus::kRefused;
+        }
+        [[nodiscard]] mbufo::server::BatchExecStatus
+        DecodeBatchWithPrefillChunk(
+            std::span<const mbufo::server::TextRunnerDecode>, TextRunnerState&,
+            std::span<const TextRunnerToken>, std::size_t, std::size_t,
+            TextPrefillStep&,
+            std::vector<mbufo::server::TextDecodeStep>*) const override {
+          return mbufo::server::BatchExecStatus::kRefused;
+        }
+      };
+      struct JointImpl final : public mbufo::server::JointPrefillCapable {
+        [[nodiscard]] mbufo::server::BatchExecStatus PrefillChunks(
+            std::span<mbufo::server::TextRunnerPrefillLane>) const override {
+          return mbufo::server::BatchExecStatus::kRefused;
+        }
+      };
+      RunnerContractDeclarations decl_;
+      MixedImpl mixed_;
+      JointImpl joint_;
+    };
+
+    auto stats = std::make_shared<FakeStats>();
+    auto r = std::make_shared<RefusingBatchRunner>(stats, valid_decl());
+    TextRunnerPool pool(r, 2);
+    Expect(pool.plan().mixed != nullptr && pool.plan().joint_prefill != nullptr,
+           "ProbeRunner populates mixed and joint_prefill pointers");
+    auto p1 = pool.Acquire({1, 2, 3, 4});
+    auto p2 = pool.Acquire({5, 6, 7, 8});
+    std::array<TextRunnerPool::Request*, 2> both{&p1, &p2};
+    const auto steps = TextRunnerPool::Request::PrefillMany(both, 4);
+    Expect(steps.size() == 2 && !steps[0].has_value() && !steps[1].has_value(),
+           "JointPrefill kRefused falls back cleanly without throwing");
+    Expect(p1.prefill_position() == 0 && p2.prefill_position() == 0,
+           "JointPrefill kRefused mutates neither request");
+    while (!p1.prefill_complete()) {
+      (void)p1.Prefill(4);
+    }
+    auto dec = p1.SelectNext();
+    (void)dec;
+    std::array<TextRunnerPool::Request*, 1> cw{&p1};
+    std::array<std::exception_ptr, 1> cw_err{};
+    const auto mixed_res = p2.PrefillWithCoworkers(4, cw, cw_err);
+    Expect(!mixed_res.has_value() && r->mixed_calls == 1,
+           "MixedBatch kRefused returns nullopt without throwing or mutating");
+    Expect(p2.prefill_position() == 0,
+           "MixedBatch kRefused leaves prefill position untouched");
   }
 }
 

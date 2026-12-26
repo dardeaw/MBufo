@@ -284,9 +284,26 @@ private:
   }
 
 public:
-  MBUFO_RUNNER_NO_MIXED_BATCH();
   explicit FakeRunner(std::shared_ptr<FakeControl> control)
-      : control_(std::move(control)) {}
+      : control_(std::move(control)),
+        batched_decode_(this),
+        batched_advance_(this),
+        cooperative_(this) {}
+
+  [[nodiscard]] const mbufo::server::BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return control_->batched_multi_token_decode ? &batched_decode_ : nullptr;
+  }
+
+  [[nodiscard]] const mbufo::server::BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
+  }
+
+  [[nodiscard]] const mbufo::server::CooperativePrefillCapable*
+  CooperativePrefillOps() const noexcept override {
+    return control_->prefill_poll ? &cooperative_ : nullptr;
+  }
 
   [[nodiscard]] const mbufo::core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
@@ -577,31 +594,55 @@ public:
     return step;
   }
 
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const mbufo::server::TextRunnerDecode> decodes) const override {
-    auto steps = SerialDecodeBatch(decodes);
-    const auto width = std::min(control_->actual_batch_width, decodes.size());
-    for (auto& step : steps) {
-      step.execution_plan = {.kind = width > 1 ? TextExecutionPlanKind::kBatched
-                                               : TextExecutionPlanKind::kSerial,
-                             .physical_width = width};
+  struct BatchedDecodeImpl final : public mbufo::server::BatchedDecodeCapable {
+    const FakeRunner* owner;
+    explicit BatchedDecodeImpl(const FakeRunner* o) : owner(o) {}
+    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+        std::span<const mbufo::server::TextRunnerDecode> decodes)
+        const override {
+      auto steps = mbufo::server::SerialDecodeBatch(*owner, decodes);
+      const auto width =
+          std::min(owner->control_->actual_batch_width, decodes.size());
+      for (auto& step : steps) {
+        step.execution_plan = {
+            .kind = width > 1 ? TextExecutionPlanKind::kBatched
+                              : TextExecutionPlanKind::kSerial,
+            .physical_width = width};
+      }
+      return steps;
     }
-    return steps;
-  }
+  };
 
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    std::vector<TextRunnerToken> labels;
-    labels.reserve(advances.size());
-    for (const auto& advance : advances) {
-      labels.push_back(RequireFakeState(advance.state.get()).label);
+  struct BatchedAdvanceImpl final : public mbufo::server::BatchedAdvanceCapable {
+    const FakeRunner* owner;
+    explicit BatchedAdvanceImpl(const FakeRunner* o) : owner(o) {}
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      std::vector<TextRunnerToken> labels;
+      labels.reserve(advances.size());
+      for (const auto& advance : advances) {
+        labels.push_back(RequireFakeState(advance.state.get()).label);
+      }
+      {
+        const std::lock_guard<std::mutex> lock(owner->control_->mutex);
+        owner->control_->advance_batches.push_back(std::move(labels));
+      }
+      mbufo::server::SerialAdvanceBatch(*owner, advances);
     }
-    {
-      const std::lock_guard<std::mutex> lock(control_->mutex);
-      control_->advance_batches.push_back(std::move(labels));
+  };
+
+  struct CooperativeImpl final
+      : public mbufo::server::CooperativePrefillCapable {
+    const FakeRunner* owner;
+    explicit CooperativeImpl(const FakeRunner* o) : owner(o) {}
+    [[nodiscard]] bool SupportsPoll() const noexcept override {
+      return owner->control_->prefill_poll;
     }
-    SerialAdvanceBatch(advances);
-  }
+  };
+
+  BatchedDecodeImpl batched_decode_;
+  BatchedAdvanceImpl batched_advance_;
+  CooperativeImpl cooperative_;
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {

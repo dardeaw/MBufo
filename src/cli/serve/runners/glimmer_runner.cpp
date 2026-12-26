@@ -1426,279 +1426,317 @@ public:
     }
   }
 
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2) {
-      return SerialDecodeBatch(decodes);
-    }
-    // Several resident requests share one draft model, so drafting serializes
-    // them (every switch re-primes the draft) and each round wastes a verify
-    // pass: 4 clients measured 8 tok/s against 35 tok/s plain-batched. Past one
-    // request the lanes drop to plain batched decode for the rest of their
-    // generation: forward each lane's committed-but-pending token, then share
-    // one weight read per step like the non-speculative runner.
-    if (shared_draft_ != nullptr) {
-      std::vector<TextDecodeStep> spec_steps;
-      if (TrySpeculativeBatch(decodes, spec_steps)) return spec_steps;
-      DemoteSpeculation(decodes);
-    }
-    std::vector<std::int32_t> pending;
-    pending.reserve(decodes.size());
-    std::vector<std::size_t> active;
-    active.reserve(decodes.size());
-    std::vector<TextDecodeStep> steps(decodes.size());
-    for (std::size_t index = 0; index < decodes.size(); ++index) {
-      auto& glimmer = RequireGlimmerState(decodes[index].state.get());
-      if (glimmer.position() >= max_context_) {
-        steps[index] = {.stop = true};
-        continue;
-      }
-      const auto logits = glimmer.session().Logits();
-      if (logits.empty()) {
-        TextDecodeStep failed;
-        failed.failure = std::make_exception_ptr(
-            std::runtime_error("Glimmer batched decode has no logits"));
-        steps[index] = std::move(failed);
-        continue;
-      }
-      const auto token = static_cast<std::int32_t>(
-          decodes[index].sampler.get().Sample(logits));
-      if (glimmer.stop_at_eos() && IsTurnStopToken(token)) {
-        steps[index] = {.stop = true};
-        continue;
-      }
-      pending.push_back(token);
-      active.push_back(index);
-    }
-    if (!active.empty()) {
-      std::vector<GlimmerSession::BatchItem> items;
-      items.reserve(active.size());
-      for (std::size_t k = 0; k < active.size(); ++k) {
-        auto& glimmer = RequireGlimmerState(decodes[active[k]].state.get());
-        items.push_back({&glimmer.session(),
-                         std::span<const std::int32_t>(&pending[k], 1)});
-      }
-      std::string error;
-      if (!GlimmerSession::DecodeBatch(items, &error)) {
-        return SerialDecodeBatch(decodes);
-      }
-      for (std::size_t k = 0; k < active.size(); ++k) {
-        const std::size_t lane = active[k];
-        auto& glimmer = RequireGlimmerState(decodes[lane].state.get());
-        glimmer.set_position(glimmer.position() + 1);
-        steps[lane].selections.push_back(TextDecodeSelection{
-            .stop = false,
-            .token = static_cast<TextRunnerToken>(pending[k]),
-            .piece = DecodeToken(glimmer, pending[k]),
-        });
-      }
-    }
-    return steps;
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return shared_draft_ == nullptr ? &mixed_batch_ : nullptr;
   }
+  [[nodiscard]] const JointPrefillCapable* JointPrefillOps()
+      const noexcept override {
+    return shared_draft_ == nullptr ? &joint_prefill_ : nullptr;
+  }
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return shared_draft_ != nullptr ? &batched_decode_ : nullptr;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return shared_draft_ == nullptr ? &batched_advance_ : nullptr;
+  }
+
+  struct BatchedDecodeImpl final : public BatchedDecodeCapable {
+    const GlimmerTextRunner* owner;
+    explicit BatchedDecodeImpl(const GlimmerTextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 8u; }
+    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+        std::span<const TextRunnerDecode> decodes) const override {
+      if (decodes.size() < 2) {
+        return SerialDecodeBatch(*owner, decodes);
+      }
+      // Several resident requests share one draft model, so drafting serializes
+      // them (every switch re-primes the draft) and each round wastes a verify
+      // pass: 4 clients measured 8 tok/s against 35 tok/s plain-batched. Past one
+      // request the lanes drop to plain batched decode for the rest of their
+      // generation: forward each lane's committed-but-pending token, then share
+      // one weight read per step like the non-speculative runner.
+      if (owner->shared_draft_ != nullptr) {
+        std::vector<TextDecodeStep> spec_steps;
+        if (owner->TrySpeculativeBatch(decodes, spec_steps)) return spec_steps;
+        owner->DemoteSpeculation(decodes);
+      }
+      std::vector<std::int32_t> pending;
+      pending.reserve(decodes.size());
+      std::vector<std::size_t> active;
+      active.reserve(decodes.size());
+      std::vector<TextDecodeStep> steps(decodes.size());
+      for (std::size_t index = 0; index < decodes.size(); ++index) {
+        auto& glimmer = RequireGlimmerState(decodes[index].state.get());
+        if (glimmer.position() >= owner->max_context_) {
+          steps[index] = {.stop = true};
+          continue;
+        }
+        const auto logits = glimmer.session().Logits();
+        if (logits.empty()) {
+          TextDecodeStep failed;
+          failed.failure = std::make_exception_ptr(
+              std::runtime_error("Glimmer batched decode has no logits"));
+          steps[index] = std::move(failed);
+          continue;
+        }
+        const auto token = static_cast<std::int32_t>(
+            decodes[index].sampler.get().Sample(logits));
+        if (glimmer.stop_at_eos() && owner->IsTurnStopToken(token)) {
+          steps[index] = {.stop = true};
+          continue;
+        }
+        pending.push_back(token);
+        active.push_back(index);
+      }
+      if (!active.empty()) {
+        std::vector<GlimmerSession::BatchItem> items;
+        items.reserve(active.size());
+        for (std::size_t k = 0; k < active.size(); ++k) {
+          auto& glimmer = RequireGlimmerState(decodes[active[k]].state.get());
+          items.push_back({&glimmer.session(),
+                           std::span<const std::int32_t>(&pending[k], 1)});
+        }
+        std::string error;
+        if (!GlimmerSession::DecodeBatch(items, &error)) {
+          return SerialDecodeBatch(*owner, decodes);
+        }
+        for (std::size_t k = 0; k < active.size(); ++k) {
+          const std::size_t lane = active[k];
+          auto& glimmer = RequireGlimmerState(decodes[lane].state.get());
+          glimmer.set_position(glimmer.position() + 1);
+          steps[lane].selections.push_back(TextDecodeSelection{
+              .stop = false,
+              .token = static_cast<TextRunnerToken>(pending[k]),
+              .piece = owner->DecodeToken(glimmer, pending[k]),
+          });
+        }
+      }
+      return steps;
+    }
+  };
 
   // Plain-token advance for every lane through one layer-synchronous engine
   // pass (StepBatchExact: per-item arithmetic bit-identical to Advance). The
   // engine validates before mutating, so a refusal reruns serially with nothing
   // half-applied. A shared draft keeps the serial path (Advance there also
   // feeds the speculative bookkeeping).
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2 || shared_draft_ != nullptr ||
-        advances.size() > kGlimmerMaxBatchLanes) {
-      return SerialAdvanceBatch(advances);
-    }
-    std::vector<std::int32_t> tokens(advances.size());
-    std::vector<GlimmerSession::BatchItem> items;
-    items.reserve(advances.size());
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (advances[i].token > static_cast<TextRunnerToken>(
-                                  std::numeric_limits<std::int32_t>::max())) {
-        return SerialAdvanceBatch(
-            advances);  // serial path reports the per-lane error
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const GlimmerTextRunner* owner;
+    explicit BatchedAdvanceImpl(const GlimmerTextRunner* o) : owner(o) {}
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      if (advances.size() < 2 || owner->shared_draft_ != nullptr ||
+          advances.size() > kGlimmerMaxBatchLanes) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
       }
-      tokens[i] = static_cast<std::int32_t>(advances[i].token);
-      auto& glimmer = RequireGlimmerState(advances[i].state.get());
-      for (std::size_t j = 0; j < i; ++j) {
-        if (&advances[j].state.get() == &advances[i].state.get())
-          return SerialAdvanceBatch(advances);
+      std::vector<std::int32_t> tokens(advances.size());
+      std::vector<GlimmerSession::BatchItem> items;
+      items.reserve(advances.size());
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        if (advances[i].token > static_cast<TextRunnerToken>(
+                                    std::numeric_limits<std::int32_t>::max())) {
+          SerialAdvanceBatch(
+              *owner, advances);  // serial path reports the per-lane error
+          return;
+        }
+        tokens[i] = static_cast<std::int32_t>(advances[i].token);
+        auto& glimmer = RequireGlimmerState(advances[i].state.get());
+        for (std::size_t j = 0; j < i; ++j) {
+          if (&advances[j].state.get() == &advances[i].state.get()) {
+            SerialAdvanceBatch(*owner, advances);
+            return;
+          }
+        }
+        items.push_back(
+            {&glimmer.session(), std::span<const std::int32_t>(&tokens[i], 1)});
       }
-      items.push_back(
-          {&glimmer.session(), std::span<const std::int32_t>(&tokens[i], 1)});
+      std::string error;
+      if (!GlimmerSession::StepBatchExact(items, &error)) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
+      }
+      for (const auto& advance : advances) {
+        auto& glimmer = RequireGlimmerState(advance.state.get());
+        glimmer.set_position(glimmer.position() + 1);
+      }
     }
-    std::string error;
-    if (!GlimmerSession::StepBatchExact(items, &error)) {
-      return SerialAdvanceBatch(advances);
-    }
-    for (const auto& advance : advances) {
-      auto& glimmer = RequireGlimmerState(advance.state.get());
-      glimmer.set_position(glimmer.position() + 1);
-    }
-  }
+  };
 
   // Several prefilling requests advance one chunk each in ONE layer-synchronous engine pass (rows concatenated: every
   // weight is read once). Lanes are taken in order until the engine's chunk-row cap is full; the rest keep ran=false.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    const auto refuse = [&](const std::string& why) {
-      throw MixedBatchRefused(why);
-    };
-    if (shared_draft_ != nullptr || lanes.size() < 2 ||
-        lanes.size() > kGlimmerMaxBatchLanes)
-      refuse("glimmer multi-prefill preconditions unmet");
-    const std::size_t cap = GlimmerSession::PrefillChunkRows();
-    std::size_t total = 0;
-    std::vector<std::size_t> chosen, consumed_rows;
-    std::vector<std::vector<std::int32_t>> prefixes;
-    for (std::size_t i = 0; i < lanes.size(); ++i) {
-      auto& lane = lanes[i];
-      auto& st = RequireGlimmerState(lane.state.get());
-      if (st.has_images())
-        refuse("glimmer multi-prefill does not carry image rows");
-      if (lane.offset != st.position() || lane.offset >= lane.prompt.size() ||
-          lane.max_input_tokens == 0)
-        continue;
-      std::size_t consumed = std::min(
-          {lane.max_input_tokens, lane.prompt.size() - lane.offset,
-           kGlimmerMaxChunkRows});
-      if (total + consumed > cap) {
-        if (cap <= total || cap - total < 16)
-          break;
-        consumed = cap - total;
+  struct JointPrefillImpl final : public JointPrefillCapable {
+    const GlimmerTextRunner* owner;
+    explicit JointPrefillImpl(const GlimmerTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus PrefillChunks(
+        std::span<TextRunnerPrefillLane> lanes) const override {
+      if (owner->shared_draft_ != nullptr || lanes.size() < 2 ||
+          lanes.size() > kGlimmerMaxBatchLanes)
+        return BatchExecStatus::kRefused;
+      const std::size_t cap = GlimmerSession::PrefillChunkRows();
+      std::size_t total = 0;
+      std::vector<std::size_t> chosen, consumed_rows;
+      std::vector<std::vector<std::int32_t>> prefixes;
+      for (std::size_t i = 0; i < lanes.size(); ++i) {
+        auto& lane = lanes[i];
+        auto& st = RequireGlimmerState(lane.state.get());
+        if (st.has_images())
+          return BatchExecStatus::kRefused;
+        if (lane.offset != st.position() || lane.offset >= lane.prompt.size() ||
+            lane.max_input_tokens == 0)
+          continue;
+        std::size_t consumed = std::min(
+            {lane.max_input_tokens, lane.prompt.size() - lane.offset,
+             kGlimmerMaxChunkRows});
+        if (total + consumed > cap) {
+          if (cap <= total || cap - total < 16)
+            break;
+          consumed = cap - total;
+        }
+        if (lane.offset + consumed > owner->max_context_)
+          continue;
+        total += consumed;
+        chosen.push_back(i);
+        consumed_rows.push_back(consumed);
       }
-      if (lane.offset + consumed > max_context_)
-        continue;
-      total += consumed;
-      chosen.push_back(i);
-      consumed_rows.push_back(consumed);
+      if (chosen.size() < 2)
+        return BatchExecStatus::kRefused;
+      prefixes.reserve(chosen.size());
+      std::vector<GlimmerSession::ChunkItem> chunks;
+      chunks.reserve(chosen.size());
+      for (std::size_t k = 0; k < chosen.size(); ++k) {
+        auto& lane = lanes[chosen[k]];
+        prefixes.push_back(GlimmerEngineTokens(
+            lane.prompt.first(lane.offset + consumed_rows[k])));
+        chunks.push_back({&RequireGlimmerState(lane.state.get()).session(),
+                          std::span<const std::int32_t>(prefixes.back()),
+                          lane.offset});
+      }
+      std::string error;
+      const auto status = GlimmerSession::PrefillBatch(chunks, &error);
+      if (status != BatchExecStatus::kExecuted) {
+        if (status == BatchExecStatus::kRefused)
+          return BatchExecStatus::kRefused;
+        for (const auto idx : chosen)
+          RequireGlimmerState(lanes[idx].state.get()).set_position(0);
+        throw std::runtime_error("Glimmer multi-prefill failed: " + error);
+      }
+      for (std::size_t k = 0; k < chosen.size(); ++k) {
+        auto& lane = lanes[chosen[k]];
+        const std::size_t next = lane.offset + consumed_rows[k];
+        RequireGlimmerState(lane.state.get()).set_position(next);
+        lane.step = {.consumed_tokens = consumed_rows[k],
+                     .decode_ready = next == lane.prompt.size()};
+        lane.ran = true;
+      }
+      return BatchExecStatus::kExecuted;
     }
-    if (chosen.size() < 2)
-      refuse("glimmer multi-prefill has fewer than two eligible lanes");
-    prefixes.reserve(chosen.size());
-    std::vector<GlimmerSession::ChunkItem> chunks;
-    chunks.reserve(chosen.size());
-    for (std::size_t k = 0; k < chosen.size(); ++k) {
-      auto& lane = lanes[chosen[k]];
-      prefixes.push_back(GlimmerEngineTokens(
-          lane.prompt.first(lane.offset + consumed_rows[k])));
-      chunks.push_back({&RequireGlimmerState(lane.state.get()).session(),
-                        std::span<const std::int32_t>(prefixes.back()),
-                        lane.offset});
-    }
-    std::string error;
-    bool refused = false;
-    if (!GlimmerSession::PrefillBatch(chunks, &error, &refused)) {
-      if (refused)
-        refuse("glimmer multi-prefill refused: " + error);
-      for (const auto idx : chosen)
-        RequireGlimmerState(lanes[idx].state.get()).set_position(0);
-      throw std::runtime_error("Glimmer multi-prefill failed: " + error);
-    }
-    for (std::size_t k = 0; k < chosen.size(); ++k) {
-      auto& lane = lanes[chosen[k]];
-      const std::size_t next = lane.offset + consumed_rows[k];
-      RequireGlimmerState(lane.state.get()).set_position(next);
-      lane.step = {.consumed_tokens = consumed_rows[k],
-                   .decode_ready = next == lane.prompt.size()};
-      lane.ran = true;
-    }
-    return true;
-  }
+  };
+
   // Merged plain-advance + prefill chunk: the chunk rows ride the same
   // layer-synchronous engine pass as the single-token advances. Bit-identical
   // to Prefill (Sync of the same delta) followed by AdvanceBatch; the chunk is
   // capped at the engine's 512-row step, which only matters when the scheduler
   // budget exceeds it (the remainder goes through the next call). Refuses with
   // nothing mutated for shapes the engine step cannot host.
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    static const bool trace =
-        std::getenv("MBUFO_GLIMMER_MIXED_TRACE") != nullptr;
-    const auto refuse = [&](const std::string& why) {
+  struct MixedBatchImpl final : public MixedBatchCapable {
+    const GlimmerTextRunner* owner;
+    explicit MixedBatchImpl(const GlimmerTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      static const bool trace =
+          std::getenv("MBUFO_GLIMMER_MIXED_TRACE") != nullptr;
+      const auto refuse = [&](const char* why) {
+        if (trace)
+          std::fprintf(stderr, "[glimmer-mixed] refused: %s\n", why);
+        return BatchExecStatus::kRefused;
+      };
+      auto& chunk_state = RequireGlimmerState(prefill_state);
+      if (chunk_state.has_images())
+        return refuse("glimmer mixed batch does not carry image rows");
       if (trace)
-        std::fprintf(stderr, "[glimmer-mixed] refused: %s\n", why.c_str());
-      throw MixedBatchRefused(why);
-    };
-    auto& chunk_state = RequireGlimmerState(prefill_state);
-    if (chunk_state.has_images())
-      refuse("glimmer mixed batch does not carry image rows");
-    if (trace)
-      std::fprintf(stderr,
-                   "[glimmer-mixed] enter lanes=%zu offset=%zu pos=%zu\n",
-                   advances.size(), offset, chunk_state.position());
-    if (shared_draft_ != nullptr || advances.empty() ||
-        advances.size() + 1 > kGlimmerMaxBatchLanes ||
-        offset != chunk_state.position() || offset >= prompt.size() ||
-        max_input_tokens == 0) {
-      refuse("glimmer mixed batch preconditions unmet");
-    }
-    const std::size_t consumed = std::min(
-        {max_input_tokens, prompt.size() - offset, kGlimmerMaxChunkRows});
-    const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_)
-      refuse("glimmer mixed chunk exceeds the served context");
-    std::vector<std::int32_t> tokens(advances.size());
-    std::vector<GlimmerSession::BatchItem> items;
-    items.reserve(advances.size());
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (advances[i].token > static_cast<TextRunnerToken>(
-                                  std::numeric_limits<std::int32_t>::max())) {
-        refuse("glimmer mixed token exceeds engine range");
+        std::fprintf(stderr,
+                     "[glimmer-mixed] enter lanes=%zu offset=%zu pos=%zu\n",
+                     advances.size(), offset, chunk_state.position());
+      if (owner->shared_draft_ != nullptr || advances.empty() ||
+          advances.size() + 1 > kGlimmerMaxBatchLanes ||
+          offset != chunk_state.position() || offset >= prompt.size() ||
+          max_input_tokens == 0) {
+        return refuse("glimmer mixed batch preconditions unmet");
       }
-      tokens[i] = static_cast<std::int32_t>(advances[i].token);
-      auto* lane = &RequireGlimmerState(advances[i].state.get());
-      if (lane == &chunk_state)
-        refuse("glimmer mixed batch lane is the prefill state");
-      for (std::size_t j = 0; j < i; ++j) {
-        if (&advances[j].state.get() == &advances[i].state.get())
-          refuse("glimmer mixed batch has a duplicate lane");
-      }
-      items.push_back(
-          {&lane->session(), std::span<const std::int32_t>(&tokens[i], 1)});
-    }
-    const auto prefix = GlimmerEngineTokens(prompt.first(next_position));
-    GlimmerSession::ChunkItem chunk{
-        &chunk_state.session(), std::span<const std::int32_t>(prefix), offset};
-    std::string error;
-    bool refused = false;
-    if (!GlimmerSession::DecodeBatchWithChunk(items, chunk, &error, &refused)) {
-      if (refused)
-        refuse("glimmer mixed batch refused: " + error);
-      // The engine validated up front, so a failure here is mid-pass: no lane
-      // can be trusted to have advanced.
-      chunk_state.set_position(0);
+      const std::size_t consumed = std::min(
+          {max_input_tokens, prompt.size() - offset, kGlimmerMaxChunkRows});
+      const std::size_t next_position = offset + consumed;
+      if (next_position > owner->max_context_)
+        return refuse("glimmer mixed chunk exceeds the served context");
+      std::vector<std::int32_t> tokens(advances.size());
+      std::vector<GlimmerSession::BatchItem> items;
+      items.reserve(advances.size());
       for (std::size_t i = 0; i < advances.size(); ++i) {
-        advance_failures[i] = std::make_exception_ptr(
-            std::runtime_error("Glimmer mixed advance failed: " + error));
+        if (advances[i].token > static_cast<TextRunnerToken>(
+                                    std::numeric_limits<std::int32_t>::max())) {
+          return refuse("glimmer mixed token exceeds engine range");
+        }
+        tokens[i] = static_cast<std::int32_t>(advances[i].token);
+        auto* lane = &RequireGlimmerState(advances[i].state.get());
+        if (lane == &chunk_state)
+          return refuse("glimmer mixed batch lane is the prefill state");
+        for (std::size_t j = 0; j < i; ++j) {
+          if (&advances[j].state.get() == &advances[i].state.get())
+            return refuse("glimmer mixed batch has a duplicate lane");
+        }
+        items.push_back(
+            {&lane->session(), std::span<const std::int32_t>(&tokens[i], 1)});
       }
-      return false;
+      const auto prefix = GlimmerEngineTokens(prompt.first(next_position));
+      GlimmerSession::ChunkItem chunk{
+          &chunk_state.session(), std::span<const std::int32_t>(prefix), offset};
+      std::string error;
+      const auto status =
+          GlimmerSession::DecodeBatchWithChunk(items, chunk, &error);
+      if (status != BatchExecStatus::kExecuted) {
+        if (status == BatchExecStatus::kRefused)
+          return refuse(error.c_str());
+        // The engine validated up front, so a failure here is mid-pass: no lane
+        // can be trusted to have advanced.
+        chunk_state.set_position(0);
+        for (std::size_t i = 0; i < advances.size(); ++i) {
+          advance_failures[i] = std::make_exception_ptr(
+              std::runtime_error("Glimmer mixed advance failed: " + error));
+        }
+        return BatchExecStatus::kError;
+      }
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        advance_failures[i] = nullptr;
+        auto& lane = RequireGlimmerState(advances[i].state.get());
+        lane.set_position(lane.position() + 1);
+      }
+      chunk_state.set_position(next_position);
+      chunk_step = {.consumed_tokens = consumed,
+                    .decode_ready = next_position == prompt.size()};
+      if (trace) {
+        std::fprintf(stderr, "[glimmer-mixed] lanes=%zu chunk=%zu offset=%zu\n",
+                     advances.size(), consumed, offset);
+      }
+      return BatchExecStatus::kExecuted;
     }
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      advance_failures[i] = nullptr;
-      auto& lane = RequireGlimmerState(advances[i].state.get());
-      lane.set_position(lane.position() + 1);
-    }
-    chunk_state.set_position(next_position);
-    chunk_step = {.consumed_tokens = consumed,
-                  .decode_ready = next_position == prompt.size()};
-    if (trace) {
-      std::fprintf(stderr, "[glimmer-mixed] lanes=%zu chunk=%zu offset=%zu\n",
-                   advances.size(), consumed, offset);
-    }
-    return true;
-  }
 
-  // The DFlash verify path is per-session (draft rounds are sequential per
-  // lane), so it cannot host a chunk.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&,
-      std::span<const TextRunnerToken>, std::size_t, std::size_t,
-      TextPrefillStep&) const override {
-    RefuseMixedBatch("glimmer has no merged multi-token decode");
-  }
+    // The DFlash verify path is per-session (draft rounds are sequential per
+    // lane), so it cannot host a chunk.
+    [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode>, TextRunnerState&,
+        std::span<const TextRunnerToken>, std::size_t, std::size_t,
+        TextPrefillStep&, std::vector<TextDecodeStep>*) const override {
+      return BatchExecStatus::kRefused;
+    }
+  };
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -1876,6 +1914,10 @@ protected:
       throw std::logic_error("an image marker was lost in the chat template");
     return out;
   }
+  MixedBatchImpl mixed_batch_{this};
+  JointPrefillImpl joint_prefill_{this};
+  BatchedDecodeImpl batched_decode_{this};
+  BatchedAdvanceImpl batched_advance_{this};
 };
 
 // Plain (draft-less) Glimmer sessions: the whole computed state lives in the
@@ -1909,6 +1951,17 @@ public:
         ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
     return d;
   }
+
+  [[nodiscard]] const CooperativePrefillCapable* CooperativePrefillOps()
+      const noexcept override {
+    return &cooperative_prefill_;
+  }
+
+  struct CooperativePrefillImpl final : public CooperativePrefillCapable {
+    [[nodiscard]] bool SupportsPoll() const noexcept override { return true; }
+    [[nodiscard]] bool SupportsMarks() const noexcept override { return true; }
+  };
+  CooperativePrefillImpl cooperative_prefill_;
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(
       const TextRunnerState& state) const override {

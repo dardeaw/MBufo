@@ -227,129 +227,145 @@ public:
   // native. Native means one in-order engine pass with a single host sync in
   // which every lane keeps the exact single-session decode core and the chunk
   // keeps the prefill core (bit-identical to Evaluate / Sync; a fused
-  // weight-sharing GEMM is not). The multi-token merged entry point is an
-  // explicit refusal.
-  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return &mixed_batch_;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
+  }
   static constexpr std::size_t kMaxBatchLanes = 16;
 
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2 || advances.size() > kMaxBatchLanes)
-      return SerialAdvanceBatch(advances);
-    std::vector<LagunaSession*> lanes;
-    std::vector<std::int32_t> tokens;
-    lanes.reserve(advances.size());
-    tokens.reserve(advances.size());
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max()))
-        return SerialAdvanceBatch(
-            advances);  // the serial path reports the per-lane error
-      lanes.push_back(
-          &dynamic_cast<LagunaTextRunnerState&>(advance.state.get()).session());
-      tokens.push_back(static_cast<std::int32_t>(advance.token));
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const LagunaTextRunner* owner;
+    explicit BatchedAdvanceImpl(const LagunaTextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override {
+      return kMaxBatchLanes;
     }
-    std::string error;
-    bool refused = false;
-    if (!LagunaSession::AdvanceBatchWithChunk(lanes, tokens, nullptr, {}, 0,
-                                              &error, &refused)) {
-      if (refused)
-        return SerialAdvanceBatch(
-            advances);  // validated before any state moved
-      const auto failure = std::make_exception_ptr(
-          std::runtime_error("Laguna batch decode failed: " + error));
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      if (advances.size() < 2 || advances.size() > kMaxBatchLanes) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
+      }
+      std::vector<LagunaSession*> lanes;
+      std::vector<std::int32_t> tokens;
+      lanes.reserve(advances.size());
+      tokens.reserve(advances.size());
       for (const auto& advance : advances) {
-        if (!advance.failure)
-          std::rethrow_exception(failure);
-        *advance.failure = failure;
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max())) {
+          SerialAdvanceBatch(*owner, advances);
+          return;
+        }
+        lanes.push_back(
+            &dynamic_cast<LagunaTextRunnerState&>(advance.state.get())
+                 .session());
+        tokens.push_back(static_cast<std::int32_t>(advance.token));
       }
-      return;
+      std::string error;
+      const auto status = LagunaSession::AdvanceBatchWithChunk(
+          lanes, tokens, nullptr, {}, 0, &error);
+      if (status == BatchExecStatus::kRefused) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
+      }
+      if (status == BatchExecStatus::kError) {
+        const auto failure = std::make_exception_ptr(
+            std::runtime_error("Laguna batch decode failed: " + error));
+        for (const auto& advance : advances) {
+          if (!advance.failure) std::rethrow_exception(failure);
+          *advance.failure = failure;
+        }
+        return;
+      }
+      for (const auto& advance : advances) {
+        auto& st = dynamic_cast<LagunaTextRunnerState&>(advance.state.get());
+        st.set_position(st.position() + 1);
+      }
     }
-    for (const auto& advance : advances) {
-      auto& st = dynamic_cast<LagunaTextRunnerState&>(advance.state.get());
-      st.set_position(st.position() + 1);
-    }
-  }
+  };
 
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    auto& chunk = dynamic_cast<LagunaTextRunnerState&>(prefill_state);
-    if (advances.empty() || advances.size() > kMaxBatchLanes ||
-        offset != chunk.position() || offset >= prompt.size() ||
-        max_input_tokens == 0)
-      throw MixedBatchRefused("laguna mixed batch preconditions unmet");
-    const std::size_t consumed =
-        std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
-                               LagunaSession::MaxChunkTokens()});
-    const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_)
-      throw MixedBatchRefused("laguna mixed batch prompt exceeds context");
-    std::vector<LagunaSession*> lanes;
-    std::vector<std::int32_t> tokens;
-    lanes.reserve(advances.size());
-    tokens.reserve(advances.size());
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max()))
-        throw MixedBatchRefused("laguna mixed batch token exceeds range");
-      auto& lane = dynamic_cast<LagunaTextRunnerState&>(advance.state.get());
-      if (&lane == &chunk)
-        throw MixedBatchRefused("laguna mixed batch lane is the chunk state");
-      lanes.push_back(&lane.session());
-      tokens.push_back(static_cast<std::int32_t>(advance.token));
-    }
-    std::vector<std::int32_t> prefix;
-    prefix.reserve(next_position);
-    for (std::size_t i = 0; i < next_position; ++i)
-      prefix.push_back(static_cast<std::int32_t>(prompt[i]));
-    std::string error;
-    bool refused = false;
-    if (!LagunaSession::AdvanceBatchWithChunk(lanes, tokens, &chunk.session(),
-                                              prefix, offset, &error,
-                                              &refused)) {
-      if (refused)
-        throw MixedBatchRefused("laguna mixed batch refused cleanly: " + error);
-      // Mid-pass: no lane or chunk can be trusted; mirror a failed Prefill /
-      // Advance.
-      chunk.set_position(0);
-      const auto failure = std::make_exception_ptr(
-          std::runtime_error("Laguna mixed advance failed: " + error));
+  struct MixedBatchImpl final : public MixedBatchCapable {
+    const LagunaTextRunner* owner;
+    explicit MixedBatchImpl(const LagunaTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      auto& chunk = dynamic_cast<LagunaTextRunnerState&>(prefill_state);
+      if (advances.empty() || advances.size() > kMaxBatchLanes ||
+          offset != chunk.position() || offset >= prompt.size() ||
+          max_input_tokens == 0)
+        return BatchExecStatus::kRefused;
+      const std::size_t consumed =
+          std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
+                                 LagunaSession::MaxChunkTokens()});
+      const std::size_t next_position = offset + consumed;
+      if (next_position > owner->max_context_)
+        return BatchExecStatus::kRefused;
+      std::vector<LagunaSession*> lanes;
+      std::vector<std::int32_t> tokens;
+      lanes.reserve(advances.size());
+      tokens.reserve(advances.size());
+      for (const auto& advance : advances) {
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max()))
+          return BatchExecStatus::kRefused;
+        auto& lane =
+            dynamic_cast<LagunaTextRunnerState&>(advance.state.get());
+        if (&lane == &chunk) return BatchExecStatus::kRefused;
+        lanes.push_back(&lane.session());
+        tokens.push_back(static_cast<std::int32_t>(advance.token));
+      }
+      std::vector<std::int32_t> prefix;
+      prefix.reserve(next_position);
+      for (std::size_t i = 0; i < next_position; ++i)
+        prefix.push_back(static_cast<std::int32_t>(prompt[i]));
+      std::string error;
+      const auto status = LagunaSession::AdvanceBatchWithChunk(
+          lanes, tokens, &chunk.session(), prefix, offset, &error);
+      if (status == BatchExecStatus::kRefused) {
+        return BatchExecStatus::kRefused;
+      }
+      if (status == BatchExecStatus::kError) {
+        chunk.set_position(0);
+        const auto failure = std::make_exception_ptr(
+            std::runtime_error("Laguna mixed advance failed: " + error));
+        for (std::size_t i = 0; i < advances.size(); ++i) {
+          if (i < advance_failures.size()) advance_failures[i] = failure;
+        }
+        return BatchExecStatus::kError;
+      }
       for (std::size_t i = 0; i < advances.size(); ++i) {
-        if (i < advance_failures.size())
-          advance_failures[i] = failure;
+        if (i < advance_failures.size()) advance_failures[i] = nullptr;
+        auto& lane =
+            dynamic_cast<LagunaTextRunnerState&>(advances[i].state.get());
+        lane.set_position(lane.position() + 1);
       }
-      return false;
+      chunk.set_position(next_position);
+      chunk_step = {.consumed_tokens = consumed,
+                    .decode_ready = next_position == prompt.size()};
+      static const bool trace =
+          std::getenv("MBUFO_LAGUNA_MIXED_TRACE") != nullptr;
+      if (trace)
+        std::fprintf(stderr, "[laguna-mixed] lanes=%zu chunk=%zu offset=%zu\n",
+                     advances.size(), consumed, offset);
+      return BatchExecStatus::kExecuted;
     }
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (i < advance_failures.size())
-        advance_failures[i] = nullptr;
-      auto& lane =
-          dynamic_cast<LagunaTextRunnerState&>(advances[i].state.get());
-      lane.set_position(lane.position() + 1);
-    }
-    chunk.set_position(next_position);
-    chunk_step = {.consumed_tokens = consumed,
-                  .decode_ready = next_position == prompt.size()};
-    static const bool trace =
-        std::getenv("MBUFO_LAGUNA_MIXED_TRACE") != nullptr;
-    if (trace)
-      std::fprintf(stderr, "[laguna-mixed] lanes=%zu chunk=%zu offset=%zu\n",
-                   advances.size(), consumed, offset);
-    return true;
-  }
 
-  // Laguna has no multi-token decode, so there is no verify pass a chunk could
-  // ride: explicit refusal.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&,
-      std::span<const TextRunnerToken>, std::size_t, std::size_t,
-      TextPrefillStep&) const override {
-    RefuseMixedBatch("laguna has no merged multi-token decode");
-  }
+    [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode>, TextRunnerState&,
+        std::span<const TextRunnerToken>, std::size_t, std::size_t,
+        TextPrefillStep&, std::vector<TextDecodeStep>*) const override {
+      return BatchExecStatus::kRefused;
+    }
+  };
+  MixedBatchImpl mixed_batch_{this};
+  BatchedAdvanceImpl batched_advance_{this};
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
     return core::compute::flash_sink::FlashSinkDecodeKernelSingleton();
@@ -502,12 +518,6 @@ public:
       return true;
     return std::ranges::find(turn_stops_, token) != turn_stops_.end();
   }
-  // Concurrent prompts: per-lane Prefill in one call (PrefillLanesViaPrefill); parity, interface wired.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    return PrefillLanesViaPrefill(lanes);
-  }
-
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {

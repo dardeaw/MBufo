@@ -272,9 +272,6 @@ class Lfm3TextRunner final : public HipTextModelRunner,
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
-  MBUFO_RUNNER_SERIAL_ADVANCE_BATCH();
-  MBUFO_RUNNER_NO_MIXED_BATCH();
 
   Lfm3TextRunner(std::shared_ptr<Lfm3Model> model, std::uint32_t max_context)
       : model_(std::move(model)), max_context_(max_context) {}
@@ -520,12 +517,6 @@ class Lfm3TextRunner final : public HipTextModelRunner,
 
   [[nodiscard]] std::string DecodeToken(std::int32_t token) const {
     return model_->Decode(std::span<const std::int32_t>(&token, 1));
-  }
-
-  // Concurrent prompts: per-lane Prefill in one call (PrefillLanesViaPrefill); parity, interface wired.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    return PrefillLanesViaPrefill(lanes);
   }
 
   [[nodiscard]] TextPrefillStep Prefill(

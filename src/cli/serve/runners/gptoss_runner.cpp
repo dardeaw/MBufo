@@ -367,167 +367,180 @@ public:
     return model_.get();
   }
   // Batch contract (see TextModelRunner): serial DecodeBatch (no multi-token
-  // decode); native AdvanceBatch and AdvanceBatchWithPrefillChunk (one
-  // layer-synchronous engine pass, every lane on its own single-token decode
-  // core, bit-identical to serial); DecodeBatchWithPrefillChunk refuses.
-  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
-
-  // Plain advance of every lane in one layer-synchronous engine pass. The
-  // engine validates before touching state, so a refusal reruns serially.
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2)
-      return SerialAdvanceBatch(advances);
-    std::vector<GptOssSession*> lanes;
-    std::vector<std::int32_t> tokens;
-    lanes.reserve(advances.size());
-    tokens.reserve(advances.size());
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max()))
-        return SerialAdvanceBatch(
-            advances);  // serial path reports the lane error
-      lanes.push_back(&RequireGptOssState(advance.state.get()).session());
-      tokens.push_back(static_cast<std::int32_t>(advance.token));
-    }
-    std::string error;
-    if (!GptOssSession::EvaluateBatch(lanes, tokens, &error))
-      return SerialAdvanceBatch(advances);
-    for (const auto& advance : advances) {
-      auto& lane = RequireGptOssState(advance.state.get());
-      lane.set_position(lane.position() + 1);
-    }
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return &mixed_batch_;
+  }
+  [[nodiscard]] const JointPrefillCapable* JointPrefillOps()
+      const noexcept override {
+    return &joint_prefill_;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
   }
 
-  // Merged plain-advance + prefill chunk. Output equals Prefill (Sync) of the
-  // chunk followed by the serial Advance of every lane. The chunk stays
-  // inside one engine prefill block (Sync cuts blocks at multiples of the
-  // chunk size from 0), so it may consume fewer tokens than budgeted. An
-  // engine refusal happens before any state is touched.
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    auto& chunk = RequireGptOssState(prefill_state);
-    if (advances.empty() || offset != chunk.position() ||
-        offset >= prompt.size() || max_input_tokens == 0)
-      throw MixedBatchRefused("gptoss mixed batch preconditions unmet");
-    const std::size_t consumed =
-        std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
-                               GptOssSession::MixedChunkEnd(offset) - offset});
-    const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_)
-      throw MixedBatchRefused("gptoss mixed batch prompt exceeds context");
-    std::vector<GptOssSession*> lanes;
-    std::vector<std::int32_t> tokens;
-    lanes.reserve(advances.size());
-    tokens.reserve(advances.size());
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max()))
-        throw MixedBatchRefused("gptoss mixed batch token exceeds range");
-      auto& lane = RequireGptOssState(advance.state.get());
-      if (&lane == &chunk)
-        throw MixedBatchRefused("gptoss mixed batch lane is the chunk state");
-      lanes.push_back(&lane.session());
-      tokens.push_back(static_cast<std::int32_t>(advance.token));
-    }
-    const auto prefix = GptOssEngineTokens(prompt.first(next_position));
-    std::string error;
-    if (!GptOssSession::EvaluateBatchWithChunk(lanes, tokens, &chunk.session(),
-                                               prefix, offset, &error)) {
-      throw MixedBatchRefused("gptoss mixed batch refused cleanly: " + error);
-    }
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (i < advance_failures.size())
-        advance_failures[i] = nullptr;
-      auto& lane = RequireGptOssState(advances[i].state.get());
-      lane.set_position(lane.position() + 1);
-    }
-    chunk.set_position(next_position);
-    chunk_step = {.consumed_tokens = consumed,
-                  .decode_ready = next_position == prompt.size()};
-    static const bool trace =
-        std::getenv("MBUFO_GPTOSS_MIXED_TRACE") != nullptr;
-    if (trace)
-      std::fprintf(stderr, "[gptoss-mixed] lanes=%zu chunk=%zu offset=%zu\n",
-                   advances.size(), consumed, offset);
-    return true;
-  }
-
-  // Concurrently admitted prompts: every lane's next chunk (kept inside one Sync block) runs in one
-  // layer-synchronous pass (GptOssSession::PrefillBatch). Each session still runs its own kernels, so
-  // this is parity with the serial path today; it wires the interface for a later cross-session GEMM stack.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    // Mirrors Prefill: the engine only computes whole prefill pieces (up to the last grid boundary at or before
-    // the consumed position, everything once the prompt is complete) and keeps the rest pending, so the pieces
-    // never depend on how the scheduler slices its budget. Lanes with nothing to compute only advance.
-    struct Plan {
-      std::size_t lane, consumed, from, to;
-    };
-    std::vector<Plan> plans;
-    std::size_t computing = 0;
-    for (std::size_t i = 0; i < lanes.size(); ++i) {
-      auto& lane = lanes[i];
-      auto& st = RequireGptOssState(lane.state.get());
-      if (lane.offset != st.position() || lane.offset >= lane.prompt.size() ||
-          lane.max_input_tokens == 0)
-        continue;
-      std::size_t consumed = std::min(lane.max_input_tokens, lane.prompt.size() - lane.offset);
-      const std::size_t next = lane.offset + consumed;
-      if (next > max_context_)
-        continue;
-      const std::size_t from = lane.offset == 0 ? 0 : st.session().Length();
-      std::size_t to = std::max(from, GptOssSession::PrefillTarget(next, lane.prompt.size()));
-      if (to > from) {
-        to = std::min(to, GptOssSession::MixedChunkEnd(from));  // one prefill piece per pass
-        if (to <= lane.offset)
-          continue;
-        consumed = to - lane.offset;
-        ++computing;
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const GptOssTextRunner* owner;
+    explicit BatchedAdvanceImpl(const GptOssTextRunner* o) : owner(o) {}
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      if (advances.size() < 2) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
       }
-      plans.push_back({i, consumed, from, to});
+      std::vector<GptOssSession*> lanes;
+      std::vector<std::int32_t> tokens;
+      lanes.reserve(advances.size());
+      tokens.reserve(advances.size());
+      for (const auto& advance : advances) {
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max())) {
+          SerialAdvanceBatch(*owner, advances);
+          return;
+        }
+        lanes.push_back(&RequireGptOssState(advance.state.get()).session());
+        tokens.push_back(static_cast<std::int32_t>(advance.token));
+      }
+      std::string error;
+      if (!GptOssSession::EvaluateBatch(lanes, tokens, &error)) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
+      }
+      for (const auto& advance : advances) {
+        auto& lane = RequireGptOssState(advance.state.get());
+        lane.set_position(lane.position() + 1);
+      }
     }
-    if (computing < 2)
-      throw MixedBatchRefused("gptoss multi-prefill has fewer than two computing lanes");
-    std::vector<std::vector<std::int32_t>> prefixes;
-    prefixes.reserve(plans.size());
-    std::vector<GptOssSession::ChunkItem> items;
-    for (const auto& plan : plans) {
-      if (plan.to <= plan.from)
-        continue;
-      auto& lane = lanes[plan.lane];
-      prefixes.push_back(GptOssEngineTokens(lane.prompt.first(plan.to)));
-      items.push_back({&RequireGptOssState(lane.state.get()).session(),
-                       std::span<const std::int32_t>(prefixes.back()), plan.from});
-    }
-    std::string error;
-    if (!GptOssSession::PrefillBatch(items, &error))
-      throw MixedBatchRefused("gptoss multi-prefill refused cleanly: " + error);
-    for (const auto& plan : plans) {
-      auto& lane = lanes[plan.lane];
-      const std::size_t next = lane.offset + plan.consumed;
-      RequireGptOssState(lane.state.get()).set_position(next);
-      lane.step = {.consumed_tokens = plan.consumed,
-                   .decode_ready = next == lane.prompt.size()};
-      lane.ran = true;
-    }
-    static const bool trace = std::getenv("MBUFO_GPTOSS_MIXED_TRACE") != nullptr;
-    if (trace)
-      std::fprintf(stderr, "[gptoss-multiprefill] lanes=%zu\n", items.size());
-    return true;
-  }
+  };
 
-  // GPT-OSS has no multi-token decode, so there is no verify pass to ride.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&,
-      std::span<const TextRunnerToken>, std::size_t, std::size_t,
-      TextPrefillStep&) const override {
-    RefuseMixedBatch("gptoss has no merged multi-token decode");
-  }
+  struct MixedBatchImpl final : public MixedBatchCapable {
+    const GptOssTextRunner* owner;
+    explicit MixedBatchImpl(const GptOssTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      auto& chunk = RequireGptOssState(prefill_state);
+      if (advances.empty() || offset != chunk.position() ||
+          offset >= prompt.size() || max_input_tokens == 0)
+        return BatchExecStatus::kRefused;
+      const std::size_t consumed =
+          std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
+                                 GptOssSession::MixedChunkEnd(offset) - offset});
+      const std::size_t next_position = offset + consumed;
+      if (next_position > owner->max_context_)
+        return BatchExecStatus::kRefused;
+      std::vector<GptOssSession*> lanes;
+      std::vector<std::int32_t> tokens;
+      lanes.reserve(advances.size());
+      tokens.reserve(advances.size());
+      for (const auto& advance : advances) {
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max()))
+          return BatchExecStatus::kRefused;
+        auto& lane = RequireGptOssState(advance.state.get());
+        if (&lane == &chunk)
+          return BatchExecStatus::kRefused;
+        lanes.push_back(&lane.session());
+        tokens.push_back(static_cast<std::int32_t>(advance.token));
+      }
+      const auto prefix = GptOssEngineTokens(prompt.first(next_position));
+      std::string error;
+      if (!GptOssSession::EvaluateBatchWithChunk(lanes, tokens, &chunk.session(),
+                                                 prefix, offset, &error)) {
+        return BatchExecStatus::kRefused;
+      }
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        if (i < advance_failures.size()) advance_failures[i] = nullptr;
+        auto& lane = RequireGptOssState(advances[i].state.get());
+        lane.set_position(lane.position() + 1);
+      }
+      chunk.set_position(next_position);
+      chunk_step = {.consumed_tokens = consumed,
+                    .decode_ready = next_position == prompt.size()};
+      static const bool trace =
+          std::getenv("MBUFO_GPTOSS_MIXED_TRACE") != nullptr;
+      if (trace)
+        std::fprintf(stderr, "[gptoss-mixed] lanes=%zu chunk=%zu offset=%zu\n",
+                     advances.size(), consumed, offset);
+      return BatchExecStatus::kExecuted;
+    }
+
+    [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode>, TextRunnerState&,
+        std::span<const TextRunnerToken>, std::size_t, std::size_t,
+        TextPrefillStep&, std::vector<TextDecodeStep>*) const override {
+      return BatchExecStatus::kRefused;
+    }
+  };
+
+  struct JointPrefillImpl final : public JointPrefillCapable {
+    const GptOssTextRunner* owner;
+    explicit JointPrefillImpl(const GptOssTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus PrefillChunks(
+        std::span<TextRunnerPrefillLane> lanes) const override {
+      struct Plan {
+        std::size_t lane, consumed, from, to;
+      };
+      std::vector<Plan> plans;
+      std::size_t computing = 0;
+      for (std::size_t i = 0; i < lanes.size(); ++i) {
+        auto& lane = lanes[i];
+        auto& st = RequireGptOssState(lane.state.get());
+        if (lane.offset != st.position() || lane.offset >= lane.prompt.size() ||
+            lane.max_input_tokens == 0)
+          continue;
+        std::size_t consumed =
+            std::min(lane.max_input_tokens, lane.prompt.size() - lane.offset);
+        const std::size_t next = lane.offset + consumed;
+        if (next > owner->max_context_) continue;
+        const std::size_t from = lane.offset == 0 ? 0 : st.session().Length();
+        std::size_t to = std::max(
+            from, GptOssSession::PrefillTarget(next, lane.prompt.size()));
+        if (to > from) {
+          to = std::min(to, GptOssSession::MixedChunkEnd(from));
+          if (to <= lane.offset) continue;
+          consumed = to - lane.offset;
+          ++computing;
+        }
+        plans.push_back({i, consumed, from, to});
+      }
+      if (computing < 2) return BatchExecStatus::kRefused;
+      std::vector<std::vector<std::int32_t>> prefixes;
+      prefixes.reserve(plans.size());
+      std::vector<GptOssSession::ChunkItem> items;
+      for (const auto& plan : plans) {
+        if (plan.to <= plan.from) continue;
+        auto& lane = lanes[plan.lane];
+        prefixes.push_back(GptOssEngineTokens(lane.prompt.first(plan.to)));
+        items.push_back({&RequireGptOssState(lane.state.get()).session(),
+                         std::span<const std::int32_t>(prefixes.back()),
+                         plan.from});
+      }
+      std::string error;
+      if (!GptOssSession::PrefillBatch(items, &error))
+        return BatchExecStatus::kRefused;
+      for (const auto& plan : plans) {
+        auto& lane = lanes[plan.lane];
+        const std::size_t next = lane.offset + plan.consumed;
+        RequireGptOssState(lane.state.get()).set_position(next);
+        lane.step = {.consumed_tokens = plan.consumed,
+                     .decode_ready = next == lane.prompt.size()};
+        lane.ran = true;
+      }
+      static const bool trace =
+          std::getenv("MBUFO_GPTOSS_MIXED_TRACE") != nullptr;
+      if (trace)
+        std::fprintf(stderr, "[gptoss-multiprefill] lanes=%zu\n", items.size());
+      return BatchExecStatus::kExecuted;
+    }
+  };
+  MixedBatchImpl mixed_batch_{this};
+  JointPrefillImpl joint_prefill_{this};
+  BatchedAdvanceImpl batched_advance_{this};
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
     return core::compute::flash_sink::FlashSinkDecodeKernelSingleton();

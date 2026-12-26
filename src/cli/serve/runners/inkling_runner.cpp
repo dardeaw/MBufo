@@ -376,176 +376,217 @@ public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): several requests share one forward
-  // pass, with or without another request's prefill chunk. With a drafter,
-  // every lane drafts and one pass verifies all proposals; lanes riding with a
-  // prefill chunk advance by one token.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2 || decodes.size() > kMaxBatchLanes)
-      return SerialDecodeBatch(decodes);
-    if (use_dspark()) {
-      std::vector<TextDecodeStep> steps;
-      steps.reserve(decodes.size());
-      for (std::size_t at = 0; at < decodes.size();
-           at += InklingSession::kMaxJointRounds) {
-        const auto group = decodes.subspan(
-            at, std::min(InklingSession::kMaxJointRounds, decodes.size() - at));
-        auto part = group.size() == 1 ? SerialDecodeBatch(group)
-                                      : SpeculativeBatch(group);
-        std::ranges::move(part, std::back_inserter(steps));
-      }
-      return steps;
-    }
-    std::vector<TextRunnerAdvance> advances;
-    std::vector<std::exception_ptr> failures(decodes.size());
-    auto steps = SelectBatch(decodes, failures, advances);
-    if (!advances.empty())
-      AdvanceBatch(advances);
-    SettleBatch(steps, failures, advances.size());
-    return steps;
+  // Batch capabilities exposed via B interfaces: several requests share one
+  // forward pass, with or without another request's prefill chunk. With
+  // DSpark, BatchedDecodeOps() drafts and verifies all proposals in one pass;
+  // BatchedAdvanceOps() and MixedBatchOps() handle single-token advance and
+  // merged advance + prefill chunk.
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return &mixed_batch_;
+  }
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return use_dspark() ? &batched_decode_ : nullptr;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
   }
 
   static constexpr std::size_t kMaxBatchLanes = 16;
 
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2 || advances.size() > kMaxBatchLanes)
-      return SerialAdvanceBatch(advances);
-    std::vector<InklingSession*> lanes;
-    std::vector<std::int32_t> tokens;
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max()))
-        return SerialAdvanceBatch(advances);
-      lanes.push_back(
-          &dynamic_cast<InklingTextRunnerState&>(advance.state.get())
-               .session());
-      tokens.push_back(static_cast<std::int32_t>(advance.token));
+  struct BatchedDecodeImpl final : public BatchedDecodeCapable {
+    const InklingTextRunner* owner;
+    explicit BatchedDecodeImpl(const InklingTextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override {
+      return kMaxBatchLanes;
     }
-    std::string error;
-    bool refused = false;
-    if (!InklingSession::AdvanceBatchWithChunk(lanes, tokens, nullptr, {},
-                                               &error, &refused)) {
-      if (refused)
-        return SerialAdvanceBatch(advances);
-      const auto failure = std::make_exception_ptr(
-          std::runtime_error("Inkling batch decode failed: " + error));
-      for (const auto& advance : advances) {
-        if (!advance.failure)
-          std::rethrow_exception(failure);
-        *advance.failure = failure;
+    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+        std::span<const TextRunnerDecode> decodes) const override {
+      if (decodes.size() < 2 || decodes.size() > kMaxBatchLanes)
+        return SerialDecodeBatch(*owner, decodes);
+      if (owner->use_dspark()) {
+        std::vector<TextDecodeStep> steps;
+        steps.reserve(decodes.size());
+        for (std::size_t at = 0; at < decodes.size();
+             at += InklingSession::kMaxJointRounds) {
+          const auto group = decodes.subspan(
+              at,
+              std::min(InklingSession::kMaxJointRounds, decodes.size() - at));
+          auto part = group.size() == 1 ? SerialDecodeBatch(*owner, group)
+                                        : owner->SpeculativeBatch(group);
+          std::ranges::move(part, std::back_inserter(steps));
+        }
+        return steps;
       }
-      return;
+      std::vector<TextRunnerAdvance> advances;
+      std::vector<std::exception_ptr> failures(decodes.size());
+      auto steps = owner->SelectBatch(decodes, failures, advances);
+      if (!advances.empty())
+        owner->batched_advance_.AdvanceBatch(advances);
+      SettleBatch(steps, failures, advances.size());
+      return steps;
     }
-    for (const auto& advance : advances) {
-      auto& st = dynamic_cast<InklingTextRunnerState&>(advance.state.get());
-      st.set_position(st.position() + 1);
-    }
-  }
+  };
 
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    auto& chunk = dynamic_cast<InklingTextRunnerState&>(prefill_state);
-    if (advances.empty() || advances.size() > kMaxBatchLanes ||
-        offset != chunk.position() || offset >= prompt.size() ||
-        max_input_tokens == 0)
-      throw MixedBatchRefused("inkling mixed batch preconditions unmet");
-    const std::size_t consumed =
-        std::min(max_input_tokens, prompt.size() - offset);
-    const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_)
-      throw MixedBatchRefused("inkling mixed batch prompt exceeds context");
-    std::vector<InklingSession*> lanes;
-    std::vector<std::int32_t> tokens;
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max()))
-        throw MixedBatchRefused("inkling mixed batch token exceeds range");
-      auto& lane = dynamic_cast<InklingTextRunnerState&>(advance.state.get());
-      if (&lane == &chunk)
-        throw MixedBatchRefused("inkling mixed batch lane is the chunk state");
-      lanes.push_back(&lane.session());
-      tokens.push_back(static_cast<std::int32_t>(advance.token));
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const InklingTextRunner* owner;
+    explicit BatchedAdvanceImpl(const InklingTextRunner* o) : owner(o) {}
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      if (advances.size() < 2 || advances.size() > kMaxBatchLanes) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
+      }
+      std::vector<InklingSession*> lanes;
+      std::vector<std::int32_t> tokens;
+      for (const auto& advance : advances) {
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max())) {
+          SerialAdvanceBatch(*owner, advances);
+          return;
+        }
+        lanes.push_back(
+            &dynamic_cast<InklingTextRunnerState&>(advance.state.get())
+                 .session());
+        tokens.push_back(static_cast<std::int32_t>(advance.token));
+      }
+      std::string error;
+      const auto status = InklingSession::AdvanceBatchWithChunk(
+          lanes, tokens, nullptr, {}, &error);
+      if (status != BatchExecStatus::kExecuted) {
+        if (status == BatchExecStatus::kRefused) {
+          SerialAdvanceBatch(*owner, advances);
+          return;
+        }
+        const auto failure = std::make_exception_ptr(
+            std::runtime_error("Inkling batch decode failed: " + error));
+        for (const auto& advance : advances) {
+          if (!advance.failure)
+            std::rethrow_exception(failure);
+          *advance.failure = failure;
+        }
+        return;
+      }
+      for (const auto& advance : advances) {
+        auto& st =
+            dynamic_cast<InklingTextRunnerState&>(advance.state.get());
+        st.set_position(st.position() + 1);
+      }
     }
-    std::vector<std::int32_t> prefix;
-    prefix.reserve(next_position);
-    for (std::size_t i = 0; i < next_position; ++i)
-      prefix.push_back(static_cast<std::int32_t>(prompt[i]));
-    std::string error;
-    bool refused = false;
-    if (!InklingSession::AdvanceBatchWithChunk(lanes, tokens, &chunk.session(),
-                                               prefix, &error, &refused)) {
-      if (refused)
-        throw MixedBatchRefused("inkling mixed batch refused cleanly: " +
-                                error);
-      chunk.set_position(0);
-      const auto failure = std::make_exception_ptr(
-          std::runtime_error("Inkling mixed advance failed: " + error));
+  };
+
+  struct MixedBatchImpl final : public MixedBatchCapable {
+    const InklingTextRunner* owner;
+    explicit MixedBatchImpl(const InklingTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      auto& chunk = dynamic_cast<InklingTextRunnerState&>(prefill_state);
+      if (advances.empty() || advances.size() > kMaxBatchLanes ||
+          offset != chunk.position() || offset >= prompt.size() ||
+          max_input_tokens == 0)
+        return BatchExecStatus::kRefused;
+      const std::size_t consumed =
+          std::min(max_input_tokens, prompt.size() - offset);
+      const std::size_t next_position = offset + consumed;
+      if (next_position > owner->max_context_)
+        return BatchExecStatus::kRefused;
+      std::vector<InklingSession*> lanes;
+      std::vector<std::int32_t> tokens;
+      for (const auto& advance : advances) {
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max()))
+          return BatchExecStatus::kRefused;
+        auto& lane =
+            dynamic_cast<InklingTextRunnerState&>(advance.state.get());
+        if (&lane == &chunk)
+          return BatchExecStatus::kRefused;
+        lanes.push_back(&lane.session());
+        tokens.push_back(static_cast<std::int32_t>(advance.token));
+      }
+      std::vector<std::int32_t> prefix;
+      prefix.reserve(next_position);
+      for (std::size_t i = 0; i < next_position; ++i)
+        prefix.push_back(static_cast<std::int32_t>(prompt[i]));
+      std::string error;
+      const auto status = InklingSession::AdvanceBatchWithChunk(
+          lanes, tokens, &chunk.session(), prefix, &error);
+      if (status != BatchExecStatus::kExecuted) {
+        if (status == BatchExecStatus::kRefused)
+          return BatchExecStatus::kRefused;
+        chunk.set_position(0);
+        const auto failure = std::make_exception_ptr(
+            std::runtime_error("Inkling mixed advance failed: " + error));
+        for (std::size_t i = 0; i < advances.size(); ++i) {
+          if (i < advance_failures.size())
+            advance_failures[i] = failure;
+        }
+        return BatchExecStatus::kError;
+      }
       for (std::size_t i = 0; i < advances.size(); ++i) {
         if (i < advance_failures.size())
-          advance_failures[i] = failure;
+          advance_failures[i] = nullptr;
+        auto& lane =
+            dynamic_cast<InklingTextRunnerState&>(advances[i].state.get());
+        lane.set_position(lane.position() + 1);
       }
-      return false;
+      chunk.set_position(next_position);
+      if (next_position == prompt.size())
+        (void)chunk.session().MarkFrontier();
+      chunk_step = {.consumed_tokens = consumed,
+                    .decode_ready = next_position == prompt.size()};
+      static const bool trace =
+          std::getenv("MBUFO_INKLING_MIXED_TRACE") != nullptr;
+      if (trace)
+        std::fprintf(stderr, "[inkling-mixed] lanes=%zu chunk=%zu offset=%zu\n",
+                     advances.size(), consumed, offset);
+      return BatchExecStatus::kExecuted;
     }
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (i < advance_failures.size())
-        advance_failures[i] = nullptr;
-      auto& lane =
-          dynamic_cast<InklingTextRunnerState&>(advances[i].state.get());
-      lane.set_position(lane.position() + 1);
-    }
-    chunk.set_position(next_position);
-    if (next_position == prompt.size())
-      (void)chunk.session().MarkFrontier();
-    chunk_step = {.consumed_tokens = consumed,
-                  .decode_ready = next_position == prompt.size()};
-    static const bool trace =
-        std::getenv("MBUFO_INKLING_MIXED_TRACE") != nullptr;
-    if (trace)
-      std::fprintf(stderr, "[inkling-mixed] lanes=%zu chunk=%zu offset=%zu\n",
-                   advances.size(), consumed, offset);
-    return true;
-  }
 
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode> decodes, TextRunnerState& prefill_state,
-      std::span<const TextRunnerToken> prompt, std::size_t offset,
-      std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    auto& chunk = dynamic_cast<InklingTextRunnerState&>(prefill_state);
-    if (decodes.empty() || decodes.size() > kMaxBatchLanes ||
-        offset != chunk.position() || offset >= prompt.size() ||
-        max_input_tokens == 0 ||
-        offset + std::min(max_input_tokens, prompt.size() - offset) >
-            max_context_)
-      throw MixedBatchRefused("inkling mixed batch preconditions unmet");
-    std::vector<TextRunnerAdvance> advances;
-    std::vector<std::exception_ptr> failures(decodes.size());
-    auto steps = SelectBatch(decodes, failures, advances);
-    bool merged = false;
-    if (!advances.empty()) {
-      std::vector<std::exception_ptr> merged_failures(advances.size());
-      try {
-        merged = AdvanceBatchWithPrefillChunk(advances, merged_failures,
-                                              prefill_state, prompt, offset,
-                                              max_input_tokens, chunk_step);
-        if (!merged)
+    [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode> decodes,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step,
+        std::vector<TextDecodeStep>* decode_steps_out) const override {
+      auto& chunk = dynamic_cast<InklingTextRunnerState&>(prefill_state);
+      if (decodes.empty() || decodes.size() > kMaxBatchLanes ||
+          offset != chunk.position() || offset >= prompt.size() ||
+          max_input_tokens == 0 ||
+          offset + std::min(max_input_tokens, prompt.size() - offset) >
+              owner->max_context_)
+        return BatchExecStatus::kRefused;
+      std::vector<TextRunnerAdvance> advances;
+      std::vector<std::exception_ptr> failures(decodes.size());
+      auto steps = owner->SelectBatch(decodes, failures, advances);
+      bool merged = false;
+      if (!advances.empty()) {
+        std::vector<std::exception_ptr> merged_failures(advances.size());
+        const auto status = AdvanceBatchWithPrefillChunk(
+            advances, merged_failures, prefill_state, prompt, offset,
+            max_input_tokens, chunk_step);
+        if (status == BatchExecStatus::kExecuted) {
+          merged = true;
+        } else if (status == BatchExecStatus::kRefused) {
+          // The tokens are drawn already: finish them without the chunk.
+          SerialAdvanceBatch(*owner, advances);
+        } else {
           std::rethrow_exception(merged_failures.front());
-      } catch (const MixedBatchRefused&) {
-        // The tokens are drawn already: finish them without the chunk.
-        SerialAdvanceBatch(advances);
+        }
       }
+      if (!merged)
+        chunk_step = owner->Prefill(prefill_state, prompt, offset,
+                                    max_input_tokens);
+      SettleBatch(steps, failures, advances.size() + (merged ? 1 : 0));
+      *decode_steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
-    if (!merged)
-      chunk_step = Prefill(prefill_state, prompt, offset, max_input_tokens);
-    SettleBatch(steps, failures, advances.size() + (merged ? 1 : 0));
-    return steps;
-  }
+  };
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
     return mbufo::models::inkling::DecodeKernel();
@@ -823,11 +864,6 @@ public:
       return true;
     return std::ranges::find(turn_stops_, token) != turn_stops_.end();
   }
-  // Concurrent prompts: per-lane Prefill in one call (PrefillLanesViaPrefill); parity, interface wired.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    return PrefillLanesViaPrefill(lanes);
-  }
 
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
@@ -1049,14 +1085,14 @@ public:
       std::optional<sampling::SamplerState> working;
       if (!greedy)
         round.sampler = &working.emplace(sampler);
-      bool refused = false;
-      if (InklingSession::SpeculativeRoundBatch(std::span(&round, 1), &error,
-                                                &refused)) {
+      const auto round_status =
+          InklingSession::SpeculativeRoundBatch(std::span(&round, 1), &error);
+      if (round_status == BatchExecStatus::kExecuted) {
         if (working)
           sampler.CopyDrawStateFrom(*working);
         return FinishRound(st, round.out);
       }
-      if (!refused)
+      if (round_status != BatchExecStatus::kRefused)
         throw std::runtime_error("Inkling speculative decode failed: " + error);
     }
     if (greedy) {
@@ -1234,9 +1270,12 @@ private:
       }
     }
     std::string error;
-    bool refused = false;
-    const bool ok = rounds.size() > 1 && InklingSession::SpeculativeRoundBatch(
-                                             rounds, &error, &refused);
+    const auto round_status =
+        rounds.size() > 1
+            ? InklingSession::SpeculativeRoundBatch(rounds, &error)
+            : BatchExecStatus::kRefused;
+    const bool ok = round_status == BatchExecStatus::kExecuted;
+    const bool refused = round_status == BatchExecStatus::kRefused;
     for (std::size_t r = 0; r < rounds.size(); ++r) {
       const std::size_t i = lane_of[r];
       auto& st = dynamic_cast<InklingTextRunnerState&>(decodes[i].state.get());
@@ -1325,6 +1364,9 @@ private:
   std::string dspark_model_path_;
   std::uint32_t max_draft_tokens_{0};
   std::vector<std::int32_t> turn_stops_;
+  MixedBatchImpl mixed_batch_{this};
+  BatchedDecodeImpl batched_decode_{this};
+  BatchedAdvanceImpl batched_advance_{this};
 };
 
 #endif  // ENGINE_ENABLE_HIP

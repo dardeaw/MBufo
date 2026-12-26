@@ -16,6 +16,7 @@
 
 #include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/engine/engine_batch.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/image.hpp"
 #include "src/core/sampling.hpp"
@@ -232,12 +233,12 @@ class Session final {
   [[nodiscard]] std::uint32_t Length() const noexcept;
   /// Advance several decode lanes by one token each and optionally extend
   /// `chunk` to `prefix`. All rows share one forward pass, so every weight is
-  /// read once; attention, KV and conv state stay per session. `*refused` is
-  /// set when a precondition failed before any state moved.
-  [[nodiscard]] static bool AdvanceBatchWithChunk(
+  /// read once; attention, KV and conv state stay per session. Returns kRefused
+  /// when a precondition failed before any state moved.
+  [[nodiscard]] static core::engine::BatchExecStatus AdvanceBatchWithChunk(
       std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
       Session* chunk, std::span<const std::int32_t> prefix,
-      std::string* error_msg, bool* refused);
+      std::string* error_msg = nullptr);
   /// One lane of a joint speculative round.
   struct JointRound {
     Session* session{nullptr};
@@ -255,11 +256,10 @@ class Session final {
   static constexpr std::size_t kMaxJointRounds = DsparkBatch::kMaxLanes;
   /// Runs one round for up to kMaxJointRounds sessions: every lane drafts in
   /// one pass, and one target pass verifies the proposals worth a row. A lone
-  /// session needs a drafter that reports confidence. `*refused` is set when a
+  /// session needs a drafter that reports confidence. Returns kRefused when a
   /// precondition failed before any state moved.
-  [[nodiscard]] static bool SpeculativeRoundBatch(std::span<JointRound> rounds,
-                                                  std::string* error_msg,
-                                                  bool* refused);
+  [[nodiscard]] static core::engine::BatchExecStatus SpeculativeRoundBatch(
+      std::span<JointRound> rounds, std::string* error_msg = nullptr);
   [[nodiscard]] std::int32_t SampleGreedy();
   /// `boundary` lists tokens after which a round must not commit further
   /// tokens (the caller steers generation at them, e.g. message ends): the

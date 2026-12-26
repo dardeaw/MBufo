@@ -154,6 +154,44 @@ RunnerValidationReport ValidateRunnerContracts(const TextModelRunner& runner) {
         std::string(descriptor.capabilities.prefix_reuse ? "true" : "false") +
         ")");
   }
+  const auto plan = ProbeRunner(runner);
+  const auto& caps = descriptor.capabilities;
+  if (caps.mixed_prefill_decode != (plan.mixed != nullptr)) {
+    report.problems.push_back(
+        "engine '" + tag +
+        "' Descriptor().capabilities.mixed_prefill_decode disagrees with "
+        "MixedBatchOps()");
+  }
+  if (caps.batched_multi_token_decode != (plan.batched_decode != nullptr)) {
+    report.problems.push_back(
+        "engine '" + tag +
+        "' Descriptor().capabilities.batched_multi_token_decode disagrees with "
+        "BatchedDecodeOps()");
+  }
+  if (caps.shared_prefill_chunks && plan.joint_prefill == nullptr) {
+    report.problems.push_back(
+        "engine '" + tag +
+        "' Descriptor().capabilities.shared_prefill_chunks is true without "
+        "JointPrefillOps()");
+  }
+  const bool any_coop = caps.layered_prefill || caps.prefill_poll ||
+                        caps.prefill_rollback || caps.prefill_marks;
+  if (any_coop && plan.cooperative == nullptr) {
+    report.problems.push_back(
+        "engine '" + tag +
+        "' advertises cooperative prefill flags without "
+        "CooperativePrefillOps()");
+  } else if (plan.cooperative != nullptr) {
+    if (caps.layered_prefill != plan.cooperative->SupportsYield() ||
+        caps.prefill_poll != plan.cooperative->SupportsPoll() ||
+        caps.prefill_rollback != plan.cooperative->SupportsRollback() ||
+        caps.prefill_marks != plan.cooperative->SupportsMarks()) {
+      report.problems.push_back(
+          "engine '" + tag +
+          "' CooperativePrefillOps() disagrees with Descriptor().capabilities "
+          "cooperative flags");
+    }
+  }
   return report;
 }
 
@@ -398,6 +436,7 @@ namespace {
 struct ValidatedRunner {
   std::shared_ptr<TextModelRunner> runner;
   TextRunnerDescriptor descriptor;
+  RunnerPlan plan;
   TextRunnerResourceClaim resources;
   std::vector<TextExecutionPlan> plans;
   std::size_t snapshot_automatic_bytes{0};
@@ -534,10 +573,39 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
     throw std::invalid_argument(
         "text runner must support the serial single-request plan");
   }
+  const auto plan = ProbeRunner(*runner);
+  const auto& caps = descriptor.capabilities;
+  if (caps.mixed_prefill_decode != (plan.mixed != nullptr)) {
+    throw std::invalid_argument(
+        "text runner capabilities.mixed_prefill_decode disagrees with MixedBatchOps()");
+  }
+  if (caps.batched_multi_token_decode != (plan.batched_decode != nullptr)) {
+    throw std::invalid_argument(
+        "text runner capabilities.batched_multi_token_decode disagrees with BatchedDecodeOps()");
+  }
+  if (caps.shared_prefill_chunks && plan.joint_prefill == nullptr) {
+    throw std::invalid_argument(
+        "text runner capabilities.shared_prefill_chunks requires JointPrefillOps()");
+  }
+  const bool any_coop = caps.layered_prefill || caps.prefill_poll ||
+                        caps.prefill_rollback || caps.prefill_marks;
+  if (any_coop && plan.cooperative == nullptr) {
+    throw std::invalid_argument(
+        "text runner advertises cooperative prefill without CooperativePrefillOps()");
+  } else if (plan.cooperative != nullptr) {
+    if (caps.layered_prefill != plan.cooperative->SupportsYield() ||
+        caps.prefill_poll != plan.cooperative->SupportsPoll() ||
+        caps.prefill_rollback != plan.cooperative->SupportsRollback() ||
+        caps.prefill_marks != plan.cooperative->SupportsMarks()) {
+      throw std::invalid_argument(
+          "text runner CooperativePrefillOps() disagrees with capabilities");
+    }
+  }
 
   return {
       .runner = std::move(runner),
       .descriptor = std::move(descriptor),
+      .plan = plan,
       .resources = resources,
       .plans = std::move(plans),
   };
@@ -754,15 +822,25 @@ ContinuationCache::SnapshotSupport MakeSnapshotSupport(
 
 }  // namespace
 
-void TextModelRunner::RefuseMixedBatch(const char* reason) {
-  throw MixedBatchRefused(reason);
+RunnerPlan ProbeRunner(const TextModelRunner& runner) noexcept {
+  RunnerPlan plan;
+  plan.mixed = runner.MixedBatchOps();
+  plan.joint_prefill = runner.JointPrefillOps();
+  plan.batched_decode = runner.BatchedDecodeOps();
+  plan.batched_advance = runner.BatchedAdvanceOps();
+  plan.cooperative = runner.CooperativePrefillOps();
+  const auto caps = runner.Descriptor().capabilities;
+  plan.fairness_ready =
+      caps.incremental_prefill ||
+      (plan.cooperative != nullptr && plan.cooperative->SupportsYield());
+  return plan;
 }
 
-void TextModelRunner::SerialAdvanceBatch(
-    std::span<const TextRunnerAdvance> advances) const {
+void SerialAdvanceBatch(const TextModelRunner& runner,
+                        std::span<const TextRunnerAdvance> advances) {
   for (const auto& advance : advances) {
     try {
-      Advance(advance.state.get(), advance.token);
+      runner.Advance(advance.state.get(), advance.token);
     } catch (...) {
       if (!advance.failure)
         throw;
@@ -852,14 +930,14 @@ TextDecodeStep TextModelRunner::DecodeSpeculativeImpl(
   };
 }
 
-std::vector<TextDecodeStep> TextModelRunner::SerialDecodeBatch(
-    std::span<const TextRunnerDecode> decodes) const {
+std::vector<TextDecodeStep> SerialDecodeBatch(
+    const TextModelRunner& runner, std::span<const TextRunnerDecode> decodes) {
   std::vector<TextDecodeStep> steps;
   steps.reserve(decodes.size());
   for (const auto& decode : decodes) {
     try {
-      steps.push_back(DecodeStep(decode.state.get(), decode.max_tokens,
-                                 decode.sampler.get()));
+      steps.push_back(runner.DecodeStep(decode.state.get(), decode.max_tokens,
+                                        decode.sampler.get()));
     } catch (...) {
       TextDecodeStep failed;
       failed.failure = std::current_exception();
@@ -2139,6 +2217,10 @@ std::optional<TextPrefillStep> TextRunnerPool::Request::PrefillWithCoworkers(
     throw std::invalid_argument(
         "text runner prefill budget must be at least one token");
   }
+  const auto* mixed_ops = impl_->runner->MixedBatchOps();
+  if (mixed_ops == nullptr) {
+    return std::nullopt;
+  }
   if (coworkers.size() != coworker_failures.size()) {
     throw std::invalid_argument("coworker failure sink mismatch");
   }
@@ -2259,18 +2341,17 @@ std::optional<TextPrefillStep> TextRunnerPool::Request::PrefillWithCoworkers(
     coworker->impl_->state_reusable = false;
   }
   TextPrefillStep step;
-  bool merged = false;
-  try {
-    merged = impl_->runner->AdvanceBatchWithPrefillChunk(
-        advances, coworker_failures, state, model_prompt,
-        impl_->prefill_offset, max_input_tokens, step);
-  } catch (const MixedBatchRefused&) {
+  const auto status = mixed_ops->AdvanceBatchWithPrefillChunk(
+      advances, coworker_failures, state, model_prompt,
+      impl_->prefill_offset, max_input_tokens, step);
+  if (status == BatchExecStatus::kRefused) {
     // Refusal mutates nothing: the legacy pair runs on the same request.
     impl_->state_reusable = true;
     for (auto* coworker : coworkers)
       coworker->impl_->state_reusable = true;
     return std::nullopt;
   }
+  const bool merged = (status == BatchExecStatus::kExecuted);
   for (std::size_t i = 0; i < coworkers.size(); ++i) {
     if (!coworker_failures[i]) {
       coworkers[i]->impl_->pending_selection.reset();
@@ -2353,6 +2434,9 @@ std::vector<std::optional<TextPrefillStep>> TextRunnerPool::Request::PrefillMany
   const auto runner = reqs[0] != nullptr && *reqs[0] ? reqs[0]->impl_->runner : nullptr;
   if (runner == nullptr)
     return out;
+  const auto* joint_ops = runner->JointPrefillOps();
+  if (joint_ops == nullptr || std::getenv("MBUFO_NO_LANE_PREFILL") != nullptr)
+    return out;
   for (std::size_t index = 0; index < reqs.size(); ++index) {
     Request* r = reqs[index];
     if (r == nullptr || !*r)
@@ -2428,14 +2512,13 @@ std::vector<std::optional<TextPrefillStep>> TextRunnerPool::Request::PrefillMany
                      .offset = c.req->impl_->prefill_offset,
                      .max_input_tokens = c.budget});
   }
-  bool ok = false;
-  try {
-    ok = runner->PrefillChunks(lanes);
-  } catch (const MixedBatchRefused&) {
+  const auto status = joint_ops->PrefillChunks(lanes);
+  if (status == BatchExecStatus::kRefused) {
     for (auto& c : ctxs)
       c.req->impl_->state_reusable = true;
     return out;
   }
+  const bool ok = (status == BatchExecStatus::kExecuted);
   for (std::size_t i = 0; i < ctxs.size(); ++i) {
     auto& c = ctxs[i];
     auto& im = *c.req->impl_;
@@ -2498,6 +2581,10 @@ std::optional<TextPrefillStep> TextRunnerPool::Request::PrefillWithDecoders(
   if (max_input_tokens == 0) {
     throw std::invalid_argument(
         "text runner prefill budget must be at least one token");
+  }
+  const auto* mixed_ops = impl_->runner->MixedBatchOps();
+  if (mixed_ops == nullptr) {
+    return std::nullopt;
   }
   std::vector<TextRunnerDecode> decodes;
   decodes.reserve(decoders.size());
@@ -2606,15 +2693,17 @@ std::optional<TextPrefillStep> TextRunnerPool::Request::PrefillWithDecoders(
     decoder->impl_->state_reusable = false;
   }
   TextPrefillStep step;
-  try {
-    decode_steps = impl_->runner->DecodeBatchWithPrefillChunk(
-        decodes, state, model_prompt, impl_->prefill_offset, max_input_tokens,
-        step);
-  } catch (const MixedBatchRefused&) {
+  const auto status = mixed_ops->DecodeBatchWithPrefillChunk(
+      decodes, state, model_prompt, impl_->prefill_offset, max_input_tokens,
+      step, &decode_steps);
+  if (status == BatchExecStatus::kRefused) {
     impl_->state_reusable = true;
     for (auto* decoder : decoders)
       decoder->impl_->state_reusable = true;
     return std::nullopt;
+  }
+  if (status != BatchExecStatus::kExecuted) {
+    throw std::runtime_error("merged multi-token decode batch failed");
   }
   if (decode_steps.size() != decoders.size()) {
     throw std::runtime_error(
@@ -2940,6 +3029,10 @@ const TextModelRunner& TextRunnerPool::runner() const noexcept {
   return *impl_->validated.runner;
 }
 
+const RunnerPlan& TextRunnerPool::plan() const noexcept {
+  return impl_->validated.plan;
+}
+
 std::size_t TextRunnerPool::capacity() const noexcept {
   return impl_->component_cache ? impl_->component_cache->capacity()
                                 : impl_->cache->capacity();
@@ -3026,7 +3119,12 @@ std::vector<std::exception_ptr> TextRunnerPool::AdvanceBatch(
     request->CapturePromptSnapshot();
     request->impl_->state_reusable = false;
   }
-  impl_->validated.runner->AdvanceBatch(advances);
+  if (const auto* adv_ops = impl_->validated.plan.batched_advance;
+      adv_ops != nullptr) {
+    adv_ops->AdvanceBatch(advances);
+  } else {
+    SerialAdvanceBatch(*impl_->validated.runner, advances);
+  }
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (!failures[i]) {
       requests[i]->impl_->pending_selection.reset();
@@ -3078,7 +3176,9 @@ std::vector<TextDecodeStep> TextRunnerPool::DecodeBatch(
     request->CapturePromptSnapshot();
     request->impl_->state_reusable = false;
   }
-  auto steps = impl_->validated.runner->DecodeBatch(decodes);
+  auto steps = impl_->validated.plan.batched_decode != nullptr
+                   ? impl_->validated.plan.batched_decode->DecodeBatch(decodes)
+                   : SerialDecodeBatch(*impl_->validated.runner, decodes);
   if (steps.size() != requests.size()) {
     throw std::runtime_error(
         "text runner returned an invalid decode batch size");

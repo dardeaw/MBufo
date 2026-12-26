@@ -296,9 +296,14 @@ public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): native DecodeBatch/AdvanceBatch
-  // below; no merged prefill+decode.
-  MBUFO_RUNNER_NO_MIXED_BATCH();
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return use_dspark_ ? &batched_decode_ : nullptr;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
+  }
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
     return mbufo::models::deepseek_v4_flash::DecodeKernel();
@@ -743,159 +748,167 @@ public:
     return step;
   }
 
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (!use_dspark_ || decodes.size() < 2 || decodes.size() > 8) {
-      return SerialDecodeBatch(decodes);
-    }
-    if (std::any_of(decodes.begin(), decodes.end(), [&](const auto& item) {
-          return RequireDeepSeekState(item.state.get()).position() >=
-                 max_context_;
-        })) {
-      std::vector<TextRunnerDecode> active;
-      std::vector<std::size_t> active_indices;
-      std::vector<TextDecodeStep> steps(decodes.size());
-      for (std::size_t i = 0; i < decodes.size(); ++i) {
-        if (RequireDeepSeekState(decodes[i].state.get()).position() >=
-            max_context_) {
-          steps[i].stop = true;
-        } else {
-          active.push_back(decodes[i]);
-          active_indices.push_back(i);
-        }
+  struct BatchedDecodeImpl final : public BatchedDecodeCapable {
+    const DeepSeekTextRunner* owner;
+    explicit BatchedDecodeImpl(const DeepSeekTextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 16u; }
+    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+        std::span<const TextRunnerDecode> decodes) const override {
+      if (!owner->use_dspark_ || decodes.size() < 2 || decodes.size() > 8) {
+        return SerialDecodeBatch(*owner, decodes);
       }
-      if (!active.empty()) {
-        auto active_steps = DecodeBatch(active);
-        for (std::size_t i = 0; i < active.size(); ++i)
-          steps[active_indices[i]] = std::move(active_steps[i]);
+      if (std::any_of(decodes.begin(), decodes.end(), [&](const auto& item) {
+            return RequireDeepSeekState(item.state.get()).position() >=
+                   owner->max_context_;
+          })) {
+        std::vector<TextRunnerDecode> active;
+        std::vector<std::size_t> active_indices;
+        std::vector<TextDecodeStep> steps(decodes.size());
+        for (std::size_t i = 0; i < decodes.size(); ++i) {
+          if (RequireDeepSeekState(decodes[i].state.get()).position() >=
+              owner->max_context_) {
+            steps[i].stop = true;
+          } else {
+            active.push_back(decodes[i]);
+            active_indices.push_back(i);
+          }
+        }
+        if (!active.empty()) {
+          auto active_steps = DecodeBatch(active);
+          for (std::size_t i = 0; i < active.size(); ++i)
+            steps[active_indices[i]] = std::move(active_steps[i]);
+        }
+        return steps;
+      }
+      std::array<models::deepseek_v4_flash::SessionDsparkBatchItem, 16> items{};
+      std::array<DeepSeekTextRunnerState*, 16> states{};
+      std::array<models::deepseek_v4_flash::Session::DsparkStats, 16>
+          stats_before{};
+      std::array<std::vector<int>, 16> emitted{};
+      std::array<std::optional<models::deepseek_v4_flash::DsparkSamplerBridge>,
+                 16>
+          bridges{};
+      for (std::size_t index = 0; index < decodes.size(); ++index) {
+        auto& deepseek = RequireDeepSeekState(decodes[index].state.get());
+        states[index] = &deepseek;
+        stats_before[index] = deepseek.session().DsparkStatistics();
+        auto& sampler = decodes[index].sampler.get();
+        if (!sampler.config().can_use_unmodified_argmax() ||
+            sampler.config().logprobs) {
+          bridges[index].emplace(sampler);
+        }
+        items[index] = {
+            .session = &deepseek.session(),
+            .max_tokens = decodes[index].max_tokens,
+            .max_draft_tokens = owner->max_draft_tokens_,
+            .emitted = &emitted[index],
+            .sampler = bridges[index] ? bridges[index]->hook() : nullptr,
+            .stop_at_eos = states[index]->stop_at_eos(),
+        };
+      }
+
+      std::string error;
+      bool interrupted = false;
+      if (!owner->model_->DsparkStepBatch(
+              std::span<const models::deepseek_v4_flash::SessionDsparkBatchItem>(
+                  items.data(), decodes.size()),
+              &error, &interrupted)) {
+        if (interrupted) return SerialDecodeBatch(*owner, decodes);
+        throw std::runtime_error("DeepSeek DSpark batch decode failed: " +
+                                 error);
+      }
+
+      std::vector<TextDecodeStep> steps(decodes.size());
+      for (std::size_t index = 0; index < decodes.size(); ++index) {
+        if (emitted[index].empty()) {
+          throw std::runtime_error("DeepSeek DSpark batch produced no tokens");
+        }
+        if (bridges[index]) {
+          decodes[index].sampler.get().SetRngState(bridges[index]->rng_state());
+        }
+        auto& step = steps[index];
+        step.execution_plan = {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = decodes.size(),
+        };
+        states[index]->set_position(states[index]->session().Position());
+        step.selections.reserve(emitted[index].size());
+        for (const int token : emitted[index]) {
+          auto logprobs =
+              bridges[index] && decodes[index].sampler.get().config().logprobs
+                  ? std::optional(
+                        bridges[index]->logprobs().at(step.selections.size()))
+                  : std::nullopt;
+          if (states[index]->stop_at_eos() && owner->model_->IsStopToken(token)) {
+            step.terminal_logprobs = std::move(logprobs);
+            step.stop = true;
+            break;
+          }
+          step.selections.push_back({
+              .stop = false,
+              .token = static_cast<TextRunnerToken>(token),
+              .piece = owner->model_->DecodeToken(token),
+              .logprobs = std::move(logprobs),
+          });
+        }
+        const auto stats_after = states[index]->session().DsparkStatistics();
+        step.draft_rounds = stats_after.steps - stats_before[index].steps;
+        step.draft_tokens = stats_after.support_drafted -
+                            stats_before[index].support_drafted;
+        step.draft_accepted_tokens = stats_after.support_accepted -
+                                     stats_before[index].support_accepted;
       }
       return steps;
     }
-    // Greedy and sampled requests share one DSpark cohort; the runtime keeps
-    // the greedy verifier for items without a sampler.
-    std::array<models::deepseek_v4_flash::SessionDsparkBatchItem, 16> items{};
-    std::array<DeepSeekTextRunnerState*, 16> states{};
-    std::array<models::deepseek_v4_flash::Session::DsparkStats, 16>
-        stats_before{};
-    std::array<std::vector<int>, 16> emitted{};
-    std::array<std::optional<models::deepseek_v4_flash::DsparkSamplerBridge>, 16>
-        bridges{};
-    for (std::size_t index = 0; index < decodes.size(); ++index) {
-      auto& deepseek = RequireDeepSeekState(decodes[index].state.get());
-      states[index] = &deepseek;
-      stats_before[index] = deepseek.session().DsparkStatistics();
-      auto& sampler = decodes[index].sampler.get();
-      if (!sampler.config().can_use_unmodified_argmax() ||
-          sampler.config().logprobs) {
-        bridges[index].emplace(sampler);
-      }
-      items[index] = {
-          .session = &deepseek.session(),
-          .max_tokens = decodes[index].max_tokens,
-          .max_draft_tokens = max_draft_tokens_,
-          .emitted = &emitted[index],
-          .sampler = bridges[index] ? bridges[index]->hook() : nullptr,
-          .stop_at_eos = states[index]->stop_at_eos(),
-      };
-    }
+  };
 
-    std::string error;
-    bool interrupted = false;
-    if (!model_->DsparkStepBatch(
-            std::span<const models::deepseek_v4_flash::SessionDsparkBatchItem>(
-                items.data(), decodes.size()),
-            &error, &interrupted)) {
-      // Cancellation is rejected before sampling or device-state mutation.
-      // Isolate the cancelled row rather than failing every client in its
-      // batch. Ordinary cycles retain the shared physical batch.
-      if (interrupted)
-        return SerialDecodeBatch(decodes);
-      throw std::runtime_error("DeepSeek DSpark batch decode failed: " + error);
-    }
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const DeepSeekTextRunner* owner;
+    explicit BatchedAdvanceImpl(const DeepSeekTextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 8u; }
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      if (advances.size() < 2 || advances.size() > 8) {
+        throw std::invalid_argument(
+            "DeepSeek batched decode requires two to eight sessions");
+      }
 
-    std::vector<TextDecodeStep> steps(decodes.size());
-    for (std::size_t index = 0; index < decodes.size(); ++index) {
-      if (emitted[index].empty()) {
-        throw std::runtime_error("DeepSeek DSpark batch produced no tokens");
-      }
-      if (bridges[index]) {
-        decodes[index].sampler.get().SetRngState(bridges[index]->rng_state());
-      }
-      auto& step = steps[index];
-      step.execution_plan = {
-          .kind = TextExecutionPlanKind::kBatched,
-          .physical_width = decodes.size(),
-      };
-      states[index]->set_position(states[index]->session().Position());
-      step.selections.reserve(emitted[index].size());
-      for (const int token : emitted[index]) {
-        auto logprobs =
-            bridges[index] && decodes[index].sampler.get().config().logprobs
-                ? std::optional(
-                      bridges[index]->logprobs().at(step.selections.size()))
-                : std::nullopt;
-        if (states[index]->stop_at_eos() && model_->IsStopToken(token)) {
-          step.terminal_logprobs = std::move(logprobs);
-          step.stop = true;
-          break;
+      std::array<models::deepseek_v4_flash::SessionBatchItem, 16> items{};
+      std::array<DeepSeekTextRunnerState*, 16> states{};
+      std::size_t item_count = 0;
+      for (const auto& advance : advances) {
+        if (advance.token >
+            static_cast<TextRunnerToken>(std::numeric_limits<int>::max())) {
+          throw std::invalid_argument("DeepSeek token ID exceeds engine range");
         }
-        step.selections.push_back({
-            .stop = false,
-            .token = static_cast<TextRunnerToken>(token),
-            .piece = model_->DecodeToken(token),
-            .logprobs = std::move(logprobs),
-        });
+        auto& deepseek = RequireDeepSeekState(advance.state.get());
+        states[item_count] = &deepseek;
+        items[item_count] = {
+            .session = &deepseek.session(),
+            .token = static_cast<int>(advance.token),
+        };
+        ++item_count;
       }
-      const auto stats_after = states[index]->session().DsparkStatistics();
-      step.draft_rounds = stats_after.steps - stats_before[index].steps;
-      step.draft_tokens =
-          stats_after.support_drafted - stats_before[index].support_drafted;
-      step.draft_accepted_tokens =
-          stats_after.support_accepted - stats_before[index].support_accepted;
-    }
-    return steps;
-  }
 
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2 || advances.size() > 8) {
-      throw std::invalid_argument(
-          "DeepSeek batched decode requires two to eight sessions");
-    }
-
-    std::array<models::deepseek_v4_flash::SessionBatchItem, 16> items{};
-    std::array<DeepSeekTextRunnerState*, 16> states{};
-    std::size_t item_count = 0;
-    for (const auto& advance : advances) {
-      if (advance.token >
-          static_cast<TextRunnerToken>(std::numeric_limits<int>::max())) {
-        throw std::invalid_argument("DeepSeek token ID exceeds engine range");
+      std::string error;
+      bool interrupted = false;
+      if (!owner->model_->EvaluateBatch(
+              std::span<const models::deepseek_v4_flash::SessionBatchItem>(
+                  items.data(), item_count),
+              &error, &interrupted)) {
+        if (interrupted) {
+          SerialAdvanceBatch(*owner, advances);
+          return;
+        }
+        throw std::runtime_error("DeepSeek batch decode failed: " + error);
       }
-      auto& deepseek = RequireDeepSeekState(advance.state.get());
-      states[item_count] = &deepseek;
-      items[item_count] = {
-          .session = &deepseek.session(),
-          .token = static_cast<int>(advance.token),
-      };
-      ++item_count;
-    }
-
-    std::string error;
-    bool interrupted = false;
-    if (!model_->EvaluateBatch(
-            std::span<const models::deepseek_v4_flash::SessionBatchItem>(
-                items.data(), item_count),
-            &error, &interrupted)) {
-      if (interrupted) {
-        SerialAdvanceBatch(advances);
-        return;
+      for (std::size_t index = 0; index < item_count; ++index) {
+        states[index]->set_position(states[index]->position() + 1);
       }
-      throw std::runtime_error("DeepSeek batch decode failed: " + error);
     }
-    for (std::size_t index = 0; index < item_count; ++index) {
-      states[index]->set_position(states[index]->position() + 1);
-    }
-  }
+  };
+  BatchedDecodeImpl batched_decode_{this};
+  BatchedAdvanceImpl batched_advance_{this};
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {

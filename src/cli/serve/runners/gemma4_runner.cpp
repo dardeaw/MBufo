@@ -610,156 +610,185 @@ public:
   // layer pass carries the decode lanes and the chunk); MTP multi-token decode
   // refuses the merge.
   // Every session's token and drafts run in one pass over the weights.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (!use_mtp())
-      return SerialDecodeBatch(decodes);
-    std::vector<TextDecodeStep> steps(decodes.size());
-    std::vector<sampling::SamplerState> working;
-    working.reserve(decodes.size());
-    std::vector<std::size_t> ready;
-    std::vector<Gemma4Session::JointLane> lanes;
-    for (std::size_t i = 0; i < decodes.size(); ++i) {
-      working.emplace_back(decodes[i].sampler.get());
-      try {
-        auto lane = Anchor(RequireGemma4State(decodes[i].state.get()),
-                           decodes[i].max_tokens, working[i], steps[i]);
-        if (!lane)
-          continue;
-        ready.push_back(i);
-        lanes.push_back(std::move(*lane));
-      } catch (...) {
-        steps[i].failure = std::current_exception();
-      }
-    }
-    for (std::size_t first = 0; first < lanes.size();) {
-      // Leaves every session room for a draft.
-      const std::size_t width = std::min<std::size_t>(
-          lanes[first].session->JointRows() / 2, lanes.size() - first);
-      const auto group = std::span(lanes).subspan(first, width);
-      const auto ids = std::span(ready).subspan(first, width);
-      try {
-        std::string error;
-        if (!Gemma4Session::DraftBatch(group, &error) ||
-            !Gemma4Session::VerifyBatch(group, &error))
-          throw std::runtime_error("Gemma4 decode failed: " + error);
-        for (std::size_t k = 0; k < width; ++k)
-          Settle(group, k, RequireGemma4State(decodes[ids[k]].state.get()),
-                 working[ids[k]], steps[ids[k]]);
-        if (!Gemma4Session::CommitBatch(group))
-          throw std::runtime_error("Gemma4 decode commit failed");
-      } catch (...) {
-        for (const std::size_t i : ids) {
-          decodes[i].state.get().Invalidate();
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return !use_mtp() ? &mixed_batch_ : nullptr;
+  }
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return use_mtp() ? &batched_decode_ : nullptr;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
+  }
+
+  struct BatchedDecodeImpl final : public BatchedDecodeCapable {
+    const Gemma4TextRunner* owner;
+    explicit BatchedDecodeImpl(const Gemma4TextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 16u; }
+    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+        std::span<const TextRunnerDecode> decodes) const override {
+      if (!owner->use_mtp())
+        return SerialDecodeBatch(*owner, decodes);
+      std::vector<TextDecodeStep> steps(decodes.size());
+      std::vector<sampling::SamplerState> working;
+      working.reserve(decodes.size());
+      std::vector<std::size_t> ready;
+      std::vector<Gemma4Session::JointLane> lanes;
+      for (std::size_t i = 0; i < decodes.size(); ++i) {
+        working.emplace_back(decodes[i].sampler.get());
+        try {
+          auto lane = owner->Anchor(RequireGemma4State(decodes[i].state.get()),
+                                    decodes[i].max_tokens, working[i], steps[i]);
+          if (!lane)
+            continue;
+          ready.push_back(i);
+          lanes.push_back(std::move(*lane));
+        } catch (...) {
           steps[i].failure = std::current_exception();
         }
       }
-      first += width;
-    }
-    for (std::size_t i = 0; i < decodes.size(); ++i)
-      decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
-    return steps;
-  }
-
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    std::size_t first = 0;
-    while (advances.size() - first > 1) {
-      std::vector<Gemma4Session::JointLane> lanes;
-      const std::size_t width = std::min<std::size_t>(
-          RequireGemma4State(advances[first].state.get()).session().JointRows(),
-          advances.size() - first);
-      const auto group = advances.subspan(first, width);
-      for (const auto& a : group)
-        lanes.push_back(
-            {.session = &RequireGemma4State(a.state.get()).session(),
-             .token = static_cast<std::int32_t>(a.token)});
-      std::string error;
-      if (Gemma4Session::VerifyBatch(lanes, &error) &&
-          Gemma4Session::CommitBatch(lanes)) {
-        for (const auto& a : group) {
-          auto& st = RequireGemma4State(a.state.get());
-          st.set_position(st.position() + 1);
-          st.thought_guard().Observe(
-              model_->TokenText(static_cast<std::int32_t>(a.token)));
+      for (std::size_t first = 0; first < lanes.size();) {
+        // Leaves every session room for a draft.
+        const std::size_t width = std::min<std::size_t>(
+            lanes[first].session->JointRows() / 2, lanes.size() - first);
+        const auto group = std::span(lanes).subspan(first, width);
+        const auto ids = std::span(ready).subspan(first, width);
+        try {
+          std::string error;
+          if (!Gemma4Session::DraftBatch(group, &error) ||
+              !Gemma4Session::VerifyBatch(group, &error))
+            throw std::runtime_error("Gemma4 decode failed: " + error);
+          for (std::size_t k = 0; k < width; ++k)
+            owner->Settle(group, k,
+                          RequireGemma4State(decodes[ids[k]].state.get()),
+                          working[ids[k]], steps[ids[k]]);
+          if (!Gemma4Session::CommitBatch(group))
+            throw std::runtime_error("Gemma4 decode commit failed");
+        } catch (...) {
+          for (const std::size_t i : ids) {
+            decodes[i].state.get().Invalidate();
+            steps[i].failure = std::current_exception();
+          }
         }
-      } else {
-        const auto failure = std::make_exception_ptr(
-            std::runtime_error("Gemma4 decode failed: " + error));
-        for (const auto& a : group) {
-          a.state.get().Invalidate();
-          if (a.failure == nullptr)
-            std::rethrow_exception(failure);
-          *a.failure = failure;
-        }
+        first += width;
       }
-      first += width;
+      for (std::size_t i = 0; i < decodes.size(); ++i)
+        decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
+      return steps;
     }
-    SerialAdvanceBatch(advances.subspan(first));
-  }
+  };
+
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const Gemma4TextRunner* owner;
+    explicit BatchedAdvanceImpl(const Gemma4TextRunner* o) : owner(o) {}
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      std::size_t first = 0;
+      while (advances.size() - first > 1) {
+        std::vector<Gemma4Session::JointLane> lanes;
+        const std::size_t width = std::min<std::size_t>(
+            RequireGemma4State(advances[first].state.get())
+                .session()
+                .JointRows(),
+            advances.size() - first);
+        const auto group = advances.subspan(first, width);
+        for (const auto& a : group)
+          lanes.push_back(
+              {.session = &RequireGemma4State(a.state.get()).session(),
+               .token = static_cast<std::int32_t>(a.token)});
+        std::string error;
+        if (Gemma4Session::VerifyBatch(lanes, &error) &&
+            Gemma4Session::CommitBatch(lanes)) {
+          for (const auto& a : group) {
+            auto& st = RequireGemma4State(a.state.get());
+            st.set_position(st.position() + 1);
+            st.thought_guard().Observe(
+                owner->model_->TokenText(static_cast<std::int32_t>(a.token)));
+          }
+        } else {
+          const auto failure = std::make_exception_ptr(
+              std::runtime_error("Gemma4 decode failed: " + error));
+          for (const auto& a : group) {
+            a.state.get().Invalidate();
+            if (a.failure == nullptr)
+              std::rethrow_exception(failure);
+            *a.failure = failure;
+          }
+        }
+        first += width;
+      }
+      SerialAdvanceBatch(*owner, advances.subspan(first));
+    }
+  };
 
   // Merged plain-advance + prefill chunk. Output equals Prefill (Sync) of the
   // chunk followed by the serial Advance of every lane. Any engine refusal
-  // happens before state is touched, so it surfaces as MixedBatchRefused and
-  // the scheduler runs the legacy pair. MTP sessions are refused by the engine.
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    auto& chunk = RequireGemma4State(prefill_state);
-    if (chunk.HasImages())
-      throw MixedBatchRefused("gemma4 mixed batch refuses image prompts");
-    if (use_mtp() || advances.empty() || offset != chunk.position() ||
-        offset >= prompt.size() || max_input_tokens == 0)
-      throw MixedBatchRefused("gemma4 mixed batch preconditions unmet");
-    const std::size_t consumed =
-        std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
-                               Gemma4Session::MaxChunkTokens()});
-    const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_)
-      throw MixedBatchRefused("gemma4 mixed batch prompt exceeds context");
-    std::vector<Gemma4Session*> lanes;
-    std::vector<std::int32_t> tokens;
-    lanes.reserve(advances.size());
-    tokens.reserve(advances.size());
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max()))
-        throw MixedBatchRefused("gemma4 mixed batch token exceeds range");
-      auto& lane = RequireGemma4State(advance.state.get());
-      if (&lane == &chunk)
-        throw MixedBatchRefused("gemma4 mixed batch lane is the chunk state");
-      lanes.push_back(&lane.session());
-      tokens.push_back(static_cast<std::int32_t>(advance.token));
+  // happens before state is touched, returning kRefused so the scheduler runs
+  // the legacy pair. MTP sessions are refused by the engine.
+  struct MixedBatchImpl final : public MixedBatchCapable {
+    const Gemma4TextRunner* owner;
+    explicit MixedBatchImpl(const Gemma4TextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      auto& chunk = RequireGemma4State(prefill_state);
+      if (chunk.HasImages())
+        return BatchExecStatus::kRefused;
+      if (owner->use_mtp() || advances.empty() || offset != chunk.position() ||
+          offset >= prompt.size() || max_input_tokens == 0)
+        return BatchExecStatus::kRefused;
+      const std::size_t consumed =
+          std::min<std::size_t>({max_input_tokens, prompt.size() - offset,
+                                 Gemma4Session::MaxChunkTokens()});
+      const std::size_t next_position = offset + consumed;
+      if (next_position > owner->max_context_)
+        return BatchExecStatus::kRefused;
+      std::vector<Gemma4Session*> lanes;
+      std::vector<std::int32_t> tokens;
+      lanes.reserve(advances.size());
+      tokens.reserve(advances.size());
+      for (const auto& advance : advances) {
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max()))
+          return BatchExecStatus::kRefused;
+        auto& lane = RequireGemma4State(advance.state.get());
+        if (&lane == &chunk)
+          return BatchExecStatus::kRefused;
+        lanes.push_back(&lane.session());
+        tokens.push_back(static_cast<std::int32_t>(advance.token));
+      }
+      const auto prefix = Gemma4EngineTokens(prompt.first(next_position));
+      std::string error;
+      if (!Gemma4Session::DecodeBatchWithChunk(lanes, tokens, &chunk.session(),
+                                               prefix, offset, &error)) {
+        return BatchExecStatus::kRefused;
+      }
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        if (i < advance_failures.size())
+          advance_failures[i] = nullptr;
+        auto& lane = RequireGemma4State(advances[i].state.get());
+        lane.set_position(lane.position() + 1);
+        lane.thought_guard().Observe(owner->model_->TokenText(tokens[i]));
+      }
+      chunk.set_position(next_position);
+      chunk_step = {.consumed_tokens = consumed,
+                    .decode_ready = next_position == prompt.size()};
+      return BatchExecStatus::kExecuted;
     }
-    const auto prefix = Gemma4EngineTokens(prompt.first(next_position));
-    std::string error;
-    if (!Gemma4Session::DecodeBatchWithChunk(lanes, tokens, &chunk.session(),
-                                             prefix, offset, &error)) {
-      throw MixedBatchRefused("gemma4 mixed batch refused cleanly: " + error);
-    }
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (i < advance_failures.size())
-        advance_failures[i] = nullptr;
-      auto& lane = RequireGemma4State(advances[i].state.get());
-      lane.set_position(lane.position() + 1);
-      lane.thought_guard().Observe(model_->TokenText(tokens[i]));
-    }
-    chunk.set_position(next_position);
-    chunk_step = {.consumed_tokens = consumed,
-                  .decode_ready = next_position == prompt.size()};
-    return true;
-  }
 
-  // The engine has no MTP verify pass the chunk can ride: explicit refusal.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&,
-      std::span<const TextRunnerToken>, std::size_t, std::size_t,
-      TextPrefillStep&) const override {
-    RefuseMixedBatch("gemma4 has no merged multi-token decode");
-  }
+    // The engine has no MTP verify pass the chunk can ride: explicit refusal.
+    [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode>, TextRunnerState&,
+        std::span<const TextRunnerToken>, std::size_t, std::size_t,
+        TextPrefillStep&, std::vector<TextDecodeStep>*) const override {
+      return BatchExecStatus::kRefused;
+    }
+  };
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
     return mbufo::models::gemma4::DecodeKernel();
@@ -1122,14 +1151,6 @@ public:
     return std::make_unique<Gemma4TextRunnerState>(model_, mtp_model_path_);
   }
 
-  // Gemma4 Sync reprocesses the prompt from position 0 (no prefix reuse in
-  // the engine), so every prefill step replays the whole retained prefix.
-  // Concurrent prompts: per-lane Prefill in one call (PrefillLanesViaPrefill); parity, interface wired.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    return PrefillLanesViaPrefill(lanes);
-  }
-
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
@@ -1218,7 +1239,7 @@ public:
     if (!use_mtp())
       return DecodeSingleStep(state, sampler);
     const TextRunnerDecode decode{state, max_tokens, sampler};
-    auto step = std::move(DecodeBatch({&decode, 1}).front());
+    auto step = std::move(batched_decode_.DecodeBatch({&decode, 1}).front());
     if (step.failure)
       std::rethrow_exception(step.failure);
     return step;
@@ -1409,6 +1430,9 @@ private:
   std::int32_t image_end_id_{-1};
   std::int32_t audio_begin_id_{-1};
   std::int32_t audio_end_id_{-1};
+  MixedBatchImpl mixed_batch_{this};
+  BatchedDecodeImpl batched_decode_{this};
+  BatchedAdvanceImpl batched_advance_{this};
 };
 
 #endif  // ENGINE_ENABLE_HIP

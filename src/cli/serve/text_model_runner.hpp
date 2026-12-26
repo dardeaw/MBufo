@@ -25,6 +25,7 @@
 #include "src/core/engine/attention_contract.hpp"
 #include "src/core/engine/continuation_contract.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/engine/engine_batch.hpp"
 #include "src/core/engine/moe_contract.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
@@ -39,6 +40,7 @@ namespace mbufo::server {
 
 struct ComponentCacheResources;
 
+using core::engine::BatchExecStatus;
 using TextRunnerToken = ContinuationToken;
 
 /// Pure-data contract bundle reported by production text runners and enforced
@@ -305,13 +307,6 @@ struct TextRunnerNgramRows {
   std::uint64_t disk_reads{0};
 };
 
-// Clean refusal from a fused batch entry point: nothing executed, all
-// pending selections intact, the caller runs the legacy pair instead.
-// Anything else thrown means partial work (see per-lane failures).
-struct MixedBatchRefused : std::logic_error {
-  using std::logic_error::logic_error;
-};
-
 struct TextDecodeSelection {
   bool stop{false};
   std::optional<sampling::TokenLogprobs> terminal_logprobs;
@@ -480,6 +475,68 @@ class ISnapshotCapable {
       const TextRunnerState& state) const = 0;
   virtual void RestoreOrFork(TextRunnerState& state,
                              const TextRunnerSnapshot& snapshot) const = 0;
+};
+
+/// B has-a capability interfaces (OOP A/B convergence Phase A3):
+/// Optional execution fast paths exposed via non-owning query accessors on
+/// TextModelRunner instead of pure virtual hooks + MBUFO_RUNNER_* macros.
+class MixedBatchCapable {
+ public:
+  virtual ~MixedBatchCapable() = default;
+  [[nodiscard]] virtual BatchExecStatus AdvanceBatchWithPrefillChunk(
+      std::span<const TextRunnerAdvance> advances,
+      std::span<std::exception_ptr> advance_failures,
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      TextPrefillStep& chunk_step) const = 0;
+  [[nodiscard]] virtual BatchExecStatus DecodeBatchWithPrefillChunk(
+      std::span<const TextRunnerDecode> decodes,
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      TextPrefillStep& chunk_step,
+      std::vector<TextDecodeStep>* decode_steps_out) const = 0;
+};
+
+class JointPrefillCapable {
+ public:
+  virtual ~JointPrefillCapable() = default;
+  [[nodiscard]] virtual BatchExecStatus PrefillChunks(
+      std::span<TextRunnerPrefillLane> lanes) const = 0;
+  [[nodiscard]] virtual std::size_t MaxLanes() const noexcept { return 0; }
+};
+
+class BatchedDecodeCapable {
+ public:
+  virtual ~BatchedDecodeCapable() = default;
+  [[nodiscard]] virtual std::vector<TextDecodeStep> DecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const = 0;
+  [[nodiscard]] virtual std::size_t MaxWidth() const noexcept { return 0; }
+};
+
+class BatchedAdvanceCapable {
+ public:
+  virtual ~BatchedAdvanceCapable() = default;
+  virtual void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const = 0;
+  [[nodiscard]] virtual std::size_t MaxWidth() const noexcept { return 0; }
+};
+
+class CooperativePrefillCapable {
+ public:
+  virtual ~CooperativePrefillCapable() = default;
+  [[nodiscard]] virtual bool SupportsYield() const noexcept { return false; }
+  [[nodiscard]] virtual bool SupportsPoll() const noexcept { return false; }
+  [[nodiscard]] virtual bool SupportsRollback() const noexcept { return false; }
+  [[nodiscard]] virtual bool SupportsMarks() const noexcept { return false; }
+};
+
+struct RunnerPlan {
+  const MixedBatchCapable* mixed{nullptr};
+  const JointPrefillCapable* joint_prefill{nullptr};
+  const BatchedDecodeCapable* batched_decode{nullptr};
+  const BatchedAdvanceCapable* batched_advance{nullptr};
+  const CooperativePrefillCapable* cooperative{nullptr};
+  bool fairness_ready{false};
 };
 
 class TextModelRunner {
@@ -761,79 +818,29 @@ public:
   [[nodiscard]] TextDecodeStep DecodeSingleStep(
       TextRunnerState& state, sampling::SamplerState& sampler) const;
  public:
-  // Batch execution contract. These four entry points are pure virtual on
-  // purpose: a runner cannot compile until it has decided, for each one,
-  // between a native merged implementation and an explicit fallback. The
-  // fallbacks are the MBUFO_RUNNER_* macros below (serial loop, or a
-  // MixedBatchRefused throw); a new model can no longer silently inherit "no
-  // batching". The scheduler reads TextRunnerCapabilities to know which
-  // entry points are native; the capability flags must match what is declared.
-  //
-  /// One decode step for every lane. Native runners fuse the lanes into one
-  /// weight pass (batched_multi_token_decode when they also verify drafts);
-  /// the fallback is SerialDecodeBatch.
-  [[nodiscard]] virtual std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const = 0;
-  /// Plain-token advance for every lane. Fallback: SerialAdvanceBatch.
-  virtual void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const = 0;
-  /// Merged plain-advance + prefill-chunk step. Native runners return true on
-  /// full merge, or false when advances completed/recorded failures while the
-  /// chunk did not run. Runners that cannot merge declare it with
-  /// MBUFO_RUNNER_NO_MIXED_BATCH, which throws MixedBatchRefused with nothing
-  /// mutated. Plain advances only.
-  [[nodiscard]] virtual bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const = 0;
-  /// Merged multi-token decode step + prefill chunk: every decode runs one
-  /// MTP step and the chunk rides the same verify pass. Native runners return
-  /// one step per decode (failures per lane) and fill chunk_step, or throw
-  /// after partial work. Runners that cannot merge declare it with
-  /// MBUFO_RUNNER_NO_MIXED_BATCH (throws MixedBatchRefused, nothing mutated).
-  [[nodiscard]] virtual std::vector<TextDecodeStep>
-  DecodeBatchWithPrefillChunk(std::span<const TextRunnerDecode> decodes,
-                              TextRunnerState& prefill_state,
-                              std::span<const TextRunnerToken> prompt,
-                              std::size_t offset, std::size_t max_input_tokens,
-                              TextPrefillStep& chunk_step) const = 0;
-  /// Several requests each prefill their next chunk in ONE backend pass (the rows are concatenated so every weight
-  /// is read once). Lanes the runner could not fit keep ran=false. Return false after partial work; throw
-  /// MixedBatchRefused with nothing mutated when the runner cannot do this (the default).
-  [[nodiscard]] virtual bool PrefillChunks(std::span<TextRunnerPrefillLane>) const {
-    throw MixedBatchRefused("runner has no multi-request prefill");
+  // B has-a capability query accessors: return non-null iff the runner owns a
+  // native implementation of that fast path. Defaults to nullptr (serial
+  // scheduler/pool fallback). ProbeRunner gathers these once at registration.
+  [[nodiscard]] virtual const MixedBatchCapable* MixedBatchOps()
+      const noexcept {
+    return nullptr;
   }
-  /// Ready-made PrefillChunks body for engines without a cross-session pass yet: every eligible lane runs this
-  /// runner's own Prefill inside one call (identical arithmetic by construction). Opt in with
-  /// `bool PrefillChunks(lanes) const override { return PrefillLanesViaPrefill(lanes); }`; replace it with a real
-  /// merged pass when the engine can stack lanes. Refuses (nothing mutated) with fewer than two eligible lanes.
-  [[nodiscard]] bool PrefillLanesViaPrefill(std::span<TextRunnerPrefillLane> lanes) const {
-    if (std::getenv("MBUFO_NO_LANE_PREFILL") != nullptr)
-      throw MixedBatchRefused("per-lane multi-prefill disabled by env");
-    std::size_t eligible = 0;
-    for (const auto& lane : lanes)
-      if (lane.offset < lane.prompt.size() && lane.max_input_tokens != 0)
-        ++eligible;
-    if (eligible < 2)
-      throw MixedBatchRefused("fewer than two eligible prefill lanes");
-    for (auto& lane : lanes) {
-      if (lane.offset >= lane.prompt.size() || lane.max_input_tokens == 0)
-        continue;
-      lane.step = Prefill(lane.state.get(), lane.prompt, lane.offset, lane.max_input_tokens);
-      lane.ran = !lane.step.interrupted && lane.step.consumed_tokens != 0;
-    }
-    if (std::getenv("MBUFO_MIXED_TRACE") != nullptr)
-      std::fprintf(stderr, "[multiprefill-via-prefill] lanes=%zu\n", eligible);
-    return true;
+  [[nodiscard]] virtual const JointPrefillCapable* JointPrefillOps()
+      const noexcept {
+    return nullptr;
   }
-  /// Explicit fallbacks for runners with no native batch path (see the
-  /// MBUFO_RUNNER_* macros after this class).
-  [[nodiscard]] std::vector<TextDecodeStep> SerialDecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const;
-  void SerialAdvanceBatch(std::span<const TextRunnerAdvance> advances) const;
-  [[noreturn]] static void RefuseMixedBatch(const char* reason);
+  [[nodiscard]] virtual const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept {
+    return nullptr;
+  }
+  [[nodiscard]] virtual const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept {
+    return nullptr;
+  }
+  [[nodiscard]] virtual const CooperativePrefillCapable*
+  CooperativePrefillOps() const noexcept {
+    return nullptr;
+  }
   [[nodiscard]] virtual std::size_t CheckpointPosition(
       const TextRunnerState& state) const = 0;
   /// Retain a safe executed frontier when cancellation interrupts publication
@@ -904,36 +911,14 @@ private:
   mutable std::shared_ptr<const std::vector<bool>> partial_utf8_;
 };
 
-// Explicit "no native batch path" declarations for TextModelRunner subclasses.
-// Use them inside the class body instead of omitting the override: the base
-// entry points are pure virtual, so every runner states its choice.
-#define MBUFO_RUNNER_SERIAL_DECODE_BATCH()                                    \
-  [[nodiscard]] std::vector<::mbufo::server::TextDecodeStep> DecodeBatch(     \
-      std::span<const ::mbufo::server::TextRunnerDecode> decodes_)            \
-      const override {                                                        \
-    return SerialDecodeBatch(decodes_);                                       \
-  }
-#define MBUFO_RUNNER_SERIAL_ADVANCE_BATCH()                                   \
-  void AdvanceBatch(std::span<const ::mbufo::server::TextRunnerAdvance>       \
-                        advances_) const override {                           \
-    SerialAdvanceBatch(advances_);                                            \
-  }
-#define MBUFO_RUNNER_NO_MIXED_BATCH()                                         \
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(                            \
-      std::span<const ::mbufo::server::TextRunnerAdvance>,                    \
-      std::span<std::exception_ptr>, ::mbufo::server::TextRunnerState&,       \
-      std::span<const ::mbufo::server::TextRunnerToken>, std::size_t,         \
-      std::size_t, ::mbufo::server::TextPrefillStep&) const override {        \
-    RefuseMixedBatch("runner has no merged advance+prefill");                 \
-  }                                                                           \
-  [[nodiscard]] std::vector<::mbufo::server::TextDecodeStep>                  \
-  DecodeBatchWithPrefillChunk(                                                \
-      std::span<const ::mbufo::server::TextRunnerDecode>,                     \
-      ::mbufo::server::TextRunnerState&,                                      \
-      std::span<const ::mbufo::server::TextRunnerToken>, std::size_t,         \
-      std::size_t, ::mbufo::server::TextPrefillStep&) const override {        \
-    RefuseMixedBatch("runner has no merged multi-token decode");              \
-  }
+/// Probes `runner`'s has-a capability pointers once at registration.
+[[nodiscard]] RunnerPlan ProbeRunner(const TextModelRunner& runner) noexcept;
+
+/// Serial fallbacks driven via `runner.DecodeStep` / `runner.Advance`.
+[[nodiscard]] std::vector<TextDecodeStep> SerialDecodeBatch(
+    const TextModelRunner& runner, std::span<const TextRunnerDecode> decodes);
+void SerialAdvanceBatch(const TextModelRunner& runner,
+                        std::span<const TextRunnerAdvance> advances);
 
 
 /// Bounded pool of opaque runner states with exact-prefix continuation reuse.
@@ -1087,6 +1072,7 @@ public:
   TextRunnerPool& operator=(TextRunnerPool&&) = delete;
 
   [[nodiscard]] const TextModelRunner& runner() const noexcept;
+  [[nodiscard]] const RunnerPlan& plan() const noexcept;
   [[nodiscard]] std::size_t capacity() const noexcept;
   [[nodiscard]] TextExecutionPlan SelectDecodePlan(
       std::size_t ready_requests) const;

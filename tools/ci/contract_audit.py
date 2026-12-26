@@ -572,6 +572,40 @@ def scan_a2_attention_golden(repo: Path) -> dict:
     }
 
 
+def scan_a3_execution(repo: Path) -> dict:
+    hdr = (repo / "src/cli/serve/text_model_runner.hpp").read_text(encoding="utf-8", errors="replace")
+    cpp = (repo / "src/cli/serve/text_model_runner.cpp").read_text(encoding="utf-8", errors="replace")
+    sched = (repo / "src/cli/serve/text_generation_scheduler.cpp").read_text(encoding="utf-8", errors="replace")
+    batch_hpp = (repo / "src/core/engine/engine_batch.hpp").read_text(encoding="utf-8", errors="replace")
+    ifaces = [
+        name
+        for name in (
+            "MixedBatchCapable",
+            "JointPrefillCapable",
+            "BatchedDecodeCapable",
+            "BatchedAdvanceCapable",
+            "CooperativePrefillCapable",
+        )
+        if f"class {name}" in hdr
+    ]
+    ops_counts = {}
+    for op in ("MixedBatchOps", "JointPrefillOps", "BatchedDecodeOps", "BatchedAdvanceOps", "CooperativePrefillOps"):
+        count = 0
+        for spec in LLM_ENGINES:
+            runner_path = repo / spec["runner"]
+            if runner_path.is_file() and f"{op}()" in runner_path.read_text(encoding="utf-8", errors="replace"):
+                count += 1
+        ops_counts[op] = count
+    return {
+        "batch_exec_status_enum": "enum class BatchExecStatus" in batch_hpp,
+        "b_interfaces": ifaces,
+        "runner_plan_struct": "struct RunnerPlan" in hdr,
+        "probe_runner_defined": "RunnerPlan ProbeRunner(" in cpp,
+        "scheduler_uses_runner_plan": "runner_plan" in sched,
+        "runner_ops_coverage": ops_counts,
+    }
+
+
 def generate_audit(repo: Path) -> dict:
     kv = scan_kv_codec(repo)
     hdr_ifdefs = scan_header_ifdef_members(repo)
@@ -581,14 +615,16 @@ def generate_audit(repo: Path) -> dict:
     cross = scan_baseline_crosschecks(repo)
     matrix = build_engine_matrix(repo, set(kv["grandfathered_files"]))
     a2_attn = scan_a2_attention_golden(repo)
+    a3_exec = scan_a3_execution(repo)
     return {
         "schema_version": 2,
-        "phase": "A2",
+        "phase": "A3",
         "guards": {
             "kv_codec": kv,
             "header_ifdef_members": hdr_ifdefs,
         },
         "a2_attention": a2_attn,
+        "a3_execution": a3_exec,
         "p0_tables": {
             "exceptions_and_refused": p0_exc,
             "env_vars": p0_env,
@@ -650,6 +686,26 @@ def check_invariants(report: dict) -> list[str]:
         errors.append(
             f"expected >= 12 PublishLoadedTextRunner() sites in inference_backend.cpp, found {len(b1['publish_loaded_text_runner_calls'])}"
         )
+    p0e = report["p0_tables"]["exceptions_and_refused"]
+    if p0e["runner_macro_total"] != 0:
+        errors.append(
+            f"MBUFO_RUNNER_* macros remain (A3): {p0e['runner_macro_total']} sites"
+        )
+    if p0e["mixed_batch_refused_total"] != 0:
+        errors.append(
+            f"MixedBatchRefused remains in src/ (A3): {p0e['mixed_batch_refused_total']} sites"
+        )
+    if p0e["refused_out_param_total"] != 0:
+        errors.append(
+            f"*refused out-params remain in src/ (A3): {p0e['refused_out_param_total']} sites"
+        )
+    a3 = report.get("a3_execution", {})
+    if not a3.get("batch_exec_status_enum"):
+        errors.append("BatchExecStatus enum missing from src/core/engine/engine_batch.hpp (A3)")
+    if len(a3.get("b_interfaces", [])) != 5 or not a3.get("runner_plan_struct"):
+        errors.append("B has-a capability interfaces or RunnerPlan incomplete in text_model_runner.hpp (A3)")
+    if not a3.get("probe_runner_defined") or not a3.get("scheduler_uses_runner_plan"):
+        errors.append("ProbeRunner or scheduler runner_plan wiring missing (A3)")
     return errors
 
 
@@ -662,6 +718,8 @@ def format_summary(report: dict) -> str:
     b1 = report["baseline_crosschecks"]["b1_gate"]
     rb = report["baseline_crosschecks"]["reasoning_budget_tags"]
     a2 = report.get("a2_attention", {})
+    a3 = report.get("a3_execution", {})
+    cov = a3.get("runner_ops_coverage", {})
     decl_ok = sum(1 for r in report["llm_matrix"] if r["runner_contract_declarations"])
     attn_ok = sum(1 for r in report["llm_matrix"] if r["runner_attention_declaration"])
     kv_ok = sum(1 for r in report["llm_matrix"] if r["kv_support"])
@@ -672,6 +730,7 @@ def format_summary(report: dict) -> str:
         f"B18 header #ifdef data members: {len(hdrs)}",
         f"A1  LLM runner ContractDeclarations: {decl_ok}/{len(report['llm_matrix'])}; ValidateRunnerContracts sites: {len(b1['validate_runner_contracts_calls'])}; PublishLoadedTextRunner calls: {len(b1['publish_loaded_text_runner_calls'])}",
         f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/13 (baseline_ok={a2.get('baseline_ok', 0)}, warn_gap={a2.get('warn_only_gaps', 0)}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
+        f"A3  B-interfaces: {len(a3.get('b_interfaces', []))}/5; ProbeRunner={a3.get('probe_runner_defined', False)}; ops(mixed={cov.get('MixedBatchOps', 0)},joint={cov.get('JointPrefillOps', 0)},decode={cov.get('BatchedDecodeOps', 0)},adv={cov.get('BatchedAdvanceOps', 0)},coop={cov.get('CooperativePrefillOps', 0)})",
         f"P0-1 MixedBatchRefused: {p0e['mixed_batch_refused_total']} sites ({p0e['mixed_batch_refused_throw_catch']} throw/catch), *refused out-params: {p0e['refused_out_param_total']} across {len(p0e['refused_out_param_files'])} files, MBUFO_RUNNER_* macros: {p0e['runner_macro_total']}",
         f"P0-2 MBUFO_* getenv: {p0v['unique_count']} unique ({p0v['behavioral_count']} behavioral, {p0v['diagnostic_count']} diagnostic), {p0v['total_calls']} calls",
         f"P0-3 inference_backend.cpp scattered branches: {p0a['branch_count']}, kArchLoaders entries: {p0a['table_count']} ({len(p0a['distinct_arches'])} arches)",

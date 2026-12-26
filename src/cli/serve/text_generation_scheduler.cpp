@@ -130,6 +130,7 @@ struct ScheduledRequest {
   std::size_t max_buffered_output_bytes{0};
   std::shared_ptr<OutputBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;
+  RunnerPlan runner_plan;
 
   std::atomic<bool> cancellation_requested{false};
   std::atomic<TextRequestPhase> phase{TextRequestPhase::kQueued};
@@ -576,6 +577,7 @@ struct TextGenerationScheduler::Impl {
         scheduler_policy.stall_timeout.count() < 0) {
       throw std::invalid_argument("invalid text scheduler limits");
     }
+    runner_plan = runner_pool->plan();
     incremental_prefill_supported =
         runner_pool->runner().Descriptor().capabilities.incremental_prefill;
     final_token_advance_required =
@@ -587,16 +589,12 @@ struct TextGenerationScheduler::Impl {
                                     .capabilities.incremental_text_is_exact;
     multi_token_decode =
         runner_pool->runner().Descriptor().capabilities.multi_token_decode;
-    batched_multi_token_decode = runner_pool->runner()
-                                     .Descriptor()
-                                     .capabilities.batched_multi_token_decode;
+    batched_multi_token_decode = runner_plan.batched_decode != nullptr;
     batched_multi_token_decode_max_width =
         runner_pool->runner()
             .Descriptor()
             .capabilities.batched_multi_token_decode_max_width;
-    mixed_prefill_decode_supported = runner_pool->runner()
-                                         .Descriptor()
-                                         .capabilities.mixed_prefill_decode;
+    mixed_prefill_decode_supported = runner_plan.mixed != nullptr;
     device_lost_requests.reserve(runner_pool->capacity());
     admission_queue.SetQueuedDeltaCallback([](std::int64_t delta) {
       detail::RequestsDeferred().fetch_add(delta, std::memory_order_relaxed);
@@ -1449,7 +1447,8 @@ struct TextGenerationScheduler::Impl {
       // is resident: it stops within one chunk when a request arrives.
       const bool polled =
           alone && !bounded_prefill && incremental_prefill_supported &&
-          runner_pool->runner().Descriptor().capabilities.prefill_poll;
+          runner_plan.cooperative != nullptr &&
+          runner_plan.cooperative->SupportsPoll();
       const std::size_t budget =
           polled ? request->runner_request.prompt_tokens()
           : bounded_prefill
@@ -1481,7 +1480,8 @@ struct TextGenerationScheduler::Impl {
       const bool layered =
           decoder_runnable && decoding != nullptr && capturing != nullptr &&
           !decoding->empty() &&
-          runner_pool->runner().Descriptor().capabilities.layered_prefill;
+          runner_plan.cooperative != nullptr &&
+          runner_plan.cooperative->SupportsYield();
       if (layered) {
         request->runner_request.SetPrefillYield(8, [this, decoding, capturing] {
           YieldDecodeRound(*decoding, *capturing);
@@ -1836,7 +1836,8 @@ struct TextGenerationScheduler::Impl {
     }
 
     const auto plan = runner_pool->SelectDecodePlan(prepared.size());
-    if (plan.kind != TextExecutionPlanKind::kBatched) {
+    if (plan.kind != TextExecutionPlanKind::kBatched ||
+        runner_plan.batched_advance == nullptr) {
       for (const auto& item : prepared) {
         if (CompleteIfStopped(item.request))
           continue;
@@ -1994,7 +1995,8 @@ struct TextGenerationScheduler::Impl {
     }
 
     const auto plan = runner_pool->SelectDecodePlan(prepared.size());
-    if (plan.kind != TextExecutionPlanKind::kBatched) {
+    if (plan.kind != TextExecutionPlanKind::kBatched ||
+        runner_plan.batched_decode == nullptr) {
       for (const auto& item : prepared) {
         StepMultiTokenDecode(item.request);
       }
@@ -2395,7 +2397,8 @@ struct TextGenerationScheduler::Impl {
       std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
       std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
-    if (prefilling.size() < 2 || !incremental_prefill_supported)
+    if (runner_plan.joint_prefill == nullptr || prefilling.size() < 2 ||
+        !incremental_prefill_supported)
       return false;
     constexpr std::size_t kMaxJoin = 8;
     std::vector<std::shared_ptr<ScheduledRequest>> picked;
@@ -2473,7 +2476,7 @@ struct TextGenerationScheduler::Impl {
       std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
       std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
-    if (!mixed_prefill_decode_supported)
+    if (!mixed_prefill_decode_supported || runner_plan.mixed == nullptr)
       return false;
     static const bool mixed_batches = [] {
       const char* e = std::getenv("MBUFO_MIXED_BATCH");
@@ -2799,7 +2802,8 @@ struct TextGenerationScheduler::Impl {
       if (!prefilling.empty() && !decoding.empty() &&
           (!due_decoder || assemble_initial_batch)) {
         if (assemble_initial_batch
-                ? runner_pool->runner()
+                ? runner_plan.joint_prefill != nullptr &&
+                      runner_pool->runner()
                           .Descriptor()
                           .capabilities.shared_prefill_chunks &&
                       TryStepMultiPrefill(prefilling, decoding, capturing)
@@ -2889,6 +2893,7 @@ struct TextGenerationScheduler::Impl {
   detail::PublicationWaitEstimate publication_prefill;
   std::shared_ptr<OutputBudget> output_budget;
   std::shared_ptr<SessionTable> sessions;
+  RunnerPlan runner_plan;
   bool incremental_prefill_supported{false};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};

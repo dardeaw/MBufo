@@ -15,15 +15,19 @@ SPEC.loader.exec_module(AUDIT)
 
 
 class ContractAuditTest(unittest.TestCase):
-    def test_repo_passes_a2_invariants(self):
+    def test_repo_passes_a3_invariants(self):
         report = AUDIT.generate_audit(ROOT)
         errors = AUDIT.check_invariants(report)
         self.assertEqual(errors, [], errors)
-        self.assertEqual(report["phase"], "A2")
+        self.assertEqual(report["phase"], "A3")
         self.assertEqual(len(report["llm_matrix"]), 13)
         self.assertEqual(report["a2_attention"]["engine_count"], 13)
         self.assertEqual(report["a2_attention"]["serve_early_kv_rewrites"], 0)
         self.assertGreaterEqual(report["a2_attention"]["resolve_arch_kv_calls"], 12)
+        self.assertTrue(report["a3_execution"]["batch_exec_status_enum"])
+        self.assertEqual(len(report["a3_execution"]["b_interfaces"]), 5)
+        self.assertTrue(report["a3_execution"]["probe_runner_defined"])
+        self.assertTrue(report["a3_execution"]["scheduler_uses_runner_plan"])
         self.assertEqual(
             report["guards"]["kv_codec"]["violation_count"], 0
         )
@@ -39,8 +43,14 @@ class ContractAuditTest(unittest.TestCase):
         self.assertGreaterEqual(
             report["p0_tables"]["arch_branches"]["table_count"], 20
         )
-        self.assertGreater(
+        self.assertEqual(
             report["p0_tables"]["exceptions_and_refused"]["runner_macro_total"], 0
+        )
+        self.assertEqual(
+            report["p0_tables"]["exceptions_and_refused"]["mixed_batch_refused_total"], 0
+        )
+        self.assertEqual(
+            report["p0_tables"]["exceptions_and_refused"]["refused_out_param_total"], 0
         )
 
     def test_header_ifdef_member_detector_catches_violation(self):

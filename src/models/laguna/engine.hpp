@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/engine/engine_batch.hpp"
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -125,15 +126,13 @@ class Session final {
   /// separate streams would race on the process-global decode scratch (MoE unique buffers, Q8
   /// activation scratch), hence the single in-order stream.
   ///
-  /// `chunk` may be null (plain batched advance). `prefix` is the full prompt prefix the chunk session
-  /// must hold after the call and `offset` the tokens it already holds; prefix.size() - offset <=
-  /// MaxChunkTokens(). Preconditions are validated before any state is touched: a failed
-  /// validation sets *refused (when non-null) and leaves every session unchanged. Any other failure
-  /// is mid-pass and the sessions involved must be treated as dirty.
-  [[nodiscard]] static bool AdvanceBatchWithChunk(
+  /// Preconditions are validated before any state is touched: a failed
+  /// validation returns kRefused and leaves every session unchanged. Any other failure
+  /// is mid-pass (kError) and the sessions involved must be treated as dirty.
+  [[nodiscard]] static core::engine::BatchExecStatus AdvanceBatchWithChunk(
       std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
       Session* chunk, std::span<const std::int32_t> prefix, std::size_t offset,
-      std::string* error_msg = nullptr, bool* refused = nullptr);
+      std::string* error_msg = nullptr);
 
  private:
   explicit Session(std::shared_ptr<Model> model);

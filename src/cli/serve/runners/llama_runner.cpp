@@ -299,11 +299,21 @@ public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  // Batch contract (see TextModelRunner): serial DecodeBatch (no speculative
-  // decode); native AdvanceBatch and AdvanceBatchWithPrefillChunk for Q8_0
-  // weights (serial / refusing otherwise); the multi-token merged entry point
-  // is an explicit refusal.
-  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
+  // Batch execution capabilities exposed via B interfaces: serial DecodeBatch
+  // (no speculative decode); native BatchedAdvanceOps, JointPrefillOps, and
+  // MixedBatchOps for Q8_0 weights (returning serial / kRefused otherwise).
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return model_->PackedLanesExact() ? &mixed_batch_ : nullptr;
+  }
+  [[nodiscard]] const JointPrefillCapable* JointPrefillOps()
+      const noexcept override {
+    return &joint_prefill_;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return model_->PackedLanesExact() ? &batched_advance_ : nullptr;
+  }
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
     return core::compute::flash_sink::FlashSinkDecodeKernelSingleton();
@@ -512,73 +522,82 @@ public:
     };
   }
 
-  // Concurrently admitted prompts: every lane that completes a canonical-grid piece in this call joins one
-  // layer-synchronous pass (LlamaSession::PrefillBatch); lanes with nothing to compute only advance their position.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    if (lanes.size() < 2)
-      throw MixedBatchRefused("llama multi-prefill needs two lanes");
-    struct Plan {
-      std::size_t lane, consumed, from, to;
-    };
-    std::vector<Plan> plans;
-    std::size_t rows = 0;
-    const std::size_t cap = LlamaSession::PrefillBatchRows();
-    std::size_t computing = 0;
-    for (std::size_t i = 0; i < lanes.size(); ++i) {
-      auto& lane = lanes[i];
-      auto& llama = RequireLlamaState(lane.state.get());
-      if (lane.offset != llama.position() || lane.offset >= lane.prompt.size() ||
-          lane.max_input_tokens == 0)
-        continue;
-      const std::size_t consumed =
-          std::min(lane.max_input_tokens, lane.prompt.size() - lane.offset);
-      const std::size_t next = lane.offset + consumed;
-      if (next > max_context_)
-        continue;
-      const std::size_t from = lane.offset == 0 ? 0 : llama.session().Length();
-      const std::size_t to = std::max(
-          from, std::size_t{LlamaSession::PrefillTarget(next, lane.prompt.size())});
-      if (to > from) {
-        if (rows + (to - from) > cap)
+  // Concurrently admitted prompts: every lane that completes a canonical-grid
+  // piece in this call joins one layer-synchronous pass
+  // (LlamaSession::PrefillBatch); lanes with nothing to compute only advance
+  // their position.
+  struct JointPrefillImpl final : public JointPrefillCapable {
+    const LlamaTextRunner* owner;
+    explicit JointPrefillImpl(const LlamaTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus PrefillChunks(
+        std::span<TextRunnerPrefillLane> lanes) const override {
+      if (lanes.size() < 2)
+        return BatchExecStatus::kRefused;
+      struct Plan {
+        std::size_t lane, consumed, from, to;
+      };
+      std::vector<Plan> plans;
+      std::size_t rows = 0;
+      const std::size_t cap = LlamaSession::PrefillBatchRows();
+      std::size_t computing = 0;
+      for (std::size_t i = 0; i < lanes.size(); ++i) {
+        auto& lane = lanes[i];
+        auto& llama = RequireLlamaState(lane.state.get());
+        if (lane.offset != llama.position() ||
+            lane.offset >= lane.prompt.size() || lane.max_input_tokens == 0)
           continue;
-        rows += to - from;
-        ++computing;
+        const std::size_t consumed =
+            std::min(lane.max_input_tokens, lane.prompt.size() - lane.offset);
+        const std::size_t next = lane.offset + consumed;
+        if (next > owner->max_context_)
+          continue;
+        const std::size_t from =
+            lane.offset == 0 ? 0 : llama.session().Length();
+        const std::size_t to = std::max(
+            from,
+            std::size_t{LlamaSession::PrefillTarget(next, lane.prompt.size())});
+        if (to > from) {
+          if (rows + (to - from) > cap)
+            continue;
+          rows += to - from;
+          ++computing;
+        }
+        plans.push_back({i, consumed, from, to});
       }
-      plans.push_back({i, consumed, from, to});
+      if (computing < 2)
+        return BatchExecStatus::kRefused;
+      std::vector<std::vector<std::int32_t>> prefixes;
+      prefixes.reserve(plans.size());
+      std::vector<LlamaSession::ChunkItem> chunks;
+      for (const auto& plan : plans) {
+        if (plan.to <= plan.from)
+          continue;
+        auto& lane = lanes[plan.lane];
+        prefixes.push_back(LlamaEngineTokens(lane.prompt.first(plan.to)));
+        chunks.push_back({&RequireLlamaState(lane.state.get()).session(),
+                          std::span<const std::int32_t>(prefixes.back()),
+                          plan.from});
+      }
+      std::string error;
+      const auto status = LlamaSession::PrefillBatch(chunks, &error);
+      if (status != BatchExecStatus::kExecuted) {
+        if (status == BatchExecStatus::kRefused)
+          return BatchExecStatus::kRefused;
+        for (const auto& plan : plans)
+          RequireLlamaState(lanes[plan.lane].state.get()).set_position(0);
+        throw std::runtime_error("Llama multi-prefill failed: " + error);
+      }
+      for (const auto& plan : plans) {
+        auto& lane = lanes[plan.lane];
+        const std::size_t next = lane.offset + plan.consumed;
+        RequireLlamaState(lane.state.get()).set_position(next);
+        lane.step = {.consumed_tokens = plan.consumed,
+                     .decode_ready = next == lane.prompt.size()};
+        lane.ran = true;
+      }
+      return BatchExecStatus::kExecuted;
     }
-    if (computing < 2)
-      throw MixedBatchRefused("llama multi-prefill has fewer than two computing lanes");
-    std::vector<std::vector<std::int32_t>> prefixes;
-    prefixes.reserve(plans.size());
-    std::vector<LlamaSession::ChunkItem> chunks;
-    for (const auto& plan : plans) {
-      if (plan.to <= plan.from)
-        continue;
-      auto& lane = lanes[plan.lane];
-      prefixes.push_back(LlamaEngineTokens(lane.prompt.first(plan.to)));
-      chunks.push_back({&RequireLlamaState(lane.state.get()).session(),
-                        std::span<const std::int32_t>(prefixes.back()), plan.from});
-    }
-    std::string error;
-    bool refused = false;
-    if (!LlamaSession::PrefillBatch(chunks, &error, &refused)) {
-      if (refused)
-        throw MixedBatchRefused("llama multi-prefill refused: " + error);
-      for (const auto& plan : plans)
-        RequireLlamaState(lanes[plan.lane].state.get()).set_position(0);
-      throw std::runtime_error("Llama multi-prefill failed: " + error);
-    }
-    for (const auto& plan : plans) {
-      auto& lane = lanes[plan.lane];
-      const std::size_t next = lane.offset + plan.consumed;
-      RequireLlamaState(lane.state.get()).set_position(next);
-      lane.step = {.consumed_tokens = plan.consumed,
-                   .decode_ready = next == lane.prompt.size()};
-      lane.ran = true;
-    }
-    return true;
-  }
+  };
 
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -622,119 +641,122 @@ public:
 
   // Plain-token advance for every lane through packed layer-synchronous engine
   // passes of up to 8 lanes (one weight read for the projections of all lanes;
-  // per-lane attention; bit-identical to Advance). The engine validates before
-  // it mutates, so a refusal reruns that group serially with nothing
-  // half-applied.
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    constexpr std::size_t kLanes = LlamaSession::kMaxLanes;
-    if (advances.size() < 2 || !model_->PackedLanesExact())
-      return SerialAdvanceBatch(advances);
-    for (std::size_t base = 0; base < advances.size(); base += kLanes) {
-      AdvanceGroup(
-          advances.subspan(base, std::min(kLanes, advances.size() - base)));
-    }
-  }
-
-  // Merged plain-advance + prefill chunk: the lanes step through one packed
-  // pass and the chunk runs Extend (the same prefill core as Prefill) in the
-  // same call, so the result is bit-identical to Prefill followed by
-  // AdvanceBatch. Refuses with nothing mutated for shapes the engine cannot
-  // host.
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    auto& chunk_state = RequireLlamaState(prefill_state);
-    if (advances.empty() || advances.size() > LlamaSession::kMaxLanes ||
-        advance_failures.size() != advances.size() ||
-        offset != chunk_state.position() || offset >= prompt.size() ||
-        max_input_tokens == 0 || !model_->PackedLanesExact()) {
-      throw MixedBatchRefused("llama mixed batch preconditions unmet");
-    }
-    const std::size_t consumed =
-        std::min(max_input_tokens, prompt.size() - offset);
-    const std::size_t next_position = offset + consumed;
-    if (next_position > max_context_)
-      throw MixedBatchRefused("llama mixed chunk exceeds the served context");
-    std::vector<LlamaSession::LaneItem> items;
-    items.reserve(advances.size());
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (advances[i].token > static_cast<TextRunnerToken>(
-                                  std::numeric_limits<std::int32_t>::max())) {
-        throw MixedBatchRefused("llama mixed token exceeds engine range");
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const LlamaTextRunner* owner;
+    explicit BatchedAdvanceImpl(const LlamaTextRunner* o) : owner(o) {}
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      constexpr std::size_t kLanes = LlamaSession::kMaxLanes;
+      if (advances.size() < 2 || !owner->model_->PackedLanesExact()) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
       }
-      auto* lane = &RequireLlamaState(advances[i].state.get());
-      if (lane == &chunk_state)
-        throw MixedBatchRefused("llama mixed batch lane is the prefill state");
-      if (lane->position() + 1 > max_context_)
-        throw MixedBatchRefused("llama mixed lane is out of context");
-      items.push_back(
-          {&lane->session(), static_cast<std::int32_t>(advances[i].token)});
+      for (std::size_t base = 0; base < advances.size(); base += kLanes) {
+        owner->AdvanceGroup(
+            advances.subspan(base, std::min(kLanes, advances.size() - base)));
+      }
     }
-    const std::size_t computed_from =
-        offset == 0 ? 0 : chunk_state.session().Length();
-    const std::size_t computed_to = std::max(
-        computed_from,
-        std::size_t{LlamaSession::PrefillTarget(next_position, prompt.size())});
-    const auto prefix = LlamaEngineTokens(prompt.first(computed_to));
-    const LlamaSession::ChunkItem chunk{&chunk_state.session(),
-                                        std::span<const std::int32_t>(prefix),
-                                        computed_from};
-    std::string error;
-    bool refused = false;
-    bool lanes_advanced = false;
-    if (!LlamaSession::DecodeBatchWithChunk(items, chunk, &error, &refused,
-                                            &lanes_advanced)) {
-      if (refused)
-        throw MixedBatchRefused("llama mixed batch refused: " + error);
-      if (lanes_advanced) {
-        // The lanes took their step; only the chunk failed. The pool reports
-        // the chunk failure after recording them.
-        for (std::size_t i = 0; i < advances.size(); ++i) {
-          advance_failures[i] = nullptr;
-          auto& lane = RequireLlamaState(advances[i].state.get());
-          lane.set_position(lane.position() + 1);
+  };
+
+  struct MixedBatchImpl final : public MixedBatchCapable {
+    const LlamaTextRunner* owner;
+    explicit MixedBatchImpl(const LlamaTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      auto& chunk_state = RequireLlamaState(prefill_state);
+      if (advances.empty() || advances.size() > LlamaSession::kMaxLanes ||
+          advance_failures.size() != advances.size() ||
+          offset != chunk_state.position() || offset >= prompt.size() ||
+          max_input_tokens == 0 || !owner->model_->PackedLanesExact()) {
+        return BatchExecStatus::kRefused;
+      }
+      const std::size_t consumed =
+          std::min(max_input_tokens, prompt.size() - offset);
+      const std::size_t next_position = offset + consumed;
+      if (next_position > owner->max_context_)
+        return BatchExecStatus::kRefused;
+      std::vector<LlamaSession::LaneItem> items;
+      items.reserve(advances.size());
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        if (advances[i].token > static_cast<TextRunnerToken>(
+                                    std::numeric_limits<std::int32_t>::max())) {
+          return BatchExecStatus::kRefused;
+        }
+        auto* lane = &RequireLlamaState(advances[i].state.get());
+        if (lane == &chunk_state)
+          return BatchExecStatus::kRefused;
+        if (lane->position() + 1 > owner->max_context_)
+          return BatchExecStatus::kRefused;
+        items.push_back(
+            {&lane->session(), static_cast<std::int32_t>(advances[i].token)});
+      }
+      const std::size_t computed_from =
+          offset == 0 ? 0 : chunk_state.session().Length();
+      const std::size_t computed_to = std::max(
+          computed_from,
+          std::size_t{LlamaSession::PrefillTarget(next_position, prompt.size())});
+      const auto prefix = LlamaEngineTokens(prompt.first(computed_to));
+      const LlamaSession::ChunkItem chunk{&chunk_state.session(),
+                                          std::span<const std::int32_t>(prefix),
+                                          computed_from};
+      std::string error;
+      bool lanes_advanced = false;
+      const auto status = LlamaSession::DecodeBatchWithChunk(
+          items, chunk, &error, &lanes_advanced);
+      if (status != BatchExecStatus::kExecuted) {
+        if (status == BatchExecStatus::kRefused)
+          return BatchExecStatus::kRefused;
+        if (lanes_advanced) {
+          // The lanes took their step; only the chunk failed. The pool reports
+          // the chunk failure after recording them.
+          for (std::size_t i = 0; i < advances.size(); ++i) {
+            advance_failures[i] = nullptr;
+            auto& lane = RequireLlamaState(advances[i].state.get());
+            lane.set_position(lane.position() + 1);
+          }
+          chunk_state.set_position(0);
+          return BatchExecStatus::kError;
         }
         chunk_state.set_position(0);
-        return false;
+        for (std::size_t i = 0; i < advances.size(); ++i) {
+          advance_failures[i] = std::make_exception_ptr(
+              std::runtime_error("Llama mixed advance failed: " + error));
+        }
+        return BatchExecStatus::kError;
       }
-      chunk_state.set_position(0);
       for (std::size_t i = 0; i < advances.size(); ++i) {
-        advance_failures[i] = std::make_exception_ptr(
-            std::runtime_error("Llama mixed advance failed: " + error));
+        advance_failures[i] = nullptr;
+        auto& lane = RequireLlamaState(advances[i].state.get());
+        lane.set_position(lane.position() + 1);
       }
-      return false;
+      chunk_state.set_position(next_position);
+      chunk_step = {.consumed_tokens = consumed,
+                    .decode_ready = next_position == prompt.size()};
+      static const bool trace =
+          std::getenv("MBUFO_LLAMA_MIXED_TRACE") != nullptr;
+      if (trace) {
+        std::fprintf(stderr,
+                     "[llama-mixed] lanes=%zu consumed=%zu offset=%zu "
+                     "computed=[%zu,%zu)\n",
+                     advances.size(), consumed, offset, computed_from,
+                     computed_to);
+      }
+      return BatchExecStatus::kExecuted;
     }
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      advance_failures[i] = nullptr;
-      auto& lane = RequireLlamaState(advances[i].state.get());
-      lane.set_position(lane.position() + 1);
-    }
-    chunk_state.set_position(next_position);
-    chunk_step = {.consumed_tokens = consumed,
-                  .decode_ready = next_position == prompt.size()};
-    static const bool trace = std::getenv("MBUFO_LLAMA_MIXED_TRACE") != nullptr;
-    if (trace) {
-      std::fprintf(stderr,
-                   "[llama-mixed] lanes=%zu consumed=%zu offset=%zu "
-                   "computed=[%zu,%zu)\n",
-                   advances.size(), consumed, offset, computed_from,
-                   computed_to);
-    }
-    return true;
-  }
 
-  // Llama has no multi-token (speculative) decode, so there is nothing to merge
-  // a chunk into.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode>, TextRunnerState&,
-      std::span<const TextRunnerToken>, std::size_t, std::size_t,
-      TextPrefillStep&) const override {
-    RefuseMixedBatch("llama has no merged multi-token decode");
-  }
+    // Llama has no multi-token (speculative) decode, so there is nothing to merge
+    // a chunk into.
+    [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode>, TextRunnerState&,
+        std::span<const TextRunnerToken>, std::size_t, std::size_t,
+        TextPrefillStep&, std::vector<TextDecodeStep>*) const override {
+      return BatchExecStatus::kRefused;
+    }
+  };
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
@@ -802,27 +824,34 @@ public:
 
 private:
   void AdvanceGroup(std::span<const TextRunnerAdvance> group) const {
-    if (group.size() < 2)
-      return SerialAdvanceBatch(group);
+    if (group.size() < 2) {
+      SerialAdvanceBatch(*this, group);
+      return;
+    }
     std::vector<LlamaSession::LaneItem> items;
     items.reserve(group.size());
     for (std::size_t i = 0; i < group.size(); ++i) {
       if (group[i].token > static_cast<TextRunnerToken>(
                                std::numeric_limits<std::int32_t>::max())) {
-        return SerialAdvanceBatch(
-            group);  // the serial path reports the per-lane error
+        SerialAdvanceBatch(
+            *this, group);  // the serial path reports the per-lane error
+        return;
       }
       auto& llama = RequireLlamaState(group[i].state.get());
-      if (llama.position() + 1 > max_context_)
-        return SerialAdvanceBatch(group);
+      if (llama.position() + 1 > max_context_) {
+        SerialAdvanceBatch(*this, group);
+        return;
+      }
       items.push_back(
           {&llama.session(), static_cast<std::int32_t>(group[i].token)});
     }
     std::string error;
-    bool refused = false;
-    if (!LlamaSession::StepBatch(items, &error, &refused)) {
-      if (refused)
-        return SerialAdvanceBatch(group);
+    const auto status = LlamaSession::StepBatch(items, &error);
+    if (status != BatchExecStatus::kExecuted) {
+      if (status == BatchExecStatus::kRefused) {
+        SerialAdvanceBatch(*this, group);
+        return;
+      }
       // Mid-pass failure: no lane can be trusted to have advanced.
       for (const auto& advance : group) {
         auto failure = std::make_exception_ptr(
@@ -842,6 +871,9 @@ private:
   std::shared_ptr<LlamaModel> model_;
   std::uint32_t max_context_{0};
   std::vector<std::int32_t> turn_stops_;
+  MixedBatchImpl mixed_batch_{this};
+  JointPrefillImpl joint_prefill_{this};
+  BatchedAdvanceImpl batched_advance_{this};
 };
 
 // ---------------------------------------------------------------------------

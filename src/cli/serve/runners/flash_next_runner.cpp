@@ -855,269 +855,282 @@ public:
     return step;
   }
 
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    if (advances.size() < 2) {
-      return SerialAdvanceBatch(advances);
-    }
-    std::vector<QwenFlashNextSession::BatchOutcome> outcomes(advances.size());
-    std::vector<QwenFlashNextSession::AdvanceRequest> requests;
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max())) {
-        throw std::invalid_argument("Flash-Next token exceeds engine range");
-      }
-      requests.push_back(
-          {&RequireQwenFlashNextState(advance.state.get()).session(),
-           static_cast<std::int32_t>(advance.token),
-           &outcomes[requests.size()]});
-    }
-    std::string error;
-    (void)QwenFlashNextSession::EvaluateBatch(requests, &error);
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      const auto& advance = advances[i];
-      if (!outcomes[i].completed) {
-        auto failure = std::make_exception_ptr(std::runtime_error(
-            "Flash-Next advance failed: " + outcomes[i].error));
-        if (!advance.failure)
-          std::rethrow_exception(failure);
-        *advance.failure = failure;
-        continue;
-      }
-      auto& state = RequireQwenFlashNextState(advance.state.get());
-      state.set_position(state.session().Position());
-    }
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return &mixed_batch_;
+  }
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return use_mtp_ ? &batched_decode_ : nullptr;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
   }
 
-  // Merged plain-advance + prefill-chunk step (P3): one engine
-  // EvaluateBatchWithChunk instead of separate Prefill + AdvanceBatch.
-  // Plain advances only (MTP speculative decodes use DecodeBatch and never
-  // enter here). Any refusal or failure leaves advances untouched when they
-  // did not run, so the caller can run the legacy pair; completed advances
-  // are committed exactly like AdvanceBatch and never rerun.
-  [[nodiscard]] bool AdvanceBatchWithPrefillChunk(
-      std::span<const TextRunnerAdvance> advances,
-      std::span<std::exception_ptr> advance_failures,
-      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
-      std::size_t offset, std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const {
-    auto& qfn = RequireQwenFlashNextState(prefill_state);
-    if (advances.empty() || offset != qfn.position() ||
-        offset >= prompt.size() || max_input_tokens == 0)
-      throw MixedBatchRefused("mixed batch preconditions unmet");
-    const std::size_t remaining = prompt.size() - offset;
-    const std::size_t consumed =
-        std::min<std::size_t>({max_input_tokens, remaining,
-                               remaining <= model_->PrefillThroughCapacity()
-                                   ? model_->PrefillThroughCapacity()
-                                   : model_->PrefillCapacity()});
-    if (consumed == 0 || advances.size() + consumed > 1024)
-      throw MixedBatchRefused("mixed batch shape exceeds envelope");
-    // EvaluateBatchWithChunk keeps no logits for the chunk, and a chunk that
-    // reaches the end of the model prompt (the prompt end or a snapshot /
-    // checkpoint frontier cut by the pool) must leave a decodable frontier and
-    // keep the legacy chunk partition and in-pass capture. Such a chunk runs on
-    // the legacy path; only interior chunks merge.
-    if (offset + consumed >= prompt.size())
-      throw MixedBatchRefused("mixed batch chunk reaches the prompt frontier");
-    std::vector<QwenFlashNextSession::BatchOutcome> outcomes(advances.size());
-    std::vector<QwenFlashNextSession::AdvanceRequest> requests;
-    for (const auto& advance : advances) {
-      if (advance.token > static_cast<TextRunnerToken>(
-                              std::numeric_limits<std::int32_t>::max()))
-        throw MixedBatchRefused("mixed batch token exceeds engine range");
-      requests.push_back(
-          {&RequireQwenFlashNextState(advance.state.get()).session(),
-           static_cast<std::int32_t>(advance.token),
-           &outcomes[requests.size()]});
-    }
-    const auto chunk_ids =
-        QwenFlashNextEngineTokens(prompt.subspan(offset, consumed));
-    std::string error;
-    const bool ok = QwenFlashNextSession::EvaluateBatchWithChunk(
-        requests, &qfn.session(), std::span<const std::int32_t>(chunk_ids),
-        &error);
-    bool attempted = false;
-    for (const auto& outcome : outcomes) {
-      if (outcome.completed || !outcome.error.empty()) {
-        attempted = true;
-        break;
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const QwenFlashNextTextRunner* owner;
+    explicit BatchedAdvanceImpl(const QwenFlashNextTextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 16u; }
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      if (advances.size() < 2) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
+      }
+      std::vector<QwenFlashNextSession::BatchOutcome> outcomes(advances.size());
+      std::vector<QwenFlashNextSession::AdvanceRequest> requests;
+      for (const auto& advance : advances) {
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max())) {
+          throw std::invalid_argument("Flash-Next token exceeds engine range");
+        }
+        requests.push_back(
+            {&RequireQwenFlashNextState(advance.state.get()).session(),
+             static_cast<std::int32_t>(advance.token),
+             &outcomes[requests.size()]});
+      }
+      std::string error;
+      (void)QwenFlashNextSession::EvaluateBatch(requests, &error);
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        const auto& advance = advances[i];
+        if (!outcomes[i].completed) {
+          auto failure = std::make_exception_ptr(std::runtime_error(
+              "Flash-Next advance failed: " + outcomes[i].error));
+          if (!advance.failure) std::rethrow_exception(failure);
+          *advance.failure = failure;
+          continue;
+        }
+        auto& state = RequireQwenFlashNextState(advance.state.get());
+        state.set_position(state.session().Position());
       }
     }
-    if (!ok && !attempted)
-      throw MixedBatchRefused("mixed batch refused cleanly: " + error);
-    for (std::size_t i = 0; i < advances.size(); ++i) {
-      if (!outcomes[i].completed) {
-        advance_failures[i] = std::make_exception_ptr(std::runtime_error(
-            "Flash-Next mixed advance failed: " + outcomes[i].error));
-        continue;
-      }
-      advance_failures[i] = nullptr;
-      auto& state = RequireQwenFlashNextState(advances[i].state.get());
-      state.set_position(state.session().Position());
-    }
-    if (!ok)
-      return false;
-    qfn.set_position(offset + consumed);
-    chunk_step = {.consumed_tokens = consumed,
-                  .decode_ready = (offset + consumed) == prompt.size()};
-    return true;
-  }
+  };
 
-  // Merged MTP decode + prefill chunk: one engine DecodeBatchWithChunk runs
-  // every decode's MTP step with the chunk riding the verify pass. Refuses
-  // (MixedBatchRefused, nothing mutated) when MTP is off, the shape exceeds
-  // the 1024-row envelope, or the engine rejects the inputs. A chunk that
-  // fails after the batch ran is reported as an interrupted chunk_step with
-  // no consumed tokens, so completed decode steps are still delivered.
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchWithPrefillChunk(
-      std::span<const TextRunnerDecode> decodes, TextRunnerState& prefill_state,
-      std::span<const TextRunnerToken> prompt, std::size_t offset,
-      std::size_t max_input_tokens,
-      TextPrefillStep& chunk_step) const override {
-    auto& qfn = RequireQwenFlashNextState(prefill_state);
-    if (!use_mtp_ || decodes.empty() || decodes.size() > 8 ||
-        offset != qfn.position() || offset >= prompt.size() ||
-        max_input_tokens == 0)
-      throw MixedBatchRefused("merged MTP decode preconditions unmet");
-    const std::size_t remaining = prompt.size() - offset;
-    const std::size_t verify_rows =
-        decodes.size() * (std::size_t{max_draft_tokens_} + 1);
-    if (verify_rows >= 1024)
-      throw MixedBatchRefused("merged MTP decode exceeds envelope");
-    const std::size_t consumed =
-        std::min<std::size_t>({max_input_tokens, remaining, 1024 - verify_rows,
-                               remaining <= model_->PrefillThroughCapacity()
-                                   ? model_->PrefillThroughCapacity()
-                                   : model_->PrefillCapacity()});
-    if (consumed == 0)
-      throw MixedBatchRefused("merged MTP decode has no chunk room");
-    const auto count = decodes.size();
-    std::vector<sampling::SamplerState> samplers;
-    std::vector<QwenFlashNextSession::DecodeResult> results(count);
-    std::vector<QwenFlashNextSession::BatchOutcome> outcomes(count);
-    std::vector<QwenFlashNextSession::SpeculativeStats> before;
-    std::vector<QwenFlashNextSession::DecodeRequest> requests;
-    samplers.reserve(count);
-    before.reserve(count);
-    requests.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-      auto& state = RequireQwenFlashNextState(decodes[i].state.get());
-      auto& session = state.session();
-      auto& sampler = samplers.emplace_back(decodes[i].sampler.get());
-      before.push_back(session.Statistics());
-      requests.push_back(
-          {&session,
-           std::min<std::size_t>(decodes[i].max_tokens,
-                                 std::uint64_t{max_draft_tokens_} + 1),
-           &sampler, &results[i], state.stop_at_eos(), &outcomes[i]});
-    }
-    const auto chunk_ids =
-        QwenFlashNextEngineTokens(prompt.subspan(offset, consumed));
-    QwenFlashNextSession::BatchOutcome chunk_outcome;
-    std::string error;
-    const bool ok = QwenFlashNextSession::DecodeBatchWithChunk(
-        requests, &qfn.session(), std::span<const std::int32_t>(chunk_ids),
-        &chunk_outcome, &error);
-    bool attempted = chunk_outcome.completed || !chunk_outcome.error.empty();
-    for (const auto& outcome : outcomes)
-      attempted = attempted || outcome.completed || !outcome.error.empty();
-    if (!ok && !attempted)
-      throw MixedBatchRefused("merged MTP decode refused: " + error);
-    const auto active_count = static_cast<std::size_t>(std::count_if(
-        results.begin(), results.end(),
-        [](const auto& result) { return !result.tokens.empty(); }));
-    std::vector<TextDecodeStep> steps(count);
-    for (std::size_t i = 0; i < count; ++i) {
-      if (!outcomes[i].completed) {
-        steps[i].failure = std::make_exception_ptr(std::runtime_error(
-            "Flash-Next merged MTP failed: " + outcomes[i].error));
-        continue;
+  struct MixedBatchImpl final : public MixedBatchCapable {
+    const QwenFlashNextTextRunner* owner;
+    explicit MixedBatchImpl(const QwenFlashNextTextRunner* o) : owner(o) {}
+    [[nodiscard]] BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      auto& qfn = RequireQwenFlashNextState(prefill_state);
+      if (advances.empty() || offset != qfn.position() ||
+          offset >= prompt.size() || max_input_tokens == 0)
+        return BatchExecStatus::kRefused;
+      const std::size_t remaining = prompt.size() - offset;
+      const std::size_t consumed = std::min<std::size_t>(
+          {max_input_tokens, remaining,
+           remaining <= owner->model_->PrefillThroughCapacity()
+               ? owner->model_->PrefillThroughCapacity()
+               : owner->model_->PrefillCapacity()});
+      if (consumed == 0 || advances.size() + consumed > 1024)
+        return BatchExecStatus::kRefused;
+      if (offset + consumed >= prompt.size())
+        return BatchExecStatus::kRefused;
+      std::vector<QwenFlashNextSession::BatchOutcome> outcomes(advances.size());
+      std::vector<QwenFlashNextSession::AdvanceRequest> requests;
+      for (const auto& advance : advances) {
+        if (advance.token > static_cast<TextRunnerToken>(
+                                std::numeric_limits<std::int32_t>::max()))
+          return BatchExecStatus::kRefused;
+        requests.push_back(
+            {&RequireQwenFlashNextState(advance.state.get()).session(),
+             static_cast<std::int32_t>(advance.token),
+             &outcomes[requests.size()]});
       }
-      auto& state = RequireQwenFlashNextState(decodes[i].state.get());
-      decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
-      state.set_position(state.session().Position());
-      auto& step = steps[i];
-      ResolveStepTokens(state, results[i].stop, results[i].tokens, &step, &results[i]);
-      step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
-                             .physical_width = active_count + 1};
-      const auto stats = state.session().Statistics();
-      step.draft_rounds = stats.cycles - before[i].cycles;
-      step.draft_tokens = stats.drafted - before[i].drafted;
-      step.draft_accepted_tokens = stats.accepted - before[i].accepted;
-      step.lookup_tokens = stats.lookup - before[i].lookup;
-      step.lookup_accepted_tokens =
-          stats.lookup_accepted - before[i].lookup_accepted;
+      const auto chunk_ids =
+          QwenFlashNextEngineTokens(prompt.subspan(offset, consumed));
+      std::string error;
+      const bool ok = QwenFlashNextSession::EvaluateBatchWithChunk(
+          requests, &qfn.session(), std::span<const std::int32_t>(chunk_ids),
+          &error);
+      bool attempted = false;
+      for (const auto& outcome : outcomes) {
+        if (outcome.completed || !outcome.error.empty()) {
+          attempted = true;
+          break;
+        }
+      }
+      if (!ok && !attempted) return BatchExecStatus::kRefused;
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        if (!outcomes[i].completed) {
+          advance_failures[i] = std::make_exception_ptr(std::runtime_error(
+              "Flash-Next mixed advance failed: " + outcomes[i].error));
+          continue;
+        }
+        advance_failures[i] = nullptr;
+        auto& state = RequireQwenFlashNextState(advances[i].state.get());
+        state.set_position(state.session().Position());
+      }
+      if (!ok) return BatchExecStatus::kError;
+      qfn.set_position(offset + consumed);
+      chunk_step = {.consumed_tokens = consumed,
+                    .decode_ready = (offset + consumed) == prompt.size()};
+      return BatchExecStatus::kExecuted;
     }
-    if (!chunk_outcome.completed) {
-      chunk_step = {
-          .consumed_tokens = 0, .decode_ready = false, .interrupted = true};
+
+    [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode> decodes,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step,
+        std::vector<TextDecodeStep>* decode_steps_out) const override {
+      auto& qfn = RequireQwenFlashNextState(prefill_state);
+      if (!owner->use_mtp_ || decodes.empty() || decodes.size() > 8 ||
+          offset != qfn.position() || offset >= prompt.size() ||
+          max_input_tokens == 0)
+        return BatchExecStatus::kRefused;
+      const std::size_t remaining = prompt.size() - offset;
+      const std::size_t verify_rows =
+          decodes.size() * (std::size_t{owner->max_draft_tokens_} + 1);
+      if (verify_rows >= 1024) return BatchExecStatus::kRefused;
+      const std::size_t consumed = std::min<std::size_t>(
+          {max_input_tokens, remaining, 1024 - verify_rows,
+           remaining <= owner->model_->PrefillThroughCapacity()
+               ? owner->model_->PrefillThroughCapacity()
+               : owner->model_->PrefillCapacity()});
+      if (consumed == 0) return BatchExecStatus::kRefused;
+      const auto count = decodes.size();
+      std::vector<sampling::SamplerState> samplers;
+      std::vector<QwenFlashNextSession::DecodeResult> results(count);
+      std::vector<QwenFlashNextSession::BatchOutcome> outcomes(count);
+      std::vector<QwenFlashNextSession::SpeculativeStats> before;
+      std::vector<QwenFlashNextSession::DecodeRequest> requests;
+      samplers.reserve(count);
+      before.reserve(count);
+      requests.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        auto& state = RequireQwenFlashNextState(decodes[i].state.get());
+        auto& session = state.session();
+        auto& sampler = samplers.emplace_back(decodes[i].sampler.get());
+        before.push_back(session.Statistics());
+        requests.push_back(
+            {&session,
+             std::min<std::size_t>(
+                 decodes[i].max_tokens,
+                 std::uint64_t{owner->max_draft_tokens_} + 1),
+             &sampler, &results[i], state.stop_at_eos(), &outcomes[i]});
+      }
+      const auto chunk_ids =
+          QwenFlashNextEngineTokens(prompt.subspan(offset, consumed));
+      QwenFlashNextSession::BatchOutcome chunk_outcome;
+      std::string error;
+      const bool ok = QwenFlashNextSession::DecodeBatchWithChunk(
+          requests, &qfn.session(), std::span<const std::int32_t>(chunk_ids),
+          &chunk_outcome, &error);
+      bool attempted = chunk_outcome.completed || !chunk_outcome.error.empty();
+      for (const auto& outcome : outcomes)
+        attempted = attempted || outcome.completed || !outcome.error.empty();
+      if (!ok && !attempted) return BatchExecStatus::kRefused;
+      const auto active_count = static_cast<std::size_t>(std::count_if(
+          results.begin(), results.end(),
+          [](const auto& result) { return !result.tokens.empty(); }));
+      std::vector<TextDecodeStep> steps(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        if (!outcomes[i].completed) {
+          steps[i].failure = std::make_exception_ptr(std::runtime_error(
+              "Flash-Next merged MTP failed: " + outcomes[i].error));
+          continue;
+        }
+        auto& state = RequireQwenFlashNextState(decodes[i].state.get());
+        decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
+        state.set_position(state.session().Position());
+        auto& step = steps[i];
+        owner->ResolveStepTokens(state, results[i].stop, results[i].tokens,
+                                 &step, &results[i]);
+        step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
+                               .physical_width = active_count + 1};
+        const auto stats = state.session().Statistics();
+        step.draft_rounds = stats.cycles - before[i].cycles;
+        step.draft_tokens = stats.drafted - before[i].drafted;
+        step.draft_accepted_tokens = stats.accepted - before[i].accepted;
+        step.lookup_tokens = stats.lookup - before[i].lookup;
+        step.lookup_accepted_tokens =
+            stats.lookup_accepted - before[i].lookup_accepted;
+      }
+      if (!chunk_outcome.completed) {
+        chunk_step = {
+            .consumed_tokens = 0, .decode_ready = false, .interrupted = true};
+        *decode_steps_out = std::move(steps);
+        return BatchExecStatus::kExecuted;
+      }
+      qfn.set_position(offset + consumed);
+      chunk_step = {.consumed_tokens = consumed,
+                    .decode_ready = (offset + consumed) == prompt.size()};
+      *decode_steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
+    }
+  };
+
+  struct BatchedDecodeImpl final : public BatchedDecodeCapable {
+    const QwenFlashNextTextRunner* owner;
+    explicit BatchedDecodeImpl(const QwenFlashNextTextRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 16u; }
+    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+        std::span<const TextRunnerDecode> decodes) const override {
+      if (decodes.size() < 2 || !owner->use_mtp_) {
+        return SerialDecodeBatch(*owner, decodes);
+      }
+      const auto count = decodes.size();
+      std::vector<sampling::SamplerState> samplers;
+      std::vector<QwenFlashNextSession::DecodeResult> results(count);
+      std::vector<QwenFlashNextSession::BatchOutcome> outcomes(count);
+      std::vector<QwenFlashNextSession::SpeculativeStats> before;
+      std::vector<QwenFlashNextSession::DecodeRequest> requests;
+      samplers.reserve(count);
+      before.reserve(count);
+      requests.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        auto& state = RequireQwenFlashNextState(decodes[i].state.get());
+        auto& session = state.session();
+        auto& sampler = samplers.emplace_back(decodes[i].sampler.get());
+        before.push_back(session.Statistics());
+        requests.push_back(
+            {&session,
+             std::min<std::size_t>(
+                 decodes[i].max_tokens,
+                 std::uint64_t{owner->max_draft_tokens_} + 1),
+             &sampler, &results[i], state.stop_at_eos(), &outcomes[i]});
+      }
+      std::string error;
+      (void)QwenFlashNextSession::DecodeBatch(requests, &error);
+      const auto active_count = static_cast<std::size_t>(std::count_if(
+          results.begin(), results.end(),
+          [](const auto& result) { return !result.tokens.empty(); }));
+      std::vector<TextDecodeStep> steps(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        if (!outcomes[i].completed) {
+          steps[i].failure = std::make_exception_ptr(std::runtime_error(
+              "Flash-Next MTP failed: " + outcomes[i].error));
+          continue;
+        }
+        auto& state = RequireQwenFlashNextState(decodes[i].state.get());
+        decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
+        state.set_position(state.session().Position());
+        auto& step = steps[i];
+        owner->ResolveStepTokens(state, results[i].stop, results[i].tokens,
+                                 &step, &results[i]);
+        if (active_count > 1 && !results[i].tokens.empty()) {
+          step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
+                                 .physical_width = active_count};
+        }
+        const auto stats = state.session().Statistics();
+        step.draft_rounds = stats.cycles - before[i].cycles;
+        step.draft_tokens = stats.drafted - before[i].drafted;
+        step.draft_accepted_tokens = stats.accepted - before[i].accepted;
+        step.lookup_tokens = stats.lookup - before[i].lookup;
+        step.lookup_accepted_tokens =
+            stats.lookup_accepted - before[i].lookup_accepted;
+      }
       return steps;
     }
-    qfn.set_position(offset + consumed);
-    chunk_step = {.consumed_tokens = consumed,
-                  .decode_ready = (offset + consumed) == prompt.size()};
-    return steps;
-  }
-
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (decodes.size() < 2 || !use_mtp_) {
-      return SerialDecodeBatch(decodes);
-    }
-    const auto count = decodes.size();
-    std::vector<sampling::SamplerState> samplers;
-    std::vector<QwenFlashNextSession::DecodeResult> results(count);
-    std::vector<QwenFlashNextSession::BatchOutcome> outcomes(count);
-    std::vector<QwenFlashNextSession::SpeculativeStats> before;
-    std::vector<QwenFlashNextSession::DecodeRequest> requests;
-    samplers.reserve(count);
-    before.reserve(count);
-    requests.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-      auto& state = RequireQwenFlashNextState(decodes[i].state.get());
-      auto& session = state.session();
-      auto& sampler = samplers.emplace_back(decodes[i].sampler.get());
-      before.push_back(session.Statistics());
-      requests.push_back(
-          {&session,
-           std::min<std::size_t>(decodes[i].max_tokens,
-                                 std::uint64_t{max_draft_tokens_} + 1),
-           &sampler, &results[i], state.stop_at_eos(), &outcomes[i]});
-    }
-    std::string error;
-    (void)QwenFlashNextSession::DecodeBatch(requests, &error);
-    const auto active_count = static_cast<std::size_t>(std::count_if(
-        results.begin(), results.end(),
-        [](const auto& result) { return !result.tokens.empty(); }));
-    std::vector<TextDecodeStep> steps(count);
-    for (std::size_t i = 0; i < count; ++i) {
-      if (!outcomes[i].completed) {
-        steps[i].failure = std::make_exception_ptr(
-            std::runtime_error("Flash-Next MTP failed: " + outcomes[i].error));
-        continue;
-      }
-      auto& state = RequireQwenFlashNextState(decodes[i].state.get());
-      decodes[i].sampler.get().CopyDrawStateFrom(samplers[i]);
-      state.set_position(state.session().Position());
-      auto& step = steps[i];
-      ResolveStepTokens(state, results[i].stop, results[i].tokens, &step, &results[i]);
-      if (active_count > 1 && !results[i].tokens.empty()) {
-        step.execution_plan = {.kind = TextExecutionPlanKind::kBatched,
-                               .physical_width = active_count};
-      }
-      const auto stats = state.session().Statistics();
-      step.draft_rounds = stats.cycles - before[i].cycles;
-      step.draft_tokens = stats.drafted - before[i].drafted;
-      step.draft_accepted_tokens = stats.accepted - before[i].accepted;
-      // A request whose peers dropped out runs a single-session step,
-      // which can use prompt lookup.
-      step.lookup_tokens = stats.lookup - before[i].lookup;
-      step.lookup_accepted_tokens =
-          stats.lookup_accepted - before[i].lookup_accepted;
-    }
-    return steps;
-  }
+  };
+  MixedBatchImpl mixed_batch_{this};
+  BatchedDecodeImpl batched_decode_{this};
+  BatchedAdvanceImpl batched_advance_{this};
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {

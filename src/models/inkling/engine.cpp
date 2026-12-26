@@ -3837,16 +3837,14 @@ bool Session::AdvanceJoint(std::span<Session* const> lanes,
   return true;
 }
 
-bool Session::AdvanceBatchWithChunk(
+core::engine::BatchExecStatus Session::AdvanceBatchWithChunk(
     std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
     Session* chunk, std::span<const std::int32_t> prefix,
-    std::string* error_msg, bool* refused) {
+    std::string* error_msg) {
   const auto refuse = [&](const char* why) {
-    if (refused != nullptr) *refused = true;
     if (error_msg != nullptr) *error_msg = std::string("inkling batch refused: ") + why;
-    return false;
+    return core::engine::BatchExecStatus::kRefused;
   };
-  if (refused != nullptr) *refused = false;
   if (lanes.size() != tokens.size()) return refuse("lane/token count mismatch");
   if (lanes.empty() && chunk == nullptr) return refuse("nothing to run");
   if (lanes.size() >= kMaxSegments)
@@ -3879,7 +3877,9 @@ bool Session::AdvanceBatchWithChunk(
       chunk->frontier_active_ = false;
       chunk->rewound_ = false;
       return AdvanceJoint(lanes, tokens, chunk, prefix.subspan(held),
-                          error_msg);
+                          error_msg)
+                 ? core::engine::BatchExecStatus::kExecuted
+                 : core::engine::BatchExecStatus::kError;
     }
   }
   // Up to 8 rows take the narrow kernels.
@@ -3890,9 +3890,11 @@ bool Session::AdvanceBatchWithChunk(
                                               tokens.subspan(at, count),
                                               nullptr, {}, error_msg);
     if (!ok)
-      return false;
+      return core::engine::BatchExecStatus::kError;
   }
-  return chunk == nullptr || chunk->Sync(prefix, error_msg);
+  return (chunk == nullptr || chunk->Sync(prefix, error_msg))
+             ? core::engine::BatchExecStatus::kExecuted
+             : core::engine::BatchExecStatus::kError;
 }
 
 std::span<const float> Session::Logits() const noexcept {
@@ -4309,15 +4311,13 @@ void Session::PlanJointDrafts(std::span<const DraftChain> chains,
   }
 }
 
-bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
-                                    std::string* error_msg, bool* refused) {
+core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
+    std::span<JointRound> rounds, std::string* error_msg) {
   const auto refuse = [&](const char* why) {
-    *refused = true;
     if (error_msg != nullptr)
       *error_msg = std::string("inkling joint round refused: ") + why;
-    return false;
+    return core::engine::BatchExecStatus::kRefused;
   };
-  *refused = false;
   const std::size_t n = rounds.size();
   if (n == 0 || n > kMaxJointRounds)
     return refuse("lane count");
@@ -4345,7 +4345,7 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
   for (const JointRound& r : rounds) {
     if (!Check(hipStreamSynchronize(r.session->stream_), error_msg,
                "sync lane"))
-      return false;
+      return core::engine::BatchExecStatus::kError;
   }
 
   std::array<std::uint32_t, kMaxJointRounds> limits{};
@@ -4410,7 +4410,7 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
     if (!model.joint_.drafter->DraftBlocks(
             std::span(drafts).first(drafting), w.token_embd, w.output,
             w.token_embd_norm, lead.stream_, error_msg))
-      return false;
+      return core::engine::BatchExecStatus::kError;
   } else {
     for (std::size_t i = 0; i < n; ++i) {
       if (lengths[i] == 0)
@@ -4420,7 +4420,7 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
       if (!draft.session->DraftBlock(draft.anchor_token, draft.anchor_pos,
                                      lengths[i], w.token_embd, w.output,
                                      &tokens, error_msg, &w.token_embd_norm))
-        return false;
+        return core::engine::BatchExecStatus::kError;
       std::copy_n(tokens.begin(), lengths[i], draft.tokens.begin());
     }
   }
@@ -4474,7 +4474,7 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
   lead.joint_all_logits_ = false;
   lead.save_sconv_prefixes_ = false;
   if (!ok)
-    return false;
+    return core::engine::BatchExecStatus::kError;
 
   const auto& joint = model.joint_;
   const hipStream_t stream = lead.stream_;
@@ -4491,7 +4491,7 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
                                          rows * sizeof(std::int32_t),
                                          hipMemcpyDeviceToHost, stream),
                           error_msg, "copy joint argmax"))
-    return false;
+    return core::engine::BatchExecStatus::kError;
   for (std::size_t i = 0; i < n; ++i) {
     // Sampled lanes and logprobs read the full rows on the host.
     Session& s = *rounds[i].session;
@@ -4504,10 +4504,10 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
                               s.host_all_logits_.size() * sizeof(float),
                               hipMemcpyDeviceToHost, stream),
                error_msg, "copy joint rows"))
-      return false;
+      return core::engine::BatchExecStatus::kError;
   }
   if (!Check(hipStreamSynchronize(stream), error_msg, "sync joint verify"))
-    return false;
+    return core::engine::BatchExecStatus::kError;
 
   for (std::size_t i = 0; i < n; ++i) {
     JointRound& r = rounds[i];
@@ -4544,7 +4544,7 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
     r.out.insert(r.out.begin(), r.token);
     s.history_.insert(s.history_.end(), r.out.begin(), r.out.end());
     if (accepted < lengths[i] && !s.RestoreSconvPrefix(accepted, error_msg))
-      return false;
+      return core::engine::BatchExecStatus::kError;
     const float* row = joint.logits + (seg.row + accepted) * vocab;
     if (!Check(hipMemcpyAsync(s.d_logits_, row, vocab * sizeof(float),
                               hipMemcpyDeviceToDevice, stream),
@@ -4552,7 +4552,7 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
         !Check(hipMemcpyAsync(s.host_logits_.data(), row, vocab * sizeof(float),
                               hipMemcpyDeviceToHost, stream),
                error_msg, "joint host logits"))
-      return false;
+      return core::engine::BatchExecStatus::kError;
   }
   // Every lane keeps its draft context current, drafting or not.
   const std::array<const float*, DsparkModel::kNumTargetLayers> features = {
@@ -4567,25 +4567,25 @@ bool Session::SpeculativeRoundBatch(std::span<JointRound> rounds,
     }
     if (!joint.drafter->CaptureContext(features, std::span(captures).first(n),
                                        stream, error_msg))
-      return false;
+      return core::engine::BatchExecStatus::kError;
   } else {
     if (!Check(hipStreamSynchronize(stream), error_msg, "sync joint features"))
-      return false;
+      return core::engine::BatchExecStatus::kError;
     for (const Segment& seg : lead.segs_) {
       auto lane = features;
       for (const float*& f : lane)
         f += static_cast<std::size_t>(seg.row) * w.config.hidden_size;
       if (!seg.session->dspark_->CaptureContext(lane, seg.pos, seg.n,
                                                 error_msg))
-        return false;
+        return core::engine::BatchExecStatus::kError;
     }
   }
   for (const JointRound& r : rounds) {
     if (!Check(hipStreamSynchronize(r.session->stream_), error_msg,
                "sync settled lane"))
-      return false;
+      return core::engine::BatchExecStatus::kError;
   }
-  return true;
+  return core::engine::BatchExecStatus::kExecuted;
 }
 
 std::uint32_t Session::VerifySampled(const float* rows, std::int32_t t0,

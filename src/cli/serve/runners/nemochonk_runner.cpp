@@ -224,81 +224,97 @@ public:
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return owner_.get();
   }
-  /// Several MTP sessions at once: each step is DecodeStep's, and the
-  /// sessions' verifications run together (VerifyBatch).
-  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const override {
-    if (!spec_ || decodes.size() < 2)
-      return SerialDecodeBatch(decodes);
-    const std::size_t n = decodes.size();
-    std::vector<TextDecodeStep> steps(n);
-    std::vector<sampling::SamplerState> working;
-    working.reserve(n);
-    std::vector<std::array<tokenization::TokenId, 1>> current(n);
-    std::vector<std::size_t> spec;
-    std::vector<std::uint32_t> budgets(n, 0);
-    for (std::size_t i = 0; i < n; ++i) {
-      const auto& d = decodes[i];
-      working.emplace_back(d.sampler.get());
-      if (d.max_tokens == 0)
-        continue;
-      try {
-        auto& st = Require(d.state.get());
-        if (!Anchor(st, working[i], steps[i]))
-          continue;
-        const std::size_t budget = Budget(st, d.max_tokens);
-        if (budget == 0) {
-          Advance(st, steps[i].selections.front().token);
-          continue;
-        }
-        budgets[i] = static_cast<std::uint32_t>(budget);
-        current[i][0] = static_cast<tokenization::TokenId>(
-            steps[i].selections.front().token);
-        spec.push_back(i);
-      } catch (...) {
-        steps[i].failure = std::current_exception();
-      }
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return spec_ != nullptr ? &batched_decode_ : nullptr;
+  }
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
+  }
+  [[nodiscard]] const CooperativePrefillCapable* CooperativePrefillOps()
+      const noexcept override {
+    return &cooperative_;
+  }
+
+  struct BatchedDecodeImpl final : public BatchedDecodeCapable {
+    const NemoRunner* owner;
+    explicit BatchedDecodeImpl(const NemoRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override {
+      return static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
     }
-    const auto group_width = static_cast<std::size_t>(nc::Engine::kMaxVerifyBatch);
-    for (std::size_t g0 = 0; g0 < spec.size(); g0 += group_width) {
-      const auto group =
-          std::span(spec).subspan(g0, std::min(group_width, spec.size() - g0));
-      const auto lane_rows = static_cast<std::uint32_t>(std::min(
-          static_cast<std::size_t>(nc::Engine::kMaxVerifyRows),
-          static_cast<std::size_t>(nc::Engine::kMaxBatchRows) / group.size()));
-      std::vector<speculative::SpeculativeVerifier::StepRequest> requests;
-      for (const std::size_t i : group) {
-        auto& st = Require(decodes[i].state.get());
-        requests.push_back({*st.verifier, current[i],
-                            static_cast<std::uint32_t>(st.session().position()),
-                            current[i][0], tok_->eos_id(),
-                            std::min(budgets[i], lane_rows), working[i]});
-      }
-      std::vector<speculative::SpeculativeVerifier::StepResult> results;
-      try {
-        const std::lock_guard lock(owner_->mutex);
-        results = speculative::SpeculativeVerifier::VerifyBatch(requests);
-        spec_->SettleAll();
-      } catch (...) {
-        spec_->Abandon();
-        for (const std::size_t i : group) {
-          auto& st = Require(decodes[i].state.get());
-          st.pending.reset();
-          st.Invalidate();
+    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+        std::span<const TextRunnerDecode> decodes) const override {
+      if (!owner->spec_ || decodes.size() < 2)
+        return SerialDecodeBatch(*owner, decodes);
+      const std::size_t n = decodes.size();
+      std::vector<TextDecodeStep> steps(n);
+      std::vector<sampling::SamplerState> working;
+      working.reserve(n);
+      std::vector<std::array<tokenization::TokenId, 1>> current(n);
+      std::vector<std::size_t> spec;
+      std::vector<std::uint32_t> budgets(n, 0);
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto& d = decodes[i];
+        working.emplace_back(d.sampler.get());
+        if (d.max_tokens == 0) continue;
+        try {
+          auto& st = Require(d.state.get());
+          if (!owner->Anchor(st, working[i], steps[i])) continue;
+          const std::size_t budget = owner->Budget(st, d.max_tokens);
+          if (budget == 0) {
+            owner->Advance(st, steps[i].selections.front().token);
+            continue;
+          }
+          budgets[i] = static_cast<std::uint32_t>(budget);
+          current[i][0] = static_cast<tokenization::TokenId>(
+              steps[i].selections.front().token);
+          spec.push_back(i);
+        } catch (...) {
           steps[i].failure = std::current_exception();
         }
-        continue;
       }
-      for (std::size_t k = 0; k < group.size(); ++k) {
-        const std::size_t i = group[k];
-        auto& st = Require(decodes[i].state.get());
-        Finish(st, std::move(results[k]), working[i], steps[i]);
+      const auto group_width = static_cast<std::size_t>(nc::Engine::kMaxVerifyBatch);
+      for (std::size_t g0 = 0; g0 < spec.size(); g0 += group_width) {
+        const auto group = std::span(spec).subspan(
+            g0, std::min(group_width, spec.size() - g0));
+        const auto lane_rows = static_cast<std::uint32_t>(std::min(
+            static_cast<std::size_t>(nc::Engine::kMaxVerifyRows),
+            static_cast<std::size_t>(nc::Engine::kMaxBatchRows) / group.size()));
+        std::vector<speculative::SpeculativeVerifier::StepRequest> requests;
+        for (const std::size_t i : group) {
+          auto& st = Require(decodes[i].state.get());
+          requests.push_back({*st.verifier, current[i],
+                              static_cast<std::uint32_t>(st.session().position()),
+                              current[i][0], owner->tok_->eos_id(),
+                              std::min(budgets[i], lane_rows), working[i]});
+        }
+        std::vector<speculative::SpeculativeVerifier::StepResult> results;
+        try {
+          const std::lock_guard lock(owner->owner_->mutex);
+          results = speculative::SpeculativeVerifier::VerifyBatch(requests);
+          owner->spec_->SettleAll();
+        } catch (...) {
+          owner->spec_->Abandon();
+          for (const std::size_t i : group) {
+            auto& st = Require(decodes[i].state.get());
+            st.pending.reset();
+            st.Invalidate();
+            steps[i].failure = std::current_exception();
+          }
+          continue;
+        }
+        for (std::size_t k = 0; k < group.size(); ++k) {
+          const std::size_t i = group[k];
+          auto& st = Require(decodes[i].state.get());
+          owner->Finish(st, std::move(results[k]), working[i], steps[i]);
+        }
       }
+      for (std::size_t i = 0; i < n; ++i)
+        decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
+      return steps;
     }
-    for (std::size_t i = 0; i < n; ++i)
-      decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
-    return steps;
-  }
+  };
 
   // The core SpeculativeVerifier threads the sampler through verification
   // (the draft backend returns exact sampled probabilities for lossless
@@ -356,59 +372,65 @@ public:
     spec_options_ = nc::NemoChonkSpeculativeOptions(max_drafts, min_drafts);
   }
 
-  /// One token for each of several sessions in one engine pass (the weights
-  /// are read once for all rows; each row is bit-equal to a lone Decode).
-  void AdvanceBatch(
-      std::span<const TextRunnerAdvance> advances) const override {
-    constexpr auto kMax = static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
-    if (advances.size() < 2 || advances.size() > kMax) {
-      SerialAdvanceBatch(advances);
-      return;
+  struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
+    const NemoRunner* owner;
+    explicit BatchedAdvanceImpl(const NemoRunner* o) : owner(o) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override {
+      return static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
     }
-    std::vector<NemoState*> states;
-    std::vector<nc::Session*> sessions;
-    std::vector<std::int32_t> ids;
-    std::vector<std::exception_ptr*> failures;
-    const auto fail = [](const TextRunnerAdvance& a) {
-      if (a.failure == nullptr)
-        throw;
-      *a.failure = std::current_exception();
-    };
-    for (const auto& a : advances) {
+    void AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      constexpr auto kMax = static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
+      if (advances.size() < 2 || advances.size() > kMax) {
+        SerialAdvanceBatch(*owner, advances);
+        return;
+      }
+      std::vector<NemoState*> states;
+      std::vector<nc::Session*> sessions;
+      std::vector<std::int32_t> ids;
+      std::vector<std::exception_ptr*> failures;
+      const auto fail = [](const TextRunnerAdvance& a) {
+        if (a.failure == nullptr) throw;
+        *a.failure = std::current_exception();
+      };
+      for (const auto& a : advances) {
+        try {
+          auto& st = Require(a.state.get());
+          const std::size_t pos = st.session().position();
+          if (pos >= owner->max_context_)
+            throw std::runtime_error("NemoChonk context is full");
+          st.has_logits = false;
+          states.push_back(&st);
+          sessions.push_back(&st.session());
+          ids.push_back(static_cast<std::int32_t>(a.token));
+          failures.push_back(a.failure);
+        } catch (...) {
+          fail(a);
+        }
+      }
+      if (sessions.empty()) return;
       try {
-        auto& st = Require(a.state.get());
-        const std::size_t pos = st.session().position();
-        if (pos >= max_context_)
-          throw std::runtime_error("NemoChonk context is full");
-        st.has_logits = false;
-        states.push_back(&st);
-        sessions.push_back(&st.session());
-        ids.push_back(static_cast<std::int32_t>(a.token));
-        failures.push_back(a.failure);
+        const std::lock_guard lock(owner->owner_->mutex);
+        auto& e = owner->owner_->engine();
+        e.DecodeBatch(sessions, ids);
+        HipOk(hipStreamSynchronize(e.stream()), "batched decode");
       } catch (...) {
-        fail(a);
+        for (std::size_t i = 0; i < states.size(); ++i) {
+          states[i]->Invalidate();
+          if (failures[i] == nullptr) throw;
+          *failures[i] = std::current_exception();
+        }
+        return;
       }
+      for (auto* st : states) st->has_logits = true;
     }
-    if (sessions.empty())
-      return;
-    try {
-      const std::lock_guard lock(owner_->mutex);
-      auto& e = owner_->engine();
-      e.DecodeBatch(sessions, ids);
-      HipOk(hipStreamSynchronize(e.stream()), "batched decode");
-    } catch (...) {
-      for (std::size_t i = 0; i < states.size(); ++i) {
-        states[i]->Invalidate();
-        if (failures[i] == nullptr)
-          throw;
-        *failures[i] = std::current_exception();
-      }
-      return;
-    }
-    for (auto* st : states)
-      st->has_logits = true;
-  }
-  MBUFO_RUNNER_NO_MIXED_BATCH()
+  };
+  struct CooperativeImpl final : public CooperativePrefillCapable {
+    [[nodiscard]] bool SupportsYield() const noexcept override { return true; }
+  };
+  BatchedDecodeImpl batched_decode_{this};
+  BatchedAdvanceImpl batched_advance_{this};
+  CooperativeImpl cooperative_{};
 
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       const TextRunnerState& state) const override {
@@ -784,36 +806,6 @@ public:
     }
     st.has_logits = last;
     return {.consumed_tokens = n, .decode_ready = last};
-  }
-
-  // Concurrently admitted prompts: every eligible lane takes its next chunk in this one call. Each lane runs the
-  // unchanged single-session Prefill (same arithmetic, same layer yield), so this is parity by construction; it
-  // wires the interface so one cross-session MoE pass can replace the loop later.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    if (lanes.size() < 2)
-      throw MixedBatchRefused("NemoChonk multi-prefill needs two lanes");
-    std::size_t eligible = 0;
-    for (auto& lane : lanes) {
-      auto& st = Require(lane.state.get());
-      if (lane.offset == st.session().position() && lane.offset < lane.prompt.size() &&
-          lane.max_input_tokens != 0)
-        ++eligible;
-    }
-    if (eligible < 2)
-      throw MixedBatchRefused("NemoChonk multi-prefill has fewer than two eligible lanes");
-    for (auto& lane : lanes) {
-      auto& st = Require(lane.state.get());
-      if (lane.offset != st.session().position() || lane.offset >= lane.prompt.size() ||
-          lane.max_input_tokens == 0)
-        continue;
-      lane.step = Prefill(lane.state.get(), lane.prompt, lane.offset, lane.max_input_tokens);
-      lane.ran = true;
-    }
-    static const bool trace = std::getenv("MBUFO_MIXED_TRACE") != nullptr;
-    if (trace)
-      std::cerr << "[nemochonk-multiprefill] lanes=" << eligible << '\n';
-    return true;
   }
 
   [[nodiscard]] TextDecodeSelection SelectNext(

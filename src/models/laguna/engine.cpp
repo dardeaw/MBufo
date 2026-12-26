@@ -941,14 +941,13 @@ bool Session::ForwardTokens(std::span<const std::int32_t> tokens,
 
 static_assert(kMaxChunk == 512, "Session::MaxChunkTokens() must match kMaxChunk");
 
-bool Session::AdvanceBatchWithChunk(
+core::engine::BatchExecStatus Session::AdvanceBatchWithChunk(
     std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
     Session* chunk, std::span<const std::int32_t> prefix, std::size_t offset,
-    std::string* error_msg, bool* refused) {
+    std::string* error_msg) {
   const auto refuse = [&](const char* why) {
-    if (refused != nullptr) *refused = true;
     if (error_msg != nullptr) *error_msg = std::string("laguna batch refused: ") + why;
-    return false;
+    return core::engine::BatchExecStatus::kRefused;
   };
   if (lanes.size() != tokens.size()) return refuse("lane/token count mismatch");
   if (lanes.empty() && chunk == nullptr) return refuse("nothing to run");
@@ -974,7 +973,7 @@ bool Session::AdvanceBatchWithChunk(
   hipStream_t stream = chunk != nullptr ? chunk->stream_ : lanes.front()->stream_;
   const auto fail = [&]() {
     (void)hipStreamSynchronize(stream);
-    return false;
+    return core::engine::BatchExecStatus::kError;
   };
   for (std::size_t i = 0; i < lanes.size(); ++i) {
     if (!lanes[i]->EnqueueForward(tokens.subspan(i, 1),
@@ -992,11 +991,12 @@ bool Session::AdvanceBatchWithChunk(
     if (!lane->EnqueueLogitsCopy(stream, error_msg)) return fail();
   }
   if (chunk != nullptr && !chunk->EnqueueLogitsCopy(stream, error_msg)) return fail();
-  if (!Check(hipStreamSynchronize(stream), error_msg, "sync batch forward")) return false;
+  if (!Check(hipStreamSynchronize(stream), error_msg, "sync batch forward"))
+    return core::engine::BatchExecStatus::kError;
 
   for (std::size_t i = 0; i < lanes.size(); ++i) lanes[i]->history_.push_back(tokens[i]);
   if (chunk != nullptr) chunk->history_.assign(prefix.begin(), prefix.end());
-  return true;
+  return core::engine::BatchExecStatus::kExecuted;
 }
 
 std::span<const float> Session::Logits() const noexcept {
