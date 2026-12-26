@@ -3,6 +3,34 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.6.2 (2026-12-26) - Faster Gemma 4 with concurrent requests
+
+Patch release since v1.6.1. Figures are Strix Halo.
+
+### Performance
+
+Gemma 4 drafts for all concurrent requests together, and only the drafts most
+likely to be accepted are verified. Total output with short article prompts,
+v1.6.1 to v1.6.2:
+
+| Model | 1 client | 2 clients | 4 clients | 8 clients |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 12B | 18.2 to 69.0 tok/s | 24.1 to 107.9 tok/s | 24.1 to 144.5 tok/s | 22.8 to 172.9 tok/s |
+
+- Gemma 4 26B-A4B: 26.9 to 93.5 tok/s with one client.
+- Gemma 4 requests with a temperature use drafts too.
+- Gemma 4 sessions share one draft model, which saves about 465 MB for each
+  additional session.
+
+### Bug fixes
+
+- Gemma 4: concurrent requests with drafts on no longer fail with HTTP 500.
+- Gemma 4: drafts with F16 KV read the right layer, so they are accepted again.
+
+### Documentation
+
+- Concurrent throughput for Gemma 4 12B and 26B-A4B.
+
 ## v1.6.1 (2026-12-26) - Faster drafting for concurrent requests; two conversation mix-up fixes
 
 Patch release since v1.6.0. Figures are Strix Halo.
