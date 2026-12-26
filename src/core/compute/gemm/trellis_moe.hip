@@ -52,6 +52,31 @@ __device__ __forceinline__ std::uint32_t ScrambleState16Fast(std::uint32_t m) {
   return m;
 }
 
+// Two independent 16-bit scrambles packed into one 32-bit word (lo half =
+// first state, hi half = second). Bit-identical to two ScrambleState16Fast
+// calls: each xorshift stage masks off the bits that would cross the half
+// boundary, and the two multiplies become packed v_pk_mul_lo_u16 ops on
+// GFX11/GFX12. Falls back to two scalar scrambles elsewhere.
+__device__ __forceinline__ std::uint32_t ScrambleState16x2(std::uint32_t p) {
+#if (defined(__GFX11__) || defined(__GFX12__)) && defined(__AMDGCN__)
+  using U16x2 = unsigned short __attribute__((ext_vector_type(2)));
+  const U16x2 c1 = {0x88B5, 0x88B5};
+  const U16x2 c2 = {0xDB2D, 0xDB2D};
+  p ^= (p >> 8) & 0x00FF00FFu;
+  U16x2 v = reinterpret_cast<U16x2&>(p) * c1;
+  p = reinterpret_cast<std::uint32_t&>(v);
+  p ^= (p >> 7) & 0x01FF01FFu;
+  v = reinterpret_cast<U16x2&>(p) * c2;
+  p = reinterpret_cast<std::uint32_t&>(v);
+  p ^= (p >> 9) & 0x007F007Fu;
+  return p;
+#else
+  const std::uint32_t lo = ScrambleState16Fast(p & 0xFFFFu);
+  const std::uint32_t hi = ScrambleState16Fast(p >> 16);
+  return lo | (hi << 16);
+#endif
+}
+
 // Expand 4-bit sign mask `sm` (bits 0..3) to 4 full bytes (0xFF or 0x00) in
 // 3 full-rate VALU ops with zero memory traffic.
 __device__ __forceinline__ std::uint32_t SignMask32(std::uint32_t sm) {
@@ -122,14 +147,21 @@ __device__ __forceinline__ std::int32_t TrellisDotTileSingle(
     const uint4 q4 = *reinterpret_cast<const uint4*>(s_q + t);
     const std::uint32_t qs[4] = {q4.x, q4.y, q4.z, q4.w};
 #pragma unroll
-    for (std::uint32_t i = 0; i < 4; ++i) {
-      std::uint32_t m = TrellisAlignBit(hi, lo, (3 - i) * rate);
-      m = ScrambleState16Fast(m);
-      const std::uint32_t cw = static_cast<std::uint32_t>(s_codebook[m & 1023]);
-      const std::uint32_t w_rot = TrellisAlignBit(cw, cw, (m >> 11) & 24u);
-      const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
-      isum_pos = Dot4S8(w_rot & ~xor_m, qs[i], isum_pos);
-      isum_neg = Dot4S8(w_rot & xor_m, qs[i], isum_neg);
+    for (std::uint32_t i = 0; i < 4; i += 2) {
+      // Scramble weights i and i+1 as one packed pair (lo half = i).
+      const std::uint32_t p = ScrambleState16x2(
+          (TrellisAlignBit(hi, lo, (3 - i) * rate) & 0xFFFFu) |
+          (TrellisAlignBit(hi, lo, (3 - i - 1) * rate) << 16));
+#pragma unroll
+      for (std::uint32_t half = 0; half < 2; ++half) {
+        const std::uint32_t m = (p >> (16u * half)) & 0xFFFFu;
+        const std::uint32_t cw =
+            static_cast<std::uint32_t>(s_codebook[m & 1023]);
+        const std::uint32_t w_rot = TrellisAlignBit(cw, cw, (m >> 11) & 24u);
+        const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
+        isum_pos = Dot4S8(w_rot & ~xor_m, qs[i + half], isum_pos);
+        isum_neg = Dot4S8(w_rot & xor_m, qs[i + half], isum_neg);
+      }
     }
   }
   return isum_pos - isum_neg;
@@ -159,14 +191,21 @@ __device__ __forceinline__ void TrellisDecodeTilePacked(
     const std::uint32_t lo = TrellisAlignBit(w1, w0, shift);
     const std::uint32_t hi = TrellisAlignBit(w2, w1, shift);
 #pragma unroll
-    for (std::uint32_t i = 0; i < 4; ++i) {
-      std::uint32_t m = TrellisAlignBit(hi, lo, (3 - i) * rate);
-      m = ScrambleState16Fast(m);
-      const std::uint32_t cw = static_cast<std::uint32_t>(s_codebook[m & 1023]);
-      const std::uint32_t w_rot = TrellisAlignBit(cw, cw, (m >> 11) & 24u);
-      const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
-      const std::uint32_t w_signed = NegateMaskedBytes(w_rot, xor_m);
-      emit(t + i, w_signed);
+    for (std::uint32_t i = 0; i < 4; i += 2) {
+      // Scramble weights i and i+1 as one packed pair (lo half = i).
+      const std::uint32_t p = ScrambleState16x2(
+          (TrellisAlignBit(hi, lo, (3 - i) * rate) & 0xFFFFu) |
+          (TrellisAlignBit(hi, lo, (3 - i - 1) * rate) << 16));
+#pragma unroll
+      for (std::uint32_t half = 0; half < 2; ++half) {
+        const std::uint32_t m = (p >> (16u * half)) & 0xFFFFu;
+        const std::uint32_t cw =
+            static_cast<std::uint32_t>(s_codebook[m & 1023]);
+        const std::uint32_t w_rot = TrellisAlignBit(cw, cw, (m >> 11) & 24u);
+        const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
+        const std::uint32_t w_signed = NegateMaskedBytes(w_rot, xor_m);
+        emit(t + i + half, w_signed);
+      }
     }
   }
 }
@@ -639,15 +678,22 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
 
         TrellisInt32x4 vm;
 #pragma unroll
-        for (std::uint32_t i = 0; i < 4u; ++i) {
-          std::uint32_t m = TrellisAlignBit(hi, lo, (3u - i) * rate);
-          m = ScrambleState16Fast(m);
-          const std::uint32_t cw =
-              static_cast<std::uint32_t>(s_codebook[m & 1023u]);
-          const std::uint32_t w_rot =
-              TrellisAlignBit(cw, cw, (m >> 11) & 24u);
-          const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
-          vm[i] = static_cast<int>(NegateMaskedBytes(w_rot, xor_m));
+        for (std::uint32_t i = 0; i < 4u; i += 2) {
+          // Scramble weights i and i+1 as one packed pair (lo half = i).
+          const std::uint32_t p = ScrambleState16x2(
+              (TrellisAlignBit(hi, lo, (3u - i) * rate) & 0xFFFFu) |
+              (TrellisAlignBit(hi, lo, (3u - i - 1u) * rate) << 16));
+#pragma unroll
+          for (std::uint32_t half = 0; half < 2; ++half) {
+            const std::uint32_t m = (p >> (16u * half)) & 0xFFFFu;
+            const std::uint32_t cw =
+                static_cast<std::uint32_t>(s_codebook[m & 1023u]);
+            const std::uint32_t w_rot =
+                TrellisAlignBit(cw, cw, (m >> 11) & 24u);
+            const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
+            vm[i + half] =
+                static_cast<int>(NegateMaskedBytes(w_rot, xor_m));
+          }
         }
 
         TrellisInt32x4 vo;
