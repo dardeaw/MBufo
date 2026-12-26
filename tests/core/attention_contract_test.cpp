@@ -199,7 +199,7 @@ int main() {
              !ValidateChunkAgainstWindow(128, 128).empty(),
          "ValidateChunkAgainstWindow enforces strict < window");
 
-  // 5. Golden matrix JSON integrity check (13 engines).
+  // 5. Golden matrix JSON integrity + per-engine KV resolution test (all 13 engines).
 #ifdef MBUFO_SOURCE_DIR
   const std::filesystem::path golden_path =
       std::filesystem::path(MBUFO_SOURCE_DIR) / "tests/contracts/attention_golden.json";
@@ -215,16 +215,70 @@ int main() {
            "attention_golden.json freezes all 13 LLM engines");
     if (engines != nullptr && engines->is_array()) {
       for (const auto& row : engines->items()) {
+        const std::string engine_name = row.member_str("engine");
         const std::string dec = row.member_str("decode_origin");
         const std::string sk = row.member_str("split_k_origin");
         const auto* baseline_v = row.find("meets_kv_baseline");
         const bool baseline = baseline_v != nullptr && baseline_v->as_bool();
-        Expect(!row.member_str("engine").empty(), "golden engine name non-empty");
+        Expect(!engine_name.empty(), "golden engine name non-empty");
         Expect(dec == "core" || dec == "model-private", "valid decode_origin");
         Expect(sk == "core" || sk == "model-private" || sk == "none", "valid split_k_origin");
         if (!baseline) {
           Expect(!row.member_str("baseline_gap_reason").empty(),
                  "non-baseline golden engine documents baseline_gap_reason");
+        }
+
+        // Verify KV resolution across all 5 modes + unsupplied default for each golden engine.
+        const auto* native_arr = row.find("kv_native_modes");
+        const std::string fallback_str = row.member_str("kv_default_fallback");
+        const KvMode fallback_mode = ParseKvMode(fallback_str).value_or(KvMode::kNone);
+        Expect(native_arr != nullptr && native_arr->is_array() &&
+                   fallback_mode != KvMode::kNone,
+               "golden engine defines kv_native_modes and valid kv_default_fallback");
+        if (native_arr != nullptr && native_arr->is_array() &&
+            fallback_mode != KvMode::kNone) {
+          KvMode native_mask = KvMode::kNone;
+          for (const auto& mval : native_arr->items()) {
+            const KvMode m = ParseKvMode(mval.str()).value_or(KvMode::kNone);
+            Expect(m != KvMode::kNone, "valid kv_native_modes entry");
+            native_mask = native_mask | m;
+          }
+          const KvSupport support{
+              native_mask,
+              fallback_mode,
+              (native_mask & KvMode::kK8V4) == KvMode::kNone ? "non-k8v4 engine" : "",
+              baseline ? "" : row.member_str("baseline_gap_reason"),
+              {},
+          };
+          KvMode effective = KvMode::kNone;
+          std::string note, err;
+          Expect(ResolveKvMode(support, "k8v4", /*supplied=*/false, &effective,
+                               &note, &err),
+                 "unsupplied default KV resolves for golden engine");
+          Expect(effective == fallback_mode,
+                 "unsupplied default resolves to golden kv_default_fallback");
+          if (fallback_mode != KvMode::kK8V4) {
+            Expect(!note.empty(), "fallback away from k8v4 emits [kv-contract] note");
+          }
+          std::printf("[kv-contract] golden-check %s: effective=%s native=%s\n",
+                      engine_name.c_str(),
+                      std::string(KvModeName(effective)).c_str(),
+                      KvModeMaskString(native_mask).c_str());
+          for (const char* mode_name : {"f16", "q8", "k8v4", "k4v8", "q4"}) {
+            const KvMode cand = ParseKvMode(mode_name).value_or(KvMode::kNone);
+            const bool is_native = (native_mask & cand) != KvMode::kNone;
+            KvMode exp_eff = KvMode::kNone;
+            std::string exp_note, exp_err;
+            const bool ok = ResolveKvMode(support, mode_name, /*supplied=*/true,
+                                          &exp_eff, &exp_note, &exp_err);
+            Expect(ok == is_native,
+                   "explicit KV mode resolution matches golden kv_native_modes");
+            if (is_native) {
+              Expect(exp_eff == cand, "explicit supported KV mode honors requested mode");
+            } else {
+              Expect(!exp_err.empty(), "explicit unsupported KV mode reports rejection error");
+            }
+          }
         }
       }
     }

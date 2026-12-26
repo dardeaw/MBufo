@@ -369,9 +369,19 @@ interface/contract below (`native` + verification evidence, or
 | `IDraftBackend` / `IDraftBackendSnapshot` | `src/core/speculative/draft_backend.hpp` | Speculative draft head and rollback snapshot. |
 | `ISpeculativeTargetExecutor` | `src/core/speculative/speculative_verifier.hpp` | Target verification executor. |
 | `IChatDialect` | `src/cli/serve/chat_dialect.hpp` | Chat template / reasoning / tool-call dialect. |
-| `DitPipeline` / `AsrPipeline` / `TtsPipeline` | `src/cli/serve/*_pipeline.hpp` | Non-LLM diffusion, ASR, and TTS pipelines. |
-| `NpuTextEncoder` / `EmbeddingRunner` / `RerankRunner` | `src/cli/serve/encoder_runner.hpp`, `src/core/compute/npu/` | Batched embedding and reranking encoders. |
-| `INpuServable` / `NpuBatchJob` / `VlmLanguageModel` | `src/core/compute/npu/` | In-process NPU execution interfaces (see [NEW_NPU_ENGINE_GUIDE.md](NEW_NPU_ENGINE_GUIDE.md)). |
+| `IWeightSource` | `src/core/compute/npu/engine/npu_op.hpp` | NPU engines only: weight loading source. |
+| `IPrefillLayerOp` / `IDecodeLayerOp` | `src/core/compute/npu/` | NPU prefill and decode layer ops. |
+| `INpuServable` | `src/core/compute/npu/npu_servable.hpp` | In-process NPU model. `Open`, `Warm`, and `Close` are pure virtual and `Load` always warms up: a servable whose warm-up fails is closed again and never reports Ready. |
+| `WarmInstance` | `src/cli/serve/npu_vision_service.cpp` | Exhaustive switch over the vision/OCR model kinds: a new kind does not compile until it defines its warm-up, which runs before the model is listed as loaded. |
+| `DitPipeline` | `src/cli/serve/dit_pipeline.hpp` | Base of every DiT image engine. The whole flow (prompt cache, text-encoder memory, noise, steps, cancellation, scratch release, VAE, RGBA, timing) is `final`; an engine implements only the pure virtual model stages. Improvements to the flow belong here so that every engine gets them. |
+| `AsrPipeline` | `src/cli/serve/asr_pipeline.hpp` | Base of every in-process NPU speech recogniser: audio decoding, chunk loop, live text, cancellation, and joining are shared; model stages are pure virtual. Qwen3-ASR variants derive from `QwenAsrPipeline` and add only their thinker. `AsRunner` warms the engine up by running those same stages, so no engine can skip it. |
+| `TtsPipeline` | `src/cli/serve/tts_pipeline.hpp` | Base of every in-process NPU speech synthesiser: reference-voice cache, cancellation, audio delivery, timing, and warm-up are shared; begin, speaker and speech encoders, prompt, codec generation, and vocoder are pure virtual. The vocoder runs beside the codec generation in fixed pieces, so both must not share mutable state. Check a frame decoder's hidden states against an exact run before moving it to fused NPU layers: the error feeds back, and speech that never ends is the symptom. |
+| `NpuTextEncoder` | `src/core/compute/npu/npu_text_encoder.hpp` | Base of every NPU text encoder (embedding and reranking). `ForwardBatch` stacks the texts of a request, computes a start they share once, and picks the host for very short input; it is not virtual, and a model supplies only its graph, limits, and host crossover. `EmbeddingRunner` and `RerankRunner` have a batch entry point only. |
+| `NpuBatchJob` | `src/core/compute/npu/npu_scheduler.hpp` | The only kind of work `NpuScheduler` accepts. Pure virtual: which jobs belong together, how many rows a job adds, and how to run several at once. Requests that arrive while the NPU is busy and share a group run as one batch; an idle NPU never waits for company. Models that turn a text into one row of numbers (text encoders, D3) derive from `NpuTextBatchModel`, implement one batched forward, and get it all through `Submit`. Do not hold a lock while submitting, or requests can never meet in the queue. |
+| `VlmLanguageModel` / `VlmGeneration` | `src/core/compute/npu/engine/npu_vlm_lm.hpp` | Text generation of every in-process NPU vision-language and OCR model. Call `BeginText` before a prefill or restore, `Start` after it, then `Step` with all replies in progress: one runs on the fused NPU layers, several share one pass over the weights. A decode layer that keeps state on the NPU must implement `IDecodeLayerOp::SyncToHost` (pure virtual), or a reply could not be put aside. |
+| `PaddleGraph::Read` + `OpenVisionTower` | `src/core/compute/npu/engine/npu_paddle_graph.hpp` | How a vision tower is loaded: weights stay on disk, large matrices are fused, quantized to Q8 for the NPU, and cached; attention and activations run on the shared host cores. |
+| `ImageBackend::Warmup` | `src/cli/serve/image_backend.hpp` | Pure virtual. Prepares the weights of every stage; `ImageService` runs it at creation and `/ready` answers 503 until it returns. A load that only maps files is not a load. |
+| `WarmupRequestFor` | `src/cli/serve/npu_sidecar_proxy.cpp` | Exhaustive switch over `SidecarLaunchSpec::Kind`: a new kind does not compile until it defines its warm-up. `/admin` shows `PREPARING`, `READY`, or `WARM-UP FAILED` from the result. |
 
 ## 3. Package skeleton
 
@@ -430,8 +440,16 @@ the bundled live server gate before reporting ready:
 | Loader / metadata / KV rejection | Malformed/truncated fixtures, inconsistent contract declarations, and unsupported explicit `--kv-quant` flags fail cleanly before allocating weights; unsupplied flags resolve `default_fallback` with `[kv-contract]` |
 | Tokenizer / template | Exact token ID match against reference on fixed prompts |
 | Kernel / prefill oracle | `mbufo bench llm -m <model> --validate-prefill 128` (`finite=1`, `scalar_winner_rank<=3` / model cosine check) |
-| Attention / state / MoE | `tools/bench/moe_contract_check`, `tools/bench/attn_contract_check`, `[moe-contract]` load log, SWA boundaries, snapshot round-trip |
+| Whole model | Matched-token comparison against an independent reference: same token history, compare next-token distributions per position (KL, top-1, top-k overlap, NLL); first diverging layer on any mismatch |
+| Attention / state / MoE | `tools/bench/moe_contract_check`, `tools/bench/attn_contract_check`, `[moe-contract]` load log, long-context boundary, SWA boundaries, snapshot/restore round-trip, fresh versus reused state |
+| Speculation | Greedy equals AR; sampled replay with fixed seed; acceptance numbers |
+| Batching | Batched/merged lanes match solo (bit-identical where unchanged; greedy token parity and declared logit bounds where batch dimensions change) |
+| Concurrent cold prefill | 4 clients with unique prompts, `max_tokens=1`, tok/s over all prompt tokens versus one at a time; greedy output equal to sequential; a tie or better is kept, a loss is not shipped. Never quote a prompt-cache hit as prefill speed |
+| Prompt cache / shared prefix | Repeat and shared-head prompts report cached tokens, output byte-identical to a cold run, no `reservation_mismatch` in the log |
+| Serving | Direct versus HTTP, concurrent independent requests, cancellation, multi-turn reuse, restart with disk cache |
 | Live 5-gate & concurrency verification | Isolated port check via `tools/ci/verify_live_gate.py` (or `PYTHONPATH=tools python3 -m mbufo.verify`) covering `/health` + `/v1/models` + `/admin/models`, clean output & no leaked control tags, streaming/non-streaming tool calls & round-trip, prompt cache reuse (`cached_repeat` + `cached_extend` + multi-turn `tool_loop_cache`, zero `reservation_mismatch`), speculative `draft_tokens > 0`, and vision color split (or HTTP 4xx rejection on text-only models); pair with overlapping concurrent requests exercising `BatchedDecodeOps`, `BatchedAdvanceOps`, `MixedBatchOps`, `JointPrefillOps`, and serial fallback |
+| Retrieval | Needle recall test at 32K / 128K and at the engine's maximum length for every KV mode the model offers |
+| Performance | One comparable release build, prefill and decode per context depth, timings per request and phase with 5% and 3 ms tolerance, never averaged |
 | Memory cleanup | Before loading each model and after stopping test servers, verify GPU VRAM & host RAM returned cleanly and no stray test processes remain |
 
 ### Unified verification entrypoint (`tools/mbufo/verify/`)
@@ -474,6 +492,7 @@ Follow [RELEASING.md "Model launch"](RELEASING.md#model-launch) and verify:
 - [ ] Unified live gate and concurrent execution pass on an isolated port
       (`python3 tools/ci/verify_live_gate.py --url http://127.0.0.1:<port> --expect-speculative <mode> --expect-vision <on|off>`).
 - [ ] `docs/models/<model>/` has `README.md`, `BENCHMARKS.md`, `QUALITY.md`.
+- [ ] `tools/ci/check-format.py` and `tools/ci/check-docs.py` pass; third-party code is recorded in `THIRD_PARTY_NOTICES.md`.
 - [ ] No stray debug hooks, unguarded `MBUFO_*` switches, or header `#ifdef` members introduced.
 - [ ] GPU/host memory cleared between model loads; all test servers stopped cleanly after verification.
 

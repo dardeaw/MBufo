@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from mbufo.verify.checks import (  # noqa: E402
     GateFailure,
     assert_clean_text,
+    compute_repetition_ratio,
     find_text_defect,
     make_split_png_b64,
     run_live_gate,
@@ -104,6 +105,21 @@ class FakeClient:
             return {
                 "choices": [{"finish_reason": "stop", "message": {"content": reply}}],
                 "usage": self._usage(32, 4),
+            }
+        if "春夏秋冬" in text:
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": "一年有春、夏、秋、冬四個季節。"}}],
+                "usage": self._usage(40, 10),
+            }
+        if 's = "abc-xyz"' in text:
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": "ABC-XYZ"}}],
+                "usage": self._usage(48, 3),
+            }
+        if "is_even" in text:
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": "def is_even(n):\n    return n % 2 == 0"}}],
+                "usage": self._usage(44, 14),
             }
         if "Count from 1 to 9" in text:
             return {
@@ -239,6 +255,25 @@ class VerifyLiveGateTests(unittest.TestCase):
         self.assertFalse(report.passed)
         self.assertTrue(any(r.suite == "cache" and r.status == "FAIL" for r in report.results))
 
+    def test_zh_and_code_gates_fail_on_wrong_answer(self) -> None:
+        client = FakeClient()
+        orig_chat = client.chat
+
+        def bad_zh_chat(payload: dict) -> dict:
+            text = str(payload["messages"][0]["content"])
+            if "春夏秋冬" in text:
+                return {
+                    "choices": [{"finish_reason": "stop", "message": {"content": "Four seasons."}}],
+                    "usage": client._usage(30, 3),
+                }
+            return orig_chat(payload)
+
+        client.chat = bad_zh_chat  # type: ignore[method-assign]
+        report = run_live_gate(client, "demo-model", suites=("discovery", "text"))
+        self.assertFalse(report.passed)
+        failed = [r.name for r in report.results if r.status == "FAIL"]
+        self.assertEqual(failed, ["chat_zh_fact"])
+
     def test_text_only_vision_rejection_passes_on_4xx(self) -> None:
         report = run_live_gate(
             FakeClient(supports_images=False),
@@ -254,6 +289,33 @@ class VerifyLiveGateTests(unittest.TestCase):
             suites=("discovery", "text"),
         )
         self.assertFalse(report.passed)
+
+    def test_repetition_defect_catches_loop_and_allows_normal_prose(self) -> None:
+        loop_en = " ".join(["the output repeats here"] * 12)
+        loop_zh = "這段文字一直在重複。" * 6
+        self.assertIsNotNone(find_text_defect(loop_en))
+        self.assertIsNotNone(find_text_defect(loop_zh))
+        prose = (
+            "Modern compilers split frontend parsing from intermediate representation "
+            "lowering and target machine code emission so each backend can evolve independently."
+        )
+        self.assertIsNone(find_text_defect(prose))
+        rep, total = compute_repetition_ratio(loop_en)
+        self.assertGreater(rep, 0.45)
+        self.assertGreaterEqual(total, 20)
+
+    def test_cache_gate_fails_when_recompute_ratio_exceeded(self) -> None:
+        # 800 cached / 1200 prompt -> 33.3% recomputed (>= 25% threshold) -> must FAIL.
+        report = run_live_gate(
+            FakeClient(cached_tokens=800),
+            "demo-model",
+            suites=("discovery", "cache"),
+            max_recompute_ratio=0.25,
+        )
+        self.assertFalse(report.passed)
+        failed = [r for r in report.results if r.suite == "cache" and r.status == "FAIL"]
+        self.assertTrue(failed)
+        self.assertIn("recompute ratio", failed[0].detail)
 
 
 if __name__ == "__main__":

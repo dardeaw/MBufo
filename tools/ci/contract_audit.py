@@ -559,6 +559,29 @@ def scan_a2_attention_golden(repo: Path) -> dict:
     )
     resolve_arch_kv_calls = len(re.findall(r"\bResolveArchKv\(", ib_text))
     resolve_kv_mode_calls = len(re.findall(r"\bResolveKvMode\(", ib_text))
+    # Verify every non-encoder LLM loader in kArchLoaders[] invokes ResolveArchKv or ResolveKvMode.
+    loader_matches = re.findall(
+        r'\{\s*"([^"]+)"\s*,\s*(true|false)\s*,\s*(true|false)\s*,\s*&(Load[A-Za-z0-9_]+)\s*\}',
+        ib_text,
+    )
+    uncovered_llm_loaders = []
+    llm_loader_count = 0
+    for arch, is_enc, _unused, fn_name in loader_matches:
+        if is_enc == "true":
+            continue
+        llm_loader_count += 1
+        fn_pat = re.compile(
+            rf"bool\s+InferenceBackend::Impl::{re.escape(fn_name)}\b.*?(?=\nbool\s+InferenceBackend::|\nconst\s+InferenceBackend::|\n#endif)",
+            re.DOTALL,
+        )
+        m_fn = fn_pat.search(ib_text)
+        body = m_fn.group(0) if m_fn else ""
+        has_kv = ("ResolveArchKv(" in body) or ("ResolveKvMode(" in body)
+        if not has_kv and fn_name == "LoadQwen3Arch":
+            # GPU path delegates straight into LoadQwenArch(ctx).
+            has_kv = "LoadQwenArch(" in body
+        if not has_kv:
+            uncovered_llm_loaders.append(f"{arch}:{fn_name}")
     baseline_ok = sum(1 for e in engines if e.get("meets_kv_baseline"))
     return {
         "present": True,
@@ -569,6 +592,8 @@ def scan_a2_attention_golden(repo: Path) -> dict:
         "serve_early_kv_rewrites": early_rewrites,
         "resolve_arch_kv_calls": resolve_arch_kv_calls,
         "resolve_kv_mode_calls": resolve_kv_mode_calls,
+        "llm_loader_count": llm_loader_count,
+        "uncovered_llm_loaders": uncovered_llm_loaders,
     }
 
 
@@ -670,6 +695,10 @@ def check_invariants(report: dict) -> list[str]:
         errors.append(f"serve.cpp still mutates kv_cache_quant/spec_kv to q8 prematurely ({a2['serve_early_kv_rewrites']})")
     if a2.get("resolve_arch_kv_calls", 0) < 12:
         errors.append(f"inference_backend.cpp ResolveArchKv() calls too few ({a2.get('resolve_arch_kv_calls', 0)})")
+    if a2.get("uncovered_llm_loaders"):
+        errors.append(
+            f"LLM arch loaders bypassing KV resolution: {a2['uncovered_llm_loaders']}"
+        )
     p0a = report["p0_tables"]["arch_branches"]
     if p0a["branch_count"] != 0:
         errors.append(
@@ -729,7 +758,7 @@ def format_summary(report: dict) -> str:
         f"B3  kv_codec: {kv['violation_count']} violations, {kv['grandfathered_hit_count']} grandfathered hits",
         f"B18 header #ifdef data members: {len(hdrs)}",
         f"A1  LLM runner ContractDeclarations: {decl_ok}/{len(report['llm_matrix'])}; ValidateRunnerContracts sites: {len(b1['validate_runner_contracts_calls'])}; PublishLoadedTextRunner calls: {len(b1['publish_loaded_text_runner_calls'])}",
-        f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/13 (baseline_ok={a2.get('baseline_ok', 0)}, warn_gap={a2.get('warn_only_gaps', 0)}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
+        f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/13 (baseline_ok={a2.get('baseline_ok', 0)}, warn_gap={a2.get('warn_only_gaps', 0)}); llm_kv_loaders={a2.get('llm_loader_count', 0)} (uncovered={len(a2.get('uncovered_llm_loaders', []))}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
         f"A3  B-interfaces: {len(a3.get('b_interfaces', []))}/5; ProbeRunner={a3.get('probe_runner_defined', False)}; ops(mixed={cov.get('MixedBatchOps', 0)},joint={cov.get('JointPrefillOps', 0)},decode={cov.get('BatchedDecodeOps', 0)},adv={cov.get('BatchedAdvanceOps', 0)},coop={cov.get('CooperativePrefillOps', 0)})",
         f"P0-1 MixedBatchRefused: {p0e['mixed_batch_refused_total']} sites ({p0e['mixed_batch_refused_throw_catch']} throw/catch), *refused out-params: {p0e['refused_out_param_total']} across {len(p0e['refused_out_param_files'])} files, MBUFO_RUNNER_* macros: {p0e['runner_macro_total']}",
         f"P0-2 MBUFO_* getenv: {p0v['unique_count']} unique ({p0v['behavioral_count']} behavioral, {p0v['diagnostic_count']} diagnostic), {p0v['total_calls']} calls",

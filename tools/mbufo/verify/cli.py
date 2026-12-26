@@ -51,8 +51,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cache-words",
         type=int,
-        default=1200,
+        default=1450,
         help="Shared prefix size in words for prompt-cache checks",
+    )
+    parser.add_argument(
+        "--max-recompute-ratio",
+        type=float,
+        default=0.25,
+        help="Maximum allowed (recomputed_tokens / prefix_tokens) ratio for cache reuse checks",
     )
     parser.add_argument("--server-log", type=Path, default=None, help="Optional server log path")
     parser.add_argument("--min-device-free-mib", type=int, default=None)
@@ -118,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
             expect_vision=args.expect_vision,
             max_tokens=args.max_tokens,
             cache_words=args.cache_words,
+            max_recompute_ratio=args.max_recompute_ratio,
             server_log=args.server_log,
             min_device_free_mib=args.min_device_free_mib,
             max_rss_mib=args.max_rss_mib,

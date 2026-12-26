@@ -469,10 +469,17 @@ bool InferenceBackend::Impl::ResolveArchKv(
                                    &note, ctx.error)) {
     return false;
   }
-  if (!note.empty()) {
-    Logger::Info("kv", "[kv-contract] " + std::string(ctx.architecture) + ": " +
-                           note);
-  }
+  const std::string effective_name(core::engine::KvModeName(effective));
+  Logger::Info("kv", "[kv-contract] " + std::string(ctx.architecture) +
+                         ": effective=" + effective_name +
+                         " requested=" +
+                         (ctx.kv_cache_quant.empty() ? std::string("<default>")
+                                                     : ctx.kv_cache_quant) +
+                         " supplied=" +
+                         (ctx.kv_cache_quant_supplied ? "yes" : "no") +
+                         (note.empty() ? std::string() : " — " + note));
+  // TODO(B-2, first batch): Replace MBUFO_KV_Q4 / MBUFO_KV_V4 env propagation
+  // with explicit fields on RuntimeConfig instead of mutating process env.
   const core::engine::KvMode four_bit_mask =
       core::engine::KvMode::kK8V4 | core::engine::KvMode::kK4V8 |
       core::engine::KvMode::kQ4;
@@ -1744,10 +1751,11 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
                                    &qwen_kv_note, error)) {
     return false;
   }
-  if (!qwen_kv_note.empty()) {
-    Logger::Info("kv", "[kv-contract] qwen: " + qwen_kv_note);
-  }
   const std::string qwen_kv_quant = core::engine::KvModeName(effective_qwen_kv);
+  Logger::Info("kv", "[kv-contract] qwen: effective=" + qwen_kv_quant +
+                         " source=" + qwen_kv_source +
+                         (qwen_kv_note.empty() ? std::string()
+                                               : " — " + qwen_kv_note));
   qwen_policy.blocked_q8_attention =
       (effective_qwen_kv == core::engine::KvMode::kQ8);
   std::cerr << "[qwen] kv_cache_quant=" << qwen_kv_quant

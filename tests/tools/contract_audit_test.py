@@ -24,6 +24,8 @@ class ContractAuditTest(unittest.TestCase):
         self.assertEqual(report["a2_attention"]["engine_count"], 13)
         self.assertEqual(report["a2_attention"]["serve_early_kv_rewrites"], 0)
         self.assertGreaterEqual(report["a2_attention"]["resolve_arch_kv_calls"], 12)
+        self.assertEqual(report["a2_attention"]["uncovered_llm_loaders"], [])
+        self.assertGreaterEqual(report["a2_attention"]["llm_loader_count"], 18)
         self.assertTrue(report["a3_execution"]["batch_exec_status_enum"])
         self.assertEqual(len(report["a3_execution"]["b_interfaces"]), 5)
         self.assertTrue(report["a3_execution"]["probe_runner_defined"])
