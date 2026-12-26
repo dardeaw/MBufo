@@ -560,7 +560,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": 64,
+                    "max_tokens": self.max_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
             )
@@ -574,7 +574,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": 64,
+                    "max_tokens": self.max_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
             )
@@ -588,7 +588,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": 64,
+                    "max_tokens": self.max_tokens,
                     "messages": [{"role": "user", "content": q_b}],
                 }
             )
