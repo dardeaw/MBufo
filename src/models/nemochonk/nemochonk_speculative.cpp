@@ -77,7 +77,9 @@ void NemoChonkVerifyShared::Abandon() noexcept {
 
 NemoChonkTargetExecutor::NemoChonkTargetExecutor(NemoChonkVerifyShared& shared,
                                                  NemoChonkSlot& slot)
-    : shared_(&shared), slot_(&slot) {}
+    : shared_(&shared),
+      slot_(&slot),
+      copier_(shared.engine().stream(), kVocabRow * sizeof(float)) {}
 
 NemoChonkTargetExecutor::~NemoChonkTargetExecutor() {
   if (pending_)
@@ -110,11 +112,8 @@ void NemoChonkTargetExecutor::BeginPass(std::uint32_t start_pos,
 std::span<const float> NemoChonkTargetExecutor::HostRow(
     const float* device_row) {
   host_.resize(VocabularySize());
-  auto& e = shared_->engine();
-  Hip(hipMemcpyAsync(host_.data(), device_row, host_.size() * sizeof(float),
-                     hipMemcpyDeviceToHost, e.stream()),
+  Hip(copier_.ToHost(host_.data(), device_row, host_.size() * sizeof(float)),
       "logits copy");
-  Hip(hipStreamSynchronize(e.stream()), "logits copy");
   return host_;
 }
 

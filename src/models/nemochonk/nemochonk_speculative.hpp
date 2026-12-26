@@ -7,14 +7,15 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "src/core/speculative/draft_backend.hpp"
-#include "src/core/speculative/speculative_verifier.hpp"
 #include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
 
+#include "src/core/hip/pinned_copy.hpp"
+#include "src/core/speculative/draft_backend.hpp"
+#include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/nemochonk/nemochonk_engine.hpp"
 
 namespace nemochonk::text {
@@ -145,6 +146,7 @@ private:
   std::optional<float> sampled_screen_;
   int last_row0_{0};  // the last pass's first row (CopyVerificationLogits)
   std::vector<float> host_;
+  hip::PinnedCopier copier_;
 };
 
 /// Up to Engine::kDraftDepth MTP drafts, a further one only after one the

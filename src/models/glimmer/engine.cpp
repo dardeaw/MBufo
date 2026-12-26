@@ -22,6 +22,7 @@
 #include "src/core/compute/attention/mixed_batch_attn.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/compute/gemm/predequant.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/core/speculative/draft_backend.hpp"
 #include "src/core/speculative/draft_plan.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
@@ -82,8 +83,8 @@ bool MirrorTensor(TensorRef& t, std::vector<void*>& owned,
   void* dev = nullptr;
   if (!Check(hipMalloc(&dev, t.size_bytes), error_msg, "weight mirror alloc"))
     return false;
-  if (!Check(hipMemcpy(dev, t.data, t.size_bytes, hipMemcpyHostToDevice),
-             error_msg, "weight mirror copy")) {
+  if (!Check(hip::UploadHostBytes(dev, t.data, t.size_bytes), error_msg,
+             "weight mirror copy")) {
     (void)hipFree(dev);
     return false;
   }
@@ -3146,57 +3147,6 @@ bool SnapFail(std::string* error_msg, const char* what) {
   return false;
 }
 
-// Snapshot KV planes are multi-GB; a synchronous hipMemcpy to/from pageable
-// host memory goes through the driver's small staging buffer with a fence
-// per chunk and is orders of magnitude slower than DMA from pinned slabs.
-// Stage through one pinned slab instead (async copy + one sync per slab).
-struct PinnedSlab {
-  void* ptr{nullptr};
-  ~PinnedSlab() {
-    if (ptr != nullptr)
-      (void)hipFreeHost(ptr);
-  }
-  PinnedSlab() = default;
-  PinnedSlab(const PinnedSlab&) = delete;
-  PinnedSlab& operator=(const PinnedSlab&) = delete;
-};
-
-constexpr std::size_t kSnapSlabBytes = std::size_t{64} << 20;
-
-bool CopyDeviceToPageable(void* dst_pageable, const void* src_device,
-                          std::size_t bytes, void* pinned,
-                          std::size_t slab) {
-  auto* dst = static_cast<std::uint8_t*>(dst_pageable);
-  const auto* src = static_cast<const std::uint8_t*>(src_device);
-  for (std::size_t off = 0; off < bytes;) {
-    const std::size_t n = std::min(slab, bytes - off);
-    if (hipMemcpyAsync(pinned, src + off, n, hipMemcpyDeviceToHost, 0) !=
-        hipSuccess)
-      return false;
-    if (hipStreamSynchronize(0) != hipSuccess)
-      return false;
-    std::memcpy(dst + off, pinned, n);
-    off += n;
-  }
-  return true;
-}
-
-bool CopyPageableToDevice(void* dst_device, const void* src_pageable,
-                          std::size_t bytes, void* pinned,
-                          std::size_t slab) {
-  auto* dst = static_cast<std::uint8_t*>(dst_device);
-  const auto* src = static_cast<const std::uint8_t*>(src_pageable);
-  for (std::size_t off = 0; off < bytes;) {
-    const std::size_t n = std::min(slab, bytes - off);
-    std::memcpy(pinned, src + off, n);
-    if (hipMemcpyAsync(dst + off, pinned, n, hipMemcpyHostToDevice, 0) !=
-        hipSuccess)
-      return false;
-    off += n;
-  }
-  return hipStreamSynchronize(0) == hipSuccess;
-}
-
 }  // namespace
 
 std::size_t Session::SnapshotBytesFor(std::size_t length) const noexcept {
@@ -3249,16 +3199,15 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination,
   std::memcpy(out, logits.data(), logits.size() * sizeof(float));
   out += logits.size() * sizeof(float);
   const std::size_t bytes = static_cast<std::size_t>(length) * rb;
-  PinnedSlab pinned;
-  const std::size_t slab = std::min(bytes, kSnapSlabBytes);
-  if (slab == 0 || hipHostMalloc(&pinned.ptr, slab) != hipSuccess)
-    return SnapFail(error_msg, "glimmer snapshot staging alloc failed");
+  hip::PinnedCopier copier;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const void* k = blocked ? static_cast<const void*>(impl.buffers.kv_bk[il]) : static_cast<const void*>(impl.buffers.kv_k[il]);
     const void* v = blocked ? static_cast<const void*>(impl.buffers.kv_bv[il]) : static_cast<const void*>(impl.buffers.kv_v[il]);
-    if (!CopyDeviceToPageable(out, k, bytes, pinned.ptr, slab)) return SnapFail(error_msg, "glimmer snapshot K copy failed");
+    if (copier.ToHost(out, k, bytes) != hipSuccess)
+      return SnapFail(error_msg, "glimmer snapshot K copy failed");
     out += bytes;
-    if (!CopyDeviceToPageable(out, v, bytes, pinned.ptr, slab)) return SnapFail(error_msg, "glimmer snapshot V copy failed");
+    if (copier.ToHost(out, v, bytes) != hipSuccess)
+      return SnapFail(error_msg, "glimmer snapshot V copy failed");
     out += bytes;
   }
   return true;
@@ -3292,20 +3241,20 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   // Invalidate first: a failed copy must not leave a session that looks valid at its old length.
   impl.length = 0;
   impl.synced_.Invalidate();
-  PinnedSlab pinned;
-  const std::size_t slab = std::min(bytes, kSnapSlabBytes);
-  if (slab == 0 || hipHostMalloc(&pinned.ptr, slab) != hipSuccess)
-    return SnapFail(error_msg, "glimmer restore staging alloc failed");
+  hip::PinnedCopier copier;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     void* k = blocked ? static_cast<void*>(impl.buffers.kv_bk[il]) : static_cast<void*>(impl.buffers.kv_k[il]);
     void* v = blocked ? static_cast<void*>(impl.buffers.kv_bv[il]) : static_cast<void*>(impl.buffers.kv_v[il]);
-    if (!CopyPageableToDevice(k, in, bytes, pinned.ptr, slab)) return SnapFail(error_msg, "glimmer restore K copy failed");
+    if (copier.ToDevice(k, in, bytes) != hipSuccess)
+      return SnapFail(error_msg, "glimmer restore K copy failed");
     in += bytes;
-    if (!CopyPageableToDevice(v, in, bytes, pinned.ptr, slab)) return SnapFail(error_msg, "glimmer restore V copy failed");
+    if (copier.ToDevice(v, in, bytes) != hipSuccess)
+      return SnapFail(error_msg, "glimmer restore V copy failed");
     in += bytes;
   }
   // SampleGreedy reads the device logits; Logits() reads the host copy. Restore both.
-  if (hipMemcpy(impl.logits, logits.data(), logits.size() * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
+  if (copier.ToDevice(impl.logits, logits.data(),
+                      logits.size() * sizeof(float)) != hipSuccess)
     return SnapFail(error_msg, "glimmer restore logits copy failed");
   impl.host_logits = std::move(logits);
   impl.synced_.Rebuild(synced);

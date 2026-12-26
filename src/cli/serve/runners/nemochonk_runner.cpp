@@ -2,24 +2,29 @@
 // engine sessions with serial one-token decode. No prefix snapshots, MTP,
 // vision or tool-call parsing yet (see docs/models/mistral-5-nano/README.md).
 #include <algorithm>
-#include "src/core/compute/attention/flash_decode_kernel.hpp"
-#include <iostream>
 #include <array>
-#include <memory>
 #include <cmath>
+#include <iostream>
 #include <limits>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/hip/pinned_copy.hpp"
+#include "src/core/image.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/nemochonk/nemochonk_engine.hpp"
@@ -27,10 +32,6 @@
 #include "src/models/nemochonk/text/nemochonk_chat_template.hpp"
 #include "src/models/nemochonk/text/nemochonk_tokenizer.hpp"
 #include "src/models/nemochonk/vision.hpp"
-#include "src/core/crypto/sha256.hpp"
-#include "src/core/image.hpp"
-#include <list>
-#include <unordered_map>
 
 #if defined(ENGINE_ENABLE_HIP)
 namespace mbufo::server {
@@ -60,6 +61,7 @@ public:
   }
   [[nodiscard]] nc::Engine& engine() const { return *engine_; }
   mutable std::mutex mutex;  ///< engine calls are not thread-safe
+  mutable hip::PinnedCopier snapshot_copier;  ///< used under mutex
 
 private:
   mutable std::unique_ptr<nc::Engine> engine_;
@@ -139,6 +141,7 @@ public:
   std::unique_ptr<nc::NemoChonkTargetExecutor> target;
   std::unique_ptr<speculative::SpeculativeVerifier> verifier;
   std::vector<float> host_logits;
+  std::optional<hip::PinnedCopier> logits_copier;
 
 private:
   std::shared_ptr<NemoOwner> owner_;
@@ -427,7 +430,7 @@ public:
     const std::lock_guard lock(owner_->mutex);
     HipOk(hipStreamSynchronize(owner_->engine().stream()), "snapshot sync");
     return std::make_unique<NemoTextRunnerSnapshot>(
-        owner_, st.session().SaveSnapshot());
+        owner_, st.session().SaveSnapshot(owner_->snapshot_copier));
   }
   void RestoreOrFork(TextRunnerState& state,
                      const TextRunnerSnapshot& snapshot) const override {
@@ -441,7 +444,7 @@ public:
     const std::lock_guard lock(owner_->mutex);
     HipOk(hipStreamSynchronize(owner_->engine().stream()), "restore sync");
     try {
-      st.session().RestoreSnapshot(*snap->snapshot);
+      st.session().RestoreSnapshot(*snap->snapshot, owner_->snapshot_copier);
     } catch (...) {
       st.session().set_position(0);
       throw;
@@ -797,11 +800,11 @@ private:
     if (logits == st.session().logits() && st.session().logits_screened())
       e.FullLogits(st.session());
     st.host_logits.resize(nc::Config::kVocab);
-    HipOk(hipMemcpyAsync(st.host_logits.data(), logits,
-                         st.host_logits.size() * sizeof(float),
-                         hipMemcpyDeviceToHost, e.stream()),
+    const std::size_t bytes = st.host_logits.size() * sizeof(float);
+    if (!st.logits_copier)
+      st.logits_copier.emplace(e.stream(), bytes);
+    HipOk(st.logits_copier->ToHost(st.host_logits.data(), logits, bytes),
           "logits copy");
-    HipOk(hipStreamSynchronize(e.stream()), "logits copy");
     const std::span<const float> host =
         std::span<const float>(st.host_logits)
             .first(std::min<std::size_t>(st.host_logits.size(), tok_->VocabSize()));

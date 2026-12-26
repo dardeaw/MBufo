@@ -380,6 +380,9 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(
       !alloc(&im.d_out, kMergedTokens * proj_dim * sizeof(float), "out")) {
     return nullptr;
   }
+  // Unmap the file: the uploads registered its pages with the GPU, and the
+  // kernel suspends every GPU queue whenever it reclaims such a page.
+  im.reader.reset();
   return enc;
 }
 

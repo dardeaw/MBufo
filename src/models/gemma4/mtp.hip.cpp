@@ -14,6 +14,8 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
+
+#include "src/core/hip/pinned_copy.hpp"
 #endif
 
 namespace mbufo::models::gemma4 {
@@ -263,8 +265,7 @@ std::unique_ptr<MtpDrafter> MtpDrafter::Load(const std::string& path,
       }
       if (std::getenv("GEMMA4_MTP_NODEQUANT") != nullptr) {
         (void)hipMemset(dev, 0, bytes);
-      } else if (hipMemcpy(dev, t->data, bytes, hipMemcpyHostToDevice) !=
-                 hipSuccess) {
+      } else if (hip::UploadHostBytes(dev, t->data, bytes) != hipSuccess) {
         (void)hipFree(dev);
         throw std::runtime_error("MTP mat upload failed: " + name);
       }

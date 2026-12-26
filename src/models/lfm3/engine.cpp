@@ -15,11 +15,12 @@
 #include <cstring>
 #include <vector>
 
-#include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/compute/attention/flash_wmma_gqa.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
+#include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/models/lfm3/kernels/kernels.hpp"
 #include "src/models/llama/kernels/kernels.hpp"
+#include "src/models/qwen/hip/ops/gemm.hpp"
 
 namespace mbufo::models::lfm3 {
 namespace {
@@ -43,8 +44,8 @@ bool MirrorTensor(TensorRef& t, std::vector<void*>& owned,
   void* dev = nullptr;
   if (!Check(hipMalloc(&dev, t.size_bytes), error_msg, "weight mirror alloc"))
     return false;
-  if (!Check(hipMemcpy(dev, t.data, t.size_bytes, hipMemcpyHostToDevice),
-             error_msg, "weight mirror copy")) {
+  if (!Check(hip::UploadHostBytes(dev, t.data, t.size_bytes), error_msg,
+             "weight mirror copy")) {
     (void)hipFree(dev);
     return false;
   }
@@ -1003,11 +1004,12 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> dst,
   std::memcpy(p, impl_->history.data(),
               impl_->history.size() * sizeof(std::int32_t));
   p += impl_->history.size() * sizeof(std::int32_t);
+  hip::PinnedCopier copier;
   auto copy_out = [&](const void* src, std::size_t bytes) {
-    if (bytes == 0)
-      return true;
-    return Check(hipMemcpy(p, src, bytes, hipMemcpyDeviceToHost), error_msg,
-                 "snapshot copy");
+    if (!Check(copier.ToHost(p, src, bytes), error_msg, "snapshot copy"))
+      return false;
+    p += bytes;
+    return true;
   };
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
@@ -1017,14 +1019,12 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> dst,
       if (!copy_out(impl_->kv_k[il], bytes) ||
           !copy_out(impl_->kv_v[il], bytes))
         return false;
-      p += 2 * bytes;
     }
     if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {
       const std::size_t bytes = static_cast<std::size_t>(c.conv_kernel - 1) *
                                 c.hidden_size * sizeof(float);
       if (!copy_out(impl_->conv_state[il], bytes))
         return false;
-      p += bytes;
     }
   }
   return true;
@@ -1074,11 +1074,12 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
                         reinterpret_cast<const std::int32_t*>(p) + h.length);
   p += h.length * sizeof(std::int32_t);
   impl_->length = h.length;
+  hip::PinnedCopier copier;
   auto copy_in = [&](void* dst, std::size_t bytes) {
-    if (bytes == 0)
-      return true;
-    return Check(hipMemcpy(dst, p, bytes, hipMemcpyHostToDevice), error_msg,
-                 "snapshot restore");
+    if (!Check(copier.ToDevice(dst, p, bytes), error_msg, "snapshot restore"))
+      return false;
+    p += bytes;
+    return true;
   };
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
@@ -1087,14 +1088,12 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
                                 sizeof(std::uint16_t);
       if (!copy_in(impl_->kv_k[il], bytes) || !copy_in(impl_->kv_v[il], bytes))
         return false;
-      p += 2 * bytes;
     }
     if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {
       const std::size_t bytes = static_cast<std::size_t>(c.conv_kernel - 1) *
                                 c.hidden_size * sizeof(float);
       if (!copy_in(impl_->conv_state[il], bytes))
         return false;
-      p += bytes;
     }
   }
   (void)hipStreamSynchronize(nullptr);

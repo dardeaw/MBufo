@@ -6,23 +6,24 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <stdexcept>
+#include <utility>
+
+#include "src/core/gguf_reader.hpp"
 #include "src/core/hip/device_error.hpp"
 #include "src/core/hip/managed_alloc.hpp"
+#include "src/core/hip/pinned_copy.hpp"
+#include "src/core/hip/scratch_arena.hpp"
+#include "src/core/hip/session_state.hpp"
 #include "src/core/hip/state_memory.hpp"
+#include "src/core/hip/state_region.hpp"
+#include "src/core/hip/state_shared_page.hpp"
+#include "src/core/hip/weight_upload.hpp"
+#include "src/core/platform/prefault.hpp"
 #include "src/mem/account.hpp"
 #include "src/mem/ledger.hpp"
 #include "src/mem/remap_barrier.hpp"
 #include "src/mem/shared_rows.hpp"
-#include "src/core/hip/session_state.hpp"
-#include "src/core/hip/state_region.hpp"
-#include "src/core/hip/state_shared_page.hpp"
-#include "src/core/hip/weight_upload.hpp"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/platform/prefault.hpp"
-#include "src/core/hip/scratch_arena.hpp"
-#include <stdexcept>
-#include <utility>
-
 #include "src/models/nemochonk/hip/nemochonk_prefill.hpp"
 #include "src/models/nemochonk/nemochonk_weights.hpp"
 
@@ -99,7 +100,7 @@ std::size_t Mxfp4Stored(Tensor t, bool pairs) {
 class WeightLoader {
 public:
   WeightLoader(const core::GgufReader& reader, hipStream_t s)
-      : reader_(reader), s_(s) {}
+      : reader_(reader), s_(s), converted_(s) {}
 
   // ---- planning ----
   void PlanQ8(std::size_t n, std::size_t k) { total_ += Q8Bytes(n, k); }
@@ -290,8 +291,7 @@ private:
       const auto* p = reinterpret_cast<const char*>(v.data());
       if (reinterpret_cast<const char*>(src) >= p &&
           reinterpret_cast<const char*>(src) < p + v.size() * sizeof(float)) {
-        Check(hipMemcpyAsync(dev, src, bytes, hipMemcpyHostToDevice, s_), "converted upload");
-        Check(hipStreamSynchronize(s_), "converted upload");
+        Check(converted_.ToDevice(dev, src, bytes), "converted upload");
         return;
       }
     }
@@ -327,6 +327,7 @@ private:
 
   const core::GgufReader& reader_;
   hipStream_t s_;
+  hip::PinnedCopier converted_;
   std::size_t total_{0};
   std::uint8_t* base_{nullptr};
   std::size_t used_{0};
@@ -698,11 +699,7 @@ struct SnapshotLayout {
   std::size_t logits_bytes = static_cast<std::size_t>(Config::kVocab) * 4;
   std::size_t h_last_bytes = static_cast<std::size_t>(Config::kEmbd) * 4;
 };
-void HipCopy(void* dst, const void* src, std::size_t bytes, hipMemcpyKind kind,
-             const char* what) {
-  if (bytes == 0)
-    return;
-  const hipError_t e = hipMemcpy(dst, src, bytes, kind);
+void CheckCopy(hipError_t e, const char* what) {
   if (e != hipSuccess) {
     (void)hipGetLastError();
     throw std::runtime_error(std::string("nemochonk snapshot ") + what + ": " +
@@ -725,7 +722,8 @@ std::size_t Session::SnapshotBytes() const {
   return bytes;
 }
 
-std::unique_ptr<SessionSnapshot> Session::SaveSnapshot() const {
+std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
+    hip::PinnedCopier& copier) const {
   const SnapshotLayout L;
   auto snap = std::make_unique<SessionSnapshot>();
   snap->position_ = pos_;
@@ -736,36 +734,36 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot() const {
   const auto rows_out = [&](const Mqa& m, std::size_t rows) {
     const std::size_t kb = rows * Config::kHeadDim * 2;
     const std::size_t ib = rows * Config::kIdxDim * 2;
-    HipCopy(out, m.k, kb, hipMemcpyDeviceToHost, "K");
+    CheckCopy(copier.ToHost(out, m.k, kb), "K");
     out += kb;
-    HipCopy(out, m.v, kb, hipMemcpyDeviceToHost, "V");
+    CheckCopy(copier.ToHost(out, m.v, kb), "V");
     out += kb;
-    HipCopy(out, m.idx, ib, hipMemcpyDeviceToHost, "idx");
+    CheckCopy(copier.ToHost(out, m.idx, ib), "idx");
     out += ib;
   };
   for (std::size_t i = 0; i < mqa.size(); ++i) {
     if (mqa[i].k != nullptr)
       rows_out(mqa[i], pos_);
     if (gdp[i].state != nullptr) {
-      HipCopy(out, gdp[i].state, L.gdp_state_bytes, hipMemcpyDeviceToHost,
-              "gdp state");
+      CheckCopy(copier.ToHost(out, gdp[i].state, L.gdp_state_bytes),
+                "gdp state");
       out += L.gdp_state_bytes;
-      HipCopy(out, gdp[i].conv, L.gdp_conv_bytes, hipMemcpyDeviceToHost,
-              "gdp conv");
+      CheckCopy(copier.ToHost(out, gdp[i].conv, L.gdp_conv_bytes), "gdp conv");
       out += L.gdp_conv_bytes;
     }
   }
-  HipCopy(out, logits_, L.logits_bytes, hipMemcpyDeviceToHost, "logits");
+  CheckCopy(copier.ToHost(out, logits_, L.logits_bytes), "logits");
   out += L.logits_bytes;
   if (h_last_ != nullptr) {
     rows_out(mtp, mtp_rows_);
-    HipCopy(out, h_last_, L.h_last_bytes, hipMemcpyDeviceToHost, "h_last");
+    CheckCopy(copier.ToHost(out, h_last_, L.h_last_bytes), "h_last");
     out += L.h_last_bytes;
   }
   return snap;
 }
 
-void Session::RestoreSnapshot(const SessionSnapshot& snap) {
+void Session::RestoreSnapshot(const SessionSnapshot& snap,
+                              hip::PinnedCopier& copier) {
   const SnapshotLayout L;
   const std::size_t pos = snap.position_;
   const std::size_t mtp_rows = snap.mtp_rows_;
@@ -780,30 +778,29 @@ void Session::RestoreSnapshot(const SessionSnapshot& snap) {
   const auto rows_in = [&](const Mqa& m, std::size_t rows) {
     const std::size_t kb = rows * Config::kHeadDim * 2;
     const std::size_t ib = rows * Config::kIdxDim * 2;
-    HipCopy(m.k, in, kb, hipMemcpyHostToDevice, "K");
+    CheckCopy(copier.ToDevice(m.k, in, kb), "K");
     in += kb;
-    HipCopy(m.v, in, kb, hipMemcpyHostToDevice, "V");
+    CheckCopy(copier.ToDevice(m.v, in, kb), "V");
     in += kb;
-    HipCopy(m.idx, in, ib, hipMemcpyHostToDevice, "idx");
+    CheckCopy(copier.ToDevice(m.idx, in, ib), "idx");
     in += ib;
   };
   for (std::size_t i = 0; i < mqa.size(); ++i) {
     if (mqa[i].k != nullptr)
       rows_in(mqa[i], pos);
     if (gdp[i].state != nullptr) {
-      HipCopy(gdp[i].state, in, L.gdp_state_bytes, hipMemcpyHostToDevice,
-              "gdp state");
+      CheckCopy(copier.ToDevice(gdp[i].state, in, L.gdp_state_bytes),
+                "gdp state");
       in += L.gdp_state_bytes;
-      HipCopy(gdp[i].conv, in, L.gdp_conv_bytes, hipMemcpyHostToDevice,
-              "gdp conv");
+      CheckCopy(copier.ToDevice(gdp[i].conv, in, L.gdp_conv_bytes), "gdp conv");
       in += L.gdp_conv_bytes;
     }
   }
-  HipCopy(logits_, in, L.logits_bytes, hipMemcpyHostToDevice, "logits");
+  CheckCopy(copier.ToDevice(logits_, in, L.logits_bytes), "logits");
   in += L.logits_bytes;
   if (h_last_ != nullptr) {
     rows_in(mtp, mtp_rows);
-    HipCopy(h_last_, in, L.h_last_bytes, hipMemcpyHostToDevice, "h_last");
+    CheckCopy(copier.ToDevice(h_last_, in, L.h_last_bytes), "h_last");
     in += L.h_last_bytes;
   }
   pos_ = pos;

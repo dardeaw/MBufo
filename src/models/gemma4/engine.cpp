@@ -18,6 +18,7 @@
 #include "src/core/compute/attention/flash_wmma_large.hpp"
 #include "src/core/compute/attention/mixed_batch_attn.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/speculative/draft_plan.hpp"
 #include "src/models/gemma4/draft_backend.hpp"
@@ -353,8 +354,8 @@ struct DeviceBuffers {
   for (auto* t : refs) {
     void* d = static_cast<std::uint8_t*>(arena) + cursor;
     cursor += (t->size_bytes + 255) / 256 * 256;
-    if (!Check(hipMemcpy(d, t->data, t->size_bytes, hipMemcpyHostToDevice),
-               error, "weight mirror copy"))
+    if (!Check(hip::UploadHostBytes(d, t->data, t->size_bytes), error,
+               "weight mirror copy"))
       return false;
     t->device = d;
     t->host_mapped = true;
@@ -2057,13 +2058,20 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   std::memcpy(out, impl.synced_.Tokens().data(), impl.synced_.Tokens().size() * sizeof(std::int32_t));
   out += impl.synced_.Tokens().size() * sizeof(std::int32_t);
   const std::uint32_t row = impl.last_chunk_n > 0 ? impl.last_chunk_n - 1 : 0;
-  if (hipMemcpy(out, impl.logits + static_cast<std::size_t>(row) * c.vocab_size,
-                static_cast<std::size_t>(c.vocab_size) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+  hip::PinnedCopier copier;
+  if (copier.ToHost(
+          out, impl.logits + static_cast<std::size_t>(row) * c.vocab_size,
+          static_cast<std::size_t>(c.vocab_size) * sizeof(float)) != hipSuccess)
     return SnapFail(error_msg, "gemma4 snapshot logits copy failed");
   out += static_cast<std::size_t>(c.vocab_size) * sizeof(float);
   // The MTP draft head reads the last token's final-norm hidden row; it is transient device state, so it rides along.
-  if (hipMemcpy(out, impl.normed + static_cast<std::size_t>(impl.last_fwd_n > 0 ? impl.last_fwd_n - 1 : 0) * c.hidden_size,
-                static_cast<std::size_t>(c.hidden_size) * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess)
+  if (copier.ToHost(
+          out,
+          impl.normed + static_cast<std::size_t>(
+                            impl.last_fwd_n > 0 ? impl.last_fwd_n - 1 : 0) *
+                            c.hidden_size,
+          static_cast<std::size_t>(c.hidden_size) * sizeof(float)) !=
+      hipSuccess)
     return SnapFail(error_msg, "gemma4 snapshot hidden copy failed");
   out += static_cast<std::size_t>(c.hidden_size) * sizeof(float);
   for (const auto& l : layers) {
@@ -2078,7 +2086,7 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
     const std::uint8_t* v = vbase;
     const std::size_t kb = static_cast<std::size_t>(rows) * l.row_bytes_k;
     const std::size_t vb = static_cast<std::size_t>(rows) * l.row_bytes_v;
-    if (hipMemcpy(out, k, kb, hipMemcpyDeviceToHost) != hipSuccess) {
+    if (copier.ToHost(out, k, kb) != hipSuccess) {
       const std::string m = "gemma4 snapshot K copy failed layer=" +
                             std::to_string(l.layer) +
                             " origin=" + std::to_string(l.origin) +
@@ -2088,7 +2096,7 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
       return SnapFail(error_msg, m.c_str());
     }
     out += kb;
-    if (hipMemcpy(out, v, vb, hipMemcpyDeviceToHost) != hipSuccess) {
+    if (copier.ToHost(out, v, vb) != hipSuccess) {
       const std::string m = "gemma4 snapshot V copy failed layer=" +
                             std::to_string(l.layer) +
                             " origin=" + std::to_string(l.origin) +
@@ -2165,13 +2173,14 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   ResetKvOrigins(impl);
   impl.emb_override_dev = nullptr;
   impl.emb_override_positions.clear();
+  hip::PinnedCopier copier;
   for (const auto& l : payload_layers) {
     std::uint8_t* k = l.blocked ? impl.kv_bk[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_k[l.layer]);
     std::uint8_t* v = l.blocked ? impl.kv_bv[l.layer] : reinterpret_cast<std::uint8_t*>(impl.kv_v[l.layer]);
     const std::size_t rows = static_cast<std::size_t>(h.length - l.origin);
     const std::size_t kb = rows * l.row_bytes_k;
     const std::size_t vb = rows * l.row_bytes_v;
-    if (hipMemcpy(k, in, kb, hipMemcpyHostToDevice) != hipSuccess) {
+    if (copier.ToDevice(k, in, kb) != hipSuccess) {
       const std::string m = "gemma4 restore K copy failed layer=" +
                             std::to_string(l.layer) +
                             " rows=" + std::to_string(rows) +
@@ -2181,7 +2190,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
       return SnapFail(error_msg, m.c_str());
     }
     in += kb;
-    if (hipMemcpy(v, in, vb, hipMemcpyHostToDevice) != hipSuccess) {
+    if (copier.ToDevice(v, in, vb) != hipSuccess) {
       const std::string m = "gemma4 restore V copy failed layer=" +
                             std::to_string(l.layer) + " now=" + copy_err();
       return SnapFail(error_msg, m.c_str());
@@ -2189,9 +2198,13 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
     in += vb;
     impl.kv_origin[l.layer] = l.origin;
   }
-  if (hipMemcpy(impl.logits, logits_in, static_cast<std::size_t>(h.vocab) * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
+  if (copier.ToDevice(impl.logits, logits_in,
+                      static_cast<std::size_t>(h.vocab) * sizeof(float)) !=
+      hipSuccess)
     return SnapFail(error_msg, "gemma4 restore logits copy failed");
-  if (hipMemcpy(impl.normed, hidden_in, static_cast<std::size_t>(c.hidden_size) * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
+  if (copier.ToDevice(impl.normed, hidden_in,
+                      static_cast<std::size_t>(c.hidden_size) *
+                          sizeof(float)) != hipSuccess)
     return SnapFail(error_msg, "gemma4 restore hidden copy failed");
   impl.last_chunk_n = 1;
   impl.last_fwd_n = 1;

@@ -4,29 +4,30 @@
 #pragma once
 
 #include <hip/hip_fp16.h>
-#include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include <hip/hip_runtime.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include "src/core/hip/scratch_arena.hpp"
-#include "src/core/hip/state_memory.hpp"
-#include "src/mem/account.hpp"
-#include "src/mem/ledger.hpp"
-#include "src/mem/remap_barrier.hpp"
-#include "src/mem/shared_rows.hpp"
-#include "src/core/hip/session_state.hpp"
-#include "src/core/hip/state_region.hpp"
-#include "src/core/hip/state_shared_page.hpp"
-#include "src/mem/state_declaration.hpp"
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "src/core/compute/attention/flash_decode_kernel.hpp"
+#include "src/core/hip/pinned_copy.hpp"
+#include "src/core/hip/scratch_arena.hpp"
+#include "src/core/hip/session_state.hpp"
+#include "src/core/hip/state_memory.hpp"
+#include "src/core/hip/state_region.hpp"
+#include "src/core/hip/state_shared_page.hpp"
+#include "src/mem/account.hpp"
+#include "src/mem/ledger.hpp"
+#include "src/mem/remap_barrier.hpp"
+#include "src/mem/shared_rows.hpp"
+#include "src/mem/state_declaration.hpp"
 #include "src/models/nemochonk/hip/nemochonk_draft_head.hpp"
 #include "src/models/nemochonk/hip/nemochonk_head_screen.hpp"
 #include "src/models/nemochonk/hip/nemochonk_kernels.hpp"
@@ -139,9 +140,11 @@ public:
   /// Host bytes SaveSnapshot needs at the current position.
   [[nodiscard]] std::size_t SnapshotBytes() const;
   /// Copies the state out (synchronous). The engine stream must be idle.
-  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot() const;
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(
+      hip::PinnedCopier& copier) const;
   /// Replaces this session's state with the snapshot's (synchronous).
-  void RestoreSnapshot(const SessionSnapshot& snapshot);
+  void RestoreSnapshot(const SessionSnapshot& snapshot,
+                       hip::PinnedCopier& copier);
   [[nodiscard]] std::size_t position() const { return pos_; }
   void set_position(std::size_t p) { pos_ = p; }
   [[nodiscard]] std::shared_ptr<mem::StateAccount> account() const;

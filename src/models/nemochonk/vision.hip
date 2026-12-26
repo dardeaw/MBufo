@@ -25,6 +25,7 @@
 
 #include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/models/llama/kernels/kernels.hpp"
 
 namespace mbufo::models::nemochonk::vision {
@@ -460,8 +461,10 @@ std::unique_ptr<Encoder> Encoder::Load(const std::string& path,
     if (!Check(hipMalloc(&dev, padded.size() * sizeof(__half)), error, "patch alloc"))
       return nullptr;
     im.owned.push_back(dev);
-    if (!Check(hipMemcpy(dev, padded.data(), padded.size() * sizeof(__half),
-                         hipMemcpyHostToDevice), error, "patch copy"))
+    hip::PinnedCopier copier(nullptr, padded.size() * sizeof(__half));
+    if (!Check(copier.ToDevice(dev, padded.data(),
+                               padded.size() * sizeof(__half)),
+               error, "patch copy"))
       return nullptr;
     im.patch_w = {dev, padded.size() * sizeof(__half), core::GgmlType::kF16,
                   kPatchKPad, kHidden};
@@ -510,6 +513,9 @@ std::unique_ptr<Encoder> Encoder::Load(const std::string& path,
   enc->identity_ = "nemochonk-pixtral-v1/" +
                    std::filesystem::path(path).filename().string() + "/" +
                    std::to_string(std::filesystem::file_size(path));
+  // Unmap the file: the uploads registered its pages with the GPU, and the
+  // kernel suspends every GPU queue whenever it reclaims such a page.
+  im.reader.reset();
   return enc;
 }
 

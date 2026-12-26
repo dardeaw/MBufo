@@ -22,7 +22,8 @@
 
 #include "src/core/compute/attention/flash_sink.hpp"
 #include "src/core/compute/attention/flash_wmma_gqa.hpp"
-#include "src/core/compute/gemm/gemm.hpp" 
+#include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/parallel.hpp"
 #include "src/models/laguna/kernels/kernels.hpp"
@@ -157,8 +158,9 @@ bool MirrorTensor(TensorRef& t,
       void* q6k_src = mapped_dev;
       void* q6k_tmp = nullptr;
       if (q6k_src == nullptr) {
-        if (!Check(hipMalloc(&q6k_tmp, t.size_bytes), error_msg, "q6k tmp alloc") ||
-            !Check(hipMemcpy(q6k_tmp, t.data, t.size_bytes, hipMemcpyHostToDevice),
+        if (!Check(hipMalloc(&q6k_tmp, t.size_bytes), error_msg,
+                   "q6k tmp alloc") ||
+            !Check(hip::UploadHostBytes(q6k_tmp, t.data, t.size_bytes),
                    error_msg, "q6k tmp copy")) {
           if (q6k_tmp != nullptr) (void)hipFree(q6k_tmp);
           return false;
@@ -198,12 +200,12 @@ bool MirrorTensor(TensorRef& t,
     return false;
   }
   {
-    // Chunked async copy: a single synchronous hipMemcpy of a multi-hundred-
+    // Chunked copy: a single synchronous hipMemcpy of a multi-hundred-
     // MiB mmap tensor stalls on per-page faults and cannot observe cancel
     // until it finishes. 32MiB chunks with a cancel check between chunks
-    // keep load responsive (and cancellable) without changing semantics;
-    // one sync at the end of the tensor publishes the copy.
+    // keep load responsive (and cancellable) without changing semantics.
     constexpr std::size_t kChunkBytes = 32ull << 20;
+    hip::PinnedCopier copier(nullptr, kChunkBytes);
     auto* dst = static_cast<std::uint8_t*>(dev);
     const auto* src = static_cast<const std::uint8_t*>(t.data);
     std::size_t off = 0;
@@ -216,9 +218,8 @@ bool MirrorTensor(TensorRef& t,
       const std::size_t n = t.size_bytes - off < kChunkBytes
                                 ? t.size_bytes - off
                                 : kChunkBytes;
-      if (!Check(hipMemcpyAsync(dst + off, src + off, n,
-                                hipMemcpyHostToDevice, nullptr),
-                 error_msg, "weight mirror copy")) {
+      if (!Check(copier.ToDevice(dst + off, src + off, n), error_msg,
+                 "weight mirror copy")) {
         (void)hipFree(dev);
         return false;
       }
@@ -1052,13 +1053,15 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   std::memcpy(out, host_logits_.data(), host_logits_.size() * sizeof(float));
   out += host_logits_.size() * sizeof(float);
   const std::size_t bytes = static_cast<std::size_t>(length) * rb;
+  hip::PinnedCopier copier(stream_);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (hipMemcpyAsync(out, k_cache_[il], bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return SnapFail(error_msg, "snapshot K copy failed");
+    if (copier.ToHost(out, k_cache_[il], bytes) != hipSuccess)
+      return SnapFail(error_msg, "snapshot K copy failed");
     out += bytes;
-    if (hipMemcpyAsync(out, v_cache_[il], bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return SnapFail(error_msg, "snapshot V copy failed");
+    if (copier.ToHost(out, v_cache_[il], bytes) != hipSuccess)
+      return SnapFail(error_msg, "snapshot V copy failed");
     out += bytes;
   }
-  if (hipStreamSynchronize(stream_) != hipSuccess) return SnapFail(error_msg, "snapshot copy did not complete");
   return true;
 }
 
@@ -1086,13 +1089,15 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   in += logits.size() * sizeof(float);
   if (hipStreamSynchronize(stream_) != hipSuccess) return SnapFail(error_msg, "restore stream sync failed");
   history_.clear();  // a failed copy must not leave a session that looks valid at its old length
+  hip::PinnedCopier copier(stream_);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (hipMemcpyAsync(k_cache_[il], in, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return SnapFail(error_msg, "restore K copy failed");
+    if (copier.ToDevice(k_cache_[il], in, bytes) != hipSuccess)
+      return SnapFail(error_msg, "restore K copy failed");
     in += bytes;
-    if (hipMemcpyAsync(v_cache_[il], in, bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return SnapFail(error_msg, "restore V copy failed");
+    if (copier.ToDevice(v_cache_[il], in, bytes) != hipSuccess)
+      return SnapFail(error_msg, "restore V copy failed");
     in += bytes;
   }
-  if (hipStreamSynchronize(stream_) != hipSuccess) return SnapFail(error_msg, "restore copy did not complete");
   host_logits_ = std::move(logits);
   history_ = std::move(history);
   return true;

@@ -2,13 +2,14 @@
 
 #include <algorithm>
 #include <cstring>
-#include "src/core/hip/weight_upload.hpp"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/platform/prefault.hpp"
 #include <stdexcept>
 #include <string_view>
 #include <variant>
 
+#include "src/core/gguf_reader.hpp"
+#include "src/core/hip/pinned_copy.hpp"
+#include "src/core/hip/weight_upload.hpp"
+#include "src/core/platform/prefault.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/dflash2_kernels.hpp"
 
 namespace mbufo::models::qwen38_flash_next {
@@ -229,7 +230,7 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     std::size_t total = 0;
     auto upload = [&](const GgufTensorInfo& t) -> const void* {
       void* p = D.Alloc<char>(t.size_bytes);
-      if (hipMemcpy(p, t.data, t.size_bytes, hipMemcpyHostToDevice) != hipSuccess)
+      if (hip::UploadHostBytes(p, t.data, t.size_bytes) != hipSuccess)
         throw std::runtime_error("weight upload failed");
       total += t.size_bytes;
       return p;

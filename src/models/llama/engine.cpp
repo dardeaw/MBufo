@@ -15,8 +15,9 @@
 #include "src/core/compute/attention/blocked_splitk.hpp"
 #include "src/core/compute/attention/flash_sink.hpp"
 #include "src/core/compute/attention/flash_wmma_gqa.hpp"
-#include "src/core/compute/gemm/predequant.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/compute/gemm/predequant.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/models/llama/kernels/kernels.hpp"
 
 namespace mbufo::models::llama {
@@ -50,8 +51,8 @@ bool MirrorTensor(TensorRef& t, std::vector<void*>& owned,
   void* dev = nullptr;
   if (!Check(hipMalloc(&dev, t.size_bytes), error_msg, "weight mirror alloc"))
     return false;
-  if (!Check(hipMemcpy(dev, t.data, t.size_bytes, hipMemcpyHostToDevice),
-             error_msg, "weight mirror copy")) {
+  if (!Check(hip::UploadHostBytes(dev, t.data, t.size_bytes), error_msg,
+             "weight mirror copy")) {
     (void)hipFree(dev);
     return false;
   }
@@ -1007,12 +1008,15 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   std::memcpy(out, impl.host_logits.data(), impl.host_logits.size() * sizeof(float));
   out += impl.host_logits.size() * sizeof(float);
   const std::size_t bytes = static_cast<std::size_t>(impl.length) * rb;
+  hip::PinnedCopier copier;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const void* k = blocked ? static_cast<const void*>(impl.buffers.kv_bk[il]) : static_cast<const void*>(impl.buffers.kv_k[il]);
     const void* v = blocked ? static_cast<const void*>(impl.buffers.kv_bv[il]) : static_cast<const void*>(impl.buffers.kv_v[il]);
-    if (hipMemcpy(out, k, bytes, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "llama snapshot K copy failed");
+    if (copier.ToHost(out, k, bytes) != hipSuccess)
+      return SnapFail(error_msg, "llama snapshot K copy failed");
     out += bytes;
-    if (hipMemcpy(out, v, bytes, hipMemcpyDeviceToHost) != hipSuccess) return SnapFail(error_msg, "llama snapshot V copy failed");
+    if (copier.ToHost(out, v, bytes) != hipSuccess)
+      return SnapFail(error_msg, "llama snapshot V copy failed");
     out += bytes;
   }
   return true;
@@ -1041,12 +1045,15 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   in += logits.size() * sizeof(float);
   // Invalidate first: a failed copy must not leave a session that looks valid at its old length.
   impl.length = 0;
+  hip::PinnedCopier copier;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     void* k = blocked ? static_cast<void*>(impl.buffers.kv_bk[il]) : static_cast<void*>(impl.buffers.kv_k[il]);
     void* v = blocked ? static_cast<void*>(impl.buffers.kv_bv[il]) : static_cast<void*>(impl.buffers.kv_v[il]);
-    if (hipMemcpy(k, in, bytes, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "llama restore K copy failed");
+    if (copier.ToDevice(k, in, bytes) != hipSuccess)
+      return SnapFail(error_msg, "llama restore K copy failed");
     in += bytes;
-    if (hipMemcpy(v, in, bytes, hipMemcpyHostToDevice) != hipSuccess) return SnapFail(error_msg, "llama restore V copy failed");
+    if (copier.ToDevice(v, in, bytes) != hipSuccess)
+      return SnapFail(error_msg, "llama restore V copy failed");
     in += bytes;
   }
   impl.host_logits = std::move(logits);

@@ -422,6 +422,9 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(
     }
   }
   enc->resident_bytes_ = resident;
+  // Unmap the file: the uploads registered its pages with the GPU, and the
+  // kernel suspends every GPU queue whenever it reclaims such a page.
+  impl.reader.reset();
   return enc;
 }
 

@@ -655,6 +655,9 @@ std::unique_ptr<Encoder> Encoder::Load(const std::string& path, std::string* err
   enc->identity_ = "glimmer-vision-v1/" +
                    std::filesystem::path(path).filename().string() + "/" +
                    std::to_string(std::filesystem::file_size(path));
+  // Unmap the file: the uploads registered its pages with the GPU, and the
+  // kernel suspends every GPU queue whenever it reclaims such a page.
+  im.reader.reset();
   return enc;
 }
 
