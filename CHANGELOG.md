@@ -3,6 +3,24 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.7.0 (2026-12-26) - Drafts on by default; no more GPU stalls under memory pressure
+
+Minor release since v1.6.2. Figures are Strix Halo.
+
+### New features
+
+- A model loads with its matching draft when the draft file is present. Choose
+  "off" to load without one.
+- The model configuration dialog has a Speculative Draft setting with the
+  matching draft file selected.
+- The model catalog finds the drafts of Mistral 5 Nano, Swift, Inkling 2 Mini,
+  Qwen3.8 27B, Qwen3.8 Flash-Next and DeepSeek V4 Flash.
+
+### Bug fixes
+
+- Requests no longer hang while the system reclaims memory. GPU stall time of
+  Mistral 5 Nano with 14 conversations of 21.7k tokens: 7.4 s to 0.3 s.
+- LFM3: a restored conversation reads the right cached keys and values.
 ## v1.6.2 (2026-12-26) - Faster Gemma 4 with concurrent requests
 
 Patch release since v1.6.1. Figures are Strix Halo.
