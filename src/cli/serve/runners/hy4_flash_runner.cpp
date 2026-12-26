@@ -423,6 +423,30 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
     st.set_position(st.position() + 1);
   }
 
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    if (!model_->HasDrafter() || max_tokens == 0) {
+      auto sel = SelectNext(state, sampler);
+      TextDecodeStep step;
+      step.execution_plan = {.kind = TextExecutionPlanKind::kSerial,
+                             .physical_width = 1u};
+      if (sel.stop) {
+        step.stop = true;
+      } else {
+        step.selections.push_back(std::move(sel));
+      }
+      return step;
+    }
+    const TextRunnerDecode req{
+        .state = state,
+        .max_tokens = max_tokens,
+        .sampler = sampler,
+    };
+    auto steps = batched_decode_.DecodeBatch({&req, 1});
+    return std::move(steps.front());
+  }
+
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireHy4State(state).position();

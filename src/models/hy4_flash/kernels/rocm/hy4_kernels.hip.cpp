@@ -4191,11 +4191,142 @@ int hy4_kpool_pool_rope(const float* rows, uint32_t ring, const int32_t* groups,
   return Status();
 }
 
+
+#if defined(__HIP_PLATFORM_AMD__)
+#define HY4_HAS_IDX_WMMA 1
+// WMMA IndexerScore for gfx11 (RDNA3 / RDNA3.5):
+// Each block handles kTok=8 consecutive tokens and kG=64 pooled keys (4 tiles of 16).
+// Each wave32 owns 1 token x 16 pooled keys x all 16 heads:
+//   A = Q[t, 0..15, k..k+15], B = K[g0..g0+15, k..k+15]
+//   C = wmma_f32_16x16x16_f16_w32(A, B, C) -> lane (row, half) holds:
+//       dot(Q[t, h = 2*i + half], K[g = row]) for i = 0..7.
+// Wait: one __shfl_xor(sum, 16) combines all 16 heads per pool with zero LDS reduce!
+__global__ void __launch_bounds__(256)
+    IndexerScoreWmma(const float* __restrict__ q,
+                     const float* __restrict__ w,
+                     const float* __restrict__ pooled,
+                     const int32_t* __restrict__ n_pool,
+                     uint32_t n_pool_max,
+                     float* __restrict__ score,
+                     uint32_t n, uint32_t heads) {
+  constexpr uint32_t kTok = 8u;
+  constexpr uint32_t kTileG = 16u;
+  constexpr uint32_t kTilesPerBlock = 4u;  // 64 pools / block
+  constexpr uint32_t kD = 128u;
+  constexpr uint32_t kKSteps = kD / 16u;   // 8
+
+  typedef _Float16 half16_t __attribute__((ext_vector_type(16)));
+  typedef float float8_t __attribute__((ext_vector_type(8)));
+
+  // Shared K tile: 16 pools x 128 FP16 = 4 KiB
+  __shared__ __align__(16) _Float16 ks[kTileG * kD];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = tid / 32u;   // 0..7 -> token offset within block
+  const uint32_t lane = tid % 32u;
+  const uint32_t row = lane % 16u;   // 0..15 -> head (for A) and pool (for B/C)
+  const uint32_t half = lane / 16u;  // 0..1
+
+  const uint32_t t0 = blockIdx.y * kTok;
+  const uint32_t t = t0 + wave;
+  const bool t_valid = (t < n);
+  const int32_t np = t_valid ? n_pool[t] : 0;
+
+  // Load this wave's Q[t, row, 0..127] into registers as 8 x half16_t
+  half16_t qa[kKSteps];
+  float wh[8];
+  if (t_valid) {
+    const float* qr = q + ((uint64_t)t * heads + row) * kD;
+#pragma unroll
+    for (uint32_t ks_i = 0; ks_i < kKSteps; ++ks_i) {
+      half16_t v;
+#pragma unroll
+      for (uint32_t j = 0; j < 16u; ++j)
+        v[j] = (_Float16)qr[ks_i * 16u + j];
+      qa[ks_i] = v;
+    }
+    const float* wr = w + (uint64_t)t * heads;
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i)
+      wh[i] = wr[2u * i + half];
+  } else {
+#pragma unroll
+    for (uint32_t ks_i = 0; ks_i < kKSteps; ++ks_i) qa[ks_i] = half16_t{};
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) wh[i] = 0.0f;
+  }
+
+  const uint32_t g_base = blockIdx.x * (kTileG * kTilesPerBlock);
+#pragma unroll 1
+  for (uint32_t gt = 0; gt < kTilesPerBlock; ++gt) {
+    const uint32_t g0 = g_base + gt * kTileG;
+    if (g0 >= n_pool_max) break;
+
+    // Cooperatively load K[g0..g0+15, 0..127] -> FP16 in LDS (256 threads x 8 elems = 2048 elems)
+    for (uint32_t idx = tid * 4u; idx < kTileG * kD; idx += 256u * 4u) {
+      const uint32_t gl = idx / kD;
+      const uint32_t col = idx % kD;
+      const uint32_t gg = g0 + gl;
+      if (gg < n_pool_max) {
+        const float4 f = *reinterpret_cast<const float4*>(pooled + (uint64_t)gg * kD + col);
+        ks[idx + 0] = (_Float16)f.x;
+        ks[idx + 1] = (_Float16)f.y;
+        ks[idx + 2] = (_Float16)f.z;
+        ks[idx + 3] = (_Float16)f.w;
+      } else {
+        ks[idx + 0] = (_Float16)0;
+        ks[idx + 1] = (_Float16)0;
+        ks[idx + 2] = (_Float16)0;
+        ks[idx + 3] = (_Float16)0;
+      }
+    }
+    __syncthreads();
+
+    if (t_valid) {
+      const uint32_t gg = g0 + row;
+      if (gg < n_pool_max) {
+        if ((int32_t)gg < np) {
+          float8_t acc = {};
+#pragma unroll
+          for (uint32_t ks_i = 0; ks_i < kKSteps; ++ks_i) {
+            const half16_t kb = *reinterpret_cast<const half16_t*>(ks + row * kD + ks_i * 16u);
+#if defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[ks_i], kb, acc);
+#else
+            (void)kb;
+#endif
+          }
+          float sum = 0.0f;
+#pragma unroll
+          for (uint32_t i = 0; i < 8u; ++i)
+            sum += fmaxf(acc[i], 0.0f) * wh[i];
+          sum += __shfl_xor(sum, 16);
+          if (half == 0u)
+            score[(uint64_t)t * n_pool_max + gg] = sum;
+        } else if (half == 0u) {
+          score[(uint64_t)t * n_pool_max + gg] = -INFINITY;
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+#endif
+
 int hy4_indexer_score(const float* q, const float* w, const float* pooled, const int32_t* n_pool,
                       uint32_t n_pool_max, float* score, uint32_t n, uint32_t heads, uint32_t dim,
                       hipStream_t stream) {
   if (n == 0 || n_pool_max == 0) return 0;
   if (dim == kIdxDim && heads <= kIdxMaxHeads) {
+#if defined(HY4_HAS_IDX_WMMA)
+    if (heads == kIdxMaxHeads && n >= 8 && n_pool_max >= 16) {
+      const uint32_t gx = (n_pool_max + 63u) / 64u;
+      const uint32_t gy = (n + 7u) / 8u;
+      IndexerScoreWmma<<<dim3(gx, gy), 256, 0, stream>>>(
+          q, w, pooled, n_pool, n_pool_max, score, n, heads);
+      return Status();
+    }
+#endif
     // Four tokens per block share their group rows' loads; with few blocks
     // of groups (short contexts, verify passes) a token per block spreads
     // the work.
