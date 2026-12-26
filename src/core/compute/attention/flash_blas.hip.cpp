@@ -21,7 +21,7 @@ namespace {
 
 // Wave32-native lane xor (same DPP transport as blocked_splitk).
 __device__ __forceinline__ float XorLaneF(float v, int offset) {
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   const int vi = __builtin_bit_cast(int, v);
   int r = vi;
   switch (offset) {

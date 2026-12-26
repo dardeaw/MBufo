@@ -93,10 +93,16 @@ __global__ void RmsNormGammaKernel(const float* x, const float* w, Out* out,
     const std::uint32_t i = threadIdx.x + j * 256U;
     if (i >= hidden / 4U)
       continue;
-    const float4 g = reinterpret_cast<const float4*>(w)[i];
-    StoreQuad(out + base, i,
-              make_float4(v[j].x * inv * g.x, v[j].y * inv * g.y,
-                          v[j].z * inv * g.z, v[j].w * inv * g.w));
+    if (w != nullptr) {
+      const float4 g = reinterpret_cast<const float4*>(w)[i];
+      StoreQuad(out + base, i,
+                make_float4(v[j].x * inv * g.x, v[j].y * inv * g.y,
+                            v[j].z * inv * g.z, v[j].w * inv * g.w));
+    } else {
+      StoreQuad(out + base, i,
+                make_float4(v[j].x * inv, v[j].y * inv, v[j].z * inv,
+                            v[j].w * inv));
+    }
   }
 }
 
@@ -2283,10 +2289,14 @@ void RmsNormGamma(const float* x, const float* weight, __half* out,
 void RmsNormNoGamma(const float* x, float* out, std::uint32_t n_tokens,
                     std::uint32_t hidden, float eps, hipStream_t stream) {
   if (n_tokens == 0 || x == nullptr || out == nullptr) return;
-  if (hidden != kHeadRow)
+  if (hidden == kHeadRow) {
+    hipLaunchKernelGGL(RmsNormRowsKernel, dim3((n_tokens + 7U) / 8U), dim3(256),
+                       0, stream, x, out, n_tokens, eps);
     return;
-  hipLaunchKernelGGL(RmsNormRowsKernel, dim3((n_tokens + 7U) / 8U), dim3(256),
-                     0, stream, x, out, n_tokens, eps);
+  }
+  if (hidden % 4U != 0U || hidden > kMaxRowHidden) return;
+  hipLaunchKernelGGL((RmsNormGammaKernel<float>), dim3(n_tokens), dim3(256), 0,
+                     stream, x, nullptr, out, hidden, eps);
 }
 
 void AddResidual(float* a, const float* b, std::size_t count,

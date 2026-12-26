@@ -19,10 +19,16 @@ namespace mbufo::models::inkling {
 /// candidate selector). Both propose up to 7 tokens after an anchor; the
 /// target verifies every proposal exactly, so drafter arithmetic is not part
 /// of the numerical contract. The class name is historic: `DsparkModel`
-/// serves both kinds, discriminated by `kind()`.
+/// serves all kinds, discriminated by `kind()`.
+/// Neutrino-2's eagle3 head (`Kind::kEagle3`, declared by
+/// `neutrino2.draft_kind=eagle3_v2_nf4_g128_v2`) shares the 3-layer ctx
+/// shape but mixes per-channel and recurs through `rec_norm` over a
+/// restricted vocabulary; its taps are the loop-pass outputs + final
+/// norm, not the DSpark taps, so it must never be served by the DSpark
+/// forward paths (they fail loudly for this kind until wired).
 class DsparkModel {
 public:
-  enum class Kind { kDspark, kDflash2 };
+  enum class Kind { kDspark, kDflash2, kEagle3 };
   static constexpr std::uint32_t kNumLayers = 3;  // DSpark layers (DFlash2: 5)
   static constexpr std::uint32_t kBlockSize = 8;
   static constexpr std::uint32_t kMaxDraft = kBlockSize - 1;  // 7

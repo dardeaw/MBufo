@@ -40,6 +40,112 @@ __global__ void Mix4CtxKernel(const float* __restrict__ h0,
   }
 }
 
+// Eagle3 fused step input: dst[i] = normed_embd[i] + step_bias[i] + rec[i].
+__global__ void EagleStepAddKernel(const float* __restrict__ normed_embd,
+                                   const float* __restrict__ step_bias,
+                                   const float* __restrict__ rec,
+                                   float* __restrict__ dst, std::size_t total) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < total) {
+    dst[i] = normed_embd[i] + step_bias[i] + rec[i];
+  }
+}
+
+// Eagle3 fused 4-tap RMSNorm + per-channel mix + ctx_norm in one pass.
+// Replaces 4x RmsNormNoGamma (which silently skipped hidden != 128) +
+// 4x EagleMixAccKernel + RmsNormGamma, avoiding intermediate global traffic.
+__global__ void EagleFuseMixNormKernel(
+    const float* __restrict__ h0, const float* __restrict__ h1,
+    const float* __restrict__ h2, const float* __restrict__ h3,
+    const float* __restrict__ ctx_mix, const float* __restrict__ ctx_norm,
+    float* __restrict__ out, std::uint32_t H, float eps) {
+  const std::uint32_t tok = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;  // 0..255
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t warp = tid >> 5;
+  const std::uint32_t nq = H >> 2;
+  const std::size_t row_off = static_cast<std::size_t>(tok) * H;
+  const float4* t0 = reinterpret_cast<const float4*>(h0 + row_off);
+  const float4* t1 = reinterpret_cast<const float4*>(h1 + row_off);
+  const float4* t2 = reinterpret_cast<const float4*>(h2 + row_off);
+  const float4* t3 = reinterpret_cast<const float4*>(h3 + row_off);
+  const float4* m0 = reinterpret_cast<const float4*>(ctx_mix);
+  const float4* m1 = reinterpret_cast<const float4*>(ctx_mix + H);
+  const float4* m2 = reinterpret_cast<const float4*>(ctx_mix + 2U * H);
+  const float4* m3 = reinterpret_cast<const float4*>(ctx_mix + 3U * H);
+  const float4* gn = reinterpret_cast<const float4*>(ctx_norm);
+  float4* dst = reinterpret_cast<float4*>(out + row_off);
+
+  float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;
+  for (std::uint32_t i = tid; i < nq; i += 256U) {
+    const float4 v0 = t0[i], v1 = t1[i], v2 = t2[i], v3 = t3[i];
+    s0 += v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w;
+    s1 += v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+    s2 += v2.x * v2.x + v2.y * v2.y + v2.z * v2.z + v2.w * v2.w;
+    s3 += v3.x * v3.x + v3.y * v3.y + v3.z * v3.z + v3.w * v3.w;
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    s0 += __shfl_xor(s0, off);
+    s1 += __shfl_xor(s1, off);
+    s2 += __shfl_xor(s2, off);
+    s3 += __shfl_xor(s3, off);
+  }
+  __shared__ float sm[4][8];
+  if (lane == 0U) {
+    sm[0][warp] = s0;
+    sm[1][warp] = s1;
+    sm[2][warp] = s2;
+    sm[3][warp] = s3;
+  }
+  __syncthreads();
+  __shared__ float inv_tap[4];
+  if (tid < 4U) {
+    float tot = 0.0F;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += sm[tid][w];
+    inv_tap[tid] = rsqrtf(tot / static_cast<float>(H) + eps);
+  }
+  __syncthreads();
+  const float r0 = inv_tap[0], r1 = inv_tap[1], r2 = inv_tap[2], r3 = inv_tap[3];
+
+  constexpr std::uint32_t kMaxQuads = 4U;  // H <= 4096 (Neutrino-2 H=2304 -> 3)
+  float4 acc[kMaxQuads];
+  float smix = 0.0F;
+#pragma unroll
+  for (std::uint32_t j = 0; j < kMaxQuads; ++j) {
+    const std::uint32_t i = tid + j * 256U;
+    if (i < nq) {
+      const float4 v0 = t0[i], v1 = t1[i], v2 = t2[i], v3 = t3[i];
+      const float4 c0 = m0[i], c1 = m1[i], c2 = m2[i], c3 = m3[i];
+      float4 a;
+      a.x = v0.x * r0 * c0.x + v1.x * r1 * c1.x + v2.x * r2 * c2.x + v3.x * r3 * c3.x;
+      a.y = v0.y * r0 * c0.y + v1.y * r1 * c1.y + v2.y * r2 * c2.y + v3.y * r3 * c3.y;
+      a.z = v0.z * r0 * c0.z + v1.z * r1 * c1.z + v2.z * r2 * c2.z + v3.z * r3 * c3.z;
+      a.w = v0.w * r0 * c0.w + v1.w * r1 * c1.w + v2.w * r2 * c2.w + v3.w * r3 * c3.w;
+      acc[j] = a;
+      smix += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) smix += __shfl_xor(smix, off);
+  if (lane == 0U) sm[0][warp] = smix;
+  __syncthreads();
+  float tot_mix = 0.0F;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) tot_mix += sm[0][w];
+  const float inv_mix = rsqrtf(tot_mix / static_cast<float>(H) + eps);
+#pragma unroll
+  for (std::uint32_t j = 0; j < kMaxQuads; ++j) {
+    const std::uint32_t i = tid + j * 256U;
+    if (i < nq) {
+      const float4 g = gn[i];
+      const float4 a = acc[j];
+      dst[i] = make_float4(a.x * inv_mix * g.x, a.y * inv_mix * g.y,
+                           a.z * inv_mix * g.z, a.w * inv_mix * g.w);
+    }
+  }
+}
+
 __global__ void HeadRmsNormRopeF16StoreKernel(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ q_norm,
@@ -50,8 +156,10 @@ __global__ void HeadRmsNormRopeF16StoreKernel(
   // grid = (n_tokens, q_heads + kv_heads), block = 64 (pairs of half_dim=64)
   const std::uint32_t tok = blockIdx.x;
   const std::uint32_t blk_h = blockIdx.y;
-  const std::uint32_t tid = threadIdx.x;  // 0..63 -> indices tid and tid + 64
+  const std::uint32_t tid = threadIdx.x;  // 0..63
   const std::uint32_t pos = start_pos + tok;
+  const std::uint32_t i0 = tid;
+  const std::uint32_t i1 = tid + (head_dim >> 1);
 
   if (blk_h < q_heads) {
     const std::uint32_t h = blk_h;
@@ -59,8 +167,6 @@ __global__ void HeadRmsNormRopeF16StoreKernel(
         q + (static_cast<std::size_t>(tok) * q_heads + h) * head_dim;
     float* dst =
         q_out + (static_cast<std::size_t>(tok) * q_heads + h) * head_dim;
-    const std::uint32_t i0 = tid;
-    const std::uint32_t i1 = tid + (head_dim >> 1);
     const float x0 = src[i0];
     const float x1 = src[i1];
     float ss = x0 * x0 + x1 * x1;
@@ -89,8 +195,6 @@ __global__ void HeadRmsNormRopeF16StoreKernel(
         v + (static_cast<std::size_t>(tok) * kv_heads + h) * head_dim;
     const std::size_t kv_off =
         (static_cast<std::size_t>(tok) * kv_heads + h) * head_dim;
-    const std::uint32_t i0 = tid;
-    const std::uint32_t i1 = tid + (head_dim >> 1);
     const float x0 = ksrc[i0];
     const float x1 = ksrc[i1];
     float ss = x0 * x0 + x1 * x1;
@@ -134,7 +238,7 @@ __global__ void StoreCtxKvF16Kernel(
   const std::size_t kv_off =
       (static_cast<std::size_t>(pos) * kv_heads + h) * head_dim;
 
-  // K norm + RoPE (interleaved)
+  // K norm + NeoX RoPE
   const std::uint32_t i0 = tid;
   const std::uint32_t i1 = tid + (head_dim >> 1);
   const float k0 = ksrc[i0];
@@ -625,6 +729,17 @@ struct DsparkModel::Impl {
   const std::uint16_t* markov_w1{nullptr};
   const std::uint16_t* markov_w2{nullptr};
   const float* markov_w2_b{nullptr};
+  // Eagle3 only (kind == kEagle3, Neutrino-2 draft): recurrent state norm,
+  // restricted-vocab embedding/output tables, and the d2t token map.
+  // ctx_mix tensors are per-channel [hidden, 4] (vs DSpark scalars) and
+  // live in the shared Layer slots above when kind == kEagle3.
+  const float* eagle_rec_norm{nullptr};
+  const float* eagle_step_bias{nullptr};
+  Layer::Mat eagle_draft_embd{};
+  Layer::Mat eagle_output{};
+  const std::int32_t* eagle_d2t{nullptr};
+  std::vector<std::int32_t> eagle_d2t_host;
+  std::uint32_t eagle_vocab_draft{0};
   std::array<Layer, kNumLayers> layers;
   // DFlash2 only (kind == kDflash2): 5 layers, fc mix of the concatenated
   // features, and the candidate selector's codebooks.
@@ -876,6 +991,71 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
     }
     return m;
   }
+  // Neutrino-2 eagle3 draft (declared by neutrino2.draft_kind): shares
+  // the 3-layer ctx shape with DSpark (same tensor names for the layer
+  // stack), but ctx_mix is per-channel [hidden, 4] and the step state
+  // recurs through rec_norm over the restricted d2t vocabulary. Bind
+  // everything now; CaptureContext/DraftBlock fail loudly for this kind
+  // until the eagle taps (loop-pass outputs + final norm) are wired.
+  if (im.reader->GetMetadataString("neutrino2.draft_kind").value_or("") ==
+      "eagle3_v2_nf4_g128_v2") {
+    m->kind_ = DsparkModel::Kind::kEagle3;
+    if (!up_f32("token_embd_norm.weight", &im.token_embd_norm) ||
+        !up_f32("token_embd_norm.bias", &im.eagle_step_bias) ||
+        !up_f32("output_norm.weight", &im.output_norm) ||
+        !up_f32("markov_ctx_mix.weight", &im.markov_ctx_mix) ||
+        !up_f32("markov_ctx_norm.weight", &im.markov_ctx_norm) ||
+        !up_f32("rec_norm.weight", &im.eagle_rec_norm) ||
+        !up_mat("draft_embd.weight", &im.eagle_draft_embd) ||
+        !up_mat("output.weight", &im.eagle_output)) {
+      return nullptr;
+    }
+    const auto* d2t = im.reader->FindTensor("d2t");
+    if (d2t == nullptr) {
+      if (error_msg != nullptr)
+        *error_msg = "eagle3: missing tensor d2t";
+      return nullptr;
+    }
+    im.eagle_vocab_draft =
+        static_cast<std::uint32_t>(d2t->ElementCount());
+    im.eagle_d2t_host.assign(
+        static_cast<const std::int32_t*>(d2t->data),
+        static_cast<const std::int32_t*>(d2t->data) + im.eagle_vocab_draft);
+    if (!alloc_upload("d2t", d2t->data,
+                      static_cast<std::size_t>(im.eagle_vocab_draft) *
+                          sizeof(std::int32_t),
+                      reinterpret_cast<const void**>(&im.eagle_d2t))) {
+      return nullptr;
+    }
+    for (std::uint32_t i = 0; i < kNumLayers; ++i) {
+      const std::string p = "blk." + std::to_string(i) + ".";
+      auto& l = im.layers[i];
+      l.sliding = (i != 1U);  // [True, False, True] windows 1024/8192/1024
+      if (!up_f32(p + "ctx_mix.weight", &l.ctx_mix) ||
+          !up_f32(p + "ctx_norm.weight", &l.ctx_norm) ||
+          !up_f32(p + "attn_norm.weight", &l.attn_norm) ||
+          !up_f32(p + "ffn_norm.weight", &l.ffn_norm) ||
+          !up_f32(p + "attn_q_norm.weight", &l.attn_q_norm) ||
+          !up_f32(p + "attn_k_norm.weight", &l.attn_k_norm) ||
+          !up_f32(p + "attn_k_ctx_norm.weight", &l.attn_k_ctx_norm) ||
+          !up_mat(p + "attn_q.weight", &l.attn_q) ||
+          !up_mat(p + "attn_k.weight", &l.attn_k) ||
+          !up_mat(p + "attn_v.weight", &l.attn_v) ||
+          !up_mat(p + "attn_k_ctx.weight", &l.attn_k_ctx) ||
+          !up_mat(p + "attn_v_ctx.weight", &l.attn_v_ctx) ||
+          !up_mat(p + "attn_output.weight", &l.attn_output) ||
+          !up_mat(p + "ffn_gate.weight", &l.ffn_gate) ||
+          !up_mat(p + "ffn_up.weight", &l.ffn_up) ||
+          !up_mat(p + "ffn_down.weight", &l.ffn_down)) {
+        return nullptr;
+      }
+      if (im.reader->FindTensor(p + "attn_v_ctx_norm.weight") != nullptr &&
+          !up_f32(p + "attn_v_ctx_norm.weight", &l.attn_v_ctx_norm)) {
+        return nullptr;
+      }
+    }
+    return m;
+  }
   if (!up_f32("mask_embd.weight", &im.mask_embd) ||
       !up_f32("token_embd_norm.weight", &im.token_embd_norm) ||
       !up_f32("output_norm.weight", &im.output_norm)) {
@@ -994,6 +1174,17 @@ struct DsparkSession::Impl {
   float* d_mk_z{nullptr};
   float* d_mk_proj{nullptr};
   float* d_mk_out{nullptr};
+  // Eagle3 only: per-tap normed staging ([512, hidden]), per-layer self KV
+  // caches (3 layers x [8, kv_dim]), recurrent state scratch ([hidden]),
+  // and a compact 8-row markov state slab (73 KB vs max_context * H) indexed
+  // by [eagle_mk_base .. eagle_mk_base + eagle_mk_count).
+  float* eagle_tmp{nullptr};
+  float* eagle_first{nullptr};
+  float* eagle_mk_slab{nullptr};
+  std::uint32_t eagle_mk_base{0};
+  std::uint32_t eagle_mk_count{0};
+  std::array<__half*, DsparkModel::kNumLayers> eagle_k_self{};
+  std::array<__half*, DsparkModel::kNumLayers> eagle_v_self{};
 
   void* snap_stage{nullptr};
   std::size_t snap_stage_bytes{0};
@@ -1078,10 +1269,15 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(const DsparkModel& model,
     im.h_pred.resize(8ULL * 64ULL * 256ULL);
     im.h_panc.resize(256ULL);
   }
+  // Eagle3 processes context in 512-token chunks so d_ctx_buf only needs 512
+  // rows (4.7 MiB instead of 1.2 GiB at 131k ctx).
+  const std::size_t ctx_buf_rows =
+      (model.kind() == DsparkModel::Kind::kEagle3)
+          ? std::min<std::size_t>(max_context, 512ULL)
+          : static_cast<std::size_t>(max_context);
   if (!alloc(&im.k_self, 8ULL * kv_dim * sizeof(__half), "k_self") ||
       !alloc(&im.v_self, 8ULL * kv_dim * sizeof(__half), "v_self") ||
-      !alloc(&im.d_ctx_buf,
-             static_cast<std::size_t>(max_context) * mi.hidden * sizeof(float),
+      !alloc(&im.d_ctx_buf, ctx_buf_rows * mi.hidden * sizeof(float),
              "ctx_buf") ||
       !alloc(&im.d_x, 8ULL * mi.hidden * sizeof(float), "x") ||
       !alloc(&im.d_xn, 8ULL * mi.hidden * sizeof(float), "xn") ||
@@ -1123,6 +1319,23 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(const DsparkModel& model,
                "mk_proj") ||
         !alloc(&im.d_mk_out, mi.markov_rank * sizeof(float), "mk_out")) {
       return nullptr;
+    }
+  }
+  if (model.kind() == DsparkModel::Kind::kEagle3) {
+    if (!alloc(&im.eagle_tmp,
+               512ULL * mi.hidden * sizeof(float), "eagle_tmp") ||
+        !alloc(&im.eagle_first, mi.hidden * sizeof(float), "eagle_first") ||
+        !alloc(&im.eagle_mk_slab, 8ULL * mi.hidden * sizeof(float),
+               "eagle_mk_slab")) {
+      return nullptr;
+    }
+    for (std::uint32_t b = 0; b < DsparkModel::kNumLayers; ++b) {
+      if (!alloc(&im.eagle_k_self[b], 8ULL * kv_dim * sizeof(__half),
+                 "eagle_k_self") ||
+          !alloc(&im.eagle_v_self[b], 8ULL * kv_dim * sizeof(__half),
+                 "eagle_v_self")) {
+        return nullptr;
+      }
     }
   }
   return s;
@@ -1194,6 +1407,67 @@ bool DsparkSession::CaptureContext(
   if (n_tokens == 0)
     return true;
   auto& im = *impl_;
+  if (im.model->kind() == DsparkModel::Kind::kEagle3) {
+    // Eagle taps: target_h = [pass1-out, pass2-out, pass3-out, final-norm]
+    // per token (engine captures these; DSpark taps never reach here).
+    // Per layer: RMS-norm each tap (no gamma), mix per-channel with
+    // ctx_mix [4, hidden], RMS-norm with ctx_norm, project K/V ctx and
+    // store F16 with RoPE — same store path as DSpark.
+    const auto& mi = im.model->impl();
+    const std::uint32_t H = mi.hidden;
+    const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
+    const std::size_t wdq_bytes =
+        static_cast<std::size_t>(mi.ff) * mi.hidden * 2ULL;
+    if (im.eagle_tmp == nullptr || im.eagle_first == nullptr) {
+      if (error_msg != nullptr)
+        *error_msg = "eagle3: session scratch not allocated";
+      return false;
+    }
+    for (std::uint32_t off = 0; off < n_tokens; off += 512U) {
+      const std::uint32_t cnt = std::min(512U, n_tokens - off);
+      const std::size_t tok_off = static_cast<std::size_t>(off) * H;
+      for (std::uint32_t b = 0; b < DsparkModel::kNumLayers; ++b) {
+        const auto& l = mi.layers[b];
+        hipLaunchKernelGGL(
+            EagleFuseMixNormKernel, dim3(cnt), dim3(256), 0, im.stream,
+            target_h[0] + tok_off, target_h[1] + tok_off,
+            target_h[2] + tok_off, target_h[3] + tok_off,
+            l.ctx_mix, l.ctx_norm, im.d_ctx_buf, H, mi.rms_eps);
+        DsparkGemm(l.attn_k_ctx, im.d_ctx_buf, im.d_x16_ctx, im.d_wdq,
+                   wdq_bytes, im.d_preq, 256ULL * 1024ULL, im.d_k_ctx_tmp, cnt,
+                   kv_dim, H, im.stream);
+        DsparkGemm(l.attn_v_ctx, im.d_ctx_buf, im.d_x16_ctx, im.d_wdq,
+                   wdq_bytes, im.d_preq, 256ULL * 1024ULL, im.d_v_ctx_tmp, cnt,
+                   kv_dim, H, im.stream);
+        hipLaunchKernelGGL(StoreCtxKvF16Kernel, dim3(cnt, mi.kv_heads),
+                           dim3(mi.head_dim >> 1), 0, im.stream,
+                           im.d_k_ctx_tmp, im.d_v_ctx_tmp,
+                           l.attn_k_ctx_norm, l.attn_v_ctx_norm,
+                           im.k_ctx_cache[b], im.v_ctx_cache[b],
+                           start_pos + off, mi.kv_heads, mi.head_dim,
+                           mi.rms_eps, mi.rope_theta);
+      }
+    }
+    // Store first-step markov states for the tail <=8 tokens in the compact
+    // 73 KB slab so partial rejections read exact (anchor_pos - 1) without a
+    // max_context * H allocation.
+    const std::uint32_t keep = std::min<std::uint32_t>(n_tokens, 8U);
+    const std::uint32_t keep_off = n_tokens - keep;
+    const std::size_t keep_tok_off = static_cast<std::size_t>(keep_off) * H;
+    hipLaunchKernelGGL(
+        EagleFuseMixNormKernel, dim3(keep), dim3(256), 0, im.stream,
+        target_h[0] + keep_tok_off, target_h[1] + keep_tok_off,
+        target_h[2] + keep_tok_off, target_h[3] + keep_tok_off,
+        mi.markov_ctx_mix, mi.markov_ctx_norm, im.eagle_mk_slab, H,
+        mi.rms_eps);
+    im.eagle_mk_base = start_pos + keep_off;
+    im.eagle_mk_count = keep;
+    if (start_pos > im.ctx_valid || start_pos < im.ctx_first) {
+      im.ctx_first = start_pos;
+    }
+    im.ctx_valid = start_pos + n_tokens;
+    return true;
+  }
   if (im.model->kind() == DsparkModel::Kind::kDflash2) {
     const auto& mi = im.model->impl();
     const std::uint32_t H = mi.hidden;
@@ -1322,6 +1596,167 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
                                std::string* error_msg,
                                const TensorRef* target_token_embd_norm) {
   auto& im0 = *impl_;
+  if (im0.model->kind() == DsparkModel::Kind::kEagle3) {
+    // Recurrent eagle3 step (guarded by the declared draft_kind):
+    // step input = norm(target/draft embd) + step_bias + rec state
+    // (first step: the markov mix captured in CaptureContext; later
+    // steps: RMSNorm(prev hidden, rec_norm)). Each step runs the 3
+    // layers on one token, attending over the captured ctx cache plus
+    // self K/V written so far, and argmaxes over the restricted d2t
+    // vocabulary. Mirrors the reference graph; see DRAFT_CONSUMER.md.
+    const auto& mi = im0.model->impl();
+    const std::uint32_t H = mi.hidden;
+    const std::uint32_t q_dim = mi.q_heads * mi.head_dim;
+    const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
+    const std::size_t wdq_bytes =
+        static_cast<std::size_t>(mi.ff) * mi.hidden * 2ULL;
+    if (n_draft == 0 || n_draft > DsparkModel::kMaxDraft) {
+      if (error_msg != nullptr)
+        *error_msg = "eagle3: invalid n_draft";
+      return false;
+    }
+    if (im0.eagle_tmp == nullptr || im0.eagle_first == nullptr ||
+        mi.eagle_d2t == nullptr || mi.eagle_vocab_draft == 0) {
+      if (error_msg != nullptr)
+        *error_msg = "eagle3: session/model state incomplete";
+      return false;
+    }
+    const float attn_scale = 1.0F / std::sqrt(static_cast<float>(mi.head_dim));
+    auto* arg_scratch =
+        static_cast<core::compute::gemm::ArgmaxCandidate*>(im0.d_arg_scratch);
+    // Step 0 embedding: target token embedding of the anchor token.
+    if (!CheckHip(hipMemcpyAsync(im0.d_tok, &anchor_token,
+                                  sizeof(std::int32_t),
+                                  hipMemcpyHostToDevice, im0.stream),
+                  error_msg, "eagle3 copy anchor")) {
+      return false;
+    }
+    const void* emb_dev = target_token_embd.device != nullptr
+                              ? target_token_embd.device
+                              : target_token_embd.data;
+    if (!core::compute::gemm::EmbedGather(
+            emb_dev, static_cast<int>(target_token_embd.type), im0.d_tok,
+            im0.d_x, 1, H, im0.stream)) {
+      if (error_msg != nullptr)
+        *error_msg = "eagle3: EmbedGather failed";
+      return false;
+    }
+    for (std::uint32_t step = 0; step < n_draft; ++step) {
+      // inpL (in d_x) = RMSNorm(embd, token_embd_norm) + step_bias + rec.
+      // Step 0 reads the exact accepted anchor_pos-1 state from eagle_mk_slab.
+      const std::uint32_t want_pos = anchor_pos > 0 ? (anchor_pos - 1U) : 0U;
+      const std::uint32_t slab_idx =
+          (im0.eagle_mk_count > 0 && want_pos >= im0.eagle_mk_base &&
+           want_pos < im0.eagle_mk_base + im0.eagle_mk_count)
+              ? (want_pos - im0.eagle_mk_base)
+              : (im0.eagle_mk_count > 0 ? im0.eagle_mk_count - 1U : 0U);
+      const float* rec_ptr =
+          (step == 0 && im0.eagle_mk_slab != nullptr)
+              ? (im0.eagle_mk_slab + static_cast<std::size_t>(slab_idx) * H)
+              : im0.eagle_first;
+      kernels::RmsNormGamma(im0.d_x, mi.token_embd_norm, im0.d_xn, 1U, H,
+                            mi.rms_eps, im0.stream);
+      hipLaunchKernelGGL(EagleStepAddKernel, dim3((H + 255U) / 256U), dim3(256),
+                         0, im0.stream, im0.d_xn, mi.eagle_step_bias, rec_ptr,
+                         im0.d_x, static_cast<std::size_t>(H));
+      for (std::uint32_t b = 0; b < DsparkModel::kNumLayers; ++b) {
+        const auto& l = mi.layers[b];
+        kernels::RmsNormGamma(im0.d_x, l.attn_norm, im0.d_xn, 1U, H,
+                              mi.rms_eps, im0.stream);
+        DsparkGemm(l.attn_q, im0.d_xn, im0.d_x16, im0.d_wdq, wdq_bytes,
+                   im0.d_preq, 256ULL * 1024ULL, im0.d_q, 1U, q_dim, H,
+                   im0.stream);
+        DsparkGemm(l.attn_k, im0.d_xn, im0.d_x16, im0.d_wdq, wdq_bytes,
+                   im0.d_preq, 256ULL * 1024ULL, im0.d_k, 1U, kv_dim, H,
+                   im0.stream);
+        DsparkGemm(l.attn_v, im0.d_xn, im0.d_x16, im0.d_wdq, wdq_bytes,
+                   im0.d_preq, 256ULL * 1024ULL, im0.d_v, 1U, kv_dim, H,
+                   im0.stream);
+        // RoPE at absolute position; per-layer self KV row = step.
+        hipLaunchKernelGGL(
+            HeadRmsNormRopeF16StoreKernel,
+            dim3(1U, mi.q_heads + mi.kv_heads), dim3(mi.head_dim >> 1), 0,
+            im0.stream, im0.d_q, im0.d_k, im0.d_v, l.attn_q_norm, l.attn_k_norm,
+            im0.eagle_k_self[b] + static_cast<std::size_t>(step) * kv_dim,
+            im0.eagle_v_self[b] + static_cast<std::size_t>(step) * kv_dim,
+            im0.d_q, anchor_pos + step, mi.q_heads, mi.kv_heads, mi.head_dim,
+            mi.rms_eps, mi.rope_theta);
+        hipLaunchKernelGGL(DsparkBlockAttnKernel, dim3(1U, mi.q_heads),
+                           dim3(32), 0, im0.stream, im0.d_q,
+                           im0.k_ctx_cache[b], im0.v_ctx_cache[b],
+                           im0.eagle_k_self[b], im0.eagle_v_self[b], im0.d_attn,
+                           anchor_pos, step + 1U,
+                           l.sliding ? mi.window : 8192U, mi.q_heads,
+                           mi.kv_heads, attn_scale);
+        DsparkGemm(l.attn_output, im0.d_attn, im0.d_x16, im0.d_wdq, wdq_bytes,
+                   im0.d_preq, 256ULL * 1024ULL, im0.d_proj, 1U, H, q_dim,
+                   im0.stream);
+        hipLaunchKernelGGL(AddResidualKernel, dim3((H + 255U) / 256U),
+                           dim3(256), 0, im0.stream, im0.d_x, im0.d_proj,
+                           static_cast<std::size_t>(H));
+        kernels::RmsNormGamma(im0.d_x, l.ffn_norm, im0.d_xn, 1U, H,
+                              mi.rms_eps, im0.stream);
+        DsparkGemm(l.ffn_gate, im0.d_xn, im0.d_x16, im0.d_wdq, wdq_bytes,
+                   im0.d_preq, 256ULL * 1024ULL, im0.d_gate, 1U, mi.ff, H,
+                   im0.stream);
+        DsparkGemm(l.ffn_up, im0.d_xn, im0.d_x16, im0.d_wdq, wdq_bytes,
+                   im0.d_preq, 256ULL * 1024ULL, im0.d_up, 1U, mi.ff, H,
+                   im0.stream);
+        hipLaunchKernelGGL(SwiGluMulKernel, dim3((mi.ff + 255U) / 256U),
+                           dim3(256), 0, im0.stream, im0.d_gate, im0.d_up,
+                           im0.d_gate, static_cast<std::size_t>(mi.ff));
+        DsparkGemm(l.ffn_down, im0.d_gate, im0.d_x16, im0.d_wdq, wdq_bytes,
+                   im0.d_preq, 256ULL * 1024ULL, im0.d_proj, 1U, H, mi.ff,
+                   im0.stream);
+        hipLaunchKernelGGL(AddResidualKernel, dim3((H + 255U) / 256U),
+                           dim3(256), 0, im0.stream, im0.d_x, im0.d_proj,
+                           static_cast<std::size_t>(H));
+      }
+      // Recurrent state for the next step from the post-layer hidden.
+      kernels::RmsNormGamma(im0.d_x, mi.eagle_rec_norm, im0.eagle_first, 1U, H,
+                            mi.rms_eps, im0.stream);
+      kernels::RmsNormGamma(im0.d_x, mi.output_norm, im0.d_xn, 1U, H,
+                            mi.rms_eps, im0.stream);
+      DsparkGemm(mi.eagle_output, im0.d_xn, im0.d_x16, im0.d_wdq, wdq_bytes,
+                 im0.d_preq, 256ULL * 1024ULL, im0.d_logits, 1U,
+                 mi.eagle_vocab_draft, H, im0.stream);
+      core::compute::gemm::SoftCap(im0.d_logits, mi.softcap,
+                                   mi.eagle_vocab_draft, im0.stream);
+      core::compute::gemm::Argmax(im0.d_logits, arg_scratch, im0.d_arg + step,
+                                  1, mi.eagle_vocab_draft, im0.stream);
+      if (step + 1U < n_draft) {
+        if (!core::compute::gemm::EmbedGather(
+                mi.eagle_draft_embd.ptr,
+                static_cast<int>(mi.eagle_draft_embd.type), im0.d_arg + step,
+                im0.d_x, 1, H, im0.stream)) {
+          if (error_msg != nullptr)
+            *error_msg = "eagle3: draft EmbedGather failed";
+          return false;
+        }
+      }
+    }
+    // Map restricted ids back to global tokens via host-cached d2t.
+    std::vector<std::int32_t> restricted(n_draft);
+    WaitStream(im0.stream);
+    if (!CheckHip(hipMemcpyAsync(restricted.data(), im0.d_arg,
+                                 n_draft * sizeof(std::int32_t),
+                                 hipMemcpyDeviceToHost, im0.stream),
+                  error_msg, "eagle3 copy drafts") ||
+        !CheckHip(hipStreamSynchronize(im0.stream), error_msg,
+                  "eagle3 sync drafts")) {
+      return false;
+    }
+    out_drafts->resize(n_draft);
+    for (std::uint32_t k = 0; k < n_draft; ++k) {
+      const std::int32_t restricted_id = restricted[k];
+      (*out_drafts)[k] =
+          (restricted_id >= 0 &&
+           static_cast<std::uint32_t>(restricted_id) < mi.eagle_vocab_draft)
+              ? mi.eagle_d2t_host[static_cast<std::size_t>(restricted_id)]
+              : 0;
+    }
+    return true;
+  }
   if (im0.model->kind() == DsparkModel::Kind::kDflash2) {
     const auto& mi = im0.model->impl();
     const std::uint32_t H = mi.hidden;

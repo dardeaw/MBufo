@@ -1551,7 +1551,7 @@
    ],
    "recommended_backend": "gpu_hip",
    "speculative": [
-    "dspark"
+    "fermion-eagle3"
    ],
    "kv_cache": [
     "f16"
@@ -1570,6 +1570,66 @@
    ]
   },
   {
+    "id": "neutrino-2",
+    "name": "Neutrino-2",
+    "task": "chat",
+    "params": "26.4B looped MoE (128x top-8)",
+    "engine": "inkling",
+    "format": "gguf",
+    "match": {
+     "gguf_arch": [
+      "inkling2"
+     ],
+     "filename_patterns": [
+      "*neutrino-2*",
+      "*Neutrino-2*"
+     ]
+    },
+    "huggingface": {
+     "repo": "FermionResearch/Neutrino-2",
+     "repos": [
+      "FermionResearch/Neutrino-2"
+     ],
+     "url": "https://huggingface.co/FermionResearch/Neutrino-2",
+     "is_search_url": false
+    },
+    "quant_formats": {
+     "dense_attention": [
+      "Q8_0"
+     ],
+     "routed_experts": [
+      "trellis1"
+     ],
+     "recommended": "trellis1"
+    },
+    "supported_backends": [
+     "gpu_hip"
+    ],
+    "recommended_backend": "gpu_hip",
+    "speculative": [
+     "fermion-eagle3"
+    ],
+    "kv_cache": [
+     "f16",
+     "q8",
+     "k8v4"
+    ],
+    "http_routes": [
+     "/v1/chat/completions",
+     "/v1/messages",
+     "/v1/completions"
+    ],
+    "draft": {
+     "file": "neutrino-2-draft.gguf",
+     "kind": "eagle3_v2_nf4_g128_v2",
+     "source": "FermionResearch/Neutrino-2-Draft",
+     "bytes": 136455910
+    },
+    "status": "production",
+    "default_subdir": "neutrino-2",
+    "note": "Fermion Research compressed derivative of Inkling-2-Mini (same network, trellis-coded packed experts, text-only; no vision). GGUF produced by tools/convert/neutrino2_to_gguf.py --mode packed. Weights under Fermion Community License 1.1."
+   },
+   {
    "id": "qwen3-embedding-0.6b",
    "name": "Qwen3-Embedding-0.6B",
    "task": "embedding",

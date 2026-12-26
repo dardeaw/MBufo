@@ -371,6 +371,16 @@ class Session final {
                                 const __half* ffn_in16, float* moe_out,
                                 std::uint32_t n, std::uint32_t layer,
                                 std::string* error_msg);
+  // Trellis-packed expert path (Neutrino-2): router ids/weights are
+  // already in d_exp_ids_/d_exp_weights_; activations are rotated +
+  // int8-quantized per tile by the core trellis launcher and experts are
+  // decoded on the fly. Decode (n<=8) uses the slots kernel; wider
+  // batches use the grouped per-expert kernel.
+  [[nodiscard]] bool ForwardMoeTrellis(const LayerWeights& lw,
+                                       const float* ffn_in,
+                                       const __half* ffn_in16, float* moe_out,
+                                       std::uint32_t n,
+                                       std::string* error_msg);
   // Gated stream fusion into `out` (loop layers, passes 2/3).
   [[nodiscard]] bool FuseHidden(const float* h, const float* msg,
                                 const LoopTensors& lt, float* out,
@@ -488,6 +498,11 @@ private:
   float* d_expert_act_{nullptr};    // [chunk, ff]
   __half* d_expert_act16_{nullptr}; // [chunk, ff]
   float* d_expert_down_{nullptr};   // [chunk, h]
+  // Trellis activation staging: rotated+int8-quantized vectors and one
+  // scale per 576-weight tile. Sized for [slots, hidden] worst case.
+  std::int8_t* d_trellis_q_{nullptr};
+  float* d_trellis_scale_{nullptr};
+  float* d_trellis_part_{nullptr};  // [slots<=64, tiles<=4, rows] split partials
   float* d_moe_out_{nullptr};       // [chunk, h]
   std::uint32_t* d_moe_counts_{nullptr};
   std::int32_t* d_moe_pad_bounds_{nullptr};
@@ -553,6 +568,13 @@ private:
   float* d_dspark_h23_{nullptr};
   float* d_dspark_h41_{nullptr};
   float* d_dspark_h48_{nullptr};
+  // Eagle3 taps ([chunk, h] each): loop pass1/2/3 outputs + final-norm
+  // output, captured in ForwardChunk when the draft kind is eagle3.
+  float* d_eagle1_{nullptr};
+  float* d_eagle2_{nullptr};
+  float* d_eagle3_{nullptr};
+  float* d_eagle4_{nullptr};
+  bool eagle_taps_{false};
   std::vector<void*> sconv_bk_k_;
   std::vector<void*> sconv_bk_v_;
   std::vector<void*> sconv_bk_pa_;

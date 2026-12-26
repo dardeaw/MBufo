@@ -52,6 +52,19 @@ struct InklingConfig {
   std::uint32_t expert_ffn_size{1152};
   float expert_weights_scale{8.0F};
 
+  // Weight-format declaration from GGUF metadata
+  // (`neutrino2.packed_experts`): true for Neutrino-2 packed artifacts
+  // whose experts are trellis-coded (tb_* tensors). The loader binds
+  // trellis experts iff tb_data tensors are present; this flag records
+  // the declared format for audit/diagnose and must agree with them.
+  bool trellis_experts{false};
+
+  // Declared draft-head kind from GGUF metadata
+  // (`neutrino2.draft_kind`), empty when the artifact declares none.
+  // Declaration only: the runtime consumer keys off this value through
+  // the draft registry; an unknown kind fails the load loudly.
+  std::string draft_kind;
+
   // Gating / clipping knobs (consumed by the next-knife Forward).
   float situ_beta{4.0F};
   float situ_linear_beta{25.0F};

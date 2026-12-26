@@ -16,7 +16,8 @@
 | **Mistral 5 Nano 95B-A7B** | 95B-A7B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q4_K, Q6_K, F16, F32, MXFP4 |
 | **Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |
 | **Swift Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |
-| **Inkling-2-Mini** | 128x1.8B MoE | DSpark | `gpu_hip` GGUF + `mmproj` | UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ4_XS, UD-IQ3_XXS, UD-IQ2_XXS, UD-IQ1_S, UD-IQ1_M, Q8_0, BF16, Q5_K, NVFP4 |
+| **Neutrino-2** | 128x1.8B MoE (trellis-packed, text-only) | Eagle3 | `gpu_hip` GGUF | trellis1 (packed), Q4_0/Q8_0 (dense) |
+| **Inkling-2-Mini** | 128x1.8B MoE | Eagle3 | `gpu_hip` GGUF + `mmproj` | UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ4_XS, UD-IQ3_XXS, UD-IQ2_XXS, UD-IQ1_S, UD-IQ1_M, Q8_0, BF16, Q5_K, NVFP4 |
 | **LFM3-VL-2B** | 2B hybrid (conv+attention) | — | `gpu_hip` GGUF + `mmproj` | BF16, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M, NVFP4, QAD-Q4_0 |
 | **EmbeddingGemma 2** | ~0.3B (24L, H=512, F=2048, out=768) | — | `gpu_hip` GGUF（亦可 NPU） | BF16, q8_bfp16, q4_q4nx |
 | **Qwen-Image-2.1** | Diffusion Transformer | — | `gpu_hip` Safetensors | BF16 |

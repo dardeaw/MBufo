@@ -26,7 +26,8 @@ namespace device {
 }
 
 __device__ __forceinline__ int XorLaneI(int v, int offset) {
-#if defined(__gfx1151__)
+#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1153__)
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);

@@ -34,6 +34,7 @@
 #include "src/core/quant/quant_status.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/compute/gemm/gemm_dispatcher.hpp"
+#include "src/core/quant/trellis_codec.hpp"
 
 namespace mbufo::core::compute::gemm {
 
@@ -478,6 +479,79 @@ bool LaunchMoeWaveGateUp(const void* gate_up, WeightType type, std::uint64_t row
 bool LaunchMoeWaveDown(const void* down, WeightType type, std::uint64_t row_bytes, std::uint64_t expert_stride_bytes,
                        const float* act, const std::int32_t* ids, float* out, std::uint32_t slots,
                        std::uint32_t hidden, std::uint32_t ff, hipStream_t stream);
+// Trellis-coded expert matrices (trellis_moe.hip; Neutrino-2 packed
+// experts). The activation side is shared: LaunchTrellisRotateQuantize
+// applies the stored rotation R^T = (Q (x) H)(sign * .) to each vector
+// and quantizes per 576-weight tile to int8 + one scale per tile; the
+// matvec launchers decode trellis tiles on the fly (no resident unpack).
+// `view` carries tb_data/tb_index/tb_scale/codebook device pointers.
+using TrellisExpertView = ::mbufo::core::quant::trellis::TrellisExpertView;
+bool LaunchTrellisRotateQuantize(const float* x, const float* rot_sign,
+                                 const float* rot_q, std::uint32_t n_q,
+                                 std::uint32_t n_h, std::int8_t* q_out,
+                                 float* scales_out, std::uint32_t n_vecs,
+                                 std::uint32_t cols, hipStream_t stream);
+bool LaunchTrellisRotateQuantizeF16(const __half* x, const float* rot_sign,
+                                    const float* rot_q, std::uint32_t n_q,
+                                    std::uint32_t n_h, std::int8_t* q_out,
+                                    float* scales_out, std::uint32_t n_vecs,
+                                    std::uint32_t cols, hipStream_t stream);
+bool LaunchTrellisSituRotateQuantizeHalf(const __half* gateup,
+                                         const float* rot_sign,
+                                         const float* rot_q, std::uint32_t n_q,
+                                         std::uint32_t n_h, std::int8_t* q_out,
+                                         float* scales_out,
+                                         std::uint32_t n_vecs,
+                                         std::uint32_t ff, hipStream_t stream);
+// Decode slots: one output row per (slot,row) thread. q is either per
+// token [n_tokens, cols] (q_per_slot=false, gate/up) or per slot
+// [slots, cols] (q_per_slot=true, down). out is F32 [slots, rows].
+bool LaunchTrellisMoeMatvecSlots(const TrellisExpertView& view,
+                                 const std::int8_t* q,
+                                 const float* q_scales,
+                                 const std::int32_t* ids, float* out,
+                                 std::uint32_t slots, std::uint32_t top_k,
+                                 bool q_per_slot, hipStream_t stream);
+// Fused gate+up+situ decode slots: reads rotated int8 input once per tile,
+// decodes gate row r and up row r+ff together, writes situ(g,u) to act_out.
+bool LaunchTrellisMoeGateUpSituSlots(const TrellisExpertView& view,
+                                     const std::int8_t* q,
+                                     const float* q_scales,
+                                     const std::int32_t* ids, float* act_out,
+                                     std::uint32_t slots, std::uint32_t top_k,
+                                     hipStream_t stream);
+// GPU-routed tiled trellis matmul (zero CPU sync): consumes ExpertCounts +
+// RoutedCompact + BuildRoutedTiles output (tile_rows 8 or 16), writes F16
+// (out_half) or F32 (out_f32) indexed by rows_out.
+bool LaunchTrellisRoutedMatmul(const TrellisExpertView& view,
+                               const std::int8_t* q, const float* q_scales,
+                               const std::int32_t* routed_tiles,
+                               std::uint32_t max_tiles, std::uint32_t tile_rows,
+                               const std::int32_t* pad_bounds,
+                               const std::int32_t* rows_in,
+                               const std::int32_t* rows_out, __half* out_half,
+                               float* out_f32, hipStream_t stream,
+                               const std::uint32_t* d_n_tiles = nullptr);
+// Grouped single-expert matvec: q is [tokens, cols] gathered rows for one
+// expert; each decoded weight is reused across up to 8 tokens at once.
+// out is F32 [tokens, rows]. `expert_id` points at one device int32.
+// Tile-split decode slots: each (slot,row,tile) thread decodes one
+// 576-weight tile; partials [slots, n_tiles, rows] are reduced by the
+// epilogue with per-tile activation scales and row scales. More
+// parallelism than the serial slots kernel on small GPUs.
+bool LaunchTrellisMoeMatvecSlotsSplit(const TrellisExpertView& view,
+                                      const std::int8_t* q,
+                                      const float* q_scales,
+                                      const std::int32_t* ids, float* partials,
+                                      float* out, std::uint32_t slots,
+                                      std::uint32_t top_k, bool q_per_slot,
+                                      hipStream_t stream);
+bool LaunchTrellisExpertMatvecGrouped(const TrellisExpertView& view,
+                                      const std::int32_t* expert_id,
+                                      const std::int8_t* q,
+                                      const float* q_scales, float* out,
+                                      std::uint32_t tokens,
+                                      hipStream_t stream);
 // Fused shared-gate + combine epilogue for the 35B decode MoE path
 // (moe_decode_kq.hip; the shared fn_compat::MoeEpilogue is untouched).
 // Replaces the per-layer hipblas 1xH glogit SGEMM plus the shared epilogue:

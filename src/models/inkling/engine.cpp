@@ -659,17 +659,24 @@ bool ConvertLoadTimeFormats(ModelWeights& w,
   std::vector<Task> tasks;
   tasks.reserve(2 + w.layers.size() * 23);
   tasks.push_back({&w.token_embd, nullptr, Task::Mode::kF16});
-  tasks.push_back({&w.output, nullptr, Task::Mode::kF16});
+  // Output stays in its GGUF precision (Q8_0): the lm_head GEMV then
+  // rides the narrow Q8_0 decode path instead of a scalar F16 GEMV
+  // (measured ~55ms/token for the F16 path on integrated GPUs).
+  tasks.push_back({&w.output, nullptr, Task::Mode::kKeepQ8OrF16});
   for (auto& l : w.layers) {
     for (auto* tp : {&l.wq, &l.wk, &l.wv, &l.wo, &l.attn_gate, &l.attn_rel,
                      &l.attn_sink_proj, &l.attn_k_conv_proj,
                      &l.attn_v_conv_proj}) {
       tasks.push_back({tp, nullptr, Task::Mode::kKeepQ8OrF16});
     }
-    tasks.push_back(
-        {&l.ffn_gate_up_exps, &l.ffn_gate_up_scale, Task::Mode::kExpert});
-    tasks.push_back(
-        {&l.ffn_down_exps, &l.ffn_down_scale, Task::Mode::kExpert});
+    // Trellis experts stay packed (decoded on the fly by the core
+    // kernel); only dense expert tensors go through load conversion.
+    if (!l.has_trellis) {
+      tasks.push_back(
+          {&l.ffn_gate_up_exps, &l.ffn_gate_up_scale, Task::Mode::kExpert});
+      tasks.push_back(
+          {&l.ffn_down_exps, &l.ffn_down_scale, Task::Mode::kExpert});
+    }
     for (auto* lt : {&l.loop_attn, &l.loop_k, &l.loop_mlp, &l.loop_v}) {
       tasks.push_back({&lt->down, nullptr, Task::Mode::kF16});
       tasks.push_back({&lt->forget, nullptr, Task::Mode::kF16});
@@ -872,7 +879,8 @@ bool UploadWeights(ModelWeights& w,
       !MirrorTensor(w.output_norm, regions, owned, error_msg) ||
       !MirrorTensor(w.loop_kv_res_query, regions, owned, error_msg) ||
       !MirrorTensor(w.loop_res_query, regions, owned, error_msg) ||
-      !MirrorTensor(w.output_res_query, regions, owned, error_msg)) {
+      !MirrorTensor(w.output_res_query, regions, owned, error_msg) ||
+      !MirrorTensor(w.trellis_codebook, regions, owned, error_msg)) {
     return false;
   }
   for (auto& l : w.layers) {
@@ -903,6 +911,16 @@ bool UploadWeights(ModelWeights& w,
         !MirrorTensor(l.exp_probs_b, regions, owned, error_msg) ||
         !MirrorTensor(l.ffn_gate_up_exps, regions, owned, error_msg) ||
         !MirrorTensor(l.ffn_down_exps, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_gu.data, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_gu.index, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_gu.scale, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_gu.rot_sign, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_gu.rot_q, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_dn.data, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_dn.index, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_dn.scale, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_dn.rot_sign, regions, owned, error_msg) ||
+        !MirrorTensor(l.trellis_dn.rot_q, regions, owned, error_msg) ||
         !mirror_loops(l.loop_attn) || !mirror_loops(l.loop_k) ||
         !mirror_loops(l.loop_mlp) || !mirror_loops(l.loop_v)) {
       return false;
@@ -1200,6 +1218,16 @@ std::size_t Model::ResidentBytes() const noexcept {
     acc(l.exp_probs_b);
     acc(l.ffn_gate_up_exps);
     acc(l.ffn_down_exps);
+    acc(l.trellis_gu.data);
+    acc(l.trellis_gu.index);
+    acc(l.trellis_gu.scale);
+    acc(l.trellis_gu.rot_sign);
+    acc(l.trellis_gu.rot_q);
+    acc(l.trellis_dn.data);
+    acc(l.trellis_dn.index);
+    acc(l.trellis_dn.scale);
+    acc(l.trellis_dn.rot_sign);
+    acc(l.trellis_dn.rot_q);
     for (const auto* lt :
          {&l.loop_attn, &l.loop_k, &l.loop_mlp, &l.loop_v}) {
       acc(lt->down);
@@ -1214,6 +1242,7 @@ std::size_t Model::ResidentBytes() const noexcept {
   acc(weights_->loop_kv_res_query);
   acc(weights_->loop_res_query);
   acc(weights_->output_res_query);
+  acc(weights_->trellis_codebook);
   if (vision_ != nullptr) total += vision_->ResidentBytes();
   if (dspark_ != nullptr) total += dspark_->ResidentBytes();
   return total;
@@ -1418,6 +1447,9 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_expert_act_, slots * ff / 2, "d_expert_act") ||
       !alloc(&d_expert_act16_, slots * ff, "d_expert_act16") ||
       !alloc(&d_expert_down_, slots * h / 2, "d_expert_down") ||
+      !alloc(&d_trellis_q_, slots * h, "d_trellis_q") ||
+      !alloc(&d_trellis_scale_, slots * 4, "d_trellis_scale") ||
+      !alloc(&d_trellis_part_, 64ULL * 4ULL * h * sizeof(float), "d_trellis_part") ||
       !alloc(&d_moe_out_, kChunk * h, "d_moe_out") ||
       !alloc(&d_moe_counts_, cfg.expert_count, "d_moe_counts") ||
       !alloc(&d_moe_pad_bounds_, cfg.expert_count + 1, "d_moe_pad_bounds") ||
@@ -1599,6 +1631,15 @@ bool Session::Init(std::string* error_msg) {
                      "d_all_argmax")) {
       return false;
     }
+    if (model_->dspark_->kind() == DsparkModel::Kind::kEagle3) {
+      eagle_taps_ = true;
+      if (!alloc_arena(d_eagle1_, h_bytes, "d_eagle1") ||
+          !alloc_arena(d_eagle2_, h_bytes, "d_eagle2") ||
+          !alloc_arena(d_eagle3_, h_bytes, "d_eagle3") ||
+          !alloc_arena(d_eagle4_, h_bytes, "d_eagle4")) {
+        return false;
+      }
+    }
     sconv_bk_k_.assign(cfg.num_layers, nullptr);
     sconv_bk_v_.assign(cfg.num_layers, nullptr);
     sconv_bk_pa_.assign(cfg.num_layers, nullptr);
@@ -1729,12 +1770,141 @@ bool UsesF16Stream(const LayerWeights& lw, bool is_global, std::uint32_t n) {
     return w.device != nullptr &&
            gemm::DequantRowBytes(static_cast<int>(w.type), w.cols) != 0;
   };
-  return routed(lw.ffn_gate_up_exps) && routed(lw.ffn_down_exps) &&
+  const bool moe_ok =
+      lw.has_trellis ||
+      (routed(lw.ffn_gate_up_exps) && routed(lw.ffn_down_exps));
+  return moe_ok &&
          dense(lw.wq) && dense(lw.wk) && dense(lw.wv) && dense(lw.wo) &&
          dense(lw.attn_gate) && dense(lw.attn_rel) &&
          dense(lw.attn_sink_proj) && dense(lw.ffn_gate_inp) &&
          (!is_global ||
           (dense(lw.attn_k_conv_proj) && dense(lw.attn_v_conv_proj)));
+}
+
+bool Session::ForwardMoeTrellis(const LayerWeights& lw, const float* ffn_in,
+                                const __half* ffn_in16, float* moe_out,
+                                std::uint32_t n, std::string* error_msg) {
+  auto prof_t = std::chrono::steady_clock::now();
+  namespace gemm = core::compute::gemm;
+  const auto& cfg = model_->weights_->config;
+  const std::size_t h = cfg.hidden_size;
+  const std::size_t fused = static_cast<std::size_t>(cfg.expert_ffn_size) * 2;
+  const std::size_t ff = cfg.expert_ffn_size;
+  const std::size_t experts = cfg.expert_count;
+  const std::size_t slots = static_cast<std::size_t>(n) * kTopK;
+
+  auto make_view = [&](const TrellisExpertWeights& tw, std::uint32_t rows,
+                       std::uint32_t cols) {
+    gemm::TrellisExpertView v;
+    v.tiles = static_cast<const std::uint32_t*>(tw.data.device);
+    v.index = static_cast<const std::int32_t*>(tw.index.device);
+    v.scale = static_cast<const float*>(tw.scale.device);
+    v.codebook = static_cast<const std::int32_t*>(
+        model_->weights_->trellis_codebook.device);
+    v.rows = rows;
+    v.cols = cols;
+    return v;
+  };
+  const auto gu_view = make_view(lw.trellis_gu, static_cast<std::uint32_t>(fused),
+                                 static_cast<std::uint32_t>(h));
+  const auto dn_view = make_view(lw.trellis_dn, static_cast<std::uint32_t>(h),
+                                 static_cast<std::uint32_t>(ff));
+  const float* gu_sign = static_cast<const float*>(lw.trellis_gu.rot_sign.device);
+  const float* gu_q = static_cast<const float*>(lw.trellis_gu.rot_q.device);
+  const float* dn_sign = static_cast<const float*>(lw.trellis_dn.rot_sign.device);
+  const float* dn_q = static_cast<const float*>(lw.trellis_dn.rot_q.device);
+  const std::uint32_t gu_nq = static_cast<std::uint32_t>(lw.trellis_gu.rot_q.rows);
+  const std::uint32_t dn_nq = static_cast<std::uint32_t>(lw.trellis_dn.rot_q.rows);
+  auto fail = [&](const char* what) {
+    if (error_msg != nullptr) *error_msg = what;
+    return false;
+  };
+
+  // Rotate + int8-quantize input tokens ONCE (shared by all top-k experts).
+  const bool rot_gu_ok =
+      (ffn_in16 != nullptr)
+          ? gemm::LaunchTrellisRotateQuantizeF16(
+                ffn_in16, gu_sign, gu_q, gu_nq,
+                static_cast<std::uint32_t>(h) / gu_nq, d_trellis_q_,
+                d_trellis_scale_, n, static_cast<std::uint32_t>(h), stream_)
+          : gemm::LaunchTrellisRotateQuantize(
+                ffn_in, gu_sign, gu_q, gu_nq,
+                static_cast<std::uint32_t>(h) / gu_nq, d_trellis_q_,
+                d_trellis_scale_, n, static_cast<std::uint32_t>(h), stream_);
+  if (!rot_gu_ok) {
+    return fail("inkling: trellis gate/up rotate");
+  }
+
+  if (n == 1) {
+    // Single-token decode (hipGraph-capturable): fused gate+up+situ and
+    // non-split down eliminate partials + SituFuse launches.
+    if (!gemm::LaunchTrellisMoeGateUpSituSlots(
+            gu_view, d_trellis_q_, d_trellis_scale_, d_exp_ids_, d_expert_act_,
+            static_cast<std::uint32_t>(slots), kTopK, stream_)) {
+      return fail("inkling: trellis gate/up situ");
+    }
+    if (!gemm::LaunchTrellisRotateQuantize(
+            d_expert_act_, dn_sign, dn_q, dn_nq,
+            static_cast<std::uint32_t>(ff) / dn_nq, d_trellis_q_,
+            d_trellis_scale_, static_cast<std::uint32_t>(slots),
+            static_cast<std::uint32_t>(ff), stream_)) {
+      return fail("inkling: trellis down rotate");
+    }
+    if (!gemm::LaunchTrellisMoeMatvecSlots(
+            dn_view, d_trellis_q_, d_trellis_scale_, d_exp_ids_,
+            d_expert_down_, static_cast<std::uint32_t>(slots), kTopK, true,
+            stream_)) {
+      return fail("inkling: trellis down matvec");
+    }
+    gemm::MoeEpilogue(d_expert_down_, d_exp_weights_, moe_out, n, kTopK,
+                      static_cast<std::uint32_t>(h), stream_);
+    g_prof.moe_exps_ms += ProfTick(stream_, &prof_t);
+    return true;
+  }
+
+  // Multi-token (speculative verify n=2..8 and prefill n>8): 100% GPU-routed
+  // tiled matmul over compacted expert buckets, zero CPU sync.
+  gemm::ExpertCounts(d_exp_ids_, d_moe_counts_, n,
+                     static_cast<std::uint32_t>(experts), kTopK, stream_);
+  gemm::RoutedCompact(d_exp_ids_, d_moe_counts_, d_moe_pad_bounds_,
+                      d_moe_cursors_, d_moe_rows_token_, d_moe_rows_slot_,
+                      n, kTopK, static_cast<std::uint32_t>(experts), stream_);
+  const std::uint32_t tile_rows =
+      (n <= 8U) ? 4U : ((n >= 128U) ? 32U : 16U);
+  kernels::BuildRoutedTiles(d_moe_counts_, static_cast<std::uint32_t>(experts),
+                            tile_rows, d_moe_tiles_, d_moe_n_tiles_, stream_);
+  const std::uint32_t max_tiles = static_cast<std::uint32_t>(
+      std::min<std::size_t>(
+          moe_tile_cap_,
+          (n <= 8U) ? slots : ((slots + tile_rows - 1) / tile_rows + experts)));
+  if (max_tiles == 0 || max_tiles > moe_tile_cap_) {
+    return fail("inkling: trellis routed tile cap exceeded");
+  }
+  auto* gu_half = reinterpret_cast<__half*>(d_expert_gu_);
+  auto* dn_half = reinterpret_cast<__half*>(d_expert_down_);
+  if (!gemm::LaunchTrellisRoutedMatmul(
+          gu_view, d_trellis_q_, d_trellis_scale_, d_moe_tiles_, max_tiles,
+          tile_rows, d_moe_pad_bounds_, d_moe_rows_token_, d_moe_rows_slot_,
+          gu_half, nullptr, stream_, d_moe_n_tiles_)) {
+    return fail("inkling: trellis routed gate/up");
+  }
+  if (!gemm::LaunchTrellisSituRotateQuantizeHalf(
+          gu_half, dn_sign, dn_q, dn_nq,
+          static_cast<std::uint32_t>(ff) / dn_nq, d_trellis_q_,
+          d_trellis_scale_, static_cast<std::uint32_t>(slots),
+          static_cast<std::uint32_t>(ff), stream_)) {
+    return fail("inkling: trellis situ+rotate");
+  }
+  if (!gemm::LaunchTrellisRoutedMatmul(
+          dn_view, d_trellis_q_, d_trellis_scale_, d_moe_tiles_, max_tiles,
+          tile_rows, d_moe_pad_bounds_, d_moe_rows_slot_, d_moe_rows_slot_,
+          dn_half, nullptr, stream_, d_moe_n_tiles_)) {
+    return fail("inkling: trellis routed down");
+  }
+  kernels::MoeEpilogueHalf(dn_half, d_exp_weights_, moe_out, n, kTopK,
+                           static_cast<std::uint32_t>(h), stream_);
+  g_prof.moe_exps_ms += ProfTick(stream_, &prof_t);
+  return true;
 }
 
 bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
@@ -1771,6 +1941,12 @@ bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
     DbgRouterDump(layer, d_exp_ids_, d_exp_weights_, n, kTopK,
                   d_router_logits_, static_cast<std::uint32_t>(experts),
                   static_cast<const float*>(lw.exp_probs_b.device), stream_);
+
+  // Trellis-packed experts (Neutrino-2): format selected by tensor
+  // presence at load, dispatched here by weight descriptor, not by flag.
+  if (lw.has_trellis) {
+    return ForwardMoeTrellis(lw, ffn_in, ffn_in16, moe_out, n, error_msg);
+  }
 
   auto map_moe_wt = [](core::GgmlType tp, gemm::WeightType* out) -> bool {
     if (tp == core::GgmlType::kQ8_0) { *out = gemm::WeightType::kQ8_0; return true; }
@@ -3173,6 +3349,13 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
   }
   CheckFinite("pass1-out-hidden", d_hidden_, static_cast<std::size_t>(n) * h, stream_);
   ParityDump("parity-pass1-out", d_hidden_, n, h, stream_);
+  if (eagle_taps_ &&
+      !Check(hipMemcpyAsync(d_eagle1_, d_hidden_,
+                            static_cast<std::size_t>(n) * h * sizeof(float),
+                            hipMemcpyDeviceToDevice, stream_),
+             error_msg, "eagle tap1 capture")) {
+    return false;
+  }
   if (!Check(hipMemcpyAsync(d_hsave_, d_hidden_,
                             static_cast<std::size_t>(n) * h * sizeof(float),
                             hipMemcpyDeviceToDevice, stream_),
@@ -3266,6 +3449,13 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                 static_cast<std::size_t>(n) * h, stream_);
     { char pnm[64]; snprintf(pnm, sizeof(pnm), "parity-pass%d-out", pass); ParityDump(pnm, d_hidden_, n, h, stream_); }
     if (pass == 2) {
+      if (eagle_taps_ &&
+          !Check(hipMemcpyAsync(d_eagle2_, d_hidden_,
+                                static_cast<std::size_t>(n) * h * sizeof(float),
+                                hipMemcpyDeviceToDevice, stream_),
+                 error_msg, "eagle tap2 capture")) {
+        return false;
+      }
       if (!Check(hipMemcpyAsync(d_hsave_, d_hidden_,
                                 static_cast<std::size_t>(n) * h * sizeof(float),
                                 hipMemcpyDeviceToDevice, stream_),
@@ -3275,6 +3465,13 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
     }
   }
 
+  if (eagle_taps_ &&
+      !Check(hipMemcpyAsync(d_eagle3_, d_hidden_,
+                            static_cast<std::size_t>(n) * h * sizeof(float),
+                            hipMemcpyDeviceToDevice, stream_),
+             error_msg, "eagle tap3 capture")) {
+    return false;
+  }
   // Layers 18-23 (once; pass-3 hidden). Non-loop layers use slot 0.
   sconv_slot_ = 0;
   for (std::uint32_t l = loop_end; l < cfg.num_layers; ++l) {
@@ -3313,6 +3510,13 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                         static_cast<const float*>(w.output_norm.device),
                         d_hidden_, n, static_cast<std::uint32_t>(h),
                         cfg.rms_norm_eps, stream_);
+  if (eagle_taps_ &&
+      !Check(hipMemcpyAsync(d_eagle4_, d_hidden_,
+                            static_cast<std::size_t>(n) * h * sizeof(float),
+                            hipMemcpyDeviceToDevice, stream_),
+             error_msg, "eagle tap4 capture")) {
+    return false;
+  }
   if (joint_)
     return JointLogits(error_msg);
   if (all_logits && d_all_logits_ != nullptr &&
@@ -3390,8 +3594,12 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
     return FinishJoint(error_msg);
 
   if (dspark_ != nullptr) {
-    const std::array<const float*, DsparkModel::kNumTargetLayers> th = {
-        d_dspark_h5_, d_dspark_h23_, d_dspark_h41_, d_hidden_};
+    const std::array<const float*, DsparkModel::kNumTargetLayers> th =
+        eagle_taps_
+            ? std::array<const float*, DsparkModel::kNumTargetLayers>{
+                  d_eagle1_, d_eagle2_, d_eagle3_, d_eagle4_}
+            : std::array<const float*, DsparkModel::kNumTargetLayers>{
+                  d_dspark_h5_, d_dspark_h23_, d_dspark_h41_, d_hidden_};
     if (!dspark_->CaptureContext(th, start_pos, n, error_msg)) {
       return false;
     }
@@ -3789,6 +3997,11 @@ bool Session::FinishJoint(std::string* error_msg) {
     Session& s = *seg.session;
     if (s.dspark_ == nullptr)
       continue;
+    if (s.eagle_taps_) {
+      if (error_msg != nullptr)
+        *error_msg = "eagle3: joint draft capture not wired";
+      return false;
+    }
     const std::size_t at = static_cast<std::size_t>(seg.row) * h;
     const std::array<const float*, DsparkModel::kNumTargetLayers> th = {
         d_dspark_h5_ + at, d_dspark_h23_ + at, d_dspark_h41_ + at,
@@ -4122,15 +4335,17 @@ bool Session::SpeculativeRound(std::uint32_t n_draft,
                             error_msg)) {
     return false;
   }
-  host_all_logits_.resize(verify_tokens.size() * vocab_rows_);
-  if (!Check(hipMemcpyAsync(host_all_logits_.data(), d_all_logits_,
-                            verify_tokens.size() *
-                                static_cast<std::size_t>(vocab_rows_) *
-                                sizeof(float),
-                            hipMemcpyDeviceToHost, stream_),
-             error_msg, "copy all logits") ||
-      !Check(hipStreamSynchronize(stream_), error_msg, "sync all logits")) {
-    return false;
+  if (greedy_logprobs_.has_value()) {
+    host_all_logits_.resize(verify_tokens.size() * vocab_rows_);
+    if (!Check(hipMemcpyAsync(host_all_logits_.data(), d_all_logits_,
+                              verify_tokens.size() *
+                                  static_cast<std::size_t>(vocab_rows_) *
+                                  sizeof(float),
+                              hipMemcpyDeviceToHost, stream_),
+               error_msg, "copy all logits") ||
+        !Check(hipStreamSynchronize(stream_), error_msg, "sync all logits")) {
+      return false;
+    }
   }
 
   std::uint32_t accepted = 0;
@@ -4553,6 +4768,11 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
                               hipMemcpyDeviceToHost, stream),
                error_msg, "joint host logits"))
       return core::engine::BatchExecStatus::kError;
+  }
+  if (lead.eagle_taps_) {
+    if (error_msg != nullptr)
+      *error_msg = "eagle3: joint draft capture not wired";
+    return core::engine::BatchExecStatus::kError;
   }
   // Every lane keeps its draft context current, drafting or not.
   const std::array<const float*, DsparkModel::kNumTargetLayers> features = {

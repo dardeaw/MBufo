@@ -205,8 +205,19 @@ namespace detail {
     if (!out.draft_model_path.empty())
       out.speculative = "dflash2";
   } else if (arch == "inkling2") {
-    out.draft_model_path =
-        detail::Pick(detail::GgufWithPrefix(dir, "dspark-"), "bf16");
+    // Eagle3 draft (Neutrino-2's eagle3_v2 head, served through the
+    // dspark backend by draft_kind) measured faster than the native
+    // DSpark/DFlash2 drafts on this arch, so it is the default when a
+    // matching file sits beside the model; DSpark remains the fallback.
+    auto eagle = detail::GgufContaining(dir, "eagle");
+    if (eagle.empty()) eagle = detail::GgufContaining(dir, "neutrino");
+    // Prefer an explicit draft file over a same-family backbone GGUF
+    // (e.g. neutrino-2-draft.gguf next to neutrino-2-packed.gguf).
+    out.draft_model_path = detail::Pick(eagle, "draft");
+    if (out.draft_model_path.empty()) {
+      out.draft_model_path =
+          detail::Pick(detail::GgufWithPrefix(dir, "dspark-"), "bf16");
+    }
     if (!out.draft_model_path.empty())
       out.speculative = "dspark";
   } else if (arch.starts_with("deepseek4")) {

@@ -149,9 +149,19 @@ core::engine::MoeGeometry DescribeMoeGeometry(const Model& model) {
   g.expert_ff = cfg.expert_ffn_size;
   g.shared_ff = 0;  // inkling has no shared experts
   for (const auto& l : w.layers) {
-    g.AddLayer(static_cast<int>(l.ffn_gate_up_exps.type),
-               static_cast<int>(l.ffn_gate_up_exps.type),
-               static_cast<int>(l.ffn_down_exps.type));
+    if (l.has_trellis) {
+      // Trellis-coded experts have no dense row format; kQ8_0 is only a
+      // sizing sentinel for the contract's format-coverage check. The
+      // truthful kernel declaration is in MoeKernelsInfo (model-private
+      // trellis kernel), not in these type codes.
+      g.AddLayer(static_cast<int>(core::GgmlType::kQ8_0),
+                 static_cast<int>(core::GgmlType::kQ8_0),
+                 static_cast<int>(core::GgmlType::kQ8_0));
+    } else {
+      g.AddLayer(static_cast<int>(l.ffn_gate_up_exps.type),
+                 static_cast<int>(l.ffn_gate_up_exps.type),
+                 static_cast<int>(l.ffn_down_exps.type));
+    }
   }
   return g;
 }
@@ -172,6 +182,18 @@ core::engine::MoeKernelInfo DescribeMoeKernels() {
 }
 
 core::engine::MoeKernelInfo InklingEngineModel::MoeKernelsInfo() const {
+  for (const auto& l : model_->weights().layers) {
+    if (l.has_trellis) {
+      core::engine::MoeKernelInfo k;
+      k.origin = core::engine::MoeKernelOrigin::kModelPrivate;
+      k.gate_up_kernel = "core trellis_moe matvec (slots/grouped) + fused situ";
+      k.down_kernel = "core trellis_moe matvec (slots/grouped)";
+      k.private_reason =
+          "trellis-coded experts (tb_*) have no dense row format for the "
+          "row-dot layer; decoded on the fly by the core trellis kernel";
+      return k;
+    }
+  }
   return DescribeMoeKernels();
 }
 

@@ -210,6 +210,37 @@ endif()
 if (WIN32 AND ENGINE_ENABLE_HIP)
   message(STATUS "mbufo: EXPERIMENTAL Windows HIP build (arch ${CMAKE_HIP_ARCHITECTURES})")
 endif()
+# Windows: the driver-reported gcnArchName can differ from the CPU-name
+# mapping above (e.g. Radeon 860M "Strix Point" reports gfx1152, and
+# kernels built for the wrong arch are rejected by the driver:
+# hipErrorInvalidKernelImage). When MBUFO_HIP_ARCH is unset, probe the
+# device at configure time and prefer its reported arch.
+if (WIN32 AND ENGINE_ENABLE_HIP AND NOT DEFINED ENV{MBUFO_HIP_ARCH} AND DEFINED ENV{HIP_PATH})
+  find_program(_mbufo_probe_cc NAMES clang++.exe amdclang++.exe
+    HINTS "$ENV{HIP_PATH}/lib/llvm/bin" "$ENV{HIP_PATH}/bin" NO_CACHE)
+  if (_mbufo_probe_cc)
+    set(_mbufo_probe_exe "${CMAKE_BINARY_DIR}/mbufo_arch_probe.exe")
+    execute_process(
+      COMMAND ${_mbufo_probe_cc} -x hip --offload-arch=gfx1151 -std=c++17
+              -I "$ENV{HIP_PATH}/include"
+              "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mbufo_arch_probe.cpp"
+              -o ${_mbufo_probe_exe} -L "$ENV{HIP_PATH}/lib" -lamdhip64
+      RESULT_VARIABLE _mbufo_probe_build_rc
+      OUTPUT_QUIET ERROR_QUIET TIMEOUT 300)
+    if (_mbufo_probe_build_rc EQUAL 0 AND EXISTS ${_mbufo_probe_exe})
+      execute_process(
+        COMMAND ${_mbufo_probe_exe}
+        ENVIRONMENT "PATH=$ENV{HIP_PATH}/bin;$ENV{PATH}"
+        OUTPUT_VARIABLE _mbufo_probe_arch
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _mbufo_probe_run_rc TIMEOUT 60)
+      if (_mbufo_probe_run_rc EQUAL 0 AND _mbufo_probe_arch MATCHES "^gfx115[0-3]$")
+        message(STATUS "mbufo: probed HIP arch ${_mbufo_probe_arch} (device-reported, overrides CPU-name default ${_mbufo_default_hip_arch})")
+        set(_mbufo_default_hip_arch "${_mbufo_probe_arch}")
+      endif()
+    endif()
+  endif()
+endif()
 set(CMAKE_HIP_ARCHITECTURES ${_mbufo_default_hip_arch} CACHE STRING "HIP architecture")
 # gfx1150 (Strix Point) / gfx1152 (Kraken Point) kernels share the gfx1151
 # RDNA3.5 code paths behind __gfx115x__ guards; a fat binary may carry any
@@ -388,6 +419,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/gemm/routed_moe.hip
     src/core/compute/gemm/moe_decode_kq.hip
     src/core/compute/gemm/moe_decode_wave.hip
+    src/core/compute/gemm/trellis_moe.hip
     src/core/compute/gemm/router_gemv.hip
     src/core/compute/gemm/argmax.hip
     src/core/compute/pooling/pooling_norm.hip
@@ -415,6 +447,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/gemm/routed_moe.hip
     src/core/compute/gemm/moe_decode_kq.hip
     src/core/compute/gemm/moe_decode_wave.hip
+    src/core/compute/gemm/trellis_moe.hip
     src/core/compute/gemm/router_gemv.hip
     src/core/compute/gemm/argmax.hip
     src/core/compute/pooling/pooling_norm.hip PROPERTIES LANGUAGE HIP)
