@@ -34,6 +34,8 @@ Model weights are downloaded separately and are not part of the runtime package.
 | --- | --- | --- | --- |
 | Qwen4-35B-A3B | `qwen4exp` UD-Q4_K_XL / UD-Q4_K_M / MXFP4 GGUF + MTP; text/images | [Usage](qwen4-35b-a3b/README.md) | [BENCHMARKS](qwen4-35b-a3b/BENCHMARKS.md) |
 | Swift Qwen4-35B-A3B | `qwen4exp` Q4_K_XL / Q8_0 GGUF + the base model's MTP; text/images | [Usage](swift-qwen4-35b-a3b/README.md) | [BENCHMARKS](swift-qwen4-35b-a3b/BENCHMARKS.md) |
+| Agent-Venus-125BA6B | `qwen4exp` Q4_K_M GGUF + the base model's MTP; text/images | [Usage](venus-125b-a6b/README.md) | — |
+| Agent-Venus-35BA3B | `qwen4exp` Q4_K_M GGUF + the base model's MTP; text/images | [Usage](venus-35b-a3b/README.md) | — |
 | Inkling-2-Mini | Loop-MoE GGUF; text/images | [Usage](inkling-2-mini/README.md) | [BENCHMARKS](inkling-2-mini/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | Q4_0 GGUF + MTP; text | — | [BENCHMARKS](gemma-4-26b/BENCHMARKS.md) |
 | Gemma 4 12B | Q4_K_M GGUF + MTP; text, image and audio input | — | [BENCHMARKS](gemma-4-12b/BENCHMARKS.md) |

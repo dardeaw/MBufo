@@ -186,6 +186,171 @@
    "default_subdir": "swift-qwen4-35b-a3b"
   },
   {
+   "id": "venus-125b-a6b",
+   "name": "Agent-Venus-125BA6B",
+   "task": "chat_vision",
+   "params": "125B-A6B MoE",
+   "engine": "qwen38_flash_next",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen4exp"
+    ],
+    "filename_patterns": [
+     "*Agent-Venus-125B*",
+     "*agent-venus-125b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "bartowski/Agent-Venus-125BA6B-GGUF",
+    "repos": [
+     "bartowski/Agent-Venus-125BA6B-GGUF",
+     "inclusionAI/Agent-Venus-125BA6B"
+    ],
+    "url": "https://huggingface.co/bartowski/Agent-Venus-125BA6B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q6_K",
+     "ROCmFP4",
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "F16",
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q4_0",
+     "Q4_1",
+     "Q5_0",
+     "Q2_K",
+     "Q3_K",
+     "IQ4_XS",
+     "IQ4_NL"
+    ],
+    "routed_experts": [
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q5_1",
+     "Q8_0",
+     "Q4_0",
+     "Q3_K",
+     "Q2_K"
+    ],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "mtp"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16",
+    "k8v4",
+    "k4v8",
+    "q4"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "mmproj": true,
+   "certified_quants": [],
+   "status": "experimental",
+   "default_subdir": "venus-125b-a6b"
+  },
+  {
+   "id": "venus-35b-a3b",
+   "name": "Agent-Venus-35BA3B",
+   "task": "chat_vision",
+   "params": "35B-A3B MoE",
+   "engine": "qwen38_flash_next",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen4exp"
+    ],
+    "filename_patterns": [
+     "*Agent-Venus-35B*",
+     "*agent-venus-35b*"
+    ]
+   },
+   "huggingface": {
+    "repo": "bartowski/Agent-Venus-35BA3B-GGUF",
+    "repos": [
+     "bartowski/Agent-Venus-35BA3B-GGUF",
+     "inclusionAI/Agent-Venus-35BA3B"
+    ],
+    "url": "https://huggingface.co/bartowski/Agent-Venus-35BA3B-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q6_K",
+     "ROCmFP4",
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "F16",
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q4_0",
+     "Q4_1",
+     "Q5_0",
+     "Q2_K",
+     "Q3_K",
+     "IQ4_XS",
+     "IQ4_NL"
+    ],
+    "routed_experts": [
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q5_1",
+     "Q8_0",
+     "Q4_0",
+     "Q3_K",
+     "Q2_K",
+     "IQ4_XS"
+    ],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "mtp"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16",
+    "k8v4",
+    "k4v8",
+    "q4"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "mmproj": true,
+   "certified_quants": [],
+   "status": "experimental",
+   "default_subdir": "venus-35b-a3b"
+  },
+  {
    "id": "qwen4-35b-a3b",
    "name": "Qwen4 35B-A3B",
    "task": "chat",
