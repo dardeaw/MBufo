@@ -68,6 +68,36 @@ For reported coding-agent loops, also replay the affected workflow with
 Retain numerical quality tests and the standard speed benchmark. Keep these
 tests in `tests/functional/`, outside hosted model CI; avoid full sweeps.
 
+For any serving, model, speculative, tool, vision, or cache change, run the
+bundled live gate ([tools/ci/verify_live_gate.py](tools/ci/verify_live_gate.py),
+backed by `tools/mbufo/verify/`) against an isolated test server on
+`127.0.0.1:<port>` (never production `8741`) before reporting the change ready:
+
+```sh
+python3 tools/ci/verify_live_gate.py \
+  --url http://127.0.0.1:<port> \
+  --expect-speculative <off|mtp|dflash2|dspark> \
+  --expect-vision <on|off>
+```
+
+A live pass requires all five gates together—an HTTP 200 or single prompt reply
+is never sufficient:
+- **Speculative mode**: `draft_tokens > 0` when speculative decoding is active
+  (`0` when `off`).
+- **Clean output**: no leaked control tags, `U+FFFD`, private-use/garbage tokens,
+  or garbled refusals in `content` or `reasoning_content` across greedy/sampled
+  buffered and streamed responses.
+- **Tools**: `tool_choice: "none"` suppression, valid streamed `tool_calls` JSON
+  (greedy and sampled), and multi-turn `tool` result round-trip.
+- **Prompt cache**: non-zero `cached_tokens` on repeated/extended prefixes and
+  multi-turn tool loops with matching greedy answers and no `reservation_mismatch`.
+- **Vision**: image color verification for multimodal models, or clean 4xx
+  rejection for text-only models.
+
+Pair this live gate with `tools/bench/verify_suite.py` (`--validate-prefill`
+numeric cosine check and `tool_ladder`) and [docs/NEW_ENGINE_GUIDE.md](docs/NEW_ENGINE_GUIDE.md#5-verification)
+for engine launches.
+
 ## Profiling and kernels
 
 Apply [.agents/skills/optimize-kernel/SKILL.md](.agents/skills/optimize-kernel/SKILL.md).

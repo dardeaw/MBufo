@@ -1,0 +1,859 @@
+"""Modular live-server verification gates for MBufo."""
+
+from __future__ import annotations
+
+import base64
+import json
+import random
+import re
+import struct
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from mbufo import control_tokens
+
+from .client import (
+    LiveClient,
+    ServerError,
+    extract_cached_tokens,
+    extract_draft_counts,
+)
+
+ALL_SUITES = ("discovery", "text", "tools", "cache", "vision", "draft", "admin")
+
+LEAK_PATTERNS = (
+    "<|message_model|>",
+    "<|message_user|>",
+    "<|message_system|>",
+    "<|message_tool|>",
+    "<|content_thinking|>",
+    "<|content_text|>",
+    "<|content_invoke_tool_json|>",
+    "<|content_model_end_sampling|>",
+    "<|content_xml|>",
+    "<|end_message|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<tool_call>",
+    "</tool_call>",
+    "<｜DSML｜",
+    "<atem:",
+    control_tokens.kEndOfText,
+    control_tokens.kImStart,
+    control_tokens.kImEnd,
+    control_tokens.kVisionStart,
+    control_tokens.kVisionEnd,
+)
+
+GARBLED_PATTERNS = (
+    "appears garbled",
+    "might have been a bit garbled",
+    "mix of random words",
+    "random characters",
+    "cannot understand your message",
+)
+
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "unit": {"type": "string", "enum": ["C", "F"]},
+            },
+            "required": ["city", "unit"],
+        },
+    },
+}
+
+READ_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "description": "Read a text file and return its contents.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+}
+
+
+class GateFailure(AssertionError):
+    """Raised when a verification gate fails an invariant."""
+
+
+@dataclass
+class GateResult:
+    """Outcome of a single verification check."""
+
+    suite: str
+    name: str
+    status: str  # PASS | FAIL | SKIP
+    elapsed_s: float
+    detail: str
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class GateReport:
+    """Full live-gate verification report for one served model."""
+
+    url: str
+    model: str
+    results: list[GateResult] = field(default_factory=list)
+    draft_tokens: int = 0
+    draft_tokens_accepted: int = 0
+    speculative_mode: str = "unknown"
+    supports_images: bool | None = None
+
+    @property
+    def passed(self) -> bool:
+        return all(r.status != "FAIL" for r in self.results)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "model": self.model,
+            "passed": self.passed,
+            "speculative_mode": self.speculative_mode,
+            "supports_images": self.supports_images,
+            "draft_tokens": self.draft_tokens,
+            "draft_tokens_accepted": self.draft_tokens_accepted,
+            "results": [
+                {
+                    "suite": r.suite,
+                    "name": r.name,
+                    "status": r.status,
+                    "elapsed_s": round(r.elapsed_s, 3),
+                    "detail": r.detail,
+                    "metrics": r.metrics,
+                }
+                for r in self.results
+            ],
+        }
+
+
+def find_text_defect(text: str) -> str | None:
+    """Return a defect description if text leaks control tags or garbage."""
+    if not text:
+        return None
+    for pat in LEAK_PATTERNS:
+        if pat in text:
+            return f"leaked control tag {pat!r}"
+    low = text.lower()
+    for pat in GARBLED_PATTERNS:
+        if pat in low:
+            return f"garbled refusal pattern {pat!r}"
+    if "\ufffd" in text:
+        return "contains U+FFFD replacement character"
+    if re.search(r"[\ue000-\uf8ff]", text):
+        return f"contains private-use garbage in {text[:60]!r}"
+    if re.search(r"[\U00010000-\U0010ffff]", text.strip()[:8]):
+        return f"starts with stray supplementary token garbage {text[:40]!r}"
+    return None
+
+
+def assert_clean_text(text: str, what: str, allow_empty: bool = False) -> None:
+    """Assert text is non-empty (unless allowed), readable, and free of leaks/garble."""
+    if not text.strip():
+        if allow_empty:
+            return
+        raise GateFailure(f"{what} is empty")
+    defect = find_text_defect(text)
+    if defect:
+        raise GateFailure(f"{what}: {defect}")
+    if not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", text):
+        raise GateFailure(f"{what} has no readable characters: {text[:80]!r}")
+
+
+def make_split_png_b64(width: int = 128, height: int = 128) -> str:
+    """Build a crisp left-red / right-blue RGB PNG as a base64 string (stdlib only)."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    half = width // 2
+    row = b"\x00" + (b"\xff\x00\x00" * half) + (b"\x00\x00\xff" * (width - half))
+    raw = zlib.compress(row * height)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", raw)
+        + chunk(b"IEND", b"")
+    )
+    return base64.b64encode(png).decode("ascii")
+
+
+def _words(count: int, seed: int) -> str:
+    rng = random.Random(seed)
+    vocab = (
+        "alpha bravo charlie delta echo foxtrot golf "
+        "hotel india juliet kilo lima mike"
+    ).split()
+    return " ".join(f"{rng.choice(vocab)}{rng.randint(0, 99)}" for _ in range(count))
+
+
+def _check_weather_call(call: dict[str, Any]) -> dict[str, Any]:
+    fn = call.get("function") or {}
+    name = fn.get("name", "")
+    if name != "get_weather":
+        raise GateFailure(f"expected tool 'get_weather', got {name!r}")
+    raw_args = fn.get("arguments", "")
+    try:
+        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+    except ValueError as exc:
+        raise GateFailure(f"invalid tool JSON arguments {raw_args!r}: {exc}") from exc
+    if not isinstance(args, dict):
+        raise GateFailure(f"tool arguments must be JSON object, got {type(args).__name__}")
+    city = str(args.get("city", ""))
+    unit = str(args.get("unit", ""))
+    if "taipei" not in city.lower():
+        raise GateFailure(f"expected city Taipei, got {args!r}")
+    if unit != "C":
+        raise GateFailure(f"expected unit 'C', got {args!r}")
+    return args
+
+
+class _Runner:
+    def __init__(
+        self,
+        client: LiveClient,
+        model: str,
+        report: GateReport,
+        expect_speculative: str = "auto",
+        expect_vision: str = "auto",
+        max_tokens: int = 1024,
+        cache_words: int = 1200,
+        server_log: Path | None = None,
+        min_device_free_mib: int | None = None,
+        max_rss_mib: int | None = None,
+    ) -> None:
+        self.client = client
+        self.model = model
+        self.report = report
+        self.expect_speculative = expect_speculative
+        self.expect_vision = expect_vision
+        self.max_tokens = max_tokens
+        self.cache_words = cache_words
+        self.server_log = server_log
+        self.min_device_free_mib = min_device_free_mib
+        self.max_rss_mib = max_rss_mib
+        self.admin_snapshot: dict[str, Any] | None = None
+
+    def _track_usage(self, usage: dict[str, Any] | None) -> None:
+        p, a = extract_draft_counts(usage)
+        self.report.draft_tokens += p
+        self.report.draft_tokens_accepted += a
+
+    def _run_case(self, suite: str, name: str, fn: Callable[[], tuple[str, dict[str, Any]] | str]) -> None:
+        t0 = time.monotonic()
+        try:
+            out = fn()
+            if isinstance(out, tuple):
+                detail, metrics = out
+            else:
+                detail, metrics = out, {}
+            self.report.results.append(
+                GateResult(suite, name, "PASS", time.monotonic() - t0, detail, metrics)
+            )
+        except _SkipCase as skip:
+            self.report.results.append(
+                GateResult(suite, name, "SKIP", time.monotonic() - t0, str(skip))
+            )
+        except Exception as exc:
+            self.report.results.append(
+                GateResult(suite, name, "FAIL", time.monotonic() - t0, str(exc))
+            )
+
+    def run_discovery(self) -> None:
+        def _probe() -> tuple[str, dict[str, Any]]:
+            h = self.client.health()
+            if h.get("status") != "ok":
+                raise GateFailure(f"/health unexpected: {h!r}")
+            listing = self.client.models()
+            entries = [m for m in listing.get("data", []) if m.get("id") == self.model]
+            if not entries:
+                raise GateFailure(f"model {self.model!r} missing from /v1/models")
+            entry = entries[0]
+            modalities = (entry.get("architecture") or {}).get("input_modalities") or ["text"]
+            self.report.supports_images = "image" in modalities
+
+            admin = self.client.admin_models()
+            self.admin_snapshot = admin
+            spec_mode = "unknown"
+            kv = "unknown"
+            ctx = entry.get("context_length")
+            if admin is not None:
+                rows = [m for m in admin.get("models", []) if m.get("id") == self.model]
+                if rows:
+                    row = rows[0]
+                    spec_mode = str(row.get("speculative_mode") or "off")
+                    kv = str(row.get("kv_cache_quant") or "unknown")
+                    ctx = row.get("context_length", ctx)
+                    if "supports_images" in row:
+                        self.report.supports_images = bool(row["supports_images"])
+            self.report.speculative_mode = spec_mode
+            if (
+                self.expect_speculative != "auto"
+                and spec_mode != "unknown"
+                and spec_mode != self.expect_speculative
+            ):
+                raise GateFailure(
+                    f"expected speculative_mode={self.expect_speculative!r}, "
+                    f"loaded {spec_mode!r}"
+                )
+            return (
+                f"ctx={ctx} kv={kv} spec={spec_mode} modalities={modalities}",
+                {
+                    "context_length": ctx,
+                    "kv_cache_quant": kv,
+                    "speculative_mode": spec_mode,
+                    "input_modalities": modalities,
+                },
+            )
+
+        self._run_case("discovery", "health_and_metadata", _probe)
+
+    def run_text(self) -> None:
+        def _nonstream() -> str:
+            resp = self.client.chat(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": self.max_tokens,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Compute 1234 + 5678. Reply with just the number.",
+                        }
+                    ],
+                }
+            )
+            self._track_usage(resp.get("usage"))
+            choice = resp["choices"][0]
+            msg = choice["message"]
+            content = msg.get("content") or ""
+            reasoning = msg.get("reasoning_content") or ""
+            assert_clean_text(reasoning, "nonstream reasoning", allow_empty=True)
+            assert_clean_text(content, "nonstream content")
+            if "6912" not in content:
+                raise GateFailure(f"expected 6912 in {content!r}")
+            return f"finish={choice.get('finish_reason')}"
+
+        def _stream(temp: float, prompt: str, label: str) -> str:
+            st = self.client.chat_stream(
+                {
+                    "model": self.model,
+                    "temperature": temp,
+                    "top_p": 0.95 if temp > 0 else 1.0,
+                    "max_tokens": self.max_tokens,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+            )
+            self._track_usage(st.usage)
+            assert_clean_text(st.reasoning, f"{label} reasoning", allow_empty=True)
+            assert_clean_text(st.content, f"{label} content")
+            if st.finish_reason != "stop":
+                raise GateFailure(f"expected finish=stop, got {st.finish_reason!r}")
+            return f"finish={st.finish_reason} tokens={st.usage.get('completion_tokens')}"
+
+        def _stop() -> str:
+            resp = self.client.chat(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": self.max_tokens,
+                    "stop": ["5"],
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Count from 1 to 9 separated by spaces, nothing else.",
+                        }
+                    ],
+                }
+            )
+            self._track_usage(resp.get("usage"))
+            choice = resp["choices"][0]
+            msg = choice["message"]
+            content = msg.get("content") or ""
+            assert_clean_text(msg.get("reasoning_content") or "", "stop reasoning", allow_empty=True)
+            assert_clean_text(content, "stop content", allow_empty=True)
+            if "5" in content:
+                raise GateFailure(f"stop sequence '5' leaked into content: {content!r}")
+            if choice.get("finish_reason") != "stop":
+                raise GateFailure(f"expected finish=stop, got {choice.get('finish_reason')!r}")
+            return "stop sequence honoured"
+
+        def _max_tokens() -> str:
+            st = self.client.chat_stream(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": 8,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Write a long story about a lighthouse keeper.",
+                        }
+                    ],
+                }
+            )
+            self._track_usage(st.usage)
+            assert_clean_text(st.reasoning, "max_tokens reasoning", allow_empty=True)
+            assert_clean_text(st.content, "max_tokens content", allow_empty=True)
+            comp = (st.usage or {}).get("completion_tokens", 0)
+            if st.finish_reason != "length" or comp > 8:
+                raise GateFailure(
+                    f"expected finish=length and completion_tokens<=8, got finish={st.finish_reason!r} comp={comp}"
+                )
+            return f"finish=length completion_tokens={comp}"
+
+        self._run_case("text", "chat_nonstream_greedy", _nonstream)
+        self._run_case(
+            "text",
+            "chat_stream_greedy",
+            lambda: _stream(0.0, "Say hello in five words.", "stream_greedy"),
+        )
+        self._run_case(
+            "text",
+            "chat_stream_sampled",
+            lambda: _stream(0.4, "Name three colours, comma separated.", "stream_sampled"),
+        )
+        self._run_case("text", "stop_sequence", _stop)
+        self._run_case("text", "max_tokens", _max_tokens)
+
+    def run_tools(self) -> None:
+        weather_msgs = [
+            {
+                "role": "system",
+                "content": "You have tools. Call get_weather when asked about weather.",
+            },
+            {
+                "role": "user",
+                "content": "What is the weather in Taipei right now? Use Celsius.",
+            },
+        ]
+        captured_call: dict[str, Any] = {}
+
+        def _noop() -> str:
+            resp = self.client.chat(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": self.max_tokens,
+                    "tools": [WEATHER_TOOL],
+                    "tool_choice": "none",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Check the weather in Taipei or explain you cannot check right now.",
+                        }
+                    ],
+                }
+            )
+            self._track_usage(resp.get("usage"))
+            choice = resp["choices"][0]
+            msg = choice["message"]
+            tcs = msg.get("tool_calls") or []
+            if tcs or choice.get("finish_reason") == "tool_calls":
+                raise GateFailure(f"tool_choice=none emitted tool call: {tcs!r}")
+            assert_clean_text(msg.get("reasoning_content") or "", "tools_noop reasoning", allow_empty=True)
+            assert_clean_text(msg.get("content") or "", "tools_noop content")
+            return "tool_choice=none suppressed calls"
+
+        def _tool_stream(temp: float, label: str) -> str:
+            st = self.client.chat_stream(
+                {
+                    "model": self.model,
+                    "temperature": temp,
+                    "max_tokens": self.max_tokens,
+                    "tools": [WEATHER_TOOL],
+                    "tool_choice": "auto",
+                    "messages": weather_msgs,
+                }
+            )
+            self._track_usage(st.usage)
+            assert_clean_text(st.reasoning, f"{label} reasoning", allow_empty=True)
+            assert_clean_text(st.content, f"{label} content", allow_empty=True)
+            if st.reasoning.rstrip().endswith("get_weather"):
+                raise GateFailure("tool name leaked into reasoning_content")
+            if st.finish_reason != "tool_calls" or len(st.tool_calls) != 1:
+                raise GateFailure(
+                    f"expected 1 tool_call & finish=tool_calls, got n={len(st.tool_calls)} finish={st.finish_reason!r} content={st.content[:120]!r}"
+                )
+            args = _check_weather_call(st.tool_calls[0])
+            captured_call["call"] = st.tool_calls[0]
+            return f"args={json.dumps(args)}"
+
+        def _roundtrip() -> str:
+            call = captured_call.get("call") or {
+                "id": "call_gate_1",
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "arguments": '{"city":"Taipei","unit":"C"}',
+                },
+            }
+            msgs = weather_msgs + [
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or "call_gate_1",
+                    "name": "get_weather",
+                    "content": json.dumps(
+                        {"city": "Taipei", "temperature_c": 24, "condition": "sunny"}
+                    ),
+                },
+            ]
+            st = self.client.chat_stream(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": self.max_tokens,
+                    "tools": [WEATHER_TOOL],
+                    "messages": msgs,
+                }
+            )
+            self._track_usage(st.usage)
+            assert_clean_text(st.reasoning, "roundtrip reasoning", allow_empty=True)
+            assert_clean_text(st.content, "roundtrip content")
+            if st.finish_reason != "stop":
+                raise GateFailure(f"roundtrip finish_reason={st.finish_reason!r}")
+            if "24" not in st.content:
+                raise GateFailure(f"expected '24' in roundtrip reply: {st.content!r}")
+            return "tool result round-trip ok"
+
+        self._run_case("tools", "tools_noop", _noop)
+        self._run_case(
+            "tools", "tool_stream_greedy", lambda: _tool_stream(0.0, "tool_stream_greedy")
+        )
+        self._run_case(
+            "tools", "tool_stream_sampled", lambda: _tool_stream(0.4, "tool_stream_sampled")
+        )
+        self._run_case("tools", "tool_roundtrip", _roundtrip)
+
+    def run_cache(self) -> None:
+        def _prefix_reuse() -> tuple[str, dict[str, Any]]:
+            salt = str(int(time.time()))
+            prefix = (
+                f"Reference notes {salt}.\n"
+                + _words(self.cache_words, 17)
+                + "\nEnd of notes."
+            )
+            q_a = prefix + "\nQuestion: reply with OK and the reference number."
+            q_b = prefix + "\nQuestion: what reference number appeared at the top? Reply briefly."
+
+            r1 = self.client.chat(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": 64,
+                    "messages": [{"role": "user", "content": q_a}],
+                }
+            )
+            self._track_usage(r1.get("usage"))
+            u1 = r1.get("usage") or {}
+            p1 = int(u1.get("prompt_tokens") or 0)
+            c1 = (r1["choices"][0]["message"].get("content") or "").strip()
+            assert_clean_text(c1, "cache A cold", allow_empty=True)
+
+            r2 = self.client.chat(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": 64,
+                    "messages": [{"role": "user", "content": q_a}],
+                }
+            )
+            self._track_usage(r2.get("usage"))
+            u2 = r2.get("usage") or {}
+            cached2 = extract_cached_tokens(u2)
+            c2 = (r2["choices"][0]["message"].get("content") or "").strip()
+            assert_clean_text(c2, "cache A repeat", allow_empty=True)
+
+            r3 = self.client.chat(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": 64,
+                    "messages": [{"role": "user", "content": q_b}],
+                }
+            )
+            self._track_usage(r3.get("usage"))
+            u3 = r3.get("usage") or {}
+            cached3 = extract_cached_tokens(u3)
+            c3 = (r3["choices"][0]["message"].get("content") or "").strip()
+            assert_clean_text(c3, "cache B extend")
+
+            if p1 <= 0:
+                raise GateFailure(f"invalid prompt_tokens={p1}")
+            if cached2 < int(0.6 * p1):
+                raise GateFailure(
+                    f"repeat prompt did not hit cache: cached={cached2} prompt={p1}"
+                )
+            if cached3 < int(0.5 * p1):
+                raise GateFailure(
+                    f"extended prompt did not reuse shared prefix: cached={cached3} base_prompt={p1}"
+                )
+            if c1 and c2 and c1 != c2:
+                raise GateFailure(f"greedy repeat diverged: cold={c1!r} warm={c2!r}")
+            if salt not in c3:
+                raise GateFailure(f"cache B lost reference number {salt}: {c3!r}")
+            return (
+                f"prompt={p1} cached_repeat={cached2} cached_extend={cached3}",
+                {"prompt_tokens": p1, "cached_repeat": cached2, "cached_extend": cached3},
+            )
+
+        def _tool_loop_cache() -> tuple[str, dict[str, Any]]:
+            big = _words(self.cache_words, 23)
+            messages: list[dict[str, Any]] = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a coding agent. Call read_file once per turn for "
+                        "parts/a.txt, parts/b.txt, then answer how many files you read."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": "Read parts/a.txt then parts/b.txt one at a time, then reply with the count.",
+                },
+            ]
+            prompts: list[int] = []
+            cached: list[int] = []
+            for turn in range(1, 6):
+                st = self.client.chat_stream(
+                    {
+                        "model": self.model,
+                        "temperature": 0,
+                        "max_tokens": self.max_tokens,
+                        "tools": [READ_TOOL],
+                        "tool_choice": "auto",
+                        "messages": messages,
+                    }
+                )
+                self._track_usage(st.usage)
+                assert_clean_text(st.reasoning, f"loop turn {turn} reasoning", allow_empty=True)
+                prompts.append(int((st.usage or {}).get("prompt_tokens") or 0))
+                cached.append(extract_cached_tokens(st.usage))
+                if st.finish_reason != "tool_calls":
+                    assert_clean_text(st.content, "loop final content")
+                    break
+                if not st.tool_calls:
+                    raise GateFailure(f"turn {turn} finish=tool_calls with empty calls")
+                call = st.tool_calls[0]
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": st.content or None,
+                        "tool_calls": [call],
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": big + "\n" + _words(40, turn),
+                    }
+                )
+            if len(prompts) < 2:
+                raise GateFailure(f"tool loop ended too early: prompts={prompts}")
+            for i in range(1, len(prompts)):
+                if cached[i] < int(0.6 * prompts[i - 1]):
+                    raise GateFailure(
+                        f"turn {i + 1} re-prefilled history: cached={cached[i]} prev_prompt={prompts[i - 1]}"
+                    )
+            return (
+                f"turns={len(prompts)} prompts={prompts} cached={cached}",
+                {"prompts": prompts, "cached": cached},
+            )
+
+        def _server_log_cache() -> str:
+            if self.server_log is None:
+                raise _SkipCase("no --server-log given")
+            text = self.server_log.read_text(encoding="utf-8", errors="replace")
+            if "reservation_mismatch" in text:
+                raise GateFailure("server log contains reservation_mismatch")
+            return "no reservation_mismatch in server log"
+
+        self._run_case("cache", "prefix_reuse", _prefix_reuse)
+        self._run_case("cache", "tool_loop_cache", _tool_loop_cache)
+        if self.server_log is not None:
+            self._run_case("cache", "server_log_cache_audit", _server_log_cache)
+
+    def run_vision(self) -> None:
+        def _vision() -> str:
+            wants = self.expect_vision
+            has_img = self.report.supports_images
+            if wants == "on" and has_img is False:
+                raise GateFailure("model does not advertise image modality (--expect-vision on)")
+            use_vision = (wants == "on") or (wants == "auto" and bool(has_img))
+
+            b64 = make_split_png_b64()
+            payload = {
+                "model": self.model,
+                "temperature": 0,
+                "max_tokens": self.max_tokens,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{b64}"},
+                            },
+                            {
+                                "type": "text",
+                                "text": (
+                                    "What color is the left half and what color is the right half "
+                                    "of this image? Answer briefly using color names."
+                                ),
+                            },
+                        ],
+                    }
+                ],
+            }
+            if not use_vision:
+                try:
+                    self.client.chat(payload)
+                except ServerError as exc:
+                    if 400 <= exc.status < 500:
+                        return f"text-only model rejected image cleanly (HTTP {exc.status})"
+                    raise GateFailure(f"expected 4xx for text-only image request, got HTTP {exc.status}")
+                raise GateFailure("text-only model accepted image request with HTTP 200")
+
+            resp = self.client.chat(payload)
+            self._track_usage(resp.get("usage"))
+            msg = resp["choices"][0]["message"]
+            content = msg.get("content") or ""
+            assert_clean_text(msg.get("reasoning_content") or "", "vision reasoning", allow_empty=True)
+            assert_clean_text(content, "vision content")
+            low = content.lower()
+            if "red" not in low or "blue" not in low:
+                raise GateFailure(f"vision failed left-red/right-blue check: {content!r}")
+            return f"recognized red+blue ({content.strip()[:80]!r})"
+
+        self._run_case("vision", "image_color_split", _vision)
+
+    def run_draft(self) -> None:
+        def _draft_gate() -> tuple[str, dict[str, Any]]:
+            mode = self.report.speculative_mode
+            want = self.expect_speculative
+            proposed = self.report.draft_tokens
+            accepted = self.report.draft_tokens_accepted
+            metrics = {
+                "speculative_mode": mode,
+                "draft_tokens": proposed,
+                "draft_tokens_accepted": accepted,
+            }
+            if want == "off":
+                if proposed > 0:
+                    raise GateFailure(f"expected speculative=off, but executed {proposed} draft tokens")
+                return "speculative=off verified (0 draft_tokens)", metrics
+            if want != "auto":
+                if proposed <= 0:
+                    raise GateFailure(
+                        f"expected speculative={want!r} to execute drafts, got draft_tokens=0"
+                    )
+                return f"mode={mode} draft_tokens={proposed} accepted={accepted}", metrics
+            # auto mode
+            if mode == "off":
+                if proposed > 0:
+                    raise GateFailure(f"loaded speculative_mode=off, yet draft_tokens={proposed}")
+                return "loaded mode=off (0 draft_tokens)", metrics
+            if mode == "unknown":
+                if proposed > 0:
+                    return f"draft_tokens={proposed} accepted={accepted} (no /admin/models)", metrics
+                raise _SkipCase("speculative_mode unknown (/admin/models unavailable) and draft_tokens=0")
+            if proposed <= 0:
+                raise GateFailure(
+                    f"loaded speculative_mode={mode!r}, but draft_tokens=0 (draft not actually running)"
+                )
+            return f"mode={mode} draft_tokens={proposed} accepted={accepted}", metrics
+
+        self._run_case("draft", "speculative_execution", _draft_gate)
+
+    def run_admin(self) -> None:
+        def _admin() -> tuple[str, dict[str, Any]]:
+            admin = self.admin_snapshot if self.admin_snapshot is not None else self.client.admin_models()
+            if admin is None:
+                raise _SkipCase("/admin/models not exposed (404)")
+            loading = admin.get("loading") or {}
+            if loading.get("active"):
+                raise GateFailure(f"loading still active: {loading!r}")
+            mem = admin.get("memory") or {}
+            rss = mem.get("process_rss_mib")
+            dev_free = mem.get("device_free_mib")
+            if self.min_device_free_mib is not None and (dev_free or 0) < self.min_device_free_mib:
+                raise GateFailure(
+                    f"device_free_mib={dev_free} < min {self.min_device_free_mib}"
+                )
+            if self.max_rss_mib is not None and (rss or 0) > self.max_rss_mib:
+                raise GateFailure(f"process_rss_mib={rss} > max {self.max_rss_mib}")
+            return (
+                f"rss={rss}MiB device_free={dev_free}MiB loaded={len(admin.get('models') or [])}",
+                {"process_rss_mib": rss, "device_free_mib": dev_free},
+            )
+
+        self._run_case("admin", "memory_and_state", _admin)
+
+
+class _SkipCase(Exception):
+    """Internal signal for non-applicable optional checks."""
+
+
+def run_live_gate(
+    client: LiveClient,
+    model: str,
+    suites: tuple[str, ...] = ALL_SUITES,
+    expect_speculative: str = "auto",
+    expect_vision: str = "auto",
+    max_tokens: int = 1024,
+    cache_words: int = 1200,
+    server_log: Path | None = None,
+    min_device_free_mib: int | None = None,
+    max_rss_mib: int | None = None,
+) -> GateReport:
+    """Run the selected verification suites against one served model."""
+    report = GateReport(url=client.base_url, model=model)
+    runner = _Runner(
+        client=client,
+        model=model,
+        report=report,
+        expect_speculative=expect_speculative,
+        expect_vision=expect_vision,
+        max_tokens=max_tokens,
+        cache_words=cache_words,
+        server_log=server_log,
+        min_device_free_mib=min_device_free_mib,
+        max_rss_mib=max_rss_mib,
+    )
+    wanted = set(suites)
+    if "discovery" in wanted:
+        runner.run_discovery()
+    if "text" in wanted:
+        runner.run_text()
+    if "tools" in wanted:
+        runner.run_tools()
+    if "cache" in wanted:
+        runner.run_cache()
+    if "vision" in wanted:
+        runner.run_vision()
+    if "draft" in wanted:
+        runner.run_draft()
+    if "admin" in wanted:
+        runner.run_admin()
+    return report

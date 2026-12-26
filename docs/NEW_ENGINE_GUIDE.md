@@ -326,9 +326,23 @@ Smallest check that covers the change; model-level checks before performance.
 | Concurrent cold prefill | 4 clients with unique prompts, `max_tokens=1`, tok/s over all prompt tokens versus one at a time; greedy output equal to sequential; a tie or better is kept, a loss is not shipped. Never quote a prompt-cache hit as prefill speed |
 | Prompt cache / shared prefix | repeat and shared-head prompts report cached tokens, output byte-identical to a cold run, no `reservation_mismatch` in the log |
 | Serving | direct versus HTTP, concurrent independent requests, cancellation, multi-turn reuse, restart with disk cache |
+| Live preflight gate | unified live check via `tools/ci/verify_live_gate.py` (`tools/mbufo/verify/`): `/health` + `/v1/models` + `/admin/models` metadata, speculative `draft_tokens > 0` check, clean-text / anti-garble & control-tag leak check across greedy/sampled streams, tool calling (`none` / streaming / round-trip), prompt-cache reuse (`cached_tokens`), and vision color split (or clean 4xx rejection for text-only models) |
 | Contracts | the registry accepts the model (attention, MoE, continuation validation), `tools/bench/moe_contract_check`, `tools/bench/attn_contract_check` |
 | Retrieval | a needle recall test at 32K / 128K and at the engine's maximum length for every KV mode the model offers |
 | Performance | one comparable release build, prefill and decode per context depth, timings per request and phase with 5% and 3 ms tolerance, never averaged |
+
+### Unified verification entrypoint (`tools/mbufo/verify/`)
+
+Before reporting a new engine or runtime change as ready, run the bundled live gate against an isolated test server (`python3 tools/ci/verify_live_gate.py` or `PYTHONPATH=tools python3 -m mbufo.verify`):
+
+```sh
+python3 tools/ci/verify_live_gate.py \
+  --url http://127.0.0.1:18741 \
+  --expect-speculative mtp \
+  --expect-vision on
+```
+
+Use `--expect-speculative off` for AR runs and `--expect-vision off` for text-only models. Pair this live gate with `tools/bench/verify_suite.py` (`--validate-prefill` numeric cosine check and `tool_ladder`) and `tests/functional/run.py` for full SDK/cache/disk-restart regression suites.
 
 A skip caused by a missing model or device is not a pass. "It returned 200" is
 not a pass. Record metric, threshold, date, binary revision and the exact
@@ -343,6 +357,7 @@ build, registration, smoke on an isolated port, docs, known gaps) and add:
 - [ ] Section 2 answers written in the model card (attention groups, MoE
       geometry, formats, continuation, speculation, KV modes, batching).
 - [ ] Registry validation passes at load (no contract problems).
+- [ ] Unified live gate passes on an isolated port (`python3 tools/ci/verify_live_gate.py --url http://127.0.0.1:<port> --expect-speculative <mode> --expect-vision <on|off>`).
 - [ ] `docs/models/<model>/` has `README.md`, `BENCHMARKS.md`, `QUALITY.md`; missing cells are marked TODO.
 - [ ] Every accepted gap is listed in the card (unmeasured timings, unsupported
       modes, refused options).
