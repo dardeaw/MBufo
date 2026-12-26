@@ -6,7 +6,7 @@ Weights:
 `Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf` (+ Engram shard 2 `F8_E4M3` on local NVMe) +
 `AngelSlim/Hy4-flash-DFly2-B6` (`model.safetensors`, KV/Index share, `conf = 0`, `anchor = 0`),
 `--kv-quant f16` (native fallback), `-c 262144` (`--sessions 1`) / `-c 8192` (`--sessions 8`),
-thinking off for `v2fast_bench.py`, `IndexerScoreWmma` enabled on `gfx1151`.
+thinking off for `v2fast_bench.py`.
 
 ## Memory footprint & cold load
 
@@ -15,31 +15,39 @@ thinking off for `v2fast_bench.py`, `IndexerScoreWmma` enabled on `gfx1151`.
 | `--sessions 1 -c 262144` + DFly2-B6 | 105,565 / 122,880 MiB | ~16.9 GiB | 17.8 s |
 | `--sessions 8 -c 8192` + DFly2-B6 | 109,291 / 122,880 MiB | ~13.3 GiB | 21.7 s |
 
-Target model weights occupy `90.91 GiB` resident (41 MoE routers kept in BF16,
+Target model weights occupy `90.91 GiB` resident (41 MoE routers kept in BF16 with pre-converted FP16 copy in the second half of the allocation,
 103 MiB LM-head screening sketch, built-in `nextn` 3.71 GiB layer stays on disk);
 DFly2-B6 adds `1,950.99 MiB`.
 
 ## Single-stream cold prefill, 2K to 250K (`v2fast_bench.py`, `-c 262144`, `--sessions 1`)
 
 Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
-`prompt_tokens_per_second`, one request per rung (`IndexerScoreWmma` active):
+`prompt_tokens_per_second`, one request per rung (default runtime configuration,
+`kMaxChunk = 8192`):
 
-| Target | Actual tokens | Prefill | Wall | Baseline (FP32 indexer) | Delta |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 2048 | 1,623 | 718.4 tok/s | 2.3 s | 711.5 tok/s | +1.0% |
-| 4096 | 4,003 | 780.2 tok/s | 5.2 s | 764.8 tok/s | +2.0% |
-| 8192 | 8,163 | 783.0 tok/s | 10.5 s | 726.7 tok/s | +7.7% |
-| 16384 | 16,858 | 753.9 tok/s | 22.4 s | 694.8 tok/s | +8.5% |
-| 32768 | 32,248 | 746.4 tok/s | 43.3 s | 594.1 tok/s | **+25.6%** |
-| 65536 | 66,505 | 727.6 tok/s | 91.5 s | 528.2 tok/s (51K tok) | **+37.8%** |
-| 131072 | 129,136 | 700.1 tok/s | 184.5 s | — | — |
-| 250000 | 249,982 | 639.9 tok/s | 390.8 s | — | — |
+| Target | Actual tokens | Prefill | Wall | Notes |
+| --- | ---: | ---: | ---: | --- |
+| 2048 | 1,624 | 872.6 tok/s | 1.9 s | Single pass (`overlap_shared` active for `n < 4096`) |
+| 4096 | 4,128 | 968.6 tok/s | 4.4 s | Single pass |
+| 8192 | 8,214 | 961.2 tok/s | 8.6 s | 2 passes (`8,192 + 22` tail) |
+| 16384 | 16,389 | 948.1 tok/s | 17.3 s | 3 passes (`8,192 + 8,192 + 5` tail) |
+| 32768 | 33,226 | 927.0 tok/s | 35.9 s | 5 passes (`4 x 8,192 + 458` tail) |
+| 65536 | 65,525 | 889.0 tok/s | 73.8 s | 8 passes |
+| 131072 | 125,294 | 835.3 tok/s | 150.1 s | 16 passes |
+| 250000 | 250,029 | 752.6 tok/s | 332.3 s | 31 passes |
 
-Standalone `hy4_indexer_score` microbenchmark (`n = 4096` tokens x 11 layers):
-`326 -> 26 ms` at 4K (**12.5x**), `1,311 -> 101 ms` at 16K (**13.0x**),
-`2,619 -> 206 ms` at 32K (**12.7x**), `4,809 -> 405 ms` at 65K (**11.9x**).
-Numerical parity vs CPU FP32 reference: `cos = 0.99999995`, `inf_mismatch = 0`,
-`max_abs = 0.007814`.
+Single-pass `8K` (`n = 8,174`, fits within `kMaxChunk = 8192` without a tail pass) reaches
+`980.3–1,013.4 tok/s` (`8.07–8.34 s` warm-to-cold range). Diverse source-code prompts reach
+`980.1 tok/s` at `n = 5,884` and `975.2 tok/s` at `n = 7,963`.
+
+Key prefill kernels enabled by default on `gfx1151`:
+
+- `MlaPrefill32_T32_2WG` (`kTile = 32`, `no-real-true16`, `exp2f`, `__launch_bounds__(256, 4)`).
+- `MlaAbsorbT` (fused `q_rope`, reusing `xs` LDS for RoPE `cos/sin`).
+- `IndexerScoreWmma` (WMMA FP16 sparse indexer scoring; standalone `n = 4096` x 11 layers: `326 -> 26 ms`, `cos = 0.99999995`, `inf_mismatch = 0`).
+- `KLoop` XOR-swizzled `kPitch = 64` FP16 staging (32 KiB double-buffer in `dense_f16_kernel`).
+- `regw_q8_ag_kernel` (`attn_gate`, `cr = 4, ct = 8`) and `regw_f16_kernel` (FP16 routers).
+- `RouteFast512` (single-wave32 exact tie-broken top-16 routing), BF16 `s.h` hyper-connection residual (`HcMixVec8_BF16` + `HcApplyVec8_BF16`), and FP16 batched intermediates (`s.q`, `s.gate`, `s.ffn_a`, `s.y`, `s.shared` for `n >= 4096` non-Engram boundaries; override with `HY4_HC_BF16=0` or `HY4_NO_OVERLAP=0`).
 
 ## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
@@ -48,11 +56,11 @@ Server-side `completion_tokens_per_second`, DFly2-B6 on via
 
 | Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | --- |
-| prose | default | 256 | 19.77 tok/s | 124 / 646 (19.2%) |
-| fibonacci | default | 256 | 45.84 tok/s | 201 / 273 (73.6%) |
-| json | default | 57 | 30.04 tok/s | 39 / 95 (41.1%) |
-| greedy code | default | 128 | 52.48 tok/s | 103 / 122 (84.4%) |
-| repetitive | default | 29 | 44.07 tok/s | 24 / 35 (68.6%) |
+| prose | default | 256 | 19.08 tok/s | 119 / 680 (17.5%) |
+| fibonacci | default | 256 | 45.53 tok/s | 201 / 273 (73.6%) |
+| json | default | 26 | 32.91 tok/s | 20 / 40 (50.0%) |
+| greedy code | default | 128 | 52.42 tok/s | 103 / 122 (84.4%) |
+| repetitive | default | 30 | 31.71 tok/s | 22 / 50 (44.0%) |
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 

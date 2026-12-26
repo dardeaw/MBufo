@@ -85,6 +85,29 @@ int hy4_hc_post_pre(const float* y, const float* post_prev, float* h,
  * directly from registers for hc == 4 && dim <= 3072 (avoiding the DRAM
  * round-trip through x_scratch). Bit-identical to hy4_hc_post_pre /
  * hy4_hc_pre followed by hy4_rms_norm_half. */
+int hy4_hc_init_bf16(const float* x, uint16_t* h, uint32_t n, uint32_t hc,
+                     uint32_t dim, hipStream_t stream);
+int hy4_hc_post_bf16(const float* y, const uint16_t* residual, const float* post,
+                     uint16_t* h, uint32_t n, uint32_t hc, uint32_t dim,
+                     hipStream_t stream);
+int hy4_hc_post_pre_norm_bf16_yh(const uint16_t* y_h, const float* post_prev,
+                                 uint16_t* h, const float* fn, const float* scale,
+                                 const float* base, float* out, uint16_t* out_half,
+                                 const float* out_norm, float* post, uint32_t n,
+                                 uint32_t hc, uint32_t dim, float eps,
+                                 float hc_eps, float magnitude,
+                                 hipStream_t stream);
+int hy4_hc_post_pre_norm_bf16(const float* y, const float* post_prev,
+                              uint16_t* h, const float* fn, const float* scale,
+                              const float* base, float* out, uint16_t* out_half,
+                              const float* out_norm, float* post, uint32_t n,
+                              uint32_t hc, uint32_t dim, float eps,
+                              float hc_eps, float magnitude,
+                              hipStream_t stream);
+int hy4_engram_apply_bf16(uint16_t* h, const float* kv, const float* gate_w,
+                          const float* hc_scale, const float* gamma,
+                          const float* any, uint32_t n, uint32_t hc,
+                          uint32_t dim, float eps, hipStream_t stream);
 int hy4_hc_post_pre_norm(const float* y, const float* post_prev, float* h,
                          const float* fn, const float* scale, const float* base,
                          float* x_scratch, float* out, uint16_t* out_half,
@@ -215,6 +238,17 @@ int hy4_q8_0_split(const void* src, uint64_t blocks, uint16_t* q, float* d,
 int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
                    uint16_t* out, uint32_t n, uint32_t heads, uint32_t nope,
                    uint32_t n_rot, uint32_t kv_lora, hipStream_t stream);
+int hy4_mla_absorb_rope(const uint16_t* wq, const float* wd, const float* q,
+                        uint16_t* out, uint32_t n, uint32_t heads,
+                        uint32_t nope, uint32_t n_rot, uint32_t kv_lora,
+                        const int32_t* pos, const int32_t* pos_hw,
+                        float rope_base, hipStream_t stream);
+int hy4_mla_absorb_rope_f16(const uint16_t* wq, const float* wd,
+                            const uint16_t* q, uint16_t* out, uint32_t n,
+                            uint32_t heads, uint32_t nope, uint32_t n_rot,
+                            uint32_t kv_lora, const int32_t* pos,
+                            const int32_t* pos_hw, float rope_base,
+                            hipStream_t stream);
 
 /* Rotates consecutive pairs (rope type NORM) of the last n_rot values of
  * each of `heads` rows per token: row (t, h) starts at x + t * tok_stride +
@@ -337,6 +371,9 @@ int hy4_swiglu(const float* gate, const float* up, const float* route_w, float* 
                uint32_t dim, float limit, hipStream_t stream);
 /* hy4_swiglu rounded to binary16 after the FP32 product (matches feeding
  * hy4_swiglu's output into hy4_f16_dense). */
+int hy4_swiglu_half_from_half(const uint16_t* gate_h, const uint16_t* up_h,
+                              uint16_t* y_half, uint32_t n, uint32_t dim,
+                              hipStream_t stream);
 int hy4_swiglu_half(const float* gate, const float* up, const float* route_w,
                     uint16_t* y_half, uint32_t rows, uint32_t dim, float limit,
                     hipStream_t stream);
@@ -351,6 +388,9 @@ int hy4_route(const float* logits, const float* bias, int32_t* ids, float* weigh
 int hy4_sum_slots(const float* y, float* out, uint32_t n, uint32_t k, uint32_t dim, hipStream_t stream);
 /* hy4_sum_slots rounded to binary16 after the FP32 sum (matches feeding
  * hy4_sum_slots's output into hy4_f16_dense). */
+int hy4_sum_slots_half_from_half(const uint16_t* y, uint16_t* out_half,
+                                 uint32_t n, uint32_t k, uint32_t dim,
+                                 hipStream_t stream);
 int hy4_sum_slots_half(const float* y, uint16_t* out_half, uint32_t n,
                        uint32_t k, uint32_t dim, hipStream_t stream);
 
@@ -358,6 +398,11 @@ int hy4_sum_slots_half(const float* y, uint16_t* out_half, uint32_t n,
 int hy4_add(const float* a, const float* b, float* out, uint64_t count, hipStream_t stream);
 /* out[r] = rms_norm(a[r] + b[r], weight, eps) for rows of dim floats (out may
  * alias a or b). Bit-identical to hy4_add + hy4_rms_norm. */
+int hy4_add_rms_norm_half(const uint16_t* a_h, const uint16_t* b_h,
+                          const float* weight, uint16_t* out_h, uint32_t n,
+                          uint32_t dim, float eps, hipStream_t stream);
+int hy4_rms_norm_f16_inplace(uint16_t* x_h, const float* weight, uint32_t n,
+                             uint32_t dim, float eps, hipStream_t stream);
 int hy4_add_rms_norm(const float* a, const float* b, const float* weight,
                      float* out, uint32_t rows, uint32_t dim, float eps,
                      hipStream_t stream);
@@ -508,6 +553,14 @@ int hy4_sgemm_nt(const float* x, const float* w, float* y, uint32_t n,
                  uint32_t m, uint32_t k, hipStream_t stream);
 /* hy4_sgemm_nt for BF16 w: each weight widens exactly to FP32, so the result
  * equals hy4_sgemm_nt on the widened weights. */
+int hy4_bf16_to_f16(const uint16_t* src, uint16_t* dst, uint64_t count,
+                    hipStream_t stream);
+int hy4_sgemm_nt_f16_f16x(const uint16_t* x_half, const uint16_t* w_half,
+                          float* y, uint32_t n, uint32_t m, uint32_t k,
+                          hipStream_t stream);
+int hy4_sgemm_nt_bf16_f16x(const uint16_t* x_half, const uint16_t* w,
+                           float* y, uint32_t n, uint32_t m, uint32_t k,
+                           hipStream_t stream);
 int hy4_sgemm_nt_bf16(const float* x, const uint16_t* w, float* y, uint32_t n,
                       uint32_t m, uint32_t k, hipStream_t stream);
 /* hy4_sgemm_nt for binary16 w, which also widens exactly to FP32. */
@@ -529,6 +582,7 @@ int hy4_f32_to_bf16(const float* src, uint64_t count, uint16_t* dst,
  * k of 256; returns 1 otherwise or for other types. */
 #define HY4_F16_X_HALF 1u
 #define HY4_F16_OUT_HALF 2u
+#define HY4_F16_GATE_HALF 4u
 int hy4_f16_dense(int type, const void* w, const void* x, void* out, uint32_t m,
                   uint32_t n, uint32_t k, uint32_t groups, uint32_t io,
                   hipStream_t stream);
@@ -551,6 +605,11 @@ int hy4_f16_dense_pair(int type, const void* w1, void* out1, uint32_t m1,
  * (and w_up). With w_up, y (FP16 bits) [s, r] = route_w[s] *
  * silu(min(gate, limit)) * clamp(up, +-limit) (no clamp for limit <= 0);
  * without it, y (FP32) [s, r] = (W x)[r]. Non-finite products read as 0. */
+int hy4_f16_routed_half(int type, const void* w, uint64_t expert_bytes,
+                        const void* x, uint32_t x_div, const int32_t* rows,
+                        const int32_t* bounds, const int32_t* tiles,
+                        uint32_t n_tiles, void* y_half, uint32_t m, uint32_t k,
+                        hipStream_t stream);
 int hy4_f16_routed(int type, const void* w, const void* w_up,
                    uint64_t expert_bytes, const void* x, uint32_t x_div,
                    const int32_t* rows, const int32_t* bounds,

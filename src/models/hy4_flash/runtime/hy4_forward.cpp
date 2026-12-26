@@ -28,6 +28,22 @@ namespace mbufo::models::hy4_flash {
 
 namespace {
 
+bool Hy4HcBf16Enabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("HY4_HC_BF16");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  return enabled;
+}
+
+bool Hy4NoOverlapEnabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("HY4_NO_OVERLAP");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  return enabled;
+}
+
 // The reference Engram norms leave eps unset: the FP32 machine epsilon.
 constexpr float kEngramEps = 1.1920929e-07f;
 
@@ -110,7 +126,10 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
       HY4_CHECK(hy4_gemv_float(w.type, w.data, x, y, m, k, n, stream));
       return true;
     case HY4_TYPE_BF16:
-      if (batched)
+      if (batched && xh && m % 16 == 0 && k % 64 == 0)
+        HY4_CHECK(hy4_sgemm_nt_bf16_f16x(
+            xh, static_cast<const std::uint16_t*>(w.data), y, n, m, k, stream));
+      else if (batched)
         HY4_CHECK(hy4_sgemm_nt_bf16(
             x, static_cast<const std::uint16_t*>(w.data), y, n, m, k, stream));
       else
@@ -661,10 +680,11 @@ bool Model::RouterToBf16(std::string* error) {
       return Fail(error, "hy4: router conversion failed");
     if (flag)
       continue;
-    // The BF16 rows take the first half of the tensor's own allocation.
-    if (hipMemcpyAsync(const_cast<void*>(w.data), tmp,
-                       count * sizeof(std::uint16_t), hipMemcpyDeviceToDevice,
-                       stream_) != hipSuccess)
+    // First half = BF16 (decode); second half = FP16 (prefill WMMA, zero conversion!).
+    auto* dst16 = static_cast<std::uint16_t*>(const_cast<void*>(w.data));
+    if (hipMemcpyAsync(dst16, tmp, count * sizeof(std::uint16_t),
+                       hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
+        hy4_bf16_to_f16(dst16, dst16 + count, count, stream_) != 0)
       return Fail(error, "hy4: router conversion failed");
     w.type = HY4_TYPE_BF16;
     ++converted;
@@ -1513,13 +1533,21 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                          hipMemcpyDeviceToDevice, st));
     }
   }
-  HY4_CHECK(hy4_hc_init(s.x, s.h, n, c.hc, c.n_embd, st));
+  const bool kHcBf16 = Hy4HcBf16Enabled();
+  const bool h_bf16 = kHcBf16 && batched && n >= 8 && c.hc == 4 &&
+                      c.n_embd == 3072 && !first.probe_;
+  auto* h_b = reinterpret_cast<std::uint16_t*>(s.h);
+  if (h_bf16)
+    HY4_CHECK(hy4_hc_init_bf16(s.x, h_b, n, c.hc, c.n_embd, st));
+  else
+    HY4_CHECK(hy4_hc_init(s.x, s.h, n, c.hc, c.n_embd, st));
 
   // A half's hy4_hc_post is deferred into the next pre-mix
   // (hy4_hc_post_pre_norm) unless something reads h in between. Decode passes
   // also defer the half's output norm (weight y_norm) and run the boundary,
   // norms included, as hy4_hc_decode.
   bool post_pending = false;
+  bool y_is_half = false;
   const float* y_norm = nullptr;
   // The boundary into a half (or the head): pre-mix and norm directly into
   // s.cur / s.cur_half.
@@ -1535,8 +1563,22 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                            base.f32(), s.x, s.cur, norm.f32(), post, n, c.hc,
                            c.n_embd, c.rms_eps, c.hc_eps, magnitude, st);
     }
+    const bool use_yh = y_is_half;
+    y_is_half = false;
+    if (h_bf16) {
+      if (use_yh)
+        return hy4_hc_post_pre_norm_bf16_yh(
+            y ? reinterpret_cast<const std::uint16_t*>(s.y) : nullptr, s.post,
+            h_b, fn.f32(), scale.f32(), base.f32(),
+            need_f32 ? s.cur : nullptr, half ? s.cur_half : nullptr, norm.f32(),
+            post, n, c.hc, c.n_embd, c.rms_eps, c.hc_eps, magnitude, st);
+      return hy4_hc_post_pre_norm_bf16(
+          y, s.post, h_b, fn.f32(), scale.f32(), base.f32(),
+          need_f32 ? s.cur : nullptr, half ? s.cur_half : nullptr, norm.f32(),
+          post, n, c.hc, c.n_embd, c.rms_eps, c.hc_eps, magnitude, st);
+    }
     return hy4_hc_post_pre_norm(
-        y, s.post, s.h, fn.f32(), scale.f32(), base.f32(), s.x,
+        y, s.post, s.h, fn.f32(), scale.f32(), base.f32(), batched ? nullptr : s.x,
         need_f32 ? s.cur : nullptr, half ? s.cur_half : nullptr, norm.f32(),
         post, n, c.hc, c.n_embd, c.rms_eps, c.hc_eps, magnitude, st);
   };
@@ -1557,6 +1599,8 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       return 1;
     y_norm = nullptr;
     post_pending = false;
+    if (h_bf16)
+      return hy4_hc_post_bf16(s.y, h_b, s.post, h_b, n, c.hc, c.n_embd, st);
     return hy4_hc_post(s.y, s.h, s.post, s.h, n, c.hc, c.n_embd, st);
   };
 
@@ -1591,9 +1635,14 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
         return false;
       }
       HY4_CHECK(hy4_add_bias_rows(s.engram_kv, l.engram_kv_b.f32(), n, c.hc + 1, c.n_embd, st));
-      HY4_CHECK(hy4_engram_apply(s.h, s.engram_kv, l.engram_gate.f32(), l.engram_hc_scale.f32(),
-                                 l.engram_pre_gamma.f32(), s.engram_any + std::size_t(e) * n, n, c.hc, c.n_embd,
-                                 kEngramEps, st));
+      if (h_bf16)
+        HY4_CHECK(hy4_engram_apply_bf16(h_b, s.engram_kv, l.engram_gate.f32(), l.engram_hc_scale.f32(),
+                                        l.engram_pre_gamma.f32(), s.engram_any + std::size_t(e) * n, n, c.hc, c.n_embd,
+                                        kEngramEps, st));
+      else
+        HY4_CHECK(hy4_engram_apply(s.h, s.engram_kv, l.engram_gate.f32(), l.engram_hc_scale.f32(),
+                                   l.engram_pre_gamma.f32(), s.engram_any + std::size_t(e) * n, n, c.hc, c.n_embd,
+                                   kEngramEps, st));
     }
 
     const bool attn_needs_f32 = c.has_indexer[il] || reads_f32(l.wq_a) ||
@@ -1604,16 +1653,29 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       return false;
     // Attention normed s.y in batched passes only.
     post_pending = true;
+    y_is_half = h_bf16 && l.wo.type != kTypeExl3 && c.n_embd % 8 == 0 &&
+                c.n_embd <= 4096 && n >= 4096;
     if (!batched)
       y_norm = l.attn_post_norm.f32();
 
+    const bool router_reads_f32 =
+        il >= c.n_dense_lead &&
+        (!(l.gate_inp.type == HY4_TYPE_BF16 && c.n_expert % 16 == 0 &&
+           c.n_embd % 64 == 0) ||
+         reads_f32(l.routed_down) || reads_f32(l.gate_shexp) ||
+         reads_f32(l.up_shexp));
     const bool ffn_needs_f32 =
-        il >= c.n_dense_lead || reads_f32(l.ffn_gate) || reads_f32(l.ffn_up);
+        router_reads_f32 || (il < c.n_dense_lead && (reads_f32(l.ffn_gate) || reads_f32(l.ffn_up)));
     HY4_CHECK(boundary(l.hc_ffn_fn, l.hc_ffn_scale, l.hc_ffn_base, s.post,
                        c.hc_magnitude, l.ffn_norm, true, ffn_needs_f32));
     if (!first.Ffn(il, n, error))
       return false;
     post_pending = true;
+    y_is_half = h_bf16 && il >= c.n_dense_lead && n >= 4096 &&
+                (il + 1 < c.n_layer && c.EngramIndex(il + 1) < 0) &&
+                l.gate_exps.type != kTypeExl3 && l.routed_up.type != kTypeExl3 &&
+                l.down_shexp.type != kTypeExl3 && c.n_embd % 8 == 0 &&
+                c.n_embd <= 4096;
     // Ffn normed s.y in batched passes only (fused with residual add on MoE).
     if (!batched)
       y_norm = l.ffn_post_norm.f32();
@@ -1890,6 +1952,7 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
     return false;
   const std::int32_t* hw = s.rope_3d ? s.rope_hw : nullptr;
   const bool fused_kv_store = !batched && parts.size() == 1;
+  const bool q_is_half = batched && (l.wq_b.type == HY4_TYPE_Q8_0) && qr_half != nullptr && (heads * c.head_k) % 16 == 0 && c.q_lora % 256 == 0;
   if (!batched) {
     // Decode: both latent norms, key rope and (for single-session passes)
     // binary16 KV cache store in one launch, then query rope into qfull.
@@ -1912,16 +1975,20 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   } else {
     HY4_CHECK(hy4_rms_norm_half(s.qr, l.q_a_norm.f32(), s.qr, s.qr_half, n,
                                 c.q_lora, c.q_lora, c.rms_eps, st));
-    if (!MatVec(l.wq_b, s.qr, s.q, heads * c.head_k, c.q_lora, n, ex, error,
-                qr_half))
+    if (q_is_half) {
+      HY4_CHECK(hy4_f16_dense(l.wq_b.type, l.wq_b.data, qr_half,
+                              reinterpret_cast<std::uint16_t*>(s.q),
+                              heads * c.head_k, n, c.q_lora, 1,
+                              HY4_F16_X_HALF | HY4_F16_OUT_HALF, st));
+    } else if (!MatVec(l.wq_b, s.qr, s.q, heads * c.head_k, c.q_lora, n, ex,
+                       error, qr_half)) {
       return false;
+    }
     HY4_CHECK(hy4_rms_norm(s.kva, l.kv_a_norm.f32(), s.kva, n, c.kv_lora, dk,
                            c.rms_eps, st));
     HY4_CHECK(hy4_rope_3d(s.kva, s.rope, hw, n, 1, dk, 0, c.kv_lora, c.n_rot,
                           base, st));
-    HY4_CHECK(hy4_rope_3d(s.q, s.rope, hw, n, heads,
-                          std::uint64_t{heads} * c.head_k, c.head_k, nope,
-                          c.n_rot, base, st));
+    // q RoPE is fused into hy4_mla_absorb_rope below (avoids extra DRAM pass).
   }
 
   // Absorb wk_b into the query: q_abs[h] = wk_b[h] (512 x 192) q_nope[h].
@@ -1929,8 +1996,14 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   // Prefill passes hand MlaPrefill binary16 queries in qfull's storage.
   auto* qh = reinterpret_cast<std::uint16_t*>(s.qfull);
   if (batched) {
-    HY4_CHECK(hy4_mla_absorb(l.wk_b_q, l.wk_b_d, s.q, qh, n, heads, nope,
-                             c.n_rot, c.kv_lora, st));
+    if (q_is_half) {
+      HY4_CHECK(hy4_mla_absorb_rope_f16(
+          l.wk_b_q, l.wk_b_d, reinterpret_cast<const std::uint16_t*>(s.q), qh,
+          n, heads, nope, c.n_rot, c.kv_lora, s.rope, hw, base, st));
+    } else {
+      HY4_CHECK(hy4_mla_absorb_rope(l.wk_b_q, l.wk_b_d, s.q, qh, n, heads, nope,
+                                    c.n_rot, c.kv_lora, s.rope, hw, base, st));
+    }
   } else {
     HY4_CHECK(hy4_gemv_q8_0_grouped(l.wk_b.data, s.q, s.qfull, c.kv_lora, nope, heads, n,
                                     std::uint64_t{heads} * c.head_k, c.head_k, std::uint64_t{heads} * dk, dk, st));
@@ -1948,9 +2021,19 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
     // The gate first, so that wv_b's stores apply it and round the gated
     // values to binary16 once, which wo then reads.
     auto* att_half = reinterpret_cast<std::uint16_t*>(s.att);
-    if (!MatVec(l.attn_gate, s.cur, s.gate, heads * c.head_v, c.n_embd, n, ex,
-                error, cur_half))
+    const bool gate_is_half = (l.attn_gate.type == HY4_TYPE_Q8_0) &&
+                              cur_half != nullptr &&
+                              (heads * c.head_v) % 16 == 0 &&
+                              c.n_embd % 256 == 0;
+    if (gate_is_half) {
+      HY4_CHECK(hy4_f16_dense(l.attn_gate.type, l.attn_gate.data, cur_half,
+                              reinterpret_cast<std::uint16_t*>(s.gate),
+                              heads * c.head_v, n, c.n_embd, 1,
+                              HY4_F16_X_HALF | HY4_F16_OUT_HALF, st));
+    } else if (!MatVec(l.attn_gate, s.cur, s.gate, heads * c.head_v, c.n_embd,
+                       n, ex, error, cur_half)) {
       return false;
+    }
     if (l.wo.type != HY4_TYPE_Q8_0 && l.wo.type != HY4_TYPE_Q4_K &&
         l.wo.type != HY4_TYPE_Q5_K && l.wo.type != HY4_TYPE_Q6_K &&
         l.wo.type != kTypeExl3)
@@ -1958,14 +2041,26 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
     auto* attv_half = reinterpret_cast<std::uint16_t*>(s.attv);
     HY4_CHECK(hy4_f16_dense_gated(
         l.wv_b.type, l.wv_b.data, att_half, attv_half, c.head_v, n, c.kv_lora,
-        heads, HY4_F16_X_HALF | HY4_F16_OUT_HALF, s.gate, st));
+        heads,
+        HY4_F16_X_HALF | HY4_F16_OUT_HALF |
+            (gate_is_half ? HY4_F16_GATE_HALF : 0u),
+        s.gate, st));
     if (l.wo.type == kTypeExl3) {
       if (!DenseF16(l.wo, attv_half, s.y, c.n_embd, heads * c.head_v, n,
                     HY4_F16_X_HALF, ex, error))
         return false;
     } else {
-      HY4_CHECK(hy4_f16_dense(l.wo.type, l.wo.data, attv_half, s.y, c.n_embd, n,
-                              heads * c.head_v, 1, HY4_F16_X_HALF, st));
+      const bool wo_yh = Hy4HcBf16Enabled() && (l.wo.type != kTypeExl3) && c.n_embd % 8 == 0 &&
+                         c.n_embd <= 4096 && n >= 4096;
+      if (wo_yh) {
+        HY4_CHECK(hy4_f16_dense(l.wo.type, l.wo.data, attv_half,
+                                reinterpret_cast<std::uint16_t*>(s.y),
+                                c.n_embd, n, heads * c.head_v, 1,
+                                HY4_F16_X_HALF | HY4_F16_OUT_HALF, st));
+      } else {
+        HY4_CHECK(hy4_f16_dense(l.wo.type, l.wo.data, attv_half, s.y, c.n_embd,
+                                n, heads * c.head_v, 1, HY4_F16_X_HALF, st));
+      }
     }
   } else {
     HY4_CHECK(hy4_gemv_q8_0_grouped(
@@ -1982,8 +2077,15 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   }
   // Decode passes norm s.y in the next boundary (hy4_hc_decode).
   if (batched)
-    HY4_CHECK(hy4_rms_norm(s.y, l.attn_post_norm.f32(), s.y, n, c.n_embd,
-                           c.n_embd, c.rms_eps, st));
+    if (Hy4HcBf16Enabled() && l.wo.type != kTypeExl3 && c.n_embd % 8 == 0 && c.n_embd <= 4096 &&
+        n >= 4096) {
+      HY4_CHECK(hy4_rms_norm_f16_inplace(reinterpret_cast<std::uint16_t*>(s.y),
+                                         l.attn_post_norm.f32(), n, c.n_embd,
+                                         c.rms_eps, st));
+    } else {
+      HY4_CHECK(hy4_rms_norm(s.y, l.attn_post_norm.f32(), s.y, n, c.n_embd,
+                             c.n_embd, c.rms_eps, st));
+    }
   return true;
 }
 
@@ -2214,8 +2316,9 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   // SwiGLU outputs directly to s.ffn_c), so a non-EXL3 shared expert can run
   // concurrently on side_stream_ using slices of s.ffn_b while the routed
   // pipeline runs on st.
+  const bool kNoOverlap = Hy4NoOverlapEnabled();
   const bool overlap_shared =
-      batched && m.side_stream_ != nullptr && used >= 3 &&
+      (!kNoOverlap || n < 4096) && batched && m.side_stream_ != nullptr && used >= 3 &&
       f16_quant(l.gate_shexp, f, c.n_embd) &&
       f16_quant(l.up_shexp, f, c.n_embd) &&
       f16_quant(l.down_shexp, c.n_embd, f) && l.gate_shexp.type != kTypeExl3 &&
@@ -2248,15 +2351,36 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       return false;
     HY4_CHECK(hipEventRecord(m.side_done_, m.side_stream_));
   } else if (batched && f16_quant(l.down_shexp, c.n_embd, f)) {
-    if (!MatVecPair(l.gate_shexp, s.ffn_a, f, l.up_shexp, s.ffn_b, f, s.cur,
-                    c.n_embd, n, ex, error, cur_half))
-      return false;
     auto* ffn_half = reinterpret_cast<std::uint16_t*>(s.ffn_c);
-    HY4_CHECK(
-        hy4_swiglu_half(s.ffn_a, s.ffn_b, nullptr, ffn_half, n, f, 0.0f, st));
-    if (!DenseF16(l.down_shexp, ffn_half, s.shared, c.n_embd, f, n,
-                  HY4_F16_X_HALF, ex, error))
+    const bool sh_gu_half =
+        cur_half != nullptr && l.gate_shexp.type == l.up_shexp.type &&
+        f16_quant(l.gate_shexp, f, c.n_embd) &&
+        f16_quant(l.up_shexp, f, c.n_embd) && f % 8 == 0;
+    if (sh_gu_half) {
+      auto* sha = reinterpret_cast<std::uint16_t*>(s.ffn_a);
+      auto* shb = reinterpret_cast<std::uint16_t*>(s.ffn_b);
+      HY4_CHECK(hy4_f16_dense_pair(l.gate_shexp.type, l.gate_shexp.data, sha, f,
+                                   l.up_shexp.data, shb, f, cur_half, n,
+                                   c.n_embd, HY4_F16_X_HALF | HY4_F16_OUT_HALF,
+                                   st));
+      HY4_CHECK(hy4_swiglu_half_from_half(sha, shb, ffn_half, n, f, st));
+    } else {
+      if (!MatVecPair(l.gate_shexp, s.ffn_a, f, l.up_shexp, s.ffn_b, f, s.cur,
+                      c.n_embd, n, ex, error, cur_half))
+        return false;
+      HY4_CHECK(
+          hy4_swiglu_half(s.ffn_a, s.ffn_b, nullptr, ffn_half, n, f, 0.0f, st));
+    }
+    const bool sh_out_half = Hy4HcBf16Enabled() && !overlap_shared && n >= 4096 && (il + 1 < c.n_layer && c.EngramIndex(il + 1) < 0) && c.n_embd % 8 == 0;
+    if (sh_out_half) {
+      HY4_CHECK(hy4_f16_dense(l.down_shexp.type, l.down_shexp.data, ffn_half,
+                              reinterpret_cast<std::uint16_t*>(s.shared),
+                              c.n_embd, n, f, 1,
+                              HY4_F16_X_HALF | HY4_F16_OUT_HALF, st));
+    } else if (!DenseF16(l.down_shexp, ffn_half, s.shared, c.n_embd, f, n,
+                         HY4_F16_X_HALF, ex, error)) {
       return false;
+    }
   } else if (!batched && l.gate_shexp.type == kTypeExl3 &&
              l.up_shexp.type == kTypeExl3 && l.down_shexp.type == kTypeExl3 &&
              ex.exl3_scratch) {
@@ -2276,9 +2400,18 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   }
 
   // Router on the full-width input; experts in the latent space.
-  if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
-              error))
+  if (batched && l.gate_inp.type == HY4_TYPE_BF16 && cur_half != nullptr &&
+      c.n_expert % 16 == 0 && c.n_embd % 64 == 0) {
+    const std::uint64_t rcount =
+        std::uint64_t{c.n_expert} * std::uint64_t{c.n_embd};
+    const auto* w_half =
+        static_cast<const std::uint16_t*>(l.gate_inp.data) + rcount;
+    HY4_CHECK(hy4_sgemm_nt_f16_f16x(cur_half, w_half, s.logits_r, n,
+                                    c.n_expert, c.n_embd, st));
+  } else if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
+                     error, cur_half)) {
     return false;
+  }
   const bool read_ahead = !batched && n == 1;
   if (read_ahead)
     m.ReadAhead(kReadAheadLatent, l.routed_down);
@@ -2342,17 +2475,38 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
           l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps), latent, used,
           d_rows, d_bounds, d_tiles, max_tiles, s.route_w, c.swiglu_clamp[il],
           mid, f, c.n_latent, st));
-      HY4_CHECK(hy4_f16_routed(l.down_exps.type, l.down_exps.data, nullptr,
-                               ExpertBytes(l.down_exps), mid, 1, d_rows,
-                               d_bounds, d_tiles, max_tiles, nullptr, 0.0f,
-                               s.ffn_a, c.n_latent, f, st));
+      if (f16_quant(l.routed_up, c.n_embd, c.n_latent) && c.n_latent % 8 == 0) {
+        HY4_CHECK(hy4_f16_routed_half(
+            l.down_exps.type, l.down_exps.data, ExpertBytes(l.down_exps), mid,
+            1, d_rows, d_bounds, d_tiles, max_tiles,
+            reinterpret_cast<std::uint16_t*>(s.ffn_a), c.n_latent, f, st));
+      } else {
+        HY4_CHECK(hy4_f16_routed(l.down_exps.type, l.down_exps.data, nullptr,
+                                 ExpertBytes(l.down_exps), mid, 1, d_rows,
+                                 d_bounds, d_tiles, max_tiles, nullptr, 0.0f,
+                                 s.ffn_a, c.n_latent, f, st));
+      }
     }
     if (f16_quant(l.routed_up, c.n_embd, c.n_latent)) {
       auto* moe_half = reinterpret_cast<std::uint16_t*>(s.moe);
-      HY4_CHECK(hy4_sum_slots_half(s.ffn_a, moe_half, n, used, c.n_latent, st));
-      if (!DenseF16(l.routed_up, moe_half, s.y, c.n_embd, c.n_latent, n,
-                    HY4_F16_X_HALF, ex, error))
+      if (l.gate_exps.type != kTypeExl3 && c.n_latent % 8 == 0) {
+        HY4_CHECK(hy4_sum_slots_half_from_half(
+            reinterpret_cast<const std::uint16_t*>(s.ffn_a), moe_half, n, used,
+            c.n_latent, st));
+      } else {
+        HY4_CHECK(hy4_sum_slots_half(s.ffn_a, moe_half, n, used, c.n_latent, st));
+      }
+      const bool ffn_yh = Hy4HcBf16Enabled() && !overlap_shared && n >= 4096 && (il + 1 < c.n_layer && c.EngramIndex(il + 1) < 0) && f16_quant(l.down_shexp, c.n_embd, f) &&
+                          c.n_embd % 8 == 0 && c.n_embd <= 4096;
+      if (ffn_yh) {
+        HY4_CHECK(hy4_f16_dense(l.routed_up.type, l.routed_up.data, moe_half,
+                                reinterpret_cast<std::uint16_t*>(s.y),
+                                c.n_embd, n, c.n_latent, 1,
+                                HY4_F16_X_HALF | HY4_F16_OUT_HALF, st));
+      } else if (!DenseF16(l.routed_up, moe_half, s.y, c.n_embd, c.n_latent, n,
+                           HY4_F16_X_HALF, ex, error)) {
         return false;
+      }
     } else {
       HY4_CHECK(hy4_sum_slots(s.ffn_a, s.moe, n, used, c.n_latent, st));
       if (!MatVec(l.routed_up, s.moe, s.y, c.n_embd, c.n_latent, n, ex, error))
@@ -2362,8 +2516,19 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       HY4_CHECK(hipStreamWaitEvent(st, m.side_done_, 0));
       side_guard.active = false;
     }
-    HY4_CHECK(hy4_add_rms_norm(s.y, s.shared, l.ffn_post_norm.f32(), s.y, n,
-                               c.n_embd, c.rms_eps, st));
+    const bool ffn_yh2 = Hy4HcBf16Enabled() && !overlap_shared && n >= 4096 && (il + 1 < c.n_layer && c.EngramIndex(il + 1) < 0) && f16_quant(l.routed_up, c.n_embd, c.n_latent) &&
+                           f16_quant(l.down_shexp, c.n_embd, f) &&
+                           c.n_embd % 8 == 0 && c.n_embd <= 4096;
+    if (ffn_yh2) {
+      HY4_CHECK(hy4_add_rms_norm_half(
+          reinterpret_cast<const std::uint16_t*>(s.y),
+          reinterpret_cast<const std::uint16_t*>(s.shared),
+          l.ffn_post_norm.f32(), reinterpret_cast<std::uint16_t*>(s.y), n,
+          c.n_embd, c.rms_eps, st));
+    } else {
+      HY4_CHECK(hy4_add_rms_norm(s.y, s.shared, l.ffn_post_norm.f32(), s.y, n,
+                                 c.n_embd, c.rms_eps, st));
+    }
     return true;
   }
   if (!MatVec(l.routed_down, s.cur, s.latent, c.n_latent, c.n_embd, n, ex,
