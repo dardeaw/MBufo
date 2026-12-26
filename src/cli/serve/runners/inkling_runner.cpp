@@ -37,6 +37,7 @@
 #include "src/cli/serve/npu_warmup.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
@@ -258,11 +259,7 @@ std::optional<std::string> InklingRenderPrompt(const ChatRequest& request) {
     }
     for (std::size_t img_i = 0; img_i < message.images.size(); ++img_i) {
       out += header + "<|content_image|>";
-      for (std::uint32_t k = 0;
-           k < models::inkling::VisionEncoder::kMergedTokens; ++k) {
-        out += "<|unused_200054|>";
-      }
-      out += "<|end_message|>";
+      out += "<|unused_200054|><|end_message|>";
     }
     const std::string content =
         is_system ? message.content + message.framing_suffix : message.content;
@@ -672,53 +669,81 @@ public:
   };
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
-    const auto prompt = InklingRenderPrompt(request);
-    if (!prompt.has_value() || prompt->empty())
-      return std::nullopt;
-    return Tokenize(*prompt);
+    return Render(request, nullptr);
   }
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
-    const bool has_images = std::ranges::any_of(
-        request.messages, [](const auto& m) { return !m.images.empty(); });
-    const auto tokens = RenderAndTokenize(request);
+    auto context = std::make_shared<InklingImageContext>();
+    auto tokens = Render(request, context.get());
     if (!tokens.has_value())
       return std::nullopt;
-    if (!has_images)
-      return TextPreparedPrompt{*tokens, {}, 0};
+    if (context->images.empty())
+      return TextPreparedPrompt{std::move(*tokens), {}, 0};
+    return TextPreparedPrompt{std::move(*tokens), std::move(context), 0};
+  }
+  /// The request's prompt tokens, with one placeholder per image token. With
+  /// `context`, also encodes the images.
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> Render(
+      const ChatRequest& request, InklingImageContext* context) const {
+    using models::inkling::VisionEncoder;
+    const auto prompt = InklingRenderPrompt(request);
+    if (!prompt.has_value() || prompt->empty())
+      return std::nullopt;
+    auto tokens = Tokenize(*prompt);
+    if (std::ranges::all_of(request.messages,
+                            [](const auto& m) { return m.images.empty(); }))
+      return tokens;
     if (!model_->HasVision()) {
       throw std::invalid_argument(
           "image input requires a matching --mmproj BF16 sidecar");
     }
-    auto ctx = std::make_shared<InklingImageContext>();
     const auto img_tok =
         model_->tokenizer().FindSpecialToken("<|unused_200054|>");
-    if (!img_tok.has_value()) {
-      throw std::runtime_error("missing <|unused_200054|> token in tokenizer");
-    }
-    const TextRunnerToken placeholder = static_cast<TextRunnerToken>(*img_tok);
-    const std::uint32_t kVisTokens =
-        models::inkling::VisionEncoder::kMergedTokens;
+    const auto img_open =
+        model_->tokenizer().FindSpecialToken("<|content_image|>");
+    if (!img_tok.has_value() || !img_open.has_value())
+      throw std::runtime_error("missing image tokens in the tokenizer");
+    std::vector<TextRunnerToken> out;
+    std::vector<std::uint8_t> identity;
     std::size_t scan = 0;
-    for (const auto& msg : request.messages) {
-      for (const auto& img_bytes : msg.images) {
-        while (scan < tokens->size() && (*tokens)[scan] != placeholder)
-          ++scan;
-        if (scan + kVisTokens > tokens->size()) {
+    for (const auto& message : request.messages) {
+      for (const auto& part : message.images) {
+        while (scan < tokens.size() &&
+               !(tokens[scan] == static_cast<TextRunnerToken>(*img_tok) &&
+                 scan != 0 &&
+                 tokens[scan - 1] == static_cast<TextRunnerToken>(*img_open)))
+          out.push_back(tokens[scan++]);
+        if (scan == tokens.size() || !part.bytes)
           throw std::runtime_error("inkling vision placeholder mismatch");
+        const core::Image image = core::DecodeImage(*part.bytes);
+        const auto count =
+            VisionEncoder::GridFor(image.width, image.height).Tokens();
+        if (context != nullptr) {
+          InklingSession::ImageInjection injection;
+          injection.offset = static_cast<std::uint32_t>(out.size());
+          std::string error;
+          if (!model_->EncodeImage(image, &injection.embeds, &error))
+            throw std::runtime_error("inkling vision encode failed: " + error);
+          crypto::Sha256Hasher hasher;
+          const std::uint32_t dims[2] = {image.width, image.height};
+          hasher.Update(
+              {reinterpret_cast<const std::uint8_t*>(dims), sizeof dims});
+          hasher.Update(image.pixels);
+          const auto digest = hasher.Finish();
+          injection.identity.assign(digest.begin(), digest.end());
+          context->cache_prefixes.push_back({out.size(), identity});
+          identity.insert(identity.end(), digest.begin(), digest.end());
+          context->images.push_back(std::move(injection));
         }
-        const core::Image decoded = core::DecodeImage(*img_bytes.bytes);
-        InklingSession::ImageInjection inj;
-        inj.offset = static_cast<std::uint32_t>(scan);
-        std::string err;
-        if (!model_->EncodeImage(decoded, &inj.embeds, &err)) {
-          throw std::runtime_error("inkling vision encode failed: " + err);
-        }
-        ctx->images.push_back(std::move(inj));
-        scan += kVisTokens;
+        out.insert(out.end(), count, static_cast<TextRunnerToken>(*img_tok));
+        ++scan;
       }
     }
-    return TextPreparedPrompt{*tokens, std::move(ctx), 0};
+    out.insert(out.end(), tokens.begin() + static_cast<std::ptrdiff_t>(scan),
+               tokens.end());
+    if (context != nullptr)
+      context->cache_identity = std::move(identity);
+    return out;
   }
   void SetPromptContext(
       TextRunnerState& state,

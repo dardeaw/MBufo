@@ -161,8 +161,16 @@ class Model final : public std::enable_shared_from_this<Model>,
   friend class Session;
 };
 
+/// Which image fills the placeholder rows at `offset`.
+struct ImageMark {
+  std::uint32_t offset{0};
+  std::vector<std::uint8_t> identity;
+  bool operator==(const ImageMark&) const = default;
+};
+
 struct SessionSnapshot {
   std::uint32_t pos{0};
+  std::vector<ImageMark> images;
   std::uint32_t sconv_slot{0};
   std::vector<std::int32_t> history;
   std::vector<float> host_logits;
@@ -207,6 +215,7 @@ class Session final {
   struct ImageInjection {
     std::uint32_t offset{0};
     std::vector<float> embeds;
+    std::vector<std::uint8_t> identity;
   };
   void SetImageInjections(std::vector<ImageInjection> imgs) {
     image_injections_ = std::move(imgs);
@@ -433,7 +442,7 @@ private:
   // Frontier checkpoint (see MarkFrontier).
   std::uint32_t frontier_len_{0};
   bool frontier_active_{false};
-  bool images_in_history_{false};
+  std::vector<ImageMark> history_images_;  // images whose rows history_ holds
   bool rewound_{false};
   std::uint32_t rewound_len_{0};
   std::vector<void*> frontier_allocs_;

@@ -3467,11 +3467,26 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
          history_[common] == prompt[common]) {
     ++common;
   }
+  // Placeholder tokens are the same for every image: history is shared only
+  // up to the first image that differs.
+  std::vector<ImageMark> images;
+  for (const auto& img : image_injections_) {
+    if (img.offset < prompt.size())
+      images.push_back({img.offset, img.identity});
+  }
+  const auto stop_at_other = [&common](const std::vector<ImageMark>& a,
+                                       const std::vector<ImageMark>& b) {
+    for (const auto& mark : a) {
+      if (mark.offset < common && std::ranges::find(b, mark) == b.end())
+        common = mark.offset;
+    }
+  };
+  stop_at_other(history_images_, images);
+  stop_at_other(images, history_images_);
   if (common == prompt.size() && history_.size() == prompt.size()) {
     return true;
   }
-  const bool images = !image_injections_.empty() || images_in_history_;
-  if (!images) {
+  if (common != 0) {
     // Pure extension (a chunked prefill, or a continuation of the same
     // stream): run only the new suffix. The old code restarted from 0 here,
     // which made every prefill chunk re-prefill the whole prefix.
@@ -3479,6 +3494,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
       frontier_active_ = false;
       const bool was_rewound = rewound_;
       rewound_ = false;
+      history_images_ = std::move(images);
       if (!Forward(prompt.subspan(common), static_cast<std::uint32_t>(common),
                    error_msg)) {
         return false;
@@ -3528,6 +3544,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
       if (!RewindToFrontier(error_msg)) return false;
       if (prompt.size() == frontier_len_) return true;
       frontier_active_ = false;
+      history_images_ = std::move(images);
       const std::size_t resumed_at = frontier_len_;
       if (!Forward(prompt.subspan(frontier_len_), frontier_len_, error_msg)) {
         return false;
@@ -3539,7 +3556,7 @@ bool Session::Sync(std::span<const std::int32_t> prompt,
   // stream from position 0 whenever the prompt diverges before the frontier.
   history_.clear();
   frontier_active_ = false;
-  images_in_history_ = !image_injections_.empty();
+  history_images_ = std::move(images);
   return Forward(prompt, 0, error_msg);
 }
 
@@ -3554,7 +3571,7 @@ bool Session::MarkFrontier(std::string* error_msg) {
   (void)error_msg;
   frontier_active_ = false;
   frontier_len_ = 0;
-  if (!image_injections_.empty() || history_.empty() || host_logits_.empty()) {
+  if (history_.empty() || host_logits_.empty()) {
     return true;
   }
   const auto& cfg = model_->weights_->config;
@@ -3855,7 +3872,7 @@ bool Session::AdvanceBatchWithChunk(
     // and rewinds go through Sync.
     const std::size_t held = chunk->history_.size();
     if (!lanes.empty() && chunk->image_injections_.empty() &&
-        !chunk->images_in_history_ && prefix.size() > held &&
+        chunk->history_images_.empty() && prefix.size() > held &&
         prefix.size() - held + lanes.size() <= kChunk &&
         std::equal(chunk->history_.begin(), chunk->history_.end(),
                    prefix.begin())) {
@@ -4780,6 +4797,10 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
   snap->pos = pos;
   snap->sconv_slot = sconv_slot_;
   snap->history.assign(history_.begin(), history_.begin() + pos);
+  for (const auto& mark : history_images_) {
+    if (mark.offset < pos)
+      snap->images.push_back(mark);
+  }
   snap->host_logits = host_logits_;
   snap->planes.resize(k_cache_.size());
   snap->sconv.resize(cfg.num_layers);
@@ -4969,6 +4990,7 @@ bool Session::RestoreSnapshot(const SessionSnapshot& snap,
     return false;
   }
   history_ = snap.history;
+  history_images_ = snap.images;
   host_logits_ = snap.host_logits;
   sconv_slot_ = snap.sconv_slot;
   dspark_adapt_ema_ = snap.dspark_adapt_ema;

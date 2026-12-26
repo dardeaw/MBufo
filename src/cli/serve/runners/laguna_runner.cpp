@@ -780,11 +780,7 @@ std::optional<std::string> InklingRenderPrompt(const ChatRequest& request) {
     }
     for (std::size_t img_i = 0; img_i < message.images.size(); ++img_i) {
       out += header + "<|content_image|>";
-      for (std::uint32_t k = 0;
-           k < models::inkling::VisionEncoder::kMergedTokens; ++k) {
-        out += "<|unused_200054|>";
-      }
-      out += "<|end_message|>";
+      out += "<|unused_200054|><|end_message|>";
     }
     const std::string content =
         is_system ? message.content + message.framing_suffix : message.content;

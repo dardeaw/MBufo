@@ -11,8 +11,10 @@
 #include <string>
 #include <vector>
 
+#include "src/core/compute/attention/flash_f16_dense.hpp"
 #include "src/core/compute/gemm/hipblaslt_runner.hpp"
 #include "src/core/gguf_reader.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 
 namespace mbufo::models::inkling {
 namespace {
@@ -26,11 +28,15 @@ inline bool CheckHip(hipError_t err, std::string* msg, const char* what) {
   return false;
 }
 
+// Row 0 is the class token, row 1 + p is patch p in raster order. The learned
+// position table is resampled to the patch grid (bilinear, half-pixel centers).
 __global__ void PatchEmbedPrependClsKernel(
     const float* __restrict__ img, const float* __restrict__ patch_w,
     const float* __restrict__ cls_emb, const float* __restrict__ cls_pos,
-    const float* __restrict__ pos_emb, float* __restrict__ out) {
-  // blockIdx.x = token (0..1024), threadIdx.x = channel (0..255, stride 256 -> 1024)
+    const float* __restrict__ pos_emb, float* __restrict__ out,
+    std::uint32_t grid_w, std::uint32_t grid_h) {
+  constexpr std::uint32_t kP = VisionEncoder::kPatchSize;
+  constexpr std::uint32_t kSide = VisionEncoder::kPosGrid;
   const std::uint32_t tok = blockIdx.x;
   if (tok == 0) {
     for (std::uint32_t c = threadIdx.x; c < VisionEncoder::kHidden;
@@ -40,26 +46,45 @@ __global__ void PatchEmbedPrependClsKernel(
     return;
   }
   const std::uint32_t p = tok - 1U;
-  const std::uint32_t py = p / VisionEncoder::kGridSide;
-  const std::uint32_t px = p % VisionEncoder::kGridSide;
-  const std::uint32_t y0 = py * VisionEncoder::kPatchSize;
-  const std::uint32_t x0 = px * VisionEncoder::kPatchSize;
+  const std::uint32_t py = p / grid_w;
+  const std::uint32_t px = p % grid_w;
+  const auto tap = [](std::uint32_t at, std::uint32_t n, std::uint32_t* i0,
+                      std::uint32_t* i1, float* f) {
+    const float s = (static_cast<float>(at) + 0.5F) *
+                        static_cast<float>(kSide) / static_cast<float>(n) -
+                    0.5F;
+    const float lo = floorf(s);
+    *f = s - lo;
+    const int i = static_cast<int>(lo);
+    const int last = static_cast<int>(kSide) - 1;
+    *i0 = static_cast<std::uint32_t>(i < 0 ? 0 : (i > last ? last : i));
+    *i1 = static_cast<std::uint32_t>(i + 1 > last ? last : i + 1);
+  };
+  std::uint32_t r0, r1, c0, c1;
+  float fy, fx;
+  tap(py, grid_h, &r0, &r1, &fy);
+  tap(px, grid_w, &c0, &c1, &fx);
+  const auto pos = [&](std::uint32_t r, std::uint32_t c) {
+    return pos_emb +
+           static_cast<std::size_t>(r * kSide + c) * VisionEncoder::kHidden;
+  };
+  const float *p00 = pos(r0, c0), *p01 = pos(r0, c1), *p10 = pos(r1, c0),
+              *p11 = pos(r1, c1);
+  const float* cell =
+      img + (static_cast<std::size_t>(py) * kP * grid_w + px) * kP * 3U;
   for (std::uint32_t c = threadIdx.x; c < VisionEncoder::kHidden;
        c += blockDim.x) {
-    float acc = pos_emb[static_cast<std::size_t>(p) * VisionEncoder::kHidden + c];
-    // patch_w GGUF dims=(20, 20, 3, 1024) -> [c][ch][ky][kx] or [ky][kx][ch][c]?
-    // In GGML conv2d: dims=(KW=20, KH=20, IC=3, OC=1024), stride order: kx + 20*(ky + 20*(ch + 3*c))
-    const float* wc =
-        patch_w + static_cast<std::size_t>(c) * (3U * 20U * 20U);
+    float acc = (p00[c] * (1.0F - fx) + p01[c] * fx) * (1.0F - fy) +
+                (p10[c] * (1.0F - fx) + p11[c] * fx) * fy;
+    // Conv weight layout: [out][channel][ky][kx].
+    const float* wc = patch_w + static_cast<std::size_t>(c) * (3U * kP * kP);
     for (std::uint32_t ch = 0; ch < 3U; ++ch) {
-      const float* wch = wc + ch * (20U * 20U);
-      for (std::uint32_t ky = 0; ky < 20U; ++ky) {
+      const float* wch = wc + ch * (kP * kP);
+      for (std::uint32_t ky = 0; ky < kP; ++ky) {
         const float* img_row =
-            img + (static_cast<std::size_t>(y0 + ky) * VisionEncoder::kImageSize +
-                   x0) *
-                      3U;
-        for (std::uint32_t kx = 0; kx < 20U; ++kx) {
-          acc += img_row[kx * 3U + ch] * wch[ky * 20U + kx];
+            cell + static_cast<std::size_t>(ky) * grid_w * kP * 3U;
+        for (std::uint32_t kx = 0; kx < kP; ++kx) {
+          acc += img_row[kx * 3U + ch] * wch[ky * kP + kx];
         }
       }
     }
@@ -124,42 +149,46 @@ __global__ void AddBiasKernel(float* __restrict__ x,
   if (r < rows && c < dim) x[static_cast<std::size_t>(r) * dim + c] += b[c];
 }
 
-__global__ void ViTAttnKernel(const float* __restrict__ q,
-                              const float* __restrict__ k,
-                              const float* __restrict__ v,
-                              __hip_bfloat16* __restrict__ out,
-                              std::uint32_t seq_len, std::uint32_t heads,
-                              std::uint32_t head_dim, float scale) {
-  // grid = (seq_len, heads), block = 64 (1 thread per head_dim element)
-  const std::uint32_t qt = blockIdx.x;
-  const std::uint32_t h = blockIdx.y;
-  const std::uint32_t d = threadIdx.x;
-  const std::uint32_t dim = heads * head_dim;
-  const float qv = q[static_cast<std::size_t>(qt) * dim + h * head_dim + d];
-
-  float m = -1e30F;
-  float l = 0.0F;
-  float acc = 0.0F;
-  for (std::uint32_t kt = 0; kt < seq_len; ++kt) {
-    const std::size_t koff =
-        static_cast<std::size_t>(kt) * dim + h * head_dim + d;
-    float dot = qv * k[koff];
-    // reduce across 64 threads (2 waves)
-    for (int off = 16; off > 0; off /= 2) dot += __shfl_xor(dot, off);
-    __shared__ float s_dot[2];
-    if ((d & 31U) == 0U) s_dot[d >> 5] = dot;
-    __syncthreads();
-    const float sc = (s_dot[0] + s_dot[1]) * scale;
-    const float m_new = fmaxf(m, sc);
-    const float alpha = __expf(m - m_new);
-    const float w = __expf(sc - m_new);
-    acc = acc * alpha + w * v[koff];
-    l = l * alpha + w;
-    m = m_new;
-    __syncthreads();
+// [n][heads * 64] -> [heads][n][64], optionally with the axial 2-D RoPE: the
+// first half of a head rotates by the column, the second by the row, in
+// adjacent pairs. Patches count from 1; the class token sits at (0, 0).
+__global__ void TileHeadsKernel(const float* __restrict__ x,
+                                float* __restrict__ out, std::uint32_t n,
+                                std::uint32_t grid_w, bool rotate) {
+  constexpr std::uint32_t kD = VisionEncoder::kHeadDim;
+  const std::uint32_t tok = blockIdx.x;
+  const std::uint32_t head = blockIdx.y;
+  const std::uint32_t pair = threadIdx.x;  // 0..31
+  const float* in = x + static_cast<std::size_t>(tok) * VisionEncoder::kHidden +
+                    head * kD + 2U * pair;
+  float* dst = out + (static_cast<std::size_t>(head) * n + tok) * kD + 2U * pair;
+  const float a = in[0];
+  const float b = in[1];
+  if (!rotate || tok == 0U) {
+    dst[0] = a;
+    dst[1] = b;
+    return;
   }
-  out[static_cast<std::size_t>(qt) * dim + h * head_dim + d] =
-      __float2bfloat16(acc / l);
+  const std::uint32_t j = pair % (kD / 4U);
+  const std::uint32_t at =
+      pair < kD / 4U ? (tok - 1U) % grid_w : (tok - 1U) / grid_w;
+  const float freq = powf(10000.0F, -2.0F * static_cast<float>(j) /
+                                        static_cast<float>(kD / 2U));
+  float s, c;
+  sincosf(static_cast<float>(at + 1U) * freq, &s, &c);
+  dst[0] = a * c - b * s;
+  dst[1] = b * c + a * s;
+}
+
+__global__ void UntileHeadsKernel(const float* __restrict__ x,
+                                  __hip_bfloat16* __restrict__ out,
+                                  std::uint32_t n) {
+  constexpr std::uint32_t kD = VisionEncoder::kHeadDim;
+  const std::uint32_t tok = blockIdx.x;
+  const std::uint32_t head = blockIdx.y;
+  const std::uint32_t d = threadIdx.x;
+  out[static_cast<std::size_t>(tok) * VisionEncoder::kHidden + head * kD + d] =
+      __float2bfloat16(x[(static_cast<std::size_t>(head) * n + tok) * kD + d]);
 }
 
 __global__ void LayerScaleAddKernel(float* __restrict__ x,
@@ -187,18 +216,19 @@ __global__ void GeluF32ToBf16Kernel(const float* __restrict__ x,
 }
 
 __global__ void SpatialMerge2x2ToBf16Kernel(const float* __restrict__ x,
-                                            __hip_bfloat16* __restrict__ out) {
-  // x: [1025, 1024], drop token 0 -> [32, 32, 1024] -> [16, 16, 4096]
-  const std::uint32_t m_idx = blockIdx.x;  // 0..255
-  const std::uint32_t my = m_idx / VisionEncoder::kMergeSide;
-  const std::uint32_t mx = m_idx % VisionEncoder::kMergeSide;
+                                            __hip_bfloat16* __restrict__ out,
+                                            std::uint32_t cols) {
+  // Drops the class token and joins each 2x2 patch cell, row-major.
+  const std::uint32_t m_idx = blockIdx.x;
+  const std::uint32_t my = m_idx / cols;
+  const std::uint32_t mx = m_idx % cols;
   for (std::uint32_t c = threadIdx.x; c < VisionEncoder::kMergeDim;
        c += blockDim.x) {
     const std::uint32_t sub = c / VisionEncoder::kHidden;  // 0..3
     const std::uint32_t ch = c % VisionEncoder::kHidden;
     const std::uint32_t sy = my * 2U + (sub >> 1);
     const std::uint32_t sx = mx * 2U + (sub & 1U);
-    const std::uint32_t src_tok = 1U + sy * VisionEncoder::kGridSide + sx;
+    const std::uint32_t src_tok = 1U + sy * cols * 2U + sx;
     out[static_cast<std::size_t>(m_idx) * VisionEncoder::kMergeDim + c] =
         __float2bfloat16(
             x[static_cast<std::size_t>(src_tok) * VisionEncoder::kHidden + ch]);
@@ -245,16 +275,6 @@ struct VisionEncoder::Impl {
   const void* mm2_w{nullptr};
   std::vector<Block> blocks;
   float ln_eps{1e-5F};
-
-  // Scratch buffers
-  float* d_img{nullptr};
-  float* d_x{nullptr};       // [1025, 1024]
-  __hip_bfloat16* d_h16{nullptr};  // [1025, 4096]
-  float* d_q{nullptr};       // [1025, 1024]
-  float* d_k{nullptr};       // [1025, 1024]
-  float* d_v{nullptr};       // [1025, 1024]
-  float* d_tmp{nullptr};     // [1025, 4096]
-  float* d_out{nullptr};     // [256, proj_dim]
 
   ~Impl() {
     for (void* p : device_allocs) {
@@ -309,7 +329,7 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(
         t->ElementCount() * (expect_type == core::GgmlType::kF32 ? 4ULL : 2ULL);
     void* dev = nullptr;
     if (!CheckHip(hipMalloc(&dev, bytes), error_msg, name.c_str()) ||
-        !CheckHip(hipMemcpy(dev, t->data, bytes, hipMemcpyHostToDevice),
+        !CheckHip(hip::UploadHostBytes(dev, t->data, bytes),
                   error_msg, name.c_str())) {
       if (dev != nullptr) (void)hipFree(dev);
       return false;
@@ -363,25 +383,6 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(
     }
   }
 
-  auto alloc = [&](auto** ptr, std::size_t bytes, const char* what) -> bool {
-    void* dev = nullptr;
-    if (!CheckHip(hipMalloc(&dev, bytes), error_msg, what)) return false;
-    im.device_allocs.push_back(dev);
-    *ptr = reinterpret_cast<std::remove_reference_t<decltype(*ptr)>>(dev);
-    return true;
-  };
-  if (!alloc(&im.d_img, kImageSize * kImageSize * 3ULL * sizeof(float), "img") ||
-      !alloc(&im.d_x, kSeqLen * kHidden * sizeof(float), "x") ||
-      !alloc(&im.d_h16, kSeqLen * kFfn * sizeof(__hip_bfloat16), "h16") ||
-      !alloc(&im.d_q, kSeqLen * kHidden * sizeof(float), "q") ||
-      !alloc(&im.d_k, kSeqLen * kHidden * sizeof(float), "k") ||
-      !alloc(&im.d_v, kSeqLen * kHidden * sizeof(float), "v") ||
-      !alloc(&im.d_tmp, kSeqLen * kFfn * sizeof(float), "tmp") ||
-      !alloc(&im.d_out, kMergedTokens * proj_dim * sizeof(float), "out")) {
-    return nullptr;
-  }
-  // Unmap the file: the uploads registered its pages with the GPU, and the
-  // kernel suspends every GPU queue whenever it reclaims such a page.
   im.reader.reset();
   return enc;
 }
@@ -395,134 +396,174 @@ bool VisionEncoder::Encode(const core::Image& image,
     if (error_msg != nullptr) *error_msg = "inkling-vision: invalid input image";
     return false;
   }
-  // Bilinear resize to 640x640 and normalize (p/255 - 0.5)/0.5 = p/127.5 - 1.0
-  std::vector<float> host_img(kImageSize * kImageSize * 3ULL);
-  const float scale_y = static_cast<float>(image.height) / kImageSize;
-  const float scale_x = static_cast<float>(image.width) / kImageSize;
-  for (std::uint32_t y = 0; y < kImageSize; ++y) {
-    const float sy = std::clamp((y + 0.5F) * scale_y - 0.5F, 0.0F,
-                                static_cast<float>(image.height - 1U));
-    const std::uint32_t y0 = static_cast<std::uint32_t>(sy);
+  const Grid grid = GridFor(image.width, image.height);
+  const std::uint32_t img_w = grid.cols * kCell;
+  const std::uint32_t img_h = grid.rows * kCell;
+  const std::uint32_t grid_w = grid.cols * 2U;
+  const std::uint32_t grid_h = grid.rows * 2U;
+  const std::uint32_t seq = grid_w * grid_h + 1U;
+  const std::uint32_t merged = grid.Tokens();
+  // GEMMs run on whole blocks of rows, so image sizes share compiled kernels.
+  const std::uint32_t rows = (seq + 255U) / 256U * 256U;
+
+  // (p / 255 - 0.5) / 0.5; the padding is -1 on the 0..255 scale.
+  std::vector<float> host_img(static_cast<std::size_t>(img_w) * img_h * 3U,
+                              -1.0F / 127.5F - 1.0F);
+  const auto at = [&](std::uint32_t y, std::uint32_t x, std::uint32_t c) {
+    return static_cast<float>(
+        image.pixels[(static_cast<std::size_t>(y) * image.width + x) * 3U + c]);
+  };
+  const bool resize =
+      grid.width != image.width || grid.height != image.height;
+  const float scale_y =
+      static_cast<float>(image.height) / static_cast<float>(grid.height);
+  const float scale_x =
+      static_cast<float>(image.width) / static_cast<float>(grid.width);
+  for (std::uint32_t y = 0; y < grid.height; ++y) {
+    float* row = host_img.data() + static_cast<std::size_t>(y) * img_w * 3U;
+    if (!resize) {
+      for (std::uint32_t x = 0; x < grid.width; ++x)
+        for (std::uint32_t c = 0; c < 3U; ++c)
+          row[x * 3U + c] = at(y, x, c) / 127.5F - 1.0F;
+      continue;
+    }
+    const float sy = std::clamp((static_cast<float>(y) + 0.5F) * scale_y - 0.5F,
+                                0.0F, static_cast<float>(image.height - 1U));
+    const auto y0 = static_cast<std::uint32_t>(sy);
     const std::uint32_t y1 = std::min(y0 + 1U, image.height - 1U);
-    const float fy = sy - y0;
-    for (std::uint32_t x = 0; x < kImageSize; ++x) {
-      const float sx = std::clamp((x + 0.5F) * scale_x - 0.5F, 0.0F,
-                                  static_cast<float>(image.width - 1U));
-      const std::uint32_t x0 = static_cast<std::uint32_t>(sx);
+    const float fy = sy - static_cast<float>(y0);
+    for (std::uint32_t x = 0; x < grid.width; ++x) {
+      const float sx =
+          std::clamp((static_cast<float>(x) + 0.5F) * scale_x - 0.5F, 0.0F,
+                     static_cast<float>(image.width - 1U));
+      const auto x0 = static_cast<std::uint32_t>(sx);
       const std::uint32_t x1 = std::min(x0 + 1U, image.width - 1U);
-      const float fx = sx - x0;
+      const float fx = sx - static_cast<float>(x0);
       for (std::uint32_t c = 0; c < 3U; ++c) {
-        const float p00 =
-            image.pixels[(static_cast<std::size_t>(y0) * image.width + x0) * 3U + c];
-        const float p01 =
-            image.pixels[(static_cast<std::size_t>(y0) * image.width + x1) * 3U + c];
-        const float p10 =
-            image.pixels[(static_cast<std::size_t>(y1) * image.width + x0) * 3U + c];
-        const float p11 =
-            image.pixels[(static_cast<std::size_t>(y1) * image.width + x1) * 3U + c];
-        const float v = (p00 * (1.0F - fx) + p01 * fx) * (1.0F - fy) +
-                        (p10 * (1.0F - fx) + p11 * fx) * fy;
-        host_img[(static_cast<std::size_t>(y) * kImageSize + x) * 3U + c] =
-            v * (1.0F / 127.5F) - 1.0F;
+        const float v =
+            (at(y0, x0, c) * (1.0F - fx) + at(y0, x1, c) * fx) * (1.0F - fy) +
+            (at(y1, x0, c) * (1.0F - fx) + at(y1, x1, c) * fx) * fy;
+        row[x * 3U + c] = v / 127.5F - 1.0F;
       }
     }
   }
 
   std::lock_guard<std::mutex> lock(impl_->mu);
   auto& im = *impl_;
-  if (!CheckHip(hipMemcpyAsync(im.d_img, host_img.data(),
-                               host_img.size() * sizeof(float),
-                               hipMemcpyHostToDevice, im.stream),
-                error_msg, "copy img")) {
+  struct Scratch {
+    std::vector<void*> blocks;
+    hipStream_t stream;
+    ~Scratch() {
+      if (!blocks.empty())
+        (void)hipStreamSynchronize(stream);
+      for (void* p : blocks)
+        (void)hipFree(p);
+    }
+  } scratch{{}, im.stream};
+  const auto alloc = [&](auto** ptr, std::size_t count) {
+    void* p = nullptr;
+    if (!CheckHip(hipMalloc(&p, count * sizeof(**ptr)), error_msg, "scratch"))
+      return false;
+    scratch.blocks.push_back(p);
+    *ptr = reinterpret_cast<std::remove_reference_t<decltype(*ptr)>>(p);
+    return true;
+  };
+  float *d_img = nullptr, *d_x = nullptr, *d_q = nullptr, *d_k = nullptr,
+        *d_v = nullptr, *d_tmp = nullptr, *d_out = nullptr;
+  __hip_bfloat16* d_h16 = nullptr;
+  const std::size_t hidden = static_cast<std::size_t>(rows) * kHidden;
+  if (!alloc(&d_img, host_img.size()) || !alloc(&d_x, hidden) ||
+      !alloc(&d_q, hidden) || !alloc(&d_k, hidden) || !alloc(&d_v, hidden) ||
+      !alloc(&d_tmp, hidden * 4U) || !alloc(&d_h16, hidden * 4U) ||
+      !alloc(&d_out, static_cast<std::size_t>(rows) * proj_dim_))
     return false;
-  }
+  hip::PinnedCopier copier(im.stream);
+  if (!CheckHip(copier.ToDevice(d_img, host_img.data(),
+                                host_img.size() * sizeof(float)),
+                error_msg, "copy img"))
+    return false;
 
-  hipLaunchKernelGGL(PatchEmbedPrependClsKernel, dim3(kSeqLen), dim3(256), 0,
-                     im.stream, im.d_img, im.patch_w, im.cls_emb, im.cls_pos,
-                     im.pos_emb, im.d_x);
-  hipLaunchKernelGGL((LayerNormKernel<float>), dim3(kSeqLen), dim3(256), 0,
-                     im.stream, im.d_x, im.pre_ln_w, im.pre_ln_b, im.d_x,
-                     kHidden, im.ln_eps);
+  hipLaunchKernelGGL(PatchEmbedPrependClsKernel, dim3(seq), dim3(256), 0,
+                     im.stream, d_img, im.patch_w, im.cls_emb, im.cls_pos,
+                     im.pos_emb, d_x, grid_w, grid_h);
+  hipLaunchKernelGGL((LayerNormKernel<float>), dim3(seq), dim3(256), 0,
+                     im.stream, d_x, im.pre_ln_w, im.pre_ln_b, d_x, kHidden,
+                     im.ln_eps);
 
+  // One projection with its bias: d_h16 [rows, in] -> out [rows, dim].
+  const auto linear = [&](const void* w, const float* bias, float* out,
+                          std::uint32_t dim, std::uint32_t in) {
+    if (!im.blaslt->LibraryGemm(w, d_h16, out, HIP_R_16BF,
+                                static_cast<int>(dim), static_cast<int>(rows),
+                                static_cast<int>(in), error_msg))
+      return false;
+    hipLaunchKernelGGL(AddBiasKernel, dim3(seq, dim / 256U), dim3(256), 0,
+                       im.stream, out, bias, seq, dim);
+    return true;
+  };
+  const auto tile = [&](const float* in, float* out, bool rotate) {
+    hipLaunchKernelGGL(TileHeadsKernel, dim3(seq, kHeads), dim3(kHeadDim / 2U),
+                       0, im.stream, in, out, seq, grid_w, rotate);
+  };
   for (const auto& b : im.blocks) {
-    hipLaunchKernelGGL((LayerNormKernel<__hip_bfloat16>), dim3(kSeqLen), dim3(256), 0,
-                       im.stream, im.d_x, b.ln1_w, b.ln1_b, im.d_h16, kHidden,
+    hipLaunchKernelGGL((LayerNormKernel<__hip_bfloat16>), dim3(seq), dim3(256),
+                       0, im.stream, d_x, b.ln1_w, b.ln1_b, d_h16, kHidden,
                        im.ln_eps);
-    if (!im.blaslt->LibraryGemm(b.attn_q_w, im.d_h16, im.d_q, HIP_R_16BF,
-                                kHidden, kSeqLen, kHidden, error_msg) ||
-        !im.blaslt->LibraryGemm(b.attn_k_w, im.d_h16, im.d_k, HIP_R_16BF,
-                                kHidden, kSeqLen, kHidden, error_msg) ||
-        !im.blaslt->LibraryGemm(b.attn_v_w, im.d_h16, im.d_v, HIP_R_16BF,
-                                kHidden, kSeqLen, kHidden, error_msg)) {
+    if (!linear(b.attn_q_w, b.attn_q_b, d_tmp, kHidden, kHidden) ||
+        !linear(b.attn_k_w, b.attn_k_b, d_tmp + hidden, kHidden, kHidden) ||
+        !linear(b.attn_v_w, b.attn_v_b, d_tmp + 2U * hidden, kHidden, kHidden))
+      return false;
+    tile(d_tmp, d_q, true);
+    tile(d_tmp + hidden, d_k, true);
+    tile(d_tmp + 2U * hidden, d_v, false);
+    if (!core::compute::flash_f16::FlashF16DenseMha(
+            d_q, d_k, d_v, d_tmp, seq, kHeads, kHeadDim, 0.125F, im.stream)) {
+      if (error_msg != nullptr) *error_msg = "inkling-vision: attention refused";
       return false;
     }
-    hipLaunchKernelGGL(AddBiasKernel, dim3(kSeqLen, kHidden / 256U), dim3(256),
-                       0, im.stream, im.d_q, b.attn_q_b, kSeqLen, kHidden);
-    hipLaunchKernelGGL(AddBiasKernel, dim3(kSeqLen, kHidden / 256U), dim3(256),
-                       0, im.stream, im.d_k, b.attn_k_b, kSeqLen, kHidden);
-    hipLaunchKernelGGL(AddBiasKernel, dim3(kSeqLen, kHidden / 256U), dim3(256),
-                       0, im.stream, im.d_v, b.attn_v_b, kSeqLen, kHidden);
-    hipLaunchKernelGGL(ViTAttnKernel, dim3(kSeqLen, kHeads), dim3(kHeadDim), 0,
-                       im.stream, im.d_q, im.d_k, im.d_v, im.d_h16, kSeqLen,
-                       kHeads, kHeadDim, 0.125F);
-    if (!im.blaslt->LibraryGemm(b.attn_out_w, im.d_h16, im.d_tmp, HIP_R_16BF,
-                                kHidden, kSeqLen, kHidden, error_msg)) {
+    hipLaunchKernelGGL(UntileHeadsKernel, dim3(seq, kHeads), dim3(kHeadDim), 0,
+                       im.stream, d_tmp, d_h16, seq);
+    if (!linear(b.attn_out_w, b.attn_out_b, d_tmp, kHidden, kHidden))
       return false;
-    }
-    hipLaunchKernelGGL(AddBiasKernel, dim3(kSeqLen, kHidden / 256U), dim3(256),
-                       0, im.stream, im.d_tmp, b.attn_out_b, kSeqLen, kHidden);
-    hipLaunchKernelGGL(LayerScaleAddKernel, dim3(kSeqLen, kHidden / 256U),
-                       dim3(256), 0, im.stream, im.d_x, im.d_tmp, b.ls1_w,
-                       kSeqLen, kHidden);
+    hipLaunchKernelGGL(LayerScaleAddKernel, dim3(seq, kHidden / 256U),
+                       dim3(256), 0, im.stream, d_x, d_tmp, b.ls1_w, seq,
+                       kHidden);
 
-    hipLaunchKernelGGL((LayerNormKernel<__hip_bfloat16>), dim3(kSeqLen), dim3(256), 0,
-                       im.stream, im.d_x, b.ln2_w, b.ln2_b, im.d_h16, kHidden,
+    hipLaunchKernelGGL((LayerNormKernel<__hip_bfloat16>), dim3(seq), dim3(256),
+                       0, im.stream, d_x, b.ln2_w, b.ln2_b, d_h16, kHidden,
                        im.ln_eps);
-    if (!im.blaslt->LibraryGemm(b.ffn_up_w, im.d_h16, im.d_tmp, HIP_R_16BF,
-                                kFfn, kSeqLen, kHidden, error_msg)) {
+    if (!linear(b.ffn_up_w, b.ffn_up_b, d_tmp, kFfn, kHidden))
       return false;
-    }
-    hipLaunchKernelGGL(AddBiasKernel, dim3(kSeqLen, kFfn / 256U), dim3(256), 0,
-                       im.stream, im.d_tmp, b.ffn_up_b, kSeqLen, kFfn);
+    const std::size_t ffn = static_cast<std::size_t>(seq) * kFfn;
     hipLaunchKernelGGL(GeluF32ToBf16Kernel,
-                       dim3((kSeqLen * kFfn + 255U) / 256U), dim3(256), 0,
-                       im.stream, im.d_tmp, im.d_h16,
-                       static_cast<std::size_t>(kSeqLen) * kFfn);
-    if (!im.blaslt->LibraryGemm(b.ffn_down_w, im.d_h16, im.d_tmp, HIP_R_16BF,
-                                kHidden, kSeqLen, kFfn, error_msg)) {
+                       dim3(static_cast<std::uint32_t>((ffn + 255U) / 256U)),
+                       dim3(256), 0, im.stream, d_tmp, d_h16, ffn);
+    if (!linear(b.ffn_down_w, b.ffn_down_b, d_tmp, kHidden, kFfn))
       return false;
-    }
-    hipLaunchKernelGGL(AddBiasKernel, dim3(kSeqLen, kHidden / 256U), dim3(256),
-                       0, im.stream, im.d_tmp, b.ffn_down_b, kSeqLen, kHidden);
-    hipLaunchKernelGGL(LayerScaleAddKernel, dim3(kSeqLen, kHidden / 256U),
-                       dim3(256), 0, im.stream, im.d_x, im.d_tmp, b.ls2_w,
-                       kSeqLen, kHidden);
+    hipLaunchKernelGGL(LayerScaleAddKernel, dim3(seq, kHidden / 256U),
+                       dim3(256), 0, im.stream, d_x, d_tmp, b.ls2_w, seq,
+                       kHidden);
   }
 
-  hipLaunchKernelGGL(SpatialMerge2x2ToBf16Kernel, dim3(kMergedTokens),
-                     dim3(256), 0, im.stream, im.d_x, im.d_h16);
-  if (!im.blaslt->LibraryGemm(im.mm1_w, im.d_h16, im.d_tmp, HIP_R_16BF,
-                              kMergeDim, kMergedTokens, kMergeDim, error_msg)) {
+  hipLaunchKernelGGL(SpatialMerge2x2ToBf16Kernel, dim3(merged), dim3(256), 0,
+                     im.stream, d_x, d_h16, grid.cols);
+  const int merged_rows = static_cast<int>((merged + 63U) / 64U * 64U);
+  if (!im.blaslt->LibraryGemm(im.mm1_w, d_h16, d_tmp, HIP_R_16BF, kMergeDim,
+                              merged_rows, kMergeDim, error_msg))
     return false;
-  }
+  const std::size_t mid = static_cast<std::size_t>(merged) * kMergeDim;
   hipLaunchKernelGGL(GeluF32ToBf16Kernel,
-                     dim3((kMergedTokens * kMergeDim + 255U) / 256U), dim3(256),
-                     0, im.stream, im.d_tmp, im.d_h16,
-                     static_cast<std::size_t>(kMergedTokens) * kMergeDim);
-  if (!im.blaslt->LibraryGemm(im.mm2_w, im.d_h16, im.d_out, HIP_R_16BF,
-                              proj_dim_, kMergedTokens, kMergeDim, error_msg)) {
+                     dim3(static_cast<std::uint32_t>((mid + 255U) / 256U)),
+                     dim3(256), 0, im.stream, d_tmp, d_h16, mid);
+  if (!im.blaslt->LibraryGemm(im.mm2_w, d_h16, d_out, HIP_R_16BF,
+                              static_cast<int>(proj_dim_), merged_rows,
+                              kMergeDim, error_msg))
     return false;
-  }
 
-  out_host->resize(static_cast<std::size_t>(kMergedTokens) * proj_dim_);
-  if (!CheckHip(hipMemcpyAsync(out_host->data(), im.d_out,
-                               out_host->size() * sizeof(float),
-                               hipMemcpyDeviceToHost, im.stream),
-                error_msg, "copy out") ||
-      !CheckHip(hipStreamSynchronize(im.stream), error_msg, "sync vision")) {
-    return false;
-  }
-  return true;
+  out_host->resize(static_cast<std::size_t>(merged) * proj_dim_);
+  return CheckHip(copier.ToHost(out_host->data(), d_out,
+                                out_host->size() * sizeof(float)),
+                  error_msg, "copy out");
 }
 
 }  // namespace mbufo::models::inkling
