@@ -19,6 +19,7 @@
 #include "src/core/engine/attention_contract.hpp"
 #include "src/core/engine/engine_backend.hpp"
 #include "src/core/engine/moe_contract.hpp"
+#include "src/models/hy4_flash/batch.hpp"
 #include "src/models/hy4_flash/config.hpp"
 #include "src/models/hy4_flash/dfly_drafter.hpp"
 #include "src/models/hy4_flash/engram.hpp"
@@ -96,7 +97,27 @@ class Session final : public mbufo::core::engine::EngineSession {
     return kv_view_;
   }
 
+  /// Mixed-batch pass: advances concurrent decode lanes alongside an optional
+  /// prefill chunk in one shared forward pass (weights read once).
+  [[nodiscard]] static bool AdvanceJoint(
+      std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
+      Session* chunk, std::span<const std::int32_t> chunk_tokens,
+      std::string* error_msg = nullptr);
+
+  /// Joint prefill: packs multiple arriving prompts into SWA-safe waves and
+  /// prefills each wave in one shared forward pass.
+  [[nodiscard]] static bool PrefillJointBatch(
+      std::span<const Hy4PrefillRequest> requests,
+      std::string* error_msg = nullptr);
+
+  /// Executes a validated mixed/joint batch plan.
+  [[nodiscard]] static bool ForwardJoint(const Hy4JointBatchPlan& plan,
+                                         std::string* error_msg = nullptr);
+
  private:
+  /// Per-segment attention hook (11 sparse MLA+indexer or 31 SWA ring layers).
+  [[nodiscard]] bool AttendSegment(const Hy4Segment& seg, std::uint32_t layer,
+                                   std::string* error_msg);
   const Model& model_;
   std::vector<std::int32_t> history_;
   std::vector<float> logits_;

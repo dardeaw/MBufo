@@ -60,6 +60,15 @@ Place all four files side-by-side inside `hy4-flash/`. Keep the Engram shard
 | Sliding-Window (`sliding_attention`) | 31 | Fixed 512-token ring buffer + learnable sink (constant per session) | `f16`, `q8` (blocked 34 B), `k8v4` |
 | DFly2 / DFly2.1 Drafter | — | **KV Share + Index Share** referencing target sparse KV | Zero extra KV VRAM |
 
+## Mixed-Batch & Joint Prefill
+
+- `Session::AdvanceJoint`: packs active decode lanes alongside an SWA-safe
+  prefill chunk in one shared forward pass (`weights`, `iHC`, `Engram`, and
+  `LatentMoE` read once per pass; attention runs per segment).
+- `Session::PrefillJointBatch`: splits arriving prompts into SWA-safe waves
+  (`<= window - 1 = 511` tokens per segment) and prefills each wave jointly.
+- Layout & validation live in `src/models/hy4_flash/batch.hpp`.
+
 ## Status
 
 Scaffolded on top of MBufo `v1.7.1` OOP contracts (`EngineModel`,

@@ -157,4 +157,116 @@ std::vector<mbufo::speculative::DraftProposal> DflyDraftBackend::ProposeBatch(
   return mbufo::speculative::IDraftBackend::ProposeBatch(requests);
 }
 
+bool Session::AttendSegment(const Hy4Segment& seg, std::uint32_t layer,
+                            std::string* /*error_msg*/) {
+  // TODO(port): dispatch per-segment attention into `seg.session`'s KV cache:
+  //   - Hy4Config::IsSparseMlaLayer(layer): MLA latent KV (512+64) + compressed
+  //     indexer (index_topk=2048), shared read-only with DflyDraftBackend.
+  //   - Otherwise: 512-token SWA ring buffer with learnable softmax sink.
+  (void)seg;
+  (void)layer;
+  return true;
+}
+
+bool Session::ForwardJoint(const Hy4JointBatchPlan& plan,
+                           std::string* error_msg) {
+  if (plan.empty()) return true;
+  Session& lead = *plan.segments.front().session;
+  const Hy4Config& cfg = lead.model_.Config();
+
+  // Shared forward across all packed rows (plan.packed_tokens):
+  //   1. Engram hash lookup / SSD prefetch for layers [2, 12, 22, 32].
+  //   2. For each layer l in [0, num_hidden_layers):
+  //        - iHC pre-mix & dense projections over all plan.total_rows()
+  //        - Per-segment attention (MLA+indexer or SWA ring) via AttendSegment
+  //        - Shared LatentMoE (sigmoid top-16 + 1 shared) over all packed rows
+  for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+    if (Hy4Config::IsEngramLayer(l) && lead.model_.engram_.IsOpen()) {
+      std::vector<float> unused_emb;
+      if (!lead.model_.engram_.LookupRows(l, plan.packed_tokens, &unused_emb,
+                                          error_msg)) {
+        return false;
+      }
+    }
+    for (const auto& seg : plan.segments) {
+      if (!seg.session->AttendSegment(seg, l, error_msg)) return false;
+    }
+  }
+
+  // Commit each segment's history & refresh its DFly2 shared KV view.
+  for (const auto& seg : plan.segments) {
+    Session& s = *seg.session;
+    if (seg.pos == 0) s.history_.clear();
+    s.history_.insert(s.history_.end(), seg.tokens.begin(), seg.tokens.end());
+    s.kv_view_.committed_len = static_cast<std::uint32_t>(s.history_.size());
+    s.drafter_.BindSharedKv(s.kv_view_);
+  }
+  return true;
+}
+
+bool Session::AdvanceJoint(std::span<Session* const> lanes,
+                           std::span<const std::int32_t> tokens,
+                           Session* chunk,
+                           std::span<const std::int32_t> chunk_tokens,
+                           std::string* error_msg) {
+  if (lanes.size() != tokens.size()) {
+    if (error_msg != nullptr) {
+      *error_msg = "hy4_flash AdvanceJoint: lanes/tokens size mismatch";
+    }
+    return false;
+  }
+  if (lanes.empty() && (chunk == nullptr || chunk_tokens.empty())) return true;
+  Session* ref = !lanes.empty() ? lanes.front() : chunk;
+  const Hy4Config& cfg = ref->model_.Config();
+
+  std::vector<Hy4Segment> raw;
+  raw.reserve(lanes.size() + (chunk != nullptr && !chunk_tokens.empty() ? 1 : 0));
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    Hy4Segment seg;
+    seg.session = lanes[i];
+    seg.pos = lanes[i] != nullptr ? lanes[i]->Length() : 0;
+    seg.n = 1;
+    seg.kind = Hy4SegmentKind::kDecode;
+    seg.tokens = tokens.subspan(i, 1);
+    raw.push_back(seg);
+  }
+  if (chunk != nullptr && !chunk_tokens.empty()) {
+    Hy4Segment seg;
+    seg.session = chunk;
+    seg.pos = chunk->Length();
+    seg.n = static_cast<std::uint32_t>(chunk_tokens.size());
+    seg.kind = Hy4SegmentKind::kPrefillChunk;
+    seg.tokens = chunk_tokens;
+    raw.push_back(seg);
+  }
+
+  Hy4JointBatchPlan plan;
+  if (!BuildHy4JointBatchPlan(raw, ref->model_.MaxContext(), cfg, &plan,
+                              error_msg)) {
+    return false;
+  }
+  return ForwardJoint(plan, error_msg);
+}
+
+bool Session::PrefillJointBatch(std::span<const Hy4PrefillRequest> requests,
+                                std::string* error_msg) {
+  if (requests.empty()) return true;
+  Session* ref = requests.front().session;
+  if (ref == nullptr) {
+    if (error_msg != nullptr) {
+      *error_msg = "hy4_flash PrefillJointBatch: null session";
+    }
+    return false;
+  }
+  std::vector<Hy4JointBatchPlan> plans;
+  if (!BuildHy4JointPrefillPlans(requests, ref->model_.MaxContext(),
+                                 ref->model_.Config(), &plans, error_msg)) {
+    return false;
+  }
+  for (const auto& plan : plans) {
+    if (!ForwardJoint(plan, error_msg)) return false;
+  }
+  return true;
+}
+
 }  // namespace mbufo::models::hy4_flash
