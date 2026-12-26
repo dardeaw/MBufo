@@ -109,7 +109,8 @@ static ce::AttentionGeometry GoodAttention() {
 }
 static ce::AttentionKernelInfo CoreAttention() {
   ce::AttentionKernelInfo k;
-  k.decode = {ce::AttentionKernelOrigin::kCore, "row-chunk split-K", "", "", true};
+  k.decode = {ce::AttentionKernelOrigin::kCore, "row-chunk split-K", "", "",
+              true, ce::SplitKOrigin::kCore, ""};
   k.prefill = {ce::AttentionKernelOrigin::kCore, "flash wmma large", "", "", true};
   return k;
 }
@@ -292,9 +293,14 @@ int main(int argc, char** argv) {
     g = GoodAttention(); g.groups[0].head_dim = 100; g.groups[0].kv_format = ce::AttentionKvFormat::kF16;
     Check(ce::ValidateAttentionContract(g, CoreAttention()).ok(), "the same head_dim is accepted when the layer declares F16 KV only");
     ce::AttentionKernelInfo k = CoreAttention(); k.decode.origin = ce::AttentionKernelOrigin::kModelPrivate;
+    k.decode.split_k_origin = ce::SplitKOrigin::kModelPrivate;
     Check(!ce::ValidateAttentionContract(GoodAttention(), k).ok(), "private decode kernels without a reason are refused");
     k.decode.private_reason = "upstream port";
-    Check(ce::ValidateAttentionContract(GoodAttention(), k).ok(), "private decode kernels with a reason validate");
+    Check(!ce::ValidateAttentionContract(GoodAttention(), k).ok(), "private split-K without split_k_reason is refused");
+    k.decode.split_k_reason = "private row split-K reduction";
+    Check(ce::ValidateAttentionContract(GoodAttention(), k).ok(), "private decode kernels with private and split-K reasons validate");
+    k = CoreAttention(); k.decode.split_k_origin = ce::SplitKOrigin::kNone;
+    Check(!ce::ValidateAttentionContract(GoodAttention(), k).ok(), "kNone split-K without split_k_reason is refused");
     k = CoreAttention(); k.decode.row_invariant = false;
     Check(!ce::ValidateAttentionContract(GoodAttention(), k).ok(), "a core decode path that is not row invariant is refused");
     k = CoreAttention(); k.prefill.row_invariant = false;
@@ -304,9 +310,27 @@ int main(int argc, char** argv) {
     ce::AttentionGeometry mla;
     ce::AttentionGroup m; m.kind = ce::AttentionKind::kMla; m.heads = 128; m.head_dim = 192; m.kv_format = ce::AttentionKvFormat::kModelSpecific;
     for (int i = 0; i < 43; ++i) mla.AddLayer(m);
-    ce::AttentionKernelInfo priv = CoreAttention(); priv.decode = {ce::AttentionKernelOrigin::kModelPrivate, "mla", "compressed KV cache", "", false}; priv.prefill = priv.decode;
+    ce::AttentionKernelInfo priv = CoreAttention();
+    priv.decode = {ce::AttentionKernelOrigin::kModelPrivate, "mla", "compressed KV cache", "", false,
+                   ce::SplitKOrigin::kNone, "MLA compressed KV decodes directly without split-K"};
+    priv.prefill = {ce::AttentionKernelOrigin::kModelPrivate, "mla", "compressed KV cache", "", false};
     Check(ce::ValidateAttentionContract(mla, priv).ok(), "an MLA engine with private kernels and a reason validates (the contract does not force GQA)");
     Check(!ce::ValidateAttentionContract(mla, CoreAttention()).ok(), "an MLA engine cannot claim the core softmax kernels");
+    ce::AttentionKernelInfo mla_bad_splitk = priv;
+    mla_bad_splitk.decode.split_k_origin = ce::SplitKOrigin::kCore;
+    Check(!ce::ValidateAttentionContract(mla, mla_bad_splitk).ok(), "an MLA engine cannot claim core split-K kernels");
+
+    ce::KvSupport f16_only{ce::KvMode::kF16, ce::KvMode::kF16, "F16 KV only", "blocked Q8/K8V4 N/A", {}};
+    ce::AttentionDeclaration f16_decl{mla, priv, f16_only};
+    const auto warn_report = ce::ValidateAttentionDeclaration(f16_decl);
+    Check(warn_report.ok() && !warn_report.warnings.empty(), "missing kKvBaseline with baseline_gap_reason validates with warning");
+    ce::KvMode resolved = ce::KvMode::kNone;
+    std::string note, err;
+    Check(!ce::ResolveKvMode(f16_only, "q8", /*supplied=*/true, &resolved, &note, &err),
+          "explicit unsupported --kv-quant q8 on F16-only engine is rejected");
+    Check(ce::ResolveKvMode(f16_only, "k8v4", /*supplied=*/false, &resolved, &note, &err) &&
+              resolved == ce::KvMode::kF16 && !note.empty(),
+          "unsupplied default k8v4 falls back to declared default_fallback f16");
     ce::AttentionGeometry hybrid = GoodAttention();
     ce::AttentionGroup lin; lin.kind = ce::AttentionKind::kLinearRecurrent; lin.heads = 48; lin.kv_heads = 16; lin.head_dim = 128; lin.kv_format = ce::AttentionKvFormat::kModelSpecific;
     for (int i = 0; i < 30; ++i) hybrid.AddLayer(lin);

@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "phase": "A2",
+  "frozen_default_kv": "k8v4",
+  "baseline_required_modes": ["f16", "q8", "k8v4"],
+  "engines": [
+    {
+      "engine": "deepseek_v4_flash",
+      "arch": "deepseek4",
+      "geometry_kinds": ["mla"],
+      "decode_origin": "model-private",
+      "prefill_origin": "model-private",
+      "split_k_origin": "none",
+      "kv_native_modes": ["f16"],
+      "kv_default_fallback": "f16",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "MLA compressed latent KV has no blocked Q8 or K8V4 layout yet"
+    },
+    {
+      "engine": "deepseek41flash",
+      "arch": "deepseek41",
+      "geometry_kinds": ["mla"],
+      "decode_origin": "model-private",
+      "prefill_origin": "model-private",
+      "split_k_origin": "none",
+      "kv_native_modes": ["f16"],
+      "kv_default_fallback": "f16",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "deepseek41flash uses compressed MLA/FP4 KV; blocked Q8/K8V4 N/A unless tiered (B-1)"
+    },
+    {
+      "engine": "gemma4",
+      "arch": "gemma4",
+      "geometry_kinds": ["softmax-gqa"],
+      "decode_origin": "core",
+      "prefill_origin": "core",
+      "split_k_origin": "core",
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
+    },
+    {
+      "engine": "glimmer",
+      "arch": "muse-glimmer",
+      "geometry_kinds": ["softmax-gqa"],
+      "decode_origin": "core",
+      "prefill_origin": "core",
+      "split_k_origin": "core",
+      "kv_native_modes": ["f16", "q8"],
+      "kv_default_fallback": "q8",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "glimmer supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+    },
+    {
+      "engine": "gptoss",
+      "arch": "gpt-oss",
+      "geometry_kinds": ["softmax-gqa"],
+      "decode_origin": "core",
+      "prefill_origin": "model-private",
+      "split_k_origin": "core",
+      "kv_native_modes": ["f16", "q8"],
+      "kv_default_fallback": "q8",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "gptoss supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+    },
+    {
+      "engine": "inkling",
+      "arch": "inkling2",
+      "geometry_kinds": ["softmax-gqa"],
+      "decode_origin": "model-private",
+      "prefill_origin": "model-private",
+      "split_k_origin": "model-private",
+      "kv_native_modes": ["f16", "q8", "k8v4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
+    },
+    {
+      "engine": "laguna",
+      "arch": "laguna",
+      "geometry_kinds": ["softmax-gqa"],
+      "decode_origin": "model-private",
+      "prefill_origin": "model-private",
+      "split_k_origin": "model-private",
+      "kv_native_modes": ["f16"],
+      "kv_default_fallback": "f16",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "laguna supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1"
+    },
+    {
+      "engine": "lfm3",
+      "arch": "lfm3",
+      "geometry_kinds": ["softmax-gqa"],
+      "decode_origin": "model-private",
+      "prefill_origin": "model-private",
+      "split_k_origin": "model-private",
+      "kv_native_modes": ["f16"],
+      "kv_default_fallback": "f16",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "lfm3 supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1"
+    },
+    {
+      "engine": "llama",
+      "arch": "llama",
+      "geometry_kinds": ["softmax-gqa"],
+      "decode_origin": "core",
+      "prefill_origin": "core",
+      "split_k_origin": "core",
+      "kv_native_modes": ["f16", "q8"],
+      "kv_default_fallback": "q8",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "llama supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+    },
+    {
+      "engine": "nemochonk",
+      "arch": "nemochonk",
+      "geometry_kinds": ["linear-recurrent", "softmax-gqa"],
+      "decode_origin": "model-private",
+      "prefill_origin": "model-private",
+      "split_k_origin": "model-private",
+      "kv_native_modes": ["f16"],
+      "kv_default_fallback": "f16",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "nemochonk sparse MQA/GDP currently supports F16 only (B-1 tiering TBD)"
+    },
+    {
+      "engine": "qwen",
+      "arch": "qwen4/qwen35",
+      "geometry_kinds": ["softmax-gqa", "linear-recurrent"],
+      "decode_origin": "core",
+      "prefill_origin": "core",
+      "split_k_origin": "core",
+      "kv_native_modes": ["f16", "q8"],
+      "kv_default_fallback": "q8",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "qwen supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+    },
+    {
+      "engine": "qwen35moe",
+      "arch": "qwen4moe",
+      "geometry_kinds": ["softmax-gqa"],
+      "decode_origin": "core",
+      "prefill_origin": "core",
+      "split_k_origin": "core",
+      "kv_native_modes": ["f16", "q8"],
+      "kv_default_fallback": "q8",
+      "meets_kv_baseline": false,
+      "baseline_gap_reason": "qwen supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+    },
+    {
+      "engine": "qwen38_flash_next",
+      "arch": "qwen4exp",
+      "geometry_kinds": ["softmax-gqa", "linear-recurrent"],
+      "decode_origin": "model-private",
+      "prefill_origin": "model-private",
+      "split_k_origin": "model-private",
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
+    }
+  ]
+}

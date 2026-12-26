@@ -285,6 +285,7 @@ class QwenMoeEngineModel final : public core::engine::EngineModel, public core::
 [[nodiscard]] core::engine::MoeKernelInfo DescribeQwenMoeKernels();
 [[nodiscard]] core::engine::AttentionGeometry DescribeQwenAttentionGeometry(const hip::QwenGpuModel& model);
 [[nodiscard]] core::engine::AttentionKernelInfo DescribeQwenAttentionKernels();
+[[nodiscard]] core::engine::KvSupport DescribeQwenKvSupport(std::uint32_t head_dim = 256);
 
 }  // namespace mbufo::models::qwen
 

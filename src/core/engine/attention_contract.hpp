@@ -17,7 +17,9 @@
 // runs the declared core kernels against the row-invariance and accuracy requirements.
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mbufo::core::engine {
@@ -78,6 +80,58 @@ enum class AttentionKernelOrigin {
   kModelPrivate,  ///< the engine's own kernels; private_reason must say why the core kernels cannot serve it
 };
 
+/// Where the decode path's split-K reduction comes from (A2 contract field).
+enum class SplitKOrigin {
+  kCore,          ///< shared core split-K reduction (blocked_splitk / flash_wmma_splitk)
+  kModelPrivate,  ///< engine-private split-K kernel (requires split_k_reason)
+  kNone,          ///< single-pass or non-split-K decode (requires split_k_reason on decode)
+};
+
+/// Bitmask of supported KV-cache quantization modes (A2 contract field).
+enum class KvMode : std::uint8_t {
+  kNone = 0,
+  kF16  = 1u << 0,
+  kQ8   = 1u << 1,
+  kK8V4 = 1u << 2,
+  kK4V8 = 1u << 3,
+  kQ4   = 1u << 4,
+};
+
+[[nodiscard]] constexpr KvMode operator|(KvMode a, KvMode b) noexcept {
+  return static_cast<KvMode>(static_cast<std::uint8_t>(a) |
+                             static_cast<std::uint8_t>(b));
+}
+
+[[nodiscard]] constexpr KvMode operator&(KvMode a, KvMode b) noexcept {
+  return static_cast<KvMode>(static_cast<std::uint8_t>(a) &
+                             static_cast<std::uint8_t>(b));
+}
+
+[[nodiscard]] constexpr bool HasKvMode(KvMode mask, KvMode mode) noexcept {
+  return static_cast<std::uint8_t>(mask & mode) ==
+             static_cast<std::uint8_t>(mode) &&
+         mode != KvMode::kNone;
+}
+
+inline constexpr KvMode kKvBaseline =
+    KvMode::kF16 | KvMode::kQ8 | KvMode::kK8V4;
+inline constexpr KvMode kKvAllFive =
+    KvMode::kF16 | KvMode::kQ8 | KvMode::kK8V4 | KvMode::kK4V8 | KvMode::kQ4;
+
+struct KvMapping {
+  KvMode requested{KvMode::kNone};
+  KvMode effective{KvMode::kNone};
+  std::string reason;
+};
+
+struct KvSupport {
+  KvMode native_modes{KvMode::kF16};
+  KvMode default_fallback{KvMode::kF16};
+  std::string fallback_reason;      ///< required if kDefaultKvQuant (k8v4) is not in native_modes
+  std::string baseline_gap_reason;  ///< required if (native_modes & kKvBaseline) != kKvBaseline
+  std::vector<KvMapping> explicit_mappings;
+};
+
 /// One execution path (decode or prefill) of the engine's attention.
 struct AttentionPathInfo {
   AttentionKernelOrigin origin{AttentionKernelOrigin::kModelPrivate};
@@ -88,11 +142,19 @@ struct AttentionPathInfo {
   /// REQUIRED of a core decode path (speculative verification depends on it); informational for prefill, where a row of an
   /// n-row call may differ from the same row run alone (the core WMMA flash kernels do: tile shape follows n).
   bool row_invariant{false};
+  SplitKOrigin split_k_origin{SplitKOrigin::kNone};
+  std::string split_k_reason;  ///< required on decode when split_k_origin is kModelPrivate or kNone
 };
 
 struct AttentionKernelInfo {
   AttentionPathInfo decode;   ///< 1..few query rows per call, long KV
   AttentionPathInfo prefill;  ///< many query rows per call
+};
+
+struct AttentionDeclaration {
+  AttentionGeometry geometry;
+  AttentionKernelInfo kernels;
+  KvSupport kv_support;
 };
 
 /// Implemented by the EngineModel of every engine that runs attention.
@@ -105,14 +167,28 @@ class AttentionCapable {
 
 struct AttentionContractReport {
   std::vector<std::string> problems;
+  std::vector<std::string> warnings;  ///< non-fatal baseline tracking (e.g. k8v4 gap in A2)
   [[nodiscard]] bool ok() const noexcept { return problems.empty(); }
 };
 
 /// Structural validation (no GPU): geometry coherence, private paths carry a reason, core paths only claim softmax GQA
-/// shapes the core kernels accept (heads % kv_heads == 0, head_dim % 32 == 0 for blocked Q8, no sink on non-softmax kinds)
-/// and (decode) are row invariant.
+/// shapes the core kernels accept (heads % kv_heads == 0, head_dim % 32 == 0 for blocked Q8, no sink on non-softmax kinds),
+/// decode split-K declarations are coherent, and decode is row invariant when on core kernels.
 [[nodiscard]] AttentionContractReport ValidateAttentionContract(const AttentionGeometry& geometry,
                                                                 const AttentionKernelInfo& kernels);
+
+/// Validates AttentionGeometry + AttentionKernelInfo + KvSupport (default fallback coherence, explicit mappings,
+/// and warn-only kKvBaseline check).
+[[nodiscard]] AttentionContractReport ValidateAttentionDeclaration(const AttentionDeclaration& declaration);
+
+/// Resolves a requested KV-cache mode string against an engine's KvSupport.
+/// Never silently ignores or downgrades an explicitly supplied unsupported mode.
+[[nodiscard]] bool ResolveKvMode(const KvSupport& support,
+                                 std::string_view requested_mode,
+                                 bool supplied,
+                                 KvMode* effective_out,
+                                 std::string* note_out,
+                                 std::string* error_out);
 
 /// SWA/prefill-chunk contract (OOP Task 4): a sliding-window layer only sees
 /// `window` keys, so a prefill chunk must be strictly smaller than the window
@@ -125,6 +201,10 @@ struct AttentionContractReport {
 [[nodiscard]] const char* AttentionKindName(AttentionKind kind) noexcept;
 [[nodiscard]] const char* AttentionKernelOriginName(AttentionKernelOrigin origin) noexcept;
 [[nodiscard]] const char* AttentionKvFormatName(AttentionKvFormat format) noexcept;
+[[nodiscard]] const char* SplitKOriginName(SplitKOrigin origin) noexcept;
+[[nodiscard]] const char* KvModeName(KvMode mode) noexcept;
+[[nodiscard]] std::optional<KvMode> ParseKvMode(std::string_view text) noexcept;
+[[nodiscard]] std::string KvModeMaskString(KvMode mask);
 
 }  // namespace mbufo::core::engine
 

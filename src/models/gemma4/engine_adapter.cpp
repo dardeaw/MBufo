@@ -279,10 +279,18 @@ core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model) {
 core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   core::engine::AttentionKernelInfo k;
   k.decode = {core::engine::AttentionKernelOrigin::kCore, "core blocked-Q8 row-chunk split-K (multi-wave) on sliding-window d256 layers", "",
-              "full d512 layers and F16 KV run gemma4's AttentionRowChunkF16Kernel (private, row invariant)", true};
+              "full d512 layers and F16 KV run gemma4's AttentionRowChunkF16Kernel (private, row invariant)", true,
+              core::engine::SplitKOrigin::kCore, "core blocked row-chunk split-K on d256 sliding-window layers; d512 global layers stay F16"};
   k.prefill = {core::engine::AttentionKernelOrigin::kCore, "core flash_wmma_large (d256/d512, F16 + blocked-Q8) and 16-head blocked WMMA", "",
                "n <= 8 and head counts the WMMA kernels do not serve run the scalar read", false};
   return k;
+}
+
+core::engine::KvSupport DescribeKvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::kKvAllFive;
+  kv.default_fallback = core::engine::KvMode::kK8V4;
+  return kv;
 }
 
 core::engine::AttentionGeometry GemmaEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }

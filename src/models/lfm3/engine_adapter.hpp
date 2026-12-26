@@ -92,6 +92,7 @@ class Lfm3EngineModel final : public core::engine::EngineModel {
 [[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(
     const Model& model);
 [[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
+[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
 
 }  // namespace mbufo::models::lfm3
 

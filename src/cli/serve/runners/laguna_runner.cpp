@@ -435,17 +435,27 @@ public:
     return {"<think>", "</think>", {}};
   }
 
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    return core::engine::AttentionDeclaration{
+        models::laguna::DescribeAttentionGeometry(*model_),
+        models::laguna::DescribeAttentionKernels(),
+        models::laguna::DescribeKvSupport()};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::ContinuationFeature;
     const auto moe_geom = models::laguna::DescribeMoeGeometry(*model_);
     const bool is_moe = moe_geom.moe_layers > 0;
+    const auto attn = AttentionDeclaration();
     RunnerContractDeclarations d;
     d.engine_name = "laguna";
     d.moe = is_moe;
     d.attention = true;
-    d.attention_geometry = models::laguna::DescribeAttentionGeometry(*model_);
-    d.attention_kernels = models::laguna::DescribeAttentionKernels();
+    d.attention_geometry = attn->geometry;
+    d.attention_kernels = attn->kernels;
+    d.kv_support = attn->kv_support;
     if (is_moe) {
       d.moe_geometry = moe_geom;
       d.moe_kernels = models::laguna::DescribeMoeKernels();

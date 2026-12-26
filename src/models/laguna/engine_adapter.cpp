@@ -136,12 +136,23 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate,
               "laguna f16 SWA+per-head-gate decode",
               "F16 SWA with per-head attention gate; core dispatcher does not carry per-head gated softmax attention",
-              "", false};
+              "", false,
+              core::engine::SplitKOrigin::kModelPrivate,
+              "laguna decodes F16 SWA with per-head attention gate via private split-K kernel"};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate,
                "laguna f16 SWA+per-head-gate prefill",
                "F16 SWA with per-head attention gate; core WMMA prefill kernels do not carry per-head gated attention",
                "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeKvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::KvMode::kF16;
+  kv.default_fallback = core::engine::KvMode::kF16;
+  kv.fallback_reason = "laguna attention kernels currently support F16 KV only";
+  kv.baseline_gap_reason = "laguna supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1";
+  return kv;
 }
 
 core::engine::AttentionKernelInfo LagunaEngineModel::AttentionKernelsInfo() const {

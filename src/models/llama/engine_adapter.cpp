@@ -158,9 +158,19 @@ core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model) {
 
 core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   core::engine::AttentionKernelInfo k;
-  k.decode = {core::engine::AttentionKernelOrigin::kCore, "core attention dispatcher (blocked split-K for Q8 KV, F16 split-K)", "", "", true};
+  k.decode = {core::engine::AttentionKernelOrigin::kCore, "core attention dispatcher (blocked split-K for Q8 KV, F16 split-K)", "", "", true,
+              core::engine::SplitKOrigin::kCore, ""};
   k.prefill = {core::engine::AttentionKernelOrigin::kCore, "core attention dispatcher (flash WMMA GQA)", "", "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeKvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::KvMode::kF16 | core::engine::KvMode::kQ8;
+  kv.default_fallback = core::engine::KvMode::kQ8;
+  kv.fallback_reason = "llama blocked KV allocates 34-byte Q8 blocks; packed 4-bit K8V4 kernels are not wired yet";
+  kv.baseline_gap_reason = "llama supports F16 + Q8; K8V4 packed value path is tracked for B-1";
+  return kv;
 }
 
 core::engine::AttentionGeometry LlamaEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }

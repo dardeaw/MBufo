@@ -2647,27 +2647,46 @@ void TestServerInstructionsAreFraming() {
 
 void TestContractValidationGateAcceptsValidAndRejectsBroken() {
   using mbufo::core::engine::AttentionGroup;
+  using AttentionDecl = mbufo::core::engine::AttentionDeclaration;
   using mbufo::core::engine::AttentionKernelInfo;
   using mbufo::core::engine::AttentionKernelOrigin;
   using mbufo::core::engine::AttentionKind;
   using mbufo::core::engine::AttentionKvFormat;
   using mbufo::core::engine::ContinuationFeature;
+  using mbufo::core::engine::KvMode;
+  using mbufo::core::engine::KvSupport;
   using mbufo::core::engine::MoeGeometry;
   using mbufo::core::engine::MoeKernelInfo;
   using mbufo::core::engine::MoeKernelOrigin;
+  using mbufo::core::engine::SplitKOrigin;
+  using mbufo::core::engine::kKvBaseline;
   using mbufo::server::RunnerContractDeclarations;
   using mbufo::server::ValidateRunnerContracts;
 
   class ContractRunner final : public SnapshotRunner {
   public:
     ContractRunner(std::shared_ptr<FakeStats> stats,
-                   RunnerContractDeclarations decl)
-        : SnapshotRunner(std::move(stats)), decl_(std::move(decl)) {}
+                   RunnerContractDeclarations decl,
+                   std::optional<AttentionDecl> attn_override = std::nullopt)
+        : SnapshotRunner(std::move(stats)),
+          decl_(std::move(decl)),
+          attn_override_(std::move(attn_override)) {}
 
     [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
       auto d = SnapshotRunner::Descriptor();
       d.capabilities.prefix_reuse = true;
       return d;
+    }
+
+    [[nodiscard]] std::optional<AttentionDecl> AttentionDeclaration()
+        const override {
+      if (attn_override_.has_value()) return attn_override_;
+      if (!decl_.attention || !decl_.attention_geometry.has_value() ||
+          !decl_.attention_kernels.has_value() || !decl_.kv_support.has_value()) {
+        return std::nullopt;
+      }
+      return AttentionDecl{*decl_.attention_geometry, *decl_.attention_kernels,
+                           *decl_.kv_support};
     }
 
     [[nodiscard]] std::optional<RunnerContractDeclarations> ContractDeclarations()
@@ -2677,6 +2696,7 @@ void TestContractValidationGateAcceptsValidAndRejectsBroken() {
 
   private:
     RunnerContractDeclarations decl_;
+    std::optional<AttentionDecl> attn_override_;
   };
 
   auto valid_decl = []() {
@@ -2689,13 +2709,15 @@ void TestContractValidationGateAcceptsValidAndRejectsBroken() {
     grp.heads = 8;
     grp.kv_heads = 2;
     grp.head_dim = 64;
-    grp.kv_format = AttentionKvFormat::kF16;
+    grp.kv_format = AttentionKvFormat::kEither;
     g.AddLayer(grp);
     d.attention_geometry = g;
     AttentionKernelInfo k;
-    k.decode = {AttentionKernelOrigin::kCore, "core_flash", "", "", true};
+    k.decode = {AttentionKernelOrigin::kCore, "core_flash", "", "", true,
+                SplitKOrigin::kCore, ""};
     k.prefill = {AttentionKernelOrigin::kCore, "core_wmma", "", "", false};
     d.attention_kernels = k;
+    d.kv_support = KvSupport{kKvBaseline, KvMode::kK8V4, "", "", {}};
     d.moe = true;
     MoeGeometry mg;
     const int q8_0 = static_cast<int>(mbufo::core::GgmlType::kQ8_0);
@@ -2789,6 +2811,39 @@ void TestContractValidationGateAcceptsValidAndRejectsBroken() {
     expect_rejected(
         std::move(d),
         "continuation snapshot == No on snapshot-capable runner is rejected");
+  }
+  {
+    auto d = valid_decl();
+    d.kv_support = KvSupport{KvMode::kF16, KvMode::kF16, "f16 only",
+                             "tracked for B-1", {}};
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<ContractRunner>(stats, d);
+    const auto report = ValidateRunnerContracts(*runner);
+    Expect(report.ok(), "baseline gap with reason still passes (warn-only)");
+    Expect(!report.warnings.empty(), "baseline gap populates warnings");
+  }
+  {
+    auto d = valid_decl();
+    d.kv_support = KvSupport{KvMode::kF16, KvMode::kF16, "f16 only", "", {}};
+    expect_rejected(std::move(d),
+                    "baseline gap without baseline_gap_reason is rejected");
+  }
+  {
+    auto d = valid_decl();
+    d.attention_kernels->decode.split_k_origin = SplitKOrigin::kModelPrivate;
+    d.attention_kernels->decode.split_k_reason.clear();
+    expect_rejected(std::move(d),
+                    "private split_k_origin without split_k_reason is rejected");
+  }
+  {
+    auto d = valid_decl();
+    AttentionDecl mismatch{
+        *d.attention_geometry, *d.attention_kernels,
+        KvSupport{KvMode::kF16 | KvMode::kQ8, KvMode::kQ8, "no k8v4", "gap", {}}};
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<ContractRunner>(stats, std::move(d), mismatch);
+    Expect(!ValidateRunnerContracts(*runner).ok(),
+           "AttentionDeclaration().kv_support mismatch is rejected");
   }
 }
 

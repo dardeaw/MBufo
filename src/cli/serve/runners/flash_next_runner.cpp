@@ -535,19 +535,27 @@ public:
     return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
   }
 
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    return core::engine::AttentionDeclaration{
+        models::qwen38_flash_next::DescribeAttentionGeometry(*model_),
+        models::qwen38_flash_next::DescribeAttentionKernels(),
+        models::qwen38_flash_next::DescribeKvSupport(model_->RopeScaled())};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::ContinuationFeature;
     const auto moe_geom = models::qwen38_flash_next::DescribeMoeGeometry(*model_);
     const bool is_moe = moe_geom.moe_layers > 0;
+    const auto attn = AttentionDeclaration();
     RunnerContractDeclarations d;
     d.engine_name = "qwen38_flash_next";
     d.moe = is_moe;
     d.attention = true;
-    d.attention_geometry =
-        models::qwen38_flash_next::DescribeAttentionGeometry(*model_);
-    d.attention_kernels =
-        models::qwen38_flash_next::DescribeAttentionKernels();
+    d.attention_geometry = attn->geometry;
+    d.attention_kernels = attn->kernels;
+    d.kv_support = attn->kv_support;
     if (is_moe) {
       d.moe_geometry = moe_geom;
       d.moe_kernels = models::qwen38_flash_next::DescribeMoeKernels();

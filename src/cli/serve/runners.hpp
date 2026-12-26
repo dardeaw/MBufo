@@ -60,9 +60,12 @@ namespace mbufo::server {
 DescribeDeepSeek41AttentionGeometry(const core::GgufReader& reader);
 [[nodiscard]] core::engine::AttentionKernelInfo
 DescribeDeepSeek41AttentionKernels();
+[[nodiscard]] core::engine::KvSupport DescribeDeepSeek41KvSupport();
 [[nodiscard]] core::engine::MoeGeometry DescribeDeepSeek41MoeGeometry(
     const core::GgufReader& reader);
 [[nodiscard]] core::engine::MoeKernelInfo DescribeDeepSeek41MoeKernels();
+
+[[nodiscard]] core::engine::KvSupport DescribeNemoChonkKvSupport();
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeFlashNextRunner(
     std::shared_ptr<models::qwen38_flash_next::Model> model,

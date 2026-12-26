@@ -15,11 +15,15 @@ SPEC.loader.exec_module(AUDIT)
 
 
 class ContractAuditTest(unittest.TestCase):
-    def test_repo_passes_a1_invariants(self):
+    def test_repo_passes_a2_invariants(self):
         report = AUDIT.generate_audit(ROOT)
         errors = AUDIT.check_invariants(report)
         self.assertEqual(errors, [], errors)
+        self.assertEqual(report["phase"], "A2")
         self.assertEqual(len(report["llm_matrix"]), 13)
+        self.assertEqual(report["a2_attention"]["engine_count"], 13)
+        self.assertEqual(report["a2_attention"]["serve_early_kv_rewrites"], 0)
+        self.assertGreaterEqual(report["a2_attention"]["resolve_arch_kv_calls"], 12)
         self.assertEqual(
             report["guards"]["kv_codec"]["violation_count"], 0
         )

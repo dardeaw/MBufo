@@ -103,6 +103,7 @@ class GptossEngineModel final : public core::engine::EngineModel, public core::e
 [[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
 [[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
 [[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
+[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
 
 }  // namespace mbufo::models::gptoss
 

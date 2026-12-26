@@ -463,10 +463,26 @@ core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model) {
 core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   core::engine::AttentionKernelInfo k;
   k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate, "flash-next gated GQA decode (blocked KV + mixed-batch kernels)",
-              "gated GQA with the learned indexer path; the core split-K row-chunk kernels are not wired in yet (migration candidate)", "", false};
+              "gated GQA with the learned indexer path; the core split-K row-chunk kernels are not wired in yet (migration candidate)", "", false,
+              core::engine::SplitKOrigin::kModelPrivate,
+              "flash-next gated GQA decode uses private split-K reduction over blocked KV"};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate, "flash-next gated GQA prefill",
                "gated GQA prefill is not on the core WMMA flash kernels yet (migration candidate)", "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeKvSupport(bool yarn_enabled) {
+  core::engine::KvSupport kv;
+  if (yarn_enabled) {
+    kv.native_modes = core::engine::KvMode::kF16;
+    kv.default_fallback = core::engine::KvMode::kF16;
+    kv.fallback_reason = "YaRN static RoPE scaling currently supports F16 KV only";
+    kv.baseline_gap_reason = "YaRN extended-context sessions require F16 KV until blocked kernels support static RoPE scaling";
+  } else {
+    kv.native_modes = core::engine::kKvAllFive;
+    kv.default_fallback = core::engine::KvMode::kK8V4;
+  }
+  return kv;
 }
 
 core::engine::AttentionGeometry FlashNextEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }

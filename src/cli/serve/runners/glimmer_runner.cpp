@@ -853,16 +853,25 @@ public:
     return {"", "", {}};
   }
 
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    return core::engine::AttentionDeclaration{
+        models::glimmer::DescribeAttentionGeometry(*model_),
+        models::glimmer::DescribeAttentionKernels(),
+        models::glimmer::DescribeKvSupport()};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::ContinuationFeature;
+    const auto attn = AttentionDeclaration();
     RunnerContractDeclarations d;
     d.engine_name = "glimmer";
     d.moe = false;
     d.attention = true;
-    d.attention_geometry =
-        models::glimmer::DescribeAttentionGeometry(*model_);
-    d.attention_kernels = models::glimmer::DescribeAttentionKernels();
+    d.attention_geometry = attn->geometry;
+    d.attention_kernels = attn->kernels;
+    d.kv_support = attn->kv_support;
     d.continuation = {
         ContinuationFeature::No("disabled while DFlash draft state is active"),
         ContinuationFeature::No("disabled while DFlash draft state is active"),

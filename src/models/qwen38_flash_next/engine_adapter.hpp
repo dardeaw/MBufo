@@ -225,6 +225,7 @@ class FlashNextEngineModel final : public core::engine::EngineModel, public core
 [[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
 [[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
 [[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
+[[nodiscard]] core::engine::KvSupport DescribeKvSupport(bool yarn_enabled = false);
 
 }  // namespace mbufo::models::qwen38_flash_next
 

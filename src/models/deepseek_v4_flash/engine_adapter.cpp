@@ -253,10 +253,20 @@ core::engine::AttentionGeometry DescribeAttentionGeometry(const core::GgufReader
 core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   core::engine::AttentionKernelInfo k;
   k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate, "ds4 MLA decode attention (compressed KV + indexer)",
-              "multi-head latent attention with a compressed KV cache; the core softmax-GQA kernels cannot serve it", "", false};
+              "multi-head latent attention with a compressed KV cache; the core softmax-GQA kernels cannot serve it", "", false,
+              core::engine::SplitKOrigin::kNone, "MLA compressed KV decodes directly without split-K reduction"};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate, "ds4 MLA prefill attention",
                "multi-head latent attention with a compressed KV cache; the core softmax-GQA kernels cannot serve it", "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeKvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::KvMode::kF16;
+  kv.default_fallback = core::engine::KvMode::kF16;
+  kv.fallback_reason = "MLA compressed latent KV currently supports F16 only";
+  kv.baseline_gap_reason = "MLA compressed latent KV has no blocked Q8 or K8V4 layout yet";
+  return kv;
 }
 
 core::engine::AttentionGeometry DeepSeekEngineModel::AttentionGeometryInfo() const { return attention_geometry_; }

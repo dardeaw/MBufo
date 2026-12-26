@@ -49,6 +49,7 @@ struct RunnerContractDeclarations {
   bool attention{true};
   std::optional<core::engine::AttentionGeometry> attention_geometry;
   std::optional<core::engine::AttentionKernelInfo> attention_kernels;
+  std::optional<core::engine::KvSupport> kv_support;
   std::optional<core::engine::MoeGeometry> moe_geometry;
   std::optional<core::engine::MoeKernelInfo> moe_kernels;
   core::engine::ContinuationDeclaration continuation;
@@ -56,6 +57,7 @@ struct RunnerContractDeclarations {
 
 struct RunnerValidationReport {
   std::vector<std::string> problems;
+  std::vector<std::string> warnings;
   [[nodiscard]] bool ok() const noexcept { return problems.empty(); }
 };
 
@@ -542,6 +544,13 @@ public:
   /// no production GPU LLM runner can compile without answering.
   [[nodiscard]] virtual std::optional<RunnerContractDeclarations>
   ContractDeclarations() const {
+    return std::nullopt;
+  }
+  /// Pure-data Attention + Split-K + KV-mode support declaration (Phase A2).
+  /// HipTextModelRunner makes this pure virtual so every production GPU LLM
+  /// runner must report AttentionGeometry, AttentionKernelInfo, and KvSupport.
+  [[nodiscard]] virtual std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const {
     return std::nullopt;
   }
   /// Free every device allocation owned through this runner (weights, KV,

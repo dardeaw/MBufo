@@ -478,10 +478,29 @@ def scan_baseline_crosschecks(repo: Path) -> dict:
 
 def build_engine_matrix(repo: Path, kv_grandfathered: set[str]) -> list[dict]:
     rows = []
+    adapter_cpp_map = {
+        "deepseek_v4_flash": "src/models/deepseek_v4_flash/engine_adapter.cpp",
+        "gemma4": "src/models/gemma4/engine_adapter.cpp",
+        "glimmer": "src/models/glimmer/engine_adapter.cpp",
+        "gptoss": "src/models/gptoss/engine_adapter.cpp",
+        "inkling": "src/models/inkling/engine_adapter.cpp",
+        "laguna": "src/models/laguna/engine_adapter.cpp",
+        "lfm3": "src/models/lfm3/engine_adapter.cpp",
+        "llama": "src/models/llama/engine_adapter.cpp",
+        "qwen": "src/models/qwen/engine_adapter.cpp",
+        "qwen35moe": "src/models/qwen/engine_adapter.cpp",
+        "qwen38_flash_next": "src/models/qwen38_flash_next/engine_adapter.cpp",
+    }
     for spec in LLM_ENGINES:
         adapter_path = repo / spec["adapter"] if spec["adapter"] else None
+        adapter_cpp = (
+            repo / adapter_cpp_map[spec["engine"]]
+            if spec["engine"] in adapter_cpp_map
+            else None
+        )
         runner_path = repo / spec["runner"]
         adapter_text = adapter_path.read_text(encoding="utf-8", errors="replace") if adapter_path and adapter_path.is_file() else ""
+        adapter_cpp_text = adapter_cpp.read_text(encoding="utf-8", errors="replace") if adapter_cpp and adapter_cpp.is_file() else ""
         runner_text = runner_path.read_text(encoding="utf-8", errors="replace") if runner_path.is_file() else ""
 
         # Scope adapter check for qwen vs qwen35moe in shared engine_adapter.hpp
@@ -495,6 +514,11 @@ def build_engine_matrix(repo: Path, kv_grandfathered: set[str]) -> list[dict]:
 
         has_cont = "ContinuationCapable" in adapter_text or "Continuation(" in adapter_text
         has_runner_decl = "ContractDeclarations()" in runner_text
+        has_attn_decl = "AttentionDeclaration()" in runner_text
+        has_kv_support = bool(
+            re.search(r"\bDescribe\w*KvSupport\b", adapter_text + "\n" + runner_text)
+        )
+        has_split_k = "SplitKOrigin::" in (adapter_cpp_text + "\n" + runner_text)
         macros = re.findall(r"\b(MBUFO_RUNNER_[A-Z0-9_]+)\b", runner_text)
         has_rb_override = "ReasoningBudgetTags()" in runner_text
 
@@ -508,6 +532,9 @@ def build_engine_matrix(repo: Path, kv_grandfathered: set[str]) -> list[dict]:
             "has_l0_adapter": bool(spec["adapter"]),
             "runner_file": spec["runner"],
             "runner_contract_declarations": has_runner_decl,
+            "runner_attention_declaration": has_attn_decl,
+            "kv_support": has_kv_support,
+            "split_k_origin": has_split_k,
             "l0_attention_capable": has_attn,
             "l0_moe_capable": has_moe if spec["moe_expected"] else "N/A (dense)",
             "l0_continuation_capable": has_cont,
@@ -518,6 +545,33 @@ def build_engine_matrix(repo: Path, kv_grandfathered: set[str]) -> list[dict]:
     return rows
 
 
+def scan_a2_attention_golden(repo: Path) -> dict:
+    golden_path = repo / "tests/contracts/attention_golden.json"
+    if not golden_path.is_file():
+        return {"present": False, "engine_count": 0, "engines": [], "baseline_ok": 0, "warn_only_gaps": 0}
+    data = json.loads(golden_path.read_text(encoding="utf-8"))
+    engines = data.get("engines", [])
+    serve_text = (repo / "src/cli/serve/serve.cpp").read_text(encoding="utf-8", errors="replace")
+    ib_text = (repo / "src/cli/serve/inference_backend.cpp").read_text(encoding="utf-8", errors="replace")
+    early_rewrites = (
+        len(re.findall(r'\bkv_cache_quant\s*=\s*"q8"\s*;', serve_text))
+        + len(re.findall(r'\bspec_kv\s*=\s*"q8"\s*;', serve_text))
+    )
+    resolve_arch_kv_calls = len(re.findall(r"\bResolveArchKv\(", ib_text))
+    resolve_kv_mode_calls = len(re.findall(r"\bResolveKvMode\(", ib_text))
+    baseline_ok = sum(1 for e in engines if e.get("meets_kv_baseline"))
+    return {
+        "present": True,
+        "engine_count": len(engines),
+        "engine_names": [e.get("engine") for e in engines],
+        "baseline_ok": baseline_ok,
+        "warn_only_gaps": len(engines) - baseline_ok,
+        "serve_early_kv_rewrites": early_rewrites,
+        "resolve_arch_kv_calls": resolve_arch_kv_calls,
+        "resolve_kv_mode_calls": resolve_kv_mode_calls,
+    }
+
+
 def generate_audit(repo: Path) -> dict:
     kv = scan_kv_codec(repo)
     hdr_ifdefs = scan_header_ifdef_members(repo)
@@ -526,13 +580,15 @@ def generate_audit(repo: Path) -> dict:
     p0_arch = scan_p0_arch_branches(repo)
     cross = scan_baseline_crosschecks(repo)
     matrix = build_engine_matrix(repo, set(kv["grandfathered_files"]))
+    a2_attn = scan_a2_attention_golden(repo)
     return {
         "schema_version": 2,
-        "phase": "A1",
+        "phase": "A2",
         "guards": {
             "kv_codec": kv,
             "header_ifdef_members": hdr_ifdefs,
         },
+        "a2_attention": a2_attn,
         "p0_tables": {
             "exceptions_and_refused": p0_exc,
             "env_vars": p0_env,
@@ -560,6 +616,24 @@ def check_invariants(report: dict) -> list[str]:
     for row in report["llm_matrix"]:
         if not row["runner_contract_declarations"]:
             errors.append(f"runner missing ContractDeclarations() (A1): {row['engine']} ({row['runner_file']})")
+        if not row["runner_attention_declaration"]:
+            errors.append(f"runner missing AttentionDeclaration() (A2): {row['engine']} ({row['runner_file']})")
+        if not row["kv_support"]:
+            errors.append(f"engine missing Describe*KvSupport() (A2): {row['engine']}")
+        if not row["split_k_origin"]:
+            errors.append(f"engine missing SplitKOrigin declaration (A2): {row['engine']}")
+    a2 = report.get("a2_attention", {})
+    if not a2.get("present") or a2.get("engine_count") != 13:
+        errors.append(f"attention_golden.json missing or incomplete (got {a2.get('engine_count', 0)}/13)")
+    else:
+        expected_names = sorted(e["engine"] for e in LLM_ENGINES)
+        actual_names = sorted(a2.get("engine_names", []))
+        if actual_names != expected_names:
+            errors.append(f"attention_golden.json engines mismatch: expected {expected_names}, got {actual_names}")
+    if a2.get("serve_early_kv_rewrites", 1) != 0:
+        errors.append(f"serve.cpp still mutates kv_cache_quant/spec_kv to q8 prematurely ({a2['serve_early_kv_rewrites']})")
+    if a2.get("resolve_arch_kv_calls", 0) < 12:
+        errors.append(f"inference_backend.cpp ResolveArchKv() calls too few ({a2.get('resolve_arch_kv_calls', 0)})")
     p0a = report["p0_tables"]["arch_branches"]
     if p0a["branch_count"] != 0:
         errors.append(
@@ -587,12 +661,17 @@ def format_summary(report: dict) -> str:
     p0a = report["p0_tables"]["arch_branches"]
     b1 = report["baseline_crosschecks"]["b1_gate"]
     rb = report["baseline_crosschecks"]["reasoning_budget_tags"]
+    a2 = report.get("a2_attention", {})
     decl_ok = sum(1 for r in report["llm_matrix"] if r["runner_contract_declarations"])
+    attn_ok = sum(1 for r in report["llm_matrix"] if r["runner_attention_declaration"])
+    kv_ok = sum(1 for r in report["llm_matrix"] if r["kv_support"])
+    sk_ok = sum(1 for r in report["llm_matrix"] if r["split_k_origin"])
     lines = [
         f"=== MBufo Contract Audit (Phase {report['phase']}) ===",
         f"B3  kv_codec: {kv['violation_count']} violations, {kv['grandfathered_hit_count']} grandfathered hits",
         f"B18 header #ifdef data members: {len(hdrs)}",
         f"A1  LLM runner ContractDeclarations: {decl_ok}/{len(report['llm_matrix'])}; ValidateRunnerContracts sites: {len(b1['validate_runner_contracts_calls'])}; PublishLoadedTextRunner calls: {len(b1['publish_loaded_text_runner_calls'])}",
+        f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/13 (baseline_ok={a2.get('baseline_ok', 0)}, warn_gap={a2.get('warn_only_gaps', 0)}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
         f"P0-1 MixedBatchRefused: {p0e['mixed_batch_refused_total']} sites ({p0e['mixed_batch_refused_throw_catch']} throw/catch), *refused out-params: {p0e['refused_out_param_total']} across {len(p0e['refused_out_param_files'])} files, MBUFO_RUNNER_* macros: {p0e['runner_macro_total']}",
         f"P0-2 MBUFO_* getenv: {p0v['unique_count']} unique ({p0v['behavioral_count']} behavioral, {p0v['diagnostic_count']} diagnostic), {p0v['total_calls']} calls",
         f"P0-3 inference_backend.cpp scattered branches: {p0a['branch_count']}, kArchLoaders entries: {p0a['table_count']} ({len(p0a['distinct_arches'])} arches)",

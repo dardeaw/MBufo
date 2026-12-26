@@ -521,6 +521,15 @@ public:
     return {"", "", {}};
   }
 
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    const auto decl = ContractDeclarations();
+    if (!decl.has_value()) return std::nullopt;
+    return core::engine::AttentionDeclaration{
+        *decl->attention_geometry, *decl->attention_kernels,
+        DescribeNemoChonkKvSupport()};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::AttentionGeometry;
@@ -577,7 +586,9 @@ public:
         "nemochonk hybrid Gated DeltaProduct + indexed sparse MQA decode",
         "sparse indexer top-k MQA paired with Gated DeltaProduct recurrent "
         "blocks; core softmax-GQA kernels cannot serve either",
-        "", false};
+        "", false,
+        core::engine::SplitKOrigin::kModelPrivate,
+        "nemochonk sparse MQA decodes with private F16 split-K over indexed tokens"};
     attn_k.prefill = {
         AttentionKernelOrigin::kModelPrivate,
         "nemochonk hybrid Gated DeltaProduct + indexed sparse MQA prefill",
@@ -603,6 +614,7 @@ public:
     d.attention = true;
     d.attention_geometry = std::move(attn);
     d.attention_kernels = std::move(attn_k);
+    d.kv_support = DescribeNemoChonkKvSupport();
     d.moe_geometry = std::move(moe);
     d.moe_kernels = std::move(moe_k);
     d.continuation = {
@@ -1194,6 +1206,17 @@ std::shared_ptr<TextModelRunner> MakeNemoChonkRunner(
     SetError(error, std::string("nemochonk: ") + exception.what());
     return nullptr;
   }
+}
+
+core::engine::KvSupport DescribeNemoChonkKvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::KvMode::kF16;
+  kv.default_fallback = core::engine::KvMode::kF16;
+  kv.fallback_reason =
+      "nemochonk indexed sparse MQA KV cache currently supports F16 only";
+  kv.baseline_gap_reason =
+      "nemochonk sparse MQA/GDP currently supports F16 only (B-1 tiering TBD)";
+  return kv;
 }
 
 }  // namespace mbufo::server

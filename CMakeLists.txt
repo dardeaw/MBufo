@@ -1289,6 +1289,13 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   add_test(NAME continuation_contract_test COMMAND continuation_contract_test)
   set_tests_properties(continuation_contract_test PROPERTIES LABELS "cpu;contract")
 
+  add_executable(attention_contract_test tests/core/attention_contract_test.cpp)
+  target_link_libraries(attention_contract_test PRIVATE mbufo_core)
+  target_compile_definitions(attention_contract_test PRIVATE
+    MBUFO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME attention_contract_test COMMAND attention_contract_test)
+  set_tests_properties(attention_contract_test PROPERTIES LABELS "cpu;contract")
+
   add_executable(draft_registry_test tests/core/test_draft_registry.cpp)
   target_link_libraries(draft_registry_test PRIVATE mbufo_core)
   add_test(NAME draft_registry_test COMMAND draft_registry_test)

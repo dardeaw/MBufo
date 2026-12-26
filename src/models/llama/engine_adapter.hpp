@@ -98,6 +98,7 @@ class LlamaEngineModel final : public core::engine::EngineModel, public core::en
 
 [[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
 [[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
+[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
 
 }  // namespace mbufo::models::llama
 

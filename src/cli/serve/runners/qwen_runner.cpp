@@ -1404,17 +1404,27 @@ public:
     return {"<think>", "\n</think>", {"</think>", "<tool_call>"}};
   }
 
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    return core::engine::AttentionDeclaration{
+        models::qwen::DescribeQwenAttentionGeometry(*model_),
+        models::qwen::DescribeQwenAttentionKernels(),
+        models::qwen::DescribeQwenKvSupport(model_->GetConfig().head_dim)};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::ContinuationFeature;
     const auto moe_geom = models::qwen::DescribeQwenMoeGeometry(*model_);
     const bool is_moe = moe_geom.moe_layers > 0;
+    const auto attn = AttentionDeclaration();
     RunnerContractDeclarations d;
     d.engine_name = is_moe ? "qwen35moe" : "qwen";
     d.moe = is_moe;
     d.attention = true;
-    d.attention_geometry = models::qwen::DescribeQwenAttentionGeometry(*model_);
-    d.attention_kernels = models::qwen::DescribeQwenAttentionKernels();
+    d.attention_geometry = attn->geometry;
+    d.attention_kernels = attn->kernels;
+    d.kv_support = attn->kv_support;
     d.moe_geometry = moe_geom;
     if (is_moe) {
       d.moe_kernels = models::qwen::DescribeQwenMoeKernels();

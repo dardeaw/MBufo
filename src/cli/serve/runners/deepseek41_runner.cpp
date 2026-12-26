@@ -1285,6 +1285,15 @@ public:
     restored.set_position(static_cast<std::size_t>(position));
   }
 
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    if (!attention_geometry_.has_value()) return std::nullopt;
+    return core::engine::AttentionDeclaration{
+        *attention_geometry_,
+        DescribeDeepSeek41AttentionKernels(),
+        DescribeDeepSeek41KvSupport()};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::ContinuationFeature;
@@ -1294,6 +1303,7 @@ public:
     d.attention = true;
     d.attention_geometry = attention_geometry_;
     d.attention_kernels = DescribeDeepSeek41AttentionKernels();
+    d.kv_support = DescribeDeepSeek41KvSupport();
     d.moe_geometry = moe_geometry_;
     if (d.moe) {
       d.moe_kernels = DescribeDeepSeek41MoeKernels();
@@ -1412,13 +1422,26 @@ core::engine::AttentionKernelInfo DescribeDeepSeek41AttentionKernels() {
               "ds41 compressed MLA + indexer + decoder SWA replay decode",
               "compressed MLA KV and candidate-block indexer; core "
               "softmax-GQA kernels cannot serve it",
-              "", false};
+              "", false,
+              core::engine::SplitKOrigin::kNone,
+              "ds41 compressed MLA + SWA replay decodes directly without core split-K"};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate,
                "ds41 compressed MLA + indexer prefill",
                "compressed MLA KV and candidate-block indexer; core WMMA "
                "prefill kernels cannot serve it",
                "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeDeepSeek41KvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::KvMode::kF16;
+  kv.default_fallback = core::engine::KvMode::kF16;
+  kv.fallback_reason =
+      "compressed MLA + upstream FP4 KV cache uses fixed F16/compressed layout";
+  kv.baseline_gap_reason =
+      "deepseek41flash uses compressed MLA/FP4 KV; blocked Q8/K8V4 N/A unless tiered (B-1)";
+  return kv;
 }
 
 core::engine::MoeGeometry DescribeDeepSeek41MoeGeometry(

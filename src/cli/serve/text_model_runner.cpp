@@ -39,9 +39,51 @@ RunnerValidationReport ValidateRunnerContracts(const TextModelRunner& runner) {
         "runner '" + descriptor.model_id +
         "' contract declaration must set non-empty engine_name");
   }
+  const auto attn_decl = runner.AttentionDeclaration();
   if (decl->attention) {
-    if (!decl->attention_geometry.has_value() ||
-        !decl->attention_kernels.has_value()) {
+    if (attn_decl.has_value()) {
+      const auto attn =
+          core::engine::ValidateAttentionDeclaration(*attn_decl);
+      for (const auto& problem : attn.problems) {
+        report.problems.push_back(
+            "engine '" + tag + "' violates the attention contract: " + problem);
+      }
+      for (const auto& warning : attn.warnings) {
+        report.warnings.push_back("engine '" + tag + "': " + warning);
+      }
+      if (decl->attention_geometry.has_value() &&
+          decl->attention_geometry->groups.size() !=
+              attn_decl->geometry.groups.size()) {
+        report.problems.push_back(
+            "engine '" + tag +
+            "' AttentionDeclaration().geometry disagrees with "
+            "ContractDeclarations().attention_geometry");
+      }
+      if (decl->attention_kernels.has_value() &&
+          (decl->attention_kernels->decode.kernel !=
+               attn_decl->kernels.decode.kernel ||
+           decl->attention_kernels->decode.origin !=
+               attn_decl->kernels.decode.origin ||
+           decl->attention_kernels->decode.split_k_origin !=
+               attn_decl->kernels.decode.split_k_origin ||
+           decl->attention_kernels->prefill.kernel !=
+               attn_decl->kernels.prefill.kernel)) {
+        report.problems.push_back(
+            "engine '" + tag +
+            "' AttentionDeclaration().kernels disagrees with "
+            "ContractDeclarations().attention_kernels");
+      }
+      if (decl->kv_support.has_value() &&
+          (decl->kv_support->native_modes != attn_decl->kv_support.native_modes ||
+           decl->kv_support->default_fallback !=
+               attn_decl->kv_support.default_fallback)) {
+        report.problems.push_back(
+            "engine '" + tag +
+            "' AttentionDeclaration().kv_support disagrees with "
+            "ContractDeclarations().kv_support");
+      }
+    } else if (!decl->attention_geometry.has_value() ||
+               !decl->attention_kernels.has_value()) {
       report.problems.push_back(
           "engine '" + tag +
           "' declares attention == true but omitted geometry or kernel info");
@@ -51,6 +93,19 @@ RunnerValidationReport ValidateRunnerContracts(const TextModelRunner& runner) {
       for (const auto& problem : attn.problems) {
         report.problems.push_back(
             "engine '" + tag + "' violates the attention contract: " + problem);
+      }
+      if (decl->kv_support.has_value()) {
+        core::engine::AttentionDeclaration ad{
+            *decl->attention_geometry, *decl->attention_kernels,
+            *decl->kv_support};
+        const auto kv = core::engine::ValidateAttentionDeclaration(ad);
+        for (const auto& problem : kv.problems) {
+          report.problems.push_back(
+              "engine '" + tag + "' violates KV support contract: " + problem);
+        }
+        for (const auto& warning : kv.warnings) {
+          report.warnings.push_back("engine '" + tag + "': " + warning);
+        }
       }
     }
   }

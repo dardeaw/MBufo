@@ -151,11 +151,22 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
       "sliding window; the core dispatcher covers none of these.";
   k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate,
               "lfm3 AttentionF16Window (dense F16 KV, sliding window on SWA layers)",
-              reason, "", true};
+              reason, "", true,
+              core::engine::SplitKOrigin::kModelPrivate,
+              "lfm3 uses private F16 split-K reduction with per-head sigmoid gating and zero-tail RoPE"};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate,
                "lfm3 AttentionF16Window (dense causal, windowed on SWA layers)",
                reason, "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeKvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::KvMode::kF16;
+  kv.default_fallback = core::engine::KvMode::kF16;
+  kv.fallback_reason = "lfm3 AttentionF16Window currently supports F16 KV only";
+  kv.baseline_gap_reason = "lfm3 supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1";
+  return kv;
 }
 
 core::engine::AttentionGeometry Lfm3EngineModel::AttentionGeometryInfo() const {

@@ -1009,6 +1009,15 @@ public:
   }
 
 private:
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    if (!attention_geometry_.has_value()) return std::nullopt;
+    return core::engine::AttentionDeclaration{
+        *attention_geometry_,
+        models::deepseek_v4_flash::DescribeAttentionKernels(),
+        models::deepseek_v4_flash::DescribeKvSupport()};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::ContinuationFeature;
@@ -1019,6 +1028,7 @@ private:
     d.attention_geometry = attention_geometry_;
     d.attention_kernels =
         models::deepseek_v4_flash::DescribeAttentionKernels();
+    d.kv_support = models::deepseek_v4_flash::DescribeKvSupport();
     d.moe_geometry = moe_geometry_;
     if (d.moe) {
       d.moe_kernels = models::deepseek_v4_flash::DescribeMoeKernels();

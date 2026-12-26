@@ -357,15 +357,25 @@ class Lfm3TextRunner final : public HipTextModelRunner,
     return {"<think>", "</think>", {"</think>"}};
   }
 
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    return core::engine::AttentionDeclaration{
+        models::lfm3::DescribeAttentionGeometry(*model_),
+        models::lfm3::DescribeAttentionKernels(),
+        models::lfm3::DescribeKvSupport()};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::ContinuationFeature;
+    const auto attn = AttentionDeclaration();
     RunnerContractDeclarations d;
     d.engine_name = "lfm3";
     d.moe = false;
     d.attention = true;
-    d.attention_geometry = models::lfm3::DescribeAttentionGeometry(*model_);
-    d.attention_kernels = models::lfm3::DescribeAttentionKernels();
+    d.attention_geometry = attn->geometry;
+    d.attention_kernels = attn->kernels;
+    d.kv_support = attn->kv_support;
     d.continuation = {
         ContinuationFeature::Yes(), ContinuationFeature::Yes(),
         ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};

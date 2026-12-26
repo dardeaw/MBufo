@@ -631,9 +631,26 @@ core::engine::AttentionGeometry DescribeQwenAttentionGeometry(const hip::QwenGpu
 core::engine::AttentionKernelInfo DescribeQwenAttentionKernels() {
   core::engine::AttentionKernelInfo k;
   k.decode = {core::engine::AttentionKernelOrigin::kCore, "core blocked-Q8 row-chunk split-K (groups of 8 rows); batched/MTP verify uses the same kernel", "",
-              "F16 KV uses the dispatcher's F16 kernels; the linear (SSM) layers are qwen's own recurrent kernels", true};
+              "F16 KV uses the dispatcher's F16 kernels; the linear (SSM) layers are qwen's own recurrent kernels", true,
+              core::engine::SplitKOrigin::kCore, ""};
   k.prefill = {core::engine::AttentionKernelOrigin::kCore, "core flash_wmma_large (d256) + fused FA GQA", "", "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeQwenKvSupport(std::uint32_t head_dim) {
+  core::engine::KvSupport kv;
+  if (head_dim == 256) {
+    kv.native_modes = core::engine::KvMode::kF16 | core::engine::KvMode::kQ8;
+    kv.default_fallback = core::engine::KvMode::kQ8;
+    kv.fallback_reason = "qwen blocked KV supports Q8 (34-byte blocks); packed 4-bit K8V4 kernels are not wired yet";
+    kv.baseline_gap_reason = "qwen supports F16 + Q8; K8V4 packed value path is tracked for B-1";
+  } else {
+    kv.native_modes = core::engine::KvMode::kF16;
+    kv.default_fallback = core::engine::KvMode::kF16;
+    kv.fallback_reason = "qwen blocked Q8 KV kernels only support head_dim == 256";
+    kv.baseline_gap_reason = "qwen blocked Q8/K8V4 kernels require head_dim == 256";
+  }
+  return kv;
 }
 
 core::engine::AttentionGeometry Qwen27BEngineModel::AttentionGeometryInfo() const { return DescribeQwenAttentionGeometry(*model_); }

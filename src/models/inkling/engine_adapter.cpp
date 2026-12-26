@@ -118,12 +118,21 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate,
               "inkling: static/dynamic sconv + per-token sink + qk/rel clip + rel-bias gather decode",
               "qpg=3, per-token sinks, qk/rel clip, and rel-bias gather are not in core split-K kernels",
-              "", false};
+              "", false,
+              core::engine::SplitKOrigin::kModelPrivate,
+              "inkling uses private split-K reduction for sconv, per-token sinks, and rel-bias gather"};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate,
                "inkling: fused causal prefill with SWA window + per-token sink + rel-bias gather",
                "per-token sinks and rel-bias gather are not in core WMMA prefill kernels",
                "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeKvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::kKvBaseline;
+  kv.default_fallback = core::engine::KvMode::kK8V4;
+  return kv;
 }
 
 core::engine::AttentionKernelInfo InklingEngineModel::AttentionKernelsInfo() const {

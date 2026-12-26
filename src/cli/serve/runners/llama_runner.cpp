@@ -399,15 +399,25 @@ public:
     return {"", "", {}};
   }
 
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    return core::engine::AttentionDeclaration{
+        models::llama::DescribeAttentionGeometry(*model_),
+        models::llama::DescribeAttentionKernels(),
+        models::llama::DescribeKvSupport()};
+  }
+
   [[nodiscard]] std::optional<RunnerContractDeclarations>
   ContractDeclarations() const override {
     using core::engine::ContinuationFeature;
+    const auto attn = AttentionDeclaration();
     RunnerContractDeclarations d;
     d.engine_name = "llama";
     d.moe = false;
     d.attention = true;
-    d.attention_geometry = models::llama::DescribeAttentionGeometry(*model_);
-    d.attention_kernels = models::llama::DescribeAttentionKernels();
+    d.attention_geometry = attn->geometry;
+    d.attention_kernels = attn->kernels;
+    d.kv_support = attn->kv_support;
     d.continuation = {
         ContinuationFeature::Yes(), ContinuationFeature::Yes(),
         ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
