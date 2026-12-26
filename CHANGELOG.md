@@ -3,6 +3,22 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.7.1 (2026-12-26) - Inkling 2 Mini reads images correctly
+
+Patch release since v1.7.0. Figures are Strix Halo.
+
+### Bug fixes
+
+- Inkling 2 Mini reads colors, positions and text in images correctly, at the
+  image's own size and up to 4096 tokens per image.
+- Inkling 2 Mini: asking the same question about a different image no longer
+  reuses the previous image's cache, and follow-up turns after an image reuse
+  the conversation cache.
+
+### Tools
+
+- `tools/ci/verify_live_gate.py` checks a running server: drafts, clean output,
+  tools, prompt cache and images.
 ## v1.7.0 (2026-12-26) - Drafts on by default; no more GPU stalls under memory pressure
 
 Minor release since v1.6.2. Figures are Strix Halo.
