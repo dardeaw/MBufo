@@ -52,31 +52,6 @@ __device__ __forceinline__ std::uint32_t ScrambleState16Fast(std::uint32_t m) {
   return m;
 }
 
-// Two independent 16-bit scrambles packed into one 32-bit word (lo half =
-// first state, hi half = second). Bit-identical to two ScrambleState16Fast
-// calls: each xorshift stage masks off the bits that would cross the half
-// boundary, and the two multiplies become packed v_pk_mul_lo_u16 ops on
-// GFX11/GFX12. Falls back to two scalar scrambles elsewhere.
-__device__ __forceinline__ std::uint32_t ScrambleState16x2(std::uint32_t p) {
-#if (defined(__GFX11__) || defined(__GFX12__)) && defined(__AMDGCN__)
-  using U16x2 = unsigned short __attribute__((ext_vector_type(2)));
-  const U16x2 c1 = {0x88B5, 0x88B5};
-  const U16x2 c2 = {0xDB2D, 0xDB2D};
-  p ^= (p >> 8) & 0x00FF00FFu;
-  U16x2 v = reinterpret_cast<U16x2&>(p) * c1;
-  p = reinterpret_cast<std::uint32_t&>(v);
-  p ^= (p >> 7) & 0x01FF01FFu;
-  v = reinterpret_cast<U16x2&>(p) * c2;
-  p = reinterpret_cast<std::uint32_t&>(v);
-  p ^= (p >> 9) & 0x007F007Fu;
-  return p;
-#else
-  const std::uint32_t lo = ScrambleState16Fast(p & 0xFFFFu);
-  const std::uint32_t hi = ScrambleState16Fast(p >> 16);
-  return lo | (hi << 16);
-#endif
-}
-
 // Expand 4-bit sign mask `sm` (bits 0..3) to 4 full bytes (0xFF or 0x00) in
 // 3 full-rate VALU ops with zero memory traffic.
 __device__ __forceinline__ std::uint32_t SignMask32(std::uint32_t sm) {
@@ -119,9 +94,178 @@ __device__ __forceinline__ float SituActivate(float g, float u) {
   return gs * (1.0F / (1.0F + __expf(-g))) * us;
 }
 
-// Single-vector decode core: accumulates into (isum_pos, isum_neg) via 2x
-// sudot4 per 4 weights (avoids SWAR negate overhead when V=1, handles all
-// int8 values including 0 and -128 without branches).
+using TrellisU16x2 = __attribute__((__vector_size__(4))) std::uint16_t;
+
+// Two-state packed 16-bit scramble (bit-identical to ScrambleState16Fast).
+__device__ __forceinline__ TrellisU16x2 ScrambleState16Pair(
+    std::uint16_t a, std::uint16_t b) {
+  TrellisU16x2 m = {a, b};
+  const TrellisU16x2 s8 = {8, 8};
+  const TrellisU16x2 s7 = {7, 7};
+  const TrellisU16x2 s9 = {9, 9};
+  const TrellisU16x2 c1 = {0x88B5u, 0x88B5u};
+  const TrellisU16x2 c2 = {0xDB2Du, 0xDB2Du};
+  m ^= (m >> s8);
+  m *= c1;
+  m ^= (m >> s7);
+  m *= c2;
+  m ^= (m >> s9);
+  return m;
+}
+
+// Pre-expand 1024-entry codebook into 4 byte rotations (16 KB LDS) plus the
+// 16-entry sign-mask table (64 B LDS), eliminating per-step rotate + mask ALU.
+__device__ __forceinline__ void LoadPreRotatedCodebook(
+    std::uint32_t* s_rot, std::uint32_t* s_sm,
+    const std::int32_t* __restrict__ codebook, std::uint32_t tid,
+    std::uint32_t block_threads) {
+  for (std::uint32_t i = tid; i < 1024u; i += block_threads) {
+    const std::uint32_t cw = static_cast<std::uint32_t>(codebook[i]);
+    s_rot[i] = cw;
+    s_rot[1024u + i] = TrellisAlignBit(cw, cw, 8u);
+    s_rot[2048u + i] = TrellisAlignBit(cw, cw, 16u);
+    s_rot[3072u + i] = TrellisAlignBit(cw, cw, 24u);
+  }
+  if (tid < 16u) s_sm[tid] = SignMask32(tid);
+}
+
+// Compile-time bit-extraction schedule for RATE in {4..8}. Eliminates the
+// per-iteration reload branch and folds all shift amounts into immediates.
+template <std::uint32_t RATE, std::uint32_t ITER, std::uint32_t K,
+          std::uint32_t END, typename Emit4>
+__device__ __forceinline__ void TrellisUnrollIter(
+    const std::uint32_t* tile_words, std::uint32_t w2, std::uint32_t w1,
+    std::uint32_t w0, Emit4&& emit4) {
+  constexpr std::uint32_t kNextEnd = END + 4u * RATE;
+  constexpr bool kReload = (kNextEnd > 32u * (K + 1u));
+  constexpr std::uint32_t kNextK = K + (kReload ? 1u : 0u);
+  constexpr std::uint32_t kShift = 32u * (kNextK + 1u) - kNextEnd;
+  if constexpr (kReload) {
+    w2 = w1;
+    w1 = w0;
+    w0 = tile_words[kNextK * 32u];
+  }
+  const std::uint32_t lo = TrellisAlignBit(w1, w0, kShift);
+  const std::uint32_t hi = TrellisAlignBit(w2, w1, kShift);
+  const TrellisU16x2 p0 = ScrambleState16Pair(
+      static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 3u * RATE)),
+      static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 2u * RATE)));
+  const TrellisU16x2 p1 = ScrambleState16Pair(
+      static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 1u * RATE)),
+      static_cast<std::uint16_t>(lo));
+  emit4(ITER * 4u, p0[0], p0[1], p1[0], p1[1]);
+  if constexpr (ITER + 1u < 36u) {
+    TrellisUnrollIter<RATE, ITER + 1u, kNextK, kNextEnd>(tile_words, w2, w1,
+                                                         w0, emit4);
+  }
+}
+
+template <std::uint32_t RATE, typename Emit4>
+__device__ __forceinline__ void TrellisDecodeRate4Const(
+    const std::uint32_t* tile_words, Emit4&& emit4) {
+  constexpr std::uint32_t kNw = (144u * RATE + 31u) / 32u;
+  constexpr std::uint32_t kLead = (RATE & 1u) ? 16u : 0u;
+  const std::uint32_t w2 = tile_words[(kNw - 2u) * 32u];
+  const std::uint32_t w1 = tile_words[(kNw - 1u) * 32u];
+  const std::uint32_t w0 = tile_words[0];
+  TrellisUnrollIter<RATE, 0u, 0u, kLead>(tile_words, w2, w1, w0, emit4);
+}
+
+// Non-unrolled compile-time-rate loop with 4-word lookahead prefetch (hides
+// DRAM latency behind scramble + LDS + sudot4 while keeping VGPR count low).
+template <std::uint32_t RATE, typename Emit4>
+__device__ __forceinline__ void TrellisDecodeRateLoop(
+    const std::uint32_t* tile_words, Emit4&& emit4) {
+  constexpr std::uint32_t kNw = (144u * RATE + 31u) / 32u;
+  constexpr std::uint32_t kLead = (RATE & 1u) ? 16u : 0u;
+  std::uint32_t w2 = tile_words[(kNw - 2u) * 32u];
+  std::uint32_t w1 = tile_words[(kNw - 1u) * 32u];
+  std::uint32_t w0 = tile_words[0];
+  std::uint32_t pf0 = tile_words[32u];
+  std::uint32_t pf1 = tile_words[64u];
+  std::uint32_t pf2 = tile_words[96u];
+  std::uint32_t pf3 = tile_words[128u];
+  std::uint32_t k = 0;
+  std::uint32_t end = kLead;
+  for (std::uint32_t t = 0; t < 144u; t += 4u) {
+    end += 4u * RATE;
+    if (end > 32u * (k + 1u)) {
+      ++k;
+      w2 = w1;
+      w1 = w0;
+      w0 = pf0;
+      pf0 = pf1;
+      pf1 = pf2;
+      pf2 = pf3;
+      const std::uint32_t fk = k + 4u;
+      pf3 = (fk < kNw) ? tile_words[fk * 32u] : 0u;
+    }
+    const std::uint32_t shift = 32u * (k + 1u) - end;
+    const std::uint32_t lo = TrellisAlignBit(w1, w0, shift);
+    const std::uint32_t hi = TrellisAlignBit(w2, w1, shift);
+    const TrellisU16x2 p0 = ScrambleState16Pair(
+        static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 3u * RATE)),
+        static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 2u * RATE)));
+    const TrellisU16x2 p1 = ScrambleState16Pair(
+        static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 1u * RATE)),
+        static_cast<std::uint16_t>(lo));
+    emit4(t, p0[0], p0[1], p1[0], p1[1]);
+  }
+}
+
+// Fast single-vector dot using pre-rotated 16 KB LDS + s_sm[16] + branchless
+// compile-time RATE bit extraction (4..8).
+template <std::uint32_t RATE>
+__device__ __forceinline__ std::int32_t TrellisDotTileSingleConst(
+    const std::uint32_t* tile_words, const std::uint32_t* s_rot,
+    const std::uint32_t* s_sm, const std::uint32_t* s_q) {
+  std::int32_t isum_pos = 0;
+  std::int32_t isum_neg = 0;
+  TrellisDecodeRate4Const<RATE>(
+      tile_words, [&](std::uint32_t t, std::uint32_t m0, std::uint32_t m1,
+                      std::uint32_t m2, std::uint32_t m3) {
+        const uint4 q4 = *reinterpret_cast<const uint4*>(s_q + t);
+        const std::uint32_t ms[4] = {m0, m1, m2, m3};
+        const std::uint32_t qs[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const std::uint32_t m = ms[i];
+          const std::uint32_t wr =
+              s_rot[(m & 1023u) | ((m >> 4) & 3072u)];
+          const std::uint32_t xm = s_sm[(m >> 10) & 0xFu];
+          isum_pos = Dot4S8(wr & ~xm, qs[i], isum_pos);
+          isum_neg = Dot4S8(wr & xm, qs[i], isum_neg);
+        }
+      });
+  return isum_pos - isum_neg;
+}
+
+template <std::uint32_t RATE>
+__device__ __forceinline__ std::int32_t TrellisDotTileSingleLoop(
+    const std::uint32_t* tile_words, const std::uint32_t* s_rot,
+    const std::uint32_t* s_sm, const std::uint32_t* s_q) {
+  std::int32_t isum_pos = 0;
+  std::int32_t isum_neg = 0;
+  TrellisDecodeRateLoop<RATE>(
+      tile_words, [&](std::uint32_t t, std::uint32_t m0, std::uint32_t m1,
+                      std::uint32_t m2, std::uint32_t m3) {
+        const uint4 q4 = *reinterpret_cast<const uint4*>(s_q + t);
+        const std::uint32_t ms[4] = {m0, m1, m2, m3};
+        const std::uint32_t qs[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const std::uint32_t m = ms[i];
+          const std::uint32_t wr =
+              s_rot[(m & 1023u) | ((m >> 4) & 3072u)];
+          const std::uint32_t xm = s_sm[(m >> 10) & 0xFu];
+          isum_pos = Dot4S8(wr & ~xm, qs[i], isum_pos);
+          isum_neg = Dot4S8(wr & xm, qs[i], isum_neg);
+        }
+      });
+  return isum_pos - isum_neg;
+}
+
+// Single-vector decode core fallback for arbitrary runtime rates outside 4..8.
 __device__ __forceinline__ std::int32_t TrellisDotTileSingle(
     const std::uint32_t* tile_words, std::uint32_t n_words, std::uint32_t rate,
     const std::int32_t* s_codebook, const std::uint32_t* s_q) {
@@ -147,21 +291,14 @@ __device__ __forceinline__ std::int32_t TrellisDotTileSingle(
     const uint4 q4 = *reinterpret_cast<const uint4*>(s_q + t);
     const std::uint32_t qs[4] = {q4.x, q4.y, q4.z, q4.w};
 #pragma unroll
-    for (std::uint32_t i = 0; i < 4; i += 2) {
-      // Scramble weights i and i+1 as one packed pair (lo half = i).
-      const std::uint32_t p = ScrambleState16x2(
-          (TrellisAlignBit(hi, lo, (3 - i) * rate) & 0xFFFFu) |
-          (TrellisAlignBit(hi, lo, (3 - i - 1) * rate) << 16));
-#pragma unroll
-      for (std::uint32_t half = 0; half < 2; ++half) {
-        const std::uint32_t m = (p >> (16u * half)) & 0xFFFFu;
-        const std::uint32_t cw =
-            static_cast<std::uint32_t>(s_codebook[m & 1023]);
-        const std::uint32_t w_rot = TrellisAlignBit(cw, cw, (m >> 11) & 24u);
-        const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
-        isum_pos = Dot4S8(w_rot & ~xor_m, qs[i + half], isum_pos);
-        isum_neg = Dot4S8(w_rot & xor_m, qs[i + half], isum_neg);
-      }
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      std::uint32_t m = TrellisAlignBit(hi, lo, (3 - i) * rate);
+      m = ScrambleState16Fast(m);
+      const std::uint32_t cw = static_cast<std::uint32_t>(s_codebook[m & 1023]);
+      const std::uint32_t w_rot = TrellisAlignBit(cw, cw, (m >> 11) & 24u);
+      const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
+      isum_pos = Dot4S8(w_rot & ~xor_m, qs[i], isum_pos);
+      isum_neg = Dot4S8(w_rot & xor_m, qs[i], isum_neg);
     }
   }
   return isum_pos - isum_neg;
@@ -191,22 +328,34 @@ __device__ __forceinline__ void TrellisDecodeTilePacked(
     const std::uint32_t lo = TrellisAlignBit(w1, w0, shift);
     const std::uint32_t hi = TrellisAlignBit(w2, w1, shift);
 #pragma unroll
-    for (std::uint32_t i = 0; i < 4; i += 2) {
-      // Scramble weights i and i+1 as one packed pair (lo half = i).
-      const std::uint32_t p = ScrambleState16x2(
-          (TrellisAlignBit(hi, lo, (3 - i) * rate) & 0xFFFFu) |
-          (TrellisAlignBit(hi, lo, (3 - i - 1) * rate) << 16));
-#pragma unroll
-      for (std::uint32_t half = 0; half < 2; ++half) {
-        const std::uint32_t m = (p >> (16u * half)) & 0xFFFFu;
-        const std::uint32_t cw =
-            static_cast<std::uint32_t>(s_codebook[m & 1023]);
-        const std::uint32_t w_rot = TrellisAlignBit(cw, cw, (m >> 11) & 24u);
-        const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
-        const std::uint32_t w_signed = NegateMaskedBytes(w_rot, xor_m);
-        emit(t + i + half, w_signed);
-      }
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      std::uint32_t m = TrellisAlignBit(hi, lo, (3 - i) * rate);
+      m = ScrambleState16Fast(m);
+      const std::uint32_t cw = static_cast<std::uint32_t>(s_codebook[m & 1023]);
+      const std::uint32_t w_rot = TrellisAlignBit(cw, cw, (m >> 11) & 24u);
+      const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
+      const std::uint32_t w_signed = NegateMaskedBytes(w_rot, xor_m);
+      emit(t + i, w_signed);
     }
+  }
+}
+
+// Dispatches runtime rate (uniform across every thread in a slot/tile) to
+// compile-time RATE in {4..8} using pre-rotated 16 KB LDS + s_sm[16].
+__device__ __forceinline__ std::int32_t TrellisDotTileSingleFast(
+    const std::uint32_t* tile_words, std::uint32_t n_words, std::uint32_t rate,
+    const std::uint32_t* s_rot, const std::uint32_t* s_sm,
+    const std::uint32_t* s_q) {
+  switch (rate) {
+    case 4u: return TrellisDotTileSingleLoop<4u>(tile_words, s_rot, s_sm, s_q);
+    case 5u: return TrellisDotTileSingleLoop<5u>(tile_words, s_rot, s_sm, s_q);
+    case 6u: return TrellisDotTileSingleLoop<6u>(tile_words, s_rot, s_sm, s_q);
+    case 7u: return TrellisDotTileSingleLoop<7u>(tile_words, s_rot, s_sm, s_q);
+    case 8u: return TrellisDotTileSingleLoop<8u>(tile_words, s_rot, s_sm, s_q);
+    default:
+      return TrellisDotTileSingle(tile_words, n_words, rate,
+                                  reinterpret_cast<const std::int32_t*>(s_rot),
+                                  s_q);
   }
 }
 
@@ -218,12 +367,11 @@ __global__ void __launch_bounds__(256) TrellisMatvecSlotsKernel(
     const std::int32_t* __restrict__ ids, float* __restrict__ out,
     std::uint32_t rows, std::uint32_t cols, std::uint32_t top_k,
     bool q_per_slot) {
-  __shared__ std::int32_t s_codebook[1024];
+  __shared__ std::uint32_t s_rot[4096];
+  __shared__ std::uint32_t s_sm[16];
   __shared__ alignas(16) std::uint32_t s_q[144];
   const std::uint32_t tid = threadIdx.x;
-  for (std::uint32_t i = tid; i < 1024; i += blockDim.x) {
-    s_codebook[i] = codebook[i];
-  }
+  LoadPreRotatedCodebook(s_rot, s_sm, codebook, tid, blockDim.x);
   const std::uint32_t row = blockIdx.x * blockDim.x + tid;
   const std::uint32_t slot = blockIdx.y;
   const std::int32_t expert = ids[slot];
@@ -249,7 +397,7 @@ __global__ void __launch_bounds__(256) TrellisMatvecSlotsKernel(
           tiles + first + ((row / 32) * n_tiles + tile) * n_words * 32 +
           (row % 32);
       const std::int32_t isum =
-          TrellisDotTileSingle(tile_words, n_words, rate, s_codebook, s_q);
+          TrellisDotTileSingleFast(tile_words, n_words, rate, s_rot, s_sm, s_q);
       sum += static_cast<float>(isum) * qscale[tile];
     }
     __syncthreads();
@@ -261,21 +409,20 @@ __global__ void __launch_bounds__(256) TrellisMatvecSlotsKernel(
 }
 
 // Fused gate + up + situ decode kernel for single-token / small-slot decode:
-// each thread decodes both row r (gate) and row r + ff (up) sharing s_q and
-// s_codebook in LDS, then applies situ(g, u) in registers.
-__global__ void __launch_bounds__(128) TrellisMatvecSlotsGateUpSituKernel(
+// uses 256 threads/block (beats 128 threads by ~25% on gfx1152), pre-rotated
+// 16 KB LDS codebook, and compile-time RATE fast paths.
+__global__ void __launch_bounds__(256) TrellisMatvecSlotsGateUpSituKernel(
     const std::uint32_t* __restrict__ tiles,
     const std::int32_t* __restrict__ index,
     const float* __restrict__ scale, const std::int32_t* __restrict__ codebook,
     const std::int8_t* __restrict__ q, const float* __restrict__ q_scales,
     const std::int32_t* __restrict__ ids, float* __restrict__ act_out,
     std::uint32_t ff, std::uint32_t cols, std::uint32_t top_k) {
-  __shared__ std::int32_t s_codebook[1024];
+  __shared__ std::uint32_t s_rot[4096];
+  __shared__ std::uint32_t s_sm[16];
   __shared__ alignas(16) std::uint32_t s_q[144];
   const std::uint32_t tid = threadIdx.x;
-  for (std::uint32_t i = tid; i < 1024; i += blockDim.x) {
-    s_codebook[i] = codebook[i];
-  }
+  LoadPreRotatedCodebook(s_rot, s_sm, codebook, tid, blockDim.x);
   const std::uint32_t row = blockIdx.x * blockDim.x + tid;
   const std::uint32_t slot = blockIdx.y;
   const std::int32_t expert = ids[slot];
@@ -298,9 +445,7 @@ __global__ void __launch_bounds__(128) TrellisMatvecSlotsGateUpSituKernel(
   float sum_g = 0.0F;
   float sum_u = 0.0F;
   for (std::uint32_t tile = 0; tile < n_tiles; ++tile) {
-    for (std::uint32_t i = tid; i < 144; i += blockDim.x) {
-      s_q[i] = qrow32[tile * 144 + i];
-    }
+    if (tid < 144u) s_q[tid] = qrow32[tile * 144u + tid];
     __syncthreads();
     if (row < ff) {
       const float qs = qscale[tile];
@@ -309,9 +454,9 @@ __global__ void __launch_bounds__(128) TrellisMatvecSlotsGateUpSituKernel(
       const std::uint32_t* tw_u =
           tiles + first + (row_blk_u * n_tiles + tile) * n_words * 32 + lane32;
       const std::int32_t ig =
-          TrellisDotTileSingle(tw_g, n_words, rate, s_codebook, s_q);
+          TrellisDotTileSingleFast(tw_g, n_words, rate, s_rot, s_sm, s_q);
       const std::int32_t iu =
-          TrellisDotTileSingle(tw_u, n_words, rate, s_codebook, s_q);
+          TrellisDotTileSingleFast(tw_u, n_words, rate, s_rot, s_sm, s_q);
       sum_g += static_cast<float>(ig) * qs;
       sum_u += static_cast<float>(iu) * qs;
     }
@@ -346,7 +491,8 @@ __global__ void __launch_bounds__(256) TrellisRoutedMatmulKernel(
   const std::uint32_t tile_idx = blockIdx.y;
   if (d_n_tiles != nullptr && tile_idx >= *d_n_tiles) return;
 
-  __shared__ std::int32_t s_codebook[1024];
+  __shared__ std::uint32_t s_rot[4096];
+  __shared__ std::uint32_t s_sm[16];
   __shared__ alignas(16) std::uint32_t s_q[144][TILE_N];
   __shared__ std::int32_t s_in[TILE_N];
   __shared__ std::int32_t s_out[TILE_N];
@@ -368,9 +514,7 @@ __global__ void __launch_bounds__(256) TrellisRoutedMatmulKernel(
           : 0u;
   if (active_n == 0u) return;
 
-  for (std::uint32_t i = tid; i < 1024; i += blockDim.x) {
-    s_codebook[i] = codebook[i];
-  }
+  LoadPreRotatedCodebook(s_rot, s_sm, codebook, tid, blockDim.x);
   if (tid < TILE_N) {
     const std::int32_t p = base + static_cast<std::int32_t>(tid);
     const bool ok = p < bucket_end;
@@ -405,7 +549,8 @@ __global__ void __launch_bounds__(256) TrellisRoutedMatmulKernel(
               tiles + first + ((row / 32) * n_tiles + tile) * n_words * 32 +
               (row % 32);
           const std::int32_t isum =
-              TrellisDotTileSingle(tile_words, n_words, rate, s_codebook, s_q1);
+              TrellisDotTileSingleFast(tile_words, n_words, rate, s_rot, s_sm,
+                                       s_q1);
           acc0 += static_cast<float>(isum) * qsc[tile];
         }
         __syncthreads();
@@ -457,18 +602,48 @@ __global__ void __launch_bounds__(256) TrellisRoutedMatmulKernel(
 #pragma unroll
       for (std::uint32_t v = 0; v < TILE_N; ++v) isum[v] = 0;
 
-      TrellisDecodeTilePacked(
-          tile_words, n_words, rate, s_codebook,
-          [&](std::uint32_t step, std::uint32_t w_signed) {
+      auto emit_packed4 = [&](std::uint32_t t, std::uint32_t m0, std::uint32_t m1,
+                              std::uint32_t m2, std::uint32_t m3) {
+        const std::uint32_t ms[4] = {m0, m1, m2, m3};
 #pragma unroll
-            for (std::uint32_t v = 0; v < TILE_N; v += 4) {
-              const uint4 qv = *reinterpret_cast<const uint4*>(&s_q[step][v]);
-              isum[v + 0] = Dot4S8(w_signed, qv.x, isum[v + 0]);
-              isum[v + 1] = Dot4S8(w_signed, qv.y, isum[v + 1]);
-              isum[v + 2] = Dot4S8(w_signed, qv.z, isum[v + 2]);
-              isum[v + 3] = Dot4S8(w_signed, qv.w, isum[v + 3]);
-            }
-          });
+        for (int i = 0; i < 4; ++i) {
+          const std::uint32_t m = ms[i];
+          const std::uint32_t w_rot = s_rot[(m & 1023u) | ((m >> 4) & 3072u)];
+          const std::uint32_t xor_m = s_sm[(m >> 10) & 0xFu];
+          const std::uint32_t w_signed = NegateMaskedBytes(w_rot, xor_m);
+#pragma unroll
+          for (std::uint32_t v = 0; v < TILE_N; v += 4) {
+            const uint4 qv = *reinterpret_cast<const uint4*>(&s_q[t + i][v]);
+            isum[v + 0] = Dot4S8(w_signed, qv.x, isum[v + 0]);
+            isum[v + 1] = Dot4S8(w_signed, qv.y, isum[v + 1]);
+            isum[v + 2] = Dot4S8(w_signed, qv.z, isum[v + 2]);
+            isum[v + 3] = Dot4S8(w_signed, qv.w, isum[v + 3]);
+          }
+        }
+      };
+      switch (rate) {
+        case 4u: TrellisDecodeRateLoop<4u>(tile_words, emit_packed4); break;
+        case 5u: TrellisDecodeRateLoop<5u>(tile_words, emit_packed4); break;
+        case 6u: TrellisDecodeRateLoop<6u>(tile_words, emit_packed4); break;
+        case 7u: TrellisDecodeRateLoop<7u>(tile_words, emit_packed4); break;
+        case 8u: TrellisDecodeRateLoop<8u>(tile_words, emit_packed4); break;
+        default:
+          TrellisDecodeTilePacked(
+              tile_words, n_words, rate,
+              reinterpret_cast<const std::int32_t*>(s_rot),
+              [&](std::uint32_t step, std::uint32_t w_signed) {
+#pragma unroll
+                for (std::uint32_t v = 0; v < TILE_N; v += 4) {
+                  const uint4 qv =
+                      *reinterpret_cast<const uint4*>(&s_q[step][v]);
+                  isum[v + 0] = Dot4S8(w_signed, qv.x, isum[v + 0]);
+                  isum[v + 1] = Dot4S8(w_signed, qv.y, isum[v + 1]);
+                  isum[v + 2] = Dot4S8(w_signed, qv.z, isum[v + 2]);
+                  isum[v + 3] = Dot4S8(w_signed, qv.w, isum[v + 3]);
+                }
+              });
+          break;
+      }
 #pragma unroll
       for (std::uint32_t v = 0; v < TILE_N; ++v) {
         acc[v] += static_cast<float>(isum[v]) * s_qscale[v];
@@ -558,15 +733,17 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
     const std::int32_t* __restrict__ rows_out, __half* __restrict__ out_half,
     float* __restrict__ out_f32, std::uint32_t rows, std::uint32_t cols,
     const std::uint32_t* __restrict__ d_n_tiles) {
-  static_assert(TILE_N == 16u || TILE_N == 32u, "WMMA TILE_N must be 16 or 32");
+  static_assert(TILE_N == 16u || TILE_N == 32u || TILE_N == 64u,
+                "WMMA TILE_N must be 16, 32, or 64");
   const std::uint32_t tile_idx = blockIdx.y;
   if (d_n_tiles != nullptr && tile_idx >= *d_n_tiles) return;
 
   union SharedBuf {
-    alignas(16) TrellisInt32x4 q[36][TILE_N];  // 9 KB (16) or 18 KB (32)
+    alignas(16) TrellisInt32x4 q[36][TILE_N];  // 9 KB (16), 18 KB (32), 36 KB (64)
     alignas(16) __half h_out[8][16][34];       // 8.7 KB epilogue transpose
   };
-  __shared__ std::int32_t s_codebook[1024];
+  __shared__ std::uint32_t s_rot[4096];
+  __shared__ std::uint32_t s_sm[16];
   __shared__ SharedBuf s_buf;
   __shared__ float s_scale[8][32];
   __shared__ std::int32_t s_in[TILE_N];
@@ -594,9 +771,7 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
           : 0u;
   if (active_n == 0u) return;
 
-  for (std::uint32_t i = tid; i < 1024u; i += blockDim.x) {
-    s_codebook[i] = codebook[i];
-  }
+  LoadPreRotatedCodebook(s_rot, s_sm, codebook, tid, blockDim.x);
   if (tid < TILE_N) {
     const std::int32_t p = base + static_cast<std::int32_t>(tid);
     const bool ok = p < bucket_end;
@@ -619,13 +794,23 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
   const std::uint32_t cols16 = cols >> 4;
   const auto* q16 = reinterpret_cast<const TrellisInt32x4*>(q);
   const std::uint32_t load_vecs =
-      (TILE_N == 32u && active_n <= 16u) ? 16u : TILE_N;
-  const bool use_hi_tok = (TILE_N == 32u) && (active_n > 16u);
+      (active_n <= 16u) ? 16u
+                        : ((TILE_N >= 32u && active_n <= 32u)
+                               ? 32u
+                               : ((TILE_N == 64u && active_n <= 48u) ? 48u
+                                                                     : TILE_N));
+  const bool use_t1 = (TILE_N >= 32u) && (active_n > 16u);
+  const bool use_t2 = (TILE_N == 64u) && (active_n > 32u);
+  const bool use_t3 = (TILE_N == 64u) && (active_n > 48u);
 
   float acc_lo0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   float acc_hi0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   float acc_lo1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   float acc_hi1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float acc_lo2[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float acc_hi2[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float acc_lo3[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float acc_hi3[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   const TrellisInt32x4 zero4 = {0, 0, 0, 0};
 
   for (std::uint32_t tile = 0; tile < n_tiles; ++tile) {
@@ -652,50 +837,25 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
       const std::uint32_t* tile_words =
           tiles + first + ((wave_row0 / 32u) * n_tiles + tile) * n_words * 32u +
           lane_id;
-      const std::uint32_t lead = (rate & 1u) ? 16u : 0u;
-      std::uint32_t w2 = tile_words[(n_words - 2u) * 32u];
-      std::uint32_t w1 = tile_words[(n_words - 1u) * 32u];
-      std::uint32_t w0 = tile_words[0];
-      std::uint32_t k = 0;
-      std::uint32_t end = lead;
-
       TrellisInt32x8 c_lo0 = {0, 0, 0, 0, 0, 0, 0, 0};
       TrellisInt32x8 c_hi0 = {0, 0, 0, 0, 0, 0, 0, 0};
       TrellisInt32x8 c_lo1 = {0, 0, 0, 0, 0, 0, 0, 0};
       TrellisInt32x8 c_hi1 = {0, 0, 0, 0, 0, 0, 0, 0};
-
-      for (std::uint32_t t = 0; t < 144u; t += 4u) {
-        end += 4u * rate;
-        if (end > 32u * (k + 1u)) {
-          ++k;
-          w2 = w1;
-          w1 = w0;
-          w0 = tile_words[k * 32u];
-        }
-        const std::uint32_t shift = 32u * (k + 1u) - end;
-        const std::uint32_t lo = TrellisAlignBit(w1, w0, shift);
-        const std::uint32_t hi = TrellisAlignBit(w2, w1, shift);
-
+      TrellisInt32x8 c_lo2 = {0, 0, 0, 0, 0, 0, 0, 0};
+      TrellisInt32x8 c_hi2 = {0, 0, 0, 0, 0, 0, 0, 0};
+      TrellisInt32x8 c_lo3 = {0, 0, 0, 0, 0, 0, 0, 0};
+      TrellisInt32x8 c_hi3 = {0, 0, 0, 0, 0, 0, 0, 0};
+      auto run_step4 = [&](std::uint32_t t, std::uint32_t m0, std::uint32_t m1,
+                           std::uint32_t m2, std::uint32_t m3) {
+        const std::uint32_t ms[4] = {m0, m1, m2, m3};
         TrellisInt32x4 vm;
 #pragma unroll
-        for (std::uint32_t i = 0; i < 4u; i += 2) {
-          // Scramble weights i and i+1 as one packed pair (lo half = i).
-          const std::uint32_t p = ScrambleState16x2(
-              (TrellisAlignBit(hi, lo, (3u - i) * rate) & 0xFFFFu) |
-              (TrellisAlignBit(hi, lo, (3u - i - 1u) * rate) << 16));
-#pragma unroll
-          for (std::uint32_t half = 0; half < 2; ++half) {
-            const std::uint32_t m = (p >> (16u * half)) & 0xFFFFu;
-            const std::uint32_t cw =
-                static_cast<std::uint32_t>(s_codebook[m & 1023u]);
-            const std::uint32_t w_rot =
-                TrellisAlignBit(cw, cw, (m >> 11) & 24u);
-            const std::uint32_t xor_m = SignMask32((m >> 10) & 0xFu);
-            vm[i + half] =
-                static_cast<int>(NegateMaskedBytes(w_rot, xor_m));
-          }
+        for (int i = 0; i < 4; ++i) {
+          const std::uint32_t m = ms[i];
+          const std::uint32_t w_rot = s_rot[(m & 1023u) | ((m >> 4) & 3072u)];
+          const std::uint32_t xor_m = s_sm[(m >> 10) & 0xFu];
+          vm[i] = static_cast<int>(NegateMaskedBytes(w_rot, xor_m));
         }
-
         TrellisInt32x4 vo;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -707,12 +867,60 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
         const TrellisInt32x4 b0 = s_buf.q[k16][sub_lane];
         c_lo0 = TrellisWmmaI8(a_lo, b0, c_lo0);
         c_hi0 = TrellisWmmaI8(a_hi, b0, c_hi0);
-        if constexpr (TILE_N == 32u) {
-          if (use_hi_tok) {
+        if constexpr (TILE_N >= 32u) {
+          if (use_t1) {
             const TrellisInt32x4 b1 = s_buf.q[k16][16u + sub_lane];
             c_lo1 = TrellisWmmaI8(a_lo, b1, c_lo1);
             c_hi1 = TrellisWmmaI8(a_hi, b1, c_hi1);
           }
+        }
+        if constexpr (TILE_N == 64u) {
+          if (use_t2) {
+            const TrellisInt32x4 b2 = s_buf.q[k16][32u + sub_lane];
+            c_lo2 = TrellisWmmaI8(a_lo, b2, c_lo2);
+            c_hi2 = TrellisWmmaI8(a_hi, b2, c_hi2);
+          }
+          if (use_t3) {
+            const TrellisInt32x4 b3 = s_buf.q[k16][48u + sub_lane];
+            c_lo3 = TrellisWmmaI8(a_lo, b3, c_lo3);
+            c_hi3 = TrellisWmmaI8(a_hi, b3, c_hi3);
+          }
+        }
+      };
+
+      switch (rate) {
+        case 4u: TrellisDecodeRateLoop<4u>(tile_words, run_step4); break;
+        case 5u: TrellisDecodeRateLoop<5u>(tile_words, run_step4); break;
+        case 6u: TrellisDecodeRateLoop<6u>(tile_words, run_step4); break;
+        case 7u: TrellisDecodeRateLoop<7u>(tile_words, run_step4); break;
+        case 8u: TrellisDecodeRateLoop<8u>(tile_words, run_step4); break;
+        default: {
+          const std::uint32_t lead = (rate & 1u) ? 16u : 0u;
+          std::uint32_t w2 = tile_words[(n_words - 2u) * 32u];
+          std::uint32_t w1 = tile_words[(n_words - 1u) * 32u];
+          std::uint32_t w0 = tile_words[0];
+          std::uint32_t k = 0;
+          std::uint32_t end = lead;
+          for (std::uint32_t t = 0; t < 144u; t += 4u) {
+            end += 4u * rate;
+            if (end > 32u * (k + 1u)) {
+              ++k;
+              w2 = w1;
+              w1 = w0;
+              w0 = tile_words[k * 32u];
+            }
+            const std::uint32_t shift = 32u * (k + 1u) - end;
+            const std::uint32_t lo = TrellisAlignBit(w1, w0, shift);
+            const std::uint32_t hi = TrellisAlignBit(w2, w1, shift);
+            const TrellisU16x2 p0 = ScrambleState16Pair(
+                static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 3u * rate)),
+                static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 2u * rate)));
+            const TrellisU16x2 p1 = ScrambleState16Pair(
+                static_cast<std::uint16_t>(TrellisAlignBit(hi, lo, 1u * rate)),
+                static_cast<std::uint16_t>(lo));
+            run_step4(t, p0[0], p0[1], p1[0], p1[1]);
+          }
+          break;
         }
       }
 
@@ -722,13 +930,31 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
         acc_lo0[l] += static_cast<float>(c_lo0[l]) * qs0;
         acc_hi0[l] += static_cast<float>(c_hi0[l]) * qs0;
       }
-      if constexpr (TILE_N == 32u) {
-        if (use_hi_tok) {
+      if constexpr (TILE_N >= 32u) {
+        if (use_t1) {
           const float qs1 = s_qscale[16u + sub_lane];
 #pragma unroll
           for (int l = 0; l < 8; ++l) {
             acc_lo1[l] += static_cast<float>(c_lo1[l]) * qs1;
             acc_hi1[l] += static_cast<float>(c_hi1[l]) * qs1;
+          }
+        }
+      }
+      if constexpr (TILE_N == 64u) {
+        if (use_t2) {
+          const float qs2 = s_qscale[32u + sub_lane];
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            acc_lo2[l] += static_cast<float>(c_lo2[l]) * qs2;
+            acc_hi2[l] += static_cast<float>(c_hi2[l]) * qs2;
+          }
+        }
+        if (use_t3) {
+          const float qs3 = s_qscale[48u + sub_lane];
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            acc_lo3[l] += static_cast<float>(c_lo3[l]) * qs3;
+            acc_hi3[l] += static_cast<float>(c_hi3[l]) * qs3;
           }
         }
       }
@@ -780,10 +1006,20 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
   };
 
   emit_chunk(0u, acc_lo0, acc_hi0);
-  if constexpr (TILE_N == 32u) {
-    if (use_hi_tok) {
+  if constexpr (TILE_N >= 32u) {
+    if (use_t1) {
       __syncthreads();
       emit_chunk(16u, acc_lo1, acc_hi1);
+    }
+  }
+  if constexpr (TILE_N == 64u) {
+    if (use_t2) {
+      __syncthreads();
+      emit_chunk(32u, acc_lo2, acc_hi2);
+    }
+    if (use_t3) {
+      __syncthreads();
+      emit_chunk(48u, acc_lo3, acc_hi3);
     }
   }
 }
@@ -1020,6 +1256,19 @@ __global__ void __launch_bounds__(256) TrellisRotateQuantizeF16Kernel(
       rot_sign, rot_q, q_out, scales_out, n_q, n_h, cols);
 }
 
+__global__ void __launch_bounds__(256) TrellisSituRotateQuantizeKernel(
+    const float* __restrict__ gateup, const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q, std::int8_t* __restrict__ q_out,
+    float* __restrict__ scales_out, std::uint32_t n_q, std::uint32_t n_h,
+    std::uint32_t ff) {
+  TrellisRotateQuantizeImpl(
+      [gateup, ff](std::uint32_t vec, std::uint32_t i) {
+        const float* row = gateup + static_cast<std::size_t>(vec) * (2ULL * ff);
+        return SituActivate(row[i], row[ff + i]);
+      },
+      rot_sign, rot_q, q_out, scales_out, n_q, n_h, ff);
+}
+
 __global__ void __launch_bounds__(256) TrellisSituRotateQuantizeHalfKernel(
     const __half* __restrict__ gateup, const float* __restrict__ rot_sign,
     const float* __restrict__ rot_q, std::int8_t* __restrict__ q_out,
@@ -1073,6 +1322,24 @@ bool LaunchTrellisRotateQuantizeF16(const __half* x, const float* rot_sign,
   return true;
 }
 
+bool LaunchTrellisSituRotateQuantize(const float* gateup,
+                                     const float* rot_sign,
+                                     const float* rot_q, std::uint32_t n_q,
+                                     std::uint32_t n_h, std::int8_t* q_out,
+                                     float* scales_out, std::uint32_t n_vecs,
+                                     std::uint32_t ff, hipStream_t stream) {
+  if (gateup == nullptr || rot_sign == nullptr || rot_q == nullptr ||
+      q_out == nullptr || scales_out == nullptr || n_vecs == 0 ||
+      n_q == 0 || n_h == 0 || ff == 0 || ff > kMaxCols ||
+      ff != n_q * n_h || (ff % 576) != 0) {
+    return false;
+  }
+  hipLaunchKernelGGL(TrellisSituRotateQuantizeKernel, dim3(n_vecs),
+                     dim3(256), 0, stream, gateup, rot_sign, rot_q, q_out,
+                     scales_out, n_q, n_h, ff);
+  return true;
+}
+
 bool LaunchTrellisSituRotateQuantizeHalf(const __half* gateup,
                                          const float* rot_sign,
                                          const float* rot_q, std::uint32_t n_q,
@@ -1122,8 +1389,8 @@ bool LaunchTrellisMoeGateUpSituSlots(const TrellisExpertView& view,
     return false;
   }
   const std::uint32_t ff = view.rows / 2;
-  const dim3 grid((ff + 127) / 128, slots);
-  hipLaunchKernelGGL(TrellisMatvecSlotsGateUpSituKernel, grid, dim3(128), 0,
+  const dim3 grid((ff + 255) / 256, slots);
+  hipLaunchKernelGGL(TrellisMatvecSlotsGateUpSituKernel, grid, dim3(256), 0,
                      stream, view.tiles, view.index, view.scale, view.codebook,
                      q, q_scales, ids, act_out, ff, view.cols, top_k);
   return true;
@@ -1180,6 +1447,17 @@ bool LaunchTrellisRoutedMatmul(const TrellisExpertView& view,
   if (tile_rows == 32u) {
     if ((view.rows % 32u) == 0u && DeviceSupportsGfx11Wmma()) {
       hipLaunchKernelGGL((TrellisRoutedWmmaKernel<32u>), grid, dim3(256), 0,
+                         stream, view.tiles, view.index, view.scale,
+                         view.codebook, q, q_scales, routed_tiles, pad_bounds,
+                         rows_in, rows_out, out_half, out_f32, view.rows,
+                         view.cols, d_n_tiles);
+      return true;
+    }
+    return false;
+  }
+  if (tile_rows == 64u) {
+    if ((view.rows % 32u) == 0u && DeviceSupportsGfx11Wmma()) {
+      hipLaunchKernelGGL((TrellisRoutedWmmaKernel<64u>), grid, dim3(256), 0,
                          stream, view.tiles, view.index, view.scale,
                          view.codebook, q, q_scales, routed_tiles, pad_bounds,
                          rows_in, rows_out, out_half, out_f32, view.rows,

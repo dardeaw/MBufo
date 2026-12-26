@@ -496,6 +496,12 @@ bool LaunchTrellisRotateQuantizeF16(const __half* x, const float* rot_sign,
                                     std::uint32_t n_h, std::int8_t* q_out,
                                     float* scales_out, std::uint32_t n_vecs,
                                     std::uint32_t cols, hipStream_t stream);
+bool LaunchTrellisSituRotateQuantize(const float* gateup,
+                                     const float* rot_sign,
+                                     const float* rot_q, std::uint32_t n_q,
+                                     std::uint32_t n_h, std::int8_t* q_out,
+                                     float* scales_out, std::uint32_t n_vecs,
+                                     std::uint32_t ff, hipStream_t stream);
 bool LaunchTrellisSituRotateQuantizeHalf(const __half* gateup,
                                          const float* rot_sign,
                                          const float* rot_q, std::uint32_t n_q,

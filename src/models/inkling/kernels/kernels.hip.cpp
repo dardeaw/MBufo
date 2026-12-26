@@ -1450,6 +1450,66 @@ __global__ void SigmoidGateMulKernel(const float* attn_out, const float* gate,
   }
 }
 
+// Wave32 parallel top-8 sigmoid router (replaces single-thread dim3(1) loop;
+// exact tie-break: smallest expert index wins on equal score).
+__global__ void __launch_bounds__(32) SigmoidRouterTop8Wave32Kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias,
+    std::int32_t* __restrict__ ids, float* __restrict__ weights,
+    std::uint32_t n_experts, std::uint32_t top_k, float route_scale,
+    float eps) {
+  __shared__ float s_sel[512];
+  __shared__ float s_prob[512];
+  const std::uint32_t tok = blockIdx.x;
+  const std::uint32_t lane = threadIdx.x;
+  const float* row = logits + static_cast<std::size_t>(tok) * n_experts;
+  for (std::uint32_t e = lane; e < n_experts; e += 32U) {
+    const float p = SigmoidF(row[e]);
+    const float b = (bias != nullptr) ? bias[e] : 0.0F;
+    s_prob[e] = p;
+    s_sel[e] = p + b;
+  }
+  __syncwarp();
+  std::int32_t* out_ids = ids + static_cast<std::size_t>(tok) * top_k;
+  float* out_w = weights + static_cast<std::size_t>(tok) * top_k;
+  float best_prob[8];
+  int best_idx[8];
+  for (std::uint32_t k = 0; k < top_k; ++k) {
+    float lv = -1e30F;
+    int li = 0x7FFFFFFF;
+    for (std::uint32_t e = lane; e < n_experts; e += 32U) {
+      const float v = s_sel[e];
+      if (v > lv) {
+        lv = v;
+        li = static_cast<int>(e);
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor(lv, off);
+      const int oi = __shfl_xor(li, off);
+      if (ov > lv || (ov == lv && oi < li)) {
+        lv = ov;
+        li = oi;
+      }
+    }
+    if (lane == 0U) {
+      best_idx[k] = li;
+      best_prob[k] = (li < static_cast<int>(n_experts)) ? s_prob[li] : 0.0F;
+      if (li < static_cast<int>(n_experts)) s_sel[li] = -1e30F;
+    }
+    __syncwarp();
+  }
+  if (lane == 0U) {
+    float sum = 0.0F;
+    for (std::uint32_t k = 0; k < top_k; ++k) sum += best_prob[k];
+    const float inv = 1.0F / (sum + eps);
+    for (std::uint32_t k = 0; k < top_k; ++k) {
+      out_ids[k] = best_idx[k];
+      out_w[k] = best_prob[k] * inv * route_scale;
+    }
+  }
+}
+
 __global__ void SigmoidRouterTop8Kernel(const float* logits, const float* bias,
                                         std::int32_t* ids, float* weights,
                                         std::uint32_t n_experts,
@@ -1934,6 +1994,132 @@ __global__ void __launch_bounds__(256) FuseGateProjApplyWmmaPrefillKernel(
   }
 }
 
+__global__ void __launch_bounds__(256) FuseGateProjApplyWave64T8Kernel(
+    const float* __restrict__ h, const float* __restrict__ msg,
+    const float* __restrict__ g64, const __half* __restrict__ forget_w,
+    const __half* __restrict__ gain_w, float* __restrict__ out,
+    std::uint32_t hidden) {
+  __shared__ float4 sg4[16];
+  const std::uint32_t tok = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  if (tid < 16U) {
+    sg4[tid] = reinterpret_cast<const float4*>(
+        g64 + static_cast<std::size_t>(tok) * 64U)[tid];
+  }
+  __syncthreads();
+  const std::uint32_t row_in_blk = tid >> 3;
+  const std::uint32_t sub = tid & 7U;
+  const std::uint32_t i = blockIdx.y * 32U + row_in_blk;
+  if (i >= hidden) return;
+  const float4 g0 = sg4[sub * 2U];
+  const float4 g1 = sg4[sub * 2U + 1U];
+  const uint4 fw = reinterpret_cast<const uint4*>(
+      forget_w + static_cast<std::size_t>(i) * 64U)[sub];
+  const uint4 gw = reinterpret_cast<const uint4*>(
+      gain_w + static_cast<std::size_t>(i) * 64U)[sub];
+  const __half2* f2 = reinterpret_cast<const __half2*>(&fw);
+  const __half2* m2 = reinterpret_cast<const __half2*>(&gw);
+  const float2 f0 = __half22float2(f2[0]), f1 = __half22float2(f2[1]);
+  const float2 f2v = __half22float2(f2[2]), f3 = __half22float2(f2[3]);
+  const float2 m0 = __half22float2(m2[0]), m1 = __half22float2(m2[1]);
+  const float2 m2v = __half22float2(m2[2]), m3 = __half22float2(m2[3]);
+  float fp[4] = {f0.x * g0.x + f0.y * g0.y, f1.x * g0.z + f1.y * g0.w,
+                 f2v.x * g1.x + f2v.y * g1.y, f3.x * g1.z + f3.y * g1.w};
+  float mp[4] = {m0.x * g0.x + m0.y * g0.y, m1.x * g0.z + m1.y * g0.w,
+                 m2v.x * g1.x + m2v.y * g1.y, m3.x * g1.z + m3.y * g1.w};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      fp[j] += __shfl_xor(fp[j], off);
+      mp[j] += __shfl_xor(mp[j], off);
+    }
+  }
+  const float fg = (fp[0] + fp[2]) + (fp[1] + fp[3]);
+  const float mg = (mp[0] + mp[2]) + (mp[1] + mp[3]);
+  if (sub == 0U) {
+    const std::size_t off = static_cast<std::size_t>(tok) * hidden + i;
+    out[off] = (1.0F - tanhf(fg)) * h[off] + tanhf(mg) * msg[off];
+  }
+}
+
+__global__ void __launch_bounds__(256) FusedPairNormDownLds8Kernel(
+    const float* __restrict__ h, const float* __restrict__ msg,
+    const __half* __restrict__ down_w, float* __restrict__ out,
+    std::uint32_t rank, std::uint32_t hs, float eps) {
+  __shared__ float4 s_h[kMaxRowHidden / 4U];
+  __shared__ float4 s_m[kMaxRowHidden / 4U];
+  __shared__ float sm_h[8], sm_m[8];
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t wave = tid >> 5;
+  const std::uint32_t lane = tid & 31U;
+  const std::uint32_t tok = blockIdx.y;
+  const std::uint32_t row = blockIdx.x * 8U + wave;
+  const float4* h4 =
+      reinterpret_cast<const float4*>(h + static_cast<std::size_t>(tok) * hs);
+  const float4* m4 =
+      reinterpret_cast<const float4*>(msg + static_cast<std::size_t>(tok) * hs);
+  const std::uint32_t hs4 = hs >> 2;
+  float ss_h = 0.0F, ss_m = 0.0F;
+  for (std::uint32_t i = tid; i < hs4; i += 256U) {
+    const float4 hv = h4[i];
+    const float4 mv = m4[i];
+    s_h[i] = hv;
+    s_m[i] = mv;
+    ss_h += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+    ss_m += mv.x * mv.x + mv.y * mv.y + mv.z * mv.z + mv.w * mv.w;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    ss_h += __shfl_xor(ss_h, off);
+    ss_m += __shfl_xor(ss_m, off);
+  }
+  if (lane == 0U) {
+    sm_h[wave] = ss_h;
+    sm_m[wave] = ss_m;
+  }
+  __syncthreads();
+  if (row >= rank) return;
+  float th = 0.0F, tm = 0.0F;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    th += sm_h[w];
+    tm += sm_m[w];
+  }
+  const float inv_h = rsqrtf(th / static_cast<float>(hs) + eps);
+  const float inv_m = rsqrtf(tm / static_cast<float>(hs) + eps);
+
+  const std::uint32_t hs8 = hs >> 3;
+  const uint4* wh8 = reinterpret_cast<const uint4*>(
+      down_w + static_cast<std::size_t>(row) * hs * 2U);
+  const uint4* wm8 = wh8 + hs8;
+  float ah = 0.0F, am = 0.0F;
+  for (std::uint32_t idx = lane; idx < hs8; idx += 32U) {
+    const uint4 wv = wh8[idx];
+    const uint4 wmv = wm8[idx];
+    const float4 hv0 = s_h[idx * 2U];
+    const float4 hv1 = s_h[idx * 2U + 1U];
+    const float4 mv0 = s_m[idx * 2U];
+    const float4 mv1 = s_m[idx * 2U + 1U];
+    const __half2* wh2 = reinterpret_cast<const __half2*>(&wv);
+    const __half2* wm2 = reinterpret_cast<const __half2*>(&wmv);
+    const float2 w0 = __half22float2(wh2[0]), w1 = __half22float2(wh2[1]);
+    const float2 w2 = __half22float2(wh2[2]), w3 = __half22float2(wh2[3]);
+    ah += hv0.x * w0.x + hv0.y * w0.y + hv0.z * w1.x + hv0.w * w1.y +
+          hv1.x * w2.x + hv1.y * w2.y + hv1.z * w3.x + hv1.w * w3.y;
+    const float2 u0 = __half22float2(wm2[0]), u1 = __half22float2(wm2[1]);
+    const float2 u2 = __half22float2(wm2[2]), u3 = __half22float2(wm2[3]);
+    am += mv0.x * u0.x + mv0.y * u0.y + mv0.z * u1.x + mv0.w * u1.y +
+          mv1.x * u2.x + mv1.y * u2.y + mv1.z * u3.x + mv1.w * u3.y;
+  }
+  float acc = ah * inv_h + am * inv_m;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    acc += __shfl_xor(acc, off);
+  }
+  if (lane == 0U) out[static_cast<std::size_t>(tok) * rank + row] = acc;
+}
+
 __global__ void __launch_bounds__(256) FuseGateProjApplyWave64Kernel(
     const float* __restrict__ h, const float* __restrict__ msg,
     const float* __restrict__ g64, const __half* __restrict__ forget_w,
@@ -1998,6 +2184,98 @@ __global__ void FuseGateProjApplyKernel(
   out[off] = (1.0F - tanhf(fg)) * h[off] + tanhf(mg) * msg[off];
 }
 
+
+// Register-cached float4 fast path for MultiQueryResAttn4 (n_states == 2,
+// 1 global read per state, 1 barrier total instead of 20 barriers).
+__global__ void __launch_bounds__(256) MultiQueryResAttn4S2Kernel(
+    const float* __restrict__ states, std::uint32_t state_stride,
+    const float* __restrict__ q0, const float* __restrict__ q1,
+    const float* __restrict__ q2, const float* __restrict__ q3,
+    float* __restrict__ out0, float* __restrict__ out1,
+    float* __restrict__ out2, float* __restrict__ out3, std::uint32_t hidden,
+    float scale, float eps) {
+  constexpr std::uint32_t kSums = 10U;  // ss0, ss1, d[0..3][0..1]
+  __shared__ float s_part[8][kSums];
+  const std::size_t tok = blockIdx.x;
+  const std::uint32_t quads = hidden / 4U;
+  const float4* st0 =
+      reinterpret_cast<const float4*>(states + tok * state_stride);
+  const float4* st1 =
+      reinterpret_cast<const float4*>(states + tok * state_stride + hidden);
+  float4 v0[kRowQuads];
+  float4 v1[kRowQuads];
+  float part[kSums] = {};
+  const float4* qp0 = reinterpret_cast<const float4*>(q0);
+  const float4* qp1 = reinterpret_cast<const float4*>(q1);
+  const float4* qp2 = reinterpret_cast<const float4*>(q2);
+  const float4* qp3 = reinterpret_cast<const float4*>(q3);
+#pragma unroll
+  for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+    const std::uint32_t i = threadIdx.x + j * 256U;
+    if (i < quads) {
+      const float4 a = st0[i];
+      const float4 b = st1[i];
+      v0[j] = a;
+      v1[j] = b;
+      const float4 qa = qp0[i];
+      const float4 qb = qp1[i];
+      const float4 qc = qp2[i];
+      const float4 qd = qp3[i];
+      part[0] += Dot4(a, a);
+      part[1] += Dot4(b, b);
+      part[2] += Dot4(qa, a);
+      part[3] += Dot4(qa, b);
+      part[4] += Dot4(qb, a);
+      part[5] += Dot4(qb, b);
+      part[6] += Dot4(qc, a);
+      part[7] += Dot4(qc, b);
+      part[8] += Dot4(qd, a);
+      part[9] += Dot4(qd, b);
+    } else {
+      v0[j] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      v1[j] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    }
+  }
+  const std::uint32_t wave = threadIdx.x >> 5;
+  const std::uint32_t lane = threadIdx.x & 31U;
+#pragma unroll
+  for (std::uint32_t e = 0; e < kSums; ++e) {
+    const float wv = WaveSum(part[e]);
+    if (lane == 0U) s_part[wave][e] = wv;
+  }
+  __syncthreads();
+#pragma unroll
+  for (std::uint32_t e = 0; e < kSums; ++e) {
+    float s = 0.0F;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += s_part[w][e];
+    part[e] = s;
+  }
+  const float inv0 = rsqrtf(part[0] / static_cast<float>(hidden) + eps);
+  const float inv1 = rsqrtf(part[1] / static_cast<float>(hidden) + eps);
+  float* const outs[4] = {out0, out1, out2, out3};
+#pragma unroll
+  for (std::uint32_t q = 0; q < 4U; ++q) {
+    const float s0 = part[2U + q * 2U] * inv0 * scale;
+    const float s1 = part[3U + q * 2U] * inv1 * scale;
+    const float mx = fmaxf(s0, s1);
+    const float e0 = __expf(s0 - mx);
+    const float e1 = __expf(s1 - mx);
+    const float inv_l = 1.0F / (e0 + e1);
+    const float w0 = e0 * inv_l * inv0;
+    const float w1 = e1 * inv_l * inv1;
+#pragma unroll
+    for (std::uint32_t j = 0; j < kRowQuads; ++j) {
+      const std::uint32_t i = threadIdx.x + j * 256U;
+      if (i < quads) {
+        const float4 acc = make_float4(
+            w0 * v0[j].x + w1 * v1[j].x, w0 * v0[j].y + w1 * v1[j].y,
+            w0 * v0[j].z + w1 * v1[j].z, w0 * v0[j].w + w1 * v1[j].w);
+        StoreQuad(outs[q] + tok * hidden, i, acc);
+      }
+    }
+  }
+}
 
 __global__ void MultiQueryResAttn4Kernel(
     const float* __restrict__ states, std::uint32_t n_states,
@@ -2647,6 +2925,12 @@ void SigmoidRouterTop8(const float* logits, const float* bias,
       weights == nullptr) {
     return;
   }
+  if (n_experts <= 512U) {
+    hipLaunchKernelGGL(SigmoidRouterTop8Wave32Kernel, dim3(n_tokens), dim3(32),
+                       0, stream, logits, bias, ids, weights, n_experts, 8,
+                       route_scale, 1e-20F);
+    return;
+  }
   hipLaunchKernelGGL(SigmoidRouterTop8Kernel, dim3(n_tokens), dim3(1), 0,
                      stream, logits, bias, ids, weights, n_experts, 8,
                      route_scale, 1e-20F);
@@ -2710,6 +2994,12 @@ void MultiQueryResAttn4(const float* states, std::uint32_t n_states,
                         std::uint32_t n_tokens, std::uint32_t hidden,
                         float scale, hipStream_t stream) {
   if (n_tokens == 0 || n_states == 0 || n_states > 16U) return;
+  if (n_states == 2U && (hidden % 4U) == 0U && hidden <= kMaxRowHidden) {
+    hipLaunchKernelGGL(MultiQueryResAttn4S2Kernel, dim3(n_tokens), dim3(256), 0,
+                       stream, states, state_stride, q0, q1, q2, q3, out0, out1,
+                       out2, out3, hidden, scale, 1e-6F);
+    return;
+  }
   hipLaunchKernelGGL(MultiQueryResAttn4Kernel, dim3(n_tokens), dim3(256), 0,
                      stream, states, n_states, state_stride, q0, q1, q2, q3,
                      out0, out1, out2, out3, hidden, scale);
@@ -2770,8 +3060,8 @@ void FuseGateProjApply(const float* h, const float* msg, const float* g64,
     return;
   }
   if (rank == 64U) {
-    hipLaunchKernelGGL(FuseGateProjApplyWave64Kernel,
-                       dim3(n_tokens, (hidden + 7U) / 8U), dim3(256), 0,
+    hipLaunchKernelGGL(FuseGateProjApplyWave64T8Kernel,
+                       dim3(n_tokens, (hidden + 31U) / 32U), dim3(256), 0,
                        stream, h, msg, g64, forget_w, gain_w, out, hidden);
     return;
   }
@@ -2794,6 +3084,12 @@ void FusedPairNormDown(const float* h, const float* msg, const __half* down_w,
                        float* out, std::uint32_t n_tokens, std::uint32_t hs,
                        std::uint32_t rank, float eps, hipStream_t stream) {
   if (n_tokens == 0 || rank == 0 || hs == 0 || (hs % 8U) != 0) return;
+  if (hs <= kMaxRowHidden) {
+    hipLaunchKernelGGL(FusedPairNormDownLds8Kernel,
+                       dim3((rank + 7U) / 8U, n_tokens), dim3(256), 0, stream,
+                       h, msg, down_w, out, rank, hs, eps);
+    return;
+  }
   hipLaunchKernelGGL(FusedPairNormDownKernel, dim3(rank, n_tokens), dim3(256),
                      0, stream, h, msg, down_w, out, hs, eps);
 }

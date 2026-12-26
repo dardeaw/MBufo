@@ -666,7 +666,7 @@ bool ConvertLoadTimeFormats(ModelWeights& w,
   for (auto& l : w.layers) {
     for (auto* tp : {&l.wq, &l.wk, &l.wv, &l.wo, &l.attn_gate, &l.attn_rel,
                      &l.attn_sink_proj, &l.attn_k_conv_proj,
-                     &l.attn_v_conv_proj}) {
+                     &l.attn_v_conv_proj, &l.ffn_gate_inp}) {
       tasks.push_back({tp, nullptr, Task::Mode::kKeepQ8OrF16});
     }
     // Trellis experts stay packed (decoded on the fly by the core
@@ -1836,19 +1836,20 @@ bool Session::ForwardMoeTrellis(const LayerWeights& lw, const float* ffn_in,
   }
 
   if (n == 1) {
-    // Single-token decode (hipGraph-capturable): fused gate+up+situ and
-    // non-split down eliminate partials + SituFuse launches.
-    if (!gemm::LaunchTrellisMoeGateUpSituSlots(
-            gu_view, d_trellis_q_, d_trellis_scale_, d_exp_ids_, d_expert_act_,
-            static_cast<std::uint32_t>(slots), kTopK, stream_)) {
-      return fail("inkling: trellis gate/up situ");
+    // Single-token decode (hipGraph-capturable): separate 9-block gate/up
+    // (100% full-block utilization vs 5-block GateUpSitu with 50% idle tail
+    // block) followed by fused situ+rotate+quantize directly into d_trellis_q_.
+    if (!gemm::LaunchTrellisMoeMatvecSlots(
+            gu_view, d_trellis_q_, d_trellis_scale_, d_exp_ids_, d_expert_gu_,
+            static_cast<std::uint32_t>(slots), kTopK, false, stream_)) {
+      return fail("inkling: trellis gate/up matvec");
     }
-    if (!gemm::LaunchTrellisRotateQuantize(
-            d_expert_act_, dn_sign, dn_q, dn_nq,
+    if (!gemm::LaunchTrellisSituRotateQuantize(
+            d_expert_gu_, dn_sign, dn_q, dn_nq,
             static_cast<std::uint32_t>(ff) / dn_nq, d_trellis_q_,
             d_trellis_scale_, static_cast<std::uint32_t>(slots),
             static_cast<std::uint32_t>(ff), stream_)) {
-      return fail("inkling: trellis down rotate");
+      return fail("inkling: trellis situ+rotate");
     }
     if (!gemm::LaunchTrellisMoeMatvecSlots(
             dn_view, d_trellis_q_, d_trellis_scale_, d_exp_ids_,
@@ -1870,7 +1871,7 @@ bool Session::ForwardMoeTrellis(const LayerWeights& lw, const float* ffn_in,
                       d_moe_cursors_, d_moe_rows_token_, d_moe_rows_slot_,
                       n, kTopK, static_cast<std::uint32_t>(experts), stream_);
   const std::uint32_t tile_rows =
-      (n <= 8U) ? 4U : ((n >= 128U) ? 32U : 16U);
+      (n <= 8U) ? 4U : ((n >= 512U) ? 64U : ((n >= 128U) ? 32U : 16U));
   kernels::BuildRoutedTiles(d_moe_counts_, static_cast<std::uint32_t>(experts),
                             tile_rows, d_moe_tiles_, d_moe_n_tiles_, stream_);
   const std::uint32_t max_tiles = static_cast<std::uint32_t>(
@@ -3011,9 +3012,9 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   DbgDump(layer, "k", d_k_, n, kv_dim, stream_);
   DbgDump(layer, "v", d_v_, n, kv_dim, stream_);
 
-  // StaticSconvForward/DynamicSconvForward above used d_x16_ as scratch.
+  // StaticSconvForward/DynamicSconvForward above used d_x16_ as scratch
+  // (d_preq_ stays intact across conv kernels).
   qin_f16_ready = false;
-  qin_prequantized = false;
   bool gate_done = multi_gate_rel_done;
   bool sink_done = false;
   if (!gate_done && n == 1 && lw.attn_rel.type == core::GgmlType::kQ8_0 &&

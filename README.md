@@ -44,6 +44,8 @@ Models are split by execution backend (**GPU** and **NPU**) and category, ordere
 | **Embedding & Reranking** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 |
 | **Image / Video / Music** | Qwen-Image-2.1 · YuE2-3B · MiniMax H3 |
 
+> **Recommendation:** On **Strix Point** and **Gorgon Point**, prefer **Neutrino-2** with **Eagle3** speculative drafting for GPU LLM workloads.
+
 ### NPU (+ CPU Heterogeneous, XDNA2)
 
 | Category | Models (newest → oldest) |

@@ -416,6 +416,70 @@ bool LaunchNarrowQ80Decode4Wave(const void* weights, const void* input,
 namespace mbufo::core::compute::gemm {
 
 
+__global__ void __launch_bounds__(256) mul_mat_vec_q8_8row(
+    const void* __restrict__ weights,
+    const narrow_q8::block_q8_1* __restrict__ input,
+    float* __restrict__ output, const uint32_t ncols_x,
+    const uint32_t nrows_y) {
+  using namespace narrow_q8;
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t row = blockIdx.x * 8u + wave;
+  if (row >= nrows_y) return;
+
+  constexpr int qi = QI8_0;
+  constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int blocks_per_row = static_cast<int>(ncols_x / QK8_0);
+  const int row_offset = static_cast<int>(row) * blocks_per_row;
+  const int kqs = vdr * (lane % (qi / vdr));
+
+  float sum = 0.0f;
+  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+       kbx += blocks_per_iter) {
+    sum += vec_dot_q8_0_q8_1(weights, input + kbx, row_offset + kbx, kqs);
+  }
+  sum = warp_reduce_sum<32>(sum);
+  if (lane == 0u) output[row] = sum;
+}
+
+// 16B-load variant of mul_mat_vec_q8_4row (2 lanes per Q8_0 block, 16 blocks
+// per iter -> 16B loads from qs, cuts loop iterations in half). Uses
+// unaligned-safe memcpy since sizeof(block_q8_0) == 34.
+__global__ void __launch_bounds__(128) mul_mat_vec_q8_4row_16B(
+    const void* __restrict__ weights,
+    const narrow_q8::block_q8_1* __restrict__ input,
+    float* __restrict__ output, const uint32_t ncols_x,
+    const uint32_t nrows_y) {
+  using namespace narrow_q8;
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t row = blockIdx.x * 4u + wave;
+  if (row >= nrows_y) return;
+
+  const int bpr = static_cast<int>(ncols_x / QK8_0);
+  const block_q8_0* wb =
+      static_cast<const block_q8_0*>(weights) + static_cast<size_t>(row) * bpr;
+  const int half = static_cast<int>(lane & 1u);
+
+  float sum = 0.0f;
+  for (int kbx = static_cast<int>(lane >> 1); kbx < bpr; kbx += 16) {
+    const block_q8_0* b = wb + kbx;
+    const block_q8_1* u = input + kbx;
+    int4 v4, u4;
+    __builtin_memcpy(&v4, b->qs + half * 16, sizeof(int4));
+    __builtin_memcpy(&u4, u->qs + half * 16, sizeof(int4));
+    int si = ggml_hip_dp4a(v4.x, u4.x, 0);
+    si = ggml_hip_dp4a(v4.y, u4.y, si);
+    si = ggml_hip_dp4a(v4.z, u4.z, si);
+    si = ggml_hip_dp4a(v4.w, u4.w, si);
+    sum += __half2float(b->d) * __half2float(__low2half(u->ds)) *
+           static_cast<float>(si);
+  }
+  sum = warp_reduce_sum<32>(sum);
+  if (lane == 0u) output[row] = sum;
+}
+
 __global__ void __launch_bounds__(128) mul_mat_vec_q8_4row(
     const void* __restrict__ weights,
     const narrow_q8::block_q8_1* __restrict__ input,
@@ -572,6 +636,16 @@ bool LaunchNarrowQ80Decode(const void* weights, const void* input,
                                                        static_cast<int>(rows));
     return true;
   }
+  if (tokens == 1 && rows >= 65536) {
+    mul_mat_vec_q8_8row<<<static_cast<unsigned>((rows + 7) / 8), 256, 0,
+                          stream>>>(weights, q8_input, output, ncols, nrows);
+    return true;
+  }
+  if (tokens == 1 && rows >= 1024) {
+    mul_mat_vec_q8_4row_16B<<<static_cast<unsigned>((rows + 3) / 4), 128, 0,
+                              stream>>>(weights, q8_input, output, ncols, nrows);
+    return true;
+  }
   if (tokens == 1) {
     mul_mat_vec_q8_4row<<<static_cast<unsigned>((rows + 3) / 4), 128, 0,
                           stream>>>(weights, q8_input, output, ncols, nrows);
@@ -710,6 +784,55 @@ void mul_mat_vec_q8_multi(const NarrowQ80MultiArgs args,
 // 4-row variant of mul_mat_vec_q8_multi for the single-token case:
 // each wave owns one (target, row), 4 rows per 128-thread block.
 // Same vec_dot order and warp reduction as the 1-row kernel.
+// 32B-per-lane variant of mul_mat_vec_q8_multi4 (1 lane per full Q8_0 block,
+// 32 blocks per iter -> measured 84.8 GB/s on gfx1152 for qkv+gate+rel).
+__global__ void __launch_bounds__(128) mul_mat_vec_q8_multi4_32B(
+    const NarrowQ80MultiArgs args,
+    const block_q8_1* __restrict__ input,
+    const uint32_t ncols_x) {
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t row = blockIdx.x * 4u + wave;
+  uint32_t idx = 0;
+  uint32_t prev = 0;
+  for (uint32_t i = 0; i < args.n_targets; ++i) {
+    if (row < args.cum_rows[i]) {
+      idx = i;
+      break;
+    }
+    prev = args.cum_rows[i];
+  }
+  if (row >= args.cum_rows[args.n_targets - 1]) return;
+  const block_q8_0* wb = static_cast<const block_q8_0*>(args.w[idx]);
+  float* output = args.out[idx];
+  const uint32_t rrow = row - prev;
+  const int bpr = static_cast<int>(ncols_x / QK8_0);
+  wb += static_cast<size_t>(rrow) * bpr;
+
+  float sum = 0.0f;
+  for (int kbx = static_cast<int>(lane); kbx < bpr; kbx += 32) {
+    const block_q8_0* b = wb + kbx;
+    const block_q8_1* u = input + kbx;
+    int4 v0, v1, u0, u1;
+    __builtin_memcpy(&v0, b->qs, sizeof(int4));
+    __builtin_memcpy(&v1, b->qs + 16, sizeof(int4));
+    __builtin_memcpy(&u0, u->qs, sizeof(int4));
+    __builtin_memcpy(&u1, u->qs + 16, sizeof(int4));
+    int si = ggml_hip_dp4a(v0.x, u0.x, 0);
+    si = ggml_hip_dp4a(v0.y, u0.y, si);
+    si = ggml_hip_dp4a(v0.z, u0.z, si);
+    si = ggml_hip_dp4a(v0.w, u0.w, si);
+    si = ggml_hip_dp4a(v1.x, u1.x, si);
+    si = ggml_hip_dp4a(v1.y, u1.y, si);
+    si = ggml_hip_dp4a(v1.z, u1.z, si);
+    si = ggml_hip_dp4a(v1.w, u1.w, si);
+    sum += __half2float(b->d) * __half2float(__low2half(u->ds)) *
+           static_cast<float>(si);
+  }
+  sum = warp_reduce_sum<32>(sum);
+  if (lane == 0u) output[rrow] = sum;
+}
+
 __global__ void __launch_bounds__(128) mul_mat_vec_q8_multi4(
     const NarrowQ80MultiArgs args,
     const block_q8_1* __restrict__ input,
@@ -835,7 +958,7 @@ bool LaunchNarrowQ80MultiDecode(const NarrowQ80Target* targets, std::size_t n_ta
   const auto grid = static_cast<unsigned>(total_rows);
   switch (tokens) {
     case 1:
-      nq::mul_mat_vec_q8_multi4<<<
+      nq::mul_mat_vec_q8_multi4_32B<<<
           static_cast<unsigned>((total_rows + 3) / 4), 128, 0, stream>>>(
           args, q8_input, ncols);
       break;
