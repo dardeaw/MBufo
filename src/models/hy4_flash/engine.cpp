@@ -1,6 +1,9 @@
 #include "src/models/hy4_flash/engine.hpp"
 
 #include <algorithm>
+#include <limits>
+
+#include "src/core/speculative/draft_plan.hpp"
 
 namespace mbufo::models::hy4_flash {
 
@@ -14,6 +17,19 @@ std::vector<std::int32_t> Model::Tokenize(std::string_view /*text*/,
                                           bool /*add_bos*/) const {
   // TODO(port): lift tokenizer.{hpp,cpp} + pretokenizer.{hpp,cpp} from ref-hy4-gufo-extension.
   return {};
+}
+
+ContinuationDeclaration Model::Continuation() const {
+  // Declared unsupported until device serialization kernels are ported from
+  // ref-hy4-gufo-extension/continuation_adapter.{hpp,cpp}.
+  return ContinuationDeclaration{
+      .snapshot = ContinuationFeature::No(
+          "hy4_flash scaffold: MLA/indexer + SWA ring + Engram snapshot serialization not yet ported"),
+      .runner_prefix_reuse = ContinuationFeature::No(
+          "hy4_flash scaffold: hy4_flash_runner prefix Snapshot/RestoreOrFork not yet wired"),
+      .component_cache = ContinuationFeature::No(
+          "hy4_flash scaffold: requires snapshot support before cache::Adapter integration"),
+  };
 }
 
 AttentionGeometry Model::AttentionGeometryInfo() const {
@@ -65,9 +81,8 @@ AttentionKernelInfo Model::AttentionKernelsInfo() const {
 
 MoeGeometry Model::MoeGeometryInfo() const {
   MoeGeometry geo;
-  // 41 sparse LatentMoE layers (layer 0 is dense).
   for (std::uint32_t l = cfg_.first_k_dense_replace; l < cfg_.num_hidden_layers; ++l) {
-    geo.AddLayer(/*gate_type=*/12, /*up_type=*/12, /*down_type=*/12);  // Q4_K default placeholder
+    geo.AddLayer(/*gate_type=*/12, /*up_type=*/12, /*down_type=*/12);
   }
   geo.experts = cfg_.n_routed_experts;
   geo.top_k = cfg_.num_experts_per_tok;
@@ -90,10 +105,27 @@ MoeKernelInfo Model::MoeKernelsInfo() const {
   return info;
 }
 
+bool Model::AttachImage(std::span<const std::uint8_t> encoded_image,
+                        std::string* error_msg) {
+  if (encoded_image.empty()) {
+    if (error_msg != nullptr) *error_msg = "hy4_flash AttachImage: empty payload";
+    return false;
+  }
+  // TODO(port): wire vision encoder from ref-hy4-gufo-extension/runtime/hy4_vision*.
+  return true;
+}
+
 Session::Session(const Model& model)
     : model_(model), logits_(model.VocabSize(), 0.0f) {
   kv_view_.mode = model_.Config().kv_mode;
   drafter_.BindSharedKv(kv_view_);
+}
+
+void Session::MaskPadding(std::span<float> row_logits) const noexcept {
+  const std::size_t usable = model_.Config().vocab_unpadded;
+  if (usable >= row_logits.size()) return;
+  std::fill(row_logits.begin() + static_cast<std::ptrdiff_t>(usable),
+            row_logits.end(), -std::numeric_limits<float>::infinity());
 }
 
 bool Session::Sync(std::span<const std::int32_t> prompt, std::string* error_msg) {
@@ -132,37 +164,36 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
   // TODO(port): lift hy4_forward.cpp + kernels/rocm/hy4_*.hip.cpp from ref-hy4-gufo-extension.
   if (start_pos == 0) history_.clear();
   history_.insert(history_.end(), tokens.begin(), tokens.end());
+  MaskPadding(logits_);
   kv_view_.committed_len = static_cast<std::uint32_t>(history_.size());
   drafter_.BindSharedKv(kv_view_);
   return true;
 }
 
 std::int32_t Session::SampleGreedy() {
+  MaskPadding(logits_);
   return static_cast<std::int32_t>(
       std::max_element(logits_.begin(), logits_.end()) - logits_.begin());
 }
 
-mbufo::speculative::DraftProposal DflyDraftBackend::Propose(
-    std::span<const tokenization::TokenId> /*prompt_tokens*/,
-    std::uint32_t current_pos, std::uint32_t /*max_tokens*/) {
-  // TODO(port): lift hy4_dfly.cpp using shared_kv_ (KV Share + Index Share).
-  mbufo::speculative::DraftProposal p;
-  p.start_pos = current_pos;
-  return p;
-}
-
-std::vector<mbufo::speculative::DraftProposal> DflyDraftBackend::ProposeBatch(
-    std::span<const mbufo::speculative::DraftProposalRequest> requests) {
-  // Joint DFly2 batch pass (weights read once per round; paired with PlanJointDrafts).
-  return mbufo::speculative::IDraftBackend::ProposeBatch(requests);
+bool Session::DecodeStep(std::uint32_t max_draft_tokens,
+                         DecodeOutcome* outcome, std::string* error_msg) {
+  if (outcome == nullptr) {
+    if (error_msg != nullptr) *error_msg = "hy4_flash DecodeStep: null outcome";
+    return false;
+  }
+  const std::int32_t tok = SampleGreedy();
+  if (!Evaluate(tok, error_msg)) return false;
+  // TODO(port): invoke drafter_.Propose(..., max_draft_tokens) + verify loop once DFly2 kernels land.
+  (void)max_draft_tokens;
+  outcome->token = tok;
+  outcome->stop = (tok == model_.Config().eos_token_id);
+  outcome->tokens_committed = 1;
+  return true;
 }
 
 bool Session::AttendSegment(const Hy4Segment& seg, std::uint32_t layer,
                             std::string* /*error_msg*/) {
-  // TODO(port): dispatch per-segment attention into `seg.session`'s KV cache:
-  //   - Hy4Config::IsSparseMlaLayer(layer): MLA latent KV (512+64) + compressed
-  //     indexer (index_topk=2048), shared read-only with DflyDraftBackend.
-  //   - Otherwise: 512-token SWA ring buffer with learnable softmax sink.
   (void)seg;
   (void)layer;
   return true;
@@ -174,12 +205,6 @@ bool Session::ForwardJoint(const Hy4JointBatchPlan& plan,
   Session& lead = *plan.segments.front().session;
   const Hy4Config& cfg = lead.model_.Config();
 
-  // Shared forward across all packed rows (plan.packed_tokens):
-  //   1. Engram hash lookup / SSD prefetch for layers [2, 12, 22, 32].
-  //   2. For each layer l in [0, num_hidden_layers):
-  //        - iHC pre-mix & dense projections over all plan.total_rows()
-  //        - Per-segment attention (MLA+indexer or SWA ring) via AttendSegment
-  //        - Shared LatentMoE (sigmoid top-16 + 1 shared) over all packed rows
   for (std::uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
     if (Hy4Config::IsEngramLayer(l) && lead.model_.engram_.IsOpen()) {
       std::vector<float> unused_emb;
@@ -193,11 +218,11 @@ bool Session::ForwardJoint(const Hy4JointBatchPlan& plan,
     }
   }
 
-  // Commit each segment's history & refresh its DFly2 shared KV view.
   for (const auto& seg : plan.segments) {
     Session& s = *seg.session;
     if (seg.pos == 0) s.history_.clear();
     s.history_.insert(s.history_.end(), seg.tokens.begin(), seg.tokens.end());
+    s.MaskPadding(s.logits_);
     s.kv_view_.committed_len = static_cast<std::uint32_t>(s.history_.size());
     s.drafter_.BindSharedKv(s.kv_view_);
   }
@@ -267,6 +292,39 @@ bool Session::PrefillJointBatch(std::span<const Hy4PrefillRequest> requests,
     if (!ForwardJoint(plan, error_msg)) return false;
   }
   return true;
+}
+
+mbufo::speculative::DraftProposal DflyDraftBackend::Propose(
+    std::span<const tokenization::TokenId> /*prompt_tokens*/,
+    std::uint32_t current_pos, std::uint32_t /*max_tokens*/) {
+  // TODO(port): lift hy4_dfly.cpp using shared_kv_ (KV Share + Index Share).
+  mbufo::speculative::DraftProposal p;
+  p.start_pos = current_pos;
+  return p;
+}
+
+std::vector<mbufo::speculative::DraftProposal> DflyDraftBackend::ProposeBatch(
+    std::span<const mbufo::speculative::DraftProposalRequest> requests) {
+  auto proposals = mbufo::speculative::IDraftBackend::ProposeBatch(requests);
+  // Apply MBufo shared PlanDrafts to trim low-confidence rows across lanes.
+  std::vector<std::vector<float>> reach(proposals.size());
+  for (std::size_t i = 0; i < proposals.size(); ++i) {
+    float c = 1.0f;
+    for (std::size_t d = 0; d < proposals[i].tokens.size(); ++d) {
+      c *= 0.7f;  // placeholder until DFly2 head emits per-token confidence
+      reach[i].push_back(c);
+    }
+  }
+  constexpr std::size_t kMaxVerifyRows = 16;
+  const auto keep = mbufo::speculative::PlanDrafts(
+      reach, /*fixed=*/0, kMaxVerifyRows,
+      [](std::size_t rows) { return 20.0f + 2.0f * static_cast<float>(rows); });
+  for (std::size_t i = 0; i < proposals.size(); ++i) {
+    if (keep[i] < proposals[i].tokens.size()) {
+      proposals[i].tokens.resize(keep[i]);
+    }
+  }
+  return proposals;
 }
 
 }  // namespace mbufo::models::hy4_flash

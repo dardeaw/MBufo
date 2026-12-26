@@ -1,12 +1,13 @@
 #ifndef MBUFO_MODELS_HY4_FLASH_ENGINE_HPP_
 #define MBUFO_MODELS_HY4_FLASH_ENGINE_HPP_
 
-// OOP Hy4-Flash / Hy4.1-Flash engine implementing MBufo L0 contracts:
-//   - EngineModel + AttentionCapable + MoeCapable
-//   - EngineSession (Sync built on ClassifySyncPrefix)
+// OOP Hy4-Flash / Hy4.1-Flash engine implementing MBufo L0/L1 contracts:
+//   - EngineModel + AttentionCapable + MoeCapable + VisionCapable
+//   - EngineModel::Continuation() (mandatory continuation_contract)
+//   - SpeculativeSession (Sync via ClassifySyncPrefix, DecodeStep)
 //   - Hybrid KV scheme (MLA/indexer + SWA ring + DFly2 KV/Index share)
-//
-// Kernel/runtime port source: ref-hy4-gufo-extension/{runtime,kernels/rocm}.
+//   - Mixed-batch AdvanceJoint & PrefillJointBatch
+//   - Vocab padding guard (MaskPadding)
 
 #include <cstddef>
 #include <cstdint>
@@ -17,11 +18,14 @@
 #include <vector>
 
 #include "src/core/engine/attention_contract.hpp"
+#include "src/core/engine/continuation_contract.hpp"
 #include "src/core/engine/engine_backend.hpp"
+#include "src/core/engine/engine_batch.hpp"
 #include "src/core/engine/moe_contract.hpp"
 #include "src/models/hy4_flash/batch.hpp"
 #include "src/models/hy4_flash/config.hpp"
 #include "src/models/hy4_flash/dfly_drafter.hpp"
+#include "src/models/hy4_flash/dialect.hpp"
 #include "src/models/hy4_flash/engram.hpp"
 #include "src/models/hy4_flash/kv_scheme.hpp"
 
@@ -31,7 +35,8 @@ class Session;
 
 class Model final : public mbufo::core::engine::EngineModel,
                     public mbufo::core::engine::AttentionCapable,
-                    public mbufo::core::engine::MoeCapable {
+                    public mbufo::core::engine::MoeCapable,
+                    public mbufo::core::engine::VisionCapable {
  public:
   explicit Model(Hy4Config cfg) : cfg_(std::move(cfg)) {}
   ~Model() override = default;
@@ -52,13 +57,20 @@ class Model final : public mbufo::core::engine::EngineModel,
   }
   [[nodiscard]] std::string ModelName() const override { return "Hy4-Flash"; }
 
-  // Contracts
+  // Mandatory contracts (checked by EngineRegistry::Create)
+  [[nodiscard]] mbufo::core::engine::ContinuationDeclaration Continuation()
+      const override;
   [[nodiscard]] mbufo::core::engine::AttentionGeometry AttentionGeometryInfo()
       const override;
   [[nodiscard]] mbufo::core::engine::AttentionKernelInfo AttentionKernelsInfo()
       const override;
   [[nodiscard]] mbufo::core::engine::MoeGeometry MoeGeometryInfo() const override;
   [[nodiscard]] mbufo::core::engine::MoeKernelInfo MoeKernelsInfo() const override;
+
+  // Optional vision capability (mmproj-Hy4-flash-bf16.gguf)
+  [[nodiscard]] bool SupportsVision() const noexcept override { return true; }
+  [[nodiscard]] bool AttachImage(std::span<const std::uint8_t> encoded_image,
+                                 std::string* error_msg = nullptr) override;
 
   [[nodiscard]] const Hy4Config& Config() const noexcept { return cfg_; }
   [[nodiscard]] Hy4KvBudget KvBudget() const noexcept {
@@ -72,7 +84,7 @@ class Model final : public mbufo::core::engine::EngineModel,
   EngramTable engram_;
 };
 
-class Session final : public mbufo::core::engine::EngineSession {
+class Session final : public mbufo::core::engine::SpeculativeSession {
  public:
   explicit Session(const Model& model);
   ~Session() override = default;
@@ -92,30 +104,34 @@ class Session final : public mbufo::core::engine::EngineSession {
   }
   [[nodiscard]] std::int32_t SampleGreedy() override;
 
+  // L1 SpeculativeSession
+  [[nodiscard]] bool SupportsSpeculative() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool DecodeStep(std::uint32_t max_draft_tokens,
+                                mbufo::core::engine::DecodeOutcome* outcome,
+                                std::string* error_msg = nullptr) override;
+
   [[nodiscard]] DflyDraftBackend& Drafter() noexcept { return drafter_; }
   [[nodiscard]] Hy4SharedKvView SharedKvView() const noexcept {
     return kv_view_;
   }
 
-  /// Mixed-batch pass: advances concurrent decode lanes alongside an optional
-  /// prefill chunk in one shared forward pass (weights read once).
+  // Mixed-batch & joint prefill
   [[nodiscard]] static bool AdvanceJoint(
       std::span<Session* const> lanes, std::span<const std::int32_t> tokens,
       Session* chunk, std::span<const std::int32_t> chunk_tokens,
       std::string* error_msg = nullptr);
-
-  /// Joint prefill: packs multiple arriving prompts into SWA-safe waves and
-  /// prefills each wave in one shared forward pass.
   [[nodiscard]] static bool PrefillJointBatch(
       std::span<const Hy4PrefillRequest> requests,
       std::string* error_msg = nullptr);
-
-  /// Executes a validated mixed/joint batch plan.
   [[nodiscard]] static bool ForwardJoint(const Hy4JointBatchPlan& plan,
                                          std::string* error_msg = nullptr);
 
+  // Masks unused vocabulary padding rows [vocab_unpadded, vocab_size) to -inf.
+  void MaskPadding(std::span<float> row_logits) const noexcept;
+
  private:
-  /// Per-segment attention hook (11 sparse MLA+indexer or 31 SWA ring layers).
   [[nodiscard]] bool AttendSegment(const Hy4Segment& seg, std::uint32_t layer,
                                    std::string* error_msg);
   const Model& model_;

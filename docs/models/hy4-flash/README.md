@@ -69,6 +69,19 @@ Place all four files side-by-side inside `hy4-flash/`. Keep the Engram shard
   (`<= window - 1 = 511` tokens per segment) and prefills each wave jointly.
 - Layout & validation live in `src/models/hy4_flash/batch.hpp`.
 
+## Declared MBufo Contracts
+
+| Contract | Status | Notes |
+| --- | --- | --- |
+| `EngineModel` / `EngineRegistry` | Registered (`hy4_flash`) | `moe = true`, `attention = true` (`registration.cpp`) |
+| `AttentionCapable` | Declared | 11 MLA+indexer + 31 SWA ring (`window = 512`, `sink = true`), `row_invariant = true` on decode |
+| `MoeCapable` | Declared | 41 LatentMoE layers (`512` experts, `top-16 + 1 shared`, `iHC = 4`) |
+| `ContinuationDeclaration` | Explicit `No(reason)` | Pending device serialization from `ref-hy4-gufo-extension/continuation_adapter` |
+| `SpeculativeSession` + `IDraftBackend` | Wired | `DflyDraftBackend::ProposeBatch` uses shared `mbufo::speculative::PlanDrafts` |
+| `VisionCapable` | Declared | `mmproj-Hy4-flash-bf16.gguf`; system messages forbidden from carrying images |
+| `:opensource` Dialect | Validated (`dialect.hpp`) | `reasoning_effort` strictly `no_think`/`high`; `preserved_thinking` follows `tools` |
+| `MaskPadding` | Wired | Drops `[vocab_unpadded, vocab_size)` to `-inf` |
+
 ## Status
 
 Scaffolded on top of MBufo `v1.7.1` OOP contracts (`EngineModel`,

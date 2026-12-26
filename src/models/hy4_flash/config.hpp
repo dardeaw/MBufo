@@ -24,6 +24,7 @@ struct Hy4Config {
   std::uint32_t hidden_size{3072};
   std::uint32_t intermediate_size{13824};
   std::uint32_t vocab_size{120832};
+  std::uint32_t vocab_unpadded{120832};  // MaskPadding drops [vocab_unpadded, vocab_size)
   std::uint32_t max_position_embeddings{1048576};  // 1M native
   std::uint32_t default_context{131072};           // 128K serving default
   float rms_norm_eps{1e-5f};
