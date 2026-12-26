@@ -3997,15 +3997,17 @@ bool Session::FinishJoint(std::string* error_msg) {
     Session& s = *seg.session;
     if (s.dspark_ == nullptr)
       continue;
-    if (s.eagle_taps_) {
-      if (error_msg != nullptr)
-        *error_msg = "eagle3: joint draft capture not wired";
-      return false;
-    }
     const std::size_t at = static_cast<std::size_t>(seg.row) * h;
-    const std::array<const float*, DsparkModel::kNumTargetLayers> th = {
-        d_dspark_h5_ + at, d_dspark_h23_ + at, d_dspark_h41_ + at,
-        d_hidden_ + at};
+    // Eagle3 lanes capture from the per-pass tap buffers (captured into the
+    // lead session during the joint forward), offset to this lane's rows.
+    const std::array<const float*, DsparkModel::kNumTargetLayers> th =
+        s.eagle_taps_
+            ? std::array<const float*, DsparkModel::kNumTargetLayers>{
+                  d_eagle1_ + at, d_eagle2_ + at, d_eagle3_ + at,
+                  d_eagle4_ + at}
+            : std::array<const float*, DsparkModel::kNumTargetLayers>{
+                  d_dspark_h5_ + at, d_dspark_h23_ + at, d_dspark_h41_ + at,
+                  d_hidden_ + at};
     if (!s.dspark_->CaptureContext(th, seg.pos, seg.n, error_msg) ||
         !Check(hipStreamSynchronize(s.stream_), error_msg,
                "sync joint draft context")) {
@@ -4769,15 +4771,17 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
                error_msg, "joint host logits"))
       return core::engine::BatchExecStatus::kError;
   }
-  if (lead.eagle_taps_) {
-    if (error_msg != nullptr)
-      *error_msg = "eagle3: joint draft capture not wired";
-    return core::engine::BatchExecStatus::kError;
-  }
-  // Every lane keeps its draft context current, drafting or not.
-  const std::array<const float*, DsparkModel::kNumTargetLayers> features = {
-      lead.d_dspark_h5_, lead.d_dspark_h23_, lead.d_dspark_h41_,
-      lead.d_hidden_};
+  // Every lane keeps its draft context current, drafting or not. Eagle3
+  // lanes capture from the per-pass tap buffers; the batch drafter is
+  // DFlash2-only, so eagle always takes the per-lane branch below.
+  const std::array<const float*, DsparkModel::kNumTargetLayers> features =
+      lead.eagle_taps_
+          ? std::array<const float*, DsparkModel::kNumTargetLayers>{
+                lead.d_eagle1_, lead.d_eagle2_, lead.d_eagle3_,
+                lead.d_eagle4_}
+          : std::array<const float*, DsparkModel::kNumTargetLayers>{
+                lead.d_dspark_h5_, lead.d_dspark_h23_, lead.d_dspark_h41_,
+                lead.d_hidden_};
   if (joint.drafter != nullptr) {
     std::array<DsparkBatch::Capture, kMaxJointRounds> captures{};
     for (std::size_t i = 0; i < n; ++i) {

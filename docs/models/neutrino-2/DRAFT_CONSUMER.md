@@ -2,19 +2,22 @@
 
 進度：`DsparkModel::Kind::kEagle3` 已在 staging 實作 Load 辨識與
 57 tensors 綁定（含 rec_norm/draft_embd/output/d2t）；engine 已接
-4 個 tap buffers 與擷取點（pass1/pass2/pass3/final-norm，單 session
-路徑；joint 路徑 loud fail）；`CaptureContext` eagle 分支已實作
-(per-channel mix → ctx_norm → K/V ctx 投影 → F16 cache，含
-markov first-state)；`DraftBlock` recurrent forward 已在 staging
-實作（逐 step：embd norm + bias + rec → 3 層 → restricted argmax →
-d2t 映射）。簽名已於 2026-12-26 對照 `gemm.hpp`/`kernels.hpp`/
-DSpark 既有呼叫逐項審查（DsparkGemm、EmbedGather、SoftCap、Argmax、
-RmsNormGamma/NoGamma、StoreCtxKvF16Kernel 皆對齊），尚待 `.55`
-建置迭代驗證編譯與數值（本機無法編 HIP）。
+4 個 tap buffers 與擷取點（pass1/pass2/pass3/final-norm）；單 session
+`CaptureContext` eagle 分支已實作 (per-channel mix → ctx_norm →
+K/V ctx 投影 → F16 cache，含 markov first-state)；`DraftBlock`
+recurrent forward 已實作（逐 step：embd norm + bias + rec → 3 層 →
+restricted argmax → d2t 映射）。Joint（多 lane）路徑：`FinishJoint`
+與 speculative joint round settle 以 per-lane capture 從 lead 的 tap
+buffers 依 `seg.row` 偏移取特徵；且 `DsparkBatch` 已擴充 eagle3 版
+合併機制（batch capture：跨 lane 合併 fuse+K/V 投影、per-lane store
+與 markov slab；batch DraftBlocks：recurrent step 跨 lane 合併驅動、
+per-lane RoPE/self-KV/ctx attention），`joint_.drafter` 對 eagle3
+非空、走合併路徑（confidence 固定 1.0，長度由既有 plan 決定）。
+`.55` 實測：UD 與 h6 併發輸出正常（arith 42、JSON 完整），與單 lane
+結果一致。
 
 宣告已就位（`neutrino2.draft_kind=eagle3_v2_nf4_g128_v2`，見 IDENTITY.md），
 draft GGUF 已驗證（57 tensors、F32 tensors 與原始權重解碼誤差 0）。
-本頁是 runtime consumer 的實作規格，等 `.55` A0–A2 完成後照此接線。
 
 ## Target taps（engine.cpp ForwardChunk 內）
 

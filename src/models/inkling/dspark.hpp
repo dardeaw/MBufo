@@ -148,7 +148,8 @@ public:
   DsparkBatch(const DsparkBatch&) = delete;
   DsparkBatch& operator=(const DsparkBatch&) = delete;
 
-  /// Null for a DSpark drafter or when device memory is short.
+  /// Null for a DSpark drafter (per-lane drafting) or when device memory is
+  /// short; DFlash2 and Eagle3 drafters get merged batch drafting/capture.
   [[nodiscard]] static std::unique_ptr<DsparkBatch> Create(
       const DsparkModel& model, std::uint32_t vocab_rows,
       std::uint32_t usable_vocab, std::string* error_msg);

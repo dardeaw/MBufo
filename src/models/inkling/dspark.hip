@@ -1624,22 +1624,46 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
     const float attn_scale = 1.0F / std::sqrt(static_cast<float>(mi.head_dim));
     auto* arg_scratch =
         static_cast<core::compute::gemm::ArgmaxCandidate*>(im0.d_arg_scratch);
-    // Step 0 embedding: target token embedding of the anchor token.
-    if (!CheckHip(hipMemcpyAsync(im0.d_tok, &anchor_token,
+    // Step 0 embedding: draft embedding of the anchor token when it is in
+    // the restricted vocabulary (mirrors the reference graph, whose input
+    // embedding table is draft_embd for every step); anchors outside the
+    // restricted vocab fall back to the target token embedding row.
+    std::int32_t anchor_restricted = -1;
+    for (std::uint32_t i = 0; i < mi.eagle_vocab_draft; ++i) {
+      if (mi.eagle_d2t_host[i] == anchor_token) {
+        anchor_restricted = static_cast<std::int32_t>(i);
+        break;
+      }
+    }
+    const bool use_draft_embd = anchor_restricted >= 0;
+    const std::int32_t anchor_id =
+        use_draft_embd ? anchor_restricted : anchor_token;
+    if (!CheckHip(hipMemcpyAsync(im0.d_tok, &anchor_id,
                                   sizeof(std::int32_t),
                                   hipMemcpyHostToDevice, im0.stream),
                   error_msg, "eagle3 copy anchor")) {
       return false;
     }
-    const void* emb_dev = target_token_embd.device != nullptr
-                              ? target_token_embd.device
-                              : target_token_embd.data;
-    if (!core::compute::gemm::EmbedGather(
-            emb_dev, static_cast<int>(target_token_embd.type), im0.d_tok,
-            im0.d_x, 1, H, im0.stream)) {
-      if (error_msg != nullptr)
-        *error_msg = "eagle3: EmbedGather failed";
-      return false;
+    if (use_draft_embd) {
+      if (!core::compute::gemm::EmbedGather(
+              mi.eagle_draft_embd.ptr,
+              static_cast<int>(mi.eagle_draft_embd.type), im0.d_tok, im0.d_x, 1,
+              H, im0.stream)) {
+        if (error_msg != nullptr)
+          *error_msg = "eagle3: EmbedGather failed";
+        return false;
+      }
+    } else {
+      const void* emb_dev = target_token_embd.device != nullptr
+                                ? target_token_embd.device
+                                : target_token_embd.data;
+      if (!core::compute::gemm::EmbedGather(
+              emb_dev, static_cast<int>(target_token_embd.type), im0.d_tok,
+              im0.d_x, 1, H, im0.stream)) {
+        if (error_msg != nullptr)
+          *error_msg = "eagle3: EmbedGather failed";
+        return false;
+      }
     }
     for (std::uint32_t step = 0; step < n_draft; ++step) {
       // inpL (in d_x) = RMSNorm(embd, token_embd_norm) + step_bias + rec.
@@ -2455,6 +2479,11 @@ struct DsparkBatch::Impl {
       *o{nullptr}, *y{nullptr}, *g{nullptr}, *u{nullptr}, *coef{nullptr},
       *hid{nullptr}, *feats{nullptr}, *conf{nullptr}, *logits{nullptr};
   __half *x16{nullptr}, *wdq{nullptr}, *k_self{nullptr}, *v_self{nullptr};
+  // Eagle3 batch drafting scratch (recurrent state per lane, per-step argmax).
+  float* e_rec{nullptr};
+  std::uint8_t* e_preq{nullptr};
+  std::int32_t* e_arg{nullptr};
+  core::compute::gemm::ArgmaxCandidate* e_arg_scratch{nullptr};
   std::size_t wdq_bytes{0};
   std::int32_t *tok{nullptr}, *pos{nullptr}, *out{nullptr};
   Select* select{nullptr};
@@ -2477,9 +2506,11 @@ std::unique_ptr<DsparkBatch> DsparkBatch::Create(const DsparkModel& model,
                                                  std::uint32_t vocab_rows,
                                                  std::uint32_t usable_vocab,
                                                  std::string* error_msg) {
-  if (model.kind() != DsparkModel::Kind::kDflash2 ||
-      model.impl().sel_pred.type != core::GgmlType::kQ4_K ||
-      model.impl().sel_succ.type != core::GgmlType::kQ4_K) {
+  const bool eagle = model.kind() == DsparkModel::Kind::kEagle3;
+  if (!eagle &&
+      (model.kind() != DsparkModel::Kind::kDflash2 ||
+       model.impl().sel_pred.type != core::GgmlType::kQ4_K ||
+       model.impl().sel_succ.type != core::GgmlType::kQ4_K)) {
     return nullptr;
   }
   auto batch = std::unique_ptr<DsparkBatch>(new DsparkBatch());
@@ -2504,36 +2535,43 @@ std::unique_ptr<DsparkBatch> DsparkBatch::Create(const DsparkModel& model,
   im.wdq_bytes = std::max<std::size_t>(mi.ff, 4U * hidden) * hidden * 2U;
   const std::size_t x16_cols =
       std::max({static_cast<std::size_t>(mi.ff), q_dim, 4U * hidden});
-  if (!alloc(im.x, kMaxRows * hidden) || !alloc(im.h, kMaxRows * hidden) ||
-      !alloc(im.q, kMaxRows * q_dim) || !alloc(im.k, kMaxRows * kv_dim) ||
-      !alloc(im.v, kMaxRows * kv_dim) || !alloc(im.o, kMaxRows * q_dim) ||
-      !alloc(im.y, kMaxRows * hidden) ||
-      !alloc(im.g, kMaxRows * static_cast<std::size_t>(mi.ff)) ||
-      !alloc(im.u, kMaxRows * static_cast<std::size_t>(mi.ff)) ||
-      !alloc(im.coef, kMaxRows * std::size_t{576}) ||
-      !alloc(im.hid, kMaxRows * std::size_t{Impl::kRank}) ||
-      !alloc(im.feats, kMaxRows * 4U * hidden) ||
-      !alloc(im.conf, std::size_t{kMaxRows}) ||
-      !alloc(im.logits, kMaxRows * static_cast<std::size_t>(vocab_rows)) ||
-      !alloc(im.x16, kMaxRows * x16_cols) ||
-      !alloc(im.wdq, im.wdq_bytes / sizeof(__half)) ||
-      !alloc(im.k_self, kMaxRows * kv_dim) ||
-      !alloc(im.v_self, kMaxRows * kv_dim) ||
-      !alloc(im.tok, std::size_t{kMaxRows}) ||
-      !alloc(im.pos, std::size_t{kMaxLanes}) ||
-      !alloc(im.out, std::size_t{kMaxRows}) ||
-      !alloc(im.select, std::size_t{kMaxLanes}) ||
-      !CheckHip(
-          hipHostMalloc(&im.host_logits,
-                        kMaxRows * static_cast<std::size_t>(vocab_rows) *
-                            sizeof(float),
-                        0),
-          error_msg, "batch host logits") ||
-      !CheckHip(
-          hipHostMalloc(&im.host_select, kMaxLanes * sizeof(Impl::Select), 0),
-          error_msg, "batch host selector")) {
-    return nullptr;
+  bool ok = alloc(im.x, kMaxRows * hidden) &&
+            alloc(im.h, kMaxRows * hidden) &&
+            alloc(im.q, kMaxRows * q_dim) && alloc(im.k, kMaxRows * kv_dim) &&
+            alloc(im.v, kMaxRows * kv_dim) && alloc(im.o, kMaxRows * q_dim) &&
+            alloc(im.y, kMaxRows * hidden) &&
+            alloc(im.g, kMaxRows * static_cast<std::size_t>(mi.ff)) &&
+            alloc(im.u, kMaxRows * static_cast<std::size_t>(mi.ff)) &&
+            alloc(im.feats, kMaxRows * 4U * hidden) &&
+            alloc(im.logits, kMaxRows * static_cast<std::size_t>(vocab_rows)) &&
+            alloc(im.x16, kMaxRows * x16_cols) &&
+            alloc(im.wdq, im.wdq_bytes / sizeof(__half)) &&
+            alloc(im.k_self, kMaxRows * kv_dim) &&
+            alloc(im.v_self, kMaxRows * kv_dim) &&
+            alloc(im.tok, std::size_t{kMaxRows}) &&
+            alloc(im.pos, std::size_t{kMaxLanes}) &&
+            alloc(im.out, std::size_t{kMaxRows});
+  if (ok && eagle) {
+    ok = alloc(im.e_rec, kMaxLanes * hidden) &&
+         alloc(im.e_preq, std::size_t{256ULL * 1024ULL}) &&
+         alloc(im.e_arg, kMaxLanes * std::size_t{Impl::kDraft}) &&
+         alloc(im.e_arg_scratch, kMaxLanes * std::size_t{64});
+  } else if (ok) {
+    ok = alloc(im.coef, kMaxRows * std::size_t{576}) &&
+         alloc(im.hid, kMaxRows * std::size_t{Impl::kRank}) &&
+         alloc(im.conf, std::size_t{kMaxRows}) &&
+         alloc(im.select, std::size_t{kMaxLanes}) &&
+         CheckHip(hipHostMalloc(&im.host_logits,
+                                kMaxRows * static_cast<std::size_t>(vocab_rows) *
+                                    sizeof(float),
+                                0),
+                  error_msg, "batch host logits") &&
+         CheckHip(hipHostMalloc(&im.host_select,
+                                kMaxLanes * sizeof(Impl::Select), 0),
+                  error_msg, "batch host selector");
   }
+  if (!ok)
+    return nullptr;
   return batch;
 }
 
@@ -2543,6 +2581,99 @@ bool DsparkBatch::CaptureContext(
     std::string* error_msg) {
   Impl& im = *impl_;
   const auto& mi = im.model->impl();
+  if (im.model->kind() == DsparkModel::Kind::kEagle3) {
+    // Eagle3 merged capture: per-lane 4-tap fuse into the shared feature
+    // rows, one batched K/V projection for every lane, then per-lane F16
+    // stores into each session's ctx cache (plus the markov slab tail).
+    const std::uint32_t H = mi.hidden;
+    const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
+    std::uint32_t rows = 0;
+    std::array<std::uint32_t, kMaxLanes> row_off{};
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      const Capture& lane = lanes[i];
+      if (lane.session == nullptr || lane.row > kMaxRows ||
+          rows + lane.n > kMaxRows) {
+        if (error_msg != nullptr)
+          *error_msg = "eagle3 batch: invalid capture lane";
+        return false;
+      }
+      auto& s = *lane.session->impl_;
+      if (s.model->kind() != DsparkModel::Kind::kEagle3 ||
+          s.eagle_mk_slab == nullptr) {
+        if (error_msg != nullptr)
+          *error_msg = "eagle3 batch: lane is not an eagle3 session";
+        return false;
+      }
+      row_off[i] = rows;
+      rows += lane.n;
+    }
+    if (rows == 0)
+      return true;
+    bool ok = true;
+    for (std::uint32_t b = 0; b < DsparkModel::kNumLayers; ++b) {
+      const auto& l = mi.layers[b];
+      for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const Capture& lane = lanes[i];
+        if (lane.n == 0)
+          continue;
+        const std::size_t tok_off =
+            static_cast<std::size_t>(lane.row) * H;
+        hipLaunchKernelGGL(
+            EagleFuseMixNormKernel, dim3(lane.n), dim3(256), 0, stream,
+            target_h[0] + tok_off, target_h[1] + tok_off,
+            target_h[2] + tok_off, target_h[3] + tok_off, l.ctx_mix,
+            l.ctx_norm, im.feats + static_cast<std::size_t>(row_off[i]) * H,
+            H, mi.rms_eps);
+      }
+      DsparkGemm(l.attn_k_ctx, im.feats, im.x16, im.wdq, im.wdq_bytes,
+                 im.e_preq, 256ULL * 1024ULL, im.k, rows, kv_dim, H, stream);
+      ok = ok && hipGetLastError() == hipSuccess;
+      DsparkGemm(l.attn_v_ctx, im.feats, im.x16, im.wdq, im.wdq_bytes,
+                 im.e_preq, 256ULL * 1024ULL, im.v, rows, kv_dim, H, stream);
+      ok = ok && hipGetLastError() == hipSuccess;
+      for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const Capture& lane = lanes[i];
+        if (lane.n == 0)
+          continue;
+        auto& s = *lane.session->impl_;
+        hipLaunchKernelGGL(
+            StoreCtxKvF16Kernel, dim3(lane.n, mi.kv_heads),
+            dim3(mi.head_dim >> 1), 0, stream,
+            im.k + static_cast<std::size_t>(row_off[i]) * kv_dim,
+            im.v + static_cast<std::size_t>(row_off[i]) * kv_dim,
+            l.attn_k_ctx_norm, l.attn_v_ctx_norm, s.k_ctx_cache[b],
+            s.v_ctx_cache[b], lane.pos, mi.kv_heads, mi.head_dim,
+            mi.rms_eps, mi.rope_theta);
+      }
+    }
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      const Capture& lane = lanes[i];
+      auto& s = *lane.session->impl_;
+      if (lane.n != 0) {
+        const std::uint32_t keep = std::min<std::uint32_t>(lane.n, 8U);
+        const std::uint32_t keep_off = lane.n - keep;
+        const std::size_t keep_tok_off =
+            (static_cast<std::size_t>(lane.row) + keep_off) * H;
+        hipLaunchKernelGGL(
+            EagleFuseMixNormKernel, dim3(keep), dim3(256), 0, stream,
+            target_h[0] + keep_tok_off, target_h[1] + keep_tok_off,
+            target_h[2] + keep_tok_off, target_h[3] + keep_tok_off,
+            mi.markov_ctx_mix, mi.markov_ctx_norm, s.eagle_mk_slab, H,
+            mi.rms_eps);
+        s.eagle_mk_base = lane.pos + keep_off;
+        s.eagle_mk_count = keep;
+        if (lane.pos > s.ctx_valid || lane.pos < s.ctx_first)
+          s.ctx_first = lane.pos;
+        s.ctx_valid = lane.pos + lane.n;
+      }
+    }
+    if (!ok) {
+      if (error_msg != nullptr)
+        *error_msg = "eagle3 batch: context projection";
+      return false;
+    }
+    return CheckHip(hipGetLastError(), error_msg, "eagle3 batch capture");
+  }
   const std::size_t hidden = mi.hidden;
   const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
   std::uint32_t rows = 0;
@@ -2622,6 +2753,184 @@ bool DsparkBatch::DraftBlocks(std::span<Draft> lanes,
   const auto count = static_cast<std::uint32_t>(lanes.size());
   if (count == 0 || count > kMaxLanes)
     return fail("invalid draft lane count");
+  if (im.model->kind() == DsparkModel::Kind::kEagle3) {
+    // Eagle3 merged drafting: the recurrent step loop runs once for all
+    // lanes (weights read once per step), with per-lane RoPE/self-KV
+    // stores, per-lane ctx attention and per-lane recurrent state.
+    // Every lane proposes the full kMaxDraft block; the caller truncates
+    // to its planned lengths (confidence stays 1: eagle has no selector).
+    constexpr std::uint32_t kEagleDraft = Impl::kDraft;
+    const std::uint32_t H = mi.hidden;
+    const std::uint32_t q_dim = mi.q_heads * mi.head_dim;
+    const std::uint32_t kv_dim = mi.kv_heads * mi.head_dim;
+    if (mi.eagle_d2t == nullptr || mi.eagle_vocab_draft == 0 ||
+        im.e_rec == nullptr || im.e_preq == nullptr ||
+        im.e_arg == nullptr || im.e_arg_scratch == nullptr) {
+      return fail("eagle3 batch: model/session state incomplete");
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+      if (lanes[i].session == nullptr ||
+          lanes[i].session->impl_->model->kind() !=
+              DsparkModel::Kind::kEagle3 ||
+          lanes[i].session->impl_->eagle_mk_slab == nullptr) {
+        return fail("eagle3 batch: lane is not an eagle3 session");
+      }
+      lanes[i].confidence.fill(1.0F);
+    }
+    std::array<std::int32_t, kMaxLanes> anchors{};
+    for (std::uint32_t i = 0; i < count; ++i)
+      anchors[i] = lanes[i].anchor_token;
+    if (!CheckHip(hipMemcpyAsync(im.tok, anchors.data(),
+                                 count * sizeof(std::int32_t),
+                                 hipMemcpyHostToDevice, stream),
+                  error_msg, "eagle3 batch copy anchors")) {
+      return false;
+    }
+    const void* emb_dev = target_token_embd.device != nullptr
+                              ? target_token_embd.device
+                              : target_token_embd.data;
+    if (!core::compute::gemm::EmbedGather(
+            emb_dev, static_cast<int>(target_token_embd.type), im.tok, im.x,
+            count, H, stream)) {
+      return fail("eagle3 batch: anchor embedding");
+    }
+    // Step-0 recurrent states from each lane's markov slab tail row.
+    for (std::uint32_t i = 0; i < count; ++i) {
+      auto& s = *lanes[i].session->impl_;
+      const std::uint32_t want_pos =
+          lanes[i].anchor_pos > 0 ? (lanes[i].anchor_pos - 1U) : 0U;
+      const std::uint32_t slab_idx =
+          (s.eagle_mk_count > 0 && want_pos >= s.eagle_mk_base &&
+           want_pos < s.eagle_mk_base + s.eagle_mk_count)
+              ? (want_pos - s.eagle_mk_base)
+              : (s.eagle_mk_count > 0 ? s.eagle_mk_count - 1U : 0U);
+      if (!CheckHip(
+              hipMemcpyAsync(im.e_rec + static_cast<std::size_t>(i) * H,
+                             s.eagle_mk_slab +
+                                 static_cast<std::size_t>(slab_idx) * H,
+                             H * sizeof(float), hipMemcpyDeviceToDevice,
+                             stream),
+              error_msg, "eagle3 batch copy rec state")) {
+        return false;
+      }
+    }
+    const float attn_scale =
+        1.0F / std::sqrt(static_cast<float>(mi.head_dim));
+    bool ok = true;
+    const auto project = [&](const auto& w, const float* in, float* out,
+                             std::uint32_t m, std::uint32_t k) {
+      // DsparkGemm (not BatchGemm): the eagle NF4 mats need its GemvDecode
+      // multi-row path; BatchGemm's prefill fallback rejects them.
+      DsparkGemm(w, in, im.x16, im.wdq, im.wdq_bytes, im.e_preq,
+                 256ULL * 1024ULL, out, count, m, k, stream);
+      ok = ok && hipGetLastError() == hipSuccess;
+    };
+    for (std::uint32_t step = 0; step < kEagleDraft; ++step) {
+      kernels::RmsNormGamma(im.x, mi.token_embd_norm, im.h, count, H,
+                            mi.rms_eps, stream);
+      for (std::uint32_t i = 0; i < count; ++i) {
+        hipLaunchKernelGGL(
+            EagleStepAddKernel, dim3((H + 255U) / 256U), dim3(256), 0, stream,
+            im.h + static_cast<std::size_t>(i) * H, mi.eagle_step_bias,
+            im.e_rec + static_cast<std::size_t>(i) * H,
+            im.x + static_cast<std::size_t>(i) * H, H);
+      }
+      for (std::uint32_t b = 0; b < DsparkModel::kNumLayers; ++b) {
+        const auto& l = mi.layers[b];
+        kernels::RmsNormGamma(im.x, l.attn_norm, im.h, count, H, mi.rms_eps,
+                              stream);
+        project(l.attn_q, im.h, im.q, q_dim, H);
+        project(l.attn_k, im.h, im.k, kv_dim, H);
+        project(l.attn_v, im.h, im.v, kv_dim, H);
+        for (std::uint32_t i = 0; i < count; ++i) {
+          auto& s = *lanes[i].session->impl_;
+          hipLaunchKernelGGL(
+              HeadRmsNormRopeF16StoreKernel,
+              dim3(1U, mi.q_heads + mi.kv_heads), dim3(mi.head_dim >> 1), 0,
+              stream, im.q + static_cast<std::size_t>(i) * q_dim,
+              im.k + static_cast<std::size_t>(i) * kv_dim,
+              im.v + static_cast<std::size_t>(i) * kv_dim, l.attn_q_norm,
+              l.attn_k_norm,
+              s.eagle_k_self[b] + static_cast<std::size_t>(step) * kv_dim,
+              s.eagle_v_self[b] + static_cast<std::size_t>(step) * kv_dim,
+              im.q + static_cast<std::size_t>(i) * q_dim,
+              lanes[i].anchor_pos + step, mi.q_heads, mi.kv_heads,
+              mi.head_dim, mi.rms_eps, mi.rope_theta);
+          hipLaunchKernelGGL(
+              DsparkBlockAttnKernel, dim3(1U, mi.q_heads), dim3(32), 0, stream,
+              im.q + static_cast<std::size_t>(i) * q_dim, s.k_ctx_cache[b],
+              s.v_ctx_cache[b], s.eagle_k_self[b], s.eagle_v_self[b],
+              im.o + static_cast<std::size_t>(i) * q_dim, lanes[i].anchor_pos,
+              step + 1U, l.sliding ? mi.window : 8192U, mi.q_heads,
+              mi.kv_heads, attn_scale);
+        }
+        project(l.attn_output, im.o, im.feats, H, q_dim);
+        hipLaunchKernelGGL(
+            AddResidualKernel, dim3((static_cast<std::size_t>(count) * H + 255U) / 256U),
+            dim3(256), 0, stream, im.x, im.feats,
+            static_cast<std::size_t>(count) * H);
+        kernels::RmsNormGamma(im.x, l.ffn_norm, im.h, count, H, mi.rms_eps,
+                              stream);
+        project(l.ffn_gate, im.h, im.g, mi.ff, H);
+        project(l.ffn_up, im.h, im.u, mi.ff, H);
+        hipLaunchKernelGGL(
+            SwiGluMulKernel,
+            dim3((static_cast<std::size_t>(count) * mi.ff + 255U) / 256U),
+            dim3(256), 0, stream, im.g, im.u, im.g,
+            static_cast<std::size_t>(count) * mi.ff);
+        project(l.ffn_down, im.g, im.feats, H, mi.ff);
+        hipLaunchKernelGGL(
+            AddResidualKernel, dim3((static_cast<std::size_t>(count) * H + 255U) / 256U),
+            dim3(256), 0, stream, im.x, im.feats,
+            static_cast<std::size_t>(count) * H);
+      }
+      kernels::RmsNormGamma(im.x, mi.eagle_rec_norm, im.e_rec, count, H,
+                            mi.rms_eps, stream);
+      kernels::RmsNormGamma(im.x, mi.output_norm, im.h, count, H, mi.rms_eps,
+                            stream);
+      project(mi.eagle_output, im.h, im.logits, mi.eagle_vocab_draft, H);
+      core::compute::gemm::SoftCap(im.logits, mi.softcap,
+                                   static_cast<std::size_t>(count) *
+                                       mi.eagle_vocab_draft,
+                                   stream);
+      core::compute::gemm::Argmax(
+          im.logits, im.e_arg_scratch, im.e_arg + step * count, count,
+          mi.eagle_vocab_draft, stream);
+      if (step + 1U < kEagleDraft) {
+        if (!core::compute::gemm::EmbedGather(
+                mi.eagle_draft_embd.ptr,
+                static_cast<int>(mi.eagle_draft_embd.type),
+                im.e_arg + step * count, im.x, count, H, stream)) {
+          return fail("eagle3 batch: draft embedding");
+        }
+      }
+    }
+    if (!ok)
+      return fail("eagle3 batch: projection");
+    std::vector<std::int32_t> host_arg(
+        static_cast<std::size_t>(count) * kEagleDraft);
+    if (!CheckHip(hipMemcpyAsync(host_arg.data(), im.e_arg,
+                                 host_arg.size() * sizeof(std::int32_t),
+                                 hipMemcpyDeviceToHost, stream),
+                  error_msg, "eagle3 batch copy drafts") ||
+        !CheckHip(hipStreamSynchronize(stream), error_msg,
+                  "eagle3 batch sync drafts")) {
+      return false;
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+      for (std::uint32_t step = 0; step < kEagleDraft; ++step) {
+        const std::int32_t restricted_id =
+            host_arg[static_cast<std::size_t>(step) * count + i];
+        lanes[i].tokens[step] =
+            (restricted_id >= 0 &&
+             static_cast<std::uint32_t>(restricted_id) <
+                 mi.eagle_vocab_draft)
+                ? mi.eagle_d2t_host[static_cast<std::size_t>(restricted_id)]
+                : 0;
+      }
+    }
+    return true;
+  }
   const std::uint32_t rows = count * kBlock;
   const std::uint32_t hidden = mi.hidden;
   const std::uint32_t q_dim = mi.q_heads * mi.head_dim;
