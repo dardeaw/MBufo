@@ -1311,13 +1311,13 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           NPU (XDNA2) executes requests serially via NpuDeviceLock + AdmissionQueue (1 active execution at a time — no GPU Parallel Sessions or KV Cache Quantization).
         </div>
         <div id="lm-spec-wrap" style="display:none;">
-          <label class="field-label">Speculative / MTP Mode</label>
+          <label class="field-label">Speculative Draft</label>
           <select id="lm-spec" style="width:100%;" onchange="onModalSpecChange()">
             <option value="off" selected>off (Disabled)</option>
           </select>
         </div>
         <div class="form-full" id="lm-draft-wrap" style="display:none;">
-          <label class="field-label">Draft / MTP Sidecar Path (Auto-Selected)</label>
+          <label class="field-label">Draft File</label>
           <select id="lm-draft" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="updateModalEstimate()"></select>
         </div>
         <div class="form-full" id="lm-mmproj-wrap" style="display:none;">
@@ -2889,7 +2889,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const draftWrap = document.getElementById('lm-draft-wrap');
       const specSel = document.getElementById('lm-spec');
       const draftSel = document.getElementById('lm-draft');
-      if (specWrap.style.display === 'none' || specSel.value === 'off') {
+      if (specWrap.style.display === 'none' || !specSel.value || specSel.value === 'off') {
         draftWrap.style.display = 'none';
       } else {
         draftWrap.style.display = 'block';
@@ -2968,10 +2968,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const specSel = document.getElementById('lm-spec');
       const draftSel = document.getElementById('lm-draft');
       if (!canSpec) {
-        specWrap.style.display = 'none';
+        specWrap.style.display = (isGpuChat && supportedSpecs.length > 0) ? 'block' : 'none';
         draftWrap.style.display = 'none';
-        specSel.innerHTML = '<option value="off" selected>off (Disabled)</option>';
-        specSel.value = 'off';
+        specSel.innerHTML = '<option value="" selected>off (No draft file found)</option>';
+        specSel.value = '';
         draftSel.innerHTML = '<option value="">(None)</option>';
         draftSel.value = '';
       } else {
@@ -3418,7 +3418,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         kv_quant: isGpuChat ? (kvOpts.includes('k8v4') ? 'k8v4' : (kvOpts[0] || 'f16')) : 'f16',
         device: dev,
         npu_quant: (dev === 'npu' && !m.sidecar) ? (allowedNpuQuantsOf(m)[0] || 'q8') : '',
-        speculative: useSpec ? m.suggested_speculative : 'off',
+        speculative: useSpec ? m.suggested_speculative : (isGpuChat ? '' : 'off'),
         draft_model_path: useSpec ? m.suggested_draft : '',
         mmproj_path: (isGpuChat && m.supports_mmproj && m.suggested_mmproj) ? m.suggested_mmproj : '',
         enable_yarn: false,
@@ -3517,8 +3517,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const aliasesRaw = document.getElementById('lm-aliases').value.trim();
       const aliases = aliasesRaw ? aliasesRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
       const specVisible = document.getElementById('lm-spec-wrap').style.display !== 'none';
-      const specVal = (isGpuChat && specVisible) ? document.getElementById('lm-spec').value : 'off';
-      const draftVal = (specVal !== 'off' && document.getElementById('lm-draft-wrap').style.display !== 'none')
+      const specVal = !isGpuChat ? 'off' : (specVisible ? document.getElementById('lm-spec').value : '');
+      const draftVal = (specVal && specVal !== 'off' && document.getElementById('lm-draft-wrap').style.display !== 'none')
         ? document.getElementById('lm-draft').value
         : '';
       const mmVisible = document.getElementById('lm-mmproj-wrap').style.display !== 'none';
@@ -3527,11 +3527,12 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const isDefChecked = (isGpuChat && document.getElementById('lm-default-wrap').style.display !== 'none')
         ? document.getElementById('lm-default').checked
         : false;
+      const ctxVal = (dev === 'gpu') ? parseInt(document.getElementById('lm-ctx').value, 10) : 0;
       const payload = {
         id: document.getElementById('lm-id').value.trim(),
         aliases: aliases,
         path: document.getElementById('lm-path').value.trim(),
-        context_length: (dev === 'gpu') ? parseInt(document.getElementById('lm-ctx').value, 10) : 0,
+        context_length: ctxVal,
         sessions: (isGpuChat && document.getElementById('lm-sessions-wrap').style.display !== 'none')
           ? parseInt(document.getElementById('lm-sessions').value, 10)
           : 1,
@@ -3549,7 +3550,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         mmproj_path: mmVal,
         vision_model_path: mmVal,
         enable_yarn: (isGpuChat && yarnVisible && document.getElementById('lm-yarn').checked &&
-          nativeCtxOf(m) > 0 && payload.context_length > nativeCtxOf(m)),
+          nativeCtxOf(m) > 0 && ctxVal > nativeCtxOf(m)),
         enable_disk_cache: isGpuChat ? document.getElementById('lm-disk-cache').checked : false,
         allow_evict: document.getElementById('lm-evict').checked,
         set_default: isDefChecked

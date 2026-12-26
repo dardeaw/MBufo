@@ -525,6 +525,21 @@ GgufRole ClassifyGguf(const std::filesystem::path& p) {
 
 }  // namespace
 
+void ApplyCompanionDraft(AdminLoadRequest* request) {
+  if (!request->speculative.empty())
+    return;
+  request->speculative = "off";
+  if (request->device != "gpu" || request->path.empty() ||
+      !request->draft_model_path.empty())
+    return;
+  const auto companions = CompanionDefaultsFor(
+      ReadGgufCatalogFacts(request->path).architecture, request->path);
+  if (companions.speculative.empty())
+    return;
+  request->speculative = companions.speculative;
+  request->draft_model_path = companions.draft_model_path;
+}
+
 ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
                                                  std::string_view family,
                                                  std::string_view path,
@@ -1242,6 +1257,11 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
         id_lower.find("flash-next") != std::string::npos ||
         id_lower.find("qwen4-35b") != std::string::npos ||
         fam_lower == "qwen4-35b-a3b";
+    const bool is_qwen4_35b = id_lower.find("qwen4-35b") != std::string::npos ||
+                              fam_lower == "qwen4-35b-a3b";
+    const bool is_nemochonk =
+        fam_lower.find("nemochonk") != std::string::npos ||
+        id_lower.find("nemochonk") != std::string::npos;
     const bool is_qwen38_27b =
         fam_lower == "qwen3.8-27b" ||
         id_lower.find("qwen3.8-27b") != std::string::npos;
@@ -1280,7 +1300,7 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     // only and rejects MTP.
     std::vector<std::string> supported_spec;
     if (is_qwen38_flash_next || is_gemma4_26b || is_tiel_coder ||
-        id_lower.find("gemma-4-12b") != std::string::npos) {
+        is_nemochonk || id_lower.find("gemma-4-12b") != std::string::npos) {
       supported_spec.push_back("mtp");
     } else if (is_qwen38_27b || is_glimmer) {
       supported_spec.push_back("dflash2");
@@ -1292,6 +1312,9 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       const std::string cf = ToLowerAscii(cand_family);
       if (cf == fam_lower)
         return true;
+      // Swift shares the base model's draft and projector.
+      if (is_qwen4_35b)
+        return cf == "qwen4-35b-a3b";
       if (is_qwen38_flash_next && is_flash_next_family(cf))
         return true;
       return false;
@@ -1344,14 +1367,32 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       sug_draft = !sug_dspark.empty() ? sug_dspark : compatible_drafts.front();
       sug_spec = role_to_spec(ClassifyGguf(std::filesystem::path(sug_draft)));
     }
+    // The page suggests exactly what a load without a draft setting uses.
+    const GgufCatalogFacts facts = ReadGgufCatalogFacts(full_path);
+    const auto companions = CompanionDefaultsFor(facts.architecture, full_path);
+    const auto put_first = [](std::vector<std::string>* list,
+                              const std::string& value) {
+      std::erase(*list, value);
+      list->insert(list->begin(), value);
+    };
+    if (!companions.speculative.empty()) {
+      put_first(&supported_spec, companions.speculative);
+      put_first(&compatible_drafts, companions.draft_model_path);
+      sug_spec = companions.speculative;
+      sug_draft = companions.draft_model_path;
+      (sug_spec == "mtp"       ? sug_mtp
+       : sug_spec == "dflash2" ? sug_dflash
+                               : sug_dspark) = sug_draft;
+    }
 
     // External --mmproj is only accepted on Qwen3.8-Flash-Next, Qwen3.8-27B,
     // Qwen3.5/Ornith 35B-A3B, dense Qwen3.5 (0.8B-9B, embed 2560 gate in
     // the loader), and LFM3-VL. Prefer BF16 (matching mbufo.service).
-    const bool arch_supports_mmproj = is_qwen38_flash_next || is_qwen38_27b ||
-                                      is_qwen35_35b_or_ornith || is_inkling ||
-                                      is_qwen35_dense || is_lfm3_vl || is_gemma4_26b ||
-                                      id_lower.find("gemma-4") != std::string::npos;
+    const bool arch_supports_mmproj =
+        is_qwen38_flash_next || is_qwen38_27b || is_qwen35_35b_or_ornith ||
+        is_inkling || is_qwen35_dense || is_lfm3_vl || is_gemma4_26b ||
+        is_nemochonk || is_glimmer ||
+        id_lower.find("gemma-4") != std::string::npos;
     std::vector<std::pair<int, std::string>> mm_cands;
     if (arch_supports_mmproj) {
       for (const auto& cf : files) {
@@ -1373,6 +1414,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     std::vector<std::string> compatible_mmprojs;
     for (const auto& [_, mpath] : mm_cands)
       compatible_mmprojs.push_back(mpath);
+    if (arch_supports_mmproj && !companions.vision_model_path.empty())
+      put_first(&compatible_mmprojs, companions.vision_model_path);
     const std::string sug_mm =
         compatible_mmprojs.empty() ? std::string{} : compatible_mmprojs.front();
     const bool supports_mmproj =
@@ -1397,7 +1440,6 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     const auto prof = ClassifyModelCapabilities(derived_id, f.family, full_path,
                                                 supports_mmproj, sug_spec,
                                                 mm_has_audio);
-    const GgufCatalogFacts facts = ReadGgufCatalogFacts(full_path);
     item["task"] = prof.task;
     item["has_vision"] = prof.has_vision;
     item["has_audio"] = prof.has_audio;
@@ -2042,20 +2084,10 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       body.member_str("vision_model_path", body.member_str("mmproj_path", ""));
   request.enable_yarn = body.find("enable_yarn") != nullptr &&
                         body.find("enable_yarn")->as_bool(false);
-  request.speculative = body.member_str("speculative", "off");
+  request.speculative = body.member_str("speculative");
   request.draft_model_path = body.member_str("draft_model_path");
   request.max_draft_tokens = body.member_size("max_draft_tokens", 0);
-  // Nothing named: use the companions found beside the model, so speculative
-  // decoding (and vision, once the engine has it) work without any setting.
-  if (body.find("speculative") == nullptr && request.draft_model_path.empty() &&
-      !request.path.empty()) {
-    const auto companions = CompanionDefaultsFor(
-        ReadGgufCatalogFacts(request.path).architecture, request.path);
-    if (!companions.speculative.empty()) {
-      request.speculative = companions.speculative;
-      request.draft_model_path = companions.draft_model_path;
-    }
-  }
+  ApplyCompanionDraft(&request);
   // Vision works without a flag too: the projector beside the model.
   if (request.vision_model_path.empty() && !request.path.empty()) {
     const auto companions = CompanionDefaultsFor(
@@ -2819,6 +2851,7 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   request.draft_model_path =
       body.member_str("draft_model_path", old_info->config.draft_model_path);
   request.max_draft_tokens = body.member_size("max_draft_tokens", 0);
+  ApplyCompanionDraft(&request);
   request.enable_disk_cache =
       body.find("enable_disk_cache") != nullptr
           ? body.find("enable_disk_cache")->as_bool(false)

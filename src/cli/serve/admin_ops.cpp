@@ -1812,7 +1812,7 @@ bool ParseDefaultModelJson(const json::Value& v, DefaultModelConfig* out) {
   if (d.device != "gpu" && d.device != "npu")
     d.device = "gpu";
   d.npu_quant = v.member_str("npu_quant");
-  d.speculative = v.member_str("speculative", "off");
+  d.speculative = v.member_str("speculative");
   d.draft_model_path = v.member_str("draft_model_path");
   d.vision_model_path = v.member_str("vision_model_path");
   if (const auto* f = v.find("enable_yarn"); f != nullptr && f->is_bool())

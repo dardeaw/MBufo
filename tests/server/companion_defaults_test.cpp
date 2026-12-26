@@ -89,6 +89,44 @@ int main() {
   Expect(fs::path(d.vision_model_path).filename() == "mmproj-F16.gguf",
          "gemma4 mmproj beside the model (vision+audio)");
 
+  // Qwen4 family: MTP/ beside the model; Swift uses the base model's draft.
+  const fs::path q4 = root / "qwen4-35b-a3b" / "Qwen4-35B-A3B-Q8_0.gguf";
+  const fs::path swift =
+      root / "swift-qwen4-35b-a3b" / "Swift-Qwen4-35B-A3B-Q8_0.gguf";
+  Touch(q4);
+  Touch(swift);
+  Expect(CompanionDefaultsFor("qwen4exp", swift).speculative.empty(),
+         "swift without the base draft -> off");
+  Touch(root / "qwen4-35b-a3b" / "DFlash2" / "Qwen4-DFlash2-Q4_K_M.gguf");
+  Touch(root / "qwen4-35b-a3b" / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf");
+  for (const auto& m : {q4, swift}) {
+    d = CompanionDefaultsFor("qwen4exp", m);
+    Expect(d.speculative == "mtp" && fs::path(d.draft_model_path).filename() ==
+                                         "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+           "qwen4 35B and swift -> base MTP draft");
+  }
+
+  // Qwen3.8-27B: DFlash2 beside the model; other qwen35 models have no draft.
+  Touch(root / "q27" / "Qwen3.8-27B-DFlash2-Q4_K_M.gguf");
+  Expect(CompanionDefaultsFor("qwen35", root / "q27" / "Qwen3.8-27B-Q4.gguf")
+                 .speculative == "dflash2",
+         "qwen 27B -> dflash2");
+  Expect(CompanionDefaultsFor("qwen35", root / "q27" / "Qwen3.5-4B.gguf")
+             .speculative.empty(),
+         "small qwen35 -> off");
+
+  // Inkling and DeepSeek: DSpark drafts.
+  Touch(root / "ink" / "dspark-Inkling-Q8_0.gguf");
+  Touch(root / "ink" / "dspark-Inkling-BF16.gguf");
+  d = CompanionDefaultsFor("inkling2", root / "ink" / "Inkling.gguf");
+  Expect(d.speculative == "dspark" && fs::path(d.draft_model_path).filename() ==
+                                          "dspark-Inkling-BF16.gguf",
+         "inkling -> BF16 dspark");
+  Touch(root / "ds" / "dspark" / "DeepSeek-DSpark-draft.gguf");
+  Expect(CompanionDefaultsFor("deepseek41", root / "ds" / "DeepSeek.gguf")
+                 .speculative == "dspark",
+         "deepseek -> dspark/ subdir");
+
   fs::remove_all(root);
   if (failures == 0) std::cout << "companion_defaults_test: ok\n";
   return failures == 0 ? 0 : 1;

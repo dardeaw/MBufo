@@ -49,6 +49,10 @@ struct AdminLoadRequest {
   std::shared_ptr<std::atomic<bool>> cancel;
 };
 
+/// Resolves an empty `speculative`: the draft found beside the model on GPU,
+/// otherwise "off". An explicit mode is kept.
+void ApplyCompanionDraft(AdminLoadRequest* request);
+
 /// Loads a model file into a fresh backend and returns it ready for the
 /// registry. Runs on a worker thread; may block for minutes. Sets *error and
 /// returns null on failure. Injected by serve.cpp so the HTTP layer does not

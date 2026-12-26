@@ -35,7 +35,7 @@ struct DefaultModelConfig {
   std::string kv_cache_quant{std::string(kDefaultKvQuant)};
   std::string device{"gpu"};
   std::string npu_quant;
-  std::string speculative{"off"};
+  std::string speculative;  // empty: use the draft beside the model
   std::string draft_model_path;
   std::string vision_model_path;
   bool enable_yarn{false};

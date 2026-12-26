@@ -21,7 +21,7 @@
 namespace mbufo::server {
 
 struct CompanionDefaults {
-  std::string speculative;       // "dflash2", "mtp" or empty (off)
+  std::string speculative;       // "dflash2", "mtp", "dspark" or empty (off)
   std::string draft_model_path;  // companion draft, when speculative is set
   std::string vision_model_path; // mmproj projector, empty = no vision
 };
@@ -49,6 +49,17 @@ namespace detail {
       out.push_back(e.path());
   }
   std::sort(out.begin(), out.end());
+  return out;
+}
+
+/// Sorted *.gguf files directly under `dir` whose lowercase name contains
+/// `token`.
+[[nodiscard]] inline std::vector<std::filesystem::path> GgufContaining(
+    const std::filesystem::path& dir, std::string_view token) {
+  auto out = GgufWithPrefix(dir, "");
+  std::erase_if(out, [&](const std::filesystem::path& p) {
+    return LowerAscii(p.filename().string()).find(token) == std::string::npos;
+  });
   return out;
 }
 
@@ -173,6 +184,38 @@ namespace detail {
     if (mtp.empty()) mtp = detail::GgufWithPrefix(dir, "mtp-");
     out.draft_model_path = detail::Pick(mtp, "");
     if (!out.draft_model_path.empty()) out.speculative = "mtp";
+  } else if (arch == "qwen4exp") {
+    // Qwen3.8-Flash-Next and Qwen4-35B: MTP draft in MTP/ or beside the model.
+    auto mtp = detail::GgufWithPrefix(dir / "MTP", "mtp-");
+    if (mtp.empty())
+      mtp = detail::GgufWithPrefix(dir, "mtp-");
+    // Swift keeps the base model's MTP head and ships no file of its own.
+    if (mtp.empty() && detail::LowerAscii(model_path.filename().string())
+                               .find("swift-qwen4-35b") != std::string::npos)
+      mtp = detail::GgufWithPrefix(dir.parent_path() / "qwen4-35b-a3b" / "MTP",
+                                   "mtp-");
+    out.draft_model_path = detail::Pick(mtp, "q8_0");
+    if (!out.draft_model_path.empty())
+      out.speculative = "mtp";
+  } else if (arch == "qwen35" &&
+             detail::LowerAscii(model_path.filename().string())
+                     .find("qwen3.8-27b") != std::string::npos) {
+    out.draft_model_path =
+        detail::Pick(detail::GgufContaining(dir, "dflash2"), "q4_k_m");
+    if (!out.draft_model_path.empty())
+      out.speculative = "dflash2";
+  } else if (arch == "inkling2") {
+    out.draft_model_path =
+        detail::Pick(detail::GgufWithPrefix(dir, "dspark-"), "bf16");
+    if (!out.draft_model_path.empty())
+      out.speculative = "dspark";
+  } else if (arch.starts_with("deepseek4")) {
+    auto drafts = detail::GgufContaining(dir / "dspark", "dspark");
+    if (drafts.empty())
+      drafts = detail::GgufContaining(dir, "dspark");
+    out.draft_model_path = detail::Pick(drafts, "");
+    if (!out.draft_model_path.empty())
+      out.speculative = "dspark";
   }
   return out;
 }

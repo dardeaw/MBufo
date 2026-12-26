@@ -1880,8 +1880,7 @@ int RunServe(std::span<const char* const> args) {
       seed_cfg.default_model.session_count = session_count;
       seed_cfg.default_model.kv_cache_quant = kv_cache_quant;
       seed_cfg.default_model.device = "gpu";
-      seed_cfg.default_model.speculative =
-          speculative_backend.empty() ? "off" : speculative_backend;
+      seed_cfg.default_model.speculative = speculative_backend;
       seed_cfg.default_model.draft_model_path =
           seed_cfg.default_model.speculative == "dspark" ? dspark_model_path
           : seed_cfg.default_model.speculative == "mtp"  ? mtp_model_path
@@ -1942,7 +1941,7 @@ int RunServe(std::span<const char* const> args) {
           }
           startup_device = (dm.device == "npu") ? "npu" : "gpu";
           startup_npu_quant = (startup_device == "npu") ? dm.npu_quant : "";
-          speculative_backend = dm.speculative.empty() ? "off" : dm.speculative;
+          speculative_backend = dm.speculative;
           if (speculative_backend == "mtp") {
             mtp_model_path = dm.draft_model_path;
           } else if (speculative_backend == "dflash2") {
@@ -2066,6 +2065,9 @@ int RunServe(std::span<const char* const> args) {
         } else if (companions.speculative == "mtp") {
           speculative_backend = "mtp";
           mtp_model_path = companions.draft_model_path;
+        } else if (companions.speculative == "dspark") {
+          speculative_backend = "dspark";
+          dspark_model_path = companions.draft_model_path;
         }
       }
     }
@@ -2508,9 +2510,10 @@ int RunServe(std::span<const char* const> args) {
         req.kv_cache_quant_supplied = !extra.kv_cache_quant.empty();
         req.device = (extra.device == "npu") ? "npu" : "gpu";
         req.npu_quant = (req.device == "npu") ? extra.npu_quant : "";
-        req.speculative = extra.speculative.empty() ? "off" : extra.speculative;
+        req.speculative = extra.speculative;
         req.draft_model_path = extra.draft_model_path;
         req.vision_model_path = extra.vision_model_path;
+        server::ApplyCompanionDraft(&req);
         req.enable_yarn = extra.enable_yarn;
         req.enable_disk_cache = extra.enable_disk_cache;
         std::string ex_err;
