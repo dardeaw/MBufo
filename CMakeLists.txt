@@ -237,6 +237,7 @@ endif()
 if (ENGINE_ENABLE_HIP)
   add_subdirectory(src/models/deepseek_v4_flash)
   add_subdirectory(src/models/deepseek41flash)
+  add_subdirectory(src/models/hy4_flash)
 endif()
 
 # Qwen3.8-Flash-Next — model-private CPU reference plus ROCm runtime.
@@ -687,7 +688,7 @@ add_library(mbufo_llm_cli STATIC
   src/cli/prompt/prompt.cpp)
 target_link_libraries(mbufo_llm_cli PUBLIC mbufo_core mbufo_qwen38_flash_next)
 if(ENGINE_ENABLE_HIP)
-  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
+  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_hy4_flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
 endif()
 
 add_library(mbufo_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cpp)
@@ -829,7 +830,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/glimmer_runner.cpp
     src/cli/serve/runners/nemochonk_runner.cpp
     src/cli/serve/runners/gemma4_runner.cpp)
-  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_yue2_hip)
+  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_hy4_flash mbufo_yue2_hip)
 endif()
 target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr mbufo_yue2)
 

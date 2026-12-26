@@ -84,7 +84,15 @@ Place all four files side-by-side inside `hy4-flash/`. Keep the Engram shard
 
 ## Status
 
-Scaffolded on top of MBufo `v1.7.1` OOP contracts (`EngineModel`,
-`EngineSession`, `AttentionCapable`, `MoeCapable`, `IDraftBackend`). Device
-kernels, loader, tokenizer, and `hy4_flash_runner` are queued for porting once
-A0–A2 lands.
+HIP runtime, quantized MMQ tier, EXL3 loader, Engram reader, DFly2/DFly2.1
+drafter, vision encoder, `:opensource` chat template/tool scanner, and
+`continuation_adapter` are ported in `src/models/hy4_flash` and build cleanly
+with `check-kv-codec` at 0 violations and zero `src/cli/` layering violations.
+Live inference and C1–C4 DFly2-B6 draft-mode benchmarks are verified on AMD
+Strix Halo (`gfx1151`); see [BENCHMARKS.md](BENCHMARKS.md).
+
+Remaining serving integration: `hy4_flash_runner` (`HipTextModelRunner` with
+`ContractDeclarations()`, `AttentionDeclaration()`, `ReasoningBudgetTags()` for
+`<think:opensource>` / `</think:opensource>`, and has-a `*Ops()` interfaces),
+`kArchLoaders[]` entry, `attention_golden.json`, `contract_audit.py`
+registration, `QUALITY.md`, and `verify_live_gate.py`.

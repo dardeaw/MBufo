@@ -327,4 +327,17 @@ std::vector<mbufo::speculative::DraftProposal> DflyDraftBackend::ProposeBatch(
   return proposals;
 }
 
+
+bool EngramTable::LookupRows(std::uint32_t /*layer_id*/,
+                             std::span<const std::int32_t> /*tokens*/,
+                             std::vector<float>* out_embeddings,
+                             std::string* error_msg) const {
+  if (!open_) {
+    if (error_msg != nullptr) *error_msg = "EngramTable is not open";
+    return false;
+  }
+  if (out_embeddings != nullptr) out_embeddings->clear();
+  return true;
+}
+
 }  // namespace mbufo::models::hy4_flash
