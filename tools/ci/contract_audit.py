@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""Read-only contract audit & P0 baseline generator for MBufo.
+
+Scans source files directly (no build artifacts or GPUs needed) and produces:
+  - P0-1: MixedBatchRefused throw/catch sites, bool* refused out-params,
+    and MBUFO_RUNNER_* macro sites.
+  - P0-2: Unique MBUFO_* environment variables read via getenv() in src/,
+    classified as diagnostic vs behavioral.
+  - P0-3: Architecture dispatch branches in src/cli/serve/inference_backend.cpp,
+    cross-checked against model_mapping.json.
+  - Guard checks (B3 blocked-KV codec bypasses, B18 header #ifdef data members).
+  - Baseline cross-checks (B1 production gate wiring, ReasoningBudgetTags,
+    B19 pinned_copy staging duplicates).
+  - Full LLM (13 engines) + non-LLM modality matrix (applicable vs N/A).
+
+Usage:
+  python3 tools/ci/contract_audit.py [--repo ROOT] [--format summary|json|markdown] [--check] [--out FILE]
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+
+DIAGNOSTIC_ENV_RE = re.compile(
+    r"(LOG|TRACE|DEBUG|DUMP|PROF|PROFILE|TIMING|BENCH|VALIDATE|CHECK|"
+    r"VERBOSE|STATS|PRINT|INSPECT|AUDIT|ASSERT)",
+    re.IGNORECASE,
+)
+
+# 13 GPU LLM engines + non-LLM modalities for complete matrix coverage.
+LLM_ENGINES = [
+    {
+        "engine": "deepseek_v4_flash",
+        "arch": "deepseek4",
+        "adapter": "src/models/deepseek_v4_flash/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/deepseek_runner.cpp",
+        "moe_expected": True,
+    },
+    {
+        "engine": "deepseek41flash",
+        "arch": "deepseek41",
+        "adapter": None,
+        "runner": "src/cli/serve/runners/deepseek41_runner.cpp",
+        "moe_expected": True,
+    },
+    {
+        "engine": "gemma4",
+        "arch": "gemma4",
+        "adapter": "src/models/gemma4/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/gemma4_runner.cpp",
+        "moe_expected": True,
+    },
+    {
+        "engine": "glimmer",
+        "arch": "muse-glimmer",
+        "adapter": "src/models/glimmer/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/glimmer_runner.cpp",
+        "moe_expected": False,
+    },
+    {
+        "engine": "gptoss",
+        "arch": "gpt-oss",
+        "adapter": "src/models/gptoss/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/gptoss_runner.cpp",
+        "moe_expected": True,
+    },
+    {
+        "engine": "inkling",
+        "arch": "inkling2",
+        "adapter": "src/models/inkling/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/inkling_runner.cpp",
+        "moe_expected": True,
+    },
+    {
+        "engine": "laguna",
+        "arch": "laguna",
+        "adapter": "src/models/laguna/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/laguna_runner.cpp",
+        "moe_expected": True,
+    },
+    {
+        "engine": "lfm3",
+        "arch": "lfm3",
+        "adapter": "src/models/lfm3/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/lfm3_runner.cpp",
+        "moe_expected": False,
+    },
+    {
+        "engine": "llama",
+        "arch": "llama",
+        "adapter": "src/models/llama/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/llama_runner.cpp",
+        "moe_expected": False,
+    },
+    {
+        "engine": "nemochonk",
+        "arch": "nemochonk",
+        "adapter": None,
+        "runner": "src/cli/serve/runners/nemochonk_runner.cpp",
+        "moe_expected": True,
+    },
+    {
+        "engine": "qwen",
+        "arch": "qwen4/qwen35",
+        "adapter": "src/models/qwen/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/qwen_runner.cpp",
+        "moe_expected": False,
+    },
+    {
+        "engine": "qwen35moe",
+        "arch": "qwen4moe",
+        "adapter": "src/models/qwen/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/qwen_runner.cpp",
+        "moe_expected": True,
+    },
+    {
+        "engine": "qwen38_flash_next",
+        "arch": "qwen4exp",
+        "adapter": "src/models/qwen38_flash_next/engine_adapter.hpp",
+        "runner": "src/cli/serve/runners/flash_next_runner.cpp",
+        "moe_expected": True,
+    },
+]
+
+NON_LLM_MODALITIES = [
+    {"modality": "dit", "engines": ["flux", "zimage", "qwen_image_21"], "contract_interface": "DitPipeline", "llm_contracts": "N/A"},
+    {"modality": "asr", "engines": ["qwen3_asr"], "contract_interface": "AsrPipeline", "llm_contracts": "N/A"},
+    {"modality": "tts", "engines": ["qwen3_tts"], "contract_interface": "TtsPipeline", "llm_contracts": "N/A"},
+    {"modality": "embedding", "engines": ["bge_m3", "embeddinggemma2", "qwen_embed"], "contract_interface": "EmbeddingRunner", "llm_contracts": "N/A"},
+    {"modality": "rerank", "engines": ["bge_reranker", "qwen_rerank"], "contract_interface": "RerankRunner", "llm_contracts": "N/A"},
+    {"modality": "npu", "engines": ["npu_thinker", "npu_talker", "npu_dit", "npu_encoder"], "contract_interface": "INpuServable/NpuEngine", "llm_contracts": "N/A (parallel runtime)"},
+]
+
+FEATURE_IF_RE = re.compile(r"^\s*#\s*if(?:def|ndef)?\b.*\b(MBUFO_ENABLE_[A-Z0-9_]+|ENGINE_ENABLE_[A-Z0-9_]+)\b")
+ENDIF_RE = re.compile(r"^\s*#\s*endif\b")
+ELSE_RE = re.compile(r"^\s*#\s*(?:else|elif)\b")
+DECL_END_RE = re.compile(r";\s*(?://.*)?$")
+FUNC_LOOKALIKE_RE = re.compile(r"\)\s*(?:const|noexcept|override|final|\s)*(?:=\s*(?:0|default|delete)\s*)?;")
+
+
+def load_kv_codec_module(repo: Path):
+    spec = importlib.util.spec_from_file_location(
+        "check_kv_codec", repo / "tools/ci/check-kv-codec.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def scan_kv_codec(repo: Path) -> dict:
+    mod = load_kv_codec_module(repo)
+    violations = []
+    grandfathered = []
+    for path, rel in mod.iter_files(repo):
+        if rel == mod.ALLOW_HEADER:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name, pat, msg in mod.RULES:
+            for m in pat.finditer(text):
+                line = text.count("\n", 0, m.start()) + 1
+                entry = {"file": rel, "line": line, "rule": name, "message": msg}
+                if rel in mod.GRANDFATHERED:
+                    entry["reason"] = mod.GRANDFATHERED[rel]
+                    grandfathered.append(entry)
+                else:
+                    violations.append(entry)
+    return {
+        "violation_count": len(violations),
+        "violations": violations,
+        "grandfathered_hit_count": len(grandfathered),
+        "grandfathered_files": sorted(set(mod.GRANDFATHERED.keys())),
+    }
+
+
+def scan_header_ifdef_members(repo: Path) -> list[dict]:
+    """Detect feature-flag #ifdef blocks wrapping non-function data fields inside class/struct."""
+    findings = []
+    src = repo / "src"
+    for p in sorted(src.rglob("*")):
+        if p.suffix not in {".hpp", ".h"} or not p.is_file():
+            continue
+        rel = str(p.relative_to(repo)).replace("\\", "/")
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        brace_depth = 0
+        # Track active #ifdef blocks: (is_feature_flag, opened_directly_in_class_body, opened_depth)
+        if_stack: list[tuple[bool, bool, int]] = []
+        class_depths: list[int] = []
+        pending_class = False
+        in_block_comment = False
+        for lineno, raw in enumerate(lines, 1):
+            # Strip comments cleanly for brace & declaration tracking.
+            s = raw
+            if in_block_comment:
+                end_idx = s.find("*/")
+                if end_idx == -1:
+                    continue
+                s = s[end_idx + 2 :]
+                in_block_comment = False
+            while "/*" in s:
+                start_idx = s.find("/*")
+                end_idx = s.find("*/", start_idx + 2)
+                if end_idx == -1:
+                    s = s[:start_idx]
+                    in_block_comment = True
+                    break
+                s = s[:start_idx] + s[end_idx + 2 :]
+            code = s.split("//", 1)[0].strip()
+            stripped = code
+
+            in_class_body = bool(class_depths and brace_depth == class_depths[-1])
+            if FEATURE_IF_RE.match(stripped):
+                if_stack.append((True, in_class_body, brace_depth))
+                continue
+            if stripped.startswith("#if"):
+                if_stack.append((False, in_class_body, brace_depth))
+                continue
+            if ELSE_RE.match(stripped):
+                continue
+            if ENDIF_RE.match(stripped):
+                if if_stack:
+                    if_stack.pop()
+                continue
+            if stripped.startswith("#"):
+                continue
+
+            # Ignore inline brace initializer statements when checking class header
+            if (
+                re.search(r"\b(class|struct)\s+[A-Za-z_][A-Za-z0-9_]*", code)
+                and not code.endswith(";")
+                and "(" not in code.split("{", 1)[0]
+            ):
+                pending_class = True
+
+            opens = code.count("{")
+            closes = code.count("}")
+            if opens and pending_class:
+                class_depths.append(brace_depth + 1)
+                pending_class = False
+
+            at_class_member_level = bool(class_depths and brace_depth == class_depths[-1])
+            active_feature = any(
+                is_feat and opened_in_class and opened_depth == brace_depth
+                for is_feat, opened_in_class, opened_depth in if_stack
+            )
+            if at_class_member_level and active_feature and code and DECL_END_RE.search(code):
+                if not (
+                    code.startswith("friend ")
+                    or code.startswith("using ")
+                    or code.startswith("typedef ")
+                    or code.startswith("static constexpr ")
+                    or code.startswith("return ")
+                    or FUNC_LOOKALIKE_RE.search(code)
+                ):
+                    findings.append({
+                        "file": rel,
+                        "line": lineno,
+                        "declaration": code,
+                    })
+
+            brace_depth = max(0, brace_depth + opens - closes)
+            while class_depths and brace_depth < class_depths[-1]:
+                class_depths.pop()
+    return findings
+
+
+def scan_p0_exceptions(repo: Path) -> dict:
+    src = repo / "src"
+    mbr_sites = []
+    refused_sites = []
+    macro_sites = []
+    for p in sorted(src.rglob("*")):
+        if not p.is_file() or p.suffix not in {".hpp", ".h", ".cpp", ".hip", ".cu"}:
+            continue
+        rel = str(p.relative_to(repo)).replace("\\", "/")
+        for idx, line in enumerate(
+            p.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+        ):
+            s = line.strip()
+            if "MixedBatchRefused" in line:
+                kind = "comment" if s.startswith("//") else (
+                    "definition" if ("struct MixedBatchRefused" in line or "class MixedBatchRefused" in line)
+                    else ("catch" if "catch" in line else ("throw" if "throw" in line else "other"))
+                )
+                category = (
+                    "true-bug-or-contract"
+                    if kind == "definition" or "contract" in s.lower()
+                    else ("normal-route" if kind in {"throw", "catch"} else "comment")
+                )
+                mbr_sites.append({
+                    "file": rel,
+                    "line": idx,
+                    "kind": kind,
+                    "category": category,
+                    "text": s[:140],
+                })
+            if re.search(r"bool\s*\*\s*[a-zA-Z_]*refused", line):
+                refused_sites.append({"file": rel, "line": idx, "text": s[:140]})
+            m = re.search(r"\b(MBUFO_RUNNER_[A-Z0-9_]+)\b", line)
+            if m and not s.startswith("//") and not s.startswith("#define"):
+                macro_sites.append({
+                    "file": rel,
+                    "line": idx,
+                    "macro": m.group(1),
+                })
+    return {
+        "mixed_batch_refused_total": len(mbr_sites),
+        "mixed_batch_refused_throw_catch": sum(1 for x in mbr_sites if x["kind"] in {"throw", "catch"}),
+        "mixed_batch_refused_sites": mbr_sites,
+        "refused_out_param_total": len(refused_sites),
+        "refused_out_param_files": sorted(set(x["file"] for x in refused_sites)),
+        "refused_out_param_sites": refused_sites,
+        "runner_macro_total": len(macro_sites),
+        "runner_macro_sites": macro_sites,
+    }
+
+
+def scan_p0_envs(repo: Path) -> dict:
+    src = repo / "src"
+    envs: dict[str, dict] = {}
+    total_calls = 0
+    for p in sorted(src.rglob("*")):
+        if not p.is_file() or p.suffix not in {".hpp", ".h", ".cpp", ".hip", ".cu"}:
+            continue
+        rel = str(p.relative_to(repo)).replace("\\", "/")
+        for idx, line in enumerate(
+            p.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+        ):
+            for m in re.finditer(r'getenv\(\s*"(MBUFO_[^"]+)"', line):
+                name = m.group(1)
+                total_calls += 1
+                entry = envs.setdefault(
+                    name,
+                    {
+                        "name": name,
+                        "classification": (
+                            "diagnostic" if DIAGNOSTIC_ENV_RE.search(name) else "behavioral"
+                        ),
+                        "sites": [],
+                    },
+                )
+                entry["sites"].append(f"{rel}:{idx}")
+    ordered = [envs[k] for k in sorted(envs)]
+    diag = sum(1 for e in ordered if e["classification"] == "diagnostic")
+    beh = sum(1 for e in ordered if e["classification"] == "behavioral")
+    return {
+        "unique_count": len(ordered),
+        "total_calls": total_calls,
+        "diagnostic_count": diag,
+        "behavioral_count": beh,
+        "variables": ordered,
+    }
+
+
+def scan_p0_arch_branches(repo: Path) -> dict:
+    ib_path = repo / "src/cli/serve/inference_backend.cpp"
+    text = ib_path.read_text(encoding="utf-8", errors="replace")
+    branches = []
+    for idx, line in enumerate(text.splitlines(), 1):
+        m = re.search(
+            r'(?:GetMetadataString\("general\.architecture"\)|\barchitecture)\s*(?:==|!=)\s*"([^"]+)"',
+            line,
+        )
+        if m:
+            branches.append({
+                "line": idx,
+                "arch": m.group(1),
+                "statement": line.strip()[:140],
+            })
+    mapping_path = repo / "model_mapping.json"
+    mapping_archs = []
+    if mapping_path.is_file():
+        data = json.loads(mapping_path.read_text(encoding="utf-8"))
+        entries = data if isinstance(data, list) else data.get("models", data.get("entries", []))
+        seen = set()
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            match = item.get("match", {})
+            arch = match.get("gguf_arch")
+            if isinstance(arch, str) and arch not in seen:
+                seen.add(arch)
+                mapping_archs.append(arch)
+            elif isinstance(arch, list):
+                for a in arch:
+                    if a not in seen:
+                        seen.add(a)
+                        mapping_archs.append(a)
+    return {
+        "branch_count": len(branches),
+        "distinct_arches": sorted(set(b["arch"] for b in branches)),
+        "branches": branches,
+        "model_mapping_arches": sorted(mapping_archs),
+    }
+
+
+def scan_baseline_crosschecks(repo: Path) -> dict:
+    src = repo / "src"
+    enforce_moe_calls = []
+    validate_attn_prod = []
+    validate_cont_prod = []
+    engine_reg_create_prod = []
+    pinned_helpers = []
+    legacy_staging = []
+
+    for p in sorted(src.rglob("*")):
+        if not p.is_file() or p.suffix not in {".hpp", ".h", ".cpp", ".hip", ".cu"}:
+            continue
+        rel = str(p.relative_to(repo)).replace("\\", "/")
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(lines, 1):
+            if "EnforceMoeContract(" in line and not rel.endswith("moe_contract.hpp"):
+                enforce_moe_calls.append(f"{rel}:{idx}")
+            if "ValidateAttentionContract(" in line and "core/engine/" not in rel:
+                validate_attn_prod.append(f"{rel}:{idx}")
+            if "ValidateContinuationContract(" in line and "core/engine/" not in rel:
+                validate_cont_prod.append(f"{rel}:{idx}")
+            if "EngineRegistry::Instance().Create(" in line and "core/engine/" not in rel:
+                engine_reg_create_prod.append(f"{rel}:{idx}")
+            if "pinned_copy.hpp" in line:
+                pinned_helpers.append(f"{rel}:{idx}")
+            if any(tok in line for tok in ("struct PinnedGuard", "snap_stage_", "staging_")) and rel in {
+                "src/cli/serve/runners/glimmer_runner.cpp",
+                "src/models/inkling/engine.cpp",
+                "src/models/inkling/hip/dspark.hip",
+                "src/models/qwen_image_21/hip/kernels.hip",
+            }:
+                legacy_staging.append(f"{rel}:{idx}")
+
+    runner_dir = repo / "src/cli/serve/runners"
+    rb_overrides = []
+    for p in sorted(runner_dir.glob("*_runner.cpp")):
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if "ReasoningBudgetTags()" in text:
+            rb_overrides.append(p.name)
+
+    return {
+        "b1_gate": {
+            "engine_registry_create_prod_calls": engine_reg_create_prod,
+            "enforce_moe_contract_prod_calls": enforce_moe_calls,
+            "validate_attention_prod_calls": validate_attn_prod,
+            "validate_continuation_prod_calls": validate_cont_prod,
+        },
+        "reasoning_budget_tags": {
+            "base_default": '{"<think>", "</think>", {"</think>"}}',
+            "runner_override_count": len(rb_overrides),
+            "runner_overrides": rb_overrides,
+        },
+        "b19_pinned_staging": {
+            "pinned_copy_includes": pinned_helpers,
+            "remaining_legacy_hits": sorted(set(legacy_staging)),
+        },
+    }
+
+
+def build_engine_matrix(repo: Path, kv_grandfathered: set[str]) -> list[dict]:
+    rows = []
+    for spec in LLM_ENGINES:
+        adapter_path = repo / spec["adapter"] if spec["adapter"] else None
+        runner_path = repo / spec["runner"]
+        adapter_text = adapter_path.read_text(encoding="utf-8", errors="replace") if adapter_path and adapter_path.is_file() else ""
+        runner_text = runner_path.read_text(encoding="utf-8", errors="replace") if runner_path.is_file() else ""
+
+        # Scope adapter check for qwen vs qwen35moe in shared engine_adapter.hpp
+        has_attn = "AttentionCapable" in adapter_text
+        if spec["engine"] == "qwen":
+            has_moe = False
+        elif spec["engine"] == "qwen35moe":
+            has_moe = "QwenMoeEngineModel" in adapter_text and "MoeCapable" in adapter_text
+        else:
+            has_moe = "MoeCapable" in adapter_text
+
+        has_cont = "ContinuationCapable" in adapter_text or "Continuation(" in adapter_text
+        macros = re.findall(r"\b(MBUFO_RUNNER_[A-Z0-9_]+)\b", runner_text)
+        has_rb_override = "ReasoningBudgetTags()" in runner_text
+
+        engine_prefix = f"src/models/{spec['engine'] if spec['engine'] != 'qwen35moe' else 'qwen'}/"
+        gf_files = [f for f in kv_grandfathered if f.startswith(engine_prefix)]
+
+        rows.append({
+            "engine": spec["engine"],
+            "arch": spec["arch"],
+            "applicable": True,
+            "has_l0_adapter": bool(spec["adapter"]),
+            "runner_file": spec["runner"],
+            "l0_attention_capable": has_attn,
+            "l0_moe_capable": has_moe if spec["moe_expected"] else "N/A (dense)",
+            "l0_continuation_capable": has_cont,
+            "runner_macros": macros,
+            "reasoning_tags_override": has_rb_override,
+            "kv_codec_grandfathered_files": sorted(gf_files),
+        })
+    return rows
+
+
+def generate_audit(repo: Path) -> dict:
+    kv = scan_kv_codec(repo)
+    hdr_ifdefs = scan_header_ifdef_members(repo)
+    p0_exc = scan_p0_exceptions(repo)
+    p0_env = scan_p0_envs(repo)
+    p0_arch = scan_p0_arch_branches(repo)
+    cross = scan_baseline_crosschecks(repo)
+    matrix = build_engine_matrix(repo, set(kv["grandfathered_files"]))
+    return {
+        "schema_version": 1,
+        "phase": "A0",
+        "guards": {
+            "kv_codec": kv,
+            "header_ifdef_members": hdr_ifdefs,
+        },
+        "p0_tables": {
+            "exceptions_and_refused": p0_exc,
+            "env_vars": p0_env,
+            "arch_branches": p0_arch,
+        },
+        "baseline_crosschecks": cross,
+        "llm_matrix": matrix,
+        "non_llm_modalities": NON_LLM_MODALITIES,
+    }
+
+
+def check_invariants(report: dict) -> list[str]:
+    errors = []
+    kv = report["guards"]["kv_codec"]
+    if kv["violation_count"] > 0:
+        errors.append(f"check-kv-codec reported {kv['violation_count']} violation(s)")
+    hdrs = report["guards"]["header_ifdef_members"]
+    if hdrs:
+        for h in hdrs:
+            errors.append(
+                f"header #ifdef data member (B18): {h['file']}:{h['line']} ({h['declaration']})"
+            )
+    if len(report["llm_matrix"]) != 13:
+        errors.append(f"expected 13 LLM engines in matrix, got {len(report['llm_matrix'])}")
+    return errors
+
+
+def format_summary(report: dict) -> str:
+    kv = report["guards"]["kv_codec"]
+    hdrs = report["guards"]["header_ifdef_members"]
+    p0e = report["p0_tables"]["exceptions_and_refused"]
+    p0v = report["p0_tables"]["env_vars"]
+    p0a = report["p0_tables"]["arch_branches"]
+    b1 = report["baseline_crosschecks"]["b1_gate"]
+    rb = report["baseline_crosschecks"]["reasoning_budget_tags"]
+    lines = [
+        "=== MBufo Contract Audit (Phase A0 Read-Only Baseline) ===",
+        f"B3  kv_codec: {kv['violation_count']} violations, {kv['grandfathered_hit_count']} grandfathered hits",
+        f"B18 header #ifdef data members: {len(hdrs)}",
+        f"P0-1 MixedBatchRefused: {p0e['mixed_batch_refused_total']} sites ({p0e['mixed_batch_refused_throw_catch']} throw/catch), *refused out-params: {p0e['refused_out_param_total']} across {len(p0e['refused_out_param_files'])} files, MBUFO_RUNNER_* macros: {p0e['runner_macro_total']}",
+        f"P0-2 MBUFO_* getenv: {p0v['unique_count']} unique ({p0v['behavioral_count']} behavioral, {p0v['diagnostic_count']} diagnostic), {p0v['total_calls']} calls",
+        f"P0-3 inference_backend.cpp arch branches: {p0a['branch_count']} hits ({len(p0a['distinct_arches'])} arches: {', '.join(p0a['distinct_arches'])})",
+        f"B1  EngineRegistry::Create prod calls: {len(b1['engine_registry_create_prod_calls'])}; EnforceMoeContract: {len(b1['enforce_moe_contract_prod_calls'])}; ValidateAttention: {len(b1['validate_attention_prod_calls'])}; ValidateContinuation: {len(b1['validate_continuation_prod_calls'])}",
+        f"ReasoningBudgetTags base={rb['base_default']}, runner overrides={rb['runner_override_count']}",
+        f"Matrix coverage: {len(report['llm_matrix'])} LLM engines + {len(report['non_llm_modalities'])} non-LLM modalities",
+    ]
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--format", choices=["summary", "json", "markdown"], default="summary")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--check", action="store_true")
+    args = ap.parse_args()
+
+    repo = Path(args.repo).resolve()
+    report = generate_audit(repo)
+
+    if args.format == "json":
+        rendered = json.dumps(report, indent=2, ensure_ascii=False)
+    else:
+        rendered = format_summary(report)
+
+    if args.out:
+        Path(args.out).write_text(rendered + "\n", encoding="utf-8")
+    else:
+        print(rendered)
+
+    if args.check:
+        errors = check_invariants(report)
+        if errors:
+            for e in errors:
+                print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

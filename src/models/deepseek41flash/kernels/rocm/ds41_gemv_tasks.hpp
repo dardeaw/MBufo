@@ -12,12 +12,16 @@
 namespace ds41_gemv_tasks {
 
 __device__ __forceinline__ float Half(const std::uint8_t* p) {
-  return __half2float(*reinterpret_cast<const __half*>(p));
+  __half h{};
+  __builtin_memcpy(&h, p, sizeof(h));
+  return __half2float(h);
 }
 
 __device__ __forceinline__ float HalfBits(std::uint32_t bits) {
-  const auto h = static_cast<unsigned short>(bits & 0xFFFFU);
-  return __half2float(*reinterpret_cast<const __half*>(&h));
+  const auto bits16 = static_cast<unsigned short>(bits & 0xFFFFU);
+  __half h{};
+  __builtin_memcpy(&h, &bits16, sizeof(h));
+  return __half2float(h);
 }
 
 /// ggml get_scale_min_k4 over the 12 scale bytes held as three words

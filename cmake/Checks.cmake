@@ -45,7 +45,8 @@ list(APPEND mbufo_pr_tests
   mbufo_version mbufo_help serve_cli_test eval_http_test functional_runner_test
   cache_workloads_test cache_disk_faults_test
   cache_boundary_test
-  kernel_resources_parser_test check_docs_test check_pr_title_test)
+  kernel_resources_parser_test check_docs_test check_pr_title_test
+  check_kv_codec_test contract_audit_test verify_live_gate_test)
 list(JOIN mbufo_pr_tests "|" mbufo_pr_pattern)
 add_custom_target(check-pr
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure --no-tests=error

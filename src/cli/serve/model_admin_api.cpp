@@ -19,6 +19,9 @@
 #include "src/cli/serve/admin_ops.hpp"
 #include "src/cli/serve/companion_defaults.hpp"
 #include "src/cli/serve/kv_defaults.hpp"
+#ifdef MBUFO_ENABLE_NPU
+#include "src/cli/serve/npu_servable_host.hpp"
+#endif
 #include "src/cli/serve/npu_serve_wire.hpp"
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
 
@@ -615,6 +618,21 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
   return prof;
 }
 
+struct ModelAdminService::NpuHolderStorage {
+#ifdef MBUFO_ENABLE_NPU
+  npu_wire::NpuServableHost host;
+#endif
+};
+
+ModelAdminService::ModelAdminService(std::shared_ptr<ModelRegistry> registry,
+                                     ModelLoader loader, MemoryProbe probe)
+    : registry_(std::move(registry)),
+      loader_(std::move(loader)),
+      probe_(std::move(probe)),
+      npu_holder_(std::make_unique<NpuHolderStorage>()) {}
+
+ModelAdminService::~ModelAdminService() = default;
+
 HttpResponse ModelAdminService::Handle(const HttpRequest& req) {
   if (req.method == "GET" &&
       (req.path == "/" || req.path == "/admin" || req.path == "/admin/" ||
@@ -945,7 +963,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
 #ifdef MBUFO_ENABLE_NPU
   if (npu_registry_ != nullptr) {
     for (const auto& info : npu_registry_->List()) {
-      if (!npu_holder_.IsLoaded(info.id))
+      if (!npu_holder_->host.IsLoaded(info.id))
         continue;
       std::string task = "chat";
       std::string cap = "NPU";
@@ -1637,8 +1655,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       item["sidecar"] = false;
       item["actionable"] = true;
 #ifdef MBUFO_ENABLE_NPU
-      const bool npu_loaded =
-          std::string(ed.backend) == "npu" && npu_holder_.IsLoaded(ed.id);
+      const bool npu_loaded = std::string(ed.backend) == "npu" &&
+                              npu_holder_->host.IsLoaded(ed.id);
 #else
       const bool npu_loaded = false;
 #endif
@@ -1930,7 +1948,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
         bool ok = false;
         {
           std::lock_guard serialize(load_mutex_);
-          ok = npu_holder_.Load(npu_id, npu_spec->artifact, quant, &npu_err);
+          ok = npu_holder_->host.Load(npu_id, npu_spec->artifact, quant,
+                                      &npu_err);
         }
         {
           std::lock_guard lock(loading_state_mutex_);
@@ -1943,7 +1962,7 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
                           npu_err.empty() ? "npu load failed" : npu_err,
                           "npu_load_failed");
         }
-        const auto warm_info = npu_holder_.GetWarmInfo(npu_id);
+        const auto warm_info = npu_holder_->host.GetWarmInfo(npu_id);
         const bool warmed = warm_info.warmed;
         const std::string warm_err = warm_info.error;
         npu_registry_->SetReady(npu_id, true);
@@ -2411,7 +2430,7 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
         npu_spec->kind == mbufo::core::npu::NpuArtifactKind::kNpuInProcess) {
 #ifdef MBUFO_ENABLE_NPU
       std::lock_guard serialize(load_mutex_);
-      if (!npu_holder_.IsLoaded(id)) {
+      if (!npu_holder_->host.IsLoaded(id)) {
         npu_registry_->SetReady(id, false);
         json::Value resp = json::Value::object();
         resp["id"] = id;
@@ -2420,7 +2439,7 @@ HttpResponse ModelAdminService::HandleEject(const HttpRequest& req) {
         return AdminOk(std::move(resp));
       }
       std::string npu_err;
-      if (!npu_holder_.Unload(id, &npu_err)) {
+      if (!npu_holder_->host.Unload(id, &npu_err)) {
         return AdminErr(502, "Bad Gateway",
                         npu_err.empty() ? "npu eject failed" : npu_err,
                         "npu_eject_failed");

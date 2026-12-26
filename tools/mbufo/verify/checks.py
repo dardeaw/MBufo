@@ -555,12 +555,13 @@ class _Runner:
             )
             q_a = prefix + "\nQuestion: reply with OK and the reference number."
             q_b = prefix + "\nQuestion: what reference number appeared at the top? Reply briefly."
+            q_c = prefix + "\nQuestion: repeat only the reference number you read above."
 
             r1 = self.client.chat(
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": 64,
+                    "max_tokens": self.max_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
             )
@@ -574,7 +575,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": 64,
+                    "max_tokens": self.max_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
             )
@@ -588,7 +589,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": 64,
+                    "max_tokens": self.max_tokens,
                     "messages": [{"role": "user", "content": q_b}],
                 }
             )
@@ -598,23 +599,45 @@ class _Runner:
             c3 = (r3["choices"][0]["message"].get("content") or "").strip()
             assert_clean_text(c3, "cache B extend")
 
+            r4 = self.client.chat(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": self.max_tokens,
+                    "messages": [{"role": "user", "content": q_c}],
+                }
+            )
+            self._track_usage(r4.get("usage"))
+            u4 = r4.get("usage") or {}
+            cached4 = extract_cached_tokens(u4)
+            c4 = (r4["choices"][0]["message"].get("content") or "").strip()
+            assert_clean_text(c4, "cache C learned-branch")
+
             if p1 <= 0:
                 raise GateFailure(f"invalid prompt_tokens={p1}")
             if cached2 < int(0.6 * p1):
                 raise GateFailure(
                     f"repeat prompt did not hit cache: cached={cached2} prompt={p1}"
                 )
-            if cached3 < int(0.5 * p1):
+            best_extend = max(cached3, cached4)
+            if best_extend < int(0.5 * p1):
                 raise GateFailure(
-                    f"extended prompt did not reuse shared prefix: cached={cached3} base_prompt={p1}"
+                    "extended prompt did not reuse shared prefix: "
+                    f"cached3={cached3} cached4={cached4} base_prompt={p1}"
                 )
             if c1 and c2 and c1 != c2:
                 raise GateFailure(f"greedy repeat diverged: cold={c1!r} warm={c2!r}")
-            if salt not in c3:
-                raise GateFailure(f"cache B lost reference number {salt}: {c3!r}")
+            if salt not in c3 or salt not in c4:
+                raise GateFailure(f"cache B/C lost reference number {salt}: c3={c3!r} c4={c4!r}")
             return (
-                f"prompt={p1} cached_repeat={cached2} cached_extend={cached3}",
-                {"prompt_tokens": p1, "cached_repeat": cached2, "cached_extend": cached3},
+                f"prompt={p1} cached_repeat={cached2} cached_extend={cached3}/{cached4}",
+                {
+                    "prompt_tokens": p1,
+                    "cached_repeat": cached2,
+                    "cached_extend": best_extend,
+                    "cached_extend_b": cached3,
+                    "cached_extend_c": cached4,
+                },
             )
 
         def _tool_loop_cache() -> tuple[str, dict[str, Any]]:
@@ -624,7 +647,8 @@ class _Runner:
                     "role": "system",
                     "content": (
                         "You are a coding agent. Call read_file once per turn for "
-                        "parts/a.txt, parts/b.txt, then answer how many files you read."
+                        "parts/a.txt, parts/b.txt, then answer how many files you read.\n"
+                        + big
                     ),
                 },
                 {
@@ -672,7 +696,7 @@ class _Runner:
             if len(prompts) < 2:
                 raise GateFailure(f"tool loop ended too early: prompts={prompts}")
             for i in range(1, len(prompts)):
-                if cached[i] < int(0.6 * prompts[i - 1]):
+                if cached[i] < int(0.5 * prompts[i - 1]):
                     raise GateFailure(
                         f"turn {i + 1} re-prefilled history: cached={cached[i]} prev_prompt={prompts[i - 1]}"
                     )

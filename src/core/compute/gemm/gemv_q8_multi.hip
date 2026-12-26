@@ -76,7 +76,9 @@ __global__ __launch_bounds__(kWavesPerBlock * 32) void Q8MultiKernel(Q8Segs segs
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const std::uint8_t* q8b = xq + static_cast<std::size_t>(c) * x_row_bytes + static_cast<std::size_t>(8u * kb + bq8_off + i) * 36u;
-        d8[c][i] = __half2float(*reinterpret_cast<const __half*>(q8b));
+        __half d8h{};
+        __builtin_memcpy(&d8h, q8b, sizeof(d8h));
+        d8[c][i] = __half2float(d8h);
         const int* q8 = reinterpret_cast<const int*>(q8b + 4) + wq;
         u[c][2 * i + 0] = q8[0];
         u[c][2 * i + 1] = q8[4];
