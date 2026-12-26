@@ -66,14 +66,14 @@ Server-side `completion_tokens_per_second`, DFly2-B6 on via
 
 Server: `--sessions 8 -c 8192`, kv f16, DFly2-B6 (`--speculative dspark`). The
 tool's default prompt (repeat code, then write an article), 256 output tokens,
-temp 0, 1 warm-up (measured prior to enabling C1 `DecodeSpeculativeImpl()`):
+temp 0, 1 warm-up (`DecodeSpeculativeImpl()` enabled for C1 and batched C2-C8):
 
 | Concurrency | Requests | Output tok/s (aggregate) | Aggregate tok/s (incl. prompt) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 3 | 18.50 | 33.31 | 19.34 | 51.70 / 52.04 ms | 13.81 / 13.89 s | 356.29 | 0 / 0 |
-| 2 | 6 | 30.65 | 55.19 | 20.36 | 49.03 / 64.04 ms | 13.82 / 17.80 s | 355.97 | 870 / 2100 (41.4%) |
-| 4 | 12 | 42.19 | 75.98 | 12.44 | 82.47 / 91.80 ms | 23.04 / 24.95 s | 353.17 | 1794 / 3830 (46.8%) |
-| 8 | 24 | 56.88 | 102.43 | 8.50 | 121.87 / 132.12 ms | 34.94 / 36.04 s | 356.26 | 2557 / 3864 (66.2%) |
+| 1 | 3 | 25.53 | 45.58 | 24.48 | 40.51 / 40.56 ms | 10.98 / 10.99 s | 379.26 | 489 / 1368 (35.7%) |
+| 2 | 6 | 32.33 | 57.72 | 19.18 | 52.33 / 64.12 ms | 14.56 / 17.56 s | 371.29 | 987 / 2711 (36.4%) |
+| 4 | 12 | 43.82 | 78.23 | 12.62 | 81.06 / 90.12 ms | 22.56 / 24.50 s | 371.59 | 1797 / 3991 (45.0%) |
+| 8 | 24 | 59.69 | 106.55 | 9.05 | 119.12 / 128.36 ms | 33.16 / 34.31 s | 373.44 | 2625 / 3748 (70.0%) |
 
 ## Direct DFly2-B6 speculative parity & depth sweep (standalone harness)
 
