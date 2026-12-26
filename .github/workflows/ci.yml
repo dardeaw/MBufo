@@ -23,9 +23,10 @@ jobs:
 
       - name: Validate repository guards and functional reporting (CPU only)
         run: |
+          python3 tools/ci/check-docs.py --root .
           python3 tools/ci/check-kv-codec.py --repo .
-          python3 tools/ci/contract_audit.py --repo . --check
-          python3 -m unittest -v tests/tools/check_kv_codec_test.py tests/tools/contract_audit_test.py tests/tools/verify_live_gate_test.py
+          python3 tools/ci/contract_audit.py --repo . --format summary --check
+          python3 -m unittest -v tests/tools/check_docs_test.py tests/tools/check_dependencies_test.py tests/tools/check_kv_codec_test.py tests/tools/contract_audit_test.py tests/tools/verify_live_gate_test.py
           python3 -m unittest discover -s tests/functional -p test_impact.py
           python3 -m unittest discover -s tests/functional -p test_report.py
 

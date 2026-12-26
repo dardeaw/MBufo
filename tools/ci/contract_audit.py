@@ -142,6 +142,27 @@ ELSE_RE = re.compile(r"^\s*#\s*(?:else|elif)\b")
 DECL_END_RE = re.compile(r";\s*(?://.*)?$")
 FUNC_LOOKALIKE_RE = re.compile(r"\)\s*(?:const|noexcept|override|final|\s)*(?:=\s*(?:0|default|delete)\s*)?;")
 
+MAX_KV_CODEC_GRANDFATHERED = 55
+MAX_BEHAVIORAL_ENV_VARS = 167
+MAX_B19_LEGACY_STAGING_HITS = 25
+
+_CPP_COMMENT_OR_STR_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',
+    re.DOTALL,
+)
+_EMPTY_NO_REASON_RE = re.compile(r'ContinuationFeature::No\s*\(\s*""\s*\)')
+_EMPTY_KV_REASON_RE = re.compile(
+    r'\b(?:private_reason|split_k_reason|fallback_reason|baseline_gap_reason)\s*=\s*""'
+)
+_RUNNER_BIDIR_CAPS = (
+    ("MixedBatchOps", ("mixed_prefill_decode",)),
+    ("BatchedDecodeOps", ("batched_multi_token_decode",)),
+    (
+        "CooperativePrefillOps",
+        ("layered_prefill", "prefill_poll", "prefill_rollback", "prefill_marks"),
+    ),
+)
+
 
 def load_kv_codec_module(repo: Path):
     spec = importlib.util.spec_from_file_location(
@@ -631,6 +652,110 @@ def scan_a3_execution(repo: Path) -> dict:
     }
 
 
+def _strip_cpp_comments(text: str) -> str:
+    return _CPP_COMMENT_OR_STR_RE.sub(
+        lambda m: m.group(0) if m.group(0).startswith('"') else " ",
+        text,
+    )
+
+
+def _cap_assignments(code: str, field: str) -> list[str]:
+    pat = re.compile(
+        rf"(?:^|[\s{{.,]){re.escape(field)}\s*=\s*([^,;\n}}]+)"
+    )
+    return [m.group(1).strip() for m in pat.finditer(code)]
+
+
+def scan_runner_oop_contracts(repo: Path) -> dict:
+    """Verify runner OOP overrides, Descriptor() <-> *Ops() parity, and reason strings."""
+    runners_dir = repo / "src/cli/serve/runners"
+    runner_files = (
+        sorted(runners_dir.glob("*_runner.cpp")) if runners_dir.is_dir() else []
+    )
+    registered_runners = {spec["runner"] for spec in LLM_ENGINES}
+    unregistered = []
+    violations = []
+    empty_reason_hits = []
+    runners_checked = []
+
+    for p in runner_files:
+        rel = str(p.relative_to(repo)).replace("\\", "/")
+        if rel not in registered_runners:
+            unregistered.append(rel)
+        code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"))
+        runners_checked.append(rel)
+
+        if "HipTextModelRunner" not in code:
+            violations.append(f"{rel}: does not subclass HipTextModelRunner")
+        for method in ("ContractDeclarations()", "AttentionDeclaration()", "reasoning_capability()"):
+            if method not in code:
+                violations.append(f"{rel}: missing {method} override")
+
+        ops_present = {
+            op: f"{op}()" in code
+            for op in (
+                "MixedBatchOps",
+                "BatchedDecodeOps",
+                "JointPrefillOps",
+                "CooperativePrefillOps",
+            )
+        }
+        for op_fn, fields in _RUNNER_BIDIR_CAPS:
+            vals = [v for f in fields for v in _cap_assignments(code, f)]
+            enabled_or_dynamic = any(v != "false" for v in vals)
+            if enabled_or_dynamic and not ops_present[op_fn]:
+                violations.append(
+                    f"{rel}: capability {fields} enabled without {op_fn}() override"
+                )
+            if ops_present[op_fn] and not enabled_or_dynamic:
+                violations.append(
+                    f"{rel}: overrides {op_fn}() without non-false capability flag in Descriptor()"
+                )
+        shared_vals = _cap_assignments(code, "shared_prefill_chunks")
+        if any(v != "false" for v in shared_vals) and not ops_present["JointPrefillOps"]:
+            violations.append(
+                f"{rel}: sets shared_prefill_chunks without JointPrefillOps() override"
+            )
+
+        if _EMPTY_NO_REASON_RE.search(code):
+            empty_reason_hits.append(f"{rel}: empty ContinuationFeature::No(\"\")")
+        if _EMPTY_KV_REASON_RE.search(code):
+            empty_reason_hits.append(f"{rel}: empty KV/MoE reason string")
+
+    adapters_dir = repo / "src/models"
+    cpu_clean_adapters = []
+    hip_coupled_adapters = []
+    if adapters_dir.is_dir():
+        for ext in ("engine_adapter.hpp", "engine_adapter.cpp"):
+            for p in sorted(adapters_dir.glob(f"*/{ext}")):
+                rel = str(p.relative_to(repo)).replace("\\", "/")
+                code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"))
+                if _EMPTY_NO_REASON_RE.search(code):
+                    empty_reason_hits.append(f"{rel}: empty ContinuationFeature::No(\"\")")
+                if _EMPTY_KV_REASON_RE.search(code):
+                    empty_reason_hits.append(f"{rel}: empty KV/MoE reason string")
+                if ext == "engine_adapter.hpp":
+                    arch = p.parent.name
+                    if (
+                        f"src/models/{arch}/engine.hpp" in code
+                        or "src/models/qwen/hip/" in code
+                        or "<hip/" in code
+                    ):
+                        hip_coupled_adapters.append(rel)
+                    else:
+                        cpu_clean_adapters.append(rel)
+
+    return {
+        "runner_count": len(runners_checked),
+        "runners_checked": runners_checked,
+        "unregistered_runner_files": unregistered,
+        "violations": violations,
+        "empty_reason_hits": empty_reason_hits,
+        "adapter_cpu_clean": cpu_clean_adapters,
+        "adapter_hip_coupled": hip_coupled_adapters,
+    }
+
+
 def generate_audit(repo: Path) -> dict:
     kv = scan_kv_codec(repo)
     hdr_ifdefs = scan_header_ifdef_members(repo)
@@ -641,6 +766,7 @@ def generate_audit(repo: Path) -> dict:
     matrix = build_engine_matrix(repo, set(kv["grandfathered_files"]))
     a2_attn = scan_a2_attention_golden(repo)
     a3_exec = scan_a3_execution(repo)
+    runner_oop = scan_runner_oop_contracts(repo)
     return {
         "schema_version": 2,
         "phase": "A3",
@@ -650,6 +776,7 @@ def generate_audit(repo: Path) -> dict:
         },
         "a2_attention": a2_attn,
         "a3_execution": a3_exec,
+        "runner_oop_audit": runner_oop,
         "p0_tables": {
             "exceptions_and_refused": p0_exc,
             "env_vars": p0_env,
@@ -666,6 +793,31 @@ def check_invariants(report: dict) -> list[str]:
     kv = report["guards"]["kv_codec"]
     if kv["violation_count"] > 0:
         errors.append(f"check-kv-codec reported {kv['violation_count']} violation(s)")
+    if kv.get("grandfathered_hit_count", 0) > MAX_KV_CODEC_GRANDFATHERED:
+        errors.append(
+            f"kv_codec grandfathered hits grew above {MAX_KV_CODEC_GRANDFATHERED}: "
+            f"got {kv['grandfathered_hit_count']}"
+        )
+    beh_envs = report.get("p0_tables", {}).get("env_vars", {}).get("behavioral_count", 0)
+    if beh_envs > MAX_BEHAVIORAL_ENV_VARS:
+        errors.append(
+            f"behavioral MBUFO_* getenv count grew above {MAX_BEHAVIORAL_ENV_VARS}: got {beh_envs}"
+        )
+    legacy_staging = (
+        report.get("baseline_crosschecks", {})
+        .get("b19_pinned_staging", {})
+        .get("remaining_legacy_hits", [])
+    )
+    if len(legacy_staging) > MAX_B19_LEGACY_STAGING_HITS:
+        errors.append(
+            f"B19 legacy pinned staging hits grew above {MAX_B19_LEGACY_STAGING_HITS}: "
+            f"got {len(legacy_staging)}"
+        )
+    oop = report.get("runner_oop_audit", {})
+    for unreg in oop.get("unregistered_runner_files", []):
+        errors.append(f"runner file not listed in LLM_ENGINES matrix: {unreg}")
+    errors.extend(oop.get("violations", []))
+    errors.extend(oop.get("empty_reason_hits", []))
     hdrs = report["guards"]["header_ifdef_members"]
     if hdrs:
         for h in hdrs:
@@ -748,6 +900,7 @@ def format_summary(report: dict) -> str:
     rb = report["baseline_crosschecks"]["reasoning_budget_tags"]
     a2 = report.get("a2_attention", {})
     a3 = report.get("a3_execution", {})
+    oop = report.get("runner_oop_audit", {})
     cov = a3.get("runner_ops_coverage", {})
     decl_ok = sum(1 for r in report["llm_matrix"] if r["runner_contract_declarations"])
     attn_ok = sum(1 for r in report["llm_matrix"] if r["runner_attention_declaration"])
@@ -755,8 +908,9 @@ def format_summary(report: dict) -> str:
     sk_ok = sum(1 for r in report["llm_matrix"] if r["split_k_origin"])
     lines = [
         f"=== MBufo Contract Audit (Phase {report['phase']}) ===",
-        f"B3  kv_codec: {kv['violation_count']} violations, {kv['grandfathered_hit_count']} grandfathered hits",
+        f"B3  kv_codec: {kv['violation_count']} violations, {kv['grandfathered_hit_count']} grandfathered hits (cap {MAX_KV_CODEC_GRANDFATHERED})",
         f"B18 header #ifdef data members: {len(hdrs)}",
+        f"OOP runners={oop.get('runner_count', 0)}, unregistered={len(oop.get('unregistered_runner_files', []))}, violations={len(oop.get('violations', []))}, empty_reasons={len(oop.get('empty_reason_hits', []))}, adapters_hip_coupled={len(oop.get('adapter_hip_coupled', []))}",
         f"A1  LLM runner ContractDeclarations: {decl_ok}/{len(report['llm_matrix'])}; ValidateRunnerContracts sites: {len(b1['validate_runner_contracts_calls'])}; PublishLoadedTextRunner calls: {len(b1['publish_loaded_text_runner_calls'])}",
         f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/13 (baseline_ok={a2.get('baseline_ok', 0)}, warn_gap={a2.get('warn_only_gaps', 0)}); llm_kv_loaders={a2.get('llm_loader_count', 0)} (uncovered={len(a2.get('uncovered_llm_loaders', []))}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
         f"A3  B-interfaces: {len(a3.get('b_interfaces', []))}/5; ProbeRunner={a3.get('probe_runner_defined', False)}; ops(mixed={cov.get('MixedBatchOps', 0)},joint={cov.get('JointPrefillOps', 0)},decode={cov.get('BatchedDecodeOps', 0)},adv={cov.get('BatchedAdvanceOps', 0)},coop={cov.get('CooperativePrefillOps', 0)})",

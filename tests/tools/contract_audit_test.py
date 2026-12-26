@@ -54,6 +54,19 @@ class ContractAuditTest(unittest.TestCase):
         self.assertEqual(
             report["p0_tables"]["exceptions_and_refused"]["refused_out_param_total"], 0
         )
+        oop = report["runner_oop_audit"]
+        self.assertEqual(oop["runner_count"], 12)
+        self.assertEqual(oop["unregistered_runner_files"], [])
+        self.assertEqual(oop["violations"], [])
+        self.assertEqual(oop["empty_reason_hits"], [])
+        self.assertLessEqual(
+            report["guards"]["kv_codec"]["grandfathered_hit_count"],
+            AUDIT.MAX_KV_CODEC_GRANDFATHERED,
+        )
+        self.assertLessEqual(
+            report["p0_tables"]["env_vars"]["behavioral_count"],
+            AUDIT.MAX_BEHAVIORAL_ENV_VARS,
+        )
 
     def test_header_ifdef_member_detector_catches_violation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,6 +85,45 @@ class ContractAuditTest(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["file"], "src/cli/serve/bad.hpp")
             self.assertEqual(hits[0]["line"], 3)
+
+    def test_runner_oop_scanner_catches_drift_and_empty_reasons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "src/cli/serve/runners/llama_runner.cpp"
+            runner.parent.mkdir(parents=True, exist_ok=True)
+            runner.write_text(
+                "class FakeRunner : public HipTextModelRunner {\n"
+                "  const MixedBatchCapable* MixedBatchOps() const override { return nullptr; }\n"
+                "  TextRunnerDescriptor Descriptor() const override {\n"
+                "    return {.capabilities = {.mixed_prefill_decode = false, .shared_prefill_chunks = true}};\n"
+                "  }\n"
+                "  std::optional<RunnerContractDeclarations> ContractDeclarations() const override { return {}; }\n"
+                "  std::optional<AttentionDeclaration> AttentionDeclaration() const override { return {}; }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            adapter = root / "src/models/llama/engine_adapter.cpp"
+            adapter.parent.mkdir(parents=True, exist_ok=True)
+            adapter.write_text(
+                'auto f = ContinuationFeature::No("");\n'
+                'kv.fallback_reason = "";\n',
+                encoding="utf-8",
+            )
+            oop = AUDIT.scan_runner_oop_contracts(root)
+            self.assertEqual(oop["runner_count"], 1)
+            joined = "\n".join(oop["violations"])
+            self.assertIn("reasoning_capability()", joined)
+            self.assertIn("MixedBatchOps()", joined)
+            self.assertIn("JointPrefillOps()", joined)
+            self.assertEqual(len(oop["empty_reason_hits"]), 2)
+
+    def test_regression_caps_fail_check_invariants(self):
+        report = AUDIT.generate_audit(ROOT)
+        report["p0_tables"]["env_vars"]["behavioral_count"] = AUDIT.MAX_BEHAVIORAL_ENV_VARS + 1
+        report["guards"]["kv_codec"]["grandfathered_hit_count"] = AUDIT.MAX_KV_CODEC_GRANDFATHERED + 1
+        errors = AUDIT.check_invariants(report)
+        self.assertTrue(any("behavioral MBUFO_* getenv" in e for e in errors), errors)
+        self.assertTrue(any("kv_codec grandfathered" in e for e in errors), errors)
 
 
 if __name__ == "__main__":
