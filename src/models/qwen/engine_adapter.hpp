@@ -283,6 +283,8 @@ class QwenMoeEngineModel final : public core::engine::EngineModel, public core::
 /// moe_layers == 0.
 [[nodiscard]] core::engine::MoeGeometry DescribeQwenMoeGeometry(const hip::QwenGpuModel& model);
 [[nodiscard]] core::engine::MoeKernelInfo DescribeQwenMoeKernels();
+[[nodiscard]] core::engine::AttentionGeometry DescribeQwenAttentionGeometry(const hip::QwenGpuModel& model);
+[[nodiscard]] core::engine::AttentionKernelInfo DescribeQwenAttentionKernels();
 
 }  // namespace mbufo::models::qwen
 

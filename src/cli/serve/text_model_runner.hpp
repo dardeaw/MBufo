@@ -22,7 +22,10 @@
 #include "src/cache/adapter.hpp"
 #include "src/cache/ledger.hpp"
 #include "src/cli/serve/continuation_cache.hpp"
+#include "src/core/engine/attention_contract.hpp"
+#include "src/core/engine/continuation_contract.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
@@ -37,6 +40,31 @@ namespace mbufo::server {
 struct ComponentCacheResources;
 
 using TextRunnerToken = ContinuationToken;
+
+/// Pure-data contract bundle reported by production text runners and enforced
+/// at load time before a runner is admitted to serving.
+struct RunnerContractDeclarations {
+  std::string engine_name;
+  bool moe{false};
+  bool attention{true};
+  std::optional<core::engine::AttentionGeometry> attention_geometry;
+  std::optional<core::engine::AttentionKernelInfo> attention_kernels;
+  std::optional<core::engine::MoeGeometry> moe_geometry;
+  std::optional<core::engine::MoeKernelInfo> moe_kernels;
+  core::engine::ContinuationDeclaration continuation;
+};
+
+struct RunnerValidationReport {
+  std::vector<std::string> problems;
+  [[nodiscard]] bool ok() const noexcept { return problems.empty(); }
+};
+
+class TextModelRunner;
+
+/// Validates a runner's pure-data Attention, MoE, Continuation, and
+/// Descriptor consistency declarations (structural, CPU-runnable).
+[[nodiscard]] RunnerValidationReport ValidateRunnerContracts(
+    const TextModelRunner& runner);
 
 /// Immutable model-owned input which travels with one scheduled request.
 /// Cache identity supplements token IDs for inputs such as image embeddings.
@@ -509,6 +537,13 @@ public:
   /// model can never silently fall through the agent interlock.
   [[nodiscard]] virtual mbufo::ReasoningCapability reasoning_capability()
       const = 0;
+  /// Pure-data Attention, MoE, and Continuation declarations checked by the
+  /// unified serve load gate. HipTextModelRunner makes this pure virtual so
+  /// no production GPU LLM runner can compile without answering.
+  [[nodiscard]] virtual std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const {
+    return std::nullopt;
+  }
   /// Free every device allocation owned through this runner (weights, KV,
   /// scratch). The default implementation forwards to OwnedModel() so each
   /// family only supplies its model pointer; families that must drop a

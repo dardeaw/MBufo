@@ -71,6 +71,7 @@
 #include "src/models/gptoss/engine.hpp"
 #include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/inkling/engine_adapter.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
@@ -655,6 +656,28 @@ public:
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"<|content_thinking|>", "<|end_message|>", {}};
+  }
+
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    const auto moe_geom = models::inkling::DescribeMoeGeometry(*model_);
+    const bool is_moe = moe_geom.moe_layers > 0;
+    RunnerContractDeclarations d;
+    d.engine_name = "inkling";
+    d.moe = is_moe;
+    d.attention = true;
+    d.attention_geometry =
+        models::inkling::DescribeAttentionGeometry(*model_);
+    d.attention_kernels = models::inkling::DescribeAttentionKernels();
+    if (is_moe) {
+      d.moe_geometry = moe_geom;
+      d.moe_kernels = models::inkling::DescribeMoeKernels();
+    }
+    d.continuation = {
+        ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+        ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
+    return d;
   }
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {

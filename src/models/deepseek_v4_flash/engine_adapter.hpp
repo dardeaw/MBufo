@@ -104,9 +104,10 @@ class DeepSeekEngineModel final : public core::engine::EngineModel, public core:
   core::engine::AttentionGeometry attention_geometry_;
 };
 
-/// The MoE contract declaration of a DeepSeek GGUF (also what mbufo serve checks when it loads one).
+/// The MoE and Attention contract declarations of a DeepSeek GGUF (also what mbufo serve checks when it loads one).
 [[nodiscard]] core::engine::MoeGeometry DescribeMoeGeometry(const core::GgufReader& reader);
 [[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const core::GgufReader& reader);
+[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
 [[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
 
 }  // namespace mbufo::models::deepseek_v4_flash

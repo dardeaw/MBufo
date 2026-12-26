@@ -87,8 +87,8 @@ std::string InklingEngineModel::ModelName() const {
   return model_->ModelName();
 }
 
-core::engine::AttentionGeometry InklingEngineModel::AttentionGeometryInfo() const {
-  const auto& cfg = model_->weights().config;
+core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model) {
+  const auto& cfg = model.weights().config;
   core::engine::AttentionGeometry g;
   for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
     core::engine::AttentionGroup a;
@@ -104,27 +104,34 @@ core::engine::AttentionGeometry InklingEngineModel::AttentionGeometryInfo() cons
   return g;
 }
 
+core::engine::AttentionGeometry InklingEngineModel::AttentionGeometryInfo() const {
+  return DescribeAttentionGeometry(*model_);
+}
+
 core::engine::ContinuationDeclaration InklingEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
   return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::Yes(), ContinuationFeature::No("no cache::Adapter")};
 }
 
-core::engine::AttentionKernelInfo InklingEngineModel::AttentionKernelsInfo() const {
+core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   core::engine::AttentionKernelInfo k;
   k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate,
-              "inkling: static/dynamic sconv + per-token sink + qk/rel clip + "
-              "rel-bias gather decode (core split-K refused: qpg 3, per-token "
-              "sinks)",
-              "", "", false};
+              "inkling: static/dynamic sconv + per-token sink + qk/rel clip + rel-bias gather decode",
+              "qpg=3, per-token sinks, qk/rel clip, and rel-bias gather are not in core split-K kernels",
+              "", false};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate,
-               "inkling: fused causal prefill with SWA window + per-token "
-               "sink + rel-bias gather",
-               "", "", false};
+               "inkling: fused causal prefill with SWA window + per-token sink + rel-bias gather",
+               "per-token sinks and rel-bias gather are not in core WMMA prefill kernels",
+               "", false};
   return k;
 }
 
-core::engine::MoeGeometry InklingEngineModel::MoeGeometryInfo() const {
-  const auto& w = model_->weights();
+core::engine::AttentionKernelInfo InklingEngineModel::AttentionKernelsInfo() const {
+  return DescribeAttentionKernels();
+}
+
+core::engine::MoeGeometry DescribeMoeGeometry(const Model& model) {
+  const auto& w = model.weights();
   const auto& cfg = w.config;
   core::engine::MoeGeometry g;
   g.experts = cfg.expert_count;
@@ -140,7 +147,11 @@ core::engine::MoeGeometry InklingEngineModel::MoeGeometryInfo() const {
   return g;
 }
 
-core::engine::MoeKernelInfo InklingEngineModel::MoeKernelsInfo() const {
+core::engine::MoeGeometry InklingEngineModel::MoeGeometryInfo() const {
+  return DescribeMoeGeometry(*model_);
+}
+
+core::engine::MoeKernelInfo DescribeMoeKernels() {
   core::engine::MoeKernelInfo k;
   k.origin = core::engine::MoeKernelOrigin::kCoreRowDot;
   k.gate_up_kernel = "core QuantGemmPrefill/UnquantizedF16Gemm per-expert "
@@ -149,6 +160,10 @@ core::engine::MoeKernelInfo InklingEngineModel::MoeKernelsInfo() const {
                   "MoeEpilogue-style weighted scatter";
   k.masks_inactive_slots = false;
   return k;
+}
+
+core::engine::MoeKernelInfo InklingEngineModel::MoeKernelsInfo() const {
+  return DescribeMoeKernels();
 }
 
 namespace {

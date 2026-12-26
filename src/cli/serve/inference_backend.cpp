@@ -78,7 +78,6 @@
 #include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/core/engine/moe_contract.hpp"
 #include "src/models/bge_m3/engine.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/bge_reranker/engine.hpp"
@@ -214,6 +213,86 @@ struct InferenceBackend::Impl {
   std::shared_ptr<RerankRunner> reranker;
   const void* reranker_key{nullptr};
   std::string device_target{"gpu"};
+
+  bool PublishLoadedTextRunner(
+      std::shared_ptr<State> new_state,
+      std::shared_ptr<TextModelRunner> runner,
+      std::size_t session_count,
+      TextPrefillPolicy prefill_policy,
+      TextSchedulerPolicy scheduler_policy,
+      std::optional<TextRunnerDiskCacheOptions> runner_disk_cache,
+      const TextRunnerRamCacheOptions& ram_cache_config,
+      std::string* error) {
+    if (runner == nullptr) {
+      SetError(error, "Text model runner must not be null");
+      return false;
+    }
+    const auto decl = runner->ContractDeclarations();
+    if (!decl.has_value()) {
+      SetError(error, "Runner '" + runner->Descriptor().model_id +
+                          "' returned no ContractDeclarations()");
+      return false;
+    }
+    const auto report = ValidateRunnerContracts(*runner);
+    if (!report.ok()) {
+      SetError(error, report.problems.front());
+      return false;
+    }
+    if (decl->moe && decl->moe_geometry.has_value() &&
+        decl->moe_geometry->moe_layers != 0 &&
+        decl->moe_kernels.has_value()) {
+      std::cerr << "[moe-contract] " << decl->engine_name << ": "
+                << decl->moe_geometry->moe_layers << " MoE layers, "
+                << decl->moe_geometry->experts << " experts top-"
+                << decl->moe_geometry->top_k << ", kernels "
+                << core::engine::MoeKernelOriginName(decl->moe_kernels->origin)
+                << ", routed bytes/token "
+                << static_cast<double>(
+                       core::engine::ExpectedRoutedBytesPerToken(
+                           *decl->moe_geometry)) /
+                       1e9
+                << " GB\n";
+    }
+    new_state->model_id = runner->Descriptor().model_id;
+    if (new_state->max_context == 0) {
+      new_state->max_context = runner->Descriptor().max_context;
+    }
+    auto runner_pool = std::make_shared<TextRunnerPool>(
+        std::move(runner), session_count, std::move(runner_disk_cache),
+        ram_cache_config);
+    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
+        std::move(runner_pool), prefill_policy, scheduler_policy);
+    const std::lock_guard<std::mutex> lock(state_mutex);
+    state = std::move(new_state);
+    return true;
+  }
+
+  struct ArchLoadContext;
+  struct ArchSpec {
+    std::string_view architecture;
+    bool supports_npu;
+    bool supports_yarn;
+    bool (*load)(ArchLoadContext& ctx);
+  };
+  static bool LoadDeepSeek4Arch(ArchLoadContext& ctx);
+  static bool LoadDeepSeek41Arch(ArchLoadContext& ctx);
+  static bool LoadQwen4ExpArch(ArchLoadContext& ctx);
+  static bool LoadGemma4Arch(ArchLoadContext& ctx);
+#ifdef MBUFO_ENABLE_NPU
+  static bool LoadQwen3NpuArch(ArchLoadContext& ctx);
+#endif
+  static bool LoadEmbeddingGemma2Arch(ArchLoadContext& ctx);
+  static bool LoadBertArch(ArchLoadContext& ctx);
+  static bool LoadNemoChonkArch(ArchLoadContext& ctx);
+  static bool LoadGlimmerArch(ArchLoadContext& ctx);
+  static bool LoadLagunaArch(ArchLoadContext& ctx);
+  static bool LoadInkling2Arch(ArchLoadContext& ctx);
+  static bool LoadLlamaArch(ArchLoadContext& ctx);
+  static bool LoadLfm3Arch(ArchLoadContext& ctx);
+  static bool LoadGptOssArch(ArchLoadContext& ctx);
+  static bool LoadQwenArch(ArchLoadContext& ctx);
+  static bool LoadQwen3Arch(ArchLoadContext& ctx);
+  static const ArchSpec* FindArchSpec(std::string_view architecture) noexcept;
 #endif
 };
 
@@ -317,22 +396,1014 @@ InferenceBackend::~InferenceBackend() {
 #endif
 }
 
-// MoE engines must declare their geometry, expert formats and decode-kernel origin (core/engine/moe_contract.hpp). The registry enforces it
-// for models it creates; serve loads engines directly, so the same check runs here on the loaded model, and the declaration is logged.
-bool EnforceMoeContract(const char* engine, const core::engine::MoeGeometry& geometry,
-                        const core::engine::MoeKernelInfo& kernels, std::string* error) {
-  const auto report = core::engine::ValidateMoeContract(geometry, kernels);
-  if (!report.ok()) {
-    SetError(error, std::string(engine) + " violates the MoE contract: " + report.problems.front());
+#if defined(ENGINE_ENABLE_HIP)
+
+struct InferenceBackend::Impl::ArchLoadContext {
+  InferenceBackend& backend;
+  InferenceBackend::Impl& impl;
+  const std::string& model_path;
+  const std::shared_ptr<const core::GgufReader>& reader;
+  std::string_view architecture;
+  const std::string& target_dev;
+  const std::string& npu_quant;
+  std::uint32_t max_context;
+  std::size_t session_count;
+  TextPrefillPolicy prefill_policy;
+  TextSchedulerPolicy scheduler_policy;
+  const TextSpeculativeConfig& speculative_config;
+  TextDiskCacheConfig resolved_disk_cache_config;
+  const std::string& vision_model_path;
+  TextRunnerRamCacheOptions ram_cache_config;
+  const std::string& kv_cache_quant;
+  bool enable_yarn;
+  bool kv_cache_quant_supplied;
+  const std::shared_ptr<const std::atomic<bool>>& load_cancel;
+  std::string* error;
+  std::uint32_t native_context{0};
+  std::string load_error;
+
+  [[nodiscard]] bool Cancelled() const noexcept {
+    return load_cancel != nullptr &&
+           load_cancel->load(std::memory_order_relaxed);
+  }
+};
+
+bool InferenceBackend::Impl::LoadDeepSeek4Arch(ArchLoadContext& ctx) {
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "DeepSeek does not support --mmproj");
     return false;
   }
-  if (geometry.moe_layers != 0) {
-    std::cerr << "[moe-contract] " << engine << ": " << geometry.moe_layers << " MoE layers, " << geometry.experts << " experts top-"
-              << geometry.top_k << ", kernels " << core::engine::MoeKernelOriginName(kernels.origin) << ", routed bytes/token "
-              << static_cast<double>(core::engine::ExpectedRoutedBytesPerToken(geometry)) / 1e9 << " GB\n";
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDSpark) {
+    SetError(ctx.error,
+             "DeepSeek HTTP models support only DSpark speculative decoding");
+    return false;
+  }
+  if (ctx.speculative_config.backend == TextSpeculativeBackend::kDSpark &&
+      ctx.speculative_config.draft_model_path.empty()) {
+    SetError(ctx.error, "DeepSeek DSpark HTTP decoding requires --dspark-model");
+    return false;
+  }
+  if (!models::deepseek_v4_flash::ValidateGgufTemplate(*ctx.reader,
+                                                       &ctx.load_error)) {
+    SetError(ctx.error,
+             "Unsupported DeepSeek chat template: " + ctx.load_error);
+    return false;
+  }
+  auto model = models::deepseek_v4_flash::Model::Load(
+      ctx.model_path,
+      models::deepseek_v4_flash::ModelOptions{
+          .max_context = ctx.max_context,
+          .dspark_model_path =
+              ctx.speculative_config.backend == TextSpeculativeBackend::kDSpark
+                  ? ctx.speculative_config.draft_model_path
+                  : std::string{},
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create DeepSeek model: " + ctx.load_error);
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      ctx.resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+      !FingerprintArtifact(
+          "DeepSeek", *ctx.reader,
+          &ctx.resolved_disk_cache_config.model_artifact_fingerprint,
+          ctx.error)) {
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      ctx.speculative_config.backend == TextSpeculativeBackend::kDSpark &&
+      ctx.resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+      !FingerprintArtifactFile(
+          "DSpark", ctx.speculative_config.draft_model_path,
+          &ctx.resolved_disk_cache_config.draft_model_artifact_fingerprint,
+          ctx.error)) {
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config,
+      models::deepseek_v4_flash::DescribeAttentionGeometry(*ctx.reader),
+      models::deepseek_v4_flash::DescribeMoeGeometry(*ctx.reader));
+}
+
+bool InferenceBackend::Impl::LoadDeepSeek41Arch(ArchLoadContext& ctx) {
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "DeepSeek V4.1 does not support --mmproj yet");
+    return false;
+  }
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDSpark) {
+    SetError(ctx.error,
+             "DeepSeek V4.1 HTTP models support only DSpark speculative "
+             "decoding");
+    return false;
+  }
+  if (ctx.speculative_config.backend == TextSpeculativeBackend::kDSpark &&
+      ctx.speculative_config.draft_model_path.empty()) {
+    SetError(ctx.error,
+             "DeepSeek V4.1 DSpark HTTP decoding requires --dspark-model");
+    return false;
+  }
+  if (!models::deepseek41flash::ValidateGgufTemplate(*ctx.reader,
+                                                     &ctx.load_error)) {
+    SetError(ctx.error,
+             "Unsupported DeepSeek V4.1 chat template: " + ctx.load_error);
+    return false;
+  }
+  auto model = models::deepseek41flash::Model::Load(
+      ctx.model_path,
+      models::deepseek41flash::ModelOptions{
+          .max_context = ctx.max_context,
+          .dspark_model_path =
+              ctx.speculative_config.backend == TextSpeculativeBackend::kDSpark
+                  ? ctx.speculative_config.draft_model_path
+                  : std::string{},
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error,
+             "Failed to create DeepSeek V4.1 model: " + ctx.load_error);
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      ctx.resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+      !FingerprintArtifact(
+          "DeepSeek41", *ctx.reader,
+          &ctx.resolved_disk_cache_config.model_artifact_fingerprint,
+          ctx.error)) {
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      ctx.speculative_config.backend == TextSpeculativeBackend::kDSpark &&
+      ctx.resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+      !FingerprintArtifactFile(
+          "DSpark", ctx.speculative_config.draft_model_path,
+          &ctx.resolved_disk_cache_config.draft_model_artifact_fingerprint,
+          ctx.error)) {
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config,
+      DescribeDeepSeek41AttentionGeometry(*ctx.reader),
+      DescribeDeepSeek41MoeGeometry(*ctx.reader));
+}
+
+bool InferenceBackend::Impl::LoadQwen4ExpArch(ArchLoadContext& ctx) {
+  std::optional<models::qwen38_flash_next::RopeScaling> rope_scaling;
+  if (!models::qwen38_flash_next::ResolveRopeScaling(
+          ctx.max_context, ctx.native_context, ctx.enable_yarn, &rope_scaling,
+          ctx.error)) {
+    return false;
+  }
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kMtp &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDFlash) {
+    SetError(ctx.error,
+             "Qwen3.8-Flash-Next HTTP models support only MTP or DFlash2 "
+             "speculative decoding");
+    return false;
+  }
+  if ((ctx.speculative_config.backend == TextSpeculativeBackend::kMtp ||
+       ctx.speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
+      ctx.speculative_config.draft_model_path.empty()) {
+    SetError(ctx.error,
+             "Qwen3.8-Flash-Next speculative decoding requires a draft model");
+    return false;
+  }
+  if ((ctx.speculative_config.backend == TextSpeculativeBackend::kMtp ||
+       ctx.speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
+      (ctx.speculative_config.max_draft_tokens == 0 ||
+       ctx.speculative_config.min_draft_tokens != 1)) {
+    SetError(ctx.error,
+             "Flash-Next speculative decoding requires a positive draft "
+             "limit and --min-draft-tokens 1");
+    return false;
+  }
+  if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(*ctx.reader,
+                                                            &ctx.load_error)) {
+    SetError(ctx.error,
+             "Unsupported Qwen3.8-Flash-Next chat template: " + ctx.load_error);
+    return false;
+  }
+  auto model = models::qwen38_flash_next::Model::Load(
+      ctx.model_path,
+      models::qwen38_flash_next::ModelOptions{
+          .max_context = ctx.max_context,
+          .mtp_model_path =
+              ctx.speculative_config.backend == TextSpeculativeBackend::kMtp
+                  ? ctx.speculative_config.draft_model_path
+                  : std::string{},
+          .dflash_model_path =
+              ctx.speculative_config.backend == TextSpeculativeBackend::kDFlash
+                  ? ctx.speculative_config.draft_model_path
+                  : std::string{},
+          .max_draft_tokens = ctx.speculative_config.max_draft_tokens,
+          .vision_model_path = ctx.vision_model_path,
+          .decode_concurrency = static_cast<std::uint32_t>(
+              std::clamp<std::size_t>(ctx.session_count, 1, 8)),
+          .kv_cache_quant = ctx.kv_cache_quant,
+          .rope_scaling = rope_scaling,
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error,
+             "Failed to create Qwen3.8-Flash-Next model: " + ctx.load_error);
+    return false;
+  }
+  if (rope_scaling) {
+    Logger::Info(
+        "loader",
+        "event=yarn factor=" + std::to_string(rope_scaling->factor) +
+            " original_context=" + std::to_string(ctx.native_context) +
+            " context=" + std::to_string(ctx.max_context));
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      ctx.resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+      !FingerprintArtifact(
+          "Qwen3.8-Flash-Next", *ctx.reader,
+          &ctx.resolved_disk_cache_config.model_artifact_fingerprint,
+          ctx.error)) {
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      ctx.speculative_config.backend == TextSpeculativeBackend::kMtp &&
+      ctx.resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+      !FingerprintArtifactFile(
+          "Qwen3.8-Flash-Next MTP", ctx.speculative_config.draft_model_path,
+          &ctx.resolved_disk_cache_config.draft_model_artifact_fingerprint,
+          ctx.error)) {
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config);
+}
+
+bool InferenceBackend::Impl::LoadGemma4Arch(ArchLoadContext& ctx) {
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kMtp) {
+    SetError(ctx.error,
+             "Gemma4 HTTP models support only MTP speculative decoding "
+             "(--speculative mtp --mtp-model)");
+    return false;
+  }
+  if (ctx.speculative_config.backend == TextSpeculativeBackend::kMtp &&
+      ctx.speculative_config.draft_model_path.empty()) {
+    SetError(ctx.error, "Gemma4 MTP HTTP decoding requires --mtp-model");
+    return false;
+  }
+  if (ctx.speculative_config.backend == TextSpeculativeBackend::kMtp &&
+      (ctx.speculative_config.max_draft_tokens == 0 ||
+       ctx.speculative_config.max_draft_tokens > 16)) {
+    SetError(ctx.error,
+             "Gemma4 MTP requires a draft limit in [1, 16] (--draft-tokens)");
+    return false;
+  }
+  auto model = models::gemma4::Model::Load(
+      ctx.model_path,
+      models::gemma4::ModelOptions{
+          .max_context = ctx.max_context,
+          .decode_concurrency = static_cast<std::uint32_t>(
+              std::clamp<std::size_t>(ctx.session_count, 1, 8)),
+          .kv_cache_quant = ctx.kv_cache_quant,
+          .vision_model_path = ctx.vision_model_path,
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create Gemma4 model: " + ctx.load_error);
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "Gemma4 HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config);
+}
+
+#ifdef MBUFO_ENABLE_NPU
+bool InferenceBackend::Impl::LoadQwen3NpuArch(ArchLoadContext& ctx) {
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "Qwen3 NPU encoders do not support --mmproj");
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) ||
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(ctx.error,
+             "Qwen3 NPU encoders: no disk cache or speculative decoding");
+    return false;
+  }
+  if (!ctx.npu_quant.empty() && ctx.npu_quant != "q8") {
+    SetError(ctx.error,
+             "Qwen3 NPU encoders run Q8 (bfp16ebs8) only; got npu_quant='" +
+                 ctx.npu_quant + "'");
+    return false;
+  }
+  std::string ident(ctx.reader->GetMetadataString("general.name").value_or(""));
+  ident += ' ';
+  ident += ctx.reader->GetMetadataString("general.basename").value_or("");
+  for (auto& ch : ident) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  const auto pooling_type = ctx.reader->GetMetadataUint32("qwen3.pooling_type");
+  const bool qwen_is_rerank =
+      (pooling_type.has_value() && pooling_type.value() == 4) ||
+      (!pooling_type.has_value() && ident.find("rerank") != std::string::npos);
+  const bool qwen_is_embed = pooling_type.has_value() && !qwen_is_rerank;
+  if (!qwen_is_embed && !qwen_is_rerank) {
+    SetError(ctx.error,
+             "NPU qwen3 supports only Qwen3-Embedding (pooling_type declared) "
+             "and Qwen3-Reranker GGUFs");
+    return false;
+  }
+  using NpuEnc = mbufo::core::npu::NpuQwen3Encoder;
+  const auto qwen_role =
+      qwen_is_embed ? NpuEnc::Role::kEmbedding : NpuEnc::Role::kReranker;
+  const std::string qwen_id =
+      qwen_is_embed ? "qwen3-embedding" : "qwen3-reranker";
+  std::unique_ptr<NpuEnc> enc;
+  auto qwen_slot = std::make_shared<NpuEnc*>(nullptr);
+  std::string npu_err;
+  const bool q_ok = LoadNpuServable(
+      qwen_id,
+      [&](std::string* e) {
+        enc = NpuEnc::Load(ctx.model_path, qwen_role,
+                           mbufo::core::npu::graph::LinearBackend::kNpuQ8, e);
+        *qwen_slot = enc.get();
+        return enc != nullptr;
+      },
+      [&](std::string* e) {
+        if (qwen_is_embed) {
+          NpuEnc::Ids ids;
+          std::vector<float> v;
+          return enc->EncodeText("npu warmup", &ids, e) &&
+                 enc->Forward(ids, &v, nullptr, e);
+        }
+        const std::vector<std::string> docs{"warmup document",
+                                            "another document"};
+        std::vector<float> scores;
+        return enc->Score("warmup query", docs, "", &scores, nullptr, nullptr,
+                          e);
+      },
+      [qwen_slot]() {
+        if (*qwen_slot != nullptr) (*qwen_slot)->Release();
+      },
+      &npu_err);
+  if (!q_ok) {
+    SetError(ctx.error, "Qwen3 NPU load failed: " + npu_err);
+    return false;
+  }
+  Logger::Info("loader", "event=npu_loaded model=" + qwen_id +
+                             " runtime=NpuOpGraph quant=q8");
+  const std::uint32_t qwen_cap = static_cast<std::uint32_t>(enc->MaxTokens());
+  std::uint32_t effective_context = ctx.max_context;
+  if (effective_context == 0 || effective_context > qwen_cap) {
+    effective_context = qwen_cap;
+  }
+  {
+    auto new_state = std::make_shared<InferenceBackend::Impl::State>();
+    new_state->model_id = qwen_id;
+    new_state->max_context = effective_context;
+    new_state->model_path = ctx.model_path;
+    const std::lock_guard<std::mutex> lock(ctx.impl.state_mutex);
+    ctx.impl.state = std::move(new_state);
+  }
+  {
+    const std::lock_guard<std::mutex> lock(ctx.impl.encoder_mutex);
+    ctx.impl.embedder.reset();
+    ctx.impl.reranker.reset();
+    ctx.impl.embedder_key = nullptr;
+    ctx.impl.reranker_key = nullptr;
+    if (qwen_is_embed) {
+      ctx.impl.embedder = MakeNpuQwenEmbeddingRunner(std::move(enc));
+    } else {
+      ctx.impl.reranker = MakeNpuQwenRerankRunner(std::move(enc));
+    }
   }
   return true;
 }
+#endif
+
+bool InferenceBackend::Impl::LoadEmbeddingGemma2Arch(ArchLoadContext& ctx) {
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "EmbeddingGemma 2 does not support --mmproj");
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) ||
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(ctx.error,
+             "EmbeddingGemma 2 is an embedding encoder: no disk cache or "
+             "speculative decoding");
+    return false;
+  }
+  std::string eg_error;
+  auto eg_model =
+      models::embeddinggemma2::EngineModel::Create(ctx.model_path, &eg_error);
+  if (eg_model == nullptr) {
+    SetError(ctx.error, "Failed to create EmbeddingGemma 2 model: " + eg_error);
+    return false;
+  }
+  if (ctx.target_dev == "npu") {
+#ifdef MBUFO_ENABLE_NPU
+    if (!ctx.npu_quant.empty()) {
+#if defined(_WIN32)
+      (void)_putenv_s("MBUFO_NPU_QUANT",
+                      ctx.npu_quant == "bf16" ? "" : ctx.npu_quant.c_str());
+#else
+      if (ctx.npu_quant == "bf16") {
+        ::unsetenv("MBUFO_NPU_QUANT");
+      } else {
+        ::setenv("MBUFO_NPU_QUANT", ctx.npu_quant.c_str(), 1);
+      }
+#endif
+    }
+    std::string npu_err;
+    const bool eg_ok = LoadNpuServable(
+        "embeddinggemma-2",
+        [&](std::string* e) {
+          if (!eg_model->LoadNpuWeights(e)) return false;
+          eg_model->SetNpuScheduler(&GlobalNpuScheduler());
+          eg_model->SetNpuLaneConfig(NpuLaneConfigForDevice("npu"));
+          return true;
+        },
+        [&](std::string* e) {
+          const std::vector<std::vector<std::uint32_t>> texts{
+              {2, 4, 5, 6, 7, 8, 9, 10}, std::vector<std::uint32_t>(140, 6)};
+          return eg_model->EmbedBatch(texts, e).has_value();
+        },
+        [m = eg_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
+    if (!eg_ok) {
+      SetError(ctx.error, "EmbeddingGemma 2 NPU weight load failed: " + npu_err);
+      return false;
+    }
+    Logger::Info("loader",
+                 "event=npu_loaded model=embeddinggemma-2 quant=" +
+                     std::string(ctx.npu_quant == "q4" ? "q4" : "q8"));
+#else
+    SetError(ctx.error,
+             "NPU backend is disabled in this build (rebuild with "
+             "-DMBUFO_ENABLE_NPU=ON)");
+    return false;
+#endif
+  } else {
+    eg_model->SetNpuLaneConfig(NpuLaneConfigForDevice("gpu"));
+  }
+  std::uint32_t effective_context = ctx.max_context;
+  if (effective_context == 0 ||
+      effective_context > models::embeddinggemma2::kMaxTokens) {
+    effective_context = models::embeddinggemma2::kMaxTokens;
+  }
+  {
+    auto new_state = std::make_shared<InferenceBackend::Impl::State>();
+    new_state->model_id = "embeddinggemma-2";
+    new_state->max_context = effective_context;
+    new_state->model_path = ctx.model_path;
+    const std::lock_guard<std::mutex> lock(ctx.impl.state_mutex);
+    ctx.impl.state = std::move(new_state);
+  }
+  {
+    const std::lock_guard<std::mutex> lock(ctx.impl.encoder_mutex);
+    ctx.impl.embedder = MakeEmbeddingGemma2Runner(std::move(eg_model));
+    ctx.impl.embedder_key = nullptr;
+    ctx.impl.reranker.reset();
+    ctx.impl.reranker_key = nullptr;
+  }
+  return true;
+}
+
+bool InferenceBackend::Impl::LoadBertArch(ArchLoadContext& ctx) {
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "BERT reranker models do not support --mmproj");
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "BERT reranker models do not support the persistent disk cache");
+    return false;
+  }
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(ctx.error,
+             "BERT reranker models do not support speculative decoding");
+    return false;
+  }
+  if (ctx.reader->GetMetadataUint32("bert.pooling_type").has_value()) {
+    std::string bge_error;
+    auto bge_model =
+        models::bge_m3::EngineModel::Create(ctx.model_path, &bge_error);
+    if (bge_model == nullptr) {
+      SetError(ctx.error, "Failed to create BERT embedding model: " + bge_error);
+      return false;
+    }
+    if (ctx.target_dev == "npu") {
+#ifdef MBUFO_ENABLE_NPU
+      std::string npu_err;
+      const bool bge_ok = LoadNpuServable(
+          "bge-m3",
+          [&](std::string* e) { return bge_model->LoadNpuWeights("", e); },
+          [&](std::string* e) {
+            std::vector<std::vector<std::uint32_t>> texts{
+                {0, 6, 4, 5, 2}, std::vector<std::uint32_t>(70, 6)};
+            std::vector<std::vector<float>> cls;
+            return bge_model->RunNpuCls(texts, &cls, nullptr, e);
+          },
+          [m = bge_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
+      if (!bge_ok) {
+        SetError(ctx.error, "bge-m3 NPU weight load failed: " + npu_err);
+        return false;
+      }
+      Logger::Info("loader",
+                   "event=npu_loaded model=bge-m3 runtime=NpuOpGraph quant=q8");
+#else
+      SetError(ctx.error,
+               "NPU backend is disabled in this build (rebuild with "
+               "-DMBUFO_ENABLE_NPU=ON)");
+      return false;
+#endif
+    }
+    const std::uint32_t native_context =
+        bge_model->Config().max_position_embeddings;
+    std::uint32_t effective_context = ctx.max_context;
+    if (effective_context == 0 || effective_context > native_context) {
+      effective_context = native_context;
+    }
+    if (effective_context < 2) {
+      SetError(ctx.error, "HTTP context exceeds the BERT embedding context");
+      return false;
+    }
+    {
+      auto new_state = std::make_shared<InferenceBackend::Impl::State>();
+      new_state->model_id = bge_model->Config().model_name;
+      new_state->max_context = effective_context;
+      new_state->model_path = ctx.model_path;
+      const std::lock_guard<std::mutex> lock(ctx.impl.state_mutex);
+      ctx.impl.state = std::move(new_state);
+    }
+    {
+      std::function<void(models::bge_m3::EngineSession&)> configure;
+#ifdef MBUFO_ENABLE_NPU
+      if (ctx.target_dev == "npu") {
+        configure = [](models::bge_m3::EngineSession& session) {
+          session.SetNpuScheduler(&GlobalNpuScheduler());
+          session.SetNpuLaneConfig(NpuLaneConfigForDevice("npu"));
+        };
+      }
+#endif
+      const std::lock_guard<std::mutex> lock(ctx.impl.encoder_mutex);
+      ctx.impl.embedder = MakeBgeM3EmbeddingRunner(
+          std::move(bge_model), /*on_npu=*/ctx.target_dev == "npu",
+          std::move(configure));
+      ctx.impl.embedder_key = nullptr;
+      ctx.impl.reranker.reset();
+      ctx.impl.reranker_key = nullptr;
+    }
+    return true;
+  }
+  std::string rerank_error;
+  auto rerank_model =
+      models::bge_reranker::EngineModel::Create(ctx.model_path, &rerank_error);
+  if (rerank_model == nullptr) {
+    SetError(ctx.error,
+             "Failed to create BERT reranker model: " + rerank_error);
+    return false;
+  }
+  if (ctx.target_dev == "npu") {
+#ifdef MBUFO_ENABLE_NPU
+    std::string npu_err;
+    const bool rr_ok = LoadNpuServable(
+        "bge-reranker",
+        [&](std::string* e) { return rerank_model->LoadNpuWeights("", e); },
+        [&](std::string* e) {
+          const std::vector<std::vector<std::uint32_t>> pairs{
+              {0, 6, 4, 2, 5, 7, 2}, {0, 6, 4, 2, 8, 9, 10, 2}};
+          std::vector<std::vector<float>> cls;
+          return rerank_model->Encoder().RunNpuCls(pairs, &cls, nullptr, e);
+        },
+        [m = rerank_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
+    if (!rr_ok) {
+      SetError(ctx.error, "bge-reranker NPU weight load failed: " + npu_err);
+      return false;
+    }
+    Logger::Info(
+        "loader",
+        "event=npu_loaded model=bge-reranker runtime=NpuOpGraph quant=q8");
+#else
+    SetError(ctx.error,
+             "NPU backend is disabled in this build (rebuild with "
+             "-DMBUFO_ENABLE_NPU=ON)");
+    return false;
+#endif
+  }
+  const std::uint32_t native_context =
+      rerank_model->Config().max_position_embeddings;
+  std::uint32_t effective_context = ctx.max_context;
+  if (effective_context == 0) effective_context = native_context;
+  if (effective_context < 2 || effective_context > native_context) {
+    SetError(ctx.error, "HTTP context exceeds the BERT reranker context");
+    return false;
+  }
+  {
+    auto new_state = std::make_shared<InferenceBackend::Impl::State>();
+    new_state->model_id = rerank_model->Config().model_name;
+    new_state->max_context = effective_context;
+    new_state->model_path = ctx.model_path;
+    const std::lock_guard<std::mutex> lock(ctx.impl.state_mutex);
+    ctx.impl.state = std::move(new_state);
+  }
+  {
+    std::function<void(models::bge_reranker::EngineSession&)> configure;
+#ifdef MBUFO_ENABLE_NPU
+    if (ctx.target_dev == "npu") {
+      configure = [](models::bge_reranker::EngineSession& session) {
+        session.SetNpuScheduler(&GlobalNpuScheduler());
+        session.SetNpuLaneConfig(NpuLaneConfigForDevice("npu"));
+      };
+    }
+#endif
+    const std::lock_guard<std::mutex> lock(ctx.impl.encoder_mutex);
+    ctx.impl.reranker =
+        MakeBgeRerankRunner(std::move(rerank_model), std::move(configure));
+    ctx.impl.reranker_key = nullptr;
+    ctx.impl.embedder.reset();
+    ctx.impl.embedder_key = nullptr;
+  }
+  return true;
+}
+
+bool InferenceBackend::Impl::LoadNemoChonkArch(ArchLoadContext& ctx) {
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kMtp) {
+    SetError(ctx.error,
+             "NemoChonk HTTP models support only MTP speculative decoding "
+             "(--speculative mtp --draft-model <sidecar.gguf>)");
+    return false;
+  }
+  if (ctx.speculative_config.backend == TextSpeculativeBackend::kMtp &&
+      ctx.speculative_config.draft_model_path.empty()) {
+    SetError(ctx.error,
+             "NemoChonk MTP needs the sidecar GGUF as --draft-model");
+    return false;
+  }
+  if (ctx.session_count == 0) {
+    SetError(ctx.error, "HTTP session count must be at least one");
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "NemoChonk HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  if (ctx.Cancelled()) {
+    SetError(ctx.error, "load cancelled");
+    return false;
+  }
+  try {
+    auto runner = MakeNemoChonkRunner(
+        ctx.model_path, ctx.max_context, ctx.error,
+        ctx.speculative_config.backend == TextSpeculativeBackend::kMtp
+            ? ctx.speculative_config.draft_model_path
+            : std::string{},
+        ctx.speculative_config.max_draft_tokens,
+        ctx.speculative_config.min_draft_tokens, ctx.vision_model_path);
+    if (runner == nullptr) return false;
+    auto new_state = std::make_shared<InferenceBackend::Impl::State>();
+    new_state->sampling_defaults.model =
+        sampling::TextModelPreset::kMistralNano;
+    new_state->sampling_defaults.supplied = {};
+    new_state->supports_images = !ctx.vision_model_path.empty();
+    return ctx.impl.PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), ctx.session_count,
+        ctx.prefill_policy, ctx.scheduler_policy, std::nullopt,
+        ctx.ram_cache_config, ctx.error);
+  } catch (const std::exception& exception) {
+    SetError(ctx.error, exception.what());
+    return false;
+  }
+}
+
+bool InferenceBackend::Impl::LoadGlimmerArch(ArchLoadContext& ctx) {
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDFlash) {
+    SetError(ctx.error,
+             "Glimmer HTTP models support only DFlash speculative decoding "
+             "(--speculative dflash2 --dflash-model PATH) or --speculative off");
+    return false;
+  }
+  if (ctx.Cancelled()) {
+    SetError(ctx.error, "load cancelled");
+    return false;
+  }
+  auto model = models::glimmer::Model::Load(
+      ctx.model_path,
+      models::glimmer::ModelOptions{
+          .max_context = ctx.max_context,
+          .kv_cache_quant = ctx.kv_cache_quant,
+          .load_cancel = ctx.load_cancel,
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create Glimmer model: " + ctx.load_error);
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "Glimmer HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config,
+      ctx.vision_model_path);
+}
+
+bool InferenceBackend::Impl::LoadLagunaArch(ArchLoadContext& ctx) {
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "Laguna HTTP models do not support --mmproj");
+    return false;
+  }
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(ctx.error,
+             "Laguna HTTP models do not support speculative decoding yet "
+             "(pass --speculative off)");
+    return false;
+  }
+  if (ctx.Cancelled()) {
+    SetError(ctx.error, "load cancelled");
+    return false;
+  }
+  auto model = models::laguna::Model::Load(
+      ctx.model_path,
+      models::laguna::ModelOptions{
+          .max_context = ctx.max_context,
+          .kv_cache_quant = ctx.kv_cache_quant,
+          .load_cancel = ctx.load_cancel,
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create Laguna model: " + ctx.load_error);
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "Laguna HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config);
+}
+
+bool InferenceBackend::Impl::LoadInkling2Arch(ArchLoadContext& ctx) {
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDSpark &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kMtp &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDFlash) {
+    SetError(ctx.error,
+             "Inkling HTTP models support DSpark or DFlash2 speculative "
+             "decoding (--speculative dspark|dflash2 --dspark-model PATH) "
+             "or --speculative off");
+    return false;
+  }
+  const bool want_dspark =
+      ctx.speculative_config.backend == TextSpeculativeBackend::kDSpark ||
+      ctx.speculative_config.backend == TextSpeculativeBackend::kMtp ||
+      ctx.speculative_config.backend == TextSpeculativeBackend::kDFlash;
+  if (want_dspark && ctx.speculative_config.draft_model_path.empty()) {
+    SetError(ctx.error,
+             "Inkling speculative decoding requires --dspark-model "
+             "(or --mtp-model/--dflash-model)");
+    return false;
+  }
+  auto model = models::inkling::Model::Load(
+      ctx.model_path,
+      models::inkling::ModelOptions{
+          .max_context = ctx.max_context,
+          .kv_cache_quant = ctx.kv_cache_quant,
+          .kv_cache_quant_supplied = ctx.kv_cache_quant_supplied,
+          .vision_model_path = ctx.vision_model_path,
+          .dspark_model_path =
+              want_dspark ? ctx.speculative_config.draft_model_path
+                          : std::string{},
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create Inkling model: " + ctx.load_error);
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "Inkling HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config);
+}
+
+bool InferenceBackend::Impl::LoadLlamaArch(ArchLoadContext& ctx) {
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "Llama HTTP models do not support --mmproj");
+    return false;
+  }
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(ctx.error,
+             "Llama HTTP models do not support speculative decoding "
+             "(pass --speculative off)");
+    return false;
+  }
+  auto model = models::llama::Model::Load(
+      ctx.model_path,
+      models::llama::ModelOptions{
+          .max_context = ctx.max_context,
+          .kv_cache_quant = ctx.kv_cache_quant,
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create Llama model: " + ctx.load_error);
+    return false;
+  }
+  std::cerr << "[llama] kv_cache_quant=" << ctx.kv_cache_quant << '\n';
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "Llama HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config);
+}
+
+bool InferenceBackend::Impl::LoadLfm3Arch(ArchLoadContext& ctx) {
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(ctx.error,
+             "LFM3 HTTP models do not support speculative decoding "
+             "(pass --speculative off)");
+    return false;
+  }
+  if (ctx.kv_cache_quant != "f16") {
+    SetError(ctx.error, "LFM3 HTTP models only support --kv-cache-quant f16");
+    return false;
+  }
+  auto model = models::lfm3::Model::Load(
+      ctx.model_path,
+      models::lfm3::ModelOptions{
+          .max_context = ctx.max_context,
+          .kv_cache_quant = ctx.kv_cache_quant,
+          .vision_model_path = ctx.vision_model_path,
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create LFM3 model: " + ctx.load_error);
+    return false;
+  }
+  std::cerr << "[lfm3] kv_cache_quant=" << ctx.kv_cache_quant
+            << " vision=" << (!ctx.vision_model_path.empty() ? "on" : "off")
+            << '\n';
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "LFM3 HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config);
+}
+
+bool InferenceBackend::Impl::LoadGptOssArch(ArchLoadContext& ctx) {
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "GPT-OSS HTTP models do not support --mmproj");
+    return false;
+  }
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(ctx.error,
+             "GPT-OSS HTTP models do not support speculative decoding "
+             "(MTP and draft backends have no serve path; pass "
+             "--speculative off)");
+    return false;
+  }
+  auto model = models::gptoss::Model::Load(
+      ctx.model_path,
+      models::gptoss::ModelOptions{
+          .max_context = ctx.max_context,
+          .kv_cache_quant = ctx.kv_cache_quant,
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create GPT-OSS model: " + ctx.load_error);
+    return false;
+  }
+  std::cerr << "[gpt-oss] kv_cache_quant=" << ctx.kv_cache_quant << '\n';
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config)) {
+    SetError(ctx.error,
+             "GPT-OSS HTTP models do not support the persistent disk cache");
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config);
+}
+
+bool InferenceBackend::Impl::LoadQwenArch(ArchLoadContext& ctx) {
+  std::shared_ptr<models::qwen::vision::Encoder> vision;
+  try {
+    const auto qwen_embed_len =
+        ctx.reader->GetMetadataUint64("qwen35.embedding_length")
+            .value_or(
+                ctx.reader->GetMetadataUint64("qwen35moe.embedding_length")
+                    .value_or(0));
+    if (qwen_embed_len == 5120 || qwen_embed_len == 2048 ||
+        qwen_embed_len == 2560) {
+      vision = models::qwen::vision::Encoder::Open(
+          ctx.model_path, ctx.vision_model_path,
+          static_cast<std::uint32_t>(qwen_embed_len));
+    } else if (!ctx.vision_model_path.empty()) {
+      throw std::invalid_argument(
+          "image input supports Qwen3.8-27B, Flash-Next, and "
+          "Qwen3.5/Ornith 35B-A3B");
+    }
+  } catch (const std::exception& e) {
+    SetError(ctx.error, e.what());
+    return false;
+  }
+  Logger::Info("loader", "event=load_phase phase=target_weights " +
+                             Logger::MemoryStatus());
+  auto model = hip::QwenGpuModel::CreateFromGguf(ctx.reader, &ctx.load_error,
+                                                 std::move(vision));
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create GPU model: " + ctx.load_error);
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      ctx.resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+      !FingerprintArtifact(
+          "Qwen", *ctx.reader,
+          &ctx.resolved_disk_cache_config.model_artifact_fingerprint,
+          ctx.error)) {
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config,
+      ctx.kv_cache_quant, ctx.kv_cache_quant_supplied);
+}
+
+bool InferenceBackend::Impl::LoadQwen3Arch(ArchLoadContext& ctx) {
+#ifdef MBUFO_ENABLE_NPU
+  if (ctx.target_dev == "npu") {
+    return LoadQwen3NpuArch(ctx);
+  }
+#endif
+  return LoadQwenArch(ctx);
+}
+
+const InferenceBackend::Impl::ArchSpec* InferenceBackend::Impl::FindArchSpec(
+    std::string_view architecture) noexcept {
+  static constexpr ArchSpec kArchLoaders[] = {
+      {"bert", true, false, &LoadBertArch},
+      {"deepseek4", false, false, &LoadDeepSeek4Arch},
+      {"deepseek41", false, false, &LoadDeepSeek41Arch},
+      {"embedding_gemma2", true, false, &LoadEmbeddingGemma2Arch},
+      {"gemma4", false, false, &LoadGemma4Arch},
+      {"gpt-oss", false, false, &LoadGptOssArch},
+      {"inkling2", false, false, &LoadInkling2Arch},
+      {"laguna", false, false, &LoadLagunaArch},
+      {"lfm3", false, false, &LoadLfm3Arch},
+      {"llama", false, false, &LoadLlamaArch},
+      {"muse-glimmer", false, false, &LoadGlimmerArch},
+      {"nemochonk", false, false, &LoadNemoChonkArch},
+      {"qwen", false, false, &LoadQwenArch},
+      {"qwen2", false, false, &LoadQwenArch},
+      {"qwen3", true, false, &LoadQwen3Arch},
+      {"qwen35", false, false, &LoadQwenArch},
+      {"qwen35moe", false, false, &LoadQwenArch},
+      {"qwen3_next", false, false, &LoadQwenArch},
+      {"qwen3moe", false, false, &LoadQwenArch},
+      {"qwen4", false, false, &LoadQwenArch},
+      {"qwen4exp", false, true, &LoadQwen4ExpArch},
+      {"qwen4moe", false, false, &LoadQwenArch},
+  };
+  for (const auto& entry : kArchLoaders) {
+    if (entry.architecture == architecture) return &entry;
+  }
+  return nullptr;
+}
+
+#endif  // ENGINE_ENABLE_HIP
 
 bool InferenceBackend::load(const std::string& model_path, std::string* error,
                             std::uint32_t max_context,
@@ -362,7 +1433,6 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     return false;
   }
 #if defined(ENGINE_ENABLE_HIP)
-  TextDiskCacheConfig resolved_disk_cache_config = disk_cache_config;
   const std::string target_dev =
       device_target.empty() ? std::string("gpu") : device_target;
   {
@@ -382,8 +1452,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
   }
   const auto architecture =
       reader->GetMetadataString("general.architecture").value_or("");
-  if (target_dev == "npu" && architecture != "embedding_gemma2" &&
-      architecture != "bert" && architecture != "qwen3") {
+  const auto* arch_spec = Impl::FindArchSpec(architecture);
+  if (arch_spec == nullptr) {
+    SetError(error,
+             "Unsupported GGUF architecture '" + std::string(architecture) + "'");
+    return false;
+  }
+  if (target_dev == "npu" && !arch_spec->supports_npu) {
     SetError(error,
              "NPU device is only supported for bge-m3, bge-reranker-v2-m3, "
              "embeddinggemma-2, Qwen3-Embedding and Qwen3-Reranker GGUFs "
@@ -391,23 +1466,14 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                  std::string(architecture) + "')");
     return false;
   }
-  if (enable_yarn && architecture != "qwen4exp") {
+  if (enable_yarn && !arch_spec->supports_yarn) {
     SetError(error, "--enable-yarn applies only to Qwen3.8-Flash-Next");
     return false;
   }
-  // Read once, reused below to derive YaRN from --context for qwen4exp.
-  const std::uint32_t qwen4exp_native_context =
-      architecture == "qwen4exp"
-          ? reader->GetMetadataUint32("qwen4exp.context_length").value_or(0)
-          : 0;
+  const std::uint64_t native =
+      reader->GetMetadataUint64(std::string(architecture) + ".context_length")
+          .value_or(0);
   if (max_context == 0) {
-    const std::uint64_t native =
-        architecture == "qwen4exp"
-            ? qwen4exp_native_context
-            : reader
-                  ->GetMetadataUint64(std::string(architecture) +
-                                      ".context_length")
-                  .value_or(0);
     if (native < 2 || native > std::numeric_limits<std::uint32_t>::max()) {
       SetError(error,
                "GGUF has no valid native context length; specify --context");
@@ -415,939 +1481,33 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     }
     max_context = static_cast<std::uint32_t>(native);
   }
-  // Static YaRN changes every request, so a context above Flash-Next's
-  // native one needs --enable-yarn. Checked before any weights load.
-  std::optional<models::qwen38_flash_next::RopeScaling> rope_scaling;
-  if (architecture == "qwen4exp" &&
-      !models::qwen38_flash_next::ResolveRopeScaling(
-          max_context, qwen4exp_native_context, enable_yarn, &rope_scaling,
-          error)) {
-    return false;
-  }
-
-  if (reader->GetMetadataString("general.architecture") == "deepseek4") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "DeepSeek does not support --mmproj");
-      return false;
-    }
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kDSpark) {
-      SetError(error,
-               "DeepSeek HTTP models support only DSpark speculative decoding");
-      return false;
-    }
-    if (speculative_config.backend == TextSpeculativeBackend::kDSpark &&
-        speculative_config.draft_model_path.empty()) {
-      SetError(error, "DeepSeek DSpark HTTP decoding requires --dspark-model");
-      return false;
-    }
-    if (!models::deepseek_v4_flash::ValidateGgufTemplate(*reader,
-                                                         &load_error)) {
-      SetError(error, "Unsupported DeepSeek chat template: " + load_error);
-      return false;
-    }
-    auto model = models::deepseek_v4_flash::Model::Load(
-        model_path,
-        models::deepseek_v4_flash::ModelOptions{
-            .max_context = max_context,
-            .dspark_model_path =
-                speculative_config.backend == TextSpeculativeBackend::kDSpark
-                    ? speculative_config.draft_model_path
-                    : std::string{},
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create DeepSeek model: " + load_error);
-      return false;
-    }
-    if (!EnforceMoeContract("deepseek_v4_flash", models::deepseek_v4_flash::DescribeMoeGeometry(*reader), models::deepseek_v4_flash::DescribeMoeKernels(), error)) return false;
-    if (DiskCacheEnabled(resolved_disk_cache_config) &&
-        resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
-        !FingerprintArtifact(
-            "DeepSeek", *reader,
-            &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config) &&
-        speculative_config.backend == TextSpeculativeBackend::kDSpark &&
-        resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
-        !FingerprintArtifactFile(
-            "DSpark", speculative_config.draft_model_path,
-            &resolved_disk_cache_config.draft_model_artifact_fingerprint,
-            error)) {
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-  if (reader->GetMetadataString("general.architecture") == "deepseek41") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "DeepSeek V4.1 does not support --mmproj yet");
-      return false;
-    }
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kDSpark) {
-      SetError(error,
-               "DeepSeek V4.1 HTTP models support only DSpark speculative "
-               "decoding");
-      return false;
-    }
-    if (speculative_config.backend == TextSpeculativeBackend::kDSpark &&
-        speculative_config.draft_model_path.empty()) {
-      SetError(error, "DeepSeek V4.1 DSpark HTTP decoding requires --dspark-model");
-      return false;
-    }
-    if (!models::deepseek41flash::ValidateGgufTemplate(*reader,
-                                                       &load_error)) {
-      SetError(error, "Unsupported DeepSeek V4.1 chat template: " + load_error);
-      return false;
-    }
-    auto model = models::deepseek41flash::Model::Load(
-        model_path,
-        models::deepseek41flash::ModelOptions{
-            .max_context = max_context,
-            .dspark_model_path =
-                speculative_config.backend == TextSpeculativeBackend::kDSpark
-                    ? speculative_config.draft_model_path
-                    : std::string{},
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create DeepSeek V4.1 model: " + load_error);
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config) &&
-        resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
-        !FingerprintArtifact(
-            "DeepSeek41", *reader,
-            &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config) &&
-        speculative_config.backend == TextSpeculativeBackend::kDSpark &&
-        resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
-        !FingerprintArtifactFile(
-            "DSpark", speculative_config.draft_model_path,
-            &resolved_disk_cache_config.draft_model_artifact_fingerprint,
-            error)) {
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-  if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kMtp &&
-        speculative_config.backend != TextSpeculativeBackend::kDFlash) {
-      SetError(error,
-               "Qwen3.8-Flash-Next HTTP models support only MTP or DFlash2 "
-               "speculative decoding");
-      return false;
-    }
-    if ((speculative_config.backend == TextSpeculativeBackend::kMtp ||
-         speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
-        speculative_config.draft_model_path.empty()) {
-      SetError(error,
-               "Qwen3.8-Flash-Next speculative decoding requires a draft model");
-      return false;
-    }
-    if ((speculative_config.backend == TextSpeculativeBackend::kMtp ||
-         speculative_config.backend == TextSpeculativeBackend::kDFlash) &&
-        (speculative_config.max_draft_tokens == 0 ||
-         speculative_config.min_draft_tokens != 1)) {
-      SetError(error,
-               "Flash-Next speculative decoding requires a positive draft "
-               "limit and --min-draft-tokens 1");
-      return false;
-    }
-    // The compiled Qwen3.8 chat template renders through the artifact's
-    // own tokenizer (the same vocabulary and pre-tokenizer as Qwen3.8).
-    if (!tokenization::QwenChatTemplate::ValidateGgufTemplate(*reader,
-                                                              &load_error)) {
-      SetError(error,
-               "Unsupported Qwen3.8-Flash-Next chat template: " + load_error);
-      return false;
-    }
-    // The model owns prefill geometry for both bulk and scheduled requests.
-    auto model = models::qwen38_flash_next::Model::Load(
-        model_path,
-        models::qwen38_flash_next::ModelOptions{
-            .max_context = max_context,
-            .mtp_model_path =
-                speculative_config.backend == TextSpeculativeBackend::kMtp
-                    ? speculative_config.draft_model_path
-                    : std::string{},
-            .dflash_model_path =
-                speculative_config.backend == TextSpeculativeBackend::kDFlash
-                    ? speculative_config.draft_model_path
-                    : std::string{},
-            .max_draft_tokens = speculative_config.max_draft_tokens,
-            .vision_model_path = vision_model_path,
-            .decode_concurrency = static_cast<std::uint32_t>(
-                std::clamp<std::size_t>(session_count, 1, 8)),
-            .kv_cache_quant = kv_cache_quant,
-            .rope_scaling = rope_scaling,
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error,
-               "Failed to create Qwen3.8-Flash-Next model: " + load_error);
-      return false;
-    }
-    if (!EnforceMoeContract("qwen38_flash_next", models::qwen38_flash_next::DescribeMoeGeometry(*model), models::qwen38_flash_next::DescribeMoeKernels(), error)) return false;
-    if (rope_scaling) {
-      Logger::Info(
-          "loader",
-          "event=yarn factor=" + std::to_string(rope_scaling->factor) +
-              " original_context=" + std::to_string(qwen4exp_native_context) +
-              " context=" + std::to_string(max_context));
-    }
-    // RAM checkpoints cannot outlive this loaded model. Their process-local
-    // identity is sufficient; hashing every shard here adds a complete model
-    // read on each fresh container start even when disk caching is disabled.
-    if (DiskCacheEnabled(resolved_disk_cache_config) &&
-        resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
-        !FingerprintArtifact(
-            "Qwen3.8-Flash-Next", *reader,
-            &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config) &&
-        speculative_config.backend == TextSpeculativeBackend::kMtp &&
-        resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
-        !FingerprintArtifactFile(
-            "Qwen3.8-Flash-Next MTP", speculative_config.draft_model_path,
-            &resolved_disk_cache_config.draft_model_artifact_fingerprint,
-            error)) {
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-  if (reader->GetMetadataString("general.architecture") == "gemma4") {
-
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kMtp) {
-      SetError(error,
-               "Gemma4 HTTP models support only MTP speculative decoding "
-               "(--speculative mtp --mtp-model)");
-      return false;
-    }
-    if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
-        speculative_config.draft_model_path.empty()) {
-      SetError(error, "Gemma4 MTP HTTP decoding requires --mtp-model");
-      return false;
-    }
-    if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
-        (speculative_config.max_draft_tokens == 0 ||
-         speculative_config.max_draft_tokens > 16)) {
-      SetError(error,
-               "Gemma4 MTP requires a draft limit in [1, 16] "
-               "(--draft-tokens)");
-      return false;
-    }
-    auto model = models::gemma4::Model::Load(
-        model_path,
-        models::gemma4::ModelOptions{
-            .max_context = max_context,
-            .decode_concurrency = static_cast<std::uint32_t>(
-                std::clamp<std::size_t>(session_count, 1, 8)),
-            .kv_cache_quant = kv_cache_quant,
-            .vision_model_path = vision_model_path,
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create Gemma4 model: " + load_error);
-      return false;
-    }
-    if (!EnforceMoeContract("gemma4", models::gemma4::DescribeMoeGeometry(*model), models::gemma4::DescribeMoeKernels(), error)) return false;
-    // Gemma4 sessions reprocess the prompt from position 0 and expose no
-    // continuation snapshots, so there is no persistent disk-cache identity.
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error,
-               "Gemma4 HTTP models do not support the persistent disk cache");
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-#ifdef MBUFO_ENABLE_NPU
-  if (target_dev == "npu" && architecture == "qwen3") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "Qwen3 NPU encoders do not support --mmproj");
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config) ||
-        speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error,
-               "Qwen3 NPU encoders: no disk cache or speculative decoding");
-      return false;
-    }
-    if (!npu_quant.empty() && npu_quant != "q8") {
-      SetError(error,
-               "Qwen3 NPU encoders run Q8 (bfp16ebs8) only; got "
-               "npu_quant='" +
-                   npu_quant + "'");
-      return false;
-    }
-    std::string ident(reader->GetMetadataString("general.name").value_or(""));
-    ident += ' ';
-    ident += reader->GetMetadataString("general.basename").value_or("");
-    for (auto& ch : ident) {
-      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    // pooling_type: 3 = Qwen3-Embedding (last-token), 4 = Qwen3-Reranker
-    // (last-token + yes/no head). Presence alone misroutes rerankers to the
-    // embedder, so key on the value; fall back to the name check when the
-    // metadata is absent.
-    const auto pooling_type = reader->GetMetadataUint32("qwen3.pooling_type");
-    const bool qwen_is_rerank =
-        (pooling_type.has_value() && pooling_type.value() == 4) ||
-        (!pooling_type.has_value() &&
-         ident.find("rerank") != std::string::npos);
-    const bool qwen_is_embed = pooling_type.has_value() && !qwen_is_rerank;
-    if (!qwen_is_embed && !qwen_is_rerank) {
-      SetError(error,
-               "NPU qwen3 supports only Qwen3-Embedding (pooling_type "
-               "declared) and Qwen3-Reranker GGUFs");
-      return false;
-    }
-    using NpuEnc = mbufo::core::npu::NpuQwen3Encoder;
-    const auto qwen_role =
-        qwen_is_embed ? NpuEnc::Role::kEmbedding : NpuEnc::Role::kReranker;
-    const std::string qwen_id =
-        qwen_is_embed ? "qwen3-embedding" : "qwen3-reranker";
-    std::unique_ptr<NpuEnc> enc;
-    auto qwen_slot = std::make_shared<NpuEnc*>(nullptr);
-    std::string npu_err;
-    const bool q_ok = LoadNpuServable(
-        qwen_id,
-        [&](std::string* e) {
-          enc = NpuEnc::Load(model_path, qwen_role,
-                             mbufo::core::npu::graph::LinearBackend::kNpuQ8, e);
-          *qwen_slot = enc.get();
-          return enc != nullptr;
-        },
-        [&](std::string* e) {
-          if (qwen_is_embed) {
-            NpuEnc::Ids ids;
-            std::vector<float> v;
-            return enc->EncodeText("npu warmup", &ids, e) &&
-                   enc->Forward(ids, &v, nullptr, e);
-          }
-          const std::vector<std::string> docs{"warmup document",
-                                              "another document"};
-          std::vector<float> scores;
-          return enc->Score("warmup query", docs, "", &scores, nullptr, nullptr,
-                            e);
-        },
-        [qwen_slot]() {
-          if (*qwen_slot != nullptr)
-            (*qwen_slot)->Release();
-        },
-        &npu_err);
-    if (!q_ok) {
-      SetError(error, "Qwen3 NPU load failed: " + npu_err);
-      return false;
-    }
-    Logger::Info("loader", "event=npu_loaded model=" + qwen_id +
-                               " runtime=NpuOpGraph quant=q8");
-    const std::uint32_t qwen_cap = static_cast<std::uint32_t>(enc->MaxTokens());
-    if (max_context == 0 || max_context > qwen_cap)
-      max_context = qwen_cap;
-    {
-      auto new_state = std::make_shared<Impl::State>();
-      new_state->model_id = qwen_id;
-      new_state->max_context = max_context;
-      new_state->model_path = model_path;
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    {
-      const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
-      impl_->embedder.reset();
-      impl_->reranker.reset();
-      impl_->embedder_key = nullptr;
-      impl_->reranker_key = nullptr;
-      if (qwen_is_embed)
-        impl_->embedder = MakeNpuQwenEmbeddingRunner(std::move(enc));
-      else
-        impl_->reranker = MakeNpuQwenRerankRunner(std::move(enc));
-    }
-    return true;
-  }
-#endif
-  if (architecture == "embedding_gemma2") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "EmbeddingGemma 2 does not support --mmproj");
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config) ||
-        speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error,
-               "EmbeddingGemma 2 is an embedding encoder: no disk cache or "
-               "speculative decoding");
-      return false;
-    }
-    std::string eg_error;
-    auto eg_model =
-        models::embeddinggemma2::EngineModel::Create(model_path, &eg_error);
-    if (eg_model == nullptr) {
-      SetError(error, "Failed to create EmbeddingGemma 2 model: " + eg_error);
-      return false;
-    }
-    // NPU path: upload weights & kernels when target_dev == "npu".
-    if (target_dev == "npu") {
-#ifdef MBUFO_ENABLE_NPU
-      if (!npu_quant.empty()) {
-#if defined(_WIN32)
-        // No unsetenv on MSVC; an empty value reads back as "not q8/q4"
-        // like an absent one (see MBUFO_NPU_QUANT readers).
-        (void)_putenv_s("MBUFO_NPU_QUANT",
-                        npu_quant == "bf16" ? "" : npu_quant.c_str());
-#else
-        if (npu_quant == "bf16") {
-          ::unsetenv("MBUFO_NPU_QUANT");
-        } else {
-          ::setenv("MBUFO_NPU_QUANT", npu_quant.c_str(), 1);
-        }
-#endif
-      }
-      std::string npu_err;
-      const bool eg_ok = LoadNpuServable(
-          "embeddinggemma-2",
-          [&](std::string* e) {
-            if (!eg_model->LoadNpuWeights(e))
-              return false;
-            eg_model->SetNpuScheduler(&GlobalNpuScheduler());
-            eg_model->SetNpuLaneConfig(NpuLaneConfigForDevice("npu"));
-            return true;
-          },
-          [&](std::string* e) {
-            const std::vector<std::vector<std::uint32_t>> texts{
-                {2, 4, 5, 6, 7, 8, 9, 10}, std::vector<std::uint32_t>(140, 6)};
-            return eg_model->EmbedBatch(texts, e).has_value();
-          },
-          [m = eg_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
-      if (!eg_ok) {
-        SetError(error, "EmbeddingGemma 2 NPU weight load failed: " + npu_err);
-        return false;
-      }
-      Logger::Info("loader", "event=npu_loaded model=embeddinggemma-2 quant=" +
-                                 std::string(npu_quant == "q4" ? "q4" : "q8"));
-#else
-      SetError(error,
-               "NPU backend is disabled in this build (rebuild with "
-               "-DMBUFO_ENABLE_NPU=ON)");
-      return false;
-#endif
-    } else {
-      eg_model->SetNpuLaneConfig(NpuLaneConfigForDevice("gpu"));
-    }
-    if (max_context == 0 || max_context > models::embeddinggemma2::kMaxTokens) {
-      max_context = models::embeddinggemma2::kMaxTokens;
-    }
-    {
-      auto new_state = std::make_shared<Impl::State>();
-      new_state->model_id = "embeddinggemma-2";
-      new_state->max_context = max_context;
-      new_state->model_path = model_path;
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    {
-      const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
-      impl_->embedder = MakeEmbeddingGemma2Runner(std::move(eg_model));
-      impl_->embedder_key = nullptr;
-      impl_->reranker.reset();
-      impl_->reranker_key = nullptr;
-    }
-    return true;
-  }
-  if (architecture == "bert") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "BERT reranker models do not support --mmproj");
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error,
-               "BERT reranker models do not support the persistent disk "
-               "cache");
-      return false;
-    }
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error,
-               "BERT reranker models do not support speculative decoding");
-      return false;
-    }
-    if (reader->GetMetadataUint32("bert.pooling_type").has_value()) {
-      // BERT embedding encoder (e.g. bge-m3): serves /v1/embeddings.
-      std::string bge_error;
-      auto bge_model =
-          models::bge_m3::EngineModel::Create(model_path, &bge_error);
-      if (bge_model == nullptr) {
-        SetError(error, "Failed to create BERT embedding model: " + bge_error);
-        return false;
-      }
-      if (target_dev == "npu") {
-#ifdef MBUFO_ENABLE_NPU
-        std::string npu_err;
-        const bool bge_ok = LoadNpuServable(
-            "bge-m3",
-            [&](std::string* e) { return bge_model->LoadNpuWeights("", e); },
-            [&](std::string* e) {
-              std::vector<std::vector<std::uint32_t>> texts{
-                  {0, 6, 4, 5, 2}, std::vector<std::uint32_t>(70, 6)};
-              std::vector<std::vector<float>> cls;
-              return bge_model->RunNpuCls(texts, &cls, nullptr, e);
-            },
-            [m = bge_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
-        if (!bge_ok) {
-          SetError(error, "bge-m3 NPU weight load failed: " + npu_err);
-          return false;
-        }
-        Logger::Info(
-            "loader",
-            "event=npu_loaded model=bge-m3 runtime=NpuOpGraph quant=q8");
-#else
-        SetError(error,
-                 "NPU backend is disabled in this build (rebuild with "
-                 "-DMBUFO_ENABLE_NPU=ON)");
-        return false;
-#endif
-      }
-      // NPU scheduler/lane attach to the EngineSession (see Embed() below);
-      // SetNpuLaneConfig lives on EngineSession, not EngineModel.
-      const std::uint32_t native_context =
-          bge_model->Config().max_position_embeddings;
-      if (max_context == 0 || max_context > native_context) {
-        max_context = native_context;
-      }
-      if (max_context < 2) {
-        SetError(error, "HTTP context exceeds the BERT embedding context");
-        return false;
-      }
-      {
-        auto new_state = std::make_shared<Impl::State>();
-        new_state->model_id = bge_model->Config().model_name;
-        new_state->max_context = max_context;
-        new_state->model_path = model_path;
-        const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-        impl_->state = std::move(new_state);
-      }
-      {
-        std::function<void(models::bge_m3::EngineSession&)> configure;
-#ifdef MBUFO_ENABLE_NPU
-        if (target_dev == "npu") {
-          configure = [](models::bge_m3::EngineSession& session) {
-            session.SetNpuScheduler(&GlobalNpuScheduler());
-            session.SetNpuLaneConfig(NpuLaneConfigForDevice("npu"));
-          };
-        }
-#endif
-        const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
-        impl_->embedder = MakeBgeM3EmbeddingRunner(
-            std::move(bge_model), /*on_npu=*/target_dev == "npu",
-            std::move(configure));
-        impl_->embedder_key = nullptr;
-        impl_->reranker.reset();
-        impl_->reranker_key = nullptr;
-      }
-      return true;
-    }
-    // Rerank-only encoder model: no text runner, no scheduler, no disk
-    // cache. chat/complete refuse explicitly; Rerank + /v1/reranking serve
-    // it. served_model_names/build_info are set by the caller as usual.
-    std::string rerank_error;
-    auto rerank_model =
-        models::bge_reranker::EngineModel::Create(model_path, &rerank_error);
-    if (rerank_model == nullptr) {
-      SetError(error,
-               "Failed to create BERT reranker model: " + rerank_error);
-      return false;
-    }
-    if (target_dev == "npu") {
-#ifdef MBUFO_ENABLE_NPU
-      std::string npu_err;
-      const bool rr_ok = LoadNpuServable(
-          "bge-reranker",
-          [&](std::string* e) { return rerank_model->LoadNpuWeights("", e); },
-          [&](std::string* e) {
-            const std::vector<std::vector<std::uint32_t>> pairs{
-                {0, 6, 4, 2, 5, 7, 2}, {0, 6, 4, 2, 8, 9, 10, 2}};
-            std::vector<std::vector<float>> cls;
-            return rerank_model->Encoder().RunNpuCls(pairs, &cls, nullptr, e);
-          },
-          [m = rerank_model.get()]() { m->UnloadNpuWeights(); }, &npu_err);
-      if (!rr_ok) {
-        SetError(error, "bge-reranker NPU weight load failed: " + npu_err);
-        return false;
-      }
-      Logger::Info(
-          "loader",
-          "event=npu_loaded model=bge-reranker runtime=NpuOpGraph quant=q8");
-#else
-      SetError(error,
-               "NPU backend is disabled in this build (rebuild with "
-               "-DMBUFO_ENABLE_NPU=ON)");
-      return false;
-#endif
-    }
-    // NPU scheduler attaches when the rerank session is created (see below);
-    // SetNpuLaneConfig lives on EngineSession, not EngineModel.
-    const std::uint32_t native_context =
-        rerank_model->Config().max_position_embeddings;
-    if (max_context == 0) {
-      max_context = native_context;
-    }
-    if (max_context < 2 || max_context > native_context) {
-      SetError(error, "HTTP context exceeds the BERT reranker context");
-      return false;
-    }
-    {
-      auto new_state = std::make_shared<Impl::State>();
-      new_state->model_id = rerank_model->Config().model_name;
-      new_state->max_context = max_context;
-      new_state->model_path = model_path;
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    {
-      std::function<void(models::bge_reranker::EngineSession&)> configure;
-#ifdef MBUFO_ENABLE_NPU
-      if (target_dev == "npu") {
-        configure = [](models::bge_reranker::EngineSession& session) {
-          session.SetNpuScheduler(&GlobalNpuScheduler());
-          session.SetNpuLaneConfig(NpuLaneConfigForDevice("npu"));
-        };
-      }
-#endif
-      const std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
-      impl_->reranker = MakeBgeRerankRunner(std::move(rerank_model),
-                                            std::move(configure));
-      impl_->reranker_key = nullptr;
-      impl_->embedder.reset();
-      impl_->embedder_key = nullptr;
-    }
-    return true;
-  }
-
-  if (reader->GetMetadataString("general.architecture") == "nemochonk") {
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kMtp) {
-      SetError(error, "NemoChonk HTTP models support only MTP speculative decoding (--speculative mtp --draft-model <sidecar.gguf>)");
-      return false;
-    }
-    if (speculative_config.backend == TextSpeculativeBackend::kMtp &&
-        speculative_config.draft_model_path.empty()) {
-      SetError(error, "NemoChonk MTP needs the sidecar GGUF as --draft-model");
-      return false;
-    }
-    if (session_count == 0) {
-      SetError(error, "HTTP session count must be at least one");
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error, "NemoChonk HTTP models do not support the persistent disk cache");
-      return false;
-    }
-    if (load_cancelled()) {
-      SetError(error, "load cancelled");
-      return false;
-    }
-    try {
-      auto runner = MakeNemoChonkRunner(
-          model_path, max_context, error,
-          speculative_config.backend == TextSpeculativeBackend::kMtp
-              ? speculative_config.draft_model_path
-              : std::string{},
-          speculative_config.max_draft_tokens,
-          speculative_config.min_draft_tokens, vision_model_path);
-      if (runner == nullptr)
-        return false;
-      auto new_state = std::make_shared<Impl::State>();
-      new_state->sampling_defaults.model =
-          sampling::TextModelPreset::kMistralNano;
-      new_state->sampling_defaults.supplied = {};
-      new_state->supports_images = !vision_model_path.empty();
-      new_state->model_id = runner->Descriptor().model_id;
-      new_state->max_context = runner->Descriptor().max_context;
-      auto runner_pool = std::make_shared<TextRunnerPool>(std::move(runner), session_count, std::nullopt, ram_cache_config);
-      new_state->scheduler = std::make_shared<TextGenerationScheduler>(std::move(runner_pool), prefill_policy, scheduler_policy);
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-      return true;
-    } catch (const std::exception& exception) {
-      SetError(error, exception.what());
-      return false;
-    }
-  }
-
-  if (reader->GetMetadataString("general.architecture") == "muse-glimmer") {
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kDFlash) {
-      SetError(error,
-               "Glimmer HTTP models support only DFlash speculative decoding "
-               "(--speculative dflash2 --dflash-model PATH) or --speculative off");
-      return false;
-    }
-    if (load_cancelled()) {
-      SetError(error, "load cancelled");
-      return false;
-    }
-    auto model = models::glimmer::Model::Load(
-        model_path,
-        models::glimmer::ModelOptions{
-            .max_context = max_context,
-            .kv_cache_quant = kv_cache_quant,
-            .load_cancel = load_cancel,
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create Glimmer model: " + load_error);
-      return false;
-    }
-    // Glimmer sessions expose no continuation snapshots, so there is no
-    // persistent disk-cache identity; the RAM pool owns every session.
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error,
-               "Glimmer HTTP models do not support the persistent disk cache");
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config,
-                vision_model_path);
-  }
-
-  if (reader->GetMetadataString("general.architecture") == "laguna") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "Laguna HTTP models do not support --mmproj");
-      return false;
-    }
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error, "Laguna HTTP models do not support speculative decoding yet (pass --speculative off)");
-      return false;
-    }
-    if (load_cancelled()) {
-      SetError(error, "load cancelled");
-      return false;
-    }
-    auto model = models::laguna::Model::Load(
-        model_path,
-        models::laguna::ModelOptions{
-            .max_context = max_context,
-            .kv_cache_quant = kv_cache_quant,
-            .load_cancel = load_cancel,
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create Laguna model: " + load_error);
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error, "Laguna HTTP models do not support the persistent disk cache");
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-
-
-  if (reader->GetMetadataString("general.architecture") == "inkling2") {
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        speculative_config.backend != TextSpeculativeBackend::kDSpark &&
-        speculative_config.backend != TextSpeculativeBackend::kMtp &&
-        speculative_config.backend != TextSpeculativeBackend::kDFlash) {
-      SetError(error,
-               "Inkling HTTP models support DSpark or DFlash2 speculative "
-               "decoding (--speculative dspark|dflash2 --dspark-model PATH) "
-               "or --speculative off");
-      return false;
-    }
-    const bool want_dspark =
-        speculative_config.backend == TextSpeculativeBackend::kDSpark ||
-        speculative_config.backend == TextSpeculativeBackend::kMtp ||
-        speculative_config.backend == TextSpeculativeBackend::kDFlash;
-    if (want_dspark && speculative_config.draft_model_path.empty()) {
-      SetError(error, "Inkling speculative decoding requires --dspark-model (or --mtp-model/--dflash-model)");
-      return false;
-    }
-    auto model = models::inkling::Model::Load(
-        model_path,
-        models::inkling::ModelOptions{
-            .max_context = max_context,
-            .kv_cache_quant = kv_cache_quant,
-            .kv_cache_quant_supplied = kv_cache_quant_supplied,
-            .vision_model_path = vision_model_path,
-            .dspark_model_path =
-                want_dspark ? speculative_config.draft_model_path
-                            : std::string{},
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create Inkling model: " + load_error);
-      return false;
-    }
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error, "Inkling HTTP models do not support the persistent disk cache");
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-
-  if (reader->GetMetadataString("general.architecture") == "llama") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "Llama HTTP models do not support --mmproj");
-      return false;
-    }
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error,
-               "Llama HTTP models do not support speculative decoding "
-               "(pass --speculative off)");
-      return false;
-    }
-    auto model = models::llama::Model::Load(
-        model_path,
-        models::llama::ModelOptions{
-            .max_context = max_context,
-            .kv_cache_quant = kv_cache_quant,
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create Llama model: " + load_error);
-      return false;
-    }
-    std::cerr << "[llama] kv_cache_quant=" << kv_cache_quant << '\n';
-    // Llama sessions expose no continuation snapshots, so there is no
-    // persistent disk-cache identity; the RAM pool owns every session.
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error,
-               "Llama HTTP models do not support the persistent disk cache");
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-
-  if (reader->GetMetadataString("general.architecture") == "lfm3") {
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error,
-               "LFM3 HTTP models do not support speculative decoding "
-               "(pass --speculative off)");
-      return false;
-    }
-    if (kv_cache_quant != "f16") {
-      SetError(error, "LFM3 HTTP models only support --kv-cache-quant f16");
-      return false;
-    }
-    auto model = models::lfm3::Model::Load(
-        model_path,
-        models::lfm3::ModelOptions{
-            .max_context = max_context,
-            .kv_cache_quant = kv_cache_quant,
-            .vision_model_path = vision_model_path,
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create LFM3 model: " + load_error);
-      return false;
-    }
-    std::cerr << "[lfm3] kv_cache_quant=" << kv_cache_quant
-              << " vision=" << (!vision_model_path.empty() ? "on" : "off")
-              << '\n';
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error,
-               "LFM3 HTTP models do not support the persistent disk cache");
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-
-  if (reader->GetMetadataString("general.architecture") == "gpt-oss") {
-    if (!vision_model_path.empty()) {
-      SetError(error, "GPT-OSS HTTP models do not support --mmproj");
-      return false;
-    }
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error,
-               "GPT-OSS HTTP models do not support speculative decoding "
-               "(MTP and draft backends have no serve path; pass "
-               "--speculative off)");
-      return false;
-    }
-    auto model = models::gptoss::Model::Load(
-        model_path,
-        models::gptoss::ModelOptions{
-            .max_context = max_context,
-            .kv_cache_quant = kv_cache_quant,
-        },
-        &load_error);
-    if (model == nullptr) {
-      SetError(error, "Failed to create GPT-OSS model: " + load_error);
-      return false;
-    }
-    if (!EnforceMoeContract("gptoss", models::gptoss::DescribeMoeGeometry(*model), models::gptoss::DescribeMoeKernels(), error)) return false;
-    std::cerr << "[gpt-oss] kv_cache_quant=" << kv_cache_quant << '\n';
-    // GPT-OSS sessions expose no continuation snapshots, so there is no
-    // persistent disk-cache identity; the RAM pool owns every session.
-    if (DiskCacheEnabled(resolved_disk_cache_config)) {
-      SetError(error,
-               "GPT-OSS HTTP models do not support the persistent disk cache");
-      return false;
-    }
-    return load(std::move(model), error, max_context, session_count,
-                prefill_policy, scheduler_policy, speculative_config,
-                std::move(resolved_disk_cache_config), ram_cache_config);
-  }
-  std::shared_ptr<models::qwen::vision::Encoder> vision;
-  try {
-    const auto qwen_embed_len =
-        reader->GetMetadataUint64("qwen35.embedding_length")
-            .value_or(reader->GetMetadataUint64("qwen35moe.embedding_length")
-                          .value_or(0));
-    if (qwen_embed_len == 5120 || qwen_embed_len == 2048 ||
-        qwen_embed_len == 2560) {
-      vision = models::qwen::vision::Encoder::Open(
-          model_path, vision_model_path,
-          static_cast<std::uint32_t>(qwen_embed_len));
-    } else if (!vision_model_path.empty()) {
-      throw std::invalid_argument(
-          "image input supports Qwen3.8-27B, Flash-Next, and Qwen3.5/Ornith 35B-A3B");
-    }
-  } catch (const std::exception& e) {
-    SetError(error, e.what());
-    return false;
-  }
-  Logger::Info("loader", "event=load_phase phase=target_weights " +
-                             Logger::MemoryStatus());
-  auto model =
-      hip::QwenGpuModel::CreateFromGguf(reader, &load_error, std::move(vision));
-  if (model == nullptr) {
-    SetError(error, "Failed to create GPU model: " + load_error);
-    return false;
-  }
-  if (DiskCacheEnabled(resolved_disk_cache_config) &&
-      resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
-      !FingerprintArtifact(
-          "Qwen", *reader,
-          &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
-    return false;
-  }
-  return load(std::move(model), error, max_context, session_count,
-              prefill_policy, scheduler_policy, speculative_config,
-              std::move(resolved_disk_cache_config), ram_cache_config,
-              kv_cache_quant, kv_cache_quant_supplied);
+  Impl::ArchLoadContext ctx{
+      .backend = *this,
+      .impl = *impl_,
+      .model_path = model_path,
+      .reader = reader,
+      .architecture = architecture,
+      .target_dev = target_dev,
+      .npu_quant = npu_quant,
+      .max_context = max_context,
+      .session_count = session_count,
+      .prefill_policy = prefill_policy,
+      .scheduler_policy = scheduler_policy,
+      .speculative_config = speculative_config,
+      .resolved_disk_cache_config = disk_cache_config,
+      .vision_model_path = vision_model_path,
+      .ram_cache_config = ram_cache_config,
+      .kv_cache_quant = kv_cache_quant,
+      .enable_yarn = enable_yarn,
+      .kv_cache_quant_supplied = kv_cache_quant_supplied,
+      .load_cancel = load_cancel,
+      .error = error,
+      .native_context =
+          native <= std::numeric_limits<std::uint32_t>::max()
+              ? static_cast<std::uint32_t>(native)
+              : 0u,
+  };
+  return arch_spec->load(ctx);
 #else
   (void)model_path;
   (void)max_context;
@@ -1382,7 +1542,6 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
     SetError(error, "Qwen GPU model must not be null");
     return false;
   }
-  if (!EnforceMoeContract("qwen", models::qwen::DescribeQwenMoeGeometry(*model), models::qwen::DescribeQwenMoeKernels(), error)) return false;
   if (max_context == 0)
     max_context = model->GetConfig().context_length;
   if (max_context < 2 || max_context > model->GetConfig().context_length) {
@@ -1527,7 +1686,6 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
         std::move(model), max_context, std::move(dflash_model),
         speculative_options, disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint, qwen_policy);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
     if (DiskCacheEnabled(disk_cache_config)) {
@@ -1539,16 +1697,10 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
     }
     Logger::Info("loader",
                  "event=load_phase phase=sessions " + Logger::MemoryStatus());
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::move(runner_disk_cache),
-        ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::move(runner_disk_cache), ram_cache_config,
+        error);
   } catch (const std::bad_alloc&) {
     SetError(error,
              "out of memory while allocating Qwen sessions for max_context=" +
@@ -1567,7 +1719,9 @@ bool InferenceBackend::load(
     TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
     TextSpeculativeConfig speculative_config,
     TextDiskCacheConfig disk_cache_config,
-    TextRunnerRamCacheOptions ram_cache_config) {
+    TextRunnerRamCacheOptions ram_cache_config,
+    std::optional<core::engine::AttentionGeometry> attention_geometry,
+    std::optional<core::engine::MoeGeometry> moe_geometry) {
   if (model == nullptr) {
     SetError(error, "DeepSeek model must not be null");
     return false;
@@ -1621,8 +1775,8 @@ bool InferenceBackend::load(
         std::move(model), max_context, use_dspark,
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
-        disk_cache_config.draft_model_artifact_fingerprint);
-    new_state->model_id = runner->Descriptor().model_id;
+        disk_cache_config.draft_model_artifact_fingerprint,
+        std::move(attention_geometry), std::move(moe_geometry));
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
     if (DiskCacheEnabled(disk_cache_config)) {
@@ -1632,16 +1786,10 @@ bool InferenceBackend::load(
           .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
       };
     }
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::move(runner_disk_cache),
-        ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::move(runner_disk_cache), ram_cache_config,
+        error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -1654,7 +1802,9 @@ bool InferenceBackend::load(
     TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
     TextSpeculativeConfig speculative_config,
     TextDiskCacheConfig disk_cache_config,
-    TextRunnerRamCacheOptions ram_cache_config) {
+    TextRunnerRamCacheOptions ram_cache_config,
+    std::optional<core::engine::AttentionGeometry> attention_geometry,
+    std::optional<core::engine::MoeGeometry> moe_geometry) {
   if (model == nullptr) {
     SetError(error, "DeepSeek41 model must not be null");
     return false;
@@ -1738,8 +1888,7 @@ bool InferenceBackend::load(
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint, ram_share,
-        session_count);
-    new_state->model_id = runner->Descriptor().model_id;
+        session_count, std::move(attention_geometry), std::move(moe_geometry));
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
     if (DiskCacheEnabled(disk_cache_config)) {
@@ -1749,16 +1898,10 @@ bool InferenceBackend::load(
           .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
       };
     }
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::move(runner_disk_cache),
-        ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::move(runner_disk_cache), ram_cache_config,
+        error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -1832,7 +1975,6 @@ bool InferenceBackend::load(
         speculative_config.max_draft_tokens,
         disk_cache_config.model_artifact_fingerprint,
         disk_cache_config.draft_model_artifact_fingerprint, kv_cache_quant);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
     if (DiskCacheEnabled(disk_cache_config)) {
@@ -1842,16 +1984,10 @@ bool InferenceBackend::load(
           .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
       };
     }
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::move(runner_disk_cache),
-        ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::move(runner_disk_cache), ram_cache_config,
+        error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -1919,17 +2055,10 @@ bool InferenceBackend::load(
                                 models::glimmer::kMaxDraftTokens);
     std::shared_ptr<void> shared_alias = shared_draft;
     auto runner = MakeGlimmerRunner(std::move(model), max_context, shared_alias, draft_tokens, vision_model_path);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::nullopt, ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -1978,17 +2107,10 @@ bool InferenceBackend::load(
     new_state->supports_images = false;
     auto runner =
         MakeGptOssRunner(std::move(model), max_context);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::nullopt, ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -2048,17 +2170,10 @@ bool InferenceBackend::load(
         std::move(model), max_context,
         want_dspark ? speculative_config.draft_model_path : std::string{},
         max_draft);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::nullopt, ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -2099,17 +2214,10 @@ bool InferenceBackend::load(
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = false;
     auto runner = MakeLagunaRunner(std::move(model), max_context);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::nullopt, ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -2158,17 +2266,10 @@ bool InferenceBackend::load(
     new_state->supports_images = false;
     auto runner =
         MakeLlamaRunner(std::move(model), max_context);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::nullopt, ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -2211,17 +2312,10 @@ bool InferenceBackend::load(
     new_state->sampling_defaults.supplied = {};
     new_state->supports_images = model->HasVision();
     auto runner = MakeLfm3Runner(std::move(model), max_context);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::nullopt, ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;
@@ -2289,17 +2383,10 @@ bool InferenceBackend::load(
         std::move(model), max_context,
         use_mtp ? speculative_config.draft_model_path : std::string{},
         use_mtp ? speculative_config.max_draft_tokens : 0u);
-    new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
-    auto runner_pool = std::make_shared<TextRunnerPool>(
-        std::move(runner), session_count, std::nullopt, ram_cache_config);
-    new_state->scheduler = std::make_shared<TextGenerationScheduler>(
-        std::move(runner_pool), prefill_policy, scheduler_policy);
-    {
-      const std::lock_guard<std::mutex> lock(impl_->state_mutex);
-      impl_->state = std::move(new_state);
-    }
-    return true;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
     return false;

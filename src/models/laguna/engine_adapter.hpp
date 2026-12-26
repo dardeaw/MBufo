@@ -78,6 +78,11 @@ class LagunaEngineModel final : public core::engine::EngineModel,
   std::shared_ptr<Model> model_;
 };
 
+[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
+[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
+[[nodiscard]] core::engine::MoeGeometry DescribeMoeGeometry(const Model& model);
+[[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
+
 }  // namespace mbufo::models::laguna
 
 #endif  // MBUFO_MODELS_LAGUNA_ENGINE_ADAPTER_HPP_

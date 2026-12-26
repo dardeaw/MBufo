@@ -31,8 +31,8 @@ std::vector<int> TakeTokens(ds41_tokens* tokens) {
 
 }  // namespace
 
-Model::Model(ds41_engine* engine, ModelOptions options)
-    : engine_(engine), options_(std::move(options)) {}
+Model::Model(ds41_engine* engine, ModelOptions options, std::string model_path)
+    : engine_(engine), options_(std::move(options)), model_path_(std::move(model_path)) {}
 
 void Model::ReleaseAllDeviceMemory() const {
   if (engine_ != nullptr) {
@@ -84,7 +84,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
 
-  return std::shared_ptr<Model>(new Model(engine, options));
+  return std::shared_ptr<Model>(new Model(engine, options, model_path));
 }
 
 std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,

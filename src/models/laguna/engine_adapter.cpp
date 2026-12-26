@@ -107,8 +107,8 @@ std::string LagunaEngineModel::ModelName() const {
   return model_->ModelName();
 }
 
-core::engine::AttentionGeometry LagunaEngineModel::AttentionGeometryInfo() const {
-  const auto& cfg = model_->weights().config;
+core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model) {
+  const auto& cfg = model.weights().config;
   core::engine::AttentionGeometry g;
   for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
     core::engine::AttentionGroup a;
@@ -122,22 +122,34 @@ core::engine::AttentionGeometry LagunaEngineModel::AttentionGeometryInfo() const
   return g;
 }
 
+core::engine::AttentionGeometry LagunaEngineModel::AttentionGeometryInfo() const {
+  return DescribeAttentionGeometry(*model_);
+}
+
 core::engine::ContinuationDeclaration LagunaEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
   return {ContinuationFeature::Yes(), ContinuationFeature::Yes(), ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
 }
 
-core::engine::AttentionKernelInfo LagunaEngineModel::AttentionKernelsInfo() const {
+core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   core::engine::AttentionKernelInfo k;
   k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate,
-              "laguna f16 SWA+per-head-gate decode", "", "", false};
+              "laguna f16 SWA+per-head-gate decode",
+              "F16 SWA with per-head attention gate; core dispatcher does not carry per-head gated softmax attention",
+              "", false};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate,
-               "laguna f16 SWA+per-head-gate prefill", "", "", false};
+               "laguna f16 SWA+per-head-gate prefill",
+               "F16 SWA with per-head attention gate; core WMMA prefill kernels do not carry per-head gated attention",
+               "", false};
   return k;
 }
 
-core::engine::MoeGeometry LagunaEngineModel::MoeGeometryInfo() const {
-  const auto& w = model_->weights();
+core::engine::AttentionKernelInfo LagunaEngineModel::AttentionKernelsInfo() const {
+  return DescribeAttentionKernels();
+}
+
+core::engine::MoeGeometry DescribeMoeGeometry(const Model& model) {
+  const auto& w = model.weights();
   const auto& cfg = w.config;
   core::engine::MoeGeometry g;
   g.experts = cfg.expert_count;
@@ -154,13 +166,21 @@ core::engine::MoeGeometry LagunaEngineModel::MoeGeometryInfo() const {
   return g;
 }
 
-core::engine::MoeKernelInfo LagunaEngineModel::MoeKernelsInfo() const {
+core::engine::MoeGeometry LagunaEngineModel::MoeGeometryInfo() const {
+  return DescribeMoeGeometry(*model_);
+}
+
+core::engine::MoeKernelInfo DescribeMoeKernels() {
   core::engine::MoeKernelInfo k;
   k.origin = core::engine::MoeKernelOrigin::kCoreRowDot;
   k.gate_up_kernel = "core LaunchDecodeMoeKQuant / RoutedF16Gemm";
   k.down_kernel = "core LaunchDecodeMoeKQuant / RoutedF16Gemm";
   k.masks_inactive_slots = true;
   return k;
+}
+
+core::engine::MoeKernelInfo LagunaEngineModel::MoeKernelsInfo() const {
+  return DescribeMoeKernels();
 }
 
 namespace {

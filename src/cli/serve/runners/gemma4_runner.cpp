@@ -886,6 +886,27 @@ public:
     return {"", "", {}};
   }
 
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    const auto moe_geom = models::gemma4::DescribeMoeGeometry(*model_);
+    const bool is_moe = moe_geom.moe_layers > 0;
+    RunnerContractDeclarations d;
+    d.engine_name = "gemma4";
+    d.moe = is_moe;
+    d.attention = true;
+    d.attention_geometry = models::gemma4::DescribeAttentionGeometry(*model_);
+    d.attention_kernels = models::gemma4::DescribeAttentionKernels();
+    d.moe_geometry = moe_geom;
+    if (is_moe) {
+      d.moe_kernels = models::gemma4::DescribeMoeKernels();
+    }
+    d.continuation = {
+        ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+        ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
+    return d;
+  }
+
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {
     std::vector<TextRunnerToken> tokens;

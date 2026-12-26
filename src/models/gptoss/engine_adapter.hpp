@@ -98,9 +98,11 @@ class GptossEngineModel final : public core::engine::EngineModel, public core::e
   std::shared_ptr<Model> model_;
 };
 
-/// The MoE contract declaration of a loaded model (also what mbufo serve checks when it loads one).
+/// The MoE and Attention contract declarations of a loaded model (also what mbufo serve checks when it loads one).
 [[nodiscard]] core::engine::MoeGeometry DescribeMoeGeometry(const Model& model);
 [[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
+[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
+[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
 
 }  // namespace mbufo::models::gptoss
 

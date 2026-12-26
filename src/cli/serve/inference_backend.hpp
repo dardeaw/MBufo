@@ -7,12 +7,15 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
+#include "src/core/engine/attention_contract.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 
 namespace mbufo::hip {
@@ -149,7 +152,11 @@ public:
             TextSchedulerPolicy scheduler_policy = {},
             TextSpeculativeConfig speculative_config = {},
             TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerRamCacheOptions ram_cache_config = {});
+            TextRunnerRamCacheOptions ram_cache_config = {},
+            std::optional<core::engine::AttentionGeometry> attention_geometry =
+                std::nullopt,
+            std::optional<core::engine::MoeGeometry> moe_geometry =
+                std::nullopt);
 
   /// Installs a previously loaded DeepSeek V4.1 model with request-owned
   /// sessions.
@@ -160,7 +167,11 @@ public:
             TextSchedulerPolicy scheduler_policy = {},
             TextSpeculativeConfig speculative_config = {},
             TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerRamCacheOptions ram_cache_config = {});
+            TextRunnerRamCacheOptions ram_cache_config = {},
+            std::optional<core::engine::AttentionGeometry> attention_geometry =
+                std::nullopt,
+            std::optional<core::engine::MoeGeometry> moe_geometry =
+                std::nullopt);
 
   /// Installs a previously loaded Qwen3.8-Flash-Next model with
   /// request-owned sessions, the model's tokenizer, and host-memory

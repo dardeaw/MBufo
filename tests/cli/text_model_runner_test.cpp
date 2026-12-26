@@ -140,6 +140,7 @@ class FakeFlashDecodeKernel final
     return "fake";
   }
 };
+
 }  // namespace
 
 class FakeRunner : public TextModelRunner {
@@ -2644,6 +2645,153 @@ void TestServerInstructionsAreFraming() {
   }
 }
 
+void TestContractValidationGateAcceptsValidAndRejectsBroken() {
+  using mbufo::core::engine::AttentionGroup;
+  using mbufo::core::engine::AttentionKernelInfo;
+  using mbufo::core::engine::AttentionKernelOrigin;
+  using mbufo::core::engine::AttentionKind;
+  using mbufo::core::engine::AttentionKvFormat;
+  using mbufo::core::engine::ContinuationFeature;
+  using mbufo::core::engine::MoeGeometry;
+  using mbufo::core::engine::MoeKernelInfo;
+  using mbufo::core::engine::MoeKernelOrigin;
+  using mbufo::server::RunnerContractDeclarations;
+  using mbufo::server::ValidateRunnerContracts;
+
+  class ContractRunner final : public SnapshotRunner {
+  public:
+    ContractRunner(std::shared_ptr<FakeStats> stats,
+                   RunnerContractDeclarations decl)
+        : SnapshotRunner(std::move(stats)), decl_(std::move(decl)) {}
+
+    [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+      auto d = SnapshotRunner::Descriptor();
+      d.capabilities.prefix_reuse = true;
+      return d;
+    }
+
+    [[nodiscard]] std::optional<RunnerContractDeclarations> ContractDeclarations()
+        const override {
+      return decl_;
+    }
+
+  private:
+    RunnerContractDeclarations decl_;
+  };
+
+  auto valid_decl = []() {
+    RunnerContractDeclarations d;
+    d.engine_name = "test-engine";
+    d.attention = true;
+    mbufo::core::engine::AttentionGeometry g;
+    AttentionGroup grp;
+    grp.kind = AttentionKind::kSoftmaxGqa;
+    grp.heads = 8;
+    grp.kv_heads = 2;
+    grp.head_dim = 64;
+    grp.kv_format = AttentionKvFormat::kF16;
+    g.AddLayer(grp);
+    d.attention_geometry = g;
+    AttentionKernelInfo k;
+    k.decode = {AttentionKernelOrigin::kCore, "core_flash", "", "", true};
+    k.prefill = {AttentionKernelOrigin::kCore, "core_wmma", "", "", false};
+    d.attention_kernels = k;
+    d.moe = true;
+    MoeGeometry mg;
+    const int q8_0 = static_cast<int>(mbufo::core::GgmlType::kQ8_0);
+    mg.AddLayer(q8_0, q8_0, q8_0);
+    mg.experts = 8;
+    mg.top_k = 2;
+    mg.hidden = 256;
+    mg.expert_ff = 512;
+    d.moe_geometry = mg;
+    MoeKernelInfo mk;
+    mk.origin = MoeKernelOrigin::kCoreRowDot;
+    mk.gate_up_kernel = "shared_gate_up";
+    mk.down_kernel = "shared_down";
+    mk.masks_inactive_slots = true;
+    mk.graph_capture_safe = true;
+    d.moe_kernels = mk;
+    d.continuation = {ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+                      ContinuationFeature::No("RAM snapshot only")};
+    return d;
+  };
+
+  {
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<ContractRunner>(stats, valid_decl());
+    Expect(ValidateRunnerContracts(*runner).ok(),
+           "valid contract declaration passes ValidateRunnerContracts");
+    TextRunnerPool pool(runner, 1);
+    Expect(stats->states_created == 1, "valid runner constructs TextRunnerPool");
+  }
+
+  auto expect_rejected = [](RunnerContractDeclarations bad_decl,
+                            std::string_view label) {
+    auto stats = std::make_shared<FakeStats>();
+    auto runner = std::make_shared<ContractRunner>(stats, std::move(bad_decl));
+    Expect(!ValidateRunnerContracts(*runner).ok(), label);
+    bool threw = false;
+    try {
+      TextRunnerPool pool(runner, 1);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    Expect(threw, label);
+    Expect(stats->states_created == 0,
+           "rejected runner must fail before state creation");
+  };
+
+  {
+    auto d = valid_decl();
+    d.engine_name.clear();
+    expect_rejected(std::move(d), "empty engine_name is rejected");
+  }
+  {
+    auto d = valid_decl();
+    d.attention_kernels->decode.row_invariant = false;
+    expect_rejected(std::move(d),
+                    "kCore decode without row_invariant is rejected");
+  }
+  {
+    auto d = valid_decl();
+    d.attention_kernels->decode.origin = AttentionKernelOrigin::kModelPrivate;
+    d.attention_kernels->decode.private_reason.clear();
+    expect_rejected(std::move(d),
+                    "kModelPrivate attention without private_reason is rejected");
+  }
+  {
+    auto d = valid_decl();
+    d.moe = true;
+    d.moe_geometry.reset();
+    expect_rejected(std::move(d),
+                    "moe == true with missing moe_geometry is rejected");
+  }
+  {
+    auto d = valid_decl();
+    d.moe = false;
+    expect_rejected(std::move(d),
+                    "moe == false with moe_layers > 0 is rejected");
+  }
+  {
+    auto d = valid_decl();
+    d.continuation = {ContinuationFeature::No("no snapshot"),
+                      ContinuationFeature::No("no fork"),
+                      ContinuationFeature::Yes()};
+    expect_rejected(
+        std::move(d),
+        "continuation component_cache == Yes without snapshot is rejected");
+  }
+  {
+    auto d = valid_decl();
+    d.continuation.snapshot =
+        ContinuationFeature::No("lies about ISnapshotCapable");
+    expect_rejected(
+        std::move(d),
+        "continuation snapshot == No on snapshot-capable runner is rejected");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2676,6 +2824,7 @@ int main() {
   TestRequestBindsAndClearsCancellation();
   TestBatchedAdvancePreservesIndependentRequests();
   TestResourceClaimsAreValidatedBeforeAllocation();
+  TestContractValidationGateAcceptsValidAndRejectsBroken();
   TestSnapshotForkAndUnsupportedCapabilities();
   TestSnapshotCacheBranchesOnePrefixIntoIndependentStates();
   std::ostringstream normal_log;

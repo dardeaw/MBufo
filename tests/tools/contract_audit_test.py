@@ -15,7 +15,7 @@ SPEC.loader.exec_module(AUDIT)
 
 
 class ContractAuditTest(unittest.TestCase):
-    def test_repo_passes_a0_invariants(self):
+    def test_repo_passes_a1_invariants(self):
         report = AUDIT.generate_audit(ROOT)
         errors = AUDIT.check_invariants(report)
         self.assertEqual(errors, [], errors)
@@ -29,8 +29,11 @@ class ContractAuditTest(unittest.TestCase):
         self.assertGreater(
             report["p0_tables"]["env_vars"]["unique_count"], 100
         )
-        self.assertGreater(
-            report["p0_tables"]["arch_branches"]["branch_count"], 10
+        self.assertEqual(
+            report["p0_tables"]["arch_branches"]["branch_count"], 0
+        )
+        self.assertGreaterEqual(
+            report["p0_tables"]["arch_branches"]["table_count"], 20
         )
         self.assertGreater(
             report["p0_tables"]["exceptions_and_refused"]["runner_macro_total"], 0

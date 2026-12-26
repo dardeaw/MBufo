@@ -15,6 +15,7 @@
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/lfm3/engine.hpp"
+#include "src/models/lfm3/engine_adapter.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
@@ -354,6 +355,21 @@ class Lfm3TextRunner final : public HipTextModelRunner,
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"<think>", "</think>", {"</think>"}};
+  }
+
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    RunnerContractDeclarations d;
+    d.engine_name = "lfm3";
+    d.moe = false;
+    d.attention = true;
+    d.attention_geometry = models::lfm3::DescribeAttentionGeometry(*model_);
+    d.attention_kernels = models::lfm3::DescribeAttentionKernels();
+    d.continuation = {
+        ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+        ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
+    return d;
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(

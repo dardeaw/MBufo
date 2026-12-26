@@ -72,6 +72,11 @@ class InklingEngineModel final : public core::engine::EngineModel,
   std::shared_ptr<Model> model_;
 };
 
+[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
+[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
+[[nodiscard]] core::engine::MoeGeometry DescribeMoeGeometry(const Model& model);
+[[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
+
 }  // namespace mbufo::models::inkling
 
 #endif  // MBUFO_MODELS_INKLING_ENGINE_ADAPTER_HPP_

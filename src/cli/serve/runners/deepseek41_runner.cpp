@@ -479,20 +479,24 @@ public:
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kDeepSeek;
   }
-  DeepSeek41TextRunner(std::shared_ptr<models::deepseek41flash::Model> model,
-                       std::uint32_t max_context, bool use_dspark,
-                       std::uint32_t max_draft_tokens,
-                       std::string artifact_fingerprint = {},
-                       std::string support_fingerprint = {},
-                       std::size_t ram_share_bytes = 0,
-                       std::size_t sessions = 1)
+  DeepSeek41TextRunner(
+      std::shared_ptr<models::deepseek41flash::Model> model,
+      std::uint32_t max_context, bool use_dspark,
+      std::uint32_t max_draft_tokens, std::string artifact_fingerprint = {},
+      std::string support_fingerprint = {}, std::size_t ram_share_bytes = 0,
+      std::size_t sessions = 1,
+      std::optional<core::engine::AttentionGeometry> attention_geometry =
+          std::nullopt,
+      std::optional<core::engine::MoeGeometry> moe_geometry = std::nullopt)
       : model_(std::move(model)),
         wide_(std::make_shared<DeepSeek41WidePrefill>(model_)),
         max_context_(max_context),
         use_dspark_(use_dspark),
         max_draft_tokens_(std::max(max_draft_tokens, 1u)),
         ram_share_bytes_(ram_share_bytes),
-        sessions_(sessions) {
+        sessions_(sessions),
+        attention_geometry_(std::move(attention_geometry)),
+        moe_geometry_(std::move(moe_geometry)) {
     if (!artifact_fingerprint.empty()) {
       if (use_dspark_ && !IsSha256Hex(support_fingerprint)) {
         throw std::invalid_argument(
@@ -1281,6 +1285,24 @@ public:
     restored.set_position(static_cast<std::size_t>(position));
   }
 
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    RunnerContractDeclarations d;
+    d.engine_name = "deepseek41flash";
+    d.moe = moe_geometry_.has_value() ? moe_geometry_->moe_layers > 0 : true;
+    d.attention = true;
+    d.attention_geometry = attention_geometry_;
+    d.attention_kernels = DescribeDeepSeek41AttentionKernels();
+    d.moe_geometry = moe_geometry_;
+    if (d.moe) {
+      d.moe_kernels = DescribeDeepSeek41MoeKernels();
+    }
+    d.continuation = {ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+                      ContinuationFeature::Yes()};
+    return d;
+  }
+
 private:
   std::shared_ptr<models::deepseek41flash::Model> model_;
   std::shared_ptr<DeepSeek41WidePrefill> wide_;
@@ -1288,6 +1310,8 @@ private:
   bool use_dspark_;
   std::uint32_t max_draft_tokens_;
   std::size_t ram_share_bytes_;
+  std::optional<core::engine::AttentionGeometry> attention_geometry_;
+  std::optional<core::engine::MoeGeometry> moe_geometry_;
   std::size_t sessions_;
   cache::Identity component_identity_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
@@ -1341,13 +1365,99 @@ std::shared_ptr<TextModelRunner> MakeDeepSeek41Runner(
     std::shared_ptr<models::deepseek41flash::Model> model,
     std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
     std::string artifact_fingerprint, std::string support_fingerprint,
-    std::size_t ram_share_bytes, std::size_t sessions) {
+    std::size_t ram_share_bytes, std::size_t sessions,
+    std::optional<core::engine::AttentionGeometry> attention_geometry,
+    std::optional<core::engine::MoeGeometry> moe_geometry) {
+  if ((!attention_geometry.has_value() || !moe_geometry.has_value()) &&
+      model != nullptr && !model->ModelPath().empty()) {
+    if (const auto reader = core::GgufReader::OpenFile(model->ModelPath(), nullptr)) {
+      if (!attention_geometry.has_value()) {
+        attention_geometry = DescribeDeepSeek41AttentionGeometry(*reader);
+      }
+      if (!moe_geometry.has_value()) {
+        moe_geometry = DescribeDeepSeek41MoeGeometry(*reader);
+      }
+    }
+  }
   return std::make_shared<DeepSeek41TextRunner>(
       std::move(model), max_context, use_dspark, max_draft_tokens,
       std::move(artifact_fingerprint), std::move(support_fingerprint),
-      ram_share_bytes, sessions);
+      ram_share_bytes, sessions, std::move(attention_geometry),
+      std::move(moe_geometry));
 }
 
 #endif
+
+core::engine::AttentionGeometry DescribeDeepSeek41AttentionGeometry(
+    const core::GgufReader& reader) {
+  auto u32 = [&](const char* key) {
+    return reader.GetMetadataUint32(key).value_or(0);
+  };
+  core::engine::AttentionGeometry g;
+  core::engine::AttentionGroup a;
+  a.kind = core::engine::AttentionKind::kMla;
+  a.heads = u32("deepseek41.attention.head_count");
+  a.kv_heads = u32("deepseek41.attention.head_count_kv");
+  a.head_dim = u32("deepseek41.attention.key_length");
+  a.kv_format = core::engine::AttentionKvFormat::kModelSpecific;
+  for (std::uint32_t i = 0; i < u32("deepseek41.block_count"); ++i) {
+    g.AddLayer(a);
+  }
+  return g;
+}
+
+core::engine::AttentionKernelInfo DescribeDeepSeek41AttentionKernels() {
+  core::engine::AttentionKernelInfo k;
+  k.decode = {core::engine::AttentionKernelOrigin::kModelPrivate,
+              "ds41 compressed MLA + indexer + decoder SWA replay decode",
+              "compressed MLA KV and candidate-block indexer; core "
+              "softmax-GQA kernels cannot serve it",
+              "", false};
+  k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate,
+               "ds41 compressed MLA + indexer prefill",
+               "compressed MLA KV and candidate-block indexer; core WMMA "
+               "prefill kernels cannot serve it",
+               "", false};
+  return k;
+}
+
+core::engine::MoeGeometry DescribeDeepSeek41MoeGeometry(
+    const core::GgufReader& reader) {
+  auto u32 = [&](const char* key) {
+    return reader.GetMetadataUint32(key).value_or(0);
+  };
+  core::engine::MoeGeometry g;
+  const std::uint32_t layers = u32("deepseek41.block_count");
+  const std::uint32_t experts = u32("deepseek41.expert_count");
+  if (experts == 0) return g;
+  for (std::uint32_t i = 0; i < layers; ++i) {
+    const std::string base = "blk." + std::to_string(i) + ".";
+    const auto* gate = reader.FindTensor(base + "ffn_gate_exps.weight");
+    const auto* up = reader.FindTensor(base + "ffn_up_exps.weight");
+    const auto* down = reader.FindTensor(base + "ffn_down_exps.weight");
+    if (gate == nullptr || up == nullptr || down == nullptr) continue;
+    g.AddLayer(static_cast<int>(gate->type), static_cast<int>(up->type),
+               static_cast<int>(down->type));
+  }
+  g.experts = experts;
+  g.top_k = u32("deepseek41.expert_used_count");
+  g.hidden = u32("deepseek41.embedding_length");
+  g.expert_ff = u32("deepseek41.expert_feed_forward_length");
+  g.shared_ff = g.expert_ff * u32("deepseek41.expert_shared_count");
+  return g;
+}
+
+core::engine::MoeKernelInfo DescribeDeepSeek41MoeKernels() {
+  core::engine::MoeKernelInfo k;
+  k.origin = core::engine::MoeKernelOrigin::kModelPrivate;
+  k.gate_up_kernel = "ds41 ds41_gemv / ds41_routed_f16 / mmq";
+  k.down_kernel = "ds41 ds41_gemv / ds41_routed_f16 / mmq";
+  k.private_reason =
+      "DeepSeek V4.1 Flash uses streamed expert weights with custom "
+      "vectorized GEMV and MMQ kernels";
+  k.masks_inactive_slots = true;
+  k.graph_capture_safe = true;
+  return k;
+}
 
 }  // namespace mbufo::server

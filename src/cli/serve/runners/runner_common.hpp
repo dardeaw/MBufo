@@ -118,6 +118,9 @@ public:
   HipTextModelRunner(HipTextModelRunner&&) = delete;
   HipTextModelRunner& operator=(HipTextModelRunner&&) = delete;
 
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override = 0;
+
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
     if (!probe_pending_) {
       // Clear the failed work unit's thread-local error before probing.

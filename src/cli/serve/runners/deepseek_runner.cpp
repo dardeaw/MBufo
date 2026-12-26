@@ -307,15 +307,20 @@ public:
   sampling::JsonConstraint::ToolFormat ToolFormat() const override {
     return sampling::JsonConstraint::ToolFormat::kDeepSeek;
   }
-  DeepSeekTextRunner(std::shared_ptr<models::deepseek_v4_flash::Model> model,
-                     std::uint32_t max_context, bool use_dspark,
-                     std::uint32_t max_draft_tokens,
-                     std::string artifact_fingerprint = {},
-                     std::string support_fingerprint = {})
+  DeepSeekTextRunner(
+      std::shared_ptr<models::deepseek_v4_flash::Model> model,
+      std::uint32_t max_context, bool use_dspark,
+      std::uint32_t max_draft_tokens, std::string artifact_fingerprint = {},
+      std::string support_fingerprint = {},
+      std::optional<core::engine::AttentionGeometry> attention_geometry =
+          std::nullopt,
+      std::optional<core::engine::MoeGeometry> moe_geometry = std::nullopt)
       : model_(std::move(model)),
         max_context_(max_context),
         use_dspark_(use_dspark),
-        max_draft_tokens_(std::max(max_draft_tokens, 1u)) {
+        max_draft_tokens_(std::max(max_draft_tokens, 1u)),
+        attention_geometry_(std::move(attention_geometry)),
+        moe_geometry_(std::move(moe_geometry)) {
     if (!artifact_fingerprint.empty()) {
       if (use_dspark_ && !IsSha256Hex(support_fingerprint)) {
         throw std::invalid_argument(
@@ -1004,11 +1009,34 @@ public:
   }
 
 private:
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    RunnerContractDeclarations d;
+    d.engine_name = "deepseek_v4_flash";
+    d.moe = moe_geometry_.has_value() ? moe_geometry_->moe_layers > 0 : true;
+    d.attention = true;
+    d.attention_geometry = attention_geometry_;
+    d.attention_kernels =
+        models::deepseek_v4_flash::DescribeAttentionKernels();
+    d.moe_geometry = moe_geometry_;
+    if (d.moe) {
+      d.moe_kernels = models::deepseek_v4_flash::DescribeMoeKernels();
+    }
+    d.continuation = {
+        ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+        ContinuationFeature::No(
+            "reuse goes through TextRunnerSnapshot; no cache::Adapter")};
+    return d;
+  }
+
   std::shared_ptr<models::deepseek_v4_flash::Model> model_;
   std::uint32_t max_context_;
   bool use_dspark_;
   std::uint32_t max_draft_tokens_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
+  std::optional<core::engine::AttentionGeometry> attention_geometry_;
+  std::optional<core::engine::MoeGeometry> moe_geometry_;
 };
 
 /// Derives the content identity that keys persistent continuations for one
@@ -1058,10 +1086,24 @@ bool FingerprintArtifactFile(std::string_view label,
 std::shared_ptr<TextModelRunner> MakeDeepSeekRunner(
     std::shared_ptr<models::deepseek_v4_flash::Model> model,
     std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
-    std::string artifact_fingerprint, std::string support_fingerprint) {
+    std::string artifact_fingerprint, std::string support_fingerprint,
+    std::optional<core::engine::AttentionGeometry> attention_geometry,
+    std::optional<core::engine::MoeGeometry> moe_geometry) {
+  if ((!attention_geometry.has_value() || !moe_geometry.has_value()) &&
+      model != nullptr && !model->ModelPath().empty()) {
+    if (const auto reader = core::GgufReader::OpenFile(model->ModelPath(), nullptr)) {
+      if (!attention_geometry.has_value()) {
+        attention_geometry = models::deepseek_v4_flash::DescribeAttentionGeometry(*reader);
+      }
+      if (!moe_geometry.has_value()) {
+        moe_geometry = models::deepseek_v4_flash::DescribeMoeGeometry(*reader);
+      }
+    }
+  }
   return std::make_shared<DeepSeekTextRunner>(
       std::move(model), max_context, use_dspark, max_draft_tokens,
-      std::move(artifact_fingerprint), std::move(support_fingerprint));
+      std::move(artifact_fingerprint), std::move(support_fingerprint),
+      std::move(attention_geometry), std::move(moe_geometry));
 }
 
 #endif

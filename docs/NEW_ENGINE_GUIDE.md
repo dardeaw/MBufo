@@ -41,6 +41,14 @@ them.
   `__half2float(*reinterpret_cast<const __half*>(...))` scale reads or
   `= __float2half(sc)` scale writes. Enforced by `tools/ci/check-kv-codec.py`
   (`check_kv_codec_test`).
+- **Serving contract gate & single dispatch table (CI-enforced)**: Every GPU
+  LLM runner derives from `HipTextModelRunner` and must implement
+  `ContractDeclarations()` (pure virtual on `HipTextModelRunner`). All serving
+  loads funnel through `InferenceBackend::Impl::PublishLoadedTextRunner(...)`
+  and `ValidateRunnerContracts(...)`, and all `general.architecture` routing
+  lives in `InferenceBackend::Impl::FindArchSpec` (`kArchLoaders[]`). Never add
+  ad-hoc `if (architecture == ...)` branches, ad-hoc `EnforceMoeContract` calls,
+  or duplicate `TextRunnerPool` publication blocks in `inference_backend.cpp`.
 - One canonical long option per behavior, no aliases. A successful
   optimization becomes the default without a new switch. Do not add new
   `MBUFO_*` environment variables as behavioral switches or A/B toggles; new env
@@ -66,13 +74,17 @@ them.
    implementation and identify components already present in sibling engines.
 2. **Declare the foundation fit** (section 2) before coding: attention
    groups, MoE geometry, quantization formats, continuation, speculation, KV
-   mode, and batching. Each answer maps to a contract below.
+   mode, and batching. Each answer maps to a contract and to
+   `RunnerContractDeclarations`.
 3. **Implement the package** `src/models/<model>`: `config`, `weights`,
-   `engine`, `kernels/`, `engine_adapter`, optional `draft_*`, CPU reference.
-4. **Wire serve & audit** (section 4): register runner, backend load path,
-   catalog/mapping, and `tools/ci/contract_audit.py`.
-5. **Verify** with static guards, CPU tests, numeric oracles, and the unified
-   live gate (section 5).
+   `engine`, `kernels/`, `engine_adapter` (exporting `Describe*` contract
+   helpers), optional `draft_*`, CPU reference.
+4. **Wire serve & audit** (section 4): implement `ContractDeclarations()` on the
+   runner, register in `kArchLoaders[]`, publish through
+   `PublishLoadedTextRunner(...)`, update catalog/mapping and
+   `tools/ci/contract_audit.py`.
+5. **Verify** with static guards, CPU tests (including contract gate negative
+   tests), numeric oracles, and the unified live gate (section 5).
 6. **Document and launch** (section 6).
 
 Port from upstream by reading it for kernels and numerics, then rebuilding the
@@ -82,27 +94,37 @@ and record them in `UPSTREAM.md`. Translate upstream build definitions onto
 
 ## 2. Foundation contracts
 
-### 2.1 Engine surface (`src/core/engine/engine_backend.hpp`, `engine_batch.hpp`)
+### 2.1 Runner & engine surface (`text_model_runner.hpp`, `engine_backend.hpp`, `engine_batch.hpp`)
 
-- `EngineModel` owns weights; `EngineSession` owns one conversation (`Sync`,
-  `Evaluate`, `Forward`, `Logits`, `Length`, `SampleGreedy`).
-  `EngineModel::Continuation()` is pure virtual so a new engine must declare its
-  cross-request state capability to compile.
-- Build `Sync` on `ClassifySyncPrefix` (`kInvalid`, `kIdentical`, `kAppend`,
-  `kReset`). A prompt extending committed history must append at
-  `history.size()`, never restart from 0. Rolling recurrent state (SSM, short
-  conv) resets on true divergence and appends on pure extension.
-- Wrap sessions in `SpeculativeSession` so every engine can be driven through
-  `DecodeStep`; engines without speculation return
-  `SupportsSpeculative() == false` and implement a plain greedy step.
-- Optional engine capabilities: `VisionCapable`, `SnapshotCapable`,
-  `AttentionCapable`, `MoeCapable`. Note that serve currently dispatches LLM
-  architectures in `src/cli/serve/inference_backend.cpp` and invokes
-  `EnforceMoeContract` on MoE paths; keep engine contracts consistent with the
-  serving runner.
-- Register engines in `engine_adapter.cpp` (`core::engine::EngineRegistrar`) and
-  ensure `EngineBackendInfo::moe` and `EngineBackendInfo::attention` agree with
-  the model's declared capabilities.
+- `TextModelRunner::ContractDeclarations()` exposes `RunnerContractDeclarations`
+  (`engine_name`, `attention`, `attention_geometry`, `attention_kernels`,
+  `moe`, `moe_geometry`, `moe_kernels`, `continuation`). It is pure virtual on
+  `HipTextModelRunner`, so every production GPU LLM runner must declare all
+  three contracts to compile.
+- `ValidateRunnerContracts(*runner)` is enforced both inside `ValidateRunner()`
+  (`TextRunnerPool` construction) and inside
+  `InferenceBackend::Impl::PublishLoadedTextRunner(...)` right before pool
+  creation. A missing or inconsistent declaration aborts load before sessions
+  are allocated:
+  - `engine_name` must be non-empty.
+  - `ValidateAttentionContract` must pass whenever `attention == true`.
+  - `ValidateMoeContract` must pass whenever `moe == true`; if `moe == false`,
+    `moe_geometry->moe_layers` must be `0`.
+  - `ValidateContinuationContract` must pass, `continuation.snapshot` must
+    match `Descriptor().capabilities.snapshot`, and
+    `continuation.runner_prefix_reuse` must match
+    `Descriptor().capabilities.prefix_reuse`.
+- Keep one shared `Describe*Geometry` / `Describe*Kernels` /
+  `Describe*Continuation` helper per model (typically exported from
+  `src/models/<model>/engine_adapter.hpp` and called by both `engine_adapter.cpp`
+  and `src/cli/serve/runners/<m>_runner.cpp`). Models without a separate
+  `engine_adapter` (such as `deepseek41flash` or `nemochonk`) declare their
+  `Describe*` helpers alongside their runner and forward GGUF / trunk metadata.
+- On the core engine surface (`EngineModel` / `EngineSession`),
+  `EngineModel::Continuation()` is pure virtual, `Sync` uses
+  `ClassifySyncPrefix`, `DecodeStep` wraps `SpeculativeSession`, and optional
+  `VisionCapable`, `SnapshotCapable`, `AttentionCapable`, `MoeCapable` are
+  registered in `EngineRegistrar`.
 
 ### 2.2 Attention contract (`attention_contract.hpp`)
 
@@ -112,20 +134,22 @@ kernel origin.
 
 - A model whose attention cannot be served by core kernels (MLA, linear or
   recurrent mixing, sparse/indexer attention, or an upstream kernel) declares
-  `kModelPrivate` with a mandatory `private_reason`. Hybrid models declare one
+  `kModelPrivate` with a non-empty `private_reason`. Hybrid models declare one
   group per kind (for example `kSoftmaxGqa` plus `kLinearRecurrent`).
-- Core kernels require softmax GQA geometry with `heads % kv_heads == 0`,
-  `head_dim % 32 == 0` for blocked Q8, and a **row-invariant** decode path
-  (row `r` of an `n`-row call equals the same row run alone, bitwise).
+- Core kernels (`AttentionKernelOrigin::kCore`) require softmax GQA geometry
+  with `heads % kv_heads == 0`, `head_dim % 32 == 0` for blocked Q8, and a
+  **row-invariant** decode path (`row_invariant = true`: row `r` of an `n`-row
+  call equals the same row run alone, bitwise).
 - Sliding-window layers see only `window` keys; the prefill chunk must be
   strictly smaller than the window (`ValidateChunkAgainstWindow`).
 
 ### 2.3 MoE contract (`moe_contract.hpp`)
 
-An MoE engine registers with `moe = true`, implements `MoeCapable`, and
-declares `MoeGeometry` (`moe_layers`, `experts`, `top_k`, `hidden`,
-`expert_ff`, `shared_ff`, per-layer gate/up/down formats) and `MoeKernelInfo`.
-Production loads verify this via `EnforceMoeContract`.
+An MoE-capable engine sets `moe = true` (when `moe_layers > 0`) and declares
+`MoeGeometry` (`moe_layers`, `experts`, `top_k`, `hidden`, `expert_ff`,
+`shared_ff`, per-layer gate/up/down formats) and `MoeKernelInfo`.
+`PublishLoadedTextRunner(...)` validates `ValidateMoeContract` and logs
+`[moe-contract]` at load.
 
 - Expert dots go through the shared row-dot layer
   (`core/quant/row_dot_traits.hpp`, `RowDot<F>`); private kernels require an
@@ -135,7 +159,9 @@ Production loads verify this via `EnforceMoeContract`.
   launch in decode MoE).
 - Formats must be sized for their row width (`QuantizedRowBytes`); declared
   bytes per token are cross-checked by `tools/bench/moe_contract_check`.
-- Dense variants of an MoE-capable engine report `moe_layers == 0`.
+- Hybrid families supporting both dense and MoE GGUFs (such as Gemma 4 and
+  Qwen) set `moe = moe_geometry.moe_layers > 0`; dense artifacts must leave
+  `moe_layers == 0`.
 
 ### 2.4 Quantization (`src/core/quant`, [QUANT_FORMATS.md](QUANT_FORMATS.md))
 
@@ -181,8 +207,10 @@ Provide three independent declarations (`Yes()` or `No(reason)`):
 Requirements from [KV-CACHE.md](KV-CACHE.md): checkpoints capture exact token
 boundaries; reused frontiers are frozen before prefill mutates them; admission is
 advisory; eviction never skips a victim; persistence identity covers model,
-tokenizer, template, layout, precision, and context policy. `Continuation()`
-must match `TextModelRunner::Descriptor()`.
+tokenizer, template, layout, precision, and context policy.
+`ContractDeclarations()->continuation` must agree with
+`TextModelRunner::Descriptor().capabilities` (`snapshot` and `prefix_reuse`), and
+enforcing `ISnapshotCapable` / `UsesComponentCache` agrees with both.
 
 ### 2.7 Speculative decoding (`src/core/speculative`)
 
@@ -200,11 +228,11 @@ must match `TextModelRunner::Descriptor()`.
 
 ### 2.8 Serving runner and batching (`src/cli/serve/text_model_runner.hpp`, [MIXED_BATCH.md](MIXED_BATCH.md))
 
-- Derive from `HipTextModelRunner` and provide either native implementations or
-  explicit fallback macros (`MBUFO_RUNNER_SERIAL_DECODE_BATCH`,
-  `MBUFO_RUNNER_SERIAL_ADVANCE_BATCH`, `MBUFO_RUNNER_NO_MIXED_BATCH`) for
-  `DecodeBatch`, `AdvanceBatch`, `AdvanceBatchWithPrefillChunk`, and
-  `DecodeBatchWithPrefillChunk`.
+- Derive from `HipTextModelRunner` (which requires `ContractDeclarations()`) and
+  provide either native implementations or explicit fallback macros
+  (`MBUFO_RUNNER_SERIAL_DECODE_BATCH`, `MBUFO_RUNNER_SERIAL_ADVANCE_BATCH`,
+  `MBUFO_RUNNER_NO_MIXED_BATCH`) for `DecodeBatch`, `AdvanceBatch`,
+  `AdvanceBatchWithPrefillChunk`, and `DecodeBatchWithPrefillChunk`.
 - `TextRunnerCapabilities` must reflect actual implemented hooks.
 - Merged decode+prefill steps must preserve completion correctness (greedy
   parity and declared logit bounds). Never claim batched speedups without
@@ -240,6 +268,7 @@ interface/contract below (`native` + verification evidence, or
 
 | Interface / flag | Where | Contract summary |
 |---|---|---|
+| `ContractDeclarations` / `ValidateRunnerContracts` | `src/cli/serve/text_model_runner.hpp`, `src/cli/serve/inference_backend.cpp` | Pure virtual on `HipTextModelRunner`; unified gate validates `Attention` / `MoE` / `Continuation` before `TextRunnerPool` creation inside `PublishLoadedTextRunner` and `ValidateRunner`. |
 | `TextRunnerCapabilities` | `src/cli/serve/text_model_runner.hpp` | Capabilities must match implemented hooks (`incremental_prefill`, `snapshot`, `fork`, `prefix_reuse`, `in_pass_checkpoint`, `prefill_marks`, `prefill_poll`, `partial_prefill_retention`, `prefill_rollback`, `mixed_prefill_decode`, `layered_prefill`, `multi_token_decode`, `batched_multi_token_decode`). |
 | `PrefillChunks` | `text_model_runner.hpp` | Concurrent multi-request prefill; default refuses cleanly (`MixedBatchRefused`). Implement natively only if measured 4-client prefill beats serial. |
 | `DecodeBatch`, `AdvanceBatch`, `AdvanceBatchWithPrefillChunk`, `DecodeBatchWithPrefillChunk` | `text_model_runner.hpp` | Native implementation or explicit `MBUFO_RUNNER_*` fallback macro. |
@@ -256,8 +285,9 @@ interface/contract below (`native` + verification evidence, or
 
 | Interface | Where | Purpose |
 |---|---|---|
-| `AttentionCapable` | `src/core/engine/attention_contract.hpp` | Attention groups, SWA, sinks, KV modes. |
-| `MoeCapable` | `src/core/engine/moe_contract.hpp` | MoE geometry and kernel compliance (`EnforceMoeContract`). |
+| `AttentionCapable` | `src/core/engine/attention_contract.hpp` | Attention groups, SWA, sinks, KV modes (`Describe*AttentionGeometry` / `DescribeAttentionKernels`). |
+| `MoeCapable` | `src/core/engine/moe_contract.hpp` | MoE geometry and kernel compliance (`Describe*MoeGeometry` / `Describe*MoeKernels`). |
+| `ContinuationDeclaration` | `src/core/engine/continuation_contract.hpp` | Snapshot, runner prefix reuse, and component-cache contract (`ValidateContinuationContract`). |
 | `SnapshotCapable` / `VisionCapable` | `src/core/engine/engine_batch.hpp` | Engine-level snapshot and vision interfaces. |
 | `IDraftBackend` / `IDraftBackendSnapshot` | `src/core/speculative/draft_backend.hpp` | Speculative draft head and rollback snapshot. |
 | `ISpeculativeTargetExecutor` | `src/core/speculative/speculative_verifier.hpp` | Target verification executor. |
@@ -274,7 +304,7 @@ src/models/<model>/
   config.{hpp,cpp}          # GGUF metadata -> config, fail naming the key
   weights.{hpp,cpp}         # tensor binding by name/shape/type, strict accepted lists
   engine.{hpp,cpp}          # Model, Session, kernel orchestration (no #ifdef members in .hpp)
-  engine_adapter.{hpp,cpp}  # EngineModel/EngineSession + EngineRegistrar
+  engine_adapter.{hpp,cpp}  # EngineModel/EngineSession + Describe* helpers + EngineRegistrar
   kernels/                  # HIP kernels using blocked_kv_codec.hpp & core/quant/
   draft_*.{hpp,cpp}         # optional speculative head(s)
   reference.{hpp,cpp}       # CPU reference for oracles
@@ -289,9 +319,10 @@ Mirror every registration point of an active sibling engine:
 | Place | What |
 | --- | --- |
 | Root `CMakeLists.txt` | `add_subdirectory`, link into `mbufo_llm_cli`, add runner source to both runner lists |
-| `src/cli/serve/runners/<m>_runner.cpp` | Runner implementation, capabilities, batch hooks, `ReasoningBudgetTags()` override if needed |
+| `src/models/<m>/engine_adapter.{hpp,cpp}` | Export `DescribeAttentionGeometry`, `DescribeAttentionKernels`, `DescribeMoeGeometry`, `DescribeMoeKernels` (or alongside runner if no adapter) |
+| `src/cli/serve/runners/<m>_runner.cpp` | `HipTextModelRunner` subclass implementing `ContractDeclarations()`, capabilities, batch hooks, `ReasoningBudgetTags()` override if needed |
 | `src/cli/serve/runners.hpp`, `runners/runner_common.{hpp,cpp}` | `Make<M>Runner` declaration, shared aliases |
-| `src/cli/serve/inference_backend.{hpp,cpp}` | Dispatch on `general.architecture`; explicit errors for unsupported flags (`--mmproj`, speculative, disk cache) |
+| `src/cli/serve/inference_backend.{hpp,cpp}` | Register GGUF architecture string in `InferenceBackend::Impl::FindArchSpec` (`kArchLoaders[]`); publish runner only via `PublishLoadedTextRunner(...)`; pass optional GGUF geometry into `load(...)` overloads |
 | `src/cli/serve/kv_defaults.hpp`, `model_admin_api.cpp` | KV mode defaults and restrictions |
 | `src/cli/serve/ui/model_admin.html` | Admin UI integration |
 | `src/core/reasoning.hpp` | `ReasoningFamily` and `CapabilityForFamily` |
@@ -299,7 +330,7 @@ Mirror every registration point of an active sibling engine:
 | `model_mapping.json` | Catalog id, task, engine, `match` (`gguf_arch`, filename patterns), `quant_formats`, `speculative`, `kv_cache`, routes |
 | `docs/MODEL_CATALOG.md`, `.zh-Hant.md`, `.zh-CN.md` | Keep model lists synchronized across all three catalogs |
 | `docs/models/README.md`, `docs/QUANT_FORMATS.md` | Model index row and accepted tensor formats |
-| `tests/server/kv_defaults_test.cpp`, `tests/models/snapshot/` | KV mode and snapshot round-trip regression coverage |
+| `tests/server/kv_defaults_test.cpp`, `tests/models/snapshot/`, `tests/cli/text_model_runner_test.cpp` | KV mode, snapshot round-trip, and `ValidateRunnerContracts` regression coverage |
 
 Startup production configuration (`startup_models`) is operator-owned and must
 not be altered during feature or engine development.
@@ -312,13 +343,13 @@ oracle, and the bundled live server gate before reporting ready:
 | Layer | Evidence / command |
 | --- | --- |
 | Blocked-KV codec guard | `python3 tools/ci/check-kv-codec.py --repo .` (0 non-grandfathered violations) |
-| Contract & ABI audit | `python3 tools/ci/contract_audit.py --repo . --check` (0 header `#ifdef` data members, 13+ LLM matrix coverage) |
-| Docs & PR CPU suite | `python3 tools/ci/check-docs.py`, `cmake --preset cpu-test && cmake --build build/cpu-test --target check-pr` (both NPU ON and OFF builds clean) |
+| Contract & ABI audit | `python3 tools/ci/contract_audit.py --repo . --check` (0 header `#ifdef` data members, 13+ LLM runner `ContractDeclarations()`, `0` scattered arch branches in `inference_backend.cpp`, all LLM runners routed via `PublishLoadedTextRunner`) |
+| Docs & PR CPU suite | `python3 tools/ci/check-docs.py`, `cmake --preset cpu-test && cmake --build build/cpu-test --target check-pr` (includes `ValidateRunnerContracts` unit tests; both NPU ON and OFF builds clean) |
 | Format check | `python3 tools/ci/check-format.py` (clean formatting on changed C++/HIP files) |
-| Loader / metadata | Malformed/truncated fixtures fail cleanly naming tensor and type |
+| Loader / metadata | Malformed/truncated fixtures and inconsistent contract declarations fail cleanly before session allocation |
 | Tokenizer / template | Exact token ID match against reference on fixed prompts |
 | Kernel / prefill oracle | `mbufo bench llm -m <model> --validate-prefill 128` (`finite=1`, `scalar_winner_rank<=3` / model cosine check) |
-| Attention / state / MoE | `tools/bench/moe_contract_check`, `tools/bench/attn_contract_check`, SWA boundaries, snapshot round-trip |
+| Attention / state / MoE | `tools/bench/moe_contract_check`, `tools/bench/attn_contract_check`, `[moe-contract]` load log, SWA boundaries, snapshot round-trip |
 | Live 5-gate verification | Isolated port check via `tools/ci/verify_live_gate.py` (or `PYTHONPATH=tools python3 -m mbufo.verify`) covering `/health` + `/v1/models` + `/admin/models`, clean output & no leaked control tags, streaming/non-streaming tool calls & round-trip, prompt cache reuse (`cached_repeat` + `cached_extend` + multi-turn `tool_loop_cache`, zero `reservation_mismatch`), speculative `draft_tokens > 0`, and vision color split (or HTTP 4xx rejection on text-only models) |
 | Memory cleanup | Before loading each model and after stopping test servers, verify GPU VRAM & host RAM returned cleanly and no stray test processes remain |
 
@@ -345,6 +376,9 @@ Follow [RELEASING.md "Model launch"](RELEASING.md#model-launch) and verify:
 
 - [ ] Section 2.10 table completed in `docs/models/<model>/README.md` (`native` +
       proof, or `not supported: <reason>`).
+- [ ] `ContractDeclarations()` implemented on the `HipTextModelRunner` subclass,
+      GGUF architecture registered in `kArchLoaders[]`, and load wired via
+      `PublishLoadedTextRunner(...)`.
 - [ ] Attention groups, MoE geometry, formats, continuation, speculation, KV
       modes, and batching documented in the model card.
 - [ ] Registered in `tools/ci/contract_audit.py` and `model_mapping.json`.

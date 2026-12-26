@@ -148,6 +148,9 @@ class GlimmerEngineModel final : public core::engine::EngineModel, public core::
   std::shared_ptr<Model> model_;
 };
 
+[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
+[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
+
 }  // namespace mbufo::models::glimmer
 
 #endif  // MBUFO_MODELS_GLIMMER_ENGINE_ADAPTER_HPP_

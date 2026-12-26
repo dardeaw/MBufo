@@ -7,9 +7,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/gguf_reader.hpp"
 #include "src/core/speculative/speculative_verifier.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/models/deepseek_v4_flash/engine.hpp"
@@ -40,13 +42,27 @@ namespace mbufo::server {
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeDeepSeekRunner(
     std::shared_ptr<models::deepseek_v4_flash::Model> model,
     std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
-    std::string artifact_fingerprint, std::string support_fingerprint);
+    std::string artifact_fingerprint, std::string support_fingerprint,
+    std::optional<core::engine::AttentionGeometry> attention_geometry =
+        std::nullopt,
+    std::optional<core::engine::MoeGeometry> moe_geometry = std::nullopt);
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeDeepSeek41Runner(
     std::shared_ptr<models::deepseek41flash::Model> model,
     std::uint32_t max_context, bool use_dspark, std::uint32_t max_draft_tokens,
     std::string artifact_fingerprint, std::string support_fingerprint,
-    std::size_t ram_share_bytes = 0, std::size_t sessions = 1);
+    std::size_t ram_share_bytes = 0, std::size_t sessions = 1,
+    std::optional<core::engine::AttentionGeometry> attention_geometry =
+        std::nullopt,
+    std::optional<core::engine::MoeGeometry> moe_geometry = std::nullopt);
+
+[[nodiscard]] core::engine::AttentionGeometry
+DescribeDeepSeek41AttentionGeometry(const core::GgufReader& reader);
+[[nodiscard]] core::engine::AttentionKernelInfo
+DescribeDeepSeek41AttentionKernels();
+[[nodiscard]] core::engine::MoeGeometry DescribeDeepSeek41MoeGeometry(
+    const core::GgufReader& reader);
+[[nodiscard]] core::engine::MoeKernelInfo DescribeDeepSeek41MoeKernels();
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeFlashNextRunner(
     std::shared_ptr<models::qwen38_flash_next::Model> model,

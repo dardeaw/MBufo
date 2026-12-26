@@ -73,6 +73,7 @@
 #include "src/models/inkling/engine.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/llama/engine.hpp"
+#include "src/models/llama/engine_adapter.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
@@ -396,6 +397,21 @@ public:
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"", "", {}};
+  }
+
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    RunnerContractDeclarations d;
+    d.engine_name = "llama";
+    d.moe = false;
+    d.attention = true;
+    d.attention_geometry = models::llama::DescribeAttentionGeometry(*model_);
+    d.attention_kernels = models::llama::DescribeAttentionKernels();
+    d.continuation = {
+        ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+        ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
+    return d;
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(

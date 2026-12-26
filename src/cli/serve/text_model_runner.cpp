@@ -22,6 +22,86 @@
 
 namespace mbufo::server {
 
+RunnerValidationReport ValidateRunnerContracts(const TextModelRunner& runner) {
+  RunnerValidationReport report;
+  const auto descriptor = runner.Descriptor();
+  const auto decl = runner.ContractDeclarations();
+  if (!decl.has_value()) {
+    report.problems.push_back(
+        "runner '" + descriptor.model_id +
+        "' returned no contract declarations (Attention / MoE / Continuation)");
+    return report;
+  }
+  const std::string tag =
+      decl->engine_name.empty() ? descriptor.model_id : decl->engine_name;
+  if (decl->engine_name.empty()) {
+    report.problems.push_back(
+        "runner '" + descriptor.model_id +
+        "' contract declaration must set non-empty engine_name");
+  }
+  if (decl->attention) {
+    if (!decl->attention_geometry.has_value() ||
+        !decl->attention_kernels.has_value()) {
+      report.problems.push_back(
+          "engine '" + tag +
+          "' declares attention == true but omitted geometry or kernel info");
+    } else {
+      const auto attn = core::engine::ValidateAttentionContract(
+          *decl->attention_geometry, *decl->attention_kernels);
+      for (const auto& problem : attn.problems) {
+        report.problems.push_back(
+            "engine '" + tag + "' violates the attention contract: " + problem);
+      }
+    }
+  }
+  if (decl->moe) {
+    if (!decl->moe_geometry.has_value() || !decl->moe_kernels.has_value()) {
+      report.problems.push_back(
+          "engine '" + tag +
+          "' declares moe == true but omitted MoeGeometry or MoeKernelInfo");
+    } else {
+      const auto moe = core::engine::ValidateMoeContract(*decl->moe_geometry,
+                                                         *decl->moe_kernels);
+      for (const auto& problem : moe.problems) {
+        report.problems.push_back(
+            "engine '" + tag + "' violates the MoE contract: " + problem);
+      }
+    }
+  } else if (decl->moe_geometry.has_value() &&
+             decl->moe_geometry->moe_layers > 0) {
+    report.problems.push_back(
+        "engine '" + tag +
+        "' declares moe == false (dense) but reports moe_layers > 0");
+  }
+
+  const auto cont =
+      core::engine::ValidateContinuationContract(decl->continuation);
+  for (const auto& problem : cont.problems) {
+    report.problems.push_back(
+        "engine '" + tag + "' violates the continuation contract: " + problem);
+  }
+  if (decl->continuation.snapshot.supported() !=
+      descriptor.capabilities.snapshot) {
+    report.problems.push_back(
+        "engine '" + tag + "' continuation.snapshot (" +
+        std::string(core::engine::ContinuationSupportName(
+            decl->continuation.snapshot.support)) +
+        ") disagrees with Descriptor().capabilities.snapshot (" +
+        std::string(descriptor.capabilities.snapshot ? "true" : "false") + ")");
+  }
+  if (decl->continuation.runner_prefix_reuse.supported() !=
+      descriptor.capabilities.prefix_reuse) {
+    report.problems.push_back(
+        "engine '" + tag + "' continuation.runner_prefix_reuse (" +
+        std::string(core::engine::ContinuationSupportName(
+            decl->continuation.runner_prefix_reuse.support)) +
+        ") disagrees with Descriptor().capabilities.prefix_reuse (" +
+        std::string(descriptor.capabilities.prefix_reuse ? "true" : "false") +
+        ")");
+  }
+  return report;
+}
+
 std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
@@ -347,6 +427,12 @@ ValidatedRunner ValidateRunner(std::shared_ptr<TextModelRunner> runner,
   if (runner->FlashDecodeKernel().Name().empty()) {
     throw std::invalid_argument(
         "text runner flash decode kernel must have a name");
+  }
+  if (runner->ContractDeclarations().has_value()) {
+    const auto contract = ValidateRunnerContracts(*runner);
+    if (!contract.ok()) {
+      throw std::invalid_argument(contract.problems.front());
+    }
   }
   auto resources = runner->ResourceClaim();
   const auto per_state_reservation = PerStateReservationBytes(resources);

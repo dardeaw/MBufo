@@ -126,12 +126,14 @@ public:
   /// Routes image positions with the MoE gates' image bias, for image
   /// prompts; enable it before creating sessions.
   [[nodiscard]] bool EnableImageRouting(std::string* error_msg = nullptr);
+  [[nodiscard]] const std::string& ModelPath() const noexcept { return model_path_; }
 
 private:
-  Model(ds41_engine* engine, ModelOptions options);
+  Model(ds41_engine* engine, ModelOptions options, std::string model_path);
 
   mutable ds41_engine* engine_ = nullptr;
   ModelOptions options_;
+  std::string model_path_;
 
   friend class Session;
 };

@@ -73,6 +73,7 @@
 #include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
+#include "src/models/glimmer/engine_adapter.hpp"
 #include "src/models/gptoss/engine.hpp"
 #include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
@@ -850,6 +851,23 @@ public:
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"", "", {}};
+  }
+
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    RunnerContractDeclarations d;
+    d.engine_name = "glimmer";
+    d.moe = false;
+    d.attention = true;
+    d.attention_geometry =
+        models::glimmer::DescribeAttentionGeometry(*model_);
+    d.attention_kernels = models::glimmer::DescribeAttentionKernels();
+    d.continuation = {
+        ContinuationFeature::No("disabled while DFlash draft state is active"),
+        ContinuationFeature::No("disabled while DFlash draft state is active"),
+        ContinuationFeature::No("no cache::Adapter")};
+    return d;
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
@@ -1871,6 +1889,16 @@ public:
     descriptor.capabilities.prefill_poll = true;
     descriptor.capabilities.in_pass_checkpoint = true;
     return descriptor;
+  }
+
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    auto d = GlimmerTextRunner::ContractDeclarations();
+    d->continuation = {
+        ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+        ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
+    return d;
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> Snapshot(

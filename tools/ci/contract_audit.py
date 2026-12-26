@@ -371,6 +371,14 @@ def scan_p0_arch_branches(repo: Path) -> dict:
                 "arch": m.group(1),
                 "statement": line.strip()[:140],
             })
+    table_entries = []
+    for idx, line in enumerate(text.splitlines(), 1):
+        m = re.search(
+            r'\{\s*"([^"]+)"\s*,\s*(?:true|false)\s*,\s*(?:true|false)\s*,\s*&Load[A-Za-z0-9_]+\s*\}',
+            line,
+        )
+        if m:
+            table_entries.append({"line": idx, "arch": m.group(1)})
     mapping_path = repo / "model_mapping.json"
     mapping_archs = []
     if mapping_path.is_file():
@@ -390,10 +398,13 @@ def scan_p0_arch_branches(repo: Path) -> dict:
                     if a not in seen:
                         seen.add(a)
                         mapping_archs.append(a)
+    distinct = sorted(set(e["arch"] for e in table_entries) | set(b["arch"] for b in branches))
     return {
         "branch_count": len(branches),
-        "distinct_arches": sorted(set(b["arch"] for b in branches)),
+        "table_count": len(table_entries),
+        "distinct_arches": distinct,
         "branches": branches,
+        "table_entries": table_entries,
         "model_mapping_arches": sorted(mapping_archs),
     }
 
@@ -403,6 +414,8 @@ def scan_baseline_crosschecks(repo: Path) -> dict:
     enforce_moe_calls = []
     validate_attn_prod = []
     validate_cont_prod = []
+    validate_runner_calls = []
+    publish_runner_calls = []
     engine_reg_create_prod = []
     pinned_helpers = []
     legacy_staging = []
@@ -419,6 +432,10 @@ def scan_baseline_crosschecks(repo: Path) -> dict:
                 validate_attn_prod.append(f"{rel}:{idx}")
             if "ValidateContinuationContract(" in line and "core/engine/" not in rel:
                 validate_cont_prod.append(f"{rel}:{idx}")
+            if "ValidateRunnerContracts(" in line and "text_model_runner.hpp" not in rel:
+                validate_runner_calls.append(f"{rel}:{idx}")
+            if "PublishLoadedTextRunner(" in line and rel == "src/cli/serve/inference_backend.cpp":
+                publish_runner_calls.append(f"{rel}:{idx}")
             if "EngineRegistry::Instance().Create(" in line and "core/engine/" not in rel:
                 engine_reg_create_prod.append(f"{rel}:{idx}")
             if "pinned_copy.hpp" in line:
@@ -444,6 +461,8 @@ def scan_baseline_crosschecks(repo: Path) -> dict:
             "enforce_moe_contract_prod_calls": enforce_moe_calls,
             "validate_attention_prod_calls": validate_attn_prod,
             "validate_continuation_prod_calls": validate_cont_prod,
+            "validate_runner_contracts_calls": validate_runner_calls,
+            "publish_loaded_text_runner_calls": publish_runner_calls,
         },
         "reasoning_budget_tags": {
             "base_default": '{"<think>", "</think>", {"</think>"}}',
@@ -475,6 +494,7 @@ def build_engine_matrix(repo: Path, kv_grandfathered: set[str]) -> list[dict]:
             has_moe = "MoeCapable" in adapter_text
 
         has_cont = "ContinuationCapable" in adapter_text or "Continuation(" in adapter_text
+        has_runner_decl = "ContractDeclarations()" in runner_text
         macros = re.findall(r"\b(MBUFO_RUNNER_[A-Z0-9_]+)\b", runner_text)
         has_rb_override = "ReasoningBudgetTags()" in runner_text
 
@@ -487,6 +507,7 @@ def build_engine_matrix(repo: Path, kv_grandfathered: set[str]) -> list[dict]:
             "applicable": True,
             "has_l0_adapter": bool(spec["adapter"]),
             "runner_file": spec["runner"],
+            "runner_contract_declarations": has_runner_decl,
             "l0_attention_capable": has_attn,
             "l0_moe_capable": has_moe if spec["moe_expected"] else "N/A (dense)",
             "l0_continuation_capable": has_cont,
@@ -506,8 +527,8 @@ def generate_audit(repo: Path) -> dict:
     cross = scan_baseline_crosschecks(repo)
     matrix = build_engine_matrix(repo, set(kv["grandfathered_files"]))
     return {
-        "schema_version": 1,
-        "phase": "A0",
+        "schema_version": 2,
+        "phase": "A1",
         "guards": {
             "kv_codec": kv,
             "header_ifdef_members": hdr_ifdefs,
@@ -536,6 +557,25 @@ def check_invariants(report: dict) -> list[str]:
             )
     if len(report["llm_matrix"]) != 13:
         errors.append(f"expected 13 LLM engines in matrix, got {len(report['llm_matrix'])}")
+    for row in report["llm_matrix"]:
+        if not row["runner_contract_declarations"]:
+            errors.append(f"runner missing ContractDeclarations() (A1): {row['engine']} ({row['runner_file']})")
+    p0a = report["p0_tables"]["arch_branches"]
+    if p0a["branch_count"] != 0:
+        errors.append(
+            f"scattered arch branches in inference_backend.cpp (P0-3/A1): expected 0, found {p0a['branch_count']}"
+        )
+    if p0a["table_count"] < 20:
+        errors.append(
+            f"kArchLoaders table entries too few: expected >= 20, found {p0a['table_count']}"
+        )
+    b1 = report["baseline_crosschecks"]["b1_gate"]
+    if not b1["validate_runner_contracts_calls"]:
+        errors.append("ValidateRunnerContracts() gate not wired in production paths")
+    if len(b1["publish_loaded_text_runner_calls"]) < 12:
+        errors.append(
+            f"expected >= 12 PublishLoadedTextRunner() sites in inference_backend.cpp, found {len(b1['publish_loaded_text_runner_calls'])}"
+        )
     return errors
 
 
@@ -547,13 +587,15 @@ def format_summary(report: dict) -> str:
     p0a = report["p0_tables"]["arch_branches"]
     b1 = report["baseline_crosschecks"]["b1_gate"]
     rb = report["baseline_crosschecks"]["reasoning_budget_tags"]
+    decl_ok = sum(1 for r in report["llm_matrix"] if r["runner_contract_declarations"])
     lines = [
-        "=== MBufo Contract Audit (Phase A0 Read-Only Baseline) ===",
+        f"=== MBufo Contract Audit (Phase {report['phase']}) ===",
         f"B3  kv_codec: {kv['violation_count']} violations, {kv['grandfathered_hit_count']} grandfathered hits",
         f"B18 header #ifdef data members: {len(hdrs)}",
+        f"A1  LLM runner ContractDeclarations: {decl_ok}/{len(report['llm_matrix'])}; ValidateRunnerContracts sites: {len(b1['validate_runner_contracts_calls'])}; PublishLoadedTextRunner calls: {len(b1['publish_loaded_text_runner_calls'])}",
         f"P0-1 MixedBatchRefused: {p0e['mixed_batch_refused_total']} sites ({p0e['mixed_batch_refused_throw_catch']} throw/catch), *refused out-params: {p0e['refused_out_param_total']} across {len(p0e['refused_out_param_files'])} files, MBUFO_RUNNER_* macros: {p0e['runner_macro_total']}",
         f"P0-2 MBUFO_* getenv: {p0v['unique_count']} unique ({p0v['behavioral_count']} behavioral, {p0v['diagnostic_count']} diagnostic), {p0v['total_calls']} calls",
-        f"P0-3 inference_backend.cpp arch branches: {p0a['branch_count']} hits ({len(p0a['distinct_arches'])} arches: {', '.join(p0a['distinct_arches'])})",
+        f"P0-3 inference_backend.cpp scattered branches: {p0a['branch_count']}, kArchLoaders entries: {p0a['table_count']} ({len(p0a['distinct_arches'])} arches)",
         f"B1  EngineRegistry::Create prod calls: {len(b1['engine_registry_create_prod_calls'])}; EnforceMoeContract: {len(b1['enforce_moe_contract_prod_calls'])}; ValidateAttention: {len(b1['validate_attention_prod_calls'])}; ValidateContinuation: {len(b1['validate_continuation_prod_calls'])}",
         f"ReasoningBudgetTags base={rb['base_default']}, runner overrides={rb['runner_override_count']}",
         f"Matrix coverage: {len(report['llm_matrix'])} LLM engines + {len(report['non_llm_modalities'])} non-LLM modalities",

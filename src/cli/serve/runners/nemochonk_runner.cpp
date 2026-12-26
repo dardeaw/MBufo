@@ -29,6 +29,7 @@
 #include "src/core/speculative/speculative_verifier.hpp"
 #include "src/models/nemochonk/nemochonk_engine.hpp"
 #include "src/models/nemochonk/nemochonk_speculative.hpp"
+#include "src/models/nemochonk/nemochonk_weights.hpp"
 #include "src/models/nemochonk/text/nemochonk_chat_template.hpp"
 #include "src/models/nemochonk/text/nemochonk_tokenizer.hpp"
 #include "src/models/nemochonk/vision.hpp"
@@ -518,6 +519,96 @@ public:
   }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"", "", {}};
+  }
+
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::AttentionGeometry;
+    using core::engine::AttentionGroup;
+    using core::engine::AttentionKernelInfo;
+    using core::engine::AttentionKernelOrigin;
+    using core::engine::AttentionKind;
+    using core::engine::AttentionKvFormat;
+    using core::engine::ContinuationFeature;
+    using core::engine::MoeGeometry;
+    using core::engine::MoeKernelInfo;
+    using core::engine::MoeKernelOrigin;
+
+    std::string bind_err;
+    const auto weights =
+        nc::TrunkWeights::Bind(owner_->engine().reader(), &bind_err);
+    if (!weights.has_value()) {
+      return std::nullopt;
+    }
+
+    AttentionGeometry attn;
+    MoeGeometry moe;
+    moe.experts = nc::Config::kExperts;
+    moe.top_k = nc::Config::kExpertsUsed;
+    moe.hidden = nc::Config::kLatent;
+    moe.expert_ff = nc::Config::kExpertFf;
+    moe.shared_ff = nc::Config::kExpertFf;
+    for (const auto& bw : weights->blocks) {
+      AttentionGroup a;
+      if (bw.kind.mixer == nc::Mixer::kGdp) {
+        a.kind = AttentionKind::kLinearRecurrent;
+        a.heads = nc::Config::kGdpHeads;
+        a.kv_heads = nc::Config::kGdpHeads;
+        a.head_dim = nc::Config::kGdpKey;
+      } else {
+        a.kind = AttentionKind::kSoftmaxGqa;
+        a.heads = nc::Config::kHeads;
+        a.kv_heads = 1u;
+        a.head_dim = nc::Config::kHeadDim;
+      }
+      a.kv_format = AttentionKvFormat::kModelSpecific;
+      attn.AddLayer(a);
+
+      if (bw.kind.ffn == nc::Ffn::kMoe) {
+        moe.AddLayer(static_cast<int>(bw.moe.up_exps->type),
+                     static_cast<int>(bw.moe.up_exps->type),
+                     static_cast<int>(bw.moe.down_exps->type));
+      }
+    }
+
+    AttentionKernelInfo attn_k;
+    attn_k.decode = {
+        AttentionKernelOrigin::kModelPrivate,
+        "nemochonk hybrid Gated DeltaProduct + indexed sparse MQA decode",
+        "sparse indexer top-k MQA paired with Gated DeltaProduct recurrent "
+        "blocks; core softmax-GQA kernels cannot serve either",
+        "", false};
+    attn_k.prefill = {
+        AttentionKernelOrigin::kModelPrivate,
+        "nemochonk hybrid Gated DeltaProduct + indexed sparse MQA prefill",
+        "sparse indexer top-k MQA paired with Gated DeltaProduct recurrent "
+        "blocks; core WMMA prefill kernels cannot serve either",
+        "", false};
+
+    MoeKernelInfo moe_k;
+    moe_k.origin = MoeKernelOrigin::kModelPrivate;
+    moe_k.gate_up_kernel =
+        "nemochonk latent subspace down/up + MXFP4 routed gate/up";
+    moe_k.down_kernel =
+        "nemochonk MXFP4 routed down + shared expert ColQ8 weighted scatter";
+    moe_k.private_reason =
+        "latent MoE routes through rank-768 projection and custom MXFP4 "
+        "expert tiles outside core RowDot";
+    moe_k.masks_inactive_slots = true;
+    moe_k.graph_capture_safe = true;
+
+    RunnerContractDeclarations d;
+    d.engine_name = "nemochonk";
+    d.moe = moe.moe_layers > 0;
+    d.attention = true;
+    d.attention_geometry = std::move(attn);
+    d.attention_kernels = std::move(attn_k);
+    d.moe_geometry = std::move(moe);
+    d.moe_kernels = std::move(moe_k);
+    d.continuation = {
+        ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+        ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
+    return d;
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(

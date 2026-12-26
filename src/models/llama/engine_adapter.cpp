@@ -158,7 +158,7 @@ core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model) {
 
 core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   core::engine::AttentionKernelInfo k;
-  k.decode = {core::engine::AttentionKernelOrigin::kCore, "core attention dispatcher (blocked split-K for Q8 KV, F16 split-K)", "", "", false};
+  k.decode = {core::engine::AttentionKernelOrigin::kCore, "core attention dispatcher (blocked split-K for Q8 KV, F16 split-K)", "", "", true};
   k.prefill = {core::engine::AttentionKernelOrigin::kCore, "core attention dispatcher (flash WMMA GQA)", "", "", false};
   return k;
 }
