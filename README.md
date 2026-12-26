@@ -39,22 +39,22 @@ Models are split by execution backend (**GPU** and **NPU**) and category, ordere
 
 | Category | Models (newest → oldest) |
 | --- | --- |
-| **Chat / Coding / Reasoning** | Mistral 5 Nano (95B-A7B) · Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B · Swift Qwen4-35B-A3B · Agent-Venus (125BA6B / 35BA3B) · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
+| **Chat / Coding / Reasoning** | Mistral 5 Nano (95B-A7B)<br>Muse Glimmer 1.5 (30B)<br>Qwen4-35B-A3B<br>Swift Qwen4-35B-A3B<br>Agent-Venus (125BA6B / 35BA3B)<br>Inkling-2-Mini (26B-A5.4B)<br>DeepSeek V4.1 / V4 Flash<br>Tiel-Coder / Cyber-Tiel-Coder (35B-A3B)<br>Ornith-1.5-35B-A3B<br>Qwen3.8 Flash-Next (125B-A6B)<br>Qwen3.8 27B<br>Laguna 2.1 (XS / S)<br>Qwen3.6-35B-A3B<br>Gemma 4 (26B-A4B / 12B / E4B / E2B)<br>Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B)<br>GPT-OSS (120B / 20B)<br>Llama-3.1-8B |
 | **Vision (VLM)** | LFM3-VL-2B *(GGUF + mmproj)* |
-| **Embedding & Reranking** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 |
-| **Image / Video / Music** | Qwen-Image-2.1 · YuE2-3B · MiniMax H3 |
+| **Embedding & Reranking** | EmbeddingGemma 2<br>Qwen3-Embedding 0.6B<br>Qwen3-Reranker 0.6B<br>bge-reranker-v2-m3<br>bge-m3 |
+| **Image / Video / Music** | Qwen-Image-2.1<br>YuE2-3B<br>MiniMax H3 |
 
 ### NPU (+ CPU Heterogeneous, XDNA2)
 
 | Category | Models (newest → oldest) |
 | --- | --- |
-| **Multimodal LLM** *(via `/v1/vision`)* | Qwen3.5-4B Opus-Distilled v2 *(reasoning distill + stock ViT)* · Qwen3.5 (4B / 2B) |
-| **Vision (VLM)** | LFM3-VL-2B · Qwen3-VL-2B · InternVL2.5-1B |
-| **OCR** | PP-OCRv5 · GOT-OCR2 |
-| **Audio (ASR / TTS)** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
+| **Multimodal LLM** *(via `/v1/vision`)* | Qwen3.5-4B Opus-Distilled v2 *(reasoning distill + stock ViT)*<br>Qwen3.5 (4B / 2B) |
+| **Vision (VLM)** | LFM3-VL-2B<br>Qwen3-VL-2B<br>InternVL2.5-1B |
+| **OCR** | PP-OCRv5<br>GOT-OCR2 |
+| **Audio (ASR / TTS)** | Qwen3-ASR 1.7B<br>Qwen3-TTS 12Hz 1.7B<br>Whisper-V3-Turbo |
 | **Decision** | D3-Decide (lite / nano / mini / turbo / ultra) |
-| **Embedding & Reranking** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 · SigLIP (base / so400m) |
-| **Image Generation** | **FLUX.2-klein-4B** (recommended) · Z-Image-Turbo · MOSS-Image-SFT |
+| **Embedding & Reranking** | EmbeddingGemma 2<br>Qwen3-Embedding 0.6B<br>Qwen3-Reranker 0.6B<br>bge-reranker-v2-m3<br>bge-m3<br>SigLIP (base / so400m) |
+| **Image Generation** | **FLUX.2-klein-4B** (recommended)<br>Z-Image-Turbo<br>MOSS-Image-SFT |
 
 ---
 

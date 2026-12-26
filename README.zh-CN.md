@@ -39,22 +39,22 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 
 | 类别 | 模型（新 → 旧） |
 | --- | --- |
-| **对话／编程／推理** | Mistral 5 Nano (95B-A7B) · Muse Glimmer 1.5 (30B) · Qwen4-35B-A3B · Swift Qwen4-35B-A3B · Agent-Venus (125BA6B / 35BA3B) · Inkling-2-Mini (26B-A5.4B) · DeepSeek V4.1 / V4 Flash · Tiel-Coder / Cyber-Tiel-Coder (35B-A3B) · Ornith-1.5-35B-A3B · Qwen3.8 Flash-Next (125B-A6B) · Qwen3.8 27B · Laguna 2.1 (XS / S) · Qwen3.6-35B-A3B · Gemma 4 (26B-A4B / 12B / E4B / E2B) · Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B) · GPT-OSS (120B / 20B) · Llama-3.1-8B |
+| **对话／编程／推理** | Mistral 5 Nano (95B-A7B)<br>Muse Glimmer 1.5 (30B)<br>Qwen4-35B-A3B<br>Swift Qwen4-35B-A3B<br>Agent-Venus (125BA6B / 35BA3B)<br>Inkling-2-Mini (26B-A5.4B)<br>DeepSeek V4.1 / V4 Flash<br>Tiel-Coder / Cyber-Tiel-Coder (35B-A3B)<br>Ornith-1.5-35B-A3B<br>Qwen3.8 Flash-Next (125B-A6B)<br>Qwen3.8 27B<br>Laguna 2.1 (XS / S)<br>Qwen3.6-35B-A3B<br>Gemma 4 (26B-A4B / 12B / E4B / E2B)<br>Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B)<br>GPT-OSS (120B / 20B)<br>Llama-3.1-8B |
 | **视觉（VLM）** | LFM3-VL-2B *(GGUF + mmproj)* |
-| **向量嵌入与重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 |
-| **图像／影音／音乐** | Qwen-Image-2.1 · YuE2-3B · MiniMax H3 |
+| **向量嵌入与重排** | EmbeddingGemma 2<br>Qwen3-Embedding 0.6B<br>Qwen3-Reranker 0.6B<br>bge-reranker-v2-m3<br>bge-m3 |
+| **图像／影音／音乐** | Qwen-Image-2.1<br>YuE2-3B<br>MiniMax H3 |
 
 ### NPU（+ CPU 异构，XDNA2）
 
 | 类别 | 模型（新 → 旧） |
 | --- | --- |
 | **多模态 LLM** *（经 `/v1/vision`）* | Qwen3.5-4B Opus-Distilled v2 *（推理蒸馏 + 原厂 ViT）* · Qwen3.5 (4B / 2B) |
-| **视觉（VLM）** | LFM3-VL-2B · Qwen3-VL-2B · InternVL2.5-1B |
-| **OCR** | PP-OCRv5 · GOT-OCR2 |
-| **语音（ASR / TTS）** | Qwen3-ASR 1.7B · Qwen3-TTS 12Hz 1.7B · Whisper-V3-Turbo |
+| **视觉（VLM）** | LFM3-VL-2B<br>Qwen3-VL-2B<br>InternVL2.5-1B |
+| **OCR** | PP-OCRv5<br>GOT-OCR2 |
+| **语音（ASR / TTS）** | Qwen3-ASR 1.7B<br>Qwen3-TTS 12Hz 1.7B<br>Whisper-V3-Turbo |
 | **决策** | D3-Decide (lite / nano / mini / turbo / ultra) |
-| **向量嵌入与重排** | EmbeddingGemma 2 · Qwen3-Embedding 0.6B · Qwen3-Reranker 0.6B · bge-reranker-v2-m3 · bge-m3 · SigLIP (base / so400m) |
-| **生图** | MOSS-Image-SFT · FLUX.2-klein-4B · Z-Image-Turbo |
+| **向量嵌入与重排** | EmbeddingGemma 2<br>Qwen3-Embedding 0.6B<br>Qwen3-Reranker 0.6B<br>bge-reranker-v2-m3<br>bge-m3<br>SigLIP (base / so400m) |
+| **生图** | MOSS-Image-SFT<br>FLUX.2-klein-4B<br>Z-Image-Turbo |
 
 ---
 
