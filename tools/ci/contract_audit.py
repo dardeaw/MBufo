@@ -607,11 +607,25 @@ def scan_a2_attention_golden(repo: Path) -> dict:
         if not has_kv:
             uncovered_llm_loaders.append(f"{arch}:{fn_name}")
     baseline_ok = sum(1 for e in engines if e.get("meets_kv_baseline"))
+    exempt_engines = []
+    unexempt_baseline_gaps = []
+    for e in engines:
+        if e.get("meets_kv_baseline"):
+            continue
+        reason = str(e.get("baseline_gap_reason", "")).strip()
+        expiry = str(e.get("exemption_expiry", "")).strip()
+        if e.get("baseline_exempt") is True and reason and expiry:
+            exempt_engines.append(e.get("engine"))
+        else:
+            unexempt_baseline_gaps.append(e.get("engine"))
     return {
         "present": True,
         "engine_count": len(engines),
         "engine_names": [e.get("engine") for e in engines],
         "baseline_ok": baseline_ok,
+        "exempt_count": len(exempt_engines),
+        "exempt_engines": exempt_engines,
+        "unexempt_baseline_gaps": unexempt_baseline_gaps,
         "warn_only_gaps": len(engines) - baseline_ok,
         "serve_early_kv_rewrites": early_rewrites,
         "resolve_arch_kv_calls": resolve_arch_kv_calls,
@@ -850,6 +864,12 @@ def check_invariants(report: dict) -> list[str]:
         actual_names = sorted(a2.get("engine_names", []))
         if actual_names != expected_names:
             errors.append(f"attention_golden.json engines mismatch: expected {expected_names}, got {actual_names}")
+        unexempt = a2.get("unexempt_baseline_gaps", [])
+        if unexempt:
+            errors.append(
+                "attention_golden.json engines failing KV baseline without formal exemption "
+                f"(baseline_exempt=true + non-empty baseline_gap_reason + exemption_expiry): {unexempt}"
+            )
     if a2.get("serve_early_kv_rewrites", 1) != 0:
         errors.append(f"serve.cpp still mutates kv_cache_quant/spec_kv to q8 prematurely ({a2['serve_early_kv_rewrites']})")
     if a2.get("kv_grid_env_mutations", 0) != 0:
@@ -923,7 +943,7 @@ def format_summary(report: dict) -> str:
         f"B18 header #ifdef data members: {len(hdrs)}",
         f"OOP runners={oop.get('runner_count', 0)}, unregistered={len(oop.get('unregistered_runner_files', []))}, violations={len(oop.get('violations', []))}, empty_reasons={len(oop.get('empty_reason_hits', []))}, adapters_hip_coupled={len(oop.get('adapter_hip_coupled', []))}",
         f"A1  LLM runner ContractDeclarations: {decl_ok}/{len(report['llm_matrix'])}; ValidateRunnerContracts sites: {len(b1['validate_runner_contracts_calls'])}; PublishLoadedTextRunner calls: {len(b1['publish_loaded_text_runner_calls'])}",
-        f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/13 (baseline_ok={a2.get('baseline_ok', 0)}, warn_gap={a2.get('warn_only_gaps', 0)}); llm_kv_loaders={a2.get('llm_loader_count', 0)} (uncovered={len(a2.get('uncovered_llm_loaders', []))}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
+        f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/13 (baseline_ok={a2.get('baseline_ok', 0)}, exempt={a2.get('exempt_count', 0)}, unexempt_gap={len(a2.get('unexempt_baseline_gaps', []))}); llm_kv_loaders={a2.get('llm_loader_count', 0)} (uncovered={len(a2.get('uncovered_llm_loaders', []))}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
         f"A3  B-interfaces: {len(a3.get('b_interfaces', []))}/5; ProbeRunner={a3.get('probe_runner_defined', False)}; ops(mixed={cov.get('MixedBatchOps', 0)},joint={cov.get('JointPrefillOps', 0)},decode={cov.get('BatchedDecodeOps', 0)},adv={cov.get('BatchedAdvanceOps', 0)},coop={cov.get('CooperativePrefillOps', 0)})",
         f"P0-1 MixedBatchRefused: {p0e['mixed_batch_refused_total']} sites ({p0e['mixed_batch_refused_throw_catch']} throw/catch), *refused out-params: {p0e['refused_out_param_total']} across {len(p0e['refused_out_param_files'])} files, MBUFO_RUNNER_* macros: {p0e['runner_macro_total']}",
         f"P0-2 MBUFO_* getenv: {p0v['unique_count']} unique ({p0v['behavioral_count']} behavioral, {p0v['diagnostic_count']} diagnostic), {p0v['total_calls']} calls",

@@ -68,7 +68,21 @@ them. A port that "works" through private plumbing is rejected.
   `core::engine::BatchExecStatus` (`kExecuted`, `kRefused`, `kError`) and
   expose supported optional execution paths only via `MixedBatchOps()`,
   `JointPrefillOps()`, `BatchedDecodeOps()`, `BatchedAdvanceOps()`, and
-  `CooperativePrefillOps()`.
+  `CooperativePrefillOps()`. Runners must **never** call `SerialDecodeBatch`
+  or `SerialAdvanceBatch` directly; `TextRunnerPool` owns serial fallback on
+  `BatchExecStatus::kRefused`.
+- **Explicit KV 4-bit options & hard KV baseline CI gate (CI-enforced)**:
+  `ResolveArchKv(...)` passes explicit `ModelOptions::kv_key_4bit` /
+  `kv_value_4bit` flags into each engine loader — never mutate `MBUFO_KV_Q4` /
+  `MBUFO_KV_V4` in `inference_backend.cpp` (`kv_grid_env_mutations == 0`).
+  Every engine in `tests/contracts/attention_golden.json` must meet
+  `kKvBaseline` (`f16`, `q8`, `k8v4`) or carry a formal exemption
+  (`baseline_exempt: true`, non-empty `baseline_gap_reason`, and
+  `exemption_expiry`).
+- **Non-empty tool-call ID boundary guard**: Serialization and streaming
+  boundaries (`ToolCallsJson` and `StreamingToolCalls::Update`) ensure every
+  emitted `ParsedToolCall::id` is non-empty by filling empty IDs with
+  `RandomId("call_")`.
 - One canonical long option per behavior, no aliases. A successful
   optimization becomes the default without a new switch. Do not add `MBUFO_*`
   environment variables as A/B or rollback switches; if a probe is needed, it
@@ -195,8 +209,16 @@ kernel origin, split-K origin, and KV mode support (`KvSupport`):
   - If the frozen default `k8v4` is not in `native_modes`, `fallback_reason`
     **must** be non-empty.
   - If `(native_modes & kKvBaseline) != kKvBaseline`, `baseline_gap_reason`
-    **must** be non-empty. Missing baseline modes log a `[WARN] [kv]` notice
-    during validation.
+    **must** be non-empty. In `tests/contracts/attention_golden.json`,
+    `contract_audit.py --check` hard-rejects any engine missing `kKvBaseline`
+    unless it carries `baseline_exempt: true`, non-empty `baseline_gap_reason`,
+    and non-empty `exemption_expiry`.
+  - Current matrix coverage: 9 engines declare `kKvAllFive` (`gemma4`,
+    `glimmer`, `gptoss`, `laguna`, `lfm3`, `llama`, `qwen`, `qwen35moe`,
+    `qwen38_flash_next`); `inkling` declares `kKvBaseline` (keys intentionally
+    stay >= 8-bit for post-RoPE outliers; explicit `k4v8`/`q4` are rejected at
+    load); 3 heterogeneous architectures carry formal exemptions
+    (`deepseek_v4_flash`, `deepseek41flash`, `nemochonk`).
   - Any explicit mode mapping shortcut in `explicit_mappings` must declare both
     valid endpoints and a non-empty `reason`.
 
@@ -238,8 +260,10 @@ validates `ValidateMoeContract` and logs `[moe-contract]` at load.
 
 - Modes are `f16`, `q8`, `k8v4`, `k4v8`, `q4`; the frozen default is in
   `src/cli/serve/kv_defaults.hpp` (`kDefaultKvQuant`, currently `k8v4`, K4 key
-  rotation `adaptive`). 4-bit grids ride the blocked-Q8 codec and are
-  process-global, so they apply to every loaded model.
+  rotation `adaptive`). `ResolveArchKv(...)` passes explicit per-engine
+  `ModelOptions::kv_key_4bit` / `kv_value_4bit` flags instead of mutating
+  `MBUFO_KV_Q4` / `MBUFO_KV_V4` process environment variables (legacy env reads
+  remain only as standalone `std::nullopt` fallbacks).
 - **Strict KV resolution (`ResolveArchKv` / `ResolveKvMode`)**:
   - CLI `--kv-quant` and `/admin/load` `kv_cache_quant` preserve the raw mode
     string and exact `supplied` flag (`serve.cpp`) without prematurely
@@ -254,11 +278,16 @@ validates `ValidateMoeContract` and logs `[moe-contract]` at load.
     `KvSupport`. Every loader logs `[kv-contract] <arch>: effective=<mode> ...`.
 - Blocked Q8 needs `head_dim % 32 == 0`. Use the shared blocked KV layer
   (`core/compute/attention/blocked_kv.hpp`, `blocked_kv_codec.hpp`, blocked
-  split-K, attention dispatcher). An engine that stores only F16 (as Laguna
-  and DeepSeek do) must be listed in `Describe*KvSupport()`,
-  `tests/contracts/attention_golden.json`, `DefaultKvQuantForArchitecture`,
-  and `model_admin_api.cpp`, and its catalog `kv_cache` list must say
-  `["f16"]`.
+  split-K, attention dispatcher). Engines with model-private F16 attention
+  kernels (`laguna`, `lfm3`) store per-layer blocked quantized KV buffers and
+  dequantize through a single shared F16 staging pair per session so all 5
+  modes save VRAM cleanly without rewriting attention kernels. A heterogeneous
+  engine that stores only F16 or compressed latent KV (as `deepseek_v4_flash`,
+  `deepseek41flash`, and `nemochonk` do) must be listed in
+  `Describe*KvSupport()`, `tests/contracts/attention_golden.json` (with
+  `baseline_exempt: true`, `baseline_gap_reason`, and `exemption_expiry`),
+  `DefaultKvQuantForArchitecture`, and `model_admin_api.cpp`, and its catalog
+  `kv_cache` list must say `["f16"]`.
 - **No codec forks**: Check `tools/ci/check-kv-codec.py` when touching codec
   code (`LoadScaleF16` / `StoreScaleF16` only; no raw `__half2float` /
   `__float2half` scale reads/writes), and keep the catalog `kv_cache` values
@@ -324,8 +353,8 @@ acceptable at launch if written in the model card.
   `RunnerPlan`):
   - `MixedBatchOps()` -> `const MixedBatchCapable*` (`AdvanceBatchWithPrefillChunk`, `DecodeBatchWithPrefillChunk` returning `BatchExecStatus`).
   - `JointPrefillOps()` -> `const JointPrefillCapable*` (`PrefillChunks` returning `BatchExecStatus`, `MaxLanes()`).
-  - `BatchedDecodeOps()` -> `const BatchedDecodeCapable*` (`DecodeBatch`, `MaxWidth()`). Return `nullptr` when speculative decode is disabled; `TextRunnerPool::DecodeBatch` falls back to `BatchedAdvanceOps()` or `SerialDecodeBatch(*runner, decodes)`.
-  - `BatchedAdvanceOps()` -> `const BatchedAdvanceCapable*` (`AdvanceBatch`, `MaxWidth()`). Return `nullptr` for `SerialAdvanceBatch(*runner, advances)` fallback.
+  - `BatchedDecodeOps()` -> `const BatchedDecodeCapable*` (`DecodeBatch(const..., std::vector<TextDecodeStep>* steps_out)` returning `BatchExecStatus`, `MaxWidth()`). Return `nullptr` when speculative decode is disabled; `TextRunnerPool::DecodeBatch` falls back to `BatchedAdvanceOps()` or `SerialDecodeBatch(*runner, decodes)` on `kRefused`. Runners never call `SerialDecodeBatch` directly.
+  - `BatchedAdvanceOps()` -> `const BatchedAdvanceCapable*` (`AdvanceBatch(...)` returning `BatchExecStatus`, `MaxWidth()`). Return `nullptr` or `kRefused` for `TextRunnerPool`'s `SerialAdvanceBatch(*runner, advances)` fallback. Runners never call `SerialAdvanceBatch` directly.
   - `CooperativePrefillOps()` -> `const CooperativePrefillCapable*` (`SupportsYield()`, `SupportsPoll()`, `SupportsRollback()`, `SupportsMarks()`).
 - `ValidateRunnerContracts(*runner)` enforces bidirectional parity between
   `Descriptor().capabilities` and `ProbeRunner(*runner)`:
@@ -353,8 +382,11 @@ acceptable at launch if written in the model card.
   for a family live in that family's directory.
 - Register the reasoning family (`src/core/reasoning.hpp`, `CapabilityForFamily`),
   implement `reasoning_capability()` on the runner (pure virtual), and register
-  the chat dialect if the model has thinking or tool-call markup. Check tool
-  calling end to end with `tools/ci/verify_live_gate.py`-style probes.
+  the chat dialect if the model has thinking or tool-call markup. Ensure
+  tool-call serialization preserves non-empty IDs (`ToolCallsJson` and
+  `StreamingToolCalls::Update` fill empty `ParsedToolCall::id` with
+  `RandomId("call_")`). Check tool calling end to end with
+  `tools/ci/verify_live_gate.py`-style probes.
 - **Important `ReasoningBudgetTags()` default**:
   `TextModelRunner::ReasoningBudgetTags()` defaults to returning
   `{"<think>", "</think>", {"</think>"}}` — **not** empty tags. Engines that do
@@ -465,7 +497,7 @@ Smallest check that covers the change; model-level checks before performance.
 | Layer | Evidence |
 | --- | --- |
 | Blocked-KV codec guard | `python3 tools/ci/check-kv-codec.py --repo .` (0 non-grandfathered violations) |
-| Contract, ABI & B-interface audit | `python3 tools/ci/contract_audit.py --repo . --check` (0 header `#ifdef` data members, all LLM runner `ContractDeclarations()` & `AttentionDeclaration()`, `0` scattered arch branches in `inference_backend.cpp`, all LLM loaders via `ResolveArchKv`/`ResolveKvMode` + `PublishLoadedTextRunner`, `5/5` B interfaces, `ProbeRunner`, `0` `MBUFO_RUNNER_*` macros, `0` `MixedBatchRefused`, `0` `*refused` out-params) |
+| Contract, ABI & B-interface audit | `python3 tools/ci/contract_audit.py --repo . --check` (0 header `#ifdef` data members, all LLM runner `ContractDeclarations()` & `AttentionDeclaration()`, `0` scattered arch branches in `inference_backend.cpp`, `0` `MBUFO_KV_*` env mutations in `inference_backend.cpp`, all LLM loaders via `ResolveArchKv`/`ResolveKvMode` + `PublishLoadedTextRunner`, `unexempt_gap=0` in `attention_golden.json`, `5/5` B interfaces, `ProbeRunner`, `0` runner-local `Serial*` fallback calls, `0` `MBUFO_RUNNER_*` macros, `0` `MixedBatchRefused`, `0` `*refused` out-params) |
 | Docs, format & CPU PR suite | `python3 tools/ci/check-docs.py`, `python3 tools/ci/check-format.py`, `cmake --preset cpu-test && cmake --build build/cpu-test --target check-pr -j 16`, and `cmake --build build/linux-npu --target mbufo -j 16` |
 | Loader / metadata / KV rejection | malformed and truncated fixtures; refusal message names tensor and type; unsupported explicit `--kv-quant` rejects before loading weights; unsupplied logs `[kv-contract] <arch>: effective=...` |
 | Tokenizer / template | exact token IDs against the reference on fixed prompts |
@@ -507,7 +539,8 @@ build, registration, smoke on an isolated port, docs, known gaps) and add:
 - [ ] Section 2.10 table filled in for every row (`native` + proof, or `not supported` + reason).
 - [ ] Section 2 answers written in the model card (attention groups, split-K origin, MoE geometry, formats, continuation, speculation, KV modes, batching).
 - [ ] `ContractDeclarations()` and `AttentionDeclaration()` implemented on `HipTextModelRunner`, `Describe*KvSupport()` + `tests/contracts/attention_golden.json` updated, GGUF arch registered in `kArchLoaders[]`, load wired via `ResolveArchKv(...)` + `PublishLoadedTextRunner(...)`, and registered in `tools/ci/contract_audit.py`.
-- [ ] Optional batch paths use has-a B interfaces (`*Ops()`) and `BatchExecStatus` without `MBUFO_RUNNER_*` macros, `MixedBatchRefused`, or `bool* refused`.
+- [ ] Optional batch paths use has-a B interfaces (`*Ops()`) and `BatchExecStatus` without runner-local `Serial*` calls, `MBUFO_RUNNER_*` macros, `MixedBatchRefused`, or `bool* refused`.
+- [ ] KV 4-bit options pass explicitly via `ModelOptions::kv_key_4bit` / `kv_value_4bit` (no `MBUFO_KV_Q4` / `MBUFO_KV_V4` env mutations in `inference_backend.cpp`); `attention_golden.json` reports `unexempt_gap=0`.
 - [ ] Registry / runner contract validation passes at load (no contract problems), and negative KV rejection is verified before weight allocation.
 - [ ] Unified live gate and concurrent execution pass on an isolated port (`python3 tools/ci/verify_live_gate.py --url http://127.0.0.1:<port> --expect-speculative <mode> --expect-vision <on|off>`).
 - [ ] `docs/models/<model>/` has `README.md`, `BENCHMARKS.md`, `QUALITY.md`; missing cells are marked TODO.
