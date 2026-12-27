@@ -3202,6 +3202,7 @@ void ParseHy4Calls(
                                                  : body.substr(0, first_key));
     if (!name.empty()) {
       chat_internal::ParsedToolCall call;
+      call.id = chat_internal::RandomId("call_");
       call.name = std::string(name);
       std::size_t kp = first_key;
       while (kp != std::string_view::npos) {
