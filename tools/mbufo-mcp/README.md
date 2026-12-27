@@ -3,7 +3,7 @@
 MCP thin layer over MBufo's organ endpoints (`image`, `ocr`, `vision`, `tts`, `asr`, `embed`, `rerank`, `decide`, `status`). LLM is the brain; small models are organs; this server is the nervous system. Chat models are **not** exposed as tools — they appear only in `mbufo_status`.
 
 See also:
-- [MBufo Setup, `/admin` & MCP Guide (EN)](../../docs/SETUP_AND_MCP.md) · [繁體中文](../../docs/SETUP_AND_MCP.zh-Hant.md) · [简体中文](../../docs/SETUP_AND_MCP.zh-CN.md)
+- [MBufo Setup, `/admin` & MCP Guide (EN)](../../docs/RECOMMENDED_CONFIG_AND_SETUP.md) · [繁體中文](../../docs/RECOMMENDED_CONFIG_AND_SETUP.zh-Hant.md) · [简体中文](../../docs/RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md)
 - [Model Catalog](../../docs/MODEL_CATALOG.md) · [Agent Clients](../../docs/AGENT_CLIENTS.md)
 
 ## Layout (decoupled by design)

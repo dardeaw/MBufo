@@ -116,7 +116,9 @@ public:
   /// `max_context` (0: unknown) sets the pass width, MaxChunk().
   [[nodiscard]] static std::unique_ptr<Model> Load(
       const std::string& trunk_path, std::string* error,
-      std::uint32_t max_context = 0);
+      std::uint32_t max_context = 0, int kv_mode = 0);
+  [[nodiscard]] int KvMode() const noexcept { return kv_mode_; }
+  [[nodiscard]] std::uint32_t KvRowBytes() const noexcept;
   /// Most tokens one evaluation pass takes: kMaxChunk for contexts up to
   /// kWideContext, else 4,096. Results do not depend on it (E18, E36).
   [[nodiscard]] std::uint32_t MaxChunk() const { return max_chunk_; }
@@ -204,6 +206,7 @@ private:
   std::vector<void*> allocations_;
   std::uint64_t resident_bytes_ = 0;
   std::uint32_t max_chunk_ = 4096;
+  int kv_mode_ = 0;
   hipStream_t stream_ = nullptr;
   hipStream_t side_stream_ = nullptr;
   hipEvent_t side_start_ = nullptr;
@@ -397,9 +400,10 @@ public:
   // latent rows [KvRing(layer)][kv_lora + n_rot] (position p in row
   // p % KvRing); indexer layers also keep a value | gate ring
   // [kIndexerRing][2 idx_dim] and pooled keys [max_context / kpool + 1][idx_dim].
-  [[nodiscard]] std::uint16_t* KvRows(std::uint32_t layer) const {
+  [[nodiscard]] void* KvRows(std::uint32_t layer) const {
     return cache_[layer];
   }
+  [[nodiscard]] int KvMode() const noexcept;
   [[nodiscard]] std::uint32_t KvRing(std::uint32_t layer) const { return ring_[layer]; }
   [[nodiscard]] float* IndexerRing(std::uint32_t layer) const { return idx_rows_[layer]; }
   [[nodiscard]] float* IndexerPools(std::uint32_t layer) const { return idx_pooled_[layer]; }
@@ -490,8 +494,8 @@ private:
   std::vector<std::shared_ptr<mem::Region>> kv_regions_;
   std::vector<std::shared_ptr<mem::Region>> pool_regions_;
   bool EnsureRows(std::uint32_t rows, std::string* error);
-  // Per layer: latent rows [ring][kv_lora + n_rot] in binary16.
-  std::vector<std::uint16_t*> cache_;
+  // Per layer: latent rows [ring][KvRowBytes()] (F16 or blocked quantized).
+  std::vector<std::uint8_t*> cache_;
   std::vector<std::uint32_t> ring_;
   // Per indexer layer: value | gate rows [kIdxRing][2 idx_dim] and pooled
   // keys [max_context / kpool][idx_dim].

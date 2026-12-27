@@ -13,14 +13,11 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
   Serving loads funnel through `kArchLoaders[]` (0 scattered branches),
   `ResolveArchKv()` (20/20 LLM loaders covered), and `PublishLoadedTextRunner()`.
 - **A2 Quantized KV Baseline (CI Hard Reject)**:
-  - **10 engines support all 5 modes (`f16`, `q8`, `k8v4`, `k4v8`, `q4`)**:
-    `gemma4`, `glimmer`, `gptoss`, `laguna`, `lfm3`, `llama`, `nemochonk`,
-    `qwen`, `qwen35moe`, `qwen38_flash_next`.
-  - **1 engine meets baseline (`f16`, `q8`, `k8v4`)**: `inkling` (keys stay
-    `>= 8`-bit for post-RoPE outliers; explicit `k4v8`/`q4` reject at load).
-  - **3 MLA engines carry formal exemptions** (`baseline_exempt: true`,
-    `exemption_expiry: "2027-06-30"`): `deepseek_v4_flash`, `deepseek41flash`,
-    `hy4_flash`.
+  - **12 engines support all 5 modes (`f16`, `q8`, `k8v4`, `k4v8`, `q4`)**:
+    `gemma4`, `glimmer`, `gptoss`, `hy4_flash`, `inkling`, `laguna`, `lfm3`,
+    `llama`, `nemochonk`, `qwen`, `qwen35moe`, `qwen38_flash_next`.
+  - **2 DeepSeek MLA engines carry formal exemptions** (`baseline_exempt: true`,
+    `exemption_expiry: "2027-06-30"`): `deepseek_v4_flash`, `deepseek41flash`.
   - `unexempt_gap=0` and `model_mapping.json` chat `kv_cache` drift `= 0`.
 - **A3 Execution Interfaces**: 5/5 B-interfaces (`MixedBatchCapable`,
   `JointPrefillCapable`, `BatchedDecodeCapable`, `BatchedAdvanceCapable`,
@@ -73,9 +70,9 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
 | --- | --- | --- |
 | B-3 (`mmq/` 4-way fork) | Formally exempted | See [MMQ_FORK_AUDIT.md](MMQ_FORK_AUDIT.md): 0/45 byte-identical files, 16 diverged, 29 unique. |
 | A4-4/5 (L0 `engine_adapter.*` / `EngineRegistry` retirement) | Decoupled (capped `11/11`) | `src/cli/serve/` now has **0** L0 `engine_adapter.hpp` includes (CI-locked; all 10 engines use pure-data `contract_descriptors.hpp`, leaving only `hy4_flash::ServingModel`). `EngineRegistry::Create()` has **0** production callers; adapters remain solely for 7 `registry_pilot_test` targets and `continuation_contract_test`. |
-| B-2 (remaining 163 behavioral `MBUFO_*` env vars) | Capped | Locked against growth (`MAX_BEHAVIORAL_ENV_VARS = 163`, `DBG` debug prints reclassified diagnostic); `ResolveArchKv`, `text_model_runner.hpp`, and `text_generation_scheduler.cpp` migrated. `attention_dispatcher.hpp` stays dynamic for in-process test harnesses. |
+| B-2 (remaining 164 behavioral `MBUFO_*` env vars) | Capped | Locked against growth (`MAX_BEHAVIORAL_ENV_VARS = 164`, including `MBUFO_FORCE_MANAGED_WEIGHTS`; `DBG` debug prints reclassified diagnostic); `ResolveArchKv`, `text_model_runner.hpp`, and `text_generation_scheduler.cpp` migrated. `attention_dispatcher.hpp` stays dynamic for in-process test harnesses. |
 | B-4 (`B8`/`B9`/`B10`/`B11` private internals) | Capped & audited | `B8` now has `7` registered draft backends (`nemochonk-mtp`, `hy4-dfly` added; only `inkling::DsparkModel` remains target-coupled); `B10` functionally closed (thin C-ABI wrappers over `BuildDistribution`); `B13` closed (`kNemoChonk` verified live); `B15` exhaustive contract verified; `B9`/`B11` locked (`deepseek41flash` vs `deepseek_v4_flash` use distinct DSML wire-format spacing). |
-| Live GPU 5-mode KV matrix (L4/L5) | Verified on all non-MLA engines | **5/5 KV modes (`f16`/`q8`/`k8v4`/`k4v8`/`q4`) verified live**: `gemma4`, `laguna`, `glimmer`, `qwen`, `qwen38_flash_next`, `nemochonk`, `lfm3` (fixed `kLinearRecurrent` conv layers in `60bff09a`; vision PASS), `llama` (`f16` vs `k8v4` A/B confirmed identical 8B math/JSON quirk, zero KV regression). **`gptoss`**: `f16`/`q8`/`k8v4`/`q4` PASS (`f16` vs `k8v4` A/B confirmed Harmony greedy repetition is not a KV regression; `k4v8` leaked `'commentary<\|message\|>'` at 256 tok). **`inkling`**: **3/3 PASS** (`f16`/`q8`/`k8v4`, vision, DSpark 2784/1300 & 57/35, negative `k4v8`/`q4` rejected). **`hy4_flash`** (`f16`, MLA exempt): text 8/8, tools 4/4 zero `<tool_call:opensource>` leaks, vision, admin PASS after `04e8154e` bugfix; negative `k8v4` rejected; cache 100% recompute (`prefix_reuse=false`). **`deepseek41`**: HTTP 409 OOM (need ~142 GiB, host ~123 GiB free). **`deepseek_v4_flash` (4.0)**: MLA `f16` exempt (not run). Temporary NAS copies (`lfm3`, `llama`) removed after testing. |
+| Live GPU 5-mode KV matrix (L4/L5) | Verified on all 12 non-DeepSeek engines | **5/5 KV modes (`f16`/`q8`/`k8v4`/`k4v8`/`q4`) verified live**: `gemma4`, `laguna`, `glimmer`, `qwen`, `qwen38_flash_next`, `nemochonk`, `lfm3` (`60bff09a`), `llama`. **`hy4_flash`**: **5/5 PASS** (`k8v4` 15/15 900 B, `q8` 15/15 612 B, `k4v8` 15/15 868 B, `q4` 15/15 324 B, `f16` 13/13 1152 B; +344 MiB free VRAM on `q4` vs `k8v4`). **`inkling`** (`UD-Q4_K_XL`, `Q8_0` `lm_head`, DSpark BF16): `k4v8` **18/18 PASS**, `q4` 17/18 (tools 4/4, cache 2/2, vision, draft, admin PASS; `chat_stream_greedy` reasoning 4-gram rep 0.74 under Q4 keys). **`gptoss`**: `f16`/`q8`/`k8v4`/`q4` PASS (`k4v8` leaked `'commentary<\|message\|>'` at 256 tok). **`deepseek41`**: HTTP 409 OOM (need ~142 GiB, host ~123 GiB free). **`deepseek_v4_flash` (4.0)**: MLA `f16` exempt (not run). |
 
 ## Recorded B-4 (Item 17) Decisions
 

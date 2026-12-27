@@ -278,6 +278,28 @@ int hy4_mla_prep(float* qr, const float* q_norm, uint32_t q_lora, float* kva,
                  const float* kv_norm, uint32_t kv_lora, uint32_t dk,
                  const int32_t* pos, const int32_t* pos_hw, uint32_t n_rot,
                  float base, float eps, uint32_t n, hipStream_t stream);
+/* KV cache storage modes for hy4_flash (shared 576-dim compressed latent).
+ * Split K/V modes store K[0..dk) followed by V[0..dv) so K and V use exact
+ * independent bit-widths (reusing blocked_kv_codec.hpp codecs). */
+enum {
+  HY4_KV_F16  = 0,  /* [dk] fp16 (1152 B/row) */
+  HY4_KV_Q8   = 1,  /* [dk/32] Q8 (612 B/row) */
+  HY4_KV_K8V4 = 2,  /* [dk/32] K Q8 + [dv/32] V Q4 (900 B/row) */
+  HY4_KV_K4V8 = 3,  /* [dk/32] K Q4 + [dv/32] V Q8 (868 B/row) */
+  HY4_KV_Q4   = 4,  /* [dk/32] Q4 (324 B/row) */
+};
+
+static inline uint32_t hy4_kv_row_bytes(uint32_t dk, uint32_t dv, int kv_mode) {
+  switch (kv_mode) {
+    case HY4_KV_Q8:   return (dk / 32u) * 34u;
+    case HY4_KV_K8V4: return (dk / 32u) * 34u + (dv / 32u) * 18u;
+    case HY4_KV_K4V8: return (dk / 32u) * 18u + (dv / 32u) * 34u;
+    case HY4_KV_Q4:   return (dk / 32u) * 18u;
+    case HY4_KV_F16:
+    default:          return dk * 2u;
+  }
+}
+
 /* As hy4_mla_prep, and also stores each token's normalized/roped kva row as
  * binary16 into kv_cache[(kv_pos[t] % kv_ring) * dk]. */
 int hy4_mla_prep_store(float* qr, const float* q_norm, uint32_t q_lora,
@@ -286,6 +308,13 @@ int hy4_mla_prep_store(float* qr, const float* q_norm, uint32_t q_lora,
                        uint32_t n_rot, float base, float eps,
                        uint16_t* kv_cache, uint32_t kv_ring,
                        const int32_t* kv_pos, uint32_t n, hipStream_t stream);
+int hy4_mla_prep_store_kv(float* qr, const float* q_norm, uint32_t q_lora,
+                          float* kva, const float* kv_norm, uint32_t kv_lora,
+                          uint32_t dk, const int32_t* pos,
+                          const int32_t* pos_hw, uint32_t n_rot, float base,
+                          float eps, void* kv_cache, uint32_t kv_ring,
+                          const int32_t* kv_pos, int kv_mode, uint32_t n,
+                          hipStream_t stream);
 
 /* MLA attention with learnable sinks over latent rows (llama.cpp
  * build_attn_mha with wv_b applied by the caller). q[t, h, 0:dk] holds the
@@ -308,6 +337,12 @@ int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
                       float* out, uint32_t n, uint32_t heads, uint32_t dk,
                       uint32_t dv, float* work, uint64_t work_floats,
                       hipStream_t stream);
+int hy4_mla_attention_kv(const float* q, const void* cache, uint32_t ring,
+                         int kv_mode, const int32_t* pos, uint32_t window,
+                         const int32_t* sel, uint32_t n_sel,
+                         const float* sinks, float scale, float* out,
+                         uint32_t n, uint32_t heads, uint32_t dk, uint32_t dv,
+                         float* work, uint64_t work_floats, hipStream_t stream);
 
 /* DFly2 block MLA attention: n queries q [n][heads][dk] attend to every valid
  * indexed binary16 cache row sel[j] (0 <= sel[j] <= limit, row sel[j] % ring)
@@ -323,6 +358,12 @@ int hy4_dfly_attention(const float* q, const uint16_t* cache, uint32_t ring,
                        float* out, uint32_t n, uint32_t heads, uint32_t dk,
                        uint32_t dv, float* work, uint64_t work_floats,
                        hipStream_t stream);
+int hy4_dfly_attention_kv(const float* q, const void* cache, uint32_t ring,
+                          int kv_mode, const int32_t* sel, uint32_t sel_count,
+                          int32_t limit, const float* kva, const float* sinks,
+                          float scale, float* out, uint32_t n, uint32_t heads,
+                          uint32_t dk, uint32_t dv, float* work,
+                          uint64_t work_floats, hipStream_t stream);
 
 /* AttentiveCorrection gated block-prefix read: for a single slot `slot` (0..15)
  * of a draft block, attends q [heads][dk] over block_kv [slot + 1][dk] with
@@ -351,12 +392,22 @@ int hy4_mla_prefill(const uint16_t* q, const uint16_t* keys, uint32_t ring,
                     const int32_t* sel, uint32_t n_sel, const float* sinks,
                     float scale, uint16_t* out, uint32_t n, uint32_t heads,
                     uint32_t dk, uint32_t dv, hipStream_t stream);
+int hy4_mla_prefill_kv(const uint16_t* q, const void* keys, uint32_t ring,
+                       int kv_mode, int32_t lo, const int32_t* pos,
+                       uint32_t window, const int32_t* sel, uint32_t n_sel,
+                       const float* sinks, float scale, uint16_t* out,
+                       uint32_t n, uint32_t heads, uint32_t dk, uint32_t dv,
+                       hipStream_t stream);
 
 /* hy4_store_rows into binary16: dst row pos[t] % ring = src row t rounded
  * to binary16 (round to nearest even). */
 int hy4_store_rows_half(const float* src, uint64_t src_stride, uint16_t* dst,
                         uint32_t ring, const int32_t* pos, uint32_t n,
                         uint32_t dim, hipStream_t stream);
+int hy4_store_rows_kv(const float* src, uint64_t src_stride, void* dst,
+                      uint32_t ring, int kv_mode, const int32_t* pos,
+                      uint32_t n, uint32_t dk, uint32_t dv,
+                      hipStream_t stream);
 /* Copies n rows of `dim` floats into a ring: dst row pos[t] % ring. */
 int hy4_store_rows(const float* src, uint64_t src_stride, float* dst, uint32_t ring, const int32_t* pos,
                    uint32_t n, uint32_t dim, hipStream_t stream);

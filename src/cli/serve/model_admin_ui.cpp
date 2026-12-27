@@ -2793,14 +2793,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const arch = (m && m.architecture) || '';
       const isChat = m && (!m.task || m.task === 'chat') && !m.sidecar;
       if (!isChat) return [];
-      if (arch === 'laguna' || arch === 'deepseek4' || arch === 'deepseek4-dspark') return ['f16'];
-      if (arch === 'inkling2') return ['q8', 'k8v4', 'k4v8', 'f16'];
-      return ['q4', 'q8', 'k8v4', 'k4v8', 'f16'];
+      if (arch === 'deepseek4' || arch === 'deepseek4-dspark' ||
+          arch === 'deepseek41' || arch === 'deepseek41-dspark') return ['f16'];
+      return ['k8v4', 'q8', 'k4v8', 'q4', 'f16'];
     }
 
     const KV_LABELS = {
       q4: 'q4 (K4V4)',
-      q8: 'q8 (0.5-bit grid)',
+      q8: 'q8 (INT8 K/V)',
       k8v4: 'k8v4 K8V4 (Recommended)',
       k4v8: 'k4v8 (K4V8)',
       f16: 'fp16 (Full precision)'
@@ -2809,22 +2809,29 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     function populateKvOptions(m, preferred) {
       const sel = document.getElementById('lm-kv');
       if (!sel) return;
+      const arch = (m && m.architecture) || '';
       const opts = kvOptionsFor(m);
       sel.innerHTML = '';
       opts.forEach(v => {
         const o = document.createElement('option');
         o.value = v;
-        o.textContent = KV_LABELS[v] || v;
+        if (v === 'f16' && (arch === 'deepseek41' || arch === 'deepseek41-dspark')) {
+          o.textContent = 'f16 (Native MLA+FP4)';
+        } else if (v === 'f16' && (arch === 'deepseek4' || arch === 'deepseek4-dspark')) {
+          o.textContent = 'f16 (Native MLA)';
+        } else {
+          o.textContent = KV_LABELS[v] || v;
+        }
         sel.appendChild(o);
       });
       const want = (preferred && opts.includes(preferred)) ? preferred : (opts[0] || 'f16');
       sel.value = want;
-      const arch = (m && m.architecture) || '';
-      sel.title = (arch === 'laguna')
-        ? 'Laguna stores KV in F16 regardless of this setting'
+      sel.disabled = opts.length <= 1;
+      sel.title = (arch === 'deepseek41' || arch === 'deepseek41-dspark')
+        ? 'DeepSeek V4.1 stores compressed MLA + FP4 KV natively'
         : (arch === 'deepseek4' || arch === 'deepseek4-dspark')
-          ? 'DeepSeek compressed KV is model-defined; only f16 is honored'
-          : 'q4/k8v4/k4v8 use packed 4-bit key/value grids and apply server-wide (process-global)';
+          ? 'DeepSeek V4 compressed MLA KV is model-defined'
+          : 'Per-engine KV cache quantization (k8v4 recommended)';
     }
 
     function populateCtxOptions(m, defaultVal) {
@@ -3072,7 +3079,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       document.getElementById('lm-path').value = m.path || '';
       populateCtxOptions(m, defaultCtxFor(m));
       document.getElementById('lm-sessions').value = '1';
-      populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : 'k8v4');
+      const kvOpts = kvOptionsFor(m);
+      populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : (kvOpts.includes('k8v4') ? 'k8v4' : (kvOpts[0] || 'f16')));
 
       const devSel = document.getElementById('lm-device');
       const devs = allowedDevicesOf(m);
@@ -4741,7 +4749,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           if (m.session_count > 1) badges.push(`<span class="badge">${m.session_count} Sessions</span>`);
           if (m.kv_cache_quant) badges.push(`<span class="badge">KV: ${escHtml(m.kv_cache_quant)}</span>`);
           if (m.speculative && m.speculative !== 'off') badges.push(`<span class="badge">${escHtml(m.speculative.toUpperCase())}</span>`);
-          if (m.vision_model_path) badges.push('<span class="badge">VISION</span>');
+          if (m.vision_model_path || m.has_vision) badges.push('<span class="badge">VISION</span>');
+          if (m.has_audio) badges.push('<span class="badge">AUDIO</span>');
+          if ((!m.speculative || m.speculative === 'off') && (m.capabilities || []).includes('MTP')) badges.push('<span class="badge" title="MTP draft companion found beside the model (not active in this load)">MTP</span>');
           if (m.enable_yarn) badges.push('<span class="badge">YARN</span>');
           if (m.enable_disk_cache) badges.push('<span class="badge">DISK CACHE</span>');
         }

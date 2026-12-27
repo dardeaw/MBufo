@@ -150,7 +150,7 @@ DECL_END_RE = re.compile(r";\s*(?://.*)?$")
 FUNC_LOOKALIKE_RE = re.compile(r"\)\s*(?:const|noexcept|override|final|\s)*(?:=\s*(?:0|default|delete)\s*)?;")
 
 MAX_KV_CODEC_GRANDFATHERED = 55
-MAX_BEHAVIORAL_ENV_VARS = 163
+MAX_BEHAVIORAL_ENV_VARS = 164
 MAX_B19_LEGACY_STAGING_HITS = 2
 MAX_L0_ENGINE_ADAPTERS = 11
 MAX_SNAPSHOT_BLOB_RUNNERS = 10

@@ -709,6 +709,13 @@ std::uint32_t Model::KvRing(std::uint32_t layer, std::uint32_t max_context) cons
              : max_context;
 }
 
+std::uint32_t Model::KvRowBytes() const noexcept {
+  return hy4_kv_row_bytes(config_.kv_lora + config_.n_rot, config_.kv_lora,
+                          kv_mode_);
+}
+
+int Session::KvMode() const noexcept { return model_->KvMode(); }
+
 mem::StateDeclaration Model::DeclareSessionState(
     std::uint32_t max_context) const {
   const Config& c = config_;
@@ -718,7 +725,7 @@ mem::StateDeclaration Model::DeclareSessionState(
   mem::StateDeclaration decl;
   for (std::uint32_t i = 0; i < c.n_layer; ++i) {
     const std::uint32_t ring = KvRing(i, max_context);
-    const std::size_t row_bytes = std::size_t{dk} * sizeof(std::uint16_t);
+    const std::size_t row_bytes = hy4_kv_row_bytes(dk, c.kv_lora, kv_mode_);
     if (c.is_swa[i]) {
       (void)decl.Fixed(std::size_t{ring} * row_bytes);
     } else {
@@ -778,7 +785,7 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
   mem::StateBufferId id = 0;
   for (std::uint32_t i = 0; i < c.n_layer; ++i) {
     s->ring_[i] = KvRing(i, max_context);
-    s->cache_[i] = st.data<std::uint16_t>(id);
+    s->cache_[i] = st.data<std::uint8_t>(id);
     if (!c.is_swa[i])
       s->kv_regions_.push_back(st.region(id));
     ++id;
@@ -1959,10 +1966,11 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
     // Decode: both latent norms, key rope and (for single-session passes)
     // binary16 KV cache store in one launch, then query rope into qfull.
     if (fused_kv_store) {
-      HY4_CHECK(hy4_mla_prep_store(s.qr, l.q_a_norm.f32(), c.q_lora, s.kva,
-                                   l.kv_a_norm.f32(), c.kv_lora, dk, s.rope, hw,
-                                   c.n_rot, base, c.rms_eps, first.cache_[il],
-                                   first.ring_[il], s.pos, n, st));
+      HY4_CHECK(hy4_mla_prep_store_kv(s.qr, l.q_a_norm.f32(), c.q_lora, s.kva,
+                                      l.kv_a_norm.f32(), c.kv_lora, dk, s.rope,
+                                      hw, c.n_rot, base, c.rms_eps,
+                                      first.cache_[il], first.ring_[il], s.pos,
+                                      m.KvMode(), n, st));
     } else {
       HY4_CHECK(hy4_mla_prep(s.qr, l.q_a_norm.f32(), c.q_lora, s.kva,
                              l.kv_a_norm.f32(), c.kv_lora, dk, s.rope, hw,
@@ -2103,8 +2111,9 @@ bool Session::Attend(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
   const std::uint32_t dk = c.kv_lora + c.n_rot;
   const std::int32_t* pos = s.pos + row0;
   if (!kv_stored) {
-    HY4_CHECK(hy4_store_rows_half(s.kva + std::size_t{row0} * dk, dk,
-                                  cache_[il], ring_[il], pos, n, dk, st));
+    HY4_CHECK(hy4_store_rows_kv(s.kva + std::size_t{row0} * dk, dk, cache_[il],
+                                ring_[il], m.KvMode(), pos, n, dk, c.kv_lora,
+                                st));
   }
 
   const std::int32_t* sel = nullptr;
@@ -2136,17 +2145,17 @@ bool Session::Attend(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
     if (window)
       lo = std::max<std::int32_t>(0, static_cast<std::int32_t>(Position()) -
                                          static_cast<std::int32_t>(window) + 1);
-    HY4_CHECK(hy4_mla_prefill(qh, cache_[il], ring_[il], lo, s.pos, window, sel,
-                              n_sel, l.attn_sinks.f32(), scale, att_half, n,
-                              heads, dk, c.kv_lora, st));
+    HY4_CHECK(hy4_mla_prefill_kv(qh, cache_[il], ring_[il], m.KvMode(), lo,
+                                 s.pos, window, sel, n_sel, l.attn_sinks.f32(),
+                                 scale, att_half, n, heads, dk, c.kv_lora, st));
   } else {
     // Decoding and verify passes: each token over exactly the keys a
     // one-token pass would see.
-    HY4_CHECK(hy4_mla_attention(
-        s.qfull + std::size_t{row0} * heads * dk, cache_[il], ring_[il], pos,
-        c.is_swa[il] ? c.swa_window : 0, sel, n_sel, l.attn_sinks.f32(), scale,
-        s.att + std::size_t{row0} * heads * c.kv_lora, n, heads, dk, c.kv_lora,
-        s.attn_work, s.attn_work_floats, st));
+    HY4_CHECK(hy4_mla_attention_kv(
+        s.qfull + std::size_t{row0} * heads * dk, cache_[il], ring_[il],
+        m.KvMode(), pos, c.is_swa[il] ? c.swa_window : 0, sel, n_sel,
+        l.attn_sinks.f32(), scale, s.att + std::size_t{row0} * heads * c.kv_lora,
+        n, heads, dk, c.kv_lora, s.attn_work, s.attn_work_floats, st));
   }
   return true;
 }

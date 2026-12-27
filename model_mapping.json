@@ -1773,7 +1773,9 @@
    "kv_cache": [
     "f16",
     "q8",
-    "k8v4"
+    "k8v4",
+    "k4v8",
+    "q4"
    ],
    "http_routes": [
     "/v1/chat/completions",
@@ -1831,7 +1833,9 @@
    "kv_cache": [
     "f16",
     "q8",
-    "k8v4"
+    "k8v4",
+    "k4v8",
+    "q4"
    ],
    "http_routes": [
     "/v1/chat/completions",
@@ -3079,7 +3083,9 @@
     "kv_modes": [
      "f16",
      "q8",
-     "k8v4"
+     "k8v4",
+     "k4v8",
+     "q4"
     ]
    },
    "capabilities": {
@@ -3107,7 +3113,11 @@
     "top_k": -1
    },
    "kv_cache": [
-    "f16"
+    "f16",
+    "q8",
+    "k8v4",
+    "k4v8",
+    "q4"
    ]
   }
  ]

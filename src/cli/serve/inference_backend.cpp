@@ -555,12 +555,21 @@ bool InferenceBackend::Impl::LoadDeepSeek4Arch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadHy4FlashArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
   if (!ResolveArchKv(ctx, models::hy4_flash::DescribeHy4FlashKvSupport(),
-                     &resolved_kv)) {
+                     &resolved_kv, /*pass_q8_for_4bit=*/false, &effective_kv)) {
     return false;
   }
   models::hy4_flash::ServingOptions opts;
   opts.max_context = ctx.max_context;
+  switch (effective_kv) {
+    case core::engine::KvMode::kQ8: opts.kv_mode = 1; break;
+    case core::engine::KvMode::kK8V4: opts.kv_mode = 2; break;
+    case core::engine::KvMode::kK4V8: opts.kv_mode = 3; break;
+    case core::engine::KvMode::kQ4: opts.kv_mode = 4; break;
+    case core::engine::KvMode::kF16:
+    default: opts.kv_mode = 0; break;
+  }
   opts.dfly_model_path = ctx.speculative_config.draft_model_path;
   opts.vision_model_path = ctx.vision_model_path;
   opts.max_draft_tokens = ctx.speculative_config.max_draft_tokens;
@@ -1343,6 +1352,8 @@ bool InferenceBackend::Impl::LoadInkling2Arch(ArchLoadContext& ctx) {
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
           .kv_cache_quant_supplied = ctx.kv_cache_quant_supplied,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kK4V8 ||
+                            effective_kv == core::engine::KvMode::kQ4),
           .kv_value_4bit = (effective_kv == core::engine::KvMode::kK8V4 ||
                             effective_kv == core::engine::KvMode::kQ4),
           .vision_model_path = ctx.vision_model_path,

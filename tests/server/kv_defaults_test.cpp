@@ -53,8 +53,8 @@ int main() {
          "deepseek41 falls back to f16");
   Expect(DefaultKvQuantForArchitecture("deepseek41-dspark") == "f16",
          "deepseek41-dspark falls back to f16");
-  Expect(DefaultKvQuantForArchitecture("hy_v4_flash") == "f16",
-         "hy_v4_flash falls back to f16");
+  Expect(DefaultKvQuantForArchitecture("hy_v4_flash") == kDefaultKvQuant,
+         "hy_v4_flash uses frozen default");
   Expect(DefaultKvQuantForArchitecture("laguna") == kDefaultKvQuant,
          "laguna uses frozen default");
   Expect(DefaultKvQuantForArchitecture("lfm3") == kDefaultKvQuant,

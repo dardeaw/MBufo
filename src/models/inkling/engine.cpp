@@ -1325,37 +1325,34 @@ bool Session::Init(std::string* error_msg) {
   //   kF16   all-half planes (baseline)
   //   kQ8    keys+values 34B blocks (32 int8 codes + f16 scale)
   //   kK8V4  keys 34B Q8, values 18B packed-nibble blocks
-  // Keys never go below 8-bit: post-RoPE outliers need the range.
-  // Selection: kv_cache_quant q8 -> kQ8, q4/k8v4 -> kK8V4, k4v8/fp8 -> kF16;
-  // env overrides MBUFO_INKLING_KV_Q8 / MBUFO_KV_V4 / MBUFO_INKLING_KV_Q4
-  // win over the catalog string (serve maps --kv-quant q4 onto q8+v4).
+  //   kK4V8  keys 18B packed-nibble blocks, values 34B Q8
+  //   kQ4    keys+values 18B packed-nibble blocks
   {
     const std::string& kvq = model_->KvCacheQuant();
+    const bool kvq_f16 = (kvq == "f16" || kvq == "F16" || kvq == "fp16" || kvq == "FP16");
     const bool kvq_q8 = (kvq == "q8" || kvq == "Q8");
-    const bool kvq_q4 =
-        (kvq == "q4" || kvq == "Q4" || kvq == "k8v4" || kvq == "K8V4");
-    const bool kvq_off =
-        (kvq == "k4v8" || kvq == "K4V8" || kvq == "fp8" || kvq == "FP8");
-    bool blocked = kvq_q8 || kvq_q4;
-    bool v4 = kvq_q4;
+    const bool kvq_k8v4 = (kvq == "k8v4" || kvq == "K8V4");
+    const bool kvq_k4v8 = (kvq == "k4v8" || kvq == "K4V8");
+    const bool kvq_q4 = (kvq == "q4" || kvq == "Q4");
+    const bool kvq_fp8 = (kvq == "fp8" || kvq == "FP8");
+    bool blocked = kvq_q8 || kvq_k8v4 || kvq_k4v8 || kvq_q4;
+    bool k4 = kvq_k4v8 || kvq_q4;
+    bool v4 = kvq_k8v4 || kvq_q4;
     if (const char* e = std::getenv("MBUFO_INKLING_KV_Q8")) {
       blocked = (e[0] == '1');
     }
-    // serve.cpp setenv()s MBUFO_KV_V4 from --kv-quant: that is a process-wide
-    // default which also drives gemma4 and flash-next, so an explicit
-    // per-model "q4"/"k8v4" (this model's kv_cache_quant) is the narrower
-    // instruction and wins over it. The inkling-only switches below win over
-    // both, which is how a pure Q8 run is forced with MBUFO_INKLING_KV_V4=0.
+    if (model_->KvKey4Bit().has_value()) {
+      k4 = *model_->KvKey4Bit();
+      if (k4) blocked = true;
+    }
     if (model_->KvValue4Bit().has_value()) {
       v4 = *model_->KvValue4Bit();
-    } else if (!kvq_q4) {
+      if (v4) blocked = true;
+    } else if (!kvq_k8v4 && !kvq_q4 && !kvq_f16 && !kvq_q8 && !kvq_k4v8) {
       if (const char* e = std::getenv("MBUFO_KV_V4")) {
         v4 = (e[0] == '1');
       }
     }
-    // Inkling-local V4 switch. serve.cpp setenv()s MBUFO_KV_V4 from the
-    // catalog before any engine loads, so MBUFO_KV_V4 cannot be used to
-    // force 34B values back on; this name is untouched by the CLI.
     if (const char* e = std::getenv("MBUFO_INKLING_KV_V4")) {
       v4 = (e[0] == '1');
     }
@@ -1365,12 +1362,22 @@ bool Session::Init(std::string* error_msg) {
         v4 = true;
       }
     }
-    if (kvq_off) {
+    if (kvq_fp8) {
       blocked = false;
+      k4 = false;
       v4 = false;
     }
-    kv_mode_ = !blocked ? KvMode::kF16
-                        : (v4 ? KvMode::kK8V4 : KvMode::kQ8);
+    if (!blocked) {
+      kv_mode_ = KvMode::kF16;
+    } else if (k4 && v4) {
+      kv_mode_ = KvMode::kQ4;
+    } else if (k4) {
+      kv_mode_ = KvMode::kK4V8;
+    } else if (v4) {
+      kv_mode_ = KvMode::kK8V4;
+    } else {
+      kv_mode_ = KvMode::kQ8;
+    }
     if (cfg.num_q_heads != cfg.num_kv_heads * 3U || cfg.head_dim != 128U ||
         cfg.sliding_window % 64U != 0U) {
       if (error_msg != nullptr) {
@@ -1384,20 +1391,29 @@ bool Session::Init(std::string* error_msg) {
       kv_row_stride_k_ = kv_row_stride_v_ =
           static_cast<std::uint32_t>(kv_dim * sizeof(__half));
     } else {
+      const bool k_is_q4 =
+          (kv_mode_ == KvMode::kK4V8 || kv_mode_ == KvMode::kQ4);
+      const bool v_is_q4 =
+          (kv_mode_ == KvMode::kK8V4 || kv_mode_ == KvMode::kQ4);
       kv_row_stride_k_ = static_cast<std::uint32_t>(
-          blocked_kv::KvBlockedRowBytes(kv_dim_u32,
-                                        blocked_kv::KvCodecQ8::kBlockBytes));
+          blocked_kv::KvBlockedRowBytes(
+              kv_dim_u32, k_is_q4 ? blocked_kv::KvCodecQ4::kBlockBytes
+                                  : blocked_kv::KvCodecQ8::kBlockBytes));
       kv_row_stride_v_ = static_cast<std::uint32_t>(
           blocked_kv::KvBlockedRowBytes(
-              kv_dim_u32, kv_mode_ == KvMode::kK8V4
-                              ? blocked_kv::KvCodecQ4::kBlockBytes
-                              : blocked_kv::KvCodecQ8::kBlockBytes));
+              kv_dim_u32, v_is_q4 ? blocked_kv::KvCodecQ4::kBlockBytes
+                                  : blocked_kv::KvCodecQ8::kBlockBytes));
+    }
+    const char* kv_label = "f16";
+    switch (kv_mode_) {
+      case KvMode::kF16: kv_label = "f16"; break;
+      case KvMode::kQ8: kv_label = "q8-blocked"; break;
+      case KvMode::kK8V4: kv_label = "k8v4-blocked"; break;
+      case KvMode::kK4V8: kv_label = "k4v8-blocked"; break;
+      case KvMode::kQ4: kv_label = "q4-blocked"; break;
     }
     fprintf(stderr, "[inkling] kv_cache=%s row_stride_k=%u row_stride_v=%u\n",
-            kv_mode_ == KvMode::kF16
-                ? "f16"
-                : (kv_mode_ == KvMode::kK8V4 ? "k8v4-blocked" : "q8-blocked"),
-            kv_row_stride_k_, kv_row_stride_v_);
+            kv_label, kv_row_stride_k_, kv_row_stride_v_);
   }
   vocab_rows_ = static_cast<std::uint32_t>(model_->weights_->output.rows);
 
@@ -2180,7 +2196,7 @@ struct InklingDecodeAux {
   const float* rel;
   const float* rel_bank;
   std::uint32_t rel_extent;
-  int variant;  // 0=f16, 1=f16bypos, 2=q8, 3=q4, 4=q8bypos, 5=q4bypos
+  int variant;  // 0=f16, 1=f16bypos, 2=q8, 3=k8v4, 4=q8bypos, 5=k8v4bypos, 6=k4v8, 7=q4, 8=k4v8bypos, 9=q4bypos
   const void* kview;
   const void* vview;
 };
@@ -2235,6 +2251,38 @@ class InklingFlashDecodeKernel final
       case 5:
         kernels::AttentionDecodeQ8ByPos(
             a.q, *static_cast<const kernels::BlockedKvQ8View*>(aux->kview),
+            *static_cast<const kernels::BlockedKvQ4View*>(aux->vview), a.sinks,
+            aux->rel, rel_bank, a.out, a.start_pos_ptr, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      case 6:
+        kernels::AttentionDecodeQ8(
+            a.q, *static_cast<const kernels::BlockedKvQ4View*>(aux->kview),
+            *static_cast<const kernels::BlockedKvQ8View*>(aux->vview), a.sinks,
+            aux->rel, rel_bank, a.out, a.start_pos, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      case 7:
+        kernels::AttentionDecodeQ8(
+            a.q, *static_cast<const kernels::BlockedKvQ4View*>(aux->kview),
+            *static_cast<const kernels::BlockedKvQ4View*>(aux->vview), a.sinks,
+            aux->rel, rel_bank, a.out, a.start_pos, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      case 8:
+        kernels::AttentionDecodeQ8ByPos(
+            a.q, *static_cast<const kernels::BlockedKvQ4View*>(aux->kview),
+            *static_cast<const kernels::BlockedKvQ8View*>(aux->vview), a.sinks,
+            aux->rel, rel_bank, a.out, a.start_pos_ptr, a.window, a.heads,
+            a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
+            a.partials);
+        break;
+      case 9:
+        kernels::AttentionDecodeQ8ByPos(
+            a.q, *static_cast<const kernels::BlockedKvQ4View*>(aux->kview),
             *static_cast<const kernels::BlockedKvQ4View*>(aux->vview), a.sinks,
             aux->rel, rel_bank, a.out, a.start_pos_ptr, a.window, a.heads,
             a.kv_heads, a.d, aux->rel_extent, a.score_scale, stream,
@@ -2317,29 +2365,30 @@ bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
 
   if (capture_by_pos_) {
     if (kv_mode_ != KvMode::kF16) {
-      const kernels::BlockedKvQ8View kview =
-          blocked_kv::MakeBlockedKvView<blocked_kv::KvCodecQ8>(
-              static_cast<std::uint8_t*>(s.k_cache_[kv_plane]),
-              static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
-      // Value side is Q8 (34B) or K8V4 (18B); the launcher overload follows
-      // the view type, so one body serves both layouts.
-      auto run_blocked_by_pos = [&](auto vtag) {
+      auto run_blocked_by_pos = [&](auto ktag, auto vtag) {
+        using KCodec = decltype(ktag);
         using VCodec = decltype(vtag);
+        const blocked_kv::BlockedKvView<KCodec> kview =
+            blocked_kv::MakeBlockedKvView<KCodec>(
+                static_cast<std::uint8_t*>(s.k_cache_[kv_plane]),
+                static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
         const blocked_kv::BlockedKvView<VCodec> vview =
             blocked_kv::MakeBlockedKvView<VCodec>(
                 static_cast<std::uint8_t*>(s.v_cache_[kv_plane]),
                 static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
         kernels::StoreKvQ8ByPos(k, v, kview, vview, d_pos_, cfg.num_kv_heads,
                                 cfg.head_dim, stream_, window);
+        constexpr bool kQ4 =
+            std::is_same_v<KCodec, ::mbufo::core::compute::blocked_kv::KvCodecQ4>;
+        constexpr bool vQ4 =
+            std::is_same_v<VCodec, ::mbufo::core::compute::blocked_kv::KvCodecQ4>;
+        constexpr int kVariant = kQ4 ? (vQ4 ? 9 : 8) : (vQ4 ? 5 : 4);
         {
           const InklingDecodeAux aux{
               rel,
               static_cast<const float*>(lw.attn_rel_bias.device),
               cfg.rel_extent,
-              std::is_same_v<VCodec,
-                             ::mbufo::core::compute::blocked_kv::KvCodecQ4>
-                  ? 5
-                  : 4,
+              kVariant,
               &kview,
               &vview};
           (void)DecodeKernel().Decode({q,
@@ -2365,10 +2414,19 @@ bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
                                        0});
         }
       };
-      if (kv_mode_ == KvMode::kK8V4) {
-        run_blocked_by_pos(blocked_kv::KvCodecQ4{});
-      } else {
-        run_blocked_by_pos(blocked_kv::KvCodecQ8{});
+      switch (kv_mode_) {
+        case KvMode::kQ4:
+          run_blocked_by_pos(blocked_kv::KvCodecQ4{}, blocked_kv::KvCodecQ4{});
+          break;
+        case KvMode::kK4V8:
+          run_blocked_by_pos(blocked_kv::KvCodecQ4{}, blocked_kv::KvCodecQ8{});
+          break;
+        case KvMode::kK8V4:
+          run_blocked_by_pos(blocked_kv::KvCodecQ8{}, blocked_kv::KvCodecQ4{});
+          break;
+        default:
+          run_blocked_by_pos(blocked_kv::KvCodecQ8{}, blocked_kv::KvCodecQ8{});
+          break;
       }
     } else {
       kernels::StoreKvF16ByPos(k, v, static_cast<__half*>(s.k_cache_[kv_plane]),
@@ -2408,131 +2466,95 @@ bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
       }
     }
   } else if (kv_mode_ != KvMode::kF16) {
-    const kernels::BlockedKvQ8View kview =
-        blocked_kv::MakeBlockedKvView<blocked_kv::KvCodecQ8>(
-            static_cast<std::uint8_t*>(kv_k),
-            static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
-    // Shared blocked-Q8 store: QuantizeKvRows writes dense [pos, pos+n)
-    // rows, so a ring-straddling chunk goes out as up to two segment
-    // launches against slot scalars in d_store_pos_.
+    // Shared blocked store: QuantizeKvRows writes dense [pos, pos+n) rows,
+    // so a ring-straddling chunk goes out as up to two segment launches.
     {
       namespace blocked_kv = ::mbufo::core::compute::blocked_kv;
       const std::uint32_t kv_dim_u32 = static_cast<std::uint32_t>(kv_dim);
       const std::uint32_t hd = cfg.head_dim;
-      auto store_q8 = [&](const float* src, void* dst) -> bool {
+      auto store_blocked = [&](const float* src, void* dst, float range,
+                               std::uint32_t block_bytes) -> bool {
         if (kv_ring == 0U) {
           if (!Check(
                   hipMemcpyAsync(d_store_pos_, &kv_start, sizeof(std::uint32_t),
                                  hipMemcpyHostToDevice, stream_),
-                  error_msg, "q8 store pos")) {
+                  error_msg, "blocked kv store pos")) {
             return false;
           }
           blocked_kv::QuantizeKvRows(
               src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
-              cfg.num_kv_heads, hd, n, blocked_kv::KvCodec::kQ8,
-              blocked_kv::KvCodecQ8::kRange, blocked_kv::KvCodecQ8::kBlockBytes,
-              d_store_pos_, stream_);
+              cfg.num_kv_heads, hd, n, blocked_kv::KvCodec::kQ8, range,
+              block_bytes, d_store_pos_, stream_);
           return true;
         }
         const std::uint32_t slot0 = kv_start % kv_ring;
         const std::uint32_t first = std::min<std::uint32_t>(n, kv_ring - slot0);
         if (!Check(hipMemcpyAsync(d_store_pos_, &slot0, sizeof(std::uint32_t),
                                   hipMemcpyHostToDevice, stream_),
-                   error_msg, "q8 store slot")) {
+                   error_msg, "blocked kv store slot")) {
           return false;
         }
         blocked_kv::QuantizeKvRows(
             src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
-            cfg.num_kv_heads, hd, first, blocked_kv::KvCodec::kQ8,
-            blocked_kv::KvCodecQ8::kRange, blocked_kv::KvCodecQ8::kBlockBytes,
-            d_store_pos_, stream_);
+            cfg.num_kv_heads, hd, first, blocked_kv::KvCodec::kQ8, range,
+            block_bytes, d_store_pos_, stream_);
         const std::uint32_t rest = n - first;
         if (rest > 0U) {
           const std::uint32_t zero = 0U;
           if (!Check(hipMemcpyAsync(d_store_pos_, &zero, sizeof(std::uint32_t),
                                     hipMemcpyHostToDevice, stream_),
-                     error_msg, "q8 store slot wrap")) {
+                     error_msg, "blocked kv store slot wrap")) {
             return false;
           }
           blocked_kv::QuantizeKvRows(
               src + static_cast<std::size_t>(first) * kv_dim, kv_dim_u32, hd,
               static_cast<std::uint8_t*>(dst), kv_dim_u32, cfg.num_kv_heads, hd,
-              rest, blocked_kv::KvCodec::kQ8, blocked_kv::KvCodecQ8::kRange,
-              blocked_kv::KvCodecQ8::kBlockBytes, d_store_pos_, stream_);
+              rest, blocked_kv::KvCodec::kQ8, range, block_bytes, d_store_pos_,
+              stream_);
         }
         return true;
       };
-      // K8V4 value side: same ring-straddle split, but rows are 18B
-      // packed-nibble blocks (shared QuantizeKvRows packs them).
-      auto store_v4 = [&](const float* src, void* dst) -> bool {
-        if (kv_ring == 0U) {
-          if (!Check(
-                  hipMemcpyAsync(d_store_pos_, &kv_start, sizeof(std::uint32_t),
-                                 hipMemcpyHostToDevice, stream_),
-                  error_msg, "v4 store pos")) {
-            return false;
-          }
-          blocked_kv::QuantizeKvRows(
-              src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
-              cfg.num_kv_heads, hd, n, blocked_kv::KvCodec::kQ8,
-              blocked_kv::KvCodecQ4::kRange, blocked_kv::KvCodecQ4::kBlockBytes,
-              d_store_pos_, stream_);
-          return true;
-        }
-        const std::uint32_t slot0 = kv_start % kv_ring;
-        const std::uint32_t first = std::min<std::uint32_t>(n, kv_ring - slot0);
-        if (!Check(hipMemcpyAsync(d_store_pos_, &slot0, sizeof(std::uint32_t),
-                                  hipMemcpyHostToDevice, stream_),
-                   error_msg, "v4 store slot")) {
-          return false;
-        }
-        blocked_kv::QuantizeKvRows(
-            src, kv_dim_u32, hd, static_cast<std::uint8_t*>(dst), kv_dim_u32,
-            cfg.num_kv_heads, hd, first, blocked_kv::KvCodec::kQ8,
-            blocked_kv::KvCodecQ4::kRange, blocked_kv::KvCodecQ4::kBlockBytes,
-            d_store_pos_, stream_);
-        const std::uint32_t rest = n - first;
-        if (rest > 0U) {
-          const std::uint32_t zero = 0U;
-          if (!Check(hipMemcpyAsync(d_store_pos_, &zero, sizeof(std::uint32_t),
-                                    hipMemcpyHostToDevice, stream_),
-                     error_msg, "v4 store slot wrap")) {
-            return false;
-          }
-          blocked_kv::QuantizeKvRows(
-              src + static_cast<std::size_t>(first) * kv_dim, kv_dim_u32, hd,
-              static_cast<std::uint8_t*>(dst), kv_dim_u32, cfg.num_kv_heads, hd,
-              rest, blocked_kv::KvCodec::kQ8, blocked_kv::KvCodecQ4::kRange,
-              blocked_kv::KvCodecQ4::kBlockBytes, d_store_pos_, stream_);
-        }
-        return true;
-      };
-      if (!store_q8(k, kv_k))
+      const bool k_is_q4 =
+          (kv_mode_ == KvMode::kK4V8 || kv_mode_ == KvMode::kQ4);
+      const bool v_is_q4 =
+          (kv_mode_ == KvMode::kK8V4 || kv_mode_ == KvMode::kQ4);
+      if (!store_blocked(k, kv_k,
+                         k_is_q4 ? blocked_kv::KvCodecQ4::kRange
+                                 : blocked_kv::KvCodecQ8::kRange,
+                         k_is_q4 ? blocked_kv::KvCodecQ4::kBlockBytes
+                                 : blocked_kv::KvCodecQ8::kBlockBytes))
         return false;
-      if (kv_mode_ == KvMode::kK8V4) {
-        if (!store_v4(v, kv_v))
-          return false;
-      } else if (!store_q8(v, kv_v)) {
+      if (!store_blocked(v, kv_v,
+                         v_is_q4 ? blocked_kv::KvCodecQ4::kRange
+                                 : blocked_kv::KvCodecQ8::kRange,
+                         v_is_q4 ? blocked_kv::KvCodecQ4::kBlockBytes
+                                 : blocked_kv::KvCodecQ8::kBlockBytes))
         return false;
-      }
     }
     g_prof.res_qkv_ms += ProfTick(stream_, &prof_lt);
-    auto run_blocked_attn = [&](auto vtag) {
+    auto run_blocked_attn = [&](auto ktag, auto vtag) {
+      using KCodec = decltype(ktag);
       using VCodec = decltype(vtag);
+      const blocked_kv::BlockedKvView<KCodec> kview =
+          blocked_kv::MakeBlockedKvView<KCodec>(
+              static_cast<std::uint8_t*>(kv_k),
+              static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
       const blocked_kv::BlockedKvView<VCodec> vview =
           blocked_kv::MakeBlockedKvView<VCodec>(
               static_cast<std::uint8_t*>(kv_v),
               static_cast<std::uint32_t>(kv_dim), cfg.head_dim);
       if (n == 1) {
+        constexpr bool kQ4 =
+            std::is_same_v<KCodec, ::mbufo::core::compute::blocked_kv::KvCodecQ4>;
+        constexpr bool vQ4 =
+            std::is_same_v<VCodec, ::mbufo::core::compute::blocked_kv::KvCodecQ4>;
+        constexpr int kVariant = kQ4 ? (vQ4 ? 7 : 6) : (vQ4 ? 3 : 2);
         {
           const InklingDecodeAux aux{
               rel,
               static_cast<const float*>(lw.attn_rel_bias.device),
               cfg.rel_extent,
-              std::is_same_v<VCodec,
-                             ::mbufo::core::compute::blocked_kv::KvCodecQ4>
-                  ? 3
-                  : 2,
+              kVariant,
               &kview,
               &vview};
           (void)DecodeKernel().Decode(
@@ -2548,10 +2570,19 @@ bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
             cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
       }
     };
-    if (kv_mode_ == KvMode::kK8V4) {
-      run_blocked_attn(blocked_kv::KvCodecQ4{});
-    } else {
-      run_blocked_attn(blocked_kv::KvCodecQ8{});
+    switch (kv_mode_) {
+      case KvMode::kQ4:
+        run_blocked_attn(blocked_kv::KvCodecQ4{}, blocked_kv::KvCodecQ4{});
+        break;
+      case KvMode::kK4V8:
+        run_blocked_attn(blocked_kv::KvCodecQ4{}, blocked_kv::KvCodecQ8{});
+        break;
+      case KvMode::kK8V4:
+        run_blocked_attn(blocked_kv::KvCodecQ8{}, blocked_kv::KvCodecQ4{});
+        break;
+      default:
+        run_blocked_attn(blocked_kv::KvCodecQ8{}, blocked_kv::KvCodecQ8{});
+        break;
     }
   } else {
     kernels::StoreKvF16(k, v, static_cast<__half*>(kv_k),

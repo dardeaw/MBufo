@@ -56,9 +56,9 @@ __device__ __forceinline__ uint4 Dequant8(const std::uint8_t* row,
                     PackHalves(x[4], x[5]), PackHalves(x[6], x[7]));
 }
 
-template<typename VCodec>
+template<typename KCodec, typename VCodec>
 struct BlockedRingKv {
-  blocked_kv::BlockedKvView<blocked_kv::KvCodecQ8> k;
+  blocked_kv::BlockedKvView<KCodec> k;
   blocked_kv::BlockedKvView<VCodec> v;
   std::uint32_t ring;
   __device__ __forceinline__ std::uint32_t Base(std::uint32_t key) const {
@@ -66,7 +66,7 @@ struct BlockedRingKv {
   }
   __device__ __forceinline__ uint4 K(std::uint32_t slot, std::uint32_t h,
                                      std::uint32_t c8) const {
-    return Dequant8<blocked_kv::KvCodecQ8>(
+    return Dequant8<KCodec>(
         k.data + static_cast<std::size_t>(slot) * k.row_stride +
             static_cast<std::size_t>(h) * k.head_stride,
         c8);
@@ -122,7 +122,7 @@ bool FlashWmmaPrefillBias(
     const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ8>& v) {
   if (k.data == nullptr || v.data == nullptr)
     return false;
-  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ8>{k, v, in.ring});
+  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ8, blocked_kv::KvCodecQ8>{k, v, in.ring});
 }
 
 bool FlashWmmaPrefillBias(
@@ -131,7 +131,25 @@ bool FlashWmmaPrefillBias(
     const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& v) {
   if (k.data == nullptr || v.data == nullptr)
     return false;
-  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ4>{k, v, in.ring});
+  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ8, blocked_kv::KvCodecQ4>{k, v, in.ring});
+}
+
+bool FlashWmmaPrefillBias(
+    const BiasPrefillInput& in,
+    const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& k,
+    const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ8>& v) {
+  if (k.data == nullptr || v.data == nullptr)
+    return false;
+  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ4, blocked_kv::KvCodecQ8>{k, v, in.ring});
+}
+
+bool FlashWmmaPrefillBias(
+    const BiasPrefillInput& in,
+    const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& k,
+    const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& v) {
+  if (k.data == nullptr || v.data == nullptr)
+    return false;
+  return Run(in, BlockedRingKv<blocked_kv::KvCodecQ4, blocked_kv::KvCodecQ4>{k, v, in.ring});
 }
 
 }  // namespace mbufo::core::compute::flash_wmma_gqa
