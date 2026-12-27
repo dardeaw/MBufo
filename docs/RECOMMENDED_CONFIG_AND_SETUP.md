@@ -1,13 +1,71 @@
-# MBufo Startup, `/admin` Control Plane, MCP Server & Agent Setup Guide
+# MBufo Recommended Configuration, Startup Modes (Linux & Windows), `/admin` Control Plane, MCP Server & Agent Setup Guide
 
-> **English** · [繁體中文版](SETUP_AND_MCP.zh-Hant.md) · [简体中文版](SETUP_AND_MCP.zh-CN.md)  
+> **English** · [繁體中文版](RECOMMENDED_CONFIG_AND_SETUP.zh-Hant.md) · [简体中文版](RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md)  
 > Back to [README](../README.md) · See also: [Model Catalog](MODEL_CATALOG.md) · [Agent Clients](AGENT_CLIENTS.md) · [HTTP API Contract](SERVER.md) · [CLI Reference](CLI.md)
 
 This guide covers everything needed to start MBufo, enter and manage the `/admin` Web UI, expose organ capabilities via MCP Server, and connect coding agents cleanly.
 
 ---
 
+## 0. Recommended Configuration by Chip & Memory (Read This First)
+
+**24 GB / 32 GB is a floor, not a guarantee.** A 24 GB or 32 GB UMA machine
+is *not* automatically able to run every model in this guide: the binding
+constraint is total unified memory shared by Windows/Linux, the desktop,
+the model weights, KV cache, and any co-resident NPU/GPU organs. The
+262144-context, multi-session examples in §1 are Strix Halo (128 GB class)
+figures — on 24/32 GB systems they will OOM. Pick a row below first, then
+use the startup command for that tier.
+
+| Chip | GPU | Windows NPU build (supported) | Windows HIP build (LLM, experimental) | UMA RAM |
+|---|---|---|---|---|
+| Strix Halo (Ryzen AI Max) | gfx1151 | Supported | Experimental (TheRock gfx1151) | 64 GB min, 128 GB recommended |
+| Strix Point (Ryzen AI 9 HX 3xx) | gfx1150 | Supported | Experimental (TheRock gfx1150) | **24 GB min, 32 GB recommended** |
+| Gorgon Point (2026 refresh) | gfx115x (RDNA 3.5) | Expected (same path as Strix Point, unverified) | Experimental (unverified) | **24 GB min, 32 GB recommended** |
+| Kraken Point (Ryzen AI 7 350 class) | gfx1152 | Supported | Experimental (TheRock gfx1152) | **24 GB min, 32 GB recommended** |
+| Medusa Point (Zen 6, Ryzen AI 500) | Expected gfx1153 | Unverified | Unverified | Unverified (plan on 24 GB min) |
+
+Chip auto-detection in CMake currently covers Strix Halo / Strix Point /
+Kraken Point only; Medusa Point (and other unknown CPUs) fall back to the
+Strix Halo default, so a self-built binary for those chips needs explicit
+`-DMBUFO_TARGET_CHIP=` / `-DCMAKE_HIP_ARCHITECTURES=` overrides. The
+supported Windows configuration remains **NPU-only** (`windows-npu`); the
+Windows HIP build (`windows-hip`, TheRock) is experimental — see
+[WINDOWS_NPU_PORT.md](WINDOWS_NPU_PORT.md).
+
+**Limited-memory LLM recommendation (24/32 GB): use Neutrino-2 packed +
+Eagle3.** Neutrino-2 (26.4B looped MoE, trellis-packed experts) is ~6.0 GB
+plus a ~245 MB Eagle3 draft, and on `src/models/inkling` it needs no engine
+rewrite to serve — dense and packed share the `inkling2` loader, the packed
+path only adds the trellis codec/kernels. For the best agent experience in
+limited memory start with the packed GGUF at `-c 32768 -j 1 --kv-quant q8`
+(§1.2 Windows example); 32 GB buys longer contexts (64K+) and co-residency
+with NPU organs. Do not start a 24 GB machine on a dense 27B-class GGUF.
+Caveats: Neutrino-2 is **text-only** (vision/audio stay on the NPU organs —
+the original Inkling-2-Mini backbone expands NVFP4 experts to ~30 GB VRAM
+at load and does not fit 24/32 GB either), and its weights are obtained
+from Fermion Research under the Fermion Community License 1.1; MBufo
+distributes the engine only, no weights.
+
+**Windows prerequisites for a blank system:** install the AMD Chipset
+driver (provides the NPU `kipudrv` driver) and AMD Software: Adrenalin,
+reboot, and confirm `NPU Compute Accelerator Device` is healthy in Device
+Manager. **HRX needs no installer** — `hrx.dll` (the FastFlow SDK user-mode
+runtime over the MCDM driver) ships beside `mbufo.exe` in the Windows
+release zip (CMake stages it next to the exe); do not install XRT or the
+Windows ML / VitisAI execution provider for MBufo, and do not copy
+`hrx.dll` into `System32`. If a self-built exe complains about
+`MSVCP140.dll`, install `Microsoft.VCRedist.2015+.x64`
+(`winget install Microsoft.VCRedist.2015+.x64`). Python is needed only for
+the MCP bridge (§3), never for the core executable; a release user needs
+no CMake/Ninja/vcpkg/MinGW/MSVC.
+
+---
+
+
 ## 1. Startup Modes
+
+### Linux
 
 ### Option A: Single Primary Model
 
@@ -46,6 +104,58 @@ Key flags & environment variables:
 - `MBUFO_MULTI_SAFETY_MIB`: UMA safety reserve before LRU eviction (default `2048` MiB).
 
 For production persistence across reboots, run MBufo via systemd (`mbufo.service`) and enable it (`systemctl enable --now mbufo`). Models pinned with **Auto-Load on Startup** in `/admin` are saved to `server_config.json` (`startup_models`) and restored automatically on restart.
+
+### Windows (release zip — no compiler needed)
+
+Do **not** build from source for a normal install. Download the Windows
+release zip from the project's GitHub Releases, extract it to a plain
+ASCII path (e.g. `C:\mbufo` — avoid non-ASCII profile paths), and run the
+exe from there. The zip bundles everything the exe needs beside it:
+`hrx.dll` (NPU runtime, see §0), `libopenblas.dll` (CPU fallback GEMM),
+the MinGW or MSVC runtime DLLs, and `mbufo-tray.exe`. The `windows-npu`
+zip serves the NPU organs (ASR/TTS/vision/OCR/image/D3) plus CPU host ops;
+serving a GPU chat LLM on Windows additionally needs the experimental
+`windows-hip` build, where `--backend gpu` fails fast on the NPU build by
+design. Building from source (CMake/vcpkg/MinGW or TheRock) is documented
+in [WINDOWS_NPU_PORT.md](WINDOWS_NPU_PORT.md) for developers only.
+
+```powershell
+# Permanent per-user environment (survives reboot), then a fresh terminal:
+[Environment]::SetEnvironmentVariable('MBUFO_MODELS_DIR', 'C:\mbufo\models', 'User')
+$env:MBUFO_MODELS_DIR = 'C:\mbufo\models'
+
+# B1. Zero-model standby: browse /admin to hot-load models.
+#     Double-clicking mbufo-tray.exe does the same and leaves a tray icon;
+#     mbufo-tray.ini beside it can override port= / serve_args=.
+.\mbufo.exe serve llm --multi-model -i 127.0.0.1 -p 8741
+
+# B2. Limited-memory LLM (24/32 GB): Neutrino-2 packed + Eagle3 (windows-hip build).
+.\mbufo.exe serve llm --model C:\mbufo\models\neutrino-2\neutrino-2-packed.gguf `
+  --speculative dspark --dspark-model C:\mbufo\models\neutrino-2\neutrino-2-draft.gguf `
+  -d 4 -c 32768 --kv-quant q8 -j 1 -p 8741
+```
+
+Pin the config file explicitly on Windows (e.g.
+`$env:MBUFO_CONFIG_FILE = "$env:APPDATA\mbufo\server_config.json"`) so
+`startup_models` auto-load pins survive across restarts. If the first run
+is blocked by the firewall prompt, allow port 8741 (and 8742 for MCP, §3);
+on a silent machine run
+`New-NetFirewallRule -DisplayName mbufo -Direction Inbound -LocalPort 8741,8742 -Protocol TCP -Action Allow`.
+For reboot persistence use the tray launcher or a Task Scheduler
+*At logon* task pointing at `mbufo-tray.exe` — then verify after an actual
+reboot that `http://localhost:8741/admin` answers; a manually started
+process that dies at logoff is not a persistent setup. Preflight checks:
+`fastflow probe` (bundled for diagnosis) must report the NPU healthy, and
+`curl http://localhost:8741/admin/models` must answer once the server is up.
+
+MCP on Windows (§3): create the bridge venv with
+`py -m venv .venv`, install with `.\.venv\Scripts\python -m pip install -r requirements.txt`,
+and run `.\.venv\Scripts\python run_server.py --http --host 127.0.0.1 --port 8742`
+(or the stdio form with the same `.venv\Scripts\python.exe` path in your
+agent client's MCP config).
+
+---
+
 
 ---
 

@@ -1,7 +1,7 @@
 # Agent 客户端配置指南（Configuring Agent Clients）
 
 > [English Version](AGENT_CLIENTS.md) · [繁體中文版](AGENT_CLIENTS.zh-Hant.md) · **简体中文版**  
-> 返回 [README](../README.zh-CN.md) · 延伸阅读：[启动、`/admin` 与 MCP 配置指南](SETUP_AND_MCP.zh-CN.md) · [模型清单与量化格式](MODEL_CATALOG.zh-CN.md)
+> 返回 [README](../README.zh-CN.md) · 延伸阅读：[建议配置、双平台启动与 MCP 配置指南](RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md) · [模型清单与量化格式](MODEL_CATALOG.zh-CN.md)
 
 MBufo 提供与 OpenAI 兼容的 HTTP API（见 [SERVER.md](SERVER.md)）。常见的编程 Agent 框架——OpenCode、DSH、Codex、pi、Cline 类工具与自研 Agent——均通过同一组端点通信。多数实战中的质量问题（例如无限重复调用同一个 tool、或输出直到打满 token 上限），源头往往来自客户端而非模型本身：客户端若自行固定采样参数，就会默默覆盖引擎针对各模型与思考模式调优好的预设值。
 

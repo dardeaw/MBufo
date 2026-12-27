@@ -9,4 +9,4 @@ MBufo serves an OpenAI-compatible HTTP server, `/admin` console, and MCP endpoin
 | [Security & Lifecycle](server/security-and-lifecycle.md) | Authentication, network exposure, lifecycle, and limits |
 | [Metrics, Logs & Checks](server/operations.md) | Metrics, troubleshooting logs, and focused verification checks |
 
-See also: [Setup, /admin & MCP](SETUP_AND_MCP.md) · [CLI Reference](CLI.md)
+See also: [Setup, /admin & MCP](RECOMMENDED_CONFIG_AND_SETUP.md) · [CLI Reference](CLI.md)

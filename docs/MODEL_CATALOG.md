@@ -1,7 +1,7 @@
 # MBufo Model Catalog & Supported Quantization Formats
 
 > **English** · [繁體中文版](MODEL_CATALOG.zh-Hant.md) · [简体中文版](MODEL_CATALOG.zh-CN.md)  
-> Back to [README](../README.md) · See also: [Setup, `/admin` & MCP Guide](SETUP_AND_MCP.md) · [Agent Clients](AGENT_CLIENTS.md) · [Benchmarks](BENCHMARKS.md) · [NPU Playbook](NPU_HETEROGENEOUS_PLAYBOOK.md)
+> Back to [README](../README.md) · See also: [Recommended Configuration, Startup & MCP Guide](RECOMMENDED_CONFIG_AND_SETUP.md) · [Agent Clients](AGENT_CLIENTS.md) · [Benchmarks](BENCHMARKS.md) · [NPU Playbook](NPU_HETEROGENEOUS_PLAYBOOK.md)
 
 A single MBufo HTTP port routes across **34 `model_mapping.json` entries** (`27` GGUF, `28` `gpu_hip`-capable, `11` `npu`-capable) plus the **10 in-process NPU vision/OCR/image safetensors cards** listed below.
 

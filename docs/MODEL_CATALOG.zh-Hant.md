@@ -1,7 +1,7 @@
 # MBufo 支援模型清單與量化格式總表
 
 > [English Version](MODEL_CATALOG.md) · **繁體中文版** · [简体中文版](MODEL_CATALOG.zh-CN.md)  
-> 返回 [README](../README.zh-Hant.md) · 延伸閱讀：[啟動、`/admin` 與 MCP 設定指南](SETUP_AND_MCP.zh-Hant.md) · [Agent 用戶端設定](AGENT_CLIENTS.zh-Hant.md) · [基準測試總表](BENCHMARKS.md) · [NPU 異構武功秘笈](NPU_HETEROGENEOUS_PLAYBOOK.md)
+> 返回 [README](../README.zh-Hant.md) · 延伸閱讀：[建議配置、雙平台啟動與 MCP 設定指南](RECOMMENDED_CONFIG_AND_SETUP.zh-Hant.md) · [Agent 用戶端設定](AGENT_CLIENTS.zh-Hant.md) · [基準測試總表](BENCHMARKS.md) · [NPU 異構武功秘笈](NPU_HETEROGENEOUS_PLAYBOOK.md)
 
 單一 MBufo HTTP 連接埠統一託管 **`model_mapping.json` 的 34 筆條目**（`27` 個 GGUF、`28` 個支援 `gpu_hip`、`11` 個支援 `npu`），另加上下方列出的 **10 張 in-process NPU 視覺／OCR／生圖 safetensors 卡片**。
 

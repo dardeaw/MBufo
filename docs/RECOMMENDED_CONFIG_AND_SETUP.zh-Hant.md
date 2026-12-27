@@ -1,13 +1,36 @@
-# MBufo 啟動、`/admin` 控制台、MCP Server 與 Agent 設定指南
+# MBufo 建議配置、雙平台啟動（Linux／Windows）、`/admin` 控制台、MCP Server 與 Agent 設定指南
 
-> [English Version](SETUP_AND_MCP.md) · **繁體中文版** · [简体中文版](SETUP_AND_MCP.zh-CN.md)  
+> [English Version](RECOMMENDED_CONFIG_AND_SETUP.md) · **繁體中文版** · [简体中文版](RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md)  
 > 返回 [README](../README.zh-Hant.md) · 延伸閱讀：[模型清單與量化格式](MODEL_CATALOG.zh-Hant.md) · [Agent 用戶端設定指南](AGENT_CLIENTS.zh-Hant.md) · [HTTP API 規格](SERVER.md) · [CLI 命令列指南](CLI.md)
 
 本文件整合啟動 MBufo 服務、進入與操作 `/admin` 控制台、啟用 MCP Server（含動態器官綁定與每張模型卡預設參數調優），以及 Agent 用戶端接入的完整步驟。
 
 ---
 
+## 0. 依晶片與記憶體分級的建議配置（請先讀）
+
+**24 GB／32 GB 是下限，不是保證。** 24 GB 或 32 GB 的 UMA 機器並非自動就能跑本指南每一種模型：真正的瓶頸是 Windows／Linux、桌面、模型權重、KV 快取與並駐的 NPU／GPU 器官共享的總統一記憶體。第 1 節的 262144 context、多 session 範例是 Strix Halo（128 GB 級）數字，在 24／32 GB 系統上會直接 OOM。請先對照下表選列，再用該級別的啟動指令。
+
+| 晶片 | GPU | Windows NPU 版（支援） | Windows HIP 版（LLM，實驗） | UMA RAM |
+|---|---|---|---|---|
+| Strix Halo (Ryzen AI Max) | gfx1151 | 支援 | 實驗（TheRock gfx1151） | 64 GB 起，建議 128 GB |
+| Strix Point (Ryzen AI 9 HX 3xx) | gfx1150 | 支援 | 實驗（TheRock gfx1150） | **24 GB 起，建議 32 GB** |
+| Gorgon Point (2026 refresh) | gfx115x (RDNA 3.5) | 預期支援（與 Strix Point 同路徑，待驗證） | 實驗（待驗證） | **24 GB 起，建議 32 GB** |
+| Kraken Point (Ryzen AI 7 350 class) | gfx1152 | 支援 | 實驗（TheRock gfx1152） | **24 GB 起，建議 32 GB** |
+| Medusa Point (Zen 6, Ryzen AI 500) | 預期 gfx1153 | 待驗證 | 待驗證 | 待驗證（預期以 24 GB 起規劃） |
+
+CMake 的晶片自動偵測目前只涵蓋 Strix Halo／Strix Point／Kraken Point；Medusa Point 等未知 CPU 會 fallback 成 Strix Halo 預設值，自行建置時需明確指定 `-DMBUFO_TARGET_CHIP=`／`-DCMAKE_HIP_ARCHITECTURES=`。Windows 的支援配置仍是 **NPU-only**（`windows-npu`）;Windows HIP 建置（`windows-hip`，TheRock）屬實驗性，見 [WINDOWS_NPU_PORT.md](WINDOWS_NPU_PORT.md)。
+
+**有限記憶體 LLM 推薦（24／32 GB）：用 Neutrino-2 packed + Eagle3。** Neutrino-2（26.4B looped MoE、trellis-packed experts）約 6.0 GB + 約 245 MB 的 Eagle3 draft，且在 `src/models/inkling` 上不需重寫引擎即可服務——dense 與 packed 共用同一個 `inkling2` loader，packed 只新增 trellis codec／kernels。在有限記憶體下得到最佳 agent 體驗的起手式是 packed GGUF + `-c 32768 -j 1 --kv-quant q8`（見第 1.2 節 Windows 範例）;32 GB 則能換來更長 context（64K+）與和 NPU 器官並駐的空間。24 GB 機器不要從 dense 的 27B 級 GGUF 起步。但書兩點：Neutrino-2 為 **text-only**（vision／audio 由 NPU 器官負責——Inkling-2-Mini 本體在載入時會把 NVFP4 experts 展開成約 30 GB VRAM，同樣放不進 24／32 GB）;權重需依 Fermion Community License 1.1 自行向 Fermion Research 取得，MBufo 只分發引擎、不含權重。
+
+**Windows 白紙系統前置：**安裝 AMD Chipset 驅動（含 NPU 的 `kipudrv` 驅動）與 AMD Software: Adrenalin，重開機後確認 Device Manager 的 `NPU Compute Accelerator Device` 正常。**HRX 不用安裝**——`hrx.dll`（FastFlow SDK 在 MCDM 驅動之上提供的使用者態 runtime）已隨 Windows release zip 放在 `mbufo.exe` 同目錄（CMake 建置時即如此 stage）;不要為 MBufo 另裝 XRT 或 Windows ML／VitisAI EP，也不要把 `hrx.dll` 複製到 System32。自建 exe 若抱怨缺 `MSVCP140.dll`，請安裝 `Microsoft.VCRedist.2015+.x64`（`winget install Microsoft.VCRedist.2015+.x64`）。Python 只在 MCP 橋用得到（見第 3 節），核心 exe 不需要；release 使用者不需 CMake／Ninja／vcpkg／MinGW／MSVC。
+
+---
+
+
 ## 1. 啟動推論服務
+
+### Linux
 
 ### 方式 A：啟動單一主力模型（以 Qwen3.8 Flash-Next 為例）
 
@@ -46,6 +69,34 @@ MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -
 - `MBUFO_MULTI_SAFETY_MIB`：LRU 自動置換前保留之 UMA 安全餘裕（預設 `2048` MiB）。
 
 正式環境建議以 systemd（`mbufo.service`）設定開機自啟（`systemctl enable --now mbufo`）。在 `/admin` 勾選 **Auto-Load on Startup** 的模型會持久化寫入 `server_config.json`（`startup_models`），重開機或重啟服務後自動恢復載入。
+
+### Windows（release zip——免編譯）
+
+一般安裝**不要**從原始碼編譯。從專案的 GitHub Releases 下載 Windows release zip，解壓到純 ASCII 路徑（如 `C:\mbufo`，避開非 ASCII 的使用者路徑），直接在該目錄執行 exe。zip 已把 exe 所需全部附在同目錄：`hrx.dll`（NPU runtime，見第 0 節）、`libopenblas.dll`（CPU fallback GEMM）、MinGW 或 MSVC runtime DLL，以及 `mbufo-tray.exe`。`windows-npu` zip 服務的是 NPU 器官（ASR／TTS／vision／OCR／image／D3）加 CPU host ops；在 Windows 上以 GPU 提供 chat LLM 需另用實驗性 `windows-hip` 建置，NPU 版的 `--backend gpu` 會依設計直接 fail。原始碼建置（CMake／vcpkg／MinGW 或 TheRock）見 [WINDOWS_NPU_PORT.md](WINDOWS_NPU_PORT.md)，僅供開發者。
+
+```powershell
+# 永久化到使用者環境變數（重開機仍有效），再開一個新終端：
+[Environment]::SetEnvironmentVariable('MBUFO_MODELS_DIR', 'C:\mbufo\models', 'User')
+$env:MBUFO_MODELS_DIR = 'C:\mbufo\models'
+
+# B1. 零模型待機：用瀏覽器開 /admin 熱載入模型。
+#     雙擊 mbufo-tray.exe 效果相同並留下系統匣圖示；
+#     同目錄的 mbufo-tray.ini 可改 port= / serve_args=。
+.\mbufo.exe serve llm --multi-model -i 127.0.0.1 -p 8741
+
+# B2. 有限記憶體 LLM（24／32 GB）：Neutrino-2 packed + Eagle3（windows-hip 建置）。
+.\mbufo.exe serve llm --model C:\mbufo\models\neutrino-2\neutrino-2-packed.gguf `
+  --speculative dspark --dspark-model C:\mbufo\models\neutrino-2\neutrino-2-draft.gguf `
+  -d 4 -c 32768 --kv-quant q8 -j 1 -p 8741
+```
+
+Windows 上請明確釘住 config 路徑（如 `$env:MBUFO_CONFIG_FILE = "$env:APPDATA\mbufo\server_config.json"`），讓 `startup_models` 的 auto-load 釘選在重啟後仍生效。若首次執行被防火牆提示攔截，請放行連接埠 8741（MCP 另需 8742，見第 3 節）;靜默機器可執行 `New-NetFirewallRule -DisplayName mbufo -Direction Inbound -LocalPort 8741,8742 -Protocol TCP -Action Allow`。開機自啟請用 tray 啟動器或排程任務的「登入時」觸發指向 `mbufo-tray.exe`，並在實際重開機後驗證 `http://localhost:8741/admin` 有回應——手動啟動、登出就死掉的行程不算持久化。啟動前檢查：`fastflow probe`（隨附診斷用）必須回報 NPU healthy，服務起來後 `curl http://localhost:8741/admin/models` 必須有回應。
+
+MCP 的 Windows 作法（第 3 節）：用 `py -m venv .venv` 建橋接 venv，以 `.\.venv\Scripts\python -m pip install -r requirements.txt` 安裝，並用 `.\.venv\Scripts\python run_server.py --http --host 127.0.0.1 --port 8742` 執行（或 stdio 模式，client 的 MCP 設定填同一個 `.venv\Scripts\python.exe` 路徑）。
+
+---
+---
+
 
 ---
 
