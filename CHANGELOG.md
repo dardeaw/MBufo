@@ -3,6 +3,104 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.1 (2026-12-27) - 5-mode quantized KV across non-MLA engines, OOP convergence, and live-gate fixes
+
+Patch release since v1.9.0. Merges PR #16 (`feat/oop-ab-convergence`) and the
+`golden-loop` verification runner. Figures are Strix Halo (`gfx1151`, 120 GiB
+GTT) unless noted.
+
+### New features
+
+- **5-mode quantized KV (`f16`, `q8`, `k8v4`, `k4v8`, `q4`)** wired across all
+  non-MLA engines (`gemma4`, `glimmer`, `gptoss`, `laguna`, `lfm3`, `llama`,
+  `nemochonk`, `qwen`, `qwen35moe`, `qwen38_flash_next`). `inkling` enforces
+  `f16`/`q8`/`k8v4` (`k4v8`/`q4` rejected at load). MLA engines
+  (`deepseek_v4_flash`, `deepseek41flash`, `hy4_flash`) stay native `f16` with
+  formal exemptions.
+- Added **`ReasoningFamily::kNemoChonk`** matching the template's native
+  `low`/`high`/`max` effort levels (`default: high`, `can_disable: false`,
+  `supports_budget: false`).
+- Added **`PinnedRingCopier`** in `src/core/hip/pinned_copy.hpp`
+  (double-buffered async `hipEvent_t` upload ring) and migrated
+  `qwen_image_21`, `glimmer_runner`, `inkling/engine`, and `inkling/dspark`
+  (legacy staging scan reduced 25 -> 14 -> 2).
+- Added **`RuntimeConfig` / `ProcessRuntimeConfig()`**
+  (`src/core/engine/runtime_config.hpp`) and migrated 9 core behavioral flags
+  (`ResolveArchKv` explicit KV 4-bit options, `text_model_runner.{hpp,cpp}`,
+  `text_generation_scheduler.cpp`, `inkling_runner.cpp`, and
+  `qwen38_flash_next/kernels/rocm/batch.cpp`).
+- Added **golden-loop verification runner** (`tools/ci/verify_golden_loop.py`,
+  `tools/mbufo/verify/loop.py`, `tests/tools/verify_golden_loop_test.py`) with
+  per-engine JSON reports.
+- Extracted 10 pure-data **`src/models/<arch>/contract_descriptors.hpp`**
+  headers and decoupled `src/cli/serve/` from all L0 `engine_adapter.hpp`
+  includes (CI-locked at `0`, leaving only `hy4_flash::ServingModel`).
+- Registered **`nemochonk-mtp`** and **`hy4-dfly`** in `DraftRegistry`
+  (registered backends 5 -> 7).
+- Added `docs/OOP_CONVERGENCE_STATUS.md` and `docs/MMQ_FORK_AUDIT.md`, and
+  updated `docs/NEW_ENGINE_GUIDE.md` with explicit B-4 keep/close decisions and
+  revisit triggers.
+
+### Bug fixes
+
+- Fixed **`hy4_flash` text-only prompts returning empty output**:
+  `Hy4FlashTextRunner::PreparePrompt` now renders and tokenizes text-only
+  requests instead of returning `std::nullopt` (guarded by CI).
+- Fixed **`lfm3` failing attention-contract validation on all KV modes**:
+  non-KV conv layers in `DescribeAttentionGeometry` are now declared as
+  `AttentionKind::kLinearRecurrent`.
+- Fixed **Admin KV dropdown and defaults** for `deepseek4`, `deepseek41`,
+  `hy_v4_flash` (locked to native `f16` with MLA labels), `laguna`, and
+  `inkling2` (removed unsupported `k4v8`).
+- Fixed **`chat_dialect.cpp` `kJsonOpeners`**: removed duplicate and bare
+  `<tool_call` / `<tool_calls` prefixes; replaced with explicit delimited
+  openers including `<tool_call:opensource>` / `<tool_calls:opensource>`.
+- Fixed **`ParsedToolCall::id` boundary guard**: empty IDs fall back to
+  `RandomId("call_")` at serialization and streaming boundaries.
+- Fixed **`verify_live_gate.py`**: detects leaked Hy4
+  `<tool_call:opensource>` / `<tool_calls:opensource>` tags and queries
+  `/v1/models` modalities automatically when `vision` runs without `discovery`.
+- Removed 39 unused cross-model `engine_adapter.hpp` includes from runners and
+  reverted the experimental GPU mode panel commits (PR #15).
+
+### CI / contracts
+
+- Enforced hard CI checks in `tools/ci/contract_audit.py` and
+  `.github/workflows/oop-contracts.yml`: KV baseline compliance
+  (`unexempt_gap=0`), `model_mapping.json` chat `kv_cache` parity (24/24),
+  `ToolFormat()` override & `IChatDialect` cross-check (13/13 runners),
+  `kJsonOpeners` delimiter check, `PreparePrompt` `!has_images` guard,
+  `src/cli/serve/` zero L0 `engine_adapter.hpp` includes, backdoor registry
+  caps (`MAX_BEHAVIORAL_ENV_VARS = 163`, `MAX_B19_LEGACY_STAGING_HITS = 2`,
+  `MIN_REGISTERED_DRAFT_BACKENDS = 7`, `MAX_SNAPSHOT_BLOB_RUNNERS = 10`,
+  `B15` exhaustive `WarmupRequestFor`), and `check-kv-codec.py` (0 new
+  violations).
+
+### Verification
+
+- **L1 CI**: all PR #16 checks passed (`CPU contracts & repository checks`,
+  `OOP contracts, docs, and verification suite checks`,
+  `Conventional Commit title`).
+- **L2 CPU CTests**: passed (`attention_contract_test`, `kv_defaults_test`,
+  `openai_chat_test`, `text_model_runner_test`,
+  `text_generation_scheduler_test`).
+- **L3 HIP build**: built and deployed on Linux `gfx1151`.
+- **L4 / L5 live GPU matrix**:
+  - **5/5 KV modes (`f16`/`q8`/`k8v4`/`k4v8`/`q4`) verified**: `gemma4`,
+    `laguna`, `glimmer`, `qwen`, `qwen38_flash_next`, `nemochonk`, `lfm3`
+    (with vision), `llama` (`f16` vs `k8v4` A/B confirmed zero KV regression).
+  - **`gptoss`**: `f16`/`q8`/`k8v4`/`q4` passed (`f16` vs `k8v4` A/B confirmed
+    Harmony greedy repetition is not a KV regression; `k4v8` leaked
+    `commentary<|message|>` at 256 tokens).
+  - **`inkling`**: 3/3 supported modes (`f16`/`q8`/`k8v4`) passed with vision
+    and DSpark; `k4v8`/`q4` rejected at load.
+  - **`hy4_flash` (`f16`, MLA exempt)**: text 8/8, tools 4/4 (zero
+    `<tool_call:opensource>` leaks), vision, and admin passed; `k8v4` rejected
+    at load; prompt cache reports 100% recompute (`prefix_reuse=false`).
+  - **`deepseek41`**: load returned HTTP 409 (insufficient memory for
+    142 GiB model on 120 GiB host). `deepseek_v4_flash` (4.0) stays MLA `f16`
+    exempt.
+
 ## v1.9.0 (2026-12-27) - Neutrino-2 trellis engine, Eagle3 drafting, and GPU mode panel
 
 Minor release since v1.8.0. Figures are Strix Halo (`gfx1151`, 120 GiB GTT)
