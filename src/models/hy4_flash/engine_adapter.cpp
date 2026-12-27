@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <utility>
 
 #include "src/models/hy4_flash/runtime/hy4_dfly.hpp"
 #include "src/models/hy4_flash/runtime/hy4_runtime.hpp"
+#include "src/models/hy4_flash/runtime/hy4_vision.hpp"
 #include "src/models/hy4_flash/runtime/tokenizer.hpp"
 
 namespace mbufo::models::hy4_flash {
@@ -14,6 +16,7 @@ struct ServingModel::Impl {
   std::unique_ptr<Model> target;
   std::unique_ptr<Drafter> drafter;
   std::unique_ptr<Tokenizer> tokenizer;
+  std::unique_ptr<VisionEncoder> vision;
   std::string display_name{"Hy4-Flash"};
   std::uint32_t max_context{0};
   std::uint32_t max_draft_tokens{0};
@@ -76,6 +79,42 @@ std::shared_ptr<ServingModel> ServingModel::Load(
     }
   }
 
+  {
+    std::string vis_path = options.vision_model_path;
+    if (vis_path.empty()) {
+      std::error_code ec;
+      const auto dir = std::filesystem::path(model_path).parent_path();
+      const auto exact = dir / "mmproj-Hy4-flash-bf16.gguf";
+      if (std::filesystem::exists(exact, ec)) {
+        vis_path = exact.string();
+      } else if (!dir.empty() && std::filesystem::is_directory(dir, ec)) {
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+          const auto fn = ent.path().filename().string();
+          if (fn.rfind("mmproj", 0) == 0 &&
+              ent.path().extension() == ".gguf") {
+            vis_path = ent.path().string();
+            break;
+          }
+        }
+      }
+    }
+    if (!vis_path.empty()) {
+      std::string v_err;
+      impl->vision = VisionEncoder::Load(
+          vis_path, impl->target->config().n_embd, nullptr, &v_err);
+      if (impl->vision) {
+        impl->resident_bytes += impl->vision->ResidentBytes();
+        std::fprintf(stderr, "hy4: vision encoder loaded from %s (%.1f MiB)\n",
+                     vis_path.c_str(),
+                     static_cast<double>(impl->vision->ResidentBytes()) /
+                         (1024.0 * 1024.0));
+      } else {
+        std::fprintf(stderr, "hy4: vision encoder load failed (%s): %s\n",
+                     vis_path.c_str(), v_err.c_str());
+      }
+    }
+  }
+
   return std::shared_ptr<ServingModel>(new ServingModel(std::move(impl)));
 }
 
@@ -94,6 +133,12 @@ std::uint32_t ServingModel::MaxDraftTokens() const noexcept {
 bool ServingModel::HasDrafter() const noexcept {
   return impl_->drafter != nullptr;
 }
+VisionEncoder* ServingModel::Vision() const noexcept {
+  return impl_->vision.get();
+}
+bool ServingModel::HasVision() const noexcept {
+  return impl_->vision != nullptr;
+}
 bool ServingModel::DrafterHasConfidence() const noexcept {
   return impl_->drafter != nullptr && impl_->drafter->HasConfidenceHead();
 }
@@ -107,6 +152,7 @@ std::uint64_t ServingModel::ResidentBytes() const noexcept {
 
 void ServingModel::ReleaseAllDeviceMemory() const {
   if (!impl_) return;
+  impl_->vision.reset();
   impl_->drafter.reset();
   impl_->target.reset();
   impl_->resident_bytes = 0;

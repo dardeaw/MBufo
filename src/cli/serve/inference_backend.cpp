@@ -1992,6 +1992,7 @@ bool InferenceBackend::load(
   try {
     auto new_state = std::make_shared<Impl::State>();
     new_state->max_context = max_context;
+    new_state->supports_images = model->HasVision();
     auto runner = MakeHy4FlashRunner(
         std::move(model), max_context, std::move(attention_geometry),
         std::move(moe_geometry));

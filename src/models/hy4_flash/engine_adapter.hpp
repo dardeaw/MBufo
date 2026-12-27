@@ -45,6 +45,8 @@ class ServingModel final : public core::engine::DeviceMemoryOwner {
   [[nodiscard]] std::uint32_t VocabSize() const noexcept;
   [[nodiscard]] std::uint32_t MaxDraftTokens() const noexcept;
   [[nodiscard]] bool HasDrafter() const noexcept;
+  [[nodiscard]] VisionEncoder* Vision() const noexcept;
+  [[nodiscard]] bool HasVision() const noexcept;
   [[nodiscard]] bool DrafterHasConfidence() const noexcept;
   [[nodiscard]] std::uint64_t ResidentBytes() const noexcept;
   [[nodiscard]] const std::string& ModelDisplayName() const noexcept;
