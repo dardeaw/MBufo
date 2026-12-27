@@ -154,6 +154,10 @@ MAX_BEHAVIORAL_ENV_VARS = 164
 MAX_B19_LEGACY_STAGING_HITS = 2
 MAX_L0_ENGINE_ADAPTERS = 11
 MAX_SNAPSHOT_BLOB_RUNNERS = 10
+# Formal exemptions for LLM runners allowed to omit prompt cache (snapshot +
+# prefix_reuse + fork). Currently empty: all 13 GPU LLM runners must implement
+# either UsesComponentCache() or ISnapshotCapable and advertise all three flags.
+PROMPT_CACHE_EXEMPT_RUNNERS: dict[str, str] = {}
 MIN_REGISTERED_DRAFT_BACKENDS = 7
 # B10 verified: ds41/ds4 sampling.cpp (40 lines each) are thin C-ABI wrappers
 # delegating to mbufo::sampling::BuildDistribution(...).Sample(); minimax_h3
@@ -816,6 +820,48 @@ def scan_runner_oop_contracts(repo: Path) -> dict:
             violations.append(
                 f"{rel}: sets shared_prefill_chunks without JointPrefillOps() override"
             )
+
+        # Prompt-cache OOP contract gate: every non-exempt LLM runner must
+        # advertise snapshot, prefix_reuse, and fork, AND back them with either
+        # the component-cache adapter path or ISnapshotCapable.
+        if rel not in PROMPT_CACHE_EXEMPT_RUNNERS:
+            snap_vals = _cap_assignments(code, "snapshot")
+            pref_vals = _cap_assignments(code, "prefix_reuse")
+            fork_vals = _cap_assignments(code, "fork")
+            for cap_name, vals in (
+                ("snapshot", snap_vals),
+                ("prefix_reuse", pref_vals),
+                ("fork", fork_vals),
+            ):
+                if not vals or not any(v != "false" for v in vals):
+                    violations.append(
+                        f"{rel}: prompt cache capability '{cap_name}' is not enabled in Descriptor() "
+                        "(add prompt cache implementation or list an explicit exemption in PROMPT_CACHE_EXEMPT_RUNNERS)"
+                    )
+            uses_comp_cache = bool(
+                re.search(
+                    r"\bUsesComponentCache\s*\(\s*\)\s*const\s+override\s*\{\s*return\s+true\s*;",
+                    code,
+                )
+            )
+            has_comp_hooks = all(
+                hook in code
+                for hook in (
+                    "CreateComponentCacheResources(",
+                    "BindComponentState(",
+                    "ReconcileComponentState(",
+                )
+            )
+            is_snap_capable = "ISnapshotCapable" in code
+            if not (uses_comp_cache and has_comp_hooks) and not is_snap_capable:
+                violations.append(
+                    f"{rel}: missing prompt cache backend (implement UsesComponentCache() with "
+                    "CreateComponentCacheResources/BindComponentState/ReconcileComponentState, or inherit ISnapshotCapable)"
+                )
+            elif uses_comp_cache and not has_comp_hooks:
+                violations.append(
+                    f"{rel}: UsesComponentCache() returns true without CreateComponentCacheResources/BindComponentState/ReconcileComponentState"
+                )
 
         if _EMPTY_NO_REASON_RE.search(code):
             empty_reason_hits.append(f"{rel}: empty ContinuationFeature::No(\"\")")

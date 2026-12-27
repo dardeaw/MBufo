@@ -193,8 +193,9 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model, std::uint
   const auto put = [&](std::uint32_t value) {
     for (unsigned i = 0; i < 4; ++i) identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
   };
-  put(3);  // Component layout version (3: binary16 latent rows).
+  put(4);  // Component layout version (4: KvRowBytes + kv_mode in identity).
   put(context);
+  put(static_cast<std::uint32_t>(model_->KvMode()));
 }
 
 ContinuationAdapter::~ContinuationAdapter() = default;

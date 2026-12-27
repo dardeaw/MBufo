@@ -14,7 +14,7 @@
 namespace mbufo::models::hy4_flash {
 
 struct ServingModel::Impl {
-  std::unique_ptr<Model> target;
+  std::shared_ptr<Model> target;
   std::unique_ptr<Drafter> drafter;
   std::unique_ptr<Tokenizer> tokenizer;
   std::unique_ptr<VisionEncoder> vision;
@@ -36,7 +36,8 @@ std::shared_ptr<ServingModel> ServingModel::Load(
   const std::uint32_t requested_ctx =
       options.max_context > 0 ? options.max_context : 131072u;
 
-  impl->target = Model::Load(model_path, error, requested_ctx, options.kv_mode);
+  impl->target = std::shared_ptr<Model>(
+      Model::Load(model_path, error, requested_ctx, options.kv_mode));
   if (!impl->target) return nullptr;
 
   core::GgufOpenOptions gguf_opts;
@@ -125,6 +126,9 @@ std::shared_ptr<ServingModel> ServingModel::Load(
 }
 
 Model& ServingModel::Target() const noexcept { return *impl_->target; }
+std::shared_ptr<Model> ServingModel::TargetShared() const noexcept {
+  return impl_->target;
+}
 Drafter* ServingModel::Draft() const noexcept { return impl_->drafter.get(); }
 Tokenizer& ServingModel::Tok() const noexcept { return *impl_->tokenizer; }
 std::uint32_t ServingModel::MaxContext() const noexcept {
@@ -276,15 +280,9 @@ core::engine::MoeKernelInfo DescribeHy4FlashMoeKernels() {
 core::engine::ContinuationDeclaration DescribeHy4FlashContinuation() {
   using core::engine::ContinuationFeature;
   return {
-      ContinuationFeature::No(
-          "hy4_flash runner snapshot/component-cache wiring is queued after "
-          "initial serving bring-up"),
-      ContinuationFeature::No(
-          "hy4_flash runner prefix reuse is queued after initial serving "
-          "bring-up"),
-      ContinuationFeature::No(
-          "hy4_flash component cache adapter is not yet attached to the "
-          "serving runner"),
+      ContinuationFeature::Yes(),
+      ContinuationFeature::Yes(),
+      ContinuationFeature::Yes(),
   };
 }
 

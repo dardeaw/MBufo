@@ -40,6 +40,7 @@ class ServingModel final : public core::engine::DeviceMemoryOwner {
       std::string* error);
 
   [[nodiscard]] Model& Target() const noexcept;
+  [[nodiscard]] std::shared_ptr<Model> TargetShared() const noexcept;
   [[nodiscard]] Drafter* Draft() const noexcept;
   [[nodiscard]] Tokenizer& Tok() const noexcept;
   [[nodiscard]] std::uint32_t MaxContext() const noexcept;

@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +21,7 @@
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/hy4_flash/chat_template.hpp"
+#include "src/models/hy4_flash/continuation_adapter.hpp"
 #include "src/models/hy4_flash/engine_adapter.hpp"
 #include "src/models/hy4_flash/ext_compat.hpp"
 #include "src/models/hy4_flash/runtime/hy4_dfly.hpp"
@@ -171,17 +173,28 @@ hy4::ext::ChatRequest ConvertRequest(const ChatRequest& req) {
 
 class Hy4FlashTextRunnerState final : public TextRunnerState {
  public:
-  explicit Hy4FlashTextRunnerState(std::unique_ptr<hy4::Session> session,
-                                     std::uint32_t max_context)
-      : session_(std::move(session)), max_context_(max_context) {}
+  Hy4FlashTextRunnerState(hy4::Session& session, cache::Adapter& adapter,
+                          cache::Slot& slot, std::uint32_t max_context)
+      : session_(&session),
+        adapter_(&adapter),
+        slot_(&slot),
+        max_context_(max_context) {}
 
   void SetCancellationCheck(const CancellationCheck& is_cancelled) override {
     is_cancelled_ = is_cancelled;
   }
-  void Invalidate() noexcept override { valid_ = false; }
+  void Invalidate() noexcept override {
+    (void)adapter_->Invalidate(*slot_);
+    position_ = 0;
+    has_pending_anchor_ = false;
+  }
   [[nodiscard]] bool valid() const noexcept { return valid_; }
   void set_valid(bool v) noexcept { valid_ = v; }
   [[nodiscard]] hy4::Session& session() const noexcept { return *session_; }
+  [[nodiscard]] hy4::ContinuationAdapter& adapter() const {
+    return dynamic_cast<hy4::ContinuationAdapter&>(*adapter_);
+  }
+  [[nodiscard]] cache::Slot& slot() const noexcept { return *slot_; }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
   }
@@ -205,7 +218,9 @@ class Hy4FlashTextRunnerState final : public TextRunnerState {
   }
 
  private:
-  std::unique_ptr<hy4::Session> session_;
+  hy4::Session* session_{};
+  cache::Adapter* adapter_{};
+  cache::Slot* slot_{};
   std::uint32_t max_context_{0};
   std::size_t position_{0};
   bool stop_at_eos_{true};
@@ -261,7 +276,54 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         attention_geometry_(std::move(attention_geometry)),
         moe_geometry_(std::move(moe_geometry)),
         batched_decode_(*this),
-        batched_advance_(*this) {}
+        batched_advance_(*this) {
+    std::ostringstream identity;
+    identity << "schema=mbufo-process-text-continuation-v1\n"
+             << "engine=hy4_flash\n"
+             << "model_instance=" << model_.get() << '\n'
+             << "context_tokens=" << max_context_ << '\n'
+             << "kv_mode=" << model_->Target().KvMode() << '\n'
+             << "drafter=" << model_->HasDrafter() << '\n'
+             << "vision=" << model_->HasVision() << '\n';
+    const auto canonical = identity.str();
+    component_identity_.assign(canonical.begin(), canonical.end());
+  }
+
+  [[nodiscard]] bool UsesComponentCache() const override { return true; }
+
+  [[nodiscard]] std::unique_ptr<ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t ram) const override {
+    (void)ram;
+    std::vector<std::uint32_t> tap_layers;
+    if (model_->HasDrafter()) {
+      const auto layers = model_->Draft()->TargetLayers();
+      tap_layers.assign(layers.begin(), layers.end());
+    }
+    return CreateHipComponentCacheResources(
+        std::make_unique<hy4::ContinuationAdapter>(
+            model_->TargetShared(), max_context_, component_identity_,
+            std::move(tap_layers)),
+        ledger);
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& hy4_adapter = dynamic_cast<hy4::ContinuationAdapter&>(adapter);
+    return std::make_unique<Hy4FlashTextRunnerState>(
+        hy4_adapter.GetSession(slot), adapter, slot, max_context_);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    auto& st = RequireHy4State(state);
+    if (st.session().Position() != static_cast<std::uint32_t>(position)) {
+      throw std::logic_error("Hy4-Flash component state position differs");
+    }
+    st.set_position(position);
+    st.clear_pending_anchor();
+    st.set_valid(true);
+  }
 
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
@@ -291,15 +353,15 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         .capabilities =
             TextRunnerCapabilities{
                 .incremental_prefill = true,
-                .snapshot = false,
-                .fork = false,
+                .snapshot = true,
+                .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = has_draft,
                 .batched_multi_token_decode = has_draft,
                 .batched_multi_token_decode_max_width =
                     static_cast<std::size_t>(hy4::Model::kVecMax),
-                .prefix_reuse = false,
+                .prefix_reuse = true,
             },
     };
   }
@@ -315,6 +377,8 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         .resident_weights_bytes =
             static_cast<std::size_t>(model_->ResidentBytes()),
         .state_capacity_bytes = capacity,
+        .retained_snapshot_capacity_bytes = HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = HostSnapshotCeilingBytes(),
         .requires_device_runtime_lock = true,
     };
   }
@@ -446,18 +510,19 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
-    std::string err;
-    auto session = model_->Target().CreateSession(max_context_, &err);
-    if (!session) {
-      throw std::runtime_error("Hy4-Flash CreateSession failed: " + err);
+    throw std::logic_error(
+        "Hy4-Flash execution slots are owned by the component cache");
+  }
+
+  void PreparePrefixReuse(
+      TextRunnerState& state,
+      std::span<const TextRunnerToken> prefix) const override {
+    auto& st = RequireHy4State(state);
+    if (st.position() != prefix.size()) {
+      throw std::logic_error(
+          "Hy4-Flash reused prefix does not match checkpoint");
     }
-    if (model_->HasDrafter()) {
-      if (!session->EnableTaps(model_->Draft()->TargetLayers(), &err)) {
-        throw std::runtime_error("Hy4-Flash EnableTaps failed: " + err);
-      }
-    }
-    return std::make_unique<Hy4FlashTextRunnerState>(std::move(session),
-                                                     max_context_);
+    st.clear_pending_anchor();
   }
 
   [[nodiscard]] TextPrefillStep Prefill(
@@ -469,12 +534,17 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
     }
     auto& st = *sp;
     if (offset == 0) {
-      st.session().Reset();
+      if (st.position() != 0 && !st.adapter().Invalidate(st.slot())) {
+        throw std::runtime_error("Hy4-Flash failed to reset component slot");
+      }
       st.set_position(0);
       st.clear_pending_anchor();
       st.set_valid(true);
     } else if (!st.valid()) {
       throw std::invalid_argument("Invalid Hy4-Flash runner state");
+    } else if (offset != st.position()) {
+      throw std::logic_error(
+          "Hy4-Flash prefill offset does not match retained state");
     }
     const std::size_t remain = prompt.size() > offset ? prompt.size() - offset : 0;
     const std::size_t chunk_len = std::min(
@@ -525,7 +595,8 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
-    if (!model_->HasDrafter() || max_tokens == 0) {
+    auto& st = RequireHy4State(state);
+    if (!model_->HasDrafter() || max_tokens == 0 || !st.session().TapsReady()) {
       auto sel = SelectNext(state, sampler);
       TextDecodeStep step;
       step.execution_plan = {.kind = TextExecutionPlanKind::kSerial,
@@ -643,6 +714,9 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       std::size_t any_draft = 0;
       for (std::size_t i = 0; i < n; ++i) {
         states[i] = &RequireHy4State(decodes[i].state.get());
+        if (!states[i]->session().TapsReady()) {
+          return core::engine::BatchExecStatus::kRefused;
+        }
         anchors[i] = states[i]->has_pending_anchor()
                          ? states[i]->pending_anchor()
                          : ArgmaxLogits(states[i]->session(), 0, true);
@@ -799,6 +873,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   std::shared_ptr<hy4::ServingModel> model_;
   mutable hy4::ImageCache image_cache_;
   std::uint32_t max_context_{0};
+  cache::Identity component_identity_;
   std::optional<core::engine::AttentionGeometry> attention_geometry_;
   std::optional<core::engine::MoeGeometry> moe_geometry_;
   BatchedDecodeOp batched_decode_;
