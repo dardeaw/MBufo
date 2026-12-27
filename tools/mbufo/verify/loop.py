@@ -285,7 +285,10 @@ def run_engine(
     target = out_dir / f"{spec.id}.json"
     payload: dict[str, Any] = {"schema": "mbufo-verify-golden-loop/1", "engine": spec.id}
     if not spec.model:
-        payload.update(status="skipped", passed=False, reason=spec.reason or "no model asset")
+        payload.update(
+            status="skipped", verdict="inconclusive", passed=False,
+            reason=spec.reason or "no model asset",
+        )
         write_json(target, payload)
         print(f"{spec.id}: SKIPPED ({payload['reason']})", flush=True)
         return "skipped"
@@ -295,7 +298,7 @@ def run_engine(
     try:
         command = serve_command(spec, binary, port)
     except ValueError as exc:
-        payload.update(status="error", passed=False, error=str(exc))
+        payload.update(status="error", verdict="failed", passed=False, error=str(exc))
         write_json(target, payload)
         print(f"{spec.id}: ERROR ({exc})", flush=True)
         return "error"
@@ -327,9 +330,11 @@ def run_engine(
         )
         payload["report"] = report.to_dict()
         payload["passed"] = report.passed
-        payload["status"] = "passed" if report.passed else "failed"
+        payload["status"] = report.status
+        payload["verdict"] = report.status
     except Exception as exc:  # keep looping: every engine still gets its JSON
-        payload.update(status="error", passed=False, error=f"{type(exc).__name__}: {exc}")
+        payload.update(status="error", verdict="failed", passed=False,
+                       error=f"{type(exc).__name__}: {exc}")
     finally:
         _stop_own_process(proc)
     write_json(target, payload)
@@ -389,29 +394,48 @@ def run_from_args(args: Any) -> int:
     statuses: list[str] = []
     for spec in specs:
         try:
-            statuses.append(
-                run_engine(
-                    spec,
-                    binary=binary,
-                    out_dir=out_dir,
-                    suites=parse_suites(spec.suites),
-                    expect_vision=args.expect_vision,
-                    max_tokens=args.max_tokens,
-                    cache_words=args.cache_words,
-                    max_recompute_ratio=args.max_recompute_ratio,
-                    request_timeout=args.timeout,
-                    startup_timeout=args.startup_timeout,
-                    min_device_free_mib=args.min_device_free_mib,
-                    max_rss_mib=args.max_rss_mib,
-                )
+            status = run_engine(
+                spec,
+                binary=binary,
+                out_dir=out_dir,
+                suites=parse_suites(spec.suites),
+                expect_vision=args.expect_vision,
+                max_tokens=args.max_tokens,
+                cache_words=args.cache_words,
+                max_recompute_ratio=args.max_recompute_ratio,
+                request_timeout=args.timeout,
+                startup_timeout=args.startup_timeout,
+                min_device_free_mib=args.min_device_free_mib,
+                max_rss_mib=args.max_rss_mib,
             )
+            statuses.append(status)
+            if args.quality is not None or args.ledger is not None:
+                from mbufo.quality.ledger import append_report
+                target = out_dir / f"{spec.id}.json"
+                append_report(
+                    json.loads(target.read_text(encoding="utf-8")),
+                    quality=args.quality, ledger=args.ledger, evidence=target,
+                    model=spec.id,
+                )
         except Exception as exc:  # defensive: never leave a server running
             print(f"{spec.id}: ERROR ({type(exc).__name__}: {exc})", file=sys.stderr)
+            target = out_dir / f"{spec.id}.json"
+            if not target.exists():
+                write_json(target, {
+                    "schema": "mbufo-verify-golden-loop/1", "engine": spec.id,
+                    "status": "error", "verdict": "failed", "passed": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
             statuses.append("error")
     failed = [status for status in statuses if status in ("failed", "error")]
+    inconclusive = [status for status in statuses if status in ("inconclusive", "skipped")]
     print(
         f"golden-loop done: {len(statuses)} engines, {len(failed)} failed/error, "
-        f"reports in {out_dir}",
+        f"{len(inconclusive)} inconclusive/skipped, reports in {out_dir}",
         flush=True,
     )
-    return 1 if failed else 0
+    if failed:
+        return 1
+    if inconclusive:
+        return 2
+    return 0
